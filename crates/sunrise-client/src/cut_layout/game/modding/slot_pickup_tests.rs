@@ -5,7 +5,7 @@
 //! prepared resources.
 use mod_api::{
     BlockEntityPart, BlockPart, Hooks, MenuContainer, MenuPart, MenuPickAllEvent,
-    MenuQuickMoveEvent, MenuSlotRulesEvent, ModEntry, Mods, Registrar, prelude::PlayersHost as _,
+    MenuQuickMoveEvent, MenuSlotRulesEvent, ModEntry, Mods, Registrar,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -270,59 +270,78 @@ fn with_pot_mod(
     crate::entry::install_client_hooks();
     mod_platform::testing::with_mods(mods, || {
         with_guests(|game| {
-            // The fixture bypasses production content loading. Resolve the pot's type in this
-            // scoped Parts table so quick moves reach its registered block-entity listener.
-            mod_api::__private::resolve_block_entity_types([POT_TYPE], |id| {
-                (id == POT_TYPE).then_some(())
-            })
-            .unwrap();
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
+            let rx = game.with_turn(|game, lp| {
+                // The fixture bypasses production content loading. Resolve the pot's type in this
+                // scoped Parts table so quick moves reach its registered block-entity listener.
+                mod_api::__private::resolve_block_entity_types([POT_TYPE], |id| {
+                    (id == POT_TYPE).then_some(())
+                })
                 .unwrap();
-            game.world.set(POS.0, POS.1, POS.2, stone).unwrap();
-            // The block's container shows its slots to the menu.
-            let container = Arc::new(ModContainer {
-                slots: SLOTS,
-                inputs: vec![0],
-                ..Default::default()
-            });
-            let state = game.world.block(POS.0, POS.1, POS.2).0;
-            let containers = [(state, container)].into_iter().collect();
-            game.world.block_entities.set_mod_containers(containers);
-            let fields = ModBlockEntityFields {
-                items: vec![None; SLOTS],
-                ..Default::default()
-            };
-            let entity = ModBlockEntity::new(POT_TYPE.into(), fields);
-            game.world
-                .block_entities
-                .insert(POS, BlockEntity::Mod(Box::new(entity)));
-            let (tx, rx) = mpsc::channel();
-            let host = game.server.lan.as_mut().unwrap();
-            let title = sunrise_core::nbt::Tag::String("pot".into());
-            let items = vec![None; SLOTS];
-            host.hub.open_container(
-                &game.common.world,
-                12,
-                MENU,
-                title,
-                POS,
-                Slots::Block(POS),
-                items,
-                None,
-            );
-            let menu_type = pot_type();
-            host.hub.guests.update(0, |guest| {
-                guest.menu.as_mut().unwrap().mod_type = Some(menu_type);
-                guest.sender = PlayerSender::new(tx, Arc::default());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common.lv.world.set(POS.0, POS.1, POS.2, stone).unwrap();
+                // The block's container shows its slots to the menu.
+                let container = Arc::new(ModContainer {
+                    slots: SLOTS,
+                    inputs: vec![0],
+                    ..Default::default()
+                });
+                let state = lp.common.lv.world.block(POS.0, POS.1, POS.2).0;
+                let containers = [(state, container)].into_iter().collect();
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .set_mod_containers(containers);
+                let fields = ModBlockEntityFields {
+                    items: vec![None; SLOTS],
+                    ..Default::default()
+                };
+                let entity = ModBlockEntity::new(POT_TYPE.into(), fields);
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .insert(POS, BlockEntity::Mod(Box::new(entity)));
+                let (tx, rx) = mpsc::channel();
+                let host = game.server.lan.as_mut().unwrap();
+                let title = sunrise_core::nbt::Tag::String("pot".into());
+                let items = vec![None; SLOTS];
+                host.hub.open_container(
+                    &lp.common.lv.world,
+                    12,
+                    MENU,
+                    title,
+                    POS,
+                    Slots::Block(POS),
+                    items,
+                    None,
+                    &mut game.server.players,
+                );
+                let menu_type = pot_type();
+                host.hub.guests.update(0, |guest| {
+                    guest.menu.as_mut().unwrap().mod_type = Some(menu_type);
+                    guest.sender = PlayerSender::new(tx, Arc::default());
+                });
                 // Within reach, so the menu stays valid for `menu_quick_move`.
-                guest.position = [1.5, 64.0, 2.5];
+                let key = host.hub.guests[0].player;
+                game.server
+                    .players
+                    .get_mut(key)
+                    .unwrap()
+                    .body_parts()
+                    .body
+                    .set_position([1.5, 64.0, 2.5]);
+                rx
             });
             test(game, &rx);
         });
@@ -352,9 +371,19 @@ fn predicted(menu: &Menu) -> Shown {
         .chain([shown(menu.carried.as_ref())])
         .collect()
 }
-fn served(game: &sunrise_gameplay::game::ServerGame<'_>) -> Shown {
-    let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
-    let pot = game.world.block_entities.get(&POS).unwrap().slots();
+/// Guest 12's player record, where its items live.
+fn record<'a>(
+    game: &'a sunrise_gameplay::game::ServerGame<'_>,
+) -> &'a sunrise_gameplay::game::server_side::PlayerRecord {
+    let host = game.server.lan.as_ref().unwrap();
+    game.server.players.by_conn(host, 12).unwrap()
+}
+fn served(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> Shown {
+    let guest = &record(game).common;
+    let pot = lp.common.lv.world.block_entities.get(&POS).unwrap().slots();
     pot.iter()
         .map(Option::as_ref)
         .chain(guest.inventory[..36].iter().map(Option::as_ref))
@@ -363,20 +392,31 @@ fn served(game: &sunrise_gameplay::game::ServerGame<'_>) -> Shown {
         .collect()
 }
 /// Starts both sides with the same pot, inventory and cursor state.
-fn serve(game: &mut sunrise_gameplay::game::ServerGame<'_>, menu: &Menu) {
-    let pot = game.world.block_entities.get_mut(&POS).unwrap().slots_mut();
+fn serve(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    menu: &Menu,
+) {
+    let pot = lp
+        .common
+        .lv
+        .world
+        .block_entities
+        .get_mut(&POS)
+        .unwrap()
+        .slots_mut();
     for (s, slot) in pot.iter_mut().enumerate() {
         *slot = menu.slot(s).cloned();
     }
+    let host = game.server.lan.as_ref().unwrap();
+    let window = host.hub.guests[0].menu.as_ref().unwrap().window;
+    let guest = &mut game.server.players.by_conn_mut(host, 12).unwrap().common;
+    for i in 0..36 {
+        guest.inventory[i] = menu.player_item(i).cloned();
+    }
+    guest.carried = menu.carried.clone();
     let hub = &mut game.server.lan.as_mut().unwrap().hub;
-    let window = hub.guests[0].menu.as_ref().unwrap().window;
-    hub.guests.update(0, |guest| {
-        for i in 0..36 {
-            guest.inventory[i] = menu.player_item(i).cloned();
-        }
-        guest.carried = menu.carried.clone();
-    });
-    hub.resend_menu(12, window, &game.common.world);
+    hub.resend_menu(12, window, &lp.common.lv.world, &mut game.server.players);
 }
 
 /// A client's claim that a slot or the cursor holds `count` stone.
@@ -401,6 +441,7 @@ fn claim(game: &mut sunrise_gameplay::game::ServerGame<'_>, count: u32) -> Optio
 /// and the slots and cursor the guest is sent back: (slot, count), with `-1` for the cursor.
 fn click(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     rx: &mpsc::Receiver<Out>,
     (slot, button, input): (i32, i32, Input),
     changed: Vec<(i16, Option<Hashed>)>,
@@ -421,6 +462,7 @@ fn click(
     let (container, state) = menu.map(|m| (m.window, m.state)).unwrap();
     rx.try_iter().for_each(drop);
     game.lan_guest_packet(
+        lp,
         12,
         Serverbound::ContainerClick(ContainerClick {
             container,
@@ -457,17 +499,26 @@ fn click(
 /// client sends it: the prediction, and what each side asked the rule.
 fn asked_by_both(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     rx: &mpsc::Receiver<Out>,
     (slots, carried): (&[(usize, Option<ItemStack>)], Option<ItemStack>),
     action: (i32, i32, Input),
 ) -> (Menu, Asks, Asks) {
     let mut menu = prediction(slots, carried);
-    serve(game, &menu);
+    serve(game, lp, &menu);
     asked();
-    menu.click(&game.menu_env(), action.0, action.1, action.2)
-        .unwrap();
+    menu.click(
+        &game.menu_env(
+            lp,
+            &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+        ),
+        action.0,
+        action.1,
+        action.2,
+    )
+    .unwrap();
     let predicted = asked();
-    click(game, rx, action, Vec::new(), None);
+    click(game, lp, rx, action, Vec::new(), None);
     (menu, predicted, asked())
 }
 
@@ -475,56 +526,77 @@ fn asked_by_both(
 /// leaves, and what the guest is sent back when its client claims the shown slot emptied.
 fn refused(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     rx: &mpsc::Receiver<Out>,
     (slots, carried): (&[(usize, Option<ItemStack>)], Option<ItemStack>),
     action: (i32, i32, Input),
 ) -> (Shown, Shown, Vec<(i16, u32)>) {
     let mut menu = prediction(slots, carried);
-    serve(game, &menu);
+    serve(game, lp, &menu);
     let before = predicted(&menu);
-    menu.click(&game.menu_env(), action.0, action.1, action.2)
-        .unwrap();
+    menu.click(
+        &game.menu_env(
+            lp,
+            &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+        ),
+        action.0,
+        action.1,
+        action.2,
+    )
+    .unwrap();
     assert_eq!(predicted(&menu), before, "the prediction refuses the take");
     let carried = menu.carried.as_ref().map(|c| c.count);
     let carried = carried.and_then(|count| claim(game, count));
-    let sent = click(game, rx, action, vec![(SHOWN as i16, None)], carried);
-    (before, served(game), sent)
+    let sent = click(game, lp, rx, action, vec![(SHOWN as i16, None)], carried);
+    (before, served(game, lp), sent)
 }
 
 #[test]
 #[ignore = "daily"]
 fn a_refused_pickup_click_takes_and_merges_nothing_and_the_slot_is_sent_back() {
     with_pot(|game, rx| {
-        let held = [(SHOWN, stone(5))];
-        // Either button with an empty cursor, and the left button onto a matching cursor:
-        // nothing leaves the slot. A client that predicted the take is sent the slot back.
-        for (carried, button) in [(None, 0), (None, 1), (stone(3), 0)] {
-            asked();
-            let (before, after, sent) = refused(
-                game,
-                rx,
-                (&held, carried.clone()),
-                (SHOWN as i32, button, Input::Pickup),
-            );
-            assert_eq!(after, before, "{carried:?} {button}");
-            assert!(sent.contains(&(SHOWN as i16, 5)), "{sent:?}");
-            // The rule was asked for the stack the slot holds.
-            assert!(asked().contains(&(SHOWN, "minecraft:stone".into(), 5)));
-        }
-        // A client that predicted the five stone on its cursor is sent the empty cursor.
-        let mut menu = prediction(&held, None);
-        serve(game, &menu);
-        menu.click(&game.menu_env(), SHOWN as i32, 0, Input::Pickup)
+        game.with_turn(|game, lp| {
+            let held = [(SHOWN, stone(5))];
+            // Either button with an empty cursor, and the left button onto a matching cursor:
+            // nothing leaves the slot. A client that predicted the take is sent the slot back.
+            for (carried, button) in [(None, 0), (None, 1), (stone(3), 0)] {
+                asked();
+                let (before, after, sent) = refused(
+                    game,
+                    lp,
+                    rx,
+                    (&held, carried.clone()),
+                    (SHOWN as i32, button, Input::Pickup),
+                );
+                assert_eq!(after, before, "{carried:?} {button}");
+                assert!(sent.contains(&(SHOWN as i16, 5)), "{sent:?}");
+                // The rule was asked for the stack the slot holds.
+                assert!(asked().contains(&(SHOWN, "minecraft:stone".into(), 5)));
+            }
+            // A client that predicted the five stone on its cursor is sent the empty cursor.
+            let mut menu = prediction(&held, None);
+            serve(game, lp, &menu);
+            menu.click(
+                &game.menu_env(
+                    lp,
+                    &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                ),
+                SHOWN as i32,
+                0,
+                Input::Pickup,
+            )
             .unwrap();
-        let cursor = claim(game, 5);
-        let sent = click(
-            game,
-            rx,
-            (SHOWN as i32, 0, Input::Pickup),
-            vec![(SHOWN as i16, None)],
-            cursor,
-        );
-        assert_eq!(sent, [(SHOWN as i16, 5), (-1, 0)]);
+            let cursor = claim(game, 5);
+            let sent = click(
+                game,
+                lp,
+                rx,
+                (SHOWN as i32, 0, Input::Pickup),
+                vec![(SHOWN as i16, None)],
+                cursor,
+            );
+            assert_eq!(sent, [(SHOWN as i16, 5), (-1, 0)]);
+        });
     });
 }
 
@@ -532,20 +604,31 @@ fn a_refused_pickup_click_takes_and_merges_nothing_and_the_slot_is_sent_back() {
 #[ignore = "daily"]
 fn an_allowed_pickup_takes_the_stack_on_both_sides() {
     with_pot(|game, rx| {
-        let mut menu = prediction(&[(0, stone(5))], None);
-        serve(game, &menu);
-        asked();
-        menu.click(&game.menu_env(), 0, 0, Input::Pickup).unwrap();
-        let predicted_asks = asked();
-        assert_eq!(menu.slot(0), None);
-        assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(5));
-        let cursor = claim(game, 5);
-        let sent = click(game, rx, (0, 0, Input::Pickup), vec![(0, None)], cursor);
-        // The server agrees with the prediction: nothing is sent back, and it asked the same.
-        assert!(sent.is_empty(), "{sent:?}");
-        assert_eq!(served(game), predicted(&menu));
-        assert_eq!(asked(), predicted_asks);
-        assert!(predicted_asks.contains(&(0, "minecraft:stone".into(), 5)));
+        game.with_turn(|game, lp| {
+            let mut menu = prediction(&[(0, stone(5))], None);
+            serve(game, lp, &menu);
+            asked();
+            menu.click(
+                &game.menu_env(
+                    lp,
+                    &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                ),
+                0,
+                0,
+                Input::Pickup,
+            )
+            .unwrap();
+            let predicted_asks = asked();
+            assert_eq!(menu.slot(0), None);
+            assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(5));
+            let cursor = claim(game, 5);
+            let sent = click(game, lp, rx, (0, 0, Input::Pickup), vec![(0, None)], cursor);
+            // The server agrees with the prediction: nothing is sent back, and it asked the same.
+            assert!(sent.is_empty(), "{sent:?}");
+            assert_eq!(served(game, lp), predicted(&menu));
+            assert_eq!(asked(), predicted_asks);
+            assert!(predicted_asks.contains(&(0, "minecraft:stone".into(), 5)));
+        });
     });
 }
 
@@ -553,96 +636,132 @@ fn an_allowed_pickup_takes_the_stack_on_both_sides() {
 #[ignore = "daily"]
 fn a_refused_quick_move_moves_nothing_and_asks_before_menu_quick_move() {
     with_pot(|game, rx| {
-        MOVED.with(|moved| moved.borrow_mut().clear());
-        let held = [(SHOWN, stone(5))];
-        let (before, after, sent) =
-            refused(game, rx, (&held, None), (SHOWN as i32, 0, Input::QuickMove));
-        assert_eq!(after, before);
-        assert!(sent.contains(&(SHOWN as i16, 5)), "{sent:?}");
-        // The pickup rule refused before the block's shift-click was asked.
-        assert!(MOVED.with(|moved| moved.borrow().is_empty()));
-        // An allowed slot is asked the block's shift-click, which leaves it to the game: the
-        // stack moves to the inventory, as the prediction moved it.
-        let mut menu = prediction(&[(0, stone(5))], None);
-        serve(game, &menu);
-        menu.click(&game.menu_env(), 0, 0, Input::QuickMove)
+        game.with_turn(|game, lp| {
+            MOVED.with(|moved| moved.borrow_mut().clear());
+            let held = [(SHOWN, stone(5))];
+            let (before, after, sent) = refused(
+                game,
+                lp,
+                rx,
+                (&held, None),
+                (SHOWN as i32, 0, Input::QuickMove),
+            );
+            assert_eq!(after, before);
+            assert!(sent.contains(&(SHOWN as i16, 5)), "{sent:?}");
+            // The pickup rule refused before the block's shift-click was asked.
+            assert!(MOVED.with(|moved| moved.borrow().is_empty()));
+            // An allowed slot is asked the block's shift-click, which leaves it to the game: the
+            // stack moves to the inventory, as the prediction moved it.
+            let mut menu = prediction(&[(0, stone(5))], None);
+            serve(game, lp, &menu);
+            menu.click(
+                &game.menu_env(
+                    lp,
+                    &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                ),
+                0,
+                0,
+                Input::QuickMove,
+            )
             .unwrap();
-        click(game, rx, (0, 0, Input::QuickMove), Vec::new(), None);
-        assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [0]);
-        assert_eq!(served(game), predicted(&menu));
-        assert_eq!(menu.slot(0), None);
-        // The server's prepared menu checks the pickup rule once before `menu_quick_move`;
-        // when the override passes, the same menu continues without repeating that check.
-        let (menu, client_asks, server_asks) =
-            asked_by_both(game, rx, (&[(0, stone(5))], None), (0, 0, Input::QuickMove));
-        assert_eq!(served(game), predicted(&menu));
-        assert_eq!(server_asks, client_asks);
-        // Reverse inventory traversal inserts into hotbar slot 8 (inventory index 8).
-        assert_eq!(menu.player_item(8).map(|s| s.count), Some(5));
-        assert_eq!(
-            times(&server_asks, (8, "minecraft:stone", 5)),
-            2,
-            "{server_asks:?}"
-        );
-        let from = SLOTS + 21;
-        MOVED.with(|moved| moved.borrow_mut().clear());
-        let (menu, client_asks, server_asks) = asked_by_both(
-            game,
-            rx,
-            (&[(from, stone(5))], None),
-            (from as i32, 0, Input::QuickMove),
-        );
-        assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [from]);
-        assert_eq!(served(game), predicted(&menu));
-        assert_eq!(server_asks, client_asks);
-        assert_eq!(
-            times(&server_asks, (30, "minecraft:stone", 5)),
-            1,
-            "{server_asks:?}"
-        );
-        // A refused shift-click refuses before the hook and consumes the click without re-asking.
-        MOVED.with(|moved| moved.borrow_mut().clear());
-        let action = (SHOWN as i32, 0, Input::QuickMove);
-        let (_, client_asks, server_asks) =
-            asked_by_both(game, rx, (&[(SHOWN, stone(5))], None), action);
-        assert_eq!(client_asks, [(SHOWN, "minecraft:stone".to_owned(), 5)]);
-        assert_eq!(server_asks, client_asks);
-        assert!(MOVED.with(|moved| moved.borrow().is_empty()));
+            click(game, lp, rx, (0, 0, Input::QuickMove), Vec::new(), None);
+            assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [0]);
+            assert_eq!(served(game, lp), predicted(&menu));
+            assert_eq!(menu.slot(0), None);
+            // The server's prepared menu checks the pickup rule once before `menu_quick_move`;
+            // when the override passes, the same menu continues without repeating that check.
+            let (menu, client_asks, server_asks) = asked_by_both(
+                game,
+                lp,
+                rx,
+                (&[(0, stone(5))], None),
+                (0, 0, Input::QuickMove),
+            );
+            assert_eq!(served(game, lp), predicted(&menu));
+            assert_eq!(server_asks, client_asks);
+            // Reverse inventory traversal inserts into hotbar slot 8 (inventory index 8).
+            assert_eq!(menu.player_item(8).map(|s| s.count), Some(5));
+            assert_eq!(
+                times(&server_asks, (8, "minecraft:stone", 5)),
+                2,
+                "{server_asks:?}"
+            );
+            let from = SLOTS + 21;
+            MOVED.with(|moved| moved.borrow_mut().clear());
+            let (menu, client_asks, server_asks) = asked_by_both(
+                game,
+                lp,
+                rx,
+                (&[(from, stone(5))], None),
+                (from as i32, 0, Input::QuickMove),
+            );
+            assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [from]);
+            assert_eq!(served(game, lp), predicted(&menu));
+            assert_eq!(server_asks, client_asks);
+            assert_eq!(
+                times(&server_asks, (30, "minecraft:stone", 5)),
+                1,
+                "{server_asks:?}"
+            );
+            // A refused shift-click refuses before the hook and consumes the click without re-asking.
+            MOVED.with(|moved| moved.borrow_mut().clear());
+            let action = (SHOWN as i32, 0, Input::QuickMove);
+            let (_, client_asks, server_asks) =
+                asked_by_both(game, lp, rx, (&[(SHOWN, stone(5))], None), action);
+            assert_eq!(client_asks, [(SHOWN, "minecraft:stone".to_owned(), 5)]);
+            assert_eq!(server_asks, client_asks);
+            assert!(MOVED.with(|moved| moved.borrow().is_empty()));
 
-        // A stateful pickup rule whose answer flips between calls is still only asked once:
-        // false -> true stays refused; true -> false still completes the fallback move.
-        MOVED.with(|moved| moved.borrow_mut().clear());
-        let menu = prediction(&[(0, stone(5))], None);
-        serve(game, &menu);
-        asked();
-        SLOT0_PICKUP.with(|seq| *seq.borrow_mut() = vec![false, true]);
-        click(game, rx, (0, 0, Input::QuickMove), Vec::new(), None);
-        assert_eq!(served(game), predicted(&menu));
-        assert!(MOVED.with(|moved| moved.borrow().is_empty()));
-        assert_eq!(asked(), [(0, "minecraft:stone".to_owned(), 5)]);
-        assert_eq!(SLOT0_PICKUP.with(|seq| seq.borrow().len()), 1);
+            // A stateful pickup rule whose answer flips between calls is still only asked once:
+            // false -> true stays refused; true -> false still completes the fallback move.
+            MOVED.with(|moved| moved.borrow_mut().clear());
+            let menu = prediction(&[(0, stone(5))], None);
+            serve(game, lp, &menu);
+            asked();
+            SLOT0_PICKUP.with(|seq| *seq.borrow_mut() = vec![false, true]);
+            click(game, lp, rx, (0, 0, Input::QuickMove), Vec::new(), None);
+            assert_eq!(served(game, lp), predicted(&menu));
+            assert!(MOVED.with(|moved| moved.borrow().is_empty()));
+            assert_eq!(asked(), [(0, "minecraft:stone".to_owned(), 5)]);
+            assert_eq!(SLOT0_PICKUP.with(|seq| seq.borrow().len()), 1);
 
-        MOVED.with(|moved| moved.borrow_mut().clear());
-        let mut expected = prediction(&[(0, stone(5))], None);
-        serve(game, &expected);
-        SLOT0_PICKUP.with(|seq| *seq.borrow_mut() = vec![true]);
-        expected
-            .click(&game.menu_env(), 0, 0, Input::QuickMove)
-            .unwrap();
-        asked();
-        SLOT0_PICKUP.with(|seq| *seq.borrow_mut() = vec![true, false]);
-        click(game, rx, (0, 0, Input::QuickMove), Vec::new(), None);
-        assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [0]);
-        assert_eq!(served(game), predicted(&expected));
-        assert_eq!(SLOT0_PICKUP.with(|seq| seq.borrow().len()), 1);
-        SLOT0_PICKUP.with(|seq| seq.borrow_mut().clear());
+            MOVED.with(|moved| moved.borrow_mut().clear());
+            let mut expected = prediction(&[(0, stone(5))], None);
+            serve(game, lp, &expected);
+            SLOT0_PICKUP.with(|seq| *seq.borrow_mut() = vec![true]);
+            expected
+                .click(
+                    &game.menu_env(
+                        lp,
+                        &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                    ),
+                    0,
+                    0,
+                    Input::QuickMove,
+                )
+                .unwrap();
+            asked();
+            SLOT0_PICKUP.with(|seq| *seq.borrow_mut() = vec![true, false]);
+            click(game, lp, rx, (0, 0, Input::QuickMove), Vec::new(), None);
+            assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [0]);
+            assert_eq!(served(game, lp), predicted(&expected));
+            assert_eq!(SLOT0_PICKUP.with(|seq| seq.borrow().len()), 1);
+            SLOT0_PICKUP.with(|seq| seq.borrow_mut().clear());
+        });
     });
 }
 
-fn link_pot(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
-    let state = game.world.block(POS.0, POS.1, POS.2);
-    game.world.set(LINK.0, LINK.1, LINK.2, state).unwrap();
-    game.world.block_entities.insert(
+fn link_pot(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
+    let state = lp.common.lv.world.block(POS.0, POS.1, POS.2);
+    lp.common
+        .lv
+        .world
+        .set(LINK.0, LINK.1, LINK.2, state)
+        .unwrap();
+    lp.common.lv.world.block_entities.insert(
         LINK,
         BlockEntity::Mod(Box::new(ModBlockEntity::new(
             POT_TYPE.into(),
@@ -675,27 +794,32 @@ fn link_pot(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
 #[ignore = "daily"]
 fn an_unhandled_quick_move_uses_the_live_linked_neighbor_for_its_only_pickup_check() {
     with_pot(|game, rx| {
-        serve(game, &prediction(&[(0, stone(5))], None));
-        link_pot(game);
-        asked();
-        MOVED.with(|moved| moved.borrow_mut().clear());
-        NEEDS_LINKED_NEIGHBOR.set(true);
-        click(game, rx, (0, 0, Input::QuickMove), Vec::new(), None);
-        NEEDS_LINKED_NEIGHBOR.set(false);
-        assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [0]);
-        assert_eq!(times(&asked(), (0, "minecraft:stone", 5)), 1);
-        assert_eq!(
-            game.world.block_entities.get(&POS).unwrap().slots()[0],
-            None
-        );
-        assert_eq!(
-            game.world.block_entities.get(&LINK).unwrap().slots()[0],
-            stone(7)
-        );
-        assert_eq!(
-            game.server.lan.as_ref().unwrap().hub.guests[0].inventory[8],
-            stone(5)
-        );
+        game.with_turn(|game, lp| {
+            serve(game, lp, &prediction(&[(0, stone(5))], None));
+            link_pot(game, lp);
+            asked();
+            MOVED.with(|moved| moved.borrow_mut().clear());
+            NEEDS_LINKED_NEIGHBOR.set(true);
+            click(game, lp, rx, (0, 0, Input::QuickMove), Vec::new(), None);
+            NEEDS_LINKED_NEIGHBOR.set(false);
+            assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [0]);
+            assert_eq!(times(&asked(), (0, "minecraft:stone", 5)), 1);
+            assert_eq!(
+                lp.common.lv.world.block_entities.get(&POS).unwrap().slots()[0],
+                None
+            );
+            assert_eq!(
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .get(&LINK)
+                    .unwrap()
+                    .slots()[0],
+                stone(7)
+            );
+            assert_eq!(record(game).common.inventory[8], stone(5));
+        });
     });
 }
 
@@ -703,25 +827,34 @@ fn an_unhandled_quick_move_uses_the_live_linked_neighbor_for_its_only_pickup_che
 #[ignore = "daily"]
 fn a_handled_quick_move_writes_its_remainder_to_the_link_not_the_owner() {
     with_pot(|game, rx| {
-        serve(game, &prediction(&[(LINKED_SLOT, stone(2))], None));
-        link_pot(game);
-        QUICK_MOVE_LEFT.set(Some(3));
-        click(
-            game,
-            rx,
-            (LINKED_SLOT as i32, 0, Input::QuickMove),
-            Vec::new(),
-            None,
-        );
-        assert_eq!(QUICK_MOVE_SOURCE.take(), Some(7));
-        assert_eq!(
-            game.world.block_entities.get(&LINK).unwrap().slots()[0],
-            stone(3)
-        );
-        assert_eq!(
-            game.world.block_entities.get(&POS).unwrap().slots()[LINKED_SLOT],
-            stone(2)
-        );
+        game.with_turn(|game, lp| {
+            serve(game, lp, &prediction(&[(LINKED_SLOT, stone(2))], None));
+            link_pot(game, lp);
+            QUICK_MOVE_LEFT.set(Some(3));
+            click(
+                game,
+                lp,
+                rx,
+                (LINKED_SLOT as i32, 0, Input::QuickMove),
+                Vec::new(),
+                None,
+            );
+            assert_eq!(QUICK_MOVE_SOURCE.take(), Some(7));
+            assert_eq!(
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .get(&LINK)
+                    .unwrap()
+                    .slots()[0],
+                stone(3)
+            );
+            assert_eq!(
+                lp.common.lv.world.block_entities.get(&POS).unwrap().slots()[LINKED_SLOT],
+                stone(2)
+            );
+        });
     });
 }
 
@@ -729,44 +862,48 @@ fn a_handled_quick_move_writes_its_remainder_to_the_link_not_the_owner() {
 #[ignore = "daily"]
 fn a_quick_move_rolls_back_both_ends_if_its_linked_source_changes() {
     with_pot(|game, rx| {
-        link_pot(game);
-        let generation = game.world.block_entities.generation(&LINK).unwrap();
-        let block = game.world.block(LINK.0, LINK.1, LINK.2);
-        for change in [LinkChange::Insert, LinkChange::Remove] {
-            QUICK_MOVE_LEFT.set(Some(3));
-            LINK_CHANGE.set(Some(change));
-            click(
-                game,
-                rx,
-                (LINKED_SLOT as i32, 0, Input::QuickMove),
-                Vec::new(),
-                None,
-            );
-            assert!(
-                LINK_CHANGED.take(),
-                "the callback reached the source: {change:?}"
-            );
-            assert_eq!(QUICK_MOVE_SOURCE.take(), Some(7));
-            assert_eq!(game.world.block(LINK.0, LINK.1, LINK.2), block);
-            assert_eq!(
-                game.world.block_entities.generation(&LINK),
-                Some(generation)
-            );
-            assert_eq!(
-                game.world.block_entities.get(&LINK).unwrap().slots()[0],
-                stone(7)
-            );
-            assert_eq!(
-                game.world.block_entities.get(&POS).unwrap().slots()[0],
-                None
-            );
-            assert!(
-                game.server.lan.as_ref().unwrap().hub.guests[0]
-                    .inventory
-                    .iter()
-                    .all(Option::is_none)
-            );
-        }
+        game.with_turn(|game, lp| {
+            link_pot(game, lp);
+            let generation = lp.common.lv.world.block_entities.generation(&LINK).unwrap();
+            let block = lp.common.lv.world.block(LINK.0, LINK.1, LINK.2);
+            for change in [LinkChange::Insert, LinkChange::Remove] {
+                QUICK_MOVE_LEFT.set(Some(3));
+                LINK_CHANGE.set(Some(change));
+                click(
+                    game,
+                    lp,
+                    rx,
+                    (LINKED_SLOT as i32, 0, Input::QuickMove),
+                    Vec::new(),
+                    None,
+                );
+                assert!(
+                    LINK_CHANGED.take(),
+                    "the callback reached the source: {change:?}"
+                );
+                assert_eq!(QUICK_MOVE_SOURCE.take(), Some(7));
+                assert_eq!(lp.common.lv.world.block(LINK.0, LINK.1, LINK.2), block);
+                assert_eq!(
+                    lp.common.lv.world.block_entities.generation(&LINK),
+                    Some(generation)
+                );
+                assert_eq!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .get(&LINK)
+                        .unwrap()
+                        .slots()[0],
+                    stone(7)
+                );
+                assert_eq!(
+                    lp.common.lv.world.block_entities.get(&POS).unwrap().slots()[0],
+                    None
+                );
+                assert!(record(game).common.inventory.iter().all(Option::is_none));
+            }
+        })
     });
 }
 
@@ -774,42 +911,55 @@ fn a_quick_move_rolls_back_both_ends_if_its_linked_source_changes() {
 #[ignore = "daily"]
 fn a_cached_machine_menu_reopens_a_linked_slot_when_its_backing_appears() {
     with_pot(|game, rx| {
-        serve(game, &prediction(&[(0, stone(5))], stone(2)));
-        link_pot(game);
-        let backing = game.world.block_entities.remove(&LINK).unwrap();
-        MOVED.with(|moved| moved.borrow_mut().clear());
-        // Cache the machine menu during a drag while the link has no backing.
-        click(game, rx, (-999, 0, Input::QuickCraft), Vec::new(), None);
-        game.world.block_entities.insert(LINK, backing);
-        // The first shift-click ends the drag. The link becoming available must not reset it.
-        click(
-            game,
-            rx,
-            (LINKED_SLOT as i32, 0, Input::QuickMove),
-            Vec::new(),
-            None,
-        );
-        assert!(MOVED.with(|moved| moved.borrow().is_empty()));
-        assert_eq!(
-            game.world.block_entities.get(&LINK).unwrap().slots()[0],
-            stone(7)
-        );
-        click(
-            game,
-            rx,
-            (LINKED_SLOT as i32, 0, Input::QuickMove),
-            Vec::new(),
-            None,
-        );
-        assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [LINKED_SLOT]);
-        assert_eq!(
-            game.world.block_entities.get(&LINK).unwrap().slots()[0],
-            None
-        );
-        assert_eq!(
-            game.server.lan.as_ref().unwrap().hub.guests[0].inventory[8],
-            stone(7)
-        );
+        game.with_turn(|game, lp| {
+            serve(game, lp, &prediction(&[(0, stone(5))], stone(2)));
+            link_pot(game, lp);
+            let backing = lp.common.lv.world.block_entities.remove(&LINK).unwrap();
+            MOVED.with(|moved| moved.borrow_mut().clear());
+            // Cache the machine menu during a drag while the link has no backing.
+            click(game, lp, rx, (-999, 0, Input::QuickCraft), Vec::new(), None);
+            lp.common.lv.world.block_entities.insert(LINK, backing);
+            // The first shift-click ends the drag. The link becoming available must not reset it.
+            click(
+                game,
+                lp,
+                rx,
+                (LINKED_SLOT as i32, 0, Input::QuickMove),
+                Vec::new(),
+                None,
+            );
+            assert!(MOVED.with(|moved| moved.borrow().is_empty()));
+            assert_eq!(
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .get(&LINK)
+                    .unwrap()
+                    .slots()[0],
+                stone(7)
+            );
+            click(
+                game,
+                lp,
+                rx,
+                (LINKED_SLOT as i32, 0, Input::QuickMove),
+                Vec::new(),
+                None,
+            );
+            assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [LINKED_SLOT]);
+            assert_eq!(
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .get(&LINK)
+                    .unwrap()
+                    .slots()[0],
+                None
+            );
+            assert_eq!(record(game).common.inventory[8], stone(7));
+        });
     });
 }
 
@@ -817,79 +967,98 @@ fn a_cached_machine_menu_reopens_a_linked_slot_when_its_backing_appears() {
 #[ignore = "daily"]
 fn a_handled_quick_move_reads_and_leaves_the_shown_crafting_result() {
     with_pot(|game, rx| {
-        let craft = ModCrafting {
-            grid: 5,
-            size: 2,
-            result: RESULT,
-        };
-        let log = Some(ItemStack::new("minecraft:oak_log", 1));
-        serve(game, &prediction(&[(craft.grid, log.clone())], None));
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .guests
-            .update(0, |guest| {
-                let menu = guest.menu.as_mut().unwrap();
-                menu.mod_type = Some(Box::leak(Box::new(ModMenuType {
-                    crafting: Some(craft),
-                    ..pot_type().clone()
-                })));
-                menu.craft = Some(ModCraft {
-                    grid: vec![log, None, None, None],
-                    result: stone(5),
+        game.with_turn(|game, lp| {
+            let craft = ModCrafting {
+                grid: 5,
+                size: 2,
+                result: RESULT,
+            };
+            let log = Some(ItemStack::new("minecraft:oak_log", 1));
+            serve(game, lp, &prediction(&[(craft.grid, log.clone())], None));
+            game.server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |guest| {
+                    let menu = guest.menu.as_mut().unwrap();
+                    menu.mod_type = Some(Box::leak(Box::new(ModMenuType {
+                        crafting: Some(craft),
+                        ..pot_type().clone()
+                    })));
+                    menu.craft = Some(ModCraft {
+                        grid: vec![log, None, None, None],
+                        result: stone(5),
+                    });
                 });
-            });
-        QUICK_MOVE_LEFT.set(Some(3));
-        QUICK_MOVE_CONSUME.set(Some(craft.grid));
-        click(
-            game,
-            rx,
-            (RESULT as i32, 0, Input::QuickMove),
-            Vec::new(),
-            None,
-        );
-        assert_eq!(QUICK_MOVE_SOURCE.take(), Some(5));
-        let block = game.world.block_entities.get(&POS).unwrap();
-        assert_eq!(block.slots()[craft.grid], None);
-        assert_eq!(block.slots()[RESULT], None);
+            QUICK_MOVE_LEFT.set(Some(3));
+            QUICK_MOVE_CONSUME.set(Some(craft.grid));
+            click(
+                game,
+                lp,
+                rx,
+                (RESULT as i32, 0, Input::QuickMove),
+                Vec::new(),
+                None,
+            );
+            assert_eq!(QUICK_MOVE_SOURCE.take(), Some(5));
+            let block = lp.common.lv.world.block_entities.get(&POS).unwrap();
+            assert_eq!(block.slots()[craft.grid], None);
+            assert_eq!(block.slots()[RESULT], None);
 
-        game.lan_mod_crafting_tick();
-        let host = game.server.lan.as_ref().unwrap();
-        assert_eq!(host.hub.view_slot(0, &game.world, RESULT), stone(3));
-        // The next shift-click is given what the player still sees, not a recipe lookup on an
-        // empty grid. The handler can empty the result without re-consuming an input.
-        QUICK_MOVE_LEFT.set(Some(0));
-        click(
-            game,
-            rx,
-            (RESULT as i32, 0, Input::QuickMove),
-            Vec::new(),
-            None,
-        );
-        assert_eq!(QUICK_MOVE_SOURCE.take(), Some(3));
-        let host = game.server.lan.as_ref().unwrap();
-        assert_eq!(host.hub.view_slot(0, &game.world, RESULT), None);
+            game.lan_mod_crafting_tick(lp);
+            let host = game.server.lan.as_ref().unwrap();
+            assert_eq!(
+                host.hub
+                    .view_slot(0, &lp.common.lv.world, RESULT, &game.server.players),
+                stone(3)
+            );
+            // The next shift-click is given what the player still sees, not a recipe lookup on an
+            // empty grid. The handler can empty the result without re-consuming an input.
+            QUICK_MOVE_LEFT.set(Some(0));
+            click(
+                game,
+                lp,
+                rx,
+                (RESULT as i32, 0, Input::QuickMove),
+                Vec::new(),
+                None,
+            );
+            assert_eq!(QUICK_MOVE_SOURCE.take(), Some(3));
+            let host = game.server.lan.as_ref().unwrap();
+            assert_eq!(
+                host.hub
+                    .view_slot(0, &lp.common.lv.world, RESULT, &game.server.players),
+                None
+            );
 
-        // A subsequent input change invalidates the published result. Even before the next
-        // tick, a click reads the newly prepared result (one oak log makes four planks).
-        game.world.block_entities.get_mut(&POS).unwrap().slots_mut()[craft.grid] =
-            Some(ItemStack::new("minecraft:oak_log", 1));
-        QUICK_MOVE_LEFT.set(Some(2));
-        click(
-            game,
-            rx,
-            (RESULT as i32, 0, Input::QuickMove),
-            Vec::new(),
-            None,
-        );
-        assert_eq!(QUICK_MOVE_SOURCE.take(), Some(4));
-        let host = game.server.lan.as_ref().unwrap();
-        assert_eq!(
-            host.hub.view_slot(0, &game.world, RESULT),
-            Some(ItemStack::new("minecraft:oak_planks", 2))
-        );
+            // A subsequent input change invalidates the published result. Even before the next
+            // tick, a click reads the newly prepared result (one oak log makes four planks).
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .get_mut(&POS)
+                .unwrap()
+                .slots_mut()[craft.grid] = Some(ItemStack::new("minecraft:oak_log", 1));
+            QUICK_MOVE_LEFT.set(Some(2));
+            click(
+                game,
+                lp,
+                rx,
+                (RESULT as i32, 0, Input::QuickMove),
+                Vec::new(),
+                None,
+            );
+            assert_eq!(QUICK_MOVE_SOURCE.take(), Some(4));
+            let host = game.server.lan.as_ref().unwrap();
+            assert_eq!(
+                host.hub
+                    .view_slot(0, &lp.common.lv.world, RESULT, &game.server.players),
+                Some(ItemStack::new("minecraft:oak_planks", 2))
+            );
+        });
     });
 }
 
@@ -922,63 +1091,81 @@ fn quick_move_projection_failures_report_every_time_and_refuse_the_move() {
     log::set_max_level(log::LevelFilter::Warn);
 
     with_pot(|game, rx| {
-        let unknown = Some(ItemStack::new("pot:unregistered", 7));
-        link_pot(game);
-        MOVED.with(|moved| moved.borrow_mut().clear());
-        // The clicked stack comes from the link, not the pot. If it cannot cross the
-        // API boundary, neither the listener nor ordinary quick-move routing runs.
-        game.world
-            .block_entities
-            .get_mut(&LINK)
-            .unwrap()
-            .slots_mut()[0] = unknown.clone();
-        for _ in 0..2 {
-            click(
+        game.with_turn(|game, lp| {
+            let unknown = Some(ItemStack::new("pot:unregistered", 7));
+            link_pot(game, lp);
+            MOVED.with(|moved| moved.borrow_mut().clear());
+            // The clicked stack comes from the link, not the pot. If it cannot cross the
+            // API boundary, neither the listener nor ordinary quick-move routing runs.
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .get_mut(&LINK)
+                .unwrap()
+                .slots_mut()[0] = unknown.clone();
+            for _ in 0..2 {
+                click(
+                    game,
+                    lp,
+                    rx,
+                    (LINKED_SLOT as i32, 0, Input::QuickMove),
+                    Vec::new(),
+                    None,
+                );
+                assert_eq!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .get(&LINK)
+                        .unwrap()
+                        .slots()[0],
+                    unknown
+                );
+            }
+            assert!(MOVED.with(|moved| moved.borrow().is_empty()));
+            assert!(record(game).common.inventory.iter().all(Option::is_none));
+
+            // With a valid clicked stack, an unread row no longer vetoes a live subject loan.
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .get_mut(&LINK)
+                .unwrap()
+                .slots_mut()[0] = stone(7);
+            serve(
                 game,
-                rx,
-                (LINKED_SLOT as i32, 0, Input::QuickMove),
-                Vec::new(),
-                None,
+                lp,
+                &prediction(&[(0, stone(5)), (KEEPS, stone(1))], None),
             );
-            assert_eq!(
-                game.world.block_entities.get(&LINK).unwrap().slots()[0],
-                unknown
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .get_mut(&POS)
+                .unwrap()
+                .slots_mut()[SHOWN] = unknown.clone();
+            QUICK_MOVE_LEFT.set(Some(2));
+            QUICK_MOVE_CONSUME.set(Some(KEEPS));
+            click(game, lp, rx, (0, 0, Input::QuickMove), Vec::new(), None);
+            assert_eq!(QUICK_MOVE_SOURCE.take(), Some(5));
+            let slots = lp.common.lv.world.block_entities.get(&POS).unwrap().slots();
+            assert_eq!(slots[0], stone(2));
+            assert_eq!(slots[SHOWN], unknown);
+            assert_eq!(slots[KEEPS], None);
+            assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [0]);
+
+            let records = LOG.0.lock().unwrap();
+            assert_eq!(records.len(), 2, "{records:?}");
+            assert!(
+                records
+                    .iter()
+                    .all(|s| s.contains("clicked stack") && s.contains("UnknownItem")),
+                "{records:?}"
             );
-        }
-        assert!(MOVED.with(|moved| moved.borrow().is_empty()));
-        assert!(
-            game.server.lan.as_ref().unwrap().hub.guests[0]
-                .inventory
-                .iter()
-                .all(Option::is_none)
-        );
-
-        // With a valid clicked stack, an unread row no longer vetoes a live subject loan.
-        game.world
-            .block_entities
-            .get_mut(&LINK)
-            .unwrap()
-            .slots_mut()[0] = stone(7);
-        serve(game, &prediction(&[(0, stone(5)), (KEEPS, stone(1))], None));
-        game.world.block_entities.get_mut(&POS).unwrap().slots_mut()[SHOWN] = unknown.clone();
-        QUICK_MOVE_LEFT.set(Some(2));
-        QUICK_MOVE_CONSUME.set(Some(KEEPS));
-        click(game, rx, (0, 0, Input::QuickMove), Vec::new(), None);
-        assert_eq!(QUICK_MOVE_SOURCE.take(), Some(5));
-        let slots = game.world.block_entities.get(&POS).unwrap().slots();
-        assert_eq!(slots[0], stone(2));
-        assert_eq!(slots[SHOWN], unknown);
-        assert_eq!(slots[KEEPS], None);
-        assert_eq!(MOVED.with(|moved| moved.borrow().clone()), [0]);
-
-        let records = LOG.0.lock().unwrap();
-        assert_eq!(records.len(), 2, "{records:?}");
-        assert!(
-            records
-                .iter()
-                .all(|s| s.contains("clicked stack") && s.contains("UnknownItem")),
-            "{records:?}"
-        );
+        });
     });
 }
 
@@ -986,39 +1173,47 @@ fn quick_move_projection_failures_report_every_time_and_refuse_the_move() {
 #[ignore = "daily"]
 fn a_quick_move_without_menu_quick_move_asks_once() {
     with_pot_mod(false, |game, rx| {
-        // No listener: the game's routing asks alone, once for the clicked stack, as the
-        // prediction does, refused or not.
-        let (menu, client_asks, server_asks) =
-            asked_by_both(game, rx, (&[(0, stone(5))], None), (0, 0, Input::QuickMove));
-        assert_eq!(served(game), predicted(&menu));
-        assert_eq!(server_asks, client_asks);
-        // Reverse inventory traversal inserts into hotbar slot 8 (inventory index 8).
-        assert_eq!(menu.player_item(8).map(|s| s.count), Some(5));
-        assert_eq!(
-            times(&server_asks, (8, "minecraft:stone", 5)),
-            2,
-            "{server_asks:?}"
-        );
-        let from = SLOTS + 21;
-        let (menu, client_asks, server_asks) = asked_by_both(
-            game,
-            rx,
-            (&[(from, stone(5))], None),
-            (from as i32, 0, Input::QuickMove),
-        );
-        assert_eq!(menu.player_item(30), None);
-        assert_eq!(served(game), predicted(&menu));
-        assert_eq!(server_asks, client_asks);
-        assert_eq!(
-            times(&server_asks, (30, "minecraft:stone", 5)),
-            1,
-            "{server_asks:?}"
-        );
-        let action = (SHOWN as i32, 0, Input::QuickMove);
-        let (_, client_asks, server_asks) =
-            asked_by_both(game, rx, (&[(SHOWN, stone(5))], None), action);
-        assert_eq!(server_asks, client_asks);
-        assert_eq!(server_asks, [(SHOWN, "minecraft:stone".to_owned(), 5)]);
+        game.with_turn(|game, lp| {
+            // No listener: the game's routing asks alone, once for the clicked stack, as the
+            // prediction does, refused or not.
+            let (menu, client_asks, server_asks) = asked_by_both(
+                game,
+                lp,
+                rx,
+                (&[(0, stone(5))], None),
+                (0, 0, Input::QuickMove),
+            );
+            assert_eq!(served(game, lp), predicted(&menu));
+            assert_eq!(server_asks, client_asks);
+            // Reverse inventory traversal inserts into hotbar slot 8 (inventory index 8).
+            assert_eq!(menu.player_item(8).map(|s| s.count), Some(5));
+            assert_eq!(
+                times(&server_asks, (8, "minecraft:stone", 5)),
+                2,
+                "{server_asks:?}"
+            );
+            let from = SLOTS + 21;
+            let (menu, client_asks, server_asks) = asked_by_both(
+                game,
+                lp,
+                rx,
+                (&[(from, stone(5))], None),
+                (from as i32, 0, Input::QuickMove),
+            );
+            assert_eq!(menu.player_item(30), None);
+            assert_eq!(served(game, lp), predicted(&menu));
+            assert_eq!(server_asks, client_asks);
+            assert_eq!(
+                times(&server_asks, (30, "minecraft:stone", 5)),
+                1,
+                "{server_asks:?}"
+            );
+            let action = (SHOWN as i32, 0, Input::QuickMove);
+            let (_, client_asks, server_asks) =
+                asked_by_both(game, lp, rx, (&[(SHOWN, stone(5))], None), action);
+            assert_eq!(server_asks, client_asks);
+            assert_eq!(server_asks, [(SHOWN, "minecraft:stone".to_owned(), 5)]);
+        });
     });
 }
 
@@ -1026,168 +1221,170 @@ fn a_quick_move_without_menu_quick_move_asks_once() {
 #[ignore = "daily"]
 fn each_path_asks_the_rule_once_per_slot_and_stack_on_both_sides() {
     with_pot(|game, rx| {
-        let hotbar = SLOTS + 27;
-        let dirt = || Some(ItemStack::new("minecraft:dirt", 2));
-        let (stone5, dirt2) = (("minecraft:stone", 5), ("minecraft:dirt", 2));
-        // Pot slot 3 answers true, the shown slot refuses. Each row: the slots and cursor, the
-        // click, and how often vanilla's live `mayPickup` / `tryRemove` / `allowModification` /
-        // `mayPlace` / `getMaxStackSize` checks ask each (slot, item, count) on each side.
-        type Row = (
-            Vec<(usize, Option<ItemStack>)>,
-            Option<ItemStack>,
-            (i32, i32, Input),
-            Vec<(usize, (&'static str, u32), usize)>,
-        );
-        let rows: Vec<Row> = vec![
-            // Pickup with either button: `mayPickup` + `tryRemove` (`mayPickup`, `allowModification`).
-            (
-                vec![(3, stone(5))],
-                None,
-                (3, 0, Input::Pickup),
-                vec![(3, stone5, 4)],
-            ),
-            (
-                vec![(3, stone(5))],
-                None,
-                (3, 1, Input::Pickup),
-                vec![(3, stone5, 4)],
-            ),
-            (
-                vec![(SHOWN, stone(5))],
-                None,
-                (1, 0, Input::Pickup),
-                vec![(SHOWN, stone5, 1)],
-            ),
-            (
-                vec![(SHOWN, stone(5))],
-                None,
-                (1, 1, Input::Pickup),
-                vec![(SHOWN, stone5, 1)],
-            ),
-            // A matching cursor: `mayPickup` on held, then `mayPlace` and `safeInsert` on carried.
-            (
-                vec![(3, stone(5))],
-                stone(3),
-                (3, 0, Input::Pickup),
-                vec![(3, stone5, 1), (3, ("minecraft:stone", 3), 3)],
-            ),
-            (
-                vec![(SHOWN, stone(5))],
-                stone(3),
-                (1, 0, Input::Pickup),
-                vec![(SHOWN, stone5, 1), (SHOWN, ("minecraft:stone", 3), 0)],
-            ),
-            // Hotbar and offhand swaps; with both stacks present the hotbar's is asked for
-            // `mayPlace` and `getMaxStackSize`, unless the pickup is refused first.
-            (
-                vec![(3, stone(5))],
-                None,
-                (3, 0, Input::Swap),
-                vec![(3, stone5, 1)],
-            ),
-            (
-                vec![(3, stone(5)), (hotbar, dirt())],
-                None,
-                (3, 0, Input::Swap),
-                vec![(3, stone5, 1), (3, dirt2, 2)],
-            ),
-            (
-                vec![(3, stone(5))],
-                None,
-                (3, 40, Input::Swap),
-                vec![(3, stone5, 1)],
-            ),
-            (
-                vec![(SHOWN, stone(5))],
-                None,
-                (1, 0, Input::Swap),
-                vec![(SHOWN, stone5, 1)],
-            ),
-            (
-                vec![(SHOWN, stone(5)), (hotbar, dirt())],
-                None,
-                (1, 0, Input::Swap),
-                vec![(SHOWN, stone5, 1), (SHOWN, dirt2, 0)],
-            ),
-            (
-                vec![(SHOWN, stone(5))],
-                None,
-                (1, 40, Input::Swap),
-                vec![(SHOWN, stone5, 1)],
-            ),
-            // Throws of one and of all: `safeTake` -> `tryRemove` (`mayPickup`, `allowModification`).
-            (
-                vec![(3, stone(5))],
-                None,
-                (3, 0, Input::Throw),
-                vec![(3, stone5, 3)],
-            ),
-            (
-                vec![(3, stone(5))],
-                None,
-                (3, 1, Input::Throw),
-                vec![(3, stone5, 3)],
-            ),
-            (
-                vec![(SHOWN, stone(5))],
-                None,
-                (1, 0, Input::Throw),
-                vec![(SHOWN, stone5, 1)],
-            ),
-            (
-                vec![(SHOWN, stone(5))],
-                None,
-                (1, 1, Input::Throw),
-                vec![(SHOWN, stone5, 1)],
-            ),
-            // Pick-all on the refusing slot and on an empty one: each pass checks live `mayPickup`
-            // and `safeTake` calls `tryRemove`.
-            (
-                vec![(0, stone(3)), (SHOWN, stone(5))],
-                stone(1),
-                (1, 0, Input::PickupAll),
-                vec![(0, ("minecraft:stone", 3), 4), (SHOWN, stone5, 3)],
-            ),
-            (
-                vec![(0, stone(3)), (SHOWN, stone(5))],
-                stone(1),
-                (5, 0, Input::PickupAll),
-                vec![(0, ("minecraft:stone", 3), 4), (SHOWN, stone5, 2)],
-            ),
-            // The result slot onto a matching cursor, refused whole and taken whole.
-            (
-                vec![(RESULT, stone(10))],
-                stone(60),
-                (2, 0, Input::Pickup),
-                vec![
-                    (RESULT, ("minecraft:stone", 10), 4),
-                    (RESULT, ("minecraft:stone", 60), 1),
-                ],
-            ),
-            (
-                vec![(RESULT, stone(10))],
-                stone(50),
-                (2, 0, Input::Pickup),
-                vec![
-                    (RESULT, ("minecraft:stone", 10), 4),
-                    (RESULT, ("minecraft:stone", 50), 1),
-                ],
-            ),
-        ];
-        for (slots, carried, action, expected) in rows {
-            let (menu, client_asks, server_asks) =
-                asked_by_both(game, rx, (&slots, carried.clone()), action);
-            let row = format!("{action:?} {carried:?}");
-            assert_eq!(served(game), predicted(&menu), "{row}");
-            assert_eq!(server_asks, client_asks, "{row}");
-            for (slot, (item, count), n) in expected {
-                assert_eq!(
-                    times(&server_asks, (slot, item, count)),
-                    n,
-                    "{row} {server_asks:?}"
-                );
+        game.with_turn(|game, lp| {
+            let hotbar = SLOTS + 27;
+            let dirt = || Some(ItemStack::new("minecraft:dirt", 2));
+            let (stone5, dirt2) = (("minecraft:stone", 5), ("minecraft:dirt", 2));
+            // Pot slot 3 answers true, the shown slot refuses. Each row: the slots and cursor, the
+            // click, and how often vanilla's live `mayPickup` / `tryRemove` / `allowModification` /
+            // `mayPlace` / `getMaxStackSize` checks ask each (slot, item, count) on each side.
+            type Row = (
+                Vec<(usize, Option<ItemStack>)>,
+                Option<ItemStack>,
+                (i32, i32, Input),
+                Vec<(usize, (&'static str, u32), usize)>,
+            );
+            let rows: Vec<Row> = vec![
+                // Pickup with either button: `mayPickup` + `tryRemove` (`mayPickup`, `allowModification`).
+                (
+                    vec![(3, stone(5))],
+                    None,
+                    (3, 0, Input::Pickup),
+                    vec![(3, stone5, 4)],
+                ),
+                (
+                    vec![(3, stone(5))],
+                    None,
+                    (3, 1, Input::Pickup),
+                    vec![(3, stone5, 4)],
+                ),
+                (
+                    vec![(SHOWN, stone(5))],
+                    None,
+                    (1, 0, Input::Pickup),
+                    vec![(SHOWN, stone5, 1)],
+                ),
+                (
+                    vec![(SHOWN, stone(5))],
+                    None,
+                    (1, 1, Input::Pickup),
+                    vec![(SHOWN, stone5, 1)],
+                ),
+                // A matching cursor: `mayPickup` on held, then `mayPlace` and `safeInsert` on carried.
+                (
+                    vec![(3, stone(5))],
+                    stone(3),
+                    (3, 0, Input::Pickup),
+                    vec![(3, stone5, 1), (3, ("minecraft:stone", 3), 3)],
+                ),
+                (
+                    vec![(SHOWN, stone(5))],
+                    stone(3),
+                    (1, 0, Input::Pickup),
+                    vec![(SHOWN, stone5, 1), (SHOWN, ("minecraft:stone", 3), 0)],
+                ),
+                // Hotbar and offhand swaps; with both stacks present the hotbar's is asked for
+                // `mayPlace` and `getMaxStackSize`, unless the pickup is refused first.
+                (
+                    vec![(3, stone(5))],
+                    None,
+                    (3, 0, Input::Swap),
+                    vec![(3, stone5, 1)],
+                ),
+                (
+                    vec![(3, stone(5)), (hotbar, dirt())],
+                    None,
+                    (3, 0, Input::Swap),
+                    vec![(3, stone5, 1), (3, dirt2, 2)],
+                ),
+                (
+                    vec![(3, stone(5))],
+                    None,
+                    (3, 40, Input::Swap),
+                    vec![(3, stone5, 1)],
+                ),
+                (
+                    vec![(SHOWN, stone(5))],
+                    None,
+                    (1, 0, Input::Swap),
+                    vec![(SHOWN, stone5, 1)],
+                ),
+                (
+                    vec![(SHOWN, stone(5)), (hotbar, dirt())],
+                    None,
+                    (1, 0, Input::Swap),
+                    vec![(SHOWN, stone5, 1), (SHOWN, dirt2, 0)],
+                ),
+                (
+                    vec![(SHOWN, stone(5))],
+                    None,
+                    (1, 40, Input::Swap),
+                    vec![(SHOWN, stone5, 1)],
+                ),
+                // Throws of one and of all: `safeTake` -> `tryRemove` (`mayPickup`, `allowModification`).
+                (
+                    vec![(3, stone(5))],
+                    None,
+                    (3, 0, Input::Throw),
+                    vec![(3, stone5, 3)],
+                ),
+                (
+                    vec![(3, stone(5))],
+                    None,
+                    (3, 1, Input::Throw),
+                    vec![(3, stone5, 3)],
+                ),
+                (
+                    vec![(SHOWN, stone(5))],
+                    None,
+                    (1, 0, Input::Throw),
+                    vec![(SHOWN, stone5, 1)],
+                ),
+                (
+                    vec![(SHOWN, stone(5))],
+                    None,
+                    (1, 1, Input::Throw),
+                    vec![(SHOWN, stone5, 1)],
+                ),
+                // Pick-all on the refusing slot and on an empty one: each pass checks live `mayPickup`
+                // and `safeTake` calls `tryRemove`.
+                (
+                    vec![(0, stone(3)), (SHOWN, stone(5))],
+                    stone(1),
+                    (1, 0, Input::PickupAll),
+                    vec![(0, ("minecraft:stone", 3), 4), (SHOWN, stone5, 3)],
+                ),
+                (
+                    vec![(0, stone(3)), (SHOWN, stone(5))],
+                    stone(1),
+                    (5, 0, Input::PickupAll),
+                    vec![(0, ("minecraft:stone", 3), 4), (SHOWN, stone5, 2)],
+                ),
+                // The result slot onto a matching cursor, refused whole and taken whole.
+                (
+                    vec![(RESULT, stone(10))],
+                    stone(60),
+                    (2, 0, Input::Pickup),
+                    vec![
+                        (RESULT, ("minecraft:stone", 10), 4),
+                        (RESULT, ("minecraft:stone", 60), 1),
+                    ],
+                ),
+                (
+                    vec![(RESULT, stone(10))],
+                    stone(50),
+                    (2, 0, Input::Pickup),
+                    vec![
+                        (RESULT, ("minecraft:stone", 10), 4),
+                        (RESULT, ("minecraft:stone", 50), 1),
+                    ],
+                ),
+            ];
+            for (slots, carried, action, expected) in rows {
+                let (menu, client_asks, server_asks) =
+                    asked_by_both(game, lp, rx, (&slots, carried.clone()), action);
+                let row = format!("{action:?} {carried:?}");
+                assert_eq!(served(game, lp), predicted(&menu), "{row}");
+                assert_eq!(server_asks, client_asks, "{row}");
+                for (slot, (item, count), n) in expected {
+                    assert_eq!(
+                        times(&server_asks, (slot, item, count)),
+                        n,
+                        "{row} {server_asks:?}"
+                    );
+                }
             }
-        }
+        })
     });
 }
 
@@ -1195,17 +1392,24 @@ fn each_path_asks_the_rule_once_per_slot_and_stack_on_both_sides() {
 #[ignore = "daily"]
 fn a_refused_swap_keeps_both_stacks() {
     with_pot(|game, rx| {
-        let hotbar = SLOTS + 27;
-        let dirt = Some(ItemStack::new("minecraft:dirt", 2));
-        // An empty hotbar slot, one that holds dirt (both stacks present) and the empty off
-        // hand (button 40): no exchange.
-        for (other, button) in [(None, 0), (dirt, 0), (None, 40)] {
-            let held = [(SHOWN, stone(5)), (hotbar, other.clone())];
-            let (before, after, sent) =
-                refused(game, rx, (&held, None), (SHOWN as i32, button, Input::Swap));
-            assert_eq!(after, before, "{other:?} {button}");
-            assert!(sent.contains(&(SHOWN as i16, 5)), "{sent:?}");
-        }
+        game.with_turn(|game, lp| {
+            let hotbar = SLOTS + 27;
+            let dirt = Some(ItemStack::new("minecraft:dirt", 2));
+            // An empty hotbar slot, one that holds dirt (both stacks present) and the empty off
+            // hand (button 40): no exchange.
+            for (other, button) in [(None, 0), (dirt, 0), (None, 40)] {
+                let held = [(SHOWN, stone(5)), (hotbar, other.clone())];
+                let (before, after, sent) = refused(
+                    game,
+                    lp,
+                    rx,
+                    (&held, None),
+                    (SHOWN as i32, button, Input::Swap),
+                );
+                assert_eq!(after, before, "{other:?} {button}");
+                assert!(sent.contains(&(SHOWN as i16, 5)), "{sent:?}");
+            }
+        })
     });
 }
 
@@ -1213,20 +1417,27 @@ fn a_refused_swap_keeps_both_stacks() {
 #[ignore = "daily"]
 fn a_refused_throw_drops_nothing() {
     with_pot(|game, rx| {
-        let held = [(SHOWN, stone(5))];
-        // One item, and the whole stack (the control variant repeats while it takes).
-        for button in [0, 1] {
-            let dropped = game.entities.dropped.len();
-            let (before, after, sent) = refused(
-                game,
-                rx,
-                (&held, None),
-                (SHOWN as i32, button, Input::Throw),
-            );
-            assert_eq!(after, before, "{button}");
-            assert!(sent.contains(&(SHOWN as i16, 5)), "{sent:?}");
-            assert_eq!(game.entities.dropped.len(), dropped, "nothing was thrown");
-        }
+        game.with_turn(|game, lp| {
+            let held = [(SHOWN, stone(5))];
+            // One item, and the whole stack (the control variant repeats while it takes).
+            for button in [0, 1] {
+                let dropped = lp.common.lv.bodies.items.iter().len();
+                let (before, after, sent) = refused(
+                    game,
+                    lp,
+                    rx,
+                    (&held, None),
+                    (SHOWN as i32, button, Input::Throw),
+                );
+                assert_eq!(after, before, "{button}");
+                assert!(sent.contains(&(SHOWN as i16, 5)), "{sent:?}");
+                assert_eq!(
+                    lp.common.lv.bodies.items.iter().len(),
+                    dropped,
+                    "nothing was thrown"
+                );
+            }
+        })
     });
 }
 
@@ -1234,22 +1445,32 @@ fn a_refused_throw_drops_nothing() {
 #[ignore = "daily"]
 fn pick_all_on_a_refusing_slot_gathers_from_the_others_and_skips_it() {
     with_pot(|game, rx| {
-        // The double click lands on the shown slot, which refuses, then on an empty slot: either
-        // way the cursor gathers the stone of slot 0 and the shown slot keeps its own.
-        for clicked in [SHOWN, 5] {
-            let mut menu = prediction(&[(0, stone(3)), (SHOWN, stone(5))], stone(1));
-            serve(game, &menu);
-            menu.click(&game.menu_env(), clicked as i32, 0, Input::PickupAll)
+        game.with_turn(|game, lp| {
+            // The double click lands on the shown slot, which refuses, then on an empty slot: either
+            // way the cursor gathers the stone of slot 0 and the shown slot keeps its own.
+            for clicked in [SHOWN, 5] {
+                let mut menu = prediction(&[(0, stone(3)), (SHOWN, stone(5))], stone(1));
+                serve(game, lp, &menu);
+                menu.click(
+                    &game.menu_env(
+                        lp,
+                        &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                    ),
+                    clicked as i32,
+                    0,
+                    Input::PickupAll,
+                )
                 .unwrap();
-            assert_eq!(menu.slot(0), None);
-            assert_eq!(menu.slot(SHOWN).map(|s| s.count), Some(5));
-            assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(4));
-            let cursor = claim(game, 4);
-            let action = (clicked as i32, 0, Input::PickupAll);
-            let sent = click(game, rx, action, vec![(0, None)], cursor);
-            assert!(sent.is_empty(), "{sent:?}");
-            assert_eq!(served(game), predicted(&menu));
-        }
+                assert_eq!(menu.slot(0), None);
+                assert_eq!(menu.slot(SHOWN).map(|s| s.count), Some(5));
+                assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(4));
+                let cursor = claim(game, 4);
+                let action = (clicked as i32, 0, Input::PickupAll);
+                let sent = click(game, lp, rx, action, vec![(0, None)], cursor);
+                assert!(sent.is_empty(), "{sent:?}");
+                assert_eq!(served(game, lp), predicted(&menu));
+            }
+        })
     });
 }
 
@@ -1257,32 +1478,57 @@ fn pick_all_on_a_refusing_slot_gathers_from_the_others_and_skips_it() {
 #[ignore = "daily"]
 fn a_menu_part_keeps_a_slot_out_of_pick_all() {
     with_pot(|game, rx| {
-        // The pot keeps slot 0 out of a gather: a double click on an empty slot gathers the stone
-        // of slot 5 and leaves slot 0's, in the prediction and on the server alike.
-        PICK_ALL_KEEPS.set(Some(0));
-        PICK_ALL_ASKED.take();
-        let mut menu = prediction(&[(0, stone(3)), (5, stone(2))], stone(1));
-        serve(game, &menu);
-        menu.click(&game.menu_env(), 6, 0, Input::PickupAll)
+        game.with_turn(|game, lp| {
+            // The pot keeps slot 0 out of a gather: a double click on an empty slot gathers the stone
+            // of slot 5 and leaves slot 0's, in the prediction and on the server alike.
+            PICK_ALL_KEEPS.set(Some(0));
+            PICK_ALL_ASKED.take();
+            let mut menu = prediction(&[(0, stone(3)), (5, stone(2))], stone(1));
+            serve(game, lp, &menu);
+            menu.click(
+                &game.menu_env(
+                    lp,
+                    &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                ),
+                6,
+                0,
+                Input::PickupAll,
+            )
             .unwrap();
-        assert_eq!(menu.slot(0).map(|s| s.count), Some(3));
-        assert_eq!(menu.slot(5), None);
-        assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(3));
-        // The part heard the slots the gather would take, with the cursor gathering into.
-        let heard = PICK_ALL_ASKED.take();
-        assert!(heard.contains(&(0, 3, 1)), "{heard:?}");
-        assert!(heard.contains(&(5, 2, 1)), "{heard:?}");
-        let cursor = claim(game, 3);
-        let sent = click(game, rx, (6, 0, Input::PickupAll), vec![(5, None)], cursor);
-        assert!(sent.is_empty(), "{sent:?}");
-        assert_eq!(served(game), predicted(&menu));
-        // Without the part's refusal both slots are gathered.
-        PICK_ALL_KEEPS.set(None);
-        let mut menu = prediction(&[(0, stone(3)), (5, stone(2))], stone(1));
-        menu.click(&game.menu_env(), 6, 0, Input::PickupAll)
+            assert_eq!(menu.slot(0).map(|s| s.count), Some(3));
+            assert_eq!(menu.slot(5), None);
+            assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(3));
+            // The part heard the slots the gather would take, with the cursor gathering into.
+            let heard = PICK_ALL_ASKED.take();
+            assert!(heard.contains(&(0, 3, 1)), "{heard:?}");
+            assert!(heard.contains(&(5, 2, 1)), "{heard:?}");
+            let cursor = claim(game, 3);
+            let sent = click(
+                game,
+                lp,
+                rx,
+                (6, 0, Input::PickupAll),
+                vec![(5, None)],
+                cursor,
+            );
+            assert!(sent.is_empty(), "{sent:?}");
+            assert_eq!(served(game, lp), predicted(&menu));
+            // Without the part's refusal both slots are gathered.
+            PICK_ALL_KEEPS.set(None);
+            let mut menu = prediction(&[(0, stone(3)), (5, stone(2))], stone(1));
+            menu.click(
+                &game.menu_env(
+                    lp,
+                    &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                ),
+                6,
+                0,
+                Input::PickupAll,
+            )
             .unwrap();
-        assert_eq!((menu.slot(0), menu.slot(5)), (None, None));
-        assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(6));
+            assert_eq!((menu.slot(0), menu.slot(5)), (None, None));
+            assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(6));
+        });
     });
 }
 
@@ -1290,26 +1536,37 @@ fn a_menu_part_keeps_a_slot_out_of_pick_all() {
 #[ignore = "daily"]
 fn a_drag_that_ends_on_one_slot_is_a_pickup_click_and_asks() {
     with_pot(|game, rx| {
-        // Eight stone dragged onto a slot that takes stone but gives nothing up, holding five:
-        // the drag becomes a pickup click on it, which asks for its five and merges nothing.
-        let mut menu = prediction(&[(KEEPS, stone(5))], stone(8));
-        serve(game, &menu);
-        let before = predicted(&menu);
-        asked();
-        for (slot, button) in [(-999, 0), (KEEPS as i32, 1), (-999, 2)] {
-            menu.click(&game.menu_env(), slot, button, Input::QuickCraft)
+        game.with_turn(|game, lp| {
+            // Eight stone dragged onto a slot that takes stone but gives nothing up, holding five:
+            // the drag becomes a pickup click on it, which asks for its five and merges nothing.
+            let mut menu = prediction(&[(KEEPS, stone(5))], stone(8));
+            serve(game, lp, &menu);
+            let before = predicted(&menu);
+            asked();
+            for (slot, button) in [(-999, 0), (KEEPS as i32, 1), (-999, 2)] {
+                menu.click(
+                    &game.menu_env(
+                        lp,
+                        &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                    ),
+                    slot,
+                    button,
+                    Input::QuickCraft,
+                )
                 .unwrap();
-            click(
-                game,
-                rx,
-                (slot, button, Input::QuickCraft),
-                Vec::new(),
-                None,
-            );
-        }
-        assert_eq!(predicted(&menu), before);
-        assert_eq!(served(game), before);
-        assert!(asked().contains(&(KEEPS, "minecraft:stone".into(), 5)));
+                click(
+                    game,
+                    lp,
+                    rx,
+                    (slot, button, Input::QuickCraft),
+                    Vec::new(),
+                    None,
+                );
+            }
+            assert_eq!(predicted(&menu), before);
+            assert_eq!(served(game, lp), before);
+            assert!(asked().contains(&(KEEPS, "minecraft:stone".into(), 5)));
+        });
     });
 }
 
@@ -1317,29 +1574,41 @@ fn a_drag_that_ends_on_one_slot_is_a_pickup_click_and_asks() {
 #[ignore = "daily"]
 fn a_result_slot_gives_all_or_nothing_to_a_matching_cursor() {
     with_pot(|game, rx| {
-        // Ten stone in the result, sixty on the cursor: only four fit, so nothing is taken.
-        let held = [(RESULT, stone(10))];
-        let (before, after, _) = refused(
-            game,
-            rx,
-            (&held, stone(60)),
-            (RESULT as i32, 0, Input::Pickup),
-        );
-        assert_eq!(after, before);
-        // With room for all ten, the cursor takes them.
-        let mut menu = prediction(&held, stone(50));
-        serve(game, &menu);
-        menu.click(&game.menu_env(), RESULT as i32, 0, Input::Pickup)
+        game.with_turn(|game, lp| {
+            // Ten stone in the result, sixty on the cursor: only four fit, so nothing is taken.
+            let held = [(RESULT, stone(10))];
+            let (before, after, _) = refused(
+                game,
+                lp,
+                rx,
+                (&held, stone(60)),
+                (RESULT as i32, 0, Input::Pickup),
+            );
+            assert_eq!(after, before);
+            // With room for all ten, the cursor takes them.
+            let mut menu = prediction(&held, stone(50));
+            serve(game, lp, &menu);
+            menu.click(
+                &game.menu_env(
+                    lp,
+                    &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                ),
+                RESULT as i32,
+                0,
+                Input::Pickup,
+            )
             .unwrap();
-        assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(60));
-        click(
-            game,
-            rx,
-            (RESULT as i32, 0, Input::Pickup),
-            Vec::new(),
-            None,
-        );
-        assert_eq!(served(game), predicted(&menu));
+            assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(60));
+            click(
+                game,
+                lp,
+                rx,
+                (RESULT as i32, 0, Input::Pickup),
+                Vec::new(),
+                None,
+            );
+            assert_eq!(served(game, lp), predicted(&menu));
+        });
     });
 }
 
@@ -1347,22 +1616,33 @@ fn a_result_slot_gives_all_or_nothing_to_a_matching_cursor() {
 #[ignore = "daily"]
 fn an_ordinary_slot_gives_on_every_path_as_predicted() {
     with_pot(|game, rx| {
-        // Quick move, a hotbar and an off-hand swap, a throw of one and of all, on slot 0 that
-        // answers true: the server does what the prediction did.
-        for (button, input) in [
-            (0, Input::QuickMove),
-            (0, Input::Swap),
-            (40, Input::Swap),
-            (0, Input::Throw),
-            (1, Input::Throw),
-        ] {
-            let mut menu = prediction(&[(0, stone(5))], None);
-            serve(game, &menu);
-            menu.click(&game.menu_env(), 0, button, input).unwrap();
-            assert_ne!(menu.slot(0).map(|s| s.count), Some(5), "{button}");
-            click(game, rx, (0, button, input), Vec::new(), None);
-            assert_eq!(served(game), predicted(&menu), "{button}");
-        }
+        game.with_turn(|game, lp| {
+            // Quick move, a hotbar and an off-hand swap, a throw of one and of all, on slot 0 that
+            // answers true: the server does what the prediction did.
+            for (button, input) in [
+                (0, Input::QuickMove),
+                (0, Input::Swap),
+                (40, Input::Swap),
+                (0, Input::Throw),
+                (1, Input::Throw),
+            ] {
+                let mut menu = prediction(&[(0, stone(5))], None);
+                serve(game, lp, &menu);
+                menu.click(
+                    &game.menu_env(
+                        lp,
+                        &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                    ),
+                    0,
+                    button,
+                    input,
+                )
+                .unwrap();
+                assert_ne!(menu.slot(0).map(|s| s.count), Some(5), "{button}");
+                click(game, lp, rx, (0, button, input), Vec::new(), None);
+                assert_eq!(served(game, lp), predicted(&menu), "{button}");
+            }
+        })
     });
 }
 
@@ -1370,49 +1650,73 @@ fn an_ordinary_slot_gives_on_every_path_as_predicted() {
 #[ignore = "daily"]
 fn a_drag_and_a_creative_clone_never_ask_the_pickup_rule() {
     with_pot(|game, rx| {
-        // A drag of eight stone over slot 0, the shown slot (holding five) and slot 2: only
-        // placement and capacity are asked, each for the carried eight, never for the shown
-        // slot's five; the shown slot refuses, the other two take four each.
-        let mut menu = prediction(&[(SHOWN, stone(5))], stone(8));
-        serve(game, &menu);
-        asked();
-        for (slot, button) in [(-999, 0), (0, 1), (SHOWN as i32, 1), (3, 1), (-999, 2)] {
-            menu.click(&game.menu_env(), slot, button, Input::QuickCraft)
+        game.with_turn(|game, lp| {
+            // A drag of eight stone over slot 0, the shown slot (holding five) and slot 2: only
+            // placement and capacity are asked, each for the carried eight, never for the shown
+            // slot's five; the shown slot refuses, the other two take four each.
+            let mut menu = prediction(&[(SHOWN, stone(5))], stone(8));
+            serve(game, lp, &menu);
+            asked();
+            for (slot, button) in [(-999, 0), (0, 1), (SHOWN as i32, 1), (3, 1), (-999, 2)] {
+                menu.click(
+                    &game.menu_env(
+                        lp,
+                        &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                    ),
+                    slot,
+                    button,
+                    Input::QuickCraft,
+                )
                 .unwrap();
+                click(
+                    game,
+                    lp,
+                    rx,
+                    (slot, button, Input::QuickCraft),
+                    Vec::new(),
+                    None,
+                );
+            }
+            let asks = asked();
+            assert!(!asks.is_empty());
+            assert!(asks.iter().all(|(_, _, count)| *count == 8), "{asks:?}");
+            assert_eq!(served(game, lp), predicted(&menu));
+            assert_eq!(menu.slot(0).map(|s| s.count), Some(4));
+            assert_eq!(menu.slot(SHOWN).map(|s| s.count), Some(5));
+            assert_eq!(menu.slot(3).map(|s| s.count), Some(4));
+            // A creative clone of the shown slot fills the cursor and asks nothing.
+            let mut menu = prediction(&[(SHOWN, stone(5))], None);
+            menu.creative = true;
+            serve(game, lp, &menu);
+            let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+            game.server
+                .players
+                .get_mut(key)
+                .unwrap()
+                .mode_parts()
+                .set_mode(sunrise_core::game_mode::GameMode::Creative);
+            menu.click(
+                &game.menu_env(
+                    lp,
+                    &sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp),
+                ),
+                SHOWN as i32,
+                2,
+                Input::Clone,
+            )
+            .unwrap();
             click(
                 game,
+                lp,
                 rx,
-                (slot, button, Input::QuickCraft),
+                (SHOWN as i32, 2, Input::Clone),
                 Vec::new(),
                 None,
             );
-        }
-        let asks = asked();
-        assert!(!asks.is_empty());
-        assert!(asks.iter().all(|(_, _, count)| *count == 8), "{asks:?}");
-        assert_eq!(served(game), predicted(&menu));
-        assert_eq!(menu.slot(0).map(|s| s.count), Some(4));
-        assert_eq!(menu.slot(SHOWN).map(|s| s.count), Some(5));
-        assert_eq!(menu.slot(3).map(|s| s.count), Some(4));
-        // A creative clone of the shown slot fills the cursor and asks nothing.
-        let mut menu = prediction(&[(SHOWN, stone(5))], None);
-        menu.creative = true;
-        serve(game, &menu);
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .guests
-            .update(0, |guest| {
-                guest.game_mode = sunrise_sim::lan::guest::CREATIVE;
-            });
-        menu.click(&game.menu_env(), SHOWN as i32, 2, Input::Clone)
-            .unwrap();
-        click(game, rx, (SHOWN as i32, 2, Input::Clone), Vec::new(), None);
-        assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(64));
-        assert_eq!(served(game), predicted(&menu));
-        assert!(asked().is_empty());
+            assert_eq!(menu.carried.as_ref().map(|c| c.count), Some(64));
+            assert_eq!(served(game, lp), predicted(&menu));
+            assert!(asked().is_empty());
+        });
     });
 }
 
@@ -1420,53 +1724,84 @@ fn a_drag_and_a_creative_clone_never_ask_the_pickup_rule() {
 #[ignore = "daily"]
 fn quick_move_and_live_rules_see_the_same_prepared_result_until_the_grid_changes() {
     with_pot(|game, rx| {
-        let craft = ModCrafting {
-            grid: 5,
-            size: 2,
-            result: RESULT,
-        };
-        let input = stone(1);
-        let entity = game.world.block_entities.get_mut(&POS).unwrap();
-        entity.slots_mut()[0] = stone(8);
-        entity.slots_mut()[craft.grid] = input.clone();
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .guests
-            .update(0, |guest| {
-                let menu = guest.menu.as_mut().unwrap();
-                menu.mod_type = Some(Box::leak(Box::new(ModMenuType {
-                    crafting: Some(craft),
-                    ..pot_type().clone()
-                })));
-                menu.craft = Some(ModCraft {
-                    grid: vec![input, None, None, None],
-                    result: Some(ItemStack::new("minecraft:diamond", 1)),
+        game.with_turn(|game, lp| {
+            let craft = ModCrafting {
+                grid: 5,
+                size: 2,
+                result: RESULT,
+            };
+            let input = stone(1);
+            let entity = lp.common.lv.world.block_entities.get_mut(&POS).unwrap();
+            entity.slots_mut()[0] = stone(8);
+            entity.slots_mut()[craft.grid] = input.clone();
+            game.server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |guest| {
+                    let menu = guest.menu.as_mut().unwrap();
+                    menu.mod_type = Some(Box::leak(Box::new(ModMenuType {
+                        crafting: Some(craft),
+                        ..pot_type().clone()
+                    })));
+                    menu.craft = Some(ModCraft {
+                        grid: vec![input, None, None, None],
+                        result: Some(ItemStack::new("minecraft:diamond", 1)),
+                    });
                 });
-            });
-        let player = game.player(12).unwrap();
-        let menu = player.container_menu(game).unwrap();
-        let result = menu.slot(game, RESULT).unwrap().unwrap();
-        assert_eq!(
-            mod_api::__private::item_key_id(result.item()),
-            Some("minecraft:diamond")
-        );
-        assert_eq!(menu.slot_gives(game, 0), Some(false));
-        MOVED.with(|moved| moved.borrow_mut().clear());
-        click(game, rx, (0, 0, Input::QuickMove), vec![], None);
-        assert!(MOVED.with(|moved| moved.borrow().is_empty()));
-        assert_eq!(served(game)[0], Some(("minecraft:stone".to_owned(), 8)));
+            let player = game.player(lp, 12).unwrap();
+            let menu = player
+                .container_menu(&sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: game,
+                    lp: &*lp,
+                })
+                .unwrap();
+            let result = menu
+                .slot(
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                    RESULT,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                mod_api::__private::item_key_id(result.item()),
+                Some("minecraft:diamond")
+            );
+            assert_eq!(
+                menu.slot_gives(
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                    0
+                ),
+                Some(false)
+            );
+            MOVED.with(|moved| moved.borrow_mut().clear());
+            click(game, lp, rx, (0, 0, Input::QuickMove), vec![], None);
+            assert!(MOVED.with(|moved| moved.borrow().is_empty()));
+            assert_eq!(served(game, lp)[0], Some(("minecraft:stone".to_owned(), 8)));
 
-        // Before the next sync, the live grid crafts oak planks, not the old preview.
-        game.world.block_entities.get_mut(&POS).unwrap().slots_mut()[5] =
-            Some(ItemStack::new("minecraft:oak_log", 1));
-        assert_eq!(menu.slot_gives(game, 0), Some(true));
-        click(game, rx, (0, 0, Input::QuickMove), vec![], None);
-        assert!(MOVED.with(|moved| moved.borrow().as_slice() == [0]));
-        assert_eq!(served(game)[0], None);
+            // Before the next sync, the live grid crafts oak planks, not the old preview.
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .get_mut(&POS)
+                .unwrap()
+                .slots_mut()[5] = Some(ItemStack::new("minecraft:oak_log", 1));
+            assert_eq!(
+                menu.slot_gives(
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                    0
+                ),
+                Some(true)
+            );
+            click(game, lp, rx, (0, 0, Input::QuickMove), vec![], None);
+            assert!(MOVED.with(|moved| moved.borrow().as_slice() == [0]));
+            assert_eq!(served(game, lp)[0], None);
+        });
     });
 }
 
+use sunrise_gameplay_common::game::native_server::NativeServerGameExt1 as _;
 use sunrise_gameplay_common::game::tables::WorldTablesExt as _;

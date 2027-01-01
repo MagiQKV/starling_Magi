@@ -44,6 +44,7 @@ pub mod credits_respawn_tests {
     pub fn placed_guest(conn: u32, dim: Dim, at: [f64; 3]) -> (Guest, mpsc::Receiver<Out>) {
         let (tx, rx) = mpsc::channel();
         let mut guest = Guest::new(
+            sunrise_sim::lan::TestSlab::new().alloc(),
             Joined {
                 conn,
                 uuid: 330 + u128::from(conn),

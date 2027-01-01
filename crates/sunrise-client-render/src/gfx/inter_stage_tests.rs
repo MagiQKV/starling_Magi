@@ -105,6 +105,11 @@ fn composed() -> Vec<(&'static str, Vec<&'static str>, String)> {
             vec!["hdr.wgsl", "hdr_light.wgsl"],
             super::hdr::shader(),
         ),
+        (
+            "HUD",
+            vec!["map_tiles.wgsl", "hud.wgsl"],
+            crate::hud::HUD_SHADER.to_owned(),
+        ),
         ("terrain", vec!["terrain.wgsl"], super::terrain_shader()),
         (
             "stars",
@@ -131,6 +136,24 @@ fn composed() -> Vec<(&'static str, Vec<&'static str>, String)> {
             "prepared model",
             vec!["entity.wgsl", "prepared_model.wgsl"],
             entity.clone() + include_str!("../prepared_model.wgsl"),
+        ),
+        (
+            "GPU clouds",
+            vec!["entity.wgsl", "clouds_gpu_draw.wgsl"],
+            entity.clone() + include_str!("../clouds_gpu_draw.wgsl"),
+        ),
+        (
+            "improved transparency GPU clouds",
+            vec![
+                "entity.wgsl",
+                "oit.wgsl",
+                "oit_clouds.wgsl",
+                "clouds_gpu_draw.wgsl",
+            ],
+            entity.clone()
+                + include_str!("../oit.wgsl")
+                + include_str!("../oit_clouds.wgsl")
+                + include_str!("../clouds_gpu_draw.wgsl"),
         ),
         (
             "improved transparency clouds",

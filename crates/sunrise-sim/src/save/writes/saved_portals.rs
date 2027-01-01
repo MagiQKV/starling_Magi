@@ -13,7 +13,7 @@ pub(super) struct SavedPortals(Mutex<Kept>);
 /// written again doesn't keep what it read.
 #[derive(Default)]
 struct Kept {
-    chunks: crate::fast_hash::FxHashMap<(i32, i32), Arc<[BlockPos]>>,
+    chunks: crate::fast_hash::FxHashMap<(i32, i32), Arc<[BlockPos]>>, // LOOKUP
     writes: u64,
 }
 
@@ -32,6 +32,7 @@ impl SavedPortals {
         }
         if let Ok(mut kept) = self.0.lock() {
             kept.writes += 1;
+            // ORDER-FREE: iterates the argument, not the map
             for key in chunks {
                 kept.chunks.remove(&key);
             }

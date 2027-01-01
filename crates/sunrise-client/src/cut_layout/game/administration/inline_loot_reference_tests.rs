@@ -53,12 +53,17 @@ fn game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.set_allow_commands(true);
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 100.0, 8.5)));
-    game.world
+    game.with_turn(|game, lp| {game.set_allow_commands(true);
+    lp.common.pl.player.set_live(PlayerMotion::new(
+        game.motion,
+        Vec3::new(8.5, 100.0, 8.5),
+    ));
+    lp.common.lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.block_ticks
+    lp.common.lv
+        .block_ticks
         .add_empty_chunk(ChunkPos::new(0, 0))
         .unwrap();
     // The world's pack: one diamond, and no pools.
@@ -88,10 +93,10 @@ fn game<'a>(
         r#"{"enabled":["file/il"],"disabled":[]}"#,
     )
     .unwrap();
-    game.server.world_root = dir;
+    game.server.session.install_fixture_root(dir);
     let root = game.options.resources.clone();
     let stack = sunrise_gameplay::game::functions::pack_stack(
-        &game.server.world_root,
+        &game.server.session.fixture_root_path(),
         &root,
         &sunrise_assets::resource_source::ResourceSource::directory(root.clone()),
         &Default::default(),
@@ -100,14 +105,14 @@ fn game<'a>(
         &[],
     );
     game.server.world_tables.0 = game
-        .stage_world_tables(&stack, false, &root)
+        .stage_world_tables(lp, &stack, false, &root)
         .unwrap()
         .tables;
     game.load_server_loot();
     // As the world opens: its registries, with the packs' tables.
     game.build_registries();
-    assert!(game.run_command("gamemode survival"));
-    assert!(game.run_command("scoreboard objectives add il dummy"));
+    assert!(game.run_command(lp, "gamemode survival"));
+    assert!(game.run_command(lp, "scoreboard objectives add il dummy"));});
     game
 }
 
@@ -127,17 +132,24 @@ fn score(game: &sunrise_gameplay::game::ServerGame<'_>, name: &str) -> i32 {
 /// diamonds the player holds (cleared).
 fn give(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     table: &str,
 ) -> (bool, Option<String>, i32, i32, i32) {
     game.server.chat_capture = Some(Vec::new());
-    let ok = game.run_command(&format!("loot give @s loot {table}"));
+    let ok = game.run_command(lp, &format!("loot give @s loot {table}"));
     let said = game.server.chat_capture.take().unwrap_or_default();
-    assert!(game.run_command("scoreboard players set r il 31"));
-    assert!(game.run_command("scoreboard players set s il 31"));
-    let _ = game.run_command(&format!(
-        "execute store result score r il store success score s il run loot give @s loot {table}"
-    ));
-    let _ = game.run_command("execute store result score d il run clear @s minecraft:diamond");
+    assert!(game.run_command(lp, "scoreboard players set r il 31"));
+    assert!(game.run_command(lp, "scoreboard players set s il 31"));
+    let _ = game.run_command(
+        lp,
+        &format!(
+            "execute store result score r il store success score s il run loot give @s loot {table}"
+        ),
+    );
+    let _ = game.run_command(
+        lp,
+        "execute store result score d il run clear @s minecraft:diamond",
+    );
     (
         ok,
         said.first().map(sunrise_game_data::text::Text::plain),
@@ -153,12 +165,12 @@ fn an_inline_reference_to_a_missing_table_fails_the_parse() {
     let mut resources = None;
     let mut game = game(&mut resources);
     // The valid references run: one diamond each time, and nothing for the empty table.
-    let (ok, said, r, s, d) = give(&mut game, &reference("\"parity:il_one\""));
+    game.with_turn(|game, lp| {let (ok, said, r, s, d) = give(game, lp, &reference("\"parity:il_one\""));
     assert_eq!(
         (ok, said.as_deref(), r, s, d),
         (true, Some("Dropped 1 [Diamond]"), 1, 1, 2)
     );
-    let (ok, said, r, s, d) = give(&mut game, &reference("\"parity:il_empty\""));
+    let (ok, said, r, s, d) = give(game, lp, &reference("\"parity:il_empty\""));
     assert_eq!(
         (ok, said.as_deref(), r, s, d),
         (true, Some("Dropped 0 items"), 0, 1, 0)
@@ -170,7 +182,7 @@ fn an_inline_reference_to_a_missing_table_fails_the_parse() {
         "{pools:[{rolls:1,entries:[{type:\"minecraft:alternatives\",children:[{type:\"minecraft:loot_table\",value:\"parity:il_none\"}]}]}]}".to_owned(),
         reference(&reference("\"parity:il_none\"")),
     ] {
-        let (ok, said, r, s, d) = give(&mut game, &table);
+        let (ok, said, r, s, d) = give(game, lp, &table);
         assert_eq!(
             (ok, said.as_deref(), r, s, d),
             (false, Some(MISSING_MESSAGE), 31, 31, 0),
@@ -178,11 +190,11 @@ fn an_inline_reference_to_a_missing_table_fails_the_parse() {
         );
     }
     // The named table is unchanged.
-    let (ok, said, r, s, d) = give(&mut game, "parity:il_one");
+    let (ok, said, r, s, d) = give(game, lp, "parity:il_one");
     assert_eq!(
         (ok, said.as_deref(), r, s, d),
         (true, Some("Dropped 1 [Diamond]"), 1, 1, 2)
-    );
+    );});
 }
 
 /// Added controls (after the frozen baseline above). Valid references in a
@@ -197,23 +209,23 @@ fn inline_references_follow_the_codec_and_the_reloaded_registry() {
     let mut resources = None;
     let mut game = game(&mut resources);
     let child_one = "{pools:[{rolls:1,entries:[{type:\"minecraft:alternatives\",children:[{type:\"minecraft:loot_table\",value:\"parity:il_one\"}]}]}]}";
-    let (ok, said, r, s, d) = give(&mut game, child_one);
+    game.with_turn(|game, lp| {let (ok, said, r, s, d) = give(game, lp, child_one);
     assert_eq!(
         (ok, said.as_deref(), r, s, d),
         (true, Some("Dropped 1 [Diamond]"), 1, 1, 2)
     );
     let nested_empty = reference(&reference("\"parity:il_empty\""));
-    let (ok, said, r, s, d) = give(&mut game, &nested_empty);
+    let (ok, said, r, s, d) = give(game, lp, &nested_empty);
     assert_eq!(
         (ok, said.as_deref(), r, s, d),
         (true, Some("Dropped 0 items"), 0, 1, 0)
     );
     // [fail-before] Not in the registry yet.
     let late = reference("\"parity:il_late\"");
-    let (ok, _, r, s, d) = give(&mut game, &late);
+    let (ok, _, r, s, d) = give(game, lp, &late);
     assert_eq!((ok, r, s, d), (false, 31, 31, 0), "before /reload");
     // The pack gains the table and two functions; /reload refreshes both.
-    let pack = game.server.world_root.join("datapacks/il/data/parity");
+    let pack = game.server.session.fixture_root_path().join("datapacks/il/data/parity");
     std::fs::write(
         pack.join("loot_table/il_late.json"),
         r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#,
@@ -230,26 +242,26 @@ fn inline_references_follow_the_codec_and_the_reloaded_registry() {
         format!("loot give @s loot {late}\n"),
     )
     .unwrap();
-    assert!(game.run_command("reload"));
-    let (ok, said, r, s, d) = give(&mut game, &late);
+    assert!(game.run_command(lp, "reload"));
+    let (ok, said, r, s, d) = give(game, lp, &late);
     assert_eq!(
         (ok, said.as_deref(), r, s, d),
         (true, Some("Dropped 1 [Diamond]"), 1, 1, 2),
         "after /reload"
     );
-    assert!(game.run_command("function parity:il_good"));
-    assert!(game.run_command("execute store result score d il run clear @s minecraft:diamond"));
-    assert_eq!(score(&game, "d"), 1);
+    assert!(game.run_command(lp, "function parity:il_good"));
+    assert!(game.run_command(lp, "execute store result score d il run clear @s minecraft:diamond"));
+    assert_eq!(score(game, "d"), 1);
     // [fail-before] The function with the missing reference is not loaded.
     game.server.chat_capture = Some(Vec::new());
-    assert!(!game.run_command("function parity:il_bad"));
+    assert!(!game.run_command(lp, "function parity:il_bad"));
     let said = game.server.chat_capture.take().unwrap_or_default();
     assert_eq!(
         said.first()
             .map(sunrise_game_data::text::Text::plain)
             .as_deref(),
         Some("Unknown function parity:il_bad")
-    );
+    );});
 }
 
 #[test]
@@ -258,21 +270,27 @@ fn pack_functions_admit_inline_references_on_first_open() {
     let _publication = sunrise_sim::datapack_net::isolate_server_publication();
     let mut resources = None;
     let mut game = game(&mut resources);
-    let functions = game
-        .server
-        .world_root
-        .join("datapacks/il/data/parity/function");
-    std::fs::create_dir_all(&functions).unwrap();
-    std::fs::write(
-        functions.join("il_good.mcfunction"),
-        format!("loot give @s loot {}\n", reference("\"parity:il_one\"")),
-    )
-    .unwrap();
-    game.server.world_tables.0 = None;
-    game.open_world_datapacks(&[], None).unwrap();
-    assert!(game.run_command("function parity:il_good"));
-    assert!(game.run_command("execute store result score d il run clear @s minecraft:diamond"));
-    assert_eq!(score(&game, "d"), 1);
+    game.with_turn(|game, lp| {
+        let functions = game
+            .server
+            .session
+            .fixture_root_path()
+            .join("datapacks/il/data/parity/function");
+        std::fs::create_dir_all(&functions).unwrap();
+        std::fs::write(
+            functions.join("il_good.mcfunction"),
+            format!("loot give @s loot {}\n", reference("\"parity:il_one\"")),
+        )
+        .unwrap();
+        game.server.world_tables.0 = None;
+        game.open_world_datapacks(lp, &[], None).unwrap();
+        assert!(game.run_command(lp, "function parity:il_good"));
+        assert!(game.run_command(
+            lp,
+            "execute store result score d il run clear @s minecraft:diamond"
+        ));
+        assert_eq!(score(game, "d"), 1);
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

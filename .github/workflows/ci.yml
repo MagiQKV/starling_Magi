@@ -76,7 +76,7 @@ jobs:
           if [ "$HOSTED" = true ]; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
           fi
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          bash tools/ci/rustup_install.sh --profile minimal --component rustfmt --component clippy
       - uses: Swatinem/rust-cache@v2
         if: steps.rust.outputs.required != 'false' && runner.environment == 'github-hosted'
         with:
@@ -85,14 +85,15 @@ jobs:
       - name: Check formatting and lint
         if: steps.rust.outputs.required != 'false'
         run: |
-          cargo +stable fmt --all -- --check
-          find crates/sunrise-mod-api/src crates/sunrise-mod-vocab/src -name '*.rs' -print0 | xargs -0 rustup run stable rustfmt --edition 2024 --check --config skip_children=true
-          find crates/sunrise-gameplay-common/src crates/sunrise-gameplay/src crates/sunrise-client-gameplay/src crates/sunrise-client/src/cut_layout -name '*.rs' -print0 | xargs -0 rustup run stable rustfmt --edition 2024 --config skip_children=true --check
-          rustup run stable rustfmt --edition 2024 --check crates/sunrise-mod-api-gen/dispatch-tests/src/fixtures/*.rs crates/sunrise-mod-api-gen/dispatch-tests/src/fixtures/*/*.rs
+          cargo fmt --all -- --check
+          find crates/sunrise-mod-api/src crates/sunrise-mod-vocab/src -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024 --check --config skip_children=true
+          find crates/sunrise-gameplay-common/src crates/sunrise-gameplay/src crates/sunrise-client-gameplay/src crates/sunrise-client/src/cut_layout -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024 --config skip_children=true --check
+          rustfmt --edition 2024 --check crates/sunrise-mod-api-gen/dispatch-tests/src/fixtures/*.rs crates/sunrise-mod-api-gen/dispatch-tests/src/fixtures/*/*.rs
           # (Sunrise also formats crates/sunrise-mod-wasm/wire-loopback here; Starling has no wire-loopback.)
-          cargo +stable clippy --workspace --all-targets -- -D warnings
-          # The server build (released as sunrise-engine): the game without sound or controllers.
-          cargo +stable clippy -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
+          # The server builds: without sound or controllers, and with the extras (released as sunrise-engine).
+          cargo clippy -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features -- -D warnings
+          cargo clippy -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features --features sunrise-extras -- -D warnings
   verify:
     runs-on: ${{ vars.SELF_HOSTED_CI == 'all' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "playsunrise-ci"]') || 'ubuntu-latest' }}
     # Since sync 7 a full run took 43-47 minutes on GitHub's runners, so 45 cancelled half of them.
@@ -120,7 +121,7 @@ jobs:
           if [ "$HOSTED" = true ]; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
           fi
-          rustup toolchain install stable --profile minimal
+          bash tools/ci/rustup_install.sh --profile minimal
       # Starling: sunrise-client's lib test is one rustc of ~14 GiB (Cargo.toml's note); built beside
       # sunrise-client-lib's (~6 GiB) it filled the 16 GiB runner, which went silent ("lost communication", twice at
       # 74f9de7cd37, 29/11). Swap on the runner's temporary disk lets that peak through; without it the step goes on.
@@ -146,14 +147,14 @@ jobs:
       # these 4-core runners it was no faster (#4978).
       - name: Build the runtime holder test actor
         if: steps.rust.outputs.required != 'false'
-        run: cargo +stable build -p sunrise-mod-package --features runtime-process --example holder_actor
+        run: cargo build -p sunrise-mod-package --features runtime-process --example holder_actor
       - name: Test Rust core and voxel kernel correctness
         if: steps.rust.outputs.required != 'false'
         run: |
           # Starling: every failing test in one run, not just the first crate's, two at a time (all of them
           # at once lost the hosted runner, 27/11).
-          RUST_TEST_THREADS=2 cargo +stable test --workspace --lib --bins --tests --no-fail-fast
-          cargo +stable test --workspace --doc
+          RUST_TEST_THREADS=2 cargo test --workspace --lib --bins --tests --no-fail-fast
+          cargo test --workspace --doc
       # After the workspace is built: the audit reads sunrise-mod-vocab's generated signatures
       # from the build output, and refuses to pass without them.
       - name: Check generated mod API signatures

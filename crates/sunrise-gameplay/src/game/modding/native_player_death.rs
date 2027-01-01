@@ -7,7 +7,10 @@ pub mod tests {
     use mod_api::PlayerRef;
 
     /// Opens the game to a LAN host with one placed guest (UUID 123, conn 1).
-    pub fn add_guest(game: &mut crate::game::ServerGame<'_>) -> PlayerRef {
+    pub fn add_guest(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> PlayerRef {
         use sunrise_sim::lan::{NetConfig, hub::HubConfig};
 
         let settings = super::super::lan::LanSettings {
@@ -26,7 +29,6 @@ pub mod tests {
             hardcore: false,
             view_distance: 10,
             simulation_distance: 10,
-            dimension: "minecraft:overworld".into(),
             allow_flight: false,
             seed: 0,
             max_players: 2,
@@ -34,9 +36,22 @@ pub mod tests {
             levels: Default::default(),
             level_seeds: Default::default(),
         };
-        game.lan_host(settings, net, config).unwrap();
-        let guest = new_guest(1, 123);
-        game.server.lan.as_mut().unwrap().hub.guests.push(guest);
-        game.player(123).unwrap()
+        game.lan_host(lp, settings, net, config).unwrap();
+        let mut guest = new_guest(1, 123);
+        guest.player = sunrise_sim::lan::PlayerSlab::allocate(
+            &mut game.server.players,
+            sunrise_sim::lan::ActorIdentity {
+                conn: guest.conn,
+                uuid: guest.uuid,
+                entity_id: guest.entity_id,
+                fake: guest.is_fake(),
+                name: guest.name.as_str().into(),
+            },
+        )
+        .unwrap();
+        let lan = game.server.lan.as_mut().unwrap();
+        lan.hub.guests.push(guest, &mut game.server.players);
+        game.as_player(lp, 1, |_, _| {});
+        game.player(lp, 123).unwrap()
     }
 }

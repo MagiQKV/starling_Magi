@@ -25,12 +25,17 @@ const POS: (i32, i32, i32) = (0, 0, 0);
 
 impl crate::game::ClientGame<'_> {
     /// Run every case of `spec` ("CASES,OUTPUT") and write the results.
-    pub(in crate::game::client_side) fn screen_build_fixture(&mut self, spec: &str) -> Result<()> {
+    pub(in crate::game::client_side) fn screen_build_fixture(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        spec: &str,
+    ) -> Result<()> {
         let (input, output) = spec
             .split_once(',')
             .ok_or("SUNRISE_SCREEN_BUILD_FIXTURE=CASES,OUTPUT")?;
         // The container screens read their panel from the block at POS.
-        self.common
+        lp.common
+            .lv
             .world
             .chunks
             .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
@@ -38,7 +43,7 @@ impl crate::game::ClientGame<'_> {
         let mut out = std::io::BufWriter::new(std::fs::File::create(output)?);
         for line in text.lines() {
             let case: Value = serde_json::from_str(line)?;
-            match self.screen_build_case(&case) {
+            match self.screen_build_case(lp, &case) {
                 Ok(value) => writeln!(out, "{value}")?,
                 Err(e) => writeln!(out, "{}", serde_json::json!({"error": e.to_string()}))?,
             }
@@ -49,7 +54,11 @@ impl crate::game::ClientGame<'_> {
     /// One case's screen state (`kind`, rows, recipe book, window, scale) and
     /// the build that shows it: the panel, the origin, the slot boxes and the
     /// slot each cursor point hovers, as `VanillaScreenBuildOracle` prints them.
-    fn screen_build_case(&mut self, case: &Value) -> Result<Value> {
+    fn screen_build_case(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        case: &Value,
+    ) -> Result<Value> {
         let kind = case["kind"].as_str().ok_or("kind")?;
         let rows = case["rows"].as_u64().unwrap_or(3);
         let book = case["book"].as_bool().unwrap_or(false);
@@ -128,7 +137,7 @@ impl crate::game::ClientGame<'_> {
                 Some(cart) => {
                     use sunrise_level::command_block::{CommandBlock, Mode};
                     let block = CommandBlock::default();
-                    self.open_edit_screen(POS, cart.then_some(0), block, Mode::Redstone, false);
+                    self.open_edit_screen(lp, POS, cart.then_some(0), block, Mode::Redstone, false);
                     self.client.screen = Screen::CommandBlock;
                 }
             }
@@ -166,9 +175,9 @@ impl crate::game::ClientGame<'_> {
         // screen, with the block entity the menu shows.
         self.client.screen = Screen::Inventory;
         self.client.title.0 = None;
-        self.common.craft_size = 2;
-        self.common.container = None;
-        self.common.world.block_entities.clear();
+        lp.common.pl.craft_size = 2;
+        lp.common.pl.container = None;
+        lp.common.lv.world.block_entities.clear();
         self.common.level.recipe_book.open = [false; 4];
         let state = match kind {
             "chest" | "hopper" | "shulker" | "furnace" => {
@@ -199,12 +208,12 @@ impl crate::game::ClientGame<'_> {
                 } else {
                     BlockEntity::Chest(vec![None; slots])
                 };
-                self.common.world.block_entities.insert(POS, entity);
-                self.common.container = Some(POS);
+                lp.common.lv.world.block_entities.insert(POS, entity);
+                lp.common.pl.container = Some(POS);
                 state
             }
             "crafting" => {
-                self.common.craft_size = 3;
+                lp.common.pl.craft_size = 3;
                 self.common
                     .pack
                     .assets
@@ -221,7 +230,7 @@ impl crate::game::ClientGame<'_> {
                 .ok_or("air")?,
             other => return Err(format!("unknown screen {other}").into()),
         };
-        self.common.world.set(POS.0, POS.1, POS.2, state)?;
+        lp.common.lv.world.set(POS.0, POS.1, POS.2, state)?;
         let book_type = match kind {
             "furnace" => BookType::Furnace,
             _ => BookType::Crafting,
@@ -236,7 +245,7 @@ impl crate::game::ClientGame<'_> {
             },
         );
         let gui = GuiSize::new(window, scale, false);
-        let layout = self.container_layout(&batch);
+        let layout = self.container_layout(lp, &batch);
         // The frame's build, the way `observe_screen` makes it: the hit tests
         // and the panel readers below go through it.
         self.client.screen_state.0.build.sync(
@@ -250,8 +259,8 @@ impl crate::game::ClientGame<'_> {
         let Some(layout) = self.built_container(&batch) else {
             return Err("no build".into());
         };
-        let image = self.container_image(&batch);
-        let (ox, oy) = self.inventory_origin(&batch);
+        let image = self.container_image(lp, &batch);
+        let (ox, oy) = self.inventory_origin(lp, &batch);
         let mut slots: Vec<[i32; 2]> = layout
             .slots
             .iter()
@@ -262,7 +271,7 @@ impl crate::game::ClientGame<'_> {
         for point in case["points"].as_array().ok_or("points")? {
             let x = point[0].as_f64().ok_or("point x")? as f32;
             let y = point[1].as_f64().ok_or("point y")? as f32;
-            let hit = self.slot_at(&batch, x, y).map(|slot| {
+            let hit = self.slot_at(lp, &batch, x, y).map(|slot| {
                 let rect = layout
                     .slots
                     .iter()

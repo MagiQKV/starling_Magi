@@ -2,6 +2,7 @@
 //! family, sounds, baby dimensions and the per-class constants
 //! (`getMaxHeadXRot`, `getAmbientSoundInterval`, `getWaterSlowDown`...).
 use super::{Brain, Flags, anim::Anim};
+use crate::fast_hash::FxHashMap;
 
 impl super::MobType {
     /// The vanilla entity type whose class this type's mobs are: the type
@@ -1424,14 +1425,14 @@ pub fn vanilla_id(s: Species) -> &'static str {
 /// built once: the first definition with that name, as a scan of [`ALL`] finds it. None for
 /// another namespace and a name no definition has.
 pub fn of_vanilla_id(id: &str) -> Option<Species> {
-    static BY_NAME: std::sync::LazyLock<std::collections::HashMap<&'static str, Species>> =
+    static BY_NAME: std::sync::LazyLock<FxHashMap<&'static str, Species>> = // LOOKUP
         std::sync::LazyLock::new(|| {
-            let mut table = std::collections::HashMap::with_capacity(ALL.len());
-            for d in ALL {
-                table.entry(d.name).or_insert(d.species);
-            }
-            table
-        });
+                let mut table = FxHashMap::with_capacity_and_hasher(ALL.len(), Default::default()); // LOOKUP
+                for d in ALL {
+                    table.entry(d.name).or_insert(d.species);
+                }
+                table
+            });
     BY_NAME.get(id.strip_prefix("minecraft:")?).copied()
 }
 impl Def {

@@ -34,6 +34,8 @@ sunrise-threads = { path = "../sunrise-threads" }
 sunrise-world = { path = "../sunrise-world" }
 sunrise-sim = { path = "../sunrise-sim" }
 sunrise-level = { path = "../sunrise-level" }
+sunrise-entity-data = { path = "../sunrise-entity-data", optional = true }
+smallvec = { version = "1", features = ["const_new"] }
 
 [dev-dependencies]
 sunrise-core = { path = "../sunrise-core", features = ["test-support"] }
@@ -49,6 +51,7 @@ sunrise-threads = { path = "../sunrise-threads", features = ["test-allocation-co
 mod_api = { package = "sunrise-mod-vocab", path = "../sunrise-mod-vocab", features = ["testing"] }
 sunrise-items = { path = "../sunrise-items", features = ["test-support"] }
 sunrise-world = { path = "../sunrise-world", features = ["test-support"] }
+sunrise-entity-data = { path = "../sunrise-entity-data", features = ["test-support"] }
 
 
 [lints]
@@ -59,8 +62,10 @@ sunrise-game-discovery = { path = "../sunrise-game-discovery" }
 sunrise-mod-api-gen = { path = "../sunrise-mod-api-gen" }
 
 [features]
+# Sunrise's own commands (`/pregen`, a server's `sunrise-pregen`; docs/forking.md), for a server built with them.
+sunrise-extras = ["sunrise-command/sunrise-extras"]
 parity-fixtures = ["test-support", "dep:tempfile", "sunrise-core/test-support"]
 state-digest = ["sunrise-sim/state-digest"]
 rng-count = ["sunrise-core/rng-count"]
 net-trace = ["sunrise-sim/net-trace"]
-test-support = ["sunrise-gameplay-common/test-support", "sunrise-gameplay-common/test-owner-requests", "sunrise-game-data/test-language-publication", "sunrise-game-data/test-effect-registry", "sunrise-mod-runtime/test-work-count", "sunrise-threads/test-allocation-count", "sunrise-threads/test-game-dir", "mod_api/testing", "sunrise-items/test-support", "sunrise-world/test-support", "sunrise-sim/test-dry-side", "sunrise-sim/test-menu-validity", "sunrise-sim/test-mob-kind", "sunrise-sim/test-payload-probe", "sunrise-sim/test-publication-scope", "sunrise-sim/test-residency-observer", "sunrise-sim/test-still-clock", "sunrise-sim/test-support", "sunrise-level/test-support"]
+test-support = ["sunrise-gameplay-common/test-support", "sunrise-gameplay-common/test-owner-requests", "sunrise-game-data/test-language-publication", "sunrise-game-data/test-effect-registry", "sunrise-mod-runtime/test-work-count", "sunrise-threads/test-allocation-count", "sunrise-threads/test-game-dir", "mod_api/testing", "sunrise-items/test-support", "sunrise-world/test-support", "sunrise-sim/test-dry-side", "sunrise-sim/test-menu-validity", "sunrise-sim/test-mob-kind", "sunrise-sim/test-payload-probe", "sunrise-sim/test-publication-scope", "sunrise-sim/test-residency-observer", "sunrise-sim/test-still-clock", "sunrise-sim/test-support", "sunrise-level/test-support", "dep:sunrise-entity-data", "sunrise-entity-data/test-support"]

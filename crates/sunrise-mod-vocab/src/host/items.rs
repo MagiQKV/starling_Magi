@@ -52,6 +52,10 @@ pub trait ItemsHost {
     /// this side's language. An invalid stack is a [`TextFormError`].
     fn hover_name(&self, stack: &ItemStack) -> Result<Text, TextFormError>;
     /// Side: both.
+    /// `JukeboxSong::fromStack` for registered `minecraft:jukebox_song` entries on the current side (data packs included), returning `None` when absent, unknown, or unavailable.
+    #[decline_unavailable]
+    fn jukebox_song(&self, stack: &ItemStack) -> Option<JukeboxSongInfo>;
+    /// Side: both.
     /// Item `item`'s cooking-fuel burn time in ticks (`FuelValues.burnDuration` of its `cooking_fuel`
     /// component, the data pack's context int provider resolved), None where it is no fuel. Every
     /// condition in the provider reads false here, while the furnace evaluates `block/fast_cooking`
@@ -230,9 +234,7 @@ pub trait ItemsBackend {
         target: EntityRef,
         base_damage: f32,
     ) -> Option<f32>;
-    /// Side: server. `EnchantmentHelper.modifyKnockback` of the stack against `victim`, on copies
-    /// of the level's random and of the victim's own, without equipping the stack. None on a
-    /// client, which keeps no victim random.
+    /// Side: server. `EnchantmentHelper.modifyKnockback` on copies of level and victim RNGs without equipping the stack; `None` on clients or victims without a stored `Entity.random`.
     fn item_resource_modify_knockback(
         &self,
         stack: &ItemStack,

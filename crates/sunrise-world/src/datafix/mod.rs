@@ -231,7 +231,7 @@ pub fn update(root: Ty, data: &mut Tag, from: i32, to: i32) {
     tables::required(try_update(root, data, from, to));
 }
 
-fn try_update(root: Ty, data: &mut Tag, from: i32, to: i32) -> tables::Result {
+pub(crate) fn try_update(root: Ty, data: &mut Tag, from: i32, to: i32) -> tables::Result {
     if from >= to {
         return Ok(());
     }

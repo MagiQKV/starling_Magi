@@ -206,11 +206,7 @@ fn compact_output_uses_the_persistent_field_defaults() {
     );
 }
 
-/// A text player object's `properties` go through `ExtraCodecs.PROPERTY_MAP`
-/// (`profile_lookup::property_map_nbt`), and this decode keeps only a profile
-/// the codec accepts whole. Literal cases from the 26.3 codec: the old map
-/// form, an empty typed array as a map value (`NbtOps.getList` reads it as an
-/// empty list), and each refusal.
+/// Verifies text player `properties` decode whole through `profile_codec::property_map_nbt`.
 #[test]
 fn player_object_properties_decode_as_the_profile_codec_reads_them() {
     let reg = Registries::default();

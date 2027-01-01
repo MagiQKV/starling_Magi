@@ -1,0 +1,6 @@
+sunrise-gameplay game::server_side::entity_io::family_slot_tests::loaded_stand_frame_interaction_and_eye_publish_their_saved_slots lib daily resources
+sunrise-gameplay game::server_side::entity_io::family_slot_tests::loaded_painting_publishes_its_direction_and_variant lib daily resources
+sunrise-gameplay game::server_side::entity_io::family_slot_tests::ominous_spawner_publishes_its_item_on_spawn_and_load lib daily resources
+sunrise-gameplay game::server_side::entity_io::family_slot_tests::potion_clouds_publish_radius_and_potion_particle lib daily resources
+sunrise-gameplay game::server_side::entity_io::family_slot_tests::thrown_item_publishes_on_spawn_and_load_but_never_on_its_tick lib daily resources
+sunrise-gameplay game::server_side::entity_io::family_slot_tests::sync_family_slots_persists_item_orb_and_falling_slots lib daily resources

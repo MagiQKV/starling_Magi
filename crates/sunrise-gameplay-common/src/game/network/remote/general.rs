@@ -1,8 +1,16 @@
 pub trait GeneralGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// The declared type key of general row `id`: the level's own row, or on a client the
     /// one its server shows it.
-    fn general_kind(&self, id: u32) -> Option<&'static str> {
-        let slot = match self.entities.general.row(id) {
+    fn general_kind(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        id: u32,
+    ) -> Option<&'static str> {
+        let lv = &lp.common.lv;
+        let row = self
+            .side_entity_key_of_wire(lp, id)
+            .and_then(|key| lv.bodies.general.get(key));
+        let slot = match row {
             Some(row) => row.type_slot,
             None => self.side_remote_general_type_slot(id)?,
         };
@@ -19,7 +27,7 @@ pub mod tests {
 
     pub const FUEL_CODEC: mod_api::AttachmentSyncCodec<i32> = mod_api::AttachmentSyncCodec {
         encode: |n, _, _| Ok(Some([("n".into(), sunrise_core::nbt::Tag::Int(*n))].into())),
-        decode: |c, _| match c.get(&"n".into()) {
+        decode: |c, _| match c.get_str("n") {
             Some(sunrise_core::nbt::Tag::Int(n)) => Ok(*n),
             _ => Err(mod_api::AttachmentError::Decode),
         },
@@ -103,3 +111,5 @@ pub mod tests {
 }
 
 use crate::game::side_ops::mobs_rest::MobsRestSideGameExt as _;
+
+use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;

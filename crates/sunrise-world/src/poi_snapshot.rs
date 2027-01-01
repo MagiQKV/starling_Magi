@@ -1,7 +1,7 @@
 //! World-owned POI identities and compiled custom block-state membership.
 use super::{PoiType, saved_poi};
 use crate::chunk::BlockState;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// A POI identity scoped to one prepared snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,8 +33,8 @@ impl PoiIdentity {
 #[derive(Debug, Default)]
 pub struct PoiSnapshot {
     names: Vec<String>,
-    by_name: HashMap<String, u32>,
-    states: BTreeMap<BlockState, PoiIdentity>,
+    by_name: sunrise_core::fast_hash::FxHashMap<String, u32>, // LOOKUP
+    states: BTreeMap<BlockState, PoiIdentity>,                // LOOKUP
 }
 impl PoiSnapshot {
     /// Compile all custom types in canonical order before assigning their slots.
@@ -86,6 +86,7 @@ impl PoiSnapshot {
             index
         };
         let identity = PoiIdentity::Custom(index);
+        // ORDER-FREE: caller's sequence, not a hash collection
         for state in states {
             if let Some(old) = self.classify(&state)
                 && old != identity

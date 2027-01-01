@@ -92,7 +92,7 @@ mod tests {
     use sunrise_world::native_worldgen_hooks::WorldgenRandom;
     use sunrise_world::registry::BlockRegistry;
 
-    use native_worldgen_parts::PUBLISHING;
+    use native_worldgen_parts::{Publisher, publishing};
 
     const GRASS: EngineState = EngineState(1);
     const COARSE_DIRT: EngineState = EngineState(2);
@@ -166,7 +166,7 @@ mod tests {
 
     /// Publish `parts` resolved against `tags` with `registry`'s index, and an empty worldgen
     /// context.
-    fn publish(registry: &'static BlockRegistry, tags: &[(&str, &[&str])]) {
+    fn publish(publisher: &Publisher, registry: &'static BlockRegistry, tags: &[(&str, &[&str])]) {
         let tags = tags
             .iter()
             .map(|(tag, members)| {
@@ -183,7 +183,6 @@ mod tests {
             },
         )
         .unwrap();
-        native_worldgen_parts::publish(parts.as_ref(), &block_state::current().unwrap(), registry);
         let root = std::env::temp_dir().join("sunrise-tree-grow-no-settings");
         let load = LoadContext::new(
             DataLoadOrigin::ServerDataLoad,
@@ -191,11 +190,22 @@ mod tests {
             [],
         );
         sunrise_world::native_worldgen_hooks::publish_context(Arc::new(load.worldgen_context([])));
+        native_worldgen_parts::publish(
+            publisher,
+            parts.as_ref(),
+            &block_state::current().unwrap(),
+            registry,
+            Some(Arc::new(native_worldgen_parts::BlockTagTables::from_map(
+                &tags,
+            ))),
+            Arc::from([]),
+        );
     }
 
     #[test]
     fn the_soils_part_answers_from_the_published_tables_and_draws_from_the_tree() {
-        let _publishing = PUBLISHING.lock().unwrap_or_else(PoisonError::into_inner);
+        let _publishing = publishing();
+        let publisher = Publisher::default();
         let mods: Mods = vec![ModEntry::new("soil", Box::new(Soil))].into();
         let mut trunk = Trunk::default();
         let answer = mod_platform::testing::with_mods(mods.clone(), || {
@@ -204,8 +214,8 @@ mod tests {
                 BlockRegistry::from_facts_json(FACTS.as_bytes()).unwrap(),
             ));
             resolve_block_definitions(registry).unwrap();
-            publish(registry, &[]);
-            mod_api::__private::worldgen_feature(|| on_tree_grow(&mut trunk, [0, 63, 0]))
+            publish(&publisher, registry, &[]);
+            native_worldgen_parts::in_feature(|| on_tree_grow(&mut trunk, [0, 63, 0]))
         });
         assert_eq!(answer, Some(Some(COARSE_DIRT)));
         assert_eq!(trunk.draws, 1);
@@ -232,20 +242,30 @@ mod tests {
     impl BlockPart for Listening {
         fn on_tree_grow(
             &self,
-            _: &dyn WorldgenHost,
-            _: &mut OnTreeGrowEvent<'_>,
+            host: &dyn WorldgenHost,
+            event: &mut OnTreeGrowEvent<'_>,
         ) -> Option<Option<BlockState>> {
-            listen("key")
+            listen(match host.block_in_tag(event.state.block(), "dirt") {
+                Some(true) => "key:dirt",
+                Some(false) => "key:not_dirt",
+                None => "key:none",
+            })
         }
     }
     #[mod_api::sunrise_part]
     impl BlockPart for TagListening {
         fn on_tree_grow(
             &self,
-            _: &dyn WorldgenHost,
-            _: &mut OnTreeGrowEvent<'_>,
+            host: &dyn WorldgenHost,
+            event: &mut OnTreeGrowEvent<'_>,
         ) -> Option<Option<BlockState>> {
-            listen("tag")
+            listen(
+                match host.block_in_tag(event.state.block(), "minecraft:dirt") {
+                    Some(true) => "tag:dirt",
+                    Some(false) => "tag:not_dirt",
+                    None => "tag:none",
+                },
+            )
         }
     }
     struct KeyAndTag;
@@ -260,7 +280,8 @@ mod tests {
 
     #[test]
     fn the_published_key_and_tag_parts_answer_and_a_feature_keeps_its_tables() {
-        let _publishing = PUBLISHING.lock().unwrap_or_else(PoisonError::into_inner);
+        let _publishing = publishing();
+        let publisher = Publisher::default();
         let mods: Mods = vec![ModEntry::new("soils", Box::new(KeyAndTag))].into();
         mod_platform::testing::with_mods(mods.clone(), || {
             crate::game::api_values::install_parts(&mods).unwrap();
@@ -273,17 +294,25 @@ mod tests {
                 assert_eq!(on_tree_grow(&mut trunk, [0, 63, 0]), None);
                 assert_eq!(trunk.draws, 0);
             };
-            publish(registry, &[("minecraft:dirt", &["minecraft:grass_block"])]);
+            publish(
+                &publisher,
+                registry,
+                &[("minecraft:dirt", &["minecraft:grass_block"])],
+            );
             grow();
-            assert_eq!(heard(), ["key", "tag"]);
-            mod_api::__private::worldgen_feature(|| {
-                // A `/reload` drops grass from the tag while the feature runs.
-                publish(registry, &[("minecraft:dirt", &[])]);
+            assert_eq!(heard(), ["key:dirt", "tag:dirt"]);
+            native_worldgen_parts::in_feature(|| {
+                // A `/reload` drops grass from the tag while the feature runs; both Part dispatch and `block_in_tag` keep the pre-reload generation.
+                publish(&publisher, registry, &[("minecraft:dirt", &[])]);
                 grow();
-                assert_eq!(heard(), ["key", "tag"]);
+                assert_eq!(heard(), ["key:dirt", "tag:dirt"]);
             });
             grow();
-            assert_eq!(heard(), ["key"]);
+            assert_eq!(heard(), ["key:not_dirt"]);
+            native_worldgen_parts::in_feature(|| {
+                grow();
+                assert_eq!(heard(), ["key:not_dirt"]);
+            });
         });
     }
 

@@ -22,6 +22,15 @@ mod tests {
     use sunrise_gameplay_common::game::GameGameExt1;
     use sunrise_mod_runtime::attachments::AttachmentType;
 
+    fn guest_dead(game: &sunrise_gameplay::game::ServerGame<'_>, conn: u32) -> bool {
+        let key = sunrise_gameplay::game::server_side::Players::key_of(
+            game.server.lan.as_ref().unwrap(),
+            conn,
+        )
+        .unwrap();
+        game.server.players.get(key).unwrap().body_view().death.dead
+    }
+
     const VALUE: AttachmentType<i32> = AttachmentType {
         namespace: "clone",
         name: "unsaved",
@@ -154,7 +163,8 @@ mod tests {
                 Dim::Overworld.id()
             );
             assert_ne!(original_level, replacement_level);
-            assert_eq!(replacement.entity().position(host), Some([0.0; 3]));
+            let replacement_entity = replacement.body(&*host).unwrap().entity();
+            assert_eq!(replacement_entity.position(host), Some([0.0; 3]));
             let _ = replacement_level
                 .visit_online_players(host, &mut |found| {
                     assert_ne!(
@@ -169,7 +179,7 @@ mod tests {
             assert_eq!(replacement_data.get(&persisted), Some(&persisted_value));
             let mut replacement_count = 0;
             assert_eq!(
-                mod_api::LivingRef::new(replacement.entity()).visit_effects(host, &mut |_| {
+                mod_api::LivingRef::new(replacement_entity).visit_effects(host, &mut |_| {
                     replacement_count += 1;
                     std::ops::ControlFlow::Continue(())
                 }),
@@ -384,25 +394,30 @@ mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_guests(|game| {
-                game.options.dedicated = Some(Vec::new());
-                let dimension = if death { Dim::Nether } else { Dim::End };
-                game.enter_level(dimension).unwrap();
-                game.ui.rules.set(
-                    "keep_inventory",
-                    sunrise_game_data::gamerules::Value::Bool(keep),
-                );
-                let host = game.server.lan.as_mut().unwrap();
-                host.hub.guests.update(0, |guest| {
-                    guest.dimension = dimension.id().to_owned();
-                    guest.position = [7.0, 64.0, -9.0];
-                    guest.spawn = Some([3.5, 64.0, 5.5]);
-                    guest.dead = death;
-                    guest.health = if death { 0.0 } else { 13.0 };
-                    guest.xp_level = 7;
-                    guest
-                        .effects
-                        .list
-                        .push(sunrise_level::effects::EffectInstance::from_def(
+                game.with_turn(|game, lp| {
+                    game.options.dedicated = Some(Vec::new());
+                    let dimension = if death { Dim::Nether } else { Dim::End };
+                    game.set_root_dim(lp, dimension).unwrap();
+                    game.ui.rules.set(
+                        "keep_inventory",
+                        sunrise_game_data::gamerules::Value::Bool(keep),
+                    );
+                    let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                    // Respawn starts after death drops; keep-inventory leaves these intact.
+                    if !death || keep {
+                        let record = game.server.players.get_mut(key).unwrap();
+                        record.common.inventory[2] = Some(ItemStack::new("minecraft:diamond", 4));
+                        record.common.armor[3] = Some(ItemStack::new("minecraft:diamond_boots", 1));
+                        record.common.offhand = Some(ItemStack::new("minecraft:apple", 2));
+                    }
+                    let mut body = game.server.players.get_mut(key).unwrap().body_parts();
+                    body.body.set_position([7.0, 64.0, -9.0]);
+                    body.death.dead = death;
+                    body.body.set_health(if death { 0.0 } else { 13.0 });
+                    let record = game.server.players.get_mut(key).unwrap();
+                    record.common.experience.level = 7;
+                    record.common.potion_effects.list.push(
+                        sunrise_level::effects::EffectInstance::from_def(
                             sunrise_game_data::potions::effect_by_index(
                                 mod_api::__private::effect_index(
                                     mod_platform::__private::part_tests::effect_key(
@@ -414,78 +429,94 @@ mod tests {
                             .unwrap(),
                             200,
                             1,
-                        ));
-                    // Respawn starts after death drops; keep-inventory leaves these intact.
-                    if !death || keep {
-                        guest.inventory[2] = Some(ItemStack::new("minecraft:diamond", 4));
-                        guest.armor[3] = Some(ItemStack::new("minecraft:diamond_boots", 1));
-                        guest.offhand = Some(ItemStack::new("minecraft:apple", 2));
-                    }
+                        ),
+                    );
                     let mut neoforge_data = Compound::new();
                     neoforge_data.insert("outside".into(), Tag::Int(1));
                     neoforge_data.insert(
                         "PlayerPersisted".into(),
                         Tag::compound([("inside", Tag::Int(2))]),
                     );
-                    guest.saved = Some(Tag::compound([(
+                    record.server.data.persistent = Some(Tag::compound([(
                         "NeoForgeData",
                         Tag::Compound(neoforge_data),
                     )]));
-                });
-                let attachments = host.hub.guests.attachments_mut(12).unwrap();
-                let envelope = |value, copied| {
-                    let mut fields: Compound =
-                        [("value".into(), Tag::compound([("value", Tag::Int(value))]))].into();
-                    if copied {
-                        fields.insert("copy_on_death".into(), Tag::Byte(1));
+                    game.server.players.get_mut(key).unwrap().common.spawn =
+                        Some(sunrise_core::geometry::Vec3::new(3.5, 64.0, 5.5));
+                    let host = game.server.lan.as_mut().unwrap();
+                    host.hub.guests.update(0, |guest| {
+                        guest.dimension = dimension.id().to_owned();
+                    });
+                    let attachments = game
+                        .server
+                        .players
+                        .attachments_mut(host.hub.guest(12).unwrap().player)
+                        .unwrap();
+                    let envelope = |value, copied| {
+                        let mut fields: Compound =
+                            [("value".into(), Tag::compound([("value", Tag::Int(value))]))].into();
+                        if copied {
+                            fields.insert("copy_on_death".into(), Tag::Byte(1));
+                        }
+                        Tag::Compound(fields)
+                    };
+                    let opaque = envelope(59, true);
+                    let saved = Attachments::from_nbt(
+                        [
+                            (
+                                "clone".into(),
+                                Tag::compound([
+                                    ("retained", envelope(17, false)),
+                                    ("saved", envelope(31, true)),
+                                    ("memory_now", envelope(44, true)),
+                                ]),
+                            ),
+                            (
+                                "removed_package".into(),
+                                Tag::compound([("opaque", opaque.clone())]),
+                            ),
+                        ]
+                        .into(),
+                    );
+                    attachments.replace_contents(saved);
+                    VALUE.set(attachments, Holder::Level, 73).unwrap();
+                    if death {
+                        game.guest_respawn(lp, 12);
+                    } else {
+                        game.server
+                            .players
+                            .get_mut(key)
+                            .unwrap()
+                            .server
+                            .data
+                            .won_game = true;
+                        game.guest_respawn(lp, 12);
                     }
-                    Tag::Compound(fields)
-                };
-                let opaque = envelope(59, true);
-                let saved = Attachments::from_nbt(
-                    [
-                        (
-                            "clone".into(),
-                            Tag::compound([
-                                ("retained", envelope(17, false)),
-                                ("saved", envelope(31, true)),
-                                ("memory_now", envelope(44, true)),
-                            ]),
-                        ),
-                        (
-                            "removed_package".into(),
-                            Tag::compound([("opaque", opaque.clone())]),
-                        ),
-                    ]
-                    .into(),
-                );
-                attachments.replace_contents(saved);
-                VALUE.set(attachments, Holder::Level, 73).unwrap();
-                if death {
-                    game.guest_respawn(12);
-                } else {
-                    host.hub.update_guest(12, |guest| guest.won_game = true);
-                    game.guest_respawn(12);
-                }
-                let saved = Tag::Compound(
-                    game.server
-                        .lan
-                        .as_mut()
-                        .unwrap()
-                        .hub
-                        .guests
-                        .attachments_mut(12)
-                        .unwrap()
-                        .try_to_nbt(sunrise_mod_runtime::attachments::CodecContext::empty())
-                        .unwrap(),
-                );
-                assert_eq!(
-                    saved.get("removed_package").unwrap().get("opaque"),
-                    Some(&opaque)
-                );
-                assert_eq!(*heard.lock().unwrap(), 1);
-                assert_eq!(*observer_heard.lock().unwrap(), 1);
-                assert!(game.player_state.cloning_players.is_empty());
+                    let saved = Tag::Compound(
+                        game.server
+                            .players
+                            .attachments_mut(
+                                game.server
+                                    .lan
+                                    .as_ref()
+                                    .unwrap()
+                                    .hub
+                                    .guest(12)
+                                    .unwrap()
+                                    .player,
+                            )
+                            .unwrap()
+                            .try_to_nbt(sunrise_mod_runtime::attachments::CodecContext::empty())
+                            .unwrap(),
+                    );
+                    assert_eq!(
+                        saved.get("removed_package").unwrap().get("opaque"),
+                        Some(&opaque)
+                    );
+                    assert_eq!(*heard.lock().unwrap(), 1);
+                    assert_eq!(*observer_heard.lock().unwrap(), 1);
+                    assert!(game.player_state.cloning_players.is_empty());
+                });
             });
         });
     }
@@ -529,10 +560,12 @@ mod tests {
     fn unsubscribed_clone_does_not_capture() {
         mod_platform::testing::with_mods(Vec::<mod_api::ModEntry>::new().into(), || {
             with_guests(|game| {
-                assert!(
-                    game.retain_original_player(12, Attachments::default())
-                        .is_none()
-                );
+                game.with_turn(|game, lp| {
+                    assert!(
+                        game.retain_original_player(lp, 12, Attachments::default())
+                            .is_none()
+                    );
+                });
             });
         });
     }
@@ -675,32 +708,37 @@ mod tests {
                 .into();
                 mod_platform::testing::with_mods(mods, || {
                     with_guests(|game| {
+                        game.with_turn(|game, lp| {
                         game.options.dedicated = Some(Vec::new());
                         let dim = if death { Dim::Overworld } else { Dim::End };
-                        game.enter_level(dim).unwrap();
-                        game.server.streaming.insert_remote(
-                            &mut game.common.world,
+                        game.set_root_dim(lp, dim).unwrap();
+                        lp.lv.streaming.insert_remote(
+                            &mut lp.common.lv.world,
                             sunrise_level::chunk::Chunk::empty(0, 0),
                         );
                         if !death {
                             assert!(
-                                game.set_state_named([0, 64, 0], "minecraft:end_portal", &[])
+                                game.set_state_named(lp, [0, 64, 0], "minecraft:end_portal", &[])
                                     .unwrap()
                             );
                         }
+                        let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                        game.server.players.get_mut(key).unwrap().server.craft2[0] =
+                            Some(ItemStack::new("minecraft:oak_planks", 5));
+                        let mut body = game.server.players.get_mut(key).unwrap().body_parts();
+                        body.body.set_position([0.5, 64.0, 0.5]);
+                        body.death.dead = death;
+                        body.body.set_health(if death { 0.0 } else { 20.0 });
+                        game.server.players.get_mut(key).unwrap().common.spawn =
+                            Some(sunrise_core::geometry::Vec3::new(3.5, 64.0, 5.5));
                         let host = game.server.lan.as_mut().unwrap();
                         host.hub.guests.update(0, |guest| {
                             guest.dimension = dim.id().to_owned();
-                            guest.position = [0.5, 64.0, 0.5];
-                            guest.spawn = Some([3.5, 64.0, 5.5]);
-                            guest.craft_grid[0] = Some(ItemStack::new("minecraft:oak_planks", 5));
-                            guest.dead = death;
-                            guest.health = if death { 0.0 } else { 20.0 };
                         });
-                        let attachments = host.hub.guests.attachments_mut(12).unwrap();
+                        let attachments = game.server.players.attachments_mut(host.hub.guest(12).unwrap().player).unwrap();
                         VALUE.set(attachments, Holder::Level, 19).unwrap();
                         RETAINED.set(attachments, Holder::Level, 17).unwrap();
-                        game.bind_player_attachments(12, false);
+                        game.bind_player_attachments(lp, 12, false);
                         let index = game.attachment_indexes[&dim].clone();
                         let rows = index.lock().unwrap().snapshot_named("clone", "retained");
                         let batch: mod_api::AttachmentBatch =
@@ -709,29 +747,30 @@ mod tests {
                         let query = batch.query(&key).unwrap();
                         let old = query.iter().try_next().unwrap().unwrap();
                         let token = old.write_token();
-                        assert_eq!(game.attachment_validate_write(token.clone()), Ok(()));
+                        assert_eq!(game.attachment_validate_write(&lp.common, token.clone()), Ok(()));
                         *source.lock().unwrap() = Some((index, token));
-                        game.lan_open_crafting(12, [0, 64, 0]);
-                        let host = game.server.lan.as_mut().unwrap();
-                        host.menus
-                            .get_mut(&12)
-                            .unwrap()
+                        game.lan_open_crafting(lp, 12, [0, 64, 0]);
+                        game.guest_menus_mut(lp, 12).unwrap()
                             .crafting
                             .table
                             .as_mut()
                             .unwrap()
                             .2
                             .load_slot(1, Some(ItemStack::new("minecraft:stick", 3)));
-                        host.hub.guests.update(0, |guest| {
-                            guest.carried = Some(ItemStack::new("minecraft:apple", 2));
-                        });
+                        let player_key = sunrise_gameplay::game::server_side::Players::key_of(
+                            game.server.lan.as_ref().unwrap(),
+                            12,
+                        )
+                        .unwrap();
+                        game.server.players.get_mut(player_key).unwrap().common.carried =
+                            Some(ItemStack::new("minecraft:apple", 2));
                         if death {
-                            game.guest_respawn(12);
-                            let mut drops: Vec<_> = game
-                                .entities
-                                .dropped
+                            game.guest_respawn(lp, 12);
+                            let mut drops: Vec<_> = lp.common.lv
+                                .bodies
+                                .items
                                 .iter()
-                                .map(|item| (item.stack.item.to_string(), item.stack.count))
+                                .map(|(_, item)| (item.stack.item.to_string(), item.stack.count))
                                 .collect();
                             drops.sort();
                             assert_eq!(
@@ -743,31 +782,55 @@ mod tests {
                                 ]
                             );
                             assert_eq!(
-                                issued(&VALUE).get(game, Holder::Player(12), Clone::clone),
+                                issued(&VALUE).get(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, Holder::Player(12), Clone::clone),
                                 Ok(999),
                                 "the old UUID checkpoint must not overwrite the clone listener's write"
                             );
                             assert_eq!(
-                                issued(&RETAINED).get(game, Holder::Player(12), Clone::clone),
+                                issued(&RETAINED).get(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, Holder::Player(12), Clone::clone),
                                 Ok(77)
                             );
                         } else {
-                            game.handle_server_portal(12);
-                            assert!(game.command_guest(12).unwrap().won_game);
+                            game.handle_server_portal(lp, 12);
+                            let won_key = sunrise_gameplay::game::server_side::Players::key_of(
+                                game.server.lan.as_ref().unwrap(),
+                                12,
+                            )
+                            .unwrap();
+                            assert!(game.server.players.get(won_key).unwrap().server.data.won_game);
                             assert_eq!(*closed.lock().unwrap(), 1, "menu closes at credits entry");
                             assert_eq!(*cloned.lock().unwrap(), 0);
                             let guest = game.command_guest(12).unwrap();
                             assert!(!guest.placed && guest.respawning);
-                            let before = guest.motion.as_ref().map(|m| m.health.tick_count);
-                            game.tick_guests();
+                            let tick_count = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+                                let key = sunrise_gameplay::game::server_side::Players::key_of(
+                                    game.server.lan.as_ref().unwrap(),
+                                    12,
+                                )
+                                .unwrap();
+                                game.server
+                                    .players
+                                    .get(key)
+                                    .unwrap()
+                                    .body_view()
+                                    .body
+                                    .motion()
+                                    .map(|m| m.health.tick_count)
+                            };
+                            let before = tick_count(game);
+                            game.tick_guests(lp);
                             let guest = game.command_guest(12).unwrap();
-                            assert_eq!(guest.motion.as_ref().map(|m| m.health.tick_count), before);
-                            assert!(!game.server.lan.as_ref().unwrap().hub.here(guest));
-                            game.guest_respawn(12);
+                            assert_eq!(tick_count(game), before);
+                            assert!(!game.server.lan.as_ref().unwrap().hub.here(lp.lv.hub_level(), guest));
+                            game.guest_respawn(lp, 12);
                         }
                         let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
                         assert_eq!(
-                            guest
+                            game.server
+                                .players
+                                .get(guest.player)
+                                .unwrap()
+                                .common
                                 .inventory
                                 .iter()
                                 .flatten()
@@ -777,6 +840,7 @@ mod tests {
                         );
                         assert_eq!(*closed.lock().unwrap(), 1);
                         assert_eq!(*cloned.lock().unwrap(), 1);
+                    });
                     });
                 });
             }
@@ -838,58 +902,74 @@ mod tests {
                 .into();
                 mod_platform::testing::with_mods(mods, || {
                     with_guests(|game| {
-                        game.options.dedicated = Some(Vec::new());
-                        game.level.world_spawn = Some([0, 100, 0]);
-                        assert!(game.ui.rules.set_string("respawn_radius", "0"));
-                        if missing {
-                            for x in -2..=2 {
-                                for z in -2..=2 {
-                                    game.server
-                                        .streaming
-                                        .insert_remote(&mut game.common.world, Chunk::empty(x, z));
+                        game.with_turn(|game, lp| {
+                            game.options.dedicated = Some(Vec::new());
+                            game.level.world_spawn = Some([0, 100, 0]);
+                            assert!(game.ui.rules.set_string("respawn_radius", "0"));
+                            if missing {
+                                for x in -2..=2 {
+                                    for z in -2..=2 {
+                                        lp.lv.streaming.insert_remote(
+                                            &mut lp.common.lv.world,
+                                            Chunk::empty(x, z),
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                            g.dead = true;
-                            g.health = 0.0;
-                            g.spawn = (!missing).then_some([7.5, 64.0, 5.5]);
-                            g.respawn_elsewhere = missing.then(|| {
+                            let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                            let mut body = game.server.players.get_mut(key).unwrap().body_parts();
+                            body.death.dead = true;
+                            body.body.set_health(0.0);
+                            let record = game.server.players.get_mut(key).unwrap();
+                            record.common.spawn = (!missing)
+                                .then(|| sunrise_core::geometry::Vec3::new(7.5, 64.0, 5.5));
+                            record.server.respawn.saved = missing.then(|| {
                                 (Dim::Nether.id().to_owned(), [0, 100, 0], 0.0, 0.0, false)
                             });
-                        });
-                        game.enter_level(Dim::End).unwrap();
-                        let player = game.player(12).unwrap();
-                        player.respawn(game).unwrap();
-                        assert_eq!(game.dim, Dim::End, "the caller's tick level is restored");
-                        if missing {
-                            assert!(
-                                heard.lock().unwrap().is_empty(),
-                                "do not clone before checking the Nether point"
+                            game.set_root_dim(lp, Dim::End).unwrap();
+                            let player = game.player(lp, 12).unwrap();
+                            player
+                                .respawn(&mut sunrise_gameplay::game::server_side::ServerAt {
+                                    g: game,
+                                    lp,
+                                })
+                                .unwrap();
+                            assert_eq!(
+                                lp.common.lv.dim(),
+                                Dim::End,
+                                "the caller's tick level is restored"
                             );
-                            game.enter_level(Dim::Nether).unwrap();
-                            for x in -2..=2 {
-                                for z in -2..=2 {
-                                    game.server
-                                        .streaming
-                                        .insert_remote(&mut game.common.world, Chunk::empty(x, z));
-                                }
-                            }
-                            game.tick_server_travel();
-                        }
-                        let wanted = if missing { Dim::End } else { Dim::Overworld };
-                        assert_eq!(*heard.lock().unwrap(), [wanted.id().to_owned()]);
-                        let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
-                        assert_eq!(guest.dimension, wanted.id());
-                        assert_eq!(
-                            guest.position,
                             if missing {
-                                [2.5, 90.0, 4.5]
-                            } else {
-                                [7.5, 64.0, 5.5]
+                                assert!(
+                                    heard.lock().unwrap().is_empty(),
+                                    "do not clone before checking the Nether point"
+                                );
+                                game.set_root_dim(lp, Dim::Nether).unwrap();
+                                for x in -2..=2 {
+                                    for z in -2..=2 {
+                                        lp.lv.streaming.insert_remote(
+                                            &mut lp.common.lv.world,
+                                            Chunk::empty(x, z),
+                                        );
+                                    }
+                                }
+                                game.tick_server_travel(lp);
                             }
-                        );
-                        assert!(!guest.dead);
+                            let wanted = if missing { Dim::End } else { Dim::Overworld };
+                            assert_eq!(*heard.lock().unwrap(), [wanted.id().to_owned()]);
+                            let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                            assert_eq!(guest.dimension, wanted.id());
+                            let body = game.server.players.get(key).unwrap().body_view();
+                            assert_eq!(
+                                body.body.position(),
+                                if missing {
+                                    [2.5, 90.0, 4.5]
+                                } else {
+                                    [7.5, 64.0, 5.5]
+                                }
+                            );
+                            assert!(!body.death.dead);
+                        });
                     })
                 });
             }
@@ -917,38 +997,55 @@ mod tests {
             let mods = vec![mod_api::ModEntry::new("clone", Box::new(DeclareOnly))].into();
             mod_platform::testing::with_mods(mods, || {
                 with_guests(|game| {
-                    game.options.dedicated = Some(Vec::new());
-                    game.enter_level(Dim::End).unwrap();
-                    let host = game.server.lan.as_mut().unwrap();
-                    host.hub.guests.update(0, |guest| {
-                        guest.dimension = Dim::End.id().to_owned();
-                        guest.spawn = Some([3.5, 64.0, 5.5]);
-                    });
-                    let attachments = host.hub.guests.attachments_mut(12).unwrap();
-                    VALUE.set(attachments, Holder::Level, 73).unwrap();
-                    SAVED.set(attachments, Holder::Level, 31).unwrap();
-                    RETAINED.set(attachments, Holder::Level, 17).unwrap();
-                    host.hub.update_guest(12, |guest| guest.won_game = true);
-                    game.guest_respawn(12);
+                    game.with_turn(|game, lp| {
+                        game.options.dedicated = Some(Vec::new());
+                        game.set_root_dim(lp, Dim::End).unwrap();
+                        let spawn_key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                        game.server.players.get_mut(spawn_key).unwrap().common.spawn =
+                            Some(sunrise_core::geometry::Vec3::new(3.5, 64.0, 5.5));
+                        let host = game.server.lan.as_mut().unwrap();
+                        host.hub.guests.update(0, |guest| {
+                            guest.dimension = Dim::End.id().to_owned();
+                        });
+                        let attachments = game
+                            .server
+                            .players
+                            .attachments_mut(host.hub.guest(12).unwrap().player)
+                            .unwrap();
+                        VALUE.set(attachments, Holder::Level, 73).unwrap();
+                        SAVED.set(attachments, Holder::Level, 31).unwrap();
+                        RETAINED.set(attachments, Holder::Level, 17).unwrap();
+                        let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                        game.server
+                            .players
+                            .get_mut(key)
+                            .unwrap()
+                            .server
+                            .data
+                            .won_game = true;
+                        game.guest_respawn(lp, 12);
 
-                    let host: &mut dyn ServerHost = game;
-                    assert_eq!(issued(&VALUE).has(host, Holder::Player(12)), Ok(false));
-                    assert_eq!(
-                        issued(&SAVED).with_decoded(host, Holder::Player(12), |v| v.copied()),
-                        Ok(None)
-                    );
-                    assert_eq!(
-                        issued(&SAVED).get(host, Holder::Player(12), Clone::clone),
-                        Ok(31)
-                    );
-                    assert_eq!(
-                        issued(&RETAINED).with_decoded(host, Holder::Player(12), |v| v.copied()),
-                        Ok(None)
-                    );
-                    assert_eq!(
-                        issued(&RETAINED).get(host, Holder::Player(12), Clone::clone),
-                        Ok(17)
-                    );
+                        let host: &mut dyn ServerHost =
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                        assert_eq!(issued(&VALUE).has(host, Holder::Player(12)), Ok(false));
+                        assert_eq!(
+                            issued(&SAVED).with_decoded(host, Holder::Player(12), |v| v.copied()),
+                            Ok(None)
+                        );
+                        assert_eq!(
+                            issued(&SAVED).get(host, Holder::Player(12), Clone::clone),
+                            Ok(31)
+                        );
+                        assert_eq!(
+                            issued(&RETAINED)
+                                .with_decoded(host, Holder::Player(12), |v| v.copied()),
+                            Ok(None)
+                        );
+                        assert_eq!(
+                            issued(&RETAINED).get(host, Holder::Player(12), Clone::clone),
+                            Ok(17)
+                        );
+                    });
                 });
             });
         });
@@ -990,33 +1087,83 @@ mod tests {
                 }
                 mod_platform::testing::with_mods(mods.into(), || {
                     with_guests(|game| {
-                        game.server.lan.as_mut().unwrap().hub.update_guest(12, |g| {
-                            g.spawn = Some([3.5, 64.0, 5.5]);
-                            g.dead = true;
-                            g.health = 0.0;
+                        game.with_turn(|game, lp| {
+                            let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                            game.server.players.get_mut(key).unwrap().common.spawn =
+                                Some(sunrise_core::geometry::Vec3::new(3.5, 64.0, 5.5));
+                            let mut body = game.server.players.get_mut(key).unwrap().body_parts();
+                            body.death.dead = true;
+                            body.body.set_health(0.0);
+                            let holder = Holder::Player(12);
+                            issued(&RETAINED)
+                                .set(
+                                    &mut sunrise_gameplay::game::server_side::ServerAt {
+                                        g: game,
+                                        lp,
+                                    },
+                                    holder,
+                                    17,
+                                )
+                                .unwrap();
+                            game.storage_scope(lp, |game, lp, _| {
+                                issued(&RETAINED)
+                                    .set(
+                                        &mut sunrise_gameplay::game::server_side::ServerAt {
+                                            g: game,
+                                            lp,
+                                        },
+                                        holder,
+                                        23,
+                                    )
+                                    .unwrap();
+                                game.guest_respawn(lp, 12);
+                                assert!(guest_dead(game, 12));
+                                ((), false)
+                            });
+                            assert!(guest_dead(game, 12));
+                            assert_eq!(
+                                issued(&RETAINED).get(
+                                    &mut sunrise_gameplay::game::server_side::ServerAt {
+                                        g: game,
+                                        lp
+                                    },
+                                    holder,
+                                    Clone::clone
+                                ),
+                                Ok(17)
+                            );
+                            assert!(seen.lock().unwrap().is_empty());
+                            game.storage_scope(lp, |game, lp, _| {
+                                issued(&RETAINED)
+                                    .set(
+                                        &mut sunrise_gameplay::game::server_side::ServerAt {
+                                            g: game,
+                                            lp,
+                                        },
+                                        holder,
+                                        29,
+                                    )
+                                    .unwrap();
+                                game.guest_respawn(lp, 12);
+                                ((), true)
+                            });
+                            assert!(!guest_dead(game, 12));
+                            assert_eq!(
+                                issued(&RETAINED).get(
+                                    &mut sunrise_gameplay::game::server_side::ServerAt {
+                                        g: game,
+                                        lp
+                                    },
+                                    holder,
+                                    Clone::clone
+                                ),
+                                Ok(29)
+                            );
+                            assert_eq!(
+                                &*seen.lock().unwrap(),
+                                if subscribe { &[29][..] } else { &[] }
+                            );
                         });
-                        let holder = Holder::Player(12);
-                        issued(&RETAINED).set(game, holder, 17).unwrap();
-                        game.storage_scope(|game, _| {
-                            issued(&RETAINED).set(game, holder, 23).unwrap();
-                            game.guest_respawn(12);
-                            assert!(game.command_guest(12).unwrap().dead);
-                            ((), false)
-                        });
-                        assert!(game.command_guest(12).unwrap().dead);
-                        assert_eq!(issued(&RETAINED).get(game, holder, Clone::clone), Ok(17));
-                        assert!(seen.lock().unwrap().is_empty());
-                        game.storage_scope(|game, _| {
-                            issued(&RETAINED).set(game, holder, 29).unwrap();
-                            game.guest_respawn(12);
-                            ((), true)
-                        });
-                        assert!(!game.command_guest(12).unwrap().dead);
-                        assert_eq!(issued(&RETAINED).get(game, holder, Clone::clone), Ok(29));
-                        assert_eq!(
-                            &*seen.lock().unwrap(),
-                            if subscribe { &[29][..] } else { &[] }
-                        );
                     });
                 });
             }
@@ -1164,26 +1311,33 @@ mod tests {
             .into();
             mod_platform::testing::with_mods(mods, || {
                 with_guests(|game| {
-                    game.options.dedicated = Some(Vec::new());
-                    let host = game.server.lan.as_mut().unwrap();
-                    host.hub.guests.update(0, |guest| {
-                        guest.dead = true;
-                        guest.health = 0.0;
-                        guest.spawn = Some([3.5, 64.0, 5.5]);
+                    game.with_turn(|game, lp| {
+                        game.options.dedicated = Some(Vec::new());
+                        let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                        let mut body = game.server.players.get_mut(key).unwrap().body_parts();
+                        body.death.dead = true;
+                        body.body.set_health(0.0);
+                        game.server.players.get_mut(key).unwrap().common.spawn =
+                            Some(sunrise_core::geometry::Vec3::new(3.5, 64.0, 5.5));
+                        let host = game.server.lan.as_mut().unwrap();
+                        let attachments = game
+                            .server
+                            .players
+                            .attachments_mut(host.hub.guest(12).unwrap().player)
+                            .unwrap();
+                        RETAINED.set(attachments, Holder::Level, 17).unwrap();
+                        SAVED.set(attachments, Holder::Level, 31).unwrap();
+                        let saved = Attachments::from_nbt(
+                            attachments
+                                .try_to_nbt(sunrise_mod_runtime::attachments::CodecContext::empty())
+                                .unwrap(),
+                        );
+                        attachments.replace_contents(saved);
+                        VALUE.set(attachments, Holder::Level, 73).unwrap();
+                        game.guest_respawn(lp, 12);
+                        assert_eq!(*writer_heard.lock().unwrap(), 1);
+                        assert_eq!(*observer_heard.lock().unwrap(), 1);
                     });
-                    let attachments = host.hub.guests.attachments_mut(12).unwrap();
-                    RETAINED.set(attachments, Holder::Level, 17).unwrap();
-                    SAVED.set(attachments, Holder::Level, 31).unwrap();
-                    let saved = Attachments::from_nbt(
-                        attachments
-                            .try_to_nbt(sunrise_mod_runtime::attachments::CodecContext::empty())
-                            .unwrap(),
-                    );
-                    attachments.replace_contents(saved);
-                    VALUE.set(attachments, Holder::Level, 73).unwrap();
-                    game.guest_respawn(12);
-                    assert_eq!(*writer_heard.lock().unwrap(), 1);
-                    assert_eq!(*observer_heard.lock().unwrap(), 1);
                 });
             });
         });

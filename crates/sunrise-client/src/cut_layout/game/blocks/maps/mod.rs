@@ -57,67 +57,73 @@ pub(crate) mod tests {
         .unwrap();
 
         let pos = [0, 64, 0];
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        let banner_state = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:red_banner")
-            .unwrap();
-        game.world
-            .set(pos[0], pos[1], pos[2], banner_state)
-            .unwrap();
-        game.world.block_entities.insert(
-            (pos[0], pos[1], pos[2]),
-            sunrise_level::containers::BlockEntity::Banner(sunrise_level::containers::Banner {
-                layers: Vec::new(),
-                name: None,
-                components: Default::default(),
-            }),
-        );
+        game.with_turn(|game, lp| {
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let banner_state = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:red_banner")
+                .unwrap();
+            lp.common
+                .lv
+                .world
+                .set(pos[0], pos[1], pos[2], banner_state)
+                .unwrap();
+            lp.common.lv.world.block_entities.insert(
+                (pos[0], pos[1], pos[2]),
+                sunrise_level::containers::BlockEntity::Banner(sunrise_level::containers::Banner {
+                    layers: Vec::new(),
+                    name: None,
+                    components: Default::default(),
+                }),
+            );
 
-        let map_id = 42;
-        game.maps
-            .data
-            .insert(map_id, MapData::fresh(0.0, 0.0, 0, "minecraft:overworld"));
-        game.set_mode(GameMode::Adventure);
-        let hit = sunrise_gameplay_common::game::Hit {
-            pos,
-            face: [0, 1, 0],
-            inside: false,
-            point: [
-                pos[0] as f64 + 0.5,
-                pos[1] as f64 + 0.5,
-                pos[2] as f64 + 0.5,
-            ],
-        };
-        let mut stack = ItemStack::new("minecraft:filled_map", 1);
-        stack.data_mut().map_id = Some(map_id);
+            let map_id = 42;
+            game.maps
+                .data
+                .insert(map_id, MapData::fresh(0.0, 0.0, 0, "minecraft:overworld"));
+            game.set_mode(lp, GameMode::Adventure);
+            let hit = sunrise_gameplay_common::game::Hit {
+                pos,
+                face: [0, 1, 0],
+                inside: false,
+                point: [
+                    pos[0] as f64 + 0.5,
+                    pos[1] as f64 + 0.5,
+                    pos[2] as f64 + 0.5,
+                ],
+            };
+            let mut stack = ItemStack::new("minecraft:filled_map", 1);
+            stack.data_mut().map_id = Some(map_id);
 
-        // Without can_place_on, use_map_on_banner fails in adventure mode.
-        *game.held_mut() = Some(stack.clone());
-        assert!(!game.use_map_on_banner(&hit, &stack, &stack));
-        assert!(game.map(map_id).unwrap().banners.is_empty());
+            // Without can_place_on, use_map_on_banner fails in adventure mode.
+            *game.held_mut(&mut lp.common) = Some(stack.clone());
+            assert!(!game.use_map_on_banner(lp, &hit, &stack, &stack));
+            assert!(game.map(map_id).unwrap().banners.is_empty());
 
-        // With can_place_on listing the banner block, the marker toggles.
-        stack.data_mut().set_other(
-            "minecraft:can_place_on",
-            Some(Tag::compound([(
-                "blocks",
-                Tag::List(vec![Tag::String("minecraft:red_banner".into())]),
-            )])),
-        );
-        *game.held_mut() = Some(stack.clone());
-        assert!(game.use_map_on_banner(&hit, &stack, &stack));
-        assert_eq!(game.map(map_id).unwrap().banners.len(), 1);
-        assert_eq!(game.map(map_id).unwrap().banners[0].pos, pos);
-        assert_eq!(game.map(map_id).unwrap().banners[0].color, "red");
+            // With can_place_on listing the banner block, the marker toggles.
+            stack.data_mut().set_other(
+                "minecraft:can_place_on",
+                Some(Tag::compound([(
+                    "blocks",
+                    Tag::List(vec![Tag::String("minecraft:red_banner".into())]),
+                )])),
+            );
+            *game.held_mut(&mut lp.common) = Some(stack.clone());
+            assert!(game.use_map_on_banner(lp, &hit, &stack, &stack));
+            assert_eq!(game.map(map_id).unwrap().banners.len(), 1);
+            assert_eq!(game.map(map_id).unwrap().banners[0].pos, pos);
+            assert_eq!(game.map(map_id).unwrap().banners[0].color, "red");
 
-        // Second use toggles the marker off.
-        assert!(game.use_map_on_banner(&hit, &stack, &stack));
-        assert!(game.map(map_id).unwrap().banners.is_empty());
+            // Second use toggles the marker off.
+            assert!(game.use_map_on_banner(lp, &hit, &stack, &stack));
+            assert!(game.map(map_id).unwrap().banners.is_empty());
+        });
     }
 }
 

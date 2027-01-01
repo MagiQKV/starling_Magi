@@ -28,6 +28,10 @@ pub const SIGNATURE: &str = "SHA256SUMS.sig";
 /// be served as a newer one. Nightlies carry both while launchers that only read [`SIGNATURE`] are
 /// in use (docs/security.md, "Nightly signatures"); current launchers and servers require this one.
 pub const SIGNATURE_V2: &str = "SHA256SUMS.v2.sig";
+/// Release metadata asset name carried alongside signed game releases.
+pub const RELEASE_FILE: &str = "sunrise-release.json";
+/// Game line implied by legacy unversioned Nightly and Dev tags.
+pub const LEGACY_GAME_LINE: &str = "26.3";
 
 const KEYS: &str = include_str!("../release-keys.txt");
 const LEGACY: &str = include_str!("../legacy-releases.txt");
@@ -230,6 +234,177 @@ pub fn is_nightly(tag: &str) -> bool {
     Channel::of(tag) == Some(Channel::Nightly)
 }
 
+fn is_decimal_part(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && (part == "0" || !part.starts_with('0'))
+}
+
+fn is_semver_core(text: &str) -> bool {
+    let mut parts = text.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(major), Some(minor), Some(patch), None)
+            if is_decimal_part(major) && is_decimal_part(minor) && is_decimal_part(patch)
+    )
+}
+
+/// Whether `text` is a 2- or 3-part dot-separated Minecraft version without leading zeros.
+pub fn is_game_version(text: &str) -> bool {
+    let mut parts = text.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(a), Some(b), None, None) => is_decimal_part(a) && is_decimal_part(b),
+        (Some(a), Some(b), Some(c), None) => {
+            is_decimal_part(a) && is_decimal_part(b) && is_decimal_part(c)
+        }
+        _ => false,
+    }
+}
+
+fn stable_game_version(tag: &str) -> Option<&str> {
+    let (game, release) = tag.split_once('-')?;
+    (is_game_version(game) && is_semver_core(release)).then_some(game)
+}
+
+/// Parsed components of a Nightly or Dev build version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildVersion<'a> {
+    pub channel: Channel,
+    pub game: Option<&'a str>,
+    pub date: &'a str,
+    pub commit: &'a str,
+}
+
+impl<'a> BuildVersion<'a> {
+    /// Game line for this build, defaulting legacy unversioned builds to [`LEGACY_GAME_LINE`].
+    pub const fn game_line(self) -> &'a str {
+        match self.game {
+            Some(game) => game,
+            None => LEGACY_GAME_LINE,
+        }
+    }
+}
+
+fn split_date_commit(rest: &str) -> Option<(&str, &str)> {
+    let (date, tail) = rest.split_at_checked(10)?;
+    let commit = tail.strip_prefix('-')?;
+    (is_date(date) && is_commit(commit)).then_some((date, commit))
+}
+
+/// Parses a legacy (`<channel>-YYYY-MM-DD-<commit>`) or versioned (`<channel>-<mc>-YYYY-MM-DD-<commit>`) build ID.
+pub fn parse_build(channel: Channel, version: &str) -> Option<BuildVersion<'_>> {
+    let rest = version.strip_prefix(channel.tag())?.strip_prefix('-')?;
+    if let Some((date, commit)) = split_date_commit(rest) {
+        return Some(BuildVersion {
+            channel,
+            game: None,
+            date,
+            commit,
+        });
+    }
+    let (game, after_game) = rest.split_once('-')?;
+    if !is_game_version(game) {
+        return None;
+    }
+    let (date, commit) = split_date_commit(after_game)?;
+    Some(BuildVersion {
+        channel,
+        game: Some(game),
+        date,
+        commit,
+    })
+}
+
+/// Parsed components of a rolling or dated Nightly release tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NightlyTag<'a> {
+    pub game: Option<&'a str>,
+    pub date: Option<&'a str>,
+}
+
+impl<'a> NightlyTag<'a> {
+    /// Game line for this Nightly tag, defaulting legacy tags to [`LEGACY_GAME_LINE`].
+    pub const fn game_line(self) -> &'a str {
+        match self.game {
+            Some(game) => game,
+            None => LEGACY_GAME_LINE,
+        }
+    }
+}
+
+/// Parses a rolling or dated Nightly tag (`nightly`, `nightly-<date>`, `nightly-<mc>`, `nightly-<mc>-<date>`).
+pub fn parse_nightly_tag(tag: &str) -> Option<NightlyTag<'_>> {
+    if tag == NIGHTLY {
+        return Some(NightlyTag {
+            game: None,
+            date: None,
+        });
+    }
+    let rest = tag.strip_prefix(NIGHTLY)?.strip_prefix('-')?;
+    if is_date(rest) {
+        return Some(NightlyTag {
+            game: None,
+            date: Some(rest),
+        });
+    }
+    if is_game_version(rest) {
+        return Some(NightlyTag {
+            game: Some(rest),
+            date: None,
+        });
+    }
+    let (game, date) = rest.split_once('-')?;
+    (is_game_version(game) && is_date(date)).then_some(NightlyTag {
+        game: Some(game),
+        date: Some(date),
+    })
+}
+
+/// Parses a rolling channel tag (`nightly`, `nightly-<mc>`, `dev`, `dev-<mc>`).
+pub fn parse_channel_tag(tag: &str) -> Option<(Channel, Option<&str>)> {
+    let channel = Channel::of(tag)?;
+    let rest = tag.strip_prefix(channel.tag())?;
+    if rest.is_empty() {
+        return Some((channel, None));
+    }
+    let game = rest.strip_prefix('-')?;
+    is_game_version(game).then_some((channel, Some(game)))
+}
+
+/// Formats the rolling channel tag for `channel` and optional game version.
+pub fn channel_tag_for(channel: Channel, game: Option<&str>) -> String {
+    match game {
+        Some(mc) => format!("{}-{mc}", channel.tag()),
+        None => channel.tag().to_owned(),
+    }
+}
+
+/// Returns the Minecraft game line for stable, Nightly, or Dev tags, or `None` for legacy/non-game tags.
+pub fn tag_game_line(tag: &str) -> Option<&str> {
+    if let Some(game) = stable_game_version(tag) {
+        return Some(game);
+    }
+    if let Some(nightly) = parse_nightly_tag(tag) {
+        return Some(nightly.game_line());
+    }
+    if let Some((_, game)) = parse_channel_tag(tag) {
+        return Some(game.unwrap_or(LEGACY_GAME_LINE));
+    }
+    let channel = Channel::of(tag)?;
+    parse_build(channel, tag).map(BuildVersion::game_line)
+}
+
+/// Verifies that a release's reported game version matches what its tag expects.
+pub fn check_game_version(tag: &str, expected: &str, actual: &str) -> Result<(), String> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(format!(
+            "{tag} is for Minecraft {actual}, not {expected}: it was not installed."
+        ))
+    }
+}
+
 /// The version a nightly is listed as, from its release title ("Nightly 2026-10-28 · 0c02067"):
 /// `nightly-2026-10-28-0c02067`. `published` (GitHub's `published_at`) dates a title without one.
 /// For listing only: what installs is checked against [`build_title_version`], which has no
@@ -239,24 +414,48 @@ pub fn nightly_version(title: &str, published: &str) -> String {
         .strip_prefix("Nightly ")
         .unwrap_or_default()
         .split(" · ");
-    let date = words
-        .next()
-        .filter(|d| is_date(d))
-        .unwrap_or_else(|| published.get(..10).unwrap_or(published));
+    let head = words.next().unwrap_or_default();
+    let fallback = published.get(..10).unwrap_or(published);
+    let (game, date) = if is_date(head) {
+        (None, head)
+    } else if is_game_version(head) {
+        (Some(head), fallback)
+    } else if let Some((game, date)) = head
+        .split_once(' ')
+        .filter(|&(g, d)| is_game_version(g) && is_date(d))
+    {
+        (Some(game), date)
+    } else {
+        (None, fallback)
+    };
     let commit = words
         .next()
         .filter(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_hexdigit()));
-    match commit {
-        Some(commit) => format!("{NIGHTLY}-{date}-{commit}"),
-        None => format!("{NIGHTLY}-{date}"),
+    match (game, commit) {
+        (Some(mc), Some(commit)) => format!("{NIGHTLY}-{mc}-{date}-{commit}"),
+        (Some(mc), None) => format!("{NIGHTLY}-{mc}-{date}"),
+        (None, Some(commit)) => format!("{NIGHTLY}-{date}-{commit}"),
+        (None, None) => format!("{NIGHTLY}-{date}"),
     }
+}
+
+fn leading_date(rest: &str) -> Option<&str> {
+    let (date, tail) = rest.split_at_checked(10)?;
+    (is_date(date) && (tail.is_empty() || tail.starts_with('-'))).then_some(date)
 }
 
 /// The date of a nightly's version or tag (`nightly-2026-10-28-0c02067`, `nightly-2026-10-28`):
 /// nightlies follow every release and each other by it.
 pub fn nightly_date(version: &str) -> Option<&str> {
-    let date = version.strip_prefix("nightly-")?.get(..10)?;
-    is_date(date).then_some(date)
+    let rest = version.strip_prefix(NIGHTLY)?.strip_prefix('-')?;
+    if let Some(date) = leading_date(rest) {
+        return Some(date);
+    }
+    let (game, after_game) = rest.split_once('-')?;
+    if !is_game_version(game) {
+        return None;
+    }
+    leading_date(after_game)
 }
 
 fn is_date(text: &str) -> bool {
@@ -352,11 +551,19 @@ pub fn sdk_digest(
 /// version it installs as, so a title that doesn't name its date and commit is refused rather than
 /// dated by when GitHub says it was published.
 pub fn build_title_version(channel: Channel, title: &str) -> Option<String> {
-    let (date, commit) = title
+    let (head, commit) = title
         .strip_prefix(channel.title())?
         .strip_prefix(' ')?
         .split_once(" · ")?;
-    (is_date(date) && is_commit(commit)).then(|| format!("{}-{date}-{commit}", channel.tag()))
+    if !is_commit(commit) {
+        return None;
+    }
+    if is_date(head) {
+        return Some(format!("{}-{head}-{commit}", channel.tag()));
+    }
+    let (game, date) = head.split_once(' ')?;
+    (is_game_version(game) && is_date(date))
+        .then(|| format!("{}-{game}-{date}-{commit}", channel.tag()))
 }
 
 fn is_commit(text: &str) -> bool {
@@ -369,13 +576,7 @@ fn is_commit(text: &str) -> bool {
 /// Whether `version` is a full version of a build of `channel`, `<channel>-<date>-<commit>`, the
 /// form its [`SIGNATURE_V2`] is signed for.
 pub fn is_build(channel: Channel, version: &str) -> bool {
-    version
-        .strip_prefix(channel.tag())
-        .and_then(|rest| rest.strip_prefix('-'))
-        .and_then(|rest| rest.split_at_checked(10))
-        .is_some_and(|(date, commit)| {
-            is_date(date) && commit.strip_prefix('-').is_some_and(is_commit)
-        })
+    parse_build(channel, version).is_some()
 }
 
 /// The signed SHA-256 of `asset` in the build of `channel` (the channel the caller asked for) that
@@ -1108,5 +1309,452 @@ mod tests {
             [("a.zip".into(), hex.clone()), ("b.tar.gz".into(), hex)]
         );
         assert!(parse_sums("nothex  a.zip\n").is_err());
+    }
+
+    #[test]
+    fn game_versions_accept_two_or_three_components_without_leading_zeros() {
+        assert_eq!(RELEASE_FILE, "sunrise-release.json");
+        assert_eq!(LEGACY_GAME_LINE, "26.3");
+        for valid in ["26.3", "26.4", "26.4.1", "26.0", "1.21.4", "0.1"] {
+            assert!(is_game_version(valid), "{valid:?}");
+        }
+        for invalid in [
+            "026.3", "26.04", "26.4.01", "26.00", "26", "26.4.1.2", "", "26.3-rc1", "26..3",
+            ".26.3", "26.3.", "../26.4", "v26.3",
+        ] {
+            assert!(!is_game_version(invalid), "{invalid:?}");
+        }
+        assert_eq!(stable_game_version("26.3-0.1.0"), Some("26.3"));
+        assert_eq!(stable_game_version("26.4-0.1.0"), Some("26.4"));
+        assert_eq!(stable_game_version("26.4.1-1.2.3"), Some("26.4.1"));
+        assert_eq!(stable_game_version("26.0-0.0.0"), Some("26.0"));
+        for invalid in [
+            "026.3-0.1.0",
+            "26.04-0.1.0",
+            "26.4-01.0.0",
+            "26.4-0.01.0",
+            "26.4-0.1",
+            "26.4-0.1.0-rc.1",
+            "26.4-0.1.0+build",
+            "v0.2.81",
+            "nightly-26.4",
+        ] {
+            assert_eq!(stable_game_version(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn builds_and_tags_parse_legacy_and_versioned_game_lines() {
+        let sha40 = "a".repeat(40);
+        let legacy_nightly = parse_build(Channel::Nightly, "nightly-2026-10-28-0c02067").unwrap();
+        assert_eq!(
+            legacy_nightly,
+            BuildVersion {
+                channel: Channel::Nightly,
+                game: None,
+                date: "2026-10-28",
+                commit: "0c02067",
+            }
+        );
+        assert_eq!(legacy_nightly.game_line(), "26.3");
+
+        let legacy_dev = parse_build(Channel::Dev, "dev-2026-11-13-0c02067").unwrap();
+        assert_eq!(
+            legacy_dev,
+            BuildVersion {
+                channel: Channel::Dev,
+                game: None,
+                date: "2026-11-13",
+                commit: "0c02067",
+            }
+        );
+        assert_eq!(legacy_dev.game_line(), "26.3");
+
+        for mc in ["26.3", "26.4", "26.4.1"] {
+            for channel in [Channel::Nightly, Channel::Dev] {
+                let version = format!("{}-{mc}-2026-12-20-0c02067", channel.tag());
+                let parsed = parse_build(channel, &version).unwrap();
+                assert_eq!(
+                    parsed,
+                    BuildVersion {
+                        channel,
+                        game: Some(mc),
+                        date: "2026-12-20",
+                        commit: "0c02067",
+                    }
+                );
+                assert_eq!(parsed.game_line(), mc);
+                assert!(is_build(channel, &version));
+                let full = format!("{}-{mc}-2026-12-20-{sha40}", channel.tag());
+                assert_eq!(parse_build(channel, &full).unwrap().commit, sha40);
+            }
+        }
+
+        for bad in [
+            "nightly",
+            "nightly-26.4",
+            "nightly-2026-10-28",
+            "nightly-26.4-2026-12-20",
+            "nightly-026.4-2026-12-20-0c02067",
+            "nightly-26.04-2026-12-20-0c02067",
+            "nightly-26-2026-12-20-0c02067",
+            "nightly-26.4.1.2-2026-12-20-0c02067",
+            "nightly-26.4-2026-12-20-0c0206",
+            "nightly-26.4-2026-12-20-0C02067",
+            "nightly-26.4-2026-12-20-0c02067-extra",
+            "nightly-26.4-2026-12-200-0c02067",
+            "nightly-../26.4-2026-12-20-0c02067",
+            "nightly-26.4-2026-12-20-0c02067/../x",
+            "dev-26.4-2026-12-20-0c02067",
+        ] {
+            assert_eq!(parse_build(Channel::Nightly, bad), None, "{bad:?}");
+            assert!(!is_build(Channel::Nightly, bad), "{bad:?}");
+        }
+        assert_eq!(
+            parse_build(Channel::Dev, "nightly-26.4-2026-12-20-0c02067"),
+            None
+        );
+        assert_eq!(parse_build(Channel::Dev, "dev-26.4"), None);
+
+        let rolling_legacy = parse_nightly_tag("nightly").unwrap();
+        assert_eq!(
+            rolling_legacy,
+            NightlyTag {
+                game: None,
+                date: None,
+            }
+        );
+        assert_eq!(rolling_legacy.game_line(), "26.3");
+
+        let dated_legacy = parse_nightly_tag("nightly-2026-10-28").unwrap();
+        assert_eq!(
+            dated_legacy,
+            NightlyTag {
+                game: None,
+                date: Some("2026-10-28"),
+            }
+        );
+        assert_eq!(dated_legacy.game_line(), "26.3");
+
+        for mc in ["26.3", "26.4", "26.4.1"] {
+            let rolling = format!("nightly-{mc}");
+            let parsed = parse_nightly_tag(&rolling).unwrap();
+            assert_eq!(
+                parsed,
+                NightlyTag {
+                    game: Some(mc),
+                    date: None,
+                }
+            );
+            assert_eq!(parsed.game_line(), mc);
+
+            let dated = format!("nightly-{mc}-2026-12-20");
+            let parsed = parse_nightly_tag(&dated).unwrap();
+            assert_eq!(
+                parsed,
+                NightlyTag {
+                    game: Some(mc),
+                    date: Some("2026-12-20"),
+                }
+            );
+            assert_eq!(parsed.game_line(), mc);
+        }
+
+        for bad in [
+            "nightly-2026-10-28-0c02067",
+            "nightly-26.4-2026-12-20-0c02067",
+            "nightly-2026-10-270",
+            "nightly-26.4-2026-12-200",
+            "nightly-26.4-extra",
+            "nightly-026.4",
+            "nightly-26.04-2026-12-20",
+            "nightly-26",
+            "nightly-26.4.1.2",
+            "nightly/../26.4",
+            "nightly-26.4/../x",
+            "nightly-",
+            "dev",
+            "dev-26.4",
+        ] {
+            assert_eq!(parse_nightly_tag(bad), None, "{bad:?}");
+        }
+
+        assert_eq!(parse_channel_tag("nightly"), Some((Channel::Nightly, None)));
+        assert_eq!(parse_channel_tag("dev"), Some((Channel::Dev, None)));
+        assert_eq!(channel_tag_for(Channel::Nightly, None), "nightly");
+        assert_eq!(channel_tag_for(Channel::Dev, None), "dev");
+        for mc in ["26.3", "26.4", "26.4.1"] {
+            let nightly = channel_tag_for(Channel::Nightly, Some(mc));
+            let dev = channel_tag_for(Channel::Dev, Some(mc));
+            assert_eq!(nightly, format!("nightly-{mc}"));
+            assert_eq!(dev, format!("dev-{mc}"));
+            assert_eq!(
+                parse_channel_tag(&nightly),
+                Some((Channel::Nightly, Some(mc)))
+            );
+            assert_eq!(parse_channel_tag(&dev), Some((Channel::Dev, Some(mc))));
+        }
+        for bad in [
+            "nightly-2026-10-28",
+            "nightly-26.4-2026-12-20",
+            "nightly-2026-10-28-0c02067",
+            "dev-26.4-2026-12-20-0c02067",
+            "nightly-026.4",
+            "dev-26.04",
+            "nightly-26",
+            "dev-26.4.1.2",
+            "nightly-26.4/../x",
+            "26.4-0.1.0",
+            "sdk-0123456789abcdef0123456789abcdef01234567",
+            "mod-tool",
+            "",
+        ] {
+            assert_eq!(parse_channel_tag(bad), None, "{bad:?}");
+        }
+
+        for (tag, expected) in [
+            ("26.3-0.1.0", Some("26.3")),
+            ("26.4-0.1.0", Some("26.4")),
+            ("26.4.1-0.1.0", Some("26.4.1")),
+            ("nightly", Some("26.3")),
+            ("nightly-2026-10-28", Some("26.3")),
+            ("nightly-2026-10-28-0c02067", Some("26.3")),
+            ("nightly-26.3", Some("26.3")),
+            ("nightly-26.3-2026-12-20", Some("26.3")),
+            ("nightly-26.3-2026-12-20-0c02067", Some("26.3")),
+            ("nightly-26.4", Some("26.4")),
+            ("nightly-26.4-2026-12-20", Some("26.4")),
+            ("nightly-26.4-2026-12-20-0c02067", Some("26.4")),
+            ("nightly-26.4.1", Some("26.4.1")),
+            ("nightly-26.4.1-2026-12-20", Some("26.4.1")),
+            ("nightly-26.4.1-2026-12-20-0c02067", Some("26.4.1")),
+            ("dev", Some("26.3")),
+            ("dev-2026-11-13-0c02067", Some("26.3")),
+            ("dev-26.3", Some("26.3")),
+            ("dev-26.3-2026-12-20-0c02067", Some("26.3")),
+            ("dev-26.4", Some("26.4")),
+            ("dev-26.4-2026-12-20-0c02067", Some("26.4")),
+            ("dev-26.4.1", Some("26.4.1")),
+            ("dev-26.4.1-2026-12-20-0c02067", Some("26.4.1")),
+            ("v0.2.81", None),
+            ("v2026.10.19", None),
+            ("sdk-0123456789abcdef0123456789abcdef01234567", None),
+            ("mod-tool", None),
+            ("dev-2026-11-13", None),
+            ("nightly-026.4", None),
+            ("26.4-0.1.0-rc.1", None),
+            ("unknown", None),
+        ] {
+            assert_eq!(tag_game_line(tag), expected, "{tag:?}");
+        }
+
+        assert_eq!(check_game_version("nightly-26.4", "26.4", "26.4"), Ok(()));
+        let err = check_game_version("nightly-26.4", "26.4", "26.3").unwrap_err();
+        assert!(err.contains("nightly-26.4"), "{err}");
+        assert!(err.contains("26.4"), "{err}");
+        assert!(err.contains("26.3"), "{err}");
+    }
+
+    #[test]
+    fn versioned_titles_versions_and_dates_parse_both_formats() {
+        let sha40 = "b".repeat(40);
+        for mc in ["26.3", "26.4", "26.4.1"] {
+            assert_eq!(
+                build_title_version(
+                    Channel::Nightly,
+                    &format!("Nightly {mc} 2026-12-20 · 0c02067")
+                ),
+                Some(format!("nightly-{mc}-2026-12-20-0c02067"))
+            );
+            assert_eq!(
+                build_title_version(Channel::Dev, &format!("Dev {mc} 2026-12-20 · {sha40}")),
+                Some(format!("dev-{mc}-2026-12-20-{sha40}"))
+            );
+            assert_eq!(
+                nightly_version(
+                    &format!("Nightly {mc} 2026-12-20 · 0c02067"),
+                    "2026-12-21T00:00:00Z"
+                ),
+                format!("nightly-{mc}-2026-12-20-0c02067")
+            );
+            assert_eq!(
+                nightly_version(&format!("Nightly {mc} 2026-12-20"), "2026-12-21T00:00:00Z"),
+                format!("nightly-{mc}-2026-12-20")
+            );
+            assert_eq!(
+                nightly_version(&format!("Nightly {mc}"), "2026-12-21T00:00:00Z"),
+                format!("nightly-{mc}-2026-12-21")
+            );
+            assert_eq!(
+                nightly_version(&format!("Nightly {mc} · 0c02067"), "2026-12-21T00:00:00Z"),
+                format!("nightly-{mc}-2026-12-21-0c02067")
+            );
+            assert_eq!(
+                nightly_date(&format!("nightly-{mc}-2026-12-20")),
+                Some("2026-12-20")
+            );
+            assert_eq!(
+                nightly_date(&format!("nightly-{mc}-2026-12-20-0c02067")),
+                Some("2026-12-20")
+            );
+            assert_eq!(nightly_date(&format!("nightly-{mc}")), None);
+        }
+
+        assert_eq!(
+            nightly_version("Nightly 2026-10-28", "2026-10-29T00:00:00Z"),
+            "nightly-2026-10-28"
+        );
+
+        for bad_title in [
+            "Nightly  26.4 2026-12-20 · 0c02067",
+            "Nightly 26.4  2026-12-20 · 0c02067",
+            "Nightly 26.4 2026-12-20  · 0c02067",
+            "Nightly 26.4 2026-12-20 · 0c02067 ",
+            " Nightly 26.4 2026-12-20 · 0c02067",
+            "Nightly 26.4 extra 2026-12-20 · 0c02067",
+            "Nightly 026.4 2026-12-20 · 0c02067",
+            "Nightly 26.04 2026-12-20 · 0c02067",
+            "Nightly 26 2026-12-20 · 0c02067",
+            "Nightly 26.4.1.2 2026-12-20 · 0c02067",
+            "Nightly 26.4 2026-12-20 · 0C02067",
+            "Nightly 26.4 2026-12-20 · 0c02067/../x",
+            "Dev 26.4 2026-12-20 · 0c02067",
+        ] {
+            assert_eq!(
+                build_title_version(Channel::Nightly, bad_title),
+                None,
+                "{bad_title:?}"
+            );
+        }
+        assert_eq!(
+            build_title_version(Channel::Dev, "Nightly 26.4 2026-12-20 · 0c02067"),
+            None
+        );
+
+        for bad_date in [
+            "nightly",
+            "nightly-26.4",
+            "nightly-2026-10-270",
+            "nightly-26.4-2026-12-200",
+            "nightly-026.4-2026-12-20",
+            "nightly-26.04-2026-12-20-0c02067",
+            "dev-26.4-2026-12-20-0c02067",
+            "26.4-0.1.0",
+        ] {
+            assert_eq!(nightly_date(bad_date), None, "{bad_date:?}");
+        }
+    }
+
+    #[test]
+    fn versioned_build_and_release_signatures_stay_isolated() {
+        let asset = "sunrise-windows-x64.zip";
+        let expected = Ok(sha256_hex(b"windows"));
+        let check_build = |channel, version: &str, signed_for: &str| {
+            let (key, sums, signature) = signed(signed_for);
+            build_digest(
+                channel,
+                version,
+                asset,
+                Some(sums.as_bytes()),
+                Some(&signature),
+                &[key.public()],
+            )
+        };
+
+        for mc in ["26.3", "26.4", "26.4.1"] {
+            let nightly = format!("nightly-{mc}-2026-12-20-0c02067");
+            let dev = format!("dev-{mc}-2026-12-20-0c02067");
+            assert_eq!(check_build(Channel::Nightly, &nightly, &nightly), expected);
+            assert_eq!(check_build(Channel::Dev, &dev, &dev), expected);
+            assert!(check_build(Channel::Nightly, &nightly, &dev).is_err());
+            assert!(check_build(Channel::Dev, &dev, &nightly).is_err());
+            assert!(check_build(Channel::Nightly, &dev, &dev).is_err());
+            assert!(check_build(Channel::Dev, &nightly, &nightly).is_err());
+
+            let nightly_channel = format!("nightly-{mc}");
+            let dev_channel = format!("dev-{mc}");
+            assert!(check_build(Channel::Nightly, &nightly, &nightly_channel).is_err());
+            assert!(check_build(Channel::Dev, &dev, &dev_channel).is_err());
+            assert!(
+                check_build(Channel::Nightly, &nightly_channel, &nightly_channel)
+                    .unwrap_err()
+                    .contains("doesn't name")
+            );
+            assert!(
+                check_build(Channel::Dev, &dev_channel, &dev_channel)
+                    .unwrap_err()
+                    .contains("doesn't name")
+            );
+
+            let stable = format!("{mc}-0.1.0");
+            let (key, sums, signature) = signed(&stable);
+            assert_eq!(
+                signed_digest(
+                    &stable,
+                    asset,
+                    Some(sums.as_bytes()),
+                    Some(&signature),
+                    &[key.public()],
+                ),
+                expected
+            );
+        }
+
+        // Cross-version signature replay must fail for Nightly, Dev, and stable releases.
+        assert!(
+            check_build(
+                Channel::Nightly,
+                "nightly-26.4-2026-12-20-0c02067",
+                "nightly-26.3-2026-12-20-0c02067",
+            )
+            .is_err()
+        );
+        assert!(
+            check_build(
+                Channel::Nightly,
+                "nightly-26.3-2026-12-20-0c02067",
+                "nightly-2026-12-20-0c02067",
+            )
+            .is_err()
+        );
+        assert!(
+            check_build(
+                Channel::Dev,
+                "dev-26.4.1-2026-12-20-0c02067",
+                "dev-26.4-2026-12-20-0c02067",
+            )
+            .is_err()
+        );
+        let (key, sums, signature) = signed("26.3-0.1.0");
+        assert!(
+            signed_digest(
+                "26.4-0.1.0",
+                asset,
+                Some(sums.as_bytes()),
+                Some(&signature),
+                &[key.public()],
+            )
+            .is_err()
+        );
+
+        // Versioned Nightly and Dev tags are refused by signed_digest before any signature check.
+        for tag in [
+            "nightly-26.4",
+            "nightly-26.4-2026-12-20",
+            "nightly-26.4-2026-12-20-0c02067",
+            "nightly-26.4.1",
+        ] {
+            let err = signed_digest(tag, asset, None, None, &[]).unwrap_err();
+            assert!(err.contains("Nightly build"), "{tag}: {err}");
+        }
+        for tag in [
+            "dev-26.4",
+            "dev-26.4-2026-12-20-0c02067",
+            "dev-26.4.1",
+            "dev-26.4.1-2026-12-20-0c02067",
+        ] {
+            let err = signed_digest(tag, asset, None, None, &[]).unwrap_err();
+            assert!(err.contains("Dev build"), "{tag}: {err}");
+        }
     }
 }

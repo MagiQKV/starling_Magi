@@ -20,7 +20,7 @@ fn a_guest_hovering_in_cave_air_is_kicked_for_flying() {
     let air = registry.default_state("minecraft:air").unwrap();
     let cave_air = registry.default_state("minecraft:cave_air").unwrap();
     let stone = registry.default_state("minecraft:stone").unwrap();
-    let (mut hub, _rx) = hub_with_a_guest();
+    let (mut hub, _rx, mut slab) = hub_with_a_guest();
     // The hub's state table knows the real air blocks, as the game's does.
     hub.encoder = ChunkEncoder::new(
         facts
@@ -32,9 +32,9 @@ fn a_guest_hovering_in_cave_air_is_kicked_for_flying() {
         &[],
         Default::default(),
     );
-    hub.guests.update(0, |g| {
-        g.position = [0.5, 64.0, 0.5];
-    });
+    parts_of(&hub, &mut slab, 0)
+        .body
+        .set_position([0.5, 64.0, 0.5]);
     // The body's box (0.6 wide, 1.8 tall at 64) covers (0, 63..=65, 0): a cave's air.
     let mut world = World::new(air, 0);
     let mut chunk = crate::chunk::Chunk::empty(0, 0);
@@ -44,22 +44,24 @@ fn a_guest_hovering_in_cave_air_is_kicked_for_flying() {
     chunk.lit = true;
     world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
     assert!(
-        hub.no_blocks_around(0, [0.5, 64.0, 0.5], &world),
+        hub.no_blocks_around(0, [0.5, 64.0, 0.5], &world, &slab),
         "cave_air is air"
     );
     // One stone block in the box is not air (a cave_air block is not a hole in this test).
     world.set(0, 64, 0, stone).unwrap();
-    assert!(!hub.no_blocks_around(0, [0.5, 64.0, 0.5], &world));
+    assert!(!hub.no_blocks_around(0, [0.5, 64.0, 0.5], &world, &slab));
     world.set(0, 64, 0, cave_air).unwrap();
 
     // A survival guest hovering there: no step up, nothing to stand on, nothing around.
     let mut events = Vec::new();
     let border = crate::worldborder::WorldBorder::default();
     let mut next_entity = 2;
+    let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
     let ctx = TickCtx {
+        level,
+        game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -83,14 +85,15 @@ fn a_guest_hovering_in_cave_air_is_kicked_for_flying() {
         Hearing::Heard,
         &ctx,
         &mut events,
+        &mut slab,
     );
     assert!(hub.guests[0].client_is_floating);
     // getMaximumFlyingTicks(0.08) is 80: the 81st tick is the one that kicks.
     for _ in 0..80 {
-        hub.tick_floating(0, &mut events);
+        hub.tick_floating(0, &mut events, &mut slab);
     }
     assert!(events.is_empty(), "80 ticks of hovering are allowed");
-    hub.tick_floating(0, &mut events);
+    hub.tick_floating(0, &mut events, &mut slab);
     assert!(
         matches!(&events[..], [HostEvent::Warn(line)] if line.contains("floating too long")),
         "one kick warning"

@@ -10,11 +10,9 @@ impl mod_api::Hooks for Deny {
         _: &dyn mod_api::Host,
         event: &mut mod_api::EntityMobGriefingEvent,
     ) {
-        self.1
-            .lock()
-            .unwrap()
-            .push((event.entity.id(), event.can_grief));
-        if self.0.contains(&event.entity.id()) {
+        let id: u32 = event.entity.id().into();
+        self.1.lock().unwrap().push((id, event.can_grief));
+        if self.0.contains(&id) {
             event.can_grief = false;
         }
     }

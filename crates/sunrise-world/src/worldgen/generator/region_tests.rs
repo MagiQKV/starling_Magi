@@ -58,6 +58,7 @@ fn structure_biome_checks_read_the_region_at_their_own_quart() {
         mod_biome_keys: Default::default(),
         monster_room_mobs: Default::default(),
         level_key: None,
+        worldgen_session: Default::default(),
     };
     let mut worker = generator.worker();
     assert!(matches!(

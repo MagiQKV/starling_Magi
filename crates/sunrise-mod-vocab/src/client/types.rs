@@ -1262,16 +1262,14 @@ pub enum PanelEvent {
         /// The item the pointer was on.
         stack: Stack,
     },
-    /// A click on a slot of a recipe the panel shows (`panel_recipes`): the
-    /// recipe's index in the page's `recipes` and the slot's in it (the results
-    /// come after the slots), and the stack it showed then.
+    /// Click on a recipe slot or extra well (`panel_recipes`), numbered over post-truncation lists; unresolved item slots and `WellIcon::Item` wells do not fire.
     SlotClicked {
         /// The recipe's index in the panel's list.
         recipe: u32,
-        /// The slot's index in the recipe; results come after the slots.
+        /// Post-truncation index in the recipe: kept `slots`, then kept `results`, then kept `extra_inputs`, then kept `extra_outputs`.
         slot: u32,
-        /// The stack the slot showed then.
-        stack: Stack,
+        /// Shown item stack, or `None` for a non-item extra well; unresolved item slots and `WellIcon::Item` wells do not fire.
+        stack: Option<Stack>,
         /// Whether it was a right click.
         right: bool,
     },
@@ -1399,15 +1397,31 @@ pub struct ScreenFocus {
     /// Whether the focused widget is a slider currently taking horizontal arrow edits
     /// (`AbstractSliderButton.canChangeValue`).
     pub slider_editing: bool,
+    /// The focused child (`ContainerEventHandler.getFocused`) as
+    /// [`ScreenWidgets::children`](crate::ScreenWidgets::children) lists it, so a mod compares
+    /// it with its own widgets' ids. A mounted widget is named by its own id, even when another
+    /// widget has the same rectangle; a widget inside a mounted container is reported as the
+    /// container. One of the screen's own widgets is named when exactly one listed child of the
+    /// screen's own is drawn at the focused rectangle. `None` for focus on something that is not
+    /// a listed child, such as an inventory slot or a list row.
+    pub widget: Option<ScreenWidgetId>,
 }
 
 impl ScreenFocus {
-    /// Construct a focus snapshot from its GUI rectangle and slider-edit state.
+    /// Construct a focus snapshot from its GUI rectangle and slider-edit state, naming no child;
+    /// name one with [`with_widget`](Self::with_widget).
     pub fn new(rect: [f32; 4], slider_editing: bool) -> Self {
         Self {
             rect,
             slider_editing,
+            widget: None,
         }
+    }
+
+    /// The same snapshot naming `widget` as the focused child.
+    pub fn with_widget(mut self, widget: Option<ScreenWidgetId>) -> Self {
+        self.widget = widget;
+        self
     }
 }
 

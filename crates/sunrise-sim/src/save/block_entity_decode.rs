@@ -31,6 +31,30 @@ pub fn overlay_block_entity_source(
     current: &Tag,
     items: &crate::items::Items,
 ) -> Tag {
+    // `original` is read as a live entity saves it: a legacy top-level list sits at the declared
+    // path, `components` is a compound and `keepPacked` is the writer's own.
+    let path = block_entity_encode::mod_items_path(block);
+    let migrated = match original {
+        Tag::Compound(map) => {
+            let mut map = map.clone();
+            if matches!(e, crate::containers::BlockEntity::Mod(_)) {
+                crate::block_entity_nbt::lift_items(&mut map, path);
+                crate::block_entity_nbt::nest_items(&mut map, path);
+            }
+            if map
+                .get_str("components")
+                .is_some_and(|tag| !matches!(tag, Tag::Compound(_)))
+            {
+                map.insert("components".into(), Tag::Compound(Compound::new()));
+            }
+            if map.get_str("keepPacked").is_some() {
+                map.insert("keepPacked".into(), Tag::Byte(0));
+            }
+            Some(Tag::Compound(map))
+        }
+        _ => None,
+    };
+    let original = migrated.as_ref().unwrap_or(original);
     let hopper_cooldown = (block == "minecraft:hopper")
         .then(|| number(original.get("TransferCooldown")).unwrap_or(-1) as i32);
     let items_are_payload =
@@ -66,7 +90,13 @@ pub fn overlay_block_entity_source(
             )
         },
     );
-    merge_block_entity(original, &loaded, current, items_are_payload)
+    merge_block_entity(
+        original,
+        &loaded,
+        current,
+        items_are_payload,
+        block_entity_encode::mod_items_path(block),
+    )
 }
 /// `block_entity_nbt::overlay`, then a container that now holds items loses its
 /// loot table (vanilla clears it when the loot is generated into the container).
@@ -75,10 +105,15 @@ pub(super) fn merge_block_entity(
     loaded: &Tag,
     current: &Tag,
     items_are_payload: bool,
+    items_path: &[String],
 ) -> Tag {
     let mut merged = crate::block_entity_nbt::overlay(original, loaded, current, items_are_payload);
+    let mut live = current.clone();
+    if let Tag::Compound(map) = &mut live {
+        crate::block_entity_nbt::lift_items(map, items_path);
+    }
     let has_items = !items_are_payload
-        && matches!(current.get("Items"), Some(Tag::List(items)) if !items.is_empty());
+        && matches!(live.get("Items"), Some(Tag::List(items)) if !items.is_empty());
     if has_items
         && current.get("LootTable").is_none()
         && let Tag::Compound(map) = &mut merged
@@ -109,25 +144,34 @@ pub fn decode_end_gateway(tag: &Tag) -> crate::containers::EndGateway {
         exact_teleport: crate::entity_nbt::flag(tag, "ExactTeleport"),
     }
 }
-/// A mod's block entity: its compound without `id` and the position, and
+/// A mod's block entity: its compound without `id`, the position, the chunk-only `keepPacked`
+/// and an empty `components` patch (save writes them back), and
 /// (when `mod_item_slots > 0`) the `Items` rows within `0..mod_item_slots`
 /// that can be represented losslessly as modeled slots.
 /// Slotless holders (`mod_item_slots == 0`) keep `Items` verbatim in `nbt`,
 /// and rows outside `0..mod_item_slots`, duplicates, invalid or noncanonical
 /// rows, and slotless entries stay verbatim in `nbt`.
+/// A declared nested `items_path` is lifted to the top-level `Items` first.
 /// The game sizes the modeled vector to its declared container when the entity loads.
 pub(super) fn decode_mod_block_entity(
     id: String,
     tag: &Tag,
     mod_item_slots: usize,
+    items_path: &[String],
 ) -> Option<crate::containers::ModBlockEntity> {
     use crate::block_entity_nbt::{item_slot_tag, saved_item_slot};
     let Tag::Compound(map) = tag else {
         return None;
     };
     let mut nbt = map.clone();
-    for key in ["id", "x", "y", "z"] {
+    for key in ["id", "x", "y", "z", "keepPacked"] {
         nbt.remove(&key.into());
+    }
+    if matches!(nbt.get_str("components"), Some(Tag::Compound(patch)) if patch.is_empty()) {
+        nbt.remove_str("components");
+    }
+    if mod_item_slots > 0 {
+        crate::block_entity_nbt::lift_items(&mut nbt, items_path);
     }
     // The published shapes are no field of the mod's: saved data that does not check is dropped.
     let shapes = nbt
@@ -183,8 +227,27 @@ pub(super) fn decode_mod_block_entity(
 /// declared container shape is unknown (`decode_block_entity`).
 const COMPACT_MOD_ITEM_SLOTS: usize = 256;
 
+// A test's stand-in for a block's declared container: its slot count and items path.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_CONTAINER: std::cell::Cell<Option<(usize, &'static [String])>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a test declared a container, which makes every unregistered id a mod's.
+fn test_declared() -> bool {
+    #[cfg(test)]
+    return TEST_CONTAINER.get().is_some();
+    #[cfg(not(test))]
+    false
+}
+
 /// The declared item slot count owned by a mod block's stock container.
 pub fn block_mod_item_slots(block: &str) -> usize {
+    #[cfg(test)]
+    if let Some((slots, _)) = TEST_CONTAINER.get() {
+        return slots;
+    }
     mod_api::__private::parts_installation::block_container(block)
         .map_or(0, |container| container.slots)
 }
@@ -213,12 +276,13 @@ pub fn randomizable_container(e: &crate::containers::BlockEntity, block: &str) -
 /// `LootTable` (`tryLoadLootTable`): the inventory starts empty and `Items` is not read. The
 /// table and seed leave the payload too, to wait beside the block entity. None without a
 /// valid table.
-fn without_container_loot(tag: &Tag) -> Option<Tag> {
+fn without_container_loot(tag: &Tag, items_path: &[String]) -> Option<Tag> {
     PendingContainerLoot::from_tag(tag)?;
     let Tag::Compound(map) = tag else {
         return None;
     };
     let mut map = map.clone();
+    crate::block_entity_nbt::lift_items(&mut map, items_path);
     for key in ["Items", "LootTable", "LootTableSeed"] {
         map.remove(&key.into());
     }
@@ -242,7 +306,9 @@ pub fn decode_block_entity_replacing(
     previous: Option<&crate::containers::BlockEntity>,
 ) -> Option<((i32, i32, i32), crate::containers::BlockEntity)> {
     let slots = block_mod_item_slots(block);
-    let loot_first = (slots > 0).then(|| without_container_loot(tag)).flatten();
+    let loot_first = (slots > 0)
+        .then(|| without_container_loot(tag, block_entity_encode::mod_items_path(block)))
+        .flatten();
     let tag = loot_first.as_ref().unwrap_or(tag);
     let mut decoded = decode_block_entity_with_history(tag, previous, Some(block))?;
     // Several vanilla types share a decoded representation (for example barrel
@@ -279,6 +345,7 @@ pub(super) fn decode_block_entity_with_history(
     // A detached decode can still hold an opaque payload without a known block.
     // At a known block, only an admitted native type gets that representation.
     if crate::block_entity_types::declared(&id)
+        || test_declared()
         || (block.is_none() && id.contains(':') && !id.starts_with("minecraft:"))
     {
         return Some((
@@ -287,6 +354,7 @@ pub(super) fn decode_block_entity_with_history(
                 id,
                 tag,
                 block.map_or(COMPACT_MOD_ITEM_SLOTS, block_mod_item_slots),
+                block.map_or(&[], block_entity_encode::mod_items_path),
             )?)),
         ));
     }

@@ -8,7 +8,7 @@ impl ParticleEngine {
     /// this packet, unlike a naturally declined or culled spawn.
     pub fn handle_level_particles(
         &mut self,
-        random: &mut LegacyRandom,
+        random: &mut impl RandomSource,
         level: Option<&ParticleLevel<'_>>,
         packet: &LevelParticles,
         options: &ParticleOptions,

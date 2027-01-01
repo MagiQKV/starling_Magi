@@ -78,7 +78,7 @@ pub(in crate::game) fn column_groups(
         .map_or(0, |resident| resident.connection_groups.len());
     let new = sections.iter().map(|section| section.entries.len()).sum();
     check_group_capacity(world, old, new, limit)?;
-    let mut seen = sunrise_level::fast_hash::FxHashSet::default();
+    let mut seen = sunrise_level::fast_hash::FxHashSet::default(); // LOOKUP
     for section in sections {
         let [x, y, z] = section.pos;
         if (x, z) != (chunk.x, chunk.z) || !world.shape.has_section(y) || !seen.insert(y) {

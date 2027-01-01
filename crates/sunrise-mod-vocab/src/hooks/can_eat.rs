@@ -5,7 +5,7 @@ pub trait Hooks {
     /// and block interaction eligibility for cake and candle cake.
     /// `player` is the eater: the acting server player (including a LAN guest)
     /// or the local player whose use the client predicts. Read their effects
-    /// through `host.living(player.entity())`.
+    /// through `host.living(player.body(host)?.entity())`.
     /// For food items, `stack` is the food being consumed. For cake and candle
     /// cake, `stack` is `None` regardless of the held item. Vanilla computes
     /// eligibility with always-eat false for cake, or the stack's food component

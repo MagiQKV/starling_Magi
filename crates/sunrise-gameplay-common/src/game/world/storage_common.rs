@@ -7,46 +7,54 @@ use sunrise_level::containers::{BlockEntity, is_chest_block};
 impl crate::game::CommonGame<'_> {
     /// The other half of the open double chest and whether the open one is
     /// the right half (`ChestBlock.getConnectedDirection`).
-    pub fn chest_partner(&self, key: (i32, i32, i32)) -> Option<((i32, i32, i32), bool)> {
+    pub fn chest_partner(
+        &self,
+        lp: &crate::game::CommonTurn,
+        key: (i32, i32, i32),
+    ) -> Option<((i32, i32, i32), bool)> {
         let registry = self.pack.assets.registry;
-        let state = registry.state(self.world.block(key.0, key.1, key.2))?;
+        let state = registry.state(lp.lv.world.block(key.0, key.1, key.2))?;
         if !is_chest_block(&state.name) {
             return None;
         }
         let own = chest_half(state)?;
         let (dx, dz) = own.connected_step()?;
         let other = (key.0 + dx, key.1, key.2 + dz);
-        let other_state = registry.state(self.world.block(other.0, other.1, other.2))?;
+        let other_state = registry.state(lp.lv.world.block(other.0, other.1, other.2))?;
         let paired = own.pairs_with(&chest_half(other_state)?)
             && matches!(
-                self.world.block_entities.get(&other),
+                lp.lv.world.block_entities.get(&other),
                 Some(BlockEntity::Chest(items)) if items.len() == 27
             );
         paired.then_some((other, own.kind == "right"))
     }
     /// The other half of a double chest at `key`, for neighbour updates.
-    pub fn chest_other_half(&self, key: (i32, i32, i32)) -> Option<(i32, i32, i32)> {
-        self.chest_partner(key).map(|p| p.0)
+    pub fn chest_other_half(
+        &self,
+        lp: &crate::game::CommonTurn,
+        key: (i32, i32, i32),
+    ) -> Option<(i32, i32, i32)> {
+        self.chest_partner(lp, key).map(|p| p.0)
     }
     /// The block entities of the open container in menu order, with their
     /// sizes: a double chest is its right half then its left half.
-    pub fn container_parts(&self) -> Vec<((i32, i32, i32), usize)> {
-        let Some(key) = self.container else {
+    pub fn container_parts(&self, lp: &crate::game::CommonTurn) -> Vec<((i32, i32, i32), usize)> {
+        let Some(key) = lp.pl.container else {
             return Vec::new();
         };
-        let Some(entity) = self.world.block_entities.get(&key) else {
+        let Some(entity) = lp.lv.world.block_entities.get(&key) else {
             return Vec::new();
         };
         let own = (key, entity.slots().len());
-        match self.chest_partner(key) {
+        match self.chest_partner(lp, key) {
             Some((other, true)) => vec![own, (other, 27)],
             Some((other, false)) => vec![(other, 27), own],
             None => vec![own],
         }
     }
     /// The number of slots of the open container.
-    pub fn open_container_size(&self) -> usize {
-        self.container_parts().iter().map(|p| p.1).sum()
+    pub fn open_container_size(&self, lp: &crate::game::CommonTurn) -> usize {
+        self.container_parts(lp).iter().map(|p| p.1).sum()
     }
 }
 

@@ -77,65 +77,91 @@ fn a_hopper_layout_mod_menu_opens_its_screen_from_block_packets() {
                     root.prepared().to_owned(),
                     ExecutionRole::IntegratedServer,
                     |game| {
-                        open_to_lan(game);
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        let mut player = guest(1);
-                        player.brand = "sunrise".into();
-                        player.sender = PlayerSender::new(tx, Arc::default());
-                        player.sender.menu_extra_rev = menu_extra::LIVE_DATA_REVISION;
-                        game.server.lan.as_mut().unwrap().hub.guests.push(player);
-                        register_test_menu(game, MENU);
-                        rx.try_iter().for_each(drop);
-                        game.world
-                            .chunks
-                            .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-                        let state = game
-                            .pack
-                            .assets
-                            .registry
-                            .default_state("hopper_fixture:machine")
-                            .unwrap();
-                        game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-                        let containers = game.native_containers();
-                        game.world.block_entities.set_mod_containers(containers);
-                        game.world.block_entities.insert(
-                            pos,
-                            BlockEntity::Mod(Box::new(ModBlockEntity::new(
-                                "hopper_fixture:machine".into(),
-                                ModBlockEntityFields {
-                                    items: vec![None; 5],
-                                    ..Default::default()
+                        game.with_turn(|game, lp| {
+                            open_to_lan(game, lp);
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let mut player = guest(1);
+                            player.brand = "sunrise".into();
+                            player.sender = PlayerSender::new(tx, Arc::default());
+                            player.sender.menu_extra_rev = menu_extra::LIVE_DATA_REVISION;
+                            player.player = sunrise_sim::lan::PlayerSlab::allocate(
+                                &mut game.server.players,
+                                sunrise_sim::lan::ActorIdentity {
+                                    conn: player.conn,
+                                    uuid: player.uuid,
+                                    entity_id: player.entity_id,
+                                    fake: player.is_fake(),
+                                    name: player.name.as_str().into(),
                                 },
-                            ))),
-                        );
-                        assert_eq!(game.mod_menu_at(pos), Some(MENU));
-                        assert_eq!(
-                            game.lan_open_container(1, pos),
-                            sunrise_gameplay_common::game::lan_actions::MenuOpen::Opened
-                        );
-                        let hub = &game.server.lan.as_ref().unwrap().hub;
-                        let menu = hub.guest(1).unwrap().menu.as_ref().unwrap();
-                        assert_eq!((&*menu.registry_id, menu.slot_count()), (MENU, 41));
-                        let packets: Vec<_> = rx
-                            .try_iter()
-                            .flat_map(|out| match out {
-                                Out::Packet(body) => vec![body],
-                                Out::Packets(bodies) => bodies,
-                                _ => vec![],
-                            })
-                            .filter_map(|body| {
-                                let mut reader = Reader::new(&body);
-                                let id = reader.varint().unwrap();
-                                match C::decode(id, reader.rest()).unwrap() {
-                                    C::CustomPayload(p) if p.channel == menu_extra::CHANNEL => {
-                                        Some(C::CustomPayload(p))
+                            )
+                            .unwrap();
+                            let server = &mut game.server;
+                            server
+                                .lan
+                                .as_mut()
+                                .unwrap()
+                                .hub
+                                .guests
+                                .push(player, &mut server.players);
+                            register_test_menu(game, lp, MENU);
+                            rx.try_iter().for_each(drop);
+                            lp.common
+                                .lv
+                                .world
+                                .chunks
+                                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                            let state = game
+                                .pack
+                                .assets
+                                .registry
+                                .default_state("hopper_fixture:machine")
+                                .unwrap();
+                            lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                            let containers = game.native_containers();
+                            lp.common
+                                .lv
+                                .world
+                                .block_entities
+                                .set_mod_containers(containers);
+                            lp.common.lv.world.block_entities.insert(
+                                pos,
+                                BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                                    "hopper_fixture:machine".into(),
+                                    ModBlockEntityFields {
+                                        items: vec![None; 5],
+                                        ..Default::default()
+                                    },
+                                ))),
+                            );
+                            assert_eq!(game.mod_menu_at(&lp.common, pos), Some(MENU));
+                            assert_eq!(
+                                game.lan_open_container(lp, 1, pos),
+                                sunrise_gameplay_common::game::lan_actions::MenuOpen::Opened
+                            );
+                            let hub = &game.server.lan.as_ref().unwrap().hub;
+                            let menu = hub.guest(1).unwrap().menu.as_ref().unwrap();
+                            assert_eq!((&*menu.registry_id, menu.slot_count()), (MENU, 41));
+                            let packets: Vec<_> = rx
+                                .try_iter()
+                                .flat_map(|out| match out {
+                                    Out::Packet(body) => vec![body],
+                                    Out::Packets(bodies) => bodies,
+                                    _ => vec![],
+                                })
+                                .filter_map(|body| {
+                                    let mut reader = Reader::new(&body);
+                                    let id = reader.varint().unwrap();
+                                    match C::decode(id, reader.rest()).unwrap() {
+                                        C::CustomPayload(p) if p.channel == menu_extra::CHANNEL => {
+                                            Some(C::CustomPayload(p))
+                                        }
+                                        C::OpenScreen(p) => Some(C::OpenScreen(p)),
+                                        _ => None,
                                     }
-                                    C::OpenScreen(p) => Some(C::OpenScreen(p)),
-                                    _ => None,
-                                }
-                            })
-                            .collect();
-                        sent = Some((packets, hub.sync_data().builtin.clone(), state));
+                                })
+                                .collect();
+                            sent = Some((packets, hub.sync_data().builtin.clone(), state));
+                        });
                     },
                 );
                 let (packets, builtin, state) = sent.unwrap();
@@ -143,34 +169,39 @@ fn a_hopper_layout_mod_menu_opens_its_screen_from_block_packets() {
                     root.prepared().to_owned(),
                     ExecutionRole::Client,
                     |game| {
-                        let (client, _server) = Pipe::pair();
-                        game.connect_local(client, "Hopper layout").unwrap();
-                        let remote = game.client.remote.as_mut().unwrap();
-                        remote.builtin = Arc::new(builtin);
-                        Arc::make_mut(&mut remote.registries).menu_extra_revision =
-                            menu_extra::LIVE_DATA_REVISION;
-                        game.world
-                            .chunks
-                            .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-                        game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-                        assert_eq!(packets.len(), 2);
-                        for packet in packets {
-                            game.handle_packet(packet).unwrap();
-                        }
-                        assert_eq!(game.client.screen, Screen::Inventory);
-                        let open = game
-                            .client
-                            .mod_screen
-                            .0
-                            .as_ref()
-                            .expect("registered screen for the mod menu");
-                        assert_eq!(open.menu.name, MENU);
-                        assert_eq!(open.menu.block.as_deref(), Some("hopper_fixture:machine"));
-                        assert_eq!(open.layout().slots.len(), 5);
-                        for (slot, x) in [44.0, 62.0, 80.0, 98.0, 116.0].into_iter().enumerate() {
-                            assert_eq!(game.screen_slot(MENU, slot), Some([x, 20.0]));
-                        }
-                        assert_eq!(*heard.lock().unwrap(), [("hopper_fixture", "create")]);
+                        game.with_here(|game, lp| {
+                            let (client, _server) = Pipe::pair();
+                            game.connect_local(lp, client, "Hopper layout").unwrap();
+                            let remote = game.client.remote.as_mut().unwrap();
+                            remote.builtin = Arc::new(builtin);
+                            Arc::make_mut(&mut remote.registries).menu_extra_revision =
+                                menu_extra::LIVE_DATA_REVISION;
+                            lp.common
+                                .lv
+                                .world
+                                .chunks
+                                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                            lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                            assert_eq!(packets.len(), 2);
+                            for packet in packets {
+                                game.handle_packet(lp, packet).unwrap();
+                            }
+                            assert_eq!(game.client.screen, Screen::Inventory);
+                            let open = game
+                                .client
+                                .mod_screen
+                                .0
+                                .as_ref()
+                                .expect("registered screen for the mod menu");
+                            assert_eq!(open.menu.name, MENU);
+                            assert_eq!(open.menu.block.as_deref(), Some("hopper_fixture:machine"));
+                            assert_eq!(open.layout().slots.len(), 5);
+                            for (slot, x) in [44.0, 62.0, 80.0, 98.0, 116.0].into_iter().enumerate()
+                            {
+                                assert_eq!(game.screen_slot(lp, MENU, slot), Some([x, 20.0]));
+                            }
+                            assert_eq!(*heard.lock().unwrap(), [("hopper_fixture", "create")]);
+                        });
                     },
                 );
             },
@@ -221,85 +252,96 @@ fn a_mod_blocks_custom_menu_gets_its_registered_screen() {
                     root.prepared().to_owned(),
                     sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
                     |game| {
-                        seed_native_menu(game, 1, CRATE_MENU);
-                        game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-                            game.motion,
-                            sunrise_core::geometry::Vec3::new(17.5, 64.0, -8.5),
-                        ));
-                        let pos = (17, 63, -9);
-                        game.world
-                            .chunks
-                            .insert((1, -1), Arc::new(sunrise_level::chunk::Chunk::empty(1, -1)));
-                        let state = game
-                            .pack
-                            .assets
-                            .registry
-                            .default_state("test:crate")
-                            .unwrap();
-                        game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-                        assert!(game.open_native_screen(pos, Some(pos), 27, None));
-                        let open = game
-                            .client
-                            .mod_screen
-                            .0
-                            .as_ref()
-                            .expect("the menu type's screen");
-                        assert_eq!(open.menu.block.as_deref(), Some("test:crate"));
-                        assert_eq!(open.layout().height, 166.0);
-                        assert!(open.layout().slots[4].is_none());
-                        game.container = Some(pos);
-                        game.client.title.0 = None;
-                        game.client.chat_ui.hide_gui = true;
-                        game.client.settings.gui_scale = 2;
-                        game.level.recipe_book.open = [false; 4];
-                        game.world
-                            .block_entities
-                            .insert(pos, BlockEntity::Chest(vec![None; 27]));
-                        game.set_screen(Screen::Inventory);
-                        // No new motion: the odd-sized resize allows GUI scale 2.
-                        let small = [638, 478];
-                        let projection = game.pointer_projection(small);
-                        let sample = projection
-                            .window
-                            .physical_sample(PhysicalPosition::new(321.75, 231.75));
-                        game.set_window_cursor(sample, projection);
-                        game.hud(small);
-                        game.hud([641, 481]);
+                        game.with_here(|game, lp| {
+                            seed_native_menu(game, lp, 1, CRATE_MENU);
+                            lp.common
+                                .pl
+                                .player
+                                .set_live(sunrise_sim::motion::PlayerMotion::new(
+                                    game.motion,
+                                    sunrise_core::geometry::Vec3::new(17.5, 64.0, -8.5),
+                                ));
+                            let pos = (17, 63, -9);
+                            lp.common.lv.world.chunks.insert(
+                                (1, -1),
+                                Arc::new(sunrise_level::chunk::Chunk::empty(1, -1)),
+                            );
+                            let state = game
+                                .pack
+                                .assets
+                                .registry
+                                .default_state("test:crate")
+                                .unwrap();
+                            lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                            assert!(game.open_native_screen(lp, pos, Some(pos), 27, None));
+                            let open = game
+                                .client
+                                .mod_screen
+                                .0
+                                .as_ref()
+                                .expect("the menu type's screen");
+                            assert_eq!(open.menu.block.as_deref(), Some("test:crate"));
+                            assert_eq!(open.layout().height, 166.0);
+                            assert!(open.layout().slots[4].is_none());
+                            lp.common.pl.container = Some(pos);
+                            game.client.title.0 = None;
+                            game.client.chat_ui.hide_gui = true;
+                            game.client.settings.gui_scale = 2;
+                            game.level.recipe_book.open = [false; 4];
+                            lp.common
+                                .lv
+                                .world
+                                .block_entities
+                                .insert(pos, BlockEntity::Chest(vec![None; 27]));
+                            game.set_screen(lp, Screen::Inventory);
+                            // No new motion: the odd-sized resize allows GUI scale 2.
+                            let small = [638, 478];
+                            let projection = game.pointer_projection(small);
+                            let sample = projection
+                                .window
+                                .physical_sample(PhysicalPosition::new(321.75, 231.75));
+                            game.set_window_cursor(sample, projection);
+                            game.hud(lp, small);
+                            game.hud(lp, [641, 481]);
 
-                        // A cursor supplied in GUI pixels directly still truncates toward zero.
-                        game.client.window_cursor = None;
-                        game.client.cursor = (-3.75, 129.75);
-                        game.hud([641, 481]);
-                        {
-                            let seen = seen.lock().unwrap();
-                            let block = Some("test:crate".to_owned());
-                            assert_eq!(seen.draw, vec![(block, Some([17, 63, -9])); 3]);
+                            // A cursor supplied in GUI pixels directly still truncates toward zero.
+                            game.client.window_cursor = None;
+                            game.client.cursor = (-3.75, 129.75);
+                            game.hud(lp, [641, 481]);
+                            {
+                                let seen = seen.lock().unwrap();
+                                let block = Some("test:crate".to_owned());
+                                assert_eq!(seen.draw, vec![(block, Some([17, 63, -9])); 3]);
+                                assert_eq!(
+                                    seen.frames,
+                                    [
+                                        Frame {
+                                            pointer: [321, 231],
+                                            size: [638, 478],
+                                            origin: [231.0, 156.0],
+                                        },
+                                        Frame {
+                                            pointer: [161, 116],
+                                            size: [321, 241],
+                                            origin: [72.0, 37.0],
+                                        },
+                                        Frame {
+                                            pointer: [-3, 129],
+                                            size: [321, 241],
+                                            origin: [72.0, 37.0],
+                                        },
+                                    ]
+                                );
+                                assert_eq!(
+                                    seen.tooltip_at,
+                                    [[90.0, 75.0], [89.0, 79.0], [-75.75, 92.75]]
+                                );
+                            }
                             assert_eq!(
-                                seen.frames,
-                                [
-                                    Frame {
-                                        pointer: [321, 231],
-                                        size: [638, 478],
-                                        origin: [231.0, 156.0],
-                                    },
-                                    Frame {
-                                        pointer: [161, 116],
-                                        size: [321, 241],
-                                        origin: [72.0, 37.0],
-                                    },
-                                    Frame {
-                                        pointer: [-3, 129],
-                                        size: [321, 241],
-                                        origin: [72.0, 37.0],
-                                    },
-                                ]
+                                game.menu_opener_block(&lp.common, pos, CRATE_MENU),
+                                Some("test:crate")
                             );
-                            assert_eq!(
-                                seen.tooltip_at,
-                                [[90.0, 75.0], [89.0, 79.0], [-75.75, 92.75]]
-                            );
-                        }
-                        assert_eq!(game.menu_opener_block(pos, CRATE_MENU), Some("test:crate"));
+                        });
                     },
                 );
             },
@@ -328,28 +370,30 @@ fn a_mod_menu_opened_without_a_block_gets_its_types_screen() {
         )],
         || {
             with_listener(|game, seen| {
-                let key = (i32::MIN, 0, 0);
-                seed_native_menu(game, 1, PACK);
-                assert!(game.open_native_screen(key, None, 9, None));
-                let open = game
-                    .client
-                    .mod_screen
-                    .0
-                    .as_ref()
-                    .expect("the menu type's screen");
-                assert_eq!((open.layout().height, &open.menu.block), (133.0, &None));
-                assert_eq!(open.layout().slots, vec![None; 9]);
-                game.container = Some(key);
-                game.set_screen(Screen::Inventory);
-                let mut batch = HudBatch::scratch([128, 128]);
-                assert!(game.draw_native_screen(&mut batch, 0.0, 0.0));
-                assert_eq!(seen.lock().unwrap().draw, [(None, None)]);
-                seed_native_menu(game, 2, "minecraft:generic_9x3");
-                assert!(game.open_native_screen(key, None, 27, None));
-                assert!(
-                    game.client.mod_screen.0.is_none(),
-                    "a vanilla chest keeps its screen"
-                );
+                game.with_here(|game, lp| {
+                    let key = (i32::MIN, 0, 0);
+                    seed_native_menu(game, lp, 1, PACK);
+                    assert!(game.open_native_screen(lp, key, None, 9, None));
+                    let open = game
+                        .client
+                        .mod_screen
+                        .0
+                        .as_ref()
+                        .expect("the menu type's screen");
+                    assert_eq!((open.layout().height, &open.menu.block), (133.0, &None));
+                    assert_eq!(open.layout().slots, vec![None; 9]);
+                    lp.common.pl.container = Some(key);
+                    game.set_screen(lp, Screen::Inventory);
+                    let mut batch = HudBatch::scratch([128, 128]);
+                    assert!(game.draw_native_screen(lp, &mut batch, 0.0, 0.0));
+                    assert_eq!(seen.lock().unwrap().draw, [(None, None)]);
+                    seed_native_menu(game, lp, 2, "minecraft:generic_9x3");
+                    assert!(game.open_native_screen(lp, key, None, 27, None));
+                    assert!(
+                        game.client.mod_screen.0.is_none(),
+                        "a vanilla chest keeps its screen"
+                    );
+                });
             });
         },
     );
@@ -435,105 +479,118 @@ fn custom_menu_screens_route_by_menu_type_and_allow_cross_mod_slot_controls() {
                     root.prepared().to_owned(),
                     sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
                     |game| {
-                        use sunrise_protocol::packets::play::Serverbound;
-                        let (mut peer, _writer) =
-                            crate::game::remote::tests::connect_menu_test(game);
-                        game.world
-                            .chunks
-                            .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-                        for (x, block, menu_name, hidden, screen_owner) in [
-                            (1, "alpha:machine", "alpha:hopper", 4, "beta"),
-                            (2, "beta:machine", "beta:hopper", 0, "alpha"),
-                        ] {
-                            let pos = (x, 64, 0);
-                            let state = game.pack.assets.registry.default_state(block).unwrap();
-                            game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-                            heard.lock().unwrap().clear();
-                            seed_native_menu(game, x, menu_name);
-                            assert!(game.open_native_screen(pos, Some(pos), 5, None));
-                            game.container = Some(pos);
-                            game.set_screen(Screen::Inventory);
-                            let open = game
-                                .client
-                                .mod_screen
-                                .0
-                                .as_ref()
-                                .expect("the machine's screen");
-                            let (menu, open_block, base) = (
-                                open.menu.name.clone(),
-                                open.menu.block.clone().unwrap(),
-                                open.container_slot_base(),
-                            );
-                            assert_eq!(menu, menu_name);
-                            assert_eq!(open_block, block);
-                            let shown: Vec<_> = (0..5).filter(|&i| i != hidden).collect();
-                            let ids: Vec<_> = shown.iter().map(|i| base + i).collect();
-                            assert_eq!(game.native_screen_slots(), Some(ids));
-                            let mut batch = HudBatch::scratch([512, 512]);
-                            let (ox, oy) = game.inventory_origin(&batch);
-                            game.client.cursor = (ox + 90.0, oy + 105.0);
-                            assert!(game.draw_native_screen(&mut batch, ox, oy));
-                            assert!(game.native_screen_press_at(&batch, false));
-                            let click = (0..32).find_map(|_| {
-                                let (id, body) = peer.recv().ok()?;
-                                match Serverbound::decode(id, &body).unwrap() {
-                                    Serverbound::ContainerButtonClick(click) => Some(click),
-                                    _ => None,
+                        game.with_here(|game, lp| {
+                            use sunrise_protocol::packets::play::Serverbound;
+                            let (mut peer, _writer) =
+                                crate::game::remote::tests::connect_menu_test(game, lp);
+                            lp.common
+                                .lv
+                                .world
+                                .chunks
+                                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                            for (x, block, menu_name, hidden, screen_owner) in [
+                                (1, "alpha:machine", "alpha:hopper", 4, "beta"),
+                                (2, "beta:machine", "beta:hopper", 0, "alpha"),
+                            ] {
+                                let pos = (x, 64, 0);
+                                let state = game.pack.assets.registry.default_state(block).unwrap();
+                                lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                                heard.lock().unwrap().clear();
+                                seed_native_menu(game, lp, x, menu_name);
+                                assert!(game.open_native_screen(lp, pos, Some(pos), 5, None));
+                                lp.common.pl.container = Some(pos);
+                                game.set_screen(lp, Screen::Inventory);
+                                let open = game
+                                    .client
+                                    .mod_screen
+                                    .0
+                                    .as_ref()
+                                    .expect("the machine's screen");
+                                let (menu, open_block, base) = (
+                                    open.menu.name.clone(),
+                                    open.menu.block.clone().unwrap(),
+                                    open.container_slot_base(),
+                                );
+                                assert_eq!(menu, menu_name);
+                                assert_eq!(open_block, block);
+                                let shown: Vec<_> = (0..5).filter(|&i| i != hidden).collect();
+                                let ids: Vec<_> = shown.iter().map(|i| base + i).collect();
+                                assert_eq!(game.native_screen_slots(lp), Some(ids));
+                                let mut batch = HudBatch::scratch([512, 512]);
+                                let (ox, oy) = game.inventory_origin(lp, &batch);
+                                game.client.cursor = (ox + 90.0, oy + 105.0);
+                                assert!(game.draw_native_screen(lp, &mut batch, ox, oy));
+                                assert!(game.native_screen_press_at(lp, &batch, false));
+                                let click = (0..32).find_map(|_| {
+                                    let (id, body) = peer.recv().ok()?;
+                                    match Serverbound::decode(id, &body).unwrap() {
+                                        Serverbound::ContainerButtonClick(click) => Some(click),
+                                        _ => None,
+                                    }
+                                });
+                                let click = click.expect("the active hopper's button");
+                                assert_eq!((click.container, click.button), (x, hidden as i32));
+                                let mut lines = Vec::new();
+                                game.native_screen_tooltip_lines(lp, &batch, None, &mut lines);
+                                assert_eq!(
+                                    lines,
+                                    [(sunrise_game_data::text::Text::literal(screen_owner), 0)]
+                                );
+                                let hooks = ["create", "draw", "click", "tooltip"];
+                                let only_owner: Vec<_> =
+                                    hooks.iter().map(|&hook| (screen_owner, hook)).collect();
+                                assert_eq!(*heard.lock().unwrap(), only_owner);
+                                // Any mod may read, move, activate, and hide slots on the open screen.
+                                for calling in ["alpha", "beta"] {
+                                    let _call = mod_api::content::crash::enter_native_mod(
+                                        mod_api::content::crash::ModCall {
+                                            id: calling,
+                                            hook: "menu_screen_draw",
+                                            part: None,
+                                        },
+                                    );
+                                    assert!(game.screen_slot(lp, &menu, shown[0]).is_some());
+                                    assert_eq!(
+                                        game.set_screen_slot(lp, &menu, shown[0], Some([1.0, 1.0])),
+                                        Ok(())
+                                    );
+                                    assert_eq!(
+                                        game.set_screen_slot(lp, &menu, hidden, Some([20.0, 20.0])),
+                                        Ok(())
+                                    );
+                                    assert_eq!(
+                                        game.screen_slot(lp, &menu, hidden),
+                                        Some([20.0, 20.0])
+                                    );
+                                    assert_eq!(
+                                        game.set_screen_slot(lp, &menu, hidden, None),
+                                        Ok(())
+                                    );
+                                    assert_eq!(game.screen_slot(lp, &menu, hidden), None);
                                 }
-                            });
-                            let click = click.expect("the active hopper's button");
-                            assert_eq!((click.container, click.button), (x, hidden as i32));
-                            let mut lines = Vec::new();
-                            game.native_screen_tooltip_lines(&batch, None, &mut lines);
-                            assert_eq!(
-                                lines,
-                                [(sunrise_game_data::text::Text::literal(screen_owner), 0)]
-                            );
-                            let hooks = ["create", "draw", "click", "tooltip"];
-                            let only_owner: Vec<_> =
-                                hooks.iter().map(|&hook| (screen_owner, hook)).collect();
-                            assert_eq!(*heard.lock().unwrap(), only_owner);
-                            // Any mod may read, move, activate, and hide slots on the open screen.
-                            for calling in ["alpha", "beta"] {
-                                let _call = mod_api::content::crash::enter_native_mod(
-                                    mod_api::content::crash::ModCall {
-                                        id: calling,
-                                        hook: "menu_screen_draw",
-                                        part: None,
-                                    },
-                                );
-                                assert!(game.screen_slot(&menu, shown[0]).is_some());
-                                assert_eq!(
-                                    game.set_screen_slot(&menu, shown[0], Some([1.0, 1.0])),
-                                    Ok(())
-                                );
-                                assert_eq!(
-                                    game.set_screen_slot(&menu, hidden, Some([20.0, 20.0])),
-                                    Ok(())
-                                );
-                                assert_eq!(game.screen_slot(&menu, hidden), Some([20.0, 20.0]));
-                                assert_eq!(game.set_screen_slot(&menu, hidden, None), Ok(()));
-                                assert_eq!(game.screen_slot(&menu, hidden), None);
                             }
-                        }
-                        // A vanilla hopper asks neither mod.
-                        let pos = (3, 64, 0);
-                        let state = game
-                            .pack
-                            .assets
-                            .registry
-                            .default_state("minecraft:hopper")
-                            .unwrap();
-                        game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-                        heard.lock().unwrap().clear();
-                        seed_native_menu(game, 3, "minecraft:hopper");
-                        assert!(game.open_native_screen(pos, Some(pos), 5, None));
-                        assert!(
-                            game.client.mod_screen.0.is_none(),
-                            "a vanilla hopper keeps its screen"
-                        );
-                        assert_eq!(game.menu_opener_block(pos, "minecraft:hopper"), None);
-                        assert!(heard.lock().unwrap().is_empty());
+                            // A vanilla hopper asks neither mod.
+                            let pos = (3, 64, 0);
+                            let state = game
+                                .pack
+                                .assets
+                                .registry
+                                .default_state("minecraft:hopper")
+                                .unwrap();
+                            lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                            heard.lock().unwrap().clear();
+                            seed_native_menu(game, lp, 3, "minecraft:hopper");
+                            assert!(game.open_native_screen(lp, pos, Some(pos), 5, None));
+                            assert!(
+                                game.client.mod_screen.0.is_none(),
+                                "a vanilla hopper keeps its screen"
+                            );
+                            assert_eq!(
+                                game.menu_opener_block(&lp.common, pos, "minecraft:hopper"),
+                                None
+                            );
+                            assert!(heard.lock().unwrap().is_empty());
+                        });
                     },
                 );
             },
@@ -567,8 +624,9 @@ fn slotless_screen_draw_sees_full_width_updates_only_for_its_window() {
         )],
         || {
             with_listener(|game, seen| {
+                game.with_here(|game, lp| {
                 let (pipe, _server) = Pipe::pair();
-                game.connect_local(pipe, "Slotless").unwrap();
+                game.connect_local(lp, pipe, "Slotless").unwrap();
                 let remote = game.client.remote.as_mut().unwrap();
                 Arc::make_mut(&mut remote.registries).menu_extra_revision = LIVE_DATA_REVISION;
                 Arc::make_mut(&mut remote.builtin).registries.insert(
@@ -578,19 +636,19 @@ fn slotless_screen_draw_sees_full_width_updates_only_for_its_window() {
                     ),
                 );
                 let open =
-                    |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, window, menu| {
-                        game.handle_packet(C::OpenScreen(OpenScreen {
+                    |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn, window, menu| {
+                        game.handle_packet(lp, C::OpenScreen(OpenScreen {
                             container: window,
                             menu,
                             title: sunrise_core::nbt::Tag::String("Test".into()),
                         }))
                         .unwrap();
                     };
-                let receive = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                let receive = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn,
                                window,
                                index,
                                value| {
-                    game.handle_packet(C::CustomPayload(CustomPayload {
+                    game.handle_packet(lp, C::CustomPayload(CustomPayload {
                         channel: DATA_CHANNEL.into(),
                         data: DataSlot {
                             window,
@@ -601,39 +659,39 @@ fn slotless_screen_draw_sees_full_width_updates_only_for_its_window() {
                     }))
                     .unwrap();
                 };
-                let draw = |game: &sunrise_client_gameplay::game::ClientGame<'_>| {
+                let draw = |game: &sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn| {
                     let mut batch = HudBatch::scratch([200, 200]);
-                    assert!(game.draw_native_screen(&mut batch, 0.0, 0.0));
+                    assert!(game.draw_native_screen(lp, &mut batch, 0.0, 0.0));
                 };
-                open(game, 1, 0); // Anvil
-                assert!(game.station.is_some());
-                assert!(!game.slots().is_empty());
+                open(game, lp, 1, 0); // Anvil
+                assert!(lp.common.pl.station.is_some());
+                assert!(!game.slots(lp).is_empty());
                 game.client.cursor = (25.0, 40.0);
-                open(game, 2, 1); // No intervening close packet.
+                open(game, lp, 2, 1); // No intervening close packet.
                 assert_eq!(game.client.screen, Screen::Inventory);
                 assert_eq!(game.client.cursor, (25.0, 40.0));
-                assert!(game.station.is_none());
-                assert!(game.slots().is_empty());
-                assert_eq!(game.slot_count(), 0);
+                assert!(lp.common.pl.station.is_none());
+                assert!(game.slots(lp).is_empty());
+                assert_eq!(game.slot_count(lp), 0);
                 assert_eq!(crate::game::inventory_screen_slot(PACK, 0), None);
                 assert_eq!(
-                    game.slot_at(&HudBatch::scratch([200, 200]), 25.0, 40.0),
+                    game.slot_at(lp, &HudBatch::scratch([200, 200]), 25.0, 40.0),
                     None
                 );
                 seen.lock().unwrap().cancel_opening = true;
-                game.set_screen(Screen::Paused);
+                game.set_screen(lp, Screen::Paused);
                 assert_eq!(game.client.screen, Screen::Inventory);
                 assert!(
-                    game.native_screen_shown(),
+                    game.native_screen_shown(lp),
                     "an unrelated veto keeps the menu"
                 );
                 seen.lock().unwrap().cancel_opening = false;
-                receive(game, 2, 0, -80_000);
-                receive(game, 2, 1, 3);
-                draw(game);
-                receive(game, 2, 2, 9);
-                receive(game, 2, 0, i32::MAX);
-                draw(game);
+                receive(game, lp, 2, 0, -80_000);
+                receive(game, lp, 2, 1, 3);
+                draw(game, lp);
+                receive(game, lp, 2, 2, 9);
+                receive(game, lp, 2, 0, i32::MAX);
+                draw(game, lp);
                 let first = game.client.remote.as_ref().unwrap().menu.generation;
                 // Even before the old state is dropped, another generation
                 // of the same window cannot see it or write to it.
@@ -643,21 +701,21 @@ fn slotless_screen_draw_sees_full_width_updates_only_for_its_window() {
                     .unwrap()
                     .menu
                     .set(Some((2, PACK.into())));
-                assert!(game.shown_native_screen().is_none());
-                assert!(!game.native_screen_data(2, 0, 8));
-                open(game, 2, 1); // Same id, new opening.
+                assert!(game.shown_native_screen(lp).is_none());
+                assert!(!game.native_screen_data(lp, 2, 0, 8));
+                open(game, lp, 2, 1); // Same id, new opening.
                 assert_ne!(game.client.remote.as_ref().unwrap().menu.generation, first);
-                receive(game, 3, 0, 8);
-                draw(game);
-                receive(game, 2, 0, -17);
-                receive(game, 2, 1, i32::MIN);
-                draw(game);
-                game.handle_packet(C::ContainerClose(ContainerClose { container: 2 }))
+                receive(game, lp, 3, 0, 8);
+                draw(game, lp);
+                receive(game, lp, 2, 0, -17);
+                receive(game, lp, 2, 1, i32::MIN);
+                draw(game, lp);
+                game.handle_packet(lp, C::ContainerClose(ContainerClose { container: 2 }))
                     .unwrap();
-                receive(game, 2, 1, 18);
-                assert!(game.shown_native_screen().is_none());
+                receive(game, lp, 2, 1, 18);
+                assert!(game.shown_native_screen(lp).is_none());
                 seen.lock().unwrap().cancel_opening = true;
-                open(game, 2, 1);
+                open(game, lp, 2, 1);
                 assert_eq!(game.client.screen, Screen::Playing);
                 assert!(
                     game.client.mod_screen.0.is_none(),
@@ -673,6 +731,7 @@ fn slotless_screen_draw_sees_full_width_updates_only_for_its_window() {
                         vec![-17, i32::MIN],
                     ]
                 );
+            });
             })
         },
     );
@@ -724,200 +783,221 @@ fn stock_menu_data_sync_round_trips_above_255_and_enforces_signed_short_boundary
             root.prepared().to_owned(),
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
             |game| {
-                const MENU: &str = "minecraft:generic_9x3";
-                let generation = seed_native_menu(game, 1, MENU);
-                let pos = (17, 63, -9);
-                game.world
-                    .chunks
-                    .insert((1, -1), Arc::new(sunrise_level::chunk::Chunk::empty(1, -1)));
-                let state = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("test:crate")
-                    .unwrap();
-                game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-                assert!(game.open_native_screen(pos, Some(pos), 27, None));
-                assert!(
-                    game.client.mod_screen.0.is_none(),
-                    "the stock menu has no mod factory"
-                );
-                // Stock screens cannot be replaced by registration. Stage a draw
-                // probe to inspect the data delivered by the stock packet handler.
-                let draw_seen = seen.clone();
-                game.client.mod_screen.0 = Some(OpenNativeScreen {
-                    menu: OpenNativeMenu {
-                        key: pos,
-                        window: 1,
-                        generation,
-                        name: MENU.into(),
-                        title: None,
-                        block: None,
-                        pos: None,
-                        mod_type: None,
-                        data: Vec::new(),
-                    },
-                    slot_moves: Default::default(),
-                    layout_revision: 0,
-                    shown: false,
-                    detached: false,
-                    screen: mod_api::__private::OwnedMenuScreen::new(
-                        "test",
-                        0,
-                        mod_api::MenuScreen::new(mod_api::MenuScreenLayout {
-                            width: 176.0,
-                            height: 166.0,
-                            own_background: true,
-                            own_labels: true,
-                            ..Default::default()
-                        })
-                        .with_draw(move |_, frame, _| {
-                            draw_seen.lock().unwrap().data.push(frame.data.to_vec());
-                        }),
-                    ),
-                });
-                game.container = Some(pos);
-                game.set_screen(Screen::Inventory);
-
-                let config = NetConfig {
-                    announce: false,
-                    listen: false,
-                    ..NetConfig::loopback(0, "StockDataSyncTest".into(), 2)
-                };
-                let sync = Arc::new(SyncData::empty());
-                let lan = Lan::start_with(sync.clone(), config).unwrap();
-                let encoder = ChunkEncoder::new(
-                    [] as [(Arc<str>, bool); 0],
-                    &sunrise_protocol::registry::Builtin::default(),
-                    &[],
-                    &[],
-                    Default::default(),
-                );
-                let hub_config = HubConfig {
-                    default_game_mode: 0,
-                    guest_commands: false,
-                    force_game_mode: false,
-                    hardcore: false,
-                    view_distance: 10,
-                    simulation_distance: 10,
-                    dimension: "minecraft:overworld".into(),
-                    allow_flight: false,
-                    seed: 0,
-                    max_players: 20,
-                    integrated: false,
-                    levels: Default::default(),
-                    level_seeds: Default::default(),
-                };
-                let mut hub = Hub::new(lan, sync, encoder, hub_config, game.loop_context.clone());
-                let (tx, rx) = std::sync::mpsc::channel();
-                let mut guest = Guest::new(
-                    Joined {
-                        conn: 1,
-                        uuid: 1,
-                        name: "Guest".into(),
-                        properties: Vec::new(),
-                        info: ClientInformation::new(8),
-                        brand: "sunrise".into(),
-                        sender: PlayerSender::new(tx, Arc::default()),
-                        latency: Arc::new(std::sync::atomic::AtomicI32::new(0)),
-                        address: "127.0.0.1:25565".parse().unwrap(),
-                        expected: false,
-                    },
-                    1,
-                    [17.5, 64.0, -8.5],
-                    8,
-                );
-                guest.placed = true;
-                guest.dimension = "minecraft:overworld".into();
-                let max_wire_index = usize::from(i16::MAX as u16);
-                let mut data = vec![0i32; 65_537];
-                data[0] = 11;
-                data[300] = 22;
-                data[max_wire_index] = 33;
-                data[max_wire_index + 1] = 44;
-                data[65_536] = 55;
-                let mut server_world = World::new(game.res.facts().air, 0);
-                server_world.block_entities.insert(
-                    pos,
-                    BlockEntity::Mod(Box::new(ModBlockEntity::new(
-                        "test:crate".into(),
-                        ModBlockEntityFields {
-                            data,
-                            ..Default::default()
+                game.with_here(|game, lp| {
+                    const MENU: &str = "minecraft:generic_9x3";
+                    let generation = seed_native_menu(game, lp, 1, MENU);
+                    let pos = (17, 63, -9);
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((1, -1), Arc::new(sunrise_level::chunk::Chunk::empty(1, -1)));
+                    let state = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("test:crate")
+                        .unwrap();
+                    lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                    assert!(game.open_native_screen(lp, pos, Some(pos), 27, None));
+                    assert!(
+                        game.client.mod_screen.0.is_none(),
+                        "the stock menu has no mod factory"
+                    );
+                    // Stock screens cannot be replaced by registration. Stage a draw
+                    // probe to inspect the data delivered by the stock packet handler.
+                    let draw_seen = seen.clone();
+                    game.client.mod_screen.0 = Some(OpenNativeScreen {
+                        menu: OpenNativeMenu {
+                            key: pos,
+                            window: 1,
+                            generation,
+                            name: MENU.into(),
+                            title: None,
+                            block: None,
+                            pos: None,
+                            mod_type: None,
+                            data: Vec::new(),
                         },
-                    ))),
-                );
+                        slot_moves: Default::default(),
+                        layout_revision: 0,
+                        shown: false,
+                        detached: false,
+                        screen: mod_api::__private::OwnedMenuScreen::new(
+                            "test",
+                            0,
+                            mod_api::MenuScreen::new(mod_api::MenuScreenLayout {
+                                width: 176.0,
+                                height: 166.0,
+                                own_background: true,
+                                own_labels: true,
+                                ..Default::default()
+                            })
+                            .with_draw(move |_, frame, _| {
+                                draw_seen.lock().unwrap().data.push(frame.data.to_vec());
+                            }),
+                        ),
+                    });
+                    lp.common.pl.container = Some(pos);
+                    game.set_screen(lp, Screen::Inventory);
 
-                guest.menu = Some(Menu {
-                    window: 1,
-                    active_chest: None,
-                    kind: 2,
-                    pos: Some(pos),
-                    slots: Slots::Block(pos),
-                    size: 27,
-                    state: 0,
-                    sent: Vec::new(),
-                    drag: None,
-                    sent_data: Vec::new(),
-                    reported_unsent_data_len: None,
-                    blockless_data: Vec::new(),
+                    let config = NetConfig {
+                        announce: false,
+                        listen: false,
+                        ..NetConfig::loopback(0, "StockDataSyncTest".into(), 2)
+                    };
+                    let mut sync = SyncData::empty();
+                    sync.dynamic.registries.insert(
+                        "minecraft:dimension_type".into(),
+                        [
+                            "minecraft:overworld",
+                            "minecraft:the_nether",
+                            "minecraft:the_end",
+                        ]
+                        .map(|name| (name.to_owned(), None))
+                        .to_vec(),
+                    );
+                    let sync = Arc::new(sync);
+                    let lan = Lan::start_with(sync.clone(), config).unwrap();
+                    let encoder = ChunkEncoder::new(
+                        [] as [(Arc<str>, bool); 0],
+                        &sunrise_protocol::registry::Builtin::default(),
+                        &[],
+                        &[],
+                        Default::default(),
+                    );
+                    let hub_config = HubConfig {
+                        default_game_mode: 0,
+                        guest_commands: false,
+                        force_game_mode: false,
+                        hardcore: false,
+                        view_distance: 10,
+                        simulation_distance: 10,
+                        allow_flight: false,
+                        seed: 0,
+                        max_players: 20,
+                        integrated: false,
+                        levels: Default::default(),
+                        level_seeds: Default::default(),
+                    };
+                    let mut hub =
+                        Hub::new(lan, sync, encoder, hub_config, game.loop_context.clone());
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let mut slab = sunrise_sim::lan::TestSlab::new();
+                    let mut guest = Guest::new(
+                        slab.alloc_at([17.5, 64.0, -8.5]),
+                        Joined {
+                            conn: 1,
+                            uuid: 1,
+                            name: "Guest".into(),
+                            properties: Vec::new(),
+                            info: ClientInformation::new(8),
+                            brand: "sunrise".into(),
+                            sender: PlayerSender::new(tx, Arc::default()),
+                            latency: Arc::new(std::sync::atomic::AtomicI32::new(0)),
+                            address: "127.0.0.1:25565".parse().unwrap(),
+                            expected: false,
+                        },
+                        1,
+                        [17.5, 64.0, -8.5],
+                        8,
+                    );
+                    guest.placed = true;
+                    guest.dimension = "minecraft:overworld".into();
+                    let max_wire_index = usize::from(i16::MAX as u16);
+                    let mut data = vec![0i32; 65_537];
+                    data[0] = 11;
+                    data[300] = 22;
+                    data[max_wire_index] = 33;
+                    data[max_wire_index + 1] = 44;
+                    data[65_536] = 55;
+                    let mut server_world = World::new(game.res.facts().air, 0);
+                    server_world.block_entities.insert(
+                        pos,
+                        BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                            "test:crate".into(),
+                            ModBlockEntityFields {
+                                data,
+                                ..Default::default()
+                            },
+                        ))),
+                    );
 
-                    mod_type: None,
-                    registry_id: MENU.into(),
-                    craft: None,
-                    links: Vec::new(),
-                    opening_item: None,
-                    asks_still_valid: false,
-                    block_openers: sunrise_sim::lan::menu::Slots::Block(pos)
-                        .block_openers(&server_world, Some(pos)),
-                    opener_block: None,
-                    removed: false,
-                    slot_changed_seen: None,
+                    guest.menu = Some(Menu {
+                        window: 1,
+                        active_chest: None,
+                        kind: 2,
+                        pos: Some(pos),
+                        slots: Slots::Block(pos),
+                        size: 27,
+                        state: 0,
+                        sent: Vec::new(),
+                        drag: None,
+                        sent_data: Vec::new(),
+                        reported_unsent_data_len: None,
+                        blockless_data: Vec::new(),
+
+                        mod_type: None,
+                        registry_id: MENU.into(),
+                        craft: None,
+                        links: Vec::new(),
+                        opening_item: None,
+                        asks_still_valid: false,
+                        block_openers: sunrise_sim::lan::menu::Slots::Block(pos)
+                            .block_openers(&server_world, Some(pos)),
+                        opener_block: None,
+                        removed: false,
+                        slot_changed_seen: None,
+                    });
+                    hub.guests.push(guest, &mut slab);
+
+                    let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+                    hub.sync_containers(level, &server_world, &mut slab);
+                    let packets: Vec<C> = rx
+                        .try_iter()
+                        .flat_map(|out| match out {
+                            Out::Packet(body) => vec![body],
+                            Out::Packets(bodies) => bodies,
+                            _ => Vec::new(),
+                        })
+                        .filter_map(|body| {
+                            let mut reader = Reader::new(&body);
+                            let id = reader.varint().unwrap();
+                            match C::decode(id, reader.rest()).unwrap() {
+                                packet @ C::ContainerSetData(_) => Some(packet),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    assert_eq!(packets.len(), max_wire_index + 1);
+                    for packet in packets {
+                        game.handle_packet(lp, packet).unwrap();
+                    }
+
+                    // Signed-short negative wire IDs must be rejected instead of reinterpreted as u16.
+                    for negative in [-1i16, i16::MIN] {
+                        game.handle_packet(
+                            lp,
+                            C::ContainerSetData(ContainerSetData {
+                                container: 1,
+                                id: negative,
+                                value: 99,
+                            }),
+                        )
+                        .unwrap();
+                    }
+
+                    let mut batch = HudBatch::scratch([200, 200]);
+                    assert!(game.draw_native_screen(lp, &mut batch, 0.0, 0.0));
+                    let frames = &seen.lock().unwrap().data;
+                    assert_eq!(frames.len(), 1);
+                    let frame = &frames[0];
+                    assert_eq!(frame.len(), max_wire_index + 1);
+                    assert_eq!(frame[0], 11);
+                    assert_eq!(frame[1], 0);
+                    assert_eq!(frame[300], 22);
+                    assert_eq!(frame[max_wire_index], 33);
                 });
-                hub.guests.push(guest);
-
-                hub.sync_containers(&server_world);
-                let packets: Vec<C> = rx
-                    .try_iter()
-                    .flat_map(|out| match out {
-                        Out::Packet(body) => vec![body],
-                        Out::Packets(bodies) => bodies,
-                        _ => Vec::new(),
-                    })
-                    .filter_map(|body| {
-                        let mut reader = Reader::new(&body);
-                        let id = reader.varint().unwrap();
-                        match C::decode(id, reader.rest()).unwrap() {
-                            packet @ C::ContainerSetData(_) => Some(packet),
-                            _ => None,
-                        }
-                    })
-                    .collect();
-                assert_eq!(packets.len(), max_wire_index + 1);
-                for packet in packets {
-                    game.handle_packet(packet).unwrap();
-                }
-
-                // Signed-short negative wire IDs must be rejected instead of reinterpreted as u16.
-                for negative in [-1i16, i16::MIN] {
-                    game.handle_packet(C::ContainerSetData(ContainerSetData {
-                        container: 1,
-                        id: negative,
-                        value: 99,
-                    }))
-                    .unwrap();
-                }
-
-                let mut batch = HudBatch::scratch([200, 200]);
-                assert!(game.draw_native_screen(&mut batch, 0.0, 0.0));
-                let frames = &seen.lock().unwrap().data;
-                assert_eq!(frames.len(), 1);
-                let frame = &frames[0];
-                assert_eq!(frame.len(), max_wire_index + 1);
-                assert_eq!(frame[0], 11);
-                assert_eq!(frame[1], 0);
-                assert_eq!(frame[300], 22);
-                assert_eq!(frame[max_wire_index], 33);
             },
         );
     });

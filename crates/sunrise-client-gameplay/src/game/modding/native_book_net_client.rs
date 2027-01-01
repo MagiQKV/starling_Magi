@@ -29,13 +29,13 @@ fn registered() -> BTreeSet<ResourceId> {
 }
 
 impl ClientGame<'_> {
-    pub fn reset_book_view(&mut self) {
+    pub fn reset_book_view(&mut self, lp: &mut crate::game::ClientTurn) {
         self.common.native_net.placement.client = Default::default();
         self.clear_mod_book_placement_screen();
         self.common.native_net.book_view = Default::default();
         self.common.native_net.book_request = 0;
         self.common.native_net.book_ready = false;
-        self.build_screen();
+        self.build_screen(lp);
     }
 
     /// Authoritative view for a custom menu panel; None until negotiation and snapshot finish.
@@ -57,6 +57,7 @@ impl ClientGame<'_> {
     /// Queue intent without changing the authoritative or saved pair.
     pub fn request_custom_book_settings(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         book: &mod_api::RecipeBookTypeKey,
         flags: mod_api::RecipeBookSettings,
     ) -> bool {
@@ -82,12 +83,15 @@ impl ClientGame<'_> {
             return false;
         };
         self.common.native_net.book_request = number;
-        self.send(S::CustomPayload(payload));
+        self.send(lp, S::CustomPayload(payload));
         true
     }
 
-    pub(in crate::game::client_side) fn begin_book_negotiation(&mut self) {
-        self.reset_book_view();
+    pub(in crate::game::client_side) fn begin_book_negotiation(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        self.reset_book_view(lp);
         if self
             .client
             .remote
@@ -95,11 +99,11 @@ impl ClientGame<'_> {
             .is_some_and(|r| r.custom_books && r.joined)
             && let Some(payload) = book_payload(&Message::Hello)
         {
-            self.send(S::CustomPayload(payload));
+            self.send(lp, S::CustomPayload(payload));
         }
     }
 
-    pub fn remote_book_settings(&mut self, data: &[u8]) {
+    pub fn remote_book_settings(&mut self, lp: &mut crate::game::ClientTurn, data: &[u8]) {
         if !self
             .client
             .remote
@@ -117,7 +121,7 @@ impl ClientGame<'_> {
         };
         if let Message::Placement(frame) = message {
             if self.common.native_net.book_ready && self.common.native_net.book_view.ready {
-                self.remote_mod_book_placement(frame);
+                self.remote_mod_book_placement(lp, frame);
             } else {
                 log::warn!("[recipe book] ignored placement frame before settings sync completed");
             }
@@ -131,7 +135,7 @@ impl ClientGame<'_> {
             self.common.native_net.book_ready = true;
             if let Some(payload) = book_payload(&Message::Offer(registered().into_iter().collect()))
             {
-                self.send(S::CustomPayload(payload));
+                self.send(lp, S::CustomPayload(payload));
             }
             return;
         }
@@ -157,10 +161,10 @@ impl ClientGame<'_> {
             self.common.native_net.placement.client = Default::default();
             self.clear_mod_book_placement_screen();
         }
-        self.build_screen();
+        self.build_screen(lp);
         if self.common.native_net.book_view.ready {
-            self.begin_mod_book_placement();
-            self.ensure_mod_book_catalog();
+            self.begin_mod_book_placement(lp);
+            self.ensure_mod_book_catalog(lp);
         }
     }
 }

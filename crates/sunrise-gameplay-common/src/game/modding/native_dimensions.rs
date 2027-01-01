@@ -493,9 +493,7 @@ mod tests {
         .unwrap();
         assert_eq!(writes, [([1, -64, 2], BlockStateId(1))]);
         assert_eq!(
-            data.iter()
-                .map(|nbt| nbt.get(&"id".into()))
-                .collect::<Vec<_>>(),
+            data.iter().map(|nbt| nbt.get_str("id")).collect::<Vec<_>>(),
             [Some(&sunrise_core::nbt::Tag::String(
                 "minecraft:chest".into()
             ))]

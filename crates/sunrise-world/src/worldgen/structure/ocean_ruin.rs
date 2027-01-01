@@ -535,7 +535,7 @@ mod tests {
     /// its own origin.
     fn piece(registry: &BlockRegistry) -> TemplatePiece {
         let (tag, _) = parse_snbt(
-            r#"{size:[1,1,1],palette:[{Name:"minecraft:structure_block"}],
+            r#"{size:[1,1,1],palette:[{id:"minecraft:structure_block"}],
                 blocks:[{pos:[0,0,0],state:0,nbt:{mode:"data",metadata:"drowned"}}]}"#,
         )
         .unwrap();

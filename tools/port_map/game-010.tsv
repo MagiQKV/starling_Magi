@@ -103,8 +103,8 @@ PoiSection.Packed.unpack	skip:other		POI files are not loaded into sections
 PoiTypes.registerBlockStates	inline	crates/sunrise-world/src/poi.rs::poi_type	state to POI type and max tickets in one match
 PoiTypes.bootstrap	port	crates/sunrise-world/src/poi.rs::poi_type	every POI type with its tickets (bed heads of the sixteen colours only, cauldrons, bell 32); villagers use villager_brain::state_poi for jobs, beds and bell
 Bat.isFlapping	port	crates/sunrise-gameplay/src/game/blocks/sculk_server.rs::flaps	an awake bat flaps every tenth tick, and the movement pass posts minecraft:flap when the block below is air (a bee, every other tick in the air, shares the same fn)
-Bat.getMovementEmission	port	crates/sunrise-sim/src/mobs/ai.rs::movement_sounds	EVENTS
-Bat.getAmbientSound	inline	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	Species::Bat arm: a resting bat is silent three times in four
+Bat.getMovementEmission	port	crates/sunrise-sim/src/mobs/ai/social.rs::movement_sounds	EVENTS
+Bat.getAmbientSound	inline	crates/sunrise-sim/src/mobs/ai/social.rs::play_ambient	Species::Bat arm: a resting bat is silent three times in four
 Bat.isResting	port	crates/sunrise-sim/src/mobs/bat.rs::resting
 Bat.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	BatFlags byte, bit 0 resting
 Bat.checkBatSpawnRules	inline	crates/sunrise-sim/src/mobs/spawn_rules.rs::check_spawn_rules	S::Bat arm: below the surface, coin flip, light against nextInt(4), bats_spawnable_on, mob rules
@@ -125,7 +125,7 @@ Dolphin.ItemGoal.dropItem	port	crates/sunrise-sim/src/mobs/dolphin.rs::drop_item
 Dolphin.MoveToItemGoal.canUse	port	crates/sunrise-sim/src/mobs/dolphin.rs::MoveToItem::can_use	an item at `set_item_at` within 8 blocks
 Dolphin.MoveToItemGoal.stop	port	crates/sunrise-sim/src/mobs/dolphin.rs::MoveToItem::stop	drops what it holds and rests for up to 100 ticks
 Dolphin.MoveToItemGoal.start	port	crates/sunrise-sim/src/mobs/dolphin.rs::MoveToItem::start	swims to it and plays the play sound
-AbstractChestedHorse.dropEquipment	port	crates/sunrise-sim/src/mobs/drops.rs::die	the stored items and then a chest drop, chested cleared
+AbstractChestedHorse.dropEquipment	port	crates/sunrise-sim/src/mobs/drops.rs::finish_death	the stored items and then a chest drop, chested cleared
 AbstractChestedHorse.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	ChestedHorse and Items for llamas, donkeys and mules
 AbstractChestedHorse.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	ChestedHorse and Items, 15 slots
 AbstractChestedHorse.getSlot	missing		slot 499 (horse.chest) is not mapped for mobs, so /item replace entity ... horse.chest does nothing; the mob slot names Sunrise resolves are the eight of loot::EQUIPMENT_SLOTS

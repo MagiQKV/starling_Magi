@@ -16,13 +16,13 @@ fn title(session: Option<&str>) -> String {
 
 impl crate::game::ClientGame<'_> {
     /// The session part `createTitle` adds while `getConnection` has a player and its connection is open.
-    fn title_session(&self) -> Option<&'static str> {
+    fn title_session(&self, lp: &crate::game::ClientTurn) -> Option<&'static str> {
         let live = self
             .client
             .remote
             .as_ref()
             .is_some_and(|r| r.session.connected());
-        if !live || self.common.player.is_none() {
+        if !live || lp.common.pl.player.is_none() {
             return None;
         }
         Some(
@@ -39,12 +39,15 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `updateTitle`: on a session change (level, publishing), and a new language once back to play.
-    pub(in crate::game::client_side) fn update_window_title(&mut self) {
+    pub(in crate::game::client_side) fn update_window_title(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let language = match self.client.window_title {
             Some((_, shown)) if self.client.screen != Screen::Playing => shown,
             _ => sunrise_game_data::lang::generation(),
         };
-        let shown = (self.title_session(), language);
+        let shown = (self.title_session(lp), language);
         if self.client.window_title == Some(shown) {
             return;
         }

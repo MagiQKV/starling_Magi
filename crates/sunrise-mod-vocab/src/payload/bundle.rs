@@ -174,8 +174,8 @@ impl PayloadBundle {
     }
 }
 
-/// Borrow the staged entries of a [`PayloadBundle`] for the engine transport.
-pub fn bundled_payloads(
+/// Borrow the staged entries of a [`PayloadBundle`] for bundle validation.
+pub(crate) fn bundled_payloads(
     bundle: &PayloadBundle,
 ) -> impl ExactSizeIterator<Item = (&PayloadId, &[u8], Option<&PayloadToken>)> {
     bundle

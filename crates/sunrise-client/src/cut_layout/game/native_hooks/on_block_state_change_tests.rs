@@ -117,48 +117,53 @@ fn a_part_hears_a_state_change_after_the_neighbours_shapes_settled() {
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
-            let [fence, stone, air] = ["minecraft:oak_fence", "minecraft:stone", "minecraft:air"]
-                .map(|name| registry.default_state(name).unwrap());
-            game.world.set(1, 64, 0, fence).unwrap();
-            let at = BlockPos::new(2, 64, 0);
-            assert!(game.with_level(|b, level, ticks| {
-                b.set_block(level, ticks, at, stone, flags::UPDATE_ALL)
-            }));
-            // `block_changed` saw the stone beside an unconnected fence (then the fence's own
-            // change); the part hears the stone beside the connected fence.
-            let ordinary = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
-            assert_eq!(changed.lock().unwrap().first(), Some(&(false, ordinary)));
-            let heard = listener.0.lock().unwrap().clone();
-            assert_eq!(heard.len(), 1);
-            let (client, pos, asked, _, new, east) = heard[0];
-            assert_eq!((client, pos, east), (false, [2, 64, 0], true));
-            assert_eq!((asked, new), (api(stone), api(stone)));
-            // Removing the stone with KNOWN_SHAPE still fires once, but the fence stays connected.
-            changed.lock().unwrap().clear();
-            overwritten.lock().unwrap().clear();
-            let skip_shapes = flags::UPDATE_CLIENTS | flags::UPDATE_KNOWN_SHAPE;
-            game.with_level(|b, level, ticks| {
-                assert!(b.set_block(level, ticks, at, air, skip_shapes));
-                assert!(!b.set_block(level, ticks, at, air, skip_shapes));
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                let [fence, stone, air] =
+                    ["minecraft:oak_fence", "minecraft:stone", "minecraft:air"]
+                        .map(|name| registry.default_state(name).unwrap());
+                lp.common.lv.world.set(1, 64, 0, fence).unwrap();
+                let at = BlockPos::new(2, 64, 0);
+                assert!(game.with_level(lp, |b, level, ticks| {
+                    b.set_block(level, ticks, at, stone, flags::UPDATE_ALL)
+                }));
+                // `block_changed` saw the stone beside an unconnected fence (then the fence's own
+                // change); the part hears the stone beside the connected fence.
+                let ordinary = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
+                assert_eq!(changed.lock().unwrap().first(), Some(&(false, ordinary)));
+                let heard = listener.0.lock().unwrap().clone();
+                assert_eq!(heard.len(), 1);
+                let (client, pos, asked, _, new, east) = heard[0];
+                assert_eq!((client, pos, east), (false, [2, 64, 0], true));
+                assert_eq!((asked, new), (api(stone), api(stone)));
+                // Removing the stone with KNOWN_SHAPE still fires once, but the fence stays connected.
+                changed.lock().unwrap().clear();
+                overwritten.lock().unwrap().clear();
+                let skip_shapes = flags::UPDATE_CLIENTS | flags::UPDATE_KNOWN_SHAPE;
+                game.with_level(lp, |b, level, ticks| {
+                    assert!(b.set_block(level, ticks, at, air, skip_shapes));
+                    assert!(!b.set_block(level, ticks, at, air, skip_shapes));
+                });
+                let applied = BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE;
+                assert_eq!(*overwritten.lock().unwrap(), [applied]);
+                let changed = changed.lock().unwrap();
+                // The higher-priority listener reassigned its copy, but the next still gets the applied flags.
+                assert_eq!(*changed, [(true, applied)]);
+                assert!(changed[0].1.contains(BlockUpdateFlags::KNOWN_SHAPE));
+                assert!(!changed[0].1.contains(ordinary));
+                let heard = listener.0.lock().unwrap().clone();
+                assert_eq!(heard.len(), 2);
+                assert_eq!(
+                    (heard[1].2, heard[1].4, heard[1].5),
+                    (api(stone), api(air), true)
+                );
             });
-            let applied = BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE;
-            assert_eq!(*overwritten.lock().unwrap(), [applied]);
-            let changed = changed.lock().unwrap();
-            // The higher-priority listener reassigned its copy, but the next still gets the applied flags.
-            assert_eq!(*changed, [(true, applied)]);
-            assert!(changed[0].1.contains(BlockUpdateFlags::KNOWN_SHAPE));
-            assert!(!changed[0].1.contains(ordinary));
-            let heard = listener.0.lock().unwrap().clone();
-            assert_eq!(heard.len(), 2);
-            assert_eq!(
-                (heard[1].2, heard[1].4, heard[1].5),
-                (api(stone), api(air), true)
-            );
         })
     });
 }
@@ -183,70 +188,80 @@ fn a_client_hears_each_block_the_server_sends_and_each_write_of_a_piston_replay(
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_client_game(|game| {
-            let (client, _server) = Pipe::pair();
-            game.connect_local(client, "StateChangeTest").unwrap();
-            let spawn = SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                seed: 0,
-                game_type: 1,
-                previous_game_type: None,
-                debug: false,
-                flat: true,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            };
-            game.enter_remote_dimension(&spawn, RemoteDimensionEntry::Login, Reason::Other);
-            game.client.remote.as_mut().unwrap().logged_in = true;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            // One BlockUpdate, one notice, on the client side.
-            game.handle_packet(C::BlockUpdate(play::BlockUpdate {
-                pos: [3, 64, 5],
-                state: stone.0 as i32,
-            }))
-            .unwrap();
-            let heard = listener.0.lock().unwrap().clone();
-            assert_eq!(heard.len(), 1);
-            assert_eq!((heard[0].0, heard[0].1), (true, [3, 64, 5]));
-            // The same state again does not change the block.
-            game.handle_packet(C::BlockUpdate(play::BlockUpdate {
-                pos: [3, 64, 5],
-                state: stone.0 as i32,
-            }))
-            .unwrap();
-            assert_eq!(listener.0.lock().unwrap().len(), 1);
-            // A piston replay moving a gold block: each of the replay's writes the gold block's
-            // part takes part in is heard on the client.
-            listener.0.lock().unwrap().clear();
-            let piston = registry
-                .resolve(&sunrise_world::chunk::BlockState {
-                    name: "minecraft:piston".into(),
-                    properties: [("facing".to_owned(), "east".to_owned())].into(),
-                })
+            game.with_here(|game, lp| {
+                let (client, _server) = Pipe::pair();
+                game.connect_local(lp, client, "StateChangeTest").unwrap();
+                let spawn = SpawnInfo {
+                    dimension_type: 0,
+                    dimension: "minecraft:overworld".into(),
+                    seed: 0,
+                    game_type: 1,
+                    previous_game_type: None,
+                    debug: false,
+                    flat: true,
+                    last_death: None,
+                    portal_cooldown: 0,
+                    sea_level: 63,
+                };
+                game.enter_remote_dimension(lp, &spawn, RemoteDimensionEntry::Login, Reason::Other);
+                game.client.remote.as_mut().unwrap().logged_in = true;
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                // One BlockUpdate, one notice, on the client side.
+                game.handle_packet(
+                    lp,
+                    C::BlockUpdate(play::BlockUpdate {
+                        pos: [3, 64, 5],
+                        state: stone.0 as i32,
+                    }),
+                )
                 .unwrap();
-            let gold = registry.default_state("minecraft:gold_block").unwrap();
-            game.with_level(|b, level, ticks| {
-                level.set_raw(BlockPos::new(2, 64, 9), piston);
-                level.set_raw(BlockPos::new(3, 64, 9), gold);
-                b.client_block_event(
-                    level,
-                    ticks,
-                    BlockPos::new(2, 64, 9),
-                    0,
-                    Direction::East as i32,
-                );
+                let heard = listener.0.lock().unwrap().clone();
+                assert_eq!(heard.len(), 1);
+                assert_eq!((heard[0].0, heard[0].1), (true, [3, 64, 5]));
+                // The same state again does not change the block.
+                game.handle_packet(
+                    lp,
+                    C::BlockUpdate(play::BlockUpdate {
+                        pos: [3, 64, 5],
+                        state: stone.0 as i32,
+                    }),
+                )
+                .unwrap();
+                assert_eq!(listener.0.lock().unwrap().len(), 1);
+                // A piston replay moving a gold block: each of the replay's writes the gold block's
+                // part takes part in is heard on the client.
+                listener.0.lock().unwrap().clear();
+                let piston = registry
+                    .resolve(&sunrise_world::chunk::BlockState {
+                        name: "minecraft:piston".into(),
+                        properties: [("facing".to_owned(), "east".to_owned())].into(),
+                    })
+                    .unwrap();
+                let gold = registry.default_state("minecraft:gold_block").unwrap();
+                game.with_level(lp, |b, level, ticks| {
+                    level.set_raw(BlockPos::new(2, 64, 9), piston);
+                    level.set_raw(BlockPos::new(3, 64, 9), gold);
+                    b.client_block_event(
+                        level,
+                        ticks,
+                        BlockPos::new(2, 64, 9),
+                        0,
+                        Direction::East as i32,
+                    );
+                });
+                let heard = listener.0.lock().unwrap().clone();
+                // The gold block's cell becomes the arm's moving block: the gold block's part hears
+                // that one write, as a client.
+                assert_eq!(heard.len(), 1, "{heard:?}");
+                assert_eq!((heard[0].0, heard[0].1), (true, [3, 64, 9]));
+                assert_eq!(heard[0].3, api(gold));
             });
-            let heard = listener.0.lock().unwrap().clone();
-            // The gold block's cell becomes the arm's moving block: the gold block's part hears
-            // that one write, as a client.
-            assert_eq!(heard.len(), 1, "{heard:?}");
-            assert_eq!((heard[0].0, heard[0].1), (true, [3, 64, 9]));
-            assert_eq!(heard[0].3, api(gold));
         })
     });
 }

@@ -1312,6 +1312,11 @@ impl Font {
             std::mem::take(&mut cache.region.pending)
         }
     }
+    /// Starling: the uploads of a batch nothing will draw, back for the next batch that takes any:
+    /// the glyphs they fill are cached, so no later draw makes them again.
+    pub(crate) fn return_patches(&self, patches: Vec<Patch>) {
+        self.cache.borrow_mut().region.pending.splice(0..0, patches);
+    }
     pub fn advance(&self, c: char, style: &Style) -> f32 {
         self.advance_with_default(c, style, DEFAULT)
     }

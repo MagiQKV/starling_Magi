@@ -1,0 +1,2 @@
+ids = ["handle:ItemCapabilityKey::covers"]
+why = "Mods on either side (including read-only hooks like `MenuPart::menu_slot_rules`) can query whether an item type has an enabled capability provider or type-only game default without inspecting a stack, calling providers, or opening a transaction."

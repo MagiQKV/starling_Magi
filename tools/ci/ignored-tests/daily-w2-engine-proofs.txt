@@ -1,0 +1,16 @@
+# Daily proofs for W2 K-TAG, ActorScope, and client K-ENV publication.
+sunrise-client-gameplay game::client_side::remote_tags::update_tags_rebind_tests::reconfiguration_refusal_from_prior_generation_keeps_state_and_disconnects lib daily resources
+sunrise-client-gameplay game::client_side::remote_tags::update_tags_rebind_tests::update_tags_refused_by_late_parts_keeps_the_whole_prior_published_state lib daily resources
+sunrise-client-gameplay game::client_side::remote_tags::update_tags_rebind_tests::update_tags_refused_for_a_missing_damage_type_keeps_the_prior_published_state lib daily resources
+sunrise-gameplay game::server_side::lan_actions_server::menus_host::menu_close_unwind_tests::guest_remove_menus_killed_and_replay_retain_unattempted_suffix_on_drop_unwinds lib daily resources
+sunrise-gameplay game::server_side::lan_actions_server::menus_host::menu_close_unwind_tests::guest_remove_menus_preserves_unextracted_window_when_container_close_event_unwinds lib daily resources
+sunrise-gameplay game::server_side::lan_actions_server::menus_host::menu_close_unwind_tests::guest_remove_menus_retains_processing_inputs_when_cursor_overflow_unwinds lib daily resources
+sunrise-gameplay game::server_side::lan_actions_server::menus_host::menu_close_unwind_tests::run_native_menu_events_defers_unloaded_dimension_drops_without_livelock lib daily resources
+sunrise-gameplay game::server_side::lan_actions_server::menus_host::menu_close_unwind_tests::station_and_merchant_removal_retain_unattempted_stacks_on_drop_unwind lib daily resources
+sunrise-gameplay game::server_side::lan_actions_server::turns::tests::a_console_lease_retires_its_body_on_unwind lib daily resources
+sunrise-gameplay game::server_side::lan_actions_server::turns::tests::a_rebody_moves_the_installed_guard_that_reentry_checks lib daily resources
+sunrise-gameplay game::server_side::lan_actions_server::turns::tests::an_unwinding_actor_scope_restores_its_frame lib daily resources
+sunrise-gameplay game::server_side::native_server_server::fake_action_tests::scoped_fake_action_advances_body_guard_and_preserves_persistent_body_state lib daily resources
+sunrise-gameplay game::server_side::sculk_server::tests::deferred_game_event_drops_source_and_shrieker_player_when_hook_kills_source lib daily resources
+sunrise-gameplay game::server_side::world_loading::tests::world_opens_with_malformed_optional_random_sequences_dat lib daily resources
+sunrise-sim proof::k_tag::tests::tag_writes_keep_one_authority_and_set_order_from_bodyless_through_staging_to_live lib daily resources

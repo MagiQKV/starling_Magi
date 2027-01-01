@@ -1,0 +1,2 @@
+# #6871: a held entity id hands over cleanly between client tables (prepared client resources).
+sunrise-client-gameplay game::client_side::add_entity_replace_tests::a_new_entity_at_a_held_id_discards_every_previous_occupant lib daily resources

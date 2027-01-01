@@ -255,9 +255,10 @@ lookup.
 
 - `ItemPart::should_cause_reequip_animation` is `IItemExtension.shouldCauseReequipAnimation`: whether the
   first-person hand lowers and rises again to show `event.stack`, the stack the hand holds now, in place of
-  `event.old`, the stack it shows. `event.slot_changed` says the stack came from another slot (always false for the
-  off hand). `event.reequip` starts `false` for the same stack changed in place or an equal one but for its damage.
-  It is asked each client tick, for each hand, while the shown and held stacks differ; an empty hand isn't asked.
+  `event.old`, the stack it shows. `event.hand` and `event.slot` identify the logical hand and `EquipmentSlot`,
+  `event.slot_changed` reports a hotbar slot change (always `false` for the off hand), and `event.reequip` starts with
+  vanilla's answer (`false` for an in-place change or an equal stack apart from damage). Asked on each non-busy client
+  tick on `event.old`'s item whenever both stacks are nonempty; see the hook notes for ordering and edge cases.
 - `ItemPart::should_cause_block_break_reset` is `IItemExtension.shouldCauseBlockBreakReset`: whether a break
   restarts because the main hand changed. `event.stack` is the stack the break began with and `event.held` the main
   hand now. `event.reset` starts `true` when they aren't the same item with the same components (count left out, damage

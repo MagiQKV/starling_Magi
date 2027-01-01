@@ -9,6 +9,7 @@ impl crate::game::ClientGame<'_> {
     /// armed tick script plays its step before the game ticks.
     pub fn client_tick_steps(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         steps: u32,
         event_loop: Option<&dyn EventLoopCtl>,
     ) -> Result<()> {
@@ -23,14 +24,14 @@ impl crate::game::ClientGame<'_> {
             sunrise_client::social::set_presence_status(self.presence_status());
             sunrise_client::social::tick();
             // Minecraft.tick: every client tick, paused or not, in menus too.
-            self.native_client_tick_pre();
+            self.native_client_tick_pre(lp);
             if self.client.title.0.is_none() && !self.common.pause {
                 if let Some(event_loop) = event_loop
                     && self.client.tick_script.armed()
                 {
-                    self.tick_script_step(event_loop);
+                    self.tick_script_step(lp, event_loop);
                 }
-                sunrise_level::spans::time("tick", || self.tick())?;
+                sunrise_level::spans::time("tick", || self.tick(lp))?;
                 if self.client.remote.is_some() {
                     // A finished DeepSeek answer and a build plan land on the window's thread.
                     self.deepseek_tick();
@@ -39,35 +40,35 @@ impl crate::game::ClientGame<'_> {
                     // seeded from the clock: under `SUNRISE_STILL` it waits for the
                     // world and draws from its tick.
                     if !self.common.clock.still() {
-                        self.tick_ambience();
+                        self.tick_ambience(lp);
                     } else if self.common.clock.runs_normally() {
-                        self.client.ambience.reseed(self.visual_ticks() as i64);
-                        self.tick_ambience();
+                        self.client.ambience.reseed(self.visual_ticks(lp) as i64);
+                        self.tick_ambience(lp);
                     }
-                    self.tick_fov();
+                    self.tick_fov(lp);
                 }
             } else if self.common.pause {
                 // Minecraft.tick still picks while the game mode and level are paused.
-                self.refresh_client_pick(1.0);
+                self.refresh_client_pick(lp, 1.0);
             }
             if self.client.title.0.is_none() {
-                self.tick_friends();
+                self.tick_friends(lp);
             }
-            self.tick_options();
-            self.tick_advancements();
+            self.tick_options(lp);
+            self.tick_advancements(lp);
             self.tick_waiting_dialog();
-            self.tick_win_screen()?;
-            self.native_configs_tick_client();
+            self.tick_win_screen(lp)?;
+            self.native_configs_tick_client(lp);
             // Gui.tick runs ChatListener.tick paused or not; Hud.tickCount advances
             // only when unpaused, including when there is no level on the title screen.
             if !self.common.pause {
                 self.client.gui_ticks = self.client.gui_ticks.wrapping_add(1);
             }
-            self.tick_chat_queue();
-            self.tick_music();
-            self.tick_sound_engine();
+            self.tick_chat_queue(lp);
+            self.tick_music(lp);
+            self.tick_sound_engine(lp);
             // ClientTickEvent.Post, the tick's work done.
-            self.native_client_tick_post();
+            self.native_client_tick_post(lp);
             self.common.clock.record(started.elapsed());
         }
         self.common
@@ -76,19 +77,22 @@ impl crate::game::ClientGame<'_> {
         Ok(())
     }
     /// The window's own lead of a tick: debug keys and charts, the tutorial and the creative screen.
-    pub(in crate::game) fn tick_client_lead(&mut self) -> Result<()> {
-        self.tick_debug_keys()?;
+    pub(in crate::game) fn tick_client_lead(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Result<()> {
+        self.tick_debug_keys(lp)?;
         self.tick_debug_charts();
-        self.tick_tutorial();
+        self.tick_tutorial(lp);
         if self.client.screen == Screen::Creative {
-            self.refresh_creative_tabs();
+            self.refresh_creative_tabs(lp);
             // CreativeModeInventoryScreen.containerTick: a player without
             // infinite materials gets the survival inventory instead.
-            if !self.common.creative {
-                if let Some(c) = self.common.carried.take() {
-                    let _ = self.add_stack_to_inventory(c);
+            if !lp.common.pl.creative {
+                if let Some(c) = lp.common.pl.carried.take() {
+                    let _ = self.add_stack_to_inventory(lp, c);
                 }
-                self.set_screen(Screen::Inventory);
+                self.set_screen(lp, Screen::Inventory);
             }
         }
         Ok(())
@@ -121,12 +125,12 @@ mod tests {
         use crate::game::client_side::native_client_session::tests::logged_client;
         use crate::game::native_entity_refs::tests::with_game;
         with_client_game(|game| {
-            let time_before = game.world.game_time;
+            let time_before = game.level_data.game_time;
             game.destroy_block_progress(-1, [0, 64, 0], 5);
-            game.world.game_time = time_before + 401;
+            game.level_data.game_time = time_before + 401;
             game.tick().unwrap();
             assert_eq!(game.ticks, 0, "client without remote must not tick a level");
-            assert_eq!(game.world.game_time, time_before + 401);
+            assert_eq!(game.level_data.game_time, time_before + 401);
             assert!(
                 game.client.destroying.is_empty(),
                 "client-only crack expiry still runs without a remote"
@@ -138,10 +142,10 @@ mod tests {
         });
 
         with_game(|game| {
-            let time_before = game.world.game_time;
+            let time_before = game.level_data.game_time;
             game.tick().unwrap();
             assert_eq!(game.ticks, 1);
-            assert_eq!(game.world.game_time, time_before + 1);
+            assert_eq!(game.level_data.game_time, time_before + 1);
         });
     }
 
@@ -151,47 +155,67 @@ mod tests {
         with_client_game(|game| {
             use std::time::Duration;
 
-            assert!(game.client.window.0.is_none());
-            StartupMenu::default().handoff(game);
-            assert!(game.client.title.0.is_some());
-            game.common.clock.reset();
+            game.with_here(|game, lp| {
+                assert!(game.client.window.0.is_none());
+                StartupMenu::default().handoff(lp, game);
+                assert!(game.client.title.0.is_some());
+                game.common.clock.reset();
 
-            let loop_ctl = NoLoop(std::cell::Cell::new(false));
-            let injected = Instant::now() - Duration::from_millis(125);
-            game.client.previous = injected;
-            game.client.focused = true;
-            game.handle_window_event_inner(&loop_ctl, WindowEvent::Focused(false), None, None);
-            assert!(!game.client.focused);
-            assert_eq!(game.client.previous, injected);
+                let loop_ctl = NoLoop(std::cell::Cell::new(false));
+                let injected = Instant::now() - Duration::from_millis(125);
+                game.client.previous = injected;
+                game.client.focused = true;
+                game.handle_window_event_inner(
+                    lp,
+                    &loop_ctl,
+                    WindowEvent::Focused(false),
+                    None,
+                    None,
+                );
+                assert!(!game.client.focused);
+                assert_eq!(game.client.previous, injected);
 
-            let gui_ticks = game.client.gui_ticks;
-            let before_redraw = Instant::now();
-            game.handle_window_event_inner(&loop_ctl, WindowEvent::RedrawRequested, None, None);
-            let after_redraw = Instant::now();
-            assert!(game.common.error.is_none());
-            assert!(!loop_ctl.0.get());
-            assert!((before_redraw..=after_redraw).contains(&game.client.previous));
+                let gui_ticks = game.client.gui_ticks;
+                let before_redraw = Instant::now();
+                game.handle_window_event_inner(
+                    lp,
+                    &loop_ctl,
+                    WindowEvent::RedrawRequested,
+                    None,
+                    None,
+                );
+                let after_redraw = Instant::now();
+                assert!(game.common.error.is_none());
+                assert!(!loop_ctl.0.get());
+                assert!((before_redraw..=after_redraw).contains(&game.client.previous));
 
-            let elapsed = game.client.previous.duration_since(injected);
-            let frame_ticks_at = |at: Instant| at.duration_since(injected).as_secs_f32() * 20.0;
-            assert!(
-                (frame_ticks_at(before_redraw)..=frame_ticks_at(after_redraw))
-                    .contains(&game.client.frame_ticks)
-            );
-            assert_eq!(
-                game.client.frame_ticks,
-                frame_ticks_at(game.client.previous)
-            );
-            let expected_ticks = (elapsed.as_millis() / 50).min(10) as i32;
-            assert!(expected_ticks >= 2);
-            assert_eq!(game.client.gui_ticks - gui_ticks, expected_ticks);
+                let elapsed = game.client.previous.duration_since(injected);
+                let frame_ticks_at = |at: Instant| at.duration_since(injected).as_secs_f32() * 20.0;
+                assert!(
+                    (frame_ticks_at(before_redraw)..=frame_ticks_at(after_redraw))
+                        .contains(&game.client.frame_ticks)
+                );
+                assert_eq!(
+                    game.client.frame_ticks,
+                    frame_ticks_at(game.client.previous)
+                );
+                let expected_ticks = (elapsed.as_millis() / 50).min(10) as i32;
+                assert!(expected_ticks >= 2);
+                assert_eq!(game.client.gui_ticks - gui_ticks, expected_ticks);
 
-            game.client.previous = Instant::now() - Duration::from_secs(2);
-            let gui_ticks = game.client.gui_ticks;
-            game.handle_window_event_inner(&loop_ctl, WindowEvent::RedrawRequested, None, None);
-            assert!(game.common.error.is_none());
-            assert!(!loop_ctl.0.get());
-            assert_eq!(game.client.gui_ticks - gui_ticks, 10);
+                game.client.previous = Instant::now() - Duration::from_secs(2);
+                let gui_ticks = game.client.gui_ticks;
+                game.handle_window_event_inner(
+                    lp,
+                    &loop_ctl,
+                    WindowEvent::RedrawRequested,
+                    None,
+                    None,
+                );
+                assert!(game.common.error.is_none());
+                assert!(!loop_ctl.0.get());
+                assert_eq!(game.client.gui_ticks - gui_ticks, 10);
+            });
         });
     }
 
@@ -202,7 +226,15 @@ mod tests {
             game.client.title.0 = None;
             assert!(game.client.remote.is_none());
             let loop_ctl = NoLoop(std::cell::Cell::new(false));
-            game.handle_window_event_inner(&loop_ctl, WindowEvent::RedrawRequested, None, None);
+            game.with_here(|game, lp| {
+                game.handle_window_event_inner(
+                    lp,
+                    &loop_ctl,
+                    WindowEvent::RedrawRequested,
+                    None,
+                    None,
+                )
+            });
             assert!(
                 game.error.is_some(),
                 "client RedrawRequested without title or remote must record an error"
@@ -220,7 +252,7 @@ mod tests {
         with_client_game(|game| {
             game.client.title.0 = None;
             assert!(game.client.remote.is_none());
-            StartupMenu::default().handoff(game);
+            game.with_here(|game, lp| StartupMenu::default().handoff(lp, game));
             assert!(
                 game.client.title.0.is_some(),
                 "handoff must never leave a disconnected client without a title screen"

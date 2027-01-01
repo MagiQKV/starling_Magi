@@ -62,10 +62,10 @@ def main():
     dependencies = os.pathsep.join(map(str, [jars['client'], *libraries]))
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-sourcepath',
          lab.ROOT / 'mods/sunrise/src/test/java', '-cp', dependencies, '-d', classes, oracle], 'compile-java')
-    run(['cargo', 'build', '--release', '-p', 'sunrise-world', '--example', 'world_probe'], 'compile-rust')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-world', '--example', 'world_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
-    binary = Path(metadata['target_directory']) / 'release/examples' / (
+    binary = Path(metadata['target_directory']) / 'fast/examples' / (
         'world_probe.exe' if os.name == 'nt' else 'world_probe')
     resources = lab.LOCAL / 'sunrise-client' / lock['minecraft']['version']
     groups = collections.defaultdict(list)

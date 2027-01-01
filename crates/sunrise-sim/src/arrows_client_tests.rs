@@ -64,15 +64,26 @@ const CLIENT: Rules<'static> = Rules {
     owners: &(),
     server: false,
 };
-fn run(cells: &[([i32; 3], u32)], ticks: usize, shared_fire: bool) -> Vec<Projectile> {
-    run_with(cells, ticks, shared_fire, |_| {})
+struct Snapshot {
+    p: Projectile,
+    pos: Vec3,
+    vel: Vec3,
+}
+impl std::ops::Deref for Snapshot {
+    type Target = Projectile;
+    fn deref(&self) -> &Projectile {
+        &self.p
+    }
+}
+fn run(cells: &[([i32; 3], u32)], ticks: usize, shared_fire: bool) -> Vec<Snapshot> {
+    run_with(cells, ticks, shared_fire, |_, _| {})
 }
 fn run_with(
     cells: &[([i32; 3], u32)],
     ticks: usize,
     shared_fire: bool,
-    setup: impl FnOnce(&mut Projectile),
-) -> Vec<Projectile> {
+    setup: impl FnOnce(&mut Projectile, &mut Vec3),
+) -> Vec<Snapshot> {
     run_in(cells, ticks, shared_fire, CLIENT, setup)
 }
 fn run_in(
@@ -80,8 +91,8 @@ fn run_in(
     ticks: usize,
     shared_fire: bool,
     rules: Rules,
-    setup: impl FnOnce(&mut Projectile),
-) -> Vec<Projectile> {
+    setup: impl FnOnce(&mut Projectile, &mut Vec3),
+) -> Vec<Snapshot> {
     let mut definitions = vec![("air", None), ("stone", None)];
     for level in 0..16 {
         definitions.push(("water", Some(("level", level.to_string()))));
@@ -174,28 +185,40 @@ fn run_in(
         tnt_explodes: true,
         owners: rules.owners,
     };
+    let mut pos = Vec3::new(0.5, 18.5, 0.5);
+    let mut vel = Vec3::new(1.0, 0.2, 0.0);
+    let mut random = sunrise_core::random::EntityRandom::own(crate::motion::entity_random(1, pos));
     let mut p = Projectile::new(
         ProjectileKind::Arrow {
             base_damage: 2.0,
             critical: false,
             effect: None,
         },
-        Vec3::new(0.5, 18.5, 0.5),
+        pos,
         None,
     );
-    p.core.velocity = Vec3::new(1.0, 0.2, 0.0);
     p.arrow.as_mut().unwrap().synced_fire = shared_fire;
     p.arrow.as_mut().unwrap().fire_ticks = 80;
-    setup(&mut p);
+    setup(&mut p, &mut vel);
     let mut result = Vec::new();
     for _ in 0..ticks {
         p.arrow.as_mut().unwrap().events.clear();
+        let body = ArrowBody {
+            id: 1,
+            pos: &mut pos,
+            vel: &mut vel,
+            random: &mut random,
+        };
         if rules.server {
-            tick(&mut p, &scene, &[]);
+            tick(&mut p, body, &scene, &[]);
         } else {
-            tick_client(&mut p, &scene);
+            tick_client(&mut p, body, &scene);
         }
-        result.push(p.clone());
+        result.push(Snapshot {
+            p: p.clone(),
+            pos,
+            vel,
+        });
     }
     result
 }
@@ -212,9 +235,9 @@ fn first_water_tick_moves_before_water_inertia_and_keeps_synced_flames() {
     for shared_fire in [false, true] {
         let steps = run(&cells, 5, shared_fire);
         let p = &steps[0];
-        assert_eq!(p.core.position, Vec3::new(1.5, 18.7, 0.5));
-        assert_eq!(p.core.velocity.x.to_bits(), 0x3fef_ae14_8000_0000);
-        assert_eq!(p.core.velocity.y.to_bits(), 0x3fc2_f1aa_0000_0000);
+        assert_eq!(p.pos, Vec3::new(1.5, 18.7, 0.5));
+        assert_eq!(p.vel.x.to_bits(), 0x3fef_ae14_8000_0000);
+        assert_eq!(p.vel.y.to_bits(), 0x3fc2_f1aa_0000_0000);
         for p in steps {
             let st = p.arrow.as_ref().unwrap();
             assert!(st.was_touching_water);
@@ -236,8 +259,9 @@ fn primes_tnt(owner_uuid: Option<[i32; 4]>, mob_griefing: bool) -> bool {
         owners: &ArmorStand,
         server: true,
     };
-    let steps = run_in(&[([1, 18, 0], TNT)], 2, false, rules, |p| {
-        p.owner_uuid = owner_uuid;
+    let steps = run_in(&[([1, 18, 0], TNT)], 2, false, rules, |p, _| {
+        p.owner_ref = owner_uuid
+            .map(|u| crate::store::owner::EntityOwner::new(crate::store::base::uuid_to_u128(u)));
     });
     steps
         .iter()
@@ -263,7 +287,7 @@ fn an_arrow_owned_by_an_armor_stand_needs_mob_griefing_to_prime_tnt() {
 
 #[test]
 fn client_arrow_tick_waits_for_a_non_self_move_to_leave_its_block() {
-    let steps = run_with(&[], 1, false, |p| {
+    let steps = run_with(&[], 1, false, |p, _| {
         let arrow = p.arrow.as_mut().unwrap();
         arrow.in_ground = true;
         arrow.last_state = Some(BlockStateId(1));
@@ -271,7 +295,7 @@ fn client_arrow_tick_waits_for_a_non_self_move_to_leave_its_block() {
     let p = &steps[0];
     let arrow = p.arrow.as_ref().unwrap();
     assert!(arrow.in_ground);
-    assert_eq!(p.core.velocity, Vec3::new(1.0, 0.2, 0.0));
+    assert_eq!(p.vel, Vec3::new(1.0, 0.2, 0.0));
 }
 
 #[test]
@@ -318,7 +342,7 @@ fn client_arrow_parity_fixture() {
             &cells,
             row["ticks"].as_u64().unwrap() as usize,
             row["sharedFire"].as_bool().unwrap_or(false),
-            |p| {
+            |p, _| {
                 p.no_gravity = row["noGravity"].as_bool().unwrap_or(false);
                 let st = p.arrow.as_mut().unwrap();
                 st.no_physics = row["noPhysics"].as_bool().unwrap_or(false);
@@ -333,12 +357,8 @@ fn client_arrow_parity_fixture() {
             .iter()
             .map(|p| {
                 let st = p.arrow.as_ref().unwrap();
-                let mut record = format!(
-                    "{}/{}/{}",
-                    bits(p.core.position),
-                    bits(p.core.velocity),
-                    st.was_touching_water
-                );
+                let mut record =
+                    format!("{}/{}/{}", bits(p.pos), bits(p.vel), st.was_touching_water);
                 if row.get("sharedFire").is_some() {
                     record.push_str(&format!("/{}/{}", st.fire_ticks, st.on_fire()));
                 }
@@ -357,10 +377,10 @@ fn water_bubbles_use_damped_motion_and_crit_streaks_use_original_motion() {
     let cells: Vec<_> = (-2..6)
         .flat_map(|x| (16..21).flat_map(move |y| (-2..3).map(move |z| ([x, y, z], 2))))
         .collect();
-    let steps = run_with(&cells, 2, false, |p| p.set_critical(true));
+    let steps = run_with(&cells, 2, false, |p, _| p.set_critical(true));
     let previous = &steps[0];
     let current = &steps[1];
-    let original = previous.core.velocity;
+    let original = previous.vel;
     let damped = original.scale(f64::from(0.6f32));
     let events = &current.arrow.as_ref().unwrap().events;
     let bubbles: Vec<_> = events
@@ -377,10 +397,7 @@ fn water_bubbles_use_damped_motion_and_crit_streaks_use_original_motion() {
     assert_eq!(bubbles.len(), 4);
     for (position, velocity) in bubbles {
         assert_eq!(*velocity, damped);
-        assert_eq!(
-            *position,
-            previous.core.position.add_vector(damped.scale(-0.25))
-        );
+        assert_eq!(*position, previous.pos.add_vector(damped.scale(-0.25)));
     }
     let crits: Vec<_> = events
         .iter()
@@ -397,10 +414,7 @@ fn water_bubbles_use_damped_motion_and_crit_streaks_use_original_motion() {
     for (i, (position, velocity)) in crits.into_iter().enumerate() {
         assert_eq!(
             *position,
-            previous
-                .core
-                .position
-                .add_vector(original.scale(i as f64 / 4.0))
+            previous.pos.add_vector(original.scale(i as f64 / 4.0))
         );
         assert_eq!(
             *velocity,
@@ -411,7 +425,7 @@ fn water_bubbles_use_damped_motion_and_crit_streaks_use_original_motion() {
 #[test]
 fn air_and_stuck_arrows_leave_no_water_bubbles() {
     for critical in [false, true] {
-        let steps = run_with(&[], 1, false, |p| p.set_critical(critical));
+        let steps = run_with(&[], 1, false, |p, _| p.set_critical(critical));
         let events = &steps[0].arrow.as_ref().unwrap().events;
         assert!(!events.iter().any(|e| matches!(
             e,
@@ -434,7 +448,7 @@ fn air_and_stuck_arrows_leave_no_water_bubbles() {
             if critical { 4 } else { 0 }
         );
     }
-    let steps = run_with(&[([0, 18, 0], 1)], 2, false, |p| p.set_critical(true));
+    let steps = run_with(&[([0, 18, 0], 1)], 2, false, |p, _| p.set_critical(true));
     assert!(steps[1].stuck);
     assert!(
         !steps[1]
@@ -448,8 +462,8 @@ fn air_and_stuck_arrows_leave_no_water_bubbles() {
 }
 #[test]
 fn remote_arrow_preserves_previous_rotation_as_it_turns_and_falls() {
-    let steps = run_with(&[], 30, false, |p| {
-        p.shoot(&mut LegacyRandom::new(7), [0.0, 1.0, 0.0], 0.3, 0.0);
+    let steps = run_with(&[], 30, false, |p, vel| {
+        p.shoot(vel, &mut LegacyRandom::new(7), [0.0, 1.0, 0.0], 0.3, 0.0);
         assert_eq!(p.previous_pitch, p.pitch);
         assert_eq!(p.previous_yaw, p.yaw);
         assert!((p.pitch - 90.0).abs() < 1e-4);

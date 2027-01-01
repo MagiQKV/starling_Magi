@@ -654,7 +654,10 @@ static SUNRISE_COMMANDS: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// Turns Sunrise's own commands on or off for the trees `game_dispatcher`
 /// returns from now on.
 pub fn set_sunrise_commands(on: bool) {
+    #[cfg(feature = "sunrise-extras")]
     SUNRISE_COMMANDS.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "sunrise-extras"))]
+    let _ = on;
 }
 /// The server.properties key that turns `/pregen` on (Sunrise's own; vanilla
 /// ignores keys it doesn't know).

@@ -1,9 +1,7 @@
 //! Proto-chunk block-entity storage. Active payloads are caller-owned runtime
 //! types; this module does not create entities or execute their behavior.
-use std::{
-    collections::{HashMap, HashSet},
-    io,
-};
+use std::io;
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 use sunrise_core::position::{BlockPos, ChunkPos};
 use {crate::compression::invalid, sunrise_core::nbt::Tag};
 
@@ -33,15 +31,15 @@ pub fn position_from_tag(chunk: ChunkPos, tag: &Tag) -> io::Result<BlockPos> {
 
 pub struct ProtoBlockEntities<E> {
     position: ChunkPos,
-    pending: HashMap<BlockPos, Tag>,
-    active: HashMap<BlockPos, E>,
+    pending: FxHashMap<BlockPos, Tag>, // LOOKUP
+    active: FxHashMap<BlockPos, E>,    // LOOKUP
 }
 impl<E> ProtoBlockEntities<E> {
     pub fn new(position: ChunkPos) -> Self {
         Self {
             position,
-            pending: HashMap::new(),
-            active: HashMap::new(),
+            pending: FxHashMap::default(),
+            active: FxHashMap::default(),
         }
     }
     /// Ignore a pending record when an active entity already owns its resolved
@@ -69,13 +67,13 @@ impl<E> ProtoBlockEntities<E> {
     pub fn pending_mut(&mut self, position: BlockPos) -> Option<&mut Tag> {
         self.pending.get_mut(&position)
     }
-    pub fn pending_entries(&self) -> &HashMap<BlockPos, Tag> {
+    pub fn pending_entries(&self) -> &FxHashMap<BlockPos, Tag> {
         &self.pending
     }
-    pub fn positions(&self) -> HashSet<BlockPos> {
+    pub fn positions(&self) -> FxHashSet<BlockPos> {
         self.pending
             .keys()
-            .chain(self.active.keys())
+            .chain(self.active.keys()) // ORDER-FREE: collected into a set
             .copied()
             .collect()
     }

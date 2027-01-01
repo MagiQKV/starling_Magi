@@ -124,6 +124,9 @@ pub struct PartRegistrar {
         Vec<mod_vocab::__private::RegisteredBlockEntityTickerSelector>,
     pub(crate) block_entity_transforms:
         HashMap<String, mod_vocab::__private::RegisteredBlockEntityTransform>,
+    pub(crate) block_entity_implicit_components: HashMap<String, Vec<(String, String)>>,
+    pub(crate) block_entity_implicit_hooks:
+        HashMap<String, mod_vocab::__private::RegisteredBlockEntityImplicitHooks>,
     pub(crate) entity_attributes: Vec<EntityAttributeDeclaration>,
     pub(crate) world_fluids: Vec<(&'static str, (String, crate::WorldFluid))>,
     pub(crate) fluid_interactions: Vec<mod_vocab::__private::RegisteredFluidInteraction>,
@@ -194,6 +197,8 @@ impl PartRegistrar {
             block_entity_types: Vec::new(),
             block_entity_ticker_selectors: Vec::new(),
             block_entity_transforms: HashMap::new(),
+            block_entity_implicit_components: HashMap::new(),
+            block_entity_implicit_hooks: HashMap::new(),
             entity_attributes: Vec::new(),
             world_fluids: Vec::new(),
             fluid_interactions: Vec::new(),
@@ -397,6 +402,10 @@ pub(crate) fn install_registrar(
     registrar.order_tooltip_appenders();
     registrar.validate_data_maps();
     let custom_registries = registrar.validate_and_freeze_custom_registries();
+    if registrar.refused.is_empty() {
+        // A dispatch over a variant registry reads its entries now that they are frozen.
+        registrar.resolve_datapack_dispatch_variants(&custom_registries);
+    }
     if !registrar.refused.is_empty() {
         let refused = std::mem::take(&mut registrar.refused);
         super::registration_refusal::discard_data_maps(std::mem::take(&mut registrar.data_maps));
@@ -464,6 +473,8 @@ pub(crate) fn install_registrar(
         block_entity_types: registrar.block_entity_types,
         block_entity_ticker_selectors: registrar.block_entity_ticker_selectors,
         block_entity_transforms: registrar.block_entity_transforms,
+        block_entity_implicit_components: registrar.block_entity_implicit_components,
+        block_entity_implicit_hooks: registrar.block_entity_implicit_hooks,
         entity_attributes: registrar.entity_attributes,
         world_fluids: registrar.world_fluids,
         fluid_interactions: registrar.fluid_interactions,

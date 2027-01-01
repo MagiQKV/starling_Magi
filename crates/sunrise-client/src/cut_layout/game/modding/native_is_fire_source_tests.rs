@@ -39,28 +39,32 @@ fn a_block_part_decides_whether_it_keeps_a_fire_burning() {
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            let registry = game.pack.assets.registry;
-            let source = |game: &mut sunrise_gameplay::game::ServerGame<'_>, name: &str| {
-                let state = registry.default_state(name).unwrap();
-                game.with_level(|_, level, _| {
-                    let mut source = None;
-                    level.before_is_fire_source(state, BlockPos::new(0, 64, 0), &mut source);
-                    source
-                })
-            };
-            assert_eq!(source(game, "minecraft:stone"), Some(true));
-            assert_eq!(source(game, "minecraft:netherrack"), Some(false));
-            assert_eq!(
-                source(game, "minecraft:dirt"),
-                None,
-                "no Part: the tag answers"
-            );
-            // A client's copy of the level asks no Part.
-            game.options.execution_role =
-                sunrise_gameplay_common::game::execution_role::ExecutionRole::Client;
-            game.options.dedicated = None;
-            assert_eq!(source(game, "minecraft:stone"), None);
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                let registry = game.pack.assets.registry;
+                let source = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                              lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                              name: &str| {
+                    let state = registry.default_state(name).unwrap();
+                    game.with_level(lp, |_, level, _| {
+                        let mut source = None;
+                        level.before_is_fire_source(state, BlockPos::new(0, 64, 0), &mut source);
+                        source
+                    })
+                };
+                assert_eq!(source(game, lp, "minecraft:stone"), Some(true));
+                assert_eq!(source(game, lp, "minecraft:netherrack"), Some(false));
+                assert_eq!(
+                    source(game, lp, "minecraft:dirt"),
+                    None,
+                    "no Part: the tag answers"
+                );
+                // A client's copy of the level asks no Part.
+                game.options.execution_role =
+                    sunrise_gameplay_common::game::execution_role::ExecutionRole::Client;
+                game.options.dedicated = None;
+                assert_eq!(source(game, lp, "minecraft:stone"), None);
+            })
         })
     });
 }

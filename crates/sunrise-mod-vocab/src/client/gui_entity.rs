@@ -114,8 +114,17 @@ pub enum GuiEntityError {
     /// The box is empty, or `size`, `offset_y` or the look isn't finite, or
     /// `size` isn't positive.
     BadView,
-    /// The context has no world to draw in (a drawing surface with no game).
+    /// The entity can't be drawn here: the context has no world to draw in (a drawing surface
+    /// with no game, or a logical server), or, for
+    /// [`BlockEntityDrawContext::entity`](crate::BlockEntityDrawContext::entity), the
+    /// destination lacks the pass the entity needs (the ender dragon's additive pass outside
+    /// the world frame's entity pass: in a hand, a screen or a scene).
     Unavailable,
+    /// [`BlockEntityDrawContext::entity`](crate::BlockEntityDrawContext::entity) was asked for
+    /// an entity of a type already being drawn: from inside the draw of one (its renderer or a
+    /// layer, directly or through other entities' draws), so input a mod controls cannot recurse
+    /// without end.
+    Nested,
 }
 
 impl std::fmt::Display for GuiEntityError {
@@ -125,7 +134,8 @@ impl std::fmt::Display for GuiEntityError {
             Self::BadData => "the entity data doesn't load as that type",
             Self::NoEntity => "the handle names no living entity of the client's level",
             Self::BadView => "the view's box, size, offset or look is not drawable",
-            Self::Unavailable => "no game to draw the entity in",
+            Self::Unavailable => "no game, or no render pass here that the entity needs",
+            Self::Nested => "an entity drawn inside the draw of an entity of its type",
         })
     }
 }

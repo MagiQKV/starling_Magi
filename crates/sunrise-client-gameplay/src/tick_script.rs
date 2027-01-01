@@ -18,7 +18,7 @@ pub struct TickScript {
 pub struct Running {
     name: String,
     ticks: u32,
-    steps: BTreeMap<u32, Vec<String>>,
+    steps: BTreeMap<u32, Vec<String>>, // LOOKUP
     tick: u32,
 }
 
@@ -61,7 +61,7 @@ impl TickScript {
 /// The scenario at `text`: its name, its length in ticks and each tick's lines.
 pub fn parse(text: &str) -> Option<Running> {
     let json: serde_json::Value = serde_json::from_str(text).ok()?;
-    let mut steps = BTreeMap::new();
+    let mut steps = BTreeMap::new(); // LOOKUP
     for (tick, lines) in json.get("steps")?.as_object()? {
         let lines = lines
             .as_array()?

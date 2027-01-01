@@ -1,0 +1,2 @@
+# Asset-free pack core/sky dark-disc GPU pixel check (daily, child process under with_xvfb.py).
+sunrise-client-render a_pack_core_sky_draws_below_the_horizon test:standard_pack_sky_switches daily child-process

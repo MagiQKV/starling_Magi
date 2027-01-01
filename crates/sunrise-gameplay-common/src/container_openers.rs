@@ -1,5 +1,6 @@
 //! Container opener counting: `ContainerOpenersCounter` as Sunrise can answer it.
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 /// Of the containers players have open now, the ones at `key` (a double chest counts for both halves).
 pub fn openers_at(open: &[(i32, i32, i32)], key: (i32, i32, i32)) -> i32 {
@@ -7,8 +8,8 @@ pub fn openers_at(open: &[(i32, i32, i32)], key: (i32, i32, i32)) -> i32 {
 }
 
 /// `ContainerOpenersCounter.recheckOpeners`: the recount at `key` and the count it replaces, dropping the entry at zero.
-pub fn recheck_opener_count(
-    counts: &mut HashMap<(i32, i32, i32), i32>,
+pub fn recheck_opener_count<S: BuildHasher>(
+    counts: &mut HashMap<(i32, i32, i32), i32, S>, // LOOKUP
     open: &[(i32, i32, i32)],
     key: (i32, i32, i32),
 ) -> (i32, i32) {

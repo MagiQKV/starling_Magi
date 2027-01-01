@@ -1,11 +1,12 @@
 //! Farm animals: pigs, cows, mooshrooms, sheep and chickens (`registerGoals`,
 //! chicken flapping and egg laying, sheep wool colours).
 use super::{
-    Mob, MobEvent, MobWorld, Species,
+    Mob, MobEvent, MobSyncedRef, MobWorld, Species,
     goals::{
         Breed, EatBlock, Float, FollowParent, LookAtPlayer, Panic, RandomLookAround, Stroll, Tempt,
     },
 };
+use crate::store::base::{BaseFlags, EntityBase};
 use std::sync::Arc;
 use sunrise_core::random::RandomSource;
 
@@ -70,23 +71,35 @@ pub fn register(m: &mut Mob) {
     }
 }
 /// Chicken.aiStep: wing flapping, slowed falling and laying eggs.
-pub fn chicken_ai_step(m: &mut Mob, _w: &MobWorld, events: &mut Vec<MobEvent>) {
-    chicken_flap(m);
-    if !m.ground.on_ground && m.core.velocity.y < 0.0 {
-        m.core.velocity.y *= 0.6;
+pub fn chicken_ai_step(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: MobSyncedRef<'_>,
+    _w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) {
+    chicken_flap(m, base);
+    if !base.flags.contains(BaseFlags::ON_GROUND) && base.velocity.y < 0.0 {
+        base.velocity.y *= 0.6;
     }
-    chicken_egg_step(m, events);
+    chicken_egg_step(m, base, synced, events);
 }
 /// `Chicken.aiStep`: the server's egg timer runs even when NoAI skips goals.
-pub fn chicken_egg_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    if m.alive() && !m.is_baby() && !m.extra.jockey {
+pub fn chicken_egg_step(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    events: &mut Vec<MobEvent>,
+) {
+    if synced.alive() && !m.is_baby() && !m.extra.jockey {
         m.extra.egg_time -= 1;
         if m.extra.egg_time <= 0 {
             let pitch = (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0;
-            let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+            let p = base.position();
+            let at = [p.x, p.y, p.z];
             // The sound and `entity_place` follow only a drop (`LayEgg`).
             events.push(MobEvent::LayEgg {
-                mob: m.core.id,
+                mob: base.id.get(),
                 at,
                 pitch,
             });
@@ -98,13 +111,13 @@ pub fn chicken_egg_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
 /// ground, `flapping` restarts at 1 in the air and decays, and `flap` turns
 /// by it. It runs on a client too, for the chickens it only displays (the
 /// falling slowdown and the eggs are the server's).
-pub fn chicken_flap(m: &mut Mob) {
+pub fn chicken_flap(m: &mut Mob, base: &EntityBase) {
+    let on_ground = base.flags.contains(BaseFlags::ON_GROUND);
     let a = &mut m.anim;
     a.flap_o = a.flap;
     a.flap_speed_o = a.flap_speed;
-    a.flap_speed =
-        (a.flap_speed + if m.ground.on_ground { -1.0 } else { 4.0 } * 0.3).clamp(0.0, 1.0);
-    if !m.ground.on_ground && a.flapping < 1.0 {
+    a.flap_speed = (a.flap_speed + if on_ground { -1.0 } else { 4.0 } * 0.3).clamp(0.0, 1.0);
+    if !on_ground && a.flapping < 1.0 {
         a.flapping = 1.0;
     }
     a.flapping *= 0.9;
@@ -167,11 +180,12 @@ pub fn saved_color(value: Option<&sunrise_core::nbt::Tag>) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::TestMob;
     use sunrise_core::geometry::Vec3;
 
     /// `chicken_flap` reads only the ground flag: any mob type will do.
-    fn chicken() -> Mob {
-        Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0)
+    fn chicken() -> TestMob {
+        TestMob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0)
     }
 
     #[test]
@@ -199,7 +213,7 @@ mod tests {
         m.extra.egg_time = 1;
         let mut oracle = m.random.clone();
         let mut events = Vec::new();
-        chicken_egg_step(&mut m, &mut events);
+        chicken_egg_step(&mut m.mob, &m.base, m.synced.read(), &mut events);
         let pitch = (oracle.next_float() - oracle.next_float()) * 0.2 + 1.0;
         let next = oracle.next_int_bound(6000).unwrap() + 6000;
         assert_eq!(m.extra.egg_time, next);
@@ -213,24 +227,24 @@ mod tests {
     #[test]
     fn a_falling_chicken_flaps_and_a_landed_one_folds_its_wings() {
         let mut m = chicken();
-        m.ground.on_ground = true;
-        chicken_flap(&mut m);
+        m.base.flags.set(BaseFlags::ON_GROUND, true);
+        chicken_flap(&mut m.mob, &m.base);
         assert_eq!(m.anim.flap_speed, 0.0);
         assert_eq!(m.anim.flap, 0.0);
         // In the air flapSpeed rises by 1.2 (clamped to 1), flapping restarts
         // at 1 and decays by 0.9, and flap turns by twice flapping.
-        m.ground.on_ground = false;
-        chicken_flap(&mut m);
+        m.base.flags.set(BaseFlags::ON_GROUND, false);
+        chicken_flap(&mut m.mob, &m.base);
         assert_eq!(m.anim.flap_speed, 1.0);
         assert_eq!(m.anim.flapping, 0.9);
         assert_eq!(m.anim.flap, 1.8);
-        chicken_flap(&mut m);
+        chicken_flap(&mut m.mob, &m.base);
         assert_eq!(m.anim.flap_o, 1.8);
         assert_eq!(m.anim.flap_speed_o, 1.0);
         assert_eq!(m.anim.flap, 3.6);
         // Landed, flapSpeed falls by 0.3 a tick and flapping decays.
-        m.ground.on_ground = true;
-        chicken_flap(&mut m);
+        m.base.flags.set(BaseFlags::ON_GROUND, true);
+        chicken_flap(&mut m.mob, &m.base);
         assert!((m.anim.flap_speed - 0.7).abs() < 1.0e-6);
         assert!((m.anim.flapping - 0.81).abs() < 1.0e-6);
     }
@@ -263,7 +277,7 @@ mod sheep_colour_save_tests {
             ),
             ("Color", Tag::Byte(99)),
         ]);
-        let m = crate::entity_nbt::mob_from_nbt(&tag, &types, 1, None).unwrap();
+        let (_, m, _) = crate::entity_nbt::mob_from_nbt(&tag, &types, 1, None).unwrap();
         assert_eq!(m.extra.color, 0, "an unknown dye id is white");
         // Codec.BYTE takes an int tag's low byte: 259 is 3, light blue.
         assert_eq!(saved_color(Some(&Tag::Int(259))), 3);

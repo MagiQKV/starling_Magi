@@ -587,7 +587,8 @@ impl OptionsFile {
     /// `Options.load` on the text of an options file.
     pub fn parse(text: &str) -> Self {
         let mut file = Self::default();
-        let mut raw: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut raw: crate::fast_hash::FxHashMap<String, String> = // LOOKUP
+            crate::fast_hash::FxHashMap::default();
         for line in split_lines(text) {
             if let Some((k, v)) = line.split_once(':') {
                 raw.insert(k.to_owned(), v.to_owned());
@@ -604,7 +605,7 @@ impl OptionsFile {
         file
     }
 
-    fn apply(&mut self, raw: &std::collections::HashMap<String, String>) {
+    fn apply(&mut self, raw: &crate::fast_hash::FxHashMap<String, String>) {
         // A syntax error aborts the rest of the load, fullscreenResolution included.
         if self.try_apply(raw).is_ok()
             && let Some(r) = raw.get("fullscreenResolution")
@@ -615,7 +616,7 @@ impl OptionsFile {
 
     fn try_apply(
         &mut self,
-        raw: &std::collections::HashMap<String, String>,
+        raw: &crate::fast_hash::FxHashMap<String, String>, // LOOKUP
     ) -> Result<(), java_text::SyntaxError> {
         for (i, d) in TABLE.iter().enumerate() {
             let Some(text) = raw.get(&d.key) else {

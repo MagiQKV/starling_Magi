@@ -38,20 +38,8 @@ pub fn reply_text<T: serde::Serialize>(reply: &T) -> String {
     serde_json::to_string(reply).unwrap_or_default()
 }
 
-/// Includes sample loss in the game's stop reply when the saved file reports it.
-#[inline(always)]
-pub fn stopped_reply(stopped: Stopped, samples_missing: bool) -> String {
-    #[derive(serde::Serialize)]
-    struct Reply {
-        #[serde(flatten)]
-        stopped: Stopped,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        samples_missing: bool,
-    }
-    reply_text(&Reply {
-        stopped,
-        samples_missing,
-    })
+pub fn stopped_reply(stopped: Stopped) -> String {
+    reply_text(&stopped)
 }
 
 /// How far the server thread has got with the side of a capture the window asked for.

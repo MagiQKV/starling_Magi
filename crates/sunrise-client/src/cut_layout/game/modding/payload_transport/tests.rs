@@ -421,6 +421,7 @@ fn integrated_memory_delivers_registered_raw_payload_and_reply() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
+            game.with_here(|game, lp| {
             game.client.settings.render_distance = 2;
             game.client.settings.simulation_distance = 2;
             let options = sunrise_sim::world_options::WorldOptions {
@@ -429,7 +430,7 @@ fn integrated_memory_delivers_registered_raw_payload_and_reply() {
             };
             timeline.mark(0);
             game.open_integrated(
-                "raw_transport",
+                lp, "raw_transport",
                 Some("Raw transport"),
                 Some(1),
                 true,
@@ -437,7 +438,7 @@ fn integrated_memory_delivers_registered_raw_payload_and_reply() {
             )
             .unwrap();
             let ready = drive_until(Instant::now() + WAIT_BUDGET, || {
-                game.poll_remote().unwrap();
+                game.poll_remote(lp).unwrap();
                 game.client.remote.as_ref().is_some_and(|remote| {
                     // The first position packet creates and binds the local player
                     // after Login. A NETWORK reply can run before the next main poll.
@@ -476,7 +477,7 @@ fn integrated_memory_delivers_registered_raw_payload_and_reply() {
             let deadline = Instant::now() + WAIT_BUDGET;
             timeline.mark(2);
             sampler.start();
-            let host: &mut dyn mod_api::ClientHost = game;
+            let host: &mut dyn mod_api::ClientHost = &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp };
             assert_eq!(
                 host.send_payload_to_server(
                     &PayloadId(CHANNEL.into()),
@@ -486,7 +487,7 @@ fn integrated_memory_delivers_registered_raw_payload_and_reply() {
             );
             timeline.mark(3);
             let completed = drive_until(deadline, || {
-                game.poll_remote().unwrap();
+                game.poll_remote(lp).unwrap();
                 client.load(Ordering::SeqCst) != 0
             });
             sampler.stop();
@@ -506,7 +507,8 @@ fn integrated_memory_delivers_registered_raw_payload_and_reply() {
             );
             assert_eq!(server.load(Ordering::SeqCst), 1);
             assert_eq!(client.load(Ordering::SeqCst), 1);
-            game.leave_server(None).unwrap();
+            game.leave_server(lp, None).unwrap();
+        });
         });
     });
 }

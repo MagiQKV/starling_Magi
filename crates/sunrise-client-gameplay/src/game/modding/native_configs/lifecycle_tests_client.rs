@@ -82,7 +82,7 @@ fn an_initial_callback_that_edits_the_next_file_is_seen_by_it() {
         with_client_game(|game| {
             game.config_root = std::sync::Arc::from(config.as_path());
             game.native_configs = NativeConfigs::default();
-            game.native_configs_load(&[Common], None);
+            game.with_here(|game, lp| game.native_configs_load(lp, &[Common], None));
         });
     });
     assert_eq!(*seen.lock().unwrap(), ["b = 2\n"]);

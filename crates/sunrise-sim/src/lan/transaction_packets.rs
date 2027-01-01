@@ -117,6 +117,32 @@ impl Drop for Scope {
     }
 }
 
+/// Parks the open capture, so packets sent until it drops go out at once, then restores it.
+#[must_use = "the capture returns when this guard drops"]
+pub struct SuspendedCapture {
+    parked: Vec<Packets>,
+    _thread: PhantomData<Rc<()>>,
+}
+
+/// Packets sent while the guard lives are not captured by the outer batch, which stays parked.
+pub fn suspend_capture() -> SuspendedCapture {
+    SuspendedCapture {
+        parked: SCOPES.with(|s| std::mem::take(&mut *s.borrow_mut())),
+        _thread: PhantomData,
+    }
+}
+
+impl Drop for SuspendedCapture {
+    fn drop(&mut self) {
+        let parked = std::mem::take(&mut self.parked);
+        let leftover = SCOPES.with(|s| std::mem::replace(&mut *s.borrow_mut(), parked));
+        debug_assert!(
+            leftover.is_empty() || std::thread::panicking(),
+            "capture left open under a suspension"
+        );
+    }
+}
+
 pub(super) fn active() -> bool {
     SCOPES.with(|s| !s.borrow().is_empty())
 }
@@ -142,7 +168,7 @@ pub(super) fn capture<T: Into<Run>>(
                 Run::Many(bodies) => std::mem::size_of::<Body>() * bodies.capacity(),
             };
         let cost = queued.saturating_add(journal_cost);
-        if sender.reserve(cost) {
+        if sender.reserve_with_hold_flush(cost) {
             packets.bodies.push(ReservedBody {
                 sender: sender.clone(),
                 body: Some(body),
@@ -215,5 +241,40 @@ mod tests {
         assert_eq!(sender.queued().1, 2 * charge);
         assert!(matches!(rx.try_recv().unwrap(), Out::Packets(bodies)
             if bodies == [vec![8], vec![9]]));
+    }
+
+    #[test]
+    fn a_suspended_capture_sends_at_once_and_the_outer_batch_returns_after() {
+        let (tx, rx) = mpsc::channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let outer = Scope::begin();
+        sender.send(vec![1]);
+        let parked = suspend_capture();
+        assert!(!active(), "nothing captures while suspended");
+        assert!(Scope::nested().is_none());
+        sender.send(vec![2]);
+        assert!(matches!(rx.try_recv().unwrap(), Out::Packet(body) if body == [2]));
+        drop(parked);
+        assert!(active());
+        sender.send(vec![3]);
+        assert!(rx.try_recv().is_err());
+        outer.finish().unwrap().publish();
+        for value in [1, 3] {
+            assert!(matches!(rx.try_recv().unwrap(), Out::Packet(body) if body == [value]));
+        }
+    }
+
+    #[test]
+    fn a_rolled_back_outer_batch_discards_only_what_it_captured_around_a_suspension() {
+        let (tx, rx) = mpsc::channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let outer = Scope::begin();
+        sender.send(vec![1]);
+        let parked = suspend_capture();
+        sender.send(vec![2]);
+        drop(parked);
+        drop(outer);
+        assert!(matches!(rx.try_recv().unwrap(), Out::Packet(body) if body == [2]));
+        assert!(rx.try_recv().is_err());
     }
 }

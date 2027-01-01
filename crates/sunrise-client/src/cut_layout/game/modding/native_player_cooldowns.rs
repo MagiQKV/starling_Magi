@@ -30,12 +30,9 @@ mod tests {
 
     /// `player`'s handle from another world epoch, which names no one.
     fn stale(player: mod_api::PlayerRef) -> mod_api::PlayerRef {
-        let entity = player.entity();
         mod_api::__private::game::player_ref(
-            mod_api::EntityRef::new(
-                mod_api::WorldEpoch::new(entity.epoch().get() + 1),
-                entity.id(),
-            ),
+            mod_api::WorldEpoch::new(player.epoch().get() + 1),
+            player.record(),
             player.uuid(),
         )
     }
@@ -44,30 +41,32 @@ mod tests {
     #[ignore = "daily"]
     fn exp_cooldowns_reach_their_player() {
         super::super::native_guest_turn_tests::with_guests(|game| {
-            let (a, b) = (game.player(12).unwrap(), game.player(13).unwrap());
-            assert!(game.player_set_exp_cooldown(a, 5));
-            assert_eq!(game.player_exp_cooldown(a), Some(5));
-            assert_eq!(game.player_exp_cooldown(b), Some(0));
-            // In A's turn, A's own delay is in place and B's is still B's.
-            game.as_guest(12, |game| {
-                assert_eq!(game.player_exp_cooldown(a), Some(5));
-                assert_eq!(game.player_exp_cooldown(b), Some(0));
-                assert!(game.player_set_exp_cooldown(a, 9));
-                assert!(game.player_set_exp_cooldown(b, 3));
-                // A's state is displaced while B's turn runs inside A's.
-                game.as_guest(13, |game| {
-                    assert_eq!(game.player_exp_cooldown(a), None);
-                    assert!(!game.player_set_exp_cooldown(a, 1));
+            game.with_turn(|game, lp| {
+                let (a, b) = (game.player(lp, 12).unwrap(), game.player(lp, 13).unwrap());
+                assert!(game.player_set_exp_cooldown(lp, a, 5));
+                assert_eq!(game.player_exp_cooldown(lp, a), Some(5));
+                assert_eq!(game.player_exp_cooldown(lp, b), Some(0));
+                // In A's turn, A's own delay is in place and B's is still B's.
+                game.as_player(lp, 12, |game, lp| {
+                    assert_eq!(game.player_exp_cooldown(lp, a), Some(5));
+                    assert_eq!(game.player_exp_cooldown(lp, b), Some(0));
+                    assert!(game.player_set_exp_cooldown(lp, a, 9));
+                    assert!(game.player_set_exp_cooldown(lp, b, 3));
+                    // A's state is displaced while B's turn runs inside A's.
+                    game.as_player(lp, 13, |game, lp| {
+                        assert_eq!(game.player_exp_cooldown(lp, a), None);
+                        assert!(!game.player_set_exp_cooldown(lp, a, 1));
+                    })
+                    .unwrap();
                 })
                 .unwrap();
-            })
-            .unwrap();
-            assert_eq!(game.player_exp_cooldown(a), Some(9));
-            assert_eq!(game.player_exp_cooldown(b), Some(3));
+                assert_eq!(game.player_exp_cooldown(lp, a), Some(9));
+                assert_eq!(game.player_exp_cooldown(lp, b), Some(3));
 
-            assert_eq!(game.player_exp_cooldown(stale(a)), None);
-            assert!(!game.player_set_exp_cooldown(stale(a), 1));
-            assert_eq!(game.player_exp_cooldown(a), Some(9));
+                assert_eq!(game.player_exp_cooldown(lp, stale(a)), None);
+                assert!(!game.player_set_exp_cooldown(lp, stale(a), 1));
+                assert_eq!(game.player_exp_cooldown(lp, a), Some(9));
+            });
         });
     }
 
@@ -89,67 +88,73 @@ mod tests {
             WardenSpawnTracker::try_warn(&mut [game.server.sculk.tracker], false)
         };
         super::super::native_guest_turn_tests::with_guests(|game| {
-            // Guest 12 owns the world: their data is the level's, and 13 has
-            // their own saved tracker (as `lan_guest_joined` loads them).
-            game.server.lan.as_mut().unwrap().owner =
-                Some(sunrise_gameplay::game::server_side::lan::Owner {
-                    uuid: 12,
-                    saved: None,
-                });
-            game.level.player_extra = tracker(2);
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .update_all(|guest| {
-                    guest.saved = if guest.uuid == 12 {
-                        tracker(2)
-                    } else {
-                        tracker(4)
-                    };
-                });
-            let (a, b) = (game.player(12).unwrap(), game.player(13).unwrap());
+            game.with_turn(|game, lp| {
+                // Guest 12 owns the world and 13 has their own saved tracker (as `lan_guest_joined` loads them).
+                game.server.lan.as_mut().unwrap().owner =
+                    Some(sunrise_gameplay::game::server_side::lan::Owner {
+                        uuid: 12,
+                        saved: None,
+                    });
+                let owners: Vec<_> = game
+                    .server
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guests
+                    .iter()
+                    .map(|guest| (guest.player, guest.uuid))
+                    .collect();
+                for (key, uuid) in owners {
+                    game.server
+                        .players
+                        .get_mut(key)
+                        .unwrap()
+                        .server
+                        .data
+                        .persistent = if uuid == 12 { tracker(2) } else { tracker(4) };
+                }
+                let (a, b) = (game.player(lp, 12).unwrap(), game.player(lp, 13).unwrap());
 
-            // Anyone else's write is refused and loads nothing, in or out of
-            // their turn; so is the owner's while another turn is in place.
-            assert!(!game.player_set_warden_warning_cooldown(b, 40));
-            game.as_guest(13, |game| {
-                assert!(!game.player_set_warden_warning_cooldown(b, 40));
-                assert!(!game.player_set_warden_warning_cooldown(a, 40));
-            })
-            .unwrap();
-            game.as_guest(12, |game| {
-                game.as_guest(13, |game| {
-                    assert!(!game.player_set_warden_warning_cooldown(a, 40));
+                // Anyone else's write is refused and loads nothing, in or out of
+                // their turn; so is the owner's while another turn is in place.
+                assert!(!game.player_set_warden_warning_cooldown(lp, b, 40));
+                game.as_player(lp, 13, |game, lp| {
+                    assert!(!game.player_set_warden_warning_cooldown(lp, b, 40));
+                    assert!(!game.player_set_warden_warning_cooldown(lp, a, 40));
                 })
                 .unwrap();
-            })
-            .unwrap();
-            assert!(!game.player_set_warden_warning_cooldown(stale(a), 40));
-            assert!(!game.server.sculk.tracker_loaded);
-            assert_eq!(game.server.sculk.tracker, WardenSpawnTracker::default());
-            game.tick_sculk_entities();
-            assert_eq!(game.server.sculk.tracker.warning_level, 2);
+                game.as_player(lp, 12, |game, lp| {
+                    game.as_player(lp, 13, |game, lp| {
+                        assert!(!game.player_set_warden_warning_cooldown(lp, a, 40));
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+                assert!(!game.player_set_warden_warning_cooldown(lp, stale(a), 40));
+                assert!(!game.server.sculk.tracker_loaded);
+                assert_eq!(game.server.sculk.tracker, WardenSpawnTracker::default());
+                game.tick_sculk_entities(lp);
+                assert_eq!(game.server.sculk.tracker.warning_level, 2);
 
-            // The owner's write keeps the shrieker from warning until it has
-            // run out, over the level's saved tracker.
-            game.server.sculk.tracker = WardenSpawnTracker::default();
-            game.server.sculk.tracker_loaded = false;
-            assert!(game.player_set_warden_warning_cooldown(a, 40));
-            for _ in 0..39 {
-                game.tick_sculk_entities();
-            }
-            assert_eq!(warns(game), None);
-            game.tick_sculk_entities();
-            assert_eq!(warns(game), Some(3));
-            // Also from the owner's own turn.
-            game.as_guest(12, |game| {
-                assert!(game.player_set_warden_warning_cooldown(a, 5));
-            })
-            .unwrap();
-            assert_eq!(game.server.sculk.tracker.cooldown_ticks, 5);
+                // The owner's write keeps the shrieker from warning until it has
+                // run out, over the level's saved tracker.
+                game.server.sculk.tracker = WardenSpawnTracker::default();
+                game.server.sculk.tracker_loaded = false;
+                assert!(game.player_set_warden_warning_cooldown(lp, a, 40));
+                for _ in 0..39 {
+                    game.tick_sculk_entities(lp);
+                }
+                assert_eq!(warns(game), None);
+                game.tick_sculk_entities(lp);
+                assert_eq!(warns(game), Some(3));
+                // Also from the owner's own turn.
+                game.as_player(lp, 12, |game, lp| {
+                    assert!(game.player_set_warden_warning_cooldown(lp, a, 5));
+                })
+                .unwrap();
+                assert_eq!(game.server.sculk.tracker.cooldown_ticks, 5);
+            });
         });
     }
 }

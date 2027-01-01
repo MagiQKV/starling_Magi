@@ -5,13 +5,11 @@ use sunrise_core::geometry::{Aabb, Vec3, border::BorderGeometry};
 use sunrise_world::block_collision::BlockCollisionRegistry;
 
 impl ItemEntity {
-    /// `ItemEntity.tick` on a server: an item whose box is inside a block, an
-    /// entity that `canBeCollidedWith` it (a happy ghast that has just gone
-    /// still, a boat) or the world border has no physics this tick
-    /// (`level.noCollision(this, box.deflate(1.0E-7))` asks for all three).
-    /// `entity_boxes`: `getEntityCollisions`'s boxes, as for [`ItemEntity::tick`].
+    /// An item `id` at `pos` whose box is inside a block, a collidable entity (`entity_boxes`) or the world border has no physics this tick.
     pub fn inside_block(
         &self,
+        id: u32,
+        pos: Vec3,
         world: &World,
         collision: &BlockCollisionRegistry<'_>,
         entity_boxes: &[Aabb],
@@ -25,22 +23,25 @@ impl ItemEntity {
         let mut scene = crate::collisions::EntityCollisions {
             blocks: scene,
             entities: entity_boxes,
-            border: border.map(|b| (b, [self.core.position.x, self.core.position.z])),
+            border: border.map(|b| (b, [pos.x, pos.z])),
         };
-        let inner = self.bounds().deflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-        !crate::collisions::no_collision_with_context(&mut scene, inner, self.collision_context())
+        let inner = self
+            .bounds_at(pos)
+            .deflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
+        !crate::collisions::no_collision_with_context(
+            &mut scene,
+            inner,
+            self.collision_context(id, pos),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::honey_slide_tests::falling_item;
+    use crate::entities::{honey_slide_tests::falling_item, placed::Placed};
 
-    /// `ItemEntity.tick` on a server: `level.noCollision(this, box.deflate(1.0E-7))` also
-    /// asks the entities that `canBeCollidedWith` the item. A happy ghast that goes still
-    /// under an item (a player steps onto it) has the item inside its box, so the item
-    /// has no physics and is pushed out; one resting on top of the box is not inside it.
+    /// A happy ghast under an item has the item inside its box: no physics, pushed out; one resting on top of the box is not inside it.
     #[test]
     fn an_item_inside_a_solid_entity_has_no_physics() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -61,15 +62,16 @@ mod tests {
             Vec3::new(18.5, 5.0, 18.5),
             Vec3::new(22.5, 9.0, 22.5),
         )];
-        let inside =
-            |item: &ItemEntity, boxes: &[Aabb]| item.inside_block(&world, &collision, boxes, None);
+        let inside = |item: &Placed<ItemEntity>, boxes: &[Aabb]| {
+            item.inside_block(item.id, item.pos, &world, &collision, boxes, None)
+        };
         // Level with the middle of the box.
         let held = falling_item(20.5, 6.5, 20.5, 0.0, 0.0, 0.0);
         assert!(inside(&held, &ghast), "inside the box");
         assert!(!inside(&held, &[]), "the same spot, with no entity there");
         // Dropped from above, the item comes to rest on the box's top.
         let mut item = falling_item(20.5, 12.0, 20.5, 0.0, 0.0, 0.0);
-        item.core.id = 1;
+        item.id = 1;
         for _ in 0..80 {
             item.tick(
                 &world,
@@ -83,18 +85,11 @@ mod tests {
                 None,
             );
         }
-        assert!(
-            (item.core.position.y - 9.0).abs() < 1.0e-6,
-            "rests on the box"
-        );
+        assert!((item.pos.y - 9.0).abs() < 1.0e-6, "rests on the box");
         assert!(!inside(&item, &ghast), "resting on top is not inside");
     }
 
-    /// `Entity.move` returns on noPhysics before the stuck multiplier
-    /// (vanilla's order, `entity_move.rs`): a no-physics move goes straight
-    /// through and leaves a pending cobweb multiplier and the fallen velocity
-    /// alone; the next move with physics consumes the multiplier, scaling the
-    /// move and stopping the velocity.
+    /// `Entity.move` returns on noPhysics before the stuck multiplier: a no-physics move leaves it pending, and the next move with physics consumes it.
     #[test]
     fn a_no_physics_move_keeps_the_stuck_multiplier_pending() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -109,10 +104,21 @@ mod tests {
         let world = World::test_scene_with_placements(&assets, &[], 3).unwrap();
         let context = crate::test_resources::server_loop_context();
         let mut item = falling_item(20.5, 40.0, 20.5, 1.0, 0.0, 0.0);
-        item.core.id = 2;
+        item.id = 2;
         item.stuck = Vec3::new(0.5, 0.5, 0.5);
-        let moved = |item: &mut ItemEntity, no_physics: bool| {
-            item.tick_move_before_block_effects(
+        let moved = |item: &mut Placed<ItemEntity>, no_physics: bool| {
+            let Placed {
+                body,
+                id,
+                pos,
+                vel,
+                fall_distance,
+                ticks,
+                ..
+            } = item;
+            body.tick_move_before_block_effects(
+                *id,
+                (pos, vel, fall_distance, ticks),
                 &world,
                 &facts,
                 &collision,
@@ -125,36 +131,23 @@ mod tests {
                 context,
             )
         };
-        // Straight through the blocks, and the multiplier stays pending with
-        // the velocity it was left with (gravity's -0.04 aside, applied
-        // before the move in both orders).
+        // Straight through the blocks, and the multiplier stays pending with the velocity it was left with.
         let _ = moved(&mut item, true);
-        assert_eq!(item.core.position.x, 21.5, "no physics: straight through");
+        assert_eq!(item.pos.x, 21.5, "no physics: straight through");
         assert_eq!(
             item.stuck,
             Vec3::new(0.5, 0.5, 0.5),
             "no physics: the multiplier stays pending"
         );
-        assert_eq!(
-            item.core.velocity.x, 1.0,
-            "no physics: the velocity is untouched"
-        );
-        assert_eq!(
-            item.core.velocity.z, 0.0,
-            "no physics: the velocity is untouched"
-        );
-        // The next move with physics consumes it: half the wanted move, and
-        // the multiplier and the velocity reset.
+        assert_eq!(item.vel.x, 1.0, "no physics: the velocity is untouched");
+        assert_eq!(item.vel.z, 0.0, "no physics: the velocity is untouched");
+        // The next move with physics consumes it: half the wanted move, and the multiplier and the velocity reset.
         let _ = moved(&mut item, false);
         assert_eq!(
             item.stuck,
             Vec3::ZERO,
             "physics: the multiplier is consumed"
         );
-        assert_eq!(
-            item.core.velocity,
-            Vec3::ZERO,
-            "physics: the velocity stops"
-        );
+        assert_eq!(item.vel, Vec3::ZERO, "physics: the velocity stops");
     }
 }

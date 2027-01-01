@@ -7,7 +7,7 @@ TextDisplayRenderer.submitInner (line split, alignment, default background from 
 options) and turns its submits into vertices as TextFeatureRenderer does, with glyphs
 baked from the real font providers. `examples/probe/text_display_render_fixture`
 decodes the same entity data from vanilla's wire bytes and lays the text out with
-`sunrise_client::text_display`. Each case's pose must agree, and its quads
+`sunrise_client::display_render`. Each case's pose must agree, and its quads
 [x, y, z, ARGB] in text units as multisets (Sunrise draws all shadows first): the
 depths keep the background behind the shadow, behind the glyph and its bold copy.
 Every coordinate and pose entry is compared as binary32 bits (both sides emit floats).
@@ -128,7 +128,7 @@ def main():
     (build / 'report.json').unlink(missing_ok=True)
     classes = build / 'classes'
     classes.mkdir(exist_ok=True)
-    sources = [PARITY / 'VanillaTextDisplayRenderOracle.java', lab.ROOT / 'crates/sunrise-client/src/text_display.rs',
+    sources = [PARITY / 'VanillaTextDisplayRenderOracle.java', lab.ROOT / 'crates/sunrise-client/src/display_render.rs',
                lab.ROOT / 'crates/sunrise-client-render/src/hud.rs', lab.ROOT / 'crates/sunrise-client-render/src/hud/batch.rs', lab.ROOT / 'crates/sunrise-client-render/src/hud/batch_text.rs', lab.ROOT / 'crates/sunrise-client-render/src/font.rs']
     tested = base.source_hashes(sources)
     chosen = cases(args.count)

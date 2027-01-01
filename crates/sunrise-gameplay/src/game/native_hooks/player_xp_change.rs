@@ -10,12 +10,13 @@ impl crate::game::ServerGame<'_> {
     /// for an orb pickup. Server-side. API 394.
     pub(in crate::game) fn native_player_xp_change(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         player_entity_id: i32,
         name: &str,
         amount: &mut i32,
         cancel: &mut bool,
     ) {
-        self.fire_player_xp_change(player, player_entity_id, name, amount, cancel);
+        self.fire_player_xp_change(lp, player, player_entity_id, name, amount, cancel);
     }
 }

@@ -7,6 +7,7 @@ pub trait NativeHarvestQueriesCommonGameExt1<'__sg>: crate::game::SideGame<'__sg
     /// `BlockBehaviour.getDestroyProgress(state, player, level, pos)` for a supplied state.
     fn player_destroy_progress(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         player: PlayerRef,
         level: LevelRef,
         pos: [i32; 3],
@@ -16,12 +17,13 @@ pub trait NativeHarvestQueriesCommonGameExt1<'__sg>: crate::game::SideGame<'__sg
         if BreakSpeedDispatch::running() || HarvestDispatch::running() {
             return None;
         }
-        self.side_player_destroy_progress(player, level, pos, state)
+        self.side_player_destroy_progress(lp, player, level, pos, state)
     }
 
     /// `Player.hasCorrectToolForDrops(state, level, pos)` and `canHarvestBlock`.
     fn player_has_correct_tool_for_drops(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         player: PlayerRef,
         level: LevelRef,
         pos: [i32; 3],
@@ -32,7 +34,7 @@ pub trait NativeHarvestQueriesCommonGameExt1<'__sg>: crate::game::SideGame<'__sg
         if HarvestDispatch::running() {
             return None;
         }
-        self.side_player_has_correct_tool_for_drops(player, level, pos, state)
+        self.side_player_has_correct_tool_for_drops(lp, player, level, pos, state)
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> NativeHarvestQueriesCommonGameExt1<'__sg> for G {}

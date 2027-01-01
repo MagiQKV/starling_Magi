@@ -30,11 +30,7 @@ pub fn main() -> Result<()> {
         let left = case["left"].as_bool().ok_or("left")?;
         for physical_left in [false, true] {
             let stack = render::held_item_stack(&extra, physical_left != left);
-            writeln!(
-                out,
-                "{}",
-                stack.as_ref().map_or("minecraft:air", |s| &s.item)
-            )?;
+            writeln!(out, "{}", stack.map_or("minecraft:air", |s| &s.item))?;
         }
     }
     Ok(())

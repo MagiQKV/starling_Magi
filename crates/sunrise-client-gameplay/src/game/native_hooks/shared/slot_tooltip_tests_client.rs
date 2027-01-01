@@ -38,8 +38,9 @@ fn filled_slot_tooltip_replaces_lines_but_keeps_item_image_and_visibility() {
             sunrise_client::tooltip_components::with_test_factories(factories, || {
                 mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
                 crate::game::native_entity_refs::tests::with_client_game(|game| {
+                    game.with_here(|game, lp| {
                     let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-                    game.connect_local(pipe, "tips").unwrap();
+                    game.connect_local(lp, pipe, "tips").unwrap();
                     sunrise_level::containers::with_mod_menu_types(
                         [(
                             MENU.into(),
@@ -54,15 +55,17 @@ fn filled_slot_tooltip_replaces_lines_but_keeps_item_image_and_visibility() {
                             None,
                         )],
                         || {
-                            seed_native_menu(game, 1, MENU);
+                            seed_native_menu(game, lp, 1, MENU);
                             let key = (i32::MIN, 0, 0);
-                            game.container = Some(key);
-                            game.world
+                            lp.common.pl.container = Some(key);
+                            lp.common
+                                .lv
+                                .world
                                 .block_entities
                                 .insert(key, BlockEntity::Chest(vec![None; 27]));
-                            assert!(game.open_native_screen(key, None, 27, None));
-                            game.set_screen(Screen::Inventory);
-                            assert!(game.native_screen_shown());
+                            assert!(game.open_native_screen(lp, key, None, 27, None));
+                            game.set_screen(lp, Screen::Inventory);
+                            assert!(game.native_screen_shown(lp));
                             let mut stack = ItemStack::new("minecraft:stone", 1);
                             stack.data_mut().custom_name =
                                 Some(sunrise_core::nbt::Tag::compound([
@@ -70,16 +73,17 @@ fn filled_slot_tooltip_replaces_lines_but_keeps_item_image_and_visibility() {
                                     ("color", sunrise_core::nbt::Tag::String("gold".into())),
                                     ("italic", sunrise_core::nbt::Tag::Byte(1)),
                                 ]));
-                            game.inventory[9] = Some(stack.clone());
+                            lp.common.pl.inventory[9] = Some(stack.clone());
                             let mut batch = HudBatch::scratch([512, 512]);
-                            let (ox, oy) = game.inventory_origin(&batch);
-                            let (x, y) = game.slot_position(9);
+                            let (ox, oy) = game.inventory_origin(lp, &batch);
+                            let (x, y) = game.slot_position(lp, 9);
                             game.client.cursor = (ox + x + 8.0, oy + y + 8.0);
                             assert_eq!(
-                                game.slot_at(&batch, game.client.cursor.0, game.client.cursor.1),
+                                game.slot_at(lp, &batch, game.client.cursor.0, game.client.cursor.1),
                                 Some(9)
                             );
                             game.draw_stack_tooltip(
+                                lp,
                                 &mut batch,
                                 &stack,
                                 game.client.cursor.0,
@@ -93,7 +97,7 @@ fn filled_slot_tooltip_replaces_lines_but_keeps_item_image_and_visibility() {
                             );
                             let before_image_draw = painted.load(Ordering::Relaxed);
                             batch.vertices.clear();
-                            game.draw_slot_tooltip(&mut batch);
+                            game.draw_slot_tooltip(lp, &mut batch);
                             assert!(
                                 painted.load(Ordering::Relaxed) > before_image_draw,
                                 "the retained image is drawn"
@@ -122,13 +126,13 @@ fn filled_slot_tooltip_replaces_lines_but_keeps_item_image_and_visibility() {
                                 assert!(images(&actual) == images(&original));
                                 assert_eq!(actual.len(), 2);
                                 mode.store(0, Ordering::Relaxed);
-                                game.draw_slot_tooltip(&mut batch);
+                                game.draw_slot_tooltip(lp, &mut batch);
                                 assert!(
                                     drawn.lock().unwrap().pop().unwrap() == original,
                                     "passing preserves styled item lines"
                                 );
                                 mode.store(3, Ordering::Relaxed);
-                                game.draw_slot_tooltip(&mut batch);
+                                game.draw_slot_tooltip(lp, &mut batch);
                                 let appended = drawn.lock().unwrap().pop().unwrap();
                                 assert!(
                                     appended[..original.len()] == original,
@@ -138,7 +142,7 @@ fn filled_slot_tooltip_replaces_lines_but_keeps_item_image_and_visibility() {
                                     matches!(appended.last().unwrap(), ObservedComponent::Text(text, _) if *text == mod_api::Text::literal("slot hint"))
                                 );
                                 mode.store(2, Ordering::Relaxed);
-                                game.draw_slot_tooltip(&mut batch);
+                                game.draw_slot_tooltip(lp, &mut batch);
                                 assert!(drawn.lock().unwrap().pop().unwrap() == images(&original));
                             } else {
                                 assert!(
@@ -147,23 +151,24 @@ fn filled_slot_tooltip_replaces_lines_but_keeps_item_image_and_visibility() {
                                 );
                             }
                             let before = calls.load(Ordering::Relaxed);
-                            game.carried = Some(stack);
-                            game.draw_slot_tooltip(&mut batch);
+                            lp.common.pl.carried = Some(stack);
+                            game.draw_slot_tooltip(lp, &mut batch);
                             assert!(drawn.lock().unwrap().is_empty());
                             assert_eq!(calls.load(Ordering::Relaxed), before);
-                            game.carried = None;
+                            lp.common.pl.carried = None;
                             if enabled {
                                 mode.store(4, Ordering::Relaxed);
-                                game.draw_slot_tooltip(&mut batch);
+                                game.draw_slot_tooltip(lp, &mut batch);
                                 assert!(drawn.lock().unwrap().pop().unwrap() == original);
                                 assert_eq!(calls.load(Ordering::Relaxed), before + 1);
                                 mode.store(1, Ordering::Relaxed);
-                                game.draw_slot_tooltip(&mut batch);
+                                game.draw_slot_tooltip(lp, &mut batch);
                                 assert!(drawn.lock().unwrap().pop().unwrap() == original);
                                 assert_eq!(calls.load(Ordering::Relaxed), before + 1);
                             }
                         },
                     );
+                })
                 });
             });
         });

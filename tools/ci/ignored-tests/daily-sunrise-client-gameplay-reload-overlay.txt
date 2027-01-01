@@ -1,0 +1,2 @@
+sunrise-client-gameplay game::client_side::packs::reload_overlay_deadline_tests::a_players_reload_with_no_frames_applies_at_the_deadline_and_still_fades_in lib daily resources
+sunrise-client-gameplay game::client_side::packs::reload_overlay_deadline_tests::a_players_stalled_reload_releases_the_servers_pack_which_replies_before_a_frame lib daily resources

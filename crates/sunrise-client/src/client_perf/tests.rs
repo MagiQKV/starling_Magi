@@ -4,6 +4,8 @@ use std::fs;
 use sunrise_perf_format::files;
 use sunrise_perf_format::v1::{Capture, GpuMode, Kind, Side, StopReason as R, Unit, WarningCode};
 
+mod gpu_env;
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -49,6 +51,7 @@ fn run(perf: &mut ClientPerf, from: u32, to: u32, per_s: u32, hitch: f32) {
         let detail = (wall > SLOW_FRAME_MS).then(|| TickDetail {
             cpu_ms: Some(wall - 30.0),
             spans: vec![Span {
+                lap: false,
                 name: "terrain",
                 ms: wall - 20.0,
                 cpu_ms: Some(wall - 40.0),
@@ -188,6 +191,10 @@ fn a_client_capture_reads_back_with_its_frames_marks_and_health() {
     assert_eq!(c.health[1].frame_ms_p99, Some(80.0));
     let frames: f32 = c.health.iter().filter_map(|h| h.fps).sum();
     assert_eq!(frames, 240.0);
+    let timings: Vec<_> = c.span_blocks.iter().flat_map(|b| &b.frames).collect();
+    assert_eq!(timings.len(), 240);
+    assert_eq!((timings[0].counter, timings[0].t), (121, 0.0));
+    assert_eq!((timings[60].t, timings[60].wall_ms), (1.0, 80.0));
 
     assert_eq!(c.marks.len(), 1);
     assert_eq!(c.marks[0].name, "loaded");

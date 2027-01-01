@@ -4,19 +4,18 @@
 //! the rider's goals use), and the saved jockey fields. The game links the
 //! two (`game/entities/passengers.rs`) and spawns the jockeys.
 use super::{
-    Mob, MobWorld, Seen, Species,
+    LiveMobs, Mob, MobRead, MobRides, MobRows, MobSyncedRef, MobSyncedWork, MobWorld, Seen,
+    Species,
     goals::{JUMP, LOOK, MOVE, TARGET},
 };
-use crate::join_seq::JoinList;
+use crate::store::{base::EntityBase, key::EntityKey, level_lifetime::LevelInstance};
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_core::nbt::Tag;
 
 /// The goal flags a controlling passenger takes from its vehicle.
 const CONTROLLED: u8 = MOVE | JUMP | LOOK;
-/// `Entity.removePassenger`: a passenger that got off cannot board for 60 ticks.
-const BOARDING_COOLDOWN: i32 = 60;
 /// `Piglin.startRiding`: how many baby piglins stack on one hoglin.
-const MAX_PASSENGERS_ON_ONE_HOGLIN: i32 = 3;
+pub const MAX_PASSENGERS_ON_ONE_HOGLIN: i32 = 3;
 
 /// `LivingEntity.getScale`: the `minecraft:scale` the server sent on any
 /// living entity, 1 when unset (`Mob::model_scale`).
@@ -30,17 +29,51 @@ fn avatar(m: &Mob) -> bool {
 /// `EntityType` passenger attachment of a vehicle (before rotation): where a
 /// rider's attachment point sits relative to the vehicle's feet, in its
 /// scale (`getDimensions` scales the attachments with the box).
-pub fn passenger_attachment(v: &Mob) -> [f64; 3] {
-    passenger_attachment_at(v, 0)
+pub fn passenger_attachment(v: &Mob, base: &EntityBase) -> [f64; 3] {
+    passenger_attachment_at(v, base, 0)
 }
 /// Passenger attachment for seat `index`, clamped to the vehicle's last seat.
-pub fn passenger_attachment_at(v: &Mob, index: usize) -> [f64; 3] {
-    let [x, y, z] = base_attachment_at(v, index);
-    let s = scale(v);
+pub fn passenger_attachment_at(v: &Mob, base: &EntityBase, index: usize) -> [f64; 3] {
+    let [x, y, z] = scaled_attachment_at(v, base, index);
     // AbstractHorse.getPassengerAttachmentPoint: a rearing horse slides it,
     // after the scaled attachment (`rear_offset` scales with age itself).
     let rear = super::equine::rear_offset(v);
-    [x * s + rear[0], y * s + rear[1], z * s + rear[2]]
+    [x + rear[0], y + rear[1] + strider_bob(v), z + rear[2]]
+}
+/// `Strider.getPassengerAttachmentPoint` on a client: the stride bobs the seat, in the strider's scale.
+pub fn strider_bob(v: &Mob) -> f64 {
+    if v.species() != Species::Strider || !v.extra.client_side {
+        return 0.0;
+    }
+    let (position_scale, age_scale) = if v.is_baby() { (3.0, 0.5) } else { (1.0, 1.0) };
+    let position = v.limb_position * position_scale;
+    let speed = v.limb_speed.min(0.25);
+    let offset =
+        0.12_f32 * sunrise_core::geometry::trig::cos(f64::from(position * 1.5)) * 2.0 * speed;
+    f64::from(offset * (v.model_scale() * age_scale))
+}
+/// A camel's or cube mob's own `getPassengerAttachmentPoint`, which reads the already scaled box.
+fn dimension_attachment(v: &Mob, base: &EntityBase) -> Option<[f64; 3]> {
+    if avatar(v) || !v.kind.passenger_attachments.is_empty() {
+        return None;
+    }
+    match v.species() {
+        Species::Camel | Species::CamelHusk => Some(super::camel::passenger_attachment(v, base)),
+        Species::Slime | Species::MagmaCube | Species::SulfurCube => Some([
+            0.0,
+            f64::from(v.height()) - 0.015625 * f64::from(v.extra.size) * scale(v),
+            0.0,
+        ]),
+        _ => None,
+    }
+}
+/// The seat of `index` in the vehicle's scale, before its own rear and stride offsets.
+fn scaled_attachment_at(v: &Mob, base: &EntityBase, index: usize) -> [f64; 3] {
+    dimension_attachment(v, base).unwrap_or_else(|| {
+        let [x, y, z] = base_attachment_at(v, index);
+        let s = scale(v);
+        [x * s, y * s, z * s]
+    })
 }
 pub(crate) fn parse_passenger_attachments(value: &serde_json::Value) -> Vec<[f32; 3]> {
     value.as_array().map_or_else(Vec::new, |a| {
@@ -59,10 +92,8 @@ pub(crate) fn parse_passenger_attachments(value: &serde_json::Value) -> Vec<[f32
 }
 /// The type's attachment alone, in its scale: what a vehicle's own
 /// `getPassengerAttachmentPoint` adds its offset to (a rearing horse's slide).
-pub fn type_attachment(v: &Mob) -> [f64; 3] {
-    let [x, y, z] = base_attachment_at(v, 0);
-    let s = scale(v);
-    [x * s, y * s, z * s]
+pub fn type_attachment(v: &Mob, base: &EntityBase) -> [f64; 3] {
+    scaled_attachment_at(v, base, 0)
 }
 /// An `EntityType` attachment point from `passengerAttachments(float... offsetYs)`:
 /// the builder takes floats, so the double the position math sees is the
@@ -114,6 +145,56 @@ fn base_attachment_at(v: &Mob, index: usize) -> [f64; 3] {
         let [x, y, z] = v.kind.passenger_attachments[i];
         return pt32(x, y, z);
     }
+    // The digging sniffer and warden swap in boxes with the default (box-top) attachment.
+    let top = [0.0, f64::from(v.height()) / scale(v), 0.0];
+    match v.species() {
+        Species::Sniffer if super::sniffer::digging(v) => return top,
+        Species::Warden if super::warden::digging_or_emerging(v) => return top,
+        _ => {}
+    }
+    let [x, y, z] = species_attachment_at(v, index, baby, top);
+    // Goat.getDefaultDimensions: a long jump scales the box and its attachments by 0.7.
+    if v.species() == Species::Goat && v.pose() == mod_api::Pose::LongJumping {
+        let k = f64::from(0.7_f32);
+        return [x * k, y * k, z * k];
+    }
+    [x, y, z]
+}
+/// A passenger attachment scaled by `k` (`EntityAttachments.scale`): floats widen, then the double product.
+fn scaled_up(y: f32, z: f32, k: f32) -> [f64; 3] {
+    let k = f64::from(k);
+    [0.0, f64::from(y) * k, f64::from(z) * k]
+}
+/// The `BABY_DIMENSIONS` passenger attachment of the babies that declare one.
+fn baby_attachment(species: Species) -> Option<[f64; 3]> {
+    Some(match species {
+        Species::Chicken => up(0.375),
+        Species::Cow | Species::Mooshroom => up(0.75),
+        Species::Sheep => up(0.5625),
+        Species::Goat => up(0.53125),
+        Species::Horse => scaled_up(1.6_f32 - 0.125, 0.0, 0.7),
+        Species::SkeletonHorse | Species::ZombieHorse => scaled_up(1.6_f32 - 0.25, 0.0, 0.7),
+        Species::Donkey => scaled_up(1.5_f32 + 0.03125, -0.3125, 0.5),
+        Species::Mule => scaled_up(1.6_f32 + 0.03125, -0.3125, 0.5),
+        Species::Wolf => up(0.4375),
+        Species::Strider => up(0.65625),
+        Species::Zoglin => up(0.875),
+        Species::Cat | Species::Ocelot => up(0.3125),
+        Species::Axolotl => up(0.1875),
+        Species::Panda => up(0.5625),
+        Species::PolarBear => up(0.625),
+        Species::Fox => up(0.375),
+        Species::Dolphin => up(0.3125),
+        Species::Nautilus => up(0.5),
+        Species::Turtle => scaled_up(0.4, -0.25, 0.3),
+        Species::Sniffer => scaled_up(2.09375, 0.0, 0.5),
+        _ => return None,
+    })
+}
+fn species_attachment_at(v: &Mob, index: usize, baby: bool, top: [f64; 3]) -> [f64; 3] {
+    if baby && let Some(attachment) = baby_attachment(v.species()) {
+        return attachment;
+    }
     match v.species() {
         Species::Chicken => pt(0.0, 0.7, -0.1),
         Species::Spider => up(0.765),
@@ -129,7 +210,6 @@ fn base_attachment_at(v: &Mob, index: usize) -> [f64; 3] {
         Species::Hoglin => up(1.49375),
         Species::Zoglin if !baby => up(1.49375),
         Species::Nautilus | Species::ZombieNautilus => up(1.1375),
-        Species::Camel | Species::CamelHusk => super::camel::passenger_attachment(v),
         // The rest of the `passengerAttachments(...)` in `EntityTypes`. The
         // humanoids' babies carry their own dimensions (the default below).
         Species::Cat => up(0.5125),
@@ -138,7 +218,11 @@ fn base_attachment_at(v: &Mob, index: usize) -> [f64; 3] {
         Species::Goat => up(1.1125),
         Species::Ocelot => up(0.6375),
         Species::Parrot => up(0.4625),
-        Species::Phantom => up(0.3375),
+        // Phantom.getDefaultDimensions: the box and its attachments scale by `1 + 0.15 * size`.
+        Species::Phantom => {
+            let k = f64::from(1.0_f32 + 0.15 * v.extra.size as f32);
+            [0.0, f64::from(0.3375_f32) * k, 0.0]
+        }
         Species::Vex => up(0.7375),
         Species::Guardian => up(0.975),
         Species::ElderGuardian => up(2.350625),
@@ -169,7 +253,7 @@ fn base_attachment_at(v: &Mob, index: usize) -> [f64; 3] {
         // `passenger_attachment`'s scale — `height()` carries
         // `minecraft:scale` since `getDimensions` grew every living entity's
         // box, so the box's own height divides it out again.
-        _ => [0.0, f64::from(v.height()) / scale(v), 0.0],
+        _ => top,
     }
 }
 /// The rider's own `VEHICLE` attachment height (`ridingOffset`): how far
@@ -199,8 +283,10 @@ fn unscaled_vehicle_attachment(r: &Mob, vehicle_width: f32) -> f64 {
     match r.species() {
         S::Zombie | S::Husk | S::Drowned if r.is_baby() => 0.1875,
         S::ZombieVillager if r.is_baby() => 0.125,
-        // `Piglin.BABY_DIMENSIONS`' vehicle attachment.
-        S::Piglin if r.is_baby() => 0.1875,
+        // `Piglin.BABY_DIMENSIONS`' and `ZombifiedPiglin.BABY_DIMENSIONS`' vehicle attachment.
+        S::Piglin | S::ZombifiedPiglin if r.is_baby() => 0.1875,
+        // `HappyGhast.BABY_DIMENSIONS` scale the adult `ridingOffset(0.5F)` by `0.2375F`.
+        S::HappyGhast if r.is_baby() => f64::from(-0.5_f32) * f64::from(0.2375_f32),
         S::Zombie
         | S::Husk
         | S::Drowned
@@ -216,7 +302,8 @@ fn unscaled_vehicle_attachment(r: &Mob, vehicle_width: f32) -> f64 {
         // `ridingOffset(0.5F)` and kin: a negative seat offset lifts the rider.
         S::Ghast | S::HappyGhast => f64::from(-0.5_f32),
         S::Allay | S::Vex => f64::from(-0.04_f32),
-        S::Phantom => f64::from(0.125_f32),
+        // Phantom.getDefaultDimensions scales the vehicle attachment by `1 + 0.15 * size`.
+        S::Phantom => f64::from(0.125_f32) * f64::from(1.0_f32 + 0.15 * r.extra.size as f32),
         S::Giant => f64::from(3.75_f32),
         S::Pillager | S::Vindicator | S::Evoker | S::Illusioner => f64::from(0.6_f32),
         _ => 0.0,
@@ -235,23 +322,6 @@ pub fn seat(attachment: [f64; 3], rider_offset: f64, at: Vec3, yaw: f32) -> Vec3
     Vec3::new(at.x + x, at.y + y - rider_offset, at.z + z)
 }
 
-/// `Entity.startRiding`: the link it makes, `rider` on `vehicle` as its first
-/// passenger (`addPassenger`).
-pub fn link(mobs: &mut JoinList<Mob>, rider: u32, vehicle: u32) {
-    if rider == vehicle {
-        return;
-    }
-    if let Some(m) = mobs.iter_mut().find(|m| m.core.id == rider) {
-        super::shulker::on_start_riding(m);
-        m.extra.mount = Some(vehicle);
-        m.extra.passenger = true;
-    }
-    if let Some(m) = mobs.iter_mut().find(|m| m.core.id == vehicle)
-        && m.extra.rider.is_none()
-    {
-        m.extra.rider = Some(rider);
-    }
-}
 /// `canAddPassenger` with `aboard` passengers on `v`: a camel takes another
 /// while it carries at most two (`Camel`: `getPassengers().size() <= 2`, a baby
 /// too), a happy ghast up to four, anything else only when empty (`Entity`).
@@ -260,84 +330,6 @@ pub fn can_add_passenger(v: &Mob, aboard: usize) -> bool {
         s if super::camel::is_camel(s) => aboard <= 2,
         Species::HappyGhast => aboard < 4,
         _ => aboard == 0,
-    }
-}
-/// `Piglin.getTopPassenger`: down the chain of first passengers from
-/// `vehicle`, stopping at the `counter`th seat.
-fn top_passenger(mobs: &[Mob], vehicle: u32, counter: i32) -> u32 {
-    let first = mobs
-        .iter()
-        .find(|m| m.core.id == vehicle)
-        .and_then(|m| m.extra.rider);
-    match first {
-        Some(passenger) if counter != 1 => top_passenger(mobs, passenger, counter - 1),
-        _ => vehicle,
-    }
-}
-/// `Piglin.startRiding` over `Entity.startRiding` for two mobs: a baby piglin
-/// that boards a hoglin sits on the top of up to three piglins stacked on it.
-/// Not the vehicle it is on already, nor one it carries itself, and only
-/// after its boarding cooldown, onto a vehicle with no passenger
-/// (`canRide`, `canAddPassenger`). Returns whether it boarded.
-pub fn start_riding(mobs: &mut JoinList<Mob>, rider: u32, vehicle: u32) -> bool {
-    // `Shulker.startRiding` puts its attach face back before the ride is
-    // decided, so a shulker that is refused still ends up lid up.
-    if let Some(m) = mobs.iter_mut().find(|m| m.core.id == rider) {
-        super::shulker::on_start_riding(m);
-    }
-    let Some(r) = mobs.iter().find(|m| m.core.id == rider) else {
-        return false;
-    };
-    let on_hoglin = mobs
-        .iter()
-        .any(|m| m.core.id == vehicle && m.species() == Species::Hoglin);
-    let vehicle = if r.species() == Species::Piglin && r.is_baby() && on_hoglin {
-        top_passenger(mobs, vehicle, MAX_PASSENGERS_ON_ONE_HOGLIN)
-    } else {
-        vehicle
-    };
-    if rider == vehicle || r.extra.mount == Some(vehicle) {
-        return false;
-    }
-    // Nothing that rides the rider (through any number of vehicles) can be
-    // its vehicle.
-    let mut up = Some(vehicle);
-    while let Some(v) = up {
-        up = mobs
-            .iter()
-            .find(|m| m.core.id == v)
-            .and_then(|m| m.extra.mount);
-        if up == Some(rider) {
-            return false;
-        }
-    }
-    let Some(v) = mobs.iter().find(|m| m.core.id == vehicle) else {
-        return false;
-    };
-    let count = usize::from(v.rider.is_some())
-        + mobs
-            .iter()
-            .filter(|m| m.extra.mount == Some(vehicle))
-            .count()
-            .max(usize::from(v.extra.rider.is_some()));
-    if r.extra.boarding_cooldown > 0 || !can_add_passenger(v, count) {
-        return false;
-    }
-    link(mobs, rider, vehicle);
-    true
-}
-/// `LivingEntity.stopRiding` for the mob itself: it leaves its vehicle (which
-/// forgets it when the riders are next synced), cannot board again for 60
-/// ticks (`Entity.removePassenger`) and is set down at `at`, where
-/// `dismountVehicle` puts it (`dismountTo`), or stays where it is.
-pub fn stop_riding(m: &mut Mob, at: Option<Vec3>) {
-    if m.extra.mount.take().is_none() {
-        return;
-    }
-    m.extra.passenger = false;
-    m.extra.boarding_cooldown = BOARDING_COOLDOWN;
-    if let Some(at) = at {
-        super::living::teleports::snap_to(m, at);
     }
 }
 /// `Animal.getDismountLocationForPassenger` for a standing passenger of
@@ -405,26 +397,37 @@ pub fn dismount_location(w: &MobWorld, vehicle: &Seen, width: f32, height: f32) 
 
 /// Ranged riders keep this far from their target instead of closing in.
 const RANGED_DISTANCE: f64 = 8.0;
+const RANGED_RIDERS: [Species; 7] = [
+    Species::Skeleton,
+    Species::Stray,
+    Species::Bogged,
+    Species::Parched,
+    Species::Pillager,
+    Species::Witch,
+    Species::Piglin,
+];
+/// `AbstractSkeleton.rideTick` and `Drowned.rideTick` copy the vehicle's body.
+const BODY_COPYING_RIDERS: [Species; 6] = [
+    Species::Skeleton,
+    Species::Stray,
+    Species::Bogged,
+    Species::Parched,
+    Species::WitherSkeleton,
+    Species::Drowned,
+];
+/// The `Mob`s that are not `PathfinderMob`s (the ender dragon is no `Mob` here).
+const NON_PATHFINDERS: [Species; 3] = [Species::Bat, Species::Ghast, Species::Phantom];
 fn ranged(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Skeleton
-            | Species::Stray
-            | Species::Bogged
-            | Species::Parched
-            | Species::Pillager
-            | Species::Witch
-            | Species::Piglin
-    )
+    RANGED_RIDERS.contains(&s)
 }
-/// `Mob.getControllingPassenger`: NoAI belongs to the vehicle, not its rider.
-fn controller<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a Seen> {
-    if m.no_ai {
+/// `Mob.getControllingPassenger` of the mob `id`: NoAI belongs to the vehicle, not its rider.
+fn controller<'a>(id: u32, synced: MobSyncedRef<'_>, w: &'a MobWorld) -> Option<&'a Seen> {
+    if synced.no_ai() {
         return None;
     }
-    m.extra
-        .rider
-        .and_then(|id| w.passenger_object(id))
+    w.rides
+        .first_passenger(id)
+        .and_then(|rider| w.passenger_object(rider))
         .filter(|r| {
             r.alive
                 && !w.entity_tag_bit(&r.kind, crate::items::EntityTypeTags::NON_CONTROLLING_RIDER)
@@ -433,8 +436,8 @@ fn controller<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a Seen> {
 /// Vehicle goal flags are independent of whether the rider has a combat target.
 /// Ravager.updateControlFlags permits a rider in `#minecraft:raiders` (the resolved
 /// tag, so a data pack's change applies), unlike Mob.updateControlFlags.
-pub fn drive(m: &mut Mob, w: &MobWorld) {
-    let rider = controller(m, w);
+pub fn drive(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>, w: &MobWorld) {
+    let rider = controller(base.id.get(), synced, w);
     let disabled = rider.is_some_and(|r| {
         m.species() != Species::Ravager
             || !w.entity_tag_bit(&r.kind, crate::items::EntityTypeTags::RAIDERS)
@@ -460,16 +463,24 @@ pub fn drive(m: &mut Mob, w: &MobWorld) {
         return;
     };
     m.look_at_speed([t.position.x, t.eye_y, t.position.z], 30.0, 30.0);
-    let close =
-        ranged(seen.species) && m.distance_sqr(t.position) < RANGED_DISTANCE * RANGED_DISTANCE;
+    let close = ranged(seen.species)
+        && m.distance_sqr(base, t.position) < RANGED_DISTANCE * RANGED_DISTANCE;
     if close {
         m.nav_stop();
-    } else if m.ai.nav.is_done() || (m.age + m.core.id).is_multiple_of(10) {
-        m.nav_move_to_entity(w, [t.position.x, t.position.y, t.position.z], 0, 1.0);
+    } else if m.ai.nav.is_done() || (base.tick_count + base.id.get()).is_multiple_of(10) {
+        m.nav_move_to_entity(
+            base,
+            synced,
+            w,
+            [t.position.x, t.position.y, t.position.z],
+            0,
+            1.0,
+        );
     }
 }
-pub fn mob_controlled(m: &Mob, w: &MobWorld) -> bool {
-    controller(m, w).is_some()
+/// Whether a passenger steers the mob `id`.
+pub fn mob_controlled(id: u32, synced: MobSyncedRef<'_>, w: &MobWorld) -> bool {
+    controller(id, synced, w).is_some()
 }
 /// `Mob.getControllingPassenger` is `rider`: the vehicle's first passenger (a
 /// player aboard sits first, `Entity.addPassenger`), the vehicle not NoAI,
@@ -477,15 +488,16 @@ pub fn mob_controlled(m: &Mob, w: &MobWorld) -> bool {
 /// `non_controlling_rider`). The overrides in `AbstractHorse`, `Pig`,
 /// `Strider`, `HappyGhast` and `AbstractNautilus` fall back to it for a mob.
 pub fn controls_vehicle(
-    vehicle: &Mob,
-    rider: &Mob,
+    vehicle: MobSyncedRef<'_>,
+    rider: &EntityBase,
     player_aboard: bool,
     non_controlling: bool,
+    first_passenger: Option<u32>,
 ) -> bool {
-    !vehicle.no_ai
+    !vehicle.no_ai()
         && !player_aboard
         && !non_controlling
-        && vehicle.extra.rider == Some(rider.core.id)
+        && first_passenger == Some(rider.id.get())
 }
 /// Whether a mob rider takes its mob vehicle's `yBodyRot` each tick, as
 /// 26.3 does in `AbstractHorse.positionRider` and `Chicken.positionRider`
@@ -495,21 +507,8 @@ pub fn controls_vehicle(
 /// `controlling` says). Any other rider's body turns on its own
 /// (`BodyRotationControl`).
 pub fn takes_vehicle_body(vehicle: &Mob, rider: &Mob, controlling: bool) -> bool {
-    let steers = matches!(
-        rider.species(),
-        Species::Skeleton
-            | Species::Stray
-            | Species::Bogged
-            | Species::Parched
-            | Species::WitherSkeleton
-            | Species::Drowned
-    );
-    // Bat, Ghast and Phantom are the Mobs that are not PathfinderMobs (the
-    // ender dragon is no `Mob` here).
-    let pathfinder = !matches!(
-        vehicle.species(),
-        Species::Bat | Species::Ghast | Species::Phantom
-    );
+    let steers = BODY_COPYING_RIDERS.contains(&rider.species());
+    let pathfinder = !NON_PATHFINDERS.contains(&vehicle.species());
     super::equine::is_equine(vehicle.species())
         || vehicle.species() == Species::Chicken
         || (steers && controlling && pathfinder)
@@ -534,15 +533,21 @@ struct NavigationLoan<'a> {
 }
 
 impl<'a> NavigationLoan<'a> {
-    fn new(rider: &'a mut Mob, vehicle: &'a mut Mob) -> Self {
-        let body = vehicle.path_mob();
+    fn new(
+        rider: &'a mut Mob,
+        vehicle: &'a mut Mob,
+        vehicle_base: &EntityBase,
+        vehicle_synced: MobSyncedRef<'_>,
+        vehicle_passenger: bool,
+    ) -> Self {
+        let body = vehicle.path_mob(vehicle_base, vehicle_synced);
         std::mem::swap(&mut rider.ai.nav, &mut vehicle.ai.nav);
         rider.ai.navigation_redirect = Some(Box::new(super::nav::Redirect {
             own: std::mem::take(&mut vehicle.ai.nav),
             body,
             follow_range: vehicle.attrs.follow_range as f32,
-            passenger: vehicle.extra.mount.is_some(),
-            in_liquid: vehicle.is_in_liquid(),
+            passenger: vehicle_passenger,
+            in_liquid: vehicle.is_in_liquid(vehicle_base),
         }));
         Self { rider, vehicle }
     }
@@ -560,31 +565,22 @@ impl Drop for NavigationLoan<'_> {
     }
 }
 
-/// Read-only view of entities disjoint from the mob currently ticking.
-struct LiveOthers<'a> {
-    before: &'a [Mob],
-    between: &'a [Mob],
-    after: &'a [Mob],
-    vehicle: Option<&'a Mob>,
+/// The mobs outside the tick loan, plus the vehicle the rider's navigation borrows.
+struct LiveWithVehicle<'a> {
+    rest: &'a dyn LiveMobs,
+    vehicle: MobRead<'a>,
 }
 
-impl super::LiveMobs for LiveOthers<'_> {
-    fn find(&self, id: u32) -> Option<&Mob> {
-        self.before
-            .iter()
-            .chain(self.between)
-            .chain(self.after)
-            .chain(self.vehicle)
-            .find(|mob| mob.core.id == id)
+impl LiveMobs for LiveWithVehicle<'_> {
+    fn find(&self, id: u32) -> Option<MobRead<'_>> {
+        self.rest
+            .find(id)
+            .or_else(|| (self.vehicle.base.id.get() == id).then_some(self.vehicle))
     }
 
-    fn for_each(&self, visitor: &mut dyn FnMut(&Mob)) {
-        self.before
-            .iter()
-            .chain(self.between)
-            .chain(self.after)
-            .chain(self.vehicle)
-            .for_each(visitor);
+    fn for_each(&self, visitor: &mut dyn FnMut(MobRead<'_>)) {
+        self.rest.for_each(visitor);
+        visitor(self.vehicle);
     }
 }
 
@@ -592,136 +588,197 @@ impl super::LiveMobs for LiveOthers<'_> {
 /// Navigation is lent, not copied: goal start/stop/path progress all address
 /// the same object the vehicle ticks. The pathfinder sees the vehicle body.
 pub fn tick(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     events: &mut Vec<super::MobEvent>,
 ) -> bool {
-    tick_with(mobs, index, w, level, events, Mob::tick)
+    tick_with(mobs, key, w, level, events, Mob::tick)
 }
 
 /// Return an inline consumption pause only after restoring a rider's navigation loan.
 pub fn tick_until_consumption(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     events: &mut Vec<super::MobEvent>,
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        m.tick_until_consumption(w, level, events, movement)
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            m.tick_until_consumption(base, synced, w, level, events, movement)
+        },
+    )
 }
 
 /// Resume after flushing staged `register_behaviors` with the current navigation owner.
 pub fn resume_after_register_behaviors(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     stage: super::ai::BrainStage,
     events: &mut Vec<super::MobEvent>,
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
-    if mobs[index].removed {
+    if is_gone(mobs, key) {
         return super::ai::TickProgress::Complete(false);
     }
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        let progress =
-            super::ai::resume_after_register_behaviors(m, w, level, stage, events, Some(movement));
-        if matches!(progress, super::ai::TickProgress::Complete(_)) {
-            super::neutral_anger::after_tick(m, w.game_time);
-        }
-        progress
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            let progress = super::ai::resume_after_register_behaviors(
+                m,
+                base,
+                synced,
+                w,
+                level,
+                stage,
+                events,
+                Some(movement),
+            );
+            settle(m, base, synced.read(), w, progress)
+        },
+    )
 }
 
 /// Resume after equipment detection with the current navigation owner.
 pub fn resume_after_equipment(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     events: &mut Vec<super::MobEvent>,
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
-    if mobs[index].removed {
+    if is_gone(mobs, key) {
         return super::ai::TickProgress::Complete(false);
     }
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        let progress = super::ai::resume_after_equipment(m, w, level, events, Some(movement));
-        if matches!(progress, super::ai::TickProgress::Complete(_)) {
-            super::neutral_anger::after_tick(m, w.game_time);
-        }
-        progress
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            let progress = super::ai::resume_after_equipment(
+                m,
+                base,
+                synced,
+                w,
+                level,
+                events,
+                Some(movement),
+            );
+            settle(m, base, synced.read(), w, progress)
+        },
+    )
 }
 
 /// Resume the paused living AI step with the current vehicle/navigation owner.
 pub fn resume_after_consumption(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     events: &mut Vec<super::MobEvent>,
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        let progress = super::ai::resume_after_consumption(m, w, level, events, Some(movement));
-        if matches!(progress, super::ai::TickProgress::Complete(_)) {
-            super::neutral_anger::after_tick(m, w.game_time);
-        }
-        progress
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            let progress = super::ai::resume_after_consumption(
+                m,
+                base,
+                synced,
+                w,
+                level,
+                events,
+                Some(movement),
+            );
+            settle(m, base, synced.read(), w, progress)
+        },
+    )
 }
 
 /// Resume the tick after the owning level runs the drink's item effects.
 pub fn resume_after_drink(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     resume: super::ai::DrinkResume,
     events: &mut Vec<super::MobEvent>,
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        let progress = super::ai::resume_after_drink(m, w, level, events, resume, Some(movement));
-        if matches!(progress, super::ai::TickProgress::Complete(_)) {
-            super::neutral_anger::after_tick(m, w.game_time);
-        }
-        progress
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            let progress = super::ai::resume_after_drink(
+                m,
+                base,
+                synced,
+                w,
+                level,
+                events,
+                resume,
+                Some(movement),
+            );
+            settle(m, base, synced.read(), w, progress)
+        },
+    )
 }
 
 /// Resume after the owning game settled the tick's stabs ([`super::ai::Pause::Stab`]), unless
 /// settling them removed the mob.
 pub fn resume_after_stab(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     events: &mut Vec<super::MobEvent>,
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
-    if mobs[index].removed {
+    if is_gone(mobs, key) {
         return super::ai::TickProgress::Complete(false);
     }
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        let progress = super::ai::resume_after_stab(m, w, level, events, Some(movement));
-        if matches!(progress, super::ai::TickProgress::Complete(_)) {
-            super::neutral_anger::after_tick(m, w.game_time);
-        }
-        progress
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            let progress =
+                super::ai::resume_after_stab(m, base, synced, w, level, events, Some(movement));
+            settle(m, base, synced.read(), w, progress)
+        },
+    )
 }
 
 /// Resume the paused tick after `living_breathe` with the current vehicle/navigation owner.
 pub fn resume_after_breathing(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     air: super::ai::AirPause,
@@ -730,165 +787,271 @@ pub fn resume_after_breathing(
     events: &mut Vec<super::MobEvent>,
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        let progress = super::ai::resume_after_breathing(
-            m,
-            w,
-            level,
-            events,
-            air,
-            known_speed,
-            breath,
-            Some(movement),
-        );
-        if matches!(progress, super::ai::TickProgress::Complete(_)) {
-            super::neutral_anger::after_tick(m, w.game_time);
-        }
-        progress
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            let progress = super::ai::resume_after_breathing(
+                m,
+                base,
+                synced,
+                w,
+                level,
+                events,
+                air,
+                known_speed,
+                breath,
+                Some(movement),
+            );
+            settle(m, base, synced.read(), w, progress)
+        },
+    )
 }
 
 /// Resume the breeding goal or brain with the current vehicle/navigation owner.
 pub fn resume_after_birth(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     resume: super::ai::BreedingResume,
     events: &mut Vec<super::MobEvent>,
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        let progress = super::ai::resume_after_birth(m, w, level, events, resume, movement);
-        if matches!(progress, super::ai::TickProgress::Complete(_)) {
-            super::neutral_anger::after_tick(m, w.game_time);
-        }
-        progress
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            let progress =
+                super::ai::resume_after_birth(m, base, synced, w, level, events, resume, movement);
+            settle(m, base, synced.read(), w, progress)
+        },
+    )
 }
 
 /// Resume the tick with its current navigation owner after settling a hit.
 pub fn resume_after_damage(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     resume: super::ai::DamageResume,
     events: &mut Vec<super::MobEvent>,
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        let progress = super::ai::resume_after_damage(m, w, level, events, resume, Some(movement));
-        if matches!(progress, super::ai::TickProgress::Complete(_)) {
-            super::neutral_anger::after_tick(m, w.game_time);
-        }
-        progress
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            let progress = super::ai::resume_after_damage(
+                m,
+                base,
+                synced,
+                w,
+                level,
+                events,
+                resume,
+                Some(movement),
+            );
+            settle(m, base, synced.read(), w, progress)
+        },
+    )
 }
 
 /// Resume after the level applied (or refused) the paused landing.
 pub fn resume_movement(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     movement: &mut Option<super::ai::MobMovement>,
     events: &mut Vec<super::MobEvent>,
 ) -> super::ai::TickProgress {
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        let progress = super::ai::resume_movement(m, w, level, movement, events);
-        if matches!(progress, super::ai::TickProgress::Complete(_)) {
-            super::neutral_anger::after_tick(m, w.game_time);
-        }
-        progress
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            let progress = super::ai::resume_movement(m, base, synced, w, level, movement, events);
+            settle(m, base, synced.read(), w, progress)
+        },
+    )
 }
 
 pub fn resume_after_inside_effects(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     paused: super::ai::InsidePause,
     events: &mut Vec<super::MobEvent>,
 ) -> super::ai::TickProgress {
-    tick_with(mobs, index, w, level, events, |m, w, level, events| {
-        let progress = super::ai::resume_after_inside_effects(m, w, level, events, paused);
-        if matches!(progress, super::ai::TickProgress::Complete(_)) {
-            super::neutral_anger::after_tick(m, w.game_time);
-        }
-        progress
-    })
+    tick_with(
+        mobs,
+        key,
+        w,
+        level,
+        events,
+        |m, base, synced, w, level, events| {
+            let progress =
+                super::ai::resume_after_inside_effects(m, base, synced, w, level, events, paused);
+            settle(m, base, synced.read(), w, progress)
+        },
+    )
+}
+
+/// A resume asked for a row the owner has already removed from the level.
+fn is_gone(mobs: &impl MobRows, key: EntityKey) -> bool {
+    mobs.row(key)
+        .is_none_or(|r| r.base.is_removed() || r.synced.pending_removal().is_some())
+}
+
+fn settle(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &MobWorld,
+    progress: super::ai::TickProgress,
+) -> super::ai::TickProgress {
+    if matches!(progress, super::ai::TickProgress::Complete(_)) {
+        super::neutral_anger::after_tick(m, base, synced, w.game_time);
+    }
+    progress
+}
+
+/// The mob whose navigation `key` borrows: the end of the chain of vehicles each steered by the mob below it.
+fn navigation_owner(mobs: &impl MobRows, key: EntityKey, w: &MobWorld) -> EntityKey {
+    let mut owner = key;
+    if mobs.row(key).is_none_or(|r| r.synced.no_ai()) {
+        return owner;
+    }
+    // Each hop is steered by the previous owner, so a mount cycle returns to `key` and stops.
+    while let Some(rider) = mobs.row(owner)
+        && let Some(vehicle_id) = w.rides.vehicle(rider.base.id.get())
+        && let Some(vehicle_key) = mobs.key_of(vehicle_id)
+        && vehicle_key != key
+        && let Some(vehicle) = mobs.row(vehicle_key)
+        && controller(vehicle_id, vehicle.synced, w).is_some_and(|r| r.id == rider.base.id.get())
+    {
+        owner = vehicle_key;
+    }
+    owner
 }
 
 fn tick_with<R>(
-    mobs: &mut JoinList<Mob>,
-    index: usize,
+    mobs: &mut impl MobRows,
+    key: EntityKey,
     w: &MobWorld,
     level: &mut super::DamageLevel<'_>,
     events: &mut Vec<super::MobEvent>,
-    step: impl FnOnce(&mut Mob, &MobWorld, &mut super::DamageLevel<'_>, &mut Vec<super::MobEvent>) -> R,
+    step: impl FnOnce(
+        &mut Mob,
+        &mut EntityBase,
+        &mut MobSyncedWork,
+        &MobWorld,
+        &mut super::DamageLevel<'_>,
+        &mut Vec<super::MobEvent>,
+    ) -> R,
 ) -> R {
-    let mut owner = index;
-    if !mobs[index].no_ai {
-        for _ in 0..mobs.len() {
-            let Some(vehicle) = mobs[owner]
-                .extra
-                .mount
-                .and_then(|id| mobs.iter().position(|m| m.core.id == id))
-            else {
-                break;
-            };
-            if vehicle == index
-                || controller(&mobs[vehicle], w).is_none_or(|r| r.id != mobs[owner].core.id)
-            {
-                break;
-            }
-            owner = vehicle;
-        }
-    }
+    let owner = navigation_owner(mobs, key, w);
+    let species = mobs
+        .row(key)
+        .map(|r| r.mob.species())
+        .expect("tick key is present");
     // The fast path has no live mob list, so resumed Creaking cramming would drop every pinned peer.
-    if mobs[index].species() != Species::Creaking
+    if species != Species::Creaking
         && !mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)
     {
-        if owner == index {
-            return step(&mut mobs[index], w, level, events);
+        if owner == key {
+            let t = mobs.row_mut(key).expect("tick key is present");
+            return step(t.mob, t.base, t.synced, w, level, events);
         }
-        let [rider, vehicle] = mobs.get_disjoint_mut([index, owner]).unwrap();
-        return step(NavigationLoan::new(rider, vehicle).rider, w, level, events);
+        let (rider, vehicle) = mobs
+            .pair_mut(key, owner)
+            .expect("rider and vehicle are distinct and present");
+        let passenger = w.rides.vehicle(vehicle.base.id.get()).is_some();
+        let loan = NavigationLoan::new(
+            rider.mob,
+            vehicle.mob,
+            vehicle.base,
+            vehicle.synced.read(),
+            passenger,
+        );
+        return step(loan.rider, rider.base, rider.synced, w, level, events);
     }
-    if owner == index {
-        return mobs
-            .with_one_and_rest(index, |mob, before, after| {
-                let live = LiveOthers {
-                    before,
-                    between: &[],
-                    after,
-                    vehicle: None,
-                };
+    mobs.with_rest(
+        key,
+        (owner != key).then_some(owner),
+        |rider, vehicle, live| {
+            let Some(vehicle) = vehicle else {
                 let mut scoped = w.clone();
-                scoped.live_mobs = Some(&live);
-                step(mob, &scoped, level, events)
-            })
-            .expect("tick index is present");
-    }
-    mobs.with_two_and_rest(index, owner, |rider, vehicle, before, between, after| {
-        let loan = NavigationLoan::new(rider, vehicle);
-        let live = LiveOthers {
-            before,
-            between,
-            after,
-            vehicle: Some(&*loan.vehicle),
-        };
-        let mut scoped = w.clone();
-        scoped.live_mobs = Some(&live);
-        step(loan.rider, &scoped, level, events)
-    })
-    .expect("rider and vehicle are distinct and present")
+                scoped.live_mobs = Some(live);
+                return step(
+                    &mut *rider.mob,
+                    &mut *rider.base,
+                    &mut *rider.synced,
+                    &scoped,
+                    level,
+                    events,
+                );
+            };
+            let passenger = w.rides.vehicle(vehicle.base.id.get()).is_some();
+            let loan = NavigationLoan::new(
+                &mut *rider.mob,
+                &mut *vehicle.mob,
+                &*vehicle.base,
+                vehicle.synced.read(),
+                passenger,
+            );
+            let live = LiveWithVehicle {
+                rest: live,
+                vehicle: MobRead {
+                    mob: &*loan.vehicle,
+                    base: &*vehicle.base,
+                    synced: vehicle.synced.read(),
+                },
+            };
+            let mut scoped = w.clone();
+            scoped.live_mobs = Some(&live);
+            step(
+                loan.rider,
+                &mut *rider.base,
+                &mut *rider.synced,
+                &scoped,
+                level,
+                events,
+            )
+        },
+    )
+    .expect("rider and vehicle are present")
 }
 /// `Mob.requiresCustomPersistence`: a passenger never despawns.
-pub fn keeps_alive(m: &Mob) -> bool {
-    m.extra.mount.is_some()
+pub fn keeps_alive(id: u32, rides: &dyn MobRides) -> bool {
+    rides.vehicle(id).is_some()
+}
+/// [`keeps_alive`] by store key where the riding graph answers keys, by wire id otherwise.
+pub fn keeps_alive_key(
+    instance: LevelInstance,
+    key: EntityKey,
+    wire_id: u32,
+    rides: &dyn MobRides,
+) -> bool {
+    if rides.uses_key_lookup() {
+        rides.vehicle_of_key(instance, key).is_some()
+    } else {
+        rides.vehicle(wire_id).is_some()
+    }
 }
 
 /// `IsChickenJockey`, `SkeletonTrap` and `SkeletonTrapTime`.
@@ -927,6 +1090,109 @@ pub fn read_nbt(m: &mut Mob, tag: &Tag) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::{EmptyRides, MobTurn, WireRides};
+    use crate::store::base::BaseFlags;
+
+    struct Rows(Vec<(Mob, EntityBase, MobSyncedWork)>);
+
+    struct Others<'a>(Vec<MobRead<'a>>);
+
+    impl LiveMobs for Others<'_> {
+        fn find(&self, id: u32) -> Option<MobRead<'_>> {
+            self.0.iter().copied().find(|r| r.base.id.get() == id)
+        }
+
+        fn for_each(&self, visitor: &mut dyn FnMut(MobRead<'_>)) {
+            self.0.iter().for_each(|&r| visitor(r));
+        }
+    }
+
+    impl MobRows for Rows {
+        fn key_of(&self, id: u32) -> Option<EntityKey> {
+            let slot = self.0.iter().position(|(_, base, _)| base.id.get() == id)?;
+            Some(EntityKey::from_parts(slot as u32, 0))
+        }
+
+        fn row(&self, key: EntityKey) -> Option<MobRead<'_>> {
+            self.0
+                .get(key.slot() as usize)
+                .map(|(mob, base, synced)| MobRead {
+                    mob,
+                    base,
+                    synced: synced.read(),
+                })
+        }
+
+        fn row_mut(&mut self, key: EntityKey) -> Option<MobTurn<'_>> {
+            self.0
+                .get_mut(key.slot() as usize)
+                .map(|(mob, base, synced)| MobTurn { mob, base, synced })
+        }
+
+        fn pair_mut(&mut self, a: EntityKey, b: EntityKey) -> Option<(MobTurn<'_>, MobTurn<'_>)> {
+            let [x, y] = self
+                .0
+                .get_disjoint_mut([a.slot() as usize, b.slot() as usize])
+                .ok()?;
+            Some((
+                MobTurn {
+                    mob: &mut x.0,
+                    base: &mut x.1,
+                    synced: &mut x.2,
+                },
+                MobTurn {
+                    mob: &mut y.0,
+                    base: &mut y.1,
+                    synced: &mut y.2,
+                },
+            ))
+        }
+
+        fn for_each(&self, visitor: &mut dyn FnMut(MobRead<'_>)) {
+            self.0.iter().for_each(|(mob, base, synced)| {
+                visitor(MobRead {
+                    mob,
+                    base,
+                    synced: synced.read(),
+                })
+            });
+        }
+
+        fn with_rest<R>(
+            &mut self,
+            a: EntityKey,
+            b: Option<EntityKey>,
+            f: impl FnOnce(&mut MobTurn<'_>, Option<&mut MobTurn<'_>>, &dyn LiveMobs) -> R,
+        ) -> Option<R> {
+            let (mut first, mut second, mut rest) = (None, None, Vec::new());
+            for (slot, (mob, base, synced)) in self.0.iter_mut().enumerate() {
+                if slot == a.slot() as usize {
+                    first = Some(MobTurn { mob, base, synced });
+                } else if b.is_some_and(|b| slot == b.slot() as usize) {
+                    second = Some(MobTurn { mob, base, synced });
+                } else {
+                    rest.push(MobRead {
+                        mob: &*mob,
+                        base: &*base,
+                        synced: synced.read(),
+                    });
+                }
+            }
+            let mut first = first?;
+            if b.is_some() && second.is_none() {
+                return None;
+            }
+            Some(f(&mut first, second.as_mut(), &Others(rest)))
+        }
+    }
+
+    fn base_of(m: &Mob, id: u32, at: Vec3) -> EntityBase {
+        crate::mobs::living::test_base(m, id, at)
+    }
+
+    fn attachment(v: &Mob) -> [f64; 3] {
+        passenger_attachment(v, &base_of(v, 1, Vec3::ZERO))
+    }
 
     #[test]
     #[ignore = "daily"]
@@ -972,9 +1238,11 @@ mod tests {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.species = Species::Zombie;
         kind.id = "minecraft:zombie".into();
-        let mut rider = Mob::new(72, Arc::new(kind), Vec3::new(2.0, 80.0, 0.5), 0.0);
-        rider.extra.mount = Some(71);
-        rider.ground.on_ground = true;
+        let mut rider = Mob::new(Arc::new(kind), 0.0);
+        let mut rider_base = base_of(&rider, 72, Vec3::new(2.0, 80.0, 0.5));
+        let rider_synced = MobSyncedWork::for_mob(&rider, None);
+        let rides = WireRides(vec![(72, 71)]);
+        rider_base.flags.insert(BaseFlags::ON_GROUND);
         rider.ai.nav.speed_modifier = 3.75;
         rider.ai.nav.target_pos = Some([1, 2, 3]);
         rider.ai.goals.clear();
@@ -985,11 +1253,21 @@ mod tests {
             .ai
             .goals
             .add(0, UnwindGoal(calls.clone(), payload.clone()));
-        let seen = [rider.seen(None, &crate::items::Items::empty())];
-        let mut vehicle = Mob::new(71, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
-        vehicle.extra.rider = Some(72);
+        let seen = [rider.seen(
+            &rider_base,
+            rider_synced.read(),
+            &rides,
+            None,
+            &crate::items::Items::empty(),
+        )];
+        let mut vehicle = Mob::new(crate::mobs::sensor_scan_tests::kind(), 0.0);
+        let vehicle_base = base_of(&vehicle, 71, Vec3::ZERO);
+        let vehicle_synced = MobSyncedWork::for_mob(&vehicle, None);
         vehicle.ai.nav.speed_modifier = 9.25;
-        let mut mobs: JoinList<_> = [rider, vehicle].into_iter().collect();
+        let mut mobs = Rows(vec![
+            (rider, rider_base, rider_synced),
+            (vehicle, vehicle_base, vehicle_synced),
+        ]);
         let root = std::env::var_os("SUNRISE_TEST_RESOURCES").expect("prepared resources required");
         assert!(crate::mobs::world::with_resource_test_world(
             std::path::Path::new(&root),
@@ -998,10 +1276,20 @@ mod tests {
             true,
             |_, _| {},
             |w, _| {
-                assert!(mob_controlled(&mobs[1], w));
+                let w = &MobWorld {
+                    rides: &rides,
+                    ..w.clone()
+                };
+                assert!(mob_controlled(71, mobs.0[1].2.read(), w));
                 let mut health = crate::health::TestLevel::new(0);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    tick(&mut mobs, 0, w, &mut health.level(), &mut Vec::new());
+                    tick(
+                        &mut mobs,
+                        EntityKey::from_parts(0, 0),
+                        w,
+                        &mut health.level(),
+                        &mut Vec::new(),
+                    );
                 }));
                 assert_eq!(
                     calls.load(Ordering::SeqCst),
@@ -1011,17 +1299,17 @@ mod tests {
                 let caught = result.unwrap_err().downcast::<Arc<i32>>().unwrap();
                 assert!(Arc::ptr_eq(&caught, &payload));
                 assert_eq!(
-                    mobs[1].ai.nav.speed_modifier, 1.25,
+                    mobs.0[1].0.ai.nav.speed_modifier, 1.25,
                     "vehicle navigation progress not returned"
                 );
-                assert_eq!(mobs[1].ai.nav.target_pos, Some([7, 8, 9]));
+                assert_eq!(mobs.0[1].0.ai.nav.target_pos, Some([7, 8, 9]));
                 assert_eq!(
-                    mobs[0].ai.nav.speed_modifier, 3.75,
+                    mobs.0[0].0.ai.nav.speed_modifier, 3.75,
                     "private rider navigation not returned"
                 );
-                assert_eq!(mobs[0].ai.nav.target_pos, Some([1, 2, 3]));
-                assert!(mobs[0].ai.nav.stuck, "private navigation progress lost");
-                assert!(mobs[0].ai.navigation_redirect.is_none());
+                assert_eq!(mobs.0[0].0.ai.nav.target_pos, Some([1, 2, 3]));
+                assert!(mobs.0[0].0.ai.nav.stuck, "private navigation progress lost");
+                assert!(mobs.0[0].0.ai.navigation_redirect.is_none());
                 eprintln!("RIDER_SITE_RESTORED");
             }
         ));
@@ -1031,16 +1319,25 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn retained_controller_disables_goals_without_becoming_a_target() {
-        let mut vehicle = of(71, Species::Spider);
-        let mut rider = of(72, Species::Skeleton);
-        rider.extra.mount = Some(vehicle.core.id);
-        vehicle.extra.rider = Some(rider.core.id);
+        let mut vehicle = of(Species::Spider);
+        let vehicle_base = base_of(&vehicle, 71, Vec3::ZERO);
+        let mut vehicle_synced = MobSyncedWork::for_mob(&vehicle, None);
+        let mut rider = of(Species::Skeleton);
+        let rider_base = base_of(&rider, 72, Vec3::ZERO);
+        let rider_synced = MobSyncedWork::for_mob(&rider, None);
+        let rides = WireRides(vec![(rider_base.id.get(), vehicle_base.id.get())]);
         let custom = std::sync::Arc::make_mut(&mut rider.kind);
         custom.id = "test:custom_rider".into();
         // Its place in the one-type registry the tags below bind, as a content type's is set
         // at load; in the resource world's registry that slot is a type outside the tag.
         custom.flags.entity_tag_slot = Some(0);
-        let retained = [rider.seen(None, &crate::items::Items::empty())];
+        let retained = [rider.seen(
+            &rider_base,
+            rider_synced.read(),
+            &rides,
+            None,
+            &crate::items::Items::empty(),
+        )];
         let root = std::env::var_os("SUNRISE_TEST_RESOURCES").expect("prepared resources required");
         assert!(crate::mobs::world::with_resource_test_world(
             std::path::Path::new(&root),
@@ -1053,16 +1350,17 @@ mod tests {
                     side: crate::motion::dry_side(),
                     variant_tables: None,
                     passenger_objects: &retained,
+                    rides: &rides,
                     ..w.clone()
                 };
-                drive(&mut vehicle, &w);
+                drive(&mut vehicle, &vehicle_base, vehicle_synced.read(), &w);
                 assert_eq!(vehicle.ai.goals.disabled & CONTROLLED, CONTROLLED);
-                assert!(w.seen(rider.core.id).is_none());
+                assert!(w.seen(rider_base.id.get()).is_none());
                 assert!(
-                    w.target_info(super::super::Who::Mob(rider.core.id))
+                    w.target_info(super::super::Who::Mob(rider_base.id.get()))
                         .is_none()
                 );
-                assert_eq!(w.others_near(vehicle.bounds()).count(), 0);
+                assert_eq!(w.others_near(vehicle.bounds(&vehicle_base)).count(), 0);
 
                 let mut items = crate::items::Items::empty();
                 items.set_entity_type_tags(crate::items::EntityTypeTags::from_ordered(
@@ -1075,6 +1373,8 @@ mod tests {
                 ));
                 drive(
                     &mut vehicle,
+                    &vehicle_base,
+                    vehicle_synced.read(),
                     &MobWorld {
                         items: Some(&items),
                         ..w.clone()
@@ -1082,12 +1382,18 @@ mod tests {
                 );
                 assert_eq!(vehicle.ai.goals.disabled & CONTROLLED, 0);
 
-                vehicle.extra.rider = None;
-                drive(&mut vehicle, &w);
+                drive(
+                    &mut vehicle,
+                    &vehicle_base,
+                    vehicle_synced.read(),
+                    &MobWorld {
+                        rides: &EmptyRides,
+                        ..w.clone()
+                    },
+                );
                 assert_eq!(vehicle.ai.goals.disabled & CONTROLLED, 0);
-                vehicle.extra.rider = Some(rider.core.id);
-                vehicle.no_ai = true;
-                drive(&mut vehicle, &w);
+                vehicle_synced.set_no_ai(true);
+                drive(&mut vehicle, &vehicle_base, vehicle_synced.read(), &w);
                 assert_eq!(vehicle.ai.goals.disabled & CONTROLLED, 0);
             }
         ));
@@ -1099,8 +1405,15 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_ravagers_goals_follow_the_raiders_tag_of_its_rider() {
-        let mut ravager = of(81, Species::Ravager);
-        let mut riders = [of(82, Species::Pillager), of(83, Species::Zombie)];
+        let mut ravager = of(Species::Ravager);
+        let ravager_base = base_of(&ravager, 81, Vec3::ZERO);
+        let ravager_synced = MobSyncedWork::for_mob(&ravager, None);
+        let mut riders = [of(Species::Pillager), of(Species::Zombie)];
+        let rider_synceds = riders.each_ref().map(|r| MobSyncedWork::for_mob(r, None));
+        let rider_bases = [
+            base_of(&riders[0], 82, Vec3::ZERO),
+            base_of(&riders[1], 83, Vec3::ZERO),
+        ];
         // Each its own type, at its place in the two-type registry the tag tables below bind
         // (the test mobs share one type otherwise).
         for (slot, (rider, id)) in riders
@@ -1108,7 +1421,6 @@ mod tests {
             .zip(["minecraft:pillager", "minecraft:zombie"])
             .enumerate()
         {
-            rider.extra.mount = Some(ravager.core.id);
             let kind = std::sync::Arc::make_mut(&mut rider.kind);
             kind.id = id.into();
             kind.flags.entity_tag_slot = Some(slot);
@@ -1126,9 +1438,19 @@ mod tests {
             ));
             items
         };
-        let retained = riders
+        let aboard = rider_bases
             .each_ref()
-            .map(|r| r.seen(None, &crate::items::Items::empty()));
+            .map(|b| (b.id.get(), ravager_base.id.get()));
+        let all_aboard = WireRides(aboard.to_vec());
+        let retained = [0, 1].map(|i| {
+            riders[i].seen(
+                &rider_bases[i],
+                rider_synceds[i].read(),
+                &all_aboard,
+                None,
+                &crate::items::Items::empty(),
+            )
+        });
         let (pillager, zombie) = (ids[0].as_str(), ids[1].as_str());
         let root = std::env::var_os("SUNRISE_TEST_RESOURCES").expect("prepared resources required");
         assert!(crate::mobs::world::with_resource_test_world(
@@ -1147,15 +1469,16 @@ mod tests {
                 ];
                 for (members, rider, steers) in cases {
                     let items = raiders(members);
+                    let first = WireRides(vec![aboard[rider]]);
                     let w = MobWorld {
                         side: crate::motion::dry_side(),
                         variant_tables: None,
                         passenger_objects: &retained,
                         items: Some(&items),
+                        rides: &first,
                         ..w.clone()
                     };
-                    ravager.extra.rider = Some(riders[rider].core.id);
-                    drive(&mut ravager, &w);
+                    drive(&mut ravager, &ravager_base, ravager_synced.read(), &w);
                     let off = ravager.ai.goals.disabled & CONTROLLED == CONTROLLED;
                     assert_eq!(!off, steers, "{members:?}, rider {}", ids[rider]);
                 }
@@ -1167,15 +1490,23 @@ mod tests {
     fn navigation_loan_restores_both_owners_after_unwind() {
         for unwind in [false, true] {
             let kind = crate::mobs::sensor_scan_tests::kind();
-            let mut rider = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
-            let mut vehicle = Mob::new(2, kind, Vec3::ZERO, 0.0);
+            let mut rider = Mob::new(kind.clone(), 0.0);
+            let mut vehicle = Mob::new(kind, 0.0);
+            let vehicle_base = base_of(&vehicle, 2, Vec3::ZERO);
+            let vehicle_synced = MobSyncedWork::for_mob(&vehicle, None);
             rider.ai.nav.target_pos = Some([1, 2, 3]);
             rider.ai.nav.speed_modifier = 1.25;
             vehicle.ai.nav.target_pos = Some([4, 5, 6]);
             vehicle.ai.nav.speed_modifier = 2.5;
             let payload = std::sync::Arc::new(17);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let loan = NavigationLoan::new(&mut rider, &mut vehicle);
+                let loan = NavigationLoan::new(
+                    &mut rider,
+                    &mut vehicle,
+                    &vehicle_base,
+                    vehicle_synced.read(),
+                    false,
+                );
                 assert_eq!(loan.rider.ai.nav.target_pos, Some([4, 5, 6]));
                 loan.rider.ai.nav.target_pos = Some([7, 8, 9]);
                 loan.rider.ai.nav.speed_modifier = 3.75;
@@ -1233,10 +1564,10 @@ mod tests {
             ]
         );
     }
-    fn of(id: u32, species: Species) -> Mob {
+    fn of(species: Species) -> Mob {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.species = species;
-        Mob::new(id, std::sync::Arc::new(kind), Vec3::ZERO, 0.0)
+        Mob::new(std::sync::Arc::new(kind), 0.0)
     }
     /// 26.3 bytecode (`javap -c`): `AbstractHorse.positionRider` and
     /// `Chicken.positionRider` set every living rider's `yBodyRot` to the
@@ -1244,9 +1575,8 @@ mod tests {
     /// from a `PathfinderMob` they control; no other vehicle or rider does.
     #[test]
     fn only_horses_chickens_and_steering_skeletons_take_the_vehicles_body() {
-        let takes = |vehicle, rider, controlling| {
-            takes_vehicle_body(&of(1, vehicle), &of(2, rider), controlling)
-        };
+        let takes =
+            |vehicle, rider, controlling| takes_vehicle_body(&of(vehicle), &of(rider), controlling);
         for vehicle in [
             Species::Horse,
             Species::SkeletonHorse,
@@ -1272,45 +1602,67 @@ mod tests {
     /// can steer.
     #[test]
     fn a_skeleton_steers_its_spider_only_as_its_first_passenger() {
-        let mut spider = of(1, Species::Spider);
-        let skeleton = of(2, Species::Skeleton);
-        spider.extra.rider = Some(2);
-        assert!(controls_vehicle(&spider, &skeleton, false, false));
-        assert!(!controls_vehicle(&spider, &skeleton, true, false));
-        assert!(!controls_vehicle(&spider, &skeleton, false, true));
-        spider.extra.rider = Some(3);
-        assert!(!controls_vehicle(&spider, &skeleton, false, false));
-        spider.extra.rider = Some(2);
-        spider.no_ai = true;
-        assert!(!controls_vehicle(&spider, &skeleton, false, false));
+        let spider = of(Species::Spider);
+        let mut spider_synced = MobSyncedWork::for_mob(&spider, None);
+        let skeleton = of(Species::Skeleton);
+        let skeleton = base_of(&skeleton, 2, Vec3::ZERO);
+        let steers = |synced: &MobSyncedWork, aboard, non_controlling, first| {
+            controls_vehicle(synced.read(), &skeleton, aboard, non_controlling, first)
+        };
+        assert!(steers(&spider_synced, false, false, Some(2)));
+        assert!(!steers(&spider_synced, true, false, Some(2)));
+        assert!(!steers(&spider_synced, false, true, Some(2)));
+        assert!(!steers(&spider_synced, false, false, Some(3)));
+        assert!(!steers(&spider_synced, false, false, None));
+        spider_synced.set_no_ai(true);
+        assert!(!steers(&spider_synced, false, false, Some(2)));
     }
     /// `LivingEntityRenderer.extractRenderState` draws a rider of a living
     /// vehicle from `solveBodyRot` (the vehicle's body, interpolated with
     /// `rotLerp`), and anything else from its own body.
     #[test]
     fn a_rider_of_a_living_vehicle_is_drawn_from_the_vehicles_body() {
-        let mut m = of(2, Species::Pillager);
+        let mut m = of(Species::Pillager);
         m.body_yaw = 0.0;
         m.previous_body_yaw = 0.0;
         m.head_yaw = 100.0;
         m.previous_head_yaw = 100.0;
-        m.extra.mount = Some(7);
         m.extra.vehicle_body = Some((7, 30.0, 50.0));
         let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
         // Halfway, the vehicle's body is at 40: the head is 60 off, so the
         // body is 85-clamped to 40 and turned a fifth of 60 toward the head.
-        assert!(close(super::super::anim::body_rot(&m, 0.5), 52.0));
-        assert!(close(super::super::anim::state(&m, 0.5).y_rot, 48.0));
+        assert!(close(
+            super::super::anim::body_rot(&m, Some(7), 0.5, m.server_old()),
+            52.0
+        ));
+        let base = base_of(&m, 1, Vec3::ZERO);
+        assert!(close(
+            super::super::anim::state(
+                &m,
+                &base,
+                MobSyncedWork::for_mob(&m, None).read(),
+                Some(7),
+                false,
+                0.5,
+                m.server_old()
+            )
+            .y_rot,
+            48.0
+        ));
         // Off that vehicle (or onto a boat), its own body again.
-        m.extra.mount = Some(8);
-        assert!(close(super::super::anim::body_rot(&m, 0.5), 0.0));
-        m.extra.mount = None;
-        assert!(close(super::super::anim::body_rot(&m, 0.5), 0.0));
+        assert!(close(
+            super::super::anim::body_rot(&m, Some(8), 0.5, m.server_old()),
+            0.0
+        ));
+        assert!(close(
+            super::super::anim::body_rot(&m, None, 0.5, m.server_old()),
+            0.0
+        ));
     }
     fn npc(scale: f32) -> Mob {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:player".into();
-        let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+        let mut m = Mob::new(std::sync::Arc::new(kind), 0.0);
         m.extra.model_scale = scale;
         m
     }
@@ -1319,8 +1671,8 @@ mod tests {
     #[test]
     fn a_scaled_player_carries_and_sits_in_its_scale() {
         let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
-        assert!(close(passenger_attachment(&npc(0.0))[1], 1.8));
-        assert!(close(passenger_attachment(&npc(1.5))[1], 2.7));
+        assert!(close(attachment(&npc(0.0))[1], 1.8));
+        assert!(close(attachment(&npc(1.5))[1], 2.7));
         assert!(close(vehicle_attachment(&npc(0.0), 1.375), 0.6));
         assert!(close(vehicle_attachment(&npc(1.5), 1.375), 0.9));
         // On a seat at y 55 (a text display, whose attachment is its feet):
@@ -1339,11 +1691,11 @@ mod tests {
     #[test]
     fn a_scaled_vehicle_seat_stays_scaled() {
         let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
-        let mut cow = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+        let mut cow = Mob::new(crate::mobs::sensor_scan_tests::kind(), 0.0);
         // `EntityTypes.COW`: passengerAttachments(1.36875F).
-        assert!(close(passenger_attachment(&cow)[1], 1.36875));
+        assert!(close(attachment(&cow)[1], 1.36875));
         cow.extra.model_scale = 2.0;
-        assert!(close(passenger_attachment(&cow)[1], 2.7375));
+        assert!(close(attachment(&cow)[1], 2.7375));
     }
     /// The attachments are `EntityTypes` floats widened to double, and a
     /// zombie's seat (2.0125) is above its box (1.95).
@@ -1364,8 +1716,9 @@ mod tests {
         kind.id = "minecraft:pig".into();
         kind.species = Species::Pig;
         let kind = std::sync::Arc::new(kind);
-        let mut vehicle = Mob::new(1, kind.clone(), Vec3::new(4.5, 200.0, 4.5), 0.0);
-        let rider = Mob::new(2, kind, Vec3::ZERO, 0.0);
+        let mut vehicle = Mob::new(kind.clone(), 0.0);
+        let vehicle_base = base_of(&vehicle, 1, Vec3::new(4.5, 200.0, 4.5));
+        let rider = Mob::new(kind, 0.0);
         for (scale, baby_y, adult_y) in [
             (0.0, 0.5, 0.868_749_976_158_142_1),
             (1.0, 0.5, 0.868_749_976_158_142_1),
@@ -1374,16 +1727,33 @@ mod tests {
             vehicle.extra.model_scale = scale;
             for (age, expected) in [(-24000, baby_y), (-1, baby_y), (0, adult_y), (42, adult_y)] {
                 vehicle.extra.age = age;
-                let attachment = passenger_attachment(&vehicle);
+                let attachment = passenger_attachment(&vehicle, &vehicle_base);
                 assert_eq!(attachment, [0.0, expected, 0.0], "age={age}, scale={scale}");
                 let offset = vehicle_attachment(&rider, vehicle.width());
                 assert_eq!(offset, 0.0);
                 assert_eq!(
-                    seat(attachment, offset, vehicle.core.position, vehicle.yaw),
+                    seat(
+                        attachment,
+                        offset,
+                        vehicle_base.position(),
+                        vehicle_base.yaw
+                    ),
                     Vec3::new(4.5, 200.0 + expected, 4.5)
                 );
             }
         }
+    }
+
+    /// `Camel.canAddPassenger` takes a third rider, `HappyGhast` a fourth, any other mob one.
+    #[test]
+    fn a_camel_carries_three_and_other_mobs_one() {
+        let camel = of(Species::CamelHusk);
+        assert!((0..=2).all(|aboard| can_add_passenger(&camel, aboard)));
+        assert!(!can_add_passenger(&camel, 3));
+        let ghast = of(Species::HappyGhast);
+        assert!(can_add_passenger(&ghast, 3) && !can_add_passenger(&ghast, 4));
+        let chicken = of(Species::Chicken);
+        assert!(can_add_passenger(&chicken, 0) && !can_add_passenger(&chicken, 1));
     }
 
     #[test]
@@ -1400,14 +1770,7 @@ mod tests {
     fn a_spider_sits_by_its_own_rule_on_a_narrow_vehicle() {
         // World-gated: without the extracted data the body never runs.
         let _ = crate::mobs::world::with_test_world(&[], |_, types| {
-            let new = |kind: &str| {
-                Mob::new(
-                    1,
-                    std::sync::Arc::new(types.types[kind].clone()),
-                    Vec3::ZERO,
-                    0.0,
-                )
-            };
+            let new = |kind: &str| Mob::new(std::sync::Arc::new(types.types[kind].clone()), 0.0);
             let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
             let chicken = 0.4_f32;
             // Wider than either spider (the boat's 1.375 is not).
@@ -1425,92 +1788,59 @@ mod tests {
             assert!(close(vehicle_attachment(&big, chicken), 0.4375));
         });
     }
+}
 
-    /// `Shulker.startRiding`: `setAttachFace(Direction.DOWN)` runs before
-    /// `Entity.startRiding` decides, so a shulker that boards a vehicle sits
-    /// lid up whatever face it was stuck to - and one whose board is refused
-    /// still ends up lid up. No other rider's face data moves.
+#[cfg(test)]
+mod keeps_alive_key_tests {
+    use super::{EntityKey, LevelInstance, MobRides, keeps_alive_key};
+    use crate::mobs::WireRides;
+
+    struct KeyRides {
+        instance: LevelInstance,
+        rider: EntityKey,
+    }
+
+    impl MobRides for KeyRides {
+        fn vehicle(&self, _id: u32) -> Option<u32> {
+            panic!("a key-answering graph is never asked by wire id")
+        }
+        fn first_passenger(&self, _id: u32) -> Option<u32> {
+            panic!("a key-answering graph is never asked by wire id")
+        }
+        fn passenger_count(&self, _id: u32) -> usize {
+            panic!("a key-answering graph is never asked by wire id")
+        }
+        fn uses_key_lookup(&self) -> bool {
+            true
+        }
+        fn vehicle_of_key(&self, instance: LevelInstance, key: EntityKey) -> Option<u32> {
+            (instance == self.instance && key == self.rider).then_some(7)
+        }
+    }
+
     #[test]
-    fn a_shulker_that_boards_sits_lid_up() {
-        let mob = |id: u32, name: &str, species: Species, face: u8| {
-            let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
-            kind.id = name.into();
-            kind.species = species;
-            let mut m = Mob::new(id, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
-            m.extra.variant3 = face;
-            m
+    fn only_a_mob_riding_something_is_kept_alive_by_key_or_wire_id() {
+        let level_a = LevelInstance::new(1).unwrap();
+        let level_b = LevelInstance::new(2).unwrap();
+        let rider = EntityKey::from_parts(0, 1);
+        let vehicle = EntityKey::from_parts(1, 1);
+        let keyed = KeyRides {
+            instance: level_a,
+            rider,
         };
-        // Attached to the block to its east (face 5) and saddled by nobody.
-        let mut mobs: JoinList<_> = [
-            mob(1, "minecraft:shulker", Species::Shulker, 5),
-            mob(2, "minecraft:pig", Species::Pig, 0),
-        ]
-        .into_iter()
-        .collect();
-        assert!(start_riding(&mut mobs, 1, 2), "the shulker boards");
-        assert_eq!(mobs[0].extra.variant3, 0, "riding lid up");
-        assert_eq!(mobs[1].extra.rider, Some(1));
-
-        // A vehicle that already carries someone refuses the board, but the
-        // face has already gone back to `DOWN`.
-        let mut refused: JoinList<_> = [
-            mob(1, "minecraft:shulker", Species::Shulker, 3),
-            mob(2, "minecraft:pig", Species::Pig, 0),
-            mob(9, "minecraft:zombie", Species::Zombie, 0),
-        ]
-        .into_iter()
-        .collect();
-        refused[1].extra.rider = Some(9);
-        assert!(!start_riding(&mut refused, 1, 2));
-        assert_eq!(refused[0].extra.variant3, 0);
-        assert_eq!(refused[0].extra.mount, None);
-
-        // `Entity.startRiding` for anything else leaves the data alone.
-        let mut others: JoinList<_> = [
-            mob(1, "minecraft:cow", Species::Cow, 4),
-            mob(2, "minecraft:pig", Species::Pig, 0),
-        ]
-        .into_iter()
-        .collect();
-        assert!(start_riding(&mut others, 1, 2));
-        assert_eq!(others[0].extra.variant3, 4);
-
-        // A camel takes riders while it carries at most two: the first stays
-        // extra.rider, and a fourth is refused.
-        let mut camel_ride: JoinList<_> = [
-            mob(1, "minecraft:husk", Species::Husk, 0),
-            mob(2, "minecraft:parched", Species::Parched, 0),
-            mob(3, "minecraft:zombie", Species::Zombie, 0),
-            mob(4, "minecraft:husk", Species::Husk, 0),
-            mob(10, "minecraft:camel_husk", Species::CamelHusk, 0),
-        ]
-        .into_iter()
-        .collect();
-        assert!(start_riding(&mut camel_ride, 1, 10), "first rider boards");
-        assert_eq!(camel_ride[4].extra.rider, Some(1), "first rider is driver");
-        assert!(start_riding(&mut camel_ride, 2, 10), "second rider boards");
-        assert_eq!(camel_ride[1].extra.mount, Some(10));
-        assert_eq!(camel_ride[4].extra.rider, Some(1), "driver stays");
-        assert!(start_riding(&mut camel_ride, 3, 10), "a third still fits");
-        assert!(!start_riding(&mut camel_ride, 4, 10), "a fourth is refused");
-        assert_eq!(camel_ride[3].extra.mount, None);
-
-        // Any other mob carries one.
-        let mut single: JoinList<_> = [
-            mob(1, "minecraft:zombie", Species::Zombie, 0),
-            mob(2, "minecraft:husk", Species::Husk, 0),
-            mob(10, "minecraft:chicken", Species::Chicken, 0),
-        ]
-        .into_iter()
-        .collect();
-        assert!(start_riding(&mut single, 1, 10));
-        assert!(!start_riding(&mut single, 2, 10));
+        assert!(keeps_alive_key(level_a, rider, 3, &keyed));
+        assert!(!keeps_alive_key(level_b, rider, 3, &keyed));
+        assert!(!keeps_alive_key(level_a, vehicle, 7, &keyed));
+        let wired = WireRides(vec![(3, 7)]);
+        assert!(keeps_alive_key(level_a, vehicle, 3, &wired));
+        assert!(!keeps_alive_key(level_a, rider, 7, &wired));
     }
 }
 
 #[cfg(test)]
 mod happy_ghast_seat_tests {
     use super::happy_ghast_attachment;
+    use sunrise_core::geometry::Vec3;
 
     #[test]
     fn passengers_take_separate_seats() {
@@ -1531,26 +1861,80 @@ mod happy_ghast_seat_tests {
         kind.passenger_attachments = vec![[0.0, 0.7, -0.1], [0.0, 0.9, 0.2]];
         let kind = std::sync::Arc::new(kind);
 
-        let vehicle = super::Mob::new(1, kind.clone(), sunrise_core::geometry::Vec3::ZERO, 0.0);
-        let first = super::passenger_attachment(&vehicle);
+        let vehicle = super::Mob::new(kind.clone(), 0.0);
+        let vehicle_base = crate::mobs::living::test_base(&vehicle, 1, Vec3::ZERO);
+        let first = super::passenger_attachment(&vehicle, &vehicle_base);
         assert!(close(first[0], 0.0));
         assert!(close(first[1], 0.7));
         assert!(close(first[2], -0.1));
 
-        let second = super::passenger_attachment_at(&vehicle, 1);
+        let second = super::passenger_attachment_at(&vehicle, &vehicle_base, 1);
         assert!(close(second[0], 0.0));
         assert!(close(second[1], 0.9));
         assert!(close(second[2], 0.2));
 
         // Clamps to last seat
-        let clamped = super::passenger_attachment_at(&vehicle, 5);
+        let clamped = super::passenger_attachment_at(&vehicle, &vehicle_base, 5);
         assert_eq!(clamped, second);
 
         // Scale scales the attachments
-        let mut scaled = super::Mob::new(2, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
+        let mut scaled = super::Mob::new(kind, 0.0);
         scaled.extra.model_scale = 2.0;
-        let scaled_first = super::passenger_attachment(&scaled);
+        let scaled_base = crate::mobs::living::test_base(&scaled, 1, Vec3::ZERO);
+        let scaled_first = super::passenger_attachment(&scaled, &scaled_base);
         assert!(close(scaled_first[1], 1.4));
         assert!(close(scaled_first[2], -0.2));
+    }
+}
+
+#[cfg(test)]
+mod vehicle_attachment_tests {
+    use super::{Mob, Species, passenger_attachment, vehicle_attachment};
+    use sunrise_core::geometry::Vec3;
+
+    fn attachment(v: &Mob) -> [f64; 3] {
+        passenger_attachment(v, &crate::mobs::living::test_base(v, 1, Vec3::ZERO))
+    }
+
+    fn vehicle(id: &str, species: Species) -> Mob {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.id = id.into();
+        kind.species = species;
+        Mob::new(std::sync::Arc::new(kind), 0.0)
+    }
+
+    #[test]
+    fn a_cube_mob_seats_its_rider_below_the_box_top() {
+        let mut slime = vehicle("minecraft:slime", Species::Slime);
+        slime.extra.size = 4;
+        let top = f64::from(slime.height());
+        assert!((attachment(&slime)[1] - (top - 0.0625)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_baby_declares_its_own_seat_and_a_scaled_camel_is_scaled_once() {
+        let mut calf = vehicle("minecraft:cow", Species::Cow);
+        calf.extra.age = -1;
+        assert!((attachment(&calf)[1] - 0.75).abs() < 1e-9);
+        let mut camel = vehicle("minecraft:camel", Species::Camel);
+        camel.extra.model_scale = 2.0;
+        assert_eq!(
+            attachment(&camel),
+            super::super::camel::passenger_attachment(
+                &camel,
+                &crate::mobs::living::test_base(&camel, 1, Vec3::ZERO)
+            )
+        );
+    }
+
+    #[test]
+    fn a_size_scaled_phantom_and_a_baby_piglin_rider_follow_their_dimensions() {
+        let mut phantom = vehicle("minecraft:phantom", Species::Phantom);
+        phantom.extra.size = 10;
+        assert!((attachment(&phantom)[1] - 0.3375 * 2.5).abs() < 1e-6);
+        assert!((vehicle_attachment(&phantom, 1.0) - 0.125 * 2.5).abs() < 1e-6);
+        let mut piglin = vehicle("minecraft:zombified_piglin", Species::ZombifiedPiglin);
+        piglin.extra.age = -1;
+        assert_eq!(vehicle_attachment(&piglin, 1.0), 0.1875);
     }
 }

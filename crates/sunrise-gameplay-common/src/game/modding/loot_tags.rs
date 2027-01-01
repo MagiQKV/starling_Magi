@@ -39,11 +39,17 @@ impl Tags for LootTags<'_> {
             Some(self.0.contains("block", tag?, block))
         })
     }
+    fn block_tags(&self, block: BlockKey) -> Option<Vec<Identifier>> {
+        super::native_tags::block_tags(self.0, block)
+    }
     fn fluid_in_tag(&self, fluid: FluidKey, tag: TagKey<FluidKey>) -> Option<bool> {
         let fluid = mod_api::__private::fluid_id(fluid)?;
         mod_api::__private::with_tag_name(tag.untyped(), |tag| {
             Some(self.0.contains("fluid", tag?, fluid))
         })
+    }
+    fn fluid_tags(&self, fluid: FluidKey) -> Option<Vec<Identifier>> {
+        super::native_tags::fluid_tags(self.0, fluid)
     }
     fn items(&self, tag: TagKey<ItemKey>) -> TagMembers<ItemKey> {
         super::native_tags::members(

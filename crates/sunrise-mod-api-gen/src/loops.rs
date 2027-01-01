@@ -105,9 +105,30 @@ fn published(
         [syn::Stmt::Expr(syn::Expr::MethodCall(call), None)] => call,
         _ => return Err("its body must be one call, `self.<loop>(&mut ())`".into()),
     };
-    let empty_slot = matches!(call.args.iter().collect::<Vec<_>>().as_slice(),
-        [syn::Expr::Reference(r)] if r.mutability.is_some()
-            && matches!(&*r.expr, syn::Expr::Tuple(t) if t.elems.is_empty()));
+    let args: Vec<_> = call.args.iter().collect();
+    let expected_forwarded: Vec<_> = entry
+        .sig
+        .inputs
+        .iter()
+        .filter_map(|arg| match arg {
+            syn::FnArg::Typed(pat) => match &*pat.pat {
+                syn::Pat::Ident(ident) => Some(ident.ident.clone()),
+                _ => None,
+            },
+            syn::FnArg::Receiver(_) => None,
+        })
+        .collect();
+    let empty_slot = args.len() == expected_forwarded.len() + 1
+        && args[..expected_forwarded.len()]
+            .iter()
+            .zip(&expected_forwarded)
+            .all(|(arg, ident)| matches!(arg, syn::Expr::Path(p) if p.path.is_ident(ident)))
+        && matches!(
+            args.last(),
+            Some(syn::Expr::Reference(r))
+                if r.mutability.is_some()
+                    && matches!(&*r.expr, syn::Expr::Tuple(t) if t.elems.is_empty())
+        );
     if !matches!(&*call.receiver, syn::Expr::Path(p) if p.path.is_ident("self")) || !empty_slot {
         return Err("its body must be one call, `self.<loop>(&mut ())`".into());
     }

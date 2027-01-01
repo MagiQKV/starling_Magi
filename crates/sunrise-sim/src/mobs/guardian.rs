@@ -3,7 +3,7 @@
 //! attackers while still, flopping on land, the swimming move control, and
 //! the elder's mining fatigue curse every minute.
 use super::{
-    Damage, DamageKind, Mob, MobEvent, MobWorld, Species, Who,
+    Damage, DamageKind, Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld, Species, Who,
     anim::{Poses, State},
     control::{MoveKind, Operation, rotlerp},
     goals::{
@@ -14,9 +14,11 @@ use super::{
     trader::MoveTowardsRestriction,
 };
 use crate::health::DamageLevel;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::f32::consts::PI;
 use std::ops::ControlFlow;
-use sunrise_core::geometry::trig::Mth;
+use sunrise_core::geometry::trig::{self, DEG_TO_RAD, Mth};
+use sunrise_core::jmath;
 use sunrise_core::{
     geometry::{Axis, Vec3},
     random::RandomSource,
@@ -57,9 +59,9 @@ pub fn register(m: &mut Mob) {
     // GuardianAttackSelector: players, squid and axolotls beyond 3 blocks.
     m.ai.targets.add(
         1,
-        NearestTarget::player(true).when(|m, w| {
+        NearestTarget::player(true).when(|_, base, w| {
             w.selected_player()
-                .is_some_and(|p| p.position.distance_squared(m.core.position) > 9.0)
+                .is_some_and(|p| p.position.distance_squared(base.position()) > 9.0)
         }),
     );
     m.ai.targets.add(
@@ -95,7 +97,7 @@ impl Goal for GuardianAttack {
         self.can_use(m, cx)
             && (is_elder(m)
                 || m.target_info(cx.w)
-                    .is_some_and(|t| t.position.distance_squared(m.core.position) > 9.0))
+                    .is_some_and(|t| t.position.distance_squared(cx.base.position()) > 9.0))
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -108,7 +110,7 @@ impl Goal for GuardianAttack {
     #[inline]
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         m.extra.flag = false;
-        m.set_ai_target(cx.w, None);
+        m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
     }
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -117,8 +119,8 @@ impl Goal for GuardianAttack {
         };
         m.ai.nav.stop();
         m.look_at_speed([t.position.x, t.eye_y, t.position.z], 90.0, 90.0);
-        if !m.sees(cx.w, who) {
-            m.set_ai_target(cx.w, None);
+        if !m.sees(cx.base, cx.w, who) {
+            m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
             return;
         }
         self.attack_time += 1;
@@ -126,11 +128,12 @@ impl Goal for GuardianAttack {
             m.extra.flag = true;
             m.extra.counter2 = 0;
             // Entity event 21: the attack sound loop starts on the clients.
-            if !m.silent {
+            if !cx.synced.read().silent() {
+                let p = cx.base.position();
                 cx.events.push(MobEvent::EntityEvent {
-                    mob: m.core.id,
+                    mob: cx.base.id.get(),
                     event: 21,
-                    at: [m.core.position.x, m.core.position.y, m.core.position.z],
+                    at: [p.x, p.y, p.z],
                 });
             }
         } else if self.attack_time >= attack_duration(m) {
@@ -139,7 +142,8 @@ impl Goal for GuardianAttack {
             let magic = 1.0
                 + if cx.w.difficulty.hard { 2.0 } else { 0.0 }
                 + if is_elder(m) { 2.0 } else { 0.0 };
-            let from = [m.core.position.x, m.core.position.y, m.core.position.z];
+            let p = cx.base.position();
+            let from = [p.x, p.y, p.z];
             match who {
                 Who::Player => cx
                     .events
@@ -154,7 +158,7 @@ impl Goal for GuardianAttack {
                     amount: magic,
                     source: Damage {
                         kind: DamageKind::Magic,
-                        attacker: Some(Who::Mob(m.core.id)),
+                        attacker: Some(Who::Mob(cx.base.id.get())),
                         from: Some(from),
                         direct: None,
                         direct_on_fire: false,
@@ -163,13 +167,13 @@ impl Goal for GuardianAttack {
                 }),
             }
             super::ai::do_hurt_target(m, who, cx);
-            m.set_ai_target(cx.w, None);
+            m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
         }
     }
 }
 /// `GuardianMoveControl`: swim straight at the wanted point with a wobble,
 /// looking ahead.
-pub fn move_control(m: &mut Mob) {
+pub fn move_control(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>) {
     let moving = m.ai.mov.operation == Operation::MoveTo && !m.ai.nav.is_done();
     if !moving {
         m.set_speed(0.0);
@@ -177,36 +181,27 @@ pub fn move_control(m: &mut Mob) {
         return;
     }
     let [wx, wy, wz] = m.ai.mov.wanted;
-    let d = Vec3::new(
-        wx - m.core.position.x,
-        wy - m.core.position.y,
-        wz - m.core.position.z,
-    );
+    let p = base.position();
+    let d = Vec3::new(wx - p.x, wy - p.y, wz - p.z);
     let length = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
     let (xd, yd, zd) = (d.x / length, d.y / length, d.z / length);
-    let y_rot = (d.z.atan2(d.x).to_degrees() as f32) - 90.0;
-    m.yaw = rotlerp(m.yaw, y_rot, 90.0);
-    m.body_yaw = m.yaw;
-    let target = (m.ai.mov.speed_modifier * m.movement_speed()) as f32;
+    let y_rot = trig::atan2_degrees(d.z, d.x) - 90.0;
+    base.yaw = rotlerp(base.yaw, y_rot, 90.0);
+    m.body_yaw = base.yaw;
+    let target = (m.ai.mov.speed_modifier * m.movement_speed(synced)) as f32;
     let speed = m.ai.speed + (target - m.ai.speed) * 0.125;
     m.set_speed(speed);
-    let t = f64::from(m.age as i32 + m.core.id as i32);
-    let push = (t * 0.5).sin() * 0.05;
-    let (cos, sin) = (
-        f64::from(m.yaw.to_radians().mcos()),
-        f64::from(m.yaw.to_radians().msin()),
-    );
-    let y_push = (t * 0.75).sin() * 0.05;
-    m.core.velocity = m.core.velocity.add_vector(Vec3::new(
+    let t = f64::from(base.tick_count as i32 + base.id.get() as i32);
+    let push = jmath::sin(t * 0.5) * 0.05;
+    let angle = f64::from(base.yaw * DEG_TO_RAD);
+    let (cos, sin) = (jmath::cos(angle), jmath::sin(angle));
+    let y_push = jmath::sin(t * 0.75) * 0.05;
+    base.velocity = base.velocity.add_vector(Vec3::new(
         push * cos,
         y_push * (sin + cos) * 0.25 + f64::from(speed) * yd * 0.1,
         push * sin,
     ));
-    let new_look = [
-        m.core.position.x + xd * 2.0,
-        m.eye_y() + yd / length,
-        m.core.position.z + zd * 2.0,
-    ];
+    let new_look = [p.x + xd * 2.0, m.eye_y(base) + yd / length, p.z + zd * 2.0];
     let old = if m.ai.look.cooldown > 0 {
         m.ai.look.wanted
     } else {
@@ -227,35 +222,37 @@ pub fn move_control(m: &mut Mob) {
 /// `Guardian.travelInWater`; on land the usual travel.
 pub(super) fn travel(
     m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     input: Vec3,
     events: &mut Vec<MobEvent>,
     pause: bool,
 ) -> ControlFlow<super::living::TravelPause> {
-    m.move_relative(0.1, input);
+    m.move_relative(base, 0.1, input);
     m.travel_move(
+        base,
+        synced,
         w,
         level,
         events,
         pause,
         sunrise_world::travel::TravelMode::Water,
-        |m, _, _, _| {
-            m.set_velocity(m.core.velocity.scale(0.9));
+        |m, base, _, _, _, _| {
+            let slowed = base.velocity.scale(0.9);
+            m.set_velocity(base, slowed);
             if !m.extra.flag2 && m.ai.target.is_none() {
-                m.set_velocity(
-                    m.core
-                        .velocity
-                        .with_component(Axis::Y, m.core.velocity.y - 0.005),
-                );
+                let v = base.velocity;
+                m.set_velocity(base, v.with_component(Axis::Y, v.y - 0.005));
             }
         },
     )
 }
 /// `Guardian.aiStep`'s client-only tail and spikes animation update.
-pub fn tail_and_spikes(m: &mut Mob) {
+pub fn tail_and_spikes(m: &mut Mob, base: &EntityBase) {
     let moving = m.extra.flag2;
-    let in_water = m.fluids.in_water;
+    let in_water = base.flags.contains(BaseFlags::IN_WATER);
     // Tail and spikes (clientSideTailAnimation / clientSideSpikesAnimation).
     let a = &mut m.anim;
     let speed = &mut a.v[TAIL_SPEED];
@@ -281,36 +278,38 @@ pub fn tail_and_spikes(m: &mut Mob) {
 }
 /// `Guardian.aiStep`: air, flopping on land and the beam's clock. The
 /// client alone draws random spike animation; defensive spikes are in [`hurt_server`].
-pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    if !m.alive() {
+pub fn ai_step(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) {
+    if !synced.read().alive() {
         return;
     }
-    let in_water = m.fluids.in_water;
+    let in_water = base.flags.contains(BaseFlags::IN_WATER);
     client_tick(m);
     if in_water {
-        m.air = 300;
-    } else if m.ground.on_ground {
+        synced.set_air(300);
+    } else if base.flags.contains(BaseFlags::ON_GROUND) {
         let r = &mut m.random;
         let (x, z) = (r.next_float(), r.next_float());
-        m.core.velocity = m.core.velocity.add_vector(flop_kick(x, z));
-        m.yaw = m.random.next_float() * 360.0;
-        m.ground.on_ground = false;
-        if !m.silent {
+        base.velocity = base.velocity.add_vector(flop_kick(x, z));
+        base.yaw = m.random.next_float() * 360.0;
+        base.flags.set(BaseFlags::ON_GROUND, false);
+        if !synced.read().silent() {
             let flop = if is_elder(m) {
                 "entity.elder_guardian.flop"
             } else {
                 "entity.guardian.flop"
             };
-            events.push(MobEvent::Sound(
-                flop,
-                [m.core.position.x, m.core.position.y, m.core.position.z],
-                1.0,
-                1.0,
-            ));
+            let p = base.position();
+            events.push(MobEvent::Sound(flop, [p.x, p.y, p.z], 1.0, 1.0));
         }
     }
     if m.extra.flag {
-        m.yaw = m.head_yaw;
+        base.yaw = m.head_yaw;
     }
     // The eye follows the active target, else the player (the camera).
     let look = match m.target_info(w).filter(|_| m.extra.flag) {
@@ -318,7 +317,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         None => w.selected_player().map(|p| p.eye),
     };
     if let Some(look) = look {
-        look_at(m, look);
+        look_at(m, base, look);
     }
 }
 /// `Guardian.hurtServer`: a guardian that is not moving hurts the living thing
@@ -328,7 +327,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 /// living, though its owner is what `Damage::attacker` names. The kinds below
 /// are the ones whose direct entity is the living attacker itself (a player's
 /// blow, a mob's melee, a bee's sting, a warden's boom).
-pub fn hurt_server(m: &mut Mob, d: &Damage) {
+pub fn hurt_server(m: &mut Mob, base: &EntityBase, d: &Damage) {
     if m.extra.flag2
         || !matches!(
             d.kind,
@@ -343,7 +342,8 @@ pub fn hurt_server(m: &mut Mob, d: &Damage) {
     {
         return;
     }
-    let from = [m.core.position.x, m.core.position.y, m.core.position.z];
+    let p = base.position();
+    let from = [p.x, p.y, p.z];
     match d.attacker {
         Some(Who::Player) => m.outbox.push(MobEvent::DamagePlayer {
             amount: 2.0,
@@ -356,7 +356,7 @@ pub fn hurt_server(m: &mut Mob, d: &Damage) {
             amount: 2.0,
             source: Damage {
                 kind: DamageKind::Thorns,
-                attacker: Some(Who::Mob(m.core.id)),
+                attacker: Some(Who::Mob(base.id.get())),
                 from: Some(from),
                 direct: None,
                 direct_on_fire: false,
@@ -368,12 +368,17 @@ pub fn hurt_server(m: &mut Mob, d: &Damage) {
 }
 /// `GuardianModel.setupAnim`'s eye: it follows `look` (the attack target's
 /// eye, else the camera's), from where the guardian faces.
-pub fn look_at(m: &mut Mob, look: [f64; 3]) {
-    m.anim.v[EYE_Y] = if look[1] - m.eye_y() > 0.0 { 0.0 } else { 1.0 };
-    let yaw = m.head_yaw.to_radians();
-    let pitch = m.head_pitch.to_radians();
+pub fn look_at(m: &mut Mob, base: &EntityBase, look: [f64; 3]) {
+    m.anim.v[EYE_Y] = if look[1] - m.eye_y(base) > 0.0 {
+        0.0
+    } else {
+        1.0
+    };
+    let yaw = m.head_yaw * DEG_TO_RAD;
+    let pitch = base.pitch * DEG_TO_RAD;
     let view = [-yaw.msin() * pitch.mcos(), yaw.mcos() * pitch.mcos()];
-    let d = [m.core.position.x - look[0], m.core.position.z - look[2]];
+    let p = base.position();
+    let d = [p.x - look[0], p.z - look[2]];
     let len = (d[0] * d[0] + d[1] * d[1]).sqrt().max(1e-9);
     let (dx, dz) = ((d[0] / len) as f32, (d[1] / len) as f32);
     // Vec3.yRot(pi / 2) of the direction from the target.
@@ -389,19 +394,16 @@ pub fn elder_curse_param(silent: bool) -> f32 {
 /// `ElderGuardian.customServerAiStep`: every minute, mining fatigue III for
 /// players within 50 blocks; a home within 16 blocks.
 pub fn elder_server_ai_step(m: &mut Mob, cx: &mut Cx) {
-    if (m.age as i64 + i64::from(m.core.id)) % 1200 == 0 {
+    let p = cx.base.position();
+    if (i64::from(cx.base.tick_count) + i64::from(cx.base.id.get())) % 1200 == 0 {
         cx.events.push(MobEvent::ElderCurse {
-            at: [m.core.position.x, m.core.position.y, m.core.position.z],
-            silent: m.silent,
+            at: [p.x, p.y, p.z],
+            silent: cx.synced.read().silent(),
         });
     }
     if m.ai.home.is_none() {
         m.ai.home = Some((
-            [
-                m.core.position.x.floor() as i32,
-                m.core.position.y.floor() as i32,
-                m.core.position.z.floor() as i32,
-            ],
+            [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32],
             16,
         ));
     }
@@ -409,6 +411,7 @@ pub fn elder_server_ai_step(m: &mut Mob, cx: &mut Cx) {
 #[cfg(test)]
 mod elder_home_tests {
     use super::*;
+    use crate::mobs::TestMob;
     use crate::mobs::world::with_test_world;
     use std::sync::Arc;
 
@@ -423,24 +426,28 @@ mod elder_home_tests {
                 let mut test_level = crate::health::TestLevel::new(0);
                 let mut level = test_level.level();
                 let mut events = Vec::new();
-                let mut m = Mob::new(1, kind.clone(), Vec3::new(10.7, 64.2, -20.9), 0.0);
+                let mut m = TestMob::new(1, kind.clone(), Vec3::new(10.7, 64.2, -20.9), 0.0);
                 elder_server_ai_step(
-                    &mut m,
+                    &mut m.mob,
                     &mut Cx {
+                        base: &mut m.base,
+                        synced: &mut m.synced,
                         w,
                         level: &mut level,
                         events: &mut events,
                     },
                 );
                 assert_eq!(m.ai.home, Some(([10, 64, -21], 16)));
-                assert!(!m.restricted(0.0, [20, 64, -21]));
-                assert!(m.restricted(0.0, [27, 64, -21]));
+                assert!(!m.restricted(&m.base, 0.0, [20, 64, -21]));
+                assert!(m.restricted(&m.base, 0.0, [27, 64, -21]));
 
-                let mut kept = Mob::new(2, kind, Vec3::new(10.0, 64.0, 20.0), 0.0);
+                let mut kept = TestMob::new(2, kind, Vec3::new(10.0, 64.0, 20.0), 0.0);
                 kept.ai.home = Some(([100, 50, 100], 24));
                 elder_server_ai_step(
-                    &mut kept,
+                    &mut kept.mob,
                     &mut Cx {
+                        base: &mut kept.base,
+                        synced: &mut kept.synced,
                         w,
                         level: &mut level,
                         events: &mut events,
@@ -465,11 +472,13 @@ mod elder_home_tests {
                 let mut level = fixture.level();
                 for silent in [false, true] {
                     let mut events = Vec::new();
-                    let mut m = Mob::new(1200, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                    m.silent = silent;
+                    let mut m = TestMob::new(1200, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                    m.synced.set_silent(silent);
                     elder_server_ai_step(
-                        &mut m,
+                        &mut m.mob,
                         &mut Cx {
+                            base: &mut m.base,
+                            synced: &mut m.synced,
                             w,
                             level: &mut level,
                             events: &mut events,
@@ -511,8 +520,8 @@ pub fn beam(m: &Mob, partial: f32) -> Option<(f32, f32)> {
 /// `GuardianModel.setupAnim`: head, spikes by withdrawal, the eye toward
 /// what it looks at, and the tail.
 pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
-    p.yrot("head", s.y_rot.to_radians());
-    p.xrot("head", s.x_rot.to_radians());
+    p.yrot("head", s.y_rot * DEG_TO_RAD);
+    p.xrot("head", s.x_rot * DEG_TO_RAD);
     let spikes = m.anim.lerp(SPIKES, s.partial);
     let withdrawal = (1.0 - spikes) * 0.55;
     const X: [f32; 12] = [
@@ -558,6 +567,7 @@ fn flop_kick(x: f32, z: f32) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::TestMob;
     use crate::mobs::world::with_test_world;
 
     /// `0.5F * 0.4F` widened is `(double) 0.2F`, not the double 0.2.
@@ -576,7 +586,7 @@ mod tests {
     fn a_seeded_flop_pins_the_motion() {
         assert!(
             with_test_world(&[], |w, types| {
-                let mut mob = Mob::new(
+                let mut mob = TestMob::new(
                     1,
                     Arc::new(types.types["minecraft:guardian"].clone()),
                     Vec3::new(0.5, 64.0, 0.5),
@@ -584,15 +594,21 @@ mod tests {
                 );
                 register(&mut mob);
                 mob.random.set_seed(42);
-                mob.ground.on_ground = true;
-                mob.fluids.in_water = false;
-                mob.silent = true;
-                ai_step(&mut mob, w, &mut Vec::new());
+                mob.base.flags.set(BaseFlags::ON_GROUND, true);
+                mob.base.flags.set(BaseFlags::IN_WATER, false);
+                mob.synced.set_silent(true);
+                ai_step(
+                    &mut mob.mob,
+                    &mut mob.base,
+                    &mut mob.synced,
+                    w,
+                    &mut Vec::new(),
+                );
                 assert_eq!(
                     [
-                        mob.core.velocity.x,
-                        mob.core.velocity.y,
-                        mob.core.velocity.z
+                        mob.base.velocity.x,
+                        mob.base.velocity.y,
+                        mob.base.velocity.z
                     ]
                     .map(f64::to_bits),
                     [
@@ -601,28 +617,28 @@ mod tests {
                         0xbfd6_cd17_a000_0000
                     ]
                 );
-                assert_eq!(mob.yaw.to_bits(), 0x4375_f5df);
+                assert_eq!(mob.base.yaw.to_bits(), 0x4375_f5df);
             }),
             "vanilla data is missing"
         );
     }
     use std::sync::Arc;
 
-    fn flop(kind: &str, silent: bool) -> Option<(Mob, Vec<MobEvent>)> {
+    fn flop(kind: &str, silent: bool) -> Option<(TestMob, Vec<MobEvent>)> {
         let mut result = None;
         let ran = with_test_world(&[], |w, types| {
-            let mut mob = Mob::new(
+            let mut mob = TestMob::new(
                 1,
                 Arc::new(types.types[kind].clone()),
                 Vec3::new(0.5, 64.0, 0.5),
                 0.0,
             );
             register(&mut mob);
-            mob.ground.on_ground = true;
-            mob.fluids.in_water = false;
-            mob.silent = silent;
+            mob.base.flags.set(BaseFlags::ON_GROUND, true);
+            mob.base.flags.set(BaseFlags::IN_WATER, false);
+            mob.synced.set_silent(silent);
             let mut events = Vec::new();
-            ai_step(&mut mob, w, &mut events);
+            ai_step(&mut mob.mob, &mut mob.base, &mut mob.synced, w, &mut events);
             result = Some((mob, events));
         });
         if !ran {
@@ -645,7 +661,7 @@ mod tests {
                     return;
                 };
                 assert!(
-                    !mob.ground.on_ground && mob.core.velocity.y > 0.0,
+                    !mob.base.flags.contains(BaseFlags::ON_GROUND) && mob.base.velocity.y > 0.0,
                     "{kind} flops"
                 );
                 let sounds: Vec<_> = events

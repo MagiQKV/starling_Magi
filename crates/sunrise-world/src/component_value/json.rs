@@ -293,6 +293,62 @@ fn decode_json_int(value: &JsonValue) -> Result<i32, String> {
     })
 }
 
+/// Decode and re-encode a `DataComponentPatch` (`DataComponentPatch.CODEC`) over `JsonOps`.
+pub fn normalize_template_patch_json(
+    components: &Map<String, JsonValue>,
+    is_native: &dyn Fn(&str) -> bool,
+    has_item: &dyn Fn(&str) -> bool,
+) -> Result<Option<JsonValue>, JsonError> {
+    let patch_compound = prepare_patch_json(components, is_native)?;
+    if patch_compound.is_empty() {
+        return Ok(None);
+    }
+    let tag = Tag::Compound(patch_compound);
+    let result = source::decode_template_patch_with(&tag, is_native, has_item)
+        .and_then(|patch| template_patch_json(&patch))
+        .map_err(JsonError::from_codec_error);
+    discard_tag(tag);
+    result
+}
+
+/// Decode a `DataComponentPatch` from JSON-converted SNBT/NBT (`NbtOps`) into canonical JSON.
+pub fn normalize_template_patch_snbt_json(
+    components: &Map<String, JsonValue>,
+    is_native: &dyn Fn(&str) -> bool,
+    has_item: &dyn Fn(&str) -> bool,
+) -> Result<Option<JsonValue>, JsonError> {
+    if components.is_empty() {
+        return Ok(None);
+    }
+    // LOOKUP
+    let mut seen = sunrise_core::fast_hash::FxHashSet::with_capacity_and_hasher(
+        components.len(),
+        Default::default(),
+    );
+    for raw_key in components.keys() {
+        let normalized = if let Some(removed) = raw_key.strip_prefix('!') {
+            let id =
+                source::identifier(removed).map_err(|error| JsonError::field(raw_key, error))?;
+            format!("!{id}")
+        } else {
+            source::identifier(raw_key).map_err(|error| JsonError::field(raw_key, error))?
+        };
+        if !seen.insert(normalized.clone()) {
+            return Err(JsonError::field(
+                normalized,
+                "duplicate component patch key",
+            ));
+        }
+    }
+    let tag = json_to_tag(&JsonValue::Object(components.clone()))
+        .map_err(|error| JsonError::Value(error.to_string()))?;
+    let result = source::decode_template_patch_with(&tag, is_native, has_item)
+        .and_then(|patch| template_patch_json(&patch))
+        .map_err(JsonError::from_codec_error);
+    discard_tag(tag);
+    result
+}
+
 fn prepare_patch_json(
     components: &Map<String, JsonValue>,
     is_native: &dyn Fn(&str) -> bool,
@@ -303,6 +359,10 @@ fn prepare_patch_json(
             let id = source::identifier(removed_key)
                 .map_err(|error| JsonError::field(raw_key, error))?;
             let key = format!("!{id}");
+            let java_key = JavaString::from(key.as_str());
+            if out.get(&java_key).is_some() {
+                return Err(JsonError::field(key, "duplicate component patch key"));
+            }
             if types::builtin_component_id(&id).is_none() && !is_native(&id) {
                 return Err(JsonError::field(
                     key,
@@ -321,13 +381,14 @@ fn prepare_patch_json(
                     "removal payload must be a JSON object",
                 ));
             }
-            out.insert(
-                JavaString::from(key.as_str()),
-                Tag::Compound(Compound::new()),
-            );
+            out.insert(java_key, Tag::Compound(Compound::new()));
         } else {
             let id =
                 source::identifier(raw_key).map_err(|error| JsonError::field(raw_key, error))?;
+            let java_key = JavaString::from(id.as_str());
+            if out.get(&java_key).is_some() {
+                return Err(JsonError::field(id, "duplicate component patch key"));
+            }
             if types::builtin_component_id(&id).is_none() && !is_native(&id) {
                 return Err(JsonError::field(
                     id.clone(),
@@ -342,7 +403,7 @@ fn prepare_patch_json(
             }
             let prepared = prepare_component_json(&id, raw_value, is_native)
                 .map_err(|error| JsonError::field(id.clone(), error))?;
-            out.insert(JavaString::from(id.as_str()), prepared);
+            out.insert(java_key, prepared);
         }
     }
     Ok(out)
@@ -1317,6 +1378,14 @@ mod tests {
         assert!(matches!(
             decode(json!({"id": "minecraft:stone", "components": {"minecraft:damage": null}})),
             Err(JsonError::Field { field, .. }) if field == "minecraft:damage"
+        ));
+        assert!(matches!(
+            decode(json!({"id": "minecraft:stone", "components": {"damage": 1, "minecraft:damage": 2}})),
+            Err(JsonError::Field { field, .. }) if field == "minecraft:damage"
+        ));
+        assert!(matches!(
+            decode(json!({"id": "minecraft:stone", "components": {"!damage": {}, "!minecraft:damage": {}}})),
+            Err(JsonError::Field { field, .. }) if field == "!minecraft:damage"
         ));
         // Optional record fields treat JSON null as absent.
         let with_null_optional = json!({

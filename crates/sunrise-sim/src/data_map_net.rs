@@ -103,7 +103,7 @@ pub type KnownDataMaps = BTreeMap<String, BTreeSet<String>>;
 /// registry ID, then `(map_id, sorted (entry_id, projected Tag))`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SyncedDataMapsSnapshot {
-    pub registries: BTreeMap<String, Vec<(String, Vec<(String, Tag)>)>>,
+    pub registries: BTreeMap<String, Vec<(String, Vec<(String, Tag)>)>>, // LOOKUP
 }
 
 type Held = Mutex<Option<Arc<SyncedDataMapsSnapshot>>>;
@@ -301,6 +301,7 @@ pub fn decode_known_reply(bytes: &[u8]) -> Result<KnownDataMaps, String> {
         if map_count < 0 {
             return Err("Negative data map count in known data maps reply.".into());
         }
+        // LOOKUP
         let mut set = BTreeSet::new();
         for _ in 0..(map_count as usize) {
             set.insert(r.string(MAX_STRING_LEN).map_err(|e| e.to_string())?);
@@ -325,11 +326,13 @@ pub fn handle_known_data_maps(
     let server_entries = decode_known(server_payload)?;
     let client_entries = client_local.entries();
 
+    // LOOKUP
     let our_mandatory: BTreeSet<(String, String)> = client_entries
         .iter()
         .filter(|e| e.mandatory)
         .map(|e| (e.registry.clone(), e.map_id.clone()))
         .collect();
+    // LOOKUP
     let their_mandatory: BTreeSet<(String, String)> = server_entries
         .iter()
         .filter(|e| e.mandatory)

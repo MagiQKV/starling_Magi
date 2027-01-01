@@ -14,6 +14,9 @@ struct Script {
     heard: Vec<(u32, String, NameTagLine, String, [f64; 3])>,
     cancel: Option<NameTagLine>,
     draw: bool,
+    /// Draw the dragon on the name line, keeping what each call returned.
+    dragon: bool,
+    dragons: Vec<Result<(), mod_api::GuiEntityError>>,
 }
 
 struct Listener(Arc<Mutex<Script>>);
@@ -43,6 +46,11 @@ impl Hooks for Listener {
                 .draw
                 .quad("block/stone", corners, [0.0, 0.0, 16.0, 16.0], 0xFF_FFFF);
         }
+        if script.dragon && event.line == NameTagLine::Name {
+            let dragon = mod_api::GuiEntity::kind("minecraft:ender_dragon");
+            let drawn = event.draw.entity(&dragon);
+            script.dragons.push(drawn);
+        }
         event.cancelled = script.cancel == Some(event.line);
         mod_api::Flow::Continue
     }
@@ -58,29 +66,20 @@ impl Hooks for Silent {
 
 /// A mannequin named "Bob" in view, whose tag has two lines: its description (the score line)
 /// and its name.
-fn add_bob(game: &mut ClientGame<'_>) {
-    game.entities.mobs.clear();
-    let kind = game
-        .res
-        .mob_types()
-        .get("minecraft:mannequin")
-        .unwrap()
-        .clone();
-    let at = sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-    let mut bob = sunrise_client::mobs::Mob::new(77, kind, at, 0.0);
-    bob.custom_name = Some("Bob".into());
-    bob.name_visible = true;
-    game.entities.mobs.push(bob);
+fn add_bob(game: &mut ClientGame<'_>, lp: &mut crate::game::ClientTurn) {
+    use crate::game::client_side::native_render_pair_tests::{name_entity, spawn_entity};
+    spawn_entity(game, lp, "minecraft:mannequin", 77, [0.5, 64.0, 0.5], 0);
+    name_entity(game, lp, 77, "Bob");
 }
 
 /// One frame's name tags: the depth-tested vertices and the see-through ones, as bytes.
-fn tags(game: &mut ClientGame<'_>) -> (Vec<u8>, Vec<u8>) {
-    game.prepare_entity_culling();
-    game.mob_geometry(CAMERA, 1.0, &mut Vec::new());
+fn tags(game: &mut ClientGame<'_>, lp: &mut crate::game::ClientTurn) -> (Vec<u8>, Vec<u8>) {
+    game.prepare_entity_culling(lp);
+    game.mob_geometry(lp, CAMERA, 1.0, &mut Vec::new());
     let (mut out, mut see_through) = (Vec::<Vertex>::new(), Vec::<Vertex>::new());
     let mut collector = std::mem::take(&mut game.client.see_through_collector);
     collector.clear();
-    game.name_tag_geometry(CAMERA, 1.0, &mut out, &mut collector);
+    game.name_tag_geometry(lp, CAMERA, 1.0, &mut out, &mut collector);
     collector.flush(&mut see_through);
     game.client.see_through_collector = collector;
     let bytes = |v: &[Vertex]| bytemuck::cast_slice::<Vertex, u8>(v).to_vec();
@@ -94,8 +93,10 @@ fn name_tag_lines_are_asked_in_order_and_draw_as_before_unless_canceled() {
     let silent = vec![mod_api::ModEntry::new("tags", Box::new(Silent))];
     mod_platform::testing::with_mods(silent.into(), || {
         with_client_game(|game| {
-            add_bob(game);
-            vanilla = Some(tags(game));
+            game.with_here(|game, lp| {
+                add_bob(game, lp);
+                vanilla = Some(tags(game, lp));
+            })
         })
     });
     let (out, see_through) = vanilla.unwrap();
@@ -108,44 +109,51 @@ fn name_tag_lines_are_asked_in_order_and_draw_as_before_unless_canceled() {
     )];
     mod_platform::testing::with_mods(mods.into(), || {
         with_client_game(|game| {
-            add_bob(game);
-            assert_eq!(
-                tags(game),
-                (out.clone(), see_through.clone()),
-                "a listener that only reads"
-            );
-            let heard = std::mem::take(&mut script.lock().unwrap().heard);
-            let lines: Vec<_> = heard.iter().map(|h| (h.0, h.1.as_str(), h.2)).collect();
-            assert_eq!(
-                lines,
-                [
-                    (77, "minecraft:mannequin", NameTagLine::Score),
-                    (77, "minecraft:mannequin", NameTagLine::Name)
-                ]
-            );
-            assert!(!heard[0].3.is_empty());
-            assert_eq!(heard[1].3, "Bob");
-            assert_eq!(heard[0].4, heard[1].4);
-            assert!(
-                heard[0].4[1] > 1.0,
-                "the attachment is the mannequin's height"
-            );
+            game.with_here(|game, lp| {
+                add_bob(game, lp);
+                assert_eq!(
+                    tags(game, lp),
+                    (out.clone(), see_through.clone()),
+                    "a listener that only reads"
+                );
+                let heard = std::mem::take(&mut script.lock().unwrap().heard);
+                let lines: Vec<_> = heard.iter().map(|h| (h.0, h.1.as_str(), h.2)).collect();
+                assert_eq!(
+                    lines,
+                    [
+                        (77, "minecraft:mannequin", NameTagLine::Score),
+                        (77, "minecraft:mannequin", NameTagLine::Name)
+                    ]
+                );
+                assert!(!heard[0].3.is_empty());
+                assert_eq!(heard[1].3, "Bob");
+                assert_eq!(heard[0].4, heard[1].4);
+                assert!(
+                    heard[0].4[1] > 1.0,
+                    "the attachment is the mannequin's height"
+                );
 
-            // The score line canceled: the name alone, where it was.
-            script.lock().unwrap().cancel = Some(NameTagLine::Score);
-            let (name, name_see_through) = tags(game);
-            assert!(!name.is_empty() && name.len() < out.len());
-            assert!(out.ends_with(&name), "the name keeps its lift");
-            assert!(see_through.ends_with(&name_see_through));
+                // The score line canceled: the name alone, where it was.
+                script.lock().unwrap().cancel = Some(NameTagLine::Score);
+                let (name, name_see_through) = tags(game, lp);
+                assert!(!name.is_empty() && name.len() < out.len());
+                assert!(out.ends_with(&name), "the name keeps its lift");
+                assert!(see_through.ends_with(&name_see_through));
 
-            // The name line canceled and a quad drawn in its place: the score line and the quad.
-            {
-                let mut script = script.lock().unwrap();
-                script.cancel = Some(NameTagLine::Name);
-                script.draw = true;
-            }
-            let (drawn, _) = tags(game);
-            assert_eq!(drawn.len(), out.len() - name.len() + 4 * size);
+                // The name line canceled and a quad drawn in its place: the score line and the quad.
+                {
+                    let mut script = script.lock().unwrap();
+                    script.cancel = Some(NameTagLine::Name);
+                    script.draw = true;
+                }
+                let (drawn, _) = tags(game, lp);
+                assert_eq!(drawn.len(), out.len() - name.len() + 4 * size);
+
+                // With no other draw callback, the frame's entity pass still takes the dragon.
+                script.lock().unwrap().dragon = true;
+                game.entity_geometry(lp, CAMERA, 1.0, None, Vec::new(), &mut Vec::new());
+                assert_eq!(script.lock().unwrap().dragons, [Ok(())]);
+            })
         })
     });
 }

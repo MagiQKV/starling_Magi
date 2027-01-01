@@ -112,7 +112,7 @@ ServerConfigurationPacketListenerImpl.returnToWorld	inline	crates/sunrise-sim/sr
 ServerConfigurationPacketListenerImpl.addOptionalTasks	inline	crates/sunrise-sim/src/lan/conn.rs::login_and_configure	gap: player: no code of conduct task (enable-code-of-conduct); the resource pack offer is there, mod tasks are not
 ServerConfigurationPacketListenerImpl.handleResourcePackResponse	inline	crates/sunrise-sim/src/lan/conn.rs::offer_pack	the pack answer loop; a terminal answer ends the pack step
 ServerConfigurationPacketListenerImpl.handleSelectKnownPacks	inline	crates/sunrise-sim/src/lan/conn.rs::login_and_configure	reads the client's known packs and sends the registry data for them
-ServerConfigurationPacketListenerImpl.handleConfigurationFinished	inline	crates/sunrise-sim/src/lan/conn.rs::login_and_configure	the FinishConfiguration wait; the join checks run in serve_login
+ServerConfigurationPacketListenerImpl.handleConfigurationFinished	inline	crates/sunrise-gameplay/src/game/network/lan/mod.rs::ServerGame::lan_process_events	the acknowledged configuration is checked for duplicates and eligibility again before spawning
 ServerConfigurationPacketListenerImpl.startNextTask	inline	crates/sunrise-sim/src/lan/conn.rs::login_and_configure	the configuration steps run in order, with no task queue
 ServerConfigurationPacketListenerImpl.finishCurrentTask	inline	crates/sunrise-sim/src/lan/conn.rs::login_and_configure	the configuration steps run in order, with no task queue
 ServerConnectionListener.stop	port	crates/sunrise-sim/src/lan/mod.rs::Lan::stop	gap: minor: stops the listener and sets the shared stop flag; channels are not closed one by one

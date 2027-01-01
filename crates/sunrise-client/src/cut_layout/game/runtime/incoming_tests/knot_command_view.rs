@@ -8,6 +8,7 @@ use std::sync::Arc;
 use sunrise_core::position::ChunkPos;
 use sunrise_level::chunk::Chunk;
 use sunrise_sim::mobs::leash::{Holder, Pending, knot_state};
+use sunrise_sim::store::key::EntityKey;
 
 const PIG: &str = "0000609a-0000-0000-0000-000000000001";
 const EXPLICIT: &str = "0000609a-0000-0000-0000-000000000002";
@@ -48,13 +49,15 @@ fn game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
+    game.with_turn(|game, lp| {game.build_registries();
     game.set_allow_commands(true);
     for x in 0..3 {
-        game.world
+        lp.common.lv
+            .world
             .chunks
             .insert((x, 0), Arc::new(Chunk::empty(x, 0)));
-        game.block_ticks
+        lp.common.lv
+            .block_ticks
             .add_empty_chunk(ChunkPos::new(x, 0))
             .unwrap();
     }
@@ -67,19 +70,27 @@ fn game<'a>(
         "summon leash_knot 40.5 201.375 0.5 {UUID:[I;24730,0,0,2]}",
         "summon pig 16.5 201 0.5 {NoAI:1b,PersistenceRequired:1b,Health:10f,Rotation:[0f,0f],Motion:[0d,0d,0d],leash:[I;8,201,0],UUID:[I;24730,0,0,1]}",
     ] {
-        assert!(game.run_command(command), "{command}");
-    }
+        assert!(game.run_command(lp, command), "{command}");
+    }});
     game
 }
 
-fn pig(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> usize {
-    match game.target_with_uuid(sunrise_sim::save::uuid_from_text(PIG).unwrap()) {
-        Some(sunrise_gameplay_common::game::commands_common::Target::Mob(id)) => game
-            .entities
-            .mobs
-            .iter()
-            .position(|m| m.core.id == id)
-            .unwrap(),
+fn entity_key(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    lp.common
+        .lv
+        .store
+        .by_id(mod_api::EntityId::new(id)?)?
+        .entity_key()
+}
+
+fn pig(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) -> EntityKey {
+    match game.target_with_uuid(lp, sunrise_sim::save::uuid_from_text(PIG).unwrap()) {
+        Some(sunrise_gameplay_common::game::commands_common::Target::Mob(id)) => {
+            entity_key(lp, id).unwrap()
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -89,50 +100,48 @@ fn pig(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> usize {
 fn commands_see_the_knot_a_restored_fence_leash_ties() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    assert!(game.server.lan.is_none(), "no server tracks the level");
-    // Before restoration: only the pending tag, no knot at the fence; the
-    // explicit knot is found.
-    let i = pig(&mut game);
-    assert_eq!(
-        game.entities.mobs[i].extra.leash_pending,
-        Some(Pending::Knot([8, 201, 0]))
-    );
-    assert_eq!(game.entities.mobs[i].extra.leash, None);
-    assert!(
-        !game.run_command(&format!("execute if entity {NATURAL}")),
-        "no knot yet"
-    );
-    assert!(
-        game.run_command(&format!("execute if entity {EXPLICIT}")),
-        "the explicit knot"
-    );
-    // One tick: the real restoration ties the fence's knot.
-    assert!(game.run_command("tick step 1"));
-    game.tick_server(false).unwrap();
-    let i = pig(&mut game);
-    let (leash, pending) = (
-        game.entities.mobs[i].extra.leash,
-        game.entities.mobs[i].extra.leash_pending,
-    );
-    let at = knot_state([8, 201, 0]).position;
-    eprintln!("tick-1 binding: leash={leash:?} pending={pending:?} knot at {at:?}");
-    assert_eq!(
-        leash,
-        Some(Holder::Knot([8, 201, 0])),
-        "the live holder is the fence's knot"
-    );
-    assert_eq!(pending, None, "restored");
-    assert_eq!([at.x, at.y, at.z], [8.5, 201.375, 0.5]);
-    assert!(game.run_command("execute if block 8 201 0 oak_fence"));
-    assert!(
-        game.run_command(&format!("execute if entity {EXPLICIT}")),
-        "the explicit knot stays"
-    );
-    // Commands see that knot, as vanilla's.
-    assert!(
-        game.run_command(&format!("execute if entity {NATURAL}")),
-        "commands see the restored knot"
-    );
+    game.with_turn(|game, lp| {
+        assert!(game.server.lan.is_none(), "no server tracks the level");
+        // Before restoration: only the pending tag, no knot at the fence; the
+        // explicit knot is found.
+        let i = pig(game, lp);
+        let mob = lp.common.lv.bodies.mobs.get(i).unwrap();
+        assert_eq!(mob.extra.leash_pending, Some(Pending::Knot([8, 201, 0])));
+        assert_eq!(mob.extra.leash, None);
+        assert!(
+            !game.run_command(lp, &format!("execute if entity {NATURAL}")),
+            "no knot yet"
+        );
+        assert!(
+            game.run_command(lp, &format!("execute if entity {EXPLICIT}")),
+            "the explicit knot"
+        );
+        // One tick: the real restoration ties the fence's knot.
+        assert!(game.run_command(lp, "tick step 1"));
+        game.tick_server(lp, false).unwrap();
+        let i = pig(game, lp);
+        let mob = lp.common.lv.bodies.mobs.get(i).unwrap();
+        let (leash, pending) = (mob.extra.leash, mob.extra.leash_pending);
+        let at = knot_state([8, 201, 0]).position;
+        eprintln!("tick-1 binding: leash={leash:?} pending={pending:?} knot at {at:?}");
+        assert_eq!(
+            leash,
+            Some(Holder::Knot([8, 201, 0])),
+            "the live holder is the fence's knot"
+        );
+        assert_eq!(pending, None, "restored");
+        assert_eq!([at.x, at.y, at.z], [8.5, 201.375, 0.5]);
+        assert!(game.run_command(lp, "execute if block 8 201 0 oak_fence"));
+        assert!(
+            game.run_command(lp, &format!("execute if entity {EXPLICIT}")),
+            "the explicit knot stays"
+        );
+        // Commands see that knot, as vanilla's.
+        assert!(
+            game.run_command(lp, &format!("execute if entity {NATURAL}")),
+            "commands see the restored knot"
+        );
+    });
 }
 
 /// `/kill`, `/tp`, `/rotate`, `/spreadplayers` and `/tag add|remove` leave a natural knot out

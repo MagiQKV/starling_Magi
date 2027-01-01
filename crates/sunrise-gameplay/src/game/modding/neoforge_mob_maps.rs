@@ -37,7 +37,7 @@ struct Loader<'a, 'p> {
 impl Loader<'_, '_> {
     fn encode_values<T>(
         &self,
-        values: &BTreeMap<String, T>,
+        values: &BTreeMap<String, T>, // LOOKUP
         encode: impl Fn(&T) -> Tag,
     ) -> BTreeMap<String, Tag> {
         let field = self.definition.kind.field();
@@ -57,9 +57,9 @@ impl Loader<'_, '_> {
     }
     fn install_and_encode<T>(
         &mut self,
-        values: BTreeMap<String, T>,
+        values: BTreeMap<String, T>, // LOOKUP
         applied: bool,
-        install: impl FnOnce(&mut NeoForgeMobMaps, BTreeMap<String, T>),
+        install: impl FnOnce(&mut NeoForgeMobMaps, BTreeMap<String, T>), // LOOKUP
         encode: impl Fn(&T) -> Tag,
     ) -> BTreeMap<String, Tag> {
         let encoded = self.encode_values(&values, encode);
@@ -71,7 +71,7 @@ impl Loader<'_, '_> {
     fn merge<T: Clone>(
         &mut self,
         codec: impl Fn(&Value) -> Result<T, String>,
-        install: impl FnOnce(&mut NeoForgeMobMaps, BTreeMap<String, T>),
+        install: impl FnOnce(&mut NeoForgeMobMaps, BTreeMap<String, T>), // LOOKUP
         encode: impl Fn(&T) -> Tag,
     ) -> Result<BTreeMap<String, Tag>, String> {
         let definition = self.definition;
@@ -104,7 +104,7 @@ impl Loader<'_, '_> {
     ) -> Result<BTreeMap<String, Tag>, String> {
         let definition = self.definition;
         let field = definition.kind.field();
-        let base: BTreeMap<String, T> = builtin::vanilla_layer(definition.kind)
+        let base: BTreeMap<String, T> = builtin::vanilla_layer(definition.kind) // LOOKUP
             .into_iter()
             .map(|(id, raw)| {
                 let number = serde_json::value::RawValue::from_string(raw[field].to_string())
@@ -226,7 +226,10 @@ pub(in crate::game::server_side) fn load<'a>(
 impl ServerGame<'_> {
     /// Generation workers pin one world-owned snapshot per finalization, not
     /// a process-global last-loaded world. In-flight work retains its snapshot.
-    pub(in crate::game::server_side) fn share_mob_maps(&self) {
+    pub(in crate::game::server_side) fn share_mob_maps(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) {
         if !self.common.options.execution_role.is_logical_server() {
             return;
         }
@@ -236,13 +239,13 @@ impl ServerGame<'_> {
             .behaviours()
             .monster_room_mobs()
             .publish(snapshot.monster_room_mobs());
-        for terrain in self
-            .common
-            .end
-            .locator()
-            .iter()
-            .chain(self.server.levels.0.parked_terrains())
-        {
+        for terrain in lp.common.lv.end.locator().into_iter().chain(
+            self.server
+                .levels
+                .0
+                .iter_home()
+                .filter_map(|(_, l)| l.common.end.locator()),
+        ) {
             terrain.set_mob_maps(snapshot);
         }
     }

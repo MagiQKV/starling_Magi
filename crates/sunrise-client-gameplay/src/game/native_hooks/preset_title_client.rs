@@ -4,9 +4,9 @@ use winit::keyboard::PhysicalKey;
 
 impl crate::game::ClientGame<'_> {
     /// Give the bound editor its key before normal title-screen navigation.
-    pub(crate) fn preset_editor_key(&self, key: KeyCode) -> bool {
+    pub(crate) fn preset_editor_key(&self, lp: &crate::game::ClientTurn, key: KeyCode) -> bool {
         let physical = PhysicalKey::Code(key);
-        self.preset_editor_title()
+        self.preset_editor_title(lp)
             .and_then(|title| title.preset_editor_session())
             .is_some_and(|session| {
                 session.key_pressed(
@@ -17,9 +17,14 @@ impl crate::game::ClientGame<'_> {
             })
     }
     /// Forward a mouse press to the open bound preset editor.
-    pub fn preset_editor_mouse_clicked(&self, button: i32, double_click: bool) -> bool {
+    pub fn preset_editor_mouse_clicked(
+        &self,
+        lp: &crate::game::ClientTurn,
+        button: i32,
+        double_click: bool,
+    ) -> bool {
         let Some(session) = self
-            .preset_editor_title()
+            .preset_editor_title(lp)
             .and_then(|title| title.preset_editor_session())
         else {
             return false;
@@ -33,9 +38,9 @@ impl crate::game::ClientGame<'_> {
     }
     /// Forward printable characters to the open bound preset editor. Returns `true` if the editor
     /// consumed any character.
-    pub(crate) fn preset_editor_type_text(&self, text: &str) -> bool {
+    pub(crate) fn preset_editor_type_text(&self, lp: &crate::game::ClientTurn, text: &str) -> bool {
         let Some(session) = self
-            .preset_editor_title()
+            .preset_editor_title(lp)
             .and_then(|title| title.preset_editor_session())
         else {
             return false;
@@ -55,31 +60,32 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game) fn show_title_with_registry(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         title: sunrise_client::title::Title,
     ) {
         let answer = self
             .screen_hooks_heard()
-            .then(|| self.title_change(Some(title.mode.id())));
+            .then(|| self.title_change(lp, Some(title.mode.id())));
         self.stage_title(title);
         let Some(answer) = answer else {
             self.release_mappings_on_screen_open();
-            self.commit_screen_transition();
+            self.commit_screen_transition(lp);
             return;
         };
-        match self.screen_decision(answer, false) {
-            ScreenDecision::ModScreen(mod_id) => self.apply_screen(Screen::Mod, Some(mod_id)),
-            ScreenDecision::Vanilla(target) => self.open_screen_target(target),
+        match self.screen_decision(lp, answer, false) {
+            ScreenDecision::ModScreen(mod_id) => self.apply_screen(lp, Screen::Mod, Some(mod_id)),
+            ScreenDecision::Vanilla(target) => self.open_screen_target(lp, target),
             // With no world nothing else can show: a `Cancel` doesn't keep it shut.
             ScreenDecision::Keep | ScreenDecision::Open => {
                 self.release_mappings_on_screen_open();
-                self.commit_screen_transition();
+                self.commit_screen_transition(lp);
             }
         }
     }
     /// Render the open bound preset editor's custom UI right before `screen_render_post`.
-    pub fn draw_preset_editor(&self, batch: &mut HudBatch) {
+    pub fn draw_preset_editor(&self, lp: &crate::game::ClientTurn, batch: &mut HudBatch) {
         let Some(session) = self
-            .preset_editor_title()
+            .preset_editor_title(lp)
             .and_then(|title| title.preset_editor_session())
         else {
             return;
@@ -87,7 +93,7 @@ impl crate::game::ClientGame<'_> {
         let rect = [0.0, 0.0, batch.width, batch.height];
         let paint = batch.paint_checkpoint();
         let rendered = {
-            let mut draw = crate::game::host::draw::GameDrawContext::new(self, batch);
+            let mut draw = crate::game::host::draw::GameDrawContext::new(lp, self, batch);
             session.render(&mut draw, rect)
         }; // Close any open clips before removing the editor's paint.
         if !rendered {

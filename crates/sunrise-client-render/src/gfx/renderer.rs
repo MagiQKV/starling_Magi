@@ -59,6 +59,8 @@ pub struct Renderer {
     /// Cheaper pipelines for those two passes, on Adreno's Vulkan (`solid_paths`).
     pub(crate) solid_paths: Option<solid_paths::SolidPaths>,
     pub(crate) solid_settled_single: Option<wgpu::RenderPipeline>,
+    /// The solid terrain on PowerVR's old OpenGL ES drivers (terrain.wgsl's `fs_solid_plain`).
+    pub(crate) solid_plain: Option<wgpu::RenderPipeline>,
     pub(crate) settled_single_on: bool,
     pub settled_single_active: bool,
     pub(crate) solid_paths_sdr: Option<solid_paths::SolidPaths>,
@@ -194,6 +196,8 @@ pub struct Renderer {
     pub(crate) cloud_capacity: u64,
     pub(crate) cloud_uniform: wgpu::Buffer,
     pub(crate) cloud_group: wgpu::BindGroup,
+    /// GPU-procedural cloud emitter (`clouds_gpu.wgsl`); `None` without compute/vertex-storage.
+    pub(crate) gpu_clouds: Option<clouds_gpu::GpuClouds>,
     pub(crate) additive_pipeline: wgpu::RenderPipeline,
     pub(crate) dragon_rays_pipeline: wgpu::RenderPipeline,
     /// `RenderPipelines.ENERGY_SWIRL`: additive, unlit, the sprite repeated within itself.
@@ -541,17 +545,17 @@ pub struct Renderer {
     /// The shared atlas's LabPBR normal and specular paged maps (`set_shared_material_maps`),
     /// which shader packs read for entities, items and the hand.
     pub(crate) shared_material_maps: [Option<wgpu::Texture>; 2],
-    /// The pack's terrain program reads flat draws' vertices (`pack_terrain_inputs`).
+    /// The pack's terrain program reads flat draws' vertices (`apply_prepared_shader_pack`).
     pub(crate) pack_terrain_flat: bool,
     /// Vertex shaders read the section arena's pages (`flat::pages_readable`, and
     /// `pack_post::Gpu::vertex_reads`): a pack's terrain
     /// program can read its quad's corners there in per-section draws too (`pack_terrain_draws`).
     pub(crate) terrain_pages: bool,
     /// The pack's terrain programs read their pages in per-section draws: decided as
-    /// `pack_terrain_inputs` last took them, from `pack_terrain_bindings`.
+    /// `apply_prepared_shader_pack` last took them, from `pack_terrain_bindings`.
     pub(crate) pack_terrain_pages: bool,
     /// The pack's terrain programs read the normal stream in per-section draws that read no
-    /// pages: decided as `pack_terrain_inputs` last took them, from `pack_terrain_bindings`.
+    /// pages: decided as `apply_prepared_shader_pack` last took them, from `pack_terrain_bindings`.
     pub(crate) pack_terrain_normals: bool,
     /// What the pack being loaded binds in its terrain programs' vertex stage
     /// (`set_pack_terrain_bindings`).

@@ -1,4 +1,5 @@
 use crate::game::ClientGame;
+use sunrise_core::geometry::trig::{self, Mth as _};
 use sunrise_core::random::RandomSource;
 use sunrise_gameplay_common::game::fangs_common::fang_attack_pitch;
 use sunrise_level::particle_options::{ParticleOptions, ParticleType};
@@ -25,6 +26,7 @@ impl ClientGame<'_> {
     /// `EvokerFangsRenderer`: the jaws snapping up and closing.
     pub(in crate::game) fn fangs_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: glam::DVec3,
         alpha: f64,
         out: &mut Vec<sunrise_client_render::render_geometry::Vertex>,
@@ -43,8 +45,13 @@ impl ClientGame<'_> {
             return;
         };
         let partial = alpha as f32;
-        for f in &self.common.entities.fangs.list {
-            if !f.started || self.hides_as_camera(f.id) {
+        let store = self.client.replica_store.view();
+        for (key, f) in lp.common.lv.bodies.fangs.iter() {
+            let (Some(base), Some(wire)) = (store.base(key), self.client.replicas.wire_of_key(key))
+            else {
+                continue;
+            };
+            if !f.started || self.hides_as_camera(lp, wire.get()) {
                 continue;
             }
             // getAnimationProgress.
@@ -63,27 +70,29 @@ impl ClientGame<'_> {
             let pi = std::f32::consts::PI;
             p_zrot(&mut poses, "upper_jaw", pi - amount * 0.35 * pi);
             p_zrot(&mut poses, "lower_jaw", pi + amount * 0.35 * pi);
-            poses.get("base")[1] -= (bite + (bite * 2.7).sin()) * 7.2;
+            poses.get("base")[1] -= (bite + (bite * 2.7).msin()) * 7.2;
             let pre = if bite > 0.9 { (1.0 - bite) / 0.1 } else { 1.0 };
             let root = poses.get("root");
             root[1] = 24.0 - 20.0 * pre;
             root[6] = pre;
             root[7] = pre;
             root[8] = pre;
-            let light = self.common.world.light(
-                f.pos[0].floor() as i32,
-                f.pos[1].floor() as i32,
-                f.pos[2].floor() as i32,
+            let pos = base.position();
+            let at = [pos.x, pos.y, pos.z];
+            let light = lp.common.lv.world.light(
+                at[0].floor() as i32,
+                at[1].floor() as i32,
+                at[2].floor() as i32,
             );
             let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
-            let base =
-                glam::Mat4::from_translation((glam::DVec3::from_array(f.pos) - camera).as_vec3())
-                    * glam::Mat4::from_rotation_y((90.0 - f.yaw).to_radians())
+            let base_matrix =
+                glam::Mat4::from_translation((glam::DVec3::from_array(at) - camera).as_vec3())
+                    * glam::Mat4::from_rotation_y((90.0 - base.yaw) * trig::DEG_TO_RAD)
                     * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0))
                     * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0));
             sunrise_client::mobs::render::draw(
                 model,
-                base,
+                base_matrix,
                 &poses,
                 [r.u0, r.v0, r.u1, r.v1],
                 0xFFFF_FFFF,
@@ -96,26 +105,34 @@ impl ClientGame<'_> {
     /// `EvokerFangs.handleEntityEvent`: only event 4 starts a client attack.
     /// `playLocalSound` at `nextFloat() * 0.2 + 0.85`. The fangs this client
     /// tracks carry no Silent flag, so the sound always plays.
-    pub(in crate::game::client_side) fn remote_fangs_event(&mut self, id: u32, event: i8) {
+    pub(in crate::game::client_side) fn remote_fangs_event(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: u32,
+        event: i8,
+    ) {
         let sound = self
-            .common
-            .entities
-            .fangs
-            .list
-            .iter()
-            .position(|f| f.id == id)
-            .and_then(|i| {
-                self.common.entities.fangs.list.update(i, |f| {
-                    if event != 4 {
-                        return None;
-                    }
-                    f.started = true;
-                    let pitch = fang_attack_pitch(&mut f.random);
-                    Some((f.pos, pitch))
-                })
+            .client
+            .replicas
+            .key_by_wire_i32(id as i32)
+            .and_then(|key| {
+                if event != 4 {
+                    return None;
+                }
+                let at = self.client.replica_store.view().base(key)?.position();
+                let f = lp.common.lv.bodies.fangs.get_mut(key)?;
+                f.started = true;
+                let random = self
+                    .client
+                    .replica_store
+                    .random_mut(key)
+                    .expect("a fang replica carries its random");
+                let pitch = fang_attack_pitch(random);
+                Some(([at.x, at.y, at.z], pitch))
             });
         if let Some((pos, pitch)) = sound {
             self.play_audio_unshared(
+                lp,
                 "minecraft:entity.evoker_fangs.attack",
                 Some(pos),
                 1.0,
@@ -125,20 +142,32 @@ impl ClientGame<'_> {
     }
     /// `EvokerFangs.tick`: clients only advance animation, never damage or discard.
     /// At life 14, twelve `crit` particles (`ATTACK_TRIGGER_TICKS`).
-    pub(in crate::game::client_side) fn tick_remote_fangs(&mut self) {
+    pub(in crate::game::client_side) fn tick_remote_fangs(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let mut bursts = Vec::new();
-        self.common.entities.fangs.list.for_each_mut(|f| {
-            if f.started {
-                f.life -= 1;
-                if f.life == 14 {
-                    let mut crits = Vec::with_capacity(12);
-                    for _ in 0..12 {
-                        crits.push(fang_crit(&mut f.random, f.pos));
+        {
+            let store = &mut self.client.replica_store;
+            for (key, f) in lp.common.lv.bodies.fangs.iter_mut() {
+                let Some(p) = store.base(key).map(|base| base.position()) else {
+                    continue;
+                };
+                if f.started {
+                    f.life -= 1;
+                    if f.life == 14 {
+                        let random = store
+                            .random_mut(key)
+                            .expect("a fang replica carries its random");
+                        let mut crits = Vec::with_capacity(12);
+                        for _ in 0..12 {
+                            crits.push(fang_crit(random, [p.x, p.y, p.z]));
+                        }
+                        bursts.push(crits);
                     }
-                    bursts.push(crits);
                 }
             }
-        });
+        }
         let crit = ParticleOptions::simple(ParticleType::Crit);
         for crits in bursts {
             for (at, velocity) in crits {

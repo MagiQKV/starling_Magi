@@ -53,9 +53,19 @@ pub struct BiomeEffects {
     /// A dimension may override this global default.
     pub water_fog: u32,
 }
-/// A biome's climate, as its worldgen file declares it (`Biome.ClimateSettings`):
-/// what `level_biome_properties` reads. The temperature is the biome's base one; the
-/// height and frozen-ocean adjustments of `Biome.getHeightAdjustedTemperature` are not applied.
+/// `Biome.Precipitation`: what a biome gives at a position via [`LevelRef::biome_precipitation_at`](crate::LevelRef::biome_precipitation_at).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// exhaustive: the vanilla enum has exactly these three; the game builds it with a literal and mods only read it
+#[derive(sunrise_mod_api_macros::Wire)]
+pub enum Precipitation {
+    /// `NONE`: the biome has no precipitation (`has_precipitation: false`).
+    None,
+    /// `RAIN`: the height-adjusted temperature at the position is at least 0.15.
+    Rain,
+    /// `SNOW`: colder than 0.15 at the position (including altitude drop above `sea_level + 17`).
+    Snow,
+}
+/// A biome's position-free `Biome.ClimateSettings`; read height-adjusted climate via [`LevelRef::biome_temperature_at`](crate::LevelRef::biome_temperature_at) and [`LevelRef::biome_precipitation_at`](crate::LevelRef::biome_precipitation_at).
 #[derive(Clone, Copy, Debug, PartialEq)]
 // exhaustive: the game builds it with a literal; mods only read it
 #[derive(sunrise_mod_api_macros::Wire)]

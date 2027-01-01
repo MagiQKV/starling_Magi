@@ -1,0 +1,4 @@
+sunrise-client cut_layout::game::creatures::armor_destroy_tests::a_mobs_named_armor_slots_wear_from_a_hit lib daily resources
+sunrise-client cut_layout::game::creatures::armor_destroy_tests::hurt_armor_refuses_inside_a_transaction lib daily resources
+sunrise-client cut_layout::game::creatures::armor_destroy_tests::hurt_armor_refuses_inside_an_armor_hurt_listener lib daily resources
+sunrise-client cut_layout::game::creatures::armor_destroy_tests::hurt_armor_refuses_while_transactions_are_suspended lib daily resources

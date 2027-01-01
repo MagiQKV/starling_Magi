@@ -31,10 +31,11 @@ mod tests {
     #[ignore = "daily"]
     fn server_resource_uses_the_higher_of_two_selected_world_packs() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
+            game.with_turn(|game, lp| {
             let scratch = tempfile::tempdir().unwrap();
-            game.server.world_root = scratch.path().to_owned();
+            game.server.session.install_fixture_root(scratch.path());
             for (name, bytes) in [("low", "low"), ("high", "high")] {
-                let pack = game.server.world_root.join("datapacks").join(name);
+                let pack = game.server.session.fixture_root_path().join("datapacks").join(name);
                 std::fs::create_dir_all(pack.join("data/demo/value")).unwrap();
                 std::fs::write(
                     pack.join("pack.mcmeta"),
@@ -45,21 +46,22 @@ mod tests {
             }
             game.build_registries();
             game.set_allow_commands(true);
-            assert!(game.run_command("reload"));
-            assert!(game.run_command("datapack disable \"file/high\""));
-            assert!(game.run_command("datapack disable \"file/low\""));
-            assert!(game.run_command("datapack enable \"file/low\" first"));
-            assert!(game.run_command("datapack enable \"file/high\" last"));
+            assert!(game.run_command(lp, "reload"));
+            assert!(game.run_command(lp, "datapack disable \"file/high\""));
+            assert!(game.run_command(lp, "datapack disable \"file/low\""));
+            assert!(game.run_command(lp, "datapack enable \"file/low\" first"));
+            assert!(game.run_command(lp, "datapack enable \"file/high\" last"));
             assert_eq!(
-                read(game, PackType::ServerData, "demo:value/order.json").as_deref(),
+                read(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }, PackType::ServerData, "demo:value/order.json").as_deref(),
                 Some(b"high".as_slice())
             );
-            assert!(game.run_command("datapack disable \"file/low\""));
-            assert!(game.run_command("datapack enable \"file/low\" last"));
+            assert!(game.run_command(lp, "datapack disable \"file/low\""));
+            assert!(game.run_command(lp, "datapack enable \"file/low\" last"));
             assert_eq!(
-                read(game, PackType::ServerData, "demo:value/order.json").as_deref(),
+                read(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }, PackType::ServerData, "demo:value/order.json").as_deref(),
                 Some(b"low".as_slice())
             );
+        });
         });
     }
 
@@ -67,30 +69,32 @@ mod tests {
     #[ignore = "daily"]
     fn server_data_reads_vanilla_files_and_refuses_missing_ones() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            let bytes = read(
-                game,
-                PackType::ServerData,
-                "minecraft:enchantment/sharpness.json",
-            )
-            .expect("the game's own data pack holds sharpness");
-            assert!(bytes.starts_with(b"{"));
-            assert!(
-                read(
-                    game,
+            game.with_turn(|game, lp| {
+                let bytes = read(
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
                     PackType::ServerData,
-                    "minecraft:enchantment/not_a_real_enchantment.json"
+                    "minecraft:enchantment/sharpness.json",
                 )
-                .is_none()
-            );
-            // A server has no selected client asset stack to read.
-            assert!(
-                read(
-                    game,
-                    PackType::ClientResources,
-                    "minecraft:models/block/stone.json"
-                )
-                .is_none()
-            );
+                .expect("the game's own data pack holds sharpness");
+                assert!(bytes.starts_with(b"{"));
+                assert!(
+                    read(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        PackType::ServerData,
+                        "minecraft:enchantment/not_a_real_enchantment.json"
+                    )
+                    .is_none()
+                );
+                // A server has no selected client asset stack to read.
+                assert!(
+                    read(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        PackType::ClientResources,
+                        "minecraft:models/block/stone.json"
+                    )
+                    .is_none()
+                );
+            });
         });
     }
 
@@ -98,38 +102,45 @@ mod tests {
     #[ignore = "daily"]
     fn server_data_reads_mod_content_and_lets_it_override_the_game() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            let vanilla = read(
-                game,
-                PackType::ServerData,
-                "minecraft:enchantment/sharpness.json",
-            )
-            .expect("the game's own data pack holds sharpness");
-            game.pack.data_changes = ResourceSource::indexed(BTreeMap::from([
-                (
-                    "data/demo/machines/furnace.json".to_owned(),
-                    Resource::bytes(b"{\"mod\":true}".to_vec()),
-                ),
-                (
-                    "data/minecraft/enchantment/sharpness.json".to_owned(),
-                    Resource::bytes(b"{\"pack\":true}".to_vec()),
-                ),
-            ]));
-            // A mod's own data file resolves through its content layer.
-            assert_eq!(
-                read(game, PackType::ServerData, "demo:machines/furnace.json").as_deref(),
-                Some(b"{\"mod\":true}".as_slice())
-            );
-            // A later layer in the stack overrides the game's own data.
-            assert_eq!(
-                read(
-                    game,
+            game.with_turn(|game, lp| {
+                let vanilla = read(
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
                     PackType::ServerData,
-                    "minecraft:enchantment/sharpness.json"
+                    "minecraft:enchantment/sharpness.json",
                 )
-                .as_deref(),
-                Some(b"{\"pack\":true}".as_slice())
-            );
-            assert_ne!(vanilla, b"{\"pack\":true}");
+                .expect("the game's own data pack holds sharpness");
+                game.pack.data_changes = ResourceSource::indexed(BTreeMap::from([
+                    (
+                        "data/demo/machines/furnace.json".to_owned(),
+                        Resource::bytes(b"{\"mod\":true}".to_vec()),
+                    ),
+                    (
+                        "data/minecraft/enchantment/sharpness.json".to_owned(),
+                        Resource::bytes(b"{\"pack\":true}".to_vec()),
+                    ),
+                ]));
+                // A mod's own data file resolves through its content layer.
+                assert_eq!(
+                    read(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        PackType::ServerData,
+                        "demo:machines/furnace.json"
+                    )
+                    .as_deref(),
+                    Some(b"{\"mod\":true}".as_slice())
+                );
+                // A later layer in the stack overrides the game's own data.
+                assert_eq!(
+                    read(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        PackType::ServerData,
+                        "minecraft:enchantment/sharpness.json"
+                    )
+                    .as_deref(),
+                    Some(b"{\"pack\":true}".as_slice())
+                );
+                assert_ne!(vanilla, b"{\"pack\":true}");
+            });
         });
     }
 
@@ -168,44 +179,46 @@ mod tests {
         ];
         match std::env::var(flag).unwrap().as_str() {
             "server" => sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                let sharpness = id("minecraft:enchantment/sharpness.json");
-                let vanilla = read(
-                    game,
-                    PackType::ServerData,
-                    "minecraft:enchantment/sharpness.json",
-                )
-                .unwrap();
-                let mut changes = files("data");
-                changes.insert(
-                    "data/minecraft/enchantment/sharpness.json".to_owned(),
-                    Resource::bytes(b"{\"pack\":true}".to_vec()),
-                );
-                game.pack.data_changes = ResourceSource::indexed(changes);
-                assert_eq!(
-                    game.resource_stack(PackType::ServerData, &sharpness),
-                    [vanilla, b"{\"pack\":true}".to_vec()]
-                );
-                assert_eq!(
-                    game.resource_stack(PackType::ServerData, &id("demo:machines/none.json")),
-                    Vec::<Vec<u8>>::new()
-                );
-                assert_eq!(
-                    game.list_resources(PackType::ServerData, "machines", ".json"),
-                    listed
-                );
-                assert!(
-                    game.list_resources(PackType::ServerData, "../machines", "")
-                        .is_empty()
-                );
-                // A server has no client resource stack.
-                assert!(
-                    game.resource_stack(PackType::ClientResources, &listed[0])
-                        .is_empty()
-                );
-                assert!(
-                    game.list_resources(PackType::ClientResources, "", "")
-                        .is_empty()
-                );
+                game.with_turn(|game, lp| {
+                    let sharpness = id("minecraft:enchantment/sharpness.json");
+                    let vanilla = read(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        PackType::ServerData,
+                        "minecraft:enchantment/sharpness.json",
+                    )
+                    .unwrap();
+                    let mut changes = files("data");
+                    changes.insert(
+                        "data/minecraft/enchantment/sharpness.json".to_owned(),
+                        Resource::bytes(b"{\"pack\":true}".to_vec()),
+                    );
+                    game.pack.data_changes = ResourceSource::indexed(changes);
+                    assert_eq!(
+                        game.resource_stack(PackType::ServerData, &sharpness),
+                        [vanilla, b"{\"pack\":true}".to_vec()]
+                    );
+                    assert_eq!(
+                        game.resource_stack(PackType::ServerData, &id("demo:machines/none.json")),
+                        Vec::<Vec<u8>>::new()
+                    );
+                    assert_eq!(
+                        game.list_resources(PackType::ServerData, "machines", ".json"),
+                        listed
+                    );
+                    assert!(
+                        game.list_resources(PackType::ServerData, "../machines", "")
+                            .is_empty()
+                    );
+                    // A server has no client resource stack.
+                    assert!(
+                        game.resource_stack(PackType::ClientResources, &listed[0])
+                            .is_empty()
+                    );
+                    assert!(
+                        game.list_resources(PackType::ClientResources, "", "")
+                            .is_empty()
+                    );
+                });
             }),
             "client" => {
                 crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
@@ -240,21 +253,26 @@ mod tests {
     #[ignore = "daily"]
     fn client_assets_read_the_winning_pack_file() {
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            let bytes = read(
-                game,
-                PackType::ClientResources,
-                "minecraft:models/block/stone.json",
-            )
-            .expect("the vanilla asset pack holds stone's model");
-            assert!(bytes.starts_with(b"{"));
-            assert!(
-                read(
-                    game,
+            game.with_here(|game, lp| {
+                let bytes = read(
+                    &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp },
                     PackType::ClientResources,
-                    "minecraft:models/block/not_a_real_model.json"
+                    "minecraft:models/block/stone.json",
                 )
-                .is_none()
-            );
+                .expect("the vanilla asset pack holds stone's model");
+                assert!(bytes.starts_with(b"{"));
+                assert!(
+                    read(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        PackType::ClientResources,
+                        "minecraft:models/block/not_a_real_model.json"
+                    )
+                    .is_none()
+                );
+            });
         });
     }
 }

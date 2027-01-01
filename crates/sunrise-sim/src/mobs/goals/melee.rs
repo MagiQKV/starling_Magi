@@ -69,7 +69,7 @@ impl MeleeAttack {
     /// cancels or delays it (#4678).
     #[sunrise_mod_api_macros::replaceable]
     pub fn check_and_perform_attack(&mut self, m: &mut Mob, who: Who, t: &TargetInfo, cx: &mut Cx) {
-        if self.can_perform_attack(m, who, t, cx.w) {
+        if self.can_perform_attack(m, cx.base, cx.synced.read(), who, t, cx.w) {
             self.reset_attack_cooldown(m);
             m.swing();
             super::ai::do_hurt_target(m, who, cx);
@@ -86,17 +86,26 @@ impl MeleeAttack {
         t: &TargetInfo,
         cx: &mut Cx,
     ) {
-        if self.can_perform_attack(m, who, t, cx.w) {
+        if self.can_perform_attack(m, cx.base, cx.synced.read(), who, t, cx.w) {
             self.reset_attack_cooldown(m);
             super::ai::do_hurt_target(m, who, cx);
-            let at = [m.core.position.x, m.core.position.y, m.core.position.z];
-            cx.events.push(MobEvent::Sound(sound, at, 1.0, 1.0));
+            let at = cx.base.position();
+            cx.events
+                .push(MobEvent::Sound(sound, [at.x, at.y, at.z], 1.0, 1.0));
         }
     }
     /// `MeleeAttackGoal.canPerformAttack`: the cooldown is over, the target is within melee
     /// range and in sight.
-    fn can_perform_attack(&self, m: &mut Mob, who: Who, t: &TargetInfo, w: &MobWorld) -> bool {
-        self.until_attack <= 0 && m.within_melee_range(w, t) && m.sees(w, who)
+    fn can_perform_attack(
+        &self,
+        m: &mut Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        who: Who,
+        t: &TargetInfo,
+        w: &MobWorld,
+    ) -> bool {
+        self.until_attack <= 0 && m.within_melee_range(base, synced, w, t) && m.sees(base, w, who)
     }
     /// `MeleeAttackGoal.resetAttackCooldown`: the adult's interval, or the baby's when it
     /// has one.
@@ -126,8 +135,14 @@ impl Goal for MeleeAttack {
         if !t.alive {
             return false;
         }
-        let path = m.create_path_to_entity(cx.w, [t.position.x, t.position.y, t.position.z], 0);
-        let ok = path.is_some() || m.within_melee_range(cx.w, &t);
+        let path = m.create_path_to_entity(
+            cx.base,
+            cx.synced.read(),
+            cx.w,
+            [t.position.x, t.position.y, t.position.z],
+            0,
+        );
+        let ok = path.is_some() || m.within_melee_range(cx.base, cx.synced.read(), cx.w, &t);
         m.ai.pending_path = path;
         ok
     }
@@ -157,8 +172,8 @@ impl Goal for MeleeAttack {
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         let path = m.ai.pending_path.take();
-        m.nav_move_to_path(cx.w, path, self.speed);
-        m.ai.aggressive = true;
+        m.nav_move_to_path(cx.base, cx.w, path, self.speed);
+        cx.synced.set_aggressive(true);
         self.recalc = 0;
         self.until_attack = 0;
         self.raise_arm = 0;
@@ -169,9 +184,9 @@ impl Goal for MeleeAttack {
             && t.is_player
             && t.creative
         {
-            m.set_ai_target(cx.w, None);
+            m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
         }
-        m.ai.aggressive = false;
+        cx.synced.set_aggressive(false);
         m.nav_stop();
         if self.polar_bear {
             super::polar_bear::set_standing(m, false);
@@ -196,19 +211,26 @@ impl Goal for MeleeAttack {
             + (t.position.y - self.path_target[1]).powi(2)
             + (t.position.z - self.path_target[2]).powi(2)
             >= 1.0;
-        if (self.follow_unseen || m.sees(cx.w, who))
+        if (self.follow_unseen || m.sees(cx.base, cx.w, who))
             && self.recalc <= 0
             && (self.path_target == [0.0; 3] || moved || m.random.next_float() < 0.05)
         {
             self.path_target = [t.position.x, t.position.y, t.position.z];
             self.recalc = 4 + m.random.next_int_bound(7).unwrap_or(0);
-            let d = m.distance_sqr(t.position);
+            let d = m.distance_sqr(cx.base, t.position);
             if d > 1024.0 {
                 self.recalc += 10;
             } else if d > 256.0 {
                 self.recalc += 5;
             }
-            if !m.nav_move_to_entity(cx.w, self.path_target, 0, self.speed) {
+            if !m.nav_move_to_entity(
+                cx.base,
+                cx.synced.read(),
+                cx.w,
+                self.path_target,
+                0,
+                self.speed,
+            ) {
                 self.recalc += 15;
             }
             self.recalc = adjusted(true, self.recalc);
@@ -231,7 +253,8 @@ impl Goal for MeleeAttack {
         }
         if self.zombie {
             self.raise_arm += 1;
-            m.ai.aggressive = self.raise_arm >= 5 && self.until_attack < adjusted(true, 20) / 2;
+            cx.synced
+                .set_aggressive(self.raise_arm >= 5 && self.until_attack < adjusted(true, 20) / 2);
         }
     }
 }
@@ -260,33 +283,30 @@ impl Goal for LeapAtTarget {
         let Some(t) = m.target_info(cx.w) else {
             return false;
         };
-        let d = m.distance_sqr(t.position);
-        if !(4.0..=16.0).contains(&d) || !m.ground.on_ground {
+        let d = m.distance_sqr(cx.base, t.position);
+        if !(4.0..=16.0).contains(&d) || !cx.base.flags.contains(BaseFlags::ON_GROUND) {
             return false;
         }
         self.target = [t.position.x, t.position.y, t.position.z];
         m.random.next_int_bound(reduced(5)).unwrap_or(1) == 0
     }
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        !m.ground.on_ground
+    fn can_continue(&mut self, _: &mut Mob, cx: &mut Cx) -> bool {
+        !cx.base.flags.contains(BaseFlags::ON_GROUND)
     }
     #[inline]
-    fn start(&mut self, m: &mut Mob, _: &mut Cx) {
-        let mut d = [
-            self.target[0] - m.core.position.x,
-            0.0,
-            self.target[2] - m.core.position.z,
-        ];
+    fn start(&mut self, _: &mut Mob, cx: &mut Cx) {
+        let at = cx.base.position();
+        let mut d = [self.target[0] - at.x, 0.0, self.target[2] - at.z];
         let len_sq = d[0] * d[0] + d[2] * d[2];
         if len_sq > 1.0e-7 {
             let l = len_sq.sqrt();
             d = [
-                d[0] / l * 0.4 + m.core.velocity.x * 0.2,
+                d[0] / l * 0.4 + cx.base.velocity.x * 0.2,
                 0.0,
-                d[2] / l * 0.4 + m.core.velocity.z * 0.2,
+                d[2] / l * 0.4 + cx.base.velocity.z * 0.2,
             ];
         }
-        m.core.velocity = Vec3::new(d[0], f64::from(self.yd), d[2]);
+        cx.base.velocity = Vec3::new(d[0], f64::from(self.yd), d[2]);
     }
 }

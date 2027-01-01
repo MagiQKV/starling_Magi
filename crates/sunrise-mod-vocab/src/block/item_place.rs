@@ -11,7 +11,7 @@
 use crate::HostTransaction;
 use crate::item::item_stack::{component_edits::edit_item_components, read_stack_view};
 use crate::{
-    BundleItems, Capability, Direction, ENTITY_ITEMS, EquipmentSlot, Hand, ITEMS,
+    BundleItems, Capability, Direction, ENTITY_ITEMS, EquipmentSlot, Hand, Host, ITEMS,
     ItemComponentEditor, ItemKey, ItemResource, ItemStack, ItemStackView, LevelRef, MenuRef,
     MenuSlotBacking, Overanswered, ResourceHandler, ServerHost, StackWriteError, StorageSlot,
     TransactionContext, TransactionError, backend_mut_of, backend_of,
@@ -399,7 +399,10 @@ pub struct ItemCapabilityKey<T: ?Sized + 'static> {
 
 /// What the game's answering provider needs from the place's read.
 pub(crate) enum ItemCapabilityDefault<T: ?Sized> {
-    Item(fn(&mut dyn ServerHost, &ItemPlace, ItemKey) -> Option<Box<T>>),
+    Item {
+        covers: fn(&dyn Host, ItemKey) -> bool,
+        provide: fn(&mut dyn ServerHost, &ItemPlace, ItemKey) -> Option<Box<T>>,
+    },
     Stack(fn(&mut dyn ServerHost, &ItemPlace, &ItemStack) -> Option<Box<T>>),
 }
 
@@ -410,6 +413,50 @@ impl<T: ?Sized + 'static> ItemCapabilityKey<T> {
             name,
             default: None,
             handler: PhantomData,
+        }
+    }
+
+    /// Whether an enabled provider in this installation or a type-only game default covers `item` without calling providers or inspecting a stack.
+    pub fn covers(&self, host: &dyn Host, item: ItemKey) -> bool {
+        let Some(id) = crate::content::registry_keys::item_id(item) else {
+            return false;
+        };
+        if let Some(installed) = crate::parts::installed() {
+            if installed
+                .keys
+                .item_capabilities
+                .get(self.name)
+                .and_then(|by_item| by_item.get(id))
+                .is_some_and(|providers| {
+                    providers.iter().any(|part| {
+                        crate::callback_owner::enabled(part.mod_index, &part.poisoned)
+                            && part
+                                .provider
+                                .get::<std::sync::Arc<crate::ItemProvider<T>>>()
+                                .is_some()
+                    })
+                })
+            {
+                return true;
+            }
+            if self.name == ITEM_ITEMS.name
+                && self.binding() == ITEM_ITEMS.binding()
+                && installed
+                    .keys
+                    .default_item_containers
+                    .get(id)
+                    .is_some_and(|providers| {
+                        providers.iter().any(|part| {
+                            crate::callback_owner::enabled(part.mod_index, &part.panicked)
+                        })
+                    })
+            {
+                return true;
+            }
+        }
+        match &self.default {
+            Some(ItemCapabilityDefault::Item { covers, .. }) => covers(host, item),
+            Some(ItemCapabilityDefault::Stack(_)) | None => false,
         }
     }
 }
@@ -1001,7 +1048,7 @@ impl ItemPlace {
             ItemPlace::MenuSlot { menu, .. } => {
                 let (handler, index) = match backing.ok_or(None)? {
                     MenuSlotBacking::Player(index) => {
-                        let player = menu.player.entity();
+                        let player = menu.player.body(host).ok_or(None)?.entity();
                         (player.capability(host, &ENTITY_ITEMS, ()), index)
                     }
                     MenuSlotBacking::BlockEntity { level, pos, slot } => {
@@ -1226,7 +1273,9 @@ impl ItemPlace {
                 },
                 |host| {
                     game = match &key.default {
-                        Some(ItemCapabilityDefault::Item(default)) => default(host, self, item),
+                        Some(ItemCapabilityDefault::Item { provide, .. }) => {
+                            provide(host, self, item)
+                        }
                         Some(ItemCapabilityDefault::Stack(default)) => projected
                             .as_ref()
                             .and_then(|stack| default(host, self, stack)),

@@ -12,15 +12,17 @@ impl crate::game::ServerGame<'_> {
     /// False for a player not here, or `colors` not 16384 long.
     pub(in crate::game) fn player_send_map(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         map_id: i32,
         colors: &[u8],
     ) -> bool {
         use sunrise_protocol::packets::play::{Clientbound, MapItemData, MapPatch};
-        if self.player_is_fake(player) != Some(false) || colors.len() != 128 * 128 {
+        if self.player_is_fake(lp, player) != Some(false) || colors.len() != 128 * 128 {
             return false;
         }
         self.native_send(
+            lp,
             player.fields().uuid,
             Clientbound::MapItemData(MapItemData {
                 map_id,

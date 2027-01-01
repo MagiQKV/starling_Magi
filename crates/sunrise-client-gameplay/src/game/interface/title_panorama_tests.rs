@@ -45,9 +45,10 @@ fn the_title_frame_draws_the_loaded_panorama() {
         let (_event_loop, window) = test_window([320, 240]);
         let renderer = game.new_renderer(window).unwrap();
         game.set_renderer(renderer);
-        game.show_title(title);
-
-        let [r, g, b] = corner_of(game, frame);
+        let [r, g, b] = game.with_here(|game, lp| {
+            game.show_title(lp, title);
+            corner_of(game, lp, frame)
+        });
         assert!(r > 0 && g == 0 && b == 0, "title corner was {r}, {g}, {b}");
     });
 }

@@ -3,11 +3,13 @@
 //! (`transport_items`); here the chest interaction animations, the idle head
 //! spin, and weathering until they turn into statues.
 use super::{
-    Mob, MobEvent, MobWorld,
+    Mob, MobEvent, MobSyncedRef, MobWorld,
     anim::{Poses, State},
     keyframes::Animation,
 };
+use crate::store::base::EntityBase;
 use std::collections::HashMap;
+use sunrise_core::geometry::trig::DEG_TO_RAD;
 use sunrise_core::random::RandomSource;
 
 // Copper golem state: `variant` the weathering (0 unaffected .. 3 oxidized),
@@ -69,18 +71,19 @@ pub fn sound(m: &Mob, what: &str) -> &'static str {
     }
 }
 /// `CopperGolem.setupAnimationStates` (client) and the sound of the head spin.
-pub fn ai_step(m: &mut Mob, _w: &MobWorld, events: &mut Vec<MobEvent>) {
-    if animate(m) {
-        let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+pub fn ai_step(m: &mut Mob, base: &EntityBase, _w: &MobWorld, events: &mut Vec<MobEvent>) {
+    if animate(m, base) {
+        let p = base.position();
+        let at = [p.x, p.y, p.z];
         events.push(MobEvent::LocalSound(sound(m, "spin"), at, 1.0, 1.0));
     }
 }
 /// `CopperGolem.setupAnimationStates`, for the server and a client alike;
 /// returns whether the head spin sound plays now (a client's sound is the
 /// server's `LocalSound`).
-pub fn animate(m: &mut Mob) -> bool {
+pub fn animate(m: &mut Mob, base: &EntityBase) -> bool {
     let mut spin = false;
-    let age = m.age as f32;
+    let age = base.tick_count as f32;
     let state = m.extra.variant3;
     let st = &mut m.anim.states;
     let interaction = |st: &mut [super::keyframes::AnimationState; 6], keep: usize| {
@@ -93,13 +96,14 @@ pub fn animate(m: &mut Mob) -> bool {
     match state {
         IDLE => {
             interaction(st, 0);
-            let tick = m.age as i32;
+            let tick = base.tick_count as i32;
             if m.extra.ints[0] == tick {
                 st[0].start(age);
             } else if m.extra.ints[0] == 0 {
                 // The client entity's own random, not the server's.
-                let mut r =
-                    sunrise_core::random::LegacyRandom::new(i64::from(m.core.id) ^ i64::from(tick));
+                let mut r = sunrise_core::random::LegacyRandom::new(
+                    i64::from(base.id.get()) ^ i64::from(tick),
+                );
                 m.extra.ints[0] = tick + 200 + r.next_int_bound(40).unwrap_or(0);
             }
             if tick == m.extra.ints[0] + 10 {
@@ -123,11 +127,13 @@ pub fn animate(m: &mut Mob) -> bool {
 /// (`MobEvent::BecomeStatue`, done by the host).
 pub fn update_weathering(
     m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
     w: &MobWorld,
     lr: &mut impl RandomSource,
     events: &mut Vec<MobEvent>,
 ) {
-    if !m.alive() || m.removed {
+    if !synced.alive() || base.is_removed() || synced.pending_removal().is_some() {
         return;
     }
     let now = w.game_time;
@@ -152,20 +158,21 @@ pub fn update_weathering(
         };
     }
     if fully {
+        let at = base.position();
         let p = [
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32,
-            m.core.position.z.floor() as i32,
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
         ];
         if w.facts.is_air(w.world.block(p[0], p[1], p[2])) && lr.next_float() <= 0.0058 {
-            events.push(MobEvent::BecomeStatue { mob: m.core.id });
+            events.push(MobEvent::BecomeStatue { mob: base.id.get() });
         }
     }
 }
 /// `CopperGolemModel.setupAnim`.
 pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Animation>) {
-    p.xrot("head", s.x_rot.to_radians());
-    p.yrot("head", s.y_rot.to_radians());
+    p.xrot("head", s.x_rot * DEG_TO_RAD);
+    p.yrot("head", s.y_rot * DEG_TO_RAD);
     let get = |n: &str| animations.get(&format!("CopperGolemAnimation.COPPER_GOLEM_{n}"));
     let holding = m.extra.main_hand_id().is_some() || m.extra.off_hand_id().is_some();
     if holding {

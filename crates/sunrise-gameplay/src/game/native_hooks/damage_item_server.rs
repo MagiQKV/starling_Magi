@@ -7,18 +7,26 @@ impl crate::game::ServerGame<'_> {
     /// part breaks it now (the vanilla break then runs where the wear lands).
     pub(in crate::game) fn damage_item_loss(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &ItemStack,
         loss: u32,
         wearer: Wearer,
     ) -> u32 {
         let entity = match wearer {
-            Wearer::Player => self.effect_living_ref(None),
-            Wearer::Living(id) => self.effect_living_ref(Some(id as i32)),
+            Wearer::Player => self.effect_living_ref(lp, None),
+            Wearer::Living(id) => self.effect_living_ref(lp, Some(id as i32)),
             Wearer::Nobody => None,
         };
         let mut points = loss.min(i32::MAX as u32) as i32;
         let (mut canceled, mut break_now) = (false, false);
-        self.native_damage_item(stack, entity, &mut points, &mut canceled, &mut break_now);
+        self.native_damage_item(
+            lp,
+            stack,
+            entity,
+            &mut points,
+            &mut canceled,
+            &mut break_now,
+        );
         if break_now {
             let max = stack.max_damage(self.items().get(&stack.item));
             let damage = stack.damage.min(i32::MAX as u32) as i32;

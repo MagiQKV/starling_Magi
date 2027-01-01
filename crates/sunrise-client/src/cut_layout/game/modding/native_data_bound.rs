@@ -40,8 +40,10 @@ pub(crate) mod tests {
         let reload = TagsUpdateCause::ServerDataLoad { reload: true };
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                heard.lock().unwrap().clear();
-                game.announce_data_bound(reload);
+                game.with_turn(|game, lp| {
+                    heard.lock().unwrap().clear();
+                    game.announce_data_bound(lp, reload);
+                });
             });
         });
         assert_eq!(
@@ -66,33 +68,40 @@ pub(crate) mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                let scratch = tempfile::tempdir().unwrap();
-                let registry = Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla());
-                let create = sunrise_sim::world_options::WorldOptions::default();
-                let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
-                    "defaults",
-                    Some("defaults"),
-                    Some(1),
-                    true,
-                    Some(&create),
-                    registry.clone(),
-                )
-                .unwrap();
-                request.save_root = scratch.path().to_owned();
-                let loader = sunrise_gameplay::game::world_loading::WorldLoader::start(
-                    request,
-                    game.res.clone(),
-                    game.pack.clone(),
-                    game.options.clone(),
-                    Arc::new(sunrise_world::datafix::progress::UpgradeProgress::new()),
-                )
-                .unwrap();
-                let prepared = game.prepare_early_game_rules(loader).unwrap();
-                game.finish_open_world(prepared).unwrap();
+                game.with_turn(|game, lp| {
+                    let scratch = tempfile::tempdir().unwrap();
+                    let registry = Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla());
+                    let create = sunrise_sim::world_options::WorldOptions::default();
+                    let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
+                        "defaults",
+                        Some("defaults"),
+                        Some(1),
+                        true,
+                        Some(&create),
+                        registry.clone(),
+                    )
+                    .unwrap();
+                    request.save_root = scratch.path().to_owned();
+                    let loader = sunrise_gameplay::game::world_loading::WorldLoader::start(
+                        request,
+                        game.res.clone(),
+                        game.pack.clone(),
+                        game.options.clone(),
+                        Arc::new(sunrise_world::datafix::progress::UpgradeProgress::new()),
+                    )
+                    .unwrap();
+                    let prepared = game.prepare_early_game_rules(loader).unwrap();
+                    game.finish_open_world(lp, prepared).unwrap();
+                });
             });
             crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-                game.announce_data_bound(TagsUpdateCause::ClientPacketReceived {
-                    integrated_server: true,
+                game.with_here(|game, lp| {
+                    game.announce_data_bound(
+                        lp,
+                        TagsUpdateCause::ClientPacketReceived {
+                            integrated_server: true,
+                        },
+                    );
                 });
             });
         });
@@ -162,23 +171,25 @@ pub(crate) mod tests {
         let mods = vec![ModEntry::new("login_probe", Box::new(Both(heard.clone())))].into();
         mod_platform::testing::with_mods(mods, || {
             crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-                // A client's view of a server's tags: the login applies them.
-                let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-                game.connect_local(pipe, "BoundLogin").unwrap();
-                let builtin = game.client.remote.as_ref().unwrap().builtin.clone();
-                let id = |name: &str| builtin.get("minecraft:item").unwrap().id(name).unwrap();
-                let registries = UpdateTags {
-                    registries: vec![RegistryTags {
-                        registry: "minecraft:item".into(),
-                        tags: vec![TagEntry {
-                            name: "test:items".into(),
-                            ids: vec![id("minecraft:stick")],
+                game.with_here(|game, lp| {
+                    // A client's view of a server's tags: the login applies them.
+                    let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
+                    game.connect_local(lp, pipe, "BoundLogin").unwrap();
+                    let builtin = game.client.remote.as_ref().unwrap().builtin.clone();
+                    let id = |name: &str| builtin.get("minecraft:item").unwrap().id(name).unwrap();
+                    let registries = UpdateTags {
+                        registries: vec![RegistryTags {
+                            registry: "minecraft:item".into(),
+                            tags: vec![TagEntry {
+                                name: "test:items".into(),
+                                ids: vec![id("minecraft:stick")],
+                            }],
                         }],
-                    }],
-                };
-                heard.lock().unwrap().clear();
-                game.handle_packet(login_packet()).unwrap();
-                game.handle_packet(C::UpdateTags(registries)).unwrap();
+                    };
+                    heard.lock().unwrap().clear();
+                    game.handle_packet(lp, login_packet()).unwrap();
+                    game.handle_packet(lp, C::UpdateTags(registries)).unwrap();
+                });
             });
         });
         assert_eq!(*heard.lock().unwrap(), ["bound", "tags"]);

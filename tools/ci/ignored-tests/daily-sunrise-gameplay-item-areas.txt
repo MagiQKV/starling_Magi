@@ -1,0 +1,2 @@
+# Daily-lane tests (PACKAGE TEST TARGET daily REASON; exact sorted libtest identities, checked in CI).
+sunrise-gameplay game::server_side::mob_looting::tests::equip_hook_moving_a_far_drop_near_leaves_it_for_the_next_pass lib daily resources

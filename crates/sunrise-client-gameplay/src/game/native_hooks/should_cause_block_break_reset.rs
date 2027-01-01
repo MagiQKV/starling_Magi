@@ -10,10 +10,11 @@ impl crate::game::ClientGame<'_> {
     #[inline(never)]
     pub(in crate::game) fn native_should_cause_block_break_reset(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: &ItemStack,
         held: Option<&ItemStack>,
         reset: &mut bool,
     ) {
-        self.fire_should_cause_block_break_reset(stack, held, reset);
+        self.fire_should_cause_block_break_reset(lp, stack, held, reset);
     }
 }

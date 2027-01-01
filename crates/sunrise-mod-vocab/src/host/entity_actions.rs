@@ -29,7 +29,7 @@ pub trait EntityActionsBackendMut {
     /// level in place (a player in another level included: that level is
     /// parked while the hook runs), and on a client.
     /// During a guest's turn, live players (the acting one included) can run it
-    /// and are reachable; displaced outer players are neither, as on
+    /// and are reachable; suspended players are neither, as on
     /// `Commands::run_command`.
     fn entity_run_command(
         &mut self,

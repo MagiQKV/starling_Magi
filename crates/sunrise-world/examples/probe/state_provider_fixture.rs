@@ -450,6 +450,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         rules: survival_definitions,
         ignition_odds: serde_json::from_value(extra["ignition_odds"].clone())?,
         fence_gates: serde_json::from_value(extra["fence_gates"].clone())?,
+        ..Default::default()
     };
     let survival = BlockSurvivalRegistry::new(
         &registry,

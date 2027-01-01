@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     entity_nbt,
-    join_seq::{JoinList, Joined},
     mobs::Mob,
     projectiles::{Projectile, ProjectileKind},
 };
@@ -23,15 +22,14 @@ static VALUE: AttachmentType<i32> = AttachmentType {
     sync_codec: None,
 };
 
-fn exercise<T: Clone + Joined + HasAttachmentLifetime>(template: T) {
+fn exercise<T: Clone + HasAttachmentLifetime>(template: T) {
     for removal in ["retain", "clear", "drain", "owned_vec", "overwrite"] {
         let index = Arc::new(Mutex::new(AttachmentIndex::default()));
         let mut map = Attachments::default();
         VALUE.set(&mut map, Holder::Level, 10).unwrap();
         let mut entity = template.clone();
         *entity.attachment_lifetime() = AttachmentLifetime::new(map.bind_index(&index, 1u32));
-        let mut list = JoinList::<T>::default();
-        list.push(entity);
+        let list = vec![entity];
         let snapshot = || {
             index
                 .lock()
@@ -43,8 +41,7 @@ fn exercise<T: Clone + Joined + HasAttachmentLifetime>(template: T) {
         drop(list.clone());
         assert_eq!(snapshot().len(), 1);
         let old = snapshot();
-        let moved: Vec<T> = list.into_iter().collect();
-        let mut list: JoinList<T> = moved.into_iter().collect();
+        let mut list: Vec<T> = list.into_iter().collect();
         VALUE.set(&mut map, Holder::Level, 20).unwrap();
         assert_eq!(snapshot()[0].entry.read(&VALUE), Ok(&20));
         match removal {
@@ -83,13 +80,11 @@ fn reusable_entity_lifetimes_cover_clone_moves_and_vec_destruction() {
             ]),
         ),
     ]);
-    exercise(entity_nbt::item_entity_from_nbt(&saved, 1, 0.0).unwrap());
-    exercise(entity_nbt::orbs_from_nbt(&saved).pop().unwrap());
-    exercise(ArmorStand::new(1, Vec3::ZERO, 0.0));
+    exercise(entity_nbt::item_entity_from_nbt(&saved, Vec3::ZERO, 0.0).unwrap());
+    exercise(ExperienceOrb::new(Vec3::ZERO, 1));
+    exercise(ArmorStand::new(Vec3::ZERO, 0.0));
     exercise(Painting {
         attachment_lifetime: Default::default(),
-        join: Default::default(),
-        id: 1,
         pos: [0; 3],
         facing: 0,
         variant: Some("minecraft:kebab".into()),
@@ -99,14 +94,9 @@ fn reusable_entity_lifetimes_cover_clone_moves_and_vec_destruction() {
         check_interval: 0,
         ticks: 0,
     });
-    exercise(entity_nbt::cushion_from_nbt(&saved, 1).unwrap());
-    exercise(entity_nbt::item_frame_from_nbt(&saved, 1).unwrap());
-    exercise(Mob::new(
-        1,
-        crate::mobs::sensor_scan_tests::kind(),
-        Vec3::ZERO,
-        0.0,
-    ));
+    exercise(entity_nbt::cushion_from_nbt(&saved).unwrap());
+    exercise(entity_nbt::item_frame_from_nbt(&saved).unwrap());
+    exercise(Mob::new(crate::mobs::sensor_scan_tests::kind(), 0.0));
     exercise(Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None));
 }
 

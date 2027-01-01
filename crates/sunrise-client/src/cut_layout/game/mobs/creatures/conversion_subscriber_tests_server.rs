@@ -1,8 +1,10 @@
-use mod_api::{self, Hooks, LivingConversionPostEvent, ModEntry, ServerHost};
+use mod_api::{self, EntityId, Hooks, LivingConversionPostEvent, ModEntry, ServerHost};
 use std::sync::Arc;
 use std::sync::Mutex;
 use sunrise_core::geometry::Vec3;
 use sunrise_sim::mobs::Mob;
+use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+use sunrise_sim::store::cold::ColdBase;
 
 #[test]
 #[ignore = "daily"]
@@ -31,36 +33,45 @@ fn post_only_listener_is_subscribed_without_a_pre_listener() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         super::super::native_entity_refs::tests::with_game(|game| {
-            let zombie = game
-                .res
-                .mob_types()
-                .get("minecraft:zombie")
-                .unwrap()
-                .clone();
-            for _ in 0..2 {
-                game.server.next_entity += 1;
-                let from = Mob::new(
-                    game.server.next_entity,
-                    zombie.clone(),
-                    Vec3::new(0.5, 64.0, 0.5),
-                    0.0,
-                );
-                let converted = game
-                    .convert_to(
-                        &from,
-                        "minecraft:drowned",
-                        sunrise_sim::mobs::conversion::Params::KEEP_ALL,
-                        false,
-                        |_, _| {},
-                    )
-                    .unwrap();
-                let events = seen.lock().unwrap();
-                assert_eq!(events.last(), Some(&(from.core.id, converted)));
-            }
-            assert!(!mod_api::__private::listened(
-                mod_api::HookId::LivingConversionPre
-            ));
-            assert_eq!(seen.lock().unwrap().len(), 2);
+            game.with_turn(|game, lp| {
+                let zombie = game
+                    .res
+                    .mob_types()
+                    .get("minecraft:zombie")
+                    .unwrap()
+                    .clone();
+                for _ in 0..2 {
+                    game.server.next_entity += 1;
+                    let id = game.server.next_entity;
+                    let mob = Mob::new(zombie.clone(), 0.0);
+                    let base = EntityBase::new(
+                        EntityId::new(id).unwrap(),
+                        mob.kind.type_key,
+                        [0, 0, 0, id as i32],
+                        Vec3::new(0.5, 64.0, 0.5),
+                        DEFAULT_MAX_AIR,
+                    );
+                    let key = game.admit_new_mob(lp, base, ColdBase::new(), mob);
+                    let from = lp.common.lv.bodies.mobs.get(key).unwrap().clone();
+                    let converted = game
+                        .convert_to(
+                            lp,
+                            key,
+                            &from,
+                            "minecraft:drowned",
+                            sunrise_sim::mobs::conversion::Params::KEEP_ALL,
+                            false,
+                            |_, _lp, _| {},
+                        )
+                        .unwrap();
+                    let events = seen.lock().unwrap();
+                    assert_eq!(events.last(), Some(&(id, converted)));
+                }
+                assert!(!mod_api::__private::listened(
+                    mod_api::HookId::LivingConversionPre
+                ));
+                assert_eq!(seen.lock().unwrap().len(), 2);
+            });
         });
     });
 }

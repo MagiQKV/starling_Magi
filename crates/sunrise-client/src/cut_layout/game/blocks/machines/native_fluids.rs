@@ -98,11 +98,13 @@ pub(crate) mod tests {
                     .prepared()
                     .to_path_buf();
             with_game_at(root, |game| {
+                game.with_turn(|game, lp| {
                 game.options.dedicated = Some(Vec::new());
-                game.world
+                lp.common.lv
+                    .world
                     .chunks
                     .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let level = game.level("minecraft:overworld").unwrap();
+                let level = game.level(lp, "minecraft:overworld").unwrap();
                 let flags = BlockUpdateFlags::NEIGHBORS;
                 let block = |game: &sunrise_gameplay::game::ServerGame<'_>,
                              name: &str,
@@ -179,94 +181,95 @@ pub(crate) mod tests {
                 let mut handler = None;
                 for (n, held) in [(1, 1000), (2, 2000), (3, 3000)] {
                     let cauldron = block(game, "minecraft:powder_snow_cauldron", Some(n));
-                    assert_eq!(game.level_set_block(level, pos, cauldron, flags), Ok(true));
+                    assert_eq!(game.level_set_block(lp, level, pos, cauldron, flags), Ok(true));
                     // The handler is the position's: one answers every cauldron there.
                     let handler = handler
-                        .get_or_insert_with(|| level.capability(game, &FLUIDS, pos, None).unwrap());
-                    assert_eq!(handler.size(game), 1);
-                    assert_eq!(handler.resource(game, 0), Some(syrup.clone()));
-                    assert_eq!(handler.amount(game, 0), held);
-                    assert_eq!(handler.capacity(game, 0, Some(&syrup)), 3000);
-                    assert_eq!(handler.capacity(game, 0, Some(&water)), 1000);
+                        .get_or_insert_with(|| level.capability(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, &FLUIDS, pos, None).unwrap());
+                    assert_eq!(handler.size(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }), 1);
+                    assert_eq!(handler.resource(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0), Some(syrup.clone()));
+                    assert_eq!(handler.amount(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0), held);
+                    assert_eq!(handler.capacity(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0, Some(&syrup)), 3000);
+                    assert_eq!(handler.capacity(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0, Some(&water)), 1000);
                 }
                 let handler = handler.unwrap();
-                let extract = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                let extract = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
                                resource: &FluidResource,
                                amount| {
-                    game.storage_transaction(|host, tx| {
-                        handler.extract_at(host, tx, 0, resource, amount)
+                    game.storage_transaction(lp, |host, lp, tx| {
+                        handler.extract_at(&mut sunrise_gameplay::game::server_side::ServerAt { g: host, lp }, tx, 0, resource, amount)
                     })
                     .unwrap()
                 };
-                let insert = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                let insert = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
                               resource: &FluidResource,
                               amount| {
-                    game.storage_transaction(|host, tx| {
-                        handler.insert_at(host, tx, 0, resource, amount)
+                    game.storage_transaction(lp, |host, lp, tx| {
+                        handler.insert_at(&mut sunrise_gameplay::game::server_side::ServerAt { g: host, lp }, tx, 0, resource, amount)
                     })
                     .unwrap()
                 };
-                let at = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                    game.world.block(pos[0], pos[1], pos[2])
+                let at = |_game: &sunrise_gameplay::game::ServerGame<'_>, lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                    lp.common.lv.world.block(pos[0], pos[1], pos[2])
                 };
                 // A drain takes whole levels: 1500 mB asked takes one level, 999 none, and the
                 // last level leaves an empty cauldron.
-                assert_eq!(extract(game, &syrup, 1500), 1000);
+                assert_eq!(extract(game, lp, &syrup, 1500), 1000);
                 assert_eq!(
-                    at(game),
+                    at(game, lp),
                     block(game, "minecraft:powder_snow_cauldron", Some(2))
                 );
-                assert_eq!(extract(game, &syrup, 999), 0);
-                assert_eq!(extract(game, &water, 1000), 0);
+                assert_eq!(extract(game, lp, &syrup, 999), 0);
+                assert_eq!(extract(game, lp, &water, 1000), 0);
                 assert_eq!(
-                    at(game),
+                    at(game, lp),
                     block(game, "minecraft:powder_snow_cauldron", Some(2))
                 );
-                assert_eq!(extract(game, &syrup, 2000), 2000);
-                assert_eq!(at(game), block(game, "minecraft:cauldron", None));
-                assert_eq!(handler.resource(game, 0), None);
-                assert_eq!(handler.amount(game, 0), 0);
+                assert_eq!(extract(game, lp, &syrup, 2000), 2000);
+                assert_eq!(at(game, lp), block(game, "minecraft:cauldron", None));
+                assert_eq!(handler.resource(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0), None);
+                assert_eq!(handler.amount(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0), 0);
                 // An empty cauldron filled with syrup becomes the syrup cauldron at the level
                 // the amount reaches; honey has no content and goes nowhere.
-                assert_eq!(insert(game, &resource("cauldron_test:honey"), 3000), 0);
-                assert_eq!(at(game), block(game, "minecraft:cauldron", None));
-                assert_eq!(insert(game, &syrup, 2500), 2000);
+                assert_eq!(insert(game, lp, &resource("cauldron_test:honey"), 3000), 0);
+                assert_eq!(at(game, lp), block(game, "minecraft:cauldron", None));
+                assert_eq!(insert(game, lp, &syrup, 2500), 2000);
                 assert_eq!(
-                    at(game),
+                    at(game, lp),
                     block(game, "minecraft:powder_snow_cauldron", Some(2))
                 );
-                assert_eq!(insert(game, &water, 1000), 0);
-                assert_eq!(insert(game, &syrup, 1000), 1000);
+                assert_eq!(insert(game, lp, &water, 1000), 0);
+                assert_eq!(insert(game, lp, &syrup, 1000), 1000);
                 assert_eq!(
-                    at(game),
+                    at(game, lp),
                     block(game, "minecraft:powder_snow_cauldron", Some(3))
                 );
-                assert_eq!(insert(game, &syrup, 1000), 0);
+                assert_eq!(insert(game, lp, &syrup, 1000), 0);
 
                 // Water and lava answer exactly as before: water by thirds of a bucket, the
                 // top third 334 mB, lava a bucket only whole, and syrup into neither.
-                assert_eq!(extract(game, &syrup, 3000), 3000);
-                assert_eq!(insert(game, &water, 500), 333);
-                assert_eq!(at(game), block(game, "minecraft:water_cauldron", Some(1)));
-                assert_eq!(insert(game, &syrup, 1000), 0);
-                assert_eq!(insert(game, &water, 1000), 667);
-                assert_eq!(at(game), block(game, "minecraft:water_cauldron", Some(3)));
-                assert_eq!(handler.resource(game, 0), Some(water.clone()));
-                assert_eq!(handler.amount(game, 0), 1000);
-                assert_eq!(extract(game, &water, 500), 334);
-                assert_eq!(at(game), block(game, "minecraft:water_cauldron", Some(2)));
-                assert_eq!(extract(game, &water, 1000), 666);
-                assert_eq!(at(game), block(game, "minecraft:cauldron", None));
-                assert_eq!(insert(game, &lava, 999), 0);
-                assert_eq!(insert(game, &lava, 1500), 1000);
-                assert_eq!(at(game), block(game, "minecraft:lava_cauldron", None));
-                assert_eq!(handler.resource(game, 0), Some(lava.clone()));
-                assert_eq!(handler.amount(game, 0), 1000);
-                assert_eq!(handler.capacity(game, 0, Some(&lava)), 1000);
-                assert_eq!(insert(game, &syrup, 1000), 0);
-                assert_eq!(extract(game, &lava, 999), 0);
-                assert_eq!(extract(game, &lava, 1000), 1000);
-                assert_eq!(at(game), block(game, "minecraft:cauldron", None));
+                assert_eq!(extract(game, lp, &syrup, 3000), 3000);
+                assert_eq!(insert(game, lp, &water, 500), 333);
+                assert_eq!(at(game, lp), block(game, "minecraft:water_cauldron", Some(1)));
+                assert_eq!(insert(game, lp, &syrup, 1000), 0);
+                assert_eq!(insert(game, lp, &water, 1000), 667);
+                assert_eq!(at(game, lp), block(game, "minecraft:water_cauldron", Some(3)));
+                assert_eq!(handler.resource(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0), Some(water.clone()));
+                assert_eq!(handler.amount(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0), 1000);
+                assert_eq!(extract(game, lp, &water, 500), 334);
+                assert_eq!(at(game, lp), block(game, "minecraft:water_cauldron", Some(2)));
+                assert_eq!(extract(game, lp, &water, 1000), 666);
+                assert_eq!(at(game, lp), block(game, "minecraft:cauldron", None));
+                assert_eq!(insert(game, lp, &lava, 999), 0);
+                assert_eq!(insert(game, lp, &lava, 1500), 1000);
+                assert_eq!(at(game, lp), block(game, "minecraft:lava_cauldron", None));
+                assert_eq!(handler.resource(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0), Some(lava.clone()));
+                assert_eq!(handler.amount(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0), 1000);
+                assert_eq!(handler.capacity(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0, Some(&lava)), 1000);
+                assert_eq!(insert(game, lp, &syrup, 1000), 0);
+                assert_eq!(extract(game, lp, &lava, 999), 0);
+                assert_eq!(extract(game, lp, &lava, 1000), 1000);
+                assert_eq!(at(game, lp), block(game, "minecraft:cauldron", None));
+            });
             })
         });
     }
@@ -439,7 +442,7 @@ pub(crate) mod tests {
                         host,
                         &source,
                         &target,
-                        |_| true,
+                        |_, _| true,
                         300,
                         Some(tx)
                     )),
@@ -541,7 +544,7 @@ pub(crate) mod tests {
                         host,
                         &source,
                         &target,
-                        |_| true,
+                        |_, _| true,
                         500,
                         Some(tx)
                     )),
@@ -592,7 +595,7 @@ pub(crate) mod tests {
                         host,
                         &source,
                         &target,
-                        |resource| resource == &water,
+                        |_, resource| resource == &water,
                         200,
                         Some(tx)
                     )),

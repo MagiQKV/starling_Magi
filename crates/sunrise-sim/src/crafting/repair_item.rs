@@ -36,7 +36,7 @@ fn combine_repairable(ctx: &Context, stack: &ItemStack) -> bool {
 /// Says once per item that its `is_combine_repairable` parts answered `true` for a stack with
 /// no durability, which the crafting grid can't repair.
 fn refuse_no_durability(item: &str) {
-    static REFUSED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    static REFUSED: std::sync::Mutex<std::collections::BTreeSet<String>> = // LOOKUP
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     if REFUSED
         .lock()

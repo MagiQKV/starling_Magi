@@ -180,32 +180,34 @@ mod tests {
     #[ignore = "daily"]
     fn recipes_of_type_answers_vanilla_types_from_the_live_table() {
         with_game(|game| {
-            let smelting = game.recipes_of_type("minecraft:smelting").0;
-            let iron = smelting
-                .iter()
-                .find(|recipe| recipe.id == "minecraft:iron_ingot_from_smelting_raw_iron")
-                .expect("vanilla's smelting recipe of raw iron");
-            assert_eq!(iron.json["cookingtime"], 200);
-            assert_eq!(iron.cooking_time, Some(200));
-            assert_eq!(iron.experience, Some(0.7));
-            assert_eq!(iron.ingredients.len(), 1);
-            assert!(iron.ingredients[0].items.contains("minecraft:raw_iron"));
-            assert_eq!(iron.results[0].item.as_ref(), "minecraft:iron_ingot");
-            let shaped = game.recipes_of_type("minecraft:crafting").0;
-            let bucket = shaped
-                .iter()
-                .find(|recipe| recipe.id == "minecraft:bucket")
-                .expect("vanilla's bucket recipe");
-            assert_eq!(bucket.ingredients.len(), 3, "its pattern's three cells");
-            assert_eq!(bucket.results[0].item.as_ref(), "minecraft:bucket");
-            assert_eq!(bucket.cooking_time, None);
-            assert!(
-                !game
-                    .recipes_of_type("minecraft:campfire_cooking")
-                    .0
-                    .is_empty()
-            );
-            assert!(game.recipes_of_type("nope:missing").0.is_empty());
+            game.with_turn(|game, lp| {
+                let smelting = game.recipes_of_type(lp, "minecraft:smelting").0;
+                let iron = smelting
+                    .iter()
+                    .find(|recipe| recipe.id == "minecraft:iron_ingot_from_smelting_raw_iron")
+                    .expect("vanilla's smelting recipe of raw iron");
+                assert_eq!(iron.json["cookingtime"], 200);
+                assert_eq!(iron.cooking_time, Some(200));
+                assert_eq!(iron.experience, Some(0.7));
+                assert_eq!(iron.ingredients.len(), 1);
+                assert!(iron.ingredients[0].items.contains("minecraft:raw_iron"));
+                assert_eq!(iron.results[0].item.as_ref(), "minecraft:iron_ingot");
+                let shaped = game.recipes_of_type(lp, "minecraft:crafting").0;
+                let bucket = shaped
+                    .iter()
+                    .find(|recipe| recipe.id == "minecraft:bucket")
+                    .expect("vanilla's bucket recipe");
+                assert_eq!(bucket.ingredients.len(), 3, "its pattern's three cells");
+                assert_eq!(bucket.results[0].item.as_ref(), "minecraft:bucket");
+                assert_eq!(bucket.cooking_time, None);
+                assert!(
+                    !game
+                        .recipes_of_type(lp, "minecraft:campfire_cooking")
+                        .0
+                        .is_empty()
+                );
+                assert!(game.recipes_of_type(lp, "nope:missing").0.is_empty());
+            });
         });
     }
 
@@ -213,345 +215,368 @@ mod tests {
     #[ignore = "daily"]
     fn tag_and_fluid_reads_follow_vanilla_and_load_nothing() {
         with_game(|game| {
-            let dir =
-                std::env::temp_dir().join(format!("sunrise-tag-reads-{}", std::process::id()));
-            game.server.session_lock.0 =
-                Some(sunrise_sim::save::SessionLock::acquire(&dir).unwrap());
-            let registry = game.pack.assets.registry;
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let water = registry.default_state("minecraft:water").unwrap();
-            let slab = game
-                .block_state_id("minecraft:oak_slab[waterlogged=true]")
-                .unwrap();
-            let dry_slab = game.block_state_id("minecraft:oak_slab").unwrap();
-            let lava = registry.default_state("minecraft:lava").unwrap();
+            game.with_turn(|game, lp| {
+                let dir =
+                    std::env::temp_dir().join(format!("sunrise-tag-reads-{}", std::process::id()));
+                game.server
+                    .session
+                    .0
+                    .set_lock(sunrise_sim::save::SessionLock::acquire(&dir).unwrap());
+                let registry = game.pack.assets.registry;
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let water = registry.default_state("minecraft:water").unwrap();
+                let slab = game
+                    .block_state_id("minecraft:oak_slab[waterlogged=true]")
+                    .unwrap();
+                let dry_slab = game.block_state_id("minecraft:oak_slab").unwrap();
+                let lava = registry.default_state("minecraft:lava").unwrap();
 
-            // Members come in the tag file's order, in each registry, with or without the
-            // namespace; an unknown tag lists nothing.
-            let oak = [
-                "oak_log",
-                "oak_wood",
-                "stripped_oak_log",
-                "stripped_oak_wood",
-            ]
-            .map(|name| format!("minecraft:{name}"));
-            let engine_members = |registry, tag: &str| {
-                game.native_tag_items().map(|items| {
-                    items
-                        .tag_members(registry, &sunrise_command::args::normalized(tag))
-                        .unwrap_or_default()
-                        .to_vec()
-                })
-            };
-            for registry in [TagRegistry::Block, TagRegistry::Item] {
+                // Members come in the tag file's order, in each registry, with or without the
+                // namespace; an unknown tag lists nothing.
+                let oak = [
+                    "oak_log",
+                    "oak_wood",
+                    "stripped_oak_log",
+                    "stripped_oak_wood",
+                ]
+                .map(|name| format!("minecraft:{name}"));
+                let engine_members = |registry, tag: &str| {
+                    game.native_tag_items().map(|items| {
+                        items
+                            .tag_members(registry, &sunrise_command::args::normalized(tag))
+                            .unwrap_or_default()
+                            .to_vec()
+                    })
+                };
+                for registry in [TagRegistry::Block, TagRegistry::Item] {
+                    assert_eq!(
+                        engine_members(registry, "oak_logs").as_deref(),
+                        Some(&oak[..])
+                    );
+                }
+                {
+                    let host: &dyn mod_api::Host =
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
+                    let tags = host.tags();
+                    let oak_tag = tags
+                        .key(&mod_api::Identifier::parse("minecraft:oak_logs").unwrap())
+                        .unwrap()
+                        .typed();
+                    let mod_api::TagMembers::Members(keys) = tags.items(oak_tag) else {
+                        panic!("the oak logs tag is loaded");
+                    };
+                    assert_eq!(
+                        keys.into_iter()
+                            .map(|key| key.id(host))
+                            .collect::<Option<Vec<_>>>()
+                            .as_deref(),
+                        Some(&oak.each_ref().map(String::as_str)[..])
+                    );
+                    let item = host
+                        .item_key(&mod_api::Identifier::parse("minecraft:oak_log").unwrap())
+                        .unwrap();
+                    assert_eq!(tags.is_in_tag(item, oak_tag), Some(true));
+                }
                 assert_eq!(
-                    engine_members(registry, "oak_logs").as_deref(),
-                    Some(&oak[..])
+                    engine_members(TagRegistry::Fluid, "minecraft:water").unwrap(),
+                    ["minecraft:water", "minecraft:flowing_water"]
                 );
-            }
-            {
-                let host: &dyn mod_api::Host = game;
+                assert_eq!(
+                    engine_members(TagRegistry::Item, "nope:missing"),
+                    Some(Vec::new())
+                );
+
+                // A full block is one unit box, a bottom slab half of it, air none, and an id no
+                // state has is unknown.
+                use mod_api::HostBlockStates;
+                use sunrise_gameplay_common::game::api_values::TryIntoApi;
+                let stone_state = stone.try_into_api().unwrap();
+                let water_state = water.try_into_api().unwrap();
+                let slab_state = slab.try_into_api().unwrap();
+                let dry_slab_state = dry_slab.try_into_api().unwrap();
+                let lava_state = lava.try_into_api().unwrap();
+                let air_state = registry
+                    .default_state("minecraft:air")
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap();
+                let invalid_state =
+                    mod_api::__private::block_state_from_ordinal(stone_state.block(), u16::MAX);
+                {
+                    let host: &dyn mod_api::Host =
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
+                    let states = host.block_states();
+                    assert_eq!(
+                        stone_state.outline(&states),
+                        Some(&[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]][..])
+                    );
+                    assert_eq!(
+                        dry_slab_state.outline(&states),
+                        Some(&[[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]][..])
+                    );
+                    assert_eq!(air_state.outline(&states), Some(&[][..]));
+                    assert_eq!(invalid_state.outline(&states), None);
+                }
+
+                let stone_key = mod_platform::__private::part_tests::block_key("minecraft:stone");
+                assert_eq!(
+                    stone_key,
+                    mod_platform::__private::part_tests::block_key("stone")
+                );
+                let water_key = mod_api::__private::fluid_key("minecraft:water").unwrap();
+                let lava_key = mod_api::__private::fluid_key("minecraft:lava").unwrap();
+                let empty_key = mod_api::__private::fluid_key("minecraft:empty").unwrap();
+                let (base_stone_tag, logs_tag, water_tag) = {
+                    let host: &dyn mod_api::Host =
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
+                    let tags = host.tags();
+                    let key = |name| {
+                        tags.key(&mod_api::Identifier::parse(name).unwrap())
+                            .unwrap()
+                    };
+                    let base_stone_tag = key("minecraft:base_stone_overworld").typed();
+                    assert_eq!(base_stone_tag, key("base_stone_overworld").typed());
+                    let logs_tag = key("minecraft:logs").typed();
+                    let missing_tag = key("nope:missing").typed();
+                    let water_tag = key("minecraft:water").typed();
+                    assert_eq!(water_tag, key("water").typed());
+                    let lava_tag = key("minecraft:lava").typed();
+
+                    assert_eq!(stone_key.is_in_tag(tags, base_stone_tag), Some(true));
+                    assert_eq!(stone_key.is_in_tag(tags, logs_tag), Some(false));
+                    assert_eq!(stone_key.is_in_tag(tags, missing_tag), Some(false));
+
+                    assert_eq!(water_key.is_in_tag(tags, water_tag), Some(true));
+                    assert_eq!(water_key.is_in_tag(tags, lava_tag), Some(false));
+                    assert_eq!(lava_key.is_in_tag(tags, lava_tag), Some(true));
+                    assert_eq!(lava_key.is_in_tag(tags, water_tag), Some(false));
+                    assert_eq!(empty_key.is_in_tag(tags, water_tag), Some(false));
+                    (base_stone_tag, logs_tag, water_tag)
+                };
+
+                {
+                    let host: &dyn mod_api::Host =
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
+                    let states = host.block_states();
+                    assert_eq!(
+                        water_state.fluid_state(&states),
+                        api_fluid_state(EngineFluidState::WATER)
+                    );
+                    assert_eq!(
+                        water_state
+                            .fluid_state(&states)
+                            .unwrap()
+                            .is_in_tag(host.tags(), water_tag),
+                        Some(true)
+                    );
+                    assert_eq!(
+                        mod_api::__private::fluid_id(
+                            lava_state.fluid_state(&states).unwrap().fluid
+                        )
+                        .unwrap(),
+                        "minecraft:lava"
+                    );
+                    assert_eq!(
+                        slab_state.fluid_state(&states),
+                        api_fluid_state(EngineFluidState::WATER)
+                    );
+                    assert_eq!(
+                        dry_slab_state.fluid_state(&states),
+                        api_fluid_state(EngineFluidState::EMPTY)
+                    );
+                    assert_eq!(
+                        stone_state.fluid_state(&states),
+                        api_fluid_state(EngineFluidState::EMPTY)
+                    );
+                    assert_eq!(invalid_state.fluid_state(&states), None);
+                }
+
+                // The world holds a chunk with water in it; a neighbour is not loaded.
+                let mut chunk = Chunk::empty(0, 0);
+                chunk.set(1, 64, 1, slab.0);
+                lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let chunks = lp.common.lv.world.chunks.len();
+                assert_eq!(
+                    game.level_fluid_state(lp, level, [1, 64, 1]),
+                    api_fluid_state(EngineFluidState::WATER)
+                );
+                assert_eq!(
+                    game.level_fluid_state(lp, level, [2, 64, 1]),
+                    api_fluid_state(EngineFluidState::EMPTY)
+                );
+                assert_eq!(game.level_fluid_state(lp, level, [16, 64, 1]), None);
+                assert_eq!(game.level_fluid_state(lp, level, [1, 4000, 1]), None);
+                game.options.execution_role =
+                    sunrise_gameplay_common::game::execution_role::ExecutionRole::Client;
+                game.with_level(lp, |_, host, _| {
+                    // Not an authoritative level: tags are not the server's, so they read None.
+                    assert_eq!(stone_key.is_in_tag(host.tags(), base_stone_tag), None);
+                    assert_eq!(water_key.is_in_tag(host.tags(), water_tag), None);
+                    assert_eq!(
+                        host.fluid_state([1, 64, 1]),
+                        api_fluid_state(EngineFluidState::WATER)
+                    );
+                });
+                game.options.execution_role =
+                    sunrise_gameplay_common::game::execution_role::ExecutionRole::IntegratedServer;
+                game.options.dedicated = Some(Vec::new());
+                let bounds = game.level_height(lp, level).unwrap();
+                let stone = stone_state;
+                let slab = slab_state;
+                let invalid = invalid_state;
+                let parsed = game
+                    .block_state_id("minecraft:oak_slab[waterlogged=true]")
+                    .try_into_api()
+                    .unwrap();
+                let default = game
+                    .block_state_default(mod_platform::__private::part_tests::block_key(
+                        "minecraft:oak_slab",
+                    ))
+                    .try_into_api()
+                    .unwrap();
+                game.with_level(lp, |_, host, ticks| {
+                    assert_eq!(
+                        host.block_state_id("minecraft:oak_slab[waterlogged=true]"),
+                        parsed
+                    );
+                    assert_eq!(
+                        host.block_state_default(mod_platform::__private::part_tests::block_key(
+                            "minecraft:oak_slab"
+                        )),
+                        default
+                    );
+                    assert_eq!(host.block_state_id("minecraft:oak_slab[bad=true]"), None);
+
+                    let wrapped =
+                        sunrise_gameplay_common::game::mod_api_host::LevelTicks::new(&*host, ticks);
+                    assert_eq!(
+                        wrapped.block_state_id("minecraft:oak_slab[waterlogged=true]"),
+                        parsed
+                    );
+                    assert_eq!(
+                        wrapped.block_state_default(
+                            mod_platform::__private::part_tests::block_key("minecraft:oak_slab")
+                        ),
+                        default
+                    );
+                    assert_eq!(wrapped.block_state_id("minecraft:oak_slab[bad=true]"), None);
+                    assert_eq!(stone.is_in_tag(wrapped.tags(), base_stone_tag), Some(true));
+                    assert_eq!(water_key.is_in_tag(wrapped.tags(), water_tag), Some(true));
+
+                    assert_eq!(host.state_string(stone).as_deref(), Some("minecraft:stone"));
+                    assert!(
+                        host.state_string(slab)
+                            .unwrap()
+                            .contains("waterlogged=true")
+                    );
+                    assert_eq!(host.state_string(invalid), None);
+                    assert_eq!((host.min_y(), host.height()), bounds);
+                    assert_eq!(stone.is_in_tag(host.tags(), base_stone_tag), Some(true));
+                    assert_eq!(stone.is_in_tag(host.tags(), logs_tag), Some(false));
+                    assert_eq!(
+                        host.fluid_state([1, 64, 1]),
+                        api_fluid_state(EngineFluidState::WATER)
+                    );
+                    assert_eq!(host.fluid_state([16, 64, 1]), None);
+                    assert_eq!(
+                        slab.fluid_state(&host.block_states()),
+                        api_fluid_state(EngineFluidState::WATER)
+                    );
+                    assert_eq!(water_key.is_in_tag(host.tags(), water_tag), Some(true));
+                    assert_eq!(empty_key.is_in_tag(host.tags(), water_tag), Some(false));
+                });
+                {
+                    use mod_api::LevelHost;
+                    let (common, state) =
+                        sunrise_gameplay_common::game::SideGame::common_and_state_mut(game);
+                    let items = match (
+                        &common.server_items,
+                        sunrise_gameplay_common::game::Side::world_tables(state),
+                    ) {
+                        (Some(items), _) => &**items,
+                        (None, Some(tables)) => &tables.items,
+                        (None, None) => common.res.items(),
+                    };
+                    let damage_tags = sunrise_entity_data::damage::test_generation(&[]);
+                    let hit = sunrise_gameplay_common::game::native_hooks::HitLevel(
+                        sunrise_sim::health::DamageLevel::of(
+                            &mut lp.common.lv.world,
+                            common.level_data.game_time,
+                            common.pack.assets.registry,
+                            Some(items),
+                            Some(&common.pack.block_registries),
+                            &common.damage_hooks,
+                            &damage_tags,
+                            &sunrise_sim::mobs::EmptyRides,
+                        ),
+                    );
+                    assert_eq!(
+                        hit.block_state_id("minecraft:oak_slab[waterlogged=true]"),
+                        parsed
+                    );
+                    assert_eq!(
+                        hit.block_state_default(mod_platform::__private::part_tests::block_key(
+                            "minecraft:oak_slab"
+                        )),
+                        default
+                    );
+                    assert_eq!(hit.block_state_id("minecraft:oak_slab[bad=true]"), None);
+
+                    assert_eq!(hit.state_string(stone).as_deref(), Some("minecraft:stone"));
+                    assert!(hit.state_string(slab).unwrap().contains("waterlogged=true"));
+                    assert_eq!(hit.state_string(invalid), None);
+                    assert_eq!((hit.min_y(), hit.height()), bounds);
+                    assert_eq!(stone_key.is_in_tag(hit.tags(), base_stone_tag), Some(true));
+                    assert_eq!(water_key.is_in_tag(hit.tags(), water_tag), Some(true));
+                }
+                {
+                    use mod_api::LevelHost;
+                    let damage_tags = sunrise_entity_data::damage::test_generation(&[]);
+                    let hit = sunrise_gameplay_common::game::native_hooks::HitLevel(
+                        sunrise_sim::health::DamageLevel::of(
+                            &mut lp.common.lv.world,
+                            game.common.level_data.game_time,
+                            game.common.pack.assets.registry,
+                            None,
+                            None,
+                            &game.common.damage_hooks,
+                            &damage_tags,
+                            &sunrise_sim::mobs::EmptyRides,
+                        ),
+                    );
+                    assert_eq!(hit.block_state_id("minecraft:stone"), None);
+                    assert_eq!(
+                        hit.block_state_default(mod_platform::__private::part_tests::block_key(
+                            "minecraft:stone"
+                        )),
+                        None
+                    );
+                    assert_eq!(stone_key.is_in_tag(hit.tags(), logs_tag), None);
+                    assert_eq!(water_key.is_in_tag(hit.tags(), water_tag), None);
+                }
+                assert_eq!(
+                    lp.common.lv.world.chunks.len(),
+                    chunks,
+                    "nothing was loaded"
+                );
+                game.options.execution_role =
+                    sunrise_gameplay_common::game::execution_role::ExecutionRole::Client;
+                let host: &dyn mod_api::Host =
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
                 let tags = host.tags();
                 let oak_tag = tags
                     .key(&mod_api::Identifier::parse("minecraft:oak_logs").unwrap())
                     .unwrap()
                     .typed();
-                let mod_api::TagMembers::Members(keys) = tags.items(oak_tag) else {
-                    panic!("the oak logs tag is loaded");
-                };
-                assert_eq!(
-                    keys.into_iter()
-                        .map(|key| key.id(host))
-                        .collect::<Option<Vec<_>>>()
-                        .as_deref(),
-                    Some(&oak.each_ref().map(String::as_str)[..])
-                );
                 let item = host
                     .item_key(&mod_api::Identifier::parse("minecraft:oak_log").unwrap())
                     .unwrap();
-                assert_eq!(tags.is_in_tag(item, oak_tag), Some(true));
-            }
-            assert_eq!(
-                engine_members(TagRegistry::Fluid, "minecraft:water").unwrap(),
-                ["minecraft:water", "minecraft:flowing_water"]
-            );
-            assert_eq!(
-                engine_members(TagRegistry::Item, "nope:missing"),
-                Some(Vec::new())
-            );
-
-            // A full block is one unit box, a bottom slab half of it, air none, and an id no
-            // state has is unknown.
-            use mod_api::HostBlockStates;
-            use sunrise_gameplay_common::game::api_values::TryIntoApi;
-            let stone_state = stone.try_into_api().unwrap();
-            let water_state = water.try_into_api().unwrap();
-            let slab_state = slab.try_into_api().unwrap();
-            let dry_slab_state = dry_slab.try_into_api().unwrap();
-            let lava_state = lava.try_into_api().unwrap();
-            let air_state = registry
-                .default_state("minecraft:air")
-                .unwrap()
-                .try_into_api()
-                .unwrap();
-            let invalid_state =
-                mod_api::__private::block_state_from_ordinal(stone_state.block(), u16::MAX);
-            {
-                let host: &dyn mod_api::Host = game;
-                let states = host.block_states();
-                assert_eq!(
-                    stone_state.outline(&states),
-                    Some(&[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]][..])
-                );
-                assert_eq!(
-                    dry_slab_state.outline(&states),
-                    Some(&[[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]][..])
-                );
-                assert_eq!(air_state.outline(&states), Some(&[][..]));
-                assert_eq!(invalid_state.outline(&states), None);
-            }
-
-            let stone_key = mod_platform::__private::part_tests::block_key("minecraft:stone");
-            assert_eq!(
-                stone_key,
-                mod_platform::__private::part_tests::block_key("stone")
-            );
-            let water_key = mod_api::__private::fluid_key("minecraft:water").unwrap();
-            let lava_key = mod_api::__private::fluid_key("minecraft:lava").unwrap();
-            let empty_key = mod_api::__private::fluid_key("minecraft:empty").unwrap();
-            let (base_stone_tag, logs_tag, water_tag) = {
-                let host: &dyn mod_api::Host = game;
-                let tags = host.tags();
-                let key = |name| {
-                    tags.key(&mod_api::Identifier::parse(name).unwrap())
-                        .unwrap()
-                };
-                let base_stone_tag = key("minecraft:base_stone_overworld").typed();
-                assert_eq!(base_stone_tag, key("base_stone_overworld").typed());
-                let logs_tag = key("minecraft:logs").typed();
-                let missing_tag = key("nope:missing").typed();
-                let water_tag = key("minecraft:water").typed();
-                assert_eq!(water_tag, key("water").typed());
-                let lava_tag = key("minecraft:lava").typed();
-
-                assert_eq!(stone_key.is_in_tag(tags, base_stone_tag), Some(true));
-                assert_eq!(stone_key.is_in_tag(tags, logs_tag), Some(false));
-                assert_eq!(stone_key.is_in_tag(tags, missing_tag), Some(false));
-
-                assert_eq!(water_key.is_in_tag(tags, water_tag), Some(true));
-                assert_eq!(water_key.is_in_tag(tags, lava_tag), Some(false));
-                assert_eq!(lava_key.is_in_tag(tags, lava_tag), Some(true));
-                assert_eq!(lava_key.is_in_tag(tags, water_tag), Some(false));
-                assert_eq!(empty_key.is_in_tag(tags, water_tag), Some(false));
-                (base_stone_tag, logs_tag, water_tag)
-            };
-
-            {
-                let host: &dyn mod_api::Host = game;
-                let states = host.block_states();
-                assert_eq!(
-                    water_state.fluid_state(&states),
-                    api_fluid_state(EngineFluidState::WATER)
-                );
-                assert_eq!(
-                    water_state
-                        .fluid_state(&states)
-                        .unwrap()
-                        .is_in_tag(host.tags(), water_tag),
-                    Some(true)
-                );
-                assert_eq!(
-                    mod_api::__private::fluid_id(lava_state.fluid_state(&states).unwrap().fluid)
-                        .unwrap(),
-                    "minecraft:lava"
-                );
-                assert_eq!(
-                    slab_state.fluid_state(&states),
-                    api_fluid_state(EngineFluidState::WATER)
-                );
-                assert_eq!(
-                    dry_slab_state.fluid_state(&states),
-                    api_fluid_state(EngineFluidState::EMPTY)
-                );
-                assert_eq!(
-                    stone_state.fluid_state(&states),
-                    api_fluid_state(EngineFluidState::EMPTY)
-                );
-                assert_eq!(invalid_state.fluid_state(&states), None);
-            }
-
-            // The world holds a chunk with water in it; a neighbour is not loaded.
-            let mut chunk = Chunk::empty(0, 0);
-            chunk.set(1, 64, 1, slab.0);
-            game.world.chunks.insert((0, 0), Arc::new(chunk));
-            let level = game.level(game.dim.id()).unwrap();
-            let chunks = game.world.chunks.len();
-            assert_eq!(
-                game.level_fluid_state(level, [1, 64, 1]),
-                api_fluid_state(EngineFluidState::WATER)
-            );
-            assert_eq!(
-                game.level_fluid_state(level, [2, 64, 1]),
-                api_fluid_state(EngineFluidState::EMPTY)
-            );
-            assert_eq!(game.level_fluid_state(level, [16, 64, 1]), None);
-            assert_eq!(game.level_fluid_state(level, [1, 4000, 1]), None);
-            game.options.execution_role =
-                sunrise_gameplay_common::game::execution_role::ExecutionRole::Client;
-            game.with_level(|_, host, _| {
-                // Not an authoritative level: tags are not the server's, so they read None.
-                assert_eq!(stone_key.is_in_tag(host.tags(), base_stone_tag), None);
-                assert_eq!(water_key.is_in_tag(host.tags(), water_tag), None);
-                assert_eq!(
-                    host.fluid_state([1, 64, 1]),
-                    api_fluid_state(EngineFluidState::WATER)
-                );
+                assert_eq!(tags.items(oak_tag), mod_api::TagMembers::Unavailable);
+                assert_eq!(tags.is_in_tag(item, oak_tag), None);
+                game.server.session.0.clear_lock();
+                let _ = std::fs::remove_dir_all(dir);
             });
-            game.options.execution_role =
-                sunrise_gameplay_common::game::execution_role::ExecutionRole::IntegratedServer;
-            game.options.dedicated = Some(Vec::new());
-            let bounds = game.level_height(level).unwrap();
-            let stone = stone_state;
-            let slab = slab_state;
-            let invalid = invalid_state;
-            let parsed = game
-                .block_state_id("minecraft:oak_slab[waterlogged=true]")
-                .try_into_api()
-                .unwrap();
-            let default = game
-                .block_state_default(mod_platform::__private::part_tests::block_key(
-                    "minecraft:oak_slab",
-                ))
-                .try_into_api()
-                .unwrap();
-            game.with_level(|_, host, ticks| {
-                assert_eq!(
-                    host.block_state_id("minecraft:oak_slab[waterlogged=true]"),
-                    parsed
-                );
-                assert_eq!(
-                    host.block_state_default(mod_platform::__private::part_tests::block_key(
-                        "minecraft:oak_slab"
-                    )),
-                    default
-                );
-                assert_eq!(host.block_state_id("minecraft:oak_slab[bad=true]"), None);
-
-                let wrapped =
-                    sunrise_gameplay_common::game::mod_api_host::LevelTicks::new(&*host, ticks);
-                assert_eq!(
-                    wrapped.block_state_id("minecraft:oak_slab[waterlogged=true]"),
-                    parsed
-                );
-                assert_eq!(
-                    wrapped.block_state_default(mod_platform::__private::part_tests::block_key(
-                        "minecraft:oak_slab"
-                    )),
-                    default
-                );
-                assert_eq!(wrapped.block_state_id("minecraft:oak_slab[bad=true]"), None);
-                assert_eq!(stone.is_in_tag(wrapped.tags(), base_stone_tag), Some(true));
-                assert_eq!(water_key.is_in_tag(wrapped.tags(), water_tag), Some(true));
-
-                assert_eq!(host.state_string(stone).as_deref(), Some("minecraft:stone"));
-                assert!(
-                    host.state_string(slab)
-                        .unwrap()
-                        .contains("waterlogged=true")
-                );
-                assert_eq!(host.state_string(invalid), None);
-                assert_eq!((host.min_y(), host.height()), bounds);
-                assert_eq!(stone.is_in_tag(host.tags(), base_stone_tag), Some(true));
-                assert_eq!(stone.is_in_tag(host.tags(), logs_tag), Some(false));
-                assert_eq!(
-                    host.fluid_state([1, 64, 1]),
-                    api_fluid_state(EngineFluidState::WATER)
-                );
-                assert_eq!(host.fluid_state([16, 64, 1]), None);
-                assert_eq!(
-                    slab.fluid_state(&host.block_states()),
-                    api_fluid_state(EngineFluidState::WATER)
-                );
-                assert_eq!(water_key.is_in_tag(host.tags(), water_tag), Some(true));
-                assert_eq!(empty_key.is_in_tag(host.tags(), water_tag), Some(false));
-            });
-            {
-                use mod_api::LevelHost;
-                let (common, state) =
-                    sunrise_gameplay_common::game::SideGame::common_and_state_mut(game);
-                let items = match (
-                    &common.server_items,
-                    sunrise_gameplay_common::game::Side::world_tables(state),
-                ) {
-                    (Some(items), _) => &**items,
-                    (None, Some(tables)) => &tables.items,
-                    (None, None) => common.res.items(),
-                };
-                let hit = sunrise_gameplay_common::game::native_hooks::HitLevel(
-                    sunrise_sim::health::DamageLevel::of(
-                        &mut common.world,
-                        common.pack.assets.registry,
-                        Some(items),
-                        Some(&common.pack.block_registries),
-                        &common.damage_hooks,
-                    ),
-                );
-                assert_eq!(
-                    hit.block_state_id("minecraft:oak_slab[waterlogged=true]"),
-                    parsed
-                );
-                assert_eq!(
-                    hit.block_state_default(mod_platform::__private::part_tests::block_key(
-                        "minecraft:oak_slab"
-                    )),
-                    default
-                );
-                assert_eq!(hit.block_state_id("minecraft:oak_slab[bad=true]"), None);
-
-                assert_eq!(hit.state_string(stone).as_deref(), Some("minecraft:stone"));
-                assert!(hit.state_string(slab).unwrap().contains("waterlogged=true"));
-                assert_eq!(hit.state_string(invalid), None);
-                assert_eq!((hit.min_y(), hit.height()), bounds);
-                assert_eq!(stone_key.is_in_tag(hit.tags(), base_stone_tag), Some(true));
-                assert_eq!(water_key.is_in_tag(hit.tags(), water_tag), Some(true));
-            }
-            {
-                use mod_api::LevelHost;
-                let hit = sunrise_gameplay_common::game::native_hooks::HitLevel(
-                    sunrise_sim::health::DamageLevel::of(
-                        &mut game.common.world,
-                        game.common.pack.assets.registry,
-                        None,
-                        None,
-                        &game.common.damage_hooks,
-                    ),
-                );
-                assert_eq!(hit.block_state_id("minecraft:stone"), None);
-                assert_eq!(
-                    hit.block_state_default(mod_platform::__private::part_tests::block_key(
-                        "minecraft:stone"
-                    )),
-                    None
-                );
-                assert_eq!(stone_key.is_in_tag(hit.tags(), logs_tag), None);
-                assert_eq!(water_key.is_in_tag(hit.tags(), water_tag), None);
-            }
-            assert_eq!(game.world.chunks.len(), chunks, "nothing was loaded");
-            game.options.execution_role =
-                sunrise_gameplay_common::game::execution_role::ExecutionRole::Client;
-            let host: &dyn mod_api::Host = game;
-            let tags = host.tags();
-            let oak_tag = tags
-                .key(&mod_api::Identifier::parse("minecraft:oak_logs").unwrap())
-                .unwrap()
-                .typed();
-            let item = host
-                .item_key(&mod_api::Identifier::parse("minecraft:oak_log").unwrap())
-                .unwrap();
-            assert_eq!(tags.items(oak_tag), mod_api::TagMembers::Unavailable);
-            assert_eq!(tags.is_in_tag(item, oak_tag), None);
-            game.server.session_lock.0 = None;
-            let _ = std::fs::remove_dir_all(dir);
         });
     }
 
@@ -561,54 +586,57 @@ mod tests {
     #[ignore = "daily"]
     fn fluid_sameness_buckets_and_bucket_sounds_follow_vanilla() {
         with_game(|game| {
-            use mod_api::HostBlockStates;
-            let host: &dyn mod_api::Host = game;
-            let states = host.block_states();
-            let water = host.fluid_key("minecraft:water").unwrap();
-            let flowing_water = host.fluid_key("minecraft:flowing_water").unwrap();
-            let lava = host.fluid_key("lava").unwrap();
-            let flowing_lava = host.fluid_key("flowing_lava").unwrap();
-            let empty = host.fluid_key("minecraft:empty").unwrap();
-            assert_eq!(host.fluid_key("nope:missing"), None);
+            game.with_turn(|game, lp| {
+                use mod_api::HostBlockStates;
+                let host: &dyn mod_api::Host =
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
+                let states = host.block_states();
+                let water = host.fluid_key("minecraft:water").unwrap();
+                let flowing_water = host.fluid_key("minecraft:flowing_water").unwrap();
+                let lava = host.fluid_key("lava").unwrap();
+                let flowing_lava = host.fluid_key("flowing_lava").unwrap();
+                let empty = host.fluid_key("minecraft:empty").unwrap();
+                assert_eq!(host.fluid_key("nope:missing"), None);
 
-            assert!(water.is_same(&states, flowing_water));
-            assert!(flowing_lava.is_same(&states, lava));
-            assert!(empty.is_same(&states, empty));
-            assert!(!water.is_same(&states, lava));
-            assert!(!water.is_same(&states, empty));
+                assert!(water.is_same(&states, flowing_water));
+                assert!(flowing_lava.is_same(&states, lava));
+                assert!(empty.is_same(&states, empty));
+                assert!(!water.is_same(&states, lava));
+                assert!(!water.is_same(&states, empty));
 
-            assert_eq!(
-                flowing_water
-                    .bucket(&states)
-                    .and_then(mod_api::__private::item_key_id),
-                Some("minecraft:water_bucket")
-            );
-            assert_eq!(
-                lava.bucket(&states)
-                    .and_then(mod_api::__private::item_key_id),
-                Some("minecraft:lava_bucket")
-            );
-            assert_eq!(empty.bucket(&states), None);
+                assert_eq!(
+                    flowing_water
+                        .bucket(&states)
+                        .and_then(mod_api::__private::item_key_id),
+                    Some("minecraft:water_bucket")
+                );
+                assert_eq!(
+                    lava.bucket(&states)
+                        .and_then(mod_api::__private::item_key_id),
+                    Some("minecraft:lava_bucket")
+                );
+                assert_eq!(empty.bucket(&states), None);
 
-            assert_eq!(
-                water.pickup_sound(&states),
-                Some("minecraft:item.bucket.fill")
-            );
-            assert_eq!(
-                flowing_lava.pickup_sound(&states),
-                Some("minecraft:item.bucket.fill_lava")
-            );
-            assert_eq!(empty.pickup_sound(&states), None);
+                assert_eq!(
+                    water.pickup_sound(&states),
+                    Some("minecraft:item.bucket.fill")
+                );
+                assert_eq!(
+                    flowing_lava.pickup_sound(&states),
+                    Some("minecraft:item.bucket.fill_lava")
+                );
+                assert_eq!(empty.pickup_sound(&states), None);
 
-            assert_eq!(
-                flowing_water.empty_sound(&states),
-                Some("minecraft:item.bucket.empty")
-            );
-            assert_eq!(
-                lava.empty_sound(&states),
-                Some("minecraft:item.bucket.empty_lava")
-            );
-            assert_eq!(empty.empty_sound(&states), None);
+                assert_eq!(
+                    flowing_water.empty_sound(&states),
+                    Some("minecraft:item.bucket.empty")
+                );
+                assert_eq!(
+                    lava.empty_sound(&states),
+                    Some("minecraft:item.bucket.empty_lava")
+                );
+                assert_eq!(empty.empty_sound(&states), None);
+            });
         });
     }
 }

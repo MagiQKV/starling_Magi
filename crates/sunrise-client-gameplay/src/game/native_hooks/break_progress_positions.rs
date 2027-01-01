@@ -2,24 +2,25 @@
 impl crate::game::ClientGame<'_> {
     pub(in crate::game) fn with_break_progress_positions(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         pos: [i32; 3],
         progress: u8,
-        publish: impl FnOnce(&mut Self, Vec<[i32; 3]>),
+        publish: impl FnOnce(&mut Self, &mut crate::game::ClientTurn, Vec<[i32; 3]>),
     ) {
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         if !self.common.native_window()
             || !block_listens(mod_api::HookId::BreakProgressPositions, state)
         {
-            publish(self, Vec::new());
+            publish(self, lp, Vec::new());
             return;
         }
         let Some(level) = self.native_client_level() else {
-            publish(self, Vec::new());
+            publish(self, lp, Vec::new());
             return;
         };
-        self.storage_scope(|game, _| {
+        self.storage_scope(lp, |game, lp, _| {
             let mut positions = Vec::new();
-            game.native_break_progress_positions(super::fire::BreakProgressPositionsCall {
+            game.native_break_progress_positions(lp, super::fire::BreakProgressPositionsCall {
                 level,
                 pos: mod_api::BlockPos::new(pos[0], pos[1], pos[2]),
                 state,
@@ -47,7 +48,7 @@ impl crate::game::ClientGame<'_> {
                 );
             }
             if game.native_client_level() == Some(level) {
-                publish(game, extras);
+                publish(game, lp, extras);
             } else {
                 log::debug!(
                     "break_progress_positions discarded extras after the client level changed"
@@ -59,9 +60,10 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game) fn native_break_progress_positions(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         call: super::fire::BreakProgressPositionsCall<'_>,
     ) {
-        self.fire_break_progress_positions(call);
+        self.fire_break_progress_positions(lp, call);
     }
 }
 use sunrise_gameplay_common::game::api_values::block_state::block_listens;

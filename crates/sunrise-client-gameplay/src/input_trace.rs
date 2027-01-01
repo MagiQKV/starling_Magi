@@ -222,14 +222,14 @@ const PRIVATE_ARGUMENTS: &[&str] = &[
 
 /// Whether `line` only reads.
 pub fn is_read_only(line: &str) -> bool {
-    line.split_whitespace()
+    line.split_whitespace() // java-string: sunrise-ctl command line, not vanilla text
         .next()
         .is_some_and(|name| READ_ONLY.contains(&name))
 }
 
 /// Whether `line` steers the session, not the game.
 pub fn is_session_command(line: &str) -> bool {
-    line.split_whitespace()
+    line.split_whitespace() // java-string: sunrise-ctl command line, not vanilla text
         .next()
         .is_some_and(|name| SESSION.contains(&name))
 }
@@ -237,6 +237,7 @@ pub fn is_session_command(line: &str) -> bool {
 /// The line as the trace keeps it: a command whose arguments are private loses
 /// them (`chat <redacted>`).
 pub fn redact_command(line: &str) -> String {
+    // java-string: sunrise-ctl command line, not vanilla text
     match line.split_whitespace().next() {
         Some(name) if PRIVATE_ARGUMENTS.contains(&name) => format!("{name} <redacted>"),
         _ => line.to_owned(),

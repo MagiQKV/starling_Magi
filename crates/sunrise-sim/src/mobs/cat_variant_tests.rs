@@ -1,6 +1,7 @@
 //! Data-pack cat variants and cat sound variants: spawn selection, save round trip,
 //! entity-data network id -> client texture resolution, and ambient sound playback.
 use super::*;
+use crate::mobs::TestMob;
 use crate::mobs::variants::VariantTables;
 use crate::{
     enchant::Enchantments,
@@ -8,12 +9,13 @@ use crate::{
     items::Items,
     lan::data::{PackRegistryDefinitions, RegistryRef, SyncData},
     mobs::{
-        Damage, DamageKind, Mob, MobEvent, MobType, Species, ai,
+        Damage, DamageKind, Mob, MobEvent, MobSyncedWork, MobType, Species, ai,
         finalize::{self, Ctx, FinalizeLevel, SpawnData},
         spawn_rules::Reason,
         spawning::LocalDifficulty,
         tame,
     },
+    store::{base::EntityBase, cold::ColdBase},
 };
 use serde_json::json;
 use std::{collections::HashMap, sync::Arc};
@@ -116,17 +118,17 @@ impl FinalizeLevel for TestLevel<'_> {
     fn no_collision(&self, _: Aabb) -> bool {
         true
     }
-    fn free_chicken(&self, _: Aabb) -> Option<u32> {
+    fn free_chicken(&self, _: Aabb) -> Option<mod_api::EntityId> {
         None
     }
-    fn ride_chicken(&mut self, _: u32, _: u32) {}
+    fn ride_chicken(&mut self, _: mod_api::EntityId, _: mod_api::EntityId) {}
     fn game_time(&self) -> i64 {
         0
     }
     fn halloween(&self) -> bool {
         false
     }
-    fn create(&mut self, _: &str, _: Reason) -> Option<Mob> {
+    fn create(&mut self, _: &str, _: Reason) -> Option<(EntityBase, ColdBase, Mob, MobSyncedWork)> {
         None
     }
     fn spawn_data(&self) -> SpawnData<'_> {
@@ -189,30 +191,62 @@ fn pack_cat_variant_with_spawn_condition_wins_where_it_applies() {
     let mut hut_level = test_level("minecraft:swamp", &variants);
     hut_level.structures = vec!["minecraft:swamp_hut".to_owned()];
     let mut random = LegacyRandom::new(42);
-    let mut hut_cat = Mob::new(1, cat_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+    let mut hut_cat = TestMob::new(1, cat_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
     let mut cx = Ctx {
         level: &mut hut_level,
         random: &mut random,
         difficulty: LocalDifficulty::new(2, 0, 0, 0.0),
         created: Vec::new(),
+        rides: Vec::new(),
         jockey_rider: None,
     };
-    finalize::finalize(&mut cx, &mut hut_cat, Reason::Structure, None);
-    assert_eq!(hut_cat.extra.cat_variant, Some(midnight));
+    finalize::finalize(
+        &mut cx,
+        &mut hut_cat.base,
+        &mut ColdBase::new(),
+        &mut hut_cat.mob,
+        &mut hut_cat.synced,
+        Reason::Structure,
+        None,
+    );
+    assert_eq!(
+        hut_cat
+            .synced
+            .read()
+            .species()
+            .and_then(|s| s.cat_variant()),
+        Some(midnight)
+    );
     assert_eq!(variants.cat.id(midnight), Some("test:midnight"));
 
     // Outside the structure: the priority-0 fallback (`minecraft:black`) wins.
     let mut plains_level = test_level("minecraft:plains", &variants);
-    let mut plains_cat = Mob::new(2, cat_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+    let mut plains_cat = TestMob::new(2, cat_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
     let mut cx = Ctx {
         level: &mut plains_level,
         random: &mut random,
         difficulty: LocalDifficulty::new(2, 0, 0, 0.0),
         created: Vec::new(),
+        rides: Vec::new(),
         jockey_rider: None,
     };
-    finalize::finalize(&mut cx, &mut plains_cat, Reason::Natural, None);
-    assert_eq!(plains_cat.extra.cat_variant, Some(black));
+    finalize::finalize(
+        &mut cx,
+        &mut plains_cat.base,
+        &mut ColdBase::new(),
+        &mut plains_cat.mob,
+        &mut plains_cat.synced,
+        Reason::Natural,
+        None,
+    );
+    assert_eq!(
+        plains_cat
+            .synced
+            .read()
+            .species()
+            .and_then(|s| s.cat_variant()),
+        Some(black)
+    );
 }
 
 /// (2) Saving a cat with a pack variant and sound variant writes their entry ids;
@@ -257,14 +291,19 @@ fn pack_cat_variant_save_round_trip_and_unknown_id_fallback() {
     let classic = variants.cat_sound.lookup("minecraft:classic").unwrap();
 
     let kind = cat_type();
-    let mut cat = Mob::new(1, kind.clone(), Vec3::new(1.0, 64.0, 2.0), 0.0);
-    cat.extra.cat_variant = Some(midnight);
-    cat.extra.cat_sound_variant = Some(lynx);
+    let mut cat = TestMob::new(1, kind.clone(), Vec3::new(1.0, 64.0, 2.0), 0.0);
+    cat.synced
+        .species_mut()
+        .map(|s| s.set_cat_variant(midnight));
+    cat.synced
+        .species_mut()
+        .map(|s| s.set_cat_sound_variant(lynx));
 
     let mut out = EntityTagWriter::from_saved(Tag::compound(Vec::<(&str, Tag)>::new()));
     entity_nbt::write_mob(
-        &cat,
-        [1, 2, 3, 4],
+        &cat.mob,
+        &cat.base,
+        cat.synced.read(),
         &mut out,
         None,
         |_| None,
@@ -285,10 +324,19 @@ fn pack_cat_variant_save_round_trip_and_unknown_id_fallback() {
     );
 
     let types = HashMap::from([("minecraft:cat".to_owned(), kind)]);
-    let loaded =
+    let (_, _, loaded_synced) =
         entity_nbt::mob_from_nbt_with_variants(&saved, &types, 2, None, &variants).unwrap();
-    assert_eq!(loaded.extra.cat_variant, Some(midnight));
-    assert_eq!(loaded.extra.cat_sound_variant, Some(lynx));
+    assert_eq!(
+        loaded_synced.read().species().and_then(|s| s.cat_variant()),
+        Some(midnight)
+    );
+    assert_eq!(
+        loaded_synced
+            .read()
+            .species()
+            .and_then(|s| s.cat_sound_variant()),
+        Some(lynx)
+    );
 
     // Unknown ids on load behave as vanilla's codec: stay at default (`black` / `classic`).
     let mut bad = saved.clone();
@@ -302,10 +350,22 @@ fn pack_cat_variant_save_round_trip_and_unknown_id_fallback() {
             Tag::String(JavaString::from("test:deleted")),
         );
     }
-    let fallback =
+    let (_, _, fallback_synced) =
         entity_nbt::mob_from_nbt_with_variants(&bad, &types, 3, None, &variants).unwrap();
-    assert_eq!(fallback.extra.cat_variant, Some(black));
-    assert_eq!(fallback.extra.cat_sound_variant, Some(classic));
+    assert_eq!(
+        fallback_synced
+            .read()
+            .species()
+            .and_then(|s| s.cat_variant()),
+        Some(black)
+    );
+    assert_eq!(
+        fallback_synced
+            .read()
+            .species()
+            .and_then(|s| s.cat_sound_variant()),
+        Some(classic)
+    );
 }
 
 /// (3) Synced `minecraft:cat_variant` reaches the client in the server's network id
@@ -353,20 +413,41 @@ fn client_resolves_synced_cat_variant_asset_id_by_network_id() {
     let client_variants = VariantTables::from_synced(&dynamic, &VariantTables::default()).unwrap();
 
     // Entity data carries `midnight.network_id()` directly.
-    let mut client_cat = Mob::new(1, cat_type(), Vec3::ZERO, 0.0);
-    client_cat.extra.cat_variant = Some(RegistryRef::new(midnight.network_id()));
+    let mut client_cat = TestMob::new(1, cat_type(), Vec3::ZERO, 0.0);
+    client_cat
+        .synced
+        .species_mut()
+        .map(|s| s.set_cat_variant(RegistryRef::new(midnight.network_id())));
     assert_eq!(
-        tame::cat_texture(&client_cat, Some(&client_variants)),
+        tame::cat_texture(
+            &client_cat,
+            client_cat.synced.read(),
+            Some(&client_variants)
+        ),
         "test:entity/cat/midnight"
     );
     client_cat.extra.age = -24000;
     assert_eq!(
-        tame::cat_texture(&client_cat, Some(&client_variants)),
+        tame::cat_texture(
+            &client_cat,
+            client_cat.synced.read(),
+            Some(&client_variants)
+        ),
         "test:entity/cat/midnight_baby"
     );
     // Out-of-range id never falls back to a built-in cat texture.
-    client_cat.extra.cat_variant = Some(RegistryRef::new(99));
-    assert_eq!(tame::cat_texture(&client_cat, Some(&client_variants)), "");
+    client_cat
+        .synced
+        .species_mut()
+        .map(|s| s.set_cat_variant(RegistryRef::new(99)));
+    assert_eq!(
+        tame::cat_texture(
+            &client_cat,
+            client_cat.synced.read(),
+            Some(&client_variants)
+        ),
+        ""
+    );
 }
 
 /// (4) A pack cat sound variant is chosen on spawn and its sounds are played for ambient.
@@ -392,20 +473,41 @@ fn pack_cat_sound_variant_is_chosen_and_played_for_ambient() {
 
     let mut level = test_level("minecraft:plains", &variants);
     let mut random = LegacyRandom::new(7);
-    let mut cat = Mob::new(1, cat_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+    let mut cat = TestMob::new(1, cat_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
     let mut cx = Ctx {
         level: &mut level,
         random: &mut random,
         difficulty: LocalDifficulty::new(2, 0, 0, 0.0),
         created: Vec::new(),
+        rides: Vec::new(),
         jockey_rider: None,
     };
-    finalize::finalize(&mut cx, &mut cat, Reason::Natural, None);
-    assert_eq!(cat.extra.cat_sound_variant, Some(lynx));
+    finalize::finalize(
+        &mut cx,
+        &mut cat.base,
+        &mut ColdBase::new(),
+        &mut cat.mob,
+        &mut cat.synced,
+        Reason::Natural,
+        None,
+    );
+    assert_eq!(
+        cat.synced
+            .read()
+            .species()
+            .and_then(|s| s.cat_sound_variant()),
+        Some(lynx)
+    );
 
     // Wild cat plays `stray_ambient_sound`.
     let mut events = Vec::new();
-    ai::play_cat_ambient(&mut cat, Some(&variants), &mut events);
+    ai::play_cat_ambient(
+        &mut cat.mob,
+        &cat.base,
+        cat.synced.read(),
+        Some(&variants),
+        &mut events,
+    );
     assert!(
         events
             .iter()
@@ -418,7 +520,13 @@ fn pack_cat_sound_variant_is_chosen_and_played_for_ambient() {
     cat.extra.in_love = 100;
     cat.extra.age = -24000;
     events.clear();
-    ai::play_cat_ambient(&mut cat, Some(&variants), &mut events);
+    ai::play_cat_ambient(
+        &mut cat.mob,
+        &cat.base,
+        cat.synced.read(),
+        Some(&variants),
+        &mut events,
+    );
     assert!(
         events
             .iter()
@@ -430,7 +538,9 @@ fn pack_cat_sound_variant_is_chosen_and_played_for_ambient() {
     let mut hurt_cat = cat.clone();
     hurt_cat.extra.age = 0;
     let mut dmg = crate::health::TestLevel::new(0);
-    assert!(hurt_cat.damage(
+    assert!(hurt_cat.mob.damage(
+        &mut hurt_cat.base,
+        &mut hurt_cat.synced,
         &mut dmg.level().with_variants(&variants),
         1.0,
         Damage::of(DamageKind::Generic),
@@ -447,7 +557,9 @@ fn pack_cat_sound_variant_is_chosen_and_played_for_ambient() {
     let mut baby_death_cat = cat.clone();
     baby_death_cat.extra.age = -24000;
     let mut dmg = crate::health::TestLevel::new(0);
-    assert!(baby_death_cat.damage(
+    assert!(baby_death_cat.mob.damage(
+        &mut baby_death_cat.base,
+        &mut baby_death_cat.synced,
         &mut dmg.level().with_variants(&variants),
         1000.0,
         Damage::of(DamageKind::Generic),

@@ -253,8 +253,9 @@ mod tests {
             {"name":"minecraft:tall_grass", "class":["TallGrassBlock", "DoublePlantBlock", "Block"]},
             {"name":"minecraft:stone", "class":["Block"]}
         ]});
-        let double_plants =
-            super::super::generator_blocks::double_plant_blocks(&behaviours).unwrap();
+        let double_plants = super::super::generator_blocks::block_sets(&behaviours)
+            .unwrap()
+            .double_plants;
         let placement =
             BlockPlacementBindings::new(&registry, &properties, &double_plants, &BTreeSet::new())
                 .unwrap();

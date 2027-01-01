@@ -208,7 +208,11 @@ mod tests {
             "test",
             AttachmentDescriptor::new("test:value", || 0u32),
         );
-        let holder = AttachmentHolder::Entity(EntityRef::new(WorldEpoch::new(1), 42));
+        let holder = AttachmentHolder::Entity(EntityRef::new(
+            WorldEpoch::new(1),
+            crate::EntityId::new(42).unwrap(),
+            crate::Incarnation::ENTITY,
+        ));
         let index = Arc::new(std::sync::Mutex::new(index::AttachmentIndex::default()));
         let mut values = runtime::Attachments::default();
         key.descriptor()

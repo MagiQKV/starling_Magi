@@ -22,11 +22,11 @@ pub trait Hooks {
     ///
     /// Asked on the logical server thread for chunk saves (including unload),
     /// command reads, and copies into items, loot or templates. The read-only
-    /// level host cannot write or trigger another save. Use `tag` for stored
-    /// fields during unload or a removed block's loot roll, when the level
-    /// may no longer expose the entity.
-    /// This is not the one-time attachment notice `block_entity_on_load`, nor
-    /// the client sync payload `block_entity_update_tag`.
+    /// level host cannot write or trigger another save; use `tag` for stored
+    /// fields during unload or a removed block's loot roll, when the level may
+    /// no longer expose the entity.
+
+    /// The read-only level provides `LevelHost::game_time` during the save.
     #[hook(
         receiver = "read",
         dispatch = "flat",

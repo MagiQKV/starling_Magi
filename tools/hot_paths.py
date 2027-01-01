@@ -69,6 +69,22 @@ def scratch_env(root, **extra):
 LISTENER = 'hot_paths_listener'
 FANOUT_COUNTS = (1, 10, 100, 1000)
 FANOUT_HOOKS = ('entity_tick', 'server_started')
+
+
+MC_VERSION = re.compile(r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$', re.ASCII)
+
+
+def game_version() -> str:
+    text = (ROOT / 'crates/sunrise-core/src/version.rs').read_text(encoding='utf-8')
+    match = re.search(r'^pub const VERSION_ID: &str = "([^"]+)";$', text, re.M)
+    if not match:
+        raise ValueError('crates/sunrise-core/src/version.rs has no VERSION_ID')
+    version = match.group(1)
+    if not MC_VERSION.fullmatch(version):
+        raise ValueError(f'crates/sunrise-core/src/version.rs VERSION_ID is invalid: {version!r}')
+    return version
+
+
 LISTENER_MANIFEST = f"""id = '{{mod_id}}'
 name = '{{mod_id}}'
 version = '1.0.0'
@@ -76,7 +92,7 @@ api = '0.2'
 side = 'both'
 capabilities = ['registries']
 [native]
-game = '26.3'
+game = '{{game}}'
 sunrise = '{'a' * 40}'
 mixins = '{'b' * 40}'
 """
@@ -84,10 +100,11 @@ mixins = '{'b' * 40}'
 
 def install(game, folder, fanout_count):
     """Copy the benchmark executable and write its matching native mod packages."""
+    version = game_version()
     for mod_id in [LISTENER, *(f'hot_paths_fanout_{i}' for i in range(fanout_count))]:
         package = folder / 'sunrise-native-mods' / mod_id
         (package / 'src').mkdir(parents=True)
-        (package / 'sunrise-mod.toml').write_text(LISTENER_MANIFEST.format(mod_id=mod_id))
+        (package / 'sunrise-mod.toml').write_text(LISTENER_MANIFEST.format(mod_id=mod_id, game=version))
         (package / 'Cargo.toml').write_text(f"[package]\nname = '{mod_id}'\nversion = '1.0.0'\n")
         (package / 'src/lib.rs').write_text('// Built into the executable.\n')
     return shutil.copy2(game, folder / 'sunrise-client')

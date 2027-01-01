@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn armor_stand_nameplate_values_override_defaults_and_clamp() {
-        let mut stand = ArmorStand::new(1, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        let mut stand = ArmorStand::new(Vec3::new(0.5, 64.0, 0.5), 0.0);
         assert_eq!(stand.name_tag_distance(), 64.0);
         assert_eq!(stand.below_name_distance(), 10.0);
         stand.nameplate = NameplateDistances {

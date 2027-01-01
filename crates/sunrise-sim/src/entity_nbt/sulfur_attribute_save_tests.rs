@@ -54,7 +54,7 @@ fn the_save_writes_base_and_permanent_modifiers_and_replaces_stale_entries() {
         ]),
     );
     put_sulfur_attributes(&mut nbt, &m);
-    let Some(Tag::List(list)) = nbt.get(&"attributes".into()) else {
+    let Some(Tag::List(list)) = nbt.get_str("attributes") else {
         panic!("no attributes");
     };
     let ids: Vec<_> = list.iter().map(|t| text(t.get("id")).unwrap()).collect();
@@ -98,5 +98,5 @@ fn another_species_map_is_not_saved_by_the_bridge() {
     map.edit(kr, |i, o| i.set_base_value(0.5, o).unwrap());
     let mut nbt = EntityTagWriter::new(None);
     put_sulfur_attributes(&mut nbt, &m);
-    assert!(nbt.get(&"attributes".into()).is_none());
+    assert!(nbt.get_str("attributes").is_none());
 }

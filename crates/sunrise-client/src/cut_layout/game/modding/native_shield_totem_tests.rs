@@ -2,12 +2,16 @@
 //! hooks and the hit's level host: when each fires in a hit, and what a mod may change.
 use super::native_entity_refs::tests::with_game;
 use mod_api::{
-    self, Hand, HitHost, Hooks, LivingDamagePostEvent, LivingDeathProtectionEvent,
+    self, EntityId, Hand, HitHost, Hooks, LivingDamagePostEvent, LivingDeathProtectionEvent,
     LivingShieldBlockEvent, LivingUseTotemEvent,
 };
 use std::sync::{Arc, Mutex};
 use sunrise_core::geometry::Vec3;
 use sunrise_sim::mobs::{Damage, DamageKind, Mob};
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase},
+    cold::ColdBase,
+};
 
 #[derive(Default)]
 struct Heard {
@@ -93,14 +97,24 @@ fn heard(setup: Heard, test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame
     std::mem::take(&mut *log.lock().unwrap())
 }
 
-fn zombie(game: &sunrise_gameplay::game::ServerGame<'_>, id: u32) -> Mob {
+fn zombie(game: &sunrise_gameplay::game::ServerGame<'_>) -> Mob {
     let kind = game
         .res
         .mob_types()
         .get("minecraft:zombie")
         .unwrap()
         .clone();
-    Mob::new(id, kind, Vec3::ZERO, 0.0)
+    Mob::new(kind, 0.0)
+}
+
+fn zombie_base(mob: &Mob, id: u32) -> EntityBase {
+    EntityBase::new(
+        EntityId::new(id).unwrap(),
+        mob.kind.type_key,
+        [0, 0, 0, id as i32],
+        Vec3::ZERO,
+        DEFAULT_MAX_AIR,
+    )
 }
 
 #[cfg(any())]
@@ -151,7 +165,7 @@ fn setting_blocked_false_blocks_nothing() {
         ..Heard::default()
     };
     let heard = heard(setup, |game| {
-        let mut hit = zombie(game, 226004);
+        let mut hit = zombie(game);
         let before = hit.health;
         hit.damage(
             damage_level_of!(game, &sunrise_sim::health::NO_ATTACK, no_push, None),
@@ -171,12 +185,20 @@ fn the_totem_hook_fires_after_the_health_is_gone_and_a_cancel_lets_the_mob_die()
         ..Heard::default()
     };
     let heard = heard(setup, |game| {
-        let mut hit = zombie(game, 226005);
-        hit.extra
-            .set_main_hand(Some("minecraft:totem_of_undying".into()));
-        game.entities.mobs.push(hit);
-        assert!(game.mob_hits_mob(226005, 1000.0, Damage::of(DamageKind::Generic)));
-        assert_eq!(game.entities.mobs[0].health, 0.0);
+        game.with_turn(|game, lp| {
+            let mut hit = zombie(game);
+            hit.extra
+                .set_main_hand(Some("minecraft:totem_of_undying".into()));
+            let base = zombie_base(&hit, 226005);
+            let key = game.admit_new_mob(lp, base, ColdBase::new(), hit);
+            assert!(game.mob_hits_mob(lp, 226005, 1000.0, Damage::of(DamageKind::Generic)));
+            assert_eq!(
+                sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
+                    .unwrap()
+                    .health(),
+                0.0
+            );
+        });
     });
     assert_eq!(
         heard.totem,
@@ -195,28 +217,36 @@ fn an_uncanceled_totem_saves_the_mob() {
             ..Heard::default()
         },
         |game| {
-            let mut hit = zombie(game, 226006);
-            let main = sunrise_items::items::ItemStack::new("minecraft:totem_of_undying", 1);
-            let mut off = sunrise_items::items::ItemStack::new("minecraft:stick", 2);
-            off.data_mut().set_other(
-                "minecraft:death_protection",
-                Some(Tag::compound([] as [(&str, Tag); 0])),
-            );
-            hit.extra.set_main_hand_stack(Some(main.clone()));
-            hit.extra
-                .set_slot_stack(sunrise_items::equipment::OFFHAND, Some(off));
-            game.entities.mobs.push(hit);
-            assert!(game.mob_hits_mob(226006, 1000.0, Damage::of(DamageKind::Generic)));
-            let hit = &game.entities.mobs[0];
-            assert_eq!(hit.health, 1.0);
-            assert_eq!(hit.extra.main_hand_stack(), Some(&main));
-            assert_eq!(
+            game.with_turn(|game, lp| {
+                let mut hit = zombie(game);
+                let main = sunrise_items::items::ItemStack::new("minecraft:totem_of_undying", 1);
+                let mut off = sunrise_items::items::ItemStack::new("minecraft:stick", 2);
+                off.data_mut().set_other(
+                    "minecraft:death_protection",
+                    Some(Tag::compound([] as [(&str, Tag); 0])),
+                );
+                hit.extra.set_main_hand_stack(Some(main.clone()));
                 hit.extra
-                    .slot_stack(sunrise_items::equipment::OFFHAND)
-                    .unwrap()
-                    .count,
-                1
-            );
+                    .set_slot_stack(sunrise_items::equipment::OFFHAND, Some(off));
+                let base = zombie_base(&hit, 226006);
+                let key = game.admit_new_mob(lp, base, ColdBase::new(), hit);
+                assert!(game.mob_hits_mob(lp, 226006, 1000.0, Damage::of(DamageKind::Generic)));
+                let hit = lp.common.lv.bodies.mobs.get(key).unwrap();
+                assert_eq!(
+                    sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
+                        .unwrap()
+                        .health(),
+                    1.0
+                );
+                assert_eq!(hit.extra.main_hand_stack(), Some(&main));
+                assert_eq!(
+                    hit.extra
+                        .slot_stack(sunrise_items::equipment::OFFHAND)
+                        .unwrap()
+                        .count,
+                    1
+                );
+            });
         },
     );
     assert_eq!(
@@ -240,17 +270,26 @@ fn a_mods_protector_from_outside_the_hands_saves_the_mob() {
             ..Heard::default()
         },
         |game| {
-            let mut hit = zombie(game, 226008);
-            hit.extra.set_main_hand_stack(Some(totem.clone()));
-            game.entities.mobs.push(hit);
-            assert!(game.mob_hits_mob(226008, 1000.0, Damage::of(DamageKind::Generic)));
-            let hit = &game.entities.mobs[0];
-            assert_eq!(hit.health, 1.0, "saved");
-            assert_eq!(
-                hit.extra.main_hand_stack(),
-                Some(&totem),
-                "the refused hand keeps its totem"
-            );
+            game.with_turn(|game, lp| {
+                let mut hit = zombie(game);
+                hit.extra.set_main_hand_stack(Some(totem.clone()));
+                let base = zombie_base(&hit, 226008);
+                let key = game.admit_new_mob(lp, base, ColdBase::new(), hit);
+                assert!(game.mob_hits_mob(lp, 226008, 1000.0, Damage::of(DamageKind::Generic)));
+                let hit = lp.common.lv.bodies.mobs.get(key).unwrap();
+                assert_eq!(
+                    sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
+                        .unwrap()
+                        .health(),
+                    1.0,
+                    "saved"
+                );
+                assert_eq!(
+                    hit.extra.main_hand_stack(),
+                    Some(&totem),
+                    "the refused hand keeps its totem"
+                );
+            });
         },
     );
     assert_eq!(saved.order, ["shield", "totem", "protection", "post"]);
@@ -261,10 +300,18 @@ fn a_mods_protector_from_outside_the_hands_saves_the_mob() {
             ..Heard::default()
         },
         |game| {
-            let attacker = zombie(game, 226009);
-            game.entities.mobs.push(attacker);
-            assert!(game.mob_hits_mob(226009, 1000.0, Damage::of(DamageKind::Generic)));
-            assert_eq!(game.entities.mobs[0].health, 0.0);
+            game.with_turn(|game, lp| {
+                let attacker = zombie(game);
+                let base = zombie_base(&attacker, 226009);
+                let key = game.admit_new_mob(lp, base, ColdBase::new(), attacker);
+                assert!(game.mob_hits_mob(lp, 226009, 1000.0, Damage::of(DamageKind::Generic)));
+                assert_eq!(
+                    sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
+                        .unwrap()
+                        .health(),
+                    0.0
+                );
+            });
         },
     );
     assert_eq!(died.order, ["shield", "protection", "post"]);
@@ -284,14 +331,14 @@ fn the_shield_hook_draws_from_the_hits_random() {
                 ..Heard::default()
             },
             |game| {
-                *game.world.random = sunrise_core::random::LegacyRandom::new(5);
+                **game.world.random.get_mut() = sunrise_core::random::LegacyRandom::new(5);
                 let mut hit = zombie(game, 226007);
                 hit.damage(
                     damage_level_of!(game, &sunrise_sim::health::NO_ATTACK, no_push, None),
                     1.0,
                     Damage::of(DamageKind::Generic),
                 );
-                *next.lock().unwrap() = game.world.random.next_int();
+                *next.lock().unwrap() = game.world.random.get_mut().next_int();
             },
         );
         next.into_inner().unwrap()

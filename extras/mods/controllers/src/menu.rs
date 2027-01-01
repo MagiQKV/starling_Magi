@@ -611,7 +611,8 @@ impl MenuState {
         let screen_id = host.observed_screen_id().map(|s| s.id);
         let sleeping = host
             .local_player()
-            .and_then(|p| host.living(p.entity()))
+            .and_then(|p| p.body(host))
+            .and_then(|b| host.living(b.entity()))
             .and_then(|l| l.is_sleeping(host))
             .unwrap_or(false);
         let typing = match screen_id.as_deref() {

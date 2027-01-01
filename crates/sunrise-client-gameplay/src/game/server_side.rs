@@ -1,8 +1,6 @@
 #[cfg(test)]
 #[path = "interface/block_screen_effect_draw_tests_server.rs"]
 pub(in crate::game) mod block_screen_effect_draw_tests_server;
-#[path = "world/end.rs"]
-pub(in crate::game) mod end;
 
 #[path = "modding/native_collision_exclusions.rs"]
 pub(in crate::game) mod native_collision_exclusions;

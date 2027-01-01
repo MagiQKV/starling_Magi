@@ -9,9 +9,9 @@ mod tests {
         Dim, native_entity_refs_common::NativeEntityRefsCommonGameExt1,
         weather::WeatherGameExt as _,
     };
-    use sunrise_level::world::Weather;
+    use sunrise_level::world::WeatherParams;
 
-    fn parameters(w: &Weather) -> (i32, i32, i32, bool, bool) {
+    fn parameters(w: &WeatherParams) -> (i32, i32, i32, bool, bool) {
         (
             w.clear_time,
             w.rain_time,
@@ -28,92 +28,193 @@ mod tests {
             "cut_layout::game::server_side::native_level_weather::tests::weather_parameters_are_shared_and_strengths_are_local",
             || {
                 with_game(|game| {
-                    game.server.world_root = game.options.game_dir.clone().unwrap();
-                    let level = game.level(game.dim.id()).unwrap();
-                    let stale =
-                        LevelRef::new(WorldEpoch::new(level.epoch().get() + 1), level.dimension());
-                    let nether = LevelRef::new(level.epoch(), mod_api::DimensionKey::NETHER);
-
-                    assert!(
-                        !nether.set_weather(game, 0, 10, true, false),
-                        "not yet open"
-                    );
-                    assert!(level.set_weather(game, -9, -37, true, true));
-                    assert_eq!(parameters(&game.world.weather), (-9, -37, -37, true, true));
-                    assert!(!stale.set_weather(game, 0, 10, false, false));
-                    assert_eq!(parameters(&game.world.weather), (-9, -37, -37, true, true));
-
-                    game.enter_level(Dim::Nether).unwrap();
-                    game.enter_level(Dim::Overworld).unwrap();
-                    assert_eq!(parameters(&game.world.weather), (-9, -37, -37, true, true));
-                    assert!(nether.set_weather(game, 1200, 0, false, false));
-                    assert_eq!(parameters(&game.world.weather), (1200, 0, 0, false, false));
-                    assert_eq!(
-                        game.dim,
-                        Dim::Overworld,
-                        "a parked origin does not switch levels"
-                    );
-
-                    assert!(level.set_weather_levels(game, f32::NEG_INFINITY, f32::INFINITY));
-                    let w = &game.world.weather;
-                    assert_eq!((w.rain_level, w.thunder_level), ((0.0, 0.0), (1.0, 1.0)));
-                    assert!(level.set_weather_levels(game, 0.5, 2.0));
-                    assert_eq!(
-                        level.weather(game),
-                        Some((0.5, 0.5)),
-                        "thunder scales with rain"
-                    );
-                    assert!(!level.set_weather_levels(game, f32::NAN, 0.0));
-                    assert!(!level.set_weather_levels(game, 0.0, f32::NAN));
-                    assert!(!stale.set_weather_levels(game, 0.0, 0.0));
-                    let w = &game.world.weather;
-                    assert_eq!(
-                        (w.rain_level, w.thunder_level),
-                        ((0.5, 0.5), (1.0, 1.0)),
-                        "refusals change neither interpolant",
-                    );
-
-                    let wet_id = "weather_test:wet";
-                    let wet = {
-                        let _caller = mod_api::content::crash::enter_native_mod(
-                            mod_api::content::crash::ModCall {
-                                id: "weather_test",
-                                hook: "level_tick_post",
-                                part: None,
-                            },
+                    game.with_turn(|game, lp| {
+                        {
+                            let _fixture_root = game.options.game_dir.clone().unwrap();
+                            game.server.session.install_fixture_root(_fixture_root);
+                        }
+                        let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                        let stale = LevelRef::new(
+                            WorldEpoch::new(level.epoch().get() + 1),
+                            level.dimension(),
                         );
-                        game.runtime_level_open(
-                            wet_id,
-                            mod_api::RuntimeLevel::new(
-                                "minecraft:overworld",
-                                mod_api::RuntimeGenerator::Flat,
-                                1,
+                        let nether = LevelRef::new(level.epoch(), mod_api::DimensionKey::NETHER);
+
+                        assert!(
+                            !nether.set_weather(
+                                &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                                0,
+                                10,
+                                true,
+                                false
                             ),
-                        )
-                        .unwrap()
-                    };
-                    game.apply_runtime_levels();
-                    assert!(wet.set_weather_levels(game, 0.75, 0.25));
-                    assert_eq!(game.dim, Dim::Overworld);
-                    assert_eq!(wet.weather(game), Some((0.75, 0.1875)));
-                    assert_eq!(level.weather(game), Some((0.5, 0.5)));
+                            "not yet open"
+                        );
+                        assert!(level.set_weather(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            -9,
+                            -37,
+                            true,
+                            true
+                        ));
+                        assert_eq!(
+                            parameters(&game.level_data.weather),
+                            (-9, -37, -37, true, true)
+                        );
+                        assert!(!stale.set_weather(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            0,
+                            10,
+                            false,
+                            false
+                        ));
+                        assert_eq!(
+                            parameters(&game.level_data.weather),
+                            (-9, -37, -37, true, true)
+                        );
 
-                    let wet_dim = Dim::extra(wet_id).unwrap();
-                    game.enter_level(wet_dim).unwrap();
-                    assert!(game.can_have_weather());
-                    let w = &game.world.weather;
-                    assert_eq!(
-                        (w.rain_level, w.thunder_level),
-                        ((0.75, 0.75), (0.25, 0.25))
-                    );
-                    assert_eq!(parameters(w), (1200, 0, 0, false, false));
-                    assert!(level.set_weather_levels(game, 0.25, 0.5));
-                    assert_eq!(wet.weather(game), Some((0.75, 0.1875)));
+                        game.set_root_dim(lp, Dim::Nether).unwrap();
+                        game.set_root_dim(lp, Dim::Overworld).unwrap();
+                        assert_eq!(
+                            parameters(&game.level_data.weather),
+                            (-9, -37, -37, true, true)
+                        );
+                        assert!(nether.set_weather(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            1200,
+                            0,
+                            false,
+                            false
+                        ));
+                        assert_eq!(
+                            parameters(&game.level_data.weather),
+                            (1200, 0, 0, false, false)
+                        );
+                        assert_eq!(
+                            lp.common.lv.dim(),
+                            Dim::Overworld,
+                            "a parked origin does not switch levels"
+                        );
 
-                    game.enter_level(Dim::Overworld).unwrap();
-                    let w = &game.world.weather;
-                    assert_eq!((w.rain_level, w.thunder_level), ((0.25, 0.25), (0.5, 0.5)));
-                    assert_eq!(wet.weather(game), Some((0.75, 0.1875)));
+                        assert!(level.set_weather_levels(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            f32::NEG_INFINITY,
+                            f32::INFINITY
+                        ));
+                        let w = &lp.common.lv.world.weather;
+                        assert_eq!((w.rain_level, w.thunder_level), ((0.0, 0.0), (1.0, 1.0)));
+                        assert!(level.set_weather_levels(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            0.5,
+                            2.0
+                        ));
+                        assert_eq!(
+                            level.weather(&sunrise_gameplay::game::server_side::ServerAtRef {
+                                g: game,
+                                lp: &*lp
+                            }),
+                            Some((0.5, 0.5)),
+                            "thunder scales with rain"
+                        );
+                        assert!(!level.set_weather_levels(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            f32::NAN,
+                            0.0
+                        ));
+                        assert!(!level.set_weather_levels(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            0.0,
+                            f32::NAN
+                        ));
+                        assert!(!stale.set_weather_levels(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            0.0,
+                            0.0
+                        ));
+                        let w = &lp.common.lv.world.weather;
+                        assert_eq!(
+                            (w.rain_level, w.thunder_level),
+                            ((0.5, 0.5), (1.0, 1.0)),
+                            "refusals change neither interpolant",
+                        );
+
+                        let wet_id = "weather_test:wet";
+                        let wet = {
+                            let _caller = mod_api::content::crash::enter_native_mod(
+                                mod_api::content::crash::ModCall {
+                                    id: "weather_test",
+                                    hook: "level_tick_post",
+                                    part: None,
+                                },
+                            );
+                            game.runtime_level_open(
+                                wet_id,
+                                mod_api::RuntimeLevel::new(
+                                    "minecraft:overworld",
+                                    mod_api::RuntimeGenerator::Flat,
+                                    1,
+                                ),
+                            )
+                            .unwrap()
+                        };
+                        game.apply_runtime_levels(lp);
+                        assert!(wet.set_weather_levels(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            0.75,
+                            0.25
+                        ));
+                        assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                        assert_eq!(
+                            wet.weather(&sunrise_gameplay::game::server_side::ServerAtRef {
+                                g: game,
+                                lp: &*lp
+                            }),
+                            Some((0.75, 0.1875))
+                        );
+                        assert_eq!(
+                            level.weather(&sunrise_gameplay::game::server_side::ServerAtRef {
+                                g: game,
+                                lp: &*lp
+                            }),
+                            Some((0.5, 0.5))
+                        );
+
+                        let wet_dim = Dim::extra(wet_id).unwrap();
+                        game.set_root_dim(lp, wet_dim).unwrap();
+                        assert!(game.can_have_weather(lp));
+                        let w = &lp.common.lv.world.weather;
+                        assert_eq!(
+                            (w.rain_level, w.thunder_level),
+                            ((0.75, 0.75), (0.25, 0.25))
+                        );
+                        assert_eq!(
+                            parameters(&game.level_data.weather),
+                            (1200, 0, 0, false, false)
+                        );
+                        assert!(level.set_weather_levels(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            0.25,
+                            0.5
+                        ));
+                        assert_eq!(
+                            wet.weather(&sunrise_gameplay::game::server_side::ServerAtRef {
+                                g: game,
+                                lp: &*lp
+                            }),
+                            Some((0.75, 0.1875))
+                        );
+
+                        game.set_root_dim(lp, Dim::Overworld).unwrap();
+                        let w = &lp.common.lv.world.weather;
+                        assert_eq!((w.rain_level, w.thunder_level), ((0.25, 0.25), (0.5, 0.5)));
+                        assert_eq!(
+                            wet.weather(&sunrise_gameplay::game::server_side::ServerAtRef {
+                                g: game,
+                                lp: &*lp
+                            }),
+                            Some((0.75, 0.1875))
+                        );
+                    });
                 })
             },
         );
@@ -130,13 +231,27 @@ mod tests {
             return;
         }
         with_game(|game| {
-            let level = game.level(game.dim.id()).unwrap();
-            let stale = LevelRef::new(WorldEpoch::new(level.epoch().get() + 1), level.dimension());
-            let here = game.local_difficulty([3.0, 64.0, -7.0]);
-            let read = level.local_difficulty(game, [3, 64, -7]).unwrap();
-            assert_eq!((read.base, read.effective), (here.base, here.effective));
-            assert_eq!(read.special_multiplier(), here.special());
-            assert_eq!(stale.local_difficulty(game, [3, 64, -7]), None);
+            game.with_turn(|game, lp| {
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let stale =
+                    LevelRef::new(WorldEpoch::new(level.epoch().get() + 1), level.dimension());
+                let here = game.local_difficulty(&lp.common, [3.0, 64.0, -7.0]);
+                let read = level
+                    .local_difficulty(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [3, 64, -7],
+                    )
+                    .unwrap();
+                assert_eq!((read.base, read.effective), (here.base, here.effective));
+                assert_eq!(read.special_multiplier(), here.special());
+                assert_eq!(
+                    stale.local_difficulty(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [3, 64, -7]
+                    ),
+                    None
+                );
+            });
         });
     }
 
@@ -175,48 +290,60 @@ mod tests {
         let mods = vec![mod_api::ModEntry::new("veto", Box::new(Veto(seen.clone())))].into();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                game.enter_level(Dim::Nether).unwrap();
-                game.enter_level(Dim::Overworld).unwrap();
-                let nether = game.level("minecraft:the_nether").unwrap();
-                let weather = &mut game.world.weather;
-                weather.clear_time = 7;
-                weather.rain_time = 11;
-                weather.thunder_time = 13;
-                weather.raining = false;
-                weather.thundering = true;
-                assert!(!nether.set_weather(game, -7, 19, true, false));
-                let weather = &game.world.weather;
-                assert_eq!(parameters(weather), (7, 11, 13, false, true));
-                assert_eq!(
-                    (weather.rain_level, weather.thunder_level),
-                    ((0.25, 0.25), (0.75, 0.75)),
-                    "the vetoed write did not run, and the listener's own write stands",
-                );
-                assert_eq!(
-                    std::mem::take(&mut *seen.lock().unwrap()),
-                    [(String::from("minecraft:the_nether"), -7, 19, true, false)]
-                );
+                game.with_turn(|game, lp| {
+                    game.set_root_dim(lp, Dim::Nether).unwrap();
+                    game.set_root_dim(lp, Dim::Overworld).unwrap();
+                    let nether = game.level(lp, "minecraft:the_nether").unwrap();
+                    let weather = &mut game.level_data.weather;
+                    weather.clear_time = 7;
+                    weather.rain_time = 11;
+                    weather.thunder_time = 13;
+                    weather.raining = false;
+                    weather.thundering = true;
+                    assert!(!nether.set_weather(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        -7,
+                        19,
+                        true,
+                        false
+                    ));
+                    let weather = &lp.common.lv.world.weather;
+                    assert_eq!(
+                        parameters(&game.level_data.weather),
+                        (7, 11, 13, false, true)
+                    );
+                    assert_eq!(
+                        (weather.rain_level, weather.thunder_level),
+                        ((0.25, 0.25), (0.75, 0.75)),
+                        "the vetoed write did not run, and the listener's own write stands",
+                    );
+                    assert_eq!(
+                        std::mem::take(&mut *seen.lock().unwrap()),
+                        [(String::from("minecraft:the_nether"), -7, 19, true, false)]
+                    );
 
-                let failure = game
-                    .as_console(|game| {
-                        game.execute_line("weather thunder 23t", game.player_source())
-                    })
-                    .unwrap_err();
-                assert_eq!(failure.message.translation_key(), Some("command.failed"));
-                let weather = &game.world.weather;
-                assert_eq!(
-                    parameters(weather),
-                    (31, 37, 37, true, false),
-                    "the accepted nested write is not rolled back",
-                );
-                assert_eq!(
-                    (weather.rain_level, weather.thunder_level),
-                    ((0.5, 0.5), (0.25, 0.25))
-                );
-                assert_eq!(
-                    std::mem::take(&mut *seen.lock().unwrap()),
-                    [(String::from("minecraft:overworld"), 0, 23, true, true)]
-                );
+                    let failure = game
+                        .as_console(lp, |game, lp| {
+                            let source = game.player_source(lp);
+                            game.execute_line(lp, "weather thunder 23t", source)
+                        })
+                        .unwrap_err();
+                    assert_eq!(failure.message.translation_key(), Some("command.failed"));
+                    let weather = &lp.common.lv.world.weather;
+                    assert_eq!(
+                        parameters(&game.level_data.weather),
+                        (31, 37, 37, true, false),
+                        "the accepted nested write is not rolled back",
+                    );
+                    assert_eq!(
+                        (weather.rain_level, weather.thunder_level),
+                        ((0.5, 0.5), (0.25, 0.25))
+                    );
+                    assert_eq!(
+                        std::mem::take(&mut *seen.lock().unwrap()),
+                        [(String::from("minecraft:overworld"), 0, 23, true, true)]
+                    );
+                });
             });
         });
     }
@@ -229,17 +356,24 @@ mod tests {
     #[ignore = "daily"]
     fn local_difficulty_matches_vanilla_values_for_an_unloaded_chunk() {
         with_game(|game| {
-            let level = game.level(game.dim.id()).unwrap();
-            let far = (100_000, -100_000);
-            assert!(!game.world.chunks.contains_key(&far));
-            let at = [far.0 * 16 + 8, 64, far.1 * 16 + 8];
-            game.world.health_rules.difficulty = sunrise_world::food::Difficulty::Hard;
-            for (day_time, effective, special) in [(0, 2.25, 0.125), (1_512_000, 3.0, 0.5)] {
-                game.world.day_time = day_time;
-                let read = level.local_difficulty(game, at).unwrap();
-                assert_eq!((read.base, read.effective), (3, effective), "{day_time}");
-                assert_eq!(read.special_multiplier(), special, "{day_time}");
-            }
+            game.with_turn(|game, lp| {
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let far = (100_000, -100_000);
+                assert!(!lp.common.lv.world.chunks.contains_key(&far));
+                let at = [far.0 * 16 + 8, 64, far.1 * 16 + 8];
+                game.level_data.health_rules.difficulty = sunrise_world::food::Difficulty::Hard;
+                for (day_time, effective, special) in [(0, 2.25, 0.125), (1_512_000, 3.0, 0.5)] {
+                    game.set_day_time(&lp.common.lv, day_time);
+                    let read = level
+                        .local_difficulty(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            at,
+                        )
+                        .unwrap();
+                    assert_eq!((read.base, read.effective), (3, effective), "{day_time}");
+                    assert_eq!(read.special_multiplier(), special, "{day_time}");
+                }
+            })
         });
     }
 }

@@ -21,12 +21,17 @@ impl ServerGame<'_> {
     /// The messages that give a player `holder`'s synced attachments whole: its
     /// own, and for a chunk those of its block entities. A player holder with
     /// none still gives one, to drop what the client holds.
-    pub fn attachment_snapshot(&mut self, holder: Holder) -> Vec<Message> {
-        let codec_context = self.server_attachment_codec_context();
+    pub fn attachment_snapshot(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        holder: Holder,
+    ) -> Vec<Message> {
+        let codec_context = self.server_attachment_codec_context(lp);
         let changes = match holder {
             // Read in place: a chunk lent to a mod is copied and saved.
-            Holder::Chunk([x, z]) => self
+            Holder::Chunk([x, z]) => lp
                 .common
+                .lv
                 .world
                 .chunks
                 .get(&(x, z))
@@ -42,15 +47,20 @@ impl ServerGame<'_> {
             Holder::Entity(id) => self.common.entity_attachments.get(&id).map(|map| {
                 map.synced(project_attachment_sync(holder, codec_context.clone(), true))
             }),
-            _ => self.attachment_map_read(holder).ok().flatten().map(|map| {
-                map.synced(project_attachment_sync(holder, codec_context.clone(), true))
-            }),
+            _ => self
+                .attachment_map_read(lp, holder)
+                .ok()
+                .flatten()
+                .map(|map| {
+                    map.synced(project_attachment_sync(holder, codec_context.clone(), true))
+                }),
         }
         .unwrap_or_default();
         let mut holders = vec![(holder, changes)];
         if let Holder::Chunk([x, z]) = holder {
             holders.extend(
-                self.common
+                lp.common
+                    .lv
                     .world
                     .block_entities
                     .chunk_attachments(x, z)
@@ -83,8 +93,11 @@ impl ServerGame<'_> {
     /// of the level they are in (another's stay queued), then the block
     /// entities a piston landed whole to the players who see them, then the
     /// accepted updates since the last pass to the players who see those holders.
-    pub(in crate::game) fn flush_attachment_sync(&mut self) {
-        let landings = std::mem::take(&mut self.common.world.attachment_landings);
+    pub(in crate::game) fn flush_attachment_sync(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        let landings = std::mem::take(&mut lp.common.lv.world.attachment_landings);
         let snapshots = self
             .server
             .lan
@@ -100,9 +113,9 @@ impl ServerGame<'_> {
                 .collect::<Vec<_>>(),
         );
         if self.server.lan.is_some() {
-            self.flush_collider_sync(&fresh);
+            self.flush_collider_sync(lp, &fresh);
         }
-        let mut delta_cutoffs = std::collections::HashMap::new();
+        let mut delta_cutoffs = sunrise_core::fast_hash::FxHashMap::default(); // LOOKUP
         for snapshot in snapshots {
             let AttachmentSnapshot {
                 player,
@@ -127,7 +140,7 @@ impl ServerGame<'_> {
             if !reads && !reads_collider {
                 continue;
             }
-            if guest.dimension != hub.config.dimension {
+            if guest.dimension != lp.common.lv.dim().id() {
                 hub.attachment_snapshots.push(snapshot);
                 continue;
             }
@@ -145,7 +158,7 @@ impl ServerGame<'_> {
                 }
             }
             let messages = if reads && !matches!(holder, Holder::Entity(_)) {
-                self.attachment_snapshot(holder)
+                self.attachment_snapshot(lp, holder)
             } else {
                 Vec::new()
             };
@@ -157,38 +170,36 @@ impl ServerGame<'_> {
                 .map(|guest| guest.sender.clone());
             if let Some(sender) = sender {
                 for message in &messages {
-                    self.send_attachment_sync(std::slice::from_ref(&sender), message);
+                    self.send_attachment_sync(lp, std::slice::from_ref(&sender), message);
                 }
                 if let (true, Some(id)) = (reads_collider, collider_entity) {
-                    self.send_collider_snapshot(&sender, id);
+                    self.send_collider_snapshot(lp, &sender, id);
                 }
             }
         }
         // A landed block entity is a new holder: what its clients held of it
         // went with their moving piston's copy.
         for holder in landings {
-            let senders = self
-                .server
-                .lan
-                .as_ref()
-                .map_or_else(Vec::new, |host| host.hub.attachment_recipients(holder));
+            let senders = self.server.lan.as_ref().map_or_else(Vec::new, |host| {
+                host.hub.attachment_recipients(lp.lv.hub_level(), holder)
+            });
             if senders.is_empty() {
                 continue;
             }
-            for message in self.attachment_snapshot(holder) {
-                self.send_attachment_sync(&senders, &message);
+            for message in self.attachment_snapshot(lp, holder) {
+                self.send_attachment_sync(lp, &senders, &message);
             }
         }
-        let syncs = std::mem::take(&mut self.common.world.attachment_syncs);
+        let syncs = std::mem::take(&mut lp.common.lv.world.attachment_syncs);
         if syncs.is_empty() {
             return;
         }
         let mut recipients = Vec::new();
         let mut ordered = Vec::new();
-        let codec_context = self.server_attachment_codec_context();
+        let codec_context = self.server_attachment_codec_context(lp);
         for holder in syncs {
             if !self
-                .attachment_map_read(holder)
+                .attachment_map_read(lp, holder)
                 .ok()
                 .flatten()
                 .is_some_and(Attachments::has_pending_sync)
@@ -200,10 +211,14 @@ impl ServerGame<'_> {
                 .lan
                 .as_ref()
                 .into_iter()
-                .flat_map(|host| host.hub.attachment_recipient_rows(holder))
+                .flat_map(|host| {
+                    host.hub
+                        .attachment_recipient_rows(lp.lv.hub_level(), holder)
+                })
                 .map(|guest| (guest.uuid, guest.sender.clone()))
                 .collect();
-            let Ok(map) = self.attachment_map_quiet(holder, mod_api::AttachmentAccess::Existing)
+            let Ok(map) =
+                self.attachment_map_quiet(lp, holder, mod_api::AttachmentAccess::Existing)
             else {
                 continue;
             };
@@ -234,7 +249,7 @@ impl ServerGame<'_> {
                 replace: false,
                 changes,
             };
-            self.send_attachment_sync(senders.iter().map(|(_, sender)| sender), &message);
+            self.send_attachment_sync(lp, senders.iter().map(|(_, sender)| sender), &message);
         }
         // Do not merge unrelated writes into one frame: project and send each
         // accepted update in its original order, even across different holders.
@@ -262,6 +277,7 @@ impl ServerGame<'_> {
                 continue;
             };
             self.send_attachment_sync(
+                lp,
                 senders,
                 &Message {
                     holder: *holder,
@@ -280,6 +296,7 @@ impl ServerGame<'_> {
     /// did before, since the replica would miss the update.
     fn send_attachment_sync<'sender>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         senders: impl IntoIterator<Item = &'sender PlayerSender>,
         message: &Message,
     ) {
@@ -302,7 +319,7 @@ impl ServerGame<'_> {
             Err(error) => Err(error.to_string()),
         };
         for sender in senders {
-            let Err(error) = self.queue_attachment_sync(sender, &body) else {
+            let Err(error) = self.queue_attachment_sync(lp, sender, &body) else {
                 continue;
             };
             if !refused(&error) {
@@ -322,6 +339,7 @@ impl ServerGame<'_> {
     /// transport's typed answer, `FrameTooLarge` past the connection's frame limits.
     fn queue_attachment_sync(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         sender: &PlayerSender,
         body: &Result<Vec<u8>, String>,
     ) -> Result<(), PayloadSendError> {
@@ -329,6 +347,7 @@ impl ServerGame<'_> {
             .as_ref()
             .map_err(|reason| PayloadSendError::EncodeFailed(reason.clone()))?;
         self.queue_current_payload(
+            lp,
             Endpoint::server(sender.clone()),
             &PayloadId(attachment_sync::CHANNEL.into()),
             PayloadBytes(body.clone()),

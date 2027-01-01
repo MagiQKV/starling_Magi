@@ -392,7 +392,8 @@ def cargo_features(server: bool, platform: str) -> list[str]:
     there can leave other libraries and std's own code on std's heap beside it, and a block
     freed on the other heap aborts. So everywhere but Linux the game keeps no allocator of its own and every
     library shares std's (the system heap)."""
-    features = ["--no-default-features"] if server else []
+    # The released server has the extras (docs/forking.md), so its prebuilt game does too.
+    features = ["--no-default-features", "--features", "sunrise-extras"] if server else []
     if platform != "linux":
         features += ["--features", "system-allocator"]
     return features

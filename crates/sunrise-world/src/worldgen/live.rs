@@ -16,12 +16,13 @@ use super::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, OnceLock},
 };
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::random::RandomSource;
 
-type Cache<T> = Mutex<HashMap<String, Option<Arc<T>>>>;
+type Cache<T> = Mutex<FxHashMap<String, Option<Arc<T>>>>; // LOOKUP
 
 pub struct LiveFeatures {
     data: Arc<GeneratorData>,
@@ -30,11 +31,11 @@ pub struct LiveFeatures {
     blocks: FeatureBlocks,
     configured: Cache<FeatureDefinition>,
     placed: Cache<PlacedFeatureDefinition>,
-    configured_ids: OnceLock<BTreeSet<String>>,
-    placed_ids: OnceLock<BTreeSet<String>>,
-    provider_ids: OnceLock<BTreeSet<String>>,
-    configured_tags: OnceLock<BTreeMap<String, Vec<String>>>,
-    placed_tags: OnceLock<BTreeMap<String, Vec<String>>>,
+    configured_ids: OnceLock<BTreeSet<String>>, // LOOKUP
+    placed_ids: OnceLock<BTreeSet<String>>,     // LOOKUP
+    provider_ids: OnceLock<BTreeSet<String>>,   // LOOKUP
+    configured_tags: OnceLock<BTreeMap<String, Vec<String>>>, // LOOKUP
+    placed_tags: OnceLock<BTreeMap<String, Vec<String>>>, // LOOKUP
     /// `BiomeGenerationSettings.getBoneMealFeatures` per biome, in vanilla order.
     bone_meal: Vec<Vec<String>>,
     /// Temperature settings per biome (`Biome.getTemperature`).
@@ -45,7 +46,7 @@ pub struct LiveFeatures {
 /// feature JSON, depth first (each reference followed by its own children).
 fn nested_features(
     json: &Value,
-    features: &std::collections::BTreeMap<String, String>,
+    features: &std::collections::BTreeMap<String, String>, // LOOKUP
     depth: usize,
     out: &mut Vec<String>,
 ) {
@@ -98,7 +99,7 @@ impl LiveFeatures {
         )?;
         let bindings = data.geometry_feature_bindings(resources)?;
         // Configured-feature tag membership (feature_tags names configured features).
-        let mut bone_meal_tag = BTreeSet::new();
+        let mut bone_meal_tag = BTreeSet::new(); // LOOKUP
         if let Some(json) = resources
             .feature_tags
             .get("minecraft:can_spawn_from_bone_meal")
@@ -111,7 +112,7 @@ impl LiveFeatures {
             }
         }
         let mut bone_meal = Vec::with_capacity(data.biome_names().len());
-        let mut placed_cache = HashMap::new();
+        let mut placed_cache = FxHashMap::default(); // LOOKUP
         for i in 0..data.biome_names().len() {
             let mut list = Vec::new();
             for (holder, decoded) in data
@@ -161,7 +162,7 @@ impl LiveFeatures {
             catalog,
             bindings,
             blocks: FeatureBlocks::from_registry(registry)?,
-            configured: Mutex::new(HashMap::new()),
+            configured: Mutex::new(FxHashMap::default()),
             placed: Mutex::new(placed_cache),
             configured_ids: OnceLock::new(),
             placed_ids: OnceLock::new(),

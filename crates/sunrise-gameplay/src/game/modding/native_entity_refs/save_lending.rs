@@ -2,19 +2,23 @@
 
 impl crate::game::ServerGame<'_> {
     /// Keep a held-out entity inaccessible until its copy has been stored back.
-    pub fn with_entity_held_out<R>(&mut self, id: u32, action: impl FnOnce(&mut Self) -> R) -> R {
-        let _save_lease = sunrise_sim::join_seq::visibility::PassLease::enter();
+    pub fn with_entity_held_out<R>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        action: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn) -> R,
+    ) -> R {
+        let _save_lease = sunrise_gameplay_common::game::transactions::SaveGateLease::enter();
         if mod_api::__private::mods().is_empty() {
-            return action(self);
+            return action(self, lp);
         }
         self.server.held_out.push(id);
-        let result = action(self);
+        let result = action(self, lp);
         self.server.held_out.pop();
         result
     }
 
-    /// Let a shared callback read the current stored row, without letting a later
-    /// mutable callback touch the entity before its tick finishes storing it back.
+    /// Lets a shared callback read the held entity without a later mutable callback touching it before its tick stores it back.
     pub fn with_held_entity_read<R>(&mut self, id: u32, action: impl FnOnce(&Self) -> R) -> R {
         let held = self.server.held_out.last() == Some(&id);
         if held {

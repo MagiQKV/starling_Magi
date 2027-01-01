@@ -15,16 +15,22 @@ use sunrise_server_files::user_lists::{BanEntry, NameAndId, OpEntry, WhiteEntry}
 
 impl crate::game::ServerGame<'_> {
     /// StopCommand: the server loop (game/interface/dedicated/mod.rs) ends after this tick.
-    pub(in crate::game::server_side) fn cmd_stop(&mut self) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_stop(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> R<i32> {
         let lists = self.dedicated_lists()?;
-        self.feedback(Text::translate("commands.stop.stopping", &[]));
+        self.feedback(lp, Text::translate("commands.stop.stopping", &[]));
         lists.lock().unwrap().stop = true;
         Ok(1)
     }
 
     /// Save everything; `commands.save.success`, or `commands.save.failed` in red.
-    pub(in crate::game) fn save_all_reply(&mut self) -> Text {
-        match self.save_game() {
+    pub(in crate::game) fn save_all_reply(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> Text {
+        match self.save_game(lp) {
             Ok(()) => Text::translate("commands.save.success", &[]),
             Err(e) => {
                 log::error!("Sunrise: /save-all: {e}");
@@ -35,7 +41,11 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// SaveOffCommand and SaveOnCommand.
-    pub(in crate::game::server_side) fn cmd_auto_save(&mut self, enabled: bool) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_auto_save(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        enabled: bool,
+    ) -> R<i32> {
         let lists = self.dedicated_lists()?;
         if !super::super::dedicated::set_auto_save(&lists, enabled) {
             let already = if enabled {
@@ -50,29 +60,34 @@ impl crate::game::ServerGame<'_> {
         } else {
             "commands.save.disabled"
         };
-        self.feedback(Text::translate(done, &[]));
+        self.feedback(lp, Text::translate(done, &[]));
         Ok(1)
     }
 
     /// `GameProfileArgument.getGameProfiles`: resolve the selector or use the caller's name lookup.
     fn resolve_profiles(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         argument: Option<&Arg>,
-        lookup: impl FnOnce(&mut Self, &str) -> Option<NameAndId>,
+        lookup: impl FnOnce(
+            &mut Self,
+            &mut crate::game::server_side::ServerTurn,
+            &str,
+        ) -> Option<NameAndId>,
     ) -> R<Vec<NameAndId>> {
         match argument {
             Some(Arg::Entity(selector)) => {
                 let players = self
-                    .resolve_entity_argument(selector, true)?
+                    .resolve_entity_argument(lp, selector, true)?
                     .into_iter()
-                    .filter_map(|target| self.target_profile(target))
+                    .filter_map(|target| self.target_profile(lp, target))
                     .collect::<Vec<_>>();
                 if players.is_empty() {
                     return Err(err("argument.entity.notfound.player", &[]));
                 }
                 Ok(players)
             }
-            Some(Arg::Str(name)) => lookup(self, name)
+            Some(Arg::Str(name)) => lookup(self, lp, name)
                 .map(|profile| vec![profile])
                 .ok_or_else(|| err("argument.player.unknown", &[])),
             _ => Err(err("argument.player.unknown", &[])),
@@ -83,17 +98,23 @@ impl crate::game::ServerGame<'_> {
     /// identity if a name is not cached.
     pub(in crate::game::server_side) fn game_profiles(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         ctx: &Context,
         name: &str,
     ) -> R<Vec<NameAndId>> {
-        self.resolve_profiles(ctx.get(name), Self::resolve_name)
+        self.resolve_profiles(lp, ctx.get(name), |game, _lp, name| game.resolve_name(name))
     }
 
     /// Mods resolve plain names only from server state.
-    pub(in crate::game) fn mod_game_profiles(&mut self, argument: &Arg) -> R<Vec<(u128, String)>> {
+    pub(in crate::game) fn mod_game_profiles(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        argument: &Arg,
+    ) -> R<Vec<(u128, String)>> {
         Ok(self
-            .resolve_profiles(Some(argument), |game, name| {
-                game.profile_by_name(name).map(|profile| NameAndId {
+            .resolve_profiles(lp, Some(argument), |game, lp, name| {
+                let at = sunrise_gameplay_common::game::SideGame::at_ref(&*game, &*lp);
+                at.profile_by_name(name).map(|profile| NameAndId {
                     id: profile.uuid,
                     name: profile.name.to_owned(),
                 })
@@ -105,9 +126,14 @@ impl crate::game::ServerGame<'_> {
 
     /// `OpCommand.opPlayers`, `DeOpCommands.deopPlayers`,
     /// `BanPlayerCommands.banPlayers` and `PardonCommand.pardonPlayers`.
-    pub(in crate::game::server_side) fn cmd_profiles(&mut self, id: &str, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_profiles(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        ctx: &Context,
+    ) -> R<i32> {
         let lists = self.dedicated_lists()?;
-        let players = self.game_profiles(ctx, "targets")?;
+        let players = self.game_profiles(lp, ctx, "targets")?;
         let lit = |s: &str| Text::literal(s.to_owned());
         let mut count = 0;
         match id {
@@ -117,7 +143,7 @@ impl crate::game::ServerGame<'_> {
                         let l = lists.lock().unwrap();
                         (l.ops.contains(player), l.op_level)
                     };
-                    if !known && self.permission_change(&lists, player, level) {
+                    if !known && self.permission_change(lp, &lists, player, level) {
                         continue;
                     }
                     let added = {
@@ -131,9 +157,12 @@ impl crate::game::ServerGame<'_> {
                             })
                     };
                     if added {
-                        self.sync_ops(&lists);
+                        self.sync_ops(lp, &lists);
                         count += 1;
-                        self.feedback(Text::translate("commands.op.success", &[lit(&player.name)]));
+                        self.feedback(
+                            lp,
+                            Text::translate("commands.op.success", &[lit(&player.name)]),
+                        );
                     }
                 }
                 if count == 0 {
@@ -143,7 +172,7 @@ impl crate::game::ServerGame<'_> {
             "deop" => {
                 for player in &players {
                     let known = lists.lock().unwrap().ops.contains(player);
-                    if known && self.permission_change(&lists, player, 0) {
+                    if known && self.permission_change(lp, &lists, player, 0) {
                         continue;
                     }
                     let removed = {
@@ -151,12 +180,12 @@ impl crate::game::ServerGame<'_> {
                         l.ops.contains(player) && l.ops.remove(player)
                     };
                     if removed {
-                        self.sync_ops(&lists);
+                        self.sync_ops(lp, &lists);
                         count += 1;
-                        self.feedback(Text::translate(
-                            "commands.deop.success",
-                            &[lit(&player.name)],
-                        ));
+                        self.feedback(
+                            lp,
+                            Text::translate("commands.deop.success", &[lit(&player.name)]),
+                        );
                     }
                 }
                 if count == 0 {
@@ -168,11 +197,11 @@ impl crate::game::ServerGame<'_> {
                 let reason = match ctx.get("reason") {
                     Some(Arg::Str(raw)) => {
                         let raw = raw.clone();
-                        Some(self.expand_selectors(&raw).plain().to_string())
+                        Some(self.expand_selectors(lp, &raw).plain().to_string())
                     }
                     _ => None,
                 };
-                let source = self.source_text_name();
+                let source = self.source_text_name(lp);
                 for player in &players {
                     let banned = lists.lock().unwrap().bans.contains(player);
                     if banned {
@@ -190,10 +219,10 @@ impl crate::game::ServerGame<'_> {
                         || Text::translate("multiplayer.disconnect.banned.reason.default", &[]),
                         lit,
                     );
-                    self.feedback(Text::translate(
-                        "commands.ban.success",
-                        &[lit(&player.name), shown],
-                    ));
+                    self.feedback(
+                        lp,
+                        Text::translate("commands.ban.success", &[lit(&player.name), shown]),
+                    );
                     self.kick_uuid(
                         player.id,
                         translatable("multiplayer.disconnect.banned", &[]),
@@ -211,10 +240,10 @@ impl crate::game::ServerGame<'_> {
                     };
                     if removed {
                         count += 1;
-                        self.feedback(Text::translate(
-                            "commands.pardon.success",
-                            &[lit(&player.name)],
-                        ));
+                        self.feedback(
+                            lp,
+                            Text::translate("commands.pardon.success", &[lit(&player.name)]),
+                        );
                     }
                 }
                 if count == 0 {
@@ -227,7 +256,12 @@ impl crate::game::ServerGame<'_> {
 
     /// `BanIpCommands.banIpOrName` and `PardonIpCommand.unban`: an address,
     /// or for `/ban-ip` an online player's.
-    pub(in crate::game::server_side) fn cmd_ip_bans(&mut self, id: &str, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_ip_bans(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        ctx: &Context,
+    ) -> R<i32> {
         let lists = self.dedicated_lists()?;
         let lit = |s: &str| Text::literal(s.to_owned());
         let target = match ctx.get("target") {
@@ -246,10 +280,10 @@ impl crate::game::ServerGame<'_> {
             if !removed {
                 return Err(err("commands.pardonip.failed", &[]));
             }
-            self.feedback(Text::translate(
-                "commands.pardonip.success",
-                &[lit(&target)],
-            ));
+            self.feedback(
+                lp,
+                Text::translate("commands.pardonip.success", &[lit(&target)]),
+            );
             return Ok(1);
         }
         // PlayerList.getPlayerByName, then ServerPlayer.getIpAddress.
@@ -285,27 +319,33 @@ impl crate::game::ServerGame<'_> {
         let reason = match ctx.get("reason") {
             Some(Arg::Str(raw)) => {
                 let raw = raw.clone();
-                Some(self.expand_selectors(&raw).plain().to_string())
+                Some(self.expand_selectors(lp, &raw).plain().to_string())
             }
             _ => None,
         };
-        let source = self.source_text_name();
+        let source = self.source_text_name(lp);
         lists.lock().unwrap().ip_bans.add(BanEntry::new(
             ip.clone(),
             Some(source),
             None,
             reason.clone(),
         ));
-        self.feedback(Text::translate(
-            "commands.banip.success",
-            &[lit(&ip), Self::reason_message(reason.as_deref())],
-        ));
+        self.feedback(
+            lp,
+            Text::translate(
+                "commands.banip.success",
+                &[lit(&ip), Self::reason_message(reason.as_deref())],
+            ),
+        );
         if !players.is_empty() {
             let names: Vec<&str> = players.iter().map(|(_, n)| n.as_str()).collect();
-            self.feedback(Text::translate(
-                "commands.banip.info",
-                &[lit(&players.len().to_string()), lit(&names.join(", "))],
-            ));
+            self.feedback(
+                lp,
+                Text::translate(
+                    "commands.banip.info",
+                    &[lit(&players.len().to_string()), lit(&names.join(", "))],
+                ),
+            );
         }
         for (uuid, _) in &players {
             self.kick_uuid(*uuid, translatable("multiplayer.disconnect.ip_banned", &[]));
@@ -317,7 +357,11 @@ impl crate::game::ServerGame<'_> {
     /// after which a player is kicked (`multiplayer.disconnect.idling`), 0 for
     /// never. The reply names the minutes, or says the timeout is off, and the
     /// command's result is the number of minutes.
-    pub(in crate::game::server_side) fn cmd_setidle_timeout(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_setidle_timeout(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let lists = self.dedicated_lists()?;
         let Some(Arg::Int(minutes)) = ctx.get("minutes") else {
             return Ok(0);
@@ -326,13 +370,17 @@ impl crate::game::ServerGame<'_> {
         // DedicatedServer.setPlayerIdleTimeout: the live sweep reads it, and
         // server.properties keeps it.
         self.set_player_idle_timeout(&lists, minutes);
-        self.feedback(idle_timeout_reply(minutes));
+        self.feedback(lp, idle_timeout_reply(minutes));
         Ok(minutes)
     }
 
     /// `BanListCommands.showList`: the players' bans then the addresses'
     /// (`banlist`), or one of them; told to the source only.
-    pub(in crate::game::server_side) fn cmd_banlist(&mut self, id: &str) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_banlist(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+    ) -> R<i32> {
         let lists = self.dedicated_lists()?;
         let lit = |s: &str| Text::literal(s.to_owned());
         let entries: Vec<(String, String, Option<String>)> = {
@@ -354,22 +402,25 @@ impl crate::game::ServerGame<'_> {
             }
         };
         if entries.is_empty() {
-            self.feedback_unbroadcast(Text::translate("commands.banlist.none", &[]));
+            self.feedback_unbroadcast(lp, Text::translate("commands.banlist.none", &[]));
             return Ok(0);
         }
-        self.feedback_unbroadcast(Text::translate(
-            "commands.banlist.list",
-            &[lit(&entries.len().to_string())],
-        ));
+        self.feedback_unbroadcast(
+            lp,
+            Text::translate("commands.banlist.list", &[lit(&entries.len().to_string())]),
+        );
         for (name, source, reason) in &entries {
-            self.feedback_unbroadcast(Text::translate(
-                "commands.banlist.entry",
-                &[
-                    lit(name),
-                    lit(source),
-                    Self::reason_message(reason.as_deref()),
-                ],
-            ));
+            self.feedback_unbroadcast(
+                lp,
+                Text::translate(
+                    "commands.banlist.entry",
+                    &[
+                        lit(name),
+                        lit(source),
+                        Self::reason_message(reason.as_deref()),
+                    ],
+                ),
+            );
         }
         Ok(entries.len() as i32)
     }
@@ -385,6 +436,7 @@ impl crate::game::ServerGame<'_> {
     /// `WhitelistCommand`: `on`, `off`, `list`, `reload`, `add` and `remove`.
     pub(in crate::game::server_side) fn cmd_whitelist(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: &str,
         ctx: &Context,
     ) -> R<i32> {
@@ -394,7 +446,7 @@ impl crate::game::ServerGame<'_> {
             "whitelist.reload" => {
                 // PlayerList.reloadWhiteList.
                 let _ = lists.lock().unwrap().white.load();
-                self.feedback(Text::translate("commands.whitelist.reloaded", &[]));
+                self.feedback(lp, Text::translate("commands.whitelist.reloaded", &[]));
                 self.kick_unlisted_players(&lists);
                 Ok(1)
             }
@@ -402,8 +454,8 @@ impl crate::game::ServerGame<'_> {
                 if lists.lock().unwrap().use_whitelist {
                     return Err(err("commands.whitelist.alreadyOn", &[]));
                 }
-                self.set_using_whitelist(&lists, true);
-                self.feedback(Text::translate("commands.whitelist.enabled", &[]));
+                self.set_using_whitelist(lp, &lists, true);
+                self.feedback(lp, Text::translate("commands.whitelist.enabled", &[]));
                 self.kick_unlisted_players(&lists);
                 Ok(1)
             }
@@ -411,8 +463,8 @@ impl crate::game::ServerGame<'_> {
                 if !lists.lock().unwrap().use_whitelist {
                     return Err(err("commands.whitelist.alreadyOff", &[]));
                 }
-                self.set_using_whitelist(&lists, false);
-                self.feedback(Text::translate("commands.whitelist.disabled", &[]));
+                self.set_using_whitelist(lp, &lists, false);
+                self.feedback(lp, Text::translate("commands.whitelist.disabled", &[]));
                 Ok(1)
             }
             "whitelist.list" => {
@@ -425,18 +477,21 @@ impl crate::game::ServerGame<'_> {
                     .map(|e| e.user.name.clone())
                     .collect();
                 if names.is_empty() {
-                    self.feedback_unbroadcast(Text::translate("commands.whitelist.none", &[]));
+                    self.feedback_unbroadcast(lp, Text::translate("commands.whitelist.none", &[]));
                 } else {
-                    self.feedback_unbroadcast(Text::translate(
-                        "commands.whitelist.list",
-                        &[lit(&names.len().to_string()), lit(&names.join(", "))],
-                    ));
+                    self.feedback_unbroadcast(
+                        lp,
+                        Text::translate(
+                            "commands.whitelist.list",
+                            &[lit(&names.len().to_string()), lit(&names.join(", "))],
+                        ),
+                    );
                 }
                 Ok(names.len() as i32)
             }
             _ => {
                 let add = id == "whitelist.add";
-                let targets = self.game_profiles(ctx, "targets")?;
+                let targets = self.game_profiles(lp, ctx, "targets")?;
                 let mut count = 0;
                 for target in &targets {
                     let done = {
@@ -457,7 +512,7 @@ impl crate::game::ServerGame<'_> {
                         } else {
                             "commands.whitelist.remove.success"
                         };
-                        self.feedback(Text::translate(key, &[lit(&target.name)]));
+                        self.feedback(lp, Text::translate(key, &[lit(&target.name)]));
                     }
                 }
                 if count == 0 {

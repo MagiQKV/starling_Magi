@@ -17,22 +17,11 @@ impl crate::game::ServerGame<'_> {
             self.send_guest_mod_book_placement(conn, Frame::Invalidate { epoch });
         }
     }
-    #[allow(dead_code)]
-    pub(in crate::game) fn server_invalidate_mod_book_placement_catalogues(&mut self) {
-        let connections: Vec<_> = self
-            .common
-            .native_net
-            .placement
-            .servers
-            .keys()
-            .copied()
-            .collect();
-        for conn in connections {
-            self.invalidate_mod_book_placement_connection(conn);
-        }
-    }
-    pub(in crate::game::server_side) fn invalidate_mod_book_placement_knowledge(&mut self) {
-        let Some(uuid) = self.server.lan_acting_uuid else {
+    pub(in crate::game::server_side) fn invalidate_mod_book_placement_knowledge(
+        &mut self,
+        _lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        let Some(uuid) = self.server.players.actor_uuid() else {
             return;
         };
         let connection = self

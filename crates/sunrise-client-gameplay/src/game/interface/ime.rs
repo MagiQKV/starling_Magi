@@ -45,8 +45,8 @@ impl HeldKeyText {
 impl crate::game::ClientGame<'_> {
     /// `Screen.isInputCaptured` / `EditBox.capturesInput`: whether a text box or
     /// input-capturing mounted widget currently has focus on the topmost receiving screen.
-    pub fn is_input_captured(&self) -> bool {
-        if self.has_live_context_menu() {
+    pub fn is_input_captured(&self, lp: &crate::game::ClientTurn) -> bool {
+        if self.has_live_context_menu(lp) {
             return false;
         }
         // Resolve topmost overlay ownership before mounted widgets on an underlying screen.
@@ -64,18 +64,21 @@ impl crate::game::ClientGame<'_> {
         if self.client.screen_state.0.widgets.has_focus() {
             return self.mounted_widget_captures_input();
         }
-        self.vanilla_text_field_focused()
+        self.vanilla_text_field_focused(lp)
     }
 
     /// Whether a vanilla (non-mounted) text box has focus right now.
-    pub(in crate::game::client_side) fn vanilla_text_field_focused(&self) -> bool {
+    pub(in crate::game::client_side) fn vanilla_text_field_focused(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> bool {
         match self.observed_overlay_now() {
             Some("dialog") => return self.dialog_typing(),
             Some("sign_editor" | "book_edit" | "book_sign") => return true,
             Some(_) => return false,
             None => {}
         }
-        if self.remote_loading() {
+        if self.remote_loading(lp) {
             return false;
         }
         if self.client.screen == Screen::Playing
@@ -109,7 +112,9 @@ impl crate::game::ClientGame<'_> {
                 .as_ref()
                 .is_some_and(|s| s.text_focused()),
             Screen::Inventory => {
-                self.mod_browser_typing() || self.recipe_search_focused() || self.station_typing()
+                self.mod_browser_typing()
+                    || self.recipe_search_focused(lp)
+                    || self.station_typing(lp)
             }
             _ => false,
         };
@@ -119,23 +124,23 @@ impl crate::game::ClientGame<'_> {
     /// Whether a text box or input-capturing mounted widget has focus right now
     /// (so OS IME commits and text typing are enabled). Note that `ime_preedit`
     /// separately checks `mounted_widget_preedit`, never `captures_input()`.
-    pub fn text_field_focused(&mut self) -> bool {
-        if self.context_menu_open() {
+    pub fn text_field_focused(&mut self, lp: &mut crate::game::ClientTurn) -> bool {
+        if self.context_menu_open(lp) {
             return false;
         }
         if self.client.screen_state.0.widgets.has_focus() {
             return self.mounted_widget_captures_input();
         }
-        self.vanilla_text_field_focused()
+        self.vanilla_text_field_focused(lp)
     }
 
     /// Identity of the text box currently owning IME composition, so switching
     /// directly from one field to another (including synchronous replacement
     /// with an initially focused field) clears the old field's preedit and area.
-    fn ime_focus_identity(&mut self) -> Option<u64> {
+    fn ime_focus_identity(&mut self, lp: &mut crate::game::ClientTurn) -> Option<u64> {
         use std::hash::{Hash, Hasher};
-        if self.context_menu_open()
-            || (!self.text_field_focused() && self.preset_editor_title().is_none())
+        if self.context_menu_open(lp)
+            || (!self.text_field_focused(lp) && self.preset_editor_title(lp).is_none())
         {
             return None;
         }
@@ -151,8 +156,8 @@ impl crate::game::ClientGame<'_> {
             self.client.sign_edit.is_some().hash(&mut h);
             self.client.book.is_some().hash(&mut h);
             self.mod_browser_typing().hash(&mut h);
-            self.recipe_search_focused().hash(&mut h);
-            self.station_typing().hash(&mut h);
+            self.recipe_search_focused(lp).hash(&mut h);
+            self.station_typing(lp).hash(&mut h);
             if let Some(title) = self.client.title.0.as_mut() {
                 title.mode.id().hash(&mut h);
                 title.focused_field().map(|(id, _, _)| id).hash(&mut h);
@@ -163,13 +168,14 @@ impl crate::game::ClientGame<'_> {
 
     /// Allow the input method only while a text box has focus, and reset
     /// composition whenever the focused text box itself changes.
-    pub fn sync_ime(&mut self) {
+    pub fn sync_ime(&mut self, lp: &mut crate::game::ClientTurn) {
         // On Android asking for the input method shows the keyboard: there a tap on the field
+
         // decides (touch.rs), not its focus.
         if cfg!(target_os = "android") {
             return;
         }
-        let focus = self.ime_focus_identity();
+        let focus = self.ime_focus_identity(lp);
         let want = focus.is_some();
         if focus != self.client.screen_state.0.ime_focus {
             self.client.screen_state.0.ime_focus = focus;
@@ -189,23 +195,31 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// The input method consumes composing key presses even if the editor has no built-in caret.
-    pub(in crate::game::client_side) fn ime_suppresses_key(&mut self) -> bool {
-        !self.context_menu_open()
-            && (self.text_field_focused() || self.preset_editor_title().is_some())
+    pub(in crate::game::client_side) fn ime_suppresses_key(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
+        !self.context_menu_open(lp)
+            && (self.text_field_focused(lp) || self.preset_editor_title(lp).is_some())
             && preedit::should_suppress_key()
     }
 
     /// `WindowEvent::Ime(Preedit)`: `KeyboardHandler.textEditing`. The text
     /// still being composed is shown under the focused field's caret.
-    pub fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
-        self.sync_ime();
-        if self.context_menu_open() {
+    pub fn ime_preedit(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        text: &str,
+        cursor: Option<(usize, usize)>,
+    ) {
+        self.sync_ime(lp);
+        if self.context_menu_open(lp) {
             preedit::reset();
             return;
         }
         let preedit_receiver = (mod_api::__private::listened(mod_api::HookId::ScreenPreeditPre)
             || mod_api::__private::listened(mod_api::HookId::ScreenPreeditPost))
-        .then(|| self.observed_input_screen())
+        .then(|| self.observed_input_screen(lp))
         .flatten();
         let initial_instance = self.client.screen_state.0.screen_instance;
         let event = PreeditEvent::from_winit(text, cursor);
@@ -213,8 +227,8 @@ impl crate::game::ClientGame<'_> {
         // child takes it), then Preedit.Post on the captured receiver when no
         // child handled it.
         let shown = event.clone().unwrap_or_default();
-        let bound_editor = self.preset_editor_title().is_some();
-        if self.dispatch_preedit_pre_hook(preedit_receiver.as_ref(), &shown) {
+        let bound_editor = self.preset_editor_title(lp).is_some();
+        if self.dispatch_preedit_pre_hook(lp, preedit_receiver.as_ref(), &shown) {
             // A bound preset editor wants committed text, but the platform still owns
             // the composition (and its Enter/Escape) even when Pre cancels it.
             if bound_editor && self.client.screen_state.0.screen_instance == initial_instance {
@@ -227,14 +241,14 @@ impl crate::game::ClientGame<'_> {
         } else if self.client.screen_state.0.widgets.has_focus() {
             self.mounted_widget_preedit(event.as_ref())
         } else {
-            self.vanilla_text_field_focused()
+            self.vanilla_text_field_focused(lp)
         };
         preedit::set_preedit(event.filter(|_| {
             taken
                 || (bound_editor && self.client.screen_state.0.screen_instance == initial_instance)
         }));
         if !taken {
-            self.dispatch_preedit_post_hook(preedit_receiver.as_ref(), &shown);
+            self.dispatch_preedit_post_hook(lp, preedit_receiver.as_ref(), &shown);
         }
     }
 
@@ -243,6 +257,7 @@ impl crate::game::ClientGame<'_> {
     /// fires with no mod listening or no screen open.
     fn dispatch_preedit_pre_hook(
         &self,
+        lp: &crate::game::ClientTurn,
         receiver: Option<&ObservedScreen>,
         event: &PreeditEvent,
     ) -> bool {
@@ -252,6 +267,7 @@ impl crate::game::ClientGame<'_> {
         {
             let view = receiver.view();
             self.native_screen_preedit_pre(
+                lp,
                 &view,
                 &event.full_text,
                 event.caret_position,
@@ -264,12 +280,18 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `native_screen_preedit_post` for the captured receiving screen, as the Pre.
-    fn dispatch_preedit_post_hook(&self, receiver: Option<&ObservedScreen>, event: &PreeditEvent) {
+    fn dispatch_preedit_post_hook(
+        &self,
+        lp: &crate::game::ClientTurn,
+        receiver: Option<&ObservedScreen>,
+        event: &PreeditEvent,
+    ) {
         if mod_api::__private::listened(mod_api::HookId::ScreenPreeditPost)
             && let Some(receiver) = receiver
         {
             let view = receiver.view();
             self.native_screen_preedit_post(
+                lp,
                 &view,
                 &event.full_text,
                 event.caret_position,
@@ -282,17 +304,21 @@ impl crate::game::ClientGame<'_> {
     /// With the frame's GUI built: draw the composition over it and move the
     /// input method's candidate window to the caret
     /// (`TextInputManager.setTextInputArea`, in window pixels).
-    pub(in crate::game::client_side) fn flush_ime(&mut self, hud: &mut HudBatch) {
-        self.touch_text_field(preedit::take_focused_field());
+    pub(in crate::game::client_side) fn flush_ime(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        hud: &mut HudBatch,
+    ) {
+        self.touch_text_field(lp, preedit::take_focused_field());
         preedit::draw_overlay(hud, &self.client.gui.atlas);
         let Some([x0, y0, x1, y1]) = preedit::take_text_input_area() else {
             return;
         };
         let scale = hud.scale;
-        let x = (x0 * scale).round() as i32;
-        let y = (y0 * scale).round() as i32;
-        let width = (((x1 - x0) * scale).round() as i32).max(1);
-        let height = (((y1 - y0) * scale).round() as i32).max(1);
+        let x = sunrise_core::jmath::round_f32(x0 * scale);
+        let y = sunrise_core::jmath::round_f32(y0 * scale);
+        let width = sunrise_core::jmath::round_f32((x1 - x0) * scale).max(1);
+        let height = sunrise_core::jmath::round_f32((y1 - y0) * scale).max(1);
         let area = [x, y, width, height];
         if self.client.ime_area == Some(area) {
             return;
@@ -309,19 +335,20 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Text the input method committed (`WindowEvent::Ime(Commit)`).
-    pub fn ime_commit(&mut self, text: &str) {
+    pub fn ime_commit(&mut self, lp: &mut crate::game::ClientTurn, text: &str) {
         preedit::mark_committed();
-        if self.context_menu_open() || text.is_empty() || self.client.held_key_text.swallows(text) {
+        if self.context_menu_open(lp) || text.is_empty() || self.client.held_key_text.swallows(text)
+        {
             return;
         }
         // ScreenEvent.CharacterTyped.Pre, mounted widgets, focused vanilla
         // field, and CharacterTyped.Post on the captured receiving screen when
         // unhandled.
-        self.screen_chars_dispatch(text, |game, c| {
-            if game.preset_editor_title().is_some() {
-                game.preset_editor_type_text(c)
+        self.screen_chars_dispatch(lp, text, |game, lp, c| {
+            if game.preset_editor_title(lp).is_some() {
+                game.preset_editor_type_text(lp, c)
             } else {
-                game.ime_type(c)
+                game.ime_type(lp, c)
             }
         });
     }
@@ -329,11 +356,11 @@ impl crate::game::ClientGame<'_> {
     /// A committed character into the focused vanilla text box (mounted
     /// widgets are offered first by `screen_chars_dispatch`). Returns whether
     /// a text box handled the character.
-    fn ime_type(&mut self, text: &str) -> bool {
+    fn ime_type(&mut self, lp: &mut crate::game::ClientTurn, text: &str) -> bool {
         // Only a dialog has vanilla fields among the prompts. Mounted fields already heard it.
         if (self.prompt_open() && !self.dialog_open())
             || self.client.screen_state.0.widgets.has_focus()
-            || !self.vanilla_text_field_focused()
+            || !self.vanilla_text_field_focused(lp)
         {
             return false;
         }
@@ -344,10 +371,10 @@ impl crate::game::ClientGame<'_> {
             self.title_edit(Some(text), false);
             true
         } else if self.client.book.is_some() {
-            self.book_input(None, Some(text));
+            self.book_input(lp, None, Some(text));
             true
         } else if self.client.sign_edit.is_some() {
-            self.sign_input(None, Some(text));
+            self.sign_input(lp, None, Some(text));
             true
         } else {
             match self.client.screen {
@@ -361,15 +388,15 @@ impl crate::game::ClientGame<'_> {
                     .options
                     .type_text(&self.client.gui.atlas, text),
                 Screen::WorldOptions => self.world_options_text(Some(text)),
-                Screen::BlockEditor => self.block_editor_type(text),
+                Screen::BlockEditor => self.block_editor_type(lp, text),
                 Screen::Inventory | Screen::Creative if self.mod_browser_typing() => {
-                    self.mod_browser_text(Some(text), false)
+                    self.mod_browser_text(lp, Some(text), false)
                 }
                 Screen::Creative => self.creative_search_edit(Some(text)),
-                Screen::Inventory if self.recipe_search_focused() => {
+                Screen::Inventory if self.recipe_search_focused(lp) => {
                     self.recipe_text(Some(text), false)
                 }
-                Screen::Inventory => self.station_text(Some(text), false),
+                Screen::Inventory => self.station_text(lp, Some(text), false),
                 _ => return false,
             }
             true

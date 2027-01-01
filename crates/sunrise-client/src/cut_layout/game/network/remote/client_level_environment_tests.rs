@@ -51,6 +51,7 @@ pub(in crate::game) fn spawn(dimension_type: i32, dimension: &str) -> play::Spaw
 /// in order).
 pub(in crate::game) fn send_types(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     types: &[(&str, serde_json::Value)],
 ) {
     let mut registries = (*game.client.remote.as_ref().unwrap().registries).clone();
@@ -66,52 +67,59 @@ pub(in crate::game) fn send_types(
             })
             .collect(),
     );
-    game.set_registries(Arc::new(registries)).unwrap();
+    game.set_registries(lp, Arc::new(registries)).unwrap();
 }
 
 /// The `Login` packet a server sends, into `entered`.
 pub(in crate::game) fn login(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     entered: play::SpawnInfo,
 ) {
-    game.handle_packet(C::Login(play::Login {
-        player_id: 7,
-        hardcore: false,
-        levels: vec![
-            "minecraft:overworld".into(),
-            "minecraft:the_nether".into(),
-            "minecraft:the_end".into(),
-        ],
-        max_players: 1,
-        chunk_radius: 2,
-        simulation_distance: 2,
-        reduced_debug_info: false,
-        show_death_screen: true,
-        limited_crafting: false,
-        spawn: entered,
-        online_mode: false,
-        enforces_secure_chat: false,
-    }))
+    game.handle_packet(
+        lp,
+        C::Login(play::Login {
+            player_id: 7,
+            hardcore: false,
+            levels: vec![
+                "minecraft:overworld".into(),
+                "minecraft:the_nether".into(),
+                "minecraft:the_end".into(),
+            ],
+            max_players: 1,
+            chunk_radius: 2,
+            simulation_distance: 2,
+            reduced_debug_info: false,
+            show_death_screen: true,
+            limited_crafting: false,
+            spawn: entered,
+            online_mode: false,
+            enforces_secure_chat: false,
+        }),
+    )
     .unwrap();
 }
 
 /// Connects to a server whose dimension types are [`server_types`] and joins `entered`.
 pub(in crate::game) fn join(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     entered: play::SpawnInfo,
 ) -> Pipe {
     let (client, server) = Pipe::pair();
-    game.connect_local(client, "SyncedEnvironmentTest").unwrap();
-    send_types(game, &server_types());
-    login(game, entered);
+    game.connect_local(lp, client, "SyncedEnvironmentTest")
+        .unwrap();
+    send_types(game, lp, &server_types());
+    login(game, lp, entered);
     server
 }
 
 pub(in crate::game) fn respawn(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     spawn: play::SpawnInfo,
 ) {
-    game.handle_packet(C::Respawn(play::Respawn { spawn, keep: 0 }))
+    game.handle_packet(lp, C::Respawn(play::Respawn { spawn, keep: 0 }))
         .unwrap();
 }
 
@@ -166,18 +174,19 @@ impl Drop for CloudPack {
 /// own staging and its render-thread apply.
 pub(in crate::game) fn reload(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     server: &[sunrise_client::packs::Pack],
 ) {
+    let settings = game
+        .capture_candidate_settings(&game.options.resources)
+        .unwrap();
+    let listeners = game.register_client_reload_listeners(lp, &settings);
     let staged = stage_pack(
         &game.vanilla_root(),
         &[],
         server,
         &game.mods,
-        game.register_client_reload_listeners(
-            &game
-                .capture_candidate_settings(&game.options.resources)
-                .unwrap(),
-        ),
+        listeners,
         &[],
         &game.pack.assets,
         &game.res,
@@ -188,21 +197,23 @@ pub(in crate::game) fn reload(
         &Progress::new(),
     )
     .unwrap();
-    game.apply_staged_pack(staged).unwrap();
+    game.apply_staged_pack(lp, staged).unwrap();
 }
 
 /// The frame's sample at the camera: the dimension's value, as no biome sets the height.
 pub(in crate::game) fn drawn(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
 ) -> sunrise_level::environment::Sky {
-    game.view_environment().sample(&Sample::default())
+    game.view_environment(lp).sample(&Sample::default())
 }
 
 /// Gameplay's sample at the camera.
 pub(in crate::game) fn gameplay(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
 ) -> sunrise_level::environment::Sky {
-    game.dim_environment().sample(&Sample::default())
+    game.dim_environment(lp).sample(&Sample::default())
 }
 
 /// The joined level's gameplay and frame environments.
@@ -228,66 +239,68 @@ pub(in crate::game) fn built(game: &sunrise_client_gameplay::game::ClientGame<'_
 #[ignore = "daily"]
 fn a_joined_levels_synced_cloud_height_reaches_the_frame_under_its_own_pack_layers() {
     with_client_game(|game| {
-        let _server = join(game, spawn(0, "minecraft:overworld"));
-        // The client's own Overworld says 192.33; the server's type says 250.
-        assert_eq!(
-            game.res
-                .environment()
-                .sample(&Sample::default())
-                .cloud_height,
-            192.33
-        );
-        assert_eq!(drawn(game).cloud_height, 250.0);
-        assert_eq!(gameplay(game).cloud_height, 250.0);
-        // A parked Nether keeps the client's Nether (sky light level 4), not the joined
-        // Overworld's type.
-        assert_eq!(game.sky_darken_in(&game.world, Dim::Nether), 11);
+        game.with_here(|game, lp| {
+            let _server = join(game, lp, spawn(0, "minecraft:overworld"));
+            // The client's own Overworld says 192.33; the server's type says 250.
+            assert_eq!(
+                game.res
+                    .environment()
+                    .sample(&Sample::default())
+                    .cloud_height,
+                192.33
+            );
+            assert_eq!(drawn(game, lp).cloud_height, 250.0);
+            assert_eq!(gameplay(game, lp).cloud_height, 250.0);
+            // A parked Nether keeps the client's Nether (sky light level 4), not the joined
+            // Overworld's type.
+            assert_eq!(game.sky_darken_in(lp, &lp.common.lv.world, Dim::Nether), 11);
 
-        // A server's resource pack arrives: the reload applies its Overworld modifier over the
-        // server's type, 250 + 10, while gameplay keeps the type without the packs.
-        let pack = CloudPack::new("joined");
-        reload(game, &[pack.pack()]);
-        assert!(game.client.client_pack.environments.is_some());
-        assert_eq!(drawn(game).cloud_height, 260.0);
-        assert_eq!(gameplay(game).cloud_height, 250.0);
-        let (_, overworld_frame) = built(game);
+            // A server's resource pack arrives: the reload applies its Overworld modifier over the
+            // server's type, 250 + 10, while gameplay keeps the type without the packs.
+            let pack = CloudPack::new("joined");
+            reload(game, lp, &[pack.pack()]);
+            assert!(game.client.client_pack.environments.is_some());
+            assert_eq!(drawn(game, lp).cloud_height, 260.0);
+            assert_eq!(gameplay(game, lp).cloud_height, 250.0);
+            let (_, overworld_frame) = built(game);
 
-        // The Nether's synchronized type goes over the packs' Nether stack: its own modifier,
-        // 300 + 20, and not the Overworld's (300 + 10).
-        respawn(game, spawn(1, "minecraft:the_nether"));
-        assert_eq!(drawn(game).cloud_height, 320.0);
-        assert_eq!(gameplay(game).cloud_height, 300.0);
-        // Its base is the client's Nether, not its Overworld: the sky colour is the Nether's.
-        let nether = game.res.nether_environment().sample(&Sample::default());
-        let overworld_sky = game.res.environment().sample(&Sample::default()).sky_color;
-        assert_ne!(nether.sky_color, overworld_sky);
-        assert_eq!(drawn(game).sky_color, nether.sky_color);
-        assert_eq!(gameplay(game).sky_color, nether.sky_color);
-        assert_eq!(game.sky_darken_in(&game.world, Dim::Nether), 11);
+            // The Nether's synchronized type goes over the packs' Nether stack: its own modifier,
+            // 300 + 20, and not the Overworld's (300 + 10).
+            respawn(game, lp, spawn(1, "minecraft:the_nether"));
+            assert_eq!(drawn(game, lp).cloud_height, 320.0);
+            assert_eq!(gameplay(game, lp).cloud_height, 300.0);
+            // Its base is the client's Nether, not its Overworld: the sky colour is the Nether's.
+            let nether = game.res.nether_environment().sample(&Sample::default());
+            let overworld_sky = game.res.environment().sample(&Sample::default()).sky_color;
+            assert_ne!(nether.sky_color, overworld_sky);
+            assert_eq!(drawn(game, lp).sky_color, nether.sky_color);
+            assert_eq!(gameplay(game, lp).sky_color, nether.sky_color);
+            assert_eq!(game.sky_darken_in(lp, &lp.common.lv.world, Dim::Nether), 11);
 
-        // The End's goes over the packs' End stack: 400 + 30, not 400 + 10.
-        respawn(game, spawn(2, "minecraft:the_end"));
-        assert_eq!(drawn(game).cloud_height, 430.0);
-        assert_eq!(gameplay(game).cloud_height, 400.0);
+            // The End's goes over the packs' End stack: 400 + 30, not 400 + 10.
+            respawn(game, lp, spawn(2, "minecraft:the_end"));
+            assert_eq!(drawn(game, lp).cloud_height, 430.0);
+            assert_eq!(gameplay(game, lp).cloud_height, 400.0);
 
-        // Back in the Overworld, nothing changed: the environment the reload built is drawn
-        // again, not built anew.
-        respawn(game, spawn(0, "minecraft:overworld"));
-        let (overworld_gameplay, frame) = built(game);
-        assert!(Arc::ptr_eq(
-            frame.as_ref().unwrap(),
-            overworld_frame.as_ref().unwrap()
-        ));
-        assert_eq!(drawn(game).cloud_height, 260.0);
+            // Back in the Overworld, nothing changed: the environment the reload built is drawn
+            // again, not built anew.
+            respawn(game, lp, spawn(0, "minecraft:overworld"));
+            let (overworld_gameplay, frame) = built(game);
+            assert!(Arc::ptr_eq(
+                frame.as_ref().unwrap(),
+                overworld_frame.as_ref().unwrap()
+            ));
+            assert_eq!(drawn(game, lp).cloud_height, 260.0);
 
-        // The pack is dropped: the reload builds the frame's environment again, the server's
-        // 250 without the modifier; gameplay's, which has no pack layers, is kept.
-        reload(game, &[]);
-        assert!(game.client.client_pack.environments.is_none());
-        assert_eq!(drawn(game).cloud_height, 250.0);
-        let (gameplay_after, frame) = built(game);
-        assert!(frame.is_none());
-        assert!(Arc::ptr_eq(&gameplay_after, &overworld_gameplay));
+            // The pack is dropped: the reload builds the frame's environment again, the server's
+            // 250 without the modifier; gameplay's, which has no pack layers, is kept.
+            reload(game, lp, &[]);
+            assert!(game.client.client_pack.environments.is_none());
+            assert_eq!(drawn(game, lp).cloud_height, 250.0);
+            let (gameplay_after, frame) = built(game);
+            assert!(frame.is_none());
+            assert!(Arc::ptr_eq(&gameplay_after, &overworld_gameplay));
+        });
     });
 }
 
@@ -297,13 +310,15 @@ fn a_joined_levels_synced_cloud_height_reaches_the_frame_under_its_own_pack_laye
 #[ignore = "daily"]
 fn an_overworld_of_a_mods_type_draws_the_type_without_the_packs_overworld() {
     with_client_game(|game| {
-        let pack = CloudPack::new("mod-type");
-        reload(game, &[pack.pack()]);
-        assert!(game.client.client_pack.environments.is_some());
-        let _server = join(game, spawn(3, "minecraft:overworld"));
-        assert_eq!(drawn(game).cloud_height, 250.0);
-        assert_eq!(gameplay(game).cloud_height, 250.0);
-        assert!(built(game).1.is_none());
+        game.with_here(|game, lp| {
+            let pack = CloudPack::new("mod-type");
+            reload(game, lp, &[pack.pack()]);
+            assert!(game.client.client_pack.environments.is_some());
+            let _server = join(game, lp, spawn(3, "minecraft:overworld"));
+            assert_eq!(drawn(game, lp).cloud_height, 250.0);
+            assert_eq!(gameplay(game, lp).cloud_height, 250.0);
+            assert!(built(game).1.is_none());
+        });
     });
 }
 
@@ -314,33 +329,35 @@ fn an_overworld_of_a_mods_type_draws_the_type_without_the_packs_overworld() {
 #[ignore = "daily"]
 fn an_unchanged_type_reuses_its_environments_and_a_changed_one_is_built_again() {
     with_client_game(|game| {
-        let pack = CloudPack::new("reuse");
-        reload(game, &[pack.pack()]);
-        let _server = join(game, spawn(0, "minecraft:overworld"));
-        let (own, frame) = built(game);
-        // A death respawn into the same level.
-        respawn(game, spawn(0, "minecraft:overworld"));
-        let (again_own, again_frame) = built(game);
-        assert!(Arc::ptr_eq(&own, &again_own));
-        assert!(Arc::ptr_eq(
-            frame.as_ref().unwrap(),
-            again_frame.as_ref().unwrap()
-        ));
+        game.with_here(|game, lp| {
+            let pack = CloudPack::new("reuse");
+            reload(game, lp, &[pack.pack()]);
+            let _server = join(game, lp, spawn(0, "minecraft:overworld"));
+            let (own, frame) = built(game);
+            // A death respawn into the same level.
+            respawn(game, lp, spawn(0, "minecraft:overworld"));
+            let (again_own, again_frame) = built(game);
+            assert!(Arc::ptr_eq(&own, &again_own));
+            assert!(Arc::ptr_eq(
+                frame.as_ref().unwrap(),
+                again_frame.as_ref().unwrap()
+            ));
 
-        // The next server's Overworld says 270: the same type name with other JSON is built
-        // from that JSON, not taken from what 250 built.
-        let mut types = server_types();
-        types[0].1 = with_height("overworld", 270.0);
-        send_types(game, &types);
-        login(game, spawn(0, "minecraft:overworld"));
-        assert_eq!(drawn(game).cloud_height, 280.0);
-        assert_eq!(gameplay(game).cloud_height, 270.0);
-        let (changed_own, changed_frame) = built(game);
-        assert!(!Arc::ptr_eq(&own, &changed_own));
-        assert!(!Arc::ptr_eq(
-            frame.as_ref().unwrap(),
-            changed_frame.as_ref().unwrap()
-        ));
+            // The next server's Overworld says 270: the same type name with other JSON is built
+            // from that JSON, not taken from what 250 built.
+            let mut types = server_types();
+            types[0].1 = with_height("overworld", 270.0);
+            send_types(game, lp, &types);
+            login(game, lp, spawn(0, "minecraft:overworld"));
+            assert_eq!(drawn(game, lp).cloud_height, 280.0);
+            assert_eq!(gameplay(game, lp).cloud_height, 270.0);
+            let (changed_own, changed_frame) = built(game);
+            assert!(!Arc::ptr_eq(&own, &changed_own));
+            assert!(!Arc::ptr_eq(
+                frame.as_ref().unwrap(),
+                changed_frame.as_ref().unwrap()
+            ));
+        });
     });
 }
 

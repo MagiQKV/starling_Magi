@@ -2,8 +2,11 @@
 use super::*;
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    pub(super) fn mod_book_placement_stocks(&mut self) -> Vec<(ItemStack, i32)> {
-        let Some(menu) = self.native_screen_menu() else {
+    pub(super) fn mod_book_placement_stocks(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Vec<(ItemStack, i32)> {
+        let Some(menu) = self.native_screen_menu(lp) else {
             return Vec::new();
         };
         if mod_api::RecipeBookLayout::declaring_mod(menu).is_none() {
@@ -31,17 +34,18 @@ impl crate::game::ClientGame<'_> {
             } => vec![*template, *base, *addition],
             mod_api::RecipeBookLayout::Mod => Vec::new(),
         };
-        let mut stacks: Vec<_> = self
+        let mut stacks: Vec<_> = lp
             .common
+            .pl
             .inventory
             .iter()
             .flatten()
             .filter(|stack| sunrise_sim::menu::place::usable_for_crafting(stack))
             .cloned()
             .collect();
-        let base = self.native_screen_container_slot_base();
+        let base = self.native_screen_container_slot_base(lp);
         for slot in slots {
-            if let Some(stack) = self.slot_mut(base + usize::from(slot)).clone() {
+            if let Some(stack) = self.slot_mut(lp, base + usize::from(slot)).clone() {
                 stacks.push(stack);
             }
         }

@@ -18,60 +18,71 @@ use {
 fn a_mod_set_look_is_clamped_and_sent_once_by_the_tick() {
     mod_platform::testing::with_mods(Vec::new().into(), || {
         with_client_game(|game| {
-            assert_eq!(
-                game.set_local_rotation(10.0, 5.0),
-                Err(LocalRotationError::NoWorld)
-            );
-            let mut server = Connection::local(logged_client(game));
-            server
-                .reader
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            finish_login(game, &mut server);
-            game.client.title.0 = None;
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-            // The baseline: the first sync sends the position.
-            game.remote_send_state(0);
-            sent_moves(game, &mut server);
-
-            // Yaw stays unwrapped, pitch is clamped; the call itself sends nothing.
-            assert_eq!(game.set_local_rotation(450.0, 120.0), Ok(()));
-            assert_eq!((game.yaw, game.pitch), (450.0, 90.0));
-            assert!(sent_moves(game, &mut server).is_empty());
-            for (yaw, pitch) in [
-                (f32::NAN, 0.0),
-                (0.0, f32::INFINITY),
-                (f32::NEG_INFINITY, 0.0),
-            ] {
+            game.with_here(|game, lp| {
                 assert_eq!(
-                    game.set_local_rotation(yaw, pitch),
-                    Err(LocalRotationError::NotFinite)
+                    game.set_local_rotation(lp, 10.0, 5.0),
+                    Err(LocalRotationError::NoWorld)
                 );
-                assert_eq!((game.yaw, game.pitch), (450.0, 90.0), "unchanged");
-            }
-            game.remote_send_state(0);
-            assert_eq!(sent_moves(game, &mut server), [("rot", 450.0, 90.0)]);
+                let mut server = Connection::local(logged_client(game, lp));
+                server
+                    .reader
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                finish_login(game, lp, &mut server);
+                game.client.title.0 = None;
+                lp.common
+                    .pl
+                    .player
+                    .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
+                crate::game::remote::tests::spawn_menu_test(game, lp);
+                // The baseline: the first sync sends the position.
+                game.remote_send_state(lp, 0);
+                sent_moves(game, lp, &mut server);
 
-            // Two calls in one tick: one packet, the last values.
-            game.set_local_rotation(30.0, -10.0).unwrap();
-            game.set_local_rotation(-200.0, 45.0).unwrap();
-            game.remote_send_state(0);
-            assert_eq!(sent_moves(game, &mut server), [("rot", -200.0, 45.0)]);
-            game.remote_send_state(0);
-            assert!(sent_moves(game, &mut server).is_empty(), "nothing new");
+                // Yaw stays unwrapped, pitch is clamped; the call itself sends nothing.
+                assert_eq!(game.set_local_rotation(lp, 450.0, 120.0), Ok(()));
+                assert_eq!((lp.common.pl.yaw, lp.common.pl.pitch), (450.0, 90.0));
+                assert!(sent_moves(game, lp, &mut server).is_empty());
+                for (yaw, pitch) in [
+                    (f32::NAN, 0.0),
+                    (0.0, f32::INFINITY),
+                    (f32::NEG_INFINITY, 0.0),
+                ] {
+                    assert_eq!(
+                        game.set_local_rotation(lp, yaw, pitch),
+                        Err(LocalRotationError::NotFinite)
+                    );
+                    assert_eq!(
+                        (lp.common.pl.yaw, lp.common.pl.pitch),
+                        (450.0, 90.0),
+                        "unchanged"
+                    );
+                }
+                game.remote_send_state(lp, 0);
+                assert_eq!(sent_moves(game, lp, &mut server), [("rot", 450.0, 90.0)]);
 
-            // Riding: the passenger's rotation-only packet.
-            game.riding = Some(99);
-            game.set_local_rotation(12.0, 3.0).unwrap();
-            game.remote_send_state(0);
-            assert_eq!(sent_moves(game, &mut server), [("rot", 12.0, 3.0)]);
-            game.riding = None;
+                // Two calls in one tick: one packet, the last values.
+                game.set_local_rotation(lp, 30.0, -10.0).unwrap();
+                game.set_local_rotation(lp, -200.0, 45.0).unwrap();
+                game.remote_send_state(lp, 0);
+                assert_eq!(sent_moves(game, lp, &mut server), [("rot", -200.0, 45.0)]);
+                game.remote_send_state(lp, 0);
+                assert!(sent_moves(game, lp, &mut server).is_empty(), "nothing new");
 
-            game.client.remote.as_mut().unwrap().logged_in = false;
-            assert_eq!(
-                game.set_local_rotation(0.0, 0.0),
-                Err(LocalRotationError::NoWorld)
-            );
+                // Riding: the passenger's rotation-only packet.
+                game.spawn_entity(lp, 99, "minecraft:oak_boat", [0.0; 3], [0.0; 3]);
+                game.seat_local_on(99);
+                game.set_local_rotation(lp, 12.0, 3.0).unwrap();
+                game.remote_send_state(lp, 0);
+                assert_eq!(sent_moves(game, lp, &mut server), [("rot", 12.0, 3.0)]);
+                assert!(game.unseat_local());
+
+                game.client.remote.as_mut().unwrap().logged_in = false;
+                assert_eq!(
+                    game.set_local_rotation(lp, 0.0, 0.0),
+                    Err(LocalRotationError::NoWorld)
+                );
+            });
         });
     });
 }
@@ -83,36 +94,44 @@ fn a_mod_set_look_is_clamped_and_sent_once_by_the_tick() {
 fn a_player_dead_for_twenty_ticks_sends_nothing_until_it_respawns() {
     mod_platform::testing::with_mods(Vec::new().into(), || {
         with_client_game(|game| {
-            let mut server = Connection::local(logged_client(game));
-            server
-                .reader
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            finish_login(game, &mut server);
-            game.client.title.0 = None;
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-            game.remote_send_state(0);
-            sent_packets(game, &mut server);
+            game.with_here(|game, lp| {
+                let mut server = Connection::local(logged_client(game, lp));
+                server
+                    .reader
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                finish_login(game, lp, &mut server);
+                game.client.title.0 = None;
+                lp.common
+                    .pl
+                    .player
+                    .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
+                game.remote_send_state(lp, 0);
+                sent_packets(game, lp, &mut server);
 
-            game.client.screen = sunrise_gameplay_common::game::Screen::Dead;
-            game.client.chat_ui.death_time = 19;
-            game.yaw = 10.0;
-            game.remote_send_state(1);
-            assert!(sent_packets(game, &mut server) > 0, "still sent at 19");
+                game.client.screen = sunrise_gameplay_common::game::Screen::Dead;
+                game.client.chat_ui.death_time = 19;
+                lp.common.pl.yaw = 10.0;
+                game.remote_send_state(lp, 1);
+                assert!(sent_packets(game, lp, &mut server) > 0, "still sent at 19");
 
-            game.client.chat_ui.death_time = 20;
-            for call in 0..25 {
-                game.yaw = 20.0 + call as f32;
-                game.remote_send_state(call as u8 & 1);
-                assert_eq!(sent_packets(game, &mut server), 0, "call {call}");
-            }
+                game.client.chat_ui.death_time = 20;
+                for call in 0..25 {
+                    lp.common.pl.yaw = 20.0 + call as f32;
+                    game.remote_send_state(lp, call as u8 & 1);
+                    assert_eq!(sent_packets(game, lp, &mut server), 0, "call {call}");
+                }
 
-            // The respawn's new player starts its death clock again.
-            game.client.screen = sunrise_gameplay_common::game::Screen::Playing;
-            game.client.chat_ui.death_time = 0;
-            game.yaw = 90.0;
-            game.remote_send_state(1);
-            assert!(sent_packets(game, &mut server) > 0, "sent after respawn");
+                // The respawn's new player starts its death clock again.
+                game.client.screen = sunrise_gameplay_common::game::Screen::Playing;
+                game.client.chat_ui.death_time = 0;
+                lp.common.pl.yaw = 90.0;
+                game.remote_send_state(lp, 1);
+                assert!(
+                    sent_packets(game, lp, &mut server) > 0,
+                    "sent after respawn"
+                );
+            });
         });
     });
 }
@@ -131,7 +150,9 @@ fn a_new_player_sends_input_and_sprint_like_26_3() {
         || {
             let witness = sent_input_witness();
             mod_platform::testing::with_mods(Vec::new().into(), || {
-                with_client_game(|game| new_player_input_and_sprint(game, &witness));
+                with_client_game(|game| {
+                    game.with_here(|game, lp| new_player_input_and_sprint(game, lp, &witness))
+                });
             })
         },
     );
@@ -139,6 +160,7 @@ fn a_new_player_sends_input_and_sprint_like_26_3() {
 
 fn new_player_input_and_sprint(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     witness: &serde_json::Value,
 ) {
     use sunrise_client::net::{Event, ingress};
@@ -179,36 +201,41 @@ fn new_player_input_and_sprint(
     };
     let mut teleport = 0;
     // The server places the player: its level is loaded and it sends again.
-    let mut placed = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>| {
+    let mut placed = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                      lp: &mut sunrise_client_gameplay::game::ClientTurn| {
         teleport += 1;
-        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
-            teleport,
-            position: [0.5, 65.0, 0.5],
-            delta: [0.0; 3],
-            yaw: 0.0,
-            pitch: 0.0,
-            relatives: 0,
-        }))
+        game.handle_packet(
+            lp,
+            C::PlayerPosition(play::PlayerPosition {
+                teleport,
+                position: [0.5, 65.0, 0.5],
+                delta: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                relatives: 0,
+            }),
+        )
         .unwrap();
         game.client.title.0 = None;
     };
     let send = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                lp: &mut sunrise_client_gameplay::game::ClientTurn,
                 server: &mut Connection,
                 keys: u8,
                 sprint: bool| {
-        game.player.as_mut().unwrap().sprinting = sprint;
-        game.remote_send_state(keys);
-        sent_input(game, server)
+        lp.common.pl.player.as_mut().unwrap().sprinting = sprint;
+        game.remote_send_state(lp, keys);
+        sent_input(game, lp, server)
     };
 
-    let mut server = Connection::local(logged_client(game));
+    let mut server = Connection::local(logged_client(game, lp));
     server
         .reader
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
-    finish_login(game, &mut server);
-    game.handle_packet(login()).unwrap();
-    placed(game);
+    finish_login(game, lp, &mut server);
+    game.handle_packet(lp, login()).unwrap();
+    placed(game, lp);
     let mut steps = witness["steps"].as_array().unwrap().iter();
     let mut in_nether = false;
     for transition in [
@@ -231,7 +258,7 @@ fn new_player_input_and_sprint(
                     "{case}: the witness's step"
                 );
                 assert_eq!(
-                    send(game, &mut server, SNEAK, true),
+                    send(game, lp, &mut server, SNEAK, true),
                     json_strings(&step["before"]),
                     "{case}: before"
                 );
@@ -244,10 +271,13 @@ fn new_player_input_and_sprint(
                             0
                         };
                         let dimension = if in_nether { NETHER } else { OVERWORLD };
-                        game.handle_packet(C::Respawn(play::Respawn {
-                            spawn: spawn(dimension),
-                            keep,
-                        }))
+                        game.handle_packet(
+                            lp,
+                            C::Respawn(play::Respawn {
+                                spawn: spawn(dimension),
+                                keep,
+                            }),
+                        )
                         .unwrap();
                     }
                     "reconfigure_then_login" => {
@@ -264,20 +294,20 @@ fn new_player_input_and_sprint(
                             .unwrap()
                             .backlog
                             .push_back(Received::Event(event, credit));
-                        game.poll_remote_events(true).unwrap();
+                        game.poll_remote_events(lp, true).unwrap();
                         assert!(game.client.remote.as_ref().unwrap().reconfiguring.is_some());
-                        game.handle_packet(login()).unwrap();
+                        game.handle_packet(lp, login()).unwrap();
                         in_nether = false;
                     }
                     _ => {
-                        game.handle_packet(login()).unwrap();
+                        game.handle_packet(lp, login()).unwrap();
                         in_nether = false;
                     }
                 }
-                placed(game);
+                placed(game, lp);
                 let keys = if shift { SNEAK } else { 0 };
                 assert_eq!(
-                    send(game, &mut server, keys, sprint),
+                    send(game, lp, &mut server, keys, sprint),
                     json_strings(&step["after"]),
                     "{case}: after"
                 );

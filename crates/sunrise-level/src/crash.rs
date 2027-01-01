@@ -237,7 +237,7 @@ pub fn operating_system() -> String {
                 .find_map(|l| l.strip_prefix("PRETTY_NAME="))
                 .map(|v| v.trim_matches('"').to_owned())
         });
-        let kernel = read("/proc/sys/kernel/osrelease").map(|k| k.trim().to_owned());
+        let kernel = read("/proc/sys/kernel/osrelease").map(|k| k.trim().to_owned()); // java-string: OS file, not vanilla text
         match (name, kernel) {
             (Some(n), Some(k)) => Some(format!("{n}, kernel {k}")),
             (n, k) => n.or(k),
@@ -280,7 +280,7 @@ fn memory() -> String {
     let kib = |text: &str, key: &str| -> Option<u64> {
         text.lines()
             .find(|l| l.starts_with(key))?
-            .split_whitespace()
+            .split_whitespace() // java-string: /proc text, not vanilla
             .nth(1)?
             .parse()
             .ok()
@@ -629,7 +629,7 @@ pub fn stack_lines(backtrace: &str, from_panic: bool) -> String {
         .unwrap_or(&manifest);
     let mut frames: Vec<(String, Option<String>)> = Vec::new();
     for line in backtrace.lines() {
-        let line = line.trim();
+        let line = line.trim(); // java-string: Rust backtrace text, not vanilla
         if let Some(at) = line.strip_prefix("at ") {
             if let Some(frame) = frames.last_mut() {
                 frame.1 = Some(short_path(&at.replace('\\', "/"), root).to_owned());

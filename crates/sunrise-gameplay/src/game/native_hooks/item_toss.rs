@@ -9,10 +9,15 @@ impl crate::game::ServerGame<'_> {
     /// and are lost. Server-side.
     pub(in crate::game) fn native_item_toss(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         item: ItemEntityRef,
         canceled: &mut bool,
     ) {
-        self.fire_item_toss(player, item, canceled);
+        #[cfg(test)]
+        crate::game::server_side::players::failpoint::hit(
+            crate::game::server_side::players::failpoint::At::ItemToss,
+        );
+        self.fire_item_toss(lp, player, item, canceled);
     }
 }

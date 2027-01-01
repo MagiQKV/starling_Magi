@@ -14,12 +14,7 @@ pub mod tests {
             });
         let types = sunrise_sim::mobs::MobTypes::load(&root).ok()?;
         let t = std::sync::Arc::new(types.types.get(kind)?.clone());
-        Some(sunrise_sim::mobs::Mob::new(
-            7,
-            t,
-            sunrise_core::geometry::Vec3::new(1.5, 64.0, -2.5),
-            0.0,
-        ))
+        Some(sunrise_sim::mobs::Mob::new(t, 0.0))
     }
     pub fn block_of(at: Vec3) -> [i32; 3] {
         [

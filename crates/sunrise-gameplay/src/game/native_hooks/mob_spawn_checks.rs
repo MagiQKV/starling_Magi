@@ -7,9 +7,10 @@ impl crate::game::ServerGame<'_> {
     /// predicate result; `Succeed` and `Fail` override it without undoing draws. Server-side.
     pub(in crate::game) fn native_mob_spawn_placement_check(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         call: mod_api::__private::MobSpawnPlacementCheckCall<'_>,
     ) {
-        self.fire_mob_spawn_placement_check(call);
+        self.fire_mob_spawn_placement_check(lp, call);
     }
     /// `MobSpawnEvent.PositionCheck`: the freshly created mob of type `kind`
     /// may stand at `pos` in `level` for `reason` (`Mob.checkSpawnRules` and
@@ -19,8 +20,9 @@ impl crate::game::ServerGame<'_> {
     /// `Succeed` or `Fail` skips them. Server-side.
     pub(in crate::game) fn native_mob_spawn_position_check(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         call: mod_api::__private::MobSpawnPositionCheckCall<'_>,
     ) {
-        self.fire_mob_spawn_position_check(call);
+        self.fire_mob_spawn_position_check(lp, call);
     }
 }

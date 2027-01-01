@@ -27,20 +27,14 @@ pub(super) fn load_ordered_kind(
     overlay: &PackOverlay,
     kind: &str,
 ) -> io::Result<HashMap<String, Value>> {
-    let registry: Value = match fs::read(root.join("registries.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
-        Err(error) => return Err(error),
-    };
-    let reader = LootJson(registry["minecraft:data_component_type"]["entries"].as_object());
-    types::load_files(root, overlay, kind, |bytes| reader.read(bytes))
+    types::load_files(root, overlay, kind, |bytes| LootJson.read(bytes))
 }
 
 /// Read loot JSON normally except for the component patch of `set_components`.
 /// That map must resolve spellings in document order before entering JSON Value.
 #[derive(Clone, Copy)]
-struct LootJson<'a>(Option<&'a Map<String, Value>>);
-impl LootJson<'_> {
+struct LootJson;
+impl LootJson {
     fn read(self, bytes: &[u8]) -> serde_json::Result<Value> {
         let mut input = serde_json::Deserializer::from_slice(bytes);
         let value = self.deserialize(&mut input)?;
@@ -48,13 +42,13 @@ impl LootJson<'_> {
         Ok(value)
     }
 }
-impl<'de> DeserializeSeed<'de> for LootJson<'_> {
+impl<'de> DeserializeSeed<'de> for LootJson {
     type Value = Value;
     fn deserialize<D: serde::Deserializer<'de>>(self, input: D) -> Result<Value, D::Error> {
         input.deserialize_any(self)
     }
 }
-impl<'de> Visitor<'de> for LootJson<'_> {
+impl<'de> Visitor<'de> for LootJson {
     type Value = Value;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("loot JSON")
@@ -109,8 +103,7 @@ impl<'de> Visitor<'de> for LootJson<'_> {
         let patch = matches!(kind, Some("minecraft:set_components" | "set_components"));
         if let Some(components) = components {
             let value = if patch {
-                serde_json::Deserializer::from_str(components.get())
-                    .deserialize_map(ComponentPatch(self.0))
+                serde_json::Deserializer::from_str(components.get()).deserialize_map(ComponentPatch)
             } else {
                 serde_json::from_str(components.get())
             }
@@ -125,8 +118,8 @@ impl<'de> Visitor<'de> for LootJson<'_> {
     }
 }
 
-struct ComponentPatch<'a>(Option<&'a Map<String, Value>>);
-impl<'de> Visitor<'de> for ComponentPatch<'_> {
+struct ComponentPatch;
+impl<'de> Visitor<'de> for ComponentPatch {
     type Value = Value;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a component patch object")
@@ -138,9 +131,6 @@ impl<'de> Visitor<'de> for ComponentPatch<'_> {
             let id = Identifier::parse(removal.unwrap_or(&key))
                 .map_err(|_| A::Error::custom(format!("invalid component ID {key:?}")))?
                 .to_string();
-            if self.0.is_some_and(|known| !known.contains_key(&id)) {
-                return Err(A::Error::custom(format!("unknown component ID {id}")));
-            }
             let marker = format!("!{id}");
             if removal.is_some() {
                 if !value.is_object() {

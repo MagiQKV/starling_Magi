@@ -31,6 +31,19 @@ impl Vanilla {
     pub fn own_collision(&self) -> BlockCollisionRegistry<'static> {
         crate::collisions::load(&self.root, self.assets.registry).unwrap()
     }
+    fn load(root: PathBuf) -> Self {
+        let assets = Assets::load(&root).unwrap();
+        let facts = BlockFacts::load(&root, assets.registry).unwrap();
+        let collision = crate::collisions::load(&root, assets.registry).unwrap();
+        let motion = MotionResources::load(&root, &assets).unwrap();
+        Self {
+            root,
+            facts,
+            assets,
+            collision,
+            motion,
+        }
+    }
 }
 
 /// The prepared vanilla data at `SUNRISE_TEST_RESOURCES`, or the checkout's
@@ -50,23 +63,23 @@ pub(crate) fn vanilla() -> Option<&'static Vanilla> {
             if !root.join("movement-properties.nbt").exists() {
                 return None;
             }
-            let assets = Assets::load(&root).unwrap();
-            let facts = BlockFacts::load(&root, assets.registry).unwrap();
-            let collision = crate::collisions::load(&root, assets.registry).unwrap();
-            let motion = MotionResources::load(&root, &assets).unwrap();
-            Some(Vanilla {
-                root,
-                facts,
-                assets,
-                collision,
-                motion,
-            })
+            Some(Vanilla::load(root))
         })
         .as_ref();
     if resources.is_none() {
         report_missing();
     }
     resources
+}
+
+/// The prepared vanilla data through `prepared_test_root`, cached for the test process.
+#[cfg(test)]
+pub(crate) fn prepared_vanilla() -> &'static Vanilla {
+    static PREPARED: OnceLock<Vanilla> = OnceLock::new();
+    PREPARED.get_or_init(|| {
+        let root = crate::prepared_test_root::prepared_root(&[&["movement-properties.nbt"]]);
+        Vanilla::load(root)
+    })
 }
 
 /// Motion tables for daily tests that require prepared resources rather than skipping without them.
@@ -88,11 +101,12 @@ pub(crate) fn prepared_motion() -> MotionResources {
 /// Attribute missing prepared data to every calling test, including cached misses.
 pub(crate) fn report_missing() {
     use std::{
-        collections::HashSet,
         io::Write,
         sync::{LazyLock, Mutex},
     };
-    static SKIPPED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+    // LOOKUP
+    static SKIPPED: LazyLock<Mutex<crate::fast_hash::FxHashSet<String>>> =
+        LazyLock::new(|| Mutex::new(crate::fast_hash::FxHashSet::default()));
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("<unnamed test>");
     let mut skipped = SKIPPED.lock().unwrap();

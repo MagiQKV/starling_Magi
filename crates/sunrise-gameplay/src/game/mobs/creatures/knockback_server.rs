@@ -7,6 +7,7 @@ impl crate::game::ServerGame<'_> {
     /// the ground.
     pub fn knock_back_player(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         power: f64,
         xd: f64,
         zd: f64,
@@ -14,12 +15,13 @@ impl crate::game::ServerGame<'_> {
         attack: &Attack,
         damage: f32,
     ) {
-        self.knock_back_player_full(power, xd, zd, source, attack, damage, false);
+        self.knock_back_player_full(lp, power, xd, zd, source, attack, damage, false);
     }
 
     /// Full living knockback entry. Effect pushes enter here directly.
     pub fn knock_back_player_full(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         power: f64,
         xd: f64,
         zd: f64,
@@ -31,22 +33,27 @@ impl crate::game::ServerGame<'_> {
         // No attacker named: the mob the player was last hurt by.
         let credited;
         let attack = if attack.attacker == 0
-            && let Some((Who::Mob(id), _)) = self.player_hurt_by()
+            && let Some((Who::Mob(id), _)) = self.player_hurt_by(lp)
         {
-            credited = self.attack_of(id as i32);
+            credited = self.attack_of(lp, id as i32);
             &credited
         } else {
             attack
         };
         let plan = self.prepare_knockback_credit(
-            self.player.as_ref().map_or(0, |p| p.entity_id),
+            lp,
+            lp.common.pl.player.as_ref().map_or(0, |p| p.entity_id),
             None,
             attack,
         );
-        let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
-        if let Some(p) = self.common.player.as_mut() {
-            let level =
-                crate::game::entity_server::damage_level_of!(self, attack, &mut credit, None);
+        let mut credit = plan.lend(
+            sunrise_sim::store::key::EntityKey::from_parts(0, 0),
+            &mut lp.common.lv.bodies.living,
+        );
+        if let Some(p) = lp.common.pl.player.as_mut() {
+            crate::game::entity_server::damage_level_of!(
+                lp; self, attack, &mut credit, None => level
+            );
             apply_player_knockback(p, level, power, (xd, zd), source);
         }
     }

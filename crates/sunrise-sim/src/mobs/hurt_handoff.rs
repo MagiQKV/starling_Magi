@@ -41,7 +41,7 @@ pub enum MobHurtAction {
 #[derive(Debug)]
 pub struct PausedMobHurt {
     pub victim: u32,
-    pub join: crate::join_seq::JoinSeq,
+    pub key: EntityKey,
     pub attack: Attack,
     pub lent_attacker: Option<i32>,
     pub action: MobHurtAction,
@@ -66,6 +66,8 @@ impl PausedMobHurt {
 impl Mob {
     pub(super) fn pause_hurt(
         &mut self,
+        base: &mut EntityBase,
+        _synced: &mut MobSyncedWork,
         level: &mut DamageLevel<'_>,
         hit: MobHurt,
         stage: HurtStage,
@@ -73,8 +75,8 @@ impl Mob {
     ) {
         self.hurt_paused = true;
         level.pause_mob_hurt(PausedMobHurt {
-            victim: self.core.id,
-            join: self.core.join,
+            victim: base.id.get(),
+            key: base.key(),
             attack: level.attack().clone(),
             lent_attacker: level.lent_attacker(),
             action,
@@ -96,9 +98,11 @@ impl Mob {
     /// entry guards nor reduction modifiers that ran before the yield are replayed.
     pub fn resume_hurt(
         &mut self,
+        base: &mut EntityBase,
+        synced: &mut MobSyncedWork,
         level: &mut DamageLevel<'_>,
         paused: PausedMobHurt,
-        armor_effectiveness: Option<&mut dyn FnMut(f32, &mut LegacyRandom) -> f32>,
+        armor_effectiveness: Option<&mut dyn FnMut(f32, &mut LevelRandom) -> f32>,
     ) -> bool {
         let PausedMobHurt {
             hit,
@@ -120,15 +124,17 @@ impl Mob {
         self.hurt_paused = false;
         let source = hit.source;
         let hurt = match stage {
-            HurtStage::Wake => self.hurt_after_wake(level, hit, armor_effectiveness),
-            HurtStage::AfterResistance(reduced) => self.hurt_after_resistance(level, hit, reduced),
+            HurtStage::Wake => self.hurt_after_wake(base, synced, level, hit, armor_effectiveness),
+            HurtStage::AfterResistance(reduced) => {
+                self.hurt_after_resistance(base, synced, level, hit, reduced)
+            }
         };
         if self.hurt_paused {
             level.paused_mob_hurt().direct_tail = direct_tail;
         } else {
-            self.finish_species_hurt(level, &source, true);
+            self.finish_species_hurt(base, synced.read(), level, &source, true);
             if let Some((direct, cloud)) = direct_tail {
-                self.finish_damage_by(hurt, &source, direct, cloud);
+                self.finish_damage_by(base, hurt, &source, direct, cloud);
             }
         }
         self.attacker_aim = old_aim;

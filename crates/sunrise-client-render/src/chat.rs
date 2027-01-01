@@ -11,6 +11,7 @@ use crate::{
     screen_draw::{self as d, Draw, Measure, TextField},
     text::{self, ClickEvent, Style, Text},
 };
+use sunrise_core::java_string;
 
 #[path = "chat/starling.rs"]
 mod starling;
@@ -863,6 +864,11 @@ impl Chat {
         self.deletions.clear();
         self.scroll = 0;
     }
+    /// `ChatComponent.clearMessages(true)`: the messages go and the sent history is the command history again.
+    pub fn clear_messages(&mut self) {
+        self.clear();
+        self.recent = self.commands.clone();
+    }
     /// `ChatComponent.deleteMessage`: the server deleted a message. One
     /// shown for 60 ticks becomes the grey "deleted" marker now; a newer
     /// one waits until then (`messageDeletionQueue`).
@@ -1622,39 +1628,19 @@ fn last_word_index(s: &str) -> usize {
     if prev_space { s.len() } else { out }
 }
 /// `ChatScreen.normalizeChatMessage`: `String.trim`, then
-/// `StringUtils.normalizeSpace` (one space for every run of whitespace), then
+/// `StringUtils.normalizeSpace` (one space for every run of whitespace, U+00A0 included), then
 /// `StringUtil.trimChatMessage` (the first 256 UTF-16 code units, the length
 /// `ServerboundChatPacket`'s `stringUtf8(256)` decodes). The chat screen sends
 /// this, not what was typed: a line of spaces sends nothing, and a message the
 /// packet cannot hold is cut on the client, as vanilla's is, instead of by the
 /// server.
 pub fn normalize_chat_message(message: &str) -> String {
-    // String.trim: the code points up to U+0020, which is not `str::trim`'s
-    // Unicode whitespace (U+00A0 is not Java whitespace and stays).
-    let trimmed = message.trim_matches(|c: char| c <= ' ');
-    let text = normalize_space(trimmed);
+    let trimmed = java_string::java_trim(message);
+    let text = java_string::normalize_space(trimmed);
     // A command keeps the packet's longer limit (32767), so /build and the
     // command block can carry long lines; a chat line stays at 256.
     let limit = if text.starts_with('/') { 32767 } else { 256 };
     truncate_utf16(&text, limit)
-}
-/// `StringUtils.normalizeSpace`: one space for every run of
-/// `Character.isWhitespace`, and none at either end.
-fn normalize_space(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut space = false;
-    for c in s.chars() {
-        if crate::ui::java_whitespace(c) {
-            space = !out.is_empty();
-        } else {
-            if space {
-                out.push(' ');
-                space = false;
-            }
-            out.push(c);
-        }
-    }
-    out
 }
 /// `StringUtil.truncateStringIfNecessary(s, 256, false)`: Java counts UTF-16
 /// code units (`String.length`), so 129 emoji are cut to 128 of them, where

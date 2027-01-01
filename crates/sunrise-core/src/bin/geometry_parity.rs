@@ -139,7 +139,7 @@ fn main() -> io::Result<()> {
     let mut shapes = Vec::<VoxelShape>::new();
     for (line_number, line) in io::stdin().lock().lines().enumerate() {
         let line = line?;
-        let mut input = Input(line.split_whitespace());
+        let mut input = Input(line.split_whitespace()); // java-string: parity harness stdin, not vanilla text
         let operation = input.word().to_owned();
         writeln!(out, "command {} {operation}", line_number + 1)?;
         match operation.as_str() {
@@ -281,7 +281,7 @@ fn main() -> io::Result<()> {
                     u8::from(a.closer_than(b, t)),
                     Direction::approximate_nearest(a) as u8
                 )?;
-                let order = Axis::step_order(a);
+                let order = a.step_order();
                 writeln!(
                     out,
                     "order {} {} {}",

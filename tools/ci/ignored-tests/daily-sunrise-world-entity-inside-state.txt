@@ -1,0 +1,3 @@
+# Tests run on the daily lane rather than every push PR; checked against source in CI.
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-world level::entity_inside_state_tests::entity_inside_state_matches_entity_inside_for_sensing_blocks lib daily resources

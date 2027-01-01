@@ -10,10 +10,11 @@ impl crate::game::ServerGame<'_> {
     #[inline(never)]
     pub(in crate::game) fn native_is_primary_item_for(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         stack: &ItemStack,
         enchantment: &str,
         primary: &mut bool,
     ) {
-        self.fire_is_primary_item_for(stack, enchantment, primary);
+        self.fire_is_primary_item_for(lp, stack, enchantment, primary);
     }
 }

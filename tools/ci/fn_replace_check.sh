@@ -7,7 +7,7 @@
 # signature) of this checkout's HEAD: the launcher reads its SDK from there (SUNRISE_SDK_BASE), checking the signature
 # as it does a release's. The daily run signs its own SDK with a throwaway key and passes the public key in
 # SUNRISE_SDK_TRUSTED_KEY, which only a launcher built with debug_assertions trusts (sunrise_release_sign::sdk_keys_for);
-# a published release needs no key. With RESOURCES (a prepared `sunrise-client/26.3` folder), the server starts, takes `/tick` commands
+# a published release needs no key. With RESOURCES (a prepared `sunrise-client/<game>` folder), the server starts, takes `/tick` commands
 # and stops; every mixin helper prints a line starting `fnr:`.
 set -euo pipefail
 launcher=$(realpath "$1")
@@ -39,11 +39,17 @@ mkdir -p "$source"
 git -C "$root" archive "$revision" | tar -x -C "$source"
 find "$source" -type l -delete
 printf '%s' "$revision" > "$source/.horizon-revision"
+game=$(sed -n 's/^pub const VERSION_ID: &str = "\([^"]*\)";$/\1/p' "$source/crates/sunrise-core/src/version.rs")
+[[ "$game" == *$'\n'* ]] && { echo "multiple VERSION_ID declarations in $source/crates/sunrise-core/src/version.rs" >&2; exit 2; }
+if ! (LC_ALL=C; [[ "$game" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$ ]]); then
+  echo "invalid or missing VERSION_ID in $source/crates/sunrise-core/src/version.rs: ${game:-<empty>}" >&2
+  exit 2
+fi
 
 base=$data/versions/ci
-mkdir -p "$base/.local/sunrise-client/26.3"
+mkdir -p "$base/.local/sunrise-client/$game"
 touch "$base/.installed"
-echo '{}' > "$base/.local/sunrise-client/26.3/sunrise-resources.json"
+echo '{}' > "$base/.local/sunrise-client/$game/sunrise-resources.json"
 version=$data/versions/native-ci
 mkdir -p "$version"
 touch "$version/.installed"
@@ -56,7 +62,7 @@ mods=$scratch/mods/fnr
 mkdir -p "$mods"
 for mod in ${FNR_MODS:-alpha beta}; do
   cp -r "${FNR_MOD_ROOT:-$root/tools/ci/fn-replace-check}/$mod" "$mods/fnr_$mod"
-  sed -i "s/^sunrise = \"HEAD\"$/sunrise = \"$revision\"/; s/^mixins = \"MIXINS\"$/mixins = \"$mixins\"/" "$mods/fnr_$mod/sunrise-mod.toml"
+  sed -i "s/^game = \"[^\"]*\"$/game = \"$game\"/; s/^sunrise = \"HEAD\"$/sunrise = \"$revision\"/; s/^mixins = \"MIXINS\"$/mixins = \"$mixins\"/" "$mods/fnr_$mod/sunrise-mod.toml"
 done
 if [[ "$side" == server && -f "$mods/fnr_lower/sunrise-mod.toml" ]] &&
    [[ $(cat "$source/crates/sunrise-mod-api-gen/source-layout" 2>/dev/null || true) == split ]]; then
@@ -187,9 +193,19 @@ if [ "${FNR_ROUTE:-}" = prebuilt-api ]; then
   echo "holder marker $marker found in $played"
 fi
 test ! -d "$data/native/stage/crates/sunrise-client" || { echo "the game was staged for a source build"; exit 1; }
-test "$(sha256sum "$(game_library)" | cut -d' ' -f1)" = "$game_hash"
+game_lib=$(game_library)
+test "$(sha256sum "$game_lib" | cut -d' ' -f1)" = "$game_hash"
 
 if [ -n "$resources" ]; then
+  # The pinned launcher export can omit built-in packages that the staged engine loads at startup.
+  for package in "$(dirname "$game_lib")"/../sunrise-native-mods/*/; do
+    [ -d "$package" ] || continue
+    installed="$scratch/engine/sunrise-native-mods/$(basename "$package")"
+    if [ ! -e "$installed" ]; then
+      mkdir -p "$(dirname "$installed")"
+      cp -a "$package" "$installed"
+    fi
+  done
   run=$scratch/run
   mkdir -p "$run"
   echo eula=true > "$run/eula.txt"

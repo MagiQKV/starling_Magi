@@ -9,11 +9,7 @@ use crate::{
     compression::invalid,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, HashMap},
-    io,
-    sync::RwLock,
-};
+use std::{collections::BTreeMap, io, sync::RwLock};
 
 /// A state: its name and property strings as `strings` indexes.
 #[derive(Serialize, Deserialize)]
@@ -40,7 +36,7 @@ pub(crate) struct Snapshot {
 /// The snapshot's string table while it is written: indexes each new string.
 struct Strings<'a> {
     strings: Vec<String>,
-    index: HashMap<&'a str, u32>,
+    index: sunrise_core::fast_hash::FxHashMap<&'a str, u32>, // LOOKUP
 }
 impl<'a> Strings<'a> {
     fn get(&mut self, text: &'a str) -> u32 {
@@ -67,7 +63,7 @@ impl<'a> Strings<'a> {
 pub(crate) fn capture(registry: &BlockRegistry, flags: &[(bool, bool)]) -> Snapshot {
     let mut strings = Strings {
         strings: Vec::new(),
-        index: HashMap::new(),
+        index: sunrise_core::fast_hash::FxHashMap::default(),
     };
     let states = registry
         .data
@@ -162,14 +158,15 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
         }
         _ => Err(invalid("cached registry state id out of range")),
     };
-    let mut id_map = HashMap::with_capacity(ids.len());
+    let mut id_map =
+        sunrise_core::fast_hash::FxHashMap::with_capacity_and_hasher(ids.len(), Default::default()); // LOOKUP
     for (key, id) in ids {
         mark(id)?;
         if id_map.insert(key, id).is_some() {
             return Err(invalid("cached registry ids duplicate a key"));
         }
     }
-    let mut collided_map = BTreeMap::new();
+    let mut collided_map = BTreeMap::new(); // LOOKUP
     for (wire, id) in collided {
         mark(id)?;
         if collided_map
@@ -182,7 +179,7 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
     if seen.iter().any(|covered| !*covered) {
         return Err(invalid("cached registry is missing state ids"));
     }
-    let mut default_map = BTreeMap::new();
+    let mut default_map = BTreeMap::new(); // LOOKUP
     for (name, id) in defaults {
         let name = at(name)?;
         let state = states
@@ -211,6 +208,7 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
             }),
             shared_workers: Default::default(),
             saved_states: RwLock::new(sunrise_core::fast_hash::FxHashMap::default()),
+            integer_properties: std::sync::OnceLock::new(),
         },
         flags,
     ))

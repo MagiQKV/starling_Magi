@@ -2,12 +2,12 @@
 mod style_eq;
 #[path = "api_text/text_style_capture.rs"]
 mod text_style_capture;
+use crate::fast_hash::FxHashMap;
 use mod_api::text::{
     Text, TextClick, TextContent, TextFormError, TextHover, TextNbtSource, TextObject, TextProfile,
     TextProfileProperty, TextStyle,
 };
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use sunrise_core::{
     json_nbt,
     nbt::{self, Tag},
@@ -115,25 +115,15 @@ struct Node<'a> {
 }
 
 fn uuid(value: &Value) -> Option<[u64; 2]> {
-    let words = if let Some(s) = value.as_str() {
-        sunrise_game_data::uuid::uuid_from_text(s)?
-    } else {
-        let values: &[Value; 4] = value.as_array()?.as_slice().try_into().ok()?;
-        let mut words = [0i32; 4];
-        for (word, value) in words.iter_mut().zip(values) {
-            let n = value.as_number()?;
-            *word = if let Some(n) = n.as_i64() {
-                n as i32
-            } else if let Some(n) = n.as_u64() {
-                n as i32
-            } else {
-                n.as_f64()? as i32
-            };
-        }
-        words
+    if let Some(s) = value.as_str() {
+        let words: [u64; 4] = sunrise_game_data::uuid::uuid_from_text(s)?.map(|v| v as u32 as u64);
+        return Some([words[0] << 32 | words[1], words[2] << 32 | words[3]]);
     }
-    .map(|v| v as u32 as u64);
-    Some([words[0] << 32 | words[1], words[2] << 32 | words[3]])
+    // Shared `UUIDUtil.CODEC` over `JsonOps`, accepting only exact 4-word streams.
+    let (id, true) = sunrise_world::profile_codec::uuid_codec_json(value)? else {
+        return None;
+    };
+    Some([(id >> 64) as u64, id as u64])
 }
 fn hover(fields: &Map<String, Value>) -> Option<Hover<'_>> {
     Some(match fields.get("action")?.as_str()? {
@@ -281,7 +271,7 @@ fn node(source: Source<'_>, lenient: bool) -> Result<Node<'_>, Error> {
             node.content = content(fields, lenient)?;
             node.fields = Some(fields);
             node.style = Style::Json(fields);
-            node.hover_fields = component::style_event_object(fields, "hover_event", "hoverEvent");
+            node.hover_fields = event_object(fields, "hover_event");
             node.hover = node.hover_fields.and_then(hover);
             if let Some(values) = fields.get("extra").and_then(Value::as_array) {
                 node.edges
@@ -424,6 +414,11 @@ fn metadata<'a>(
         .map(Tag::Compound)
         .map_err(error)
 }
+/// The `click_event` or `hover_event` object of a style (`Style.Serializer.MAP_CODEC` knows no other spelling).
+fn event_object<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<&'a Map<String, Value>> {
+    fields.get(key).and_then(Value::as_object)
+}
+/// A key the capture decodes or deliberately drops; the pre-1.21.5 event keys are dropped, never carried as metadata.
 fn reserved(key: &str) -> bool {
     [
         "type",
@@ -490,7 +485,7 @@ fn event_reserved(kind: &str, key: &str) -> bool {
 }
 /// The UTF-16 length limits of `ExtraCodecs.PROPERTY`.
 pub fn valid_profile_property(name: &str, value: &str, signature: Option<&str>) -> bool {
-    use sunrise_level::profile_lookup::{
+    use sunrise_world::profile_codec::{
         MAX_PROPERTY_NAME_LENGTH, MAX_PROPERTY_SIGNATURE_LENGTH, MAX_PROPERTY_VALUE_LENGTH,
     };
     name.encode_utf16().count() <= MAX_PROPERTY_NAME_LENGTH
@@ -542,90 +537,65 @@ fn profile(
         .transpose()?;
     let id = match fields.get("id").filter(|v| !v.is_null()) {
         None => None,
-        Some(value) if value.is_array() => match uuid(value) {
-            Some(id) => Some(id),
-            None if lenient => None,
-            None => return Err(Error::Malformed),
+        // `UUIDUtil.CODEC` accepts only exact 4-word int arrays (not UUID strings).
+        Some(value) => match sunrise_world::profile_codec::uuid_codec_json(value) {
+            Some((id, true)) => Some([(id >> 64) as u64, id as u64]),
+            _ if lenient => None,
+            _ => return Err(Error::Malformed),
         },
-        Some(_) if lenient => None,
-        Some(_) => return Err(Error::Malformed),
     };
-    let mut properties = Vec::new();
-    match fields.get("properties").filter(|v| !v.is_null()) {
-        None => {}
-        Some(Value::Object(map)) => {
-            if validate_codec && map.len() > 16 {
-                return Err(Error::Malformed);
-            }
-            for (name, values) in map {
-                let Some(values) = values.as_array() else {
-                    if lenient {
-                        continue;
-                    }
-                    return Err(Error::Malformed);
-                };
-                for value in values {
-                    let Some(value) = value.as_str() else {
-                        if lenient {
-                            continue;
-                        }
+    let properties = match fields.get("properties").filter(|v| !v.is_null()) {
+        None => Vec::new(),
+        Some(value) => {
+            // Shared `ExtraCodecs.PROPERTY_MAP` (unbounded for in-memory capture, bounded at serialization boundaries).
+            let decoded = if validate_codec {
+                sunrise_world::profile_codec::property_map_json(value)
+            } else {
+                sunrise_world::profile_codec::property_map_json_unbounded(value)
+            };
+            match decoded {
+                None if lenient => Vec::new(),
+                None => return Err(Error::Malformed),
+                Some(decoded) => {
+                    if !decoded.complete && !lenient {
                         return Err(Error::Malformed);
-                    };
-                    let mut property = TextProfileProperty::default();
-                    property.name = name.clone();
-                    property.value = value.into();
-                    properties.push(property);
+                    }
+                    let mut properties = Vec::with_capacity(decoded.properties.len());
+                    for property in decoded.properties {
+                        let mut decoded = TextProfileProperty::default();
+                        decoded.name = property.name;
+                        decoded.value = property.value;
+                        decoded.signature = property.signature;
+                        if keep_metadata
+                            && let (Some(index), Value::Array(records)) = (property.record, value)
+                        {
+                            let meta =
+                                records.get(index).and_then(Value::as_object).map(|record| {
+                                    metadata(
+                                        record
+                                            .iter()
+                                            .filter(|(k, _)| {
+                                                !["name", "value", "signature"]
+                                                    .contains(&k.as_str())
+                                            })
+                                            .map(|(k, v)| (k.as_str(), v)),
+                                        0,
+                                    )
+                                });
+                            decoded.metadata = match meta {
+                                Some(Ok(tag)) => tag,
+                                Some(Err(_)) if lenient => Tag::Compound(Default::default()),
+                                Some(Err(err)) => return Err(err),
+                                None => Tag::Compound(Default::default()),
+                            };
+                        }
+                        properties.push(decoded);
+                    }
+                    properties
                 }
             }
         }
-        Some(Value::Array(records)) => {
-            if validate_codec && records.len() > 16 {
-                return Err(Error::Malformed);
-            }
-            for record in records {
-                let Some(record) = record.as_object() else {
-                    if lenient {
-                        continue;
-                    }
-                    return Err(Error::Malformed);
-                };
-                let (Some(name), Some(value)) = (
-                    field(record, "name", lenient)?,
-                    field(record, "value", lenient)?,
-                ) else {
-                    if lenient {
-                        continue;
-                    }
-                    return Err(Error::Malformed);
-                };
-                let signature = field(record, "signature", lenient)?;
-                if validate_codec && !valid_profile_property(name, value, signature) {
-                    return Err(Error::Malformed);
-                }
-                let mut property = TextProfileProperty::default();
-                property.name = name.into();
-                property.value = value.into();
-                property.signature = signature.map(str::to_owned);
-                if keep_metadata {
-                    let meta = metadata(
-                        record
-                            .iter()
-                            .filter(|(k, _)| !["name", "value", "signature"].contains(&k.as_str()))
-                            .map(|(k, v)| (k.as_str(), v)),
-                        0,
-                    );
-                    property.metadata = match meta {
-                        Ok(tag) => tag,
-                        Err(_) if lenient => Tag::Compound(Default::default()),
-                        Err(err) => return Err(err),
-                    };
-                }
-                properties.push(property);
-            }
-        }
-        _ if lenient => {}
-        _ => return Err(Error::Malformed),
-    }
+    };
     let mut profile = TextProfile::default();
     profile.name = name;
     profile.id = id;
@@ -710,7 +680,7 @@ fn captured_style(node: &Node<'_>, lenient: bool) -> Result<TextStyle, Error> {
                 .get("insertion")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let parsed_click = component::style_event_object(fields, "click_event", "clickEvent")
+            let parsed_click = event_object(fields, "click_event")
                 .map(component::parse_click_event)
                 .transpose();
             style.click = match parsed_click {
@@ -742,9 +712,7 @@ fn captured_style(node: &Node<'_>, lenient: bool) -> Result<TextStyle, Error> {
         }),
     };
     let click_fields = match node.style {
-        Style::Json(fields) if style.click.is_some() => {
-            component::style_event_object(fields, "click_event", "clickEvent")
-        }
+        Style::Json(fields) if style.click.is_some() => event_object(fields, "click_event"),
         _ => None,
     };
     let hover_fields = node.hover_fields.filter(|_| node.hover.is_some());
@@ -905,7 +873,7 @@ fn attach(text: &mut Text, relation: CaptureEdge, child: Text) {
 }
 fn capture_with(root: Source<'_>, lenient: bool) -> Result<Text, Error> {
     let nodes = plan(root, lenient)?;
-    let mut ready: HashMap<Key, Text> = HashMap::new();
+    let mut ready: FxHashMap<Key, Text> = FxHashMap::default(); // LOOKUP
     for node in nodes {
         let mut text = if node.merge {
             node.edges
@@ -980,11 +948,11 @@ fn api_nodes(root: &Text, local_layout: bool) -> Vec<&Text> {
     nodes
 }
 struct Payloads<'a> {
-    tags: HashMap<usize, json_nbt::JsonTag<'a>>,
+    tags: FxHashMap<usize, json_nbt::JsonTag<'a>>, // LOOKUP
 }
 impl<'a> Payloads<'a> {
     fn insert_tag(
-        tags: &mut HashMap<usize, json_nbt::JsonTag<'a>>,
+        tags: &mut FxHashMap<usize, json_nbt::JsonTag<'a>>, // LOOKUP
         tag: &'a Tag,
         lenient: bool,
     ) -> Result<(), Error> {
@@ -1003,7 +971,7 @@ impl<'a> Payloads<'a> {
         }
     }
     fn insert_metadata(
-        tags: &mut HashMap<usize, json_nbt::JsonTag<'a>>,
+        tags: &mut FxHashMap<usize, json_nbt::JsonTag<'a>>, // LOOKUP
         tag: &'a Tag,
         lenient: bool,
     ) -> Result<(), Error> {
@@ -1017,7 +985,7 @@ impl<'a> Payloads<'a> {
         Self::insert_tag(tags, tag, lenient)
     }
     fn new(nodes: &[&'a Text], lenient: bool, local_layout: bool) -> Result<Self, Error> {
-        let mut tags = HashMap::new();
+        let mut tags = FxHashMap::default(); // LOOKUP
         for text in nodes {
             if let TextContent::Object(TextObject::Player { profile, .. }) = &text.content {
                 Self::insert_metadata(&mut tags, &profile.metadata, lenient)?;
@@ -1420,14 +1388,14 @@ fn emitted_node<'a>(
 fn owned_text_component_with(
     text: &Text,
     lenient: bool,
-    local_styles: Option<&HashMap<usize, usize>>,
+    local_styles: Option<&FxHashMap<usize, usize>>, // LOOKUP
 ) -> Result<Value, Error> {
     let local_layout = local_styles.is_some();
     let nodes = api_nodes(text, local_layout);
     // During layout, omit input metadata and hover/click payloads entirely. Only the
     // preview's component fields and internally assigned indices reach the renderer.
     let payloads = Payloads::new(&nodes, lenient, local_layout)?;
-    let mut ready = HashMap::new();
+    let mut ready = FxHashMap::default(); // LOOKUP
     for node in nodes {
         let mut value = emitted_node(
             node,
@@ -1481,9 +1449,10 @@ struct StyleEntry<'a> {
     layer: Option<(&'a Tag, Option<usize>)>,
 }
 
-fn assign_local_styles(root: &Text) -> (HashMap<usize, usize>, Vec<StyleEntry<'_>>) {
+fn assign_local_styles(root: &Text) -> (FxHashMap<usize, usize>, Vec<StyleEntry<'_>>) {
+    // LOOKUP
     let empty = TextStyle::default();
-    let mut ids = HashMap::new();
+    let mut ids = FxHashMap::default(); // LOOKUP
     let mut styles: Vec<StyleEntry<'_>> = Vec::new();
     let mut stack = vec![(root, None::<usize>)];
     while let Some((node, parent_id)) = stack.pop() {
@@ -1901,6 +1870,85 @@ mod text_encoding_tests {
                 "test:context":{"value":7}, "extra":[{"text":"first"}, {"text":"second"}]
             })
         );
+    }
+
+    /// Verifies JSON text profiles enforce the shared `PROPERTY_MAP` and `UUIDUtil.CODEC` rules.
+    #[test]
+    fn json_text_profiles_use_the_shared_property_map_and_uuid_codecs() {
+        let decoded = super::decoded_profile_json;
+        let records = |n: usize| -> Vec<serde_json::Value> {
+            (0..n)
+                .map(|i| json!({"name": format!("p{i}"), "value": "x"}))
+                .collect()
+        };
+        let names = |n: usize| -> serde_json::Value {
+            serde_json::Value::Object((0..n).map(|i| (format!("p{i}"), json!([]))).collect())
+        };
+        // Whole results decode across list, map, and empty-list forms, with PropertyMap grouping and wrapping UUID words.
+        assert!(
+            decoded(&json!({"name": "T", "id": [1, 2, 3, 4], "properties": records(16)})).is_some()
+        );
+        let grouped = decoded(&json!({
+            "name": "T",
+            "id": [4294967296.0, 2, 3, 4],
+            "properties": [
+                {"name": "a", "value": "1"},
+                {"name": "b", "value": "2"},
+                {"name": "a", "value": "3"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(grouped["id"], json!([0, 2, 3, 4]));
+        assert_eq!(
+            grouped["properties"],
+            json!([
+                {"name": "a", "value": "1"},
+                {"name": "a", "value": "3"},
+                {"name": "b", "value": "2"}
+            ])
+        );
+        let mapped = decoded(&json!({"name": "T", "properties": {"textures": ["v"]}})).unwrap();
+        assert_eq!(
+            mapped["properties"],
+            json!([{"name": "textures", "value": "v"}])
+        );
+        assert_eq!(
+            decoded(&json!({"name": "T", "properties": {"textures": []}})).unwrap(),
+            json!({"name": "T"})
+        );
+        // `PROPERTY`'s bounds decode at the limit.
+        for (key, max, with_signature) in [
+            ("name", 64, false),
+            ("value", 32767, false),
+            ("signature", 1024, true),
+        ] {
+            let mut record = json!({"name": "p", "value": "v"});
+            if with_signature {
+                record["signature"] = json!("s");
+            }
+            record[key] = json!("a".repeat(max));
+            assert!(
+                decoded(&json!({"name": "T", "properties": [record]})).is_some(),
+                "{key} at the limit"
+            );
+        }
+        // Over-limit counts/lengths, bad signatures/records, and non-4-int UUIDs reject the profile.
+        for invalid in [
+            json!({"name": "T", "properties": records(17)}),
+            json!({"name": "T", "properties": names(17)}),
+            json!({"name": "T", "properties": [{"name": "a".repeat(65), "value": "v"}]}),
+            json!({"name": "T", "properties": [{"name": "p", "value": "a".repeat(32768)}]}),
+            json!({"name": "T", "properties": [{"name": "p", "value": "v", "signature": "a".repeat(1025)}]}),
+            json!({"name": "T", "properties": [{"name": "p", "value": "v", "signature": 1}]}),
+            json!({"name": "T", "properties": [{"name": "p"}]}),
+            json!({"name": "T", "properties": "x"}),
+            json!({"name": "T", "properties": {"textures": [1]}}),
+            json!({"name": "T", "id": [1, 2, 3]}),
+            json!({"name": "T", "id": [1, 2, 3, 4, 5]}),
+            json!({"name": "T", "id": "00000001-0000-0002-0000-000300000004"}),
+        ] {
+            assert!(decoded(&invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]

@@ -1629,7 +1629,7 @@ mod tests {
             *children[0].get_mut("id").unwrap() = Tag::String(":OmB".into());
             *children[0].get_mut("O").unwrap() = orientation;
             assert_eq!(
-                piece(&changed).save().unwrap().get(&"O".into()),
+                piece(&changed).save().unwrap().get_str("O"),
                 Some(&Tag::Int(expected))
             );
         }

@@ -40,7 +40,7 @@ pub(crate) mod enchantment_snapshot_tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
 
         let dir = std::env::temp_dir().join(format!("sunrise-h024-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -58,11 +58,11 @@ pub(crate) mod enchantment_snapshot_tests {
             r#"{"enabled":["file/model"],"disabled":[]}"#,
         )
         .unwrap();
-        game.server.world_root = dir;
-        let stack = game.reload_datapacks(false, &[]).unwrap();
+        game.server.session.install_fixture_root(dir);
+        let stack = game.reload_datapacks(lp, false, &[]).unwrap();
         let root = game.options.resources.clone();
         game.server.world_tables.0 = game
-            .stage_world_tables(&stack, false, &root)
+            .stage_world_tables(lp, &stack, false, &root)
             .unwrap()
             .tables;
         assert!(
@@ -162,7 +162,7 @@ pub(crate) mod enchantment_snapshot_tests {
         assert_eq!(
             game.ui.registries.by_registry["minecraft:enchantment"].tags,
             tags
-        );
+        );});
     }
 }
 
@@ -228,34 +228,36 @@ pub(crate) mod damage_type_registry_tests {
             r#"{"enabled":["file/model"],"disabled":[]}"#,
         )
         .unwrap();
-        game.server.world_root = dir;
-        let stack = game.reload_datapacks(false, &[]).unwrap();
-        let staged = game.stage_world_tables(&stack, false, &root).unwrap();
-        game.server.world_tables.0 = staged.tables;
-        game.health_resources = staged.health;
-        game.level.allow_commands = Some(true);
-        game.build_registries();
+        game.with_turn(|game, lp| {
+            game.server.session.install_fixture_root(dir);
+            let stack = game.reload_datapacks(lp, false, &[]).unwrap();
+            let staged = game.stage_world_tables(lp, &stack, false, &root).unwrap();
+            game.server.world_tables.0 = staged.tables;
+            game.health_resources = staged.health;
+            game.level.allow_commands = Some(true);
+            game.build_registries();
 
-        let reg = &game.ui.registries;
-        assert!(
-            reg.damage_types.contains(&"example:test".to_owned()),
-            "the damage catalog holds the pack's type"
-        );
-        let parse = |input: &str| {
-            sunrise_command::vanilla::dispatcher()
-                .parse(input, reg)
-                .executable()
-                .map(|_| ())
-                .map_err(|e| format!("{e:?}"))
-        };
-        assert_eq!(parse("damage @s 1 example:test"), Ok(()));
-        assert_eq!(parse("damage @s 1 minecraft:magic"), Ok(()));
-        assert!(parse("damage @s 1 example:missing").is_err());
-        assert!(
-            reg.tags("minecraft:damage_type")
-                .contains(&"minecraft:is_fire".to_owned()),
-            "vanilla's damage type tags stay"
-        );
+            let reg = &game.ui.registries;
+            assert!(
+                reg.damage_types.contains(&"example:test".to_owned()),
+                "the damage catalog holds the pack's type"
+            );
+            let parse = |input: &str| {
+                sunrise_command::vanilla::dispatcher()
+                    .parse(input, reg)
+                    .executable()
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:?}"))
+            };
+            assert_eq!(parse("damage @s 1 example:test"), Ok(()));
+            assert_eq!(parse("damage @s 1 minecraft:magic"), Ok(()));
+            assert!(parse("damage @s 1 example:missing").is_err());
+            assert!(
+                reg.tags("minecraft:damage_type")
+                    .contains(&"minecraft:is_fire".to_owned()),
+                "vanilla's damage type tags stay"
+            );
+        });
     }
 }
 

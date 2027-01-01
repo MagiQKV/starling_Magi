@@ -7,20 +7,63 @@ use sunrise_level::chunk::Chunk;
 
 const CASE: &str = "SUNRISE_PROJECTILE_BLOCK_EFFECTS_CASE";
 
+fn admit_projectile(
+    game: &mut ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+    id: u32,
+    shot: Projectile,
+    velocity: Vec3,
+) -> sunrise_sim::store::key::EntityKey {
+    let kind = mod_api::__private::resolved_entity_type_key(shot.entity_type()).unwrap();
+    let position = shot.previous;
+    let mut base = sunrise_sim::store::base::EntityBase::new(
+        mod_api::EntityId::new(id).unwrap(),
+        kind,
+        [0, 0, 0, id as i32],
+        position,
+        sunrise_sim::store::base::DEFAULT_MAX_AIR,
+    );
+    base.velocity = velocity;
+    let bounds = shot.bounds_at(position);
+    crate::game::server_side::entity_io::admit_loaded_body(
+        game,
+        lp,
+        base,
+        sunrise_sim::store::cold::ColdBase::new(),
+        bounds,
+        sunrise_sim::store::entity_store::FamilyBody::for_kind(kind),
+        &[],
+        true,
+        move |bodies, key| {
+            bodies.projectiles.insert(key, shot);
+        },
+    )
+    .unwrap()
+}
+
+fn first_projectile(lp: &crate::game::server_side::ServerTurn) -> &Projectile {
+    lp.common.lv.bodies.projectiles.iter().next().unwrap().1
+}
+
 /// One projectile, still, inside `block` at the origin, ticked once; the
 /// sounds it made.
-fn tick_inside(game: &mut ServerGame<'_>, block: &str, mut shot: Projectile) -> Vec<String> {
+fn tick_inside(
+    game: &mut ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+    block: &str,
+    shot: Projectile,
+) -> Vec<String> {
     game.options.dedicated = Some(Vec::new());
-    game.world
+    lp.common
+        .lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
     let state = game.pack.assets.registry.default_state(block).unwrap();
-    game.world.set(0, 64, 0, state).unwrap();
-    shot.core.id = 71;
-    shot.core.velocity = Vec3::ZERO;
-    game.entities.projectiles.push(shot);
+    lp.common.lv.world.set(0, 64, 0, state).unwrap();
+    admit_projectile(game, lp, 71, shot, Vec3::ZERO);
     game.start_audio_capture();
-    game.tick_projectiles().unwrap();
+    game.tick_projectiles(lp).unwrap();
     let sounds = std::mem::take(&mut game.server.pending_sounds);
     game.stop_audio_capture();
     sounds.into_iter().map(|sound| sound.event).collect()
@@ -94,129 +137,136 @@ fn fire_lava_and_water_reach_a_projectile_in_its_tick() {
         mod_platform::testing::with_mods(mods.clone(), || {
             mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
             with_game(|game| {
-                game.options.dedicated = Some(Vec::new());
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let lava = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:lava")
-                    .unwrap();
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                let fire = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:fire")
-                    .unwrap();
-                // Shulker bullet moves from lava at (0, 64, 0) into stone at (1, 64, 0).
-                game.world.set(0, 64, 0, lava).unwrap();
-                game.world.set(1, 64, 0, stone).unwrap();
-                // Snowball sits in fire at (0, 64, 3).
-                game.world.set(0, 64, 3, fire).unwrap();
+                game.with_turn(|game, lp| {
+                    game.options.dedicated = Some(Vec::new());
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    let lava = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:lava")
+                        .unwrap();
+                    let stone = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:stone")
+                        .unwrap();
+                    let fire = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:fire")
+                        .unwrap();
+                    // Shulker bullet moves from lava at (0, 64, 0) into stone at (1, 64, 0).
+                    lp.common.lv.world.set(0, 64, 0, lava).unwrap();
+                    lp.common.lv.world.set(1, 64, 0, stone).unwrap();
+                    // Snowball sits in fire at (0, 64, 3).
+                    lp.common.lv.world.set(0, 64, 3, fire).unwrap();
 
-                let mut bullet = Projectile::new(
+                    let bullet = Projectile::new(
+                        ProjectileKind::ShulkerBullet {
+                            target: None,
+                            dir: None,
+                            steps: 0,
+                            delta: [0.0; 3],
+                        },
+                        Vec3::new(0.5, 64.5, 0.5),
+                        None,
+                    );
+                    admit_projectile(game, lp, 71, bullet, Vec3::new(0.8, 0.0, 0.0));
+
+                    let snowball =
+                        Projectile::new(ProjectileKind::Snowball, Vec3::new(0.5, 64.5, 3.5), None);
+                    admit_projectile(game, lp, 72, snowball, Vec3::ZERO);
+
+                    game.tick_entities_walk(lp, true).unwrap();
+
+                    assert_eq!(
+                        impacts.load(Ordering::SeqCst),
+                        0,
+                        "lava-destroyed shulker bullet must not dispatch projectile_impact"
+                    );
+                    assert_eq!(
+                        game.pack
+                            .assets
+                            .registry
+                            .state(lp.common.lv.world.block(4, 64, 0))
+                            .unwrap()
+                            .name
+                            .as_str(),
+                        "minecraft:air",
+                        "impact listener writes must not commit for a lava-destroyed bullet"
+                    );
+                    assert!(
+                        lp.common
+                            .lv
+                            .store
+                            .by_id(mod_api::EntityId::new(71).unwrap())
+                            .is_none(),
+                        "shulker bullet must be destroyed"
+                    );
+                    assert!(
+                        post_saw_fire.load(Ordering::SeqCst),
+                        "entity_tick_post must observe post-sweep fire state"
+                    );
+                });
+            });
+        });
+        return;
+    }
+    with_game(|game| {
+        game.with_turn(|game, lp| match std::env::var(CASE).as_deref() {
+            // FireBlock.entityInside lights it for 160 ticks (`igniteForTicks`
+            // on a count of 0), and the base tick after the walk takes one.
+            Ok("fire") => {
+                let shot = Projectile::new(ProjectileKind::Snowball, at(), None);
+                tick_inside(game, lp, "minecraft:fire", shot);
+                assert_eq!(first_projectile(lp).fire_ticks, 159);
+            }
+            // Entity.lavaHurt on a shulker bullet: its hurtServer destroys it,
+            // with its hurt sound, and the burn plays as hurtServer said true.
+            Ok("lava") => {
+                let shot = Projectile::new(
                     ProjectileKind::ShulkerBullet {
                         target: None,
                         dir: None,
                         steps: 0,
                         delta: [0.0; 3],
-                        seed: 0,
                     },
-                    Vec3::new(0.5, 64.5, 0.5),
+                    at(),
                     None,
                 );
-                bullet.core.id = 71;
-                bullet.core.velocity = Vec3::new(0.8, 0.0, 0.0);
-                game.entities.projectiles.push(bullet);
-
-                let mut snowball =
-                    Projectile::new(ProjectileKind::Snowball, Vec3::new(0.5, 64.5, 3.5), None);
-                snowball.core.id = 72;
-                snowball.core.velocity = Vec3::ZERO;
-                game.entities.projectiles.push(snowball);
-
-                game.tick_projectiles().unwrap();
-
-                assert_eq!(
-                    impacts.load(Ordering::SeqCst),
-                    0,
-                    "lava-destroyed shulker bullet must not dispatch projectile_impact"
-                );
-                assert_eq!(
-                    game.pack
-                        .assets
-                        .registry
-                        .state(game.world.block(4, 64, 0))
-                        .unwrap()
-                        .name
-                        .as_str(),
-                    "minecraft:air",
-                    "impact listener writes must not commit for a lava-destroyed bullet"
+                let sounds = tick_inside(game, lp, "minecraft:lava", shot);
+                assert!(
+                    lp.common.lv.bodies.projectiles.iter().len() == 0,
+                    "the bullet is gone"
                 );
                 assert!(
-                    game.entities.projectiles.iter().all(|p| p.core.id != 71),
-                    "shulker bullet must be destroyed"
+                    sounds
+                        .iter()
+                        .any(|s| s == "minecraft:entity.shulker_bullet.hurt")
                 );
+                assert!(sounds.iter().any(|s| s == "minecraft:entity.generic.burn"));
+            }
+            // Water puts a burning projectile out, and the move that did plays
+            // the extinguish hiss.
+            Ok("water") => {
+                let mut shot = Projectile::new(ProjectileKind::Snowball, at(), None);
+                shot.fire_ticks = 100;
+                let sounds = tick_inside(game, lp, "minecraft:water", shot);
+                assert_eq!(first_projectile(lp).fire_ticks, 0);
                 assert!(
-                    post_saw_fire.load(Ordering::SeqCst),
-                    "entity_tick_post must observe post-sweep fire state"
+                    sounds
+                        .iter()
+                        .any(|s| s == "minecraft:entity.generic.extinguish_fire")
                 );
-            });
-        });
-        return;
-    }
-    with_game(|game| match std::env::var(CASE).as_deref() {
-        // FireBlock.entityInside lights it for 160 ticks (`igniteForTicks`
-        // on a count of 0), and the base tick after the walk takes one.
-        Ok("fire") => {
-            let shot = Projectile::new(ProjectileKind::Snowball, at(), None);
-            tick_inside(game, "minecraft:fire", shot);
-            assert_eq!(game.entities.projectiles[0].fire_ticks, 159);
-        }
-        // Entity.lavaHurt on a shulker bullet: its hurtServer destroys it,
-        // with its hurt sound, and the burn plays as hurtServer said true.
-        Ok("lava") => {
-            let shot = Projectile::new(
-                ProjectileKind::ShulkerBullet {
-                    target: None,
-                    dir: None,
-                    steps: 0,
-                    delta: [0.0; 3],
-                    seed: 0,
-                },
-                at(),
-                None,
-            );
-            let sounds = tick_inside(game, "minecraft:lava", shot);
-            assert!(game.entities.projectiles.is_empty(), "the bullet is gone");
-            assert!(
-                sounds
-                    .iter()
-                    .any(|s| s == "minecraft:entity.shulker_bullet.hurt")
-            );
-            assert!(sounds.iter().any(|s| s == "minecraft:entity.generic.burn"));
-        }
-        // Water puts a burning projectile out, and the move that did plays
-        // the extinguish hiss.
-        Ok("water") => {
-            let mut shot = Projectile::new(ProjectileKind::Snowball, at(), None);
-            shot.fire_ticks = 100;
-            let sounds = tick_inside(game, "minecraft:water", shot);
-            assert_eq!(game.entities.projectiles[0].fire_ticks, 0);
-            assert!(
-                sounds
-                    .iter()
-                    .any(|s| s == "minecraft:entity.generic.extinguish_fire")
-            );
-        }
-        case => panic!("unknown case {case:?}"),
+            }
+            case => panic!("unknown case {case:?}"),
+        })
     });
 }

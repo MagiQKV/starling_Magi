@@ -3,7 +3,10 @@ use sunrise_client::skins;
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    pub(in crate::game::client_side) fn remote_status(&self) -> Option<serde_json::Value> {
+    pub(in crate::game::client_side) fn remote_status(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<serde_json::Value> {
         let r = self.client.remote.as_ref()?;
         Some(serde_json::json!({
             "address": sunrise_client::net::shown_address(&r.session.address),
@@ -16,23 +19,34 @@ impl crate::game::ClientGame<'_> {
             "entity_id": r.entity_id,
             "dimension": r.dimension.name,
             "game_mode": r.game_mode,
-            "chunks": self.world.chunks.len(),
-            "entities": r.entities.values().fold(std::collections::BTreeMap::<&str, u32>::new(), |mut m, t| {
-                *m.entry(t.kind.as_str()).or_default() += 1;
-                m
-            }),
+            "chunks": lp.common.lv.world.chunks.len(),
+            "entities": self.client.replicas.iter_wire().fold(
+                std::collections::BTreeMap::<&str, u32>::new(),
+                |mut m, (_, key, _)| {
+                    if !self.client.replicas.is_local_key(key)
+                        && let Some(base) = self.client.replica_store.view().base(key)
+                        && let Some(kind) =
+                            crate::game::client_side::replicas::replica_kind_name(base.kind)
+                    {
+                        *m.entry(kind).or_default() += 1;
+                    }
+                    m
+                },
+            ),
             "players": r.players.values().collect::<Vec<_>>(),
             // Where the other players' entities are (harnesses check movement).
             // What the other players hold and wear, as this client draws them.
-            "player_equipment": self
-                .entities.mobs
+            "player_equipment": lp.common.lv.bodies.mobs
                 .iter()
-                .filter(|m| r.level_players.contains_key(&(m.core.id as i32)))
-                .map(|m| {
+                .filter_map(|(key, m)| {
+                    let id = self.client.replicas.wire_of_key(key)?.get();
+                    r.level_players.contains_key(&(id as i32)).then_some((id, m))
+                })
+                .map(|(id, m)| {
                     let e = &m.extra;
                     let armor = sunrise_items::equipment::ARMOR.map(|slot| e.slot_id(slot));
                     serde_json::json!({
-                        "id": m.core.id,
+                        "id": id,
                         "swinging": m.ai.swinging,
                         "using": m.extra.using_item,
                         "armor": armor,
@@ -41,33 +55,46 @@ impl crate::game::ClientGame<'_> {
                     })
                 })
                 .collect::<Vec<_>>(),
-            "player_positions": r
-                .entities
-                .values()
-                .filter(|t| t.kind == "minecraft:player")
-                .map(|t| t.position)
+            "player_positions": self
+                .client
+                .replicas
+                .iter_wire()
+                .filter(|&(_, key, _)| !self.client.replicas.is_local_key(key))
+                .filter_map(|(_, key, _)| {
+                    let base = self.client.replica_store.view().base(key)?;
+                    (base.kind == mod_api::__private::entity_types::PLAYER).then(|| {
+                        self.client
+                            .replicas
+                            .live_pose(key)
+                            .map_or_else(|| base.position(), |pose| pose.codec_base)
+                            .components()
+                    })
+                })
                 .collect::<Vec<_>>(),
             // The other players this client draws dead (lying down, after EntityEvent DEATH).
-            "dead_players": self
-                .entities.mobs
+            "dead_players": lp.common.lv.bodies.mobs
                 .iter()
-                .filter(|m| r.level_players.contains_key(&(m.core.id as i32)) && !m.alive())
-                .map(|m| m.core.id)
+                .filter(|(key, _)| {
+                    sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, *key)
+                        .is_some_and(|synced| !synced.alive())
+                })
+                .filter_map(|(key, _)| self.client.replicas.wire_of_key(key).map(|w| w.get()))
+                .filter(|&id| r.level_players.contains_key(&(id as i32)))
                 .collect::<Vec<_>>(),
             // The other players this client draws lying in a bed (SLEEPING_POS).
-            "lying_players": self
-                .entities.mobs
+            "lying_players": lp.common.lv.bodies.mobs
                 .iter()
-                .filter(|m| r.level_players.contains_key(&(m.core.id as i32)) && m.extra.ints[1] != 0)
-                .map(|m| m.core.id)
+                .filter(|(_, m)| m.extra.ints[1] != 0)
+                .filter_map(|(key, _)| self.client.replicas.wire_of_key(key).map(|w| w.get()))
+                .filter(|&id| r.level_players.contains_key(&(id as i32)))
                 .collect::<Vec<_>>(),
             // The player's own model exists (third person and the inventory draw it).
             "player_model": self.client.player_model.is_some(),
             // The world view draws its body now (third person, or lying in a bed;
             // not while invisible).
-            "own_body": self.player_model_shown() && self.own_body_visible(),
+            "own_body": self.player_model_shown(lp) && self.own_body_visible(lp),
             "text_display_vertices": self.client.text_display_vertices,
-            "text_displays": self.client.text_displays.0.len(),
+            "text_displays": self.client.display_render.0.len(),
             "health": r.health.0,
             "food": r.health.1,
             "decode_errors": r.decode_errors,
@@ -77,7 +104,7 @@ impl crate::game::ClientGame<'_> {
     /// `PlayerInfo.getSkin` for every player entity, including NPCs that are
     /// never in the tab list: resolve each profile's textures and give the
     /// level's player models their skin.
-    pub(in crate::game) fn update_remote_skins(&mut self) {
+    pub(in crate::game) fn update_remote_skins(&mut self, lp: &mut crate::game::ClientTurn) {
         self.poll_own_profile();
         let Some(r) = self.client.remote.as_mut() else {
             return;
@@ -221,25 +248,24 @@ impl crate::game::ClientGame<'_> {
         }
         // Only the skins drawn hold atlas slots: the level's players, not
         // every entry of a busy server's player list.
-        // Build once: resolving each player must not scan every level entity.
-        let players: HashMap<_, _> = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| &*m.kind.id == "minecraft:player")
-            .map(|(i, m)| (m.core.id, i))
-            .collect();
         for (id, uuid) in level {
-            let Some(&i) = players.get(&id) else {
+            let Some(key) = self.client.replicas.key_by_wire_i32(id as i32) else {
+                continue;
+            };
+            let Some(mob) = lp
+                .common
+                .lv
+                .bodies
+                .mobs
+                .get_mut(key)
+                .filter(|m| &*m.kind.id == "minecraft:player")
+            else {
                 continue;
             };
             let (skin, is_slim, cape) =
                 skins::drawable_skin(uuid, skins.get(&uuid), true, |sprite| {
                     self.again_skin(sprite)
                 });
-            let mob = &mut self.common.entities.mobs[i];
             mob.skin = Some(skin.to_owned());
             mob.slim = is_slim;
             mob.cape = cape.map(str::to_owned);
@@ -274,15 +300,23 @@ impl crate::game::ClientGame<'_> {
         // ClientMannequin.updateSkin (PlayerSkinRenderCache.lookup): a
         // mannequin's DATA_PROFILE `textures` property resolves like a
         // player's, never required to be signed.
-        let mannequins: Vec<(usize, sunrise_client::skins::Textures)> = self
+        let mannequins: Vec<(
+            sunrise_sim::store::key::EntityKey,
+            sunrise_client::skins::Textures,
+        )> = lp
             .common
-            .entities
+            .lv
+            .bodies
             .mobs
             .iter()
-            .enumerate()
-            .filter(|(_, m)| &*m.kind.id == "minecraft:mannequin" && m.profile.is_some())
-            .map(|(i, m)| {
-                let profile = m.profile.as_ref();
+            .filter(|(key, m)| {
+                &*m.kind.id == "minecraft:mannequin"
+                    && sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, *key)
+                        .is_some_and(|synced| synced.profile().is_some())
+            })
+            .map(|(key, _)| {
+                let profile = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)
+                    .and_then(|synced| synced.profile());
                 let t = profile.and_then(|p| p.properties.iter().find(|p| p.name == "textures"));
                 let textures = if let Some(t) = t {
                     skins::unpack_insecure(&t.value)
@@ -306,23 +340,25 @@ impl crate::game::ClientGame<'_> {
                     )
                     .unwrap_or_default()
                 };
-                (i, textures)
+                (key, textures)
             })
             .collect();
-        let mut resolved: Vec<(usize, Option<String>, bool)> = Vec::new();
-        for (id, textures) in mannequins {
+        let mut resolved: Vec<(sunrise_sim::store::key::EntityKey, Option<String>, bool)> =
+            Vec::new();
+        for (key, textures) in mannequins {
             let mut downloads = self.client.skin_downloads.0.borrow_mut();
             let (skin, slim) =
                 match skins::lookup(&textures, false, |kind, url| downloads.state(kind, url)) {
                     skins::SkinLookup::Ready(skin) => skin.custom_body.unzip(),
                     _ => (None, None),
                 };
-            resolved.push((id, skin, slim.unwrap_or(false)));
+            resolved.push((key, skin, slim.unwrap_or(false)));
         }
-        for (i, skin, slim) in resolved {
+        for (key, skin, slim) in resolved {
             let skin = skin.filter(|s| !s.starts_with("skins/") || self.again_skin(s));
-            // Resolution and atlas uploads do not insert or remove mobs.
-            let mob = &mut self.common.entities.mobs[i];
+            let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) else {
+                continue;
+            };
             mob.slim = slim && skin.is_some();
             mob.skin = skin;
         }

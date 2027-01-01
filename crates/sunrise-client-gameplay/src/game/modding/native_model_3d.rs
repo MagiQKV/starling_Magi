@@ -23,6 +23,7 @@ impl ClientGame<'_> {
     /// Draws `subject` as `view` says into `batch`. See `DrawContext::model_3d`.
     pub(in crate::game) fn native_model_3d(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         subject: Gui3dSubject<'_>,
         view: Gui3dView,
@@ -57,7 +58,7 @@ impl ClientGame<'_> {
                 let stack = self
                     .gui_encode_stack(stack, item, batch.scale.max(1.0))
                     .map_err(|_| Gui3dError::InvalidStack)?;
-                if !self.draw_item_model_posed(batch, &stack, pose) {
+                if !self.draw_item_model_posed(lp, batch, &stack, pose) {
                     return Err(Gui3dError::NotFinite);
                 }
             }
@@ -68,7 +69,7 @@ impl ClientGame<'_> {
             .iter()
             .all(|v| v.pos.iter().all(|c| c.is_finite()) && v.depth.is_finite())
         {
-            batch.vertices.truncate(start);
+            batch.truncate_vertices(start);
             batch.blends.truncate(blends);
             return Err(Gui3dError::NotFinite);
         }
@@ -125,6 +126,7 @@ impl ClientGame<'_> {
                 color: shaded(0xFFFF_FFFF, face_shade(normal)),
                 normal,
                 cull: true,
+                translucent: false,
             });
         }
         // The scene's own projection, about the centre of the model's 0 to 1 cube.
@@ -181,30 +183,32 @@ mod tests {
     #[ignore = "daily"]
     fn an_overflowing_item_is_refused_and_leaves_the_batch_as_it_was() {
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let stack = mod_api::ItemStack::new(
-                mod_api::__private::item_key("minecraft:diamond_sword").unwrap(),
-                1,
-            )
-            .unwrap();
-            let mut batch = HudBatch::scratch([320, 240]);
-            let mut draw = GameDrawContext::new(game, &mut batch);
-            let view = Gui3dView::new([40.0, 30.0], 16.0, IDENTITY_TRANSFORM);
-            draw.model_3d(Gui3dSubject::Item(&stack), view).unwrap();
-            let (vertices, blends) = (draw.surface.vertices.len(), draw.surface.blends.len());
-            assert!(vertices > 0, "the first draw submitted the sword");
+            game.with_here(|game, lp| {
+                let stack = mod_api::ItemStack::new(
+                    mod_api::__private::item_key("minecraft:diamond_sword").unwrap(),
+                    1,
+                )
+                .unwrap();
+                let mut batch = HudBatch::scratch([320, 240]);
+                let mut draw = GameDrawContext::new(lp, game, &mut batch);
+                let view = Gui3dView::new([40.0, 30.0], 16.0, IDENTITY_TRANSFORM);
+                draw.model_3d(Gui3dSubject::Item(&stack), view).unwrap();
+                let (vertices, blends) = (draw.surface.vertices.len(), draw.surface.blends.len());
+                assert!(vertices > 0, "the first draw submitted the sword");
 
-            // Twice 3e38 pixels a block is not finite: the pose overflows.
-            let mut turn = IDENTITY_TRANSFORM;
-            turn[0] = 2.0;
-            let view = Gui3dView::new([40.0, 30.0], 3.0e38, turn);
-            assert_eq!(
-                draw.model_3d(Gui3dSubject::Item(&stack), view),
-                Err(Gui3dError::NotFinite)
-            );
-            assert_eq!(
-                (draw.surface.vertices.len(), draw.surface.blends.len()),
-                (vertices, blends)
-            );
+                // Twice 3e38 pixels a block is not finite: the pose overflows.
+                let mut turn = IDENTITY_TRANSFORM;
+                turn[0] = 2.0;
+                let view = Gui3dView::new([40.0, 30.0], 3.0e38, turn);
+                assert_eq!(
+                    draw.model_3d(Gui3dSubject::Item(&stack), view),
+                    Err(Gui3dError::NotFinite)
+                );
+                assert_eq!(
+                    (draw.surface.vertices.len(), draw.surface.blends.len()),
+                    (vertices, blends)
+                );
+            })
         });
     }
 
@@ -212,54 +216,58 @@ mod tests {
     #[ignore = "daily"]
     fn air_stack_is_noop_and_unknown_item_is_refused() {
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let mut batch = HudBatch::scratch([320, 240]);
-            let mut draw = GameDrawContext::new(game, &mut batch);
-            let view = Gui3dView::new([40.0, 30.0], 16.0, IDENTITY_TRANSFORM);
+            game.with_here(|game, lp| {
+                let mut batch = HudBatch::scratch([320, 240]);
+                let mut draw = GameDrawContext::new(lp, game, &mut batch);
+                let view = Gui3dView::new([40.0, 30.0], 16.0, IDENTITY_TRANSFORM);
 
-            let air =
-                mod_api::ItemStack::new(mod_api::__private::item_key("minecraft:air").unwrap(), 1)
-                    .unwrap();
-            let mut sword = mod_api::ItemStack::of(
-                mod_api::__private::item_key("minecraft:diamond_sword").unwrap(),
-            );
-            let invalid = mod_api::Tag::compound([(
-                "on_consume_effects",
-                mod_api::Tag::List(vec![mod_api::Tag::compound([
-                    ("type", mod_api::Tag::String("example:charge".into())),
-                    ("bad", mod_api::Tag::Double(f64::NAN.to_bits())),
-                ])]),
-            )]);
-            let mut air = air;
-            for stack in [&mut air, &mut sword] {
-                stack
-                    .set_components([("minecraft:consumable".into(), invalid.clone())].into())
-                    .unwrap();
-            }
-            let invalid_view = Gui3dView::new([f32::NAN, 30.0], 16.0, IDENTITY_TRANSFORM);
-            let mut turn = IDENTITY_TRANSFORM;
-            turn[0] = 2.0;
-            let overflowing_view = Gui3dView::new([40.0, 30.0], 3.0e38, turn);
-            for view in [view, invalid_view, overflowing_view] {
-                assert_eq!(draw.model_3d(Gui3dSubject::Item(&air), view), Ok(()));
-            }
-            assert_eq!(
-                draw.model_3d(Gui3dSubject::Item(&sword), view),
-                Err(Gui3dError::InvalidStack)
-            );
-            assert!(draw.surface.vertices.is_empty());
-            assert!(draw.surface.blends.is_empty());
+                let air = mod_api::ItemStack::new(
+                    mod_api::__private::item_key("minecraft:air").unwrap(),
+                    1,
+                )
+                .unwrap();
+                let mut sword = mod_api::ItemStack::of(
+                    mod_api::__private::item_key("minecraft:diamond_sword").unwrap(),
+                );
+                let invalid = mod_api::Tag::compound([(
+                    "on_consume_effects",
+                    mod_api::Tag::List(vec![mod_api::Tag::compound([
+                        ("type", mod_api::Tag::String("example:charge".into())),
+                        ("bad", mod_api::Tag::Double(f64::NAN.to_bits())),
+                    ])]),
+                )]);
+                let mut air = air;
+                for stack in [&mut air, &mut sword] {
+                    stack
+                        .set_components([("minecraft:consumable".into(), invalid.clone())].into())
+                        .unwrap();
+                }
+                let invalid_view = Gui3dView::new([f32::NAN, 30.0], 16.0, IDENTITY_TRANSFORM);
+                let mut turn = IDENTITY_TRANSFORM;
+                turn[0] = 2.0;
+                let overflowing_view = Gui3dView::new([40.0, 30.0], 3.0e38, turn);
+                for view in [view, invalid_view, overflowing_view] {
+                    assert_eq!(draw.model_3d(Gui3dSubject::Item(&air), view), Ok(()));
+                }
+                assert_eq!(
+                    draw.model_3d(Gui3dSubject::Item(&sword), view),
+                    Err(Gui3dError::InvalidStack)
+                );
+                assert!(draw.surface.vertices.is_empty());
+                assert!(draw.surface.blends.is_empty());
 
-            let unknown = mod_api::ItemStack::new(
-                mod_api::__private::parts_installation::item_key(u32::MAX),
-                1,
-            )
-            .unwrap();
-            assert_eq!(
-                draw.model_3d(Gui3dSubject::Item(&unknown), view),
-                Err(Gui3dError::UnknownItem)
-            );
-            assert!(draw.surface.vertices.is_empty());
-            assert!(draw.surface.blends.is_empty());
+                let unknown = mod_api::ItemStack::new(
+                    mod_api::__private::parts_installation::item_key(u32::MAX),
+                    1,
+                )
+                .unwrap();
+                assert_eq!(
+                    draw.model_3d(Gui3dSubject::Item(&unknown), view),
+                    Err(Gui3dError::UnknownItem)
+                );
+                assert!(draw.surface.vertices.is_empty());
+                assert!(draw.surface.blends.is_empty());
+            })
         });
     }
 }

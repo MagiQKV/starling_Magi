@@ -18,37 +18,47 @@ pub(crate) mod tests {
             "cut_layout::game::server_side::functions::tests::mob_entity_membership_follows_world_pack_reload",
             || {
                 sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                    let world = tempfile::tempdir().unwrap();
-                    game.server.world_root = world.path().to_owned();
-                    let pack = world.path().join("datapacks/snow_walkers");
-                    let tags = pack.join("data/minecraft/tags/entity_type");
-                    std::fs::create_dir_all(&tags).unwrap();
-                    let f = sunrise_core::version::DATA_PACK_FORMAT;
-                    std::fs::write(
-                        pack.join("pack.mcmeta"),
-                        serde_json::json!({"pack": {
-                            "description": "Snow walkers", "pack_format": f.0,
-                            "min_format": [f.0, f.1], "max_format": [f.0, f.1]
-                        }})
-                        .to_string(),
-                    )
-                    .unwrap();
-                    let tag_file = tags.join("powder_snow_walkable_mobs.json");
-                    std::fs::write(&tag_file, r#"{"replace":true,"values":["minecraft:cow"]}"#)
+                    game.with_turn(|game, lp| {
+                        let world = tempfile::tempdir().unwrap();
+                        game.server.session.install_fixture_root(world.path());
+                        let pack = world.path().join("datapacks/snow_walkers");
+                        let tags = pack.join("data/minecraft/tags/entity_type");
+                        std::fs::create_dir_all(&tags).unwrap();
+                        let f = sunrise_core::version::DATA_PACK_FORMAT;
+                        std::fs::write(
+                            pack.join("pack.mcmeta"),
+                            serde_json::json!({"pack": {
+                                "description": "Snow walkers", "pack_format": f.0,
+                                "min_format": [f.0, f.1], "max_format": [f.0, f.1]
+                            }})
+                            .to_string(),
+                        )
                         .unwrap();
-                    game.reload_datapacks(false, &[]).unwrap();
-                    let walkable = "minecraft:powder_snow_walkable_mobs";
-                    let world = game.mob_world_base(&[]);
-                    assert!(world.entity_has(walkable, "minecraft:cow"));
-                    assert!(!world.entity_has(walkable, "minecraft:fox"));
+                        let tag_file = tags.join("powder_snow_walkable_mobs.json");
+                        std::fs::write(&tag_file, r#"{"replace":true,"values":["minecraft:cow"]}"#)
+                            .unwrap();
+                        game.reload_datapacks(lp, false, &[]).unwrap();
+                        let walkable = "minecraft:powder_snow_walkable_mobs";
+                        let at = sunrise_gameplay::game::server_side::ServerAtRef {
+                            g: &*game,
+                            lp: &*lp,
+                        };
+                        let world = at.mob_world_base(&[]);
+                        assert!(world.entity_has(walkable, "minecraft:cow"));
+                        assert!(!world.entity_has(walkable, "minecraft:fox"));
 
-                    std::fs::write(&tag_file, r#"{"replace":true,"values":["minecraft:fox"]}"#)
-                        .unwrap();
-                    // This unopened-world fixture has no operator player. Run at console authority.
-                    assert!(game.as_console(|game| game.run_command("reload")));
-                    let world = game.mob_world_base(&[]);
-                    assert!(!world.entity_has(walkable, "minecraft:cow"));
-                    assert!(world.entity_has(walkable, "minecraft:fox"));
+                        std::fs::write(&tag_file, r#"{"replace":true,"values":["minecraft:fox"]}"#)
+                            .unwrap();
+                        // This unopened-world fixture has no operator player. Run at console authority.
+                        assert!(game.as_console(lp, |game, lp| game.run_command(lp, "reload")));
+                        let at = sunrise_gameplay::game::server_side::ServerAtRef {
+                            g: &*game,
+                            lp: &*lp,
+                        };
+                        let world = at.mob_world_base(&[]);
+                        assert!(!world.entity_has(walkable, "minecraft:cow"));
+                        assert!(world.entity_has(walkable, "minecraft:fox"));
+                    });
                 });
             },
         );
@@ -57,69 +67,71 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn first_world_open_admits_block_function() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            let folder = "first-open-block-function";
-            let world = std::env::current_dir().unwrap().join("saves").join(folder);
-            let pack = world.join("datapacks/first_open");
-            let functions = pack.join("data/first_open/function");
-            std::fs::create_dir_all(&functions).unwrap();
-            let f = sunrise_core::version::DATA_PACK_FORMAT;
-            std::fs::write(
-                pack.join("pack.mcmeta"),
-                serde_json::json!({"pack":{
-                    "description":"First open regression", "pack_format":f.0,
-                    "min_format":[f.0,f.1], "max_format":[f.0,f.1]
-                }})
-                .to_string(),
-            )
-            .unwrap();
-            std::fs::write(
-                functions.join("block.mcfunction"),
-                "execute if block 0 64 0 minecraft:repeater[delay=2] run return 1\n",
-            )
-            .unwrap();
-            std::fs::write(
-                functions.join("invalid.mcfunction"),
-                "setblock 0 64 0 first_open:missing_block\n",
-            )
-            .unwrap();
-            let request = sunrise_gameplay::game::world_loading::WorldRequest::new(
-                folder,
-                None,
-                Some(3042),
-                true,
-                None,
-                game.level.rule_registry.clone(),
-            )
-            .unwrap();
-            game.load_world(request).unwrap();
-            assert!(
-                game.server
-                    .fns
-                    .0
-                    .store
-                    .functions
-                    .contains_key("first_open:block"),
-                "first-open admission errors: {:?}",
-                game.server.fns.0.store.errors
-            );
-            assert!(
-                !game
-                    .server
-                    .fns
-                    .0
-                    .store
-                    .functions
-                    .contains_key("first_open:invalid")
-            );
-            assert!(
-                game.server
-                    .fns
-                    .0
-                    .store
-                    .errors
-                    .iter()
-                    .any(|(id, _)| id == "first_open:invalid")
-            );
+            game.with_turn(|game, lp| {
+                let folder = "first-open-block-function";
+                let world = std::env::current_dir().unwrap().join("saves").join(folder);
+                let pack = world.join("datapacks/first_open");
+                let functions = pack.join("data/first_open/function");
+                std::fs::create_dir_all(&functions).unwrap();
+                let f = sunrise_core::version::DATA_PACK_FORMAT;
+                std::fs::write(
+                    pack.join("pack.mcmeta"),
+                    serde_json::json!({"pack":{
+                        "description":"First open regression", "pack_format":f.0,
+                        "min_format":[f.0,f.1], "max_format":[f.0,f.1]
+                    }})
+                    .to_string(),
+                )
+                .unwrap();
+                std::fs::write(
+                    functions.join("block.mcfunction"),
+                    "execute if block 0 64 0 minecraft:repeater[delay=2] run return 1\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    functions.join("invalid.mcfunction"),
+                    "setblock 0 64 0 first_open:missing_block\n",
+                )
+                .unwrap();
+                let request = sunrise_gameplay::game::world_loading::WorldRequest::new(
+                    folder,
+                    None,
+                    Some(3042),
+                    true,
+                    None,
+                    game.level.rule_registry.clone(),
+                )
+                .unwrap();
+                game.load_world(lp, request).unwrap();
+                assert!(
+                    game.server
+                        .fns
+                        .0
+                        .store
+                        .functions
+                        .contains_key("first_open:block"),
+                    "first-open admission errors: {:?}",
+                    game.server.fns.0.store.errors
+                );
+                assert!(
+                    !game
+                        .server
+                        .fns
+                        .0
+                        .store
+                        .functions
+                        .contains_key("first_open:invalid")
+                );
+                assert!(
+                    game.server
+                        .fns
+                        .0
+                        .store
+                        .errors
+                        .iter()
+                        .any(|(id, _)| id == "first_open:invalid")
+                );
+            });
         });
     }
     /// #4449: the mods' commands are in the tree before functions load, from the first world open
@@ -170,89 +182,93 @@ pub(crate) mod tests {
                 )];
                 mod_platform::testing::with_mods(mods.into(), || {
                     sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                        let scratch = tempfile::tempdir().unwrap();
-                        let folder = "functions-name-mod-commands";
-                        let world = scratch.path().join(folder);
-                        let pack = world.join("datapacks/fnmod");
-                        let functions = pack.join("data/fnmod/function");
-                        std::fs::create_dir_all(&functions).unwrap();
-                        let f = sunrise_core::version::DATA_PACK_FORMAT;
-                        std::fs::write(
-                            pack.join("pack.mcmeta"),
-                            serde_json::json!({"pack":{
-                                "description":"Mod commands in functions", "pack_format":f.0,
-                                "min_format":[f.0,f.1], "max_format":[f.0,f.1]
-                            }})
-                            .to_string(),
-                        )
-                        .unwrap();
-                        for (name, line) in [
-                            ("plain", "fnmod 1"),
-                            ("macro", "$fnmod $(n)"),
-                            ("unknown", "nosuchmodcommand"),
-                        ] {
-                            std::fs::write(functions.join(format!("{name}.mcfunction")), line)
+                        game.with_turn(|game, lp| {
+                            let scratch = tempfile::tempdir().unwrap();
+                            let folder = "functions-name-mod-commands";
+                            let world = scratch.path().join(folder);
+                            let pack = world.join("datapacks/fnmod");
+                            let functions = pack.join("data/fnmod/function");
+                            std::fs::create_dir_all(&functions).unwrap();
+                            let f = sunrise_core::version::DATA_PACK_FORMAT;
+                            std::fs::write(
+                                pack.join("pack.mcmeta"),
+                                serde_json::json!({"pack":{
+                                    "description":"Mod commands in functions", "pack_format":f.0,
+                                    "min_format":[f.0,f.1], "max_format":[f.0,f.1]
+                                }})
+                                .to_string(),
+                            )
+                            .unwrap();
+                            for (name, line) in [
+                                ("plain", "fnmod 1"),
+                                ("macro", "$fnmod $(n)"),
+                                ("unknown", "nosuchmodcommand"),
+                            ] {
+                                std::fs::write(functions.join(format!("{name}.mcfunction")), line)
+                                    .unwrap();
+                            }
+                            let mut request =
+                                sunrise_gameplay::game::world_loading::WorldRequest::new(
+                                    folder,
+                                    None,
+                                    Some(3042),
+                                    true,
+                                    None,
+                                    game.level.rule_registry.clone(),
+                                )
                                 .unwrap();
-                        }
-                        let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
-                            folder,
-                            None,
-                            Some(3042),
-                            true,
-                            None,
-                            game.level.rule_registry.clone(),
-                        )
-                        .unwrap();
-                        request.save_root = world;
-                        game.load_world(request).unwrap();
-                        let store = &game.server.fns.0.store;
-                        assert!(
-                            store.functions.contains_key("fnmod:plain"),
-                            "{:?}",
-                            store.errors
-                        );
-                        assert!(
-                            store.functions.contains_key("fnmod:macro"),
-                            "{:?}",
-                            store.errors
-                        );
-                        assert!(!store.functions.contains_key("fnmod:unknown"));
-                        let refusal = |game: &sunrise_gameplay::game::ServerGame<'_>, id: &str| {
-                            game.server
-                                .fns
-                                .0
-                                .store
-                                .errors
-                                .iter()
-                                .find(|(f, _)| f == id)
-                                .map(|(_, e)| e.clone())
-                        };
-                        assert!(
-                            refusal(game, "fnmod:unknown")
-                                .unwrap()
-                                .starts_with("Invalid command \"nosuchmodcommand\": ")
-                        );
-                        game.ui.registries.permission = 4;
-                        assert!(game.run_command("function fnmod:plain"));
-                        assert!(game.run_command("function fnmod:macro {n:3}"));
-                        assert_eq!(ran.load(Ordering::Relaxed), 2);
-                        offered.store(false, Ordering::Relaxed);
-                        let features = game.level.enabled_features.clone();
-                        game.reload_datapacks(false, &features).unwrap();
-                        assert!(
-                            !game
-                                .server
-                                .fns
-                                .0
-                                .store
-                                .functions
-                                .contains_key("fnmod:plain")
-                        );
-                        assert!(
-                            refusal(game, "fnmod:plain")
-                                .unwrap()
-                                .starts_with("Invalid command \"fnmod 1\": ")
-                        );
+                            request.save_root = world;
+                            game.load_world(lp, request).unwrap();
+                            let store = &game.server.fns.0.store;
+                            assert!(
+                                store.functions.contains_key("fnmod:plain"),
+                                "{:?}",
+                                store.errors
+                            );
+                            assert!(
+                                store.functions.contains_key("fnmod:macro"),
+                                "{:?}",
+                                store.errors
+                            );
+                            assert!(!store.functions.contains_key("fnmod:unknown"));
+                            let refusal = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                                           id: &str| {
+                                game.server
+                                    .fns
+                                    .0
+                                    .store
+                                    .errors
+                                    .iter()
+                                    .find(|(f, _)| f == id)
+                                    .map(|(_, e)| e.clone())
+                            };
+                            assert!(
+                                refusal(game, "fnmod:unknown")
+                                    .unwrap()
+                                    .starts_with("Invalid command \"nosuchmodcommand\": ")
+                            );
+                            game.ui.registries.permission = 4;
+                            assert!(game.run_command(lp, "function fnmod:plain"));
+                            assert!(game.run_command(lp, "function fnmod:macro {n:3}"));
+                            assert_eq!(ran.load(Ordering::Relaxed), 2);
+                            offered.store(false, Ordering::Relaxed);
+                            let features = game.level.enabled_features.clone();
+                            game.reload_datapacks(lp, false, &features).unwrap();
+                            assert!(
+                                !game
+                                    .server
+                                    .fns
+                                    .0
+                                    .store
+                                    .functions
+                                    .contains_key("fnmod:plain")
+                            );
+                            assert!(
+                                refusal(game, "fnmod:plain")
+                                    .unwrap()
+                                    .starts_with("Invalid command \"fnmod 1\": ")
+                            );
+                        });
                     });
                 });
             },
@@ -273,6 +289,7 @@ pub(crate) mod tests {
         }
 
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
+            game.with_turn(|game, lp| {
             let root =
                 std::env::temp_dir().join(format!("reload-atomicity-{}", std::process::id()));
             let pack = root.join("datapacks/candidate");
@@ -295,13 +312,21 @@ pub(crate) mod tests {
             )
             .unwrap();
             let modifier_id = mod_api::Identifier::parse("reload_test:append").unwrap();
-            game.server.world_root = root.clone();
+            game.server.session.install_fixture_root(root.clone());
             game.set_allow_commands(true);
             // Establish the live pack generation before injecting a refused candidate.
             // Mod declarations are load-bound; replacing them cannot be used to test
             // a subsequent successful reload of the same live worker registry.
-            game.reload_datapacks(true, &[]).unwrap();
+            game.reload_datapacks(lp, true, &[]).unwrap();
             assert!(game.items().block_tags["reload_test:candidate"].contains("minecraft:stone"));
+            let initial_stone = mod_platform::__private::part_tests::block_key("minecraft:stone");
+            assert_eq!(
+                sunrise_gameplay_common::game::native_worldgen_parts::block_in_tag_for_test(
+                    initial_stone,
+                    "reload_test:candidate"
+                ),
+                Some(true)
+            );
             let first = game
                 .reload_resources()
                 .listener(&mod_api::GlobalLootModifierManager::key())
@@ -318,7 +343,7 @@ pub(crate) mod tests {
                     .loot
                     .global_modifiers(),
             );
-            assert!(game.run_command("datapack disable \"file/candidate\""));
+            assert!(game.run_command(lp, "datapack disable \"file/candidate\""));
             assert!(
                 game.reload_resources()
                     .listener(&mod_api::GlobalLootModifierManager::key())
@@ -332,7 +357,7 @@ pub(crate) mod tests {
             drop(first);
             assert!(first_generation.upgrade().is_none());
             std::fs::write(&modifier_file, br#"{"type":"neoforge:add_table","table":"minecraft:blocks/stone","priority":1002}"#).unwrap();
-            assert!(game.run_command("datapack enable \"file/candidate\""));
+            assert!(game.run_command(lp, "datapack enable \"file/candidate\""));
             let live_modifiers = game
                 .reload_resources()
                 .listener(&mod_api::GlobalLootModifierManager::key())
@@ -357,6 +382,13 @@ pub(crate) mod tests {
                     Some(game.items()),
                     live_stone,
                     candidate
+                ),
+                Some(true)
+            );
+            assert_eq!(
+                sunrise_gameplay_common::game::native_worldgen_parts::block_in_tag_for_test(
+                    live_stone,
+                    "reload_test:candidate"
                 ),
                 Some(true)
             );
@@ -389,7 +421,7 @@ pub(crate) mod tests {
             let old_generation = game.damage_tag_generation;
             let old_enabled = game.server.fns.0.enabled.clone();
             std::fs::write(&modifier_file, br#"{"type":"neoforge:add_table","table":"minecraft:blocks/stone","priority":1003}"#).unwrap();
-            let error = game.reload_datapacks(true, &[]).err().unwrap();
+            let error = game.reload_datapacks(lp, true, &[]).err().unwrap();
             assert!(error.to_string().contains("reload_test:missing"));
             let retained = game
                 .reload_resources()
@@ -421,12 +453,19 @@ pub(crate) mod tests {
                 ),
                 old_tag
             );
+            assert_eq!(
+                sunrise_gameplay_common::game::native_worldgen_parts::block_in_tag_for_test(
+                    live_stone,
+                    "reload_test:candidate"
+                ),
+                old_tag
+            );
             game.save_datapack_settings();
             let settings = std::fs::read(root.join("datapacks.json")).unwrap();
             let enabled = game.server.fns.0.enabled.clone();
             let context = game.loop_context.clone();
             let generation = game.damage_tag_generation;
-            assert!(!game.run_command("datapack disable \"file/candidate\""));
+            assert!(!game.run_command(lp, "datapack disable \"file/candidate\""));
             assert_eq!(game.server.fns.0.enabled, enabled);
             assert_eq!(
                 std::fs::read(root.join("datapacks.json")).unwrap(),
@@ -435,7 +474,15 @@ pub(crate) mod tests {
             assert!(Arc::ptr_eq(&game.loop_context, &context));
             assert_eq!(game.damage_tag_generation, generation);
             assert!(game.items().block_tags["reload_test:candidate"].contains("minecraft:stone"));
+            assert_eq!(
+                sunrise_gameplay_common::game::native_worldgen_parts::block_in_tag_for_test(
+                    live_stone,
+                    "reload_test:candidate"
+                ),
+                Some(true)
+            );
             let _ = std::fs::remove_dir_all(root);
+        });
         });
     }
     #[cfg(feature = "client")]
@@ -489,26 +536,28 @@ pub(crate) mod tests {
         publish("old");
         let mut ran = false;
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            ran = true;
-            game.server.world_root = scratch.0.clone();
-            game.set_allow_commands(true);
-            game.reload_datapacks(false, &[]).unwrap();
-            let marker = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                game.read_template_tag("generation_test:probe")
-                    .and_then(|tag| tag.get("marker").cloned())
-            };
-            assert_eq!(marker(game), Some(Tag::String("old".into())));
-            publish("new");
-            assert!(game.run_command("datapack disable \"file/templates.zip\""));
-            assert_eq!(marker(game), None);
-            assert!(game.run_command("datapack enable \"file/templates.zip\""));
-            assert_eq!(marker(game), Some(Tag::String("new".into())));
-            assert!(
-                !scratch
-                    .0
-                    .join("data/generation_test/structure/probe.nbt")
-                    .exists()
-            );
+            game.with_turn(|game, lp| {
+                ran = true;
+                game.server.session.install_fixture_root(scratch.0.clone());
+                game.set_allow_commands(true);
+                game.reload_datapacks(lp, false, &[]).unwrap();
+                let marker = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+                    game.read_template_tag("generation_test:probe")
+                        .and_then(|tag| tag.get("marker").cloned())
+                };
+                assert_eq!(marker(game), Some(Tag::String("old".into())));
+                publish("new");
+                assert!(game.run_command(lp, "datapack disable \"file/templates.zip\""));
+                assert_eq!(marker(game), None);
+                assert!(game.run_command(lp, "datapack enable \"file/templates.zip\""));
+                assert_eq!(marker(game), Some(Tag::String("new".into())));
+                assert!(
+                    !scratch
+                        .0
+                        .join("data/generation_test/structure/probe.nbt")
+                        .exists()
+                );
+            });
         });
         assert!(ran, "the prepared-resource fixture must run this case");
     }
@@ -579,52 +628,54 @@ pub(crate) mod tests {
         sunrise_gameplay::game::native_entity_refs::tests::with_game_at(
             crate::prepared_test_root::prepared_root(&[]),
             |game| {
-                ran = true;
-                game.server.world_root = scratch.0.clone();
-                game.set_allow_commands(true);
-                game.reload_datapacks(false, &[]).unwrap();
-                let marker = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                    game.read_template_tag("generation_test:probe")
-                        .and_then(|tag| tag.get("marker").cloned())
-                };
-                let packed = Some(Tag::String("packed".into()));
-                // Both `file/` packs start enabled; the blocker's filter hides the lower template.
-                assert_eq!(marker(game), None, "a filter hides the lower template");
-                assert!(game.run_command(&format!("datapack disable \"{blocker}\"")));
-                assert_eq!(marker(game), packed);
-                assert!(game.run_command(&format!("datapack disable \"{templates}\"")));
-                assert_eq!(marker(game), None, "a disabled pack resolves nothing");
-                assert!(game.run_command(&format!("datapack enable \"{templates}\"")));
-                assert_eq!(marker(game), packed);
-                assert!(game.run_command(&format!("datapack enable \"{blocker}\"")));
-                assert_eq!(marker(game), None);
-                assert!(game.run_command(&format!("datapack disable \"{blocker}\"")));
-                assert_eq!(marker(game), packed);
-                // A builtin vanilla template goes through the same view.
-                let vanilla = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                    game.read_template_tag("minecraft:igloo/bottom").is_some()
-                };
-                assert!(vanilla(game), "vanilla is on");
-                assert!(game.run_command("datapack disable \"vanilla\""));
-                assert!(!vanilla(game), "a disabled vanilla resolves nothing");
-                assert!(game.run_command("datapack enable \"vanilla\""));
-                assert!(vanilla(game));
-                // A saved template keeps precedence over the filtered view.
-                assert!(game.run_command(&format!("datapack enable \"{blocker}\"")));
-                assert_eq!(marker(game), None);
-                let saved = scratch
-                    .0
-                    .join("generated/generation_test/structures/probe.nbt");
-                std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
-                std::fs::write(&saved, template("saved")).unwrap();
-                assert_eq!(marker(game), Some(Tag::String("saved".into())));
-                std::fs::remove_file(&saved).unwrap();
-                // A pack change clears the manager's cache.
-                assert!(game.run_command(&format!("datapack disable \"{blocker}\"")));
-                assert_eq!(marker(game), packed);
-                assert!(game.template_entry("generation_test:probe").is_some());
-                assert!(game.run_command(&format!("datapack disable \"{templates}\"")));
-                assert!(game.template_entry("generation_test:probe").is_none());
+                game.with_turn(|game, lp| {
+                    ran = true;
+                    game.server.session.install_fixture_root(scratch.0.clone());
+                    game.set_allow_commands(true);
+                    game.reload_datapacks(lp, false, &[]).unwrap();
+                    let marker = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+                        game.read_template_tag("generation_test:probe")
+                            .and_then(|tag| tag.get("marker").cloned())
+                    };
+                    let packed = Some(Tag::String("packed".into()));
+                    // Both `file/` packs start enabled; the blocker's filter hides the lower template.
+                    assert_eq!(marker(game), None, "a filter hides the lower template");
+                    assert!(game.run_command(lp, &format!("datapack disable \"{blocker}\"")));
+                    assert_eq!(marker(game), packed);
+                    assert!(game.run_command(lp, &format!("datapack disable \"{templates}\"")));
+                    assert_eq!(marker(game), None, "a disabled pack resolves nothing");
+                    assert!(game.run_command(lp, &format!("datapack enable \"{templates}\"")));
+                    assert_eq!(marker(game), packed);
+                    assert!(game.run_command(lp, &format!("datapack enable \"{blocker}\"")));
+                    assert_eq!(marker(game), None);
+                    assert!(game.run_command(lp, &format!("datapack disable \"{blocker}\"")));
+                    assert_eq!(marker(game), packed);
+                    // A builtin vanilla template goes through the same view.
+                    let vanilla = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+                        game.read_template_tag("minecraft:igloo/bottom").is_some()
+                    };
+                    assert!(vanilla(game), "vanilla is on");
+                    assert!(game.run_command(lp, "datapack disable \"vanilla\""));
+                    assert!(!vanilla(game), "a disabled vanilla resolves nothing");
+                    assert!(game.run_command(lp, "datapack enable \"vanilla\""));
+                    assert!(vanilla(game));
+                    // A saved template keeps precedence over the filtered view.
+                    assert!(game.run_command(lp, &format!("datapack enable \"{blocker}\"")));
+                    assert_eq!(marker(game), None);
+                    let saved = scratch
+                        .0
+                        .join("generated/generation_test/structure/probe.nbt");
+                    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+                    std::fs::write(&saved, template("saved")).unwrap();
+                    assert_eq!(marker(game), Some(Tag::String("saved".into())));
+                    std::fs::remove_file(&saved).unwrap();
+                    // A pack change clears the manager's cache.
+                    assert!(game.run_command(lp, &format!("datapack disable \"{blocker}\"")));
+                    assert_eq!(marker(game), packed);
+                    assert!(game.template_entry("generation_test:probe").is_some());
+                    assert!(game.run_command(lp, &format!("datapack disable \"{templates}\"")));
+                    assert!(game.template_entry("generation_test:probe").is_none());
+                });
             },
         );
         assert!(ran, "the prepared-resource fixture must run this case");
@@ -665,7 +716,7 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
         game.set_allow_commands(true);
         let dir =
             std::env::temp_dir().join(format!("sunrise-function-admission-{}", std::process::id()));
@@ -707,29 +758,29 @@ pub(crate) mod tests {
         ] {
             std::fs::write(functions.join(format!("{name}.mcfunction")), text).unwrap();
         }
-        game.server.world_root = dir.clone();
-        let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, line: &str| {
+        game.server.session.install_fixture_root(dir.clone());
+        let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn, line: &str| {
             game.server.exec.0 = ExecState::default();
-            let source = game.player_source();
-            game.execute_line(line, source)
+            let source = game.player_source(lp);
+            game.execute_line(lp, line, source)
         };
-        run(&mut game, "scoreboard objectives add h144 dummy").unwrap();
+        run(game, lp, "scoreboard objectives add h144 dummy").unwrap();
         for name in ["good", "bad", "forbidden", "macro", "sequence"] {
             run(
-                &mut game,
-                &format!("scoreboard players set {name} h144 -99"),
+                game,
+                lp, &format!("scoreboard players set {name} h144 -99"),
             )
             .unwrap();
         }
-        let clock = game.world.game_time;
+        let clock = game.level_data.game_time;
         // This is the actual pack loader. Admission must not run any line.
-        game.reload_datapacks(false, &game.level.enabled_features.clone())
+        game.reload_datapacks(lp, false, &game.level.enabled_features.clone())
             .unwrap();
         for name in ["good", "bad", "forbidden", "macro", "sequence"] {
             assert_eq!(game.score.board.score(name, "h144").unwrap().value, -99);
         }
         // Intended old failure: the invalid file previously ran both valid lines.
-        assert!(run(&mut game, "function h144:bad").is_err());
+        assert!(run(game, lp, "function h144:bad").is_err());
         assert_eq!(game.score.board.score("bad", "h144").unwrap().value, -99);
         for name in ["bad", "forbidden", "macro_bad", "slash"] {
             assert!(
@@ -758,12 +809,12 @@ pub(crate) mod tests {
                     .any(|(id, _)| id == &format!("h144:{name}"))
             );
         }
-        assert!(run(&mut game, "function h144:forbidden").is_err());
+        assert!(run(game, lp, "function h144:forbidden").is_err());
         assert!(game.server.fns.0.store.functions.contains_key("h144:macro"));
         assert!(game.server.fns.0.store.functions["h144:macro"].is_macro());
-        run(&mut game, "function h144:good").unwrap();
+        run(game, lp, "function h144:good").unwrap();
         assert_eq!(game.score.board.score("good", "h144").unwrap().value, -98);
-        run(&mut game, "function h144:sequence").unwrap();
+        run(game, lp, "function h144:sequence").unwrap();
         assert_eq!(
             game.score.board.score("sequence", "h144").unwrap().value,
             17
@@ -780,7 +831,7 @@ pub(crate) mod tests {
             "execute if predicate h144:reloaded run scoreboard players add good h144 1\n",
         )
         .unwrap();
-        game.reload_datapacks(true, &game.level.enabled_features.clone())
+        game.reload_datapacks(lp, true, &game.level.enabled_features.clone())
             .unwrap();
         assert!(game.server.fns.0.store.functions.contains_key("h144:good"));
         assert!(
@@ -800,14 +851,14 @@ pub(crate) mod tests {
                 .contains(&"h144:forbidden".into())
         );
         assert_eq!(game.score.board.score("good", "h144").unwrap().value, -98);
-        run(&mut game, "function h144:good").unwrap();
+        run(game, lp, "function h144:good").unwrap();
         assert_eq!(game.score.board.score("good", "h144").unwrap().value, -97);
         assert_eq!(
             game.score.board.score("forbidden", "h144").unwrap().value,
             -99
         );
-        assert_eq!(game.world.game_time, clock);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(game.level_data.game_time, clock);
+        std::fs::remove_dir_all(dir).unwrap();});
     }
     /// `StringTemplate.fromString` fails a `$` line with no variable, so the
     /// file is not registered, and `MacroFunction.MacroEntry.instantiate`
@@ -849,7 +900,7 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
         game.set_allow_commands(true);
         let dir = std::env::temp_dir().join(format!("sunrise-macro-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -877,15 +928,15 @@ pub(crate) mod tests {
         ] {
             std::fs::write(functions.join(format!("{name}.mcfunction")), text).unwrap();
         }
-        game.server.world_root = dir.clone();
-        let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, line: &str| {
+        game.server.session.install_fixture_root(dir.clone());
+        let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn, line: &str| {
             game.server.exec.0 = ExecState::default();
-            let source = game.player_source();
-            game.execute_line(line, source)
+            let source = game.player_source(lp);
+            game.execute_line(lp, line, source)
         };
-        run(&mut game, "scoreboard objectives add h166 dummy").unwrap();
-        run(&mut game, "scoreboard players set #ran h166 -99").unwrap();
-        game.reload_datapacks(false, &game.level.enabled_features.clone())
+        run(game, lp, "scoreboard objectives add h166 dummy").unwrap();
+        run(game, lp, "scoreboard players set #ran h166 -99").unwrap();
+        game.reload_datapacks(lp, false, &game.level.enabled_features.clone())
             .unwrap();
         assert!(!game.server.fns.0.store.functions.contains_key("h166:novar"));
         assert!(
@@ -897,16 +948,16 @@ pub(crate) mod tests {
                 .iter()
                 .any(|(id, e)| id == "h166:novar" && e.contains("No variables in macro"))
         );
-        let error = run(&mut game, "function h166:novar").unwrap_err();
+        let error = run(game, lp, "function h166:novar").unwrap_err();
         assert_eq!(error.key, "arguments.function.unknown");
-        let error = game.check_predicate("h166missing").unwrap_err();
+        let error = game.check_predicate(lp, "h166missing").unwrap_err();
         assert_eq!(error.key, "argument.resource_or_id.no_such_element");
         let text = error.message.plain();
         assert!(text.contains("minecraft:h166missing"), "{text}");
         assert!(text.contains("minecraft:predicate"), "{text}");
         // A substituted line that does not parse fails the call, so no line of
         // it runs, and the reason names the line `MacroEntry.instantiate` got.
-        let error = run(&mut game, "function h166:bad {v:1}").unwrap_err();
+        let error = run(game, lp, "function h166:bad {v:1}").unwrap_err();
         assert_eq!(error.key, "commands.function.instantiationFailure");
         let reason = error.message.plain();
         assert!(
@@ -916,10 +967,10 @@ pub(crate) mod tests {
         assert_eq!(game.score.board.score("#ran", "h166").unwrap().value, -99);
         assert!(game.score.board.score("#seen", "h166").is_none());
         // A valid substitution still runs every line.
-        run(&mut game, "function h166:good {v:7}").unwrap();
+        run(game, lp, "function h166:good {v:7}").unwrap();
         assert_eq!(game.score.board.score("#ran", "h166").unwrap().value, -98);
         assert_eq!(game.score.board.score("#seen", "h166").unwrap().value, 7);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();});
     }
     #[test]
     #[ignore = "daily"]
@@ -958,16 +1009,16 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
         game.set_allow_commands(true);
         game.server.fns.0.loaded = true;
-        let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, line: &str| {
+        let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn, line: &str| {
             game.server.exec.0 = ExecState::default();
-            let source = game.player_source();
-            game.execute_line(line, source).unwrap();
+            let source = game.player_source(lp);
+            game.execute_line(lp, line, source).unwrap();
         };
-        run(&mut game, "scoreboard objectives add h154 dummy");
-        let clock = game.world.game_time;
+        run(game, lp, "scoreboard objectives add h154 dummy");
+        let clock = game.level_data.game_time;
         for (name, tail) in [
             ("counter", None),
             ("zero", Some("return 0")),
@@ -994,11 +1045,11 @@ pub(crate) mod tests {
         // failure. The commands run through the actual function/execute route.
         for name in ["zero", "five", "fail", "counter"] {
             for sign in ["if", "unless"] {
-                run(&mut game, "scoreboard players set #calls h154 0");
-                run(&mut game, "scoreboard players set #out h154 99");
+                run(game, lp, "scoreboard players set #calls h154 0");
+                run(game, lp, "scoreboard players set #out h154 99");
                 run(
-                    &mut game,
-                    &format!(
+                    game,
+                    lp, &format!(
                         "execute {sign} function h154:{name} run scoreboard players set #out h154 7"
                     ),
                 );
@@ -1011,7 +1062,7 @@ pub(crate) mod tests {
                 );
             }
         }
-        assert_eq!(game.world.game_time, clock);
+        assert_eq!(game.level_data.game_time, clock);});
     }
 }
 
@@ -1056,73 +1107,90 @@ mod entity_score_tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {
+            game.build_registries();
 
-        game.set_allow_commands(true);
-        game.ensure_datapacks();
-        game.server.fns.0.store.predicates.insert(
+            game.set_allow_commands(true);
+            game.ensure_datapacks(lp);
+            game.server.fns.0.store.predicates.insert(
             "h270:min2".into(),
             serde_json::json!({
                 "type": "minecraft:entity_scores", "entity": "this", "scores": {"pts": {"min": 2}}
             }),
         );
-        assert!(game.run_command("scoreboard objectives add pts dummy"));
-        let mut actors = Vec::new();
-        for (index, score) in [Some(0), Some(2), None].into_iter().enumerate() {
-            let uuid = [270, 1, 0, index as i32 + 1];
-            let tag = Tag::compound([
-                ("id", Tag::String("minecraft:pig".into())),
-                ("UUID", Tag::IntArray(uuid.to_vec())),
-                (
-                    "Pos",
-                    Tag::List(vec![
-                        Tag::Double((3.5 + index as f64).to_bits()),
-                        Tag::Double(200.0_f64.to_bits()),
-                        Tag::Double(4.5_f64.to_bits()),
-                    ]),
-                ),
-                ("Health", Tag::Float(10.0_f32.to_bits())),
-                ("NoAI", Tag::Byte(1)),
-                ("NoGravity", Tag::Byte(1)),
-            ]);
-            let id = game.load_mob(tag, None).unwrap();
-            assert_eq!(game.persist.uuids.get(&id), Some(&uuid));
-            let holder = game.holder_name(Target::Mob(id)).unwrap();
-            assert_eq!(holder, sunrise_sim::save::uuid_text(uuid));
-            if let Some(score) = score {
-                assert!(game.run_command(&format!("scoreboard players set {holder} pts {score}")));
+            assert!(game.run_command(lp, "scoreboard objectives add pts dummy"));
+            let mut actors = Vec::new();
+            for (index, score) in [Some(0), Some(2), None].into_iter().enumerate() {
+                let uuid = [270, 1, 0, index as i32 + 1];
+                let tag = Tag::compound([
+                    ("id", Tag::String("minecraft:pig".into())),
+                    ("UUID", Tag::IntArray(uuid.to_vec())),
+                    (
+                        "Pos",
+                        Tag::List(vec![
+                            Tag::Double((3.5 + index as f64).to_bits()),
+                            Tag::Double(200.0_f64.to_bits()),
+                            Tag::Double(4.5_f64.to_bits()),
+                        ]),
+                    ),
+                    ("Health", Tag::Float(10.0_f32.to_bits())),
+                    ("NoAI", Tag::Byte(1)),
+                    ("NoGravity", Tag::Byte(1)),
+                ]);
+                let id = game.load_mob(lp, tag, None).unwrap();
+                assert_eq!(
+                    sunrise_gameplay_common::game::commands_common::entity_uuid_of(
+                        &lp.common.lv.store,
+                        id
+                    ),
+                    Some(uuid)
+                );
+                let holder = game.holder_name(lp, Target::Mob(id)).unwrap();
+                assert_eq!(holder, sunrise_sim::save::uuid_text(uuid));
+                if let Some(score) = score {
+                    assert!(
+                        game.run_command(
+                            lp,
+                            &format!("scoreboard players set {holder} pts {score}")
+                        )
+                    );
+                }
+                assert_eq!(
+                    game.score.board.score(&holder, "pts").map(|s| s.value),
+                    score
+                );
+                actors.push((id, holder));
             }
-            assert_eq!(
-                game.score.board.score(&holder, "pts").map(|s| s.value),
-                score
-            );
-            actors.push((id, holder));
-        }
-        let time = game.world.game_time;
-        let matches = |game: &mut sunrise_gameplay::game::ServerGame<'_>, id| {
-            let mut source = game.player_source();
-            source.entity = Some(Target::Mob(id));
-            source.pos = game.target_position(Target::Mob(id)).unwrap();
-            game.server.command_source = Some(source);
-            let result = game.check_predicate("h270:min2").unwrap();
-            game.server.command_source = None;
-            result
-        };
-        assert!(!matches(&mut game, actors[0].0));
-        assert!(matches(&mut game, actors[1].0));
-        assert!(!matches(&mut game, actors[2].0));
-        for (index, score, expected) in [(0, 3, true), (1, 1, false)] {
-            let (id, holder) = &actors[index];
-            assert!(game.run_command(&format!("scoreboard players set {holder} pts {score}")));
-            assert_eq!(
-                game.score.board.score(holder, "pts").map(|s| s.value),
-                Some(score)
-            );
-            assert_eq!(matches(&mut game, *id), expected);
-        }
-        assert!(!matches(&mut game, actors[2].0));
-        assert!(game.score.board.score(&actors[2].1, "pts").is_none());
-        assert_eq!(game.world.game_time, time);
+            let time = game.level_data.game_time;
+            let matches = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                           lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                           id| {
+                let mut source = game.player_source(lp);
+                source.entity = Some(Target::Mob(id));
+                source.pos = game.target_position(lp, Target::Mob(id)).unwrap();
+                game.server.command_source = Some(source);
+                let result = game.check_predicate(lp, "h270:min2").unwrap();
+                game.server.command_source = None;
+                result
+            };
+            assert!(!matches(game, lp, actors[0].0));
+            assert!(matches(game, lp, actors[1].0));
+            assert!(!matches(game, lp, actors[2].0));
+            for (index, score, expected) in [(0, 3, true), (1, 1, false)] {
+                let (id, holder) = &actors[index];
+                assert!(
+                    game.run_command(lp, &format!("scoreboard players set {holder} pts {score}"))
+                );
+                assert_eq!(
+                    game.score.board.score(holder, "pts").map(|s| s.value),
+                    Some(score)
+                );
+                assert_eq!(matches(game, lp, *id), expected);
+            }
+            assert!(!matches(game, lp, actors[2].0));
+            assert!(game.score.board.score(&actors[2].1, "pts").is_none());
+            assert_eq!(game.level_data.game_time, time);
+        });
     }
     #[test]
     #[ignore = "daily"]
@@ -1160,7 +1228,7 @@ mod entity_score_tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
         game.set_allow_commands(true);
         let dir = std::env::temp_dir().join(format!(
             "sunrise-game-folder-metadata-{}",
@@ -1199,27 +1267,27 @@ mod entity_score_tests {
                 std::fs::write(pack.join("pack.mcmeta"), metadata).unwrap();
             }
         }
-        game.server.world_root = dir.clone();
-        let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, line: &str| {
+        game.server.session.install_fixture_root(dir.clone());
+        let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn, line: &str| {
             game.server.exec.0 = ExecState::default();
-            let source = game.player_source();
-            game.execute_line(line, source)
+            let source = game.player_source(lp);
+            game.execute_line(lp, line, source)
         };
-        run(&mut game, "scoreboard objectives add h146 dummy").unwrap();
-        let clock = game.world.game_time;
+        run(game, lp, "scoreboard objectives add h146 dummy").unwrap();
+        let clock = game.level_data.game_time;
         for reload in [false, true] {
             for (name, _, _) in cases {
                 run(
-                    &mut game,
-                    &format!("scoreboard players set {name} h146 -99"),
+                    game,
+                    lp, &format!("scoreboard players set {name} h146 -99"),
                 )
                 .unwrap();
             }
-            game.reload_datapacks(reload, &game.level.enabled_features.clone())
+            game.reload_datapacks(lp, reload, &game.level.enabled_features.clone())
                 .unwrap();
             for (name, _, valid) in cases {
                 assert_eq!(game.score.board.score(name, "h146").unwrap().value, -99);
-                let result = run(&mut game, &format!("function h146:{name}"));
+                let result = run(game, lp, &format!("function h146:{name}"));
                 // Intended old failure: a malformed pack's valid function executes.
                 assert_eq!(result.is_ok(), valid, "{name}, reload={reload}");
                 assert_eq!(
@@ -1253,8 +1321,8 @@ mod entity_score_tests {
                 );
             }
         }
-        assert_eq!(game.world.game_time, clock);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(game.level_data.game_time, clock);
+        std::fs::remove_dir_all(dir).unwrap();});
     }
 }
 
@@ -1348,22 +1416,22 @@ mod required_tag_tests {
                 &serde_json::json!({"values": values}).to_string(),
             );
         }
-        game.server.world_root = dir.clone();
+        game.with_turn(|game, lp| {game.server.session.install_fixture_root(dir.clone());
         game.build_registries();
         game.set_allow_commands(true);
-        let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, line: &str| {
+        let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn, line: &str| {
             game.server.exec.0 = ExecState::default();
-            let source = game.player_source();
-            if let Err(error) = game.execute_line(line, source) {
+            let source = game.player_source(lp);
+            if let Err(error) = game.execute_line(lp, line, source) {
                 assert!(line.contains("function #h145:"), "{line}: {error:?}");
                 assert_eq!(error.key, "commands.function.scheduled.no_functions");
             }
         };
-        run(&mut game, "scoreboard objectives add h145 dummy");
-        run(&mut game, "scoreboard players set ten h145 10");
-        run(&mut game, "scoreboard players set sentinel h145 73");
-        let clock = game.world.game_time;
-        run(&mut game, "reload");
+        run(game, lp, "scoreboard objectives add h145 dummy");
+        run(game, lp, "scoreboard players set ten h145 10");
+        run(game, lp, "scoreboard players set sentinel h145 73");
+        let clock = game.level_data.game_time;
+        run(game, lp, "reload");
         assert_eq!(
             game.score.board.score("sentinel", "h145").unwrap().value,
             73
@@ -1397,9 +1465,9 @@ mod required_tag_tests {
         let score = |game: &sunrise_gameplay::game::ServerGame<'_>, key: &str| {
             game.score.board.score(key, "h145").unwrap().value
         };
-        let reset = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
+        let reset = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
             for key in ["a", "b", "c", "order"] {
-                run(game, &format!("scoreboard players set {key} h145 0"));
+                run(game, lp, &format!("scoreboard players set {key} h145 0"));
                 assert_eq!(score(game, key), 0);
             }
         };
@@ -1414,14 +1482,14 @@ mod required_tag_tests {
             ("#h145:optional_member", [1, 1, 0, 12]),
             ("#h145:optional_child", [1, 1, 0, 12]),
         ] {
-            reset(&mut game);
-            run(&mut game, &format!("function {target}"));
+            reset(game, lp);
+            run(game, lp, &format!("function {target}"));
             assert_eq!(
                 [
-                    score(&game, "a"),
-                    score(&game, "b"),
-                    score(&game, "c"),
-                    score(&game, "order")
+                    score(game, "a"),
+                    score(game, "b"),
+                    score(game, "c"),
+                    score(game, "order")
                 ],
                 expected,
                 "{target}"
@@ -1439,21 +1507,21 @@ mod required_tag_tests {
             "required_invalid_child",
             "optional_invalid_child",
         ] {
-            reset(&mut game);
-            run(&mut game, "scoreboard players set result h145 31");
-            run(&mut game, "scoreboard players set success h145 17");
-            assert_eq!((score(&game, "result"), score(&game, "success")), (31, 17));
+            reset(game, lp);
+            run(game, lp, "scoreboard players set result h145 31");
+            run(game, lp, "scoreboard players set success h145 17");
+            assert_eq!((score(game, "result"), score(game, "success")), (31, 17));
             run(
-                &mut game,
-                &format!(
+                game,
+                lp, &format!(
                     "execute store result score result h145 store success score success h145 run function #h145:{name}"
                 ),
             );
             let actual = [
-                score(&game, "a"),
-                score(&game, "b"),
-                score(&game, "c"),
-                score(&game, "order"),
+                score(game, "a"),
+                score(game, "b"),
+                score(game, "c"),
+                score(game, "order"),
             ];
             let expected = if name == "optional_invalid_child" {
                 [1, 1, 0, 12]
@@ -1480,19 +1548,20 @@ mod required_tag_tests {
                 ));
             }
         }
-        assert_eq!(game.world.game_time, clock);
-        drop(game);
+        assert_eq!(game.level_data.game_time, clock);
+        let _ = game;
         std::fs::remove_dir_all(dir).unwrap();
         assert!(
             failures.is_empty(),
             "required tag partial execution: {failures:#?}"
-        );
+        );});
     }
 
     #[test]
     #[ignore = "daily"]
     fn named_predicates_resolve_loaded_references_for_actual_sources() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
+            game.with_turn(|game, lp| {
             game.build_registries();
             game.set_allow_commands(true);
             let dir = std::env::temp_dir().join(format!(
@@ -1550,8 +1619,8 @@ mod required_tag_tests {
                     serde_json::json!({"type":"minecraft:all_of","terms":[next]}),
                 );
             }
-            game.server.world_root = dir.clone();
-            game.reload_datapacks(false, &[]).unwrap();
+            game.server.session.install_fixture_root(dir.clone());
+            game.reload_datapacks(lp, false, &[]).unwrap();
             assert!(
                 game.server
                     .fns
@@ -1566,12 +1635,12 @@ mod required_tag_tests {
                     .predicates
                     .contains(&"h121:reference".into())
             );
-            let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, line: &str| {
+            let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn, line: &str| {
                 game.server.exec.0 = ExecState::default();
-                let source = game.player_source();
-                game.execute_line(line, source).unwrap();
+                let source = game.player_source(lp);
+                game.execute_line(lp, line, source).unwrap();
             };
-            run(game, "scoreboard objectives add h121 dummy");
+            run(game, lp, "scoreboard objectives add h121 dummy");
             let mut actors = Vec::new();
             for (index, kind) in ["pig", "cow"].into_iter().enumerate() {
                 let uuid = [121, 20, 30, index as i32 + 1];
@@ -1593,15 +1662,15 @@ mod required_tag_tests {
                     ("NoAI", Tag::Byte(1)),
                     ("NoGravity", Tag::Byte(1)),
                 ]);
-                let id = game.load_mob(tag, None).unwrap();
-                assert_eq!(game.persist.uuids.get(&id), Some(&uuid));
+                let id = game.load_mob(lp, tag, None).unwrap();
+                assert_eq!(sunrise_gameplay_common::game::commands_common::entity_uuid_of(&lp.common.lv.store, id), Some(uuid));
                 assert_eq!(
-                    game.entity_view_of(Target::Mob(id)).kind,
+                    game.entity_view_of(lp, Target::Mob(id)).kind,
                     format!("minecraft:{kind}")
                 );
                 actors.push((id, sunrise_sim::save::uuid_text(uuid), kind));
             }
-            let clock = game.world.game_time;
+            let clock = game.level_data.game_time;
             for (_, uuid, kind) in &actors {
                 let pig = *kind == "pig";
                 for (name, expected) in [
@@ -1616,10 +1685,10 @@ mod required_tag_tests {
                     ("chain_0", pig),
                 ] {
                     for sign in ["if", "unless"] {
-                        run(game, "scoreboard players set branch h121 -99");
+                        run(game, lp, "scoreboard players set branch h121 -99");
                         run(
                             game,
-                            &format!(
+                            lp, &format!(
                                 "execute as {uuid} {sign} predicate h121:{name} run scoreboard players set branch h121 1"
                             ),
                         );
@@ -1633,13 +1702,13 @@ mod required_tag_tests {
                 }
             }
             let previous = game.server.command_source.clone();
-            let server = game.server_source();
+            let server = game.server_source(lp);
             assert!(server.entity.is_none());
             game.server.command_source = Some(server);
-            assert!(!game.check_predicate("h121:pig").unwrap());
-            assert!(!game.check_predicate("h121:reference").unwrap());
-            assert!(game.check_predicate("h121:inverted").unwrap());
-            assert!(game.check_predicate("h121:absent").is_err());
+            assert!(!game.check_predicate(lp, "h121:pig").unwrap());
+            assert!(!game.check_predicate(lp, "h121:reference").unwrap());
+            assert!(game.check_predicate(lp, "h121:inverted").unwrap());
+            assert!(game.check_predicate(lp, "h121:absent").is_err());
             game.server.command_source = previous.clone();
             // Defensive evaluator controls only. Java rejects these graphs at
             // world load (a reload refuses a dangling or cyclic reference, so they cannot come from a
@@ -1692,9 +1761,9 @@ mod required_tag_tests {
                 serde_json::json!({"type":"minecraft:all_of","terms":["h121_canonical"]}),
             );
             game.server.fns.0.store.predicates.extend(defensive_graphs);
-            let mut source = game.player_source();
+            let mut source = game.player_source(lp);
             source.entity = Some(Target::Mob(actors[0].0));
-            source.pos = game.target_position(Target::Mob(actors[0].0)).unwrap();
+            source.pos = game.target_position(lp, Target::Mob(actors[0].0)).unwrap();
             game.server.command_source = Some(source);
             for name in [
                 "missing",
@@ -1720,15 +1789,16 @@ mod required_tag_tests {
                         .contains_key(&format!("h121:{name}"))
                 );
                 assert!(
-                    !game.check_predicate(&format!("h121:{name}")).unwrap(),
+                    !game.check_predicate(lp, &format!("h121:{name}")).unwrap(),
                     "{name}"
                 );
             }
-            assert!(!game.check_predicate("minecraft:h121_canonical").unwrap());
-            assert!(game.check_predicate("h121:reference").unwrap());
+            assert!(!game.check_predicate(lp, "minecraft:h121_canonical").unwrap());
+            assert!(game.check_predicate(lp, "h121:reference").unwrap());
             game.server.command_source = previous;
-            assert_eq!(game.world.game_time, clock);
+            assert_eq!(game.level_data.game_time, clock);
             std::fs::remove_dir_all(dir).unwrap();
+        });
         });
     }
 }

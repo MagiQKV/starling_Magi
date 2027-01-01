@@ -149,12 +149,12 @@ impl mod_api::Hooks for Observe {
     fn player_tick_pre(&self, host: HostSide<'_>, event: &mut mod_api::PlayerTickPreEvent) {
         let HostSide::Server(host) = host else { return };
         self.assert_delayed_block_is_air(host, event.player.uuid());
-        let entity = event.player.entity();
+        let entity = event.player.body(host).map(|body| body.entity());
         self.events.lock().unwrap().push(Event::PlayerPre(
             event.player.uuid(),
             host.dimension(),
-            entity.invulnerable_time(host),
-            entity.damage_cooldown_time(host),
+            entity.and_then(|entity| entity.invulnerable_time(host)),
+            entity.and_then(|entity| entity.damage_cooldown_time(host)),
         ));
     }
     fn player_tick_post(&self, host: HostSide<'_>, event: &mut mod_api::PlayerTickPostEvent) {

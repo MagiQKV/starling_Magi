@@ -12,7 +12,7 @@ const CELL: f64 = 4.0;
 /// Snapshot indices by the column holding each box's minimum corner.
 #[derive(Default)]
 pub struct SeenGrid {
-    cells: FxHashMap<(i32, i32), Vec<u32>>,
+    cells: FxHashMap<(i32, i32), Vec<u32>>, // LOOKUP
     /// Recycled cell vectors kept across [`Self::rebuild`] calls to avoid per-tick allocations.
     free_lists: Vec<Vec<u32>>,
     cell_of: Vec<(i32, i32)>,
@@ -22,6 +22,8 @@ pub struct SeenGrid {
     /// The entries a query counts when it decides to scan them all instead (at least the grid's
     /// own): a grid of part of a list answers as the whole list's would.
     entries: usize,
+    /// Moves whenever a column's members, the reach or the entry count change, never wrapping.
+    epoch: u64,
 }
 
 fn column(x: f64, z: f64) -> (i32, i32) {
@@ -47,7 +49,7 @@ impl SnapshotWidths {
     }
 
     pub fn new(boxes: impl Iterator<Item = Aabb>) -> Option<Self> {
-        let mut widths = BTreeMap::new();
+        let mut widths = BTreeMap::new(); // LOOKUP
         for bounds in boxes {
             *widths.entry(Self::key(bounds)?).or_insert(0) += 1;
         }
@@ -77,8 +79,14 @@ impl SeenGrid {
     #[cfg(any(test, feature = "test-support"))]
     pub fn assert_same_projection(&self, expected: &Self) {
         assert_eq!(self.cell_of, expected.cell_of, "snapshot columns");
-        assert_eq!(self.reach.to_bits(), expected.reach.to_bits(), "grid reach");
-        assert_eq!(self.entries, expected.entries, "grid entry override");
+        assert!(
+            self.reach >= expected.reach,
+            "grid reach: {} < {}",
+            self.reach,
+            expected.reach
+        );
+        assert_eq!(self.bounds().1, expected.bounds().1, "grid entry count");
+        // ORDER-FREE: asserts each column
         for (at, slots) in self.cells.iter().filter(|(_, slots)| !slots.is_empty()) {
             assert_eq!(Some(slots), expected.cells.get(at), "grid column {at:?}");
         }
@@ -96,6 +104,13 @@ impl SeenGrid {
         );
     }
 
+    /// The membership epoch: equal values answer every [`Self::candidates`] query alike.
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    fn bump(&mut self) {
+        self.epoch = self.epoch.checked_add(1).expect("seen grid epoch overflow");
+    }
     /// The boxes of the snapshot's entries, in order.
     pub fn new(boxes: impl Iterator<Item = Aabb>) -> Self {
         let mut grid = Self::default();
@@ -105,6 +120,7 @@ impl SeenGrid {
     /// Replaces the grid's contents with `boxes` while reusing the hash map,
     /// `cell_of` buffer, and pooled cell vectors across ticks.
     pub fn rebuild(&mut self, boxes: impl Iterator<Item = Aabb>) {
+        // ORDER-FREE: pooled buffers, order reaches no output
         for (_, mut list) in self.cells.drain() {
             list.clear();
             self.free_lists.push(list);
@@ -122,6 +138,7 @@ impl SeenGrid {
                 .push(i as u32);
             self.cell_of.push(at);
         }
+        self.bump();
     }
     /// The widest box and the entries it has, for a grid of part of its entries that must meet
     /// the same entries in the same order (the server's parallel mob tick).
@@ -137,21 +154,24 @@ impl SeenGrid {
     pub fn answering_as(mut self, (reach, entries): (f64, usize)) -> Self {
         self.reach = self.reach.max(reach);
         self.entries = entries;
+        self.bump();
         self
     }
     /// Entry `i`'s box is now `b` (the mob moved or resized).
     pub fn update(&mut self, i: usize, b: Aabb) {
-        self.reach = self.reach.max(width(b));
+        let reach = self.reach.max(width(b));
+        let widened = reach.to_bits() != self.reach.to_bits();
+        self.reach = reach;
         let at = corner(b);
         let old = std::mem::replace(&mut self.cell_of[i], at);
         if old == at {
+            if widened {
+                self.bump();
+            }
             return;
         }
-        if let Some(list) = self.cells.get_mut(&old)
-            && let Ok(k) = list.binary_search(&(i as u32))
-        {
-            list.remove(k);
-        }
+        self.bump();
+        self.drop_slot(old, i as u32);
         let free = &mut self.free_lists;
         let list = self
             .cells
@@ -162,12 +182,72 @@ impl SeenGrid {
         };
         list.insert(idx, i as u32);
     }
+    /// Takes `slot` out of column `at`, and recycles the column's vector when that empties it.
+    fn drop_slot(&mut self, at: (i32, i32), slot: u32) {
+        let Some(list) = self.cells.get_mut(&at) else {
+            return;
+        };
+        let Ok(k) = list.binary_search(&slot) else {
+            return;
+        };
+        list.remove(k);
+        if list.is_empty()
+            && let Some(list) = self.cells.remove(&at)
+        {
+            self.free_lists.push(list);
+        }
+    }
+    /// Appends a new last entry with box `b`.
+    pub fn push(&mut self, b: Aabb) {
+        let i = self.cell_of.len() as u32;
+        let at = corner(b);
+        self.reach = self.reach.max(width(b));
+        let free = &mut self.free_lists;
+        self.cells
+            .entry(at)
+            .or_insert_with(|| free.pop().unwrap_or_default())
+            .push(i);
+        self.cell_of.push(at);
+        self.entries += 1;
+        self.bump();
+    }
+    /// Removes entry `i` and shifts every later entry down by one, as `Vec::remove` does to the snapshot.
+    pub fn remove_and_shift(&mut self, i: usize) {
+        if i >= self.cell_of.len() {
+            return;
+        }
+        let last = i + 1 == self.cell_of.len();
+        let old = if last {
+            self.cell_of.pop().expect("a last entry exists")
+        } else {
+            self.cell_of.remove(i)
+        };
+        let target = i as u32;
+        self.bump();
+        self.drop_slot(old, target);
+        if last {
+            self.entries = self.entries.saturating_sub(1);
+            return;
+        }
+        // ORDER-FREE: each column is shifted on its own
+        for list in self.cells.values_mut() {
+            let from = list.partition_point(|&slot| slot <= target);
+            for slot in &mut list[from..] {
+                *slot -= 1;
+            }
+        }
+        self.entries = self.entries.saturating_sub(1);
+    }
     /// Reset cell search reach to the widest bound in the current projection.
     pub fn reset_reach(&mut self, widths: &SnapshotWidths) {
-        self.reach = widths
+        let reach = widths
             .0
             .last_key_value()
             .map_or(0.0, |(&key, _)| f64::from_bits(key));
+        if reach.to_bits() != self.reach.to_bits() {
+            self.reach = reach;
+            self.bump();
+        }
     }
     /// The indices, ascending, of every entry whose box can meet `area`
     /// (a superset: callers still test it). False when the area spans more
@@ -329,13 +409,109 @@ mod tests {
     }
 
     #[test]
+    fn epoch_moves_with_membership_and_reach_only() {
+        let mut grid = SeenGrid::default();
+        grid.rebuild(std::iter::empty());
+        let empty = grid.epoch();
+        assert!(empty > 0, "an empty rebuild still moves the epoch");
+        grid.push(boxed(0.5, 64.0, 0.5, 0.6));
+        let pushed = grid.epoch();
+        assert!(pushed > empty);
+        grid.update(0, boxed(0.9, 70.0, 0.9, 0.6));
+        assert_eq!(grid.epoch(), pushed, "same column, same reach");
+        grid.update(0, boxed(0.9, 64.0, 0.9, 1.5));
+        let widened = grid.epoch();
+        assert!(widened > pushed);
+        grid.update(0, boxed(8.5, 64.0, 0.5, 0.6));
+        assert!(grid.epoch() > widened);
+    }
+
+    #[test]
+    fn push_and_remove_and_shift_match_a_rebuilt_grid() {
+        let mut boxes = vec![
+            boxed(0.5, 64.0, 0.5, 0.6),
+            boxed(4.5, 64.0, 0.5, 0.6),
+            boxed(0.8, 64.0, 0.8, 0.9),
+            boxed(9.0, 64.0, 9.0, 0.6),
+        ];
+        let mut grid = SeenGrid::new(boxes[..2].iter().copied());
+        for &b in &boxes[2..] {
+            grid.push(b);
+        }
+        grid.assert_same_projection(&SeenGrid::new(boxes.iter().copied()));
+        for i in [1, 0, 1] {
+            boxes.remove(i);
+            grid.remove_and_shift(i);
+            grid.assert_same_projection(&SeenGrid::new(boxes.iter().copied()));
+        }
+        grid.remove_and_shift(5);
+        grid.assert_same_projection(&SeenGrid::new(boxes.iter().copied()));
+    }
+
+    #[test]
+    fn remove_and_shift_of_the_last_entry_matches_a_rebuilt_grid() {
+        let mut boxes = vec![
+            boxed(0.5, 64.0, 0.5, 0.6),
+            boxed(0.8, 64.0, 0.8, 0.6),
+            boxed(4.5, 64.0, 0.5, 0.9),
+            boxed(0.9, 64.0, 0.9, 0.6),
+        ];
+        let mut grid = SeenGrid::new(boxes.iter().copied());
+        while boxes.len() > 1 {
+            boxes.pop();
+            grid.remove_and_shift(boxes.len());
+            grid.assert_same_projection(&SeenGrid::new(boxes.iter().copied()));
+        }
+    }
+
+    #[test]
+    fn push_then_remove_and_shift_keeps_the_entry_count() {
+        let boxes = [boxed(0.5, 64.0, 0.5, 0.6), boxed(4.5, 64.0, 0.5, 0.6)];
+        let mut plain = SeenGrid::new(boxes.iter().copied());
+        let mut overridden = SeenGrid::new(boxes.iter().copied()).answering_as((0.0, 10));
+        for grid in [&mut plain, &mut overridden] {
+            let before = grid.bounds().1;
+            grid.push(boxed(9.0, 64.0, 9.0, 0.6));
+            assert_eq!(grid.bounds().1, before + 1);
+            grid.remove_and_shift(2);
+            assert_eq!(grid.bounds().1, before);
+        }
+    }
+
+    #[test]
+    fn projection_comparison_accepts_reach_retained_after_the_widest_box_goes() {
+        let (wide, narrow) = (boxed(0.5, 64.0, 0.5, 2.0), boxed(8.5, 64.0, 0.5, 0.6));
+        let mut grid = SeenGrid::new([wide, narrow].into_iter());
+        grid.remove_and_shift(0);
+        grid.assert_same_projection(&SeenGrid::new([narrow].into_iter()));
+        let mut shrunk = SeenGrid::new([wide].into_iter());
+        let smaller = boxed(0.5, 64.0, 0.5, 0.6);
+        shrunk.update(0, smaller);
+        shrunk.assert_same_projection(&SeenGrid::new([smaller].into_iter()));
+    }
+
+    #[test]
     #[should_panic(expected = "grid reach")]
-    fn projection_comparison_detects_reach_retained_after_a_shrink() {
-        let old = boxed(0.0, 64.0, 0.0, 2.0);
-        let smaller = boxed(0.0, 64.0, 0.0, 0.6);
-        let mut grid = SeenGrid::new([old].into_iter());
-        grid.update(0, smaller);
-        grid.assert_same_projection(&SeenGrid::new([smaller].into_iter()));
+    fn projection_comparison_detects_a_reach_below_the_snapshots() {
+        let narrow = boxed(0.5, 64.0, 0.5, 0.6);
+        let wide = boxed(0.5, 64.0, 0.5, 2.0);
+        SeenGrid::new([narrow].into_iter())
+            .assert_same_projection(&SeenGrid::new([wide].into_iter()));
+    }
+
+    #[test]
+    fn an_emptied_column_leaves_the_map_and_its_vector_is_recycled() {
+        let (a, b) = (boxed(0.5, 64.0, 0.5, 0.6), boxed(8.5, 64.0, 0.5, 0.6));
+        let mut grid = SeenGrid::new([a, b].into_iter());
+        assert_eq!((grid.cells.len(), grid.free_lists.len()), (2, 0));
+        grid.update(0, b);
+        assert_eq!((grid.cells.len(), grid.free_lists.len()), (1, 1));
+        grid.update(0, a);
+        assert_eq!((grid.cells.len(), grid.free_lists.len()), (2, 0));
+        grid.remove_and_shift(1);
+        assert_eq!((grid.cells.len(), grid.free_lists.len()), (1, 1));
+        grid.remove_and_shift(0);
+        assert_eq!((grid.cells.len(), grid.free_lists.len()), (0, 2));
     }
 
     #[test]

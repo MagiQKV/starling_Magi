@@ -35,11 +35,8 @@ impl Hooks for Probe {
             seen.ticks
         };
         if tick == 8 {
-            assert!(mod_api::EntityRef::from(event.player).teleport_to(
-                host,
-                [8.5, 80.0, 8.5],
-                None
-            ));
+            let body = event.player.body(host).unwrap().entity();
+            assert!(body.teleport_to(host, [8.5, 80.0, 8.5], None));
         }
     }
 }
@@ -57,74 +54,82 @@ fn lifecycle(heal: bool) {
         )]
         .into(),
         || {
-            with_game(|game: &mut sunrise_gameplay::game::ServerGame<'_>| {
-                game.build_registries();
-                game.load_server_loot();
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                sunrise_gameplay::game::native_player_death::tests::add_guest(game);
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |guest| {
-                        guest.health = 0.0;
-                        guest.position = [4.5, 80.0, 4.5];
-                        guest.loaded = true;
-                        guest.load_timeout = 0;
-                        guest.inventory[0] = Some(ItemStack::new("minecraft:diamond", 3));
-                        guest.carried = Some(ItemStack::new("minecraft:diamond", 2));
-                    });
-                game.guest_die(0, 1);
-                for tick in 1..=20 {
-                    if tick == 8 {
-                        // A same-entity level restore has replaced the motion before
-                        // the hook borrows it; entering the turn resets CombatTracker.
-                        game.server
-                            .lan
-                            .as_mut()
-                            .unwrap()
-                            .hub
-                            .guests
-                            .update(0, |guest| {
-                                let _ = guest.new_body(true);
-                            });
+            with_game(|game| {
+                game.with_turn(|game, lp| {
+                    game.build_registries();
+                    game.load_server_loot();
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    sunrise_gameplay::game::native_player_death::tests::add_guest(game, lp);
+                    let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                    let record = game.server.players.get_mut(key).unwrap();
+                    record.common.inventory[0] = Some(ItemStack::new("minecraft:diamond", 3));
+                    record.common.carried = Some(ItemStack::new("minecraft:diamond", 2));
+                    {
+                        let mut body = record.body_parts();
+                        body.body.set_health(0.0);
+                        body.body.set_position([4.5, 80.0, 4.5]);
                     }
-                    game.tick_guests();
-                    let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
-                    assert_eq!(guest.death_time, if heal { 0 } else { tick });
-                    assert_eq!(guest.body_present(), heal || tick < 20);
-                    assert_eq!(seen.lock().unwrap().deaths, 1);
-                    assert_eq!(
-                        guest.inventory[0],
-                        Some(ItemStack::new("minecraft:diamond", 3))
-                    );
-                    assert_eq!(guest.carried, Some(ItemStack::new("minecraft:diamond", 2)));
-                    assert!(game.entities.dropped.is_empty());
-                }
-                assert_eq!(seen.lock().unwrap().ticks, 20);
-                let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
-                assert_eq!(guest.position, [8.5, 80.0, 8.5]);
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |guest| {
-                        let _ = guest.new_body(false);
-                        assert!(!guest.death_canceled);
-                        assert_eq!(guest.death_time, 0);
-                        // Clearing lifecycle is required even when no old motion remains.
-                        guest.death_canceled = true;
-                        guest.death_time = 19;
-                        assert!(guest.new_body(false).is_none());
-                        assert!(!guest.death_canceled);
-                        assert_eq!(guest.death_time, 0);
-                    });
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .update(0, |guest| {
+                            guest.loaded = true;
+                            guest.load_timeout = 0;
+                        });
+                    game.guest_die(lp, 0, 1);
+                    for tick in 1..=20 {
+                        if tick == 8 {
+                            // A same-entity level restore has replaced the motion before
+                            // the hook borrows it; entering the turn resets CombatTracker.
+                            let _ = game
+                                .server
+                                .players
+                                .get_mut(key)
+                                .unwrap()
+                                .body_parts()
+                                .take_body(true);
+                        }
+                        game.tick_guests(lp);
+                        let host = game.server.lan.as_ref().unwrap();
+                        let guest = host
+                            .hub
+                            .guest_read(host.hub.guests[0].conn, &game.server.players)
+                            .unwrap();
+                        assert_eq!(guest.body.death.death_time, if heal { 0 } else { tick });
+                        assert_eq!(guest.body_present(), heal || tick < 20);
+                        assert_eq!(seen.lock().unwrap().deaths, 1);
+                        let record = game.server.players.get(key).unwrap();
+                        assert_eq!(
+                            record.common.inventory[0],
+                            Some(ItemStack::new("minecraft:diamond", 3))
+                        );
+                        assert_eq!(
+                            record.common.carried,
+                            Some(ItemStack::new("minecraft:diamond", 2))
+                        );
+                        assert_eq!(lp.common.lv.bodies.items.iter().len(), 0);
+                    }
+                    assert_eq!(seen.lock().unwrap().ticks, 20);
+                    let record = game.server.players.get_mut(key).unwrap();
+                    assert_eq!(record.body_view().body.position(), [8.5, 80.0, 8.5]);
+                    let mut body = record.body_parts();
+                    let _ = body.take_body(false);
+                    assert!(!body.death.death_canceled);
+                    assert_eq!(body.death.death_time, 0);
+                    // Clearing lifecycle is required even when no old motion remains.
+                    body.death.death_canceled = true;
+                    body.death.death_time = 19;
+                    assert!(body.take_body(false).is_none());
+                    assert!(!body.death.death_canceled);
+                    assert_eq!(body.death.death_time, 0);
+                });
             })
         },
     );

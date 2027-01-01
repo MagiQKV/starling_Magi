@@ -134,27 +134,30 @@ impl crate::game::ClientGame<'_> {
     /// input they make up.
     pub fn handle_window_event(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         event_loop: &dyn EventLoopCtl,
         id: WindowId,
         event: WindowEvent,
         origin: input_trace::InputOrigin,
     ) {
-        self.handle_window_event_with_sample(event_loop, id, event, origin, None);
+        self.handle_window_event_with_sample(lp, event_loop, id, event, origin, None);
     }
 
     pub(in crate::game::client_side) fn handle_window_event_with_sample(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         event_loop: &dyn EventLoopCtl,
         id: WindowId,
         event: WindowEvent,
         origin: input_trace::InputOrigin,
         retained_sample: Option<PointerSample>,
     ) {
-        self.handle_window_event_as(event_loop, id, event, origin, retained_sample);
+        self.handle_window_event_as(lp, event_loop, id, event, origin, retained_sample);
     }
 
     pub(in crate::game::client_side) fn handle_window_event_as(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         event_loop: &dyn EventLoopCtl,
         id: WindowId,
         mut event: WindowEvent,
@@ -172,7 +175,7 @@ impl crate::game::ClientGame<'_> {
         }
         // Flush drops before another event can change their receiving screen.
         if !matches!(event, WindowEvent::DroppedFile(_)) {
-            self.fire_dropped_files();
+            self.fire_dropped_files(lp);
         }
         // The window's state, not input: kept whoever's turn it is.
         track_window_state(
@@ -193,17 +196,17 @@ impl crate::game::ClientGame<'_> {
         }
         self.save_when_focus_leaves(&event);
         #[cfg(target_os = "android")]
-        self.sync_interface_cursor(self.touch_size());
-        if self.touch_event(event_loop, id, &event) {
+        self.sync_interface_cursor(lp, self.touch_size());
+        if self.touch_event(lp, event_loop, id, &event) {
             return;
         }
         if let WindowEvent::KeyboardInput { event, .. } = &event
-            && self.touch_back_key(event)
+            && self.touch_back_key(lp, event)
         {
             return;
         }
         match at_unclaimed(origin, self.client.unclaimed_window, &event) {
-            Unclaimed::Claims => self.claim_window(event_loop),
+            Unclaimed::Claims => self.claim_window(lp, event_loop),
             Unclaimed::Dropped => return,
             Unclaimed::Passes => {}
         }
@@ -235,6 +238,27 @@ impl crate::game::ClientGame<'_> {
         // Who caused it, before the event is handled: the trace wants the
         // window's own keys, never the ones the socket made up.
         self.trace_window_event(origin, &event, cursor_sample);
+        match &event {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } if self.pointer_in_gui_margin() => {
+                if !self.client.physical_buttons.contains(button) {
+                    self.client.gui_margin_buttons.insert(*button);
+                }
+                return;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button,
+                ..
+            } if self.client.gui_margin_buttons.remove(button) => {
+                return;
+            }
+            WindowEvent::MouseWheel { .. } if self.pointer_in_gui_margin() => return,
+            _ => {}
+        }
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && let PhysicalKey::Code(key) = event.physical_key
         {
@@ -277,7 +301,7 @@ impl crate::game::ClientGame<'_> {
         };
         if let Some((button, pressed, modifiers)) = mouse {
             let mut canceled = false;
-            self.native_mouse_button_pre(button, pressed, modifiers, &mut canceled);
+            self.native_mouse_button_pre(lp, button, pressed, modifiers, &mut canceled);
             // This is release cleanup, not gameplay dispatch. Even a consumed release
             // must not leave a mod's mapping down; presses wait for the screen outcome.
             if let WindowEvent::MouseInput {
@@ -297,6 +321,7 @@ impl crate::game::ClientGame<'_> {
             && mouse.is_some_and(|(_, pressed, _)| pressed))
         .then(|| self.millis());
         let title_settled = self.handle_window_event_inner_as(
+            lp,
             event_loop,
             event,
             cursor_sample,
@@ -304,19 +329,19 @@ impl crate::game::ClientGame<'_> {
             origin,
         );
         if resized {
-            self.notify_window_resize();
+            self.notify_window_resize(lp);
         }
         // Button receivers settle before their Post; other events settle here.
         if !title_settled {
-            self.settle_title_mode();
+            self.settle_title_mode(lp);
         }
         if let Some((button, pressed, modifiers)) = mouse {
-            self.native_mouse_button_post(button, pressed, modifiers);
+            self.native_mouse_button_post(lp, button, pressed, modifiers);
         }
     }
 
     /// The loop ended: close the pads' output, save the world.
-    pub fn shut_down(&mut self) {
+    pub fn shut_down(&mut self, lp: &mut crate::game::ClientTurn) {
         self.client.client_quit.set(ClientQuit::Stopping);
         self.close_client_tasks();
         if self.common.error.is_none()
@@ -325,21 +350,21 @@ impl crate::game::ClientGame<'_> {
             renderer.drop_hdr_marker();
         }
         self.end_screenshot_sequence(Err("cancelled: the game is closing".into()));
-        if let Err(e) = self.save_for_exit() {
+        if let Err(e) = self.save_for_exit(lp) {
             log::warn!("Sunrise: failed to save the world on exit: {e}");
         }
-        self.finish_profile();
+        self.finish_profile(lp);
         // The client's last moment: its world is left and saved, its options and
         // resources are still held. A dedicated server skips it, as `client_setup` does.
         if is_client_start(&self.common.options) {
-            self.native_client_stopping();
+            self.native_client_stopping(lp);
         }
     }
 
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
-    pub fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
-        self.fire_dropped_files();
+    pub fn idle(&mut self, lp: &mut crate::game::ClientTurn, event_loop: &dyn EventLoopCtl) {
+        self.fire_dropped_files(lp);
         let quit_requested = match self.client.client_quit.get() {
             ClientQuit::Running => sunrise_threads::stop_requests() > 0,
             ClientQuit::Requested => true,
@@ -347,14 +372,14 @@ impl crate::game::ClientGame<'_> {
         };
         if quit_requested {
             // Mod requests and stop signals take the same path as a window close.
-            if let Err(error) = self.begin_closing_save(true) {
+            if let Err(error) = self.begin_closing_save(lp, true) {
                 self.common.error = Some(error);
                 event_loop.exit();
                 return;
             }
         }
         if self.client.pending_save.0.is_some() {
-            match self.poll_closing_save() {
+            match self.poll_closing_save(lp) {
                 Ok(true) => event_loop.exit(),
                 Ok(false) => {
                     if let Some(window) = &self.client.window.0 {
@@ -372,7 +397,8 @@ impl crate::game::ClientGame<'_> {
             }
             return;
         }
-        if let Err(error) = sunrise_level::spans::time("world_entry", || self.resume_world_entry())
+        if let Err(error) =
+            sunrise_level::spans::time("world_entry", || self.resume_world_entry(lp))
         {
             self.common.error = Some(error);
             event_loop.exit();
@@ -385,7 +411,7 @@ impl crate::game::ClientGame<'_> {
             .0
             .as_mut()
             .and_then(|t| t.take_open_request())
-            && let Err(error) = self.open_world(&folder, None, None, false, None)
+            && let Err(error) = self.open_world(lp, &folder, None, None, false, None)
         {
             self.common.error = Some(error);
             event_loop.exit();
@@ -398,24 +424,26 @@ impl crate::game::ClientGame<'_> {
             .0
             .as_mut()
             .and_then(|t| t.take_connect_request())
-            && let Err(error) = self.title_action(action)
+            && let Err(error) = self.title_action(lp, action)
         {
             self.common.error = Some(error);
             event_loop.exit();
             return;
         }
-        sunrise_level::spans::time("server_packs", || self.tick_server_packs());
-        sunrise_level::spans::time("control", || self.poll_control(event_loop));
+        sunrise_level::spans::time("server_packs", || self.tick_server_packs(lp));
+        sunrise_level::spans::time("control", || self.poll_control(lp, event_loop));
         if self.client.pending_save.0.is_some() {
             return;
         }
+
         // The mouse and the keyboard as Android's input hook saw them (game/input_mode.rs).
         #[cfg(target_os = "android")]
-        self.android_input_frame(event_loop);
-        self.touch_frame(event_loop);
+        self.android_input_frame(lp, event_loop);
+        self.touch_frame(lp, event_loop);
+
         // Starling: the touch controls' and a phone controller's pad (game/starling/pad.rs).
-        self.pad_frame(event_loop);
-        self.poll_imports();
+        self.pad_frame(lp, event_loop);
+        self.poll_imports(lp);
         if let Some(folder) = &self.client.content_record
             && world_content::record(folder, &world_content::running())
         {
@@ -426,11 +454,11 @@ impl crate::game::ClientGame<'_> {
             self.poll_files_offer();
             self.poll_update_offer();
             self.poll_native_builds();
-            self.poll_catalog();
+            self.poll_catalog(lp);
         }
-        sunrise_level::spans::time("menu_focus", || self.menu_focus_frame(event_loop));
-        self.settle_after_run(event_loop);
-        self.pause_if_inactive();
+        sunrise_level::spans::time("menu_focus", || self.menu_focus_frame(lp, event_loop));
+        self.settle_after_run(lp, event_loop);
+        self.pause_if_inactive(lp);
         if let Some(limit) = time_limit(&self.common.options)
             && self.client.started.elapsed() > limit
         {
@@ -452,6 +480,7 @@ impl crate::game::ClientGame<'_> {
                 // occluded window (a locked macOS session) gets no redraws.
                 let id = w.id();
                 self.handle_window_event(
+                    lp,
                     event_loop,
                     id,
                     WindowEvent::RedrawRequested,
@@ -463,6 +492,7 @@ impl crate::game::ClientGame<'_> {
         } else if self.common.options.headless {
             // The headless loop paces the frames itself (`run_headless`).
             self.handle_window_event(
+                lp,
                 event_loop,
                 WindowId::dummy(),
                 WindowEvent::RedrawRequested,
@@ -483,6 +513,27 @@ impl crate::game::ClientGame<'_> {
 #[cfg(feature = "client")]
 impl ApplicationHandler for crate::game::ClientGame<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.with_here(|g, lp| g.resumed_in(lp, event_loop));
+    }
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.with_here(|g, lp| g.window_event_in(lp, event_loop, id, event));
+    }
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        self.with_here(|g, lp| g.device_event_in(lp, event_loop, id, event));
+    }
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.with_here(|g, lp| g.about_to_wait_in(lp, event_loop));
+    }
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.with_here(|g, lp| g.suspended_in(lp));
+    }
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.with_here(|g, lp| g.exiting_in(lp));
+    }
+}
+#[cfg(feature = "client")]
+impl crate::game::ClientGame<'_> {
+    fn resumed_in(&mut self, lp: &mut crate::game::ClientTurn, event_loop: &ActiveEventLoop) {
         if let Some(window) = &self.client.window.0 {
             // Back from the background (Android): the same window, a new native surface.
             let size = window.inner_size();
@@ -493,6 +544,7 @@ impl ApplicationHandler for crate::game::ClientGame<'_> {
             }
             self.client.audio.0.resume_output();
             window.request_redraw();
+
             // The next time it goes, it saves again.
             self.client.saved_for_background = false;
             return;
@@ -570,7 +622,7 @@ impl ApplicationHandler for crate::game::ClientGame<'_> {
         self.client.resize_state = Some(self.resize_state_of(window.inner_size()));
         self.client.window.0 = Some(window);
         if let Some(pending) = pending {
-            match self.apply_pending_client_start(*pending, renderer.map(Some)) {
+            match self.apply_pending_client_start(lp, *pending, renderer.map(Some)) {
                 Ok(true) => {
                     self.client.settings.file.set(
                         "startedCleanly",
@@ -605,11 +657,17 @@ impl ApplicationHandler for crate::game::ClientGame<'_> {
         }
         self.client.ime_allowed = false;
         self.client.ime_area = None;
-        self.apply_settings();
+        self.apply_settings(lp);
         self.client.previous = Instant::now();
     }
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        self.apply_pointer_grab_request();
+    fn window_event_in(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: WindowEvent,
+    ) {
+        self.apply_pointer_grab_request(lp);
         let key = if self.client.window.0.as_ref().is_some_and(|w| w.id() == id)
             && !self.scripted_run()
             && !self.client.unclaimed_window
@@ -623,7 +681,7 @@ impl ApplicationHandler for crate::game::ClientGame<'_> {
         } else {
             None
         };
-        self.handle_window_event(event_loop, id, event, input_trace::InputOrigin::User);
+        self.handle_window_event(lp, event_loop, id, event, input_trace::InputOrigin::User);
         if let Some((event, modifiers)) = key {
             let name = match event.physical_key {
                 PhysicalKey::Code(code) => sunrise_client::keybinds::key_name(code),
@@ -639,11 +697,17 @@ impl ApplicationHandler for crate::game::ClientGame<'_> {
                 (_, false) => mod_api::KeyAction::Press,
                 (_, true) => mod_api::KeyAction::Repeat,
             };
-            self.key_input(name, layout_key, raw_code, action, modifiers);
+            self.key_input(lp, name, layout_key, raw_code, action, modifiers);
         }
     }
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
-        self.apply_pointer_grab_request();
+    fn device_event_in(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        _event_loop: &ActiveEventLoop,
+        _: DeviceId,
+        event: DeviceEvent,
+    ) {
+        self.apply_pointer_grab_request(lp);
         // Offscreen runs do not use native pointer motion.
         if self.client.pending_save.0.is_none()
             && !self.scripted_run()
@@ -654,21 +718,21 @@ impl ApplicationHandler for crate::game::ClientGame<'_> {
             && (self.client.screen == Screen::Playing || self.mod_screen_grabs_pointer())
             && let DeviceEvent::MouseMotion { delta: (x, y) } = event
         {
-            self.grabbed_pointer_motion([x, y]);
+            self.grabbed_pointer_motion(lp, [x, y]);
         }
     }
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.apply_pointer_grab_request();
+    fn about_to_wait_in(&mut self, lp: &mut crate::game::ClientTurn, event_loop: &ActiveEventLoop) {
+        self.apply_pointer_grab_request(lp);
         // Every event-loop pass, drawn or not: a window that stops redrawing (a lost
         // device, an occluded window) must still end after a server crash.
         self.exit_after_server_crash();
-        self.idle(event_loop);
+        self.idle(lp, event_loop);
     }
     /// Android took the window away (the app went to the background, the screen went off): its
     /// surface goes now, the sound stops, and the world is saved unless losing the focus saved it
     /// already, since the system may end the process at any time from here on. Android's UI
     /// thread waits for this to return, so nothing here waits for the world's writes.
-    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+    fn suspended_in(&mut self, lp: &mut crate::game::ClientTurn) {
         #[cfg(target_os = "android")]
         {
             crate::diagnostics::heartbeat("suspended", || serde_json::json!({}));
@@ -681,14 +745,14 @@ impl ApplicationHandler for crate::game::ClientGame<'_> {
             r.suspend();
         }
         self.client.audio.0.suspend_output();
-        self.touch_release_all();
+        self.touch_release_all(lp);
         self.save_for_background();
     }
     /// The application is ending. On macOS, Quit (Cmd+Q) ends it through
     /// applicationWillTerminate without a CloseRequested; vanilla's GLFW
     /// window turns it into a window close, so Minecraft.stop saves the world.
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.shut_down();
+    fn exiting_in(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.shut_down(lp);
     }
 }
 

@@ -3,15 +3,22 @@
 #[cfg(test)]
 mod tests {
     use mod_api::RidePlayerRefusal as Refusal;
-    use mod_api::{EntityMountEvent, Flow, Hooks, ServerHost};
+    use mod_api::{EntityId, EntityMountEvent, Flow, Hooks, ServerHost};
     use std::sync::{Arc, Mutex};
     use sunrise_core::geometry::Vec3;
+    use sunrise_gameplay::game::server_side::ServerTurn;
+    use sunrise_gameplay_common::game::SideGame;
+    use sunrise_gameplay_common::game::commands_common::Target;
     use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1;
     use sunrise_gameplay_common::game::test_fixtures::{
         collect_entity_visit, fixture_resident_column,
     };
     use sunrise_sim::lan::entity::Riding;
     use sunrise_sim::mobs::{Mob, riders};
+    use sunrise_sim::store::{
+        base::{DEFAULT_MAX_AIR, EntityBase},
+        cold::ColdBase,
+    };
 
     /// The `entity_mount` calls a test heard: rider, vehicle, mounting.
     type Heard = Arc<Mutex<Vec<(u32, u32, bool)>>>;
@@ -33,6 +40,14 @@ mod tests {
         }
     }
 
+    fn entity_key(lp: &ServerTurn, id: u32) -> Option<sunrise_sim::store::key::EntityKey> {
+        lp.common
+            .lv
+            .store
+            .by_id(EntityId::new(id)?)
+            .and_then(|occupant| occupant.entity_key())
+    }
+
     /// A pig seated on a guest, then `case` run on the game: afterwards the pig rides nothing
     /// and `entity_mount` heard it get off the guest, a listener that cancels it or not.
     fn ejected(case: impl Fn(&mut sunrise_gameplay::game::ServerGame<'_>, u32)) {
@@ -45,40 +60,53 @@ mod tests {
             .into();
             mod_platform::testing::with_mods(mods, || {
                 super::super::native_entity_refs::tests::with_game(|game| {
-                    // `entity_mount` is heard on a server thread.
-                    game.options.dedicated = Some(Vec::new());
-                    fixture_resident_column(&mut game.world, (0, 0));
-                    let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-                    game.entities.mobs.push(Mob::new(80, pig, Vec3::ZERO, 0.0));
-                    let player =
-                        sunrise_gameplay::game::native_player_death::tests::add_guest(game)
-                            .entity();
-                    let pig = game.entity(80).unwrap();
-                    assert_eq!(game.entity_ride_player(pig, player, false), Ok(()));
-                    heard.lock().unwrap().clear();
-                    let conn = game.server.lan.as_ref().unwrap().hub.guests[0].conn;
+                    let (player, conn) = game.with_turn(|game, lp| {
+                        // `entity_mount` is heard on a server thread.
+                        game.options.dedicated = Some(Vec::new());
+                        fixture_resident_column(&mut lp.common.lv.world, (0, 0));
+                        let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                        let mob = Mob::new(pig, 0.0);
+                        let base = EntityBase::new(
+                            EntityId::new(80).unwrap(),
+                            mob.kind.type_key,
+                            [0, 0, 0, 80],
+                            Vec3::ZERO,
+                            DEFAULT_MAX_AIR,
+                        );
+                        game.admit_new_mob(lp, base, ColdBase::new(), mob);
+                        let guest =
+                            sunrise_gameplay::game::native_player_death::tests::add_guest(game, lp);
+                        let player = guest.body(&game.at_ref(lp)).unwrap().entity();
+                        let pig = game.entity(lp, 80).unwrap();
+                        assert_eq!(game.entity_ride_player(lp, pig, player, false), Ok(()));
+                        heard.lock().unwrap().clear();
+                        let conn = game.server.lan.as_ref().unwrap().hub.guests[0].conn;
+                        (player, conn)
+                    });
                     case(game, conn);
-                    // The unload save takes the pig away with its chunk; every other case keeps it.
-                    let mount = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                        game.entities
-                            .mobs
-                            .iter()
-                            .find(|m| m.core.id == 80 && !m.removed)
-                            .map(|m| m.extra.mount)
-                    };
-                    assert!(
-                        matches!(mount(game), None | Some(None)),
-                        "ejected, a cancelling listener or not"
-                    );
-                    assert_eq!(game.seated_passengers(player.id()), Vec::new());
-                    // It stays off: a later save and a tick of the world do not seat it again.
-                    let _ = game.save_entities(false);
-                    let _ = game.tick_creature_entities();
-                    assert!(matches!(mount(game), None | Some(None)), "stays dismounted");
-                    assert_eq!(game.seated_passengers(player.id()), Vec::new());
-                    let heard = heard.lock().unwrap();
-                    assert!(heard.contains(&(80, player.id(), false)), "{heard:?}");
-                    assert!(!heard.iter().any(|&(_, _, mounting)| mounting), "{heard:?}");
+                    game.with_turn(|game, lp| {
+                        // The unload save takes the pig away with its chunk; every other case keeps it.
+                        assert!(
+                            game.entity(lp, 80)
+                                .and_then(|pig| game.entity_vehicle(lp, pig))
+                                .is_none(),
+                            "ejected, a cancelling listener or not"
+                        );
+                        assert_eq!(game.seated_passengers(lp, player.id().get()), Vec::new());
+                        // It stays off: a later save and a tick of the world do not seat it again.
+                        let _ = game.save_entities(lp, false);
+                        let _ = game.tick_creature_entities(lp);
+                        assert!(
+                            game.entity(lp, 80)
+                                .and_then(|pig| game.entity_vehicle(lp, pig))
+                                .is_none(),
+                            "stays dismounted"
+                        );
+                        assert_eq!(game.seated_passengers(lp, player.id().get()), Vec::new());
+                        let heard = heard.lock().unwrap();
+                        assert!(heard.contains(&(80, player.id().get(), false)), "{heard:?}");
+                        assert!(!heard.iter().any(|&(_, _, mounting)| mounting), "{heard:?}");
+                    });
                 });
             });
         }
@@ -88,7 +116,9 @@ mod tests {
     #[ignore = "daily"]
     fn a_save_ejects_a_mob_riding_a_player() {
         ejected(|game, _| {
-            let _ = game.save_entities(false);
+            game.with_turn(|game, lp| {
+                let _ = game.save_entities(lp, false);
+            });
         });
     }
 
@@ -96,7 +126,9 @@ mod tests {
     #[ignore = "daily"]
     fn a_level_save_ejects_a_mob_riding_a_player() {
         ejected(|game, _| {
-            let _ = game.save_level(true);
+            game.with_turn(|game, lp| {
+                let _ = game.save_level(lp, true);
+            });
         });
     }
 
@@ -104,7 +136,9 @@ mod tests {
     #[ignore = "daily"]
     fn an_autosave_ejects_a_mob_riding_a_player() {
         ejected(|game, _| {
-            let _ = game.save_game_with(false);
+            game.with_turn(|game, lp| {
+                let _ = game.save_game_with(lp, false);
+            });
         });
     }
 
@@ -114,21 +148,25 @@ mod tests {
     #[ignore = "daily"]
     fn a_staged_save_ejects_a_mob_riding_a_player() {
         ejected(|game, _| {
-            // The entity stage runs once per loaded chunk, as the unload save's fixture has one.
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-            );
-            let (reply, _answer) = std::sync::mpsc::channel();
-            let mut save = game.test_begin_server_control_save(true, reply).unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while !game.test_poll_server_closing_save(&mut save).unwrap() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the save did not finish"
+            game.with_turn(|game, lp| {
+                // The entity stage runs once per loaded chunk, as the unload save's fixture has one.
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
                 );
-                std::thread::yield_now();
-            }
+                let (reply, _answer) = std::sync::mpsc::channel();
+                let mut save = game
+                    .test_begin_server_control_save(lp, true, reply)
+                    .unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !game.test_poll_server_closing_save(lp, &mut save).unwrap() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the save did not finish"
+                    );
+                    std::thread::yield_now();
+                }
+            })
         });
     }
 
@@ -136,10 +174,12 @@ mod tests {
     #[ignore = "daily"]
     fn an_unload_save_ejects_a_mob_riding_a_player() {
         ejected(|game, _| {
-            let keys = [(0, 0)].into_iter().collect();
-            let (records, _) = game.unloading_entity_snapshots(&keys);
-            game.server.save.0.save_entities_later(records).unwrap();
-            game.remove_unloading_entities(&keys);
+            game.with_turn(|game, lp| {
+                let keys = [(0, 0)].into_iter().collect();
+                let (records, _) = game.unloading_entity_snapshots(lp, &keys);
+                lp.lv.save.0.save_entities_later(records).unwrap();
+                game.remove_unloading_entities(lp, &keys);
+            });
         });
     }
 
@@ -147,13 +187,15 @@ mod tests {
     #[ignore = "daily"]
     fn a_logout_ejects_a_mob_riding_the_player() {
         ejected(|game, _| {
-            let host = game.server.lan.as_mut().unwrap();
-            host.hub.guests.update(0, |g| g.placed = true);
-            // The hub takes a guest out of its list before it reports the leave.
-            let guest = host.hub.guests.remove(0);
-            let event = sunrise_sim::lan::hub::HostEvent::Left(Box::new(guest));
-            let host = game.server.lan.take().unwrap();
-            game.server.lan = game.lan_process_events(host, [event], &[], [0.5, 64.0, 0.5]);
+            game.with_turn(|game, lp| {
+                let host = game.server.lan.as_mut().unwrap();
+                host.hub.guests.update(0, |g| g.placed = true);
+                // The hub takes a guest out of its list before it reports the leave.
+                let guest = host.hub.guests.remove(0, &mut game.server.players);
+                let event = sunrise_sim::lan::hub::HostEvent::Left(Box::new(guest));
+                let host = game.server.lan.take().unwrap();
+                game.server.lan = game.lan_process_events(lp, host, [event], [0.5, 64.0, 0.5]);
+            });
         });
     }
 
@@ -161,14 +203,17 @@ mod tests {
     #[ignore = "daily"]
     fn a_death_ejects_a_mob_riding_the_player() {
         ejected(|game, conn| {
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .update(0, |g| g.health = 0.0);
-            game.guest_die(0, conn);
+            game.with_turn(|game, lp| {
+                let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                game.server
+                    .players
+                    .get_mut(key)
+                    .unwrap()
+                    .body_parts()
+                    .body
+                    .set_health(0.0);
+                game.guest_die(lp, 0, conn);
+            });
         });
     }
 
@@ -176,7 +221,9 @@ mod tests {
     #[ignore = "daily"]
     fn a_dimension_change_ejects_a_mob_riding_the_player() {
         ejected(|game, conn| {
-            game.start_server_trip(conn, sunrise_gameplay_common::game::Dim::Nether, None);
+            game.with_turn(|game, lp| {
+                game.start_server_trip(lp, conn, sunrise_gameplay_common::game::Dim::Nether, None);
+            });
         });
     }
 
@@ -187,119 +234,124 @@ mod tests {
     #[ignore = "daily"]
     fn a_mob_rides_a_guest_sits_on_it_and_the_guest_is_told() {
         super::super::native_entity_refs::tests::with_game(|game| {
-            fixture_resident_column(&mut game.world, (0, 0));
-            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-            for id in [80, 81] {
-                game.entities
-                    .mobs
-                    .push(Mob::new(id, pig.clone(), Vec3::ZERO, 0.0));
-            }
-            let player =
-                sunrise_gameplay::game::native_player_death::tests::add_guest(game).entity();
-            let (first, second) = (game.entity(80).unwrap(), game.entity(81).unwrap());
-            let mut riding = Riding::default();
-            // Nothing rides a player: no one is told anything.
-            game.lan_riding(&[], &mut riding);
-            assert!(riding.told_self.is_empty());
+            game.with_turn(|game, lp| {
+                fixture_resident_column(&mut lp.common.lv.world, (0, 0));
+                let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                for id in [80, 81] {
+                    let mob = Mob::new(pig.clone(), 0.0);
+                    let base = EntityBase::new(
+                        EntityId::new(id).unwrap(),
+                        mob.kind.type_key,
+                        [0, 0, 0, id as i32],
+                        Vec3::ZERO,
+                        DEFAULT_MAX_AIR,
+                    );
+                    game.admit_new_mob(lp, base, ColdBase::new(), mob);
+                }
+                let guest = sunrise_gameplay::game::native_player_death::tests::add_guest(game, lp);
+                let player = guest.body(&game.at_ref(lp)).unwrap().entity();
+                let (first, second) = (game.entity(lp, 80).unwrap(), game.entity(lp, 81).unwrap());
+                let mut riding = Riding::default();
+                // Nothing rides a player: no one is told anything.
+                game.lan_riding(lp, &[], &mut riding);
+                assert!(riding.told_self.is_empty());
 
-            assert_eq!(
-                game.entity_ride_player(player, first, false),
-                Err(Refusal::NotAPlayer)
-            );
-            assert_eq!(
-                game.entity_ride_player(player, player, false),
-                Err(Refusal::SameEntity)
-            );
-            assert_eq!(game.entity_ride_player(first, player, false), Ok(()));
-            assert_eq!(game.entities.mobs[0].extra.mount, Some(player.id()));
-            assert_eq!(game.entity_vehicle(first), Some(player));
-            assert_eq!(
-                collect_entity_visit(|visit| player.visit_passengers(game, visit)),
-                Ok(vec![first])
-            );
-            assert_eq!(
-                game.entity_ride_player(first, player, false),
-                Err(Refusal::AlreadyRiding)
-            );
-            assert_eq!(
-                game.entity_ride_player(second, player, false),
-                Err(Refusal::Full)
-            );
+                assert_eq!(
+                    game.entity_ride_player(lp, player, first, false),
+                    Err(Refusal::NotAPlayer)
+                );
+                assert_eq!(
+                    game.entity_ride_player(lp, player, player, false),
+                    Err(Refusal::SameEntity)
+                );
+                assert_eq!(game.entity_ride_player(lp, first, player, false), Ok(()));
+                assert_eq!(game.entity_vehicle(lp, first), Some(player));
+                assert_eq!(
+                    collect_entity_visit(|visit| player.visit_passengers(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        visit
+                    )),
+                    Ok(vec![first])
+                );
+                assert_eq!(
+                    game.entity_ride_player(lp, first, player, false),
+                    Err(Refusal::AlreadyRiding)
+                );
+                assert_eq!(
+                    game.entity_ride_player(lp, second, player, false),
+                    Err(Refusal::Full)
+                );
 
-            // The seat: the top of the player's box, less the pig's attachment.
-            game.sync_riders();
-            let [x, _, z] = game.entity_position(player).unwrap();
-            let [low, high] = game.entity_bounding_box(player).unwrap();
-            let m = &game.entities.mobs[0];
-            let offset = riders::vehicle_attachment(m, (high[0] - low[0]) as f32);
-            assert_eq!(
-                m.extra.mount,
-                Some(player.id()),
-                "a player vehicle stays valid"
-            );
-            assert_eq!(
-                [m.core.position.x, m.core.position.y, m.core.position.z],
-                [x, high[1] - offset, z]
-            );
-            assert!(m.extra.passenger);
+                // The seat: the top of the player's box, less the pig's attachment.
+                game.tick_entities_walk(lp, true).unwrap();
+                let [x, _, z] = game.entity_position(lp, player).unwrap();
+                let [low, high] = game.entity_bounding_box(lp, player).unwrap();
+                let key = entity_key(lp, 80).unwrap();
+                let m = lp.common.lv.bodies.mobs.get(key).unwrap();
+                let offset = riders::vehicle_attachment(m, (high[0] - low[0]) as f32);
+                assert_eq!(
+                    game.entity_vehicle(lp, first),
+                    Some(player),
+                    "a player vehicle stays valid"
+                );
+                let p = lp.common.lv.store.base(key).unwrap().position();
+                assert_eq!([p.x, p.y, p.z], [x, high[1] - offset, z]);
+                assert!(m.extra.passenger);
 
-            // The guest's own client is told, once.
-            game.lan_riding(&[], &mut riding);
-            let id = player.id() as i32;
-            assert_eq!(riding.passengers(id), [80]);
-            assert_eq!(riding.told_self.get(&id), Some(&vec![80]));
+                // The guest's own client is told, once.
+                game.lan_riding(lp, &[], &mut riding);
+                let id = player.wire_id();
+                assert_eq!(riding.passengers(id), [80]);
+                assert_eq!(riding.told_self.get(&id), Some(&vec![80]));
 
-            // Forced past the one-passenger limit, as vanilla's force is.
-            assert_eq!(game.entity_ride_player(second, player, true), Ok(()));
-            assert!(game.entity_stop_riding(first));
-            assert_eq!(game.entities.mobs[0].extra.mount, None);
-            assert!(game.entity_eject_passengers(player));
-            game.lan_riding(&[], &mut riding);
-            assert!(riding.told_self.is_empty(), "told it carries nothing now");
+                // Forced past the one-passenger limit, as vanilla's force is.
+                assert_eq!(game.entity_ride_player(lp, second, player, true), Ok(()));
+                assert!(game.entity_stop_riding(lp, first));
+                assert_eq!(game.entity_vehicle(lp, first), None);
+                assert!(game.entity_eject_passengers(lp, player));
+                game.lan_riding(lp, &[], &mut riding);
+                assert!(riding.told_self.is_empty(), "told it carries nothing now");
 
-            // Off a vehicle, the boarding cooldown runs; ride_player forces it on. The plain
-            // start_riding keeps refusing a player vehicle, forced or not.
-            assert_eq!(
-                game.entity_ride_player(first, player, false),
-                Err(Refusal::CannotRide)
-            );
-            assert_eq!(
-                game.entity_start_riding(first, player, true),
-                Err(mod_api::StartRidingRefusal::PlayerVehicle)
-            );
-            assert_eq!(
-                game.entity_start_riding(first, player, false),
-                Err(mod_api::StartRidingRefusal::PlayerVehicle)
-            );
-            assert_eq!(game.entity_vehicle(first), None);
-            assert_eq!(game.entity_ride_player(first, player, true), Ok(()));
-            assert_eq!(game.entity_vehicle(first), Some(player));
+                // Off a vehicle, the boarding cooldown runs; ride_player forces it on. The plain
+                // start_riding keeps refusing a player vehicle, forced or not.
+                assert_eq!(
+                    game.entity_ride_player(lp, first, player, false),
+                    Err(Refusal::CannotRide)
+                );
+                assert_eq!(
+                    game.entity_start_riding(lp, first, player, true),
+                    Err(mod_api::StartRidingRefusal::PlayerVehicle)
+                );
+                assert_eq!(
+                    game.entity_start_riding(lp, first, player, false),
+                    Err(mod_api::StartRidingRefusal::PlayerVehicle)
+                );
+                assert_eq!(game.entity_vehicle(lp, first), None);
+                assert_eq!(game.entity_ride_player(lp, first, player, true), Ok(()));
+                assert_eq!(game.entity_vehicle(lp, first), Some(player));
 
-            // The player riding the second pig: that pig can't ride the player.
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .update(0, |guest| guest.vehicle = Some(81));
-            assert_eq!(
-                game.entity_ride_player(second, player, true),
-                Err(Refusal::Cycle)
-            );
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .update(0, |guest| {
-                    guest.vehicle = None;
-                    guest.dimension = "minecraft:the_nether".into();
-                });
-            // The player left the level: its passenger gets off.
-            game.sync_riders();
-            assert_eq!(game.entities.mobs[0].extra.mount, None);
+                // The player riding the second pig: that pig can't ride the player.
+                let conn = game.server.lan.as_ref().unwrap().hub.guests[0].conn;
+                assert!(game.start_riding_target(lp, Target::Guest(conn), Target::Mob(81), true));
+                assert_eq!(
+                    game.entity_ride_player(lp, second, player, true),
+                    Err(Refusal::Cycle)
+                );
+                game.as_player(lp, conn, |game, lp| game.stop_riding(lp))
+                    .unwrap();
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .guests
+                    .update(0, |guest| {
+                        guest.dimension = "minecraft:the_nether".into();
+                    });
+                // The player left the level: its passenger gets off.
+                game.tick_entities_walk(lp, true).unwrap();
+                assert_eq!(game.entity_vehicle(lp, first), None);
+            });
         });
     }
 }

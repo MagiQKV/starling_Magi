@@ -7,3 +7,6 @@ sunrise-client cut_layout::game::client_side::remote_client::ingress_state::test
 sunrise-client cut_layout::game::client_side::remote_client::raw_ingress::tests::executor_waits_for_entity_removal_behind_a_decoding_chunk lib daily resources
 sunrise-client cut_layout::game::client_side::remote_client::tests::client_level_lifecycle_tests::a_reconfiguring_client_stops_flat_audio_streams_before_configuration lib daily resources
 sunrise-client cut_layout::game::client_side::remote_client::tests::client_level_lifecycle_tests::client_level_transitions_stop_streams_opened_during_unload lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::tests::client_level_lifecycle_tests::a_reconfigured_client_counts_chat_from_zero_after_login lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::tests::client_level_lifecycle_tests::reset_chat_in_configuration_clears_the_chat_history lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::tests::client_level_lifecycle_tests::a_reconfigured_client_sends_no_play_input_before_login lib daily resources

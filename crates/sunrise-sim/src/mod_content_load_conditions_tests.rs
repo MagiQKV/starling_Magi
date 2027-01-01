@@ -737,3 +737,346 @@ fn a_malformed_mod_damage_type_is_left_out_of_the_root_with_a_warning() {
         BTreeSet::from(["minecraft:starve", "testmod:bleeding"])
     );
 }
+
+/// A data-driven enchantment definition that decodes against an empty item table.
+fn enchantment_json(description: &str) -> String {
+    format!(
+        r#"{{"description":"{description}","supported_items":"minecraft:diamond_hoe","weight":1,"max_level":1,"min_cost":{{"base":1,"per_level_above_first":0}},"max_cost":{{"base":1,"per_level_above_first":0}},"anvil_cost":1,"slots":["mainhand"]}}"#
+    )
+}
+
+/// The same definition behind a `neoforge:mod_loaded` condition on `modid`.
+fn gated_enchantment_json(description: &str, modid: &str) -> String {
+    format!(
+        r#"{{"neoforge:conditions":[{{"type":"neoforge:mod_loaded","modid":"{modid}"}}],{}"#,
+        &enchantment_json(description)[1..]
+    )
+}
+
+/// The prepared base with vanilla's `sharpness` and `smite`, `sharpness` in `#minecraft:non_treasure`.
+fn enchantment_base(scratch: &Path) -> PathBuf {
+    let base = resources(scratch);
+    for (file, text) in [
+        (
+            "data/minecraft/enchantment/sharpness.json",
+            enchantment_json("Sharpness"),
+        ),
+        (
+            "data/minecraft/enchantment/smite.json",
+            enchantment_json("Smite"),
+        ),
+        (
+            "data/minecraft/tags/enchantment/non_treasure.json",
+            r#"{"values":["minecraft:sharpness"]}"#.to_owned(),
+        ),
+    ] {
+        let path = base.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    base
+}
+
+/// A jar of `testmod`'s that overrides vanilla's `smite` behind `chemlib`, as only a jar may.
+fn smite_override_jar(store: &Path) -> sunrise_mod_package::manifest::JarRef {
+    use std::io::Write as _;
+    let jar =
+        sunrise_mod_package::manifest::JarRef::new("smite".into(), "1".into(), "a".repeat(128))
+            .unwrap();
+    let path = jar.cache_path(store);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    zip.start_file(
+        "data/minecraft/enchantment/smite.json",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(gated_enchantment_json("Modded Smite", "chemlib").as_bytes())
+        .unwrap();
+    zip.finish().unwrap();
+    jar
+}
+
+fn root_only(out: &Path, file: &str) -> PathBuf {
+    out.join(crate::enchant::ROOT_ONLY_REGISTRIES).join(file)
+}
+
+/// The enchantment catalog read from a root alone: no pack overlay, the vanilla-only inventory.
+fn root_only_enchantments(out: &Path) -> crate::enchant::Enchantments {
+    let defaults = sunrise_world::item_defaults::read(out).unwrap();
+    crate::enchant::Enchantments::load(out, &defaults).unwrap()
+}
+
+fn tag_ids(enchantments: &crate::enchant::Enchantments) -> Vec<&str> {
+    let tag = enchantments.tag("minecraft:non_treasure");
+    tag.iter().map(|id| &**id).collect()
+}
+
+/// #6120: a root alone binds vanilla's tag with the mod's entries after it, nested, optional and repeated ones as `TagLoader` does.
+#[test]
+fn a_mod_enchantment_in_a_vanilla_enchantment_tag_keeps_the_tag_bound() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = enchantment_base(scratch.path());
+    let mods = mod_in(
+        scratch.path(),
+        &[
+            ("sunrise-mod.toml", manifest("testmod", "")),
+            (
+                "data/testmod/enchantment/scythe.json",
+                enchantment_json("Scythe"),
+            ),
+            (
+                "data/testmod/enchantment/tools/sweep.json",
+                enchantment_json("Sweep"),
+            ),
+            (
+                "data/testmod/tags/enchantment/tools.json",
+                r#"{"values":["testmod:tools/sweep","testmod:scythe"]}"#.into(),
+            ),
+            (
+                "data/minecraft/tags/enchantment/non_treasure.json",
+                r##"{"values":["testmod:scythe","minecraft:sharpness",{"id":"testmod:absent","required":false},"#testmod:tools"]}"##.into(),
+            ),
+        ],
+    );
+    let out = scratch.path().join("out");
+    let warnings = build_fixture(&base, Path::new(""), &mods, &out).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!out.join("data/testmod/enchantment").exists());
+
+    let enchantments = root_only_enchantments(&out);
+    assert_eq!(
+        tag_ids(&enchantments),
+        [
+            "minecraft:sharpness",
+            "testmod:scythe",
+            "testmod:tools/sweep"
+        ]
+    );
+}
+
+#[test]
+fn a_replacing_mod_enchantment_tag_drops_vanillas_entries() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = enchantment_base(scratch.path());
+    let mods = mod_in(
+        scratch.path(),
+        &[
+            ("sunrise-mod.toml", manifest("testmod", "")),
+            (
+                "data/testmod/enchantment/scythe.json",
+                enchantment_json("Scythe"),
+            ),
+            (
+                "data/minecraft/tags/enchantment/non_treasure.json",
+                r#"{"replace":true,"values":["testmod:scythe"]}"#.into(),
+            ),
+        ],
+    );
+    let out = scratch.path().join("out");
+    build_fixture(&base, Path::new(""), &mods, &out).unwrap();
+    assert_eq!(tag_ids(&root_only_enchantments(&out)), ["testmod:scythe"]);
+}
+
+/// #6120: a root alone reads with the vanilla-only inventory, so gated enchantments are decided while the root is built.
+#[test]
+fn a_gated_mod_enchantment_is_decided_once_for_the_root_alone_readers() {
+    let scratch = tempfile::tempdir().unwrap();
+    for loaded in [true, false] {
+        let dir = scratch.path().join(format!("loaded_{loaded}"));
+        let base = enchantment_base(&dir);
+        let tag = if loaded {
+            "testmod:gated"
+        } else {
+            "testmod:negated"
+        };
+        let gated = gated_enchantment_json("Gated", "chemlib");
+        let negated = format!(
+            r#"{{"neoforge:conditions":[{{"type":"neoforge:not","value":{{"type":"neoforge:mod_loaded","modid":"chemlib"}}}}],{}"#,
+            &enchantment_json("Negated")[1..]
+        );
+        let store = dir.join("jars");
+        let mut package = folder_mod(
+            &dir.join("mod"),
+            &[
+                ("sunrise-mod.toml", &manifest("testmod", "")),
+                ("data/testmod/enchantment/gated.json", &gated),
+                ("data/testmod/enchantment/negated.json", &negated),
+                (
+                    "data/minecraft/tags/enchantment/non_treasure.json",
+                    &format!(r#"{{"values":["{tag}"]}}"#),
+                ),
+            ],
+        );
+        package.jars = vec![smite_override_jar(&store)];
+        let mut ids = vec!["testmod"];
+        ids.extend(loaded.then_some("chemlib"));
+        let inventory = sunrise_mod_package::enabled::EnabledMods::new(
+            ids.iter().map(|id| ((*id).to_owned(), mod_api::Side::Both)),
+        );
+        let out = dir.join("out");
+        super::super::build_with_conditions(
+            &base,
+            &store,
+            &[package],
+            &out,
+            &inventory,
+            &LoadConditions::new(ids),
+        )
+        .unwrap();
+        let enchantments = root_only_enchantments(&out);
+        for (id, present) in [("testmod:gated", loaded), ("testmod:negated", !loaded)] {
+            assert_eq!(enchantments.get(id).is_some(), present, "{id} {loaded}");
+        }
+        let smite = enchantments.get("minecraft:smite");
+        assert_eq!(
+            smite.map(|enchantment| &*enchantment.description),
+            loaded.then_some("Modded Smite")
+        );
+        assert_eq!(
+            tag_ids(&enchantments),
+            ["minecraft:sharpness", tag],
+            "{loaded}"
+        );
+    }
+}
+
+/// #6120: a mod enchantment file that isn't JSON only warns at root build; the world's registry load reports it.
+#[test]
+fn a_malformed_mod_enchantment_is_left_out_of_the_root_with_a_warning() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = enchantment_base(scratch.path());
+    let broken = "data/testmod/enchantment/broken.json";
+    let mods = mod_in(
+        scratch.path(),
+        &[
+            ("sunrise-mod.toml", manifest("testmod", "")),
+            (broken, r#"{"description":"Broken","#.into()),
+            (
+                "data/testmod/enchantment/scythe.json",
+                enchantment_json("Scythe"),
+            ),
+            (
+                "data/minecraft/tags/enchantment/non_treasure.json",
+                r#"{"values":["testmod:scythe"]}"#.into(),
+            ),
+        ],
+    );
+    let out = scratch.path().join("out");
+    let warnings = build_fixture(&base, Path::new(""), &mods, &out).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with(&format!("mod testmod: {broken}: ")),
+        "{warnings:?}"
+    );
+    assert!(!root_only(&out, broken).exists());
+    assert!(root_only(&out, "data/testmod/enchantment/scythe.json").exists());
+
+    let enchantments = root_only_enchantments(&out);
+    assert!(enchantments.get("testmod:broken").is_none());
+    assert_eq!(
+        tag_ids(&enchantments),
+        ["minecraft:sharpness", "testmod:scythe"]
+    );
+}
+
+/// The world's stack is authoritative: a higher pack's filter and a condition-false override are not undone by the root's copies.
+#[test]
+fn a_world_load_never_revives_a_filtered_or_condition_false_enchantment_from_the_root() {
+    use crate::datapack::{DataPack, DataPacks, DataStore, discover_folder};
+    let scratch = tempfile::tempdir().unwrap();
+    let base = enchantment_base(scratch.path());
+    let store = scratch.path().join("jars");
+    let mut mods = mod_in(
+        scratch.path(),
+        &[
+            ("sunrise-mod.toml", manifest("testmod", "")),
+            (
+                "data/testmod/enchantment/scythe.json",
+                enchantment_json("Scythe"),
+            ),
+            (
+                "data/testmod/enchantment/filtered.json",
+                enchantment_json("Filtered"),
+            ),
+            (
+                "data/minecraft/tags/enchantment/non_treasure.json",
+                r#"{"values":["testmod:scythe",{"id":"testmod:filtered","required":false}]}"#
+                    .into(),
+            ),
+        ],
+    );
+    mods[0].jars = vec![smite_override_jar(&store)];
+    let out = scratch.path().join("out");
+    build_fixture(&base, &store, &mods, &out).unwrap();
+    fs::write(out.join("registries.json"), "{}").unwrap();
+    let resources = super::super::resolved_resources_with(
+        &base,
+        out.clone(),
+        &store,
+        &mods,
+        scratch.path().join("cache"),
+        |assets, _| Ok(assets),
+    )
+    .unwrap();
+    let world = scratch.path().join("datapacks");
+    fs::create_dir_all(world.join("filter")).unwrap();
+    fs::write(
+        world.join("filter/pack.mcmeta"),
+        r#"{"pack":{"description":"filter","min_format":1,"max_format":999},"filter":{"block":[{"namespace":"testmod","path":"enchantment/filtered\\.json"}]}}"#,
+    )
+    .unwrap();
+    let world_packs = discover_folder(&world);
+    assert_eq!(world_packs.len(), 1);
+    let vanilla = DataPack::from_source("vanilla".into(), resources.data().clone());
+    let mut layers = vec![vanilla];
+    layers.extend(
+        resources
+            .data_changes()
+            .named_sources()
+            .iter()
+            .map(|(id, source)| DataPack::from_source(id.clone(), source.clone())),
+    );
+    layers.extend(world_packs);
+    let store = DataStore::load(&DataPacks::new(&layers.iter().collect::<Vec<_>>()));
+    let files: Vec<_> = store.files.into_iter().collect();
+    let conditions = LoadConditions::new(["testmod"]);
+    let overlay = sunrise_world::loot::PackOverlay {
+        conditions: &conditions,
+        files: &files,
+        priority_layers: &store.priority_layers,
+    };
+    let defaults = sunrise_world::item_defaults::read(&out).unwrap();
+    let expected = ["minecraft:sharpness", "testmod:scythe"];
+
+    let synced = crate::lan::data::SyncData::load(
+        &out,
+        &overlay,
+        &defaults,
+        &crate::crafting::ResolvedSources::default(),
+        sunrise_world::loot::default_generation(),
+        &crate::advancements::NoSources,
+    )
+    .unwrap();
+    let packets = synced.registry_packets(false, &Default::default());
+    let registry = packets
+        .iter()
+        .find(|packet| packet.registry == "minecraft:enchantment")
+        .unwrap();
+    let mut ids: Vec<_> = registry.entries.iter().map(|entry| &*entry.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, expected);
+
+    let items = crate::enchant::Enchantments::load_with(&out, &overlay, &defaults).unwrap();
+    for id in ["minecraft:smite", "testmod:filtered"] {
+        assert!(items.get(id).is_none(), "{id}");
+    }
+    assert_eq!(tag_ids(&items), expected);
+
+    let alone = root_only_enchantments(&out);
+    assert!(alone.get("minecraft:smite").is_none());
+    assert_eq!(
+        tag_ids(&alone),
+        ["minecraft:sharpness", "testmod:scythe", "testmod:filtered"]
+    );
+}

@@ -441,6 +441,8 @@ def parity_summary(output):
 # CI's lint job (.github/workflows/dyna-ci.yml): collect warnings across the whole graph before rejecting them.
 CI_CLIPPY = "python3 tools/ci/check_warnings.py cargo clippy --keep-going --workspace --all-targets --locked"
 CI_CLIPPY_SERVER = "python3 tools/ci/check_warnings.py cargo clippy --keep-going -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --locked --no-default-features"
+# The released server: the server build with the extras (docs/forking.md).
+CI_CLIPPY_SERVER_EXTRAS = CI_CLIPPY_SERVER + " --features sunrise-extras"
 CI_CLIPPY_VANILLA = ("python3 tools/ci/check_warnings.py cargo clippy --keep-going -p sunrise-game --all-targets --locked "
                      + " ".join(lab.VANILLA_GAME))
 
@@ -606,6 +608,15 @@ def refuse_stale_prepared(args, steps):
 # holder::tests spawns target/<profile>/examples/holder_actor beside its test binary.
 # --tests does not build that executable; use the same explicit prerequisite as CI.
 HOLDER_ACTOR = "cargo build --locked -p sunrise-mod-package --features runtime-process --example holder_actor"
+PRACTICES_RATCHETS = (
+    ("Java math", "check_java_math"),
+    ("Random sources", "check_random_sources"),
+    ("Hardcoded data", "check_hardcoded_data"),
+    ("Iteration order", "check_iteration_order"),
+    ("Java strings", "check_java_strings"),
+    ("Silent fallbacks", "no_silent_fallback"),
+    ("Vanilla rule owners", "vanilla_rule_owners"),
+)
 
 
 def plan(args, base, changed, crates_of, libraries, dependencies, merge_base=None):
@@ -627,7 +638,7 @@ def plan(args, base, changed, crates_of, libraries, dependencies, merge_base=Non
     clippy = CI_CLIPPY
     if crates is None or {"sunrise-client", "sunrise-game"} & set(crates):
         clippy = (f'status=0\n{CI_CLIPPY} || status=$?\n{CI_CLIPPY_SERVER} || status=$?\n'
-                  f'{CI_CLIPPY_VANILLA} || status=$?\nexit "$status"')
+                  f'{CI_CLIPPY_SERVER_EXTRAS} || status=$?\n{CI_CLIPPY_VANILLA} || status=$?\nexit "$status"')
     test_skip = None if crates is None or crates else "no crate touched"
     doc_crates = sorted(libraries if crates is None else libraries.intersection(crates))
     doc_selection = "--workspace" if crates is None else " ".join(f"-p {shlex.quote(c)}" for c in doc_crates)
@@ -659,6 +670,8 @@ def plan(args, base, changed, crates_of, libraries, dependencies, merge_base=Non
         Step("Test stand-ins", "python3 tools/hotspots/check_stand_ins.py", where="here"),
         # tools/ci/check_gameplay_layers.py: manifest dependency boundary across the three gameplay crates.
         Step("Gameplay layers", "python3 tools/ci/check_gameplay_layers.py", where="here"),
+        # tools/ci/practices_manifest.toml: the practices ratchets only shrink; the same scripts run at W5 acceptance.
+        *[Step(name, f"python3 tools/ci/{script}.py", where="here") for name, script in PRACTICES_RATCHETS],
         # Always, as in CI: some read the crates, the roadmap or the workflows. One file per worker here, with
         # unittest's own summary (#5043); CI and --serial-python run them in one process.
         Step("Python tests", "python3 -m unittest discover -s tests" if getattr(args, "serial_python", False)

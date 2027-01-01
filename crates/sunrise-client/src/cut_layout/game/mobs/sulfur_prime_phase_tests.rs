@@ -45,43 +45,60 @@ fn game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    // What a world open publishes of its data-driven registries (the sulfur cube archetypes
-    // among them), through the same step: this game opens no world.
-    game.install_root_registry_snapshots();
-    game.set_allow_commands(true);
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.block_ticks
-        .add_empty_chunk(ChunkPos::new(0, 0))
-        .unwrap();
-    game.load_ticking_neighbourhood(0, 0);
-    assert!(game.run_command("fill 0 99 0 15 99 15 stone"));
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        // A world open publishes the registry snapshots; this game opens no world.
+        game.install_root_registry_snapshots();
+        game.set_allow_commands(true);
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        lp.common.load_ticking_neighbourhood(0, 0);
+        assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
+    });
     game
 }
 
-fn fuse(game: &sunrise_gameplay::game::ServerGame<'_>) -> i32 {
-    let cube = game
-        .entities
+fn fuse(
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> i32 {
+    let (_, cube) = lp
+        .common
+        .lv
+        .bodies
         .mobs
         .iter()
-        .find(|m| m.species() == sunrise_sim::mobs::Species::SulfurCube)
+        .find(|(_, m)| m.species() == sunrise_sim::mobs::Species::SulfurCube)
         .expect("the cube");
     sunrise_sim::mobs::sulfur_cube::fuse(cube)
 }
 
-fn step(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
-    assert!(game.run_command("tick step 1"));
-    game.tick_server(false).unwrap();
+fn step(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
+    assert!(game.run_command(lp, "tick step 1"));
+    game.tick_server(lp, false).unwrap();
 }
 
 /// A NoAI cube with a TNT body summoned at 4.5 100 8.5, on `under`.
-fn cube_on(game: &mut sunrise_gameplay::game::ServerGame<'_>, under: &str) {
-    assert!(game.run_command("forceload add 0 0"));
-    assert!(game.run_command("fill 0 98 0 15 99 15 stone"));
+fn cube_on(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    under: &str,
+) {
+    assert!(game.run_command(lp, "forceload add 0 0"));
+    assert!(game.run_command(lp, "fill 0 98 0 15 99 15 stone"));
     if under != "stone" {
-        assert!(game.run_command(&format!("setblock 4 99 8 {under}")));
+        assert!(game.run_command(lp, &format!("setblock 4 99 8 {under}")));
     }
     for command in [
         "tick freeze".to_owned(),
@@ -89,9 +106,9 @@ fn cube_on(game: &mut sunrise_gameplay::game::ServerGame<'_>, under: &str) {
          equipment:{body:{id:\"minecraft:tnt\",count:1}}}"
             .to_owned(),
     ] {
-        assert!(game.run_command(&command), "{command}");
+        assert!(game.run_command(lp, &command), "{command}");
     }
-    assert_eq!(fuse(game), -1, "not primed when loaded");
+    assert_eq!(fuse(game, lp), -1, "not primed when loaded");
 }
 
 #[test]
@@ -99,13 +116,19 @@ fn cube_on(game: &mut sunrise_gameplay::game::ServerGame<'_>, under: &str) {
 fn a_cube_loaded_with_a_tnt_body_on_power_primes_on_its_second_tick() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    cube_on(&mut game, "redstone_block");
-    step(&mut game);
-    assert_eq!(fuse(&game), -1, "its body is adopted after the power check");
-    step(&mut game);
-    assert_eq!(fuse(&game), 120);
-    step(&mut game);
-    assert_eq!(fuse(&game), 119);
+    game.with_turn(|game, lp| {
+        cube_on(game, lp, "redstone_block");
+        step(game, lp);
+        assert_eq!(
+            fuse(game, lp),
+            -1,
+            "its body is adopted after the power check"
+        );
+        step(game, lp);
+        assert_eq!(fuse(game, lp), 120);
+        step(game, lp);
+        assert_eq!(fuse(game, lp), 119);
+    });
 }
 
 #[test]
@@ -113,14 +136,16 @@ fn a_cube_loaded_with_a_tnt_body_on_power_primes_on_its_second_tick() {
 fn a_warmed_cube_primes_on_the_first_powered_tick() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    cube_on(&mut game, "stone");
-    for _ in 0..5 {
-        step(&mut game);
-    }
-    assert_eq!(fuse(&game), -1, "no power");
-    assert!(game.run_command("setblock 5 100 8 redstone_block"));
-    step(&mut game);
-    assert_eq!(fuse(&game), 120);
+    game.with_turn(|game, lp| {
+        cube_on(game, lp, "stone");
+        for _ in 0..5 {
+            step(game, lp);
+        }
+        assert_eq!(fuse(game, lp), -1, "no power");
+        assert!(game.run_command(lp, "setblock 5 100 8 redstone_block"));
+        step(game, lp);
+        assert_eq!(fuse(game, lp), 120);
+    });
 }
 
 // Controls added after the baseline: the old pass's gates still hold for the
@@ -131,11 +156,13 @@ fn a_warmed_cube_primes_on_the_first_powered_tick() {
 fn control_an_adopted_cube_without_power_stays_unprimed() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    cube_on(&mut game, "stone");
-    for _ in 0..10 {
-        step(&mut game);
-    }
-    assert_eq!(fuse(&game), -1);
+    game.with_turn(|game, lp| {
+        cube_on(game, lp, "stone");
+        for _ in 0..10 {
+            step(game, lp);
+        }
+        assert_eq!(fuse(game, lp), -1);
+    });
 }
 
 #[test]
@@ -143,29 +170,41 @@ fn control_an_adopted_cube_without_power_stays_unprimed() {
 fn control_a_primed_cube_on_power_is_not_primed_again() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    assert!(game.run_command("forceload add 0 0"));
-    assert!(game.run_command("fill 0 98 0 15 99 15 stone"));
-    assert!(game.run_command("setblock 4 99 8 redstone_block"));
-    assert!(game.run_command("tick freeze"));
-    assert!(game.run_command(
-        "summon sulfur_cube 4.5 100 8.5 {NoAI:1b,Silent:1b,fuse:50,UUID:[I;45641,0,0,1],\
+    game.with_turn(|game, lp| {
+        assert!(game.run_command(lp, "forceload add 0 0"));
+        assert!(game.run_command(lp, "fill 0 98 0 15 99 15 stone"));
+        assert!(game.run_command(lp, "setblock 4 99 8 redstone_block"));
+        assert!(game.run_command(lp, "tick freeze"));
+        assert!(game.run_command(
+            lp,
+            "summon sulfur_cube 4.5 100 8.5 {NoAI:1b,Silent:1b,fuse:50,UUID:[I;45641,0,0,1],\
          equipment:{body:{id:\"minecraft:tnt\",count:1}}}"
-    ));
-    assert_eq!(fuse(&game), 50);
-    for expected in [49, 48, 47] {
-        step(&mut game);
-        assert_eq!(fuse(&game), expected, "the countdown goes on, no new fuse");
-    }
+        ));
+        assert_eq!(fuse(game, lp), 50);
+        for expected in [49, 48, 47] {
+            step(game, lp);
+            assert_eq!(
+                fuse(game, lp),
+                expected,
+                "the countdown goes on, no new fuse"
+            );
+        }
+    })
 }
 
 // `canExplode` and `primeTime` read the cached `explosionData`, the body
 // `collectEquipmentChanges` adopted, not the live body: a TNT body taken off
 // since the last tick still primes the cube on power, with TNT's fuse.
 
-fn replace_body(game: &mut sunrise_gameplay::game::ServerGame<'_>, with: &str) {
-    assert!(game.run_command(&format!(
-        "item replace entity @e[type=sulfur_cube,limit=1] armor.body with {with}"
-    )));
+fn replace_body(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    with: &str,
+) {
+    assert!(game.run_command(
+        lp,
+        &format!("item replace entity @e[type=sulfur_cube,limit=1] armor.body with {with}")
+    ));
 }
 
 #[test]
@@ -173,16 +212,18 @@ fn replace_body(game: &mut sunrise_gameplay::game::ServerGame<'_>, with: &str) {
 fn a_tnt_body_taken_off_this_tick_still_primes_with_its_cached_fuse() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    cube_on(&mut game, "stone");
-    for _ in 0..5 {
-        step(&mut game);
-    }
-    replace_body(&mut game, "minecraft:air");
-    assert!(game.run_command("setblock 5 100 8 redstone_block"));
-    step(&mut game);
-    assert_eq!(fuse(&game), 120, "primed from the cached explosion data");
-    step(&mut game);
-    assert_eq!(fuse(&game), 119);
+    game.with_turn(|game, lp| {
+        cube_on(game, lp, "stone");
+        for _ in 0..5 {
+            step(game, lp);
+        }
+        replace_body(game, lp, "minecraft:air");
+        assert!(game.run_command(lp, "setblock 5 100 8 redstone_block"));
+        step(game, lp);
+        assert_eq!(fuse(game, lp), 120, "primed from the cached explosion data");
+        step(game, lp);
+        assert_eq!(fuse(game, lp), 119);
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

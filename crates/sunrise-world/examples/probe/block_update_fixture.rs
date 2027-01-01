@@ -12,7 +12,7 @@ use std::{
 use sunrise_core::{
     geometry::{Aabb, Direction},
     position::{BlockPos, ChunkPos},
-    random::{LegacyRandom, RandomSource},
+    random::{LegacyRandom, LevelRandom, RandomSource},
 };
 use {
     sunrise_core::dimension::Dimension,
@@ -30,7 +30,7 @@ struct Cells {
     border: Option<sunrise_world::level::portal_travel::BorderBounds>,
     cells: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     time: i64,
     sky: i32,
     block: i32,
@@ -94,7 +94,7 @@ impl LevelAccess for Cells {
             false,
         ))
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -278,7 +278,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
             cells,
             air,
-            random: LegacyRandom::new(case["seed"].as_i64().unwrap()),
+            random: LevelRandom::for_level(LegacyRandom::new(case["seed"].as_i64().unwrap())),
             time: case.get("time").and_then(|v| v.as_i64()).unwrap_or(0),
             sky: light.map_or(15, |l| l[0].as_i64().unwrap() as i32),
             block: light.map_or(0, |l| l[1].as_i64().unwrap() as i32),
@@ -456,6 +456,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // Block updates place no templates.
                 LevelEvent::ContainerLootTable { .. } => {}
+                LevelEvent::CreakingHeartRemoved { .. } => {}
+                LevelEvent::SculkShriekerRemoved { .. } => {}
                 LevelEvent::FallingBlock { .. } => {
                     let _ = writeln!(result, "E minecraft:falling_block");
                 }
@@ -470,6 +472,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 LevelEvent::GameEvent { pos, event, .. } => {
                     let _ = writeln!(result, "G {} {}", p(*pos), event);
                 }
+                // Raised by mods only; block behaviour never queues it.
+                LevelEvent::ContextualGameEvent { .. } | LevelEvent::PushEntitiesUp { .. } => {}
                 // Dispensing from the fixture's empty block entities, as the
                 // client does: the fail event, plus `block_activate` for a
                 // dispenser; a crafter without a recipe only fails.

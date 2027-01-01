@@ -8,6 +8,8 @@ pub mod capability_generations;
 pub mod engine_channels;
 /// Load-owned registry names and numeric slots, without game or API key types.
 pub mod registry_keys;
+/// Vanilla's entity type ids in registration order, generated from `EntityTypes.java`.
+pub mod vanilla_entity_types;
 
 pub mod block_definitions;
 pub mod block_entities;

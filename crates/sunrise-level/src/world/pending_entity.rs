@@ -14,6 +14,20 @@ pub struct PendingEntity {
     reason: EntityLoadReason,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityReadGen {
+    Decided(u64),
+    Queued(u64),
+    NonDisk,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedEntityChunk {
+    pub key: (i32, i32),
+    pub read_gen: EntityReadGen,
+    pub entities: Vec<PendingEntity>,
+}
+
 impl From<Tag> for PendingEntity {
     fn from(tag: Tag) -> Self {
         Self {

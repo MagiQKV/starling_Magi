@@ -31,8 +31,8 @@ impl<'s, 'r> FallRayRegistry<'s, 'r> {
     /// Tags are resolved snapshots; build a new binding after a tag reload.
     pub fn new(
         interactions: &'s InteractionShapes<'r>,
-        reset_blocks: &BTreeSet<String>,
-        water_fluids: &BTreeSet<String>,
+        reset_blocks: &BTreeSet<String>, // LOOKUP
+        water_fluids: &BTreeSet<String>, // LOOKUP
     ) -> io::Result<Self> {
         let registry = interactions.registry();
         if reset_blocks
@@ -42,6 +42,7 @@ impl<'s, 'r> FallRayRegistry<'s, 'r> {
             return Err(invalid("unknown fall-reset block tag member"));
         }
         let mut water_mask = 0;
+        // ORDER-FREE: sorted keys, OR of masks
         for name in water_fluids {
             water_mask |= FluidKind::from_name(name)
                 .ok_or_else(|| invalid("unknown water fluid tag member"))?

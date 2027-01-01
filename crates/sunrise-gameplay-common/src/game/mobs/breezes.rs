@@ -2,6 +2,7 @@
 //! a burst of twenty while it slides and a short trail along a long jump.
 use super::BlockStateId;
 use sunrise_sim::mobs::Mob;
+use sunrise_sim::store::base::EntityBase;
 
 impl crate::game::CommonGame<'_> {
     /// `Breeze.emitGroundParticles`'s block: `getInBlockState`, else
@@ -10,24 +11,30 @@ impl crate::game::CommonGame<'_> {
     /// a fence gate have a 1.5-block collision, so a breeze on one has its feet
     /// half a block above that block's own cell, where the cell below them is
     /// air and only the supporting block has the material.
-    pub fn breeze_ground(&self, m: &Mob) -> ([i32; 3], BlockStateId) {
+    pub fn breeze_ground(
+        &self,
+        lp: &crate::game::CommonTurn,
+        m: &Mob,
+        base: &EntityBase,
+    ) -> ([i32; 3], BlockStateId) {
+        let position = base.position();
         let feet = [
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32,
-            m.core.position.z.floor() as i32,
+            position.x.floor() as i32,
+            position.y.floor() as i32,
+            position.z.floor() as i32,
         ];
-        let in_block = self.world.block(feet[0], feet[1], feet[2]);
+        let in_block = lp.lv.world.block(feet[0], feet[1], feet[2]);
         if !self.res.facts().is_air(in_block) {
             return (feet, in_block);
         }
         let at = m.ground.supporting_block.map_or(
             [
                 feet[0],
-                (m.core.position.y - f64::from(1.0e-5_f32)).floor() as i32,
+                (position.y - f64::from(1.0e-5_f32)).floor() as i32,
                 feet[2],
             ],
             |p| [p.x, p.y, p.z],
         );
-        (at, self.world.block(at[0], at[1], at[2]))
+        (at, lp.lv.world.block(at[0], at[1], at[2]))
     }
 }

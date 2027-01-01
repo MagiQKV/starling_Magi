@@ -491,7 +491,10 @@ pub fn load_resources_for_mods_with_limit(
 
     pack.additional_data = additional_data.into();
     drop(pack_step);
-    log::info!("load pack tables: {:.2}s", started.elapsed().as_secs_f32());
+    log::info!(
+        "load pack tables: {}s",
+        sunrise_core::java_number::format_fixed(f64::from(started.elapsed().as_secs_f32()), 2)
+    );
     progress.set(4);
     if !menu {
         use sunrise_game_data::lang::{self, Language};

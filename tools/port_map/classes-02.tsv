@@ -111,7 +111,7 @@ ItemEnchantments.addToTooltip	port	crates/sunrise-client-gameplay/src/game/block
 ItemEnchantments.equals	skip:java
 ItemEnchantments.getTagOrEmpty	skip:java
 TargetedConditionalEffect.equipmentDropsCodec	skip:java
-TargetedConditionalEffect.matches	port	crates/sunrise-world/src/loot.rs::LootData::equipment_drops	equipment_drops (Looting) checks the requirements per enchanted slot
+TargetedConditionalEffect.matches	port	crates/sunrise-items/src/enchant.rs::condition	equipment_drops (Looting) checks the requirements per enchanted slot
 AllOf.codec	skip:java
 AllOf.EntityEffects.apply	inline	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::Game::apply_piercing_effect	gap: minor: nested all_of is walked only for the post-piercing hook
 AllOf.LocationBasedEffects.onChangedBlock	inline	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::Game::location_changed_effects	gap: minor: only the replace_disk effect is handled; the nested list is not walked
@@ -123,7 +123,7 @@ DamageEntity.apply	port	crates/sunrise-gameplay/src/game/items/enchant_effects.r
 ExplodeEffect.apply	port	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::ServerGame::apply_post_attack	wind burst at the player's feet
 ExplodeEffect.getDamageSource	inline	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::ServerGame::apply_post_attack	gap: minor: the burst builds no damage source; it knocks back and triggers blocks only
 PlaySoundEffect.apply	port	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::Game::apply_piercing_effect	sound by level, heard by all
-RemoveBinomial.process	port	crates/sunrise-items/src/enchant.rs::apply_value_effect	the binomial drop count for unbreaking
+RemoveBinomial.process	port	crates/sunrise-world/src/loot/providers.rs::remove_binomial	the binomial drop count for unbreaking
 ReplaceBlock.apply	missing		minor: no enchantment in the pinned data uses replace_block
 RunFunction.apply	missing		minor: no enchantment in the pinned data uses run_function
 ScaleExponentially.process	missing		minor: no enchantment in the pinned data uses the exponential value effect
@@ -133,8 +133,8 @@ SpawnParticlesEffect.PositionSource.getCoordinate	inline	crates/sunrise-gameplay
 SpawnParticlesEffect.VelocitySource.getVelocity	inline	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::ServerGame::tick_equipment_enchantments	gap: minor: the particle velocity is hardcoded
 SummonEntityEffect.apply	port	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::ServerGame::summon_enchantment_entity	gap: minor: only the lightning bolt of channeling; other summon_entity types are not ported
 EnchantmentProviderTypes.bootstrap	skip:data		registry bootstrap
-EnchantmentsByCost.enchant	port	crates/sunrise-world/src/loot.rs::LootData::select_enchantments	EnchantmentHelper.selectEnchantment with a cost budget
-SingleEnchantment.enchant	port	crates/sunrise-world/src/loot.rs::enchant	one enchantment at a level
+EnchantmentsByCost.enchant	port	crates/sunrise-items/src/loot_caps.rs::select_enchantments	EnchantmentHelper.selectEnchantment with a cost budget
+SingleEnchantment.enchant	port	crates/sunrise-items/src/enchant/providers.rs::enchant	one enchantment at a level
 VanillaEnchantmentProviders.bootstrap	skip:data		registry bootstrap
 ArmorMaterials.makeDefense	skip:data		armour defence values come from item data
 ArmorTrim.addToTooltip	port	crates/sunrise-client-gameplay/src/game/blocks/stations.rs::Game::stack_tooltip_lines	upgrade title, trim pattern and material lines

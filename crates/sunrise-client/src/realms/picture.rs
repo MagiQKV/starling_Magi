@@ -1,18 +1,20 @@
 //! Slot and template names, and the pictures Realms uploads into the atlas.
 
+use sunrise_core::{java_character, java_string};
+
 use super::client::RealmWorldOptions;
 
 /// `RealmsSettingsTab.isRealmNameValid`: a name that trims to something and has no
 /// leading or trailing whitespace.
 pub(super) fn realm_name_valid(name: &str) -> bool {
-    let trimmed = name.trim();
+    let trimmed = java_string::java_trim(name);
     !trimmed.is_empty() && name.len() == trimmed.len()
 }
 
 /// `RealmsWorldOptions.getSlotName`: the player's own name, else the empty marker, else
 /// "World N" by the slot's number.
 pub(super) fn slot_name(options: &RealmWorldOptions, slot: i32) -> String {
-    if !options.slot_name.trim().is_empty() {
+    if !java_character::is_blank(&options.slot_name) {
         return options.slot_name.clone();
     }
     if options.empty {

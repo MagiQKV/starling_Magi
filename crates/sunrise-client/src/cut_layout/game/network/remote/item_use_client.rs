@@ -66,55 +66,61 @@ pub(crate) mod tests {
         )
         .unwrap();
         let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-        game.connect_local(client, "RemoteItemUseTest").unwrap();
-        let tnt_state = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:tnt")
-            .unwrap();
-        let pos = [0, 64, 0];
-        let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-        chunk.set(0, 64, 0, tnt_state.0);
-        game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
-        game.creative = false;
+        game.with_here(|game, lp| {
+            game.connect_local(lp, client, "RemoteItemUseTest").unwrap();
+            let tnt_state = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:tnt")
+                .unwrap();
+            let pos = [0, 64, 0];
+            let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+            chunk.set(0, 64, 0, tnt_state.0);
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), std::sync::Arc::new(chunk));
+            lp.common.pl.creative = false;
 
-        let hit = Hit {
-            pos,
-            face: [0, 1, 0],
-            point: [0.5, 65.0, 0.5],
-            inside: false,
-        };
+            let hit = Hit {
+                pos,
+                face: [0, 1, 0],
+                point: [0.5, 65.0, 0.5],
+                inside: false,
+            };
 
-        // Fire charge on TNT: returns true, leaves consumption and sound to server.
-        let fire_charge = ItemStack::new("minecraft:fire_charge", 1);
-        game.inventory[0] = Some(fire_charge.clone());
-        game.selected = 0;
-        game.client.audio.0.heard.clear();
-        assert!(game.predict_fire_starter(&fire_charge, &hit, Hand::Main, 1));
-        assert_eq!(
-            game.inventory[0].as_ref().map(|s| s.count),
-            Some(1),
-            "survival fire charge must not be consumed on client for TNT"
-        );
-        assert!(
-            game.client.audio.0.heard.is_empty(),
-            "TNT ignition sound must not play on client"
-        );
+            // Fire charge on TNT: returns true, leaves consumption and sound to server.
+            let fire_charge = ItemStack::new("minecraft:fire_charge", 1);
+            lp.common.pl.inventory[0] = Some(fire_charge.clone());
+            lp.common.pl.selected = 0;
+            game.client.audio.0.heard.clear();
+            assert!(game.predict_fire_starter(lp, &fire_charge, &hit, Hand::Main, 1));
+            assert_eq!(
+                lp.common.pl.inventory[0].as_ref().map(|s| s.count),
+                Some(1),
+                "survival fire charge must not be consumed on client for TNT"
+            );
+            assert!(
+                game.client.audio.0.heard.is_empty(),
+                "TNT ignition sound must not play on client"
+            );
 
-        // Flint and steel on TNT: returns true without playing sound.
-        let flint_steel = ItemStack::new("minecraft:flint_and_steel", 1);
-        game.inventory[0] = Some(flint_steel.clone());
-        game.client.audio.0.heard.clear();
-        assert!(game.predict_fire_starter(&flint_steel, &hit, Hand::Main, 2));
-        assert_eq!(
-            game.inventory[0].as_ref().map(|s| s.count),
-            Some(1),
-            "flint and steel must remain in inventory"
-        );
-        assert!(
-            game.client.audio.0.heard.is_empty(),
-            "TNT ignition sound must not play on client"
-        );
+            // Flint and steel on TNT: returns true without playing sound.
+            let flint_steel = ItemStack::new("minecraft:flint_and_steel", 1);
+            lp.common.pl.inventory[0] = Some(flint_steel.clone());
+            game.client.audio.0.heard.clear();
+            assert!(game.predict_fire_starter(lp, &flint_steel, &hit, Hand::Main, 2));
+            assert_eq!(
+                lp.common.pl.inventory[0].as_ref().map(|s| s.count),
+                Some(1),
+                "flint and steel must remain in inventory"
+            );
+            assert!(
+                game.client.audio.0.heard.is_empty(),
+                "TNT ignition sound must not play on client"
+            );
+        });
     }
 }

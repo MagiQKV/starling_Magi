@@ -156,6 +156,9 @@ impl PackedStorage {
     pub fn words(&self) -> &[u64] {
         &self.words
     }
+    pub fn into_words(self) -> Vec<u64> {
+        self.words
+    }
 
     /// The word and bit shift of an in-range index.
     #[inline]
@@ -294,6 +297,30 @@ impl PackedStorage {
             }
         }
     }
+    /// The same entries in `bits`-wide words (no narrower), moved word by word with zero padding.
+    pub fn widened(&self, bits: u8) -> Result<Self, StorageError> {
+        if bits < self.bits {
+            return Err(StorageError::InvalidBits(bits));
+        }
+        let per = Self::per_word(bits)?;
+        let (from, to) = (usize::from(self.bits), usize::from(bits));
+        let mut words = Vec::with_capacity(self.len.div_ceil(per));
+        let (mut packed, mut filled) = (0u64, 0);
+        for (i, &word) in self.words.iter().enumerate() {
+            for slot in 0..self.per_word.min(self.len - i * self.per_word) {
+                packed |= ((word >> (slot * from)) & self.mask) << (filled * to);
+                filled += 1;
+                if filled == per {
+                    words.push(packed);
+                    (packed, filled) = (0, 0);
+                }
+            }
+        }
+        if filled > 0 {
+            words.push(packed);
+        }
+        Self::from_words(bits, self.len, words)
+    }
     pub fn unpack(&self) -> Vec<u32> {
         let mut values = Vec::with_capacity(self.len);
         for &word in &self.words {
@@ -400,6 +427,36 @@ mod tests {
         wide.write(MAGIC_LEN, 1);
         assert_eq!(wide.read(MAGIC_LEN), 1);
         assert_eq!(wide.get(MAGIC_LEN).unwrap(), 1);
+    }
+
+    #[test]
+    fn widening_moves_every_entry_like_writing_them_one_by_one() {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        for from in 1..=32u8 {
+            for len in [0usize, 1, 13, 256, 4096] {
+                let mut source = PackedStorage::new(from, len).unwrap();
+                for i in 0..len {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    source.write(i, (rng & source.mask) as u32);
+                }
+                for to in from..=32 {
+                    let mut expected = PackedStorage::new(to, len).unwrap();
+                    for i in 0..len {
+                        expected.write(i, source.read(i));
+                    }
+                    assert_eq!(
+                        source.widened(to).unwrap(),
+                        expected,
+                        "{from} -> {to}, {len}"
+                    );
+                }
+                if from > 1 {
+                    assert!(source.widened(from - 1).is_err());
+                }
+            }
+        }
     }
 
     #[test]

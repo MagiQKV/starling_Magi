@@ -10,7 +10,7 @@ impl ClientGame<'_> {
     /// Returns a tracked remote entity's synced attribute or its vanilla type default.
     pub(in crate::game) fn remote_attribute(&self, id: i32, attribute: AttributeId) -> Option<f64> {
         let remote = self.client.remote.as_ref()?;
-        let tracked = remote.entities.get(&id)?;
+        let (kind, _) = self.client.tracked(id)?;
         if let Some(&value) = remote
             .synced_attributes
             .get(&id)
@@ -21,16 +21,33 @@ impl ClientGame<'_> {
         self.common
             .motion
             .attributes()
-            .default_base(&tracked.kind, attribute)
+            .default_base(kind, attribute)
     }
 
     /// `LivingEntity.refreshDirtyAttributes`: clamp health to max health on living tick.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn refresh_remote_attributes(&mut self) {
-        for m in &mut self.common.entities.mobs {
+    pub fn refresh_remote_attributes(&mut self, lp: &mut crate::game::ClientTurn) {
+        for (key, m) in lp.common.lv.bodies.mobs.iter_mut() {
             if m.extra.max_health_dirty {
                 m.extra.max_health_dirty = false;
-                m.health = m.health.min(m.attrs.max_health);
+                let store = &self.client.replica_store;
+                let (Some(base), Some(cold), Some(body)) =
+                    (store.base(key), store.cold(key), store.body(key))
+                else {
+                    continue;
+                };
+                let Some(mut work) = sunrise_sim::mobs::MobSyncedWork::lend(base, cold, body)
+                else {
+                    continue;
+                };
+                work.set_health(work.health().min(m.attrs.max_health));
+                let base = *base;
+                let mut edit = self.client.replica_store.edit();
+                if let Some(mut synced) =
+                    edit.synced(sunrise_sim::store::occupant::ClientOccupant(key))
+                {
+                    work.write_back(m, &base, &mut synced);
+                }
             }
         }
     }
@@ -71,6 +88,7 @@ impl ClientGame<'_> {
     /// packet can target a player, mob or armor stand.
     pub(in crate::game) fn remote_mob_attributes(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         id: i32,
         values: &[play::AttributeSnapshot],
     ) {
@@ -78,8 +96,8 @@ impl ClientGame<'_> {
             .client
             .remote
             .as_ref()
-            .and_then(|r| r.entities.get(&id))
-            .map(|t| t.kind.clone())
+            .and_then(|_| self.client.tracked(id))
+            .map(|(kind, _)| kind)
         {
             let mut updates = Vec::new();
             for snapshot in values {
@@ -93,7 +111,7 @@ impl ClientGame<'_> {
                         .common
                         .motion
                         .attributes()
-                        .default_base(&kind, attr)
+                        .default_base(kind, attr)
                         .is_some()
                 {
                     updates.push((attr, reg.definition.sanitize(snapshot_value(snapshot))));
@@ -115,18 +133,11 @@ impl ClientGame<'_> {
         let speed = self.remote_attribute_value("minecraft:movement_speed", values);
         let jump = self.remote_attribute_value("minecraft:jump_strength", values);
         let nameplate = self.remote_nameplate_values(values);
-        let Some(m) = self
-            .common
-            .mob_index
-            .get_mut(&mut self.common.entities.mobs, id as u32)
-        else {
-            if let Some(a) = self
-                .common
-                .entities
-                .armor_stands
-                .iter_mut()
-                .find(|a| a.core.id == id as u32)
-            {
+        let Some(key) = self.client.replicas.key_by_wire_i32(id) else {
+            return;
+        };
+        let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
+            if let Some(a) = lp.common.lv.bodies.armor_stands.get_mut(key) {
                 if let Some(value) = nameplate.name_tag {
                     a.nameplate.name_tag = Some(value);
                 }
@@ -142,9 +153,8 @@ impl ClientGame<'_> {
             if let Some(speed) = speed {
                 m.attrs.speed = speed;
             }
-        } else if sunrise_sim::mobs::equine::moved_by_rider(m.species()) {
-            // A horse its rider's client moves goes at its own speed and jumps
-            // its own height (`getSpeed`, `getCustomJump`).
+        } else {
+            // `handleUpdateAttributes`: apply synced speed and jump (`getSpeed`, `getCustomJump`).
             if let Some(speed) = speed {
                 sunrise_sim::mobs::finalize::set_base(
                     m,
@@ -182,6 +192,9 @@ impl ClientGame<'_> {
         }
         if let Some(value) = nameplate.below_name {
             m.set_below_name_distance(value);
+        }
+        if scale.is_some() {
+            self.refresh_client_replica_bounds(lp, key);
         }
     }
 }

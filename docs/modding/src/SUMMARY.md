@@ -48,6 +48,7 @@
 - [The manifest and the package](reference/manifest.md)
 - [FML loader APIs and their Sunrise routes](reference/fml-loader-apis.md)
 - [Porting a 1.7.10 mod to Sunrise](reference/porting-from-1.7.10.md)
+- [Migrating to exact entity and player handles](reference/migrating-entity-handles.md)
 - [The registry index and `.spack`](reference/registry-index.md)
 - [The mod API reference](reference/api.md)
 - [Recipe removal and filters](reference/recipe-removal.md)

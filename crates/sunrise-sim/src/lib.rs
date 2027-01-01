@@ -2,6 +2,11 @@
 //! Zero desktop, GPU, window, audio, gamepad, clipboard or HTTP dependencies.
 #![forbid(unsafe_code)]
 
+#[cfg(all(test, not(feature = "tracker-send-bench")))]
+#[global_allocator]
+static TEST_ALLOCATOR: sunrise_threads::allocation_probe::Allocator =
+    sunrise_threads::allocation_probe::Allocator;
+
 #[cfg(test)]
 mod rule_replacements;
 #[cfg(any(test, feature = "test-support"))]
@@ -138,7 +143,6 @@ pub mod dialog;
 pub mod enchantment_levels;
 pub mod end_gateway;
 pub mod entities;
-pub mod entity_core;
 pub mod entity_nbt;
 pub mod entity_rules;
 pub mod entity_solids;
@@ -157,7 +161,6 @@ pub mod item_damage;
 pub mod item_models;
 pub mod item_names;
 pub mod item_sync;
-pub mod join_seq;
 pub mod lan;
 pub mod landing;
 pub mod lang_load;
@@ -193,6 +196,8 @@ pub mod pregen;
 #[path = "../../sunrise-core/src/prepared_test_root.rs"]
 pub(crate) mod prepared_test_root;
 pub mod projectiles;
+#[cfg(any(test, feature = "test-support"))]
+pub mod proof;
 pub mod raid;
 pub mod random_tick_sections;
 pub mod raw_payloads;
@@ -205,16 +210,17 @@ pub mod sprint;
 pub mod stand_up;
 pub mod stations;
 pub mod stopwatches;
+pub mod store;
 pub mod structure_blocks;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_resources;
-pub mod text_display_data;
 pub mod text_grammar;
 pub mod thrown_trident;
 pub mod tick_chunk_membership;
 pub mod tick_schedule;
 pub mod ticket_levels;
 pub mod travel_gate;
+pub mod turn_changes;
 pub mod vanillagen;
 pub mod viewed_levels_net;
 pub mod world_options;

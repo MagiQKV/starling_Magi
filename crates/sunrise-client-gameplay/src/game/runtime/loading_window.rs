@@ -345,6 +345,7 @@ pub fn start_client_game<'a>(
     client_applies: Vec<client_reload::PreparedClientReload>,
     entity_models: Option<Arc<sunrise_client::mobs::EntityModelDocument>>,
     window: Option<(Arc<Window>, Renderer)>,
+    startup_capture: Option<sunrise_client::client_perf::StartupCapture>,
     serve_integrated: Serve,
     run_component_harness: RunComponentHarness,
     session_verifier: SessionVerifier,
@@ -352,7 +353,7 @@ pub fn start_client_game<'a>(
 ) -> Result<Option<super::ClientGame<'a>>> {
     let handoff = prepared.is_some();
     if let Some(d) = options.distance_override {
-        settings.render_distance = d;
+        settings.override_render_distance(d);
     }
     // A synchronous launch has no handoff worker: build its CPU resources
     // here, from the same entity-model document the rest worker read.
@@ -399,20 +400,26 @@ pub fn start_client_game<'a>(
         game.client.settings.inactivity_fps_limit = "minimized".into();
         game.options.no_pause = true;
     }
-    game.apply_settings();
+    game.with_here(|game, lp| game.apply_settings(lp));
     // Benchmarks measure the game alone.
     if game.options.benchmark.is_none() {
         game.start_mods();
     }
-    game.refresh_loop_context()?;
+    game.with_here(|game, lp| game.refresh_loop_context(lp))?;
     // After the mods: their templates are among the ids it lists.
     game.preload_registries();
     // NeoForge `ClientCommandHandler`: build the client command tree once after mods load so
     // client commands (such as `/pad ...`) work on title and options screens before joining a world.
     if game.options.benchmark.is_none() {
-        let _ = game.chat_tree_for(None);
+        let _ = game.with_here(|game, lp| game.chat_tree_for(lp, None));
     }
     game.start_agent_control()?;
+    if let Some(capture) = startup_capture {
+        let profile = &mut game.client.profile;
+        (profile.perf, profile.gpu, profile.spans_were_on) = capture.handoff();
+        profile.started_by = sunrise_perf_format::v1::Trigger::Benchmark;
+        profile.env_tried = true;
+    }
     if let Some(scenario) = game.options.benchmark.clone() {
         let control = game
             .control
@@ -447,16 +454,17 @@ pub fn start_client_game<'a>(
     if let Some((window, renderer)) = window {
         game.client.resize_state = Some(game.resize_state_of(window.inner_size()));
         game.client.window.0 = Some(window);
-        let ready = game.apply_pending_client_start(
-            pending.expect("loading screen has a client"),
-            Ok(Some(Box::new(renderer))),
-        )?;
+        let pending = pending.expect("loading screen has a client");
+        let ready = game.with_here(|game, lp| {
+            game.apply_pending_client_start(lp, pending, Ok(Some(Box::new(renderer))))
+        })?;
         Ok(ready.then_some(game))
     } else if let Some(pending) = pending {
         // These synchronous fixtures finish inside startup; they never enter a window loop.
         let startup_fixture = [
             "SUNRISE_NATIVE_CLIENT_PARTICLES_FIXTURE",
             "SUNRISE_BOAT_RIDER_FIXTURE",
+            "SUNRISE_PASSENGER_ROTATION_FIXTURE",
             "SUNRISE_BOAT_AUTHORITY_FIXTURE",
             "SUNRISE_SCREEN_BUILD_FIXTURE",
             "SUNRISE_DISPENSE_FIXTURE",
@@ -469,21 +477,25 @@ pub fn start_client_game<'a>(
                 && std::env::var_os("SUNRISE_COMMAND_OUTPUT").is_some())
             || (game.options.server.is_some() && std::env::var_os("SUNRISE_NET_REPORT").is_some());
         if game.options.headless || startup_fixture {
-            let ready = game.apply_pending_client_start(pending, Ok(None))?;
+            let ready =
+                game.with_here(|game, lp| game.apply_pending_client_start(lp, pending, Ok(None)))?;
             Ok(ready.then_some(game))
         } else {
             game.client.pending_initial_models.0 = Some(Box::new(pending));
             Ok(Some(game))
         }
     } else {
-        let ready = game.finish_start_game(pack_error, handoff)?;
+        let ready = game.with_here(|game, lp| game.finish_start_game(lp, pack_error, handoff))?;
         Ok(ready.then_some(game))
     }
 }
 
 impl crate::game::ClientGame<'_> {
     /// Pump the client connection without movement prediction until the harness server stops.
-    pub(in crate::game::client_side) fn wait_command_harness(&mut self) -> Result<()> {
+    pub(in crate::game::client_side) fn wait_command_harness(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Result<()> {
         let server = self
             .client
             .integrated
@@ -492,7 +504,7 @@ impl crate::game::ClientGame<'_> {
         let client_config = std::env::var_os("SUNRISE_HARNESS_CLIENT_CONFIG");
         let mut wrote_config = false;
         while !server.stopped() {
-            self.poll_stationary_client()?;
+            self.poll_stationary_client(lp)?;
             if !wrote_config
                 && let Some(path) = &client_config
                 && let Some(remote) = self
@@ -521,30 +533,40 @@ impl crate::game::ClientGame<'_> {
 
     pub fn apply_pending_client_start(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         pending: initial_client_models::PendingClientStart,
         renderer: Result<Option<Box<Renderer>>>,
     ) -> Result<bool> {
-        self.apply_initial_model_generation(pending.models, pending.applies, renderer?)?;
+        self.apply_initial_model_generation(lp, pending.models, pending.applies, renderer?)?;
         self.client.world_renderer_ready = self.client.renderer.0.is_some();
-        self.finish_start_game(pending.pack_error, pending.handoff)
+        self.finish_start_game(lp, pending.pack_error, pending.handoff)
     }
 
-    fn finish_start_game(&mut self, pack_error: Option<String>, handoff: bool) -> Result<bool> {
+    fn finish_start_game(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pack_error: Option<String>,
+        handoff: bool,
+    ) -> Result<bool> {
         let game: &mut super::ClientGame<'_> = self;
         if let Some(directory) = std::env::var_os("SUNRISE_NATIVE_CLIENT_PARTICLES_FIXTURE") {
-            game.run_native_client_particles_fixture(std::path::Path::new(&directory))?;
+            game.run_native_client_particles_fixture(lp, std::path::Path::new(&directory))?;
             return Ok(false);
         }
         if let Some(directory) = std::env::var_os("SUNRISE_BOAT_RIDER_FIXTURE") {
-            game.run_boat_rider_fixture(std::path::Path::new(&directory))?;
+            game.run_boat_rider_fixture(lp, std::path::Path::new(&directory))?;
+            return Ok(false);
+        }
+        if let Some(directory) = std::env::var_os("SUNRISE_PASSENGER_ROTATION_FIXTURE") {
+            game.run_passenger_rotation_fixture(lp, std::path::Path::new(&directory))?;
             return Ok(false);
         }
         if let Some(directory) = std::env::var_os("SUNRISE_BOAT_AUTHORITY_FIXTURE") {
-            game.run_boat_authority_fixture(std::path::Path::new(&directory))?;
+            game.run_boat_authority_fixture(lp, std::path::Path::new(&directory))?;
             return Ok(false);
         }
         if let Ok(spec) = std::env::var("SUNRISE_SCREEN_BUILD_FIXTURE") {
-            game.screen_build_fixture(&spec)?;
+            game.screen_build_fixture(lp, &spec)?;
             return Ok(false);
         }
         if let Ok(spec) = std::env::var("SUNRISE_DISPENSE_FIXTURE") {
@@ -560,9 +582,9 @@ impl crate::game::ClientGame<'_> {
             return Ok(false);
         }
         // Finish Setup -> Config -> World before any screen, connection, input or tick hooks.
-        game.native_configs_client_start();
+        game.native_configs_client_start(lp);
         if let Some(error) = pack_error {
-            game.open_options_at(true, sunrise_client::options_ui::Page::Packs);
+            game.open_options_at(lp, true, sunrise_client::options_ui::Page::Packs);
             game.client.chat_ui.options.resource_error = Some(error);
         }
         match game.options.world.clone() {
@@ -571,9 +593,9 @@ impl crate::game::ClientGame<'_> {
                     game.options.server.clone().unwrap_or_default(),
                     game.options.player_name(),
                 );
-                game.connect_server(&address, &name)?;
+                game.connect_server(lp, &address, &name)?;
                 if let Some(report) = std::env::var_os("SUNRISE_NET_REPORT") {
-                    game.run_net_harness(report.as_ref())?;
+                    game.run_net_harness(lp, report.as_ref())?;
                     return Ok(false);
                 }
             }
@@ -587,14 +609,14 @@ impl crate::game::ClientGame<'_> {
                         game.client.settings.simulation_distance = 2;
                     }
                     // Headless, but with the same server and memory connection as play.
-                    game.open_integrated(&folder, None, seed, creative, None)?;
+                    game.open_integrated(lp, &folder, None, seed, creative, None)?;
                 } else {
                     // Start after the window is handed over, so --world uses the
                     // same responsive initialization path as the title screen.
                     let title = game
                         .new_title(std::env::current_dir()?.join("saves"))
                         .with_user(|| game.options.player_name());
-                    game.show_title(title);
+                    game.show_title(lp, title);
                     game.client.pending_entry.0 = Some(PendingWorldEntry::Local {
                         folder,
                         name: None,
@@ -619,8 +641,10 @@ impl crate::game::ClientGame<'_> {
                 {
                     title.start_onboarding();
                 }
-                game.show_title(title);
+                game.show_title(lp, title);
+
                 // Starling: started again for a world's own mods (the start without a loading
+
                 // screen: the menu's takes it in startup_menu.rs).
                 game.client.pending_entry.0 = world_content::next_entry();
             }
@@ -628,7 +652,7 @@ impl crate::game::ClientGame<'_> {
         if std::env::var_os("SUNRISE_COMMAND_SCRIPT").is_some()
             && std::env::var_os("SUNRISE_COMMAND_OUTPUT").is_some()
         {
-            game.wait_command_harness()?;
+            game.wait_command_harness(lp)?;
             return Ok(false);
         }
         Ok(true)

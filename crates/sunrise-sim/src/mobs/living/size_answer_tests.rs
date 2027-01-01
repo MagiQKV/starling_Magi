@@ -6,7 +6,8 @@ use crate::pose::SizeAnswer;
 /// pose and vanilla size hold; a change to either goes back to vanilla's.
 #[test]
 fn a_size_answer_holds_until_the_pose_or_vanilla_size_changes() {
-    let mut cow = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+    let mut cow =
+        crate::mobs::TestMob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
     let vanilla = cow.vanilla_dims();
     assert_eq!(dims_array(cow.dims()), vanilla);
     cow.size_answer = Some(SizeAnswer {
@@ -21,7 +22,7 @@ fn a_size_answer_holds_until_the_pose_or_vanilla_size_changes() {
     );
     assert_eq!(cow.vanilla_dims(), vanilla);
     // A baby's vanilla size is another one: the answer no longer holds.
-    crate::mobs::finalize::set_baby(&mut cow, true);
+    crate::mobs::finalize::set_baby(&mut cow.mob, &mut cow.base, &mut cow.synced, true);
     assert_ne!(cow.vanilla_dims(), vanilla);
     assert_eq!(dims_array(cow.dims()), cow.vanilla_dims());
     // An answer that left vanilla's size changes nothing.

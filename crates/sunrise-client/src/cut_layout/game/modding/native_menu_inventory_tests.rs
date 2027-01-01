@@ -70,9 +70,14 @@ impl mod_api::MenuPart for InventoryPart {
     }
 }
 
-fn click(game: &mut sunrise_gameplay::game::ServerGame<'_>, window: i32) {
+fn click(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    window: i32,
+) {
     use sunrise_protocol::packets::play::{ContainerClick, Serverbound};
     game.lan_guest_packet(
+        lp,
         12,
         Serverbound::ContainerClick(ContainerClick {
             container: window,
@@ -91,109 +96,227 @@ fn exercise(reopen: bool) {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_guests(|game| {
-            let root = tempfile::tempdir().unwrap();
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(12, |g| {
-                    g.inventory[0] = Some(ItemStack::new("minecraft:stone", 3));
-                    g.inventory[9] = Some(ItemStack::new("minecraft:stone", 10));
-                    g.inventory[11] = Some(ItemStack::new("minecraft:ender_pearl", 12));
-                    if reopen {
-                        let mut level = sunrise_sim::save::Level {
-                            player_uuid: Some(playerdata::uuid_ints(g.uuid)),
-                            ..Default::default()
-                        };
-                        playerdata::store(g, &mut level, None);
-                        level.write(root.path(), &Default::default()).unwrap();
-                        playerdata::save_now(g, root.path(), &Default::default()).unwrap();
-                        g.inventory.fill(None);
-                        let reopened = sunrise_sim::save::Level::read(root.path()).unwrap();
-                        assert!(playerdata::load_owner(g, root.path(), Some(&reopened)));
-                        assert_eq!(g.uuid, 12);
-                    }
-                })
-                .unwrap();
-            let window = game
-                .server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .open_native_menu(12, 1, Tag::String("inventory".into()), vec![None; 9])
-                .unwrap();
-            let player = game.player(12).unwrap();
-            let menu = player.container_menu(game).unwrap();
-            let stone = mod_api::ItemResource::of(
-                &ItemStack::new("minecraft:stone", 1).try_into_api().unwrap(),
-            );
-            let dirt = mod_api::ItemResource::of(
-                &ItemStack::new("minecraft:dirt", 1).try_into_api().unwrap(),
-            );
-            let take = ItemPlace::MenuSlot { menu, slot: 9 };
-            let give = ItemPlace::MenuSlot { menu, slot: 10 };
-            let partial = ItemPlace::MenuSlot { menu, slot: 11 };
-            // The hook runs without a guest swapped in; use that same Host state.
-            assert!(game.server.lan_acting.is_none());
-            let hand = ItemPlace::PlayerHand {
-                player: 12,
-                hand: mod_api::Hand::Main,
-            };
-            assert_eq!(hand.with_stack(game, |stack| stack.count()).unwrap(), 3);
-            let direct = ItemPlace::PlayerSlot {
-                player: 12,
-                slot: 9,
-            };
-            assert_eq!(direct.with_stack(game, |stack| stack.count()).unwrap(), 10);
-            let foreign_player = mod_api::__private::game::player_ref(player.entity(), 13);
-            let foreign = mod_api::__private::game::menu_ref(
-                foreign_player,
-                window,
-                menu.fields().generation,
-            );
-            let foreign = ItemPlace::MenuSlot {
-                menu: foreign,
-                slot: 9,
-            };
-            (game as &mut dyn ServerHost)
-                .transaction(|host, tx| {
-                    assert_eq!(foreign.extract(host, tx, &stone, 4), Ok(0));
-                    assert_eq!(foreign.insert(host, tx, &dirt, 5), Ok(0));
-                    Ok::<_, ()>(())
-                })
-                .unwrap();
-            click(game, window);
-            assert_eq!(take.with_stack(game, |stack| stack.count()).unwrap(), 6);
-            assert_eq!(give.with_stack(game, |stack| stack.count()).unwrap(), 5);
-            assert_eq!(partial.with_stack(game, |stack| stack.count()).unwrap(), 16);
-            let aborted: Result<(), mod_api::TransactionError<()>> = (game as &mut dyn ServerHost)
-                .transaction(|host, tx| {
-                    assert_eq!(give.insert(host, tx, &dirt, 3), Ok(3));
-                    Err(())
-                });
-            assert!(aborted.is_err());
-            assert_eq!(give.with_stack(game, |stack| stack.count()).unwrap(), 5);
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .open_native_menu(12, 1, Tag::String("replacement".into()), vec![None; 9])
-                .unwrap();
-            (game as &mut dyn ServerHost)
-                .transaction(|host, tx| {
-                    assert_eq!(take.extract(host, tx, &stone, 4), Ok(0));
-                    assert_eq!(give.insert(host, tx, &dirt, 5), Ok(0));
-                    Ok::<_, ()>(())
-                })
-                .unwrap();
-            assert_ne!(
-                player.container_menu(game).unwrap().container_id(game),
-                Some(window)
-            );
-            assert_eq!(direct.with_stack(game, |stack| stack.count()).unwrap(), 6);
+            game.with_turn(|game, lp| {
+                let root = tempfile::tempdir().unwrap();
+                let players = &mut game.server.players;
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |g| {
+                        let (record, attachments) =
+                            players.record_and_attachments_mut(g.player).unwrap();
+                        record.common.inventory[0] = Some(ItemStack::new("minecraft:stone", 3));
+                        record.common.inventory[9] = Some(ItemStack::new("minecraft:stone", 10));
+                        record.common.inventory[11] =
+                            Some(ItemStack::new("minecraft:ender_pearl", 12));
+                        if reopen {
+                            let mut level = sunrise_sim::save::Level {
+                                player_uuid: Some(playerdata::uuid_ints(g.uuid)),
+                                ..Default::default()
+                            };
+                            playerdata::store(
+                                g,
+                                record.view(),
+                                record.body_view(),
+                                record.progress_view(attachments),
+                                record.mode_view(),
+                                &mut level,
+                                None,
+                            );
+                            level.write(root.path(), &Default::default()).unwrap();
+                            playerdata::save_now(
+                                g,
+                                record.view(),
+                                record.body_view(),
+                                record.progress_view(attachments),
+                                record.mode_view(),
+                                root.path(),
+                                &Default::default(),
+                            )
+                            .unwrap();
+                            record.common.inventory.fill(None);
+                            let reopened = sunrise_sim::save::Level::read(root.path()).unwrap();
+                            let (parts, mut body, mut progress, mode) = record.all(attachments);
+                            assert!(playerdata::load_owner(
+                                g,
+                                parts,
+                                &mut body,
+                                &mut progress,
+                                mode,
+                                root.path(),
+                                Some(&reopened)
+                            ));
+                            assert_eq!(g.uuid, 12);
+                        }
+                    })
+                    .unwrap();
+                let window = game
+                    .server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .open_native_menu(
+                        12,
+                        1,
+                        Tag::String("inventory".into()),
+                        vec![None; 9],
+                        &mut game.server.players,
+                    )
+                    .unwrap();
+                let player = game.player(lp, 12).unwrap();
+                let menu = player
+                    .container_menu(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp,
+                    })
+                    .unwrap();
+                let stone = mod_api::ItemResource::of(
+                    &ItemStack::new("minecraft:stone", 1).try_into_api().unwrap(),
+                );
+                let dirt = mod_api::ItemResource::of(
+                    &ItemStack::new("minecraft:dirt", 1).try_into_api().unwrap(),
+                );
+                let take = ItemPlace::MenuSlot { menu, slot: 9 };
+                let give = ItemPlace::MenuSlot { menu, slot: 10 };
+                let partial = ItemPlace::MenuSlot { menu, slot: 11 };
+                // The hook runs without a guest swapped in; use that same Host state.
+                assert!(game.server.players.actor_conn().is_none());
+                let hand = ItemPlace::PlayerHand {
+                    player: 12,
+                    hand: mod_api::Hand::Main,
+                };
+                assert_eq!(
+                    hand.with_stack(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        |stack| stack.count()
+                    )
+                    .unwrap(),
+                    3
+                );
+                let direct = ItemPlace::PlayerSlot {
+                    player: 12,
+                    slot: 9,
+                };
+                assert_eq!(
+                    direct
+                        .with_stack(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            |stack| stack.count()
+                        )
+                        .unwrap(),
+                    10
+                );
+                let foreign_player = mod_api::__private::game::player_ref(
+                    player.epoch(),
+                    mod_api::PlayerRecord::new(13).unwrap(),
+                    player.uuid(),
+                );
+                let foreign = mod_api::__private::game::menu_ref(
+                    foreign_player,
+                    window,
+                    menu.fields().generation,
+                );
+                let foreign = ItemPlace::MenuSlot {
+                    menu: foreign,
+                    slot: 9,
+                };
+                (&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
+                    as &mut dyn ServerHost)
+                    .transaction(|host, tx| {
+                        assert_eq!(foreign.extract(host, tx, &stone, 4), Ok(0));
+                        assert_eq!(foreign.insert(host, tx, &dirt, 5), Ok(0));
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+                click(game, lp, window);
+                assert_eq!(
+                    take.with_stack(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        |stack| stack.count()
+                    )
+                    .unwrap(),
+                    6
+                );
+                assert_eq!(
+                    give.with_stack(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        |stack| stack.count()
+                    )
+                    .unwrap(),
+                    5
+                );
+                assert_eq!(
+                    partial
+                        .with_stack(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            |stack| stack.count()
+                        )
+                        .unwrap(),
+                    16
+                );
+                let aborted: Result<(), mod_api::TransactionError<()>> =
+                    (&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
+                        as &mut dyn ServerHost)
+                        .transaction(|host, tx| {
+                            assert_eq!(give.insert(host, tx, &dirt, 3), Ok(3));
+                            Err(())
+                        });
+                assert!(aborted.is_err());
+                assert_eq!(
+                    give.with_stack(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        |stack| stack.count()
+                    )
+                    .unwrap(),
+                    5
+                );
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .open_native_menu(
+                        12,
+                        1,
+                        Tag::String("replacement".into()),
+                        vec![None; 9],
+                        &mut game.server.players,
+                    )
+                    .unwrap();
+                (&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
+                    as &mut dyn ServerHost)
+                    .transaction(|host, tx| {
+                        assert_eq!(take.extract(host, tx, &stone, 4), Ok(0));
+                        assert_eq!(give.insert(host, tx, &dirt, 5), Ok(0));
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+                assert_ne!(
+                    player
+                        .container_menu(&sunrise_gameplay::game::server_side::ServerAtRef {
+                            g: game,
+                            lp: &*lp
+                        })
+                        .unwrap()
+                        .container_id(&sunrise_gameplay::game::server_side::ServerAtRef {
+                            g: game,
+                            lp: &*lp
+                        }),
+                    Some(window)
+                );
+                assert_eq!(
+                    direct
+                        .with_stack(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            |stack| stack.count()
+                        )
+                        .unwrap(),
+                    6
+                );
+            });
         });
     });
 }
@@ -276,32 +399,43 @@ mod owner {
         mod_platform::testing::with_mods(mods.clone(), || {
             sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
             with_guests(|game| {
-                game.level.player_uuid = Some(playerdata::uuid_ints(12));
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(12, |g| {
-                        g.inventory[0] = Some(ItemStack::new("minecraft:diamond", 2));
-                    })
-                    .unwrap();
-                let window = game
-                    .server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .open_native_menu(12, 5, Tag::String("owner".into()), vec![None; 45])
-                    .unwrap();
-                click(game, window);
-                // Each extract takes 1, the own slot and the cursor take 1; then 0 left
-                // in the first slot's pair of reads (2 - 1 - 1).
-                assert_eq!(SEEN.with(|s| s.borrow().clone()), [1, 1, 1, 1, 0, 0]);
-                let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
-                assert!(guest.inventory[0].is_none());
-                assert_eq!(guest.carried.as_ref().map(|s| s.count), Some(1));
-                assert_eq!(guest.native_menu[9].as_ref().map(|s| s.count), Some(1));
+                game.with_turn(|game, lp| {
+                    game.level.player_uuid = Some(playerdata::uuid_ints(12));
+                    let owner = game
+                        .server
+                        .lan
+                        .as_ref()
+                        .unwrap()
+                        .hub
+                        .guest(12)
+                        .unwrap()
+                        .player;
+                    game.server.players.get_mut(owner).unwrap().common.inventory[0] =
+                        Some(ItemStack::new("minecraft:diamond", 2));
+                    let window = game
+                        .server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .open_native_menu(
+                            12,
+                            5,
+                            Tag::String("owner".into()),
+                            vec![None; 45],
+                            &mut game.server.players,
+                        )
+                        .unwrap();
+                    click(game, lp, window);
+                    // Each extract takes 1, the own slot and the cursor take 1; then 0 left
+                    // in the first slot's pair of reads (2 - 1 - 1).
+                    assert_eq!(SEEN.with(|s| s.borrow().clone()), [1, 1, 1, 1, 0, 0]);
+                    let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
+                    let record = game.server.players.get(guest.player).unwrap();
+                    assert!(record.common.inventory[0].is_none());
+                    assert_eq!(record.common.carried.as_ref().map(|s| s.count), Some(1));
+                    assert_eq!(guest.native_menu[9].as_ref().map(|s| s.count), Some(1));
+                });
             });
         });
     }
@@ -313,67 +447,102 @@ mod owner {
     #[ignore = "daily"]
     fn a_hook_in_another_level_leaves_the_owners_inventory_and_drops_alone() {
         with_guests(|game| {
-            game.level.player_uuid = Some(playerdata::uuid_ints(12));
-            assert_ne!(game.dim.id(), "minecraft:the_nether");
-            // The `Game`'s own player, living and with room: not the owner's, who is a guest.
-            game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-                game.motion,
-                sunrise_core::geometry::Vec3::new(8.5, 64.0, 8.5),
-            ));
-            game.inventory.fill(None);
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(12, |g| {
-                    g.dimension = "minecraft:the_nether".to_owned();
-                    g.inventory
-                        .fill(Some(ItemStack::new("minecraft:stone", 64)));
-                })
-                .unwrap();
-            let diamond = mod_api::ItemResource::of(
-                &ItemStack::new("minecraft:diamond", 1)
-                    .try_into_api()
-                    .unwrap(),
-            );
-            let slot = ItemPlace::PlayerSlot {
-                player: 12,
-                slot: 0,
-            };
-            // A diamond of another player moves to the owner, as a mod's transfer does: what
-            // the owner can't take goes back, here by aborting the transaction.
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(13, |g| {
-                    g.inventory[0] = Some(ItemStack::new("minecraft:diamond", 1))
-                })
-                .unwrap();
-            let source = ItemPlace::PlayerSlot {
-                player: 13,
-                slot: 0,
-            };
-            let dropped = game.entities.dropped.len();
-            let moved: Result<(), TransactionError<()>> = (game as &mut dyn ServerHost)
-                .transaction(|host, tx| {
-                    let taken = source.extract(host, tx, &diamond, 1).unwrap();
-                    assert_eq!(taken, 1);
-                    assert_eq!(slot.insert(host, tx, &diamond, taken), Ok(0));
-                    Err(())
-                });
-            assert!(moved.is_err());
-            assert!(game.inventory.iter().all(Option::is_none));
-            let giver = game.server.lan.as_ref().unwrap().hub.guest(13).unwrap();
-            assert_eq!(giver.inventory[0].as_ref().map(|s| s.count), Some(1));
-            let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
-            assert!(guest.inventory.iter().all(|s| {
-                s.as_ref()
-                    .is_some_and(|s| s.count == 64 && &*s.item == "minecraft:stone")
-            }));
-            assert_eq!(game.entities.dropped.len(), dropped);
+            game.with_turn(|game, lp| {
+                game.level.player_uuid = Some(playerdata::uuid_ints(12));
+                assert_ne!(lp.common.lv.dim().id(), "minecraft:the_nether");
+                // The `Game`'s own player, living and with room: not the owner's, who is a guest.
+                lp.common
+                    .pl
+                    .player
+                    .set_live(sunrise_sim::motion::PlayerMotion::new(
+                        game.motion,
+                        sunrise_core::geometry::Vec3::new(8.5, 64.0, 8.5),
+                    ));
+                lp.common.pl.inventory.fill(None);
+                let owner = game
+                    .server
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(12)
+                    .unwrap()
+                    .player;
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |g| {
+                        g.dimension = "minecraft:the_nether".to_owned();
+                    })
+                    .unwrap();
+                game.server
+                    .players
+                    .get_mut(owner)
+                    .unwrap()
+                    .common
+                    .inventory
+                    .fill(Some(ItemStack::new("minecraft:stone", 64)));
+                let diamond = mod_api::ItemResource::of(
+                    &ItemStack::new("minecraft:diamond", 1)
+                        .try_into_api()
+                        .unwrap(),
+                );
+                let slot = ItemPlace::PlayerSlot {
+                    player: 12,
+                    slot: 0,
+                };
+                // A diamond of another player moves to the owner, as a mod's transfer does: what
+                // the owner can't take goes back, here by aborting the transaction.
+                let giver_key = game
+                    .server
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(13)
+                    .unwrap()
+                    .player;
+                game.server
+                    .players
+                    .get_mut(giver_key)
+                    .unwrap()
+                    .common
+                    .inventory[0] = Some(ItemStack::new("minecraft:diamond", 1));
+                let source = ItemPlace::PlayerSlot {
+                    player: 13,
+                    slot: 0,
+                };
+                let dropped = lp.common.lv.bodies.items.iter().len();
+                let moved: Result<(), TransactionError<()>> =
+                    (&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
+                        as &mut dyn ServerHost)
+                        .transaction(|host, tx| {
+                            let taken = source.extract(host, tx, &diamond, 1).unwrap();
+                            assert_eq!(taken, 1);
+                            assert_eq!(slot.insert(host, tx, &diamond, taken), Ok(0));
+                            Err(())
+                        });
+                assert!(moved.is_err());
+                assert!(lp.common.pl.inventory.iter().all(Option::is_none));
+                let giver = game.server.players.get(giver_key).unwrap();
+                assert_eq!(giver.common.inventory[0].as_ref().map(|s| s.count), Some(1));
+                assert!(
+                    game.server
+                        .players
+                        .get(owner)
+                        .unwrap()
+                        .common
+                        .inventory
+                        .iter()
+                        .all(|s| {
+                            s.as_ref()
+                                .is_some_and(|s| s.count == 64 && &*s.item == "minecraft:stone")
+                        })
+                );
+                assert_eq!(lp.common.lv.bodies.items.iter().len(), dropped);
+            });
         });
     }
 
@@ -382,7 +551,6 @@ mod owner {
     #[test]
     #[ignore = "daily"]
     fn a_non_owner_guest_in_another_level_keeps_their_stack_through_an_abort() {
-        use mod_api::prelude::*;
         use sunrise_gameplay::game::native_entity_refs::tests::run_fresh_cases;
 
         if run_fresh_cases(
@@ -393,70 +561,110 @@ mod owner {
             return;
         }
         with_guests(|game| {
-            game.level.player_uuid = Some(playerdata::uuid_ints(12));
-            assert_ne!(game.dim.id(), "minecraft:the_nether");
-            // A level is open while a player is in it.
-            game.enter_level(sunrise_gameplay_common::game::Dim::Nether)
-                .unwrap();
-            game.enter_level(sunrise_gameplay_common::game::Dim::Overworld)
-                .unwrap();
-            let stack = |game: &sunrise_gameplay::game::ServerGame<'_>, snbt: &str| {
-                let host: &dyn mod_api::Host = game;
-                host.item_from_snbt(snbt).unwrap()
-            };
-            let stone = stack(game, r#"{id:"minecraft:stone",count:64}"#);
-            let diamond = stack(game, r#"{id:"minecraft:diamond",count:1}"#);
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(13, |g| {
-                    g.dimension = "minecraft:the_nether".to_owned();
-                    g.inventory[0] = Some(ItemStack::new("minecraft:stone", 64));
-                })
-                .unwrap();
-            let player = game.players().server_players()[1];
-            assert_eq!(player.uuid(), 13);
-            let aborted: Result<(), TransactionError<()>> = (game as &mut dyn ServerHost)
-                .transaction(|host, _| {
-                    player.set_inventory_slot(host, 0, None).unwrap();
-                    Err(())
-                });
-            assert!(aborted.is_err());
-            player
-                .with_inventory(game, |view| {
-                    let mut slots = view.iter();
-                    let (slot, stack) = slots.next().unwrap();
-                    assert_eq!(slot, 0);
-                    assert_eq!(stack.project(), Some(stone));
-                    assert!(slots.next().is_none());
-                })
-                .unwrap();
+            game.with_turn(|game, lp| {
+                game.level.player_uuid = Some(playerdata::uuid_ints(12));
+                assert_ne!(lp.common.lv.dim().id(), "minecraft:the_nether");
+                // A level is open while a player is in it.
+                game.set_root_dim(lp, sunrise_gameplay_common::game::Dim::Nether)
+                    .unwrap();
+                game.set_root_dim(lp, sunrise_gameplay_common::game::Dim::Overworld)
+                    .unwrap();
+                let stack = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                             lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                             snbt: &str| {
+                    let host: &dyn mod_api::Host =
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp };
+                    host.item_from_snbt(snbt).unwrap()
+                };
+                let stone = stack(game, lp, r#"{id:"minecraft:stone",count:64}"#);
+                let diamond = stack(game, lp, r#"{id:"minecraft:diamond",count:1}"#);
+                let nether_key = game
+                    .server
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(13)
+                    .unwrap()
+                    .player;
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(13, |g| {
+                        g.dimension = "minecraft:the_nether".to_owned();
+                    })
+                    .unwrap();
+                game.server
+                    .players
+                    .get_mut(nether_key)
+                    .unwrap()
+                    .common
+                    .inventory[0] = Some(ItemStack::new("minecraft:stone", 64));
+                let player = {
+                    let mut at = sunrise_gameplay::game::server_side::ServerAt {
+                        g: &mut *game,
+                        lp: &mut *lp,
+                    };
+                    let host: &mut dyn ServerHost = &mut at;
+                    host.players().server_players()[1]
+                };
+                assert_eq!(player.uuid(), 13);
+                let aborted: Result<(), TransactionError<()>> =
+                    (&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
+                        as &mut dyn ServerHost)
+                        .transaction(|host, _| {
+                            player.set_inventory_slot(host, 0, None).unwrap();
+                            Err(())
+                        });
+                assert!(aborted.is_err());
+                player
+                    .with_inventory(
+                        &sunrise_gameplay::game::server_side::ServerAtRef {
+                            g: &*game,
+                            lp: &*lp,
+                        },
+                        |view| {
+                            let mut slots = view.iter();
+                            let (slot, stack) = slots.next().unwrap();
+                            assert_eq!(slot, 0);
+                            assert_eq!(stack.project(), Some(stone));
+                            assert!(slots.next().is_none());
+                        },
+                    )
+                    .unwrap();
 
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(13, |g| {
-                    g.inventory
-                        .fill(Some(ItemStack::new("minecraft:stone", 64)));
-                })
-                .unwrap();
-            let dropped = game.entities.dropped.len();
-            let given = (game as &mut dyn ServerHost)
-                .transaction(|host, _| Ok::<_, ()>(player.give_stack(host, diamond)));
-            assert_eq!(given, Ok(Ok(None)));
-            assert_eq!(game.entities.dropped.len(), dropped);
-            game.enter_level(sunrise_gameplay_common::game::Dim::Nether)
-                .unwrap();
-            let [overflow] = game.entities.dropped.as_ref() else {
-                panic!("the full guest's level should have one overflow drop");
-            };
-            assert_eq!(overflow.stack, ItemStack::new("minecraft:diamond", 1));
-            assert_eq!(overflow.pickup_delay, 0);
-            assert_eq!(overflow.target, Some(playerdata::uuid_ints(player.uuid())));
+                game.server
+                    .players
+                    .get_mut(nether_key)
+                    .unwrap()
+                    .common
+                    .inventory
+                    .fill(Some(ItemStack::new("minecraft:stone", 64)));
+                let dropped = lp.common.lv.bodies.items.iter().len();
+                let given = (&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
+                    as &mut dyn ServerHost)
+                    .transaction(|host, _| Ok::<_, ()>(player.give_stack(host, diamond)));
+                assert_eq!(given, Ok(Ok(None)));
+                assert_eq!(lp.common.lv.bodies.items.iter().len(), dropped);
+                game.set_root_dim(lp, sunrise_gameplay_common::game::Dim::Nether)
+                    .unwrap();
+                let overflows: Vec<_> = lp
+                    .common
+                    .lv
+                    .bodies
+                    .items
+                    .iter()
+                    .map(|(_, item)| item)
+                    .collect();
+                let [overflow] = overflows.as_slice() else {
+                    panic!("the full guest's level should have one overflow drop");
+                };
+                assert_eq!(overflow.stack, ItemStack::new("minecraft:diamond", 1));
+                assert_eq!(overflow.pickup_delay, 0);
+                assert_eq!(overflow.target, Some(playerdata::uuid_ints(player.uuid())));
+            });
         });
     }
 }

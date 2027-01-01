@@ -3,17 +3,7 @@ import java.io.DataOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 
-/**
- * The JVM side of tools/jmath_fuzz.py: java.lang.Math's results for a seeded stream of inputs, as raw bits.
- *
- *     java JmathFuzz FUNCTION SEED COUNT OUT
- *
- * Writes COUNT results (8 bytes each, little-endian Double.doubleToRawLongBits) to OUT. The inputs come from
- * SplitMix64 and the same four classes as crates/sunrise-core/examples/jmath_fuzz.rs, which regenerates them:
- * i % 4 == 0 a uniform value in the function's usual range, 1 a random exponent in [-60, 60], 2 any bit pattern
- * (subnormals, infinities and NaNs included), 3 an edge value nudged by up to 3 ulps. "mthtable" is Mth's sine table,
- * entry i % 65536 as (float) Math.sin(i / 10430.378350470453), with no draws.
- */
+// JVM side of tools/jmath_fuzz.py: writes COUNT raw-bit Math/StrictMath results for a SplitMix64 stream matching jmath_fuzz.rs.
 public final class JmathFuzz {
     private long state;
 
@@ -37,25 +27,27 @@ public final class JmathFuzz {
         Double.MAX_VALUE, -Double.MAX_VALUE, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NaN,
     };
 
-    /** The function's usual range, as tools/jmath_fuzz.py and the Rust side define it. */
+    // Usual input range matching tools/jmath_fuzz.py and crates/sunrise-core/examples/jmath_fuzz.rs.
     static double[] range(String f) {
         switch (f) {
             case "exp": return new double[] {-745.0, 710.0};
             case "log": case "log10": case "cbrt": return new double[] {0.0, 1e6};
             case "asin": case "acos": return new double[] {-1.0, 1.0};
-            case "pow": return new double[] {0.0, 16.0};
+            case "pow": case "strict_pow": return new double[] {0.0, 16.0};
             default: return new double[] {-8 * Math.PI, 8 * Math.PI};
         }
     }
 
     double input(String f, long i, boolean second) {
-        // Mth's sine table: entry i, as Mth's static initializer computes it (no draws).
+        // Mth sine table: entry i as Mth's static initializer computes it (no draws).
         if (f.equals("mthtable")) return (i & 65535) / 10430.378350470453;
         double[] r = range(f);
         switch ((int) (i & 3)) {
             case 0: {
                 double u = (next() >>> 11) * 0x1.0p-53;
-                return second && f.equals("pow") ? -16.0 + u * 32.0 : r[0] + u * (r[1] - r[0]);
+                return second && (f.equals("pow") || f.equals("strict_pow"))
+                    ? -16.0 + u * 32.0
+                    : r[0] + u * (r[1] - r[0]);
             }
             case 1: {
                 long bits = next();
@@ -82,6 +74,7 @@ public final class JmathFuzz {
             case "log": return Math.log(x);
             case "log10": return Math.log10(x);
             case "pow": return Math.pow(x, y);
+            case "strict_pow": return StrictMath.pow(x, y);
             case "cbrt": return Math.cbrt(x);
             case "atan2": return Math.atan2(x, y);
             case "atan": return Math.atan(x);
@@ -94,7 +87,7 @@ public final class JmathFuzz {
     }
 
     static boolean binary(String f) {
-        return f.equals("pow") || f.equals("atan2") || f.equals("hypot");
+        return f.equals("pow") || f.equals("strict_pow") || f.equals("atan2") || f.equals("hypot");
     }
 
     public static void main(String[] args) throws IOException {

@@ -226,12 +226,13 @@ pub(crate) mod tests {
         };
         fn open(
             game: &sunrise_gameplay_common::game::CommonGame<'_>,
+            lp: &sunrise_gameplay_common::game::CommonTurn,
             x: i32,
             y: i32,
             z: i32,
         ) -> bool {
             let b = game.res.behaviours();
-            b.table.bool(game.world.block(x, y, z), b.props.open)
+            b.table.bool(lp.lv.world.block(x, y, z), b.props.open)
         }
         let blocks = mod_api::SoundSource::Blocks.index();
 
@@ -239,36 +240,39 @@ pub(crate) mod tests {
             root.clone(),
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
             |client| {
-                client
-                    .world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                with_guests_at(root, |game| {
-                    game.world
+                client.with_here(|client, lp| {
+                    lp.common
+                        .lv
+                        .world
                         .chunks
                         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                    game.sync_tick_chunks();
-                    let gate = game
-                        .pack
-                        .assets
-                        .registry
-                        .default_state("gates:sites")
-                        .unwrap();
+                    with_guests_at(root, |game| {
+                        game.with_turn(|game, lp2| {
+                            let mut chunk = Chunk::empty(0, 0);
+                            chunk.lit = true;
+                            lp2.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+                            game.sync_tick_chunks(lp2);
+                            let gate = game
+                                .pack
+                                .assets
+                                .registry
+                                .default_state("gates:sites")
+                                .unwrap();
 
-                    let [actor, other] = [12, 13].map(|conn| {
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        game.server
-                            .lan
-                            .as_mut()
-                            .unwrap()
-                            .hub
-                            .update_guest(conn, |guest| {
-                                guest.sender = PlayerSender::new(tx, Arc::default());
-                            })
-                            .unwrap();
-                        rx
-                    });
-                    let sounds =
+                            let [actor, other] = [12, 13].map(|conn| {
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                game.server
+                                    .lan
+                                    .as_mut()
+                                    .unwrap()
+                                    .hub
+                                    .update_guest(conn, |guest| {
+                                        guest.sender = PlayerSender::new(tx, Arc::default());
+                                    })
+                                    .unwrap();
+                                rx
+                            });
+                            let sounds =
                         |game: &sunrise_gameplay::game::ServerGame<'_>,
                          rx: &std::sync::mpsc::Receiver<Out>| {
                             let sync = game.server.lan.as_ref().unwrap().hub.sync_data();
@@ -301,91 +305,101 @@ pub(crate) mod tests {
                                 })
                                 .collect::<Vec<_>>()
                         };
-                    let vanilla_gate = game
-                        .pack
-                        .assets
-                        .registry
-                        .default_state("minecraft:oak_fence_gate")
-                        .unwrap();
-                    game.options.dedicated = Some(Vec::new());
-                    for (state, block, name) in [
-                        (
-                            vanilla_gate,
-                            "minecraft:oak_fence_gate",
-                            "minecraft:block.fence_gate.open",
-                        ),
-                        (gate, "gates:sites", use_sound),
-                    ] {
-                        let client_state =
-                            client.pack.assets.registry.default_state(block).unwrap();
-                        client.world.set(x, y, z, client_state).unwrap();
-                        client.client.audio.0.capture = Some(Vec::new());
-                        let (answer, dry) = client.remote_block_reacts(&hit, None, true);
-                        assert!(answer.consumes_action());
-                        client.predict_use(&dry, 1);
-                        assert!(
-                            open(client, x, y, z),
-                            "the gate opens without a server round trip"
-                        );
-                        let capture = client.client.audio.0.capture.as_mut().unwrap();
-                        assert_eq!(capture.len(), 1);
-                        let predicted = capture.pop().unwrap();
-                        assert_eq!((predicted.event.as_str(), predicted.source), (name, blocks));
+                            let vanilla_gate = game
+                                .pack
+                                .assets
+                                .registry
+                                .default_state("minecraft:oak_fence_gate")
+                                .unwrap();
+                            game.options.dedicated = Some(Vec::new());
+                            for (state, block, name) in [
+                                (
+                                    vanilla_gate,
+                                    "minecraft:oak_fence_gate",
+                                    "minecraft:block.fence_gate.open",
+                                ),
+                                (gate, "gates:sites", use_sound),
+                            ] {
+                                let client_state =
+                                    client.pack.assets.registry.default_state(block).unwrap();
+                                lp.common.lv.world.set(x, y, z, client_state).unwrap();
+                                client.client.audio.0.capture = Some(Vec::new());
+                                let (answer, dry) =
+                                    client.remote_block_reacts(lp, &hit, None, true);
+                                assert!(answer.consumes_action());
+                                client.predict_use(lp, &dry, 1);
+                                assert!(
+                                    open(client, &lp.common, x, y, z),
+                                    "the gate opens without a server round trip"
+                                );
+                                let capture = client.client.audio.0.capture.as_mut().unwrap();
+                                assert_eq!(capture.len(), 1);
+                                let predicted = capture.pop().unwrap();
+                                assert_eq!(
+                                    (predicted.event.as_str(), predicted.source),
+                                    (name, blocks)
+                                );
 
-                        game.world.set(x, y, z, state).unwrap();
-                        game.world.block_log = Some(Vec::new());
-                        assert!(
-                            game.guest_use_item_on(
-                                12,
-                                game.guest_index(12).unwrap(),
-                                hit,
-                                sunrise_sim::first_person_sim::Hand::Main,
-                                None,
-                            )
-                            .unwrap()
-                        );
-                        assert!(open(game, x, y, z));
-                        game.lan_broadcast_effects();
-                        assert!(sounds(game, &actor).is_empty(), "no echo to the clicker");
-                        assert_eq!(sounds(game, &other), [(name.into(), blocks as i32, 1.0)]);
-                    }
+                                lp2.common.lv.world.set(x, y, z, state).unwrap();
+                                lp2.common.lv.world.block_log = Some(Vec::new());
+                                assert!(
+                                    game.guest_use_item_on(
+                                        lp2,
+                                        12,
+                                        game.guest_index(12).unwrap(),
+                                        hit,
+                                        sunrise_sim::first_person_sim::Hand::Main,
+                                        None,
+                                    )
+                                    .unwrap()
+                                );
+                                assert!(open(game, &lp2.common, x, y, z));
+                                game.lan_broadcast_effects(lp2);
+                                assert!(sounds(game, &actor).is_empty(), "no echo to the clicker");
+                                assert_eq!(
+                                    sounds(game, &other),
+                                    [(name.into(), blocks as i32, 1.0)]
+                                );
+                            }
 
-                    game.explosion_trigger_blocks(&mut [pos]).unwrap();
-                    assert!(!open(game, x, y, z));
-                    game.lan_broadcast_effects();
-                    for listener in [&actor, &other] {
-                        assert_eq!(
-                            sounds(game, listener),
-                            [(blast_sound.into(), blocks as i32, 1.0)]
-                        );
-                    }
+                            game.explosion_trigger_blocks(lp2, &mut [pos]).unwrap();
+                            assert!(!open(game, &lp2.common, x, y, z));
+                            game.lan_broadcast_effects(lp2);
+                            for listener in [&actor, &other] {
+                                assert_eq!(
+                                    sounds(game, listener),
+                                    [(blast_sound.into(), blocks as i32, 1.0)]
+                                );
+                            }
 
-                    let power = game
-                        .pack
-                        .assets
-                        .registry
-                        .default_state("minecraft:redstone_block")
-                        .unwrap();
-                    assert!(game.with_level(|b, level, ticks| {
-                        b.set_block(level, ticks, BlockPos::new(x + 1, y, z), power, 3)
-                    }));
-                    game.server_process_level_events().unwrap();
-                    assert!(open(game, x, y, z));
-                    game.lan_broadcast_effects();
-                    for listener in [&actor, &other] {
-                        assert_eq!(
-                            sounds(game, listener),
-                            [(wire_sound.into(), blocks as i32, 1.0)]
-                        );
-                    }
-                    assert_eq!(game.test_positional_sound_count(blast_sound), Some(&1));
-                    let powered = game
-                        .with_props(gate, &[("open", "true"), ("powered", "true")])
-                        .unwrap();
-                    game.world.set(x, y, z, powered).unwrap();
-                    game.explosion_trigger_blocks(&mut [pos]).unwrap();
-                    assert_eq!(game.world.block(x, y, z), powered);
-                    assert_eq!(game.test_positional_sound_count(blast_sound), Some(&1));
+                            let power = game
+                                .pack
+                                .assets
+                                .registry
+                                .default_state("minecraft:redstone_block")
+                                .unwrap();
+                            assert!(game.with_level(lp2, |b, level, ticks| {
+                                b.set_block(level, ticks, BlockPos::new(x + 1, y, z), power, 3)
+                            }));
+                            game.server_process_level_events(lp2).unwrap();
+                            assert!(open(game, &lp2.common, x, y, z));
+                            game.lan_broadcast_effects(lp2);
+                            for listener in [&actor, &other] {
+                                assert_eq!(
+                                    sounds(game, listener),
+                                    [(wire_sound.into(), blocks as i32, 1.0)]
+                                );
+                            }
+                            assert_eq!(game.test_positional_sound_count(blast_sound), Some(&1));
+                            let powered = game
+                                .with_props(gate, &[("open", "true"), ("powered", "true")])
+                                .unwrap();
+                            lp2.common.lv.world.set(x, y, z, powered).unwrap();
+                            game.explosion_trigger_blocks(lp2, &mut [pos]).unwrap();
+                            assert_eq!(lp2.common.lv.world.block(x, y, z), powered);
+                            assert_eq!(game.test_positional_sound_count(blast_sound), Some(&1));
+                        });
+                    });
                 });
             },
         );

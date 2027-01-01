@@ -1,1 +1,2 @@
+sunrise-client-lib mobs::stab_pause_tests::a_driven_tick_reads_its_given_prior_position_and_pre_motion_pose lib daily resources
 sunrise-client-lib mobs::stab_pause_tests::a_mob_tick_stops_at_its_stabs_before_the_mob_moves lib daily resources

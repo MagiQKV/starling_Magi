@@ -11,16 +11,21 @@ pub use mod_api::general_entity_limits as limits;
 
 pub use crate::game::commands_common::Target;
 pub use crate::game::entity::Entity;
-use crate::game::native_entity_base::{EntityBase, owned};
+use crate::game::native_entity_base::{NativeEntityBase, owned};
 use std::borrow::Cow;
 use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 pub use sunrise_core::geometry::{Aabb, Vec3};
 pub use sunrise_core::nbt::Tag;
-use sunrise_game_data::text::Text;
+use sunrise_game_data::{scoreboard::json_to_tag, text::Text};
 use sunrise_sim::entity_rules::EntityRules;
-use sunrise_sim::impl_joined_core;
-pub use sunrise_sim::join_seq::{JoinList, JoinSeq};
-use sunrise_world::move_gate::MoveGate;
+use sunrise_sim::store::{
+    base::{EntityBase as StoreBase, SHARED_FLAG_GLOWING},
+    classes_generated::EntityC,
+    entity_store::ServerEdit,
+    key::EntityKey,
+    occupant::ServerOccupant,
+    synced::types::SlotComponent,
+};
 
 /// One general entity as a record: what save writes and load reads. The
 /// engine's live row (`GeneralRow`, stage 3) is built from a validated
@@ -43,7 +48,7 @@ pub struct GeneralEntityRecord {
     /// `Entity.isCustomNameVisible`, saved as `CustomNameVisible`; absent means false.
     pub custom_name_visible: bool,
     /// The `Entity` base state: `Fire`, `Invulnerable`, `NoGravity`, `Silent`, `Glowing`.
-    pub base: EntityBase,
+    pub base: NativeEntityBase,
     /// `Entity.onGround`, saved as `OnGround`; absent means false.
     pub on_ground: bool,
     /// `Entity.fallDistance`, saved as `fall_distance`; absent or not a number means zero.
@@ -152,7 +157,9 @@ pub fn check_general_record(
     record: &GeneralEntityRecord,
     is_known_type: impl Fn(&str) -> bool,
 ) -> Result<GeneralRecordCheck, GeneralRecordError> {
+    // LOOKUP: duplicate-uuid membership only
     let mut seen = FxHashSet::default();
+    // LOOKUP: cycle membership only
     let mut ancestors = FxHashSet::default();
     // Each open record, the next passenger to visit and whether one was unresolvable.
     let mut open: Vec<(&GeneralEntityRecord, usize, bool)> = Vec::new();
@@ -184,7 +191,9 @@ pub fn check_general_record(
 /// One record's own faults, before its passengers are visited.
 fn check_record(
     record: &GeneralEntityRecord,
+    // LOOKUP: cycle membership only
     ancestors: &FxHashSet<[i32; 4]>,
+    // LOOKUP: duplicate-uuid membership only
     seen: &mut FxHashSet<[i32; 4]>,
 ) -> Result<(), GeneralRecordError> {
     check_record_fields(record)?;
@@ -506,7 +515,7 @@ pub fn read_general_record(
         owner,
         custom_name,
         custom_name_visible,
-        base: EntityBase::read(Some(tag)),
+        base: NativeEntityBase::read(Some(tag)),
         on_ground,
         fall_distance,
         envelope: GeneralTypeEnvelope {
@@ -528,7 +537,9 @@ pub fn read_general_record(
 /// across mods refuse at freeze, naming the type.
 pub struct GeneralTypeCatalog {
     entries: Vec<mod_api::__private::GeneralEntityTypeDeclaration>,
+    // LOOKUP: type key to slot, never iterated
     by_key: FxHashMap<String, usize>,
+    keys: std::sync::OnceLock<Box<[mod_api::EntityTypeKey]>>,
 }
 
 impl GeneralTypeCatalog {
@@ -540,6 +551,7 @@ impl GeneralTypeCatalog {
     ) -> Result<Self, String> {
         let mut sorted = declarations.to_vec();
         sorted.sort_by(|left, right| (&left.mod_id, &left.id).cmp(&(&right.mod_id, &right.id)));
+        // LOOKUP: type key to slot, never iterated
         let mut by_key = FxHashMap::with_capacity_and_hasher(sorted.len(), Default::default());
         for (slot, declaration) in sorted.iter().enumerate() {
             // Enumeration already yields the catalog index without narrowing.
@@ -553,7 +565,25 @@ impl GeneralTypeCatalog {
         Ok(Self {
             entries: sorted,
             by_key,
+            keys: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The registry key of `slot`'s type, resolved for every slot on first use.
+    pub fn type_key(&self, slot: usize) -> mod_api::EntityTypeKey {
+        self.keys.get_or_init(|| {
+            self.entries
+                .iter()
+                .map(|entry| {
+                    mod_api::__private::resolved_entity_type_key(&entry.id).unwrap_or_else(|| {
+                        panic!(
+                            "general entity type {} has no entity registry slot",
+                            entry.id
+                        )
+                    })
+                })
+                .collect()
+        })[slot]
     }
 
     /// The type's standing box at `at`, shared by server queries and client culling.
@@ -586,7 +616,7 @@ impl GeneralTypeCatalog {
     }
 
     /// The range and update interval of the already-resolved type.
-    pub fn tracking(&self, slot: usize) -> sunrise_sim::lan::tracking::General {
+    pub fn tracking(&self, slot: usize) -> sunrise_sim::lan::track::General {
         (&self.entries[slot]).into()
     }
 
@@ -683,13 +713,9 @@ pub fn general_type_catalog() -> &'static GeneralTypeCatalog {
     })
 }
 
-/// The engine's live general rows (#792): identity, join identity, type
-/// slot, common state and the attachment holder. No runtime slot or pointer
-/// persists; identity-to-row lookup stays with `EntityTable`
-/// (`entity_lookup`, `server_entity_lookup`), never a second index here.
+/// A live general row body in `LevelBodies.general`; id, position and velocity live on the store's `EntityBase`.
 #[derive(Clone, Debug)]
 pub struct GeneralRow {
-    pub core: sunrise_sim::entity_core::EntityCore,
     /// The row's UUID; a reload continues the identity, not old handles.
     pub uuid: [i32; 4],
     /// The frozen registry's slot for the row's type.
@@ -729,17 +755,12 @@ pub struct GeneralRow {
     /// `Entity.isCustomNameVisible`; synced as `Entity.DATA_CUSTOM_NAME_VISIBLE`.
     pub custom_name_visible: bool,
     /// The persisted entity flags and fire ticks, including the no-gravity flag read by the type's tick.
-    pub base: EntityBase,
+    pub base: NativeEntityBase,
     /// The payload's schema version, as the record carried it and the writer
     /// returns it: no decoder owns it before stage 4.
     pub payload_version: u16,
     /// The record's payload bytes, held as loaded and written back unchanged.
     pub payload_bytes: Vec<u8>,
-    /// The entity this row rides (`None` for a root). Riders save inside the
-    /// vehicle's `Passengers`, never as their own root records.
-    pub mount: Option<u32>,
-    /// This row's seat order on its current vehicle.
-    pub vehicle_order: i64,
     /// `Entity.boardingCooldown`, set on dismount and counted down by ticks.
     pub boarding_cooldown: i32,
     /// The entity-owned attachment registration lifetime (#796: the sole
@@ -748,12 +769,47 @@ pub struct GeneralRow {
 }
 
 impl EntityRules for GeneralRow {}
-impl_joined_core!(GeneralRow);
 
 impl GeneralRow {
     /// `Entity.getEyeY`: the feet plus `EntityDimensions.defaultEyeHeight`, `height * 0.85F`.
     fn eye_y(feet_y: f64, height: f64) -> f64 {
         feet_y + f64::from(height as f32 * 0.85_f32)
+    }
+
+    /// Writes the row's custom name, name visibility and base `no_gravity`, `silent` and glowing flags into the synced slots of the entity `key`.
+    pub fn write_base_slots(&self, edit: &mut ServerEdit<'_>, key: EntityKey) {
+        let Some(mut synced) = edit.synced(ServerOccupant::Entity(key)) else {
+            return;
+        };
+        let Some(mut view) = synced.view::<EntityC>() else {
+            return;
+        };
+        let name = self
+            .custom_name
+            .as_ref()
+            .map(|name| SlotComponent(json_to_tag(&name.component())));
+        let _ = view.set(EntityC::DATA_CUSTOM_NAME, name);
+        let _ = view.set(EntityC::DATA_CUSTOM_NAME_VISIBLE, self.custom_name_visible);
+        let _ = view.set(EntityC::DATA_NO_GRAVITY, self.base.no_gravity);
+        let _ = view.set(EntityC::DATA_SILENT, self.base.silent);
+        let glow = SHARED_FLAG_GLOWING as i8;
+        let shared = view.get(EntityC::DATA_SHARED_FLAGS_ID);
+        let shared = if self.base.glowing {
+            shared | glow
+        } else {
+            shared & !glow
+        };
+        let _ = view.set(EntityC::DATA_SHARED_FLAGS_ID, shared);
+    }
+
+    /// The row's box standing at `pos`.
+    pub fn bounds_at(&self, pos: Vec3) -> Aabb {
+        general_type_catalog().bounds(self.type_slot, pos)
+    }
+
+    /// `Entity.getEyeY` of the row standing with its feet at `feet_y`.
+    pub fn fluid_eye_y_at(&self, feet_y: f64) -> f64 {
+        Self::eye_y(feet_y, general_type_catalog().dimensions(self.type_slot).1)
     }
 
     /// `Entity.commonTick` and `Entity.baseTick` for one tick of the row, before its type's
@@ -767,27 +823,24 @@ impl GeneralRow {
     /// Gravity, drag and moves are the type's own tick.
     pub fn base_tick(
         &mut self,
+        (at, velocity): (Vec3, &mut Vec3),
         bounds: Aabb,
         height: f64,
-        mounted: bool,
-        min_y: i32,
+        (mounted, min_y): (bool, i32),
         scan: impl FnOnce(Aabb, Vec3, f64, &mut Vec3) -> sunrise_sim::mobs::living::Fluids,
     ) -> bool {
         let first_tick = self.tick_count == 0;
         self.tick_count = self.tick_count.wrapping_add(1);
-        self.previous = self.core.position;
+        self.previous = at;
         self.previous_rotation = self.rotation;
         self.boarding_cooldown = (self.boarding_cooldown - 1).max(0);
         if mounted {
-            self.core.velocity = Vec3::ZERO;
+            *velocity = Vec3::ZERO;
         }
         let was_eye_in_water = self.fluids.eye_in_water;
-        let (at, eye) = (
-            self.core.position,
-            Self::eye_y(self.core.position.y, height),
-        );
+        let eye = Self::eye_y(at.y, height);
         // `Entity.isPushedByFluid` is true for a general row, so the scan pushes its velocity.
-        let mut fluids = scan(bounds, at, eye, &mut self.core.velocity);
+        let mut fluids = scan(bounds, at, eye, velocity);
         // `Entity.isInLava` is false on the first tick (`firstTick`).
         fluids.in_lava &= !first_tick;
         if fluids.in_water {
@@ -798,7 +851,7 @@ impl GeneralRow {
         }
         self.under_water = was_eye_in_water && fluids.in_water;
         self.fluids = fluids;
-        self.core.position.y >= f64::from(min_y - 64)
+        at.y >= f64::from(min_y - 64)
     }
 
     /// The part of the end of `Entity.move` that needs no level, for a collided move that wanted
@@ -830,270 +883,66 @@ impl GeneralRow {
 }
 sunrise_mod_runtime::impl_attachment_lifetime!(GeneralRow);
 
-/// The general rows' list, one per level, bound to residency like the other
-/// families' lists.
-pub type GeneralRows = JoinList<GeneralRow, true>;
-
-/// The game's general entity store: one join list per level, wired once
-/// into `resident_owners!` and `entity_lists!` as `Kind::General`.
-#[derive(Default)]
-pub struct GeneralStore {
-    /// The level's general rows, in join order.
-    pub rows: GeneralRows,
-    /// The rows' rider adjacency, reused across the level's entity passes
-    /// (`tick.rs` refreshes it).
-    pub riders: RiderIndex,
-    /// Each mount rewrite retires the rider adjacency, independently of the
-    /// join list's structural write stamp.
-    pub mount_writes: u64,
-}
-
-impl GeneralStore {
-    pub fn row(&self, id: u32) -> Option<&GeneralRow> {
-        self.rows.iter().find(|row| row.core.id == id)
-    }
-
-    pub fn row_mut(&mut self, id: u32) -> Option<&mut GeneralRow> {
-        self.rows.iter_mut().find(|row| row.core.id == id)
-    }
-}
-
-/// Root-to-rider adjacency of the general rows, as a first-child and
-/// next-sibling index over the rows' places: rebuilt in place, and only
-/// when the rows' storage changed or a mount was rewritten, so a stable
-/// world's pass reuses its allocations. Sibling chains use board order,
-/// which is independent of when the entities themselves joined the level.
-#[derive(Default)]
-pub struct RiderIndex {
-    stamp: Option<sunrise_sim::join_seq::ListStamp>,
-    length: usize,
-    mounts: u64,
-    /// Each vehicle's first general rider. Places at and above `length` are
-    /// foreign vehicles, with no corresponding general row.
-    pub first_child: Vec<Option<usize>>,
-    /// Each rider's next sibling's place on the same vehicle.
-    pub next_sibling: Vec<Option<usize>>,
-    /// Each vehicle's latest rider of the ongoing rebuild.
-    last_child: Vec<Option<usize>>,
-    /// A general row or foreign vehicle's place by id.
-    places: FxHashMap<u32, usize>,
-    boarded: Vec<(usize, u32)>,
-    pub ticked: Vec<bool>,
-    pub pending: Vec<(usize, Option<u32>)>,
-    pub foreign_parents: Vec<(usize, i64, usize)>,
-    /// General vehicles a mob rides, from the mob riders' pass of the same tick.
-    pub mob_vehicles: sunrise_level::fast_hash::FxHashSet<u32>,
-}
-
-impl RiderIndex {
-    /// Whether the index describes `rows` and their mounts as they stand now, so a lookup
-    /// through it needs no scan of the rows. It is current after each tick pass's refresh and
-    /// stale only from the first row insert, removal or mount write after it until the next
-    /// refresh: lookups in that window scan instead, so a pass whose listeners change many
-    /// mounts pays one scan per lookup, never a wrong answer (a lookup takes `&self`, so it
-    /// cannot rebuild the index itself).
-    fn is_fresh(&self, rows: &GeneralRows, mounts: u64) -> bool {
-        self.stamp == Some(rows.stamp()) && self.length == rows.len() && self.mounts == mounts
-    }
-
-    /// Re-derive the adjacency unless nothing changed since the last pass:
-    /// one pass over the rows, each edge written once, no allocation while
-    /// the row count and the mounts hold still.
-    pub fn refresh(&mut self, rows: &GeneralRows, mounts: u64) {
-        let stamp = rows.stamp();
-        if self.is_fresh(rows, mounts) {
-            return;
-        }
-        self.stamp = Some(stamp);
-        self.length = rows.len();
-        self.mounts = mounts;
-        // The buffers are reused — clear first and resize back, keeping the
-        // capacity: a plain resize keeps the surviving slots' old links too,
-        // so a row list that shrank leaves links to places that no longer
-        // exist, and the next pass would walk off the end.
-        self.first_child.clear();
-        self.first_child.resize(rows.len(), None);
-        self.next_sibling.clear();
-        self.next_sibling.resize(rows.len(), None);
-        self.last_child.clear();
-        self.last_child.resize(rows.len(), None);
-        self.places.clear();
-        for (place, row) in rows.iter().enumerate() {
-            self.places.insert(row.core.id, place);
-        }
-        self.boarded.clear();
-        self.boarded.extend(
-            rows.iter()
-                .enumerate()
-                .filter_map(|(place, row)| Some((place, row.mount?))),
-        );
-        self.boarded
-            .sort_unstable_by_key(|&(place, _)| (rows[place].vehicle_order, rows[place].core.id));
-        for &(place, vehicle) in &self.boarded {
-            let vehicle_place = *self.places.entry(vehicle).or_insert_with(|| {
-                let place = self.first_child.len();
-                self.first_child.push(None);
-                self.last_child.push(None);
-                place
-            });
-            match self.last_child[vehicle_place] {
-                // The chain's tail takes the new rider; the head opens it.
-                Some(tail) => self.next_sibling[tail] = Some(place),
-                None => self.first_child[vehicle_place] = Some(place),
-            }
-            self.last_child[vehicle_place] = Some(place);
-        }
-    }
-}
-
-impl crate::game::CommonGame<'_> {
-    pub fn general_passengers(&self, vehicle: u32) -> impl Iterator<Item = &GeneralRow> {
-        let store = &self.entities.general;
-        let fresh = store.riders.is_fresh(&store.rows, store.mount_writes);
-        // The vehicle's sibling chain while the index is current, else every row.
-        let mut next = fresh
-            .then(|| store.riders.places.get(&vehicle))
-            .flatten()
-            .and_then(|&place| store.riders.first_child[place]);
-        let mut scan = (!fresh && !store.rows.is_empty()).then(|| store.rows.iter());
-        std::iter::from_fn(move || {
-            loop {
-                let row = match scan.as_mut() {
-                    Some(rows) => rows.find(|row| row.mount == Some(vehicle))?,
-                    None => {
-                        let place = next?;
-                        next = store.riders.next_sibling[place];
-                        &store.rows[place]
-                    }
-                };
-                if self.persist.removals.is_empty()
-                    || !self
-                        .persist
-                        .removals
-                        .contains(&Target::General(row.core.id))
-                {
-                    return Some(row);
-                }
-            }
-        })
-    }
-}
-
-impl crate::game::CommonGame<'_> {
-    /// A general entity row in the active level. Removal hides it before the sweep.
-    pub fn general_row(&self, id: u32) -> Option<&GeneralRow> {
-        if !self.persist.removals.is_empty() && self.persist.removals.contains(&Target::General(id))
-        {
-            return None;
-        }
-        self.general_object(id)
-    }
-
-    /// The owning row through its removal callback, before the physical sweep. Through the rider
-    /// index's place map while it is current (a miss then is final), else by scan.
-    pub fn general_object(&self, id: u32) -> Option<&GeneralRow> {
-        let store = &self.entities.general;
-        if store.rows.is_empty() {
-            return None;
-        }
-        if store.riders.is_fresh(&store.rows, store.mount_writes) {
-            let &place = store.riders.places.get(&id)?;
-            return store.rows.get(place);
-        }
-        store.rows.iter().find(|row| row.core.id == id)
-    }
-}
-
-/// Whether a kind is a namespaced non-`minecraft` one — the shape a
-/// quarantined (missing-mod) record's kind has.
+/// Whether a kind is a namespaced non-`minecraft` one (the shape of a quarantined record).
 pub fn quarantined_kind(kind: &str) -> bool {
     kind.split_once(':')
         .is_some_and(|(namespace, _)| namespace != "minecraft")
 }
 
+/// The store key of the live general row wire id `id` names in `lv`.
+pub fn general_key(lv: &crate::game::CommonLevel, id: u32) -> Option<EntityKey> {
+    let key = crate::game::commands_common::entity_key_of(&lv.store, id)?;
+    let live = lv.store.base(key).is_some_and(|base| !base.is_removed());
+    (live && lv.bodies.general.contains(key)).then_some(key)
+}
+
+impl crate::game::CommonGame<'_> {
+    /// The live general row wire id `id` names in the active level; a removed row is hidden.
+    pub fn general_row<'a>(
+        &self,
+        lp: &'a crate::game::CommonTurn,
+        id: u32,
+    ) -> Option<&'a GeneralRow> {
+        lp.lv.bodies.general.get(general_key(&lp.lv, id)?)
+    }
+}
+
 impl Entity for GeneralRow {
-    fn id(&self) -> u32 {
-        self.core.id
-    }
-    fn position(&self) -> Vec3 {
-        self.core.position
-    }
-    fn position_mut(&mut self) -> &mut Vec3 {
-        &mut self.core.position
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        GeneralRow::bounds_at(self, pos)
     }
     fn previous_position(&self) -> Vec3 {
         self.previous
     }
-    fn velocity(&self) -> Vec3 {
-        self.core.velocity
+    fn previous_rotation(&self, _base: &StoreBase) -> [f32; 2] {
+        self.previous_rotation
     }
-    fn velocity_mut(&mut self) -> &mut Vec3 {
-        &mut self.core.velocity
-    }
-    fn fall_distance(&self) -> f64 {
+    fn body_fall_distance(&self) -> f64 {
         self.fall_distance
     }
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
     }
-
-    fn on_ground(&self) -> bool {
+    fn on_ground(&self, _base: &StoreBase) -> bool {
         self.on_ground
     }
-
     fn set_on_ground(&mut self, on_ground: bool) {
         self.on_ground = on_ground;
     }
-
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
+    fn set_piston_on_ground(&mut self, _base: &mut StoreBase, on_ground: bool) {
         self.on_ground = on_ground;
     }
-
-    fn no_physics(&self, _stored: Option<bool>) -> bool {
+    fn no_physics(&self) -> bool {
         self.no_physics
-    }
-    /// Places the row by the movement the collision scan resolved (or, with `noPhysics`, the
-    /// whole requested one). `Entity.move`'s end, the collision flags and the fall check, is
-    /// [`GeneralRow::finish_move`], and its restitution and speed factor are
-    /// `Game::finish_general_move`, run by the caller once the scan is known.
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
-        if self.no_physics {
-            self.horizontal_collision = false;
-            self.vertical_collision = false;
-            self.vertical_collision_below = false;
-        }
-    }
-    fn rotation(&self) -> [f32; 2] {
-        self.rotation
-    }
-
-    #[inline]
-    fn previous_rotation(&self) -> [f32; 2] {
-        self.previous_rotation
-    }
-    fn set_rotation(&mut self, rotation: [f32; 2]) {
-        self.rotation = rotation;
-        self.previous_rotation = rotation;
-    }
-    fn bounds(&self) -> Aabb {
-        general_type_catalog().bounds(self.type_slot, self.core.position)
     }
     fn is_pickable(&self) -> bool {
         general_type_catalog().pickable(self.type_slot)
     }
-    fn fluid_eye_y(&self) -> f64 {
-        Self::eye_y(
-            self.core.position.y,
-            general_type_catalog().dimensions(self.type_slot).1,
-        )
+    fn fluid_eye_y(&self, base: &StoreBase) -> f64 {
+        self.fluid_eye_y_at(base.position().y)
     }
-    fn selector_target(&self) -> Option<Target> {
-        Some(Target::General(self.core.id))
+    fn selector_target(&self, base: &StoreBase) -> Option<Target> {
+        Some(Target::General(base.id.get()))
     }
     fn get_piston_push_reaction(&self) -> sunrise_world::level::PushReaction {
         general_type_catalog().piston_push_reaction(self.type_slot)
@@ -1380,78 +1229,6 @@ pub mod tests {
         assert_eq!(
             catalog.save_policy(65_536),
             mod_api::GeneralSavePolicy::Save
-        );
-    }
-
-    /// A general row pushed to its list binds residency the way
-    /// `resident_owners!` wires `Kind::General` (the default arm's
-    /// `bind_residency` with the row's id and join identity), and the entity
-    /// table then resolves the row's id to that owner: the one lookup path
-    /// every family shares, with no second index.
-    #[test]
-    fn general_row_binds_and_resolves_through_the_entity_table() {
-        use mod_api::DimensionKey;
-        use sunrise_sim::join_seq::residency::table::{EntityLookup, EntityTable, SourceEntity};
-        use sunrise_sim::join_seq::residency::{Journal, Kind, Owner};
-        let journal = Journal::default();
-        let mut rows: GeneralRows = Default::default();
-        let owner = Owner {
-            dimension: DimensionKey::OVERWORLD,
-            kind: Kind::General,
-        };
-        rows.bind_residency(&journal, owner, |row| (row.core.id, row.core.join));
-        rows.push(GeneralRow {
-            core: sunrise_sim::entity_core::EntityCore::new(
-                42,
-                Vec3::new(0.5, 64.0, 0.5),
-                Vec3::ZERO,
-            ),
-            uuid: [1, 2, 3, 4],
-            type_slot: 0,
-            previous: Vec3::new(0.5, 64.0, 0.5),
-            rotation: [0.0, 0.0],
-            previous_rotation: [0.0, 0.0],
-            owner: None,
-            fall_distance: 0.0,
-            custom_name: None,
-            custom_name_visible: false,
-            base: Default::default(),
-            on_ground: false,
-            tick_count: 0,
-            no_physics: false,
-            horizontal_collision: false,
-            vertical_collision: false,
-            vertical_collision_below: false,
-            fluids: Default::default(),
-            under_water: false,
-            payload_version: 1,
-            payload_bytes: Vec::new(),
-            mount: None,
-            vehicle_order: 0,
-            boarding_cooldown: 0,
-            attachment_lifetime: Default::default(),
-        });
-        let mut table = EntityTable::new(journal);
-        let EntityLookup::Found { location, .. } =
-            table.entity_lookup(&DimensionKey::OVERWORLD, 42, |at| {
-                rows.locate(at.join).and_then(|index| {
-                    rows.get(index).map(|row| SourceEntity {
-                        id: row.core.id,
-                        value: index,
-                    })
-                })
-            })
-        else {
-            panic!("the general row never became resident");
-        };
-        assert_eq!(location.owner, owner);
-        // The list keeps join order: removal is not a swap, and the row's
-        // slot moves with it.
-        let index = rows.len() - 1;
-        assert_eq!(rows[index].core.id, 42);
-        assert_ne!(
-            rows[index].core.join,
-            sunrise_sim::join_seq::JoinSeq::UNJOINED
         );
     }
 

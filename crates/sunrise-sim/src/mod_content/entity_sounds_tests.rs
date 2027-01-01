@@ -13,6 +13,7 @@ fn a_living_mod_types_row_is_its_templates_with_its_attributes() {
         shadow_strength: Some(0.6),
         item: None,
         damage: 0.0,
+        base_damage: None,
         sounds: Default::default(),
         attributes: attributes.iter().map(|&(a, v)| (a.into(), v)).collect(),
         passenger_attachments: attachments.to_vec(),

@@ -270,6 +270,9 @@ impl fmt::Debug for SharedCodecContext {
     }
 }
 
+/// The level a holder lives in, as the host's own handle names it, opaque to storage.
+pub type AttachmentLevel<'a> = &'a (dyn Any + Send + Sync);
+
 /// The game's access to each holder's map: every [`AttachmentStore`] answers through it.
 pub trait AttachmentHost {
     /// Validate the load-owned declaration before accessing storage.
@@ -295,6 +298,14 @@ pub trait AttachmentHost {
     ) -> Result<Option<&Attachments>, AttachmentError> {
         self.attachments(holder, AttachmentAccess::Existing)
             .map(|map| Some(&*map))
+    }
+    /// Runs `f` with this host's holders addressed in `level`; `Ok(false)` without running it where the host has one level.
+    fn in_attachment_level(
+        &mut self,
+        _level: AttachmentLevel<'_>,
+        _f: &mut dyn FnMut(&mut dyn AttachmentStore),
+    ) -> Result<bool, AttachmentError> {
+        Ok(false)
     }
     /// Record side effects of an accepted write or sync, after the map loan ends.
     fn attachment_changed(&mut self, _holder: Holder, _persist: bool, _sync: bool) {}
@@ -485,6 +496,14 @@ pub trait AttachmentStore {
     fn decode_context(&mut self) -> SharedCodecContext {
         SharedCodecContext::empty()
     }
+    /// Runs `f` with this store's holders addressed in `level`; `Ok(false)` without running it where the store has one level.
+    fn in_level(
+        &mut self,
+        _level: AttachmentLevel<'_>,
+        _f: &mut dyn FnMut(&mut dyn AttachmentStore),
+    ) -> Result<bool, AttachmentError> {
+        Ok(false)
+    }
     fn holds(
         &mut self,
         holder: Holder,
@@ -529,6 +548,13 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
     }
     fn decode_context(&mut self) -> SharedCodecContext {
         self.attachment_decode_context()
+    }
+    fn in_level(
+        &mut self,
+        level: AttachmentLevel<'_>,
+        f: &mut dyn FnMut(&mut dyn AttachmentStore),
+    ) -> Result<bool, AttachmentError> {
+        self.in_attachment_level(level, f)
     }
     fn holds(
         &mut self,
@@ -2420,7 +2446,7 @@ mod tests {
         encode(n, ctx)
     }
     fn decode(c: &Compound, _: CodecContext<'_>) -> Result<i32, AttachmentError> {
-        match c.get(&"value".into()) {
+        match c.get_str("value") {
             Some(Tag::Int(n)) => Ok(*n),
             _ => Err(AttachmentError::Decode),
         }
@@ -2953,7 +2979,7 @@ mod tests {
             reloaded
                 .try_to_nbt(CodecContext::empty())
                 .unwrap()
-                .get(&"unknown".into()),
+                .get_str("unknown"),
             Some(&Tag::Int(5))
         );
 
@@ -2961,8 +2987,8 @@ mod tests {
         let mut own = Attachments::from_nbt([("kept".into(), Tag::Int(1))].into());
         own.read_saved_over([("unknown".into(), Tag::Int(5))].into());
         let nbt = own.try_to_nbt(CodecContext::empty()).unwrap();
-        assert_eq!(nbt.get(&"kept".into()), Some(&Tag::Int(1)));
-        assert_eq!(nbt.get(&"unknown".into()), Some(&Tag::Int(5)));
+        assert_eq!(nbt.get_str("kept"), Some(&Tag::Int(1)));
+        assert_eq!(nbt.get_str("unknown"), Some(&Tag::Int(5)));
     }
 
     #[test]
@@ -3252,7 +3278,7 @@ mod tests {
                         [("n".into(), Tag::Int(value.load(Ordering::Relaxed) as i32))].into(),
                     ))
                 },
-                decode: |tag, _| match tag.get(&"n".into()) {
+                decode: |tag, _| match tag.get_str("n") {
                     Some(Tag::Int(value)) => Ok(AtomicU32::new(*value as u32)),
                     _ => Err(AttachmentError::Decode),
                 },
@@ -3521,7 +3547,7 @@ mod tests {
             Ok(Some([(JavaString::from("disk"), Tag::Int(*n))].into()))
         }
         fn decode_disk(c: &Compound, _: CodecContext<'_>) -> Result<i32, AttachmentError> {
-            match c.get(&"disk".into()) {
+            match c.get_str("disk") {
                 Some(Tag::Int(n)) => Ok(*n),
                 _ => Err(AttachmentError::Decode),
             }
@@ -3534,7 +3560,7 @@ mod tests {
             Ok(Some([(JavaString::from("net"), Tag::Int(*n + 100))].into()))
         }
         fn decode_net(c: &Compound, _: CodecContext<'_>) -> Result<i32, AttachmentError> {
-            match c.get(&"net".into()) {
+            match c.get_str("net") {
                 Some(Tag::Int(n)) => Ok(*n - 100),
                 _ => Err(AttachmentError::Decode),
             }
@@ -3584,14 +3610,14 @@ mod tests {
 
         // Saved disk envelope carries only persistence data (no sync flag or sync_value).
         let saved = server.try_to_nbt(CodecContext::empty()).unwrap();
-        let Some(Tag::Compound(names)) = saved.get(&"test".into()) else {
+        let Some(Tag::Compound(names)) = saved.get_str("test") else {
             panic!("namespace saved");
         };
-        let Some(Tag::Compound(envelope)) = names.get(&"dual".into()) else {
+        let Some(Tag::Compound(envelope)) = names.get_str("dual") else {
             panic!("entry saved");
         };
         assert_eq!(
-            envelope.get(&"value".into()),
+            envelope.get_str("value"),
             Some(&Tag::Compound(
                 encode_disk(&7, CodecContext::empty()).unwrap().unwrap()
             ))
@@ -3688,10 +3714,10 @@ mod tests {
         SYNCED.set(&mut map, Holder::Level, 5).unwrap();
         COUNTER.set(&mut map, Holder::Level, 6).unwrap();
         let mut saved = map.try_to_nbt(CodecContext::empty()).unwrap();
-        let Some(Tag::Compound(names)) = saved.get(&"test".into()) else {
+        let Some(Tag::Compound(names)) = saved.get_str("test") else {
             panic!("namespace saved");
         };
-        let Some(Tag::Compound(envelope)) = names.get(&"synced".into()) else {
+        let Some(Tag::Compound(envelope)) = names.get_str("synced") else {
             panic!("entry saved");
         };
         assert!(!envelope.contains_key(&"sync".into()));
@@ -3899,7 +3925,7 @@ mod tests {
             Ok(Some([(JavaString::from("v"), Tag::Int(t.value))].into()))
         }
         fn decode_toggle(c: &Compound, _: CodecContext<'_>) -> Result<Toggle, AttachmentError> {
-            match c.get(&"v".into()) {
+            match c.get_str("v") {
                 Some(Tag::Int(value)) => Ok(Toggle {
                     value: *value,
                     fail: Arc::new(AtomicBool::new(false)),
@@ -3999,7 +4025,7 @@ mod tests {
                         Ok(Some([(JavaString::from("v"), Tag::Int(*n))].into()))
                     }
                 },
-                decode: |c, _| match c.get(&"v".into()) {
+                decode: |c, _| match c.get_str("v") {
                     Some(Tag::Int(n)) => Ok(*n),
                     _ => Err(AttachmentError::Decode),
                 },
@@ -4013,7 +4039,7 @@ mod tests {
                         Ok(Some([(JavaString::from("v"), Tag::Int(*n))].into()))
                     }
                 },
-                decode: |c, _| match c.get(&"v".into()) {
+                decode: |c, _| match c.get_str("v") {
                     Some(Tag::Int(n)) => Ok(*n),
                     _ => Err(AttachmentError::Decode),
                 },
@@ -4069,7 +4095,7 @@ mod tests {
             default: || 0,
             codec: Some(AttachmentCodec {
                 encode: |n, _| Ok(Some([(JavaString::from("n"), Tag::Int(*n))].into())),
-                decode: |c, _| match c.get(&"n".into()) {
+                decode: |c, _| match c.get_str("n") {
                     Some(Tag::Int(n)) => Ok(*n),
                     _ => Err(AttachmentError::Decode),
                 },

@@ -55,6 +55,9 @@ pub(crate) mod chorus_projectile_drop_tests;
 pub(crate) mod loaded_arrow_shot_tests;
 
 #[cfg(test)]
+mod mod_arrow_tests;
+
+#[cfg(test)]
 pub(crate) mod loaded_mob_arrow_permission_tests;
 
 #[cfg(test)]

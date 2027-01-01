@@ -26,41 +26,51 @@ fn a_mod_keeps_one_source_from_counting() {
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new("dry", Box::new(Dry))].into();
     mod_platform::testing::with_mods(mods, || {
         sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-            );
-            let registry = &game.pack.assets.registry;
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let source = registry.default_state("minecraft:water").unwrap();
-            let flowing = registry
-                .resolve(&sunrise_world::chunk::BlockState {
-                    name: "minecraft:water".into(),
-                    properties: [("level".to_string(), "1".to_string())].into(),
-                })
-                .unwrap();
-            // Two pools: sources at x 0 and 2 around flowing water at 1, and
-            // at x 10 and 12 around 11.
-            for x in 0..=12 {
-                game.world.set(x, 63, 0, stone).unwrap();
-            }
-            for base in [0, 10] {
-                game.world.set(base, 64, 0, source).unwrap();
-                game.world.set(base + 1, 64, 0, flowing).unwrap();
-                game.world.set(base + 2, 64, 0, source).unwrap();
-            }
-            game.with_level(|behaviours, level, ticks| {
-                for x in [1, 11] {
-                    behaviours.scheduled_fluid_tick(level, ticks, BlockPos::new(x, 64, 0));
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+                );
+                let registry = &game.pack.assets.registry;
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let source = registry.default_state("minecraft:water").unwrap();
+                let flowing = registry
+                    .resolve(&sunrise_world::chunk::BlockState {
+                        name: "minecraft:water".into(),
+                        properties: [("level".to_string(), "1".to_string())].into(),
+                    })
+                    .unwrap();
+                // Two pools: sources at x 0 and 2 around flowing water at 1, and
+                // at x 10 and 12 around 11.
+                for x in 0..=12 {
+                    lp.common.lv.world.set(x, 63, 0, stone).unwrap();
                 }
-            });
-            assert_ne!(game.world.block(1, 64, 0), source, "one counted source");
-            assert_eq!(game.world.block(11, 64, 0), source, "two counted sources");
-            let heard = HEARD.lock().unwrap();
-            for asked in [(0, 64, 0, true), (2, 64, 0, true), (10, 64, 0, true)] {
-                assert!(heard.contains(&asked), "{asked:?} in {heard:?}");
-            }
+                for base in [0, 10] {
+                    lp.common.lv.world.set(base, 64, 0, source).unwrap();
+                    lp.common.lv.world.set(base + 1, 64, 0, flowing).unwrap();
+                    lp.common.lv.world.set(base + 2, 64, 0, source).unwrap();
+                }
+                game.with_level(lp, |behaviours, level, ticks| {
+                    for x in [1, 11] {
+                        behaviours.scheduled_fluid_tick(level, ticks, BlockPos::new(x, 64, 0));
+                    }
+                });
+                assert_ne!(
+                    lp.common.lv.world.block(1, 64, 0),
+                    source,
+                    "one counted source"
+                );
+                assert_eq!(
+                    lp.common.lv.world.block(11, 64, 0),
+                    source,
+                    "two counted sources"
+                );
+                let heard = HEARD.lock().unwrap();
+                for asked in [(0, 64, 0, true), (2, 64, 0, true), (10, 64, 0, true)] {
+                    assert!(heard.contains(&asked), "{asked:?} in {heard:?}");
+                }
+            })
         });
     });
 }

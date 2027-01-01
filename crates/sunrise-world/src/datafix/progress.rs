@@ -1,8 +1,9 @@
 //! `net.minecraft.util.worldupdate.UpgradeProgress`: what a world upgrade has
 //! done so far, read by `FileFixerProgressScreen` while another thread works.
-use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
+
+use sunrise_core::fast_hash::FxHashMap;
 
 /// `UpgradeProgress.FileFixStats`.
 #[derive(Debug, Default)]
@@ -81,7 +82,7 @@ pub struct UpgradeProgress {
     converted: AtomicI32,
     skipped: AtomicI32,
     /// `progressMap`: the dimension's id to its progress.
-    dimension_progress: Mutex<HashMap<String, f32>>,
+    dimension_progress: Mutex<FxHashMap<String, f32>>, // LOOKUP
     status: AtomicU8,
     /// `dataFixType`: 0 for none.
     data_fix_type: AtomicU8,

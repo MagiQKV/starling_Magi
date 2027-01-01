@@ -2,6 +2,7 @@
 //! as and its rotation (`CommandSourceStack.getEntity`, `getRotation`, `getPlayer`), read from
 //! the leaf source of each `execute` fork.
 use crate::game::ServerGame;
+use crate::game::server_side::ServerTurn;
 use mod_api::{CommandInvocation, CommandSource, DimensionKey, EntityRef};
 use std::sync::{Arc, Mutex};
 use sunrise_gameplay_common::game::Dim;
@@ -9,6 +10,11 @@ use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_gameplay_common::game::native_server::NativeServerGameExt1 as _;
 use sunrise_level::chunk::Chunk;
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase},
+    cold::ColdBase,
+    entity_store::FamilyBody,
+};
 
 type Heard = Arc<Mutex<Vec<(CommandSource, CommandInvocation)>>>;
 
@@ -36,7 +42,7 @@ impl mod_api::Hooks for Where {
 
 /// Two guests (12 and 13 at 3 64 5) with the `where` command, and an empty chunk at the
 /// origin of the Overworld and the Nether.
-fn with_where(test: impl FnOnce(&mut ServerGame<'_>, &Heard)) {
+fn with_where(test: impl FnOnce(&mut ServerGame<'_>, &mut ServerTurn, &Heard)) {
     let heard: Heard = Arc::default();
     mod_platform::testing::with_mods(
         vec![mod_api::ModEntry::new(
@@ -46,21 +52,33 @@ fn with_where(test: impl FnOnce(&mut ServerGame<'_>, &Heard)) {
         .into(),
         || {
             super::native_guest_turn_tests::with_guests(|game| {
-                game.ensure_datapacks();
-                game.build_registries();
-                game.register_native_commands();
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let back = game.enter_command_level(Dim::Nether);
-                assert_eq!(game.dim, Dim::Nether, "the fixture has a Nether");
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                if let Some(back) = back {
-                    game.enter_command_level(back);
-                }
-                test(game, &heard);
+                game.with_turn(|game, lp| {
+                    game.ensure_datapacks(lp);
+                    game.build_registries();
+                    game.register_native_commands(lp);
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    let back = (lp.common.lv.dim() != Dim::Nether
+                        && !game.common.options.execution_role.is_client())
+                    .then_some(lp.common.lv.dim())
+                    .filter(|_| game.set_root_dim(lp, Dim::Nether).is_ok());
+                    assert_eq!(lp.common.lv.dim(), Dim::Nether, "the fixture has a Nether");
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    if let Some(back) = back {
+                        let _ = (lp.common.lv.dim() != back
+                            && !game.common.options.execution_role.is_client())
+                        .then_some(lp.common.lv.dim())
+                        .filter(|_| game.set_root_dim(lp, back).is_ok());
+                    }
+                    test(game, lp, &heard);
+                });
             });
         },
     );
@@ -76,35 +94,41 @@ fn last(heard: &Heard) -> (CommandSource, CommandInvocation) {
 }
 
 /// The handle of the only mob in `dim`, looked up with that level in place.
-fn only_mob(game: &mut ServerGame<'_>, dim: Dim) -> EntityRef {
-    let back = game.enter_command_level(dim);
-    let id = game
-        .entities
+fn only_mob(game: &mut ServerGame<'_>, lp: &mut ServerTurn, dim: Dim) -> EntityRef {
+    let back = (lp.common.lv.dim() != dim && !game.common.options.execution_role.is_client())
+        .then_some(lp.common.lv.dim())
+        .filter(|_| game.set_root_dim(lp, dim).is_ok());
+    let (key, _) = lp
+        .common
+        .lv
+        .bodies
         .mobs
         .iter()
         .next()
-        .expect("the mob was summoned")
-        .core
-        .id;
-    let entity = game.entity(id).expect("a summoned mob has a handle");
+        .expect("the mob was summoned");
+    let id = lp.common.lv.store.base(key).expect("its base").id.get();
+    let entity = game.entity(lp, id).expect("a summoned mob has a handle");
     if let Some(back) = back {
-        game.enter_command_level(back);
+        let _ = (lp.common.lv.dim() != back && !game.common.options.execution_role.is_client())
+            .then_some(lp.common.lv.dim())
+            .filter(|_| game.set_root_dim(lp, back).is_ok());
     }
     entity
 }
 
 fn set_rotation(game: &mut ServerGame<'_>, conn: u32, yaw: f32, pitch: f32) {
-    game.server
-        .lan
-        .as_mut()
+    let host = game.server.lan.as_ref().unwrap();
+    *game
+        .server
+        .players
+        .by_conn_mut(host, conn)
         .unwrap()
-        .hub
-        .update_guest(conn, |guest| {
-            guest.yaw = yaw;
-            guest.pitch = pitch;
-            guest.permission = 4;
-        })
-        .unwrap();
+        .mode_parts()
+        .permission = 4;
+    super::native_guest_turn_tests::with_guest_body(game, conn, |body| {
+        *body.yaw = yaw;
+        *body.pitch = pitch;
+    });
 }
 
 /// The console and a player, forked through `as` (a player, a mob, a mob in another level)
@@ -122,22 +146,27 @@ fn execute_as_at_rotated_and_facing_set_the_entity_and_rotation() {
         .unwrap()
         .1,
         || {
-            with_where(|game, heard| {
-                let acting = game.player(12).unwrap();
-                let other = game.player(13).unwrap();
+            with_where(|game, lp, heard| {
+                let acting = game.player(lp, 12).unwrap();
+                let other = game.player(lp, 13).unwrap();
+                super::native_guest_turn_tests::admit_fixture_guests(game, lp, &[12, 13]);
                 set_rotation(game, 12, 12.0, -8.0);
                 set_rotation(game, 13, 50.0, 20.0);
                 assert!(
-                    game.native_run_command("summon minecraft:pig 0.5 64 0.5 {Tags:[\"here\"]}")
+                    game.native_run_command(
+                        lp,
+                        "summon minecraft:pig 0.5 64 0.5 {Tags:[\"here\"]}"
+                    )
                 );
                 assert!(game.native_run_command(
+                    lp,
                     "execute in minecraft:the_nether run summon minecraft:pig 0.5 64 0.5 {Tags:[\"there\"]}"
                 ));
-                let pig = only_mob(game, Dim::Overworld);
-                let nether_pig = only_mob(game, Dim::Nether);
+                let pig = only_mob(game, lp, Dim::Overworld);
+                let nether_pig = only_mob(game, lp, Dim::Nether);
 
                 // The console: no entity, zero rotation.
-                assert!(game.native_run_command("where"));
+                assert!(game.native_run_command(lp, "where"));
                 let (source, command) = last(heard);
                 assert!(
                     matches!(source, CommandSource::Console { .. }),
@@ -147,25 +176,31 @@ fn execute_as_at_rotated_and_facing_set_the_entity_and_rotation() {
                 assert_eq!(command.rotation, [0.0, 0.0]);
 
                 // `as` a player changes only the entity.
-                assert!(game.native_run_command("execute as guest13 run where"));
+                assert!(game.native_run_command(lp, "execute as guest13 run where"));
                 let (source, command) = last(heard);
                 assert!(
                     matches!(source, CommandSource::Console { .. }),
                     "{source:?}"
                 );
-                assert_eq!(command.entity, Some(other.entity()));
+                assert_eq!(
+                    command.entity,
+                    Some(game.player_body(lp, other).unwrap().entity())
+                );
                 assert_eq!(command.player(), Some(other));
                 assert_eq!(command.rotation, [0.0, 0.0]);
-                assert_eq!(command.position, game.server_position());
+                assert_eq!(command.position, game.server_position(lp));
 
                 // `at` takes the player's position and [yaw, pitch]; `rotated` replaces it.
-                assert!(game.native_run_command("execute as guest13 at @s run where"));
+                assert!(game.native_run_command(lp, "execute as guest13 at @s run where"));
                 let (_, command) = last(heard);
                 assert_eq!(command.player(), Some(other));
                 assert_eq!(command.position, [3.0, 64.0, 5.0]);
                 assert_eq!(command.rotation, [50.0, 20.0]);
                 assert!(
-                    game.native_run_command("execute as guest13 at @s rotated 30 -10 run where")
+                    game.native_run_command(
+                        lp,
+                        "execute as guest13 at @s rotated 30 -10 run where"
+                    )
                 );
                 let (_, command) = last(heard);
                 assert_eq!(command.player(), Some(other));
@@ -173,6 +208,7 @@ fn execute_as_at_rotated_and_facing_set_the_entity_and_rotation() {
 
                 // `as` a mob: an entity that is not a player.
                 assert!(game.native_run_command(
+                    lp,
                     "execute as @e[tag=here] at @s facing 1.5 64 -0.5 run where"
                 ));
                 let (source, command) = last(heard);
@@ -187,7 +223,7 @@ fn execute_as_at_rotated_and_facing_set_the_entity_and_rotation() {
                 assert_eq!(command.rotation, [-135.0, 0.0]);
 
                 // A target in another level: `as` alone keeps the console's level.
-                assert!(game.native_run_command("execute as @e[tag=there] run where"));
+                assert!(game.native_run_command(lp, "execute as @e[tag=there] run where"));
                 let (_, command) = last(heard);
                 assert_eq!((command.entity, command.player()), (Some(nether_pig), None));
                 assert_eq!(command.dimension, DimensionKey::OVERWORLD);
@@ -201,7 +237,7 @@ fn execute_as_at_rotated_and_facing_set_the_entity_and_rotation() {
                         guest.dimension = "minecraft:the_nether".to_owned();
                     })
                     .unwrap();
-                assert!(game.native_run_command("execute as guest13 at @s run where"));
+                assert!(game.native_run_command(lp, "execute as guest13 at @s run where"));
                 let (_, command) = last(heard);
                 assert_eq!(command.player(), Some(other));
                 assert_eq!(command.dimension, DimensionKey::NETHER);
@@ -222,9 +258,9 @@ fn execute_as_at_rotated_and_facing_set_the_entity_and_rotation() {
                     "execute as @e[tag=here] at @s rotated 10 20 run where",
                     "execute as guest13 positioned 0.5 64 0.5 facing 1.5 64 1.5 run where",
                 ] {
-                    game.guest_command(12, line, None);
+                    game.guest_command(lp, 12, line, None);
                 }
-                game.run_guest_commands();
+                game.run_guest_commands(lp);
                 let heard = std::mem::take(&mut *heard.lock().unwrap());
                 assert_eq!(heard.len(), 3);
                 for (source, _) in &heard {
@@ -233,7 +269,10 @@ fn execute_as_at_rotated_and_facing_set_the_entity_and_rotation() {
                         "the origin stays the submitting player: {source:?}"
                     );
                 }
-                assert_eq!(heard[0].1.entity, Some(acting.entity()));
+                assert_eq!(
+                    heard[0].1.entity,
+                    Some(game.player_body(lp, acting).unwrap().entity())
+                );
                 assert_eq!(heard[0].1.player(), Some(acting));
                 assert_eq!(heard[0].1.rotation, [12.0, -8.0]);
                 assert_eq!((heard[1].1.entity, heard[1].1.player()), (Some(pig), None));
@@ -269,9 +308,10 @@ fn blocks_carts_and_functions_keep_their_entity() {
                 chunk::block_entity::{BlockEntity, CommandBlock},
                 datapack::{Function, FunctionLine},
             };
-            with_where(|game, heard| {
-                let acting = game.player(12).unwrap();
-                let other = game.player(13).unwrap();
+            with_where(|game, lp, heard| {
+                let acting = game.player(lp, 12).unwrap();
+                let other = game.player(lp, 13).unwrap();
+                super::native_guest_turn_tests::admit_fixture_guests(game, lp, &[12, 13]);
                 set_rotation(game, 12, 12.0, -8.0);
 
                 // A command block: no entity; its rotation faces its `facing` (north: yaw 180,
@@ -282,9 +322,9 @@ fn blocks_carts_and_functions_keep_their_entity() {
                     .registry
                     .default_state("minecraft:command_block")
                     .unwrap();
-                let block = |game: &mut ServerGame<'_>, x: i32, line: &str| {
-                    game.world.set(x, 64, 1, state).unwrap();
-                    game.world.block_entities.insert(
+                let block = |game: &mut ServerGame<'_>, lp: &mut ServerTurn, x: i32, line: &str| {
+                    lp.common.lv.world.set(x, 64, 1, state).unwrap();
+                    lp.common.lv.world.block_entities.insert(
                         (x, 64, 1),
                         BlockEntity::CommandBlock(Box::new(CommandBlock {
                             command: line.into(),
@@ -292,34 +332,46 @@ fn blocks_carts_and_functions_keep_their_entity() {
                             ..Default::default()
                         })),
                     );
-                    game.command_block_tick(BlockPos::new(x, 64, 1));
+                    game.command_block_tick(lp, BlockPos::new(x, 64, 1));
                     last(heard)
                 };
-                let (source, command) = block(game, 1, "where");
+                let (source, command) = block(game, lp, 1, "where");
                 assert!(
                     matches!(source, CommandSource::CommandBlock { .. }),
                     "{source:?}"
                 );
                 assert_eq!((command.entity, command.player()), (None, None));
                 assert_eq!(command.rotation, [180.0, 0.0]);
-                let (_, command) = block(game, 2, "execute positioned ^ ^ ^1 run where");
+                let (_, command) = block(game, lp, 2, "execute positioned ^ ^ ^1 run where");
                 assert_eq!(command.rotation, [180.0, 0.0]);
                 // One block north of the block's centre.
                 assert_eq!(command.position, [2.5, 64.5, 0.5]);
-                let (_, command) = block(game, 3, "execute rotated ~10 ~ run where");
+                let (_, command) = block(game, lp, 3, "execute rotated ~10 ~ run where");
                 assert_eq!(command.rotation, [190.0, 0.0]);
 
                 // A command-block minecart executes as itself, at its yaw.
-                let mut cart = Minecart::new(99, CartKind::CommandBlock, Vec3::new(1.0, 64.0, 1.0));
+                let at = Vec3::new(1.0, 64.0, 1.0);
+                let mut cart = Minecart::new(CartKind::CommandBlock, at);
                 cart.yaw = 30.0;
                 cart.command.command = "where".into();
-                game.entities.carts.push(cart);
-                assert!(game.perform_cart_command(99));
+                let mut base = EntityBase::new(
+                    mod_api::EntityId::new(99).unwrap(),
+                    mod_api::__private::resolved_entity_type_key(
+                        "minecraft:command_block_minecart",
+                    )
+                    .unwrap(),
+                    [0, 0, 0, 99],
+                    at,
+                    DEFAULT_MAX_AIR,
+                );
+                base.yaw = 30.0;
+                game.admit_new_cart(lp, base, ColdBase::new(), cart);
+                assert!(game.perform_cart_command(lp, 99));
                 let (source, command) = last(heard);
                 let CommandSource::CommandBlockMinecart { entity, .. } = source else {
                     panic!("{source:?}")
                 };
-                assert_eq!(entity.id(), 99);
+                assert_eq!(entity.id().get(), 99);
                 assert_eq!((command.entity, command.player()), (Some(entity), None));
                 assert_eq!(command.rotation, [30.0, 0.0]);
 
@@ -348,19 +400,18 @@ fn blocks_carts_and_functions_keep_their_entity() {
 
                 // A function from the server has no entity; one forked through `as` and
                 // `rotated` keeps that entity and rotation.
-                game.run_function(&function, None, game.server_source())
-                    .unwrap();
+                let source = game.server_source(lp);
+                game.run_function(lp, &function, None, source).unwrap();
                 let (source, command) = last(heard);
                 assert!(
                     matches!(source, CommandSource::Function { .. }),
                     "{source:?}"
                 );
                 assert_eq!((command.entity, command.player()), (None, None));
-                assert!(
-                    game.native_run_command(
-                        "execute as guest13 rotated 5 6 run function test:where"
-                    )
-                );
+                assert!(game.native_run_command(
+                    lp,
+                    "execute as guest13 rotated 5 6 run function test:where"
+                ));
                 let (source, command) = last(heard);
                 assert!(
                     matches!(source, CommandSource::Function { .. }),
@@ -370,28 +421,33 @@ fn blocks_carts_and_functions_keep_their_entity() {
                 assert_eq!(command.rotation, [5.0, 6.0]);
 
                 // A player-run function executes as that player, at their rotation.
-                game.guest_command(12, "function test:where", None);
-                game.run_guest_commands();
+                game.guest_command(lp, 12, "function test:where", None);
+                game.run_guest_commands(lp);
                 let (source, command) = last(heard);
                 assert!(
                     matches!(source, CommandSource::Function { .. }),
                     "{source:?}"
                 );
-                assert_eq!(command.entity, Some(acting.entity()));
+                assert_eq!(
+                    command.entity,
+                    Some(game.player_body(lp, acting).unwrap().entity())
+                );
                 assert_eq!(command.player(), Some(acting));
                 assert_eq!(command.rotation, [12.0, -8.0]);
 
                 // An entity killed before the command runs no longer resolves: None, not the
                 // player in place.
                 assert!(game.native_run_command(
+                    lp,
                     "summon minecraft:item 3.5 64 5.5 {Item:{id:\"minecraft:stone\",count:1}}"
                 ));
                 game.guest_command(
+                    lp,
                     12,
                     "execute as @e[type=minecraft:item] run function test:vanish",
                     None,
                 );
-                game.run_guest_commands();
+                game.run_guest_commands(lp);
                 let (_, command) = last(heard);
                 assert_eq!((command.entity, command.player()), (None, None));
             });
@@ -418,10 +474,10 @@ fn execute_on_origin_reaches_a_fake_players_projectile() {
                 mobs::Who,
                 projectiles::{Projectile, ProjectileKind},
             };
-            with_where(|game, heard| {
-                let level = game.level(game.dim.id()).unwrap();
-                let fake = game.fake_player(level, 77, "machine").unwrap();
-                assert_eq!(game.player(77), None, "a fake is not an online player");
+            with_where(|game, lp, heard| {
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let fake = game.fake_player(lp, level, 77, "machine").unwrap();
+                assert_eq!(game.player(lp, 77), None, "a fake is not an online player");
                 let conn = game
                     .server
                     .lan
@@ -439,20 +495,47 @@ fn execute_on_origin_reaches_a_fake_players_projectile() {
                     Some(Who::Player),
                 );
                 game.server.next_entity += 1;
-                snowball.core.id = game.server.next_entity;
+                let id = game.server.next_entity;
                 snowball.guest = Some(conn);
-                game.entities.projectiles.push(snowball);
+                let at = Vec3::new(0.5, 64.0, 0.5);
+                let kind =
+                    mod_api::__private::resolved_entity_type_key(snowball.entity_type()).unwrap();
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(id).unwrap(),
+                    kind,
+                    [0, 0, 0, id as i32],
+                    at,
+                    DEFAULT_MAX_AIR,
+                );
+                let bounds = snowball.bounds_at(at);
+                crate::game::server_side::entity_io::admit_loaded_body(
+                    game,
+                    lp,
+                    base,
+                    ColdBase::new(),
+                    bounds,
+                    FamilyBody::for_kind(kind),
+                    &[],
+                    true,
+                    move |bodies, key| {
+                        bodies.projectiles.insert(key, snowball);
+                    },
+                )
+                .unwrap();
 
                 let line = "execute as @e[type=minecraft:snowball] on origin run where";
-                assert!(game.native_run_command(line));
+                assert!(game.native_run_command(lp, line));
                 let (_, command) = last(heard);
-                assert_eq!(command.entity, Some(fake.entity()));
+                assert_eq!(
+                    command.entity,
+                    Some(game.player_body(lp, fake).unwrap().entity())
+                );
                 assert_eq!(command.player(), Some(fake));
 
                 // Removed, the fake is no owner: `on origin` selects nothing (vanilla's
                 // `getOwner()` is null), so the executor never runs as the player in place.
                 assert!(game.player_remove_fake(fake));
-                assert!(game.native_run_command(line));
+                assert!(game.native_run_command(lp, line));
                 assert!(heard.lock().unwrap().is_empty());
             });
         },

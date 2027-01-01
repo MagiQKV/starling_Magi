@@ -12,7 +12,7 @@ pub struct State {
 // no wire: source ordinals actually published to this connection.
 pub struct Server {
     pub peer: sync::Authority,
-    pub displays: BTreeMap<String, u32>,
+    pub displays: BTreeMap<String, u32>, // LOOKUP
 }
 impl Server {
     pub fn new(epoch: u64) -> Self {

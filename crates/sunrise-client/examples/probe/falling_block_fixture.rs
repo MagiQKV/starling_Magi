@@ -8,7 +8,11 @@ use std::{
     io::{BufRead, Write},
     path::Path,
 };
-use sunrise_core::{dimension::Dimension, position::BlockPos, random::LegacyRandom};
+use sunrise_core::{
+    dimension::Dimension,
+    position::BlockPos,
+    random::{LegacyRandom, LevelRandom},
+};
 use sunrise_world::{
     fluid::FluidKind,
     level::{Behaviours, Landing, LevelAccess, LevelEvent, Ticks, data::load_registry},
@@ -18,7 +22,7 @@ use sunrise_world::{
 struct Cells {
     cells: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     events: Vec<String>,
 }
 impl sunrise_world::level::BlockEntityNeighbors for Cells {}
@@ -44,7 +48,7 @@ impl LevelAccess for Cells {
     fn max_y(&self) -> i32 {
         320
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -75,7 +79,7 @@ fn main_landing(case: &Value, b: &Behaviours, air: BlockStateId, out: &mut Vec<S
     let mut level = Cells {
         cells: HashMap::new(),
         air,
-        random: LegacyRandom::new(case["seed"].as_i64().unwrap()),
+        random: LevelRandom::for_level(LegacyRandom::new(case["seed"].as_i64().unwrap())),
         events: Vec::new(),
     };
     for c in case["cells"].as_array().unwrap() {

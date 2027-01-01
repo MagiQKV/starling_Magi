@@ -1,10 +1,17 @@
 //! Advancement file codecs; reject only the owning malformed file.
 use super::*;
+use crate::fast_hash::FxHashSet;
+#[cfg(test)]
+use sunrise_core::identifier::Identifier;
+use sunrise_world::loot::bind::{GenerationSources, InlineKind, LootGeneration};
+#[cfg(test)]
+use sunrise_world::loot::kinds::RegistryKind;
 
 pub(super) struct PredicateSource<'a, 'o> {
     predicates: Option<&'a HashMap<String, Value>>,
     loaded_predicates: Option<HashMap<String, Value>>,
-    captured_types: Option<sunrise_world::loot::types::Types>,
+    generation: Arc<LootGeneration>,
+    sources: &'a dyn GenerationSources,
     bound: HashMap<String, BoundCondition>,
     data: Option<&'a Path>,
     overlay: Option<&'a sunrise_world::loot::PackOverlay<'o>>,
@@ -14,22 +21,30 @@ impl<'a, 'o> PredicateSource<'a, 'o> {
     pub(super) fn from_disk(
         data: &'a Path,
         overlay: &'a sunrise_world::loot::PackOverlay<'o>,
+        generation: Arc<LootGeneration>,
+        sources: &'a dyn GenerationSources,
     ) -> Self {
         Self {
             predicates: None,
             loaded_predicates: None,
-            captured_types: None,
+            generation,
+            sources,
             bound: HashMap::new(),
             data: Some(data),
             overlay: Some(overlay),
         }
     }
 
-    pub(super) fn from_predicates(predicates: &'a HashMap<String, Value>) -> Self {
+    pub(super) fn from_predicates(
+        predicates: &'a HashMap<String, Value>,
+        generation: Arc<LootGeneration>,
+        sources: &'a dyn GenerationSources,
+    ) -> Self {
         Self {
             predicates: Some(predicates),
             loaded_predicates: None,
-            captured_types: None,
+            generation,
+            sources,
             bound: HashMap::new(),
             data: None,
             overlay: None,
@@ -38,21 +53,20 @@ impl<'a, 'o> PredicateSource<'a, 'o> {
 
     #[cfg(test)]
     pub(super) fn empty() -> Self {
+        Self::with_sources(&NoSources)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_sources(sources: &'a dyn GenerationSources) -> Self {
         Self {
             predicates: None,
             loaded_predicates: Some(HashMap::new()),
-            captured_types: None,
+            generation: sunrise_world::loot::default_generation(),
+            sources,
             bound: HashMap::new(),
             data: None,
             overlay: None,
         }
-    }
-
-    /// Bind `player` predicates against `types` instead of the process's captured registry.
-    #[cfg(test)]
-    pub(super) fn with_types(mut self, types: sunrise_world::loot::types::Types) -> Self {
-        self.captured_types = Some(types);
-        self
     }
 
     fn bind_player(&mut self, value: &Value) -> Result<BoundCondition, String> {
@@ -65,13 +79,54 @@ impl<'a, 'o> PredicateSource<'a, 'o> {
                     _ => HashMap::new(),
                 }),
         };
-        let types = self
-            .captured_types
-            .get_or_insert_with(sunrise_world::loot::types::Types::capture);
-        types
-            .validate_condition_field(value, predicates, "conditions.player")
-            .map_err(|error| error.to_string())?;
-        bind_condition(value, predicates, types, &mut self.bound)
+        bind_condition(
+            value,
+            predicates,
+            &self.generation,
+            self.sources,
+            &mut self.bound,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct NoSources;
+
+#[cfg(test)]
+impl sunrise_world::rows::RegistryRows for NoSources {
+    fn row(&self, _: sunrise_world::rows::RowRegistry, _: &Identifier) -> Option<u32> {
+        None
+    }
+
+    fn has_tag(&self, _: sunrise_world::rows::RowRegistry, _: &Identifier, _: u32) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+impl GenerationSources for NoSources {
+    fn rows(&self) -> &dyn sunrise_world::rows::RegistryRows {
+        self
+    }
+
+    fn has_entry(&self, _: RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+
+    fn has_tag(&self, _: RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+
+    fn has_row_tag(&self, _: sunrise_world::rows::RowRegistry, _: &Identifier) -> bool {
+        false
+    }
+
+    fn has_param_set(&self, _: &Identifier) -> bool {
+        false
+    }
+
+    fn registered(&self) -> Option<&dyn sunrise_world::loot::bind::LootRegistry> {
+        None
     }
 }
 
@@ -173,8 +228,8 @@ pub(super) fn parse_with(
         // `AdvancementRequirements.validate` matches exactly to the criteria.
         let groups: Vec<Vec<String>> = serde_json::from_value(v["requirements"].clone())
             .map_err(|error| format!("requirements: {error}"))?;
-        let named: BTreeSet<&str> = groups.iter().flatten().map(String::as_str).collect();
-        let expected: BTreeSet<&str> = criteria.iter().map(|c| c.name.as_str()).collect();
+        let named: BTreeSet<&str> = groups.iter().flatten().map(String::as_str).collect(); // LOOKUP
+        let expected: BTreeSet<&str> = criteria.iter().map(|c| c.name.as_str()).collect(); // LOOKUP
         if named != expected {
             return Err(format!(
                 "Advancement completion requirements did not exactly match specified criteria. Missing: {:?}. Unknown: {:?}",
@@ -192,9 +247,9 @@ pub(super) fn parse_with(
         description: d["description"].clone(),
         frame: frame(&d["frame"]),
         background: d["background"].as_str().map(str::to_owned),
-        show_toast: d["show_toast"].as_bool().unwrap_or(true),
-        announce: d["announce_to_chat"].as_bool().unwrap_or(true),
-        hidden: d["hidden"].as_bool().unwrap_or(false),
+        show_toast: d["show_toast"].as_bool().unwrap_or(true), // fallback: DisplayInfo.CODEC
+        announce: d["announce_to_chat"].as_bool().unwrap_or(true), // fallback: DisplayInfo.CODEC
+        hidden: d["hidden"].as_bool().unwrap_or(false),        // fallback: DisplayInfo.CODEC
     });
     // `Advancement.validate`.
     let parent = v["parent"].as_str().map(|p| full(p).into_owned());
@@ -215,7 +270,7 @@ pub(super) fn parse_with(
     };
     let rewards = Rewards {
         recipes: strings(&r["recipes"]),
-        experience: r["experience"].as_i64().unwrap_or(0) as i32,
+        experience: r["experience"].as_i64().unwrap_or(0) as i32, // fallback: AdvancementRewards.CODEC
         loot: strings(&r["loot"]),
         function: r["function"].as_str().map(|id| full(id).into_owned()),
     };
@@ -282,12 +337,12 @@ fn validate_builtin_conditions(c: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Bind the already validated graph in postorder. Keep each named node in the
-/// load's identity map; every incoming edge clones only its shared pointer.
+/// Binds the graph in postorder, sharing each named node through the load's identity map.
 fn bind_condition(
     root: &Value,
     predicates: &HashMap<String, Value>,
-    types: &sunrise_world::loot::types::Types,
+    generation: &LootGeneration,
+    sources: &dyn GenerationSources,
     bound: &mut HashMap<String, BoundCondition>,
 ) -> Result<BoundCondition, String> {
     enum Work<'a> {
@@ -297,6 +352,7 @@ fn bind_condition(
     }
     let mut pending = vec![Work::Visit(root)];
     let mut values = Vec::new();
+    let mut visiting: FxHashSet<String> = FxHashSet::default(); // LOOKUP
     while let Some(work) = pending.pop() {
         match work {
             Work::Visit(value) => {
@@ -305,13 +361,22 @@ fn bind_condition(
                     if let Some(node) = bound.get(&*id) {
                         values.push(node.clone());
                     } else {
-                        let target = &predicates[&*id];
+                        let Some(target) = predicates.get(&*id) else {
+                            return Err(format!("conditions.player: unknown predicate {id}"));
+                        };
+                        if !visiting.insert(id.to_string()) {
+                            return Err(format!(
+                                "conditions.player: predicate {id} refers to itself"
+                            ));
+                        }
                         pending.push(Work::FinishReference(id.into_owned()));
                         pending.push(Work::Visit(target));
                     }
                     continue;
                 }
-                let kind = value["type"].as_str().expect("validated condition type");
+                let Some(kind) = value["type"].as_str() else {
+                    return Err("conditions.player: a condition needs a string `type`".into());
+                };
                 let kind = full(kind.strip_prefix(':').unwrap_or(kind));
                 let (group, terms) = match kind.as_ref() {
                     "minecraft:inverted" => (
@@ -333,7 +398,7 @@ fn bind_condition(
                     }
                     leaf => {
                         values.push(BoundCondition::new(
-                            bind_leaf(leaf, value, types)?,
+                            bind_leaf(leaf, value, generation, sources)?,
                             Vec::new(),
                         ));
                         continue;
@@ -343,6 +408,7 @@ fn bind_condition(
                 pending.extend(terms.iter().rev().map(Work::Visit));
             }
             Work::FinishReference(id) => {
+                visiting.remove(&id);
                 bound.insert(id, values.last().expect("bound predicate").clone());
             }
             Work::FinishGroup(group, count) => {
@@ -354,13 +420,12 @@ fn bind_condition(
     Ok(values.pop().expect("bound root condition"))
 }
 
-/// A leaf of a `player` predicate: one this evaluator answers, any other vanilla condition
-/// (the shared loot evaluator tests it), or a mod's registered kind. Only a kind that is none of
-/// these is refused, as vanilla's codec refuses an unknown type.
+/// A `player` leaf bound inline against the data generation: answered kinds keep their JSON, the rest run on the loot evaluator.
 fn bind_leaf(
     kind: &str,
     value: &Value,
-    types: &sunrise_world::loot::types::Types,
+    generation: &LootGeneration,
+    sources: &dyn GenerationSources,
 ) -> Result<BoundConditionKind, String> {
     const ANSWERED: [&str; 7] = [
         "minecraft:entity_scores",
@@ -371,29 +436,23 @@ fn bind_leaf(
         "minecraft:match_tool",
         "minecraft:weather_check",
     ];
+    let mut condition = value.clone();
+    condition["type"] = Value::String(kind.to_owned());
+    let node = generation
+        .bind_inline(
+            InlineKind::Condition,
+            &condition,
+            sources,
+            "conditions.player",
+        )
+        .map_err(|error| error.to_string())?;
     if ANSWERED.contains(&kind) {
         return Ok(BoundConditionKind::Leaf {
             kind: kind.to_owned(),
             data: value.clone(),
         });
     }
-    if sunrise_world::loot::types::is_vanilla_condition(kind) {
-        let mut condition = value.clone();
-        condition["type"] = Value::String(kind.to_owned());
-        return Ok(BoundConditionKind::Loot(condition));
-    }
-    match types
-        .bind_registered_condition(kind, value, "conditions.player")
-        .map_err(|error| error.to_string())?
-    {
-        Some(entry) => Ok(BoundConditionKind::Registered(Arc::new(
-            RegisteredCondition {
-                kind: kind.to_owned(),
-                entry,
-            },
-        ))),
-        None => Err(format!(
-            "conditions.player: condition type {kind} is not supported in an advancement"
-        )),
-    }
+    LootLeaf::new(node)
+        .map(|leaf| BoundConditionKind::Loot(Arc::new(leaf)))
+        .ok_or_else(|| format!("conditions.player: {kind} did not bind as a condition"))
 }

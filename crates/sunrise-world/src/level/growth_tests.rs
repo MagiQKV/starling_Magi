@@ -4,6 +4,7 @@
 use super::*;
 use crate::{chunk::BlockState, worldgen::generator::GeneratorData, worldgen::live::LiveFeatures};
 use std::{collections::HashMap, sync::OnceLock};
+use sunrise_core::random::LegacyRandom;
 
 struct Fixture {
     registry: &'static BlockRegistry,
@@ -39,7 +40,7 @@ fn fixture() -> &'static Fixture {
 struct Level {
     blocks: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     events: Vec<LevelEvent>,
     biome: &'static str,
     day: i64,
@@ -67,7 +68,7 @@ impl LevelAccess for Level {
     fn is_loaded(&self, _pos: BlockPos) -> bool {
         true
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -115,7 +116,7 @@ impl World {
             level: Level {
                 blocks: HashMap::new(),
                 air: f.behaviours.air(),
-                random: LegacyRandom::new(seed),
+                random: LevelRandom::for_level(LegacyRandom::new(seed)),
                 events: Vec::new(),
                 biome: "minecraft:plains",
                 day: 6000,
@@ -230,7 +231,7 @@ fn a_tree_with_bees_fills_its_nest() {
         panic!("one block entity: {:?}", w.level.block_entities);
     };
     assert_eq!(w.name(*at), "minecraft:bee_nest");
-    let Some(sunrise_core::nbt::Tag::List(bees)) = nbt.get(&"bees".into()) else {
+    let Some(sunrise_core::nbt::Tag::List(bees)) = nbt.get_str("bees") else {
         panic!("bees: {nbt:?}");
     };
     assert!(
@@ -357,7 +358,7 @@ fn bone_meal_answers_a_mod_blocks_three_questions() {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.inner.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -374,8 +375,14 @@ fn bone_meal_answers_a_mod_blocks_three_questions() {
             self.rolls.push((pos, state));
             self.success
         }
-        fn perform_bonemeal(&mut self, _ticks: &mut Ticks, pos: BlockPos, state: BlockStateId) {
+        fn perform_bonemeal(
+            &mut self,
+            _ticks: &mut Ticks,
+            pos: BlockPos,
+            state: BlockStateId,
+        ) -> Option<bool> {
             self.performed.push((pos, state));
+            Some(true)
         }
     }
     let f = fixture();
@@ -497,6 +504,137 @@ fn bone_meal_answers_a_mod_blocks_three_questions() {
     let refused = b.is_valid_bonemeal_target(&mut level, pos, false);
     assert!(!b.grow_crop(&mut level, &mut w.ticks, pos, Some(refused)));
     assert_eq!(level.asks.get(), 2);
+}
+
+fn grew_with_effect(events: &[LevelEvent]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, LevelEvent::LevelEvent { id: 1505, .. }))
+}
+
+/// A direct `performBonemeal` advances a sapling on every seed (its roll fails 55% of them) and draws no random or level event 1505.
+#[test]
+#[ignore = "daily"]
+fn perform_bonemeal_grows_a_sapling_without_the_roll_or_the_growth_effect() {
+    use sunrise_core::random::RandomSource as _;
+    let f = fixture();
+    let b = &f.behaviours;
+    let pos = BlockPos::new(0, 64, 0);
+    let mut roll_failures = 0;
+    for seed in 0..32 {
+        let mut meal = World::new(f, seed);
+        meal.floor("grass_block", 4);
+        let sapling = meal.id("oak_sapling", &[("stage", "0")]);
+        meal.put(pos, sapling);
+        assert!(meal.bone_meal(pos), "bone meal takes the sapling");
+        roll_failures += i32::from(meal.level.block_state(pos) == sapling);
+
+        let mut w = World::new(f, seed);
+        w.floor("grass_block", 4);
+        w.put(pos, sapling);
+        assert!(b.perform_bonemeal(&mut w.level, &mut w.ticks, pos));
+        assert_eq!(
+            w.level.block_state(pos),
+            w.id("oak_sapling", &[("stage", "1")]),
+            "seed {seed}: performBonemeal advances the sapling whatever the roll says"
+        );
+        assert!(!grew_with_effect(&w.level.events), "seed {seed}");
+        let mut untouched = LevelRandom::for_level(LegacyRandom::new(seed));
+        assert_eq!(
+            w.level.random.next_int_bound(1 << 20).unwrap_or(-1),
+            untouched.next_int_bound(1 << 20).unwrap_or(-1),
+            "seed {seed}: no random drawn for the roll"
+        );
+    }
+    assert!(roll_failures > 0, "the roll fails on some of these seeds");
+}
+
+/// A direct `performBonemeal` never asks validity: a mod's grower decides (and may have failed to run), else the template grows.
+#[test]
+#[ignore = "daily"]
+fn perform_bonemeal_runs_a_mod_blocks_growth_alone() {
+    struct Grower<'a> {
+        inner: &'a mut Level,
+        ran: Option<bool>,
+        asked: std::cell::Cell<u32>,
+        rolls: u32,
+        performed: Vec<(BlockPos, BlockStateId)>,
+    }
+    impl crate::level::BlockEntityNeighbors for Grower<'_> {}
+    impl LevelAccess for Grower<'_> {
+        fn day_time(&self) -> i64 {
+            self.inner.day_time()
+        }
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.inner.block_state(pos)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            self.inner.set_raw(pos, state)
+        }
+        fn is_loaded(&self, pos: BlockPos) -> bool {
+            self.inner.is_loaded(pos)
+        }
+        fn random(&mut self) -> &mut LevelRandom {
+            self.inner.random()
+        }
+        fn game_time(&self) -> i64 {
+            self.inner.game_time()
+        }
+        fn emit(&mut self, event: LevelEvent) {
+            self.inner.emit(event);
+        }
+        fn is_valid_bonemeal_target(&self, _pos: BlockPos, _state: BlockStateId) -> Option<bool> {
+            self.asked.set(self.asked.get() + 1);
+            Some(false)
+        }
+        fn is_bonemeal_success(&mut self, _pos: BlockPos, _state: BlockStateId) -> bool {
+            self.rolls += 1;
+            true
+        }
+        fn perform_bonemeal(
+            &mut self,
+            _ticks: &mut Ticks,
+            pos: BlockPos,
+            state: BlockStateId,
+        ) -> Option<bool> {
+            if self.ran.is_some() {
+                self.performed.push((pos, state));
+            }
+            self.ran
+        }
+    }
+    let f = fixture();
+    let b = &f.behaviours;
+    let mut w = World::new(f, 1);
+    w.floor("stone", 4);
+    let pos = BlockPos::new(0, 64, 0);
+    let stone = w.id("stone", &[]);
+    let crop = w.id("wheat", &[("age", "0")]);
+    let run = |w: &mut World, state: BlockStateId, ran: Option<bool>| {
+        w.put(pos, state);
+        let mut level = Grower {
+            inner: &mut w.level,
+            ran,
+            asked: std::cell::Cell::new(0),
+            rolls: 0,
+            performed: Vec::new(),
+        };
+        let done = b.perform_bonemeal(&mut level, &mut w.ticks, pos);
+        assert_eq!(level.asked.get(), 0, "performBonemeal asks no validity");
+        assert_eq!(level.rolls, 0, "performBonemeal rolls nothing");
+        (done, level.performed)
+    };
+    // A block nothing in Sunrise bonemeals: the mod's grower makes it grow, and only if one ran.
+    assert_eq!(run(&mut w, stone, Some(true)), (true, vec![(pos, stone)]));
+    assert_eq!(run(&mut w, stone, Some(false)), (false, vec![(pos, stone)]));
+    assert_eq!(run(&mut w, stone, None), (false, Vec::new()));
+    // A mod grower that did not run does not fall back to the template.
+    assert_eq!(run(&mut w, crop, Some(false)), (false, vec![(pos, crop)]));
+    assert_eq!(w.level.block_state(pos), crop);
+    // No mod grower: the crop performs its own.
+    assert_eq!(run(&mut w, crop, None), (true, Vec::new()));
+    assert_ne!(w.level.block_state(pos), crop, "the crop grew");
+    assert!(!grew_with_effect(&w.level.events));
 }
 
 #[test]

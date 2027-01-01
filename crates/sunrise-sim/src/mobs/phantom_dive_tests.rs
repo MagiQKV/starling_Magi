@@ -5,6 +5,7 @@
 //! skips.
 use super::*;
 use crate::health::TestLevel;
+use crate::mobs::TestMob;
 use crate::mobs::world::{test_player, with_built_test_world};
 use std::sync::Arc;
 
@@ -19,19 +20,30 @@ fn dive_ages(ticks: i32) -> Option<(i32, Vec<i32>)> {
             let mut w = w.clone();
             w.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
             let kind = Arc::new(types.types["minecraft:phantom"].clone());
-            let mut m = Mob::new(1, kind, Vec3::new(0.5, 74.0, 0.5), 0.0);
-            register(&mut m);
+            let mut t = TestMob::new(1, kind, Vec3::new(0.5, 74.0, 0.5), 0.0);
+            let TestMob {
+                mob: m,
+                base,
+                synced,
+            } = &mut t;
+            register(m);
             m.persistent = true;
             let mut test_level = TestLevel::new(1);
             let mut events = Vec::new();
             let (mut started, mut swoops, mut was) = (None, Vec::new(), false);
             for _ in 0..ticks {
-                crate::mobs::ai::tick(&mut m, &w, &mut test_level.level(), &mut events);
+                let old_pos = m.server_old().pos;
+                let mut turn = crate::mobs::MobTurn {
+                    mob: &mut *m,
+                    base: &mut *base,
+                    synced: &mut *synced,
+                };
+                crate::mobs::ai::tick(&mut turn, old_pos, &w, &mut test_level.level(), &mut events);
                 if started.is_none() && m.ai.goals.is_running("AttackStrategy") {
-                    started = Some(m.age as i32);
+                    started = Some(base.tick_count as i32);
                 }
                 if m.extra.flag && !was {
-                    swoops.push(m.age as i32);
+                    swoops.push(base.tick_count as i32);
                 }
                 was = m.extra.flag;
             }
@@ -82,8 +94,13 @@ fn a_bite_is_level_event_1039_at_the_phantoms_block_unless_it_is_silent() {
             let mut w = w.clone();
             w.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
             let kind = Arc::new(types.types["minecraft:phantom"].clone());
-            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-            register(&mut m);
+            let mut t = TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let TestMob {
+                mob: m,
+                base,
+                synced,
+            } = &mut t;
+            register(m);
             m.ai.target = Some(Who::Player);
             m.extra.flag = true;
             let mut test_level = TestLevel::new(0);
@@ -91,24 +108,28 @@ fn a_bite_is_level_event_1039_at_the_phantoms_block_unless_it_is_silent() {
                 scared: false,
                 cat_search: 0,
             };
-            let mut bite = |m: &mut Mob| {
-                let mut events = Vec::new();
-                let mut cx = Cx {
-                    w: &w,
-                    level: &mut test_level.level(),
-                    events: &mut events,
+            let mut bite =
+                |m: &mut Mob, base: &mut EntityBase, synced: &mut crate::mobs::MobSyncedWork| {
+                    let mut events = Vec::new();
+                    let mut cx = Cx {
+                        w: &w,
+                        base,
+                        synced,
+                        level: &mut test_level.level(),
+                        events: &mut events,
+                    };
+                    sweep.tick(m, &mut cx);
+                    events
                 };
-                sweep.tick(m, &mut cx);
-                events
-            };
-            let loud = bite(&mut m);
+            let loud = bite(&mut *m, &mut *base, &mut *synced);
             m.extra.flag = true;
-            m.silent = true;
-            let quiet = bite(&mut m);
+            synced.set_silent(true);
+            let quiet = bite(&mut *m, &mut *base, &mut *synced);
+            let at = base.position();
             let block = [
-                m.core.position.x.floor() as i32,
-                m.core.position.y.floor() as i32,
-                m.core.position.z.floor() as i32,
+                at.x.floor() as i32,
+                at.y.floor() as i32,
+                at.z.floor() as i32,
             ];
             outcomes = Some((loud, quiet, block));
         },

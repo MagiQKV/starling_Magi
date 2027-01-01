@@ -1,4 +1,6 @@
 use super::*;
+use crate::store::base::{BaseFlags, EntityBase};
+use crate::store::entity_store::SyncBits;
 
 impl Mob {
     /// Short `LivingEntity.knockback` entry, delegating to the full entry with
@@ -10,6 +12,8 @@ impl Mob {
     #[sunrise_mod_api_macros::replaceable]
     pub fn knockback(
         &mut self,
+        base: &mut EntityBase,
+        synced: &mut MobSyncedWork,
         level: &mut DamageLevel<'_>,
         power: f64,
         xd: f64,
@@ -17,7 +21,7 @@ impl Mob {
         source: &Damage,
         damage: f32,
     ) -> bool {
-        self.knockback_full(level, power, xd, zd, source, damage, false)
+        self.knockback_full(base, synced, level, power, xd, zd, source, damage, false)
     }
     /// `getAttributeValue(KNOCKBACK_RESISTANCE)` at the time of the push: the mob's attribute as
     /// it stands now, with the modifiers its gear granted at the last equipment check
@@ -40,6 +44,8 @@ impl Mob {
     #[sunrise_mod_api_macros::replaceable]
     pub fn knockback_full(
         &mut self,
+        base: &mut EntityBase,
+        synced: &mut MobSyncedWork,
         level: &mut DamageLevel<'_>,
         power: f64,
         xd: f64,
@@ -54,6 +60,8 @@ impl Mob {
         {
             sulfur_cube::knockback(
                 self,
+                base,
+                synced,
                 (xd, zd),
                 source.from,
                 damage,
@@ -70,20 +78,20 @@ impl Mob {
             x: xd,
             z: zd,
         };
-        let pushed = crate::health::Hurting::Mob(self, source);
+        let pushed = crate::health::Hurting::Mob(self, base, synced.read(), source);
         if level.knockback_canceled(pushed, &mut knock) {
             return false;
         }
         let resistance = self.knockback_resistance();
         if !knock.apply(
-            &mut self.core.velocity,
+            &mut base.velocity,
             resistance,
-            self.ground.on_ground,
+            base.flags.contains(BaseFlags::ON_GROUND),
             &mut self.random,
         ) {
             return false;
         }
-        self.needs_sync = true;
+        synced.request_sync(SyncBits::NEEDS);
         true
     }
 }

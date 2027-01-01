@@ -4,10 +4,10 @@ use super::*;
 use crate::mobs::world::{test_player, with_test_world};
 use std::sync::Arc;
 
-fn enderman() -> Mob {
+fn enderman() -> crate::mobs::TestMob {
     let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
     kind.species = Species::Enderman;
-    let mut m = Mob::new(1, Arc::new(kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
+    let mut m = crate::mobs::TestMob::new(1, Arc::new(kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
     m.attrs.follow_range = 64.0;
     m
 }
@@ -21,12 +21,12 @@ fn look_goal() -> LookForPlayer {
 }
 
 /// A survival player at `at` looking straight away from the enderman (no stare).
-fn world_with_player<'a>(w: &MobWorld<'a>, m: &Mob, at: Vec3) -> MobWorld<'a> {
+fn world_with_player<'a>(w: &MobWorld<'a>, m: &crate::mobs::TestMob, at: Vec3) -> MobWorld<'a> {
     let mut world = w.clone();
     let mut p = test_player(at);
     let (dx, dz) = (
-        p.position.x - m.core.position.x,
-        p.position.z - m.core.position.z,
+        p.position.x - m.base.position().x,
+        p.position.z - m.base.position().z,
     );
     let len = (dx * dx + dz * dz).sqrt();
     p.look = [dx / len, 0.0, dz / len];
@@ -35,19 +35,21 @@ fn world_with_player<'a>(w: &MobWorld<'a>, m: &Mob, at: Vec3) -> MobWorld<'a> {
 }
 
 /// Whether the look goal starts this tick.
-fn look_goal_starts(m: &mut Mob, world: &MobWorld) -> bool {
+fn look_goal_starts(m: &mut crate::mobs::TestMob, world: &MobWorld) -> bool {
     m.ai.goals.add(1, look_goal());
     let mut lr = crate::health::TestLevel::new(0);
     let mut events = Vec::new();
     let mut cx = Cx {
+        base: &mut m.base,
+        synced: &mut m.synced,
         w: world,
         level: &mut lr.level(),
         events: &mut events,
     };
-    let mut goals = std::mem::take(&mut m.ai.goals);
-    goals.tick(m, &mut cx);
+    let mut goals = std::mem::take(&mut m.mob.ai.goals);
+    goals.tick(&mut m.mob, &mut cx);
     let running = goals.is_running("LookForPlayer");
-    m.ai.goals = goals;
+    m.mob.ai.goals = goals;
     running
 }
 
@@ -64,11 +66,23 @@ fn an_angry_enderman_takes_its_player_back_on_sight_without_a_stare() {
         let world = world_with_player(w, &m, Vec3::new(6.5, 64.0, 0.5));
         let mut events = Vec::new();
         m.ai.target = Some(Who::Player);
-        ai_step(&mut m, &world, &mut events);
+        ai_step(
+            &mut m.mob,
+            &mut m.base,
+            m.synced.read(),
+            &world,
+            &mut events,
+        );
         let held = (m.extra.angry_at, m.extra.anger);
         m.ai.target = None;
         for _ in 0..10 {
-            ai_step(&mut m, &world, &mut events);
+            ai_step(
+                &mut m.mob,
+                &mut m.base,
+                m.synced.read(),
+                &world,
+                &mut events,
+            );
         }
         let after_loss = (m.extra.angry_at, m.extra.anger);
         let angry_retargets = look_goal_starts(&mut m, &world);
@@ -102,7 +116,13 @@ fn an_enderman_calms_down_when_its_anger_runs_out() {
         let world = world_with_player(w, &m, Vec3::new(6.5, 64.0, 0.5));
         m.extra.angry_at = Some(Who::Player);
         m.extra.anger = 1;
-        ai_step(&mut m, &world, &mut Vec::new());
+        ai_step(
+            &mut m.mob,
+            &mut m.base,
+            m.synced.read(),
+            &world,
+            &mut Vec::new(),
+        );
         out = Some((m.extra.angry_at, look_goal_starts(&mut m, &world)));
     }) {
         return;
@@ -127,11 +147,13 @@ fn an_enderman_keeps_a_target_beyond_its_follow_range() {
         let mut lr = crate::health::TestLevel::new(0);
         let mut events = Vec::new();
         let mut cx = Cx {
+            base: &mut m.base,
+            synced: &mut m.synced,
             w: &world,
             level: &mut lr.level(),
             events: &mut events,
         };
-        out = Some(look_goal().can_continue(&mut m, &mut cx));
+        out = Some(look_goal().can_continue(&mut m.mob, &mut cx));
     }) {
         return;
     }

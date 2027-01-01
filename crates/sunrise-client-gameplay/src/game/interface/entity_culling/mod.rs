@@ -3,7 +3,7 @@
 use super::particle_culling::section_scene;
 use super::{
     Vertex,
-    entity_client::{RenderEntity, RenderEntityBounds},
+    entity_client::RenderEntityBounds,
     occlusion_culling::{AsyncOcclusionCuller, opaque},
 };
 use sunrise_client::graphics::EntityCullingMode;
@@ -14,13 +14,14 @@ pub(in crate::game) use sunrise_client_gameplay::entity_occlusion::{
 };
 use sunrise_client_gameplay::occlusion_culling::QuerySource;
 use sunrise_core::geometry::{Aabb, Vec3};
+use sunrise_sim::store::key::EntityKey;
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    pub fn prepare_entity_culling(&mut self) {
+    pub fn prepare_entity_culling(&mut self, lp: &mut crate::game::ClientTurn) {
         // The mods' render hooks: whether any listens this frame, and no entity canceled yet.
         super::native_mob_draw::begin_entity_frame();
-        self.extract_local_player_vehicle();
+        self.extract_local_player_vehicle(lp);
         // Spans tell the pack's passes which entities are hidden; without them, nothing changes.
         self.client.occlusion.0.shadow_casters =
             match (&self.client.renderer.0, &self.client.pack_ids) {
@@ -34,14 +35,18 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game::client_side) fn cull_entity_vertices(
         &self,
+        lp: &crate::game::client_side::ClientTurn,
         vertices: &mut Vec<Vertex>,
         start: usize,
     ) -> bool {
-        let hidden = self.occlusion_hidden(Some(vertices), start, None);
-        if hidden
-            && !(self.client.occlusion.0.shadow_casters.0
-                && self.hide_spans_from(start, vertices.len()))
-        {
+        let hidden = self.occlusion_hidden(lp, Some(vertices), start, None);
+        let kept_hidden = hidden
+            && self.client.occlusion.0.shadow_casters.0
+            && self.hide_spans_from(start, vertices.len());
+        if hidden {
+            crate::game::native_block_entity_draw::hide_additive(&mut vertices[start..]);
+        }
+        if hidden && !kept_hidden {
             if self.client.settings.sunrise.entity_culling == EntityCullingMode::Asynchronous
                 && let Some(culler) = &self.client.occlusion.0.async_culler
             {
@@ -54,11 +59,12 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game::client_side) fn cull_entity_camera_bounds(
         &self,
+        lp: &crate::game::client_side::ClientTurn,
         lo: glam::Vec3,
         hi: glam::Vec3,
     ) -> bool {
         if self.client.occlusion.0.occlusion_hidden_camera_bounds(
-            &section_scene!(self),
+            &section_scene!(lp; self),
             self.client.settings.sunrise.entity_culling,
             lo,
             hi,
@@ -74,38 +80,85 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Pre-model visibility hook for dynamic block-entity geometry.
-    pub(in crate::game::client_side) fn block_entity_occluded(&self, bounds: Aabb) -> bool {
-        self.occlusion_hidden(None, 0, Some(bounds))
+    pub(in crate::game::client_side) fn block_entity_occluded(
+        &self,
+        lp: &crate::game::client_side::ClientTurn,
+        bounds: Aabb,
+    ) -> bool {
+        self.occlusion_hidden(lp, None, 0, Some(bounds))
     }
 
     /// Cull from the shared entity AABB before generating its model vertices.
-    pub(in crate::game) fn entity_cull_decision<T: RenderEntityBounds>(
+    pub(in crate::game) fn entity_cull_decision(
         &self,
-        entity: &T,
+        lp: &crate::game::client_side::ClientTurn,
+        key: EntityKey,
         alpha: f64,
     ) -> EntityCullDecision {
-        self.entity_cull_decision_in_bounds(entity, entity.render_bounds(alpha))
+        let Some(bounds) = self.replica_cull_bounds(lp, key, alpha) else {
+            return EntityCullDecision::Hidden;
+        };
+        self.entity_cull_decision_in_bounds(lp, key, bounds)
+    }
+
+    /// Vanilla `getBoundingBoxForCulling` at the replica's interpolated render position.
+    fn replica_cull_bounds(
+        &self,
+        lp: &crate::game::client_side::ClientTurn,
+        key: EntityKey,
+        alpha: f64,
+    ) -> Option<Aabb> {
+        let base = self.client.replica_store.base(key)?;
+        let at = self
+            .client
+            .replicas
+            .live_pose(key)?
+            .old_pos
+            .lerp(base.position(), alpha);
+        let bodies = &lp.common.lv.bodies;
+        bodies
+            .armor_stands
+            .get(key)
+            .map(|b| b.render_bounds(at))
+            .or_else(|| bodies.items.get(key).map(|b| b.render_bounds(at)))
+            .or_else(|| bodies.boats.get(key).map(|b| b.render_bounds(at)))
+            .or_else(|| bodies.carts.get(key).map(|b| b.render_bounds(at)))
+            .or_else(|| bodies.item_frames.get(key).map(|b| b.render_bounds(at)))
+            .or_else(|| bodies.paintings.get(key).map(|b| b.render_bounds(at)))
+            .or_else(|| bodies.cushions.get(key).map(|b| b.render_bounds(at)))
+            .or_else(|| {
+                let shift = at.subtract(base.position());
+                self.client
+                    .replica_store
+                    .bounds(key)
+                    .map(|b| b.move_by(shift))
+            })
     }
 
     /// Cull from a renderer-computed envelope when the rendered transform has
     /// extra offsets or model geometry that the entity type alone cannot see.
-    pub(in crate::game::client_side) fn entity_cull_decision_in_bounds<T: RenderEntity>(
+    pub(in crate::game::client_side) fn entity_cull_decision_in_bounds(
         &self,
-        entity: &T,
+        lp: &crate::game::client_side::ClientTurn,
+        key: EntityKey,
         render_bounds: Aabb,
     ) -> EntityCullDecision {
+        let wire = self.client.replicas.wire_of_key(key);
         if self.client.settings.sunrise.entity_culling == EntityCullingMode::Off
             || self.client.occlusion.0.shadow_casters.0
-            || entity.render_glowing(self)
+            || wire.is_some_and(|w| self.tracked_entity_glowing(w.get()))
         {
             return EntityCullDecision::Bypass;
         }
+        let Some(wire) = wire else {
+            return EntityCullDecision::Hidden;
+        };
         // `render_bounds` is already the conservative model and animation
         // envelope. Only cover f32 vertex rounding here; another half-block
         // would make coarse walls falsely visible and force mesh generation.
         let margin = Vec3::new(1.0e-4, 1.0e-4, 1.0e-4);
         let bounds = render_bounds.inflate(margin);
-        let scene = section_scene!(self);
+        let scene = section_scene!(lp; self);
         if self
             .client
             .occlusion
@@ -150,7 +203,7 @@ impl crate::game::ClientGame<'_> {
                 let Some(query) = culler.query_entity_bounds(bounds) else {
                     return EntityCullDecision::CheckVertices;
                 };
-                culler.sample_entity_aabb(entity.render_id(), &query);
+                culler.sample_entity_aabb(wire.get(), &query);
                 match culler.query_result(&query, QuerySource::EntityAabb) {
                     Some((false, _)) => EntityCullDecision::CheckVertices,
                     Some((true, Some(proof)))
@@ -175,29 +228,35 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Refine an AABB-visible result with the exact bounds of the rendered mesh.
-    pub(in crate::game) fn finish_entity_occlusion<T: RenderEntity>(
+    pub(in crate::game) fn finish_entity_occlusion(
         &self,
+        lp: &crate::game::client_side::ClientTurn,
         decision: EntityCullDecision,
-        entity: &T,
+        key: EntityKey,
         vertices: &mut Vec<Vertex>,
         start: usize,
     ) {
         if decision.checks_vertices()
             && !self.client.occlusion.0.shadow_casters.0
-            && !entity.render_glowing(self)
+            && !self
+                .client
+                .replicas
+                .wire_of_key(key)
+                .is_some_and(|w| self.tracked_entity_glowing(w.get()))
         {
-            self.cull_entity_vertices(vertices, start);
+            self.cull_entity_vertices(lp, vertices, start);
         }
     }
 
     fn occlusion_hidden(
         &self,
+        lp: &crate::game::client_side::ClientTurn,
         vertices: Option<&[Vertex]>,
         start: usize,
         bounds: Option<Aabb>,
     ) -> bool {
         self.client.occlusion.0.occlusion_hidden(
-            &section_scene!(self),
+            &section_scene!(lp; self),
             self.client.settings.sunrise.entity_culling,
             vertices,
             start,
@@ -233,6 +292,31 @@ impl crate::game::ClientGame<'_> {
             self.client.settings.entity_distance,
         )
     }
+    /// `shouldRenderAtSqrDistance` (see `entity_occlusion.rs`) from the current position `at`: 64 times `edge` (the box's mean edge) times `scale`; the vehicle the player rides always draws (`isEntityVisible`, see `item_draw.rs`). One gate for a body's model, shadow and flames.
+    pub(in crate::game) fn within_render_distance(
+        &self,
+        wire: u32,
+        at: Vec3,
+        edge: f64,
+        scale: f64,
+        camera: glam::DVec3,
+    ) -> bool {
+        let range = edge * 64.0 * scale;
+        let d = glam::DVec3::new(at.x, at.y, at.z) - camera;
+        self.local_vehicle() == Some(wire) || d.length_squared() < range * range
+    }
+}
+
+/// A living body's box edge for [`crate::game::ClientGame::within_render_distance`]: `(w + h + w) / 3`, ten times for a player (`RemotePlayer.shouldRenderAtSqrDistance`).
+#[cfg(feature = "client")]
+pub(in crate::game) fn living_render_edge(mob: &sunrise_sim::mobs::Mob) -> f64 {
+    let (w, h, _) = mob.dims();
+    let edge = (w + h + w) / 3.0;
+    if &*mob.kind.id == "minecraft:player" {
+        edge * 10.0
+    } else {
+        edge
+    }
 }
 
 #[cfg(feature = "client")]
@@ -241,11 +325,12 @@ impl crate::game::ClientGame<'_> {
     /// always render; inside build height they wait for a compiled section past the fade gate.
     pub(in crate::game::client_side) fn entity_section_visible(
         &self,
+        lp: &crate::game::ClientTurn,
         position: glam::DVec3,
         now: std::time::Instant,
     ) -> bool {
         let block = position.floor().as_ivec3().to_array();
-        if !self.common.world.shape.contains_y(block[1]) {
+        if !lp.common.lv.world.shape.contains_y(block[1]) {
             return true;
         }
         self.client.renderer.0.as_ref().is_none_or(|renderer| {
@@ -302,7 +387,11 @@ impl crate::game::ClientGame<'_> {
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    pub(in crate::game::client_side) fn prepare_occlusion_culling(&mut self, camera: glam::DVec3) {
+    pub(in crate::game::client_side) fn prepare_occlusion_culling(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        camera: glam::DVec3,
+    ) {
         self.client.occlusion.0.section_camera = None;
         self.client.occlusion.0.section_visibility_valid = false;
         let entity_mode = self.client.settings.sunrise.entity_culling;
@@ -310,8 +399,8 @@ impl crate::game::ClientGame<'_> {
         let eligible = requested
             // Packs can replace opaque models, so their terrain is not a safe occluder.
             && self.model_packs_are_vanilla()
-            && self.common.player.is_some()
-            && !self.common.spectator();
+            && lp.common.pl.player.is_some()
+            && !self.common.spectator(&lp.common);
         if !eligible {
             self.client.occlusion.0.sync_culler = None;
             self.client.occlusion.0.async_culler = None;
@@ -321,14 +410,14 @@ impl crate::game::ClientGame<'_> {
         let at = camera.to_array().map(sunrise_core::mth::floor);
         self.client.occlusion.0.section_camera = Some((
             at[0] >> 4,
-            (at[1] >> 4) - (self.common.world.bottom_y() >> 4),
+            (at[1] >> 4) - (lp.common.lv.world.bottom_y() >> 4),
             at[2] >> 4,
         ));
         let camera_facts = self
             .common
             .res
             .facts()
-            .get(self.common.world.block(at[0], at[1], at[2]));
+            .get(lp.common.lv.world.block(at[0], at[1], at[2]));
         if opaque(camera_facts) {
             self.client.occlusion.0.sync_culler = None;
             self.client.occlusion.0.async_culler = None;
@@ -355,7 +444,7 @@ impl crate::game::ClientGame<'_> {
                 }
             }
             if let Some(culler) = &mut self.client.occlusion.0.async_culler {
-                culler.begin_frame(camera, &self.common.world);
+                culler.begin_frame(camera, &lp.common.lv.world);
             }
         } else {
             self.client.occlusion.0.async_culler = None;
@@ -367,9 +456,12 @@ impl crate::game::ClientGame<'_> {
             .then(|| OcclusionCuller::new(camera.to_array(), 8_192));
     }
 
-    pub(in crate::game::client_side) fn finish_async_occlusion_culling(&mut self) {
+    pub(in crate::game::client_side) fn finish_async_occlusion_culling(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if let Some(culler) = &mut self.client.occlusion.0.async_culler {
-            culler.finish_frame(&self.common.world, self.common.res.facts());
+            culler.finish_frame(&lp.common.lv.world, self.common.res.facts());
         }
     }
 }
@@ -382,7 +474,8 @@ mod precheck_envelope_tests {
     use sunrise_client::mobs::render;
     use sunrise_client::mobs_render::{ClientMobData, ClientMobModels, ClientMobRender};
     use sunrise_core::geometry::Vec3;
-    use sunrise_sim::mobs::{Mob, MobTypes, Species};
+    use sunrise_sim::mobs::{Mob, MobSyncedWork, MobTypes, OldLiving, Species};
+    use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
     #[test]
     fn vanilla_models_and_animations_stay_inside_the_precheck_envelope() {
@@ -405,12 +498,27 @@ mod precheck_envelope_tests {
         let mut checked = 0;
         for kind in types.types.values() {
             for sample in 0..12 {
-                let mut mob = Mob::new(1, Arc::new(kind.clone()), Vec3::new(1.5, 64.0, 3.25), 37.0);
-                mob.previous = Vec3::new(1.25, 64.25, 3.0);
-                mob.age = sample * 37;
+                let yaw = 37.0;
+                let mut mob = Mob::new(Arc::new(kind.clone()), yaw);
+                let mut base = EntityBase::new(
+                    mod_api::EntityId::new(1).unwrap(),
+                    mob.kind.type_key,
+                    [0, 0, 0, 1],
+                    Vec3::new(1.5, 64.0, 3.25),
+                    DEFAULT_MAX_AIR,
+                );
+                // The probe's own previous-tick pose: a step back, unturned since spawn.
+                let old = OldLiving {
+                    pos: Vec3::new(1.25, 64.25, 3.0),
+                    yaw,
+                    pitch: 0.0,
+                    head_yaw: yaw,
+                    body_yaw: yaw,
+                };
+                base.tick_count = sample * 37;
                 mob.limb_speed = 0.8;
                 mob.limb_position = sample as f32 * 1.7;
-                mob.head_pitch = if sample % 2 == 0 { 85.0 } else { -85.0 };
+                base.pitch = if sample % 2 == 0 { 85.0 } else { -85.0 };
                 mob.extra.age = if sample >= 6 { -100 } else { 0 };
                 mob.death_time = if sample % 3 == 0 { 10 } else { 0 };
                 mob.extra.flag = sample % 2 == 0;
@@ -427,11 +535,14 @@ mod precheck_envelope_tests {
                     }
                     _ => mob.extra.size,
                 };
+                let mut synced = MobSyncedWork::for_mob(&mob, None);
                 if sample % 3 == 1 {
-                    mob.custom_name = Some("Dinnerbone".into());
+                    synced.set_custom_name(Some(sunrise_sim::store::synced::types::SlotComponent(
+                        sunrise_core::nbt::Tag::String("Dinnerbone".into()),
+                    )));
                 }
                 for partial in [0.0, 0.4, 1.0] {
-                    let bounds = mob_render_bounds(&mob, &models, f64::from(partial))
+                    let bounds = mob_render_bounds(&mob, synced.read(), &models, base.position())
                         .unwrap_or_else(|| panic!("missing visual for {}", kind.id));
                     let lo = bounds.min_position();
                     let hi = bounds.max_position();
@@ -440,6 +551,9 @@ mod precheck_envelope_tests {
                     let mut vertices = Vec::new();
                     render::render_with(
                         &mob,
+                        &base,
+                        old,
+                        synced.read(),
                         partial,
                         camera,
                         &|_| Some([0.0, 0.0, 1.0, 1.0]),

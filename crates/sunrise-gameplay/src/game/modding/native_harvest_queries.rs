@@ -8,34 +8,40 @@ use sunrise_world::registry::BlockStateId;
 impl ServerGame<'_> {
     pub(in crate::game) fn server_player_destroy_progress(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         level: LevelRef,
         pos: [i32; 3],
         state: BlockStateId,
     ) -> Option<f32> {
-        if self.native_level_world(level).is_none() || level.dimension() != self.common.dim.key() {
+        if self.native_level_world(lp, level).is_none()
+            || level.dimension() != lp.common.lv.dim().key()
+        {
             return None;
         }
         let mut answer = None;
-        self.native_as_player_handle(player, |game| {
-            answer = Some(game.destroy_progress_for(pos, state));
+        self.native_as_player_handle(lp, player, |game, lp| {
+            answer = Some(game.destroy_progress_for(lp, pos, state));
         });
         answer
     }
 
     pub(in crate::game) fn server_player_has_correct_tool_for_drops(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         level: LevelRef,
         pos: [i32; 3],
         state: BlockStateId,
     ) -> Option<bool> {
-        if self.native_level_world(level).is_none() || level.dimension() != self.common.dim.key() {
+        if self.native_level_world(lp, level).is_none()
+            || level.dimension() != lp.common.lv.dim().key()
+        {
             return None;
         }
         let mut answer = None;
-        self.native_as_player_handle(player, |game| {
-            answer = Some(game.acting_can_harvest(pos, state));
+        self.native_as_player_handle(lp, player, |game, lp| {
+            answer = Some(game.acting_can_harvest(lp, pos, state));
         });
         answer
     }

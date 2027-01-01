@@ -9,6 +9,7 @@ use sunrise_gameplay_common::game::GameGameExt1;
 use sunrise_gameplay_common::game::commands_common::Target;
 use sunrise_sim::entity_nbt;
 use sunrise_sim::save::uuid_text;
+use sunrise_sim::store::key::EntityKey;
 use {
     sunrise_gameplay::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood,
     sunrise_gameplay::game::native_entity_refs::tests::with_game,
@@ -175,17 +176,18 @@ fn load_witness_26_3() -> (i32, i32, Vec<WitnessCase>) {
 }
 
 fn collect_projectile_uuids(
-    game: &sunrise_gameplay::game::ServerGame<'_>,
-) -> HashMap<String, (usize, u32)> {
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> HashMap<String, (EntityKey, u32)> {
     let mut by_uuid = HashMap::new();
-    for (idx, p) in game.entities.projectiles.iter().enumerate() {
-        let ints = game
-            .persist
-            .uuid_of(p.core.id)
-            .unwrap_or_else(|| panic!("projectile {} missing persisted UUID", p.core.id));
+    for (key, _) in lp.common.lv.bodies.projectiles.iter() {
+        let id = lp.common.lv.store.base(key).unwrap().id.get();
+        let ints =
+            sunrise_gameplay_common::game::commands_common::entity_uuid_of(&lp.common.lv.store, id)
+                .unwrap_or_else(|| panic!("projectile {id} missing persisted UUID"));
         let uuid = uuid_text(ints);
         assert!(
-            by_uuid.insert(uuid.clone(), (idx, p.core.id)).is_none(),
+            by_uuid.insert(uuid.clone(), (key, id)).is_none(),
             "duplicate resident projectile UUID: {uuid}"
         );
     }
@@ -205,137 +207,139 @@ pub(crate) fn run_a_moved_thrown_item_projectile_saves_its_loaded_item() {
     let key = (x0 >> 4, z0 >> 4);
     let keys: HashSet<ChunkKey> = [key].into();
     with_game(|game| {
-        game.build_registries();
-        game.set_allow_commands(true);
-        prepare_entity_ticking_neighborhood(game, ChunkPos::new(key.0, key.1));
-        assert!(game.run_command(&format!("forceload add {x0} {z0}")));
-        game.update_chunk_tickets();
-        assert!(
-            game.entity_ticking_area()(x0 + 2, z0 + 2),
-            "target chunk must be entity-ticking before projectile tick"
-        );
-
-        // Summon every case and apply any pre-movement /data edits while stationary.
-        for case in &cases {
-            let summon = case.summon_cmd.strip_prefix('/').unwrap();
-            assert!(game.run_command(summon), "summon failed: {summon}");
-            for edit in &case.edit_cmds {
-                let edit_cmd = edit.strip_prefix('/').unwrap();
-                assert!(game.run_command(edit_cmd), "edit failed: {edit_cmd}");
-            }
-        }
-
-        // Run one real projectile tick so moving projectiles actually advance.
-        game.server.ticked_entities_through = game.server.next_entity;
-        game.tick_projectiles().unwrap();
-
-        let live_by_uuid = collect_projectile_uuids(game);
-        assert_eq!(
-            live_by_uuid.len(),
-            cases.len(),
-            "missing or extra resident projectiles before unload"
-        );
-        let mut confirmed_moved = 0usize;
-        for case in &cases {
-            let &(_, id) = live_by_uuid
-                .get(&case.uuid)
-                .unwrap_or_else(|| panic!("missing live projectile {} {}", case.kind, case.uuid));
-            let live = game.command_target_nbt(Target::Projectile(id)).unwrap();
-            assert_eq!(
-                live.get("Pos"),
-                Some(&case.moved_pos_tag),
-                "{} {} post-tick Pos",
-                case.kind,
-                case.uuid
-            );
-            let live_pos = vec3_from_pos_tag(live.get("Pos").unwrap());
-            if case.moved_pos != case.summon_pos {
-                assert_ne!(
-                    live_pos, case.summon_pos,
-                    "{} {} must move during tick",
-                    case.kind, case.uuid
-                );
-                confirmed_moved += 1;
-            } else {
-                assert_eq!(
-                    live_pos, case.summon_pos,
-                    "{} {} stationary control must stay put",
-                    case.kind, case.uuid
-                );
-            }
-            assert_eq!(
-                live.get("Item"),
-                Some(&case.moved_item),
-                "{} {} live /data get Item before unload",
-                case.kind,
-                case.uuid
-            );
-        }
-        assert!(confirmed_moved > 0, "at least one projectile must move");
-
-        let chunk = game.world.chunks.remove(&key).unwrap();
-        let (records, _) = game.unloading_entity_snapshots(&keys);
-        game.server.save.0.save_entities_later(records).unwrap();
-        game.remove_unloading_entities(&keys);
-        game.server.save.0.flush().unwrap();
-        assert!(
-            game.entities.projectiles.is_empty(),
-            "chunk unload failed to remove resident projectiles"
-        );
-        for case in &cases {
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(key.0, key.1));
+            assert!(game.run_command(lp, &format!("forceload add {x0} {z0}")));
+            game.update_chunk_tickets(lp);
             assert!(
-                game.target_by_uuid(case.uuid_u128).is_none(),
-                "{} {} remained resident after chunk unload",
-                case.kind,
-                case.uuid
+                game.entity_ticking_area(lp)(x0 + 2, z0 + 2),
+                "target chunk must be entity-ticking before projectile tick"
             );
-        }
 
-        // Reload the chunk from disk and compare the full typed Item by UUID.
-        let records = game.server.save.0.load_entities(key.0, key.1).unwrap();
-        assert_eq!(
-            records.len(),
-            cases.len(),
-            "saved chunk has missing, duplicate, or extra entity records"
-        );
-        game.world.chunks.insert(key, chunk);
-        game.world.queue_entity_nbt(key, records);
-        game.spawn_loaded_entities();
+            // Summon every case and apply any pre-movement /data edits while stationary.
+            for case in &cases {
+                let summon = case.summon_cmd.strip_prefix('/').unwrap();
+                assert!(game.run_command(lp, summon), "summon failed: {summon}");
+                for edit in &case.edit_cmds {
+                    let edit_cmd = edit.strip_prefix('/').unwrap();
+                    assert!(game.run_command(lp, edit_cmd), "edit failed: {edit_cmd}");
+                }
+            }
 
-        let reloaded_by_uuid = collect_projectile_uuids(game);
-        assert_eq!(
-            reloaded_by_uuid.len(),
-            cases.len(),
-            "missing or extra projectiles after chunk reload"
-        );
-        for case in &cases {
-            let &(idx, id) = reloaded_by_uuid.get(&case.uuid).unwrap_or_else(|| {
-                panic!("missing reloaded projectile {} {}", case.kind, case.uuid)
-            });
-            let reloaded = game.command_target_nbt(Target::Projectile(id)).unwrap();
+            // Run one real projectile tick so moving projectiles actually advance.
+            game.server.ticked_entities_through = game.server.next_entity;
+            game.tick_projectiles(lp).unwrap();
+
+            let live_by_uuid = collect_projectile_uuids(game, lp);
             assert_eq!(
-                reloaded.get("Pos"),
-                Some(&case.moved_pos_tag),
-                "{} {} reloaded Pos",
-                case.kind,
-                case.uuid
+                live_by_uuid.len(),
+                cases.len(),
+                "missing or extra resident projectiles before unload"
             );
+            let mut confirmed_moved = 0usize;
+            for case in &cases {
+                let &(_, id) = live_by_uuid.get(&case.uuid).unwrap_or_else(|| {
+                    panic!("missing live projectile {} {}", case.kind, case.uuid)
+                });
+                let live = game.command_target_nbt(lp, Target::Projectile(id)).unwrap();
+                assert_eq!(
+                    live.get("Pos"),
+                    Some(&case.moved_pos_tag),
+                    "{} {} post-tick Pos",
+                    case.kind,
+                    case.uuid
+                );
+                let live_pos = vec3_from_pos_tag(live.get("Pos").unwrap());
+                if case.moved_pos != case.summon_pos {
+                    assert_ne!(
+                        live_pos, case.summon_pos,
+                        "{} {} must move during tick",
+                        case.kind, case.uuid
+                    );
+                    confirmed_moved += 1;
+                } else {
+                    assert_eq!(
+                        live_pos, case.summon_pos,
+                        "{} {} stationary control must stay put",
+                        case.kind, case.uuid
+                    );
+                }
+                assert_eq!(
+                    live.get("Item"),
+                    Some(&case.moved_item),
+                    "{} {} live /data get Item before unload",
+                    case.kind,
+                    case.uuid
+                );
+            }
+            assert!(confirmed_moved > 0, "at least one projectile must move");
+
+            let chunk = lp.common.lv.world.chunks.remove(&key).unwrap();
+            let (records, _) = game.unloading_entity_snapshots(lp, &keys);
+            lp.lv.save.0.save_entities_later(records).unwrap();
+            game.remove_unloading_entities(lp, &keys);
+            lp.lv.save.0.flush().unwrap();
+            assert!(
+                lp.common.lv.bodies.projectiles.iter().len() == 0,
+                "chunk unload failed to remove resident projectiles"
+            );
+            for case in &cases {
+                assert!(
+                    game.target_by_uuid(lp, case.uuid_u128).is_none(),
+                    "{} {} remained resident after chunk unload",
+                    case.kind,
+                    case.uuid
+                );
+            }
+
+            // Reload the chunk from disk and compare the full typed Item by UUID.
+            let records = lp.lv.save.0.load_entities(key.0, key.1).unwrap();
             assert_eq!(
-                reloaded.get("Item"),
-                Some(&case.reloaded_item),
-                "{} {} reloaded /data get Item",
-                case.kind,
-                case.uuid
+                records.len(),
+                cases.len(),
+                "saved chunk has missing, duplicate, or extra entity records"
             );
-            let (_, resaved) = game.save_projectile(idx, &keys).unwrap();
+            lp.common.lv.world.chunks.insert(key, chunk);
+            lp.common.lv.world.queue_entity_nbt(key, records);
+            game.spawn_loaded_entities(lp);
+
+            let reloaded_by_uuid = collect_projectile_uuids(game, lp);
             assert_eq!(
-                resaved.get("Item"),
-                Some(&case.reloaded_item),
-                "{} {} reloaded chunk save Item",
-                case.kind,
-                case.uuid
+                reloaded_by_uuid.len(),
+                cases.len(),
+                "missing or extra projectiles after chunk reload"
             );
-        }
+            for case in &cases {
+                let &(key, id) = reloaded_by_uuid.get(&case.uuid).unwrap_or_else(|| {
+                    panic!("missing reloaded projectile {} {}", case.kind, case.uuid)
+                });
+                let reloaded = game.command_target_nbt(lp, Target::Projectile(id)).unwrap();
+                assert_eq!(
+                    reloaded.get("Pos"),
+                    Some(&case.moved_pos_tag),
+                    "{} {} reloaded Pos",
+                    case.kind,
+                    case.uuid
+                );
+                assert_eq!(
+                    reloaded.get("Item"),
+                    Some(&case.reloaded_item),
+                    "{} {} reloaded /data get Item",
+                    case.kind,
+                    case.uuid
+                );
+                let (_, resaved) = game.save_projectile(lp, key, &keys).unwrap();
+                assert_eq!(
+                    resaved.get("Item"),
+                    Some(&case.reloaded_item),
+                    "{} {} reloaded chunk save Item",
+                    case.kind,
+                    case.uuid
+                );
+            }
+        })
     });
 }
 

@@ -35,7 +35,7 @@ pub(crate) mod tests {
         ) {
             SAVED_AT.with_borrow_mut(|seen| seen.push((event.pos, event.level)));
             let serial = self.0.fetch_add(1, Ordering::Relaxed);
-            match event.tag.get(&"count".into()) {
+            match event.tag.get_str("count") {
                 Some(Tag::Int(-3)) => {
                     event.tag.insert(
                         "values".into(),
@@ -49,7 +49,7 @@ pub(crate) mod tests {
                     event.tag.insert("invalid".into(), Tag::End);
                 }
                 Some(Tag::Int(0)) => {
-                    event.tag.remove(&"count".into());
+                    event.tag.remove_str("count");
                 }
                 Some(Tag::Int(7)) => {
                     event.tag.insert("count".into(), Tag::Int(serial));
@@ -88,120 +88,124 @@ pub(crate) mod tests {
             vec![ModEntry::new("test", Box::new(Mod(count.clone())))].into(),
             || {
                 with_game(|game| {
-                    mod_api::__private::resolve_block_entity_types(
-                        ["test:counter", "test:silent"],
-                        |_| Some(()),
-                    )
-                    .unwrap();
-                    game.world
-                        .chunks
-                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                    let pos = (1, 64, 1);
-                    let silent = (2, 64, 1);
-                    let invalid = (3, 64, 1);
-                    let erased = (4, 64, 1);
-                    for (pos, kind, saved) in [
-                        (pos, "test:counter", 7),
-                        (silent, "test:silent", 7),
-                        (invalid, "test:counter", -1),
-                        (erased, "test:counter", 0),
-                    ] {
-                        let state = game
-                            .pack
-                            .assets
-                            .registry
-                            .default_state("minecraft:dirt")
-                            .unwrap();
-                        game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-                        game.world.block_entities.insert(
-                            pos,
-                            BlockEntity::Mod(Box::new(ModBlockEntity::new(
-                                kind.into(),
-                                ModBlockEntityFields {
-                                    nbt: Compound::from([
-                                        ("count".into(), Tag::Int(saved)),
-                                        (ATTACHMENTS_KEY.into(), Tag::Byte(7)),
-                                    ]),
-                                    ..Default::default()
-                                },
-                            ))),
+                    game.with_turn(|game, lp| {
+                        mod_api::__private::resolve_block_entity_types(
+                            ["test:counter", "test:silent"],
+                            |_| Some(()),
+                        )
+                        .unwrap();
+                        lp.common
+                            .lv
+                            .world
+                            .chunks
+                            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                        let pos = (1, 64, 1);
+                        let silent = (2, 64, 1);
+                        let invalid = (3, 64, 1);
+                        let erased = (4, 64, 1);
+                        for (pos, kind, saved) in [
+                            (pos, "test:counter", 7),
+                            (silent, "test:silent", 7),
+                            (invalid, "test:counter", -1),
+                            (erased, "test:counter", 0),
+                        ] {
+                            let state = game
+                                .pack
+                                .assets
+                                .registry
+                                .default_state("minecraft:dirt")
+                                .unwrap();
+                            lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                            lp.common.lv.world.block_entities.insert(
+                                pos,
+                                BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                                    kind.into(),
+                                    ModBlockEntityFields {
+                                        nbt: Compound::from([
+                                            ("count".into(), Tag::Int(saved)),
+                                            (ATTACHMENTS_KEY.into(), Tag::Byte(7)),
+                                        ]),
+                                        ..Default::default()
+                                    },
+                                ))),
+                            );
+                        }
+                        let tag = game.block_entity_nbt(lp, [1, 64, 1]).unwrap();
+                        assert_eq!(tag.get("count"), Some(&Tag::Int(11)));
+                        assert_eq!(tag.get("id"), Some(&Tag::String("test:counter".into())));
+                        assert_eq!(tag.get(ATTACHMENTS_KEY), Some(&Tag::Byte(7)));
+                        assert_eq!(tag.get(SHAPES_KEY), None);
+
+                        // Ctrl-pick must not copy the removed field in the base clone item.
+                        let picked = game.picked_stack(lp, [4, 64, 1], true).unwrap();
+                        assert!(
+                            picked
+                                .data()
+                                .and_then(|d| d.other("minecraft:block_entity_data"))
+                                .is_none_or(|tag| tag.get("count").is_none())
                         );
-                    }
-                    let tag = game.block_entity_nbt([1, 64, 1]).unwrap();
-                    assert_eq!(tag.get("count"), Some(&Tag::Int(11)));
-                    assert_eq!(tag.get("id"), Some(&Tag::String("test:counter".into())));
-                    assert_eq!(tag.get(ATTACHMENTS_KEY), Some(&Tag::Byte(7)));
-                    assert_eq!(tag.get(SHAPES_KEY), None);
+                        assert_eq!(count.load(Ordering::Relaxed), 13);
 
-                    // Ctrl-pick must not copy the removed field in the base clone item.
-                    let picked = game.picked_stack([4, 64, 1], true).unwrap();
-                    assert!(
-                        picked
-                            .data()
-                            .and_then(|d| d.other("minecraft:block_entity_data"))
-                            .is_none_or(|tag| tag.get("count").is_none())
-                    );
-                    assert_eq!(count.load(Ordering::Relaxed), 13);
-
-                    let detached = game.world.chunks.remove(&(0, 0)).unwrap();
-                    let capture = game.with_entities([&detached]);
-                    let fields = |entity: &BlockEntity| {
-                        let BlockEntity::Mod(entity) = entity else {
-                            panic!("expected a mod block entity")
+                        let detached = lp.common.lv.world.chunks.remove(&(0, 0)).unwrap();
+                        let capture = game.with_entities(lp, [&detached]);
+                        let fields = |entity: &BlockEntity| {
+                            let BlockEntity::Mod(entity) = entity else {
+                                panic!("expected a mod block entity")
+                            };
+                            entity.nbt.get_str("count").cloned()
                         };
-                        entity.nbt.get(&"count".into()).cloned()
-                    };
-                    let snapshots = &capture[0].block_entities;
-                    let stored = fields(&snapshots.iter().find(|(p, _)| *p == pos).unwrap().1);
-                    assert_eq!(stored, Some(Tag::Int(7)));
-                    assert_eq!(
-                        fields(&snapshots.iter().find(|(p, _)| *p == silent).unwrap().1),
-                        Some(Tag::Int(7))
-                    );
-                    assert_eq!(
-                        fields(game.world.block_entities.get(&pos).unwrap()),
-                        Some(Tag::Int(7))
-                    );
-                    assert_eq!(count.load(Ordering::Relaxed), 16);
-                    // The unload capture names the entity's place after its chunk left the world.
-                    let level = game.level("minecraft:overworld").unwrap();
-                    SAVED_AT.with_borrow(|seen| {
-                        assert!(seen.len() >= 3);
-                        assert!(seen.contains(&([1, 64, 1], level)));
-                        assert!(seen.iter().all(|(_, at)| *at == level));
-                    });
+                        let snapshots = &capture[0].block_entities;
+                        let stored = fields(&snapshots.iter().find(|(p, _)| *p == pos).unwrap().1);
+                        assert_eq!(stored, Some(Tag::Int(7)));
+                        assert_eq!(
+                            fields(&snapshots.iter().find(|(p, _)| *p == silent).unwrap().1),
+                            Some(Tag::Int(7))
+                        );
+                        assert_eq!(
+                            fields(lp.common.lv.world.block_entities.get(&pos).unwrap()),
+                            Some(Tag::Int(7))
+                        );
+                        assert_eq!(count.load(Ordering::Relaxed), 16);
+                        // The unload capture names the entity's place after its chunk left the world.
+                        let level = game.level(lp, "minecraft:overworld").unwrap();
+                        SAVED_AT.with_borrow(|seen| {
+                            assert!(seen.len() >= 3);
+                            assert!(seen.contains(&([1, 64, 1], level)));
+                            assert!(seen.iter().all(|(_, at)| *at == level));
+                        });
 
-                    // A malformed individual payload is refused at the callback seam.
-                    // Other entities' valid edits still reach the actual region record.
-                    let scratch = tempfile::tempdir().unwrap();
-                    let save = SaveDir::new(
-                        scratch.path().to_owned(),
-                        LevelShape::OVERWORLD,
-                        Some(Arc::new(Default::default())),
-                    );
-                    save.save_later(&capture, game.pack.assets.registry, game.res.biomes())
-                        .unwrap();
-                    save.flush().unwrap();
-                    let saved = RegionFile::open(scratch.path().join("region/r.0.0.mca"))
-                        .unwrap()
-                        .read(ChunkPos::new(0, 0))
-                        .unwrap()
-                        .unwrap()
-                        .nbt(Limits::saved())
-                        .unwrap();
-                    let Some(Tag::List(entities)) = saved.tag.get("block_entities") else {
-                        panic!("expected saved block entities");
-                    };
-                    let at = |x| {
-                        entities
-                            .iter()
-                            .find(|tag| tag.get("x") == Some(&Tag::Int(x)))
+                        // A malformed individual payload is refused at the callback seam.
+                        // Other entities' valid edits still reach the actual region record.
+                        let scratch = tempfile::tempdir().unwrap();
+                        let save = SaveDir::new(
+                            scratch.path().to_owned(),
+                            LevelShape::OVERWORLD,
+                            Some(Arc::new(Default::default())),
+                        );
+                        save.save_later(&capture, game.pack.assets.registry, game.res.biomes())
+                            .unwrap();
+                        save.flush().unwrap();
+                        let saved = RegionFile::open(scratch.path().join("region/r.0.0.mca"))
                             .unwrap()
-                    };
-                    assert!(matches!(at(1).get("count"), Some(Tag::Int(13..=15))));
-                    assert_eq!(at(3).get("count"), Some(&Tag::Int(-1)));
-                    assert_eq!(at(3).get("invalid"), None);
-                    assert_eq!(at(4).get("count"), None);
+                            .read(ChunkPos::new(0, 0))
+                            .unwrap()
+                            .unwrap()
+                            .nbt(Limits::saved())
+                            .unwrap();
+                        let Some(Tag::List(entities)) = saved.tag.get("block_entities") else {
+                            panic!("expected saved block entities");
+                        };
+                        let at = |x| {
+                            entities
+                                .iter()
+                                .find(|tag| tag.get("x") == Some(&Tag::Int(x)))
+                                .unwrap()
+                        };
+                        assert!(matches!(at(1).get("count"), Some(Tag::Int(13..=15))));
+                        assert_eq!(at(3).get("count"), Some(&Tag::Int(-1)));
+                        assert_eq!(at(3).get("invalid"), None);
+                        assert_eq!(at(4).get("count"), None);
+                    });
                 })
             },
         );
@@ -282,7 +286,7 @@ pub(crate) mod tests {
             let stored = event
                 .block_entity
                 .as_ref()
-                .and_then(|tag| tag.get(&"count".into()))
+                .and_then(|tag| tag.get_str("count"))
                 .cloned();
             self.0.lock().unwrap().push(("removed", stored));
         }
@@ -297,7 +301,7 @@ pub(crate) mod tests {
             );
             let stored = event
                 .block_entity_data
-                .and_then(|tag| tag.get(&"count".into()).cloned());
+                .and_then(|tag| tag.get_str("count").cloned());
             self.0.lock().unwrap().push(("drops", stored));
             mod_api::Flow::Continue
         }

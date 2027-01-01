@@ -26,6 +26,9 @@ Manifest {
         "http://example.test/manifest-full/issues",
     ),
     api: "0.2",
+    game: Some(
+        "26.3",
+    ),
     side: Both,
     capabilities: [
         Registries,

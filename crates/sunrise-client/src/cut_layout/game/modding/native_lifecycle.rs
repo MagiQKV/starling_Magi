@@ -119,11 +119,12 @@ pub(crate) mod tests {
         ];
         mod_platform::testing::with_mods(mods.into(), || {
             with_game(|game| {
+                game.with_turn(|game, lp| {
                 game.native_lifecycle.world_open_ready().unwrap();
                 let capture = Rc::new(());
                 let retained = Rc::clone(&capture);
                 {
-                    let host: &mut dyn ServerHost = game;
+                    let host: &mut dyn ServerHost = &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
                     let _owner = api::enter("task_disabled", "schedule fixture");
                     host.schedule_task(
                         1,
@@ -144,7 +145,7 @@ pub(crate) mod tests {
                 }
                 let dropped_under = Rc::new(Cell::new(None));
                 let cancelled_id = {
-                    let host: &mut dyn ServerHost = game;
+                    let host: &mut dyn ServerHost = &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
                     let _owner = api::enter("task_disabled", "schedule fixture");
                     let observer = DropObserver(Rc::clone(&dropped_under));
                     host.schedule_task(
@@ -158,7 +159,7 @@ pub(crate) mod tests {
                 };
                 let hit = Rc::new(Cell::new(0));
                 {
-                    let host: &mut dyn ServerHost = game;
+                    let host: &mut dyn ServerHost = &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
                     let _owner = api::enter("task_owner", "schedule fixture");
                     assert!(host.cancel_task(cancelled_id));
                     assert_eq!(
@@ -198,7 +199,7 @@ pub(crate) mod tests {
                 }
 
                 assert!(api::set_mod_enabled("task_disabled", false));
-                game.native_lifecycle_server_tick_start(true);
+                game.native_lifecycle_server_tick_start(lp, true);
                 assert_eq!(
                     hit.get(),
                     2,
@@ -211,7 +212,7 @@ pub(crate) mod tests {
                 // advancing the tick.
                 let chain = Rc::new(Cell::new(0));
                 {
-                    let host: &mut dyn ServerHost = game;
+                    let host: &mut dyn ServerHost = &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
                     let _owner = api::enter("task_owner", "schedule fixture");
                     let chain_a = Rc::clone(&chain);
                     host.schedule_task(
@@ -241,7 +242,7 @@ pub(crate) mod tests {
                     )
                     .unwrap();
                 }
-                game.native_lifecycle_server_tick_end(false);
+                game.native_lifecycle_server_tick_end(lp, false);
                 assert_eq!(
                     chain.get(),
                     3,
@@ -250,9 +251,10 @@ pub(crate) mod tests {
                 assert_eq!(current_native_mod(), None);
 
                 assert!(api::set_mod_enabled("task_disabled", true));
-                game.native_lifecycle_server_tick_start(true);
+                game.native_lifecycle_server_tick_start(lp, true);
                 assert_eq!(hit.get(), 3, "a delay-1 task runs on the next tick");
-                game.native_lifecycle_server_tick_end(false);
+                game.native_lifecycle_server_tick_end(lp, false);
+            });
             });
         });
     }
@@ -271,74 +273,79 @@ pub(crate) mod tests {
         ];
         mod_platform::testing::with_mods(mods.into(), || {
             with_game(|game| {
-                game.native_lifecycle.world_open_ready().unwrap();
-                let skipped = Rc::new(Cell::new(false));
-                let after_reset = Rc::new(Cell::new(false));
-                let unrelated = Rc::new(Cell::new(false));
-                {
-                    let host: &mut dyn ServerHost = game;
-                    let _owner = mod_api::__private::enter(FAILING, "schedule fixture");
-                    host.schedule_task(
-                        1,
-                        Box::new(|host| {
-                            host.add_objective(
-                                "discarded",
-                                "dummy",
-                                Text::literal("Discarded"),
-                                ObjectiveRenderType::Integer,
-                            )
-                            .unwrap();
-                            panic!("scheduled callback panicked");
-                        }),
-                    )
-                    .unwrap();
-                    let skipped = Rc::clone(&skipped);
-                    host.schedule_task(1, Box::new(move |_| skipped.set(true)))
+                game.with_turn(|game, lp| {
+                    game.native_lifecycle.world_open_ready().unwrap();
+                    let skipped = Rc::new(Cell::new(false));
+                    let after_reset = Rc::new(Cell::new(false));
+                    let unrelated = Rc::new(Cell::new(false));
+                    {
+                        let host: &mut dyn ServerHost =
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                        let _owner = mod_api::__private::enter(FAILING, "schedule fixture");
+                        host.schedule_task(
+                            1,
+                            Box::new(|host| {
+                                host.add_objective(
+                                    "discarded",
+                                    "dummy",
+                                    Text::literal("Discarded"),
+                                    ObjectiveRenderType::Integer,
+                                )
+                                .unwrap();
+                                panic!("scheduled callback panicked");
+                            }),
+                        )
                         .unwrap();
-                }
-                {
-                    let host: &mut dyn ServerHost = game;
-                    let _owner = mod_api::__private::enter(HEALTHY, "schedule fixture");
-                    let unrelated = Rc::clone(&unrelated);
-                    host.schedule_task(
-                        1,
-                        Box::new(move |host| {
-                            assert!(host.objective("discarded").is_none());
-                            host.add_objective(
-                                "kept",
-                                "dummy",
-                                Text::literal("Kept"),
-                                ObjectiveRenderType::Integer,
-                            )
+                        let skipped = Rc::clone(&skipped);
+                        host.schedule_task(1, Box::new(move |_| skipped.set(true)))
                             .unwrap();
-                            unrelated.set(true);
-                        }),
-                    )
-                    .unwrap();
-                }
-                game.native_lifecycle_server_tick_start(true);
-                game.native_lifecycle_server_tick_end(false);
-                assert!(!skipped.get(), "the failed owner's next task ran");
-                assert!(unrelated.get(), "the other owner's task did not finish");
-                assert!(game.objective("discarded").is_none());
-                assert!(game.objective("kept").is_some());
-                assert_eq!(game.transaction_lifecycle(), TransactionLifecycle::None);
-                // The poison outlives the world's queue without turning off the mod itself.
-                let index = mod_api::__private::mod_index(FAILING).unwrap();
-                assert!(mod_api::__private::mod_index_on(index));
-                game.native_lifecycle
-                    .begin_open(Some(Authority::IntegratedServer));
-                game.native_lifecycle.world_open_ready().unwrap();
-                {
-                    let host: &mut dyn ServerHost = game;
-                    let _owner = mod_api::__private::enter(FAILING, "schedule fixture");
-                    let after_reset = Rc::clone(&after_reset);
-                    host.schedule_task(0, Box::new(move |_| after_reset.set(true)))
+                    }
+                    {
+                        let host: &mut dyn ServerHost =
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                        let _owner = mod_api::__private::enter(HEALTHY, "schedule fixture");
+                        let unrelated = Rc::clone(&unrelated);
+                        host.schedule_task(
+                            1,
+                            Box::new(move |host| {
+                                assert!(host.objective("discarded").is_none());
+                                host.add_objective(
+                                    "kept",
+                                    "dummy",
+                                    Text::literal("Kept"),
+                                    ObjectiveRenderType::Integer,
+                                )
+                                .unwrap();
+                                unrelated.set(true);
+                            }),
+                        )
                         .unwrap();
-                }
-                game.native_lifecycle_server_tick_start(true);
-                game.native_lifecycle_server_tick_end(false);
-                assert!(!after_reset.get(), "reopening cleared the session poison");
+                    }
+                    game.native_lifecycle_server_tick_start(lp, true);
+                    game.native_lifecycle_server_tick_end(lp, false);
+                    assert!(!skipped.get(), "the failed owner's next task ran");
+                    assert!(unrelated.get(), "the other owner's task did not finish");
+                    assert!(game.objective("discarded").is_none());
+                    assert!(game.objective("kept").is_some());
+                    assert_eq!(game.transaction_lifecycle(), TransactionLifecycle::None);
+                    // The poison outlives the world's queue without turning off the mod itself.
+                    let index = mod_api::__private::mod_index(FAILING).unwrap();
+                    assert!(mod_api::__private::mod_index_on(index));
+                    game.native_lifecycle
+                        .begin_open(Some(Authority::IntegratedServer));
+                    game.native_lifecycle.world_open_ready().unwrap();
+                    {
+                        let host: &mut dyn ServerHost =
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                        let _owner = mod_api::__private::enter(FAILING, "schedule fixture");
+                        let after_reset = Rc::clone(&after_reset);
+                        host.schedule_task(0, Box::new(move |_| after_reset.set(true)))
+                            .unwrap();
+                    }
+                    game.native_lifecycle_server_tick_start(lp, true);
+                    game.native_lifecycle_server_tick_end(lp, false);
+                    assert!(!after_reset.get(), "reopening cleared the session poison");
+                });
             });
         });
     }
@@ -363,57 +370,60 @@ pub(crate) mod tests {
         let mods = vec![ModEntry::new(OWNER, Box::new(TaskOwner))];
         mod_platform::testing::with_mods(mods.into(), || {
             with_game(|game| {
-                game.native_lifecycle.world_open_ready().unwrap();
-                game.native_lifecycle_server_tick_start(true);
-                {
-                    let host: &mut dyn ServerHost = game;
-                    let _owner = enter(OWNER, "schedule fixture");
-                    host.schedule_task(
-                        0,
-                        Box::new(|host| {
-                            let result: Result<(), mod_api::TransactionError<ObjectiveError>> =
-                                host.transaction(|host, _| {
-                                    // The second write refuses the duplicate, rolling back the first.
-                                    for _ in 0..2 {
-                                        host.add_objective(
-                                            "discarded",
-                                            "dummy",
-                                            Text::literal("Discarded"),
-                                            ObjectiveRenderType::Integer,
-                                        )?;
-                                    }
-                                    Ok(())
-                                });
-                            assert_eq!(
-                                result,
-                                Err(mod_api::TransactionError::Aborted(
-                                    ObjectiveError::NameTaken
-                                ))
-                            );
-                        }),
-                    )
-                    .unwrap();
-                    host.schedule_task(
-                        0,
-                        Box::new(|host| {
-                            assert!(host.objective("discarded").is_none());
-                            host.add_objective(
-                                "kept",
-                                "dummy",
-                                Text::literal("Kept"),
-                                ObjectiveRenderType::Integer,
-                            )
-                            .unwrap();
-                        }),
-                    )
-                    .unwrap();
-                }
-                game.native_lifecycle_server_tick_end(false);
-                assert!(game.objective("discarded").is_none());
-                assert!(
-                    game.objective("kept").is_some(),
-                    "the owner's next task did not commit"
-                );
+                game.with_turn(|game, lp| {
+                    game.native_lifecycle.world_open_ready().unwrap();
+                    game.native_lifecycle_server_tick_start(lp, true);
+                    {
+                        let host: &mut dyn ServerHost =
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                        let _owner = enter(OWNER, "schedule fixture");
+                        host.schedule_task(
+                            0,
+                            Box::new(|host| {
+                                let result: Result<(), mod_api::TransactionError<ObjectiveError>> =
+                                    host.transaction(|host, _| {
+                                        // The second write refuses the duplicate, rolling back the first.
+                                        for _ in 0..2 {
+                                            host.add_objective(
+                                                "discarded",
+                                                "dummy",
+                                                Text::literal("Discarded"),
+                                                ObjectiveRenderType::Integer,
+                                            )?;
+                                        }
+                                        Ok(())
+                                    });
+                                assert_eq!(
+                                    result,
+                                    Err(mod_api::TransactionError::Aborted(
+                                        ObjectiveError::NameTaken
+                                    ))
+                                );
+                            }),
+                        )
+                        .unwrap();
+                        host.schedule_task(
+                            0,
+                            Box::new(|host| {
+                                assert!(host.objective("discarded").is_none());
+                                host.add_objective(
+                                    "kept",
+                                    "dummy",
+                                    Text::literal("Kept"),
+                                    ObjectiveRenderType::Integer,
+                                )
+                                .unwrap();
+                            }),
+                        )
+                        .unwrap();
+                    }
+                    game.native_lifecycle_server_tick_end(lp, false);
+                    assert!(game.objective("discarded").is_none());
+                    assert!(
+                        game.objective("kept").is_some(),
+                        "the owner's next task did not commit"
+                    );
+                });
             });
         });
     }
@@ -421,13 +431,20 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "daily"]
     fn panicking_scheduled_task_captures_do_not_interrupt_cancellation_or_close() {
+        use mod_api::EntityId;
         use mod_api::{
             __private::{HookPanicReport, enter, take_hook_panics},
             content::crash::current_native_mod,
         };
         use std::{cell::RefCell, rc::Rc};
         use sunrise_gameplay::game::native_entity_refs::tests::run_fresh_cases;
-        use sunrise_sim::{join_seq::residency::table::EntityLookup, mobs::Mob};
+        use sunrise_sim::{
+            mobs::Mob,
+            store::{
+                base::{DEFAULT_MAX_AIR, EntityBase},
+                cold::ColdBase,
+            },
+        };
 
         if run_fresh_cases(
             "cut_layout::game::server_side::native_lifecycle::tests::panicking_scheduled_task_captures_do_not_interrupt_cancellation_or_close",
@@ -466,76 +483,90 @@ pub(crate) mod tests {
         };
         mod_platform::testing::with_mods(mods.into(), || {
             with_game(|game| {
-                game.native_lifecycle.world_open_ready().unwrap();
-                let cancelled = {
-                    let _owner = enter(CANCELLED, "schedule fixture");
-                    let capture = PanickingCapture("cancelled capture panicked");
-                    game.schedule_task(20, Box::new(move |_| drop(capture)))
-                        .unwrap()
-                };
-                {
-                    let _caller = enter(HEALTHY, "cancel fixture");
-                    assert!(game.cancel_task(cancelled));
-                    assert_eq!(current_native_mod(), Some(HEALTHY));
-                    assert!(!game.cancel_task(cancelled));
-                }
-                assert_logged(CANCELLED, "cancelled capture panicked");
-                let closed = {
-                    let _owner = enter(CLOSED, "schedule fixture");
-                    let capture = PanickingCapture("closing capture panicked");
-                    game.schedule_task(20, Box::new(move |_| drop(capture)))
-                        .unwrap()
-                };
-                let healthy_capture = Rc::new(());
-                let pending = Rc::clone(&healthy_capture);
-                let later = game
-                    .schedule_task(20, Box::new(move |_| drop(pending)))
-                    .unwrap();
-
-                let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-                game.entities
-                    .mobs
-                    .push(Mob::new(410, pig, Default::default(), 0.0));
-                assert!(matches!(
-                    game.server_resident_entity(410),
-                    EntityLookup::Found { .. }
-                ));
-                game.native_lifecycle.begin_close();
-                game.native_lifecycle_world_closed();
-                assert!(game.native_lifecycle.epoch().is_none());
-                assert!(matches!(
-                    game.server_resident_entity(410),
-                    EntityLookup::Missing
-                ));
-                assert_eq!(Rc::strong_count(&healthy_capture), 1);
-
-                assert_eq!(
-                    take_hook_panics(),
-                    [CANCELLED, CLOSED].map(|mod_id| HookPanicReport {
-                        mod_id,
-                        hook: "schedule_task_drop",
-                    }),
-                );
-                assert_logged(CLOSED, "closing capture panicked");
-
-                game.native_lifecycle
-                    .begin_open(Some(Authority::IntegratedServer));
-                game.native_lifecycle.world_open_ready().unwrap();
-                let ran = Rc::new(RefCell::new(Vec::new()));
-                for owner in [CANCELLED, CLOSED, HEALTHY] {
-                    let _owner = enter(owner, "schedule fixture");
-                    let ran = Rc::clone(&ran);
-                    let fresh = game
-                        .schedule_task(0, Box::new(move |_| ran.borrow_mut().push(owner)))
+                game.with_turn(|game, lp| {
+                    game.native_lifecycle.world_open_ready().unwrap();
+                    let cancelled = {
+                        let _owner = enter(CANCELLED, "schedule fixture");
+                        let capture = PanickingCapture("cancelled capture panicked");
+                        game.schedule_task(20, Box::new(move |_| drop(capture)))
+                            .unwrap()
+                    };
+                    {
+                        let _caller = enter(HEALTHY, "cancel fixture");
+                        assert!(game.cancel_task(cancelled));
+                        assert_eq!(current_native_mod(), Some(HEALTHY));
+                        assert!(!game.cancel_task(cancelled));
+                    }
+                    assert_logged(CANCELLED, "cancelled capture panicked");
+                    let closed = {
+                        let _owner = enter(CLOSED, "schedule fixture");
+                        let capture = PanickingCapture("closing capture panicked");
+                        game.schedule_task(20, Box::new(move |_| drop(capture)))
+                            .unwrap()
+                    };
+                    let healthy_capture = Rc::new(());
+                    let pending = Rc::clone(&healthy_capture);
+                    let later = game
+                        .schedule_task(20, Box::new(move |_| drop(pending)))
                         .unwrap();
-                    assert!(![cancelled, closed, later].contains(&fresh));
-                }
-                for stale in [cancelled, closed, later] {
-                    assert!(!game.cancel_task(stale));
-                }
-                game.native_lifecycle_server_tick_start(true);
-                game.native_lifecycle_server_tick_end(false);
-                assert_eq!(*ran.borrow(), [HEALTHY]);
+
+                    let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                    let mob = Mob::new(pig, 0.0);
+                    let base = EntityBase::new(
+                        EntityId::new(410).unwrap(),
+                        mob.kind.type_key,
+                        [0, 0, 0, 410],
+                        Default::default(),
+                        DEFAULT_MAX_AIR,
+                    );
+                    game.admit_new_mob(lp, base, ColdBase::new(), mob);
+                    assert!(
+                        lp.common
+                            .lv
+                            .store
+                            .by_id(EntityId::new(410).unwrap())
+                            .is_some()
+                    );
+                    game.native_lifecycle.begin_close();
+                    game.native_lifecycle_world_closed(lp);
+                    assert!(game.native_lifecycle.epoch().is_none());
+                    assert!(
+                        lp.common
+                            .lv
+                            .store
+                            .by_id(EntityId::new(410).unwrap())
+                            .is_none()
+                    );
+                    assert_eq!(Rc::strong_count(&healthy_capture), 1);
+
+                    assert_eq!(
+                        take_hook_panics(),
+                        [CANCELLED, CLOSED].map(|mod_id| HookPanicReport {
+                            mod_id,
+                            hook: "schedule_task_drop",
+                        }),
+                    );
+                    assert_logged(CLOSED, "closing capture panicked");
+
+                    game.native_lifecycle
+                        .begin_open(Some(Authority::IntegratedServer));
+                    game.native_lifecycle.world_open_ready().unwrap();
+                    let ran = Rc::new(RefCell::new(Vec::new()));
+                    for owner in [CANCELLED, CLOSED, HEALTHY] {
+                        let _owner = enter(owner, "schedule fixture");
+                        let ran = Rc::clone(&ran);
+                        let fresh = game
+                            .schedule_task(0, Box::new(move |_| ran.borrow_mut().push(owner)))
+                            .unwrap();
+                        assert!(![cancelled, closed, later].contains(&fresh));
+                    }
+                    for stale in [cancelled, closed, later] {
+                        assert!(!game.cancel_task(stale));
+                    }
+                    game.native_lifecycle_server_tick_start(lp, true);
+                    game.native_lifecycle_server_tick_end(lp, false);
+                    assert_eq!(*ran.borrow(), [HEALTHY]);
+                });
             });
         });
     }

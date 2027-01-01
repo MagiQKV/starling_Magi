@@ -156,6 +156,7 @@ enum Key {
 struct Body {
     refs: HashSet<Raw>,
     locals: HashSet<String>,
+    params: HashSet<String>,
     literal: bool,
     /// `use` items inside the body: bound for this body only.
     uses: Vec<UseTree>,
@@ -164,6 +165,7 @@ struct Body {
 struct Scan<'a> {
     seeds: &'a Seeds,
     body: Body,
+    in_signature: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -173,9 +175,11 @@ impl<'a> Scan<'a> {
             body: Body {
                 refs: HashSet::new(),
                 locals: HashSet::new(),
+                params: HashSet::new(),
                 literal: false,
                 uses: Vec::new(),
             },
+            in_signature: false,
         }
     }
 
@@ -336,7 +340,11 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     }
 
     fn visit_pat_ident(&mut self, node: &'ast PatIdent) {
-        self.body.locals.insert(node.ident.to_string());
+        let name = node.ident.to_string();
+        if self.in_signature {
+            self.body.params.insert(name.clone());
+        }
+        self.body.locals.insert(name);
         syn::visit::visit_pat_ident(self, node);
     }
 
@@ -392,6 +400,8 @@ struct Node {
     visible: usize,
     refs: Vec<usize>,
     locals: Vec<usize>,
+    /// The names bound by the function's signature parameters.
+    params: Vec<usize>,
     /// The `use` items of the body itself.
     uses: Scope,
     literal: bool,
@@ -716,6 +726,10 @@ impl Analysis {
         for local in &body.locals {
             locals.push(self.names.id(local));
         }
+        let mut params = Vec::with_capacity(body.params.len());
+        for param in &body.params {
+            params.push(self.names.id(param));
+        }
         let id = self.nodes.len();
         self.nodes.push(Node {
             name,
@@ -732,6 +746,7 @@ impl Analysis {
             visible: head.visible,
             refs,
             locals,
+            params,
             uses,
             literal: body.literal,
         });
@@ -750,11 +765,13 @@ impl Analysis {
         block: &Block,
     ) -> usize {
         let mut scan = Scan::new(&self.seeds);
+        scan.in_signature = true;
         for input in &signature.inputs {
             if let FnArg::Typed(typed) = input {
                 scan.visit_pat(&typed.pat);
             }
         }
+        scan.in_signature = false;
         scan.visit_block(block);
         let body = scan.body;
         let head = Head {
@@ -1482,6 +1499,9 @@ impl Analysis {
             for &id in &node.refs {
                 match &self.keys[id] {
                     Key::Path(path) => {
+                        if path.len() == 1 && node.params.contains(&path[0]) {
+                            continue;
+                        }
                         let on = if path[0] == SELF_TYPE { own_type } else { None };
                         let outcome = self.outcome(&mut memo, index, on, id, &[path.as_slice()]);
                         edges.direct[index].extend(outcome.nodes.iter().copied());
@@ -1991,6 +2011,24 @@ mod tests {
             names(&records, "unresolved", "boundary").is_empty(),
             "no boundary function is spelled"
         );
+    }
+
+    #[test]
+    fn a_function_parameter_shadows_a_module_item_of_the_same_name() {
+        let records = run(&[(
+            "",
+            "lib.rs",
+            "fn mob() -> u32 { std::env::var_os(\"PREPARED_ROOT\"); 1 }
+             struct S { mob: u32 }
+             fn takes(mob: u32) -> u32 { let s = S { mob }; s.mob + mob }
+             fn calls_without_a_parameter() -> u32 { let mob = mob(); mob }
+             #[test] fn calls_takes() { assert_eq!(takes(1), 1); }",
+        )]);
+        assert_eq!(
+            names(&records, "reaches", "legacy"),
+            ["calls_without_a_parameter", "mob"]
+        );
+        assert!(names(&records, "unresolved", "legacy").is_empty());
     }
 
     #[test]

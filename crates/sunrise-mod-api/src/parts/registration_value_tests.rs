@@ -94,7 +94,8 @@ fn client_menu_click_refuses_a_host_without_its_backend() {
     mod_api::impl_host_areas!(Empty);
     impl ClientHost for Empty {}
     mod_api::impl_client_host_areas!(Empty);
-    let player = __private::game::player_ref(EntityRef::new(WorldEpoch::new(1), 7), 42);
+    let player =
+        __private::game::player_ref(WorldEpoch::new(1), crate::PlayerRecord::new(7).unwrap(), 42);
     let menu = __private::game::menu_ref(player, 0, 1);
     assert!(!menu.click(
         &mut Empty,
@@ -169,7 +170,8 @@ fn server_services_forward_commands_messages_and_player_identity() {
         .unwrap();
     let player = host.players().acting_player().unwrap();
     assert_eq!(host.players().server_players(), [player]);
-    assert_eq!((player.uuid(), player.entity().id()), (7, 42));
+    let body = crate::prelude::EntitiesBackend::player_body(&server, player).unwrap();
+    assert_eq!((player.uuid(), body.id().get()), (7, 42));
     assert_eq!(server.commands.ran, ["list", "missing", "list", "missing"]);
     assert_eq!(server.commands.feedback, [Text::literal("answer")]);
     assert_eq!(
@@ -189,6 +191,9 @@ fn render_hand_chains_pose_and_draw_until_cancelled() {
     impl BlockEntityDrawContext for Draw {
         fn push(&mut self) {
             self.0 += 1;
+        }
+        fn entity(&mut self, _: &crate::GuiEntity) -> Result<(), crate::GuiEntityError> {
+            Err(crate::GuiEntityError::Unavailable)
         }
     }
     impl crate::HandDrawContext for Draw {
@@ -774,7 +779,13 @@ fn an_item_update_reaches_only_the_parts_of_the_ticked_item_and_cancels_for_its_
     ])
     .unwrap();
     let mut host = FakeHost::new();
-    let entity = |id| EntityRef::new(WorldEpoch::new(1), id);
+    let entity = |id: u32| {
+        EntityRef::new(
+            WorldEpoch::new(1),
+            crate::EntityId::new(id).unwrap(),
+            crate::Incarnation::ENTITY,
+        )
+    };
     struct TestItemData;
     impl crate::ResidentItemEntity for TestItemData {
         fn position(&self) -> [f64; 3] {
@@ -1080,7 +1091,11 @@ fn game_rule_change_reports_optional_actor() {
     )];
     install(mods.into());
     let mut host = FakeHost::new();
-    let actor = crate::__private::game::player_ref(EntityRef::new(WorldEpoch::new(1), 42), 123);
+    let actor = crate::__private::game::player_ref(
+        WorldEpoch::new(1),
+        crate::PlayerRecord::new(42).unwrap(),
+        123,
+    );
     dispatch_game_rule_changed(
         &mut host,
         "minecraft:keep_inventory",
@@ -1368,7 +1383,7 @@ fn piglin_answers_reach_only_the_asked_items_parts_and_write_back_both_ways() {
             event.currency = carries_custom_data(event.stack);
         }
         fn makes_piglins_neutral(&self, _: &dyn Host, event: &mut MakesPiglinsNeutralEvent<'_>) {
-            self.0.lock().unwrap().push(event.wearer.id());
+            self.0.lock().unwrap().push(event.wearer.id().get());
             event.neutral = carries_custom_data(event.stack);
         }
     }
@@ -1390,7 +1405,11 @@ fn piglin_answers_reach_only_the_asked_items_parts_and_write_back_both_ways() {
     install(mods.clone());
     install_parts(&mods, &crate::parts::tests::rule_schema(), |_| false).unwrap();
     let host = FakeHost::new();
-    let wearer = LivingRef::new(EntityRef::new(WorldEpoch::new(1), 77));
+    let wearer = LivingRef::new(EntityRef::new(
+        WorldEpoch::new(1),
+        crate::EntityId::new(77).unwrap(),
+        crate::Incarnation::ENTITY,
+    ));
     let currency = |stack: &ItemStack, vanilla: bool| {
         let mut currency = vanilla;
         dispatch_is_piglin_currency(&host, stack, &mut currency);
@@ -1419,8 +1438,16 @@ fn piglin_answers_reach_only_the_asked_items_parts_and_write_back_both_ways() {
 #[test]
 fn scoped_views_reborrow_and_invalidate_after_removal() {
     let mut host = FakeHost::new();
-    let entity_handle = EntityRef::new(WorldEpoch::new(1), 42);
-    let item_handle = ItemEntityRef::new(EntityRef::new(WorldEpoch::new(1), 99));
+    let entity_handle = EntityRef::new(
+        WorldEpoch::new(1),
+        crate::EntityId::new(42).unwrap(),
+        crate::Incarnation::ENTITY,
+    );
+    let item_handle = ItemEntityRef::new(EntityRef::new(
+        WorldEpoch::new(1),
+        crate::EntityId::new(99).unwrap(),
+        crate::Incarnation::ENTITY,
+    ));
 
     struct FakeGeneral {
         velocity: [f64; 3],

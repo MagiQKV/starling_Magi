@@ -1,0 +1,5 @@
+sunrise-client cut_layout::game::client_side::remote_client::abilities::gamemode_split_tests::digging_the_same_block_after_a_reconfiguration_starts_the_break_again lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::abilities::gamemode_split_tests::a_login_after_a_reconfiguration_keeps_no_cooldown_or_hurt_flash lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::mapping_press_tests::the_gap_before_login_sends_no_held_slot_or_client_information lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::mapping_press_tests::the_reconfiguration_overlay_hears_no_keys lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::mapping_press_tests::the_reconfiguration_overlay_ignores_sneak_and_sprint lib daily resources

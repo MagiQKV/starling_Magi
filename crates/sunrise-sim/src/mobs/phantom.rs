@@ -1,23 +1,21 @@
 //! Phantoms: circling an anchor high above, swooping at the player every
 //! eight to twelve seconds, scared off by cats (`Phantom`).
 use super::{
-    Mob, MobEvent, MobWorld, Species, Who,
+    EntityBase, Mob, MobEvent, MobWorld, Species, Who,
     control::MoveKind,
     goals::{Cx, Goal, MOVE, TARGET, goal_clone, reduced},
 };
-use sunrise_core::geometry::trig::Mth;
-use sunrise_core::{geometry::Vec3, random::RandomSource};
+use sunrise_core::geometry::trig::{self, DEG_TO_RAD, Mth, RAD_TO_DEG};
+use sunrise_core::{geometry::Vec3, mth, random::RandomSource};
+
+/// `Phantom.FLAP_DEGREES_PER_TICK`.
+const FLAP_DEGREES_PER_TICK: f32 = 7.448_451;
 
 /// Phantom state in `Extra`: `flag` swooping, `home` the anchor,
 /// `vector` the move target, `phantom_move_speed` the move control's speed.
 pub fn register(m: &mut Mob) {
     m.ai.mov.kind = MoveKind::Custom;
     m.extra.phantom_move_speed = 0.1;
-    m.extra.home = Some([
-        m.core.position.x.floor() as i32,
-        m.core.position.y.floor() as i32 + 5,
-        m.core.position.z.floor() as i32,
-    ]);
     m.ai.goals.add(1, AttackStrategy { next_sweep: 0 });
     m.ai.goals.add(
         2,
@@ -33,6 +31,15 @@ pub fn register(m: &mut Mob) {
             next_scan: reduced(20),
         },
     );
+}
+/// The `Phantom` constructor's anchor: five blocks above where its body stands.
+pub fn init_home(m: &mut Mob, base: &EntityBase) {
+    let at = base.position();
+    m.extra.home = Some([
+        at.x.floor() as i32,
+        at.y.floor() as i32 + 5,
+        at.z.floor() as i32,
+    ]);
 }
 /// `Phantom.setPhantomSize` with `updatePhantomSizeInfo`: the size, clamped to
 /// 0 to 64, and an attack damage base of 6 plus the size. The box and the
@@ -53,8 +60,8 @@ fn can_attack(w: &MobWorld) -> bool {
 }
 /// `Phantom.canAttack(level, player, TargetingConditions.DEFAULT)`: as above,
 /// and in sight (`Sensing.hasLineOfSight`), so a roof or a wall hides the player.
-fn can_attack_seen(m: &mut Mob, w: &MobWorld) -> bool {
-    can_attack(w) && m.sees(w, Who::Player)
+fn can_attack_seen(m: &mut Mob, base: &EntityBase, w: &MobWorld) -> bool {
+    can_attack(w) && m.sees(base, w, Who::Player)
 }
 /// `PhantomAttackPlayerTargetGoal`: every three seconds, the player
 /// within 16 blocks across and 64 up or down.
@@ -79,18 +86,19 @@ impl Goal for AttackPlayerTarget {
             return false;
         };
         let d = p.position;
-        let near = (d.x - m.core.position.x).abs() <= 16.0 + f64::from(m.width())
-            && (d.y - m.core.position.y).abs() <= 64.0
-            && (d.z - m.core.position.z).abs() <= 16.0 + f64::from(m.width());
-        if near && can_attack_seen(m, cx.w) {
-            m.set_ai_target(cx.w, Some(Who::Player));
+        let at = cx.base.position();
+        let near = (d.x - at.x).abs() <= 16.0 + f64::from(m.width())
+            && (d.y - at.y).abs() <= 64.0
+            && (d.z - at.z).abs() <= 16.0 + f64::from(m.width());
+        if near && can_attack_seen(m, cx.base, cx.w) {
+            m.set_ai_target(cx.base, cx.synced.read(), cx.w, Some(Who::Player));
             return true;
         }
         false
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        m.ai.target.is_some() && can_attack_seen(m, cx.w)
+        m.ai.target.is_some() && can_attack_seen(m, cx.base, cx.w)
     }
 }
 /// `PhantomAttackStrategyGoal`: circle, then swoop.
@@ -116,7 +124,7 @@ impl Goal for AttackStrategy {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        m.ai.target.is_some() && can_attack_seen(m, cx.w)
+        m.ai.target.is_some() && can_attack_seen(m, cx.base, cx.w)
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -146,7 +154,7 @@ impl Goal for AttackStrategy {
                 let pitch = 0.95 + m.random.next_float() * 0.1;
                 cx.events.push(MobEvent::Sound(
                     "entity.phantom.swoop",
-                    m.center(),
+                    m.center(cx.base).components(),
                     10.0,
                     pitch,
                 ));
@@ -163,13 +171,14 @@ struct CircleAroundAnchor {
     clockwise: f32,
 }
 impl CircleAroundAnchor {
-    fn select_next(&mut self, m: &mut Mob) {
+    fn select_next(&mut self, m: &mut Mob, base: &EntityBase) {
+        let at = base.position();
         let a = *m.extra.home.get_or_insert([
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32,
-            m.core.position.z.floor() as i32,
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
         ]);
-        self.angle += self.clockwise * 15.0f32.to_radians();
+        self.angle += self.clockwise * 15.0 * DEG_TO_RAD;
         m.extra.vector = [
             f64::from(a[0]) + f64::from(self.distance * self.angle.mcos()),
             f64::from(a[1]) + f64::from(-4.0 + self.height),
@@ -191,7 +200,7 @@ impl Goal for CircleAroundAnchor {
         m.ai.target.is_none() || !m.extra.flag
     }
     #[inline]
-    fn start(&mut self, m: &mut Mob, _: &mut Cx) {
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.distance = 5.0 + m.random.next_float() * 10.0;
         self.height = -4.0 + m.random.next_float() * 9.0;
         self.clockwise = if m.random.next_int_bound(2).unwrap_or(0) == 0 {
@@ -199,7 +208,7 @@ impl Goal for CircleAroundAnchor {
         } else {
             -1.0
         };
-        self.select_next(m);
+        self.select_next(m, cx.base);
     }
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -215,27 +224,26 @@ impl Goal for CircleAroundAnchor {
         }
         if m.random.next_int_bound(reduced(450)).unwrap_or(1) == 0 {
             self.angle = m.random.next_float() * 2.0 * std::f32::consts::PI;
-            self.select_next(m);
+            self.select_next(m, cx.base);
         }
         let t = m.extra.vector;
-        let d2 = (t[0] - m.core.position.x).powi(2)
-            + (t[1] - m.core.position.y).powi(2)
-            + (t[2] - m.core.position.z).powi(2);
+        let at = cx.base.position();
+        let d2 = (t[0] - at.x).powi(2) + (t[1] - at.y).powi(2) + (t[2] - at.z).powi(2);
         if d2 < 4.0 {
-            self.select_next(m);
+            self.select_next(m, cx.base);
         }
         let (x, y, z) = (
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32,
-            m.core.position.z.floor() as i32,
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
         );
-        if m.extra.vector[1] < m.core.position.y && !empty(cx.w, x, y - 1, z) {
+        if m.extra.vector[1] < at.y && !empty(cx.w, x, y - 1, z) {
             self.height = self.height.max(1.0);
-            self.select_next(m);
+            self.select_next(m, cx.base);
         }
-        if m.extra.vector[1] > m.core.position.y && !empty(cx.w, x, y + 1, z) {
+        if m.extra.vector[1] > at.y && !empty(cx.w, x, y + 1, z) {
             self.height = self.height.min(-1.0);
-            self.select_next(m);
+            self.select_next(m, cx.base);
         }
     }
 }
@@ -260,10 +268,10 @@ impl Goal for SweepAttack {
         if !can_attack(cx.w) || m.ai.target.is_none() || !m.extra.flag {
             return false;
         }
-        if m.age > self.cat_search {
-            self.cat_search = m.age + 20;
+        if cx.base.tick_count > self.cat_search {
+            self.cat_search = cx.base.tick_count + 20;
             let cats: Vec<u32> =
-                cx.w.nearby(m.core.position, 16.0, |s| {
+                cx.w.nearby(cx.base.position(), 16.0, |s| {
                     s.species == Species::Cat && s.alive
                 })
                 .map(|s| s.id)
@@ -277,7 +285,7 @@ impl Goal for SweepAttack {
     }
     #[inline]
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.set_ai_target(cx.w, None);
+        m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
         m.extra.flag = false;
     }
     #[inline]
@@ -290,19 +298,20 @@ impl Goal for SweepAttack {
         };
         let mid = (t.bounds.min_position().y + t.bounds.max_position().y) * 0.5;
         m.extra.vector = [t.position.x, mid, t.position.z];
-        let reach = m.bounds().inflate(Vec3::new(0.2, 0.2, 0.2));
+        let reach = m.bounds(cx.base).inflate(Vec3::new(0.2, 0.2, 0.2));
         if reach.intersects(t.bounds) {
             super::ai::do_hurt_target(m, who, cx);
             m.extra.flag = false;
             // LevelEvent 1039: the client plays the bite at 0.3 volume, a
             // 0.9-1.0 pitch, and a silent phantom never sends it.
-            if !m.silent {
+            if !cx.synced.silent() {
+                let at = cx.base.position();
                 cx.events.push(MobEvent::LevelEvent {
                     id: 1039,
                     pos: [
-                        m.core.position.x.floor() as i32,
-                        m.core.position.y.floor() as i32,
-                        m.core.position.z.floor() as i32,
+                        at.x.floor() as i32,
+                        at.y.floor() as i32,
+                        at.z.floor() as i32,
                     ],
                     data: 0,
                 });
@@ -312,31 +321,17 @@ impl Goal for SweepAttack {
         }
     }
 }
-fn approach(from: f32, to: f32, step: f32) -> f32 {
-    if from < to {
-        (from + step).min(to)
-    } else {
-        (from - step).max(to)
-    }
-}
-fn wrap(d: f32) -> f32 {
-    let r = d.rem_euclid(360.0);
-    if r >= 180.0 { r - 360.0 } else { r }
-}
 /// `PhantomMoveControl`: bank toward the move target, faster on a straight
 /// line.
-pub fn move_control(m: &mut Mob) {
+pub fn move_control(m: &mut Mob, base: &mut EntityBase) {
     let mut speed = m.extra.phantom_move_speed;
     if m.ground.horizontal_collision {
-        m.yaw += 180.0;
+        base.yaw += 180.0;
         speed = 0.1;
     }
     let t = m.extra.vector;
-    let (mut dx, dy, mut dz) = (
-        t[0] - m.core.position.x,
-        t[1] - m.core.position.y,
-        t[2] - m.core.position.z,
-    );
+    let at = base.position();
+    let (mut dx, dy, mut dz) = (t[0] - at.x, t[1] - at.y, t[2] - at.z);
     let mut sd = (dx * dx + dz * dz).sqrt();
     if sd.abs() > 1.0e-5 {
         let scale = 1.0 - (dy * 0.7).abs() / sd;
@@ -344,27 +339,25 @@ pub fn move_control(m: &mut Mob) {
         dz *= scale;
         sd = (dx * dx + dz * dz).sqrt();
         let sd2 = (dx * dx + dz * dz + dy * dy).sqrt();
-        let prev = m.yaw;
-        let angle = dz.atan2(dx) as f32;
-        let a = wrap(m.yaw + 90.0);
-        let b = wrap(angle.to_degrees());
-        // Mth.approachDegrees
-        let diff = wrap(b - a);
-        m.yaw = a + diff.clamp(-4.0, 4.0) - 90.0;
-        m.body_yaw = m.yaw;
-        if wrap(prev - m.yaw).abs() < 3.0 {
-            speed = approach(speed, 1.8, 0.005 * (1.8 / speed));
+        let prev = base.yaw;
+        let angle = trig::atan2(dz, dx) as f32;
+        let a = mth::wrap_degrees_f32(base.yaw + 90.0);
+        let b = mth::wrap_degrees_f32(angle * RAD_TO_DEG);
+        base.yaw = mth::approach_degrees(a, b, 4.0) - 90.0;
+        m.body_yaw = base.yaw;
+        if mth::degrees_difference_abs(prev, base.yaw) < 3.0 {
+            speed = mth::approach(speed, 1.8, 0.005 * (1.8 / speed));
         } else {
-            speed = approach(speed, 0.2, 0.025);
+            speed = mth::approach(speed, 0.2, 0.025);
         }
-        let x_rot = -((-dy).atan2(sd) as f32).to_degrees();
-        m.head_pitch = x_rot;
-        let move_angle = (m.yaw + 90.0).to_radians();
+        let x_rot = -trig::atan2_degrees(-dy, sd);
+        base.pitch = x_rot;
+        let move_angle = (base.yaw + 90.0) * DEG_TO_RAD;
         let tx = f64::from(speed * move_angle.mcos()) * (dx / sd2).abs();
         let tz = f64::from(speed * move_angle.msin()) * (dz / sd2).abs();
-        let ty = f64::from(speed * x_rot.to_radians().msin()) * (dy / sd2).abs();
-        let v = m.core.velocity;
-        m.core.velocity = Vec3::new(
+        let ty = f64::from(speed * (x_rot * DEG_TO_RAD).msin()) * (dy / sd2).abs();
+        let v = base.velocity;
+        base.velocity = Vec3::new(
             v.x + (tx - v.x) * 0.2,
             v.y + (ty - v.y) * 0.2,
             v.z + (tz - v.z) * 0.2,
@@ -375,26 +368,26 @@ pub fn move_control(m: &mut Mob) {
     m.head_yaw = m.body_yaw;
 }
 /// `PhantomModel.setupAnim` (flap time offset by the id).
-pub fn anim(m: &Mob, s: &super::anim::State, p: &mut super::anim::Poses) {
-    let flap = (m.core.id as f32 * 3.0 + s.age) * 7.448_451_f32.to_radians();
-    let wing = flap.mcos() * 16.0f32.to_radians();
+pub fn anim(_m: &Mob, base: &EntityBase, s: &super::anim::State, p: &mut super::anim::Poses) {
+    let flap = (base.id.get() as f32 * 3.0 + s.age) * FLAP_DEGREES_PER_TICK * DEG_TO_RAD;
+    let wing = flap.mcos() * 16.0 * DEG_TO_RAD;
     p.zrot("left_wing_base", wing);
     p.zrot("left_wing_tip", wing);
     p.zrot("right_wing_base", -wing);
     p.zrot("right_wing_tip", -wing);
-    let tail = -(5.0 + (flap * 2.0).mcos() * 5.0f32).to_radians();
+    let tail = -(5.0 + (flap * 2.0).mcos() * 5.0) * DEG_TO_RAD;
     p.xrot("tail_base", tail);
     p.xrot("tail_tip", tail);
 }
 /// The flap sound when a wingbeat begins (`Phantom.isFlapping`).
-pub fn flap_sound(m: &Mob, events: &mut Vec<MobEvent>) {
-    let t = m.core.id as f32 * 3.0 + m.age as f32;
-    let a = (t * 7.448_451_f32.to_radians() + std::f32::consts::PI).mcos();
-    let b = ((t + 1.0) * 7.448_451_f32.to_radians() + std::f32::consts::PI).mcos();
+pub fn flap_sound(m: &Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
+    let t = base.id.get() as f32 * 3.0 + base.tick_count as f32;
+    let a = (t * FLAP_DEGREES_PER_TICK * DEG_TO_RAD + std::f32::consts::PI).mcos();
+    let b = ((t + 1.0) * FLAP_DEGREES_PER_TICK * DEG_TO_RAD + std::f32::consts::PI).mcos();
     if a > 0.0 && b <= 0.0 {
         events.push(MobEvent::Sound(
             "entity.phantom.flap",
-            m.center(),
+            m.center(base).components(),
             0.95 + 0.05,
             0.95,
         ));
@@ -408,6 +401,7 @@ mod dive_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::TestMob;
     use crate::mobs::world::{test_player, with_built_test_world};
 
     /// The press geometry shared by the pane tests (#4928): a pane wall at
@@ -447,8 +441,13 @@ mod tests {
                 let mut w = w.clone();
                 w.player = Some(test_player(Vec3::new(2.8625, 64.0, 2.5)));
                 let kind = std::sync::Arc::new(types.types["minecraft:phantom"].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(1.9875, 64.2, 2.5), 0.0);
-                register(&mut m);
+                let mut t = TestMob::new(1, kind, Vec3::new(1.9875, 64.2, 2.5), 0.0);
+                let TestMob {
+                    mob: m,
+                    base,
+                    synced,
+                } = &mut t;
+                register(m);
                 // The eye-ray clears the wall, so targeting holds (#4929's
                 // rule is about roofs and full walls, not foot walls).
                 let mut target = AttackPlayerTarget { next_scan: 0 };
@@ -457,11 +456,13 @@ mod tests {
                 let level = &mut test_level.level();
                 let mut cx = Cx {
                     w: &w,
+                    base: &mut *base,
+                    synced: &mut *synced,
                     level,
                     events: &mut events,
                 };
                 m.ai.seen_cache.clear();
-                assert!(target.can_use(&mut m, &mut cx));
+                assert!(target.can_use(m, &mut cx));
                 // Swooping (`PhantomAttackStrategyGoal` set the phase), the
                 // sweep bites on the box overlap alone.
                 m.ai.target = Some(Who::Player);
@@ -473,10 +474,12 @@ mod tests {
                 let mut events = Vec::new();
                 let mut cx = Cx {
                     w: &w,
+                    base: &mut *base,
+                    synced: &mut *synced,
                     level,
                     events: &mut events,
                 };
-                sweep.tick(&mut m, &mut cx);
+                sweep.tick(m, &mut cx);
                 assert!(
                     events
                         .iter()
@@ -501,22 +504,29 @@ mod tests {
                 let mut w = w.clone();
                 w.player = Some(test_player(Vec3::new(2.8625, 64.0, 2.5)));
                 let kind = std::sync::Arc::new(types.types["minecraft:phantom"].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(1.9875, 64.2, 2.5), 0.0);
-                register(&mut m);
+                let mut t = TestMob::new(1, kind, Vec3::new(1.9875, 64.2, 2.5), 0.0);
+                let TestMob {
+                    mob: m,
+                    base,
+                    synced,
+                } = &mut t;
+                register(m);
                 let mut target = AttackPlayerTarget { next_scan: 0 };
                 let mut events = Vec::new();
                 let mut test_level = crate::health::TestLevel::new(0);
                 let level = &mut test_level.level();
                 let mut cx = Cx {
                     w: &w,
+                    base: &mut *base,
+                    synced: &mut *synced,
                     level,
                     events: &mut events,
                 };
                 m.ai.seen_cache.clear();
-                assert!(!target.can_use(&mut m, &mut cx));
+                assert!(!target.can_use(m, &mut cx));
                 m.ai.target = Some(Who::Player);
                 m.ai.seen_cache.clear();
-                assert!(!target.can_continue(&mut m, &mut cx));
+                assert!(!target.can_continue(m, &mut cx));
             }),
             "vanilla data is missing"
         );
@@ -559,24 +569,27 @@ mod tests {
                         let mut w = w.clone();
                         w.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
                         let kind = std::sync::Arc::new(types.types["minecraft:phantom"].clone());
-                        let mut m = Mob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
+                        let mut t = TestMob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
+                        let TestMob {
+                            mob: m,
+                            base,
+                            synced,
+                        } = &mut t;
                         let mut target = AttackPlayerTarget { next_scan: 0 };
                         let mut events = Vec::new();
                         let mut test_level = crate::health::TestLevel::new(0);
                         let level = &mut test_level.level();
                         let mut cx = Cx {
                             w: &w,
+                            base: &mut *base,
+                            synced: &mut *synced,
                             level,
                             events: &mut events,
                         };
-                        assert_eq!(target.can_use(&mut m, &mut cx), roof.is_none(), "{roof:?}");
+                        assert_eq!(target.can_use(m, &mut cx), roof.is_none(), "{roof:?}");
                         m.ai.target = Some(Who::Player);
                         m.ai.seen_cache.clear();
-                        assert_eq!(
-                            target.can_continue(&mut m, &mut cx),
-                            roof.is_none(),
-                            "{roof:?}"
-                        );
+                        assert_eq!(target.can_continue(m, &mut cx), roof.is_none(), "{roof:?}");
                     },
                 ),
                 "vanilla data is missing"
@@ -633,8 +646,16 @@ mod anchor_save_tests {
     #[test]
     fn a_phantoms_circling_anchor_survives_the_chunk_save() {
         let types = phantom_types();
-        let mut m = mob_from_nbt(&saved_phantom(Some([100, 64, -40])), &types, 1, None).unwrap();
+        let (_, mut m, synced) =
+            mob_from_nbt(&saved_phantom(Some([100, 64, -40])), &types, 1, None).unwrap();
         assert_eq!(m.extra.home, Some([100, 64, -40]), "the loaded anchor");
+        let base = crate::store::base::EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            m.kind.type_key,
+            [0; 4],
+            Vec3::new(0.5, 75.0, 0.5),
+            crate::store::base::DEFAULT_MAX_AIR,
+        );
         // `PhantomCircleAroundAnchorGoal.selectNext` flies around the anchor:
         // `anchor + (distance*cos(angle), -4 + height, distance*sin(angle))`.
         let mut circle = CircleAroundAnchor {
@@ -643,7 +664,7 @@ mod anchor_save_tests {
             clockwise: 1.0,
             angle: 0.0,
         };
-        circle.select_next(&mut m);
+        circle.select_next(&mut m, &base);
         let angle = 15.0f32.to_radians();
         let around = [
             100.0 + f64::from(10.0f32 * angle.mcos()),
@@ -659,7 +680,8 @@ mod anchor_save_tests {
         let source = saved_phantom(Some([100, 64, -40]));
         let saved = mob_to_nbt(
             &m,
-            [0; 4],
+            &base,
+            synced.read(),
             Some(&source),
             None,
             |_| None,
@@ -671,13 +693,15 @@ mod anchor_save_tests {
         );
         // A phantom with no anchor: `orElse(null)` on the way in, and no
         // `anchor_pos` on the way out even when the loaded save had one.
-        let mut loose = mob_from_nbt(&saved_phantom(None), &types, 2, None).unwrap();
+        let (_, mut loose, loose_synced) =
+            mob_from_nbt(&saved_phantom(None), &types, 2, None).unwrap();
         assert_eq!(loose.extra.home, None, "a save without anchor_pos");
         loose.extra.home = None;
         let stale = saved_phantom(Some([100, 64, -40]));
         let saved = mob_to_nbt(
             &loose,
-            [0; 4],
+            &base,
+            loose_synced.read(),
             Some(&stale),
             None,
             |_| None,
@@ -689,10 +713,17 @@ mod anchor_save_tests {
     #[test]
     fn a_phantoms_look_control_keeps_the_flight_pitch() {
         let types = phantom_types();
-        let mut m = mob_from_nbt(&saved_phantom(None), &types, 3, None).unwrap();
+        let (_, mut m, _) = mob_from_nbt(&saved_phantom(None), &types, 3, None).unwrap();
+        let mut base = crate::store::base::EntityBase::new(
+            mod_api::EntityId::new(3).unwrap(),
+            m.kind.type_key,
+            [0; 4],
+            Vec3::new(0.5, 75.0, 0.5),
+            crate::store::base::DEFAULT_MAX_AIR,
+        );
         // `PhantomLookControl.tick` is empty, unlike `LookControl.tick`.
-        m.head_pitch = -22.0;
-        m.look_control_tick();
-        assert_eq!(m.head_pitch, -22.0);
+        base.pitch = -22.0;
+        m.look_control_tick(&mut base);
+        assert_eq!(base.pitch, -22.0);
     }
 }

@@ -3,7 +3,7 @@
 //! (`setSuffocating`) and heading back to lava (`StriderGoToLavaGoal`).
 //! `extra.flag` is the synced `DATA_SUFFOCATING`.
 use super::{
-    Mob, MobEvent, MobWorld, Species,
+    Mob, MobEvent, MobSyncedRef, MobWorld, Species,
     data::PathComputationType,
     goals::{
         Breed, Cx, FollowParent, Goal, JUMP, LookAtPlayer, MOVE, MoveToBlock, Panic,
@@ -12,6 +12,7 @@ use super::{
     path::PathType,
 };
 use crate::blocks::Fluid;
+use crate::store::base::{BaseFlags, EntityBase};
 use sunrise_core::random::RandomSource;
 
 /// `SUFFOCATING_MODIFIER`: `-0.34F`, `ADD_MULTIPLIED_BASE`.
@@ -45,13 +46,19 @@ pub fn suffocating_modifier(m: &Mob) -> Option<(f64, super::finalize::Op)> {
 }
 /// `Strider.tick` before `super.tick()`: the tempted and retreating sounds,
 /// then cold unless in or on a warm block or riding a warm strider.
-pub fn pre_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+pub fn pre_tick(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) {
     if m.ai.goals.is_running("Tempt") && m.random.next_int_bound(140).unwrap_or(1) == 0 {
-        m.voice("entity.strider.happy", events);
+        m.voice(base, synced, "entity.strider.happy", events);
     } else if m.ai.panicking && m.random.next_int_bound(60).unwrap_or(1) == 0 {
-        m.voice("entity.strider.retreat", events);
+        m.voice(base, synced, "entity.strider.retreat", events);
     }
-    if m.no_ai {
+    if synced.no_ai() {
         return;
     }
     let warm = |p: [i32; 3]| {
@@ -60,45 +67,47 @@ pub fn pre_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             w.block_name(p[0], p[1], p[2]),
         )
     };
+    let position = base.position();
     let inside = [
-        m.core.position.x.floor() as i32,
-        m.core.position.y.floor() as i32,
-        m.core.position.z.floor() as i32,
+        position.x.floor() as i32,
+        position.y.floor() as i32,
+        position.z.floor() as i32,
     ];
-    let in_warm = warm(inside) || warm(m.block_on_legacy(w)) || m.fluids.lava > 0.0;
-    let on_warm_strider = m
-        .extra
-        .mount
+    let in_warm = warm(inside) || warm(m.block_on_legacy(base, w)) || m.fluids.lava > 0.0;
+    let on_warm_strider = w
+        .rides
+        .vehicle(base.id.get())
         .and_then(|id| w.seen(id))
         .is_some_and(|v| v.species == Species::Strider && !v.cold_strider);
     m.extra.flag = !in_warm && !on_warm_strider;
 }
 /// `Strider.floatStrider`, after the living tick: standing on the surface of
 /// lava, or bobbing up through it.
-pub fn float(m: &mut Mob, w: &MobWorld) {
-    if !m.fluids.in_lava {
+pub fn float(_m: &mut Mob, base: &mut EntityBase, w: &MobWorld) {
+    if !base.flags.contains(BaseFlags::IN_LAVA) {
         return;
     }
+    let position = base.position();
     let (x, y, z) = (
-        m.core.position.x.floor() as i32,
-        m.core.position.y.floor() as i32,
-        m.core.position.z.floor() as i32,
+        position.x.floor() as i32,
+        position.y.floor() as i32,
+        position.z.floor() as i32,
     );
     // `CollisionContext.isAbove(getLiquidCollisionShape(), blockPosition())`:
     // the column is half a block tall.
-    let above = m.core.position.y > f64::from(y) + 0.5 - f64::from(1.0e-5_f32);
+    let above = position.y > f64::from(y) + 0.5 - f64::from(1.0e-5_f32);
     if above && w.fluid(x, y + 1, z) != Fluid::Lava {
-        m.ground.on_ground = true;
+        base.flags.insert(BaseFlags::ON_GROUND);
     } else {
-        let v = m.core.velocity;
-        m.core.velocity = sunrise_core::geometry::Vec3::new(v.x * 0.5, v.y * 0.5 + 0.05, v.z * 0.5);
+        let v = base.velocity;
+        base.velocity = sunrise_core::geometry::Vec3::new(v.x * 0.5, v.y * 0.5 + 0.05, v.z * 0.5);
     }
 }
 /// `Strider.getWalkTargetValue`.
-pub fn walk_target_value(m: &Mob, w: &MobWorld, p: [i32; 3]) -> f32 {
+pub fn walk_target_value(_m: &Mob, base: &EntityBase, w: &MobWorld, p: [i32; 3]) -> f32 {
     if w.fluid(p[0], p[1], p[2]) == Fluid::Lava {
         10.0
-    } else if m.fluids.in_lava {
+    } else if base.flags.contains(BaseFlags::IN_LAVA) {
         f32::NEG_INFINITY
     } else {
         0.0
@@ -132,7 +141,7 @@ impl Goal for GoToLava {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if m.fluids.in_lava {
+        if cx.base.flags.contains(BaseFlags::IN_LAVA) {
             return false;
         }
         if self.0.next_start > 0 {
@@ -140,15 +149,15 @@ impl Goal for GoToLava {
             return false;
         }
         self.0.next_start = reduced(200 + m.random.next_int_bound(200).unwrap_or(0));
-        self.0.find_nearest(m, cx.w, lava_target)
+        self.0.find_nearest(m, cx.base, cx.w, lava_target)
     }
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        !m.fluids.in_lava && lava_target(cx.w, self.0.block)
+    fn can_continue(&mut self, _m: &mut Mob, cx: &mut Cx) -> bool {
+        !cx.base.flags.contains(BaseFlags::IN_LAVA) && lava_target(cx.w, self.0.block)
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        self.0.start(m, cx.w);
+        self.0.start(m, cx.base, cx.synced.read(), cx.w);
     }
     /// `MoveToBlockGoal.tick` towards `getMoveToTarget()` (the lava block),
     /// recomputing the path every 20 ticks (`shouldRecalculatePath`).
@@ -160,15 +169,22 @@ impl Goal for GoToLava {
             f64::from(b[1]) + 0.5,
             f64::from(b[2]) + 0.5,
         ];
-        let d2 = (m.core.position.x - center[0]).powi(2)
-            + (m.core.position.y - center[1]).powi(2)
-            + (m.core.position.z - center[2]).powi(2);
+        let position = cx.base.position();
+        let d2 = (position.x - center[0]).powi(2)
+            + (position.y - center[1]).powi(2)
+            + (position.z - center[2]).powi(2);
         if d2 >= 1.0 {
             self.0.reached = false;
             self.0.try_ticks += 1;
             if self.0.try_ticks % 20 == 0 {
                 let speed = self.0.speed;
-                m.nav_move_to(cx.w, [center[0], f64::from(b[1]), center[2]], speed);
+                m.nav_move_to(
+                    cx.base,
+                    cx.synced.read(),
+                    cx.w,
+                    [center[0], f64::from(b[1]), center[2]],
+                    speed,
+                );
             }
         } else {
             self.0.reached = true;

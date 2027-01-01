@@ -3,8 +3,9 @@
 //! (cramming) and the water's hurt; with AI and without.
 use super::hurt_teleport_contact_tests::{build, enderman, steps};
 use super::*;
-use crate::mobs::Seen;
 use crate::mobs::world::with_built_test_world;
+use crate::mobs::{Seen, TestMob};
+use crate::store::base::BaseFlags;
 use std::sync::Arc;
 
 const START: Vec3 = Vec3::new(0.5, 64.0, 0.5);
@@ -15,23 +16,27 @@ fn crowd(types: &crate::mobs::MobTypes) -> Vec<Seen> {
         .into_iter()
         .map(|(id, x)| {
             let kind = Arc::new(types.types["minecraft:pig"].clone());
-            let mut p = Mob::new(id, kind, Vec3::new(x, 64.0, 0.5), 0.0);
-            p.no_ai = true;
-            p.no_gravity = true;
-            p.seen(None, &crate::items::Items::empty())
+            let mut p = TestMob::new(id, kind, Vec3::new(x, 64.0, 0.5), 0.0);
+            p.synced.set_no_ai(true);
+            p.synced.set_no_gravity(true);
+            p.seen(
+                &crate::mobs::EmptyRides,
+                None,
+                &crate::items::Items::empty(),
+            )
         })
         .collect()
 }
 
 /// A fully frozen enderman standing in powder snow on the 40-tick beat, its
 /// AI paused (no goal draws) or off.
-fn frozen_enderman(types: &crate::mobs::MobTypes, seed: i64, no_ai: bool) -> Mob {
+fn frozen_enderman(types: &crate::mobs::MobTypes, seed: i64, no_ai: bool) -> TestMob {
     let mut m = enderman(types, seed * 104_729 + 1_234_567);
-    m.no_ai = no_ai;
+    m.synced.set_no_ai(no_ai);
     m.ai.ai_paused = !no_ai;
-    m.previous = m.core.position;
-    m.ticks_frozen = 140;
-    m.age = 40;
+    m.previous = m.base.position();
+    m.synced.set_ticks_frozen(140);
+    m.base.tick_count = 40;
     m
 }
 
@@ -66,17 +71,21 @@ fn a_crammed_frozen_enderman_is_hurt_by_the_freeze_first() {
                         let from = m.random.clone();
                         let mut expected = m.clone();
                         hurt(
-                            &mut expected,
+                            &mut expected.mob,
+                            &mut expected.base,
+                            &mut expected.synced,
                             &crowded,
                             &mut Vec::new(),
                             1.0,
                             Damage::of(DamageKind::Freeze),
                         );
-                        if expected.core.position != START {
+                        if expected.base.position() != START {
                             seen_cases[path][0] += 1;
                         } else if expected.random.next_int_bound(4).unwrap() == 0 {
                             hurt(
-                                &mut expected,
+                                &mut expected.mob,
+                                &mut expected.base,
+                                &mut expected.synced,
                                 &crowded,
                                 &mut Vec::new(),
                                 6.0,
@@ -85,14 +94,16 @@ fn a_crammed_frozen_enderman_is_hurt_by_the_freeze_first() {
                             seen_cases[path][1] += 1;
                         }
                         ai_and_finish_tick(
-                            &mut m,
+                            &mut m.mob,
+                            &mut m.base,
+                            &mut m.synced,
                             &crowded,
                             &mut crate::health::TestLevel::new(0).level(),
                             &mut Vec::new(),
                             None,
                         );
                         let at = format!("no_ai {no_ai}, seed {seed}");
-                        assert_eq!(m.core.position, expected.core.position, "{at}");
+                        assert_eq!(m.base.position(), expected.base.position(), "{at}");
                         assert_eq!(
                             steps(&from, &m.random),
                             steps(&from, &expected.random),
@@ -129,10 +140,12 @@ fn a_wet_frozen_enderman_is_hurt_by_the_freeze_first() {
                 for no_ai in [true, false] {
                     for seed in 0..10 {
                         let mut m = frozen_enderman(types, seed, no_ai);
-                        m.fluids.in_water = true;
-                        let health = m.health;
+                        m.base.flags.insert(BaseFlags::IN_WATER);
+                        let health = m.synced.health();
                         ai_and_finish_tick(
-                            &mut m,
+                            &mut m.mob,
+                            &mut m.base,
+                            &mut m.synced,
                             w,
                             &mut crate::health::TestLevel::new(0).level(),
                             &mut Vec::new(),
@@ -144,7 +157,7 @@ fn a_wet_frozen_enderman_is_hurt_by_the_freeze_first() {
                             Some(DamageKind::Freeze),
                             "{at}"
                         );
-                        assert_eq!(health - m.health, 1.0, "{at}: one hurt of 1");
+                        assert_eq!(health - m.synced.health(), 1.0, "{at}: one hurt of 1");
                     }
                 }
             },
@@ -171,22 +184,36 @@ fn a_zombie_out_of_powder_snow_since_last_tick_does_not_burn_yet() {
                     let mut burnt = 0;
                     for seed in 0..100 {
                         let kind = Arc::new(types.types["minecraft:zombie"].clone());
-                        let mut m = Mob::new(5, kind, Vec3::new(3.5, 64.0, 3.5), 0.0);
-                        register(&mut m);
+                        let mut m = TestMob::new(5, kind, Vec3::new(3.5, 64.0, 3.5), 0.0);
+                        register(&mut m.mob);
                         m.random = sunrise_core::random::LegacyRandom::new(seed);
-                        m.no_ai = no_ai;
+                        m.synced.set_no_ai(no_ai);
                         m.ai.ai_paused = !no_ai;
-                        m.ground.on_ground = true;
+                        m.base.flags.insert(BaseFlags::ON_GROUND);
                         let mut was = m.clone();
                         was.in_powder_snow = true;
                         let mut level = crate::health::TestLevel::new(0);
-                        tick(&mut m, &day, &mut level.level(), &mut Vec::new());
-                        tick(&mut was, &day, &mut level.level(), &mut Vec::new());
+                        let old_pos = m.server_old().pos;
+                        tick(
+                            &mut m.turn(),
+                            old_pos,
+                            &day,
+                            &mut level.level(),
+                            &mut Vec::new(),
+                        );
+                        let old_pos = was.server_old().pos;
+                        tick(
+                            &mut was.turn(),
+                            old_pos,
+                            &day,
+                            &mut level.level(),
+                            &mut Vec::new(),
+                        );
                         assert!(
-                            was.fire_ticks <= 0,
+                            was.base.fire_ticks <= 0,
                             "no_ai {no_ai}, seed {seed}: was in powder snow"
                         );
-                        burnt += usize::from(m.fire_ticks > 0);
+                        burnt += usize::from(m.base.fire_ticks > 0);
                     }
                     assert!(burnt > 0, "no_ai {no_ai}: some draw burns");
                 }

@@ -13,6 +13,7 @@ impl crate::game::ServerGame<'_> {
     /// change. Server-side.
     pub(in crate::game) fn native_effect_particle_modification(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         entity: LivingRef,
         effect: &ActiveEffect,
         original_particle: &ParticleOptions,
@@ -20,6 +21,7 @@ impl crate::game::ServerGame<'_> {
         visible: &mut bool,
     ) {
         self.fire_effect_particle_modification(
+            lp,
             entity,
             effect,
             original_particle,

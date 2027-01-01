@@ -1,28 +1,6 @@
 #![cfg(test)]
 use sunrise_core::geometry::Vec3;
 #[cfg(test)]
-pub(crate) mod nested_spawn_tests {
-    use crate::game::server_side::entity_server::taken_pass_tests;
-
-    #[test]
-    #[ignore = "daily"]
-    fn lifted_mob_callback_keeps_nested_spawns_until_the_next_pass() {
-        taken_pass_tests::in_both_dimensions(|game, balance| {
-            let kind = game.res.mob_types().get("minecraft:panda").unwrap().clone();
-            game.entities.mobs.push(sunrise_sim::mobs::Mob::new(
-                99,
-                kind,
-                sunrise_core::geometry::Vec3::new(0.5, 80.0, 0.5),
-                0.0,
-            ));
-            taken_pass_tests::assert_mob_spawn_survives(game, balance, |game| {
-                game.panda_sneezed(99);
-            });
-        });
-    }
-}
-
-#[cfg(test)]
 pub(crate) mod pickup_tests {
     use super::*;
     use sunrise_gameplay::game::game_tests::tests::server_game;
@@ -67,23 +45,26 @@ pub(crate) mod pickup_tests {
         let mut resources = None;
         let mut fixture = server_game(&mut resources);
         let game = fixture.game_mut();
-        game.options.dedicated = None;
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(4.5, 100.0, 4.5)));
+        game.with_turn(|game, lp| {game.options.dedicated = None;
+        lp.common.pl.player.set_live(PlayerMotion::new(
+            game.motion,
+            Vec3::new(4.5, 100.0, 4.5),
+        ));
         game.level.player_uuid = Some(THROWER);
         game.level.health = 20.0;
-        game.creative = false;
-        game.server.world_root = world.path().to_owned();
+        lp.common.pl.creative = false;
+        game.server.session.install_fixture_root(world.path());
         game.set_allow_commands(true);
         // Opening the world installs its staged advancement tree. Install the
         // custom tree afterwards so the first tick cannot replace it.
-        game.open_world_datapacks(&game.level.enabled_features.clone(), None)
+        game.open_world_datapacks(lp, &game.level.enabled_features.clone(), None)
             .unwrap();
         install_pickup_advancement(game);
         // `DistanceManager` keeps a chunk entity-ticking only while its whole
         // 5x5 neighbourhood is resident.
         for cx in -2..=2 {
             for cz in -2..=2 {
-                game.world.chunks.insert(
+                lp.common.lv.world.chunks.insert(
                     (cx, cz),
                     std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(cx, cz)),
                 );
@@ -96,27 +77,27 @@ pub(crate) mod pickup_tests {
             "summon minecraft:panda 4.5 100 6.5 {UUID:[I;9,9,9,9],PersistenceRequired:1b,CanPickUpLoot:1b}",
             "summon minecraft:item 4.5 100 6.5 {Item:{id:\"minecraft:bamboo\",count:1},Thrower:[I;413,0,0,1],PickupDelay:0s}",
         ] {
-            assert!(game.run_command(command), "{command}");
+            assert!(game.run_command(lp, command), "{command}");
         }
-        let id = game.mob_by_uuid([9, 9, 9, 9]).unwrap();
-        let holding = |g: &sunrise_gameplay::game::ServerGame<'_>| {
-            g.entities
-                .mobs
-                .iter()
-                .any(|m| m.core.id == id && m.extra.main_hand_id() == Some("minecraft:bamboo"))
+        let id = game.mob_by_uuid(lp, [9, 9, 9, 9]).unwrap();
+        let holding = |_g: &sunrise_gameplay::game::ServerGame<'_>, lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+            lp.common.lv.bodies.mobs.iter().any(|(key, m)| {
+                lp.common.lv.store.base(key).is_some_and(|b| b.id.get() == id)
+                    && m.extra.main_hand_id() == Some("minecraft:bamboo")
+            })
         };
         for _ in 0..20 {
-            if holding(&*game) {
+            if holding(&*game, lp) {
                 break;
             }
-            assert!(game.run_command("tick step 1"));
-            game.tick_server(false).unwrap();
+            assert!(game.run_command(lp, "tick step 1"));
+            game.tick_server(lp, false).unwrap();
         }
-        assert!(holding(&*game), "the panda took the bamboo");
+        assert!(holding(&*game, lp), "the panda took the bamboo");
         assert!(
-            game.adv.progress.has(ADV, "pickup"),
+            lp.common.pl.adv_progress.has(ADV, "pickup"),
             "the thrower's advancement: {:?}",
-            game.adv.progress.criteria
-        );
+            lp.common.pl.adv_progress.criteria
+        );});
     }
 }

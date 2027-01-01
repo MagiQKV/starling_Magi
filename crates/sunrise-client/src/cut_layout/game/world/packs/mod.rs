@@ -79,32 +79,43 @@ pub(crate) mod tests {
                     root.prepared().to_path_buf(),
                     sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
                     |game| {
-                        game.ui.vanilla_root = vanilla;
-                        game.mods = sources;
-                        game.client.settings.mods.enabled = enabled;
-                        // Drive the real entry point and join its CPU staging worker, without
-                        // applying the staged textures (which would need a window/GPU).
-                        let mut reload = |expected: Option<&str>| {
-                            game.spawn_pack_reload(ReloadKind::Selection).unwrap();
-                            let mut pending = game.client.pack_reload.0.take().unwrap();
-                            let staged = pending.handle.take().unwrap().join().unwrap().unwrap();
-                            let layers = &staged.client_pack.render.sprite_layers;
-                            for id in ["reload_boundary:block/oil_0", "reload_boundary:block/oil_1"]
-                            {
-                                assert_eq!(layers.contains_key(id), expected == Some(id), "{id}");
-                            }
-                        };
-                        mod_platform::__private::with_test_packages(&["reload_boundary"], || {
-                            reload(Some("reload_boundary:block/oil_0"));
-                            generation.store(1, Ordering::SeqCst);
-                            reload(Some("reload_boundary:block/oil_1"));
-                            // A provider that stops contributing must clear its old models.
-                            generation.store(2, Ordering::SeqCst);
-                            reload(None);
+                        game.with_here(|game, lp| {
+                            game.ui.vanilla_root = vanilla;
+                            game.mods = sources;
+                            game.client.settings.mods.enabled = enabled;
+                            // Drive the real entry point and join its CPU staging worker, without
+                            // applying the staged textures (which would need a window/GPU).
+                            let mut reload = |expected: Option<&str>| {
+                                game.spawn_pack_reload(lp, ReloadKind::Selection).unwrap();
+                                let mut pending = game.client.pack_reload.0.take().unwrap();
+                                let staged =
+                                    pending.handle.take().unwrap().join().unwrap().unwrap();
+                                let layers = &staged.client_pack.render.sprite_layers;
+                                for id in
+                                    ["reload_boundary:block/oil_0", "reload_boundary:block/oil_1"]
+                                {
+                                    assert_eq!(
+                                        layers.contains_key(id),
+                                        expected == Some(id),
+                                        "{id}"
+                                    );
+                                }
+                            };
+                            mod_platform::__private::with_test_packages(
+                                &["reload_boundary"],
+                                || {
+                                    reload(Some("reload_boundary:block/oil_0"));
+                                    generation.store(1, Ordering::SeqCst);
+                                    reload(Some("reload_boundary:block/oil_1"));
+                                    // A provider that stops contributing must clear its old models.
+                                    generation.store(2, Ordering::SeqCst);
+                                    reload(None);
+                                },
+                            );
+                            sunrise_client::fluid_models::register(vec![]);
+                            sunrise_client::fluid_models::set_world_looks([]);
+                            std::fs::remove_dir_all(dir).unwrap();
                         });
-                        sunrise_client::fluid_models::register(vec![]);
-                        sunrise_client::fluid_models::set_world_looks([]);
-                        std::fs::remove_dir_all(dir).unwrap();
                     },
                 );
             },
@@ -238,29 +249,33 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_mod_reads_whether_the_reload_overlay_is_up() {
         sunrise_client_gameplay::game::native_entity_refs::tests::with_client_game(|game| {
-            let visible = |game: &sunrise_client_gameplay::game::ClientGame<'_>| {
-                <sunrise_client_gameplay::game::ClientGame<'_> as mod_api::prelude::ScreensClientHost>::reload_overlay_visible(game)
-            };
-            assert!(!visible(game));
-            game.client.pack_reload.0 = Some(
-                PackReload::spawn_holding(ReloadKind::Selection, Duration::ZERO, |_| {
-                    Err("staged".into())
-                })
-                .unwrap(),
-            );
-            game.client.reload_overlay =
-                Some(sunrise_client_gameplay::game::client_side::packs::ReloadOverlay::default());
-            assert!(visible(game), "staging");
-            game.client.pack_reload.0 = None;
-            assert!(visible(game), "fading out after the reload");
-            game.client.reload_overlay = None;
-            assert!(!visible(game), "faded out");
+            game.with_here(|game, lp| {
+                let visible = |game: &sunrise_client_gameplay::game::ClientGame<'_>,
+                               lp: &sunrise_client_gameplay::game::ClientTurn| {
+                    <sunrise_client_gameplay::game::client_side::ClientAtRef<'_, '_> as mod_api::prelude::ScreensClientHost>::reload_overlay_visible(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp },
+                    )
+                };
+                assert!(!visible(game, lp));
+                game.client.pack_reload.0 = Some(
+                    PackReload::spawn_holding(ReloadKind::Selection, Duration::ZERO, |_| {
+                        Err("staged".into())
+                    })
+                    .unwrap(),
+                );
+                game.client.reload_overlay = Some(
+                    sunrise_client_gameplay::game::client_side::packs::ReloadOverlay::default(),
+                );
+                assert!(visible(game, lp), "staging");
+                game.client.pack_reload.0 = None;
+                assert!(visible(game, lp), "fading out after the reload");
+                game.client.reload_overlay = None;
+                assert!(!visible(game, lp), "faded out");
+            });
         });
     }
 
-    /// `LoadingOverlay.isReadyToFadeOut`: a reload that stages at once still
-    /// keeps its overlay up - the 1000 ms `fadeInStart` gate - so a small pack
-    /// does not flash the Mojang logo for a frame or two.
+    /// `LoadingOverlay.isReadyToFadeOut`'s 1000 ms gate (a server's reload) holds a reload that staged at once.
     #[test]
     fn a_fast_reload_keeps_the_overlay_up_before_it_applies() {
         assert_eq!(OVERLAY_HOLD, Duration::from_millis(1000));

@@ -1,7 +1,11 @@
 //! Prepared model choices with vanilla random draw consumption.
 use super::{BlockStateDefinition, Variant, VariantSet, bind::SelectedModels};
 use crate::json::{Result, error};
+use std::collections::BTreeMap;
 use sunrise_core::random::RandomSource;
+
+/// The current value of each client-side model property that answers one, by property id.
+pub type PropertyValues = BTreeMap<String, String>;
 
 #[derive(Clone, Debug)]
 enum Choice<T> {
@@ -11,10 +15,31 @@ enum Choice<T> {
         ends: Vec<i32>,
         total: i32,
     },
+    /// The arm of the property's current value; its arms are never selects.
+    Select {
+        property: String,
+        cases: Vec<(Vec<String>, Choice<T>)>,
+        fallback: Box<Choice<T>>,
+    },
 }
 impl Choice<Variant> {
     fn new(value: &VariantSet) -> Result<Self> {
         match value {
+            VariantSet::Select(select) => {
+                let arm = |set: &VariantSet| match Self::new(set)? {
+                    Self::Select { .. } => Err(error("nested model select")),
+                    arm => Ok(arm),
+                };
+                Ok(Self::Select {
+                    property: select.property.clone(),
+                    cases: select
+                        .cases
+                        .iter()
+                        .map(|case| Ok((case.when.clone(), arm(&case.apply)?)))
+                        .collect::<Result<_>>()?,
+                    fallback: Box::new(arm(&select.fallback)?),
+                })
+            }
             VariantSet::Single(value) => Ok(Self::Single(value.clone())),
             VariantSet::Weighted(entries) => {
                 let mut total = 0i32;
@@ -55,10 +80,59 @@ impl<T> Choice<T> {
                 ends: ends.clone(),
                 total: *total,
             },
+            Self::Select {
+                property,
+                cases,
+                fallback,
+            } => Choice::Select {
+                property: property.clone(),
+                cases: cases
+                    .iter()
+                    .map(|(when, arm)| (when.clone(), arm.map(f)))
+                    .collect(),
+                fallback: Box::new(fallback.map(f)),
+            },
         }
     }
-    fn select(&self, random: &mut impl RandomSource) -> &T {
+    /// The first variant of the choice: a weighted list's first entry, a select's fallback's.
+    fn first(&self) -> Option<&T> {
         match self {
+            Self::Single(value) => Some(value),
+            Self::Weighted { variants, .. } => variants.first(),
+            Self::Select { fallback, .. } => fallback.first(),
+        }
+    }
+    /// Every variant the choice can draw, in order.
+    fn each<'a>(&'a self, f: &mut impl FnMut(&'a T)) {
+        match self {
+            Self::Single(value) => f(value),
+            Self::Weighted { variants, .. } => variants.iter().for_each(f),
+            Self::Select {
+                cases, fallback, ..
+            } => {
+                cases.iter().for_each(|(_, arm)| arm.each(f));
+                fallback.each(f);
+            }
+        }
+    }
+    fn properties<'a>(&'a self, out: &mut Vec<&'a str>) {
+        if let Self::Select { property, .. } = self {
+            out.push(property);
+        }
+    }
+    fn select(&self, random: &mut impl RandomSource, values: &PropertyValues) -> &T {
+        match self {
+            Self::Select {
+                property,
+                cases,
+                fallback,
+            } => {
+                let arm = values
+                    .get(property)
+                    .and_then(|value| cases.iter().find(|(when, _)| when.contains(value)))
+                    .map_or(&**fallback, |(_, arm)| arm);
+                arm.select(random, values)
+            }
             Self::Single(value) => value,
             Self::Weighted {
                 variants,
@@ -115,7 +189,7 @@ impl<T> CompiledChoices<T> {
         };
         match self.variants.get(*index)? {
             Choice::Single(value) => Some(value),
-            Choice::Weighted { .. } => None,
+            Choice::Weighted { .. } | Choice::Select { .. } => None,
         }
     }
     /// The variant `particleMaterial` comes from: the first entry of a weighted
@@ -126,10 +200,26 @@ impl<T> CompiledChoices<T> {
             SelectedModels::Variant(index) => self.variants.get(*index)?,
             SelectedModels::Multipart(_) => self.multipart.first()?,
         };
-        Some(match choice {
-            Choice::Single(value) => value,
-            Choice::Weighted { variants, .. } => variants.first()?,
-        })
+        choice.first()
+    }
+    /// The model properties `selected` reads, one entry per select.
+    pub fn properties(&self, selected: &SelectedModels) -> Vec<&str> {
+        let mut out = Vec::new();
+        match selected {
+            SelectedModels::Variant(index) => {
+                if let Some(choice) = self.variants.get(*index) {
+                    choice.properties(&mut out);
+                }
+            }
+            SelectedModels::Multipart(indices) => {
+                for index in indices {
+                    if let Some(choice) = self.multipart.get(*index) {
+                        choice.properties(&mut out);
+                    }
+                }
+            }
+        }
+        out
     }
     /// Append selected variants without allocating intermediate part lists.
     pub fn collect<'a>(
@@ -147,10 +237,7 @@ impl<T> CompiledChoices<T> {
         selected: &SelectedModels,
         mut f: impl FnMut(&'a T),
     ) -> Result<()> {
-        let mut choice = |choice: &'a Choice<T>| match choice {
-            Choice::Single(value) => f(value),
-            Choice::Weighted { variants, .. } => variants.iter().for_each(&mut f),
-        };
+        let mut choice = |choice: &'a Choice<T>| choice.each(&mut f);
         match selected {
             SelectedModels::Variant(index) => choice(
                 self.variants
@@ -175,6 +262,17 @@ impl<T> CompiledChoices<T> {
         &'a self,
         selected: &SelectedModels,
         random: &mut impl RandomSource,
+        f: impl FnMut(&'a T),
+    ) -> Result<()> {
+        self.for_each_with(selected, random, &PropertyValues::new(), f)
+    }
+    /// [`Self::for_each`] with the model properties' current `values`: a select draws the case
+    /// holding its property's value, or its fallback when none does or the property is absent.
+    pub fn for_each_with<'a>(
+        &'a self,
+        selected: &SelectedModels,
+        random: &mut impl RandomSource,
+        values: &PropertyValues,
         mut f: impl FnMut(&'a T),
     ) -> Result<()> {
         match selected {
@@ -183,7 +281,7 @@ impl<T> CompiledChoices<T> {
                     .variants
                     .get(*index)
                     .ok_or_else(|| error("invalid variant selection"))?;
-                f(choice.select(random));
+                f(choice.select(random, values));
             }
             SelectedModels::Multipart(indices) => {
                 if indices.iter().any(|index| *index >= self.multipart.len()) {
@@ -192,7 +290,7 @@ impl<T> CompiledChoices<T> {
                 let seed = random.next_long();
                 for index in indices {
                     random.set_seed(seed);
-                    f(self.multipart[*index].select(random));
+                    f(self.multipart[*index].select(random, values));
                 }
             }
         }

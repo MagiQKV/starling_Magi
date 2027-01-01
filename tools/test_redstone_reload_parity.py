@@ -5,14 +5,15 @@ Vanilla reads a block entity's number fields with `get*Or` (any number type, thr
 conversion, and a default for anything else) and saves them in the field's type: a hopper's `TransferCooldown` and a
 comparator's `OutputSignal` with `getIntOr` and `putInt` (`HopperBlockEntity`, `ComparatorBlockEntity`), a shelf's
 `align_items_to_bottom` and a sign's `is_waxed` with `getBooleanOr`, a spawner's `Delay` with `getShortOr` and an end
-gateway's `Age` with `getLongOr`. A world holds them in another type when a tool, an old save or an edited file wrote
-it so. Vanilla 26.3 makes one flat world and saves these block entities far from spawn, then this script rewrites
-their values in the region file in other number types and as strings. Vanilla's dedicated server and Sunrise's
-(`sunrise-client --dedicated --nogui`) each load a copy, with no player on it and ticks frozen: the console
-forceloads the chunk (its first load, from disk), reads each value back (`data get block <pos> <key>`), changes a
-block of the chunk away from them (so the chunk is saved), saves (`save-all flush`) and stops. The script reads the
-saved fields, typed, from the region file (and checks the chunk was written again), then the server starts once more
-and reads them back. Every reply and every saved field must match vanilla's exactly, number type included.
+gateway's `Age` with `getLongOr`. A lectern's `Page` is clamped into its book (`Mth.clamp(Page, 0, pages - 1)`) and a
+beacon's `Levels` is never loaded (0 until `updateBase`). A world holds them in another type when a tool, an old save or
+an edited file wrote it so. Vanilla 26.3 makes one flat world and saves these block entities far from spawn, then this
+script rewrites their values in the region file in other number types and as strings. Vanilla's dedicated server and
+Sunrise's (`sunrise-client --dedicated --nogui`) each load a copy, with no player on it and ticks frozen: the console
+forceloads the chunk (its first load, from disk), reads each value back (`data get block <pos> <key>`), changes a block
+of the chunk away from them (so the chunk is saved), saves (`save-all flush`) and stops. The script reads the saved
+fields, typed, from the region file (and checks the chunk was written again), then the server starts once more and reads
+them back. Every reply and every saved field must match vanilla's exactly, number type included.
 
     python3 tools/test_redstone_reload_parity.py [--binary PATH]
 """
@@ -43,7 +44,14 @@ CASES = [
     ('minecraft:spawner', 'Delay', ['10000000000d', '23', '70000', '-1.5f', '"wrong"']),
     ('minecraft:end_gateway', 'Age', ['-1.5d', '-1.5f', '7', '23s', '"wrong"']),
     ('minecraft:oak_sign', 'is_waxed', ['2b', '256', '1.5d', '"wrong"']),
+    ('minecraft:lectern[has_book=true]', 'Page', ['10s', '10', '-1', '1.5d', '"wrong"']),
+    ('minecraft:beacon', 'Levels', ['4s', '4', '-1', '1.5d', '"wrong"']),
 ]
+# The other fields a block is placed with: a lectern's two-page book.
+PLACED = {
+    'minecraft:lectern[has_book=true]':
+        'Book:{id:"minecraft:writable_book",count:1,components:{"minecraft:writable_book_content":{pages:["a","b"]}}},',
+}
 # A block of the chunk away from the block entities: setting it makes the chunk unsaved.
 DIRT = (X + 15, Y, Z + 15)
 KINDS = {1: 'byte', 2: 'short', 3: 'int', 4: 'long', 5: 'float', 6: 'double', 8: 'string'}
@@ -254,7 +262,8 @@ def saved_world(command, build, world):
         console = Console(server)
         console(overworld(f'forceload add {X} {Z}'))
         console.until(overworld(f'execute if loaded {X} {Y} {Z}'), 'Test passed')
-        console(*(overworld(f'setblock {x} {y} {z} {block}{{{key}:0}}') for block, key, _, (x, y, z) in positions()))
+        console(*(overworld(f'setblock {x} {y} {z} {block}{{{PLACED.get(block, "")}{key}:0}}')
+                  for block, key, _, (x, y, z) in positions()))
         console(overworld(f'forceload remove {X} {Z}'))
         start = len(server.lines)
         server.console('save-all flush')

@@ -118,7 +118,7 @@ fn model_save_preserves_song_clock_presence_without_raw() {
     record_kept(&current);
     // The chunk writer uses this real overlay after encoding its model.
     // A stale input clock must not resurrect the removed modeled field.
-    let merged = merge_block_entity(&raw, &loaded, &current, false);
+    let merged = merge_block_entity(&raw, &loaded, &current, false, &[]);
     check("contradictory raw clock", &merged, None);
     record_kept(&merged);
     let canonical = crate::block_entity_nbt::canonical(&merged).unwrap();

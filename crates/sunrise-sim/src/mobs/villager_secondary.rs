@@ -2,7 +2,7 @@
 use super::*;
 
 #[sunrise_mod_api_macros::replaceable]
-pub(super) fn sense_secondary(m: &mut Mob, w: &MobWorld) {
+pub(super) fn sense_secondary(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
     let index = w.professions.state_index(&m.extra.profession);
     let custom = index
         .and_then(|index| w.professions.entry(index))
@@ -20,7 +20,7 @@ pub(super) fn sense_secondary(m: &mut Mob, w: &MobWorld) {
         mem(m).secondary_job_site.clear();
         return;
     }
-    let c = block_of(m.core.position);
+    let c = block_of(base.position());
     let mut sites = Vec::new();
     for x in -4..=4 {
         for y in -2..=2 {

@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use sunrise_core::random::{InvalidBound, RandomSource};
 #[derive(Clone, Debug)]
 pub struct ReplaceBlobsFeature {
-    targets: Arc<BTreeSet<BlockStateId>>,
+    targets: Arc<BTreeSet<BlockStateId>>, // LOOKUP
     state: BlockStateId,
     radius: IntProvider,
 }

@@ -6,6 +6,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// the state's own value. Publication is separate from reading this raw answer.
     fn query_dynamic_light_emission(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         pos: BlockPos,
         state: BlockStateId,
         dimension: impl FnOnce() -> LevelDimension,
@@ -18,7 +19,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
         }
         self.with_block_provider_query(state, BlockProviderQuery::LightEmission, || {
             let mut emission = None;
-            self.native_light_emission(dimension(), pos, state, &mut emission);
+            self.native_light_emission(lp, dimension(), pos, state, &mut emission);
             emission
         })
     }
@@ -27,13 +28,14 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     #[inline(always)]
     fn native_light_emission(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         dimension: LevelDimension,
         pos: BlockPos,
         state: BlockStateId,
         emission: &mut Option<u8>,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_light_emission(
-            self, dimension, pos, state, emission,
+            self, lp, dimension, pos, state, emission,
         );
     }
 }

@@ -942,11 +942,9 @@ fn a_chat_message_is_trimmed_and_its_whitespace_runs_collapsed() {
     assert_eq!(normalize_chat_message("a\n\nb\r\nc"), "a b c");
     assert_eq!(normalize_chat_message("\t \n"), "");
     assert_eq!(normalize_chat_message(""), "");
-    // Character.isWhitespace is not str::trim's Unicode whitespace: U+00A0 is
-    // no Java whitespace, so it is neither trimmed nor collapsed, while the
-    // ideographic space U+3000 and Java's U+001C separators are.
-    assert_eq!(normalize_chat_message(" \u{a0} hi"), "\u{a0} hi");
-    assert_eq!(normalize_chat_message("a\u{a0}\u{a0}b"), "a\u{a0}\u{a0}b");
+    // Commons normalizeSpace rewrites each NBSP to a space but only collapses Character.isWhitespace runs (NBSP is not one).
+    assert_eq!(normalize_chat_message(" \u{a0} hi"), "hi");
+    assert_eq!(normalize_chat_message("a\u{a0}\u{a0}b"), "a  b");
     assert_eq!(normalize_chat_message("a\u{3000}\u{3000}b"), "a b");
     assert_eq!(normalize_chat_message("a\u{1c}b"), "a b");
 }

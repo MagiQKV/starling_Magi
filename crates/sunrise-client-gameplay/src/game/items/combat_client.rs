@@ -27,7 +27,11 @@ impl ClientGame<'_> {
     }
     /// Entity event 67 from a server, for this client's own player or an
     /// entity it draws.
-    pub(in crate::game::client_side) fn remote_drown(&mut self, id: i32) {
+    pub(in crate::game::client_side) fn remote_drown(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: i32,
+    ) {
         assert!(
             !self.is_logical_server(),
             "remote_drown called on Server role"
@@ -38,18 +42,18 @@ impl ClientGame<'_> {
             .as_ref()
             .is_some_and(|r| r.entity_id == id);
         let body = if own {
-            self.common.player.as_ref().map(|p| {
+            lp.common.pl.player.as_ref().map(|p| {
                 let (at, v) = (p.position, p.velocity);
                 ([at.x, at.y, at.z], [v.x, v.y, v.z])
             })
         } else {
-            self.common
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == id as u32)
-                .map(|m| {
-                    let (at, v) = (m.core.position, m.core.velocity);
+            self.client
+                .replicas
+                .key_by_wire_i32(id)
+                .filter(|&k| lp.common.lv.bodies.mobs.contains(k))
+                .and_then(|k| self.client.replica_store.view().base(k))
+                .map(|base| {
+                    let (at, v) = (base.position(), base.velocity);
                     ([at.x, at.y, at.z], [v.x, v.y, v.z])
                 })
         };

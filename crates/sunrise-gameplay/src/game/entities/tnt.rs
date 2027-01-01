@@ -2,28 +2,47 @@
 //! power 4, `TntRenderer` swell and white flash, and `TntBlock.useItemOn`
 //! (flint and steel / fire charge).
 use crate::game::ServerGame;
-use crate::game::server_side::lan_entities::advance_entity_id_counter;
-use sunrise_core::{
-    geometry::{Aabb, Vec3},
-    position::BlockPos,
-    random::RandomSource,
-};
+use crate::game::deflect::with_flag;
+use sunrise_core::{geometry::Vec3, position::BlockPos, random::RandomSource};
 use sunrise_game_data::{Result, text::Text};
 use sunrise_gameplay_common::game::{
-    item_abilities::ItemAbilitiesGameExt1 as _, tnt_common::PrimedTnt,
+    collision_source::Mover, item_abilities::ItemAbilitiesGameExt1 as _, tnt_common::PrimedTnt,
 };
 use sunrise_items::items::ItemStack;
 use sunrise_sim::lan::playerdata::uuid_ints;
 use sunrise_sim::mobs::Who;
+use sunrise_sim::store::{
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase, RemovalReason, SHARED_FLAG_ON_FIRE},
+    classes_generated::{EntityC, PrimedTntC},
+    cold::ColdBase,
+    key::EntityKey,
+    occupant::ServerOccupant,
+    synced::types::SlotBlockState,
+};
 use sunrise_world::level::flags as level_flags;
+
+fn tnt_key(lp: &crate::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    let key = lp
+        .common
+        .lv
+        .store
+        .by_id(mod_api::EntityId::new(id)?)?
+        .entity_key()?;
+    lp.common.lv.bodies.tnts.contains(key).then_some(key)
+}
 
 impl ServerGame<'_> {
     /// Asks the mods whether the TNT at `pos` may be primed
     /// (`native_tnt_primed`); the acting guest, if any, is its player.
-    pub(in crate::game) fn tnt_prime_allowed(&mut self, pos: BlockPos) -> bool {
+    pub(in crate::game) fn tnt_prime_allowed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: BlockPos,
+    ) -> bool {
         let mut cancel = false;
         self.native_tnt_primed(
-            self.server.lan_acting_uuid,
+            lp,
+            self.server.players.actor_uuid(),
             [pos.x, pos.y, pos.z],
             &mut cancel,
         );
@@ -38,9 +57,14 @@ impl ServerGame<'_> {
     }
     /// Primes TNT a level event announced, or, when the mods refuse, puts
     /// back the block the fire or signal had already taken out.
-    pub(in crate::game::server_side) fn prime_tnt_event(&mut self, pos: BlockPos, rot: f64) {
-        if self.tnt_prime_allowed(pos) {
-            self.add_primed_tnt(pos, rot, 80, None, None);
+    pub(in crate::game::server_side) fn prime_tnt_event(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: BlockPos,
+        rot: f64,
+    ) {
+        if self.tnt_prime_allowed(lp, pos) {
+            self.add_primed_tnt(lp, pos, rot, 80, None, None);
             return;
         }
         // Refused: the level queued the fuse sound and the game event right
@@ -55,14 +79,17 @@ impl ServerGame<'_> {
         else {
             return;
         };
-        if self.common.world.block(pos.x, pos.y, pos.z) == self.common.world.air {
+        if lp.common.lv.world.block(pos.x, pos.y, pos.z) == lp.common.lv.world.air {
             let flags = level_flags::UPDATE_CLIENTS | level_flags::UPDATE_SKIP_ON_PLACE;
-            self.with_level(|b, level, ticks| b.set_block(level, ticks, pos, tnt, flags));
+            self.with_level(lp, |b, level, ticks| {
+                b.set_block(level, ticks, pos, tnt, flags)
+            });
         }
     }
     /// Adds primed TNT at the block's bottom centre, pushed along `rot`.
     pub fn add_primed_tnt(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: BlockPos,
         rot: f64,
         fuse: i32,
@@ -75,22 +102,28 @@ impl ServerGame<'_> {
             f64::from(pos.z) + 0.5,
         );
         // An id from the entity counter at once, so a command can name it.
-        advance_entity_id_counter(&mut self.server.next_entity);
+        let id = self.take_entity_id();
+        let Some(entity_id) = mod_api::EntityId::new(id) else {
+            return;
+        };
         // Entity: the UUID is the first two draws of the TNT's own random.
         let uuid = sunrise_sim::save::insecure_uuid(&mut sunrise_level::random_source::entity());
-        self.common
-            .persist
-            .uuids
-            .insert(self.server.next_entity, uuid);
-        self.common.entities.tnts.push(PrimedTnt {
+        let mut base = EntityBase::new(
+            entity_id,
+            mod_api::__private::entity_types::TNT,
+            uuid,
+            position,
+            DEFAULT_MAX_AIR,
+        );
+        base.velocity = Vec3::new(
+            -sunrise_core::jmath::sin(rot) * 0.02,
+            f64::from(0.2f32),
+            -sunrise_core::jmath::cos(rot) * 0.02,
+        );
+        let tnt = PrimedTnt {
             size_answer: None,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
-            core: sunrise_sim::entity_core::EntityCore::new(
-                self.server.next_entity,
-                position,
-                Vec3::new(-rot.sin() * 0.02, f64::from(0.2f32), -rot.cos() * 0.02),
-            ),
             no_gravity: false,
             previous: position,
             fuse,
@@ -105,56 +138,143 @@ impl ServerGame<'_> {
             power: 4.0,
             used_portal: false,
             block_state: None,
-        });
-        // `PrimedTnt` defaults `DATA_FUSE_ID` to 80; non-default fuses (e.g.
-        // `TntBlock.wasExploded` calling `setFuse` before `addFreshEntity`) stay
-        // dirty across pairing until the first `sendChanges`.
-        if fuse != 80 {
-            self.common.persist.force_meta(self.server.next_entity, 8);
+        };
+        let bounds = tnt.bounds_at(position);
+        let mut edit = self.edit_server_tx(lp);
+        let Ok(key) = edit.spawn(base, ColdBase::new(), bounds, true) else {
+            return;
+        };
+        if edit.commit().is_none() {
+            return;
+        }
+        lp.common.lv.bodies.tnts.insert(key, tnt);
+        self.sync_tnt_slots(lp, key);
+        // ServerLevel.addFreshEntity.
+        self.native_joins_flush(lp, false, 0);
+        self.lan_add_joined(lp, key);
+    }
+    /// Writes a turn's position, velocity, fall distance and ground flag back through the store.
+    fn commit_tnt_state(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        (pos, vel): (Vec3, Vec3),
+    ) {
+        let (fall, on_ground) = lp
+            .common
+            .lv
+            .bodies
+            .tnts
+            .get(key)
+            .map_or((0.0, false), |t| (t.fall_distance, t.ground.on_ground));
+        let mut edit = self.edit_server(lp);
+        let _ = edit.set_position(ServerOccupant::Entity(key), pos);
+        if let Some((mut actor, _)) = edit.turn_view(key) {
+            actor.set_velocity(vel);
+            actor.set_fall_distance(fall);
+            actor.set_on_ground(on_ground);
         }
     }
+    /// Writes the TNT `key`'s fuse, block state (`None` is the default `minecraft:tnt` state) and no-gravity slots from its row.
+    pub(in crate::game) fn sync_tnt_slots(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        let Some(t) = lp.common.lv.bodies.tnts.get(key) else {
+            return;
+        };
+        let (fuse, no_gravity) = (t.fuse, t.no_gravity);
+        let state = t
+            .block_state
+            .or_else(|| {
+                self.common
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:tnt")
+            })
+            .map(|state| SlotBlockState(state.0 as i32));
+        let at = ServerOccupant::Entity(key);
+        self.edit_server_with_bodies(lp, |edit, _| {
+            let on_fire = edit
+                .base(key)
+                .is_some_and(|b| b.fire_ticks > 0 || b.flags.contains(BaseFlags::HAS_VISUAL_FIRE));
+            if let Some(mut synced) = edit.synced(at)
+                && let Some(mut view) = synced.view::<PrimedTntC>()
+            {
+                let shared = view.get(EntityC::DATA_SHARED_FLAGS_ID);
+                let _ = view.set(
+                    EntityC::DATA_SHARED_FLAGS_ID,
+                    with_flag(shared, SHARED_FLAG_ON_FIRE as i8, on_fire),
+                );
+                let _ = view.set(PrimedTntC::DATA_FUSE_ID, fuse);
+                if let Some(state) = state {
+                    let _ = view.set(PrimedTntC::DATA_BLOCK_STATE_ID, state);
+                }
+                let _ = view.set(EntityC::DATA_NO_GRAVITY, no_gravity);
+            }
+        });
+    }
     /// The end of a piston's `Entity.move(MoverType.PISTON, …)` for primed TNT
-    /// `i`, after restitution, for a step of `moved` from `from` (which it
+    /// `key`, after restitution, for a step of `moved` from `from` (which it
     /// skipped if tiny): its fall and the block speed factor, then
     /// `moveEntityByPiston`'s `applyEffectsFromBlocks(previousPos, position)`,
     /// so powder snow it was pushed into makes it stuck.
-    pub(in crate::game) fn finish_tnt_piston_move(&mut self, i: usize, from: Vec3) {
-        let t = &mut self.common.entities.tnts[i];
+    pub(in crate::game) fn finish_tnt_piston_move(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        from: Vec3,
+    ) {
+        let Some(base) = lp.common.lv.store.base(key) else {
+            return;
+        };
+        let (pos, vel) = (base.position(), base.velocity);
         let factor = sunrise_sim::motion::block_speed_factor_at(
-            &self.common.world,
+            &lp.common.lv.world,
             &self.common.res.motion().blocks,
             &self.common.loop_context,
-            t.core.position,
+            pos,
             None,
         );
-        t.core.velocity = sunrise_world::entity_move::scale_by_block_speed(t.core.velocity, factor);
-        self.tnt_piston_block_effects(i, from);
+        let vel = sunrise_world::entity_move::scale_by_block_speed(vel, factor);
+        self.commit_tnt_state(lp, key, (pos, vel));
+        self.tnt_piston_block_effects(lp, key, from);
     }
     /// `moveEntityByPiston`'s `applyEffectsFromBlocks(previousPos, position)`
-    /// for primed TNT `i`, also run when `limitPistonMovement` left no push.
-    pub(in crate::game) fn tnt_piston_block_effects(&mut self, i: usize, from: Vec3) {
-        let t = &self.common.entities.tnts[i];
-        let (id, footprint, ground, mut velocity) = (
-            t.core.id,
-            (t.core.position, t.bounds()),
-            t.ground,
-            t.core.velocity,
-        );
-        let writes = self.body_step_on((id, "minecraft:tnt"), footprint, &ground, &mut velocity);
-        let side = server_game_side!(self);
-        let t = &mut self.common.entities.tnts[i];
-        let known = t.core.velocity;
-        t.core.velocity = velocity;
+    /// for primed TNT `key`, also run when `limitPistonMovement` left no push.
+    pub(in crate::game) fn tnt_piston_block_effects(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        from: Vec3,
+    ) {
+        let (Some(base), Some(t)) = (
+            lp.common.lv.store.base(key),
+            lp.common.lv.bodies.tnts.get(key),
+        ) else {
+            return;
+        };
+        let (id, pos, known) = (base.id.get(), base.position(), base.velocity);
+        let (footprint, ground) = ((pos, t.bounds_at(pos)), t.ground);
+        let mut velocity = known;
+        let writes =
+            self.body_step_on(lp, (id, "minecraft:tnt"), footprint, &ground, &mut velocity);
+        let side = server_game_side!(lp; self);
+        let Some(t) = lp.common.lv.bodies.tnts.get_mut(key) else {
+            return;
+        };
         super::entity::apply_contact_writes(
             writes,
-            &mut t.core.velocity,
+            &mut velocity,
             Some(&mut t.fall_distance),
             Some(&mut t.stuck),
             None,
         );
         let tops = t.apply_effects_from_blocks(
             sunrise_sim::motion::BodyMotion {
-                world: &self.common.world,
+                world: &lp.common.lv.world,
                 facts: self.common.res.facts(),
                 collision: self.common.collision,
                 context: &self.common.loop_context,
@@ -163,81 +283,127 @@ impl ServerGame<'_> {
             },
             self.common.pack.assets.registry,
             from,
+            (pos, &mut velocity),
             None,
         );
-        let (to, bounds) = (t.core.position, t.bounds());
-        self.entity_powder_snow_particles(from, to, bounds, known, false);
-        for pos in tops {
-            self.bubble_column_particles(pos);
+        let bounds = t.bounds_at(pos);
+        self.commit_tnt_state(lp, key, (pos, velocity));
+        self.entity_powder_snow_particles(lp, from, pos, bounds, known, false);
+        for top in tops {
+            self.bubble_column_particles(lp, top);
         }
     }
-    pub(in crate::game::server_side) fn take_removed_tnt(&mut self, id: u32) -> Option<PrimedTnt> {
-        self.with_destroying_vehicle(super::commands::Target::Tnt(id), |game| {
-            let i = game.entities.tnts.iter().position(|t| t.core.id == id)?;
-            crate::game::record_departure!(game.common.dim, id, "minecraft:tnt", Some("discarded"));
-            Some(game.entities.tnts.remove(i))
+    pub(in crate::game::server_side) fn take_removed_tnt(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<PrimedTnt> {
+        self.with_destroying_vehicle(lp, super::commands::Target::Tnt(id), |game, lp| {
+            let key = tnt_key(lp, id)?;
+            crate::game::record_departure!(
+                lp.common.lv.dim(),
+                id,
+                "minecraft:tnt",
+                Some("discarded")
+            );
+            game.edit_server(lp).remove(key, RemovalReason::Discarded);
+            let tnt = lp.common.lv.bodies.tnts.remove(key)?;
+            game.native_entity_left(lp, id);
+            Some(tnt)
         })?
     }
 
-    /// `PrimedTnt.tick` for every primed TNT, in order; an expired fuse
-    /// explodes immediately (later TNT in the list feel its knockback this
-    /// tick). TNT primed by an explosion starts ticking next tick.
-    /// One primed TNT's `tick`: it moves, and explodes when its fuse is out.
-    /// `i` is its place in the list; the caller has checked it is ticking.
-    /// `entities` are the boxes that stop its move (`Game::entity_collisions` with `Mover::Passive`).
-    pub fn tick_one_tnt(&mut self, i: usize, entities: &[Aabb]) -> Result<()> {
-        let t = &mut self.common.entities.tnts[i];
+    /// `PrimedTnt.tick` after `baseTick`: moves TNT `key` and explodes when its fuse runs out.
+    pub fn tick_tnt_body(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) -> Result<()> {
+        let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
+            return Ok(());
+        };
+        let (id, mut position, mut velocity, fall) = (
+            base.id.get(),
+            base.position(),
+            base.velocity,
+            base.fall_distance,
+        );
+        let Some(tnt) = lp.common.lv.bodies.tnts.get_mut(key) else {
+            return Ok(());
+        };
+        tnt.fall_distance = fall;
+        let area = tnt.bounds_at(position).expand_towards(velocity);
+        let mut entities = Vec::new();
+        sunrise_sim::entities::ObstacleGrid::new(self.entity_collisions(lp, Mover::Passive))
+            .near(area.inflate(Vec3::new(1.0, 1.0, 1.0)), &mut entities);
         let motion = sunrise_sim::motion::BodyMotion {
-            world: &self.common.world,
+            world: &lp.common.lv.world,
             collision: self.common.collision,
             facts: self.common.res.facts(),
             blocks: Some(&self.common.res.motion().blocks),
             context: &self.common.loop_context,
             side: None,
         };
-        let (movement, recorded) =
-            t.move_before_fall(motion, Some(self.common.border.geometry()), entities);
-        let (id, position, bounds) = (t.core.id, t.core.position, t.bounds());
-        if t.check_fall_damage(movement.moved.y) {
-            self.nonliving_fall_on(id, position, movement.effect);
-            self.post_landing_event(position, bounds, false);
+        let Some(t) = lp.common.lv.bodies.tnts.get_mut(key) else {
+            return Ok(());
+        };
+        let (movement, recorded) = t.move_before_fall(
+            (id, &mut position, &mut velocity),
+            motion,
+            Some(lp.common.lv.border.geometry()),
+            &entities,
+        );
+        let bounds = t.bounds_at(position);
+        let landed = t.check_fall_damage(movement.moved.y);
+        self.commit_tnt_state(lp, key, (position, velocity));
+        if landed {
+            self.nonliving_fall_on(lp, id, position, movement.effect);
+            self.post_landing_event(lp, position, bounds, false);
         }
-        let Some(i) =
-            super::native_ticks::place(&self.common.entities.tnts, i, |t| t.core.id == id)
-        else {
+        if !tnt_key(lp, id).is_some_and(|live| live == key) {
+            return Ok(());
+        }
+        let Some(t) = lp.common.lv.bodies.tnts.get(key) else {
             return Ok(());
         };
-        let response = self.common.entities.tnts[i]
-            .move_restitution(self.common.body_motion(&game_side!(self)), movement);
-        let mut velocity = self.finish_body_restitution((id, "minecraft:tnt"), position, response);
-        let Some(i) =
-            super::native_ticks::place(&self.common.entities.tnts, i, |t| t.core.id == id)
-        else {
+        let response = t.move_restitution(
+            (id, velocity),
+            self.common.body_motion(&lp.common, &game_side!(lp; self)),
+            movement,
+        );
+        let mut velocity =
+            self.finish_body_restitution(lp, (id, "minecraft:tnt"), position, response);
+        if !tnt_key(lp, id).is_some_and(|live| live == key) {
             return Ok(());
-        };
+        }
         self.common
-            .body_motion(&game_side!(self))
+            .body_motion(&lp.common, &game_side!(lp; self))
             .apply_block_speed(position, &mut velocity);
-        let ground = self.common.entities.tnts[i].ground;
+        let Some(ground) = lp.common.lv.bodies.tnts.get(key).map(|t| t.ground) else {
+            return Ok(());
+        };
         let writes = self.body_step_on(
+            lp,
             (id, "minecraft:tnt"),
             (position, bounds),
             &ground,
             &mut velocity,
         );
-        let side = server_game_side!(self);
-        let t = &mut self.common.entities.tnts[i];
-        t.core.velocity = velocity;
+        let side = server_game_side!(lp; self);
+        let Some(t) = lp.common.lv.bodies.tnts.get_mut(key) else {
+            return Ok(());
+        };
         super::entity::apply_contact_writes(
             writes,
-            &mut t.core.velocity,
+            &mut velocity,
             Some(&mut t.fall_distance),
             Some(&mut t.stuck),
             None,
         );
         let tops = t.finish_tick(
+            (position, &mut velocity),
             sunrise_sim::motion::BodyMotion {
-                world: &self.common.world,
+                world: &lp.common.lv.world,
                 collision: self.common.collision,
                 facts: self.common.res.facts(),
                 blocks: Some(&self.common.res.motion().blocks),
@@ -248,33 +414,33 @@ impl ServerGame<'_> {
             &self.common.res.motion().fluids,
             recorded.then_some(movement.wanted),
         );
-        let snow = (t.previous, t.core.position, t.bounds(), t.core.velocity);
-        self.entity_powder_snow_particles(snow.0, snow.1, snow.2, snow.3, false);
+        let (previous, bounds) = (t.previous, t.bounds_at(position));
         // Its move is filed at once, also for one about to explode.
-        let (from, to) = (snow.0, snow.1);
-        self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
-        for pos in tops {
-            self.bubble_column_particles(pos);
+        self.commit_tnt_state(lp, key, (position, velocity));
+        self.entity_powder_snow_particles(lp, previous, position, bounds, velocity, false);
+        for top in tops {
+            self.bubble_column_particles(lp, top);
         }
-        let Some(i) =
-            super::native_ticks::place(&self.common.entities.tnts, i, |t| t.core.id == id)
-        else {
+        if !tnt_key(lp, id).is_some_and(|live| live == key) {
+            return Ok(());
+        }
+        self.sync_tnt_slots(lp, key);
+        let Some(t) = lp.common.lv.bodies.tnts.get(key) else {
             return Ok(());
         };
-        let t = &self.common.entities.tnts[i];
         if t.fuse <= 0 {
             let center = [
-                t.core.position.x,
-                t.core.position.y + PrimedTnt::SIZE * 0.0625,
-                t.core.position.z,
+                position.x,
+                position.y + PrimedTnt::SIZE * 0.0625,
+                position.z,
             ];
-            let bounds = t.bounds();
-            let (id, owner, guest, power) = (t.core.id, t.owner, t.guest, t.power);
+            let bounds = t.bounds_at(position);
+            let (owner, guest, power) = (t.owner, t.guest, t.power);
             let used_portal = t.used_portal;
-            let silent = self.entity_silent(id);
-            let (owner, guest) = self.tnt_owner(id, owner, guest);
-            let in_water = self.bounds_in_water(bounds);
-            if self.take_removed_tnt(id).is_none() {
+            let silent = self.entity_silent(lp, id);
+            let (owner, guest) = self.tnt_owner(lp, id, owner, guest);
+            let in_water = self.bounds_in_water(lp, bounds);
+            if self.take_removed_tnt(lp, id).is_none() {
                 return Ok(());
             }
             // PrimedTnt.tick: with `tnt_explodes` off it goes away without exploding.
@@ -289,11 +455,12 @@ impl ServerGame<'_> {
             // ExplosionInteraction.TNT: the tnt_explosion_drop_decay rule.
             let interaction =
                 self.destroy_type(sunrise_game_data::gamerules::vanilla::TNT_EXPLOSION_DROP_DECAY);
-            self.server.combat.0.explosion_in_water = in_water;
-            self.server.combat.0.explosion_direct = Some((id, "minecraft:tnt"));
-            self.set_blast_owner(owner, guest);
-            let result = self.with_hive_emptying_blast(|g| {
+            lp.pl.combat.0.explosion_in_water = in_water;
+            lp.pl.combat.0.explosion_direct = Some((id, "minecraft:tnt"));
+            self.set_blast_owner(lp, owner, guest);
+            let result = self.with_hive_emptying_blast(lp, |g, lp| {
                 g.server_explode_from(
+                    lp,
                     center,
                     power,
                     interaction,
@@ -308,41 +475,56 @@ impl ServerGame<'_> {
                         ),
                 )
             });
-            self.server.combat.0.blast_owner = None;
-            self.server.combat.0.blast_owner_player = false;
-            self.server.combat.0.blast_guest = None;
-            self.server.combat.0.explosion_in_water = false;
-            self.server.combat.0.explosion_direct = None;
+            lp.pl.combat.0.blast_owner = None;
+            lp.pl.combat.0.blast_owner_player = false;
+            lp.pl.combat.0.blast_guest = None;
+            lp.pl.combat.0.explosion_in_water = false;
+            lp.pl.combat.0.explosion_direct = None;
             result?;
         }
         Ok(())
     }
-    /// The saved compound of primed TNT `i`: chunk saves, `/data get`, portals.
-    pub fn tnt_nbt(&mut self, i: usize) -> sunrise_core::nbt::Tag {
-        let id = self.common.entities.tnts[i].core.id;
-        let uuid = self.uuid_for(id);
-        let owner = self.tnt_owner_uuid(
-            self.common.entities.tnts[i].owner,
-            self.common.entities.tnts[i].guest,
-        );
-        let t = &self.common.entities.tnts[i];
-        sunrise_sim::entity_nbt::tnt_to_nbt(
-            t.core.position,
-            t.core.velocity,
+    /// The saved compound of primed TNT `key`: chunk saves, `/data get`, portals.
+    pub fn tnt_nbt(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) -> sunrise_core::nbt::Tag {
+        const LIVE: &str = "a saved primed TNT has a store row and a body";
+        let id = lp.common.lv.store.base(key).expect(LIVE).id.get();
+        let t = lp.common.lv.bodies.tnts.get(key).expect(LIVE);
+        let (owner, guest) = (t.owner, t.guest);
+        let uuid = self.uuid_for(lp, id);
+        let owner = self.tnt_owner_uuid(lp, owner, guest);
+        let base = lp.common.lv.store.base(key).expect(LIVE);
+        let t = lp.common.lv.bodies.tnts.get(key).expect(LIVE);
+        let no_gravity = base.synced().no_gravity();
+        let mut tag = sunrise_sim::entity_nbt::tnt_to_nbt(
+            base.position(),
+            base.velocity,
             t.ground.on_ground,
-            t.fall_distance,
+            base.fall_distance,
             t.fuse,
             t.power,
             t.block_state_nbt(self.common.pack.assets.registry),
-            t.rotation,
+            [base.yaw, base.pitch],
             uuid,
             owner,
-            self.common.persist.raw.get(&id),
-        )
+            lp.common.lv.store.raw(key),
+        );
+        if let sunrise_core::nbt::Tag::Compound(map) = &mut tag {
+            if no_gravity {
+                map.insert("NoGravity".into(), sunrise_core::nbt::Tag::Byte(1));
+            } else {
+                map.remove_str("NoGravity");
+            }
+        }
+        tag
     }
     /// `EntityReference.of(owner)`: the UUID of the player or mob that lit it.
     pub(in crate::game::server_side) fn tnt_owner_uuid(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         owner: Option<Who>,
         guest: Option<u32>,
     ) -> Option<[i32; 4]> {
@@ -357,16 +539,14 @@ impl ServerGame<'_> {
                     .map(|g| uuid_ints(g.uuid)),
                 None => self.common.level.player_uuid,
             },
-            Who::Mob(id) if self.common.entities.mobs.iter().any(|m| m.core.id == id) => {
-                Some(self.uuid_for(id))
-            }
-            Who::Mob(id) => self.common.persist.uuids.get(&id).copied(),
+            Who::Mob(id) => self.entity_uuid_in_level(lp, id),
         }
     }
     /// `PrimedTnt.getOwner` for the TNT `id` whose own owner is `owner`: else
     /// the one it was loaded with.
     pub(in crate::game::server_side) fn tnt_owner(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         id: u32,
         owner: Option<Who>,
         guest: Option<u32>,
@@ -374,22 +554,22 @@ impl ServerGame<'_> {
         match owner {
             Some(_) => (owner, guest),
             None => self
-                .loaded_tnt_owner(id)
+                .loaded_tnt_owner(lp, id)
                 .map_or((None, None), |(w, g)| (Some(w), g)),
         }
     }
     /// `Explosion.getIndirectSourceEntity` of the primed TNT `id` that a
     /// blast names as its source: its owner, as `set_blast_owner` sets it.
-    pub(in crate::game::server_side) fn set_tnt_blast_owner(&mut self, id: u32) {
-        let (owner, guest) = self
-            .common
-            .entities
-            .tnts
-            .iter()
-            .find(|t| t.core.id == id)
+    pub(in crate::game::server_side) fn set_tnt_blast_owner(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+    ) {
+        let (owner, guest) = tnt_key(lp, id)
+            .and_then(|key| lp.common.lv.bodies.tnts.get(key))
             .map_or((None, None), |t| (t.owner, t.guest));
-        let (owner, guest) = self.tnt_owner(id, owner, guest);
-        self.set_blast_owner(owner, guest);
+        let (owner, guest) = self.tnt_owner(lp, id, owner, guest);
+        self.set_blast_owner(lp, owner, guest);
     }
     /// `Explosion.getIndirectSourceEntity`: a blast whose cause is `owner`
     /// (a TNT's igniter, a player's projectile, a player) names it, which
@@ -397,46 +577,52 @@ impl ServerGame<'_> {
     /// one on `guest`, the player in place without one.
     pub(in crate::game::server_side) fn set_blast_owner(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         owner: Option<Who>,
         guest: Option<u32>,
     ) {
-        self.server.combat.0.blast_guest = guest;
-        self.server.combat.0.blast_owner = tnt_blast_owner(
+        lp.pl.combat.0.blast_guest = guest;
+        lp.pl.combat.0.blast_owner = tnt_blast_owner(
             owner,
             || match guest {
                 Some(_) => self.player_attacker(guest),
-                None => self
+                None => lp
                     .common
+                    .pl
                     .player
                     .as_ref()
-                    .map(|p| (p.entity_id as u32, self.player_display_name())),
+                    .map(|p| (p.entity_id as u32, self.player_display_name(lp))),
             },
-            |id| self.mob_display_name(id),
+            |id| self.mob_display_name(lp, id),
         );
-        self.server.combat.0.blast_owner_player =
-            owner == Some(Who::Player) && self.server.combat.0.blast_owner.is_some();
+        lp.pl.combat.0.blast_owner_player =
+            owner == Some(Who::Player) && lp.pl.combat.0.blast_owner.is_some();
     }
     /// The attack a player-owned blast's hits land in: its causing player's,
     /// so a mob it kills is that player's kill.
-    pub(in crate::game::server_side) fn blast_owner_attack(&self) -> sunrise_sim::health::Attack {
-        let id = self
-            .server
+    pub(in crate::game::server_side) fn blast_owner_attack(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> sunrise_sim::health::Attack {
+        let id = lp
+            .pl
             .combat
             .0
             .blast_owner
             .as_ref()
             .map_or(0, |(id, _)| *id as i32);
-        let mut attack = self.attack_of(id);
-        attack.player_uuid = self.player_uuid_of(self.server.combat.0.blast_guest);
+        let mut attack = self.attack_of(lp, id);
+        attack.player_uuid = self.player_uuid_of(lp, lp.pl.combat.0.blast_guest);
         attack
     }
     /// `PrimedTnt.getOwner` for TNT loaded with an `owner`: looked up when
     /// asked, so a player who joined or a mob loaded since is found.
     pub(in crate::game::server_side) fn loaded_tnt_owner(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         id: u32,
     ) -> Option<(Who, Option<u32>)> {
-        let uuid = sunrise_sim::entity_nbt::tnt_owner(self.common.persist.raw.get(&id)?)?;
+        let uuid = sunrise_sim::entity_nbt::tnt_owner(self.common.persist_raw(&lp.common, id)?)?;
         let guest = self.server.lan.as_ref().and_then(|host| {
             let mut guests = host.hub.guests.iter();
             guests.find(|g| uuid_ints(g.uuid) == uuid).map(|g| g.conn)
@@ -447,23 +633,28 @@ impl ServerGame<'_> {
         if self.common.level.player_uuid == Some(uuid) {
             return Some((Who::Player, None));
         }
-        self.mob_by_uuid(uuid).map(|m| (Who::Mob(m), None))
+        self.mob_by_uuid(lp, uuid).map(|m| (Who::Mob(m), None))
     }
     /// `TntBlock.useItemOn`: flint and steel or a fire charge primes TNT.
-    pub(in crate::game::server_side) fn ignite_tnt(&mut self, stack: &ItemStack) -> Result<bool> {
+    pub(in crate::game::server_side) fn ignite_tnt(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        stack: &ItemStack,
+    ) -> Result<bool> {
         let item = &*stack.item;
         let starter = matches!(item, "minecraft:flint_and_steel" | "minecraft:fire_charge");
         if !self.stack_can_perform(
+            lp,
             stack,
             super::item_abilities::ability::FIRESTARTER_LIGHT,
             starter,
         ) {
             return Ok(false);
         }
-        let Some(hit) = self.pick() else {
+        let Some(hit) = self.pick(lp) else {
             return Ok(false);
         };
-        let state = self.common.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+        let state = lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
         if &*self.common.res.facts().get(state).name != "minecraft:tnt" {
             return Ok(false);
         }
@@ -477,33 +668,33 @@ impl ServerGame<'_> {
             // TntBlock.useItemOn: the rule is off, the acting player's overlay
             // says so, and PASS lets the item's own useOn light a fire there.
             let message = Text::translate("block.minecraft.tnt.disabled", &[]);
-            self.server_send_overlay_message(message);
+            self.server_send_overlay_message(lp, message);
             return Ok(false);
         }
         // `TntBlock.prime`: an adventure player lights TNT only with a stack
         // whose `can_break` matches it. The refused click is still SUCCESS: the
         // arm swings, and neither the block, the stack nor the fuse changes.
-        if !self.may_build() && !self.can_break_in_adventure(hit.pos) {
-            self.swing_arm();
+        if !self.may_build(lp) && !self.can_break_in_adventure(lp, hit.pos) {
+            self.swing_arm(lp);
             return Ok(true);
         }
-        if !self.tnt_prime_allowed(pos) {
+        if !self.tnt_prime_allowed(lp, pos) {
             return Ok(true);
         }
-        let guest = self.server.lan_acting;
-        self.spawn_primed_tnt(pos, false, Some(Who::Player), guest);
-        let air = self.common.world.air;
-        self.with_level(|b, level, ticks| {
+        let guest = self.server.players.actor_conn();
+        self.spawn_primed_tnt(lp, pos, false, Some(Who::Player), guest);
+        let air = lp.common.lv.world.air;
+        self.with_level(lp, |b, level, ticks| {
             b.set_block(level, ticks, pos, air, level_flags::UPDATE_ALL_IMMEDIATE)
         });
-        self.server_process_level_events()?;
-        self.swing_arm();
+        self.server_process_level_events(lp)?;
+        self.swing_arm(lp);
         if item == "minecraft:flint_and_steel" {
-            self.damage_held(1);
+            self.damage_held(lp, 1);
         } else {
-            self.consume_held();
+            self.consume_held(lp);
         }
-        self.award_stat("used", item, 1);
+        self.award_stat(lp, "used", item, 1);
         Ok(true)
     }
 }
@@ -526,6 +717,7 @@ impl ServerGame<'_> {
     /// `wasExploded`'s random short fuse. Plays `entity.tnt.primed` for primes.
     pub fn spawn_primed_tnt(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: BlockPos,
         short: bool,
         owner: Option<Who>,
@@ -533,8 +725,8 @@ impl ServerGame<'_> {
     ) {
         // PrimedTnt: the fuse is lit.
         let who = self.sculk_actor();
-        self.post_block_game_event("minecraft:prime_fuse", [pos.x, pos.y, pos.z], who, None);
-        let r = &mut self.common.world.random;
+        self.post_block_game_event(lp, "minecraft:prime_fuse", [pos.x, pos.y, pos.z], who, None);
+        let r = lp.common.lv.world.random.get_mut();
         let rot = r.next_double() * f64::from(std::f32::consts::TAU);
         let fuse = if short {
             // PrimedTnt.getRandomShortFuse
@@ -552,7 +744,7 @@ impl ServerGame<'_> {
             );
             80
         };
-        self.add_primed_tnt(pos, rot, fuse, owner, guest);
+        self.add_primed_tnt(lp, pos, rot, fuse, owner, guest);
     }
 }
 
@@ -598,7 +790,6 @@ pub mod tests {
             size_answer: None,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
-            core: sunrise_sim::entity_core::EntityCore::new(1, Vec3::ZERO, Vec3::ZERO),
             previous: Vec3::ZERO,
             fuse: 400,
             ticks: 0,
@@ -621,8 +812,8 @@ pub mod tests {
         ] {
             tnt.block_state = state;
             let saved = sunrise_sim::entity_nbt::tnt_to_nbt(
-                tnt.core.position,
-                tnt.core.velocity,
+                Vec3::ZERO,
+                Vec3::ZERO,
                 tnt.ground.on_ground,
                 tnt.fall_distance,
                 tnt.fuse,
@@ -671,11 +862,6 @@ pub mod tests {
             size_answer: None,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
-            core: sunrise_sim::entity_core::EntityCore::new(
-                0,
-                Vec3::new(0.5, 1.0, 0.5),
-                Vec3::ZERO,
-            ),
             no_gravity: false,
             previous: Vec3::new(0.5, 1.0, 0.5),
             fuse: 80,
@@ -690,23 +876,29 @@ pub mod tests {
             used_portal: false,
             block_state: None,
         };
-        tnt.core.velocity = bounce_velocity(Direction::Up, tnt.core.velocity);
+        let velocity = bounce_velocity(Direction::Up, Vec3::ZERO);
         tnt.ground.on_ground = false;
-        assert_eq!(tnt.core.velocity.y, 1.0);
+        assert_eq!(velocity.y, 1.0);
         assert!(!tnt.ground.on_ground);
     }
 
-    pub fn particle_count(game: &crate::game::ServerGame<'_>) -> usize {
+    pub fn particle_count(
+        game: &crate::game::ServerGame<'_>,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> usize {
         game.server.pending_explosions.len()
-            + game
-                .server
+            + lp.lv
                 .lan_events
                 .iter()
                 .filter(|e| matches!(e.kind, 2002 | 2007))
                 .count()
     }
 
-    pub fn sound_count(game: &crate::game::ServerGame<'_>, event: &str) -> u32 {
+    pub fn sound_count(
+        game: &crate::game::ServerGame<'_>,
+        lp: &crate::game::server_side::ServerTurn,
+        event: &str,
+    ) -> u32 {
         let sounds = game
             .server
             .pending_sounds
@@ -714,7 +906,7 @@ pub mod tests {
             .filter(|s| s.event == event)
             .count() as u32;
         let level_events = if event == "minecraft:entity.splash_potion.break" {
-            game.server
+            lp.lv
                 .lan_events
                 .iter()
                 .filter(|e| matches!(e.kind, 1053 | 1054))
@@ -725,18 +917,27 @@ pub mod tests {
         sounds + level_events
     }
 
-    pub fn set_silent(game: &mut crate::game::ServerGame<'_>, id: u32, silent: bool) {
-        game.remember_tags(
-            id,
-            &sunrise_core::nbt::Tag::Compound(
-                [(
-                    "Silent".into(),
-                    sunrise_core::nbt::Tag::Byte(i8::from(silent)),
-                )]
-                .into_iter()
-                .collect(),
-            ),
-        );
+    pub fn set_silent(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        silent: bool,
+    ) {
+        use sunrise_sim::store::classes_generated::EntityC;
+        use sunrise_sim::store::occupant::ServerOccupant;
+        let key = lp
+            .common
+            .lv
+            .store
+            .by_id(mod_api::EntityId::new(id).expect("a wire id"))
+            .and_then(|occupant| occupant.entity_key())
+            .expect("a live entity");
+        let mut edit = game.edit_server(lp);
+        let mut synced = edit
+            .synced(ServerOccupant::Entity(key))
+            .expect("the entity's synced data");
+        let mut view = synced.view::<EntityC>().expect("an entity view");
+        let _ = view.set(EntityC::DATA_SILENT, silent);
     }
 }
 
@@ -746,7 +947,7 @@ use sunrise_gameplay_common::game::GameGameExt1 as _;
 
 use sunrise_gameplay_common::game::entity_common::EntityCommonGameExt1 as _;
 
-use sunrise_gameplay_common::game::entity_sections::EntitySectionsGameExt1 as _;
+use sunrise_gameplay_common::game::collision_source::CollisionSourceGameExt1 as _;
 
 use sunrise_gameplay_common::game::game_mode_common::GameModeCommonGameExt1 as _;
 

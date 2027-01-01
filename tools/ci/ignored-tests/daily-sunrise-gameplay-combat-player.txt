@@ -1,0 +1,2 @@
+# Daily tests checked against source in CI (PACKAGE TEST TARGET daily REASON).
+sunrise-gameplay game::server_side::lan_actions_server::turns::tests::combat_player_variants lib daily resources

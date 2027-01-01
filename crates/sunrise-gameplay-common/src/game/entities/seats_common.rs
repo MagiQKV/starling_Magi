@@ -1,4 +1,5 @@
 use sunrise_core::geometry::Vec3;
+use sunrise_sim::store::base::{BaseFlags, EntityBase};
 
 /// `Avatar.DEFAULT_VEHICLE_ATTACHMENT`: a player sits this far below the vehicle's passenger point.
 const PLAYER_VEHICLE_ATTACHMENT: f64 = 0.6;
@@ -36,21 +37,18 @@ impl Seat {
         self.passenger_position(PLAYER_VEHICLE_ATTACHMENT)
     }
 
-    pub fn position_mob(&self, mob: &mut sunrise_sim::mobs::Mob) {
+    pub fn position_mob(&self, mob: &mut sunrise_sim::mobs::Mob, base: &mut EntityBase) {
         let offset = sunrise_sim::mobs::riders::vehicle_attachment(mob, self.width);
-        Self::place_mob(mob, self.passenger_position(offset));
+        Self::place_mob(mob, base, self.passenger_position(offset));
     }
 
-    pub fn place_mob(mob: &mut sunrise_sim::mobs::Mob, at: Vec3) {
-        // A seated mob is a passenger before its position is written, so Shulker.setPos keeps it exact;
-        // the rider-position override path reaches here without `position_mob`.
-        mob.extra.passenger = true;
+    pub fn place_mob(mob: &mut sunrise_sim::mobs::Mob, base: &mut EntityBase, at: Vec3) {
         // A seated mob is a passenger before its position is written, so Shulker.setPos keeps it exact.
         mob.extra.passenger = true;
-        sunrise_sim::mobs::living::teleports::snap_to(mob, at);
-        mob.core.velocity = Vec3::ZERO;
-        mob.fall_distance = 0.0;
-        mob.ground.on_ground = false;
+        sunrise_sim::mobs::living::teleports::snap_to(mob, base, at);
+        base.velocity = Vec3::ZERO;
+        base.fall_distance = 0.0;
+        base.flags.set(BaseFlags::ON_GROUND, false);
         mob.ai.nav.stop();
     }
     /// `Entity.getDismountLocationForPassenger`: `(getX(), getBoundingBox().maxY, getZ())`.

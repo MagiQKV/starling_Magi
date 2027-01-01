@@ -4,7 +4,8 @@ mod decode;
 use crate::Result;
 use mod_vocab::{BlockSoundCause, BlockSoundType, BlockSoundTypeIdentity, SoundEventKey};
 use serde_json::Value;
-use std::{collections::HashMap, io, path::Path, sync::Arc};
+use std::{io, path::Path, sync::Arc};
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_world::{
     level::{Behaviours, GameplayStateSource, data::BlockSound},
     registry::{BlockRegistry, BlockStateId},
@@ -78,6 +79,8 @@ pub struct StateFacts {
     pub sturdy_full: u8,
     /// The block's class chain (`TransparentBlock`, `LeavesBlock`, ...), most specific first.
     pub classes: Arc<[Arc<str>]>,
+    /// The classes hot paths test per state, [`BlockClass::of`] `classes`.
+    pub class_bits: BlockClass,
     /// `getShape` (the outline used for picking) as boxes in block space,
     /// without the random offset; and its edges as LevelRenderer draws them.
     pub outline: Arc<[[f64; 6]]>,
@@ -124,6 +127,29 @@ pub enum VisualShape {
     /// The selection outline (`getShape`), with its column offset.
     Outline,
 }
+/// The classes of a state's chain that per-entity and per-block paths test, as bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockClass(u8);
+
+impl BlockClass {
+    /// `PowderSnowBlock`.
+    pub const POWDER_SNOW: Self = Self(1);
+
+    /// The bits of the classes in `chain`.
+    pub fn of(chain: &[Arc<str>]) -> Self {
+        let bit = |class: &str| match class {
+            "PowderSnowBlock" => Self::POWDER_SNOW.0,
+            _ => 0,
+        };
+        Self(chain.iter().fold(0, |bits, class| bits | bit(class)))
+    }
+
+    /// Whether every bit of `class` is set.
+    pub const fn contains(self, class: Self) -> bool {
+        self.0 & class.0 == class.0
+    }
+}
+
 /// Which of the four `SignBlock` subclasses a block is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignForm {
@@ -230,9 +256,9 @@ impl GameplayProjection {
     fn from_entry(
         entry: &decode::Entry<'_>,
         state: &StateFacts,
-        strings: &mut HashMap<String, Arc<str>>,
+        strings: &mut FxHashMap<String, Arc<str>>, // LOOKUP
     ) -> Self {
-        fn intern(strings: &mut HashMap<String, Arc<str>>, value: &str) -> Arc<str> {
+        fn intern(strings: &mut FxHashMap<String, Arc<str>>, value: &str) -> Arc<str> {
             if let Some(existing) = strings.get(value) {
                 return Arc::clone(existing);
             }
@@ -316,9 +342,9 @@ pub struct BlockFacts {
     pub states: Vec<StateFacts>,
     pub air: BlockStateId,
     /// Each sign block's `SignBlock.getWoodType` name.
-    pub woods: HashMap<Arc<str>, Arc<str>>,
+    pub woods: FxHashMap<Arc<str>, Arc<str>>, // LOOKUP
     /// The text a new sign of a content block starts with, for the signs that declare it.
-    pub sign_texts: HashMap<Arc<str>, SignTextDefaults>,
+    pub sign_texts: FxHashMap<Arc<str>, SignTextDefaults>, // LOOKUP
 }
 impl BlockFacts {
     pub fn load(root: &Path, registry: &BlockRegistry) -> Result<Self> {
@@ -344,7 +370,7 @@ impl BlockFacts {
         parallel: bool,
     ) -> Result<(Self, Vec<GameplayProjection>)> {
         Self::load_with_callback(root, registry, behaviours, parallel, |entries, states| {
-            let mut strings = HashMap::new();
+            let mut strings = FxHashMap::default(); // LOOKUP
             Ok(entries
                 .iter()
                 .zip(states)
@@ -420,8 +446,9 @@ impl BlockFacts {
             .as_array()
             .filter(|s| s.len() == registry.len())
             .ok_or("block behaviour facts do not match the block registry")?;
-        let mut class_names: HashMap<String, Arc<str>> = HashMap::new();
-        let classes: HashMap<&str, Arc<[Arc<str>]>> = behaviours["blocks"]
+        let mut class_names: FxHashMap<String, Arc<str>> = FxHashMap::default(); // LOOKUP
+        // LOOKUP
+        let chains: FxHashMap<&str, Arc<[Arc<str>]>> = behaviours["blocks"]
             .as_array()
             .ok_or("missing block behaviour classes")?
             .iter()
@@ -470,7 +497,7 @@ impl BlockFacts {
                 ))
             })
             .collect();
-        let mut names: HashMap<String, Arc<str>> = HashMap::new();
+        let mut names: FxHashMap<String, Arc<str>> = FxHashMap::default(); // LOOKUP
         let mut intern = |s: &str| -> Arc<str> {
             if let Some(name) = names.get(s) {
                 return name.clone();
@@ -479,7 +506,7 @@ impl BlockFacts {
             names.insert(s.to_owned(), name.clone());
             name
         };
-        let mut sound_events: HashMap<String, SoundEventKey> = HashMap::new();
+        let mut sound_events: FxHashMap<String, SoundEventKey> = FxHashMap::default(); // LOOKUP
         let mut sound_event = |id: Option<&str>| -> Result<SoundEventKey> {
             let name = id.unwrap_or("");
             if let Some(key) = sound_events.get(name) {
@@ -577,6 +604,10 @@ impl BlockFacts {
             } else {
                 MAP_COLORS.iter().position(|c| *c == col).unwrap_or(0) as u8
             };
+            let chain = chains
+                .get(state.name.as_str())
+                .cloned()
+                .ok_or("missing block behaviour class chain")?;
             states.push(StateFacts {
                 map_color,
                 outline,
@@ -631,10 +662,8 @@ impl BlockFacts {
                 outline_offset: entry.outline_offset.unwrap_or(entry.offset),
                 legacy_solid: behaviour_states[index][1].as_u64().unwrap_or(0) & 1 != 0,
                 sturdy_full: (behaviour_states[index][0].as_u64().unwrap_or(0) & 63) as u8,
-                classes: classes
-                    .get(state.name.as_str())
-                    .cloned()
-                    .ok_or("missing block behaviour class chain")?,
+                class_bits: BlockClass::of(&chain),
+                classes: chain,
             });
         }
         let extra = callback(entries, &states)?;
@@ -680,6 +709,7 @@ mod pane_tests {
 
     fn state(name: &str, classes: &[&str]) -> StateFacts {
         let text = |s: &str| -> Arc<str> { s.into() };
+        let classes: Arc<[Arc<str>]> = classes.iter().map(|c| text(c)).collect();
         let sound = SoundEventKey::parse("").unwrap();
         StateFacts {
             name: text(name),
@@ -722,7 +752,8 @@ mod pane_tests {
             outline_offset: false,
             legacy_solid: false,
             sturdy_full: 0,
-            classes: classes.iter().map(|c| text(c)).collect(),
+            class_bits: BlockClass::of(&classes),
+            classes,
             outline: Arc::from([]),
             outline_edges: Arc::from([]),
             map_color: 0,
@@ -748,5 +779,17 @@ mod pane_tests {
             .is_pane()
         );
         assert!(!state("mymod:fake_glass_pane", &["Block"]).is_pane());
+    }
+
+    #[test]
+    fn powder_snow_is_a_bit_of_the_class_chain_whatever_the_name() {
+        let snow = |name: &str, classes: &[&str]| {
+            state(name, classes)
+                .class_bits
+                .contains(BlockClass::POWDER_SNOW)
+        };
+        assert!(snow("minecraft:powder_snow", &["PowderSnowBlock", "Block"]));
+        assert!(snow("mymod:slush", &["PowderSnowBlock", "Block"]));
+        assert!(!snow("minecraft:snow_block", &["Block"]));
     }
 }

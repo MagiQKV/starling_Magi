@@ -12,12 +12,13 @@ impl crate::game::ClientGame<'_> {
     /// the screen hooks' GLFW encoding. Not cancellable.
     pub(in crate::game) fn native_input_key(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: &str,
         layout_key: Option<&str>,
         raw_code: u32,
         action: mod_api::KeyAction,
         modifiers: u32,
     ) {
-        self.fire_input_key(key, layout_key, raw_code, action, modifiers);
+        self.fire_input_key(lp, key, layout_key, raw_code, action, modifiers);
     }
 }

@@ -7,9 +7,10 @@ use sunrise_protocol::packets::play::Serverbound as S;
 #[cfg(feature = "client")]
 pub(crate) fn sent_moves(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
     server: &mut Connection,
 ) -> Vec<(&'static str, f32, f32)> {
-    game.send(S::Punch(sunrise_protocol::packets::Empty));
+    game.send(lp, S::Punch(sunrise_protocol::packets::Empty));
     let mut moves = Vec::new();
     loop {
         let (id, payload) = server.recv().unwrap();
@@ -28,9 +29,10 @@ pub(crate) fn sent_moves(
 #[cfg(feature = "client")]
 pub(crate) fn sent_packets(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
     server: &mut Connection,
 ) -> usize {
-    game.send(S::Punch(sunrise_protocol::packets::Empty));
+    game.send(lp, S::Punch(sunrise_protocol::packets::Empty));
     let mut count = 0;
     loop {
         let (id, payload) = server.recv().unwrap();
@@ -46,9 +48,10 @@ pub(crate) fn sent_packets(
 #[cfg(feature = "client")]
 pub(crate) fn sent_input(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
     server: &mut Connection,
 ) -> Vec<String> {
-    game.send(S::Punch(sunrise_protocol::packets::Empty));
+    game.send(lp, S::Punch(sunrise_protocol::packets::Empty));
     let mut sent = Vec::new();
     loop {
         let (id, payload) = server.recv().unwrap();

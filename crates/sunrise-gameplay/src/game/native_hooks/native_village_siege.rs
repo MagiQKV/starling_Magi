@@ -5,11 +5,12 @@ impl crate::game::ServerGame<'_> {
     /// 389.
     pub(in crate::game) fn native_village_siege(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         dimension: &str,
         player: u128,
         attempted_pos: [f64; 3],
         canceled: &mut bool,
     ) {
-        self.fire_village_siege(dimension, player, attempted_pos, canceled);
+        self.fire_village_siege(lp, dimension, player, attempted_pos, canceled);
     }
 }

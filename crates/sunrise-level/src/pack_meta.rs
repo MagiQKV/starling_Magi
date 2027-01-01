@@ -139,91 +139,237 @@ impl Filter {
             && self.path.as_ref().is_none_or(|p| p.is_match(path))
     }
 }
-/// A text component from JSON (strings, `text`, `translate`, arrays, `extra`
-/// and the style fields), legacy `§` codes resolved as the font does.
+/// A text component from JSON, legacy `§` codes resolved as the font does; empty when vanilla refuses it.
 pub fn component(v: &serde_json::Value) -> Text {
     component_root(v).0.resolve_legacy()
 }
-/// The component, its legacy codes left in place (each span is a
-/// component's contents and style), and its root style (`Component.getStyle`).
+/// The component, its legacy codes left in place, and its root style (`Component.getStyle`); empty when vanilla refuses it.
 pub fn component_root(v: &serde_json::Value) -> (Text, Style) {
-    let mut out = Text::empty();
-    let root = build(v, &Style::default(), &mut out);
-    (out, root)
+    decode_component(v).unwrap_or_else(|error| {
+        log::warn!("Refusing a text component: {error}");
+        (Text::empty(), Style::default())
+    })
 }
-fn style_of(o: &serde_json::Map<String, serde_json::Value>) -> Style {
-    let flag = |k: &str| o.get(k).and_then(|b| b.as_bool());
-    Style {
-        color: o.get("color").and_then(|c| c.as_str()).and_then(|c| {
-            crate::text::named_color(c).or_else(|| {
-                c.strip_prefix('#')
-                    .and_then(|h| u32::from_str_radix(h, 16).ok())
-            })
+/// `PackMetadataSection`'s `description`: the pack's root text and style, `None` when the section or description is missing or refused.
+pub fn pack_description(meta: &serde_json::Value) -> Option<(Text, Style)> {
+    decode_component(&meta["pack"]["description"]).ok()
+}
+type Decoded<T> = Result<T, String>;
+/// `ComponentSerialization.CODEC` over JSON: the root text and style, or why vanilla refuses it.
+pub fn decode_component(v: &serde_json::Value) -> Decoded<(Text, Style)> {
+    let mut out = Text::empty();
+    let root = decode_into(v, &Style::default(), &mut out)?;
+    Ok((out, root))
+}
+/// `Codec.BOOL` over JSON: a bool, or a number whose `byteValue` is not zero.
+fn json_bool(v: &serde_json::Value) -> Option<bool> {
+    match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => Some(match n.as_i64() {
+            Some(i) => i as i8 != 0,
+            None => n.as_f64()? as i32 as i8 != 0,
         }),
-        bold: flag("bold"),
-        italic: flag("italic"),
-        underlined: flag("underlined"),
-        strikethrough: flag("strikethrough"),
-        obfuscated: flag("obfuscated"),
-        font: o.get("font").and_then(crate::text::font_id),
-        ..Style::default()
+        _ => None,
     }
 }
+/// `TextColor.CODEC`: a named colour, or `#` and a hex value up to `FFFFFF`.
+fn json_color(v: &serde_json::Value) -> Decoded<u32> {
+    let Some(name) = v.as_str() else {
+        return Err("`color` is not a string".into());
+    };
+    let parsed = match name.strip_prefix('#') {
+        Some(hex) => u32::from_str_radix(hex, 16)
+            .ok()
+            .filter(|c| *c <= 0xFF_FFFF),
+        None => crate::text::named_color(name),
+    };
+    parsed.ok_or_else(|| format!("`{name}` is not a text colour"))
+}
+/// `Style.Serializer.MAP_CODEC`: every field that is present must decode; unknown keys such as the pre-1.21.5 `clickEvent` are not fields.
+fn decode_style(o: &serde_json::Map<String, serde_json::Value>) -> Decoded<Style> {
+    let flag = |k: &str| -> Decoded<Option<bool>> {
+        match o.get(k) {
+            None => Ok(None),
+            Some(v) => json_bool(v)
+                .map(Some)
+                .ok_or_else(|| format!("`{k}` is not a boolean")),
+        }
+    };
+    let color = o.get("color").map(json_color).transpose()?;
+    let font = match o.get("font") {
+        None => None,
+        Some(f) => Some(crate::text::font_id(f).ok_or("`font` is not an identifier")?),
+    };
+    if o.get("insertion").is_some_and(|v| !v.is_string()) {
+        return Err("`insertion` is not a string".into());
+    }
+    let event_fields = ["click_event", "hover_event"]
+        .into_iter()
+        .filter_map(|key| Some((key, o.get(key)?)));
+    let events = sunrise_core::json_nbt::json_fields_to_compound(event_fields, 0)
+        .map_err(|error| error.to_string())?;
+    sunrise_command::component::validate_style_events(&events)?;
+    Ok(Style {
+        color,
+        bold: flag("bold")?,
+        italic: flag("italic")?,
+        underlined: flag("underlined")?,
+        strikethrough: flag("strikethrough")?,
+        obfuscated: flag("obfuscated")?,
+        font,
+        ..Style::default()
+    })
+}
+/// What a component object's contents draw.
+enum Contents {
+    Plain(String),
+    Translate(String, Vec<Text>),
+    Other,
+}
+/// A string field of a contents codec (`Codec.STRING` also reads numbers).
+fn string_field(o: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    match o.get(key)? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+/// `Contents` of kind `kind` read from `o`, or why that contents codec refuses it.
+fn decode_contents(
+    kind: &str,
+    o: &serde_json::Map<String, serde_json::Value>,
+) -> Decoded<Contents> {
+    let missing = |key: &str| format!("`{kind}` contents lack a string `{key}`");
+    match kind {
+        "text" => string_field(o, "text")
+            .map(Contents::Plain)
+            .ok_or_else(|| missing("text")),
+        "translatable" => {
+            let key = string_field(o, "translate").ok_or_else(|| missing("translate"))?;
+            if o.get("fallback").is_some() && string_field(o, "fallback").is_none() {
+                return Err("`fallback` is not a string".into());
+            }
+            let args = match o.get("with") {
+                None => Vec::new(),
+                Some(serde_json::Value::Array(items)) => items
+                    .iter()
+                    .map(|item| match item {
+                        serde_json::Value::Bool(b) => Ok(Text::literal(b.to_string())),
+                        item => decode_component(item).map(|(text, _)| text.resolve_legacy()),
+                    })
+                    .collect::<Decoded<Vec<_>>>()?,
+                Some(_) => return Err("`with` is not a list".into()),
+            };
+            Ok(Contents::Translate(key, args))
+        }
+        "keybind" => string_field(o, "keybind")
+            .map(|_| Contents::Other)
+            .ok_or_else(|| missing("keybind")),
+        "score" => {
+            let score = o
+                .get("score")
+                .and_then(|s| s.as_object())
+                .ok_or("`score` contents lack a `score` object")?;
+            for key in ["name", "objective"] {
+                if string_field(score, key).is_none() {
+                    return Err(format!("`score` lacks a string `{key}`"));
+                }
+            }
+            Ok(Contents::Other)
+        }
+        "selector" => string_field(o, "selector")
+            .map(|_| Contents::Other)
+            .ok_or_else(|| missing("selector")),
+        "nbt" => {
+            if string_field(o, "nbt").is_none() {
+                return Err(missing("nbt"));
+            }
+            if !["block", "entity", "storage"]
+                .iter()
+                .any(|source| string_field(o, source).is_some())
+            {
+                return Err("`nbt` contents name no `block`, `entity` or `storage`".into());
+            }
+            Ok(Contents::Other)
+        }
+        "object" => {
+            if o.get("sprite").is_none() && o.get("player").is_none() {
+                return Err("`object` contents name no `sprite` or `player`".into());
+            }
+            Ok(Contents::Other)
+        }
+        other => Err(format!("`{other}` is not a component type")),
+    }
+}
+/// The contents codec of an object: the `type` field's, else the first kind whose fields decode (`FuzzyCodec`).
+fn contents_of(o: &serde_json::Map<String, serde_json::Value>) -> Decoded<Contents> {
+    const KINDS: [&str; 7] = [
+        "text",
+        "translatable",
+        "keybind",
+        "score",
+        "selector",
+        "nbt",
+        "object",
+    ];
+    if let Some(kind) = o.get("type") {
+        let kind = kind.as_str().ok_or("`type` is not a string")?;
+        return decode_contents(kind, o);
+    }
+    KINDS
+        .into_iter()
+        .find_map(|kind| decode_contents(kind, o).ok())
+        .ok_or_else(|| "no component contents match the fields".to_owned())
+}
 /// Appends `v` under `parent`'s style; returns the component's own style.
-fn build(v: &serde_json::Value, parent: &Style, out: &mut Text) -> Style {
+fn decode_into(v: &serde_json::Value, parent: &Style, out: &mut Text) -> Decoded<Style> {
     match v {
         serde_json::Value::Array(a) => {
             let Some(first) = a.first() else {
-                return Style::default();
+                return Err("List must have contents".into());
             };
-            let own = build(first, parent, out);
+            let own = decode_into(first, parent, out)?;
             let mut style = own.clone();
             style.inherit(parent);
             for e in &a[1..] {
-                build(e, &style, out);
+                decode_into(e, &style, out)?;
             }
-            own
+            Ok(own)
         }
         serde_json::Value::Object(o) => {
-            let own = style_of(o);
+            let contents = contents_of(o)?;
+            let own = decode_style(o)?;
             let mut style = own.clone();
             style.inherit(parent);
-            if let Some(s) = o.get("text").and_then(|s| s.as_str()) {
-                out.push(Text::styled(s, style.clone()));
-            } else if let Some(k) = o.get("translate").and_then(|s| s.as_str()) {
-                let args: Vec<Text> = o
-                    .get("with")
-                    .and_then(|w| w.as_array())
-                    .map(|a| a.iter().map(component).collect())
-                    .unwrap_or_default();
-                out.push(Text::translate(k, &args).with_style(&style));
+            match contents {
+                Contents::Plain(text) => out.push(Text::styled(text, style.clone())),
+                Contents::Translate(key, args) => {
+                    out.push(Text::translate(&key, &args).with_style(&style));
+                }
+                Contents::Other => {}
             }
             match o.get("extra") {
-                Some(serde_json::Value::Array(extra)) => {
+                None => {}
+                Some(serde_json::Value::Array(extra)) if !extra.is_empty() => {
                     for e in extra {
-                        build(e, &style, out);
+                        decode_into(e, &style, out)?;
                     }
                 }
-                Some(e) => {
-                    build(e, &style, out);
-                }
-                None => {}
+                Some(_) => return Err("`extra` is not a non-empty list".into()),
             }
-            own
+            Ok(own)
         }
         serde_json::Value::String(s) => {
             out.push(Text::styled(s.as_str(), parent.clone()));
-            Style::default()
+            Ok(Style::default())
         }
         serde_json::Value::Number(n) => {
             out.push(Text::styled(n.to_string(), parent.clone()));
-            Style::default()
+            Ok(Style::default())
         }
-        serde_json::Value::Bool(b) => {
-            out.push(Text::styled(b.to_string(), parent.clone()));
-            Style::default()
+        serde_json::Value::Bool(_) | serde_json::Value::Null => {
+            Err("Not a string, list or component object".into())
         }
-        serde_json::Value::Null => Style::default(),
     }
 }
 fn format_of(v: &serde_json::Value) -> Option<(i64, i64)> {
@@ -717,7 +863,11 @@ impl DirectoryValidator {
         let mut prefixes = Vec::new();
         for line in text.lines() {
             // `ConfigEntry.parse`: blank lines and comments, untrimmed otherwise.
-            if line.trim().is_empty() || line.starts_with('#') {
+            if line
+                .encode_utf16()
+                .all(sunrise_core::java_character::is_whitespace)
+                || line.starts_with('#')
+            {
                 continue;
             }
             let Some(rest) = line.strip_prefix('[') else {
@@ -891,7 +1041,7 @@ impl PackMeta {
     }
 }
 
-/// A portable pack whose compatibility is against `format`.
+/// A portable pack whose compatibility is against `format`; `None` for a pack without a readable description.
 pub fn pack_meta_for(
     id: String,
     title: Text,
@@ -899,7 +1049,18 @@ pub fn pack_meta_for(
     format: (i64, i64),
 ) -> Option<PackMeta> {
     let meta = read_meta(&source)?;
-    Some(pack_meta_from(id, title, source, format, &meta))
+    let Some(description) = pack_description(&meta) else {
+        log::warn!("Failed to read pack {id} metadata: no valid pack description");
+        return None;
+    };
+    Some(build_pack_meta(
+        id,
+        title,
+        source,
+        format,
+        &meta,
+        description,
+    ))
 }
 
 pub fn pack_meta_from(
@@ -909,7 +1070,18 @@ pub fn pack_meta_from(
     format: (i64, i64),
     meta: &serde_json::Value,
 ) -> PackMeta {
-    let (raw_description, description_style) = component_root(&meta["pack"]["description"]);
+    let description = component_root(&meta["pack"]["description"]);
+    build_pack_meta(id, title, source, format, meta, description)
+}
+
+fn build_pack_meta(
+    id: String,
+    title: Text,
+    source: Source,
+    format: (i64, i64),
+    meta: &serde_json::Value,
+    (raw_description, description_style): (Text, Style),
+) -> PackMeta {
     PackMeta {
         id,
         title,
@@ -1252,6 +1424,126 @@ impl SelectionModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_description_event_needs_its_action_and_payload() {
+        let refused = |event: serde_json::Value| {
+            let meta =
+                serde_json::json!({"pack": {"description": {"text": "x", "hover_event": event}}});
+            pack_description(&meta).is_none()
+        };
+        assert!(refused(serde_json::json!({})));
+        assert!(refused(serde_json::json!({"action": "show_text"})));
+        assert!(!refused(
+            serde_json::json!({"action": "show_text", "value": "tip"})
+        ));
+    }
+
+    #[test]
+    fn a_description_event_payload_is_decoded_by_its_action() {
+        let refused = |key: &str, event: serde_json::Value| {
+            let meta = serde_json::json!({"pack": {"description": {"text": "x", key: event}}});
+            pack_description(&meta).is_none()
+        };
+        assert!(refused(
+            "click_event",
+            serde_json::json!({"action": "change_page", "page": 0})
+        ));
+        assert!(refused(
+            "click_event",
+            serde_json::json!({"action": "open_url", "url": "ftp://example.com"})
+        ));
+        assert!(refused(
+            "hover_event",
+            serde_json::json!({"action": "show_text", "value": {"type": "bogus"}})
+        ));
+        assert!(!refused(
+            "click_event",
+            serde_json::json!({"action": "change_page", "page": 1})
+        ));
+        assert!(!refused(
+            "click_event",
+            serde_json::json!({"action": "open_url", "url": "https://example.com"})
+        ));
+    }
+
+    #[test]
+    fn a_description_inline_dialog_is_decoded_by_its_type() {
+        let refused = |dialog: serde_json::Value| {
+            let event = serde_json::json!({"action": "show_dialog", "dialog": dialog});
+            let meta =
+                serde_json::json!({"pack": {"description": {"text": "x", "click_event": event}}});
+            pack_description(&meta).is_none()
+        };
+        assert!(refused(serde_json::json!({"type": "minecraft:notice"})));
+        assert!(refused(
+            serde_json::json!({"type": "minecraft:bogus", "title": "t"})
+        ));
+        assert!(refused(
+            serde_json::json!({"type": "minecraft:confirmation", "title": "t"})
+        ));
+        assert!(!refused(
+            serde_json::json!({"type": "minecraft:notice", "title": "t"})
+        ));
+        assert!(!refused(serde_json::json!("minecraft:some_dialog")));
+        assert!(refused(serde_json::json!({
+            "type": "minecraft:notice",
+            "title": "t",
+            "body": {
+                "type": "minecraft:item",
+                "item": {
+                    "id": "minecraft:stick",
+                    "components": {"minecraft:max_stack_size": 0}
+                }
+            }
+        })));
+        assert!(refused(serde_json::json!({
+            "type": "minecraft:notice",
+            "title": "t",
+            "body": {
+                "type": "minecraft:item",
+                "item": {
+                    "id": "minecraft:stick",
+                    "components": {"minecraft:damage": -1}
+                }
+            }
+        })));
+        assert!(refused(serde_json::json!({
+            "type": "minecraft:notice",
+            "title": "t",
+            "body": {
+                "type": "minecraft:item",
+                "item": {
+                    "id": "minecraft:bundle",
+                    "components": {
+                        "minecraft:bundle_contents": [{
+                            "id": "minecraft:stick",
+                            "components": {"minecraft:max_stack_size": 0}
+                        }]
+                    }
+                }
+            }
+        })));
+        assert!(!refused(serde_json::json!({
+            "type": "minecraft:notice",
+            "title": "t",
+            "body": {
+                "type": "minecraft:item",
+                "item": {
+                    "id": "minecraft:stick",
+                    "components": {"minecraft:max_stack_size": 16}
+                }
+            }
+        })));
+        assert!(!refused(serde_json::json!({
+            "type": "minecraft:notice",
+            "title": "t",
+            "body": {
+                "type": "minecraft:item",
+                "item": {"id": "example:custom_wand", "count": 2}
+            }
+        })));
+    }
 
     /// `FolderRepositorySource.discoverPacks` + `PackDetector.detectPackResources`:
     /// an entry that is a link, or holds one, is not a pack the game lists.

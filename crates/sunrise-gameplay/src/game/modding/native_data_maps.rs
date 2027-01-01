@@ -42,8 +42,8 @@ fn load_json_maps(
         registries,
         |_, value| Ok(value.clone()),
         |_, rem| Ok(rem.clone()),
-        |_, _, _, incoming| Ok(incoming.clone()),
-        |_, _, _, _| Err("data map does not support partial removers".into()),
+        |_, _, _, _, incoming| Ok(incoming.clone()),
+        |_, _, _, _, _| Err("data map does not support partial removers".into()),
     )
 }
 
@@ -52,10 +52,11 @@ impl ServerGame<'_> {
     /// (`DataMapsUpdatedEvent`), once the server's tables hold them.
     pub(in crate::game::server_side) fn announce_data_maps_updated(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         cause: mod_api::DataMapsUpdateCause,
     ) {
         for registry in self.server.data_map_registries.clone() {
-            self.native_data_maps_updated(&registry, cause);
+            self.native_data_maps_updated(lp, &registry, cause);
         }
     }
 }
@@ -189,12 +190,10 @@ mod tests {
                 ]
                 .contains(&entry)
         }
-        fn tag(&self, registry: &str, tag: &str) -> Vec<String> {
+        fn tag(&self, registry: &str, tag: &str) -> Option<Vec<String>> {
             self.tags
-                .iter()
-                .filter(|((r, t), _)| *r == registry && *t == tag)
-                .flat_map(|(_, members)| members.iter().map(|m| (*m).to_owned()))
-                .collect()
+                .get(&(registry, tag))
+                .map(|members| members.iter().map(|m| (*m).to_owned()).collect())
         }
     }
 
@@ -694,7 +693,7 @@ mod tests {
             Identifier::parse_namespaced("minecraft:item").unwrap(),
             Identifier::parse_namespaced("test:tags_list").unwrap(),
             mod_api::RawDataMap::new("minecraft:item", "test:tags_list").merge(
-                |_, existing, incoming| match (existing, incoming) {
+                |_, _, existing, incoming| match (existing, incoming) {
                     (Tag::List(a), Tag::List(b)) => {
                         let mut combined = a.clone();
                         combined.extend(b.iter().cloned());
@@ -739,6 +738,418 @@ mod tests {
         );
     }
 
+    /// Merge expands populated and bound-empty tags, validates direct IDs, and keeps unresolved values.
+    #[test]
+    fn merge_expands_a_tag_value_through_the_loads_tag_view() {
+        let reg = Arc::new(mod_api::__private::RegisteredDataMap::from_raw(
+            "test",
+            Identifier::parse_namespaced("minecraft:item").unwrap(),
+            Identifier::parse_namespaced("test:embers").unwrap(),
+            mod_api::RawDataMap::new("minecraft:item", "test:embers").merge(
+                |context, _, existing, incoming| {
+                    let registry = context.registry();
+                    let (Some(mut members), Some(more)) = (
+                        context.holder_set(registry, existing),
+                        context.holder_set(registry, incoming),
+                    ) else {
+                        return Ok(Tag::List(vec![existing.clone(), incoming.clone()]));
+                    };
+                    for member in more {
+                        if !members.contains(&member) {
+                            members.push(member);
+                        }
+                    }
+                    Ok(Tag::List(
+                        members
+                            .iter()
+                            .map(|member| Tag::String(member.as_str().into()))
+                            .collect(),
+                    ))
+                },
+            ),
+        ));
+        let layers = files(&[(
+            "data_maps/test:item/embers",
+            &[
+                json!({"values": {
+                    "minecraft:coal": "#minecraft:logs",
+                    "minecraft:stick": "#minecraft:logs",
+                    "minecraft:charcoal": "#test:empty",
+                    "minecraft:flint": "#minecraft:logs"
+                }}),
+                json!({"values": {
+                    "minecraft:coal": "minecraft:stone",
+                    "minecraft:stick": "#minecraft:planks",
+                    "minecraft:charcoal": "minecraft:stone",
+                    "minecraft:flint": "test:missing_item"
+                }}),
+            ],
+        )]);
+        let mut items = sunrise_items::items::Items::empty();
+        items.set_tags(
+            sunrise_items::items::TagRegistry::Item,
+            HashMap::from([
+                (
+                    "minecraft:logs".to_owned(),
+                    vec![
+                        "minecraft:oak_log".to_owned(),
+                        "minecraft:birch_log".to_owned(),
+                    ],
+                ),
+                ("test:empty".to_owned(), Vec::new()),
+            ]),
+        );
+        let item_ids = [
+            "minecraft:coal",
+            "minecraft:stick",
+            "minecraft:charcoal",
+            "minecraft:flint",
+            "minecraft:stone",
+            "minecraft:oak_log",
+            "minecraft:birch_log",
+        ]
+        .map(String::from);
+        let overlay = sunrise_world::loot::PackOverlay {
+            files: &layers,
+            ..sunrise_world::loot::PackOverlay::default()
+        };
+        let registries = WorldRegistries::new(
+            [("minecraft:item", item_ids.as_slice())],
+            None,
+            &items,
+            std::path::Path::new(""),
+            &overlay,
+        );
+        let maps = DataMaps::load(&[reg], &overlay, &registries);
+        assert_eq!(
+            maps.value("minecraft:item", "test:embers", "minecraft:coal"),
+            Ok(Some(&Tag::List(vec![
+                Tag::String("minecraft:oak_log".into()),
+                Tag::String("minecraft:birch_log".into()),
+                Tag::String("minecraft:stone".into()),
+            ])))
+        );
+        assert_eq!(
+            maps.value("minecraft:item", "test:embers", "minecraft:stick"),
+            Ok(Some(&Tag::List(vec![
+                Tag::String("#minecraft:logs".into()),
+                Tag::String("#minecraft:planks".into()),
+            ])))
+        );
+        assert_eq!(
+            maps.value("minecraft:item", "test:embers", "minecraft:charcoal"),
+            Ok(Some(&Tag::List(vec![Tag::String(
+                "minecraft:stone".into()
+            )])))
+        );
+        assert_eq!(
+            maps.value("minecraft:item", "test:embers", "minecraft:flint"),
+            Ok(Some(&Tag::List(vec![
+                Tag::String("#minecraft:logs".into()),
+                Tag::String("test:missing_item".into()),
+            ])))
+        );
+    }
+
+    /// A cross-registry map resolves tags and direct IDs against the value registry from the same candidate snapshot.
+    #[test]
+    fn cross_registry_merge_resolves_value_registry_from_same_snapshot() {
+        let module_reg = Identifier::parse_namespaced("mekanism:module").unwrap();
+        let value_reg = module_reg.clone();
+        let reg = Arc::new(mod_api::__private::RegisteredDataMap::from_raw(
+            "mekanism",
+            Identifier::parse_namespaced("minecraft:item").unwrap(),
+            Identifier::parse_namespaced("mekanism:supported_modules").unwrap(),
+            mod_api::RawDataMap::new("minecraft:item", "mekanism:supported_modules").merge(
+                move |context, _, existing, incoming| {
+                    let (Some(mut members), Some(more)) = (
+                        context.holder_set(&value_reg, existing),
+                        context.holder_set(&value_reg, incoming),
+                    ) else {
+                        return Ok(Tag::List(vec![existing.clone(), incoming.clone()]));
+                    };
+                    for member in more {
+                        if !members.contains(&member) {
+                            members.push(member);
+                        }
+                    }
+                    Ok(Tag::List(
+                        members
+                            .iter()
+                            .map(|member| Tag::String(member.as_str().into()))
+                            .collect(),
+                    ))
+                },
+            ),
+        ));
+        let layers = files(&[(
+            "data_maps/mekanism:item/supported_modules",
+            &[
+                json!({"values": {
+                    "minecraft:iron_helmet": "#mekanism:shared",
+                    "minecraft:gold_helmet": "#mekanism:empty_modules",
+                    "minecraft:diamond_helmet": "#mekanism:shared",
+                    "minecraft:netherite_helmet": "#mekanism:shared",
+                    "minecraft:leather_helmet": "#mekanism:shared"
+                }}),
+                json!({"values": {
+                    "minecraft:iron_helmet": "mekanism:energy_unit",
+                    "minecraft:gold_helmet": "mekanism:energy_unit",
+                    "minecraft:diamond_helmet": "#mekanism:missing_modules",
+                    "minecraft:netherite_helmet": "mekanism:missing_unit",
+                    "minecraft:leather_helmet": "minecraft:iron_helmet"
+                }}),
+            ],
+        )]);
+        let mut items = sunrise_items::items::Items::empty();
+        items.set_tags(
+            sunrise_items::items::TagRegistry::Item,
+            HashMap::from([(
+                "mekanism:shared".to_owned(),
+                vec!["minecraft:stick".to_owned()],
+            )]),
+        );
+        let mut view = sunrise_gameplay_common::game::load_conditions::RegistryView::default();
+        view.ids.insert(
+            "minecraft:item".to_owned(),
+            [
+                "minecraft:iron_helmet",
+                "minecraft:gold_helmet",
+                "minecraft:diamond_helmet",
+                "minecraft:netherite_helmet",
+                "minecraft:leather_helmet",
+                "minecraft:stick",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        );
+        view.ids.insert(
+            module_reg.to_string(),
+            [
+                "mekanism:jetpack_unit",
+                "mekanism:vision_unit",
+                "mekanism:energy_unit",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        );
+        let mut pack_tags = sunrise_gameplay_common::game::native_data_maps_common::PackTags::new();
+        pack_tags.insert(
+            module_reg.to_string(),
+            HashMap::from([
+                (
+                    "mekanism:shared".to_owned(),
+                    [
+                        "mekanism:jetpack_unit".to_owned(),
+                        "mekanism:vision_unit".to_owned(),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                ("mekanism:empty_modules".to_owned(), Default::default()),
+            ]),
+        );
+        let overlay = sunrise_world::loot::PackOverlay {
+            files: &layers,
+            ..sunrise_world::loot::PackOverlay::default()
+        };
+        let registries = WorldRegistries::new([], None, &items, std::path::Path::new(""), &overlay)
+            .with_candidate(&view, &pack_tags);
+        let maps = DataMaps::load(&[reg], &overlay, &registries);
+        assert_eq!(
+            maps.value(
+                "minecraft:item",
+                "mekanism:supported_modules",
+                "minecraft:iron_helmet"
+            ),
+            Ok(Some(&Tag::List(vec![
+                Tag::String("mekanism:jetpack_unit".into()),
+                Tag::String("mekanism:vision_unit".into()),
+                Tag::String("mekanism:energy_unit".into()),
+            ])))
+        );
+        assert_eq!(
+            maps.value(
+                "minecraft:item",
+                "mekanism:supported_modules",
+                "minecraft:gold_helmet"
+            ),
+            Ok(Some(&Tag::List(vec![Tag::String(
+                "mekanism:energy_unit".into()
+            )])))
+        );
+        assert_eq!(
+            maps.value(
+                "minecraft:item",
+                "mekanism:supported_modules",
+                "minecraft:diamond_helmet"
+            ),
+            Ok(Some(&Tag::List(vec![
+                Tag::String("#mekanism:shared".into()),
+                Tag::String("#mekanism:missing_modules".into()),
+            ])))
+        );
+        assert_eq!(
+            maps.value(
+                "minecraft:item",
+                "mekanism:supported_modules",
+                "minecraft:netherite_helmet"
+            ),
+            Ok(Some(&Tag::List(vec![
+                Tag::String("#mekanism:shared".into()),
+                Tag::String("mekanism:missing_unit".into()),
+            ])))
+        );
+        assert_eq!(
+            maps.value(
+                "minecraft:item",
+                "mekanism:supported_modules",
+                "minecraft:leather_helmet"
+            ),
+            Ok(Some(&Tag::List(vec![
+                Tag::String("#mekanism:shared".into()),
+                Tag::String("minecraft:iron_helmet".into()),
+            ])))
+        );
+    }
+
+    /// Reloading updated tags and emptying a tag by removal updates partial-remover tag resolution cleanly.
+    #[test]
+    fn reload_and_partial_remover_resolve_updated_tags_and_emptied_tags() {
+        let reg = Arc::new(mod_api::__private::RegisteredDataMap::from_raw(
+            "test",
+            Identifier::parse_namespaced("minecraft:item").unwrap(),
+            Identifier::parse_namespaced("test:allowed").unwrap(),
+            mod_api::RawDataMap::new("minecraft:item", "test:allowed").remove_partial(
+                |context, _, existing, remover| {
+                    let registry = context.registry();
+                    let Some(current) = context.holder_set(registry, existing) else {
+                        return Ok(Some(Tag::String("unresolved_existing".into())));
+                    };
+                    let Some(drop) = context.holder_set(registry, remover) else {
+                        return Ok(Some(Tag::String("unresolved_remover".into())));
+                    };
+                    let kept: Vec<Tag> = current
+                        .into_iter()
+                        .filter(|id| !drop.contains(id))
+                        .map(|id| Tag::String(id.as_str().into()))
+                        .collect();
+                    Ok((!kept.is_empty()).then_some(Tag::List(kept)))
+                },
+            ),
+        ));
+        let item_ids = [
+            "minecraft:coal",
+            "minecraft:stick",
+            "minecraft:flint",
+            "minecraft:oak_log",
+            "minecraft:birch_log",
+            "minecraft:spruce_log",
+        ]
+        .map(String::from);
+        let load_with_tags = |tag_files: &[(&str, &[Value])]| {
+            let mut all_layers = files(&[(
+                "data_maps/test:item/allowed",
+                &[
+                    json!({"values": {
+                        "minecraft:coal": ["minecraft:oak_log", "minecraft:birch_log", "minecraft:spruce_log"],
+                        "minecraft:stick": ["minecraft:spruce_log"],
+                        "minecraft:flint": ["minecraft:oak_log"]
+                    }}),
+                    json!({
+                        "values": {},
+                        "remove": {
+                            "minecraft:coal": "#test:removable",
+                            "minecraft:stick": "#test:emptied",
+                            "minecraft:flint": "#test:missing"
+                        }
+                    }),
+                ],
+            )]);
+            all_layers.extend(files(tag_files));
+            let overlay = sunrise_world::loot::PackOverlay {
+                files: &all_layers,
+                ..sunrise_world::loot::PackOverlay::default()
+            };
+            let bound =
+                sunrise_world::tag_layers::load(std::path::Path::new(""), "item", &overlay, |id| {
+                    item_ids.iter().any(|known| known == id)
+                })
+                .unwrap();
+            let mut items = sunrise_items::items::Items::empty();
+            items.set_tags(sunrise_items::items::TagRegistry::Item, bound);
+            let registries = WorldRegistries::new(
+                [("minecraft:item", item_ids.as_slice())],
+                None,
+                &items,
+                std::path::Path::new(""),
+                &overlay,
+            );
+            DataMaps::load(&[Arc::clone(&reg)], &overlay, &registries)
+        };
+
+        let initial = load_with_tags(&[
+            (
+                "tags/test:item/removable",
+                &[json!({"values": ["minecraft:oak_log", "minecraft:birch_log"]})],
+            ),
+            (
+                "tags/test:item/emptied",
+                &[json!({"values": ["minecraft:spruce_log"]})],
+            ),
+        ]);
+        assert_eq!(
+            initial.value("minecraft:item", "test:allowed", "minecraft:coal"),
+            Ok(Some(&Tag::List(vec![Tag::String(
+                "minecraft:spruce_log".into()
+            )])))
+        );
+        assert_eq!(
+            initial.value("minecraft:item", "test:allowed", "minecraft:stick"),
+            Ok(None)
+        );
+        assert_eq!(
+            initial.value("minecraft:item", "test:allowed", "minecraft:flint"),
+            Ok(Some(&Tag::String("unresolved_remover".into())))
+        );
+
+        let reloaded = load_with_tags(&[
+            (
+                "tags/test:item/removable",
+                &[
+                    json!({"values": ["minecraft:oak_log", "minecraft:birch_log"]}),
+                    json!({"values": [], "remove": ["minecraft:oak_log"]}),
+                ],
+            ),
+            (
+                "tags/test:item/emptied",
+                &[
+                    json!({"values": ["minecraft:spruce_log"]}),
+                    json!({"values": [], "remove": ["minecraft:spruce_log"]}),
+                ],
+            ),
+        ]);
+        assert_eq!(
+            reloaded.value("minecraft:item", "test:allowed", "minecraft:coal"),
+            Ok(Some(&Tag::List(vec![
+                Tag::String("minecraft:oak_log".into()),
+                Tag::String("minecraft:spruce_log".into()),
+            ])))
+        );
+        assert_eq!(
+            reloaded.value("minecraft:item", "test:allowed", "minecraft:stick"),
+            Ok(Some(&Tag::List(vec![Tag::String(
+                "minecraft:spruce_log".into()
+            )])))
+        );
+        assert_eq!(
+            reloaded.value("minecraft:item", "test:allowed", "minecraft:flint"),
+            Ok(Some(&Tag::String("unresolved_remover".into())))
+        );
+    }
+
     #[test]
     fn partial_removers_support_object_and_array_of_objects_forms() {
         let reg = Arc::new(mod_api::__private::RegisteredDataMap::from_raw(
@@ -746,7 +1157,7 @@ mod tests {
             Identifier::parse_namespaced("minecraft:item").unwrap(),
             Identifier::parse_namespaced("test:bag").unwrap(),
             mod_api::RawDataMap::new("minecraft:item", "test:bag").remove_partial(
-                |_, existing, remover| match (existing, remover) {
+                |_, _, existing, remover| match (existing, remover) {
                     (Tag::List(items), Tag::Int(drop_val)) => {
                         let kept: Vec<Tag> = items
                             .iter()
@@ -852,7 +1263,7 @@ mod tests {
             Identifier::parse_namespaced("minecraft:item").unwrap(),
             Identifier::parse_namespaced("test:atomic").unwrap(),
             mod_api::RawDataMap::new("minecraft:item", "test:atomic")
-                .remove_partial(|_, _, _| Ok(None)),
+                .remove_partial(|_, _, _, _| Ok(None)),
         ));
         let layers = files(&[(
             "data_maps/test:item/atomic",
@@ -893,7 +1304,7 @@ mod tests {
             Identifier::parse_namespaced("minecraft:item").unwrap(),
             Identifier::parse_namespaced("panicker:bad_merge").unwrap(),
             mod_api::RawDataMap::new("minecraft:item", "panicker:bad_merge").merge(
-                move |_, _, _| {
+                move |_, _, _, _| {
                     calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     panic!("boom in data map merger");
                 },

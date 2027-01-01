@@ -219,10 +219,14 @@ fn test(&self, context: &mut dyn mod_api::LootTypeContext) -> Result<bool, Strin
 - `damage_type_in_tag(damage_type, tag)` tests a damage type against the evaluation's bound
   damage type tags (`DamageSource.is(TagKey)`); it returns `None` for a damage type the bound
   registry doesn't have.
-- `item_tags(item)` lists the tag names an item belongs to; `item_tag_names()` lists all bound
-  item tags, including empty tags. Both return identifiers without resolving keys. Each call
-  scans every bound item tag and builds a new list, so keep them out of per-tick and
-  per-entity hooks; for one known tag, `is_in_tag` is a single lookup.
+- `item_tags(item)`, `block_tags(block)`, and `fluid_tags(fluid)` list the bound tag names a
+  member belongs to (`block_tags` excludes reserved engine-generated `sunrise:class/*` tags,
+  while `block_in_tag` still supports them); `item_tag_names()` lists all bound item tags,
+  including empty tags; and `name(tag)` returns a `TagKey`'s canonical identifier across reloads
+  without needing a tag snapshot. The listing methods return identifiers without allocating tag
+  keys; each call scans every bound tag of that registry and builds a new list, so keep them out
+  of per-tick and per-entity hooks (use `is_in_tag`, `block_in_tag`, or `fluid_in_tag` for a
+  single tag).
 - `registry_tag_names(&registry)` lists every bound tag name of any registry
   (`listTagIds`); in a loot callback only `minecraft:item` has names, and any other registry
   returns `None`. On a host it covers the vanilla, client-synced and custom registries.

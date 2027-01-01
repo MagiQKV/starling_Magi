@@ -118,12 +118,21 @@ Parsing returns `Result<FluidIngredient, FluidIngredientError>`. Invalid shapes,
 
 ### Required fluid amounts
 
-`SizedFluidIngredient::from_json` parses an ingredient and a positive amount in millibuckets:
+`SizedFluidIngredient::from_json` parses an ingredient and a positive amount in millibuckets during data load:
 
 ```json
 {"ingredient": "minecraft:water", "amount": 500}
 ```
 
-- Omit `amount` to require one bucket (1000 millibuckets).
-- Invalid input, including zero or a negative amount, returns `None`.
+- Omit `amount` to require one bucket (1000 millibuckets); explicit amounts must be positive `u32` millibucket values.
+- Supported NeoForge subset: registered fluid IDs (bare names as `minecraft:`, including the `minecraft:empty` sentinel), `#tag`, lists, and `neoforge:compound`, `neoforge:intersection`, and `neoforge:difference`. Typed shapes accept `neoforge:type` and `neoforge:fluid_ingredient_type` as well as `neoforge:ingredient_type` and `type`. `neoforge:components` (components are not checked) and custom fluid ingredient types are not supported and return `None`; invalid shapes, unknown fluid names, missing tags, direct `[]`, and mixed lists holding a non-string entry also fail parsing.
+- Invalid input, including zero, negative, or out-of-range `u32` amounts, returns `None`.
 - `test(&FluidStack)` requires both a matching fluid and at least the requested amount.
+
+To parse the same `SizedFluidIngredient` JSON after data load — for example while rebuilding a recipe cache in `tags_updated` or `recipes_received`, or anywhere you hold a `Host` or `ReloadContext` — call `host.recipe_fluid_ingredient(json)`:
+
+- Both fluid names and `#tag` entries require published fluid tags (`Tags::fluids`): outside a world, before world data or remote fluid tags are published, or on partial hosts without a recipe backend, valid JSON returns `Ok(None)`.
+- Once fluid tags are published, `#tag` entries resolve through the current authoritative fluid tags (`Tags::fluids`), and fluid names (including the `minecraft:empty` sentinel) resolve through `BlockStatesHost::fluid_key`.
+- An existing fluid tag that a reload emptied produces `Ok(Some(_))` with an empty fluid list whose `test` answers `false`.
+- Unknown fluid names, missing tags, invalid shapes, `neoforge:components`, custom kinds, and non-positive or non-`u32` amounts return `Ok(None)`.
+- Text that is not valid JSON returns `Err(RecipeJsonError::InvalidJson)`.

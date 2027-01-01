@@ -217,6 +217,12 @@ pub struct RegionResolver<'a> {
     columns: Option<([i32; 2], [Option<usize>; 16])>,
 }
 impl<'a> RegionResolver<'a> {
+    /// Clears every region searcher's previous-leaf cache while retaining the pure chunk-owner table.
+    pub fn reset(&mut self) {
+        for search in &mut self.searches {
+            search.reset();
+        }
+    }
     fn search(&mut self, quart: [i32; 3]) -> &mut BiomeResolver<'a> {
         let chunk = [quart[0].div_euclid(4), quart[2].div_euclid(4)];
         if self.columns.as_ref().is_none_or(|(last, _)| *last != chunk) {

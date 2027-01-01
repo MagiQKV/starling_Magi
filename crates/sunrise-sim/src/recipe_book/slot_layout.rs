@@ -57,7 +57,7 @@ impl CheckedSlotLayout {
             }
         }
         let checked = Self(layout, None);
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new(); // LOOKUP
         for slot in checked.slots() {
             if slot >= slot_count {
                 return Err(LayoutError::OutOfRange(slot));

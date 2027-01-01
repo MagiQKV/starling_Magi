@@ -70,40 +70,55 @@ fn a_block_part_answers_fire_odds_for_one_face() {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
-            let glass = registry.default_state("minecraft:glass").unwrap();
-            let fire = registry.default_state("minecraft:fire").unwrap();
-            game.world.set(1, 65, 0, glass).unwrap();
-            // Fire in the air at `x`, beside the glass, with air below it: it
-            // stands only beside a flammable face.
-            let stands = |game: &mut sunrise_gameplay::game::ServerGame<'_>, x: i32| {
-                game.with_level(|b, level, ticks| {
-                    b.can_survive(level, ticks, BlockPos::new(x, 65, 0), fire)
-                })
-            };
-            assert!(stands(game, 0), "the Part makes the west face flammable");
-            assert!(!stands(game, 2), "the east face keeps vanilla's never");
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                let glass = registry.default_state("minecraft:glass").unwrap();
+                let fire = registry.default_state("minecraft:fire").unwrap();
+                lp.common.lv.world.set(1, 65, 0, glass).unwrap();
+                // Fire in the air at `x`, beside the glass, with air below it: it
+                // stands only beside a flammable face.
+                let stands = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                              lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                              x: i32| {
+                    game.with_level(lp, |b, level, ticks| {
+                        b.can_survive(level, ticks, BlockPos::new(x, 65, 0), fire)
+                    })
+                };
+                assert!(
+                    stands(game, lp, 0),
+                    "the Part makes the west face flammable"
+                );
+                assert!(!stands(game, lp, 2), "the east face keeps vanilla's never");
 
-            use sunrise_gameplay_common::game::api_values::TryIntoApi;
-            let level = game.level(game.dim.id()).unwrap();
-            let fire = fire.try_into_api().unwrap();
-            assert_eq!(
-                level.can_survive(game, [0, 65, 0], fire),
-                Ok(true),
-                "handle survival dispatches the face-sensitive fire-odds Part"
-            );
+                use sunrise_gameplay_common::game::api_values::TryIntoApi;
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let fire = fire.try_into_api().unwrap();
+                assert_eq!(
+                    level.can_survive(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [0, 65, 0],
+                        fire
+                    ),
+                    Ok(true),
+                    "handle survival dispatches the face-sensitive fire-odds Part"
+                );
+            });
         });
         with_client_game(|game| {
+            game.with_here(|game, lp| {
             let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(pipe, "FireOddsPrediction").unwrap();
-            game.world
+            game.connect_local(lp, pipe, "FireOddsPrediction").unwrap();
+            lp.common.lv
+                .world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.set_local_mode(sunrise_command::args::GameMode::Survival);
+            game.set_local_mode(lp, sunrise_command::args::GameMode::Survival);
 
             let registry = game.pack.assets.registry;
             let glass = registry.default_state("minecraft:tinted_glass").unwrap();
@@ -124,9 +139,9 @@ fn a_block_part_answers_fire_odds_for_one_face() {
                 (10, 11, 3, false, true),
             ] {
                 CLIENT_ASKS.lock().unwrap().clear();
-                game.world.set(glass_x, 65, 2, glass).unwrap();
-                game.world.set(x, 65, 2, fire).unwrap();
-                game.world.set(x, 64, z, stone).unwrap();
+                lp.common.lv.world.set(glass_x, 65, 2, glass).unwrap();
+                lp.common.lv.world.set(x, 65, 2, fire).unwrap();
+                lp.common.lv.world.set(x, 64, z, stone).unwrap();
                 let hit = sunrise_gameplay_common::game::Hit {
                     pos: [x, 64, z],
                     face: [0, 1, 0],
@@ -134,7 +149,7 @@ fn a_block_part_answers_fire_odds_for_one_face() {
                     inside: false,
                 };
                 let placed = game
-                    .remote_can_place(&hit, &ItemStack::new("minecraft:stone", 1))
+                    .remote_can_place(lp, &hit, &ItemStack::new("minecraft:stone", 1))
                     .expect("stone placement prediction");
                 assert_eq!(placed.pos, BlockPos::new(x, 65, z));
                 // The fire's survival asks the glass from its side that faces the fire, and the
@@ -161,8 +176,8 @@ fn a_block_part_answers_fire_odds_for_one_face() {
                     "a client's shape update leaves fire in place (supported: {stands}) at \
                      {pos:?}; the server's update removes it"
                 );
-                assert_eq!(game.world.block(x, 65, 2), fire, "fire stays live");
-                assert_eq!(game.world.block(x, 65, z), air, "placement stays dry");
+                assert_eq!(lp.common.lv.world.block(x, 65, 2), fire, "fire stays live");
+                assert_eq!(lp.common.lv.world.block(x, 65, z), air, "placement stays dry");
             }
 
             // Stage block updates in the same adapter the fire-odds Part reads.
@@ -171,25 +186,26 @@ fn a_block_part_answers_fire_odds_for_one_face() {
             let at = BlockPos::new(campfire[0], campfire[1], campfire[2]);
             let campfire_state = registry.default_state("minecraft:campfire").unwrap();
             let hay = registry.default_state("minecraft:hay_block").unwrap();
-            game.world.set(at.x, at.y, at.z, campfire_state).unwrap();
+            lp.common.lv.world.set(at.x, at.y, at.z, campfire_state).unwrap();
             let key = (at.x, at.y, at.z);
-            game.world.block_entities.insert(
+            lp.common.lv.world.block_entities.insert(
                 key,
                 sunrise_level::containers::BlockEntity::Campfire(Box::default()),
             );
             let client_level = game.native_client_level().expect("connected client level");
             let entity = game
-                .block_entity(client_level, campfire)
+                .block_entity(lp, client_level, campfire)
                 .expect("campfire entity");
-            let original_data = game.with_level(|_, live, _| {
+            let original_data = game.with_level(lp, |_, live, _| {
                 mod_api::LevelHost::block_entity_data(live, entity).expect("campfire data")
             });
             let foreign = mod_api::__private::game::block_entity_ref(
                 mod_api::LevelRef::new(client_level.epoch(), mod_api::DimensionKey::NETHER),
                 campfire,
-                game.world.block_entities.generation(&key).unwrap(),
+                lp.common.lv.world.block_entities.generation(&key).unwrap(),
             );
             game.check_dry_fire_odds_view(
+                lp,
                 |b, dry, ticks| {
                     assert!(b.set_block(dry, ticks, at.offset(0, -1, 0), hay, 3));
                 },
@@ -206,6 +222,7 @@ fn a_block_part_answers_fire_odds_for_one_face() {
                 },
             );
             game.check_dry_fire_odds_view(
+                lp,
                 |b, dry, ticks| {
                     assert!(b.set_block(dry, ticks, at, stone, 3));
                 },
@@ -218,12 +235,12 @@ fn a_block_part_answers_fire_odds_for_one_face() {
                     ));
                     assert!(matches!(
                         host.block_entity_part_snapshot(foreign, "fire_odds", "test"),
-                        Err(mod_api::PartStateError::OtherLevel)
+                        Err(mod_api::PartStateError::Stale)
                     ));
                 },
             );
-            assert_eq!(game.world.block(at.x, at.y, at.z), campfire_state);
-            assert_eq!(game.block_entity(client_level, campfire), Some(entity));
+            assert_eq!(lp.common.lv.world.block(at.x, at.y, at.z), campfire_state);
+            assert_eq!(game.block_entity(lp, client_level, campfire), Some(entity));
 
             sunrise_gameplay_common::game::growth_features::install_live_features(
                 &game.res,
@@ -231,8 +248,8 @@ fn a_block_part_answers_fire_odds_for_one_face() {
                 &game.options,
                 &Default::default(),
             );
-            game.world.weather.raining = true;
-            game.world.weather.settle_levels();
+            game.level_data.weather.raining = true;
+            lp.common.lv.world.weather.settle_levels(&game.level_data.weather);
             let rain = [12, 65, 10];
             let plains = game.res.biomes().id("minecraft:plains");
             let [qx, qy, qz] = game
@@ -241,15 +258,15 @@ fn a_block_part_answers_fire_odds_for_one_face() {
                 .biome_zoom
                 .quart_at_block(BlockPos::new(rain[0], rain[1], rain[2]));
             let column = (qx >> 2, qz >> 2);
-            let local_qy = qy - (game.world.bottom_y() >> 2);
-            Arc::make_mut(game.world.chunks.get_mut(&column).unwrap())
+            let local_qy = qy - (lp.common.lv.world.bottom_y() >> 2);
+            Arc::make_mut(lp.common.lv.world.chunks.get_mut(&column).unwrap())
                 .set_biome_cell(qx, local_qy, qz, plains);
-            let raining_live = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>| {
-                game.with_level(|_, live, _| mod_api::LevelHost::is_raining_at(live, rain))
-            };
-            assert!(raining_live(game), "the live sky is open to rain");
+            assert!(
+                game.with_level(lp, |_, live, _| mod_api::LevelHost::is_raining_at(live, rain)),
+                "the live sky is open to rain"
+            );
             game.check_dry_fire_odds_view(
-                |_, _, _| {},
+                lp, |_, _, _| {},
                 |host| {
                     assert!(
                         host.is_raining_at(rain),
@@ -259,13 +276,15 @@ fn a_block_part_answers_fire_odds_for_one_face() {
             );
             let roof = BlockPos::new(rain[0], rain[1] + 1, rain[2]);
             game.check_dry_fire_odds_view(
+                lp,
                 |b, dry, ticks| assert!(b.set_block(dry, ticks, roof, stone, 3)),
                 |host| assert!(!host.is_raining_at(rain), "the staged roof blocks rain"),
             );
             assert!(
-                raining_live(game),
+                game.with_level(lp, |_, live, _| mod_api::LevelHost::is_raining_at(live, rain)),
                 "the roof was not placed in the live level"
             );
+        });
         });
     });
 }
@@ -285,42 +304,59 @@ fn the_fire_odds_read_takes_the_parts_answer_then_vanillas_table() {
     mod_platform::testing::with_mods(mods.clone(), || {
         install_parts(&mods).unwrap();
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
-            let state = |name: &str| -> mod_api::BlockState {
-                registry
-                    .default_state(name)
-                    .unwrap()
-                    .try_into_api()
-                    .unwrap()
-            };
-            let level = game.level(game.dim.id()).unwrap();
-            let glass = state("minecraft:glass");
-            let odds = |game: &sunrise_gameplay::game::ServerGame<'_>, state, face| {
-                level.fire_odds(game, [1, 65, 0], state, face)
-            };
-            assert_eq!(odds(game, glass, Direction::West), Ok((5, 0)));
-            assert_eq!(odds(game, glass, Direction::East), Ok((0, 0)));
-            // FireBlock.bootStrap: planks 5 and 20, wool 30 and 60.
-            assert_eq!(
-                odds(game, state("minecraft:oak_planks"), Direction::Up),
-                Ok((5, 20))
-            );
-            assert_eq!(
-                odds(game, state("minecraft:white_wool"), Direction::Up),
-                Ok((30, 60))
-            );
-            let stale = mod_api::LevelRef::new(
-                mod_api::WorldEpoch::new(level.epoch().get() + 1),
-                level.dimension(),
-            );
-            assert_eq!(
-                stale.fire_odds(game, [1, 65, 0], glass, Direction::West),
-                Err(mod_api::LevelReadError::Stale)
-            );
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                let state = |name: &str| -> mod_api::BlockState {
+                    registry
+                        .default_state(name)
+                        .unwrap()
+                        .try_into_api()
+                        .unwrap()
+                };
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let glass = state("minecraft:glass");
+                let odds = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                            lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                            state,
+                            face| {
+                    level.fire_odds(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp },
+                        [1, 65, 0],
+                        state,
+                        face,
+                    )
+                };
+                assert_eq!(odds(game, lp, glass, Direction::West), Ok((5, 0)));
+                assert_eq!(odds(game, lp, glass, Direction::East), Ok((0, 0)));
+                // FireBlock.bootStrap: planks 5 and 20, wool 30 and 60.
+                assert_eq!(
+                    odds(game, lp, state("minecraft:oak_planks"), Direction::Up),
+                    Ok((5, 20))
+                );
+                assert_eq!(
+                    odds(game, lp, state("minecraft:white_wool"), Direction::Up),
+                    Ok((30, 60))
+                );
+                let stale = mod_api::LevelRef::new(
+                    mod_api::WorldEpoch::new(level.epoch().get() + 1),
+                    level.dimension(),
+                );
+                assert_eq!(
+                    stale.fire_odds(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [1, 65, 0],
+                        glass,
+                        Direction::West
+                    ),
+                    Err(mod_api::LevelReadError::Stale)
+                );
+            });
         });
     });
 }

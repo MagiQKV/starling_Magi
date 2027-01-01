@@ -32,14 +32,15 @@ pub(crate) mod item_part_tests {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                let (mut reader, _writer) = crate::game::remote::tests::connect_menu_test(game);
-                crate::game::remote::tests::spawn_menu_test(game);
+                game.with_here(|game, lp| {
+                let (mut reader, _writer) = crate::game::remote::tests::connect_menu_test(game, lp);
+                crate::game::remote::tests::spawn_menu_test(game, lp);
                 let mut body = sunrise_sim::motion::PlayerMotion::new(
                     game.motion,
                     sunrise_core::geometry::Vec3::new(0.0, 64.0, 0.0),
                 );
                 body.entity_id = 7;
-                game.player = Some(body);
+                lp.common.pl.player.set_live(body);
                 reader
                     .set_read_timeout(Some(std::time::Duration::from_millis(200)))
                     .unwrap();
@@ -57,18 +58,18 @@ pub(crate) mod item_part_tests {
                 // 1. Ordinary client prediction on Screen::Inventory dispatches ItemPart with
                 //    HostSide::Client (never global listener), predicts the edit locally, and
                 //    sends ContainerClick with the predicted slots/carried.
-                game.creative = false;
+                lp.common.pl.creative = false;
                 game.client.screen = Screen::Inventory;
-                game.inventory = vec![None; game.inventory.len()];
-                game.inventory[9] = Some(ItemStack::new("minecraft:flint", 1));
-                game.carried = Some(ItemStack::new("minecraft:stick", 1));
+                lp.common.pl.inventory = vec![None; lp.common.pl.inventory.len()];
+                lp.common.pl.inventory[9] = Some(ItemStack::new("minecraft:flint", 1));
+                lp.common.pl.carried = Some(ItemStack::new("minecraft:stick", 1));
                 set_part_script(PartScript {
                     cancel_carried: true,
                     set_carried: Some(None),
                     set_clicked: Some(Some(("minecraft:diamond", 2))),
                     ..PartScript::default()
                 });
-                assert!(game.menu_ops(&[(Some(9), 0, Input::Pickup)]));
+                assert!(game.menu_ops(lp, &[(Some(9), 0, Input::Pickup)]));
                 assert_eq!(
                     trace(),
                     [("stick", StackedOnOtherDirection::CarriedOnOther)]
@@ -77,9 +78,9 @@ pub(crate) mod item_part_tests {
                     !observations()[0].is_server,
                     "client prediction must pass HostSide::Client"
                 );
-                assert!(game.carried.is_none());
+                assert!(lp.common.pl.carried.is_none());
                 assert_eq!(
-                    game.inventory[9].as_ref().map(|s| (&*s.item, s.count)),
+                    lp.common.pl.inventory[9].as_ref().map(|s| (&*s.item, s.count)),
                     Some(("minecraft:diamond", 2))
                 );
                 let packets = drain_packets(&mut reader);
@@ -112,36 +113,36 @@ pub(crate) mod item_part_tests {
                 };
                 let emerald = item_id(game, "minecraft:emerald");
                 let stone = item_id(game, "minecraft:stone");
-                game.handle_packet(C::ContainerSetSlot(play::ContainerSetSlot {
+                game.handle_packet(lp, C::ContainerSetSlot(play::ContainerSetSlot {
                     container: 0,
                     state: 5,
                     slot: 9,
                     item: Some(Stack::new(emerald, 1)),
                 }))
                 .unwrap();
-                game.handle_packet(C::SetCursorItem(play::SetCursorItem {
+                game.handle_packet(lp, C::SetCursorItem(play::SetCursorItem {
                     item: Some(Stack::new(stone, 3)),
                 }))
                 .unwrap();
                 assert_eq!(
-                    game.inventory[9].as_ref().map(|s| (&*s.item, s.count)),
+                    lp.common.pl.inventory[9].as_ref().map(|s| (&*s.item, s.count)),
                     Some(("minecraft:emerald", 1))
                 );
                 assert_eq!(
-                    game.carried.as_ref().map(|s| (&*s.item, s.count)),
+                    lp.common.pl.carried.as_ref().map(|s| (&*s.item, s.count)),
                     Some(("minecraft:stone", 3))
                 );
 
                 // 2. Client prediction for a 1-slot left drag resolves to a pickup and runs Part.
-                game.inventory[10] = None;
-                game.carried = Some(ItemStack::new("minecraft:stick", 1));
+                lp.common.pl.inventory[10] = None;
+                lp.common.pl.carried = Some(ItemStack::new("minecraft:stick", 1));
                 set_part_script(PartScript {
                     cancel_carried: true,
                     set_carried: Some(None),
                     set_clicked: Some(Some(("minecraft:diamond", 1))),
                     ..PartScript::default()
                 });
-                assert!(game.menu_ops(&[
+                assert!(game.menu_ops(lp, &[
                     (None, 0, Input::QuickCraft),
                     (Some(10), 1, Input::QuickCraft),
                     (None, 2, Input::QuickCraft),
@@ -152,7 +153,7 @@ pub(crate) mod item_part_tests {
                 );
                 assert!(!observations()[0].is_server);
                 assert_eq!(
-                    game.inventory[10].as_ref().map(|s| (&*s.item, s.count)),
+                    lp.common.pl.inventory[10].as_ref().map(|s| (&*s.item, s.count)),
                     Some(("minecraft:diamond", 1))
                 );
                 let drag_clicks = drain_packets(&mut reader)
@@ -165,13 +166,13 @@ pub(crate) mod item_part_tests {
                 //     from gesture 1 to gesture 2 so gesture 2 does not see a cleared result.
                 game.client.remote.as_mut().unwrap().craft_result =
                     Some(ItemStack::new("minecraft:flint", 1));
-                game.carried = Some(ItemStack::new("minecraft:stick", 1));
+                lp.common.pl.carried = Some(ItemStack::new("minecraft:stick", 1));
                 set_part_script(PartScript {
                     cancel_carried: true,
                     set_clicked: Some(None),
                     ..PartScript::default()
                 });
-                assert!(game.remote_menu_ops(&[
+                assert!(game.remote_menu_ops(lp, &[
                     (Some(200), 0, Input::Pickup),
                     (Some(200), 0, Input::Pickup),
                 ]));
@@ -194,9 +195,9 @@ pub(crate) mod item_part_tests {
 
                 // 3. Creative Survival Inventory tab pickup runs ItemPart on HostSide::Client and
                 //    sends SetCreativeModeSlot (never ContainerClick).
-                game.creative = true;
+                lp.common.pl.creative = true;
                 game.client.screen = Screen::Creative;
-                game.refresh_creative_tabs();
+                game.refresh_creative_tabs(lp);
                 let inv_tab = game
                     .client
                     .creative_screen
@@ -207,22 +208,22 @@ pub(crate) mod item_part_tests {
                     .expect("creative inventory tab");
                 game.client.creative_screen.0.select(inv_tab);
                 assert!(game.creative_inventory_open());
-                game.inventory[9] = Some(ItemStack::new("minecraft:flint", 1));
-                game.carried = Some(ItemStack::new("minecraft:stick", 1));
+                lp.common.pl.inventory[9] = Some(ItemStack::new("minecraft:flint", 1));
+                lp.common.pl.carried = Some(ItemStack::new("minecraft:stick", 1));
                 set_part_script(PartScript {
                     cancel_carried: true,
                     set_carried: Some(None),
                     set_clicked: Some(Some(("minecraft:diamond", 4))),
                     ..PartScript::default()
                 });
-                assert!(game.click_open_inventory(Some(9), 0, Input::Pickup));
+                assert!(game.click_open_inventory(lp, Some(9), 0, Input::Pickup));
                 assert_eq!(
                     trace(),
                     [("stick", StackedOnOtherDirection::CarriedOnOther)]
                 );
                 assert!(!observations()[0].is_server);
                 assert_eq!(
-                    game.inventory[9].as_ref().map(|s| (&*s.item, s.count)),
+                    lp.common.pl.inventory[9].as_ref().map(|s| (&*s.item, s.count)),
                     Some(("minecraft:diamond", 4))
                 );
                 let creative_pkts = drain_packets(&mut reader);
@@ -251,22 +252,22 @@ pub(crate) mod item_part_tests {
                     .expect("creative item tab");
                 game.client.creative_screen.0.select(item_tab);
                 assert!(game.creative_tab_open());
-                game.inventory[0] = Some(ItemStack::new("minecraft:flint", 1));
-                game.carried = Some(ItemStack::new("minecraft:stick", 1));
+                lp.common.pl.inventory[0] = Some(ItemStack::new("minecraft:flint", 1));
+                lp.common.pl.carried = Some(ItemStack::new("minecraft:stick", 1));
                 set_part_script(PartScript {
                     cancel_carried: true,
                     set_carried: Some(None),
                     set_clicked: Some(Some(("minecraft:emerald", 2))),
                     ..PartScript::default()
                 });
-                assert!(game.click_open_inventory(Some(0), 0, Input::Pickup));
+                assert!(game.click_open_inventory(lp, Some(0), 0, Input::Pickup));
                 assert_eq!(
                     trace(),
                     [("stick", StackedOnOtherDirection::CarriedOnOther)]
                 );
                 assert!(!observations()[0].is_server);
                 assert_eq!(
-                    game.inventory[0].as_ref().map(|s| (&*s.item, s.count)),
+                    lp.common.pl.inventory[0].as_ref().map(|s| (&*s.item, s.count)),
                     Some(("minecraft:emerald", 2))
                 );
                 let hotbar_pkts = drain_packets(&mut reader);
@@ -282,16 +283,17 @@ pub(crate) mod item_part_tests {
                 );
 
                 // Creative catalogue display slot must NEVER fire pickup overrides.
-                game.carried = Some(ItemStack::new("minecraft:stick", 1));
+                lp.common.pl.carried = Some(ItemStack::new("minecraft:stick", 1));
                 set_part_script(PartScript {
                     cancel_carried: true,
                     ..PartScript::default()
                 });
-                assert!(game.click_open_inventory(Some(Creative::DISPLAY), 0, Input::Pickup));
+                assert!(game.click_open_inventory(lp, Some(Creative::DISPLAY), 0, Input::Pickup));
                 assert!(
                     trace().is_empty(),
                     "creative catalogue display slots must not dispatch pickup overrides"
                 );
+            });
             });
         });
     }
@@ -361,87 +363,211 @@ pub(crate) mod item_part_tests {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                let (_reader, _writer) = crate::game::remote::tests::connect_menu_test(game);
-                crate::game::remote::tests::spawn_menu_test(game);
-                let mut body = sunrise_sim::motion::PlayerMotion::new(
-                    game.motion,
-                    sunrise_core::geometry::Vec3::new(0.0, 64.0, 0.0),
-                );
-                body.entity_id = 7;
-                game.player = Some(body);
-                game.creative = false;
-                game.client.screen = Screen::Inventory;
-                game.armor = Default::default();
-                let helmet = || Some(ItemStack::new("minecraft:iron_helmet", 1));
+                game.with_here(|game, lp| {
+                    let (_reader, _writer) =
+                        crate::game::remote::tests::connect_menu_test(game, lp);
+                    crate::game::remote::tests::spawn_menu_test(game, lp);
+                    let mut body = sunrise_sim::motion::PlayerMotion::new(
+                        game.motion,
+                        sunrise_core::geometry::Vec3::new(0.0, 64.0, 0.0),
+                    );
+                    body.entity_id = 7;
+                    lp.common.pl.player.set_live(body);
+                    lp.common.pl.creative = false;
+                    game.client.screen = Screen::Inventory;
+                    lp.common.pl.armor = Default::default();
+                    let helmet = || Some(ItemStack::new("minecraft:iron_helmet", 1));
 
-                // A predicted pickup on the chest armour slot (menu 6, game 501), then on the head
-                // slot (menu 5, game 500): the Part hears each on the client host with the slot's
-                // own rules, and plain pickup then places the helmet only where it fits.
-                game.carried = helmet();
-                assert!(game.menu_ops(&[(Some(501), 0, Input::Pickup)]));
-                assert!(game.menu_ops(&[(Some(500), 0, Input::Pickup)]));
-                assert_eq!(
-                    ASKED.with(|asked| asked.take()),
-                    [
-                        (false, 6, Some(0), Some(true)),
-                        (false, 5, Some(1), Some(true))
-                    ]
-                );
-                assert_eq!(game.armor[0], helmet());
-                assert_eq!(game.carried, None);
+                    // A predicted pickup on the chest armour slot (menu 6, game 501), then on the head
+                    // slot (menu 5, game 500): the Part hears each on the client host with the slot's
+                    // own rules, and plain pickup then places the helmet only where it fits.
+                    lp.common.pl.carried = helmet();
+                    assert!(game.menu_ops(lp, &[(Some(501), 0, Input::Pickup)]));
+                    assert!(game.menu_ops(lp, &[(Some(500), 0, Input::Pickup)]));
+                    assert_eq!(
+                        ASKED.with(|asked| asked.take()),
+                        [
+                            (false, 6, Some(0), Some(true)),
+                            (false, 5, Some(1), Some(true))
+                        ]
+                    );
+                    assert_eq!(lp.common.pl.armor[0], helmet());
+                    assert_eq!(lp.common.pl.carried, None);
 
-                // The same reads outside a hook, through the client host.
-                let current_menu = |host: &dyn ClientHost| {
-                    host.local_player().unwrap().container_menu(host).unwrap()
-                };
-                let inventory = current_menu(game);
-                let player = inventory.fields().player;
-                let stone = ItemStack::new("minecraft:stone", 1).try_into_api().unwrap();
-                // ResultSlot.mayPlace refuses; a plain slot holds the item's own limit.
-                assert_eq!(inventory.slot_holds(game, 0, &stone), Some(0));
-                assert_eq!(inventory.slot_holds(game, 9, &stone), Some(64));
-                assert_eq!(inventory.slot_holds(game, 5, &stone), Some(0));
-                assert_eq!(inventory.slot_gives(game, 5), Some(true));
-                assert_eq!(inventory.slot_holds(game, 46, &stone), None);
-                assert_eq!(inventory.slot_gives(game, 46), None);
-                // Another player's menu answers nothing on this client (the local profile is 42).
-                let foreign = mod_api::__private::game::menu_ref(
-                    mod_api::__private::game::player_ref(player.entity(), 43),
-                    0,
-                    inventory.fields().generation,
-                );
-                assert_eq!(foreign.slot_holds(game, 9, &stone), None);
-                assert_eq!(foreign.slot_gives(game, 9), None);
-                // A chest menu the client's prediction does not model here (no container block
-                // is open) answers nothing rather than the inventory's rules, and the replaced
-                // inventory handle is stale.
-                game.client
-                    .remote
-                    .as_mut()
-                    .unwrap()
-                    .menu
-                    .set(Some((1, "minecraft:generic_9x3".into())));
-                let chest = current_menu(game);
-                assert_eq!(chest.slot_holds(game, 54, &stone), None);
-                assert_eq!(chest.slot_gives(game, 54), None);
-                assert_eq!(inventory.slot_holds(game, 9, &stone), None);
+                    // The same reads outside a hook, through the client host.
+                    let current_menu = |host: &dyn ClientHost| {
+                        host.local_player().unwrap().container_menu(host).unwrap()
+                    };
+                    let inventory =
+                        current_menu(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp,
+                        });
+                    let player = inventory.fields().player;
+                    let stone = ItemStack::new("minecraft:stone", 1).try_into_api().unwrap();
+                    // ResultSlot.mayPlace refuses; a plain slot holds the item's own limit.
+                    assert_eq!(
+                        inventory.slot_holds(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            0,
+                            &stone
+                        ),
+                        Some(0)
+                    );
+                    assert_eq!(
+                        inventory.slot_holds(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            9,
+                            &stone
+                        ),
+                        Some(64)
+                    );
+                    assert_eq!(
+                        inventory.slot_holds(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            5,
+                            &stone
+                        ),
+                        Some(0)
+                    );
+                    assert_eq!(
+                        inventory.slot_gives(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            5
+                        ),
+                        Some(true)
+                    );
+                    assert_eq!(
+                        inventory.slot_holds(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            46,
+                            &stone
+                        ),
+                        None
+                    );
+                    assert_eq!(
+                        inventory.slot_gives(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            46
+                        ),
+                        None
+                    );
+                    // Another player's menu answers nothing on this client (the local profile is 42).
+                    let foreign = mod_api::__private::game::menu_ref(
+                        mod_api::__private::game::player_ref(
+                            player.epoch(),
+                            mod_api::PlayerRecord::new(player.record().get() + 1).unwrap(),
+                            43,
+                        ),
+                        0,
+                        inventory.fields().generation,
+                    );
+                    assert_eq!(
+                        foreign.slot_holds(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            9,
+                            &stone
+                        ),
+                        None
+                    );
+                    assert_eq!(
+                        foreign.slot_gives(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            9
+                        ),
+                        None
+                    );
+                    // A chest menu the client's prediction does not model here (no container block
+                    // is open) answers nothing rather than the inventory's rules, and the replaced
+                    // inventory handle is stale.
+                    game.client
+                        .remote
+                        .as_mut()
+                        .unwrap()
+                        .menu
+                        .set(Some((1, "minecraft:generic_9x3".into())));
+                    let chest =
+                        current_menu(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp,
+                        });
+                    assert_eq!(
+                        chest.slot_holds(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            54,
+                            &stone
+                        ),
+                        None
+                    );
+                    assert_eq!(
+                        chest.slot_gives(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            54
+                        ),
+                        None
+                    );
+                    assert_eq!(
+                        inventory.slot_holds(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            9,
+                            &stone
+                        ),
+                        None
+                    );
+                });
             });
         });
     }
 
     /// A client logged in with the local player's body (entity 7, profile 42) and the survival
     /// inventory screen open.
-    fn logged_in_inventory(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
-        crate::game::remote::tests::spawn_menu_test(game);
+    fn logged_in_inventory(
+        game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+        lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    ) {
+        crate::game::remote::tests::spawn_menu_test(game, lp);
         let mut body = sunrise_sim::motion::PlayerMotion::new(
             game.motion,
             sunrise_core::geometry::Vec3::new(0.0, 64.0, 0.0),
         );
         body.entity_id = 7;
-        game.player = Some(body);
-        game.creative = false;
+        lp.common.pl.player.set_live(body);
+        lp.common.pl.creative = false;
         game.client.screen = sunrise_gameplay_common::game::Screen::Inventory;
-        game.armor = Default::default();
+        lp.common.pl.armor = Default::default();
     }
 
     /// A `can_equip` Part that reads the armour slot it is asked about (`MenuRef::slot_holds`
@@ -490,20 +616,37 @@ pub(crate) mod item_part_tests {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                let (_reader, _writer) = crate::game::remote::tests::connect_menu_test(game);
-                logged_in_inventory(game);
-                let host: &dyn ClientHost = game;
-                let inventory = host.local_player().unwrap().container_menu(host).unwrap();
-                MENU.set(Some(inventory));
-                let helmet = ItemStack::new("minecraft:iron_helmet", 1)
-                    .try_into_api()
-                    .unwrap();
-                // The Part refuses the head slot; its own read of that slot is the helmet's
-                // `equippable` answer, one piece.
-                assert_eq!(inventory.slot_holds(game, 5, &helmet), Some(0));
-                assert_eq!(ASKS.get(), 1);
-                assert_eq!(NESTED.with(|nested| nested.take()), [Some(1)]);
-                MENU.set(None);
+                game.with_here(|game, lp| {
+                    let (_reader, _writer) =
+                        crate::game::remote::tests::connect_menu_test(game, lp);
+                    logged_in_inventory(game, lp);
+                    let host: &dyn ClientHost =
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp,
+                        };
+                    let inventory = host.local_player().unwrap().container_menu(host).unwrap();
+                    MENU.set(Some(inventory));
+                    let helmet = ItemStack::new("minecraft:iron_helmet", 1)
+                        .try_into_api()
+                        .unwrap();
+                    // The Part refuses the head slot; its own read of that slot is the helmet's
+                    // `equippable` answer, one piece.
+                    assert_eq!(
+                        inventory.slot_holds(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            5,
+                            &helmet
+                        ),
+                        Some(0)
+                    );
+                    assert_eq!(ASKS.get(), 1);
+                    assert_eq!(NESTED.with(|nested| nested.take()), [Some(1)]);
+                    MENU.set(None);
+                });
             });
         });
     }
@@ -560,37 +703,42 @@ pub(crate) mod item_part_tests {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                let (_reader, _writer) = crate::game::remote::tests::connect_menu_test(game);
-                logged_in_inventory(game);
-                game.creative = true;
-                game.client.screen = Screen::Creative;
-                game.refresh_creative_tabs();
-                let item_tab = game
-                    .client
-                    .creative_screen
-                    .0
-                    .tabs
-                    .iter()
-                    .position(|t| !t.inventory && !t.search && !t.items.is_empty())
-                    .expect("creative item tab");
-                game.client.creative_screen.0.select(item_tab);
-                assert!(game.creative_tab_open());
-                game.inventory = vec![None; game.inventory.len()];
-                // Hotbar 0 and 1 (game slots 0 and 1): picker slots 45 and 46, inventory menu
-                // slots 36 and 37. A stick stacks to 64 there; 45 would be the off hand.
-                for hotbar in [0, 1] {
-                    game.carried = Some(ItemStack::new("minecraft:stick", 1));
-                    assert!(game.click_open_inventory(Some(hotbar), 0, Input::Pickup));
-                }
-                assert_eq!(
-                    ASKED.with(|asked| asked.take()),
-                    [(36, Some(64)), (37, Some(64))]
-                );
-                // The pickups themselves ran on the picker's hotbar.
-                assert_eq!(
-                    game.inventory[0].as_ref().map(|s| (&*s.item, s.count)),
-                    Some(("minecraft:stick", 1))
-                );
+                game.with_here(|game, lp| {
+                    let (_reader, _writer) =
+                        crate::game::remote::tests::connect_menu_test(game, lp);
+                    logged_in_inventory(game, lp);
+                    lp.common.pl.creative = true;
+                    game.client.screen = Screen::Creative;
+                    game.refresh_creative_tabs(lp);
+                    let item_tab = game
+                        .client
+                        .creative_screen
+                        .0
+                        .tabs
+                        .iter()
+                        .position(|t| !t.inventory && !t.search && !t.items.is_empty())
+                        .expect("creative item tab");
+                    game.client.creative_screen.0.select(item_tab);
+                    assert!(game.creative_tab_open());
+                    lp.common.pl.inventory = vec![None; lp.common.pl.inventory.len()];
+                    // Hotbar 0 and 1 (game slots 0 and 1): picker slots 45 and 46, inventory menu
+                    // slots 36 and 37. A stick stacks to 64 there; 45 would be the off hand.
+                    for hotbar in [0, 1] {
+                        lp.common.pl.carried = Some(ItemStack::new("minecraft:stick", 1));
+                        assert!(game.click_open_inventory(lp, Some(hotbar), 0, Input::Pickup));
+                    }
+                    assert_eq!(
+                        ASKED.with(|asked| asked.take()),
+                        [(36, Some(64)), (37, Some(64))]
+                    );
+                    // The pickups themselves ran on the picker's hotbar.
+                    assert_eq!(
+                        lp.common.pl.inventory[0]
+                            .as_ref()
+                            .map(|s| (&*s.item, s.count)),
+                        Some(("minecraft:stick", 1))
+                    );
+                });
             });
         });
     }

@@ -14,5 +14,9 @@ sunrise-items = { path = "../sunrise-items" }
 sunrise-protocol = { path = "../sunrise-protocol" }
 sunrise-world = { path = "../sunrise-world" }
 
+[features]
+# Sunrise's own commands (/pregen; docs/forking.md): without it, set_sunrise_commands turns none on.
+sunrise-extras = []
+
 [lints]
 workspace = true

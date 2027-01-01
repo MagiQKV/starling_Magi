@@ -15,10 +15,14 @@ fn game<'a>(
     resources: &'a mut Option<std::sync::Arc<sunrise_gameplay_common::game::Resources>>,
 ) -> sunrise_gameplay::game::game_tests::tests::TestServerGame<'a> {
     let mut fixture = server_game(resources);
-    let game = fixture.game_mut();
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.player = None;
+    {
+        let game = fixture.game_mut();
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            lp.common.pl.player.clear();
+        });
+    }
     fixture
 }
 
@@ -70,11 +74,13 @@ fn client_game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.world.chunks.insert(
-        (0, 0),
-        std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-    );
-    game.player = None;
+    game.with_here(|_game, lp| {
+        lp.common.lv.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+        );
+        lp.common.pl.player.clear();
+    });
     game
 }
 
@@ -108,12 +114,18 @@ fn hit(pos: [i32; 3]) -> Hit {
 /// An adventure player right-clicks the block at `pos` with what is in hand,
 /// as `Minecraft.startUseItem` does; whether the click consumed the action and
 /// the game events the click posted.
-fn click(game: &mut sunrise_gameplay::game::ServerGame<'_>, pos: [i32; 3]) -> (bool, Vec<Posted>) {
+fn click(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    pos: [i32; 3],
+) -> (bool, Vec<Posted>) {
     let hit = hit(pos);
     game.server.forced_hit = Some(hit);
     sunrise_gameplay_common::game::side_ops::events::TEST_POSTED_EVENTS
         .with(|events| *events.borrow_mut() = Some(Vec::new()));
-    let consumed = game.with_player_actor(|g| g.use_hand(Some(&hit))).unwrap();
+    let consumed = game
+        .with_player_actor(lp, |g, lp| g.use_hand(lp, Some(&hit)))
+        .unwrap();
     game.server.forced_hit = None;
     let events = sunrise_gameplay_common::game::side_ops::events::TEST_POSTED_EVENTS
         .with(|events| events.borrow_mut().take().unwrap());
@@ -133,53 +145,56 @@ fn an_adventure_click_primes_tnt_only_with_a_can_break_that_names_it() {
                 let mut resources = None;
                 let mut fixture = game(&mut resources);
                 let game = fixture.game_mut();
-                assert!(
-                    game.ui
-                        .rules
-                        .bool_at(sunrise_game_data::gamerules::vanilla::TNT_EXPLODES)
-                );
-                let pos = [2, 4, 2];
-                let tnt = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:tnt")
-                    .unwrap();
-                game.world.set(pos[0], pos[1], pos[2], tnt).unwrap();
-                game.set_mode(GameMode::Adventure);
-                let air = game.res.facts().air;
+                game.with_turn(|game, lp| {
+                    assert!(
+                        game.ui
+                            .rules
+                            .bool_at(sunrise_game_data::gamerules::vanilla::TNT_EXPLODES)
+                    );
+                    let pos = [2, 4, 2];
+                    let tnt = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:tnt")
+                        .unwrap();
+                    lp.common.lv.world.set(pos[0], pos[1], pos[2], tnt).unwrap();
+                    game.set_mode(lp, GameMode::Adventure);
+                    let air = game.res.facts().air;
 
-                // No `can_break`: the block stays, the fuse is not lit and the flint and
-                // steel is not worn.
-                *game.held_mut() = Some(ItemStack::new("minecraft:flint_and_steel", 1));
-                let (consumed, events) = click(game, pos);
-                assert!(
-                    consumed,
-                    "TntBlock.useItemOn's SUCCESS still ends the click"
-                );
-                assert!(
-                    game.entities.tnts.is_empty(),
-                    "an adventure player without can_break primes nothing"
-                );
-                assert_eq!(game.world.block(pos[0], pos[1], pos[2]), tnt);
-                assert_eq!(game.held().map(|s| s.damage), Some(0));
-                assert!(events.is_empty(), "no game event, got {events:?}");
+                    // No `can_break`: the block stays, the fuse is not lit and the flint and
+                    // steel is not worn.
+                    *game.held_mut(&mut lp.common) =
+                        Some(ItemStack::new("minecraft:flint_and_steel", 1));
+                    let (consumed, events) = click(game, lp, pos);
+                    assert!(
+                        consumed,
+                        "TntBlock.useItemOn's SUCCESS still ends the click"
+                    );
+                    assert!(
+                        lp.common.lv.bodies.tnts.iter().len() == 0,
+                        "an adventure player without can_break primes nothing"
+                    );
+                    assert_eq!(lp.common.lv.world.block(pos[0], pos[1], pos[2]), tnt);
+                    assert_eq!(game.held(&lp.common).map(|s| s.damage), Some(0));
+                    assert!(events.is_empty(), "no game event, got {events:?}");
 
-                // A `can_break` naming TNT lets the same click prime it: the block goes,
-                // the fuse event names the player, and the flint and steel wears by one.
-                *game.held_mut() = Some(stack_with(
-                    "minecraft:flint_and_steel",
-                    "minecraft:can_break",
-                    "minecraft:tnt",
-                ));
-                let events = click(game, pos).1;
-                assert_eq!(game.entities.tnts.len(), 1);
-                assert_eq!(game.world.block(pos[0], pos[1], pos[2]), air);
-                assert_eq!(game.held().map(|s| s.damage), Some(1));
-                assert_eq!(
-                    events,
-                    vec![("minecraft:prime_fuse", [2.5, 4.5, 2.5], Some(Who::Player))]
-                );
+                    // A `can_break` naming TNT lets the same click prime it: the block goes,
+                    // the fuse event names the player, and the flint and steel wears by one.
+                    *game.held_mut(&mut lp.common) = Some(stack_with(
+                        "minecraft:flint_and_steel",
+                        "minecraft:can_break",
+                        "minecraft:tnt",
+                    ));
+                    let events = click(game, lp, pos).1;
+                    assert_eq!(lp.common.lv.bodies.tnts.iter().len(), 1);
+                    assert_eq!(lp.common.lv.world.block(pos[0], pos[1], pos[2]), air);
+                    assert_eq!(game.held(&lp.common).map(|s| s.damage), Some(1));
+                    assert_eq!(
+                        events,
+                        vec![("minecraft:prime_fuse", [2.5, 4.5, 2.5], Some(Who::Player))]
+                    );
+                });
             });
         },
     );
@@ -199,56 +214,63 @@ fn an_adventure_placement_is_predicted_when_can_place_on_names_the_clicked_block
                 let mut resources = None;
                 let mut game = client_game(&mut resources);
                 let pos = [2, 4, 2];
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                game.world.set(pos[0], pos[1], pos[2], stone).unwrap();
-                game.common
-                    .world
-                    .set(pos[0], pos[1] + 1, pos[2], game.common.res.facts().air)
-                    .unwrap();
-                game.mode = GameMode::Adventure;
-                let hit = hit(pos);
-                // No `can_place_on`, and one that names another block: nothing to predict.
-                for stack in [
-                    ItemStack::new("minecraft:stone", 1),
-                    stack_with(
+                game.with_here(|game, lp| {
+                    let stone = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:stone")
+                        .unwrap();
+                    lp.common
+                        .lv
+                        .world
+                        .set(pos[0], pos[1], pos[2], stone)
+                        .unwrap();
+                    lp.common
+                        .lv
+                        .world
+                        .set(pos[0], pos[1] + 1, pos[2], game.common.res.facts().air)
+                        .unwrap();
+                    lp.common.pl.mode = GameMode::Adventure;
+                    let hit = hit(pos);
+                    // No `can_place_on`, and one that names another block: nothing to predict.
+                    for stack in [
+                        ItemStack::new("minecraft:stone", 1),
+                        stack_with(
+                            "minecraft:stone",
+                            "minecraft:can_place_on",
+                            "minecraft:dirt",
+                        ),
+                    ] {
+                        *game.held_mut(&mut lp.common) = Some(stack.clone());
+                        assert!(game.remote_can_place(lp, &hit, &stack).is_none());
+                    }
+                    // One that names the clicked stone: the placement on top of it is the
+                    // client's own.
+                    let allowed = stack_with(
                         "minecraft:stone",
                         "minecraft:can_place_on",
-                        "minecraft:dirt",
-                    ),
-                ] {
-                    *game.held_mut() = Some(stack.clone());
-                    assert!(game.remote_can_place(&hit, &stack).is_none());
-                }
-                // One that names the clicked stone: the placement on top of it is the
-                // client's own.
-                let allowed = stack_with(
-                    "minecraft:stone",
-                    "minecraft:can_place_on",
-                    "minecraft:stone",
-                );
-                *game.held_mut() = Some(allowed.clone());
-                let preview = game
-                    .remote_can_place(&hit, &allowed)
-                    .expect("an allowed placement is predicted");
-                assert_eq!([preview.pos.x, preview.pos.y, preview.pos.z], [2, 5, 2]);
-                assert_eq!(
-                    game.world.block(pos[0], pos[1] + 1, pos[2]),
-                    game.res.facts().air,
-                    "the prediction is dry"
-                );
-                // `ItemStack.useOn` tests the stack the use names, so the other hand's
-                // component neither allows nor refuses it.
-                *game.held_mut() = Some(ItemStack::new("minecraft:stone", 1));
-                assert!(game.remote_can_place(&hit, &allowed).is_some());
-                assert!(
-                    game.remote_can_place(&hit, &ItemStack::new("minecraft:stone", 1))
-                        .is_none()
-                );
+                        "minecraft:stone",
+                    );
+                    *game.held_mut(&mut lp.common) = Some(allowed.clone());
+                    let preview = game
+                        .remote_can_place(lp, &hit, &allowed)
+                        .expect("an allowed placement is predicted");
+                    assert_eq!([preview.pos.x, preview.pos.y, preview.pos.z], [2, 5, 2]);
+                    assert_eq!(
+                        lp.common.lv.world.block(pos[0], pos[1] + 1, pos[2]),
+                        game.res.facts().air,
+                        "the prediction is dry"
+                    );
+                    // `ItemStack.useOn` tests the stack the use names, so the other hand's
+                    // component neither allows nor refuses it.
+                    *game.held_mut(&mut lp.common) = Some(ItemStack::new("minecraft:stone", 1));
+                    assert!(game.remote_can_place(lp, &hit, &allowed).is_some());
+                    assert!(
+                        game.remote_can_place(lp, &hit, &ItemStack::new("minecraft:stone", 1))
+                            .is_none()
+                    );
+                });
             });
         },
     );

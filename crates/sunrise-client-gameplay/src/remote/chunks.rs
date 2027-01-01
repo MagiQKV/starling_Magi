@@ -219,7 +219,7 @@ struct DecoderQueue {
 struct Retirement {
     next_submit: u64,
     next_deliver: u64,
-    ready: BTreeMap<u64, Decoded>,
+    ready: BTreeMap<u64, Decoded>, // LOOKUP
     done: mpsc::Receiver<WorkResult>,
 }
 

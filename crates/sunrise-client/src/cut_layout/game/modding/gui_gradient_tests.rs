@@ -66,7 +66,14 @@ fn a_mods_gradients_draw_top_to_bottom_in_the_clip_and_pose_and_empty_ones_draw_
             let mut batch = HudBatch::scratch([320, 240]);
             with_mods(mods, || {
                 crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-                    game.component_hover_effect(&mut batch, &text.spans[0].style, (40.0, 30.0));
+                    game.with_here(|game, lp| {
+                        game.component_hover_effect(
+                            lp,
+                            &mut batch,
+                            &text.spans[0].style,
+                            (40.0, 30.0),
+                        );
+                    });
                 });
             });
             let drawn: Vec<_> = batch.vertices.iter().map(|v| (v.pos, v.color)).collect();

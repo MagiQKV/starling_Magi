@@ -108,7 +108,7 @@ def canonical(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=["dev", "release"], default="release")
+    parser.add_argument("--profile", choices=["dev", "release", "fast"], default="fast")
     args = parser.parse_args()
     lock, jars, _ = base.verify_artifacts()
     build = lab.LOCAL / "rust-gui-sprite-scaling-parity"
@@ -135,7 +135,7 @@ def main():
          oracle], "compile-java")
     run(["cargo", "build", "--profile", args.profile, "-p", "sunrise-client-render", "--example",
          "gui_sprite_scaling_probe"], "compile-rust")
-    target = lab.cargo_target() / ("debug" if args.profile == "dev" else "release")
+    target = lab.cargo_target() / ("debug" if args.profile == "dev" else args.profile)
     run([lab.binary(target / "examples", "gui_sprite_scaling_probe"), inputs, build / "rust.jsonl"], "rust")
     run(["java", "-Xmx512M", "-cp", str(classes) + os.pathsep + dependencies,
          "dev.sunriselab.parity.VanillaGuiSpriteScalingOracle", inputs, build / "client.jsonl"], "client")

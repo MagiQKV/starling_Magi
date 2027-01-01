@@ -183,16 +183,16 @@ impl ItemComponentFluidTank {
         let Some(Tag::Compound(content)) = self.item.read(host) else {
             return TankContent::Empty;
         };
-        let Some(Tag::String(id)) = content.get(&"id".into()) else {
+        let Some(Tag::String(id)) = content.get_str("id") else {
             return TankContent::Empty;
         };
-        let Some(&Tag::Int(amount)) = content.get(&"amount".into()) else {
+        let Some(&Tag::Int(amount)) = content.get_str("amount") else {
             return TankContent::Empty;
         };
         let Some(amount) = u32::try_from(amount).ok().filter(|&amount| amount > 0) else {
             return TankContent::Empty;
         };
-        let components = match content.get(&"components".into()) {
+        let components = match content.get_str("components") {
             Some(Tag::Compound(patch)) => Some(Box::new(Components::from(patch.clone()))),
             _ => None,
         };

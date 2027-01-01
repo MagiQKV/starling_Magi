@@ -8,27 +8,37 @@ use sunrise_level::containers::BlockEntity;
 
 impl crate::game::ClientGame<'_> {
     /// `ShelfRenderer`: three items face out, aligned to the bottom or centre.
-    pub fn shelf_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
-        self.shelf_items(camera, |d| {
-            self.submit_item_world(d.state, d.pose, d.light, out);
+    pub fn shelf_geometry(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: glam::DVec3,
+        out: &mut Vec<Vertex>,
+    ) {
+        self.shelf_items(lp, camera, |d| {
+            self.submit_item_world(lp, d.state, d.pose, d.light, out);
         });
     }
 
     /// The items [`Self::shelf_geometry`] draws, slot by slot.
-    pub fn shelf_items(&self, camera: glam::DVec3, mut draw: impl FnMut(BlockItemDraw)) {
+    pub fn shelf_items(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: glam::DVec3,
+        mut draw: impl FnMut(BlockItemDraw),
+    ) {
         let _items = sunrise_level::spans::raw_flight_guard("block_entity_items");
         let reach = Reach::Default;
         sunrise_level::spans::note_block_entity_item_visits(|| {
-            self.common.world.block_entities.len() as u64
+            lp.common.lv.world.block_entities.len() as u64
         });
-        for (key, entity) in &self.common.world.block_entities {
+        for (key, entity) in &lp.common.lv.world.block_entities {
             let BlockEntity::Shelf(shelf) = entity else {
                 continue;
             };
             if !reach.should_render([key.0, key.1, key.2], camera, 0) {
                 continue;
             }
-            let block = self.common.world.block(key.0, key.1, key.2);
+            let block = lp.common.lv.world.block(key.0, key.1, key.2);
             let facing = self
                 .common
                 .pack
@@ -47,7 +57,7 @@ impl crate::game::ClientGame<'_> {
             };
             let packed = BlockPos::new(key.0, key.1, key.2).pack() as u64;
             let seed = (packed ^ (packed >> 32)) as i32;
-            let light = vertex_light(self.common.world.light(key.0, key.1, key.2));
+            let light = vertex_light(lp.common.lv.world.light(key.0, key.1, key.2));
             let owner = super::item_draw::owner_at(
                 [
                     f64::from(key.0) + 0.5,
@@ -60,7 +70,8 @@ impl crate::game::ClientGame<'_> {
             for (slot, stack) in shelf.items.iter().enumerate() {
                 let Some(stack) = stack else { continue };
                 let seed = seed.wrapping_add(slot as i32);
-                let item = self.resolve_item(stack, DisplayContext::OnShelf, Some(&owner), seed);
+                let item =
+                    self.resolve_item(lp, stack, DisplayContext::OnShelf, Some(&owner), seed);
                 if item.is_empty() {
                     continue;
                 }

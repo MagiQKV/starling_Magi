@@ -9,6 +9,7 @@ use sunrise_gameplay_common::game::api_values::{TryIntoApi, TryIntoEngine};
 impl crate::game::ClientGame<'_> {
     pub fn draw_gui_canvas(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut sunrise_client_render::hud::HudBatch,
         scissor: Option<[f32; 4]>,
         draw: &mut dyn FnMut(&mut dyn GuiCanvas) -> Result<(), GuiDrawError>,
@@ -16,7 +17,7 @@ impl crate::game::ClientGame<'_> {
         crate::game::host::draw::gui_canvas::GameGuiCanvas::draw(
             batch,
             &self.client.gui.atlas,
-            Some(self),
+            Some((self, lp)),
             scissor,
             draw,
         )
@@ -137,8 +138,14 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_, '_> {
         let Ok(display) = display.try_into_engine(GameItems::items(self.game)) else {
             return false;
         };
-        self.game
-            .native_draw_item(&mut *self.surface, &stack, display, owner_yaw, seed)
+        self.game.native_draw_item(
+            self.lp,
+            &mut *self.surface,
+            &stack,
+            display,
+            owner_yaw,
+            seed,
+        )
     }
     #[inline]
     fn item_tinted(
@@ -159,6 +166,7 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_, '_> {
             return false;
         };
         self.game.native_draw_item_tinted(
+            self.lp,
             &mut *self.surface,
             &stack,
             display,
@@ -201,7 +209,7 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_, '_> {
         options: TerrainModelOptions<'_>,
     ) -> Result<(), ModelError> {
         self.game
-            .native_draw_terrain_model(&mut *self.surface, model, options)
+            .native_draw_terrain_model(self.lp, &mut *self.surface, model, options)
     }
     #[inline]
     fn text_width(&self, text: &Text) -> f32 {
@@ -221,7 +229,7 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_, '_> {
     #[inline]
     fn prepared_item(&mut self, item: PreparedItemRef) -> Result<(), ModelError> {
         self.game
-            .native_draw_prepared_item(&mut *self.surface, item)
+            .native_draw_prepared_item(self.lp, &mut *self.surface, item)
     }
     #[inline]
     fn fluid_box(&mut self, stack: &FluidStack, bounds: [f32; 6], options: FluidBoxOptions) {
@@ -232,7 +240,11 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_, '_> {
     fn block_entity(&mut self, entity: &SceneBlockEntity) -> Result<(), BlockEntityDrawRefusal> {
         let state = entity.state.try_into_engine(&()).ok();
         self.game
-            .native_draw_block_entity(&mut *self.surface, state, entity)
+            .native_draw_block_entity(self.lp, &mut *self.surface, state, entity)
+    }
+    fn entity(&mut self, entity: &GuiEntity) -> Result<(), GuiEntityError> {
+        self.game
+            .native_draw_world_entity(self.lp, &mut *self.surface, entity)
     }
 }
 
@@ -307,7 +319,7 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
         quads: &[PipelineQuad],
     ) -> Result<(), PipelineDrawError> {
         self.game
-            .native_world_draw_pipeline_quads(&mut *self.surface, pipeline, quads)
+            .native_world_draw_pipeline_quads(self.lp, &mut *self.surface, pipeline, quads)
     }
     fn draw_mesh(
         &mut self,
@@ -316,12 +328,18 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
         draw: MeshDraw,
         bindings: &DrawBindings<'_>,
     ) -> Result<(), PipelineDrawError> {
-        self.game
-            .native_world_draw_mesh(&mut *self.surface, pipeline, mesh, draw, bindings)
+        self.game.native_world_draw_mesh(
+            self.lp,
+            &mut *self.surface,
+            pipeline,
+            mesh,
+            draw,
+            bindings,
+        )
     }
     fn draw_indirect(&mut self, draw: &IndirectDraw<'_>) -> Result<(), PipelineDrawError> {
         self.game
-            .native_world_draw_indirect(&mut *self.surface, draw)
+            .native_world_draw_indirect(self.lp, &mut *self.surface, draw)
     }
     fn draw_vertices(
         &mut self,
@@ -332,6 +350,7 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
         bindings: &DrawBindings<'_>,
     ) -> Result<(), PipelineDrawError> {
         self.game.native_world_draw_vertices(
+            self.lp,
             &mut *self.surface,
             pipeline,
             vertices,
@@ -347,7 +366,7 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
         options: NameTagOptions,
     ) -> Result<(), DrawError> {
         self.game
-            .native_world_name_tag(&mut *self.surface, at, text, options)
+            .native_world_name_tag(self.lp, &mut *self.surface, at, text, options)
     }
     fn text(
         &mut self,
@@ -426,10 +445,11 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
 
 impl<'a, 'g, 'v> GameBlockEntityDrawContext<'a, 'g, 'v> {
     pub(crate) fn new(
+        lp: &'a crate::game::ClientTurn,
         game: &'a crate::game::ClientGame<'g>,
         surface: &'a mut crate::game::native_block_entity_draw::BlockEntityDraw<'v>,
     ) -> Self {
-        Self { game, surface }
+        Self { game, surface, lp }
     }
 }
 
@@ -444,6 +464,7 @@ impl<'a, 'g> GameCameraDrawContext<'a, 'g> {
 
 impl<'a, 'g> GameDrawContext<'a, 'g> {
     pub fn new(
+        lp: &'a crate::game::ClientTurn,
         game: &'a crate::game::ClientGame<'g>,
         surface: &'a mut sunrise_client_render::hud::HudBatch,
     ) -> Self {
@@ -452,10 +473,12 @@ impl<'a, 'g> GameDrawContext<'a, 'g> {
             surface,
             clip: None,
             tooltip_font: None,
+            lp,
         }
     }
     /// Lend a fresh clip stack and isolate the drawable tail of one listener.
     pub(crate) fn stage(
+        lp: &crate::game::ClientTurn,
         game: &crate::game::ClientGame<'_>,
         surface: &mut sunrise_client_render::hud::HudBatch,
         listen: &mut dyn FnMut(&mut dyn DrawContext) -> bool,
@@ -467,7 +490,7 @@ impl<'a, 'g> GameDrawContext<'a, 'g> {
             surface.inline_profiles.len(),
         );
         let last_blend_end = surface.blends.last().map(|(range, _)| range.end);
-        let accepted = listen(&mut GameDrawContext::new(game, surface));
+        let accepted = listen(&mut GameDrawContext::new(lp, game, surface));
         if !accepted {
             surface.truncate_vertices(counts.0);
             surface.pictures.truncate(counts.1);
@@ -491,10 +514,11 @@ impl<'a, 'g> GameDrawContext<'a, 'g> {
 
 impl<'a, 'g> GameWorldDrawContext<'a, 'g> {
     pub(crate) fn new(
+        lp: &'a crate::game::ClientTurn,
         game: &'a crate::game::ClientGame<'g>,
         surface: &'a mut sunrise_client::world_geometry::WorldGeometry,
     ) -> Self {
-        Self { game, surface }
+        Self { game, surface, lp }
     }
 }
 

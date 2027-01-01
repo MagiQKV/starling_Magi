@@ -1,6 +1,6 @@
 //! The `OPTIONS` data fixers of 26.3 (`DataFixTypes.OPTIONS`), applied to the
 //! raw key/value strings of an `options.txt` older than the current version.
-use std::collections::HashMap;
+use crate::fast_hash::FxHashMap;
 use sunrise_core::java_float_parse::{parse_java_double, parse_java_float};
 pub use sunrise_core::text::parse_java_integer as java_parse_int;
 
@@ -8,7 +8,7 @@ pub use sunrise_core::text::parse_java_integer as java_parse_int;
 #[derive(Debug)]
 pub struct FixFailed;
 
-pub type Raw = HashMap<String, String>;
+pub type Raw = FxHashMap<String, String>; // LOOKUP
 
 /// OptionsKeyLwjgl3Fix.MAP: GLFW 2 key codes to key names.
 const LWJGL3: &[(i32, &str)] = &[

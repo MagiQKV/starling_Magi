@@ -1,0 +1,2 @@
+# ScreenFocus names the focused child (#7364): the game test reads the prepared 26.3 data.
+sunrise-client cut_layout::game::client_side::native_hooks_client::base::screen_widgets_tests::screen_focus_names_the_focused_child lib daily child-process

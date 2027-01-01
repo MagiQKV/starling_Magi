@@ -1,15 +1,15 @@
 //! Vanilla item-atlas coordinates for GUI glint; the HUD's unrelated packing cannot supply them.
 use crate::{atlas_sources, hud::Rect};
-use std::collections::HashMap;
 use sunrise_assets::animation::AnimationMetadata;
 use sunrise_assets::resource_source::ResourceSource;
+use sunrise_core::fast_hash::FxHashMap;
 
 type Entry = (String, u32, u32);
 
 /// `SpriteLoader.Preparations` for one atlas: stitched regions kept separate from missing fallback.
 #[derive(Clone, Debug, Default)]
 pub(super) struct GlintAtlas {
-    regions: HashMap<String, Rect>,
+    regions: FxHashMap<String, Rect>, // LOOKUP
     missing: Option<Rect>,
 }
 
@@ -217,7 +217,7 @@ impl Region {
         entries: &[Entry],
         size: [u32; 2],
         padding: u32,
-        out: &mut HashMap<String, Rect>,
+        out: &mut FxHashMap<String, Rect>, // LOOKUP
     ) {
         if let Some(i) = self.entry {
             let (name, w, h) = &entries[i];
@@ -246,7 +246,7 @@ fn stitch(
     mip_level: u32,
     padding: u32,
     maximum: u32,
-) -> Option<HashMap<String, Rect>> {
+) -> Option<FxHashMap<String, Rect>> {
     let mut order: Vec<_> = entries
         .iter()
         .enumerate()
@@ -267,11 +267,11 @@ fn stitch(
             .then(a.3.cmp(b.3))
             .then(a.4.cmp(b.4))
     });
-    let mut regions: Vec<Region> = Vec::new();
+    let mut packed: Vec<Region> = Vec::new();
     let (mut width, mut height) = (0u32, 0u32);
     let pow2 = |x: u32| if x == 0 { 0 } else { x.next_power_of_two() };
     for (index, w, h, _, _) in order {
-        if regions.iter_mut().any(|r| r.add(index, w, h)) {
+        if packed.iter_mut().any(|r| r.add(index, w, h)) {
             continue;
         }
         let (next_w, next_h) = (pow2(width.checked_add(w)?), pow2(height.checked_add(h)?));
@@ -302,10 +302,10 @@ fn stitch(
         };
         // Pinned expand ignores add's result for a sprite wider than the device limit.
         region.add(index, w, h);
-        regions.push(region);
+        packed.push(region);
     }
-    let mut out = HashMap::new();
-    for r in regions {
+    let mut out = FxHashMap::default(); // LOOKUP
+    for r in packed {
         r.gather(entries, [width, height], padding, &mut out);
     }
     Some(out)

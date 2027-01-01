@@ -84,6 +84,8 @@ fn a_pack_biome_is_sent_with_its_data_and_read_back_by_a_client() {
             &server_load(),
         )
         .unwrap(),
+        items.loot_generation_arc(),
+        &NoSources,
     )
     .unwrap();
 
@@ -259,7 +261,15 @@ fn wire_load_without_a_world_table_uses_only_prepared_vanilla_biomes() {
     let sources =
         sunrise_sim::crafting::ResolvedSources::load(&root, &items, &overlay, &server_load())
             .unwrap();
-    let wire = SyncData::load(&root, &overlay, &defaults, &sources).unwrap();
+    let wire = SyncData::load(
+        &root,
+        &overlay,
+        &defaults,
+        &sources,
+        items.loot_generation_arc(),
+        &NoSources,
+    )
+    .unwrap();
     let network_biomes = wire
         .registry_packets(false, &LevelShapes::VANILLA)
         .into_iter()
@@ -359,6 +369,8 @@ fn a_biome_the_mods_modifiers_changed_is_sent_to_a_client_that_knows_the_vanilla
             &server_load(),
         )
         .unwrap(),
+        items.loot_generation_arc(),
+        &NoSources,
     )
     .unwrap();
     let sent = sync.registry_packets(true, &LevelShapes::VANILLA);
@@ -399,6 +411,60 @@ fn recolouring_twice_starts_from_the_biome_files_each_time() {
     let lighter = |_: &str, c: &mut BiomeColors| c.grass += 0x10;
     let next = base.recolored_from(&once, lighter).unwrap();
     assert_eq!(grass(&next), grass(&base) + 0x10);
+}
+
+/// Sources with no rows or entries: a test pack that names no mod registry.
+struct NoSources;
+
+impl sunrise_world::rows::RegistryRows for NoSources {
+    fn row(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> Option<u32> {
+        None
+    }
+    fn has_tag(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+        _: u32,
+    ) -> bool {
+        false
+    }
+}
+
+impl sunrise_world::loot::bind::GenerationSources for NoSources {
+    fn rows(&self) -> &dyn sunrise_world::rows::RegistryRows {
+        self
+    }
+    fn has_entry(
+        &self,
+        _: sunrise_world::loot::kinds::RegistryKind,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_tag(
+        &self,
+        _: sunrise_world::loot::kinds::RegistryKind,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_row_tag(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_param_set(&self, _: &sunrise_core::identifier::Identifier) -> bool {
+        false
+    }
+    fn registered(&self) -> Option<&dyn sunrise_world::loot::bind::LootRegistry> {
+        None
+    }
 }
 
 fn server_load() -> sunrise_world::native_load_context::LoadContext {

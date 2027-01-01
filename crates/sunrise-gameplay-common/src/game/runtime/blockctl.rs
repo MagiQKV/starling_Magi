@@ -53,19 +53,34 @@ impl crate::game::CommonGame<'_> {
 }
 
 pub trait BlockctlGameExt1<'__sg>: crate::game::SideGame<'__sg> {
-    fn put_block(&mut self, pos: [i32; 3], state: BlockStateId) -> Result<()> {
-        self.world.block_entities.remove(&(pos[0], pos[1], pos[2]));
-        self.level_set(pos, state)?;
-        if !self.world.block_entities.stateful_entity(state.0)
-            && let Some(entity) = self.new_block_entity_for_state(state)
+    fn put_block(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        pos: [i32; 3],
+        state: BlockStateId,
+    ) -> Result<()> {
+        lp.common
+            .lv
+            .world
+            .block_entities
+            .remove(&(pos[0], pos[1], pos[2]));
+        self.level_set(lp, pos, state)?;
+        if !lp.common.lv.world.block_entities.stateful_entity(state.0)
+            && let Some(entity) = self.new_block_entity_for_state(lp, state)
         {
-            self.world
+            lp.common
+                .lv
+                .world
                 .block_entities
                 .insert((pos[0], pos[1], pos[2]), entity);
         }
         Ok(())
     }
-    fn block_command_local(&mut self, words: &[&str]) -> Result<Option<Value>> {
+    fn block_command_local(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        words: &[&str],
+    ) -> Result<Option<Value>> {
         if !self.is_logical_server() && matches!(words.first(), Some(&("setblock" | "fill"))) {
             return Err("cannot modify blocks without a world connection".into());
         }
@@ -83,9 +98,9 @@ pub trait BlockctlGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                     .assets
                     .registry
                     .resolve(&parse_state(words.get(4).ok_or("missing block")?)?)?;
-                self.put_block(pos, state)?;
+                self.put_block(lp, pos, state)?;
                 Ok(Some(
-                    json!({ "ok": true, "block": self.state_text(self.world.block(pos[0], pos[1], pos[2])) }),
+                    json!({ "ok": true, "block": self.state_text(lp.common.lv.world.block(pos[0], pos[1], pos[2])) }),
                 ))
             }
             "fill" => {
@@ -99,7 +114,7 @@ pub trait BlockctlGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 for x in a[0].min(b[0])..=a[0].max(b[0]) {
                     for y in a[1].min(b[1])..=a[1].max(b[1]) {
                         for z in a[2].min(b[2])..=a[2].max(b[2]) {
-                            self.put_block([x, y, z], state)?;
+                            self.put_block(lp, [x, y, z], state)?;
                             count += 1;
                         }
                     }
@@ -109,7 +124,7 @@ pub trait BlockctlGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             "getblock" => {
                 let pos = [int(1)?, int(2)?, int(3)?];
                 Ok(Some(
-                    json!({ "block": self.state_text(self.world.block(pos[0], pos[1], pos[2])) }),
+                    json!({ "block": self.state_text(lp.common.lv.world.block(pos[0], pos[1], pos[2])) }),
                 ))
             }
             "container" => {
@@ -121,7 +136,9 @@ pub trait BlockctlGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                         format!("minecraft:{item}")
                     };
                     let count: u32 = words.get(5).map_or(Ok(1), |c| c.parse())?;
-                    let entity = self
+                    let entity = lp
+                        .common
+                        .lv
                         .world
                         .block_entities
                         .get_mut(&key)
@@ -138,7 +155,9 @@ pub trait BlockctlGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                         extra: None,
                     });
                 }
-                let entity = self
+                let entity = lp
+                    .common
+                    .lv
                     .world
                     .block_entities
                     .get(&key)

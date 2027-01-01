@@ -11,6 +11,7 @@ use std::{
     num::NonZeroU8,
     sync::Arc,
 };
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 use sunrise_core::nbt::Tag;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -122,8 +123,8 @@ pub struct TabRecipe {
 pub struct Catalog {
     schema: u32,
     tabs: Vec<TabRecipe>,
-    item_features: HashMap<String, Vec<String>>,
-    potion_features: HashMap<String, Vec<String>>,
+    item_features: FxHashMap<String, Vec<String>>, // LOOKUP
+    potion_features: FxHashMap<String, Vec<String>>, // LOOKUP
 }
 
 /// Ordered values from the world's holder provider. Potions are a built-in
@@ -185,7 +186,7 @@ fn enabled(required: Option<&Vec<String>>, features: &[String]) -> bool {
 /// Shared item feature-flag table extracted from [`Catalog`] so servers can check
 /// `ItemStack.isItemEnabled` without holding the client's creative screen.
 #[derive(Clone, Default)]
-pub struct ItemFeatureRequirements(Arc<HashMap<String, Vec<String>>>);
+pub struct ItemFeatureRequirements(Arc<FxHashMap<String, Vec<String>>>); // LOOKUP
 
 impl ItemFeatureRequirements {
     pub fn item_enabled(&self, stack: &ItemStack, features: &[String]) -> bool {
@@ -280,7 +281,7 @@ impl Catalog {
                     continue;
                 }
                 let mut current = if tab.kind == Kind::Search {
-                    let mut seen = HashSet::new();
+                    let mut seen = FxHashSet::default(); // LOOKUP
                     let merged: Vec<_> = self
                         .tabs
                         .iter()
@@ -315,8 +316,8 @@ impl Catalog {
         paintings: &[&Painting],
     ) -> TabContents {
         let mut current = TabContents::default();
-        let mut display_seen = HashSet::new();
-        let mut search_seen = HashSet::new();
+        let mut display_seen = FxHashSet::default(); // LOOKUP
+        let mut search_seen = FxHashSet::default(); // LOOKUP
         let rows = if params.operator {
             tab.operator_build.as_ref().unwrap_or(&tab.build)
         } else {
@@ -372,7 +373,7 @@ impl Catalog {
                     }
                 }
                 Source::SuspiciousStews => {
-                    for item in params.items.registry_order.iter() {
+                    for item in params.items.suspicious_stew_items() {
                         if let Some(effects) = params.items.suspicious_stew_effects(item) {
                             let mut stew = ItemStack::new("minecraft:suspicious_stew", 1);
                             stew.data_mut().stew_effects = effects.to_vec();

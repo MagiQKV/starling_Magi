@@ -11,12 +11,13 @@ impl ClientGame<'_> {
     /// stands there (#3002).
     pub(in crate::game::client_side) fn moving_block_vertices(
         &self,
+        lp: &crate::game::ClientTurn,
         state: BlockStateId,
         seed: sunrise_core::position::BlockPos,
         at: glam::DVec3,
         out: &mut Vec<Vertex>,
     ) {
-        let chunks = &self.common.world.chunks;
+        let chunks = &lp.common.lv.world.chunks;
         let (cx, cz) = (seed.x >> 4, seed.z >> 4);
         let region: [[Option<&sunrise_level::chunk::Chunk>; 3]; 3] = std::array::from_fn(|dz| {
             std::array::from_fn(|dx| {
@@ -37,7 +38,7 @@ impl ClientGame<'_> {
         let tables = &self.client.client_pack.context.mesh.tables;
         let light = |quad: &sunrise_assets::bake::ModelQuad| {
             let coords = tables.flat_light(state, [seed.x, seed.y, seed.z], quad, |p| {
-                self.common.world.light(p[0], p[1], p[2])
+                lp.common.lv.world.light(p[0], p[1], p[2])
             });
             // Light coords (block << 4 | sky << 20) as the vertex packs them.
             (coords >> 16 & 0xF0) | ((coords & 0xF0) << 8)
@@ -98,22 +99,30 @@ impl ClientGame<'_> {
         Some((piston.moved_state, None))
     }
     /// `PistonHeadRenderer.extractRenderState` and `submit`.
-    pub fn moving_piston_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
+    pub fn moving_piston_geometry(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: glam::DVec3,
+        alpha: f64,
+        out: &mut Vec<Vertex>,
+    ) {
         let partial = alpha as f32;
-        let live = self
+        let live = lp
             .common
+            .lv
             .world
             .moving_pistons
             .iter()
             .map(|&(p, s)| (p, s, false));
         // A piston that just finished bridges the frames until the chunk mesh
         // shows the block it placed; drawn over that mesh, it z-fights (#3002).
-        let finished = self
+        let finished = lp
             .common
+            .lv
             .world
             .moving_piston_fallback
             .iter()
-            .filter(|(p, _)| self.section_mesh_pending(*p))
+            .filter(|(p, _)| self.section_mesh_pending(lp, *p))
             .map(|&(p, s)| (p, s, true));
         let states: Vec<_> = live.chain(finished).collect();
         for (p, piston, placed) in states {
@@ -144,23 +153,31 @@ impl ClientGame<'_> {
             let offset = piston.interpolated_offset(partial);
             let corner = glam::DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
             let moved = corner + glam::Vec3::from_array(offset).as_dvec3();
-            self.moving_block_vertices(block, from, moved - camera, out);
+            self.moving_block_vertices(lp, block, from, moved - camera, out);
             if let Some(base) = base {
-                self.moving_block_vertices(base, at, corner - camera, out);
+                self.moving_block_vertices(lp, base, at, corner - camera, out);
             }
         }
         self.mark_motion(out.len(), 0);
     }
     /// Whether the chunk mesh doesn't show the blocks at `p` yet (edited,
     /// meshing, or waiting for its upload).
-    pub(in crate::game::client_side) fn section_mesh_pending(&self, p: [i32; 3]) -> bool {
+    pub(in crate::game::client_side) fn section_mesh_pending(
+        &self,
+        lp: &crate::game::ClientTurn,
+        p: [i32; 3],
+    ) -> bool {
         self.common
-            .section_of(p)
-            .is_some_and(|section| self.section_mesh_pending_in(section))
+            .section_of(&lp.common, p)
+            .is_some_and(|section| self.section_mesh_pending_in(lp, section))
     }
     /// [`Self::section_mesh_pending`] for a section already found.
-    pub(in crate::game) fn section_mesh_pending_in(&self, section: (i32, i32, i32)) -> bool {
-        self.common.world.dirty_sections.contains(&section)
+    pub(in crate::game) fn section_mesh_pending_in(
+        &self,
+        lp: &crate::game::ClientTurn,
+        section: (i32, i32, i32),
+    ) -> bool {
+        lp.common.lv.world.dirty_sections.contains(&section)
             || self.client.streaming.is_meshing(section)
             || self.section_upload_pending(section)
     }

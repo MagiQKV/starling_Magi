@@ -349,7 +349,8 @@ pub trait ScreensClientHost {
     /// screen is open or while a context menu is open.
     fn is_input_captured(&self) -> bool;
     /// Side: client.
-    /// The currently focused widget rectangle and slider-edit state on the open screen
+    /// The currently focused widget on the open screen: its rectangle, slider-edit state and
+    /// which listed child it is ([`ScreenFocus::widget`])
     /// (`ContainerEventHandler.getCurrentFocusPath` + `AbstractSliderButton.canChangeValue`), or
     /// `None` when no screen widget has focus.
     fn screen_focus(&self) -> Option<ScreenFocus>;

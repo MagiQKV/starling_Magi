@@ -206,6 +206,7 @@ pub enum Event {
     FinishConfiguration(Box<configuration::FinishConfiguration>),
     /// The server sent us back to configuration and finished it again.
     Reconfigured {
+        /// What configuration sent; the game merges it over its live registries with `Dynamic::reconfigured`.
         registries: Arc<Dynamic>,
         datapacks: crate::datapack_net::Receiver,
         custom_registries: crate::custom_registry_net::SyncedCustomRegistries,
@@ -221,6 +222,8 @@ pub enum Event {
     },
     /// `clear_dialog` in configuration.
     ClearDialog,
+    /// ClientboundResetChatPacket in configuration: the chat history is not restored.
+    ResetChat,
     /// ClientboundCodeOfConductPacket: the game shows it and answers with
     /// `Session::accept_code_of_conduct` or a disconnect; until then the
     /// server waits in configuration.
@@ -265,6 +268,7 @@ impl Event {
             | Self::PackPop(_)
             | Self::ShowDialog { .. }
             | Self::ClearDialog
+            | Self::ResetChat
             | Self::CodeOfConduct(_)
             | Self::ServerLinks(_)
             | Self::Reconfiguring(_)
@@ -312,7 +316,11 @@ impl Event {
             Self::FinishConfiguration(task) => task.owned_bytes(),
             Self::Configuration(task) => task.owned_bytes(),
             Self::Cookie(task) => size_of::<CookieTask>() + task.cookie.owned_bytes(),
-            Self::QuietCommands | Self::CustomBooks | Self::ClearDialog | Self::PackPop(_) => 0,
+            Self::QuietCommands
+            | Self::CustomBooks
+            | Self::ClearDialog
+            | Self::ResetChat
+            | Self::PackPop(_) => 0,
             Self::FarTerrain(crate::lod_net::Offer {
                 distance: _,
                 in_flight: _,
@@ -1037,6 +1045,10 @@ impl Session {
     /// ServerboundAcceptCodeOfConductPacket, sent in configuration.
     pub fn accept_code_of_conduct(&self) {
         let mut writer = self.writer.lock().unwrap();
+        if !self.configuring.load(Ordering::Relaxed) {
+            log::warn!("Sunrise: code of conduct accepted outside configuration; not sent");
+            return;
+        }
         if let Some(w) = writer.as_mut()
             && w.send_bypassing_held(&cfg::Serverbound::AcceptCodeOfConduct(Empty).encode())
                 .is_err()
@@ -2159,7 +2171,11 @@ fn receive_play(
                     id,
                 )
                 .unwrap_or("?");
-                log::warn!("Sunrise: play packet decode failed ({name}, id={id}): {err}");
+                log::warn!(
+                    "Sunrise: play packet decode failed ({name}, id={id}, len={}): {err}; head={:02x?}",
+                    payload.len(),
+                    &payload[..payload.len().min(64)]
+                );
                 return Err(packet_decode_reason(
                     sunrise_protocol::State::Play,
                     id,
@@ -2287,10 +2303,11 @@ fn receive_play(
                     payloads,
                     inventory,
                 )?;
-                registries = Arc::new(snapshot);
+                let sent = Arc::new(snapshot);
+                registries = sent.clone().reconfigured(&registries);
                 io = new_listener();
                 send.send_wait(Event::Reconfigured {
-                    registries: registries.clone(),
+                    registries: sent,
                     datapacks,
                     custom_registries,
                 })
@@ -2621,6 +2638,9 @@ fn configure(
             }
             cfg::Clientbound::ClearDialog(_) => {
                 let _ = send.send_wait(Event::ClearDialog);
+            }
+            cfg::Clientbound::ResetChat(_) => {
+                let _ = send.send_wait(Event::ResetChat);
             }
             cfg::Clientbound::CookieRequest(q) => {
                 io.queue_cookie(send, Cookie::Request(q))?;
@@ -4338,7 +4358,7 @@ mod tests {
                         .register_consume_effect_type(
                             mod_api::Identifier::parse(key).unwrap(),
                             mod_api::ConsumeEffectType::new::<Charge>(
-                                |fields| match fields.get(&"points".into()) {
+                                |fields| match fields.get_str("points") {
                                     Some(Tag::Int(points)) => u16::try_from(*points)
                                         .map(|points| Charge { points })
                                         .map_err(|error| error.to_string()),
@@ -5482,6 +5502,50 @@ mod tests {
     }
 
     #[test]
+    fn code_of_conduct_acceptance_is_written_only_in_configuration() {
+        let (client, server) = sunrise_protocol::connection::Pipe::pair();
+        let (_, writer) = Connection::local(client).split();
+        let (_, events) = event_channel();
+        let session = Session {
+            events,
+            payload_events: event_channel().0,
+            payloads: crate::raw_payloads::Transport::empty(),
+            writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
+            configuring: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            address: "local".into(),
+            name: "Player".into(),
+            counters: Arc::new(Mutex::new(None)),
+            cookies: Cookies::default(),
+            debug: false,
+            recorder: Arc::new(Mutex::new(None)),
+            pings: Arc::default(),
+            serial: next_serial(),
+            far: Arc::default(),
+            payload_output: std::sync::OnceLock::new(),
+        };
+        let (mut server, _server_writer) = Connection::local(server).split();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        session.accept_code_of_conduct();
+        session.send(play::Serverbound::ClientTickEnd(Empty));
+        let (id, bytes) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &bytes).unwrap(),
+            play::Serverbound::ClientTickEnd(Empty),
+            "nothing precedes the tick: the acceptance was refused in play"
+        );
+        session.configuring.store(true, Ordering::Relaxed);
+        session.accept_code_of_conduct();
+        let (id, bytes) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &bytes).unwrap(),
+            cfg::Serverbound::AcceptCodeOfConduct(Empty)
+        );
+    }
+
+    #[test]
     fn play_packets_wait_out_a_reconfiguration() {
         let (root, data) = empty_item_data("reconfiguration");
         let (client, server) = sunrise_protocol::connection::Pipe::pair();
@@ -5832,6 +5896,64 @@ mod tests {
         drop(session);
         assert!(thread.join().unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_empty_reconfiguration_reports_only_what_configuration_sent() {
+        let timeout = Duration::from_secs(5);
+        let mut configured = Dynamic::default();
+        configured.add_tags(&cfg::UpdateTags {
+            registries: vec![cfg::RegistryTags {
+                registry: "minecraft:item".into(),
+                tags: vec![cfg::TagEntry {
+                    name: "test:configured".into(),
+                    ids: vec![1],
+                }],
+            }],
+        });
+        let (_dir, mut server, events, _writer, _done, thread) = spawn_play_harness_with_registries(
+            "empty-reconfig-delta",
+            Language::new(),
+            Arc::new(configured),
+        );
+        server
+            .send(&play::Clientbound::StartConfiguration(Empty).encode())
+            .unwrap();
+        let (event, _) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+        let Event::Reconfiguring(resume) = event else {
+            panic!("missing configuration task")
+        };
+        resume.acknowledge();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            play::Serverbound::decode(id, &body).unwrap(),
+            play::Serverbound::ConfigurationAcknowledged(Empty)
+        );
+        server
+            .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+            .unwrap();
+        let (event, _) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+        let Event::FinishConfiguration(change) = event else {
+            panic!("missing configuration finish task")
+        };
+        change.acknowledge();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::FinishConfiguration(Empty)
+        );
+        let (event, _) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+        let Event::Reconfigured { registries, .. } = event else {
+            panic!("missing reconfigured event")
+        };
+        assert!(registries.registries.is_empty());
+        assert!(
+            registries.tags.is_empty(),
+            "the stale configuration snapshot is not replayed over the game's live tags"
+        );
+        drop(server);
+        drop(events);
+        let _ = thread.join();
     }
 
     #[test]

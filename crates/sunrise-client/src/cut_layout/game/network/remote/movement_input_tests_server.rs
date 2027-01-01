@@ -15,9 +15,10 @@ fn native_movement_input_keys_axes_and_sprint() {
     let mods = vec![mod_api::ModEntry::new("movement", Box::new(Native))];
     mod_platform::testing::with_mods(mods.into(), || {
         with_client_game(|game| {
-            let server = connect(game);
+            game.with_here(|game, lp2| {
+            let server = connect(game, lp2);
             // Key-only edits don't replace the sampled controller vector.
-            let keys = game.update_movement_input(Keys {
+            let keys = game.update_movement_input(lp2, Keys {
                 right: true,
                 analog: Some([0.2, 0.8]),
                 ..Keys::default()
@@ -27,7 +28,7 @@ fn native_movement_input_keys_axes_and_sprint() {
 
             // Edited vectors (including large ones whose squared length overflows) apply directly
             // without reverting to the sampled vector, alongside independent key edits.
-            let keys = game.update_movement_input(Keys {
+            let keys = game.update_movement_input(lp2, Keys {
                 jump: true,
                 analog: Some([0.2, 0.8]),
                 ..Keys::default()
@@ -38,10 +39,10 @@ fn native_movement_input_keys_axes_and_sprint() {
             // Consumer-visible acceptance: no physical input still moves the
             // local player; the final keys and eligible sprint reach the server.
             for food in [0, 6, 7, 20] {
-                reset_player(game, food);
-                let mut replayed = game.player.as_ref().unwrap().clone();
-                tick(game);
-                let player = game.player.as_ref().unwrap();
+                reset_player(game, lp2, food);
+                let mut replayed = lp2.common.pl.player.as_ref().unwrap().clone();
+                tick(game, lp2);
+                let player = lp2.common.pl.player.as_ref().unwrap();
                 assert_eq!(player.move_vector, [0.0, 1.0]);
                 assert!(
                     player.position.z > 8.0,
@@ -59,8 +60,8 @@ fn native_movement_input_keys_axes_and_sprint() {
                 let sent_keys = sunrise_gameplay::game::lan_vehicles::input_keys(
                     game.client.remote.as_ref().unwrap().last_input,
                 );
-                let meta = sunrise_gameplay_common::game::side_ops::world::WorldSideGameExt::side_game_side_meta(&*game);
-                let side = game_side!(
+                let meta = game.client_side_meta(&lp2.common, &lp2.pl);
+                let side = game_side!(lp2;
                     game.common,
                     meta,
                     sunrise_gameplay_common::game::side_ops::tables::SideOps::side_level_features(
@@ -72,18 +73,22 @@ fn native_movement_input_keys_axes_and_sprint() {
                         &game.common.res,
                     )
                 );
+                let damage_tags = sunrise_entity_data::damage::test_generation(&[]);
                 MotionWorld {
                     side: &side,
                     entities: &[],
                     player: &mut replayed,
-                    scene: &mut game.common.world,
+                    scene: &mut lp2.common.lv.world,
                     assets: &game.common.pack.assets,
                     collision_binding: game.common.collision,
                     resources: game.common.motion,
+                    game_time: game.common.level_data.game_time,
+                    health_rules: game.common.level_data.health_rules,
                     health: &game.common.health_resources,
                     loop_context: &game.common.loop_context,
                     damage_hooks: &game.common.damage_hooks,
                     tag_items: None,
+                    damage_tags: &damage_tags,
                     block_registries: None,
                 }
                 .replayed_tick(sent_keys, sprinting)
@@ -94,35 +99,36 @@ fn native_movement_input_keys_axes_and_sprint() {
             }
 
             // Both edits can stand at once, including all four direction flags being held.
-            reset_player(game, 20);
+            reset_player(game, lp2, 20);
             game.insert_device_key(KeyCode::KeyS);
-            tick(game);
-            assert_eq!(game.player.as_ref().unwrap().move_vector, [0.5, 0.25]);
+            tick(game, lp2);
+            assert_eq!(lp2.common.pl.player.as_ref().unwrap().move_vector, [0.5, 0.25]);
             assert_eq!(
                 game.client.remote.as_ref().unwrap().last_input,
                 1 | 2 | 4 | 8 | 64
             );
             // Vector-only edits don't affect what gets sent, even if the vector points backward.
-            reset_player(game, 20);
+            reset_player(game, lp2, 20);
             game.insert_device_key(KeyCode::KeyA);
-            tick(game);
-            assert_eq!(game.player.as_ref().unwrap().move_vector, [0.25, -0.5]);
+            tick(game, lp2);
+            assert_eq!(lp2.common.pl.player.as_ref().unwrap().move_vector, [0.25, -0.5]);
             assert_eq!(game.client.remote.as_ref().unwrap().last_input, 4);
 
             // A mod's sprint request still uses the actual player's vanilla
             // crouching and slow-item eligibility, not only the hunger check.
-            reset_player(game, 20);
-            game.player.as_mut().unwrap().shift_key_down = true;
+            reset_player(game, lp2, 20);
+            lp2.common.pl.player.as_mut().unwrap().shift_key_down = true;
             game.insert_device_key(KeyCode::ShiftLeft);
-            tick(game);
-            assert!(!game.player.as_ref().unwrap().sprinting);
-            reset_player(game, 20);
-            game.inventory[0] = Some(sunrise_items::items::ItemStack::new("minecraft:apple", 1));
-            assert!(game.start_using_item());
-            tick(game);
-            assert!(!game.player.as_ref().unwrap().sprinting);
+            tick(game, lp2);
+            assert!(!lp2.common.pl.player.as_ref().unwrap().sprinting);
+            reset_player(game, lp2, 20);
+            lp2.common.pl.inventory[0] = Some(sunrise_items::items::ItemStack::new("minecraft:apple", 1));
+            assert!(game.start_using_item(lp2));
+            tick(game, lp2);
+            assert!(!lp2.common.pl.player.as_ref().unwrap().sprinting);
 
             server.shutdown();
+        });
         });
     });
 }

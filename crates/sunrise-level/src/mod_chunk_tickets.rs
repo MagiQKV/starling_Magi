@@ -3,18 +3,19 @@
 //! so two machines in one chunk don't release
 //! each other's. `Streaming` keeps the union with `/forceload`'s chunks in its
 //! `forced` set, which is all loading and ticking read.
+use crate::fast_hash::FxHashMap;
 pub use mod_api::world::mod_chunk_tickets::{ModTicket, TicketOwner};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// The tickets of one level.
 #[derive(Debug, Default)]
 pub struct ModTickets {
-    held: BTreeSet<ModTicket>,
+    held: BTreeSet<ModTicket>, // LOOKUP
     /// Read from the save, not yet validated: they hold nothing until
     /// `take_loaded` hands them out and the survivors are inserted.
     loaded: Vec<ModTicket>,
     /// Per chunk: how many tickets hold it, and how many of those force natural spawning.
-    per_chunk: HashMap<(i32, i32), (u32, u32)>,
+    per_chunk: FxHashMap<(i32, i32), (u32, u32)>, // LOOKUP
 }
 
 impl ModTickets {
@@ -60,7 +61,7 @@ impl ModTickets {
     }
     /// The chunks any mod holds.
     pub fn chunks(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
-        self.per_chunk.keys().copied()
+        self.per_chunk.keys().copied() // ORDER-FREE: only counted by a test
     }
     /// The loaded tickets still to validate, taken out of the store.
     pub fn take_loaded(&mut self) -> Vec<ModTicket> {
@@ -72,11 +73,11 @@ impl ModTickets {
     }
     /// The tickets `controller` holds, in order.
     pub fn of_controller(&self, controller: u32) -> impl Iterator<Item = &ModTicket> {
-        self.held.iter().filter(move |t| t.controller == controller)
+        self.held.iter().filter(move |t| t.controller == controller) // ORDER-FREE: sorted keys
     }
     /// Every ticket to save, the loaded ones not yet validated included.
     pub fn to_save(&self) -> impl Iterator<Item = &ModTicket> {
-        self.held.iter().chain(&self.loaded)
+        self.held.iter().chain(&self.loaded) // ORDER-FREE: sorted keys
     }
 }
 

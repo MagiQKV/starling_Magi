@@ -276,7 +276,7 @@ impl Devices {
         };
         let lightbar = match host.local_player() {
             Some(player) => {
-                let living = host.living(player.entity());
+                let living = player.body(host).and_then(|b| host.living(b.entity()));
                 let max = living.and_then(|l| l.max_health(host)).unwrap_or(20.0);
                 let health = living.and_then(|l| l.health(host)).unwrap_or(max) / max.max(1.0);
                 settings.lightbar.colour(health, host.dimension())
@@ -419,7 +419,10 @@ fn idle_use_feel(
     main: Option<&ItemStack>,
     off: Option<&ItemStack>,
 ) -> TriggerFeel {
-    let entity = player.entity();
+    let Some(body) = player.body(host) else {
+        return TriggerFeel::Free;
+    };
+    let entity = body.entity();
     let gliding = host
         .living(entity)
         .and_then(|l| l.is_gliding(host))

@@ -219,12 +219,9 @@ impl GenerationContext for Start<'_> {
             ],
             waterlogging: settings.liquid_settings == mod_api::LiquidSettings::ApplyWaterlogging,
         };
-        let (position, pieces) = self.inputs.assemble_jigsaw(
-            &config,
-            &mut *self.inner,
-            &mut *self.random.0,
-            position,
-        )?;
+        let (position, pieces) =
+            self.inputs
+                .assemble_jigsaw(&config, &mut *self.inner, self.random.0, position)?;
         let layout = mod_api::__private::jigsaw_layout(
             position,
             pieces.iter().map(|piece| piece.bounding_box()).collect(),
@@ -264,7 +261,7 @@ impl GenerationContext for Start<'_> {
             space,
             use_expansion_hack,
             &mut *self.inner,
-            &mut *self.random.0,
+            self.random.0,
         )?;
         source
             .junctions
@@ -461,7 +458,7 @@ impl PieceContext for Placing<'_> {
     }
     fn entity(&mut self, nbt: Compound) {
         CallbackOwner::call_engine(|| {
-            let pos = match nbt.get(&"Pos".into()) {
+            let pos = match nbt.get_str("Pos") {
                 Some(Tag::List(coords)) if coords.len() == 3 => {
                     match (&coords[0], &coords[1], &coords[2]) {
                         (Tag::Double(x), Tag::Double(y), Tag::Double(z)) => {
@@ -507,7 +504,7 @@ impl PieceContext for Placing<'_> {
     }
     fn place_feature(&mut self, feature: &str, pos: [i32; 3]) -> Result<bool, StructureError> {
         self.world
-            .place_feature(&mut *self.random.0, FeatureKey::Configured(feature), pos)
+            .place_feature(self.random.0, FeatureKey::Configured(feature), pos)
             .map_err(|e| StructureError::new(std::io::Error::other(e.to_string())))
     }
     fn place_placed_feature(
@@ -516,7 +513,7 @@ impl PieceContext for Placing<'_> {
         pos: [i32; 3],
     ) -> Result<bool, StructureError> {
         self.world
-            .place_feature(&mut *self.random.0, FeatureKey::Placed(placed_feature), pos)
+            .place_feature(self.random.0, FeatureKey::Placed(placed_feature), pos)
             .map_err(|e| StructureError::new(std::io::Error::other(e.to_string())))
     }
     fn place_element(
@@ -531,7 +528,7 @@ impl PieceContext for Placing<'_> {
             )));
         };
         self.world
-            .place_element(&mut *self.random.0, &element, at)
+            .place_element(self.random.0, &element, at)
             .map_err(|e| StructureError::new(std::io::Error::other(e.to_string())))
     }
 }

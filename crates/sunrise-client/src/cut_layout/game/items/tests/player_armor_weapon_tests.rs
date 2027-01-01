@@ -1,9 +1,17 @@
 //! `CombatRules.getDamageAfterAbsorb` on a player victim: the attacker's weapon
 //! thins the armour fraction (`EnchantmentHelper.modifyArmorEffectiveness`), so
 //! a mob holding a Breach mace hits a player harder.
+use mod_api::EntityId;
 use sunrise_core::geometry::Vec3;
 use sunrise_items::items::ItemStack;
-use sunrise_sim::{mobs::Mob, motion::PlayerMotion};
+use sunrise_sim::{
+    mobs::Mob,
+    motion::PlayerMotion,
+    store::{
+        base::{DEFAULT_MAX_AIR, EntityBase},
+        cold::ColdBase,
+    },
+};
 
 fn with_game(test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>)) {
     let mut resources = None;
@@ -26,22 +34,34 @@ fn mace(breach: u32) -> ItemStack {
 fn taken(hand: Option<ItemStack>) -> f32 {
     let mut taken = 0.0;
     with_game(|g| {
-        g.player = Some(PlayerMotion::new(g.motion, Vec3::new(0.5, 64.0, 0.5)));
-        g.player.as_mut().unwrap().entity_id = 77;
-        g.armor = [
-            Some(ItemStack::new("minecraft:diamond_helmet", 1)),
-            Some(ItemStack::new("minecraft:diamond_chestplate", 1)),
-            Some(ItemStack::new("minecraft:diamond_leggings", 1)),
-            Some(ItemStack::new("minecraft:diamond_boots", 1)),
-        ];
-        g.apply_equipment();
-        let before = g.player.as_ref().unwrap().health.health();
-        let kind = g.res.mob_types().get("minecraft:zombie").unwrap().clone();
-        let mut zombie = Mob::new(41, kind, Vec3::new(2.5, 64.0, 0.5), 0.0);
-        zombie.extra.set_main_hand_stack(hand);
-        g.entities.mobs.push(zombie);
-        g.mob_hits_player(5.0, [2.5, 64.0, 0.5], "minecraft:mob_attack");
-        taken = before - g.player.as_ref().unwrap().health.health();
+        g.with_turn(|g, lp| {
+            lp.common
+                .pl
+                .player
+                .set_live(PlayerMotion::new(g.motion, Vec3::new(0.5, 64.0, 0.5)));
+            lp.common.pl.player.as_mut().unwrap().entity_id = 77;
+            lp.common.pl.armor = [
+                Some(ItemStack::new("minecraft:diamond_helmet", 1)),
+                Some(ItemStack::new("minecraft:diamond_chestplate", 1)),
+                Some(ItemStack::new("minecraft:diamond_leggings", 1)),
+                Some(ItemStack::new("minecraft:diamond_boots", 1)),
+            ];
+            g.apply_equipment(lp);
+            let before = lp.common.pl.player.as_ref().unwrap().health.health();
+            let kind = g.res.mob_types().get("minecraft:zombie").unwrap().clone();
+            let mut zombie = Mob::new(kind, 0.0);
+            zombie.extra.set_main_hand_stack(hand);
+            let base = EntityBase::new(
+                EntityId::new(41).unwrap(),
+                zombie.kind.type_key,
+                [0, 0, 0, 41],
+                Vec3::new(2.5, 64.0, 0.5),
+                DEFAULT_MAX_AIR,
+            );
+            g.admit_new_mob(lp, base, ColdBase::new(), zombie);
+            g.mob_hits_player(lp, 5.0, [2.5, 64.0, 0.5], "minecraft:mob_attack");
+            taken = before - lp.common.pl.player.as_ref().unwrap().health.health();
+        });
     });
     taken
 }

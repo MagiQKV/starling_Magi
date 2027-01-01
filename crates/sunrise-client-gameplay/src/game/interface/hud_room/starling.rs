@@ -90,36 +90,68 @@ impl crate::game::ClientGame<'_> {
     }
     /// Menus use the framebuffer's GUI scale and lay out within its safe area.
     pub(in crate::game) fn interface_batch(&self, size: [u32; 2]) -> HudBatch {
-        let mut batch = HudBatch::new(size, self.client.settings.gui_scale_inputs());
-        let [left, top, right, bottom] = self.interface_insets(&batch);
-        batch.width -= left + right;
-        batch.height -= top + bottom;
-        batch
+        HudBatch::for_frame(&self.gui_frame_for(size))
     }
 
+    /// `frame` without what the menus keep clear of on a phone (`gui_frame_for`).
+    pub(in crate::game) fn interface_frame(
+        &self,
+        frame: sunrise_client::window::GuiFrame,
+    ) -> sunrise_client::window::GuiFrame {
+        #[cfg(target_os = "android")]
+        let frame = {
+            let mut frame = frame;
+            let [left, top, right, bottom] = self.interface_insets(&HudBatch::for_frame(&frame));
+            let [width, height] = frame.gui.size;
+            frame.gui.size = [
+                width.saturating_sub((left + right) as u32),
+                height.saturating_sub((top + bottom) as u32),
+            ];
+            frame
+        };
+        frame
+    }
     pub(in crate::game) fn interface_area(&self, batch: &mut HudBatch) -> HudArea {
         let insets = self.interface_insets(batch);
         HudArea::begin(batch, insets)
     }
 
-    pub(in crate::game) fn draw_interface_overlays(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game) fn draw_interface_overlays(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let area = self.interface_area(batch);
-        self.draw_slot_touch(batch);
+        self.draw_slot_touch(lp, batch);
         // The confirmation screen takes the dialog's place.
         if self.client.command_prompt.0.is_none() {
-            self.draw_dialog(batch);
+            self.draw_dialog(lp, batch);
         }
-        self.draw_pack_prompt(batch);
-        self.draw_code_of_conduct(batch);
-        self.draw_link_prompt(batch);
+        self.draw_pack_prompt(lp, batch);
+        self.draw_code_of_conduct(lp, batch);
+        self.draw_link_prompt(lp, batch);
         area.finish(batch);
 
-        self.draw_touch(batch);
+        self.draw_touch(lp, batch);
 
         let area = self.interface_area(batch);
         self.draw_chat_bar(batch);
-        self.draw_command_prompt(batch);
+        self.draw_command_prompt(lp, batch);
         area.finish(batch);
+    }
+
+    /// `remote_loading`, with the body as the frame or event began (`sync_interface_cursor`): the
+    /// menus' frame is asked for where no turn is at hand.
+    #[cfg(target_os = "android")]
+    fn menu_world_loading(&self) -> bool {
+        use sunrise_client_render::level_loading::Reason;
+        self.client.remote.as_ref().is_some_and(|r| {
+            if r.level_load.is_active() {
+                r.level_load.reason == Reason::Other
+            } else {
+                self.client.touch.without_body
+            }
+        })
     }
 
     pub(super) fn interface_insets(&self, batch: &HudBatch) -> [f32; 4] {
@@ -127,7 +159,7 @@ impl crate::game::ClientGame<'_> {
         if self.client.screen != Screen::Playing
             || self.client.title.0.is_some()
             || self.screen_over_playing()
-            || self.remote_loading()
+            || self.menu_world_loading()
         {
             // Keep the editor in place while its sliders preview the menu bounds.
             let editing =
@@ -165,10 +197,15 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Rebase the pointer when the menu opens, closes, or changes size.
-    pub(in crate::game) fn sync_interface_cursor(&mut self, size: [u32; 2]) {
+    pub(in crate::game) fn sync_interface_cursor(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+        size: [u32; 2],
+    ) {
+        self.client.touch.without_body = lp.common.pl.player.is_none();
         #[cfg(target_os = "android")]
         {
-            let full = HudBatch::new(size, self.client.settings.gui_scale_inputs());
+            let full = HudBatch::for_frame(&self.full_gui_frame_for(size));
             let [x, y, _, _] = self.interface_insets(&full);
             let [old_x, old_y] =
                 std::mem::replace(&mut self.client.chat_ui.interface_origin, [x, y]);
@@ -181,9 +218,13 @@ impl crate::game::ClientGame<'_> {
 
     /// Starling's Stats overlay, within the HUD's safe area. The frames' counter and graph are
     /// Sunrise's own layer now (sunrise-perf-overlay).
-    pub(in crate::game) fn draw_performance_overlays(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game) fn draw_performance_overlays(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let area = HudArea::begin(batch, self.hud_safe_insets(batch));
-        self.draw_stats_overlay(batch);
+        self.draw_stats_overlay(lp, batch);
         area.finish(batch);
     }
 

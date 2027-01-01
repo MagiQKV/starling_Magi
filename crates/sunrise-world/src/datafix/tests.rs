@@ -309,7 +309,7 @@ fn mixed_list_wrappers_count_as_levels_as_the_writer_encodes_them() {
         Err(NbtUpgradeError::TooDeep)
     );
     // Counted without wrappers, a root with `x: [1b, 2]` is 2 levels deep; encoded, it is 3.
-    assert_eq!(mixed_lists(3).get(&"x".into()), Some(&snbt("[1b, 2]")));
+    assert_eq!(mixed_lists(3).get_str("x"), Some(&snbt("[1b, 2]")));
 }
 
 #[test]
@@ -320,7 +320,7 @@ fn large_data_is_not_refused() {
     large.insert("data".into(), Tag::ByteArray(vec![0; (1 << 30) + 1]));
     let upgraded = upgrade_compound(NbtDataType::Entity, CURRENT, large).unwrap();
     assert!(
-        matches!(upgraded.get(&"data".into()), Some(Tag::ByteArray(v)) if v.len() == (1 << 30) + 1)
+        matches!(upgraded.get_str("data"), Some(Tag::ByteArray(v)) if v.len() == (1 << 30) + 1)
     );
     // An upgrade that runs: a villager with a wide, shallow list of 200,000 entries comes back fixed, its list kept.
     let mut villager = compound(snbt(VILLAGER));

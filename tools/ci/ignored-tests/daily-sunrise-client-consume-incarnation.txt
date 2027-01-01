@@ -1,0 +1,1 @@
+sunrise-client cut_layout::game::consume_effect_incarnation_tests::a_respawned_players_consume_and_totem_effects_reach_their_live_body lib daily resources

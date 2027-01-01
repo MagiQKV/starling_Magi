@@ -260,6 +260,7 @@ pub(crate) use crate::game::server_side::native_hooks_server::build_creative_mod
 #[cfg(feature = "client")]
 pub(crate) fn replace_client_definition(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     max_level: i32,
 ) {
     let mut registries = (*game.client.remote.as_ref().unwrap().registries).clone();
@@ -272,7 +273,7 @@ pub(crate) fn replace_client_definition(
             ))),
         )],
     );
-    game.set_registries(Arc::new(registries)).unwrap();
+    game.set_registries(lp, Arc::new(registries)).unwrap();
 }
 
 #[cfg(feature = "client")]
@@ -284,7 +285,7 @@ pub(crate) fn book_level(snapshot: &CreativeModeTabs) -> i32 {
             let Tag::Int(level) = book
                 .components()?
                 .as_nbt()
-                .get(&"minecraft:stored_enchantments".into())?
+                .get_str("minecraft:stored_enchantments")?
                 .get("test:levels")?
             else {
                 return None;
@@ -343,43 +344,52 @@ fn a_tab_reads_back_its_title_as_a_translatable_with_the_title_as_fallback() {
 fn a_servers_creative_tabs_hold_vanillas_items() {
     mod_platform::testing::with_mods(Vec::new().into(), || {
         with_game_role(fixture_root(), ExecutionRole::DedicatedServer, |game| {
-            use sunrise_sim::save::{Level, write_dat};
+            game.with_turn(|game, lp| {
+                use sunrise_sim::save::{Level, write_dat};
 
-            let save = tempfile::tempdir().unwrap();
-            write_dat(
-                &save.path().join("level.dat"),
-                Tag::compound([(
-                    "Data",
-                    Tag::compound([("DataVersion", Tag::Int(sunrise_core::version::DATA_VERSION))]),
-                )]),
-            )
-            .unwrap();
-            game.level = Level::read(save.path()).unwrap();
-            install_dedicated_holders(game, 2);
-            for permissions in [
-                CreativeTabPermissions::Normal,
-                CreativeTabPermissions::Operator,
-            ] {
-                let tabs = ItemsHost::creative_tabs(game, permissions).unwrap();
-                let building = tabs.tab("minecraft:building_blocks").unwrap();
-                let oak_log = stack("minecraft:oak_log", 1);
-                assert_eq!(building.display_items.first(), Some(&oak_log));
-                assert!(building.search_items.contains(&oak_log));
-                assert!(
-                    !tabs
-                        .tab("minecraft:natural_blocks")
-                        .unwrap()
-                        .display_items
-                        .is_empty()
-                );
-                assert!(
-                    !tabs
-                        .tab("minecraft:search")
-                        .unwrap()
-                        .display_items
-                        .is_empty()
-                );
-            }
+                let save = tempfile::tempdir().unwrap();
+                write_dat(
+                    &save.path().join("level.dat"),
+                    Tag::compound([(
+                        "Data",
+                        Tag::compound([(
+                            "DataVersion",
+                            Tag::Int(sunrise_core::version::DATA_VERSION),
+                        )]),
+                    )]),
+                )
+                .unwrap();
+                game.level = Level::read(save.path()).unwrap();
+                install_dedicated_holders(game, lp, 2);
+                for permissions in [
+                    CreativeTabPermissions::Normal,
+                    CreativeTabPermissions::Operator,
+                ] {
+                    let tabs = ItemsHost::creative_tabs(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        permissions,
+                    )
+                    .unwrap();
+                    let building = tabs.tab("minecraft:building_blocks").unwrap();
+                    let oak_log = stack("minecraft:oak_log", 1);
+                    assert_eq!(building.display_items.first(), Some(&oak_log));
+                    assert!(building.search_items.contains(&oak_log));
+                    assert!(
+                        !tabs
+                            .tab("minecraft:natural_blocks")
+                            .unwrap()
+                            .display_items
+                            .is_empty()
+                    );
+                    assert!(
+                        !tabs
+                            .tab("minecraft:search")
+                            .unwrap()
+                            .display_items
+                            .is_empty()
+                    );
+                }
+            })
         });
     });
 }

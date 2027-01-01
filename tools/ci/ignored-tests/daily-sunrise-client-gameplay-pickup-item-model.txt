@@ -1,0 +1,3 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+# #7227: an ItemPickupParticle submits the item model extracted at TakeItemEntity (prepared client resources).
+sunrise-client-gameplay game::client_side::item_draw::tests::pickup_particle_keeps_the_item_model_resolved_when_it_was_taken lib daily child-process

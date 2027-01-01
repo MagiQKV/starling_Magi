@@ -7,7 +7,12 @@ pub enum Hurting<'a> {
     /// A player, by its entity id.
     Player(i32, HurtSource<'a>),
     /// A mob, and what hurts it.
-    Mob(&'a crate::mobs::Mob, &'a Damage),
+    Mob(
+        &'a crate::mobs::Mob,
+        &'a crate::store::base::EntityBase,
+        crate::mobs::MobSyncedRef<'a>,
+        &'a Damage,
+    ),
     /// The ender dragon, by its entity id.
     Dragon(i32, HurtSource<'a>),
     /// An armor stand, by its entity id, for sweep knockback.
@@ -109,12 +114,21 @@ pub struct HitLend<'a> {
 pub trait PlayerHitBody {
     fn entity_id(&self) -> i32;
     fn position(&self) -> sunrise_core::geometry::Vec3;
-    fn random(&mut self) -> &mut sunrise_core::random::LegacyRandom;
+    fn random(&mut self) -> &mut sunrise_core::random::EntityRandom;
     fn health(&self) -> &PlayerHealth;
     fn attributes(&self) -> &Attributes;
 }
+/// The lent entity's own random (`Entity.random`): a mob's, or the player's in place.
+pub enum LentRandom<'a> {
+    Mob(&'a mut sunrise_core::random::LegacyRandom),
+    Player(&'a mut sunrise_core::random::EntityRandom),
+}
 enum LentBody<'a> {
-    Mob(&'a mut crate::mobs::Mob),
+    Mob(
+        &'a mut crate::mobs::Mob,
+        &'a crate::store::base::EntityBase,
+        crate::mobs::MobSyncedRef<'a>,
+    ),
     /// The player in place, with the effects and stacks the game keeps beside its body.
     Player {
         motion: &'a mut dyn PlayerHitBody,
@@ -122,7 +136,7 @@ enum LentBody<'a> {
         equipment: PlayerEquipment<'a>,
     },
     /// A guest not in place, read from its hub record: lent for its reads, not its random.
-    Parked(&'a crate::lan::guest::Guest),
+    Parked(crate::lan::GuestRead<'a>),
 }
 /// `ServerPlayer.canHarmPlayer`: whether the player `attacker` may hurt the player `victim`
 /// (entity ids). Never while the `pvp` game rule is off (`isPvpAllowed`), then
@@ -160,9 +174,13 @@ pub fn hit_host_listened() -> bool {
     .any(listened)
 }
 impl<'a> HitLend<'a> {
-    pub fn mob(mob: &'a mut crate::mobs::Mob) -> Option<Self> {
+    pub fn mob(
+        mob: &'a mut crate::mobs::Mob,
+        base: &'a crate::store::base::EntityBase,
+        synced: crate::mobs::MobSyncedRef<'a>,
+    ) -> Option<Self> {
         Some(Self {
-            body: LentBody::Mob(mob),
+            body: LentBody::Mob(mob, base, synced),
         })
     }
     /// `player`, if it is the attacker `attacker` (an entity id), with the `effects` and
@@ -185,33 +203,50 @@ impl<'a> HitLend<'a> {
     }
     /// The guest `conn` of `hub`, which is not in place: its record, for reading only. The caller
     /// names a guest the `LivingRef` reads resolve to its hub record at this moment.
-    pub fn parked_guest(hub: Option<&'a crate::lan::hub::Hub>, conn: u32) -> Option<Self> {
+    pub fn parked_guest(
+        hub: Option<&'a crate::lan::hub::Hub>,
+        conn: u32,
+        players: &'a impl crate::lan::PlayerProgress,
+    ) -> Option<Self> {
+        let row = hub?.guest(conn)?;
         Some(Self {
-            body: LentBody::Parked(hub?.guest(conn)?),
+            body: LentBody::Parked(crate::lan::GuestRead::of(row, players)?),
         })
     }
     fn id(&self) -> u32 {
         match &self.body {
-            LentBody::Mob(mob) => mob.core.id,
+            LentBody::Mob(_, base, _) => base.id.get(),
             LentBody::Player { motion, .. } => motion.entity_id() as u32,
-            LentBody::Parked(guest) => guest.entity_id as u32,
+            LentBody::Parked(guest) => guest.row.entity_id as u32,
+        }
+    }
+    /// The handle incarnation of the lent entity; `in_place` is the player in place's, which the body does not carry.
+    fn incarnation(&self, in_place: Option<mod_api::Incarnation>) -> Option<mod_api::Incarnation> {
+        match &self.body {
+            LentBody::Mob(..) => Some(mod_api::Incarnation::ENTITY),
+            LentBody::Player { .. } => in_place,
+            LentBody::Parked(guest) => guest
+                .body
+                .body
+                .current_guard()
+                .and_then(|guard| mod_api::Incarnation::new(guard.get())),
         }
     }
     /// The lent entity's position and own random, for its sounds and draws; none for a parked
     /// guest, whose random the hit does not hold.
-    fn position_and_random(
-        &mut self,
-    ) -> Option<([f64; 3], &mut sunrise_core::random::LegacyRandom)> {
+    fn position_and_random(&mut self) -> Option<([f64; 3], LentRandom<'_>)> {
         let (position, random) = match &mut self.body {
-            LentBody::Mob(mob) => (mob.core.position, &mut mob.random),
-            LentBody::Player { motion, .. } => (motion.position(), motion.random()),
+            LentBody::Mob(mob, base, _) => (base.position(), LentRandom::Mob(&mut mob.random)),
+            LentBody::Player { motion, .. } => {
+                (motion.position(), LentRandom::Player(motion.random()))
+            }
             LentBody::Parked(_) => return None,
         };
         Some(([position.x, position.y, position.z], random))
     }
-    fn body(&self) -> LivingBody<'_> {
+    fn body_with(&self, reads: Option<&HitReads<'_>>) -> LivingBody<'_> {
         match &self.body {
-            LentBody::Mob(mob) => LivingBody::Mob(mob),
+            LentBody::Mob(mob, base, synced) => LivingBody::Mob(mob, base, *synced),
             LentBody::Player {
                 motion,
                 effects,
@@ -219,19 +254,20 @@ impl<'a> HitLend<'a> {
             } => LivingBody::Player(PlayerBody {
                 id: motion.entity_id(),
                 uuid: None,
+                incarnation: reads.and_then(|r| r.player_incarnation),
                 health: PlayerHealthRead::Synced(&motion.health().data, motion.health().ids),
                 attributes: Some(motion.attributes()),
                 effects: Some(effects),
                 equipment: *equipment,
                 attachments: None,
             }),
-            LentBody::Parked(guest) => LivingBody::Player(PlayerBody::of_record(guest)),
+            LentBody::Parked(guest) => LivingBody::Player(PlayerBody::of_record(*guest)),
         }
     }
     fn reborrow(&mut self) -> HitLend<'_> {
         HitLend {
             body: match &mut self.body {
-                LentBody::Mob(mob) => LentBody::Mob(mob),
+                LentBody::Mob(mob, base, synced) => LentBody::Mob(mob, base, *synced),
                 LentBody::Player {
                     motion,
                     effects,
@@ -241,7 +277,7 @@ impl<'a> HitLend<'a> {
                     effects,
                     equipment: *equipment,
                 },
-                LentBody::Parked(guest) => LentBody::Parked(guest),
+                LentBody::Parked(guest) => LentBody::Parked(*guest),
             },
         }
     }
@@ -311,24 +347,28 @@ impl<'a> HitEffects<'a> {
         });
         true
     }
-    /// The lent entity `entity` names: its id, position and own random. None for a stale
-    /// handle or an entity the hit does not lend.
-    pub fn entity(
+    /// The lent entity `entity` names; none for a stale handle or an entity the hit does not lend.
+    fn entity(
         &mut self,
         entity: mod_api::EntityRef,
-    ) -> Option<(u32, [f64; 3], &mut sunrise_core::random::LegacyRandom)> {
+        in_place: Option<mod_api::Incarnation>,
+    ) -> Option<(u32, [f64; 3], LentRandom<'_>)> {
         if self.epoch != Some(entity.epoch()) {
             return None;
         }
         let lent = self.lent.as_mut()?;
         let id = lent.id();
-        (entity.id() == id).then_some(())?;
+        (entity.id().get() == id).then_some(())?;
+        (lent.incarnation(in_place) == Some(entity.incarnation())).then_some(())?;
         let (position, random) = lent.position_and_random()?;
         Some((id, position, random))
     }
     /// The body of the entity the hit lends, for its reads; none where it lends none.
     pub fn lent_body(&self) -> Option<LivingBody<'_>> {
-        self.lent.as_ref().map(HitLend::body)
+        self.lent_body_with(None)
+    }
+    fn lent_body_with(&self, reads: Option<&HitReads<'_>>) -> Option<LivingBody<'_>> {
+        self.lent.as_ref().map(|lend| lend.body_with(reads))
     }
 }
 /// A living entity's body as a read borrows it, whoever holds it: a hit (its victim, its lent
@@ -337,7 +377,11 @@ impl<'a> HitEffects<'a> {
 #[derive(Clone, Copy)]
 pub enum LivingBody<'a> {
     /// A mob.
-    Mob(&'a crate::mobs::Mob),
+    Mob(
+        &'a crate::mobs::Mob,
+        &'a crate::store::base::EntityBase,
+        crate::mobs::MobSyncedRef<'a>,
+    ),
     /// A player: the one in place, a guest's record, or the body a hit's adapter lends.
     Player(PlayerBody<'a>),
     /// An armor stand.
@@ -362,7 +406,7 @@ pub enum PlayerHealthRead<'a> {
     /// A parked guest's hub record: its stored health, and the absorption of its body, or the
     /// saved amount while it has none.
     Record {
-        health: &'a f32,
+        health: f32,
         body: Option<&'a PlayerHealth>,
         saved_absorption: &'a Option<f32>,
     },
@@ -373,6 +417,8 @@ pub struct PlayerBody<'a> {
     pub id: i32,
     /// The player's UUID, the holder of its attachments, when the borrower knows it.
     pub uuid: Option<u128>,
+    /// The player body's guard incarnation, when known.
+    pub incarnation: Option<mod_api::Incarnation>,
     pub health: PlayerHealthRead<'a>,
     pub attributes: Option<&'a Attributes>,
     pub effects: Option<&'a crate::effects::PlayerEffects>,
@@ -393,6 +439,7 @@ impl<'a> PlayerBody<'a> {
         Self {
             id,
             uuid: reads.and_then(|reads| reads.player_uuid),
+            incarnation: reads.and_then(|reads| reads.player_incarnation),
             health: PlayerHealthRead::Synced(body.data, body.ids),
             attributes: Some(body.attributes),
             effects: reads.and_then(|reads| reads.player_effects),
@@ -402,25 +449,32 @@ impl<'a> PlayerBody<'a> {
     }
     /// A guest's body as its hub record keeps it while the guest is not in place: its stored
     /// health, the attributes of its body, its effects, stacks and attachments.
-    pub fn of_record(g: &'a crate::lan::guest::Guest) -> Self {
+    pub fn of_record(guest: crate::lan::GuestRead<'a>) -> Self {
+        let (g, player) = (guest.row, guest.player);
+        let motion = guest.body.body.motion();
         Self {
             id: g.entity_id,
             uuid: Some(g.uuid),
+            incarnation: guest
+                .body
+                .body
+                .current_guard()
+                .and_then(|guard| mod_api::Incarnation::new(guard.get())),
             health: PlayerHealthRead::Record {
-                health: &g.health,
-                body: g.motion.as_deref().map(|m| &m.health),
-                saved_absorption: &g.saved_absorption,
+                health: guest.body.body.health(),
+                body: motion.map(|m| &m.health),
+                saved_absorption: &guest.body.carry.saved_absorption,
             },
-            attributes: g.motion.as_deref().map(|m| &m.attributes),
-            effects: Some(&g.effects),
+            attributes: motion.map(|m| &m.attributes),
+            effects: Some(guest.progress.effects),
             equipment: player_equipment(
-                &g.inventory,
-                g.selected,
-                &g.armor,
-                &g.offhand,
-                &g.equipment,
+                player.items.inventory,
+                player.selected,
+                player.items.armor,
+                player.items.offhand,
+                player.items.equipment,
             ),
-            attachments: Some(&g.attachments),
+            attachments: Some(guest.progress.attachments),
         }
     }
 }
@@ -480,6 +534,8 @@ pub struct HitReads<'a> {
     pub player_equipment: PlayerEquipment<'a>,
     /// The acting player's UUID, the holder of its attachments; none outside a player's turn.
     pub player_uuid: Option<u128>,
+    /// The acting player body's guard incarnation; none without a settled body.
+    pub player_incarnation: Option<mod_api::Incarnation>,
     pub player_attachments: Option<&'a sunrise_mod_runtime::attachments::Attachments>,
     pub entity_attachments:
         Option<&'a crate::fast_hash::FxHashMap<u32, sunrise_mod_runtime::attachments::Attachments>>,
@@ -545,16 +601,17 @@ pub struct DamageLevel<'a> {
     registry: &'a sunrise_world::registry::BlockRegistry,
     tags: Option<&'a crate::items::Items>,
     block_registries: Option<&'a crate::command::args::Registries>,
-    random: &'a mut sunrise_core::random::LegacyRandom,
+    /// The level's published tag generation, which damage type tags are read from.
+    damage_tags: &'a sunrise_game_data::tags::TagGeneration,
+    /// None for a read-only level, which refuses every draw ([`Self::random`]).
+    random: Option<&'a mut sunrise_core::random::LevelRandom>,
     attachments: &'a mut sunrise_mod_runtime::attachments::Attachments,
-    attachment_syncs: &'a mut crate::fast_hash::FxHashSet<sunrise_mod_runtime::attachments::Holder>,
+    attachment_syncs: &'a mut crate::fast_hash::FxHashSet<sunrise_mod_runtime::attachments::Holder>, // LOOKUP
     /// The game's hooks; on a client predicting its own mount, only the both-side ones
     /// ([`DamageHooks::client_side`]).
     hooks: &'a DamageHooks,
     /// Who attacks in this hit and what they hold: the facts of the site that built the level.
     attack: &'a Attack,
-    /// Canonical UUIDs for attacks first constructed during a borrowed mob tick.
-    mob_uuids: Option<&'a std::collections::HashMap<u32, [i32; 4]>>,
     /// Whether this is a client's level, for a hook asked on both sides ([`Self::on_client`]).
     client_side: bool,
     /// Who a push credits: the site's per-victim loan, or [`KnockbackCredit`]'s memory
@@ -576,86 +633,128 @@ pub struct DamageLevel<'a> {
     /// The world's frozen mob variant tables, for variant-backed hurt and death sounds
     /// (`Wolf.getHurtSound`/`getDeathSound`, `Cat.getHurtSound`/`getDeathSound`).
     variants: Option<&'a crate::mobs::variants::VariantTables>,
+    /// The world's clock snapshot, for enchantment `minecraft:time_check` conditions.
+    clocks: Option<sunrise_world::loot::access::ClockValues>,
+    /// The level's riding graph, for hurt code that reads a mob's passengers (`getFirstPassenger`).
+    pub rides: &'a dyn crate::mobs::MobRides,
+}
+/// What a [`DamageLevel`] holds of its level: the blocks it reads, the random and attachments it may write.
+struct HeldLevel<'a> {
+    shape: crate::chunk::LevelShape,
+    chunks: &'a crate::chunk_map::ChunkMap,
+    air: sunrise_world::registry::BlockStateId,
+    random: Option<&'a mut sunrise_core::random::LevelRandom>,
+    attachments: &'a mut sunrise_mod_runtime::attachments::Attachments,
+    attachment_syncs: &'a mut crate::fast_hash::FxHashSet<sunrise_mod_runtime::attachments::Holder>, // LOOKUP
 }
 impl<'a> DamageLevel<'a> {
-    /// The level of `world`, whose blocks `registry` names.
-    pub fn of(
-        world: &'a mut crate::world::World,
+    fn assemble(
+        held: HeldLevel<'a>,
+        game_time: i64,
         registry: &'a sunrise_world::registry::BlockRegistry,
         tags: Option<&'a crate::items::Items>,
         block_registries: Option<&'a crate::command::args::Registries>,
         hooks: &'a DamageHooks,
+        damage_tags: &'a sunrise_game_data::tags::TagGeneration,
+        rides: &'a dyn crate::mobs::MobRides,
+    ) -> Self {
+        Self {
+            shape: held.shape,
+            chunks: held.chunks,
+            air: held.air,
+            game_time,
+            paused_mob_hurt: None,
+            registry,
+            tags,
+            block_registries,
+            damage_tags,
+            random: held.random,
+            attachments: held.attachments,
+            attachment_syncs: held.attachment_syncs,
+            hooks,
+            attack: &NO_ATTACK,
+            client_side: false,
+            credit: Credit::Memory,
+            players: None,
+            effects: None,
+            player_equipment: [None; 8],
+            reads: None,
+            victim: None,
+            causing: 0,
+            variants: None,
+            clocks: None,
+            rides,
+        }
+    }
+    /// The level of `world`, whose blocks `registry` names and whose damage tags `damage_tags` publishes.
+    pub fn of(
+        world: &'a mut crate::world::World,
+        game_time: i64,
+        registry: &'a sunrise_world::registry::BlockRegistry,
+        tags: Option<&'a crate::items::Items>,
+        block_registries: Option<&'a crate::command::args::Registries>,
+        hooks: &'a DamageHooks,
+        damage_tags: &'a sunrise_game_data::tags::TagGeneration,
+        rides: &'a dyn crate::mobs::MobRides,
     ) -> Self {
         let crate::world::World {
             chunks,
             shape,
             air,
-            game_time,
             random,
             attachments,
             attachment_syncs,
             ..
         } = world;
-        Self {
+        let held = HeldLevel {
             shape: *shape,
             chunks,
             air: *air,
-            game_time: *game_time,
-            paused_mob_hurt: None,
+            random: Some(random.get_mut()),
+            attachments,
+            attachment_syncs,
+        };
+        Self::assemble(
+            held,
+            game_time,
             registry,
             tags,
             block_registries,
-            random,
-            attachments,
-            attachment_syncs,
             hooks,
-            attack: &NO_ATTACK,
-            mob_uuids: None,
-            client_side: false,
-            credit: Credit::Memory,
-            players: None,
-            effects: None,
-            player_equipment: [None; 8],
-            reads: None,
-            victim: None,
-            causing: 0,
-            variants: None,
-        }
+            damage_tags,
+            rides,
+        )
     }
     /// The level of `world`, with the random and attachments `lent` took out of it.
     pub fn lent(
         world: &'a crate::world::World,
+        game_time: i64,
         registry: &'a sunrise_world::registry::BlockRegistry,
         lent: &'a mut LentLevel,
         tags: Option<&'a crate::items::Items>,
         block_registries: Option<&'a crate::command::args::Registries>,
         hooks: &'a DamageHooks,
+        damage_tags: &'a sunrise_game_data::tags::TagGeneration,
+        rides: &'a dyn crate::mobs::MobRides,
     ) -> Self {
-        Self {
+        let held = HeldLevel {
             shape: world.shape,
             chunks: &world.chunks,
             air: world.air,
-            game_time: world.game_time,
-            paused_mob_hurt: None,
+            random: Some(&mut lent.random.random),
+            attachments: &mut lent.attachments,
+            attachment_syncs: &mut lent.attachment_syncs,
+        };
+        Self::assemble(
+            held,
+            game_time,
             registry,
             tags,
             block_registries,
-            random: &mut lent.random,
-            attachments: &mut lent.attachments,
-            attachment_syncs: &mut lent.attachment_syncs,
             hooks,
-            attack: &NO_ATTACK,
-            mob_uuids: None,
-            client_side: false,
-            credit: Credit::Memory,
-            players: None,
-            effects: None,
-            player_equipment: [None; 8],
-            reads: None,
-            victim: None,
-            causing: 0,
-            variants: None,
-        }
+            damage_tags,
+            rides,
+        )
     }
     /// The same level, whose hit lends `lend` (its causing entity) to its listeners, where the
     /// level carries what a hit lends at all ([`Self::with_effects`]).
@@ -665,14 +764,6 @@ impl<'a> DamageLevel<'a> {
         }
         self
     }
-    /// Lend the UUID owner when mobs can start attacks inside this borrow.
-    pub fn with_mob_uuids(mut self, uuids: &'a std::collections::HashMap<u32, [i32; 4]>) -> Self {
-        self.mob_uuids = Some(uuids);
-        self
-    }
-    pub(crate) fn mob_uuid(&self, id: u32) -> Option<[i32; 4]> {
-        self.mob_uuids?.get(&id).copied()
-    }
     /// Attach the world's frozen mob variant tables for variant-backed hurt and death sounds.
     pub fn with_variants(mut self, variants: &'a crate::mobs::variants::VariantTables) -> Self {
         self.variants = Some(variants);
@@ -680,6 +771,14 @@ impl<'a> DamageLevel<'a> {
     }
     pub(crate) fn variants(&self) -> Option<&crate::mobs::variants::VariantTables> {
         self.variants
+    }
+    /// Attach the world's clock snapshot for enchantment `minecraft:time_check` conditions.
+    pub fn with_clocks(mut self, clocks: sunrise_world::loot::access::ClockValues) -> Self {
+        self.clocks = Some(clocks);
+        self
+    }
+    pub(crate) fn clocks(&self) -> Option<&sunrise_world::loot::access::ClockValues> {
+        self.clocks.as_ref()
     }
     /// The same level, for a shorter borrow.
     pub fn reborrow(&mut self) -> DamageLevel<'_> {
@@ -692,12 +791,12 @@ impl<'a> DamageLevel<'a> {
             registry: self.registry,
             tags: self.tags,
             block_registries: self.block_registries,
-            random: self.random,
+            damage_tags: self.damage_tags,
+            random: self.random.as_deref_mut(),
             attachments: self.attachments,
             attachment_syncs: self.attachment_syncs,
             hooks: self.hooks,
             attack: self.attack,
-            mob_uuids: self.mob_uuids,
             client_side: self.client_side,
             credit: self.credit.reborrow(),
             players: self
@@ -710,6 +809,8 @@ impl<'a> DamageLevel<'a> {
             victim: self.victim,
             causing: self.causing,
             variants: self.variants,
+            clocks: self.clocks.clone(),
+            rides: self.rides,
         }
     }
     /// The owner's slot for a hit that must release its borrows before resuming.
@@ -749,9 +850,13 @@ impl<'a> DamageLevel<'a> {
             .map(|lend| lend.id() as i32)
     }
 
-    pub(crate) fn wake_mob(&self, mob: &mut crate::mobs::Mob) {
+    pub(crate) fn wake_mob(
+        &self,
+        mob: &mut crate::mobs::Mob,
+        base: &mut crate::store::base::EntityBase,
+    ) {
         // Standalone hit simulations have no live bed to update.
-        crate::mobs::villager::wake(mob, self.game_time, None, None);
+        crate::mobs::villager::wake(mob, base, self.game_time, None, None);
     }
 
     /// Lend the stacks worn by this hit's player victim for enchantment immunity.
@@ -789,10 +894,14 @@ impl<'a> DamageLevel<'a> {
     /// The body of the hit's causing entity: the entity the site lends, when it is the one the
     /// hook's source names and it is not removed. None for any other.
     pub fn causing_body(&self) -> Option<LivingBody<'_>> {
-        let body = self.effects.as_ref()?.lent_body()?;
+        let body = self.effects.as_ref()?.lent_body_with(self.reads.as_ref())?;
         let id = match body {
-            LivingBody::Mob(mob) if mob.removed => return None,
-            LivingBody::Mob(mob) => mob.core.id,
+            LivingBody::Mob(_, base, synced)
+                if base.is_removed() || synced.pending_removal().is_some() =>
+            {
+                return None;
+            }
+            LivingBody::Mob(_, base, _) => base.id.get(),
             LivingBody::Player(player) => player.id as u32,
             LivingBody::Stand(_) | LivingBody::Dragon(_) => return None,
         };
@@ -811,7 +920,9 @@ impl<'a> DamageLevel<'a> {
     fn for_victim<'s>(&'s mut self, hurting: Hurting<'s>) -> DamageLevel<'s> {
         let level = self.reborrow();
         match (level.victim, hurting) {
-            (None, Hurting::Mob(mob, _)) => level.with_victim(LivingBody::Mob(mob)),
+            (None, Hurting::Mob(mob, base, synced, _)) => {
+                level.with_victim(LivingBody::Mob(mob, base, synced))
+            }
             _ => level,
         }
     }
@@ -829,6 +940,14 @@ impl<'a> DamageLevel<'a> {
     /// What this hit lends its listeners: level sounds and an entity's random.
     pub fn hit_effects(&mut self) -> Option<&mut HitEffects<'a>> {
         self.effects.as_mut()
+    }
+    /// The lent entity `entity` names (id, position, own random), refused for a handle of another world open or body incarnation.
+    pub fn lent_entity(
+        &mut self,
+        entity: mod_api::EntityRef,
+    ) -> Option<(u32, [f64; 3], LentRandom<'_>)> {
+        let in_place = self.reads.and_then(|reads| reads.player_incarnation);
+        self.effects.as_mut()?.entity(entity, in_place)
     }
     /// Lend the narrow credit context at a site that can make a living push.
     pub fn with_knockback_credit(mut self, credit: &'a mut dyn KnockbackCredit) -> Self {
@@ -852,15 +971,25 @@ impl<'a> DamageLevel<'a> {
     }
     /// `LivingEntity.baseTick`: the last tick with a positive clock still keeps the
     /// reference. Clear it at this point only if the clock was already zero.
-    pub(crate) fn tick_player_memory(&mut self, mob: &mut crate::mobs::Mob) {
+    pub(crate) fn tick_player_memory(
+        &mut self,
+        mob: &mut crate::mobs::Mob,
+        base: &crate::store::base::EntityBase,
+    ) {
         if mob.ai.last_hurt_by_player > 0 {
             mob.ai.last_hurt_by_player -= 1;
         } else if let Some((_, memory)) = &mut self.players {
-            memory.forget(mob.core.id);
+            memory.forget(base.id.get());
         }
     }
     /// Commit this accepted hit's responsibility at vanilla's pre-push memory point.
-    pub fn accepted_mob_hit(&mut self, mob: &mut crate::mobs::Mob, source: &Damage) {
+    pub fn accepted_mob_hit(
+        &mut self,
+        mob: &mut crate::mobs::Mob,
+        base: &crate::store::base::EntityBase,
+        synced: crate::mobs::MobSyncedRef<'_>,
+        source: &Damage,
+    ) {
         // The hit's own source, whatever the credit kind.
         let uuid = match (&self.credit, source.attacker) {
             _ if mob.species() != crate::mobs::Species::Villager => None,
@@ -872,10 +1001,10 @@ impl<'a> DamageLevel<'a> {
             _ => None,
         };
         if let Some(uuid) = uuid {
-            crate::mobs::villager::hurt_by(mob, source, uuid);
+            crate::mobs::villager::hurt_by(mob, synced, source, uuid, self.damage_tags);
         }
         if let Credit::Loan(credit) = &mut self.credit {
-            credit.accepted_mob_hit(mob);
+            credit.accepted_mob_hit(mob, base);
         }
     }
     /// `LivingEntity.resolvePlayerResponsibleForDamage` for a mob: a player's
@@ -885,6 +1014,7 @@ impl<'a> DamageLevel<'a> {
     pub fn resolve_player_responsible(
         &mut self,
         mob: &mut crate::mobs::Mob,
+        base: &crate::store::base::EntityBase,
         source: &Damage,
     ) -> bool {
         let by_player = source.attacker == Some(Who::Player);
@@ -892,12 +1022,12 @@ impl<'a> DamageLevel<'a> {
             mob.ai.last_hurt_by_player = 100;
         }
         match &mut self.credit {
-            Credit::Loan(credit) => credit.resolve_player_responsible(mob),
+            Credit::Loan(credit) => credit.resolve_player_responsible(mob, base),
             Credit::Memory | Credit::NoPush => {
                 by_player
                     || self.players.as_ref().is_some_and(|(resolver, memory)| {
                         memory
-                            .remembered(mob.core.id)
+                            .remembered(base.id.get())
                             .is_some_and(|uuid| resolver.resolve(uuid).is_some())
                     })
             }
@@ -953,13 +1083,17 @@ impl<'a> DamageLevel<'a> {
     pub fn block_registries(&self) -> Option<&crate::command::args::Registries> {
         self.block_registries
     }
+    /// The level's published tag generation, for damage type tag questions (`DamageSource.is`).
+    pub fn damage_tags(&self) -> &'a sunrise_game_data::tags::TagGeneration {
+        self.damage_tags
+    }
     /// `CombatRules.getDamageAfterAbsorb`: resolve the weapon of the actual direct entity.
     pub fn armor_effectiveness(
         &mut self,
         source: HurtSource<'_>,
         victim: &str,
         motion: (f64, bool),
-        random: &mut sunrise_core::random::LegacyRandom,
+        random: &mut impl sunrise_core::random::RandomSource,
         value: f32,
     ) -> f32 {
         let Some(stack) = self.attack.weapon_of(source.direct) else {
@@ -974,19 +1108,23 @@ impl<'a> DamageLevel<'a> {
         source: HurtSource<'_>,
         victim: &str,
         motion: (f64, bool),
-        random: &mut sunrise_core::random::LegacyRandom,
+        random: &mut impl sunrise_core::random::RandomSource,
         value: f32,
     ) -> f32 {
         let Some(items) = self.tags.filter(|_| !self.client_side) else {
             return value;
         };
+        let Some(level_random) = self.random.as_deref_mut() else {
+            return value;
+        };
         let mut ctx = self.attack.enchantment_context(source, victim);
+        ctx.clocks = self.clocks.as_ref();
         ctx.this_motion = Some(motion);
         items.enchantments.modify_entity_value(
             &stack.all_enchantments(),
             "minecraft:armor_effectiveness",
             &ctx,
-            self.random,
+            level_random,
             random,
             value,
         )
@@ -996,9 +1134,16 @@ impl<'a> DamageLevel<'a> {
     pub fn shape(&self) -> crate::chunk::LevelShape {
         self.shape
     }
-    /// The level's random (`level.getRandom()`).
-    pub fn random(&mut self) -> &mut sunrise_core::random::LegacyRandom {
+    /// The level's random (`level.getRandom()`); a read-only level refuses, and the caller does not draw.
+    pub fn random(
+        &mut self,
+    ) -> std::result::Result<
+        &mut sunrise_core::random::LevelRandom,
+        crate::world::loan::ReadOnlyLevel,
+    > {
         self.random
+            .as_deref_mut()
+            .ok_or(crate::world::loan::ReadOnlyLevel)
     }
     /// The block state at `pos`: air where no chunk is loaded, as `World::block`.
     pub fn block(&self, pos: [i32; 3]) -> sunrise_world::registry::BlockStateId {
@@ -1082,7 +1227,7 @@ impl<'a> DamageLevel<'a> {
         if needs_owner && let Some(listened) = self.hooks.owner_post_listened {
             let post = listened().then(|| {
                 let source = match hurting {
-                    Hurting::Mob(_, source) => mob_source(source, self.attack),
+                    Hurting::Mob(_, _, _, source) => mob_source(source, self.attack),
                     Hurting::Player(_, source)
                     | Hurting::Dragon(_, source)
                     | Hurting::ArmorStand(_, source)

@@ -137,7 +137,11 @@ fn feature_flag_wire_preserves_the_effective_set() {
             pos: BlockPos::new(-4, 5, 6),
         },
         Spawner::Minecart {
-            entity: EntityRef::new(WorldEpoch::new(7), 88),
+            entity: EntityRef::new(
+                WorldEpoch::new(7),
+                EntityId::new(88).unwrap(),
+                Incarnation::ENTITY,
+            ),
         },
     ];
     for spawner in spawners {
@@ -169,8 +173,7 @@ fn feature_flag_wire_preserves_the_effective_set() {
 fn handle_records_have_declared_field_bytes() {
     let epoch = WorldEpoch::new(47);
     let level = LevelRef::new(epoch, DimensionKey::OVERWORLD);
-    let entity = EntityRef::new(epoch, 29);
-    let player = crate::__private::game::player_ref(entity, 0x1234);
+    let player = crate::__private::game::player_ref(epoch, PlayerRecord::new(29).unwrap(), 0x1234);
     let pos = BlockPos { x: 7, y: -8, z: 9 };
     fields(level, (epoch, DimensionKey::OVERWORLD, 0u32));
     let reopened = LevelRef::with_generation(epoch, DimensionKey::NETHER, 5);
@@ -178,7 +181,7 @@ fn handle_records_have_declared_field_bytes() {
     fields(ChunkRef::new(level, [3, -4]), (level, [3i32, -4]));
     fields(RaidRef::new(level, 53), (level, 53i32));
     fields(RaidRef::new(level, -1), (level, -1i32));
-    fields(player, (entity, 0x1234u128));
+    fields(player, (epoch, PlayerRecord::new(29).unwrap(), 0x1234u128));
     fields(
         GlobalPos::new(id("example:moon"), pos),
         (id("example:moon"), pos),

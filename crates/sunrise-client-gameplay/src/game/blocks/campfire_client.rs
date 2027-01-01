@@ -10,19 +10,29 @@ impl crate::game::ClientGame<'_> {
     /// turned to `Direction.from2DDataValue((i + facing) % 4)`, laid flat
     /// (90° about X), at a corner and three eighths of its size, drawn as a
     /// FIXED item seeded by the block's position plus the slot.
-    pub fn campfire_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
-        self.campfire_items(camera, |d| {
-            self.submit_item_world(d.state, d.pose, d.light, out);
+    pub fn campfire_geometry(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: glam::DVec3,
+        out: &mut Vec<Vertex>,
+    ) {
+        self.campfire_items(lp, camera, |d| {
+            self.submit_item_world(lp, d.state, d.pose, d.light, out);
         });
     }
     /// The items [`Self::campfire_geometry`] draws, in `CampfireRenderer.submit`'s order.
-    pub fn campfire_items(&self, camera: glam::DVec3, mut draw: impl FnMut(BlockItemDraw)) {
+    pub fn campfire_items(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: glam::DVec3,
+        mut draw: impl FnMut(BlockItemDraw),
+    ) {
         let _items = sunrise_level::spans::raw_flight_guard("block_entity_items");
         let reach = Reach::Default;
         sunrise_level::spans::note_block_entity_item_visits(|| {
-            self.common.world.block_entities.len() as u64
+            lp.common.lv.world.block_entities.len() as u64
         });
-        for (key, entity) in &self.common.world.block_entities {
+        for (key, entity) in &lp.common.lv.world.block_entities {
             let BlockEntity::Campfire(c) = entity else {
                 continue;
             };
@@ -33,7 +43,7 @@ impl crate::game::ClientGame<'_> {
                 continue;
             }
             // Direction.get2DDataValue: south 0, west 1, north 2, east 3.
-            let state = self.common.world.block(key.0, key.1, key.2);
+            let state = lp.common.lv.world.block(key.0, key.1, key.2);
             let facing = match self
                 .common
                 .pack
@@ -48,14 +58,14 @@ impl crate::game::ClientGame<'_> {
                 Some("east") => 3,
                 _ => 0,
             };
-            let light = vertex_light(self.common.world.light(key.0, key.1, key.2));
+            let light = vertex_light(lp.common.lv.world.light(key.0, key.1, key.2));
             let packed = BlockPos::new(key.0, key.1, key.2).pack();
             for (i, stack) in c.items.iter().enumerate() {
                 let Some(stack) = stack else {
                     continue;
                 };
                 let seed = (packed as i32).wrapping_add(i as i32);
-                let item = self.resolve_item(stack, DisplayContext::Fixed, None, seed);
+                let item = self.resolve_item(lp, stack, DisplayContext::Fixed, None, seed);
                 if item.is_empty() {
                     continue;
                 }

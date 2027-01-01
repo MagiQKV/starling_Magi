@@ -77,7 +77,7 @@ fn a_general_types_renderer_resolves_to_its_slot_and_a_type_without_one_is_named
 
 const FUEL_CODEC: AttachmentSyncCodec<i32> = AttachmentSyncCodec {
     encode: |n, _, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-    decode: |c, _| match c.get(&"n".into()) {
+    decode: |c, _| match c.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(AttachmentError::Decode),
     },
@@ -221,10 +221,16 @@ fn spawn(id: i32, key: &str, at: [f64; 3]) -> C {
 }
 
 /// The server's snapshot of row `id`'s synced fuel.
-fn snapshot(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, id: u32, fuel: i32) {
+fn snapshot(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    id: u32,
+    fuel: i32,
+) {
     use sunrise_mod_runtime::attachments::AttachmentSync;
     apply_attachment_snapshot(
         game,
+        lp,
         id,
         vec![AttachmentSync {
             namespace: "test".into(),
@@ -236,6 +242,7 @@ fn snapshot(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, id: u32, f
 
 fn apply_attachment_snapshot(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     id: u32,
     changes: Vec<sunrise_mod_runtime::attachments::AttachmentSync>,
 ) {
@@ -251,12 +258,16 @@ fn apply_attachment_snapshot(
         .unwrap(),
     };
     // Attachment sync is staged at play ingress, not handled as a raw game packet.
-    game.apply_staged_attachment_sync(decode_staged(payload).unwrap());
+    game.apply_staged_attachment_sync(lp, decode_staged(payload).unwrap());
 }
 
 /// One frame of the entity pass at `alpha`.
-fn frame(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, alpha: f64) -> Vec<Vertex> {
-    game.entity_geometry(CAMERA, alpha, None, Vec::new(), &mut Vec::new())
+fn frame(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    alpha: f64,
+) -> Vec<Vertex> {
+    game.entity_geometry(lp, CAMERA, alpha, None, Vec::new(), &mut Vec::new())
         .0
 }
 
@@ -300,53 +311,59 @@ fn in_scene(
         // A frame draws with a world open, as the window does.
         drop(registration);
         super::native_entity_refs::tests::with_client_game(|game| {
-            let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(pipe, "Steve").unwrap();
-            game.resolve_entity_renderers();
-            // Logged in to the overworld: the client's level, whose rows its host names.
-            game.handle_packet(C::Login(play::Login {
-                player_id: 1,
-                hardcore: false,
-                levels: vec!["minecraft:overworld".into()],
-                max_players: 20,
-                chunk_radius: 8,
-                simulation_distance: 8,
-                reduced_debug_info: false,
-                show_death_screen: true,
-                limited_crafting: false,
-                spawn: play::SpawnInfo {
-                    dimension_type: 0,
-                    dimension: "minecraft:overworld".into(),
-                    seed: 1,
-                    game_type: 0,
-                    previous_game_type: None,
-                    debug: false,
-                    flat: false,
-                    last_death: None,
-                    portal_cooldown: 0,
-                    sea_level: 63,
-                },
-                online_mode: false,
-                enforces_secure_chat: false,
-            }))
-            .unwrap();
-            for (id, key) in [(5, "test:missile"), (6, "test:bomb"), (7, "test:plain")] {
-                game.handle_packet(spawn(id, key, [0.0, 321.0, 0.0]))
-                    .unwrap();
-            }
-            snapshot(game, 5, 7);
-            let row = game
-                .client
-                .remote
-                .as_mut()
-                .unwrap()
-                .general
-                .rows
-                .get_mut(&5)
+            let _server = game.with_here(|game, lp| {
+                let (pipe, server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, pipe, "Steve").unwrap();
+                game.resolve_entity_renderers(lp);
+                // Logged in to the overworld: the client's level, whose rows its host names.
+                game.handle_packet(
+                    lp,
+                    C::Login(play::Login {
+                        player_id: 1,
+                        hardcore: false,
+                        levels: vec!["minecraft:overworld".into()],
+                        max_players: 20,
+                        chunk_radius: 8,
+                        simulation_distance: 8,
+                        reduced_debug_info: false,
+                        show_death_screen: true,
+                        limited_crafting: false,
+                        spawn: play::SpawnInfo {
+                            dimension_type: 0,
+                            dimension: "minecraft:overworld".into(),
+                            seed: 1,
+                            game_type: 0,
+                            previous_game_type: None,
+                            debug: false,
+                            flat: false,
+                            last_death: None,
+                            portal_cooldown: 0,
+                            sea_level: 63,
+                        },
+                        online_mode: false,
+                        enforces_secure_chat: false,
+                    }),
+                )
                 .unwrap();
-            (row.previous, row.position) = ([0.0, 321.0, 0.0], [4.0, 321.0, 0.0]);
-            (row.previous_rotation, row.rotation) = ([0.0, -20.0], [90.0, 20.0]);
-            row.age = 40;
+                for (id, key) in [(5, "test:missile"), (6, "test:bomb"), (7, "test:plain")] {
+                    game.handle_packet(lp, spawn(id, key, [0.0, 321.0, 0.0]))
+                        .unwrap();
+                }
+                snapshot(game, lp, 5, 7);
+                let row = game
+                    .client
+                    .remote
+                    .as_mut()
+                    .unwrap()
+                    .general
+                    .rows
+                    .get_mut(&5)
+                    .unwrap();
+                (row.previous, row.position) = ([0.0, 321.0, 0.0], [4.0, 321.0, 0.0]);
+                (row.previous_rotation, row.rotation) = ([0.0, -20.0], [90.0, 20.0]);
+                row.age = 40;
+                server
+            });
             check(game, &held);
         });
     });
@@ -360,31 +377,35 @@ fn a_row_is_drawn_by_its_types_renderer_at_the_frames_pose_reading_its_synced_fi
     in_scene(
         "a_row_is_drawn_by_its_types_renderer_at_the_frames_pose_reading_its_synced_fields",
         |game, scene| {
-            // A one-plane test frustum: +Z in camera space is in front.
-            game.client.view_frustum = Some(sunrise_client::gfx::test_frustum([glam::Vec4::Z; 6]));
-            for (id, at) in [
-                (8, [0.0, 321.0, -8.0]),  // behind the camera
-                (9, [0.0, 321.0, 300.0]), // beyond the draw range
-                (10, [0.0, 319.0, 0.0]),  // in build height, no compiled section
-            ] {
-                game.handle_packet(spawn(id, "test:missile", at)).unwrap();
-                snapshot(game, id as u32, 99);
-            }
-            let out = frame(game, 0.25);
-            assert_eq!(
-                out.len(),
-                4,
-                "the missile's one quad, nothing for the others: {out:?}"
-            );
-            let xs: Vec<f32> = out.iter().map(|v| v.pos[0]).collect();
-            let min = xs.iter().copied().fold(f32::INFINITY, f32::min);
-            assert_eq!(min, 1.0 - CAMERA.x as f32);
-            assert_eq!(xs.iter().copied().fold(f32::NEG_INFINITY, f32::max), 8.0);
-            let seen = scene.missile.seen.lock().unwrap().clone().unwrap();
-            assert_eq!((seen.id, seen.partial, seen.age), (5, 0.25, 40.25));
-            assert_eq!((seen.yaw, seen.pitch), (22.5, -10.0));
-            assert!(seen.living.is_none());
-            assert_eq!(*scene.missile.fuel.lock().unwrap(), Some(7));
+            game.with_here(|game, lp| {
+                // A one-plane test frustum: +Z in camera space is in front.
+                game.client.view_frustum =
+                    Some(sunrise_client::gfx::test_frustum([glam::Vec4::Z; 6]));
+                for (id, at) in [
+                    (8, [0.0, 321.0, -8.0]),  // behind the camera
+                    (9, [0.0, 321.0, 300.0]), // beyond the draw range
+                    (10, [0.0, 319.0, 0.0]),  // in build height, no compiled section
+                ] {
+                    game.handle_packet(lp, spawn(id, "test:missile", at))
+                        .unwrap();
+                    snapshot(game, lp, id as u32, 99);
+                }
+                let out = frame(game, lp, 0.25);
+                assert_eq!(
+                    out.len(),
+                    4,
+                    "the missile's one quad, nothing for the others: {out:?}"
+                );
+                let xs: Vec<f32> = out.iter().map(|v| v.pos[0]).collect();
+                let min = xs.iter().copied().fold(f32::INFINITY, f32::min);
+                assert_eq!(min, 1.0 - CAMERA.x as f32);
+                assert_eq!(xs.iter().copied().fold(f32::NEG_INFINITY, f32::max), 8.0);
+                let seen = scene.missile.seen.lock().unwrap().clone().unwrap();
+                assert_eq!((seen.id, seen.partial, seen.age), (5, 0.25, 40.25));
+                assert_eq!((seen.yaw, seen.pitch), (22.5, -10.0));
+                assert!(seen.living.is_none());
+                assert_eq!(*scene.missile.fuel.lock().unwrap(), Some(7));
+            });
         },
     );
 }
@@ -396,30 +417,33 @@ fn a_synced_field_larger_than_the_old_render_cap_reaches_submit() {
     in_scene(
         "a_synced_field_larger_than_the_old_render_cap_reaches_submit",
         |game, scene| {
-            apply_attachment_snapshot(
-                game,
-                5,
-                vec![AttachmentSync {
-                    namespace: "test".into(),
-                    name: "fuel".into(),
-                    value: Some(
-                        [
-                            ("bytes".into(), Tag::ByteArray(vec![0; 70 * 1024])),
-                            ("n".into(), Tag::Int(11)),
-                        ]
-                        .into(),
-                    ),
-                }],
-            );
-            let out = frame(game, 1.0);
-            assert_eq!(out.len(), 4);
-            assert_eq!(
-                out.iter()
-                    .map(|v| v.pos[0])
-                    .fold(f32::NEG_INFINITY, f32::max),
-                15.0,
-            );
-            assert_eq!(*scene.missile.fuel.lock().unwrap(), Some(11));
+            game.with_here(|game, lp| {
+                apply_attachment_snapshot(
+                    game,
+                    lp,
+                    5,
+                    vec![AttachmentSync {
+                        namespace: "test".into(),
+                        name: "fuel".into(),
+                        value: Some(
+                            [
+                                ("bytes".into(), Tag::ByteArray(vec![0; 70 * 1024])),
+                                ("n".into(), Tag::Int(11)),
+                            ]
+                            .into(),
+                        ),
+                    }],
+                );
+                let out = frame(game, lp, 1.0);
+                assert_eq!(out.len(), 4);
+                assert_eq!(
+                    out.iter()
+                        .map(|v| v.pos[0])
+                        .fold(f32::NEG_INFINITY, f32::max),
+                    15.0,
+                );
+                assert_eq!(*scene.missile.fuel.lock().unwrap(), Some(11));
+            });
         },
     );
 }
@@ -430,6 +454,7 @@ fn general_submission_keeps_lookup_order_across_removal_and_reentry() {
     in_scene(
         "general_submission_keeps_lookup_order_across_removal_and_reentry",
         |game, _| {
+            game.with_here(|game, lp| {
             let builtin = game.client.remote.as_ref().unwrap().builtin.clone();
             let types = builtin.get("minecraft:entity_type").unwrap();
             let vanilla = |id, kind| {
@@ -456,16 +481,16 @@ fn general_submission_keeps_lookup_order_across_removal_and_reentry() {
                 vanilla(42, "minecraft:zombie"),
                 spawn(8, "test:missile", [8.0, 321.0, 0.0]),
             ] {
-                game.handle_packet(packet).unwrap();
+                game.handle_packet(lp, packet).unwrap();
             }
-            snapshot(game, 8, 1);
-            let submitted = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>| {
-                sunrise_client_gameplay::game::client_side::native_render_pair_tests::submitted_bodies(game, |game| frame(game, 1.0)).1
+            snapshot(game, lp, 8, 1);
+            let submitted = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn| {
+                sunrise_client_gameplay::game::client_side::native_render_pair_tests::submitted_bodies(game, lp, |game, lp| frame(game, lp, 1.0)).1
             };
-            assert_eq!(submitted(game), [5, 71, 12, 42, 8]);
+            assert_eq!(submitted(game, lp), [5, 71, 12, 42, 8]);
             // The row is drawable from spawn. Sync updates its fields without moving its slot.
-            snapshot(game, 12, 1);
-            assert_eq!(submitted(game), [5, 71, 12, 42, 8]);
+            snapshot(game, lp, 12, 1);
+            assert_eq!(submitted(game, lp), [5, 71, 12, 42, 8]);
             let own_type_spans = game
                 .client
                 .entity_spans
@@ -475,26 +500,32 @@ fn general_submission_keeps_lookup_order_across_removal_and_reentry() {
                 .count();
             assert_eq!(own_type_spans, 3);
             // The later zombie is the row's vehicle, not its render slot.
-            game.handle_packet(C::SetPassengers(play::SetPassengers {
+            game.handle_packet(lp, C::SetPassengers(play::SetPassengers {
                 vehicle: 42,
                 passengers: vec![12],
             }))
             .unwrap();
-            use sunrise_gameplay_common::game::passengers_common::PassengersCommonGameExt1 as _;
-            game.position_riders();
+            game.client_position_riders(lp);
+            let rider = game.client.replicas.key_by_wire_i32(12).unwrap();
+            let vehicle = game.client.replicas.key_by_wire_i32(42).unwrap();
             assert_eq!(
-                game.client.remote.as_ref().unwrap().passenger_vehicle(12),
-                Some(42)
+                game.client
+                    .replica_store
+                    .view()
+                    .riding()
+                    .vehicle_of(sunrise_sim::store::occupant::ClientOccupant(rider))
+                    .map(|occupant| occupant.0),
+                Some(vehicle)
             );
-            assert_eq!(submitted(game), [5, 71, 12, 42, 8]);
-            game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![12] }))
+            assert_eq!(submitted(game, lp), [5, 71, 12, 42, 8]);
+            game.handle_packet(lp, C::RemoveEntities(play::RemoveEntities { ids: vec![12] }))
                 .unwrap();
-            game.handle_packet(spawn(12, "test:missile", [6.0, 321.0, 0.0]))
+            game.handle_packet(lp, spawn(12, "test:missile", [6.0, 321.0, 0.0]))
                 .unwrap();
-            snapshot(game, 12, 1);
-            assert_eq!(submitted(game), [5, 71, 42, 8, 12]);
+            snapshot(game, lp, 12, 1);
+            assert_eq!(submitted(game, lp), [5, 71, 42, 8, 12]);
 
-            game.handle_packet(C::Respawn(play::Respawn {
+            game.handle_packet(lp, C::Respawn(play::Respawn {
                 spawn: play::SpawnInfo {
                     dimension_type: 0,
                     dimension: "minecraft:the_end".into(),
@@ -510,13 +541,14 @@ fn general_submission_keeps_lookup_order_across_removal_and_reentry() {
                 keep: 0,
             }))
             .unwrap();
-            assert_eq!(submitted(game), [] as [u32; 0]);
-            game.handle_packet(vanilla(42, "minecraft:zombie")).unwrap();
-            game.handle_packet(spawn(12, "test:missile", [6.0, 321.0, 0.0]))
+            assert_eq!(submitted(game, lp), [] as [u32; 0]);
+            game.handle_packet(lp, vanilla(42, "minecraft:zombie")).unwrap();
+            game.handle_packet(lp, spawn(12, "test:missile", [6.0, 321.0, 0.0]))
                 .unwrap();
-            assert_eq!(submitted(game), [42, 12]);
-            snapshot(game, 12, 1);
-            assert_eq!(submitted(game), [42, 12]);
+            assert_eq!(submitted(game, lp), [42, 12]);
+            snapshot(game, lp, 12, 1);
+            assert_eq!(submitted(game, lp), [42, 12]);
+        });
         },
     );
 }
@@ -530,32 +562,40 @@ fn a_panicking_renderer_stays_disabled_across_reload_and_a_type_without_one_draw
     in_scene(
         "a_panicking_renderer_stays_disabled_across_reload_and_a_type_without_one_draws_nothing",
         |game, scene| {
-            let _ = mod_api::__private::take_hook_panics();
-            assert_eq!(frame(game, 1.0).len(), 4, "the missile alone");
-            assert_eq!(scene.bomb.calls.load(Ordering::Relaxed), 1);
-            assert_eq!(
-                mod_api::__private::take_hook_panics(),
-                [mod_api::__private::HookPanicReport {
-                    mod_id: "test",
-                    hook: "EntityRenderer::submit",
-                }],
-                "the shared journal records the mod and retained operation once"
-            );
+            game.with_here(|game, lp| {
+                let _ = mod_api::__private::take_hook_panics();
+                assert_eq!(frame(game, lp, 1.0).len(), 4, "the missile alone");
+                assert_eq!(scene.bomb.calls.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    mod_api::__private::take_hook_panics(),
+                    [mod_api::__private::HookPanicReport {
+                        mod_id: "test",
+                        hook: "EntityRenderer::submit",
+                    }],
+                    "the shared journal records the mod and retained operation once"
+                );
 
-            assert_eq!(frame(game, 1.0).len(), 4, "the missile alone on next frame");
-            assert_eq!(scene.bomb.calls.load(Ordering::Relaxed), 1);
-            assert!(mod_api::__private::take_hook_panics().is_empty());
+                assert_eq!(
+                    frame(game, lp, 1.0).len(),
+                    4,
+                    "the missile alone on next frame"
+                );
+                assert_eq!(scene.bomb.calls.load(Ordering::Relaxed), 1);
+                assert!(mod_api::__private::take_hook_panics().is_empty());
 
-            sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(game);
-            assert_eq!(frame(game, 1.0).len(), 4);
-            assert_eq!(
-                scene.bomb.calls.load(Ordering::Relaxed),
-                1,
-                "stays disabled across resource reload for the rest of the session"
-            );
-            assert!(mod_api::__private::take_hook_panics().is_empty());
-            // The reload kept the rows.
-            assert_eq!(game.client.remote.as_ref().unwrap().general.rows.len(), 3);
+                sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(
+                    game, lp,
+                );
+                assert_eq!(frame(game, lp, 1.0).len(), 4);
+                assert_eq!(
+                    scene.bomb.calls.load(Ordering::Relaxed),
+                    1,
+                    "stays disabled across resource reload for the rest of the session"
+                );
+                assert!(mod_api::__private::take_hook_panics().is_empty());
+                // The reload kept the rows.
+                assert_eq!(game.client.remote.as_ref().unwrap().general.rows.len(), 3);
+            });
         },
     );
 }
@@ -708,7 +748,15 @@ fn integrated_scene(
                     .as_ref()
                     .unwrap()
                     .call(move |server| {
-                        let [x, _, z] = server.server.lan.as_ref().unwrap().hub.guests[0].position;
+                        let key = server.server.lan.as_ref().unwrap().hub.guests[0].player;
+                        let [x, _, z] = server
+                            .server
+                            .players
+                            .get(key)
+                            .unwrap()
+                            .body_view()
+                            .body
+                            .position();
                         // The headless fixture has no GPU to compile the section. Keep the row
                         // above build height, where the vanilla section gate does not apply.
                         let position = [

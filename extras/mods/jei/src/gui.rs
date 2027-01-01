@@ -1979,7 +1979,8 @@ mod tests {
     #[test]
     fn cheat_give_refuses_non_op_survival_and_clamps_for_op_or_creative() {
         let player = mod_api::__private::game::player_ref(
-            mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 1),
+            mod_api::WorldEpoch::new(1),
+            mod_api::PlayerRecord::new(1).unwrap(),
             1,
         );
         let key = mod_api::__private::parts_installation::item_key(1);

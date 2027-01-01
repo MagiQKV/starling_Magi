@@ -83,7 +83,7 @@ pub(crate) mod tests {
             self.clicks.fetch_add(1, Ordering::Relaxed);
             let mut dimensions = draft.dimensions().clone();
             if let Some(sunrise_core::nbt::Tag::Compound(overworld)) =
-                dimensions.get_mut(&"minecraft:overworld".into())
+                dimensions.get_str_mut("minecraft:overworld")
             {
                 overworld.insert(
                     "type".into(),
@@ -280,7 +280,7 @@ pub(crate) mod tests {
             }
             let mut dimensions = host.preset_editor_dimensions().unwrap();
             let sunrise_core::nbt::Tag::Compound(overworld) =
-                dimensions.get_mut(&"minecraft:overworld".into()).unwrap()
+                dimensions.get_str_mut("minecraft:overworld").unwrap()
             else {
                 unreachable!()
             };
@@ -355,6 +355,7 @@ pub(crate) mod tests {
             ];
             mod_platform::testing::with_mods(mods.into(), || {
                 with_client_game(|game| {
+                    game.with_here(|game, lp| {
                     let saves = tempfile::tempdir().unwrap();
                     sunrise_level::logging::init(saves.path(), "Client thread");
                     let mut editors = Vec::new();
@@ -392,7 +393,7 @@ pub(crate) mod tests {
                     assert!(!stock.vertices.is_empty());
                     *game.test_title_mut() = Some(title);
                     game.client.screen = Screen::Playing;
-                    let frame = game.hud(size);
+                    let frame = game.hud(lp, size);
                     let (prefix, later) = frame.vertices.split_at(stock.vertices.len());
                     assert!(
                         prefix
@@ -433,6 +434,7 @@ pub(crate) mod tests {
                         line.contains("mod editor_paint_failure panicked in hook render")
                             && line.contains("preset editor failed after painting")
                     }));
+                });
                 });
             });
         });
@@ -479,8 +481,9 @@ pub(crate) mod tests {
             .into(),
             || {
                 crate::game::native_entity_refs::tests::with_client_game(|game| {
+                    game.with_here(|game, lp| {
                     let _window =
-                        sunrise_client_gameplay::game::native_hooks::particle_count_tests::frame_scene(game);
+                        sunrise_client_gameplay::game::native_hooks::particle_count_tests::frame_scene(game, lp);
                     use mod_api::__private::game::RegistrationContextNew;
                     let mut editors = Vec::new();
                     sunrise_gameplay_common::game::native_hooks::native_register_preset_editors(
@@ -536,7 +539,7 @@ pub(crate) mod tests {
                     );
                     *game.test_title_mut() = Some(title);
                     game.client.screen = Screen::Playing;
-                    game.settle_title_mode();
+                    game.settle_title_mode(lp);
                     let mut batch =
                         HudBatch::new([640, 480], game.client.settings.gui_scale_inputs());
                     game.test_title().unwrap().draw(
@@ -544,21 +547,21 @@ pub(crate) mod tests {
                         &mut batch,
                         (0.0, 0.0),
                         false,
-                        &mut |phase, batch| game.draw_screen_phase(batch, phase),
+                        &mut |phase, batch| game.draw_screen_phase(lp, batch, phase),
                     );
                     let stock_vertices = batch.vertices.len();
-                    game.draw_preset_editor(&mut batch);
+                    game.draw_preset_editor(lp, &mut batch);
                     let after_editor_vertices = batch.vertices.len();
                     assert!(after_editor_vertices > stock_vertices);
-                    let view = game.title_screen_render_view(&batch).unwrap();
+                    let view = game.title_screen_render_view(lp, &batch).unwrap();
                     assert_eq!(view.id, "world_preset_editor");
-                    game.native_screen_render_post(&mut batch, &view);
+                    game.native_screen_render_post(lp, &mut batch, &view);
                     assert!(batch.vertices.len() > after_editor_vertices);
-                    assert!(game.preset_editor_mouse_clicked(0, false));
+                    assert!(game.preset_editor_mouse_clicked(lp, 0, false));
                     // The window's keyboard gate must swallow the IME's composing key (e.g.
                     // Enter accepting the candidate) before it can reach the footer.
                     game.handle_window_event_inner(
-                        &NoopLoop,
+                        lp, &NoopLoop,
                         winit::event::WindowEvent::Ime(winit::event::Ime::Preedit(
                             "e".into(),
                             Some((0, 1)),
@@ -567,11 +570,11 @@ pub(crate) mod tests {
                         None,
                     );
                     let window_press =
-                        |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, key| {
+                        |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn, key| {
                             // winit's KeyEvent contains private platform data. Send the key to the
                             // same dispatcher that receives those events, without OS shortcuts.
                             game.dispatch_window_key(
-                                &NoopLoop,
+                                lp, &NoopLoop,
                                 WindowKeyInput {
                                     physical: PhysicalKey::Code(key),
                                     state: ElementState::Pressed,
@@ -579,14 +582,14 @@ pub(crate) mod tests {
                                     text: None,
                                     shortcut: None,
                                 },
-                                |_| false,
+                                |_, _lp| false,
                             );
                         };
-                    window_press(game, KeyCode::Escape);
-                    game.settle_title_mode();
-                    assert!(game.preset_editor_title().is_some());
+                    window_press(game, lp, KeyCode::Escape);
+                    game.settle_title_mode(lp);
+                    assert!(game.preset_editor_title(lp).is_some());
                     game.handle_window_event_inner(
-                        &NoopLoop,
+                        lp, &NoopLoop,
                         winit::event::WindowEvent::Ime(winit::event::Ime::Commit("é!x".into())),
                         None,
                         None,
@@ -602,24 +605,24 @@ pub(crate) mod tests {
                         "key shift up",
                         "key shift tap",
                     ] {
-                        game.control_command(input, &reply, &NoopLoop).unwrap();
+                        game.control_command(lp, input, &reply, &NoopLoop).unwrap();
                     }
                     assert!(!game.has_shift_down());
                     assert!(!game.client.physical_keys.contains(&KeyCode::Tab));
                     assert!(!game.client.physical_keys.contains(&KeyCode::ShiftLeft));
-                    game.control_command("type Ωx", &reply, &NoopLoop).unwrap();
+                    game.control_command(lp, "type Ωx", &reply, &NoopLoop).unwrap();
                     // Outside composition the same window dispatcher reaches the editor;
                     // Q is declined by both the editor and its widgets.
-                    window_press(game, KeyCode::KeyQ);
+                    window_press(game, lp, KeyCode::KeyQ);
                     assert_eq!(*key_post.lock().unwrap(), ["key.keyboard.q"]);
                     assert_eq!(keys.load(Ordering::Relaxed), 1);
                     assert_eq!(clicks.load(Ordering::Relaxed), 1);
                     assert_eq!(char_post.lock().unwrap().as_str(), "xx");
                     assert_eq!(typed.lock().unwrap().as_str(), "éΩ");
-                    let after_click = game.preset_editor_dimensions().unwrap();
+                    let after_click = game.preset_editor_dimensions(lp).unwrap();
                     assert_eq!(
                         after_click
-                            .get(&"minecraft:overworld".into())
+                            .get_str("minecraft:overworld")
                             .unwrap()
                             .get("type"),
                         Some(&sunrise_core::nbt::Tag::String(
@@ -627,7 +630,7 @@ pub(crate) mod tests {
                         ))
                     );
                     game.dispatch_screen_key(
-                        &NoopLoop,
+                        lp, &NoopLoop,
                         KeyCode::Space,
                         true,
                         false,
@@ -635,13 +638,13 @@ pub(crate) mod tests {
                         sunrise_client::held::Source::Keyboard,
                     )
                     .unwrap();
-                    game.screen_chars_typed(Some("z"));
+                    game.screen_chars_typed(lp, Some("z"));
                     assert_eq!(typed.lock().unwrap().as_str(), "éΩz");
                     assert_eq!(*key_post.lock().unwrap(), ["key.keyboard.q"]);
-                    let dimensions = game.preset_editor_dimensions().unwrap();
+                    let dimensions = game.preset_editor_dimensions(lp).unwrap();
                     assert_eq!(
                         dimensions
-                            .get(&"minecraft:overworld".into())
+                            .get_str("minecraft:overworld")
                             .unwrap()
                             .get("type"),
                         Some(&sunrise_core::nbt::Tag::String(
@@ -649,24 +652,24 @@ pub(crate) mod tests {
                         ))
                     );
                     game.client.screen = Screen::Options;
-                    assert!(game.preset_editor_dimensions().is_none());
-                    assert!(!game.set_preset_editor_dimensions(dimensions));
+                    assert!(game.preset_editor_dimensions(lp).is_none());
+                    assert!(!game.set_preset_editor_dimensions(lp, dimensions));
                     game.client.screen = Screen::Playing;
 
                     // Releases target the screen that is open when they arrive, not the editor
                     // that saw the presses. No world is loaded on either screen.
                     releases.lock().unwrap().clear();
                     for line in ["key shift down", "key q down"] {
-                        game.control_command(line, &reply, &NoopLoop).unwrap();
+                        game.control_command(lp, line, &reply, &NoopLoop).unwrap();
                     }
                     assert!(game.has_shift_down());
                     assert!(game.client.physical_keys.contains(&KeyCode::ShiftLeft));
                     assert!(game.client.physical_keys.contains(&KeyCode::KeyQ));
-                    game.control_command("key escape tap", &reply, &NoopLoop)
+                    game.control_command(lp, "key escape tap", &reply, &NoopLoop)
                         .unwrap();
                     assert_eq!(game.test_title().unwrap().mode.id(), "world_create");
                     for line in ["key shift up", "key q up"] {
-                        game.control_command(line, &reply, &NoopLoop).unwrap();
+                        game.control_command(lp, line, &reply, &NoopLoop).unwrap();
                     }
                     assert!(!game.has_shift_down());
                     assert!(!game.client.physical_keys.contains(&KeyCode::ShiftLeft));
@@ -692,21 +695,21 @@ pub(crate) mod tests {
 
                     use MouseStep::{Editor, Post, Pre, Release};
                     const PRESET: &str = "world_preset_editor";
-                    let open_editor = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>| {
+                    let open_editor = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn| {
                         let size = game.gui_size();
                         let title = game.test_title_mut().as_mut().unwrap();
                         title.focused_button = Some(26);
                         title.confirm_key_size(size);
-                        game.settle_title_mode();
+                        game.settle_title_mode(lp);
                         assert_eq!(game.test_title().unwrap().mode.id(), PRESET);
                     };
                     let button_event =
-                        |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                        |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn,
                          state,
                          button,
                          millis| {
                             game.handle_window_event_inner(
-                                &NoopLoop,
+                                lp, &NoopLoop,
                                 WindowEvent::MouseInput {
                                     device_id: DeviceId::dummy(),
                                     state,
@@ -717,20 +720,20 @@ pub(crate) mod tests {
                             );
                             std::mem::take(&mut mouse.lock().unwrap().events)
                         };
-                    let press = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                    let press = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn,
                                  button,
                                  millis| {
-                        button_event(game, ElementState::Pressed, button, millis)
+                        button_event(game, lp, ElementState::Pressed, button, millis)
                     };
                     let editor_press =
-                        |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                        |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn,
                          button,
                          millis,
                          code,
                          double,
                          handled| {
                             assert_eq!(
-                                press(game, button, millis),
+                                press(game, lp, button, millis),
                                 [
                                     Pre(code, double),
                                     Editor(code, double),
@@ -742,33 +745,33 @@ pub(crate) mod tests {
                     let right = MouseButton::Right;
                     let other = MouseButton::Other(300);
                     mouse.lock().unwrap().events.clear(); // The direct edit above is not a window press.
-                    open_editor(game);
+                    open_editor(game, lp);
                     game.client.cursor = (20.0, 30.0);
 
                     // Post sees the original answer even when it forces unhandled. The next
                     // press is not a double-click: the first press was not recorded.
                     mouse.lock().unwrap().press_result = TriState::False;
-                    editor_press(game, left, Some(1000), 0, false, true);
+                    editor_press(game, lp, left, Some(1000), 0, false, true);
                     mouse.lock().unwrap().press_result = TriState::Default;
-                    editor_press(game, left, Some(1010), 0, false, true);
+                    editor_press(game, lp, left, Some(1010), 0, false, true);
                     game.handle_window_event_inner(
-                        &NoopLoop,
+                        lp, &NoopLoop,
                         WindowEvent::Resized(winit::dpi::PhysicalSize::new(360, 260)),
                         None,
                         None,
                     );
-                    game.build_screen();
-                    editor_press(game, left, Some(1259), 0, true, true);
-                    editor_press(game, left, Some(1509), 0, false, true);
-                    editor_press(game, right, Some(1510), 1, false, true);
-                    editor_press(game, other, Some(1511), 300, false, false);
+                    game.build_screen(lp);
+                    editor_press(game, lp, left, Some(1259), 0, true, true);
+                    editor_press(game, lp, left, Some(1509), 0, false, true);
+                    editor_press(game, lp, right, Some(1510), 1, false, true);
+                    editor_press(game, lp, other, Some(1511), 300, false, false);
                     // A synthetic press passes false and does not enter the real press history.
-                    editor_press(game, left, None, 0, false, true);
-                    editor_press(game, right, Some(1512), 1, true, true);
+                    editor_press(game, lp, left, None, 0, false, true);
+                    editor_press(game, lp, right, Some(1512), 1, true, true);
                     mouse.lock().unwrap().press_result = TriState::True;
-                    editor_press(game, other, Some(1513), 300, false, false);
+                    editor_press(game, lp, other, Some(1513), 300, false, false);
                     mouse.lock().unwrap().press_result = TriState::Default;
-                    editor_press(game, other, Some(1514), 300, true, false);
+                    editor_press(game, lp, other, Some(1514), 300, true, false);
 
                     // Clicking Done would set the Tab starting point to Done. When Pre
                     // cancels the press, the screen stays open and the first Tab lands on
@@ -779,12 +782,12 @@ pub(crate) mod tests {
                         let renderer = game.test_renderer().unwrap();
                         [renderer.config.width, renderer.config.height]
                     };
-                    let _ = game.hud_layers(size);
+                    let _ = game.hud_layers(lp, size);
                     sunrise_client::widgets::end_frame(2);
                     let (w, h) = game.gui_size();
                     let done = (w / 2.0 - 80.0, h - 18.0);
                     let target = game
-                        .visible_focus_targets()
+                        .visible_focus_targets(lp)
                         .into_iter()
                         .find(|target| {
                             let [x, y, width, height] = target.rect;
@@ -793,38 +796,39 @@ pub(crate) mod tests {
                         .expect("the rendered Done button is a focus target");
                     game.client.cursor = done;
                     mouse.lock().unwrap().cancel_press = true;
-                    assert_eq!(press(game, left, Some(2000)), [Pre(0, false)]);
+                    assert_eq!(press(game, lp, left, Some(2000)), [Pre(0, false)]);
                     assert_eq!(game.test_title().unwrap().mode.id(), PRESET);
                     mouse.lock().unwrap().cancel_press = false;
-                    assert_eq!(game.key_focus_key(&NoopLoop, KeyCode::Tab), Some(false));
+                    assert_eq!(game.key_focus_key(lp, &NoopLoop, KeyCode::Tab), Some(false));
                     assert_eq!(game.screen_focus_rect(), Some(target.rect));
                     game.clear_screen_focus();
                     game.client.cursor = (20.0, 30.0);
-                    editor_press(game, left, Some(2001), 0, true, true);
+                    editor_press(game, lp, left, Some(2001), 0, true, true);
 
                     // Done and Cancel are taken by the footer, not the editor callback. The
                     // release resolves its own receiver on the screen they have just opened.
                     // Start the footer sequence outside the preceding press's double-click window.
                     game.client.cursor = done;
                     assert_eq!(
-                        press(game, left, Some(2251)),
+                        press(game, lp, left, Some(2251)),
                         [Pre(0, false), Post(PRESET, 0, false, true, false)]
                     );
                     assert_eq!(game.test_title().unwrap().mode.id(), "world_create");
                     assert_eq!(
-                        button_event(game, ElementState::Released, left, None),
+                        button_event(game, lp, ElementState::Released, left, None),
                         [Release("world_create", 0, false)]
                     );
-                    open_editor(game);
+                    open_editor(game, lp);
                     game.client.cursor = (20.0, 30.0);
                     // Same hook ID and button as Done, but a different editor instance.
-                    editor_press(game, left, Some(2260), 0, false, true);
+                    editor_press(game, lp, left, Some(2260), 0, false, true);
                     game.client.cursor = (w / 2.0 + 80.0, h - 18.0);
                     assert_eq!(
-                        press(game, left, Some(2270)),
+                        press(game, lp, left, Some(2270)),
                         [Pre(0, true), Post(PRESET, 0, true, true, false)]
                     );
                     assert_eq!(game.test_title().unwrap().mode.id(), "world_create");
+                });
                 });
             },
         );

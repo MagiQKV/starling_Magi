@@ -28,6 +28,37 @@ pub enum DataMapSync {
     Required,
 }
 
+/// Read-only snapshot of loaded registries and tags lent to [`DataMap::merge`] and [`DataMap::remove_partial`].
+pub trait DataMapContext {
+    /// Canonical identifier of this data map's own entry registry.
+    fn registry(&self) -> &Identifier;
+    /// Whether `entry` is admitted in `registry` within this load snapshot.
+    fn contains_entry(&self, registry: &Identifier, entry: &Identifier) -> bool;
+    /// Bound members of `tag` in `registry` in tag order (`Some(vec![])` if bound empty, `None` if unbound).
+    fn tag_members(&self, registry: &Identifier, tag: &Identifier) -> Option<Vec<Identifier>>;
+    /// Expand a `HolderSet`-shaped value (`#tag`, admitted direct id, or list) in `registry`, or `None` if unresolved.
+    fn holder_set(&self, registry: &Identifier, value: &Tag) -> Option<Vec<Identifier>> {
+        match value {
+            Tag::String(name) => {
+                let name = name.to_string().ok()?;
+                match name.strip_prefix('#') {
+                    Some(tag) => self.tag_members(registry, &Identifier::parse(tag).ok()?),
+                    None => {
+                        let id = Identifier::parse(&name).ok()?;
+                        self.contains_entry(registry, &id).then(|| vec![id])
+                    }
+                }
+            }
+            Tag::List(values) => values
+                .iter()
+                .map(|value| self.holder_set(registry, value))
+                .collect::<Option<Vec<_>>>()
+                .map(|each| each.concat()),
+            _ => None,
+        }
+    }
+}
+
 /// The one typed data map trait for both built-in registries ([`ItemKey`], [`BlockKey`], ...)
 /// and mod-declared custom static registries ([`EntryKey<T>`] where `T: CustomRegistryEntry`)
 /// (NeoForge's `DataMapType<R, T>` / `AdvancedDataMapType<R, T, V>`).
@@ -98,21 +129,20 @@ pub trait DataMap: Send + Sync + 'static {
     fn network_value(&self, value: &Tag) -> Option<Tag> {
         Some(value.clone())
     }
-    /// Combine an existing value with an incoming value for the same entry when the incoming
-    /// entry did not set `"replace": true` (`DataMapValueMerger`). Invoked both across pack
-    /// layers and when overlapping `#tag` and direct entries target the same entry within a
-    /// single file (in file order). Default is last-wins (`Ok(incoming.clone())`).
-    fn merge(&self, _entry: &Identifier, _existing: &Tag, incoming: &Tag) -> Result<Tag, String> {
+    /// Combine `existing` and `incoming` without `"replace": true` (`DataMapValueMerger`), using `context` for `HolderSet` lookups; default is last-wins.
+    fn merge(
+        &self,
+        _context: &dyn DataMapContext,
+        _entry: &Identifier,
+        _existing: &Tag,
+        incoming: &Tag,
+    ) -> Result<Tag, String> {
         Ok(incoming.clone())
     }
-    /// Partially remove data from an entry when a file uses NeoForge's object removal form
-    /// `"remove": { "<id|#tag>": <remover> }` or array-of-objects form
-    /// `[{"key": "<id|#tag>", "remover": <remover>}]` (`DataMapValueRemover`).
-    /// Returning `Ok(None)` removes the entry completely; `Ok(Some(tag))` keeps the reduced
-    /// value. Default rejects partial removers with an error (maps that do not support
-    /// partial removal only accept full removals).
+    /// Apply a partial remover (`DataMapValueRemover`) using `context` for `HolderSet` lookups (`Ok(None)` drops the entry); default errors.
     fn remove_partial(
         &self,
+        _context: &dyn DataMapContext,
         _entry: &Identifier,
         _existing: &Tag,
         _remover: &Tag,
@@ -173,9 +203,13 @@ impl<'host, M: DataMap> Iterator for DataMapEntries<'host, M> {
 impl<M: DataMap> ExactSizeIterator for DataMapEntries<'_, M> {}
 
 type NetworkValueFn = Box<dyn Fn(&Tag) -> Option<Tag> + Send + Sync>;
-type MergeFn = Box<dyn Fn(&Identifier, &Tag, &Tag) -> Result<Tag, String> + Send + Sync>;
-type RemovePartialFn =
-    Box<dyn Fn(&Identifier, &Tag, &Tag) -> Result<Option<Tag>, String> + Send + Sync>;
+type MergeFn =
+    Box<dyn Fn(&dyn DataMapContext, &Identifier, &Tag, &Tag) -> Result<Tag, String> + Send + Sync>;
+type RemovePartialFn = Box<
+    dyn Fn(&dyn DataMapContext, &Identifier, &Tag, &Tag) -> Result<Option<Tag>, String>
+        + Send
+        + Sync,
+>;
 
 /// Descriptor for a by-name data map on a registry that has no typed key
 /// (such as a datapack registry), paired with [`data_map_value`] and [`data_map_entries`].
@@ -217,8 +251,8 @@ impl RawDataMap {
             sync: DataMapSync::ServerOnly,
             supports_tags: true,
             network_value: Box::new(|value| Some(value.clone())),
-            merge: Box::new(|_, _, incoming| Ok(incoming.clone())),
-            remove_partial: Box::new(|_, _, _| {
+            merge: Box::new(|_, _, _, incoming| Ok(incoming.clone())),
+            remove_partial: Box::new(|_, _, _, _| {
                 Err("data map does not support partial removers".into())
             }),
         }
@@ -251,7 +285,10 @@ impl RawDataMap {
     /// Set the multi-layer merge callback ([`DataMap::merge`]).
     pub fn merge(
         mut self,
-        f: impl Fn(&Identifier, &Tag, &Tag) -> Result<Tag, String> + Send + Sync + 'static,
+        f: impl Fn(&dyn DataMapContext, &Identifier, &Tag, &Tag) -> Result<Tag, String>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         self.merge = Box::new(f);
         self
@@ -260,7 +297,10 @@ impl RawDataMap {
     /// Set the partial removal callback ([`DataMap::remove_partial`]).
     pub fn remove_partial(
         mut self,
-        f: impl Fn(&Identifier, &Tag, &Tag) -> Result<Option<Tag>, String> + Send + Sync + 'static,
+        f: impl Fn(&dyn DataMapContext, &Identifier, &Tag, &Tag) -> Result<Option<Tag>, String>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         self.remove_partial = Box::new(f);
         self
@@ -304,11 +344,11 @@ impl RawDataMap {
             sync,
             supports_tags,
             network_value: Box::new(move |value| net_map.network_value(value)),
-            merge: Box::new(move |entry, existing, incoming| {
-                merge_map.merge(entry, existing, incoming)
+            merge: Box::new(move |context, entry, existing, incoming| {
+                merge_map.merge(context, entry, existing, incoming)
             }),
-            remove_partial: Box::new(move |entry, existing, remover| {
-                remove_map.remove_partial(entry, existing, remover)
+            remove_partial: Box::new(move |context, entry, existing, remover| {
+                remove_map.remove_partial(context, entry, existing, remover)
             }),
         }
     }
@@ -458,7 +498,13 @@ impl RegisteredDataMap {
     }
 
     /// Run this map's merger inside `runtime.rs`'s `Callback::DataMapMerge` panic boundary.
-    pub fn merge(&self, entry: &Identifier, existing: &Tag, incoming: &Tag) -> Result<Tag, String> {
+    pub fn merge(
+        &self,
+        context: &dyn DataMapContext,
+        entry: &Identifier,
+        existing: &Tag,
+        incoming: &Tag,
+    ) -> Result<Tag, String> {
         if !crate::runtime::mod_enabled(self.owner_mod) {
             return Err(format!(
                 "mod {}: data_map_merge ({} on {}) skipped because the mod is disabled",
@@ -489,7 +535,7 @@ impl RegisteredDataMap {
             Some(&self.registry),
             &self.id,
             "data_map_merge",
-            || (self.merge)(entry, existing, incoming),
+            || (self.merge)(context, entry, existing, incoming),
         ) {
             Ok(result) => result,
             Err(panic_msg) => {
@@ -502,6 +548,7 @@ impl RegisteredDataMap {
     /// Run this map's partial remover inside `runtime.rs`'s `Callback::DataMapRemove` panic boundary.
     pub fn remove_partial(
         &self,
+        context: &dyn DataMapContext,
         entry: &Identifier,
         existing: &Tag,
         remover: &Tag,
@@ -536,7 +583,7 @@ impl RegisteredDataMap {
             Some(&self.registry),
             &self.id,
             "data_map_remove",
-            || (self.remove_partial)(entry, existing, remover),
+            || (self.remove_partial)(context, entry, existing, remover),
         ) {
             Ok(result) => result,
             Err(panic_msg) => {
@@ -1012,6 +1059,250 @@ mod tests {
     impl Host for Bare {}
     crate::impl_host_areas!(Bare);
 
+    fn item_registry() -> &'static Identifier {
+        static ITEM: std::sync::OnceLock<Identifier> = std::sync::OnceLock::new();
+        ITEM.get_or_init(|| id("minecraft:item"))
+    }
+
+    /// A load with no tags or entries to expand.
+    struct NoTags;
+    impl DataMapContext for NoTags {
+        fn registry(&self) -> &Identifier {
+            item_registry()
+        }
+        fn contains_entry(&self, _: &Identifier, _: &Identifier) -> bool {
+            false
+        }
+        fn tag_members(&self, _: &Identifier, _: &Identifier) -> Option<Vec<Identifier>> {
+            None
+        }
+    }
+
+    /// Snapshot with `minecraft:item` and `test:module` entries, populated and bound-empty tags.
+    struct Logs;
+    impl DataMapContext for Logs {
+        fn registry(&self) -> &Identifier {
+            item_registry()
+        }
+        fn contains_entry(&self, registry: &Identifier, entry: &Identifier) -> bool {
+            match registry.as_str() {
+                "minecraft:item" => matches!(
+                    entry.as_str(),
+                    "minecraft:stone" | "minecraft:oak_log" | "minecraft:birch_log"
+                ),
+                "test:module" => matches!(entry.as_str(), "test:jetpack" | "test:visor"),
+                _ => false,
+            }
+        }
+        fn tag_members(&self, registry: &Identifier, tag: &Identifier) -> Option<Vec<Identifier>> {
+            match (registry.as_str(), tag.as_str()) {
+                ("minecraft:item", "minecraft:logs") => {
+                    Some(vec![id("minecraft:oak_log"), id("minecraft:birch_log")])
+                }
+                ("minecraft:item", "test:shared") => Some(vec![id("minecraft:stone")]),
+                ("minecraft:item", "test:empty") => Some(Vec::new()),
+                ("test:module", "test:shared") => Some(vec![id("test:jetpack"), id("test:visor")]),
+                ("test:module", "test:empty") => Some(Vec::new()),
+                _ => None,
+            }
+        }
+    }
+
+    fn id(text: &str) -> Identifier {
+        Identifier::parse(text).unwrap()
+    }
+
+    fn names(ids: Option<Vec<Identifier>>) -> Option<Vec<String>> {
+        ids.map(|ids| ids.iter().map(ToString::to_string).collect())
+    }
+
+    /// Context resolves tags, bound empty tags, and admitted IDs in any selected registry and refuses missing ones.
+    #[test]
+    fn a_context_expands_a_tag_value_and_refuses_what_it_cannot_resolve() {
+        let items = id("minecraft:item");
+        let modules = id("test:module");
+        let unknown_reg = id("test:unknown_registry");
+
+        assert_eq!(Logs.registry(), &items);
+        assert_eq!(
+            names(Logs.holder_set(&items, &Tag::String("#minecraft:logs".into()))),
+            Some(vec![
+                "minecraft:oak_log".to_string(),
+                "minecraft:birch_log".into()
+            ])
+        );
+        assert_eq!(
+            names(Logs.holder_set(&items, &Tag::String("#test:empty".into()))),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            names(Logs.holder_set(&items, &Tag::String("minecraft:stone".into()))),
+            Some(vec!["minecraft:stone".to_string()])
+        );
+        assert_eq!(
+            Logs.holder_set(&items, &Tag::String("test:missing_item".into())),
+            None
+        );
+        assert_eq!(
+            names(Logs.holder_set(
+                &items,
+                &Tag::List(vec![
+                    Tag::String("minecraft:stone".into()),
+                    Tag::String("#test:empty".into()),
+                    Tag::String("#minecraft:logs".into()),
+                ])
+            )),
+            Some(vec![
+                "minecraft:stone".to_string(),
+                "minecraft:oak_log".into(),
+                "minecraft:birch_log".into(),
+            ])
+        );
+        assert_eq!(
+            Logs.holder_set(
+                &items,
+                &Tag::List(vec![
+                    Tag::String("minecraft:stone".into()),
+                    Tag::String("test:missing_item".into()),
+                ])
+            ),
+            None
+        );
+        assert_eq!(
+            Logs.holder_set(&items, &Tag::String("#minecraft:planks".into())),
+            None
+        );
+        assert_eq!(Logs.holder_set(&items, &Tag::Int(1)), None);
+        assert_eq!(
+            Logs.holder_set(
+                &items,
+                &Tag::List(vec![Tag::String("#minecraft:planks".into())])
+            ),
+            None
+        );
+
+        // Cross-registry lookup reads the value's registry without colliding with the map's key registry.
+        assert_eq!(
+            names(Logs.holder_set(&modules, &Tag::String("#test:shared".into()))),
+            Some(vec!["test:jetpack".to_string(), "test:visor".into()])
+        );
+        assert_eq!(
+            names(Logs.holder_set(&items, &Tag::String("#test:shared".into()))),
+            Some(vec!["minecraft:stone".to_string()])
+        );
+        assert_eq!(
+            names(Logs.holder_set(&modules, &Tag::String("#test:empty".into()))),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            names(Logs.holder_set(&modules, &Tag::String("test:jetpack".into()))),
+            Some(vec!["test:jetpack".to_string()])
+        );
+        assert_eq!(
+            Logs.holder_set(&modules, &Tag::String("minecraft:stone".into())),
+            None
+        );
+        assert_eq!(
+            Logs.holder_set(&unknown_reg, &Tag::String("#test:shared".into())),
+            None
+        );
+        assert_eq!(
+            Logs.holder_set(&unknown_reg, &Tag::String("test:jetpack".into())),
+            None
+        );
+    }
+
+    /// A typed map's own `merge` and `remove_partial` receive the load context.
+    #[test]
+    fn a_typed_merger_receives_the_load_context() {
+        struct Union;
+        impl DataMap for Union {
+            type Entry = ItemKey;
+            type Value = ();
+            fn id(&self) -> &str {
+                "test:union"
+            }
+            fn decode(&self, _: &Tag) -> Option<()> {
+                Some(())
+            }
+            fn merge(
+                &self,
+                context: &dyn DataMapContext,
+                _: &Identifier,
+                existing: &Tag,
+                incoming: &Tag,
+            ) -> Result<Tag, String> {
+                let registry = context.registry();
+                let mut members = context
+                    .holder_set(registry, existing)
+                    .ok_or("unresolved existing")?;
+                members.extend(
+                    context
+                        .holder_set(registry, incoming)
+                        .ok_or("unresolved incoming")?,
+                );
+                Ok(Tag::List(
+                    members
+                        .iter()
+                        .map(|member| Tag::String(member.as_str().into()))
+                        .collect(),
+                ))
+            }
+            fn remove_partial(
+                &self,
+                context: &dyn DataMapContext,
+                _: &Identifier,
+                existing: &Tag,
+                remover: &Tag,
+            ) -> Result<Option<Tag>, String> {
+                let registry = context.registry();
+                let current = context
+                    .holder_set(registry, existing)
+                    .ok_or("unresolved existing")?;
+                let drop = context
+                    .holder_set(registry, remover)
+                    .ok_or("unresolved remover")?;
+                let kept: Vec<Tag> = current
+                    .into_iter()
+                    .filter(|member| !drop.contains(member))
+                    .map(|member| Tag::String(member.as_str().into()))
+                    .collect();
+                Ok((!kept.is_empty()).then_some(Tag::List(kept)))
+            }
+        }
+        let map = RegisteredDataMap::from_raw(
+            "union_mod",
+            id("minecraft:item"),
+            id("test:union"),
+            RawDataMap::from_typed(Union),
+        );
+        assert_eq!(
+            map.merge(
+                &Logs,
+                &id("minecraft:coal"),
+                &Tag::String("minecraft:stone".into()),
+                &Tag::String("#minecraft:logs".into()),
+            ),
+            Ok(Tag::List(vec![
+                Tag::String("minecraft:stone".into()),
+                Tag::String("minecraft:oak_log".into()),
+                Tag::String("minecraft:birch_log".into()),
+            ]))
+        );
+        assert_eq!(
+            map.remove_partial(
+                &Logs,
+                &id("minecraft:coal"),
+                &Tag::List(vec![
+                    Tag::String("minecraft:stone".into()),
+                    Tag::String("minecraft:oak_log".into()),
+                ]),
+                &Tag::String("#minecraft:logs".into()),
+            ),
+            Ok(Some(Tag::List(vec![Tag::String("minecraft:stone".into())])))
+        );
+    }
+
     fn number(value: &Tag) -> Option<i64> {
         match value {
             Tag::Int(value) => Some(i64::from(*value)),
@@ -1143,44 +1434,48 @@ mod tests {
             item_reg,
             shared_id.clone(),
             RawDataMap::new("minecraft:item", "poison_test:shared")
-                .merge(|_, _, _| panic!("boom merge"))
-                .remove_partial(|_, _, _| panic!("boom remove")),
+                .merge(|_, _, _, _| panic!("boom merge"))
+                .remove_partial(|_, _, _, _| panic!("boom remove")),
         );
         let block_map = RegisteredDataMap::from_raw(
             "poison_test",
             block_reg,
             shared_id,
             RawDataMap::new("minecraft:block", "poison_test:shared")
-                .merge(|_, existing, incoming| match (existing, incoming) {
+                .merge(|_, _, existing, incoming| match (existing, incoming) {
                     (Tag::Int(a), Tag::Int(b)) => Ok(Tag::Int(a + b)),
                     _ => Ok(incoming.clone()),
                 })
-                .remove_partial(|_, existing, _| Ok(Some(existing.clone()))),
+                .remove_partial(|_, _, existing, _| Ok(Some(existing.clone()))),
         );
 
         let merge_err = item_map
-            .merge(&entry, &Tag::Int(1), &Tag::Int(2))
+            .merge(&NoTags, &entry, &Tag::Int(1), &Tag::Int(2))
             .unwrap_err();
         assert!(merge_err.contains("minecraft:item") && merge_err.contains("poison_test:shared"));
-        assert!(item_map.merge(&entry, &Tag::Int(1), &Tag::Int(2)).is_err());
+        assert!(
+            item_map
+                .merge(&NoTags, &entry, &Tag::Int(1), &Tag::Int(2))
+                .is_err()
+        );
 
         // Same owner and map id on another registry stays enabled.
         assert_eq!(
-            block_map.merge(&entry, &Tag::Int(3), &Tag::Int(4)),
+            block_map.merge(&NoTags, &entry, &Tag::Int(3), &Tag::Int(4)),
             Ok(Tag::Int(7))
         );
 
         let remove_err = item_map
-            .remove_partial(&entry, &Tag::Int(1), &Tag::Int(2))
+            .remove_partial(&NoTags, &entry, &Tag::Int(1), &Tag::Int(2))
             .unwrap_err();
         assert!(remove_err.contains("minecraft:item") && remove_err.contains("poison_test:shared"));
         assert!(
             item_map
-                .remove_partial(&entry, &Tag::Int(1), &Tag::Int(2))
+                .remove_partial(&NoTags, &entry, &Tag::Int(1), &Tag::Int(2))
                 .is_err()
         );
         assert_eq!(
-            block_map.remove_partial(&entry, &Tag::Int(9), &Tag::Int(1)),
+            block_map.remove_partial(&NoTags, &entry, &Tag::Int(9), &Tag::Int(1)),
             Ok(Some(Tag::Int(9)))
         );
 
@@ -1220,14 +1515,14 @@ mod tests {
                     p_calls.fetch_add(1, Ordering::Relaxed);
                     Some(tag.clone())
                 })
-                .merge(move |_, existing, incoming| {
+                .merge(move |_, _, existing, incoming| {
                     m_calls.fetch_add(1, Ordering::Relaxed);
                     match (existing, incoming) {
                         (Tag::Int(a), Tag::Int(b)) => Ok(Tag::Int(a + b)),
                         _ => Ok(incoming.clone()),
                     }
                 })
-                .remove_partial(move |_, existing, _| {
+                .remove_partial(move |_, _, existing, _| {
                     r_calls.fetch_add(1, Ordering::Relaxed);
                     Ok(Some(existing.clone()))
                 }),
@@ -1236,10 +1531,12 @@ mod tests {
 
         // Off: callbacks do not run, projection omits, and nothing is poisoned.
         assert!(crate::runtime::set_mod_enabled("toggle_mod", false));
-        let merge_err = map.merge(&entry, &Tag::Int(1), &Tag::Int(2)).unwrap_err();
+        let merge_err = map
+            .merge(&NoTags, &entry, &Tag::Int(1), &Tag::Int(2))
+            .unwrap_err();
         assert!(merge_err.contains("disabled"), "got {merge_err}");
         let remove_err = map
-            .remove_partial(&entry, &Tag::Int(1), &Tag::Int(2))
+            .remove_partial(&NoTags, &entry, &Tag::Int(1), &Tag::Int(2))
             .unwrap_err();
         assert!(remove_err.contains("disabled"), "got {remove_err}");
         assert_eq!(
@@ -1254,11 +1551,11 @@ mod tests {
         // On: the same descriptor resumes merging, removing, and projecting.
         assert!(crate::runtime::set_mod_enabled("toggle_mod", true));
         assert_eq!(
-            map.merge(&entry, &Tag::Int(1), &Tag::Int(2)),
+            map.merge(&NoTags, &entry, &Tag::Int(1), &Tag::Int(2)),
             Ok(Tag::Int(3))
         );
         assert_eq!(
-            map.remove_partial(&entry, &Tag::Int(3), &Tag::Int(1)),
+            map.remove_partial(&NoTags, &entry, &Tag::Int(3), &Tag::Int(1)),
             Ok(Some(Tag::Int(3)))
         );
         assert_eq!(

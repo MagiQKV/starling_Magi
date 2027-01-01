@@ -89,10 +89,12 @@ generator's worker gets it from `ChunkAccess::metadata`, so a palette resolves i
 thread of your own, such as one rendering a region to an image. The tables never change once the
 registry is loaded.
 
-The conductor query uses the same exported predicate as redstone, not render solidity. It returns
-`None` for shulker boxes because their collision bounds depend on the live block entity. To query a
-placed block, use `LevelRef::is_redstone_conductor(host, pos)` (server side, `None` for an unloaded
-position).
+The conductor query uses the same exported predicate as redstone, not render solidity. An explicit
+`redstone_conductor` (`false` or `true` for every state) always answers, even on a shulker-box
+template. Otherwise it returns `None` for shulker boxes because their collision bounds depend on the
+live block entity, and for other declared blocks falls back to the declared collision shape (full
+cube conducts), else the template's answer. To query a placed block, use
+`LevelRef::is_redstone_conductor(host, pos)` (server side, `None` for an unloaded position).
 
 `is_suffocating` returns `None` where vanilla's predicate reads the level: a shulker box asks its
 `ShulkerBoxBlockEntity` whether it is closed, and a block whose collision shape a block entity

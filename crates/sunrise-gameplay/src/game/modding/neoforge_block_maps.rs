@@ -105,7 +105,7 @@ pub(in crate::game::server_side) fn load_transform_maps<'providers>(
                 let Some(object) = value.as_object() else {
                     return Err("transformable must be an object".into());
                 };
-                let mut entries = BTreeMap::new();
+                let mut entries = BTreeMap::new(); // LOOKUP
                 if let (Some(transformer), Some(data)) =
                     (object.get("transformer"), object.get("transform_data"))
                 {
@@ -164,7 +164,7 @@ pub(in crate::game::server_side) fn load_transform_maps<'providers>(
             }
             _ => Err("data map does not support partial removers".into()),
         },
-        |_reg, _entry, existing, incoming| match (existing, incoming) {
+        |_reg, _context, _entry, existing, incoming| match (existing, incoming) {
             (
                 TransformMapValue::Transformable(existing),
                 TransformMapValue::Transformable(incoming),
@@ -182,7 +182,7 @@ pub(in crate::game::server_side) fn load_transform_maps<'providers>(
             }
             _ => Err("mismatched transform data map value kinds".into()),
         },
-        |_reg, _entry, existing, remover| match existing {
+        |_reg, _context, _entry, existing, remover| match existing {
             TransformMapValue::Transformable(map) => {
                 if !map.contains_key(remover) {
                     return Ok(Some(TransformMapValue::Transformable(map.clone())));
@@ -206,6 +206,7 @@ pub(in crate::game::server_side) fn load_transform_maps<'providers>(
     if let Some(mut by_map) = loaded.remove("minecraft:block_transformer")
         && let Some(entries) = by_map.remove(BLOCK_TRANSFORM_APPENDERS_ID)
     {
+        // ORDER-FREE: sorted keys
         for (transformer_id, value) in entries {
             if let TransformMapValue::Appender(items) = value {
                 let tag = Tag::List(items.iter().map(Transform::to_tag).collect());
@@ -224,6 +225,7 @@ pub(in crate::game::server_side) fn load_transform_maps<'providers>(
     if let Some(mut by_map) = loaded.remove("minecraft:block")
         && let Some(entries) = by_map.remove(TRANSFORMABLES_ID)
     {
+        // ORDER-FREE: sorted keys
         for (block_id, value) in entries {
             if let TransformMapValue::Transformable(map) = value {
                 let tag = if map.len() == 1 {
@@ -330,8 +332,8 @@ pub(in crate::game) fn load(
             })
         },
         |_, _| -> Result<(), String> { Err("data map does not support partial removers".into()) },
-        |_, _, _, incoming| Ok(incoming.clone()),
-        |_, _, _, _| Err("data map does not support partial removers".into()),
+        |_, _, _, _, incoming| Ok(incoming.clone()),
+        |_, _, _, _, _| Err("data map does not support partial removers".into()),
     );
     let blocks = maps.remove("minecraft:block")?;
     let block_maps = BlockMaps::from_values(blocks.into_values().flatten(), |name| {

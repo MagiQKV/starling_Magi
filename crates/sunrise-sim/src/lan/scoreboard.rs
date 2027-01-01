@@ -38,7 +38,7 @@ pub struct View {
     /// The tracked objectives: display name, render type (1 hearts), format.
     objectives: BTreeMap<String, (Tag, i32, Format)>,
     /// `DisplaySlot` id to objective.
-    display: BTreeMap<i32, String>,
+    display: BTreeMap<i32, String>, // ORDER: Scoreboard.displayObjectives
     /// The tracked objectives' scores, by holder and objective.
     scores: BTreeMap<(String, String), (i32, Option<Tag>, Format)>,
     /// Every team: its parameters and players, in the team's order.
@@ -57,12 +57,12 @@ impl View {
     /// What the board's state gives a client.
     pub fn of(board: &Scoreboard) -> Self {
         let slots = display_slots();
-        let display: BTreeMap<i32, String> = board
+        let display: BTreeMap<i32, String> = board // ORDER: Scoreboard.displayObjectives
             .display
             .iter()
             .filter_map(|(slot, o)| Some((slots.iter().position(|s| s == slot)? as i32, o.clone())))
             .collect();
-        let tracked: BTreeSet<&String> = display.values().collect();
+        let tracked: BTreeSet<&String> = display.values().collect(); // LOOKUP
         let objectives = board
             .objectives
             .iter()
@@ -142,7 +142,7 @@ impl View {
                 })
             })
             .collect();
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeSet::new(); // LOOKUP
         for objective in self.display.values() {
             if !seen.insert(objective) {
                 continue;
@@ -163,6 +163,7 @@ impl View {
             }
             for ((holder, _), (value, display, number_format)) in
                 self.scores.iter().filter(|((_, o), _)| o == objective)
+            // ORDER-FREE: sorted keys
             {
                 out.push(C::SetScore(SetScore {
                     owner: holder.clone(),
@@ -187,6 +188,7 @@ impl View {
                 players,
             })
         };
+        // ORDER-FREE: sorted keys
         for name in self.teams.keys().filter(|n| !next.teams.contains_key(*n)) {
             out.push(team(name, 1, None, Vec::new()));
         }
@@ -194,6 +196,7 @@ impl View {
         // team's leave first, and a client's `removePlayerFromTeam` throws
         // when the player already sits in another team.
         for (name, (_, had)) in &self.teams {
+            // ORDER-FREE: sorted keys
             let Some((_, players)) = next.teams.get(name) else {
                 continue;
             };
@@ -206,6 +209,7 @@ impl View {
                 out.push(team(name, 4, None, left));
             }
         }
+        // ORDER-FREE: sorted keys
         for (name, (params, players)) in &next.teams {
             let Some((was, had)) = self.teams.get(name) else {
                 out.push(team(name, 0, Some(params.clone()), players.clone()));
@@ -223,6 +227,7 @@ impl View {
                 out.push(team(name, 3, None, joined));
             }
         }
+        // ORDER-FREE: sorted keys
         for (name, display) in &next.objectives {
             let method = match self.objectives.get(name) {
                 None => 0,
@@ -235,7 +240,7 @@ impl View {
                 display: Some(display.clone()),
             }));
         }
-        let slots: BTreeSet<i32> = self
+        let slots: BTreeSet<i32> = self // ORDER: Scoreboard.displayObjectives
             .display
             .keys()
             .chain(next.display.keys())
@@ -250,6 +255,7 @@ impl View {
                 }));
             }
         }
+        // ORDER-FREE: sorted keys
         for ((holder, objective), (value, display, number_format)) in &next.scores {
             let key = (holder.clone(), objective.clone());
             if self.scores.get(&key) != Some(&(*value, display.clone(), number_format.clone())) {
@@ -262,6 +268,7 @@ impl View {
                 }));
             }
         }
+        // ORDER-FREE: sorted keys
         for (holder, objective) in self.scores.keys() {
             let key = (holder.clone(), objective.clone());
             if !next.scores.contains_key(&key) && next.objectives.contains_key(objective) {
@@ -485,7 +492,7 @@ impl Guest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lan::{Joined, Out, PlayerSender};
+    use crate::lan::{Joined, Out, PlayerSender, ThreadSlab};
     use mod_api::SidebarLine;
     use serde_json::json;
     use std::sync::{Arc, mpsc};
@@ -494,6 +501,7 @@ mod tests {
     fn connection(conn: u32, uuid: u128, name: &str) -> (Guest, mpsc::Receiver<Out>) {
         let (tx, rx) = mpsc::channel();
         let mut guest = Guest::new(
+            ThreadSlab::alloc(),
             Joined {
                 conn,
                 uuid,

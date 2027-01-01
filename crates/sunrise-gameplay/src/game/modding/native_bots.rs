@@ -8,8 +8,10 @@ use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_items::items::ItemStack;
 use sunrise_level::world::World;
+use sunrise_sim::lan::player_record::PlayerBody;
 use sunrise_sim::motion::{MotionWorld, PlayerMotion};
 use sunrise_sim::sprint::Keys;
+use sunrise_sim::store::occupant::ServerOccupant;
 
 /// The keys a bot's input presses: the direction flags by sign (sprint and the server's input
 /// packet read them), and the exact move vector when it isn't a key's (a stick's).
@@ -56,6 +58,7 @@ impl crate::game::ServerGame<'_> {
     /// API @API:player_bots@.
     pub(in crate::game) fn player_simulate_move(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: mod_api::PlayerRef,
         input: PlayerInput,
     ) -> Option<SimulatedMove> {
@@ -69,8 +72,8 @@ impl crate::game::ServerGame<'_> {
             return None;
         }
         let keys = input_keys(&input)?;
-        self.player_name(player)?;
-        let (mut body, unswapped) = self.native_bot_body(player.uuid())?;
+        self.player_name(lp, player)?;
+        let (mut body, unswapped) = self.native_bot_body(lp, player.uuid())?;
         body.yaw = input.yaw;
         body.pitch = input.pitch.clamp(-90.0, 90.0);
         if let Some([x, y, z]) = input.velocity {
@@ -79,26 +82,30 @@ impl crate::game::ServerGame<'_> {
         // Game.sync_player_body's part that depends on the blocks.
         body.nudge = sunrise_gameplay_common::game::closest_space_nudge(
             &body,
-            &self.common.world,
+            &lp.common.lv.world,
             self.common.collision,
             self.level_suffocation(),
         );
         let sprinting = sprints(&input) && !body.item_use_slows_sprint;
-        let mut side = server_game_side!(self);
+        let mut side = server_game_side!(lp; self);
         if let Some(conn) = unswapped {
             let guest = self.server.lan.as_ref()?.hub.guest(conn)?;
-            side.player_equipment = acting_equipment!(guest);
+            let record = self.server.players.get(guest.player)?;
+            side.player_equipment = acting_equipment!(record.common);
         }
         MotionWorld {
             side: &side,
             entities: &[],
             player: &mut body,
-            scene: &mut self.common.world,
+            scene: &mut lp.common.lv.world,
             assets: &self.common.pack.assets,
             collision_binding: self.common.collision,
             resources: self.common.motion,
+            game_time: self.common.level_data.game_time,
+            health_rules: self.common.level_data.health_rules,
             health: &self.common.health_resources,
             tag_items: Some(server_world_items!(self)),
+            damage_tags: server_damage_tags!(self),
             loop_context: &self.common.loop_context,
             damage_hooks: &self.common.damage_hooks,
             block_registries: Some(&self.common.pack.block_registries),
@@ -117,64 +124,83 @@ impl crate::game::ServerGame<'_> {
 
     /// A copy of server player `uuid`'s body in the level in place, and the connection to lend
     /// equipment from if the guest's state has not been swapped into Game.
-    fn native_bot_body(&self, uuid: u128) -> Option<(PlayerMotion, Option<u32>)> {
-        if self.server.lan_acting_uuid == Some(uuid) {
-            self.server.lan_acting?;
-            let p = self.common.player.as_ref()?;
-            let mut body =
-                (p.health.health() > 0.0 && !p.spectator && self.common.riding.is_none())
-                    .then(|| p.clone())?;
-            body.glider = self.common.glider_worn();
-            body.leather_boots = worn_boots::leather_boots(&self.common.armor);
-            let using = self
+    fn native_bot_body(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        uuid: u128,
+    ) -> Option<(PlayerMotion, Option<u32>)> {
+        if self.server.players.actor_uuid() == Some(uuid) {
+            self.server.players.actor_conn()?;
+            let p = lp.common.pl.player.as_ref()?;
+            let mut body = (p.health.health() > 0.0
+                && !p.spectator
+                && self.server_acting_vehicle_id(lp).is_none())
+            .then(|| p.clone())?;
+            body.glider = self.common.glider_worn(&lp.common);
+            body.leather_boots = worn_boots::leather_boots(&lp.common.pl.armor);
+            let using = lp
                 .common
+                .pl
                 .using
-                .and_then(|(slot, _)| self.common.stack_in(slot));
+                .and_then(|(slot, _)| self.common.stack_in(&lp.common, slot));
             self.set_bot_item_use(&mut body, using);
             return Some((body, None));
         }
-        if self.server.lan_acting.is_some() {
+        if self.server.players.actor_conn().is_some() {
             return None;
         }
         let host = self.server.lan.as_ref()?;
-        let g = host.hub.guests.iter().find(|g| {
-            g.placed
-                && !g.dead
+        let (g, record) = host.hub.guests.iter().find_map(|g| {
+            let record = self
+                .server
+                .players
+                .get(g.player)
+                .expect("a guest outside any turn has its record at rest");
+            let view = record.body_view();
+            (g.placed
+                && !view.death.dead
                 && g.uuid == uuid
-                && g.dimension == self.common.dim.id()
-                && g.vehicle.is_none()
-                && !g.spectator()
+                && g.dimension == lp.common.lv.dim().id()
+                && view.body.current_guard().is_some_and(|guard| {
+                    let rider = ServerOccupant::Player(PlayerBody {
+                        key: g.player,
+                        guard,
+                    });
+                    !lp.common.lv.store.riding().is_passenger(rider)
+                })
+                && !record.mode_view().spectator())
+            .then_some((g, record))
         })?;
-        let mut body = g.motion.as_deref()?.clone();
-        body.position = Vec3::new(g.position[0], g.position[1], g.position[2]);
-        body.ground.on_ground = g.on_ground;
-        body.yaw = g.yaw;
-        body.pitch = g.pitch;
-        body.sprinting = g.sprinting;
-        body.may_fly = g.creative();
-        body.flying = g.abilities.flying;
-        body.flying_speed = g.abilities.flying_speed;
-        body.fall_flying = g.fall_flying;
+        let view = record.body_view();
+        let mut body = view.body.motion()?.clone();
+        let [x, y, z] = view.body.position();
+        body.position = Vec3::new(x, y, z);
+        body.ground.on_ground = view.body.on_ground();
+        body.yaw = view.yaw;
+        body.pitch = view.pitch;
+        body.sprinting = view.body.sprinting();
+        let mode = record.mode_view();
+        body.may_fly = mode.creative();
+        body.flying = mode.abilities.flying;
+        body.flying_speed = mode.abilities.flying_speed;
+        body.fall_flying = view.body.fall_flying();
+        let items = record.view().items;
         body.glider = glide_wear::gliding_slots(
             self.common.res.items(),
-            &g.armor,
-            g.inventory.get(g.selected).and_then(Option::as_ref),
-            g.offhand.as_ref(),
+            items.armor,
+            record.view().main_hand(),
+            items.offhand.as_ref(),
         )
         .next()
         .is_some();
-        body.leather_boots = worn_boots::leather_boots(&g.armor);
-        let using = host
-            .play
-            .get(&g.conn)
-            .and_then(|play| play.using())
-            .and_then(|(slot, _)| {
-                if slot == shield::OFFHAND_SLOT {
-                    g.offhand.as_ref()
-                } else {
-                    g.inventory.get(slot)?.as_ref()
-                }
-            });
+        body.leather_boots = worn_boots::leather_boots(items.armor);
+        let using = record.using().and_then(|(slot, _)| {
+            if slot == shield::OFFHAND_SLOT {
+                items.offhand.as_ref()
+            } else {
+                items.inventory.get(slot)?.as_ref()
+            }
+        });
         self.set_bot_item_use(&mut body, using);
         Some((body, Some(g.conn)))
     }
@@ -186,16 +212,15 @@ impl crate::game::ServerGame<'_> {
         body.item_use_slows_sprint = item.is_some_and(|item| !item.can_sprint);
     }
 
-    pub(in crate::game) fn server_collision_scan_world(
+    pub(in crate::game) fn server_collision_scan_world<'a>(
         &self,
+        lp: &'a crate::game::server_side::ServerTurn,
         level: mod_api::LevelRef,
-    ) -> Option<(&World, bool)> {
-        self.level_in_place(level)
-            .then_some((&self.common.world, false))
+    ) -> Option<(&'a World, bool)> {
+        (self.handle_dim(lp, level) == Ok(lp.common.lv.dim()))
+            .then_some((&lp.common.lv.world, false))
     }
 }
-
-use sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1 as _;
 
 #[cfg(test)]
 use sunrise_gameplay_common::game::native_server::NativeServerGameExt1 as _;
@@ -264,74 +289,84 @@ mod tests {
         };
 
         with_game(|game| {
-            open_to_lan(game);
-            game.server
-                .streaming
-                .insert_remote(&mut game.common.world, Chunk::empty(0, 0));
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(1, 63, 1, stone).unwrap();
-            let mut guest = guest(1);
-            guest.position = [1.5, 64.0, 1.5];
-            guest.on_ground = true;
-            guest.loaded = true;
-            guest.motion = Some(Box::new(PlayerMotion::new(
-                game.motion,
-                Vec3::new(1.5, 64.0, 1.5),
-            )));
-            guest.offhand = Some(ItemStack::new("minecraft:bow", 1));
-            let uuid = guest.uuid;
-            game.server.lan.as_mut().unwrap().hub.guests.push(guest);
-            let player = game.player(uuid).unwrap();
+            game.with_turn(|game, lp| {
+                open_to_lan(game, lp);
+                lp.lv
+                    .streaming
+                    .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common.lv.world.set(1, 63, 1, stone).unwrap();
+                let mut guest = guest(1);
+                guest.loaded = true;
+                let uuid = guest.uuid;
+                crate::game::server_side::native_guest_turn_tests::list_guest(game, guest);
+                let body = PlayerMotion::new(game.motion, Vec3::new(1.5, 64.0, 1.5));
+                crate::game::server_side::native_guest_turn_tests::give_guest_body(
+                    game, 1, body, true,
+                );
+                let host = game.server.lan.as_ref().unwrap();
+                game.server
+                    .players
+                    .by_conn_mut(host, 1)
+                    .unwrap()
+                    .common
+                    .offhand = Some(ItemStack::new("minecraft:bow", 1));
+                let player = game.player(lp, uuid).unwrap();
 
-            let run = |game: &mut crate::game::ServerGame<'_>| {
-                let mut forward = input(1.0, 0.0);
-                forward.sprint = true;
-                game.player_simulate_move(player, forward).unwrap()
-            };
-            let free = run(game);
-            game.as_guest(1, |game| game.using = Some((shield::OFFHAND_SLOT, 0)))
-                .unwrap();
-            let using = run(game);
-            assert!(free.sprinting && !using.sprinting);
-            assert!(using.position[2] > 1.5 && using.position[2] < free.position[2]);
-
-            game.as_guest(1, |game| game.using = None).unwrap();
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(1, |guest| {
-                    guest.position[1] = 80.0;
-                    guest.on_ground = false;
+                let run =
+                    |game: &mut crate::game::ServerGame<'_>,
+                     lp: &mut crate::game::server_side::ServerTurn| {
+                        let mut forward = input(1.0, 0.0);
+                        forward.sprint = true;
+                        game.player_simulate_move(lp, player, forward).unwrap()
+                    };
+                let free = run(game, lp);
+                game.as_player(lp, 1, |_game, lp| {
+                    lp.common.pl.using = Some((shield::OFFHAND_SLOT, 0))
                 })
                 .unwrap();
-            let jump = |game: &mut crate::game::ServerGame<'_>| {
-                let mut jump = input(0.0, 0.0);
-                jump.jump = true;
-                jump.velocity = Some([0.0, -0.4, 0.0]);
-                game.player_simulate_move(player, jump).unwrap()
-            };
-            let fall = jump(game);
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(1, |guest| {
-                    guest.armor[1] = Some(ItemStack::new("minecraft:elytra", 1));
-                })
-                .unwrap();
-            let glide = jump(game);
-            assert_eq!(fall.velocity[2], 0.0);
-            assert!(glide.velocity[2] > 0.0 && glide.velocity[1] > fall.velocity[1]);
-            let live = game.server.lan.as_ref().unwrap().hub.guest(1).unwrap();
-            assert!(!live.motion.as_ref().unwrap().fall_flying);
+                let using = run(game, lp);
+                assert!(free.sprinting && !using.sprinting);
+                assert!(using.position[2] > 1.5 && using.position[2] < free.position[2]);
+
+                game.as_player(lp, 1, |_game, lp| lp.common.pl.using = None)
+                    .unwrap();
+                crate::game::server_side::native_guest_turn_tests::with_guest_body(
+                    game,
+                    1,
+                    |parts| {
+                        parts.body.set_position([1.5, 80.0, 1.5]);
+                        parts.body.set_on_ground(false);
+                    },
+                );
+                let jump =
+                    |game: &mut crate::game::ServerGame<'_>,
+                     lp: &mut crate::game::server_side::ServerTurn| {
+                        let mut jump = input(0.0, 0.0);
+                        jump.jump = true;
+                        jump.velocity = Some([0.0, -0.4, 0.0]);
+                        game.player_simulate_move(lp, player, jump).unwrap()
+                    };
+                let fall = jump(game, lp);
+                let host = game.server.lan.as_ref().unwrap();
+                game.server
+                    .players
+                    .by_conn_mut(host, 1)
+                    .unwrap()
+                    .common
+                    .armor[1] = Some(ItemStack::new("minecraft:elytra", 1));
+                let glide = jump(game, lp);
+                assert_eq!(fall.velocity[2], 0.0);
+                assert!(glide.velocity[2] > 0.0 && glide.velocity[1] > fall.velocity[1]);
+                let host = game.server.lan.as_ref().unwrap();
+                let live = game.server.players.by_conn(host, 1).unwrap().body_view();
+                assert!(!live.body.motion().unwrap().fall_flying);
+            });
         });
     }
 
@@ -356,62 +391,65 @@ mod tests {
             "game::server_side::native_bots::tests::guest_movement_preview_uses_the_guests_damage_immunity",
             || {
                 with_game(|game| {
-                    open_to_lan(game);
-                    // The fixture hasn't opened a world to bind its item predicates to the
-                    // level's damage types yet.
-                    let mut items = world_items!(game).clone();
-                    std::sync::Arc::make_mut(&mut items.enchantments)
-                        .bind_damage_catalog(&game.health_resources.damage);
-                    game.server_items = Some(std::sync::Arc::new(items));
-                    game.server
-                        .streaming
-                        .insert_remote(&mut game.common.world, Chunk::empty(0, 0));
-                    let magma = game
-                        .pack
-                        .assets
-                        .registry
-                        .default_state("minecraft:magma_block")
-                        .unwrap();
-                    game.world.set(1, 63, 1, magma).unwrap();
-                    let at = Vec3::new(1.5, 64.0, 1.5);
-                    let mut guest = guest(1);
-                    guest.position = [at.x, at.y, at.z];
-                    guest.on_ground = true;
-                    guest.loaded = true;
-                    let mut body = PlayerMotion::new(game.motion, at);
-                    body.entity_id = guest.entity_id;
-                    guest.motion = Some(Box::new(body));
-                    let uuid = guest.uuid;
-                    game.server.lan.as_mut().unwrap().hub.guests.push(guest);
-                    let player = game.player(uuid).unwrap();
-                    game.damage_hooks = DamageHooks {
-                        post: Some(|_, _, _| HITS.with(|hits| hits.set(hits.get() + 1))),
-                        ..DamageHooks::NONE
-                    };
-                    let preview = |game: &mut crate::game::ServerGame<'_>| {
-                        let mut falling = input(0.0, 0.0);
-                        falling.velocity = Some([0.0, -0.08, 0.0]);
-                        let preview = game.player_simulate_move(player, falling).unwrap();
-                        assert!(preview.on_ground);
-                        HITS.replace(0)
-                    };
-                    assert_eq!(preview(game), 1, "magma hurts the unprotected preview");
+                    game.with_turn(|game, lp| {
+                        open_to_lan(game, lp);
+                        // The fixture hasn't opened a world to bind its item predicates to the
+                        // level's damage types yet.
+                        let mut items = world_items!(game).clone();
+                        std::sync::Arc::make_mut(&mut items.enchantments)
+                            .bind_damage_catalog(&game.health_resources.damage);
+                        game.server_items = Some(std::sync::Arc::new(items));
+                        lp.lv
+                            .streaming
+                            .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
+                        let magma = game
+                            .pack
+                            .assets
+                            .registry
+                            .default_state("minecraft:magma_block")
+                            .unwrap();
+                        lp.common.lv.world.set(1, 63, 1, magma).unwrap();
+                        let at = Vec3::new(1.5, 64.0, 1.5);
+                        let mut guest = guest(1);
+                        guest.loaded = true;
+                        let mut body = PlayerMotion::new(game.motion, at);
+                        body.entity_id = guest.entity_id;
+                        let uuid = guest.uuid;
+                        crate::game::server_side::native_guest_turn_tests::list_guest(game, guest);
+                        crate::game::server_side::native_guest_turn_tests::give_guest_body(
+                            game, 1, body, true,
+                        );
+                        let player = game.player(lp, uuid).unwrap();
+                        game.damage_hooks = DamageHooks {
+                            post: Some(|_, _, _| HITS.with(|hits| hits.set(hits.get() + 1))),
+                            ..DamageHooks::NONE
+                        };
+                        let preview = |game: &mut crate::game::ServerGame<'_>,
+                                       lp: &mut crate::game::server_side::ServerTurn| {
+                            let mut falling = input(0.0, 0.0);
+                            falling.velocity = Some([0.0, -0.08, 0.0]);
+                            let preview = game.player_simulate_move(lp, player, falling).unwrap();
+                            assert!(preview.on_ground);
+                            HITS.replace(0)
+                        };
+                        assert_eq!(preview(game, lp), 1, "magma hurts the unprotected preview");
 
-                    let mut boots = ItemStack::new("minecraft:leather_boots", 1);
-                    boots.enchant("minecraft:frost_walker", 1);
-                    game.server
-                        .lan
-                        .as_mut()
-                        .unwrap()
-                        .hub
-                        .update_guest(1, |guest| guest.armor[3] = Some(boots))
-                        .unwrap();
-                    assert_eq!(game.server.lan_acting, None);
-                    assert_eq!(
-                        preview(game),
-                        0,
-                        "only the unswapped guest wears Frost Walker"
-                    );
+                        let mut boots = ItemStack::new("minecraft:leather_boots", 1);
+                        boots.enchant("minecraft:frost_walker", 1);
+                        let host = game.server.lan.as_ref().unwrap();
+                        game.server
+                            .players
+                            .by_conn_mut(host, 1)
+                            .unwrap()
+                            .common
+                            .armor[3] = Some(boots);
+                        assert_eq!(game.server.players.actor_conn(), None);
+                        assert_eq!(
+                            preview(game, lp),
+                            0,
+                            "only the unswapped guest wears Frost Walker"
+                        );
+                    });
                 })
             },
         );
@@ -442,33 +480,36 @@ mod tests {
         }
 
         with_game(|game| {
-            open_to_lan(game);
-            game.server
-                .streaming
-                .insert_remote(&mut game.common.world, Chunk::empty(0, 0));
-            let mut guest = guest(1);
-            guest.position = [1.5, 64.0, 1.5];
-            guest.on_ground = false;
-            guest.loaded = true;
-            guest.motion = Some(Box::new(PlayerMotion::new(
-                game.motion,
-                Vec3::new(1.5, 64.0, 1.5),
-            )));
-            let uuid = guest.uuid;
-            game.server.lan.as_mut().unwrap().hub.guests.push(guest);
-            let player = game.player(uuid).unwrap();
+            game.with_turn(|game, lp| {
+                open_to_lan(game, lp);
+                lp.lv
+                    .streaming
+                    .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
+                let mut guest = guest(1);
+                guest.loaded = true;
+                let uuid = guest.uuid;
+                crate::game::server_side::native_guest_turn_tests::list_guest(game, guest);
+                let body = PlayerMotion::new(game.motion, Vec3::new(1.5, 64.0, 1.5));
+                crate::game::server_side::native_guest_turn_tests::give_guest_body(
+                    game, 1, body, false,
+                );
+                let player = game.player(lp, uuid).unwrap();
 
-            let plain = game.player_simulate_move(player, input(0.0, 0.0)).unwrap();
-            let mods: mod_api::Mods = vec![mod_api::ModEntry::new("boost", Box::new(Boost))].into();
-            let boosted = mod_platform::testing::with_mods(mods, || {
-                game.player_simulate_move(player, input(0.0, 0.0)).unwrap()
+                let plain = game
+                    .player_simulate_move(lp, player, input(0.0, 0.0))
+                    .unwrap();
+                let mods: mod_api::Mods = vec![mod_api::ModEntry::new("boost", Box::new(Boost))].into();
+                let boosted = mod_platform::testing::with_mods(mods, || {
+                    game.player_simulate_move(lp, player, input(0.0, 0.0))
+                        .unwrap()
+                });
+                assert!(
+                    (boosted.position[0] - (plain.position[0] + 0.5)).abs() < 1e-6,
+                    "expected living_travel velocity edit in simulated move: plain={:?} boosted={:?}",
+                    plain.position,
+                    boosted.position
+                );
             });
-            assert!(
-                (boosted.position[0] - (plain.position[0] + 0.5)).abs() < 1e-6,
-                "expected living_travel velocity edit in simulated move: plain={:?} boosted={:?}",
-                plain.position,
-                boosted.position
-            );
         });
     }
 

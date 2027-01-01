@@ -5,17 +5,19 @@ impl crate::game::ClientGame<'_> {
     /// Client-side `Consumable.startConsuming`: instant consumables await server sync.
     pub(in crate::game::client_side) fn client_start_eating(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         info: &sunrise_items::items::ItemInfo,
     ) -> bool {
-        let Some(stack) = self.common.held().cloned() else {
+        let Some(stack) = self.common.held(&lp.common).cloned() else {
             return false;
         };
         let Some(consumable) = self.consumable(&stack) else {
             return false;
         };
         if sunrise_sim::item_sync::food(&stack, info.food).is_some()
-            && (self.common.player.is_none()
+            && (lp.common.pl.player.is_none()
                 || !self.can_eat(
+                    lp,
                     Some(&stack),
                     sunrise_sim::item_sync::can_always_eat(&stack, info.can_always_eat),
                 ))
@@ -25,17 +27,20 @@ impl crate::game::ClientGame<'_> {
         if item_use_common::consumes_at_once(consumable.ticks()) {
             return true;
         }
-        self.start_using_item();
+        self.start_using_item(lp);
         true
     }
     pub(in crate::game) fn client_on_start_using_item(&mut self, _stack: &ItemStack) {}
-    pub(in crate::game) fn client_item_pick(&self) -> Option<Hit> {
-        let (origin, direction) = self.aim()?;
-        self.clip_ray(origin, direction, self.common.block_reach)
+    pub(in crate::game) fn client_item_pick(&self, lp: &crate::game::ClientTurn) -> Option<Hit> {
+        let (origin, direction) = self.aim(lp)?;
+        self.clip_ray(lp, origin, direction, lp.common.pl.block_reach)
     }
-    pub(in crate::game) fn client_bucket_liquid_user_entity_id(&self) -> Option<u32> {
-        (self.client.remote.is_some() || self.common.player.is_some())
-            .then(|| self.own_entity_id() as u32)
+    pub(in crate::game) fn client_bucket_liquid_user_entity_id(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<u32> {
+        (self.client.remote.is_some() || lp.common.pl.player.is_some())
+            .then(|| self.own_entity_id(lp) as u32)
     }
     pub(in crate::game) fn client_projectile_player_uuid(&mut self) -> Option<u128> {
         self.client.remote.as_ref().map(|r| r.profile())
@@ -51,6 +56,7 @@ impl crate::game::ClientGame<'_> {
     /// item (`IItemExtension.canContinueUsing`) may answer either way.
     pub(in crate::game) fn can_continue_using(
         &self,
+        lp: &crate::game::ClientTurn,
         began: &ItemStack,
         held: &ItemStack,
         entity: Option<i32>,
@@ -58,7 +64,7 @@ impl crate::game::ClientGame<'_> {
     ) -> bool {
         let mut can_continue = began.item == held.item;
         if mod_api::__private::item_listens(mod_api::HookId::CanContinueUsing, &began.item) {
-            self.native_can_continue_using(began, held, entity, hand, &mut can_continue);
+            self.native_can_continue_using(lp, began, held, entity, hand, &mut can_continue);
         }
         can_continue
     }
@@ -67,13 +73,14 @@ impl crate::game::ClientGame<'_> {
     /// finished use): only the parts of its item hear it.
     pub(in crate::game) fn stopped_using(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         stack: &ItemStack,
         entity: Option<i32>,
         hand: sunrise_sim::first_person_sim::Hand,
         time_left: i32,
     ) {
         if mod_api::__private::item_listens(mod_api::HookId::OnStopUsing, &stack.item) {
-            self.native_on_stop_using(stack, entity, hand, time_left);
+            self.native_on_stop_using(lp, stack, entity, hand, time_left);
         }
     }
 }

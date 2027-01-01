@@ -118,7 +118,7 @@ pub fn connect(path: &Path) -> io::Result<Stream> {
     if !reply.contains("\"ok\"") {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("the game refused the token: {}", reply.trim()),
+            format!("the game refused the token: {}", reply.trim()), // java-string: sunrise-ctl socket text, not vanilla
         ));
     }
     Ok(Stream::Tcp(stream))
@@ -407,9 +407,9 @@ fn authenticate(stream: &mut Stream, token: &str) -> bool {
     }
     let line = String::from_utf8_lossy(&line);
     let ok = line
-        .trim()
+        .trim() // java-string: sunrise-ctl socket auth line, not vanilla
         .strip_prefix("auth ")
-        .is_some_and(|t| same_token(t.trim(), token));
+        .is_some_and(|t| same_token(t.trim(), token)); // java-string: sunrise-ctl socket auth line, not vanilla
     let reply = if ok {
         r#"{"ok":true}"#
     } else {
@@ -464,6 +464,7 @@ fn serve(stream: Stream, sender: &mpsc::Sender<Request>) {
             return;
         };
         let line = line.trim_end_matches(['\n', '\r']).to_owned();
+        // java-string: sunrise-ctl socket line, not vanilla
         if line.trim().is_empty() {
             continue;
         }
@@ -632,6 +633,7 @@ mod tests {
     fn the_series_cover_every_frame_the_summary_counts() {
         let mut stats = FrameStats::default();
         let span = |name, ms, cpu_ms| crate::spans::Span {
+            lap: false,
             name,
             ms,
             cpu_ms: Some(cpu_ms),

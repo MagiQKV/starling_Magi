@@ -29,9 +29,14 @@ impl mod_api::Hooks for BoundaryMod {
 
 fn capture(
     game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
     key: &AttachmentKey<u32>,
 ) -> Vec<(AttachmentHolder, u32, AttachmentWriteToken)> {
-    let batch = mod_api::AttachmentQueries::capture(game, key).unwrap();
+    let batch = mod_api::AttachmentQueries::capture(
+        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp },
+        key,
+    )
+    .unwrap();
     let query = batch.query(key).unwrap();
     let mut rows = query.iter();
     std::iter::from_fn(|| rows.try_next().unwrap())
@@ -57,55 +62,67 @@ fn current_dimension_capture_and_foreign_residency_validation() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let key = key_slot
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("BoundaryMod registered");
-            VALUE
-                .set(&mut game.world.attachments, Holder::Level, 7)
-                .unwrap();
-            game.native_level_opened(Dim::Overworld);
-            let rows = capture(game, &key);
-            let holder = rows[0].0;
-            let token = rows[0].2.clone();
-            assert_eq!(game.attachment_validate_write(token.clone()), Ok(()));
-            assert_eq!(rows[0].1, 7);
-            let epoch = game.native_lifecycle.epoch().unwrap();
-            let b = AttachmentHolder::Entity(mod_api::EntityRef::new(epoch, 313));
-            let mut local_map = sunrise_mod_runtime::attachments::Attachments::default();
-            VALUE.set(&mut local_map, Holder::Entity(313), 8).unwrap();
-            local_map.bind_index(&game.attachment_indexes[&game.dim], b);
-            let token_b = capture(game, &key)
-                .into_iter()
-                .find_map(|(holder, _, token)| (holder == b).then_some(token))
-                .unwrap();
-            assert_eq!(game.attachment_validate_write(token_b), Ok(()));
-            drop(local_map);
+            game.with_turn(|game, lp| {
+                let key = key_slot
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("BoundaryMod registered");
+                VALUE
+                    .set(&mut lp.common.lv.world.attachments, Holder::Level, 7)
+                    .unwrap();
+                game.native_level_opened(lp, Dim::Overworld);
+                let rows = capture(game, lp, &key);
+                let holder = rows[0].0;
+                let token = rows[0].2.clone();
+                assert_eq!(
+                    game.attachment_validate_write(&lp.common, token.clone()),
+                    Ok(())
+                );
+                assert_eq!(rows[0].1, 7);
+                let epoch = game.native_lifecycle.epoch().unwrap();
+                let b = AttachmentHolder::Entity(mod_api::EntityRef::new(
+                    epoch,
+                    mod_api::EntityId::new(313).unwrap(),
+                    mod_api::Incarnation::ENTITY,
+                ));
+                let mut local_map = sunrise_mod_runtime::attachments::Attachments::default();
+                VALUE.set(&mut local_map, Holder::Entity(313), 8).unwrap();
+                local_map.bind_index(&game.attachment_indexes[&lp.common.lv.dim()], b);
+                let token_b = capture(game, lp, &key)
+                    .into_iter()
+                    .find_map(|(holder, _, token)| (holder == b).then_some(token))
+                    .unwrap();
+                assert_eq!(game.attachment_validate_write(&lp.common, token_b), Ok(()));
+                drop(local_map);
 
-            let foreign = Arc::new(Mutex::new(AttachmentIndex::default()));
-            let mut foreign_map = sunrise_mod_runtime::attachments::Attachments::default();
-            VALUE.set(&mut foreign_map, Holder::Level, 99).unwrap();
-            foreign_map.bind_index(&foreign, holder);
-            let original = game
-                .attachment_indexes
-                .insert(Dim::Overworld, foreign)
-                .unwrap();
-            assert_eq!(
-                game.attachment_validate_write(token.clone()),
-                Err(AttachmentRowError::StaleHolder)
-            );
-            assert_eq!(capture(game, &key)[0].1, 99);
-            game.attachment_indexes.insert(Dim::Overworld, original);
-            assert_eq!(game.attachment_validate_write(token.clone()), Ok(()));
+                let foreign = Arc::new(Mutex::new(AttachmentIndex::default()));
+                let mut foreign_map = sunrise_mod_runtime::attachments::Attachments::default();
+                VALUE.set(&mut foreign_map, Holder::Level, 99).unwrap();
+                foreign_map.bind_index(&foreign, holder);
+                let original = game
+                    .attachment_indexes
+                    .insert(Dim::Overworld, foreign)
+                    .unwrap();
+                assert_eq!(
+                    game.attachment_validate_write(&lp.common, token.clone()),
+                    Err(AttachmentRowError::StaleHolder)
+                );
+                assert_eq!(capture(game, lp, &key)[0].1, 99);
+                game.attachment_indexes.insert(Dim::Overworld, original);
+                assert_eq!(
+                    game.attachment_validate_write(&lp.common, token.clone()),
+                    Ok(())
+                );
 
-            game.dim = Dim::Nether;
-            assert!(capture(game, &key).is_empty());
-            assert_eq!(
-                game.attachment_validate_write(token),
-                Err(AttachmentRowError::StaleHolder)
-            );
-            game.dim = Dim::Overworld;
+                game.adopt_level_dim(lp, Dim::Nether).unwrap();
+                assert!(capture(game, lp, &key).is_empty());
+                assert_eq!(
+                    game.attachment_validate_write(&lp.common, token),
+                    Err(AttachmentRowError::StaleHolder)
+                );
+                game.adopt_level_dim(lp, Dim::Overworld).unwrap();
+            });
         });
     });
 }

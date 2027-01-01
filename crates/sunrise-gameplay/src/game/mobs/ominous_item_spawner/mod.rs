@@ -3,10 +3,26 @@
 //! 60 to 120 ticks, then falls as an item or is fired straight down as a
 //! projectile (`spawnItem`). Saved with its chunk's entities (persist.rs).
 use crate::game::ServerGame;
-use crate::game::server_side::lan_entities::{advance_entity_id_counter, commit_next_entity_id};
-use sunrise_core::geometry::Vec3;
+use crate::game::server_side::entity_io::capture_unknown_on_load;
+use crate::game::server_side::lan_entities::commit_next_entity_id;
+use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_gameplay_common::game::ominous_item_spawner_common::OminousItemSpawner;
 use sunrise_items::items::ItemStack;
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase, RemovalReason},
+    classes_generated::OminousItemSpawnerC,
+    cold::ColdBase,
+    key::EntityKey,
+    synced::family_slots::FamilySynced,
+};
+
+/// Top-level keys an `OminousItemSpawner` owns on load beyond the shared base keys.
+const OMINOUS_SPAWNER_KEYS: &[&str] = &[
+    "item",
+    "spawn_item_after_ticks",
+    "invulnerable_time",
+    "Team",
+];
 
 /// `TICKS_BEFORE_ABOUT_TO_SPAWN_SOUND`.
 pub(in crate::game) const ABOUT_TO_SPAWN: i64 = 36;
@@ -35,37 +51,41 @@ pub(in crate::game::server_side) fn block(p: [f64; 3]) -> [i32; 3] {
     p.map(|v| v.floor() as i32)
 }
 
+/// `OminousItemSpawner`'s 0.25 x 0.25 box at `at`.
+fn spawner_bounds(at: Vec3) -> Aabb {
+    Aabb::new(
+        Vec3::new(at.x - 0.125, at.y, at.z - 0.125),
+        Vec3::new(at.x + 0.125, at.y + 0.25, at.z + 0.125),
+    )
+}
+
 impl ServerGame<'_> {
     /// `OminousItemSpawner.create` added at `position`.
-    pub fn add_ominous_item_spawner(&mut self, item: ItemStack, position: [f64; 3], delay: i32) {
-        advance_entity_id_counter(&mut self.server.next_entity);
-        self.common
-            .entities
-            .ominous_spawners
-            .push(OminousItemSpawner {
-                attachment_lifetime: Default::default(),
-                join: Default::default(),
-                id: self.server.next_entity,
-                item,
-                position,
-                spawn_item_after: i64::from(delay),
-                tick_count: 0,
-                fire_ticks: 0,
-                synced_fire: false,
-                has_visual_fire: false,
-                uuid: sunrise_sim::save::random_uuid(),
-                raw: None,
-            });
+    pub fn add_ominous_item_spawner(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        item: ItemStack,
+        position: [f64; 3],
+        delay: i32,
+    ) {
+        let id = self.take_entity_id();
+        let uuid = sunrise_sim::save::random_uuid();
+        let body = OminousItemSpawner {
+            attachment_lifetime: Default::default(),
+            item,
+            spawn_item_after: i64::from(delay),
+            tick_count: 0,
+            uuid,
+            raw: None,
+        };
+        self.spawn_ominous_spawner(lp, (id, uuid), position, body);
     }
     /// A saved spawner, as `readAdditionalSaveData` leaves it: its tick
     /// count starts again from 0.
-    pub fn load_ominous_item_spawner(&mut self, tag: sunrise_core::nbt::Tag) {
-        self.load_ominous_item_spawner_transferred(tag, None);
-    }
-    pub(in crate::game::server_side) fn load_ominous_item_spawner_transferred(
+    pub fn load_ominous_item_spawner(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         mut tag: sunrise_core::nbt::Tag,
-        transferred: Option<super::entity_initialization::TransferredEntityState>,
     ) {
         let Some((item, at, spawn_item_after)) =
             sunrise_sim::entity_nbt::ominous_item_spawner_from_nbt(&tag)
@@ -74,130 +94,180 @@ impl ServerGame<'_> {
         };
         let id = commit_next_entity_id(&mut self.server.next_entity);
         let saved = sunrise_sim::entity_nbt::uuid(&tag);
+        let uuid = saved.unwrap_or_else(sunrise_sim::save::random_uuid);
         // Its saved UUID and the attachments saved under it (#7398).
-        if let Some(state) = transferred {
-            self.adopt_transferred_entity_state(id, state);
-        }
-        self.remember_uuid(id, saved, &tag);
+        self.remember_uuid(lp, id, Some(uuid), &tag);
         // Entity.load's `setYRot`, `setXRot`, and `setRot`; the save writes the rotation back from this tag.
         let rotation = sunrise_sim::entity_nbt::loaded_rotation(&tag);
         if let sunrise_core::nbt::Tag::Compound(map) = &mut tag {
             map.insert("Rotation".into(), sunrise_sim::save::floats(&rotation));
         }
-        let uuid = self.uuid_for(id);
         let fire_ticks = sunrise_sim::entity_nbt::fire_ticks_from_nbt(&tag);
         let has_visual_fire = sunrise_sim::entity_nbt::flag(&tag, "HasVisualFire");
-        self.common
-            .entities
-            .ominous_spawners
-            .push(OminousItemSpawner {
-                attachment_lifetime: Default::default(),
-                join: Default::default(),
-                id,
-                item,
-                position: [at.x, at.y, at.z],
-                spawn_item_after,
-                tick_count: 0,
-                fire_ticks,
-                synced_fire: false,
+        let mut cold = ColdBase::new();
+        capture_unknown_on_load(&tag, OMINOUS_SPAWNER_KEYS, &mut cold);
+        let body = OminousItemSpawner {
+            attachment_lifetime: Default::default(),
+            item,
+            spawn_item_after,
+            tick_count: 0,
+            uuid,
+            raw: Some(Box::new(tag)),
+        };
+        let Some(key) =
+            self.spawn_ominous_spawner_with_cold(lp, (id, uuid), [at.x, at.y, at.z], body, cold)
+        else {
+            return;
+        };
+        let mut edit = self.edit_server(lp);
+        if let Some((mut actor, _)) = edit.turn_view(key) {
+            actor.set_rotation(rotation[0], rotation[1]);
+            actor.set_fire_ticks(fire_ticks);
+            actor.flags_mut().set(
+                sunrise_sim::store::base::BaseFlags::HAS_VISUAL_FIRE,
                 has_visual_fire,
-                uuid,
-                raw: Some(Box::new(tag)),
-            });
+            );
+        }
     }
-    #[inline(always)]
-    fn with_lifted_ominous_spawners<R>(
+    /// Files `body` in the store and the spawner column as entity `id` at `at`.
+    fn spawn_ominous_spawner(
         &mut self,
-        order: sunrise_sim::join_seq::RestoreOrder,
-        work: impl FnOnce(&mut Self, &mut sunrise_sim::join_seq::ResidentList<OminousItemSpawner>) -> R,
-    ) -> R {
-        let mut spawners = self.common.entities.ominous_spawners.lift();
-        let result = work(self, &mut spawners);
-        self.common
-            .entities
-            .ominous_spawners
-            .restore(spawners, order);
-        result
+        lp: &mut crate::game::server_side::ServerTurn,
+        entity: (u32, [i32; 4]),
+        at: [f64; 3],
+        body: OminousItemSpawner,
+    ) -> Option<EntityKey> {
+        let key = self.spawn_ominous_spawner_with_cold(lp, entity, at, body, ColdBase::new())?;
+        self.lan_add_joined(lp, key);
+        Some(key)
+    }
+    /// `spawn_ominous_spawner` keeping the unknown saved keys a loaded spawner carried in `cold`.
+    fn spawn_ominous_spawner_with_cold(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        (id, uuid): (u32, [i32; 4]),
+        at: [f64; 3],
+        body: OminousItemSpawner,
+        cold: ColdBase,
+    ) -> Option<EntityKey> {
+        let entity_id = mod_api::EntityId::new(id)?;
+        let position = Vec3::new(at[0], at[1], at[2]);
+        let mut base = EntityBase::new(
+            entity_id,
+            mod_api::__private::entity_types::OMINOUS_ITEM_SPAWNER,
+            uuid,
+            position,
+            DEFAULT_MAX_AIR,
+        );
+        crate::game::server_side::entity_io::set_constructed_no_physics(&mut base);
+        let mut edit = self.edit_server_tx(lp);
+        let key = edit
+            .spawn(base, cold, spawner_bounds(position), true)
+            .ok()?;
+        edit.commit()?;
+        let stack = (&*body.item.item != "minecraft:air").then(|| body.item.clone());
+        let assign = self.display_item_assign(&stack);
+        lp.common.lv.bodies.ominous_spawners.insert(key, body);
+        self.with_synced(lp, key, |s, _| {
+            if let Some(mut view) = FamilySynced::<_, OminousItemSpawnerC>::of(s) {
+                let _ = view.assign(OminousItemSpawnerC::DATA_ITEM, assign);
+            }
+        });
+        self.sync_family_slots(lp, key);
+        self.native_joins_flush(lp, false, 0);
+        Some(key)
+    }
+    /// `Entity.discard` of the spawner `key`: out of the store and its column, its tables forgotten.
+    fn remove_spawner_key(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
+            return;
+        };
+        let id = base.id.get();
+        crate::game::record_departure!(
+            lp.common.lv.dim(),
+            id,
+            "minecraft:ominous_item_spawner",
+            Some("discarded")
+        );
+        self.edit_server(lp).remove(key, RemovalReason::Discarded);
+        lp.common.lv.bodies.ominous_spawners.remove(key);
+        self.forget_finished_spawner(lp, id);
+        self.native_entity_left(lp, id);
     }
 
-    /// Every item spawner's tick: `commonTick`'s count, `tickServer` (the
-    /// warning sound, then the item) and `tickClient` (particles every 5
-    /// game ticks).
-    pub fn tick_ominous_item_spawners(&mut self) {
-        // ServerLevel.tick: only entities in entity-ticking chunks that joined before the pass tick.
-        let ticking = self.entity_ticking_area();
-        let through = self.server.ticked_entities_through;
-        self.with_lifted_ominous_spawners(
-            sunrise_sim::join_seq::RestoreOrder::SurvivorsFirst,
-            |game, spawners| {
-                #[cfg(any(test, feature = "test-support"))]
-                crate::game::server_side::entity_server::taken_pass_tests::after_take(game);
-                #[cfg(feature = "state-digest")]
-                let dim = game.common.dim;
-                spawners.retain_mut(|s| {
-                    if s.id > through
-                        || !ticking(s.position[0].floor() as i32, s.position[2].floor() as i32)
-                    {
-                        return true;
-                    }
-                    crate::game::record_turn!(dim, s.id, "minecraft:ominous_item_spawner", None);
-                    // Entity.baseTick: the spawner burns down; its hurt does nothing.
-                    if s.fire_ticks > 0 {
-                        s.fire_ticks -= 1;
-                    }
-                    s.synced_fire = s.fire_ticks > 0 || s.has_visual_fire;
-                    s.tick_count += 1;
-                    let at = block(s.position);
-                    let center = at.map(|v| f64::from(v) + 0.5);
-                    if s.tick_count == s.spawn_item_after - ABOUT_TO_SPAWN {
-                        game.server_play_sound_on(
-                            6,
-                            "minecraft:block.trial_spawner.about_to_spawn_item",
-                            center,
-                            1.0,
-                            1.0,
-                        );
-                    }
-                    if s.tick_count >= s.spawn_item_after {
-                        game.spawn_ominous_item(s);
-                        let keep = game.forget_finished_spawner(s.id);
-                        if !keep {
-                            crate::game::record_departure!(
-                                dim,
-                                s.id,
-                                "minecraft:ominous_item_spawner",
-                                Some("discarded")
-                            );
-                        }
-                        return keep;
-                    }
-                    true
-                });
-            },
-        );
+    /// `OminousItemSpawner.tick` for the spawner `key`: `baseTick`'s fire, `commonTick`'s count, `tickServer` (the warning sound, then the item).
+    pub fn tick_ominous_spawner_body(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) -> sunrise_game_data::Result<()> {
+        self.burn_down_inert(lp, key);
+        let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
+            return Ok(());
+        };
+        let p = base.position();
+        let position = [p.x, p.y, p.z];
+        let Some(s) = lp.common.lv.bodies.ominous_spawners.get_mut(key) else {
+            return Ok(());
+        };
+        s.tick_count += 1;
+        let (count, after) = (s.tick_count, s.spawn_item_after);
+        if count == after - ABOUT_TO_SPAWN {
+            let center = block(position).map(|v| f64::from(v) + 0.5);
+            self.server_play_sound_on(
+                6,
+                "minecraft:block.trial_spawner.about_to_spawn_item",
+                center,
+                1.0,
+                1.0,
+            );
+        }
+        if count >= after {
+            let Some(item) = lp
+                .common
+                .lv
+                .bodies
+                .ominous_spawners
+                .get(key)
+                .map(|s| s.item.clone())
+            else {
+                return Ok(());
+            };
+            self.spawn_ominous_item(lp, &item, position);
+            self.remove_spawner_key(lp, key);
+        }
+        Ok(())
     }
     /// `spawnItem`: a projectile shot down, or an item entity; level event
     /// 3021 and the entity_place game event.
-    pub(in crate::game::server_side) fn spawn_ominous_item(&mut self, s: &OminousItemSpawner) {
+    pub(in crate::game::server_side) fn spawn_ominous_item(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        item: &ItemStack,
+        p: [f64; 3],
+    ) {
         // An empty item spawns nothing, and no event marks it.
-        if &*s.item.item == "minecraft:air" {
+        if &*item.item == "minecraft:air" {
             return;
         }
-        let at = block(s.position);
-        let p = s.position;
-        match projectile(&s.item.item) {
+        let at = block(p);
+        match projectile(&item.item) {
             Some((power, uncertainty, event)) => {
                 if let Some(event) = event {
-                    self.server_level_event_at(event, at, 0);
+                    self.server_level_event_at(lp, event, at, 0);
                 }
                 let from = Vec3::new(p[0], p[1], p[2]);
-                self.shoot_projectile_item(from, [0.0, -1.0, 0.0], &s.item, power, uncertainty);
+                self.shoot_projectile_item(lp, from, [0.0, -1.0, 0.0], item, power, uncertainty);
             }
             None => {
-                self.spawn_item_own(s.item.clone(), p, 0);
+                self.spawn_item_own(lp, item.clone(), p, 0);
             }
         }
-        self.server_level_event_at(3021, at, 1);
-        self.post_block_game_event("minecraft:entity_place", at, None, None);
+        self.server_level_event_at(lp, 3021, at, 1);
+        self.post_block_game_event(lp, "minecraft:entity_place", at, None, None);
     }
 }

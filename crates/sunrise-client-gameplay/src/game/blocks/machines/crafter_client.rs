@@ -6,14 +6,21 @@ pub(in crate::game) const RESULT_SLOT: usize = 309;
 
 impl crate::game::ClientGame<'_> {
     /// The grid's current recipe result (`CrafterMenu.refreshRecipeResult`).
-    pub(in crate::game) fn crafter_result(&self) -> Option<ItemStack> {
-        let key = self.common.container?;
-        let c = self.common.crafter_at(key)?;
+    pub(in crate::game) fn crafter_result(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<ItemStack> {
+        let key = lp.common.pl.container?;
+        let c = self.common.crafter_at(&lp.common, key)?;
         self.recipes().craft(&self.common.loop_context, &c.items, 3)
     }
     /// `CrafterMenu` slot layout: the grid at (26, 17), the result at (134, 35).
-    pub(in crate::game) fn crafter_slot_position(&self, i: usize) -> Option<(f32, f32)> {
-        if !self.common.crafter_open() {
+    pub(in crate::game) fn crafter_slot_position(
+        &self,
+        lp: &crate::game::ClientTurn,
+        i: usize,
+    ) -> Option<(f32, f32)> {
+        if !self.common.crafter_open(&lp.common) {
             return None;
         }
         match i {
@@ -26,11 +33,18 @@ impl crate::game::ClientGame<'_> {
         }
     }
     /// `CrafterScreen`'s background, disabled slots, powered arrow, and centred title.
-    pub(in crate::game) fn draw_crafter_screen(&self, batch: &mut HudBatch, ox: f32, oy: f32) {
-        let Some(c) = self
+    pub(in crate::game) fn draw_crafter_screen(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+        ox: f32,
+        oy: f32,
+    ) {
+        let Some(c) = lp
             .common
+            .pl
             .container
-            .and_then(|k| self.common.crafter_at(k))
+            .and_then(|k| self.common.crafter_at(&lp.common, k))
         else {
             return;
         };
@@ -48,14 +62,19 @@ impl crate::game::ClientGame<'_> {
         // The background goes first, then the labels, then the slot decorations.
         let (background, rest) = draws.split_at(2.min(draws.len()));
         self.paint_screen(batch, ox, oy, background, true);
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         let atlas = &self.client.gui.atlas;
         let grey = rgba(64, 64, 64, 255);
         // A server's crafter menu has the title it was given.
         let title = self.remote_menu_title().unwrap_or_else(|| {
-            sunrise_game_data::text::Text::literal(
-                self.container_title(self.translate_with_fallback("container.crafter", "Crafter")),
-            )
+            sunrise_game_data::text::Text::literal(self.container_title(
+                lp,
+                self.translate_with_fallback("container.crafter", "Crafter"),
+            ))
             .resolve_legacy()
         });
         crate::game::screen_info::name_container(|| title.plain());
@@ -73,22 +92,33 @@ impl crate::game::ClientGame<'_> {
         self.paint_screen(batch, ox, oy, rest, true);
     }
     /// `gui.togglable_slot` over an empty, enabled grid slot.
-    pub(in crate::game::client_side) fn crafter_tooltip(&self, slot: usize) -> Option<String> {
-        let c = self
+    pub(in crate::game::client_side) fn crafter_tooltip(
+        &self,
+        lp: &crate::game::ClientTurn,
+        slot: usize,
+    ) -> Option<String> {
+        let c = lp
             .common
+            .pl
             .container
-            .and_then(|k| self.common.crafter_at(k))?;
+            .and_then(|k| self.common.crafter_at(&lp.common, k))?;
         let i = slot.checked_sub(300).filter(|i| *i < 9)?;
-        (self.common.carried.is_none()
+        (lp.common.pl.carried.is_none()
             && c.items[i].is_none()
             && !c.disabled[i]
-            && !self.common.spectator())
+            && !self.common.spectator(&lp.common))
         .then(|| self.translate_with_fallback("gui.togglable_slot", "Click to disable slot"))
     }
     /// A click in the crafter menu: `CrafterMenu` on the verified menu engine.
     #[allow(dead_code)]
-    pub(in crate::game) fn crafter_click(&mut self, slot: usize, shift: bool, right: bool) -> bool {
-        if !self.common.crafter_open() {
+    pub(in crate::game) fn crafter_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        slot: usize,
+        shift: bool,
+        right: bool,
+    ) -> bool {
+        if !self.common.crafter_open(&lp.common) {
             return false;
         }
         let input = if shift {
@@ -96,7 +126,7 @@ impl crate::game::ClientGame<'_> {
         } else {
             sunrise_sim::menu::Input::Pickup
         };
-        self.click_open_inventory(Some(slot), i32::from(right), input);
+        self.click_open_inventory(lp, Some(slot), i32::from(right), input);
         true
     }
     /// `CrafterScreen.slotClicked`: an empty grid slot is enabled by a click
@@ -104,19 +134,24 @@ impl crate::game::ClientGame<'_> {
     /// click with nothing carried; the menu then gets the click itself.
     pub(in crate::game) fn crafter_slot_clicked(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         slot: usize,
         button: i32,
         input: sunrise_sim::menu::Input,
     ) {
         use sunrise_sim::menu::Input;
-        if !self.common.crafter_open() || !(300..309).contains(&slot) || self.common.spectator() {
+        if !self.common.crafter_open(&lp.common)
+            || !(300..309).contains(&slot)
+            || self.common.spectator(&lp.common)
+        {
             return;
         }
         let i = slot - 300;
-        let Some(c) = self
+        let Some(c) = lp
             .common
+            .pl
             .container
-            .and_then(|k| self.common.crafter_at(k))
+            .and_then(|k| self.common.crafter_at(&lp.common, k))
         else {
             return;
         };
@@ -126,14 +161,14 @@ impl crate::game::ClientGame<'_> {
         let disabled = c.disabled[i];
         let enable = match input {
             Input::Pickup if disabled => Some(true),
-            Input::Pickup if self.common.carried.is_none() => Some(false),
+            Input::Pickup if lp.common.pl.carried.is_none() => Some(false),
             Input::Swap if disabled => usize::try_from(button)
                 .ok()
                 .and_then(|b| {
                     if b == 40 {
-                        Some(&self.common.offhand)
+                        Some(&lp.common.pl.offhand)
                     } else {
-                        self.common.inventory.get(b)
+                        lp.common.pl.inventory.get(b)
                     }
                 })
                 .is_some_and(Option::is_some)
@@ -144,7 +179,7 @@ impl crate::game::ClientGame<'_> {
             return;
         };
         // ServerboundContainerSlotStateChangedPacket: CrafterBlockEntity.setSlotState.
-        self.menu_session(|menu, _, _| {
+        self.menu_session(lp, |menu, _, _| {
             menu.set_slot_state(i, enabled);
             Some(true)
         });
@@ -154,16 +189,17 @@ impl crate::game::ClientGame<'_> {
             .as_ref()
             .and_then(|r| r.menu.as_ref().cloned())
         {
-            self.send(S::ContainerSlotStateChanged(
-                play::ContainerSlotStateChanged {
+            self.send(
+                lp,
+                S::ContainerSlotStateChanged(play::ContainerSlotStateChanged {
                     slot: i as i32,
                     container,
                     enabled,
-                },
-            ));
+                }),
+            );
         }
         let pitch = if enabled { 1.0 } else { 0.75 };
-        self.play_audio("minecraft:ui.button.click", None, 0.4, pitch);
+        self.play_audio(lp, "minecraft:ui.button.click", None, 0.4, pitch);
     }
 }
 

@@ -29,6 +29,7 @@ pub mod scoreboard;
 pub mod snbt;
 pub mod sound_source;
 pub mod suggestion;
+pub mod tags;
 pub mod text;
 pub mod top_k;
 pub mod uuid;

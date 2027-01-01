@@ -139,6 +139,12 @@ pub struct Manifest {
     /// The content API line; the tool writes it into the packed package. Absent, it is [`API`].
     #[serde(default = "api")]
     pub api: String,
+    /// The game line the package was built for (`"26.3"`), the SDK's `build.game`: `cargo
+    /// sunrise-mod build` writes it into every package. The game refuses a package of another
+    /// line before reading its content ([`check_game_line`]); absent, it is a legacy untagged
+    /// package. A `[native]` mod's own `game` must agree with it when both are given.
+    #[serde(default)]
+    pub game: Option<String>,
     #[serde(default)]
     pub side: Side,
     /// What the mod adds, as the Mods screen and the registry list it; the tool writes it into the
@@ -591,6 +597,84 @@ pub fn game(value: &str) -> bool {
     !value.is_empty()
 }
 
+/// The one game line that ever shipped `.smod` packages with no top-level `game`: such a package
+/// is read as made for it (with a warning) when the game runs this line, and refused on any other.
+pub const LEGACY_UNTAGGED_LINE: &str = "26.3";
+
+/// Whether `value` is a well-formed game line: the canonical `<mc>` grammar used across the
+/// release tools, launcher and SDK (`"26.3"`, `"26.4"`, `"26.4.1"`), matching
+/// `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$`.
+pub fn game_line(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let patch = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let is_component = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s.len() == 1 || !s.starts_with('0'))
+    };
+    is_component(major) && is_component(minor) && patch.is_none_or(is_component)
+}
+
+/// How a package's declared game line fits the running one, when it fits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameLineFit {
+    /// The package declares the running line.
+    Declared,
+    /// The package declares none: a legacy package, accepted only on [`LEGACY_UNTAGGED_LINE`].
+    LegacyUntagged,
+}
+
+/// Fail closed on a package for another game line, before any of its content is read. `declared`
+/// is the manifest's top-level `game`; `running_line` is the game's (`VERSION_ID` in production).
+/// A package that declares a line must declare the running one; one that declares none is a legacy
+/// package, accepted only when the running line is [`LEGACY_UNTAGGED_LINE`].
+pub fn check_game_line(declared: Option<&str>, running_line: &str) -> Result<GameLineFit, String> {
+    match declared {
+        Some(line) if line == running_line => Ok(GameLineFit::Declared),
+        Some(line) => Err(format!(
+            "{MANIFEST}: this mod is for game {line}, but the running game is {running_line}; install the build of this mod made for {running_line}"
+        )),
+        None if running_line == LEGACY_UNTAGGED_LINE => Ok(GameLineFit::LegacyUntagged),
+        None => Err(format!(
+            "{MANIFEST}: this mod declares no game line, and the running game is {running_line}: only a package made for {LEGACY_UNTAGGED_LINE} may omit the top-level `game` field; rebuild the mod with `cargo sunrise-mod build`, which writes it"
+        )),
+    }
+}
+
+/// Warn once per mod and version that its package is a legacy one with no `game` line: the game
+/// reads a package many times, and one line each time would bury the log.
+fn warn_legacy_untagged(id: &str, version: &semver::Version) {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let logged = log::log_enabled!(log::Level::Warn);
+    if first_logged_warning(&mut warned, logged, format!("{id} {version}")) {
+        log::warn!(
+            "mod {id} {version}: the package declares no game line; reading it as made for game {LEGACY_UNTAGGED_LINE}. Rebuild it with `cargo sunrise-mod build` to write it"
+        );
+    }
+}
+
+/// Whether `key`'s warning is due: a read before the logger is up (the startup dependency scan) records nothing, so the real load still logs it.
+fn first_logged_warning(
+    warned: &mut std::collections::BTreeSet<String>,
+    logged: bool,
+    key: String,
+) -> bool {
+    logged && warned.insert(key)
+}
+
 /// Whether a source pin is an exact lowercase Git object id.
 pub fn revision(value: &str) -> bool {
     value.len() == 40
@@ -673,11 +757,14 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
         return format!("{MANIFEST}: the field {field} is missing{at}; add {example}");
     }
     if let Some(field) = quoted("unknown field `") {
+        // A hint is at most two edits away, so skip keys whose length differs by more.
+        let length = field.chars().count();
         let nearest = message
             .split("expected ")
             .nth(1)
             .into_iter()
             .flat_map(|list| list.split('`').skip(1).step_by(2))
+            .filter(|key| length.abs_diff(key.chars().count()) <= 2)
             .map(|key| (edit_distance(&field, key), key))
             .min()
             .filter(|(distance, key)| *distance <= (key.len() / 3).clamp(1, 2));
@@ -834,6 +921,22 @@ impl Manifest {
         m.validate().map_err(PackageReadError::Message)
     }
 
+    /// Whether the game running `running_line` may load this package, from its manifest alone.
+    /// A content-only package must fit ([`check_game_line`]); a native one is held to its
+    /// `[native] game` and build identity where it is linked, so it is refused here only when it
+    /// declares another top-level line, and a missing line is not news (nor a built-in's: it ships
+    /// with the game).
+    pub fn check_game(&self, running_line: &str) -> Result<GameLineFit, String> {
+        if (self.native.is_some() || self.builtin) && self.game.is_none() {
+            return Ok(GameLineFit::Declared);
+        }
+        let fit = check_game_line(self.game.as_deref(), running_line)?;
+        if fit == GameLineFit::LegacyUntagged {
+            warn_legacy_untagged(&self.id, &self.version);
+        }
+        Ok(fit)
+    }
+
     fn validate(self) -> Result<Self, String> {
         let m = self;
         Internal::check_all(&m.internals)?;
@@ -850,6 +953,22 @@ impl Manifest {
             return Err(format!(
                 "{MANIFEST}: a content mod has no code, so no [runtime]"
             ));
+        }
+        if let Some(line) = &m.game {
+            if !game_line(line) {
+                return Err(format!(
+                    "{MANIFEST}: game {line:?} is not a game line; write the game version the mod is built for, such as game = \"{}\"",
+                    sunrise_core::version::VERSION_ID
+                ));
+            }
+            if let Some(native) = &m.native
+                && native.game != *line
+            {
+                return Err(format!(
+                    "{MANIFEST}: game = {line:?} disagrees with [native] game = {:?}; a mod is built for one game line, make them the same",
+                    native.game
+                ));
+            }
         }
         if RESERVED_IDS.contains(&m.id.as_str()) {
             return Err(format!(
@@ -1244,15 +1363,39 @@ impl Package {
         Self::read_detailed(path).map_err(|error| error.to_string())
     }
 
+    /// [`Package::read`] for the game running `running_line`: a package for another line is
+    /// refused as soon as its manifest is read, before its content is. Tools that only inspect
+    /// packages use [`Package::read`].
+    pub fn read_for_line(path: &Path, running_line: &str) -> Result<Self, String> {
+        Self::read_detailed_for(path, Some(running_line)).map_err(|error| error.to_string())
+    }
+
+    /// [`Package::read_for_line`] for the line this game implements.
+    pub fn read_for_game(path: &Path) -> Result<Self, String> {
+        Self::read_for_line(path, sunrise_core::version::VERSION_ID)
+    }
+
     /// Read a flat `.smod` or project folder, preserving structured refusals (such as
     /// [`PackageReadError::NativeStateLayout`]) for callers that inspect or localize them at
     /// their presentation boundary.
     pub fn read_detailed(path: &Path) -> Result<Self, PackageReadError> {
+        Self::read_detailed_for(path, None)
+    }
+
+    /// [`Package::read_detailed`], also holding the manifest to `running_line` when one is given.
+    fn read_detailed_for(
+        path: &Path,
+        running_line: Option<&str>,
+    ) -> Result<Self, PackageReadError> {
         let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         let mut icon = None;
         let mut has_cargo = false;
         let mut has_source = false;
         let manifest = if metadata.is_dir() {
+            // Held to the running line first, so a broken icon or content file cannot mask a mismatch.
+            let held = running_line
+                .map(|line| Self::read_folder_manifest(path, Some(line)))
+                .transpose()?;
             if std::fs::symlink_metadata(path.join("Cargo.toml")).is_ok() {
                 check_folder_file(path, "Cargo.toml")?;
                 has_cargo = true;
@@ -1285,9 +1428,10 @@ impl Package {
             for (name, _) in crate::content::folder_files(path)? {
                 check_folder_file(path, &name)?;
             }
-            let file =
-                std::fs::File::open(path.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
-            Manifest::read_detailed(file)?
+            match held {
+                Some(manifest) => manifest,
+                None => Self::read_folder_manifest(path, None)?,
+            }
         } else {
             if !metadata.is_file() {
                 return Err(
@@ -1296,7 +1440,7 @@ impl Package {
             }
             let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
             let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-            return Self::read_zip_detailed(&mut zip);
+            return Self::read_zip_detailed_for(&mut zip, running_line);
         };
         if has_cargo != manifest.native.is_some() || has_source != has_cargo {
             return Err("[native] and Rust source must be declared together".into());
@@ -1304,6 +1448,42 @@ impl Package {
         let package = Package { manifest, icon };
         package.check_runtime_layout(&crate::content::runtime_folder_files(path)?)?;
         Ok(package)
+    }
+
+    /// A project folder's manifest, held to `running_line` when one is given.
+    fn read_folder_manifest(
+        path: &Path,
+        running_line: Option<&str>,
+    ) -> Result<Manifest, PackageReadError> {
+        check_folder_file(path, MANIFEST)?;
+        let file =
+            std::fs::File::open(path.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
+        let manifest = Manifest::read_detailed(file)?;
+        if let Some(line) = running_line {
+            manifest.check_game(line)?;
+        }
+        Ok(manifest)
+    }
+
+    /// An archive's manifest, held to `running_line` when one is given.
+    fn read_zip_manifest<R: Read + std::io::Seek>(
+        zip: &mut zip::ZipArchive<R>,
+        running_line: Option<&str>,
+    ) -> Result<Manifest, PackageReadError> {
+        let mut entry = zip
+            .by_name(MANIFEST)
+            .map_err(|e| format!("{MANIFEST}: {e}"))?;
+        let mode = entry.unix_mode().unwrap_or_default();
+        check_file(MANIFEST, mode, || Ok(&mut entry)).map_err(|e| e.to_string())?;
+        drop(entry);
+        let entry = zip
+            .by_name(MANIFEST)
+            .map_err(|e| format!("{MANIFEST}: {e}"))?;
+        let manifest = Manifest::read_detailed(entry)?;
+        if let Some(line) = running_line {
+            manifest.check_game(line)?;
+        }
+        Ok(manifest)
     }
 
     /// Read an archive: its manifest, icon, content files and uses table, and the `runtime/` files
@@ -1321,11 +1501,23 @@ impl Package {
     pub fn read_zip_detailed<R: Read + std::io::Seek>(
         zip: &mut zip::ZipArchive<R>,
     ) -> Result<Self, PackageReadError> {
+        Self::read_zip_detailed_for(zip, None)
+    }
+
+    /// [`Package::read_zip_detailed`], also holding the manifest to `running_line` when one is
+    /// given: the manifest is then read and checked first, before any other entry is opened.
+    fn read_zip_detailed_for<R: Read + std::io::Seek>(
+        zip: &mut zip::ZipArchive<R>,
+        running_line: Option<&str>,
+    ) -> Result<Self, PackageReadError> {
         let mut icon = None;
         let mut uses = false;
         let mut runtime = Vec::new();
         let mut resources = Vec::new();
         let mut names = std::collections::HashSet::new();
+        let held = running_line
+            .map(|line| Self::read_zip_manifest(zip, Some(line)))
+            .transpose()?;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
             let name = entry.name().map_err(|e| e.to_string())?.into_owned();
@@ -1377,13 +1569,11 @@ impl Package {
                 resources.push((name, entry.size()));
             }
         }
-        let entry = zip
-            .by_name(MANIFEST)
-            .map_err(|e| format!("{MANIFEST}: {e}"))?;
-        let package = Package {
-            manifest: Manifest::read_detailed(entry)?,
-            icon,
+        let manifest = match held {
+            Some(manifest) => manifest,
+            None => Self::read_zip_manifest(zip, None)?,
         };
+        let package = Package { manifest, icon };
         if package.manifest.builtin {
             return Err("a built-in mod cannot be packaged as a .smod archive".into());
         }
@@ -2191,6 +2381,16 @@ capabilities = ["registries"]
         assert!(typo.contains("did you mean `version`?"), "{typo}");
         let far = Manifest::parse(&format!("{EXAMPLE}zzzzzzzz = 1\n")).unwrap_err();
         assert!(!far.contains("did you mean"), "{far}");
+    }
+
+    #[test]
+    fn a_huge_unknown_field_is_refused_without_a_hint() {
+        let huge = Manifest::parse(&format!("{EXAMPLE}{} = 1\n", "x".repeat(1 << 20))).unwrap_err();
+        assert!(
+            huge.starts_with(&format!("{MANIFEST}: unknown field")),
+            "{huge:.80}"
+        );
+        assert!(!huge.contains("did you mean"), "{huge:.80}");
     }
 
     #[test]
@@ -3215,5 +3415,194 @@ issues = \"http://example.org/issues\"
         // Empty or colon-containing key is refused.
         let bad_key = ok.replace("mouseTweaks", "bad:key");
         assert!(Manifest::parse(&bad_key).unwrap_err().contains("non-empty"));
+    }
+
+    /// A content package as a `.smod` file, with a content file that is not valid JSON: reading
+    /// it would fail on content, so a refusal that names the game lines came first.
+    fn smod_with(manifest: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ruby.smod");
+        let bytes =
+            Package::write_files(manifest, &[("data/ruby/blocks/broken.json", b"not json")])
+                .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_content_package_for_the_running_line_loads() {
+        let (_dir, path) = smod_with(&format!("{EXAMPLE}game = \"26.3\"\n"));
+        let package = Package::read_for_line(&path, "26.3").unwrap();
+        assert_eq!(package.manifest.game.as_deref(), Some("26.3"));
+        assert_eq!(
+            package.manifest.check_game("26.3"),
+            Ok(GameLineFit::Declared)
+        );
+        let (_dir, path) = smod_with(&format!("{EXAMPLE}game = \"26.4\"\n"));
+        assert!(Package::read_for_line(&path, "26.4").is_ok());
+    }
+
+    #[test]
+    fn a_content_package_for_another_line_is_refused_naming_both_lines_before_its_content() {
+        for (declared, running) in [("26.4", "26.3"), ("26.3", "26.4")] {
+            let (_dir, path) = smod_with(&format!("{EXAMPLE}game = \"{declared}\"\n"));
+            let error = Package::read_for_line(&path, running)
+                .err()
+                .expect("mismatched .smod must be refused");
+            assert!(
+                error.contains(&format!("for game {declared}"))
+                    && error.contains(&format!("running game is {running}")),
+                "{error}"
+            );
+            // A folder is held to the same rule.
+            let folder = tempfile::tempdir().unwrap();
+            std::fs::write(
+                folder.path().join(MANIFEST),
+                format!("{EXAMPLE}game = \"{declared}\"\n"),
+            )
+            .unwrap();
+            let error = Package::read_for_line(folder.path(), running)
+                .err()
+                .expect("mismatched folder must be refused");
+            assert!(
+                error.contains(declared) && error.contains(running),
+                "{error}"
+            );
+            // Inspecting tools, which name no line, still read it.
+            assert!(Package::read(&path).is_ok());
+        }
+    }
+
+    #[test]
+    fn an_untagged_content_package_is_a_legacy_one_on_26_3_and_refused_on_any_other_line() {
+        let (_dir, path) = smod_with(EXAMPLE);
+        let package = Package::read_for_line(&path, "26.3").unwrap();
+        assert_eq!(package.manifest.game, None);
+        assert_eq!(
+            check_game_line(None, "26.3"),
+            Ok(GameLineFit::LegacyUntagged)
+        );
+        for running in ["26.4", "27.1"] {
+            let error = Package::read_for_line(&path, running)
+                .err()
+                .expect("mismatched .smod must be refused");
+            assert!(
+                error.contains(running) && error.contains("no game line"),
+                "{error}"
+            );
+        }
+        assert!(check_game_line(None, "26.4").is_err());
+    }
+
+    #[test]
+    fn a_mismatched_line_is_reported_before_a_broken_icon_or_content_payload() {
+        let mismatch = |path: &std::path::Path| {
+            let error = Package::read_for_line(path, "26.3")
+                .err()
+                .expect("a mismatched package must be refused");
+            assert!(
+                error.contains("for game 26.4") && error.contains("running game is 26.3"),
+                "{error}"
+            );
+        };
+        let manifest = format!("{EXAMPLE}game = \"26.4\"\n");
+
+        // An archive whose icon is not a PNG, and one with an executable content entry.
+        for (name, bytes) in [
+            ("icon.png", &b"not a png"[..]),
+            ("data/ruby/blocks/run.exe", &b"MZ"[..]),
+        ] {
+            use std::io::Write;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ruby.smod");
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            for (entry, data) in [(name, bytes), (MANIFEST, manifest.as_bytes())] {
+                zip.start_file(entry, options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+            assert!(Package::read(&path).is_err(), "{name} must be broken");
+            mismatch(&path);
+        }
+
+        // A folder with the same two faults.
+        for (name, bytes) in [
+            ("icon.png", &b"not a png"[..]),
+            ("data/ruby/blocks/run.exe", &b"MZ"[..]),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            std::fs::write(folder.path().join(MANIFEST), &manifest).unwrap();
+            let file = folder.path().join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            assert!(
+                Package::read(folder.path()).is_err(),
+                "{name} must be broken"
+            );
+            mismatch(folder.path());
+        }
+    }
+
+    #[test]
+    fn a_read_before_the_logger_is_up_leaves_the_warning_for_the_real_load() {
+        let mut warned = std::collections::BTreeSet::new();
+        assert!(!first_logged_warning(
+            &mut warned,
+            false,
+            "ruby 1.0.0".into()
+        ));
+        assert!(first_logged_warning(&mut warned, true, "ruby 1.0.0".into()));
+        assert!(!first_logged_warning(
+            &mut warned,
+            true,
+            "ruby 1.0.0".into()
+        ));
+    }
+
+    #[test]
+    fn the_game_line_check_takes_the_running_line_as_a_parameter() {
+        assert_eq!(
+            check_game_line(Some("26.4"), "26.4"),
+            Ok(GameLineFit::Declared)
+        );
+        let error = check_game_line(Some("26.3"), "26.4").unwrap_err();
+        assert!(error.contains("26.3") && error.contains("26.4"), "{error}");
+    }
+
+    #[test]
+    fn a_malformed_or_disagreeing_game_is_refused() {
+        for good in ["26.3", "26.4", "26.4.1", "0.1", "0.0.0"] {
+            assert!(game_line(good), "{good:?} should be a valid game line");
+        }
+        for bad in [
+            "", " ", "26", "26.3 ", " 26.3", "01.2", "26.03", "26.3.01", "26.3.1.0", "26.3-dev",
+            "26/3", ".26", "a b",
+        ] {
+            let error = Manifest::parse(&format!("{EXAMPLE}game = {bad:?}\n")).unwrap_err();
+            assert!(error.contains("not a game line"), "{bad:?}: {error}");
+        }
+        let native = format!("[native]\ngame = '26.3'\nsunrise = '{}'\n", "a".repeat(40));
+        let error = Manifest::parse(&format!("{EXAMPLE}game = \"26.4\"\n{native}")).unwrap_err();
+        assert!(
+            error.contains("26.4") && error.contains("26.3") && error.contains("disagrees"),
+            "{error}"
+        );
+        let agreed = Manifest::parse(&format!("{EXAMPLE}game = \"26.3\"\n{native}")).unwrap();
+        assert_eq!(agreed.game.as_deref(), Some("26.3"));
+    }
+
+    #[test]
+    fn a_native_package_keeps_its_own_build_check_and_is_not_warned_for_a_missing_line() {
+        let native = format!("[native]\ngame = '26.3'\nsunrise = '{}'\n", "a".repeat(40));
+        let manifest = Manifest::parse(&format!("{EXAMPLE}{native}")).unwrap();
+        // No top-level line: the manifest check leaves a native mod to `[native] game` and the
+        // build identity checked where its library is linked, whatever line runs.
+        assert_eq!(manifest.check_game("26.4"), Ok(GameLineFit::Declared));
+        assert_eq!(manifest.native.as_ref().unwrap().game, "26.3");
+        // A declared top-level line is held to the running game like a content mod's.
+        let tagged = Manifest::parse(&format!("{EXAMPLE}game = '26.3'\n{native}")).unwrap();
+        assert!(tagged.check_game("26.4").is_err());
+        assert_eq!(tagged.check_game("26.3"), Ok(GameLineFit::Declared));
     }
 }

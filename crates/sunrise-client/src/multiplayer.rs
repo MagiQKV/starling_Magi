@@ -2,17 +2,18 @@
 //! stored in servers.dat), Add/Edit Server, Direct Connection, and the
 //! Disconnected screen. Entries are pinged in the background like
 //! ServerStatusPinger to show the MOTD, player count and latency.
+use crate::fast_hash::FxHashMap;
 use crate::hud::{HudAtlas, HudBatch, rgba};
 use crate::lan::discovery::Scanner;
 use crate::text::{DARK_GRAY, GRAY, Text, format_translation};
 use crate::title::confirm_top;
 pub use page::Form;
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use sunrise_core::java_string;
 use sunrise_protocol::servers::{self, ServerEntry};
 
 const SERVER_NAME: crate::clipboard::FieldId = ("server.name", 0);
@@ -83,7 +84,7 @@ fn player_list(players: &serde_json::Value, online: i64) -> Vec<Text> {
     }
     lines
 }
-type Pings = Arc<Mutex<HashMap<String, Ping>>>;
+type Pings = Arc<Mutex<FxHashMap<String, Ping>>>; // LOOKUP
 /// A saved server being dragged: where it is now, and whether it moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
@@ -92,7 +93,7 @@ pub struct Held {
 }
 /// Server icons by address as 64x64 RGBA (FaviconTexture), from servers.dat
 /// and then from each ping's favicon.
-type Icons = Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>;
+type Icons = Arc<Mutex<FxHashMap<String, Arc<Vec<u8>>>>>; // LOOKUP
 
 #[derive(Clone, Debug)]
 pub enum Screen {
@@ -503,7 +504,7 @@ fn loading_dots(millis: u128) -> &'static str {
 
 fn ping_tooltip(
     servers: &[ServerEntry],
-    pings: &HashMap<String, Ping>,
+    pings: &FxHashMap<String, Ping>, // LOOKUP
     size: (f32, f32),
     scroll: f32,
     cursor: (f32, f32),
@@ -540,7 +541,7 @@ fn ping_tooltip(
 /// the status icon; `width` measures that count.
 fn player_list_tooltip(
     servers: &[ServerEntry],
-    pings: &HashMap<String, Ping>,
+    pings: &FxHashMap<String, Ping>, // LOOKUP
     size: (f32, f32),
     scroll: f32,
     cursor: (f32, f32),
@@ -980,7 +981,7 @@ impl Screen {
         let (w, h) = (batch.width, batch.height);
         let max = self.max_length();
         crate::widgets::begin_screen(|| self.narration());
-        crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+        crate::ui::menu_background_full(batch, atlas, w, h, false);
         phases(crate::screen_draw::RenderPhase::Background, batch);
         // GuiGraphicsExtractor.centeredText at width / 2: x - width(text) / 2.
         let centered = |batch: &mut HudBatch, text: &str, y: f32, color: u32| {
@@ -1641,7 +1642,10 @@ impl Screen {
                 // Held through the save: a ping storing an icon meanwhile would undo the edit.
                 let guard = servers::lock();
                 let (mut list, mut hidden) = servers::load_all(&servers_file(saves));
-                let mut entry = ServerEntry::new(name.trim(), address.trim());
+                let mut entry = ServerEntry::new(
+                    java_string::java_trim(name),
+                    java_string::java_trim(address),
+                );
                 entry.accept_textures = *packs;
                 match index.and_then(|i| list.get_mut(i)) {
                     Some(e) => {
@@ -1691,8 +1695,8 @@ impl Screen {
             }
             (Self::Friend { code, relay, .. }, Some(56)) => {
                 if crate::net::is_invite(code, false) {
-                    crate::net::save_friends_relay(relay.trim());
-                    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+                    crate::net::save_friends_relay(relay.trim()); // java-string: Sunrise friend relay code
+                    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect(); // java-string: Sunrise invite code
                     return Outcome::Connect {
                         address: format!("{}{code}", crate::net::FRIEND),
                         name: None,
@@ -2057,11 +2061,11 @@ pub fn remember_direct_join(saves: &Path, address: &str) {
 /// Direct Connection's address; a full invite code pasted there joins the
 /// friend (a short relay code could be a host name, so it needs Join a Friend).
 fn direct_address(address: &str) -> String {
-    let code: String = address.chars().filter(|c| !c.is_whitespace()).collect();
+    let code: String = address.chars().filter(|c| !c.is_whitespace()).collect(); // java-string: Sunrise invite code
     if crate::net::is_invite(&code, true) {
         format!("{}{code}", crate::net::FRIEND)
     } else {
-        address.trim().to_owned()
+        java_string::java_trim(address).to_owned()
     }
 }
 /// Y positions on the disconnect screen.
@@ -2294,9 +2298,9 @@ mod tests {
         let servers: Vec<_> = (0..6)
             .map(|i| ServerEntry::new("Test", &format!("server{i}")))
             .collect();
-        let mut pings = HashMap::new();
+        let mut pings = FxHashMap::default();
         let size = (427.0, 240.0);
-        let hover = |pings: &HashMap<String, Ping>, scroll, cursor| {
+        let hover = |pings: &FxHashMap<String, Ping>, scroll, cursor| {
             ping_tooltip(&servers, pings, size, scroll, cursor).map(|t| t.plain())
         };
         // The first bar is at (349, 37), with a 10 by 8 hit area.
@@ -2405,8 +2409,8 @@ mod tests {
     fn player_list_tooltip_covers_only_the_player_count() {
         let servers = vec![ServerEntry::new("Test", "server0")];
         let size = (427.0, 240.0);
-        let mut pings = HashMap::new();
-        let hover = |pings: &HashMap<String, Ping>, cursor| {
+        let mut pings = FxHashMap::default();
+        let hover = |pings: &FxHashMap<String, Ping>, cursor| {
             player_list_tooltip(&servers, pings, size, 0.0, cursor, |_| 20.0)
                 .map(|l| l.iter().map(Text::plain).collect::<Vec<_>>())
         };

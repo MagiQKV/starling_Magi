@@ -44,23 +44,28 @@ fn a_part_names_the_mod_that_made_the_stack() {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_game(|game| {
-            let creator = |game: &sunrise_gameplay::game::ServerGame<'_>, item, count| {
-                game.item_resource_creator_mod_id(&ItemStack::new(item, count))
-            };
-            assert_eq!(
-                creator(game, "minecraft:bucket", 2).as_deref(),
-                Some("other_mod")
-            );
-            assert_eq!(
-                creator(game, "minecraft:bucket", 1).as_deref(),
-                Some("minecraft")
-            );
-            assert_eq!(
-                creator(game, "minecraft:stone", 1).as_deref(),
-                Some("minecraft")
-            );
-            assert_eq!(creator(game, "minecraft:stick", 1), None);
-            assert_eq!(creator(game, "creator:not_an_item", 1), None);
+            game.with_turn(|game, lp| {
+                let creator = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                               lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                               item,
+                               count| {
+                    game.item_resource_creator_mod_id(lp, &ItemStack::new(item, count))
+                };
+                assert_eq!(
+                    creator(game, lp, "minecraft:bucket", 2).as_deref(),
+                    Some("other_mod")
+                );
+                assert_eq!(
+                    creator(game, lp, "minecraft:bucket", 1).as_deref(),
+                    Some("minecraft")
+                );
+                assert_eq!(
+                    creator(game, lp, "minecraft:stone", 1).as_deref(),
+                    Some("minecraft")
+                );
+                assert_eq!(creator(game, lp, "minecraft:stick", 1), None);
+                assert_eq!(creator(game, lp, "creator:not_an_item", 1), None);
+            });
         });
     });
 }

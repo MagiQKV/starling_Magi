@@ -62,6 +62,7 @@ fn animate_tick_ambient_particles_keep_the_collision_gate_and_java_draw_order() 
         gateway_particles: &|_, _| 0,
         thundering: false,
         ultrawarm: false,
+        game_time: 0,
         block_parts: None,
     };
 

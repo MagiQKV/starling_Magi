@@ -26,7 +26,7 @@ pub(super) const FUNCTIONS: &[(&str, usize, usize, MathFn)] = &[
     ("acos", 1, 1, |a| a[0].acos()),
     ("asin", 1, 1, |a| a[0].asin()),
     ("atan", 1, 1, |a| a[0].atan()),
-    ("cbrt", 1, 1, |a| a[0].cbrt()),
+    ("cbrt", 1, 1, |a| sunrise_core::jmath::cbrt(a[0])),
     ("cosh", 1, 1, |a| a[0].cosh()),
     ("sinh", 1, 1, |a| a[0].sinh()),
     ("tanh", 1, 1, |a| a[0].tanh()),

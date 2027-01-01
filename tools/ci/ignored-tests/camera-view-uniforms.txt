@@ -1,5 +1,4 @@
 sunrise-client cut_layout::game::remote::camera_view_tests::a_canceled_tick_counts_no_effect_down lib daily resources
-sunrise-client cut_layout::game::remote::camera_view_tests::a_driven_mounts_effects_count_down_in_its_own_tick lib daily resources
 sunrise-client cut_layout::game::client_side::remote_client::camera_view_tests::a_view_on_another_entity_has_none_of_the_players_values lib daily resources
 sunrise-client cut_layout::game::remote::camera_view_tests::effects_count_down_on_the_ticks_their_entity_ticks lib daily resources
 sunrise-client cut_layout::game::remote::camera_view_tests::other_entities_effects_go_with_the_entity lib daily resources

@@ -138,60 +138,73 @@ fn screen_extra_data_borrows_only_the_open_windows_bytes() {
         )],
         || {
             with_listener(|game, seen| {
-                let (pipe, _server) = Pipe::pair();
-                game.connect_local(pipe, "Extra bytes").unwrap();
-                let remote = game.client.remote.as_mut().unwrap();
-                Arc::make_mut(&mut remote.registries).menu_extra_revision = LIVE_DATA_REVISION;
-                Arc::make_mut(&mut remote.builtin)
-                    .registries
-                    .insert("minecraft:menu".into(), Ids::from_names(vec![PACK.into()]));
+                game.with_here(|game, lp| {
+                    let (pipe, _server) = Pipe::pair();
+                    game.connect_local(lp, pipe, "Extra bytes").unwrap();
+                    let remote = game.client.remote.as_mut().unwrap();
+                    Arc::make_mut(&mut remote.registries).menu_extra_revision = LIVE_DATA_REVISION;
+                    Arc::make_mut(&mut remote.builtin)
+                        .registries
+                        .insert("minecraft:menu".into(), Ids::from_names(vec![PACK.into()]));
 
-                let receive = |game: &mut crate::game::ClientGame<'_>, window, bytes: &[u8]| {
-                    game.handle_packet(C::CustomPayload(CustomPayload {
-                        channel: CHANNEL.into(),
-                        data: menu_extra::encode(
-                            &Message {
-                                window,
-                                pos: None,
-                                data: bytes.to_vec(),
-                                opening: None,
-                            },
-                            LIVE_DATA_REVISION,
+                    let receive = |game: &mut crate::game::ClientGame<'_>,
+                                   lp: &mut crate::game::ClientTurn,
+                                   window,
+                                   bytes: &[u8]| {
+                        game.handle_packet(
+                            lp,
+                            C::CustomPayload(CustomPayload {
+                                channel: CHANNEL.into(),
+                                data: menu_extra::encode(
+                                    &Message {
+                                        window,
+                                        pos: None,
+                                        data: bytes.to_vec(),
+                                        opening: None,
+                                    },
+                                    LIVE_DATA_REVISION,
+                                )
+                                .unwrap(),
+                            }),
                         )
-                        .unwrap(),
-                    }))
-                    .unwrap();
-                };
-                let open = |game: &mut crate::game::ClientGame<'_>, window| {
-                    game.handle_packet(C::OpenScreen(OpenScreen {
-                        container: window,
-                        menu: 0,
-                        title: sunrise_core::nbt::Tag::String("Test".into()),
-                    }))
-                    .unwrap();
-                };
-                let expected = [0x12, 0x34, 0x56];
-                receive(game, 1, &expected);
-                assert!(seen.lock().unwrap().extra.is_empty());
-                open(game, 1);
-                assert_eq!(seen.lock().unwrap().extra, [(1, expected.to_vec())]);
+                        .unwrap();
+                    };
+                    let open = |game: &mut crate::game::ClientGame<'_>,
+                                lp: &mut crate::game::ClientTurn,
+                                window| {
+                        game.handle_packet(
+                            lp,
+                            C::OpenScreen(OpenScreen {
+                                container: window,
+                                menu: 0,
+                                title: sunrise_core::nbt::Tag::String("Test".into()),
+                            }),
+                        )
+                        .unwrap();
+                    };
+                    let expected = [0x12, 0x34, 0x56];
+                    receive(game, lp, 1, &expected);
+                    assert!(seen.lock().unwrap().extra.is_empty());
+                    open(game, lp, 1);
+                    assert_eq!(seen.lock().unwrap().extra, [(1, expected.to_vec())]);
 
-                open(game, 2); // No payload at all.
-                receive(game, 4, &[0x78]);
-                assert_eq!(seen.lock().unwrap().extra.len(), 2);
-                open(game, 3); // Discards the payload for window 4.
-                open(game, 4); // The mismatched payload was not saved for later.
-                let calls = [
-                    (1, expected.to_vec()),
-                    (2, vec![]),
-                    (3, vec![]),
-                    (4, vec![]),
-                ];
-                assert_eq!(seen.lock().unwrap().extra, calls);
-                game.handle_packet(C::ContainerClose(ContainerClose { container: 4 }))
-                    .unwrap();
-                assert!(game.shown_native_screen().is_none());
-                assert_eq!(seen.lock().unwrap().extra, calls);
+                    open(game, lp, 2); // No payload at all.
+                    receive(game, lp, 4, &[0x78]);
+                    assert_eq!(seen.lock().unwrap().extra.len(), 2);
+                    open(game, lp, 3); // Discards the payload for window 4.
+                    open(game, lp, 4); // The mismatched payload was not saved for later.
+                    let calls = [
+                        (1, expected.to_vec()),
+                        (2, vec![]),
+                        (3, vec![]),
+                        (4, vec![]),
+                    ];
+                    assert_eq!(seen.lock().unwrap().extra, calls);
+                    game.handle_packet(lp, C::ContainerClose(ContainerClose { container: 4 }))
+                        .unwrap();
+                    assert!(game.shown_native_screen(lp).is_none());
+                    assert_eq!(seen.lock().unwrap().extra, calls);
+                })
             })
         },
     );

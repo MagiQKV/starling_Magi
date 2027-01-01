@@ -75,21 +75,27 @@ mod tests {
         }
 
         with_client_game(|game| {
-            let mut peer = Connection::local(logged_client(game));
-            peer.reader
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            finish_login(game, &mut peer);
-            game.server_packs_connect(Some(ADDRESS), None, ("SessionReadTest".into(), 42));
-            for id in PACK_IDS {
-                game.handle_pack_push(ResourcePackPush {
-                    id,
-                    url: "https://pack-test.invalid/server.zip".into(),
-                    hash: String::new(),
-                    required,
-                    prompt: None,
-                });
-            }
+            let mut peer = game.with_here(|game, lp| {
+                let mut peer = Connection::local(logged_client(game, lp));
+                peer.reader
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                finish_login(game, lp, &mut peer);
+                game.server_packs_connect(Some(ADDRESS), None, ("SessionReadTest".into(), 42));
+                for id in PACK_IDS {
+                    game.handle_pack_push(
+                        lp,
+                        ResourcePackPush {
+                            id,
+                            url: "https://pack-test.invalid/server.zip".into(),
+                            hash: String::new(),
+                            required,
+                            prompt: None,
+                        },
+                    );
+                }
+                peer
+            });
             test(game, &mut peer, &file);
         });
     }
@@ -101,6 +107,7 @@ mod tests {
             "cut_layout::game::client_side::server_packs::tests::required_decline_closes_the_wire_but_reports_locally_and_saves",
             || {
                 with_pack_prompt(true, |game, peer, file| {
+                    game.with_here(|game, lp| {
                     let original_bytes = std::fs::read(file).unwrap();
                     let backup = file.with_file_name("servers.dat_old");
                     // Mark an old mtime to detect an actual rewrite.
@@ -112,7 +119,7 @@ mod tests {
                         .unwrap();
                     let old_modified = file.metadata().unwrap().modified().unwrap();
                     game.client.server_packs.0.packs.record_feedback();
-                    game.answer_pack_prompt(false).unwrap();
+                    game.answer_pack_prompt(lp, false).unwrap();
 
                     assert!(game.client.remote.is_none());
                     assert!(matches!(
@@ -163,6 +170,7 @@ mod tests {
                         Some(&sunrise_core::nbt::Tag::Byte(1))
                     );
                 });
+                });
             },
         );
     }
@@ -174,24 +182,26 @@ mod tests {
             "cut_layout::game::client_side::server_packs::tests::optional_decline_replies_on_the_live_wire_and_saves_disabled_policy",
             || {
                 with_pack_prompt(false, |game, peer, file| {
-                    let (mut shown, hidden) = servers::load_all(file);
-                    shown[0].accept_textures = Some(false);
-                    game.answer_pack_prompt(false).unwrap();
-                    game.tick_server_packs();
-                    game.send(Serverbound::Punch(Empty)); // Fence the outgoing replies.
-                    let mut replies = Vec::new();
-                    loop {
-                        let (id, body) = peer.recv().unwrap();
-                        match Serverbound::decode(id, &body).unwrap() {
-                            Serverbound::ResourcePack(response) => {
-                                replies.push((response.id, response.action));
+                    game.with_here(|game, lp| {
+                        let (mut shown, hidden) = servers::load_all(file);
+                        shown[0].accept_textures = Some(false);
+                        game.answer_pack_prompt(lp, false).unwrap();
+                        game.tick_server_packs(lp);
+                        game.send(lp, Serverbound::Punch(Empty)); // Fence the outgoing replies.
+                        let mut replies = Vec::new();
+                        loop {
+                            let (id, body) = peer.recv().unwrap();
+                            match Serverbound::decode(id, &body).unwrap() {
+                                Serverbound::ResourcePack(response) => {
+                                    replies.push((response.id, response.action));
+                                }
+                                Serverbound::Punch(_) => break,
+                                _ => {}
                             }
-                            Serverbound::Punch(_) => break,
-                            _ => {}
                         }
-                    }
-                    assert_eq!(replies, PACK_IDS.map(|id| (id, 1))); // DECLINED
-                    assert_eq!(servers::load_all(file), (shown, hidden));
+                        assert_eq!(replies, PACK_IDS.map(|id| (id, 1))); // DECLINED
+                        assert_eq!(servers::load_all(file), (shown, hidden));
+                    });
                 });
             },
         );
@@ -214,54 +224,62 @@ mod tests {
                 entry.accept_textures = Some(true);
                 servers::save_all(&dir.path().join("servers.dat"), &[entry], &[]).unwrap();
                 with_client_game(|game| {
-                    let mut peer = Connection::local(logged_client(game));
-                    peer.reader
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    game.server_packs_connect(Some(ADDRESS), None, ("SessionReadTest".into(), 42));
-                    peer.recv().unwrap(); // Intention.
-                    peer.recv().unwrap(); // Hello.
-                    let finished = login::Clientbound::LoginFinished(login::LoginFinished {
-                        profile: login::GameProfile {
-                            uuid: 42,
-                            name: "SessionReadTest".into(),
-                            properties: vec![],
-                        },
-                        session: 1,
-                    });
-                    peer.send(&finished.encode()).unwrap();
-                    peer.recv().unwrap(); // Login acknowledged.
-                    peer.recv().unwrap(); // Brand.
-                    peer.recv().unwrap(); // Client information.
-                    let push = cfg::ResourcePackPush {
-                        id: PACK_IDS[0],
-                        url: "https://pack-order.invalid/server.zip".into(),
-                        hash: String::new(),
-                        required: false,
-                        prompt: None,
-                    };
-                    for packet in [
-                        cfg::Clientbound::ResourcePackPush(push),
-                        cfg::Clientbound::FinishConfiguration(Empty),
-                    ] {
-                        peer.send(&packet.encode()).unwrap();
-                    }
-                    // Both reach main and are handled in one poll, with no pack tick between.
-                    game.acknowledge_test_configuration();
-                    let mut sent = Vec::new();
-                    loop {
-                        let (id, body) = peer.recv().unwrap();
-                        match cfg::Serverbound::decode(id, &body).unwrap() {
-                            cfg::Serverbound::ResourcePack(r) => sent.push(Some((r.id, r.action))),
-                            cfg::Serverbound::FinishConfiguration(_) => {
-                                sent.push(None);
-                                break;
-                            }
-                            _ => {}
+                    game.with_here(|game, lp| {
+                        let mut peer = Connection::local(logged_client(game, lp));
+                        peer.reader
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        game.server_packs_connect(
+                            Some(ADDRESS),
+                            None,
+                            ("SessionReadTest".into(), 42),
+                        );
+                        peer.recv().unwrap(); // Intention.
+                        peer.recv().unwrap(); // Hello.
+                        let finished = login::Clientbound::LoginFinished(login::LoginFinished {
+                            profile: login::GameProfile {
+                                uuid: 42,
+                                name: "SessionReadTest".into(),
+                                properties: vec![],
+                            },
+                            session: 1,
+                        });
+                        peer.send(&finished.encode()).unwrap();
+                        peer.recv().unwrap(); // Login acknowledged.
+                        peer.recv().unwrap(); // Brand.
+                        peer.recv().unwrap(); // Client information.
+                        let push = cfg::ResourcePackPush {
+                            id: PACK_IDS[0],
+                            url: "https://pack-order.invalid/server.zip".into(),
+                            hash: String::new(),
+                            required: false,
+                            prompt: None,
+                        };
+                        for packet in [
+                            cfg::Clientbound::ResourcePackPush(push),
+                            cfg::Clientbound::FinishConfiguration(Empty),
+                        ] {
+                            peer.send(&packet.encode()).unwrap();
                         }
-                    }
-                    assert_eq!(sent, [Some((PACK_IDS[0], action::ACCEPTED)), None]);
-                    assert!(game.client.server_packs.0.packs.take_replies().is_empty());
+                        // Both reach main and are handled in one poll, with no pack tick between.
+                        game.acknowledge_test_configuration(lp);
+                        let mut sent = Vec::new();
+                        loop {
+                            let (id, body) = peer.recv().unwrap();
+                            match cfg::Serverbound::decode(id, &body).unwrap() {
+                                cfg::Serverbound::ResourcePack(r) => {
+                                    sent.push(Some((r.id, r.action)))
+                                }
+                                cfg::Serverbound::FinishConfiguration(_) => {
+                                    sent.push(None);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        assert_eq!(sent, [Some((PACK_IDS[0], action::ACCEPTED)), None]);
+                        assert!(game.client.server_packs.0.packs.take_replies().is_empty());
+                    });
                 });
             },
         );
@@ -313,95 +331,98 @@ mod tests {
                     || {
                         crate::game::server_side::native_entity_refs::tests::with_client_game(
                             |game| {
-                                game.client.title.0 = None;
-                                game.client.screen = sunrise_gameplay_common::game::Screen::Playing;
-                                game.client.audio.0.backend_live_for_bench();
-                                let spec = StreamSpec::new(SoundSource::Voice, 2, 48_000);
-                                let (dropped, retired) = mpsc::channel();
-                                let _handle = game
-                                    .client
-                                    .audio
-                                    .0
-                                    .open_stream(
-                                        OWNER,
-                                        &spec,
-                                        None,
-                                        Box::new(BrokenSource(dropped)),
-                                    )
-                                    .unwrap();
-                                game.client.audio.0.mix_buffer(&mut [0.0; 2], 2, 48_000);
-                                // The worker queues the notice before dropping the failed source.
-                                retired.recv_timeout(Duration::from_secs(1)).unwrap();
+                                game.with_here(|game, lp| {
+                                    game.client.title.0 = None;
+                                    game.client.screen =
+                                        sunrise_gameplay_common::game::Screen::Playing;
+                                    game.client.audio.0.backend_live_for_bench();
+                                    let spec = StreamSpec::new(SoundSource::Voice, 2, 48_000);
+                                    let (dropped, retired) = mpsc::channel();
+                                    let _handle = game
+                                        .client
+                                        .audio
+                                        .0
+                                        .open_stream(
+                                            OWNER,
+                                            &spec,
+                                            None,
+                                            Box::new(BrokenSource(dropped)),
+                                        )
+                                        .unwrap();
+                                    game.client.audio.0.mix_buffer(&mut [0.0; 2], 2, 48_000);
+                                    // The worker queues the notice before dropping the failed source.
+                                    retired.recv_timeout(Duration::from_secs(1)).unwrap();
 
-                                game.add_system_toast(
-                                    Some(SystemToastId::PackLoadFailure),
-                                    SystemToast::new(Text::tr("resourcePack.load_fail", &[]), None),
-                                );
-                                let size = [640, 480];
-                                let _ = game.hud(size);
-                                let _ = game.hud(size);
-                                let [regular, error] =
-                                    game.client.toast_manager.visible.as_mut_slice()
-                                else {
-                                    panic!("expected two visible notices")
-                                };
-                                let Toast::System(
-                                    Some(SystemToastId::PackLoadFailure),
-                                    regular_toast,
-                                ) = &mut regular.toast
-                                else {
-                                    panic!("expected ordinary toast")
-                                };
-                                let Toast::Diagnostic {
-                                    toast: error_toast, ..
-                                } = &mut error.toast
-                                else {
-                                    panic!("expected diagnostic toast")
-                                };
-                                assert_eq!(regular.slot, 0);
-                                assert_ne!(error.slot, 0, "the ordinary toast keeps its slot");
-                                let error_y = 32.0 * error.slot as f32;
-                                assert_eq!(
-                                    error_toast.message.as_ref().unwrap().component()["with"][0]["text"],
-                                    OWNER
-                                );
-                                let past = Instant::now() - Duration::from_millis(700);
-                                regular_toast.slide.origin = Some(past);
-                                error_toast.slide.origin = Some(past);
+                                    game.add_system_toast(
+                                        lp,
+                                        Some(SystemToastId::PackLoadFailure),
+                                        SystemToast::new(
+                                            Text::tr("resourcePack.load_fail", &[]),
+                                            None,
+                                        ),
+                                    );
+                                    let size = [640, 480];
+                                    let _ = game.hud(lp, size);
+                                    let _ = game.hud(lp, size);
+                                    let [regular, error] =
+                                        game.client.toast_manager.visible.as_mut_slice()
+                                    else {
+                                        panic!("expected two visible notices")
+                                    };
+                                    let Toast::System(
+                                        Some(SystemToastId::PackLoadFailure),
+                                        regular_toast,
+                                    ) = &mut regular.toast
+                                    else {
+                                        panic!("expected ordinary toast")
+                                    };
+                                    let Toast::Diagnostic {
+                                        toast: error_toast, ..
+                                    } = &mut error.toast
+                                    else {
+                                        panic!("expected diagnostic toast")
+                                    };
+                                    assert_eq!(regular.slot, 0);
+                                    assert_ne!(error.slot, 0, "the ordinary toast keeps its slot");
+                                    let error_y = 32.0 * error.slot as f32;
+                                    assert_eq!(
+                                        error_toast.message.as_ref().unwrap().component()["with"]
+                                            [0]["text"],
+                                        OWNER
+                                    );
+                                    let past = Instant::now() - Duration::from_millis(700);
+                                    regular_toast.slide.origin = Some(past);
+                                    error_toast.slide.origin = Some(past);
 
-                                let rect = *game
-                                    .client
-                                    .gui
-                                    .atlas
-                                    .sprites
-                                    .entry("toast/system".into())
-                                    .or_insert(sunrise_client::hud::Rect {
-                                        u0: 0.25,
-                                        v0: 0.25,
-                                        u1: 0.5,
-                                        v1: 0.5,
-                                        w: 160,
-                                        h: 32,
-                                    });
-                                let has_toast = |batch: &HudBatch, y| {
-                                    batch.vertices.iter().any(|vertex| {
-                                        vertex.uv == [rect.u0, rect.v0]
-                                            && vertex.pos[1] == y
-                                            && vertex.pos[0] < batch.width
-                                    })
-                                };
-                                let canceled = game.hud(size);
-                                assert!(
-                                    has_toast(&canceled, 0.0),
-                                    "the HUD veto does not hide toasts"
-                                );
-                                assert!(has_toast(&canceled, error_y), "audio error still draws");
-                                game.key_pressed(KeyCode::F1, KeyCode::F1).unwrap();
-                                game.handle_play_keybinds();
-                                assert!(
-                                    !has_toast(&game.hud(size), error_y),
-                                    "F1 hides the notice"
-                                );
+                                    let rect = *game
+                                        .client
+                                        .gui
+                                        .atlas
+                                        .gui_draw_rect("toast/system")
+                                        .expect("toast/system sprite");
+                                    let has_toast = |batch: &HudBatch, y| {
+                                        batch.vertices.iter().any(|vertex| {
+                                            vertex.uv == [rect.u0, rect.v0]
+                                                && vertex.pos[1] == y
+                                                && vertex.pos[0] < batch.width
+                                        })
+                                    };
+                                    let canceled = game.hud(lp, size);
+                                    assert!(
+                                        has_toast(&canceled, 0.0),
+                                        "the HUD veto does not hide toasts"
+                                    );
+                                    assert!(
+                                        has_toast(&canceled, error_y),
+                                        "audio error still draws"
+                                    );
+                                    game.key_pressed(lp, KeyCode::F1, KeyCode::F1).unwrap();
+                                    game.handle_play_keybinds(lp);
+                                    assert!(
+                                        !has_toast(&game.hud(lp, size), error_y),
+                                        "F1 hides the notice"
+                                    );
+                                });
                             },
                         );
                     },
@@ -741,12 +762,13 @@ mod tests {
                     vec![ModEntry::new("veto_mod", Box::new(VetoingPanicker))].into();
                 mod_platform::testing::with_mods(mods, || {
                     super::super::native_entity_refs::tests::with_client_game(|game| {
+                        game.with_here(|game, lp| {
                         // Ordinary system toasts are still vetoed by toast_add.
                         assert!(!game.add_system_toast(
-                            None,
+                            lp, None,
                             SystemToast::new(Text::literal("ordinary"), None)
                         ));
-                        game.native_client_tick_pre();
+                        game.native_client_tick_pre(lp);
                         // Dedicated/server instances do not drain the client toast queue.
                         game.options.dedicated = Some(Vec::new());
                         game.add_hook_panic_toasts();
@@ -776,12 +798,12 @@ mod tests {
                         );
                         assert!(message.plain().contains("veto_mod"));
                         let mut gui_canceled = false;
-                        game.native_render_gui_pre(&mut gui_canceled);
+                        game.native_render_gui_pre(lp, &mut gui_canceled);
                         assert!(gui_canceled);
                         // Advance the existing slide past its entrance without sleeping.
                         let mut first = HudBatch::scratch([640, 480]);
-                        game.draw_every_toast(&mut first);
-                        game.draw_every_toast(&mut first);
+                        game.draw_every_toast(lp, &mut first);
+                        game.draw_every_toast(lp, &mut first);
                         let entry = &mut game.client.toast_manager.visible[0];
                         assert_eq!(entry.slot, 0);
                         let Toast::Diagnostic { toast, .. } = &mut entry.toast else {
@@ -790,7 +812,7 @@ mod tests {
                         toast.slide.origin =
                             Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
                         let mut visible = HudBatch::scratch([640, 480]);
-                        game.draw_every_toast(&mut visible);
+                        game.draw_every_toast(lp, &mut visible);
                         let mut drawn_text = visible.vertices.iter().filter(|v| {
                             v.text == 1
                                 && (0.0..visible.width).contains(&v.pos[0])
@@ -810,7 +832,7 @@ mod tests {
                         game.set_hud_mode(mod_api::HudMode::NoHud);
                         assert!(game.client.chat_ui.hide_gui);
                         let mut mod_hidden = HudBatch::scratch([640, 480]);
-                        game.draw_every_toast(&mut mod_hidden);
+                        game.draw_every_toast(lp, &mut mod_hidden);
                         assert!(
                             !mod_hidden.vertices.is_empty(),
                             "NoHud does not hide diagnostics"
@@ -820,7 +842,7 @@ mod tests {
                         game.set_hud_mode(mod_api::HudMode::AllVisible);
                         assert!(game.client.chat_ui.player_hides_gui);
                         let mut player_hidden = HudBatch::scratch([640, 480]);
-                        game.draw_every_toast(&mut player_hidden);
+                        game.draw_every_toast(lp, &mut player_hidden);
                         assert!(
                             player_hidden.vertices.iter().any(|v| {
                                 v.text == 1
@@ -828,6 +850,7 @@ mod tests {
                             }),
                             "the hook failure diagnostic still draws with the vanilla HUD hidden"
                         );
+                    });
                     });
                 });
             },

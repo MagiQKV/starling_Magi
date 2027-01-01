@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::agg::{MAX_KEYS, MAX_NODES};
 use super::*;
-use crate::sampler::test_support::{cpu_count, ensure, first_passing_run};
+use crate::sampler::test_support::{cpu_count, cpu_ms_for_samples, ensure, first_passing_run};
 use crate::sampler::{self, Context, Kind, Record};
 use crate::unwind::MAX_FRAMES;
 
@@ -64,6 +64,9 @@ fn config(wall: bool) -> Config {
 
 /// Runs `body` on a thread opted in as `name`, profiled for exactly its duration.
 fn profiled(name: &'static str, config: Config, body: fn()) -> (Profile, Status) {
+    let _guard = sampler::TEST_SESSIONS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let (ready, wait) = mpsc::channel();
     let (go, start) = mpsc::channel::<()>();
     let (done_tx, done) = mpsc::channel();
@@ -586,6 +589,10 @@ fn samples_and_ticks_fall_in_the_time_block_current_when_they_were_added() {
 fn a_live_session_cuts_its_samples_into_blocks_of_block_s() {
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
+    let _guard = sampler::TEST_SESSIONS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+
     // CPU-budgeted work has no wall-time upper bound when the thread is descheduled.
     // Advance a controlled elapsed clock only after the live sampler filled each bucket.
     // Keep the production elapsed / block_s calculation, and wait for a notification
@@ -639,4 +646,181 @@ fn a_live_session_cuts_its_samples_into_blocks_of_block_s() {
     let blocks: std::collections::BTreeSet<u16> =
         profile.agg.counts.keys().map(|k| k.time_block).collect();
     assert_eq!(blocks, (0..=5).collect());
+}
+
+#[test]
+fn all_threads_session_samples_short_lived_and_persistent_late_threads() {
+    let _guard = sampler::TEST_SESSIONS
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    first_passing_run(|| {
+        let cpu_ms = cpu_ms_for_samples(40);
+        let (anchor_ready, anchor_registered) = mpsc::channel();
+        let (anchor_stop, anchor_done) = mpsc::channel::<()>();
+        let anchor = thread::spawn(move || {
+            assert!(sampler::sampled_thread("p-all-anchor"));
+            anchor_ready.send(()).unwrap();
+            let _ = anchor_done.recv();
+        });
+        anchor_registered.recv().unwrap();
+
+        let session = super::start(Config {
+            threads: Vec::new(),
+            drain_every: Some(Duration::from_secs(60)),
+            ..config(false)
+        })
+        .expect("start all-threads profile");
+
+        let short = thread::spawn(move || {
+            assert!(sampler::sampled_thread("p-all-short"));
+            spin_slow(cpu_ms);
+        });
+        let (persist_done_tx, persist_done) = mpsc::channel();
+        let (persist_stop_tx, persist_stop) = mpsc::channel::<()>();
+        let persist = thread::spawn(move || {
+            assert!(sampler::sampled_thread("p-all-persist"));
+            spin_fast(cpu_ms);
+            persist_done_tx.send(()).unwrap();
+            let _ = persist_stop.recv();
+        });
+
+        short.join().unwrap();
+        persist_done.recv().unwrap();
+        let profile = session.stop().expect("stop all-threads profile");
+
+        drop(persist_stop_tx);
+        persist.join().unwrap();
+        drop(anchor_stop);
+        anchor.join().unwrap();
+
+        let agg = &profile.agg;
+        let check_thread = |name: &str, func: fn(u64)| -> Result<(), String> {
+            let idx = agg
+                .threads
+                .iter()
+                .position(|t| t == name)
+                .ok_or_else(|| format!("missing thread {name} in {:?}", agg.threads))?
+                as u16;
+            let mut total = 0u64;
+            let mut matching = 0u64;
+            for (key, &count) in &agg.counts {
+                if key.state == State::Cpu
+                    && agg.path(key.node).first().copied().map(|n| agg.frame(n))
+                        == Some(Frame::Thread(idx))
+                {
+                    total += count;
+                    if path_has(agg, key, func) {
+                        matching += count;
+                    }
+                }
+            }
+            ensure(matching >= 15, || {
+                format!("{name}: only {matching} matching CPU samples (total {total})")
+            })?;
+            ensure(matching * 10 >= total * 8, || {
+                format!("{name}: {matching} of {total} CPU samples matched expected function")
+            })
+        };
+        check_thread("p-all-short", spin_slow)?;
+        check_thread("p-all-persist", spin_fast)?;
+        ensure(profile.enrollment_error.is_none(), || {
+            format!(
+                "unexpected enrollment error: {:?}",
+                profile.enrollment_error
+            )
+        })?;
+        ensure(profile.stats.dropped == 0, || {
+            format!("dropped samples: {:?}", profile.stats)
+        })
+    });
+}
+
+#[test]
+fn enrollment_error_surfaces_in_profile_on_drain_and_stop() {
+    use std::sync::Mutex;
+
+    let mut slot = None;
+    record_enrollment_error(&mut slot, Some(io::Error::other("first error")));
+    record_enrollment_error(&mut slot, Some(io::Error::other("second error")));
+    assert_eq!(slot.as_deref(), Some("first error"));
+
+    let _guard = sampler::TEST_SESSIONS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // Drain path: error consumed during periodic drain survives into Profile.
+    {
+        let (anchor_ready, anchor_registered) = mpsc::channel();
+        let (anchor_stop, anchor_done) = mpsc::channel::<()>();
+        let anchor = thread::spawn(move || {
+            assert!(sampler::sampled_thread("p-enroll-err-drain"));
+            anchor_ready.send(()).unwrap();
+            let _ = anchor_done.recv();
+        });
+        anchor_registered.recv().unwrap();
+
+        let (drained_tx, drained_rx) = mpsc::channel();
+        let clock_state = Mutex::new((0u32, Some(drained_tx)));
+        let injected = Arc::new(Mutex::new(Some(io::Error::other(
+            "simulated drain enrollment failure",
+        ))));
+        let session = super::start(Config {
+            threads: vec!["p-enroll-err-drain".into()],
+            drain_every: Some(Duration::from_millis(5)),
+            test_clock: Some(Arc::new(move |_, _| {
+                let mut state = clock_state.lock().unwrap();
+                state.0 += 1;
+                if state.0 >= 2
+                    && let Some(tx) = state.1.take()
+                {
+                    let _ = tx.send(());
+                }
+                Duration::ZERO
+            })),
+            test_enrollment_error: Some(injected.clone()),
+            ..config(false)
+        })
+        .expect("start profiling");
+        let drained = drained_rx.recv_timeout(Duration::from_secs(5));
+        let consumed_before_stop = injected.lock().unwrap().is_none();
+        let profile = session.stop().expect("stop profiling");
+        drop(anchor_stop);
+        anchor.join().unwrap();
+        drained.expect("writer completed drain iteration");
+        assert!(consumed_before_stop);
+        assert_eq!(
+            profile.enrollment_error.as_deref(),
+            Some("simulated drain enrollment failure")
+        );
+    }
+
+    // Stop path: error surfaced at detach_enrollment survives into Profile.
+    {
+        let (anchor_ready, anchor_registered) = mpsc::channel();
+        let (anchor_stop, anchor_done) = mpsc::channel::<()>();
+        let anchor = thread::spawn(move || {
+            assert!(sampler::sampled_thread("p-enroll-err-stop"));
+            anchor_ready.send(()).unwrap();
+            let _ = anchor_done.recv();
+        });
+        anchor_registered.recv().unwrap();
+
+        let injected = Arc::new(Mutex::new(Some(io::Error::other(
+            "simulated stop enrollment failure",
+        ))));
+        let session = super::start(Config {
+            threads: vec!["p-enroll-err-stop".into()],
+            drain_every: Some(Duration::from_secs(60)),
+            test_enrollment_error: Some(injected),
+            ..config(false)
+        })
+        .expect("start profiling");
+        let profile = session.stop().expect("stop profiling");
+        drop(anchor_stop);
+        anchor.join().unwrap();
+        assert_eq!(
+            profile.enrollment_error.as_deref(),
+            Some("simulated stop enrollment failure")
+        );
+    }
 }

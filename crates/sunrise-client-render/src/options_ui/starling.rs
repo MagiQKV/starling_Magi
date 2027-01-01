@@ -793,6 +793,8 @@ impl OptionsUi {
         edit.set_cursor(cursor, true);
         if changed && !matches!(page, Page::Skin | Page::CustomButton(_)) {
             self.scroll = 0.0;
+            // As a typed key does: the kept layout still lists the rows of the text before.
+            self.relayout();
         }
     }
 

@@ -143,8 +143,15 @@ A refused click sends the authoritative offers and contents again to correct the
 
 `Ok(None)` means the handle is no longer current, doesn't belong to the local player, or isn't a
 merchant menu. An open merchant menu can return `Ok(Some(vec![]))` before the offers arrive.
+
 `Err(LevelReadError::Unavailable)` means the snapshot couldn't be read. The call doesn't select
 an offer, buy anything, or send packets; the server still decides every trade.
+
+`menu.selected_trade(host)` reads which offer is selected on that menu, and
+`menu.select_trade(host, index)` selects one as pressing its trade button does, moving the
+selection hint, predicting the payment move, and attempting the normal `SelectTrade` send path
+(a packet hook can still cancel sending, and server corrections win); an index past the offers
+is refused.
 
 ## Frame coordinates
 
@@ -791,6 +798,18 @@ fn render_gui_post(&self, _: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>
 For a fallible, transactional group of GUI primitives [on a canvas](gui-paint.md#drawing-directly-with-a-canvas),
 pass `Some(rect)` to `canvas.scope`. That scissor uses the child scope's pose at entry; later
 pose changes do not move it.
+
+## The End portal's starfield
+
+`GuiCanvas::end_portal([x, y, w, h])` inside `DrawContext::draw_gui` fills the rectangle with the starfield of
+vanilla 26.3's `RenderPipelines.END_PORTAL`, which `WinScreen` fills the End poem's background with: `end_sky.png`
+under the 15 layers of `end_portal.png`, moving with the world's game time. The stars are projected from the
+screen, so they stay still as the rectangle, pose or scissor moves. It takes no colour and replaces what is under
+it; the pose and scissor apply as for `fill`.
+
+```rust,ignore
+draw.draw_gui(&mut |canvas| canvas.end_portal([0.0, 0.0, 200.0, 100.0]))?;
+```
 
 ## Hover and pointer grab
 

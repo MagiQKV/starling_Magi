@@ -8,7 +8,10 @@ use sunrise_core::geometry::Vec3;
 use sunrise_optifine::random::Weather;
 
 impl ClientGame<'_> {
-    pub(in crate::game::client_side) fn tick_random_textures(&mut self) {
+    pub(in crate::game::client_side) fn tick_random_textures(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let client_res = self.client.client_res.clone();
         let textures = crate::game::client_side::ClientState::expect_client_res(&client_res)
             .client_mob_data()
@@ -18,28 +21,44 @@ impl ClientGame<'_> {
         if textures.is_empty() {
             return;
         }
-        for i in 0..self.common.entities.mobs.len() {
-            let m = &mut self.common.entities.mobs[i];
-            let id = m.core.id;
+        for key in self.client.replica_store.iter_live_keys() {
+            let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
+                continue;
+            };
+            let Some(id) = self.client.replicas.wire_of_key(key).map(|wire| wire.get()) else {
+                continue;
+            };
             if !m.random_textures.due_generation(textures.generation(), id) {
                 continue;
             }
-            let m = &self.common.entities.mobs[i];
-            let seed = seed(m, self.common.persist.uuids.get(&id).copied());
-            let seen = (!m.random_textures.has_seen()).then(|| self.seen_at(m.core.position));
-            let names = sunrise_client::mobs::render::drawn_textures(m, self);
-            choose(
-                &mut self.common.entities.mobs[i],
-                &textures,
-                names,
-                seen,
-                seed,
+            let Some(m) = lp.common.lv.bodies.mobs.get(key) else {
+                continue;
+            };
+            let Some(base) = self.client.replica_store.base(key) else {
+                continue;
+            };
+            let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)
+            else {
+                continue;
+            };
+            let at = base.position();
+            let seed = seed(base, self.client_entity_uuid(id));
+            let seen = (!m.random_textures.has_seen()).then(|| self.seen_at(lp, at));
+            let names = sunrise_client::mobs::render::drawn_textures(
+                m,
+                base,
+                synced,
+                &crate::game::client_side::ClientAtRef { g: self, lp: &*lp },
             );
+            let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
+                continue;
+            };
+            choose(m, synced, &textures, names, seen, seed);
         }
     }
 
     /// What OptiFine reads of a mob's surroundings when it first appears.
-    fn seen_at(&self, at: Vec3) -> Seen {
+    fn seen_at(&self, lp: &crate::game::ClientTurn, at: Vec3) -> Seen {
         let (x, y, z) = (
             at.x.floor() as i32,
             at.y.floor() as i32,
@@ -51,7 +70,7 @@ impl ClientGame<'_> {
                 .pack
                 .assets
                 .registry
-                .state(self.common.world.block(x, y, z))?;
+                .state(lp.common.lv.world.block(x, y, z))?;
             let properties = state
                 .properties
                 .iter()
@@ -59,13 +78,17 @@ impl ClientGame<'_> {
                 .collect();
             Some((state.name.clone(), properties))
         };
-        let weather = &self.common.world.weather;
+        let weather = &self.common.level_data.weather;
         Seen {
-            biome: self.biome_name_at(at),
+            biome: self.biome_name_at(lp, at),
             y,
             blocks: [block(y - 1), block(y)].into_iter().flatten().collect(),
-            moon_phase: self.common.world.day_time.div_euclid(24_000).rem_euclid(8) as i32,
-            day_time: self.common.world.day_time.rem_euclid(24_000) as i32,
+            moon_phase: self
+                .common
+                .day_time(&lp.common.lv)
+                .div_euclid(24_000)
+                .rem_euclid(8) as i32,
+            day_time: self.common.day_time(&lp.common.lv).rem_euclid(24_000) as i32,
             weather: if weather.thundering {
                 Weather::Thunder
             } else if weather.raining {

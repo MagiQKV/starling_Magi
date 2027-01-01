@@ -66,37 +66,43 @@ fn with_client(
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_client_game(|game| {
-            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(client, "PredictionNotice").unwrap();
-            let spawn = play::SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                seed: 0,
-                game_type: 1,
-                previous_game_type: None,
-                debug: false,
-                flat: true,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            };
-            game.enter_remote_dimension(
-                &spawn,
-                RemoteDimensionEntry::Login,
-                sunrise_client::level_loading::Reason::Other,
-            );
-            game.client.remote.as_mut().unwrap().logged_in = true;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(1, 64, 1, stone).unwrap();
-            game.world.set(2, 64, 2, stone).unwrap();
+            let (_server, stone) = game.with_here(|game, lp| {
+                let (client, server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, client, "PredictionNotice").unwrap();
+                let spawn = play::SpawnInfo {
+                    dimension_type: 0,
+                    dimension: "minecraft:overworld".into(),
+                    seed: 0,
+                    game_type: 1,
+                    previous_game_type: None,
+                    debug: false,
+                    flat: true,
+                    last_death: None,
+                    portal_cooldown: 0,
+                    sea_level: 63,
+                };
+                game.enter_remote_dimension(
+                    lp,
+                    &spawn,
+                    RemoteDimensionEntry::Login,
+                    sunrise_client::level_loading::Reason::Other,
+                );
+                game.client.remote.as_mut().unwrap().logged_in = true;
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common.lv.world.set(1, 64, 1, stone).unwrap();
+                lp.common.lv.world.set(2, 64, 2, stone).unwrap();
+                (server, stone)
+            });
             test(game, &observer, stone);
         });
     });
@@ -112,18 +118,28 @@ fn expected(pos: [i32; 3], old: &str, new: &str, predicted: bool) -> Notice {
 }
 fn update(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     pos: [i32; 3],
     state: BlockStateId,
 ) {
-    game.handle_packet(C::BlockUpdate(play::BlockUpdate {
-        pos,
-        state: state.0 as i32,
-    }))
+    game.handle_packet(
+        lp,
+        C::BlockUpdate(play::BlockUpdate {
+            pos,
+            state: state.0 as i32,
+        }),
+    )
     .unwrap();
 }
-fn ack(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
-    game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence: 7 }))
-        .unwrap();
+fn ack(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) {
+    game.handle_packet(
+        lp,
+        C::BlockChangedAck(play::BlockChangedAck { sequence: 7 }),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -132,17 +148,19 @@ fn local_break_notifies_at_application() {
     with_client(
         "local_break_notifies_at_application",
         |game, seen, stone| {
-            game.predict_break([1, 64, 1], stone, 7);
-            assert_eq!(game.world.block(1, 64, 1), game.world.air);
-            assert_eq!(
-                *seen.0.lock().unwrap(),
-                [expected(
-                    [1, 64, 1],
-                    "minecraft:stone",
-                    "minecraft:air",
-                    true
-                )]
-            );
+            game.with_here(|game, lp| {
+                game.predict_break(lp, [1, 64, 1], stone, 7);
+                assert_eq!(lp.common.lv.world.block(1, 64, 1), lp.common.lv.world.air);
+                assert_eq!(
+                    *seen.0.lock().unwrap(),
+                    [expected(
+                        [1, 64, 1],
+                        "minecraft:stone",
+                        "minecraft:air",
+                        true
+                    )]
+                );
+            });
         },
     );
 }
@@ -152,13 +170,15 @@ fn confirmed_prediction_has_no_duplicate() {
     with_client(
         "confirmed_prediction_has_no_duplicate",
         |game, seen, stone| {
-            game.predict_break([1, 64, 1], stone, 7);
-            seen.0.lock().unwrap().clear();
-            let air = game.world.air;
-            update(game, [1, 64, 1], air);
-            ack(game);
-            assert_eq!(game.world.block(1, 64, 1), game.world.air);
-            assert!(seen.0.lock().unwrap().is_empty());
+            game.with_here(|game, lp| {
+                game.predict_break(lp, [1, 64, 1], stone, 7);
+                seen.0.lock().unwrap().clear();
+                let air = lp.common.lv.world.air;
+                update(game, lp, [1, 64, 1], air);
+                ack(game, lp);
+                assert_eq!(lp.common.lv.world.block(1, 64, 1), lp.common.lv.world.air);
+                assert!(seen.0.lock().unwrap().is_empty());
+            });
         },
     );
 }
@@ -168,21 +188,23 @@ fn denied_prediction_notifies_predicted_to_server_once() {
     with_client(
         "denied_prediction_notifies_predicted_to_server_once",
         |game, seen, stone| {
-            game.predict_break([1, 64, 1], stone, 7);
-            seen.0.lock().unwrap().clear();
-            update(game, [1, 64, 1], stone);
-            ack(game);
-            ack(game);
-            assert_eq!(game.world.block(1, 64, 1), stone);
-            assert_eq!(
-                *seen.0.lock().unwrap(),
-                [expected(
-                    [1, 64, 1],
-                    "minecraft:air",
-                    "minecraft:stone",
-                    false
-                )]
-            );
+            game.with_here(|game, lp| {
+                game.predict_break(lp, [1, 64, 1], stone, 7);
+                seen.0.lock().unwrap().clear();
+                update(game, lp, [1, 64, 1], stone);
+                ack(game, lp);
+                ack(game, lp);
+                assert_eq!(lp.common.lv.world.block(1, 64, 1), stone);
+                assert_eq!(
+                    *seen.0.lock().unwrap(),
+                    [expected(
+                        [1, 64, 1],
+                        "minecraft:air",
+                        "minecraft:stone",
+                        false
+                    )]
+                );
+            });
         },
     );
 }
@@ -192,22 +214,24 @@ fn pre_ack_server_update_stays_unheard_and_unapplied() {
     with_client(
         "pre_ack_server_update_stays_unheard_and_unapplied",
         |game, seen, stone| {
-            game.predict_break([1, 64, 1], stone, 7);
-            seen.0.lock().unwrap().clear();
-            update(game, [1, 64, 1], stone);
-            assert_eq!(game.world.block(1, 64, 1), game.world.air);
-            assert!(seen.0.lock().unwrap().is_empty());
-            ack(game);
-            assert_eq!(game.world.block(1, 64, 1), stone);
-            assert_eq!(
-                *seen.0.lock().unwrap(),
-                [expected(
-                    [1, 64, 1],
-                    "minecraft:air",
-                    "minecraft:stone",
-                    false
-                )]
-            );
+            game.with_here(|game, lp| {
+                game.predict_break(lp, [1, 64, 1], stone, 7);
+                seen.0.lock().unwrap().clear();
+                update(game, lp, [1, 64, 1], stone);
+                assert_eq!(lp.common.lv.world.block(1, 64, 1), lp.common.lv.world.air);
+                assert!(seen.0.lock().unwrap().is_empty());
+                ack(game, lp);
+                assert_eq!(lp.common.lv.world.block(1, 64, 1), stone);
+                assert_eq!(
+                    *seen.0.lock().unwrap(),
+                    [expected(
+                        [1, 64, 1],
+                        "minecraft:air",
+                        "minecraft:stone",
+                        false
+                    )]
+                );
+            });
         },
     );
 }
@@ -215,27 +239,31 @@ fn pre_ack_server_update_stays_unheard_and_unapplied() {
 #[ignore = "daily"]
 fn ordinary_server_write_is_not_predicted() {
     with_client("ordinary_server_write_is_not_predicted", |game, seen, _| {
-        let air = game.world.air;
-        update(game, [2, 64, 2], air);
-        assert_eq!(
-            *seen.0.lock().unwrap(),
-            [expected(
-                [2, 64, 2],
-                "minecraft:stone",
-                "minecraft:air",
-                false
-            )]
-        );
+        game.with_here(|game, lp| {
+            let air = lp.common.lv.world.air;
+            update(game, lp, [2, 64, 2], air);
+            assert_eq!(
+                *seen.0.lock().unwrap(),
+                [expected(
+                    [2, 64, 2],
+                    "minecraft:stone",
+                    "minecraft:air",
+                    false
+                )]
+            );
+        });
     });
 }
 #[test]
 #[ignore = "daily"]
 fn equal_state_writes_are_not_notices() {
     with_client("equal_state_writes_are_not_notices", |game, seen, stone| {
-        update(game, [2, 64, 2], stone);
-        game.predict_blocks(&[(BlockPos::new(1, 64, 1), stone)], 7);
-        ack(game);
-        assert!(seen.0.lock().unwrap().is_empty());
+        game.with_here(|game, lp| {
+            update(game, lp, [2, 64, 2], stone);
+            game.predict_blocks(lp, &[(BlockPos::new(1, 64, 1), stone)], 7);
+            ack(game, lp);
+            assert!(seen.0.lock().unwrap().is_empty());
+        });
     });
 }
 #[test]
@@ -244,20 +272,23 @@ fn applied_placement_carries_predicted_true() {
     with_client(
         "applied_placement_carries_predicted_true",
         |game, seen, stone| {
-            game.common
-                .world
-                .set(1, 64, 1, game.common.world.air)
-                .unwrap();
-            game.predict_blocks(&[(BlockPos::new(1, 64, 1), stone)], 7);
-            assert_eq!(
-                *seen.0.lock().unwrap(),
-                [expected(
-                    [1, 64, 1],
-                    "minecraft:air",
-                    "minecraft:stone",
-                    true
-                )]
-            );
+            game.with_here(|game, lp| {
+                lp.common
+                    .lv
+                    .world
+                    .set(1, 64, 1, lp.common.lv.world.air)
+                    .unwrap();
+                game.predict_blocks(lp, &[(BlockPos::new(1, 64, 1), stone)], 7);
+                assert_eq!(
+                    *seen.0.lock().unwrap(),
+                    [expected(
+                        [1, 64, 1],
+                        "minecraft:air",
+                        "minecraft:stone",
+                        true
+                    )]
+                );
+            });
         },
     );
 }
@@ -265,18 +296,20 @@ fn applied_placement_carries_predicted_true() {
 #[ignore = "daily"]
 fn unapplied_guesses_are_unheard() {
     with_client("unapplied_guesses_are_unheard", |game, seen, stone| {
-        let air = game.world.air;
-        game.with_level(|b, level, _| {
-            let mut preview = DryLevel::new(level);
-            b.set_block(
-                &mut preview,
-                &mut sunrise_world::level::Ticks::default(),
-                BlockPos::new(1, 64, 1),
-                air,
-                3,
-            );
+        game.with_here(|game, lp| {
+            let air = lp.common.lv.world.air;
+            game.with_level(lp, |b, level, _| {
+                let mut preview = DryLevel::new(level);
+                b.set_block(
+                    &mut preview,
+                    &mut sunrise_world::level::Ticks::default(),
+                    BlockPos::new(1, 64, 1),
+                    air,
+                    3,
+                );
+            });
+            assert_eq!(lp.common.lv.world.block(1, 64, 1), stone);
+            assert!(seen.0.lock().unwrap().is_empty());
         });
-        assert_eq!(game.world.block(1, 64, 1), stone);
-        assert!(seen.0.lock().unwrap().is_empty());
     });
 }

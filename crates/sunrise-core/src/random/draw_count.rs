@@ -1,7 +1,7 @@
 //! Per-phase and per-consumer LCG draw counter for the level-wide random source (`LevelRandom` / `World.random`).
 use std::{cell::Cell, marker::PhantomData};
 
-use super::{LegacyRandom, LevelRandom};
+use super::LegacyRandom;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -267,14 +267,8 @@ impl Drop for ScopeGuard {
 
 /// Copy a generator's 48-bit state and cached gaussian without marking it as the live level stream.
 #[inline]
-pub fn untracked_copy(random: &LegacyRandom) -> LegacyRandom {
-    random.clone().with_level_owned(false)
-}
-
-/// Wrap `random` as a `LevelRandom` placeholder whose draws do not count as live level draws.
-#[inline]
-pub const fn placeholder_level(random: LegacyRandom) -> LevelRandom {
-    LevelRandom::untracked(random)
+pub fn untracked_copy(random: &super::LevelRandom) -> LegacyRandom {
+    LegacyRandom::from((random.state(), random.cached_gaussian())).with_level_owned(false)
 }
 
 pub fn sum_phases(consumers: &[u64; Consumer::COUNT]) -> [u64; Phase::COUNT] {
@@ -368,22 +362,17 @@ mod tests {
     }
 
     #[test]
-    fn lent_level_random_counts_while_swapped_out_and_after_return() {
+    fn lent_level_random_counts_on_the_moved_owner_and_after_return() {
         reset();
-        let mut level = LevelRandom::for_level(LegacyRandom::new(99));
+        let level = LevelRandom::for_level(LegacyRandom::new(99));
 
-        // Matches `LentLevel::take`: swap the inner `LegacyRandom` out for a placeholder.
-        let mut lent = std::mem::replace(&mut *level, LegacyRandom::new(0));
+        // A loan moves the owner out by value; no placeholder stands in its place.
+        let mut lent = level;
         in_phase(Phase::MobBatch, || {
             let _ = lent.next_int();
             let _ = lent.next_long();
         });
-        // Drawing from the temporary placeholder does not count.
-        in_phase(Phase::Other, || {
-            let _ = level.next_int();
-            let _ = level.next_double();
-        });
-        *level = lent;
+        let mut level = lent;
 
         in_phase(Phase::BlockEntities, || {
             let _ = level.next_boolean();
@@ -393,33 +382,6 @@ mod tests {
         assert_eq!(counts[Phase::MobBatch as usize], 3);
         assert_eq!(counts[Phase::Other as usize], 0);
         assert_eq!(counts[Phase::BlockEntities as usize], 1);
-    }
-
-    #[test]
-    fn placeholder_level_swap_does_not_count_temporary_draws() {
-        reset();
-        let mut world_random = LevelRandom::for_level(LegacyRandom::new(55));
-        let expected_placeholder = LegacyRandom::new(123).next_long();
-
-        let mut taken =
-            std::mem::replace(&mut world_random, placeholder_level(LegacyRandom::new(123)));
-        // Temporary placeholder preserves seed/state but draws on it do not count.
-        in_phase(Phase::Other, || {
-            assert_eq!(world_random.next_long(), expected_placeholder);
-        });
-        in_phase(Phase::NaturalSpawning, || {
-            let _ = taken.next_int();
-        });
-        world_random = taken;
-
-        in_phase(Phase::Raids, || {
-            let _ = world_random.next_float();
-        });
-
-        let counts = take();
-        assert_eq!(counts[Phase::Other as usize], 0);
-        assert_eq!(counts[Phase::NaturalSpawning as usize], 1);
-        assert_eq!(counts[Phase::Raids as usize], 1);
     }
 
     #[test]

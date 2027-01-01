@@ -40,6 +40,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
 sha1 = "0.10"
 sha2 = "0.10.9"
+smallvec = { version = "1", features = ["const_new"] }
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
@@ -47,7 +48,7 @@ zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2
 rustix = { version = "1", default-features = false, features = ["std", "time", "process", "fs"] }
 
 [features]
-test-support = []
+test-support = ["test-dry-side", "sunrise-entity-data/test-support"]
 test-menu-validity = []
 test-payload-probe = []
 test-publication-scope = []
@@ -68,6 +69,7 @@ workspace = true
 tempfile = "3"
 sunrise-hooks = { path = "../sunrise-hooks" }
 sunrise-core = { path = "../sunrise-core", features = ["test-support"] }
+sunrise-entity-data = { path = "../sunrise-entity-data", features = ["test-support"] }
 mod_platform = { package = "sunrise-mod-api", path = "../sunrise-mod-api", features = ["testing"] }
 mod_api = { package = "sunrise-mod-vocab", path = "../sunrise-mod-vocab", features = ["testing"] }
 sunrise-items = { path = "../sunrise-items", features = ["test-support"] }

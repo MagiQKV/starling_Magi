@@ -24,10 +24,7 @@
 //!   so subsequent `UpdateTags` packets decode custom-registry tags even when client and server
 //!   registered entries in different orders.
 use mod_api::Identifier;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 /// Configuration custom-payload channel carrying the server's `sync(true)` static custom registries.
 pub const CHANNEL: &str = "sunrise:custom_registries";
@@ -285,7 +282,7 @@ pub fn server_payload(
 /// connection (`Remote`), used to decode `UpdateTags` for synced custom static registries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncedCustomRegistries {
-    registries: HashMap<String, Vec<Identifier>>,
+    registries: crate::fast_hash::FxHashMap<String, Vec<Identifier>>, // LOOKUP
 }
 
 impl SyncedCustomRegistries {
@@ -323,7 +320,7 @@ impl SyncedCustomRegistries {
 
     pub fn owned_heap_bytes(&self) -> usize {
         self.registries
-            .iter()
+            .iter() // ORDER-FREE: sum of capacities
             .map(|(key, values)| {
                 key.capacity()
                     .saturating_add(values.capacity().saturating_mul(size_of::<Identifier>()))
@@ -338,7 +335,7 @@ pub fn validate_snapshot(
     snapshot: &Snapshot,
     local_registries: &[Arc<dyn mod_api::__private::RegistryDirectory>],
 ) -> Result<SyncedCustomRegistries, String> {
-    let mut synced = HashMap::with_capacity(snapshot.registries.len());
+    let mut synced = crate::fast_hash::FxHashMap::default(); // LOOKUP
     for server_reg in &snapshot.registries {
         let local = local_registries
             .iter()

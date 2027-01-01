@@ -1,4 +1,4 @@
-use super::{Mob, MobTypes};
+use super::{MobTypes, TestMob};
 use crate::mobs::world::with_built_test_world;
 use std::sync::Arc;
 use sunrise_core::geometry::Vec3;
@@ -31,14 +31,14 @@ fn fixture(block: &str, f: impl FnOnce(&super::MobWorld<'_>, &MobTypes)) {
     );
 }
 
-fn mob(types: &MobTypes, id: &str, y: f64) -> Mob {
-    let mut mob = Mob::new(
+fn mob(types: &MobTypes, id: &str, y: f64) -> TestMob {
+    let mut mob = TestMob::new(
         1,
         Arc::new(types.types[id].clone()),
         Vec3::new(0.5, y, 0.5),
         0.0,
     );
-    super::ai::register(&mut mob);
+    super::ai::register(&mut mob.mob);
     mob
 }
 
@@ -63,12 +63,23 @@ fn powder_snow_move_standing_and_sinking() {
             let mut test_level = crate::health::TestLevel::new(42);
             let mut events = Vec::new();
             for _ in 0..20 {
-                mob.travel(w, &mut test_level.level(), Vec3::ZERO, &mut events);
+                mob.mob.travel(
+                    &mut mob.base,
+                    &mut mob.synced,
+                    w,
+                    &mut test_level.level(),
+                    Vec3::ZERO,
+                    &mut events,
+                );
             }
             if stands {
-                assert_eq!(mob.core.position.y, 65.0, "{id}, boots={boots}");
+                assert_eq!(mob.base.position().y, 65.0, "{id}, boots={boots}");
             } else {
-                assert!(mob.core.position.y < 65.0, "{id}: {}", mob.core.position.y);
+                assert!(
+                    mob.base.position().y < 65.0,
+                    "{id}: {}",
+                    mob.base.position().y
+                );
             }
         }
     });
@@ -82,9 +93,20 @@ fn powder_snow_move_landing() {
         let mut test_level = crate::health::TestLevel::new(42);
         let mut events = Vec::new();
         for _ in 0..40 {
-            mob.travel(w, &mut test_level.level(), Vec3::ZERO, &mut events);
-            if mob.ground.on_ground {
-                assert_eq!(mob.core.position.y, 64.0 + f64::from(0.9f32));
+            mob.mob.travel(
+                &mut mob.base,
+                &mut mob.synced,
+                w,
+                &mut test_level.level(),
+                Vec3::ZERO,
+                &mut events,
+            );
+            if mob
+                .base
+                .flags
+                .contains(crate::store::base::BaseFlags::ON_GROUND)
+            {
+                assert_eq!(mob.base.position().y, 64.0 + f64::from(0.9f32));
                 return;
             }
         }
@@ -103,11 +125,22 @@ fn powder_snow_move_main_hand_scaffolding() {
         let mut test_level = crate::health::TestLevel::new(42);
         let mut events = Vec::new();
         for _ in 0..20 {
-            mob.travel(w, &mut test_level.level(), Vec3::ZERO, &mut events);
+            mob.mob.travel(
+                &mut mob.base,
+                &mut mob.synced,
+                w,
+                &mut test_level.level(),
+                Vec3::ZERO,
+                &mut events,
+            );
         }
-        assert_eq!(mob.core.position.y, 65.0);
+        assert_eq!(mob.base.position().y, 65.0);
         assert!(
-            mob.collision_subject(w.items.map(|items| items.entity_type_tags.as_ref()))
+            mob.mob
+                .collision_subject(
+                    &mob.base,
+                    w.items.map(|items| items.entity_type_tags.as_ref())
+                )
                 .main_hand
                 .unwrap()
                 .is_item("minecraft:scaffolding")

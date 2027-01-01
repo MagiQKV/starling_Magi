@@ -1,0 +1,2 @@
+sunrise-client-render hud::coverage_tests::scene_depth_and_overlay_annotations_share_fractional_scissor_edges lib daily gpu
+sunrise-client-render hud::coverage_tests::translucent_annotation_crossing_opaque_face_preserves_opaque_pixels lib daily gpu

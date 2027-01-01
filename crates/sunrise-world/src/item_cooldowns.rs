@@ -7,7 +7,7 @@ pub struct CooldownInstance {
 }
 pub struct ItemCooldowns<K> {
     pub tick_count: i32,
-    entries: JavaHashMap<K, CooldownInstance>,
+    entries: JavaHashMap<K, CooldownInstance>, // ORDER: ItemCooldowns.cooldowns
 }
 pub trait Observer<K: JavaKey + Clone> {
     type Error;

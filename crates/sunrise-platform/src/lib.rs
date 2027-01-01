@@ -52,7 +52,7 @@ pub use sunrise_java_properties as java_properties;
 pub mod hooks {
     pub use sunrise_hooks::{
         Activity, Client, ClientIdentity, ClientsOnly, Dimension, GameMode, GetTheGame, Hooks,
-        Play, Started, TooLate, connection, perf, register, seat, tunnel,
+        Insets, Play, Started, TooLate, connection, perf, register, seat, tunnel,
     };
 }
 

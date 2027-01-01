@@ -1,0 +1,8 @@
+ids = [
+    "type:FluidLook",
+    "handle:FluidLook::new",
+    "method:prelude::ClientRenderClientHost::fluid_look",
+    "method:ClientReloadHost::fluid_look",
+]
+why = "#7565: a client mod drawing custom fluid geometry or scaling a fluid's own tint alpha (such as a partially filled pipe) could not read the sprite, tint or block light level that `BlockEntityDrawContext::fluid_box` resolves. `ClientRenderClientHost::fluid_look` (with `#[decline_unavailable]` so partial client hosts without fluid-render state return `None`, and forwarded on `ClientReloadHost`) returns `Option<FluidLook>` (`sprite` as a stitched blocks-atlas key for `texture_sprites`, `tint`, `light`) from the same per-resource-load table, mapping flowing fluid IDs to their source and returning `None` for empty or unresolved fluids or before the blocks atlas loads. New type and read method only."
+migrate = "Nothing to change."

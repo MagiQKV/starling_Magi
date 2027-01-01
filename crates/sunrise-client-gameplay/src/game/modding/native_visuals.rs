@@ -46,12 +46,19 @@ pub fn rim_target_valid(
 
 impl ClientGame<'_> {
     /// Frame-local requests never persist after a mod is removed or a world changes.
-    pub fn native_frame_visuals(&self, alpha: f64, lines: &mut Vec<gizmos::Line>) -> FrameVisuals {
+    pub fn native_frame_visuals(
+        &self,
+        lp: &crate::game::ClientTurn,
+        alpha: f64,
+        lines: &mut Vec<gizmos::Line>,
+    ) -> FrameVisuals {
         let mut visuals = FrameVisuals::default();
+
         // Held and dropped items whose block the pack's `[[lights]]` colour shine in that colour,
+
         // as far as their dynamic light reaches.
         if let Some(renderer) = (self.client.renderer.0.as_ref()).filter(|r| r.has_light_colors()) {
-            for (source, item) in self.dynamic_light_sources(alpha) {
+            for (source, item) in self.dynamic_light_sources(lp, alpha) {
                 let Some(color) = item.and_then(|i| renderer.light_color(i)) else {
                     continue;
                 };
@@ -68,12 +75,12 @@ impl ClientGame<'_> {
                 ));
             }
         }
-        let Some(position) = self.common.player.as_ref().map(|player| player.position) else {
+        let Some(position) = lp.common.pl.player.as_ref().map(|player| player.position) else {
             return visuals;
         };
         let mut rims = Vec::new();
         let mut lights = Vec::new();
-        self.native_visuals(&mut rims, &mut lights);
+        self.native_visuals(lp, &mut rims, &mut lights);
         let close = |at: [f64; 3]| {
             at.iter().all(|v| v.is_finite())
                 && (at[0] - position.x).powi(2)
@@ -84,23 +91,24 @@ impl ClientGame<'_> {
         let mut edges = 0;
         for rim in rims.into_iter().take(8) {
             let pos = rim.pos;
-            let state = self.common.world.block(pos[0], pos[1], pos[2]);
+            let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
             if edges >= 256
                 || !rim.width.is_finite()
                 || !(0.5..=4.0).contains(&rim.width)
                 || !close(pos.map(|v| f64::from(v) + 0.5))
                 || !rim_target_valid(
-                    self.common
+                    lp.common
+                        .lv
                         .world
                         .chunks
                         .contains_key(&(pos[0].div_euclid(16), pos[2].div_euclid(16))),
                     state,
-                    self.common.world.air,
+                    lp.common.lv.world.air,
                 )
             {
                 continue;
             }
-            for edge in self.outline_edges_iter(state, pos).take(256 - edges) {
+            for edge in self.outline_edges_iter(lp, state, pos).take(256 - edges) {
                 lines.push(gizmos::Line {
                     start: [edge[0], edge[1], edge[2]],
                     end: [edge[3], edge[4], edge[5]],
@@ -118,7 +126,7 @@ impl ClientGame<'_> {
                 && (0.25..=16.0).contains(&l.radius)
                 && l.intensity.is_finite()
                 && (0.0..=1.0).contains(&l.intensity)
-                && self.common.world.chunks.contains_key(&(
+                && lp.common.lv.world.chunks.contains_key(&(
                     (l.at[0].floor() as i32).div_euclid(16),
                     (l.at[2].floor() as i32).div_euclid(16),
                 ))

@@ -229,18 +229,18 @@ class NightlyBuildPathTests(unittest.TestCase):
     def setUp(self):
         self.workflow = load("nightly-build.yml")
 
-    def run_kind(self, kind, break_glass="false", attempt="1", sdk_needed="true"):
-        outputs = {"pick": {"build": "true", "publish": "true", "break_glass": break_glass},
+    def run_kind(self, kind, attempt="1", sdk_needed="true"):
+        outputs = {"pick": {"build": "true", "publish": "true"},
                    "complete": {"complete": "true"}, "sdk": {"needed": sdk_needed}}
         return simulate(self.workflow, {"kind": kind, "dry_run": False, "issue": ""}, outputs,
                         {"run_attempt": attempt})
 
-    def test_an_ordinary_release_builds_signs_and_publishes_with_break_glass_skipped(self):
+    def test_an_ordinary_release_builds_signs_and_publishes(self):
+        for job in ("break-glass-umceko", "break-glass-aria", "break-glass"):
+            self.assertNotIn(job, self.workflow["jobs"])
         for kind in ("dev", "nightly", "stable"):
             with self.subTest(kind=kind):
                 results = self.run_kind(kind)
-                for job in ("break-glass-umceko", "break-glass-aria", "break-glass"):
-                    self.assertEqual(results[job], "skipped")
                 for job in ("exporters", "build", "complete", "sign", "publish"):
                     self.assertEqual(results[job], "success", job)
                 self.assertEqual(results["full-daily"], "success" if kind == "stable" else "skipped")
@@ -255,13 +255,13 @@ class NightlyBuildPathTests(unittest.TestCase):
                 for job in ("sdk", "sdk-index", "build", "sign", "publish"):
                     self.assertEqual(results[job], "success", job)
 
-    def test_a_break_glass_release_publishes_after_both_approvals_in_its_first_attempt_only(self):
-        results = self.run_kind("stable", break_glass="true")
-        for job in ("break-glass-umceko", "break-glass-aria", "break-glass", "build", "sign", "publish"):
-            self.assertEqual(results[job], "success", job)
-        retry = self.run_kind("stable", break_glass="true", attempt="2")
-        for job in ("break-glass", "exporters", "build", "sign", "publish"):
-            self.assertEqual(retry[job], "skipped", job)
+    def test_retired_break_glass_jobs_are_absent_and_stable_retries_run(self):
+        for job in ("break-glass-umceko", "break-glass-aria", "break-glass"):
+            self.assertNotIn(job, self.workflow["jobs"])
+        self.assertNotIn("break_glass", self.workflow["jobs"]["pick"].get("outputs", {}))
+        retry = self.run_kind("stable", attempt="2")
+        for job in ("exporters", "build", "sign", "publish"):
+            self.assertEqual(retry[job], "success", job)
 
 
 class ReleasePathTests(unittest.TestCase):

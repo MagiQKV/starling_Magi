@@ -19,7 +19,7 @@ fn install_into<'a>(
     for class in Class::ALL {
         tags.insert(class.tag().to_owned(), HashSet::new());
     }
-    let mut seen = HashSet::new();
+    let mut seen = sunrise_core::fast_hash::FxHashSet::default(); // LOOKUP
     for (block, chain) in states {
         if !seen.insert(block) {
             continue;

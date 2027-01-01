@@ -164,6 +164,24 @@ pub fn mods_switched() -> u64 {
     crate::runtime::mods_switched()
 }
 
+/// Identity of the active mod and part tables plus the mod-switch revision, for hook-mask caches.
+// no wire: process-local hook table identity, never crosses the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookTableKey {
+    mods_ptr: usize,
+    parts_ptr: usize,
+    switched: u64,
+}
+
+/// Current identity of the active mod and part tables and switch revision.
+pub fn hook_table_key() -> HookTableKey {
+    HookTableKey {
+        mods_ptr: crate::runtime::installed().map_or(0, |p| std::ptr::from_ref(p) as usize),
+        parts_ptr: crate::parts::installed().map_or(0, |p| std::ptr::from_ref(p) as usize),
+        switched: crate::runtime::mods_switched(),
+    }
+}
+
 /// Whether an installed mod subscribes to `hook`.
 pub fn listened(hook: HookId) -> bool {
     crate::listened(hook)
@@ -612,9 +630,17 @@ pub mod game {
     pub fn menu_opening(window: i32, opening: u64) -> MenuOpening {
         MenuOpening { window, opening }
     }
+    /// An entity handle the game names.
+    pub fn entity_ref(epoch: WorldEpoch, id: EntityId, inc: Incarnation) -> EntityRef {
+        EntityRef::new(epoch, id, inc)
+    }
     /// A player handle the game names.
-    pub fn player_ref(entity: EntityRef, uuid: u128) -> PlayerRef {
-        PlayerRef { entity, uuid }
+    pub fn player_ref(epoch: WorldEpoch, record: PlayerRecord, uuid: u128) -> PlayerRef {
+        PlayerRef::new(epoch, record, uuid)
+    }
+    /// A player-body handle the game names.
+    pub fn player_body_ref(player: PlayerRef, id: EntityId, inc: Incarnation) -> PlayerBodyRef {
+        PlayerBodyRef::new(player, id, inc)
     }
     /// The player a completion is for, as the game knows them.
     pub fn command_sender(uuid: u128, name: String, permission: PermissionLevel) -> CommandSender {
@@ -809,16 +835,52 @@ pub mod game {
         }
     }
 
+    #[non_exhaustive]
+    pub struct EntityRefFields {
+        pub epoch: WorldEpoch,
+        pub id: EntityId,
+        pub inc: Incarnation,
+    }
+    impl Fields for EntityRef {
+        type Fields<'a> = EntityRefFields;
+        fn fields(&self) -> EntityRefFields {
+            EntityRefFields {
+                epoch: self.epoch,
+                id: self.id,
+                inc: self.inc,
+            }
+        }
+    }
+
     pub struct PlayerRefFields {
-        pub entity: EntityRef,
+        pub epoch: WorldEpoch,
+        pub record: PlayerRecord,
         pub uuid: u128,
     }
     impl Fields for PlayerRef {
         type Fields<'a> = PlayerRefFields;
         fn fields(&self) -> PlayerRefFields {
             PlayerRefFields {
-                entity: self.entity,
+                epoch: self.epoch,
+                record: self.record,
                 uuid: self.uuid,
+            }
+        }
+    }
+
+    #[non_exhaustive]
+    pub struct PlayerBodyRefFields {
+        pub player: PlayerRef,
+        pub id: EntityId,
+        pub inc: Incarnation,
+    }
+    impl Fields for PlayerBodyRef {
+        type Fields<'a> = PlayerBodyRefFields;
+        fn fields(&self) -> PlayerBodyRefFields {
+            PlayerBodyRefFields {
+                player: self.player,
+                id: self.id,
+                inc: self.inc,
             }
         }
     }
@@ -1064,6 +1126,15 @@ pub fn fluid_state(
         falling,
         source,
     }
+}
+
+/// Parse a [`SizedFluidIngredient`] from JSON text against live fluid tags and registry keys.
+pub fn parse_runtime_fluid_ingredient(
+    json: &str,
+    tag_members: &dyn Fn(&str) -> Option<Vec<String>>,
+    fluid_key: &dyn Fn(&str) -> Option<crate::FluidKey>,
+) -> Result<Option<crate::SizedFluidIngredient>, crate::RecipeJsonError> {
+    crate::SizedFluidIngredient::parse_runtime_json(json, tag_members, fluid_key)
 }
 
 #[path = "__private/ingredient_parser.rs"]

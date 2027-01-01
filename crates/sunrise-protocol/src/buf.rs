@@ -809,7 +809,7 @@ impl LpVec3 {
         if v.is_nan() {
             0.0
         } else {
-            v.clamp(-1.717_986_918_3e10, 1.717_986_918_3e10)
+            v.clamp(-1.717_986_918_3e10, 1.717_986_918_3e10) // fallback: LpVec3.sanitize
         }
     }
 }

@@ -11,7 +11,10 @@ use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use sunrise_core::{nbt::Tag, position::BlockPos};
 use sunrise_world::{
@@ -172,9 +175,8 @@ fn registry() -> BlockRegistry {
     .unwrap()
 }
 
-/// The models each state of the registry draws, as a load of `fixture` bakes them: what a
-/// resource load or reload builds.
-fn load(fixture: &Fixture, definitions: Option<&BlockStateModelTable>) -> Vec<Vec<String>> {
+/// The catalog a load of `fixture` bakes: what a resource load or reload builds.
+fn catalog(fixture: &Fixture, definitions: Option<&BlockStateModelTable>) -> StateModels {
     let facts: BTreeMap<String, serde_json::Value> = serde_json::from_str(
         r#"{"rendtest:lamp":{"schema":{"powered":{"named":["false","true"]}},
             "states":[{"powered":"false"},{"powered":"true"}]},
@@ -183,7 +185,7 @@ fn load(fixture: &Fixture, definitions: Option<&BlockStateModelTable>) -> Vec<Ve
     .unwrap();
     let source = ResourceSource::directory(fixture.0.clone());
     let mut sprites = Sprites::new(source.clone());
-    let catalog = StateModels::from_facts_with_definitions(
+    StateModels::from_facts_with_definitions(
         &source,
         &registry(),
         &["rendtest:lamp", "rendtest:post"],
@@ -192,7 +194,15 @@ fn load(fixture: &Fixture, definitions: Option<&BlockStateModelTable>) -> Vec<Ve
         &ParsedModels::default(),
         definitions,
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// The models each state of the registry draws, as a load of `fixture` bakes them.
+fn load(fixture: &Fixture, definitions: Option<&BlockStateModelTable>) -> Vec<Vec<String>> {
+    drawn(&catalog(fixture, definitions))
+}
+
+fn drawn(catalog: &StateModels) -> Vec<Vec<String>> {
     (0..3)
         .map(|state| {
             catalog
@@ -462,4 +472,140 @@ fn panic_disables_provider_with_notice_and_non_panic_err_does_not_latch() {
         assert_eq!(flaky_calls.load(Ordering::Relaxed), 2);
         assert_eq!(recovered[0].as_ref().unwrap().model, "rendtest:block/on");
     });
+}
+
+/// A mod's block model property, `rendtest:gore`, answering what the test last set.
+struct Gore(Arc<Mutex<Option<String>>>);
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for Gore {
+    fn register_block_state_models(
+        &self,
+        _: &RegistrationContext,
+        event: &mut mod_api::RegisterBlockStateModelsEvent<'_>,
+    ) {
+        let value = Arc::clone(&self.0);
+        event.register_model_property(Identifier::parse("rendtest:gore").unwrap(), move |_| {
+            value.lock().unwrap().clone()
+        });
+    }
+}
+
+struct Client;
+impl mod_api::Host for Client {}
+mod_api::impl_host_areas!(Client);
+impl mod_api::ClientHost for Client {}
+mod_api::impl_client_host_areas!(Client);
+
+const GORE_LAMP: &str = r#"{"variants":{"":{"sunrise:select":{"property":"rendtest:gore",
+    "cases":[{"when":"off","apply":{"model":"rendtest:block/off"}},
+             {"when":["dim","low"],"apply":[{"model":"rendtest:block/dim"}]}],
+    "fallback":{"model":"rendtest:block/on"}}}}}"#;
+
+fn gore_table(value: &Arc<Mutex<Option<String>>>) -> BlockStateModelTable {
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "gore",
+        Box::new(Gore(Arc::clone(value))),
+    )]
+    .into();
+    let (table, kept) = mod_platform::testing::with_mods(mods, || {
+        let mut definitions = Vec::new();
+        mod_api::dispatch_register_block_state_models(
+            &RegistrationContext::new(),
+            &mut definitions,
+        );
+        freeze(definitions)
+    });
+    assert_eq!(kept, ["rendtest:gore"]);
+    table
+}
+
+/// A select draws the case holding its property's value, the fallback for any other or none,
+/// and a changed value switches it, with the properties that changed and the states that read
+/// them named so the game remeshes only the sections holding them.
+#[test]
+fn a_select_draws_the_case_of_the_propertys_current_value() {
+    let fixture = Fixture::new("select");
+    fixture.lamp(GORE_LAMP);
+    let value = Arc::new(Mutex::new(None));
+    let table = gore_table(&value);
+    let catalog = catalog(&fixture, Some(&table));
+    let post = names(&["rendtest:block/post", "rendtest:block/dim"]);
+    let drawing = |model: &str| [names(&[model]), names(&[model]), post.clone()];
+    // The game's refresh: the mod answers with the client host, the catalog takes the answers.
+    let ask = |catalog: &StateModels, answer: Option<&str>| {
+        *value.lock().unwrap() = answer.map(str::to_owned);
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "gore",
+            Box::new(Gore(Arc::clone(&value))),
+        )]
+        .into();
+        let values = mod_platform::testing::with_mods(mods, || table.property_values(&Client));
+        catalog.set_model_property_values(values)
+    };
+
+    assert_eq!(
+        catalog.model_properties().collect::<Vec<_>>(),
+        ["rendtest:gore"]
+    );
+    // No answer yet: the fallback.
+    assert_eq!(drawn(&catalog), drawing("rendtest:block/on"));
+    assert_eq!(ask(&catalog, Some("off")), ["rendtest:gore"]);
+    assert_eq!(drawn(&catalog), drawing("rendtest:block/off"));
+    // The same answer again changes nothing, so nothing remeshes.
+    assert!(ask(&catalog, Some("off")).is_empty());
+    // A case may list several values, and its arm may be a weighted list.
+    assert_eq!(ask(&catalog, Some("low")), ["rendtest:gore"]);
+    assert_eq!(drawn(&catalog), drawing("rendtest:block/dim"));
+    // A value no case holds, then no answer: the fallback.
+    assert_eq!(ask(&catalog, Some("raw")), ["rendtest:gore"]);
+    assert_eq!(drawn(&catalog), drawing("rendtest:block/on"));
+    assert_eq!(ask(&catalog, Some("off")), ["rendtest:gore"]);
+    assert_eq!(ask(&catalog, None), ["rendtest:gore"]);
+    assert_eq!(drawn(&catalog), drawing("rendtest:block/on"));
+    // Both lamp states read it; the post beside them does not.
+    assert_eq!(catalog.states_selecting(&["rendtest:gore".into()]), [0, 1]);
+    assert!(
+        catalog
+            .states_selecting(&["rendtest:other".into()])
+            .is_empty()
+    );
+    // Every model a select can draw is baked and listed for the state.
+    assert_eq!(catalog.state_slots(BlockStateId(0)).unwrap().len(), 3);
+}
+
+/// A select naming a property no mod registered refuses the file at load, as a variant naming
+/// a missing state property does; the blocks beside it load.
+#[test]
+fn a_select_of_an_unregistered_property_refuses_the_file() {
+    let fixture = Fixture::new("unregistered");
+    fixture.lamp(GORE_LAMP);
+    let post = names(&["rendtest:block/post", "rendtest:block/dim"]);
+    let expected = [Vec::new(), Vec::new(), post];
+    assert_eq!(load(&fixture, None), expected);
+    let other = Arc::new(Mutex::new(None));
+    let table = gore_table(&other);
+    fixture.lamp(&GORE_LAMP.replace("rendtest:gore", "rendtest:never"));
+    assert_eq!(load(&fixture, Some(&table)), expected);
+}
+
+/// A file without a select binds no property: nothing is asked of a mod and nothing remeshes.
+#[test]
+fn blocks_without_a_select_are_unchanged() {
+    let fixture = Fixture::new("plain");
+    fixture.lamp(r#"{"variants":{"powered=false":{"model":"rendtest:block/off"},"powered=true":[{"model":"rendtest:block/on"},{"model":"rendtest:block/dim"}]}}"#);
+    let value = Arc::new(Mutex::new(Some("off".to_owned())));
+    let table = gore_table(&value);
+    let catalog = catalog(&fixture, Some(&table));
+    assert_eq!(catalog.model_properties().count(), 0);
+    assert!(
+        catalog
+            .set_model_property_values(BTreeMap::new())
+            .is_empty()
+    );
+    assert!(
+        catalog
+            .states_selecting(&["rendtest:gore".into()])
+            .is_empty()
+    );
+    assert_eq!(drawn(&catalog)[0], names(&["rendtest:block/off"]));
 }

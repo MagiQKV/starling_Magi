@@ -44,24 +44,31 @@ pub(super) fn reducible_model_sprites(
 }
 
 impl HudAtlas {
-    /// `layout`, but when `extras` (Custom Item Textures) make the images more than `max`
-    /// holds, without them: they are left out, not the packs.
+    /// `layout`, but when the images are more than `max` holds, without the `extras`, one set
+    /// at a time in their order (the mod fluids' camera overlays, then the packs' Custom Item
+    /// Textures), each named in the log: they are left out, not the packs. A set is left out
+    /// only while the images still don't fit, so a mod's overlays never cost a pack its
+    /// textures when leaving them out is enough.
     pub(super) fn layout_leaving_out(
         images: &mut Vec<PackedImage>,
         animated: &mut Vec<String>,
-        extras: &HashSet<String>,
+        extras: &[(&HashSet<String>, &str)],
         max: u32,
     ) -> Result<(u32, Vec<(u32, u32)>, u32)> {
-        match Self::layout(images, max) {
-            Err(e) if !extras.is_empty() => {
-                images.retain(|i| !extras.contains(&i.0));
-                animated.retain(|n| !extras.contains(n));
-                let layout = Self::layout(images, max)?;
-                log::warn!("left out the custom item textures: {e}");
-                Ok(layout)
+        let mut layout = Self::layout(images, max);
+        for (extra, what) in extras {
+            let Err(e) = &layout else {
+                break;
+            };
+            if extra.is_empty() {
+                continue;
             }
-            layout => layout,
+            log::warn!("left out the {what}: {e}");
+            images.retain(|i| !extra.contains(&i.0));
+            animated.retain(|n| !extra.contains(n));
+            layout = Self::layout(images, max);
         }
+        layout
     }
     /// Last resort for a pack that exceeds the shared atlas: halve model
     /// textures until they fit, retaining their logical GUI sizes. Never

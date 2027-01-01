@@ -32,6 +32,13 @@ impl DensitySampler for SliceSampler {
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])
     }
+    fn vertical_slice_inputs(&self) -> Option<(i32, Vec<&Arc<dyn DensitySampler>>)> {
+        if matches!(self.axes, SliceAxes::Y(_)) {
+            Some((1, Vec::new()))
+        } else {
+            Some((1, vec![&self.input]))
+        }
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,

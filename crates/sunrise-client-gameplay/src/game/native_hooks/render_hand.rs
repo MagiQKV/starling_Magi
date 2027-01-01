@@ -23,11 +23,12 @@ impl crate::game::ClientGame<'_> {
     /// the default geometry, and player render state is not exposed.
     pub(in crate::game) fn native_render_hand(
         &self,
+        lp: &crate::game::ClientTurn,
         render: &mut mod_api::HandRender<'_>,
         draw: &mut dyn mod_api::HandDrawContext,
         canceled: &mut bool,
     ) {
-        self.fire_render_hand(render, draw, canceled);
+        self.fire_render_hand(lp, render, draw, canceled);
     }
 }
 
@@ -40,6 +41,7 @@ impl crate::game::ClientGame<'_> {
     /// item id, as the arm's.
     pub(in crate::game) fn render_hand_cancelled(
         &self,
+        lp: &crate::game::ClientTurn,
         render: &mut mod_api::HandRender<'_>,
         to_world: glam::Mat4,
         light: u32,
@@ -47,19 +49,21 @@ impl crate::game::ClientGame<'_> {
         runs: &mut Vec<(u32, i32)>,
     ) -> bool {
         let start = out.len();
-        let eye = self.common.eye_position().unwrap_or_default();
+        let eye = self.common.eye_position(&lp.common).unwrap_or_default();
         let camera = self.client.native_camera_frame.as_ref().map_or_else(
             || glam::DVec3::from_array(eye),
             |c| glam::DVec3::from(c.position),
         );
         let mut canceled = false;
-        self.with_world_view(camera, render.partial, None, |view| {
+        self.with_world_view(lp, camera, render.partial, None, |view| {
             let mut draw = BlockEntityDraw::posed_with_view(
                 view,
                 light,
                 eye.map(|c| c.floor() as i32),
                 to_world,
-                sunrise_client::block_entity_render::diffuse_lights(self.common.dim == Dim::Nether),
+                sunrise_client::block_entity_render::diffuse_lights(
+                    lp.common.lv.dim() == Dim::Nether,
+                ),
                 std::mem::take(out),
             )
             .track_normal_pose()
@@ -69,8 +73,9 @@ impl crate::game::ClientGame<'_> {
                 self.entity_batch_reserved_quads(),
             );
             self.native_render_hand(
+                lp,
                 render,
-                &mut crate::game::host::draw::GameBlockEntityDrawContext::new(self, &mut draw),
+                &mut crate::game::host::draw::GameBlockEntityDrawContext::new(lp, self, &mut draw),
                 &mut canceled,
             );
             *out = draw.into_vertices();

@@ -81,8 +81,8 @@ impl fmt::Display for WidenBoundsError {
 #[derive(Clone, Debug)]
 pub struct Catalog {
     attributes: Vec<RegisteredAttribute>,
-    ids: BTreeMap<String, AttributeId>,
-    defaults: BTreeMap<String, Arc<[Option<f64>]>>,
+    ids: BTreeMap<String, AttributeId>,             // LOOKUP
+    defaults: BTreeMap<String, Arc<[Option<f64>]>>, // LOOKUP
 }
 /// A row `Catalog::with_entity_row` or `Catalog::with_entity_additions`
 /// refused: an override names an attribute the catalog does not know, or the
@@ -139,7 +139,7 @@ impl Catalog {
             return Err(invalid("attribute catalog data version mismatch"));
         }
         let mut attributes = Vec::new();
-        let mut ids = BTreeMap::new();
+        let mut ids = BTreeMap::new(); // LOOKUP
         for a in v["attributes"]
             .as_array()
             .ok_or_else(|| invalid("missing attributes"))?
@@ -171,7 +171,7 @@ impl Catalog {
                 tooltip: super::Tooltip::default(),
             });
         }
-        let mut defaults = BTreeMap::new();
+        let mut defaults = BTreeMap::new(); // LOOKUP
         for (entity, values) in v["entities"]
             .as_object()
             .ok_or_else(|| invalid("missing entity defaults"))?
@@ -423,7 +423,7 @@ impl Catalog {
             .map(|(i, a)| (AttributeId(i), a))
     }
     pub fn entities(&self) -> impl Iterator<Item = &str> {
-        self.defaults.keys().map(String::as_str)
+        self.defaults.keys().map(String::as_str) // ORDER-FREE: sorted keys
     }
     pub fn create(self: &Arc<Self>, entity: &str) -> Option<EntityAttributes> {
         let bases = self.defaults.get(entity)?.clone();

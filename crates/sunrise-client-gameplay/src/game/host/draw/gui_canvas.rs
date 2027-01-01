@@ -7,7 +7,7 @@ use mod_api::{
     GuiSpriteRegion, GuiVertex, ItemStack, Text, TextLayoutSize, TextLayoutSpec, TextMeshRef,
 };
 use sunrise_client::{
-    hud::{GuiSprite, HudAtlas, HudBatch},
+    hud::{Blend as HudBlend, EndPortalFill, GuiSprite, HudAtlas, HudBatch},
     hud_layout::{
         Blend, IDENTITY, Pose, PoseOp, ResolvedGuiQuad, abgr, paint_fill_gradient,
         paint_player_face, pose_apply, pose_point,
@@ -20,8 +20,8 @@ use sunrise_gameplay_common::game::api_values::{TryIntoEngine, stack_value};
 pub(in crate::game) struct GameGuiCanvas<'a, 'g> {
     batch: &'a mut HudBatch,
     atlas: &'a HudAtlas,
-    /// Absent only for the renderer-only canvas fixture.
-    game: Option<&'a ClientGame<'g>>,
+    /// The game and its turn; absent only for the renderer-only canvas fixture.
+    game: Option<(&'a ClientGame<'g>, &'a crate::game::ClientTurn)>,
     head_skins: &'a HeadSkinJournal,
     pose: Pose,
     /// Screen-space edges, not affected by future changes of pose.
@@ -33,6 +33,7 @@ pub(in crate::game) struct GameGuiCanvas<'a, 'g> {
 impl ClientGame<'_> {
     pub(in crate::game) fn draw_item_decorator(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         stack: &EngineStack,
         x: f32,
@@ -41,11 +42,11 @@ impl ClientGame<'_> {
         let _ = GameGuiCanvas::draw_root(
             batch,
             &self.client.gui.atlas,
-            Some(self),
+            Some((self, lp)),
             None,
             true,
             &mut |draw| {
-                self.native_item_decorations(stack, x, y, draw);
+                self.native_item_decorations(lp, stack, x, y, draw);
                 Ok(())
             },
         );
@@ -56,7 +57,7 @@ impl GameGuiCanvas<'_, '_> {
     pub(in crate::game) fn draw(
         batch: &mut HudBatch,
         atlas: &HudAtlas,
-        game: Option<&ClientGame<'_>>,
+        game: Option<(&ClientGame<'_>, &crate::game::ClientTurn)>,
         scissor: Option<[f32; 4]>,
         draw: &mut dyn FnMut(&mut dyn GuiCanvas) -> Result<(), GuiDrawError>,
     ) -> Result<(), GuiDrawError> {
@@ -66,7 +67,7 @@ impl GameGuiCanvas<'_, '_> {
     fn draw_root(
         batch: &mut HudBatch,
         atlas: &HudAtlas,
-        game: Option<&ClientGame<'_>>,
+        game: Option<(&ClientGame<'_>, &crate::game::ClientTurn)>,
         scissor: Option<[f32; 4]>,
         decorating: bool,
         draw: &mut dyn FnMut(&mut dyn GuiCanvas) -> Result<(), GuiDrawError>,
@@ -82,7 +83,7 @@ impl GameGuiCanvas<'_, '_> {
             decorating,
         }
         .group(draw)?;
-        if let Some(game) = game
+        if let Some((game, _)) = game
             && !head_skins.is_empty()
         {
             game.commit_head_skin_journal(head_skins);
@@ -301,12 +302,17 @@ fn fluid_fill(
     }
     let corners = |[x0, y0, x1, y1]: [f64; 4]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     let local = corners([cx0, cy0, cx1, cy1].map(f64::from)).map(|p| unpose_f64(pose, p));
-    let min = |axis: usize| local.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
+    let min = |axis: usize| {
+        local
+            .iter()
+            .map(|p| p[axis])
+            .fold(f64::INFINITY, sunrise_core::jmath::min_f64)
+    };
     let max = |axis: usize| {
         local
             .iter()
             .map(|p| p[axis])
-            .fold(f64::NEG_INFINITY, f64::max)
+            .fold(f64::NEG_INFINITY, sunrise_core::jmath::max_f64)
     };
     let (x0, x1) = (min(0).max(left), max(0).min(right));
     let (y0, y1) = (min(1).max(top), max(1).min(bottom));
@@ -471,21 +477,22 @@ impl GuiCanvas for GameGuiCanvas<'_, '_> {
     }
 
     fn fill(&mut self, rect @ [x, y, ..]: [f32; 4], argb: u32) -> Result<(), GuiDrawError> {
-        let [x1, y1] = rect_end(rect)?;
-        let (left, right) = (x.min(x1), x.max(x1));
-        let (top, bottom) = (y.min(y1), y.max(y1));
+        let corners = sorted_rect_corners([x, y], rect_end(rect)?);
         self.paint(|batch, atlas| {
-            batch.fill_quad(
-                atlas,
-                [[left, top], [right, top], [right, bottom], [left, bottom]],
-                abgr(argb),
-            );
+            batch.fill_quad(atlas, corners, abgr(argb));
         })
     }
 
     fn fill_gradient(&mut self, rect: [f32; 4], top: u32, bottom: u32) -> Result<(), GuiDrawError> {
         rect_end(rect)?;
         self.paint(|batch, atlas| paint_fill_gradient(batch, atlas, rect, top, bottom))
+    }
+
+    fn end_portal(&mut self, rect: [f32; 4]) -> Result<(), GuiDrawError> {
+        rect_end(rect)?;
+        let (game, lp) = self.game.ok_or(GuiDrawError::Unavailable)?;
+        let fill = game.end_portal_fill(lp);
+        self.paint_end_portal(rect, fill)
     }
 
     fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) -> Result<(), GuiDrawError> {
@@ -553,7 +560,7 @@ impl GuiCanvas for GameGuiCanvas<'_, '_> {
 
     fn draw_text_mesh(&mut self, mesh: TextMeshRef, argb: u32) -> Result<(), GuiDrawError> {
         use crate::game::client_side::native_text_meshes::{GuiForm, text_mesh};
-        let game = self.game.ok_or(GuiDrawError::Unavailable)?;
+        let (game, _) = self.game.ok_or(GuiDrawError::Unavailable)?;
         let meshes = game.client.text_meshes.borrow();
         let mesh =
             text_mesh(&meshes, mesh, self.atlas.font.epoch()).ok_or(GuiDrawError::StaleTextMesh)?;
@@ -578,15 +585,16 @@ impl GuiCanvas for GameGuiCanvas<'_, '_> {
     }
 
     fn item(&mut self, stack: &ItemStack, at: [f32; 2], seed: i32) -> Result<(), GuiDrawError> {
-        let Some(stack) = drawable_stack(self.game, self.batch.scale.max(1.0), stack)? else {
+        let game_only = self.game.map(|(game, _)| game);
+        let Some(stack) = drawable_stack(game_only, self.batch.scale.max(1.0), stack)? else {
             return Ok(());
         };
         self.check_item_geometry(at)?;
-        let game = self.game.ok_or(GuiDrawError::Unavailable)?;
+        let (game, lp) = self.game.ok_or(GuiDrawError::Unavailable)?;
         let head_skins = self.head_skins;
         head_skins.scope(|| {
             self.paint(|batch, _| {
-                game.draw_item_model_with_skins(batch, &stack, at, seed, Some(head_skins));
+                game.draw_item_model_with_skins(lp, batch, &stack, at, seed, Some(head_skins));
             })
         })
     }
@@ -616,18 +624,20 @@ impl GuiCanvas for GameGuiCanvas<'_, '_> {
         at @ [x, y]: [f32; 2],
         count: Option<&str>,
     ) -> Result<(), GuiDrawError> {
-        let Some(stack) = drawable_stack(self.game, self.batch.scale.max(1.0), stack)? else {
+        let game_only = self.game.map(|(game, _)| game);
+        let Some(stack) = drawable_stack(game_only, self.batch.scale.max(1.0), stack)? else {
             return Ok(());
         };
         self.check_item_geometry(at)?;
-        let game = self.game.ok_or(GuiDrawError::Unavailable)?;
+        let (game, lp) = self.game.ok_or(GuiDrawError::Unavailable)?;
         self.paint(|batch, _| {
-            game.draw_vanilla_item_decorations(batch, &stack, x, y, count);
+            game.draw_vanilla_item_decorations(lp, batch, &stack, x, y, count);
         })?;
         // Its draws already use this pose and scissor. Only the vanilla suffix above needs
         // transforming, not the whole decorator call.
         if !self.decorating {
             game.native_item_decorations(
+                lp,
                 &stack,
                 x,
                 y,
@@ -749,7 +759,7 @@ impl GuiCanvas for GameGuiCanvas<'_, '_> {
         // neither is refused here, and only one released after this call draws the missing texture.
         let dynamic = self
             .game
-            .and_then(|game| game.client.dynamic_textures.get(id));
+            .and_then(|(game, _)| game.client.dynamic_textures.get(id));
         if dynamic.is_none() && !self.atlas.has_texture(id) {
             return Err(GuiDrawError::UnknownTexture);
         }
@@ -772,7 +782,7 @@ impl GuiCanvas for GameGuiCanvas<'_, '_> {
     ) -> Result<(), GuiDrawError> {
         let dst = [at[0], at[1], size, size];
         rect_end(dst)?;
-        let game = self.game.ok_or(GuiDrawError::Unavailable)?;
+        let (game, _) = self.game.ok_or(GuiDrawError::Unavailable)?;
         let head_skins = self.head_skins;
         head_skins.scope(|| {
             let mut skin_name = String::new();
@@ -787,14 +797,14 @@ impl GuiCanvas for GameGuiCanvas<'_, '_> {
         if !view.is_drawable() {
             return Err(GuiDrawError::Entity(GuiEntityError::BadView));
         }
-        let game = self.game.ok_or(GuiDrawError::Unavailable)?;
+        let (game, lp) = self.game.ok_or(GuiDrawError::Unavailable)?;
         // The entity's own depth pass is cut at the posed box, as `DrawContext::entity` cuts it
         // at the box; the group's scissor still applies on top.
         let pose = self.pose;
         let clip = posed_bounds(pose, view.rect)?;
         self.paint_in_pose(pose, |batch, _| {
             let start = batch.vertices.len();
-            game.native_draw_entity_clipped(batch, entity, view, clip)
+            game.native_draw_entity_clipped(lp, batch, entity, view, clip)
                 .map_err(entity_error)?;
             // The depth pass's cut is an axis-aligned rectangle of the screen: exact for a pose
             // that keeps the axes, but a turned one would let the model spill from the box into
@@ -807,12 +817,35 @@ impl GuiCanvas for GameGuiCanvas<'_, '_> {
     }
 }
 
+fn sorted_rect_corners([x, y]: [f32; 2], [x1, y1]: [f32; 2]) -> [[f32; 2]; 4] {
+    let (left, right) = (x.min(x1), x.max(x1));
+    let (top, bottom) = (y.min(y1), y.max(y1));
+    [[left, top], [right, top], [right, bottom], [left, bottom]]
+}
+
+impl GameGuiCanvas<'_, '_> {
+    /// Draws a sorted `rect` quad in `HudBlend::EndPortal` using explicit corners to avoid `f32` width rounding.
+    fn paint_end_portal(
+        &mut self,
+        rect @ [x, y, ..]: [f32; 4],
+        fill: EndPortalFill,
+    ) -> Result<(), GuiDrawError> {
+        let corners = sorted_rect_corners([x, y], rect_end(rect)?);
+        self.paint(|batch, atlas| {
+            let start = batch.vertices.len();
+            batch.fill_quad(atlas, corners, u32::MAX);
+            batch.blend_since(start, HudBlend::EndPortal);
+            batch.end_portal = fill;
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use sunrise_assets::resource_source::ResourceSource;
-    use sunrise_client::hud::{Blend as HudBlend, Rect};
+    use sunrise_client::hud::Rect;
 
     /// The multiply rounds to the nearest byte for every pair of channels, and white is neutral.
     #[test]
@@ -868,71 +901,74 @@ mod tests {
     #[ignore = "daily"]
     fn a_tinted_item_multiplies_the_vertices_the_item_draws() {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            // The glint options a frame captures (full strength), as a frame drawing items has.
-            game.client.glint_frame = sunrise_client::item_render::GlintFrame {
-                millis: 0,
-                speed: 1.0,
-                alpha: 1.0,
-                sprite: game
-                    .client
-                    .gui
-                    .atlas
-                    .sprites
-                    .contains_key("misc/enchanted_glint_item"),
-            };
-            assert!(
-                game.client.glint_frame.sprite,
-                "the glint's sprite is in the atlas"
-            );
-            // A plain item, and one that always has the glint.
-            for (item, foil) in [
-                ("minecraft:diamond_sword", false),
-                ("minecraft:enchanted_golden_apple", true),
-            ] {
-                let stack = mod_api::ItemStack::new(mod_api::__private::item_key(item).unwrap(), 1)
-                    .unwrap();
-                let draw = |argb: Option<u32>| {
-                    let mut batch = HudBatch::scratch([320, 240]);
-                    GameGuiCanvas::draw(
-                        &mut batch,
-                        &game.client.gui.atlas,
-                        Some(&*game),
-                        None,
-                        &mut |root| match argb {
-                            None => root.item(&stack, [4.0, 4.0], 0),
-                            Some(argb) => root.item_tinted(&stack, [4.0, 4.0], 0, argb),
-                        },
-                    )
-                    .unwrap();
-                    batch
-                        .vertices
-                        .iter()
-                        .map(|v| (v.pos, v.uv, v.color))
-                        .collect::<Vec<_>>()
+            game.with_here(|game, lp| {
+                // The glint options a frame captures (full strength), as a frame drawing items has.
+                game.client.glint_frame = sunrise_client::item_render::GlintFrame {
+                    millis: 0,
+                    speed: 1.0,
+                    alpha: 1.0,
+                    sprite: game
+                        .client
+                        .gui
+                        .atlas
+                        .sprites
+                        .contains_key("misc/enchanted_glint_item"),
                 };
-                let plain = draw(None);
-                assert!(!plain.is_empty());
-                assert_eq!(draw(Some(0xFFFF_FFFF)), plain);
-                assert!(draw(Some(0x00FF_FFFF)).is_empty());
-                let tint = 0x80FF_4000;
-                let tinted = draw(Some(tint));
-                assert_eq!(tinted.len(), plain.len());
-                for ((pos, uv, color), (plain_pos, plain_uv, plain_color)) in
-                    tinted.iter().zip(&plain)
-                {
-                    assert_eq!((pos, uv), (plain_pos, plain_uv));
-                    assert_eq!(*color, multiply_abgr(*plain_color, abgr(tint)));
+                assert!(
+                    game.client.glint_frame.sprite,
+                    "the glint's sprite is in the atlas"
+                );
+                // A plain item, and one that always has the glint.
+                for (item, foil) in [
+                    ("minecraft:diamond_sword", false),
+                    ("minecraft:enchanted_golden_apple", true),
+                ] {
+                    let stack =
+                        mod_api::ItemStack::new(mod_api::__private::item_key(item).unwrap(), 1)
+                            .unwrap();
+                    let draw = |argb: Option<u32>| {
+                        let mut batch = HudBatch::scratch([320, 240]);
+                        GameGuiCanvas::draw(
+                            &mut batch,
+                            &game.client.gui.atlas,
+                            Some((&*game, &*lp)),
+                            None,
+                            &mut |root| match argb {
+                                None => root.item(&stack, [4.0, 4.0], 0),
+                                Some(argb) => root.item_tinted(&stack, [4.0, 4.0], 0, argb),
+                            },
+                        )
+                        .unwrap();
+                        batch
+                            .vertices
+                            .iter()
+                            .map(|v| (v.pos, v.uv, v.color))
+                            .collect::<Vec<_>>()
+                    };
+                    let plain = draw(None);
+                    assert!(!plain.is_empty());
+                    assert_eq!(draw(Some(0xFFFF_FFFF)), plain);
+                    assert!(draw(Some(0x00FF_FFFF)).is_empty());
+                    let tint = 0x80FF_4000;
+                    let tinted = draw(Some(tint));
+                    assert_eq!(tinted.len(), plain.len());
+                    for ((pos, uv, color), (plain_pos, plain_uv, plain_color)) in
+                        tinted.iter().zip(&plain)
+                    {
+                        assert_eq!((pos, uv), (plain_pos, plain_uv));
+                        assert_eq!(*color, multiply_abgr(*plain_color, abgr(tint)));
+                    }
+                    // The glint's quads (atlas U at 2 or more, the shader's glint marker) are drawn white,
+                    // so tinted they carry the tint itself, which the glint shader multiplies by.
+                    let glint: Vec<u32> = tinted
+                        .iter()
+                        .filter(|(_, uv, _)| uv[0] >= 2.0)
+                        .map(|&(_, _, color)| color)
+                        .collect();
+                    assert_eq!(!glint.is_empty(), foil, "{item}");
+                    assert!(glint.iter().all(|&color| color == abgr(tint)), "{item}");
                 }
-                // The glint's quads (atlas U at 2 or more, the shader's glint marker) are drawn white,
-                // so tinted they carry the tint itself, which the glint shader multiplies by.
-                let glint: Vec<u32> = tinted
-                    .iter()
-                    .filter(|(_, uv, _)| uv[0] >= 2.0)
-                    .map(|&(_, _, color)| color)
-                    .collect();
-                assert_eq!(!glint.is_empty(), foil, "{item}");
-                assert!(glint.iter().all(|&color| color == abgr(tint)), "{item}");
-            }
+            })
         });
     }
 
@@ -1455,6 +1491,105 @@ mod tests {
     }
 
     #[test]
+    fn safe_area_leaves_nested_mod_scissors_and_visible_bounds_local() {
+        let atlas = HudAtlas::boot();
+        let frame =
+            sunrise_client::window::GuiFrame::from_insets([853, 481], 2, true, Some([15, 9, 7, 3]));
+        let mut batch = HudBatch::for_frame(&frame);
+        GameGuiCanvas::draw(&mut batch, &atlas, None, None, &mut |root| {
+            root.scope(
+                &[PoseOp::Translate(3.0, 4.0)],
+                Some([-5.0, -8.0, 16.0, 17.0]),
+                &mut |outer| {
+                    outer.scope(&[], Some([2.0, 3.0, 20.0, 20.0]), &mut |inner| {
+                        inner.fill([-32.0, -32.0, 64.0, 64.0], u32::MAX)
+                    })
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            batch.scissors_in(0..6).next(),
+            Some((0..6, Some([5.0, 7.0, 14.0, 13.0])))
+        );
+        assert_eq!(batch.visible_vertex_bounds(0), Some([5.0, 7.0, 9.0, 6.0]));
+    }
+
+    #[test]
+    fn end_portal_fills_the_sorted_rectangle_in_the_end_portal_blend() {
+        let atlas = HudAtlas::build(&ResourceSource::directory(
+            "/nonexistent/sunrise-test-assets".into(),
+        ))
+        .unwrap();
+        let fill = EndPortalFill {
+            sprites: [[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]],
+            blur: [false; 2],
+            clamp: [false; 2],
+            game_time: 0.25,
+        };
+        let mut batch = HudBatch::scratch([320, 240]);
+        let head_skins = HeadSkinJournal::default();
+        let mut canvas = GameGuiCanvas {
+            batch: &mut batch,
+            atlas: &atlas,
+            game: None,
+            head_skins: &head_skins,
+            pose: IDENTITY,
+            scissor: None,
+            decorating: false,
+        };
+        canvas
+            .paint_end_portal([30.0, 20.0, -20.0, -10.0], fill)
+            .unwrap();
+        canvas
+            .paint_end_portal([100.0, 10.0, -1e20, 20.0], fill)
+            .unwrap();
+        assert_eq!(batch.vertices.len(), 12);
+        let pos: Vec<[f32; 2]> = batch.vertices.iter().map(|v| v.pos).collect();
+        assert_eq!(
+            &pos[0..6],
+            &[
+                [10.0, 10.0],
+                [30.0, 10.0],
+                [30.0, 20.0],
+                [10.0, 10.0],
+                [30.0, 20.0],
+                [10.0, 20.0],
+            ]
+        );
+        // Preserves the visible right edge (100.0) even when the negative extent dwarfs it in f32.
+        assert_eq!(
+            &pos[6..12],
+            &[
+                [-1e20, 10.0],
+                [100.0, 10.0],
+                [100.0, 30.0],
+                [-1e20, 10.0],
+                [100.0, 30.0],
+                [-1e20, 30.0],
+            ]
+        );
+        assert!(batch.vertices.iter().all(|v| v.color == u32::MAX));
+        assert_eq!(batch.blends, [(0..12, HudBlend::EndPortal)]);
+        assert_eq!(batch.end_portal, fill);
+
+        let mut batch = HudBatch::scratch([320, 240]);
+        GameGuiCanvas::draw(&mut batch, &atlas, None, None, &mut |root| {
+            assert_eq!(
+                root.end_portal([f32::NAN, 0.0, 8.0, 8.0]),
+                Err(GuiDrawError::NotFinite)
+            );
+            assert_eq!(
+                root.end_portal([0.0, 0.0, 8.0, 8.0]),
+                Err(GuiDrawError::Unavailable)
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(batch.vertices.is_empty() && batch.blends.is_empty());
+    }
+
+    #[test]
     fn player_face_rejects_non_finite_geometry_and_missing_game() {
         let atlas = HudAtlas::build(&ResourceSource::directory(
             "/nonexistent/sunrise-test-assets".into(),
@@ -1649,6 +1784,7 @@ mod tests {
             world: None,
             bucket_item: None,
             measures: Default::default(),
+            camera: Default::default(),
         };
         // A zero alpha draws opaque, as in the world.
         let oil = sunrise_client::fluid_models::look_appearance(&look(Some(0x0011_2233)), &[]);
@@ -1901,137 +2037,142 @@ mod tests {
             return;
         }
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            let look = mod_api::GuiEntityLook::Turned {
-                yaw: 30.0,
-                pitch: 0.0,
-            };
-            let view = GuiEntityView::new([0.0, 0.0, 16.0, 16.0], 8.0, 0.0, look);
-            let zombie = GuiEntity::kind("minecraft:zombie");
-            let mut plain = HudBatch::scratch([320, 240]);
-            game.native_draw_entity(&mut plain, &zombie, view).unwrap();
-            assert!(!plain.vertices.is_empty(), "the zombie's model is drawn");
+            game.with_here(|game, lp| {
+                let look = mod_api::GuiEntityLook::Turned {
+                    yaw: 30.0,
+                    pitch: 0.0,
+                };
+                let view = GuiEntityView::new([0.0, 0.0, 16.0, 16.0], 8.0, 0.0, look);
+                let zombie = GuiEntity::kind("minecraft:zombie");
+                let mut plain = HudBatch::scratch([320, 240]);
+                game.native_draw_entity(lp, &mut plain, &zombie, view)
+                    .unwrap();
+                assert!(!plain.vertices.is_empty(), "the zombie's model is drawn");
 
-            let mut batch = HudBatch::scratch([320, 240]);
-            let game = &*game;
-            GameGuiCanvas::draw_root(
-                &mut batch,
-                &game.client.gui.atlas,
-                Some(game),
-                None,
-                true,
-                &mut |root| {
-                    root.scope(
-                        &[PoseOp::Translate(40.0, 30.0)],
-                        Some([0.0, 0.0, 16.0, 16.0]),
-                        &mut |slot| slot.entity(&zombie, view),
-                    )
-                },
-            )
-            .unwrap();
-            assert_eq!(batch.vertices.len(), plain.vertices.len());
-            for (drawn, want) in batch.vertices.iter().zip(&plain.vertices) {
-                assert_eq!(drawn.pos, [want.pos[0] + 40.0, want.pos[1] + 30.0]);
+                let mut batch = HudBatch::scratch([320, 240]);
+                let game = &*game;
+                let lp = &*lp;
+                GameGuiCanvas::draw_root(
+                    &mut batch,
+                    &game.client.gui.atlas,
+                    Some((game, lp)),
+                    None,
+                    true,
+                    &mut |root| {
+                        root.scope(
+                            &[PoseOp::Translate(40.0, 30.0)],
+                            Some([0.0, 0.0, 16.0, 16.0]),
+                            &mut |slot| slot.entity(&zombie, view),
+                        )
+                    },
+                )
+                .unwrap();
+                assert_eq!(batch.vertices.len(), plain.vertices.len());
+                for (drawn, want) in batch.vertices.iter().zip(&plain.vertices) {
+                    assert_eq!(drawn.pos, [want.pos[0] + 40.0, want.pos[1] + 30.0]);
+                    assert_eq!(
+                        (drawn.uv, drawn.color, drawn.depth),
+                        (want.uv, want.color, want.depth)
+                    );
+                }
+                let n = batch.vertices.len() as u32;
                 assert_eq!(
-                    (drawn.uv, drawn.color, drawn.depth),
-                    (want.uv, want.color, want.depth)
+                    batch.scissors_in(0..n).collect::<Vec<_>>(),
+                    [(0..n, Some([40.0, 30.0, 56.0, 46.0]))]
                 );
-            }
-            let n = batch.vertices.len() as u32;
-            assert_eq!(
-                batch.scissors_in(0..n).collect::<Vec<_>>(),
-                [(0..n, Some([40.0, 30.0, 56.0, 46.0]))]
-            );
-            let device = |v: f32| (v * batch.scale).max(0.0) as u32;
-            let (x0, y0) = (device(40.0), device(30.0));
-            let clip = [x0, y0, device(56.0) - x0, device(46.0) - y0];
-            assert_eq!(batch.runs(), [(0..n, HudBlend::Depth(clip))]);
+                let device = |v: f32| (v * batch.scale).max(0.0) as u32;
+                let (x0, y0) = (device(40.0), device(30.0));
+                let clip = [x0, y0, device(56.0) - x0, device(46.0) - y0];
+                assert_eq!(batch.runs(), [(0..n, HudBlend::Depth(clip))]);
 
-            let blends = batch.blends.clone();
-            GameGuiCanvas::draw_root(
-                &mut batch,
-                &game.client.gui.atlas,
-                Some(game),
-                None,
-                true,
-                &mut |root| {
-                    let empty = GuiEntityView::new([0.0, 0.0, 0.0, 16.0], 8.0, 0.0, look);
-                    assert_eq!(
-                        root.entity(&zombie, empty),
-                        Err(GuiDrawError::Entity(GuiEntityError::BadView))
-                    );
-                    let huge = GuiEntityView::new([0.0, 0.0, 16.0, 16.0], f32::MAX, 0.0, look);
-                    assert_eq!(
-                        root.entity(&zombie, huge),
-                        Err(GuiDrawError::Entity(GuiEntityError::BadView))
-                    );
-                    assert_eq!(
-                        root.entity(&GuiEntity::kind("minecraft:no_such_mob"), view),
-                        Err(GuiDrawError::Entity(GuiEntityError::UnknownType))
-                    );
-                    // A pose that takes the box out of finite range.
-                    root.scope(&[PoseOp::Scale(f32::MAX, 1.0)], None, &mut |wide| {
-                        assert_eq!(wide.entity(&zombie, view), Err(GuiDrawError::NotFinite));
-                        Ok(())
-                    })
-                },
-            )
-            .unwrap();
-            assert_eq!(batch.vertices.len(), n as usize);
-            assert_eq!(batch.blends, blends);
+                let blends = batch.blends.clone();
+                GameGuiCanvas::draw_root(
+                    &mut batch,
+                    &game.client.gui.atlas,
+                    Some((game, lp)),
+                    None,
+                    true,
+                    &mut |root| {
+                        let empty = GuiEntityView::new([0.0, 0.0, 0.0, 16.0], 8.0, 0.0, look);
+                        assert_eq!(
+                            root.entity(&zombie, empty),
+                            Err(GuiDrawError::Entity(GuiEntityError::BadView))
+                        );
+                        let huge = GuiEntityView::new([0.0, 0.0, 16.0, 16.0], f32::MAX, 0.0, look);
+                        assert_eq!(
+                            root.entity(&zombie, huge),
+                            Err(GuiDrawError::Entity(GuiEntityError::BadView))
+                        );
+                        assert_eq!(
+                            root.entity(&GuiEntity::kind("minecraft:no_such_mob"), view),
+                            Err(GuiDrawError::Entity(GuiEntityError::UnknownType))
+                        );
+                        // A pose that takes the box out of finite range.
+                        root.scope(&[PoseOp::Scale(f32::MAX, 1.0)], None, &mut |wide| {
+                            assert_eq!(wide.entity(&zombie, view), Err(GuiDrawError::NotFinite));
+                            Ok(())
+                        })
+                    },
+                )
+                .unwrap();
+                assert_eq!(batch.vertices.len(), n as usize);
+                assert_eq!(batch.blends, blends);
 
-            // A turned pose and an oversized model: the box is cut as the box turns, and the
-            // scope's scissor, with bounds of its own, applies over that.
-            let turned = [PoseOp::Translate(90.0, 70.0), PoseOp::Rotate(0.6)];
-            let mut pose = IDENTITY;
-            turned.into_iter().for_each(|op| pose_apply(&mut pose, op));
-            let big = GuiEntityView::new([0.0, 0.0, 16.0, 16.0], 40.0, 0.0, look);
-            let mut plain = HudBatch::scratch([320, 240]);
-            game.native_draw_entity(&mut plain, &zombie, big).unwrap();
-            let outside =
-                |[x, y]: [f32; 2]| !(0.0..=16.0).contains(&x) || !(0.0..=16.0).contains(&y);
-            assert!(
-                plain.vertices.iter().any(|v| outside(v.pos)),
-                "the model overflows its box"
-            );
-            let mut batch = HudBatch::scratch([320, 240]);
-            GameGuiCanvas::draw_root(
-                &mut batch,
-                &game.client.gui.atlas,
-                Some(game),
-                None,
-                true,
-                &mut |root| {
-                    // The outer scissor is screen [60, 40, 120, 100], unlike the posed box's bounds.
-                    root.scope(&[], Some([60.0, 40.0, 60.0, 60.0]), &mut |outer| {
-                        outer.scope(&turned, None, &mut |slot| slot.entity(&zombie, big))
-                    })
-                },
-            )
-            .unwrap();
-            assert!(!batch.vertices.is_empty());
-            // Back through the pose, every surviving vertex lies in the local box.
-            let det = pose[0] * pose[3] - pose[1] * pose[2];
-            for v in &batch.vertices {
-                let (dx, dy) = (v.pos[0] - pose[4], v.pos[1] - pose[5]);
-                let local = [
-                    (pose[3] * dx - pose[2] * dy) / det,
-                    (pose[0] * dy - pose[1] * dx) / det,
-                ];
+                // A turned pose and an oversized model: the box is cut as the box turns, and the
+                // scope's scissor, with bounds of its own, applies over that.
+                let turned = [PoseOp::Translate(90.0, 70.0), PoseOp::Rotate(0.6)];
+                let mut pose = IDENTITY;
+                turned.into_iter().for_each(|op| pose_apply(&mut pose, op));
+                let big = GuiEntityView::new([0.0, 0.0, 16.0, 16.0], 40.0, 0.0, look);
+                let mut plain = HudBatch::scratch([320, 240]);
+                game.native_draw_entity(lp, &mut plain, &zombie, big)
+                    .unwrap();
+                let outside =
+                    |[x, y]: [f32; 2]| !(0.0..=16.0).contains(&x) || !(0.0..=16.0).contains(&y);
                 assert!(
-                    local.iter().all(|c| (-0.01..=16.01).contains(c)),
-                    "{local:?} is outside the local box"
+                    plain.vertices.iter().any(|v| outside(v.pos)),
+                    "the model overflows its box"
                 );
-            }
-            let n = batch.vertices.len() as u32;
-            assert_eq!(
-                batch.scissors_in(0..n).collect::<Vec<_>>(),
-                [(0..n, Some([60.0, 40.0, 120.0, 100.0]))]
-            );
-            let [x0, y0, x1, y1] = posed_bounds(pose, [0.0, 0.0, 16.0, 16.0]).unwrap();
-            let device = |v: f32| (v * batch.scale).max(0.0) as u32;
-            let (x0, y0) = (device(x0), device(y0));
-            let clip = [x0, y0, device(x1) - x0, device(y1) - y0];
-            assert_eq!(batch.runs(), [(0..n, HudBlend::Depth(clip))]);
+                let mut batch = HudBatch::scratch([320, 240]);
+                GameGuiCanvas::draw_root(
+                    &mut batch,
+                    &game.client.gui.atlas,
+                    Some((game, lp)),
+                    None,
+                    true,
+                    &mut |root| {
+                        // The outer scissor is screen [60, 40, 120, 100], unlike the posed box's bounds.
+                        root.scope(&[], Some([60.0, 40.0, 60.0, 60.0]), &mut |outer| {
+                            outer.scope(&turned, None, &mut |slot| slot.entity(&zombie, big))
+                        })
+                    },
+                )
+                .unwrap();
+                assert!(!batch.vertices.is_empty());
+                // Back through the pose, every surviving vertex lies in the local box.
+                let det = pose[0] * pose[3] - pose[1] * pose[2];
+                for v in &batch.vertices {
+                    let (dx, dy) = (v.pos[0] - pose[4], v.pos[1] - pose[5]);
+                    let local = [
+                        (pose[3] * dx - pose[2] * dy) / det,
+                        (pose[0] * dy - pose[1] * dx) / det,
+                    ];
+                    assert!(
+                        local.iter().all(|c| (-0.01..=16.01).contains(c)),
+                        "{local:?} is outside the local box"
+                    );
+                }
+                let n = batch.vertices.len() as u32;
+                assert_eq!(
+                    batch.scissors_in(0..n).collect::<Vec<_>>(),
+                    [(0..n, Some([60.0, 40.0, 120.0, 100.0]))]
+                );
+                let [x0, y0, x1, y1] = posed_bounds(pose, [0.0, 0.0, 16.0, 16.0]).unwrap();
+                let device = |v: f32| (v * batch.scale).max(0.0) as u32;
+                let (x0, y0) = (device(x0), device(y0));
+                let clip = [x0, y0, device(x1) - x0, device(y1) - y0];
+                assert_eq!(batch.runs(), [(0..n, HudBlend::Depth(clip))]);
+            })
         });
     }
 }

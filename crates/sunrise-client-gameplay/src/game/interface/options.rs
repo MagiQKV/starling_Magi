@@ -93,6 +93,7 @@ impl crate::game::ClientGame<'_> {
     /// `options-get`, `options-set`, `graphics-get` and `graphics-set`; None for other commands.
     pub(in crate::game::client_side) fn options_control(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         words: &[&str],
         line: &str,
     ) -> Result<Option<Value>> {
@@ -117,9 +118,9 @@ impl crate::game::ClientGame<'_> {
                 let key = words.get(1).ok_or("options-set KEY VALUE")?;
                 // The value runs to the end of the line (lists, server names).
                 let value = line
-                    .trim_start()
+                    .trim_start() // java-string: control command text, not vanilla
                     .strip_prefix("options-set")
-                    .and_then(|rest| rest.trim_start().strip_prefix(key))
+                    .and_then(|rest| rest.trim_start().strip_prefix(key)) // java-string: control command text, not vanilla
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .ok_or("options-set KEY VALUE: missing the value")?;
@@ -136,12 +137,14 @@ impl crate::game::ClientGame<'_> {
                 if self.client.settings.narrator() != narrator {
                     events.push(Event::Narrator);
                 }
-                self.handle_option_events(events)?;
+                self.handle_option_events(lp, events)?;
                 match *key {
-                    "lang" => self.load_language(&self.client.settings.language.clone()),
-                    "resourcePacks" | "incompatibleResourcePacks" => self.reload_packs(),
+                    "lang" => {
+                        self.load_language(&self.client.settings.language.clone());
+                    }
+                    "resourcePacks" | "incompatibleResourcePacks" => self.reload_packs(lp),
                     _ if self.client.settings.texture_atlas_settings() != before_atlas => {
-                        self.reload_packs();
+                        self.reload_packs(lp);
                     }
                     _ => {}
                 }
@@ -190,7 +193,7 @@ impl crate::game::ClientGame<'_> {
                     return Err(format!("{key} does not take {value}; it stays {before}").into());
                 }
                 self.client.settings.sunrise = graphics;
-                self.handle_option_events(vec![Event::Changed])?;
+                self.handle_option_events(lp, vec![Event::Changed])?;
                 let now = after.split_once(':').map_or("", |(_, v)| v).to_owned();
                 // The worker pool and the graphics API are made once, at start.
                 let restart = matches!(*key, "workers" | "graphicsApi");
@@ -212,17 +215,16 @@ impl crate::game::ClientGame<'_> {
             .0
             .as_ref()
             .map_or([1280, 720], |r| [r.config.width, r.config.height]);
-        let b = self.interface_batch(size);
-        (b.width, b.height)
+        self.gui_frame_for(size).size()
     }
     /// Close the options screens (`OptionsScreen.onClose`) back to where they
     /// were opened: the recipe book's settings, World Options, the title or
     /// the pause menu.
-    pub fn leave_options(&mut self) {
+    pub fn leave_options(&mut self, lp: &mut crate::game::ClientTurn) {
         if let Some(crate::game::client_side::ParentScreen::Mod(parent_mod)) =
             self.client.screen_parent_stack.pop()
         {
-            self.apply_screen_keeping_parents(Screen::Mod, Some(&parent_mod));
+            self.apply_screen_keeping_parents(lp, Screen::Mod, Some(&parent_mod));
             self.show_calibration((0.0, 0.0));
             return;
         }
@@ -236,24 +238,29 @@ impl crate::game::ClientGame<'_> {
         } else {
             Screen::Paused
         };
-        self.set_screen(back);
+        self.set_screen(lp, back);
         // Vanilla grabs only on `setScreen(null)`: back on the title, which
         // is still shown, the pointer stays free (#1999). The startup handoff
         // can enter a world while its options are open, and closing them then
         // returns to that world, as `capture_loaded_world` grabs.
         if to_game && self.client.title.0.is_none() {
-            self.capture(true);
+            self.capture(lp, true);
         }
         // Closed from calibration (sunrise-ctl, a lost window): out of it.
         self.show_calibration((0.0, 0.0));
     }
     /// Open the options screens (OptionsScreen) from the title or pause menu.
-    pub fn open_options(&mut self, from_title: bool) {
-        self.open_options_at(from_title, Page::Main);
+    pub fn open_options(&mut self, lp: &mut crate::game::ClientTurn, from_title: bool) {
+        self.open_options_at(lp, from_title, Page::Main);
     }
-    pub fn open_options_at(&mut self, from_title: bool, page: Page) {
+    pub fn open_options_at(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        from_title: bool,
+        page: Page,
+    ) {
         #[cfg(target_os = "android")]
-        self.mobile_options_open();
+        self.mobile_options_open(lp);
         // Gameplay keys must not stay held behind the options screen, where
         // bindings can also change before the physical key is released.
         self.clear_device_keys();
@@ -271,20 +278,20 @@ impl crate::game::ClientGame<'_> {
         ui.capture_video_atlas(&self.client.settings);
         ui.minecart_improvements = minecart_improvements;
         ui.languages = lang::available(&[&self.common.pack.source]);
-        self.set_screen(Screen::Options);
-        self.refresh_pack_lists();
+        self.set_screen(lp, Screen::Options);
+        self.refresh_pack_lists(lp);
         if let Page::NativeMod(index) = page {
-            self.native_settings_refresh(index);
+            self.native_settings_refresh(lp, index);
         }
     }
     /// Per-tick options work (`PackSelectionScreen.tick` at `PackSelectionScreen.java:175-180`):
     /// polls the resource-pack and data-pack folder watchers outside `draw_options`.
-    pub(in crate::game::client_side) fn tick_options(&mut self) {
+    pub(in crate::game::client_side) fn tick_options(&mut self, lp: &mut crate::game::ClientTurn) {
         if self.client.screen != Screen::Options {
             self.client.pack_folder = None;
             return;
         }
-        self.watch_pack_folder();
+        self.watch_pack_folder(lp);
         if self.client.chat_ui.options.page() == Page::Packs {
             let size = self.gui_size();
             self.client
@@ -296,7 +303,7 @@ impl crate::game::ClientGame<'_> {
     /// While the resource pack screen is open, `resourcepacks/` is looked at once a second
     /// and the list found again when its packs changed (`PackSelectionScreen.tick`'s
     /// watcher).
-    fn watch_pack_folder(&mut self) {
+    fn watch_pack_folder(&mut self, lp: &mut crate::game::ClientTurn) {
         if !self.client.chat_ui.options.resource_packs_open() {
             self.client.pack_folder = None;
             return;
@@ -331,7 +338,7 @@ impl crate::game::ClientGame<'_> {
             .is_some_and(|(_, seen)| *seen != signature);
         self.client.pack_folder = Some((now, signature));
         if changed {
-            let infos = self.resource_pack_infos();
+            let infos = self.resource_pack_infos(lp);
             self.client.chat_ui.options.update_pack_infos(infos);
             self.client.chat_ui.options.pack_configs =
                 super::packs::pack_configs(&self.common.vanilla_root());
@@ -339,6 +346,7 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game::client_side) fn draw_options(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         batch: &mut HudBatch,
         allowed: bool,
     ) {
@@ -348,7 +356,7 @@ impl crate::game::ClientGame<'_> {
         }
         self.poll_diagnostics();
         self.perf_calibrate_page();
-        self.show_skin_cloud();
+        self.show_skin_cloud(lp);
         let mut ui = std::mem::take(&mut self.client.chat_ui.options);
         let cursor = self.options_pointer(&mut ui);
         self.client.chat_ui.options = ui;
@@ -364,7 +372,11 @@ impl crate::game::ClientGame<'_> {
             batch,
             &self.client.gui.atlas,
         );
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         self.client.chat_ui.options.draw_contents(
             &self.client.settings,
             batch,
@@ -372,8 +384,12 @@ impl crate::game::ClientGame<'_> {
             cursor,
         );
         #[cfg(target_os = "android")]
-        self.draw_wardrobe_preview(batch);
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+        self.draw_wardrobe_preview(lp, batch);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Foreground,
+        );
         self.client
             .chat_ui
             .options
@@ -430,6 +446,7 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game::client_side) fn options_mouse(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         pressed: bool,
         right: bool,
     ) -> Result<bool> {
@@ -442,7 +459,7 @@ impl crate::game::ClientGame<'_> {
             let (events, handled) =
                 ui.release_with_outcome(&self.client.settings, &self.client.gui.atlas, size);
             self.client.chat_ui.options = ui;
-            self.handle_option_events(events)?;
+            self.handle_option_events(lp, events)?;
             return Ok(handled);
         }
         let size = self.gui_size();
@@ -462,10 +479,13 @@ impl crate::game::ClientGame<'_> {
             right,
         );
         self.client.chat_ui.options = ui;
-        self.handle_option_events(events)?;
+        self.handle_option_events(lp, events)?;
         Ok(handled)
     }
-    pub(in crate::game::client_side) fn options_drag(&mut self) -> Result<bool> {
+    pub(in crate::game::client_side) fn options_drag(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Result<bool> {
         let size = self.gui_size();
         let framebuffer = self.client.renderer.0.as_ref().map_or([1280, 720], |r| {
             [r.config.width as i32, r.config.height as i32]
@@ -480,19 +500,26 @@ impl crate::game::ClientGame<'_> {
             false,
         );
         self.client.chat_ui.options = ui;
-        self.handle_option_events(events)?;
+        self.handle_option_events(lp, events)?;
         Ok(handled)
     }
     pub(in crate::game::client_side) fn options_key(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         text: Option<&str>,
     ) -> Result<bool> {
-        let handled = self.with_screen_input_overrides(|game| game.options_key_inner(key, text))?;
-        self.refresh_screen_widgets();
+        let handled =
+            self.with_screen_input_overrides(|game| game.options_key_inner(lp, key, text))?;
+        self.refresh_screen_widgets(lp);
         Ok(handled)
     }
-    fn options_key_inner(&mut self, key: KeyCode, text: Option<&str>) -> Result<bool> {
+    fn options_key_inner(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: KeyCode,
+        text: Option<&str>,
+    ) -> Result<bool> {
         let size = self.gui_size();
         let shift = self.has_shift_down();
         let framebuffer = self.client.renderer.0.as_ref().map_or([1280, 720], |r| {
@@ -510,11 +537,12 @@ impl crate::game::ClientGame<'_> {
             shift,
         );
         self.client.chat_ui.options = ui;
-        self.handle_option_events(events)?;
+        self.handle_option_events(lp, events)?;
         Ok(handled)
     }
     pub(in crate::game::client_side) fn options_key_released(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
     ) -> Result<bool> {
         self.client.chat_ui.options.modifiers = self.modifiers().bits;
@@ -524,7 +552,7 @@ impl crate::game::ClientGame<'_> {
             .options
             .key_released(&mut self.client.settings, key);
         let handled = !events.is_empty();
-        self.handle_option_events(events)?;
+        self.handle_option_events(lp, events)?;
         Ok(handled)
     }
     /// Ctrl+A/C/V/X in the options' search boxes; false when none has focus.
@@ -543,6 +571,7 @@ impl crate::game::ClientGame<'_> {
     /// does (`CycleButton.mouseScrolled`).
     pub(in crate::game::client_side) fn options_scroll(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         amount: f32,
         finger: bool,
     ) -> Result<bool> {
@@ -554,7 +583,7 @@ impl crate::game::ClientGame<'_> {
             let mut ui = std::mem::take(&mut self.client.chat_ui.options);
             let events = ui.video_wheel_gui_scale(&mut self.client.settings, framebuffer, amount);
             self.client.chat_ui.options = ui;
-            self.handle_option_events(events)?;
+            self.handle_option_events(lp, events)?;
             return Ok(true);
         }
         let size = self.gui_size();
@@ -574,7 +603,7 @@ impl crate::game::ClientGame<'_> {
             framebuffer,
             amount,
         );
-        self.handle_option_events(events)?;
+        self.handle_option_events(lp, events)?;
         Ok(handled)
     }
     /// Mouse buttons pressed while a key is being bound.
@@ -587,6 +616,7 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game::client_side) fn options_bind_mouse(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         button: MouseButton,
     ) -> Result<()> {
         self.client.chat_ui.options.modifiers = self.modifiers().bits;
@@ -595,29 +625,43 @@ impl crate::game::ClientGame<'_> {
             .chat_ui
             .options
             .bind_mouse(&mut self.client.settings, button);
-        self.handle_option_events(events)
+        self.handle_option_events(lp, events)
     }
-    pub fn handle_option_events(&mut self, events: Vec<Event>) -> Result<()> {
+    pub fn handle_option_events(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        events: Vec<Event>,
+    ) -> Result<()> {
         for e in events {
             match e {
                 Event::DiagnosticsExport => self.export_diagnostics(),
                 Event::DiagnosticsOpen => self.open_diagnostics(),
-                Event::DiagnosticsRecord => self.toggle_diagnostic_recording(),
+                Event::DiagnosticsRecord => self.toggle_diagnostic_recording(lp),
                 Event::DiagnosticsGpu => self.toggle_diagnostic_gpu(),
                 Event::PerfLab(i) => self.perf_lab_next(i),
-                Event::Calibrate(i) => self.perf_calibrate_button(i),
-                Event::ButtonClick => self.play_audio_button_click(),
+                Event::Calibrate(i) => self.perf_calibrate_button(lp, i),
+                Event::ButtonClick => self.play_audio_button_click(lp),
                 Event::DebugEntriesChanged => self.client.debug_entries.0.invalidate(),
                 Event::Changed => {
+                    let applied_before = self.common.mods.applied.clone();
+                    let code_before = code_switches_snapshot();
                     #[cfg(target_os = "android")]
-                    self.mobile_options_apply(true);
+                    self.mobile_options_apply(lp, true);
                     self.client
                         .settings
                         .save(&sunrise_gameplay_common::game::options_path());
                     self.client.settings.keys.sync_action_bindings();
-                    self.apply_settings();
-                    self.switch_mods(false);
+                    self.apply_settings(lp);
+                    self.switch_mods(lp, false);
                     self.sync_native_switches();
+                    if self.common.mods.applied != applied_before
+                        || code_switches_snapshot() != code_before
+                    {
+                        self.client
+                            .native_shaders
+                            .translation
+                            .mods_changed(self.client.renderer.0.as_deref_mut());
+                    }
                     self.sync_pregen_option();
                     self.sync_agent_control();
                     self.client.chat_ui.options.agent_status = self.agent_status_lines();
@@ -626,8 +670,8 @@ impl crate::game::ClientGame<'_> {
                 // (`Changed`).
                 Event::SliderDrag => {
                     #[cfg(target_os = "android")]
-                    self.mobile_options_apply(false);
-                    self.apply_settings();
+                    self.mobile_options_apply(lp, false);
+                    self.apply_settings(lp);
                 }
                 // Options.createSoundSliderOptionInstance: the preview plays
                 // only without a level (on the title screen's options).
@@ -641,47 +685,50 @@ impl crate::game::ClientGame<'_> {
                     self.client.clipboard.0.set(&text);
                 }
                 // The AI Agent page's repro buttons (game/runtime/repro.rs).
-                Event::ToggleRecording => self.toggle_recording_key(),
-                Event::ExportRepro => self.export_repro_key(),
+                Event::ToggleRecording => self.toggle_recording_key(lp),
+                Event::ExportRepro => self.export_repro_key(lp),
                 // The Music page: the situations' tracks, and playing one now.
                 Event::ListMusicTracks => {
                     self.client.chat_ui.options.music_groups = self.music_groups()
                 }
-                Event::PlayMusicTrack(event, track) => self.play_music_track(&event, &track),
+                Event::PlayMusicTrack(event, track) => self.play_music_track(lp, &event, &track),
                 Event::Close if self.client.chat_ui.options.resource_error.is_some() => {}
                 Event::Close => {
                     // A drag that ended without a release (`Changed`) still has its touch settings
                     // written.
                     #[cfg(target_os = "android")]
-                    self.mobile_options_apply(true);
+                    self.mobile_options_apply(lp, true);
                     self.client
                         .settings
                         .save(&sunrise_gameplay_common::game::options_path());
+
                     // The mods switched on the Mods page, in one reload (`switch_mods`).
-                    self.switch_mods(true);
-                    self.leave_options();
+                    self.switch_mods(lp, true);
+                    self.leave_options(lp);
                 }
                 Event::Language(code) => {
-                    self.load_language(&code);
+                    if let Some(live) = self.load_language(&code) {
+                        self.commit_language(&live);
+                    }
                 }
                 Event::Packs(_) => {
                     self.client
                         .settings
                         .save(&sunrise_gameplay_common::game::options_path());
-                    self.reload_packs();
+                    self.reload_packs(lp);
                 }
                 Event::ReloadTextures => {
                     self.client
                         .settings
                         .save(&sunrise_gameplay_common::game::options_path());
-                    self.apply_settings();
-                    self.reload_packs();
+                    self.apply_settings(lp);
+                    self.reload_packs(lp);
                 }
                 Event::PackOptions { entries, chosen } => {
                     super::packs::save_pack_options(&entries, chosen);
                     self.client.chat_ui.options.pack_configs =
                         super::packs::pack_configs(&self.common.vanilla_root());
-                    self.reload_packs();
+                    self.reload_packs(lp);
                 }
                 Event::OpenPackFolder => self.open_game_folder(&super::packs::packs_dir()),
                 Event::OpenModFolder => self.open_game_folder(
@@ -690,7 +737,7 @@ impl crate::game::ClientGame<'_> {
                 ),
                 Event::ImportPacks(paths) => {
                     let additional = self
-                        .discover_mod_packs(mod_api::PackType::ClientResources)
+                        .discover_mod_packs(lp, mod_api::PackType::ClientResources)
                         .into_iter()
                         .map(pack_discovery_client::into_resource_pack)
                         .collect::<Vec<_>>();
@@ -723,10 +770,10 @@ impl crate::game::ClientGame<'_> {
                     self.client.screen = Screen::Playing;
                     // The press that opened it drags nothing in the editor.
                     self.client.drag_button = None;
-                    self.open_touch_editor();
+                    self.open_touch_editor(lp);
                 }
                 // The Mods screen's links go through ConfirmLinkScreen, back to the options.
-                Event::OpenLink(url) => self.confirm_untrusted_link(&url, Screen::Options),
+                Event::OpenLink(url) => self.confirm_untrusted_link(lp, &url, Screen::Options),
                 Event::CopyText(text) => {
                     use sunrise_client::clipboard::Clipboard;
                     self.client.clipboard.0.set(&text);
@@ -745,16 +792,25 @@ impl crate::game::ClientGame<'_> {
                     self.client.settings.shader_packs =
                         sunrise_client::shader_pack_list::scan(&Self::shader_packs_dir());
                     self.client.native_shaders.pick_hdr.get_mut().forget();
+                    self.client
+                        .native_shaders
+                        .translation
+                        .pack_files_changed(self.client.renderer.0.as_deref_mut());
                     self.refresh_identity();
                 }
                 Event::ListMods => self.list_copied_native_mods(),
                 Event::ModToggled(i) => self.mod_toggled(i),
                 Event::NativeGame(act) => self.native_game_button(act),
                 // Saved; the next frame's `shader_pack_inputs` loads the pick.
-                Event::ShaderPack => self
-                    .client
-                    .settings
-                    .save(&sunrise_gameplay_common::game::options_path()),
+                Event::ShaderPack => {
+                    self.client
+                        .native_shaders
+                        .translation
+                        .pick_changed(self.client.renderer.0.as_deref_mut());
+                    self.client
+                        .settings
+                        .save(&sunrise_gameplay_common::game::options_path());
+                }
                 Event::OpenCustomButtons => self.open_custom_buttons(),
                 Event::CustomButtons => self.save_custom_buttons(),
                 Event::CustomImage(id, pixels) => {
@@ -779,7 +835,7 @@ impl crate::game::ClientGame<'_> {
                     #[cfg(target_os = "android")]
                     crate::android::restart_app();
                 }
-                Event::NativeSettings(i) => self.native_settings_refresh(i),
+                Event::NativeSettings(i) => self.native_settings_refresh(lp, i),
                 Event::ModConfigScreen(i) => {
                     let Some(id) = self
                         .client
@@ -791,22 +847,28 @@ impl crate::game::ClientGame<'_> {
                     else {
                         continue;
                     };
-                    match mod_api::__private::create_config_screen(self, &id) {
+                    match mod_api::__private::create_config_screen(
+                        &crate::game::client_side::ClientAt {
+                            g: &mut *self,
+                            lp: &mut *lp,
+                        },
+                        &id,
+                    ) {
                         Some(Ok(true)) => {
-                            self.mod_screen_open_child(&id);
+                            self.mod_screen_open_child(lp, &id);
                         }
                         Some(Err(reason)) => log::error!("mod {id}: {reason}"),
                         Some(Ok(false)) | None => {}
                     }
                 }
-                Event::NativeSetting(i, j) => self.native_setting_event(i, j),
-                Event::Credits => self.open_win_screen(false, super::win::Finish::Options),
+                Event::NativeSetting(i, j) => self.native_setting_event(lp, i, j),
+                Event::Credits => self.open_win_screen(lp, false, super::win::Finish::Options),
                 // AccessibilityOptionsScreen's link button: ConfirmLinkScreen
                 // back to the options screen.
                 Event::AccessibilityHelp => {
-                    self.confirm_trusted_link(ACCESSIBILITY_HELP_LINK, Screen::Options)
+                    self.confirm_trusted_link(lp, ACCESSIBILITY_HELP_LINK, Screen::Options)
                 }
-                Event::Narrator => self.narrator_status_changed(),
+                Event::Narrator => self.narrator_status_changed(lp),
             }
         }
         for action in self.client.chat_ui.options.take_skin_actions() {
@@ -832,7 +894,7 @@ impl crate::game::ClientGame<'_> {
                 }
                 SkinAction::SaveWardrobe { cape, skin } => {
                     #[cfg(target_os = "android")]
-                    self.save_wardrobe(cape, skin);
+                    self.save_wardrobe(lp, cape, skin);
                     #[cfg(not(target_os = "android"))]
                     let _ = (cape, skin);
                 }
@@ -853,18 +915,30 @@ impl crate::game::ClientGame<'_> {
         }
         // Settle any deferred Options subscreen transition immediately so input and drawing
         // see the exact same identity, including the first click before the next draw.
-        self.settle_options_page();
+        self.settle_options_page(lp);
         Ok(())
     }
-    /// LanguageManager.setSelected + reload: translations, then re-wrap chat.
-    pub(in crate::game::client_side) fn load_language(&mut self, code: &str) {
-        lang::set(lang::Language::load(&[&self.common.pack.source], code));
-        self.refresh_remote_language();
+    /// LanguageManager.setSelected + reload: translations, then re-wrap chat; a refused stack changes nothing.
+    pub(in crate::game::client_side) fn load_language(
+        &mut self,
+        code: &str,
+    ) -> Option<crate::game::packs::LangCode> {
+        let live = self.select_language(code)?;
         self.client.chat_ui.chat.rescale(&self.client.gui.atlas);
         self.client.creative_screen.0.forget_items();
         // Text meshes keep the old language's translations and direction: they go stale, as on
         // the resource reload vanilla's language switch is.
         self.client.text_meshes.get_mut().clear();
+        Some(live)
+    }
+
+    /// Makes `Settings.language`, the options layout and the saved options follow the live language.
+    pub(in crate::game) fn commit_language(&mut self, live: &crate::game::packs::LangCode) {
+        self.client.settings.language = live.to_string();
+        self.client.chat_ui.options.layout_changed();
+        self.client
+            .settings
+            .save(&sunrise_gameplay_common::game::options_path());
     }
     /// Window.updateFullscreenIfChanged: only a changed option asks the
     /// window to change, so applying settings never undoes a fullscreen
@@ -897,13 +971,13 @@ impl crate::game::ClientGame<'_> {
         }
     }
     /// Settings that Sunrise applies beyond render distance, volume and GUI scale.
-    pub fn apply_ui_settings(&mut self) {
+    pub fn apply_ui_settings(&mut self, lp: &mut crate::game::ClientTurn) {
         let scale = self.world_scale();
         sunrise_sim::parallel::set_setting(self.client.settings.sunrise.parallel_tick);
         if sunrise_client_render::mipmap::set_dither_cutouts(
             self.client.settings.sunrise.dither_cutout_mips,
         ) {
-            self.reload_packs();
+            self.reload_packs(lp);
         }
         self.apply_fullscreen();
         // A failed HDR start that named no driver becomes the window's driver's, and another
@@ -982,9 +1056,14 @@ impl crate::game::ClientGame<'_> {
             font.reset_cache();
             self.client.chat_ui.chat.rescale(&self.client.gui.atlas);
         }
-        self.notify_window_resize();
+        if self.client.gui_safe_area.is_some()
+            && self.gui_frame().geometry() != self.client.resize_gui_geometry
+        {
+            self.refresh_window_cursor();
+        }
+        self.notify_window_resize(lp);
         // GUI-scale changes rebuild mounted children before the next input.
-        self.refresh_screen_widgets();
+        self.refresh_screen_widgets(lp);
     }
     pub(in crate::game::client_side) fn resize_state_of(
         &self,
@@ -1000,35 +1079,36 @@ impl crate::game::ClientGame<'_> {
             });
         ResizeState {
             size,
-            gui_size: sunrise_client::window::GuiSize::new(
-                viewport,
-                self.client.settings.gui_scale,
-                self.client.settings.force_unicode,
-            )
-            .size,
+            gui_size: self.gui_frame_for(viewport).gui.size,
         }
     }
     /// Fires `window_resize` once when the physical or GUI-scaled dimensions change.
-    pub fn notify_window_resize(&mut self) {
+    pub fn notify_window_resize(&mut self, lp: &mut crate::game::ClientTurn) {
         // The size `ClientOptionsClientHost::window_size` reads, so the two agree.
         let Some([width, height]) = self.window_size() else {
             return;
         };
         let now = self.resize_state_of(winit::dpi::PhysicalSize::new(width, height));
-        if now.differs_from(&mut self.client.resize_state) {
+        let geometry = self.gui_frame().geometry();
+        let old_geometry = std::mem::replace(&mut self.client.resize_gui_geometry, geometry);
+        if now.differs_from(&mut self.client.resize_state) || geometry != old_geometry {
             self.native_window_resize(
+                lp,
                 now.size.width,
                 now.size.height,
                 now.gui_size[0],
                 now.gui_size[1],
             );
-            self.refresh_screen_widgets();
+            self.refresh_screen_widgets(lp);
         }
     }
     /// `Window.updateFullscreenState`: a fullscreen change made by the window
     /// system is adopted by the option (`Minecraft.fullscreenStateChanged`).
     #[sunrise_mod_api_macros::replaceable]
-    pub(in crate::game::client_side) fn observe_fullscreen(&mut self) {
+    pub(in crate::game::client_side) fn observe_fullscreen(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         // HDR calibration's own fullscreen is not the player's option: it
         // goes back to what it was when the calibration ends.
         if self.client.chat_ui.options.calibration_window.is_some() {
@@ -1044,19 +1124,25 @@ impl crate::game::ClientGame<'_> {
             self.client
                 .settings
                 .save(&sunrise_gameplay_common::game::options_path());
-            self.notify_window_resize();
+            self.notify_window_resize(lp);
         }
     }
     /// F11 (key.fullscreen): Window.toggleFullScreen, remembered in options.txt.
-    pub(in crate::game::client_side) fn toggle_fullscreen(&mut self) {
+    pub(in crate::game::client_side) fn toggle_fullscreen(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         self.client.settings.fullscreen = !self.client.settings.fullscreen;
         self.client
             .settings
             .save(&sunrise_gameplay_common::game::options_path());
-        self.apply_ui_settings();
+        self.apply_ui_settings(lp);
     }
     /// Toggle the persisted Shaders-page pick, leaving reload to the normal selection path.
-    pub(in crate::game::client_side) fn toggle_shader_pack(&mut self) {
+    pub(in crate::game::client_side) fn toggle_shader_pack(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let present = |key: &str| {
             sunrise_client::shader_pack_list::resolve(&Self::shader_packs_dir(), key)
                 .1
@@ -1072,43 +1158,54 @@ impl crate::game::ClientGame<'_> {
         match plan {
             TogglePlan::Noop => {}
             TogglePlan::Hint => {
-                self.client_system_message(Text::tr("sunrise.shaders.noPack", &[]));
+                self.client_system_message(lp, Text::tr("sunrise.shaders.noPack", &[]));
             }
             TogglePlan::HintClearLast => {
                 self.client.settings.extras.last_shader_pack.clear();
                 self.client
                     .settings
                     .save(&sunrise_gameplay_common::game::options_path());
-                self.client_system_message(Text::tr("sunrise.shaders.noPack", &[]));
+                self.client_system_message(lp, Text::tr("sunrise.shaders.noPack", &[]));
             }
             TogglePlan::HintModOff(name) => {
-                self.client_system_message(Text::tr("sunrise.shaders.modOff", &[&name]));
+                self.client_system_message(lp, Text::tr("sunrise.shaders.modOff", &[&name]));
             }
             TogglePlan::Off(name) => {
                 self.client.settings.set_shader_pick("");
                 self.client
+                    .native_shaders
+                    .translation
+                    .pick_changed(self.client.renderer.0.as_deref_mut());
+                self.client
                     .settings
                     .save(&sunrise_gameplay_common::game::options_path());
-                self.client_system_message(Text::tr("sunrise.shaders.suspended", &[&name]));
+                self.client_system_message(lp, Text::tr("sunrise.shaders.suspended", &[&name]));
             }
             TogglePlan::On(name) => {
                 self.client.settings.set_shader_pick(&name);
                 self.client
+                    .native_shaders
+                    .translation
+                    .pick_changed(self.client.renderer.0.as_deref_mut());
+                self.client
                     .settings
                     .save(&sunrise_gameplay_common::game::options_path());
-                self.client_system_message(Text::tr("sunrise.shaders.resumed", &[&name]));
+                self.client_system_message(lp, Text::tr("sunrise.shaders.resumed", &[&name]));
             }
         }
     }
     /// `FramerateLimitTracker.getFramerateLimit` plus the mod override, where zero skips this render.
-    pub(in crate::game) fn framerate_limit(&self) -> i32 {
-        self.framerate_limit_and_cap().0
+    pub(in crate::game) fn framerate_limit(&self, lp: &crate::game::ClientTurn) -> i32 {
+        self.framerate_limit_and_cap(lp).0
     }
     /// [`Self::framerate_limit`], and the Sunrise setting that lowered it below what vanilla's
     /// own limiter asks, if one did (#7242): battery mode, or a mod's framerate hook. Vanilla's
     /// throttles (a menu without a world, an idle player, a minimized window) name nothing, as in
     /// vanilla's overlay.
-    pub(in crate::game) fn framerate_limit_and_cap(&self) -> (i32, Option<FrameCap>) {
+    pub(in crate::game) fn framerate_limit_and_cap(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> (i32, Option<FrameCap>) {
         let context = FrameContext {
             inactivity: if self.client.settings.inactivity_fps_limit == "minimized" {
                 InactivityFpsLimit::Minimized
@@ -1154,6 +1251,7 @@ impl crate::game::ClientGame<'_> {
         );
         let mut hooked = limit;
         self.native_framerate_limit(
+            lp,
             mod_focus(self.client.focused),
             context.iconified,
             self.client.title.0.is_none(),
@@ -1194,6 +1292,12 @@ impl crate::game::ClientGame<'_> {
             }
         }
     }
+}
+
+fn code_switches_snapshot() -> Vec<bool> {
+    mod_api::__private::installed_code_ids()
+        .map(|id| mod_api::__private::mod_index(id).is_some_and(mod_api::__private::mod_index_on))
+        .collect()
 }
 
 #[cfg(test)]

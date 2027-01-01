@@ -1,7 +1,7 @@
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 use sunrise_game_data::text::Text;
-use sunrise_sim::advancements::{self as adv, EntityView, Progress, Tree};
+use sunrise_sim::advancements::{self as adv, EntityView, Tree};
 
 /// Where the player's fall, lava ride and Nether trip began, the blast that
 /// last hit the player, and the effects the last tick saw (`ServerPlayer`'s
@@ -29,21 +29,8 @@ pub struct AdvState {
     /// `ClientAdvancements.selectedTab`: the connection remembers the root
     /// independently of the open screen's tabs and the current tree.
     pub selected_tab: Option<String>,
-    pub progress: Progress,
-    pub loaded: bool,
     /// Awards skip the toast (`/advancement grant ... everything`).
     pub quiet: bool,
-    /// The inventory last seen by `inventory_changed`.
-    pub last_inventory: u64,
-    /// `ServerPlayer.levitationStartPos` and `levitationStartTime`.
-    pub levitation: Option<([f64; 3], u64)>,
-    /// The fall, lava ride, Nether trip, blast and effects `tick_marks` follows.
-    pub marks: TravelMarks,
-    /// While the game acts for a network player (`as_guest`): the
-    /// advancements whose progress changed (`progressChanged`), the recipes
-    /// unlocked and the announcements, for their client and everyone's.
-    pub changed: BTreeSet<usize>,
-    pub unlocked: Vec<String>,
     pub announced: Vec<Text>,
     /// `inventory_changed`'s criteria by item, built for `tree`.
     pub inventory_index: Option<(Arc<Tree>, Arc<adv::InventoryIndex>)>,
@@ -163,6 +150,7 @@ impl TagSources<'_> {
         }
         match registry {
             "item" => self.items.item_in_tag(tag, id),
+            "enchantment" => self.items.enchantments.in_tag(tag, id),
             "block" => self.items.block_in_tag(tag, id),
             "damage_type" => self
                 .damage

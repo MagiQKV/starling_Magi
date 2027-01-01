@@ -1,10 +1,11 @@
 //! Narrow, per-victim context prepared before the hit borrows its victim.
 use super::combat_common::PlayerCredit;
-use std::collections::HashMap;
+use super::resident_state::LivingCold;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::{
     health::{Attack, Hurting, KnockbackCredit},
     mobs::{Damage, Mob, Who},
+    store::{base::EntityBase, column::SlotColumn, key::EntityKey},
 };
 
 #[derive(Default)]
@@ -26,6 +27,8 @@ pub struct CreditPlan {
     pub fixed: CreditEntity,
     /// Canonical UUIDs of the causing entity for a villager's hurt gossip.
     pub hurt_by: Option<HurtBy>,
+    /// Whether another entity rides the victim, for `Mob.getAmbientSoundInterval`.
+    pub ridden: bool,
 }
 
 pub struct HurtBy {
@@ -36,22 +39,24 @@ pub struct HurtBy {
 
 pub struct CreditLoan<'a> {
     pub(in crate::game) plan: CreditPlan,
-    pub(in crate::game) players: &'a mut HashMap<u32, PlayerCredit>,
+    pub(in crate::game) key: EntityKey,
+    pub(in crate::game) living: &'a mut SlotColumn<LivingCold>,
 }
 
 impl CreditPlan {
-    pub fn lend(self, players: &mut HashMap<u32, PlayerCredit>) -> CreditLoan<'_> {
+    pub fn lend(self, key: EntityKey, living: &mut SlotColumn<LivingCold>) -> CreditLoan<'_> {
         CreditLoan {
             plan: self,
-            players,
+            key,
+            living,
         }
     }
 }
 
 impl KnockbackCredit for CreditLoan<'_> {
-    fn accepted_mob_hit(&mut self, mob: &mut Mob) {
-        assert_eq!(mob.core.id as i32, self.plan.victim);
-        let interval = mob.ambient_interval();
+    fn accepted_mob_hit(&mut self, mob: &mut Mob, base: &EntityBase) {
+        assert_eq!(base.id.get() as i32, self.plan.victim);
+        let interval = mob.ambient_interval(self.plan.ridden);
         if let Some(hurt) = &mut self.plan.hurt_by
             && std::mem::take(&mut hurt.trade_feedback)
             && let Some(pending) = mob
@@ -71,10 +76,17 @@ impl KnockbackCredit for CreditLoan<'_> {
             mob.ai.last_hurt_by_player = if responsibility.is_some() { 100 } else { 0 };
             match &responsibility {
                 Some((credit, _)) => {
-                    self.players.insert(mob.core.id, *credit);
+                    if !self.living.contains(self.key) {
+                        self.living.insert(self.key, LivingCold::default());
+                    }
+                    if let Some(cold) = self.living.get_mut(self.key) {
+                        cold.credit = Some(*credit);
+                    }
                 }
                 None => {
-                    self.players.remove(&mob.core.id);
+                    if let Some(cold) = self.living.get_mut(self.key) {
+                        cold.credit = None;
+                    }
                 }
             }
             self.plan.player = responsibility;
@@ -92,26 +104,33 @@ impl KnockbackCredit for CreditLoan<'_> {
         }
     }
 
-    fn resolve_player_responsible(&mut self, mob: &mut Mob) -> bool {
-        assert_eq!(mob.core.id as i32, self.plan.victim);
+    fn resolve_player_responsible(&mut self, mob: &mut Mob, base: &EntityBase) -> bool {
+        assert_eq!(base.id.get() as i32, self.plan.victim);
         let updated = self.plan.responsibility.is_some();
-        self.accepted_mob_hit(mob);
+        self.accepted_mob_hit(mob, base);
         if updated {
             self.plan.responsibility_live
         } else {
-            self.players.contains_key(&mob.core.id) && self.plan.existing_player_live
+            self.living
+                .get(self.key)
+                .is_some_and(|c| c.credit.is_some())
+                && self.plan.existing_player_live
         }
     }
 
     fn snapshot<'a>(&'a self, pushed: &Hurting<'_>, _: &'a Attack) -> (i32, Option<&'a ItemStack>) {
         let selected = match pushed {
-            Hurting::Mob(mob, _) => {
-                assert_eq!(mob.core.id, self.plan.victim as u32);
-                if self.players.contains_key(&mob.core.id) {
+            Hurting::Mob(mob, base, _, _) => {
+                assert_eq!(base.id.get(), self.plan.victim as u32);
+                if self
+                    .living
+                    .get(self.key)
+                    .is_some_and(|c| c.credit.is_some())
+                {
                     // An unresolved remembered player still takes precedence over a mob.
                     self.plan.player.as_ref().map(|(_, entity)| entity)
                 } else {
-                    match mob.recent_hurt_by() {
+                    match mob.recent_hurt_by(base) {
                         Some(Who::Mob(id)) if id as i32 == self.plan.attacking_mob.id => {
                             Some(&self.plan.attacking_mob)
                         }

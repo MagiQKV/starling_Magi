@@ -39,9 +39,12 @@ fn parse_expected(raw: &str) -> Tag {
     tag
 }
 
-fn tick(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
-    game.handle_entity_portals();
-    game.tick_armor_stands().unwrap();
+fn tick(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
+    game.handle_entity_portals(lp);
+    game.tick_armor_stands(lp).unwrap();
 }
 
 const WITNESS_ENV: &str = "SUNRISE_STAND_LIVING_COUNTERS_WITNESS";
@@ -77,68 +80,76 @@ pub(crate) fn run_an_armor_stand_ticks_its_living_counters() {
     assert_eq!(witness.minecraft, "26.3");
     assert!(!witness.cases.is_empty());
     with_game(|game| {
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        let water = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:water")
-            .unwrap();
-        for x in 6..=10 {
-            for y in 64..=66 {
-                for z in 6..=10 {
-                    game.world.set(x, y, z, water).unwrap();
+        game.with_turn(|game, lp| {
+            lp.common
+                .pl
+                .player
+                .set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let water = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:water")
+                .unwrap();
+            for x in 6..=10 {
+                for y in 64..=66 {
+                    for z in 6..=10 {
+                        lp.common.lv.world.set(x, y, z, water).unwrap();
+                    }
                 }
             }
-        }
-        game.update_chunk_tickets();
-        let mut dry_index = 0u32;
-        let mut water_index = 0u32;
-        let actors: Vec<(&Case, Target)> = witness
-            .cases
-            .iter()
-            .map(|case| {
-                let pos = if case.in_water {
-                    let i = water_index;
-                    water_index += 1;
-                    [7.5 + 2.0 * f64::from(i), 64.0, 8.5]
-                } else {
-                    let i = dry_index;
-                    dry_index += 1;
-                    [1.5 + f64::from(i), 64.0, 2.5]
-                };
-                let stand = game
-                    .summon_with_nbt("minecraft:armor_stand", pos, &case.nbt)
-                    .unwrap()
-                    .unwrap();
-                (case, stand)
-            })
-            .collect();
-        let mut elapsed = 0usize;
-        let checkpoints: Vec<usize> = witness.cases[0].snapshots.iter().map(|s| s.tick).collect();
-        for (snap_idx, &target_tick) in checkpoints.iter().enumerate() {
-            for _ in elapsed..target_tick {
-                tick(game);
-            }
-            elapsed = target_tick;
-            for (case, stand) in actors.iter().copied() {
-                let snapshot = &case.snapshots[snap_idx];
-                assert_eq!(snapshot.tick, target_tick);
-                let tag = game.data_of(&DataRef::Entity(stand)).unwrap();
-                for field in &witness.fields {
-                    let expected = parse_expected(snapshot.values.get(field).unwrap());
-                    assert_eq!(
-                        tag.get(field.as_str()),
-                        Some(&expected),
-                        "case={} tick={} field={field}",
-                        case.name,
-                        target_tick,
-                    );
+            game.update_chunk_tickets(lp);
+            let mut dry_index = 0u32;
+            let mut water_index = 0u32;
+            let actors: Vec<(&Case, Target)> = witness
+                .cases
+                .iter()
+                .map(|case| {
+                    let pos = if case.in_water {
+                        let i = water_index;
+                        water_index += 1;
+                        [7.5 + 2.0 * f64::from(i), 64.0, 8.5]
+                    } else {
+                        let i = dry_index;
+                        dry_index += 1;
+                        [1.5 + f64::from(i), 64.0, 2.5]
+                    };
+                    let stand = game
+                        .summon_with_nbt(lp, "minecraft:armor_stand", pos, &case.nbt)
+                        .unwrap()
+                        .unwrap();
+                    (case, stand)
+                })
+                .collect();
+            let mut elapsed = 0usize;
+            let checkpoints: Vec<usize> =
+                witness.cases[0].snapshots.iter().map(|s| s.tick).collect();
+            for (snap_idx, &target_tick) in checkpoints.iter().enumerate() {
+                for _ in elapsed..target_tick {
+                    tick(game, lp);
+                }
+                elapsed = target_tick;
+                for (case, stand) in actors.iter().copied() {
+                    let snapshot = &case.snapshots[snap_idx];
+                    assert_eq!(snapshot.tick, target_tick);
+                    let tag = game.data_of(lp, &DataRef::Entity(stand)).unwrap();
+                    for field in &witness.fields {
+                        let expected = parse_expected(snapshot.values.get(field).unwrap());
+                        assert_eq!(
+                            tag.get(field.as_str()),
+                            Some(&expected),
+                            "case={} tick={} field={field}",
+                            case.name,
+                            target_tick,
+                        );
+                    }
                 }
             }
-        }
+        })
     });
 }

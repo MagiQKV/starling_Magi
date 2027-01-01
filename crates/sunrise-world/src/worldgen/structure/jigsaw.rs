@@ -3,11 +3,12 @@ use mod_api::JigsawSpace;
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
 use sunrise_core::{
+    fast_hash::FxHashMap,
     geometry::Direction,
     position::{BlockPos, ChunkPos},
     random::{LegacyRandom, RandomSource, position_seed},
@@ -19,6 +20,7 @@ use {
             PieceContext, PieceDraws, PieceRandom, PieceWorld, Result as LegacyResult, SolidRender,
         },
         processor::{PlaceSettings, Processor, ProcessorList, ProcessorRandom, place_in_world},
+        template::JigsawState,
     },
     sunrise_core::bounding_box::BoundingBox,
 };
@@ -164,7 +166,9 @@ impl PoolElement {
         bindings: &FeatureBlockBindings<'_>,
         inherited: Option<Projection>,
     ) -> Result<Self, DecodeError> {
-        let kind = value["element_type"].as_str().unwrap_or_default();
+        let kind = value["element_type"]
+            .as_str()
+            .ok_or(DecodeError::Field("element_type"))?;
         let projection = || match inherited {
             Some(p) => Ok(p),
             None => projection(value),
@@ -205,7 +209,10 @@ impl PoolElement {
                 }
             }
             "minecraft:feature_pool_element" => Self::Feature {
-                feature: value["feature"].as_str().unwrap_or_default().to_owned(),
+                feature: value["feature"]
+                    .as_str()
+                    .ok_or(DecodeError::Field("feature"))?
+                    .to_owned(),
                 projection: projection()?,
             },
             "minecraft:list_pool_element" => {
@@ -351,12 +358,26 @@ impl PoolElement {
         rotation: Rotation,
         random: &mut dyn PieceDraws,
     ) -> Vec<Jigsaw<'a>> {
+        let mut out = Vec::new();
+        self.shuffled_jigsaws_into(resources, position, rotation, random, &mut out);
+        out
+    }
+    /// [`shuffled_jigsaws`](Self::shuffled_jigsaws) into `out`, which it clears first, so one buffer serves many calls.
+    pub fn shuffled_jigsaws_into<'a>(
+        &'a self,
+        resources: &StructureResources,
+        position: [i32; 3],
+        rotation: Rotation,
+        random: &mut dyn PieceDraws,
+        out: &mut Vec<Jigsaw<'a>>,
+    ) {
+        out.clear();
         match self {
-            Self::Empty => Vec::new(),
+            Self::Empty => {}
             Self::Mod { element, .. } => {
-                element.shuffled_jigsaws(resources, position, rotation, &mut *random)
+                out.extend(element.shuffled_jigsaws(resources, position, rotation, random));
             }
-            Self::Feature { .. } => vec![Jigsaw {
+            Self::Feature { .. } => out.push(Jigsaw {
                 pos: position,
                 front: Direction::Down,
                 top: Direction::South,
@@ -366,16 +387,16 @@ impl PoolElement {
                 target: "minecraft:empty".into(),
                 placement_priority: 0,
                 selection_priority: 0,
-            }],
-            Self::List { elements, .. } => elements
-                .first()
-                .map(|e| e.shuffled_jigsaws(resources, position, rotation, &mut *random))
-                .unwrap_or_default(),
+            }),
+            Self::List { elements, .. } => {
+                if let Some(first) = elements.first() {
+                    first.shuffled_jigsaws_into(resources, position, rotation, random, out);
+                }
+            }
             Self::Single { template, .. } => {
-                let mut jigsaws = template_jigsaws(resources, template, position, rotation);
-                shuffle(&mut jigsaws, random);
-                jigsaws.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
-                jigsaws
+                let uniform = template_jigsaws_into(resources, template, position, rotation, out);
+                shuffle(out.as_mut_slice(), random);
+                sort_by_selection_priority(out.as_mut_slice(), uniform);
             }
         }
     }
@@ -395,16 +416,58 @@ impl PoolElement {
         }
     }
 }
-/// `StructureTemplate.getJigsaws`: palette chosen by a position-seeded random.
-/// Connector states use plain `BlockState.rotate`, not the placement-only rotate Part.
-fn template_jigsaws<'a>(
+/// Vanilla's stable sort by descending `selection_priority`, a no-op when `uniform` says every key is equal.
+fn sort_by_selection_priority(jigsaws: &mut [Jigsaw<'_>], uniform: bool) {
+    if uniform || jigsaws.len() <= 1 {
+        return;
+    }
+    if jigsaws.len() > INSERTION_SORT_LIMIT {
+        jigsaws.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
+        return;
+    }
+    for i in 1..jigsaws.len() {
+        let mut at = i;
+        while at > 0 && jigsaws[at - 1].selection_priority < jigsaws[at].selection_priority {
+            jigsaws.swap(at - 1, at);
+            at -= 1;
+        }
+    }
+}
+const INSERTION_SORT_LIMIT: usize = 32;
+/// A jigsaw state's `(front, top)` from its `orientation` property, north and up when it has none.
+fn orientation(resources: &StructureResources, state: BlockStateId) -> (Direction, Direction) {
+    let text = resources
+        .registry
+        .state(state)
+        .and_then(|s| s.properties.get("orientation").map(String::as_str))
+        .unwrap_or_default();
+    let (front, top) = text.split_once('_').unwrap_or(("north", "up"));
+    (direction(front), direction(top))
+}
+/// A jigsaw state's orientation under each rotation, by plain `BlockState.rotate` and not the placement-only rotate Part.
+fn orientations(
+    resources: &StructureResources,
+    state: BlockStateId,
+) -> [(Direction, Direction); 4] {
+    Rotation::ALL
+        .map(|rotation| orientation(resources, resources.transforms.rotate(state, rotation)))
+}
+fn jigsaw_state(resources: &StructureResources, state: BlockStateId) -> Option<JigsawState> {
+    Some(JigsawState {
+        horizontal: resources.jigsaw_horizontal(state)?,
+        orientations: orientations(resources, state),
+    })
+}
+/// `StructureTemplate.getJigsaws` (palette by a position-seeded random) into `out`; true when its selection priorities are all equal.
+fn template_jigsaws_into<'a>(
     resources: &StructureResources,
     template: &'a StructureTemplate,
     position: [i32; 3],
     rotation: Rotation,
-) -> Vec<Jigsaw<'a>> {
+    out: &mut Vec<Jigsaw<'a>>,
+) -> bool {
     if template.palettes().is_empty() {
-        return Vec::new();
+        return true;
     }
     let palette = LegacyRandom::new(position_seed(BlockPos::new(
         position[0],
@@ -413,32 +476,24 @@ fn template_jigsaws<'a>(
     )))
     .next_int_bound(template.palettes().len() as i32)
     .unwrap_or(0) as usize;
-    template
-        .jigsaws(palette, &|state| resources.jigsaw_horizontal(state))
-        .iter()
-        .map(|j| {
-            let relative = StructureTemplate::transform(j.info.pos, Mirror::None, rotation, [0; 3]);
-            let pos = std::array::from_fn(|i| relative[i].wrapping_add(position[i]));
-            let state = resources.transforms.rotate(j.info.state, rotation);
-            let orientation = resources
-                .registry
-                .state(state)
-                .and_then(|s| s.properties.get("orientation").map(String::as_str))
-                .unwrap_or_default();
-            let (front, top) = orientation.split_once('_').unwrap_or(("north", "up"));
-            Jigsaw {
-                pos,
-                front: direction(front),
-                top: direction(top),
-                rollable: j.rollable,
-                name: Some(std::borrow::Cow::Borrowed(&j.name)),
-                pool: std::borrow::Cow::Borrowed(&j.pool),
-                target: std::borrow::Cow::Borrowed(&j.target),
-                placement_priority: j.placement_priority,
-                selection_priority: j.selection_priority,
-            }
-        })
-        .collect()
+    let set = template.jigsaws(palette, &|state| jigsaw_state(resources, state));
+    out.extend(set.blocks.iter().map(|j| {
+        let relative = StructureTemplate::transform(j.info.pos, Mirror::None, rotation, [0; 3]);
+        let pos = std::array::from_fn(|i| relative[i].wrapping_add(position[i]));
+        let (front, top) = j.orientations[rotation as usize];
+        Jigsaw {
+            pos,
+            front,
+            top,
+            rollable: j.rollable,
+            name: Some(std::borrow::Cow::Borrowed(&j.name)),
+            pool: std::borrow::Cow::Borrowed(&j.pool),
+            target: std::borrow::Cow::Borrowed(&j.target),
+            placement_priority: j.placement_priority,
+            selection_priority: j.selection_priority,
+        }
+    }));
+    set.uniform_selection_priority
 }
 pub(super) fn can_attach(source: &Jigsaw, target: &Jigsaw) -> bool {
     source.front == opposite(target.front)
@@ -534,14 +589,14 @@ impl Limit {
         })
     }
     /// Whether one more piece may go below a parent at `depth`.
-    fn allows(&self, counts: &HashMap<Arc<str>, i32>, depth: i32) -> bool {
+    fn allows(&self, counts: &FxHashMap<Arc<str>, i32>, depth: i32) -> bool {
         depth >= self.min_depth && counts.get(&self.key).copied().unwrap_or(0) < self.max
     }
 }
 /// Lazily decoded template pools.
 pub struct Pools {
-    raw: BTreeMap<String, String>,
-    decoded: RwLock<HashMap<String, Option<Arc<Pool>>>>,
+    raw: BTreeMap<String, String>,                         // LOOKUP
+    decoded: RwLock<FxHashMap<String, Option<Arc<Pool>>>>, // LOOKUP
 }
 impl std::fmt::Debug for Pools {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -552,7 +607,7 @@ impl Pools {
     pub fn new(raw: BTreeMap<String, String>) -> Self {
         Self {
             raw,
-            decoded: RwLock::new(HashMap::new()),
+            decoded: RwLock::new(FxHashMap::default()),
         }
     }
     pub fn get(
@@ -576,7 +631,7 @@ impl Pools {
                             // Vanilla refuses the data pack; here every structure using the
                             // pool stops generating, so the reason is the only clue a mod author gets.
                             // Once per pool: each worker decodes its own copy.
-                            static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+                            static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new()); // LOOKUP
                             if WARNED.lock().unwrap().insert(name.to_owned()) {
                                 let file = match name.split_once(':') {
                                     Some((ns, path)) => {
@@ -593,7 +648,7 @@ impl Pools {
                             return None;
                         }
                     };
-                let weight = entry["weight"].as_i64().unwrap_or(1);
+                let weight = entry["weight"].as_i64()?;
                 for _ in 0..weight {
                     templates.push(element.clone());
                     entries.push(raw.len());
@@ -611,10 +666,7 @@ impl Pools {
                 raw,
                 limits,
                 guaranteed,
-                fallback: value["fallback"]
-                    .as_str()
-                    .unwrap_or("minecraft:empty")
-                    .to_owned(),
+                fallback: value["fallback"].as_str()?.to_owned(),
                 max_size: OnceLock::new(),
             }))
         });
@@ -1057,7 +1109,7 @@ impl Candidates {
         Self(listed.into_iter())
     }
     /// The next element to try for a jigsaw of a piece at `depth`.
-    fn next(&mut self, counts: &HashMap<Arc<str>, i32>, depth: i32) -> Option<Pick> {
+    fn next(&mut self, counts: &FxHashMap<Arc<str>, i32>, depth: i32) -> Option<Pick> {
         self.0.find_map(|(pool, entry)| {
             let limit = pool.limits[entry].as_ref();
             limit.is_none_or(|l| l.allows(counts, depth)).then(|| Pick {
@@ -1075,7 +1127,7 @@ pub struct JigsawConfig<'a> {
     pub use_expansion_hack: bool,
     pub project_to: Option<HeightmapType>,
     pub max_distance: [i32; 2],
-    pub aliases: &'a BTreeMap<String, String>,
+    pub aliases: &'a BTreeMap<String, String>, // LOOKUP
     pub padding: [i32; 2],
     pub waterlogging: bool,
 }
@@ -1159,7 +1211,7 @@ pub fn place_start(
     let anchored = match config.start_jigsaw {
         Some(name) => {
             element
-                .shuffled_jigsaws(resources, position, rotation, &mut *random)
+                .shuffled_jigsaws(resources, position, rotation, random)
                 .into_iter()
                 .find(|j| j.name.as_deref() == Some(name))?
                 .pos
@@ -1255,7 +1307,7 @@ pub fn lay_out_children(
         bindings,
         pieces: &mut pieces,
         queue: BTreeMap::new(),
-        counts: HashMap::new(),
+        counts: FxHashMap::default(),
     };
     placer.children(0, Rc::new(RefCell::new(space)), 0, context, random);
     while let Some(state) = placer.next() {
@@ -1303,8 +1355,9 @@ pub fn attach<C: JigsawContext>(
     };
     let mut rotations = Rotation::ALL;
     shuffle(&mut rotations, random);
+    let mut target_jigsaws = Vec::new();
     for rotation in rotations {
-        let target_jigsaws = target.shuffled_jigsaws(resources, [0; 3], rotation, &mut *random);
+        target.shuffled_jigsaws_into(resources, [0; 3], rotation, random, &mut target_jigsaws);
         let hack_box = target.bounding_box(resources, [0; 3], rotation);
         let expand_to = if use_expansion_hack && hack_box.span()[1] <= 16 {
             target_jigsaws
@@ -1413,9 +1466,9 @@ struct Placer<'a, 'p> {
     bindings: &'a FeatureBlockBindings<'a>,
     pieces: &'p mut Vec<PoolPiece>,
     /// SequencedPriorityIterator: highest priority first, FIFO within one.
-    queue: BTreeMap<i32, VecDeque<PieceState>>,
+    queue: BTreeMap<i32, VecDeque<PieceState>>, // ORDER: JigsawPlacement.Placer.placing
     /// Pieces placed per limited element (`Limit::key`).
-    counts: HashMap<Arc<str>, i32>,
+    counts: FxHashMap<Arc<str>, i32>, // LOOKUP
 }
 impl Placer<'_, '_> {
     fn next(&mut self) -> Option<PieceState> {
@@ -1556,7 +1609,7 @@ mod tests {
     fn tried(
         target: &Arc<Pool>,
         fallback: &Arc<Pool>,
-        counts: &HashMap<Arc<str>, i32>,
+        counts: &FxHashMap<Arc<str>, i32>,
         depth: i32,
         below_max: bool,
     ) -> Vec<usize> {
@@ -1608,7 +1661,7 @@ mod tests {
             (1, guaranteed.clone()),
         ]);
         let empty = pool(&[]);
-        let mut counts = HashMap::new();
+        let mut counts = FxHashMap::default();
         // Too shallow for the guaranteed entry: the weight-expanded list without it.
         let mut shallow = tried(&p, &empty, &counts, 2, true);
         shallow.sort();
@@ -1634,7 +1687,7 @@ mod tests {
             "delegate": delegate()});
         let target = pool(&[(2, delegate())]);
         let fallback = pool(&[(1, delegate()), (1, guaranteed)]);
-        let counts = HashMap::new();
+        let counts = FxHashMap::default();
         let below = tried(&target, &fallback, &counts, 0, true);
         assert_eq!(below[..2], [0, 0]);
         assert_eq!(below[2..], [101, 100]);
@@ -1777,5 +1830,238 @@ mod tests {
             assert!(pools.get("test:unknown", &resources, &bindings).is_none());
             assert!(pools.get("test:refused", &resources, &bindings).is_none());
         });
+    }
+
+    fn jig(id: i32, selection_priority: i32) -> Jigsaw<'static> {
+        Jigsaw {
+            pos: [id, 0, 0],
+            front: Direction::North,
+            top: Direction::Up,
+            rollable: false,
+            name: None,
+            pool: "minecraft:empty".into(),
+            target: "minecraft:empty".into(),
+            placement_priority: 0,
+            selection_priority,
+        }
+    }
+    fn ids(jigsaws: &[Jigsaw<'_>]) -> Vec<i32> {
+        jigsaws.iter().map(|j| j.pos[0]).collect()
+    }
+    fn shuffled(priorities: &[i32], random: &mut LegacyRandom) -> Vec<Jigsaw<'static>> {
+        let mut jigsaws: Vec<_> = priorities
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| jig(i as i32, p))
+            .collect();
+        shuffle(&mut jigsaws, random);
+        jigsaws
+    }
+
+    #[test]
+    fn a_uniform_priority_skips_the_sort_and_keeps_the_draws() {
+        for len in [0, 1, 2, 7, 40] {
+            let priorities = vec![3; len];
+            let mut skipped_random = LegacyRandom::new(11);
+            let mut sorted_random = LegacyRandom::new(11);
+            let mut skipped = shuffled(&priorities, &mut skipped_random);
+            let mut sorted = shuffled(&priorities, &mut sorted_random);
+            sort_by_selection_priority(&mut skipped, true);
+            sorted.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
+            assert_eq!(ids(&skipped), ids(&sorted), "len {len}");
+            assert_eq!(
+                skipped_random.next_int_bound(1000).unwrap_or(-1),
+                sorted_random.next_int_bound(1000).unwrap_or(-1)
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_priorities_sort_stably_from_the_highest() {
+        for len in [0, 1, 2, 5, 16, 32, 33, 64, 100] {
+            let priorities: Vec<i32> = (0..len).map(|i| (i * 5 + len) % 7 - 3).collect();
+            let mut mine_random = LegacyRandom::new(5);
+            let mut expected_random = LegacyRandom::new(5);
+            let mut mine = shuffled(&priorities, &mut mine_random);
+            let mut expected = shuffled(&priorities, &mut expected_random);
+            sort_by_selection_priority(&mut mine, false);
+            expected.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
+            assert_eq!(ids(&mine), ids(&expected), "len {len}");
+            assert!(
+                mine.windows(2)
+                    .all(|w| w[0].selection_priority >= w[1].selection_priority)
+            );
+        }
+    }
+
+    #[test]
+    fn non_int_numeric_priorities_widen_like_get_int_or() {
+        let facts = json!({
+            "states": [
+                ["minecraft:jigsaw", false, false, "", {"id": "minecraft:jigsaw",
+                    "properties": {"orientation": "north_up"}}],
+                ["minecraft:air", true, false, "", {"id": "minecraft:air", "properties": {}}],
+            ],
+            "defaults": {"minecraft:jigsaw": 0, "minecraft:air": 1},
+        });
+        let registry: &'static _ = Box::leak(Box::new(
+            crate::registry::BlockRegistry::from_facts_json(facts.to_string().as_bytes()).unwrap(),
+        ));
+        let tables = json!({"rotate": [[0, 0, 0], [1, 1, 1]], "mirror": [[0, 0], [1, 1]],
+            "full_block": [false, false], "loot_containers": [], "block_entities": {}})
+        .to_string();
+        let transforms = || super::super::StateTransforms::from_json(&tables, 2).unwrap();
+        let resources = StructureResources::new(
+            registry,
+            transforms(),
+            std::path::Path::new("/nonexistent"),
+            BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let selection = [
+            Some(Tag::Short(2)),
+            Some(Tag::Byte(1)),
+            Some(Tag::Int(0)),
+            Some(Tag::Long(2)),
+            Some(Tag::Double(1.75f64.to_bits())),
+            None,
+        ];
+        let widened = [2, 1, 0, 2, 1, 0];
+        let blocks = selection
+            .iter()
+            .enumerate()
+            .map(|(x, priority)| {
+                let mut nbt = Compound::new();
+                nbt.insert("id".into(), Tag::String("minecraft:jigsaw".into()));
+                nbt.insert("placement_priority".into(), Tag::Short(3));
+                if let Some(priority) = priority {
+                    nbt.insert("selection_priority".into(), priority.clone());
+                }
+                Tag::compound([
+                    (
+                        "pos",
+                        Tag::List(vec![Tag::Int(x as i32), Tag::Int(0), Tag::Int(0)]),
+                    ),
+                    ("state", Tag::Int(0)),
+                    ("nbt", Tag::Compound(nbt)),
+                ])
+            })
+            .collect();
+        let palette = Tag::compound([
+            ("id", Tag::String("minecraft:jigsaw".into())),
+            (
+                "properties",
+                Tag::compound([("orientation", Tag::String("north_up".into()))]),
+            ),
+        ]);
+        let tag = Tag::compound([
+            (
+                "size",
+                Tag::List(vec![Tag::Int(6), Tag::Int(1), Tag::Int(1)]),
+            ),
+            ("palette", Tag::List(vec![palette])),
+            ("blocks", Tag::List(blocks)),
+        ]);
+        let template = Arc::new(StructureTemplate::from_nbt(&tag, registry, &transforms()));
+        let set = template.jigsaws(0, &|state| jigsaw_state(&resources, state));
+        assert!(!set.uniform_selection_priority);
+        let parsed: Vec<_> = set.blocks.iter().map(|j| j.selection_priority).collect();
+        assert_eq!(parsed, widened);
+        assert!(set.blocks.iter().all(|j| j.placement_priority == 3));
+        let element = PoolElement::Single {
+            template: LazyTemplate::loaded(template),
+            processors: ProcessorList::default(),
+            processors_source: Value::Null,
+            legacy: false,
+            projection: Projection::Rigid,
+            waterlogging: None,
+            enhanced_terrain: None,
+        };
+        let mut random = LegacyRandom::new(23);
+        let placed = element.shuffled_jigsaws(&resources, [0; 3], Rotation::None, &mut random);
+        let mut reference = LegacyRandom::new(23);
+        let mut expected: Vec<i32> = (0..6).collect();
+        shuffle(&mut expected, &mut reference);
+        expected.sort_by_key(|&x| std::cmp::Reverse(widened[x as usize]));
+        assert_eq!(ids(&placed), expected);
+        let order: Vec<_> = placed.iter().map(|j| j.selection_priority).collect();
+        assert_eq!(order, [2, 2, 1, 1, 0, 0]);
+        assert!(placed.iter().all(|j| j.placement_priority == 3));
+        assert_eq!(
+            random.next_int_bound(1000).unwrap_or(-1),
+            reference.next_int_bound(1000).unwrap_or(-1)
+        );
+    }
+
+    #[test]
+    fn orientations_are_the_state_turned_by_each_rotation() {
+        use Direction::{Down, East, North, South, Up, West};
+        let vanilla = [
+            ("down_east", (Down, East)),
+            ("down_north", (Down, North)),
+            ("down_south", (Down, South)),
+            ("down_west", (Down, West)),
+            ("up_east", (Up, East)),
+            ("up_north", (Up, North)),
+            ("up_south", (Up, South)),
+            ("up_west", (Up, West)),
+            ("west_up", (West, Up)),
+            ("east_up", (East, Up)),
+            ("north_up", (North, Up)),
+            ("south_up", (South, Up)),
+        ];
+        let mut rows: Vec<Value> = vanilla
+            .iter()
+            .map(|(name, _)| {
+                json!(["minecraft:jigsaw", false, false, "", {"id": "minecraft:jigsaw",
+                    "properties": {"orientation": name}}])
+            })
+            .collect();
+        rows.push(
+            json!(["minecraft:air", true, false, "", {"id": "minecraft:air", "properties": {}}]),
+        );
+        let facts = json!({"states": rows,
+            "defaults": {"minecraft:jigsaw": 0, "minecraft:air": 12}});
+        let registry: &'static _ = Box::leak(Box::new(
+            crate::registry::BlockRegistry::from_facts_json(facts.to_string().as_bytes()).unwrap(),
+        ));
+        let turned = |i: usize| [(i + 1) % 12, (i + 5) % 12, (i + 7) % 12];
+        let rotate: Vec<_> = (0..13)
+            .map(|i| {
+                if i < 12 {
+                    turned(i).to_vec()
+                } else {
+                    vec![12; 3]
+                }
+            })
+            .collect();
+        let tables = json!({"rotate": rotate, "mirror": vec![[0, 0]; 13],
+            "full_block": vec![false; 13], "loot_containers": [], "block_entities": {}});
+        let resources = StructureResources::new(
+            registry,
+            super::super::StateTransforms::from_json(&tables.to_string(), 13).unwrap(),
+            std::path::Path::new("/nonexistent"),
+            BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        for (i, (_, own)) in vanilla.iter().enumerate() {
+            let [cw90, cw180, ccw90] = turned(i);
+            assert_eq!(
+                orientations(&resources, BlockStateId(i as u32)),
+                [*own, vanilla[cw90].1, vanilla[cw180].1, vanilla[ccw90].1],
+                "{}",
+                vanilla[i].0
+            );
+        }
+        assert_eq!(
+            orientations(&resources, BlockStateId(12)),
+            [(North, Up); 4],
+            "a state with no orientation"
+        );
+        assert_eq!(
+            orientations(&resources, BlockStateId(99)),
+            [(North, Up); 4],
+            "a state outside the registry"
+        );
     }
 }

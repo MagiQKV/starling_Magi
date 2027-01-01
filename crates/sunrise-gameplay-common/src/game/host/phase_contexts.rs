@@ -9,7 +9,7 @@ macro_rules! impl_shared_phase_contexts {
                 &self,
                 key: mod_api::SettingKey,
             ) -> Result<mod_api::SettingValue, mod_api::SettingAccessError> {
-                self.common.setting(key)
+                self.g.common.setting(key)
             }
 
             fn config_dir(&self) -> &std::path::Path {
@@ -37,7 +37,7 @@ macro_rules! impl_shared_phase_contexts {
                 &self,
                 key: mod_api::SettingKey,
             ) -> Result<mod_api::SettingValue, mod_api::SettingAccessError> {
-                self.common.setting(key)
+                self.g.common.setting(key)
             }
             fn game_tests_enabled(&self) -> bool {
                 sunrise_level::runtime_env::runtime_environment::get().game_tests_enabled()

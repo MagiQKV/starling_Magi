@@ -166,8 +166,7 @@ fn differing(a: &[u8], b: &[u8]) -> usize {
         .count()
 }
 
-fn fixture(window: Arc<Window>, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(out)?;
+fn renderer(window: Arc<Window>) -> client::Result<Renderer> {
     let white = [255; 16 * 16 * 4];
     let zero = [0; 4];
     let mut renderer = pollster::block_on(Renderer::new(
@@ -195,6 +194,11 @@ fn fixture(window: Arc<Window>, out: &Path) -> Result<(), Box<dyn std::error::Er
         Default::default(),
     ))?;
     renderer.resize(320, 180);
+    Ok(renderer)
+}
+
+pub(crate) fn sky_switches(window: Arc<Window>, out: &Path) -> client::Result<()> {
+    let mut renderer = renderer(window)?;
     let hud = HudBatch::scratch([320, 180]);
 
     pack(&mut renderer, &out.join("no-key"), "shadow.enabled=false\n");
@@ -338,7 +342,69 @@ fn fixture(window: Arc<Window>, out: &Path) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-struct App<'a>(&'a Path);
+pub(crate) fn core_sky_dark_disc(window: Arc<Window>, out: &Path) -> client::Result<()> {
+    let mut renderer = renderer(window)?;
+    let program = client::core_shader::translate_core_at(
+        &sunrise_glsl::Stages {
+            vertex_dir: "minecraft:shaders/core/",
+            fragment_dir: "minecraft:shaders/core/",
+            vertex_file: "minecraft:shaders/core/sky.vsh",
+            fragment_file: "minecraft:shaders/core/sky.fsh",
+            vertex: "#version 330\nlayout(location = 0) in vec3 Position;\n\
+                     layout(std140) uniform Projection { mat4 ProjMat; };\n\
+                     layout(std140) uniform DynamicTransforms { mat4 ModelViewMat; };\n\
+                     out float centerWeight;\n\
+                     out float outOfRange;\n\
+                     void main() {\n\
+                         gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);\n\
+                         centerWeight = (gl_VertexID == 0) ? 1.0 : 0.0;\n\
+                         outOfRange = (gl_VertexID < 0 || gl_VertexID > 9) ? 1.0 : 0.0;\n\
+                     }",
+            fragment: "#version 330\nin float centerWeight;\nin float outOfRange;\n\
+                       layout(location = 0) out vec4 fragColor;\n\
+                       void main() {\n\
+                           if (outOfRange > 0.0) { fragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n\
+                           else if (centerWeight > 0.0) { fragColor = vec4(1.0, 0.0, 1.0, 1.0); }\n\
+                           else { fragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n\
+                       }",
+        },
+        &[],
+        &|_| Ok(None),
+        &sunrise_glsl::Glue {
+            inputs: &[("Position", "vec3")],
+            prelude: "layout(location = 0) in vec3 hz_position;",
+            setup: "Position = hz_position;",
+            finish: "",
+            vertex_id: "int(gl_VertexIndex)",
+            fragment_finish: None,
+            interface: sunrise_shaders::DEVICELESS_INTERFACE_LIMITS,
+        },
+        &|_| false,
+    )
+    .expect("the pack's core/sky translates");
+    renderer.set_sky_shaders(Some((&program, &[])), None)?;
+    let hud = HudBatch::scratch([320, 180]);
+    let pixels = shoot(
+        &mut renderer,
+        &hud,
+        Parts {
+            sunrise: false,
+            stars: false,
+            sun: false,
+            moon: false,
+            ..ALL
+        },
+        &out.join("pack-core-sky.png"),
+    );
+    // The camera looks up 15 degrees. This pixel is below the horizon and inside the lower fan.
+    let at = (135 * 320 + 160) * 4;
+    assert_eq!(&pixels[at..at + 4], [255, 0, 255, 255], "below the horizon");
+    Ok(())
+}
+
+type Fixture = fn(Arc<Window>, &Path) -> client::Result<()>;
+
+struct App<'a>(&'a Path, Fixture);
 impl ApplicationHandler for App<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let window = Arc::new(
@@ -346,7 +412,7 @@ impl ApplicationHandler for App<'_> {
                 .create_window(Window::default_attributes().with_visible(false))
                 .unwrap(),
         );
-        if let Err(error) = fixture(window, self.0) {
+        if let Err(error) = (self.1)(window, self.0) {
             eprintln!("fixture failed: {error}");
             std::process::exit(1);
         }
@@ -355,7 +421,7 @@ impl ApplicationHandler for App<'_> {
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
 }
 
-fn run(out: &Path) {
+fn run(out: &Path, fixture: Fixture) {
     for key in [
         "SUNRISE_HOME",
         "SUNRISE_LAUNCHER_HOME",
@@ -378,10 +444,15 @@ fn run(out: &Path) {
         use winit::platform::windows::EventLoopBuilderExtWindows;
         builder.with_any_thread(true);
     }
-    builder.build().unwrap().run_app(&mut App(out)).unwrap();
+    std::fs::create_dir_all(out).unwrap();
+    builder
+        .build()
+        .unwrap()
+        .run_app(&mut App(out, fixture))
+        .unwrap();
 }
 
-pub(crate) fn run_daily() {
+pub(crate) fn run_daily(test: &str, fixture: Fixture) {
     const OUTPUT: &str = "SUNRISE_SKY_SWITCH_FIXTURE_OUTPUT";
     if let Some(output) = std::env::var_os(OUTPUT) {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -389,20 +460,19 @@ pub(crate) fn run_daily() {
         let instance = wgpu::Instance::new(descriptor);
         pollster::block_on(instance.request_adapter(&Default::default()))
             .expect("standard_pack_sky_switches refused: no Vulkan adapter");
-        run(Path::new(&output));
+        run(Path::new(&output), fixture);
         return;
     }
 
     // Keep the event loop and every writable home in a fresh process.
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _gpu = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let scratch = tempfile::tempdir().unwrap();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args([
-            "--exact",
-            "standard_pack_sky_switches",
-            "--ignored",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--ignored", "--nocapture"])
         .current_dir(scratch.path())
         .env(OUTPUT, scratch.path().join("output"))
         .env("SUNRISE_LAUNCHER_NO_SELF_UPDATE", "1")
@@ -427,10 +497,7 @@ pub(crate) fn run_daily() {
         }
         command.env(name, home);
     }
-    assert!(
-        command.status().unwrap().success(),
-        "sky switch fixture failed"
-    );
+    assert!(command.status().unwrap().success(), "{test} fixture failed");
 }
 
 fn fixture_frame(hud: &HudBatch) -> Frame<'_> {

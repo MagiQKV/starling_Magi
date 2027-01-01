@@ -1018,7 +1018,7 @@ impl TemplatePiece {
             position,
             reference,
             &mut settings,
-            &mut *c.random,
+            c.random,
             2,
         )? {
             return Ok(None);

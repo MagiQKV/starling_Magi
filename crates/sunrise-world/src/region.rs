@@ -69,6 +69,13 @@ impl ChunkRecord {
             timestamp,
         })
     }
+    /// The compression byte then the compressed bytes, the payload a publication digests.
+    pub fn payload(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.compressed.len() + 1);
+        bytes.push(self.compression as u8);
+        bytes.extend_from_slice(&self.compressed);
+        bytes
+    }
     /// Check the compressed payload's region-file limit before entering the write lock.
     pub fn check_compressed_size(&self) -> io::Result<()> {
         if self.compressed.len() > MAX_COMPRESSED {
@@ -108,6 +115,10 @@ pub struct RegionFile {
     /// The first free sector (`RegionBitmap`'s low watermark): allocation
     /// starts its first-fit search here instead of at sector 0.
     first_free: usize,
+    /// The publication boundary epoch this header was last admitted at; `None` until first admitted.
+    admitted: Option<u64>,
+    /// Sector entries undecided or unretired publications keep allocated, carried across reopens.
+    pins: Vec<u32>,
 }
 
 pub fn position_from_path(path: &Path) -> io::Result<ChunkPos> {
@@ -249,6 +260,329 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
+/// One header slot exactly as its two sectors hold it on disk, never `read_header`'s normalized result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RawSlot {
+    pub entry: u32,
+    pub timestamp: u32,
+}
+
+/// A chunk written into fresh sectors (and a pinned `.next` payload when oversized) that no header names yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedChunk {
+    pub chunk: ChunkPos,
+    pub entry: u32,
+    pub timestamp: u32,
+    pub pinned_next: Option<PathBuf>,
+}
+
+/// What a header slot publishes: the compression byte then the compressed bytes, and whether they live in a `.mcc`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedPayload {
+    pub bytes: Vec<u8>,
+    pub external: bool,
+}
+
+/// A region file's header slot count.
+const SLOTS: usize = 1024;
+
+/// Reads as far as the file goes and zero-fills the rest, as vanilla reads a short header.
+fn read_zero_filled(file: &mut File, start: u64, buf: &mut [u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut read = 0;
+    while read < buf.len() {
+        match file.read(&mut buf[read..])? {
+            0 => break,
+            n => read += n,
+        }
+    }
+    buf[read..].fill(0);
+    Ok(())
+}
+
+fn check_slot(slot: usize) -> io::Result<()> {
+    if slot >= SLOTS {
+        return Err(invalid("region header slot out of range"));
+    }
+    Ok(())
+}
+
+fn read_raw_slot(file: &mut File, slot: usize) -> io::Result<RawSlot> {
+    check_slot(slot)?;
+    let (mut entry, mut timestamp) = ([0; 4], [0; 4]);
+    read_zero_filled(file, (slot * 4) as u64, &mut entry)?;
+    read_zero_filled(file, (SECTOR + slot * 4) as u64, &mut timestamp)?;
+    Ok(RawSlot {
+        entry: u32::from_be_bytes(entry),
+        timestamp: u32::from_be_bytes(timestamp),
+    })
+}
+
+/// Both header sectors with every slot's bytes verbatim, then one slot replaced; no other slot is normalized or zeroed.
+fn write_raw_slot(file: &mut File, slot: usize, raw: RawSlot) -> io::Result<()> {
+    check_slot(slot)?;
+    let mut header = vec![0; HEADER];
+    read_zero_filled(file, 0, &mut header)?;
+    header[slot * 4..slot * 4 + 4].copy_from_slice(&raw.entry.to_be_bytes());
+    header[SECTOR + slot * 4..SECTOR + slot * 4 + 4].copy_from_slice(&raw.timestamp.to_be_bytes());
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&header)
+}
+
+/// `read_header`'s rule for an entry that overlaps the header, is empty or starts past the end of the file.
+fn normalized_entry(entry: u32, len: u64) -> u32 {
+    if entry == 0 {
+        return 0;
+    }
+    let (start, count) = (entry >> 8, entry & 255);
+    if start < 2 || count == 0 || u64::from(start) * SECTOR as u64 > len {
+        0
+    } else {
+        entry
+    }
+}
+
+/// A fresh read of one raw header slot; a missing file reads as an empty header.
+pub fn read_raw_header_entry(path: &Path, slot: usize) -> io::Result<RawSlot> {
+    check_slot(slot)?;
+    match File::open(path) {
+        Ok(mut file) => read_raw_slot(&mut file, slot),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RawSlot::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Rewrites one header slot in place while every other slot keeps its raw on-disk bytes; the caller forces.
+pub fn write_raw_header_entry(path: &Path, slot: usize, raw: RawSlot) -> io::Result<()> {
+    check_slot(slot)?;
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(mut file) => write_raw_slot(&mut file, slot, raw),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && raw == RawSlot::default() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// A fresh read of the payload a header slot publishes; `None` where vanilla's reader delivers no chunk.
+pub fn read_published_payload(path: &Path, slot: usize) -> io::Result<Option<PublishedPayload>> {
+    check_slot(slot)?;
+    let region = position_from_path(path)?;
+    let chunk = position(region, slot);
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let raw = read_raw_slot(&mut file, slot)?;
+    let len = file.metadata()?.len();
+    if normalized_entry(raw.entry, len) == 0 {
+        return Ok(None);
+    }
+    let mut stub = [0; 5];
+    read_zero_filled(
+        &mut file,
+        u64::from(raw.entry >> 8) * SECTOR as u64,
+        &mut stub,
+    )?;
+    let directory = path.parent().unwrap_or(Path::new("."));
+    Ok(
+        read_record(&mut file, directory, chunk, raw.entry, raw.timestamp)?.map(|record| {
+            PublishedPayload {
+                bytes: record.payload(),
+                external: stub[4] & 128 != 0,
+            }
+        }),
+    )
+}
+
+/// A chunk's canonical external payload file next to its region.
+pub fn external_payload_path(directory: &Path, chunk: ChunkPos) -> PathBuf {
+    external_path(directory, chunk)
+}
+
+/// Which pinned copy of an external payload a publication keeps until its decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedExternal {
+    Next,
+    Prev,
+}
+
+pub fn pinned_external_path(
+    directory: &Path,
+    chunk: ChunkPos,
+    pin: PinnedExternal,
+    id: u64,
+) -> PathBuf {
+    let kind = match pin {
+        PinnedExternal::Next => "next",
+        PinnedExternal::Prev => "prev",
+    };
+    directory.join(format!(".c.{}.{}.mcc.{kind}.{id}", chunk.x, chunk.z))
+}
+
+pub fn install_external_path(directory: &Path, chunk: ChunkPos, id: u64, attempt: u32) -> PathBuf {
+    directory.join(format!(
+        ".c.{}.{}.mcc.install.{id}.{attempt}",
+        chunk.x, chunk.z
+    ))
+}
+
+/// The file-name prefix shared by every install attempt of one publication.
+pub fn external_install_prefix(chunk: ChunkPos, id: u64) -> String {
+    format!(".c.{}.{}.mcc.install.{id}.", chunk.x, chunk.z)
+}
+
+/// The folder synced, so a create, link or rename inside it is on the disk (POSIX; NTFS journals renames).
+pub fn sync_dir(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
+pub fn sync_parent(path: &Path) -> io::Result<()> {
+    sync_dir(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
+}
+
+/// A new file written and synced; it never replaces an existing one.
+pub fn write_new_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// A hard link, or a synced copy where the file system cannot link; an existing `to` is an error.
+pub fn link_or_copy(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+            ) =>
+        {
+            Err(e)
+        }
+        Err(_) => {
+            let copied = fs::copy(from, to)
+                .and_then(|_| OpenOptions::new().write(true).open(to)?.sync_all());
+            if copied.is_err() {
+                let _ = fs::remove_file(to);
+            }
+            copied
+        }
+    }
+}
+
+/// Materializes a fresh `install` link-or-copy of the pinned source and renames it over `canonical`; the pinned source stays.
+pub fn install_from_pinned(pinned: &Path, install: &Path, canonical: &Path) -> io::Result<()> {
+    remove_if_exists(install)?;
+    link_or_copy(pinned, install)?;
+    OpenOptions::new().write(true).open(install)?.sync_all()?;
+    sync_parent(install)?;
+    fs::rename(install, canonical)?;
+    sync_parent(canonical)
+}
+
+/// Removes a file; a missing one is already removed.
+pub fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    remove_if_exists(path)
+}
+
+/// Removes every file in `directory` whose name starts with `prefix`.
+pub fn remove_prefixed(directory: &Path, prefix: &str) -> io::Result<()> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(prefix))
+        {
+            remove_if_exists(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Forces one file's data and metadata through a fresh writable handle.
+pub fn sync_file(path: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).open(path)?.sync_all()
+}
+
+/// Pins an oversized chunk's payload as `.c.X.Z.mcc.next.<id>` where no reader looks; unless `durable`, the caller forces it and its folder before any intent names it.
+fn pin_next_external(
+    directory: &Path,
+    chunk: ChunkPos,
+    id: u64,
+    compressed: &[u8],
+    durable: bool,
+) -> io::Result<PathBuf> {
+    let path = pinned_external_path(directory, chunk, PinnedExternal::Next, id);
+    remove_if_exists(&path)?;
+    let written = if durable {
+        write_new_synced(&path, compressed).and_then(|_| sync_dir(directory))
+    } else {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(compressed))
+    };
+    if let Err(e) = written {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// Pins the current external payload as `.c.X.Z.mcc.prev.<id>`; `None` when the chunk has none.
+pub fn pin_prev_external(
+    directory: &Path,
+    chunk: ChunkPos,
+    id: u64,
+) -> io::Result<Option<PathBuf>> {
+    let pinned = pin_prev_external_unsynced(directory, chunk, id)?;
+    if pinned.is_some() {
+        sync_dir(directory)?;
+    }
+    Ok(pinned)
+}
+
+/// `pin_prev_external` whose folder the caller syncs before the publication's intent.
+pub fn pin_prev_external_unsynced(
+    directory: &Path,
+    chunk: ChunkPos,
+    id: u64,
+) -> io::Result<Option<PathBuf>> {
+    let path = pinned_external_path(directory, chunk, PinnedExternal::Prev, id);
+    match link_or_copy(&external_path(directory, chunk), &path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    Ok(Some(path))
+}
+
+/// Forces the region file and its folder through a fresh handle, so an earlier failed fsync leaves no cached evidence.
+pub fn force_path(path: &Path) -> io::Result<()> {
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file.sync_all()?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    sync_parent(path)
+}
+
 impl RegionFile {
     pub fn position(&self) -> ChunkPos {
         self.position
@@ -284,6 +618,8 @@ impl RegionFile {
             timestamps,
             used: Vec::new(),
             first_free: 0,
+            admitted: None,
+            pins: Vec::new(),
         };
         if writable {
             region.force(0, 2);
@@ -408,6 +744,198 @@ impl RegionFile {
         Ok(())
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// A fresh read of the chunk's raw header slot through the held handle.
+    pub fn raw_slot(&mut self, chunk: ChunkPos) -> io::Result<RawSlot> {
+        let i = slot(self.position, chunk)?;
+        read_raw_slot(&mut self.file, i)
+    }
+
+    /// The physical region's publication boundary: rereads the header when slots were installed through other handles since this one was admitted, then rebuilds the allocator from the header and every pinned entry.
+    pub fn admit(&mut self, epoch: u64, pins: &[u32]) -> io::Result<()> {
+        let stale = self.admitted != Some(epoch);
+        if stale {
+            self.file.seek(SeekFrom::Start(0))?;
+            let (offsets, timestamps) = read_header(&mut self.file)?;
+            self.offsets = offsets;
+            self.timestamps = timestamps;
+        }
+        if stale || self.pins != pins {
+            self.pins = pins.to_vec();
+            self.rebuild_allocator()?;
+        }
+        self.admitted = Some(epoch);
+        Ok(())
+    }
+
+    /// `RegionBitmap` rebuilt as the constructor builds it, plus the pinned entries no header names.
+    fn rebuild_allocator(&mut self) -> io::Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
+        let len = self.file.metadata()?.len();
+        self.used.clear();
+        self.first_free = 0;
+        self.force(0, 2);
+        let named: Vec<u32> = self
+            .offsets
+            .iter()
+            .copied()
+            .chain(self.pins.iter().map(|&entry| normalized_entry(entry, len)))
+            .filter(|&entry| entry != 0)
+            .collect();
+        for entry in named {
+            self.force((entry >> 8) as usize, (entry & 255) as usize);
+        }
+        self.first_free = self
+            .used
+            .iter()
+            .position(|&u| !u)
+            .unwrap_or(self.used.len());
+        Ok(())
+    }
+
+    /// Publication step 1: `record` forced into fresh sectors or pinned `.next.<id>`, header and old sectors untouched.
+    pub fn stage(
+        &mut self,
+        chunk: ChunkPos,
+        record: &ChunkRecord,
+        id: u64,
+    ) -> io::Result<StagedChunk> {
+        self.stage_with(chunk, record, id, true)
+    }
+
+    /// `stage` for a group commit: written but not forced; the caller forces this file, `pinned_next` and the folder before any intent names it.
+    pub fn stage_unsynced(
+        &mut self,
+        chunk: ChunkPos,
+        record: &ChunkRecord,
+        id: u64,
+    ) -> io::Result<StagedChunk> {
+        self.stage_with(chunk, record, id, false)
+    }
+
+    fn stage_with(
+        &mut self,
+        chunk: ChunkPos,
+        record: &ChunkRecord,
+        id: u64,
+        durable: bool,
+    ) -> io::Result<StagedChunk> {
+        slot(self.position, chunk)?;
+        if self.admitted.is_none() {
+            return Err(invalid(
+                "a region allocates only after its publication boundary admits it",
+            ));
+        }
+        record.check_compressed_size()?;
+        let required = (record.compressed.len() + 5).div_ceil(SECTOR);
+        let external = required >= 256;
+        let sectors = if external { 1 } else { required };
+        let start = self.allocate(sectors);
+        if start + sectors > 0x100_0000 {
+            self.free(start, sectors);
+            return Err(invalid("region sector address limit exceeded"));
+        }
+        let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
+        let mut data = Vec::with_capacity(sectors * SECTOR);
+        let mut pinned_next = None;
+        if external {
+            match pin_next_external(&directory, chunk, id, &record.compressed, durable) {
+                Ok(path) => pinned_next = Some(path),
+                Err(e) => {
+                    self.free(start, sectors);
+                    return Err(e);
+                }
+            }
+            data.extend_from_slice(&1u32.to_be_bytes());
+            data.push(record.compression as u8 | 128);
+        } else {
+            data.extend_from_slice(&(record.compressed.len() as u32 + 1).to_be_bytes());
+            data.push(record.compression as u8);
+            data.extend_from_slice(&record.compressed);
+        }
+        data.resize(sectors * SECTOR, 0);
+        let written = self
+            .file
+            .seek(SeekFrom::Start((start * SECTOR) as u64))
+            .and_then(|_| self.file.write_all(&data))
+            .and_then(|_| {
+                if durable {
+                    self.file.sync_all()?;
+                    sync_dir(&directory)?;
+                }
+                Ok(())
+            });
+        if let Err(e) = written {
+            self.free(start, sectors);
+            if let Some(path) = &pinned_next {
+                let _ = fs::remove_file(path);
+            }
+            return Err(e);
+        }
+        let entry = (start as u32) << 8 | sectors as u32;
+        // Held like a pin until the boundary next admits, so that admission frees what the decision dropped.
+        self.pins.push(entry);
+        Ok(StagedChunk {
+            chunk,
+            entry,
+            timestamp: record.timestamp,
+            pinned_next,
+        })
+    }
+
+    /// Publication step 4's header write: one slot changes, neighbours keep their raw bytes; the caller forces.
+    pub fn install_raw_slot(&mut self, chunk: ChunkPos, raw: RawSlot) -> io::Result<()> {
+        let i = slot(self.position, chunk)?;
+        let directory = self.path.parent().unwrap_or(Path::new("."));
+        if self.offsets[i] != 0
+            && raw.entry != 0
+            && crate::crash_fixture::selected()
+                == Some(crate::crash_fixture::CrashFixture::SaveRegion(chunk))
+            && directory.ends_with("region")
+        {
+            // Kill with the new payload written, but the header still pointing to the old one.
+            crate::crash_fixture::await_save_kill("region");
+        }
+        write_raw_slot(&mut self.file, i, raw)?;
+        if self.offsets[i] != 0 {
+            // Held like a pin until the boundary next admits, which frees it once no publication names it.
+            self.pins.push(self.offsets[i]);
+        }
+        let normalized = normalized_entry(raw.entry, self.file.metadata()?.len());
+        self.offsets[i] = normalized;
+        self.timestamps[i] = raw.timestamp;
+        if normalized != 0 {
+            self.force((normalized >> 8) as usize, (normalized & 255) as usize);
+        }
+        Ok(())
+    }
+
+    /// Frees the sectors of a staged entry no intent or header ever named.
+    fn release_entry(&mut self, entry: u32) {
+        if entry != 0 {
+            self.free((entry >> 8) as usize, (entry & 255) as usize);
+        }
+    }
+
+    /// Drops a staged chunk nothing published.
+    pub fn abandon(&mut self, staged: &StagedChunk) {
+        self.release_entry(staged.entry);
+        if let Some(path) = &staged.pinned_next {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Publication step 5: file and folder forced through the held handle.
+    pub fn force_with_directory(&self) -> io::Result<()> {
+        self.sync_all()?;
+        sync_parent(&self.path)
+    }
+
     /// `RegionFile.clear`: the chunk is gone; `timestamp` marks when.
     /// Returns whether the region held it.
     pub fn clear(&mut self, chunk: ChunkPos, timestamp: u32) -> io::Result<bool> {
@@ -442,6 +970,11 @@ impl RegionFile {
     /// `RegionFile.close`: pad the last sector, force data and metadata even if
     /// padding fails, then close the file on either outcome.
     pub fn close(self) -> io::Result<()> {
+        self.finish()
+    }
+
+    /// `close` for a file a reader still holds: the same padding and forcing, the handle stays open.
+    pub fn finish(&self) -> io::Result<()> {
         if !self.writable {
             return Ok(());
         }

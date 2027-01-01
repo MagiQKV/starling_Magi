@@ -29,12 +29,15 @@ impl Hooks for SmokeMod {
 }
 
 /// Whether the campfire at (0, 65, 0) is a signal fire.
-fn signal_fire(game: &sunrise_gameplay::game::ServerGame<'_>) -> bool {
+fn signal_fire(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> bool {
     let state = game
         .pack
         .assets
         .registry
-        .state(game.world.block(0, 65, 0))
+        .state(lp.common.lv.world.block(0, 65, 0))
         .unwrap();
     assert_eq!(&*state.name, "minecraft:campfire");
     state.properties.get("signal_fire").map(String::as_str) == Some("true")
@@ -47,33 +50,40 @@ fn a_block_part_decides_whether_the_campfire_above_is_a_signal_fire() {
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            // An authoritative server asks the Parts, as client prediction does.
-            game.options.dedicated = Some(Vec::new());
-            game.build_registries();
-            game.set_allow_commands(true);
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-            );
-            game.block_ticks
-                .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
-                .unwrap();
-            assert!(game.run_command("setblock 0 64 0 dirt"));
-            assert!(game.run_command("setblock 0 65 0 campfire"));
-            assert!(!signal_fire(game), "no Part answers for dirt: vanilla's no");
+            game.with_turn(|game, lp| {
+                // An authoritative server asks the Parts, as client prediction does.
+                game.options.dedicated = Some(Vec::new());
+                game.build_registries();
+                game.set_allow_commands(true);
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+                );
+                lp.common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
+                    .unwrap();
+                assert!(game.run_command(lp, "setblock 0 64 0 dirt"));
+                assert!(game.run_command(lp, "setblock 0 65 0 campfire"));
+                assert!(
+                    !signal_fire(game, lp),
+                    "no Part answers for dirt: vanilla's no"
+                );
 
-            // The block under the campfire changes: its shape update asks again.
-            assert!(game.run_command("setblock 0 64 0 stone"));
-            assert!(signal_fire(game), "the stone Part answers yes");
+                // The block under the campfire changes: its shape update asks again.
+                assert!(game.run_command(lp, "setblock 0 64 0 stone"));
+                assert!(signal_fire(game, lp), "the stone Part answers yes");
 
-            assert!(game.run_command("setblock 0 64 0 hay_block"));
-            assert!(
-                !signal_fire(game),
-                "the hay Part's no replaces vanilla's yes"
-            );
+                assert!(game.run_command(lp, "setblock 0 64 0 hay_block"));
+                assert!(
+                    !signal_fire(game, lp),
+                    "the hay Part's no replaces vanilla's yes"
+                );
 
-            assert!(game.run_command("setblock 0 64 0 dirt"));
-            assert!(!signal_fire(game));
+                assert!(game.run_command(lp, "setblock 0 64 0 dirt"));
+                assert!(!signal_fire(game, lp));
+            });
         })
     });
 }

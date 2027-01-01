@@ -30,35 +30,43 @@ fn victory_rewards_players_in_hero_set_order() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_guests(|game| {
-            let dim = game.dim.id();
-            let hub = &mut game.server.lan.as_mut().unwrap().hub;
-            // Hub order is first 14, then 13. The Java HashSet puts 13 first.
-            for (conn, uuid) in [(12, 14), (13, 13)] {
-                hub.update_guest(conn, |g| {
-                    g.uuid = uuid;
-                    g.loaded = true;
-                    g.dimension = dim.to_owned();
-                })
-                .unwrap();
-            }
-            let mut raid = raid::Raid::new([8, 70, 8], 2, 0);
-            for last in [14, 13, 0] {
-                raid.add_hero([0, 0, 0, last]);
-            }
-            game.apply_raid_action(
-                0,
-                Action::Victory {
-                    heroes: raid.heroes(),
-                    amplifier: 1,
-                },
-            );
-            assert_eq!(*awards.lock().unwrap(), [13, 14]);
+            game.with_turn(|game, lp| {
+                let dim = lp.common.lv.dim().id();
+                let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                // Hub order is first 14, then 13. The Java HashSet puts 13 first.
+                for (conn, uuid) in [(12, 14), (13, 13)] {
+                    hub.update_guest(conn, |g| {
+                        g.uuid = uuid;
+                        g.loaded = true;
+                        g.dimension = dim.to_owned();
+                    })
+                    .unwrap();
+                }
+                let mut raid = raid::Raid::new([8, 70, 8], 2, 0);
+                for last in [14, 13, 0] {
+                    raid.add_hero([0, 0, 0, last]);
+                }
+                game.apply_raid_action(
+                    lp,
+                    0,
+                    Action::Victory {
+                        heroes: raid.heroes(),
+                        amplifier: 1,
+                    },
+                );
+                assert_eq!(*awards.lock().unwrap(), [13, 14]);
 
-            for guest in game.server.lan.as_ref().unwrap().hub.guests.iter() {
-                let effect = guest.effects.get("hero_of_the_village").unwrap();
-                assert_eq!((effect.duration, effect.amplifier), (48_000, 1));
-                assert!(!effect.visible);
-            }
+                for guest in game.server.lan.as_ref().unwrap().hub.guests.iter() {
+                    let record = game.server.players.get(guest.player).unwrap();
+                    let effect = record
+                        .common
+                        .potion_effects
+                        .get("hero_of_the_village")
+                        .unwrap();
+                    assert_eq!((effect.duration, effect.amplifier), (48_000, 1));
+                    assert!(!effect.visible);
+                }
+            })
         });
     });
 }

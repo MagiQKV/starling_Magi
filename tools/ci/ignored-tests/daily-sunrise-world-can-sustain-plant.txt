@@ -1,0 +1,15 @@
+# #7250: a soil's can_sustain_plant answer in every plant rule that reads its ground, over the prepared block data.
+sunrise-world level::soil_survival_bench::crops_without_a_soil_part_keep_vanilla_survival_and_report_their_time lib daily resources
+sunrise-world level::survive_tests::a_chorus_plant_joins_down_to_a_soil_that_says_yes lib daily resources
+sunrise-world level::survive_tests::a_cocoa_pod_asks_the_log_it_hangs_on_for_its_face lib daily resources
+sunrise-world level::survive_tests::a_crop_reads_its_ground_for_the_soil_only_when_a_soil_part_listens lib daily resources
+sunrise-world level::survive_tests::a_sea_pickle_asks_only_its_own_may_place_on lib daily resources
+sunrise-world level::survive_tests::a_soil_that_says_yes_keeps_wheat_and_a_pitcher_crop_in_the_dark lib daily resources
+sunrise-world level::survive_tests::a_soils_answer_decides_a_big_dripleaf_and_a_hanging_mangrove_propagule lib daily resources
+sunrise-world level::survive_tests::a_soils_answer_decides_a_mushroom_before_its_light_and_after_its_override_tag lib daily resources
+sunrise-world level::survive_tests::a_soils_answer_decides_sugar_cane_cactus_bamboo_and_chorus_before_their_own_rules lib daily resources
+sunrise-world level::survive_tests::a_soils_answer_decides_whether_a_chorus_flower_on_it_grows_up lib daily resources
+sunrise-world level::survive_tests::a_soils_answer_decides_whether_it_counts_toward_a_crops_growth_speed lib daily resources
+sunrise-world level::survive_tests::a_soils_answer_under_a_chorus_stalk_is_its_support_block lib daily resources
+sunrise-world level::survive_tests::an_inert_soil_leaves_a_crops_growth_speed_to_the_tag lib daily resources
+sunrise-world level::survive_tests::bamboo_placed_on_a_soil_that_says_yes_starts_as_a_sapling lib daily resources

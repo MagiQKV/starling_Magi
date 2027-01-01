@@ -46,7 +46,12 @@ fn shown(user: &NameAndId) -> String {
 }
 
 impl ServerGame<'_> {
-    pub(super) fn management(&mut self, state: &mut ServerState, request: &str) -> Value {
+    pub(super) fn management(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        state: &mut ServerState,
+        request: &str,
+    ) -> Value {
         let (connection, body) = request.split_once(' ').unwrap_or((request, "{}"));
         let rpc =
             |message: String| log("INFO", &format!("RPC Connection #{connection}: {message}"));
@@ -109,7 +114,7 @@ impl ServerGame<'_> {
                     "Game rule '{}' updated from '{current}' to '{value}'",
                     rule.name
                 ));
-                self.set_game_rule(&rule, value, None);
+                self.set_game_rule(lp, &rule, value, None);
                 return json!({ "value": typed_rule(&rule, value) });
             }
             "serversettings/autosave" => {
@@ -181,7 +186,7 @@ impl ServerGame<'_> {
                 ));
                 self.store_property("gamemode", value.to_owned());
                 state.game_mode = index as i32;
-                self.set_default_game_mode(state.game_mode);
+                self.set_default_game_mode(lp, state.game_mode);
                 return json!({ "value": GAME_MODES[state.game_mode as usize] });
             }
             "serversettings/entity_broadcast_range" => {
@@ -319,7 +324,7 @@ impl ServerGame<'_> {
                 ));
                 self.store_property("force-gamemode", force.to_string());
                 state.force_game_mode = force;
-                self.set_force_game_mode(force);
+                self.set_force_game_mode(lp, force);
                 return json!({ "value": state.force_game_mode });
             }
             "serversettings/spawn_protection_radius" => {
@@ -502,7 +507,7 @@ impl ServerGame<'_> {
                     "Update using allowlist from {} to {}",
                     current, use_allowlist
                 ));
-                self.set_using_whitelist(&lists, use_allowlist);
+                self.set_using_whitelist(lp, &lists, use_allowlist);
                 self.kick_unlisted_players(&lists);
                 return json!({
                     "value": lists.lock().unwrap().use_whitelist
@@ -546,11 +551,14 @@ impl ServerGame<'_> {
                 // DedicatedServer.setDifficulty stores the property and then forces the world
                 // difficulty, including hardcore's always-hard rule and the player broadcast.
                 self.store_property("difficulty", value.to_owned());
-                self.set_difficulty_forced(if self.common.level.hardcore {
-                    3
-                } else {
-                    index as u8
-                });
+                self.set_difficulty_forced(
+                    lp,
+                    if self.common.level.hardcore {
+                        3
+                    } else {
+                        index as u8
+                    },
+                );
                 return json!({ "value": DIFFICULTIES[self.level.difficulty_id() as usize] });
             }
             "allowlist/add" => {
@@ -694,7 +702,7 @@ impl ServerGame<'_> {
                     .filter_map(|e| self.management_op(e))
                     .collect();
                 for op in ops {
-                    self.management_add_op(&rpc, state, op);
+                    self.management_add_op(lp, &rpc, state, op);
                 }
             }
             "operators/remove" => {
@@ -705,12 +713,12 @@ impl ServerGame<'_> {
                 for user in users {
                     rpc(format!("Deop '{}'", shown(&user)));
                     let known = lists.lock().unwrap().ops.contains(&user);
-                    if known && self.permission_change(&lists, &user, 0) {
+                    if known && self.permission_change(lp, &lists, &user, 0) {
                         continue;
                     }
                     lists.lock().unwrap().ops.remove(&user);
                 }
-                self.sync_ops(&lists);
+                self.sync_ops(lp, &lists);
             }
             "operators/set" => {
                 let wanted: Vec<Op> = entries
@@ -731,20 +739,20 @@ impl ServerGame<'_> {
                     .collect();
                 for op in current.iter().filter(|o| !wanted.contains(o)) {
                     rpc(format!("Deop '{}'", shown(&op.user)));
-                    if self.permission_change(&lists, &op.user, 0) {
+                    if self.permission_change(lp, &lists, &op.user, 0) {
                         continue;
                     }
                     lists.lock().unwrap().ops.remove(&op.user);
                 }
                 for op in wanted.into_iter().filter(|o| !current.contains(o)) {
-                    self.management_add_op(&rpc, state, op);
+                    self.management_add_op(lp, &rpc, state, op);
                 }
-                self.sync_ops(&lists);
+                self.sync_ops(lp, &lists);
             }
             "operators/clear" => {
                 rpc("Clear operator list".into());
                 lists.lock().unwrap().ops.clear();
-                self.sync_ops(&lists);
+                self.sync_ops(lp, &lists);
             }
             other => return json!({ "error": format!("unknown management method {other:?}") }),
         }
@@ -778,12 +786,18 @@ impl ServerGame<'_> {
 
     /// `PlayerList.op`: the level asked for, else `op-permission-level`; the bypass asked for, else the one
     /// the player had. The commands an online player may run follow (`sync_ops`, after the edit).
-    fn management_add_op(&mut self, rpc: &impl Fn(String), state: &ServerState, op: Op) {
+    fn management_add_op(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        rpc: &impl Fn(String),
+        state: &ServerState,
+        op: Op,
+    ) {
         rpc(format!("Op '{}'", shown(&op.user)));
         let level = op
             .level
             .unwrap_or_else(|| state.lists.lock().unwrap().op_level);
-        if self.permission_change(&state.lists, &op.user, level) {
+        if self.permission_change(lp, &state.lists, &op.user, level) {
             return;
         }
         let mut lists = state.lists.lock().unwrap();
@@ -798,7 +812,7 @@ impl ServerGame<'_> {
         };
         lists.ops.add(entry);
         drop(lists);
-        self.sync_ops(&state.lists);
+        self.sync_ops(lp, &state.lists);
     }
 
     /// An `OperatorDto`: the player found, and the level and bypass when given.
@@ -910,6 +924,7 @@ mod tests {
             "game::server_side::dedicated::management::tests::management_view_distance_advertises_raw_but_bounds_loading_and_tracking",
             || {
                 with_guests_for_role(fixture_root(), ExecutionRole::DedicatedServer, |game| {
+                    game.with_turn(|game, lp| {
                     let directory = tempfile::tempdir().unwrap();
                     let previous = std::env::current_dir().unwrap();
                     std::env::set_current_dir(directory.path()).unwrap();
@@ -947,6 +962,7 @@ mod tests {
 
                     for (advertised, effective) in [(i32::MAX, 32), (1, 2)] {
                         let result = game.management(
+                            lp,
                             &mut state,
                             &format!(
                                 r#"1 {{"method":"serversettings/view_distance/set","value":{advertised}}}"#
@@ -968,12 +984,12 @@ mod tests {
                                 .unwrap();
                         assert_eq!(persisted.view_distance, advertised);
 
-                        game.update_dedicated_streaming();
-                        assert_eq!(game.server.streaming.radius, effective);
-                        game.lan_update_streaming();
-                        assert!(!game.server.streaming.extra.is_empty());
+                        game.update_dedicated_streaming(lp);
+                        assert_eq!(lp.lv.streaming.radius, effective);
+                        game.lan_update_streaming(lp);
+                        assert!(!lp.lv.streaming.extra.is_empty());
                         assert!(
-                            game.server
+                            lp.lv
                                 .streaming
                                 .extra
                                 .iter()
@@ -983,6 +999,7 @@ mod tests {
                         assert_eq!(hub.guest(12).unwrap().view_distance, effective);
                     }
                     std::env::set_current_dir(previous).unwrap();
+                    });
                 })
             },
         );

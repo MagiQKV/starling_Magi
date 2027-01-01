@@ -16,18 +16,27 @@ struct Heard(Arc<Mutex<Vec<Option<u32>>>>);
 #[mod_api::__subscriptions]
 impl Hooks for Heard {
     fn enchanted_block_loot(&self, _: &dyn LevelHost, event: &mut EnchantedBlockLootEvent<'_>) {
-        self.0.lock().unwrap().push(event.entity.map(|e| e.id()));
+        self.0
+            .lock()
+            .unwrap()
+            .push(event.entity.map(|e| e.id().get()));
     }
 }
 
-fn place(game: &mut sunrise_gameplay::game::ServerGame<'_>, block: &str) {
+fn place(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    block: &str,
+) {
     let state = game.pack.assets.registry.default_state(block).unwrap();
-    game.world.set(POS[0], POS[1], POS[2], state).unwrap();
+    lp.common
+        .lv
+        .world
+        .set(POS[0], POS[1], POS[2], state)
+        .unwrap();
 }
-fn projectile(kind: ProjectileKind, id: u32) -> Projectile {
-    let mut projectile = Projectile::new(kind, Vec3::ZERO, None);
-    projectile.core.id = id;
-    projectile
+fn projectile(kind: ProjectileKind) -> Projectile {
+    Projectile::new(kind, Vec3::ZERO, None)
 }
 
 /// `destroyBlock(pos, true, entity)` reaches the listener as `getEntity`:
@@ -38,63 +47,66 @@ fn projectile(kind: ProjectileKind, id: u32) -> Projectile {
 #[test]
 #[ignore = "daily"]
 fn the_entity_destroy_block_names_reaches_the_listener() {
-    let root = std::env::temp_dir().join(format!("block-loot-{}", std::process::id()));
-    let dir = root.join("data/minecraft/loot_table/blocks");
-    std::fs::create_dir_all(&dir).unwrap();
     let table = r#"{"pools":[{"rolls":1,"condition":{"type":"minecraft:table_bonus",
         "enchantment":"minecraft:fortune","chances":[1.0]},
         "entries":[{"type":"minecraft:item","name":"minecraft:stick"}]}]}"#;
-    for block in [
+    let files: Vec<(String, Vec<Vec<u8>>)> = [
         "chorus_flower",
         "decorated_pot",
         "pointed_dripstone",
         "wheat",
-    ] {
-        std::fs::write(dir.join(format!("{block}.json")), table).unwrap();
-    }
-    let tables =
-        sunrise_world::loot::shared_tables(&root, &sunrise_world::loot::PackOverlay::NONE).unwrap();
-    let _ = std::fs::remove_dir_all(&root);
+    ]
+    .into_iter()
+    .map(|block| {
+        (
+            format!("loot_table/minecraft:blocks/{block}"),
+            vec![table.as_bytes().to_vec()],
+        )
+    })
+    .collect();
     with_game(|game| {
-        game.options.dedicated = Some(Vec::new());
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-        let mut items = game.items().clone();
-        items.set_loot_tables(tables);
-        game.server_items = Some(Arc::new(items));
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let mods = vec![ModEntry::new("breaker", Box::new(Heard(heard.clone())))].into();
-        with_mods(mods, || {
-            let take = || std::mem::take(&mut *heard.lock().unwrap());
+        game.with_turn(|game, lp| {
+            game.options.dedicated = Some(Vec::new());
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+            game.install_test_loot_overlay(&files).unwrap();
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let mods = vec![ModEntry::new("breaker", Box::new(Heard(heard.clone())))].into();
+            with_mods(mods, || {
+                let take = || std::mem::take(&mut *heard.lock().unwrap());
 
-            place(game, "minecraft:chorus_flower");
-            game.projectile_breaks_block(&projectile(ProjectileKind::Snowball, 77), POS);
-            assert_eq!(take(), [Some(77)]);
+                place(game, lp, "minecraft:chorus_flower");
+                game.projectile_breaks_block(lp, 77, &projectile(ProjectileKind::Snowball), POS);
+                assert_eq!(take(), [Some(77)]);
 
-            place(game, "minecraft:decorated_pot");
-            game.projectile_breaks_block(&projectile(ProjectileKind::Egg, 78), POS);
-            assert_eq!(take(), [Some(78)]);
+                place(game, lp, "minecraft:decorated_pot");
+                game.projectile_breaks_block(lp, 78, &projectile(ProjectileKind::Egg), POS);
+                assert_eq!(take(), [Some(78)]);
 
-            place(game, "minecraft:pointed_dripstone");
-            let mut trident = projectile(ProjectileKind::Trident, 79);
-            trident.arrow.as_mut().unwrap().hit_speed = 1.0;
-            game.projectile_breaks_block(&trident, POS);
-            assert_eq!(take(), [None]);
+                place(game, lp, "minecraft:pointed_dripstone");
+                let trident = sunrise_sim::thrown_trident::ThrownTrident::remote(
+                    Vec3::new(1.5, 64.5, 1.5),
+                    0.0,
+                    0.0,
+                );
+                game.trident_breaks_block(lp, 79, &trident, 1.0, POS);
+                assert_eq!(take(), [None]);
 
-            place(game, "minecraft:wheat");
-            let harvest = MobEvent::BreakBlock {
-                pos: POS,
-                drop: true,
-                by: None,
-                breaker: Some(80),
-            };
-            game.handle_mob_events(vec![harvest]).unwrap();
-            assert_eq!(take(), [Some(80)]);
+                place(game, lp, "minecraft:wheat");
+                let harvest = MobEvent::BreakBlock {
+                    pos: POS,
+                    drop: true,
+                    by: None,
+                    breaker: Some(80),
+                };
+                game.handle_mob_events(lp, vec![harvest]).unwrap();
+                assert_eq!(take(), [Some(80)]);
+            });
         });
     });
 }
-
-use sunrise_gameplay_common::game::tables::GameItems as _;
 
 use sunrise_gameplay_common::game::creatures::ModGameExt1 as _;

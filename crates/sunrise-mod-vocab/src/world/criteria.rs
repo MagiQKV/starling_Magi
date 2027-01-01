@@ -1,6 +1,6 @@
 //! A player's mod-owned advancement triggers and their scoped predicate context.
 
-use crate::{ItemStack, NoBackend};
+use crate::{EntityTypeKey, ItemStack, NoBackend};
 
 /// One open criterion being tested during [`PlayerRef::trigger_criterion`](crate::PlayerRef::trigger_criterion).
 ///
@@ -20,6 +20,9 @@ pub trait CriterionContext {
     /// an absent `Optional<ItemPredicate>` does. Tag lookups use the target player's world.
     /// An invalid stack is a test error, not a predicate mismatch.
     fn item(&self, key: &str, stack: &ItemStack) -> Result<bool, CriterionTestError>;
+
+    /// Whether `kind` passes `conditions[key]` as vanilla `EntityTypePredicate` (`id`, list, or `#tag`); an absent field passes, and a malformed value or unregistered key refuses.
+    fn entity_type(&self, key: &str, kind: EntityTypeKey) -> Result<bool, CriterionTestError>;
 }
 
 /// A predicate borrowed by [`PlayerRef::trigger_criterion`](crate::PlayerRef::trigger_criterion).
@@ -55,7 +58,7 @@ pub enum TriggerCriterionError {
     BuiltinTrigger,
     /// This game is a remote client's copy, not the authoritative server.
     NotServer,
-    /// The player handle is stale, offline, displaced by a nested turn, or their level could not be entered.
+    /// The player handle is stale, offline, suspended by a nested turn, or their level could not be entered.
     PlayerUnavailable,
     /// The target level could not provide the event's block state for a block-use trigger.
     BlockUnavailable,
@@ -115,7 +118,7 @@ pub fn run_criterion_test(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EntityRef, Host, Identifier, PlayerRef, ServerHost, WorldEpoch};
+    use crate::{Host, Identifier, PlayerRecord, PlayerRef, ServerHost, WorldEpoch};
 
     #[test]
     fn a_panicking_matcher_does_not_disable_the_next_matcher_for_the_same_trigger() {
@@ -126,6 +129,9 @@ mod tests {
             }
             fn item(&self, _: &str, _: &ItemStack) -> Result<bool, CriterionTestError> {
                 unreachable!("this predicate tests error propagation, not items")
+            }
+            fn entity_type(&self, _: &str, _: EntityTypeKey) -> Result<bool, CriterionTestError> {
+                unreachable!("this predicate tests error propagation, not entity types")
             }
         }
         struct Test<'a>(&'a mut usize);
@@ -188,10 +194,7 @@ mod tests {
                 panic!("a refused trigger must not call the mod's predicate")
             }
         }
-        let player = PlayerRef {
-            entity: EntityRef::new(WorldEpoch::new(1), 1),
-            uuid: 1,
-        };
+        let player = PlayerRef::new(WorldEpoch::new(1), PlayerRecord::new(1).unwrap(), 1);
         assert_eq!(
             player.trigger_criterion(
                 &mut TestHost,

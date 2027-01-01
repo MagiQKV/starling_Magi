@@ -5,7 +5,7 @@
 // the border tests exercise them directly; the `clippy.toml` ban (#2414)
 // targets their callers elsewhere, not this file.
 #![allow(clippy::disallowed_methods)]
-use crate::{Result, world::World};
+use crate::{Result, chunk_cursor::ChunkCursor, world::World};
 use std::{io, path::Path, sync::Arc};
 use sunrise_core::{
     geometry::{Aabb, Vec3, VoxelShape, border::BorderGeometry},
@@ -61,13 +61,24 @@ pub fn published_shapes<'w>(
     state: BlockStateId,
     [x, y, z]: [i32; 3],
 ) -> Option<&'w crate::chunk::block_entity::published_shapes::PublishedShapes> {
+    published_shapes_read(world, registry, state, [x, y, z], || world.block(x, y, z))
+}
+
+/// [`published_shapes`] with the caller's read of the block resident at `p`.
+fn published_shapes_read<'w>(
+    world: &'w World,
+    registry: &BlockRegistry,
+    state: BlockStateId,
+    [x, y, z]: [i32; 3],
+    resident: impl FnOnce() -> BlockStateId,
+) -> Option<&'w crate::chunk::block_entity::published_shapes::PublishedShapes> {
     let crate::chunk::block_entity::BlockEntity::Mod(entity) =
         world.block_entities.get(&(x, y, z))?
     else {
         return None;
     };
     let shapes = entity.shapes()?;
-    let resident = world.block(x, y, z);
+    let resident = resident();
     (state == resident || registry.state(state)?.name == registry.state(resident)?.name)
         .then_some(shapes)
 }
@@ -287,7 +298,186 @@ where
         )?)
     }
 }
-impl<'w> SceneCollisions<'w, '_> {
+impl<'w, 'r> SceneCollisions<'w, 'r> {
+    /// This scene as a [`CursorSceneCollisions`] without a cursor, which answers for both.
+    #[inline]
+    fn cursor_scene(&self) -> CursorSceneCollisions<'w, 'w, 'r> {
+        CursorSceneCollisions::direct(self.world, self.binding, self.subject)
+    }
+
+    /// [`CursorSceneCollisions::update_ground_support`].
+    pub fn update_ground_support(
+        &mut self,
+        ground: &mut GroundState,
+        feet: Vec3,
+        bounds: Aabb,
+        movement: Option<Vec3>,
+        context: CollisionContext<'_>,
+    ) -> std::result::Result<(), CollisionScanError<io::Error>> {
+        self.cursor_scene()
+            .update_ground_support(ground, feet, bounds, movement, context)
+    }
+
+    /// [`CursorSceneCollisions::resolve`].
+    pub fn resolve(
+        &mut self,
+        bounds: Aabb,
+        movement: Vec3,
+        max_step: f32,
+        on_ground: bool,
+    ) -> Result<Vec3> {
+        self.cursor_scene()
+            .resolve(bounds, movement, max_step, on_ground)
+    }
+
+    /// [`CursorSceneCollisions::resolve_in_border`].
+    pub fn resolve_in_border(
+        self,
+        bounds: Aabb,
+        movement: Vec3,
+        max_step: f32,
+        on_ground: bool,
+        border: Option<(&BorderGeometry, [f64; 2])>,
+    ) -> Result<Vec3> {
+        self.cursor_scene()
+            .resolve_in_border(bounds, movement, max_step, on_ground, border)
+    }
+
+    /// [`CursorSceneCollisions::resolve_in_border_with`].
+    pub fn resolve_in_border_with(
+        self,
+        bounds: Aabb,
+        movement: Vec3,
+        max_step: f32,
+        on_ground: bool,
+        border: Option<(&BorderGeometry, [f64; 2])>,
+        entities: &[Aabb],
+    ) -> Result<Vec3> {
+        self.cursor_scene()
+            .resolve_in_border_with(bounds, movement, max_step, on_ground, border, entities)
+    }
+
+    /// [`CursorSceneCollisions::resolve_with_context`].
+    pub fn resolve_with_context(
+        &mut self,
+        bounds: Aabb,
+        movement: Vec3,
+        max_step: f32,
+        on_ground: bool,
+        context: CollisionContext<'_>,
+    ) -> Result<Vec3> {
+        self.cursor_scene()
+            .resolve_with_context(bounds, movement, max_step, on_ground, context)
+    }
+
+    /// [`CursorSceneCollisions::unobstructed`].
+    pub fn unobstructed(&mut self, bounds: Aabb) -> Result<bool> {
+        self.cursor_scene().unobstructed(bounds)
+    }
+
+    /// [`CursorSceneCollisions::cells_without_collision`].
+    pub fn cells_without_collision(&self, bounds: Aabb) -> bool {
+        self.cursor_scene().cells_without_collision(bounds)
+    }
+}
+
+/// Where a [`CursorSceneCollisions`] reads columns: the world, or a cursor naming its world.
+#[derive(Clone, Copy)]
+enum WorldSource<'c, 'w> {
+    Direct(&'w World),
+    Cursor(&'c ChunkCursor<'w>),
+}
+
+impl<'w> WorldSource<'_, 'w> {
+    #[inline]
+    fn world(self) -> &'w World {
+        match self {
+            Self::Direct(world) => world,
+            Self::Cursor(cursor) => cursor.world(),
+        }
+    }
+}
+
+/// [`SceneCollisions`] reading columns and blocks through a [`ChunkCursor`] of the same world when given.
+pub struct CursorSceneCollisions<'c, 'w, 'r> {
+    source: WorldSource<'c, 'w>,
+    pub binding: &'c BlockCollisionRegistry<'r>,
+    /// The entity colliding, for powder snow; None: no fall, no boots.
+    pub subject: Option<PowderSnowSubject<'c>>,
+}
+
+impl<'c, 'w, 'r> CursorSceneCollisions<'c, 'w, 'r> {
+    /// A scene over the cursor's world, reading its columns through the cursor.
+    pub fn new(
+        cursor: &'c ChunkCursor<'w>,
+        binding: &'c BlockCollisionRegistry<'r>,
+        subject: Option<PowderSnowSubject<'c>>,
+    ) -> Self {
+        Self {
+            source: WorldSource::Cursor(cursor),
+            binding,
+            subject,
+        }
+    }
+
+    /// A scene over `world`, reading its columns from the world itself.
+    pub fn direct(
+        world: &'w World,
+        binding: &'c BlockCollisionRegistry<'r>,
+        subject: Option<PowderSnowSubject<'c>>,
+    ) -> Self {
+        Self {
+            source: WorldSource::Direct(world),
+            binding,
+            subject,
+        }
+    }
+
+    /// A scene over `world`, through `cursor` when given; panics on a cursor of another world.
+    pub fn with_optional_cursor(
+        world: &'w World,
+        cursor: Option<&'c ChunkCursor<'w>>,
+        binding: &'c BlockCollisionRegistry<'r>,
+        subject: Option<PowderSnowSubject<'c>>,
+    ) -> Self {
+        match cursor {
+            Some(cursor) => {
+                assert!(
+                    std::ptr::eq(cursor.world(), world),
+                    "ChunkCursor bound to a different World"
+                );
+                Self::new(cursor, binding, subject)
+            }
+            None => Self::direct(world, binding, subject),
+        }
+    }
+
+    /// The world the scene reads.
+    #[inline]
+    fn world(&self) -> &'w World {
+        self.source.world()
+    }
+
+    /// The resident column at chunk `(cx, cz)`.
+    #[inline]
+    fn chunk(&self, cx: i32, cz: i32) -> Option<&'c crate::chunk::Chunk> {
+        match self.source {
+            WorldSource::Cursor(cursor) => cursor.chunk(cx, cz),
+            WorldSource::Direct(world) => world.chunk_at(cx, cz),
+        }
+    }
+
+    /// The block at `(x, y, z)`, air where no column is resident.
+    #[inline]
+    fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
+        match self.source {
+            WorldSource::Cursor(cursor) => cursor.block(x, y, z),
+            WorldSource::Direct(world) => world.block(x, y, z),
+        }
+    }
+}
+
+impl<'c> CursorSceneCollisions<'c, '_, '_> {
     /// `Entity.checkSupportingBlock` against this entity's contextual shapes.
     pub fn update_ground_support(
         &mut self,
@@ -376,7 +566,8 @@ impl<'w> SceneCollisions<'w, '_> {
             },
         )?)
     }
-    fn context(&self, bounds: Aabb) -> CollisionContext<'w> {
+    /// The collision context [`Self::resolve`] gives a box: its subject's, or the position's.
+    pub fn context(&self, bounds: Aabb) -> CollisionContext<'c> {
         let y = bounds.min_position().y;
         let Some(subject) = self.subject else {
             return CollisionContext::position(y);
@@ -487,7 +678,7 @@ where
     )
     .unwrap_or(false)
 }
-impl SceneCollisions<'_, '_> {
+impl CursorSceneCollisions<'_, '_, '_> {
     /// Whether a `BlockCollisionScan` of `bounds` would find no shape, told without
     /// building one: no block that can collide in its inner cells, and no block that
     /// reaches out of its cell in the sections of its outer ones (where unsure, false:
@@ -515,7 +706,7 @@ impl SceneCollisions<'_, '_> {
         for cz in (lo.z >> 4)..=(hi.z >> 4) {
             for cx in (lo.x >> 4)..=(hi.x >> 4) {
                 // The scan passes the cells of a column that is not resident.
-                let Some(chunk) = self.world.chunks.get(&(cx, cz)).map(|c| &**c) else {
+                let Some(chunk) = self.chunk(cx, cz) else {
                     continue;
                 };
                 let (x0, x1) = (lo.x.max(cx << 4), hi.x.min((cx << 4) + 15));
@@ -596,12 +787,12 @@ impl SceneCollisions<'_, '_> {
         })
     }
 }
-impl<'w> BlockCollisionWorld for SceneCollisions<'w, '_> {
+impl<'c> BlockCollisionWorld for CursorSceneCollisions<'c, '_, '_> {
     type Error = io::Error;
     /// The resident column, looked up once per chunk the scan enters.
-    type Chunk = &'w crate::chunk::Chunk;
+    type Chunk = &'c crate::chunk::Chunk;
     fn collision_chunk(&mut self, p: ChunkPos) -> io::Result<Option<Self::Chunk>> {
-        Ok(self.world.chunks.get(&(p.x, p.z)).map(|chunk| &**chunk))
+        Ok(self.chunk(p.x, p.z))
     }
     fn collision_block(&mut self, chunk: Self::Chunk, p: BlockPos) -> io::Result<CollisionBlock> {
         self.binding.collision_block(chunk.block(p.x, p.y, p.z))
@@ -639,7 +830,7 @@ impl<'w> BlockCollisionWorld for SceneCollisions<'w, '_> {
             .map_err(io::Error::other)
     }
 }
-impl EntityMovementWorld for SceneCollisions<'_, '_> {
+impl EntityMovementWorld for CursorSceneCollisions<'_, '_, '_> {
     type Error = io::Error;
     fn entity_collisions(&mut self, _: EntityIdentity, _: Aabb) -> io::Result<Vec<VoxelShape>> {
         Ok(Vec::new())
@@ -666,14 +857,14 @@ impl EntityMovementWorld for SceneCollisions<'_, '_> {
         ))
     }
 }
-impl DynamicSupportWorld for SceneCollisions<'_, '_> {
+impl DynamicSupportWorld for CursorSceneCollisions<'_, '_, '_> {
     type Error = io::Error;
     /// `ShulkerBoxBlockEntity.isClosed`: whether the lid is still shut. A
     /// closed box collides as its plain block (`ShulkerBoxBlock.getShape`
     /// asks the block entity, which has grown once the lid starts to open).
     fn shulker_is_closed(&mut self, p: [i32; 3]) -> io::Result<Option<bool>> {
         Ok(self
-            .world
+            .world()
             .shulkers
             .get(&p)
             .map(|s| s.status == crate::shulker_box::ShulkerStatus::Closed))
@@ -681,7 +872,7 @@ impl DynamicSupportWorld for SceneCollisions<'_, '_> {
     /// `MovingPistonBlock.getCollisionShape`: the block entity's moving shape
     /// (`PistonMovingBlockEntity.getCollisionShape`), outside any push.
     fn moving_piston_shape(&mut self, p: [i32; 3]) -> io::Result<Option<VoxelShape>> {
-        let Some(&(_, piston)) = self.world.moving_pistons.iter().find(|(q, _)| *q == p) else {
+        let Some(&(_, piston)) = self.world().moving_pistons.iter().find(|(q, _)| *q == p) else {
             return Ok(None);
         };
         let binding = self.binding;
@@ -701,12 +892,14 @@ impl DynamicSupportWorld for SceneCollisions<'_, '_> {
         state: BlockStateId,
     ) -> io::Result<Option<VoxelShape>> {
         Ok(
-            published_shapes(self.world, self.binding.registry(), state, p)
-                .map(|shapes| shapes.collision().clone()),
+            published_shapes_read(self.world(), self.binding.registry(), state, p, || {
+                self.block(p[0], p[1], p[2])
+            })
+            .map(|shapes| shapes.collision().clone()),
         )
     }
 }
-impl PistonCollisionWorld for SceneCollisions<'_, '_> {
+impl PistonCollisionWorld for CursorSceneCollisions<'_, '_, '_> {
     type Error = io::Error;
     /// `BlockState.getCollisionShape(level, pos)` of the moved state.
     fn collision_shape(&mut self, state: BlockStateId, p: [i32; 3]) -> io::Result<VoxelShape> {
@@ -716,7 +909,7 @@ impl PistonCollisionWorld for SceneCollisions<'_, '_> {
             .map_err(io::Error::other)
     }
 }
-impl DynamicCollisionWorld for SceneCollisions<'_, '_> {
+impl DynamicCollisionWorld for CursorSceneCollisions<'_, '_, '_> {
     /// `ShulkerBoxBlockEntity.getBoundingBox`: the box's collision shape
     /// (`getShape`) is the free shape grown by the lid's progress, which is
     /// what lets an entity sink into an opening box. None: no such box here.
@@ -724,13 +917,17 @@ impl DynamicCollisionWorld for SceneCollisions<'_, '_> {
         &mut self,
         p: [i32; 3],
     ) -> io::Result<Option<ShulkerCollisionState>> {
-        Ok(self.world.shulkers.get(&p).map(|s| ShulkerCollisionState {
-            previous_progress: s.progress_old,
-            progress: s.progress,
-        }))
+        Ok(self
+            .world()
+            .shulkers
+            .get(&p)
+            .map(|s| ShulkerCollisionState {
+                previous_progress: s.progress_old,
+                progress: s.progress,
+            }))
     }
 }
-impl LiquidCollisionWorld for SceneCollisions<'_, '_> {
+impl LiquidCollisionWorld for CursorSceneCollisions<'_, '_, '_> {
     type Error = io::Error;
     /// Only striders stand on fluids.
     fn entity_liquid_shape(&mut self, _: EntityIdentity) -> io::Result<VoxelShape> {
@@ -744,7 +941,7 @@ impl LiquidCollisionWorld for SceneCollisions<'_, '_> {
         FluidState::from_block(
             self.binding
                 .registry()
-                .state(self.world.block(p.x, p.y, p.z))
+                .state(self.block(p.x, p.y, p.z))
                 .ok_or_else(|| io::Error::other("scene fluid state outside registry"))?,
         )
     }
@@ -754,7 +951,7 @@ impl LiquidCollisionWorld for SceneCollisions<'_, '_> {
             && matches!(fluid.kind(), FluidKind::Lava | FluidKind::FlowingLava))
     }
 }
-impl PowderSnowWorld for SceneCollisions<'_, '_> {
+impl PowderSnowWorld for CursorSceneCollisions<'_, '_, '_> {
     type Error = io::Error;
     fn powder_snow_entity(&mut self, _: EntityIdentity) -> io::Result<PowderSnowEntity> {
         let subject = self.subject.unwrap_or_default();
@@ -768,6 +965,127 @@ impl PowderSnowWorld for SceneCollisions<'_, '_> {
     }
     fn feet_are_leather_boots(&mut self, _: EntityIdentity) -> io::Result<bool> {
         Ok(self.subject.is_some_and(|s| s.leather_boots))
+    }
+}
+
+impl<'w> BlockCollisionWorld for SceneCollisions<'w, '_> {
+    type Error = io::Error;
+    type Chunk = &'w crate::chunk::Chunk;
+    fn collision_chunk(&mut self, p: ChunkPos) -> io::Result<Option<Self::Chunk>> {
+        self.cursor_scene().collision_chunk(p)
+    }
+    fn collision_block(&mut self, chunk: Self::Chunk, p: BlockPos) -> io::Result<CollisionBlock> {
+        self.cursor_scene().collision_block(chunk, p)
+    }
+    fn may_reach_out(&mut self, chunk: Self::Chunk, section_y: i32) -> io::Result<bool> {
+        self.cursor_scene().may_reach_out(chunk, section_y)
+    }
+    fn section_is_empty(&mut self, chunk: Self::Chunk, section_y: i32) -> io::Result<bool> {
+        self.cursor_scene().section_is_empty(chunk, section_y)
+    }
+    fn missing_chunks_stay_missing(&self) -> bool {
+        self.cursor_scene().missing_chunks_stay_missing()
+    }
+    fn is_suffocating(
+        &mut self,
+        chunk: Self::Chunk,
+        block: CollisionBlock,
+        p: BlockPos,
+    ) -> io::Result<bool> {
+        self.cursor_scene().is_suffocating(chunk, block, p)
+    }
+    fn context_shape(
+        &mut self,
+        block: CollisionBlock,
+        p: BlockPos,
+        context: &CollisionContext<'_>,
+    ) -> io::Result<VoxelShape> {
+        self.cursor_scene().context_shape(block, p, context)
+    }
+}
+impl EntityMovementWorld for SceneCollisions<'_, '_> {
+    type Error = io::Error;
+    fn entity_collisions(
+        &mut self,
+        entity: EntityIdentity,
+        bounds: Aabb,
+    ) -> io::Result<Vec<VoxelShape>> {
+        self.cursor_scene().entity_collisions(entity, bounds)
+    }
+    fn movement_border(
+        &mut self,
+        entity: EntityIdentity,
+        bounds: Aabb,
+    ) -> io::Result<Option<VoxelShape>> {
+        self.cursor_scene().movement_border(entity, bounds)
+    }
+    fn moving_colliders(
+        &mut self,
+        entity: EntityIdentity,
+        bounds: Aabb,
+        out: &mut Vec<sunrise_core::geometry::oriented::OrientedCollider>,
+    ) -> io::Result<()> {
+        self.cursor_scene().moving_colliders(entity, bounds, out)
+    }
+    fn has_entity_collision(&mut self, entity: EntityIdentity, bounds: Aabb) -> io::Result<bool> {
+        self.cursor_scene().has_entity_collision(entity, bounds)
+    }
+    fn has_moving_collider(&mut self, entity: EntityIdentity, bounds: Aabb) -> io::Result<bool> {
+        self.cursor_scene().has_moving_collider(entity, bounds)
+    }
+}
+impl DynamicSupportWorld for SceneCollisions<'_, '_> {
+    type Error = io::Error;
+    fn shulker_is_closed(&mut self, p: [i32; 3]) -> io::Result<Option<bool>> {
+        self.cursor_scene().shulker_is_closed(p)
+    }
+    fn moving_piston_shape(&mut self, p: [i32; 3]) -> io::Result<Option<VoxelShape>> {
+        self.cursor_scene().moving_piston_shape(p)
+    }
+    fn published_collision_shape(
+        &mut self,
+        p: [i32; 3],
+        state: BlockStateId,
+    ) -> io::Result<Option<VoxelShape>> {
+        self.cursor_scene().published_collision_shape(p, state)
+    }
+}
+impl PistonCollisionWorld for SceneCollisions<'_, '_> {
+    type Error = io::Error;
+    fn collision_shape(&mut self, state: BlockStateId, p: [i32; 3]) -> io::Result<VoxelShape> {
+        PistonCollisionWorld::collision_shape(&mut self.cursor_scene(), state, p)
+    }
+}
+impl DynamicCollisionWorld for SceneCollisions<'_, '_> {
+    fn shulker_collision_state(
+        &mut self,
+        p: [i32; 3],
+    ) -> io::Result<Option<ShulkerCollisionState>> {
+        self.cursor_scene().shulker_collision_state(p)
+    }
+}
+impl LiquidCollisionWorld for SceneCollisions<'_, '_> {
+    type Error = io::Error;
+    fn entity_liquid_shape(&mut self, entity: EntityIdentity) -> io::Result<VoxelShape> {
+        self.cursor_scene().entity_liquid_shape(entity)
+    }
+    fn fluid(&mut self, p: BlockPos) -> io::Result<FluidState> {
+        self.cursor_scene().fluid(p)
+    }
+    fn entity_can_stand(&mut self, entity: EntityIdentity, fluid: FluidState) -> io::Result<bool> {
+        self.cursor_scene().entity_can_stand(entity, fluid)
+    }
+}
+impl PowderSnowWorld for SceneCollisions<'_, '_> {
+    type Error = io::Error;
+    fn powder_snow_entity(&mut self, entity: EntityIdentity) -> io::Result<PowderSnowEntity> {
+        self.cursor_scene().powder_snow_entity(entity)
+    }
+    fn powder_snow_walkable_tag(&mut self, entity: EntityIdentity) -> io::Result<bool> {
+        self.cursor_scene().powder_snow_walkable_tag(entity)
+    }
+    fn feet_are_leather_boots(&mut self, entity: EntityIdentity) -> io::Result<bool> {
+        self.cursor_scene().feet_are_leather_boots(entity)
     }
 }
 
@@ -1179,7 +1497,8 @@ mod section_tests {
                             let reaches = match section {
                                 Some((c, sy, reaches)) if c == at && sy == y >> 4 => reaches,
                                 _ => {
-                                    let reaches = self.section_reaches_out(chunk, y >> 4);
+                                    let reaches =
+                                        self.cursor_scene().section_reaches_out(chunk, y >> 4);
                                     section = Some((at, y >> 4, reaches));
                                     reaches
                                 }
@@ -1407,10 +1726,20 @@ mod published_shape_tests {
             binding,
             subject: None,
         };
-        -scene
+        let fell = -scene
             .resolve(body, Vec3::new(0.0, -2.0, 0.0), 0.0, false)
             .unwrap()
-            .y
+            .y;
+        let cursor = world.chunk_cursor(1, 0);
+        let through_cursor = CursorSceneCollisions::new(&cursor, binding, None)
+            .resolve(body, Vec3::new(0.0, -2.0, 0.0), 0.0, false)
+            .unwrap();
+        assert_eq!(
+            (-through_cursor.y).to_bits(),
+            fell.to_bits(),
+            "through a cursor"
+        );
+        fell
     }
 
     #[test]
@@ -1766,5 +2095,16 @@ mod published_shape_tests {
         // `Some`: the cube replaces it for the query.
         *answer.borrow_mut() = Some(VoxelShape::block());
         assert!(fall(&world, &binding).abs() < 1e-9);
+    }
+
+    #[test]
+    #[should_panic(expected = "ChunkCursor bound to a different World")]
+    fn a_cursor_of_another_world_is_refused() {
+        let registry = registry();
+        let binding = binding(&registry);
+        let scene = World::new(BlockStateId(0), 0);
+        let other = World::new(BlockStateId(0), 0);
+        let cursor = other.chunk_cursor(0, 0);
+        let _ = CursorSceneCollisions::with_optional_cursor(&scene, Some(&cursor), &binding, None);
     }
 }

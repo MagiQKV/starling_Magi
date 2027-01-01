@@ -5,7 +5,12 @@ impl crate::game::ClientGame<'_> {
     /// identity (NeoForge's `ClientPlayerNetworkEvent.LoggingIn`). `player_id`
     /// is the server's entity ID. Client-side,
     /// once per connection, including single player.
-    pub(in crate::game) fn native_client_player_logging_in(&mut self, player_id: i32, uuid: u128) {
-        self.fire_client_player_logging_in(player_id, uuid);
+    pub(in crate::game) fn native_client_player_logging_in(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        player_id: i32,
+        uuid: u128,
+    ) {
+        self.fire_client_player_logging_in(lp, player_id, uuid);
     }
 }

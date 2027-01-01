@@ -12,5 +12,8 @@ sunrise-game-data = { path = "../sunrise-game-data" }
 sunrise-world = { path = "../sunrise-world" }
 mod_api = { package = "sunrise-mod-vocab", path = "../sunrise-mod-vocab" }
 
+[features]
+test-support = []
+
 [lints]
 workspace = true

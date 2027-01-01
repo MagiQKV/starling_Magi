@@ -1,11 +1,11 @@
 use crate::game::ClientGame;
-use std::collections::HashMap;
+use crate::game::client_side::replicas::LivePose;
 use sunrise_client::{
     mesher::Vertex,
     mobs::Part,
     sound_engine::{CartSound, PlayResult, SoundInstance},
 };
-use sunrise_core::geometry::Vec3;
+use sunrise_core::{geometry::Vec3, jmath, mth};
 use sunrise_gameplay_common::game::minecarts::CartKind;
 use sunrise_gameplay_common::game::minecarts::HEIGHT;
 use sunrise_gameplay_common::game::minecarts::TNT_PRIME_EVENT;
@@ -18,13 +18,18 @@ use sunrise_gameplay_common::game::{
     api_values::TryIntoApi, cart_rails::dispatch_cart_rail_direction,
     native_level_signals::ReadLevel,
 };
+use sunrise_level::fast_hash::FxHashMap;
 use sunrise_level::random_source;
 use sunrise_sim::mobs::anim::Poses;
+use sunrise_sim::store::classes_generated::EntityC;
+use sunrise_sim::store::occupant::ClientOccupant;
+use sunrise_sim::store::{base::EntityBase, key::EntityKey};
 use sunrise_world::registry::BlockStateId;
 
 #[cfg_attr(test, derive(Clone))]
 pub(in crate::game) struct CartModels {
-    pub models: HashMap<CartKind, Part>,
+    // LOOKUP
+    pub models: FxHashMap<CartKind, Part>,
 }
 impl CartModels {
     pub fn load(document: Option<&sunrise_client::mobs::EntityModelDocument>) -> Self {
@@ -163,13 +168,27 @@ pub(in crate::game) fn scale_tint_alpha<'f>(
 }
 
 /// `Minecart.tick`: stationary rotation does not turn the passenger.
-pub(in crate::game) fn accumulate_rotation(c: &mut Minecart) {
+pub(in crate::game) fn accumulate_rotation(c: &mut Minecart, base: &EntityBase, pose: &LivePose) {
     c.passenger_yaw_delta = 0.0;
-    if c.kind == CartKind::Rideable && c.core.position.subtract(c.previous).length() > 0.01 {
-        c.rotation_offset += ((f64::from(c.yaw) - f64::from(c.previous_yaw)) % 360.0) as f32;
+    if c.kind == CartKind::Rideable && base.position().subtract(pose.old_pos).length() > 0.01 {
+        c.rotation_offset += ((f64::from(base.yaw) - f64::from(pose.old_yaw)) % 360.0) as f32;
         c.rotation_offset %= 360.0;
     }
 }
+/// `tick` (see `entity_types.rs`)'s lava check on a client cart after its behaviour and fluid update: `isInLava` is false on the first tick, then `lavaIgnite` keeps the longer fire and clears the frost; leaving lava clears nothing. True when it ignited.
+pub(in crate::game) fn ignite_in_lava(c: &mut Minecart, lava_height: f64) -> bool {
+    let first_tick = std::mem::replace(&mut c.first_tick, false);
+    let ignites = lava_height > 0.0 && !first_tick;
+    if ignites {
+        c.fire_ticks = c.fire_ticks.max(LAVA_IGNITE_TICKS);
+        c.ticks_frozen = 0;
+    }
+    ignites
+}
+/// A minecart's box edge for `shouldRenderAtSqrDistance` (see `entity_occlusion.rs`), shared by its model, shadow and flames.
+pub(in crate::game) const CART_EDGE: f64 = (WIDTH + HEIGHT + WIDTH) / 3.0;
+/// `lavaIgnite` (see `boats/mod.rs`): `igniteForSeconds(15)`.
+const LAVA_IGNITE_TICKS: i32 = 300;
 /// `Minecart.positionRider`: double rotLerp, then round back to float.
 /// Only yaw follows; the player's pitch and manual look remain their own.
 pub(in crate::game) fn rotate_passenger(c: &mut Minecart, yaw: &mut f32) {
@@ -188,39 +207,75 @@ pub(in crate::game) fn rotate_passenger(c: &mut Minecart, yaw: &mut f32) {
 }
 
 impl ClientGame<'_> {
+    /// The lava check of a client cart's tick, scanned where the cart stands at the end of its move and never at frame time.
+    pub(in crate::game) fn tick_cart_lava(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: EntityKey,
+        at: Vec3,
+    ) {
+        let lv = &mut lp.common.lv;
+        let Some(c) = lv.bodies.carts.get_mut(key) else {
+            return;
+        };
+        let bounds = c.bounds_at(at);
+        let mut scratch_velocity = Vec3::ZERO;
+        let (_, lava, _) = sunrise_sim::entities::update_entity_fluids(
+            bounds,
+            at,
+            bounds.max_position().y,
+            &mut scratch_velocity,
+            &lv.world,
+            &self.common.res.motion().fluids,
+            &self.common.loop_context,
+        );
+        if !ignite_in_lava(c, lava) {
+            return;
+        }
+        // `Entity.lavaIgnite`'s `setTicksFrozen(0)` lands on the synced `DATA_TICKS_FROZEN`, which the entity's NBT reads.
+        let mut edit = self.client.replica_store.edit();
+        if let Some(mut synced) = edit.synced(ClientOccupant(key))
+            && let Some(mut view) = synced.view::<EntityC>()
+        {
+            let _ = view.set(EntityC::DATA_TICKS_FROZEN, 0);
+        }
+        edit.commit();
+    }
+
     pub(in crate::game) fn client_cart_rail_direction(
         &self,
+        lp: &crate::game::ClientTurn,
         cart: Option<u32>,
         state: BlockStateId,
         pos: sunrise_core::position::BlockPos,
         text: &str,
         vanilla: Shape,
     ) -> Shape {
-        let (Some(level), Some(epoch), Ok(api_state)) = (
-            self.level(self.common.dim.id()),
+        let (Some(level), Some(_), Ok(api_state)) = (
+            self.level(lp, lp.common.lv.dim().id()),
             self.common.native_lifecycle.epoch(),
             state.try_into_api(),
         ) else {
             return vanilla;
         };
-        let read = ReadLevel::new(self, level, &self.common.world);
+        let read = ReadLevel::new(lp, self, level, &lp.common.lv.world);
         let side = mod_api::LevelSide::Client(&read);
-        let cart = cart.map(|id| mod_api::EntityRef::new(epoch, id));
-        dispatch_cart_rail_direction(side, self.common.dim.level(), api_state, pos, cart, text)
+        let cart = cart.and_then(|id| self.client_entity_ref_by_wire(id));
+        dispatch_cart_rail_direction(side, lp.common.lv.dim().level(), api_state, pos, cart, text)
     }
 
     /// `tinted_block_model_vertices` for baked models given as they are (a
     /// state's, or a standalone model).
     pub(in crate::game) fn baked_model_vertices<'m>(
         &self,
-        models: impl IntoIterator<Item = &'m sunrise_client::models::catalog::BakedModel>,
+        baked: impl IntoIterator<Item = &'m sunrise_client::models::catalog::BakedModel>,
         m: glam::Mat4,
         light: impl Fn(&sunrise_assets::bake::ModelQuad) -> u32,
         diffuse: bool,
         tint: impl Fn(i32) -> Option<u32>,
         out: &mut Vec<Vertex>,
     ) {
-        let faces = models.into_iter().flat_map(|model| {
+        let faces = baked.into_iter().flat_map(|model| {
             model.faces.iter().filter_map(|face| {
                 let sprite = self
                     .client
@@ -382,10 +437,11 @@ impl ClientGame<'_> {
     /// front and back points, pitched on slopes, with the display block.
     pub(in crate::game::client_side) fn cart_geometry(
         &self,
+        lp: &mut crate::game::ClientTurn,
         camera: glam::DVec3,
         alpha: f64,
         out: &mut Vec<Vertex>,
-        run: std::ops::Range<usize>,
+        run: &[EntityKey],
     ) {
         let a = alpha as f32;
         let Some(uv) = self
@@ -398,35 +454,43 @@ impl ClientGame<'_> {
         else {
             return;
         };
-        // Entity.shouldRenderAtSqrDistance: 64 times the bounding box's mean
-        // edge, scaled by the view scale.
-        let range = (WIDTH + HEIGHT + WIDTH) / 3.0 * 64.0 * self.view_scale();
-        for c in &self.common.entities.carts[run] {
-            if self.hides_as_camera(c.core.id) {
+        let scale = self.view_scale();
+        let replicas = &self.client.replicas;
+        let store = self.client.replica_store.view();
+        for &key in run {
+            let (Some(c), Some(base), Some(pose), Some(wire)) = (
+                lp.common.lv.bodies.carts.get(key),
+                store.base(key),
+                replicas.live_pose(key),
+                replicas.wire_of_key(key),
+            ) else {
+                continue;
+            };
+            let id = wire.get();
+            if self.hides_as_camera(lp, id) {
                 continue;
             }
             let Some(model) = self.client.cart_models.models.get(&c.kind) else {
                 continue;
             };
-            let lerp = self.remote_minecart_lerp(c.core.id, a);
+            let lerp = self.remote_minecart_lerp(id, a);
             let new_render = self.minecart_improvements() || lerp.is_some();
             let (x, y, z) = if let Some((p, _, _)) = lerp {
                 (p[0], p[1], p[2])
             } else {
+                let at = base.position();
                 (
-                    c.previous.x + (c.core.position.x - c.previous.x) * alpha,
-                    c.previous.y + (c.core.position.y - c.previous.y) * alpha,
-                    c.previous.z + (c.core.position.z - c.previous.z) * alpha,
+                    pose.old_pos.x + (at.x - pose.old_pos.x) * alpha,
+                    pose.old_pos.y + (at.y - pose.old_pos.y) * alpha,
+                    pose.old_pos.z + (at.z - pose.old_pos.z) * alpha,
                 )
             };
+            if !self.within_render_distance(id, base.position(), CART_EDGE, scale, camera) {
+                continue;
+            }
             // LevelExtractor.isEntityVisible: the cart the player rides always draws.
             let mut shown = None;
-            if self.common.riding != Some(c.core.id) {
-                let d = glam::DVec3::new(c.core.position.x, c.core.position.y, c.core.position.z)
-                    - camera;
-                if d.length_squared() >= range * range {
-                    continue;
-                }
+            if self.local_vehicle() != Some(id) {
                 // Looked up once, past the distance cut: the cull and the draw both use it.
                 shown = Some(self.display_state(c));
                 // EntityRenderer.shouldRender: the interpolated box grown by 0.5;
@@ -447,34 +511,33 @@ impl ClientGame<'_> {
                     }
                 }
             }
-            let mut yaw =
-                c.previous_yaw + ((c.yaw - c.previous_yaw + 180.0).rem_euclid(360.0) - 180.0) * a;
+            let mut yaw = mth::rot_lerp_f32(a, pose.old_yaw, base.yaw);
             let mut pitch = 0.0f32;
             let mut offset = glam::DVec3::ZERO;
             if new_render {
-                (yaw, pitch) = lerp.map_or((c.yaw, c.pitch), |(_, yaw, pitch)| (yaw, pitch));
-            } else if let Some(on) = self.rail_pos(Some(c.core.id), x, y, z) {
+                (yaw, pitch) = lerp.map_or((base.yaw, base.pitch), |(_, yaw, pitch)| (yaw, pitch));
+            } else if let Some(on) = self.rail_pos(lp, Some(id), x, y, z) {
                 // getPosOffs(..., 0.3F): the float widened.
                 let half = f64::from(0.3_f32);
                 let front = self
-                    .rail_pos_offs(Some(c.core.id), x, y, z, half)
+                    .rail_pos_offs(lp, Some(id), x, y, z, half)
                     .unwrap_or(on);
                 let back = self
-                    .rail_pos_offs(Some(c.core.id), x, y, z, -half)
+                    .rail_pos_offs(lp, Some(id), x, y, z, -half)
                     .unwrap_or(on);
                 offset = glam::DVec3::new(on[0] - x, (front[1] + back[1]) / 2.0 - y, on[2] - z);
                 let d =
                     glam::DVec3::new(back[0] - front[0], back[1] - front[1], back[2] - front[2]);
                 if d.length() != 0.0 {
                     let d = d.normalize();
-                    yaw = d.z.atan2(d.x).to_degrees() as f32;
-                    pitch = (d.y.atan() * 73.0) as f32;
+                    yaw = (jmath::atan2(d.z, d.x) * 180.0 / std::f64::consts::PI) as f32;
+                    pitch = (jmath::atan(d.y) * 73.0) as f32;
                 }
             }
             let render_position = Vec3::new(x + offset.x, y + offset.y, z + offset.z);
-            self.run_stock_render_state_modifiers(c.kind.id(), c.core.id, || {
+            self.run_stock_render_state_modifiers(lp, c.kind.id(), id, || {
                 super::native_render_state_modifiers::basic_entity_render_state(
-                    c.core.id,
+                    id,
                     a,
                     a,
                     yaw,
@@ -488,7 +551,8 @@ impl ClientGame<'_> {
             let has_display = shown.as_ref().is_some_and(Option::is_some)
                 || (shown.is_none() && self.display_state(c).is_some());
             let culling = self.entity_cull_decision_in_bounds(
-                c,
+                lp,
+                key,
                 cart_render_bounds(render_position, display_offset(c), has_display),
             );
             if culling.hides_entity() {
@@ -497,10 +561,10 @@ impl ClientGame<'_> {
             let entity_start = out.len();
             self.mark_motion(
                 entity_start,
-                sunrise_gameplay_common::game::MOTION_OBJECT | u64::from(c.core.id),
+                sunrise_gameplay_common::game::MOTION_OBJECT | u64::from(id),
             );
             // The per-entity jitter (offsetSeed) that keeps stacked carts from z-fighting.
-            let seed = i64::from(c.core.id).wrapping_mul(493_286_711);
+            let seed = i64::from(id).wrapping_mul(493_286_711);
             let seed = seed
                 .wrapping_mul(seed)
                 .wrapping_mul(4_392_167_121)
@@ -508,42 +572,45 @@ impl ClientGame<'_> {
             let jitter = |shift: i64| (((seed >> shift & 7) as f32 + 0.5) / 8.0 - 0.5) * 0.004;
             let p = glam::DVec3::new(x, y, z) + offset - camera;
             let jittered = p.as_vec3() + glam::Vec3::new(jitter(16), jitter(20), jitter(24));
-            let mut base = if new_render {
+            let mut matrix = if new_render {
                 // AbstractMinecartRenderer.newRender translates the model
                 // after rotating, so the seat follows the pitched cart.
                 glam::Mat4::from_translation(jittered)
-                    * glam::Mat4::from_rotation_y(yaw.to_radians())
-                    * glam::Mat4::from_rotation_z((-pitch).to_radians())
+                    * glam::Mat4::from_rotation_y(yaw * mth::DEG_TO_RAD)
+                    * glam::Mat4::from_rotation_z(-pitch * mth::DEG_TO_RAD)
                     * glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.375, 0.0))
             } else {
                 glam::Mat4::from_translation(jittered + glam::Vec3::new(0.0, 0.375, 0.0))
-                    * glam::Mat4::from_rotation_y((180.0 - yaw).to_radians())
-                    * glam::Mat4::from_rotation_z((-pitch).to_radians())
+                    * glam::Mat4::from_rotation_y((180.0 - yaw) * mth::DEG_TO_RAD)
+                    * glam::Mat4::from_rotation_z(-pitch * mth::DEG_TO_RAD)
             };
             let hurt = c.hurt_time as f32 - a;
             if hurt > 0.0 {
                 let damage = (c.damage - a).max(0.0);
-                base *= glam::Mat4::from_rotation_x(
-                    (hurt.sin() * hurt * damage / 10.0 * c.hurt_dir as f32).to_radians(),
+                matrix *= glam::Mat4::from_rotation_x(
+                    mth::sin(f64::from(hurt)) * hurt * damage / 10.0
+                        * c.hurt_dir as f32
+                        * mth::DEG_TO_RAD,
                 );
             }
-            let l = self.common.world.light(
-                c.core.position.x.floor() as i32,
-                (c.core.position.y + 0.35).floor() as i32,
-                c.core.position.z.floor() as i32,
+            let at = base.position();
+            let l = lp.common.lv.world.light(
+                at.x.floor() as i32,
+                (at.y + 0.35).floor() as i32,
+                at.z.floor() as i32,
             );
             let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
             if let Some(state) = shown.unwrap_or_else(|| self.display_state(c)) {
-                let display = base
+                let display = matrix
                     * glam::Mat4::from_scale(glam::Vec3::splat(0.75))
                     * glam::Mat4::from_translation(glam::Vec3::new(
                         -0.5,
                         (display_offset(c) as f32 - 8.0) / 16.0,
                         0.5,
                     ))
-                    * glam::Mat4::from_rotation_y(90f32.to_radians());
+                    * glam::Mat4::from_rotation_y(90.0 * mth::DEG_TO_RAD);
                 if c.kind == CartKind::Chest {
-                    self.special_block_model(state, display, l, out);
+                    self.special_block_model(lp, state, display, l, out);
                 } else {
                     // TNT minecarts flash white as the fuse runs out (TntMinecartRenderer).
                     let swell = if c.kind == CartKind::Tnt && c.fuse > -1 {
@@ -572,10 +639,10 @@ impl ClientGame<'_> {
                     }
                 }
             }
-            let m = base * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
+            let m = matrix * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
             let poses = Poses::new(model);
             sunrise_client::mobs::render::draw(model, m, &poses, uv, 0xFFFF_FFFF, packed, 0, out);
-            self.finish_entity_occlusion(culling, c, out, entity_start);
+            self.finish_entity_occlusion(lp, culling, key, out, entity_start);
         }
     }
     /// `BlockTintSource.color(state)` with no level: each tinted face's default colour.
@@ -634,14 +701,15 @@ impl ClientGame<'_> {
     /// `OldMinecartBehavior.getPosOffs`.
     pub(in crate::game::client_side) fn rail_pos_offs(
         &self,
+        lp: &crate::game::ClientTurn,
         cart: Option<u32>,
         mut x: f64,
         y: f64,
         mut z: f64,
         offs: f64,
     ) -> Option<[f64; 3]> {
-        let [xt, yt, zt] = self.rail_block(Vec3::new(x, y, z), self.minecart_improvements());
-        let rail = self.rail(cart, xt, yt, zt)?;
+        let [xt, yt, zt] = self.rail_block(lp, Vec3::new(x, y, z), self.minecart_improvements());
+        let rail = self.rail(lp, cart, xt, yt, zt)?;
         let mut y = f64::from(yt) + if rail.shape.is_slope() { 1.0 } else { 0.0 };
         let (e0, e1) = rail.shape.exits();
         let (mut xd, mut zd) = (f64::from(e1[0] - e0[0]), f64::from(e1[2] - e0[2]));
@@ -656,29 +724,39 @@ impl ClientGame<'_> {
         } else if e1[1] != 0 && at(e1) {
             y += f64::from(e1[1]);
         }
-        self.rail_pos(cart, x, y, z)
+        self.rail_pos(lp, cart, x, y, z)
     }
     /// `MinecartTNT.handleEntityEvent`: event 70 calls `primeFuse`, which on a
     /// client only sets the fuse to 80. The window then counts it down
     /// (`MinecartTNT.tick`) for the smoke, the flash and the swell.
-    pub(in crate::game::client_side) fn remote_tnt_cart_event(&mut self, id: i32, event: i8) {
+    pub(in crate::game::client_side) fn remote_tnt_cart_event(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: i32,
+        event: i8,
+    ) {
         if event != TNT_PRIME_EVENT {
             return;
         }
-        if let Some(i) = self
+        let Some(key) = self.client.replicas.key_by_wire_i32(id) else {
+            return;
+        };
+        if let Some(c) = lp
             .common
-            .entities
+            .lv
+            .bodies
             .carts
-            .iter()
-            .position(|c| c.core.id == id as u32 && c.kind == CartKind::Tnt)
+            .get_mut(key)
+            .filter(|c| c.kind == CartKind::Tnt)
         {
-            self.common.entities.carts.update(i, |c| c.fuse = 80);
+            c.fuse = 80;
         }
     }
     /// The model of a block drawn by its block-entity renderer, as a chest
     /// minecart shows its chest and a block display its special block.
     pub(in crate::game::client_side) fn special_block_model(
         &self,
+        lp: &crate::game::ClientTurn,
         state: BlockStateId,
         m: glam::Mat4,
         light: u8,
@@ -686,8 +764,9 @@ impl ClientGame<'_> {
     ) {
         with_default_scene(
             &self.client.gui,
-            &self.common.world,
-            self.nether_lighting(),
+            &lp.common.lv.world,
+            self.level_data.game_time,
+            self.nether_lighting(lp),
             |scene| {
                 self.client_res()
                     .block_entity_render()
@@ -699,39 +778,50 @@ impl ClientGame<'_> {
     /// joined the level since the last tick, and `LocalPlayer.startRiding`'s
     /// two inside sounds when the player got in one; then what the sound
     /// instances read this tick (the ridden cart and every cart).
-    pub fn start_cart_sounds(&mut self) -> (Option<u32>, Vec<CartSound>) {
+    pub fn start_cart_sounds(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> (Option<u32>, Vec<CartSound>) {
         let improved = self.minecart_improvements();
-        let carts: Vec<CartSound> = self
+        let store = self.client.replica_store.view();
+        let carts: Vec<CartSound> = lp
             .common
-            .entities
+            .lv
+            .bodies
             .carts
             .iter()
-            .map(|c| CartSound {
-                id: c.core.id,
-                position: [c.core.position.x, c.core.position.y, c.core.position.z],
-                // Vec3.horizontalDistance.
-                speed: (c.core.velocity.x * c.core.velocity.x
-                    + c.core.velocity.z * c.core.velocity.z)
-                    .sqrt(),
-                new_behavior: improved,
-                on_rails: c.on_rails,
+            .filter_map(|(key, c)| {
+                let base = store.base(key)?;
+                let at = base.position();
+                Some(CartSound {
+                    id: self.client.replicas.wire_of_key(key)?.get(),
+                    position: [at.x, at.y, at.z],
+                    // Vec3.horizontalDistance.
+                    speed: (base.velocity.x * base.velocity.x + base.velocity.z * base.velocity.z)
+                        .sqrt(),
+                    new_behavior: improved,
+                    on_rails: c.on_rails,
+                    silent: base.synced().silent(),
+                })
             })
             .collect();
         self.client
             .cart_sounds
             .retain(|id| carts.iter().any(|c| c.id == *id));
         for cart in &carts {
-            if !self.client.cart_sounds.contains(&cart.id) {
+            if cart.silent {
+                // `MinecartSoundInstance.canPlaySound` refuses a silent cart's loop once, at its spawn.
+                self.client.cart_sounds.insert(cart.id);
+            } else if !self.client.cart_sounds.contains(&cart.id) {
                 let instance = SoundInstance::minecart(cart, random_source::create());
-                let (_, res) = self.play_audio_instance(instance, false);
+                let (_, res) = self.play_audio_instance(lp, instance, false);
                 if res != PlayResult::NotStarted {
                     self.client.cart_sounds.insert(cart.id);
                 }
             }
         }
         let vehicle = self
-            .common
-            .riding
+            .local_vehicle()
             .filter(|id| carts.iter().any(|c| c.id == *id));
         if vehicle != self.client.riding_cart_sounds
             && let Some(cart) = carts.iter().find(|c| Some(c.id) == vehicle)
@@ -740,7 +830,7 @@ impl ClientGame<'_> {
             for underwater in [true, false] {
                 let instance =
                     SoundInstance::riding_minecart(cart, underwater, random_source::create());
-                let (_, res) = self.play_audio_instance(instance, false);
+                let (_, res) = self.play_audio_instance(lp, instance, false);
                 if res == PlayResult::NotStarted {
                     started = false;
                 }
@@ -767,7 +857,7 @@ impl ClientGame<'_> {
         tint: impl Fn(i32) -> Option<u32>,
         out: &mut Vec<Vertex>,
     ) {
-        let Ok(models) = self
+        let Ok(seeded) = self
             .client
             .client_pack
             .render
@@ -776,18 +866,16 @@ impl ClientGame<'_> {
         else {
             return;
         };
-        let models = models.into_iter().map(|(_, model)| model);
-        self.baked_model_vertices(models, m, light, diffuse, tint, out);
+        let baked = seeded.into_iter().map(|(_, model)| model);
+        self.baked_model_vertices(baked, m, light, diffuse, tint, out);
     }
 }
 
-/// Calls `render` with the scene of a block drawn with no block entity data: `world` at its own
-/// game time, no sign, banner or skull data and every chest lid shut. Shared by
-/// [`ClientGame::special_block_model`] and `StandaloneGeometry`, which sizes the special part in
-/// an empty world before any level is loaded.
+/// Renders a block with no block-entity data in `world` at `game_time`.
 pub(in crate::game) fn with_default_scene(
     gui: &crate::game::UiResources,
     world: &sunrise_level::world::World,
+    game_time: i64,
     nether: bool,
     render: impl FnOnce(&sunrise_client::block_entity_render::Scene<'_>),
 ) {
@@ -799,7 +887,7 @@ pub(in crate::game) fn with_default_scene(
         anim: &|_| sunrise_client::block_entity_render::BlockAnim::default(),
         texts: None,
         partial: 0.0,
-        game_time: world.game_time,
+        game_time,
         max_y: world.shape.max_y() - 1,
         world,
         sprites: &gui.atlas.sprites,
@@ -860,3 +948,39 @@ use sunrise_gameplay_common::game::cart_rails::CartRailsGameExt1 as _;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::minecarts::MinecartRailGameExt as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cart() -> Minecart {
+        let mut cart = Minecart::new(CartKind::Rideable, Vec3::ZERO);
+        cart.first_tick = false;
+        cart
+    }
+
+    #[test]
+    fn minecart_lava_is_client_local() {
+        let mut first = Minecart::new(CartKind::Rideable, Vec3::ZERO);
+        ignite_in_lava(&mut first, 0.5);
+        assert_eq!(first.fire_ticks, 0, "isInLava is false on the first tick");
+        assert!(!first.first_tick);
+
+        let mut cart = cart();
+        ignite_in_lava(&mut cart, 0.0);
+        assert_eq!(cart.fire_ticks, 0, "no lava, no fire");
+        cart.ticks_frozen = 40;
+        ignite_in_lava(&mut cart, 0.0);
+        assert_eq!(cart.fire_ticks, 0, "frozen ticks alone never ignite");
+        assert_eq!(cart.ticks_frozen, 40);
+
+        ignite_in_lava(&mut cart, 0.5);
+        assert_eq!((cart.fire_ticks, cart.ticks_frozen), (300, 0));
+        ignite_in_lava(&mut cart, 0.0);
+        assert_eq!(cart.fire_ticks, 300, "leaving lava clears nothing");
+
+        cart.fire_ticks = 1000;
+        ignite_in_lava(&mut cart, 0.5);
+        assert_eq!(cart.fire_ticks, 1000, "the longer fire wins");
+    }
+}

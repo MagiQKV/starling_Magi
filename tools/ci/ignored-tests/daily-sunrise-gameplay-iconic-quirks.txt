@@ -1,0 +1,26 @@
+# Iconic vanilla 26.3 regression tests for sunrise-gameplay and sunrise-world (prepared resources).
+sunrise-gameplay game::iconic_quirks_tests::a_falling_boat_lands_whole_with_its_rider_unhurt lib daily resources
+sunrise-gameplay game::iconic_quirks_tests::a_hopper_chain_pushes_before_it_pulls_and_waits_eight_ticks_in_either_order lib daily resources
+sunrise-gameplay game::iconic_quirks_tests::a_hopper_minecart_pulls_through_the_full_block_that_stops_a_hopper lib daily resources
+sunrise-gameplay game::iconic_quirks_tests::a_hotbar_swap_attacks_with_the_old_items_damage_and_speed_until_the_tick lib daily resources
+sunrise-gameplay game::iconic_quirks_tests::a_looting_sword_swapped_into_the_main_hand_after_the_shot_raises_the_drops lib daily resources
+sunrise-gameplay game::iconic_quirks_tests::a_sword_to_mace_swap_smashes_with_the_swords_damage_and_the_maces_enchantments lib daily resources
+sunrise-gameplay game::iconic_quirks_tests::a_withers_kill_plants_a_wither_rose_or_drops_one lib daily resources
+sunrise-gameplay game::iconic_quirks_tests::an_arrow_hits_with_the_bow_it_left_not_the_item_swapped_in_after lib daily resources
+sunrise-gameplay game::iconic_quirks_tests::an_attached_rocket_drives_a_gliding_player_along_the_look lib daily resources
+sunrise-gameplay game::iconic_quirks_tests::blue_ice_keeps_a_boat_gliding_far_past_ice_and_stone lib daily resources
+sunrise-gameplay game::iconic_quirks_tests::thorns_acts_from_any_slot_while_fire_aspect_knockback_and_looting_need_the_main_hand lib daily resources
+sunrise-world level::tests::iconic_quirks::a_block_event_queued_by_a_block_event_runs_in_the_same_pass lib daily resources
+sunrise-world level::tests::iconic_quirks::a_carpet_riding_on_slime_survives_a_push_and_a_pull lib daily resources
+sunrise-world level::tests::iconic_quirks::a_carpet_that_loses_its_support_drops_and_clears lib daily resources
+sunrise-world level::tests::iconic_quirks::a_crafter_has_no_quasi_connectivity_and_only_a_direct_signal_triggers_it lib daily resources
+sunrise-world level::tests::iconic_quirks::a_fragile_block_at_the_start_of_a_push_pops_with_a_drop lib daily resources
+sunrise-world level::tests::iconic_quirks::a_one_tick_sticky_piston_pulse_spits_the_block_instead_of_pulling_it lib daily resources
+sunrise-world level::tests::iconic_quirks::a_piston_moves_the_tnt_while_one_tnt_is_primed lib daily resources
+sunrise-world level::tests::iconic_quirks::a_rail_on_a_block_a_piston_pushes_drops_once_and_clears lib daily resources
+sunrise-world level::tests::iconic_quirks::a_rail_riding_on_slime_survives_a_push_and_a_pull lib daily resources
+sunrise-world level::tests::iconic_quirks::a_retract_event_on_a_replaced_piston_removes_the_bedrock_in_front lib daily resources
+sunrise-world level::tests::iconic_quirks::a_sticky_piston_pulse_held_until_the_push_lands_pulls_the_block_back lib daily resources
+sunrise-world level::tests::iconic_quirks::quasi_connectivity_powers_pistons_dispensers_and_droppers lib daily resources
+sunrise-world level::tests::iconic_quirks::twelve_blocks_push_and_pop_the_fragile_block_beyond_them lib daily resources
+sunrise-world level::tests::iconic_quirks::two_water_sources_make_a_third_only_with_the_conversion_rule lib daily resources

@@ -1398,8 +1398,7 @@ impl Renderer {
                 core.upload(&mut self.uploads, &mut encoder, &data);
             }
         }
-        // A pack's core/sky and core/stars: the disc with the sky colour, the stars with their
-        // brightness, both turned with the camera only (SkyRenderer's model view).
+        // A pack's core/sky and core/stars use SkyRenderer's camera-relative model views.
         if let Some(core) = &self.core_sky
             && !frame.title
         {
@@ -1409,20 +1408,33 @@ impl Renderer {
             let fov = (2.0 * view.tan_half_fov.atan()).to_degrees();
             let projection = jitter * world_projection(fov, view.aspect, 2048.0) * pose;
             let [r, g, b, ..] = frame.sky.sky_color;
-            let sky =
-                core_sky::uniforms(block, projection, view.view, [r, g, b, 1.0], fog_color, fog);
-            let stars = frame.stars.map(|(rotation, brightness)| {
-                let b = brightness.clamp(0.0, 1.0);
-                core_sky::uniforms(
-                    block,
-                    projection,
-                    view.view * rotation,
-                    [b; 4],
-                    fog_color,
-                    fog,
-                )
+            let sky = core.draws_disc().then(|| {
+                core_sky::uniforms(block, projection, view.view, [r, g, b, 1.0], fog_color, fog)
             });
-            core.prepare(&mut self.uploads, &mut encoder, &sky, stars.as_deref());
+            let dark = (core.draws_disc() && frame.dark_disc).then(|| {
+                core_sky::dark_disc_uniforms(block, projection, view.view, fog_color, fog)
+            });
+            let stars = frame
+                .stars
+                .filter(|_| core.draws_stars())
+                .map(|(rotation, brightness)| {
+                    let b = brightness.clamp(0.0, 1.0);
+                    core_sky::uniforms(
+                        block,
+                        projection,
+                        view.view * rotation,
+                        [b; 4],
+                        fog_color,
+                        fog,
+                    )
+                });
+            core.prepare(
+                &mut self.uploads,
+                &mut encoder,
+                sky.as_deref(),
+                dark.as_deref(),
+                stars.as_deref(),
+            );
         }
         let view_target = target_texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.output.frame.format),
@@ -1994,51 +2006,90 @@ impl Renderer {
             }
             _ => None,
         };
-        let native_input = frame
-            .clouds
-            .as_ref()
-            .filter(|_| core_clouds::native_mesh(native_clouds, pack_cloud_quads));
+        let pack_hides_clouds = pack_post
+            && self
+                .pack_post
+                .as_ref()
+                .and_then(|p| p.1.as_ref())
+                .is_some_and(|p| p.has_clouds());
+        let pack_needs_cloud_geometry = pack_post
+            && self
+                .pack_post
+                .as_ref()
+                .and_then(|p| p.1.as_ref())
+                .is_some_and(|p| p.needs_cloud_geometry());
+        let native_input = frame.clouds.as_ref().filter(|_| {
+            core_clouds::native_mesh(native_clouds, pack_cloud_quads)
+                && (!pack_hides_clouds || pack_needs_cloud_geometry)
+        });
         let cloud_quads = if let Some(input) = native_input {
-            let (rebuilt, uniform) =
-                crate::spans::time("clouds", || self.cloud_mesh.prepare(input));
-            let vertices = self.cloud_mesh.vertex_count() as u64;
-            if rebuilt && vertices > 0 {
-                if vertices > self.cloud_capacity {
-                    self.cloud_capacity = vertices.next_power_of_two();
-                    self.cloud_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("Cloud vertices"),
-                        size: self.cloud_capacity * std::mem::size_of::<Vertex>() as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                }
-                self.uploads.buffer(
-                    &mut encoder,
-                    &self.cloud_buffer,
-                    0,
-                    bytemuck::cast_slice(&self.cloud_mesh.vertices),
-                );
-            }
-            // The GPU buffer holds them now: the draw reads the count, not the CPU copy.
-            self.cloud_mesh.release_vertices();
-            self.uploads.buffer(
-                &mut encoder,
-                &self.cloud_uniform,
-                0,
-                bytemuck::bytes_of(&uniform),
-            );
             let cloud_frustum =
                 Frustum::from_planes(frustum(Mat4::from_cols_array_2d(&globals.view_proj)));
-            self.cloud_mesh.visible_ranges(
-                &cloud_frustum,
-                uniform.offset(),
-                &mut self.cloud_ranges,
-            );
-            (vertices / 4) as u32
+            let gpu_ok = if let Some(gpu) = &mut self.gpu_clouds {
+                crate::spans::time("clouds", || {
+                    gpu.prepare_and_dispatch(
+                        &self.device,
+                        &mut encoder,
+                        &mut self.uploads,
+                        &self.cloud_uniform,
+                        input,
+                        &cloud_frustum,
+                        pack_needs_cloud_geometry,
+                    )
+                })
+            } else {
+                false
+            };
+            if gpu_ok {
+                self.cloud_ranges.clear();
+                0
+            } else {
+                if let Some(gpu) = &mut self.gpu_clouds {
+                    gpu.clear();
+                }
+                let (rebuilt, uniform) =
+                    crate::spans::time("clouds", || self.cloud_mesh.prepare(input));
+                let vertices = self.cloud_mesh.vertex_count() as u64;
+                if rebuilt && vertices > 0 {
+                    if vertices > self.cloud_capacity {
+                        self.cloud_capacity = vertices.next_power_of_two();
+                        self.cloud_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("Cloud vertices"),
+                            size: self.cloud_capacity * std::mem::size_of::<Vertex>() as u64,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                    }
+                    self.uploads.buffer(
+                        &mut encoder,
+                        &self.cloud_buffer,
+                        0,
+                        bytemuck::cast_slice(&self.cloud_mesh.vertices),
+                    );
+                }
+                // The GPU buffer holds them now: the draw reads the count, not the CPU copy.
+                self.cloud_mesh.release_vertices();
+                self.uploads.buffer(
+                    &mut encoder,
+                    &self.cloud_uniform,
+                    0,
+                    bytemuck::bytes_of(&uniform),
+                );
+                self.cloud_mesh.visible_ranges(
+                    &cloud_frustum,
+                    uniform.offset(),
+                    &mut self.cloud_ranges,
+                );
+                (vertices / 4) as u32
+            }
         } else {
+            if let Some(gpu) = &mut self.gpu_clouds {
+                gpu.clear();
+            }
             self.cloud_ranges.clear();
             0
         };
+        let gpu_clouds_active = self.gpu_clouds.as_ref().is_some_and(|g| g.active());
         self.lightning.prepare(
             &self.device,
             &mut self.uploads,
@@ -2327,9 +2378,11 @@ impl Renderer {
             additive,
             particle_limit,
         );
+        let gpu_pack_cloud_quads = self.gpu_clouds.as_ref().map_or(0, |g| g.pack_index_quads());
         let max_quads =
             (world_quads + additive_quads + hand_quads + see_through_quads + shadow_only_quads)
                 .max(cloud_quads)
+                .max(gpu_pack_cloud_quads)
                 .max(pack_cloud_quads.unwrap_or(0))
                 .max(if frame.lightning.bolts.is_empty() {
                     0
@@ -2666,6 +2719,7 @@ impl Renderer {
                         flat.as_ref(),
                         [&features[0], &features[1], &features[2]],
                         [&clouds[0], &clouds[1]],
+                        self.gpu_clouds.as_ref().map(|g| g.draw_layout()),
                         sprites,
                         format,
                     );
@@ -2683,7 +2737,7 @@ impl Renderer {
                 &views.primary().projection,
                 [
                     water_mask_quads > 0,
-                    cloud_quads > 0 || pack_cloud_quads.is_some_and(|q| q > 0),
+                    cloud_quads > 0 || gpu_clouds_active || pack_cloud_quads.is_some_and(|q| q > 0),
                 ],
             );
             // A pack's clouds sample the targets just made.
@@ -2810,8 +2864,15 @@ impl Renderer {
                 && solid_paths::can_use_settled(&self.origins, self.texture_filtering)
         });
         self.settled_single_active = settled_single.is_some();
+        // It has no flat draws, whose solid pipelines read other vertices (`flat::supported`).
+        let plain = self
+            .solid_plain
+            .as_ref()
+            .filter(|_| !hdr && !flat_frame && frame.emissive_layers.is_empty());
         let solid_pipeline = material.map_or(
-            settled_single.unwrap_or_else(|| self.solid.get(hdr)),
+            settled_single
+                .or(plain)
+                .unwrap_or_else(|| self.solid.get(hdr)),
             |(m, _)| &m.solid,
         );
         // Two solid passes only where a discard costs the GPU its hidden surface
@@ -3953,6 +4014,13 @@ impl Renderer {
                         );
                     };
                     let clouds = |pass: &mut wgpu::RenderPass<'_>, stage: oit::Stage| {
+                        if let (Some(gpu), Some(pipeline)) = (
+                            self.gpu_clouds.as_ref().filter(|g| g.active()),
+                            oit.clouds_gpu(stage),
+                        ) {
+                            gpu.draw_oit(pass, pipeline, &self.entity_group);
+                            return;
+                        }
                         if self.cloud_ranges.is_empty() {
                             return;
                         }
@@ -4101,12 +4169,15 @@ impl Renderer {
                             core.draw_oit(pass, stage, !input.fast, indices);
                         }
                     });
+                    let native_oit_clouds = if gpu_clouds_active { 1 } else { cloud_quads };
                     let mut extras = oit::Extras {
                         water_mask: (water_mask_quads > 0).then_some(&mask as _),
                         clouds: core_clouds::oit_clouds::<
                             dyn Fn(&mut wgpu::RenderPass<'_>, oit::Stage),
                         >(
-                            pack_clouds.as_ref().map(|p| p as _), &clouds, cloud_quads
+                            pack_clouds.as_ref().map(|p| p as _),
+                            &clouds,
+                            native_oit_clouds,
                         ),
                         features: Some(&mut features),
                     };
@@ -4178,7 +4249,7 @@ impl Renderer {
                     pass.set_bind_group(0, &self.group, &[]);
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.stage(self.own_timing.as_mut(), "OIT marks");
-                    if cloud_quads > 0 && !pack_draws_clouds {
+                    if (cloud_quads > 0 || gpu_clouds_active) && !pack_draws_clouds {
                         self.mark_clouds(&mut pass, &self.cloud_ranges);
                     }
                     // HDR output's mark on what shines in the stages, as the classic
@@ -4470,7 +4541,13 @@ impl Renderer {
                 core.draw(&mut pass, !input.fast, &self.indices);
                 pass.set_bind_group(0, &self.group, &[]);
             }
-            if core_clouds::classic_pass_draws(cloud_quads, pack_draws_clouds, oit_on)
+            if gpu_clouds_active && !pack_draws_clouds && !oit_on {
+                if let Some(gpu) = &self.gpu_clouds {
+                    pass.stage(self.own_timing.as_mut(), "clouds");
+                    gpu.draw_classic(&mut pass, &self.entity_group);
+                    self.mark_clouds(&mut pass, &self.cloud_ranges);
+                }
+            } else if core_clouds::classic_pass_draws(cloud_quads, pack_draws_clouds, oit_on)
                 && !self.cloud_ranges.is_empty()
             {
                 pass.stage(self.own_timing.as_mut(), "clouds");

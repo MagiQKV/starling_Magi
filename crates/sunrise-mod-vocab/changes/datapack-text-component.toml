@@ -1,0 +1,7 @@
+ids = [
+    "type:DatapackVanillaValue",
+    "handle:DatapackValue::text_component",
+    "handle:DatapackValue::as_text_component",
+]
+why = "Mekanism's upgrade registry (#7676) writes its display name and description the way every vanilla and modded data file writes a component — {\"translate\": \"upgrade.example.energy\"} — and a datapack registry had no field kind for one: the string kind decodes a plain JSON string and nothing decoded ComponentSerialization.CODEC. DatapackFieldKind::TextComponent decodes the component through the engine's own walk (the one /tellraw and item components read) into the API's Text, carried in DatapackVanillaValue::TextComponent and read with DatapackValue::as_text_component, so a mod ships a translation key instead of flattening its text to a string. The component arrives decoded, unlike the four engine-object kinds: it needs no load-bound handle, nothing is unbound or re-decoded on a client snapshot, and a component the codec refuses fails the entry as DatapackDecodeError::InvalidVanillaValue at its field's path."
+migrate = "Nothing to migrate: DatapackFieldKind and DatapackVanillaValue are non_exhaustive and only grow, so existing matches carry a wildcard arm. A mod that flattened its text to a string can declare the field as DatapackFieldKind::TextComponent and write the same JSON file, then read entry.get(\"name\").and_then(DatapackValue::as_text_component). A schema default is DatapackValue::text_component(Text::translate(\"upgrade.example.energy\", Vec::new())), a Text the mod builds rather than JSON text."

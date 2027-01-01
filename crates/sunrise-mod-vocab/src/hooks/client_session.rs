@@ -4,11 +4,13 @@ pub trait Notes {
     #[notes = r#"## Client session and local-player status
 
 `ClientHost::client_session()` supplies read-only `client_server()`,
-`client_language()`, `client_frame_stats()`, `client_titles()` and
-`client_boss_bars()`. The first three return `None` outside a logged-in client
-world; the title and boss-bar reads return `Ok(None)` there, and a text
-conversion error for a text the API cannot carry, never plain words. These
-reads use existing local state and send nothing.
+`client_language()`, `client_frame_stats()`, `client_titles()`,
+`client_boss_bars()` and `client_dialog_view()`. The first three return `None`
+outside a logged-in client world; the title and boss-bar reads return
+`Ok(None)` there, and a text conversion error for a text the API cannot
+carry, never plain words. The dialog read is `Ok(None)` when no server dialog
+is open and has no logged-in gate, since a dialog can open during the
+configuration phase. These reads use existing local state and send nothing.
 `ClientServer<'_>` lends text from the host and keeps missing names and addresses
 explicit: its `name` is the integrated world's current display name, or `None`
 for an external connection (the game retains the player name, not a server
@@ -34,6 +36,9 @@ sample exists or after the chart is reset. Reading it starts no new recording.
 `client_boss_bars()` is every boss bar the client holds, in server order,
 each with its name and progress (0 to 1, as drawn). The HUD draws only those
 that fit within `guiHeight / 3`.
+`client_dialog_view()` is the server dialog open now: its title, body
+entries, inputs (key, label and control kind, never the current value) and
+button labels, in sent order.
 
 `PlayerRef::block_breaking(&dyn ClientHost)` and `ambient_mood(&dyn ClientHost)`
 only accept the current local player's handle. Stale, fake and nonlocal handles

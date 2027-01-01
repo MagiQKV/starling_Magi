@@ -84,6 +84,7 @@ impl Hooks for Waypoints {
                         })
                         .zip(host.local_player().and_then(|player| {
                             player
+                                .body(host)?
                                 .entity()
                                 .position(host)
                                 .map(|pos| pos.map(|axis| axis.floor() as i32))

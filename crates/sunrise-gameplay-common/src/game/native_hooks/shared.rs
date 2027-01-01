@@ -93,6 +93,23 @@ pub struct NativeRecipeResult {
     pub chance: Option<f32>,
 }
 
+/// What an extra well of a recipe (`native_panel_recipes`) shows inside its slot.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NativeWellIcon {
+    Item(mod_api::Stack),
+    Fluid(FluidStack),
+    Sprite { name: String, tint: u32 },
+}
+
+/// One extra well of a recipe (`native_panel_recipes`), beside item slots and fluid wells.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeRecipeWell {
+    pub icon: NativeWellIcon,
+    pub amount: i64,
+    pub unit: String,
+    pub tooltip: Vec<mod_api::Text>,
+}
+
 /// A recipe the panel shows (`native_panel_recipes`). Each slot, and each
 /// result, cycles through its stacks, one a second; an empty slot shows
 /// nothing. A crafting recipe has one result and no chance.
@@ -113,6 +130,9 @@ pub struct NativeRecipeView {
     /// the fluid has none.
     pub fluid_inputs: Vec<FluidStack>,
     pub fluid_outputs: Vec<FluidStack>,
+    /// Extra wells taken in and given out (chemicals, pigments, slurries or other mod resources), at most eight each.
+    pub extra_inputs: Vec<NativeRecipeWell>,
+    pub extra_outputs: Vec<NativeRecipeWell>,
     /// A short line under the recipe (a cooking time), or "".
     pub note: String,
     /// The action button beside it: none, enabled, or shown greyed.
@@ -408,7 +428,7 @@ pub fn knockback(level: DamageLevel<'_>, pushed: Hurting<'_>, knock: &mut Knock)
     }
     let attack = level.attack();
     let attacker = match &pushed {
-        Hurting::Mob(mob, damage) => match damage.attacker.or(mob.ai.last_hurt_by) {
+        Hurting::Mob(mob, _, _, damage) => match damage.attacker.or(mob.ai.last_hurt_by) {
             Some(Who::Mob(id)) => id as i32,
             _ => attack.attacker,
         },
@@ -661,16 +681,16 @@ pub struct BonemealAsk {
 impl crate::game::CommonGame<'_> {
     /// A mod block's container at `key` opens its menu: its slots grown to
     /// the menu's. False for any other block.
-    pub fn open_mod_menu(&mut self, key: Pos) -> bool {
-        let state = self.world.block(key.0, key.1, key.2).0;
-        let Some(c) = self.world.block_entities.mod_container(state) else {
+    pub fn open_mod_menu(&mut self, lp: &mut crate::game::CommonTurn, key: Pos) -> bool {
+        let state = lp.lv.world.block(key.0, key.1, key.2).0;
+        let Some(c) = lp.lv.world.block_entities.mod_container(state) else {
             return false;
         };
         let slots = c.slots;
         if c.menu.is_none() {
             return false;
         }
-        let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&key) else {
+        let Some(BlockEntity::Mod(m)) = lp.lv.world.block_entities.get_mut(&key) else {
             return false;
         };
         if m.items.len() < slots {
@@ -679,9 +699,9 @@ impl crate::game::CommonGame<'_> {
         true
     }
     /// The menu type of the mod container at `key`, if it has one.
-    pub fn mod_menu_at(&self, key: Pos) -> Option<&'static str> {
-        let state = self.world.block(key.0, key.1, key.2).0;
-        let c = self.world.block_entities.mod_container(state)?;
+    pub fn mod_menu_at(&self, lp: &crate::game::CommonTurn, key: Pos) -> Option<&'static str> {
+        let state = lp.lv.world.block(key.0, key.1, key.2).0;
+        let c = lp.lv.world.block_entities.mod_container(state)?;
         mod_menu(c.menu.as_deref()?).map(|(menu, _)| menu)
     }
 }
@@ -691,6 +711,7 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// The chosen phase's broadcast event, before its scoped behaviour.
     fn use_item_on_block(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         hit: &super::Hit,
         hand: Hand,
         stack: Option<&ItemStack>,
@@ -700,9 +721,9 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             return None;
         }
         let snapshot = stack.try_into_api().ok()?;
-        let click = self.block_click(hit, hand, snapshot.as_ref());
+        let click = self.block_click(lp, hit, hand, snapshot.as_ref());
         let (mut result, mut canceled) = (mod_api::InteractionResult::TryWithEmptyHand, false);
-        self.native_use_item_on_block(&click, phase, &mut result, &mut canceled);
+        self.native_use_item_on_block(lp, &click, phase, &mut result, &mut canceled);
         if !canceled {
             return None;
         }
@@ -710,9 +731,9 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             && result.consumes_action()
             && let Some(stack) = stack
         {
-            self.with_hand(hand, |game| {
-                game.side_award_stat("used", &stack.item, 1);
-                game.side_apply_after_use_components(stack);
+            self.with_hand(lp, hand, |game, lp| {
+                game.side_award_stat(lp, "used", &stack.item, 1);
+                game.side_apply_after_use_components(lp, stack);
             });
         }
         Some(result)
@@ -723,12 +744,13 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Only `Pass` continues to the block.
     fn item_use_first(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         hit: &super::Hit,
         hand: Hand,
         stack: &ItemStack,
     ) -> Result<Option<mod_api::InteractionResult>, StaleBlockClick> {
         if let Some(answer) =
-            self.use_item_on_block(hit, hand, Some(stack), UsePhase::ItemBeforeBlock)
+            self.use_item_on_block(lp, hit, hand, Some(stack), UsePhase::ItemBeforeBlock)
         {
             return Ok(Some(answer));
         }
@@ -738,11 +760,11 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let Ok(snapshot) = stack.try_into_api() else {
             return Ok(None);
         };
-        let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
-        let click = self.block_click(hit, hand, Some(&snapshot));
-        self.with_block_click_part(&click, state, Some(stack), |game, answer| {
+        let state = lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+        let click = self.block_click(lp, hit, hand, Some(&snapshot));
+        self.with_block_click_part(lp, &click, state, Some(stack), |game, lp, answer| {
             crate::game::native_hooks::on_item_use_first::GameHooks::native_on_item_use_first(
-                game, &snapshot, &click, answer,
+                game, &mut *lp, &snapshot, &click, answer,
             );
         })
     }
@@ -750,6 +772,7 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Run the captured block's selected behaviour, only if that key subscribes.
     fn predict_block_part(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         hit: &super::Hit,
         state: BlockStateId,
         hand: Hand,
@@ -767,10 +790,10 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let Ok(snapshot) = held.try_into_api() else {
             return Ok(None);
         };
-        let click = self.block_click(hit, hand, snapshot.as_ref());
-        self.with_block_click_part(&click, state, held, |game, answer| match branch {
-            UseBranch::ItemOn => game.native_use_item_on(state, &click, answer),
-            UseBranch::WithoutItem => game.native_use_without_item(state, &click, answer),
+        let click = self.block_click(lp, hit, hand, snapshot.as_ref());
+        self.with_block_click_part(lp, &click, state, held, |game, lp, answer| match branch {
+            UseBranch::ItemOn => game.native_use_item_on(lp, state, &click, answer),
+            UseBranch::WithoutItem => game.native_use_without_item(lp, state, &click, answer),
         })
     }
 
@@ -779,10 +802,15 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Parts may write and deliberately do not have this prediction guard.
     fn with_block_click_part(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         click: &BlockClick<'_>,
         state: BlockStateId,
         held: Option<&ItemStack>,
-        dispatch: impl FnOnce(&mut Self, &mut Option<mod_api::InteractionResult>),
+        dispatch: impl FnOnce(
+            &mut Self,
+            &mut crate::game::Turn<Self::TurnSide>,
+            &mut Option<mod_api::InteractionResult>,
+        ),
     ) -> Result<Option<mod_api::InteractionResult>, StaleBlockClick> {
         let predicting = click.side == LogicalSide::Client;
         if predicting
@@ -794,43 +822,55 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             return Ok(None);
         }
         let [x, y, z] = click.pos;
-        let selected = self.selected;
+        let selected = lp.common.pl.selected;
         let epoch = self.native_lifecycle.epoch();
-        let current = |game: &Self| {
+        let current = |game: &Self, lp: &crate::game::Turn<Self::TurnSide>| {
+            let wrote = game.side_use_prediction().unwrap_or_default();
             game.side_has_remote()
                 && game.native_lifecycle.epoch() == epoch
-                && game.dim.level() == click.dimension
-                && game.world.block(x, y, z) == state
+                && lp.common.lv.dim().level() == click.dimension
+                && (wrote.wrote_click || lp.common.lv.world.block(x, y, z) == state)
                 && match click.hand {
-                    Hand::Main => game.selected == selected && game.stack_in(selected) == held,
-                    Hand::Off => game.offhand.as_ref() == held,
+                    Hand::Main => {
+                        lp.common.pl.selected == selected
+                            && (wrote.wrote_main || game.stack_in(&lp.common, selected) == held)
+                    }
+                    Hand::Off => wrote.wrote_off || lp.common.pl.offhand.as_ref() == held,
                 }
         };
-        if predicting && !current(self) {
+        if predicting && !current(self, lp) {
             return Err(StaleBlockClick);
         }
         let mut answer = None;
-        dispatch(self, &mut answer);
-        if predicting && !current(self) {
+        dispatch(self, lp, &mut answer);
+        if predicting && !current(self, lp) {
             return Err(StaleBlockClick);
         }
         Ok(answer)
     }
 
     /// Tells the mods of the chunks that came into this level.
-    fn native_chunks_loaded(&mut self) {
-        self.side_chunks_loaded();
+    fn native_chunks_loaded(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        self.side_chunks_loaded(lp);
     }
     /// Tells the mods of the chunks leaving this level, after their last save.
-    fn native_chunks_unloaded(&mut self, unloaded: &[std::sync::Arc<sunrise_level::chunk::Chunk>]) {
-        self.side_chunks_unloaded(unloaded);
+    fn native_chunks_unloaded(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        unloaded: &[std::sync::Arc<sunrise_level::chunk::Chunk>],
+    ) {
+        self.side_chunks_unloaded(lp, unloaded);
     }
     /// `EntityBlock.newBlockEntity` of block `name`: Sunrise's own, else a
     /// native mod's, made as a write of the level creates it
     /// (`GameLevel::new_block_entity`). Only a declared mod type builds the
     /// level.
     #[cfg(any(test, feature = "test-support"))]
-    fn new_block_entity(&mut self, name: &str) -> Option<BlockEntity> {
+    fn new_block_entity(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        name: &str,
+    ) -> Option<BlockEntity> {
         if sunrise_game_data::block_entity_types::type_for(name).is_none() {
             return block_entity_for_block(
                 self.pack.assets.registry,
@@ -839,15 +879,21 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 Compound::default(),
             );
         }
-        self.with_level(|_, level, _| level.new_block_entity(name))
+        self.with_level(lp, |_, level, _| level.new_block_entity(name))
     }
     /// Compile static state-factory ownership once per level, including on clients.
-    fn ensure_stateful_entity_table(&mut self) {
-        if self.world.block_entities.has_stateful_entity_table() {
+    fn ensure_stateful_entity_table(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        if lp
+            .common
+            .lv
+            .world
+            .block_entities
+            .has_stateful_entity_table()
+        {
             return;
         }
         let registry = self.pack.assets.registry;
-        let mut blocks = FxHashMap::default();
+        let mut blocks = FxHashMap::default(); // LOOKUP
         let states = (0..registry.len() as u32)
             .map(|id| {
                 let Some(state) = registry.state(BlockStateId(id)) else {
@@ -858,16 +904,24 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 }
                 *blocks.entry(state.name.as_str()).or_insert_with(|| {
                     let mut stateful = false;
-                    self.native_stateful_block_entity(&state.name, &mut stateful);
+                    self.native_stateful_block_entity(lp, &state.name, &mut stateful);
                     stateful
                 })
             })
             .collect();
-        self.world.block_entities.set_stateful_entities(states);
+        lp.common
+            .lv
+            .world
+            .block_entities
+            .set_stateful_entities(states);
     }
     /// Create a block entity from an actual state using the level's creation hook.
-    fn new_block_entity_for_state(&mut self, state: BlockStateId) -> Option<BlockEntity> {
-        self.with_level(|_, level, _| level.new_block_entity_for_state(state))
+    fn new_block_entity_for_state(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        state: BlockStateId,
+    ) -> Option<BlockEntity> {
+        self.with_level(lp, |_, level, _| level.new_block_entity_for_state(state))
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> SharedGameExt1<'__sg> for G {}

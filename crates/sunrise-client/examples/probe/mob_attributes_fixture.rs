@@ -4,7 +4,6 @@
 //! usage: mob_attributes_fixture RESOURCES OUTPUT
 use std::{fmt::Write as _, fs, path::Path, sync::Arc};
 use sunrise_client::mobs::{Mob, MobTypes};
-use sunrise_core::geometry::Vec3;
 
 pub fn main() -> sunrise_client::Result<()> {
     let args: Vec<String> = crate::args().collect();
@@ -18,7 +17,7 @@ pub fn main() -> sunrise_client::Result<()> {
     let mut out = String::new();
     for id in ids {
         let kind = Arc::new(types.types[id].clone());
-        let mut mob = Mob::new(1, kind.clone(), Vec3::new(0.0, 64.0, 0.0), 0.0);
+        let mut mob = Mob::new(kind.clone(), 0.0);
         let d = mob.dims();
         let _ = write!(out, "{id}\tdim {:?} {:?} {:?}", d.0, d.1, d.2);
         let _ = write!(out, "\tscale {:?}", 1.0);

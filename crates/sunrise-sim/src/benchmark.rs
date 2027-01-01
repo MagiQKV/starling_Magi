@@ -6,7 +6,9 @@
 //! The scenes, the world (seed 1234, creative) and every step and figure match `tools/perf_bench.py`,
 //! so reports from the two can be compared.
 
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,6 +18,11 @@ use sunrise_bench::compare::Ab;
 use sunrise_bench::{App, Frames, Kind, Report};
 
 use crate::control::Request;
+use crate::perf_types::{GpuSwitch, Started, Status, Stopped, Threads};
+
+const STOP_CAPTURE: &str = "profile client stop";
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const SEED: i64 = 1234;
 /// The world the benchmark creates under `saves/`, replaced on every run.
@@ -155,6 +162,12 @@ pub fn parse_set(value: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), setting.to_owned()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub startup: bool,
+    pub threads: crate::perf_types::Threads,
+}
+
 /// What the game knows about the run before it starts.
 pub struct Setup {
     pub scenario: String,
@@ -169,7 +182,7 @@ pub struct Setup {
     /// `--benchmark-set`: a switch and its value, applied before the world opens.
     pub set: Option<(String, String)>,
     /// `--profile`: record a .hzperf capture of the run and embed the report in it.
-    pub profile: bool,
+    pub profile: Option<Profile>,
 }
 
 /// Starts the driver; the game quits when it is done, and the report's path is printed.
@@ -177,7 +190,7 @@ pub fn start(requests: Sender<Request>, setup: Setup, keep_benchmark: fn(&Path, 
     thread::Builder::new()
         .name("sunrise-benchmark".into())
         .spawn(move || {
-            let control = Control(requests);
+            let control = Control(requests, setup.profile.is_some());
             match run(&control, setup, keep_benchmark) {
                 Ok(path) => println!("Sunrise: benchmark report {}", path.display()),
                 Err(e) => eprintln!("Sunrise: benchmark failed: {e}"),
@@ -189,7 +202,39 @@ pub fn start(requests: Sender<Request>, setup: Setup, keep_benchmark: fn(&Path, 
 
 /// The game's own command queue, as `sunrise-ctl` reaches it; Starling's Calibrate... drives it
 /// too (`game/starling/perf_lab.rs`).
-pub struct Control(pub Sender<Request>);
+pub struct Control(pub Sender<Request>, bool);
+impl Control {
+    /// The queue `requests` reaches, without a profile being recorded.
+    pub fn over(requests: Sender<Request>) -> Self {
+        Self(requests, false)
+    }
+}
+trait ControlCall {
+    fn call(&mut self, line: &str) -> Result<Value, String>;
+}
+impl ControlCall for &Control {
+    fn call(&mut self, line: &str) -> Result<Value, String> {
+        Control::call(self, line)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartedCapture {
+    path: String,
+    gpu: Option<GpuSwitch>,
+}
+fn profile_threads(threads: Threads) -> sunrise_bench::ProfileThreads {
+    match threads {
+        Threads::Main => sunrise_bench::ProfileThreads::Main,
+        Threads::All => sunrise_bench::ProfileThreads::All,
+    }
+}
+fn profile_gpu(gpu: GpuSwitch) -> sunrise_bench::ProfileGpu {
+    match gpu {
+        GpuSwitch::Off => sunrise_bench::ProfileGpu::Off,
+        GpuSwitch::Passes => sunrise_bench::ProfileGpu::Passes,
+        GpuSwitch::Detail => sunrise_bench::ProfileGpu::Detail,
+    }
+}
 
 impl Control {
     /// Sends a command and waits for its reply; the game's refusal is the error.
@@ -211,6 +256,11 @@ impl Control {
             None => Ok(value),
         }
     }
+    pub fn mark(&self, phase: impl std::fmt::Display, edge: &str) {
+        if self.1 {
+            let _ = self.call(&format!("profile client mark benchmark.{phase}.{edge}"));
+        }
+    }
     pub fn status(&self) -> Value {
         self.call("status").unwrap_or(Value::Null)
     }
@@ -229,16 +279,18 @@ fn time_passes(control: &Control, scene: &str, report: &mut Report) -> Result<bo
     {
         return Ok(false);
     }
+    control.mark(format_args!("{scene}.gpu-passes"), "begin");
     control.call("gpu-passes on")?;
     let held = control.call(&format!("bench {}", SETTLE.as_secs_f64()));
     control.call("gpu-passes off")?;
+    control.mark(format_args!("{scene}.gpu-passes"), "end");
     for (pass, ms) in held?["gpu_passes"].as_object().into_iter().flatten() {
         let pass: String = pass
-            .trim()
+            .trim() // java-string: dev-tool gpu pass name, not vanilla text
             .chars()
             .map(|c| match c {
                 'a'..='z' | '0'..='9' => c,
-                'A'..='Z' => c.to_ascii_lowercase(),
+                'A'..='Z' => sunrise_core::java_string::to_lower_char(c),
                 _ => '_',
             })
             .collect();
@@ -294,12 +346,12 @@ fn run(
     report.hardware.display = serde_json::from_value(title["display"].clone()).ok();
 
     let mut steady = Vec::new();
-    match &scenario {
+    let started_capture = match &scenario {
         Scenario::Ab(switch) => keeping_switch(control, switch, || {
             measure(control, &setup, &scenario, &mut report, &mut steady)
         })?,
         _ => measure(control, &setup, &scenario, &mut report, &mut steady)?,
-    }
+    };
 
     let status = control.status();
     let renderer = &status["renderer"];
@@ -344,25 +396,212 @@ fn run(
     if let Ok(meta) = std::env::current_exe().and_then(std::fs::metadata) {
         report.metric("game.binary_bytes", &[meta.len() as f64]);
     }
-    keep_benchmark(&sunrise_level::logging::game_home(), &report);
-    let written = report
-        .write_to(&setup.game_dir.join("benchmarks"))
-        .map_err(|e| e.to_string())?;
-    if setup.profile {
-        match control.call(&stop_capture(&written)) {
-            Ok(done) => println!("Sunrise: benchmark capture {}", text(&done["path"])),
-            Err(e) => eprintln!("Sunrise: the benchmark capture failed: {e}"),
+    let home = sunrise_level::logging::game_home();
+    let mut ctrl = control;
+    finish_benchmark(
+        &mut ctrl,
+        &setup.game_dir,
+        &home,
+        setup.profile,
+        started_capture.as_ref(),
+        &mut report,
+        keep_benchmark,
+    )
+}
+
+fn finish_benchmark<C, F>(
+    control: &mut C,
+    game_dir: &Path,
+    home: &Path,
+    profile: Option<Profile>,
+    started_capture: Option<&StartedCapture>,
+    report: &mut Report,
+    keep_benchmark: F,
+) -> Result<PathBuf, String>
+where
+    C: ControlCall,
+    F: FnOnce(&Path, &Report),
+{
+    let benchmarks_dir = game_dir.join("benchmarks");
+    let Some(profile) = profile else {
+        report.conditions.profiling = Some(sunrise_bench::Profiling {
+            recording: false,
+            threads: None,
+            gpu: None,
+            startup: false,
+            complete: false,
+        });
+        let written = report
+            .write_to(&benchmarks_dir)
+            .map_err(|e| e.to_string())?;
+        keep_benchmark(home, report);
+        return Ok(written);
+    };
+
+    let written_target = report.file_path(&benchmarks_dir);
+    let sibling = written_target.with_extension("hzperf");
+    let stopped = control
+        .call(STOP_CAPTURE)
+        .and_then(|value| {
+            if let Some(error) = value.get("error").and_then(Value::as_str) {
+                return Err(format!("{STOP_CAPTURE}: {error}"));
+            }
+            serde_json::from_value::<Stopped>(value).map_err(|e| e.to_string())
+        })
+        .and_then(|stopped| {
+            if stopped.ok {
+                Ok(stopped)
+            } else {
+                Err(format!("{STOP_CAPTURE}: stop returned ok=false"))
+            }
+        });
+
+    let mut placed_source: Option<PathBuf> = None;
+    match stopped {
+        Ok(stopped)
+            if !stopped.path.is_empty()
+                && started_capture.is_some_and(|s| s.path == stopped.path) =>
+        {
+            let capture_ok =
+                stopped.complete && !stopped.samples_missing && !stopped.dropped_required;
+            report.conditions.profiling = Some(sunrise_bench::Profiling {
+                recording: true,
+                threads: Some(profile_threads(profile.threads)),
+                gpu: Some(profile_gpu(stopped.gpu)),
+                startup: profile.startup,
+                complete: capture_ok,
+            });
+            report.captures.clear();
+            let source = home.join(&stopped.path);
+            match place_capture_with_report(&source, &sibling, report) {
+                Ok(()) => {
+                    if let Some(name) = sibling.file_name().and_then(|n| n.to_str()) {
+                        report.captures = vec![name.to_owned()];
+                    }
+                    placed_source = Some(source);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Sunrise: benchmark capture {} could not be placed beside the report: {error}",
+                        source.display()
+                    );
+                    if let Some(profiling) = report.conditions.profiling.as_mut() {
+                        profiling.complete = false;
+                    }
+                    report.captures.clear();
+                }
+            }
+        }
+        Ok(stopped) => {
+            eprintln!(
+                "Sunrise: benchmark capture path mismatch on stop (expected {:?}, got {:?})",
+                started_capture.map(|s| s.path.as_str()),
+                stopped.path
+            );
+            report.conditions.profiling = Some(sunrise_bench::Profiling {
+                recording: true,
+                threads: Some(profile_threads(profile.threads)),
+                gpu: started_capture.and_then(|s| s.gpu).map(profile_gpu),
+                startup: profile.startup,
+                complete: false,
+            });
+            report.captures.clear();
+        }
+        Err(error) => {
+            eprintln!("Sunrise: the benchmark could not stop its capture cleanly: {error}");
+            report.conditions.profiling = Some(sunrise_bench::Profiling {
+                recording: true,
+                threads: Some(profile_threads(profile.threads)),
+                gpu: started_capture.and_then(|s| s.gpu).map(profile_gpu),
+                startup: profile.startup,
+                complete: false,
+            });
+            report.captures.clear();
         }
     }
+
+    let written = match report.write_to(&benchmarks_dir) {
+        Ok(written) => written,
+        Err(error) => {
+            if placed_source.is_some() {
+                let _ = std::fs::remove_file(&sibling);
+            }
+            return Err(error.to_string());
+        }
+    };
+    if let Some(source) = placed_source {
+        if source != sibling {
+            let _ = std::fs::remove_file(&source);
+        }
+        eprintln!("Sunrise: benchmark capture {}", sibling.display());
+    }
+    keep_benchmark(home, report);
     Ok(written)
 }
 
-/// Starts the capture the run's frames feed; its trigger is the benchmark's.
-const START_CAPTURE: &str = "profile client start";
+fn place_capture_with_report(
+    source: &Path,
+    sibling: &Path,
+    report: &Report,
+) -> std::io::Result<()> {
+    let benchmarks_dir = sibling
+        .parent()
+        .ok_or_else(|| std::io::Error::other("sibling path has no parent"))?;
+    std::fs::create_dir_all(benchmarks_dir)?;
+    let from = std::fs::File::open(source)?;
+    let stem = sibling
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("capture");
+    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = benchmarks_dir.join(format!(".{stem}.{}.{id}.hzperf.tmp", std::process::id()));
+    let to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let result = (|| -> std::io::Result<()> {
+        let field =
+            sunrise_perf_format::Field::Bench(crate::perf_types::bench_result_from_report(report));
+        let mut writer =
+            sunrise_perf_format::copy_with_field(BufReader::new(from), BufWriter::new(to), field)?;
+        writer.flush()?;
+        let file = writer
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, sibling)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
 
-/// Ends the capture with the written report embedded in it.
-fn stop_capture(report: &Path) -> String {
-    format!("profile client stop --bench {}", report.display())
+/// Starts the capture the run's frames feed; its trigger is the benchmark's.
+fn start_capture(threads: Threads) -> &'static str {
+    match threads {
+        Threads::Main => "profile client start",
+        Threads::All => "profile client start --threads all",
+    }
+}
+
+fn parse_started_capture(reply: &Value) -> Option<StartedCapture> {
+    if let Ok(started) = serde_json::from_value::<Started>(reply.clone()) {
+        return (started.ok && !started.path.is_empty()).then_some(StartedCapture {
+            path: started.path,
+            gpu: Some(started.gpu),
+        });
+    }
+    if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let path = reply["path"].as_str().filter(|p| !p.is_empty())?.to_owned();
+    let gpu = reply
+        .get("gpu")
+        .and_then(|v| serde_json::from_value::<GpuSwitch>(v.clone()).ok())
+        .or(Some(GpuSwitch::Off));
+    Some(StartedCapture { path, gpu })
 }
 
 /// Opens the benchmark world and flies the scenario in it.
@@ -372,17 +611,36 @@ fn measure(
     scenario: &Scenario,
     report: &mut Report,
     steady: &mut Vec<(Instant, Instant)>,
-) -> Result<(), String> {
+) -> Result<Option<StartedCapture>, String> {
+    let mut started_capture = None;
     match (scenario, &setup.set) {
         (Scenario::Ab(switch), _) => apply_set(control, switch.name, switch.b)?,
         (_, Some((name, value))) => apply_set(control, name, value)?,
         _ => {}
     }
+    if setup.profile.is_some_and(|p| p.startup) {
+        started_capture = control
+            .call("profile client status")
+            .ok()
+            .and_then(|reply| serde_json::from_value::<Status>(reply).ok())
+            .filter(|status| status.ok && status.capturing)
+            .and_then(|status| {
+                status.path.map(|path| StartedCapture {
+                    path,
+                    gpu: status.gpu,
+                })
+            });
+        control.mark("world", "begin");
+    }
     let loaded = open_world(control, &setup.game_dir)?;
     report.metric("startup.world_ms", &[ms(loaded - setup.started)]);
 
-    if setup.profile {
-        control.call(START_CAPTURE)?;
+    if let Some(profile) = setup.profile {
+        if !profile.startup {
+            let reply = control.call(start_capture(profile.threads))?;
+            started_capture = parse_started_capture(&reply);
+        }
+        control.mark("world", "loaded");
     }
 
     match scenario {
@@ -408,7 +666,7 @@ fn measure(
             ab_blocks(control, switch, &plan, report, steady)?;
         }
     }
-    Ok(())
+    Ok(started_capture)
 }
 
 /// Creates the benchmark world afresh from the title screen (`game_dir`: the folder `saves/` is
@@ -495,6 +753,7 @@ fn load_scene(
     pitch: f64,
     report: &mut Report,
 ) -> Result<(), String> {
+    control.mark(format_args!("{name}.load"), "begin");
     let meshed = control.status()["meshed_sections"].as_f64().unwrap_or(0.0);
     let generated = control.status()["generated_chunks"].as_f64().unwrap_or(0.0);
     let [x, y, z] = start;
@@ -502,8 +761,9 @@ fn load_scene(
     let teleported = Instant::now();
     // A zero-length flight holds the player at the start, flying.
     control.call(&format!("fly {x} {y} {z} {x} {y} {z} 0.1 {pitch}"))?;
-    control.call(&format!("look {:.3} {pitch}", yaw(start, end)))?;
+    control.call(&format!("look {:.3} {pitch}", yaw(start, end)))?; // java-string: dev-tool control command
     let loaded = wait_loaded(control, near(start))?;
+    control.mark(format_args!("{name}.load"), "end");
     let load = loaded - teleported;
     report.metric(&format!("chunks.{name}.load_ms"), &[ms(load)]);
     let status = control.status();
@@ -544,11 +804,13 @@ fn fly(
     steady: &mut Vec<(Instant, Instant)>,
 ) -> Result<Frames, String> {
     let ([x, y, z], [ex, ey, ez]) = (start, end);
+    control.mark(phase, "begin");
     let begin = Instant::now();
     let flight = control.call(&format!(
         "fly {x} {y} {z} {ex} {ey} {ez} {seconds} {pitch} raw"
     ))?;
     steady.push((begin, Instant::now()));
+    control.mark(phase, "end");
     frames_of(&flight, phase, 0)
 }
 
@@ -620,7 +882,7 @@ fn trip(
 
     let [x, y, z] = to;
     control.call(&format!("fly {x} {y} {z} {x} {y} {z} 0.1 {TRAVEL_PITCH}"))?;
-    control.call(&format!("look {:.3} {TRAVEL_PITCH}", yaw(from, to)))?;
+    control.call(&format!("look {:.3} {TRAVEL_PITCH}", yaw(from, to)))?; // java-string: dev-tool control command
     wait_loaded(control, near(to))?;
     Ok(())
 }
@@ -634,7 +896,9 @@ fn travel(
     trip(control, report, steady)?;
     let mut blocks = Vec::new();
     for repeat in 0..HOLD_BLOCKS {
+        control.mark(format_args!("hold.{repeat}"), "begin");
         let held = control.call(&format!("bench {BLOCK_SECONDS} raw"))?;
+        control.mark(format_args!("hold.{repeat}"), "end");
         blocks.push(frames_of(&held, "hold", repeat)?);
     }
     fps_metrics(report, "hold", &blocks);
@@ -668,8 +932,11 @@ fn ab_blocks(
             };
             control.call(&format!("{} {value}", switch.word))?;
             thread::sleep(plan.warmup);
+            let repeat = 2 * pair + n;
+            control.mark(format_args!("{phase}.{repeat}"), "begin");
             let held = control.call(&format!("bench {BLOCK_SECONDS} raw"))?;
-            blocks.push(frames_of(&held, phase, 2 * pair + n)?);
+            control.mark(format_args!("{phase}.{repeat}"), "end");
+            blocks.push(frames_of(&held, phase, repeat)?);
         }
     }
     steady.push((began, Instant::now()));
@@ -858,6 +1125,10 @@ impl RssSampler {
 }
 
 #[cfg(test)]
+#[path = "benchmark_capture_tests.rs"]
+mod capture_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -865,18 +1136,20 @@ mod tests {
     fn the_capture_commands_are_the_ones_the_game_parses() {
         use crate::perf_types::{self as request, ProfileSide, Request, StartOptions};
         let words = |line: &str| request::parse(&line.split(' ').skip(1).collect::<Vec<_>>());
-        let start = words(START_CAPTURE).unwrap();
-        assert_eq!(start.side, Some(ProfileSide::Client));
-        assert_eq!(start.request, Request::Start(StartOptions::default()));
-        let path = Path::new("/home/a b/game/benchmarks/game-20261108-travel.json");
-        let stop = words(&stop_capture(path)).unwrap();
+        for threads in [request::Threads::Main, request::Threads::All] {
+            let start = words(start_capture(threads)).unwrap();
+            assert_eq!(start.side, Some(ProfileSide::Client));
+            assert_eq!(
+                start.request,
+                Request::Start(StartOptions {
+                    threads,
+                    ..StartOptions::default()
+                })
+            );
+        }
+        let stop = words(STOP_CAPTURE).unwrap();
         assert_eq!(stop.side, Some(ProfileSide::Client));
-        assert_eq!(
-            stop.request,
-            Request::Stop {
-                bench: Some(path.display().to_string())
-            }
-        );
+        assert_eq!(stop.request, Request::Stop { bench: None });
     }
 
     #[test]
@@ -968,7 +1241,7 @@ mod tests {
                 }
             }
         });
-        let control = Control(tx);
+        let control = Control(tx, false);
         wait_loaded(&control, |_| true).expect("the scene loads");
         assert!(
             polls.load(std::sync::atomic::Ordering::SeqCst) > LATE,
@@ -1008,7 +1281,7 @@ mod tests {
                 ..Default::default()
             };
             let mut report = Report::with_hardware(Kind::Game, App::default(), hardware);
-            let control = Control(tx);
+            let control = Control(tx, false);
             let timed = time_passes(&control, "forest", &mut report).expect("the wait runs");
             drop(control);
             (timed, server.join().unwrap(), report.metrics)
@@ -1074,7 +1347,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Request>();
         let server = trip_server(rx);
         let mut report = Report::new(Kind::Game, App::default());
-        let control = Control(tx);
+        let control = Control(tx, false);
         let mut steady = Vec::new();
         travel(&control, &mut report, &mut steady).expect("the trip runs");
         drop(control);
@@ -1141,7 +1414,7 @@ mod tests {
             }
         });
         let mut report = Report::new(Kind::Game, App::default());
-        let control = Control(tx);
+        let control = Control(tx, false);
         let error = travel(&control, &mut report, &mut Vec::new()).unwrap_err();
         assert!(error.contains("no such weather"), "{error}");
         assert!(report.frames.is_empty());
@@ -1164,7 +1437,7 @@ mod tests {
             }
             lines
         });
-        let control = Control(tx);
+        let control = Control(tx, false);
         apply_set(&control, "section-draws", "indirect").unwrap();
         let error = apply_set(&control, "gpu-culling", "on").unwrap_err();
         assert!(error.contains("not offered here"), "{error}");
@@ -1246,7 +1519,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Request>();
         let server = culling_server(rx, false, true, None);
         let mut report = vulkan_report();
-        let control = Control(tx);
+        let control = Control(tx, false);
         keeping_switch(&control, GPU_CULLING, || {
             ab_blocks(
                 &control,
@@ -1299,7 +1572,7 @@ mod tests {
     fn a_setting_that_was_on_is_on_again_after_the_run() {
         let (tx, rx) = mpsc::channel::<Request>();
         let server = culling_server(rx, true, true, None);
-        let control = Control(tx);
+        let control = Control(tx, false);
         keeping_switch(&control, GPU_CULLING, || {
             ab_blocks(
                 &control,
@@ -1320,7 +1593,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Request>();
         // The 3rd block is A: the setting is off when it fails.
         let server = culling_server(rx, true, true, Some(3));
-        let control = Control(tx);
+        let control = Control(tx, false);
         let mut report = vulkan_report();
         let error = keeping_switch(&control, GPU_CULLING, || {
             ab_blocks(
@@ -1345,7 +1618,7 @@ mod tests {
     fn a_refused_switch_ends_the_run_with_the_games_reason_and_changes_nothing() {
         let (tx, rx) = mpsc::channel::<Request>();
         let server = culling_server(rx, false, false, None);
-        let control = Control(tx);
+        let control = Control(tx, false);
         let error = keeping_switch(&control, GPU_CULLING, || {
             apply_set(&control, "gpu-culling", "on")
         })

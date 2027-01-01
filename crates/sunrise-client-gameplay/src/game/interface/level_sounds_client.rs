@@ -9,6 +9,7 @@ impl ClientGame<'_> {
     /// A packet reaches this independently of the server's level event.
     pub(in crate::game::client_side) fn play_client_level_sound(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         mut sound: LevelSound<'_>,
         seed: i64,
     ) {
@@ -18,7 +19,7 @@ impl ClientGame<'_> {
         );
         let entity = match sound.emitter {
             Some(id) => {
-                let Some(state) = self.remote_sound_entity_state(id as i32) else {
+                let Some(state) = self.remote_sound_entity_state(lp, id as i32) else {
                     return;
                 };
                 sound.at = state.position;
@@ -33,11 +34,12 @@ impl ClientGame<'_> {
             None => None,
         };
         let at = sound.at;
-        let Some(heard) = self.client_ask_level_sound(self.common.dim.id(), sound) else {
+        let Some(heard) = self.client_ask_level_sound(lp, lp.common.lv.dim().id(), sound) else {
             return;
         };
         match entity {
             Some(entity) => self.play_audio_entity_seeded(
+                lp,
                 &heard.name,
                 heard.source.index(),
                 heard.volume,
@@ -46,6 +48,7 @@ impl ClientGame<'_> {
                 entity,
             ),
             None => self.play_audio_on_seeded(
+                lp,
                 heard.source.index(),
                 &heard.name,
                 Some(at),
@@ -57,23 +60,33 @@ impl ClientGame<'_> {
     }
     /// A client-side `Level.playSound(Entity, ...)` request (draws `Level.soundSeedGenerator.nextLong`,
     /// then plays via `ClientLevel.playSeededSound` as a positional instance).
-    pub(in crate::game) fn play_client_local_sound(&mut self, sound: LevelSound<'_>) {
+    pub(in crate::game) fn play_client_local_sound(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        sound: LevelSound<'_>,
+    ) {
         assert!(
             !self.is_logical_server(),
             "play_client_local_sound called on Server role"
         );
         let seed = self.client.audio.0.next_sound_seed();
-        self.play_client_positional_sound(sound, seed);
+        self.play_client_positional_sound(lp, sound, seed);
     }
     /// Ask client `PlayLevelSoundEvent` hooks and play a positional sound with a caller-chosen seed.
-    fn play_client_positional_sound(&mut self, sound: LevelSound<'_>, seed: i64) {
+    fn play_client_positional_sound(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        sound: LevelSound<'_>,
+        seed: i64,
+    ) {
         assert!(
             !self.is_logical_server(),
             "play_client_positional_sound called on Server role"
         );
         let at = sound.at;
-        if let Some(heard) = self.client_ask_level_sound(self.common.dim.id(), sound) {
+        if let Some(heard) = self.client_ask_level_sound(lp, lp.common.lv.dim().id(), sound) {
             self.play_audio_on_seeded(
+                lp,
                 heard.source.index(),
                 &heard.name,
                 Some(at),
@@ -86,6 +99,7 @@ impl ClientGame<'_> {
     /// Client-side `PlayLevelSoundEvent` check (no server `pending_native_sounds`).
     pub(in crate::game::client_side) fn client_ask_level_sound<'a>(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         dimension: &str,
         sound: LevelSound<'a>,
     ) -> Option<HeardSound<'a>> {
@@ -111,7 +125,7 @@ impl ClientGame<'_> {
         };
         let (mut source_now, mut volume_now, mut pitch_now, mut cancel) =
             (source, volume, pitch, false);
-        let entity = emitter.and_then(|id| self.entity(id));
+        let entity = emitter.and_then(|id| self.entity(lp, id));
         // A missing client emitter must not become an AtPosition request.
         if emitter.is_some() && entity.is_none() {
             return None;
@@ -128,6 +142,7 @@ impl ClientGame<'_> {
         let guard = AskGuard { game: self };
         match entity {
             Some(entity) => guard.game.native_play_level_sound_at_entity(
+                lp,
                 mod_api::__private::PlayLevelSoundAtEntityCall {
                     entity,
                     sound: &mut id,
@@ -140,8 +155,9 @@ impl ClientGame<'_> {
                 },
             ),
             None => {
-                let level = guard.game.level(dimension)?;
+                let level = guard.game.level(lp, dimension)?;
                 guard.game.native_play_level_sound_at_position(
+                    lp,
                     mod_api::__private::PlayLevelSoundAtPositionCall {
                         level,
                         position: at,
@@ -173,11 +189,12 @@ impl ClientGame<'_> {
     /// a positional, not entity-bound, instance.
     pub(in crate::game) fn play_client_player_sound(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         name: &str,
         volume: f32,
         pitch: f32,
     ) {
-        let Some(player) = self.common.player.as_ref() else {
+        let Some(player) = lp.common.pl.player.as_ref() else {
             return;
         };
         let at = [player.position.x, player.position.y, player.position.z];
@@ -187,7 +204,7 @@ impl ClientGame<'_> {
         let mut sound = LevelSound::new(name, at, volume, pitch).in_source(SoundSource::Players);
         sound.emitter = Some(remote.entity_id as u32);
         let seed = self.next_client_level_random_long();
-        self.play_client_positional_sound(sound, seed);
+        self.play_client_positional_sound(lp, sound, seed);
     }
 }
 

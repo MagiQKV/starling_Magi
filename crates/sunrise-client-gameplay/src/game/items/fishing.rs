@@ -1,8 +1,6 @@
 #[cfg(test)]
 pub(crate) mod tests {
 
-    use sunrise_core::geometry::Vec3;
-
     /// `FishingHookRenderer.getPlayerHandPos` in first person on HotSpot 25.0.4.1: the camera at
     /// yaw 30 looking straight up, fov 70 on 854 x 480, the right arm mid-swing (0.5). The
     /// offset from the eye, as double bits.
@@ -24,37 +22,36 @@ pub(crate) mod tests {
     }
     #[test]
     fn removing_one_of_two_remote_hooks_clears_owner_fishing() {
-        let mut hooks = Vec::new();
-        crate::game::client_side::fishing_client::push_remote_hook(
-            &mut hooks,
-            10,
-            7,
-            Vec3::ZERO,
-            Vec3::ZERO,
-            [0; 4],
+        use crate::game::client_side::replicas::ReplicaRegistry;
+        use sunrise_core::LevelKey;
+        use sunrise_sim::lan::view_transition::{RoleBinding, ViewEpoch, ViewRole};
+        use sunrise_sim::store::key::EntityKey;
+
+        let mut replicas = ReplicaRegistry::new(RoleBinding {
+            role: ViewRole::Active,
+            epoch: ViewEpoch::new(1),
+            level: LevelKey::OVERWORLD,
+        });
+        let first = EntityKey::from_parts(1, 1);
+        let second = EntityKey::from_parts(2, 1);
+        let other = EntityKey::from_parts(3, 1);
+        replicas.register_remote_hook_owner(first, 7);
+        replicas.register_remote_hook_owner(second, 7);
+        replicas.register_remote_hook_owner(other, 12);
+        assert!(!replicas.hook_owner(first).unwrap().owner_fishing);
+        assert!(replicas.hook_owner(second).unwrap().owner_fishing);
+        assert!(replicas.hook_owner(other).unwrap().owner_fishing);
+        assert!(replicas.clear_remote_hook_owner(first).is_some());
+        assert_eq!(replicas.iter_hook_owners().count(), 2);
+        assert!(
+            !replicas
+                .iter_hook_owners()
+                .any(|(_, m)| m.owner == 7 && m.owner_fishing)
         );
-        crate::game::client_side::fishing_client::push_remote_hook(
-            &mut hooks,
-            11,
-            7,
-            Vec3::ZERO,
-            Vec3::ZERO,
-            [0; 4],
+        assert!(
+            replicas
+                .iter_hook_owners()
+                .any(|(_, m)| m.owner == 12 && m.owner_fishing)
         );
-        crate::game::client_side::fishing_client::push_remote_hook(
-            &mut hooks,
-            20,
-            12,
-            Vec3::ZERO,
-            Vec3::ZERO,
-            [0; 4],
-        );
-        assert!(!hooks[0].owner_fishing);
-        assert!(hooks[1].owner_fishing);
-        assert!(hooks[2].owner_fishing);
-        crate::game::client_side::fishing_client::remove_remote_hook_from(&mut hooks, 10);
-        assert_eq!(hooks.len(), 2);
-        assert!(!hooks.iter().any(|h| h.owner == 7 && h.owner_fishing));
-        assert!(hooks.iter().any(|h| h.owner == 12 && h.owner_fishing));
     }
 }

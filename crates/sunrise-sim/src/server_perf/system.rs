@@ -104,7 +104,7 @@ pub(super) fn parse_cpu_stat(text: &str) -> Option<(u64, u64)> {
         .lines()
         .next()?
         .strip_prefix("cpu ")?
-        .split_whitespace()
+        .split_whitespace() // java-string: /proc text, not Java
         .filter_map(|f| f.parse().ok())
         .collect();
     if fields.len() < 5 {
@@ -119,7 +119,7 @@ pub(super) fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
     let kb = |key: &str| -> Option<u64> {
         text.lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?
-            .split_whitespace()
+            .split_whitespace() // java-string: /proc text, not Java
             .next()?
             .parse()
             .ok()
@@ -131,7 +131,7 @@ pub(super) fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
 
 /// The cgroup v2 `cpu.max` as cores: "200000 100000" is 2; "max 100000" is no limit.
 pub(super) fn parse_cgroup_cpu(text: &str) -> Option<f32> {
-    let mut words = text.split_whitespace();
+    let mut words = text.split_whitespace(); // java-string: cgroup text, not Java
     let quota: f64 = words.next()?.parse().ok()?;
     let period: f64 = words.next()?.parse().ok()?;
     (period > 0.0).then(|| (quota / period) as f32)
@@ -139,7 +139,7 @@ pub(super) fn parse_cgroup_cpu(text: &str) -> Option<f32> {
 
 /// The cgroup v2 `memory.max` in MB; "max" is no limit.
 pub(super) fn parse_cgroup_memory(text: &str) -> Option<u64> {
-    text.trim().parse::<u64>().ok().map(|b| b >> 20)
+    text.trim().parse::<u64>().ok().map(|b| b >> 20) // java-string: cgroup text, not Java
 }
 
 static HARDWARE: OnceLock<sunrise_bench::Hardware> = OnceLock::new();

@@ -238,13 +238,14 @@ fn decode_iterative<L: HolderLookup<E> + ?Sized, E: From<String>>(
                 let mut iter = results.drain(start..);
                 let mut out = iter.next().map(unique).unwrap_or_default();
                 for set in iter {
-                    let set: BTreeSet<_> = set.into_iter().collect();
+                    // ORDER-FREE: membership only
+                    let set: BTreeSet<_> = set.into_iter().collect(); // LOOKUP
                     out.retain(|id| set.contains(id));
                 }
                 results.push(out);
             }
             Frame::ApplyNot => {
-                let inner: BTreeSet<_> = results.pop().unwrap_or_default().into_iter().collect();
+                let inner: BTreeSet<_> = results.pop().unwrap_or_default().into_iter().collect(); // LOOKUP
                 let complement = unique(lookup.all()?)
                     .into_iter()
                     .filter(|id| !inner.contains(id))
@@ -414,7 +415,7 @@ fn materialize_resolved_ids<L: HolderLookup<E> + ?Sized, E: From<String>>(
     lookup: &L,
     key_check: &dyn HolderLookup<String, Id = String>,
 ) -> Result<Vec<L::Id>, E> {
-    let mut seen_keys = BTreeSet::new();
+    let mut seen_keys = BTreeSet::new(); // LOOKUP
     let mut out = Vec::new();
     for id in resolved_ids {
         if !seen_keys.insert(id.clone()) {
@@ -515,7 +516,7 @@ impl HolderSetLookup for ErasedBridgeLookup<'_> {
 struct ErasedKeyAdapter<'a, L: HolderLookup<E> + ?Sized, E> {
     inner: &'a L,
     registry: Identifier,
-    known_keys: OnceCell<Option<BTreeSet<String>>>,
+    known_keys: OnceCell<Option<BTreeSet<String>>>, // LOOKUP
     _err: std::marker::PhantomData<fn() -> E>,
 }
 
@@ -596,7 +597,7 @@ impl<L: HolderLookup<E> + ?Sized, E: From<String>> HolderLookup<String>
 
 /// `ids` in order, each first occurrence kept.
 fn unique<T: Ord + Clone>(ids: Vec<T>) -> Vec<T> {
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeSet::new(); // LOOKUP
     ids.into_iter()
         .filter(|id| seen.insert(id.clone()))
         .collect()

@@ -4,6 +4,7 @@ use mod_api::{PayloadAccepted, PayloadBytes, PayloadId, PayloadSendError};
 impl ClientGame<'_> {
     pub(in crate::game) fn send_payload_to_server(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         id: &PayloadId,
         bytes: PayloadBytes,
     ) -> Result<PayloadAccepted, PayloadSendError> {
@@ -14,7 +15,7 @@ impl ClientGame<'_> {
             .ok_or(PayloadSendError::Disconnected)?
             .session
             .payload_endpoint();
-        self.queue_current_payload(endpoint, id, bytes)
+        self.queue_current_payload(lp, endpoint, id, bytes)
     }
 
     /// NeoForge's `hasChannel`: the decision `send_payload_to_server` makes on the session's

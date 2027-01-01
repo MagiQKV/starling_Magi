@@ -75,6 +75,11 @@ TYPE_RULES = {
     ("u32", "Result<u32, mod_api::Overanswered>"): lambda e: f"{_paren(e)}.unwrap_or(0)",
     ("[i32; 3]", "&[i32; 3]"): lambda e: f"*{_paren(e)}",
     ("&[i32; 3]", "[i32; 3]"): lambda e: f"&{_paren(e)}",
+    # entity-handle-id-incarnation: "entity.id().get() gives the number".
+    ("u32", "EntityId"): lambda e: f"{_paren(e)}.get()",
+    ("&u32", "&EntityId"): lambda e: f"&{_paren(_strip_ref(e))}.get()",
+    ("Option<u32>", "Option<EntityId>"): lambda e: f"{_paren(e)}.map(|id| id.get())",
+    ("i32", "EntityId"): lambda e: f"{_paren(e)}.wire()",
 }
 
 # Fields Horizon's types had that Sunrise's compute (starling_compat.rs): (type, field) -> the call that reads it.
@@ -169,6 +174,8 @@ NEW_ARGUMENTS = {
     # general-entity-pickable: "Pass false for pickable to keep the old behaviour". Falling Trees 0.5.6, the
     # registry's (26/11), passes 13 arguments to Preview 7's 14 (#preview 02/12).
     ("declare_general_entity", "bool"): "false",
+    # level-roll-loot-luck-8284: "Add a last argument to every roll_loot call: 0.0 means no luck".
+    ("roll_loot", "f32"): "0.0",
 }
 # Sunrise's methods whose new argument also changed what they return: the old call takes the old shape from
 # `sunrise_compat` (tools/android_compat/sunrise_compat.rs), as (method, new argument's type) -> (the trait's
@@ -177,6 +184,40 @@ OLD_SHAPES = {
     # level-clip-collision-context: `CollisionContext::Empty`, and the old `Option<ClipHit>`.
     ("clip", "CollisionContext"): ("clip_as_before", "ClipAsBefore"),
 }
+# Sunrise's methods that lost an argument the old call gives (E0061, "takes 0 arguments but 1"): (method,
+# arguments now, arguments then) -> (the trait's method, the trait).
+FEWER_ARGUMENTS = {
+    ("level", 0, 1): ("level_before", "LevelBefore"),
+}
+# Methods Sunrise removed (E0599): (type, method) -> (the trait's method, the trait, whether the old call gave no
+# host and the new one takes it: `host_near` finds the one in reach).
+GONE_METHODS = {
+    # player-record-and-body-handles: "Replace player.entity() with player.body(host)?.entity()".
+    ("PlayerRef", "entity"): ("entity_before", "EntityBefore", True),
+    # in-place-and-in-transaction-refusals-removed.
+    ("LevelRef", "in_place"): ("in_place_before", "InPlaceBefore", False),
+}
+# Fields Sunrise's structs gained, in a literal written before (E0063): (struct, field) -> what keeps the old
+# behaviour, as the change's record says.
+NEW_FIELDS = {
+    # "empty keeps the top-level `Items`".
+    ("ModContainer", "items_path"): "Vec::new()",
+    # placement-player-rotation-7562: "add `rotation: None` when you construct a player source".
+    ("PlacementSource", "rotation"): "None",
+}
+# Methods Sunrise renamed with the same arguments (E0599): (type, method) -> the new name.
+RENAMED = {
+    # movement-writes: "Rename velocity -> delta_movement and set_velocity -> set_delta_movement on EntityRef".
+    ("EntityRef", "velocity"): "delta_movement",
+    ("EntityRef", "set_velocity"): "set_delta_movement",
+}
+# What a mod called on an entity's id when it was a plain `u32`.
+NUMBER_METHODS = {"to_be_bytes", "to_le_bytes", "to_ne_bytes", "to_string", "wrapping_add", "wrapping_mul", "wrapping_sub",
+                  "rotate_left", "rotate_right", "rem_euclid", "checked_add", "checked_sub", "is_multiple_of"}
+# Functions whose predicate gained the host before its argument (resource-transfer-filter-host: "`|_, r| ...` where it
+# ignores the host").
+HOST_PREDICATES = {"extract_first", "find_extractable_resource", "move_first", "move_first_stacking",
+                   "move_resources", "move_resources_stacking"}
 SUNRISE_COMPAT = Path(__file__).with_name("sunrise_compat.rs")
 
 
@@ -188,6 +229,192 @@ def _missing_argument(diag: dict) -> str:
             return re.sub(r"^(?:[\w]+::)*", "", m.group(1))
     m = re.search(r"argument #\d+ of type `([^`]+)` is missing", json.dumps(diag))
     return re.sub(r"^(?:[\w]+::)*", "", m.group(1)) if m else ""
+
+
+# A host as a mod names one: a variable or field, or a getter of a context (`cx.h()`, `cx.host()`).
+HOST_PATH = r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\(\))?"
+HOST_TYPE = r"(?:Server|Client|Level|LevelWrite)?Host|HostSide|ServerHostAccess|ClientHostAccess"
+
+
+def _masked(source: bytes) -> bytes:
+    """`source` with its comments and strings blanked, each byte in its place, so braces and names in them don't
+    count."""
+    return re.sub(rb'//[^\n]*|/\*.*?\*/|b?"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\'',
+                  lambda m: re.sub(rb"[^\n]", b" ", m.group(0)), source, flags=re.S)
+
+
+def host_near(source: bytes, at: int, end: int) -> str | None:
+    """The host the code around the call at `at..end` uses, as a `&dyn Host` expression, or None: the first argument
+    of the method called on its value, of the calls around it in the same statement, then the enclosing function's
+    host parameter or `let` before the call. The compiler checks the pick: a wrong one doesn't compile."""
+    code = _masked(source)
+    lent = rb"\s*(?:&\s*mut\s*\*|&\s*\*|&\s*mut\s+|&)?\s*(" + HOST_PATH.encode() + rb")\s*[,)]"
+    # `.entity().level(host)`: an entity's methods take the host first. Closing parentheses around it are walked out of
+    # (`host.living(player.entity())?.with_hand_item(host, ..)`).
+    rest = code[end:end + 400]
+    chained = re.match(rb"[\s)?]*\.\s*\w+\s*\(" + lent, rest)
+    named = re.compile(rb"(?:^|[^\w.])((?:\w+\.)*(?:\w*host|h)(?:\(\))?)(?![\w(])")
+    if chained and (named.search(b" " + chained.group(1)) or chained.group(1) in (b"self", b"reads", b"reader", b"server",
+                                                                             b"client")):
+        return f"&*{chained.group(1).decode()}"
+    start = max(code.rfind(c, 0, at) for c in (b";", b"{", b"}")) + 1
+    stop = min((i for i in (code.find(c, end) for c in (b";", b"{")) if i >= 0), default=len(code))
+    # The innermost enclosing function: its `fn` whose body's braces hold the call.
+    fn_at, params = -1, b""
+    for m in re.finditer(rb"\bfn\s+\w+", code[:at]):
+        open_at = code.find(b"(", m.end())
+        # Generics may hold parentheses (`<F: Fn(u8)>`): the parameter list is the one before the body.
+        close = _close(code, open_at)
+        body = code.find(b"{", close)
+        if 0 <= body < at and _close(code, body) > at:
+            fn_at, params = m.start(), code[open_at + 1:close - 1]
+    if fn_at >= 0:
+        # Closures around the call that name a host of their own (`|host, tx|`) shadow the function's.
+        closures = re.findall(rb"\|\s*(?:mut\s+)?(host)\b[^|]*\|", code[fn_at:at])
+        found = re.search(rb"\b(\w+)\s*:\s*&(?:'\w+\s+)?\s*(?:mut\s+)?\(?\s*(?:dyn\s+|impl\s+)?(?:\w+::)*(?:"
+                          + HOST_TYPE.encode() + rb")\b", params)
+        if closures and not (found and found.group(1) == b"host"):
+            return "&*host"
+        if found:
+            return f"&*{found.group(1).decode()}"
+        # A host by a name in the statement, else the last `let host = ..` or use before it in the function.
+        spoken = named.findall(code[start:stop]) or named.findall(code[fn_at:at])
+        if spoken:
+            return f"&*{spoken[-1].decode()}"
+        after = named.search(code[at:_close(code, code.find(b"{", _close(code, code.find(b"(", fn_at))))])
+        if after:
+            return f"&*{after.group(1).decode()}"
+        # A context's own getter (`fn h(&self) -> &dyn ServerHost`) from another of its methods.
+        getter = re.search(rb"\bfn\s+(h|host)\s*\(\s*&self\s*\)\s*->\s*&", code)
+        if getter and re.match(rb"\s*&(?:mut\s+)?self\b", params):
+            return f"&*self.{getter.group(1).decode()}()"
+    return None
+
+
+def raw_id(source: bytes, start: int, end: int) -> int | None:
+    """Where an entity's `.id()` that gave the plain number is read, for an error at `start..end` that met an
+    `EntityId` where the number was (entity-handle-id-incarnation): the byte after the `.id()` that takes `.get()`.
+    In the expression itself, else the nearest before it in the function, a `let id = entity.id();` included."""
+    code = _masked(source)
+    call = re.compile(rb"\.\s*id\(\)(?!\s*\.\s*(?:get|wire)\b)")
+    here = [m.end() for m in call.finditer(code, start, min(len(code), end + 1))]
+    if here:
+        return here[0]
+    line_end = code.find(b"\n", end)
+    opened = code.rfind(b"\nfn ", 0, start), code.rfind(b" fn ", 0, start)
+    before = [m.end() for m in call.finditer(code, max(0, *opened), start)]
+    after = [m.end() for m in call.finditer(code, end, line_end if line_end >= 0 else len(code))]
+    # On the error's own line first (`f.entity == entity.id()`), then behind it.
+    line = code.rfind(b"\n", 0, start) + 1
+    return next((at for at in before[::-1] if at > line), None) or next(iter(after), None) or next(iter(before[::-1]), None)
+
+
+def lent_first(source: bytes, at: int) -> tuple[int, int, int] | None:
+    """For a host lent at `at` inside an argument of a call that also takes the host mutably: that whole argument and
+    the start of its statement, so it can be read before the call. None where the statement can't take a `let` before it
+    (an `else if`, a match arm, a closure's body)."""
+    code = _masked(source)
+    depth, i = 0, at
+    begin = None
+    while i > 0:
+        i -= 1
+        c = code[i:i + 1]
+        if c in (b")", b"]", b"}"):
+            depth += 1
+        elif c in (b"(", b"[", b"{"):
+            if depth:
+                depth -= 1
+                continue
+            if c == b"{":
+                return None
+            first = re.match(rb"\(\s*(?:&\s*mut\s*\*\s*)?(" + HOST_PATH.encode() + rb")\s*,", code[i:i + 200])
+            if first and code[at:at + 200].lstrip(b"&* ").startswith(first.group(1)) and begin is not None:
+                break
+            begin = None
+        elif c == b"," and depth == 0 and begin is None:
+            begin = i + 1
+    else:
+        return None
+    # `begin` is the last comma walked over at the call's own level: the argument that holds `at`.
+    close, j, depth = _close(code, i), begin, 0
+    while j < close - 1:
+        c = code[j:j + 1]
+        if c in (b"(", b"[", b"{"):
+            depth += 1
+        elif c in (b")", b"]", b"}"):
+            depth -= 1
+        elif c == b"," and depth == 0:
+            break
+        j += 1
+    statement = max(code.rfind(c, 0, i) for c in (b";", b"{", b"}")) + 1
+    statement += len(code[statement:]) - len(code[statement:].lstrip())
+    head = code[statement:i]
+    if re.match(rb"else\b", head) or b"=>" in head or b"|" in head or b"&&" in head:
+        return None
+    begin += len(source[begin:j]) - len(source[begin:j].lstrip())
+    return statement, begin, j
+
+
+def codec_field(source: bytes, start: int) -> tuple[str, int, int] | None:
+    """The field of an `AttachmentCodec { encode: .., decode: .. }` literal whose value starts at `start`: its name
+    and where the value ends."""
+    code = _masked(source)
+    field = re.search(rb"\b(encode|decode)\s*:\s*$", code[:start])
+    opened = field and code.rfind(b"AttachmentCodec", 0, field.start())
+    if not field or opened < 0:
+        return None
+    brace = code.find(b"{", opened)
+    if not 0 <= brace < field.start() or _close(code, brace) <= start:
+        return None
+    depth, i = 0, start
+    if code[start:start + 1] == b"|":
+        i = code.find(b"|", start + 1) + 1
+    while i < len(code):
+        c = code[i:i + 1]
+        if c in (b"(", b"[", b"{"):
+            depth += 1
+        elif c in (b")", b"]", b"}"):
+            if not depth:
+                break
+            depth -= 1
+        elif c == b"," and not depth:
+            break
+        i += 1
+    return field.group(1).decode(), start, start + len(source[start:i].rstrip())
+
+
+def codec_value(name: str, value: str) -> str | None:
+    """An `AttachmentCodec`'s function as Sunrise's takes it (attachment-codecs-5085): the context after the value,
+    and `encode` answering `Some` compound (Horizon's always wrote one)."""
+    if not value.startswith("|"):
+        return (f"|value, _| {value}(value).map(Some)" if name == "encode" else f"|saved, _| {value}(saved)")
+    close = value.find("|", 1)
+    given, body = value[1:close].rstrip().rstrip(","), value[close + 1:].strip()
+    if close < 0 or body.startswith("->"):
+        return None
+    if name == "decode":
+        return f"|{given}, _| {body}"
+    return (f"|{given}, _| {{\n    let written: Result<mod_api::Compound, mod_api::AttachmentError> = {body};\n"
+            "    written.map(Some)\n}")
+
+
+def sync_codec(source: bytes, start: int, expr: str) -> str | None:
+    """`.sync(codec)` given the disk's codec: a sync codec that asks it, whole every time as Horizon's was. Its
+    functions capture nothing, so a codec held by a `let` is written in each again."""
+    if not re.fullmatch(r"[\w:]+", expr):
+        return None
+    held = ""
+    if not expr.rsplit("::", 1)[-1].isupper():
+        code = _masked(source)
+        lets = list(re.finditer(rb"\blet\s+" + expr.encode() + rb"\s*=\s*(?:\w+::)*AttachmentCodec\s*\{", code[:start]))
+        if not lets:
+            return None
+        stop = _close(code, lets[-1].end() - 1)
+        if code[stop:stop + 1] != b";":
+            return None
+        held = source[lets[-1].start():stop + 1].decode("utf-8", "replace") + " "
+    return (f"mod_api::AttachmentSyncCodec {{ encode: |value, cx, _| {{ {held}({expr}.encode)(value, cx) }}, "
+            f"decode: |saved, cx| {{ {held}({expr}.decode)(saved, cx) }} }}")
 
 
 def _crate_root(path: Path, folder: Path) -> Path | None:
@@ -213,19 +440,59 @@ def fixes(diagnostics: list[dict], folder: Path, root: Path) -> list[tuple[Path,
 
     shaped = []
     for diag in diagnostics:
-        if (diag.get("code") or {}).get("code") != "E0061":
+        code = (diag.get("code") or {}).get("code")
+        if code not in ("E0061", "E0277", "E0599"):
             continue
         span = _span(diag, folder, root)
         path = span and _inside(span, folder, root)
         if not path:
             continue
-        name = text_of(path)[span["byte_start"]:span["byte_end"]].decode("utf-8", "replace")
-        shape = OLD_SHAPES.get((name, _missing_argument(diag)))
+        source, start, end = text_of(path), span["byte_start"], span["byte_end"]
+        name = source[start:end].decode("utf-8", "replace")
+        shape = host = call = None
+        whole = "{}"
+        if code == "E0277":
+            # `let entity: EntityRef = player.into();`, the player's old `entity()` by another name.
+            call = re.match(rb"\s*\(\s*\)", source[end:])
+            if name != "into" or not call or not re.search(
+                    r"`(?:\w+::)*EntityRef: (?:\w+::)*From<(?:\w+::)*PlayerRef>`", diag["message"]):
+                continue
+            shape = GONE_METHODS[("PlayerRef", "entity")][:2]
+            host = host_near(source, start, end + call.end())
+            if not host:
+                continue
+        elif name == "entity" and re.search(r"named `entity` found for struct `(?:\w+::)*PlayerRef`", diag["message"]) \
+                and (path_form := re.search(rb"(?:\w+::)*PlayerRef::$", source[:start])):
+            # `player.map(PlayerRef::entity)`: the function by its path.
+            shape = GONE_METHODS[("PlayerRef", "entity")][:2]
+            host = host_near(source, path_form.start(), end)
+            if not host or source[end:].lstrip().startswith(b"("):
+                continue
+            start, call, whole = path_form.start(), re.match(rb"", source[end:]), "|player| player.{}"
+        elif code == "E0061":
+            shape = OLD_SHAPES.get((name, _missing_argument(diag)))
+            m = re.search(r"takes (\d+) arguments? but (\d+) arguments? (?:were|was) supplied", diag["message"])
+            if not shape and m:
+                shape = FEWER_ARGUMENTS.get((name, int(m.group(1)), int(m.group(2))))
+        else:
+            m = re.search(r"no method named `(\w+)` found for (?:mutable )?(?:struct|reference) `(?:&(?:mut )?)*"
+                          r"(?:[\w]+::)*(\w+)`", diag["message"])
+            gone = GONE_METHODS.get((m.group(2), m.group(1))) if m and m.group(1) == name else None
+            if gone:
+                shape = gone[:2]
+                call = re.match(rb"\s*\(\s*\)", source[end:])
+                if gone[2]:
+                    host = call and host_near(source, start, end + call.end())
+                    if not host:
+                        continue
         lib = _crate_root(path, folder)
         if not shape or not lib:
             continue
         method, trait = shape
-        edits.append((path, span["byte_start"], span["byte_end"], method))
+        if host:
+            edits.append((path, start, end + call.end(), whole.format(f"{method}({host})")))
+        else:
+            edits.append((path, start, end, method))
         edits.append((path, len(text_of(path)), len(text_of(path)),
                       f"\n#[allow(unused_imports)]\nuse crate::sunrise_compat::{trait} as _;\n"))
         if not (lib.parent / "sunrise_compat.rs").exists():
@@ -249,6 +516,19 @@ def fixes(diagnostics: list[dict], folder: Path, root: Path) -> list[tuple[Path,
             continue
         source = text_of(path)
         expr = source[start:end].decode("utf-8", "replace")
+        if code in ("E0308", "E0593"):
+            at = next((s["byte_start"] for s in diag["spans"] if (s.get("label") or "").startswith("takes 1 argument")
+                       and _inside(s, folder, root) == path), start)
+            field = codec_field(source, at)
+            value = field and codec_value(field[0], source[field[1]:field[2]].decode("utf-8", "replace"))
+            if value and ("CodecContext" in json.dumps(diag) or code == "E0593"):
+                edits.append((path, field[1], field[2], value))
+                continue
+            if code == "E0308" and re.search(r"AttachmentSyncCodec<.*found.*AttachmentCodec<", json.dumps(diag)):
+                value = sync_codec(source, start, expr)
+                if value:
+                    edits.append((path, start, end, value))
+                continue
         # rustc's own fix, where it is sure of it.
         sure = [s for child in diag.get("children", []) for s in child.get("spans", [])
                 if s.get("suggestion_applicability") == "MachineApplicable" and s.get("suggested_replacement") is not None
@@ -277,6 +557,11 @@ def fixes(diagnostics: list[dict], folder: Path, root: Path) -> list[tuple[Path,
                     lhs = source[other["byte_start"]:other["byte_end"]].decode("utf-8", "replace")
                     edits.append((path, other["byte_start"], other["byte_end"], f"{_paren(lhs)}.as_deref()"))
                     edits.append((path, start, end, f"Some({expr})"))
+                continue
+            if not rule and pair and "EntityId" in "".join(pair):
+                at = raw_id(source, start, end)
+                if at:
+                    edits.append((path, at, at, ".get()"))
                 continue
             if rule:
                 new = rule(expr)
@@ -308,6 +593,20 @@ def fixes(diagnostics: list[dict], folder: Path, root: Path) -> list[tuple[Path,
             # and the host is wanted mutably later: the value is kept as its own.
             borrowed = next((s for s in diag["spans"] if "immutable borrow occurs" in (s.get("label") or "")), None)
             if borrowed and _inside(borrowed, folder, root) == path:
+                # The read itself, or a closure that makes it (`player.map(|player| player.entity())`).
+                used = next((s for s in diag["spans"] if "due to use of" in (s.get("label") or "")), borrowed)
+                read = source.find(b"entity_before(", used["byte_start"] - len(b"entity_before(&"), used["byte_end"])
+                if read >= 0:
+                    # `entity.leash_to(host, player.entity())` lends the host to the entity's read inside a call that
+                    # has it: the argument is read just before.
+                    found = lent_first(source, read + len(b"entity_before("))
+                    if found:
+                        statement, begin, stop = found
+                        kept = f"starling_read_{begin}"
+                        value = source[begin:stop].decode("utf-8", "replace").rstrip()
+                        edits.append((path, begin, stop, kept))
+                        edits.append((path, statement, statement, f"let {kept} = {value};\n"))
+                    continue
                 # The host lent to a text read (`x.id(host)`, `player.name(host)`): Sunrise's text borrows the
                 # host where Horizon's was owned, so the read is made owned right there (starling_owned).
                 open_at = source.rfind(b"(", 0, borrowed["byte_start"])
@@ -390,12 +689,55 @@ def fixes(diagnostics: list[dict], folder: Path, root: Path) -> list[tuple[Path,
                 if head:
                     indent, vis = head.group(1).decode(), head.group(2).decode()
                     edits.append((at, line, line, f"{indent}{vis}use {prefix}::{m.group(1)};\n"))
+        elif code == "E0063":
+            # A struct's literal without a field it gained: the field in, first.
+            m = re.search(r"missing fields? (.+) in initializer of `(?:\w+::)*(\w+)", diag["message"])
+            opened = re.match(rb"\s*\{", source[end:])
+            missing = re.findall(r"`(\w+)`", m.group(1)) if m else []
+            if opened and missing and all((m.group(2), f) in NEW_FIELDS for f in missing):
+                given = "".join(f" {f}: {NEW_FIELDS[(m.group(2), f)]}," for f in missing)
+                edits.append((path, end + opened.end(), end + opened.end(), given))
+        elif code == "E0593" and re.search(r"expected to take 2 arguments, but it takes 1", diag["message"]):
+            # The closure is the span that "takes 1 argument"; the helper it is given to is in the main one.
+            closure = next((s for s in diag["spans"] if (s.get("label") or "").startswith("takes 1 argument")), None)
+            if closure and _inside(closure, folder, root) == path and re.match(
+                    rf"(?:\w+::)*(?:{'|'.join(HOST_PREDICATES)})\b|\|", expr):
+                at = closure["byte_start"]
+                opening = source.find(b"|", at, closure["byte_end"])
+                called = re.findall(rb"\b(\w+)\s*\(", source[max(0, at - 300):at])
+                if opening >= 0 and any(name.decode() in HOST_PREDICATES for name in called):
+                    edits.append((path, opening + 1, opening + 1, "_, "))
+        elif code in ("E0277", "E0605") and "EntityId" in diag["message"]:
+            at = raw_id(source, start, end)
+            if at:
+                edits.append((path, at, at, ".get()"))
         elif code == "E0614" and expr.startswith("*"):
             # `*pos` where `pos` is a value now.
             edits.append((path, start, end, expr[1:]))
         elif code == "E0599":
             m = re.search(r"no method named `(\w+)` found for (?:type|reference|mutable reference|struct|enum) `([^`]+)`",
                           diag["message"])
+            if m and re.fullmatch(r"&?(?:\w+::)*EntityId", m.group(2)) and m.group(1) in NUMBER_METHODS:
+                # A number's method on what is an `EntityId` now.
+                dot = source.rfind(b".", 0, start)
+                edits.append((path, dot, dot, ".get()"))
+                continue
+            kind = re.sub(r"^(?:&(?:mut )?)*(?:\w+::)*", "", m.group(2)) if m else ""
+            if m and m.group(1) == expr and (kind, expr) in RENAMED:
+                edits.append((path, start, end, RENAMED[(kind, expr)]))
+                continue
+            if expr in ("is_none_or", "is_some_and") and re.search(r"found for reference `&(?:\w+::)*ItemStack`",
+                                                                  diag["message"]):
+                # should-cause-reequip-animation-slot: `event.old` is the stack itself, no longer an `Option`.
+                read = re.search(rb"\b\w+\.old\s*\.\s*$", source[:start])
+                if read:
+                    stop = read.start() + len(read.group(0).rstrip().rstrip(b".").rstrip())
+                    edits.append((path, read.start(), stop, f"Some({source[read.start():stop].decode()})"))
+                continue
+            if m and m.group(1) == "get" and m.group(2) == "u32" and source[start - 1:end + 2] == b".get()":
+                # Its `.id()` took the `.get()` in the same round (`raw_id`).
+                edits.append((path, start - 1, end + 2, ""))
+                continue
             if m and m.group(1) in GONE_OPTION_METHODS and PLAIN.fullmatch(m.group(2).lstrip("&")):
                 # The span is the method's name: drop `.name(...)` (its arguments were the old default).
                 dot = source.rfind(b".", 0, start)

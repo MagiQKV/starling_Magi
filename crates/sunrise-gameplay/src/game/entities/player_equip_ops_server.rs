@@ -4,15 +4,21 @@ use sunrise_gameplay_common::game::player_equip::ARMOR;
 use sunrise_items::items::ItemStack;
 
 impl ServerGame<'_> {
-    pub(in crate::game) fn server_player_equipped(&mut self, slot: &str, new: Option<&ItemStack>) {
-        if self.common.spectator() {
+    pub(in crate::game) fn server_player_equipped(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        slot: &str,
+        new: Option<&ItemStack>,
+    ) {
+        if self.common.spectator(&lp.common) {
             return;
         }
-        let Some(at) = self
+        let Some(at) = lp
             .common
+            .pl
             .player
             .as_ref()
-            .filter(|_| self.acting_in_level_in_place())
+            .filter(|_| self.acting_in_level_in_place(lp))
             .map(|p| p.position)
         else {
             return;
@@ -41,8 +47,8 @@ impl ServerGame<'_> {
             } else {
                 "minecraft:unequip"
             };
-            let ctx = self.player_context(None);
-            self.post_game_event(event, at, ctx);
+            let ctx = self.player_context(lp, None);
+            self.post_game_event(lp, event, at, ctx);
         }
     }
 }

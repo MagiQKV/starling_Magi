@@ -13,13 +13,13 @@ use crate::{
     registry::{BlockRegistry, BlockStateId},
 };
 use std::{
-    collections::HashMap,
     io,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
 };
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::geometry::{Aabb, Axis, Direction, Vec3, VoxelShape};
 
 #[derive(Clone, Copy, Debug)]
@@ -86,8 +86,8 @@ impl<E: std::error::Error + 'static> std::error::Error for CollisionQueryError<E
 
 pub struct BlockCollisionRegistry<'r> {
     cached: Arc<CachedCollisionRegistry<'r>>,
-    dynamic: HashMap<BlockStateId, DynamicSupport>,
-    contextual: HashMap<BlockStateId, ContextualRule>,
+    dynamic: FxHashMap<BlockStateId, DynamicSupport>, // LOOKUP
+    contextual: FxHashMap<BlockStateId, ContextualRule>, // LOOKUP
     /// The scan metadata the registry was built with.
     base_flags: Vec<u8>,
     /// What a scan reads: `base_flags` with the states whose parts answer collision queries
@@ -104,8 +104,8 @@ enum ContextualRule {
 }
 impl<'r> BlockCollisionRegistry<'r> {
     pub fn new(cached: Arc<CachedCollisionRegistry<'r>>) -> io::Result<Self> {
-        let mut dynamic = HashMap::new();
-        let mut contextual = HashMap::new();
+        let mut dynamic = FxHashMap::default(); // LOOKUP
+        let mut contextual = FxHashMap::default(); // LOOKUP
         let mut scan_flags = Vec::with_capacity(cached.registry().len());
         for index in 0..cached.registry().len() {
             let id = BlockStateId(index as u32);

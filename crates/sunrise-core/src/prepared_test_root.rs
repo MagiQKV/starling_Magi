@@ -3,13 +3,15 @@
 
 #[cfg(any(test, feature = "test-support"))]
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
 #[cfg(any(test, feature = "test-support"))]
-use sunrise_core::prepared_test_support::{require_current_stamp, require_inputs};
+use sunrise_core::{
+    fast_hash::FxHashSet,
+    prepared_test_support::{require_current_stamp, require_inputs},
+};
 
 // Read by `sunrise-gameplay-common`'s test resource cache; every other target that includes this
 // file with `#[path]` leaves it unused.
@@ -37,7 +39,7 @@ pub(crate) fn prepared_root(needs: &[&[&str]]) -> PathBuf {
                 .join(sunrise_core::VANILLA_VERSION)
         });
     if root.is_dir() {
-        static VERIFIED_ROOTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        static VERIFIED_ROOTS: OnceLock<Mutex<FxHashSet<PathBuf>>> = OnceLock::new(); // LOOKUP
         let verified = VERIFIED_ROOTS.get_or_init(Default::default);
         let known = verified.lock().unwrap().contains(&root);
         if !known {

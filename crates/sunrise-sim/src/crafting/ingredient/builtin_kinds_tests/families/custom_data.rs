@@ -215,7 +215,7 @@ fn custom_data_component_recipes_decode_and_match() {
                 stack
                     .custom_data()
                     .unwrap()
-                    .get(&"unknown".into())
+                    .get_str("unknown")
                     .unwrap()
                     .clone(),
             ),
@@ -228,7 +228,7 @@ fn custom_data_component_recipes_decode_and_match() {
                 stack
                     .custom_data()
                     .unwrap()
-                    .get(&"unknown".into())
+                    .get_str("unknown")
                     .unwrap()
                     .clone(),
             ),

@@ -6,7 +6,7 @@ use sunrise_gameplay_common::game::api_values::{
 };
 use sunrise_items::equipment::{BODY, Equipment, SADDLE};
 use sunrise_items::items::ItemStack;
-use sunrise_sim::lan::guest::Guest;
+use sunrise_sim::lan::PlayerPartsRef;
 
 /// `LivingEntity.equipmentHasChanged` negated: exact stack equality including per-stack
 /// instance identity components (unlike `ItemStack::matches`, which ignores them for merging).
@@ -17,22 +17,29 @@ pub(in crate::game) fn equipment_stack_matches(
     now == prev
 }
 
-pub(in crate::game) fn guest_equipment_slot(g: &Guest, slot: EquipmentSlot) -> Option<&ItemStack> {
+pub(in crate::game) fn guest_equipment_slot<'a>(
+    player: PlayerPartsRef<'a>,
+    slot: EquipmentSlot,
+) -> Option<&'a ItemStack> {
+    let items = player.items;
     match slot {
-        EquipmentSlot::MainHand => g.inventory.get(g.selected)?.as_ref(),
-        EquipmentSlot::OffHand => g.offhand.as_ref(),
-        EquipmentSlot::Feet => g.armor[3].as_ref(),
-        EquipmentSlot::Legs => g.armor[2].as_ref(),
-        EquipmentSlot::Chest => g.armor[1].as_ref(),
-        EquipmentSlot::Head => g.armor[0].as_ref(),
-        EquipmentSlot::Body => g.equipment[BODY].as_ref(),
-        EquipmentSlot::Saddle => g.equipment[SADDLE].as_ref(),
+        EquipmentSlot::MainHand => player.main_hand(),
+        EquipmentSlot::OffHand => items.offhand.as_ref(),
+        EquipmentSlot::Feet => items.armor[3].as_ref(),
+        EquipmentSlot::Legs => items.armor[2].as_ref(),
+        EquipmentSlot::Chest => items.armor[1].as_ref(),
+        EquipmentSlot::Head => items.armor[0].as_ref(),
+        EquipmentSlot::Body => items.equipment[BODY].as_ref(),
+        EquipmentSlot::Saddle => items.equipment[SADDLE].as_ref(),
     }
 }
 
-pub(in crate::game) fn guest_equipment_changed(g: &Guest, last: Option<&Equipment>) -> bool {
+pub(in crate::game) fn guest_equipment_changed(
+    player: PlayerPartsRef<'_>,
+    last: Option<&Equipment>,
+) -> bool {
     EquipmentSlot::ALL.into_iter().any(|slot| {
-        let current = guest_equipment_slot(g, slot);
+        let current = guest_equipment_slot(player, slot);
         let prev = last.and_then(|last| last[slot as usize].as_ref());
         !equipment_stack_matches(current, prev)
     })
@@ -90,6 +97,7 @@ impl ServerGame<'_> {
     /// cloning stacks or encoding component patches.
     pub(in crate::game) fn dispatch_living_equipment_change(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         entity: LivingRef,
         slot: EquipmentSlot,
         from: Option<&ItemStack>,
@@ -102,12 +110,15 @@ impl ServerGame<'_> {
         let from_view =
             from_metadata.map(|metadata| ItemStackView::resident(metadata, &project_from));
         let to_view = to_metadata.map(|metadata| ItemStackView::resident(metadata, &project_to));
-        self.native_living_equipment_change(mod_api::__private::LivingEquipmentChangeCall {
-            entity,
-            slot,
-            from: from_view,
-            to: to_view,
-        });
+        self.native_living_equipment_change(
+            lp,
+            mod_api::__private::LivingEquipmentChangeCall {
+                entity,
+                slot,
+                from: from_view,
+                to: to_view,
+            },
+        );
     }
 }
 

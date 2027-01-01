@@ -35,15 +35,15 @@ pub fn relative(pos: [i32; 3], face: sunrise_core::geometry::Direction) -> [i32;
 impl crate::game::CommonGame<'_> {
     /// `MultiPlayerGameMode.isSpectator()` on a client; `ServerPlayer.isSpectator()` on a server.
     #[inline(always)]
-    pub fn spectator(&self) -> bool {
-        self.mode == GameMode::Spectator
+    pub fn spectator(&self, lp: &crate::game::CommonTurn) -> bool {
+        lp.pl.mode == GameMode::Spectator
     }
     /// `MultiPlayerGameMode.hasMissTime()` (`!localPlayerMode.isCreative()`).
-    pub fn has_miss_time(&self) -> bool {
-        self.mode != GameMode::Creative
+    pub fn has_miss_time(&self, lp: &crate::game::CommonTurn) -> bool {
+        lp.pl.mode != GameMode::Creative
     }
-    pub fn mode_id(&self) -> i32 {
-        self.mode.id()
+    pub fn mode_id(&self, lp: &crate::game::CommonTurn) -> i32 {
+        lp.pl.mode.id()
     }
     /// A `HolderSet<Block>` entry: a block id or a `#tag`.
     pub(in crate::game) fn block_in_holder_set(&self, entry: &str, block: &str) -> bool {
@@ -63,45 +63,65 @@ impl crate::game::CommonGame<'_> {
 
 pub trait GameModeCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// `AbstractClientPlayer.gameMode()` on a client (`PlayerInfo.getGameMode()`), or `self.mode` on a server.
-    fn player_info_game_mode(&self) -> Option<GameMode> {
-        self.side_player_info_game_mode()
+    fn player_info_game_mode(&self, lp: &crate::game::Turn<Self::TurnSide>) -> Option<GameMode> {
+        self.side_player_info_game_mode(lp)
     }
     /// `Player.isSpectator()`: reads `PlayerInfo` on a client and `self.mode` on a server.
-    fn own_player_is_spectator(&self) -> bool {
-        self.player_info_game_mode() == Some(GameMode::Spectator)
+    fn own_player_is_spectator(&self, lp: &crate::game::Turn<Self::TurnSide>) -> bool {
+        self.player_info_game_mode(lp) == Some(GameMode::Spectator)
     }
     /// `Player.isCreative()`: reads `PlayerInfo` on a client and `self.mode` on a server.
-    fn own_player_is_creative(&self) -> bool {
-        self.player_info_game_mode() == Some(GameMode::Creative)
+    fn own_player_is_creative(&self, lp: &crate::game::Turn<Self::TurnSide>) -> bool {
+        self.player_info_game_mode(lp) == Some(GameMode::Creative)
     }
     /// `Abilities.mayBuild`.
-    fn may_build(&self) -> bool {
-        self.side_may_build()
+    fn may_build(&self, lp: &crate::game::Turn<Self::TurnSide>) -> bool {
+        self.side_may_build(lp)
     }
     /// `Abilities.instabuild`. A client reads its live `Remote::abilities`.
-    fn instabuild(&self) -> bool {
-        self.side_instabuild()
+    fn instabuild(&self, lp: &crate::game::Turn<Self::TurnSide>) -> bool {
+        self.side_instabuild(lp)
     }
     /// `Player.getAbilities`; Paper `Player#getAllowFlight/isFlying/getFlySpeed/getWalkSpeed`.
-    fn player_abilities(&self, player: PlayerRef) -> Option<PlayerAbilities> {
-        self.side_player_abilities(player)
+    fn player_abilities(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<PlayerAbilities> {
+        self.side_player_abilities(lp, player)
     }
     /// `ItemStack.canBreakBlockInAdventureMode` / `canPlaceOnBlockInAdventureMode` for the main hand.
-    fn adventure_predicate(&self, component: &str, pos: [i32; 3]) -> bool {
-        self.held()
-            .is_some_and(|stack| self.stack_adventure_predicate(stack, component, pos))
+    fn adventure_predicate(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        component: &str,
+        pos: [i32; 3],
+    ) -> bool {
+        self.held(&lp.common)
+            .is_some_and(|stack| self.stack_adventure_predicate(lp, stack, component, pos))
     }
     /// `adventure_predicate` for any `stack`, not only the main hand's.
-    fn stack_adventure_predicate(&self, stack: &ItemStack, component: &str, pos: [i32; 3]) -> bool {
+    fn stack_adventure_predicate(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        stack: &ItemStack,
+        component: &str,
+        pos: [i32; 3],
+    ) -> bool {
         let Some(tag) = stack.data().and_then(|d| d.other(component)) else {
             return false;
         };
-        self.adventure_predicate_at(tag, pos)
+        self.adventure_predicate_at(lp, tag, pos)
     }
     /// Supported block/state/NBT portion of `AdventureModePredicate.test`.
-    fn adventure_predicate_at(&self, tag: &sunrise_core::nbt::Tag, pos: [i32; 3]) -> bool {
+    fn adventure_predicate_at(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        tag: &sunrise_core::nbt::Tag,
+        pos: [i32; 3],
+    ) -> bool {
         use sunrise_core::nbt::Tag;
-        let state = self.world.block(pos[0], pos[1], pos[2]);
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let name = &self.res.facts().get(state).name;
         let properties = self
             .pack
@@ -155,12 +175,12 @@ pub trait GameModeCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                     .is_ok_and(|(pattern, _)| {
                         sunrise_game_data::nbt_path::compare_nbt(
                             &pattern,
-                            self.side_block_entity_nbt(pos).as_ref(),
+                            self.side_block_entity_nbt(lp, pos).as_ref(),
                         )
                     }),
                 Some(pattern @ Tag::Compound(_)) => sunrise_game_data::nbt_path::compare_nbt(
                     pattern,
-                    self.side_block_entity_nbt(pos).as_ref(),
+                    self.side_block_entity_nbt(lp, pos).as_ref(),
                 ),
                 Some(_) => false,
             };
@@ -172,23 +192,36 @@ pub trait GameModeCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         }
     }
     /// `Player.blockActionRestricted` for the block at `pos`.
-    fn block_action_restricted(&self, pos: [i32; 3]) -> bool {
-        if self.spectator() {
+    fn block_action_restricted(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        pos: [i32; 3],
+    ) -> bool {
+        if self.spectator(&lp.common) {
             return true;
         }
-        !self.may_build() && !self.can_break_in_adventure(pos)
+        !self.may_build(lp) && !self.can_break_in_adventure(lp, pos)
     }
     /// `ItemStack.canBreakBlockInAdventureMode`.
-    fn can_break_in_adventure(&self, pos: [i32; 3]) -> bool {
-        self.adventure_predicate("minecraft:can_break", pos)
+    fn can_break_in_adventure(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        pos: [i32; 3],
+    ) -> bool {
+        self.adventure_predicate(lp, "minecraft:can_break", pos)
     }
     /// `ItemStack.useOn` in adventure mode (`Player.mayUseItemAt`).
-    fn can_place_on_in_adventure(&self, clicked: [i32; 3]) -> bool {
-        self.adventure_predicate("minecraft:can_place_on", clicked)
+    fn can_place_on_in_adventure(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        clicked: [i32; 3],
+    ) -> bool {
+        self.adventure_predicate(lp, "minecraft:can_place_on", clicked)
     }
     /// `Player.mayUseItemAt(pos, face, stack)`.
     fn may_use_item_at(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         may_build: bool,
         pos: [i32; 3],
         face: sunrise_core::geometry::Direction,
@@ -196,6 +229,7 @@ pub trait GameModeCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     ) -> bool {
         may_build
             || self.stack_adventure_predicate(
+                lp,
                 stack,
                 "minecraft:can_place_on",
                 relative(pos, face.opposite()),
@@ -206,8 +240,8 @@ pub trait GameModeCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         self.side_apply_item_splash(splash);
     }
     /// `Level.getMinY`: the current dimension type's minimum y.
-    fn level_min_y(&self) -> i32 {
-        self.side_level_min_y()
+    fn level_min_y(&self, lp: &crate::game::Turn<Self::TurnSide>) -> i32 {
+        self.side_level_min_y(lp)
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> GameModeCommonGameExt1<'__sg> for G {}

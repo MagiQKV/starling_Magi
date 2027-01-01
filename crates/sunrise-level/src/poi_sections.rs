@@ -27,7 +27,7 @@ pub struct PoiSections<T> {
     sections: Mutex<Lists<T>>,
 }
 struct Lists<T> {
-    by_column: FxHashMap<(i32, i32), Vec<Option<Cached<T>>>>,
+    by_column: FxHashMap<(i32, i32), Vec<Option<Cached<T>>>>, // LOOKUP
     /// How many section lists are kept, and the count above which the lists
     /// of sections no longer resident are dropped.
     len: usize,
@@ -66,6 +66,7 @@ impl<T: Copy> Lists<T> {
     /// Drops the lists of sections no longer resident.
     fn prune(&mut self) {
         let mut len = 0;
+        // ORDER-FREE: retain sums the kept counts
         self.by_column.retain(|_, lists| {
             for c in lists.iter_mut() {
                 if c.as_ref().is_some_and(|c| c.section.strong_count() == 0) {

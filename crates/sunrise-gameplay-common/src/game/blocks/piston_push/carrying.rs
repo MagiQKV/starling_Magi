@@ -93,8 +93,8 @@ pub fn upright_tilt_clearance(
 pub trait CarryingGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Carries bodies on colliders that moved this tick, then shoves bodies in the path of a
     /// moving or turning collider. `start` is the colliders as the tick began. Dispatched by role.
-    fn carry_pass(&mut self, start: &Prepared) {
-        self.side_carry_pass(start);
+    fn carry_pass(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>, start: &Prepared) {
+        self.side_carry_pass(lp, start);
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> CarryingGameExt1<'__sg> for G {}

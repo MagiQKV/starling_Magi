@@ -1,11 +1,14 @@
 //! `Mob.playStepSound` and its overrides: the species' own footstep, or the block
 //! sound at 15%, and the block sound ids the facts carry.
-use super::{Mob, MobWorld, Species};
+use super::{Mob, MobSyncedRef, MobWorld, Species};
+use crate::store::base::{BaseFlags, EntityBase};
 use std::borrow::Cow;
 
 /// `playStepSound`: the species' footstep, or the block's step sound at 15%.
 pub fn inherited_step_sound(
     m: &Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
     w: &MobWorld,
     pos: [i32; 3],
     state: sunrise_world::registry::BlockStateId,
@@ -29,27 +32,27 @@ pub fn inherited_step_sound(
         | S::ZombieNautilus => None,
         S::Armadillo => quiet("entity.armadillo.step"),
         S::Pig => {
-            if let Some(sound) = super::pig_sound(m, w.variant_tables(), "step") {
+            if let Some(sound) = super::pig_sound(m, synced, w.variant_tables(), "step") {
                 Some((Cow::Owned(sound.to_owned()), 0.15, 1.0))
             } else {
                 quiet("entity.pig.step")
             }
         }
         S::Cow => {
-            if let Some(sound) = super::cow_sound(m, w.variant_tables(), "step") {
+            if let Some(sound) = super::cow_sound(m, synced, w.variant_tables(), "step") {
                 Some((Cow::Owned(sound.to_owned()), 0.15, 1.0))
             } else {
                 quiet("entity.cow.step")
             }
         }
         S::Chicken => {
-            if let Some(sound) = super::chicken_sound(m, w.variant_tables(), "step") {
+            if let Some(sound) = super::chicken_sound(m, synced, w.variant_tables(), "step") {
                 Some((Cow::Owned(sound.to_owned()), 0.15, 1.0))
             } else {
                 quiet("entity.chicken.step")
             }
         }
-        S::Wolf => super::wolf_sound(m, w.variant_tables(), "step")
+        S::Wolf => super::wolf_sound(m, synced, w.variant_tables(), "step")
             .map(|sound| (Cow::Owned(sound.to_owned()), 0.15, 1.0)),
         S::Mooshroom => quiet("entity.cow.step"),
         S::Llama | S::TraderLlama => quiet("entity.llama.step"),
@@ -108,14 +111,14 @@ pub fn inherited_step_sound(
             1.0,
             1.0,
         )),
-        S::Strider if m.fluids.in_lava => {
+        S::Strider if base.flags.contains(BaseFlags::IN_LAVA) => {
             Some((Cow::Borrowed("entity.strider.step_lava"), 1.0, 1.0))
         }
         S::Strider => Some((Cow::Borrowed("entity.strider.step"), 1.0, 1.0)),
         S::Warden => Some((Cow::Borrowed("entity.warden.step"), 10.0, 1.0)),
         _ => {
             // Entity.playStepSound: the block's sound type, as its parts answer.
-            let sounds = w.block_sound_type(m, pos, state, mod_api::BlockSoundCause::Step);
+            let sounds = w.block_sound_type(m, base, pos, state, mod_api::BlockSoundCause::Step);
             let step = Cow::Owned(sounds.step.as_str().to_owned());
             Some((step, sounds.volume * 0.15, sounds.pitch))
         }
@@ -149,10 +152,10 @@ mod tests {
             |w, types| {
                 let stepped = |body: Option<&str>| {
                     let kind = Arc::new(types.types["minecraft:sulfur_cube"].clone());
-                    let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                    let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
                     m.extra.set_body(body.map(Into::into));
                     let state = w.world.block(0, 63, 0);
-                    inherited_step_sound(&m, w, [0, 63, 0], state)
+                    inherited_step_sound(&m.mob, &m.base, m.synced.read(), w, [0, 63, 0], state)
                 };
                 assert_eq!(stepped(Some("minecraft:stone")), None, "loaded");
                 let empty = stepped(None);

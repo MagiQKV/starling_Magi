@@ -174,7 +174,7 @@ pub const MINECART_IMPROVEMENTS: &str = "minecraft:minecart_improvements";
 #[derive(Debug, PartialEq)]
 pub struct RuleRegistry {
     rules: Vec<Rule>,
-    by_name: BTreeMap<String, usize>,
+    by_name: BTreeMap<String, usize>, // LOOKUP
     categories: Vec<String>,
 }
 /// Failure while validating declarations collected from all mods.
@@ -268,7 +268,7 @@ impl RuleRegistry {
     }
     /// All registered IDs in lexical order, independent of their rule slots.
     pub fn registry_ids(&self) -> impl Iterator<Item = &str> {
-        self.by_name.keys().map(String::as_str)
+        self.by_name.keys().map(String::as_str) // ORDER-FREE: sorted keys
     }
     fn available_rule_slots(
         &self,

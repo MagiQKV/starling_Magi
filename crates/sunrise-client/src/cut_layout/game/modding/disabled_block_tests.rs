@@ -319,22 +319,25 @@ pub(crate) mod tests {
                 std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
             let root = sunrise_gameplay_common::game::mods::content_root(&base, &sources).unwrap();
             fixture::with_game_at(root.prepared().to_owned(), |game| {
-                game.options.dedicated = Some(Vec::new());
-                game.native_level_opened(Dim::Overworld);
-                for x in -1..=1 {
-                    for z in -1..=1 {
-                        let mut chunk = Chunk::empty(x, z);
-                        chunk.lit = true;
-                        game.world.chunks.insert((x, z), Arc::new(chunk));
+                let state = game.with_turn(|game, lp| {
+                    game.options.dedicated = Some(Vec::new());
+                    game.native_level_opened(lp, Dim::Overworld);
+                    for x in -1..=1 {
+                        for z in -1..=1 {
+                            let mut chunk = Chunk::empty(x, z);
+                            chunk.lit = true;
+                            lp.common.lv.world.chunks.insert((x, z), Arc::new(chunk));
+                        }
                     }
-                }
-                let state = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("inert_test:machine")
-                    .unwrap();
-                game.world.set(POS.x, POS.y, POS.z, state).unwrap();
+                    let state = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("inert_test:machine")
+                        .unwrap();
+                    lp.common.lv.world.set(POS.x, POS.y, POS.z, state).unwrap();
+                    state
+                });
                 test(game, state, &probe);
             });
         });
@@ -346,13 +349,14 @@ pub(crate) mod tests {
         with_inert_block(
             "cut_layout::game::server_side::disabled_block_tests::tests::reenabled_owner_resumes_held_scheduled_tick",
             |game, state, probe| {
-                game.server.chunk_ticking.tickets.update(Some(
+                game.with_turn(|game, lp| {
+                lp.lv.chunk_ticking.tickets.update(Some(
                     sunrise_sim::ticket_levels::Sources {
                         forced: vec![(0, 0)],
                         ..Default::default()
                     },
                 ));
-                game.with_level(|_, _, ticks| {
+                game.with_level(lp, |_, _, ticks| {
                     ticks
                         .add_chunk(POS.chunk(), Default::default(), Default::default())
                         .unwrap();
@@ -364,13 +368,13 @@ pub(crate) mod tests {
                     ]
                 };
                 for stepped in [false, true] {
-                    let tick = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
+                    let tick = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
                         if stepped {
-                            game.tick_scheduled().unwrap();
+                            game.tick_scheduled(lp).unwrap();
                         } else {
-                            game.with_level(|b, level, ticks| b.tick_scheduled(level, ticks));
+                            game.with_level(lp, |b, level, ticks| b.tick_scheduled(level, ticks));
                         }
-                        assert_eq!(game.world.block(POS.x, POS.y, POS.z), state);
+                        assert_eq!(lp.common.lv.world.block(POS.x, POS.y, POS.z), state);
                     };
                     for (part, prefix_enabled) in [true, false].into_iter().enumerate() {
                         assert!(mod_api::__private::set_mod_enabled(
@@ -378,7 +382,7 @@ pub(crate) mod tests {
                             prefix_enabled
                         ));
                         let before = calls();
-                        game.with_level(|b, level, ticks| {
+                        game.with_level(lp, |b, level, ticks| {
                             ticks.schedule_block(
                                 level.game_time(),
                                 POS,
@@ -389,18 +393,19 @@ pub(crate) mod tests {
                         });
                         assert!(mod_api::__private::set_mod_enabled("inert_test", false));
                         for _ in 0..3 {
-                            tick(game);
+                            tick(game, lp);
                             assert_eq!(calls(), before, "no Part runs while the owner is off");
                         }
                         assert!(mod_api::__private::set_mod_enabled("inert_test", true));
                         let mut expected = before;
                         expected[part] += 1;
-                        tick(game);
+                        tick(game, lp);
                         assert_eq!(calls(), expected);
-                        tick(game);
+                        tick(game, lp);
                         assert_eq!(calls(), expected, "the held tick runs exactly once");
                     }
                 }
+            })
             },
         );
     }
@@ -411,6 +416,7 @@ pub(crate) mod tests {
         with_inert_block(
             "cut_layout::game::server_side::disabled_block_tests::tests::disabled_hydration_holds_farmland_until_the_owner_returns",
             |game, _, _| {
+                game.with_turn(|game, lp| {
                 let registry = game.pack.assets.registry;
                 let state = |id| registry.default_state(id).unwrap();
                 let (air, dirt, water, lava) = (
@@ -421,68 +427,68 @@ pub(crate) mod tests {
                 );
                 let dry = state("inert_test:farmland");
                 let control = state("inert_test:unsubscribed_farmland");
-                let [two, three, wet] = game.with_level(|b, _, _| {
+                let [two, three, wet] = game.with_level(lp, |b, _, _| {
                     [2, 3, 7].map(|moisture| b.table.set_int(dry, b.props.moisture, moisture))
                 });
                 let fluid_pos = POS.offset(2, 0, 0);
-                let tick = |game: &mut sunrise_gameplay::game::ServerGame<'_>, initial, fluid| {
-                    game.with_level(|b, level, ticks| {
+                let tick = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn, initial, fluid| {
+                    game.with_level(lp, |b, level, ticks| {
                         level.set_raw(POS, initial);
                         level.set_raw(fluid_pos, fluid);
                         b.random_tick(level, ticks, POS);
                         level.block_state(POS)
                     })
                 };
-                let level = game.level(game.dim.id()).unwrap();
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
                 let at = [POS.x, POS.y, POS.z];
-                assert!(level.set_weather_levels(game, 0.0, 0.0));
+                assert!(level.set_weather_levels(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0.0, 0.0));
 
                 assert!(mod_api::__private::set_mod_enabled("inert_test", false));
                 // The later Part accepts lava, but the disabled owner precedes it.
-                assert_eq!(tick(game, three, lava), three);
-                assert_eq!(tick(game, dry, lava), dry);
-                assert_eq!(tick(game, dry, air), dry);
-                assert_eq!(tick(game, control, lava), dirt);
+                assert_eq!(tick(game, lp, three, lava), three);
+                assert_eq!(tick(game, lp, dry, lava), dry);
+                assert_eq!(tick(game, lp, dry, air), dry);
+                assert_eq!(tick(game, lp, control, lava), dirt);
                 assert_eq!(
-                    tick(game, dry, water),
+                    tick(game, lp, dry, water),
                     wet,
                     "the earlier enabled Part can answer"
                 );
                 let ticket = level
-                    .add_water_ticket(game, at, [POS.x + 1, POS.y + 1, POS.z + 1])
+                    .add_water_ticket(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, at, [POS.x + 1, POS.y + 1, POS.z + 1])
                     .unwrap();
                 assert_eq!(
-                    tick(game, three, lava),
+                    tick(game, lp, three, lava),
                     wet,
                     "the ticket wets held farmland even when the earlier Part does not accept the fluid"
                 );
                 assert!(mod_api::__private::set_mod_enabled("enabled_prefix", false));
                 assert_eq!(
-                    tick(game, three, air),
+                    tick(game, lp, three, air),
                     wet,
                     "a water ticket waters it even without fluid"
                 );
-                assert!(ticket.remove(game));
-                assert_eq!(tick(game, dry, water), dry);
+                assert!(ticket.remove(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }));
+                assert_eq!(tick(game, lp, dry, water), dry);
 
                 game.install_live_features();
                 let plains = game.res.biomes().id("minecraft:plains");
                 let mut chunk = Chunk::empty(0, 0);
-                for qy in 0..game.world.shape.height / 4 {
+                for qy in 0..lp.common.lv.world.shape.height / 4 {
                     for qx in 0..4 {
                         for qz in 0..4 {
                             chunk.set_biome_cell(qx, qy, qz, plains);
                         }
                     }
                 }
-                game.world.chunks.insert((0, 0), Arc::new(chunk));
-                assert!(level.set_weather_levels(game, 1.0, 0.0));
+                lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+                assert!(level.set_weather_levels(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 1.0, 0.0));
                 assert_eq!(
-                    level.is_raining_at(game, [POS.x, POS.y + 1, POS.z]),
+                    level.is_raining_at(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }, [POS.x, POS.y + 1, POS.z]),
                     Some(true)
                 );
                 assert_eq!(
-                    tick(game, three, air),
+                    tick(game, lp, three, air),
                     three,
                     "rain does not wet held farmland"
                 );
@@ -492,11 +498,12 @@ pub(crate) mod tests {
                     false
                 ));
                 assert!(mod_api::__private::set_mod_enabled("inert_test", true));
-                assert_eq!(tick(game, three, air), wet, "rain wets unheld farmland");
-                assert!(level.set_weather_levels(game, 0.0, 0.0));
-                assert_eq!(tick(game, dry, lava), wet);
-                assert_eq!(tick(game, three, air), two);
-                assert_eq!(tick(game, dry, air), dirt);
+                assert_eq!(tick(game, lp, three, air), wet, "rain wets unheld farmland");
+                assert!(level.set_weather_levels(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, 0.0, 0.0));
+                assert_eq!(tick(game, lp, dry, lava), wet);
+                assert_eq!(tick(game, lp, three, air), two);
+                assert_eq!(tick(game, lp, dry, air), dirt);
+            });
             },
         );
     }
@@ -507,68 +514,71 @@ pub(crate) mod tests {
         with_inert_block(
             "cut_layout::game::server_side::disabled_block_tests::tests::disabled_blocks_survive_piston_pushes_without_authorizing_placement",
             |game, _, _| {
-                let base = BlockPos::new(3, 70, 5);
-                let registry = &game.pack.assets.registry;
-                let piston = registry
-                    .resolve(&sunrise_world::chunk::BlockState {
-                        name: "minecraft:piston".into(),
-                        properties: [
-                            ("facing".into(), "east".into()),
-                            ("extended".into(), "false".into()),
-                        ]
-                        .into(),
-                    })
-                    .unwrap();
-                let state = |name| registry.default_state(name).unwrap();
-                let moving = state("minecraft:moving_piston");
-                let redstone = state("minecraft:redstone_block");
-                let cases = [
-                    (CARPET, "minecraft:stone", "minecraft:air"),
-                    ("inert_test:plant", "minecraft:dirt", "minecraft:stone"),
-                    ("inert_test:plant", "minecraft:dirt", "inert_test:soil"),
-                ]
-                .map(|(block, source, target)| {
-                    (target, state(block), state(source), state(target))
-                });
-                game.server.chunk_ticking.tickets.update(Some(
-                    sunrise_sim::ticket_levels::Sources {
-                        forced: vec![(0, 0)],
-                        ..Default::default()
-                    },
-                ));
-                game.with_level(|b, level, ticks| {
-                    ticks.add_empty_chunk(base.chunk()).unwrap();
-                    assert!(mod_api::__private::set_mod_enabled("inert_test", false));
-                    for (i, (ground, carried, source_floor, dest_floor)) in
-                        cases.into_iter().enumerate()
-                    {
-                        let piston_pos = base.offset(0, 0, (i as i32) * 3);
-                        let start = piston_pos.offset(1, 0, 0);
-                        let end = piston_pos.offset(2, 0, 0);
-                        level.set_raw(piston_pos, piston).unwrap();
-                        level.set_raw(start.offset(0, -1, 0), source_floor).unwrap();
-                        if !b.is_air(dest_floor) {
-                            level.set_raw(end.offset(0, -1, 0), dest_floor).unwrap();
+                game.with_turn(|game, lp| {
+                    let base = BlockPos::new(3, 70, 5);
+                    let registry = &game.pack.assets.registry;
+                    let piston = registry
+                        .resolve(&sunrise_world::chunk::BlockState {
+                            name: "minecraft:piston".into(),
+                            properties: [
+                                ("facing".into(), "east".into()),
+                                ("extended".into(), "false".into()),
+                            ]
+                            .into(),
+                        })
+                        .unwrap();
+                    let state = |name| registry.default_state(name).unwrap();
+                    let moving = state("minecraft:moving_piston");
+                    let redstone = state("minecraft:redstone_block");
+                    let cases = [
+                        (CARPET, "minecraft:stone", "minecraft:air"),
+                        ("inert_test:plant", "minecraft:dirt", "minecraft:stone"),
+                        ("inert_test:plant", "minecraft:dirt", "inert_test:soil"),
+                    ]
+                    .map(|(block, source, target)| {
+                        (target, state(block), state(source), state(target))
+                    });
+                    lp.lv
+                        .chunk_ticking
+                        .tickets
+                        .update(Some(sunrise_sim::ticket_levels::Sources {
+                            forced: vec![(0, 0)],
+                            ..Default::default()
+                        }));
+                    game.with_level(lp, |b, level, ticks| {
+                        ticks.add_empty_chunk(base.chunk()).unwrap();
+                        assert!(mod_api::__private::set_mod_enabled("inert_test", false));
+                        for (i, (ground, carried, source_floor, dest_floor)) in
+                            cases.into_iter().enumerate()
+                        {
+                            let piston_pos = base.offset(0, 0, (i as i32) * 3);
+                            let start = piston_pos.offset(1, 0, 0);
+                            let end = piston_pos.offset(2, 0, 0);
+                            level.set_raw(piston_pos, piston).unwrap();
+                            level.set_raw(start.offset(0, -1, 0), source_floor).unwrap();
+                            if !b.is_air(dest_floor) {
+                                level.set_raw(end.offset(0, -1, 0), dest_floor).unwrap();
+                            }
+                            level.set_raw(start, carried).unwrap();
+                            assert!(b.can_survive(level, ticks, start, carried));
+                            assert!(
+                                !b.can_survive(level, ticks, end, carried),
+                                "new placement over {ground}"
+                            );
+                            b.set_block(level, ticks, piston_pos.offset(-1, 0, 0), redstone, 3);
+                            b.run_block_events(level, ticks);
+                            assert_eq!(b.block(level.block_state(end)), b.block(moving));
+                            for _ in 0..4 {
+                                b.tick_block_entities(level, ticks);
+                            }
+                            assert_eq!(
+                                level.block_state(end),
+                                carried,
+                                "the moved block must survive over {ground}"
+                            );
+                            assert!(!b.can_survive(level, ticks, start, carried));
                         }
-                        level.set_raw(start, carried).unwrap();
-                        assert!(b.can_survive(level, ticks, start, carried));
-                        assert!(
-                            !b.can_survive(level, ticks, end, carried),
-                            "new placement over {ground}"
-                        );
-                        b.set_block(level, ticks, piston_pos.offset(-1, 0, 0), redstone, 3);
-                        b.run_block_events(level, ticks);
-                        assert_eq!(b.block(level.block_state(end)), b.block(moving));
-                        for _ in 0..4 {
-                            b.tick_block_entities(level, ticks);
-                        }
-                        assert_eq!(
-                            level.block_state(end),
-                            carried,
-                            "the moved block must survive over {ground}"
-                        );
-                        assert!(!b.can_survive(level, ticks, start, carried));
-                    }
+                    });
                 });
             },
         );
@@ -593,15 +603,17 @@ pub(crate) mod tests {
                     .registry
                     .default_state("minecraft:stone")
                     .unwrap();
-                game.with_level(|b, level, ticks| {
-                    level.set_raw(target.offset(0, -1, 0), stone).unwrap();
-                    assert!(mod_api::__private::set_mod_enabled("inert_test", false));
-                    assert!(!b.can_survive(level, ticks, target, sand));
-                    assert_eq!(
-                        b.falling_block_landed(level, ticks, target, sand, false),
-                        Landing::Placed(sand)
-                    );
-                    assert_eq!(level.block_state(target), sand);
+                game.with_turn(|game, lp| {
+                    game.with_level(lp, |b, level, ticks| {
+                        level.set_raw(target.offset(0, -1, 0), stone).unwrap();
+                        assert!(mod_api::__private::set_mod_enabled("inert_test", false));
+                        assert!(!b.can_survive(level, ticks, target, sand));
+                        assert_eq!(
+                            b.falling_block_landed(level, ticks, target, sand, false),
+                            Landing::Placed(sand)
+                        );
+                        assert_eq!(level.block_state(target), sand);
+                    });
                 });
             },
         );
@@ -615,6 +627,7 @@ pub(crate) mod tests {
     #[cfg(feature = "client")]
     pub(crate) fn place_dispenser(
         game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     ) -> BlockStateId {
         let base = game
             .pack
@@ -623,10 +636,10 @@ pub(crate) mod tests {
             .default_state("minecraft:dispenser")
             .unwrap();
         let dispenser = game.with_props(base, &[("facing", "east")]).unwrap();
-        let level = game.level(Dim::Overworld.id()).unwrap();
+        let level = game.level(lp, Dim::Overworld.id()).unwrap();
         let pos = [DISPENSER.x, DISPENSER.y, DISPENSER.z];
         assert_eq!(
-            game.level_set_block(level, pos, dispenser, mod_api::BlockUpdateFlags::NONE),
+            game.level_set_block(lp, level, pos, dispenser, mod_api::BlockUpdateFlags::NONE),
             Ok(true)
         );
         dispenser
@@ -638,60 +651,63 @@ pub(crate) mod tests {
         with_inert_block(
             "cut_layout::game::server_side::disabled_block_tests::tests::inert_tool_keeps_block_but_global_listener_sees_vanilla_candidate",
             |game, state, probe| {
-                let registry = game.pack.assets.registry;
-                let candidate = registry.default_state("minecraft:observer").unwrap();
-                let replacement = registry
-                    .default_state("minecraft:stripped_oak_log")
-                    .unwrap();
-                let block_maps = Arc::new(BlockMaps::from_values(
-                    [(
-                        "minecraft:observer",
-                        BlockMapValue::Waxable {
-                            waxed: "inert_test:machine".into(),
-                            generate_block_transform: true,
-                        },
-                    )],
-                    |_| 0,
-                ));
-                game.res
-                    .behaviours()
-                    .set_block_maps(Some(block_maps.clone()));
-                let (ox, wax) = block_maps.generated_axe_transforms();
-                let bindings =
-                    sunrise_sim::block_transform::provider_bindings(registry, None).unwrap();
-                let extra = sunrise_sim::block_transform::assemble_extra_transformers(
-                    [],
-                    ox,
-                    wax,
-                    [],
-                    &bindings,
-                );
-                game.res.set_transformers(Arc::new(
-                    sunrise_sim::block_transform::Transformers::default().with_extra(extra, None),
-                ));
-                let hit = Hit {
-                    pos: [POS.x, POS.y, POS.z],
-                    face: [0, 1, 0],
-                    point: [3.5, 65.0, 5.5],
-                    inside: false,
-                };
-                let axe = ItemStack::new("minecraft:iron_axe", 1);
-                let candidates = [
-                    (ToolAbility::AxeStrip, None),
-                    (ToolAbility::AxeScrape, None),
-                    (ToolAbility::AxeWaxOff, Some(candidate)),
-                ];
-                assert!(mod_api::__private::set_mod_enabled("inert_test", false));
-                assert!(!game.use_block_transformer(&axe, &hit).unwrap());
-                assert_eq!(game.world.block(POS.x, POS.y, POS.z), state);
-                {
-                    let mut tool = probe.tool.lock().unwrap();
-                    assert_eq!(std::mem::take(&mut tool.candidates), candidates);
-                    tool.replacement = Some(replacement.try_into_api().unwrap());
-                }
-                assert!(game.use_block_transformer(&axe, &hit).unwrap());
-                assert_eq!(game.world.block(POS.x, POS.y, POS.z), replacement);
-                assert_eq!(probe.tool.lock().unwrap().candidates, candidates);
+                game.with_turn(|game, lp| {
+                    let registry = game.pack.assets.registry;
+                    let candidate = registry.default_state("minecraft:observer").unwrap();
+                    let replacement = registry
+                        .default_state("minecraft:stripped_oak_log")
+                        .unwrap();
+                    let block_maps = Arc::new(BlockMaps::from_values(
+                        [(
+                            "minecraft:observer",
+                            BlockMapValue::Waxable {
+                                waxed: "inert_test:machine".into(),
+                                generate_block_transform: true,
+                            },
+                        )],
+                        |_| 0,
+                    ));
+                    game.res
+                        .behaviours()
+                        .set_block_maps(Some(block_maps.clone()));
+                    let (ox, wax) = block_maps.generated_axe_transforms();
+                    let bindings =
+                        sunrise_sim::block_transform::provider_bindings(registry, None).unwrap();
+                    let extra = sunrise_sim::block_transform::assemble_extra_transformers(
+                        [],
+                        ox,
+                        wax,
+                        [],
+                        &bindings,
+                    );
+                    game.res.set_transformers(Arc::new(
+                        sunrise_sim::block_transform::Transformers::default()
+                            .with_extra(extra, None),
+                    ));
+                    let hit = Hit {
+                        pos: [POS.x, POS.y, POS.z],
+                        face: [0, 1, 0],
+                        point: [3.5, 65.0, 5.5],
+                        inside: false,
+                    };
+                    let axe = ItemStack::new("minecraft:iron_axe", 1);
+                    let candidates = [
+                        (ToolAbility::AxeStrip, None),
+                        (ToolAbility::AxeScrape, None),
+                        (ToolAbility::AxeWaxOff, Some(candidate)),
+                    ];
+                    assert!(mod_api::__private::set_mod_enabled("inert_test", false));
+                    assert!(!game.use_block_transformer(lp, &axe, &hit).unwrap());
+                    assert_eq!(lp.common.lv.world.block(POS.x, POS.y, POS.z), state);
+                    {
+                        let mut tool = probe.tool.lock().unwrap();
+                        assert_eq!(std::mem::take(&mut tool.candidates), candidates);
+                        tool.replacement = Some(replacement.try_into_api().unwrap());
+                    }
+                    assert!(game.use_block_transformer(lp, &axe, &hit).unwrap());
+                    assert_eq!(lp.common.lv.world.block(POS.x, POS.y, POS.z), replacement);
+                    assert_eq!(probe.tool.lock().unwrap().candidates, candidates);
+                });
             },
         );
     }

@@ -15,8 +15,10 @@
 //! while a teleport is unconfirmed never gets here (the hub only applies its rotation), so the
 //! correction a veto sends is not heard either.
 
-use super::{HostEvent, Hub};
-use crate::lan::guest::GuestMove;
+use super::{Guest, HostEvent, Hub, HubLevelId};
+use crate::lan::{PlayerBodies, guest::GuestMove, player_parts::NO_RECORD};
+use crate::ticket_levels::{Occupant, PlayerSectionEvent};
+use sunrise_core::geometry::Vec3;
 
 /// How many ticks a report may stay pending, the tick it was held at the first of them: it can be
 /// ruled on up to the 20th tick, and the 21st finds it out of time, dropped with the correction and
@@ -74,6 +76,21 @@ pub struct MoveReport {
     pub to_rotation: [f32; 2],
 }
 
+/// A guest's ticket section change as it was accepted, for the ticket owner of the level named `dimension`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestSection {
+    pub dimension: String,
+    pub event: PlayerSectionEvent,
+    pub spectator: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AcceptedSeat {
+    dimension: String,
+    chunk: (i32, i32),
+    spectator: bool,
+}
+
 /// The committed position and the pre-move state needed by the game's movement effects.
 #[derive(Clone, Copy, Debug)]
 pub struct CommittedMove {
@@ -93,6 +110,7 @@ impl Hub {
         m: Accepted,
         hearing: Hearing,
         events: &mut Vec<HostEvent>,
+        players: &mut impl PlayerBodies,
     ) {
         if hearing == Hearing::Heard && self.moves_listened && self.move_changes(i, &m) {
             let (since, conn) = (self.ticks, self.guests[i].conn);
@@ -117,7 +135,7 @@ impl Hub {
             events.push(HostEvent::PlayerMove(conn));
             return;
         }
-        let committed = self.commit_move(i, m);
+        let committed = self.commit_move(i, m, players);
         if self.dispatch_move_effects {
             events.push(HostEvent::AcceptedMove(self.guests[i].conn, committed));
         }
@@ -139,7 +157,12 @@ impl Hub {
     }
 
     /// `handlePlayerPositionChange`'s commit: the report becomes the player's state.
-    fn commit_move(&mut self, i: usize, m: Accepted) -> CommittedMove {
+    fn commit_move(
+        &mut self,
+        i: usize,
+        m: Accepted,
+        players: &mut impl PlayerBodies,
+    ) -> CommittedMove {
         let Accepted {
             to,
             yaw,
@@ -148,33 +171,47 @@ impl Hub {
             stands,
             floating,
         } = m;
-        self.guests.update(i, |g| {
+        let spectator = players
+            .mode_view(self.guests[i].player)
+            .expect(NO_RECORD)
+            .spectator();
+        let mut body = players.body_parts(self.guests[i].player).expect(NO_RECORD);
+        let mut transition = None;
+        let committed = self.guests.update(i, |g| {
             g.client_is_floating = floating;
             // Entity.move's verticalCollisionBelow, which the check above reads of the last move.
             g.rests_on_ground = stands;
-            g.accept_move(to);
+            let was_in = g.ticket_chunk(body.view());
+            g.accept_move(&mut body, to);
+            let now_in = g.ticket_chunk(body.view());
+            if g.placed && !g.is_fake() {
+                transition = Some((Occupant::Guest(g.uuid), was_in, now_in));
+            }
             // ServerChunkCache.move: its pairs are checked again.
             g.moved = true;
-            let from = g.previous_position;
-            let moved = [0, 1, 2].map(|k| g.position[k] - from[k]);
+            let from = body.presence.previous_position;
+            let position = body.body.view().position();
+            let moved = [0, 1, 2].map(|k| position[k] - from[k]);
+            let was_on_ground = body.body.view().on_ground();
             if g.moves.is_empty() {
-                g.moves_from_ground = g.on_ground;
+                g.moves_from_ground = was_on_ground;
             }
             let on_ground = flags & 1 != 0;
             let jump_yaw =
-                (g.on_ground && !on_ground && moved[1] > 0.0 && !g.spectator()).then_some(g.yaw);
+                (was_on_ground && !on_ground && moved[1] > 0.0 && !spectator).then_some(*body.yaw);
             let movement = GuestMove {
-                position: g.position,
+                position,
                 delta: moved,
                 on_ground,
-                sneaking: g.sneaking,
+                sneaking: body.presence.sneaking,
             };
             g.moves.push(movement);
-            g.known_movement = moved;
-            g.yaw = yaw;
-            g.pitch = pitch.clamp(-90.0, 90.0);
-            g.head_yaw = g.yaw;
-            g.on_ground = on_ground;
+            *body.known_movement = Vec3::new(moved[0], moved[1], moved[2]);
+            g.movement_this_tick = true;
+            *body.yaw = yaw;
+            *body.pitch = pitch.clamp(-90.0, 90.0);
+            body.presence.head_yaw = *body.yaw;
+            body.body.set_on_ground(on_ground);
             g.ticks = g.ticks.max(1);
             CommittedMove {
                 movement,
@@ -182,13 +219,205 @@ impl Hub {
                 from,
                 jump_yaw,
             }
-        })
+        });
+        if let Some((occupant, was_in, now_in)) = transition {
+            let dimension = self.guests[i].dimension.clone();
+            self.commit_seat_transition(occupant, dimension, now_in, spectator, Some(was_in));
+        }
+        committed
+    }
+
+    fn commit_seat_transition(
+        &mut self,
+        occupant: Occupant,
+        dimension: String,
+        chunk: (i32, i32),
+        spectator: bool,
+        fallback_was: Option<(i32, i32)>,
+    ) {
+        if let Some(prev) = self.accepted_seats.get(&occupant) {
+            if prev.dimension == dimension && prev.chunk == chunk && prev.spectator == spectator {
+                return;
+            }
+            if prev.dimension != dimension {
+                self.section_events.push(GuestSection {
+                    dimension: prev.dimension.clone(),
+                    event: PlayerSectionEvent { occupant, to: None },
+                    spectator: false,
+                });
+            }
+            self.accepted_seats.insert(
+                occupant,
+                AcceptedSeat {
+                    dimension: dimension.clone(),
+                    chunk,
+                    spectator,
+                },
+            );
+            self.section_events.push(GuestSection {
+                dimension,
+                event: PlayerSectionEvent {
+                    occupant,
+                    to: Some(chunk),
+                },
+                spectator,
+            });
+            return;
+        }
+        self.accepted_seats.insert(
+            occupant,
+            AcceptedSeat {
+                dimension: dimension.clone(),
+                chunk,
+                spectator,
+            },
+        );
+        if fallback_was.is_none_or(|was| was != chunk) {
+            self.section_events.push(GuestSection {
+                dimension,
+                event: PlayerSectionEvent {
+                    occupant,
+                    to: Some(chunk),
+                },
+                spectator,
+            });
+        }
+    }
+
+    pub fn record_guest_section_move(
+        &mut self,
+        i: usize,
+        to: (i32, i32),
+        players: &impl PlayerBodies,
+    ) {
+        let g = &self.guests[i];
+        if !g.placed || g.is_fake() {
+            return;
+        }
+        let spectator = players
+            .mode_view(g.player)
+            .is_some_and(|mode| mode.spectator());
+        let dimension = g.dimension.clone();
+        let occupant = Occupant::Guest(g.uuid);
+        self.commit_seat_transition(occupant, dimension, to, spectator, None);
+    }
+
+    pub fn release_guest_tickets(
+        &mut self,
+        i: usize,
+        to: Option<(i32, i32)>,
+        players: &impl PlayerBodies,
+    ) {
+        let was_in = self.guests[i].ticket_chunk(self.body_of(i, players));
+        self.guests.update(i, |g| {
+            g.release_tickets();
+            g.moved = true;
+        });
+        let g = &self.guests[i];
+        if !g.placed || g.is_fake() {
+            return;
+        }
+        let now_in = to.unwrap_or_else(|| g.ticket_chunk(self.body_of(i, players)));
+        let spectator = players
+            .mode_view(g.player)
+            .is_some_and(|mode| mode.spectator());
+        let dimension = g.dimension.clone();
+        let occupant = Occupant::Guest(g.uuid);
+        self.commit_seat_transition(occupant, dimension, now_in, spectator, Some(was_in));
+    }
+
+    pub fn sync_local_seat(&mut self, dimension: &str, chunk: (i32, i32), spectator: bool) {
+        self.commit_seat_transition(
+            Occupant::Local,
+            dimension.to_owned(),
+            chunk,
+            spectator,
+            None,
+        );
+    }
+
+    pub fn clear_local_seat_in(&mut self, dimension: &str) {
+        let in_dim = self
+            .accepted_seats
+            .get(&Occupant::Local)
+            .is_some_and(|seat| seat.dimension == dimension);
+        if in_dim {
+            self.accepted_seats.remove(&Occupant::Local);
+            self.section_events.push(GuestSection {
+                dimension: dimension.to_owned(),
+                event: PlayerSectionEvent {
+                    occupant: Occupant::Local,
+                    to: None,
+                },
+                spectator: false,
+            });
+        }
+    }
+
+    pub(in crate::lan) fn record_guest_joined(&mut self, i: usize, players: &impl PlayerBodies) {
+        let g = &self.guests[i];
+        if !g.placed || g.is_fake() {
+            return;
+        }
+        let to = g.ticket_chunk(self.body_of(i, players));
+        self.record_guest_section_move(i, to, players);
+    }
+
+    pub(in crate::lan) fn record_guest_left(&mut self, g: &Guest) {
+        if !g.placed || g.is_fake() {
+            return;
+        }
+        self.record_section_leave(g.dimension.clone(), g.uuid);
+    }
+
+    pub(in crate::lan) fn record_section_leave(&mut self, dimension: String, uuid: u128) {
+        let occupant = Occupant::Guest(uuid);
+        if self
+            .accepted_seats
+            .get(&occupant)
+            .is_some_and(|seat| seat.dimension == dimension)
+        {
+            self.accepted_seats.remove(&occupant);
+        }
+        self.section_events.push(GuestSection {
+            dimension,
+            event: PlayerSectionEvent { occupant, to: None },
+            spectator: false,
+        });
+    }
+
+    /// The accepted section changes of the players in `level`, in arrival order; other levels' stay queued.
+    pub fn take_section_events(
+        &mut self,
+        level: HubLevelId,
+        spectators_load_chunks: bool,
+    ) -> Vec<PlayerSectionEvent> {
+        if self.section_events.is_empty() {
+            return Vec::new();
+        }
+        let dimension = self.row(level).key.id().to_owned();
+        let mut mine = Vec::new();
+        for entry in std::mem::take(&mut self.section_events) {
+            if entry.dimension == dimension {
+                let to = match entry.event.to {
+                    Some(chunk) if !entry.spectator || spectators_load_chunks => Some(chunk),
+                    _ => None,
+                };
+                mine.push(PlayerSectionEvent {
+                    occupant: entry.event.occupant,
+                    to,
+                });
+            } else {
+                self.section_events.push(entry);
+            }
+        }
+        mine
     }
 
     /// Whether guest `i`'s inbox waits behind a pending report. A report past its time, or whose
     /// player teleported or changed level since, ends here: dropped, with the correction only when
     /// it simply ran out of time (a teleport has corrected the client itself).
-    pub(super) fn holds_for_move(&mut self, i: usize) -> bool {
+    pub(super) fn holds_for_move(&mut self, i: usize, players: &mut impl PlayerBodies) -> bool {
         let Some(p) = &self.guests[i].pending_move else {
             return false;
         };
@@ -198,7 +427,7 @@ impl Hub {
         }
         if self.move_expired(p) {
             self.guests.update(i, |g| g.pending_move = None);
-            self.correct_move(i);
+            self.correct_move(i, players);
             return false;
         }
         true
@@ -210,7 +439,7 @@ impl Hub {
     pub(super) fn pause_for_move(
         &mut self,
         i: usize,
-        credits: &mut Vec<crate::raw_payloads::ingress::ReceiveLease<crate::lan::NetEvent>>,
+        credits: &mut Vec<crate::lan::guest::InputCredit>,
         events: &mut Vec<HostEvent>,
     ) -> bool {
         let Some(_) = self.guests[i].pending_move.as_ref().filter(|p| !p.paused) else {
@@ -236,9 +465,13 @@ impl Hub {
     }
 
     /// Sends the client back to the accepted position and look (the existing teleport correction).
-    fn correct_move(&mut self, i: usize) {
-        let at = self.guests[i].position;
-        self.resend_teleport(i, Some(at));
+    fn correct_move(&mut self, i: usize, players: &mut impl PlayerBodies) {
+        let at = players
+            .body_view(self.guests[i].player)
+            .expect(NO_RECORD)
+            .body
+            .position();
+        self.resend_teleport(i, Some(at), players);
     }
 
     /// What the hook is told of guest `conn`'s pending report, if it has one.
@@ -257,7 +490,12 @@ impl Hub {
     /// The mods ruled on guest `conn`'s pending report: `commit` applies it, otherwise (or when the
     /// ruling is past [`MOVE_PENDING_TICKS`]) it is dropped and the client corrected. Nothing happens if the player is gone or has no pending
     /// report any more (a disconnect, a teleport or a level change dropped it).
-    pub fn resolve_move(&mut self, conn: u32, commit: bool) -> Option<CommittedMove> {
+    pub fn resolve_move(
+        &mut self,
+        conn: u32,
+        commit: bool,
+        players: &mut impl PlayerBodies,
+    ) -> Option<CommittedMove> {
         let i = self.guests.connection_index(conn)?;
         let p = self.guests.update(i, |g| g.pending_move.take())?;
         if !self.pending_is_current(i, &p) {
@@ -265,9 +503,9 @@ impl Hub {
         }
         // A ruling that comes too late is no ruling: out of time, the report is dropped.
         if !commit || self.move_expired(&p) {
-            self.correct_move(i);
+            self.correct_move(i, players);
             return None;
         }
-        Some(self.commit_move(i, p.report))
+        Some(self.commit_move(i, p.report, players))
     }
 }

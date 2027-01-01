@@ -57,6 +57,7 @@ impl crate::game::ClientGame<'_> {
     /// rather than at each keystroke, and asking the mods then, not per key.
     pub(in crate::game) fn chat_tree_for(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         base: Option<&sunrise_command::Dispatcher>,
     ) -> sunrise_command::Dispatcher {
         let base = match base {
@@ -64,7 +65,7 @@ impl crate::game::ClientGame<'_> {
             None => sunrise_command::vanilla::game_dispatcher(),
         };
         let mut registrations = Vec::new();
-        self.native_register_client_commands(&mut registrations);
+        self.native_register_client_commands(lp, &mut registrations);
         let mut usages = Vec::with_capacity(registrations.len());
         let mut executors = Vec::with_capacity(registrations.len());
         for registration in registrations {
@@ -97,7 +98,7 @@ impl crate::game::ClientGame<'_> {
             &arguments,
             Some(&slots),
         );
-        let retained: std::collections::HashSet<_> = slots.values().copied().collect();
+        let retained: sunrise_core::fast_hash::FxHashSet<_> = slots.values().copied().collect(); // LOOKUP
         for (slot, executor) in executors.iter_mut().enumerate() {
             if !retained.contains(&slot) {
                 *executor = None;
@@ -336,17 +337,20 @@ impl crate::game::ClientGame<'_> {
     /// `ClientSuggestionProvider.getRelevantCoordinates` and
     /// `getAbsoluteCoordinates` read `Minecraft.hitResult` only when it is a
     /// block: an entity in front of the block leaves the `~` defaults.
-    pub(in crate::game::client_side) fn refresh_dynamic_registries(&mut self) {
-        let hit = if self.pick_entity_hit().is_some() {
+    pub(in crate::game::client_side) fn refresh_dynamic_registries(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        let hit = if self.pick_entity_hit(lp).is_some() {
             None
         } else {
-            self.pick()
+            self.pick(lp)
         };
         self.common.ui.registries.target_block = hit.as_ref().map(|h| h.pos);
         self.common.ui.registries.target_point =
             hit.map(|h| h.point.map(sunrise_core::java_number::format_fixed2));
         self.common.ui.registries.selected_entities =
-            self.crosshair_entity_uuid().into_iter().collect();
+            self.crosshair_entity_uuid(lp).into_iter().collect();
         // ClientPacketListener.getOnlinePlayerNames on a server.
         if let Some(names) = self.remote_online_names() {
             self.common.ui.registries.players = names;
@@ -379,7 +383,7 @@ impl crate::game::ClientGame<'_> {
     /// `ChatComponent.createScreen`: T or / opens the chat with the draft kept
     /// last time, when this method can restore it (a command draft only for
     /// /), else with its prefix.
-    pub fn open_chat_method(&mut self, prefix: &str) {
+    pub fn open_chat_method(&mut self, lp: &mut crate::game::ClientTurn, prefix: &str) {
         let command = prefix == "/";
         let draft = self
             .client
@@ -388,33 +392,44 @@ impl crate::game::ClientGame<'_> {
             .as_ref()
             .filter(|d| !command || d.command)
             .map(|d| d.text.clone());
-        self.begin_chat_screen(draft.as_deref().unwrap_or(prefix), draft.is_some());
+        self.begin_chat_screen(lp, draft.as_deref().unwrap_or(prefix), draft.is_some());
     }
     /// Open the chat box on `initial`; `is_draft` when that text is the saved
     /// draft (`ChatComponent.createScreen`), which draws grey italic until it
     /// is edited.
-    pub fn begin_chat_screen(&mut self, initial: &str, is_draft: bool) -> bool {
-        self.replace_chat_screen(initial, is_draft, ChatExit::Interrupted)
+    pub fn begin_chat_screen(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        initial: &str,
+        is_draft: bool,
+    ) -> bool {
+        self.replace_chat_screen(lp, initial, is_draft, ChatExit::Interrupted)
     }
 
-    fn replace_chat_screen(&mut self, initial: &str, is_draft: bool, reason: ChatExit) -> bool {
-        if self.common.player.is_none() {
+    fn replace_chat_screen(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        initial: &str,
+        is_draft: bool,
+        reason: ChatExit,
+    ) -> bool {
+        if lp.common.pl.player.is_none() {
             return false;
         }
-        self.transition_screen(Screen::Chat, true, |game, accepted| {
+        self.transition_screen(lp, Screen::Chat, true, |game, lp, accepted| {
             if accepted != Some(Screen::Chat) {
                 game.remove_chat_screen(ChatExit::Interrupted);
                 return;
             }
             game.remove_chat_screen(reason);
-            game.refresh_dynamic_registries();
+            game.refresh_dynamic_registries(lp);
             let size = game
                 .client
                 .renderer
                 .0
                 .as_ref()
                 .map_or([1280, 720], |r| [r.config.width, r.config.height]);
-            let b = game.interface_batch(size);
+            let (w, h) = game.gui_frame_for(size).size();
             let m = Measure(&game.client.gui.atlas.font);
             let c = Commands {
                 dispatcher: chat_tree(&game.client.remote),
@@ -426,42 +441,42 @@ impl crate::game::ClientGame<'_> {
                 initial,
                 is_draft,
                 game.client.chat_ui.chat.recent.len(),
-                b.width as i32,
-                b.height as i32,
+                w as i32,
+                h as i32,
                 game.chat_abilities(),
             );
             screen.auto_suggestions = game.client.settings.auto_suggestions;
             game.client.chat_ui.chat_screen = Some(screen);
             game.client.chat_ui.chat_opened = Some(std::time::Instant::now());
-            game.capture(false);
+            game.capture(lp, false);
         });
         true
     }
-    pub fn close_chat(&mut self, reason: ChatExit) {
+    pub fn close_chat(&mut self, lp: &mut crate::game::ClientTurn, reason: ChatExit) {
         // InBedChatScreen.onClose: leaving the screen means getting up; the
         // screen goes once the player has woken (`tick_in_bed_chat`).
-        if self.client.chat_ui.in_bed_chat && self.common.sleeping.is_some() {
-            self.remote_stop_sleeping();
+        if self.client.chat_ui.in_bed_chat && lp.common.pl.sleeping.is_some() {
+            self.remote_stop_sleeping(lp);
             return;
         }
         if self.client.screen == Screen::Chat {
             // `Gui.setScreen(null)`: Closing fires, no vetoable Opening does.
-            self.dismiss_screen_with(|game| game.remove_chat_screen(reason));
+            self.dismiss_screen_with(lp, |game| game.remove_chat_screen(reason));
             if self.client.screen == Screen::Playing {
-                self.capture(true);
+                self.capture(lp, true);
             }
         } else {
             self.remove_chat_screen(reason);
         }
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub fn test_close_chat_intentionally(&mut self) {
-        self.close_chat(ChatExit::Intentional);
+    pub fn test_close_chat_intentionally(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.close_chat(lp, ChatExit::Intentional);
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn test_close_chat_done(&mut self) {
-        self.close_chat(ChatExit::Done);
+    pub fn test_close_chat_done(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.close_chat(lp, ChatExit::Done);
     }
 
     /// `ChatScreen.removed`, called only after the screen transition is accepted.
@@ -498,12 +513,15 @@ impl crate::game::ClientGame<'_> {
     /// `Gui.tick`: a sleeper gets `InBedChatScreen`; when the player has
     /// woken (`onPlayerWokeUp`) it closes, or turns into the plain chat
     /// screen if something was typed.
-    pub(in crate::game::client_side) fn tick_in_bed_chat(&mut self) {
+    pub(in crate::game::client_side) fn tick_in_bed_chat(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if self.client.screen != Screen::Chat {
             self.remove_chat_screen(ChatExit::Interrupted);
         }
         if self.client.chat_ui.in_bed_chat
-            && self.common.sleeping.is_none()
+            && lp.common.pl.sleeping.is_none()
             && !self.screen_over_playing()
         {
             // InBedChatScreen.onPlayerWokeUp: replace once, discarding the
@@ -522,17 +540,17 @@ impl crate::game::ClientGame<'_> {
                 (!is_draft && !text.is_empty()).then(|| text.to_owned())
             });
             if let Some(text) = typed {
-                self.replace_chat_screen(&text, false, ChatExit::Done);
+                self.replace_chat_screen(lp, &text, false, ChatExit::Done);
                 // A vetoed replacement keeps the outgoing instance and its draft; the
                 // sleeping-to-awake transition has been offered once and is not repeated.
                 self.client.chat_ui.in_bed_chat = false;
             } else {
-                self.dismiss_screen_with(|game| game.remove_chat_screen(ChatExit::Interrupted));
+                self.dismiss_screen_with(lp, |game| game.remove_chat_screen(ChatExit::Interrupted));
                 if self.client.screen == Screen::Playing {
-                    self.capture(true);
+                    self.capture(lp, true);
                 }
             }
-        } else if self.common.sleeping.is_some()
+        } else if lp.common.pl.sleeping.is_some()
             && self.client.screen == Screen::Playing
             && !self.screen_over_playing()
         {
@@ -542,7 +560,7 @@ impl crate::game::ClientGame<'_> {
                 .chat_draft
                 .as_ref()
                 .map(|draft| draft.text.clone());
-            self.begin_chat_screen(draft.as_deref().unwrap_or(""), draft.is_some());
+            self.begin_chat_screen(lp, draft.as_deref().unwrap_or(""), draft.is_some());
             self.client.chat_ui.in_bed_chat = self.client.screen == Screen::Chat;
         }
     }
@@ -597,11 +615,11 @@ impl crate::game::ClientGame<'_> {
     /// (`GuiMessageSource.SYSTEM_CLIENT`). Vanilla fires
     /// `ClientChatReceivedEvent` from `ChatListener` for the lines the server
     /// sent, so this path does not tell `client_chat_received`.
-    pub(in crate::game) fn chat_line(&mut self, text: Text) {
+    pub(in crate::game) fn chat_line(&mut self, lp: &mut crate::game::ClientTurn, text: Text) {
         if self.client.remote.is_some() {
-            self.add_chat_line(text, ChatSource::Client);
+            self.add_chat_line(lp, text, ChatSource::Client);
         } else {
-            self.local_chat_line(text, Some(SYSTEM_INDICATOR), ChatSource::Client);
+            self.local_chat_line(lp, text, Some(SYSTEM_INDICATOR), ChatSource::Client);
         }
     }
     /// `chat_line` for a line the calling mod keeps under `tag` (its own keys): a line it added
@@ -609,12 +627,17 @@ impl crate::game::ClientGame<'_> {
     /// the control socket like a new line; otherwise the line is added as `chat_line` adds it.
     /// Outside a mod's call it is a plain `chat_line`. (The Chat option never hides it:
     /// `ChatAbilities::shows` lets the client's own lines through.)
-    pub(in crate::game) fn chat_line_tagged(&mut self, tag: &str, text: Text) {
+    pub(in crate::game) fn chat_line_tagged(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        tag: &str,
+        text: Text,
+    ) {
         let Some(owner) = mod_api::content::crash::current_native_mod() else {
-            self.chat_line(text);
+            self.chat_line(lp, text);
             return;
         };
-        let ticks = self.visual_ticks();
+        let ticks = self.visual_ticks(lp);
         let focused = self.client.screen == Screen::Chat;
         let plain = text.plain();
         if self.client.chat_ui.chat.replace_keyed(
@@ -629,7 +652,7 @@ impl crate::game::ClientGame<'_> {
             return;
         }
         self.client.chat_ui.chat.set_next_key(owner, tag);
-        self.chat_line(text);
+        self.chat_line(lp, text);
         self.client.chat_ui.chat.clear_next_key();
     }
     /// Removes the calling mod's lines kept under `tag` from the chat and its history; how many
@@ -644,21 +667,22 @@ impl crate::game::ClientGame<'_> {
             .remove_keyed(&self.client.gui.atlas, owner, tag)
     }
     /// A client-side system message written directly to `ui.chat`.
-    pub fn client_system_message(&mut self, text: Text) {
+    pub fn client_system_message(&mut self, lp: &mut crate::game::ClientTurn, text: Text) {
         assert!(
             !self.is_logical_server(),
             "client_system_message called on server role"
         );
         if self.client.remote.is_some() {
-            self.add_chat_line(text, ChatSource::Server);
+            self.add_chat_line(lp, text, ChatSource::Server);
         } else {
-            self.local_chat_line(text, Some(SYSTEM_INDICATOR), ChatSource::Server);
+            self.local_chat_line(lp, text, Some(SYSTEM_INDICATOR), ChatSource::Server);
         }
     }
     /// A line on the window's own chat when the Chat option lets `source`
     /// through.
     pub(in crate::game) fn local_chat_line(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         text: Text,
         indicator: Option<u32>,
         source: ChatSource,
@@ -672,13 +696,14 @@ impl crate::game::ClientGame<'_> {
             text,
             indicator,
             source,
-            self.visual_ticks(),
+            self.visual_ticks(lp),
             focused,
         );
     }
     /// Keys while the chat screen is open.
     pub(in crate::game::client_side) fn chat_key(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         shortcut: Option<sunrise_client::clipboard::EditShortcut>,
     ) -> bool {
@@ -694,11 +719,16 @@ impl crate::game::ClientGame<'_> {
             }
             return false;
         }
-        self.chat_key_code(key, None)
+        self.chat_key_code(lp, key, None)
     }
     /// A key (and the text it typed) while the chat screen is open.
     #[sunrise_mod_api_macros::replaceable]
-    pub fn chat_key_code(&mut self, key: KeyCode, typed_text: Option<&str>) -> bool {
+    pub fn chat_key_code(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: KeyCode,
+        typed_text: Option<&str>,
+    ) -> bool {
         // The live modifiers, not `self.keys`: every ModifiersChanged runs
         // sync_toggle, which drops ShiftLeft and ControlLeft from `self.keys`
         // while a screen is open.
@@ -751,21 +781,21 @@ impl crate::game::ClientGame<'_> {
                 // Escape: the box still holds its text, which close_chat keeps as the draft
                 // (a search's query gives way to the text it put aside: keep_chat_draft).
                 self.client.chat_ui.chat_screen = Some(screen);
-                self.close_chat(ChatExit::Intentional);
+                self.close_chat(lp, ChatExit::Intentional);
             }
             ChatAction::Submit(message) => {
                 // ChatScreen.keyPressed: handleChatInput runs with the screen still open,
                 // then `closeOnSubmit` closes it. InBedChatScreen sends without closing
                 // (`closeOnSubmit` is false): the box empties and the screen stays.
                 let close_on_submit =
-                    !(self.client.chat_ui.in_bed_chat && self.common.sleeping.is_some());
+                    !(self.client.chat_ui.in_bed_chat && lp.common.pl.sleeping.is_some());
                 self.client.chat_ui.chat_screen = Some(screen);
                 if !message.is_empty() {
-                    self.handle_chat_input(&message);
+                    self.handle_chat_input(lp, &message);
                 }
                 if close_on_submit {
                     // A sent message discards the draft (DONE), whatever the box holds.
-                    self.close_chat(ChatExit::Done);
+                    self.close_chat(lp, ChatExit::Done);
                 } else {
                     // The line is handled first, then the box empties and chat scrolls back.
                     if let Some(screen) = self.client.chat_ui.chat_screen.as_mut() {
@@ -789,10 +819,13 @@ impl crate::game::ClientGame<'_> {
                 self.client.chat_ui.chat_screen = Some(screen);
             }
         }
-        self.notify_chat_suggestion_completion();
+        self.notify_chat_suggestion_completion(lp);
         handled
     }
-    pub(in crate::game::client_side) fn notify_chat_suggestion_completion(&mut self) {
+    pub(in crate::game::client_side) fn notify_chat_suggestion_completion(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if let Some(completion) = self
             .client
             .chat_ui
@@ -801,6 +834,7 @@ impl crate::game::ClientGame<'_> {
             .and_then(ChatScreen::take_suggestion_completion)
         {
             self.native_chat_suggestion_applied(
+                lp,
                 &completion.original,
                 completion.range.0,
                 completion.range.1,
@@ -843,7 +877,7 @@ impl crate::game::ClientGame<'_> {
     /// a chat line. The Chat option's restrictions stop the message here too,
     /// so a control-socket `chat` cannot send what the player's setting hides.
     #[sunrise_mod_api_macros::replaceable]
-    pub fn handle_chat_input(&mut self, message: &str) {
+    pub fn handle_chat_input(&mut self, lp: &mut crate::game::ClientTurn, message: &str) {
         let message = normalize_chat_message(message);
         if message.is_empty() || !self.chat_abilities().allows(&message) {
             return;
@@ -860,15 +894,15 @@ impl crate::game::ClientGame<'_> {
         if let Some(args) =
             sunrise_profiler_args(&message, self.client.remote.as_ref().map(|r| &r.chat_tree))
         {
-            self.profiler_chat(args);
+            self.profiler_chat(lp, args);
             return;
         }
         if self.client.remote.is_some() {
-            self.send_signed_chat_input(&message);
+            self.send_signed_chat_input(lp, &message);
             return;
         }
         if let Some(command) = message.strip_prefix('/') {
-            self.run_client_native_command(command);
+            self.run_client_native_command(lp, command);
             return;
         }
         let line = Text::translate(
@@ -884,7 +918,7 @@ impl crate::game::ClientGame<'_> {
             line,
             None,
             ChatSource::Player,
-            self.visual_ticks(),
+            self.visual_ticks(lp),
             focused,
         );
     }
@@ -904,13 +938,14 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game) fn chat_press_child(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: u64,
         mapped_cursor: (f32, f32),
     ) -> bool {
         match tag {
             1 => {
-                if self.client.chat_ui.in_bed_chat && self.common.sleeping.is_some() {
-                    self.remote_stop_sleeping();
+                if self.client.chat_ui.in_bed_chat && lp.common.pl.sleeping.is_some() {
+                    self.remote_stop_sleeping(lp);
                     true
                 } else {
                     false
@@ -928,7 +963,7 @@ impl crate::game::ClientGame<'_> {
                 let (x, y) = (f64::from(mapped_cursor.0), f64::from(mapped_cursor.1));
                 let double_click = screen.live_double_click(x, y);
                 if screen.click(&m, &c, x, y, double_click) {
-                    self.notify_chat_suggestion_completion();
+                    self.notify_chat_suggestion_completion(lp);
                     true
                 } else {
                     false
@@ -939,29 +974,32 @@ impl crate::game::ClientGame<'_> {
     }
 
     #[sunrise_mod_api_macros::replaceable]
-    pub fn chat_click(&mut self) -> bool {
+    pub fn chat_click(&mut self, lp: &mut crate::game::ClientTurn) -> bool {
         let cursor = self.chat_pointer();
         let height = self.client.renderer.0.as_ref().map_or(720.0, |r| {
-            self.interface_batch([r.config.width, r.config.height])
-                .height
+            self.gui_frame_for([r.config.width, r.config.height])
+                .size()
+                .1
         });
         let m = Measure(&self.client.gui.atlas.font);
         let c = Commands {
             dispatcher: chat_tree(&self.client.remote),
             registries: &self.common.ui.registries,
         };
-        if self.client.chat_ui.in_bed_chat && self.common.sleeping.is_some() {
+        if self.client.chat_ui.in_bed_chat && lp.common.pl.sleeping.is_some() {
             let width = self.client.renderer.0.as_ref().map_or(1280.0, |r| {
-                self.interface_batch([r.config.width, r.config.height])
-                    .width
+                self.gui_frame_for([r.config.width, r.config.height])
+                    .size()
+                    .0
             });
             let (x, y, w, h) = self
                 .built_chat(width, height)
                 .map_or_else(|| Self::leave_bed_button(width, height), |l| l.leave_bed);
+
             // The button is in the middle, where the cutout's strip moves nothing.
             let at = (self.client.cursor.0 as i32, cursor.1 as i32);
             if sunrise_client::screen_draw::inside(at, x, y, w, h) {
-                self.remote_stop_sleeping();
+                self.remote_stop_sleeping(lp);
                 return true;
             }
         }
@@ -969,7 +1007,7 @@ impl crate::game::ClientGame<'_> {
             let (x, y) = (f64::from(cursor.0), f64::from(cursor.1));
             let double_click = screen.live_double_click(x, y);
             if screen.click(&m, &c, x, y, double_click) {
-                self.notify_chat_suggestion_completion();
+                self.notify_chat_suggestion_completion(lp);
                 return true;
             }
         } else {
@@ -1035,7 +1073,7 @@ impl crate::game::ClientGame<'_> {
                 true
             }
             Some(ClickEvent::OpenUrl(url)) => {
-                self.click_url(url);
+                self.click_url(lp, url);
                 true
             }
             Some(ClickEvent::SuggestCommand(command)) => {
@@ -1045,7 +1083,7 @@ impl crate::game::ClientGame<'_> {
                 true
             }
             Some(ClickEvent::RunCommand(command)) => {
-                self.click_command(&command);
+                self.click_command(lp, &command);
                 true
             }
             Some(ClickEvent::Profiler(command)) => {
@@ -1053,7 +1091,7 @@ impl crate::game::ClientGame<'_> {
                     .strip_prefix('/')
                     .and_then(super::profile_capture::profiler_args)
                 {
-                    self.profiler_chat(args);
+                    self.profiler_chat(lp, args);
                 } else {
                     return false;
                 }
@@ -1062,14 +1100,14 @@ impl crate::game::ClientGame<'_> {
             // Screen.defaultHandleGameClickEvent: the dialog opens over the
             // screen, and closes back to it; a custom action goes back to the server.
             Some(ClickEvent::ShowDialog(dialog)) => {
-                self.show_dialog_ref(&dialog);
+                self.show_dialog_ref(lp, &dialog);
                 true
             }
             // Screen.defaultHandleGameClickEvent: custom actions retain chat.
             // ChatScreen.handleComponentClicked: the queue row's internal id
             // shows the next held-back message; other custom ids go on.
             Some(ClickEvent::Custom { id, .. }) if id == QUEUE_EXPAND_ID => {
-                self.accept_next_delayed_message();
+                self.accept_next_delayed_message(lp);
                 true
             }
             Some(ClickEvent::Custom { id, payload }) => {
@@ -1088,12 +1126,12 @@ impl crate::game::ClientGame<'_> {
     }
     /// `Screen.clickUrlAction`: nothing with Web Links off, else the link
     /// opens, after the confirmation unless Prompt on Links is off.
-    pub fn click_url(&mut self, url: String) {
+    pub fn click_url(&mut self, lp: &mut crate::game::ClientTurn, url: String) {
         if !self.client.settings.chat_links {
             return;
         }
         if self.client.settings.chat_links_prompt {
-            self.open_screen_overlay("link_prompt", |game| {
+            self.open_screen_overlay(lp, "link_prompt", |game, _lp| {
                 game.client.link_prompt = Some(url.into())
             });
         } else {
@@ -1107,6 +1145,7 @@ impl crate::game::ClientGame<'_> {
     /// https pass, as `Util.parseAndValidateUntrustedUri` has it.
     pub(in crate::game) fn confirm_link(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         uri: &str,
         trusted: bool,
     ) -> Result<(), mod_api::OpenLinkError> {
@@ -1117,7 +1156,7 @@ impl crate::game::ClientGame<'_> {
         if !sunrise_core::text::untrusted_http_url(uri) {
             return Err(OpenLinkError::Invalid);
         }
-        self.open_screen_overlay("link_prompt", |game| {
+        self.open_screen_overlay(lp, "link_prompt", |game, _lp| {
             game.client.link_prompt = Some(LinkPrompt {
                 url: uri.to_owned(),
                 trusted,
@@ -1165,7 +1204,11 @@ impl crate::game::ClientGame<'_> {
             100.0,
         )
     }
-    pub(in crate::game::client_side) fn draw_link_prompt(&self, batch: &mut HudBatch) {
+    pub(in crate::game::client_side) fn draw_link_prompt(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let Some(prompt) = &self.client.link_prompt else {
             return;
         };
@@ -1181,23 +1224,27 @@ impl crate::game::ClientGame<'_> {
         });
         let atlas = &self.client.gui.atlas;
         let (w, h) = (batch.width, batch.height);
-        sunrise_client::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
+        sunrise_client::ui::menu_background_full(batch, atlas, w, h, true);
         let labels = prompt.button_keys().map(|key| Text::translate(key, &[]));
         let layout = self.link_prompt_layout(prompt, (w, h));
         layout.draw(batch, atlas, self.client.cursor, &labels);
-        self.draw_overlay_mounted_widgets(batch, "link_prompt");
+        self.draw_overlay_mounted_widgets(lp, batch, "link_prompt");
     }
     /// The prompt's answer: the link opens on yes; either way the chat is back.
-    pub fn answer_link_prompt(&mut self, yes: bool) {
+    pub fn answer_link_prompt(&mut self, lp: &mut crate::game::ClientTurn, yes: bool) {
         let Some(prompt) = self.client.link_prompt.take() else {
             return;
         };
-        self.refresh_screen_widgets();
+        self.refresh_screen_widgets(lp);
         if yes {
             super::packs::open_uri(&prompt.url);
         }
     }
-    pub(in crate::game) fn link_prompt_press_child(&mut self, tag: u64) -> bool {
+    pub(in crate::game) fn link_prompt_press_child(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        tag: u64,
+    ) -> bool {
         let Some(prompt) = self.client.link_prompt.clone() else {
             return false;
         };
@@ -1205,15 +1252,18 @@ impl crate::game::ClientGame<'_> {
         if button > 2 {
             return false;
         }
-        self.play_audio_button_click();
+        self.play_audio_button_click(lp);
         if button == LINK_COPY {
             use sunrise_client::clipboard::Clipboard;
             self.client.clipboard.0.set(&prompt.url);
         }
-        self.answer_link_prompt(button == LINK_YES);
+        self.answer_link_prompt(lp, button == LINK_YES);
         true
     }
-    pub(in crate::game::client_side) fn link_prompt_click(&mut self) -> bool {
+    pub(in crate::game::client_side) fn link_prompt_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         let Some(prompt) = self.client.link_prompt.clone() else {
             return false;
         };
@@ -1221,13 +1271,13 @@ impl crate::game::ClientGame<'_> {
             .link_prompt_layout(&prompt, self.gui_size())
             .pressed_at(self.client.cursor);
         if let Some(button) = pressed {
-            self.play_audio_button_click();
+            self.play_audio_button_click(lp);
             if button == LINK_COPY {
                 // ConfirmLinkScreen.copyToClipboard, then the callback's no.
                 use sunrise_client::clipboard::Clipboard;
                 self.client.clipboard.0.set(&prompt.url);
             }
-            self.answer_link_prompt(button == LINK_YES);
+            self.answer_link_prompt(lp, button == LINK_YES);
         }
         pressed.is_some()
     }
@@ -1235,12 +1285,16 @@ impl crate::game::ClientGame<'_> {
     /// without adding it to the chat history. A client mod's command goes
     /// first, as `ClientPacketListener.sendUnattendedCommand` lets client
     /// commands take it.
-    pub(in crate::game::client_side) fn click_command(&mut self, command: &str) {
+    pub(in crate::game::client_side) fn click_command(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        command: &str,
+    ) {
         if self.client.remote.is_some() {
-            self.send_unattended_command(command);
+            self.send_unattended_command(lp, command);
         } else {
             let command = command.strip_prefix('/').unwrap_or(command);
-            self.run_client_native_command(command);
+            self.run_client_native_command(lp, command);
         }
     }
     /// chat search on or off. The box holds the query: what was typed is put aside
@@ -1264,7 +1318,11 @@ impl crate::game::ClientGame<'_> {
         screen.suggest_command(&m, &c, &next);
     }
     /// Chat lines over the HUD (focused while the chat screen is open).
-    pub(in crate::game) fn draw_chat(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game) fn draw_chat(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let focused = self.client.screen == Screen::Chat;
         let options = self.client.settings.extras.chat;
         self.client
@@ -1303,7 +1361,7 @@ impl crate::game::ClientGame<'_> {
             // Layout borrows a read-only Host while asking listeners.
             let mut chat = std::mem::take(&mut self.client.chat_ui.chat);
             chat.refresh_inline_images(&self.client.gui.atlas, revision, |text| {
-                self.substitute_inline_images(text)
+                self.substitute_inline_images(lp, text)
             });
             self.client.chat_ui.chat = chat;
         }
@@ -1311,13 +1369,13 @@ impl crate::game::ClientGame<'_> {
         self.client.chat_ui.chat.hide_indicator = !self.client.settings.extras.chat_indicator;
         // The fractional tick makes the smooth chat extra's slide move every
         // frame; vanilla's fade reads it too.
-        let now = self.visual_ticks() as f32 + self.common.clock.fraction() as f32;
+        let now = self.visual_ticks(lp) as f32 + self.common.clock.fraction() as f32;
         // NeoForge's `CustomizeGuiOverlayEvent.Chat`: a mod may move the chat's bottom-left
         // corner, and the chat is drawn shifted by as much (`Gui.renderChat`'s translate).
         let (width, height) = (batch.width as i32, batch.height as i32);
         let (home_x, home_y) = (0, height - 40);
         let (mut x, mut y) = (home_x, home_y);
-        self.native_customize_chat_overlay(width, height, focused, &mut x, &mut y);
+        self.native_customize_chat_overlay(lp, width, height, focused, &mut x, &mut y);
         let offset = [(x - home_x) as f32, (y - home_y) as f32];
         self.client
             .chat_ui
@@ -1363,17 +1421,29 @@ impl crate::game::ClientGame<'_> {
         }
         Some(sunrise_protocol::crypto::uuid_string(bits))
     }
-    pub(in crate::game::client_side) fn draw_chat_screen(&mut self, batch: &mut HudBatch) {
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+    pub(in crate::game::client_side) fn draw_chat_screen(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         // ChatScreen extracts focused chat separately, outside the HUD chat slot.
-        self.draw_chat(batch);
+        self.draw_chat(lp, batch);
         let Some(mut screen) = self.client.chat_ui.chat_screen.take() else {
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Foreground,
+            );
             return;
         };
         // ChatScreen.updateNarrationState: the restricted prompt is
         // `displayMode.showRestrictedPrompt`, the abilities' restrictions.
-        let in_bed = self.client.chat_ui.in_bed_chat && self.common.sleeping.is_some();
+        let in_bed = self.client.chat_ui.in_bed_chat && lp.common.pl.sleeping.is_some();
         sunrise_client::widgets::begin_screen(|| {
             super::screen_info::chat(
                 in_bed,
@@ -1421,7 +1491,11 @@ impl crate::game::ClientGame<'_> {
                 sunrise_client::screen_draw::paint(batch, &self.client.gui.atlas, &button)
             });
         }
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Foreground,
+        );
         sunrise_client::screen_draw::paint_tooltip(batch, &self.client.gui.atlas, &draws, tooltip);
         // The hovered message part's tooltip (`renderComponentHoverEffect`),
         // or the text of the message tag under the cursor.
@@ -1453,11 +1527,11 @@ impl crate::game::ClientGame<'_> {
                     sunrise_client::widgets::Cursor::PointingHand,
                 );
             }
-            self.component_hover_effect(batch, &style, pointer);
+            self.component_hover_effect(lp, batch, &style, pointer);
         } else if let Some(tag) = &tag_tooltip {
             // The message tag's text, split at 210.
             let lines = self.wrapped_rows(tag, 210);
-            self.draw_tooltip_lines(batch, &lines, pointer.0, pointer.1);
+            self.draw_tooltip_lines(lp, batch, &lines, pointer.0, pointer.1);
         }
     }
     /// `GuiGraphicsExtractor.componentHoverEffect`: the hover of the text component under the
@@ -1467,24 +1541,25 @@ impl crate::game::ClientGame<'_> {
     /// and UUID while advanced tooltips are on.
     pub fn component_hover_effect(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         batch: &mut HudBatch,
         style: &sunrise_game_data::text::Style,
         at: (f32, f32),
     ) {
-        if self.component_hover_canceled(batch, style, at) {
+        if self.component_hover_canceled(lp, batch, style, at) {
             return;
         }
         if let Some(hover) = &style.hover {
             let wrap = (batch.width as i32 / 2).max(200);
             let lines = self.wrapped_rows(hover, wrap);
-            self.draw_tooltip_lines(batch, &lines, at.0, at.1);
+            self.draw_tooltip_lines(lp, batch, &lines, at.0, at.1);
         } else if let Some(stack) = style
             .hover_item
             .as_deref()
             .and_then(sunrise_items::item_data::stack_from_hover)
             .filter(|s| self.items().get(&s.item).is_some())
         {
-            self.draw_stack_tooltip(batch, &stack, at.0, at.1);
+            self.draw_stack_tooltip(lp, batch, &stack, at.0, at.1);
         } else if let Some(entity) = style
             .hover_entity
             .as_deref()
@@ -1492,12 +1567,13 @@ impl crate::game::ClientGame<'_> {
         {
             // A ShowEntity tooltip only with advanced tooltips on.
             let lines = Self::entity_tooltip_lines(entity);
-            self.draw_tooltip_lines(batch, &lines, at.0, at.1);
+            self.draw_tooltip_lines(lp, batch, &lines, at.0, at.1);
         }
     }
     /// `component_hover`, only while a mod listens: true when a mod cancelled the hover.
     pub(in crate::game::client_side) fn component_hover_canceled(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         style: &sunrise_game_data::text::Style,
         at: (f32, f32),
@@ -1509,14 +1585,17 @@ impl crate::game::ClientGame<'_> {
             return false;
         };
         let mut cancel = false;
-        let mut draw = crate::game::host::draw::GameDrawContext::new(self, batch);
-        self.native_component_hover(mod_api::__private::ComponentHoverCall {
-            draw: &mut draw,
-            hover: &hover,
-            x: at.0 as i32,
-            y: at.1 as i32,
-            cancel: &mut cancel,
-        });
+        let mut draw = crate::game::host::draw::GameDrawContext::new(lp, self, batch);
+        self.native_component_hover(
+            lp,
+            mod_api::__private::ComponentHoverCall {
+                draw: &mut draw,
+                hover: &hover,
+                x: at.0 as i32,
+                y: at.1 as i32,
+                cancel: &mut cancel,
+            },
+        );
         cancel
     }
     /// `Font.split`: a tooltip text wrapped at `width`, one white row per line.
@@ -1595,6 +1674,7 @@ impl crate::game::ClientGame<'_> {
     /// Readback is complete: fire the client hook, then save the image it left.
     pub(in crate::game::client_side) fn save_screenshot(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         mut pending: sunrise_client::gfx::PendingScreenshot,
     ) -> Option<std::result::Result<[u32; 2], String>> {
         if !self
@@ -1627,6 +1707,7 @@ impl crate::game::ClientGame<'_> {
         let mut message = None;
         let mut cancel = false;
         self.native_screenshot(
+            lp,
             pending.image_mut(),
             &mut file_name,
             &mut message,
@@ -1634,7 +1715,7 @@ impl crate::game::ClientGame<'_> {
         );
         if cancel {
             self.client.chat_ui.screenshot_messages.remove(at);
-            self.post_screenshot_chat(screenshot_cancel_line(message));
+            self.post_screenshot_chat(lp, screenshot_cancel_line(message));
             return None;
         }
         let root = sunrise_level::logging::player_dir().join("screenshots");
@@ -1651,6 +1732,7 @@ impl crate::game::ClientGame<'_> {
     /// After a frame: report a finished F2 screenshot in chat.
     pub(in crate::game) fn finish_screenshot(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         result: &std::result::Result<[u32; 2], String>,
         message: Option<Text>,
     ) {
@@ -1674,17 +1756,21 @@ impl crate::game::ClientGame<'_> {
             }
             Err(e) => Text::translate("screenshot.failure", &[Text::literal(e.clone())]),
         };
-        self.post_screenshot_chat(message);
+        self.post_screenshot_chat(lp, message);
     }
 
-    pub(in crate::game::client_side) fn post_screenshot_chat(&mut self, message: Text) {
+    pub(in crate::game::client_side) fn post_screenshot_chat(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        message: Text,
+    ) {
         let focused = self.client.screen == Screen::Chat;
         self.client.chat_ui.chat.add(
             &self.client.gui.atlas,
             message,
             None,
             ChatSource::Client,
-            self.visual_ticks(),
+            self.visual_ticks(lp),
             focused,
         );
     }
@@ -2067,6 +2153,22 @@ pub(in crate::game) mod tests {
         assert!(summonable.contains(&"minecraft:breeze_wind_charge".to_string()));
     }
 
+    /// A content mod's arrow type is summonable, as its thrown types are.
+    #[test]
+    fn summonable_entities_includes_a_content_arrow_type() {
+        let key = mod_api::__private::parts_installation::entity_type_key(u32::MAX);
+        let _ = sunrise_sim::projectiles::register_arrow_types([(
+            "ruby:dart".into(),
+            "ruby:shaft".into(),
+            3.5,
+        )]);
+        let _ =
+            sunrise_sim::projectiles::bind_arrow_type_keys(|id| (id == "ruby:dart").then_some(key));
+        let summonable = summonable_entities(&["minecraft:cow".to_string()], &[] as &[&str]);
+        assert!(summonable.contains(&"ruby:dart".to_string()));
+        assert!(summonable.contains(&"minecraft:cow".to_string()));
+    }
+
     /// Non-summonables `minecraft:player` and `minecraft:fishing_bobber` are
     /// never included in `reg.summonable`.
     #[test]
@@ -2336,7 +2438,7 @@ mod link_and_path_tests {
     fn ask(
         uri: &'static str,
         trusted: bool,
-        check: impl FnOnce(&mut ClientGame<'_>, Result<(), OpenLinkError>),
+        check: impl FnOnce(&mut ClientGame<'_>, &mut crate::game::ClientTurn, Result<(), OpenLinkError>),
     ) {
         let answer = Arc::new(Mutex::new(None));
         let mods: mod_api::Mods = vec![ModEntry::new(
@@ -2350,10 +2452,12 @@ mod link_and_path_tests {
         .into();
         with_mods(mods, || {
             with_client_game(|game| {
-                game.common.options.headless = true;
-                game.native_client_tick_pre();
-                let result = answer.lock().unwrap().take().unwrap();
-                check(game, result);
+                game.with_here(|game, lp| {
+                    game.common.options.headless = true;
+                    game.native_client_tick_pre(lp);
+                    let result = answer.lock().unwrap().take().unwrap();
+                    check(game, lp, result);
+                })
             });
         });
     }
@@ -2362,7 +2466,7 @@ mod link_and_path_tests {
     #[test]
     #[ignore = "daily"]
     fn a_mod_asks_to_open_a_web_link() {
-        ask("https://example.com/a?b=c", false, |game, result| {
+        ask("https://example.com/a?b=c", false, |game, lp, result| {
             assert_eq!(result, Ok(()));
             let prompt = game.client.link_prompt.clone().expect("the prompt opens");
             assert_eq!(prompt.url, "https://example.com/a?b=c");
@@ -2370,11 +2474,11 @@ mod link_and_path_tests {
             assert_eq!(prompt.title_key(), "chat.link.confirm");
             assert_eq!(prompt.button_keys(), ["gui.yes", "chat.copy", "gui.no"]);
             let was_playing = game.client.screen == Screen::Playing;
-            game.answer_link_prompt(false);
+            game.answer_link_prompt(lp, false);
             assert!(game.client.link_prompt.is_none());
             assert_eq!(game.client.screen == Screen::Playing, was_playing);
         });
-        ask("https://example.com/a?b=c", true, |game, result| {
+        ask("https://example.com/a?b=c", true, |game, lp, result| {
             assert_eq!(result, Ok(()));
             let prompt = game.client.link_prompt.clone().expect("the prompt opens");
             assert!(prompt.trusted);
@@ -2383,7 +2487,7 @@ mod link_and_path_tests {
                 prompt.button_keys(),
                 ["chat.link.open", "chat.copy", "gui.cancel"]
             );
-            game.answer_link_prompt(false);
+            game.answer_link_prompt(lp, false);
             assert!(game.client.link_prompt.is_none());
         });
     }
@@ -2393,28 +2497,30 @@ mod link_and_path_tests {
     #[ignore = "daily"]
     fn a_mod_link_must_be_http_or_https() {
         with_client_game(|game| {
-            game.common.options.headless = true;
-            (
-                game.client.settings.chat_links,
-                game.client.settings.chat_links_prompt,
-            ) = (false, false);
-            assert_eq!(game.confirm_link("HTTPS://Example.com", false), Ok(()));
-            assert!(game.client.link_prompt.is_some());
-            game.answer_link_prompt(false);
-            for bad in [
-                "file:///etc/passwd",
-                "javascript:alert(1)",
-                "example.com",
-                "ftp://example.com",
-                "http://a b",
-            ] {
-                assert_eq!(
-                    game.confirm_link(bad, false),
-                    Err(OpenLinkError::Invalid),
-                    "{bad}"
-                );
-                assert!(game.client.link_prompt.is_none(), "{bad}");
-            }
+            game.with_here(|game, lp| {
+                game.common.options.headless = true;
+                (
+                    game.client.settings.chat_links,
+                    game.client.settings.chat_links_prompt,
+                ) = (false, false);
+                assert_eq!(game.confirm_link(lp, "HTTPS://Example.com", false), Ok(()));
+                assert!(game.client.link_prompt.is_some());
+                game.answer_link_prompt(lp, false);
+                for bad in [
+                    "file:///etc/passwd",
+                    "javascript:alert(1)",
+                    "example.com",
+                    "ftp://example.com",
+                    "http://a b",
+                ] {
+                    assert_eq!(
+                        game.confirm_link(lp, bad, false),
+                        Err(OpenLinkError::Invalid),
+                        "{bad}"
+                    );
+                    assert!(game.client.link_prompt.is_none(), "{bad}");
+                }
+            })
         });
     }
 
@@ -2438,16 +2544,18 @@ mod link_and_path_tests {
             ExecutionRole::DedicatedServer,
         ] {
             with_client_game(|game| {
-                game.common.options.execution_role = role;
-                assert_eq!(
-                    game.confirm_link("https://example.com", false),
-                    Err(OpenLinkError::Unavailable)
-                );
-                assert!(game.client.link_prompt.is_none());
-                assert_eq!(
-                    game.open_path(Path::new(".")),
-                    Err(OpenPathError::Unavailable)
-                );
+                game.with_here(|game, lp| {
+                    game.common.options.execution_role = role;
+                    assert_eq!(
+                        game.confirm_link(lp, "https://example.com", false),
+                        Err(OpenLinkError::Unavailable)
+                    );
+                    assert!(game.client.link_prompt.is_none());
+                    assert_eq!(
+                        game.open_path(Path::new(".")),
+                        Err(OpenPathError::Unavailable)
+                    );
+                })
             });
         }
     }

@@ -9,7 +9,12 @@ fn accepts(limit: Option<u32>, stack: Option<&sunrise_items::items::ItemStack>) 
 
 impl crate::game::ServerGame<'_> {
     /// `SideChainPartBlock.getAllBlocksConnectedTo`: left to right, at most three.
-    fn shelf_chain(&self, pos: [i32; 3], facing: Direction) -> Vec<[i32; 3]> {
+    fn shelf_chain(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+        facing: Direction,
+    ) -> Vec<[i32; 3]> {
         let left = match facing {
             Direction::North => Direction::East,
             Direction::East => Direction::South,
@@ -17,7 +22,7 @@ impl crate::game::ServerGame<'_> {
             Direction::West => Direction::North,
             _ => return Vec::new(),
         };
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let behaviours = self.common.res.behaviours();
         if !behaviours
             .tag("minecraft:wooden_shelves")
@@ -30,7 +35,7 @@ impl crate::game::ServerGame<'_> {
             let normal = dir.normal();
             for step in 1..3 {
                 let p = [pos[0] + normal[0] * step, pos[1], pos[2] + normal[2] * step];
-                let state = self.common.world.block(p[0], p[1], p[2]);
+                let state = lp.common.lv.world.block(p[0], p[1], p[2]);
                 let Some(info) = self.common.pack.assets.registry.state(state) else {
                     break;
                 };
@@ -64,23 +69,27 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// `ShelfBlock.useItemOn`: a single swap, or a connected hotbar swap while powered.
-    pub(in crate::game) fn use_shelf(&mut self, hit: &Hit) -> Option<bool> {
+    pub(in crate::game) fn use_shelf(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        hit: &Hit,
+    ) -> Option<bool> {
         use mod_api::Hand;
         if self.common.hand != Hand::Main {
             return None;
         }
-        let (slot, facing, powered) = self.common.shelf_hit(hit)?;
+        let (slot, facing, powered) = self.common.shelf_hit(&lp.common, hit)?;
         let pos = hit.pos;
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         if powered {
-            let chain = self.shelf_chain(pos, facing);
+            let chain = self.shelf_chain(lp, pos, facing);
             let mut swapped = false;
             let count = chain.len();
             for (i, p) in chain.into_iter().enumerate() {
                 let key = (p[0], p[1], p[2]);
-                let limit = self.common.world.container_stack_limit(key);
+                let limit = lp.common.lv.world.container_stack_limit(key);
                 let Some(BlockEntity::Shelf(shelf)) =
-                    self.common.world.block_entities.get_mut(&key)
+                    lp.common.lv.world.block_entities.get_mut(&key)
                 else {
                     continue;
                 };
@@ -90,15 +99,15 @@ impl crate::game::ServerGame<'_> {
                         continue;
                     }
                     let index = index as usize;
-                    if !accepts(limit, self.common.inventory[index].as_ref()) {
+                    if !accepts(limit, lp.common.pl.inventory[index].as_ref()) {
                         continue;
                     }
-                    swapped |= self.common.inventory[index].is_some() || shelf.items[n].is_some();
-                    std::mem::swap(&mut self.common.inventory[index], &mut shelf.items[n]);
+                    swapped |= lp.common.pl.inventory[index].is_some() || shelf.items[n].is_some();
+                    std::mem::swap(&mut lp.common.pl.inventory[index], &mut shelf.items[n]);
                 }
-                self.container_changed(key);
-                let s = self.common.world.block(p[0], p[1], p[2]);
-                self.post_block_game_event("minecraft:entity_interact", p, None, Some(s));
+                self.container_changed(lp, key);
+                let s = lp.common.lv.world.block(p[0], p[1], p[2]);
+                self.post_block_game_event(lp, "minecraft:entity_interact", p, None, Some(s));
             }
             if !swapped {
                 return Some(false);
@@ -111,24 +120,24 @@ impl crate::game::ServerGame<'_> {
             );
             Some(true)
         } else {
-            let held = self.common.inventory[self.common.selected].clone();
+            let held = lp.common.pl.inventory[lp.common.pl.selected].clone();
             let key = (pos[0], pos[1], pos[2]);
-            if !accepts(self.common.world.container_stack_limit(key), held.as_ref()) {
+            if !accepts(lp.common.lv.world.container_stack_limit(key), held.as_ref()) {
                 return Some(false);
             }
-            let Some(BlockEntity::Shelf(shelf)) = self.common.world.block_entities.get_mut(&key)
+            let Some(BlockEntity::Shelf(shelf)) = lp.common.lv.world.block_entities.get_mut(&key)
             else {
                 return None;
             };
             let removed = std::mem::replace(&mut shelf.items[slot], held.clone());
-            self.common.inventory[self.common.selected] =
-                if self.common.creative && removed.is_none() {
+            lp.common.pl.inventory[lp.common.pl.selected] =
+                if lp.common.pl.creative && removed.is_none() {
                     held.clone()
                 } else {
                     removed.clone()
                 };
-            self.container_changed(key);
-            let vibrations = self.common.inventory[self.common.selected]
+            self.container_changed(lp, key);
+            let vibrations = lp.common.pl.inventory[lp.common.pl.selected]
                 .as_ref()
                 .is_none_or(|stack| {
                     let default = self
@@ -157,6 +166,7 @@ impl crate::game::ServerGame<'_> {
                 });
             if vibrations {
                 self.post_block_game_event(
+                    lp,
                     "minecraft:item_interact_finish",
                     pos,
                     None,

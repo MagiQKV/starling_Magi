@@ -130,11 +130,21 @@ pub fn decode_bytes(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
 
 /// [`decode_bytes`], each of its buffers held to `budget` bytes.
 pub(super) fn decode_bytes_within(data: &[u8], budget: usize) -> Result<(u32, u32, Vec<u8>)> {
+    decode_bytes_admitted(data, budget, |_, _| Ok(()))
+}
+/// [`decode_bytes_within`], refused before any pixel buffer is made unless `admit` accepts the
+/// width and height the decoder itself read from `data`: the size checked is the size decoded.
+pub(super) fn decode_bytes_admitted(
+    data: &[u8],
+    budget: usize,
+    admit: impl FnOnce(u32, u32) -> Result<()>,
+) -> Result<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
     decoder.ignore_checksums(true);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info()?;
     check_pack_size(reader.info().width, reader.info().height)?;
+    admit(reader.info().width, reader.info().height)?;
     let size = reader.output_buffer_size().unwrap_or(usize::MAX);
     let mut bytes = image_buffer(&[size], budget)?;
     bytes.resize(size, 0);

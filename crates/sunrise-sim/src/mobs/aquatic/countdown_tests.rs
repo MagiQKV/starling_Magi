@@ -1,4 +1,5 @@
 use super::*;
+use crate::mobs::TestMob;
 use std::sync::Arc;
 
 #[test]
@@ -24,16 +25,16 @@ fn mob_tick_keeps_glow_squid_countdowns_with_no_ai() {
             for no_ai in [false, true] {
                 for initial in [-2, 40] {
                     let kind = Arc::new(types.types["minecraft:glow_squid"].clone());
-                    let mut squid = Mob::new(1, kind, Vec3::new(8.5, 64.0, 8.5), 0.0);
-                    squid.no_ai = no_ai;
-                    squid.no_gravity = true;
+                    let mut squid = TestMob::new(1, kind, Vec3::new(8.5, 64.0, 8.5), 0.0);
+                    squid.synced.set_no_ai(no_ai);
+                    squid.synced.set_no_gravity(true);
                     squid.persistent = true;
                     set_dark_ticks(&mut squid, initial);
                     let mut test_level = crate::health::TestLevel::new(0);
                     let mut events = Vec::new();
                     for elapsed in 1..=10 {
                         assert!(squid.tick(world, &mut test_level.level(), &mut events));
-                        assert_eq!(squid.health, 10.0);
+                        assert_eq!(squid.synced.health(), 10.0);
                         let expected = if initial > 0 {
                             initial - elapsed
                         } else {

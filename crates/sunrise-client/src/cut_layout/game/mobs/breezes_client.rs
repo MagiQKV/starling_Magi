@@ -60,20 +60,23 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.world
+        game.with_here(|game, lp| {lp.common.lv
+            .world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
         // Eight blocks south of the breeze: inside the 32 blocks the dust needs.
-        game.player = Some(sunrise_sim::motion::PlayerMotion::new(
+        lp.common.pl.player.set_live(sunrise_sim::motion::PlayerMotion::new(
             game.motion,
             Vec3::new(8.5, 66.0, 16.5),
         ));
         sunrise_client_gameplay::game::client_side::breezes_client::tests::set_test_particle_camera(
-            &mut game,
+            game,
             [8.5, 66.0, 16.5],
         );
         let kind = game.res.mob_types()["minecraft:breeze"].clone();
-        game.entities.mobs.push(Mob::new(13001, kind, feet, 0.0));
+        let breeze = Mob::new(kind, 0.0);
+        let key = game.admit_object_replica(lp, 13001, breeze.kind.type_key, feet, [0.0, 0.0], breeze.bounds_at(feet));
+        lp.common.lv.bodies.mobs.insert(key, breeze);});
         game
     }
 }

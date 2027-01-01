@@ -15,7 +15,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use sunrise_core::nbt::Tag;
+use sunrise_core::{java_string, nbt::Tag};
 
 /// `RealmsDownloadLatestWorldScreen.checkDownloadSize`'s `5368709120L`.
 pub const SIZE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
@@ -105,7 +105,7 @@ pub fn content_length(link: &str) -> u64 {
     match agent().request("HEAD", link).call() {
         Ok(response) => response
             .header("Content-Length")
-            .and_then(|value| value.trim().parse().ok())
+            .and_then(|value| value.trim().parse().ok()) // java-string: HTTP header value, not Java text
             .unwrap_or(0),
         Err(e) => {
             log::warn!("Realms: could not read the download's size: {e}");
@@ -133,7 +133,7 @@ pub fn download_world(
             progress.set_extracting();
             world = Some(extract_archive(
                 &archive,
-                world_name.trim(),
+                java_string::java_trim(world_name),
                 saves,
                 progress,
             )?);
@@ -190,7 +190,7 @@ fn fetch_to(link: &str, target: &Path, progress: &DownloadProgress) -> Result<()
     }
     let total = response
         .header("Content-Length")
-        .and_then(|value| value.trim().parse().ok())
+        .and_then(|value| value.trim().parse().ok()) // java-string: HTTP header value, not Java text
         .unwrap_or(0);
     progress.begin_file(total);
     let mut reader = response.into_reader();
@@ -278,7 +278,7 @@ fn extract_archive_inner(
     on_extracting: impl FnOnce(),
 ) -> Result<PathBuf, DownloadError> {
     fs::create_dir_all(saves).map_err(DownloadError::failed)?;
-    let folder = world_folder(saves, name);
+    let folder = world_folder(saves, name)?;
     let world = saves.join(&folder);
     fs::create_dir_all(&world).map_err(DownloadError::failed)?;
     let file = File::open(archive).map_err(DownloadError::failed)?;
@@ -338,8 +338,11 @@ fn rename_and_drop_player(world: &Path, name: &str) {
         log::warn!("Realms: the downloaded world has no level data");
         return;
     };
-    data.insert("LevelName".into(), Tag::String(name.trim().into()));
-    data.remove(&"singleplayer_uuid".into());
+    data.insert(
+        "LevelName".into(),
+        Tag::String(java_string::java_trim(name).into()),
+    );
+    data.remove_str("singleplayer_uuid");
     if let Err(e) = crate::save::write_dat(&path, root) {
         log::warn!("Realms: could not name the downloaded world: {e}");
     }
@@ -348,7 +351,7 @@ fn rename_and_drop_player(world: &Path, name: &str) {
 /// `FileDownload.untarGzipArchive`'s name: the characters a folder cannot hold become `_`,
 /// the reserved Windows names gain underscores, an empty name is `Realm`, and a name the
 /// saves folder or a world already uses counts up (`Realm`, `Realm-2`, ...).
-fn world_folder(saves: &Path, name: &str) -> String {
+fn world_folder(saves: &Path, name: &str) -> Result<String, DownloadError> {
     let mut name: String = name
         .chars()
         .map(|c| if matches!(c, '.' | '/' | '"') { '_' } else { c })
@@ -361,17 +364,17 @@ fn world_folder(saves: &Path, name: &str) -> String {
     }
     name = free_file_name(&name);
     let lower = name.to_lowercase();
-    let mut number: u32 = 1;
+    let mut number: i32 = 1;
     for id in level_ids(saves) {
         if id.to_lowercase().starts_with(&lower) {
-            match trailing_number(&id) {
+            match trailing_number(&id)? {
                 Some(found) => number = number.max(found),
-                None => number += 1,
+                None => number = number.wrapping_add(1),
             }
         }
     }
     if acceptable(saves, &name) && number <= 1 {
-        return name;
+        return Ok(name);
     }
     let mut candidate = format!(
         "{name}{}",
@@ -385,14 +388,14 @@ fn world_folder(saves: &Path, name: &str) -> String {
         // Vanilla loops until a name is acceptable; a folder that refuses every name (a
         // read-only saves directory) must not spin a worker forever.
         for _ in 0..1000 {
-            number += 1;
+            number = number.wrapping_add(1);
             candidate = format!("{name}-{number}");
             if acceptable(saves, &candidate) {
                 break;
             }
         }
     }
-    candidate
+    Ok(candidate)
 }
 
 /// `FileDownload.findAvailableFolderName`: a reserved DOS name gains an underscore a side.
@@ -406,13 +409,16 @@ fn free_file_name(folder: &str) -> String {
     }
 }
 
-/// `.*-([0-9]+)$`: the number a world's folder name ends with.
-fn trailing_number(id: &str) -> Option<u32> {
-    let (_, digits) = id.rsplit_once('-')?;
+/// `.*-([0-9]+)$` and `Integer.parseInt`: the number a world's folder name ends with, an error
+/// for one past `int` (vanilla's `NumberFormatException` ends the download).
+fn trailing_number(id: &str) -> Result<Option<i32>, DownloadError> {
+    let Some((_, digits)) = id.rsplit_once('-') else {
+        return Ok(None);
+    };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Ok(None);
     }
-    digits.parse().ok()
+    digits.parse().map(Some).map_err(DownloadError::failed)
 }
 
 /// `LevelStorageSource.findLevelCandidates`: the folders holding a level.dat.
@@ -596,7 +602,7 @@ fn parse_size(field: &[u8]) -> u64 {
         .map(|byte| *byte as char)
         .take_while(|c| *c == ' ' || c.is_ascii_digit())
         .collect::<String>();
-    let trimmed = text.trim();
+    let trimmed = text.trim(); // java-string: tar octal field, only spaces and digits
     if trimmed.is_empty() {
         0
     } else {
@@ -739,7 +745,7 @@ mod tests {
             panic!("level data");
         };
         assert_eq!(
-            data.get(&"LevelName".into()),
+            data.get_str("LevelName"),
             Some(&Tag::String("Friends".into()))
         );
         assert!(!data.contains_key(&"singleplayer_uuid".into()));
@@ -759,13 +765,17 @@ mod tests {
         fs::create_dir_all(saves.join("Friends-3")).unwrap();
         fs::write(saves.join("Friends-3/level.dat"), b"nbt").unwrap();
         fs::create_dir_all(saves.join("Other")).unwrap();
-        assert_eq!(world_folder(&saves, "Friends"), "Friends-4");
-        assert_eq!(world_folder(&saves, "Other"), "Other-2");
-        assert_eq!(world_folder(&saves, "a/b\\c:d?e"), "a_b_c_d_e");
-        assert_eq!(world_folder(&saves, "CON"), "_CON_");
-        assert_eq!(world_folder(&saves, ""), "Realm");
+        assert_eq!(world_folder(&saves, "Friends").unwrap(), "Friends-4");
+        assert_eq!(world_folder(&saves, "Other").unwrap(), "Other-2");
+        assert_eq!(world_folder(&saves, "a/b\\c:d?e").unwrap(), "a_b_c_d_e");
+        assert_eq!(world_folder(&saves, "CON").unwrap(), "_CON_");
+        assert_eq!(world_folder(&saves, "").unwrap(), "Realm");
         // A folder name with nothing wrong is used as it is.
-        assert_eq!(world_folder(&saves, "Fresh"), "Fresh");
+        assert_eq!(world_folder(&saves, "Fresh").unwrap(), "Fresh");
+        // `Integer.parseInt` throws past `int`, which ends the download.
+        fs::create_dir_all(saves.join("Big-2147483648")).unwrap();
+        fs::write(saves.join("Big-2147483648/level.dat"), b"nbt").unwrap();
+        assert!(world_folder(&saves, "Big").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

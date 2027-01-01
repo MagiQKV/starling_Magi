@@ -669,11 +669,12 @@ pub fn take_modified_attribute_rows(
     catalog: &Arc<sunrise_world::attributes::entity::Catalog>,
     modifications: &[mod_api::__private::EntityAttributeModification],
 ) {
-    let modified: std::collections::BTreeSet<&str> = modifications
+    let modified: std::collections::BTreeSet<&str> = modifications // LOOKUP
         .iter()
         .map(|modification| modification.entity.as_str())
         .collect();
     for entity in modified {
+        // ORDER-FREE: sorted keys
         if let (Some(kind), Some(row)) = (types.get_mut(entity), catalog.entity_row(entity)) {
             kind.take_attribute_row(Arc::new(row), catalog);
         }
@@ -741,7 +742,7 @@ pub fn prepare_core(
     // The same prepared gameplay root supplies entity keys and spawner facts,
     // regardless of which client resource layers loaded successfully.
     let spawner_types = mods::register_iterated_registries(root)?;
-    log::info!("load core tables: {:.2}s", started.elapsed().as_secs_f32());
+    log::info!("load core tables: {:.2}s", started.elapsed().as_secs_f32()); // java-string: startup log, not vanilla text
     let CoreTables {
         item_data,
         item_defaults,
@@ -836,7 +837,7 @@ pub fn finish_core(
     let resources = Resources {
         core: WorldCore {
             item_data,
-            facts,
+            facts: Arc::new(facts),
             biomes,
             environment,
             collision,

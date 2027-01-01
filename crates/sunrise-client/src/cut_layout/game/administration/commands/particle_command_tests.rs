@@ -57,16 +57,25 @@ pub(crate) fn game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.block_ticks
-        .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
-        .unwrap();
-    assert!(game.run_command("fill 0 99 0 15 99 15 stone"));
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 100.0, 0.5)));
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
+        lp.common
+            .pl
+            .player
+            .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 100.0, 0.5)));
+    });
     game
 }
 
@@ -81,17 +90,17 @@ fn particle_options_carry_their_codec_data() {
     let mut resources = None;
     let mut game = game(&mut resources);
     // BlockParticleOption: `block_crumble` is the crumbs of the named block.
-    let crumble = drawn(
-        &mut game,
-        "particle minecraft:block_crumble{block_state:\"minecraft:stone\"} 0.5 100.5 0.5 0 0 0 0 1",
+    game.with_turn(|game, lp| {let crumble = drawn(
+        game,
+        lp, "particle minecraft:block_crumble{block_state:\"minecraft:stone\"} 0.5 100.5 0.5 0 0 0 0 1",
     );
     assert_eq!(crumble.ty, ParticleType::BlockCrumble);
     let (sprite, _) = crumble.block.expect("the crumbs carry their block");
     assert_eq!(sprite, "block/stone");
     // DustColorTransitionOptions: `from_color`, `to_color` and `scale`.
     let transition = drawn(
-        &mut game,
-        "particle minecraft:dust_color_transition{from_color:0,to_color:0,scale:2} 0.5 100.5 0.5 0 0 0 0 1",
+        game,
+        lp, "particle minecraft:dust_color_transition{from_color:0,to_color:0,scale:2} 0.5 100.5 0.5 0 0 0 0 1",
     );
     assert_eq!(transition.ty, ParticleType::DustColorTransition);
     assert_eq!(transition.color[..3], [0.0; 3]);
@@ -99,29 +108,29 @@ fn particle_options_carry_their_codec_data() {
     assert_eq!(transition.scale, 2.0);
     // SpellParticleOption: its colour and power.
     let effect = drawn(
-        &mut game,
-        "particle minecraft:effect{color:16711680,power:2} 0.5 100.5 0.5 0 0 0 0 1",
+        game,
+        lp, "particle minecraft:effect{color:16711680,power:2} 0.5 100.5 0.5 0 0 0 0 1",
     );
     assert_eq!(effect.ty, ParticleType::Effect);
     assert_eq!(effect.color[..3], [1.0, 0.0, 0.0]);
     assert_eq!(effect.scale, 2.0);
     // SculkChargeParticleOptions.roll.
     let charge = drawn(
-        &mut game,
-        "particle minecraft:sculk_charge{roll:0.5} 0.5 100.5 0.5 0 0 0 0 1",
+        game,
+        lp, "particle minecraft:sculk_charge{roll:0.5} 0.5 100.5 0.5 0 0 0 0 1",
     );
     assert_eq!(charge.ty, ParticleType::SculkCharge);
     assert_eq!(charge.scale, 0.5);
     // VibrationParticleOption: its block destination and arrival ticks.
     let vibration = drawn(
-        &mut game,
-        "particle minecraft:vibration{destination:{type:\"minecraft:block\",pos:[0,64,0]},arrival_in_ticks:20} 0.5 100.5 0.5 0 0 0 0 1",
+        game,
+        lp, "particle minecraft:vibration{destination:{type:\"minecraft:block\",pos:[0,64,0]},arrival_in_ticks:20} 0.5 100.5 0.5 0 0 0 0 1",
     );
     assert_eq!(vibration.ty, ParticleType::Vibration);
     assert_eq!(
         vibration.vibration,
         Some((PositionSource::Block([0, 64, 0]), [0.5, 64.5, 0.5], 20))
-    );
+    );});
 }
 
 #[cfg(feature = "client")]
@@ -143,30 +152,34 @@ fn typed_particle_commands_suggest_and_execute_the_decoded_value() {
     sunrise_gameplay_common::game::mods::resolve_particle_providers(&Default::default()).unwrap();
     let mut resources = None;
     let mut game = game(&mut resources);
-    let reg = &game.ui.registries;
-    let input = "particle test:meas";
-    let dispatcher = sunrise_command::vanilla::dispatcher();
-    let (_, suggestions) = dispatcher.suggestions(&dispatcher.parse(input, reg), input.len(), reg);
-    assert!(
-        suggestions
-            .iter()
-            .any(|suggestion| suggestion.text == "test:measured")
-    );
-    for invalid in ["test:measured", "test:measured{measure:\"large\"}"] {
-        let error = sunrise_command::args::ArgType::Particle
-            .parse(&mut sunrise_command::Reader::new(invalid), reg)
-            .unwrap_err();
-        assert_eq!(error.key, "particle.invalidOptions");
-    }
-    let measured = drawn(
-        &mut game,
-        "particle test:measured{measure:257} 0.5 100.5 0.5 0 0 0 0 1",
-    );
-    let (value, _) = measured.typed_particle.expect("typed particle requested");
-    assert_eq!(
-        mod_api::__private::encode_particle_stream(&value, 8).unwrap(),
-        [1, 1, 0, 0]
-    );
+    game.with_turn(|game, lp| {
+        let reg = &game.ui.registries;
+        let input = "particle test:meas";
+        let dispatcher = sunrise_command::vanilla::dispatcher();
+        let (_, suggestions) =
+            dispatcher.suggestions(&dispatcher.parse(input, reg), input.len(), reg);
+        assert!(
+            suggestions
+                .iter()
+                .any(|suggestion| suggestion.text == "test:measured")
+        );
+        for invalid in ["test:measured", "test:measured{measure:\"large\"}"] {
+            let error = sunrise_command::args::ArgType::Particle
+                .parse(&mut sunrise_command::Reader::new(invalid), reg)
+                .unwrap_err();
+            assert_eq!(error.key, "particle.invalidOptions");
+        }
+        let measured = drawn(
+            game,
+            lp,
+            "particle test:measured{measure:257} 0.5 100.5 0.5 0 0 0 0 1",
+        );
+        let (value, _) = measured.typed_particle.expect("typed particle requested");
+        assert_eq!(
+            mod_api::__private::encode_particle_stream(&value, 8).unwrap(),
+            [1, 1, 0, 0]
+        );
+    });
 }
 
 #[test]
@@ -192,29 +205,68 @@ fn typed_particle_command_encoder_refusal_does_not_deliver_to_a_guest() {
     hub.guests.update_all(|g| {
         if g.conn == 1 {
             g.brand = "sunrise".into();
-            g.position = [0.5, 100.5, 0.5];
         }
     });
-    game.server.lan = Some(sunrise_gameplay::game::lan::LanHost::for_test(hub));
-    game.server.lan_acting = Some(1);
-    assert!(game.run_command("particle test:measured{measure:1} 0.5 100.5 0.5 0 0 0 0 1 force @s"));
-    assert!(game.server.guest_packets.iter().any(|p| matches!(
-        p,
-        sunrise_protocol::packets::play::Clientbound::LevelParticles(_)
-    )));
-    game.server.guest_packets.clear();
-    game.server.pending_particles.clear();
-    let (ok, outcome) = game.recording_command_outcome(|game| {
-        game.run_command("particle test:measured{measure:-1} 0.5 100.5 0.5 0 0 0 0 1 force @s")
+    for (at, position) in [[0.5, 100.5, 0.5], [100.0, 64.0, 100.0]]
+        .into_iter()
+        .enumerate()
+    {
+        let (conn, uuid, entity_id, name) = {
+            let g = &hub.guests[at];
+            (g.conn, g.uuid, g.entity_id, g.name.as_str().into())
+        };
+        let key = sunrise_sim::lan::PlayerSlab::allocate(
+            &mut game.server.players,
+            sunrise_sim::lan::ActorIdentity {
+                conn,
+                uuid,
+                entity_id,
+                fake: false,
+                name,
+            },
+        )
+        .unwrap();
+        sunrise_sim::lan::PlayerSlab::set_link(
+            &mut game.server.players,
+            key,
+            sunrise_sim::lan::GuestLink::Listed,
+        );
+        hub.guests.update(at, |g| g.player = key);
+        game.server
+            .players
+            .get_mut(key)
+            .unwrap()
+            .body_parts()
+            .seed(position);
+    }
+    game.with_turn(|game, lp| {
+        game.install_test_hub(lp, hub);
+        game.server.players.forged_actor().conn = Some(1);
+        assert!(game.run_command(
+            lp,
+            "particle test:measured{measure:1} 0.5 100.5 0.5 0 0 0 0 1 force @s"
+        ));
+        assert!(lp.pl.out.packets.iter().any(|p| matches!(
+            p,
+            sunrise_protocol::packets::play::Clientbound::LevelParticles(_)
+        )));
+        lp.pl.out.packets.clear();
+        game.server.pending_particles.clear();
+        let (ok, outcome) = game.recording_command_outcome(lp, |game, lp| {
+            game.run_command(
+                lp,
+                "particle test:measured{measure:-1} 0.5 100.5 0.5 0 0 0 0 1 force @s",
+            )
+        });
+        assert!(!ok);
+        assert_eq!(outcome, Some((false, 0)));
+        assert!(lp.pl.out.packets.iter().all(|p| !matches!(
+            p,
+            sunrise_protocol::packets::play::Clientbound::LevelParticles(_)
+        )));
+        assert!(receiver.try_recv().is_err());
+        assert!(game.server.pending_particles.is_empty());
     });
-    assert!(!ok);
-    assert_eq!(outcome, Some((false, 0)));
-    assert!(game.server.guest_packets.iter().all(|p| !matches!(
-        p,
-        sunrise_protocol::packets::play::Clientbound::LevelParticles(_)
-    )));
-    assert!(receiver.try_recv().is_err());
-    assert!(game.server.pending_particles.is_empty());
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -467,6 +468,8 @@ class DependencyPathTests(unittest.TestCase):
                                                     'sunrise-core = { path = "../sunrise-core" }\n',
                 "crates/sunrise-client/src/client_lib.rs": "mod net;\n",
                 "crates/sunrise-client/src/net.rs": "pub fn login() {}\n",
+                "crates/sunrise-client/src/cases.rs": 'pub const CASES: &str =\n'
+                                                      '    include_str!("../tests/fixtures/cases.json");\n',
                 "crates/sunrise-client/tests/fixtures/cases.json": "[]\n",
                 "tools/test_libtest_parity.py": "", "tools/test_mixed_parity.py": "", "tools/test_clientlib_parity.py": "",
             }
@@ -475,14 +478,16 @@ class DependencyPathTests(unittest.TestCase):
                 (root / name).write_text(text)
             deps = parity.TARGET / "debug" / "deps"
             deps.mkdir(parents=True)
-            # A test's include_str! of a data file in another crate's folder names it, not that crate's code.
+            # Use a workspace-relative fixture path and run outcome() from outside root to verify ROOT anchoring.
             sim = [root / "crates/sunrise-sim/src" / name for name in ("lib.rs", "mobs.rs", "mobs_tests.rs")] + [
-                root / "crates/sunrise-client/tests/fixtures/cases.json"]
+                "crates/sunrise-client/tests/fixtures/cases.json"]
             (deps / "sunrise_sim-0123abcd.d").write_text(f"{deps}/sunrise_sim-0123abcd: {' '.join(map(str, sim))}\n")
             examples = parity.TARGET / "debug" / "examples"
             examples.mkdir(parents=True)
-            (examples / "probe_x.d").write_text(f"{examples}/probe_x: {root}/crates/probes/examples/probe_x.rs "
-                                                f"{root}/crates/probes/src/lib.rs\n")
+            # The probe also links a source of the data file's crate that names the file but isn't reached.
+            probe = [root / "crates/probes/examples/probe_x.rs", root / "crates/probes/src/lib.rs",
+                     root / "crates/sunrise-client/src/cases.rs"]
+            (examples / "probe_x.d").write_text(f"{examples}/probe_x: {' '.join(map(str, probe))}\n")
             libtest = ["cargo", "test", "--locked", "-p", "sunrise-sim", "--lib", "--", "mobs_tests::it_turns", "--exact"]
             traces = {"libtest": [libtest],
                       "mixed": [["cargo", "build", "-p", "probes", "--example", "probe_x"],
@@ -492,16 +497,26 @@ class DependencyPathTests(unittest.TestCase):
             crates = {"libtest": ["sunrise-core", "sunrise-sim"], "mixed": ["sunrise-core", "sunrise-sim"],
                       "clientlib": ["sunrise-client", "sunrise-client-lib", "sunrise-core"]}
             found, records = {}, {}
-            for name, commands in traces.items():
-                found[name] = root / f"tools/test_{name}_parity.py"
-                trace = root / f"{name}.trace.json"
-                trace.write_text(json.dumps({"modules": [], "read": [], "commands": commands}))
-                warnings = io.StringIO()
-                with contextlib.redirect_stderr(warnings):
-                    records[name] = parity.outcome(name, found[name], False, 1.0, trace)  # its record, not its outputs
-                self.assertEqual(records[name]["libtest_crates"], crates[name])
-                self.assertIn("crates/sunrise-core/src/lib.rs", records[name]["dependencies"])
-                self.assertEqual("no dep-info for sunrise-client-lib" in warnings.getvalue(), name == "clientlib")
+            with tempfile.TemporaryDirectory() as outside:
+                saved_cwd = os.getcwd()
+                os.chdir(outside)
+                try:
+                    for name, commands in traces.items():
+                        found[name] = root / f"tools/test_{name}_parity.py"
+                        trace = root / f"{name}.trace.json"
+                        trace.write_text(json.dumps({"modules": [], "read": [], "commands": commands}))
+                        warnings = io.StringIO()
+                        with contextlib.redirect_stderr(warnings):
+                            records[name] = parity.outcome(name, found[name], False, 1.0, trace)
+                        self.assertEqual(records[name]["libtest_crates"], crates[name])
+                        self.assertIn("libtest_inputs", records[name])
+                        self.assertIn("crates/sunrise-core/src/lib.rs", records[name]["dependencies"])
+                        said = warnings.getvalue().count("no dep-info for sunrise-client-lib")
+                        self.assertEqual(said, 1 if name == "clientlib" else 0)
+                finally:
+                    os.chdir(saved_cwd)
+            self.assertEqual(records["mixed"]["libtest_inputs"], ["crates/sunrise-client/tests/fixtures/cases.json"])
+            self.assertEqual(records["clientlib"]["libtest_inputs"], [])
             for changed, selected in (("crates/sunrise-sim/src/mobs_tests.rs", {"libtest", "mixed"}),
                                       ("crates/sunrise-core/src/lib.rs", {"libtest", "mixed", "clientlib"}),
                                       ("crates/sunrise-client/src/net.rs", {"clientlib"}),
@@ -509,6 +524,12 @@ class DependencyPathTests(unittest.TestCase):
                                       ("crates/other/src/lib.rs", set())):
                 with self.subTest(changed):
                     self.assertEqual(parity.affected_harnesses(found, records, {changed}), selected)
+            # Legacy v2 lib-test records omitting libtest_inputs still keep non-Rust dependency hits.
+            legacy = {name: {k: v for k, v in rec.items() if k != "libtest_inputs"} for name, rec in records.items()}
+            self.assertEqual(
+                parity.affected_harnesses(found, legacy, {"crates/sunrise-client/tests/fixtures/cases.json"}),
+                {"libtest", "mixed", "clientlib"},
+            )
 
     def test_a_record_of_another_version_is_no_pass_and_selects_its_harness(self):
         # A pass recorded before lib-test harnesses listed their crates must run again once, not stay current.
@@ -1168,7 +1189,7 @@ class LargeOutputTests(unittest.TestCase):
 
 
 class FakeExecutor:
-    """Runs nothing: each start of a harness takes the next status from its script, a list."""
+    """Runs nothing: each start of a harness takes the next status (or record fields) from its script, a list."""
     name, dead, max_peak = "fake", False, None
 
     def __init__(self):
@@ -1185,7 +1206,9 @@ class FakeExecutor:
 
     def start(self, label, script, reuse, expected, shard=None):
         self.started.append((label, reuse))
-        self.finished.append((label, {"status": script.pop(0), "seconds": 1.0, "dependencies": []}))
+        entry = script.pop(0)
+        fields = {"status": entry} if isinstance(entry, str) else entry
+        self.finished.append((label, {"seconds": 1.0, "dependencies": [], **fields}))
         return True
 
     def poll(self):
@@ -1226,6 +1249,16 @@ class RerunTests(unittest.TestCase):
         results, started, _ = self.run_harnesses({"food": ["fail", "fail"]})
         self.assertEqual((results["food"]["status"], results["food"]["fresh_rerun"], len(started)), ("fail", "fail", 2))
 
+    def test_a_failure_that_replayed_no_oracle_run_gets_no_fresh_rerun(self):
+        results, started, _ = self.run_harnesses({"food": [{"status": "fail", "replayed": 0}],
+                                                  "loot": [{"status": "fail", "replayed": 1}, "pass"]})
+        self.assertEqual(sorted(started), [("food", True), ("loot", False), ("loot", True)])
+        self.assertEqual(results["food"]["status"], "fail")
+        self.assertNotIn("fresh_rerun", results["food"])
+        self.assertTrue(results["food"]["oracle_reuse"])
+        self.assertNotIn("replayed", results["food"])
+        self.assertEqual((results["loot"]["status"], results["loot"]["fresh_rerun"]), ("fail", "pass"))
+
     def test_repeated_runs_get_no_rerun(self):
         results, started, _ = self.run_harnesses({"food": ["pass", "fail"]}, rounds={"food": 2})
         self.assertEqual((results["food"]["status"], len(started)), ("fail", 2))
@@ -1259,6 +1292,98 @@ class RerunTests(unittest.TestCase):
             text = summary.read_text()
         self.assertIn("food", text)
         self.assertNotIn("loot", text)
+
+
+class RunnerSetupTests(unittest.TestCase):
+    def test_a_harness_without_records_prebuilds_what_its_script_builds(self):
+        probe = ["cargo", "build", "--profile", "fast", "-p", "sunrise-world", "--example", "world_probe"]
+        game = ["cargo", "build", "--profile", "fast", "-p", "sunrise-game", "--bin", "sunrise-client",
+                "--no-default-features"]
+        recorded = parity.artifacts_of(["cargo", "build", "--profile", "fast", "-p", "sunrise-block", "--example", "b"])
+        builds = {"tools/test_food_parity.py": [probe, game, probe], "tools/test_loot_parity.py": [probe]}
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "SHARED", Path(temp)), \
+                mock.patch("tools.ci.check_parity_harness_builds.harness_builds", create=True,
+                           side_effect=lambda script, root: (builds[script], [])):
+            artifacts, built_by = parity.probe_artifacts(
+                {"food": "tools/test_food_parity.py", "loot": "tools/test_loot_parity.py"},
+                {"loot": {"status": "pass", "artifacts": recorded}})
+        world, client = parity.artifacts_of(probe)[0], parity.artifacts_of(game)[0]
+        self.assertEqual(built_by, {"food": [world, client], "loot": [*recorded, world]})
+        self.assertEqual(artifacts, [world, client, *recorded])
+        self.assertEqual(parity.prebuild_commands(artifacts), [
+            ["cargo", "build", "--locked", "--profile", "fast", "-p", "sunrise-block", "--example", "b"],
+            ["cargo", "build", "--locked", "--profile", "fast", "-p", "sunrise-game", "--no-default-features", "--bin",
+             "sunrise-client"],
+            ["cargo", "build", "--locked", "--profile", "fast", "-p", "sunrise-world", "--example", "world_probe"]])
+
+    def test_local_jobs_default_to_half_the_threads(self):
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in ("PARITY_LOCAL_JOBS", "FLEET_LOAD_JOBS")}
+        with mock.patch.dict(os.environ, environment, clear=True), mock.patch.object(parity.os, "cpu_count", return_value=12):
+            self.assertEqual(parity.default_local_jobs(), 6)
+            self.assertEqual(parity.default_local_jobs(remote=True), parity.REMOTE_LOCAL_JOBS)
+
+    def test_shared_results_live_in_one_place_per_user(self):
+        with mock.patch.dict(os.environ, {"PARITY_SHARED": "/ci/shared", "XDG_CACHE_HOME": "/xdg"}):
+            self.assertEqual(parity.default_shared_dir(), Path("/ci/shared"))
+        with mock.patch.dict(os.environ, {"PARITY_SHARED": "", "XDG_CACHE_HOME": "/xdg"}):
+            self.assertEqual(parity.default_shared_dir(), Path("/xdg/sunrise-parity/shared"))
+        with mock.patch.dict(os.environ, {"PARITY_SHARED": "", "XDG_CACHE_HOME": ""}), \
+                mock.patch.object(parity.Path, "home", return_value=Path("/home/someone")):
+            self.assertEqual(parity.default_shared_dir(), Path("/home/someone/.cache/sunrise-parity/shared"))
+
+    def test_harness_builds_share_the_profiles_and_fresh_runs_reuse_nothing(self):
+        stale = {"PARITY_FRESH": "1", "PARITY_WORLD_CACHE": "/old", "PARITY_SHIM_CACHE": "/old"}
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, stale), \
+                mock.patch.multiple(parity, STATE_DIR=Path(temp), SHIM=Path(temp, "shim"), SHARED=Path(temp, "shared"),
+                                    ORACLE_KEEP=Path(temp, "keep")):
+            reuse, fresh = parity.run_environment(True), parity.run_environment(False)
+        self.assertEqual((reuse["CARGO_PROFILE_DEV_DEBUG"], fresh["CARGO_PROFILE_DEV_DEBUG"]), ("false", "false"))
+        self.assertEqual(reuse["PARITY_WORLD_CACHE"], str(Path(temp, "shared", "worlds")))
+        self.assertEqual(reuse["PARITY_ORACLE_KEEP"], str(Path(temp, "keep")))
+        self.assertNotIn("PARITY_FRESH", reuse)
+        self.assertEqual((fresh["PARITY_FRESH"], fresh["PARITY_JAVA_CACHE"]), ("1", "0"))
+        self.assertNotIn("PARITY_WORLD_CACHE", fresh)
+        self.assertNotIn("PARITY_SHIM_CACHE", fresh)
+
+    def test_java_home_decides_which_java_a_harness_and_the_shim_run(self):
+        with tempfile.TemporaryDirectory() as temp:
+            jdk, system = Path(temp, "jdk"), Path(temp, "system")
+            for home in (jdk, system):
+                (home / "bin").mkdir(parents=True)
+                (home / "bin" / "java").write_text("#!/bin/sh\n", encoding="utf-8")
+                (home / "bin" / "java").chmod(0o755)
+            parity_state = dict(STATE_DIR=Path(temp, "state"), SHIM=Path(temp, "state", "shim"), SHARED=Path(temp, "shared"))
+            setup = {"JAVA_HOME": str(jdk), "PATH": f"{system / 'bin'}{os.pathsep}/usr/local/bin"}
+            with mock.patch.dict(os.environ, setup), mock.patch.multiple(parity, **parity_state):
+                reuse, fresh = parity.run_environment(True), parity.run_environment(False)
+            real = f"{jdk / 'bin'}{os.pathsep}{system / 'bin'}{os.pathsep}/usr/local/bin"
+            self.assertEqual(reuse["PARITY_SHIM_REAL_PATH"], real)
+            self.assertEqual(reuse["PATH"], f"{Path(temp, 'state', 'shim')}{os.pathsep}{real}")
+            self.assertEqual(fresh["PATH"], real)
+            self.assertEqual(shutil.which("java", path=fresh["PATH"]), str(jdk / "bin" / "java"))
+            with mock.patch.dict(os.environ, {**setup, "JAVA_HOME": str(Path(temp, "missing"))}):
+                self.assertEqual(parity.java_first_path(), setup["PATH"])
+            with mock.patch.dict(os.environ, {**setup, "JAVA_HOME": ""}):
+                self.assertEqual(parity.java_first_path(), setup["PATH"])
+
+    @unittest.skipIf(os.name == "nt", "the stub JDKs are shell scripts")
+    def test_the_environment_key_follows_java_home_with_path_fixed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            homes = []
+            for version in ("17.0.1", "25.0.2"):
+                home = Path(temp, f"jdk-{version}")
+                (home / "bin").mkdir(parents=True)
+                for tool in ("java", "javac"):
+                    (home / "bin" / tool).write_text(f"#!/bin/sh\necho '{tool} {version}' >&2\n", encoding="utf-8")
+                    (home / "bin" / tool).chmod(0o755)
+                homes.append(home)
+            keys = []
+            for home in (*homes, homes[0]):
+                with mock.patch.dict(os.environ, {"JAVA_HOME": str(home)}):
+                    keys.append(parity.environment_key(lambda path: "digest"))
+        self.assertNotEqual(keys[0], keys[1])
+        self.assertEqual(keys[0], keys[2])
 
 
 class SoloTests(unittest.TestCase):

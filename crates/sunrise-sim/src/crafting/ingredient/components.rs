@@ -1,6 +1,5 @@
 //! Component patches are validated and decoded once, before publication.
 use super::*;
-use std::collections::HashMap;
 use sunrise_core::nbt::{Compound, Tag};
 use sunrise_items::item_data::ingredient_components::{component_equal, removed, visit_components};
 
@@ -12,7 +11,7 @@ pub struct ComponentPredicate {
     patched: HashSet<String>,
     removed: Vec<String>,
     strict: bool,
-    defaults: HashMap<String, (ItemStack, Vec<String>)>,
+    defaults: crate::fast_hash::FxHashMap<String, (ItemStack, Vec<String>)>, // LOOKUP
 }
 fn decode(patch: Compound) -> ItemStack {
     let (damage, extra) = crate::item_data::decode_components(Some(&Tag::Compound(patch)));

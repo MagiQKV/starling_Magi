@@ -6,6 +6,7 @@ use crate::{
     block_support::{BlockSupportRegistry, SupportQueryError, SupportType},
     compression::invalid,
     fluid::{FluidKind, FluidState},
+    native_survival_hooks::SurvivalAnswer,
     registry::{BlockRegistry, BlockStateId},
 };
 use std::{
@@ -71,9 +72,13 @@ pub enum SurvivalRule {
 /// Version-specific definition inputs, independent of evaluated survival results.
 #[derive(Clone, Debug, Default)]
 pub struct SurvivalDefinitions {
-    pub rules: BTreeMap<String, SurvivalRule>,
-    pub ignition_odds: BTreeMap<String, i32>,
-    pub fence_gates: BTreeSet<String>,
+    pub rules: BTreeMap<String, SurvivalRule>, // LOOKUP
+    pub ignition_odds: BTreeMap<String, i32>,  // LOOKUP
+    pub fence_gates: BTreeSet<String>,         // LOOKUP
+    /// Blocks of `VegetationBlock`'s class: a `TagBelow` rule of theirs is a `mayPlaceOn`.
+    pub vegetation: BTreeSet<String>, // LOOKUP
+    /// Mod blocks declaring vegetation rules whatever their template: `VegetationBlock`'s rule replaces the one in `rules`.
+    pub declared_vegetation: BTreeSet<String>, // LOOKUP
 }
 #[derive(Clone, Copy)]
 enum Rule {
@@ -115,7 +120,11 @@ enum Rule {
     Crop,
     DoublePlant(bool),
     Door(bool),
-    TagBelow(usize),
+    TagBelow {
+        tag: usize,
+        /// Whether the tag is a plant's `mayPlaceOn`, which its soil and its Parts answer first.
+        plant: bool,
+    },
     CactusFlower,
     Seagrass,
     BubbleColumn,
@@ -136,6 +145,39 @@ pub trait SurvivalWorld: DynamicCollisionWorld {
     fn fluid_state(&mut self, position: [i32; 3]) -> Result<FluidState, Self::Error>;
     fn raw_brightness(&mut self, position: [i32; 3], sky_darken: i32) -> Result<i32, Self::Error>;
     fn block_state(&mut self, position: [i32; 3]) -> Result<BlockStateId, Self::Error>;
+    /// Whether a mod's Part may answer a survival question here; if not (the default), none of the questions below is asked.
+    #[inline]
+    fn asks_parts(&mut self) -> bool {
+        false
+    }
+    /// Whether a mod's Part may answer `can_sustain_plant` here; when false, soil-only ground reads are skipped.
+    #[inline]
+    fn asks_can_sustain_plant(&mut self) -> bool {
+        self.asks_parts()
+    }
+    /// `BlockState.canSurvive` of the candidate `state` at `position`, before its own rule.
+    fn part_can_survive(&mut self, _state: BlockStateId, _position: [i32; 3]) -> SurvivalAnswer {
+        SurvivalAnswer::Unanswered
+    }
+    /// `IBlockExtension.canSustainPlant` of `ground` at `ground_position` for `state` on `ground`'s `facing` side.
+    fn part_can_sustain_plant(
+        &mut self,
+        _state: BlockStateId,
+        _ground: BlockStateId,
+        _ground_position: [i32; 3],
+        _facing: Direction,
+    ) -> SurvivalAnswer {
+        SurvivalAnswer::Unanswered
+    }
+    /// `VegetationBlock.mayPlaceOn` of the plant `state`, once its soil left it the decision.
+    fn part_may_place_on(
+        &mut self,
+        _state: BlockStateId,
+        _ground: BlockStateId,
+        _ground_position: [i32; 3],
+    ) -> SurvivalAnswer {
+        SurvivalAnswer::Unanswered
+    }
 }
 #[derive(Debug)]
 pub enum SurvivalError<E> {
@@ -165,7 +207,7 @@ impl<E: std::error::Error + 'static> std::error::Error for SurvivalError<E> {}
 fn rule_or_skip(
     name: &str,
     built: io::Result<Rule>,
-    skipped: &mut BTreeSet<String>,
+    skipped: &mut BTreeSet<String>, // LOOKUP
 ) -> io::Result<Option<Rule>> {
     match built {
         Ok(rule) => Ok(Some(rule)),
@@ -185,36 +227,36 @@ pub struct BlockSurvivalRegistry<'r> {
     solid: BoundBlockProperty,
     liquid: BoundBlockProperty,
     solid_render: BoundBlockProperty,
-    flammable: BTreeSet<BlockStateId>,
-    fence_gates: BTreeSet<BlockStateId>,
-    cactus_support: BTreeSet<BlockStateId>,
-    mushroom_light_override: BTreeSet<BlockStateId>,
+    flammable: BTreeSet<BlockStateId>,               // LOOKUP
+    fence_gates: BTreeSet<BlockStateId>,             // LOOKUP
+    cactus_support: BTreeSet<BlockStateId>,          // LOOKUP
+    mushroom_light_override: BTreeSet<BlockStateId>, // LOOKUP
     rules: Vec<Option<Rule>>,
-    unstable_bottom_center: BTreeSet<BlockStateId>,
-    supports_bamboo: BTreeSet<BlockStateId>,
-    bound_tags: Vec<BTreeSet<BlockStateId>>,
-    cactus_flower: BTreeSet<BlockStateId>,
-    no_seagrass: BTreeSet<BlockStateId>,
-    vegetation: BTreeSet<BlockStateId>,
-    dripleaf: BTreeSet<BlockStateId>,
-    maintains_farmland: BTreeSet<BlockStateId>,
-    cocoa: BTreeSet<BlockStateId>,
-    crops: BTreeSet<BlockStateId>,
-    no_snow: BTreeSet<BlockStateId>,
-    snow_override: BTreeSet<BlockStateId>,
-    mangrove: BTreeSet<BlockStateId>,
-    hanging_mangrove: BTreeSet<BlockStateId>,
-    no_kelp: BTreeSet<BlockStateId>,
-    chorus_plant: BTreeSet<BlockStateId>,
-    chorus_flower: BTreeSet<BlockStateId>,
-    lily_pad: BTreeSet<BlockStateId>,
-    frogspawn: BTreeSet<BlockStateId>,
-    small_dripleaf: BTreeSet<BlockStateId>,
-    sugar_cane: BTreeSet<BlockStateId>,
-    sugar_cane_adjacent: BTreeSet<BlockStateId>,
-    fluid_tags: [u8; 5],
-    bubble_up: BTreeSet<BlockStateId>,
-    bubble_down: BTreeSet<BlockStateId>,
+    unstable_bottom_center: BTreeSet<BlockStateId>, // LOOKUP
+    supports_bamboo: BTreeSet<BlockStateId>,        // LOOKUP
+    bound_tags: Vec<BTreeSet<BlockStateId>>,        // LOOKUP
+    cactus_flower: BTreeSet<BlockStateId>,          // LOOKUP
+    no_seagrass: BTreeSet<BlockStateId>,            // LOOKUP
+    vegetation: BTreeSet<BlockStateId>,             // LOOKUP
+    dripleaf: BTreeSet<BlockStateId>,               // LOOKUP
+    maintains_farmland: BTreeSet<BlockStateId>,     // LOOKUP
+    cocoa: BTreeSet<BlockStateId>,                  // LOOKUP
+    crops: BTreeSet<BlockStateId>,                  // LOOKUP
+    no_snow: BTreeSet<BlockStateId>,                // LOOKUP
+    snow_override: BTreeSet<BlockStateId>,          // LOOKUP
+    mangrove: BTreeSet<BlockStateId>,               // LOOKUP
+    hanging_mangrove: BTreeSet<BlockStateId>,       // LOOKUP
+    no_kelp: BTreeSet<BlockStateId>,                // LOOKUP
+    chorus_plant: BTreeSet<BlockStateId>,           // LOOKUP
+    chorus_flower: BTreeSet<BlockStateId>,          // LOOKUP
+    lily_pad: BTreeSet<BlockStateId>,               // LOOKUP
+    frogspawn: BTreeSet<BlockStateId>,              // LOOKUP
+    small_dripleaf: BTreeSet<BlockStateId>,         // LOOKUP
+    sugar_cane: BTreeSet<BlockStateId>,             // LOOKUP
+    sugar_cane_adjacent: BTreeSet<BlockStateId>,    // LOOKUP
+    fluid_tags: [crate::fluid::FluidSet; 5],
+    bubble_up: BTreeSet<BlockStateId>,   // LOOKUP
+    bubble_down: BTreeSet<BlockStateId>, // LOOKUP
 }
 impl<'r> BlockSurvivalRegistry<'r> {
     pub fn new(
@@ -223,8 +265,8 @@ impl<'r> BlockSurvivalRegistry<'r> {
         support: Arc<BlockSupportRegistry<'r>>,
         collision: Arc<BlockCollisionRegistry<'r>>,
         definitions: &SurvivalDefinitions,
-        tags: &BTreeMap<String, Vec<String>>,
-        fluid_tags: &BTreeMap<String, Vec<String>>,
+        tags: &BTreeMap<String, Vec<String>>,       // LOOKUP
+        fluid_tags: &BTreeMap<String, Vec<String>>, // LOOKUP
     ) -> io::Result<Self> {
         if !std::ptr::eq(registry, properties.registry())
             || !std::ptr::eq(registry, support.registry())
@@ -235,7 +277,8 @@ impl<'r> BlockSurvivalRegistry<'r> {
         for name in definitions
             .rules
             .keys()
-            .chain(definitions.ignition_odds.keys())
+            .chain(definitions.ignition_odds.keys()) // ORDER-FREE: sorted keys
+            // ORDER-FREE: any unknown name gives the same error
             .chain(definitions.fence_gates.iter())
         {
             if registry.default_state(name).is_none() {
@@ -243,11 +286,24 @@ impl<'r> BlockSurvivalRegistry<'r> {
             }
         }
         let mut rules = Vec::with_capacity(registry.len());
-        let mut skipped = BTreeSet::new();
+        let mut skipped = BTreeSet::new(); // LOOKUP
         let mut tag_names = Vec::<String>::new();
-        let mut tag_indices = BTreeMap::<String, usize>::new();
+        let mut tag_indices = BTreeMap::<String, usize>::new(); // LOOKUP
         for id in 0..registry.len() {
             let state = registry.state(BlockStateId(id as u32)).unwrap();
+            let mut bind_tag = |name: &str| {
+                *tag_indices.entry(name.to_owned()).or_insert_with(|| {
+                    tag_names.push(name.to_owned());
+                    tag_names.len() - 1
+                })
+            };
+            if definitions.declared_vegetation.contains(&state.name) {
+                rules.push(Some(Rule::TagBelow {
+                    tag: bind_tag("minecraft:supports_vegetation"),
+                    plant: true,
+                }));
+                continue;
+            }
             let Some(rule) = definitions.rules.get(&state.name) else {
                 rules.push(None);
                 continue;
@@ -398,13 +454,10 @@ impl<'r> BlockSurvivalRegistry<'r> {
                     SurvivalRule::Crop => Rule::Crop,
                     SurvivalRule::DoublePlant => Rule::DoublePlant(upper_half()?),
                     SurvivalRule::Door => Rule::Door(upper_half()?),
-                    SurvivalRule::TagBelow(name) => {
-                        Rule::TagBelow(*tag_indices.entry(name.clone()).or_insert_with(|| {
-                            let index = tag_names.len();
-                            tag_names.push(name.clone());
-                            index
-                        }))
-                    }
+                    SurvivalRule::TagBelow(name) => Rule::TagBelow {
+                        tag: bind_tag(name),
+                        plant: definitions.vegetation.contains(&state.name),
+                    },
                     SurvivalRule::CactusFlower => Rule::CactusFlower,
                     SurvivalRule::Seagrass => Rule::Seagrass,
                     SurvivalRule::BubbleColumn => Rule::BubbleColumn,
@@ -469,17 +522,16 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 .filter(|id| names.contains(&registry.state(*id).unwrap().name))
                 .collect())
         };
-        let fluid_tag = |name: &str| -> io::Result<u8> {
+        let fluid_tag = |name: &str| -> io::Result<crate::fluid::FluidSet> {
             fluid_tags
                 .get(name)
                 .into_iter()
                 .flatten()
-                .try_fold(0, |mask, name| {
-                    Ok(mask
-                        | FluidKind::from_name(name)
-                            .ok_or_else(|| invalid("unknown survival fluid tag member"))?
-                            .mask())
+                .map(|name| {
+                    FluidKind::from_name(name)
+                        .ok_or_else(|| invalid("unknown survival fluid tag member"))
                 })
+                .collect()
         };
         Ok(Self {
             registry,
@@ -581,6 +633,19 @@ impl<'r> BlockSurvivalRegistry<'r> {
             .is_face_sturdy(world, state, position, face, kind)
             .map_err(SurvivalError::Support)
     }
+    /// `SeagrassBlock.mayPlaceOn`, which tall seagrass shares.
+    fn supports_seagrass<W: SurvivalWorld>(
+        &self,
+        world: &mut W,
+        ground: BlockStateId,
+        at: [i32; 3],
+    ) -> Result<bool, SurvivalError<W::Error>> {
+        Ok(self
+            .support
+            .is_face_sturdy(world, ground, at, Direction::Up, SupportType::Full)
+            .map_err(SurvivalError::Support)?
+            && !self.no_seagrass.contains(&ground))
+    }
     fn is_air(&self, state: BlockStateId) -> bool {
         matches!(
             self.registry.state(state).unwrap().name.as_str(),
@@ -660,14 +725,22 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 .is_some_and(|v| v == "lower")
     }
     fn fluid_matches(&self, tag: usize, fluid: FluidState) -> bool {
-        self.fluid_tags[tag] & fluid.kind().mask() != 0
+        self.fluid_tags[tag].contains(fluid.kind())
     }
+    /// `BlockState.canSurvive`: the block's Part first (even for a state with no rule here), then the rule.
     pub fn can_survive<W: SurvivalWorld>(
         &self,
         world: &mut W,
         state: BlockStateId,
         position: [i32; 3],
     ) -> Result<bool, SurvivalError<W::Error>> {
+        if world.asks_parts() && self.registry.state(state).is_some() {
+            match world.part_can_survive(state, position) {
+                SurvivalAnswer::Unanswered => {}
+                SurvivalAnswer::Answer(survives) => return Ok(survives),
+                SurvivalAnswer::Inert => return self.retains_block(world, state, position),
+            }
+        }
         let rule = self
             .rules
             .get(state.0 as usize)
@@ -708,7 +781,11 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         return Ok(false);
                     }
                 }
-                let neighbor = self.read(world, relative(position, Direction::Down))?;
+                let below_pos = relative(position, Direction::Down);
+                let neighbor = self.read(world, below_pos)?;
+                if let Some(s) = self.soil_below(world, state, position, neighbor, below_pos)? {
+                    return Ok(s);
+                }
                 if !self.same_block(neighbor, state) && !self.cactus_support.contains(&neighbor) {
                     return Ok(false);
                 }
@@ -720,15 +797,22 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 Ok(!self.solid.contains(above) || self.fence_gates.contains(&above))
             }
             Rule::Mushroom => {
-                let below = self.read(world, relative(position, Direction::Down))?;
+                let at = relative(position, Direction::Down);
+                let below = self.read(world, at)?;
+                let sustains = self.soil_below(world, state, position, below, at)?;
                 if self.mushroom_light_override.contains(&below) {
                     return Ok(true);
+                }
+                if let Some(sustains) = sustains {
+                    return Ok(sustains);
                 }
                 Ok(world
                     .raw_brightness(position, 0)
                     .map_err(SurvivalError::World)?
                     < 13
-                    && self.solid_render.contains(below))
+                    && self.plant_may_place_on(world, state, below, at, |_| {
+                        Ok(self.solid_render.contains(below))
+                    })?)
             }
             Rule::Multiface(faces) => {
                 for direction in Direction::ALL {
@@ -818,18 +902,20 @@ impl<'r> BlockSurvivalRegistry<'r> {
             Rule::SeaPickle => {
                 let at = relative(position, Direction::Down);
                 let neighbor = self.read(world, at)?;
-                let shape = self
-                    .collision
-                    .collision_shape(world, neighbor, at)
-                    .map_err(SurvivalError::Collision)?;
-                Ok(!shape
-                    .face_shape(Direction::Up)
-                    .map_err(|error| SurvivalError::Registry(invalid(error.to_string())))?
-                    .is_empty()
-                    || self
-                        .support
-                        .is_face_sturdy(world, neighbor, at, Direction::Up, SupportType::Full)
-                        .map_err(SurvivalError::Support)?)
+                self.plant_may_place_on(world, state, neighbor, at, |world| {
+                    let shape = self
+                        .collision
+                        .collision_shape(world, neighbor, at)
+                        .map_err(SurvivalError::Collision)?;
+                    Ok(!shape
+                        .face_shape(Direction::Up)
+                        .map_err(|error| SurvivalError::Registry(invalid(error.to_string())))?
+                        .is_empty()
+                        || self
+                            .support
+                            .is_face_sturdy(world, neighbor, at, Direction::Up, SupportType::Full)
+                            .map_err(SurvivalError::Support)?)
+                })
             }
             Rule::GrowingPlant {
                 head,
@@ -849,22 +935,16 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         .is_face_sturdy(world, neighbor, at, direction, SupportType::Full)
                         .map_err(SurvivalError::Support)?)
             }
-            Rule::MangrovePropagule(hanging) => {
-                let neighbor = self.read(
-                    world,
-                    relative(
-                        position,
-                        if hanging {
-                            Direction::Up
-                        } else {
-                            Direction::Down
-                        },
-                    ),
-                )?;
-                Ok(if hanging {
-                    self.hanging_mangrove.contains(&neighbor)
-                } else {
-                    self.mangrove.contains(&neighbor)
+            Rule::MangrovePropagule(true) => {
+                self.soil_or(world, state, position, Direction::Up, |above| {
+                    self.hanging_mangrove.contains(&above)
+                })
+            }
+            Rule::MangrovePropagule(false) => {
+                let at = relative(position, Direction::Down);
+                let neighbor = self.read(world, at)?;
+                self.may_place_on(world, state, neighbor, at, |_| {
+                    Ok(self.mangrove.contains(&neighbor))
                 })
             }
             Rule::Speleothem(direction) => {
@@ -943,7 +1023,8 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         == self.registry.state(state).unwrap().properties.get("facing"))
             }
             Rule::ChorusPlant => {
-                let below = self.read(world, relative(position, Direction::Down))?;
+                let below_pos = relative(position, Direction::Down);
+                let below = self.read(world, below_pos)?;
                 let above = self.read(world, relative(position, Direction::Up))?;
                 let crowded = !self.is_air(above) && !self.is_air(below);
                 for direction in [
@@ -964,10 +1045,18 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         }
                     }
                 }
-                Ok(self.same_block(below, state) || self.chorus_plant.contains(&below))
+                Ok(self
+                    .soil_below(world, state, position, below, below_pos)?
+                    .unwrap_or_else(|| {
+                        self.same_block(below, state) || self.chorus_plant.contains(&below)
+                    }))
             }
             Rule::ChorusFlower => {
-                let below = self.read(world, relative(position, Direction::Down))?;
+                let below_pos = relative(position, Direction::Down);
+                let below = self.read(world, below_pos)?;
+                if let Some(s) = self.soil_below(world, state, position, below, below_pos)? {
+                    return Ok(s);
+                }
                 if self.is_named(below, "minecraft:chorus_plant")
                     || self.chorus_flower.contains(&below)
                 {
@@ -996,28 +1085,30 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 Ok(found)
             }
             Rule::PitcherCrop(upper) => {
+                let sustains = self.crop_soil_decision(world, state, position)?;
                 if !upper
                     && world
                         .raw_brightness(position, 0)
                         .map_err(SurvivalError::World)?
                         < 8
                 {
-                    return Ok(false);
+                    return Ok(sustains == Some(true));
                 }
-                let below = self.read(world, relative(position, Direction::Down))?;
-                Ok(if upper {
-                    self.is_lower_half(below, state)
-                } else {
-                    self.crops.contains(&below)
-                })
+                let at = relative(position, Direction::Down);
+                let below = self.read(world, at)?;
+                if upper {
+                    return Ok(self.is_lower_half(below, state));
+                }
+                self.may_place_on(world, state, below, at, |_| Ok(self.crops.contains(&below)))
             }
             Rule::SugarCane => {
                 let below = relative(position, Direction::Down);
                 let neighbor = self.read(world, below)?;
-                if self.registry.state(neighbor).unwrap().name
-                    == self.registry.state(state).unwrap().name
-                {
+                if self.same_block(neighbor, state) {
                     return Ok(true);
+                }
+                if let Some(s) = self.soil_below(world, state, position, neighbor, below)? {
+                    return Ok(s);
                 }
                 if !self.sugar_cane.contains(&neighbor) {
                     return Ok(false);
@@ -1041,12 +1132,14 @@ impl<'r> BlockSurvivalRegistry<'r> {
             Rule::LilyPad => {
                 let below = relative(position, Direction::Down);
                 let neighbor = self.read(world, below)?;
-                let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
-                let fluid_here = world.fluid_state(position).map_err(SurvivalError::World)?;
-                Ok(
-                    (self.fluid_matches(1, fluid_below) || self.lily_pad.contains(&neighbor))
-                        && fluid_here.kind() == FluidKind::Empty,
-                )
+                self.may_place_on(world, state, neighbor, below, |world| {
+                    let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
+                    let fluid_here = world.fluid_state(position).map_err(SurvivalError::World)?;
+                    Ok(
+                        (self.fluid_matches(1, fluid_below) || self.lily_pad.contains(&neighbor))
+                            && fluid_here.kind() == FluidKind::Empty,
+                    )
+                })
             }
             Rule::Frogspawn => {
                 let below = relative(position, Direction::Down);
@@ -1067,17 +1160,20 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 world.fluid_state(position).map_err(SurvivalError::World)?,
             )),
             Rule::SmallDripleaf(upper) => {
-                let neighbor = self.read(world, relative(position, Direction::Down))?;
+                let at = relative(position, Direction::Down);
+                let neighbor = self.read(world, at)?;
                 if upper {
                     return Ok(self.is_lower_half(neighbor, state));
                 }
-                Ok(self.small_dripleaf.contains(&neighbor)
-                    || (world
-                        .fluid_state(position)
-                        .map_err(SurvivalError::World)?
-                        .kind()
-                        == FluidKind::Water
-                        && self.vegetation.contains(&neighbor)))
+                self.may_place_on(world, state, neighbor, at, |world| {
+                    Ok(self.small_dripleaf.contains(&neighbor)
+                        || (world
+                            .fluid_state(position)
+                            .map_err(SurvivalError::World)?
+                            .kind()
+                            == FluidKind::Water
+                            && self.vegetation.contains(&neighbor)))
+                })
             }
             Rule::TallSeagrass(upper) => {
                 let below = relative(position, Direction::Down);
@@ -1086,21 +1182,17 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 }
                 let fluid = world.fluid_state(position).map_err(SurvivalError::World)?;
                 let neighbor = self.read(world, below)?;
-                Ok(self
-                    .support
-                    .is_face_sturdy(world, neighbor, below, Direction::Up, SupportType::Full)
-                    .map_err(SurvivalError::Support)?
-                    && !self.no_seagrass.contains(&neighbor)
-                    && self.fluid_matches(0, fluid)
+                Ok(self.may_place_on(world, state, neighbor, below, |world| {
+                    self.supports_seagrass(world, neighbor, below)
+                })? && self.fluid_matches(0, fluid)
                     && fluid.is_full())
             }
-            Rule::BigDripleaf => {
-                let below = self.read(world, relative(position, Direction::Down))?;
-                Ok(matches!(
+            Rule::BigDripleaf => self.soil_or(world, state, position, Direction::Down, |below| {
+                matches!(
                     self.registry.state(below).unwrap().name.as_str(),
                     "minecraft:big_dripleaf" | "minecraft:big_dripleaf_stem"
-                ) || self.dripleaf.contains(&below))
-            }
+                ) || self.dripleaf.contains(&below)
+            }),
             Rule::BigDripleafStem => {
                 let below = self.read(world, relative(position, Direction::Down))?;
                 let above = self.read(world, relative(position, Direction::Up))?;
@@ -1118,20 +1210,31 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 Ok(!self.solid.contains(self.read(world, above)?)
                     || self.maintains_farmland.contains(&self.read(world, above)?))
             }
-            Rule::Cocoa(direction) => Ok(self
-                .cocoa
-                .contains(&self.read(world, relative(position, direction))?)),
-            Rule::Crop => Ok(world
-                .raw_brightness(position, 0)
-                .map_err(SurvivalError::World)?
-                >= 8
-                && self
-                    .crops
-                    .contains(&self.read(world, relative(position, Direction::Down))?)),
+            Rule::Cocoa(direction) => self.soil_or(world, state, position, direction, |log| {
+                self.cocoa.contains(&log)
+            }),
+            Rule::Crop => {
+                if let Some(sustains) = self.crop_soil_decision(world, state, position)? {
+                    return Ok(sustains);
+                }
+                if world
+                    .raw_brightness(position, 0)
+                    .map_err(SurvivalError::World)?
+                    < 8
+                {
+                    return Ok(false);
+                }
+                let at = relative(position, Direction::Down);
+                let below = self.read(world, at)?;
+                self.may_place_on(world, state, below, at, |_| Ok(self.crops.contains(&below)))
+            }
             Rule::DoublePlant(upper) => {
-                let below = self.read(world, relative(position, Direction::Down))?;
+                let at = relative(position, Direction::Down);
+                let below = self.read(world, at)?;
                 if !upper {
-                    return Ok(self.vegetation.contains(&below));
+                    return self.may_place_on(world, state, below, at, |_| {
+                        Ok(self.vegetation.contains(&below))
+                    });
                 }
                 let neighbor = self.registry.state(below).unwrap();
                 Ok(neighbor.name == self.registry.state(state).unwrap().name
@@ -1151,26 +1254,39 @@ impl<'r> BlockSurvivalRegistry<'r> {
                     .is_face_sturdy(world, neighbor, below, Direction::Up, SupportType::Full)
                     .map_err(SurvivalError::Support)
             }
-            Rule::TagBelow(index) => Ok(self.bound_tags[index]
-                .contains(&self.read(world, relative(position, Direction::Down))?)),
+            Rule::TagBelow { tag, plant } => {
+                let at = relative(position, Direction::Down);
+                let below = self.read(world, at)?;
+                let supports = self.bound_tags[tag].contains(&below);
+                if !plant {
+                    return Ok(supports);
+                }
+                self.may_place_on(world, state, below, at, |_| Ok(supports))
+            }
             Rule::CactusFlower => {
                 let below = relative(position, Direction::Down);
-                self.read(world, below)?;
-                let neighbor = self.read(world, below)?;
-                Ok(self.cactus_flower.contains(&neighbor)
-                    || self
-                        .support
-                        .is_face_sturdy(world, neighbor, below, Direction::Up, SupportType::Center)
-                        .map_err(SurvivalError::Support)?)
+                let ground = self.read(world, below)?;
+                self.may_place_on(world, state, ground, below, |world| {
+                    let neighbor = self.read(world, below)?;
+                    Ok(self.cactus_flower.contains(&neighbor)
+                        || self
+                            .support
+                            .is_face_sturdy(
+                                world,
+                                neighbor,
+                                below,
+                                Direction::Up,
+                                SupportType::Center,
+                            )
+                            .map_err(SurvivalError::Support)?)
+                })
             }
             Rule::Seagrass => {
                 let below = relative(position, Direction::Down);
                 let neighbor = self.read(world, below)?;
-                Ok(self
-                    .support
-                    .is_face_sturdy(world, neighbor, below, Direction::Up, SupportType::Full)
-                    .map_err(SurvivalError::Support)?
-                    && !self.no_seagrass.contains(&neighbor))
+                self.may_place_on(world, state, neighbor, below, |world| {
+                    self.supports_seagrass(world, neighbor, below)
+                })
             }
             Rule::BubbleColumn => {
                 let below = self.read(world, relative(position, Direction::Down))?;
@@ -1222,9 +1338,11 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         || self.support(world, below, Direction::Up, SupportType::Center, true)?,
                 )
             }
-            Rule::SupportsBamboo => Ok(self
-                .supports_bamboo
-                .contains(&self.read(world, relative(position, Direction::Down))?)),
+            Rule::SupportsBamboo => {
+                self.soil_or(world, state, position, Direction::Down, |below| {
+                    self.supports_bamboo.contains(&below)
+                })
+            }
         }
     }
 }
@@ -1243,6 +1361,13 @@ fn direction_name(direction: Direction) -> &'static str {
         Direction::East => "east",
     }
 }
+
+mod soil;
+
+#[cfg(test)]
+pub(crate) mod part_tests;
+#[cfg(test)]
+mod soil_part_tests;
 
 #[cfg(test)]
 mod rule_or_skip_tests {
@@ -1263,5 +1388,192 @@ mod rule_or_skip_tests {
         assert!(rule_or_skip("minecraft:kelp", bad(), &mut skipped).is_err());
         let good = rule_or_skip("biomesoplenty:high_grass", Ok(Rule::Always), &mut skipped);
         assert!(matches!(good.unwrap(), Some(Rule::Always)));
+    }
+
+    #[test]
+    fn sugar_cane_survives_beside_a_mod_fluid_in_supports_sugar_cane_adjacently() {
+        use super::{
+            BlockCollisionRegistry, BlockPropertiesRegistry, BlockRegistry, BlockStateId,
+            BlockSupportRegistry, BlockSurvivalRegistry, DynamicCollisionWorld, FluidKind,
+            FluidState, SurvivalDefinitions, SurvivalRule, SurvivalWorld,
+        };
+        use crate::block_collision::ShulkerCollisionState;
+        use crate::collision::CachedCollisionRegistry;
+        use crate::dynamic_support::DynamicSupportWorld;
+        use crate::fluid::FluidStateTable;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use sunrise_core::nbt::Tag;
+
+        let mod_fluid = crate::fluid::register_mod_fluid(crate::fluid::ModFluidType {
+            id: "test:cane_fluid_7383".into(),
+            flowing_id: "test:flowing_cane_fluid_7383".into(),
+            block_id: "test:cane_fluid_7383".into(),
+            bucket: None,
+            rules: crate::fluid::ModFluidRules {
+                tick_delay: 5,
+                drop_off: 1,
+                slope_find_distance: 4,
+                converts_to_source: false,
+            },
+        })
+        .unwrap();
+
+        let names = ["minecraft:air", "minecraft:dirt", "minecraft:sugar_cane"];
+        let mut nbt_states: Vec<Tag> = names.iter().map(|&n| Tag::String(n.into())).collect();
+        let mut defaults: sunrise_core::nbt::Compound = names
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (n.into(), Tag::Int(i as i32)))
+            .collect();
+        defaults.insert(
+            "test:cane_fluid_7383".into(),
+            Tag::Int(nbt_states.len() as i32),
+        );
+        nbt_states.push(Tag::compound([
+            ("id", Tag::String("test:cane_fluid_7383".into())),
+            (
+                "properties",
+                Tag::compound([("level", Tag::String("0".into()))]),
+            ),
+        ]));
+        let flowing_id = BlockStateId(nbt_states.len() as u32);
+        nbt_states.push(Tag::compound([
+            ("id", Tag::String("test:cane_fluid_7383".into())),
+            (
+                "properties",
+                Tag::compound([("level", Tag::String("1".into()))]),
+            ),
+        ]));
+        let registry = BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(crate::DATA_VERSION)),
+            ("states", Tag::List(nbt_states.clone())),
+            ("defaults", Tag::Compound(defaults)),
+        ]))
+        .unwrap();
+        let empty = Tag::compound([
+            ("x", Tag::LongArray(vec![0])),
+            ("y", Tag::LongArray(vec![0])),
+            ("z", Tag::LongArray(vec![0])),
+            ("occupied", Tag::ByteArray(vec![])),
+            ("cube", Tag::Byte(0)),
+            ("cube_axes", Tag::Byte(0)),
+            ("discrete_min", Tag::IntArray(vec![0; 3])),
+            ("discrete_max", Tag::IntArray(vec![0; 3])),
+        ]);
+        let collision_tag = Tag::compound([
+            ("DataVersion", Tag::Int(crate::DATA_VERSION)),
+            ("states", Tag::List(nbt_states.clone())),
+            ("shapes", Tag::List(vec![empty.clone()])),
+            ("cached_shapes", Tag::IntArray(vec![0; nbt_states.len()])),
+        ]);
+        let support_tag = Tag::compound([
+            ("DataVersion", Tag::Int(crate::DATA_VERSION)),
+            ("Kind", Tag::String("block_support".into())),
+            ("states", Tag::List(nbt_states.clone())),
+            ("shapes", Tag::List(vec![empty])),
+            ("cached_shapes", Tag::IntArray(vec![0; nbt_states.len()])),
+        ]);
+        let collisions = CachedCollisionRegistry::from_nbt(&collision_tag, &registry).unwrap();
+        let support = Arc::new(BlockSupportRegistry::from_nbt(&support_tag, &registry).unwrap());
+        let blocks = names
+            .iter()
+            .copied()
+            .chain(["test:cane_fluid_7383"])
+            .map(|name| (name.into(), Tag::Byte(0)))
+            .collect();
+        let properties = BlockPropertiesRegistry::from_nbt(
+            &Tag::compound([
+                ("DataVersion", Tag::Int(crate::DATA_VERSION)),
+                ("states", Tag::List(nbt_states)),
+                ("blocks", Tag::Compound(blocks)),
+                ("occlusion", collision_tag),
+            ]),
+            &collisions,
+        )
+        .unwrap();
+        let collision = Arc::new(BlockCollisionRegistry::new(Arc::new(collisions)).unwrap());
+        let definitions = SurvivalDefinitions {
+            rules: BTreeMap::from([("minecraft:sugar_cane".into(), SurvivalRule::SugarCane)]),
+            ..Default::default()
+        };
+        let block_tags = BTreeMap::from([(
+            "minecraft:supports_sugar_cane".into(),
+            vec!["minecraft:dirt".into()],
+        )]);
+        let fluid_tags = BTreeMap::from([(
+            "minecraft:supports_sugar_cane_adjacently".into(),
+            vec!["minecraft:water".into(), "test:cane_fluid_7383".into()],
+        )]);
+        let survival = BlockSurvivalRegistry::new(
+            &registry,
+            &properties,
+            support,
+            collision,
+            &definitions,
+            &block_tags,
+            &fluid_tags,
+        )
+        .unwrap();
+        let fluid_table = FluidStateTable::new(&registry).unwrap();
+        let air = registry.default_state("minecraft:air").unwrap();
+        let dirt = registry.default_state("minecraft:dirt").unwrap();
+        let cane = registry.default_state("minecraft:sugar_cane").unwrap();
+        let mod_source = registry.default_state("test:cane_fluid_7383").unwrap();
+        assert_eq!(
+            fluid_table.get(mod_source).unwrap().kind(),
+            FluidKind::Mod(mod_fluid)
+        );
+        assert_eq!(
+            fluid_table.get(flowing_id).unwrap().kind(),
+            FluidKind::ModFlowing(mod_fluid)
+        );
+
+        struct MapWorld<'a> {
+            blocks: BTreeMap<[i32; 3], BlockStateId>,
+            default: BlockStateId,
+            fluids: &'a FluidStateTable,
+        }
+        impl DynamicSupportWorld for MapWorld<'_> {
+            type Error = std::convert::Infallible;
+            fn shulker_is_closed(&mut self, _: [i32; 3]) -> Result<Option<bool>, Self::Error> {
+                Ok(None)
+            }
+            fn moving_piston_shape(
+                &mut self,
+                _: [i32; 3],
+            ) -> Result<Option<sunrise_core::geometry::VoxelShape>, Self::Error> {
+                Ok(None)
+            }
+        }
+        impl DynamicCollisionWorld for MapWorld<'_> {
+            fn shulker_collision_state(
+                &mut self,
+                _: [i32; 3],
+            ) -> Result<Option<ShulkerCollisionState>, Self::Error> {
+                Ok(None)
+            }
+        }
+        impl SurvivalWorld for MapWorld<'_> {
+            fn fluid_state(&mut self, pos: [i32; 3]) -> Result<FluidState, Self::Error> {
+                let state = self.blocks.get(&pos).copied().unwrap_or(self.default);
+                Ok(self.fluids.get(state).unwrap_or(FluidState::EMPTY))
+            }
+            fn raw_brightness(&mut self, _: [i32; 3], _: i32) -> Result<i32, Self::Error> {
+                Ok(15)
+            }
+            fn block_state(&mut self, pos: [i32; 3]) -> Result<BlockStateId, Self::Error> {
+                Ok(self.blocks.get(&pos).copied().unwrap_or(self.default))
+            }
+        }
+
+        let mut world = MapWorld {
+            blocks: BTreeMap::from([([0, 0, 0], dirt), ([1, 0, 0], mod_source)]),
+            default: air,
+            fluids: &fluid_table,
+        };
+        assert!(survival.can_survive(&mut world, cane, [0, 1, 0]).unwrap());
+        world.blocks.insert([1, 0, 0], flowing_id);
+        assert!(!survival.can_survive(&mut world, cane, [0, 1, 0]).unwrap());
     }
 }

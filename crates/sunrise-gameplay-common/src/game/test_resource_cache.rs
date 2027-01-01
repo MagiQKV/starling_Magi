@@ -302,7 +302,11 @@ fn cached_language(
 }
 
 fn replay_iterated_registries(iterated: &IteratedRegistries) -> std::result::Result<(), String> {
-    let mut living = std::collections::HashMap::with_capacity(iterated.entity_types.len());
+    // LOOKUP
+    let mut living = sunrise_core::fast_hash::FxHashMap::with_capacity_and_hasher(
+        iterated.entity_types.len(),
+        Default::default(),
+    );
     for (id, is_living) in &iterated.entity_types {
         living.insert(id.as_str(), *is_living);
     }
@@ -337,13 +341,11 @@ pub fn hydrate_common_hit(
     }
     replay_iterated_registries(&cached.iterated)?;
     // Mods that requested custom entity-type keys change `type_key` slots inside `Resources`.
-    let entity_keys_match = sunrise_sim::health::LivingTypeKeys::resolve()
-        == cached.resources.living_type_keys()
-        && cached
-            .resources
-            .mob_types()
-            .values()
-            .all(|mob| mob.type_key == mod_api::__private::resolved_entity_type_key(&mob.id));
+    let entity_keys_match =
+        sunrise_sim::health::LivingTypeKeys::resolve() == cached.resources.living_type_keys()
+            && cached.resources.mob_types().values().all(|mob| {
+                Some(mob.type_key) == mod_api::__private::resolved_entity_type_key(&mob.id)
+            });
     if !entity_keys_match {
         return Ok(None);
     }

@@ -136,6 +136,90 @@ impl ClientBossBarEntry {
     }
 }
 
+/// Snapshot of the open server dialog from `ClientSession::client_dialog_view` (content and input metadata only; current input values are excluded).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct ClientDialogView {
+    /// The dialog title (`CommonDialogData.title`) as the server sent it.
+    pub title: Text,
+    /// The body entries in sent order.
+    pub body: Vec<ClientDialogBody>,
+    /// The inputs in sent order.
+    pub inputs: Vec<ClientDialogInput>,
+    /// The button labels in dialog order (notice, confirmation yes/no, multi-action/dialog-list entries then exit, or server-links exit).
+    pub buttons: Vec<Text>,
+}
+
+impl ClientDialogView {
+    /// A dialog view from its parts.
+    pub fn new(
+        title: Text,
+        body: Vec<ClientDialogBody>,
+        inputs: Vec<ClientDialogInput>,
+        buttons: Vec<Text>,
+    ) -> Self {
+        Self {
+            title,
+            body,
+            inputs,
+            buttons,
+        }
+    }
+}
+
+/// One body entry of the open server dialog (`DialogBody`).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub enum ClientDialogBody {
+    /// A plain message (`PlainMessage`): its contents.
+    Message(Text),
+    /// An item body (`ItemBody`): its optional description text (the item itself is not exposed).
+    Item {
+        /// The description beside the item, when sent.
+        description: Option<Text>,
+    },
+}
+
+/// One input of the open server dialog (`Input`): its key, label, and control kind (current value is excluded).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct ClientDialogInput {
+    /// The key the input's value is submitted under.
+    pub key: String,
+    /// The input's label as the server sent it.
+    pub label: Text,
+    /// The input's control kind.
+    pub kind: ClientDialogInputKind,
+}
+
+impl ClientDialogInput {
+    /// A dialog input from its parts.
+    pub fn new(key: String, label: Text, kind: ClientDialogInputKind) -> Self {
+        Self { key, label, kind }
+    }
+}
+
+/// The control kind of a dialog input (`InputControl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub enum ClientDialogInputKind {
+    /// A text field (`TextInput`); `multiline` when it is a multiline one.
+    Text {
+        /// Whether the field takes more than one line.
+        multiline: bool,
+    },
+    /// A checkbox (`BooleanInput`).
+    Boolean,
+    /// A cycling choice (`SingleOptionInput`).
+    SingleOption,
+    /// A slider (`NumberRangeInput`).
+    NumberRange,
+}
+
 /// The local player's current block-breaking operation. An unavailable player
 /// returns `None` from the handle, distinct from [`Self::Idle`].
 #[derive(Clone, Copy, Debug, PartialEq)]

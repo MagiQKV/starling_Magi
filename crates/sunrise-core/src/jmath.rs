@@ -1,47 +1,22 @@
-//! `java.lang.Math` as HotSpot computes it on the machine Sunrise runs on.
-//!
-//! Rust's float functions call the platform's libm, and those round
-//! differently: glibc, Apple's libm and fdlibm disagree in the last bit for
-//! a few percent of arguments. Vanilla's own results differ between machines
-//! too, because HotSpot replaces some `Math` methods with intrinsics:
-//!
-//! - `atan2`, `atan`, `asin`, `acos` and `hypot` are `StrictMath`'s (fdlibm)
-//!   everywhere.
-//! - On x86-64, `sin`, `cos`, `tan`, `exp`, `log`, `log10` and `pow` are
-//!   Intel's libm stubs. `log`'s and `log10`'s are correctly rounded except
-//!   where the result lies within a hair of a rounding tie (`log`: about 6 in
-//!   100,000 arguments near 1 and 2 in 10 million over its usual range;
-//!   `log10`: about 10 in 100,000 near 1 and none of 10 million over its
-//!   usual range), so `log` and `log10` are [`exact`]'s, which glibc's miss
-//!   by far more. `exp` is the stub's own algorithm
-//!   ([`hotspot_exp`]), whose results are not always correctly rounded.
-//!   `sin`, `cos` and `tan` are the stubs' own algorithms (`intel_trig`),
-//!   whose results are not always correctly rounded either. `pow` uses the
-//!   platform libm, which rounds like the stub for nearly every argument.
-//! - On AArch64 only `sin` and `cos` are intrinsics, which compute fdlibm's
-//!   `sin` and `cos` with fused multiply-adds ([`aarch64`]). Everything else
-//!   is `StrictMath`, which the Java SE API defines as fdlibm 5.3's results
-//!   ([`fdlibm`]).
-//! - Other targets (wasm32, 32-bit x86) follow x86-64 except for `sin`, `cos`
-//!   and `tan`, which there are the platform libm's; Windows' libm
-//!   (Microsoft's) rounds `sin` and `cos` differently for about 3% of
-//!   arguments, so there they are correctly rounded instead ([`exact`]).
-//!
-//! So these functions return what vanilla returns on the same machine, on
-//! Linux and on an Apple silicon Mac alike.
+//! `java.lang.Math` as HotSpot computes it per `PLATFORM`: x86-64/Windows/wasm32/x86 use `intel_trig`, `hotspot_exp`, `exact::{log,log10}`, `hotspot_pow` and `hotspot_cbrt`; AArch64 uses `aarch64::{sin,cos}` and `fdlibm` (including `fdlibm::pow`).
 
 pub mod fdlibm;
+pub mod hotspot_cbrt;
 pub mod hotspot_exp;
+pub mod hotspot_pow;
 #[cfg(target_arch = "x86_64")]
 pub mod intel_trig;
 
-/// `Math.sin` and `Math.cos` as HotSpot computes them on AArch64: fdlibm's
-/// algorithm with fused multiply-adds, on every platform.
+/// `Math.sin` and `Math.cos` as HotSpot computes them on AArch64 (fdlibm with FMA).
 pub mod aarch64 {
     pub use super::fdlibm::{cos_fma as cos, sin_fma as sin};
 }
 
-/// Java's float minimum (`min`): NaN propagates, and negative zero is smaller than positive zero.
+const DEGREES_TO_RADIANS: f64 = f64::from_bits(0x3f91_df46_a252_9d39);
+const RADIANS_TO_DEGREES: f64 = f64::from_bits(0x404c_a5dc_1a63_c1f8);
+
+/// `Math.min(float, float)`: NaN propagates and `-0.0 < +0.0`.
+#[inline]
 pub fn min_f32(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
         f32::NAN
@@ -52,28 +27,86 @@ pub fn min_f32(a: f32, b: f32) -> f32 {
     }
 }
 
-/// `Math.round(float)`: the `int` closest to `a`, ties toward positive
-/// infinity (so `-2.5` is `-2`); `NaN` is 0, and values beyond the `int`
-/// range give `i32::MIN` or `i32::MAX`.
+/// `Math.max(float, float)`: NaN propagates and `-0.0 < +0.0`.
+#[inline]
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a == 0.0 && b == 0.0 {
+        f32::from_bits(a.to_bits() & b.to_bits())
+    } else {
+        a.max(b)
+    }
+}
+
+/// `Math.min(double, double)`: NaN propagates and `-0.0 < +0.0`.
+#[inline]
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        f64::from_bits(a.to_bits() | b.to_bits())
+    } else {
+        a.min(b)
+    }
+}
+
+/// `Math.max(double, double)`: NaN propagates and `-0.0 < +0.0`.
+#[inline]
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        f64::from_bits(a.to_bits() & b.to_bits())
+    } else {
+        a.max(b)
+    }
+}
+
+/// `Math.floorDiv(int, int)`: rounds toward negative infinity (`floor_div_i32(i32::MIN, -1) == i32::MIN`).
+#[inline]
+pub fn floor_div_i32(x: i32, y: i32) -> i32 {
+    let q = x.wrapping_div(y);
+    if (x ^ y) < 0 && q.wrapping_mul(y) != x {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// `Math.floorMod(int, int)`: result carries the sign of `y` (`floor_mod_i32(i32::MIN, -1) == 0`).
+#[inline]
+pub fn floor_mod_i32(x: i32, y: i32) -> i32 {
+    let r = x.wrapping_rem(y);
+    if (r ^ y) < 0 && r != 0 { r + y } else { r }
+}
+
+/// `Math.toDegrees(double)`: multiplies by JDK `RADIANS_TO_DEGREES` (`57.29577951308232`).
+#[inline]
+pub fn to_degrees(angrad: f64) -> f64 {
+    angrad * RADIANS_TO_DEGREES
+}
+
+/// `Math.toRadians(double)`: multiplies by JDK `DEGREES_TO_RADIANS` (`0.017453292519943295`).
+#[inline]
+pub fn to_radians(angdeg: f64) -> f64 {
+    angdeg * DEGREES_TO_RADIANS
+}
+
+/// `Math.round(float)`: nearest `int`, ties toward positive infinity, saturating, `NaN -> 0`.
 pub fn round_f32(a: f32) -> i32 {
-    // floor(a + 1/2). The sum is exact in an f64 for 2^-30 <= |a| < 2^31.
-    // Below that it rounds to within 2^-30 of 1/2, whose floor is 0 as the
-    // exact sum's is; above it the cast saturates either way. The cast also
-    // maps NaN to 0.
+    // Widening to f64 makes `a + 0.5` exact across all fractional f32s; cast saturates and maps NaN to 0.
     (f64::from(a) + 0.5).floor() as i32
 }
 
-/// Which platform's `Math` behaviour this build follows: AArch64 first, then
-/// Windows, then the platform libm on every remaining target. Fixed at
-/// compile time; every operation below that differs by platform reads it.
+/// Compile-time `Math` platform profile: AArch64 first, then Windows, then remaining targets (`Libm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
-    /// HotSpot on AArch64: fdlibm with fused multiply-adds for `sin`/`cos`.
+    /// HotSpot on AArch64: fdlibm with fused multiply-adds for `sin`/`cos` and `fdlibm::pow`.
     Aarch64,
-    /// Windows: Microsoft's libm where jmath calls the platform's (`pow`,
-    /// `cbrt`), and off x86-64 correctly rounded `sin` and `cos`.
+    /// Windows: HotSpot ports for `exp`/`pow`/`cbrt`, and off-x86-64 `exact::{sin,cos}`.
     Windows,
-    /// The platform libm.
+    /// Remaining targets: HotSpot ports on x86-64/wasm32/x86.
     Libm,
 }
 
@@ -147,25 +180,23 @@ pub fn log10(x: f64) -> f64 {
     }
 }
 
-/// `Math.pow`.
+/// `Math.pow(double, double)`: `fdlibm::pow` on `Aarch64`, `hotspot_pow::pow` on `Windows`/`Libm`.
 pub fn pow(x: f64, y: f64) -> f64 {
-    // Java differs from C here: a NaN exponent, or |x| == 1 with an infinite
-    // exponent, yields NaN (C returns 1.0). A zero exponent stays 1.0 for any x.
+    // Java returns NaN for NaN exponent or `|x| == 1 && y.is_infinite()`, and `1.0` for `y == ±0.0`.
     if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
         return f64::NAN;
     }
     match PLATFORM {
-        Platform::Aarch64 => libm::pow(x, y),
-        Platform::Windows | Platform::Libm => x.powf(y),
+        Platform::Aarch64 => fdlibm::pow(x, y),
+        Platform::Windows | Platform::Libm => hotspot_pow::pow(x, y),
     }
 }
 
-/// `Math.cbrt`.
+/// `Math.cbrt`: `fdlibm::cbrt` on `Aarch64`, `hotspot_cbrt::cbrt` on `Windows`/`Libm`.
 pub fn cbrt(x: f64) -> f64 {
-    if cfg!(target_arch = "aarch64") {
-        fdlibm::cbrt(x)
-    } else {
-        x.cbrt()
+    match PLATFORM {
+        Platform::Aarch64 => fdlibm::cbrt(x),
+        Platform::Windows | Platform::Libm => hotspot_cbrt::cbrt(x),
     }
 }
 
@@ -194,26 +225,19 @@ pub fn hypot(x: f64, y: f64) -> f64 {
     fdlibm::hypot(x, y)
 }
 
-/// `Math.round(double)`: the nearest `long`, ties toward positive infinity
-/// (so `-2.5` is `-2`), saturating, `NaN` is 0.
+/// `Math.round(double)`: nearest `long`, ties toward positive infinity, saturating, `NaN -> 0`.
 pub fn round(x: f64) -> i64 {
     let f = x.floor();
     (if x - f >= 0.5 { f + 1.0 } else { f }) as i64
 }
 
-/// `sin`, `cos`, `log` and `log10` correctly rounded, as Java's x86-64
-/// intrinsics nearly always are (`sin` and `cos` serve Windows off x86-64,
-/// whose libm rounds them otherwise). Double-double arithmetic (two `f64`s
-/// per value): `x` reduced by a four-part pi/2 (`log`: split into a power of
-/// two and a mantissa near 1), a short series checked against an error bound,
-/// and where the bound leaves the rounding open, the full series with its
-/// terms summed exactly. Checked against 400-bit results on 1.3 million
-/// arguments (`sin`, `cos`), small ones and ones next to multiples of pi/2
-/// among them, and `log` against 70-digit results on 374,000 arguments (none
-/// wrong; every power of two, subnormals and the arguments near 1 among them),
-/// `log10` against 60-digit results on 600,000 (none wrong; near 1, near 10
-/// and every exponent); not a proof. A result left open by the series' 2^-100 is rounded as the
-/// series gives it.
+/// `Math.round(double)`: alias for [`round`].
+#[inline]
+pub fn round_f64(x: f64) -> i64 {
+    round(x)
+}
+
+/// Correctly rounded `sin`, `cos`, `log` and `log10` using double-double arithmetic and Shewchuk summation.
 pub mod exact {
     /// A value `hi + lo` with |lo| <= ulp(hi) / 2.
     #[derive(Clone, Copy)]
@@ -983,21 +1007,21 @@ mod tests {
             fdlibm::hypot,
             (0x4026d31c32ddb50b, 0xc00e7b2771d6867c, 0x40281027bb313aae),
         );
-        // pow
+        // pow (AArch64 uses StrictMath / fdlibm::pow)
         check2(
-            libm::pow,
+            fdlibm::pow,
             (0x3fee04c313607ea6, 0xc00fd156138baf96, 0x3ff4a199ac2c8e9c),
         );
         check2(
-            libm::pow,
+            fdlibm::pow,
             (0x401bb21f8568bd0c, 0xbffeb93d1a2ef904, 0x3f98ecc16a60feee),
         );
         check2(
-            libm::pow,
+            fdlibm::pow,
             (0x407383ff427dadbd, 0x3ffdc5d178d00264, 0x40e56695c058d704),
         );
         check2(
-            libm::pow,
+            fdlibm::pow,
             (0x3fe0c95b66dd6030, 0xc00c9cfde259a3e6, 0x4024194449e9deca),
         );
         // exp
@@ -1100,5 +1124,100 @@ mod tests {
         // NaN payloads may differ, so only NaN-ness is checked.
         assert!(super::atan2(f64::NAN, 1.0).is_nan());
         assert!(super::atan2(1.0, f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn min_max_propagates_nan_and_orders_signed_zeros() {
+        assert!(super::max_f32(f32::NAN, 1.0).is_nan());
+        assert!(super::max_f32(1.0, f32::NAN).is_nan());
+        assert_eq!(super::max_f32(0.0, -0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(super::max_f32(-0.0, 0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(super::max_f32(-0.0, -0.0).to_bits(), (-0.0_f32).to_bits());
+
+        assert!(super::min_f64(f64::NAN, 1.0).is_nan());
+        assert!(super::min_f64(1.0, f64::NAN).is_nan());
+        assert_eq!(super::min_f64(0.0, -0.0).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(super::min_f64(-0.0, 0.0).to_bits(), (-0.0_f64).to_bits());
+
+        assert!(super::max_f64(f64::NAN, 1.0).is_nan());
+        assert!(super::max_f64(1.0, f64::NAN).is_nan());
+        assert_eq!(super::max_f64(0.0, -0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(super::max_f64(-0.0, 0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(super::max_f64(-0.0, -0.0).to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn floor_div_and_floor_mod_match_java_math() {
+        assert_eq!(super::floor_div_i32(i32::MIN, -1), i32::MIN);
+        assert_eq!(super::floor_mod_i32(i32::MIN, -1), 0);
+        assert_eq!(super::floor_div_i32(-1, 2), -1);
+        assert_eq!(super::floor_mod_i32(-1, 2), 1);
+        assert_eq!(super::floor_div_i32(1, -2), -1);
+        assert_eq!(super::floor_mod_i32(1, -2), -1);
+        assert_eq!(super::floor_div_i32(-4, 2), -2);
+        assert_eq!(super::floor_mod_i32(-4, 2), 0);
+        assert_eq!(super::floor_div_i32(i32::MIN, i32::MAX), -2);
+        assert_eq!(super::floor_mod_i32(i32::MIN, i32::MAX), i32::MAX - 1);
+    }
+
+    #[test]
+    fn to_degrees_to_radians_and_round_f64_match_jdk() {
+        assert_eq!(super::to_radians(1.0).to_bits(), 0x3f91_df46_a252_9d39);
+        assert_eq!(super::to_degrees(1.0).to_bits(), 0x404c_a5dc_1a63_c1f8);
+        assert_eq!(super::to_radians(90.0).to_bits(), 0x3ff9_21fb_5444_2d18);
+        assert_eq!(super::to_degrees(1.5).to_bits(), 0x4055_7c65_13ca_d17a);
+        assert_eq!(super::round_f64(-2.5), -2);
+        assert_eq!(super::round_f64(0.499_999_999_999_999_94), 0);
+        assert_eq!(super::round_f64(f64::NAN), 0);
+    }
+
+    #[test]
+    fn dragon_node_and_gateway_angles_and_min_max_match_f32_bits() {
+        for i in 0..24usize {
+            let (step, base) = if i < 12 {
+                ((std::f64::consts::PI / 12.0) as f32, i)
+            } else if i < 20 {
+                ((std::f64::consts::PI / 8.0) as f32, i - 12)
+            } else {
+                ((std::f64::consts::PI / 4.0) as f32, i - 20)
+            };
+            let angle = f64::from(2.0_f32 * (-std::f32::consts::PI + step * base as f32));
+            crate::assert_f32_bits!(
+                super::sin(angle) as f32,
+                exact::sin(angle) as f32,
+                "dragon node {i} sin"
+            );
+            crate::assert_f32_bits!(
+                super::cos(angle) as f32,
+                exact::cos(angle) as f32,
+                "dragon node {i} cos"
+            );
+        }
+
+        for i in 0..20u32 {
+            let angle = 2.0 * (-std::f64::consts::PI + std::f64::consts::PI / 20.0 * f64::from(i));
+            crate::assert_f32_bits!(
+                super::sin(angle) as f32,
+                exact::sin(angle) as f32,
+                "gateway ring {i} sin"
+            );
+            crate::assert_f32_bits!(
+                super::cos(angle) as f32,
+                exact::cos(angle) as f32,
+                "gateway ring {i} cos"
+            );
+        }
+
+        crate::assert_f32_bits!(super::max_f32(f32::NAN, 1.0), f32::NAN);
+        crate::assert_f32_bits!(super::max_f32(1.0, f32::NAN), f32::NAN);
+        crate::assert_f32_bits!(super::max_f32(0.0, -0.0), 0.0);
+        crate::assert_f32_bits!(super::max_f32(-0.0, 0.0), 0.0);
+        crate::assert_f32_bits!(super::max_f32(-0.0, -0.0), -0.0);
+
+        crate::assert_f32_bits!(super::min_f32(f32::NAN, 1.0), f32::NAN);
+        crate::assert_f32_bits!(super::min_f32(1.0, f32::NAN), f32::NAN);
+        crate::assert_f32_bits!(super::min_f32(0.0, -0.0), -0.0);
+        crate::assert_f32_bits!(super::min_f32(-0.0, 0.0), -0.0);
+        crate::assert_f32_bits!(super::min_f32(0.0, 0.0), 0.0);
     }
 }

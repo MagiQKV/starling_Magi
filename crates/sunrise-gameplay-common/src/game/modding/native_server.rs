@@ -21,7 +21,6 @@ pub use argument_kinds::{
     UNCENTERED, argument_type, bounded_parser, custom_parser, custom_value, dimension_value,
     nbt_value, parsed_type, parser, positional_value, resource_parser,
 };
-use mod_api::__private::game::*;
 #[allow(unused_imports)]
 pub use registered_commands::NativeCommandState;
 // Their old home, for mixin code that names them here.
@@ -55,7 +54,10 @@ use sunrise_items::{
 use sunrise_protocol::packets::play::{self, Clientbound as C};
 #[allow(unused_imports)]
 use sunrise_sim::{
-    lan::{abilities::PlayerAbilities, data::component_nbt, guest::Guest},
+    lan::{
+        BodyParts, Bodyless, GuestRead, ModeParts, PlayerParts, ProgressParts,
+        abilities::PlayerAbilities, data::component_nbt, guest::Guest,
+    },
     motion::PlayerMotion,
 };
 
@@ -74,6 +76,7 @@ pub(in crate::game) fn usage_nodes(
     let mut optional_seen = false;
     let mut greedy_seen = false;
     for (index, word) in usage.split_whitespace().enumerate() {
+        // java-string: mod command usage, not vanilla text
         if greedy_seen {
             return Err(format!("`{usage}`: a text argument must be last"));
         }
@@ -506,21 +509,21 @@ pub enum PlayerRead<'a> {
         /// into the level for their turn.
         last_death: Option<&'a (String, [i32; 3])>,
     },
-    Guest(&'a Guest),
+    Guest(GuestRead<'a>),
 }
 
 impl PlayerRead<'_> {
     pub(in crate::game) fn last_death(&self) -> Option<&(String, [i32; 3])> {
         match self {
             Self::Acting { last_death, .. } => *last_death,
-            Self::Guest(guest) => guest.last_death.as_ref(),
+            Self::Guest(guest) => guest.progress.data.last_death.as_ref(),
         }
     }
 
     pub(in crate::game) fn mode(&self) -> Option<i32> {
         match self {
             Self::Acting { mode, .. } => *mode,
-            Self::Guest(guest) => Some(guest.game_mode),
+            Self::Guest(guest) => Some(guest.mode.game_mode()),
         }
     }
 
@@ -535,7 +538,7 @@ impl PlayerRead<'_> {
             Self::Acting {
                 abilities: Some(a), ..
             } => a.instabuild,
-            Self::Guest(guest) => guest.abilities.instabuild,
+            Self::Guest(guest) => guest.mode.abilities.instabuild,
             Self::Acting { mode, .. } => *mode == Some(1),
         }
     }
@@ -545,7 +548,7 @@ impl PlayerRead<'_> {
             Self::Acting {
                 abilities: Some(a), ..
             } => a.may_build,
-            Self::Guest(guest) => guest.abilities.may_build,
+            Self::Guest(guest) => guest.mode.abilities.may_build,
             Self::Acting { mode, .. } => mode.is_some_and(|m| m < 2),
         }
     }
@@ -553,7 +556,7 @@ impl PlayerRead<'_> {
     pub(in crate::game) fn body(&self) -> Option<&PlayerMotion> {
         match self {
             Self::Acting { body, .. } => *body,
-            Self::Guest(guest) => guest.motion.as_deref(),
+            Self::Guest(guest) => guest.body.body.motion(),
         }
     }
 
@@ -561,7 +564,7 @@ impl PlayerRead<'_> {
         let food = &self.body()?.health.food;
         let (level, saturation) = match self {
             Self::Acting { .. } => (food.food, food.saturation),
-            Self::Guest(guest) => (guest.food, guest.saturation),
+            Self::Guest(guest) => (guest.body.body.food(), guest.body.body.saturation()),
         };
         Some(PlayerFood::from(mod_api::__private::built::PlayerFood {
             level,
@@ -587,7 +590,7 @@ impl PlayerRead<'_> {
                 a.flying = body.flying;
                 a
             }
-            Self::Guest(guest) => guest.abilities,
+            Self::Guest(guest) => guest.mode.abilities,
         };
         Some(mod_api::PlayerAbilities::from(
             mod_api::__private::built::PlayerAbilities {
@@ -626,51 +629,66 @@ impl crate::game::CommonGame<'_> {
 #[allow(dead_code)]
 pub trait NativeServerGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Resolve a real online player by UUID, never a fake.
-    fn player(&self, uuid: u128) -> Option<PlayerRef> {
-        self.side_player(uuid)
+    fn player(&self, lp: &crate::game::Turn<Self::TurnSide>, uuid: u128) -> Option<PlayerRef> {
+        self.side_player(lp, uuid)
     }
 
     /// The dimension id and block of the player's last death, through the shared player resolver.
-    fn native_player_last_death_record(&self, player: PlayerRef) -> Option<(String, [i32; 3])> {
-        self.player_read_both(player)?.last_death().cloned()
+    fn native_player_last_death_record(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<(String, [i32; 3])> {
+        self.player_read_both(lp, player)?.last_death().cloned()
     }
 
-    /// `player_handle_read` for the reads that work on both sides.
-    fn player_read_both(&self, player: PlayerRef) -> Option<PlayerRead<'_>> {
-        self.side_player_read_both(player)
+    /// `player_handle_view` for the reads that work on both sides.
+    fn player_read_both<'a>(
+        &'a self,
+        lp: &'a crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<PlayerRead<'a>> {
+        self.side_player_read_both(lp, player)
     }
 
     /// The dimension key of an online player (`ServerPlayer.level().dimension()`).
-    fn player_dimension_key(&self, player: PlayerRef) -> Option<mod_api::DimensionKey> {
-        self.side_player_dimension_key(player)
+    fn player_dimension_key(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<mod_api::DimensionKey> {
+        self.side_player_dimension_key(lp, player)
     }
 
     fn player_collision_flags(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         player: PlayerRef,
     ) -> Result<Option<mod_api::CollisionFlags>, mod_api::LevelReadError> {
-        self.side_player_collision_flags(player)
+        self.side_player_collision_flags(lp, player)
     }
 
     fn player_supporting_block(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         player: PlayerRef,
     ) -> Result<Option<mod_api::BlockPos>, mod_api::LevelReadError> {
         Ok(self
-            .player_read_both(player)
+            .player_read_both(lp, player)
             .and_then(|read| read.body()?.ground.supporting_block))
     }
 
     fn player_on_block(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         player: PlayerRef,
     ) -> Result<Option<mod_api::BlockPos>, mod_api::LevelReadError> {
-        Ok(self.player_read_both(player).and_then(|read| {
+        Ok(self.player_read_both(lp, player).and_then(|read| {
             let body = read.body();
             let position = match read {
                 PlayerRead::Acting { .. } => body?.position,
                 PlayerRead::Guest(guest) => {
-                    let [x, y, z] = guest.position;
+                    let [x, y, z] = guest.position();
                     sunrise_core::geometry::Vec3::new(x, y, z)
                 }
             };
@@ -683,55 +701,91 @@ pub trait NativeServerGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     /// `ServerPlayerGameMode.getGameModeForPlayer` on a server; `AbstractClientPlayer.gameMode` on a client.
-    fn player_game_mode(&self, player: PlayerRef) -> Option<GameMode> {
-        self.player_read_both(player)?
+    fn player_game_mode(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<GameMode> {
+        self.player_read_both(lp, player)?
             .mode()
             .and_then(GameMode::from_id)
     }
 
     /// `Player.isCreative`; Paper `HumanEntity#getGameMode`.
-    fn player_is_creative(&self, player: PlayerRef) -> Option<bool> {
-        Some(self.player_read_both(player)?.creative())
+    fn player_is_creative(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<bool> {
+        Some(self.player_read_both(lp, player)?.creative())
     }
 
     /// `Inventory.getSelectedSlot`: the hotbar slot the player holds, 0..9.
-    fn player_selected_slot(&self, player: PlayerRef) -> Option<usize> {
-        Some(match self.player_read_both(player)? {
-            PlayerRead::Acting { .. } => self.selected,
-            PlayerRead::Guest(guest) => guest.selected,
+    fn player_selected_slot(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<usize> {
+        Some(match self.player_read_both(lp, player)? {
+            PlayerRead::Acting { .. } => lp.common.pl.selected,
+            PlayerRead::Guest(guest) => guest.player.selected,
         })
     }
 
     /// `Player.isSpectator`.
-    fn player_is_spectator(&self, player: PlayerRef) -> Option<bool> {
-        Some(self.player_read_both(player)?.mode() == Some(3))
+    fn player_is_spectator(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<bool> {
+        Some(self.player_read_both(lp, player)?.mode() == Some(3))
     }
 
     /// `Player.mayBuild`; Paper `HumanEntity#getGameMode`.
-    fn player_may_build(&self, player: PlayerRef) -> Option<bool> {
-        Some(self.player_read_both(player)?.may_build())
+    fn player_may_build(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<bool> {
+        Some(self.player_read_both(lp, player)?.may_build())
     }
 
     /// `FoodData.getFoodLevel/getSaturationLevel/getExhaustionLevel`.
-    fn player_food(&self, player: PlayerRef) -> Option<PlayerFood> {
-        self.player_read_both(player)?.food()
+    fn player_food(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<PlayerFood> {
+        self.player_read_both(lp, player)?.food()
     }
 
     /// The level the online player is in (`ServerPlayer.level`).
-    fn player_level(&self, player: PlayerRef) -> Option<LevelRef> {
-        let dim = self.player_dimension_key(player)?;
-        Some(self.side_level_ref(player.fields().entity.epoch(), dim))
+    fn player_level(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<LevelRef> {
+        let dim = self.player_dimension_key(lp, player)?;
+        Some(self.side_level_ref(player.epoch(), dim))
     }
 
     /// The dimension the online player is in (`ServerPlayer.level().dimension()`).
-    fn player_dimension(&self, player: PlayerRef) -> Option<Identifier> {
-        let level = self.player_level(player)?;
+    fn player_dimension(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<Identifier> {
+        let level = self.player_level(lp, player)?;
         Identifier::parse(level.dimension_id()).ok()
     }
 
     /// The brand the player's client announced when it connected (`ServerPlayer.clientBrand`).
-    fn player_client_brand(&self, player: PlayerRef) -> Option<&str> {
-        self.side_player_client_brand(player)
+    fn player_client_brand(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<&str> {
+        self.side_player_client_brand(lp, player)
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> NativeServerGameExt1<'__sg> for G {}
@@ -769,18 +823,13 @@ pub fn system_chat(line: &Text) -> C {
 /// The temporary state of the same persistent guest, not another player or action engine.
 /// Swapped back after the ordinary guest action has restored the server's outer state.
 pub struct ScopedPlayerState {
-    pub(in crate::game) motion: Option<Box<PlayerMotion>>,
-    pub(in crate::game) position: [f64; 3],
+    pub(in crate::game) body: Option<Box<PlayerMotion>>,
     pub(in crate::game) yaw: f32,
     pub(in crate::game) pitch: f32,
     pub(in crate::game) head_yaw: f32,
-    pub(in crate::game) on_ground: bool,
-    pub(in crate::game) game_mode: i32,
-    pub(in crate::game) previous_game_mode: Option<i32>,
-    pub(in crate::game) abilities: PlayerAbilities,
+    pub(in crate::game) game_mode: GameMode,
+    pub(in crate::game) previous_game_mode: Option<GameMode>,
     pub(in crate::game) sneaking: bool,
-    pub(in crate::game) sprinting: bool,
-    pub(in crate::game) fall_flying: bool,
     pub(in crate::game) inventory: Vec<Option<sunrise_items::items::ItemStack>>,
     pub(in crate::game) selected: usize,
     pub(in crate::game) armor: [Option<sunrise_items::items::ItemStack>; 4],
@@ -788,9 +837,6 @@ pub struct ScopedPlayerState {
     pub(in crate::game) carried: Option<sunrise_items::items::ItemStack>,
     pub(in crate::game) equipment: sunrise_items::equipment::Equipment,
     pub(in crate::game) effects: sunrise_level::effects::PlayerEffects,
-    pub(in crate::game) health: f32,
-    pub(in crate::game) food: i32,
-    pub(in crate::game) saturation: f32,
 }
 impl ScopedPlayerState {
     pub fn new(
@@ -815,18 +861,13 @@ impl ScopedPlayerState {
             .try_into_engine(items)
             .map_err(ActionRefused::InvalidStack)?;
         Ok(Self {
-            motion: Some(Box::new(motion)),
-            position,
+            body: Some(Box::new(motion)),
             yaw: setup.yaw,
             pitch: setup.pitch,
             head_yaw: setup.yaw,
-            on_ground: false,
-            game_mode: 0,
+            game_mode: GameMode::Survival,
             previous_game_mode: None,
-            abilities: PlayerAbilities::default(),
             sneaking: setup.secondary_use,
-            sprinting: false,
-            fall_flying: false,
             inventory,
             selected: 0,
             armor: Default::default(),
@@ -834,35 +875,56 @@ impl ScopedPlayerState {
             carried: None,
             equipment: Default::default(),
             effects: Default::default(),
-            health: 20.0,
-            food: 20,
-            saturation: 5.0,
         })
     }
 
-    pub fn swap(&mut self, guest: &mut Guest) {
-        std::mem::swap(&mut self.motion, &mut guest.motion);
-        std::mem::swap(&mut self.position, &mut guest.position);
-        std::mem::swap(&mut self.yaw, &mut guest.yaw);
-        std::mem::swap(&mut self.pitch, &mut guest.pitch);
-        std::mem::swap(&mut self.head_yaw, &mut guest.head_yaw);
-        std::mem::swap(&mut self.on_ground, &mut guest.on_ground);
-        std::mem::swap(&mut self.game_mode, &mut guest.game_mode);
-        std::mem::swap(&mut self.previous_game_mode, &mut guest.previous_game_mode);
-        std::mem::swap(&mut self.abilities, &mut guest.abilities);
-        std::mem::swap(&mut self.sneaking, &mut guest.sneaking);
-        std::mem::swap(&mut self.sprinting, &mut guest.sprinting);
-        std::mem::swap(&mut self.fall_flying, &mut guest.fall_flying);
-        std::mem::swap(&mut self.inventory, &mut guest.inventory);
-        std::mem::swap(&mut self.selected, &mut guest.selected);
-        std::mem::swap(&mut self.armor, &mut guest.armor);
-        std::mem::swap(&mut self.offhand, &mut guest.offhand);
-        std::mem::swap(&mut self.carried, &mut guest.carried);
-        std::mem::swap(&mut self.equipment, &mut guest.equipment);
-        std::mem::swap(&mut self.effects, &mut guest.effects);
-        std::mem::swap(&mut self.health, &mut guest.health);
-        std::mem::swap(&mut self.food, &mut guest.food);
-        std::mem::swap(&mut self.saturation, &mut guest.saturation);
+    pub fn enter(
+        &mut self,
+        player: PlayerParts<'_>,
+        mut body: BodyParts<'_>,
+        progress: ProgressParts<'_>,
+        mode: ModeParts<'_>,
+    ) {
+        let motion = self
+            .body
+            .take()
+            .expect("scoped player state entered more than once");
+        body.body.enter_scoped_temporary(*motion);
+        self.swap_outer(player, body, progress, mode);
+    }
+
+    pub fn exit(
+        &mut self,
+        player: PlayerParts<'_>,
+        mut body: BodyParts<'_>,
+        progress: ProgressParts<'_>,
+        mode: ModeParts<'_>,
+    ) {
+        body.body.exit_scoped_temporary();
+        self.swap_outer(player, body, progress, mode);
+    }
+
+    fn swap_outer(
+        &mut self,
+        player: PlayerParts<'_>,
+        body: BodyParts<'_>,
+        progress: ProgressParts<'_>,
+        mut mode: ModeParts<'_>,
+    ) {
+        std::mem::swap(&mut self.yaw, body.yaw);
+        std::mem::swap(&mut self.pitch, body.pitch);
+        std::mem::swap(&mut self.head_yaw, &mut body.presence.head_yaw);
+        let held = mode.mode();
+        mode.set_mode(std::mem::replace(&mut self.game_mode, held));
+        std::mem::swap(&mut self.previous_game_mode, mode.previous_mode);
+        std::mem::swap(&mut self.sneaking, &mut body.presence.sneaking);
+        std::mem::swap(&mut self.inventory, player.items.inventory);
+        std::mem::swap(&mut self.selected, player.selected);
+        std::mem::swap(&mut self.armor, player.items.armor);
+        std::mem::swap(&mut self.offhand, player.items.offhand);
+        std::mem::swap(&mut self.carried, player.items.carried);
+        std::mem::swap(&mut self.equipment, player.items.equipment);
+        std::mem::swap(&mut self.effects, progress.effects);
     }
 }
 
@@ -1013,8 +1075,12 @@ pub trait NativeServerGameExt3<'__sg>: crate::game::SideGame<'__sg> {
     /// blocks as with sneak held, as vanilla reads it from the shift-key
     /// flag (the same read as `EntityRef::is_shift_key_down`). None for a
     /// stale or unavailable player.
-    fn player_is_secondary_use_active(&self, player: PlayerRef) -> Option<bool> {
-        self.entity_is_shift_key_down(player.entity())
+    fn player_is_secondary_use_active(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<bool> {
+        self.entity_is_shift_key_down(lp, self.player_body(lp, player)?.entity())
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> NativeServerGameExt3<'__sg> for G {}
@@ -1035,14 +1101,23 @@ pub trait NativeServerGameExt5<'__sg>: crate::game::SideGame<'__sg> {
     /// Lend `Inventory.getItem` over the resident slots.
     fn player_inventory_slots(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         player: PlayerRef,
         read: &mut dyn for<'a> FnMut(InventoryView<'a>),
     ) -> Option<()> {
-        let (inventory, armor, offhand, equipment) = match self.player_read_both(player)? {
-            PlayerRead::Acting { .. } => {
-                (&self.inventory, &self.armor, &self.offhand, &self.equipment)
-            }
-            PlayerRead::Guest(g) => (&g.inventory, &g.armor, &g.offhand, &g.equipment),
+        let (inventory, armor, offhand, equipment) = match self.player_read_both(lp, player)? {
+            PlayerRead::Acting { .. } => (
+                lp.common.pl.inventory.as_slice(),
+                &lp.common.pl.armor,
+                &lp.common.pl.offhand,
+                &lp.common.pl.equipment,
+            ),
+            PlayerRead::Guest(g) => (
+                g.player.items.inventory,
+                g.player.items.armor,
+                g.player.items.offhand,
+                g.player.items.equipment,
+            ),
         };
         lend_inventory_view(inventory, armor, offhand, equipment, read);
         Some(())
@@ -1065,7 +1140,7 @@ pub mod tests {
     use super::*;
 
     #[cfg(any(test, feature = "test-support"))]
-    pub type Heard = Vec<(&'static str, u32, u128, &'static str, [i32; 2])>;
+    pub type Heard = Vec<(&'static str, u64, u128, &'static str, [i32; 2])>;
     #[cfg(any(test, feature = "test-support"))]
     /// Logs each of the watch trio: (hook, player id, UUID, level, chunk).
     pub struct Watcher(pub std::sync::Arc<std::sync::Mutex<Heard>>);
@@ -1074,7 +1149,7 @@ pub mod tests {
         pub fn log(&self, hook: &'static str, player: PlayerRef, chunk: mod_api::ChunkRef) {
             self.0.lock().unwrap().push((
                 hook,
-                player.entity().id(),
+                player.record().get(),
                 player.uuid(),
                 chunk.level().dimension_id(),
                 chunk.pos(),
@@ -1108,6 +1183,7 @@ pub mod tests {
         use sunrise_sim::lan::{Joined, PlayerSender};
         let (tx, _rx) = std::sync::mpsc::channel();
         Guest::new(
+            sunrise_sim::lan::TestSlab::new().alloc(),
             Joined {
                 conn: 1,
                 uuid: 123,
@@ -1129,9 +1205,22 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn player_reads_use_guest_mode_and_abilities() {
-        let mut guest = player_guest();
-        guest.abilities.flying_speed = 0.08;
-        let read = PlayerRead::Guest(&guest);
+        fn read_of<'a>(
+            guest: &'a Guest,
+            record: &'a sunrise_sim::lan::TestRecord,
+        ) -> PlayerRead<'a> {
+            PlayerRead::Guest(GuestRead {
+                row: guest,
+                player: record.view(),
+                body: record.body_view(),
+                progress: record.progress_view(),
+                mode: record.mode_view(),
+            })
+        }
+        let guest = player_guest();
+        let mut record = sunrise_sim::lan::TestRecord::new();
+        record.abilities.flying_speed = 0.08;
+        let read = read_of(&guest, &record);
         assert_eq!(read.mode(), Some(0));
         assert_eq!(
             read.food(),
@@ -1152,10 +1241,10 @@ pub mod tests {
                 }
             ))
         );
-        guest.game_mode = 1;
-        guest.abilities.update_for_mode(1);
-        guest.abilities.flying = true;
-        let read = PlayerRead::Guest(&guest);
+        record.mode_parts().set_mode(GameMode::Creative);
+        record.abilities.update_for_mode(1);
+        record.abilities.flying = true;
+        let read = read_of(&guest, &record);
         assert_eq!(read.mode(), Some(1));
         assert_eq!(
             read.abilities(),
@@ -1171,9 +1260,9 @@ pub mod tests {
                 }
             ))
         );
-        guest.game_mode = 3;
-        guest.abilities.update_for_mode(3);
-        let abilities = PlayerRead::Guest(&guest).abilities().unwrap();
+        record.mode_parts().set_mode(GameMode::Spectator);
+        record.abilities.update_for_mode(3);
+        let abilities = read_of(&guest, &record).abilities().unwrap();
         assert!(!abilities.may_build && !abilities.instabuild && abilities.may_fly);
     }
 

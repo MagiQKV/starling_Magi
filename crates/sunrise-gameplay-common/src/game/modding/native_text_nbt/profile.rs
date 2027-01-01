@@ -2,8 +2,9 @@ use super::{Error, id, optional, s, string, uuid, uuid_tag};
 use mod_api::text::{TextProfile, TextProfileProperty};
 use sunrise_core::nbt::{Compound, Tag};
 // `valid_player_name` is `ExtraCodecs.PLAYER_NAME`.
-use sunrise_level::profile_lookup::{property_map_nbt, valid_player_name as valid_profile_name};
+use sunrise_level::profile_lookup::valid_player_name as valid_profile_name;
 use sunrise_sim::api_text::valid_profile_property;
+use sunrise_world::profile_codec::property_map_nbt;
 
 // ResolvableProfile also reads the PlayerSkin.Patch fields, which have no
 // dedicated API member. Only those known fields cross in profile metadata.

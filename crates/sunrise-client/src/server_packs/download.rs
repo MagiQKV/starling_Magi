@@ -245,7 +245,7 @@ fn download_file_within(
     let response = call.call().map_err(|e| e.to_string())?;
     let size = response
         .header("Content-Length")
-        .and_then(|v| v.trim().parse::<u64>().ok());
+        .and_then(|v| v.trim().parse::<u64>().ok()); // java-string: HTTP header value, not vanilla text
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let _ = progress.send(Progress::DownloadStart(size));
     if let Some(size) = size
@@ -346,7 +346,7 @@ pub fn vacuum(dir: &Path, max_files: usize) {
     // Newest first, then each file's rank in its folder (0 for a folder's
     // newest), reversed, and stably sorted by rank, highest first.
     files.sort_by_key(|f| std::cmp::Reverse(f.1));
-    let mut counts = std::collections::HashMap::<PathBuf, usize>::new();
+    let mut counts = crate::fast_hash::FxHashMap::<PathBuf, usize>::default(); // LOOKUP
     let mut ranked: Vec<(PathBuf, usize)> = files
         .into_iter()
         .map(|(path, _)| {
@@ -360,7 +360,7 @@ pub fn vacuum(dir: &Path, max_files: usize) {
         .collect();
     ranked.reverse();
     ranked.sort_by_key(|f| std::cmp::Reverse(f.1));
-    let mut emptied = std::collections::HashSet::new();
+    let mut emptied = crate::fast_hash::FxHashSet::default(); // LOOKUP
     for (path, rank) in ranked.into_iter().take(remove) {
         match fs::remove_file(&path) {
             Ok(()) if rank == 0 => {
@@ -374,6 +374,7 @@ pub fn vacuum(dir: &Path, max_files: usize) {
         }
     }
     emptied.remove(dir);
+    // ORDER-FREE: directory removal order has no output
     for d in emptied {
         let _ = fs::remove_dir(d);
     }

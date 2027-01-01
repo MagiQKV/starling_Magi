@@ -30,7 +30,7 @@ impl mod_api::BlockPart for LiquidPart {
     ) -> Option<bool> {
         self.0.queried.lock().unwrap().push((
             matches!(level, mod_api::LevelSide::Client(_)),
-            event.user.map(mod_api::LivingRef::id),
+            event.user.map(|user| user.id().get()),
             event.fluid,
         ));
         Some(true)
@@ -65,35 +65,43 @@ fn liquid_part_predicts_the_same_target_on_connected_client() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_client_game(|game| {
-            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(client, "LiquidPrediction").unwrap();
-            let remote = game.client.remote.as_mut().unwrap();
-            remote.logged_in = true;
-            remote.entity_id = 91;
-            remote.profile = 42;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let dandelion = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:dandelion")
-                .unwrap();
-            game.world.set(AT[0], AT[1], AT[2], dandelion).unwrap();
-            let hit = Hit {
-                pos: AT,
-                face: [0, 1, 0],
-                point: [2.5, 65.5, 2.5],
-                inside: false,
-            };
-            let lava = BucketContent::Fluid(FluidKind::Lava);
-            assert_eq!(game.bucket_target(lava, &hit), AT);
-            assert_eq!(
-                *calls.queried.lock().unwrap(),
-                [(true, Some(91), key("minecraft:lava"))]
-            );
-            assert!(calls.placed.lock().unwrap().is_empty());
+            game.with_here(|game, lp| {
+                let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, client, "LiquidPrediction").unwrap();
+                let remote = game.client.remote.as_mut().unwrap();
+                remote.logged_in = true;
+                remote.entity_id = 91;
+                remote.profile = 42;
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let dandelion = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:dandelion")
+                    .unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .set(AT[0], AT[1], AT[2], dandelion)
+                    .unwrap();
+                let hit = Hit {
+                    pos: AT,
+                    face: [0, 1, 0],
+                    point: [2.5, 65.5, 2.5],
+                    inside: false,
+                };
+                let lava = BucketContent::Fluid(FluidKind::Lava);
+                assert_eq!(game.bucket_target(lp, lava, &hit), AT);
+                assert_eq!(
+                    *calls.queried.lock().unwrap(),
+                    [(true, Some(91), key("minecraft:lava"))]
+                );
+                assert!(calls.placed.lock().unwrap().is_empty());
+            });
         });
     });
 }

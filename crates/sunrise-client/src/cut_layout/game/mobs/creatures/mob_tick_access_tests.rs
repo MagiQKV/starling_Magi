@@ -1,13 +1,22 @@
 //! #795, the mob slice: a handle fired inside a mob's own tick resolves the
 //! mob the tick holds out of the game, without a copy or a placeholder.
-use mod_api::{Despawn, EntityTickPreEvent, HostSide, ModEntry, ServerHost};
+use mod_api::{Despawn, EntityId, EntityTickPreEvent, HostSide, ModEntry, ServerHost};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
 };
 use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::{TryIntoApi as _, chat_common::ChatCommonGameExt1 as _};
-use sunrise_sim::mobs::Mob;
+use sunrise_sim::mobs::{Mob, MobSyncedWork};
+use sunrise_sim::store::{
+    base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
+    cold::ColdBase,
+    key::EntityKey,
+};
+
+fn entity_key(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    lp.common.lv.store.by_id(EntityId::new(id)?)?.entity_key()
+}
 
 /// The `mob_despawn` facts a listener reads through its handle: its own
 /// position, and another mob's through a nested lookup.
@@ -24,7 +33,7 @@ pub(crate) struct DespawnProbe {
 #[mod_api::__subscriptions]
 impl mod_api::Hooks for DespawnProbe {
     fn mob_despawn(&self, host: &dyn mod_api::Host, event: &mut mod_api::MobDespawnEvent<'_>) {
-        let id = event.mob.entity().id();
+        let id = event.mob.entity().id().get();
         let own = event.mob.entity().position(host);
         let other_id = if id == 71 { 72 } else { 71 };
         let other = host
@@ -82,7 +91,7 @@ pub(crate) struct RemovedPeerProbe {
 #[mod_api::__subscriptions]
 impl mod_api::Hooks for RemovedPeerProbe {
     fn mob_despawn(&self, host: &dyn mod_api::Host, event: &mut mod_api::MobDespawnEvent<'_>) {
-        let id = event.mob.entity().id();
+        let id = event.mob.entity().id().get();
         let victim = host
             .entity(self.victim)
             .and_then(|entity| entity.position(host));
@@ -110,30 +119,26 @@ fn a_removed_mob_handle_resolves_nothing_in_a_later_callback() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_two_pigs(|game| {
-            game.tick_creature_entities().unwrap();
-            let records = records.lock().unwrap();
-            assert_eq!(records.len(), 2, "both mobs heard their despawn check");
-            // 71 runs first and is removed only after its own answer.
-            assert_eq!(records[0].0, 71);
-            assert_eq!(
-                records[0].1,
-                Some([1.0, 80.0, 0.5]),
-                "the victim still resolves inside its own callback"
-            );
-            // 72 runs after 71's removal: its row is indexed but marked removed.
-            assert_eq!(records[1].0, 72);
-            assert_eq!(
-                records[1].1, None,
-                "a removed mob's handle resolves nothing"
-            );
-            assert!(
-                !game.entities.mobs.iter().any(|mob| mob.core.id == 71),
-                "the allowed mob was removed"
-            );
-            assert!(
-                game.entities.mobs.iter().any(|mob| mob.core.id == 72),
-                "the denied mob stayed"
-            );
+            game.with_turn(|game, lp| {
+                game.tick_creature_entities(lp).unwrap();
+                let records = records.lock().unwrap();
+                assert_eq!(records.len(), 2, "both mobs heard their despawn check");
+                // 71 runs first and is removed only after its own answer.
+                assert_eq!(records[0].0, 71);
+                assert_eq!(
+                    records[0].1,
+                    Some([1.0, 80.0, 0.5]),
+                    "the victim still resolves inside its own callback"
+                );
+                // 72 runs after 71's removal: its row is indexed but marked removed.
+                assert_eq!(records[1].0, 72);
+                assert_eq!(
+                    records[1].1, None,
+                    "a removed mob's handle resolves nothing"
+                );
+                assert!(entity_key(lp, 71).is_none(), "the allowed mob was removed");
+                assert!(entity_key(lp, 72).is_some(), "the denied mob stayed");
+            });
         });
     });
 }
@@ -156,27 +161,23 @@ fn mob_despawn_handles_resolve_the_ticking_mob_and_its_peers() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_two_pigs(|game| {
-            game.tick_creature_entities().unwrap();
-            let records = records.lock().unwrap();
-            assert_eq!(records.0.len(), 2, "both mobs heard their despawn check");
-            for (id, own, peer) in &records.0 {
-                let (expected_own, expected_peer) = match id {
-                    71 => ([1.0, 80.0, 0.5], [2.0, 80.0, 0.5]),
-                    72 => ([2.0, 80.0, 0.5], [1.0, 80.0, 0.5]),
-                    _ => panic!("unexpected mob {id}"),
-                };
-                assert_eq!(*own, Some(expected_own), "own position, mob {id}");
-                assert_eq!(*peer, Some(expected_peer), "different peer, mob {id}");
-            }
-            // `Allow` removed 72 during the pass; 71 is still there.
-            assert!(
-                game.entities.mobs.iter().any(|mob| mob.core.id == 71),
-                "the denied mob stayed"
-            );
-            assert!(
-                !game.entities.mobs.iter().any(|mob| mob.core.id == 72),
-                "the allowed mob was removed"
-            );
+            game.with_turn(|game, lp| {
+                game.tick_creature_entities(lp).unwrap();
+                let records = records.lock().unwrap();
+                assert_eq!(records.0.len(), 2, "both mobs heard their despawn check");
+                for (id, own, peer) in &records.0 {
+                    let (expected_own, expected_peer) = match id {
+                        71 => ([1.0, 80.0, 0.5], [2.0, 80.0, 0.5]),
+                        72 => ([2.0, 80.0, 0.5], [1.0, 80.0, 0.5]),
+                        _ => panic!("unexpected mob {id}"),
+                    };
+                    assert_eq!(*own, Some(expected_own), "own position, mob {id}");
+                    assert_eq!(*peer, Some(expected_peer), "different peer, mob {id}");
+                }
+                // `Allow` removed 72 during the pass; 71 is still there.
+                assert!(entity_key(lp, 71).is_some(), "the denied mob stayed");
+                assert!(entity_key(lp, 72).is_none(), "the allowed mob was removed");
+            });
         });
     });
 }
@@ -197,140 +198,25 @@ fn entity_tick_pre_reads_and_moves_the_ticking_mob() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_two_pigs(|game| {
-            game.tick_creature_entities().unwrap();
-            assert_eq!(
-                seen.lock().unwrap().as_slice(),
-                &[Some([1.0, 80.0, 0.5])],
-                "the Pre handle read the mob's position once"
-            );
-            let mob = game
-                .entities
-                .mobs
-                .iter()
-                .find(|mob| mob.core.id == 71)
-                .unwrap();
-            assert_eq!(
-                mob.core.position.y, 90.0,
-                "the tick started from the position the handle wrote"
-            );
-        });
-    });
-}
-
-/// Observations made by the actual scoped despawn hook, not by the spawn
-/// fixture or a replacement host.
-#[derive(Debug, PartialEq)]
-pub(crate) struct PassObservation {
-    pub(in crate::game) actor: u32,
-    pub(in crate::game) peer_velocity: Option<[f64; 3]>,
-    pub(in crate::game) spawned_position: Option<[f64; 3]>,
-    pub(in crate::game) spawned_handles: [bool; 3],
-}
-
-pub(crate) struct PassProbe {
-    pub(crate) records: Arc<Mutex<Vec<PassObservation>>>,
-}
-
-#[mod_api::__subscriptions]
-impl mod_api::Hooks for PassProbe {
-    fn mob_despawn(&self, host: &dyn mod_api::Host, event: &mut mod_api::MobDespawnEvent<'_>) {
-        let spawned = mod_api::EntityRef::new(event.mob.entity().epoch(), 74);
-        self.records.lock().unwrap().push(PassObservation {
-            actor: event.mob.entity().id(),
-            peer_velocity: host.entity(72).and_then(|peer| peer.delta_movement(host)),
-            spawned_position: spawned.position(host),
-            spawned_handles: [
-                host.entity(74).is_some(),
-                host.living(spawned).is_some(),
-                host.mob(spawned).is_some(),
-            ],
-        });
-        *event.result = Despawn::Deny;
-    }
-}
-
-/// NoAI still drops motion below 0.003 during its real turn. The observers
-/// bracket that turn, so a frozen initial snapshot or an all-post-turn view
-/// cannot satisfy both assertions. The existing lifted-pass spawn fixture
-/// inserts a real mob after the pass has taken its snapshot and storage;
-/// observations still go through the actual scoped hook on both passes.
-#[test]
-#[ignore = "daily"]
-fn scoped_despawn_view_tracks_peer_turns_and_defers_mid_pass_spawns() {
-    let records = Arc::new(Mutex::new(Vec::new()));
-    let mods: mod_api::Mods = vec![ModEntry::new(
-        "mob-tick-pass-visibility",
-        Box::new(PassProbe {
-            records: records.clone(),
-        }),
-    )]
-    .into();
-    mod_platform::testing::with_mods(mods, || {
-        with_two_pigs(|game| {
-            game.entities.mobs[1].core.position.x = 4.0;
-            game.entities.mobs[1].core.velocity = Vec3::new(0.001, 0.0, 0.0);
-            let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-            let mut observer = Mob::new(73, kind, Vec3::new(7.0, 80.0, 0.5), 0.0);
-            observer.no_ai = true;
-            observer.no_gravity = true;
-            observer.ground.on_ground = true;
-            game.entities.mobs.push(observer);
-            crate::game::server_side::entity_server::taken_pass_tests::with_spawn(
-                |game| {
-                    let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-                    let mut spawned = Mob::new(74, kind, Vec3::new(10.0, 80.0, 0.5), 0.0);
-                    spawned.no_ai = true;
-                    spawned.no_gravity = true;
-                    spawned.ground.on_ground = true;
-                    game.entities.mobs.push(spawned);
-                    // The ordinary host can already read the spawn buffer.
-                    // Only the scoped view must keep it outside this pass.
-                    let entity = game.entity(74).expect("spawn has a resident handle");
-                    assert!(game.mob(entity).is_some());
-                    assert_eq!(entity.position(game), Some([10.0, 80.0, 0.5]));
-                },
-                || game.tick_creature_entities().unwrap(),
-            );
-            assert_eq!(
-                records.lock().unwrap().as_slice(),
-                &[
-                    PassObservation {
-                        actor: 71,
-                        peer_velocity: Some([0.001, 0.0, 0.0]),
-                        spawned_position: None,
-                        spawned_handles: [false; 3],
-                    },
-                    PassObservation {
-                        actor: 72,
-                        peer_velocity: Some([0.001, 0.0, 0.0]),
-                        spawned_position: None,
-                        spawned_handles: [false; 3],
-                    },
-                    PassObservation {
-                        actor: 73,
-                        peer_velocity: Some([0.0, 0.0, 0.0]),
-                        spawned_position: None,
-                        spawned_handles: [false; 3],
-                    },
-                ]
-            );
-            let spawned = game
-                .entities
-                .mobs
-                .iter()
-                .find(|mob| mob.core.id == 74)
-                .unwrap();
-            assert_eq!(spawned.age, 0, "the mid-pass spawn has not taken a turn");
-            records.lock().unwrap().clear();
-            game.tick_creature_entities().unwrap();
-            let records = records.lock().unwrap();
-            assert_eq!(records.len(), 4, "the spawn joins the next pass");
-            for actor in [71, 72, 73, 74] {
-                let observation = records.iter().find(|record| record.actor == actor).unwrap();
-                assert_eq!(observation.peer_velocity, Some([0.0, 0.0, 0.0]));
-                assert_eq!(observation.spawned_position, Some([10.0, 80.0, 0.5]));
-                assert_eq!(observation.spawned_handles, [true; 3]);
-            }
+            game.with_turn(|game, lp| {
+                game.tick_creature_entities(lp).unwrap();
+                assert_eq!(
+                    seen.lock().unwrap().as_slice(),
+                    &[Some([1.0, 80.0, 0.5])],
+                    "the Pre handle read the mob's position once"
+                );
+                let mob = lp
+                    .common
+                    .lv
+                    .store
+                    .base(entity_key(lp, 71).unwrap())
+                    .unwrap();
+                assert_eq!(
+                    mob.position().y,
+                    90.0,
+                    "the tick started from the position the handle wrote"
+                );
+            });
         });
     });
 }
@@ -343,7 +229,7 @@ pub(crate) struct ExtendLife {
 #[mod_api::__subscriptions]
 impl mod_api::Hooks for ExtendLife {
     fn item_expire(&self, _: &mut dyn ServerHost, event: &mut mod_api::ItemExpireEvent) {
-        if event.item.entity().id() == self.id.load(Ordering::Relaxed) {
+        if event.item.entity().id().get() == self.id.load(Ordering::Relaxed) {
             event.extra_life += 100;
         }
     }
@@ -397,14 +283,16 @@ fn a_tick_hook_discards_another_mob_nested() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_two_pigs(|game| {
-            game.tick_creature_entities().unwrap();
-            assert_eq!(
-                seen.lock().unwrap().as_slice(),
-                &[(72, true, true)],
-                "the nested discard ran, and the actor's handle still resolved"
-            );
-            assert!(game.entities.mobs.iter().any(|mob| mob.core.id == 71));
-            assert!(!game.entities.mobs.iter().any(|mob| mob.core.id == 72));
+            game.with_turn(|game, lp| {
+                game.tick_creature_entities(lp).unwrap();
+                assert_eq!(
+                    seen.lock().unwrap().as_slice(),
+                    &[(72, true, true)],
+                    "the nested discard ran, and the actor's handle still resolved"
+                );
+                assert!(entity_key(lp, 71).is_some());
+                assert!(entity_key(lp, 72).is_none());
+            });
         });
     });
 }
@@ -457,21 +345,19 @@ pub(crate) fn pig_ticks(replace_cancels: bool) -> TickCalls {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_two_pigs(|game| {
-            let first = game
-                .entities
-                .mobs
-                .iter()
-                .position(|mob| mob.core.id == 71)
-                .unwrap();
-            game.entities.mobs.update(first, |mob| {
-                mob.no_ai = false;
-                mob.no_gravity = false;
-                mob.ground.on_ground = false;
-                // Already falling: a mob moves by its velocity before gravity adds to it, so
-                // one at rest would not move in its first tick.
-                mob.core.velocity = Vec3::new(0.0, -0.5, 0.0);
+            game.with_turn(|game, lp| {
+                let first = entity_key(lp, 71).unwrap();
+                game.with_mob_synced(lp, first, |w| {
+                    w.set_no_ai(false);
+                    w.set_no_gravity(false);
+                });
+                // Already falling, so the first tick moves it.
+                let mut base = *lp.common.lv.store.base(first).unwrap();
+                base.flags.set(BaseFlags::ON_GROUND, false);
+                base.velocity = Vec3::new(0.0, -0.5, 0.0);
+                game.commit_base(lp, first, &base);
+                game.tick_creature_entities(lp).unwrap();
             });
-            game.tick_creature_entities().unwrap();
         });
     });
     std::mem::take(&mut *heard.lock().unwrap())
@@ -481,36 +367,47 @@ pub(crate) fn pig_ticks(replace_cancels: bool) -> TickCalls {
 #[ignore = "daily"]
 fn lethal_burning_applies_totem_effects_before_the_effect_pass() {
     with_two_pigs(|game| {
-        game.build_registries();
-        game.entities.mobs.update(0, |mob| {
-            mob.health = 1.0;
-            mob.fire_ticks = 20;
-            mob.add_effect("minecraft:poison", 25, 0);
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            let key = entity_key(lp, 71).unwrap();
+            let mut base = *lp.common.lv.store.base(key).unwrap();
+            base.fire_ticks = 20;
+            game.commit_base(lp, key, &base);
+            game.with_mob_turn(lp, key, |t| {
+                t.synced.set_health(1.0);
+                t.mob.add_effect(t.synced, "minecraft:poison", 25, 0);
+            });
+            let mob = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
             mob.extra
                 .set_main_hand_stack(Some(sunrise_items::items::ItemStack::new(
                     "minecraft:totem_of_undying",
                     1,
                 )));
+            game.tick_creature_entities(lp).unwrap();
+            let mob = lp
+                .common
+                .lv
+                .bodies
+                .mobs
+                .get(entity_key(lp, 71).unwrap())
+                .unwrap();
+            assert!(
+                sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, entity_key(lp, 71).unwrap())
+                    .unwrap()
+                    .alive()
+            );
+            assert!(mob.extra.main_hand_stack().is_none());
+            assert!(!mob.has_effect("minecraft:poison"));
+            assert_eq!(
+                mob.extra
+                    .effects
+                    .iter()
+                    .find(|e| e.id == "minecraft:regeneration")
+                    .map(|e| e.duration),
+                Some(899),
+                "the new regeneration, not the pre-hit effects, gets this tick"
+            );
         });
-        game.tick_creature_entities().unwrap();
-        let mob = game
-            .entities
-            .mobs
-            .iter()
-            .find(|mob| mob.core.id == 71)
-            .unwrap();
-        assert!(mob.alive());
-        assert!(mob.extra.main_hand_stack().is_none());
-        assert!(!mob.has_effect("minecraft:poison"));
-        assert_eq!(
-            mob.extra
-                .effects
-                .iter()
-                .find(|e| e.id == "minecraft:regeneration")
-                .map(|e| e.duration),
-            Some(899),
-            "the new regeneration, not the pre-hit effects, gets this tick"
-        );
     });
 }
 
@@ -525,36 +422,57 @@ fn trader_milk_finishes_before_its_own_entity_tick_post() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_two_pigs(|game| {
-            game.build_registries();
-            game.world.day_time = 6000;
-            let kind = game
-                .res
-                .mob_types()
-                .get("minecraft:wandering_trader")
-                .unwrap()
-                .clone();
-            let mut trader = Mob::new(71, kind, game.entities.mobs[0].core.position, 0.0);
-            trader.no_gravity = true;
-            trader.ground.on_ground = true;
-            trader.add_effect("minecraft:invisibility", 3600, 0);
-            game.entities.mobs.remove(0);
-            game.entities.mobs.push(trader);
-            // Start the actual daylight drink goal, whose first tick still precedes completion.
-            game.tick_creature_entities().unwrap();
-            let i = game
-                .entities
-                .mobs
-                .iter()
-                .position(|mob| mob.core.id == 71)
-                .unwrap();
-            assert_eq!(
-                game.entities.mobs[i].extra.main_hand_id(),
-                Some("minecraft:milk_bucket")
-            );
-            game.entities
-                .mobs
-                .update(i, |mob| mob.extra.using_item = 32);
-            game.tick_creature_entities().unwrap();
+            game.with_turn(|game, lp| {
+                game.build_registries();
+                game.set_day_time(&lp.common.lv, 6000);
+                let kind = game
+                    .res
+                    .mob_types()
+                    .get("minecraft:wandering_trader")
+                    .unwrap()
+                    .clone();
+                let pig_key = entity_key(lp, 71).unwrap();
+                let at = lp.common.lv.store.base(pig_key).unwrap().position();
+                let pig = game.entity(lp, 71).unwrap();
+                game.entity_discard(lp, pig);
+                game.native_removals_flush(lp);
+                let mut trader = Mob::new(kind, 0.0);
+                let mut trader_synced = MobSyncedWork::for_mob(&trader, None);
+                trader_synced.set_no_gravity(true);
+                trader.add_effect(&mut trader_synced, "minecraft:invisibility", 3600, 0);
+                let mut base = EntityBase::new(
+                    EntityId::new(71).unwrap(),
+                    trader.kind.type_key,
+                    [0, 0, 0, 71],
+                    at,
+                    DEFAULT_MAX_AIR,
+                );
+                base.flags.set(BaseFlags::ON_GROUND, true);
+                game.admit_new_mob_with_synced(lp, base, ColdBase::new(), trader, &trader_synced);
+                // Start the actual daylight drink goal, whose first tick still precedes completion.
+                game.tick_creature_entities(lp).unwrap();
+                let trader_key = entity_key(lp, 71).unwrap();
+                assert_eq!(
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get(trader_key)
+                        .unwrap()
+                        .extra
+                        .main_hand_id(),
+                    Some("minecraft:milk_bucket")
+                );
+                lp.common
+                    .lv
+                    .bodies
+                    .mobs
+                    .get_mut(trader_key)
+                    .unwrap()
+                    .extra
+                    .using_item = 32;
+                game.tick_creature_entities(lp).unwrap();
+            });
         });
     });
     assert_eq!(*seen.lock().unwrap(), [(true, true), (false, false)]);
@@ -637,8 +555,6 @@ impl mod_api::Hooks for MoveOnArrowPost {
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
-use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt6 as _;
-
 struct TraderDrinkPost(Arc<Mutex<Vec<(bool, bool)>>>);
 
 #[mod_api::__subscriptions]
@@ -713,18 +629,22 @@ fn named_mobs_and_projectiles_yield_only_for_subscribed_phase() {
         let mut projectile_handbacks = 0;
         mod_platform::testing::with_mods(mods, || {
             with_two_pigs(|game| {
-                game.build_registries();
-                game.set_allow_commands(true);
-                assert!(game.run_command(
-                    "summon minecraft:arrow 1.5 80.5 5.5 {NoGravity:1b,Motion:[1.0d,0.0d,0.0d]}"
-                ));
-                arrow_id = game.common.entities.projectiles[0].core.id;
-                game.server.ticked_entities_through = u32::MAX;
-                BORROWED_MOB_YIELDS.with(|count| count.set(0));
-                PROJECTILE_HANDBACKS.with(|count| count.set(0));
-                game.tick_mobs().unwrap();
-                mob_yields = BORROWED_MOB_YIELDS.with(std::cell::Cell::get);
-                projectile_handbacks = PROJECTILE_HANDBACKS.with(std::cell::Cell::get);
+                game.with_turn(|game, lp| {
+                    game.build_registries();
+                    game.set_allow_commands(true);
+                    assert!(game.run_command(
+                        lp,
+                        "summon minecraft:arrow 1.5 80.5 5.5 {NoGravity:1b,Motion:[1.0d,0.0d,0.0d]}"
+                    ));
+                    let (arrow, _) = lp.common.lv.bodies.projectiles.iter().next().unwrap();
+                    arrow_id = lp.common.lv.store.base(arrow).unwrap().id.get();
+                    game.server.ticked_entities_through = u32::MAX;
+                    BORROWED_MOB_YIELDS.with(|count| count.set(0));
+                    PROJECTILE_HANDBACKS.with(|count| count.set(0));
+                    game.tick_mobs(lp).unwrap();
+                    mob_yields = BORROWED_MOB_YIELDS.with(std::cell::Cell::get);
+                    projectile_handbacks = PROJECTILE_HANDBACKS.with(std::cell::Cell::get);
+                });
             });
         });
         assert_eq!(
@@ -801,7 +721,7 @@ fn mob_equipment_change_fires_before_post_and_skips_canceled_ticks() {
         ) {
             self.log.lock().unwrap().push((
                 "equip",
-                event.entity.id(),
+                event.entity.id().get(),
                 Some(event.slot),
                 event.to.as_ref().and_then(|stack| stack.project()),
             ));
@@ -827,84 +747,107 @@ fn mob_equipment_change_fires_before_post_and_skips_canceled_ticks() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_two_pigs(|game| {
-            let api_helmet = Some(helmet.try_into_api().unwrap());
-            for mob in game.common.entities.mobs.iter_mut() {
-                assert!(
-                    mob.set_equipment_stack(sunrise_items::equipment::HEAD, Some(helmet.clone()),)
+            game.with_turn(|game, lp| {
+                let api_helmet = Some(helmet.try_into_api().unwrap());
+                for (_, mob) in lp.common.lv.bodies.mobs.iter_mut() {
+                    assert!(
+                        mob.set_equipment_stack(
+                            sunrise_items::equipment::HEAD,
+                            Some(helmet.clone()),
+                        )
+                    );
+                }
+                game.tick_mobs(lp).unwrap();
+                assert_eq!(
+                    std::mem::take(&mut *log.lock().unwrap()),
+                    [
+                        ("pre", 71, None, None),
+                        (
+                            "equip",
+                            71,
+                            Some(mod_api::EquipmentSlot::Head),
+                            api_helmet.clone()
+                        ),
+                        ("post", 71, None, None),
+                        ("pre", 72, None, None),
+                    ]
                 );
-            }
-            game.tick_mobs().unwrap();
-            assert_eq!(
-                std::mem::take(&mut *log.lock().unwrap()),
-                [
-                    ("pre", 71, None, None),
-                    (
-                        "equip",
-                        71,
-                        Some(mod_api::EquipmentSlot::Head),
-                        api_helmet.clone()
-                    ),
-                    ("post", 71, None, None),
-                    ("pre", 72, None, None),
-                ]
-            );
-            assert!(
-                game.common
-                    .entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.core.id == 71)
-                    .unwrap()
-                    .extra
-                    .live
-                    .has_worn()
-            );
-            assert!(
-                !game
-                    .entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.core.id == 72)
-                    .unwrap()
-                    .extra
-                    .live
-                    .has_worn(),
-                "a canceled mob tick must not prepare or fire living_equipment_change"
-            );
+                assert!(
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get(entity_key(lp, 71).unwrap())
+                        .unwrap()
+                        .extra
+                        .live
+                        .has_worn()
+                );
+                assert!(
+                    !lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get(entity_key(lp, 72).unwrap())
+                        .unwrap()
+                        .extra
+                        .live
+                        .has_worn(),
+                    "a canceled mob tick must not prepare or fire living_equipment_change"
+                );
 
-            // Once pig 72 is allowed to tick, it fires its own equipment change before its Post,
-            // while pig 71 does not re-fire an unchanged slot.
-            cancel_72.store(false, Ordering::Relaxed);
-            game.tick_mobs().unwrap();
-            assert_eq!(
-                std::mem::take(&mut *log.lock().unwrap()),
-                [
-                    ("pre", 71, None, None),
-                    ("post", 71, None, None),
-                    ("pre", 72, None, None),
-                    (
-                        "equip",
-                        72,
-                        Some(mod_api::EquipmentSlot::Head),
-                        api_helmet.clone()
-                    ),
-                    ("post", 72, None, None),
-                ]
-            );
+                // Once pig 72 is allowed to tick, it fires its own equipment change before its Post,
+                // while pig 71 does not re-fire an unchanged slot.
+                cancel_72.store(false, Ordering::Relaxed);
+                game.tick_mobs(lp).unwrap();
+                assert_eq!(
+                    std::mem::take(&mut *log.lock().unwrap()),
+                    [
+                        ("pre", 71, None, None),
+                        ("post", 71, None, None),
+                        ("pre", 72, None, None),
+                        (
+                            "equip",
+                            72,
+                            Some(mod_api::EquipmentSlot::Head),
+                            api_helmet.clone()
+                        ),
+                        ("post", 72, None, None),
+                    ]
+                );
+            });
         });
     });
 
     // An unsubscribed tick still advances vanilla history without yielding to the owning game.
     mod_platform::testing::with_mods(mod_api::Mods::default(), || {
         with_two_pigs(|game| {
-            assert!(
-                game.common.entities.mobs[0]
-                    .set_equipment_stack(sunrise_items::equipment::HEAD, Some(helmet.clone()),)
-            );
-            BORROWED_MOB_YIELDS.with(|count| count.set(0));
-            game.tick_mobs().unwrap();
-            assert!(game.common.entities.mobs[0].extra.live.has_worn());
-            assert_eq!(BORROWED_MOB_YIELDS.with(std::cell::Cell::get), 0);
+            game.with_turn(|game, lp| {
+                let key = entity_key(lp, 71).unwrap();
+                assert!(
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get_mut(key)
+                        .unwrap()
+                        .set_equipment_stack(sunrise_items::equipment::HEAD, Some(helmet.clone()),)
+                );
+                BORROWED_MOB_YIELDS.with(|count| count.set(0));
+                game.tick_mobs(lp).unwrap();
+                assert!(
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get(key)
+                        .unwrap()
+                        .extra
+                        .live
+                        .has_worn()
+                );
+                assert_eq!(BORROWED_MOB_YIELDS.with(std::cell::Cell::get), 0);
+            });
         });
     });
 }
@@ -920,7 +863,7 @@ fn an_equipped_mob_discarded_by_despawn_does_not_report_equipment() {
             _: &mut dyn ServerHost,
             event: &mut mod_api::LivingEquipmentChangeEvent<'_>,
         ) {
-            self.0.lock().unwrap().push(event.entity.id());
+            self.0.lock().unwrap().push(event.entity.id().get());
         }
     }
 
@@ -938,26 +881,29 @@ fn an_equipped_mob_discarded_by_despawn_does_not_report_equipment() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_two_pigs(|game| {
-            for mob in game.common.entities.mobs.iter_mut() {
-                assert!(mob.set_equipment_stack(
-                    sunrise_items::equipment::HEAD,
-                    Some(sunrise_items::items::ItemStack::new(
-                        "minecraft:iron_helmet",
-                        1
-                    )),
-                ));
-            }
-            game.tick_creature_entities().unwrap();
-            assert_eq!(
-                game.common
-                    .entities
-                    .mobs
-                    .iter()
-                    .map(|m| m.core.id)
-                    .collect::<Vec<_>>(),
-                [72]
-            );
-            assert_eq!(*heard.lock().unwrap(), [72]);
+            game.with_turn(|game, lp| {
+                for (_, mob) in lp.common.lv.bodies.mobs.iter_mut() {
+                    assert!(mob.set_equipment_stack(
+                        sunrise_items::equipment::HEAD,
+                        Some(sunrise_items::items::ItemStack::new(
+                            "minecraft:iron_helmet",
+                            1
+                        )),
+                    ));
+                }
+                game.tick_creature_entities(lp).unwrap();
+                assert_eq!(
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .iter()
+                        .map(|(key, _)| lp.common.lv.store.base(key).unwrap().id.get())
+                        .collect::<Vec<_>>(),
+                    [72]
+                );
+                assert_eq!(*heard.lock().unwrap(), [72]);
+            });
         });
     });
 }

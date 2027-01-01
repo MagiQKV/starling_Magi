@@ -11,8 +11,8 @@ struct Property {
     identity: usize,
     name: String,
     values: Vec<String>,
-    lookup: BTreeMap<String, usize>,
-    numeric: Option<BTreeMap<i32, usize>>,
+    lookup: BTreeMap<String, usize>,       // LOOKUP
+    numeric: Option<BTreeMap<i32, usize>>, // LOOKUP
     stride: usize,
 }
 #[derive(Debug)]
@@ -28,9 +28,9 @@ pub(crate) struct StateProperties {
 impl StateProperties {
     pub fn build(
         registry: &BlockRegistry,
-        integers: &BTreeSet<(String, String)>,
+        integers: &BTreeSet<(String, String)>, // LOOKUP
     ) -> Result<Self, String> {
-        let mut grouped = BTreeMap::<String, Vec<BlockStateId>>::new();
+        let mut grouped = BTreeMap::<String, Vec<BlockStateId>>::new(); // LOOKUP
         for index in 0..registry.len() {
             let id = BlockStateId(index as u32);
             grouped
@@ -38,17 +38,18 @@ impl StateProperties {
                 .or_default()
                 .push(id);
         }
-        let mut identities = BTreeMap::new();
+        let mut identities = BTreeMap::new(); // LOOKUP
         let mut result = Self {
             blocks: Vec::new(),
             addresses: vec![Address { block: 0, local: 0 }; registry.len()],
         };
+        // ORDER-FREE: BTreeMap, sorted keys
         for (name, states) in grouped {
             let mut properties = Vec::new();
             let first = registry.state(states[0]).unwrap();
             for (property, initial) in &first.properties {
                 let mut values = Vec::new();
-                let mut lookup = BTreeMap::new();
+                let mut lookup = BTreeMap::new(); // LOOKUP
                 let mut stride = None;
                 for (index, id) in states.iter().enumerate() {
                     let state = registry.state(*id).unwrap();
@@ -81,7 +82,7 @@ impl StateProperties {
                 let signature = (
                     property.clone(),
                     integer,
-                    lookup.keys().cloned().collect::<Vec<_>>(),
+                    lookup.keys().cloned().collect::<Vec<_>>(), // ORDER-FREE: BTreeMap, sorted keys
                 );
                 let next = identities.len();
                 let identity = *identities.entry(signature).or_insert(next);

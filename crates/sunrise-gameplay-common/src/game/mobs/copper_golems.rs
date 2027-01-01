@@ -1,8 +1,11 @@
 //! Copper golem constants and role-neutral item/shearing queries.
 use sunrise_items::items::ItemStack;
-use sunrise_sim::mobs::{
-    Mob,
-    transport_items::{held, set_held},
+use sunrise_sim::{
+    mobs::{
+        Mob,
+        transport_items::{held, set_held},
+    },
+    store::key::EntityKey,
 };
 
 /// `ContainerOpenersCounter.CHECK_TICK_DELAY`.
@@ -10,14 +13,19 @@ pub const RECHECK_TICKS: i64 = 5;
 
 impl crate::game::CommonGame<'_> {
     /// `readyForShearing`: the antenna holds a flower shears take.
-    pub fn golem_shearable(&self, index: usize) -> bool {
-        self.entities.mobs[index].saddle_item().is_some_and(|a| {
-            self.res
-                .items()
-                .item_tags
-                .get("minecraft:shearable_from_copper_golem")
-                .is_some_and(|t| t.contains(&*a.item))
-        })
+    pub fn golem_shearable(&self, lp: &crate::game::CommonTurn, key: EntityKey) -> bool {
+        lp.lv
+            .bodies
+            .mobs
+            .get(key)
+            .and_then(Mob::saddle_item)
+            .is_some_and(|a| {
+                self.res
+                    .items()
+                    .item_tags
+                    .get("minecraft:shearable_from_copper_golem")
+                    .is_some_and(|t| t.contains(&*a.item))
+            })
     }
 }
 

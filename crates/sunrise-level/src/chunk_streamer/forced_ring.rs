@@ -1,8 +1,8 @@
 //! How a forced chunk's ring is ranked (#13175).
 use super::{Band, ChunkState, FORCED_TERRAIN_RING, Ranges};
-use std::collections::HashSet;
+use crate::fast_hash::FxHashSet;
 
-type Chunks = HashSet<(i32, i32)>;
+type Chunks = FxHashSet<(i32, i32)>;
 
 /// What queued jobs were ranked from (`ChunkStreamer::requeue`): the centre, the
 /// band, the extra areas, and the forced chunks.
@@ -92,7 +92,7 @@ mod tests {
             band: None,
             async_requests: None,
         };
-        let forced: HashSet<(i32, i32)> = [(256, 256)].into();
+        let forced: FxHashSet<(i32, i32)> = [(256, 256)].into_iter().collect();
         let r = ranges(&forced);
         // Squared distance to the forced chunk, by hand: (255, 254) is
         // one west and two north of it.
@@ -102,10 +102,10 @@ mod tests {
         // Past the fourth ring (level 36 and up) the player's distance rules,
         // as does the whole map without a forced chunk.
         assert_eq!(r.priority(261, 256), 261 * 261 + 256 * 256);
-        let none = HashSet::new();
+        let none = FxHashSet::default();
         assert_eq!(ranges(&none).priority(255, 254), 255 * 255 + 254 * 254);
         // Many forced chunks (the neighbour lookups) agree with few.
-        let many: HashSet<(i32, i32)> = (0..100).map(|i| (256 + 20 * i, 256)).collect();
+        let many: FxHashSet<(i32, i32)> = (0..100).map(|i| (256 + 20 * i, 256)).collect();
         assert_eq!(ranges(&many).priority(255, 254), 5);
         assert_eq!(ranges(&many).priority(276, 258), 4);
         // The generation plan fetches the 3x3 the chunk ticks with first.
@@ -145,8 +145,8 @@ mod tests {
                 pair[1]
             );
         }
-        let first_nine: HashSet<(i32, i32)> = ring[..9].iter().copied().collect();
-        let expected: HashSet<(i32, i32)> = (-1..=1)
+        let first_nine: FxHashSet<(i32, i32)> = ring[..9].iter().copied().collect();
+        let expected: FxHashSet<(i32, i32)> = (-1..=1)
             .flat_map(|dx| (-1..=1).map(move |dz| (256 + dx, 256 + dz)))
             .collect();
         assert_eq!(first_nine, expected);
@@ -167,7 +167,7 @@ mod tests {
                 job: Job::Generate(x, z),
             }
         };
-        let first_after = |forced: &HashSet<(i32, i32)>| {
+        let first_after = |forced: &FxHashSet<(i32, i32)>| {
             let ranges = Ranges {
                 center: (0, 0),
                 radius: 2,
@@ -184,7 +184,10 @@ mod tests {
             rank_again(&mut queue, |x, z| ranges.priority(x, z));
             queue.pop().and_then(|q| q.at)
         };
-        assert_eq!(first_after(&HashSet::new()), Some((255, 254)));
-        assert_eq!(first_after(&[(256, 256)].into()), Some((258, 256)));
+        assert_eq!(first_after(&FxHashSet::default()), Some((255, 254)));
+        assert_eq!(
+            first_after(&[(256, 256)].into_iter().collect()),
+            Some((258, 256))
+        );
     }
 }

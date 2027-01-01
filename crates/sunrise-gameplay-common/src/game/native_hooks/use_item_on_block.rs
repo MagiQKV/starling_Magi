@@ -10,6 +10,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// A block-phase `TryWithEmptyHand` can still try the empty-hand behaviour.
     fn native_use_item_on_block(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         click: &BlockClick<'_>,
         phase: UsePhase,
         cancellation_result: &mut mod_api::InteractionResult,
@@ -17,6 +18,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_use_item_on_block(
             self,
+            lp,
             click,
             phase,
             cancellation_result,

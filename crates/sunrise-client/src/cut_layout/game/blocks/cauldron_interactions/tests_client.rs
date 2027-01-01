@@ -28,44 +28,50 @@ fn cauldron_client_skips_custom_prediction() {
     )]
     .into();
     fixture_mods_client(mods, |game| {
-        let _server =
+        game.with_here(|game, lp| {
+            let _server =
             sunrise_client_gameplay::game::client_side::native_client_session::tests::logged_client(
-                game,
+                game, lp,
             );
-        setup_common(game, "minecraft:cauldron", None, "test:syrup_bottle", 2);
-        game.client.audio.0.capture = Some(Vec::new());
-        let held = game.inventory[0].clone();
-        let (outcome, proposed) = game.client_cauldron_prediction(POS, held.as_ref());
-        assert_eq!(outcome, Outcome::Pass);
-        assert!(proposed.0.is_empty());
-        assert!(proposed.1.is_empty());
-        assert_eq!(seen.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(game.cauldron_outcome(POS, held.as_ref()), Outcome::Pass);
-        assert_eq!(seen.calls.load(Ordering::SeqCst), 0);
-        let hit = Hit {
-            pos: POS,
-            face: [0, 1, 0],
-            point: [0.5, 65.0, 0.5],
-            inside: false,
-        };
-        assert!(game.remote_cauldron_reacts(&hit, held.as_ref()).is_none());
-        assert_eq!(seen.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(seen.actor.load(Ordering::SeqCst), 0);
-        unchanged(game, &seen);
-        assert_eq!(game.client.audio.0.capture.as_ref().unwrap().len(), 0);
-        assert_eq!(events(), 0);
-        setup_common(
-            game,
-            "minecraft:cauldron",
-            None,
-            "minecraft:water_bucket",
-            1,
-        );
-        let held = game.inventory[0].clone();
-        let (outcome, proposed) = game.client_cauldron_prediction(POS, held.as_ref());
-        assert_eq!(outcome, Outcome::Success);
-        assert_eq!(proposed.0.len(), 1);
-        assert_eq!(seen.calls.load(Ordering::SeqCst), 0);
+            setup_common(game, lp, "minecraft:cauldron", None, "test:syrup_bottle", 2);
+            game.client.audio.0.capture = Some(Vec::new());
+            let held = lp.common.pl.inventory[0].clone();
+            let (outcome, proposed) = game.client_cauldron_prediction(lp, POS, held.as_ref());
+            assert_eq!(outcome, Outcome::Pass);
+            assert!(proposed.changes.is_empty());
+            assert!(proposed.sounds.is_empty());
+            assert_eq!(seen.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(game.cauldron_outcome(lp, POS, held.as_ref()), Outcome::Pass);
+            assert_eq!(seen.calls.load(Ordering::SeqCst), 0);
+            let hit = Hit {
+                pos: POS,
+                face: [0, 1, 0],
+                point: [0.5, 65.0, 0.5],
+                inside: false,
+            };
+            assert!(
+                game.remote_cauldron_reacts(lp, &hit, held.as_ref())
+                    .is_none()
+            );
+            assert_eq!(seen.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(seen.actor.load(Ordering::SeqCst), 0);
+            unchanged(game, lp, &seen);
+            assert_eq!(game.client.audio.0.capture.as_ref().unwrap().len(), 0);
+            assert_eq!(events(), 0);
+            setup_common(
+                game,
+                lp,
+                "minecraft:cauldron",
+                None,
+                "minecraft:water_bucket",
+                1,
+            );
+            let held = lp.common.pl.inventory[0].clone();
+            let (outcome, proposed) = game.client_cauldron_prediction(lp, POS, held.as_ref());
+            assert_eq!(outcome, Outcome::Success);
+            assert_eq!(proposed.changes.len(), 1);
+            assert_eq!(seen.calls.load(Ordering::SeqCst), 0);
+        });
     });
 }
 
@@ -80,21 +86,23 @@ fn cauldron_outer_abort_discards_effects_and_drops() {
         return;
     }
     fixture(false, |game, seen| {
-        sunrise_gameplay::game::server_side::native_item_places::tests::open_to_lan(game);
-        for slot in game.inventory.iter_mut().skip(1) {
-            *slot = Some(ItemStack::new("minecraft:stone", 64));
-        }
-        game.storage_scope(|game, _| {
-            assert_eq!(game.use_on_cauldron(POS).unwrap(), Outcome::Success);
+        game.with_turn(|game, lp| {
+            sunrise_gameplay::game::server_side::native_item_places::tests::open_to_lan(game, lp);
+            for slot in lp.common.pl.inventory.iter_mut().skip(1) {
+                *slot = Some(ItemStack::new("minecraft:stone", 64));
+            }
+            game.storage_scope(lp, |game, lp, _| {
+                assert_eq!(game.use_on_cauldron(lp, POS).unwrap(), Outcome::Success);
+                assert_eq!(events(), 0);
+                assert!(game.server.pending_native_sounds.is_empty());
+                assert!(game.server.pending_sounds.is_empty());
+                ((), false)
+            });
+            unchanged(game, lp, seen);
             assert_eq!(events(), 0);
             assert!(game.server.pending_native_sounds.is_empty());
             assert!(game.server.pending_sounds.is_empty());
-            ((), false)
         });
-        unchanged(game, seen);
-        assert_eq!(events(), 0);
-        assert!(game.server.pending_native_sounds.is_empty());
-        assert!(game.server.pending_sounds.is_empty());
     });
 }
 

@@ -52,13 +52,20 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// `getHeight(WORLD_SURFACE)`: above the highest non-air block.
-    pub fn world_surface(&self, x: i32, z: i32) -> i32 {
-        self.world
+    pub fn world_surface(&self, lp: &crate::game::CommonTurn, x: i32, z: i32) -> i32 {
+        lp.lv
+            .world
             .world_surface(x, z, |id| self.res.facts().is_air(id))
     }
 
     /// `updateBase`: complete layers of `beacon_base_blocks` below.
-    pub(in crate::game) fn beacon_base(&self, x: i32, y: i32, z: i32) -> i32 {
+    pub(in crate::game) fn beacon_base(
+        &self,
+        lp: &crate::game::CommonTurn,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> i32 {
         let base = self
             .res
             .items()
@@ -67,12 +74,12 @@ impl crate::game::CommonGame<'_> {
         let mut levels = 0;
         for step in 1..=4 {
             let ly = y - step;
-            if ly < self.world.bottom_y() {
+            if ly < lp.lv.world.bottom_y() {
                 break;
             }
             let ok = (x - step..=x + step).all(|lx| {
                 (z - step..=z + step).all(|lz| {
-                    let name = &self.res.facts().get(self.world.block(lx, ly, lz)).name;
+                    let name = &self.res.facts().get(lp.lv.world.block(lx, ly, lz)).name;
                     base.is_some_and(|t| t.contains(&**name))
                 })
             });
@@ -85,18 +92,18 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// Opening the menu shows the beacon's current powers.
-    pub fn beacon_opened(&mut self) {
-        let Some(s) = self.station.as_ref().filter(|s| s.kind == Kind::Beacon) else {
+    pub fn beacon_opened(&mut self, lp: &mut crate::game::CommonTurn) {
+        let Some(s) = lp.pl.station.as_ref().filter(|s| s.kind == Kind::Beacon) else {
             return;
         };
         let pos = s.pos;
-        let (p, sec) = match self.world.block_entities.get(&(pos[0], pos[1], pos[2])) {
+        let (p, sec) = match lp.lv.world.block_entities.get(&(pos[0], pos[1], pos[2])) {
             Some(BlockEntity::Beacon(b)) => (b.primary.clone(), b.secondary.clone()),
             _ => (None, None),
         };
         let index =
             |e: Option<String>| e.and_then(|e| EFFECTS.iter().position(|(n, _)| e.ends_with(n)));
-        if let Some(s) = self.station.as_mut() {
+        if let Some(s) = lp.pl.station.as_mut() {
             s.beacon = [index(p), index(sec)];
         }
     }
@@ -106,6 +113,7 @@ pub trait BeaconCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// `IBlockStateExtension.getBeaconColorMultiplier` of `state` at `pos` for `beacon`.
     fn beacon_color(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         state: BlockStateId,
         name: &str,
         pos: [i32; 3],
@@ -122,6 +130,7 @@ pub trait BeaconCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let [x, y, z] = pos;
         let [bx, by, bz] = beacon;
         self.native_beacon_color_multiplier(
+            lp,
             state,
             BlockPos::new(x, y, z),
             BlockPos::new(bx, by, bz),
@@ -131,7 +140,12 @@ pub trait BeaconCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     /// Shared 10-block beam & pyramid scan; returns `(previous_levels, ambient_ready, reached_surface)`.
-    fn advance_beacon_beam(&self, (x, y, z): (i32, i32, i32), b: &mut Beacon) -> (i32, bool, bool) {
+    fn advance_beacon_beam(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        (x, y, z): (i32, i32, i32),
+        b: &mut Beacon,
+    ) -> (i32, bool, bool) {
         let mut check = if b.last_check_y < y {
             b.checking.clear();
             b.last_check_y = y - 1;
@@ -139,12 +153,12 @@ pub trait BeaconCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         } else {
             b.last_check_y + 1
         };
-        let surface = self.world_surface(x, z);
+        let surface = self.world_surface(&lp.common, x, z);
         let mut i = 0;
         while i < 10 && check <= surface {
-            let state = self.world.block(x, check, z);
+            let state = lp.common.lv.world.block(x, check, z);
             let f = self.res.facts().get(state);
-            if let Some(color) = self.beacon_color(state, &f.name, [x, check, z], [x, y, z]) {
+            if let Some(color) = self.beacon_color(lp, state, &f.name, [x, check, z], [x, y, z]) {
                 if b.checking.len() <= 1 {
                     b.checking.push((color, 1));
                 } else if let Some(last) = b.checking.last_mut() {
@@ -173,15 +187,15 @@ pub trait BeaconCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         }
         let previous = b.levels;
         let mut ambient_ready = false;
-        if self.world.game_time % 80 == 0 {
+        if self.level_data.game_time % 80 == 0 {
             if !b.sections.is_empty() {
-                b.levels = self.beacon_base(x, y, z);
+                b.levels = self.beacon_base(&lp.common, x, y, z);
             }
             ambient_ready = b.levels > 0 && !b.sections.is_empty();
         }
         let reached_surface = b.last_check_y >= surface;
         if reached_surface {
-            b.last_check_y = self.world.bottom_y() - 1;
+            b.last_check_y = lp.common.lv.world.bottom_y() - 1;
             b.sections = std::mem::take(&mut b.checking);
         }
         (previous, ambient_ready, reached_surface)

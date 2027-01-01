@@ -4,22 +4,18 @@ use super::aquifer::{
     AquiferBlockStates, AquiferError, DisabledAquifer, FluidPicker, NoiseBasedAquifer,
 };
 use crate::{
-    chunk::BlockSection,
+    chunk::{BlockSection, SectionColumnParts},
     heightmap::{Heightmap, HeightmapChunk, HeightmapError, HeightmapState, HeightmapType},
     registry::{BlockRegistry, BlockStateId},
 };
-use std::{cell::RefCell, io};
+use std::io;
 use sunrise_core::{
-    density::{DensitySampler, SampleError, SamplerContext},
+    density::{DensitySampler, SampleError, SamplerContext, sample_volume_fused},
     noise::DensityVolume,
     position::ChunkPos,
     random::PositionalRandom,
     ticks::ProtoChunkTicks,
 };
-
-thread_local! {
-    static SCRATCH_DENSITY: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
-}
 
 /// Behavior and resolved tags for every state in the chunk's immutable registry.
 pub trait TerrainBlockStates {
@@ -303,6 +299,56 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             block_ticks: ProtoChunkTicks::default(),
             fluid_ticks: ProtoChunkTicks::default(),
         })
+    }
+    /// A chunk with no sections, heightmaps or ticks at this one's position and registry, allocating nothing.
+    pub(super) fn empty_standin(&self) -> Self
+    where
+        B: Clone,
+    {
+        Self {
+            stage: PreLightChunkStage::Empty,
+            below_zero_retrogen: None,
+            position: self.position,
+            blocks: TerrainBlocks {
+                min_y: self.blocks.min_y,
+                height: 0,
+                sections: Vec::new(),
+                non_air: Vec::new(),
+                registry: self.blocks.registry,
+                properties: self.blocks.properties.clone(),
+                air: self.blocks.air,
+                void_air: self.blocks.void_air,
+            },
+            heightmaps: std::array::from_fn(|_| None),
+            postprocessing: Vec::new(),
+            block_ticks: Default::default(),
+            fluid_ticks: Default::default(),
+        }
+    }
+    /// The section starting at block `base_y`, as `block` reads it.
+    fn column_section(&self, base_y: i32) -> Option<usize> {
+        let index = self.blocks.section_index(base_y)?;
+        (i64::from(base_y) == i64::from(self.blocks.min_y) + index as i64 * 16).then_some(index)
+    }
+    /// Moves the blocks of the section starting at `base_y` out, leaving it all air; `None` off a section start.
+    pub fn take_section_column_parts(&mut self, base_y: i32) -> Option<SectionColumnParts> {
+        let index = self.column_section(base_y)?;
+        if self.blocks.non_air[index] == 0 {
+            return Some(SectionColumnParts::Uniform(self.blocks.air.0));
+        }
+        let parts = self.blocks.sections[index].take_column_parts(self.blocks.air);
+        if !matches!(parts, SectionColumnParts::Fallback) {
+            self.blocks.non_air[index] = 0;
+        }
+        Some(parts)
+    }
+    /// [`Self::take_section_column_parts`] as copies, leaving the section as it is.
+    pub fn clone_section_column_parts(&self, base_y: i32) -> Option<SectionColumnParts> {
+        let index = self.column_section(base_y)?;
+        if self.blocks.non_air[index] == 0 {
+            return Some(SectionColumnParts::Uniform(self.blocks.air.0));
+        }
+        Some(self.blocks.sections[index].clone_column_parts())
     }
     pub(crate) fn registry(&self) -> &BlockRegistry {
         self.blocks.registry
@@ -681,6 +727,33 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         }
         Ok(added)
     }
+    /// `fill_solid_run`, leaving out the sections set in `skip` (one bit per section index); a failure names its piece's top y.
+    fn fill_solid_run_except(
+        &mut self,
+        x: i32,
+        y_top: i32,
+        z: i32,
+        len: i32,
+        state: BlockStateId,
+        skip: &SectionBits,
+    ) -> Result<(), (TerrainError, i32)> {
+        let mut top = y_top;
+        let mut left = len;
+        while left > 0 {
+            let section = self
+                .blocks
+                .section_index(top)
+                .ok_or((TerrainError::OutsideBuildHeight, top))?;
+            let take = ((top & 15) + 1).min(left);
+            if !section_bit(skip, section) {
+                self.fill_solid_run(x, top, z, take, state)
+                    .map_err(|error| (error, top))?;
+            }
+            top -= take;
+            left -= take;
+        }
+        Ok(())
+    }
     pub fn update_heightmap(
         &mut self,
         kind: HeightmapType,
@@ -739,10 +812,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
     }
 }
 
-/// Evaluate final density in bulk before writes, then visit Z/X/descending Y.
-/// The aquifer and final density must share this already prepared sampler context.
-/// Failures retain earlier writes and aquifer/cache state; there is no rollback.
-/// Regular gameplay only: developer preliminary-surface markers are not applied.
+/// Evaluate final density in bulk, then visit Z/X/descending Y; failures retain exactly the earlier writes and aquifer/cache state.
 pub fn fill_noise<B: TerrainBlockStates>(
     chunk: &mut TerrainChunk<'_, B>,
     volume: DensityVolume,
@@ -751,24 +821,122 @@ pub fn fill_noise<B: TerrainBlockStates>(
     aquifer: &mut (impl TerrainAquifer + ?Sized),
     default_block: BlockStateId,
 ) -> Result<(), TerrainError> {
-    let size = volume.size();
-    SCRATCH_DENSITY.with_borrow_mut(|scratch| {
-        if scratch.len() < size {
-            scratch.resize(size, 0.0);
-        }
-        scratch[..size].fill(0.0);
-        fill_noise_inner(
-            chunk,
-            volume,
-            final_density,
-            context,
-            aquifer,
-            default_block,
-            &mut scratch[..size],
-        )
-    })
+    fill_noise_with_scratch(
+        chunk,
+        volume,
+        final_density,
+        context,
+        aquifer,
+        default_block,
+        &mut Vec::new(),
+    )
 }
 
+/// [`fill_noise`] sampling into `scratch`, whose storage the caller keeps for the next fill.
+pub fn fill_noise_with_scratch<B: TerrainBlockStates>(
+    chunk: &mut TerrainChunk<'_, B>,
+    volume: DensityVolume,
+    final_density: &dyn DensitySampler,
+    context: &mut SamplerContext,
+    aquifer: &mut (impl TerrainAquifer + ?Sized),
+    default_block: BlockStateId,
+    scratch: &mut Vec<f32>,
+) -> Result<(), TerrainError> {
+    // Zeroed: a sampler need not write every value of its buffer.
+    scratch.clear();
+    scratch.resize(volume.size(), 0.0);
+    fill_noise_inner(
+        chunk,
+        volume,
+        final_density,
+        context,
+        aquifer,
+        default_block,
+        scratch,
+        true,
+    )
+}
+
+/// One bit per section index, for the first 256 sections.
+type SectionBits = [u64; 4];
+#[inline]
+fn section_bit(bits: &SectionBits, index: usize) -> bool {
+    bits.get(index / 64)
+        .is_some_and(|word| word & (1 << (index % 64)) != 0)
+}
+
+/// Sections still all air whose 4,096 densities (16-wide columns from `by`, `sy` high) are all positive, NaN not.
+fn whole_solid_sections<B: TerrainBlockStates>(
+    chunk: &TerrainChunk<'_, B>,
+    density: &[f32],
+    by: i32,
+    sy: usize,
+) -> SectionBits {
+    let mut solid = [0; 4];
+    let blocks = &chunk.blocks;
+    if blocks.min_y & 15 != 0 {
+        return solid;
+    }
+    for (index, section) in blocks.sections.iter().enumerate().take(256) {
+        let offset = i64::from(blocks.min_y) + index as i64 * 16 - i64::from(by);
+        if offset < 0
+            || offset + 16 > sy as i64
+            || blocks.non_air[index] != 0
+            || section.uniform_state() != Some(blocks.air)
+        {
+            continue;
+        }
+        let offset = offset as usize;
+        if (0..256).all(|column| {
+            density[column * sy + offset..][..16]
+                .iter()
+                .all(|&value| value > 0.0)
+        }) {
+            solid[index / 64] |= 1 << (index % 64);
+        }
+    }
+    solid
+}
+
+/// Where a failed walk stopped: column `(x, z)`, in which a run-by-run walk had written the whole-solid-section blocks from `written_from` up.
+struct Stopped {
+    error: TerrainError,
+    x: usize,
+    z: usize,
+    written_from: i32,
+}
+
+/// The whole-solid-section blocks a run-by-run walk writes before it stops where `stopped` says, in its order.
+#[cold]
+fn write_solid_sections_before<B: TerrainBlockStates>(
+    chunk: &mut TerrainChunk<'_, B>,
+    solid: &SectionBits,
+    default_block: BlockStateId,
+    width: usize,
+    stopped: &Stopped,
+) -> Result<(), TerrainError> {
+    if *solid == [0; 4] {
+        return Ok(());
+    }
+    let sections = chunk.blocks.sections.len().min(256);
+    for z in 0..=stopped.z {
+        let columns = if z == stopped.z { stopped.x + 1 } else { width };
+        for x in 0..columns {
+            let last = (x, z) == (stopped.x, stopped.z);
+            for index in (0..sections).rev() {
+                let base = chunk.blocks.min_y + index as i32 * 16;
+                if !section_bit(solid, index) || (last && base < stopped.written_from) {
+                    continue;
+                }
+                chunk.fill_solid_run(x as i32, base + 15, z as i32, 16, default_block)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `whole_sections` writes all-positive sections whole after the walk, or on failure the blocks it passed; false writes them run by run.
+#[allow(clippy::too_many_arguments)]
 fn fill_noise_inner<B: TerrainBlockStates>(
     chunk: &mut TerrainChunk<'_, B>,
     volume: DensityVolume,
@@ -777,6 +945,7 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     aquifer: &mut (impl TerrainAquifer + ?Sized),
     default_block: BlockStateId,
     density: &mut [f32],
+    whole_sections: bool,
 ) -> Result<(), TerrainError> {
     let [sx, sy, sz] = volume.sizes();
     let [bx, by, bz] = volume.minimum();
@@ -793,7 +962,9 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     }
     chunk.ensure_heightmap(HeightmapType::OceanFloorWg);
     chunk.ensure_heightmap(HeightmapType::WorldSurfaceWg);
-    final_density.sample_volume(context, density, volume)?;
+    if !sample_volume_fused(final_density, context, density, volume)? {
+        final_density.sample_volume(context, density, volume)?;
+    }
     let air_above = aquifer.air_above_y();
     // A non-air, non-fluid default block may be written as a run without asking
     // the aquifer or touching the heightmap below the run's top.
@@ -804,9 +975,28 @@ fn fill_noise_inner<B: TerrainBlockStates>(
             .heightmap_state(default_block)
             .has_fluid();
     const MAPS: [HeightmapType; 2] = [HeightmapType::OceanFloorWg, HeightmapType::WorldSurfaceWg];
-    for z in 0..sz {
+    // Heightmap updates for an opaque default block read no blocks, so the walk never sees these sections unwritten.
+    let default_opaque = {
+        let properties = chunk.blocks.properties.heightmap_state(default_block);
+        MAPS.iter().all(|kind| kind.is_opaque(properties))
+    };
+    let solid_sections = if whole_sections && solid_runs && default_opaque {
+        whole_solid_sections(chunk, density, by, sy)
+    } else {
+        [0; 4]
+    };
+    let mut stopped = None;
+    'walk: for z in 0..sz {
         let world_z = bz.wrapping_add(z as i32);
         for x in 0..sx {
+            let stop = |error: TerrainError, written_from: i32| {
+                Some(Stopped {
+                    error,
+                    x,
+                    z,
+                    written_from,
+                })
+            };
             let world_x = bx.wrapping_add(x as i32);
             let col_base = (x + z * sx) * sy;
             let col_density = &density[col_base..col_base + sy];
@@ -835,12 +1025,27 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                         run += 1;
                     }
                     aquifer.note_skipped();
-                    chunk.fill_solid_run(x as i32, world_y, z as i32, run as i32, default_block)?;
+                    if let Err((error, top)) = chunk.fill_solid_run_except(
+                        x as i32,
+                        world_y,
+                        z as i32,
+                        run as i32,
+                        default_block,
+                        &solid_sections,
+                    ) {
+                        stopped = stop(error, top.wrapping_add(1));
+                        break 'walk;
+                    }
                     for (kind, bound) in MAPS.into_iter().zip(&mut bounds) {
                         if matches!(bound, Ok(current) if world_y <= *current) {
                             continue;
                         }
-                        chunk.update_heightmap(kind, x as i32, world_y, z as i32, default_block)?;
+                        if let Err(error) =
+                            chunk.update_heightmap(kind, x as i32, world_y, z as i32, default_block)
+                        {
+                            stopped = stop(error, world_y.wrapping_sub(run as i32 - 1));
+                            break 'walk;
+                        }
                         *bound = chunk.heightmaps[kind as usize]
                             .as_ref()
                             .expect("ensured heightmap")
@@ -877,19 +1082,35 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                     y -= run - 1;
                     continue;
                 } else {
-                    aquifer
-                        .compute_substance(context, [world_x, world_y, world_z], f64::from(value))?
-                        .unwrap_or(default_block)
+                    match aquifer.compute_substance(
+                        context,
+                        [world_x, world_y, world_z],
+                        f64::from(value),
+                    ) {
+                        Ok(state) => state.unwrap_or(default_block),
+                        Err(error) => {
+                            stopped = stop(error.into(), world_y.wrapping_add(1));
+                            break 'walk;
+                        }
+                    }
                 };
                 if state == chunk.blocks.air {
                     continue;
                 }
-                chunk.set_block_raw(x as i32, world_y, z as i32, state)?;
+                if let Err(error) = chunk.set_block_raw(x as i32, world_y, z as i32, state) {
+                    stopped = stop(error, world_y.wrapping_add(1));
+                    break 'walk;
+                }
                 for (kind, bound) in MAPS.into_iter().zip(&mut bounds) {
                     if matches!(bound, Ok(current) if world_y <= *current) {
                         continue;
                     }
-                    chunk.update_heightmap(kind, x as i32, world_y, z as i32, state)?;
+                    if let Err(error) =
+                        chunk.update_heightmap(kind, x as i32, world_y, z as i32, state)
+                    {
+                        stopped = stop(error, world_y.wrapping_add(1));
+                        break 'walk;
+                    }
                     *bound = chunk.heightmaps[kind as usize]
                         .as_ref()
                         .expect("ensured heightmap")
@@ -902,6 +1123,20 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                     chunk.mark_postprocessing(world_x, world_y, world_z);
                 }
             }
+        }
+    }
+    if let Some(stopped) = stopped {
+        write_solid_sections_before(chunk, &solid_sections, default_block, sx, &stopped)?;
+        return Err(stopped.error);
+    }
+    // Every block of these was air, so each run counted all of them as added.
+    for (word, &bits) in solid_sections.iter().enumerate() {
+        let mut bits = bits;
+        while bits != 0 {
+            let index = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            chunk.blocks.sections[index].fill_uniform(default_block)?;
+            chunk.blocks.non_air[index] = 4096;
         }
     }
     Ok(())
@@ -999,21 +1234,19 @@ mod tests {
         )
         .unwrap();
 
-        // Deliberately poison the thread-local scratch buffer with NaN
-        SCRATCH_DENSITY.with_borrow_mut(|scratch| {
-            scratch.fill(f32::NAN);
-        });
-
+        // Storage an earlier fill left NaN (and longer than this volume) fills the same chunk.
+        let mut scratch = vec![f32::NAN; volume.size() * 2];
         let mut chunk_poisoned =
             TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties).unwrap();
         let mut aquifer_poisoned = DisabledAquifer::new(TestPicker, BlockStateId(0));
-        fill_noise(
+        fill_noise_with_scratch(
             &mut chunk_poisoned,
             volume,
             &sampler,
             &mut context,
             &mut aquifer_poisoned,
             BlockStateId(2),
+            &mut scratch,
         )
         .unwrap();
 
@@ -1071,6 +1304,297 @@ mod tests {
                 assert_eq!(world_surface.first_available(x, z).unwrap(), 320);
             }
         }
+    }
+
+    /// Densities given per cell, in the fill's `(x + z * 16) * height + y` order.
+    #[derive(Debug)]
+    struct Cells(Vec<f32>);
+    impl DensitySampler for Cells {
+        fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
+            unreachable!("the fill samples the volume")
+        }
+        fn sample_volume(
+            &self,
+            _: &mut SamplerContext,
+            buffer: &mut [f32],
+            _: DensityVolume,
+        ) -> Result<(), SampleError> {
+            buffer.copy_from_slice(&self.0);
+            Ok(())
+        }
+    }
+    /// Water below y 0 and air above, recording every call in order.
+    #[derive(Default)]
+    struct Recording {
+        calls: Vec<([i32; 3], u64)>,
+        skipped: usize,
+        pending: bool,
+    }
+    impl TerrainAquifer for Recording {
+        fn compute_substance(
+            &mut self,
+            _: &mut SamplerContext,
+            position: [i32; 3],
+            density: f64,
+        ) -> Result<Option<BlockStateId>, AquiferError> {
+            self.calls.push((position, density.to_bits()));
+            self.pending = position[1] < 0;
+            Ok(Some(BlockStateId(if position[1] < 0 { 3 } else { 0 })))
+        }
+        fn should_schedule_fluid_update(&self) -> bool {
+            self.pending
+        }
+        fn note_skipped(&mut self) {
+            self.skipped += 1;
+            self.pending = false;
+        }
+    }
+    /// Positive up to a surface at index 152..158, with a non-positive cave at indexes 20..30 in every fifth column.
+    fn layered_cells() -> Vec<f32> {
+        let mut cells = Vec::with_capacity(16 * 384 * 16);
+        for column in 0..256 {
+            let surface = 152 + column % 7;
+            for y in 0..384 {
+                let cave = column % 5 == 0 && (20..30).contains(&y);
+                cells.push(if y < surface && !cave {
+                    1.0 + y as f32
+                } else {
+                    -0.5
+                });
+            }
+        }
+        cells
+    }
+    fn cell(x: usize, y: usize, z: usize) -> usize {
+        (x + z * 16) * 384 + y
+    }
+    /// A filled chunk's block states, non-air counts, heightmap words and postprocessing marks.
+    struct Snapshot {
+        states: Vec<Vec<u32>>,
+        non_air: Vec<u16>,
+        heightmaps: Vec<Option<Vec<u64>>>,
+        postprocessing: Vec<Vec<u16>>,
+    }
+    impl Snapshot {
+        fn of(chunk: &TerrainChunk<'_, Properties>) -> Self {
+            Self {
+                states: (0..chunk.blocks.sections.len())
+                    .map(|index| {
+                        let mut out = [0; 4096];
+                        chunk.blocks.section_states(index, &mut out);
+                        out.to_vec()
+                    })
+                    .collect(),
+                non_air: chunk.blocks.non_air.clone(),
+                heightmaps: chunk
+                    .heightmaps
+                    .iter()
+                    .map(|map| map.as_ref().map(|map| map.raw_data().to_vec()))
+                    .collect(),
+                postprocessing: chunk.postprocessing.clone(),
+            }
+        }
+        fn assert_matches(&self, other: &Self) {
+            assert!(self.states == other.states, "section states differ");
+            assert_eq!(self.non_air, other.non_air, "non-air counts");
+            assert_eq!(self.heightmaps, other.heightmaps, "heightmap words");
+            assert_eq!(
+                self.postprocessing, other.postprocessing,
+                "postprocessing marks"
+            );
+        }
+    }
+    /// Fills fresh chunks run by run and section by section, asserts all results match, returns the whole sections.
+    fn assert_whole_sections_match(cells: Vec<f32>, default_block: BlockStateId) -> SectionBits {
+        let registry = test_registry();
+        let volume = DensityVolume::new([16, 384, 16], [0, -64, 0], [1, 1, 1]).unwrap();
+        let fresh = || TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties);
+        let whole = whole_solid_sections(&fresh().unwrap(), &cells, -64, 384);
+        let sampler = Cells(cells);
+        let fill = |whole_sections: bool| {
+            let mut chunk = fresh().unwrap();
+            let mut aquifer = Recording::default();
+            let mut density = vec![0.0; volume.size()];
+            fill_noise_inner(
+                &mut chunk,
+                volume,
+                &sampler,
+                &mut SamplerContext::sparse(),
+                &mut aquifer,
+                default_block,
+                &mut density,
+                whole_sections,
+            )
+            .unwrap();
+            let pending = aquifer.should_schedule_fluid_update();
+            (
+                Snapshot::of(&chunk),
+                (aquifer.calls, aquifer.skipped, pending),
+            )
+        };
+        let (runs, sections) = (fill(false), fill(true));
+        runs.0.assert_matches(&sections.0);
+        assert!(runs.1 == sections.1, "aquifer calls differ");
+        whole
+    }
+    /// Recording's answers without the bookkeeping, refusing in column `(1, 0)` below `below`.
+    struct FailsAt {
+        below: i32,
+    }
+    impl TerrainAquifer for FailsAt {
+        fn compute_substance(
+            &mut self,
+            _: &mut SamplerContext,
+            position: [i32; 3],
+            _: f64,
+        ) -> Result<Option<BlockStateId>, AquiferError> {
+            if position[0] == 1 && position[2] == 0 && position[1] < self.below {
+                return Err(AquiferError::OutsideGrid);
+            }
+            Ok(Some(BlockStateId(if position[1] < 0 { 3 } else { 0 })))
+        }
+        fn should_schedule_fluid_update(&self) -> bool {
+            false
+        }
+    }
+    /// Positive below index 160 in every column, so sections 0..=9 are whole and the surface tops section 9.
+    fn flat_cells() -> Vec<f32> {
+        (0..256)
+            .flat_map(|_| (0..384).map(|y| if y < 160 { 1.0 + y as f32 } else { -0.5 }))
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_fill_writes_what_a_run_by_run_fill_wrote() {
+        let registry = test_registry();
+        let volume = DensityVolume::new([16, 384, 16], [0, -64, 0], [1, 1, 1]).unwrap();
+        let fresh =
+            || TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties).unwrap();
+        let mut caved = flat_cells();
+        caved[cell(1, 25, 0)] = -0.5;
+        // Column (1, 0) refused above every whole section, then below eight of them.
+        for (cells, below, solid) in [
+            (flat_cells(), i32::MAX, 0b11_1111_1111),
+            (caved, 0, 0b11_1111_1101),
+        ] {
+            assert_eq!(
+                whole_solid_sections(&fresh(), &cells, -64, 384),
+                [solid, 0, 0, 0]
+            );
+            let sampler = Cells(cells);
+            let mut runs = fresh();
+            let refused = fill_noise_inner(
+                &mut runs,
+                volume,
+                &sampler,
+                &mut SamplerContext::sparse(),
+                &mut FailsAt { below },
+                BlockStateId(2),
+                &mut vec![0.0; volume.size()],
+                false,
+            );
+            assert!(matches!(
+                refused,
+                Err(TerrainError::Aquifer(AquiferError::OutsideGrid))
+            ));
+            let mut whole = fresh();
+            let refused = fill_noise(
+                &mut whole,
+                volume,
+                &sampler,
+                &mut SamplerContext::sparse(),
+                &mut FailsAt { below },
+                BlockStateId(2),
+            );
+            assert!(matches!(
+                refused,
+                Err(TerrainError::Aquifer(AquiferError::OutsideGrid))
+            ));
+            for kind in [HeightmapType::OceanFloorWg, HeightmapType::WorldSurfaceWg] {
+                let top = whole
+                    .heightmap(kind)
+                    .unwrap()
+                    .first_available(0, 0)
+                    .unwrap();
+                assert_eq!(top, 96, "{kind:?}");
+                assert_eq!(whole.block(0, top - 1, 0), BlockStateId(2), "{kind:?}");
+            }
+            Snapshot::of(&whole).assert_matches(&Snapshot::of(&runs));
+        }
+    }
+
+    #[test]
+    fn fill_noise_whole_sections_match_runs() {
+        // Sections 0 and 2..=8 lie under every surface; the caves open section 1.
+        assert_eq!(
+            assert_whole_sections_match(layered_cells(), BlockStateId(2)),
+            [0b1_1111_1101, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn fill_noise_whole_sections_skip_a_non_positive_or_nan_cell() {
+        let mut zero = layered_cells();
+        zero[cell(3, 3 * 16 + 7, 5)] = 0.0;
+        assert_eq!(
+            assert_whole_sections_match(zero, BlockStateId(2)),
+            [0b1_1111_0101, 0, 0, 0]
+        );
+        let mut nan = layered_cells();
+        nan[cell(7, 5 * 16 + 15, 2)] = f32::NAN;
+        assert_eq!(
+            assert_whole_sections_match(nan, BlockStateId(2)),
+            [0b1_1101_1101, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn fill_noise_non_opaque_default_block_matches_runs() {
+        // Void air is neither air nor fluid, so it is written in runs, but no heightmap counts it.
+        assert_whole_sections_match(layered_cells(), BlockStateId(1));
+    }
+
+    #[test]
+    fn section_column_parts_take_and_clone() {
+        let registry = test_registry();
+        let volume = DensityVolume::new([16, 384, 16], [0, -64, 0], [1, 1, 1]).unwrap();
+        let mut chunk =
+            TerrainChunk::new(ChunkPos::new(0, 0), -64, 384, &registry, Properties).unwrap();
+        fill_noise(
+            &mut chunk,
+            volume,
+            &Cells(layered_cells()),
+            &mut SamplerContext::sparse(),
+            &mut Recording::default(),
+            BlockStateId(2),
+        )
+        .unwrap();
+        assert_eq!(chunk.clone_section_column_parts(-63), None);
+        assert_eq!(chunk.take_section_column_parts(-63), None);
+        assert_eq!(
+            chunk.clone_section_column_parts(288),
+            Some(SectionColumnParts::Uniform(0))
+        );
+        assert_eq!(
+            chunk.clone_section_column_parts(-64),
+            Some(SectionColumnParts::Uniform(2))
+        );
+        assert_eq!(
+            chunk.take_section_column_parts(-64),
+            Some(SectionColumnParts::Uniform(2))
+        );
+        assert_eq!(chunk.block(0, -64, 0), BlockStateId(0));
+        assert_eq!(chunk.filled_sections().next(), Some(1));
+        // Stone and cave water: moved out unless the section cannot hand its storage over.
+        let mixed = chunk.clone_section_column_parts(-48).unwrap();
+        assert!(!matches!(mixed, SectionColumnParts::Uniform(_)));
+        let moved = !matches!(mixed, SectionColumnParts::Fallback);
+        assert_eq!(chunk.take_section_column_parts(-48), Some(mixed));
+        assert_eq!(chunk.block(0, -44, 0) == BlockStateId(0), moved);
+        assert_eq!(
+            chunk.filled_sections().next(),
+            Some(if moved { 2 } else { 1 })
+        );
     }
 
     #[test]

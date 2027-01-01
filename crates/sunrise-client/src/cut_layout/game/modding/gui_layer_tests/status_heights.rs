@@ -93,56 +93,58 @@ fn a_layer_reads_the_status_heights_the_vanilla_rows_before_it_left() {
     let set_right = case == "set_right";
     let wrap_food = case == "wrap_food";
     with_client_game(|game| {
-        mod_platform::__private::install(
-            vec![ModEntry::new(
-                "heights",
-                Box::new(Probe {
-                    replace_armor,
-                    set_right,
-                    wrap_food,
-                }),
-            )]
-            .into(),
-        );
-        sunrise_client_gameplay::game::client_side::mods_client::register_gui_layers(
-            ExecutionRole::Client,
-        );
-        game.client.title.0 = None;
-        game.client.screen = Screen::Playing;
-        game.client.chat_ui.hide_gui = false;
-        super::set_fixture_mode(game, GameMode::Survival);
-        // One row of hearts, one point of armour, full food and depleted air above water: the
-        // health, armour, food and air rows each take 10 pixels.
-        let mut player = PlayerMotion::new(game.motion, Vec3::new(2.0, 64.0, 2.0));
-        player.set_health(12.0, false).unwrap();
-        player
-            .set_modifier("minecraft:armor", "heights:armor", 2.0, "add_value", true)
-            .unwrap();
-        player.air = 181;
-        game.player = Some(player);
-        assert_eq!(game.gui_status_heights(), None);
-        assert!(!game.set_gui_status_heights([1, 1]));
-        game.hud_layers([640, 480]);
-        let after_armor = if replace_armor { [49, 39] } else { [59, 39] };
-        let mut expected = vec![
-            ("heights:before_health", Some([39, 39])),
-            ("heights:after_health", Some([49, 39])),
-            ("heights:after_armor", Some(after_armor)),
-        ];
-        if wrap_food {
-            // The wrapper reads the heights the food row would start from, then sets both
-            // columns: the food row it wraps draws from 50, and the left column stays at 70.
-            expected.push(("heights:wrap_food", Some([59, 39])));
-            expected.push(("heights:after_food", Some([70, 60])));
-            expected.push(("heights:after_air", Some([70, 70])));
-        } else {
-            let [left, _] = after_armor;
-            // Food and air push 10 each from wherever the right column stands.
-            let right = if set_right { 60 } else { 39 };
-            expected.push(("heights:after_food", Some([left, right + 10])));
-            expected.push(("heights:after_air", Some([left, right + 20])));
-        }
-        assert_eq!(*SEEN.lock().unwrap(), expected);
-        assert_eq!(game.gui_status_heights(), None);
+        game.with_here(|game, lp| {
+            mod_platform::__private::install(
+                vec![ModEntry::new(
+                    "heights",
+                    Box::new(Probe {
+                        replace_armor,
+                        set_right,
+                        wrap_food,
+                    }),
+                )]
+                .into(),
+            );
+            sunrise_client_gameplay::game::client_side::mods_client::register_gui_layers(
+                ExecutionRole::Client,
+            );
+            game.client.title.0 = None;
+            game.client.screen = Screen::Playing;
+            game.client.chat_ui.hide_gui = false;
+            super::set_fixture_mode(game, lp, GameMode::Survival);
+            // One row of hearts, one point of armour, full food and depleted air above water: the
+            // health, armour, food and air rows each take 10 pixels.
+            let mut player = PlayerMotion::new(game.motion, Vec3::new(2.0, 64.0, 2.0));
+            player.set_health(12.0, false).unwrap();
+            player
+                .set_modifier("minecraft:armor", "heights:armor", 2.0, "add_value", true)
+                .unwrap();
+            player.air = 181;
+            lp.common.pl.player.set_live(player);
+            assert_eq!(game.gui_status_heights(), None);
+            assert!(!game.set_gui_status_heights([1, 1]));
+            game.hud_layers(lp, [640, 480]);
+            let after_armor = if replace_armor { [49, 39] } else { [59, 39] };
+            let mut expected = vec![
+                ("heights:before_health", Some([39, 39])),
+                ("heights:after_health", Some([49, 39])),
+                ("heights:after_armor", Some(after_armor)),
+            ];
+            if wrap_food {
+                // The wrapper reads the heights the food row would start from, then sets both
+                // columns: the food row it wraps draws from 50, and the left column stays at 70.
+                expected.push(("heights:wrap_food", Some([59, 39])));
+                expected.push(("heights:after_food", Some([70, 60])));
+                expected.push(("heights:after_air", Some([70, 70])));
+            } else {
+                let [left, _] = after_armor;
+                // Food and air push 10 each from wherever the right column stands.
+                let right = if set_right { 60 } else { 39 };
+                expected.push(("heights:after_food", Some([left, right + 10])));
+                expected.push(("heights:after_air", Some([left, right + 20])));
+            }
+            assert_eq!(*SEEN.lock().unwrap(), expected);
+            assert_eq!(game.gui_status_heights(), None);
+        });
     });
 }

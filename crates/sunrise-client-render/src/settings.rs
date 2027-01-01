@@ -230,7 +230,7 @@ impl Default for Settings {
             sunrise: Default::default(),
             startup_api: Default::default(),
             video_modes: Vec::new(),
-            extras: Default::default(),
+            extras: crate::extras::Extras::for_build(),
             mods: Default::default(),
             shader_packs: Vec::new(),
             shader_options: None,
@@ -276,10 +276,13 @@ impl Settings {
             .map_or(-1, |i| i as i32)
     }
     pub fn load(path: &Path) -> Self {
-        let (extras_text, keep_extras) = path
+        // Without `sunrise-extras` the Extras' files give only No AI and Agent Control, and stay as they are.
+        let own = path
             .parent()
-            .map_or((String::new(), false), crate::extras::Extras::read_text);
-        let graphics_text = path.parent().and_then(|dir| {
+            .filter(|_| crate::options_ui::sunrise_extras());
+        let (extras_text, keep_extras) =
+            own.map_or((String::new(), false), crate::extras::Extras::read_text);
+        let graphics_text = own.and_then(|dir| {
             sunrise_hooks::settings::engine::read(&dir.join(crate::graphics::FILE))
                 .ok()
                 .flatten()
@@ -297,8 +300,7 @@ impl Settings {
                 .map(|read| read.text),
             None => None,
         });
-        let mut sunrise = path
-            .parent()
+        let mut sunrise = own
             .map(|dir| {
                 crate::graphics::Graphics::load_text(
                     dir,
@@ -317,7 +319,18 @@ impl Settings {
                 sunrise.save(dir);
             }
         }
-        let extras = crate::extras::Extras::from_text(&extras_text, keep_extras);
+        let extras = match own {
+            Some(_) => crate::extras::Extras::from_text(&extras_text, keep_extras),
+            None if !crate::options_ui::sunrise_extras() => {
+                path.parent()
+                    .map_or_else(crate::extras::Extras::vanilla, |dir| {
+                        crate::extras::Extras::vanilla_with_agent_lines(
+                            &crate::extras::Extras::read_text(dir).0,
+                        )
+                    })
+            }
+            None => crate::extras::Extras::default(),
+        };
         // The enabled mods are the game folder's, shared by its players (`--player-dir`).
         let mods = path
             .parent()
@@ -653,24 +666,38 @@ impl Settings {
     pub fn set_render_distance(&mut self, value: i32) {
         self.render_distance = value;
     }
+    /// `--render-distance` and `--radius`.
+    pub fn override_render_distance(&mut self, distance: i32) {
+        self.render_distance = distance;
+    }
     pub fn save(&self, path: &Path) {
         self.describe_for_crashes();
         if let Err(e) = fs::write(path, self.serialize()) {
             log::warn!("Sunrise: options.txt is not saved: {e}");
         }
+        // Every build writes the mod list; only a build with `sunrise-extras` writes the Extras' files.
         if let Some(dir) = path.parent() {
+            let shared = crate::logging::shared_dir(dir);
+            if let Err(e) = self.mods.save(&shared) {
+                log::warn!("Sunrise: {} is not saved: {e}", crate::mod_list::FILE);
+            }
+        }
+        if let Some(dir) = path
+            .parent()
+            .filter(|_| crate::options_ui::sunrise_extras())
+        {
             self.sunrise.save(dir);
             self.controller.save(dir);
             let _ = self.keypad.save(&dir.join("sunrise-keypad.json"));
             self.extras.save(dir);
+        }
+        // Every build saves the stores with files of their own.
+        if let Some(dir) = path.parent() {
             for (file, e) in sunrise_hooks::settings::engine::save_own(
                 dir,
                 &[crate::extras::FILE, crate::graphics::FILE],
             ) {
                 log::warn!("Sunrise: {file} is not saved: {e}");
-            }
-            if let Err(e) = self.mods.save(&crate::logging::shared_dir(dir)) {
-                log::warn!("Sunrise: {} is not saved: {e}", crate::mod_list::FILE);
             }
         }
     }
@@ -912,6 +939,24 @@ impl Settings {
         }
     }
 
+    pub fn gui_frame_for(&self, target: [u32; 2]) -> sunrise_client_input::window::GuiFrame {
+        self.gui_frame_with_insets(target, None)
+    }
+
+    pub fn gui_frame_with_insets(
+        &self,
+        target: [u32; 2],
+        insets: Option<sunrise_hooks::Insets>,
+    ) -> sunrise_client_input::window::GuiFrame {
+        let inputs = self.gui_scale_inputs();
+        sunrise_client_input::window::GuiFrame::from_insets(
+            target,
+            inputs.requested,
+            inputs.unicode,
+            insets.map(sunrise_hooks::Insets::edges),
+        )
+    }
+
     pub fn sim_settings(&self) -> SimSettings {
         SimSettings {
             render_distance: self.render_distance,
@@ -950,6 +995,19 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_render_distance_option_passes_32_only_with_extras() {
+        let mut s = Settings::default();
+        s.override_render_distance(64);
+        let cap = if crate::options_ui::sunrise_extras() {
+            64
+        } else {
+            32
+        };
+        assert_eq!(s.render_distance, cap);
+        s.override_render_distance(12);
+        assert_eq!(s.render_distance, 12);
+    }
     #[test]
     fn the_narrator_reads_its_status_and_the_voice_under_master() {
         let s = Settings::parse("narrator:2\nsoundCategory_master:0.5\nsoundCategory_voice:0.5\n");

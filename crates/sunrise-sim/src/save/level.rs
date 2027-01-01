@@ -61,7 +61,7 @@ pub struct Level {
     pub xp_total: i32,
     /// `Player.getScore`, stored as `Score` independently of the experience fields.
     pub player_score: i32,
-    pub weather: crate::world::Weather,
+    pub weather: crate::world::WeatherParams,
     /// Player.Dimension (minecraft:overworld / minecraft:the_nether).
     pub dimension: String,
     /// World spawn (`level.dat` `spawn`), distinct from a bed respawn point.
@@ -432,14 +432,12 @@ impl Level {
         };
         let raining = w("raining", "raining") != 0;
         let thundering = w("thundering", "thundering") != 0;
-        level.weather = crate::world::Weather {
+        level.weather = crate::world::WeatherParams {
             clear_time: w("clear_weather_time", "clearWeatherTime") as i32,
             rain_time: w("rain_time", "rainTime") as i32,
             thunder_time: w("thunder_time", "thunderTime") as i32,
             raining,
             thundering,
-            rain_level: if raining { (1.0, 1.0) } else { (0.0, 0.0) },
-            thunder_level: if thundering { (1.0, 1.0) } else { (0.0, 0.0) },
         };
         // The player: players/data/<singleplayer_uuid>.dat, or the legacy Data.Player. With no
         // `singleplayer_uuid` (a world from a server, a Realms download) the owner loads their
@@ -469,10 +467,15 @@ impl Level {
         Some(level)
     }
     pub fn read_player(&mut self, p: &Tag) {
-        self.player_impulse_grace = None;
-        self.player_fall_particles = None;
         let n = |k: &str| number(p.get(k));
         let f = |k: &str| float(p.get(k));
+        self.player_impulse_grace = n("current_impulse_context_reset_grace_time").map(|v| v as i32);
+        self.player_fall_particles = p
+            .get("spawn_extra_particles_on_fall")
+            .and_then(|t| match t {
+                Tag::Byte(b) => Some(*b != 0),
+                _ => None,
+            });
         self.position = read_doubles::<3>(p.get("Pos"));
         if let Some(r) = read_doubles::<2>(p.get("Rotation")) {
             self.rotation = [r[0] as f32, r[1] as f32];
@@ -858,19 +861,19 @@ impl Level {
     }
     /// Write every file; a world without a player UUID gets a random one.
     pub fn write(&mut self, dir: &Path, items: &crate::items::Items) -> Result<()> {
-        self.write_internal(dir, Some(items), false, false)
+        self.write_internal(&LevelFiles::Dir(dir), Some(items), false, false)
     }
 
     /// Dedicated servers save connected players separately.
     pub fn write_without_player(&mut self, dir: &Path) -> Result<()> {
-        self.write_internal(dir, None, false, false)
+        self.write_internal(&LevelFiles::Dir(dir), None, false, false)
     }
 
     /// Write world metadata without saving the owner. The first `level.dat` names a
     /// known profile, even before login. Later writes preserve the existing profile
     /// reference and any legacy `Data.Player`.
     pub fn write_keeping_player(&mut self, dir: &Path) -> Result<()> {
-        self.write_internal(dir, None, false, true)
+        self.write_internal(&LevelFiles::Dir(dir), None, false, true)
     }
 
     /// The temporary world a Realms upload packs
@@ -879,7 +882,7 @@ impl Level {
     /// generation and game rules, and no player file or weather/clocks the server makes
     /// on its own. The caller writes the data packs and removes the folder.
     pub fn write_upload(&mut self, dir: &Path) -> Result<()> {
-        self.write_internal(dir, None, true, false)
+        self.write_internal(&LevelFiles::Dir(dir), None, true, false)
     }
 
     /// The player's file alone, `players/data/<singleplayer_uuid>.dat`
@@ -894,17 +897,25 @@ impl Level {
         write_dat(&player_file, self.player_tag(items))
     }
 
+    /// `write_without_player` for the live session's bound world: `level.dat` and the saved data publish through its ownership log.
+    pub fn write_without_player_bound(&mut self, root: &root::RootHandle) -> Result<()> {
+        self.write_internal(&LevelFiles::Bound(root), None, false, false)
+    }
+
+    /// `write_keeping_player` for the live session's bound world.
+    pub fn write_keeping_player_bound(&mut self, root: &root::RootHandle) -> Result<()> {
+        self.write_internal(&LevelFiles::Bound(root), None, false, true)
+    }
+
     fn write_internal(
         &mut self,
-        dir: &Path,
+        files: &LevelFiles<'_>,
         items: Option<&crate::items::Items>,
         upload: bool,
         keep_legacy_player: bool,
     ) -> Result<()> {
-        fs::create_dir_all(dir)?;
-        restore_level_dat(dir);
-        // Starling: level.dat, else level.dat_old (`read_level_dat`).
-        let existing = read_level_dat(dir);
+        files.prepare()?;
+        let existing = files.read_level()?;
         // `saveAllChunks` passes the single-player profile independently of `PlayerList`.
         // For an existing world with no placed owner, keep its on-disk reference (even
         // when absent); `self.player_uuid` can name a different profile in that case.
@@ -1090,8 +1101,7 @@ impl Level {
         // generation settings and game rules. An upload's temporary world carries only
         // what the server needs before its first tick.
         if !upload {
-            write_saved_data(
-                dir,
+            files.write_saved(
                 "weather",
                 Tag::compound([
                     ("clear_weather_time", Tag::Int(self.weather.clear_time)),
@@ -1101,7 +1111,7 @@ impl Level {
                     ("thundering", Tag::Byte(i8::from(self.weather.thundering))),
                 ]),
             )?;
-            let mut clocks = compound_or_empty(read_saved_data(dir, "world_clocks"));
+            let mut clocks = compound_or_empty(files.read_saved("world_clocks")?);
             let mut overworld = compound_or_empty(clocks.get("minecraft:overworld").cloned());
             put(&mut overworld, "total_ticks", Tag::Long(self.day_time));
             put(&mut clocks, "minecraft:overworld", overworld);
@@ -1112,17 +1122,20 @@ impl Level {
                 Tag::Long(self.end_clock.unwrap_or(self.time)),
             );
             put(&mut clocks, "minecraft:the_end", end);
-            write_saved_data(dir, "world_clocks", clocks)?;
+            files.write_saved("world_clocks", clocks)?;
         }
         if let Some(generator) = self.generator.as_mut().filter(|g| g.recovered) {
-            write_saved_data(dir, "world_gen_settings", generator.data.clone())?;
+            files.write_saved("world_gen_settings", generator.data.clone())?;
             generator.recovered = false;
-        } else if legacy || !saved_data_path(dir, "world_gen_settings").exists() {
-            write_world_gen_settings(dir, self.seed, WorldGen::default())?;
+        } else if legacy || !files.saved_exists("world_gen_settings")? {
+            files.write_saved(
+                "world_gen_settings",
+                new_world_gen_settings(self.seed, WorldGen::default(), None, None),
+            )?;
         }
-        if !saved_data_path(dir, "game_rules").exists() || !self.game_rules.is_empty() {
+        if !files.saved_exists("game_rules")? || !self.game_rules.is_empty() {
             // Preserve other namespaces even when their mod is not currently loaded.
-            let mut rules = match read_saved_data(dir, "game_rules") {
+            let mut rules = match files.read_saved("game_rules")? {
                 Some(Tag::Compound(entries)) => Tag::Compound(
                     entries
                         .into_iter()
@@ -1172,16 +1185,112 @@ impl Level {
                     .unwrap_or(default);
                 put(&mut rules, &rule.name.clone(), Tag::Int(value));
             }
-            write_saved_data(dir, "game_rules", rules)?;
+            files.write_saved("game_rules", rules)?;
         }
         if let Some(items) = items {
-            self.write_player(dir, items)?;
+            self.write_player(files.dir()?, items)?;
         }
         if let Some(player) = kept_player {
             put(&mut data, "Player", player);
         }
         put(&mut root, "Data", data);
-        write_dat(&dir.join("level.dat"), root)?;
-        Ok(())
+        files.write_level(root)
+    }
+}
+
+/// Where `Level::write_internal` reads and writes level metadata: a plain directory, or the live session's bound root whose reads wait on the reader fence and whose writes publish through the ownership log.
+enum LevelFiles<'a> {
+    Dir(&'a Path),
+    Bound(&'a root::RootHandle),
+}
+
+fn world_rel(path: &str) -> Result<root::RelPath> {
+    Ok(root::RelPath::new(path)?)
+}
+
+fn saved_rel(name: &str) -> Result<root::RelPath> {
+    Ok(root::RelPath::saved_data(name)?)
+}
+
+impl LevelFiles<'_> {
+    /// The directory of a plain target; a bound root writes no player file.
+    fn dir(&self) -> Result<&Path> {
+        match self {
+            Self::Dir(dir) => Ok(dir),
+            Self::Bound(_) => Err("a bound level writer has no player file".into()),
+        }
+    }
+
+    /// Creates the folder and recovers an unreadable `level.dat` from `level.dat_old`.
+    fn prepare(&self) -> Result<()> {
+        match self {
+            Self::Dir(dir) => {
+                fs::create_dir_all(dir)?;
+                restore_level_dat(dir);
+                Ok(())
+            }
+            Self::Bound(root) => {
+                let level = world_rel("level.dat")?;
+                match root.read_dat(&level) {
+                    Ok(Some(_)) => return Ok(()),
+                    Ok(None) => {}
+                    Err(root::RootReadError::Unreadable { .. }) => {
+                        if let Some(bytes) = root.read_bytes(&level)? {
+                            let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+                            let aside = format!("level.dat_corrupted_{stamp}");
+                            root.write_bytes_atomic(&world_rel(&aside)?, &bytes)?;
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                if let Some(old) = root.read_dat(&world_rel("level.dat_old")?).ok().flatten() {
+                    root.write_dat(&level, old)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The readable `level.dat`, if any.
+    fn read_level(&self) -> Result<Option<Tag>> {
+        match self {
+            Self::Dir(dir) => Ok(read_dat(&dir.join("level.dat"))),
+            Self::Bound(root) => match root.read_dat(&world_rel("level.dat")?) {
+                Ok(tag) => Ok(tag),
+                Err(root::RootReadError::Unreadable { .. }) => Ok(None),
+                Err(error) => Err(error.into()),
+            },
+        }
+    }
+
+    fn write_level(&self, root_tag: Tag) -> Result<()> {
+        match self {
+            Self::Dir(dir) => write_dat(&dir.join("level.dat"), root_tag),
+            Self::Bound(root) => Ok(root.write_dat(&world_rel("level.dat")?, root_tag)?),
+        }
+    }
+
+    fn read_saved(&self, name: &str) -> Result<Option<Tag>> {
+        match self {
+            Self::Dir(dir) => Ok(read_saved_data(dir, name)),
+            Self::Bound(root) => Ok(root.read_saved_data_with_policy(
+                &saved_rel(name)?,
+                root::SavedDataReadPolicy::OptionalCorruptAsMissing,
+            )?),
+        }
+    }
+
+    fn saved_exists(&self, name: &str) -> Result<bool> {
+        match self {
+            Self::Dir(dir) => Ok(saved_data_path(dir, name).exists()),
+            Self::Bound(root) => Ok(root.read_bytes(&saved_rel(name)?)?.is_some()),
+        }
+    }
+
+    fn write_saved(&self, name: &str, data: Tag) -> Result<()> {
+        match self {
+            Self::Dir(dir) => write_saved_data(dir, name, data),
+            Self::Bound(root) => Ok(root.write_saved_data(&saved_rel(name)?, data)?),
+        }
     }
 }

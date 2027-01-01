@@ -9,12 +9,13 @@ impl NativeHookHost<'_> {
     #[inline(never)]
     pub(in crate::game) fn native_can_equip(
         &self,
+        lp: &crate::game::CommonTurn,
         stack: &mod_api::ItemStack,
         slot: &str,
         entity: LivingRef,
         kind: &str,
         can_equip: &mut bool,
     ) {
-        self.fire_can_equip(stack, slot, entity, kind, can_equip);
+        self.fire_can_equip(lp, stack, slot, entity, kind, can_equip);
     }
 }

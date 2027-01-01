@@ -59,8 +59,8 @@ fn stage_with(
     // `RegisterTextureAtlasesEvent.register` (`putIfAbsent` keyed by `definition` seeded with
     // `AtlasManager.KNOWN_ATLASES`), while also rejecting collisions on the output `atlas` id so
     // two registrations cannot overwrite each other in the staged sprite map.
-    let mut seen_definitions: BTreeMap<Identifier, (&'static str, Identifier)> = BTreeMap::new();
-    let mut seen_atlases: BTreeMap<Identifier, (&'static str, Identifier)> = BTreeMap::new();
+    let mut seen_definitions: BTreeMap<Identifier, (&'static str, Identifier)> = BTreeMap::new(); // LOOKUP
+    let mut seen_atlases: BTreeMap<Identifier, (&'static str, Identifier)> = BTreeMap::new(); // LOOKUP
     let mut admitted = Vec::new();
     for entry in atlases {
         let registration = &entry.answer;
@@ -122,7 +122,7 @@ fn stage_with(
             .collect::<Vec<_>>(),
     );
     let mut files = BTreeMap::new();
-    let mut staged_owners: BTreeMap<String, (Identifier, &'static str)> = BTreeMap::new();
+    let mut staged_owners: BTreeMap<String, (Identifier, &'static str)> = BTreeMap::new(); // LOOKUP
     let mut staged_atlases = atlas_sources::StagedTextureAtlases::default();
     for entry in admitted {
         let registration = &entry.answer;
@@ -1189,5 +1189,79 @@ mod tests {
                 )
             );
         });
+    }
+
+    /// #5433: the resource load's GUI atlas packs the camera overlays of the world fluids'
+    /// looks it read (`fluid_models::camera_looks`, passed into `build_over_and_limit`), and
+    /// publishes them by the fluid. A restitch for the device (`stitch_for_device`) rebuilds
+    /// from the looks of the load that made the atlas: looks a later load has read since (here
+    /// `set_world_looks` with another overlay) don't come into use with the old resources. In its
+    /// own process: it registers a world fluid and replaces the process's fluid looks.
+    #[test]
+    #[ignore = "daily"]
+    fn the_gui_atlas_keeps_its_loads_fluid_camera_looks_when_it_restitches() {
+        use sunrise_mod_package::content::{FluidCamera, FluidLook, WorldFluid};
+        if crate::game::native_entity_refs::tests::run_fresh_cases(
+            "game::client_side::client_reload::texture_atlases::tests::the_gui_atlas_keeps_its_loads_fluid_camera_looks_when_it_restitches",
+            "SUNRISE_FLUID_CAMERA_RESTITCH_CHILD",
+            &["restitch"],
+        ) {
+            return;
+        }
+        let fluid = sunrise_world::fluid::register_mod_fluid(sunrise_world::fluid::ModFluidType {
+            id: "camera_mod:oil".into(),
+            flowing_id: "camera_mod:flowing_oil".into(),
+            block_id: "camera_mod:oil".into(),
+            bucket: None,
+            rules: sunrise_world::fluid::ModFluidRules {
+                tick_delay: 5,
+                drop_off: 1,
+                slope_find_distance: 4,
+                converts_to_source: false,
+            },
+        })
+        .unwrap();
+        let look = |overlay: &str| FluidLook {
+            id: "camera_mod:oil".into(),
+            sprite: None,
+            tint: None,
+            world: Some(WorldFluid::default()),
+            bucket_item: None,
+            measures: Default::default(),
+            camera: FluidCamera {
+                overlay: Some(overlay.into()),
+                ..Default::default()
+            },
+        };
+        let resources = root(&[
+            (
+                "assets/camera_mod/textures/fluid/first.png",
+                fixture_png(16, 16, 40),
+            ),
+            (
+                "assets/camera_mod/textures/fluid/second.png",
+                fixture_png(16, 16, 80),
+            ),
+        ]);
+        let (source, prepared) = (resources.source(), resources.prepared());
+        sunrise_client::fluid_models::set_world_looks([&look("camera_mod:fluid/first")]);
+        let mut ui = crate::game::UiResources::load_with_limit(source, prepared, 4096).unwrap();
+        let overlay = |ui: &crate::game::UiResources| {
+            ui.atlas.fluid_cameras.get(fluid).unwrap().overlay.clone()
+        };
+        let first = "sunrise/fluid_overlay/camera_mod:fluid/first";
+        assert_eq!(overlay(&ui).as_deref(), Some(first));
+        assert!(ui.atlas.sprites.contains_key(first));
+        // A later load reads other looks; the device's restitch keeps this load's.
+        sunrise_client::fluid_models::set_world_looks([&look("camera_mod:fluid/second")]);
+        assert!(ui.stitch_for_device(source, prepared, 8192).unwrap());
+        assert_eq!(ui.atlas.stitch_limit, Some(8192));
+        assert_eq!(overlay(&ui).as_deref(), Some(first));
+        assert!(ui.atlas.sprites.contains_key(first));
+        assert!(
+            !ui.atlas
+                .sprites
+                .contains_key("sunrise/fluid_overlay/camera_mod:fluid/second")
+        );
     }
 }

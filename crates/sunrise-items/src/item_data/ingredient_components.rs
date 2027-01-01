@@ -310,6 +310,18 @@ pub fn component_equal(id: &str, a: &ItemStack, b: &ItemStack) -> bool {
                 _ => false,
             }
         }
+        "minecraft:consumable" => consumable_equal(
+            a.data().and_then(|d| d.other(id)),
+            b.data().and_then(|d| d.other(id)),
+        ),
+        "minecraft:attribute_modifiers" => attribute_modifiers_equal(
+            a.data().and_then(|d| d.other(id)),
+            b.data().and_then(|d| d.other(id)),
+        ),
+        "minecraft:tool" => tool_equal(
+            a.data().and_then(|d| d.other(id)),
+            b.data().and_then(|d| d.other(id)),
+        ),
         "minecraft:base_color" => {
             a.data().and_then(|d| d.base_color.as_deref())
                 == b.data().and_then(|d| d.base_color.as_deref())
@@ -707,17 +719,492 @@ fn text_value(tag: &Tag) -> &Tag {
     }
 }
 
-fn recipe_keys_equal(a: Option<&Tag>, b: Option<&Tag>) -> bool {
-    fn keys(value: Option<&Tag>) -> Option<&[Tag]> {
-        match value? {
-            Tag::List(values) => Some(values),
-            Tag::ByteArray(values) if values.is_empty() => Some(&[]),
-            Tag::IntArray(values) if values.is_empty() => Some(&[]),
-            Tag::LongArray(values) if values.is_empty() => Some(&[]),
+fn list_entries(value: &Tag) -> Option<&[Tag]> {
+    match value {
+        Tag::List(values) => Some(values),
+        Tag::ByteArray(values) if values.is_empty() => Some(&[]),
+        Tag::IntArray(values) if values.is_empty() => Some(&[]),
+        Tag::LongArray(values) if values.is_empty() => Some(&[]),
+        _ => None,
+    }
+}
+
+fn opt_field<'a>(tag: &'a Tag, name: &str) -> Option<&'a Tag> {
+    tag.get(name).filter(|value| !matches!(value, Tag::End))
+}
+
+fn float_bits(value: f32) -> u32 {
+    if value.is_nan() {
+        0x7fc0_0000
+    } else {
+        value.to_bits()
+    }
+}
+
+fn double_bits(value: f64) -> u64 {
+    if value.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        value.to_bits()
+    }
+}
+
+fn component_double(value: &Tag) -> Option<f64> {
+    Some(match value {
+        Tag::Byte(v) => f64::from(*v),
+        Tag::Short(v) => f64::from(*v),
+        Tag::Int(v) => f64::from(*v),
+        Tag::Long(v) => *v as f64,
+        Tag::Float(v) => f64::from(f32::from_bits(*v)),
+        Tag::Double(v) => f64::from_bits(*v),
+        _ => return None,
+    })
+}
+
+fn enum_index(tag: &Tag, allowed: &[&str]) -> Option<usize> {
+    let Tag::String(value) = tag else {
+        return None;
+    };
+    allowed.iter().position(|name| java_is(value, name))
+}
+
+#[derive(Clone, Copy)]
+enum SoundSpec<'a> {
+    DefaultEat,
+    Registered(crate::properties::resolvable::Identifier<'a>),
+    Direct {
+        id: crate::properties::resolvable::Identifier<'a>,
+        range: Option<u32>,
+    },
+}
+
+impl<'a> SoundSpec<'a> {
+    fn parse(tag: &'a Tag) -> Option<Self> {
+        match tag {
+            Tag::String(_) => crate::properties::resolvable::identifier(tag).map(Self::Registered),
+            Tag::Compound(_) => {
+                let id = crate::properties::resolvable::identifier(tag.get("sound_id")?)?;
+                let range = match opt_field(tag, "range") {
+                    None => None,
+                    Some(v) => Some(float_bits(crate::properties::component_float(v)?)),
+                };
+                Some(Self::Direct { id, range })
+            }
             _ => None,
         }
     }
-    let (Some(a), Some(b)) = (keys(a), keys(b)) else {
+
+    fn equal(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::DefaultEat, Self::DefaultEat) => true,
+            (Self::DefaultEat, Self::Registered(id)) | (Self::Registered(id), Self::DefaultEat) => {
+                id.matches_str("minecraft:entity.generic.eat")
+            }
+            (Self::Registered(a), Self::Registered(b)) => a == b,
+            (
+                Self::Direct {
+                    id: id_a,
+                    range: range_a,
+                },
+                Self::Direct {
+                    id: id_b,
+                    range: range_b,
+                },
+            ) => id_a == id_b && range_a == range_b,
+            _ => false,
+        }
+    }
+}
+
+fn mob_effect_instance_equal(a: &Tag, b: &Tag, with_id: bool, depth: usize) -> bool {
+    if depth > 64 || !matches!(a, Tag::Compound(_)) || !matches!(b, Tag::Compound(_)) {
+        return false;
+    }
+    if with_id {
+        let Some(id_a) = a
+            .get("id")
+            .and_then(crate::properties::resolvable::identifier)
+        else {
+            return false;
+        };
+        let Some(id_b) = b
+            .get("id")
+            .and_then(crate::properties::resolvable::identifier)
+        else {
+            return false;
+        };
+        if id_a != id_b {
+            return false;
+        }
+    }
+    let fields = |tag: &Tag| -> Option<(u8, i32, bool, bool, bool)> {
+        let amplifier = match opt_field(tag, "amplifier") {
+            None => 0u8,
+            Some(v) => crate::properties::component_int(v)? as u8,
+        };
+        let duration = match opt_field(tag, "duration") {
+            None => 0i32,
+            Some(v) => crate::properties::component_int(v)?,
+        };
+        let ambient = match opt_field(tag, "ambient") {
+            None => false,
+            Some(v) => component_bool(v)?,
+        };
+        let show_particles = match opt_field(tag, "show_particles") {
+            None => true,
+            Some(v) => component_bool(v)?,
+        };
+        let show_icon = match opt_field(tag, "show_icon") {
+            None => show_particles,
+            Some(v) => component_bool(v)?,
+        };
+        Some((amplifier, duration, ambient, show_particles, show_icon))
+    };
+    let (Some(fa), Some(fb)) = (fields(a), fields(b)) else {
+        return false;
+    };
+    if fa != fb {
+        return false;
+    }
+    match (opt_field(a, "hidden_effect"), opt_field(b, "hidden_effect")) {
+        (None, None) => true,
+        (Some(ha), Some(hb)) => mob_effect_instance_equal(ha, hb, false, depth + 1),
+        _ => false,
+    }
+}
+
+fn consume_effect_equal(a: &Tag, b: &Tag) -> bool {
+    let (Tag::Compound(fields_a), Tag::Compound(fields_b)) = (a, b) else {
+        return false;
+    };
+    let (Some(type_a), Some(type_b)) = (
+        a.get("type")
+            .and_then(crate::properties::resolvable::identifier),
+        b.get("type")
+            .and_then(crate::properties::resolvable::identifier),
+    ) else {
+        return false;
+    };
+    if type_a != type_b {
+        return false;
+    }
+    if !type_a.is_minecraft() {
+        let count = |fields: &Compound| {
+            fields
+                .iter()
+                .filter(|(key, _)| !java_is(key, "type"))
+                .count()
+        };
+        if count(fields_a) != count(fields_b) {
+            return false;
+        }
+        return fields_a
+            .iter()
+            .filter(|(key, _)| !java_is(key, "type"))
+            .all(|(key, value)| {
+                fields_b
+                    .get(key)
+                    .is_some_and(|other| custom_data_equal(value, other))
+            });
+    }
+    if type_a.matches_str("minecraft:clear_all_effects") {
+        return true;
+    }
+    if type_a.matches_str("minecraft:apply_effects") {
+        let parse_prob = |tag: &Tag| -> Option<u32> {
+            let p = match opt_field(tag, "probability") {
+                None => 1.0f32,
+                Some(v) => crate::properties::component_float(v)?,
+            };
+            (!p.is_sign_negative() && (0.0..=1.0).contains(&p)).then(|| p.to_bits())
+        };
+        let (Some(pa), Some(pb)) = (parse_prob(a), parse_prob(b)) else {
+            return false;
+        };
+        if pa != pb {
+            return false;
+        }
+        let (Some(ea), Some(eb)) = (
+            a.get("effects").and_then(list_entries),
+            b.get("effects").and_then(list_entries),
+        ) else {
+            return false;
+        };
+        return ea.len() == eb.len()
+            && ea
+                .iter()
+                .zip(eb)
+                .all(|(ea, eb)| mob_effect_instance_equal(ea, eb, true, 0));
+    }
+    if type_a.matches_str("minecraft:remove_effects") {
+        let (Some(ea), Some(eb)) = (a.get("effects"), b.get("effects")) else {
+            return false;
+        };
+        return super::component_values::holder_set_equal(ea, eb);
+    }
+    if type_a.matches_str("minecraft:teleport_randomly") {
+        let parse = |tag: &Tag| -> Option<(u32, bool)> {
+            let diameter = match opt_field(tag, "diameter") {
+                None => 16.0f32,
+                Some(v) => crate::properties::component_float(v)?,
+            };
+            if !diameter.is_finite() || diameter <= 0.0 {
+                return None;
+            }
+            let directional = match opt_field(tag, "directional_particles") {
+                None => true,
+                Some(v) => component_bool(v)?,
+            };
+            Some((diameter.to_bits(), directional))
+        };
+        return parse(a).is_some_and(|va| parse(b) == Some(va));
+    }
+    if type_a.matches_str("minecraft:play_sound") {
+        let (Some(sa), Some(sb)) = (
+            a.get("sound").and_then(SoundSpec::parse),
+            b.get("sound").and_then(SoundSpec::parse),
+        ) else {
+            return false;
+        };
+        return sa.equal(sb);
+    }
+    false
+}
+
+fn consumable_equal(a: Option<&Tag>, b: Option<&Tag>) -> bool {
+    const ANIMATIONS: &[&str] = &[
+        "none",
+        "eat",
+        "drink",
+        "block",
+        "bow",
+        "trident",
+        "crossbow",
+        "spyglass",
+        "toot_horn",
+        "brush",
+        "bundle",
+        "spear",
+    ];
+    struct Consumable<'a> {
+        seconds: u32,
+        animation: usize,
+        sound: SoundSpec<'a>,
+        particles: bool,
+        effects: &'a [Tag],
+    }
+    fn parse(tag: &Tag) -> Option<Consumable<'_>> {
+        if !matches!(tag, Tag::Compound(_)) {
+            return None;
+        }
+        let seconds = match opt_field(tag, "consume_seconds") {
+            None => 1.6f32,
+            Some(v) => crate::properties::component_float(v)?,
+        };
+        if !seconds.is_finite() || seconds.is_sign_negative() {
+            return None;
+        }
+        let animation = match opt_field(tag, "animation") {
+            None => 1,
+            Some(v) => enum_index(v, ANIMATIONS)?,
+        };
+        let sound = match opt_field(tag, "sound") {
+            None => SoundSpec::DefaultEat,
+            Some(v) => SoundSpec::parse(v)?,
+        };
+        let particles = match opt_field(tag, "has_consume_particles") {
+            None => true,
+            Some(v) => component_bool(v)?,
+        };
+        let effects = match opt_field(tag, "on_consume_effects") {
+            None => &[],
+            Some(v) => list_entries(v)?,
+        };
+        Some(Consumable {
+            seconds: seconds.to_bits(),
+            animation,
+            sound,
+            particles,
+            effects,
+        })
+    }
+    let (Some(a), Some(b)) = (a.and_then(parse), b.and_then(parse)) else {
+        return false;
+    };
+    a.seconds == b.seconds
+        && a.animation == b.animation
+        && a.sound.equal(b.sound)
+        && a.particles == b.particles
+        && a.effects.len() == b.effects.len()
+        && a.effects
+            .iter()
+            .zip(b.effects)
+            .all(|(ea, eb)| consume_effect_equal(ea, eb))
+}
+
+fn attribute_modifiers_equal(a: Option<&Tag>, b: Option<&Tag>) -> bool {
+    const OPERATIONS: &[&str] = &["add_value", "add_multiplied_base", "add_multiplied_total"];
+    const SLOTS: &[&str] = &[
+        "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor", "body",
+        "saddle",
+    ];
+    enum Display<'a> {
+        Default,
+        Hidden,
+        Override(&'a Tag),
+    }
+    struct Entry<'a> {
+        attribute: crate::properties::resolvable::Identifier<'a>,
+        id: crate::properties::resolvable::Identifier<'a>,
+        amount: u64,
+        operation: usize,
+        slot: usize,
+        display: Display<'a>,
+    }
+    fn parse_entry(tag: &Tag) -> Option<Entry<'_>> {
+        if !matches!(tag, Tag::Compound(_)) {
+            return None;
+        }
+        let attribute = crate::properties::resolvable::identifier(tag.get("type")?)?;
+        let id = crate::properties::resolvable::identifier(tag.get("id")?)?;
+        let amount = double_bits(component_double(tag.get("amount")?)?);
+        let operation = enum_index(tag.get("operation")?, OPERATIONS)?;
+        let slot = match opt_field(tag, "slot") {
+            None => 0,
+            Some(v) => enum_index(v, SLOTS)?,
+        };
+        let display = match opt_field(tag, "display") {
+            None => Display::Default,
+            Some(display) => {
+                if !matches!(display, Tag::Compound(_)) {
+                    return None;
+                }
+                match enum_index(display.get("type")?, &["default", "hidden", "override"])? {
+                    0 => Display::Default,
+                    1 => Display::Hidden,
+                    2 => Display::Override(display.get("value")?),
+                    _ => unreachable!(),
+                }
+            }
+        };
+        Some(Entry {
+            attribute,
+            id,
+            amount,
+            operation,
+            slot,
+            display,
+        })
+    }
+    let (Some(a), Some(b)) = (a.and_then(list_entries), b.and_then(list_entries)) else {
+        return false;
+    };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(ea, eb)| {
+            let (Some(ea), Some(eb)) = (parse_entry(ea), parse_entry(eb)) else {
+                return false;
+            };
+            ea.attribute == eb.attribute
+                && ea.id == eb.id
+                && ea.amount == eb.amount
+                && ea.operation == eb.operation
+                && ea.slot == eb.slot
+                && match (ea.display, eb.display) {
+                    (Display::Default, Display::Default) | (Display::Hidden, Display::Hidden) => {
+                        true
+                    }
+                    (Display::Override(va), Display::Override(vb)) => {
+                        text_value(va) == text_value(vb)
+                    }
+                    _ => false,
+                }
+        })
+}
+
+fn tool_equal(a: Option<&Tag>, b: Option<&Tag>) -> bool {
+    struct Tool<'a> {
+        rules: &'a [Tag],
+        default_mining_speed: u32,
+        damage_per_block: i32,
+        can_destroy_blocks_in_creative: bool,
+    }
+    struct Rule<'a> {
+        blocks: &'a Tag,
+        speed: Option<u32>,
+        correct_for_drops: Option<bool>,
+    }
+    fn parse_tool(tag: &Tag) -> Option<Tool<'_>> {
+        if !matches!(tag, Tag::Compound(_)) {
+            return None;
+        }
+        let rules = list_entries(tag.get("rules")?)?;
+        let default_mining_speed = match opt_field(tag, "default_mining_speed") {
+            None => 1.0f32,
+            Some(v) => crate::properties::component_float(v)?,
+        };
+        let damage_per_block = match opt_field(tag, "damage_per_block") {
+            None => 1i32,
+            Some(v) => crate::properties::component_int(v)?,
+        };
+        if damage_per_block < 0 {
+            return None;
+        }
+        let can_destroy_blocks_in_creative = match opt_field(tag, "can_destroy_blocks_in_creative")
+        {
+            None => true,
+            Some(v) => component_bool(v)?,
+        };
+        Some(Tool {
+            rules,
+            default_mining_speed: float_bits(default_mining_speed),
+            damage_per_block,
+            can_destroy_blocks_in_creative,
+        })
+    }
+    fn parse_rule(tag: &Tag) -> Option<Rule<'_>> {
+        if !matches!(tag, Tag::Compound(_)) {
+            return None;
+        }
+        let blocks = tag.get("blocks")?;
+        let speed = match opt_field(tag, "speed") {
+            None => None,
+            Some(v) => {
+                let s = crate::properties::component_float(v)?;
+                if !s.is_finite() || s <= 0.0 {
+                    return None;
+                }
+                Some(s.to_bits())
+            }
+        };
+        let correct_for_drops = match opt_field(tag, "correct_for_drops") {
+            None => None,
+            Some(v) => Some(component_bool(v)?),
+        };
+        Some(Rule {
+            blocks,
+            speed,
+            correct_for_drops,
+        })
+    }
+    let (Some(a), Some(b)) = (a.and_then(parse_tool), b.and_then(parse_tool)) else {
+        return false;
+    };
+    a.default_mining_speed == b.default_mining_speed
+        && a.damage_per_block == b.damage_per_block
+        && a.can_destroy_blocks_in_creative == b.can_destroy_blocks_in_creative
+        && a.rules.len() == b.rules.len()
+        && a.rules.iter().zip(b.rules).all(|(ra, rb)| {
+            let (Some(ra), Some(rb)) = (parse_rule(ra), parse_rule(rb)) else {
+                return false;
+            };
+            ra.speed == rb.speed
+                && ra.correct_for_drops == rb.correct_for_drops
+                && super::component_values::holder_set_equal(ra.blocks, rb.blocks)
+        })
+}
+
+fn recipe_keys_equal(a: Option<&Tag>, b: Option<&Tag>) -> bool {
+    let (Some(a), Some(b)) = (a.and_then(list_entries), b.and_then(list_entries)) else {
         return false;
     };
     a.len() == b.len()
@@ -1068,5 +1555,226 @@ mod tests {
         assert!(!component_equal(id, &a, &b));
         b.data_mut().set_other(id, None);
         assert!(!component_equal(id, &a, &b));
+    }
+
+    fn defaults_catalog(items_json: &str) -> crate::items::Items {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("sunrise-gap-dd-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
+        std::fs::write(root.join("items.json"), items_json).unwrap();
+        let defaults = sunrise_world::item_defaults::read(&root).unwrap();
+        let items =
+            crate::items::Items::catalog(&root, &sunrise_world::loot::PackOverlay::NONE, &defaults)
+                .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        items
+    }
+
+    #[test]
+    fn consumable_patch_drops_default_and_keeps_modified() {
+        let items = defaults_catalog(
+            r#"{
+                "minecraft:dried_kelp": {
+                    "minecraft:consumable": {"consume_seconds": 0.8},
+                    "minecraft:attribute_modifiers": []
+                },
+                "minecraft:honey_bottle": {
+                    "minecraft:consumable": {
+                        "animation": "drink",
+                        "consume_seconds": 2.0,
+                        "has_consume_particles": false,
+                        "on_consume_effects": [{"type": "minecraft:remove_effects", "effects": "minecraft:poison"}],
+                        "sound": "minecraft:item.honey_bottle.drink"
+                    }
+                },
+                "minecraft:chorus_fruit": {
+                    "minecraft:consumable": {
+                        "on_consume_effects": [{"type": "minecraft:teleport_randomly"}]
+                    }
+                }
+            }"#,
+        );
+        for snbt in [
+            r#"{id:"minecraft:dried_kelp",count:1,components:{"minecraft:consumable":{consume_seconds:0.8f}}}"#,
+            r#"{id:"minecraft:dried_kelp",count:1,components:{"minecraft:consumable":{consume_seconds:0.8f,animation:"eat",sound:"entity.generic.eat",has_consume_particles:1b,on_consume_effects:[]}}}"#,
+            r#"{id:"minecraft:honey_bottle",count:1,components:{"minecraft:consumable":{animation:"drink",consume_seconds:2.0f,has_consume_particles:0b,on_consume_effects:[{type:"remove_effects",effects:["poison"]}],sound:"item.honey_bottle.drink"}}}"#,
+            r#"{id:"minecraft:chorus_fruit",count:1,components:{"minecraft:consumable":{consume_seconds:1.6f,on_consume_effects:[{type:"teleport_randomly",diameter:16.0f,directional_particles:1b}]}}}"#,
+        ] {
+            let stack = parse_stack(snbt).unwrap().unwrap();
+            assert_eq!(
+                encode_components(&stack, &items),
+                None,
+                "expected default consumable patch to be dropped for {snbt}"
+            );
+        }
+        for snbt in [
+            r#"{id:"minecraft:dried_kelp",count:1,components:{"minecraft:consumable":{consume_seconds:1.6f}}}"#,
+            r#"{id:"minecraft:dried_kelp",count:1,components:{"minecraft:consumable":{consume_seconds:0.8f,has_consume_particles:0b}}}"#,
+            r#"{id:"minecraft:dried_kelp",count:1,components:{"minecraft:consumable":{consume_seconds:0.8f,animation:"drink"}}}"#,
+            r#"{id:"minecraft:dried_kelp",count:1,components:{"minecraft:consumable":{consume_seconds:0.8f,sound:{sound_id:"minecraft:entity.generic.eat"}}}}"#,
+            r#"{id:"minecraft:honey_bottle",count:1,components:{"minecraft:consumable":{animation:"drink",consume_seconds:2.0f,has_consume_particles:0b,on_consume_effects:[{type:"minecraft:remove_effects",effects:"minecraft:wither"}],sound:"minecraft:item.honey_bottle.drink"}}}"#,
+            r#"{id:"minecraft:chorus_fruit",count:1,components:{"minecraft:consumable":{on_consume_effects:[{type:"minecraft:teleport_randomly",diameter:8.0f}]}}}"#,
+        ] {
+            let stack = parse_stack(snbt).unwrap().unwrap();
+            assert!(
+                encode_components(&stack, &items).is_some(),
+                "expected modified consumable patch to be kept for {snbt}"
+            );
+        }
+    }
+
+    #[test]
+    fn attribute_modifiers_patch_drops_default_and_keeps_modified() {
+        let items = defaults_catalog(
+            r#"{
+                "minecraft:dried_kelp": {
+                    "minecraft:attribute_modifiers": []
+                },
+                "minecraft:diamond_sword": {
+                    "minecraft:attribute_modifiers": [
+                        {"type": "minecraft:attack_damage", "amount": 6.0, "id": "minecraft:base_attack_damage", "operation": "add_value", "slot": "mainhand"},
+                        {"type": "minecraft:attack_speed", "amount": -2.4000000953674316, "id": "minecraft:base_attack_speed", "operation": "add_value", "slot": "mainhand"}
+                    ]
+                }
+            }"#,
+        );
+        for snbt in [
+            r#"{id:"minecraft:dried_kelp",count:1,components:{"minecraft:attribute_modifiers":[]}}"#,
+            r#"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:attribute_modifiers":[{type:"attack_damage",amount:6,id:"base_attack_damage",operation:"add_value",slot:"mainhand",display:{type:"default"}},{type:"minecraft:attack_speed",amount:-2.4f,id:"minecraft:base_attack_speed",operation:"add_value",slot:"mainhand"}]}}"#,
+        ] {
+            let stack = parse_stack(snbt).unwrap().unwrap();
+            assert_eq!(
+                encode_components(&stack, &items),
+                None,
+                "expected default attribute_modifiers patch to be dropped for {snbt}"
+            );
+        }
+        for snbt in [
+            r#"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:attribute_modifiers":[{type:"minecraft:attack_damage",amount:7.0d,id:"minecraft:base_attack_damage",operation:"add_value",slot:"mainhand"},{type:"minecraft:attack_speed",amount:-2.4f,id:"minecraft:base_attack_speed",operation:"add_value",slot:"mainhand"}]}}"#,
+            r#"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:attribute_modifiers":[{type:"minecraft:attack_damage",amount:6.0d,id:"minecraft:base_attack_damage",operation:"add_value",slot:"mainhand"},{type:"minecraft:attack_speed",amount:-2.4d,id:"minecraft:base_attack_speed",operation:"add_value",slot:"mainhand"}]}}"#,
+            r#"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:attribute_modifiers":[{type:"minecraft:attack_speed",amount:-2.4f,id:"minecraft:base_attack_speed",operation:"add_value",slot:"mainhand"},{type:"minecraft:attack_damage",amount:6.0d,id:"minecraft:base_attack_damage",operation:"add_value",slot:"mainhand"}]}}"#,
+            r#"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:attribute_modifiers":[{type:"minecraft:attack_damage",amount:6.0d,id:"minecraft:base_attack_damage",operation:"add_value",slot:"any"},{type:"minecraft:attack_speed",amount:-2.4f,id:"minecraft:base_attack_speed",operation:"add_value",slot:"mainhand"}]}}"#,
+            r#"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:attribute_modifiers":[{type:"minecraft:attack_damage",amount:6.0d,id:"minecraft:base_attack_damage",operation:"add_value",slot:"mainhand",display:{type:"hidden"}},{type:"minecraft:attack_speed",amount:-2.4f,id:"minecraft:base_attack_speed",operation:"add_value",slot:"mainhand"}]}}"#,
+        ] {
+            let stack = parse_stack(snbt).unwrap().unwrap();
+            assert!(
+                encode_components(&stack, &items).is_some(),
+                "expected modified attribute_modifiers patch to be kept for {snbt}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_patch_drops_default_and_keeps_modified() {
+        let items = defaults_catalog(
+            r##"{
+                "minecraft:diamond_pickaxe": {
+                    "minecraft:tool": {
+                        "rules": [
+                            {"blocks": "#minecraft:incorrect_for_diamond_tool", "correct_for_drops": false},
+                            {"blocks": "#minecraft:mineable/pickaxe", "correct_for_drops": true, "speed": 8.0}
+                        ]
+                    }
+                },
+                "minecraft:shears": {
+                    "minecraft:tool": {
+                        "rules": [
+                            {"blocks": "minecraft:cobweb", "correct_for_drops": true, "speed": 15.0},
+                            {"blocks": "#minecraft:shears_extreme_breaking_speed", "speed": 15.0},
+                            {"blocks": "#minecraft:shears_major_breaking_speed", "speed": 5.0},
+                            {"blocks": "#minecraft:shears_minor_breaking_speed", "speed": 2.0}
+                        ]
+                    }
+                },
+                "minecraft:diamond_sword": {
+                    "minecraft:tool": {
+                        "can_destroy_blocks_in_creative": false,
+                        "damage_per_block": 2,
+                        "rules": [
+                            {"blocks": "minecraft:cobweb", "correct_for_drops": true, "speed": 15.0},
+                            {"blocks": "#minecraft:sword_instantly_mines", "speed": 3.4028235e+38},
+                            {"blocks": "#minecraft:sword_efficient", "speed": 1.5}
+                        ]
+                    }
+                }
+            }"##,
+        );
+        for snbt in [
+            r##"{id:"minecraft:diamond_pickaxe",count:1,components:{"minecraft:tool":{rules:[{blocks:"#incorrect_for_diamond_tool",correct_for_drops:0b},{blocks:"#mineable/pickaxe",correct_for_drops:1b,speed:8.0f}],default_mining_speed:1.0f,damage_per_block:1,can_destroy_blocks_in_creative:1b}}}"##,
+            r##"{id:"minecraft:shears",count:1,components:{"minecraft:tool":{rules:[{blocks:["cobweb"],correct_for_drops:1b,speed:15.0f},{blocks:"#minecraft:shears_extreme_breaking_speed",speed:15.0f},{blocks:"#shears_major_breaking_speed",speed:5.0f},{blocks:"#shears_minor_breaking_speed",speed:2.0f}]}}}"##,
+            r##"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:tool":{can_destroy_blocks_in_creative:0b,damage_per_block:2,rules:[{blocks:["minecraft:cobweb"],correct_for_drops:1b,speed:15.0f},{blocks:"#sword_instantly_mines",speed:3.4028235e38f},{blocks:"#minecraft:sword_efficient",speed:1.5f}]}}}"##,
+        ] {
+            let stack = parse_stack(snbt).unwrap().unwrap();
+            assert_eq!(
+                encode_components(&stack, &items),
+                None,
+                "expected default tool patch to be dropped for {snbt}"
+            );
+        }
+        for snbt in [
+            r##"{id:"minecraft:diamond_pickaxe",count:1,components:{"minecraft:tool":{rules:[{blocks:"#minecraft:incorrect_for_diamond_tool",correct_for_drops:0b},{blocks:"#minecraft:mineable/pickaxe",correct_for_drops:1b,speed:9.0f}]}}}"##,
+            r##"{id:"minecraft:diamond_pickaxe",count:1,components:{"minecraft:tool":{rules:[{blocks:"#minecraft:mineable/pickaxe",correct_for_drops:1b,speed:8.0f},{blocks:"#minecraft:incorrect_for_diamond_tool",correct_for_drops:0b}]}}}"##,
+            r##"{id:"minecraft:diamond_pickaxe",count:1,components:{"minecraft:tool":{rules:[{blocks:"#minecraft:incorrect_for_diamond_tool",correct_for_drops:0b},{blocks:"#minecraft:mineable/pickaxe",correct_for_drops:1b,speed:8.0f}],damage_per_block:2}}}"##,
+            r##"{id:"minecraft:diamond_pickaxe",count:1,components:{"minecraft:tool":{rules:[{blocks:"#minecraft:incorrect_for_diamond_tool",correct_for_drops:0b},{blocks:"#minecraft:mineable/pickaxe",correct_for_drops:1b,speed:8.0f}],default_mining_speed:2.0f}}}"##,
+            r##"{id:"minecraft:diamond_pickaxe",count:1,components:{"minecraft:tool":{rules:[{blocks:"#minecraft:incorrect_for_diamond_tool",correct_for_drops:0b},{blocks:"#minecraft:mineable/pickaxe",correct_for_drops:1b,speed:8.0f}],can_destroy_blocks_in_creative:0b}}}"##,
+            r##"{id:"minecraft:shears",count:1,components:{"minecraft:tool":{rules:[{blocks:"minecraft:cobweb",correct_for_drops:1b,speed:10.0f}]}}}"##,
+        ] {
+            let stack = parse_stack(snbt).unwrap().unwrap();
+            assert!(
+                encode_components(&stack, &items).is_some(),
+                "expected modified tool patch to be kept for {snbt}"
+            );
+        }
+    }
+
+    #[test]
+    fn component_equal_for_consumable_attribute_modifiers_and_tool_predicates() {
+        let eq = |id: &str, left: &str, right: &str| {
+            let a = parse_stack(left).unwrap().unwrap();
+            let b = parse_stack(right).unwrap().unwrap();
+            component_equal(id, &a, &b)
+        };
+        assert!(eq(
+            "minecraft:consumable",
+            r#"{id:"minecraft:apple",count:1,components:{"minecraft:consumable":{on_consume_effects:[{type:"apply_effects",effects:[{id:"poison",show_particles:0b}]}]}}}"#,
+            r#"{id:"minecraft:apple",count:1,components:{"minecraft:consumable":{consume_seconds:1.6f,on_consume_effects:[{type:"minecraft:apply_effects",probability:1.0f,effects:[{id:"minecraft:poison",amplifier:0b,duration:0,ambient:0b,show_particles:0b,show_icon:0b}]}]}}}"#,
+        ));
+        assert!(!eq(
+            "minecraft:consumable",
+            r#"{id:"minecraft:apple",count:1,components:{"minecraft:consumable":{on_consume_effects:[{type:"apply_effects",effects:[{id:"poison",show_particles:0b}]}]}}}"#,
+            r#"{id:"minecraft:apple",count:1,components:{"minecraft:consumable":{on_consume_effects:[{type:"apply_effects",effects:[{id:"poison",show_particles:0b,show_icon:1b}]}]}}}"#,
+        ));
+        assert!(!eq(
+            "minecraft:consumable",
+            r#"{id:"minecraft:apple",count:1,components:{"minecraft:consumable":{on_consume_effects:[{type:"play_sound",sound:"minecraft:entity.generic.eat"}]}}}"#,
+            r#"{id:"minecraft:apple",count:1,components:{"minecraft:consumable":{on_consume_effects:[{type:"play_sound",sound:{sound_id:"minecraft:entity.generic.eat"}}]}}}"#,
+        ));
+        assert!(!eq(
+            "minecraft:consumable",
+            r#"{id:"minecraft:apple",count:1,components:{"minecraft:consumable":{consume_seconds:-1.0f}}}"#,
+            r#"{id:"minecraft:apple",count:1,components:{"minecraft:consumable":{consume_seconds:-1.0f}}}"#,
+        ));
+        assert!(eq(
+            "minecraft:attribute_modifiers",
+            r#"{id:"minecraft:stone",count:1,components:{"minecraft:attribute_modifiers":[{type:"armor",id:"bonus",amount:2,operation:"add_value",display:{type:"override",value:"Bonus"}}]}}"#,
+            r#"{id:"minecraft:stone",count:1,components:{"minecraft:attribute_modifiers":[{type:"minecraft:armor",id:"minecraft:bonus",amount:2.0d,operation:"add_value",slot:"any",display:{type:"override",value:{text:"Bonus"}}}]}}"#,
+        ));
+        assert!(!eq(
+            "minecraft:attribute_modifiers",
+            r#"{id:"minecraft:stone",count:1,components:{"minecraft:attribute_modifiers":[{type:"armor",id:"bonus",amount:2.0d,operation:"add_value"}]}}"#,
+            r#"{id:"minecraft:stone",count:1,components:{"minecraft:attribute_modifiers":[{type:"armor",id:"bonus",amount:2.0d,operation:"add_multiplied_base"}]}}"#,
+        ));
+        assert!(eq(
+            "minecraft:tool",
+            r#"{id:"minecraft:stick",count:1,components:{"minecraft:tool":{rules:[{blocks:"stone",speed:4}]}}}"#,
+            r#"{id:"minecraft:stick",count:1,components:{"minecraft:tool":{rules:[{blocks:["minecraft:stone"],speed:4.0f}],default_mining_speed:1.0f,damage_per_block:1,can_destroy_blocks_in_creative:1b}}}"#,
+        ));
+        assert!(!eq(
+            "minecraft:tool",
+            r#"{id:"minecraft:stick",count:1,components:{"minecraft:tool":{rules:[{blocks:"stone",speed:0.0f}]}}}"#,
+            r#"{id:"minecraft:stick",count:1,components:{"minecraft:tool":{rules:[{blocks:"stone",speed:0.0f}]}}}"#,
+        ));
     }
 }

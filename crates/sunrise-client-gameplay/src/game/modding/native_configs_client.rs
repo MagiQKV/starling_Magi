@@ -2,8 +2,8 @@ use crate::game::ClientGame;
 
 impl ClientGame<'_> {
     /// The window's frame step: changed config files reload once a second.
-    pub fn native_configs_tick_client(&mut self) {
-        self.native_configs_poll();
+    pub fn native_configs_tick_client(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.native_configs_poll(lp);
     }
 }
 

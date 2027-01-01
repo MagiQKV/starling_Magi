@@ -592,6 +592,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         rules,
         ignition_odds: serde_json::from_value(extra["ignition_odds"].clone())?,
         fence_gates: serde_json::from_value(extra["fence_gates"].clone())?,
+        ..Default::default()
     };
     let collision = Arc::new(BlockCollisionRegistry::new(Arc::new(
         CachedCollisionRegistry::from_nbt(&read("cached-collision.nbt")?, &registry)?,

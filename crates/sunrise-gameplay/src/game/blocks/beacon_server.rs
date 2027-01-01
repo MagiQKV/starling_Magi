@@ -13,31 +13,43 @@ fn effect_id(name: &str) -> Option<&'static str> {
 
 impl ServerGame<'_> {
     /// `BeaconBlockEntity.tick` of the beacon at `key`.
-    pub(in crate::game) fn tick_beacon_at(&mut self, key: (i32, i32, i32)) {
-        let Some((lease, BlockEntity::Beacon(mut b))) = self.common.world.block_entities.take(&key)
+    pub(in crate::game) fn tick_beacon_at(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+    ) {
+        let Some((lease, BlockEntity::Beacon(mut b))) =
+            lp.common.lv.world.block_entities.take(&key)
         else {
             return;
         };
         let previous = b.levels;
-        self.server_tick_beacon(key, &mut b);
+        self.server_tick_beacon(lp, key, &mut b);
         let current = b.levels;
-        self.common
+        lp.common
+            .lv
             .world
             .block_entities
             .put(lease, BlockEntity::Beacon(b));
         if (previous == 0) != (current == 0) {
             self.native_beacon_state_change(
-                self.common.dim.id(),
+                lp,
+                lp.common.lv.dim().id(),
                 [key.0, key.1, key.2],
                 current > 0,
             );
         }
     }
 
-    fn server_tick_beacon(&mut self, key @ (x, y, z): (i32, i32, i32), b: &mut Beacon) {
-        let (previous, ambient_ready, reached_surface) = self.advance_beacon_beam(key, b);
+    fn server_tick_beacon(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key @ (x, y, z): (i32, i32, i32),
+        b: &mut Beacon,
+    ) {
+        let (previous, ambient_ready, reached_surface) = self.advance_beacon_beam(lp, key, b);
         if ambient_ready {
-            self.beacon_effects([x, y, z], b);
+            self.beacon_effects(lp, [x, y, z], b);
             self.beacon_sound([x, y, z], "minecraft:block.beacon.ambient");
         }
         if reached_surface {
@@ -45,7 +57,7 @@ impl ServerGame<'_> {
             if !was && is {
                 self.beacon_sound([x, y, z], "minecraft:block.beacon.activate");
                 let levels = b.levels;
-                self.for_each_player(|g| g.beacon_constructed([x, y, z], levels));
+                self.for_each_player(lp, |g, lp| g.beacon_constructed(lp, [x, y, z], levels));
             } else if was && !is {
                 self.beacon_sound([x, y, z], "minecraft:block.beacon.deactivate");
             }
@@ -53,9 +65,15 @@ impl ServerGame<'_> {
     }
 
     /// `BeaconBlockEntity.tick` after activating: `CONSTRUCT_BEACON` in box.
-    fn beacon_constructed(&mut self, p: [i32; 3], levels: i32) {
-        let Some(bb) = self
+    fn beacon_constructed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        p: [i32; 3],
+        levels: i32,
+    ) {
+        let Some(bb) = lp
             .common
+            .pl
             .player
             .as_ref()
             .map(|pl| pl.dimensions.bounds(pl.position))
@@ -71,7 +89,7 @@ impl ServerGame<'_> {
             && lo.z < z + 10.0
             && hi.z > z - 10.0
         {
-            self.trigger_construct_beacon(levels);
+            self.trigger_construct_beacon(lp, levels);
         }
     }
 
@@ -85,24 +103,35 @@ impl ServerGame<'_> {
     }
 
     /// `BeaconBlockEntity.applyEffects`: every player in range.
-    fn beacon_effects(&mut self, p: [i32; 3], b: &Beacon) {
-        self.for_each_player(|g| g.beacon_effects_on_player(p, b));
+    fn beacon_effects(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        p: [i32; 3],
+        b: &Beacon,
+    ) {
+        self.for_each_player(lp, |g, lp| g.beacon_effects_on_player(lp, p, b));
     }
 
-    fn beacon_effects_on_player(&mut self, p: [i32; 3], b: &Beacon) {
+    fn beacon_effects_on_player(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        p: [i32; 3],
+        b: &Beacon,
+    ) {
         let Some(primary) = b.primary.as_deref().and_then(effect_id) else {
             return;
         };
         let range = f64::from(b.levels * 10 + 10);
-        let Some((pp, pl)) = self
+        let Some((pp, pl)) = lp
             .common
+            .pl
             .player
             .as_ref()
             .map(|p| (p.position, p.dimensions))
         else {
             return;
         };
-        let height = f64::from(self.common.world.top_y() - self.common.world.bottom_y());
+        let height = f64::from(lp.common.lv.world.top_y() - lp.common.lv.world.bottom_y());
         let bounds = pl.bounds(pp);
         if !effect_box_hits(
             p,
@@ -128,9 +157,9 @@ impl ServerGame<'_> {
             ambient: true,
             ..EffectInstance::new(id, duration, amp)
         };
-        self.add_player_effect(ambient(primary, amplifier));
+        self.add_player_effect(lp, ambient(primary, amplifier));
         if let Some(s) = secondary.filter(|&s| b.levels >= 4 && s != primary) {
-            self.add_player_effect(ambient(s, 0));
+            self.add_player_effect(lp, ambient(s, 0));
         }
     }
 }

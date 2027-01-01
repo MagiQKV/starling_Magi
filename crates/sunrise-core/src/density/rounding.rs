@@ -55,6 +55,13 @@ pub struct RoundSampler {
     pub multiple: Option<Arc<dyn DensitySampler>>,
 }
 impl DensitySampler for RoundSampler {
+    fn vertical_slice_inputs(&self) -> Option<(i32, Vec<&Arc<dyn DensitySampler>>)> {
+        let mut inputs = vec![&self.input];
+        if let Some(multiple) = &self.multiple {
+            inputs.push(multiple);
+        }
+        Some((1, inputs))
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,

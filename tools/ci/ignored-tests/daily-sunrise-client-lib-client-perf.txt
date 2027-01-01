@@ -1,0 +1,1 @@
+sunrise-client-lib client_perf::tests::gpu_env::startup_capture_ignores_inherited_gpu_pass_and_detail_env_vars lib daily child-process

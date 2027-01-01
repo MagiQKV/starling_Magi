@@ -11,8 +11,9 @@ impl crate::game::ServerGame<'_> {
     /// the player. Server-side.
     pub(in crate::game) fn native_player_set_spawn(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         call: mod_api::__private::PlayerSetSpawnCall<'_>,
     ) {
-        self.fire_player_set_spawn(call);
+        self.fire_player_set_spawn(lp, call);
     }
 }

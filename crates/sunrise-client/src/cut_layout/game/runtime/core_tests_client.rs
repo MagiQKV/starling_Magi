@@ -20,15 +20,26 @@ fn client_modifier_snapshot_tracks_focus_loss() {
         fn set_control_flow(&self, _: ControlFlow) {}
     }
     super::native_entity_refs::tests::with_client_game(|game| {
-        game.client.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
-        let snapshot = (game as &dyn ClientHost).modifiers();
-        assert!(snapshot.shift());
-        assert!(snapshot.alt());
-        assert!(!snapshot.control());
-        assert!(!snapshot.super_key());
-        game.handle_window_event_inner(&TestLoop, WindowEvent::Focused(false), None, None);
-        assert_eq!((game as &dyn ClientHost).modifiers().bits, 0);
-        assert_eq!(snapshot.bits, 5);
+        game.with_here(|game, lp| {
+            game.client.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
+            let snapshot =
+                (&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+                    as &dyn ClientHost)
+                    .modifiers();
+            assert!(snapshot.shift());
+            assert!(snapshot.alt());
+            assert!(!snapshot.control());
+            assert!(!snapshot.super_key());
+            game.handle_window_event_inner(lp, &TestLoop, WindowEvent::Focused(false), None, None);
+            assert_eq!(
+                (&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+                    as &dyn ClientHost)
+                    .modifiers()
+                    .bits,
+                0
+            );
+            assert_eq!(snapshot.bits, 5);
+        });
     });
 }
 
@@ -68,53 +79,56 @@ pub(crate) fn exercise_blank_inventory_presses() {
         .into(),
         || {
             super::native_entity_refs::tests::with_client_game(|game| {
-                let _window =
+                game.with_here(|game, lp| {
+                    let _window =
                     sunrise_client_gameplay::game::native_hooks::particle_count_tests::frame_scene(
-                        game,
+                        game, lp,
                     );
-                let mut millis = 0;
-                for (screen, id) in [
-                    (Screen::Inventory, "inventory"),
-                    (Screen::Creative, "creative"),
-                ] {
-                    game.set_screen(screen);
-                    let renderer = game.client.renderer.0.as_ref().unwrap();
-                    let batch = HudBatch::new(
-                        [renderer.config.width, renderer.config.height],
-                        game.client.settings.gui_scale_inputs(),
-                    );
-                    let (x, y) = game.inventory_origin(&batch);
-                    game.client.cursor = (x + 3.0, y + 3.0);
-                    assert_eq!(game.inventory_target(), (None, false));
-                    for button in [
-                        MouseButton::Left,
-                        MouseButton::Right,
-                        MouseButton::Middle,
-                        MouseButton::Other(300),
+                    let mut millis = 0;
+                    for (screen, id) in [
+                        (Screen::Inventory, "inventory"),
+                        (Screen::Creative, "creative"),
                     ] {
-                        for state in [ElementState::Pressed, ElementState::Released].repeat(2) {
-                            let timestamp = (state == ElementState::Pressed).then(|| {
-                                millis += 100;
-                                millis
-                            });
-                            game.handle_window_event_inner(
-                                &TestLoop,
-                                WindowEvent::MouseInput {
-                                    device_id: DeviceId::dummy(),
-                                    state,
-                                    button,
-                                },
-                                None,
-                                timestamp,
+                        game.set_screen(lp, screen);
+                        let renderer = game.client.renderer.0.as_ref().unwrap();
+                        let batch = HudBatch::new(
+                            [renderer.config.width, renderer.config.height],
+                            game.client.settings.gui_scale_inputs(),
+                        );
+                        let (x, y) = game.inventory_origin(lp, &batch);
+                        game.client.cursor = (x + 3.0, y + 3.0);
+                        assert_eq!(game.inventory_target(lp), (None, false));
+                        for button in [
+                            MouseButton::Left,
+                            MouseButton::Right,
+                            MouseButton::Middle,
+                            MouseButton::Other(300),
+                        ] {
+                            for state in [ElementState::Pressed, ElementState::Released].repeat(2) {
+                                let timestamp = (state == ElementState::Pressed).then(|| {
+                                    millis += 100;
+                                    millis
+                                });
+                                game.handle_window_event_inner(
+                                    lp,
+                                    &TestLoop,
+                                    WindowEvent::MouseInput {
+                                        device_id: DeviceId::dummy(),
+                                        state,
+                                        button,
+                                    },
+                                    None,
+                                    timestamp,
+                                );
+                            }
+                            assert_eq!(
+                                std::mem::take(&mut *posts.lock().unwrap()),
+                                [(id, true, false), (id, true, true)],
+                                "{id} with {button:?}",
                             );
                         }
-                        assert_eq!(
-                            std::mem::take(&mut *posts.lock().unwrap()),
-                            [(id, true, false), (id, true, true)],
-                            "{id} with {button:?}",
-                        );
                     }
-                }
+                })
             });
         },
     );

@@ -10,8 +10,9 @@ impl crate::game::ClientGame<'_> {
     /// Client-side.
     pub(in crate::game) fn native_render_tooltip_pre(
         &self,
+        lp: &crate::game::ClientTurn,
         call: mod_api::__private::RenderTooltipPreCall<'_>,
     ) {
-        self.fire_render_tooltip_pre(call);
+        self.fire_render_tooltip_pre(lp, call);
     }
 }

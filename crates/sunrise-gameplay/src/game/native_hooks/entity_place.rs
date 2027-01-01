@@ -12,6 +12,7 @@ impl crate::game::ServerGame<'_> {
     /// tall plant). Cancel stops the whole placement. Server-side.
     pub(in crate::game) fn native_entity_place(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         placer: Option<EntityRef>,
         pos: BlockPos,
         state: BlockStateId,
@@ -19,6 +20,6 @@ impl crate::game::ServerGame<'_> {
         placement: Placement,
         canceled: &mut bool,
     ) {
-        self.fire_entity_place(placer, pos, state, placed_against, placement, canceled);
+        self.fire_entity_place(lp, placer, pos, state, placed_against, placement, canceled);
     }
 }

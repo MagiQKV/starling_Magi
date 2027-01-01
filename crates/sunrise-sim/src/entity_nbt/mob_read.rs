@@ -2,25 +2,37 @@
 fn mob_from_nbt_at(
     tag: &Tag,
     kind: Arc<MobType>,
-    id: u32,
+    base: &mut EntityBase,
     registry: Option<&BlockRegistry>,
     random: sunrise_core::random::LegacyRandom,
-    position: Vec3,
     authoritative: bool,
-) -> Mob {
+    live: Option<&Mob>,
+) -> (Mob, MobSyncedWork) {
     let [yaw, pitch] = rotation(tag);
+    let empty = Compound::new();
+    let fields = MobFields::read(match tag {
+        Tag::Compound(saved) => saved,
+        _ => &empty,
+    });
     let mut m = if authoritative {
-        Mob::with_random(id, kind, position, yaw, random)
+        Mob::with_random(kind, yaw, random)
     } else {
-        Mob::remote_with_random(id, kind, position, yaw, random)
+        Mob::remote_with_random(kind, yaw, random)
     };
-    m.core.velocity = motion(tag);
-    m.head_pitch = pitch;
+    let mut synced = MobSyncedWork::for_mob(&m, None);
+    // Before the species loads, which may set the base again (a cube's size, a wild wolf's 8).
+    if let Some(live) = live {
+        crate::mobs::finalize::keep_max_health(&mut m, live);
+    }
+    m.previous = base.position();
+    base.velocity = motion(tag);
+    base.yaw = yaw;
+    base.pitch = pitch;
     // LivingEntity.readAdditionalSaveData: `setSharedFlag(7, getBooleanOr(FallFlying, false))`.
-    m.extra.fall_flying = flag(tag, "FallFlying");
+    synced.set_fall_flying(fields.fall_flying);
     read_mob_home(&mut m, tag);
-    m.ground.on_ground = flag(tag, "OnGround");
-    m.fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
+    base.flags.set(BaseFlags::ON_GROUND, flag(tag, "OnGround"));
+    base.fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
     // AbstractCubeMob.readAdditionalSaveData sizes before the living load, so saved bases win.
     if matches!(
         m.species(),
@@ -28,6 +40,7 @@ fn mob_from_nbt_at(
     ) {
         crate::mobs::cube::set_size(
             &mut m,
+            &mut synced,
             (number(tag.get("Size")).unwrap_or(0) as i32).wrapping_add(1),
         );
     }
@@ -70,11 +83,7 @@ fn mob_from_nbt_at(
                     )
                 }
                 "minecraft:max_health" => {
-                    m.attrs.max_health = m
-                        .kind
-                        .attribute_bounds
-                        .sanitize(crate::mobs::finalize::Attr::MaxHealth, v)
-                        as f32
+                    m.attrs.max_health = crate::mobs::finalize::max_health(&m)
                 }
                 "minecraft:movement_speed"
                     if crate::mobs::finalize::base_value(
@@ -152,11 +161,11 @@ fn mob_from_nbt_at(
             crate::mobs::finalize::scale_changed(&mut m);
         }
     }
-    m.health = loaded_health(&m, float(tag.get("Health")));
+    synced.set_health(loaded_health(&m, fields.health.map(f64::from)));
     // LivingEntity.readAdditionalSaveData: `internalSetAbsorptionAmount`
     // stores the value as read; only `setAbsorptionAmount` clamps.
-    m.absorption = float(tag.get("AbsorptionAmount")).map_or(0.0, |h| h as f32);
-    m.hurt_time = i32::from(number(tag.get("HurtTime")).unwrap_or(0) as i16);
+    m.absorption = fields.absorption;
+    m.hurt_time = i32::from(fields.hurt_time);
     // What it holds (equipment.mainhand / offhand), when saved.
     if let Some(eq) = tag.get("equipment") {
         // The hands, armour, body and saddle: the one `equipment` codec.
@@ -182,15 +191,13 @@ fn mob_from_nbt_at(
     }
     mob_death::read(&mut m, tag);
     m.ai.ai_paused = ai_pause::read(tag);
-    m.impulse_grace_time =
-        number(tag.get("current_impulse_context_reset_grace_time")).unwrap_or(0) as i32;
+    m.impulse_grace_time = fields.impulse_grace;
     // Mob.readAdditionalSaveData overrides what the constructor set (copper
     // golems and elder guardians start persistent).
-    m.persistent = flag(tag, "PersistenceRequired");
-    m.extra.death_loot_table = text(tag.get("DeathLootTable"))
-        .and_then(|t| sunrise_game_data::identifier::normalize_id(&t));
-    m.extra.death_table_seed = number(tag.get("DeathLootTableSeed")).unwrap_or(0);
-    refs::read_last_hurt_by(&mut m, tag);
+    m.persistent = fields.persistence_required;
+    m.extra.death_loot_table = fields.death_loot_table;
+    m.extra.death_table_seed = fields.death_loot_table_seed;
+    refs::read_last_hurt_by(&mut m, base, tag);
     // `NeutralMob.readPersistentAngerSaveData`: the anger end time and the
     // target come back with the mob.
     if persistent_anger(m.species()) {
@@ -206,7 +213,11 @@ fn mob_from_nbt_at(
     // `Mannequin.readAdditionalSaveData`: the profile comes back with the skin, then
     // validated pose, `immovable`, `hide_description` and `description` (`updateDescription`).
     if m.species() == crate::mobs::Species::Mannequin {
-        m.profile = tag.get("profile").and_then(profile_from_nbt);
+        synced.set_profile(
+            tag.get("profile")
+                .and_then(profile_from_nbt)
+                .unwrap_or_default(),
+        );
         // Mannequin.POSE_CODEC accepts only these Avatar poses; an invalid
         // or absent value defaults to standing before the live dimensions read it.
         m.extra.avatar_pose = match text(tag.get("pose")).as_deref() {
@@ -217,10 +228,10 @@ fn mob_from_nbt_at(
             _ => crate::pose::Pose::Standing,
         };
         // `HumanoidArm.CODEC`, right when absent or not an arm.
-        m.extra.main_hand_left = text(tag.get("main_hand")).as_deref() == Some("left");
+        synced.set_main_hand_left(text(tag.get("main_hand")).as_deref() == Some("left"));
         // `LAYERS_CODEC`: every listed part hidden; an entry that is not a
         // part fails the whole list, which reads as `ALL_LAYERS` (none hidden).
-        m.extra.hidden_model_parts = match tag.get("hidden_layers") {
+        synced.set_hidden_model_parts(match tag.get("hidden_layers") {
             Some(Tag::List(parts)) => parts
                 .iter()
                 .try_fold(0u8, |mask, part| {
@@ -230,9 +241,9 @@ fn mob_from_nbt_at(
                 })
                 .unwrap_or(0),
             _ => 0,
-        };
-        m.extra.immovable = flag(tag, "immovable");
-        m.extra.description = if flag(tag, "hide_description") {
+        });
+        synced.set_immovable(flag(tag, "immovable"));
+        synced.set_description(&if flag(tag, "hide_description") {
             crate::mobs::MannequinDescription::Hidden
         } else {
             crate::mobs::MannequinDescription::from_component(Some(
@@ -241,21 +252,20 @@ fn mob_from_nbt_at(
                     .or_else(|| crate::mobs::MannequinDescription::Default.component())
                     .unwrap_or(Tag::End),
             ))
-        };
+        });
     }
     // AbstractPiglin.readAdditionalSaveData: getBooleanOr("CanPickUpLoot", true).
-    let piglin = matches!(
+    let abstract_piglin = matches!(
         m.species(),
         crate::mobs::Species::Piglin | crate::mobs::Species::PiglinBrute
     );
-    m.extra.pick_up_loot = tag
-        .get("CanPickUpLoot")
-        .and_then(int_value)
-        .map_or(piglin, |value| value as i8 != 0);
-    let decoded_name = tag.get("CustomName").and_then(decode_custom_name_text);
-    m.custom_name = decoded_name.as_ref().map(crate::text::Text::plain);
-    m.custom_name_text = decoded_name;
-    m.extra.left_handed = flag(tag, "LeftHanded");
+    m.extra.pick_up_loot = fields.can_pick_up_loot.unwrap_or(abstract_piglin);
+    synced.set_custom_name(
+        tag.get("CustomName")
+            .and_then(decode_custom_name_text)
+            .map(|name| name_slot(&name)),
+    );
+    synced.set_left_handed(fields.left_handed);
     if let Some(Tag::Compound(c)) = tag.get("drop_chances") {
         let mut chances = [crate::mobs::drops::DEFAULT_DROP_CHANCE; 8];
         for (chance, slot) in chances.iter_mut().zip(crate::mobs::drops::SLOTS) {
@@ -268,18 +278,18 @@ fn mob_from_nbt_at(
     if saves_age(m.species()) {
         m.extra.age = tag.get("Age").and_then(int_value).unwrap_or(0);
         m.extra.forced_age = tag.get("ForcedAge").and_then(int_value).unwrap_or(0);
-        m.extra.age_locked = flag(tag, "AgeLocked");
+        synced.set_age_locked(flag(tag, "AgeLocked"));
     }
     if is_animal(&m.kind.id) {
         m.extra.in_love = tag.get("InLove").and_then(int_value).unwrap_or(0);
         // Animal.readAdditionalSaveData: the player who fed it into love.
         m.extra.love_cause = crate::save::uuid_from_tag(tag.get("LoveCause"));
     }
-    m.name_visible = flag(tag, "CustomNameVisible");
-    m.no_ai = flag(tag, "NoAI");
-    m.no_gravity = flag(tag, "NoGravity");
-    m.glowing = flag(tag, "Glowing");
-    m.ticks_frozen = number(tag.get("TicksFrozen")).unwrap_or(0) as i32;
+    synced.set_name_visible(flag(tag, "CustomNameVisible"));
+    synced.set_no_ai(fields.no_ai);
+    synced.set_no_gravity(flag(tag, "NoGravity"));
+    m.has_glowing_tag = flag(tag, "Glowing");
+    synced.set_ticks_frozen(number(tag.get("TicksFrozen")).unwrap_or(0) as i32);
     // LivingEntity.readAdditionalSaveData: the saved `active_effects`, the last
     // entry of an effect winning.
     if let Some(Tag::List(effects)) = tag.get("active_effects") {
@@ -310,22 +320,22 @@ fn mob_from_nbt_at(
             .iter()
             .any(|e| e.id == "minecraft:health_boost")
         {
-            crate::mobs::finalize::health_boost_changed(&mut m);
+            crate::mobs::finalize::health_boost_changed(&mut m, &mut synced);
         }
     }
-    m.silent = flag(tag, "Silent");
-    m.invulnerable_flag = flag(tag, "Invulnerable");
+    synced.set_silent(flag(tag, "Silent"));
+    base.flags
+        .set(BaseFlags::INVULNERABLE, flag(tag, "Invulnerable"));
     // Entity.load: `getIntOr("invulnerable_time", 0)` — the entity-level
     // window (#916); the hurt cooldown never loads.
-    m.invulnerable_time = match tag.get("invulnerable_time") {
-        Some(Tag::Int(ticks)) => *ticks,
-        _ => 0,
-    };
+    m.invulnerable_time = fields.invulnerable_time;
     if m.species() == crate::mobs::Species::Bat {
         // Bat.readAdditionalSaveData: the raw BatFlags byte; bit 0 is resting.
         let flags = number(tag.get("BatFlags")).unwrap_or(0) as u8;
         m.extra.flag = flags & 1 != 0;
-        m.extra.bat_flags = flags & !1;
+        if let Some(species) = synced.species_mut() {
+            species.set_bat_flags(flags & !1);
+        }
     }
     if m.species() == crate::mobs::Species::Creeper {
         m.extra.charged = flag(tag, "powered");
@@ -353,12 +363,8 @@ fn mob_from_nbt_at(
             .take(carrier_slots)
             .collect();
     }
-    if matches!(
-        m.species(),
-        crate::mobs::Species::Piglin
-            | crate::mobs::Species::PiglinBrute
-            | crate::mobs::Species::Hoglin
-    ) {
+    // AbstractPiglin and Hoglin.readAdditionalSaveData each read these.
+    if abstract_piglin || m.species() == crate::mobs::Species::Hoglin {
         m.extra.flag2 = flag(tag, "IsImmuneToZombification");
         m.extra.counter2 = number(tag.get("TimeInOverworld")).unwrap_or(0) as i32;
         if m.species() == crate::mobs::Species::Piglin {
@@ -397,8 +403,11 @@ fn mob_from_nbt_at(
         if crate::mobs::llama::is_llama(m.species()) {
             crate::mobs::llama::from_nbt(&mut m, tag);
         }
-        m.extra.chested = flag(tag, "ChestedHorse");
-        if m.extra.chested {
+        let chested = flag(tag, "ChestedHorse");
+        if let Some(species) = synced.species_mut() {
+            species.set_chested(chested);
+        }
+        if chested {
             m.extra.items = crate::save::decode_items(tag.get("Items"), 15);
         }
         if let Some(Tag::List(attrs)) = tag.get("attributes") {
@@ -429,13 +438,13 @@ fn mob_from_nbt_at(
             m.extra.variant = u8::from(text(tag.get("Type")).as_deref() == Some("snow"));
             // Fox.readAdditionalSaveData: clearTrusted, then addTrustedEntity for
             // each of "Trusted".
-            crate::mobs::fox::clear_trusted(&mut m);
+            crate::mobs::fox::clear_trusted(&mut synced);
             if let Some(Tag::List(trusted)) = tag.get("Trusted") {
                 for uuid in trusted
                     .iter()
                     .filter_map(|t| crate::save::uuid_from_tag(Some(t)))
                 {
-                    crate::mobs::fox::add_trusted_entity(&mut m, uuid);
+                    crate::mobs::fox::add_trusted_entity(&mut synced, uuid);
                 }
             }
             // Fox.readAdditionalSaveData: the sleeping, sitting and crouching flags.
@@ -472,7 +481,7 @@ fn mob_from_nbt_at(
                 _ => 0,
             };
         }
-        crate::mobs::Species::Goat => crate::mobs::goat::read_nbt(&mut m, tag),
+        crate::mobs::Species::Goat => crate::mobs::goat::read_nbt(&mut m, &mut synced, tag),
         _ => {}
     }
     // `Rabbit.readAdditionalSaveData`.
@@ -480,8 +489,10 @@ fn mob_from_nbt_at(
         m.extra.more_carrot_ticks = number(tag.get("MoreCarrotTicks")).unwrap_or(0) as i32;
     }
     // `Ocelot.readAdditionalSaveData`.
-    if m.species() == crate::mobs::Species::Ocelot {
-        m.extra.trusting = flag(tag, "Trusting");
+    if m.species() == crate::mobs::Species::Ocelot
+        && let Some(species) = synced.species_mut()
+    {
+        species.set_trusting(flag(tag, "Trusting"));
     }
     if m.species() == crate::mobs::Species::Cat {
         m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
@@ -501,11 +512,15 @@ fn mob_from_nbt_at(
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
     }
     if m.species() == crate::mobs::Species::Wolf {
-        let health = m.health;
         m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
-        let tame = m.extra.owner.is_some();
-        crate::mobs::tame::set_tame(&mut m, tame);
-        m.health = health;
+        // TamableAnimal.readAdditionalSaveData: `setTame(true, false)` with an owner, `(false, true)` without.
+        if m.extra.owner.is_some() {
+            m.extra.tame = true;
+        } else {
+            crate::mobs::tame::set_tame(&mut m, &mut synced, false);
+            // Health loaded under the saved maximum; the first tick clamps it.
+            m.extra.max_health_dirty = true;
+        }
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
         let legacy = |c: i64| u8::try_from(c as i8).ok().filter(|c| *c < 16).unwrap_or(0);
         m.extra.color = number(tag.get("CollarColor")).map_or(crate::mobs::tame::RED, legacy);
@@ -522,7 +537,7 @@ fn mob_from_nbt_at(
         if xp != 0 {
             m.extra.trade.get_or_insert_with(Default::default).xp = xp;
         }
-        crate::mobs::zombie_villager::read_nbt(&mut m, tag);
+        crate::mobs::zombie_villager::read_nbt(&mut m, base, &mut synced, tag);
     }
     if m.species() == crate::mobs::Species::Dolphin {
         // Dolphin.readAdditionalSaveData: a save that names neither field is an
@@ -531,12 +546,12 @@ fn mob_from_nbt_at(
         m.extra.counter = number(tag.get("Moistness")).unwrap_or(2400) as i32;
     }
     if m.species() == crate::mobs::Species::Axolotl {
-        restore_axolotl_memories(&mut m, tag);
+        restore_axolotl_memories(&mut m, base, tag);
     }
-    read_variant(&mut m, tag);
-    m.fire_ticks = i32::from(number(tag.get("Fire")).unwrap_or(0) as i16);
+    read_variant(&mut m, &mut synced, tag);
+    base.fire_ticks = i32::from(number(tag.get("Fire")).unwrap_or(0) as i16);
     // Entity.load: `input.getIntOr("Air", getMaxAirSupply())`, 4800 for a dolphin.
-    m.air = number(tag.get("Air")).map_or(m.max_air_supply(), |air| air as i32);
+    synced.set_air(number(tag.get("Air")).map_or(m.max_air_supply(), |air| air as i32));
     if m.species() == crate::mobs::Species::Allay {
         if let Some(Tag::List(inv)) = tag.get("Inventory") {
             for stack in inv.iter().filter_map(item_from_nbt) {
@@ -611,7 +626,7 @@ fn mob_from_nbt_at(
             Some(Tag::Long(v)) => *v,
             _ => 0,
         };
-        crate::mobs::camel::stand_up_instantly(&mut m);
+        crate::mobs::camel::stand_up_instantly(&mut m, base);
         m.extra.pose_change_tick = tick;
         m.extra.camel_sitting = tick < 0;
         // Camels are always tame (`Camel.register` in Sunrise).
@@ -621,7 +636,7 @@ fn mob_from_nbt_at(
         crate::mobs::nautilus::from_nbt(&mut m, tag);
     }
     if m.species() == crate::mobs::Species::SulfurCube {
-        crate::mobs::sulfur_cube::from_nbt(&mut m, tag);
+        crate::mobs::sulfur_cube::from_nbt(&mut m, &mut synced, tag);
     }
     if m.species() == crate::mobs::Species::Bee {
         crate::mobs::bee::from_nbt(&mut m, tag);
@@ -638,9 +653,9 @@ fn mob_from_nbt_at(
         m.extra.home = Some(match tag.get("home_pos") {
             Some(Tag::IntArray(home)) if home.len() == 3 => [home[0], home[1], home[2]],
             _ => [
-                m.core.position.x.floor() as i32,
-                m.core.position.y.floor() as i32,
-                m.core.position.z.floor() as i32,
+                base.position().x.floor() as i32,
+                base.position().y.floor() as i32,
+                base.position().z.floor() as i32,
             ],
         });
     }
@@ -668,7 +683,7 @@ fn mob_from_nbt_at(
     m.extra.leash_pending = crate::mobs::leash::pending_from_nbt(tag.get("leash"));
     if m.species() == crate::mobs::Species::Warden {
         // The brain starts afresh: a minute before it digs back down.
-        crate::mobs::warden::finalize(&mut m, false, &mut Vec::new());
+        crate::mobs::warden::finalize(&mut m, base, synced.read(), false, &mut Vec::new());
         if let Some(st) = m.extra.warden.as_mut() {
             if let Some(listener) = tag.get("listener") {
                 st.vibration = crate::sculk::Data::from_nbt(listener);
@@ -706,13 +721,17 @@ fn mob_from_nbt_at(
         crate::mobs::vex::read_nbt(&mut m, tag);
     }
     // Bogged.readAdditionalSaveData: unsheared when absent.
-    if m.species() == crate::mobs::Species::Bogged {
-        m.extra.sheared = flag(tag, "sheared");
+    if m.species() == crate::mobs::Species::Bogged
+        && let Some(species) = synced.species_mut()
+    {
+        species.set_sheared(flag(tag, "sheared"));
     }
     // Sheep.readAdditionalSaveData: white and unsheared when absent.
     if m.species() == crate::mobs::Species::Sheep {
         m.extra.color = crate::mobs::farm::saved_color(tag.get("Color"));
-        m.extra.sheared = flag(tag, "Sheared");
+        if let Some(species) = synced.species_mut() {
+            species.set_sheared(flag(tag, "Sheared"));
+        }
     }
     // GlowSquid.readAdditionalSaveData: not dimmed when absent.
     if m.species() == crate::mobs::Species::GlowSquid {
@@ -722,15 +741,20 @@ fn mob_from_nbt_at(
         );
     }
     // IronGolem.readAdditionalSaveData: not player created when absent.
-    if m.species() == crate::mobs::Species::IronGolem {
-        m.extra.player_created = flag(tag, "PlayerCreated");
+    if m.species() == crate::mobs::Species::IronGolem
+        && let Some(species) = synced.species_mut()
+    {
+        species.set_player_created(flag(tag, "PlayerCreated"));
     }
     // SnowGolem.readAdditionalSaveData: getBooleanOr("Pumpkin", true).
-    if m.species() == crate::mobs::Species::SnowGolem {
-        m.extra.sheared = !tag
-            .get("Pumpkin")
-            .and_then(int_value)
-            .is_none_or(|value| value as i8 != 0);
+    if m.species() == crate::mobs::Species::SnowGolem
+        && let Some(species) = synced.species_mut()
+    {
+        species.set_sheared(
+            !tag.get("Pumpkin")
+                .and_then(int_value)
+                .is_none_or(|value| value as i8 != 0),
+        );
     }
     // Pufferfish.readAdditionalSaveData: `getIntOr("PuffState", 0)`, at most 2.
     if m.species() == crate::mobs::Species::Pufferfish {
@@ -740,11 +764,14 @@ fn mob_from_nbt_at(
     // reads as no block at all.
     if m.species() == crate::mobs::Species::Enderman
         && let Some(registry) = registry
+        && let Some(species) = synced.species_mut()
     {
-        m.extra.carried = tag
-            .get("carriedBlockState")
-            .and_then(|t| state_from_nbt(registry, t))
-            .filter(|&state| !is_air(registry, state));
+        species.set_carried(
+            tag.get("carriedBlockState")
+                .and_then(|t| state_from_nbt(registry, t))
+                .filter(|&state| !is_air(registry, state))
+                .map(|state| crate::store::synced::types::SlotBlockState(state.0 as i32)),
+        );
     }
     // HappyGhast.readAdditionalSaveData: the still timeout, 0 when absent (a fresh
     // ghast, or one saved by a version that did not write it).
@@ -753,19 +780,19 @@ fn mob_from_nbt_at(
     }
     if m.species() == crate::mobs::Species::Shulker {
         // `Shulker.setDeltaMovement` ignores the loaded `Motion`.
-        m.core.velocity = Vec3::ZERO;
+        base.velocity = Vec3::ZERO;
         m.extra.variant3 = (number(tag.get("AttachFace")).unwrap_or(0) as i8 % 6).unsigned_abs();
         m.extra.counter = number(tag.get("Peek")).map_or(0, |v| v as i8 as i32);
         m.extra.color = number(tag.get("Color")).map_or(16, |v| v as i8 as u8);
         m.anim.v[0] = m.extra.counter as f32 * 0.01;
         m.anim.vo[0] = m.anim.v[0];
         // Shulker.setPos: square on its block.
-        m.core.position = sunrise_core::geometry::Vec3::new(
-            m.core.position.x.floor() + 0.5,
-            (m.core.position.y + 0.5).floor(),
-            m.core.position.z.floor() + 0.5,
+        let at = base.position();
+        crate::mobs::set_base_position(
+            base,
+            Vec3::new(at.x.floor() + 0.5, (at.y + 0.5).floor(), at.z.floor() + 0.5),
         );
-        m.previous = m.core.position;
+        m.previous = base.position();
     }
     if matches!(
         m.species(),
@@ -783,7 +810,7 @@ fn mob_from_nbt_at(
     // Zombie, Piglin and Zoglin.readAdditionalSaveData: IsBaby (the baby
     // zombies of trial spawners).
     if !crate::mobs::finalize::ageable(m.species()) {
-        crate::mobs::finalize::set_baby(&mut m, flag(tag, "IsBaby"));
+        crate::mobs::finalize::set_baby(&mut m, base, &mut synced, flag(tag, "IsBaby"));
     }
     // Zombie.readAdditionalSaveData: setCanBreakDoors.
     if crate::mobs::doors::is_zombie(m.species()) {
@@ -826,12 +853,12 @@ fn mob_from_nbt_at(
     if m.species() == crate::mobs::Species::Mannequin {
         m.persistent = false;
         m.extra.pick_up_loot = false;
-        m.extra.left_handed = false;
-        m.no_ai = false;
+        synced.set_left_handed(false);
+        synced.set_no_ai(false);
     }
     // setHealth clamps a negative health to 0; a dead mob keeps its body (tickDeath).
-    if m.health < 0.0 {
-        m.health = 0.0;
+    if synced.health() < 0.0 {
+        synced.set_health(0.0);
     }
-    m
+    (m, synced)
 }

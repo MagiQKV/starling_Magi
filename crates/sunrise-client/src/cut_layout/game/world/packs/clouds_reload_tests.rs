@@ -89,15 +89,16 @@ fn a_pack_whose_clouds_vanilla_reads_past_fails_the_load() {
 fn startup_rollback_waits_for_world_resources() {
     use {sunrise_gameplay_common::game::Progress, sunrise_gameplay_common::game::WorldRestLoader};
     with_client_game(|game| {
-        let (release, wait) = std::sync::mpsc::channel();
-        game.rest_loader = Some(WorldRestLoader {
-            progress: Progress::new(),
-            handle: std::thread::spawn(move || wait.recv().map_err(|e| e.to_string())),
-        });
-        game.client.settings.resource_packs = vec!["file/inner".into()];
-        game.selection_reload_failed("device refused the clouds pipeline");
-        assert!(game.client.settings.resource_packs.is_empty());
-        assert!(
+        game.with_here(|game, lp| {
+            let (release, wait) = std::sync::mpsc::channel();
+            game.rest_loader = Some(WorldRestLoader {
+                progress: Progress::new(),
+                handle: std::thread::spawn(move || wait.recv().map_err(|e| e.to_string())),
+            });
+            game.client.settings.resource_packs = vec!["file/inner".into()];
+            game.selection_reload_failed(lp, "device refused the clouds pipeline");
+            assert!(game.client.settings.resource_packs.is_empty());
+            assert!(
             game.client
                 .toast_manager
                 .system_mut(
@@ -105,20 +106,21 @@ fn startup_rollback_waits_for_world_resources() {
                 )
                 .is_some()
         );
-        assert!(game.client.pending_pack_reload);
-        assert!(game.client.pack_reload.0.is_none());
-        game.resume_world_entry().unwrap();
-        assert!(game.client.pack_reload.0.is_none());
-        release.send(()).unwrap();
-        game.rest_loader.take().unwrap().finish().unwrap();
-        game.resume_world_entry().unwrap();
-        assert!(!game.client.pending_pack_reload);
-        assert!(game.client.pack_reload.0.is_some());
-        while game.client.pack_reload.0.is_some() {
-            game.drive_pack_reload();
-            std::thread::yield_now();
-        }
-        assert!(game.client.gui.atlas.sky_shader.is_none());
+            assert!(game.client.pending_pack_reload);
+            assert!(game.client.pack_reload.0.is_none());
+            game.resume_world_entry(lp).unwrap();
+            assert!(game.client.pack_reload.0.is_none());
+            release.send(()).unwrap();
+            game.rest_loader.take().unwrap().finish().unwrap();
+            game.resume_world_entry(lp).unwrap();
+            assert!(!game.client.pending_pack_reload);
+            assert!(game.client.pack_reload.0.is_some());
+            while game.client.pack_reload.0.is_some() {
+                game.drive_pack_reload(lp);
+                std::thread::yield_now();
+            }
+            assert!(game.client.gui.atlas.sky_shader.is_none());
+        });
     });
 }
 
@@ -128,29 +130,30 @@ fn startup_rollback_waits_for_world_resources() {
 /// shader), and the load-failure toast shows, as vanilla's reload does.
 pub(super) fn a_reload_fails_and_drops_the_selection(refused: &str) {
     with_client_game(|game| {
-        let vanilla_clouds = game.client.client_pack.clouds.clone();
-        game.client.settings.resource_packs = vec!["file/inner".into()];
-        reload(game);
-        assert_eq!(game.client.settings.resource_packs, ["file/inner"]);
-        assert!(game.client.gui.atlas.sky_shader.is_some());
-        assert_eq!(
-            (
-                game.client.client_pack.clouds.0,
-                game.client.client_pack.clouds.1
-            ),
-            (4, 6)
-        );
-        assert!(!game.client.settings.improved_transparency);
-        game.client.settings.resource_packs = vec!["file/inner".into(), refused.into()];
-        reload(game);
-        assert!(game.client.settings.resource_packs.is_empty());
-        assert!(game.client.gui.atlas.clouds_shader.is_none());
-        assert!(
-            game.client.gui.atlas.sky_shader.is_none(),
-            "the pack's sky went too"
-        );
-        assert_eq!(game.client.client_pack.clouds, vanilla_clouds);
-        assert!(
+        game.with_here(|game, lp| {
+            let vanilla_clouds = game.client.client_pack.clouds.clone();
+            game.client.settings.resource_packs = vec!["file/inner".into()];
+            reload(game, lp);
+            assert_eq!(game.client.settings.resource_packs, ["file/inner"]);
+            assert!(game.client.gui.atlas.sky_shader.is_some());
+            assert_eq!(
+                (
+                    game.client.client_pack.clouds.0,
+                    game.client.client_pack.clouds.1
+                ),
+                (4, 6)
+            );
+            assert!(!game.client.settings.improved_transparency);
+            game.client.settings.resource_packs = vec!["file/inner".into(), refused.into()];
+            reload(game, lp);
+            assert!(game.client.settings.resource_packs.is_empty());
+            assert!(game.client.gui.atlas.clouds_shader.is_none());
+            assert!(
+                game.client.gui.atlas.sky_shader.is_none(),
+                "the pack's sky went too"
+            );
+            assert_eq!(game.client.client_pack.clouds, vanilla_clouds);
+            assert!(
             game.client
                 .toast_manager
                 .system_mut(
@@ -159,6 +162,7 @@ pub(super) fn a_reload_fails_and_drops_the_selection(refused: &str) {
                 .is_some(),
             "resourcePack.load_fail"
         );
+        });
     });
 }
 

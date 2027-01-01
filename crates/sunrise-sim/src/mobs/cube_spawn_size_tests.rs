@@ -7,15 +7,15 @@
 //! and never at scale 2.
 use super::super::spawning::{LocalDifficulty, tests::run_finalize};
 use super::super::world::with_test_world;
-use super::super::{Mob, MobTypes};
+use super::super::{MobTypes, TestMob};
 use std::sync::Arc;
 use sunrise_core::{
     geometry::Vec3,
     random::{LegacyRandom, RandomSource},
 };
 
-fn cube(types: &MobTypes, id: &str, seed: i64) -> Mob {
-    let mut m = Mob::new(1, Arc::new(types.types[id].clone()), Vec3::ZERO, 0.0);
+fn cube(types: &MobTypes, id: &str, seed: i64) -> TestMob {
+    let mut m = TestMob::new(1, Arc::new(types.types[id].clone()), Vec3::ZERO, 0.0);
     m.random = LegacyRandom::new(seed);
     m
 }
@@ -40,7 +40,7 @@ fn the_difficulty_bonus_makes_bigger_slimes_and_magma_cubes() {
             let trials = 3000;
             for seed in 0..i64::from(trials) {
                 let mut m = cube(types, id, seed);
-                run_finalize(&mut m, full());
+                run_finalize(&mut m.mob, &mut m.base, &mut m.synced, full());
                 match m.extra.size {
                     1 => one += 1,
                     2 => two += 1,
@@ -62,7 +62,7 @@ fn the_difficulty_bonus_makes_bigger_slimes_and_magma_cubes() {
             let (mut one, mut two, mut four) = (0, 0, 0);
             for seed in 0..i64::from(trials) {
                 let mut m = cube(types, id, seed);
-                run_finalize(&mut m, none());
+                run_finalize(&mut m.mob, &mut m.base, &mut m.synced, none());
                 match m.extra.size {
                     1 => one += 1,
                     2 => two += 1,
@@ -98,7 +98,7 @@ fn the_bonus_float_is_drawn_once_at_the_end_and_only_below_scale_two() {
                 // `setSpawnSize` draws from the level's random.
                 let mut m = cube(types, "minecraft:slime", seed);
                 let mut level = LegacyRandom::new(seed);
-                super::finalize(&mut m, multiplier, &mut level);
+                super::finalize(&mut m.mob, &mut m.synced, multiplier, &mut level);
                 assert_eq!(
                     level.state(),
                     reference.state(),

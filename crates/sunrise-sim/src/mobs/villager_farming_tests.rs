@@ -51,14 +51,18 @@ fn resources() -> &'static std::path::Path {
     })
 }
 
-fn farmer(types: &super::super::MobTypes) -> Mob {
-    let mut m = Mob::new(
+fn farmer(types: &super::super::MobTypes) -> crate::mobs::TestMob {
+    let mut m = crate::mobs::TestMob::new(
         1,
         Arc::new(types.types["minecraft:villager"].clone()),
         Vec3::new(0.5, 1.0, 0.5),
         0.0,
     );
-    super::super::villager::set_profession(&mut m, crate::mobs::villager::profession_table(), 5);
+    super::super::villager::set_profession(
+        &mut m.mob,
+        crate::mobs::villager::profession_table(),
+        5,
+    );
     m
 }
 
@@ -99,9 +103,9 @@ fn mod_farmland_is_a_secondary_site_and_farming_target() {
         },
         |w, types| {
             let mut m = farmer(types);
-            sense_secondary(&mut m, w);
+            sense_secondary(&mut m.mob, &m.base, w);
             assert_eq!(
-                mem(&mut m).secondary_job_site.value(),
+                mem(&mut m.mob).secondary_job_site.value(),
                 Some(vec![[0, 0, 0]])
             );
             let mut test_level = crate::health::TestLevel::new(11);
@@ -109,18 +113,20 @@ fn mod_farmland_is_a_secondary_site_and_farming_target() {
             let mut events = Vec::new();
             let mut cx = Bx {
                 w,
+                base: &mut m.base,
+                synced: &mut m.synced,
                 level,
                 events: &mut events,
                 now: 1000,
                 refresh: false,
             };
-            assert!(harvest().try_start(&mut m, &mut cx));
+            assert!(harvest().try_start(&mut m.mob, &mut cx));
             let mut denied = w.clone();
             denied.mob_griefing = false;
-            mem(&mut m).look_target.clear();
-            mem(&mut m).walk_target.clear();
+            mem(&mut m.mob).look_target.clear();
+            mem(&mut m.mob).walk_target.clear();
             cx.w = &denied;
-            assert!(!harvest().try_start(&mut m, &mut cx));
+            assert!(!harvest().try_start(&mut m.mob, &mut cx));
         }
     ));
 }
@@ -170,9 +176,11 @@ fn mod_crops_are_harvested_only_at_their_vanilla_templates_max_age() {
             ] {
                 events.clear();
                 harvest_tick(
-                    &mut m,
+                    &mut m.mob,
                     &mut Bx {
                         w,
+                        base: &mut m.base,
+                        synced: &mut m.synced,
                         level,
                         events: &mut events,
                         now: 1000,
@@ -200,15 +208,17 @@ fn farmer_plants_a_declared_items_block() {
         |world, reg| put(world, 0, 0, reg.default_state("fieldtest:soil").unwrap()),
         |w, types| {
             let mut m = farmer(types);
-            super::super::villager::ext_mut(&mut m).inventory =
+            super::super::villager::ext_mut(&mut m.mob).inventory =
                 vec![ItemStack::new("fieldtest:seeds", 2)];
             let mut test_level = crate::health::TestLevel::new(13);
             let level = &mut test_level.level();
             let mut events = Vec::new();
             harvest_tick(
-                &mut m,
+                &mut m.mob,
                 &mut Bx {
                     w,
+                    base: &mut m.base,
+                    synced: &mut m.synced,
                     level,
                     events: &mut events,
                     now: 1000,
@@ -223,7 +233,7 @@ fn farmer_plants_a_declared_items_block() {
                 |e| matches!(e, MobEvent::SetBlock { pos: [0, 1, 0], state } if *state == expected)
             ));
             assert_eq!(
-                super::super::villager::ext(&m).unwrap().inventory[0].count,
+                super::super::villager::ext(&m.mob).unwrap().inventory[0].count,
                 1
             );
         }
@@ -245,7 +255,7 @@ fn farming_uses_the_first_tagged_block_item_and_consumes_one_seed() {
         },
         |w, types| {
             let mut m = farmer(types);
-            let inventory = &mut super::super::villager::ext_mut(&mut m).inventory;
+            let inventory = &mut super::super::villager::ext_mut(&mut m.mob).inventory;
             *inventory = vec![
                 ItemStack::new("minecraft:wheat_seeds", 2),
                 ItemStack::new("minecraft:stick", 2),
@@ -257,9 +267,11 @@ fn farming_uses_the_first_tagged_block_item_and_consumes_one_seed() {
             let level = &mut test_level.level();
             let mut events = Vec::new();
             harvest_tick(
-                &mut m,
+                &mut m.mob,
                 &mut Bx {
                     w,
+                    base: &mut m.base,
+                    synced: &mut m.synced,
                     level,
                     events: &mut events,
                     now: 1000,
@@ -277,7 +289,7 @@ fn farming_uses_the_first_tagged_block_item_and_consumes_one_seed() {
                 _ => None,
             });
             assert_eq!(planted, Some("fieldtest:roots"));
-            let inventory = &super::super::villager::ext(&m).unwrap().inventory;
+            let inventory = &super::super::villager::ext(&m.mob).unwrap().inventory;
             assert_eq!(
                 inventory
                     .iter()
@@ -292,9 +304,11 @@ fn farming_uses_the_first_tagged_block_item_and_consumes_one_seed() {
             );
             events.clear();
             harvest_tick(
-                &mut m,
+                &mut m.mob,
                 &mut Bx {
                     w,
+                    base: &mut m.base,
+                    synced: &mut m.synced,
                     level,
                     events: &mut events,
                     now: 1001,
@@ -309,7 +323,7 @@ fn farming_uses_the_first_tagged_block_item_and_consumes_one_seed() {
                 |e| matches!(e, MobEvent::SetBlock { pos: [1, 1, 0], state } if *state == expected)
             ));
             assert_eq!(
-                super::super::villager::ext(&m)
+                super::super::villager::ext(&m.mob)
                     .unwrap()
                     .inventory
                     .last()
@@ -388,14 +402,16 @@ fn planting_posts_block_place_with_villager_and_crop_state() {
         },
         |w, types| {
             let mut m = farmer(types);
-            super::super::villager::ext_mut(&mut m).inventory =
+            super::super::villager::ext_mut(&mut m.mob).inventory =
                 vec![ItemStack::new("minecraft:wheat_seeds", 1)];
             let mut test_level = crate::health::TestLevel::new(13);
             let mut events = Vec::new();
             harvest_tick(
-                &mut m,
+                &mut m.mob,
                 &mut Bx {
                     w,
+                    base: &mut m.base,
+                    synced: &mut m.synced,
                     level: &mut test_level.level(),
                     events: &mut events,
                     now: 1000,

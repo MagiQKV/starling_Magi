@@ -25,10 +25,18 @@ on:
         description: Only write the SPIR-V dump manifests again (spirv_dump.rs), as an artifact to commit
         type: boolean
         default: false
+      windows_tests:
+        description: Only build the client's test programs for Windows (this branch's and Sunrise's), for a PC with the game's files and a GPU to run
+        type: boolean
+        default: false
+      windows_targets:
+        description: What windows_tests builds (cargo test's own arguments)
+        type: string
+        default: -p sunrise-client-render -p sunrise-client-gameplay --lib --test standard_pack_gpu_entities
 
 concurrency:
   # Per branch: a sync's branches (its WIP and a port beside it) are checked side by side.
-  group: sync-check-${{ github.ref }}-${{ github.event_name }}-${{ inputs.compat }}-${{ inputs.tests }}-${{ inputs.spirv_bless }}
+  group: sync-check-${{ github.ref }}-${{ github.event_name }}-${{ inputs.compat }}-${{ inputs.tests }}-${{ inputs.spirv_bless }}-${{ inputs.windows_tests }}-${{ inputs.windows_targets }}
   cancel-in-progress: true
 
 permissions:
@@ -40,7 +48,7 @@ env:
 
 jobs:
   python:
-    if: ${{ !inputs.compat && !inputs.tests && !inputs.spirv_bless }}
+    if: ${{ !inputs.compat && !inputs.tests && !inputs.spirv_bless && !inputs.windows_tests }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -72,7 +80,7 @@ jobs:
           retention-days: 7
 
   check:
-    if: ${{ !inputs.compat && !inputs.tests && !inputs.spirv_bless }}
+    if: ${{ !inputs.compat && !inputs.tests && !inputs.spirv_bless && !inputs.windows_tests }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -82,6 +90,16 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
           # The fork's pinned Rust (tools/ci/rust-version), as its CI builds with.
           bash tools/ci/rustup_install.sh --profile minimal --component clippy
+      # sunrise-client's lib test is one rustc of ~14 GiB: without the swap ci.yml adds, the runner stopped (exit 143).
+      - name: More swap for the biggest test builds
+        run: |
+          if sudo fallocate -l 12G /mnt/swap-ci && sudo chmod 600 /mnt/swap-ci && sudo mkswap /mnt/swap-ci \
+            && sudo swapon /mnt/swap-ci; then
+            echo "12 GiB more swap"
+          else
+            echo "::warning::no extra swap"
+          fi
+          free -g
       # Starling's own CI cache, read only: the dependencies are mostly the same crates.
       - uses: Swatinem/rust-cache@v2
         with:
@@ -109,15 +127,21 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: 0
         run: |
           set +e
+          code=0
+          # The formatting and the three clippy runs of ci.yml's lint, each one's failure kept.
           {
-            cargo clippy --workspace --all-targets --keep-going --message-format=short -- -D warnings
-            cargo clippy -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features --keep-going --message-format=short -- -D warnings
+            cargo fmt --all -- --check || code=1
+            find crates/sunrise-mod-api/src crates/sunrise-mod-vocab/src -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024 --check --config skip_children=true || code=1
+            find crates/sunrise-gameplay-common/src crates/sunrise-gameplay/src crates/sunrise-client-gameplay/src crates/sunrise-client/src/cut_layout -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024 --config skip_children=true --check || code=1
+            rustfmt --edition 2024 --check crates/sunrise-mod-api-gen/dispatch-tests/src/fixtures/*.rs crates/sunrise-mod-api-gen/dispatch-tests/src/fixtures/*/*.rs || code=1
+            cargo clippy --workspace --all-targets --keep-going --message-format=short -- -D warnings || code=1
+            cargo clippy -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features --keep-going --message-format=short -- -D warnings || code=1
+            cargo clippy -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features --features sunrise-extras --keep-going --message-format=short -- -D warnings || code=1
           } > clippy.log 2>&1
-          code=$?
           {
             echo "## clippy: exit $code"
             echo '```'
-            grep -E '^[^ ]+: *(error|warning)' clippy.log | sort -u | cut -c1-300 | head -300
+            grep -E '^[^ ]+: *(error|warning)|^Diff in' clippy.log | sort -u | cut -c1-300 | head -300
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit $code
@@ -125,6 +149,7 @@ jobs:
         if: always() && github.event_name == 'workflow_dispatch' && inputs.full
         env:
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          RUST_TEST_THREADS: 2
         run: |
           set +e
           cargo build -p sunrise-mod-package --features runtime-process --example holder_actor > test.log 2>&1
@@ -151,7 +176,7 @@ jobs:
           retention-days: 7
 
   android:
-    if: ${{ !inputs.compat && !inputs.tests && !inputs.spirv_bless }}
+    if: ${{ !inputs.compat && !inputs.tests && !inputs.spirv_bless && !inputs.windows_tests }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -212,6 +237,16 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
           bash tools/ci/rustup_install.sh --profile minimal
+      # sunrise-client's lib test is one rustc of ~14 GiB: without the swap ci.yml adds, the runner stopped (exit 143).
+      - name: More swap for the biggest test builds
+        run: |
+          if sudo fallocate -l 12G /mnt/swap-ci && sudo chmod 600 /mnt/swap-ci && sudo mkswap /mnt/swap-ci \
+            && sudo swapon /mnt/swap-ci; then
+            echo "12 GiB more swap"
+          else
+            echo "::warning::no extra swap"
+          fi
+          free -g
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: sync7-tests
@@ -219,6 +254,7 @@ jobs:
       - name: Rust tests
         env:
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          RUST_TEST_THREADS: 2
         run: |
           set +e
           cargo build -p sunrise-mod-package --features runtime-process --example holder_actor > test.log 2>&1
@@ -273,3 +309,69 @@ jobs:
           name: spirv-manifests
           path: crates/sunrise-render-shaderpack/tests/spirv_dump/*.txt
           retention-days: 7
+
+  # The daily tests need the game's files and a GPU, which a runner has not: it builds the programs, a PC runs them.
+  # Sunrise's own beside this branch's, so that a test failing in both is not the sync's. Each is built in the folder
+  # the PC has it in, which the tests read their sources from (CARGO_MANIFEST_DIR).
+  windows-tests:
+    if: ${{ inputs.windows_tests }}
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: starling
+            folder: C:/workspace/horizon-w32
+            commit: ''
+          - name: sunrise
+            folder: C:/Android/sunrise-d7a5
+            commit: d7a5ed2c9c3
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Sources
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          mkdir -p "${{ matrix.folder }}"
+          git clone --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY" "${{ matrix.folder }}"
+          cd "${{ matrix.folder }}"
+          commit="${{ matrix.commit }}"
+          git checkout --detach "${commit:-$GITHUB_SHA}"
+          bash tools/ci/rustup_install.sh --profile minimal
+      - name: Build the test programs
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_TARGET_DIR: C:/Android/target-${{ matrix.name }}
+          CARGO_BUILD_JOBS: 3
+          TARGETS: ${{ inputs.windows_targets }}
+        run: |
+          cd "${{ matrix.folder }}"
+          mkdir -p C:/out
+          # Split into its arguments on purpose.
+          # shellcheck disable=SC2086
+          cargo test --no-run --message-format json $TARGETS > C:/out/tb.json
+          python - <<'E'
+          import json, os, shutil
+          for line in open('C:/out/tb.json', encoding='utf-8'):
+              try:
+                  m = json.loads(line)
+              except ValueError:
+                  continue
+              if m.get('executable') and m['profile']['test']:
+                  shutil.copy(m['executable'], 'C:/out')
+          deps = os.environ['CARGO_TARGET_DIR'] + '/debug/deps'
+          for name in os.listdir(deps):
+              # Workspace DLLs the programs load; not the build's own proc macros.
+              if name.endswith('.dll') and os.path.exists(f'{deps}/{name}.lib'):
+                  print('dll', name, os.path.getsize(f'{deps}/{name}'))
+          E
+          ls -l C:/out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-tests-${{ matrix.name }}
+          path: C:/out
+          compression-level: 9
+          retention-days: 3

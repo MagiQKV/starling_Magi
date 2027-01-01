@@ -10,8 +10,8 @@ where
 {
     match hurting {
         Hurting::Player(entity, source) => (entity, "minecraft:player", source),
-        Hurting::Mob(mob, damage) => (
-            mob.core.id as i32,
+        Hurting::Mob(mob, base, _, damage) => (
+            base.id.wire(),
             mob.kind.id.as_str(),
             mob_source(damage, attack),
         ),
@@ -31,7 +31,7 @@ pub(in crate::game) fn capture_hit(
         return None;
     }
     let (committed, dying) = match &hurting {
-        Hurting::Mob(mob, _) => (mob.last_damage, mob.health <= 0.0),
+        Hurting::Mob(mob, _, synced, _) => (mob.last_damage, synced.health() <= 0.0),
         _ => (None, true),
     };
     let (_, _, source) = hurt_server_args(hurting, attack);

@@ -10,7 +10,7 @@ fn shown_ghosts(
     resolve: impl Fn(&mod_api::RecipeSlotDisplay) -> Vec<ItemStack>,
 ) -> Vec<super::super::Ghost> {
     let mut shown: Vec<super::super::Ghost> = Vec::new();
-    let mut by_slot: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+    let mut by_slot: sunrise_level::fast_hash::FxHashMap<u16, usize> = Default::default(); // LOOKUP
     for ghost in ghosts {
         if !has_slot(ghost.slot) {
             continue;
@@ -43,14 +43,19 @@ pub(super) struct PlacementOverlay {
 }
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    pub fn request_mod_book_recipe(&mut self, recipe: String, source: u32) {
+    pub fn request_mod_book_recipe(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        recipe: String,
+        source: u32,
+    ) {
         if !self
             .common
             .native_net
             .placement
             .client
             .window()
-            .is_some_and(|window| self.native_book_placement_window_matches(window))
+            .is_some_and(|window| self.native_book_placement_window_matches(lp, window))
         {
             return;
         }
@@ -63,14 +68,15 @@ impl crate::game::ClientGame<'_> {
             sunrise_sim::recipe_book::placement_sync::DisplayId { recipe, source },
             use_max,
         ) {
-            self.send_mod_book_placement(frame);
+            self.send_mod_book_placement(lp, frame);
             if self
-                .batch_for_size()
-                .is_some_and(|batch| self.mod_book_overlay(batch.width))
-                && let Some((_, filtering)) = self.mod_book_flags()
-                && let Some(book) = self.native_screen_book().cloned()
+                .recipe_book_frame()
+                .is_some_and(|frame| self.mod_book_overlay(lp, frame.size().0))
+                && let Some((_, filtering)) = self.mod_book_flags(lp)
+                && let Some(book) = self.native_screen_book(lp).cloned()
             {
                 self.request_custom_book_settings(
+                    lp,
                     &book,
                     mod_api::RecipeBookSettings {
                         open: false,
@@ -82,6 +88,7 @@ impl crate::game::ClientGame<'_> {
     }
     pub(super) fn consume_mod_book_overlay_entry(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         overlay_idx: Option<usize>,
         right: bool,
     ) -> bool {
@@ -89,19 +96,23 @@ impl crate::game::ClientGame<'_> {
             return false;
         };
         let placeable = self
-            .native_screen_menu()
+            .native_screen_menu(lp)
             .is_some_and(|menu| mod_api::RecipeBookLayout::declaring_mod(menu).is_some());
         if !right
             && placeable
             && let Some(idx) = overlay_idx
             && let Some(&source) = overlay.sources.get(idx)
         {
-            self.request_mod_book_recipe(overlay.recipe, source);
+            self.request_mod_book_recipe(lp, overlay.recipe, source);
             return true;
         }
         false
     }
-    pub(super) fn consume_mod_book_overlay(&mut self, right: bool) -> bool {
+    pub(super) fn consume_mod_book_overlay(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        right: bool,
+    ) -> bool {
         let Some(overlay) = &self.client.recipe_ui.0.custom.overlay else {
             return false;
         };
@@ -119,11 +130,12 @@ impl crate::game::ClientGame<'_> {
                 })
             })
             .flatten();
-        let _ = self.consume_mod_book_overlay_entry(hit, right);
+        let _ = self.consume_mod_book_overlay_entry(lp, hit, right);
         true
     }
     pub(in crate::game::client_side) fn install_mod_book_ghost(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         catalog: &sunrise_sim::recipe_book::placement_sync::CatalogIdentity,
         recipe: &sunrise_sim::recipe_book::placement_sync::ResourceId,
         display: &mod_api::RecipeBookDisplay,
@@ -148,10 +160,10 @@ impl crate::game::ClientGame<'_> {
             | mod_api::RecipeBookLayout::Smithing { result, .. } => Some(*result),
             mod_api::RecipeBookLayout::Mod => None,
         };
-        let base = self.native_screen_container_slot_base();
+        let base = self.native_screen_container_slot_base(lp);
         let fuel_empty = match layout.declaration() {
             mod_api::RecipeBookLayout::Furnace { fuel, .. } => {
-                self.slot_mut(base + usize::from(*fuel)).is_none()
+                self.slot_mut(lp, base + usize::from(*fuel)).is_none()
             }
             _ => true,
         };
@@ -168,17 +180,20 @@ impl crate::game::ClientGame<'_> {
             .collect();
         let menu = catalog.menu.as_str();
         if mod_api::__private::menu_listens(mod_api::HookId::RecipeBookGhost, menu) {
-            self.native_recipe_book_ghost(mod_api::__private::RecipeBookGhostCall {
-                menu,
-                recipe: recipe.as_str(),
-                display,
-                ghosts: &mut ghosts,
-            });
+            self.native_recipe_book_ghost(
+                lp,
+                mod_api::__private::RecipeBookGhostCall {
+                    menu,
+                    recipe: recipe.as_str(),
+                    display,
+                    ghosts: &mut ghosts,
+                },
+            );
         }
         let shown = shown_ghosts(
             base,
             ghosts,
-            |slot| self.native_screen_slot(usize::from(slot)).is_some(),
+            |slot| self.native_screen_slot(lp, usize::from(slot)).is_some(),
             |display| self.resolve_mod_book_declaration_slot(display),
         );
         self.client.recipe_ui.0.ghost = shown;

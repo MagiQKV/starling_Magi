@@ -16,14 +16,19 @@ pub(in crate::game) mod tests {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                crate::game::native_entity_refs::tests::resolve_parts(game).unwrap();
-                game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-                    game.motion,
-                    Vec3::ZERO,
-                ));
-                crate::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
-                game.server_set_acting_use(true);
-                let player = game.living(game.entity(20).unwrap()).unwrap();
+                let player = game.with_turn(|game, lp| {
+                    crate::game::native_entity_refs::tests::resolve_parts(game, lp).unwrap();
+                    game.hold_console_body(
+                        lp,
+                        Box::new(sunrise_sim::motion::PlayerMotion::new(
+                            game.motion,
+                            Vec3::ZERO,
+                        )),
+                    );
+                    crate::game::native_entity_refs::tests::bind_local_player(game, lp, 20, 123);
+                    game.server_set_acting_use(lp, true);
+                    game.living(lp, game.entity(lp, 20).unwrap()).unwrap()
+                });
                 test(game, &uses, player);
             });
         });

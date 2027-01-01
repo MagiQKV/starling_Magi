@@ -24,6 +24,18 @@ pub(in crate::game) fn sensor_signal(
     }
 }
 
+/// Derive block-entity `"id"` from the placed block state.
+fn with_block_entity_type(block: &str, nbt: &mut sunrise_core::nbt::Compound) {
+    use sunrise_core::nbt::Tag;
+    if let Some(declared) = sunrise_game_data::block_entity_types::type_for(block) {
+        nbt.insert("id".into(), Tag::String(declared.into()));
+        return;
+    }
+    if let Some(id) = sunrise_sim::lan::chunks::block_entity_type(block) {
+        nbt.insert("id".into(), Tag::String(id.into()));
+    }
+}
+
 impl LevelAccess for GameLevel<'_> {
     #[inline]
     fn infiniburn(&self) -> Option<&sunrise_world::level::data::BlockSet> {
@@ -224,10 +236,13 @@ impl LevelAccess for GameLevel<'_> {
             sunrise_world::fluid::FluidState::new(fluid, 8, false),
         )?
         .fluid;
-        let user = self
-            .api_level
-            .zip(user.entity_id)
-            .map(|(level, id)| mod_api::LivingRef::new(mod_api::EntityRef::new(level.epoch(), id)));
+        let user = self.api_level.zip(user.entity_id).and_then(|(level, id)| {
+            Some(mod_api::LivingRef::new(mod_api::EntityRef::new(
+                level.epoch(),
+                mod_api::EntityId::new(id)?,
+                mod_api::Incarnation::ENTITY,
+            )))
+        });
         let mut answer = None;
         self.native_can_place_liquid(pos, state, fluid, user, &mut answer);
         answer
@@ -967,22 +982,22 @@ impl LevelAccess for GameLevel<'_> {
         &self,
         ticks: &Ticks,
         preview: Option<&sunrise_world::level::PreviewBlocks>,
-        state: BlockStateId,
-        ground: BlockStateId,
-        ground_pos: BlockPos,
+        query: sunrise_world::level::SoilQuery,
         sustains: &mut Option<bool>,
     ) -> bool {
         let mut inert = false;
         let level = self.view(ticks).previewing(preview);
         super::native_hooks::LevelView::new(&level, self.world).native_can_sustain_plant(
             self.dimension,
-            state,
-            ground,
-            ground_pos,
+            query,
             sustains,
             &mut inert,
         );
         inert
+    }
+    #[inline]
+    fn asks_can_sustain_plant(&self) -> bool {
+        mod_api::__private::has_part_hook(mod_api::HookId::CanSustainPlant)
     }
     #[inline]
     fn asks_is_fertile(&self) -> bool {
@@ -1063,10 +1078,21 @@ impl LevelAccess for GameLevel<'_> {
         success
     }
     #[inline]
-    fn perform_bonemeal(&mut self, ticks: &mut Ticks, pos: BlockPos, state: BlockStateId) {
-        if self.native_authoritative {
-            self.native_perform_bonemeal(ticks, self.dimension, pos, state);
+    fn perform_bonemeal(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> Option<bool> {
+        use mod_api::HookId;
+        let listens = |hook| api_values::block_state::block_listens(hook, state);
+        if !listens(HookId::IsValidBonemealTarget) || !listens(HookId::PerformBonemeal) {
+            return None;
         }
+        Some(
+            self.native_authoritative
+                && self.native_perform_bonemeal(ticks, self.dimension, pos, state),
+        )
     }
     #[inline]
     fn before_fire_odds(
@@ -1206,8 +1232,10 @@ impl LevelAccess for GameLevel<'_> {
     #[inline]
     fn item_frame_analog_output(&self, pos: BlockPos, facing: Direction) -> Option<i32> {
         let mut frames = self
+            .bodies
             .item_frames
             .iter()
+            .map(|(_, f)| f)
             .filter(|f| f.pos == [pos.x, pos.y, pos.z] && f.facing == facing as u8);
         let frame = frames.next().filter(|_| frames.next().is_none())?;
         // ItemFrame.getAnalogOutput.
@@ -1245,7 +1273,7 @@ impl LevelAccess for GameLevel<'_> {
     }
     #[inline]
     fn day_time(&self) -> i64 {
-        self.world.day_time
+        self.day_time
     }
     #[inline]
     fn game_rules(&self) -> sunrise_world::level::GameRules {
@@ -1288,7 +1316,7 @@ impl LevelAccess for GameLevel<'_> {
         }
         let previous = self.world.block(pos.x, pos.y, pos.z);
         self.world
-            .set_with_notification(pos.x, pos.y, pos.z, state, false)
+            .set_watching(pos.x, pos.y, pos.z, state, false, self.sculk_watched)
             .ok()?;
         Some(previous)
     }
@@ -1298,6 +1326,7 @@ impl LevelAccess for GameLevel<'_> {
             && let Some(log) = &mut self.world.block_log
         {
             log.push((pos.x, pos.y, pos.z));
+            self.world.pend_block_change((pos.x, pos.y, pos.z));
         }
         // Vanilla's full chunk status, not the stricter simulation-ticket gate
         // used by the existing network log above. Independent of log presence.
@@ -1319,12 +1348,12 @@ impl LevelAccess for GameLevel<'_> {
         self.world.shape.max_y()
     }
     #[inline]
-    fn random(&mut self) -> &mut sunrise_core::random::LegacyRandom {
-        &mut self.world.random
+    fn random(&mut self) -> &mut sunrise_core::random::LevelRandom {
+        self.world.random.get_mut()
     }
     #[inline]
     fn game_time(&self) -> i64 {
-        self.world.game_time
+        self.game_time
     }
     #[inline]
     fn block_light(&self, pos: BlockPos) -> i32 {
@@ -1342,7 +1371,7 @@ impl LevelAccess for GameLevel<'_> {
     fn sun_angle(&self, _pos: BlockPos) -> f32 {
         self.environment
             .sample(&sunrise_level::environment::Sample {
-                day_time: self.world.day_time,
+                day_time: self.day_time,
                 ..Default::default()
             })
             .sun_angle
@@ -1440,9 +1469,10 @@ impl LevelAccess for GameLevel<'_> {
         };
         let carts = || self.cart_boxes.iter().filter(|b| hit(b)).count();
         let others = || {
-            self.crystals
+            self.bodies
+                .crystals
                 .iter()
-                .map(crate::game::dragon_common::Crystal::bounds)
+                .filter_map(|(key, _)| self.store.bounds(key))
                 .chain(self.trigger_hooks.iter().map(|&(bounds, _)| bounds))
                 .chain(self.trigger_extras.iter().copied())
                 .filter(|b| area.intersects(*b))
@@ -1585,16 +1615,48 @@ impl LevelAccess for GameLevel<'_> {
             return;
         };
         let name = &block.name;
+        with_block_entity_type(name, &mut nbt);
         let tag = Tag::Compound(nbt);
-        let previous = self.world.block_entities.get(&(pos.x, pos.y, pos.z));
+        let key = (pos.x, pos.y, pos.z);
+        let previous = self.world.block_entities.get(&key);
+        let previous_present = previous.is_some();
+        let previous_fits = previous.is_some_and(|existing| existing.fits(name));
         if let Some((key, entity)) =
             sunrise_sim::save::decode_block_entity_replacing(&tag, name, previous)
         {
-            self.world.block_entities.insert(key, entity);
+            let needs_loot = sunrise_sim::save::randomizable_container(&entity, name)
+                && tag.get("LootTable").is_some();
+            if previous_present && !previous_fits {
+                self.world.forget_block_entity_source(key);
+            }
+            if matches!(entity, BlockEntity::Sculk(_)) || !previous_fits {
+                self.world.block_entities.replace(key, entity);
+            } else {
+                self.world.block_entities.insert(key, entity);
+            }
             self.notify_block_entity_load_additional(key);
-            if tag.get("LootTable").is_some() {
+            if needs_loot {
                 self.emit(LevelEvent::ContainerLootTable { pos, tag });
             }
+        }
+    }
+    #[inline]
+    fn ensure_default_block_entity(&mut self, pos: BlockPos) {
+        let key = (pos.x, pos.y, pos.z);
+        let state = self.world.block(pos.x, pos.y, pos.z);
+        let Some(block) = self.registry.state(state) else {
+            return;
+        };
+        let incompatible = match self.world.block_entities.get(&key) {
+            Some(existing) if existing.fits(&block.name) => return,
+            Some(_) => true,
+            None => false,
+        };
+        if let Some(entity) = self.new_block_entity_for_state(state) {
+            if incompatible {
+                self.world.forget_block_entity_source(key);
+            }
+            self.world.block_entities.replace(key, entity);
         }
     }
     #[inline]
@@ -1631,5 +1693,131 @@ impl LevelAccess for GameLevel<'_> {
         {
             sulfur.waiting_countdown = -1;
         }
+    }
+}
+
+#[cfg(test)]
+mod placed_block_entity_type_tests {
+    use super::*;
+    use sunrise_core::nbt::{Compound, Tag};
+    use sunrise_level::containers::BlockEntity;
+
+    /// Build loot-only processor NBT with coordinates and no `id`.
+    fn loot_only() -> Compound {
+        Compound::from([
+            (
+                "LootTable".into(),
+                Tag::String("minecraft:archaeology/desert_well".into()),
+            ),
+            ("x".into(), Tag::Int(1)),
+            ("y".into(), Tag::Int(64)),
+            ("z".into(), Tag::Int(2)),
+        ])
+    }
+
+    /// ID-less placed block entity NBT takes the placed block's own type and keeps its loot table.
+    #[test]
+    fn a_loot_only_placed_block_entity_takes_the_blocks_type_and_keeps_its_table() {
+        let mut nbt = loot_only();
+        with_block_entity_type("minecraft:suspicious_sand", &mut nbt);
+        assert_eq!(
+            nbt.get(&"id".into()),
+            Some(&Tag::String("minecraft:brushable_block".into()))
+        );
+        let (pos, entity) = sunrise_sim::save::decode_block_entity_for_block(
+            &Tag::Compound(nbt),
+            "minecraft:suspicious_sand",
+        )
+        .expect("the brushable block entity decodes");
+        assert_eq!(pos, (1, 64, 2));
+        let BlockEntity::Brushable(brushable) = entity else {
+            panic!("not a brushable block entity")
+        };
+        assert_eq!(
+            brushable.loot_table,
+            Some(Tag::String("minecraft:archaeology/desert_well".into()))
+        );
+    }
+
+    /// A foreign processor `id` is overwritten with the newly placed block's own entity type.
+    #[test]
+    fn a_mismatched_processor_id_is_overwritten_with_the_placed_blocks_type() {
+        let mut nbt = loot_only();
+        nbt.insert("id".into(), Tag::String("minecraft:chest".into()));
+        with_block_entity_type("minecraft:suspicious_sand", &mut nbt);
+        assert_eq!(
+            nbt.get(&"id".into()),
+            Some(&Tag::String("minecraft:brushable_block".into()))
+        );
+        let (pos, entity) = sunrise_sim::save::decode_block_entity_for_block(
+            &Tag::Compound(nbt),
+            "minecraft:suspicious_sand",
+        )
+        .expect("the brushable block entity decodes despite the foreign processor id");
+        assert_eq!(pos, (1, 64, 2));
+        let BlockEntity::Brushable(brushable) = entity else {
+            panic!("not a brushable block entity")
+        };
+        assert_eq!(
+            brushable.loot_table,
+            Some(Tag::String("minecraft:archaeology/desert_well".into()))
+        );
+    }
+
+    /// A block with no block entity gets no id and still refuses a foreign id.
+    #[test]
+    fn a_block_without_a_block_entity_gets_none() {
+        let mut nbt = loot_only();
+        with_block_entity_type("minecraft:stone", &mut nbt);
+        assert_eq!(nbt.get(&"id".into()), None);
+
+        let mut foreign = loot_only();
+        foreign.insert("id".into(), Tag::String("minecraft:chest".into()));
+        with_block_entity_type("minecraft:stone", &mut foreign);
+        assert!(
+            sunrise_sim::save::decode_block_entity_for_block(
+                &Tag::Compound(foreign),
+                "minecraft:stone",
+            )
+            .is_none()
+        );
+    }
+
+    /// Empty `clear`-modifier NBT decodes as the block's default brushable block entity.
+    #[test]
+    fn an_empty_placed_block_entity_decodes_as_default_brushable() {
+        let mut nbt = Compound::from([
+            ("x".into(), Tag::Int(1)),
+            ("y".into(), Tag::Int(64)),
+            ("z".into(), Tag::Int(2)),
+        ]);
+        with_block_entity_type("minecraft:suspicious_gravel", &mut nbt);
+        let (_, entity) = sunrise_sim::save::decode_block_entity_for_block(
+            &Tag::Compound(nbt),
+            "minecraft:suspicious_gravel",
+        )
+        .expect("the brushable block entity decodes");
+        let BlockEntity::Brushable(brushable) = entity else {
+            panic!("not a brushable block entity")
+        };
+        assert_eq!(brushable.loot_table, None);
+    }
+
+    /// Copper chests derive `minecraft:chest` even when processor NBT carries a foreign `id`.
+    #[test]
+    fn a_copper_chest_derives_chest_entity_type() {
+        let mut nbt = loot_only();
+        nbt.insert("id".into(), Tag::String("minecraft:brushable_block".into()));
+        with_block_entity_type("minecraft:waxed_oxidized_copper_chest", &mut nbt);
+        assert_eq!(
+            nbt.get(&"id".into()),
+            Some(&Tag::String("minecraft:chest".into()))
+        );
+        let (_, entity) = sunrise_sim::save::decode_block_entity_for_block(
+            &Tag::Compound(nbt),
+            "minecraft:waxed_oxidized_copper_chest",
+        )
+        .expect("copper chest decodes");
+        assert!(matches!(entity, BlockEntity::Chest(slots) if slots.len() == 27));
     }
 }

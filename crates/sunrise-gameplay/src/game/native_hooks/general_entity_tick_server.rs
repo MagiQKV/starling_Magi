@@ -5,23 +5,46 @@ use mod_api::{
 };
 use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::{
-    commands_common::{Target, entity_pitch},
+    commands_common::{Target, entity_key_of, entity_pitch},
     general::GeneralRow,
     transactions::OpenTransactions,
 };
 use sunrise_sim::lan::playerdata::ints_uuid;
+use sunrise_sim::store::base::EntityBase;
 
 pub(in crate::game) struct ResidentGeneralRow<'a> {
     pub(in crate::game) row: &'a mut GeneralRow,
+    pub(in crate::game) base: &'a EntityBase,
+    pub(in crate::game) staged_velocity: &'a mut Option<Vec3>,
+    pub(in crate::game) staged_rotation: &'a mut Option<[f32; 2]>,
+    pub(in crate::game) staged_reset_fall_distance: &'a mut bool,
     pub(in crate::game) journal: &'a mut OpenTransactions,
+    pub(in crate::game) level: sunrise_gameplay_common::game::transactions::LevelKey,
     pub(in crate::game) kind: &'a str,
 }
 
 pub struct GeneralTickAccess<'g, 'w, 'k> {
-    pub game: &'g mut crate::game::ServerGame<'w>,
+    pub at: crate::game::server_side::ServerAt<'g, 'w>,
     pub subject: EntityRef,
     pub kind: &'k str,
     pub kind_key: Option<mod_api::EntityTypeKey>,
+}
+
+impl<'g, 'w, 'k> GeneralTickAccess<'g, 'w, 'k> {
+    pub fn new(
+        lp: &'g mut crate::game::server_side::ServerTurn,
+        game: &'g mut crate::game::ServerGame<'w>,
+        subject: EntityRef,
+        kind: &'k str,
+        kind_key: Option<mod_api::EntityTypeKey>,
+    ) -> Self {
+        Self {
+            at: crate::game::server_side::ServerAt { g: game, lp },
+            subject,
+            kind,
+            kind_key,
+        }
+    }
 }
 
 /// The authoritative tick of one general entity row of type `kind`
@@ -41,30 +64,60 @@ impl EntityServerAccess for GeneralTickAccess<'_, '_, '_> {
     }
 
     fn with_view(&mut self, call: &mut dyn FnMut(EntitySubjectView<'_>)) {
-        if !self.game.is_logical_server()
-            || self.game.native_lifecycle.epoch() != Some(self.subject.epoch())
+        if !self.at.g.is_logical_server()
+            || self.at.g.native_lifecycle.epoch() != Some(self.subject.epoch())
             || self
-                .game
+                .at
+                .lp
+                .common
+                .lv
                 .persist
-                .removals
-                .contains(&Target::General(self.subject.id()))
+                .contains_removal(&Target::General(self.subject.id().get()))
         {
             return;
         }
-        let common = &mut self.game.common;
-        let Some(row) = common.entities.general.row_mut(self.subject.id()) else {
+        let level =
+            sunrise_gameplay_common::game::transactions::LevelKey::of(&self.at.lp.common.lv);
+        let Some(key) = entity_key_of(&self.at.lp.common.lv.store, self.subject.id().get()) else {
             return;
         };
+        let common = &mut self.at.g.common;
+        let lv = &mut self.at.lp.common.lv;
+        let (Some(row), Some(base)) = (lv.bodies.general.get_mut(key), lv.store.base(key)) else {
+            return;
+        };
+        let mut staged_velocity = None;
+        let mut staged_rotation = None;
+        let mut staged_reset_fall_distance = false;
         let mut data = ResidentGeneralRow {
             row,
+            base,
+            staged_velocity: &mut staged_velocity,
+            staged_rotation: &mut staged_rotation,
+            staged_reset_fall_distance: &mut staged_reset_fall_distance,
             journal: &mut common.transactions,
+            level,
             kind: self.kind,
         };
         call(EntitySubjectView::new(self.subject, &mut data));
+        if staged_velocity.is_some() || staged_rotation.is_some() || staged_reset_fall_distance {
+            let mut edit = self.at.g.edit_server(self.at.lp);
+            if let Some((mut actor, _)) = edit.turn_view(key) {
+                if let Some(velocity) = staged_velocity {
+                    actor.set_velocity(velocity);
+                }
+                if let Some([yaw, pitch]) = staged_rotation {
+                    actor.set_rotation(yaw, pitch);
+                }
+                if staged_reset_fall_distance {
+                    actor.set_fall_distance(0.0);
+                }
+            }
+        }
     }
 
     fn host(&mut self) -> &mut dyn ServerHost {
-        self.game
+        &mut self.at
     }
 
     fn with_current_transaction_scope(
@@ -75,7 +128,8 @@ impl EntityServerAccess for GeneralTickAccess<'_, '_, '_> {
         ),
     ) -> Result<(), mod_api::TransactionUnavailable> {
         let frame = self
-            .game
+            .at
+            .g
             .current_storage_frame()
             .ok_or(mod_api::TransactionUnavailable)?;
         frame.lend(|tx| callback(self, tx));
@@ -90,17 +144,19 @@ impl EntityServerAccess for GeneralTickAccess<'_, '_, '_> {
         ) -> bool,
     ) -> Result<bool, mod_api::TransactionScopeError> {
         let (subject, kind, kind_key) = (self.subject, self.kind, self.kind_key);
-        self.game
-            .scoped_storage(|game, tx| {
-                let mut child = GeneralTickAccess {
-                    game,
-                    subject,
-                    kind,
-                    kind_key,
-                };
+        self.at
+            .g
+            .scoped_storage(&mut *self.at.lp, |game, lp, tx| {
+                let mut child = GeneralTickAccess::new(lp, game, subject, kind, kind_key);
                 callback(&mut child, tx).then_some(())
             })
             .map(|settled| settled.is_some())
+    }
+}
+
+impl ResidentGeneralRow<'_> {
+    fn velocity(&self) -> Vec3 {
+        (*self.staged_velocity).unwrap_or(self.base.velocity)
     }
 }
 
@@ -109,18 +165,12 @@ impl ResidentGeneralEntity for ResidentGeneralRow<'_> {
         self.kind
     }
     fn position(&self) -> [f64; 3] {
-        [
-            self.row.core.position.x,
-            self.row.core.position.y,
-            self.row.core.position.z,
-        ]
+        let p = self.base.position();
+        [p.x, p.y, p.z]
     }
     fn delta_movement(&self) -> [f64; 3] {
-        [
-            self.row.core.velocity.x,
-            self.row.core.velocity.y,
-            self.row.core.velocity.z,
-        ]
+        let v = self.velocity();
+        [v.x, v.y, v.z]
     }
     fn rotation(&self) -> [f32; 2] {
         self.row.rotation
@@ -132,27 +182,40 @@ impl ResidentGeneralEntity for ResidentGeneralRow<'_> {
         if !velocity.iter().all(|v| v.is_finite()) {
             return false;
         }
-        if let Some(kept) = self.journal.journal_general_entity(self.row.core.join) {
-            kept.velocity.get_or_insert(self.row.core.velocity);
+        let current = self.velocity();
+        if let Some(kept) = self
+            .journal
+            .journal_general_entity(self.level, self.base.key())
+        {
+            kept.velocity.get_or_insert(current);
         }
-        self.row.core.velocity = Vec3::new(velocity[0], velocity[1], velocity[2]);
+        *self.staged_velocity = Some(Vec3::new(velocity[0], velocity[1], velocity[2]));
         true
     }
     fn set_rotation(&mut self, yaw: f32, pitch: f32) -> bool {
         if !yaw.is_finite() || !pitch.is_finite() {
             return false;
         }
-        if let Some(kept) = self.journal.journal_general_entity(self.row.core.join) {
+        if let Some(kept) = self
+            .journal
+            .journal_general_entity(self.level, self.base.key())
+        {
             kept.rotation.get_or_insert(self.row.rotation);
         }
-        self.row.rotation = [yaw, entity_pitch(pitch)];
+        let rotation = [yaw, entity_pitch(pitch)];
+        self.row.rotation = rotation;
+        *self.staged_rotation = Some(rotation);
         true
     }
     fn reset_fall_distance(&mut self) {
-        if let Some(kept) = self.journal.journal_general_entity(self.row.core.join) {
+        if let Some(kept) = self
+            .journal
+            .journal_general_entity(self.level, self.base.key())
+        {
             kept.fall_distance.get_or_insert(self.row.fall_distance);
         }
         self.row.fall_distance = 0.0;
+        *self.staged_reset_fall_distance = true;
     }
 }
 
@@ -161,16 +224,12 @@ impl crate::game::ServerGame<'_> {
     /// lending its live row sequentially with `ServerHost`.
     pub(crate) fn tick_general_row_scoped(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         kind: &str,
         kind_key: Option<mod_api::EntityTypeKey>,
         subject: mod_api::EntityRef,
     ) {
-        let mut access = GeneralTickAccess {
-            game: self,
-            subject,
-            kind,
-            kind_key,
-        };
+        let mut access = GeneralTickAccess::new(lp, self, subject, kind, kind_key);
         native_general_entity_tick(mod_api::__private::GeneralEntityTickCall {
             kind,
             subject: EntityServerScope::new(&mut access),

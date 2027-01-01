@@ -13,13 +13,17 @@ const RADIUS: i32 = 2;
 const ROUNDS: u64 = 4;
 
 impl crate::game::ServerGame<'_> {
-    pub(super) fn hot_chunks(&mut self, recorder: &mut Recorder) -> Result<()> {
+    pub(super) fn hot_chunks(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        recorder: &mut Recorder,
+    ) -> Result<()> {
         if !recorder.wants("chunk.") {
             return Ok(());
         }
         // Terrain with something to encode: layers under the floor, seeded ores in them, and the
         // hopper rows as block entities with items.
-        self.hot_level(7, RADIUS)?;
+        self.hot_level(lp, 7, RADIUS)?;
         let mut places = LegacyRandom::new(7);
         for cx in -RADIUS..=RADIUS {
             for cz in -RADIUS..=RADIUS {
@@ -27,27 +31,33 @@ impl crate::game::ServerGame<'_> {
                 for (low, high, block) in
                     [(0, 39, "deepslate"), (40, 59, "stone"), (60, 62, "dirt")]
                 {
-                    self.hot_command(&format!(
-                        "fill {x} {low} {z} {} {high} {} minecraft:{block}",
-                        x + 15,
-                        z + 15
-                    ))?;
+                    self.hot_command(
+                        lp,
+                        &format!(
+                            "fill {x} {low} {z} {} {high} {} minecraft:{block}",
+                            x + 15,
+                            z + 15
+                        ),
+                    )?;
                 }
                 for _ in 0..96 {
                     let ore = ["coal_ore", "iron_ore", "copper_ore", "gravel"]
                         [places.next_int_bound(4)? as usize];
                     // A place drawn twice with the same ore changes nothing, which the command
                     // reports as a failure.
-                    self.run_command_quietly(&format!(
-                        "setblock {} {} {} minecraft:{ore}",
-                        x + places.next_int_bound(16)?,
-                        places.next_int_bound(FLOOR)?,
-                        z + places.next_int_bound(16)?
-                    ));
+                    self.run_command_quietly(
+                        lp,
+                        &format!(
+                            "setblock {} {} {} minecraft:{ore}",
+                            x + places.next_int_bound(16)?,
+                            places.next_int_bound(FLOOR)?,
+                            z + places.next_int_bound(16)?
+                        ),
+                    );
                 }
             }
         }
-        self.hot_hoppers(128, RADIUS)?;
+        self.hot_hoppers(lp, 128, RADIUS)?;
         let registry = self.common.pack.assets.registry;
         let mut keys: Vec<(i32, i32)> = (-RADIUS..=RADIUS)
             .flat_map(|x| (-RADIUS..=RADIUS).map(move |z| (x, z)))
@@ -55,7 +65,7 @@ impl crate::game::ServerGame<'_> {
         keys.sort_unstable();
         let chunks: Vec<_> = keys
             .iter()
-            .filter_map(|key| self.common.world.chunks.get(key).cloned())
+            .filter_map(|key| lp.common.lv.world.chunks.get(key).cloned())
             .collect();
         let operations = ROUNDS * chunks.len() as u64;
         let mut saved = Vec::new();
@@ -66,7 +76,7 @@ impl crate::game::ServerGame<'_> {
             let mut written = 0;
             for _ in 0..ROUNDS {
                 saved.clear();
-                for chunk in self.with_entities(&chunks) {
+                for chunk in self.with_entities(lp, &chunks) {
                     let root = save::encode(
                         &chunk,
                         registry,

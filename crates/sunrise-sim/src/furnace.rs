@@ -3,9 +3,17 @@
 use crate::{
     containers::{Furnace, recipe_used_key},
     crafting::Recipes,
-    items::{ItemStack, Items},
+    items::{ItemStack, Items, item_max_stack},
 };
-use sunrise_items::item_data::cooking_fuel::{self, CookingFuel};
+use sunrise_core::identifier::Identifier;
+use sunrise_items::item_data::cooking_fuel::{self, CookingFuel, Resolvable};
+use sunrise_world::loot::{
+    access::{LootCx, LootItems},
+    bind::LootGeneration,
+    providers::{eval_cooking_fuel, eval_cooking_speed, eval_float, eval_int},
+    tree::CookingFuelId,
+    visit::VisitStack,
+};
 use sunrise_world::native_load_context::LoopContext;
 
 /// The furnace methods that read the recipes.
@@ -93,7 +101,7 @@ impl FurnaceCooking for Furnace {
                 match recipes.cook(context, self.kind.recipe_type(), input) {
                     None => CookAction::None,
                     Some(recipe) => {
-                        let max = items.get(&recipe.result.item).map_or(64, |i| i.max_stack);
+                        let max = item_max_stack(items, &recipe.result);
                         if self.items[2].as_ref().is_none_or(|out| {
                             out.same_item_same_components(&recipe.result)
                                 && out.count + recipe.result.count <= max
@@ -234,42 +242,42 @@ impl FurnaceTick<'_> {
     }
 }
 
-/// Loot conditions in `BaseContainerBlockEntity.getLootContext`: the live
-/// furnace's block state and container, its centre as origin, no entity or tool.
-pub struct FurnaceConditions<'a> {
-    pub world: &'a dyn crate::advancements::World,
-    pub pos: [i32; 3],
+/// `getBurnDuration` and `getSpeedMultiplier` of a named K-P1 cooking fuel on one visit stack and the pass loan's stream, with the safe getters' `0` and `1.0` on a failure.
+pub fn named_fuel_values<I: LootItems>(
+    loot: &LootGeneration,
+    fuel: CookingFuelId,
+    cx: &mut LootCx<'_, '_, I>,
+) -> (i32, f32) {
+    let mut visit = VisitStack::default();
+    let burn = eval_cooking_fuel(loot, fuel, cx, &mut visit).unwrap_or(0);
+    let speed = eval_cooking_speed(loot, fuel, cx, &mut visit).unwrap_or(1.0);
+    (burn, speed)
 }
 
-impl<'v> crate::providers::ConditionContext<'v> for FurnaceConditions<'v> {
-    fn named(&self, id: &str) -> Option<std::borrow::Cow<'v, serde_json::Value>> {
-        self.world
-            .predicate(&crate::advancements::full(id))
-            .map(std::borrow::Cow::Borrowed)
-    }
-
-    fn valid(&self, condition: &serde_json::Value) -> bool {
-        crate::advancements::references_valid(condition, self.world)
-    }
-
-    fn leaf(&mut self, condition: &serde_json::Value) -> bool {
-        use crate::advancements as adv;
-        let context = adv::Entities {
-            this: None,
-            target: None,
-            interacting: None,
-            tool: None,
-            event_block: self
-                .world
-                .block_state(self.pos)
-                .map(|state| adv::BlockEvent {
-                    state,
-                    block_entity: Some(self.pos),
-                }),
-            origin: self.pos.map(|axis| f64::from(axis) + 0.5),
-        };
-        condition.is_null() || adv::condition_leaf(condition, &context, self.world)
-    }
+/// The same getters for a stack's `cooking_fuel` component, each field a constant or the named provider it references; an unknown name takes the failure default.
+pub fn stack_fuel_values<I: LootItems>(
+    loot: &LootGeneration,
+    fuel: &CookingFuel,
+    cx: &mut LootCx<'_, '_, I>,
+) -> (i32, f32) {
+    let mut visit = VisitStack::default();
+    let burn = match &fuel.burn_time {
+        Resolvable::Constant(value) => *value,
+        Resolvable::Reference(key) => Identifier::parse(key)
+            .ok()
+            .and_then(|id| loot.int_provider_id(&id))
+            .and_then(|id| eval_int(loot, id, cx, &mut visit).ok())
+            .unwrap_or(0),
+    };
+    let speed = match &fuel.speed_multiplier {
+        Resolvable::Constant(value) => *value,
+        Resolvable::Reference(key) => Identifier::parse(key)
+            .ok()
+            .and_then(|id| loot.float_provider_id(&id))
+            .and_then(|id| eval_float(loot, id, cx, &mut visit).ok())
+            .unwrap_or(1.0),
+    };
+    (burn, speed)
 }
 
 fn total_time(time: u32, speed: f32) -> i32 {
@@ -281,28 +289,235 @@ fn total_time(time: u32, speed: f32) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        containers::FurnaceKind,
+mod loot_fixture {
+    use serde_json::Value;
+    use std::{collections::HashMap, sync::Arc};
+    use sunrise_core::{geometry::Vec3, identifier::Identifier, position::BlockPos};
+    use sunrise_game_data::tags::{TagGeneration, TagSources};
+    use sunrise_items::{
         items::Items,
-        providers::{Evaluation, Providers},
+        loot_caps::{ItemCaps, ItemRegistries},
     };
-    use sunrise_core::random::{LegacyRandom, LevelRandom};
+    use sunrise_world::loot::access::{
+        BlockFacts, BlockPropertyKind, ClockLayout, ClockValues, EnvAttr, EnvValue, HolderSetRef,
+        LevelFacts, LootBlockDefinition, LootCx, LootEffects, LootError, LootFacts, LootLevelReads,
+        LootNbtRead, LootOps, MapId, MapSpec, ParamSet, WeatherFacts,
+    };
+    use sunrise_world::loot::bind::{
+        GenerationSources, LootGeneration, LootRegistry, NamedFamily, NamedValues,
+    };
+    use sunrise_world::loot::kinds::RegistryKind;
+    use sunrise_world::loot::roll_random::RollRandom;
+    use sunrise_world::rows::{BlockRow, RegistryRows, RowRegistry};
+
+    struct NoRows;
+
+    impl RegistryRows for NoRows {
+        fn row(&self, _registry: RowRegistry, _id: &Identifier) -> Option<u32> {
+            None
+        }
+
+        fn has_tag(&self, _registry: RowRegistry, _tag: &Identifier, _row: u32) -> bool {
+            false
+        }
+    }
+
+    struct Sources<'g>(&'g TagGeneration);
+
+    impl GenerationSources for Sources<'_> {
+        fn rows(&self) -> &dyn RegistryRows {
+            self.0
+        }
+
+        fn has_entry(&self, _registry: RegistryKind, _id: &Identifier) -> bool {
+            false
+        }
+
+        fn has_tag(&self, _registry: RegistryKind, _tag: &Identifier) -> bool {
+            false
+        }
+
+        fn has_row_tag(&self, _registry: RowRegistry, _tag: &Identifier) -> bool {
+            false
+        }
+
+        fn has_param_set(&self, _id: &Identifier) -> bool {
+            false
+        }
+
+        fn registered(&self) -> Option<&dyn LootRegistry> {
+            None
+        }
+    }
+
+    struct Definition(Identifier);
+
+    impl LootBlockDefinition for Definition {
+        fn id(&self) -> &Identifier {
+            &self.0
+        }
+
+        fn property(&self, _name: &str) -> Option<BlockPropertyKind<'_>> {
+            None
+        }
+    }
+
+    struct Reads {
+        level: Identifier,
+        clocks: ClockValues,
+        definition: Definition,
+    }
+
+    impl LootLevelReads for Reads {
+        fn level(&self) -> LevelFacts<'_> {
+            LevelFacts {
+                id: &self.level,
+                game_time: 0,
+                day_time: 0,
+            }
+        }
+
+        fn clocks(&self) -> &ClockValues {
+            &self.clocks
+        }
+
+        fn weather(&self) -> WeatherFacts {
+            WeatherFacts::default()
+        }
+
+        fn block(&self, _at: BlockPos) -> BlockFacts<'_> {
+            BlockFacts {
+                block: BlockRow(0),
+                properties: &[],
+                definition: &self.definition,
+                entity: None,
+            }
+        }
+
+        fn biome_in(&self, _at: BlockPos, _set: HolderSetRef) -> bool {
+            false
+        }
+
+        fn env(&self, _attr: EnvAttr, _at: Vec3) -> EnvValue {
+            EnvValue::Bool(false)
+        }
+
+        fn storage(&self, _id: &Identifier) -> Option<&dyn LootNbtRead> {
+            None
+        }
+
+        fn score(&self, _holder: &str, _objective: &str) -> Option<i32> {
+            None
+        }
+    }
+
+    struct NoEffects;
+
+    impl LootEffects for NoEffects {
+        fn nearest_structure(
+            &mut self,
+            _tag: HolderSetRef,
+            _from: BlockPos,
+            _radius: i32,
+            _skip_known: bool,
+        ) -> Option<BlockPos> {
+            None
+        }
+
+        fn create_map(&mut self, _spec: MapSpec) -> Result<MapId, LootError> {
+            Ok(MapId(0))
+        }
+    }
+
+    pub(super) struct LootFixture {
+        tags: TagGeneration,
+        loot: LootGeneration,
+    }
+
+    impl LootFixture {
+        pub(super) fn new(named_values: &[(NamedFamily, &str, Value)]) -> Self {
+            let tags = TagGeneration::bind(&NoRows, &TagSources::default());
+            let mut named = NamedValues::default();
+            for (family, name, value) in named_values {
+                named.insert(*family, &Identifier::parse(name).unwrap(), value.clone());
+            }
+            let loot = LootGeneration::bind(&named, &Sources(&tags)).unwrap();
+            Self { tags, loot }
+        }
+
+        pub(super) fn with_cx<R>(
+            &self,
+            stream: &mut dyn RollRandom,
+            run: impl FnOnce(&LootGeneration, &mut LootCx<'_, '_, ItemCaps<'_>>) -> R,
+        ) -> R {
+            let items = Items::for_tests(HashMap::new());
+            let registries = ItemRegistries::bind(&self.tags);
+            let caps = ItemCaps::new(&items, &registries);
+            let layout = ClockLayout::builtin();
+            let totals: Arc<[i64]> = layout.ids().map(|_| 0).collect();
+            let reads = Reads {
+                level: Identifier::parse("test:level").unwrap(),
+                clocks: ClockValues::new(layout, totals).unwrap(),
+                definition: Definition(Identifier::parse("test:block").unwrap()),
+            };
+            let facts = LootFacts {
+                set: ParamSet::default(),
+                origin: None,
+                this: None,
+                interacting: None,
+                target: None,
+                attacker: None,
+                direct_attacker: None,
+                last_damage_player: None,
+                damage: None,
+                tool: None,
+                tool_extra: None,
+                explosion_radius: None,
+                block: None,
+                enchantment_level: None,
+                enchantment_active: None,
+                container: None,
+                luck: 0.0,
+            };
+            let mut effects = NoEffects;
+            let mut cx = LootCx {
+                ops: LootOps {
+                    facts: &facts,
+                    reads: &reads,
+                    items: &caps,
+                    dynamic: None,
+                    effects: &mut effects,
+                },
+                stream,
+            };
+            run(&self.loot, &mut cx)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loot_fixture::LootFixture;
+    use super::*;
+    use crate::{containers::FurnaceKind, items::Items};
+    use serde_json::json;
+    use sunrise_core::random::{LegacyRandom, RandomSource};
+    use sunrise_world::loot::bind::NamedFamily;
 
     pub(super) fn tick(
         furnace: &mut Furnace,
         context: &LoopContext,
         recipes: &Recipes,
         items: &Items,
-        providers: &Providers,
+        loot: &LootFixture,
         drops: &mut Vec<ItemStack>,
         remainder: &dyn Fn(&ItemStack) -> Option<ItemStack>,
     ) -> Option<bool> {
         let was_lit = furnace.count_down_burn();
-        let plan = furnace.prepare_tick(context, recipes, items, was_lit, |fuel| {
-            Evaluation::new(providers, &mut LevelRandom::for_level(LegacyRandom::new(0)))
-                .cooking_fuel(fuel, &mut |_: &serde_json::Value| false)
+        let plan = loot.with_cx(&mut LegacyRandom::new(0), |generation, cx| {
+            furnace.prepare_tick(context, recipes, items, was_lit, |fuel| {
+                stack_fuel_values(generation, fuel, cx)
+            })
         });
         plan.apply(furnace, drops, remainder).lit
     }
@@ -333,7 +548,7 @@ mod tests {
     /// A data root holding one recipe, `test:ore` into `test:ingot`, and an item table
     /// with two fuels: `test:coal` (no remainder) and `test:cell` (a content mod's item
     /// that leaves `test:husk`). The folder is gone when this returns.
-    pub(super) fn data(name: &str) -> (Items, Recipes, Providers) {
+    pub(super) fn data(name: &str) -> (Items, Recipes, LootFixture) {
         let root =
             std::env::temp_dir().join(format!("sunrise-furnace-{name}-{}", std::process::id(),));
         let _ = fs::remove_dir_all(&root);
@@ -343,16 +558,19 @@ mod tests {
             br#"{"type":"minecraft:smelting","ingredient":"test:ore","result":{"id":"test:ingot"}}"#,
         )
         .unwrap();
-        fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
-        let fuel_component =
-            r#"{"minecraft:cooking_fuel": {"burn_time": 200, "speed_multiplier": 1.0}}"#;
-        fs::write(
-            root.join("items.json"),
-            format!(
-                r#"{{"test:ore": {{}}, "test:ingot": {{}}, "test:coal": {fuel_component}, "test:cell": {fuel_component}, "test:husk": {{}}}}"#
-            ),
-        )
-        .unwrap();
+        let stackable = json!({"minecraft:max_stack_size": 64});
+        let fuel_component = json!({
+            "minecraft:max_stack_size": 64,
+            "minecraft:cooking_fuel": {"burn_time": 200, "speed_multiplier": 1.0}
+        });
+        let table = json!({
+            "test:ore": stackable,
+            "test:ingot": stackable,
+            "test:coal": fuel_component,
+            "test:cell": fuel_component,
+            "test:husk": stackable,
+        });
+        fs::write(root.join("items.json"), table.to_string()).unwrap();
         fs::write(
             root.join(sunrise_items::items::MOD_CRAFT_REMAINDERS),
             r#"{"test:cell": "test:husk"}"#,
@@ -367,14 +585,13 @@ mod tests {
             &crate::test_resources::server_load(),
         )
         .unwrap();
-        let providers = Providers::load(&root);
         let _ = fs::remove_dir_all(&root);
-        (items, recipes, providers)
+        (items, recipes, LootFixture::new(&[]))
     }
 
     #[test]
     fn loaded_totals_survive_until_actual_completion() {
-        let (items, recipes, providers) = data("loaded-total");
+        let (items, recipes, loot) = data("loaded-total");
         let context = crate::test_resources::server_loop_context();
         assert_eq!(
             recipes
@@ -404,15 +621,9 @@ mod tests {
                 let mut drops = Vec::new();
                 assert!(!f.idle());
                 assert_eq!(
-                    tick(
-                        &mut f,
-                        context,
-                        &recipes,
-                        &items,
-                        &providers,
-                        &mut drops,
-                        &|s| { crate::crafting::CraftingRemainder::crafting_remainder(&items, s) }
-                    ),
+                    tick(&mut f, context, &recipes, &items, &loot, &mut drops, &|s| {
+                        crate::crafting::CraftingRemainder::crafting_remainder(&items, s)
+                    }),
                     None
                 );
                 assert!(drops.is_empty());
@@ -450,7 +661,7 @@ mod tests {
 
     #[test]
     fn cooking_requires_output_components_and_capacity() {
-        let (items, recipes, providers) = data("output-components");
+        let (items, recipes, loot) = data("output-components");
         let context = crate::test_resources::server_loop_context();
         let mut different = ItemStack::new("test:ingot", 1);
         different.data_mut().custom_name = Some(sunrise_core::nbt::Tag::String("Cold".into()));
@@ -485,15 +696,9 @@ mod tests {
             );
             let mut drops = Vec::new();
             assert_eq!(
-                tick(
-                    &mut f,
-                    context,
-                    &recipes,
-                    &items,
-                    &providers,
-                    &mut drops,
-                    &|s| { crate::crafting::CraftingRemainder::crafting_remainder(&items, s) }
-                ),
+                tick(&mut f, context, &recipes, &items, &loot, &mut drops, &|s| {
+                    crate::crafting::CraftingRemainder::crafting_remainder(&items, s)
+                }),
                 eligible.then_some(true),
                 "output {before:?}"
             );
@@ -501,15 +706,9 @@ mod tests {
             if eligible {
                 assert!(f.items[1].is_none());
                 for _ in 1..200 {
-                    tick(
-                        &mut f,
-                        context,
-                        &recipes,
-                        &items,
-                        &providers,
-                        &mut drops,
-                        &|s| crate::crafting::CraftingRemainder::crafting_remainder(&items, s),
-                    );
+                    tick(&mut f, context, &recipes, &items, &loot, &mut drops, &|s| {
+                        crate::crafting::CraftingRemainder::crafting_remainder(&items, s)
+                    });
                 }
                 assert_eq!(f.items[0].as_ref().unwrap().count, 2);
                 assert_eq!(
@@ -530,7 +729,7 @@ mod tests {
     /// isn't idle and does change.
     #[test]
     fn an_idle_furnace_tick_changes_nothing() {
-        let (items, recipes, providers) = data("idle");
+        let (items, recipes, loot) = data("idle");
         let stack = |id: &str| Some(ItemStack::new(id, 1));
         let furnace = |input, fuel, output| Furnace {
             kind: FurnaceKind::Furnace,
@@ -558,7 +757,7 @@ mod tests {
                 crate::test_resources::server_loop_context(),
                 &recipes,
                 &items,
-                &providers,
+                &loot,
                 &mut drops,
                 &|s| crate::crafting::CraftingRemainder::crafting_remainder(&items, s),
             );
@@ -575,7 +774,7 @@ mod tests {
                 crate::test_resources::server_loop_context(),
                 &recipes,
                 &items,
-                &providers,
+                &loot,
                 &mut Vec::new(),
                 &|s| crate::crafting::CraftingRemainder::crafting_remainder(&items, s),
             ),
@@ -586,8 +785,7 @@ mod tests {
 
     /// A furnace with `fuel` x `count` burning `test:ore` into `test:ingot` ([`data`]).
     fn burn(fuel: &str, count: u32) -> (Furnace, Vec<ItemStack>) {
-        let (items, recipes, providers) =
-            data(&format!("remainder-{}-{count}", fuel.replace(':', "-")));
+        let (items, recipes, loot) = data(&format!("remainder-{}-{count}", fuel.replace(':', "-")));
         let mut furnace = Furnace {
             kind: FurnaceKind::Furnace,
             items: [
@@ -608,7 +806,7 @@ mod tests {
             crate::test_resources::server_loop_context(),
             &recipes,
             &items,
-            &providers,
+            &loot,
             &mut drops,
             &|s| crate::crafting::CraftingRemainder::crafting_remainder(&items, s),
         );
@@ -646,6 +844,73 @@ mod tests {
         let (furnace, drops) = burn("test:coal", 2);
         assert_eq!(fuel_slot(&furnace), Some(("test:coal", 1)));
         assert!(drops.is_empty());
+    }
+
+    fn referenced_fuel() -> LootFixture {
+        LootFixture::new(&[
+            (
+                NamedFamily::Predicate,
+                "test:always",
+                json!({"type": "minecraft:random_chance", "chance": 1.0}),
+            ),
+            (
+                NamedFamily::IntProvider,
+                "test:burn",
+                json!({"type": "minecraft:conditional", "condition": "test:always", "on_true": 300, "on_false": 50}),
+            ),
+            (
+                NamedFamily::FloatProvider,
+                "test:speed",
+                json!({"type": "minecraft:conditional", "condition": "test:always", "on_true": 2.0, "on_false": 0.5}),
+            ),
+            (
+                NamedFamily::CookingFuel,
+                "test:fuel",
+                json!({"burn_time": "test:burn", "speed_multiplier": "test:speed"}),
+            ),
+        ])
+    }
+
+    /// PR-1: `cooking_fuel` with a nested reference predicate on a `&mut dyn RollRandom` pass loan.
+    #[test]
+    fn a_named_fuel_resolves_its_nested_predicate_on_the_pass_loan() {
+        let loot = referenced_fuel();
+        let mut pass = LegacyRandom::new(7);
+        let values = loot.with_cx(&mut pass, |generation, cx| {
+            let fuel = generation
+                .cooking_fuel_id(&Identifier::parse("test:fuel").unwrap())
+                .unwrap();
+            named_fuel_values(generation, fuel, cx)
+        });
+        assert_eq!(values, (300, 2.0));
+        let mut expected = LegacyRandom::new(7);
+        RandomSource::next_float(&mut expected);
+        RandomSource::next_float(&mut expected);
+        assert_eq!(
+            RandomSource::next_long(&mut pass),
+            RandomSource::next_long(&mut expected)
+        );
+    }
+
+    #[test]
+    fn a_stack_fuel_resolves_references_and_defaults_what_it_cannot_find() {
+        let loot = referenced_fuel();
+        let fuel = |burn: &str, speed: &str| CookingFuel {
+            burn_time: Resolvable::Reference(burn.into()),
+            speed_multiplier: Resolvable::Reference(speed.into()),
+        };
+        let resolve = |fuel: &CookingFuel| {
+            loot.with_cx(&mut LegacyRandom::new(7), |generation, cx| {
+                stack_fuel_values(generation, fuel, cx)
+            })
+        };
+        assert_eq!(resolve(&fuel("test:burn", "test:speed")), (300, 2.0));
+        assert_eq!(resolve(&fuel("test:missing", "test:missing")), (0, 1.0));
+        let constants = CookingFuel {
+            burn_time: Resolvable::Constant(1600),
+            speed_multiplier: Resolvable::Constant(0.5),
+        };
+        assert_eq!(resolve(&constants), (1600, 0.5));
     }
 }
 
@@ -709,7 +974,7 @@ mod crafting_remainder_tests {
     }
     #[test]
     fn crafting_remainder_fuel_and_crafting_agree() {
-        let (items, recipes, providers) = super::tests::data("stack-remainder-fuel");
+        let (items, recipes, loot) = super::tests::data("stack-remainder-fuel");
         let stack = ItemStack {
             damage: 2,
             ..ItemStack::new("test:cell", 1)
@@ -738,7 +1003,7 @@ mod crafting_remainder_tests {
             crate::test_resources::server_loop_context(),
             &recipes,
             &items,
-            &providers,
+            &loot,
             &mut drops,
             &worn,
         );

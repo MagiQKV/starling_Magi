@@ -8,17 +8,18 @@ impl crate::game::ServerGame<'_> {
     /// The common block-state callbacks before projectile-specific breaking.
     pub(in crate::game) fn projectile_block_impact(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         projectile: &ProjectileHitter,
         pos: [i32; 3],
         at: Vec3,
         face: [i32; 3],
     ) -> Result<()> {
-        self.bell_projectile_hit(projectile, pos, at, face);
-        self.amethyst_projectile_hit(pos);
-        if self.with_level(|blocks, level, ticks| {
+        self.bell_projectile_hit(lp, projectile, pos, at, face);
+        self.amethyst_projectile_hit(lp, pos);
+        if self.with_level(lp, |blocks, level, ticks| {
             blocks.big_dripleaf_projectile_hit(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
         }) {
-            self.server_process_level_events()?;
+            self.server_process_level_events(lp)?;
         }
         Ok(())
     }
@@ -28,6 +29,7 @@ impl crate::game::ServerGame<'_> {
     /// for any other projectile. A player's shot counts as a target hit.
     pub(in crate::game) fn target_block_hit(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         p: &ProjectileHitter,
         pos: [i32; 3],
         at: Vec3,
@@ -36,22 +38,22 @@ impl crate::game::ServerGame<'_> {
         let block = BlockPos::new(pos[0], pos[1], pos[2]);
         let arrow = p.arrow;
         let location = [at.x, at.y, at.z];
-        let hit = self.with_level(|b, level, ticks| {
+        let hit = self.with_level(lp, |b, level, ticks| {
             b.target_projectile_hit(level, ticks, block, location, face, arrow)
         });
         if let Some(strength) = hit {
-            let _ = self.server_process_level_events();
-            self.native_target_hit(self.common.dim.id(), pos, strength);
+            let _ = self.server_process_level_events(lp);
+            self.native_target_hit(lp, lp.common.lv.dim().id(), pos, strength);
             if p.owner == Some(Who::Player)
-                && (p.guest.is_none() || p.guest == self.server.lan_acting)
+                && (p.guest.is_none() || p.guest == self.server.players.actor_conn())
             {
-                self.award_custom_stat("target_hit", 1);
+                self.award_custom_stat(lp, "target_hit", 1);
                 let projectile = sunrise_sim::advancements::EntityView {
                     kind: p.kind.to_owned(),
                     position: [p.position.x, p.position.y, p.position.z],
                     ..Default::default()
                 };
-                self.trigger_target_hit(&projectile, strength);
+                self.trigger_target_hit(lp, &projectile, strength);
             }
         }
     }

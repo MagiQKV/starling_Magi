@@ -9,8 +9,11 @@ use crate::{
     compression::invalid,
     registry::{BlockRegistry, BlockStateId},
 };
-use std::{collections::HashMap, io};
-use sunrise_core::geometry::{Axis, Direction};
+use std::io;
+use sunrise_core::{
+    fast_hash::FxHashMap,
+    geometry::{Axis, Direction},
+};
 
 /// Registry-order block index; equals vanilla's `Block` registry ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -64,9 +67,9 @@ pub struct BlockInfo {
 pub struct StateTable {
     blocks: Vec<BlockInfo>,
     state_block: Vec<u16>,
-    keys: HashMap<String, PropKey>,
+    keys: FxHashMap<String, PropKey>, // LOOKUP
     key_names: Vec<String>,
-    by_name: HashMap<Box<str>, BlockId>,
+    by_name: FxHashMap<Box<str>, BlockId>, // LOOKUP
     growing_plant_pairs: Vec<(BlockId, BlockId)>,
 }
 
@@ -104,9 +107,9 @@ impl StateTable {
         let mut table = Self {
             blocks: Vec::new(),
             state_block: Vec::with_capacity(registry.len()),
-            keys: HashMap::new(),
+            keys: FxHashMap::default(),
             key_names: Vec::new(),
-            by_name: HashMap::new(),
+            by_name: FxHashMap::default(),
             growing_plant_pairs: Vec::new(),
         };
         let mut index = 0;

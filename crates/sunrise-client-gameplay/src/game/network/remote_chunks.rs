@@ -21,9 +21,9 @@ type Column = (i32, i32);
 /// entry with no layers still enables lighting (`setLightEnabled(true)`).
 #[derive(Default)]
 pub struct RemoteLight {
-    pub columns: FxHashMap<Column, Option<Vec<SectionLight>>>,
+    pub columns: FxHashMap<Column, Option<Vec<SectionLight>>>, // LOOKUP
     queue: VecDeque<(Column, LightTask)>,
-    queued_counts: FxHashMap<Column, usize>,
+    queued_counts: FxHashMap<Column, usize>, // LOOKUP
 }
 
 enum LightTask {
@@ -55,12 +55,17 @@ impl RemoteLight {
 impl ClientGame<'_> {
     /// A chunk packet's column was adopted, with its block entities in the
     /// level: the client chunk seam (milestone 8) tells `client_chunk_load`.
-    pub(in crate::game::client_side) fn client_chunk_load(&mut self, x: i32, z: i32) {
+    pub(in crate::game::client_side) fn client_chunk_load(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        x: i32,
+        z: i32,
+    ) {
         if !mod_api::__private::listened(mod_api::HookId::ClientChunkLoad) {
             return;
         }
         if let Some(dimension) = self.client_chunk_dimension() {
-            self.native_client_chunk_load(&dimension, [x, z]);
+            self.native_client_chunk_load(lp, &dimension, [x, z]);
         }
     }
 
@@ -68,17 +73,23 @@ impl ClientGame<'_> {
     /// event for it, its data still there. Tells `client_chunk_unload` and,
     /// when the level stays (`level_stays`), `on_chunk_unloaded`: a level that
     /// goes takes its block entities with it. Its passages go with it.
-    pub fn client_chunk_unload(&mut self, x: i32, z: i32, level_stays: bool) {
+    pub fn client_chunk_unload(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        x: i32,
+        z: i32,
+        level_stays: bool,
+    ) {
         self.forget_chunk_passages(x, z);
         if mod_api::__private::listened(mod_api::HookId::ClientChunkUnload)
             && let Some(level) = self.native_client_level()
         {
             // LevelEvent.Unload may already have been posted, but the columns
             // still belong to the installed level until they are released.
-            self.native_client_chunk_unload(level.dimension_id(), [x, z]);
+            self.native_client_chunk_unload(lp, level.dimension_id(), [x, z]);
         }
         if level_stays && let Some(level) = self.native_client_level() {
-            self.notify_chunk_block_entities_unloaded(level, (x, z));
+            self.notify_chunk_block_entities_unloaded(lp, level, (x, z));
         }
     }
 
@@ -97,6 +108,7 @@ impl ClientGame<'_> {
     /// decoder made with `format`; another format since means decode again.
     pub fn remote_chunk(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         p: &play::LevelChunkWithLight,
         decoded: Option<(&Arc<ChunkFormat>, Result<Chunk, String>)>,
     ) {
@@ -104,7 +116,7 @@ impl ClientGame<'_> {
             return;
         };
         let key = (p.x, p.z);
-        if !self.remote_chunk_in_range(p.x, p.z) {
+        if !self.remote_chunk_in_range(lp, p.x, p.z) {
             log::warn!(
                 "Ignoring chunk since it's not in the view range: {}, {}",
                 p.x,
@@ -134,14 +146,14 @@ impl ClientGame<'_> {
             }
         };
         let (x, z) = key;
-        if let Some(alias) = self.common.world.chunks.client_chunk_alias(key) {
+        if let Some(alias) = lp.common.lv.world.chunks.client_chunk_alias(key) {
             if let Some(r) = &mut self.client.remote {
                 // ClientLevel.unload disables the old slot's column, not its successor.
                 r.chunk_light.columns.remove(&alias);
             }
-            self.forget_remote_columns(&mut [alias].into_iter().collect(), true);
+            self.forget_remote_columns(lp, &mut [alias].into_iter().collect(), true);
         }
-        let previous = self.common.world.chunks.get(&key);
+        let previous = lp.common.lv.world.chunks.get(&key);
         let resident = previous.is_some();
         let pending = self.client.remote.as_mut().and_then(|r| {
             if r.chunk_light.queued_counts.contains_key(&key) {
@@ -195,43 +207,49 @@ impl ClientGame<'_> {
             sunrise_level::spans::time("replace_remote", || {
                 self.client
                     .streaming
-                    .replace_remote(&mut self.common.world, chunk)
+                    .replace_remote(&mut lp.common.lv.world, chunk)
             });
         } else {
             self.client
                 .streaming
-                .insert_remote(&mut self.common.world, chunk);
+                .insert_remote(&mut lp.common.lv.world, chunk);
         }
         // Before any block entity joins: a state change before the first ticker pass (a campfire
         // lit) must find which states tick, to join the list at that moment, not at its place.
-        self.ensure_client_ticking_states();
+        self.ensure_client_ticking_states(lp);
         sunrise_level::spans::time("unload_block_entities", || {
-            self.common.world.block_entities.unload_column((x, z));
+            lp.common.lv.world.block_entities.unload_column((x, z));
         });
-        self.load_block_entities((x, z), &p.chunk.block_entities);
+        self.load_block_entities(lp, (x, z), &p.chunk.block_entities);
         // After the column's block entities load: an attachment keeps its block entity if the
         // packet sent it again, and one left from a forgotten column goes.
         if let Some(r) = self.client.remote.as_mut() {
             r.attachments.retain(|holder, _| match *holder {
                 Holder::BlockEntity([bx, by, bz]) => {
                     (bx >> 4, bz >> 4) != (x, z)
-                        || self.common.world.block_entities.contains_key(&(bx, by, bz))
+                        || lp
+                            .common
+                            .lv
+                            .world
+                            .block_entities
+                            .contains_key(&(bx, by, bz))
                 }
                 _ => true,
             });
         }
         // Asked once the packet's block entities and attachments are in, so a part reading them
         // sees this column's data.
-        self.ask_chunk_light_emission((x, z));
+        self.ask_chunk_light_emission(lp, (x, z));
         // The client chunk seam: one load per packet adoption, a re-sent position included,
         // once the column and its block entities are in. A biome packet takes neither path.
-        self.client_chunk_load(x, z);
+        self.client_chunk_load(lp, x, z);
     }
 
     /// `LevelChunk.replaceWithPacketData`'s block entities of column `(x, z)`, as its chunk
     /// packet lists them: each made for its block, then loading its update tag.
     pub(in crate::game::client_side) fn load_block_entities(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         (x, z): (i32, i32),
         infos: &[sunrise_protocol::chunk::BlockEntityInfo],
     ) {
@@ -246,16 +264,17 @@ impl ClientGame<'_> {
                 i32::from(info.y),
                 z * 16 + i32::from(info.packed_xz as u8 & 15),
             );
-            let state = self.common.world.block(pos.0, pos.1, pos.2);
-            self.sync_block_entity(pos, None, state);
+            let state = lp.common.lv.world.block(pos.0, pos.1, pos.2);
+            self.sync_block_entity(lp, pos, None, state);
             // LevelChunk.replaceWithPacketData: the block entity loads its update tag.
             self.remote_block_entity_data(
+                lp,
                 [pos.0, pos.1, pos.2],
                 info.kind,
                 mod_api::BlockEntityDataSource::Chunk,
                 &info.tag,
             );
-            self.bind_remote_attachment(Holder::BlockEntity([pos.0, pos.1, pos.2]));
+            self.bind_remote_attachment(lp, Holder::BlockEntity([pos.0, pos.1, pos.2]));
         }
     }
 
@@ -263,17 +282,21 @@ impl ClientGame<'_> {
     /// its new biomes (`ClientChunkCache.replaceBiomes`), then every section
     /// of it and of its neighbours is drawn again, as their colours blend
     /// across columns (`LevelExtractor.setSectionDirty`).
-    pub(in crate::game) fn remote_chunks_biomes(&mut self, p: &play::ChunksBiomes) {
+    pub(in crate::game) fn remote_chunks_biomes(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: &play::ChunksBiomes,
+    ) {
         let Some(format) = self.client.remote.as_ref().map(|r| r.chunk_format.clone()) else {
             return;
         };
         for data in &p.chunks {
             let [x, z] = data.pos;
-            if !self.remote_chunk_in_range(x, z) {
+            if !self.remote_chunk_in_range(lp, x, z) {
                 log::warn!("Ignoring chunk since it's not in the view range: {x}, {z}");
                 continue;
             }
-            let Some(chunk) = self.common.world.chunks.get_mut(&(x, z)) else {
+            let Some(chunk) = lp.common.lv.world.chunks.get_mut(&(x, z)) else {
                 log::warn!("Ignoring chunk since it's not present: {x}, {z}");
                 continue;
             };
@@ -282,14 +305,18 @@ impl ClientGame<'_> {
             }
         }
         let mask =
-            sunrise_level::section_mask::SectionMask::below(self.common.world.layout().sections());
+            sunrise_level::section_mask::SectionMask::below(lp.common.lv.world.layout().sections());
         for data in &p.chunks {
             let [x, z] = data.pos;
             for dz in -1..=1 {
                 for dx in -1..=1 {
                     let n = (x + dx, z + dz);
-                    if self.common.world.chunks.contains_key(&n) {
-                        self.common.world.dirty_sections.insert_column_mask(n, mask);
+                    if lp.common.lv.world.chunks.contains_key(&n) {
+                        lp.common
+                            .lv
+                            .world
+                            .dirty_sections
+                            .insert_column_mask(n, mask);
                     }
                 }
             }
@@ -328,7 +355,7 @@ impl ClientGame<'_> {
     }
 
     /// `ClientLevel.pollLightUpdates`, before streaming takes the light inputs for meshes.
-    pub fn poll_remote_light(&mut self) {
+    pub fn poll_remote_light(&mut self, lp: &mut crate::game::ClientTurn) {
         let Some(r) = &self.client.remote else { return };
         let size = r.chunk_light.queue.len();
         // `ClientLevel.pollLightUpdates`: under 1000 queued, the greater of 10 and a
@@ -351,7 +378,7 @@ impl ClientGame<'_> {
             };
             if rebuild {
                 // Use this packet's masks, not the pending union or the changed values.
-                self.common.world.rebuild_packet_light(x, z, &layers);
+                lp.common.lv.world.rebuild_packet_light(x, z, &layers);
             }
             let pending = r.chunk_light.columns.entry(key).or_default();
             if let Some(earlier) = pending.take() {
@@ -370,15 +397,15 @@ impl ClientGame<'_> {
             {
                 continue;
             }
-            if let Some(chunk) = self.common.world.chunks.resident_get_mut(&key) {
+            if let Some(chunk) = lp.common.lv.world.chunks.resident_get_mut(&key) {
                 let changed = sunrise_level::light::update_light_layers(
                     Arc::make_mut(chunk),
                     &layers,
                     r.chunk_format.has_skylight,
                 );
-                self.common.world.light_updated(x, z, &changed);
+                lp.common.lv.world.light_updated(x, z, &changed);
                 if rebuild {
-                    self.ask_updated_light_emission(key, &changed);
+                    self.ask_updated_light_emission(lp, key, &changed);
                 }
             } else {
                 *pending = Some(layers);

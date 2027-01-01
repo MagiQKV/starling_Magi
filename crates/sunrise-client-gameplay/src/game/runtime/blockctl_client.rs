@@ -6,7 +6,11 @@ use sunrise_gameplay_common::game::owner_link::{ControlRequest, OwnerRequest};
 
 impl ClientGame<'_> {
     /// Block commands; None when `words[0]` is not one of them.
-    pub(in crate::game) fn block_command(&mut self, words: &[&str]) -> Result<Option<Value>> {
+    pub(in crate::game) fn block_command(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        words: &[&str],
+    ) -> Result<Option<Value>> {
         let ours = matches!(
             words.first(),
             Some(&("setblock" | "fill" | "getblock" | "container"))
@@ -32,11 +36,11 @@ impl ClientGame<'_> {
         if self.client.remote.is_some() && matches!(words.first(), Some(&("setblock" | "fill"))) {
             let command = words.join(" ");
             if self.chat_abilities().allows(&format!("/{command}")) {
-                let _ = self.send_server_command(&command);
+                let _ = self.send_server_command(lp, &command);
             }
             return Ok(Some(json!({ "ok": true, "sent": true })));
         }
-        self.block_command_local(words)
+        self.block_command_local(lp, words)
     }
 }
 

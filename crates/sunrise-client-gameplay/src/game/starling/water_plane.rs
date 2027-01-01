@@ -7,7 +7,11 @@ impl crate::game::ClientGame<'_> {
     /// the camera to its ground. A lake or the sea has one plane; the mirror shows only the
     /// water on it. With no water in reach the last plane found stays, so the mirror never
     /// switches off as the camera moves.
-    pub(in crate::game) fn water_plane(&self, camera: glam::DVec3) -> Option<f32> {
+    pub(in crate::game) fn water_plane(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: glam::DVec3,
+    ) -> Option<f32> {
         const RADIUS: i32 = 48;
         const STEP: usize = 4;
         const DEPTH: i32 = 96;
@@ -18,7 +22,7 @@ impl crate::game::ClientGame<'_> {
         // to 60 000 blocks on the game thread, and the plane rarely changes.
         let scan = (
             [cx >> 3, top >> 3, cz >> 3],
-            common.world.game_time.div_euclid(100),
+            self.common.level_data.game_time.div_euclid(100),
         );
         if self.client.water_plane_scan.replace(Some(scan)) == Some(scan) {
             return self.client.water_plane_memo.get();
@@ -29,7 +33,7 @@ impl crate::game::ClientGame<'_> {
                 // The top of the column's water: the highest standing water under the
                 // camera (a full block's water continues above it).
                 for y in (top - DEPTH..=top).rev() {
-                    if let Some((h, source)) = common.fluid_height(x, y, z) {
+                    if let Some((h, source)) = common.fluid_height(&lp.common, x, y, z) {
                         if source && h < 1.0 {
                             heights.push(y as f32 + h);
                         }
@@ -38,7 +42,7 @@ impl crate::game::ClientGame<'_> {
                     if common
                         .res
                         .facts()
-                        .get(common.world.block(x, y, z))
+                        .get(lp.common.lv.world.block(x, y, z))
                         .solid_render
                     {
                         break;

@@ -5,7 +5,7 @@ pub use world::datapack_registry::{
 pub use world::datapack_registry::{
     DatapackDecodeError, DatapackEntry, DatapackField, DatapackFieldKind, DatapackKeyKind,
     DatapackRegistrationError, DatapackRegistryDeclaration, DatapackRegistrySync, DatapackValue,
-    DatapackVariant,
+    DatapackVariant, DatapackVariantSchema, DatapackVariants,
 };
 pub use world::datapack_registry_set::{
     DatapackCandidate, DatapackLoadError, DatapackLoadReason, DatapackReadError,
@@ -25,7 +25,10 @@ mod __private {
             DatapackCandidateBuilder, datapack_entry_id, datapack_tag_members,
         };
     }
-    pub use crate::world::datapack_registry::{NoVanillaValueDecoder, VanillaValueDecoder};
+    pub use crate::world::datapack_registry::{
+        DispatchVariantResolveError, NoVanillaValueDecoder, VanillaValueDecoder,
+        resolve_dispatch_variants,
+    };
     pub use crate::world::datapack_registry_set::{
         declarations_use_vanilla_values, queued_datapack_set_bytes, rebind_datapack_vanilla_values,
     };

@@ -7,6 +7,7 @@ use crate::game::server_side::native_entity_refs::tests::with_client_game;
 use mod_api::{PassageCrossError, PassageCrossRefusal, PassageId};
 use std::sync::Arc;
 use sunrise_core::geometry::Vec3;
+use sunrise_gameplay_common::game::boats_common::Boat;
 use sunrise_level::chunk::Chunk;
 use sunrise_protocol::connection::{ConnReader, ConnWriter};
 use sunrise_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
@@ -30,45 +31,54 @@ pub(crate) fn sent(reader: &mut ConnReader) -> Vec<S> {
 /// 8.5) turned a clockwise quarter.
 pub(crate) fn scene(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     at: [f64; 3],
 ) -> (ConnReader, ConnWriter) {
-    let (mut reader, writer) = connect_menu_test(game);
-    game.handle_packet(C::Login(play::Login {
-        player_id: 7,
-        hardcore: false,
-        levels: vec!["minecraft:overworld".into()],
-        max_players: 20,
-        chunk_radius: 8,
-        simulation_distance: 8,
-        reduced_debug_info: false,
-        show_death_screen: true,
-        limited_crafting: false,
-        spawn: play::SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            seed: 1,
-            game_type: 0,
-            previous_game_type: None,
-            debug: false,
-            flat: false,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        },
-        online_mode: false,
-        enforces_secure_chat: false,
-    }))
+    let (mut reader, writer) = connect_menu_test(game, lp);
+    game.handle_packet(
+        lp,
+        C::Login(play::Login {
+            player_id: 7,
+            hardcore: false,
+            levels: vec!["minecraft:overworld".into()],
+            max_players: 20,
+            chunk_radius: 8,
+            simulation_distance: 8,
+            reduced_debug_info: false,
+            show_death_screen: true,
+            limited_crafting: false,
+            spawn: play::SpawnInfo {
+                dimension_type: 0,
+                dimension: "minecraft:overworld".into(),
+                seed: 1,
+                game_type: 0,
+                previous_game_type: None,
+                debug: false,
+                flat: false,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 63,
+            },
+            online_mode: false,
+            enforces_secure_chat: false,
+        }),
+    )
     .unwrap();
-    game.handle_packet(C::PlayerPosition(play::PlayerPosition {
-        teleport: 1,
-        position: at,
-        delta: [0.0; 3],
-        yaw: 0.0,
-        pitch: 0.0,
-        relatives: 0,
-    }))
+    game.handle_packet(
+        lp,
+        C::PlayerPosition(play::PlayerPosition {
+            teleport: 1,
+            position: at,
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: 0,
+        }),
+    )
     .unwrap();
-    game.world
+    lp.common
+        .lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
     let doorway = PassageForm {
@@ -82,7 +92,7 @@ pub(crate) fn scene(
         turn: 1,
     };
     assert!(
-        game.remote_passage_sync(&encode(&Message::Add(vec![doorway])).unwrap())
+        game.remote_passage_sync(lp, &encode(&Message::Add(vec![doorway])).unwrap())
             .is_empty()
     );
     sent(&mut reader);
@@ -95,43 +105,59 @@ pub(crate) fn scene(
 #[ignore = "daily"]
 fn a_window_refuses_what_it_cannot_cross_and_keeps_the_servers_refusal() {
     with_client_game(|game| {
-        let (mut reader, _server) = scene(game, [0.5, 65.0, 8.25]);
-        assert_eq!(
-            game.cross_passage(PassageId::from_raw(9)),
-            Err(PassageCrossError::UnknownPassage)
-        );
-        game.riding = Some(5);
-        assert_eq!(
-            game.cross_passage(PassageId::from_raw(1)),
-            Err(PassageCrossError::Riding)
-        );
-        game.riding = None;
-        let player = game.player.as_ref().unwrap();
-        assert_eq!(player.position, Vec3::new(0.5, 65.0, 8.25));
-        assert!(sent(&mut reader).is_empty());
+        game.with_here(|game, lp| {
+            let (mut reader, _server) = scene(game, lp, [0.5, 65.0, 8.25]);
+            assert_eq!(
+                game.cross_passage(lp, PassageId::from_raw(9)),
+                Err(PassageCrossError::UnknownPassage)
+            );
+            let boat_at = Vec3::new(0.5, 65.0, 8.25);
+            let boat = Boat::new("oak".into(), boat_at, 0.0);
+            let boat_key = game.admit_object_replica(
+                lp,
+                5,
+                boat.kind(),
+                boat_at,
+                [0.0; 2],
+                boat.bounds_at(boat_at),
+            );
+            lp.common.lv.bodies.boats.insert(boat_key, boat);
+            game.seat_local_on(5);
+            assert_eq!(
+                game.cross_passage(lp, PassageId::from_raw(1)),
+                Err(PassageCrossError::Riding)
+            );
+            game.unseat_local();
+            let player = lp.common.pl.player.as_ref().unwrap();
+            assert_eq!(player.position, Vec3::new(0.5, 65.0, 8.25));
+            assert!(sent(&mut reader).is_empty());
 
-        assert_eq!(game.cross_passage(PassageId::from_raw(1)), Ok(()));
-        let reason = refusal_code(PassageCrossRefusal::Vetoed);
-        let refused = Message::Refused { id: 1, reason };
-        game.remote_passage_sync(&encode(&refused).unwrap());
-        assert_eq!(
-            game.last_passage_refusal(),
-            Some((PassageId::from_raw(1), PassageCrossRefusal::Vetoed))
-        );
-        // The correction that follows puts the player back where the server has it.
-        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
-            teleport: 2,
-            position: [0.5, 65.0, 8.25],
-            delta: [0.0; 3],
-            yaw: 0.0,
-            pitch: 0.0,
-            relatives: 0,
-        }))
-        .unwrap();
-        let player = game.player.as_ref().unwrap();
-        assert_eq!(player.position, Vec3::new(0.5, 65.0, 8.25));
-        assert_eq!(game.cross_passage(PassageId::from_raw(1)), Ok(()));
-        assert_eq!(game.last_passage_refusal(), None);
+            assert_eq!(game.cross_passage(lp, PassageId::from_raw(1)), Ok(()));
+            let reason = refusal_code(PassageCrossRefusal::Vetoed);
+            let refused = Message::Refused { id: 1, reason };
+            game.remote_passage_sync(lp, &encode(&refused).unwrap());
+            assert_eq!(
+                game.last_passage_refusal(),
+                Some((PassageId::from_raw(1), PassageCrossRefusal::Vetoed))
+            );
+            // The correction that follows puts the player back where the server has it.
+            game.handle_packet(
+                lp,
+                C::PlayerPosition(play::PlayerPosition {
+                    teleport: 2,
+                    position: [0.5, 65.0, 8.25],
+                    delta: [0.0; 3],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    relatives: 0,
+                }),
+            )
+            .unwrap();
+            let player = lp.common.pl.player.as_ref().unwrap();
+            assert_eq!(player.position, Vec3::new(0.5, 65.0, 8.25));
+            assert_eq!(game.cross_passage(lp, PassageId::from_raw(1)), Ok(()));
+            assert_eq!(game.last_passage_refusal(), None);
+        });
     });
 }
 
@@ -160,27 +186,27 @@ fn a_crossing_a_mod_cancels_on_the_wire_moves_nothing() {
     let mods = vec![mod_api::ModEntry::new("silence", Box::new(Silence))];
     mod_platform::testing::with_mods(mods.into(), || {
         with_client_game(|game| {
-            let (mut reader, _server) = scene(game, [0.5, 65.0, 8.25]);
-            let player = game.player.as_mut().unwrap();
-            player.velocity = Vec3::new(0.0, -0.0784, 0.25);
-            game.previous_position = Vec3::new(0.5, 65.0, 8.0);
-            for _ in 0..2 {
-                assert_eq!(
-                    game.cross_passage(PassageId::from_raw(1)),
-                    Err(PassageCrossError::Cancelled)
-                );
-                let player = game.player.as_ref().unwrap();
-                assert_eq!(player.position, Vec3::new(0.5, 65.0, 8.25));
-                assert_eq!(player.velocity, Vec3::new(0.0, -0.0784, 0.25));
-                assert_eq!(game.previous_position, Vec3::new(0.5, 65.0, 8.0));
-                assert_eq!(game.yaw, 0.0);
-                assert_eq!(game.passages.crossing, None);
-            }
-            assert!(
-                !sent(&mut reader).iter().any(
+            game.with_here(|game, lp| {
+                let (mut reader, _server) = scene(game, lp, [0.5, 65.0, 8.25]);
+                let player = lp.common.pl.player.as_mut().unwrap();
+                player.velocity = Vec3::new(0.0, -0.0784, 0.25);
+                game.previous_position = Vec3::new(0.5, 65.0, 8.0);
+                for _ in 0..2 {
+                    assert_eq!(
+                        game.cross_passage(lp, PassageId::from_raw(1)),
+                        Err(PassageCrossError::Cancelled)
+                    );
+                    let player = lp.common.pl.player.as_ref().unwrap();
+                    assert_eq!(player.position, Vec3::new(0.5, 65.0, 8.25));
+                    assert_eq!(player.velocity, Vec3::new(0.0, -0.0784, 0.25));
+                    assert_eq!(game.previous_position, Vec3::new(0.5, 65.0, 8.0));
+                    assert_eq!(lp.common.pl.yaw, 0.0);
+                    assert_eq!(game.passages.crossing, None);
+                }
+                assert!(!sent(&mut reader).iter().any(
                     |p| matches!(p, S::CustomPayload(p) if p.channel == "sunrise:passage_cross")
-                )
-            );
+                ));
+            });
         });
     });
 }

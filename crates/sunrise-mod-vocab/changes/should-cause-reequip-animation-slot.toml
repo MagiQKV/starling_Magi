@@ -1,0 +1,7 @@
+ids = [
+  "hook:should_cause_reequip_animation",
+  "hook:should_cause_reequip_animation.old",
+  "type:ShouldCauseReequipAnimationEvent.old",
+]
+why = "should_cause_reequip_animation version 2 aligns dispatch with NeoForge's IItemExtension.shouldCauseReequipAnimation and ClientHooks.shouldCauseReequipAnimation: it adds `slot: EquipmentSlot`, changes `old` from `Option<&ItemStack>` to `&ItemStack` (empty shown or held stacks are no longer dispatched), routes to `old`'s ItemParts rather than `stack`'s, and fires on every non-busy client tick when both stacks are nonempty (including equal stacks)."
+migrate = "Rebuild and repin manifests naming should_cause_reequip_animation to version 2. Access `event.old` directly instead of matching or unwrapping `Option`, account for callbacks now routing on the previously shown item and firing for equal nonempty stacks on non-busy ticks, and use `event.slot` alongside `event.hand` if matching equipment slots."

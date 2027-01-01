@@ -129,7 +129,7 @@ def sunrise_binary(args):
     # Cargo's errors go to the harness's own output, the log a failed run keeps: a build that fails or is killed says
     # why there. --quiet leaves only warnings and errors; a binary the parity runner prebuilt is fresh, so no rebuild.
     built = subprocess.run(['cargo', 'build', '--quiet', '--profile', 'fast', '-p', 'sunrise-game',
-                            '--bin', 'sunrise-client'], cwd=lab.ROOT)
+                            '--bin', 'sunrise-client', *lab.VANILLA_GAME], cwd=lab.ROOT)
     if built.returncode:
         sys.exit(f'cargo build of sunrise-client failed (exit {built.returncode}); its errors are above')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],

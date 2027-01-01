@@ -199,6 +199,7 @@ pub trait LevelEffectsBackendMut {
     /// vanilla: a big blast costs the blocks its rays find, and one of 0 or
     /// below finds none. Refused, with nothing exploded and no hook told, as
     /// [`ExplodeError`] says.
+    /// Irrevocable: runs at once; refused with `Unsettled` while an open transaction holds state it could touch.
     fn level_explode(
         &mut self,
         level: LevelRef,
@@ -275,6 +276,7 @@ pub trait LevelEffectsBackendMut {
     /// one outside the level's height. The number of blocks destroyed: those that were not air
     /// when their turn came. `Err`, with nothing changed, for a stale level or `source`, or a
     /// centre or radius that isn't finite.
+    /// Irrevocable: runs at once; refused with `Unsettled` while an open transaction holds state it could touch.
     fn level_explosion_destroy_blocks(
         &mut self,
         level: LevelRef,

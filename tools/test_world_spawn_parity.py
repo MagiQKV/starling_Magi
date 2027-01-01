@@ -56,7 +56,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools import anvil_dump, lab, oracle_harness as oh, parity_shard, test_rust_parity as base
+from tools import anvil_dump, lab, oracle_harness as oh, parity_shard, parity_shim, test_rust_parity as base
 from tools.test_dedicated_server_parity import Server, free_port
 
 NAME = 'world-spawn-parity'
@@ -71,7 +71,7 @@ def seeds(count):
     return SEEDS + [rng.randrange(-2**63, 2**63) for _ in range(count)]
 
 
-def target_dir(profile='release'):
+def target_dir(profile='fast'):
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
     return Path(metadata['target_directory']) / profile
@@ -147,7 +147,8 @@ def main():
     oh.run_logged(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-nowarn', '-cp', dependencies,
                    '-d', classes, lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaWorldSpawnOracle.java'],
                   build, 'compile-java')
-    oh.run_logged(['cargo', 'build', '--release', '-p', 'sunrise-world', '--example', 'world_probe'], build, 'compile-probe')
+    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-world', '--example', 'world_probe'], build,
+                  'compile-probe')
     all_seeds = parity_shard.shard(args.seed or seeds(args.random))
     started = time.time()
 
@@ -174,6 +175,7 @@ def main():
         record = cached and cached(seed)
         if record and record.exists():
             reused.append(seed)
+            parity_shim.note_replay('world-spawn-cache')
             return tuple(json.loads(record.read_text()))
         spawn = world_spawn(vanilla_server, build / f'vanilla-{seed}', seed, f'vanilla-{seed}')
         if record:

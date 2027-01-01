@@ -57,7 +57,7 @@ pub enum ItemPose {
 /// crossbow is turned aside.
 pub fn item_pose(left: bool, inverse_height: f32, attack: f32, pose: ItemPose) -> glam::Mat4 {
     use glam::{Mat4, Vec3};
-    use sunrise_core::geometry::trig::Mth;
+    use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
     let invert = if left { -1.0 } else { 1.0 };
     let pi = std::f32::consts::PI;
     let mut m = Mat4::from_translation(Vec3::new(
@@ -80,9 +80,9 @@ pub fn item_pose(left: bool, inverse_height: f32, attack: f32, pose: ItemPose) -
         }
         let jiggle = 1.0 - sunrise_core::jmath::pow(f64::from(fraction), 27.0) as f32;
         eat *= Mat4::from_translation(Vec3::new(jiggle * 0.6 * invert, jiggle * -0.5, 0.0));
-        eat *= Mat4::from_rotation_y((invert * jiggle * 90.0).to_radians());
-        eat *= Mat4::from_rotation_x((jiggle * 10.0).to_radians());
-        eat *= Mat4::from_rotation_z((invert * jiggle * 30.0).to_radians());
+        eat *= Mat4::from_rotation_y(invert * jiggle * 90.0 * DEG_TO_RAD);
+        eat *= Mat4::from_rotation_x(jiggle * 10.0 * DEG_TO_RAD);
+        eat *= Mat4::from_rotation_z(invert * jiggle * 30.0 * DEG_TO_RAD);
         return eat * m;
     }
     if matches!(pose, ItemPose::Using) {
@@ -107,8 +107,8 @@ pub fn item_pose(left: bool, inverse_height: f32, attack: f32, pose: ItemPose) -
     if matches!(pose, ItemPose::SpinAttack) {
         return m
             * Mat4::from_translation(Vec3::new(invert * -0.4, 0.8, 0.3))
-            * Mat4::from_rotation_y((invert * 65.0f32).to_radians())
-            * Mat4::from_rotation_z((invert * -85.0f32).to_radians());
+            * Mat4::from_rotation_y(invert * 65.0f32 * DEG_TO_RAD)
+            * Mat4::from_rotation_z(invert * -85.0f32 * DEG_TO_RAD);
     }
     let charging = match pose {
         ItemPose::Bow { ticks_used } => {
@@ -137,9 +137,9 @@ pub fn item_pose(left: bool, inverse_height: f32, attack: f32, pose: ItemPose) -
             (-0.2785682, 0.18344387, 0.15731531, -13.935f32, 35.3f32)
         };
         m *= Mat4::from_translation(Vec3::new(invert * x, y, z));
-        m *= Mat4::from_rotation_x(pitch.to_radians());
-        m *= Mat4::from_rotation_y((invert * yaw).to_radians());
-        m *= Mat4::from_rotation_z((invert * -9.785f32).to_radians());
+        m *= Mat4::from_rotation_x(pitch * DEG_TO_RAD);
+        m *= Mat4::from_rotation_y(invert * yaw * DEG_TO_RAD);
+        m *= Mat4::from_rotation_z(invert * -9.785f32 * DEG_TO_RAD);
         if power > 0.1 {
             let shake = ((ticks - 0.1) * 1.3).msin() * (power - 0.1);
             m *= Mat4::from_translation(Vec3::new(0.0, shake * 0.004, 0.0));
@@ -150,7 +150,7 @@ pub fn item_pose(left: bool, inverse_height: f32, attack: f32, pose: ItemPose) -
             power * if trident { 0.2 } else { 0.04 },
         ));
         m *= Mat4::from_scale(Vec3::new(1.0, 1.0, 1.0 + power * 0.2));
-        m *= Mat4::from_rotation_y((invert * -45.0f32).to_radians());
+        m *= Mat4::from_rotation_y(invert * -45.0f32 * DEG_TO_RAD);
     } else {
         let root = attack.sqrt();
         m *= Mat4::from_translation(Vec3::new(
@@ -159,14 +159,14 @@ pub fn item_pose(left: bool, inverse_height: f32, attack: f32, pose: ItemPose) -
             -0.2 * (attack * pi).msin(),
         ));
         m *= Mat4::from_rotation_y(
-            (invert * (45.0 - (attack * attack * pi).msin() * 20.0)).to_radians(),
+            invert * (45.0 - (attack * attack * pi).msin() * 20.0) * DEG_TO_RAD,
         );
-        m *= Mat4::from_rotation_z((invert * (root * pi).msin() * -20.0).to_radians());
-        m *= Mat4::from_rotation_x(((root * pi).msin() * -80.0).to_radians());
-        m *= Mat4::from_rotation_y((invert * -45.0f32).to_radians());
+        m *= Mat4::from_rotation_z(invert * (root * pi).msin() * -20.0 * DEG_TO_RAD);
+        m *= Mat4::from_rotation_x((root * pi).msin() * -80.0 * DEG_TO_RAD);
+        m *= Mat4::from_rotation_y(invert * -45.0f32 * DEG_TO_RAD);
         if matches!(pose, ItemPose::Crossbow { charged: true, .. }) && attack < 0.001 {
             m *= Mat4::from_translation(Vec3::new(invert * -0.641864, 0.0, 0.0));
-            m *= Mat4::from_rotation_y((invert * 10.0f32).to_radians());
+            m *= Mat4::from_rotation_y(invert * 10.0f32 * DEG_TO_RAD);
         }
     }
     m
@@ -194,22 +194,22 @@ impl MapHold {
 /// swept back and forth by the ticks left of its use (`remaining`).
 fn brush_transform(left: bool, remaining: f32, partial: f32) -> glam::Mat4 {
     use glam::{Mat4, Vec3};
-    use sunrise_core::geometry::trig::Mth;
+    use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
     let ticks = remaining % 10.0;
     let delta = ticks - partial + 1.0;
     let scaled = 1.0 - delta / 10.0;
     let swipe = -15.0 + 75.0 * (scaled * 2.0 * std::f32::consts::PI).mcos();
-    let sweep = Mat4::from_rotation_x(swipe.to_radians());
+    let sweep = Mat4::from_rotation_x(swipe * DEG_TO_RAD);
     if left {
         Mat4::from_translation(Vec3::new(0.1, 0.83, 0.35))
-            * Mat4::from_rotation_x((-80.0f32).to_radians())
-            * Mat4::from_rotation_y((-90.0f32).to_radians())
+            * Mat4::from_rotation_x(-80.0f32 * DEG_TO_RAD)
+            * Mat4::from_rotation_y(-90.0f32 * DEG_TO_RAD)
             * sweep
             * Mat4::from_translation(Vec3::new(-0.3, 0.22, 0.35))
     } else {
         Mat4::from_translation(Vec3::new(-0.25, 0.22, 0.35))
-            * Mat4::from_rotation_x((-80.0f32).to_radians())
-            * Mat4::from_rotation_y(90.0f32.to_radians())
+            * Mat4::from_rotation_x(-80.0f32 * DEG_TO_RAD)
+            * Mat4::from_rotation_y(90.0f32 * DEG_TO_RAD)
             * sweep
     }
 }
@@ -218,7 +218,7 @@ fn brush_transform(left: bool, remaining: f32, partial: f32) -> glam::Mat4 {
 /// or right arm.
 pub fn player_arm_pose(left: bool, inverse_height: f32, attack: f32) -> glam::Mat4 {
     use glam::{Mat4, Vec3};
-    use sunrise_core::geometry::trig::Mth;
+    use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
     let f = if left { -1.0 } else { 1.0 };
     let pi = std::f32::consts::PI;
     let root = attack.sqrt();
@@ -227,7 +227,7 @@ pub fn player_arm_pose(left: bool, inverse_height: f32, attack: f32) -> glam::Ma
     let z = -0.4 * (attack * pi).msin();
     let z_rot = (attack * attack * pi).msin();
     let y_rot = (root * pi).msin();
-    let deg = |d: f32| d.to_radians();
+    let deg = |d: f32| d * DEG_TO_RAD;
     Mat4::from_translation(Vec3::new(
         f * (x + 0.640_000_05),
         y - 0.6 + inverse_height * -0.6,
@@ -246,7 +246,7 @@ pub fn player_arm_pose(left: bool, inverse_height: f32, attack: f32) -> glam::Ma
 /// pitch (`calculateMapTilt`) and the turn towards the player.
 pub fn two_handed_map_base(pitch: f32, inverse_height: f32, attack: f32) -> glam::Mat4 {
     use glam::{Mat4, Vec3};
-    use sunrise_core::geometry::trig::Mth;
+    use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
     let pi = std::f32::consts::PI;
     let y_swing = -0.2 * (attack * pi).msin();
     let z_swing = -0.4 * (attack.sqrt() * pi).msin();
@@ -258,7 +258,7 @@ pub fn two_handed_map_base(pitch: f32, inverse_height: f32, attack: f32) -> glam
             0.04 + inverse_height * -1.2 + tilt * -0.5,
             -0.72,
         ))
-        * Mat4::from_rotation_x((tilt * -85.0).to_radians())
+        * Mat4::from_rotation_x(tilt * -85.0 * DEG_TO_RAD)
 }
 
 /// The arms under a held map, as (left arm, pose before `renderPlayerHand`):
@@ -273,7 +273,8 @@ pub fn map_arm_poses(
     attack: f32,
 ) -> Vec<(bool, glam::Mat4)> {
     use glam::{Mat4, Vec3};
-    let deg = |d: f32| d.to_radians();
+    use sunrise_core::geometry::trig::DEG_TO_RAD;
+    let deg = |d: f32| d * DEG_TO_RAD;
     match hold {
         MapHold::OneHanded => {
             let f = if left { -1.0 } else { 1.0 };
@@ -304,7 +305,7 @@ pub fn map_arm_poses(
 /// the `left` or right arm (its arm: [`map_arm_poses`]).
 pub fn one_handed_map_pose(left: bool, inverse_height: f32, attack: f32) -> glam::Mat4 {
     use glam::{Mat4, Vec3};
-    use sunrise_core::geometry::trig::Mth;
+    use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
     let invert = if left { -1.0 } else { 1.0 };
     let pi = std::f32::consts::PI;
     let root = attack.sqrt();
@@ -320,8 +321,8 @@ pub fn one_handed_map_pose(left: bool, inverse_height: f32, attack: f32) -> glam
             0.4 * (root * std::f32::consts::TAU).msin() - 0.3 * x_swing,
             -0.3 * (attack * pi).msin(),
         ))
-        * Mat4::from_rotation_x((x_swing * -45.0).to_radians())
-        * Mat4::from_rotation_y((invert * x_swing * -30.0).to_radians())
+        * Mat4::from_rotation_x(x_swing * -45.0 * DEG_TO_RAD)
+        * Mat4::from_rotation_y(invert * x_swing * -30.0 * DEG_TO_RAD)
 }
 
 /// `FirstPersonHandsAndItems.evaluateWhichHandsToRender`: whether the main
@@ -408,17 +409,6 @@ pub fn equip_displacement(height: f32, swap_animation_scale: f32) -> f32 {
     swap_animation_scale * (1.0 - height)
 }
 
-/// `Mth.wrapDegrees`: an angle difference in -180..=180.
-fn wrap_degrees(d: f32) -> f32 {
-    let d = d % 360.0;
-    if d >= 180.0 {
-        d - 360.0
-    } else if d < -180.0 {
-        d + 360.0
-    } else {
-        d
-    }
-}
 /// `LocalPlayer.xBob` and `yBob`: the hands lag behind the view when it
 /// turns. `LocalPlayer.applyInput` eases them halfway to the rotation every
 /// tick; `FirstPersonHandsAndItemsRenderer` turns the hands by a tenth of
@@ -444,7 +434,7 @@ impl HandSway {
     /// yaw runs on without wrapping, so `yRot - yBob` is always the short way round; this
     /// follows the wrapped yaw by its short steps to give `tick` the same unwrapped yaw.
     pub fn tick_wrapped(&mut self, x_rot: f32, y_rot: f32) {
-        self.y_rot += wrap_degrees(y_rot - self.y_rot);
+        self.y_rot += sunrise_core::mth::wrap_degrees_f32(y_rot - self.y_rot);
         self.tick(x_rot, self.y_rot);
     }
     /// The degrees the hands turn about X, then Y, before either is drawn:
@@ -456,7 +446,7 @@ impl HandSway {
         let y_bob = crate::camera::lerp(partial, self.y_bob_o, self.y_bob);
         [
             (view_x_rot - x_bob) * 0.1,
-            wrap_degrees(view_y_rot - y_bob) * 0.1,
+            sunrise_core::mth::wrap_degrees_f32(view_y_rot - y_bob) * 0.1,
         ]
     }
     /// The hands' view space to camera-relative world space, turned by the
@@ -465,10 +455,11 @@ impl HandSway {
     /// (`LocalPlayer.getViewYRot`): anything else swings the hands back and
     /// forth by that turn, up to 10 degrees, 20 times a second (#4583).
     pub fn to_world(&self, partial: f32, camera: &crate::camera::Camera) -> glam::Mat4 {
+        use sunrise_core::geometry::trig::DEG_TO_RAD;
         let [x, y] = self.rotation(partial, camera.x_rot, camera.y_rot);
         crate::camera::view_matrix(camera.y_rot, camera.x_rot).inverse()
-            * glam::Mat4::from_rotation_x(x.to_radians())
-            * glam::Mat4::from_rotation_y(y.to_radians())
+            * glam::Mat4::from_rotation_x(x * DEG_TO_RAD)
+            * glam::Mat4::from_rotation_y(y * DEG_TO_RAD)
     }
 }
 

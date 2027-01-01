@@ -9,6 +9,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     #[inline(never)]
     fn native_can_continue_using(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         held: &ItemStack,
         entity: Option<i32>,
@@ -17,6 +18,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_can_continue_using(
             self,
+            lp,
             stack,
             held,
             entity,

@@ -31,7 +31,7 @@ pub fn collect_sweeps<'a>(
     start: &'a Prepared,
     end: &'a Prepared,
 ) -> Vec<(&'a Placed, SweepKind<'a>, Aabb)> {
-    let starts: FxHashMap<u32, &Placed> = start.placed().map(|p| (p.id, p)).collect();
+    let starts: FxHashMap<u32, &Placed> = start.placed().map(|p| (p.id, p)).collect(); // LOOKUP
     let mut sweeps: Vec<_> = end
         .placed()
         .filter_map(|after| {

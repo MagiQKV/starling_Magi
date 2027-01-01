@@ -15,7 +15,11 @@ impl crate::game::ServerGame<'_> {
     /// matching NeoForge's documented `Animal.spawnChildFromBreeding` posting
     /// site; a rejected villager join instead leaves the child's bed free. On
     /// the server. API 395.
-    pub fn native_baby_entity_spawn(&mut self, call: mod_api::__private::BabyEntitySpawnCall<'_>) {
-        self.fire_baby_entity_spawn(call);
+    pub fn native_baby_entity_spawn(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        call: mod_api::__private::BabyEntitySpawnCall<'_>,
+    ) {
+        self.fire_baby_entity_spawn(lp, call);
     }
 }

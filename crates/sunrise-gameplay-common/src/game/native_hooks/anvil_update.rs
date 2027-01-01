@@ -10,6 +10,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// with the local player.
     fn native_anvil_update(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         player: u128,
         player_entity_id: i32,
         pos: [i32; 3],
@@ -20,6 +21,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
         let _dispatch = AnvilUpdateDispatch::enter();
         crate::game::native_hooks::fire::FireHooks::fire_anvil_update(
             self,
+            lp,
             player,
             player_entity_id,
             pos,
@@ -33,6 +35,7 @@ impl<'__sg, G: crate::game::SideGame<'__sg>> GameHooks<'__sg> for G {}
 
 /// Shared body for `PlayerRef::anvil_update` once the caller has established the player's turn.
 pub fn run_player_anvil_update<'g, G: crate::game::SideGame<'g>>(
+    lp: &mut crate::game::Turn<G::TurnSide>,
     game: &mut G,
     player: mod_api::PlayerRef,
     entity: i32,
@@ -46,7 +49,15 @@ pub fn run_player_anvil_update<'g, G: crate::game::SideGame<'g>>(
         material_cost: inputs.vanilla_material_cost,
     };
     let mut cancel = false;
-    game.native_anvil_update(player.uuid(), entity, pos, inputs, &mut edits, &mut cancel);
+    game.native_anvil_update(
+        lp,
+        player.uuid(),
+        entity,
+        pos,
+        inputs,
+        &mut edits,
+        &mut cancel,
+    );
     (!cancel).then_some(edits)
 }
 

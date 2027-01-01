@@ -8,7 +8,7 @@ pub use std::sync::Arc;
 pub use sunrise_core::nbt::{Compound, JavaString, Tag};
 pub use sunrise_core::random::{LegacyRandom, RandomSource as EngineRandom};
 pub use sunrise_items::items::{ItemStack as EngineStack, Items};
-use sunrise_level::fast_hash::FxHashMap;
+use sunrise_level::fast_hash::{FxHashMap, FxHashSet};
 #[cfg(test)]
 pub use sunrise_sim::parallel::ListenSnapshot;
 pub use sunrise_sim::parallel::TickThread;
@@ -19,9 +19,9 @@ pub mod block_edit;
 #[path = "api_values/block_state.rs"]
 pub mod block_state;
 
-pub struct LiveLevelRandom<'a>(pub(in crate::game) &'a mut LegacyRandom);
+pub struct LiveLevelRandom<'a, R: EngineRandom>(pub(in crate::game) &'a mut R);
 
-impl mod_api::RandomSource for LiveLevelRandom<'_> {
+impl<R: EngineRandom> mod_api::RandomSource for LiveLevelRandom<'_, R> {
     fn next_int(&mut self) -> i32 {
         self.0.next_int()
     }
@@ -46,7 +46,7 @@ impl mod_api::RandomSource for LiveLevelRandom<'_> {
 }
 
 /// Lend the actual stream directly without unwind restoration or transaction journaling.
-pub fn with_live_level_random(random: &mut LegacyRandom, draw: mod_api::RandomDraw<'_>) {
+pub fn with_live_level_random(random: &mut impl EngineRandom, draw: mod_api::RandomDraw<'_>) {
     draw.run(&mut LiveLevelRandom(random));
 }
 
@@ -302,14 +302,12 @@ pub fn group_block_states(
     registry: &sunrise_world::registry::BlockRegistry,
 ) -> (
     Vec<String>,
-    std::collections::HashMap<String, (Vec<std::collections::BTreeMap<String, String>>, u16)>,
+    FxHashMap<String, (Vec<std::collections::BTreeMap<String, String>>, u16)>,
 ) {
-    let mut blocks = std::collections::HashMap::<
-        String,
-        Vec<(usize, std::collections::BTreeMap<String, String>)>,
-    >::new();
+    let mut blocks =
+        FxHashMap::<String, Vec<(usize, std::collections::BTreeMap<String, String>)>>::default(); // LOOKUP
     let mut ordered = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FxHashSet::default(); // LOOKUP
     for index in 0..registry.len() {
         let state = registry
             .state(sunrise_world::registry::BlockStateId(index as u32))
@@ -328,7 +326,7 @@ pub fn group_block_states(
             .push((index, props));
     }
     let grouped = blocks
-        .into_iter()
+        .into_iter() // ORDER-FREE: consumer reads by block name only
         .map(|(name, states)| {
             let default = registry
                 .default_state(&name)
@@ -925,7 +923,7 @@ pub fn with_stack_view<R>(
             .get_or_init(|| project_stack(stack, metadata).ok())
             .clone()
     };
-    let overrides = std::cell::RefCell::new(FxHashMap::<String, Option<Tag>>::default());
+    let overrides = std::cell::RefCell::new(FxHashMap::<String, Option<Tag>>::default()); // LOOKUP
     let read_override = |id: &str| {
         let mut overrides = overrides.borrow_mut();
         if let Some(value) = overrides.get(id) {
@@ -2356,6 +2354,16 @@ pub mod item_model_snapshot_tests {
         }
         assert_eq!(
             StackView::new("example:unknown", 1).try_into_api(),
+            Err(StackReadError::UnknownItem)
+        );
+    }
+
+    /// Owned engine stacks with an unresolved item are refused before reaching `ItemResource`.
+    #[test]
+    fn owned_stack_conversion_refuses_an_unresolved_item() {
+        prepare_stack_boundary_tests();
+        assert_eq!(
+            EngineStack::new("example:unknown", 1).try_into_api(),
             Err(StackReadError::UnknownItem)
         );
     }

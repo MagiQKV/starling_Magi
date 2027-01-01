@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Starling with native mods (docs/starling-native-mods.md): the mods' horizon-mixins bundles
 # applied to Starling's source, built as a release is (build_apk.py, the fast profile). Runs on
-# the build VM and on GitHub's runners (.github/workflows/native-mods.yml).
+# the build VM and on GitHub's runners (.github/workflows/android.yml).
 #
 #   native_build.sh SOURCE OUT BUNDLE...
 #

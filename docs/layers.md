@@ -137,13 +137,15 @@ exposes. Ports to consoles and handhelds need them, and other projects can build
 Sunrise's own extras and its product, and every built-in address of an outside service vanilla doesn't contact.
 
 - **Belongs:** Sunrise's extras (zoom, Mouse Tweaks, sorting, smooth chat, the
-  music page, auto-reconnect...), Play with Friends and its relay, Discord, the "I'm playing" ping,
+  music page, auto-reconnect...), shader packs (`shaders/`) and HDR, which change the picture like
+  TAA and FXAA ([forking.md](forking.md)), Play with Friends and its relay, Discord, the "I'm playing" ping,
   telemetry and benchmark uploads, releases and updates, the hosting supervisor, the launcher.
 - **Examples:** `sunrise-addresses`, `sunrise-friends`, `sunrise-relay`, `sunrise-telemetry`,
   `sunrise-perf-share`, `sunrise-perf-overlay`, `sunrise-release-sign`, `sunrise-server`,
   `sunrise-heartbeat`, `sunrise-official`, `sunrise-discord`, `sunrise-reconnect`, `extras/mods/*`, `https://github.com/sunrise-org/sunrise-launcher`. Still in
   engine crates today:
-  `game/extras.rs` and `game/extras/`, `extras_ui.rs`, `chat_options.rs`.
+  `game/extras.rs` and `game/extras/`, `extras_ui.rs`, `chat_options.rs`, `sunrise-shaders`, `sunrise-hdr`,
+  `shader_ui.rs`, `hdr_calibration.rs`.
 - **Rules:**
   - It uses the platform's public API only, never the engine.
   - Until it moves, every Sunrise feature in the game sits behind the `sunrise-extras` feature
@@ -183,7 +185,8 @@ lookups; the platform owns profiling, resource access and Parts authoring. See t
 | A place mods, ports or Sunrise can hook into | engine + platform | an extension point in the engine crate, naming no type from above; its public face in the platform |
 | A mod hook or host interface | engine + platform | `sunrise-mod-vocab` owns the engine vocabulary and dispatch; `sunrise-mod-api` re-exports it for mods and links the native mod to the platform |
 | A mod package format | platform | `sunrise-mod-package` |
-| A shader or resource pack format vanilla doesn't read | platform | `sunrise-shaders`, `sunrise-optifine`, `sunrise-polytone`, or a new platform crate |
+| A resource pack format vanilla doesn't read | platform | `sunrise-optifine`, `sunrise-polytone`, or a new platform crate |
+| A shader pack format, or HDR | Sunrise extra (`sunrise-extras`, [forking.md](forking.md)) | `sunrise-shaders`, `sunrise-hdr` |
 | Controller support: a device, bindings, glyphs, pad menus | Sunrise built-in extra | `extras/mods/controllers/`, on the public client mod API ([Controllers](#controllers-and-ui-pages)) |
 | Splitscreen | official native mod (planned) | removed from the engine and launcher; the mod will use the existing mod API and native patch route |
 | A render pipeline capability vanilla's path doesn't use but a higher layer can't add without rebuilding the pipeline (the compositor) | engine | `gfx.rs` and `gfx/`, doing nothing on vanilla's path |
@@ -203,8 +206,8 @@ also goes behind `sunrise-extras`. That keeps each later move a pure file move.
 
 The target, after the split. It is not built yet: nothing moves before the split below is done.
 
-**What a build of this repository gives.** A complete game: vanilla play, the platform (mods, shader packs,
-HDR, the dedicated server) and no Sunrise layer. That means no extras (including built-in extras under `extras/`), telemetry or Discord,
+**What a build of this repository gives.** A complete game: vanilla play, the platform (mods, the dedicated
+server) and no Sunrise layer. That means no extras (including built-in extras under `extras/`), telemetry or Discord,
 no built-in outside address, and no launcher. Forks and builds from source get exactly
 that. sunrise-plain becomes a plain build of this repository.
 
@@ -561,7 +564,7 @@ fills them from the data it loaded, and nothing in them is per feature.
 fn creative_order(stack: &containers::Stack) -> Option<usize>;  // its place in vanilla's creative order
 ```
 
-- This is the stock order, the one the built-in sorter ranks by (the search tab's stacks, then the ungrouped items),
+- This is the stock order, the one the built-in sorter ranks by (the search tab's stacks),
   not the search tab as mods and permissions change it. The place of the same stack (same item and components,
   by `Stack::kind`), else its item's first place; `None` for an item the creative tabs don't show, or before the
   game has built them.

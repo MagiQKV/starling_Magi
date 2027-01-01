@@ -5,8 +5,8 @@ use std::{
 };
 use sunrise_core::nbt::Tag;
 use sunrise_gameplay_common::game::{
-    FallingBlock, boats_common::Boat, entity::Entity, fireworks::Rocket, general::GeneralRow,
-    minecarts::Minecart, tnt_common::PrimedTnt,
+    FallingBlock, boats_common::Boat, fireworks::Rocket, general::GeneralRow, minecarts::Minecart,
+    tnt_common::PrimedTnt,
 };
 use sunrise_items::{
     equipment::Equipment,
@@ -15,14 +15,12 @@ use sunrise_items::{
 use sunrise_sim::{
     entities::{ArmorStand, ExperienceOrb, ItemEntity},
     living_attributes::{Live, LivingAttributes},
-    mobs::{Mob, spawner::SpawnerExt as _},
+    mobs::{MobRead, spawner::SpawnerExt as _},
     projectiles::Projectile,
     thrown_trident::ThrownTrident,
 };
 
-pub(in crate::game::server_side::state_digest) trait BodyDigest:
-    Entity
-{
+pub(in crate::game::server_side::state_digest) trait BodyDigest {
     fn hash_body(&self, h: &mut DefaultHasher, items: &Items);
 }
 
@@ -83,15 +81,16 @@ pub(super) fn living_attributes(h: &mut DefaultHasher, live: &LivingAttributes) 
     }
 }
 
-impl BodyDigest for Mob {
+impl BodyDigest for MobRead<'_> {
     fn hash_body(&self, h: &mut DefaultHasher, items: &Items) {
-        let e = &self.extra;
+        let m = self.mob;
+        let e = &m.extra;
         (
-            self.absorption.to_bits(),
-            self.hurt_time,
-            self.death_time,
-            self.no_ai,
-            self.persistent,
+            m.absorption.to_bits(),
+            m.hurt_time,
+            m.death_time,
+            self.synced.no_ai(),
+            m.persistent,
         )
             .hash(h);
         (
@@ -103,7 +102,7 @@ impl BodyDigest for Mob {
             e.tame,
             e.owner,
             e.sitting,
-            e.sheared,
+            matches!(self.synced.species().and_then(|s| s.sheared()), Some(true)),
             e.size,
             e.profession.id(),
             e.villager_level,
@@ -115,7 +114,7 @@ impl BodyDigest for Mob {
         for item in &e.inventory {
             stack(h, Some(item), items);
         }
-        let a = self.attrs;
+        let a = m.attrs;
         (
             [
                 a.speed,
@@ -255,7 +254,7 @@ impl BodyDigest for Rocket {
             self.angled,
             self.owner,
             self.guest,
-            self.owner_uuid,
+            self.owner_ref,
             self.left_owner,
             self.last_deflected_by,
         )
@@ -279,7 +278,7 @@ impl BodyDigest for ThrownTrident {
             self.returning,
             discriminant(&self.pickup),
             self.owner,
-            self.owner_uuid,
+            self.owner_ref,
             self.guest,
             self.dealt_damage,
             self.in_ground_time,

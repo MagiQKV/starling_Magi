@@ -3,9 +3,7 @@
 use super::{Mob, Tag, float, text};
 use crate::mobs::finalize::Attr;
 
-/// The save keeps the entry the mob was loaded with, so its modifier list is
-/// stale where the mob holds none now (a saved `minecraft:baby` that `setBaby`
-/// removed). Armor is not read by the load, so its list is kept.
+/// The save keeps the entry the mob was loaded with, so its modifier list is stale where the mob holds none now; armor is not read by the load, so its list is kept.
 pub(super) fn forget_stale_modifiers(list: &mut [Tag], attr: Attr) {
     let id = format!("minecraft:{}", attr.name());
     if attr != Attr::Armor
@@ -13,13 +11,10 @@ pub(super) fn forget_stale_modifiers(list: &mut [Tag], attr: Attr) {
             .iter_mut()
             .find(|t| text(t.get("id")).as_deref() == Some(id.as_str()))
     {
-        entry.remove(&"modifiers".into());
+        entry.remove_str("modifiers");
     }
 }
-/// `AttributeInstance.apply` for the saved permanent modifiers of the attributes
-/// the mob's store models (`LivingEntity.readAdditionalSaveData`, after the
-/// bases): each lands under its id, replacing one it already holds. A malformed
-/// entry is skipped; vanilla drops the whole list for one.
+/// `AttributeInstance.apply` for the saved permanent modifiers of the attributes the mob's store models, after the bases.
 pub(super) fn read_attribute_modifiers(m: &mut Mob, tag: &Tag) {
     use crate::mobs::finalize::{Op, add_modifier};
     let Some(Tag::List(attrs)) = tag.get("attributes") else {
@@ -60,10 +55,7 @@ pub(super) fn read_attribute_modifiers(m: &mut Mob, tag: &Tag) {
     }
 }
 
-/// `LivingEntity.readAdditionalSaveData` applies the saved permanent attribute
-/// modifiers (`AttributeInstance.apply`), then Zombie/Piglin `setBaby(IsBaby)`
-/// removes a saved `minecraft:baby`. Expected values come from the vanilla
-/// formula (`AttributeInstance.calculateValue`) worked by hand.
+/// `LivingEntity.readAdditionalSaveData` applies the saved permanent attribute modifiers, then Zombie/Piglin `setBaby(IsBaby)` removes a saved `minecraft:baby`.
 #[cfg(test)]
 mod saved_attribute_modifier_tests {
     use crate::entity_nbt::*;
@@ -72,6 +64,7 @@ mod saved_attribute_modifier_tests {
         finalize::{self, Attr, Op},
         sensor_scan_tests::kind,
     };
+    use crate::store::base::EntityBase;
     fn types() -> HashMap<String, Arc<MobType>> {
         let mut zombie = (*kind()).clone();
         zombie.id = "minecraft:zombie".into();
@@ -84,7 +77,7 @@ mod saved_attribute_modifier_tests {
         ]));
         HashMap::from([("minecraft:zombie".to_owned(), Arc::new(zombie))])
     }
-    fn load(attributes: &str, extra: &str) -> Mob {
+    fn load(attributes: &str, extra: &str) -> (EntityBase, Mob, MobSyncedWork) {
         let snbt = format!(
             r#"{{id:"minecraft:zombie",Pos:[0.5d,64d,0.5d],{extra}attributes:{attributes}}}"#
         );
@@ -94,7 +87,7 @@ mod saved_attribute_modifier_tests {
     #[test]
     fn saved_modifiers_apply_by_operation_and_raise_the_loaded_health() {
         // attack_damage: 4 + 8 = 12; 12 + 12 * 0.5 = 18; 18 * (1 + 1) = 36.
-        let m = load(
+        let (base, m, synced) = load(
             r#"[{id:"minecraft:attack_damage",base:4d,modifiers:[
                 {id:"t:total",amount:1d,operation:"add_multiplied_total"},
                 {id:"t:base",amount:0.5d,operation:"add_multiplied_base"},
@@ -106,14 +99,22 @@ mod saved_attribute_modifier_tests {
         assert_eq!(finalize::value(&m, Attr::AttackDamage), 36.0);
         assert_eq!(finalize::value(&m, Attr::MaxHealth), 22.0);
         // No saved Health: the max health, which now counts the modifier.
-        assert_eq!(m.health, 22.0);
+        assert_eq!(synced.health(), 22.0);
         assert!(finalize::has_modifier(
             &m,
             Attr::MaxHealth,
             "minecraft:leader_zombie_bonus"
         ));
         // And it is saved again.
-        let saved = mob_to_nbt(&m, [1, 0, 0, 1], None, None, |_| None, &Default::default());
+        let saved = mob_to_nbt(
+            &m,
+            &base,
+            synced.read(),
+            None,
+            None,
+            |_| None,
+            &Default::default(),
+        );
         let Some(Tag::List(list)) = saved.get("attributes") else {
             panic!("no attributes");
         };
@@ -129,7 +130,7 @@ mod saved_attribute_modifier_tests {
     }
     #[test]
     fn a_modifier_replaces_its_id_and_an_unreadable_one_is_skipped() {
-        let m = load(
+        let (_, m, _) = load(
             r#"[{id:"minecraft:movement_speed",base:0.23d,modifiers:[
                 {id:"slow",amount:-0.2d,operation:"add_multiplied_total"},
                 {id:"minecraft:slow",amount:-0.5d,operation:"add_multiplied_total"},
@@ -164,10 +165,11 @@ mod saved_attribute_modifier_tests {
             r#"{{id:"minecraft:zombie",Pos:[0.5d,64d,0.5d],IsBaby:0b,attributes:{saved}}}"#
         );
         let raw = sunrise_core::nbt::parse_snbt(&snbt).unwrap().0;
-        let m = mob_from_nbt(&raw, &types(), 1, None).unwrap();
+        let (base, m, synced) = mob_from_nbt(&raw, &types(), 1, None).unwrap();
         let out = mob_to_nbt(
             &m,
-            [1, 0, 0, 1],
+            &base,
+            synced.read(),
             Some(&raw),
             None,
             |_| None,
@@ -181,8 +183,7 @@ mod saved_attribute_modifier_tests {
                 .find(|a| text(a.get("id")).as_deref() == Some(id))
                 .unwrap()
         };
-        // The speed entry stays with its base and no modifiers, as vanilla
-        // packs it; the unread armor entry is kept as it was saved.
+        // The speed entry stays with its base and no modifiers, as vanilla packs it; the unread armor entry is kept as it was saved.
         let speed = entry("minecraft:movement_speed");
         assert_eq!(float(speed.get("base")), Some(0.23));
         assert!(speed.get("modifiers").is_none());
@@ -194,7 +195,7 @@ mod saved_attribute_modifier_tests {
             {id:"minecraft:baby",amount:0.5d,operation:"add_multiplied_base"},
             {id:"t:keep",amount:0.1d,operation:"add_value"}]}]"#;
         for (extra, baby) in [("", false), ("IsBaby:0b,", false), ("IsBaby:1b,", true)] {
-            let m = load(saved, extra);
+            let (base, m, synced) = load(saved, extra);
             assert!(
                 !finalize::has_modifier(&m, Attr::MovementSpeed, "minecraft:baby"),
                 "{extra}"
@@ -208,17 +209,21 @@ mod saved_attribute_modifier_tests {
                 "{extra}"
             );
             // The permanent modifier is not saved again either.
-            let out = mob_to_nbt(&m, [1, 0, 0, 1], None, None, |_| None, &Default::default());
+            let out = mob_to_nbt(
+                &m,
+                &base,
+                synced.read(),
+                None,
+                None,
+                |_| None,
+                &Default::default(),
+            );
             let text = format!("{out:?}");
             assert!(!text.contains("minecraft:baby"), "{extra}: {text}");
         }
     }
 
-    /// `readAdditionalSaveData` stores `AbsorptionAmount` through
-    /// `internalSetAbsorptionAmount`, which does not clamp (only
-    /// `setAbsorptionAmount` does), and `addAdditionalSaveData` writes it back
-    /// as it is: a negative amount, or one above `max_absorption` (0 without
-    /// the Absorption effect), survives a load and a save.
+    /// `AbsorptionAmount` loads unclamped and saves back as it is: a negative amount, or one above `max_absorption`, survives a load and a save.
     #[test]
     fn absorption_amount_loads_and_saves_unclamped() {
         for (saved, expected) in [
@@ -228,9 +233,17 @@ mod saved_attribute_modifier_tests {
             ("AbsorptionAmount:3.5f,", 3.5),
             ("AbsorptionAmount:1.0E30f,", 1.0e30),
         ] {
-            let m = load("[]", saved);
+            let (base, m, synced) = load("[]", saved);
             assert_eq!(m.absorption, expected, "{saved}");
-            let out = mob_to_nbt(&m, [1, 0, 0, 1], None, None, |_| None, &Default::default());
+            let out = mob_to_nbt(
+                &m,
+                &base,
+                synced.read(),
+                None,
+                None,
+                |_| None,
+                &Default::default(),
+            );
             assert_eq!(
                 out.get("AbsorptionAmount"),
                 Some(&Tag::Float(expected.to_bits())),

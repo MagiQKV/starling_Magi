@@ -8,8 +8,9 @@ impl crate::game::ServerGame<'_> {
     /// pack's group data finalization reads. Server-side.
     pub(in crate::game) fn native_finalize_spawn(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         call: mod_api::__private::FinalizeSpawnCall<'_>,
     ) {
-        self.fire_finalize_spawn(call);
+        self.fire_finalize_spawn(lp, call);
     }
 }

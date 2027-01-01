@@ -122,71 +122,73 @@ pub(crate) fn run_summon_replies_with_the_custom_name_of_every_kind() {
     );
 
     with_game(|game| {
-        for (index, (record, (expected_cmd, expect_components))) in
-            records.iter().zip(expected_cases.iter()).enumerate()
-        {
-            let cmd = record["cmd"].as_str().unwrap();
-            assert_eq!(cmd, expected_cmd.as_str(), "case #{index} identity/order");
-            let line = cmd.strip_prefix('/').unwrap_or(cmd);
-            game.server.chat_capture = Some(Vec::new());
-            game.server.cmds.0.results = Some(Vec::new());
-            game.run_command(line);
-            let captured = game.server.chat_capture.take().unwrap_or_default();
-            let expected_messages = record["messages"].as_array().unwrap();
-            assert_eq!(
-                captured.len(),
-                expected_messages.len(),
-                "case #{index} message count: {cmd}"
-            );
-            let messages: Vec<serde_json::Value> = captured
-                .iter()
-                .map(sunrise_gameplay::game::server_side::command_harness::spans)
-                .collect();
-            assert_eq!(
-                serde_json::Value::Array(messages),
-                record["messages"],
-                "case #{index} spans: {cmd}"
-            );
-            if *expect_components {
-                let expected_components = record["components"]
-                    .as_array()
-                    .expect("structured components recorded");
+        game.with_turn(|game, lp| {
+            for (index, (record, (expected_cmd, expect_components))) in
+                records.iter().zip(expected_cases.iter()).enumerate()
+            {
+                let cmd = record["cmd"].as_str().unwrap();
+                assert_eq!(cmd, expected_cmd.as_str(), "case #{index} identity/order");
+                let line = cmd.strip_prefix('/').unwrap_or(cmd);
+                game.server.chat_capture = Some(Vec::new());
+                game.server.cmds.0.results = Some(Vec::new());
+                game.run_command(lp, line);
+                let captured = game.server.chat_capture.take().unwrap_or_default();
+                let expected_messages = record["messages"].as_array().unwrap();
                 assert_eq!(
                     captured.len(),
-                    expected_components.len(),
-                    "case #{index} component count: {cmd}"
+                    expected_messages.len(),
+                    "case #{index} message count: {cmd}"
                 );
-                let components: Vec<serde_json::Value> = captured
+                let messages: Vec<serde_json::Value> = captured
+                    .iter()
+                    .map(sunrise_gameplay::game::server_side::command_harness::spans)
+                    .collect();
+                assert_eq!(
+                    serde_json::Value::Array(messages),
+                    record["messages"],
+                    "case #{index} spans: {cmd}"
+                );
+                if *expect_components {
+                    let expected_components = record["components"]
+                        .as_array()
+                        .expect("structured components recorded");
+                    assert_eq!(
+                        captured.len(),
+                        expected_components.len(),
+                        "case #{index} component count: {cmd}"
+                    );
+                    let components: Vec<serde_json::Value> = captured
                     .iter()
                     .map(sunrise_gameplay::game::server_side::command_harness::canonical_component)
                     .collect();
+                    assert_eq!(
+                        serde_json::Value::Array(components),
+                        record["components"],
+                        "case #{index} components: {cmd}"
+                    );
+                } else {
+                    assert!(
+                        record.get("components").is_none(),
+                        "case #{index} unexpected components field: {cmd}"
+                    );
+                }
+                let results: Vec<serde_json::Value> = game
+                    .server
+                    .cmds
+                    .0
+                    .results
+                    .take()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(success, value)| serde_json::json!([success, value]))
+                    .collect();
                 assert_eq!(
-                    serde_json::Value::Array(components),
-                    record["components"],
-                    "case #{index} components: {cmd}"
-                );
-            } else {
-                assert!(
-                    record.get("components").is_none(),
-                    "case #{index} unexpected components field: {cmd}"
+                    serde_json::Value::Array(results),
+                    record["results"],
+                    "case #{index} results: {cmd}"
                 );
             }
-            let results: Vec<serde_json::Value> = game
-                .server
-                .cmds
-                .0
-                .results
-                .take()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(success, value)| serde_json::json!([success, value]))
-                .collect();
-            assert_eq!(
-                serde_json::Value::Array(results),
-                record["results"],
-                "case #{index} results: {cmd}"
-            );
-        }
+        })
     });
 }
 
@@ -199,31 +201,33 @@ pub(crate) fn run_summon_replies_with_the_custom_name_of_every_kind() {
 #[ignore = "daily"]
 fn summon_item_succeeds_with_and_without_nbt_without_leaving_an_entity() {
     with_game(|game| {
-        for command in [
-            "summon minecraft:item 4.5 200 4.5",
-            "summon minecraft:item 4.5 200 4.5 {}",
-        ] {
-            let before = game.server.next_entity;
-            game.server.chat_capture = Some(Vec::new());
-            let ok = game.run_command(command);
-            let lines = game.server.chat_capture.take().unwrap_or_default();
-            assert!(ok, "{command}: {lines:?}");
-            assert_eq!(game.server.next_entity, before + 1, "{command}");
-            assert!(game.entities.dropped.is_empty(), "{command}");
-            let components: Vec<serde_json::Value> = lines
-                .iter()
-                .map(|line| {
-                    serde_json::to_value(line.component()).expect("text component serializes")
-                })
-                .collect();
-            assert_eq!(
-                components,
-                vec![serde_json::json!({
-                    "translate": "commands.summon.success",
-                    "with": [{ "text": "" }],
-                })],
-                "{command}"
-            );
-        }
+        game.with_turn(|game, lp| {
+            for command in [
+                "summon minecraft:item 4.5 200 4.5",
+                "summon minecraft:item 4.5 200 4.5 {}",
+            ] {
+                let before = game.server.next_entity;
+                game.server.chat_capture = Some(Vec::new());
+                let ok = game.run_command(lp, command);
+                let lines = game.server.chat_capture.take().unwrap_or_default();
+                assert!(ok, "{command}: {lines:?}");
+                assert_eq!(game.server.next_entity, before + 1, "{command}");
+                assert_eq!(lp.common.lv.bodies.items.iter().len(), 0, "{command}");
+                let components: Vec<serde_json::Value> = lines
+                    .iter()
+                    .map(|line| {
+                        serde_json::to_value(line.component()).expect("text component serializes")
+                    })
+                    .collect();
+                assert_eq!(
+                    components,
+                    vec![serde_json::json!({
+                        "translate": "commands.summon.success",
+                        "with": [{ "text": "" }],
+                    })],
+                    "{command}"
+                );
+            }
+        })
     });
 }

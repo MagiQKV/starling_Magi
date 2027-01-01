@@ -6,6 +6,6 @@ pub mod tests {
     use sunrise_core::geometry::Vec3;
 
     pub fn boat() -> Boat {
-        Boat::new(1, Arc::from("oak"), Vec3::ZERO, 0.0)
+        Boat::new(Arc::from("oak"), Vec3::ZERO, 0.0)
     }
 }

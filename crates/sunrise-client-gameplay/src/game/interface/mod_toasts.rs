@@ -71,11 +71,15 @@ impl crate::game::ClientGame<'_> {
         Ok(())
     }
 
-    pub(in crate::game::client_side) fn admit_mod_toasts(&mut self) {
+    pub(in crate::game::client_side) fn admit_mod_toasts(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         // Take one snapshot before invoking listeners. A request from toast_add is
         // for the next update, not a recursive add or part of this snapshot.
         for mut request in std::mem::take(self.client.toast_manager.pending_mod.get_mut()) {
             if !self.admit_toast(
+                lp,
                 ToastKind::Mod,
                 &mut request.toast.title,
                 &mut request.toast.message,
@@ -106,6 +110,7 @@ impl crate::game::ClientGame<'_> {
     /// The mod toast in `slot`; the rectangle drawn, `[x, y, width, height]`.
     pub(in crate::game::client_side) fn draw_mod_toast(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         entry: &Entry,
         slot: usize,
@@ -120,7 +125,9 @@ impl crate::game::ClientGame<'_> {
         // AdvancementToast's icon: 16 pixels square at (8, 8).
         let (x, y) = (x + 8.0, y + 8.0);
         match &entry.request.icon {
-            Some(Icon::Item(stack)) => self.draw_item_model_with_owner(batch, stack, x, y, None),
+            Some(Icon::Item(stack)) => {
+                self.draw_item_model_with_owner(lp, batch, stack, x, y, None)
+            }
             Some(Icon::Sprite(id)) => batch.sprite_scaled(atlas, id, x, y, 16.0, 16.0, u32::MAX),
             None => {}
         }

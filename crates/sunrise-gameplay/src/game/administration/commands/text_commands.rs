@@ -1,15 +1,11 @@
 //! `/tellraw` (TellRawCommand) and `/title` (TitleCommand).
 use super::{Arg, Context, R, Target, err};
-use sunrise_game_data::text::Text;
+use serde_json::{Map, Value};
+use sunrise_game_data::text::{GRAY, Text};
 use sunrise_protocol::packets::play::{self, Clientbound as C};
 use sunrise_sim::lan::data::component_nbt;
 
-/// `EntitySelector.COMPILABLE_CODEC` (`CompilableString.CommandParserHelper.apply`):
-/// the `selector` of a selector component and the `entity` of an nbt
-/// component are parsed when the component is decoded, and text left after
-/// the selector is `command.trailing_data`. Either failure makes the whole
-/// component invalid, with vanilla's message. (A score `name` is an `Either`
-/// that falls back to a plain name, so it never fails.)
+/// `EntitySelector.COMPILABLE_CODEC`: a `selector` (or an nbt `entity`) that does not compile, or leaves text after it, makes the component invalid.
 pub(in crate::game) fn invalid_selector(
     v: &serde_json::Value,
     reg: &sunrise_command::Registries,
@@ -33,8 +29,7 @@ pub(in crate::game) fn invalid_selector(
     }
 }
 
-/// `EntitySelectorParser.parse` on all of `source`; the error's
-/// `getMessage` on failure.
+/// `EntitySelectorParser.parse` on all of `source`; the error's `getMessage` on failure.
 pub(in crate::game) fn compile_selector(
     source: &str,
     reg: &sunrise_command::Registries,
@@ -64,10 +59,62 @@ pub(in crate::game) fn compile_selector(
     }
 }
 
+/// The `selector` of a selector component: `score` and the text kinds precede it in the content order unless `type` names it.
+fn selector_source(o: &Map<String, Value>) -> Option<&str> {
+    let selector = o.get("selector")?.as_str()?;
+    let chosen = match o.get("type").and_then(Value::as_str) {
+        Some(kind) => kind == "selector",
+        None => ["text", "translate", "keybind", "score"]
+            .iter()
+            .all(|key| !o.contains_key(*key)),
+    };
+    chosen.then_some(selector)
+}
+
+/// Every selector, nbt and score object of a component; a `separator` is resolved by the content that owns it.
+fn collect_contents(v: &Value, out: &mut Vec<Map<String, Value>>) {
+    match v {
+        Value::Object(o) => {
+            if selector_source(o).is_some() || o.contains_key("nbt") || o.contains_key("score") {
+                out.push(o.clone());
+            }
+            for (key, child) in o {
+                if key != "separator" {
+                    collect_contents(child, out);
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| collect_contents(x, out)),
+        _ => {}
+    }
+}
+
+/// `ComponentUtils.formatList`: one value is itself, several are joined by `separator`.
+fn format_list(mut values: Vec<Text>, separator: &Text) -> Text {
+    match values.len() {
+        0 => Text::empty(),
+        1 => values.remove(0),
+        _ => {
+            let mut out = Text::empty();
+            for (i, value) in values.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(separator.clone());
+                }
+                out.push(value);
+            }
+            out
+        }
+    }
+}
+
 impl crate::game::ServerGame<'_> {
-    /// ComponentArgument with selectors resolved for the source
-    /// (ComponentUtils.updateForEntity: names joined by ", ").
-    pub(in crate::game) fn component_arg(&mut self, ctx: &Context, name: &str) -> R<Text> {
+    /// ComponentArgument with its selectors, scores and nbt resolved for the source (ComponentUtils.updateForEntity).
+    pub(in crate::game) fn component_arg(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+        name: &str,
+    ) -> R<Text> {
         let Some(Arg::Str(json)) = ctx.get(name) else {
             return Ok(Text::empty());
         };
@@ -76,42 +123,28 @@ impl crate::game::ServerGame<'_> {
         if let Some(message) = invalid_selector(&value, &self.common.ui.registries) {
             return Err(err("argument.component.invalid", &[&message]));
         }
-        // NbtContents.resolve: the path's values in the entity, block or
-        // storage data, rich-styled (or plain, or interpreted), ", "-joined.
-        // ScoreContents.resolve: the holder's score in the objective.
-        let nbt_values = std::cell::RefCell::new(Vec::new());
-        {
-            let mut collect = |o: &serde_json::Map<String, serde_json::Value>| {
-                if o.contains_key("nbt") || o.contains_key("score") {
-                    nbt_values.borrow_mut().push(o.clone());
-                }
-            };
-            fn walk(
-                v: &serde_json::Value,
-                f: &mut dyn FnMut(&serde_json::Map<String, serde_json::Value>),
-            ) {
-                match v {
-                    serde_json::Value::Object(o) => {
-                        f(o);
-                        for (_, x) in o {
-                            walk(x, f);
-                        }
-                    }
-                    serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, f)),
-                    _ => {}
-                }
-            }
-            walk(&value, &mut collect);
-        }
-        let mut resolved: Vec<(serde_json::Map<String, serde_json::Value>, Text)> = Vec::new();
-        for o in nbt_values.into_inner() {
-            let t = if o.contains_key("score") {
-                self.resolve_score_component(&o)?
+        self.resolve_text_component(lp, &value)
+    }
+    /// A decoded component with each selector, nbt and score content replaced by its resolved text.
+    fn resolve_text_component(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        value: &Value,
+    ) -> R<Text> {
+        let mut contents = Vec::new();
+        collect_contents(value, &mut contents);
+        let mut resolved: Vec<(Map<String, Value>, Text)> = Vec::new();
+        for o in contents {
+            let t = if selector_source(&o).is_some() {
+                self.resolve_selector_component(lp, &o)?
+            } else if o.contains_key("score") {
+                self.resolve_score_component(lp, &o)?
             } else {
-                self.resolve_nbt_component(&o)
+                self.resolve_nbt_component(lp, &o)?
             };
             resolved.push((o, t));
         }
+        // A selector inside a hover event is not a content of its own: the default separator joins it.
         let mut resolve = |raw: &str| -> Text {
             let mut reader = sunrise_command::Reader::new(raw);
             let entities = sunrise_command::args::ArgType::Entity {
@@ -122,18 +155,12 @@ impl crate::game::ServerGame<'_> {
             else {
                 return Text::literal(raw);
             };
-            let found = self.select(&sel);
-            let mut out = Text::empty();
-            for (i, t) in found.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(Text::literal(", "));
-                }
-                out.push(self.target_name(t));
-            }
-            out
+            let found = self.select(lp, &sel);
+            let names = found.into_iter().map(|t| self.target_name(lp, t)).collect();
+            format_list(names, &Text::colored(", ", GRAY))
         };
         Ok(sunrise_game_data::component::to_text_with(
-            &value,
+            value,
             &mut resolve,
             &mut |o| {
                 resolved
@@ -143,10 +170,42 @@ impl crate::game::ServerGame<'_> {
             },
         ))
     }
-    /// The text of a `score` component (ScoreContents.resolve): the named
-    /// holder's score, `*` being the player the command runs for.
+    /// A content's `separator` resolved as a component, or `default` without one.
+    fn resolve_separator(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        o: &Map<String, Value>,
+        default: Text,
+    ) -> R<Text> {
+        match o.get("separator") {
+            Some(separator) => self.resolve_text_component(lp, separator),
+            None => Ok(default),
+        }
+    }
+    /// `SelectorContents.resolve`: the matched entities' names joined by the separator (gray ", " by default).
+    fn resolve_selector_component(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        o: &Map<String, Value>,
+    ) -> R<Text> {
+        let separator = self.resolve_separator(lp, o, Text::colored(", ", GRAY))?;
+        let raw = selector_source(o).unwrap_or_default();
+        let mut reader = sunrise_command::Reader::new(raw);
+        let entities = sunrise_command::args::ArgType::Entity {
+            single: false,
+            players: false,
+        };
+        let Ok(Arg::Entity(sel)) = entities.parse(&mut reader, &self.common.ui.registries) else {
+            return Ok(Text::literal(raw));
+        };
+        let found = self.select(lp, &sel);
+        let names = found.into_iter().map(|t| self.target_name(lp, t)).collect();
+        Ok(format_list(names, &separator))
+    }
+    /// The text of a `score` component (ScoreContents.resolve): the named holder's score, `*` being the player the command runs for.
     pub(in crate::game::server_side) fn resolve_score_component(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         o: &serde_json::Map<String, serde_json::Value>,
     ) -> R<Text> {
         let score = o.get("score");
@@ -155,8 +214,7 @@ impl crate::game::ServerGame<'_> {
             field("name").unwrap_or(""),
             field("objective").unwrap_or(""),
         );
-        // findTargetName: a selector that matches one entity is that entity,
-        // one that matches none is just the name.
+        // findTargetName: a selector that matches one entity is that entity, one that matches none is just the name.
         let mut reader = sunrise_command::Reader::new(name);
         let ty = sunrise_command::args::ArgType::Entity {
             single: false,
@@ -166,16 +224,16 @@ impl crate::game::ServerGame<'_> {
         if let Ok(Arg::Entity(sel)) = ty.parse(&mut reader, &self.common.ui.registries)
             && !reader.can_read()
         {
-            let found = self.select(&sel);
+            let found = self.select(lp, &sel);
             if found.len() > 1 {
                 return Err(err("argument.entity.toomany", &[]));
             }
-            if let Some(t) = found.first().and_then(|t| self.holder_name(*t)) {
+            if let Some(t) = found.first().and_then(|t| self.holder_name(lp, *t)) {
                 holder = t;
             }
         }
         if holder == "*" {
-            holder = self.acting_player_name().to_owned();
+            holder = self.acting_player_name(lp).to_owned();
         }
         let board = &self.common.score.board;
         let (Some(objective), Some(score)) =
@@ -191,11 +249,12 @@ impl crate::game::ServerGame<'_> {
             ));
         Ok(format.format(score.value))
     }
-    /// The text of an `nbt` component.
+    /// `NbtContents.resolve`: the path's values in the entity, block or storage data, rich-styled (or plain, or interpreted), joined by the separator.
     pub(in crate::game::server_side) fn resolve_nbt_component(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         o: &serde_json::Map<String, serde_json::Value>,
-    ) -> Text {
+    ) -> R<Text> {
         use sunrise_core::nbt::Tag;
         let path = o.get("nbt").and_then(|v| v.as_str()).unwrap_or("");
         let mut sources: Vec<Tag> = Vec::new();
@@ -206,8 +265,8 @@ impl crate::game::ServerGame<'_> {
                 players: false,
             };
             if let Ok(Arg::Entity(s)) = ty.parse(&mut reader, &self.common.ui.registries) {
-                for t in self.select(&s) {
-                    if let Ok(tag) = self.data_of(&super::data::DataRef::Entity(t)) {
+                for t in self.select(lp, &s) {
+                    if let Ok(tag) = self.data_of(lp, &super::data::DataRef::Entity(t)) {
                         sources.push(tag);
                     }
                 }
@@ -220,19 +279,20 @@ impl crate::game::ServerGame<'_> {
             };
             sources.push(self.common.score.storage.get(&id));
         } else if let Some(pos) = o.get("block").and_then(|v| v.as_str()) {
-            let p: Vec<i32> = pos
-                .split_whitespace()
-                .filter_map(|v| v.parse().ok())
-                .collect();
-            if let [x, y, z] = p[..]
-                && let Ok(tag) = self.data_of(&super::data::DataRef::Block([x, y, z]))
-            {
-                sources.push(tag);
+            // BlockDataSource: a BlockPosArgument, so `~` and `^` resolve against the source.
+            let mut reader = sunrise_command::Reader::new(pos);
+            let block_pos = sunrise_command::args::ArgType::BlockPos;
+            if let Ok(Arg::Coords(c)) = block_pos.parse(&mut reader, &self.common.ui.registries) {
+                let at = self.resolve_coords(lp, &c).map(|v| v.floor() as i32);
+                if let Ok(tag) = self.data_of(lp, &super::data::DataRef::Block(at)) {
+                    sources.push(tag);
+                }
             }
         }
         let Ok(compiled) = sunrise_game_data::nbt_path::NbtPath::parse(path) else {
-            return Text::empty();
+            return Ok(Text::empty());
         };
+        let separator = self.resolve_separator(lp, o, Text::literal(", "))?;
         let plain = o.get("plain").and_then(|v| v.as_bool()) == Some(true);
         let interpret = o.get("interpret").and_then(|v| v.as_bool()) == Some(true);
         let mut out = Text::empty();
@@ -240,7 +300,7 @@ impl crate::game::ServerGame<'_> {
         for data in &sources {
             for tag in compiled.get(data).unwrap_or_default() {
                 if !first {
-                    out.push(Text::literal(", "));
+                    out.push(separator.clone());
                 }
                 first = false;
                 let piece = if interpret {
@@ -255,37 +315,49 @@ impl crate::game::ServerGame<'_> {
                 out.push(piece);
             }
         }
-        out
+        Ok(out)
     }
     /// The players the command reaches: the window's own and the LAN guests.
-    pub(in crate::game::server_side) fn player_targets(&mut self, ctx: &Context) -> R<Vec<Target>> {
-        let targets = self.entities(ctx, "targets", true)?;
+    pub(in crate::game::server_side) fn player_targets(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<Vec<Target>> {
+        let targets = self.entities(lp, ctx, "targets", true)?;
         Ok(targets
             .into_iter()
             .filter(|t| matches!(t, Target::Player | Target::Guest(_)))
             .collect())
     }
-    pub(in crate::game::server_side) fn cmd_tellraw(&mut self, ctx: &Context) -> R<i32> {
-        let players = self.player_targets(ctx)?;
-        let message = self.component_arg(ctx, "message")?;
+    pub(in crate::game::server_side) fn cmd_tellraw(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
+        let players = self.player_targets(lp, ctx)?;
+        let message = self.component_arg(lp, ctx, "message")?;
         // Each player's chat (a guest's through the connection).
         for &t in &players {
-            self.for_player(t, |g| g.server_system_message(message.clone()));
+            self.for_player(lp, t, |g, lp| g.server_system_message(lp, message.clone()));
         }
         Ok(players.len() as i32)
     }
-    pub(in crate::game::server_side) fn cmd_title(&mut self, ctx: &Context) -> R<i32> {
-        let players = self.player_targets(ctx)?;
+    pub(in crate::game::server_side) fn cmd_title(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
+        let players = self.player_targets(lp, ctx)?;
         let n = players.len();
         let name = players
             .first()
-            .map_or_else(Text::empty, |t| self.target_name(*t));
+            .map_or_else(Text::empty, |t| self.target_name(lp, *t));
         let single = n == 1;
         let key = if ctx.has("clear") {
-            self.titles_or_packet(&players, C::ClearTitles(play::Bool1 { value: false }));
+            self.titles_or_packet(lp, &players, C::ClearTitles(play::Bool1 { value: false }));
             "cleared"
         } else if ctx.has("reset") {
-            self.titles_or_packet(&players, C::ClearTitles(play::Bool1 { value: true }));
+            self.titles_or_packet(lp, &players, C::ClearTitles(play::Bool1 { value: true }));
             "reset"
         } else if ctx.has("times") {
             let get = |k: &str| match ctx.get(k) {
@@ -294,6 +366,7 @@ impl crate::game::ServerGame<'_> {
             };
             let (fade_in, stay, fade_out) = (get("fadeIn"), get("stay"), get("fadeOut"));
             self.titles_or_packet(
+                lp,
                 &players,
                 C::SetTitlesAnimation(play::TitlesAnimation {
                     fade_in,
@@ -303,18 +376,18 @@ impl crate::game::ServerGame<'_> {
             );
             "times"
         } else {
-            let text = self.component_arg(ctx, "title")?;
+            let text = self.component_arg(lp, ctx, "title")?;
             let sent = play::Text {
                 text: component_nbt(&text.component()),
             };
             if ctx.has("subtitle") {
-                self.titles_or_packet(&players, C::SetSubtitleText(sent));
+                self.titles_or_packet(lp, &players, C::SetSubtitleText(sent));
                 "show.subtitle"
             } else if ctx.has("actionbar") {
-                self.titles_or_packet(&players, C::SetActionBarText(sent));
+                self.titles_or_packet(lp, &players, C::SetActionBarText(sent));
                 "show.actionbar"
             } else {
-                self.titles_or_packet(&players, C::SetTitleText(sent));
+                self.titles_or_packet(lp, &players, C::SetTitleText(sent));
                 "show.title"
             }
         };
@@ -326,7 +399,7 @@ impl crate::game::ServerGame<'_> {
                 &[Text::literal(n.to_string())],
             )
         };
-        self.feedback(message);
+        self.feedback(lp, message);
         Ok(n as i32)
     }
 }
@@ -372,6 +445,25 @@ pub(in crate::game) mod tests {
         assert_eq!(
             check(r#"{"score":{"name":"@a foo","objective":"o"}}"#),
             None
+        );
+    }
+
+    #[test]
+    fn a_separator_belongs_to_its_content_and_text_kinds_precede_the_selector() {
+        let parse = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap();
+        let mut found = Vec::new();
+        super::collect_contents(
+            &parse(r#"{"selector":"@a","separator":{"nbt":"a","storage":"x:y"}}"#),
+            &mut found,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(super::selector_source(&found[0]), Some("@a"));
+        let text_wins = parse(r#"{"text":"t","selector":"@a"}"#);
+        assert_eq!(super::selector_source(text_wins.as_object().unwrap()), None);
+        let typed = parse(r#"{"type":"selector","text":"t","selector":"@a"}"#);
+        assert_eq!(
+            super::selector_source(typed.as_object().unwrap()),
+            Some("@a")
         );
     }
 }

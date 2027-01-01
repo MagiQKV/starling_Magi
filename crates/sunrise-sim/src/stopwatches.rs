@@ -28,7 +28,7 @@ impl Stopwatch {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stopwatches {
-    watches: BTreeMap<String, Stopwatch>,
+    watches: BTreeMap<String, Stopwatch>, // ORDER: Stopwatches.stopwatches (pack: TreeMap)
     dirty: bool,
 }
 fn file(root: &Path) -> PathBuf {
@@ -56,6 +56,52 @@ impl Stopwatches {
         }
         s
     }
+
+    /// Reads `data/minecraft/stopwatches.dat` through the bound root handle.
+    pub fn load_bound(root: &save::root::RootHandle) -> Self {
+        let mut s = Self::default();
+        let now = current_time();
+        let Ok(rel) = save::root::RelPath::saved_data("stopwatches") else {
+            return s;
+        };
+        if let Ok(Some(Tag::Compound(data))) = root.read_saved_data(&rel)
+            && let Some(Tag::Compound(map)) = data.get(&JavaString::from("stopwatches"))
+        {
+            for (k, v) in map.iter() {
+                if let Tag::Long(ms) = v {
+                    s.watches.insert(
+                        k.to_string_lossy(),
+                        Stopwatch {
+                            creation_time: now,
+                            accumulated: *ms,
+                        },
+                    );
+                }
+            }
+        }
+        s
+    }
+
+    pub fn save_bound(&mut self, root: &save::root::RootHandle) {
+        if !self.dirty && self.watches.is_empty() {
+            return;
+        }
+        self.dirty = false;
+        let now = current_time();
+        let map: Compound = self
+            .watches
+            .iter()
+            .map(|(k, w)| (k.as_str().into(), Tag::Long(w.elapsed_ms(now))))
+            .collect();
+        let Ok(rel) = save::root::RelPath::saved_data("stopwatches") else {
+            return;
+        };
+        if let Err(e) =
+            root.write_saved_data(&rel, Tag::compound([("stopwatches", Tag::Compound(map))]))
+        {
+            log::warn!("Sunrise: the stopwatches are not saved: {e}");
+        }
+    }
     pub fn save(&mut self, root: &Path) {
         if !self.dirty && self.watches.is_empty() {
             return;
@@ -78,7 +124,7 @@ impl Stopwatches {
         }
     }
     pub fn ids(&self) -> Vec<String> {
-        self.watches.keys().cloned().collect()
+        self.watches.keys().cloned().collect() // ORDER: Stopwatches.stopwatches (pack: TreeMap)
     }
     /// `add`: false when the id exists.
     pub fn create(&mut self, id: &str) -> bool {

@@ -8,6 +8,7 @@
 mod projectile_rotation_tests;
 use crate::entity_rules::EntityRules;
 use crate::mobs::Who;
+use crate::store::entity_store::SyncBits;
 use sunrise_core::{
     geometry::{Aabb, Direction, Vec3},
     position::BlockPos,
@@ -36,31 +37,6 @@ fn shift_by_turns(mut old: f32, new: f32) -> f32 {
         old += 360.0;
     }
     old
-}
-
-/// A new projectile entity's own random: vanilla seeds every entity's random
-/// unpredictably, and a projectile's spread (and an arrow's base damage) come
-/// from it, never from the shooter's random.
-pub fn own_random(_shooter: &crate::mobs::Mob) -> sunrise_core::random::LegacyRandom {
-    crate::random_source::entity()
-}
-
-/// A projectile's `Entity.random`. Two projectiles are equal whatever their
-/// randoms, as with `ArrowState`: the state is not part of what they are.
-#[derive(Clone, Debug)]
-pub struct OwnRandom(pub sunrise_core::random::LegacyRandom);
-
-impl PartialEq for OwnRandom {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-/// `RandomSource.create()` for a new entity's random: `seedUniquifier ^
-/// nanoTime`, shared with the other entity constructors. Draws nothing from
-/// any level random.
-pub fn unique_random(_position: Vec3) -> sunrise_core::random::LegacyRandom {
-    crate::random_source::entity()
 }
 
 /// `ProjectileDeflection`: how a projectile's movement turns.
@@ -106,14 +82,15 @@ impl Turn {
     }
 }
 
-/// A new owner as a projectile stores it: who, UUID and the guest's connection.
-pub type OwnerFields = (Option<Who>, Option<[i32; 4]>, Option<u32>);
+/// A new owner as a projectile stores it: who, its entity reference and the guest's connection.
+pub type OwnerFields = (
+    Option<Who>,
+    Option<crate::store::owner::EntityOwner>,
+    Option<u32>,
+);
 
 /// `AbstractArrow.startFalling`'s per-axis random velocity damping.
-pub fn start_falling_velocity(
-    velocity: Vec3,
-    random: &mut sunrise_core::random::LegacyRandom,
-) -> Vec3 {
+pub fn start_falling_velocity(velocity: Vec3, random: &mut impl RandomSource) -> Vec3 {
     let x = f64::from(random.next_float() * 0.2);
     let y = f64::from(random.next_float() * 0.2);
     let z = f64::from(random.next_float() * 0.2);
@@ -130,26 +107,71 @@ pub struct ThrownType {
     pub damage: f32,
     /// its index in [`thrown_types`]: the slot a per-type table keeps it under.
     pub slot: usize,
+    /// Its entity type's registry key, bound once when the entity registry resolved.
+    pub key: mod_api::EntityTypeKey,
 }
-/// the thrown types content mods declare, in registry order.
+type ThrownDeclaration = (&'static str, &'static str, f32);
+/// the thrown types content mods declare, `(id, item, damage)`, in registry order.
+static THROWN_DECLARED: std::sync::OnceLock<DeclaredThrown> = std::sync::OnceLock::new();
+struct DeclaredThrown {
+    ordered: Vec<ThrownDeclaration>,
+    ids: crate::fast_hash::FxHashSet<&'static str>, // LOOKUP
+}
+/// the declared thrown types once their entity registry keys are bound.
 static THROWN_TYPES: std::sync::OnceLock<Vec<ThrownType>> = std::sync::OnceLock::new();
-/// registers the content mods' thrown types, `(id, item, damage)`, a list
-/// set once per process (false when it already was).
+/// Declares the content mods' thrown types `(id, item, damage)`, once per process (false when already declared).
 pub fn register_thrown_types(types: impl IntoIterator<Item = (String, String, f32)>) -> bool {
-    if THROWN_TYPES.get().is_some() {
+    if THROWN_DECLARED.get().is_some() {
         return false;
     }
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-    let types = types
+    let ordered: Vec<ThrownDeclaration> = types
         .into_iter()
-        .enumerate()
-        .map(|(slot, (id, item, damage))| ThrownType {
-            id: leak(id),
-            item: leak(item),
-            damage,
-            slot,
-        });
-    THROWN_TYPES.set(types.collect()).is_ok()
+        .map(|(id, item, damage)| (leak(id), leak(item), damage))
+        .collect();
+    let ids = ordered.iter().map(|d| d.0).collect(); // LOOKUP
+    THROWN_DECLARED.set(DeclaredThrown { ordered, ids }).is_ok()
+}
+/// The declared thrown type ids in registry order, bound or not (the reload warning compares them).
+pub fn declared_thrown_ids() -> impl Iterator<Item = &'static str> {
+    THROWN_DECLARED
+        .get()
+        .into_iter()
+        .flat_map(|d| &d.ordered)
+        .map(|d| d.0)
+}
+pub fn is_declared_thrown_id(id: &str) -> bool {
+    THROWN_DECLARED.get().is_some_and(|d| d.ids.contains(id))
+}
+/// Binds every declared thrown type to its entity registry key; a missing slot is a load error naming the type.
+pub fn bind_thrown_type_keys(
+    key: impl Fn(&str) -> Option<mod_api::EntityTypeKey>,
+) -> Result<(), Vec<String>> {
+    let declared = THROWN_DECLARED
+        .get()
+        .map_or(&[][..], |d| d.ordered.as_slice());
+    if declared.is_empty() || THROWN_TYPES.get().is_some() {
+        return Ok(());
+    }
+    let mut types = Vec::with_capacity(declared.len());
+    let mut errors = Vec::new();
+    for (slot, &(id, item, damage)) in declared.iter().enumerate() {
+        match key(id) {
+            Some(key) => types.push(ThrownType {
+                id,
+                item,
+                damage,
+                slot,
+                key,
+            }),
+            None => errors.push(format!("thrown type {id} has no entity registry slot")),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let _ = THROWN_TYPES.set(types);
+    Ok(())
 }
 /// the content mods' thrown types, in registry order.
 pub fn thrown_types() -> &'static [ThrownType] {
@@ -162,12 +184,21 @@ pub fn thrown_types() -> &'static [ThrownType] {
 #[cfg(test)]
 pub(crate) fn register_test_types() {
     let _ = register_thrown_types([("ruby:bolt".into(), "ruby:gem".into(), 2.0)]);
-    let _ = crate::lan::tracking::register_templates([
+    let _ = bind_thrown_type_keys(|_| Some(mod_api::__private::entity_types::MARKER));
+    let _ = crate::lan::track::register_templates([
         ("ruby:bolt".into(), "minecraft:snowball".into()),
         ("ruby:hound".into(), "minecraft:wolf".into()),
         ("ruby:macaw".into(), "minecraft:parrot".into()),
         ("ruby:tabby".into(), "minecraft:cat".into()),
     ]);
+}
+/// the lib's tests' mod arrow `ruby:dart` from `ruby:shaft` (3.5 damage) and its key: registered once per process.
+#[cfg(test)]
+pub(crate) fn register_test_arrow_types() -> mod_api::EntityTypeKey {
+    let key = mod_api::__private::parts_installation::entity_type_key(u32::MAX);
+    let _ = register_arrow_types([("ruby:dart".into(), "ruby:shaft".into(), 3.5)]);
+    let _ = bind_arrow_type_keys(|id| (id == "ruby:dart").then_some(key));
+    key
 }
 /// the mod type with entity type `id`; out of line, as vanilla's never are.
 #[cold]
@@ -182,6 +213,116 @@ pub fn thrown_by_item(item: &str) -> Option<&'static ThrownType> {
     thrown_types().iter().find(|t| t.item == item)
 }
 
+/// A content arrow's registered entity type and behavior.
+#[derive(Debug, PartialEq)]
+pub struct ArrowType {
+    pub id: &'static str,
+    pub item: &'static str,
+    pub base_damage: f64,
+    pub texture: &'static str,
+    pub key: mod_api::EntityTypeKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrowTexture {
+    Stock(&'static str),
+    Custom(&'static str),
+}
+
+pub const ARROW_BASE_DAMAGE: f64 = 2.0;
+type ArrowDeclaration = (&'static str, &'static str, f64, &'static str);
+static ARROW_DECLARED: std::sync::OnceLock<DeclaredArrows> = std::sync::OnceLock::new();
+struct DeclaredArrows {
+    ordered: Vec<ArrowDeclaration>,
+    ids: crate::fast_hash::FxHashSet<&'static str>, // LOOKUP
+}
+static ARROW_TYPES: std::sync::OnceLock<Vec<ArrowType>> = std::sync::OnceLock::new();
+
+pub fn register_arrow_types(types: impl IntoIterator<Item = (String, String, f64)>) -> bool {
+    if ARROW_DECLARED.get().is_some() {
+        return false;
+    }
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let Some(ordered) = types
+        .into_iter()
+        .map(|(id, item, damage)| {
+            let (namespace, path) = id.split_once(':')?;
+            let texture = leak(format!("{namespace}:entity/projectiles/{path}"));
+            Some((leak(id), leak(item), damage, texture))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let ids = ordered.iter().map(|d| d.0).collect(); // LOOKUP
+    ARROW_DECLARED.set(DeclaredArrows { ordered, ids }).is_ok()
+}
+
+pub fn declared_arrow_ids() -> impl Iterator<Item = &'static str> {
+    ARROW_DECLARED
+        .get()
+        .into_iter()
+        .flat_map(|d| &d.ordered)
+        .map(|d| d.0)
+}
+
+pub fn is_declared_arrow_id(id: &str) -> bool {
+    ARROW_DECLARED.get().is_some_and(|d| d.ids.contains(id))
+}
+
+pub fn bind_arrow_type_keys(
+    key: impl Fn(&str) -> Option<mod_api::EntityTypeKey>,
+) -> Result<(), Vec<String>> {
+    let declared = ARROW_DECLARED
+        .get()
+        .map_or(&[][..], |d| d.ordered.as_slice());
+    if declared.is_empty() || ARROW_TYPES.get().is_some() {
+        return Ok(());
+    }
+    let mut types = Vec::with_capacity(declared.len());
+    let mut errors = Vec::new();
+    for &(id, item, base_damage, texture) in declared {
+        match key(id) {
+            Some(key) => types.push(ArrowType {
+                id,
+                item,
+                base_damage,
+                texture,
+                key,
+            }),
+            None => errors.push(format!("arrow type {id} has no entity registry slot")),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let _ = ARROW_TYPES.set(types);
+    Ok(())
+}
+
+pub fn arrow_types() -> &'static [ArrowType] {
+    ARROW_TYPES.get().map_or(&[], Vec::as_slice)
+}
+
+pub fn arrow_type(id: &str) -> Option<&'static ArrowType> {
+    arrow_types().iter().find(|t| t.id == id)
+}
+
+pub fn arrow_type_by_key(key: mod_api::EntityTypeKey) -> Option<&'static ArrowType> {
+    arrow_types().iter().find(|t| t.key == key)
+}
+
+pub fn arrow_by_item(item: &str) -> Option<&'static ArrowType> {
+    arrow_types().iter().find(|t| t.item == item)
+}
+
+pub fn is_abstract_arrow(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident"
+    ) || arrow_type(kind).is_some()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProjectileKind {
     /// Arrow with its base damage, critical flag and tipped/stray/bogged effect.
@@ -190,10 +331,11 @@ pub enum ProjectileKind {
         critical: bool,
         effect: Option<(&'static str, i32)>,
     },
-    /// `ThrownTrident` of a mob (a drowned's): flies and sticks with
-    /// `AbstractArrow`'s tick; the trident itself is the arrow state's
-    /// `pickup_item`.
-    Trident,
+    /// `SpectralArrow`: its own entity type; its Glowing duration is `ArrowState.spectral_duration`.
+    SpectralArrow {
+        base_damage: f64,
+        critical: bool,
+    },
     Snowball,
     Egg,
     EnderPearl,
@@ -217,7 +359,6 @@ pub enum ProjectileKind {
         dir: Option<u8>,
         steps: i32,
         delta: [f64; 3],
-        seed: u64,
     },
     /// `WitherSkull`: blue (dangerous) skulls keep their speed better.
     WitherSkull {
@@ -256,7 +397,7 @@ impl ProjectileKind {
         matches!(self, Self::SmallFireball | Self::LargeFireball { .. })
     }
     /// `ThrowableItemProjectile.getDefaultItem` for throwable kinds, else `None`.
-    pub(crate) fn default_thrown_item(&self) -> Option<&'static str> {
+    pub fn default_thrown_item(&self) -> Option<&'static str> {
         match self {
             Self::Snowball => Some("minecraft:snowball"),
             Self::Egg => Some("minecraft:egg"),
@@ -272,11 +413,10 @@ impl ProjectileKind {
     pub fn is_throwable_item(&self) -> bool {
         self.default_thrown_item().is_some()
     }
-    /// `EntityType.Builder.eyeHeight`: 0.13 for arrows and tridents, 0 for
-    /// wind charges, else the default 0.85 of the box height.
+    /// `EntityType.Builder.eyeHeight`: 0.13 for arrows, 0 for wind charges, else 0.85 of the box height.
     pub fn eye_height(&self) -> f64 {
         match self {
-            Self::Arrow { .. } | Self::Trident => f64::from(0.13_f32),
+            Self::Arrow { .. } | Self::SpectralArrow { .. } => f64::from(0.13_f32),
             Self::WindCharge | Self::BreezeWindCharge => 0.0,
             _ => f64::from(self.size() as f32 * 0.85_f32),
         }
@@ -284,7 +424,7 @@ impl ProjectileKind {
     /// The width and height of its entity type's `sized(...)`.
     pub fn size(&self) -> f64 {
         match self {
-            Self::Arrow { .. } | Self::Trident => 0.5,
+            Self::Arrow { .. } | Self::SpectralArrow { .. } => 0.5,
             Self::Snowball
             | Self::Egg
             | Self::EnderPearl
@@ -303,7 +443,7 @@ impl ProjectileKind {
     /// Its type's `getDimensions()`: [`Self::size`] square, with the type's eye height.
     pub fn dimensions(&self) -> [f32; 3] {
         let eye = match self {
-            Self::Arrow { .. } | Self::Trident => 0.13,
+            Self::Arrow { .. } | Self::SpectralArrow { .. } => 0.13,
             Self::Snowball
             | Self::Egg
             | Self::EnderPearl
@@ -324,7 +464,7 @@ impl ProjectileKind {
     pub fn id(&self) -> &'static str {
         match self {
             Self::Arrow { .. } => "minecraft:arrow",
-            Self::Trident => "minecraft:trident",
+            Self::SpectralArrow { .. } => "minecraft:spectral_arrow",
             Self::Snowball => "minecraft:snowball",
             Self::Egg => "minecraft:egg",
             Self::EnderPearl => "minecraft:ender_pearl",
@@ -343,6 +483,49 @@ impl ProjectileKind {
             Self::Thrown(t) => t.id,
         }
     }
+    /// `ArrowItem.createArrow` vs `SpectralArrowItem.createArrow`: the one place an ammo item decides the class.
+    pub fn for_ammo(
+        ammo: &str,
+        base_damage: f64,
+        critical: bool,
+        effect: Option<(&'static str, i32)>,
+    ) -> Self {
+        if ammo == "minecraft:spectral_arrow" {
+            Self::SpectralArrow {
+                base_damage,
+                critical,
+            }
+        } else {
+            Self::Arrow {
+                base_damage,
+                critical,
+                effect,
+            }
+        }
+    }
+    /// Its entity type's registry key (mod thrown types carry their bound key).
+    pub fn type_key(&self) -> mod_api::EntityTypeKey {
+        use mod_api::__private::entity_types as types;
+        match self {
+            Self::Arrow { .. } => types::ARROW,
+            Self::SpectralArrow { .. } => types::SPECTRAL_ARROW,
+            Self::Snowball => types::SNOWBALL,
+            Self::Egg => types::EGG,
+            Self::EnderPearl => types::ENDER_PEARL,
+            Self::SmallFireball => types::SMALL_FIREBALL,
+            Self::LargeFireball { .. } => types::FIREBALL,
+            Self::DragonFireball => types::DRAGON_FIREBALL,
+            Self::LlamaSpit => types::LLAMA_SPIT,
+            Self::WindCharge => types::WIND_CHARGE,
+            Self::BreezeWindCharge => types::BREEZE_WIND_CHARGE,
+            Self::ShulkerBullet { .. } => types::SHULKER_BULLET,
+            Self::WitherSkull { .. } => types::WITHER_SKULL,
+            Self::Potion(_, true) => types::LINGERING_POTION,
+            Self::Potion(_, false) => types::SPLASH_POTION,
+            Self::ExperienceBottle => types::EXPERIENCE_BOTTLE,
+            Self::Thrown(t) => t.key,
+        }
+    }
 }
 /// `ThrownItemRenderer`'s sprite for a thrown potion.
 fn potion_sprite(item: &str) -> &'static str {
@@ -356,14 +539,12 @@ fn potion_sprite(item: &str) -> &'static str {
 pub struct Projectile {
     /// Entity-owned registration metadata; content clones are detached.
     pub attachment_lifetime: sunrise_mod_runtime::attachments::AttachmentLifetime,
-    pub core: crate::entity_core::EntityCore,
     pub kind: ProjectileKind,
     pub owner: Option<Who>,
     /// A non-living vehicle owner, for collision exclusion only, never hit credit.
     pub owner_vehicle: Option<u32>,
-    /// `Projectile.owner`'s UUID, kept while the owner is away (a guest who
-    /// left, a mob not loaded): what its save writes as `Owner`.
-    pub owner_uuid: Option<[i32; 4]>,
+    /// `Projectile.owner`'s `EntityReference`, kept while the owner is away: what its save writes as `Owner`.
+    pub owner_ref: Option<crate::store::owner::EntityOwner>,
     /// On a server, the guest (by connection) who shot it: `Who::Player`
     /// then means them, not the host.
     pub guest: Option<u32>,
@@ -397,17 +578,15 @@ pub struct Projectile {
     pub bonus: crate::mobs::gear::ArrowBonus,
     /// Arrows' `AbstractArrow` state (ticked by `arrows::tick`).
     pub arrow: Option<Box<crate::entities::arrows::ArrowState>>,
+    /// The content arrow type this arrow is, the one source of its entity identity.
+    pub arrow_type: Option<&'static ArrowType>,
     /// `AbstractHurtingProjectile.accelerationPower`.
     pub acceleration: f64,
     /// `Entity.onGround` and retained support. Flight sets position directly;
     /// only an explicit ground write or a base move (such as a piston push) updates these.
     pub ground: sunrise_world::ground_support::GroundState,
-    /// `Entity.needsSync`: a server tells its clients about the change this
-    /// tick instead of at the next update interval.
-    pub needs_sync: bool,
-    /// `Entity.syncVelocity`, set by `markHurt`: a server sends its motion to
-    /// the clients tracking it after its next update, due or not.
-    pub sync_velocity: bool,
+    /// Pending immediate tracker sync bits (`NEEDS`, `VELOCITY`).
+    pub sync_delta: SyncBits,
     /// `WindCharge.noDeflectTicks`: a player's wind charge turns for nothing
     /// (`deflect` refuses) until it has ticked 5 times. Not saved, so a
     /// loaded one starts again at 5.
@@ -430,8 +609,6 @@ pub struct Projectile {
     /// `Entity.remainingFireTicks`: a thrown projectile that flew through a
     /// fire block burns for 160 ticks, with the flame drawn over it.
     pub fire_ticks: i32,
-    /// `Entity.random` of a projectile.
-    pub random: OwnRandom,
     pub air_supply: i32,
     pub has_visual_fire: bool,
     /// `Entity.fallDistance` (`fall_distance` in its save): a projectile sets
@@ -448,21 +625,9 @@ pub struct Projectile {
     /// `ThrownEgg`'s item `CHICKEN_VARIANT` component, as the canonical
     /// `minecraft:chicken_variant` registry entry id (`None` when removed or not an egg).
     pub egg_variant: Option<String>,
-    /// The UUID its own random made (`Mth.createInsecureUUID`), for the server
-    /// to keep unless a save gives one: an arrow's at construction, another
-    /// kind's when it is shot (`shoot_own`), which is the same stream since
-    /// nothing else draws from it between.
-    pub uuid: Option<[i32; 4]>,
     /// What `entity_size` answered at its last size refresh (`EntityEvent.Size`): its box takes
     /// the answer while it holds for its vanilla size.
     pub size_answer: Option<crate::pose::SizeAnswer>,
-}
-/// A new projectile's own random (`Entity.random`) and the UUID its first two
-/// draws make (`Mth.createInsecureUUID`).
-pub(crate) fn new_own_random() -> (sunrise_core::random::LegacyRandom, [i32; 4]) {
-    let mut random = crate::random_source::entity();
-    let uuid = crate::save::insecure_uuid(&mut random);
-    (random, uuid)
 }
 /// `ThrownEnderpearl.isAllowedToTeleportOwner(owner, level)` for an owner in
 /// the pearl's own dimension: vanilla reaches
@@ -709,6 +874,24 @@ fn axis_of(d: u8) -> u8 {
         _ => 0,
     }
 }
+/// How one tick runs: whether a hit lands, which side it is on, and whether a spit's motion waits for its hit.
+#[derive(Clone, Copy)]
+struct TickMode {
+    impact: bool,
+    client_side: bool,
+    defer_spit_motion: bool,
+}
+impl TickMode {
+    const SERVER: Self = Self {
+        impact: true,
+        client_side: false,
+        defer_spit_motion: false,
+    };
+}
+/// `RandomSource.nextInt(bound)` for a bound the caller knows is positive.
+fn draw(random: &mut impl RandomSource, bound: i32) -> i32 {
+    random.next_int_bound(bound).expect("a positive bound")
+}
 impl crate::entity_rules::EntityRules for Projectile {
     fn is_no_gravity(&self) -> bool {
         self.no_gravity
@@ -716,7 +899,7 @@ impl crate::entity_rules::EntityRules for Projectile {
     /// Each projectile class's `getDefaultGravity`.
     fn get_default_gravity(&self) -> f64 {
         match &self.kind {
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident => 0.05,
+            ProjectileKind::Arrow { .. } | ProjectileKind::SpectralArrow { .. } => 0.05,
             ProjectileKind::SmallFireball
             | ProjectileKind::LargeFireball { .. }
             | ProjectileKind::DragonFireball
@@ -782,12 +965,34 @@ pub fn egg_chicken_variant(stack: &crate::items::ItemStack) -> Option<String> {
     )
 }
 impl Projectile {
-    /// `Entity.getBoundingBox`: its type's square box standing on its position,
-    /// a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`).
-    pub fn bounds(&self) -> Aabb {
-        self.bounds_at(self.core.position)
+    /// Applies ammo state, resolving a content arrow's identity, and returns the registered entity type for the new entity base.
+    pub fn set_arrow_item(&mut self, item: &crate::items::ItemStack) -> mod_api::EntityTypeKey {
+        if let Some(arrow) = self.arrow.as_mut() {
+            arrow.set_item(item);
+        }
+        if let ProjectileKind::Arrow { base_damage, .. } = &mut self.kind {
+            self.arrow_type = arrow_by_item(&item.item);
+            if let Some(arrow_type) = self.arrow_type {
+                *base_damage = arrow_type.base_damage;
+            }
+        }
+        self.type_key()
     }
-    /// `Entity.makeBoundingBox(at)`: [`Self::bounds`] with the projectile at `at`.
+
+    /// Selects the arrow texture from the arrow's resolved identity.
+    pub fn arrow_texture(&self) -> ArrowTexture {
+        if let Some(arrow_type) = self.arrow_type {
+            ArrowTexture::Custom(arrow_type.texture)
+        } else if self.is_spectral_arrow() {
+            ArrowTexture::Stock("entity/projectiles/arrow_spectral")
+        } else if self.arrow.as_ref().is_some_and(|a| a.effect_color > 0) {
+            ArrowTexture::Stock("entity/projectiles/arrow_tipped")
+        } else {
+            ArrowTexture::Stock("entity/projectiles/arrow")
+        }
+    }
+
+    /// `Entity.makeBoundingBox(at)`: its type's square box on `p`, a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`).
     pub fn bounds_at(&self, p: Vec3) -> Aabb {
         let half = self.kind.size() / 2.0;
         let height = self.kind.size();
@@ -807,8 +1012,28 @@ impl Projectile {
     pub(crate) fn collision_owner(&self) -> Option<Who> {
         self.owner_vehicle.map(Who::Mob).or(self.owner)
     }
+    /// `ProjectileUtil.getMobArrow` for an arrow the mob AI built before its ammo was known; before it joins a level.
+    #[must_use]
+    pub fn into_ammo_class(mut self, ammo: &str) -> Self {
+        if let ProjectileKind::Arrow {
+            base_damage,
+            critical,
+            effect,
+        } = self.kind
+            && let kind @ ProjectileKind::SpectralArrow { .. } =
+                ProjectileKind::for_ammo(ammo, base_damage, critical, effect)
+        {
+            self.kind = kind;
+        }
+        self
+    }
+    /// A projectile that starts at `position` (its `previous`); the body's `EntityBase` holds the position and motion.
     pub fn new(kind: ProjectileKind, position: Vec3, owner: Option<Who>) -> Self {
-        let kind_is_arrow = matches!(kind, ProjectileKind::Arrow { .. } | ProjectileKind::Trident);
+        let kind_is_arrow = matches!(
+            kind,
+            ProjectileKind::Arrow { .. } | ProjectileKind::SpectralArrow { .. }
+        );
+        let spectral = matches!(kind, ProjectileKind::SpectralArrow { .. });
         // `Fireball.defineSynchedData`: DATA_ITEM_STACK starts as a fire charge.
         let item = kind
             .is_item_fireball()
@@ -827,18 +1052,15 @@ impl Projectile {
         } else {
             0
         };
-        // An arrow keeps its own random (`Entity.random`) for its later draws.
-        let (random, uuid) = new_own_random();
         Self {
             size_answer: None,
             attachment_lifetime: Default::default(),
-            core: crate::entity_core::EntityCore::new(0, position, Vec3::ZERO),
             thrown_item: None,
             egg_variant: None,
             kind,
             owner,
             owner_vehicle: None,
-            owner_uuid: None,
+            owner_ref: None,
             guest: None,
             previous: position,
             yaw: 0.0,
@@ -857,8 +1079,7 @@ impl Projectile {
             bonus: Default::default(),
             acceleration,
             ground: Default::default(),
-            needs_sync: false,
-            sync_velocity: false,
+            sync_delta: SyncBits::EMPTY,
             no_deflect_ticks,
             bubble_surfaces: Vec::new(),
             water_splashes: Vec::new(),
@@ -866,27 +1087,32 @@ impl Projectile {
             first_tick: true,
             no_gravity: false,
             fire_ticks: 0,
-            // Entity.random: seeded unpredictably, the position stands in.
-            random: OwnRandom(random),
             air_supply: 300,
             has_visual_fire: false,
             fall_distance: 0.0,
             synced_fire: false,
             item,
-            arrow: kind_is_arrow.then(|| Box::new(crate::entities::arrows::ArrowState::new())),
-            uuid: Some(uuid),
+            arrow_type: None,
+            arrow: kind_is_arrow.then(|| {
+                let mut state = Box::new(crate::entities::arrows::ArrowState::new());
+                if spectral {
+                    state.pickup_item = crate::items::ItemStack::new("minecraft:spectral_arrow", 1);
+                }
+                state
+            }),
         }
     }
-    /// Entity box (`EntityType.sized` cube of `kind.size()`), as `bounds`.
-    pub fn aabb(&self) -> Aabb {
-        self.bounds()
+    pub fn sync_delta(&self) -> SyncBits {
+        self.sync_delta
     }
-    /// `Entity.random`.
-    pub fn entity_random(&mut self) -> &mut sunrise_core::random::LegacyRandom {
-        &mut self.random.0
+    pub fn request_sync(&mut self, bits: SyncBits) {
+        self.sync_delta.insert(bits);
+    }
+    pub fn take_sync_delta(&mut self) -> SyncBits {
+        std::mem::replace(&mut self.sync_delta, SyncBits::EMPTY)
     }
     /// `AbstractHurtingProjectile`: the kinds with an acceleration power.
-    pub(crate) fn is_hurting(&self) -> bool {
+    pub fn is_hurting(&self) -> bool {
         matches!(
             self.kind,
             ProjectileKind::LargeFireball { .. }
@@ -907,6 +1133,8 @@ impl Projectile {
     /// goes to `yRotO` too. Returns whether it deflected.
     pub fn deflect(
         &mut self,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
         turn: Turn,
         power: [f64; 3],
         owner: OwnerFields,
@@ -915,15 +1143,14 @@ impl Projectile {
         if self.no_deflect_ticks > 0 {
             return false;
         }
-        let velocity = self.core.velocity;
-        let turned = turn.apply(velocity, power, self.entity_random());
+        let turned = turn.apply(*vel, power, random);
         if let Some((velocity, rotation)) = turned {
-            self.core.velocity = velocity;
+            *vel = velocity;
             self.yaw += rotation;
             self.previous_yaw += rotation;
-            self.needs_sync = true;
+            self.sync_delta.insert(SyncBits::NEEDS);
         }
-        (self.owner, self.owner_uuid, self.guest) = owner;
+        (self.owner, self.owner_ref, self.guest) = owner;
         self.owner_vehicle = None;
         if self.is_hurting() {
             self.acceleration = if by_attack {
@@ -936,23 +1163,24 @@ impl Projectile {
     }
     /// `Projectile.hitTargetOrDeflectSelf` for a deflecting entity: skips repeat
     /// contact with the same deflector; otherwise deflects and remembers `by`.
-    pub fn deflect_by(&mut self, by: u32, turn: Turn, power: [f64; 3]) -> bool {
+    pub fn deflect_by(
+        &mut self,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
+        by: u32,
+        turn: Turn,
+        power: [f64; 3],
+    ) -> bool {
         if self.last_deflected_by == Some(by) {
             return false;
         }
-        let owner = (self.owner, self.owner_uuid, self.guest);
-        if self.deflect(turn, power, owner, false) {
+        let owner = (self.owner, self.owner_ref, self.guest);
+        if self.deflect(vel, random, turn, power, owner, false) {
             self.last_deflected_by = Some(by);
             true
         } else {
             false
         }
-    }
-    /// The entity random from now on (`Entity.random`): a probe's fixture
-    /// seeds it.
-    pub fn with_entity_random(mut self, random: sunrise_core::random::LegacyRandom) -> Self {
-        self.random.0 = random;
-        self
     }
     /// The shooter's bow enchantments; Piercing sets its pierce level. Flame's
     /// `projectile_spawned` ignite runs once the arrow is in the level
@@ -963,12 +1191,18 @@ impl Projectile {
         }
         self.bonus = bonus;
     }
-    /// `AbstractArrow.isCritArrow`.
+    /// `AbstractArrow::isCritArrow`.
     pub fn critical(&self) -> bool {
-        matches!(self.kind, ProjectileKind::Arrow { critical: true, .. })
+        matches!(
+            self.kind,
+            ProjectileKind::Arrow { critical: true, .. }
+                | ProjectileKind::SpectralArrow { critical: true, .. }
+        )
     }
     pub fn set_critical(&mut self, value: bool) {
-        if let ProjectileKind::Arrow { critical, .. } = &mut self.kind {
+        if let ProjectileKind::Arrow { critical, .. }
+        | ProjectileKind::SpectralArrow { critical, .. } = &mut self.kind
+        {
             *critical = value;
         }
     }
@@ -976,6 +1210,8 @@ impl Projectile {
     #[cfg(test)]
     pub(crate) fn arrow_trail(
         &self,
+        p: Vec3,
+        v: Vec3,
         water: bool,
     ) -> Vec<(
         sunrise_level::particle_options::ParticleType,
@@ -987,7 +1223,6 @@ impl Projectile {
         if self.stuck || !self.is_arrow() {
             return trail;
         }
-        let (p, v) = (self.core.position, self.core.velocity);
         if water {
             let drag = f64::from(0.6f32);
             let speed = [v.x * drag, v.y * drag, v.z * drag];
@@ -1000,7 +1235,11 @@ impl Projectile {
                 trail.push((ParticleType::Bubble, at, speed));
             }
         }
-        if matches!(self.kind, ProjectileKind::Arrow { critical: true, .. }) {
+        if matches!(
+            self.kind,
+            ProjectileKind::Arrow { critical: true, .. }
+                | ProjectileKind::SpectralArrow { critical: true, .. }
+        ) {
             for i in 0..4 {
                 let t = i as f64 / 4.0;
                 trail.push((
@@ -1013,7 +1252,10 @@ impl Projectile {
         trail
     }
     pub fn is_arrow(&self) -> bool {
-        matches!(self.kind, ProjectileKind::Arrow { .. })
+        matches!(
+            self.kind,
+            ProjectileKind::Arrow { .. } | ProjectileKind::SpectralArrow { .. }
+        )
     }
     /// A `ThrowableProjectile`: snowballs, eggs, ender pearls, potions, a
     /// content mod's thrown item and a llama's spit. They are the projectiles
@@ -1032,30 +1274,31 @@ impl Projectile {
                 | ProjectileKind::Thrown(_)
         )
     }
-    /// `Entity.isOnFire`. `WitherSkull.isOnFire` and `ShulkerBullet.isOnFire` always return false.
+    /// `Entity.isOnFire`: an arrow reads its own `AbstractArrow` state, which the metadata writes. `WitherSkull.isOnFire` and `ShulkerBullet.isOnFire` always return false.
     pub fn on_fire(&self) -> bool {
+        if let Some(arrow) = &self.arrow {
+            return arrow.on_fire();
+        }
         !matches!(
             self.kind,
             ProjectileKind::WitherSkull { .. } | ProjectileKind::ShulkerBullet { .. }
         ) && (self.fire_ticks > 0 || self.synced_fire)
     }
-    /// `Entity.igniteForTicks`: the longer fire wins.
+    /// `Entity.igniteForTicks`: the longer fire wins; an arrow keeps its fire in its `AbstractArrow` state, every other kind in its own.
     pub fn ignite_for_ticks(&mut self, ticks: i32) {
-        if self.fire_ticks < ticks {
-            self.fire_ticks = ticks;
+        match self.arrow.as_mut() {
+            Some(a) => a.ignite_for_ticks(ticks),
+            None if self.fire_ticks < ticks => self.fire_ticks = ticks,
+            None => {}
         }
     }
     /// `Entity.clearFire`: it counts from below zero, which `on_fire` reads as out.
     pub fn clear_fire(&mut self) {
         self.fire_ticks = self.fire_ticks.min(0);
     }
-    /// `Entity.igniteForSeconds`: an arrow keeps its fire in its
-    /// `AbstractArrow` state, every other kind in its own.
+    /// `Entity.igniteForSeconds`.
     pub fn ignite_for_seconds(&mut self, seconds: f32) {
-        match self.arrow.as_mut() {
-            Some(a) => a.ignite_for_seconds(seconds),
-            None => self.ignite_for_ticks((seconds * 20.0).floor() as i32),
-        }
+        self.ignite_for_ticks((seconds * 20.0).floor() as i32);
     }
     /// `Entity.isOnFire` as the server counts it: no projectile is
     /// `fireImmune`, and `WitherSkull.isOnFire` and `ShulkerBullet.isOnFire`
@@ -1103,6 +1346,7 @@ impl Projectile {
     /// pitch (`playEntityOnFireExtinguishedSound`) when the fire went out.
     pub fn finish_block_effects(
         &mut self,
+        random: &mut impl RandomSource,
         fire_before: i32,
         was_on_fire: bool,
         in_rain: bool,
@@ -1110,11 +1354,8 @@ impl Projectile {
         if in_rain {
             self.clear_fire();
         }
-        let pitch = (was_on_fire && !self.burning()).then(|| {
-            use sunrise_core::random::RandomSource as _;
-            let r = &mut self.random.0;
-            1.6 + (r.next_float() - r.next_float()) * 0.4
-        });
+        let pitch = (was_on_fire && !self.burning())
+            .then(|| 1.6 + (random.next_float() - random.next_float()) * 0.4);
         if !self.burning() && self.fire_ticks <= fire_before {
             self.fire_ticks = 0;
         }
@@ -1124,26 +1365,18 @@ impl Projectile {
         }
         pitch
     }
-    /// Whether it is a `SpectralArrow` (its own entity type): a spectral
-    /// arrow's pickup item, or the glowing effect a dispenser shoots with.
+    /// Whether it is a `SpectralArrow` (its own entity type), fixed when it was created.
     pub fn is_spectral_arrow(&self) -> bool {
-        let ProjectileKind::Arrow { effect, .. } = &self.kind else {
-            return false;
-        };
-        effect.is_some_and(|(id, _)| id == "minecraft:glowing")
-            || self
-                .arrow
-                .as_ref()
-                .is_some_and(|a| a.spectral || &*a.pickup_item.item == "minecraft:spectral_arrow")
+        matches!(self.kind, ProjectileKind::SpectralArrow { .. })
     }
-    /// Its entity type id (`minecraft:spectral_arrow` for a spectral arrow,
-    /// else its kind's id).
+    /// Its entity type id; a content arrow's own.
     pub fn entity_type(&self) -> &'static str {
-        if self.is_spectral_arrow() {
-            "minecraft:spectral_arrow"
-        } else {
-            self.kind.id()
-        }
+        self.arrow_type.map_or_else(|| self.kind.id(), |a| a.id)
+    }
+    /// Its entity type's registry key; a content arrow's own.
+    pub fn type_key(&self) -> mod_api::EntityTypeKey {
+        self.arrow_type
+            .map_or_else(|| self.kind.type_key(), |a| a.key)
     }
     /// `Arrow.ID_EFFECT_COLOR` (`updateColor`): `PotionContents.getColor` of
     /// the contents the arrow carries, from its pickup item, or the effect a
@@ -1154,9 +1387,6 @@ impl Projectile {
         let ProjectileKind::Arrow { effect, .. } = &self.kind else {
             return -1;
         };
-        if self.is_spectral_arrow() {
-            return -1;
-        }
         let color = match (effect, &self.arrow) {
             // One added effect is one custom effect: its own colour, opaque.
             (Some((id, _)), _) => crate::brewing::effect(id).map(|e| e.shown_color() | 0xFF00_0000),
@@ -1193,12 +1423,10 @@ impl Projectile {
     /// its `getLightProbePosition` is in, which is `getEyePosition`: the eye
     /// height of its box over `getPosition(partialTick)`, so the frame's
     /// position rather than this tick's, and not the cell its feet rest in.
-    pub fn light_probe_y(&self, partial: f64) -> f64 {
-        self.previous.y
-            + (self.core.position.y - self.previous.y) * partial
-            + self.kind.eye_height()
+    pub fn light_probe_y(&self, pos: Vec3, partial: f64) -> f64 {
+        self.previous.y + (pos.y - self.previous.y) * partial + self.kind.eye_height()
     }
-    pub fn water_bubbles(&self) -> Option<([f64; 3], [f64; 3])> {
+    pub fn water_bubbles(&self, pos: Vec3, vel: Vec3) -> Option<([f64; 3], [f64; 3])> {
         if !self.touching_water {
             return None;
         }
@@ -1225,30 +1453,19 @@ impl Projectile {
                 | ProjectileKind::Thrown(_)
         );
         let movement = if hurting {
-            [
-                self.core.velocity.x,
-                self.core.velocity.y,
-                self.core.velocity.z,
-            ]
+            [vel.x, vel.y, vel.z]
         } else if throwable {
-            [
-                self.core.velocity.x,
-                self.core.velocity.y - self.get_gravity(),
-                self.core.velocity.z,
-            ]
+            [vel.x, vel.y - self.get_gravity(), vel.z]
         } else {
             return None;
         };
-        let at = [
-            self.core.position.x,
-            self.core.position.y,
-            self.core.position.z,
-        ];
+        let at = [pos.x, pos.y, pos.z];
         Some(water_bubble_at(at, movement))
     }
     /// Projectile.shoot: normalized direction plus triangular noise, times speed.
     pub fn shoot(
         &mut self,
+        vel: &mut Vec3,
         random: &mut impl RandomSource,
         dir: [f64; 3],
         speed: f32,
@@ -1261,28 +1478,15 @@ impl Projectile {
             (dir.y + random.triangle(0.0, spread)) * f64::from(speed),
             (dir.z + random.triangle(0.0, spread)) * f64::from(speed),
         ];
-        self.core.velocity = Vec3::new(v[0], v[1], v[2]);
-        self.needs_sync = true;
-        self.update_rotation();
+        *vel = Vec3::new(v[0], v[1], v[2]);
+        self.sync_delta.insert(SyncBits::NEEDS);
+        self.update_rotation(*vel);
     }
-    /// The UUID a loaded or summoned projectile keeps (`Entity.load`): the
-    /// tag's, else the one its own random made. The constructor makes that
-    /// random either way, so a kind that makes it at the shot makes it here.
-    pub fn own_uuid(&mut self, tag_uuid: Option<[i32; 4]>) -> [i32; 4] {
-        let own = self.uuid.take().unwrap_or_else(|| new_own_random().1);
-        tag_uuid.unwrap_or(own)
-    }
-    /// `Projectile.shoot` from the projectile's own random, after its UUID's
-    /// draws: an arrow's, or for another kind one made now.
-    pub fn shoot_own(&mut self, dir: [f64; 3], speed: f32, uncertainty: f32) {
-        let mut random = self.random.0.clone();
-        self.shoot(&mut random, dir, speed, uncertainty);
-        self.random.0 = random;
-    }
-    /// Projectile.shootFromRotation for player throws, from the projectile's
-    /// own random (`shoot_own`).
+    /// Projectile.shootFromRotation for player throws, from the projectile's own random.
     pub fn shoot_from_rotation(
         &mut self,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
         pitch: f32,
         yaw: f32,
         offset: f32,
@@ -1302,16 +1506,16 @@ impl Projectile {
             f64::from(-sin(o)),
             f64::from(cos(y) * cos(p)),
         ];
-        self.shoot_own(dir, speed, uncertainty);
-        self.core.velocity = Vec3::new(
-            self.core.velocity.x + source_velocity.x,
-            self.core.velocity.y
+        self.shoot(vel, random, dir, speed, uncertainty);
+        *vel = Vec3::new(
+            vel.x + source_velocity.x,
+            vel.y
                 + if source_on_ground {
                     0.0
                 } else {
                     source_velocity.y
                 },
-            self.core.velocity.z + source_velocity.z,
+            vel.z + source_velocity.z,
         );
     }
     /// AbstractHurtingProjectile: movement along the direction at the acceleration power.
@@ -1320,12 +1524,13 @@ impl Projectile {
         position: Vec3,
         owner: Option<Who>,
         dir: [f64; 3],
+        vel: &mut Vec3,
     ) -> Self {
-        let mut p = Self::new(kind, position, owner);
+        let p = Self::new(kind, position, owner);
         let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
             .sqrt()
             .max(1.0e-9);
-        p.core.velocity = Vec3::new(dir[0] / len * 0.1, dir[1] / len * 0.1, dir[2] / len * 0.1);
+        *vel = Vec3::new(dir[0] / len * 0.1, dir[1] / len * 0.1, dir[2] / len * 0.1);
         p
     }
     /// `AbstractHurtingProjectile(EntityType, LivingEntity, Vec3, Level)`'s `setRot(owner.getYRot(), owner.getXRot())`.
@@ -1335,7 +1540,7 @@ impl Projectile {
         self
     }
     /// `ThrowableItemProjectile.getItem`: typed stack at count 1 for throwables, else `None`.
-    pub(crate) fn thrown_item_stack(&self) -> Option<crate::items::ItemStack> {
+    pub fn thrown_item_stack(&self) -> Option<crate::items::ItemStack> {
         let mut stack = match &self.kind {
             ProjectileKind::Potion(stack, _) => (**stack).clone(),
             _ => {
@@ -1371,6 +1576,26 @@ impl Projectile {
             }
         }
     }
+    /// Applies wire `ThrowableItemProjectile.setItem`, keeping explicit empty (`count == 0` / air) empty.
+    pub fn set_thrown_item_wire(&mut self, stack: crate::items::ItemStack) {
+        if self.kind.default_thrown_item().is_none() {
+            return;
+        }
+        if stack.count == 0 || &*stack.item == "minecraft:air" {
+            self.thrown_item = Some(Box::new(crate::items::ItemStack::new("minecraft:air", 0)));
+            return;
+        }
+        self.set_thrown_item(Some(stack));
+    }
+    /// Non-default item carried by a non-potion throwable (`ThrowableItemProjectile.getItem`).
+    pub fn custom_thrown_item(&self) -> Option<&crate::items::ItemStack> {
+        let default = self.kind.default_thrown_item()?;
+        self.thrown_item.as_deref().filter(|stack| {
+            stack.count > 0
+                && &*stack.item != "minecraft:air"
+                && (&*stack.item != default || stack.damage != 0 || stack.extra.is_some())
+        })
+    }
     /// `ThrownEgg`'s item: what its hatchlings' variant comes from.
     pub fn set_egg_item(&mut self, stack: &crate::items::ItemStack) {
         if self.kind == ProjectileKind::Egg {
@@ -1393,8 +1618,7 @@ impl Projectile {
         self.item = Some(stack);
     }
     /// Faces the projectile along its velocity, as `Projectile.shoot` ends.
-    pub fn update_rotation(&mut self) {
-        let v = self.core.velocity;
+    pub fn update_rotation(&mut self, v: Vec3) {
         use sunrise_core::geometry::trig::atan2_degrees;
         // `Projectile.shoot`: `(float)(Mth.atan2(..) * 57.2957763671875D)`,
         // one multiply by the folded `180.0F / (float)Math.PI`.
@@ -1419,15 +1643,13 @@ impl Projectile {
         }
     }
     /// `AbstractHurtingProjectile.tick`'s `rotateTowardsMovement(this, 0.2F)`, before the hit is handled, so on a hit tick too.
-    fn turn_hurting(&mut self) {
+    fn turn_hurting(&mut self, v: Vec3) {
         if self.is_hurting() {
-            self.rotate_towards_movement(0.2);
+            self.rotate_towards_movement(v, 0.2);
         }
     }
-    /// `ProjectileUtil.rotateTowardsMovement`: eases the rotation from the
-    /// previous tick's towards the movement by `t`.
-    fn rotate_towards_movement(&mut self, t: f32) {
-        let v = self.core.velocity;
+    /// `ProjectileUtil.rotateTowardsMovement`: eases the rotation from the previous tick's towards `v` by `t`.
+    fn rotate_towards_movement(&mut self, v: Vec3, t: f32) {
         if v.x * v.x + v.y * v.y + v.z * v.z == 0.0 {
             return;
         }
@@ -1450,9 +1672,9 @@ impl Projectile {
         self.set_yaw(self.previous_yaw + t * (self.yaw - self.previous_yaw));
     }
     /// `ShulkerBullet.tick`'s `rotateTowardsMovement(this, 0.5F)`, after the move and any hit, so a bullet a hit leaves alive turns from its new motion.
-    pub fn turn_bullet(&mut self) {
+    pub fn turn_bullet(&mut self, v: Vec3) {
         if matches!(self.kind, ProjectileKind::ShulkerBullet { .. }) {
-            self.rotate_towards_movement(0.5);
+            self.rotate_towards_movement(v, 0.5);
         }
     }
     /// The kinds whose tick turns them with `Projectile.updateRotation`: a
@@ -1463,17 +1685,16 @@ impl Projectile {
     }
     /// `Projectile.updateRotation`: a fifth of the way (`lerpRotation`) from
     /// the rotation the tick started with toward the motion's direction.
-    fn turn_towards_movement(&mut self) {
+    fn turn_towards_movement(&mut self, v: Vec3) {
         use sunrise_core::geometry::trig::atan2_degrees;
-        let v = self.core.velocity;
         let x_rot = atan2_degrees(v.y, v.horizontal_distance());
         let y_rot = atan2_degrees(v.x, v.z);
         self.pitch = crate::entities::arrows::lerp_rotation(self.previous_pitch, x_rot);
         self.yaw = crate::entities::arrows::lerp_rotation(self.previous_yaw, y_rot);
     }
     /// `Entity.setOldPosAndRot`: where the renderer interpolates from.
-    pub fn set_old_pos_and_rot(&mut self) {
-        self.previous = self.core.position;
+    pub fn set_old_pos_and_rot(&mut self, pos: Vec3) {
+        self.previous = pos;
         self.previous_yaw = self.yaw;
         self.previous_pitch = self.pitch;
     }
@@ -1485,41 +1706,45 @@ impl Projectile {
             return false;
         };
         arrow.no_physics = no_physics;
-        self.needs_sync = true;
+        self.sync_delta.insert(SyncBits::NEEDS);
         true
     }
     /// `Entity.move(PISTON)`: the position only; `release_after_piston` follows
     /// (`AbstractArrow.move`).
-    pub fn move_by_piston(&mut self, movement: Vec3) {
-        self.core.position = self.core.position.add_vector(movement);
-        self.needs_sync = true;
+    pub fn move_by_piston(&mut self, pos: &mut Vec3, movement: Vec3) {
+        *pos = pos.add_vector(movement);
+        self.sync_delta.insert(SyncBits::NEEDS);
     }
-    pub fn piston_release_bounds(&self) -> Option<Aabb> {
+    pub fn piston_release_bounds(&self, pos: Vec3) -> Option<Aabb> {
         let arrow = self.arrow.as_ref()?;
         if !arrow.in_ground || arrow.no_physics {
             return None;
         }
-        Some(Aabb::new(self.core.position, self.core.position).inflate(Vec3::new(0.06, 0.06, 0.06)))
+        Some(Aabb::new(pos, pos).inflate(Vec3::new(0.06, 0.06, 0.06)))
     }
-    pub fn release_after_piston(&mut self, no_block_collision: bool) {
+    pub fn release_after_piston(
+        &mut self,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
+        no_block_collision: bool,
+    ) {
         let Some(arrow) = self.arrow.as_mut() else {
             return;
         };
         if arrow.in_ground && !arrow.no_physics && no_block_collision {
-            self.core.velocity = start_falling_velocity(self.core.velocity, &mut self.random.0);
+            *vel = start_falling_velocity(*vel, random);
             arrow.in_ground = false;
             arrow.life = 0;
             self.stuck = false;
-            self.needs_sync = true;
+            self.sync_delta.insert(SyncBits::NEEDS);
         }
     }
     /// `PistonMovingBlockEntity.moveCollidedEntities` on a slime block: the
     /// velocity along the axis. The piston's move after it (`AbstractArrow.move`)
     /// is what takes a stuck arrow out, with `startFalling`'s random damping.
-    pub fn piston_slime_bounce(&mut self, movement: Direction) {
-        self.core.velocity =
-            sunrise_world::piston_push::bounce_velocity(movement, self.core.velocity);
-        self.needs_sync = true;
+    pub fn piston_slime_bounce(&mut self, vel: &mut Vec3, movement: Direction) {
+        *vel = sunrise_world::piston_push::bounce_velocity(movement, *vel);
+        self.sync_delta.insert(SyncBits::NEEDS);
     }
     /// `ShulkerBullet.<init>(level, owner, target, invalidStartAxis)`: a
     /// shulker's bullet at `at`, the centre of its owner's box
@@ -1531,7 +1756,7 @@ impl Projectile {
         owner: Who,
         target: Who,
         attach_axis: u8,
-        seed: u64,
+        random: &mut impl RandomSource,
     ) -> Self {
         let mut p = Self::new(
             ProjectileKind::ShulkerBullet {
@@ -1539,30 +1764,18 @@ impl Projectile {
                 dir: Some(1),
                 steps: 0,
                 delta: [0.0; 3],
-                seed,
             },
             at,
             Some(owner),
         );
-        p.select_next_move(w, Some(attach_axis));
+        p.select_next_move(w, at, random, Some(attach_axis));
         p
     }
-    fn bullet_random(&mut self, bound: i32) -> i32 {
-        let ProjectileKind::ShulkerBullet { seed, .. } = &mut self.kind else {
-            return 0;
-        };
-        // xorshift64*: the bullet's own random stream.
-        *seed ^= *seed >> 12;
-        *seed ^= *seed << 25;
-        *seed ^= *seed >> 27;
-        let v = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33;
-        (v % bound.max(1) as u64) as i32
-    }
-    fn block_pos(&self) -> [i32; 3] {
+    fn block_pos(pos: Vec3) -> [i32; 3] {
         [
-            self.core.position.x.floor() as i32,
-            self.core.position.y.floor() as i32,
-            self.core.position.z.floor() as i32,
+            pos.x.floor() as i32,
+            pos.y.floor() as i32,
+            pos.z.floor() as i32,
         ]
     }
     fn target_box(&self, w: &impl ProjectileWorld) -> Option<Aabb> {
@@ -1576,7 +1789,13 @@ impl Projectile {
         w.target_bounds(target)
     }
     /// `ShulkerBullet.selectNextMoveDirection`.
-    fn select_next_move(&mut self, w: &impl ProjectileWorld, excluded: Option<u8>) {
+    fn select_next_move(
+        &mut self,
+        w: &impl ProjectileWorld,
+        pos: Vec3,
+        random: &mut impl RandomSource,
+        excluded: Option<u8>,
+    ) {
         let (target, y_offset) = match self.target_box(w) {
             Some(b) => {
                 let (lo, hi) = (b.min_position(), b.max_position());
@@ -1585,7 +1804,7 @@ impl Projectile {
                 (c.map(|v| v.floor() as i32), half)
             }
             None => {
-                let p = self.block_pos();
+                let p = Self::block_pos(pos);
                 ([p[0], p[1] - 1, p[2]], 0.5)
             }
         };
@@ -1601,17 +1820,10 @@ impl Projectile {
             f64::from(target[2]) + 0.5,
         ];
         let d2 = (0..3)
-            .map(|i| {
-                ([
-                    self.core.position.x,
-                    self.core.position.y,
-                    self.core.position.z,
-                ][i] - centre[i])
-                    .powi(2)
-            })
+            .map(|i| ([pos.x, pos.y, pos.z][i] - centre[i]).powi(2))
             .sum::<f64>();
         if d2 >= 4.0 {
-            let cur = self.block_pos();
+            let cur = Self::block_pos(pos);
             let mut options = Vec::new();
             let step = |d: u8| {
                 let s = STEPS[d as usize];
@@ -1628,36 +1840,32 @@ impl Projectile {
                     options.push(lo);
                 }
             }
-            let mut pick = self.bullet_random(6) as u8;
+            let mut pick = draw(random, 6) as u8;
             if options.is_empty() {
                 let mut i = 5;
                 while !w.empty(step(pick)) && i > 0 {
-                    pick = self.bullet_random(6) as u8;
+                    pick = draw(random, 6) as u8;
                     i -= 1;
                 }
             } else {
-                pick = options[self.bullet_random(options.len() as i32) as usize];
+                pick = options[draw(random, options.len() as i32) as usize];
             }
             let s = STEPS[pick as usize];
             goal = [
-                self.core.position.x + f64::from(s[0]),
-                self.core.position.y + f64::from(s[1]),
-                self.core.position.z + f64::from(s[2]),
+                pos.x + f64::from(s[0]),
+                pos.y + f64::from(s[1]),
+                pos.z + f64::from(s[2]),
             ];
             selection = Some(pick);
         }
-        let d = [
-            goal[0] - self.core.position.x,
-            goal[1] - self.core.position.y,
-            goal[2] - self.core.position.z,
-        ];
+        let d = [goal[0] - pos.x, goal[1] - pos.y, goal[2] - pos.z];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         let delta = if len == 0.0 {
             [0.0; 3]
         } else {
             d.map(|v| v / len * 0.15)
         };
-        let steps_next = 10 + self.bullet_random(5) * 10;
+        let steps_next = 10 + draw(random, 5) * 10;
         if let ProjectileKind::ShulkerBullet {
             dir,
             steps,
@@ -1674,29 +1882,32 @@ impl Projectile {
     fn tick_bullet(
         &mut self,
         w: &impl ProjectileWorld,
+        pos: &mut Vec3,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
         impact: bool,
         client_side: bool,
     ) -> (bool, Hit) {
         // Projectile.tick runs before ShulkerBullet's motion and collision sweep.
         if !self.left_owner {
             let swept = self
-                .bounds()
-                .expand_towards(self.core.velocity)
+                .bounds_at(*pos)
+                .expand_towards(*vel)
                 .inflate(Vec3::new(1.0, 1.0, 1.0));
             self.left_owner = self
                 .collision_owner()
                 .is_none_or(|o| w.outside_owner_collision_range(o, swept));
         }
         // Entity.baseTick: fluid refresh, onFire hurt/countdown, lavaHurt, shared fire bit.
-        let from = self.core.position;
-        let pre_bounds = self.bounds();
+        let from = *pos;
+        let pre_bounds = self.bounds_at(*pos);
         let pre_in_water = w.in_water(pre_bounds);
         let pre_in_lava = !self.first_tick && w.in_lava_box(pre_bounds);
         self.touching_water = pre_in_water;
         if pre_in_water {
             self.fall_distance = 0.0;
         }
-        self.core.velocity = w.pushed_by_currents(pre_bounds, self.core.velocity);
+        *vel = w.pushed_by_currents(pre_bounds, *vel);
         if !client_side {
             if self.fire_ticks > 0 {
                 if self.fire_ticks % 20 == 0 && !pre_in_lava {
@@ -1727,23 +1938,23 @@ impl Projectile {
                 *d = (*d * 1.025).clamp(-1.0, 1.0);
             }
             let dl = *delta;
-            let v = self.core.velocity;
-            self.core.velocity = Vec3::new(
+            let v = *vel;
+            *vel = Vec3::new(
                 v.x + (dl[0] - v.x) * 0.2,
                 v.y + (dl[1] - v.y) * 0.2,
                 v.z + (dl[2] - v.z) * 0.2,
             );
         } else {
             // `Entity.applyGravity`: `getGravity` is 0 under NoGravity.
-            self.core.velocity.y -= crate::entity_rules::EntityRules::get_gravity(self);
+            vel.y -= crate::entity_rules::EntityRules::get_gravity(self);
         }
-        let to = from.add_vector(self.core.velocity);
+        let to = from.add_vector(*vel);
         let block = w.clip(from, to);
         let end = block.map_or(to, |b| b.0);
         let margin = self.hit_margin();
         let search_area = self
-            .bounds()
-            .expand_towards(self.core.velocity)
+            .bounds_at(*pos)
+            .expand_towards(*vel)
             .inflate(Vec3::new(1.0, 1.0, 1.0));
         let owner = self.collision_owner();
         let left_owner = self.left_owner;
@@ -1755,29 +1966,36 @@ impl Projectile {
             nearest.consider(c, search_area, from, end, margin);
         });
         let best = nearest.finish();
-        self.core.position = to;
+        *pos = to;
 
         // Entity.applyEffectsFromBlocks runs after setPos and before impact, only while alive.
         // Server block contacts (fire, lava, water, cauldrons, powder snow and mod parts) run
         // in `Game::sweep_projectile_inside` before impact settlement.
         if self.bullet_hurt.is_none() {
-            self.bubble_columns_along(w, from);
-            self.stuck_tick(w, from);
+            self.bubble_columns_along(w, *pos, vel, from);
+            self.stuck_tick(w, *pos, from);
         }
 
         // Impact is gated on survival after baseTick and swept block effects.
         if impact && self.bullet_hurt.is_none() {
             if let Some((who, at)) = best {
-                self.core.position = at;
+                *pos = at;
                 return (false, Hit::Entity { who, at });
             }
-            if let Some((at, pos, face)) = block {
-                self.core.position = at;
-                return (false, Hit::Block { pos, at, face });
+            if let Some((at, cell, face)) = block {
+                *pos = at;
+                return (
+                    false,
+                    Hit::Block {
+                        pos: cell,
+                        at,
+                        face,
+                    },
+                );
             }
         }
         // Unguarded tick tail: runs even when discarded by fire or lava, including RNG draws.
-        self.turn_bullet();
+        self.turn_bullet(*vel);
         if let Some(b) = target {
             let (dir, steps) = match self.kind {
                 ProjectileKind::ShulkerBullet { dir, steps, .. } => (dir, steps),
@@ -1789,7 +2007,7 @@ impl Projectile {
                     *steps = left;
                 }
                 if left == 0 {
-                    self.select_next_move(w, dir.map(axis_of));
+                    self.select_next_move(w, *pos, random, dir.map(axis_of));
                 }
             }
             let dir = match self.kind {
@@ -1797,7 +2015,7 @@ impl Projectile {
                 _ => None,
             };
             if let Some(d) = dir {
-                let p = self.block_pos();
+                let p = Self::block_pos(*pos);
                 let s = STEPS[d as usize];
                 let axis = axis_of(d);
                 let (lo, hi) = (b.min_position(), b.max_position());
@@ -1806,53 +2024,91 @@ impl Projectile {
                     lo.y.floor() as i32,
                     ((lo.z + hi.z) / 2.0).floor() as i32,
                 ];
-                if w.can_stand_on(
-                    [p[0] + s[0], p[1] + s[1], p[2] + s[2]],
-                    self.core.position.y,
-                ) || p[axis as usize] == t[axis as usize]
+                if w.can_stand_on([p[0] + s[0], p[1] + s[1], p[2] + s[2]], pos.y)
+                    || p[axis as usize] == t[axis as usize]
                 {
-                    self.select_next_move(w, Some(axis));
+                    self.select_next_move(w, *pos, random, Some(axis));
                 }
             }
         }
         (
-            self.bullet_hurt.is_none() && self.core.position.y >= w.below_world_y(),
+            self.bullet_hurt.is_none() && pos.y >= w.below_world_y(),
             Hit::None,
         )
     }
     /// AbstractHurtingProjectile.applyInertia, on both server and client.
-    pub(crate) fn apply_hurting_inertia(&mut self, water: bool) {
-        // WitherSkull.getInertia: 0.73 for dangerous skulls.
-        // Vanilla returns float inertia and widens it before scaling double motion.
+    pub(crate) fn apply_hurting_inertia(&self, vel: &mut Vec3, water: bool) {
+        // Vanilla's float inertia, widened before it scales the double motion.
         let inertia = f64::from(match self.kind {
-            ProjectileKind::WitherSkull { dangerous: true } => 0.73_f32,
             // AbstractWindCharge.getInertia and getLiquidInertia.
             ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge => 1.0_f32,
             _ if water => 0.8_f32,
+            // WitherSkull.getInertia: 0.73 for dangerous skulls, out of water.
+            ProjectileKind::WitherSkull { dangerous: true } => 0.73_f32,
             _ => 0.95_f32,
         });
-        let v = self.core.velocity;
-        self.core.velocity = v
+        let v = *vel;
+        let next = v
             .add_vector(v.normalize().scale(self.acceleration))
             .scale(inertia);
+        // Entity.setDeltaMovement drops a non-finite motion.
+        if next.is_finite() {
+            *vel = next;
+        }
     }
 
     /// One tick: returns whether to keep the projectile and what it hit.
-    pub fn tick(&mut self, w: &impl ProjectileWorld) -> (bool, Hit) {
-        sunrise_threads::work::set_entity(sunrise_threads::work::entity_id(self.kind.id()));
-        self.tick_with(w, true, false, false)
+    pub fn tick(
+        &mut self,
+        w: &impl ProjectileWorld,
+        pos: &mut Vec3,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
+    ) -> (bool, Hit) {
+        sunrise_threads::work::set_entity(sunrise_threads::work::entity_id(self.entity_type()));
+        self.tick_with(w, pos, vel, random, TickMode::SERVER)
     }
     /// Server step that lets `LlamaSpit.tick` land an entity hit before resuming its motion.
-    pub fn tick_before_hit(&mut self, w: &impl ProjectileWorld) -> (bool, Hit) {
-        sunrise_threads::work::set_entity(sunrise_threads::work::entity_id(self.kind.id()));
-        self.tick_with(w, true, false, true)
+    pub fn tick_before_hit(
+        &mut self,
+        w: &impl ProjectileWorld,
+        pos: &mut Vec3,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
+    ) -> (bool, Hit) {
+        sunrise_threads::work::set_entity(sunrise_threads::work::entity_id(self.entity_type()));
+        self.tick_with(
+            w,
+            pos,
+            vel,
+            random,
+            TickMode {
+                defer_spit_motion: true,
+                ..TickMode::SERVER
+            },
+        )
     }
     /// One tick of a server's projectile on its client: [`tick`](Self::tick),
     /// whose bubble columns push it on the client too, so a pearl held in a
     /// stasis chamber hovers between the server's updates instead of sinking
     /// and snapping back.
-    pub fn tick_remote(&mut self, w: &impl ProjectileWorld) -> (bool, Hit) {
-        self.tick_with(w, true, true, false)
+    pub fn tick_remote(
+        &mut self,
+        w: &impl ProjectileWorld,
+        pos: &mut Vec3,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
+    ) -> (bool, Hit) {
+        self.tick_with(
+            w,
+            pos,
+            vel,
+            random,
+            TickMode {
+                client_side: true,
+                ..TickMode::SERVER
+            },
+        )
     }
     /// The projectiles whose tick applies the effects of the blocks they moved
     /// through (`applyEffectsFromBlocks`), bubble columns among them:
@@ -1875,14 +2131,14 @@ impl Projectile {
     /// spawns inside a bubble column is pushed by every column block in its box
     /// on its first tick (`findBlocksIn`, the block positions of both corners),
     /// before it has moved through anything.
-    fn first_tick_bubble_column(&mut self, w: &impl ProjectileWorld) {
-        let b = self.bounds();
+    fn first_tick_bubble_column(&mut self, w: &impl ProjectileWorld, pos: Vec3, vel: &mut Vec3) {
+        let b = self.bounds_at(pos);
         let (lo, hi) = (b.min_position(), b.max_position());
         for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
             for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
                 for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
                     if let Some((drag, surface)) = w.bubble_column([x, y, z]) {
-                        self.bubble_column_push(drag, surface, [x, y, z]);
+                        self.bubble_column_push(vel, drag, surface, [x, y, z]);
                     }
                 }
             }
@@ -1890,7 +2146,7 @@ impl Projectile {
     }
     /// `Projectile.onAboveBubbleColumn` / `onInsideBubbleColumn`: unlike
     /// `Entity`'s, a projectile's pushes are not clamped.
-    fn bubble_column_push(&mut self, drag: bool, surface: bool, at: [i32; 3]) {
+    fn bubble_column_push(&mut self, vel: &mut Vec3, drag: bool, surface: bool, at: [i32; 3]) {
         if surface {
             self.bubble_surfaces.push(at);
         } else {
@@ -1900,7 +2156,7 @@ impl Projectile {
                 arrow.fall_distance = 0.0;
             }
         }
-        self.core.velocity.y += match (drag, surface) {
+        vel.y += match (drag, surface) {
             (true, _) => -0.03,
             (false, true) => 0.1,
             (false, false) => 0.06,
@@ -1909,8 +2165,14 @@ impl Projectile {
     /// `applyEffectsFromBlocks`' bubble columns (`Entity.checkInsideBlocks`):
     /// the blocks the box swept through from `from`, each once, pushing when
     /// the move was long or the final box (deflated by 1e-5F) is inside it.
-    pub fn bubble_columns_along(&mut self, w: &impl ProjectileWorld, from: Vec3) {
-        self.bubble_columns_since(from, |p| w.bubble_column(p));
+    pub fn bubble_columns_along(
+        &mut self,
+        w: &impl ProjectileWorld,
+        pos: Vec3,
+        vel: &mut Vec3,
+        from: Vec3,
+    ) {
+        self.bubble_columns_since(pos, vel, from, |p| w.bubble_column(p));
     }
     /// [`bubble_columns_along`](Self::bubble_columns_along) with the bubble
     /// columns read by `column`, for a move made by something else: a
@@ -1918,14 +2180,16 @@ impl Projectile {
     /// `applyEffectsFromBlocks`).
     pub fn bubble_columns_since(
         &mut self,
+        pos: Vec3,
+        vel: &mut Vec3,
         from: Vec3,
         column: impl Fn([i32; 3]) -> Option<(bool, bool)>,
     ) {
-        let to = self.core.position;
+        let to = pos;
         let eps = f64::from(1.0e-5_f32);
-        let deflated = self.bounds().deflate(Vec3::new(eps, eps, eps));
+        let deflated = self.bounds_at(pos).deflate(Vec3::new(eps, eps, eps));
         let far = from.distance_squared(to) > 0.999_990_000_000_252_6f64 * 0.999_990_000_000_252_6;
-        let mut cells = Vec::new();
+        let mut cells = smallvec::SmallVec::<[BlockPos; 8]>::new();
         let mut used = 0;
         let _ = sunrise_core::geometry::sweep_intersected_blocks(
             from,
@@ -1970,27 +2234,42 @@ impl Projectile {
                 Vec3::new(f64::from(p.x + 1), f64::from(p.y + 1), f64::from(p.z + 1)),
             );
             if far || deflated.intersects(cell) {
-                self.bubble_column_push(drag, surface, [p.x, p.y, p.z]);
+                self.bubble_column_push(vel, drag, surface, [p.x, p.y, p.z]);
             }
         }
     }
     /// One tick that meets nothing: what `tick` would have done had its hit been
     /// canceled (`ProjectileImpactEvent`). The projectile goes the whole way of its
     /// motion and flies on, with no hit to act on.
-    pub fn tick_through(&mut self, w: &impl ProjectileWorld) -> (bool, Hit) {
-        self.tick_with(w, false, false, false)
+    pub fn tick_through(
+        &mut self,
+        w: &impl ProjectileWorld,
+        pos: &mut Vec3,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
+    ) -> (bool, Hit) {
+        let mode = TickMode {
+            impact: false,
+            ..TickMode::SERVER
+        };
+        self.tick_with(w, pos, vel, random, mode)
     }
     fn tick_with(
         &mut self,
         w: &impl ProjectileWorld,
-        impact: bool,
-        client_side: bool,
-        defer_spit_motion: bool,
+        pos: &mut Vec3,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
+        mode: TickMode,
     ) -> (bool, Hit) {
         let base_first = self.base_first();
+        let is_bullet = matches!(self.kind, ProjectileKind::ShulkerBullet { .. });
         if base_first {
-            self.base_fire_tick(client_side);
-            self.tick_shoot_event();
+            // `tick_bullet` runs the bullet's own `baseTick`, whose fire can hurt it.
+            if !is_bullet {
+                self.base_fire_tick(mode.client_side);
+            }
+            self.tick_shoot_event(*pos);
         }
         self.bubble_surfaces.clear();
         self.water_splashes.clear();
@@ -1998,24 +2277,23 @@ impl Projectile {
         // before its gravity and inertia, so the push takes the tick's drag
         // with it. A server simulates it too, not only a client.
         if self.age == 0 && self.is_throwable_projectile() {
-            self.first_tick_bubble_column(w);
+            self.first_tick_bubble_column(w, *pos, vel);
         }
-        let from = self.core.position;
-        let is_bullet = matches!(self.kind, ProjectileKind::ShulkerBullet { .. });
-        let result = self.tick_inner(w, impact, client_side, defer_spit_motion);
+        let from = *pos;
+        let result = self.tick_inner(w, pos, vel, random, mode);
         if !is_bullet {
             // A server's block contacts (fire, lava, water, cauldrons, powder snow and
             // parts) are the game's sweep, where the level is: this tick's world view
             // is read-only. Its base tick follows there
             // (`Projectile::finish_block_effects`); a client's comes here.
-            if client_side && !base_first {
+            if mode.client_side && !base_first {
                 self.base_fire_tick(true);
                 self.renew_fireball_flame();
             }
-            self.stuck_tick(w, from);
+            self.stuck_tick(w, *pos, from);
         }
         if !base_first {
-            self.tick_shoot_event();
+            self.tick_shoot_event(*pos);
         }
         self.first_tick = false;
         // `WindCharge.tick`: counted down after the tick.
@@ -2024,53 +2302,59 @@ impl Projectile {
     }
     /// Completes swept block effects, `checkLeftOwner`, and `Entity.updateFluidInteraction`
     /// after moving to the tick's destination (whether miss, block hit, or entity hit).
-    fn finish_post_move(&mut self, w: &impl ProjectileWorld, from: Vec3, owner: Option<Who>) {
+    fn finish_post_move(
+        &mut self,
+        w: &impl ProjectileWorld,
+        pos: Vec3,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
+        from: Vec3,
+        owner: Option<Who>,
+    ) {
         if self.applies_block_effects() {
-            self.bubble_columns_along(w, from);
+            self.bubble_columns_along(w, pos, vel, from);
         }
         if !self.left_owner {
             let swept = self
-                .bounds()
-                .expand_towards(self.core.velocity)
+                .bounds_at(pos)
+                .expand_towards(*vel)
                 .inflate(Vec3::new(1.0, 1.0, 1.0));
             self.left_owner = owner.is_none_or(|o| w.outside_owner_collision_range(o, swept));
         }
-        self.update_fluid_interaction(w);
+        self.update_fluid_interaction(w, pos, vel, random);
     }
     /// `Entity.updateFluidInteraction`: resets fall distance, runs `doWaterSplashEffect`
     /// (including `Entity.random` draws) on water entry after the first tick, updates
     /// `wasTouchingWater`, then applies fluid currents.
-    fn update_fluid_interaction(&mut self, w: &impl ProjectileWorld) {
-        let in_water = w.in_water(self.bounds());
+    fn update_fluid_interaction(
+        &mut self,
+        w: &impl ProjectileWorld,
+        pos: Vec3,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
+    ) {
+        let in_water = w.in_water(self.bounds_at(pos));
         if in_water {
             self.fall_distance = 0.0;
             if !self.touching_water && !self.first_tick {
-                let pos = self.core.position;
-                let vel = self.core.velocity;
                 let width = self.kind.size() as f32;
                 let mut splashes = Vec::new();
-                crate::entities::water_splash_effect(
-                    pos,
-                    vel,
-                    width,
-                    &mut self.random.0,
-                    &mut |s| {
-                        splashes.push(s);
-                    },
-                );
+                crate::entities::water_splash_effect(pos, *vel, width, random, &mut |s| {
+                    splashes.push(s);
+                });
                 self.water_splashes.extend(splashes);
             }
         }
         self.touching_water = in_water;
-        self.core.velocity = w.pushed_by_currents(self.bounds(), self.core.velocity);
+        *vel = w.pushed_by_currents(self.bounds_at(pos), *vel);
     }
     /// `applyEffectsFromBlocks` after the tick's move, for its cobwebs and
     /// powder snow (`makeStuckInBlock`): the last such block its box (deflated
     /// by 1e-5, `checkInsideBlocks`) met between `from` and where it is now
     /// sets `stuck_speed`, which the next block's push (`Entity.move`) spends.
-    fn stuck_tick(&mut self, w: &impl ProjectileWorld, from: Vec3) {
-        let end = self.bounds();
-        let start = end.move_by(from.subtract(self.core.position));
+    fn stuck_tick(&mut self, w: &impl ProjectileWorld, pos: Vec3, from: Vec3) {
+        let end = self.bounds_at(pos);
+        let start = end.move_by(from.subtract(pos));
         let lo = Vec3::new(
             start.min_position().x.min(end.min_position().x) + 1.0e-5,
             start.min_position().y.min(end.min_position().y) + 1.0e-5,
@@ -2093,10 +2377,10 @@ impl Projectile {
     }
     /// The first-tick notification branch of vanilla's base projectile tick.
     /// Arrows own this state in ArrowState and follow their separate tick path.
-    fn tick_shoot_event(&mut self) {
+    fn tick_shoot_event(&mut self, pos: Vec3) {
         if self.arrow.is_none() && !self.has_been_shot {
             self.has_been_shot = true;
-            self.shoot_event = Some(self.core.position);
+            self.shoot_event = Some(pos);
         }
     }
     /// Whether fire or lava destroyed this shulker bullet in its pre-move `baseTick`:
@@ -2115,35 +2399,41 @@ impl Projectile {
         compute_margin(self.age as i32)
     }
     /// `LlamaSpit.tick` resumes with the motion saved before `hitTargetOrDeflectSelf`.
-    pub fn finish_spit_motion(&mut self, movement: Vec3) {
-        self.turn_towards_movement();
-        self.core.velocity = movement.scale(f64::from(0.99_f32));
+    pub fn finish_spit_motion(&mut self, pos: &mut Vec3, vel: &mut Vec3, movement: Vec3) {
+        self.turn_towards_movement(*vel);
+        *vel = movement.scale(f64::from(0.99_f32));
         let gravity = self.get_gravity();
         if gravity != 0.0 {
-            self.core.velocity = self.core.velocity.add_vector(Vec3::new(0.0, -gravity, 0.0));
+            *vel = vel.add_vector(Vec3::new(0.0, -gravity, 0.0));
         }
-        self.core.position = self.core.position.add_vector(movement);
+        *pos = pos.add_vector(movement);
     }
     fn tick_inner(
         &mut self,
         w: &impl ProjectileWorld,
-        impact: bool,
-        client_side: bool,
-        defer_spit_motion: bool,
+        pos: &mut Vec3,
+        vel: &mut Vec3,
+        random: &mut impl RandomSource,
+        mode: TickMode,
     ) -> (bool, Hit) {
+        let TickMode {
+            impact,
+            client_side,
+            defer_spit_motion,
+        } = mode;
         // `Entity.setOldPosAndRot` (the previous position and rotation the
         // renderer interpolates from), kept across the `impact` flag's arrival
         // from #6279.
-        self.set_old_pos_and_rot();
+        self.set_old_pos_and_rot(*pos);
         self.age += 1;
         if matches!(self.kind, ProjectileKind::ShulkerBullet { .. }) {
-            return self.tick_bullet(w, impact, client_side);
+            return self.tick_bullet(w, pos, vel, random, impact, client_side);
         }
         // ThrowableProjectile and AbstractHurtingProjectile.applyInertia read
         // `isInWater` before their move and `Projectile.tick`'s base tick;
         // LlamaSpit.tick runs that base tick first, at the spit's box here.
         let water = if self.kind == ProjectileKind::LlamaSpit {
-            w.in_water(self.bounds())
+            w.in_water(self.bounds_at(*pos))
         } else {
             self.touching_water
         };
@@ -2154,10 +2444,10 @@ impl Projectile {
             | ProjectileKind::WitherSkull { .. }
             | ProjectileKind::WindCharge
             | ProjectileKind::BreezeWindCharge => {
-                self.apply_hurting_inertia(water);
+                self.apply_hurting_inertia(vel, water);
             }
-            // Arrows and tridents tick with `arrows::tick`.
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident => {}
+            // Arrows tick with `arrows::tick`.
+            ProjectileKind::Arrow { .. } | ProjectileKind::SpectralArrow { .. } => {}
             // LlamaSpit.tick: gone in water; drag and gravity follow the move.
             ProjectileKind::LlamaSpit => {
                 if water {
@@ -2170,45 +2460,36 @@ impl Projectile {
                 // widens to the double that scales the motion.
                 let gravity = self.get_gravity();
                 if gravity != 0.0 {
-                    self.core.velocity =
-                        self.core.velocity.add_vector(Vec3::new(0.0, -gravity, 0.0));
+                    *vel = vel.add_vector(Vec3::new(0.0, -gravity, 0.0));
                 }
                 let inertia = f64::from(if water { 0.8_f32 } else { 0.99_f32 });
-                self.core.velocity = Vec3::new(
-                    self.core.velocity.x * inertia,
-                    self.core.velocity.y * inertia,
-                    self.core.velocity.z * inertia,
-                );
+                *vel = Vec3::new(vel.x * inertia, vel.y * inertia, vel.z * inertia);
             }
         }
         // ThrowableProjectile.tick turns before it moves. LlamaSpit.tick
         // turns after its hit, when it resumes its motion.
         if self.turns_with_update_rotation() && self.kind != ProjectileKind::LlamaSpit {
-            self.turn_towards_movement();
+            self.turn_towards_movement(*vel);
         }
         // LlamaSpit.tick runs super.tick() (checkLeftOwner) before getHitResultOnMoveVector.
         if self.kind == ProjectileKind::LlamaSpit && !self.left_owner {
             let swept = self
-                .bounds()
-                .expand_towards(self.core.velocity)
+                .bounds_at(*pos)
+                .expand_towards(*vel)
                 .inflate(Vec3::new(1.0, 1.0, 1.0));
             self.left_owner = self
                 .collision_owner()
                 .is_none_or(|o| w.outside_owner_collision_range(o, swept));
         }
-        let from = self.core.position;
-        let to = Vec3::new(
-            from.x + self.core.velocity.x,
-            from.y + self.core.velocity.y,
-            from.z + self.core.velocity.z,
-        );
+        let from = *pos;
+        let to = Vec3::new(from.x + vel.x, from.y + vel.y, from.z + vel.z);
         let block = w.clip(from, to);
         let end = block.map_or(to, |b| b.0);
         // ProjectileUtil.getEntityHitResult: uninflated broad phase, inflated exact clip.
         let margin = self.hit_margin();
         let search_area = self
-            .bounds()
-            .expand_towards(self.core.velocity)
+            .bounds_at(*pos)
+            .expand_towards(*vel)
             .inflate(Vec3::new(1.0, 1.0, 1.0));
         let owner = self.collision_owner();
         let left_owner = self.left_owner;
@@ -2230,10 +2511,10 @@ impl Projectile {
             && let Some((who, at)) = best
             && self.owner == Some(who)
         {
-            self.core.position = at;
-            self.turn_hurting();
-            self.finish_post_move(w, from, owner);
-            let alive = self.core.position.y >= w.below_world_y() && self.age < 1200;
+            *pos = at;
+            self.turn_hurting(*vel);
+            self.finish_post_move(w, *pos, vel, random, from, owner);
+            let alive = pos.y >= w.below_world_y() && self.age < 1200;
             return (alive, Hit::None);
         }
         // LlamaSpit never discards on an entity: `onHitEntity` only hurts, so
@@ -2246,26 +2527,33 @@ impl Projectile {
             && !spit
             && let Some((who, at)) = best
         {
-            self.core.position = at;
-            self.turn_hurting();
-            self.finish_post_move(w, from, owner);
+            *pos = at;
+            self.turn_hurting(*vel);
+            self.finish_post_move(w, *pos, vel, random, from, owner);
             return (false, Hit::Entity { who, at });
         }
         if impact
-            && !(spit && best.is_some())
-            && let Some((at, pos, face)) = block
+            && !(spit && (best.is_some() || client_side))
+            && let Some((at, cell, face)) = block
         {
-            self.core.position = at;
-            self.turn_hurting();
-            self.finish_post_move(w, from, owner);
-            return (false, Hit::Block { pos, at, face });
+            *pos = at;
+            self.turn_hurting(*vel);
+            self.finish_post_move(w, *pos, vel, random, from, owner);
+            return (
+                false,
+                Hit::Block {
+                    pos: cell,
+                    at,
+                    face,
+                },
+            );
         }
         if self.kind == ProjectileKind::LlamaSpit {
-            // The 0.25 box touching anything but air discards the spit.
+            // The 0.25 box with no air cell discards the spit.
             let h = 0.125;
-            let touches = [-h, h].iter().any(|dx| {
-                [-h, h].iter().any(|dy| {
-                    [-h, h].iter().any(|dz| {
+            let no_air = [-h, h].iter().all(|dx| {
+                [-h, h].iter().all(|dy| {
+                    [-h, h].iter().all(|dz| {
                         !w.empty([
                             (from.x + dx).floor() as i32,
                             (from.y + dy + h).floor() as i32,
@@ -2274,59 +2562,78 @@ impl Projectile {
                     })
                 })
             });
-            if touches {
+            if no_air {
                 return (false, Hit::None);
             }
             if !defer_spit_motion || spit_hit == Hit::None {
-                self.finish_spit_motion(self.core.velocity);
+                let movement = *vel;
+                self.finish_spit_motion(pos, vel, movement);
             }
             return (to.y >= w.below_world_y() && self.age < 6000, spit_hit);
         }
-        self.core.position = to;
-        self.turn_hurting();
-        self.finish_post_move(w, from, owner);
-        let alive = self.core.position.y >= w.below_world_y()
-            && self.age < if self.is_fireball() { 1200 } else { 6000 };
+        *pos = to;
+        self.turn_hurting(*vel);
+        self.finish_post_move(w, *pos, vel, random, from, owner);
+        let alive =
+            pos.y >= w.below_world_y() && self.age < if self.is_fireball() { 1200 } else { 6000 };
         (alive, Hit::None)
     }
     /// AbstractArrow.onHitEntity damage: ceil(speed * base) plus crit bonus.
-    pub fn arrow_damage(&mut self) -> f32 {
-        let ProjectileKind::Arrow { base_damage, .. } = self.kind else {
+    pub fn arrow_damage(&self, vel: Vec3, random: &mut impl RandomSource) -> f32 {
+        let (ProjectileKind::Arrow { base_damage, .. }
+        | ProjectileKind::SpectralArrow { base_damage, .. }) = self.kind
+        else {
             return 0.0;
         };
-        self.arrow_damage_with_base(base_damage)
+        self.arrow_damage_with_base(vel, random, base_damage)
     }
     /// `AbstractArrow.onHitEntity` pre-pierce damage: `ceil(clamp(pow * base, 0, i32::MAX))`.
-    pub fn arrow_damage_rounded(&self, base_damage: f64) -> i32 {
-        let v = self.core.velocity;
+    pub fn arrow_damage_rounded(&self, vel: Vec3, base_damage: f64) -> i32 {
+        let v = vel;
         let speed = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() as f32;
         (f64::from(speed) * base_damage)
             .clamp(0.0, f64::from(i32::MAX))
             .ceil() as i32
     }
     /// `AbstractArrow.onHitEntity` critical bonus draw, run after the pierce budget check.
-    pub fn arrow_apply_crit(&mut self, mut damage: i32) -> f32 {
-        let ProjectileKind::Arrow { critical, .. } = self.kind else {
+    pub fn arrow_apply_crit(&self, random: &mut impl RandomSource, mut damage: i32) -> f32 {
+        let (ProjectileKind::Arrow { critical, .. }
+        | ProjectileKind::SpectralArrow { critical, .. }) = self.kind
+        else {
             return damage as f32;
         };
         if critical {
-            let bonus = self.random.0.next_int_bound(damage / 2 + 2).unwrap_or(0);
+            let bonus = random.next_int_bound(damage / 2 + 2).unwrap_or(0);
             damage = damage.saturating_add(bonus);
         }
         damage as f32
     }
     /// Finish an arrow hit after enchantments transform its base damage, before
     /// speed scaling, rounding and the projectile's critical random draw.
-    pub fn arrow_damage_with_base(&mut self, base_damage: f64) -> f32 {
-        if !matches!(self.kind, ProjectileKind::Arrow { .. }) {
+    pub fn arrow_damage_with_base(
+        &self,
+        vel: Vec3,
+        random: &mut impl RandomSource,
+        base_damage: f64,
+    ) -> f32 {
+        if !self.is_arrow() {
             return 0.0;
         }
-        let damage = self.arrow_damage_rounded(base_damage);
-        self.arrow_apply_crit(damage)
+        let damage = self.arrow_damage_rounded(vel, base_damage);
+        self.arrow_apply_crit(random, damage)
     }
-    /// the item a thrown potion or a mod's type is drawn as with its model
-    /// (`ThrownItemRenderer`): the potion stack itself, or the type's item.
+    /// Item model stack for a thrown potion, custom throwable, or mod thrown type (`ThrownItemRenderer`).
     pub fn drawn_item(&self) -> Option<crate::items::ItemStack> {
+        if self
+            .thrown_item
+            .as_deref()
+            .is_some_and(|s| s.count == 0 || &*s.item == "minecraft:air")
+        {
+            return None;
+        }
+        if let Some(stack) = self.custom_thrown_item() {
+            return Some(stack.clone());
+        }
         match &self.kind {
             ProjectileKind::Potion(stack, _) => Some((**stack).clone()),
             ProjectileKind::ExperienceBottle => Some(crate::items::ItemStack::new(
@@ -2339,6 +2646,13 @@ impl Projectile {
     }
     /// The item sprite drawn for thrown projectiles (ThrownItemRenderer).
     pub fn item_sprite(&self) -> Option<&'static str> {
+        if self
+            .thrown_item
+            .as_deref()
+            .is_some_and(|s| s.count == 0 || &*s.item == "minecraft:air")
+        {
+            return None;
+        }
         Some(match &self.kind {
             ProjectileKind::Snowball => "item/snowball",
             ProjectileKind::Egg => "item/egg",
@@ -2358,7 +2672,9 @@ impl Projectile {
             ProjectileKind::WitherSkull { dangerous: false } => "entity/wither/wither",
             ProjectileKind::WitherSkull { dangerous: true } => "entity/wither/wither_invulnerable",
             // Drawn as their models by the game.
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident | ProjectileKind::Thrown(_) => {
+            ProjectileKind::Arrow { .. }
+            | ProjectileKind::SpectralArrow { .. }
+            | ProjectileKind::Thrown(_) => {
                 return None;
             }
         })
@@ -2374,8 +2690,190 @@ impl Projectile {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod rig {
     use super::*;
+    use sunrise_core::random::{EntityRandom, LegacyRandom};
+
+    /// A projectile with the position, motion and random its store body would hold.
+    pub(crate) struct Rig {
+        pub(crate) p: Projectile,
+        pub(crate) pos: Vec3,
+        pub(crate) vel: Vec3,
+        pub(crate) random: EntityRandom,
+    }
+    impl std::ops::Deref for Rig {
+        type Target = Projectile;
+        fn deref(&self) -> &Projectile {
+            &self.p
+        }
+    }
+    impl std::ops::DerefMut for Rig {
+        fn deref_mut(&mut self) -> &mut Projectile {
+            &mut self.p
+        }
+    }
+    impl Rig {
+        pub(crate) fn from_parts(p: Projectile, pos: Vec3, vel: Vec3) -> Self {
+            Self {
+                p,
+                pos,
+                vel,
+                random: crate::random_source::fresh_entity_random(),
+            }
+        }
+        pub(crate) fn new(kind: ProjectileKind, position: Vec3, owner: Option<Who>) -> Self {
+            Self::from_parts(Projectile::new(kind, position, owner), position, Vec3::ZERO)
+        }
+        pub(crate) fn fireball(
+            kind: ProjectileKind,
+            position: Vec3,
+            owner: Option<Who>,
+            dir: [f64; 3],
+        ) -> Self {
+            let mut vel = Vec3::ZERO;
+            let p = Projectile::fireball(kind, position, owner, dir, &mut vel);
+            Self::from_parts(p, position, vel)
+        }
+        pub(crate) fn seeded(mut self, seed: i64) -> Self {
+            self.random = EntityRandom::own(LegacyRandom::new(seed));
+            self
+        }
+        pub(crate) fn facing_shooter(mut self, yaw: f32, pitch: f32) -> Self {
+            self.p = self.p.facing_shooter(yaw, pitch);
+            self
+        }
+        pub(crate) fn bounds(&self) -> Aabb {
+            self.p.bounds_at(self.pos)
+        }
+        pub(crate) fn tick(&mut self, w: &impl ProjectileWorld) -> (bool, Hit) {
+            self.p
+                .tick(w, &mut self.pos, &mut self.vel, &mut self.random)
+        }
+        pub(crate) fn tick_remote(&mut self, w: &impl ProjectileWorld) -> (bool, Hit) {
+            self.p
+                .tick_remote(w, &mut self.pos, &mut self.vel, &mut self.random)
+        }
+        pub(crate) fn tick_through(&mut self, w: &impl ProjectileWorld) -> (bool, Hit) {
+            self.p
+                .tick_through(w, &mut self.pos, &mut self.vel, &mut self.random)
+        }
+        pub(crate) fn finish_block_effects(
+            &mut self,
+            fire_before: i32,
+            was_on_fire: bool,
+            in_rain: bool,
+        ) -> Option<f32> {
+            self.p
+                .finish_block_effects(&mut self.random, fire_before, was_on_fire, in_rain)
+        }
+        pub(crate) fn deflect(
+            &mut self,
+            turn: Turn,
+            power: [f64; 3],
+            owner: OwnerFields,
+            by_attack: bool,
+        ) -> bool {
+            self.p.deflect(
+                &mut self.vel,
+                &mut self.random,
+                turn,
+                power,
+                owner,
+                by_attack,
+            )
+        }
+        pub(crate) fn deflect_by(&mut self, by: u32, turn: Turn, power: [f64; 3]) -> bool {
+            self.p
+                .deflect_by(&mut self.vel, &mut self.random, by, turn, power)
+        }
+        pub(crate) fn move_by_piston(&mut self, movement: Vec3) {
+            self.p.move_by_piston(&mut self.pos, movement);
+        }
+        pub(crate) fn piston_release_bounds(&self) -> Option<Aabb> {
+            self.p.piston_release_bounds(self.pos)
+        }
+        pub(crate) fn release_after_piston(&mut self, no_block_collision: bool) {
+            self.p
+                .release_after_piston(&mut self.vel, &mut self.random, no_block_collision);
+        }
+        pub(crate) fn water_bubbles(&self) -> Option<([f64; 3], [f64; 3])> {
+            self.p.water_bubbles(self.pos, self.vel)
+        }
+        pub(crate) fn light_probe_y(&self, partial: f64) -> f64 {
+            self.p.light_probe_y(self.pos, partial)
+        }
+        pub(crate) fn arrow_trail(
+            &self,
+            water: bool,
+        ) -> Vec<(
+            sunrise_level::particle_options::ParticleType,
+            [f64; 3],
+            [f64; 3],
+        )> {
+            self.p.arrow_trail(self.pos, self.vel, water)
+        }
+        pub(crate) fn arrow_damage(&mut self) -> f32 {
+            self.p.arrow_damage(self.vel, &mut self.random)
+        }
+        pub(crate) fn arrow_damage_with_base(&mut self, base_damage: f64) -> f32 {
+            self.p
+                .arrow_damage_with_base(self.vel, &mut self.random, base_damage)
+        }
+        pub(crate) fn apply_hurting_inertia(&mut self, water: bool) {
+            self.p.apply_hurting_inertia(&mut self.vel, water);
+        }
+        pub(crate) fn rotate_towards_movement(&mut self, t: f32) {
+            self.p.rotate_towards_movement(self.vel, t);
+        }
+        pub(crate) fn set_old_pos_and_rot(&mut self) {
+            self.p.set_old_pos_and_rot(self.pos);
+        }
+        pub(crate) fn turn_bullet(&mut self) {
+            self.p.turn_bullet(self.vel);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rig::Rig;
+    use super::*;
+    use sunrise_core::random::{EntityRandom, LegacyRandom};
+
+    /// #6916: a throwable is drawn as the item it carries, and as its own sprite without one.
+    #[test]
+    fn a_throwable_is_drawn_as_the_item_it_carries() {
+        for kind in [
+            ProjectileKind::Snowball,
+            ProjectileKind::Egg,
+            ProjectileKind::EnderPearl,
+        ] {
+            let own = kind.default_thrown_item().unwrap();
+            let mut p = Projectile::new(kind, Vec3::ZERO, None);
+            assert_eq!(p.drawn_item(), None, "{own}");
+            p.set_thrown_item(Some(crate::items::ItemStack::new("minecraft:diamond", 5)));
+            assert_eq!(
+                p.drawn_item(),
+                Some(crate::items::ItemStack::new("minecraft:diamond", 1)),
+                "{own}"
+            );
+            // No item (`ItemStack.EMPTY`) puts the type's own back.
+            p.set_thrown_item(None);
+            assert_eq!(p.drawn_item(), None, "{own}");
+            assert!(p.item_sprite().is_some(), "{own}");
+        }
+        let mut bottle = Projectile::new(ProjectileKind::ExperienceBottle, Vec3::ZERO, None);
+        bottle.set_thrown_item(Some(crate::items::ItemStack::new("minecraft:diamond", 1)));
+        assert_eq!(&*bottle.drawn_item().unwrap().item, "minecraft:diamond");
+        let mut damaged = crate::items::ItemStack::new("minecraft:snowball", 1);
+        damaged.damage = 3;
+        let mut sb = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+        sb.set_thrown_item(Some(damaged.clone()));
+        assert_eq!(sb.custom_thrown_item(), Some(&damaged));
+        sb.set_thrown_item_wire(crate::items::ItemStack::new("minecraft:air", 0));
+        assert_eq!(sb.drawn_item(), None);
+        assert_eq!(sb.item_sprite(), None);
+    }
 
     #[test]
     fn egg_variant_honors_explicit_removal() {
@@ -2425,8 +2923,8 @@ mod tests {
         }
     }
     /// A pearl resting in the water of a column, past its first tick.
-    fn resting_pearl() -> Projectile {
-        let mut p = Projectile::new(ProjectileKind::EnderPearl, Vec3::new(0.5, 100.2, 0.5), None);
+    fn resting_pearl() -> Rig {
+        let mut p = Rig::new(ProjectileKind::EnderPearl, Vec3::new(0.5, 100.2, 0.5), None);
         p.age = 5;
         p.touching_water = true;
         p
@@ -2470,13 +2968,9 @@ mod tests {
         ] {
             let mut p = resting_pearl();
             p.tick_remote(&column);
+            assert_eq!(p.pos.y, 100.2 + -0.03 * drag, "the move comes first");
             assert_eq!(
-                p.core.position.y,
-                100.2 + -0.03 * drag,
-                "the move comes first"
-            );
-            assert_eq!(
-                p.core.velocity.y,
+                p.vel.y,
                 -0.03 * drag + push,
                 "drag {} surface {}",
                 column.drag,
@@ -2489,13 +2983,13 @@ mod tests {
         // ThrowableProjectile.handleFirstTickBubbleColumn on the first tick,
         // before gravity, then the air drag 0.99F (not yet touching water),
         // then the push after the move.
-        let mut p = Projectile::new(ProjectileKind::EnderPearl, Vec3::new(0.5, 100.2, 0.5), None);
+        let mut p = Rig::new(ProjectileKind::EnderPearl, Vec3::new(0.5, 100.2, 0.5), None);
         p.tick_remote(&Column {
             drag: false,
             surface: false,
         });
         let air = f64::from(0.99_f32);
-        assert_eq!(p.core.velocity.y, (0.06 - 0.03) * air + 0.06);
+        assert_eq!(p.vel.y, (0.06 - 0.03) * air + 0.06);
     }
     /// `ThrowableProjectile.handleFirstTickBubbleColumn` on a server: the tick
     /// a snowball is shot in pushes it by the column it spawned in, before its
@@ -2529,22 +3023,22 @@ mod tests {
                 -0.03,
             ),
         ] {
-            let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::new(0.5, 100.5, 0.5), None);
+            let mut p = Rig::new(ProjectileKind::Snowball, Vec3::new(0.5, 100.5, 0.5), None);
             p.tick(&column);
             assert_eq!(
-                p.core.velocity.y,
+                p.vel.y,
                 (push - 0.03) * air + push,
                 "drag {} surface {}",
                 column.drag,
                 column.surface
             );
-            p.core.velocity = Vec3::ZERO;
+            p.vel = Vec3::ZERO;
             p.tick(&column);
             // The box is in the column's water after the first move, so the
             // drag is `getWaterDrag`'s 0.8F; the first tick's own scan is not
             // run again, only the push of the blocks the move went through.
             assert_eq!(
-                p.core.velocity.y,
+                p.vel.y,
                 -0.03 * f64::from(0.8_f32) + push,
                 "drag {} surface {}",
                 column.drag,
@@ -2555,7 +3049,7 @@ mod tests {
         // hurting projectile is pushed only by the blocks its move went through
         // (`AbstractHurtingProjectile.tick`'s `applyEffectsFromBlocks`): its
         // 1-block box spans two column blocks.
-        let mut p = Projectile::new(
+        let mut p = Rig::new(
             ProjectileKind::LargeFireball { power: 1 },
             Vec3::new(0.5, 100.5, 0.5),
             None,
@@ -2564,17 +3058,17 @@ mod tests {
             drag: false,
             surface: false,
         });
-        assert_eq!(p.core.velocity.y, 0.12);
+        assert_eq!(p.vel.y, 0.12);
     }
     #[test]
     fn a_pearl_outside_any_bubble_column_only_falls() {
         let mut p = resting_pearl();
         p.tick_remote(&Empty(vec![]));
-        assert_eq!(p.core.velocity.y, -0.03 * f64::from(0.8_f32));
+        assert_eq!(p.vel.y, -0.03 * f64::from(0.8_f32));
     }
     #[test]
     fn piston_move_releases_a_stuck_arrow_with_start_falling_velocity() {
-        let mut p = Projectile::new(
+        let mut p = Rig::new(
             ProjectileKind::Arrow {
                 base_damage: 2.0,
                 critical: false,
@@ -2582,25 +3076,26 @@ mod tests {
             },
             Vec3::new(0.5, 100.0, 0.5),
             None,
-        );
-        p.core.velocity = Vec3::new(1.0, -2.0, 3.0);
+        )
+        .seeded(7);
+        p.vel = Vec3::new(1.0, -2.0, 3.0);
         p.stuck = true;
         p.arrow.as_mut().unwrap().in_ground = true;
-        let mut random = p.random.0.clone();
-        let expected = start_falling_velocity(p.core.velocity, &mut random);
+        let mut same_stream = EntityRandom::own(LegacyRandom::new(7));
+        let expected = start_falling_velocity(p.vel, &mut same_stream);
 
         p.move_by_piston(Vec3::new(0.5, 0.0, 0.0));
         assert!(p.piston_release_bounds().is_some());
         p.release_after_piston(false);
         assert!(p.arrow.as_ref().unwrap().in_ground);
-        assert_eq!(p.core.velocity, Vec3::new(1.0, -2.0, 3.0));
+        assert_eq!(p.vel, Vec3::new(1.0, -2.0, 3.0));
 
         p.release_after_piston(true);
         let arrow = p.arrow.as_ref().unwrap();
         assert!(!arrow.in_ground);
-        assert_eq!(p.core.velocity, expected);
+        assert_eq!(p.vel, expected);
         assert!(!p.stuck);
-        assert!(p.needs_sync);
+        assert!(p.sync_delta.contains(SyncBits::NEEDS));
         assert!(p.piston_release_bounds().is_none());
     }
 
@@ -2609,20 +3104,20 @@ mod tests {
         let w = Empty(vec![]);
         for kind in [ProjectileKind::Snowball, ProjectileKind::LlamaSpit] {
             let start = Vec3::new(0.0, 100.0, 0.0);
-            let mut p = Projectile::new(kind.clone(), start, None);
-            p.core.velocity = Vec3::new(1.0, 0.0, 0.0);
+            let mut p = Rig::new(kind.clone(), start, None);
+            p.vel = Vec3::new(1.0, 0.0, 0.0);
             p.tick(&w);
             let expected = if kind == ProjectileKind::LlamaSpit {
                 start
             } else {
-                p.core.position
+                p.pos
             };
             assert!(p.has_been_shot);
             assert_eq!(p.take_shoot_event(), Some(expected));
             assert_eq!(p.take_shoot_event(), None);
             p.tick(&w);
             assert_eq!(p.take_shoot_event(), None);
-            let mut saved = Projectile::new(kind, start, None);
+            let mut saved = Rig::new(kind, start, None);
             saved.has_been_shot = true;
             saved.tick(&w);
             assert_eq!(saved.take_shoot_event(), None);
@@ -2631,19 +3126,19 @@ mod tests {
 
     #[test]
     fn snowball_falls_with_throwable_gravity_and_drag() {
-        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::new(0.0, 100.0, 0.0), None);
-        p.core.velocity = Vec3::new(1.0, 0.0, 0.0);
+        let mut p = Rig::new(ProjectileKind::Snowball, Vec3::new(0.0, 100.0, 0.0), None);
+        p.vel = Vec3::new(1.0, 0.0, 0.0);
         let w = Empty(vec![]);
         p.tick(&w);
         // ThrowableProjectile: gravity before inertia, then move.
         // `getAirDrag` is 0.99F, widened to double: 0.9900000095367432.
-        assert_eq!(p.core.velocity.y.to_bits(), 0xbf9e_69ad_47ae_147b);
-        assert_eq!(p.core.position.x.to_bits(), 0x3fef_ae14_8000_0000);
+        assert_eq!(p.vel.y.to_bits(), 0xbf9e_69ad_47ae_147b);
+        assert_eq!(p.pos.x.to_bits(), 0x3fef_ae14_8000_0000);
     }
     /// A server's tick as the game runs it: the move, then the tail of the
     /// block sweep (`Projectile::finish_block_effects`), with no block
     /// touched and no rain.
-    fn server_tick(p: &mut Projectile, w: &impl ProjectileWorld) -> Option<f32> {
+    fn server_tick(p: &mut Rig, w: &impl ProjectileWorld) -> Option<f32> {
         let (fire_before, was_on_fire) = (p.fire_ticks, p.burning());
         p.tick(w);
         p.finish_block_effects(fire_before, was_on_fire, false)
@@ -2653,8 +3148,8 @@ mod tests {
     /// tick, and burns down out of the flames.
     #[test]
     fn a_lit_snowball_counts_its_fire_down_after_its_block_effects() {
-        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::new(0.5, 99.5, 0.5), None);
-        p.core.velocity = Vec3::ZERO;
+        let mut p = Rig::new(ProjectileKind::Snowball, Vec3::new(0.5, 99.5, 0.5), None);
+        p.vel = Vec3::ZERO;
         let air = Empty(vec![]);
         let (fire_before, was_on_fire) = (p.fire_ticks, p.burning());
         p.tick(&air);
@@ -2681,8 +3176,8 @@ mod tests {
     /// `playEntityOnFireExtinguishedSound`, and the count resets to zero.
     #[test]
     fn rain_puts_a_burning_snowball_out_with_the_extinguish_pitch() {
-        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::new(0.5, 99.5, 0.5), None);
-        p.core.velocity = Vec3::ZERO;
+        let mut p = Rig::new(ProjectileKind::Snowball, Vec3::new(0.5, 99.5, 0.5), None);
+        p.vel = Vec3::ZERO;
         p.fire_ticks = 100;
         let (fire_before, was_on_fire) = (p.fire_ticks, p.burning());
         p.tick(&Empty(vec![]));
@@ -2697,7 +3192,7 @@ mod tests {
     /// countdown, without shortening a longer fire.
     #[test]
     fn a_fireball_renews_its_fire_after_the_base_countdown() {
-        let mut p = Projectile::new(
+        let mut p = Rig::new(
             ProjectileKind::SmallFireball,
             Vec3::new(0.5, 99.5, 0.5),
             None,
@@ -2723,7 +3218,7 @@ mod tests {
 
     #[test]
     fn visual_fire_stays_on_when_a_pearls_fire_ticks_expire() {
-        let mut server = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
+        let mut server = Rig::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
         server.fire_ticks = 1;
         server.has_visual_fire = true;
         let air = Empty(vec![]);
@@ -2731,7 +3226,7 @@ mod tests {
         assert_eq!(server.fire_ticks, 0);
         assert!(server.synced_fire);
 
-        let mut client = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
+        let mut client = Rig::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
         client.synced_fire = server.synced_fire;
         client.tick_remote(&air);
         assert!(client.on_fire());
@@ -2743,7 +3238,7 @@ mod tests {
     fn a_clients_projectile_clears_its_own_fire_count() {
         let air = Empty(vec![]);
         for kind in [ProjectileKind::Snowball, ProjectileKind::LlamaSpit] {
-            let mut client = Projectile::new(kind, Vec3::new(0.5, 99.5, 0.5), None);
+            let mut client = Rig::new(kind, Vec3::new(0.5, 99.5, 0.5), None);
             client.fire_ticks = 100;
             client.tick_remote(&air);
             assert_eq!(client.fire_ticks, 0, "{:?}", client.kind);
@@ -2757,7 +3252,7 @@ mod tests {
     #[test]
     fn restored_wind_charge_fire_counts_down_and_syncs_visual_fire() {
         for kind in [ProjectileKind::WindCharge, ProjectileKind::BreezeWindCharge] {
-            let mut p = Projectile::new(kind, Vec3::ZERO, None);
+            let mut p = Rig::new(kind, Vec3::ZERO, None);
             p.fire_ticks = 20;
             p.has_visual_fire = true;
             server_tick(&mut p, &Empty(vec![]));
@@ -2768,8 +3263,8 @@ mod tests {
 
     #[test]
     fn throwables_in_water_leave_bubbles_behind_them() {
-        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::new(0.5, 60.0, 0.5), None);
-        p.core.velocity = Vec3::new(1.0, 0.5, -2.0);
+        let mut p = Rig::new(ProjectileKind::Snowball, Vec3::new(0.5, 60.0, 0.5), None);
+        p.vel = Vec3::new(1.0, 0.5, -2.0);
         assert_eq!(p.water_bubbles(), None);
         p.touching_water = true;
         let (at, speed) = p.water_bubbles().expect("a snowball in water");
@@ -2779,7 +3274,7 @@ mod tests {
             assert!((at[i] - expected_at[i]).abs() < 1e-12, "{at:?}");
             assert!((speed[i] - expected_speed[i]).abs() < 1e-12, "{speed:?}");
         }
-        let mut bottle = Projectile::new(
+        let mut bottle = Rig::new(
             ProjectileKind::ExperienceBottle,
             Vec3::new(0.5, 60.0, 0.5),
             None,
@@ -2795,7 +3290,7 @@ mod tests {
             },
             ProjectileKind::LlamaSpit,
         ] {
-            let mut other = Projectile::new(kind, Vec3::new(0.5, 60.0, 0.5), None);
+            let mut other = Rig::new(kind, Vec3::new(0.5, 60.0, 0.5), None);
             other.touching_water = true;
             assert_eq!(other.water_bubbles(), None);
         }
@@ -2814,8 +3309,8 @@ mod tests {
             ProjectileKind::BreezeWindCharge,
         ] {
             let label = format!("{kind:?}");
-            let mut p = Projectile::new(kind, Vec3::new(0.5, 60.0, 0.5), None);
-            p.core.velocity = Vec3::new(1.0, 0.5, -2.0);
+            let mut p = Rig::new(kind, Vec3::new(0.5, 60.0, 0.5), None);
+            p.vel = Vec3::new(1.0, 0.5, -2.0);
             assert_eq!(p.water_bubbles(), None, "{label} in air leaves no trail");
             p.touching_water = true;
             let (at, speed) = p.water_bubbles().expect("bubbles in water");
@@ -2832,13 +3327,13 @@ mod tests {
     // (`DragonFireball.onHit` ignores its own owner, `ownedBy`): a fireball
     // that has left its owner and flies through the owner's box, with another
     // mob and a wall at x = 1 behind it.
-    fn dragon_fireball_through(owner: Who) -> (Projectile, (bool, Hit)) {
-        let mut p = Projectile::new(
+    fn dragon_fireball_through(owner: Who) -> (Rig, (bool, Hit)) {
+        let mut p = Rig::new(
             ProjectileKind::DragonFireball,
             Vec3::new(0.0, 100.5, 0.5),
             Some(owner),
         );
-        p.core.velocity = Vec3::new(0.5, 0.0, 0.0);
+        p.vel = Vec3::new(0.5, 0.0, 0.0);
         p.left_owner = true;
         let boxed = |x: f64| Aabb::new(Vec3::new(x, 100.0, 0.0), Vec3::new(x + 0.2, 101.0, 1.0));
         let w = Wall(vec![(Who::Mob(7), boxed(0.4)), (Who::Mob(8), boxed(0.8))]);
@@ -2854,13 +3349,9 @@ mod tests {
         // AbstractHurtingProjectile.tick: the position is the owner hit's
         // location (the owner's box, at x = 0.4, less the margin), not the free
         // step of (0.5 + 0.1) × 0.95F; the motion is kept for the next tick.
-        assert!(
-            p.core.position.x > 0.0 && p.core.position.x <= 0.4,
-            "{:?}",
-            p.core.position
-        );
-        assert_eq!((p.core.position.y, p.core.position.z), (100.5, 0.5));
-        assert!(p.core.velocity.x > 0.5, "{:?}", p.core.velocity);
+        assert!(p.pos.x > 0.0 && p.pos.x <= 0.4, "{:?}", p.pos);
+        assert_eq!((p.pos.y, p.pos.z), (100.5, 0.5));
+        assert!(p.vel.x > 0.5, "{:?}", p.vel);
     }
 
     #[test]
@@ -2881,12 +3372,12 @@ mod tests {
 
     #[test]
     fn control_other_kinds_still_hit_their_owner_once_they_left_it() {
-        let mut p = Projectile::new(
+        let mut p = Rig::new(
             ProjectileKind::LargeFireball { power: 1 },
             Vec3::new(0.0, 100.5, 0.5),
             Some(Who::Mob(7)),
         );
-        p.core.velocity = Vec3::new(0.5, 0.0, 0.0);
+        p.vel = Vec3::new(0.5, 0.0, 0.0);
         p.left_owner = true;
         let boxed = Aabb::new(Vec3::new(0.4, 100.0, 0.0), Vec3::new(0.6, 101.0, 1.0));
         let (keep, hit) = p.tick(&Wall(vec![(Who::Mob(7), boxed)]));
@@ -2934,12 +3425,12 @@ mod tests {
     }
     #[test]
     fn a_pearl_thrown_at_the_world_border_stops_on_it() {
-        let mut p = Projectile::new(
+        let mut p = Rig::new(
             ProjectileKind::EnderPearl,
             Vec3::new(3.5, 100.0, 0.5),
             Some(Who::Player),
         );
-        (p.left_owner, p.core.velocity) = (true, Vec3::new(3.0, 0.0, 0.0));
+        (p.left_owner, p.vel) = (true, Vec3::new(3.0, 0.0, 0.0));
         let (keep, hit) = p.tick(&Bordered(vec![]));
         // It would end at x = 3.5 + 3 * 0.99F = 6.47, past maxX 5.5: the hit
         // is on the border, 1.0E-5F inside it, facing east (+x), at the
@@ -2958,7 +3449,7 @@ mod tests {
         assert!((hit_at.y - at.y).abs() < 1e-9, "{hit_at:?}");
         assert_eq!(hit_at.z, 0.5);
         assert_eq!((pos, face), ([5, 99, 0], [1, 0, 0]));
-        assert_eq!(p.core.position, hit_at, "the pearl stays where it hit");
+        assert_eq!(p.pos, hit_at, "the pearl stays where it hit");
         // It teleports its owner to where it started that tick (oldPosition),
         // inside the border.
         assert_eq!(p.previous, Vec3::new(3.5, 100.0, 0.5));
@@ -2999,9 +3490,9 @@ mod tests {
             None
         );
     }
-    fn thrown(kind: ProjectileKind) -> Projectile {
-        let mut p = Projectile::new(kind, Vec3::new(0.0, 100.0, 0.0), Some(Who::Player));
-        (p.left_owner, p.core.velocity) = (true, Vec3::new(1.5, 0.0, 0.0));
+    fn thrown(kind: ProjectileKind) -> Rig {
+        let mut p = Rig::new(kind, Vec3::new(0.0, 100.0, 0.0), Some(Who::Player));
+        (p.left_owner, p.vel) = (true, Vec3::new(1.5, 0.0, 0.0));
         p
     }
     #[test]
@@ -3024,17 +3515,14 @@ mod tests {
                         }
                     )
             );
-            assert_eq!(hit.core.position.x, 1.0);
+            assert_eq!(hit.pos.x, 1.0);
             // The same tick, canceled: on, as in open air.
             let mut through = thrown(kind.clone());
             let mut open = thrown(kind);
             let (kept, none) = through.tick_through(&wall);
             assert_eq!(none, Hit::None);
             let _ = open.tick(&Empty(Vec::new()));
-            assert_eq!(
-                (through.core.position, through.core.velocity),
-                (open.core.position, open.core.velocity)
-            );
+            assert_eq!((through.pos, through.vel), (open.pos, open.vel));
             assert!(kept);
         }
     }
@@ -3049,7 +3537,7 @@ mod tests {
         use crate::entity_nbt::{fireball_from_nbt, fireball_to_nbt};
         use crate::save::{doubles, floats};
         use std::collections::{BTreeMap, BTreeSet};
-        use sunrise_core::{nbt::Tag, random::LegacyRandom};
+        use sunrise_core::nbt::Tag;
 
         #[derive(serde::Deserialize)]
         struct WitnessDoc {
@@ -3734,9 +4222,10 @@ mod tests {
                 fields.push(("LeftOwner", Tag::Byte(1)));
             }
             let tag = Tag::compound(fields);
-            let mut p = fireball_from_nbt(&tag, None)
-                .expect("fireball_from_nbt")
-                .with_entity_random(LegacyRandom::new(row.seed));
+            let loaded = fireball_from_nbt(&tag, None).expect("fireball_from_nbt");
+            let start = Vec3::new(spec.start[0], spec.start[1], spec.start[2]);
+            let motion = Vec3::new(spec.motion[0], spec.motion[1], spec.motion[2]);
+            let mut p = Rig::from_parts(loaded, start, motion).seeded(row.seed);
             p.owner = spec.owner;
             let loaded_rot = [
                 u32_hex(&row.loaded_rot_bits[0]),
@@ -3753,8 +4242,8 @@ mod tests {
             for (idx, exp) in row.ticks.iter().enumerate() {
                 assert_eq!(exp.tick, idx + 1, "{} tick index", spec.name);
                 if let Some(&(_, pos, vel)) = spec.overrides.iter().find(|o| o.0 == exp.tick) {
-                    p.core.position = pos;
-                    p.core.velocity = vel;
+                    p.pos = pos;
+                    p.vel = vel;
                 }
                 let (keep, hit) = p.tick(&spec.scene);
                 let mut sounds: Vec<&str> = Vec::new();
@@ -3814,11 +4303,7 @@ mod tests {
                 let exp_old_rot = [u32_hex(&exp.old_rot_bits[0]), u32_hex(&exp.old_rot_bits[1])];
                 let exp_accel = u64_hex(&exp.accel_bits);
                 assert_eq!(
-                    [
-                        p.core.position.x.to_bits(),
-                        p.core.position.y.to_bits(),
-                        p.core.position.z.to_bits(),
-                    ],
+                    [p.pos.x.to_bits(), p.pos.y.to_bits(), p.pos.z.to_bits(),],
                     exp_pos,
                     "{} ({}) t={} pos",
                     spec.name,
@@ -3826,11 +4311,7 @@ mod tests {
                     exp.tick
                 );
                 assert_eq!(
-                    [
-                        p.core.velocity.x.to_bits(),
-                        p.core.velocity.y.to_bits(),
-                        p.core.velocity.z.to_bits(),
-                    ],
+                    [p.vel.x.to_bits(), p.vel.y.to_bits(), p.vel.z.to_bits(),],
                     exp_vel,
                     "{} ({}) t={} vel",
                     spec.name,
@@ -3867,7 +4348,7 @@ mod tests {
                     spec.name, row.scenario, exp.tick
                 );
                 assert_eq!(
-                    p.entity_random().state(),
+                    p.random.state(),
                     exp.rng_state,
                     "{} ({}) t={} rng_state",
                     spec.name,
@@ -3881,8 +4362,16 @@ mod tests {
                     spec.name, row.scenario, exp.tick
                 );
                 if alive {
+                    let mut body = crate::store::base::EntityBase::new(
+                        mod_api::EntityId::new(1).unwrap(),
+                        p.type_key(),
+                        [0; 4],
+                        p.pos,
+                        crate::store::base::DEFAULT_MAX_AIR,
+                    );
+                    body.velocity = p.vel;
                     let saved =
-                        fireball_to_nbt(&p, [0; 4], None, None, &crate::items::Items::default())
+                        fireball_to_nbt(&p.p, &body, None, None, &crate::items::Items::default())
                             .expect("fireball_to_nbt");
                     assert_eq!(
                         double_bits(&saved, "Pos"),
@@ -3936,19 +4425,19 @@ mod tests {
         let (keep, none) = through.tick_through(&world);
         assert!(keep && none == Hit::None);
         // Gravity and drag of the tick, then the whole of its motion.
-        assert!((through.core.position.x - 1.5 * f64::from(0.99_f32)).abs() < 1e-9);
+        assert!((through.pos.x - 1.5 * f64::from(0.99_f32)).abs() < 1e-9);
     }
     #[test]
     fn a_snowball_with_no_gravity_stays_where_it_was_summoned() {
         // Entity.getGravity is 0 with NoGravity: at rest, it never moves.
         let start = Vec3::new(0.5, 100.0, 0.5);
-        let mut p = Projectile::new(ProjectileKind::Snowball, start, None);
+        let mut p = Rig::new(ProjectileKind::Snowball, start, None);
         p.no_gravity = true;
         let w = Empty(vec![]);
         for _ in 0..20 {
             p.tick(&w);
         }
-        assert_eq!((p.core.position, p.core.velocity), (start, Vec3::ZERO));
+        assert_eq!((p.pos, p.vel), (start, Vec3::ZERO));
     }
     #[test]
     fn a_mod_thrown_type_flies_tick_for_tick_as_a_snowball() {
@@ -3957,30 +4446,27 @@ mod tests {
             item: "ruby:gem",
             damage: 2.0,
             slot: 0,
+            key: mod_api::__private::entity_types::MARKER,
         };
         let start = Vec3::new(0.0, 100.0, 0.0);
-        let mut snowball = Projectile::new(ProjectileKind::Snowball, start, None);
-        let mut bolt = Projectile::new(ProjectileKind::Thrown(&BOLT), start, None);
+        let mut snowball = Rig::new(ProjectileKind::Snowball, start, None);
+        let mut bolt = Rig::new(ProjectileKind::Thrown(&BOLT), start, None);
         for p in [&mut snowball, &mut bolt] {
-            p.core.velocity = Vec3::new(0.3, 0.4, -0.2);
+            p.vel = Vec3::new(0.3, 0.4, -0.2);
         }
         let air = Empty(Vec::new());
         for _ in 0..40 {
             assert_eq!(snowball.tick(&air), bolt.tick(&air));
             assert_eq!(
-                (
-                    snowball.core.position,
-                    snowball.core.velocity,
-                    snowball.bounds()
-                ),
-                (bolt.core.position, bolt.core.velocity, bolt.bounds())
+                (snowball.pos, snowball.vel, snowball.bounds()),
+                (bolt.pos, bolt.vel, bolt.bounds())
             );
         }
         assert_eq!(bolt.kind.id(), "ruby:bolt");
         assert_eq!(bolt.drawn_item().unwrap().item.as_ref(), "ruby:gem");
         // thrown at a mob, it hits it and is gone, as a snowball is.
-        let mut bolt = Projectile::new(ProjectileKind::Thrown(&BOLT), start, Some(Who::Player));
-        (bolt.left_owner, bolt.core.velocity) = (true, Vec3::new(1.5, 0.0, 0.0));
+        let mut bolt = Rig::new(ProjectileKind::Thrown(&BOLT), start, Some(Who::Player));
+        (bolt.left_owner, bolt.vel) = (true, Vec3::new(1.5, 0.0, 0.0));
         let pig = Aabb::new(Vec3::new(1.0, 99.5, -0.5), Vec3::new(2.0, 100.5, 0.5));
         let (keep, hit) = bolt.tick(&Empty(vec![(Who::Mob(7), pig)]));
         assert!(!keep);
@@ -4011,7 +4497,7 @@ mod tests {
         // its template's tracking settings, not the builder defaults, as a
         // living type's are (#4031): a wolf's range of 10 chunks, a cat's and
         // a parrot's of 8, not 5; the vanilla types' own stay as they are.
-        let settings = crate::lan::tracking::settings;
+        let settings = crate::lan::track::settings_by_name;
         assert_eq!(settings("ruby:bolt"), settings("minecraft:snowball"));
         for (vanilla, range, kind) in [
             ("minecraft:wolf", 10, "ruby:hound"),
@@ -4024,18 +4510,31 @@ mod tests {
         assert_eq!(settings("ruby:late"), (5, 3, true));
     }
 
+    #[test]
+    fn mod_arrow_types_report_declared_ids_once_registered() {
+        register_test_arrow_types();
+        assert!(is_declared_arrow_id("ruby:dart"));
+        assert!(!is_declared_arrow_id("ruby:late"));
+        assert!(!is_declared_arrow_id("minecraft:arrow"));
+        assert!(!register_arrow_types([(
+            "ruby:late".into(),
+            "ruby:x".into(),
+            1.0
+        )]));
+        assert!(!is_declared_arrow_id("ruby:late"));
+    }
+
     /// `ShulkerBullet.tick` with no target: `applyGravity` (0.04, none under
     /// NoGravity), then the move, no drag. 20 ticks from y 110 fall 8.4.
     #[test]
     fn a_shulker_bullet_without_a_target_falls_unless_no_gravity() {
         let bullet = || {
-            Projectile::new(
+            Rig::new(
                 ProjectileKind::ShulkerBullet {
                     target: None,
                     dir: None,
                     steps: 0,
                     delta: [0.0; 3],
-                    seed: 0,
                 },
                 Vec3::new(0.5, 110.0, 0.5),
                 None,
@@ -4049,12 +4548,8 @@ mod tests {
             falling.tick(&w);
             held.tick(&w);
         }
-        assert!(
-            (falling.core.position.y - 101.6).abs() < 1e-6,
-            "{}",
-            falling.core.position.y
-        );
-        assert_eq!(held.core.position, Vec3::new(0.5, 110.0, 0.5));
+        assert!((falling.pos.y - 101.6).abs() < 1e-6, "{}", falling.pos.y);
+        assert_eq!(held.pos, Vec3::new(0.5, 110.0, 0.5));
     }
 
     /// Vanilla 26.3 `ShulkerBullet.tick` rotation witness recorded by `tools/test_shulker_bullet_parity.py`.
@@ -4078,26 +4573,25 @@ mod tests {
             let cols: Vec<&str> = line.split('\t').collect();
             assert_eq!(cols.len(), 11, "unexpected witness row: {line}");
             let name = cols[0];
-            let mut p = Projectile::new(
+            let mut p = Rig::new(
                 ProjectileKind::ShulkerBullet {
                     target: None,
                     dir: None,
                     steps: 0,
                     delta: [0.0; 3],
-                    seed: 0,
                 },
                 Vec3::new(0.5, 110.0, 0.5),
                 None,
             );
             p.no_gravity = cols[1] == "1";
-            p.core.velocity = Vec3::new(hex_f64(cols[2]), hex_f64(cols[3]), hex_f64(cols[4]));
+            p.vel = Vec3::new(hex_f64(cols[2]), hex_f64(cols[3]), hex_f64(cols[4]));
             p.yaw = f32::from_bits(hex_u32(cols[5]));
             p.pitch = f32::from_bits(hex_u32(cols[6]));
             p.set_old_pos_and_rot();
             let mut targets = Vec::new();
             if cols[7] != "-" {
                 let seed: i64 = cols[7].parse().unwrap();
-                p = p.with_entity_random(sunrise_core::random::LegacyRandom::new(seed));
+                p = p.seeded(seed);
                 let at: Vec<f64> = cols[8].split(',').map(hex_f64).collect();
                 assert_eq!(at.len(), 3, "{name}: bad breeze coords");
                 let half = f64::from(0.6_f32 / 2.0_f32);
@@ -4161,13 +4655,12 @@ mod tests {
         // East and above: with the X axis ruled out, up is the only way on.
         let target = Aabb::new(Vec3::new(20.0, 70.0, 0.0), Vec3::new(21.0, 71.0, 1.0));
         for standable in [false, true] {
-            let mut p = Projectile::new(
+            let mut p = Rig::new(
                 ProjectileKind::ShulkerBullet {
                     target: Some(Who::Mob(2)),
                     dir: Some(5),
                     steps: 30,
                     delta: [0.15, 0.0, 0.0],
-                    seed: 1,
                 },
                 Vec3::new(0.5, 64.5, 0.5),
                 None,
@@ -4181,18 +4674,18 @@ mod tests {
     }
     #[test]
     fn llama_spit_moves_first_then_drags_and_falls() {
-        let mut p = Projectile::new(ProjectileKind::LlamaSpit, Vec3::new(0.0, 100.0, 0.0), None);
-        p.core.velocity = Vec3::new(1.0, 0.0, 0.0);
+        let mut p = Rig::new(ProjectileKind::LlamaSpit, Vec3::new(0.0, 100.0, 0.0), None);
+        p.vel = Vec3::new(1.0, 0.0, 0.0);
         let w = Empty(vec![]);
         let (keep, _) = p.tick(&w);
         assert!(keep);
-        assert!((p.core.position.x - 1.0).abs() < 1e-9);
-        assert_eq!(p.core.velocity.x.to_bits(), 0x3fef_ae14_8000_0000);
-        assert!((p.core.velocity.y + 0.06).abs() < 1e-9);
+        assert!((p.pos.x - 1.0).abs() < 1e-9);
+        assert_eq!(p.vel.x.to_bits(), 0x3fef_ae14_8000_0000);
+        assert!((p.vel.y + 0.06).abs() < 1e-9);
     }
     #[test]
     fn arrow_damage_is_speed_times_base() {
-        let mut p = Projectile::new(
+        let mut p = Rig::new(
             ProjectileKind::Arrow {
                 base_damage: 2.0,
                 critical: false,
@@ -4201,18 +4694,18 @@ mod tests {
             Vec3::new(0.0, 100.0, 0.0),
             None,
         );
-        p.core.velocity = Vec3::new(3.0, 0.0, 0.0);
+        p.vel = Vec3::new(3.0, 0.0, 0.0);
         // ceil(3 * 2) = 6 for a non-critical arrow.
         assert_eq!(p.arrow_damage(), 6.0);
     }
     #[test]
     fn a_dragon_fireball_turns_towards_its_flight_a_fifth_per_tick() {
-        let mut p = Projectile::new(
+        let mut p = Rig::new(
             ProjectileKind::DragonFireball,
             Vec3::new(8.5, 231.0, 8.5),
             None,
         );
-        p.core.velocity = Vec3::new(0.1, 0.25, -0.3);
+        p.vel = Vec3::new(0.1, 0.25, -0.3);
         p.yaw = 0.0;
         p.pitch = 0.0;
         for _ in 0..3 {
@@ -4223,13 +4716,13 @@ mod tests {
     }
     #[test]
     fn a_fireball_turns_the_short_way_across_the_wrap_boundary() {
-        let mut p = Projectile::new(
+        let mut p = Rig::new(
             ProjectileKind::DragonFireball,
             Vec3::new(8.5, 231.0, 8.5),
             None,
         );
         // Movement along -z aims at yaw 0 and pitch 0.
-        p.core.velocity = Vec3::new(0.0, 0.0, -1.0);
+        p.vel = Vec3::new(0.0, 0.0, -1.0);
         p.previous_yaw = 350.0;
         p.previous_pitch = 350.0;
         p.rotate_towards_movement(0.2);
@@ -4240,7 +4733,7 @@ mod tests {
     }
     #[test]
     fn fireball_accelerates_along_its_direction() {
-        let mut p = Projectile::fireball(
+        let mut p = Rig::fireball(
             ProjectileKind::SmallFireball,
             Vec3::new(0.0, 100.0, 0.0),
             None,
@@ -4249,13 +4742,13 @@ mod tests {
         let w = Empty(vec![]);
         p.tick(&w);
         // Fresh Java 26.3: (0.1 + 0.1) * (double) 0.95f.
-        assert_eq!(p.core.velocity.x, 0.189_999_997_615_814_2);
+        assert_eq!(p.vel.x, 0.189_999_997_615_814_2);
     }
 
     /// A mob's fireball starts at its shooter's rotation and only turns towards its motion on its first tick.
     #[test]
     fn a_shot_fireball_starts_facing_its_shooter() {
-        let mut p = Projectile::fireball(
+        let mut p = Rig::fireball(
             ProjectileKind::SmallFireball,
             Vec3::new(0.0, 100.0, 0.0),
             Some(Who::Mob(7)),
@@ -4274,7 +4767,7 @@ mod tests {
     /// `Fireball` (a wither skull, a snowball) has no item to set.
     #[test]
     fn a_fireball_holds_one_of_the_item_it_is_given() {
-        let held = |p: &Projectile| {
+        let held = |p: &Rig| {
             p.item
                 .as_ref()
                 .map(|i| (&*i.item, i.count))
@@ -4284,7 +4777,7 @@ mod tests {
             ProjectileKind::LargeFireball { power: 1 },
             ProjectileKind::SmallFireball,
         ] {
-            let mut p = Projectile::new(kind, Vec3::new(0.0, 100.0, 0.0), None);
+            let mut p = Rig::new(kind, Vec3::new(0.0, 100.0, 0.0), None);
             assert_eq!(
                 held(&p),
                 Some(("minecraft:fire_charge".to_owned(), 1)),
@@ -4310,7 +4803,7 @@ mod tests {
             ProjectileKind::WitherSkull { dangerous: false },
             ProjectileKind::Snowball,
         ] {
-            let mut p = Projectile::new(kind, Vec3::new(0.0, 100.0, 0.0), None);
+            let mut p = Rig::new(kind, Vec3::new(0.0, 100.0, 0.0), None);
             assert_eq!(p.item, None);
             p.set_item(crate::items::ItemStack::new("minecraft:diamond", 1));
             assert_eq!(p.item, None, "no Fireball, no item");
@@ -4321,16 +4814,15 @@ mod tests {
     /// one, 1 for the other kinds and their own renderers.
     #[test]
     fn a_fireball_draws_at_thrice_or_three_quarters() {
-        let scale = |kind: ProjectileKind| {
-            Projectile::new(kind, Vec3::new(0.0, 100.0, 0.0), None).sprite_scale()
-        };
+        let scale =
+            |kind: ProjectileKind| Rig::new(kind, Vec3::new(0.0, 100.0, 0.0), None).sprite_scale();
         assert_eq!(scale(ProjectileKind::LargeFireball { power: 1 }), 3.0);
         assert_eq!(scale(ProjectileKind::SmallFireball), 0.75);
         assert_eq!(scale(ProjectileKind::Snowball), 1.0);
     }
     #[test]
     fn fireball_inertia_preserves_custom_acceleration() {
-        let mut p = Projectile::fireball(
+        let mut p = Rig::fireball(
             ProjectileKind::SmallFireball,
             Vec3::new(0.0, 100.0, 0.0),
             None,
@@ -4339,8 +4831,8 @@ mod tests {
         // A redirected projectile can carry a different acceleration power.
         p.acceleration = 0.2;
         p.tick(&Empty(vec![]));
-        assert_eq!(p.core.velocity.x, 0.284_999_996_423_721_37);
-        assert_eq!(p.core.position.x, 0.284_999_996_423_721_37);
+        assert_eq!(p.vel.x, 0.284_999_996_423_721_37);
+        assert_eq!(p.pos.x, 0.284_999_996_423_721_37);
     }
 
     #[test]
@@ -4353,43 +4845,43 @@ mod tests {
                 0.146_000_003_814_697_27,
             ),
         ] {
-            let mut p = Projectile::new(kind, Vec3::ZERO, None);
-            p.core.velocity = Vec3::new(0.1, 0.0, 0.0);
+            let mut p = Rig::new(kind, Vec3::ZERO, None);
+            p.vel = Vec3::new(0.1, 0.0, 0.0);
             p.acceleration = 0.1;
             p.apply_hurting_inertia(water);
-            assert_eq!(p.core.velocity, Vec3::new(expected, 0.0, 0.0));
+            assert_eq!(p.vel, Vec3::new(expected, 0.0, 0.0));
         }
     }
 
     #[test]
     fn a_wind_charge_holds_its_speed_until_a_deflection_gives_it_power() {
-        let mut p = Projectile::new(ProjectileKind::WindCharge, Vec3::ZERO, None);
-        p.core.velocity = Vec3::new(0.0, 1.5, 0.0);
+        let mut p = Rig::new(ProjectileKind::WindCharge, Vec3::ZERO, None);
+        p.vel = Vec3::new(0.0, 1.5, 0.0);
         p.apply_hurting_inertia(false);
-        assert_eq!(p.core.velocity, Vec3::new(0.0, 1.5, 0.0));
+        assert_eq!(p.vel, Vec3::new(0.0, 1.5, 0.0));
         // Inertia 1 in water too, and the power adds along the movement.
         p.acceleration = 0.1;
         p.apply_hurting_inertia(true);
-        assert!((p.core.velocity.y - 1.6).abs() < 1e-12, "{p:?}");
+        assert!((p.vel.y - 1.6).abs() < 1e-12, "{:?}", p.vel);
     }
 
     #[test]
     fn ender_pearl_hits_a_wind_charge_box() {
         // Through the charge's box itself: a pearl on its first tick has no
         // margin (`ProjectileUtil.computeMargin`) to reach one it passes near.
-        let mut pearl = Projectile::new(
+        let mut pearl = Rig::new(
             ProjectileKind::EnderPearl,
             Vec3::new(0.0, 1.1, 0.0),
             Some(Who::Player),
         );
         pearl.left_owner = true;
-        pearl.core.velocity = Vec3::new(2.0, 0.0, 0.0);
-        let wind = Projectile::new(
+        pearl.vel = Vec3::new(2.0, 0.0, 0.0);
+        let wind = Rig::new(
             ProjectileKind::WindCharge,
             Vec3::new(0.6, 1.0, 0.0),
             Some(Who::Player),
         );
-        let w = Empty(vec![(Who::Mob(1), wind.aabb())]);
+        let w = Empty(vec![(Who::Mob(1), wind.bounds())]);
         let (keep, hit) = pearl.tick(&w);
         assert!(!keep, "ThrownEnderpearl.onHit discards the pearl");
         assert!(
@@ -4407,10 +4899,11 @@ mod tests {
 
 #[cfg(test)]
 mod trail_tests {
+    use super::rig::Rig;
     use super::*;
     use sunrise_level::particle_options::ParticleType;
-    fn arrow(critical: bool) -> Projectile {
-        let mut p = Projectile::new(
+    fn arrow(critical: bool) -> Rig {
+        let mut p = Rig::new(
             ProjectileKind::Arrow {
                 base_damage: 2.0,
                 critical,
@@ -4419,7 +4912,7 @@ mod trail_tests {
             Vec3::new(1.0, 2.0, 3.0),
             None,
         );
-        p.core.velocity = Vec3::new(4.0, 2.0, -1.0);
+        p.vel = Vec3::new(4.0, 2.0, -1.0);
         p
     }
     #[test]
@@ -4456,8 +4949,9 @@ mod trail_tests {
 }
 #[cfg(test)]
 mod deflect_tests {
+    use super::rig::Rig;
     use super::*;
-    use sunrise_core::random::{LegacyRandom, RandomSource};
+    use sunrise_core::random::LegacyRandom;
 
     struct Empty(Vec<(Who, Aabb)>);
     impl ProjectileWorld for Empty {
@@ -4481,28 +4975,28 @@ mod deflect_tests {
     #[test]
     fn a_wind_charge_refuses_a_deflection_for_its_first_five_ticks() {
         let w = Empty(vec![]);
-        let mut p = Projectile::new(
+        let mut p = Rig::new(
             ProjectileKind::WindCharge,
             Vec3::new(0.0, 100.0, 0.0),
             Some(Who::Mob(3)),
         );
-        p.core.velocity = Vec3::new(0.0, 1.0, 0.0);
+        p.vel = Vec3::new(0.0, 1.0, 0.0);
         assert_eq!(p.no_deflect_ticks, 5);
         for left in (1..=5).rev() {
-            let (velocity, random) = (p.core.velocity, p.random.0.clone());
+            let (velocity, random) = (p.vel, p.random.clone());
             assert!(!p.deflect(Turn::Reverse, [1.0; 3], none(), true));
-            assert_eq!((p.core.velocity, p.owner), (velocity, Some(Who::Mob(3))));
-            assert_eq!(p.random.0.clone().next_float(), random.clone().next_float());
+            assert_eq!((p.vel, p.owner), (velocity, Some(Who::Mob(3))));
+            assert_eq!(p.random.clone().next_float(), random.clone().next_float());
             assert_eq!(p.no_deflect_ticks, left);
             p.tick(&w);
-            p.core.velocity = velocity;
+            p.vel = velocity;
         }
         assert_eq!(p.no_deflect_ticks, 0);
         assert!(p.deflect(Turn::Reverse, [1.0; 3], none(), true));
         assert_eq!(p.owner, None);
         assert_eq!(p.acceleration, 0.1);
         // A breeze's wind charge, and any other kind, has no such window.
-        let breeze = Projectile::new(ProjectileKind::BreezeWindCharge, Vec3::ZERO, None);
+        let breeze = Rig::new(ProjectileKind::BreezeWindCharge, Vec3::ZERO, None);
         assert_eq!(breeze.no_deflect_ticks, 0);
     }
 
@@ -4510,39 +5004,24 @@ mod deflect_tests {
     #[test]
     fn projectiles_at_one_spot_get_independent_randoms() {
         let at = Vec3::new(1.0, 64.0, 2.0);
-        let mut a = Projectile::new(ProjectileKind::Snowball, at, None);
-        let mut b = Projectile::new(ProjectileKind::Snowball, at, None);
+        let mut a = Rig::new(ProjectileKind::Snowball, at, None);
+        let mut b = Rig::new(ProjectileKind::Snowball, at, None);
         let (fa, fb): (Vec<f32>, Vec<f32>) = (0..6)
-            .map(|_| (a.random.0.next_float(), b.random.0.next_float()))
+            .map(|_| (a.random.next_float(), b.random.next_float()))
             .unzip();
         assert_ne!(fa, fb);
-        let arrow = ProjectileKind::Arrow {
-            base_damage: 2.0,
-            critical: false,
-            effect: None,
-        };
-        let mut a = Projectile::new(arrow.clone(), at, None);
-        let mut b = Projectile::new(arrow, at, None);
-        assert_ne!(
-            a.entity_random().next_float(),
-            b.entity_random().next_float()
-        );
-        assert_ne!(
-            unique_random(at).next_float(),
-            unique_random(at).next_float()
-        );
     }
 
     /// `REVERSE` takes exactly one float from the projectile's `Entity.random`.
     #[test]
     fn reverse_draws_one_float_from_the_projectiles_own_random() {
-        let mut ball = Projectile::fireball(
+        let mut ball = Rig::fireball(
             ProjectileKind::LargeFireball { power: 1 },
             Vec3::ZERO,
             None,
             [1.0, 0.0, 0.0],
-        );
-        ball.random = OwnRandom(LegacyRandom::new(42));
+        )
+        .seeded(42);
         let mut expect = LegacyRandom::new(42);
         let draw = expect.next_float();
         let yaw = ball.yaw;
@@ -4550,14 +5029,14 @@ mod deflect_tests {
         assert_eq!(ball.yaw, yaw + (170.0 + draw * 20.0));
         assert_eq!(ball.previous_yaw, yaw + (170.0 + draw * 20.0));
         assert_eq!(
-            ball.random.0.clone().next_float(),
+            ball.random.clone().next_float(),
             expect.clone().next_float()
         );
         let draw = expect.next_float();
         let yaw = ball.yaw;
         assert!(ball.deflect(Turn::Reverse, [1.0; 3], none(), false));
         assert_eq!(ball.yaw, yaw + (170.0 + draw * 20.0));
-        assert_eq!(ball.random.0.clone().next_float(), expect.next_float());
+        assert_eq!(ball.random.clone().next_float(), expect.next_float());
     }
 }
 #[cfg(test)]
@@ -4577,10 +5056,11 @@ mod pearl_owner_tests {
 }
 #[cfg(test)]
 mod render_light_tests {
+    use super::rig::Rig;
     use super::*;
 
-    fn shot(kind: ProjectileKind) -> Projectile {
-        Projectile::new(kind, Vec3::new(0.5, 64.0, 0.5), None)
+    fn shot(kind: ProjectileKind) -> Rig {
+        Rig::new(kind, Vec3::new(0.5, 64.0, 0.5), None)
     }
 
     /// `EntityRenderer.getBlockLightLevel` and the two overrides: a shulker
@@ -4593,7 +5073,6 @@ mod render_light_tests {
             dir: None,
             steps: 0,
             delta: [0.0; 3],
-            seed: 0,
         });
         assert_eq!(bullet.block_light_override(), Some(15));
         assert_eq!(
@@ -4628,16 +5107,16 @@ mod render_light_tests {
             critical: false,
             effect: None,
         });
-        arrow.core.position = Vec3::new(0.5, 64.9, 0.5);
+        arrow.pos = Vec3::new(0.5, 64.9, 0.5);
         assert_eq!(arrow.light_probe_y(1.0).floor(), 65.0);
-        assert_eq!(arrow.core.position.y.floor(), 64.0);
+        assert_eq!(arrow.pos.y.floor(), 64.0);
         // A wind charge's entity type declares no eye height, so it keeps its feet.
         let mut wind = shot(ProjectileKind::WindCharge);
-        wind.core.position = Vec3::new(0.5, 64.9, 0.5);
+        wind.pos = Vec3::new(0.5, 64.9, 0.5);
         assert_eq!(wind.light_probe_y(1.0), 64.9);
         // A snowball's box is a quarter block: the eye is 0.2125 up.
         let mut ball = shot(ProjectileKind::Snowball);
-        ball.core.position = Vec3::new(0.5, 64.8, 0.5);
+        ball.pos = Vec3::new(0.5, 64.8, 0.5);
         assert!((ball.light_probe_y(1.0) - 64.8 - 0.85 * 0.25).abs() < 1e-6);
     }
 
@@ -4653,17 +5132,14 @@ mod render_light_tests {
             effect: None,
         });
         arrow.previous = Vec3::new(0.5, 64.0, 0.5);
-        arrow.core.position = Vec3::new(0.5, 65.0, 0.5);
+        arrow.pos = Vec3::new(0.5, 65.0, 0.5);
         assert!((arrow.light_probe_y(0.0) - 64.13).abs() < 1e-6);
         assert_eq!(arrow.light_probe_y(0.0).floor(), 64.0);
         assert_eq!(arrow.light_probe_y(0.5).floor(), 64.0);
         assert!((arrow.light_probe_y(0.5) - 64.63).abs() < 1e-6);
         assert_eq!(arrow.light_probe_y(1.0).floor(), 65.0);
         // The old probe, this tick's position, was 65.0 for every frame.
-        assert_eq!(
-            (arrow.core.position.y + arrow.kind.eye_height()).floor(),
-            65.0
-        );
+        assert_eq!((arrow.pos.y + arrow.kind.eye_height()).floor(), 65.0);
     }
 
     #[test]
@@ -4674,10 +5150,9 @@ mod render_light_tests {
             effect: None,
         });
         assert_eq!(arrow.entity_type(), "minecraft:arrow");
-        let spectral = shot(ProjectileKind::Arrow {
+        let spectral = shot(ProjectileKind::SpectralArrow {
             base_damage: 2.0,
             critical: false,
-            effect: Some(("minecraft:glowing", 200)),
         });
         assert_eq!(spectral.entity_type(), "minecraft:spectral_arrow");
         assert_eq!(
@@ -4685,15 +5160,106 @@ mod render_light_tests {
             "minecraft:small_fireball"
         );
     }
+
+    #[test]
+    fn projectile_key_exhaustive() {
+        use mod_api::__private::entity_types::vanilla_key;
+        let stack = |item| Box::new(crate::items::ItemStack::new(item, 1));
+        let kinds = [
+            ProjectileKind::Arrow {
+                base_damage: 2.0,
+                critical: false,
+                effect: None,
+            },
+            ProjectileKind::SpectralArrow {
+                base_damage: 2.0,
+                critical: false,
+            },
+            ProjectileKind::Snowball,
+            ProjectileKind::Egg,
+            ProjectileKind::EnderPearl,
+            ProjectileKind::SmallFireball,
+            ProjectileKind::LargeFireball { power: 1 },
+            ProjectileKind::DragonFireball,
+            ProjectileKind::LlamaSpit,
+            ProjectileKind::WindCharge,
+            ProjectileKind::BreezeWindCharge,
+            ProjectileKind::ShulkerBullet {
+                target: None,
+                dir: None,
+                steps: 0,
+                delta: [0.0; 3],
+            },
+            ProjectileKind::WitherSkull { dangerous: false },
+            ProjectileKind::Potion(stack("minecraft:splash_potion"), false),
+            ProjectileKind::Potion(stack("minecraft:lingering_potion"), true),
+            ProjectileKind::ExperienceBottle,
+        ];
+        for kind in kinds {
+            assert_eq!(vanilla_key(kind.id()), Some(kind.type_key()), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn for_ammo_classes_spectral_only() {
+        let effect = Some(("minecraft:slowness", 100));
+        assert_eq!(
+            ProjectileKind::for_ammo("minecraft:spectral_arrow", 2.0, true, effect),
+            ProjectileKind::SpectralArrow {
+                base_damage: 2.0,
+                critical: true
+            }
+        );
+        for ammo in ["minecraft:arrow", "minecraft:tipped_arrow"] {
+            assert_eq!(
+                ProjectileKind::for_ammo(ammo, 2.0, true, effect),
+                ProjectileKind::Arrow {
+                    base_damage: 2.0,
+                    critical: true,
+                    effect
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn into_ammo_class_keeps_damage_crit_and_rekeys() {
+        use mod_api::__private::entity_types as types;
+        let arrow = || {
+            Projectile::new(
+                ProjectileKind::Arrow {
+                    base_damage: 3.5,
+                    critical: true,
+                    effect: Some(("minecraft:slowness", 100)),
+                },
+                Vec3::new(0.5, 64.0, 0.5),
+                None,
+            )
+        };
+        let spectral = arrow().into_ammo_class("minecraft:spectral_arrow");
+        assert_eq!(
+            spectral.kind,
+            ProjectileKind::SpectralArrow {
+                base_damage: 3.5,
+                critical: true
+            }
+        );
+        assert_eq!(spectral.kind.type_key(), types::SPECTRAL_ARROW);
+        for ammo in ["minecraft:arrow", "minecraft:tipped_arrow"] {
+            let same = arrow().into_ammo_class(ammo);
+            assert_eq!(same.kind, arrow().kind);
+            assert_eq!(same.kind.type_key(), types::ARROW);
+        }
+    }
     /// `ThrownEgg.onHit`: the hatchlings take the variant of the item's
     /// `CHICKEN_VARIANT` component (egg temperate, blue cold, brown warm).
     #[test]
     fn thrown_egg_carries_its_chickens_variant() {
         use crate::items::ItemStack;
         let variant = |item: &str| {
-            let mut egg = Projectile::new(ProjectileKind::Egg, Vec3::ZERO, None);
+            let mut egg = Rig::new(ProjectileKind::Egg, Vec3::ZERO, None);
             egg.set_egg_item(&ItemStack::new(item, 1));
-            egg.egg_variant
+            egg.egg_variant.clone()
         };
         assert_eq!(
             variant("minecraft:egg").as_deref(),
@@ -4707,7 +5273,7 @@ mod render_light_tests {
             variant("minecraft:blue_egg").as_deref(),
             Some("minecraft:cold")
         );
-        let mut snowball = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+        let mut snowball = Rig::new(ProjectileKind::Snowball, Vec3::ZERO, None);
         snowball.set_egg_item(&ItemStack::new("minecraft:blue_egg", 1));
         assert_eq!(snowball.egg_variant, None);
     }
@@ -4715,6 +5281,7 @@ mod render_light_tests {
 
 #[cfg(test)]
 mod arrow_color_tests {
+    use super::rig::Rig;
     use super::*;
     use crate::items::ItemStack;
     use sunrise_core::nbt::Tag;
@@ -4732,7 +5299,7 @@ mod arrow_color_tests {
                 critical: false,
                 effect: None,
             };
-            let mut p = Projectile::new(kind, Vec3::new(0.5, 64.0, 0.5), None);
+            let mut p = Rig::new(kind, Vec3::new(0.5, 64.0, 0.5), None);
             let mut arrow = crate::entities::arrows::ArrowState::new();
             arrow.set_item(stack);
             p.arrow = Some(Box::new(arrow));
@@ -4766,15 +5333,16 @@ mod arrow_color_tests {
         assert_eq!(color(&plain), 0x8012_3456u32 as i32);
     }
 }
-crate::impl_joined_core!(Projectile);
 sunrise_mod_runtime::impl_attachment_lifetime!(Projectile);
 
 #[cfg(test)]
 mod enchanted_arrow_order_tests {
+    use super::rig::Rig;
     use super::*;
+    use sunrise_core::random::{EntityRandom, LegacyRandom};
     #[test]
     fn enchanted_base_is_scaled_before_rounding_and_critical_draw() {
-        let mut arrow = Projectile::new(
+        let mut arrow = Rig::new(
             ProjectileKind::Arrow {
                 base_damage: 2.0,
                 critical: false,
@@ -4783,15 +5351,17 @@ mod enchanted_arrow_order_tests {
             Vec3::ZERO,
             None,
         );
-        arrow.core.velocity = Vec3::new(3.0, 0.0, 0.0);
+        arrow.vel = Vec3::new(3.0, 0.0, 0.0);
         // Power I adds 1 to base damage, not to the scaled hit.
         assert_eq!(arrow.arrow_damage_with_base(3.0), 9.0);
-        if let ProjectileKind::Arrow { critical, .. } = &mut arrow.kind {
+        if let ProjectileKind::Arrow { critical, .. }
+        | ProjectileKind::SpectralArrow { critical, .. } = &mut arrow.kind
+        {
             *critical = true;
         }
-        arrow.random.0 = sunrise_core::random::LegacyRandom::new(42);
+        arrow.random = EntityRandom::own(LegacyRandom::new(42));
         // java.util.Random(42): nextInt(6) = 2.
         assert_eq!(arrow.arrow_damage_with_base(3.0), 11.0);
-        assert_eq!(arrow.random.0.next_int(), 234785527);
+        assert_eq!(arrow.random.next_int(), 234785527);
     }
 }

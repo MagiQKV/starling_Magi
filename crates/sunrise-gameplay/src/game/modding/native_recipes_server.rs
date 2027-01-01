@@ -13,12 +13,13 @@ impl ServerGame<'_> {
     /// The engine's matchers, shared with crafting and station menus; no mod-side rematching.
     pub(in crate::game) fn level_recipe_for(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         level: LevelRef,
         recipe_type: &mod_api::Identifier,
         inputs: &RecipeInput,
     ) -> Result<Option<RecipeMatch>, RecipeLookupError> {
         use RecipeLookupError::*;
-        self.native_level_world(level).ok_or(UnavailableLevel)?;
+        self.native_level_world(lp, level).ok_or(UnavailableLevel)?;
         if recipe_type.namespace() != "minecraft" {
             return Err(NotMatchable);
         }
@@ -66,7 +67,7 @@ impl ServerGame<'_> {
                 };
                 let remainders = recipes
                     .remainders_rect(&self.common.loop_context, id, &grid, w, w, h, &|s| {
-                        self.crafting_remainder(s)
+                        self.crafting_remainder(lp, s)
                     })
                     .into_iter()
                     .map(|stack| stack.try_into_api().map_err(|_| InvalidItem))

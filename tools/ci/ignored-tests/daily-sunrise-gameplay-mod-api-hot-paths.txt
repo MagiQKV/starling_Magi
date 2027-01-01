@@ -1,0 +1,2 @@
+# PACKAGE TEST TARGET daily REASON; sorted logical libtest identities checked in CI.
+sunrise-gameplay game::server_side::mod_api_host_server::tests::prune_entity_attachments_walks_attachments_with_zero_alloc_when_none_pruned lib daily resources

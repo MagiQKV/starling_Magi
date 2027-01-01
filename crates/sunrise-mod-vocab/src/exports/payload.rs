@@ -4,9 +4,8 @@ pub mod __private {
         pub use crate::callback_owner::CallbackFailure;
         pub use crate::parts::{
             DropCounters, PayloadReceiver, Payloads, check_payload_token, installed_payloads,
-            payload_drop_counts,
+            payload_drop_counts, validate_payload_bundle,
         };
-        pub use crate::payload::bundled_payloads;
     }
 }
 pub use payload::{ConnectionType, PAYLOAD_BUNDLE_LIMIT, PayloadBundle};

@@ -1,0 +1,12 @@
+# Daily tests of sunrise-client-gameplay (PACKAGE TEST TARGET daily REASON, sorted; see README.md).
+sunrise-client-gameplay game::client_side::item_use_client::tests::render_hand_pitch_follows_turns_and_snaps_between_ticks lib daily resources
+sunrise-client-gameplay game::client_side::remote_client::tick::mob_block_contact_tests::a_driven_mount_is_slowed_by_a_bush_and_its_prediction_takes_no_damage lib daily resources
+sunrise-client-gameplay game::client_side::remote_client::tick::mob_fluid_flags_tests::a_displayed_drowned_and_nautilus_read_the_replica_flag lib daily resources
+sunrise-client-gameplay game::client_side::remote_client::tick::mob_fluid_flags_tests::a_displayed_mob_entering_water_sets_its_replica_flag_and_splashes_once lib daily resources
+sunrise-client-gameplay game::client_side::remote_client::tick::mob_fluid_flags_tests::a_move_packet_sets_and_clears_a_mob_replicas_ground_flag lib daily resources
+sunrise-client-gameplay game::client_side::remote_client::tick::mob_fluid_flags_tests::a_predicted_strider_entering_lava_publishes_its_replica_flag lib daily resources
+sunrise-client-gameplay game::client_side::remote_client::tick::mob_fluid_flags_tests::a_skipped_turn_keeps_the_driven_mounts_prior_sample lib daily resources
+sunrise-client-gameplay game::client_side::remote_client::tick::previous_tests::a_cart_passengers_model_shadow_and_flames_share_one_offset_and_distance_gate lib daily resources
+sunrise-client-gameplay game::client_side::remote_client::tick::previous_tests::a_player_ridden_cart_ignites_in_lava_during_tick_freeze lib daily resources
+sunrise-client-gameplay game::client_side::remote_tags::update_tags_rebind_tests::empty_reconfiguration_keeps_play_tags_and_sent_tags_replace_them lib daily child-process
+sunrise-client-gameplay game::client_side::transactions_client::tests::client_nested_commit_then_outer_abort_restores_scoreboard lib daily resources

@@ -10,9 +10,10 @@
 //! hits, explosions, and a burning row's fire tick. ENDS-WHEN: never.
 
 use crate::game::ServerGame;
-use mod_api::EntityRef;
+use mod_api::{EntityId, EntityRef, Incarnation};
 use sunrise_gameplay_common::game::{
-    general::general_type_catalog, transactions::TransactionsGameExt as _,
+    general::{general_key, general_type_catalog},
+    transactions::TransactionsGameExt as _,
 };
 use sunrise_items::items::EntityTypeTags;
 use sunrise_sim::health::{BodyImmunity, HurtSource};
@@ -21,6 +22,7 @@ impl ServerGame<'_> {
     /// `Entity.hurtServer` for a general row: the engine's guards, then its type's part.
     pub(in crate::game) fn hurt_general_row_by(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         amount: f32,
         source: HurtSource<'_>,
@@ -32,7 +34,7 @@ impl ServerGame<'_> {
         let Some(damage) = self.common.health_resources.damage.id(source.damage_type) else {
             return false;
         };
-        let Some(row) = self.common.general_row(id) else {
+        let Some(row) = self.common.general_row(&lp.common, id) else {
             return false;
         };
         let catalog = general_type_catalog();
@@ -53,7 +55,7 @@ impl ServerGame<'_> {
             },
         }
         .vanilla();
-        if self.native_nonliving_invulnerable(id, kind, source, vanilla) {
+        if self.native_nonliving_invulnerable(lp, id, kind, source, vanilla) {
             return false;
         }
         if !mod_api::__private::entity_part_hooked(
@@ -66,10 +68,18 @@ impl ServerGame<'_> {
         let Some(epoch) = self.common.native_lifecycle.epoch() else {
             return false;
         };
+        let Some(entity) = EntityId::new(id) else {
+            return false;
+        };
         let failures = mod_api::runtime::isolated_failures();
-        let Ok(answer) = self.storage_transaction_settled(|game, _| {
-            let answer =
-                game.hurt_general_row_scoped(kind, EntityRef::new(epoch, id), &source, amount);
+        let Ok(answer) = self.storage_transaction_settled(lp, |game, lp, _| {
+            let answer = game.hurt_general_row_scoped(
+                lp,
+                kind,
+                EntityRef::new(epoch, entity, Incarnation::ENTITY),
+                &source,
+                amount,
+            );
             if mod_api::runtime::isolated_failures() == failures {
                 Ok(answer)
             } else {
@@ -78,19 +88,18 @@ impl ServerGame<'_> {
         }) else {
             return false;
         };
-        if let Some(row) = self.common.general_row(id) {
-            let at = [
-                row.core.position.x,
-                row.core.position.y,
-                row.core.position.z,
-            ];
+        if let Some((key, at)) = general_key(&lp.common.lv, id).and_then(|key| {
+            let at = lp.common.lv.store.base(key)?.position();
+            Some((key, [at.x, at.y, at.z]))
+        }) {
             if answer.mark_hurt {
-                self.common.persist.sync_velocity_entities.insert(id);
+                self.edit_server(lp)
+                    .request_sync(key, sunrise_sim::store::entity_store::SyncBits::VELOCITY);
             }
             if answer.damage_event {
-                self.sculk_prepare();
-                let context = self.entity_event_context(id, None);
-                self.post_game_event("minecraft:entity_damage", at, context);
+                self.sculk_prepare(lp);
+                let context = self.entity_event_context(lp, id, None);
+                self.post_game_event(lp, "minecraft:entity_damage", at, context);
             }
         }
         answer.accepted

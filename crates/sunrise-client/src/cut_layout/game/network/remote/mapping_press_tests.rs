@@ -75,37 +75,52 @@ pub(crate) use crate::game::server_side::remote_server::interaction_event_tests:
 #[ignore = "daily"]
 fn holding_use_draws_a_bow_once_and_letting_go_releases_it() {
     with_pressing_game(|game, packets, triggered| {
-        game.common.inventory[game.common.selected] = Some(ItemStack::new("minecraft:bow", 1));
-        let use_mapping = game.vanilla_key_mapping("key.use").unwrap();
-        game.inventory[9] = Some(ItemStack::new("minecraft:arrow", 64));
-        let sequence = game.client.remote.as_ref().unwrap().sequence;
-        assert_eq!(use_mapping.set_down(game, true), Ok(()));
-        assert!(game.mapped_key_down("key.use"));
-        assert_eq!(
-            sent(packets),
-            Vec::<String>::new(),
-            "nothing before the tick"
-        );
-        game.remote_handle_input();
-        assert_eq!(sent(packets), ["minecraft:use_item"]);
-        assert_eq!(game.client.remote.as_ref().unwrap().sequence - sequence, 1);
-        assert!(game.using.is_some());
-        assert_eq!(*triggered.lock().unwrap(), [Hand::Main]);
-        for _ in 0..5 {
-            game.use_delay = 0;
-            game.remote_handle_input();
-        }
-        assert_eq!(
-            sent(packets),
-            Vec::<String>::new(),
-            "no repeat while drawing"
-        );
-        assert_eq!(use_mapping.set_down(game, false), Ok(()));
-        assert!(!game.mapped_key_down("key.use"));
-        game.remote_handle_input();
-        assert_eq!(sent(packets), ["minecraft:player_action"]);
-        assert!(game.using.is_none());
-        assert_eq!(*triggered.lock().unwrap(), [Hand::Main]);
+        game.with_here(|game, lp| {
+            lp.common.pl.inventory[lp.common.pl.selected] =
+                Some(ItemStack::new("minecraft:bow", 1));
+            let use_mapping = game.vanilla_key_mapping("key.use").unwrap();
+            lp.common.pl.inventory[9] = Some(ItemStack::new("minecraft:arrow", 64));
+            let sequence = game.client.remote.as_ref().unwrap().sequence;
+            assert_eq!(
+                use_mapping.set_down(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                    true
+                ),
+                Ok(())
+            );
+            assert!(game.mapped_key_down("key.use"));
+            assert_eq!(
+                sent(packets),
+                Vec::<String>::new(),
+                "nothing before the tick"
+            );
+            game.remote_handle_input(lp);
+            assert_eq!(sent(packets), ["minecraft:use_item"]);
+            assert_eq!(game.client.remote.as_ref().unwrap().sequence - sequence, 1);
+            assert!(lp.common.pl.using.is_some());
+            assert_eq!(*triggered.lock().unwrap(), [Hand::Main]);
+            for _ in 0..5 {
+                lp.common.pl.use_delay = 0;
+                game.remote_handle_input(lp);
+            }
+            assert_eq!(
+                sent(packets),
+                Vec::<String>::new(),
+                "no repeat while drawing"
+            );
+            assert_eq!(
+                use_mapping.set_down(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                    false
+                ),
+                Ok(())
+            );
+            assert!(!game.mapped_key_down("key.use"));
+            game.remote_handle_input(lp);
+            assert_eq!(sent(packets), ["minecraft:player_action"]);
+            assert!(lp.common.pl.using.is_none());
+            assert_eq!(*triggered.lock().unwrap(), [Hand::Main]);
+        });
     });
 }
 
@@ -118,31 +133,75 @@ fn a_mod_shortens_the_right_click_delay_of_a_held_use() {
     use crate::game::server_side::native_entity_refs::tests::with_client_game;
 
     with_client_game(|game| {
-        assert_eq!(ClientInputClientHost::right_click_delay(game), None);
-        assert!(!ClientInputClientHost::set_right_click_delay(game, 0));
+        game.with_here(|game, lp| {
+            assert_eq!(
+                ClientInputClientHost::right_click_delay(
+                    &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                ),
+                None
+            );
+            assert!(!ClientInputClientHost::set_right_click_delay(
+                &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                0
+            ));
+        });
     });
     with_pressing_game(|game, packets, _| {
-        game.common.inventory[game.common.selected] =
-            Some(ItemStack::new("minecraft:snowball", 16));
-        let use_mapping = game.vanilla_key_mapping("key.use").unwrap();
-        assert_eq!(use_mapping.set_down(game, true), Ok(()));
-        game.remote_handle_input();
-        assert_eq!(sent(packets), ["minecraft:use_item"]);
-        assert_eq!(ClientInputClientHost::right_click_delay(game), Some(4));
-        // Held, the key waits out the delay the use set.
-        game.remote_handle_input();
-        assert_eq!(sent(packets), Vec::<String>::new());
-        // A mod's 0 lets the held key use again on the next key step, which sets 4 again.
-        assert!(ClientInputClientHost::set_right_click_delay(game, 0));
-        assert_eq!(ClientInputClientHost::right_click_delay(game), Some(0));
-        game.remote_handle_input();
-        assert_eq!(sent(packets), ["minecraft:use_item"]);
-        assert_eq!(ClientInputClientHost::right_click_delay(game), Some(4));
-        // A longer delay holds the key back as well.
-        assert!(ClientInputClientHost::set_right_click_delay(game, 20));
-        game.remote_handle_input();
-        assert_eq!(sent(packets), Vec::<String>::new());
-        assert_eq!(ClientInputClientHost::right_click_delay(game), Some(20));
+        game.with_here(|game, lp| {
+            lp.common.pl.inventory[lp.common.pl.selected] =
+                Some(ItemStack::new("minecraft:snowball", 16));
+            let use_mapping = game.vanilla_key_mapping("key.use").unwrap();
+            assert_eq!(
+                use_mapping.set_down(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                    true
+                ),
+                Ok(())
+            );
+            game.remote_handle_input(lp);
+            assert_eq!(sent(packets), ["minecraft:use_item"]);
+            assert_eq!(
+                ClientInputClientHost::right_click_delay(
+                    &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                ),
+                Some(4)
+            );
+            // Held, the key waits out the delay the use set.
+            game.remote_handle_input(lp);
+            assert_eq!(sent(packets), Vec::<String>::new());
+            // A mod's 0 lets the held key use again on the next key step, which sets 4 again.
+            assert!(ClientInputClientHost::set_right_click_delay(
+                &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                0
+            ));
+            assert_eq!(
+                ClientInputClientHost::right_click_delay(
+                    &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                ),
+                Some(0)
+            );
+            game.remote_handle_input(lp);
+            assert_eq!(sent(packets), ["minecraft:use_item"]);
+            assert_eq!(
+                ClientInputClientHost::right_click_delay(
+                    &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                ),
+                Some(4)
+            );
+            // A longer delay holds the key back as well.
+            assert!(ClientInputClientHost::set_right_click_delay(
+                &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                20
+            ));
+            game.remote_handle_input(lp);
+            assert_eq!(sent(packets), Vec::<String>::new());
+            assert_eq!(
+                ClientInputClientHost::right_click_delay(
+                    &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                ),
+                Some(20)
+            );
+        });
     });
 }
 
@@ -153,41 +212,67 @@ fn a_mod_shortens_the_right_click_delay_of_a_held_use() {
 #[ignore = "daily"]
 fn clicking_attack_on_a_block_starts_the_break_and_punches() {
     with_pressing_game(|game, packets, triggered| {
-        let attack_mapping = game.vanilla_key_mapping("key.attack").unwrap();
-        stone_under_the_crosshair(game);
-        let sequence = game.client.remote.as_ref().unwrap().sequence;
-        assert_eq!(attack_mapping.click(game), Ok(()));
-        game.remote_handle_input();
-        assert_eq!(
-            sent(packets),
-            [
-                "minecraft:player_action",
-                "minecraft:punch",
-                "minecraft:player_action"
-            ]
-        );
-        assert_eq!(game.client.remote.as_ref().unwrap().sequence - sequence, 1);
-        assert_eq!(*triggered.lock().unwrap(), [Hand::Main]);
+        game.with_here(|game, lp| {
+            let attack_mapping = game.vanilla_key_mapping("key.attack").unwrap();
+            stone_under_the_crosshair(game, lp);
+            let sequence = game.client.remote.as_ref().unwrap().sequence;
+            assert_eq!(
+                attack_mapping.click(&mut sunrise_client_gameplay::game::client_side::ClientAt {
+                    g: game,
+                    lp
+                }),
+                Ok(())
+            );
+            game.remote_handle_input(lp);
+            assert_eq!(
+                sent(packets),
+                [
+                    "minecraft:player_action",
+                    "minecraft:punch",
+                    "minecraft:player_action"
+                ]
+            );
+            assert_eq!(game.client.remote.as_ref().unwrap().sequence - sequence, 1);
+            assert_eq!(*triggered.lock().unwrap(), [Hand::Main]);
 
-        let sequence = game.client.remote.as_ref().unwrap().sequence;
-        assert_eq!(attack_mapping.set_down(game, true), Ok(()));
-        assert_eq!(attack_mapping.click(game), Ok(()));
-        game.remote_handle_input();
-        // The same tick's `continueAttack(true)` digs on and punches again, as a held press does.
-        assert_eq!(
-            sent(packets),
-            [
-                "minecraft:player_action",
-                "minecraft:punch",
-                "minecraft:punch"
-            ]
-        );
-        assert_eq!(game.client.remote.as_ref().unwrap().sequence - sequence, 1);
-        game.remote_handle_input();
-        assert_eq!(sent(packets), ["minecraft:punch"], "the held key digs on");
-        assert_eq!(attack_mapping.set_down(game, false), Ok(()));
-        game.remote_handle_input();
-        assert_eq!(sent(packets), ["minecraft:player_action"]);
+            let sequence = game.client.remote.as_ref().unwrap().sequence;
+            assert_eq!(
+                attack_mapping.set_down(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                    true
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                attack_mapping.click(&mut sunrise_client_gameplay::game::client_side::ClientAt {
+                    g: game,
+                    lp
+                }),
+                Ok(())
+            );
+            game.remote_handle_input(lp);
+            // The same tick's `continueAttack(true)` digs on and punches again, as a held press does.
+            assert_eq!(
+                sent(packets),
+                [
+                    "minecraft:player_action",
+                    "minecraft:punch",
+                    "minecraft:punch"
+                ]
+            );
+            assert_eq!(game.client.remote.as_ref().unwrap().sequence - sequence, 1);
+            game.remote_handle_input(lp);
+            assert_eq!(sent(packets), ["minecraft:punch"], "the held key digs on");
+            assert_eq!(
+                attack_mapping.set_down(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                    false
+                ),
+                Ok(())
+            );
+            game.remote_handle_input(lp);
+            assert_eq!(sent(packets), ["minecraft:player_action"]);
+        });
     });
 }
 
@@ -196,19 +281,34 @@ fn clicking_attack_on_a_block_starts_the_break_and_punches() {
 #[ignore = "daily"]
 fn a_screen_drops_the_clicks_and_holds_nothing() {
     with_pressing_game(|game, packets, triggered| {
-        let attack = game.vanilla_key_mapping("key.attack").unwrap();
-        let pick = game.vanilla_key_mapping("key.pickItem").unwrap();
-        stone_under_the_crosshair(game);
-        pick.click(game).unwrap();
-        game.set_screen(Screen::Inventory);
-        assert_eq!(game.pending_mapping_clicks("key.pickItem"), 0);
-        pick.click(game).unwrap();
-        attack.set_down(game, true).unwrap();
-        game.remote_handle_input();
-        assert!(sent(packets).is_empty());
-        assert!(triggered.lock().unwrap().is_empty());
-        assert_eq!(game.pending_mapping_clicks("key.pickItem"), 1);
-        assert_eq!(attack.is_down(game), Ok(true));
+        game.with_here(|game, lp| {
+            let attack = game.vanilla_key_mapping("key.attack").unwrap();
+            let pick = game.vanilla_key_mapping("key.pickItem").unwrap();
+            stone_under_the_crosshair(game, lp);
+            pick.click(&mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp })
+                .unwrap();
+            game.set_screen(lp, Screen::Inventory);
+            assert_eq!(game.pending_mapping_clicks("key.pickItem"), 0);
+            pick.click(&mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp })
+                .unwrap();
+            attack
+                .set_down(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                    true,
+                )
+                .unwrap();
+            game.remote_handle_input(lp);
+            assert!(sent(packets).is_empty());
+            assert!(triggered.lock().unwrap().is_empty());
+            assert_eq!(game.pending_mapping_clicks("key.pickItem"), 1);
+            assert_eq!(
+                attack.is_down(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                    g: game,
+                    lp: &*lp
+                }),
+                Ok(true)
+            );
+        });
     });
 }
 
@@ -220,69 +320,156 @@ fn a_screen_drops_the_clicks_and_holds_nothing() {
 #[ignore = "daily"]
 fn the_host_presses_by_name_and_refuses_the_others() {
     with_pressing_game(|game, packets, _| {
-        let hotbar = ClientInputClientHost::vanilla_key_mapping(game, "key.hotbar.3").unwrap();
-        game.client
-            .settings
-            .keys
-            .set("key.hotbar.3", "key.keyboard.4");
-        assert_eq!(hotbar.click(game), Ok(()));
-        game.remote_handle_input();
-        assert_eq!(game.selected, 2);
-        assert_eq!(sent(packets), Vec::<String>::new());
-        // `MultiPlayerGameMode.tick` tells the server first thing in the next tick.
-        game.remote_send_carried();
-        assert_eq!(sent(packets), ["minecraft:set_carried_item"]);
-
-        for key in ["nope", ""] {
+        game.with_here(|game, lp| {
+            let hotbar = ClientInputClientHost::vanilla_key_mapping(
+                &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                "key.hotbar.3",
+            )
+            .unwrap();
+            game.client
+                .settings
+                .keys
+                .set("key.hotbar.3", "key.keyboard.4");
             assert_eq!(
-                ClientInputClientHost::vanilla_key_mapping(game, key),
-                Err(MappingError::Unknown { key: key.into() })
+                hotbar.click(&mut sunrise_client_gameplay::game::client_side::ClientAt {
+                    g: game,
+                    lp
+                }),
+                Ok(())
             );
-        }
-        // Every resolved vanilla mapping supports uniform `is_down`, `set_down` and `click`.
-        for key in [
-            "key.screenshot",
-            "key.fullscreen",
-            "key.chat",
-            "key.spectatorHotbar",
-            "key.pickItem",
-        ] {
-            let mapping = game.vanilla_key_mapping(key).unwrap();
-            assert_eq!(mapping.is_down(game), Ok(false));
-            assert_eq!(mapping.set_down(game, true), Ok(()));
-            assert_eq!(mapping.is_down(game), Ok(true));
-            assert_eq!(mapping.set_down(game, false), Ok(()));
-            assert_eq!(mapping.is_down(game), Ok(false));
-            assert_eq!(mapping.click(game), Ok(()));
-            if key == "key.chat" {
-                assert_eq!(game.client.screen, Screen::Playing);
-                game.remote_handle_input();
-                assert_eq!(game.client.screen, Screen::Chat);
-                game.set_screen(Screen::Playing);
-            }
-        }
+            game.remote_handle_input(lp);
+            assert_eq!(lp.common.pl.selected, 2);
+            assert_eq!(sent(packets), Vec::<String>::new());
+            // `MultiPlayerGameMode.tick` tells the server first thing in the next tick.
+            game.remote_send_carried(lp);
+            assert_eq!(sent(packets), ["minecraft:set_carried_item"]);
 
-        let forward = game.vanilla_key_mapping("key.forward").unwrap();
-        assert_eq!(forward.is_down(game), Ok(false));
-        assert_eq!(game.pending_mapping_clicks("key.hotbar.3"), 0);
-        // An open screen suppresses polling, not changes to the logical mappings.
-        game.player = None;
-        game.test_show_title_screen();
-        assert!(game.mod_mappings_screen_open());
-        let hotbar_slot = game.vanilla_mapping_slot(hotbar).unwrap();
-        let before_clicks = game.client.vanilla_mappings.pending_clicks(hotbar_slot);
-        {
-            assert_eq!(forward.set_down(game, true), Ok(()));
-            assert_eq!(forward.is_down(game), Ok(true));
-            assert_eq!(forward.set_down(game, false), Ok(()));
-            assert_eq!(forward.is_down(game), Ok(false));
-            assert_eq!(hotbar.click(game), Ok(()));
-        }
-        assert_eq!(
-            game.client.vanilla_mappings.pending_clicks(hotbar_slot),
-            before_clicks + 1
-        );
-        assert!(game.client.vanilla_mappings.consume_click(hotbar_slot));
+            for key in ["nope", ""] {
+                assert_eq!(
+                    ClientInputClientHost::vanilla_key_mapping(
+                        &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                        key
+                    ),
+                    Err(MappingError::Unknown { key: key.into() })
+                );
+            }
+            // Every resolved vanilla mapping supports uniform `is_down`, `set_down` and `click`.
+            for key in [
+                "key.screenshot",
+                "key.fullscreen",
+                "key.chat",
+                "key.spectatorHotbar",
+                "key.pickItem",
+            ] {
+                let mapping = game.vanilla_key_mapping(key).unwrap();
+                assert_eq!(
+                    mapping.is_down(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Ok(false)
+                );
+                assert_eq!(
+                    mapping.set_down(
+                        &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                        true
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    mapping.is_down(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Ok(true)
+                );
+                assert_eq!(
+                    mapping.set_down(
+                        &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                        false
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    mapping.is_down(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Ok(false)
+                );
+                assert_eq!(
+                    mapping.click(&mut sunrise_client_gameplay::game::client_side::ClientAt {
+                        g: game,
+                        lp
+                    }),
+                    Ok(())
+                );
+                if key == "key.chat" {
+                    assert_eq!(game.client.screen, Screen::Playing);
+                    game.remote_handle_input(lp);
+                    assert_eq!(game.client.screen, Screen::Chat);
+                    game.set_screen(lp, Screen::Playing);
+                }
+            }
+
+            let forward = game.vanilla_key_mapping("key.forward").unwrap();
+            assert_eq!(
+                forward.is_down(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                    g: game,
+                    lp: &*lp
+                }),
+                Ok(false)
+            );
+            assert_eq!(game.pending_mapping_clicks("key.hotbar.3"), 0);
+            // An open screen suppresses polling, not changes to the logical mappings.
+            lp.common.pl.player.clear();
+            game.test_show_title_screen();
+            assert!(game.mod_mappings_screen_open());
+            let hotbar_slot = game.vanilla_mapping_slot(hotbar).unwrap();
+            let before_clicks = game.client.vanilla_mappings.pending_clicks(hotbar_slot);
+            {
+                assert_eq!(
+                    forward.set_down(
+                        &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                        true
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    forward.is_down(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Ok(true)
+                );
+                assert_eq!(
+                    forward.set_down(
+                        &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                        false
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    forward.is_down(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Ok(false)
+                );
+                assert_eq!(
+                    hotbar.click(&mut sunrise_client_gameplay::game::client_side::ClientAt {
+                        g: game,
+                        lp
+                    }),
+                    Ok(())
+                );
+            }
+            assert_eq!(
+                game.client.vanilla_mappings.pending_clicks(hotbar_slot),
+                before_clicks + 1
+            );
+            assert!(game.client.vanilla_mappings.consume_click(hotbar_slot));
+        });
     });
 }
 
@@ -290,15 +477,20 @@ fn the_host_presses_by_name_and_refuses_the_others() {
 #[ignore = "daily"]
 fn a_callback_click_survives_until_the_next_tick() {
     with_callback_game(true, |game, _, triggered, attack| {
-        stone_under_the_crosshair(game);
-        attack.unwrap().click(game).unwrap();
-        game.remote_handle_input();
-        assert_eq!(triggered.lock().unwrap().len(), 1);
-        // The callback's second click is not processed recursively in this tick.
-        game.remote_handle_input();
-        assert_eq!(triggered.lock().unwrap().len(), 2);
-        game.remote_handle_input();
-        assert_eq!(triggered.lock().unwrap().len(), 2);
+        game.with_here(|game, lp| {
+            stone_under_the_crosshair(game, lp);
+            attack
+                .unwrap()
+                .click(&mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp })
+                .unwrap();
+            game.remote_handle_input(lp);
+            assert_eq!(triggered.lock().unwrap().len(), 1);
+            // The callback's second click is not processed recursively in this tick.
+            game.remote_handle_input(lp);
+            assert_eq!(triggered.lock().unwrap().len(), 2);
+            game.remote_handle_input(lp);
+            assert_eq!(triggered.lock().unwrap().len(), 2);
+        });
     });
 }
 
@@ -309,17 +501,19 @@ fn a_callback_click_survives_until_the_next_tick() {
 #[ignore = "daily"]
 fn the_held_slot_goes_out_before_a_closing_screens_packet() {
     with_pressing_game(|game, packets, _| {
-        game.open_sign_editor((0, 64, 40), true);
-        sent(packets);
-        game.selected = (game.selected + 1) % 9;
-        game.tick_remote_level().unwrap();
-        let sent = sent(packets);
-        let at = |id: &str| sent.iter().position(|p| p == id);
-        assert!(at("minecraft:sign_update").is_some(), "{sent:?}");
-        assert!(at("minecraft:set_carried_item").is_some(), "{sent:?}");
-        assert!(
-            at("minecraft:set_carried_item") < at("minecraft:sign_update"),
-            "{sent:?}"
-        );
+        game.with_here(|game, lp| {
+            game.open_sign_editor(lp, (0, 64, 40), true);
+            sent(packets);
+            lp.common.pl.selected = (lp.common.pl.selected + 1) % 9;
+            game.tick_remote_level(lp).unwrap();
+            let sent = sent(packets);
+            let at = |id: &str| sent.iter().position(|p| p == id);
+            assert!(at("minecraft:sign_update").is_some(), "{sent:?}");
+            assert!(at("minecraft:set_carried_item").is_some(), "{sent:?}");
+            assert!(
+                at("minecraft:set_carried_item") < at("minecraft:sign_update"),
+                "{sent:?}"
+            );
+        });
     });
 }

@@ -292,10 +292,10 @@ impl crate::game::ClientGame<'_> {
     /// The hits and uses held back while the stick steered (`send`), the tick after: first in
     /// it, before its move, as a hit one tick later would be (an anticheat's Post check wants no
     /// hit after the move of its tick).
-    pub(super) fn send_held_back(&self) {
+    pub(super) fn send_held_back(&self, lp: &crate::game::ClientTurn) {
         if let Some(r) = &self.client.remote {
             for packet in r.starling.held_back.take() {
-                self.send_play(packet);
+                self.send_play(lp, packet);
             }
         }
     }
@@ -365,7 +365,13 @@ impl crate::game::ClientGame<'_> {
 
     /// A server teleport of the player from `from` to `to`: a short way back is a correction
     /// (the server would not take the move), logged, and counted against the stick's mode.
-    pub(super) fn remote_setback(&mut self, from: [f64; 3], to: [f64; 3], teleport: i32) {
+    pub(super) fn remote_setback(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        from: [f64; 3],
+        to: [f64; 3],
+        teleport: i32,
+    ) {
         let back = (0..3)
             .map(|i| (from[i] - to[i]).powi(2))
             .sum::<f64>()
@@ -373,24 +379,29 @@ impl crate::game::ClientGame<'_> {
         if !(back > 0.0 && back < 8.0) {
             return;
         }
-        let state = self.player.as_ref().map_or_else(String::new, |player| {
-            format!(
-                "sprinting {}, on ground {}, input {:#04x}",
-                player.sprinting,
-                player.ground.on_ground,
-                self.client.remote.as_ref().map_or(0, |r| r.last_input)
-            )
-        });
+        let state = lp
+            .common
+            .pl
+            .player
+            .as_ref()
+            .map_or_else(String::new, |player| {
+                format!(
+                    "sprinting {}, on ground {}, input {:#04x}",
+                    player.sprinting,
+                    player.ground.on_ground,
+                    self.client.remote.as_ref().map_or(0, |r| r.last_input)
+                )
+            });
         if let Some(r) = self.client.remote.as_mut() {
             let last_sent = r.position_sender.last_sent();
             r.starling.setback(back, to, teleport, last_sent, &state);
         }
-        self.stick_setback();
+        self.stick_setback(lp);
     }
 
     /// A setback while the stick moved the player: four in six seconds, in a mode the server
     /// may refuse, and the player is asked once a session how the stick should move here.
-    fn stick_setback(&mut self) {
+    fn stick_setback(&mut self, lp: &mut crate::game::ClientTurn) {
         let now = Instant::now();
         let ask = self.client.settings.controller.stick_prompt;
         let Some(r) = self.client.remote.as_mut() else {
@@ -422,11 +433,11 @@ impl crate::game::ClientGame<'_> {
         }
         s.stick_asked = true;
         log::info!("Sunrise: the server keeps pulling the stick's moves back; asking the player");
-        self.ask_stick_mode();
+        self.ask_stick_mode(lp);
     }
 
     /// The question: which mode, remembered for this server or not, asked again or not.
-    fn ask_stick_mode(&mut self) {
+    fn ask_stick_mode(&mut self, lp: &mut crate::game::ClientTurn) {
         let t = |key: &str| Tag::String(sunrise_client::lang::get_or(key, key).as_str().into());
         let choice = |key: &str, mode: ServerStick| {
             Tag::compound([
@@ -482,7 +493,7 @@ impl crate::game::ClientGame<'_> {
                 ]),
             ),
         ]);
-        self.show_local_dialog(&dialog);
+        self.show_local_dialog(lp, &dialog);
     }
 
     /// A click in one of the game's own dialogs (`starling:` actions).
@@ -531,16 +542,20 @@ impl crate::game::ClientGame<'_> {
     /// moves where it points by turning the rotation the server sees toward it and holding
     /// forward, a move the keys make. Not with keys held, nor while mining, using, riding or
     /// gliding, nor right after a hit or a use, which go with the view's rotation.
-    pub(super) fn stick_steer(&self, stick: Option<[f32; 2]>) -> Option<f32> {
+    pub(super) fn stick_steer(
+        &self,
+        lp: &crate::game::ClientTurn,
+        stick: Option<[f32; 2]>,
+    ) -> Option<f32> {
         let r = self.client.remote.as_ref()?;
         let [left, forward] = stick?;
         let keys = [Action::Forward, Action::Left, Action::Back, Action::Right];
-        let p = self.player.as_ref()?;
+        let p = lp.common.pl.player.as_ref()?;
         if left.hypot(forward) <= 0.3
             || keys.iter().any(|k| self.client.keys.held(*k))
-            || self.mining.is_some()
-            || self.using.is_some()
-            || self.riding.is_some()
+            || lp.common.pl.mining.is_some()
+            || lp.common.pl.using.is_some()
+            || self.remote_riding()
             || p.fall_flying
             || r.starling
                 .interacted_at
@@ -550,17 +565,17 @@ impl crate::game::ClientGame<'_> {
             return None;
         }
         // Moving forward at yaw - a is moving at angle a (to the left) of yaw: Entity.moveRelative.
-        Some(self.yaw - left.atan2(forward).to_degrees())
+        Some(lp.common.pl.yaw - left.atan2(forward).to_degrees())
     }
 
     /// CreativeModeInventoryScreen's slot listener for the crafting grid, which the inventory's
     /// sync leaves out (Bedrock Inventory puts a 2x2 grid on the creative screen): each slot a
     /// creative screen's clicks changed is sent as SetCreativeModeSlot, while one is open and
     /// once more as it closes.
-    pub(super) fn remote_creative_grid_sync(&mut self) {
-        let open = self.creative && self.client.screen == Screen::Creative;
+    pub(super) fn remote_creative_grid_sync(&mut self, lp: &crate::game::ClientTurn) {
+        let open = lp.common.pl.creative && self.client.screen == Screen::Creative;
         let now: [Option<ItemStack>; 4] =
-            std::array::from_fn(|i| self.craft_grid.get(i).cloned().flatten());
+            std::array::from_fn(|i| lp.common.pl.craft_grid.get(i).cloned().flatten());
         let Some(r) = self.client.remote.as_mut() else {
             return;
         };
@@ -577,17 +592,20 @@ impl crate::game::ClientGame<'_> {
         }
         for i in changed {
             let item = self.to_network(&now[i]);
-            self.send(S::SetCreativeModeSlot(play::SetCreativeModeSlot {
-                slot: 1 + i as i16,
-                item,
-            }));
+            self.send(
+                lp,
+                S::SetCreativeModeSlot(play::SetCreativeModeSlot {
+                    slot: 1 + i as i16,
+                    item,
+                }),
+            );
         }
     }
 
     /// The grid as the server last described it (a packet set the player's slots).
-    pub(super) fn remote_creative_grid_synced(&mut self) {
+    pub(super) fn remote_creative_grid_synced(&mut self, lp: &crate::game::ClientTurn) {
         let now: [Option<ItemStack>; 4] =
-            std::array::from_fn(|i| self.craft_grid.get(i).cloned().flatten());
+            std::array::from_fn(|i| lp.common.pl.craft_grid.get(i).cloned().flatten());
         if let Some(r) = self.client.remote.as_mut()
             && let Some(grid) = r.starling.creative_grid.as_mut()
         {

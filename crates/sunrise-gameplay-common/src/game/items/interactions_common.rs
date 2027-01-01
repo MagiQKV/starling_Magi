@@ -2,7 +2,6 @@ use sunrise_core::geometry::{Aabb, Vec3};
 
 /// `Interaction`'s synced data and box (`DATA_WIDTH`, `DATA_HEIGHT`, `DATA_RESPONSE`).
 pub struct RemoteInteraction {
-    pub join: sunrise_sim::join_seq::JoinSeq,
     pub position: Vec3,
     pub previous: Vec3,
     pub yaw: f32,
@@ -31,7 +30,6 @@ impl RemoteInteraction {
             0.0
         };
         Self {
-            join: sunrise_sim::join_seq::JoinSeq::next(),
             position: pos,
             previous: pos,
             yaw,

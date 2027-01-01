@@ -133,6 +133,96 @@ pub struct KernelJunction {
     pub kernel: Arc<TerrainKernel>,
 }
 
+const STACK_ACTIVE: usize = 64;
+
+enum ActiveList<T> {
+    Stack {
+        items: [T; STACK_ACTIVE],
+        len: usize,
+    },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy + Default> ActiveList<T> {
+    fn new() -> Self {
+        Self::Stack {
+            items: [T::default(); STACK_ACTIVE],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: T) {
+        match self {
+            Self::Stack { items, len } => {
+                if *len < STACK_ACTIVE {
+                    items[*len] = item;
+                    *len += 1;
+                } else {
+                    let mut heap = Vec::with_capacity(STACK_ACTIVE * 2);
+                    heap.extend_from_slice(items);
+                    heap.push(item);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(heap) => heap.push(item),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Stack { items, len } => &items[..*len],
+            Self::Heap(heap) => heap.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Stack { len, .. } => *len == 0,
+            Self::Heap(heap) => heap.is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ActivePiece {
+    dx: i32,
+    dz: i32,
+    low_y: i32,
+    high_y: i32,
+    ground: i32,
+    adjustment: TerrainAdjustment,
+}
+
+impl Default for ActivePiece {
+    fn default() -> Self {
+        Self {
+            dx: 0,
+            dz: 0,
+            low_y: 0,
+            high_y: 0,
+            ground: 0,
+            adjustment: TerrainAdjustment::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ActiveJunction {
+    dx: i32,
+    dz: i32,
+    source_ground_y: i32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ActiveKernelItem {
+    index: usize,
+    dx: i32,
+    dz: i32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Beardifier {
     pieces: Vec<RigidPiece>,
@@ -232,6 +322,232 @@ impl Beardifier {
         }
         density as f32
     }
+    fn volume_bounds(&self, volume: DensityVolume) -> Option<([i32; 3], [i32; 3])> {
+        let bounds = self.affected?;
+        let minimum = volume.minimum();
+        if !bounds.intersects(minimum, volume.maximum()) {
+            return None;
+        }
+        let steps = volume.steps();
+        let sizes = volume.sizes();
+        // Deliberately floor, not ceil: the first bulk lattice sample can lie below the affected bounds.
+        let low: [i32; 3] = std::array::from_fn(|i| {
+            bounds.minimum[i]
+                .wrapping_sub(minimum[i])
+                .max(0)
+                .div_euclid(steps[i])
+        });
+        let high: [i32; 3] = std::array::from_fn(|i| {
+            ((sizes[i] - 1) as i32).min(
+                bounds.maximum[i]
+                    .wrapping_sub(minimum[i])
+                    .div_euclid(steps[i]),
+            )
+        });
+        Some((low, high))
+    }
+    fn sample_column_culled(
+        &self,
+        volume: DensityVolume,
+        x_idx: i32,
+        z_idx: i32,
+        low_y: i32,
+        high_y: i32,
+        column: &mut [f32],
+    ) {
+        if low_y > high_y {
+            return;
+        }
+        let minimum = volume.minimum();
+        let steps = volume.steps();
+        let x = minimum[0].wrapping_add(x_idx.wrapping_mul(steps[0]));
+        let z = minimum[2].wrapping_add(z_idx.wrapping_mul(steps[2]));
+
+        let mut active_pieces = ActiveList::<ActivePiece>::new();
+        for piece in &self.pieces {
+            let low = piece.bounds.minimum;
+            let high = piece.bounds.maximum;
+            let dx = 0.max(low[0].wrapping_sub(x).max(x.wrapping_sub(high[0])));
+            let dz = 0.max(low[2].wrapping_sub(z).max(z.wrapping_sub(high[2])));
+            match piece.adjustment {
+                TerrainAdjustment::None => continue,
+                TerrainAdjustment::Bury => {
+                    let (fx, fz) = (dx as f32, dz as f32);
+                    if fx * fx + fz * fz >= 36.0 {
+                        continue;
+                    }
+                }
+                TerrainAdjustment::BeardThin | TerrainAdjustment::BeardBox => {
+                    if !(0..24).contains(&dx.wrapping_add(12))
+                        || !(0..24).contains(&dz.wrapping_add(12))
+                    {
+                        continue;
+                    }
+                }
+                TerrainAdjustment::Encapsulate => {
+                    let (fx, fz) = (dx as f32 / 2.0, dz as f32 / 2.0);
+                    if fx * fx + fz * fz >= 36.0 {
+                        continue;
+                    }
+                }
+            }
+            active_pieces.push(ActivePiece {
+                dx,
+                dz,
+                low_y: low[1],
+                high_y: high[1],
+                ground: low[1].wrapping_add(piece.ground_level_delta),
+                adjustment: piece.adjustment,
+            });
+        }
+
+        let mut active_junctions = ActiveList::<ActiveJunction>::new();
+        for junction in &self.junctions {
+            let dx = x.wrapping_sub(junction.source_x);
+            let dz = z.wrapping_sub(junction.source_z);
+            if !(0..24).contains(&dx.wrapping_add(12)) || !(0..24).contains(&dz.wrapping_add(12)) {
+                continue;
+            }
+            active_junctions.push(ActiveJunction {
+                dx,
+                dz,
+                source_ground_y: junction.source_ground_y,
+            });
+        }
+
+        let mut active_kernel_pieces = ActiveList::<ActiveKernelItem>::new();
+        for (index, piece) in self.kernel_pieces.iter().enumerate() {
+            let low = piece.bounds.minimum;
+            let high = piece.bounds.maximum;
+            let dx = 0.max(low[0].wrapping_sub(x).max(x.wrapping_sub(high[0])));
+            let dz = 0.max(low[2].wrapping_sub(z).max(z.wrapping_sub(high[2])));
+            let radius = piece.kernel.radius();
+            if !(0..piece.kernel.size).contains(&dx.wrapping_add(radius))
+                || !(0..piece.kernel.size).contains(&dz.wrapping_add(radius))
+            {
+                continue;
+            }
+            active_kernel_pieces.push(ActiveKernelItem { index, dx, dz });
+        }
+
+        let mut active_kernel_junctions = ActiveList::<ActiveKernelItem>::new();
+        for (index, junction) in self.kernel_junctions.iter().enumerate() {
+            let dx = x.wrapping_sub(junction.source[0]);
+            let dz = z.wrapping_sub(junction.source[2]);
+            let radius = junction.kernel.radius();
+            if !(0..junction.kernel.size).contains(&dx.wrapping_add(radius))
+                || !(0..junction.kernel.size).contains(&dz.wrapping_add(radius))
+            {
+                continue;
+            }
+            active_kernel_junctions.push(ActiveKernelItem { index, dx, dz });
+        }
+
+        if active_pieces.is_empty()
+            && active_junctions.is_empty()
+            && active_kernel_pieces.is_empty()
+            && active_kernel_junctions.is_empty()
+        {
+            return;
+        }
+
+        let kernel = kernel();
+        let pieces = active_pieces.as_slice();
+        let junctions = active_junctions.as_slice();
+        let kernel_pieces = active_kernel_pieces.as_slice();
+        let kernel_junctions = active_kernel_junctions.as_slice();
+        let has_kernels = !kernel_pieces.is_empty() || !kernel_junctions.is_empty();
+
+        for y_idx in low_y..=high_y {
+            let y = minimum[1].wrapping_add(y_idx.wrapping_mul(steps[1]));
+            let mut value = 0.;
+            for piece in pieces {
+                let dy = y.wrapping_sub(piece.ground);
+                let distance_y = match piece.adjustment {
+                    TerrainAdjustment::None => 0,
+                    TerrainAdjustment::Bury | TerrainAdjustment::BeardThin => dy,
+                    TerrainAdjustment::BeardBox => 0.max(
+                        piece
+                            .ground
+                            .wrapping_sub(y)
+                            .max(y.wrapping_sub(piece.high_y)),
+                    ),
+                    TerrainAdjustment::Encapsulate => 0.max(
+                        piece
+                            .low_y
+                            .wrapping_sub(y)
+                            .max(y.wrapping_sub(piece.high_y)),
+                    ),
+                };
+                value += match piece.adjustment {
+                    TerrainAdjustment::None => 0.,
+                    TerrainAdjustment::Bury => {
+                        bury(piece.dx as f32, distance_y as f32 / 2., piece.dz as f32)
+                    }
+                    TerrainAdjustment::BeardThin | TerrainAdjustment::BeardBox => {
+                        beard(kernel, piece.dx, distance_y, piece.dz, dy) * 0.8
+                    }
+                    TerrainAdjustment::Encapsulate => {
+                        bury(
+                            piece.dx as f32 / 2.,
+                            distance_y as f32 / 2.,
+                            piece.dz as f32 / 2.,
+                        ) * 0.8
+                    }
+                };
+            }
+            for junction in junctions {
+                let dy = y.wrapping_sub(junction.source_ground_y);
+                value += beard(kernel, junction.dx, dy, junction.dz, dy) * 0.4;
+            }
+            column[y_idx as usize] = if !has_kernels {
+                value
+            } else {
+                let mut density = f64::from(value);
+                for entry in kernel_pieces {
+                    let piece = &self.kernel_pieces[entry.index];
+                    let (piece_low_y, piece_high_y) =
+                        (piece.bounds.minimum[1], piece.bounds.maximum[1]);
+                    let dy = 0.max(
+                        piece_low_y
+                            .wrapping_sub(y)
+                            .max(y.wrapping_sub(piece_high_y)),
+                    );
+                    density +=
+                        piece
+                            .kernel
+                            .factor(entry.dx, dy, entry.dz, y.wrapping_sub(piece_low_y))
+                            * 0.8;
+                }
+                for entry in kernel_junctions {
+                    let junction = &self.kernel_junctions[entry.index];
+                    let dy = y.wrapping_sub(junction.source[1]);
+                    density += junction.kernel.factor(entry.dx, dy, entry.dz, dy) * 0.4;
+                }
+                density as f32
+            };
+        }
+    }
+    pub(super) fn sample_volume_column(
+        &self,
+        volume: DensityVolume,
+        x_idx: usize,
+        z_idx: usize,
+        column: &mut [f32],
+    ) {
+        let height = volume.sizes()[1];
+        column[..height].fill(0.);
+        let Some((low, high)) = self.volume_bounds(volume) else {
+            return;
+        };
+        let (Ok(x_i32), Ok(z_i32)) = (i32::try_from(x_idx), i32::try_from(z_idx)) else {
+            return;
+        };
+        if !(low[0]..=high[0]).contains(&x_i32) || !(low[2]..=high[2]).contains(&z_i32) {
+            return;
+        }
+        self.sample_column_culled(volume, x_i32, z_i32, low[1], high[1], &mut column[..height]);
+    }
 }
 impl DensitySampler for Beardifier {
     fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
@@ -254,45 +570,29 @@ impl DensitySampler for Beardifier {
     ) -> Result<(), SampleError> {
         check_buffer(buffer, volume)?;
         buffer.fill(0.);
-        let Some(bounds) = self.affected else {
+        let Some((low, high)) = self.volume_bounds(volume) else {
             return Ok(());
         };
-        let minimum = volume.minimum();
-        if !bounds.intersects(minimum, volume.maximum()) {
-            return Ok(());
-        }
-        let steps = volume.steps();
-        let sizes = volume.sizes();
-        // Deliberately floor, not ceil: the first bulk lattice sample can lie
-        // below the affected bounds and is evaluated without the scalar guard.
-        let low: [i32; 3] = std::array::from_fn(|i| {
-            bounds.minimum[i]
-                .wrapping_sub(minimum[i])
-                .max(0)
-                .div_euclid(steps[i])
-        });
-        let high: [i32; 3] = std::array::from_fn(|i| {
-            ((sizes[i] - 1) as i32).min(
-                bounds.maximum[i]
-                    .wrapping_sub(minimum[i])
-                    .div_euclid(steps[i]),
-            )
-        });
+        let height = volume.sizes()[1];
         for z in low[2]..=high[2] {
             for x in low[0]..=high[0] {
-                for y in low[1]..=high[1] {
-                    let index = volume
-                        .index([x as usize, y as usize, z as usize])
-                        .expect("bounded structure density indices");
-                    let local = [x, y, z];
-                    let point = std::array::from_fn(|i| {
-                        minimum[i].wrapping_add(local[i].wrapping_mul(steps[i]))
-                    });
-                    buffer[index] = self.sample_unchecked(point);
-                }
+                let base = volume
+                    .index([x as usize, 0, z as usize])
+                    .expect("bounded structure density indices");
+                self.sample_column_culled(
+                    volume,
+                    x,
+                    z,
+                    low[1],
+                    high[1],
+                    &mut buffer[base..base + height],
+                );
             }
         }
         Ok(())
+    }
+    fn fused_node(&self) -> Option<super::FusedNode<'_>> {
+        Some(super::FusedNode::Beardifier(self))
     }
 }
 fn bury(x: f32, y: f32, z: f32) -> f32 {
@@ -424,5 +724,154 @@ mod tests {
                 .wrapping_add(u64::from(value.to_bits()));
         }
         assert_eq!(hash, 0xb44d_13f8_c3d9_8c65);
+    }
+
+    #[test]
+    fn culled_volume_and_column_match_sample_unchecked_bit_for_bit() {
+        let pieces = vec![
+            RigidPiece {
+                bounds: StructureBounds::new([0, 4, 0], [2, 8, 2]).unwrap(),
+                adjustment: TerrainAdjustment::None,
+                ground_level_delta: 0,
+            },
+            RigidPiece {
+                bounds: StructureBounds::new([0, 4, 0], [0, 8, 0]).unwrap(),
+                adjustment: TerrainAdjustment::Bury,
+                ground_level_delta: 1,
+            },
+            RigidPiece {
+                bounds: StructureBounds::new([-2, 5, -2], [1, 9, 1]).unwrap(),
+                adjustment: TerrainAdjustment::BeardThin,
+                ground_level_delta: 2,
+            },
+            RigidPiece {
+                bounds: StructureBounds::new([2, 3, -4], [4, 10, -1]).unwrap(),
+                adjustment: TerrainAdjustment::BeardBox,
+                ground_level_delta: 1,
+            },
+            RigidPiece {
+                bounds: StructureBounds::new([-1, 2, 2], [1, 7, 4]).unwrap(),
+                adjustment: TerrainAdjustment::Encapsulate,
+                ground_level_delta: 0,
+            },
+        ];
+        let junctions = vec![
+            JigsawJunction {
+                source_x: 0,
+                source_ground_y: 6,
+                source_z: 0,
+            },
+            JigsawJunction {
+                source_x: -5,
+                source_ground_y: 8,
+                source_z: 4,
+            },
+        ];
+        let none_kernel = Arc::new(TerrainKernel::new(0, 0, 1, 1));
+        let carve_kernel = Arc::new(TerrainKernel::new(10, 12, -1, 1));
+        let bury_kernel = Arc::new(TerrainKernel::new(12, 16, 1, 0));
+        let kernel_pieces = vec![
+            KernelPiece {
+                bounds: StructureBounds::new([0, 4, 0], [2, 6, 2]).unwrap(),
+                kernel: Arc::clone(&none_kernel),
+            },
+            KernelPiece {
+                bounds: StructureBounds::new([1, 5, 1], [3, 8, 3]).unwrap(),
+                kernel: Arc::clone(&carve_kernel),
+            },
+            KernelPiece {
+                bounds: StructureBounds::new([-4, 4, -3], [-2, 7, -1]).unwrap(),
+                kernel: bury_kernel,
+            },
+        ];
+        let kernel_junctions = vec![
+            KernelJunction {
+                source: [2, 6, -2],
+                kernel: carve_kernel,
+            },
+            KernelJunction {
+                source: [0, 5, 0],
+                kernel: none_kernel,
+            },
+        ];
+        let affected = StructureBounds::new([-18, -2, -18], [22, 17, 22]);
+        let beardifier = Beardifier::new(pieces, junctions, affected)
+            .with_kernels(kernel_pieces, kernel_junctions);
+
+        let volumes = [
+            DensityVolume::new([45, 24, 45], [-20, -4, -20], [1, 1, 1]).unwrap(),
+            DensityVolume::new([14, 14, 14], [-24, -6, -24], [4, 2, 4]).unwrap(),
+        ];
+
+        for volume in volumes {
+            let mut buffer = vec![99.0; volume.size()];
+            beardifier
+                .sample_volume(&mut SamplerContext::default(), &mut buffer, volume)
+                .unwrap();
+
+            let (low, high) = beardifier.volume_bounds(volume).unwrap();
+            let sizes = volume.sizes();
+            let minimum = volume.minimum();
+            let steps = volume.steps();
+            let mut column = vec![0.0; sizes[1]];
+
+            for z in 0..sizes[2] {
+                for x in 0..sizes[0] {
+                    column.fill(77.0);
+                    beardifier.sample_volume_column(volume, x, z, &mut column);
+                    let in_xz = (low[0]..=high[0]).contains(&(x as i32))
+                        && (low[2]..=high[2]).contains(&(z as i32));
+                    for y in 0..sizes[1] {
+                        let expected = if in_xz && (low[1]..=high[1]).contains(&(y as i32)) {
+                            let local = [x as i32, y as i32, z as i32];
+                            let point = std::array::from_fn(|i| {
+                                minimum[i].wrapping_add(local[i].wrapping_mul(steps[i]))
+                            });
+                            beardifier.sample_unchecked(point)
+                        } else {
+                            0.0
+                        };
+                        let idx = volume.index([x, y, z]).unwrap();
+                        assert_eq!(
+                            buffer[idx].to_bits(),
+                            expected.to_bits(),
+                            "sample_volume mismatch at [{x}, {y}, {z}] steps={steps:?}"
+                        );
+                        assert_eq!(
+                            column[y].to_bits(),
+                            expected.to_bits(),
+                            "sample_volume_column mismatch at [{x}, {y}, {z}] steps={steps:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Exercise the heap fallback when a column has more than STACK_ACTIVE active pieces.
+        let many_pieces = (0..STACK_ACTIVE + 8)
+            .map(|i| RigidPiece {
+                bounds: StructureBounds::new([0, (i % 5) as i32, 0], [1, 6, 1]).unwrap(),
+                adjustment: TerrainAdjustment::Bury,
+                ground_level_delta: 0,
+            })
+            .collect();
+        let dense = Beardifier::new(
+            many_pieces,
+            Vec::new(),
+            StructureBounds::new([-2; 3], [8; 3]),
+        );
+        let small = DensityVolume::new([6, 8, 6], [-1, 0, -1], [1, 1, 1]).unwrap();
+        let mut dense_buf = vec![0.0; small.size()];
+        dense
+            .sample_volume(&mut SamplerContext::default(), &mut dense_buf, small)
+            .unwrap();
+        let mut dense_col = vec![1.0; small.sizes()[1]];
+        dense.sample_volume_column(small, 1, 1, &mut dense_col);
+        for y in 0..small.sizes()[1] {
+            let expected = dense.sample_unchecked([0, y as i32, 0]);
+            let idx = small.index([1, y, 1]).unwrap();
+            assert_eq!(dense_buf[idx].to_bits(), expected.to_bits());
+            assert_eq!(dense_col[y].to_bits(), expected.to_bits());
+        }
     }
 }

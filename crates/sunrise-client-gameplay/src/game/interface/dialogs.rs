@@ -151,6 +151,11 @@ impl ClientGame<'_> {
         )
     }
 
+    /// Open server dialog content, or `None` (including on the waiting screen); no phase gate.
+    pub(in crate::game) fn open_dialog_content(&self) -> Option<&Dialog> {
+        self.client.dialogs.0.open.as_ref().map(|open| &open.dialog)
+    }
+
     /// Whether a dialog screen takes the input.
     pub fn dialog_open(&self) -> bool {
         let d = &self.client.dialogs.0;
@@ -268,14 +273,15 @@ impl ClientGame<'_> {
         )
     }
 
-    pub fn show_dialog(&mut self, tag: &Tag) {
-        self.show_dialog_in_phase(tag, None);
+    pub fn show_dialog(&mut self, lp: &mut crate::game::ClientTurn, tag: &Tag) {
+        self.show_dialog_in_phase(lp, tag, None);
     }
 
     /// `showDialog`: the dialog replaces an open one (and a waiting screen);
     /// under the warning screen, it is what Back returns to.
     pub(in crate::game::client_side) fn show_dialog_in_phase(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: &Tag,
         configuration: Option<Arc<Dynamic>>,
     ) {
@@ -307,11 +313,16 @@ impl ClientGame<'_> {
                 self.decode_dialog(tag, dynamic)
             });
         }
-        self.open_dialog(dialog, configuration);
+        self.open_dialog(lp, dialog, configuration);
     }
 
     /// The parsed dialog's screen, its inputs at their initial values.
-    fn open_dialog(&mut self, dialog: Dialog, configuration: Option<Arc<Dynamic>>) {
+    fn open_dialog(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        dialog: Dialog,
+        configuration: Option<Arc<Dynamic>>,
+    ) {
         let values = dialog.inputs.iter().map(|i| i.control.initial()).collect();
         let font = &self.client.gui.atlas.font;
         let fields = dialog
@@ -350,7 +361,7 @@ impl ClientGame<'_> {
                 _ => None,
             })
             .collect();
-        self.open_screen_overlay("dialog", |game| {
+        let committed = self.open_screen_overlay(lp, "dialog", |game, lp| {
             game.client.dialogs.0.revision = game.client.dialogs.0.revision.wrapping_add(1);
             game.client.dialogs.0.open = Some(Open {
                 dialog,
@@ -369,15 +380,22 @@ impl ClientGame<'_> {
             game.client.physical_keys.clear();
             game.set_mapping_held("key.attack", false);
             game.set_mapping_held("key.use", false);
-            game.capture(false);
+            game.capture(lp, false);
         });
+        if committed
+            && !self.client.dialogs.0.warning
+            && self.observed_overlay_now() == Some("dialog")
+        {
+            self.client.menu_focus.clear_focus();
+        }
     }
 
     /// `clearDialog`: the dialog closes (under the warning screen, Back then
     /// returns to what was open before it).
-    pub fn clear_dialog(&mut self) {
+    pub fn clear_dialog(&mut self, lp: &mut crate::game::ClientTurn) {
+        let foreground = self.observed_overlay_now() == Some("dialog");
         if self.client.dialogs.0.open.take().is_some() && !self.dialog_open() {
-            self.dialog_receiver_changed();
+            self.dialog_receiver_changed_with_focus(lp, foreground);
         }
     }
 
@@ -389,14 +407,26 @@ impl ClientGame<'_> {
         };
     }
 
-    fn dialog_receiver_changed(&mut self) {
-        self.refresh_screen_widgets();
-        if self.common.player.is_some()
+    fn dialog_receiver_changed(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.dialog_receiver_changed_with_focus(lp, true);
+    }
+
+    fn dialog_receiver_changed_with_focus(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        clear_focus: bool,
+    ) {
+        // Gui.setScreen clears screen focus only when the foreground receiver changes.
+        if clear_focus {
+            self.client.menu_focus.clear_focus();
+        }
+        self.refresh_screen_widgets(lp);
+        if lp.common.pl.player.is_some()
             && self.client.screen == super::Screen::Playing
             && !self.screen_over_playing()
             && self.client.title.0.is_none()
         {
-            self.capture(true);
+            self.capture(lp, true);
         }
     }
 
@@ -410,18 +440,33 @@ impl ClientGame<'_> {
     }
 
     /// The confirmation's no: the dialog again, with what was typed in it.
-    pub(in crate::game::client_side) fn reopen_dialog(&mut self, dialog: ClosedDialog) {
-        self.open_screen_overlay("dialog", |game| {
+    pub(in crate::game::client_side) fn reopen_dialog(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        dialog: ClosedDialog,
+    ) {
+        let committed = self.open_screen_overlay(lp, "dialog", |game, _lp| {
             game.client.dialogs.0.revision = game.client.dialogs.0.revision.wrapping_add(1);
             game.client.dialogs.0.open = Some(*dialog.0);
             game.client.dialogs.0.waiting = None;
             game.client.dialogs.0.waiting_narrated = false;
         });
+        if committed
+            && !self.client.dialogs.0.warning
+            && self.observed_overlay_now() == Some("dialog")
+        {
+            self.client.menu_focus.clear_focus();
+        }
     }
 
     /// `DialogScreen.runAction`: the click event, then the screen the dialog's
     /// `after_action` leaves.
-    fn run_dialog_action(&mut self, click: Option<Click>, after: AfterAction) -> Result<()> {
+    fn run_dialog_action(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        click: Option<Click>,
+        after: AfterAction,
+    ) -> Result<()> {
         // defaultHandleClickEvent: an open_url never sets the screen itself, so
         // the dialog stays unless the confirmation takes over (Web Links off,
         // or Prompt on Links off, opens nothing or the browser behind it).
@@ -463,8 +508,8 @@ impl ClientGame<'_> {
             }
             Some(Click::RunCommand(command)) => {
                 // In configuration there is nothing to run it (vanilla warns).
-                if self.common.player.is_some() {
-                    let sent = self.send_unattended_command(&command);
+                if lp.common.pl.player.is_some() {
+                    let sent = self.send_unattended_command(lp, &command);
                     if wait {
                         // openSendConfirmationWindow's `currentScreen`: Back
                         // returns to this dialog, not the screen after the command.
@@ -488,7 +533,7 @@ impl ClientGame<'_> {
             }
             Some(Click::ShowDialog(dialog)) => {
                 // showDialog opens its own receiver, not the waiting screen.
-                self.show_dialog_ref_in_phase(&dialog, configuration);
+                self.show_dialog_ref_in_phase(lp, &dialog, configuration);
                 wait = false;
             }
             Some(Click::CopyToClipboard(value)) => {
@@ -498,7 +543,7 @@ impl ClientGame<'_> {
             // ConfirmLinkScreen over the screen the dialog leaves. If the
             // confirmation was vetoed, neither it nor its return screen opens.
             Some(Click::OpenUrl(url)) => {
-                self.click_url(url);
+                self.click_url(lp, url);
                 wait &= self.client.link_prompt.is_some();
             }
             // defaultHandleClickEvent: `activeScreen.insertText(command, true)`.
@@ -519,7 +564,7 @@ impl ClientGame<'_> {
             None => {}
         }
         if wait {
-            let start_waiting = |game: &mut Self| {
+            let start_waiting = |game: &mut Self, _: &mut crate::game::ClientTurn| {
                 game.client.dialogs.0.open = None;
                 game.client.dialogs.0.waiting = Some(Instant::now());
                 game.client.dialogs.0.waiting_narrated = false;
@@ -527,22 +572,31 @@ impl ClientGame<'_> {
             if self.client.command_prompt.0.is_some() || self.client.link_prompt.is_some() {
                 // The confirmation already became the receiver. Stage only
                 // the screen it can return to; do not mount it under the prompt.
-                start_waiting(self);
+                start_waiting(self, lp);
             } else {
-                self.open_screen_overlay("dialog", start_waiting);
+                self.open_screen_overlay(lp, "dialog", start_waiting);
             }
         } else if self.dialog_screen_key() != before {
-            self.dialog_receiver_changed();
+            self.dialog_receiver_changed(lp);
         }
         Ok(())
     }
 
     /// A `show_dialog` click event's dialog: a registry id or the dialog itself.
-    pub(in crate::game::client_side) fn show_dialog_ref(&mut self, dialog: &Tag) {
-        self.show_dialog_ref_in_phase(dialog, None);
+    pub(in crate::game::client_side) fn show_dialog_ref(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        dialog: &Tag,
+    ) {
+        self.show_dialog_ref_in_phase(lp, dialog, None);
     }
 
-    fn show_dialog_ref_in_phase(&mut self, dialog: &Tag, configuration: Option<Arc<Dynamic>>) {
+    fn show_dialog_ref_in_phase(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        dialog: &Tag,
+        configuration: Option<Arc<Dynamic>>,
+    ) {
         if let Tag::String(id) = dialog {
             let id = id.to_string_lossy();
             let Ok(name) = sunrise_core::identifier::Identifier::parse(&id) else {
@@ -556,22 +610,23 @@ impl ClientGame<'_> {
                 registry.data("minecraft:dialog", id).cloned()
             });
             match found {
-                Some(tag) => self.show_dialog_in_phase(&tag, configuration),
+                Some(tag) => self.show_dialog_in_phase(lp, &tag, configuration),
                 None => log::warn!("Sunrise: unknown dialog {id}"),
             }
         } else {
-            self.show_dialog_in_phase(dialog, configuration);
+            self.show_dialog_in_phase(lp, dialog, configuration);
         }
     }
 
     /// `ClientboundShowDialogPacket` in play: a registry entry or the dialog.
     pub(in crate::game) fn show_play_dialog(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         dialog: &sunrise_protocol::packets::play::DialogHolder,
     ) {
         use sunrise_protocol::packets::play::DialogHolder;
         match dialog {
-            DialogHolder::Direct(tag) => self.show_dialog(tag),
+            DialogHolder::Direct(tag) => self.show_dialog(lp, tag),
             DialogHolder::Registry(id) => {
                 let tag = self
                     .client
@@ -579,7 +634,7 @@ impl ClientGame<'_> {
                     .as_ref()
                     .and_then(|r| r.registries.data("minecraft:dialog", *id).cloned());
                 match tag {
-                    Some(tag) => self.show_dialog(&tag),
+                    Some(tag) => self.show_dialog(lp, &tag),
                     None => log::warn!("Sunrise: unknown dialog {id}"),
                 }
             }
@@ -610,7 +665,11 @@ impl ClientGame<'_> {
     }
 
     #[sunrise_mod_api_macros::replaceable]
-    pub(in crate::game::client_side) fn draw_dialog(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game::client_side) fn draw_dialog(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         if !self.dialog_open() {
             return;
         }
@@ -618,7 +677,7 @@ impl ClientGame<'_> {
         let (w, h) = (batch.width, batch.height);
         let cursor = self.client.cursor;
         let atlas = &self.client.gui.atlas;
-        draw_background(batch, atlas, self.common.player.is_some());
+        draw_background(batch, atlas, lp.common.pl.player.is_some());
         if self.client.dialogs.0.warning {
             let (title, message, [disconnect, back]) = self.warning_texts();
             // DialogScreen.WarningScreen, a ConfirmScreen: its title and its
@@ -631,7 +690,7 @@ impl ClientGame<'_> {
             });
             let confirm = Confirm::new(&atlas.font, (w, h), &title, &message);
             confirm.draw(batch, atlas, cursor, [&disconnect, &back]);
-            self.draw_overlay_mounted_widgets(batch, "dialog");
+            self.draw_overlay_mounted_widgets(lp, batch, "dialog");
             return;
         }
         if let Some(since) = self.client.dialogs.0.waiting {
@@ -657,7 +716,7 @@ impl ClientGame<'_> {
                     ui::button(batch, atlas, bx, by, 200.0, 20.0, &label, active, hover);
                 });
             }
-            self.draw_overlay_mounted_widgets(batch, "dialog");
+            self.draw_overlay_mounted_widgets(lp, batch, "dialog");
             return;
         }
         let Some(layout) = self.dialog_layout() else {
@@ -1032,9 +1091,9 @@ impl ClientGame<'_> {
                         continue;
                     };
                     // ItemDisplayWidget: the item at its corner, then its decorations.
-                    self.draw_item_model(batch, &stack, x, y, 0);
+                    self.draw_item_model(lp, batch, &stack, x, y, 0);
                     if *show_decorations {
-                        self.draw_item_decorations(batch, &stack, x, y, None);
+                        self.draw_item_decorations(lp, batch, &stack, x, y, None);
                     }
                     if *show_tooltip && in_area(cursor.1) && ui::hovered(cursor, x, y, iw, ih) {
                         item_tip = Some(stack);
@@ -1077,7 +1136,7 @@ impl ClientGame<'_> {
             );
         }
         self.client.dialogs.0.open = Some(open);
-        self.draw_overlay_mounted_widgets(batch, "dialog");
+        self.draw_overlay_mounted_widgets(lp, batch, "dialog");
         if warn_hover {
             tooltip = Some(Text::translate("menu.custom_screen_info.tooltip", &[]));
         }
@@ -1091,25 +1150,27 @@ impl ClientGame<'_> {
             ui::tooltip(batch, atlas, &lines, cursor);
         }
         if let Some(stack) = item_tip {
-            self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+            self.draw_stack_tooltip(lp, batch, &stack, cursor.0, cursor.1);
         }
         if let Some(style) = hovered {
-            self.component_hover_effect(batch, &style, cursor);
+            self.component_hover_effect(lp, batch, &style, cursor);
         }
     }
 
     /// `DialogScreen.WarningScreen`: Back opens its return dialog if still live.
-    fn return_from_dialog_warning(&mut self) {
+    fn return_from_dialog_warning(&mut self, lp: &mut crate::game::ClientTurn) {
         if self.client.dialogs.0.open.is_some() || self.client.dialogs.0.waiting.is_some() {
-            self.open_screen_overlay("dialog", |game| game.client.dialogs.0.warning = false);
+            self.open_screen_overlay(lp, "dialog", |game, _lp| {
+                game.client.dialogs.0.warning = false
+            });
         } else {
             self.client.dialogs.0.warning = false;
-            self.dialog_receiver_changed();
+            self.dialog_receiver_changed(lp);
         }
     }
 
     /// A left click on a dialog screen.
-    pub fn dialog_click(&mut self) -> Result<bool> {
+    pub fn dialog_click(&mut self, lp: &mut crate::game::ClientTurn) -> Result<bool> {
         let cursor = self.client.cursor;
         if self.client.dialogs.0.warning {
             let (title, message, _) = self.warning_texts();
@@ -1122,13 +1183,13 @@ impl ClientGame<'_> {
             .answer_at(cursor);
             match answer {
                 Some(true) => {
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     let reason = Text::translate("menu.custom_screen_info.disconnect", &[]);
-                    self.leave_server(Some(reason))?;
+                    self.leave_server(lp, Some(reason))?;
                 }
                 Some(false) => {
-                    self.play_audio_button_click();
-                    self.return_from_dialog_warning();
+                    self.play_audio_button_click(lp);
+                    self.return_from_dialog_warning(lp);
                 }
                 None => {}
             }
@@ -1142,9 +1203,9 @@ impl ClientGame<'_> {
                 ((h - 53.0) / 2.0).trunc() + 33.0,
             );
             if active && ui::hovered(cursor, bx, by, 200.0, 20.0) {
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 self.client.dialogs.0.waiting = None;
-                self.dialog_receiver_changed();
+                self.dialog_receiver_changed(lp);
                 return Ok(true);
             }
             return Ok(false);
@@ -1155,8 +1216,13 @@ impl ClientGame<'_> {
         let [wx, wy, ww, wh] = layout.warning;
         let local = self.client.dialogs.0.open.as_ref().is_some_and(|o| o.local);
         if !local && ui::hovered(cursor, wx, wy, ww, wh) {
-            self.play_audio_button_click();
-            self.open_screen_overlay("dialog", |game| game.client.dialogs.0.warning = true);
+            self.play_audio_button_click(lp);
+            if self.open_screen_overlay(lp, "dialog", |game, _lp| {
+                game.client.dialogs.0.warning = true;
+            }) && self.observed_overlay_now() == Some("dialog")
+            {
+                self.client.menu_focus.clear_focus();
+            }
             return Ok(true);
         }
         let shift = self.client.modifiers.shift_key();
@@ -1274,10 +1340,10 @@ impl ClientGame<'_> {
                 }
             };
             let after = open.dialog.after_action;
-            self.run_dialog_action(Some(click), after)?;
+            self.run_dialog_action(lp, Some(click), after)?;
             return Ok(true);
         };
-        self.play_audio_button_click();
+        self.play_audio_button_click(lp);
         let Some(index) = action else {
             return Ok(true);
         };
@@ -1291,7 +1357,7 @@ impl ClientGame<'_> {
             .as_ref()
             .and_then(|a| a.click(&d.inputs, &open.values));
         let after = d.after_action;
-        self.run_dialog_action(click, after)?;
+        self.run_dialog_action(lp, click, after)?;
         Ok(true)
     }
 
@@ -1396,6 +1462,7 @@ impl ClientGame<'_> {
     /// `press(id)` never retargets an in-flight physical field selection or slider drag.
     pub(in crate::game) fn dialog_press_child(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: u64,
         mapped_cursor: (f32, f32),
         original_rect: [f32; 4],
@@ -1406,14 +1473,14 @@ impl ClientGame<'_> {
         if self.client.dialogs.0.warning {
             return match (kind, payload) {
                 (0, 0) => {
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     let reason = Text::translate("menu.custom_screen_info.disconnect", &[]);
-                    self.leave_server(Some(reason))?;
+                    self.leave_server(lp, Some(reason))?;
                     Ok(true)
                 }
                 (0, 1) => {
-                    self.play_audio_button_click();
-                    self.return_from_dialog_warning();
+                    self.play_audio_button_click(lp);
+                    self.return_from_dialog_warning(lp);
                     Ok(true)
                 }
                 _ => Ok(false),
@@ -1421,16 +1488,18 @@ impl ClientGame<'_> {
         }
         if let Some(since) = self.client.dialogs.0.waiting {
             if kind == 1 && waiting_button((since.elapsed().as_millis() / 50) as u32).2 {
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 self.client.dialogs.0.waiting = None;
-                self.dialog_receiver_changed();
+                self.dialog_receiver_changed(lp);
                 return Ok(true);
             }
             return Ok(false);
         }
         if kind == 2 {
-            self.play_audio_button_click();
-            self.open_screen_overlay("dialog", |game| game.client.dialogs.0.warning = true);
+            self.play_audio_button_click(lp);
+            self.open_screen_overlay(lp, "dialog", |game, _lp| {
+                game.client.dialogs.0.warning = true
+            });
             return Ok(true);
         }
         let shift = self.client.modifiers.shift_key();
@@ -1469,7 +1538,7 @@ impl ClientGame<'_> {
                 if let Some(InputValue::Bool(b)) = open.values.get_mut(input) {
                     *b = !*b;
                     open.focus = None;
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -1480,7 +1549,7 @@ impl ClientGame<'_> {
                 if input < open.dialog.inputs.len() {
                     cycle(open, input, if shift { -1 } else { 1 });
                     open.focus = None;
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -1514,8 +1583,8 @@ impl ClientGame<'_> {
                     .as_ref()
                     .and_then(|a| a.click(&d.inputs, &open.values));
                 let after = d.after_action;
-                self.play_audio_button_click();
-                self.run_dialog_action(click, after)?;
+                self.play_audio_button_click(lp);
+                self.run_dialog_action(lp, click, after)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1562,7 +1631,11 @@ impl ClientGame<'_> {
         }
     }
 
-    pub(in crate::game) fn dialog_release_child(&mut self, tag: u64) -> bool {
+    pub(in crate::game) fn dialog_release_child(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        tag: u64,
+    ) -> bool {
         if self.client.dialogs.0.warning || self.client.dialogs.0.waiting.is_some() {
             return false;
         }
@@ -1581,7 +1654,7 @@ impl ClientGame<'_> {
             }
             6 if open.dragging == Some(payload) => {
                 open.dragging = None;
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 true
             }
             _ => false,
@@ -1600,7 +1673,10 @@ impl ClientGame<'_> {
     }
 
     /// The left button released: a held slider lets go and clicks.
-    pub(in crate::game::client_side) fn dialog_release(&mut self) -> bool {
+    pub(in crate::game::client_side) fn dialog_release(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         if self.client.dialogs.0.warning || self.client.dialogs.0.waiting.is_some() {
             return false;
         }
@@ -1612,7 +1688,7 @@ impl ClientGame<'_> {
                 return true;
             }
             if open.dragging.take().is_some() {
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 return true;
             }
         }
@@ -1622,11 +1698,16 @@ impl ClientGame<'_> {
     /// A key pressed on a dialog screen: Escape closes what allows it, the
     /// rest goes to the focused input before the screen's shared navigation
     /// (`shortcut`: the press as an edit shortcut).
-    pub fn dialog_key(&mut self, key: KeyCode, shortcut: Option<EditShortcut>) -> Result<bool> {
+    pub fn dialog_key(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: KeyCode,
+        shortcut: Option<EditShortcut>,
+    ) -> Result<bool> {
         let escape = key == KeyCode::Escape;
         if self.client.dialogs.0.warning {
             if escape {
-                self.return_from_dialog_warning();
+                self.return_from_dialog_warning(lp);
             }
             return Ok(escape);
         }
@@ -1634,7 +1715,7 @@ impl ClientGame<'_> {
             // shouldCloseOnEsc: once Back works.
             if escape && waiting_button((since.elapsed().as_millis() / 50) as u32).2 {
                 self.client.dialogs.0.waiting = None;
-                self.dialog_receiver_changed();
+                self.dialog_receiver_changed(lp);
                 return Ok(true);
             }
             return Ok(false);
@@ -1652,7 +1733,7 @@ impl ClientGame<'_> {
             Self::dialog_values(open);
             let d = &open.dialog;
             let click = d.on_cancel().and_then(|a| a.click(&d.inputs, &open.values));
-            self.run_dialog_action(click, AfterAction::Close)?;
+            self.run_dialog_action(lp, click, AfterAction::Close)?;
             return Ok(true);
         }
         if let Some(focus) = open.focus
@@ -1737,7 +1818,7 @@ fn draw_background(batch: &mut HudBatch, atlas: &sunrise_client::hud::HudAtlas, 
     let (w, h) = (batch.width, batch.height);
     // Screen.extractBackground draws the panorama and blur before this menu overlay.
     // The frame renderer already supplies them while a server is configuring.
-    ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
+    ui::menu_background_full(batch, atlas, w, h, in_world);
 }
 
 #[cfg(feature = "client")]

@@ -55,10 +55,16 @@ impl RegisteredEntityRenderer {
 }
 
 /// The registrations, by entity type, the last one for a type winning: kept once at start.
-static REGISTERED: OnceLock<BTreeMap<String, RegisteredEntityRenderer>> = OnceLock::new();
+static REGISTERED: OnceLock<BTreeMap<String, RegisteredEntityRenderer>> = OnceLock::new(); // LOOKUP
 
 /// The registrations when no mod registered any (and before the start registered them).
-static NO_RENDERERS: BTreeMap<String, RegisteredEntityRenderer> = BTreeMap::new();
+static NO_RENDERERS: BTreeMap<String, RegisteredEntityRenderer> = BTreeMap::new(); // LOOKUP
+
+pub(in crate::game) fn any_registered_renderers() -> bool {
+    REGISTERED
+        .get()
+        .is_some_and(|renderers| !renderers.is_empty())
+}
 
 /// The table the last resource load resolved; none before the first.
 static TABLE: RwLock<Option<Arc<EntityRendererTable>>> = RwLock::new(None);
@@ -101,7 +107,7 @@ const GLOW_ITEM_FRAME: &str = "minecraft:glow_item_frame";
 
 /// Keeps the mods' registrations, once per process (false when they already were).
 pub(in crate::game) fn register(
-    renderers: BTreeMap<String, (Option<&'static str>, Arc<dyn EntityRenderer>)>,
+    renderers: BTreeMap<String, (Option<&'static str>, Arc<dyn EntityRenderer>)>, // LOOKUP
 ) -> bool {
     let registered = renderers
         .into_iter()
@@ -120,7 +126,7 @@ pub struct EntityRendererTable {
     /// By [`ThrownType::slot`].
     thrown: Vec<Option<RegisteredEntityRenderer>>,
     /// By the address of the mob type the game shares with every mob of the type.
-    living: FxHashMap<usize, RegisteredEntityRenderer>,
+    living: FxHashMap<usize, RegisteredEntityRenderer>, // LOOKUP
     /// Primed TNT (`minecraft:tnt`).
     tnt: Option<RegisteredEntityRenderer>,
     /// An experience orb (`minecraft:experience_orb`).
@@ -142,7 +148,7 @@ impl EntityRendererTable {
     /// type, which it leaves out. A registration for a known type no route reads yet is kept
     /// silently: the type keeps its own drawing.
     pub fn resolve(
-        registered: &BTreeMap<String, RegisteredEntityRenderer>,
+        registered: &BTreeMap<String, RegisteredEntityRenderer>, // LOOKUP
         thrown: &[ThrownType],
         mobs: &HashMap<String, Arc<MobType>>,
         general: &GeneralTypeCatalog,
@@ -159,6 +165,7 @@ impl EntityRendererTable {
             general: vec![None; general.len()],
         };
         let mut unknown = Vec::new();
+        // ORDER-FREE: sorted keys
         for (id, renderer) in registered {
             if let Some(t) = thrown.iter().find(|t| t.id == id) {
                 table.thrown[t.slot] = Some(renderer.clone());
@@ -321,7 +328,7 @@ impl crate::game::ClientGame<'_> {
     /// Resolves the registered renderers against the entity types of the resources now loaded, then
     /// asks for the living renderers' layers: at the first load and on every reload after it. A
     /// registration for no entity type is logged with its id.
-    pub fn resolve_entity_renderers(&self) {
+    pub fn resolve_entity_renderers(&self, lp: &mut crate::game::ClientTurn) {
         let registered = REGISTERED.get().unwrap_or(&NO_RENDERERS);
         let rows = super::entity_type_rows::entity_type_rows(&self.common.options.resources);
         let catalog = general_type_catalog();
@@ -356,7 +363,7 @@ impl crate::game::ClientGame<'_> {
         ANY_PAINTING.store(any_painting, Ordering::Relaxed);
         ANY_ITEM_FRAME.store(any_item_frame, Ordering::Relaxed);
         ANY_GENERAL.store(any_general, Ordering::Relaxed);
-        self.resolve_entity_layers(&rows, registered);
+        self.resolve_entity_layers(lp, &rows, registered);
         self.resolve_render_state_modifiers(&rows);
     }
 
@@ -368,6 +375,7 @@ impl crate::game::ClientGame<'_> {
     /// this renderer for the rest of the session through its [`CallbackOwner`]).
     pub(in crate::game) fn mod_entity_renderer_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         resolved: &RegisteredEntityRenderer,
         entity: &EntityRenderState,
         entity_type: &str,
@@ -381,6 +389,7 @@ impl crate::game::ClientGame<'_> {
             .map(|origin| origin - at)
             .unwrap_or_else(|| DVec3::from_array(entity.position) - at);
         self.mod_entity_renderer_geometry_with_view(
+            lp,
             resolved,
             entity,
             entity_type,
@@ -399,6 +408,7 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_entity_renderer_geometry_with_view(
         &self,
+        lp: &crate::game::ClientTurn,
         resolved: &RegisteredEntityRenderer,
         entity: &EntityRenderState,
         entity_type: &str,
@@ -411,8 +421,9 @@ impl crate::game::ClientGame<'_> {
         out: &mut Vec<Vertex>,
     ) -> bool {
         let entity_id = (world_origin.is_some() && entity.id != 0).then_some(entity.id);
-        let entity = self.project_render_state(entity_type, None, entity_id, entity);
+        let entity = self.project_render_state(lp, entity_type, None, entity_id, entity);
         self.mod_entity_renderer_geometry_prepared(
+            lp,
             resolved,
             &entity,
             entity_type,
@@ -432,6 +443,7 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_entity_renderer_geometry_prepared(
         &self,
+        lp: &crate::game::ClientTurn,
         resolved: &RegisteredEntityRenderer,
         entity: &EntityRenderState,
         entity_type: &str,
@@ -445,6 +457,7 @@ impl crate::game::ClientGame<'_> {
     ) -> bool {
         let pose = Mat4::from_translation(at.as_vec3());
         self.guarded_entity_draw(
+            lp,
             resolved.owner.as_ref(),
             "entity renderer",
             "EntityRenderer::submit",
@@ -466,10 +479,12 @@ impl crate::game::ClientGame<'_> {
     /// starting pose. Adds to `out` and returns true when it drew. An `Err` rolls back this draw's
     /// geometry and logs a warning without disabling the callback; a panic runs through
     /// [`CallbackOwner::call`], rolling back this draw and disabling only this callback for the
-    /// session.
+    /// session. It submits by [`Game::entity_draw_rules`]: inside a world entity draw, by that
+    /// draw's budget and hand rules.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game::client_side) fn guarded_entity_draw(
         &self,
+        lp: &crate::game::ClientTurn,
         owner: Option<&CallbackOwner>,
         kind: &'static str,
         operation: &'static str,
@@ -488,26 +503,23 @@ impl crate::game::ClientGame<'_> {
             return false;
         }
         let start = out.len();
-        self.with_world_view(camera, partial, explicit_view, |view| {
+        self.with_world_view(lp, camera, partial, explicit_view, |view| {
             let mut surface = BlockEntityDraw::posed_with_view(
                 view,
                 light,
                 block,
                 pose,
-                diffuse_lights(self.nether_lighting()),
+                diffuse_lights(self.nether_lighting(lp)),
                 std::mem::take(out),
             )
-            .with_quad_budget(
-                self.entity_quad_capacity(),
-                self.entity_batch_reserved_quads(),
-            );
+            .with_submit_rules(self.entity_draw_rules());
             if world_origin.is_some() {
                 surface.track_entity_local_light_pose();
             }
             let run = || {
                 submit(&mut GameBlockEntityDrawContext {
                     game: self,
-                    surface: &mut surface,
+                    surface: &mut surface, lp: &*lp
                 })
             };
             let outcome = match owner {
@@ -516,7 +528,7 @@ impl crate::game::ClientGame<'_> {
             };
             match outcome {
                 Ok(Ok(())) => {
-                    let light_at = |[x, y, z]: [i32; 3]| self.common.world.light(x, y, z);
+                    let light_at = |[x, y, z]: [i32; 3]| lp.common.lv.world.light(x, y, z);
                     let level = world_origin.map(|origin| LevelLight {
                         origin,
                         light_at: &light_at,
@@ -526,7 +538,12 @@ impl crate::game::ClientGame<'_> {
                 }
                 Ok(Err(error)) => {
                     *out = surface.into_vertices();
+                    super::native_block_entity_draw::release_additive(
+                        super::native_block_entity_draw::count_tagged_quads(&out[start..]),
+                    );
                     out.truncate(start);
+                    // What the renderer nested went with its geometry.
+                    super::native_block_entity_draw::forget_nested_draws_from(start);
                     match owner {
                         Some(owner) => log::warn!(
                             "Sunrise: mod {}'s {kind} for {entity_type} failed ({error}); skipping this draw",
@@ -540,7 +557,12 @@ impl crate::game::ClientGame<'_> {
                 }
                 Err(error) => {
                     *out = surface.into_vertices();
+                    super::native_block_entity_draw::release_additive(
+                        super::native_block_entity_draw::count_tagged_quads(&out[start..]),
+                    );
                     out.truncate(start);
+                    // What the renderer nested went with its geometry.
+                    super::native_block_entity_draw::forget_nested_draws_from(start);
                     if owner.is_none() {
                         log::error!(
                             "Sunrise: {kind} for {entity_type} panicked ({error}); skipping this draw"
@@ -589,52 +611,55 @@ mod tests {
         }
 
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let mut chunk = Chunk::empty(0, 1);
-            let mut cells = Box::new([0u8; 4096]);
-            cells[index(11, 64, 4)] = 0x37;
-            let section = chunk.section_index(64).unwrap();
-            Arc::make_mut(&mut chunk.sections[section]).light = Light::packed(cells);
-            game.world.chunks.insert((0, 1), Arc::new(chunk));
+            game.with_here(|game, lp| {
+                let mut chunk = Chunk::empty(0, 1);
+                let mut cells = Box::new([0u8; 4096]);
+                cells[index(11, 64, 4)] = 0x37;
+                let section = chunk.section_index(64).unwrap();
+                Arc::make_mut(&mut chunk.sections[section]).light = Light::packed(cells);
+                lp.common.lv.world.chunks.insert((0, 1), Arc::new(chunk));
 
-            let renderer = RegisteredEntityRenderer::new(Arc::new(LitQuad), None);
-            let at = DVec3::new(10.875, 64.25, 20.375);
-            let camera = DVec3::new(6.5, 63.0, 25.5);
-            let entity = mod_api::__private::built::EntityRenderState {
-                id: 1,
-                partial: 0.5,
-                age: 1.5,
-                yaw: 0.0,
-                pitch: 0.0,
-                position: at.to_array(),
-                size: [0.5, 1.0],
-                eye_height: 0.85,
-                distance_to_camera_sq: (at - camera).length_squared(),
-                living: None,
-                tnt_fuse: None,
-                orb_value: None,
-                painting: None,
-                item_frame: None,
-                attachments: None,
-                equipment: None,
-            }
-            .into();
-            for (world_origin, expected) in [(Some(at), 0x7030), (None, 0x50A0)] {
-                let mut out = Vec::new();
-                assert!(game.mod_entity_renderer_geometry(
-                    &renderer,
-                    &entity,
-                    "test:lit_quad",
-                    at - camera,
-                    world_origin,
-                    [10, 64, 20],
-                    0x50A0,
-                    &mut out,
-                ));
-                assert_eq!(
-                    out.iter().map(|v| v.light).collect::<Vec<_>>(),
-                    [expected; 4]
-                );
-            }
+                let renderer = RegisteredEntityRenderer::new(Arc::new(LitQuad), None);
+                let at = DVec3::new(10.875, 64.25, 20.375);
+                let camera = DVec3::new(6.5, 63.0, 25.5);
+                let entity = mod_api::__private::built::EntityRenderState {
+                    id: 1,
+                    partial: 0.5,
+                    age: 1.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    position: at.to_array(),
+                    size: [0.5, 1.0],
+                    eye_height: 0.85,
+                    distance_to_camera_sq: (at - camera).length_squared(),
+                    living: None,
+                    tnt_fuse: None,
+                    orb_value: None,
+                    painting: None,
+                    item_frame: None,
+                    attachments: None,
+                    equipment: None,
+                }
+                .into();
+                for (world_origin, expected) in [(Some(at), 0x7030), (None, 0x50A0)] {
+                    let mut out = Vec::new();
+                    assert!(game.mod_entity_renderer_geometry(
+                        lp,
+                        &renderer,
+                        &entity,
+                        "test:lit_quad",
+                        at - camera,
+                        world_origin,
+                        [10, 64, 20],
+                        0x50A0,
+                        &mut out,
+                    ));
+                    assert_eq!(
+                        out.iter().map(|v| v.light).collect::<Vec<_>>(),
+                        [expected; 4]
+                    );
+                }
+            })
         });
     }
 }

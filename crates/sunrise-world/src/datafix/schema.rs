@@ -20,6 +20,8 @@ pub enum Ty {
     Chunk,
     EntityChunk,
     PoiChunk,
+    /// `STRUCTURE`: a structure template file.
+    Structure,
     BlockEntity,
     EntityTree,
     Entity,
@@ -263,6 +265,24 @@ impl Walker<'_> {
                 }
             }
             Ty::EntityChunk => self.list(Ty::EntityTree, v, "Entities"),
+            // V99 and V1460 declare the same shape.
+            Ty::Structure => {
+                self.list_of_field(Ty::EntityTree, v, "entities", "nbt");
+                if let Some(Tag::List(blocks)) = v.get_mut("blocks") {
+                    for be in blocks.iter_mut().filter_map(|b| b.get_mut("nbt")) {
+                        // An unknown id stays as it is, as in a chunk.
+                        if self.check(|| block_entity_known(be, k)) == Some(true) {
+                            self.walk(Ty::BlockEntity, be);
+                        }
+                    }
+                }
+                self.list(Ty::BlockState, v, "palette");
+                if let Some(Tag::List(palettes)) = v.get_mut("palettes") {
+                    for palette in palettes {
+                        self.list_in(Ty::BlockState, palette);
+                    }
+                }
+            }
             // What the schema it was read with did not know stays untyped (see `flat::UNTYPED`).
             Ty::EntityTree if v.get(flat::UNTYPED).is_some() => {}
             Ty::EntityTree => {

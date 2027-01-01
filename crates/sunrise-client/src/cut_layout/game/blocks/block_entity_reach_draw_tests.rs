@@ -15,6 +15,7 @@ use sunrise_world::piston_shape::MovingPistonState;
 /// Places the case's block entity and reports whether the game draws it from the case's camera.
 fn drawn(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     block: &str,
     pos: [i32; 3],
     camera: glam::DVec3,
@@ -79,14 +80,20 @@ fn drawn(
     };
     let state = state(&spec);
     let column = (pos[0] >> 4, pos[2] >> 4);
-    game.world.block_entities.clear();
-    game.world.moving_pistons.clear();
-    game.world.moving_piston_fallback.clear();
-    game.world.chunks.clear();
-    game.world
+    lp.common.lv.world.block_entities.clear();
+    lp.common.lv.world.moving_pistons.clear();
+    lp.common.lv.world.moving_piston_fallback.clear();
+    lp.common.lv.world.chunks.clear();
+    lp.common
+        .lv
+        .world
         .chunks
         .insert(column, Arc::new(Chunk::empty(column.0, column.1)));
-    game.world.set(pos[0], pos[1], pos[2], state).unwrap();
+    lp.common
+        .lv
+        .world
+        .set(pos[0], pos[1], pos[2], state)
+        .unwrap();
     let key = (pos[0], pos[1], pos[2]);
     let mut out = Vec::new();
     match block {
@@ -98,7 +105,7 @@ fn drawn(
                 .registry
                 .default_state("minecraft:stone")
                 .unwrap();
-            game.world.moving_pistons.push((
+            lp.common.lv.world.moving_pistons.push((
                 pos,
                 MovingPistonState {
                     moved_state: stone,
@@ -109,23 +116,39 @@ fn drawn(
                     previous_progress: 0.5,
                 },
             ));
-            game.moving_piston_geometry(camera, 0.0, &mut out);
+            game.moving_piston_geometry(lp, camera, 0.0, &mut out);
         }
         "minecraft:beacon" => {
-            game.world.block_entities.insert(key, entity.unwrap());
-            game.beacon_geometry(camera, 0.0, &mut out);
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .insert(key, entity.unwrap());
+            game.beacon_geometry(lp, camera, 0.0, &mut out);
         }
         "minecraft:suspicious_sand" => {
-            game.world.block_entities.insert(key, entity.unwrap());
-            game.brushable_geometry(camera, &mut out);
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .insert(key, entity.unwrap());
+            game.brushable_geometry(lp, camera, &mut out);
         }
         b if b.ends_with("_shelf") => {
-            game.world.block_entities.insert(key, entity.unwrap());
-            game.shelf_geometry(camera, &mut out);
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .insert(key, entity.unwrap());
+            game.shelf_geometry(lp, camera, &mut out);
         }
         _ => {
-            game.world.block_entities.insert(key, entity.unwrap());
-            game.campfire_geometry(camera, &mut out);
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .insert(key, entity.unwrap());
+            game.campfire_geometry(lp, camera, &mut out);
         }
     }
     Some(!out.is_empty())
@@ -161,37 +184,39 @@ pub(crate) fn run_block_entity_draws_match_the_vanilla_cases() {
     // its view distance caps the render distance (`Options.getEffectiveRenderDistance`).
     let mut order: Vec<usize> = (0..cases.len()).collect();
     order.sort_by_key(|&i| cases[i]["serverDistance"].as_i64().unwrap_or(0) > 0);
-    for i in order {
-        let case = &cases[i];
-        let server = case["serverDistance"].as_i64().unwrap_or(0) as i32;
-        if server > 0 {
-            if game.client.remote.is_none() {
-                let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-                game.connect_local(client, "Reach").unwrap();
+    game.with_here(|game, lp| {
+        for i in order {
+            let case = &cases[i];
+            let server = case["serverDistance"].as_i64().unwrap_or(0) as i32;
+            if server > 0 {
+                if game.client.remote.is_none() {
+                    let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                    game.connect_local(lp, client, "Reach").unwrap();
+                }
+                game.client.remote.as_mut().unwrap().view_distance = server;
             }
-            game.client.remote.as_mut().unwrap().view_distance = server;
+            game.client.settings.render_distance = case["renderDistance"].as_i64().unwrap() as i32;
+            let int = |v: &serde_json::Value| v.as_i64().unwrap() as i32;
+            let pos = [
+                int(&case["pos"][0]),
+                int(&case["pos"][1]),
+                int(&case["pos"][2]),
+            ];
+            let float = |v: &serde_json::Value| v.as_f64().unwrap();
+            let camera = glam::DVec3::new(
+                float(&case["camera"][0]),
+                float(&case["camera"][1]),
+                float(&case["camera"][2]),
+            );
+            let block = case["block"].as_str().unwrap();
+            let answer = drawn(game, lp, block, pos, camera);
+            let field = if block == "minecraft:end_gateway" {
+                "offScreen"
+            } else {
+                "shouldRender"
+            };
+            lines[i] = serde_json::json!({ field: answer }).to_string();
         }
-        game.client.settings.render_distance = case["renderDistance"].as_i64().unwrap() as i32;
-        let int = |v: &serde_json::Value| v.as_i64().unwrap() as i32;
-        let pos = [
-            int(&case["pos"][0]),
-            int(&case["pos"][1]),
-            int(&case["pos"][2]),
-        ];
-        let float = |v: &serde_json::Value| v.as_f64().unwrap();
-        let camera = glam::DVec3::new(
-            float(&case["camera"][0]),
-            float(&case["camera"][1]),
-            float(&case["camera"][2]),
-        );
-        let block = case["block"].as_str().unwrap();
-        let answer = drawn(&mut game, block, pos, camera);
-        let field = if block == "minecraft:end_gateway" {
-            "offScreen"
-        } else {
-            "shouldRender"
-        };
-        lines[i] = serde_json::json!({ field: answer }).to_string();
-    }
-    std::fs::write(out, lines.join("\n") + "\n").unwrap();
+        std::fs::write(out, lines.join("\n") + "\n").unwrap();
+    });
 }

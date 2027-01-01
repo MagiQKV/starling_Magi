@@ -112,10 +112,10 @@ pub fn load_world_rest<P: RestPresentation + Sync>(
         })?;
         items.bind_component_damage_catalog(&resources.motion().health.damage);
         crate::game::world_entry::bind_world_registry_tags(
-            &mut items, root, overlay, overlay, biomes,
+            &mut items, root, overlay, overlay, biomes, None,
         )?;
         api_values::resolve_item_registry(&items)?;
-        log::info!("load items: {:.2}s", started.elapsed().as_secs_f32());
+        log::info!("load items: {:.2}s", started.elapsed().as_secs_f32()); // java-string: startup log, not vanilla text
         progress.set(7);
         let static_view =
             sunrise_sim::lan::data::bind_static_layer(root, overlay, items.bound_tags())?;
@@ -180,16 +180,9 @@ pub fn load_world_rest<P: RestPresentation + Sync>(
             catalog,
             mod_api::__private::entity_attribute_modifications(),
         );
-        let mob_types: HashMap<_, _> = types
-            .types
-            .into_iter()
-            .map(|(k, mut v)| {
-                // The entity-type registry is complete before the rest loads
-                // (`register_iterated_registries`): the type keeps its key from it.
-                v.type_key = mod_api::__private::resolved_entity_type_key(&v.id);
-                (k, Arc::new(v))
-            })
-            .collect();
+        // The entity-type registry is complete before the rest loads (`register_iterated_registries`).
+        let mob_types =
+            resolve_mob_type_keys(types.types, mod_api::__private::resolved_entity_type_key)?;
         let mut mob_data = sunrise_sim::mobs::MobData::load(resource_root, facts.states.len())?;
         mob_data.populate_adjacent_flags(facts);
         // NeoForge keys placements by EntityType, not by the subset backed by MobTypes.
@@ -305,6 +298,7 @@ pub fn load_world_rest<P: RestPresentation + Sync>(
             &mod_api::GameTestFunctions::default(),
         );
     log::info!(
+        // java-string: startup log, not vanilla text
         "Sunrise: resources loaded in {:.1}s; {} block states, {} items, {} biomes; {} worker threads",
         started.elapsed().as_secs_f32(),
         facts.states.len(),
@@ -333,4 +327,35 @@ pub fn load_world_rest<P: RestPresentation + Sync>(
         world_rest,
         presentation.finish(client_tables, client_mobs, models)?,
     ))
+}
+
+fn resolve_mob_type_keys(
+    types: HashMap<String, MobType>,
+    resolve: impl Fn(&str) -> Option<mod_api::EntityTypeKey>,
+) -> Result<HashMap<String, Arc<MobType>>> {
+    types
+        .into_iter()
+        .map(|(k, mut v)| {
+            v.type_key = resolve(&v.id).ok_or_else(|| {
+                format!("mob type {} has no resolved entity-type registry key", v.id)
+            })?;
+            Ok((k, Arc::new(v)))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_mob_type_keys;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn unknown_mob_id_fails_load_naming_the_type() {
+        let mut mob_type = Arc::unwrap_or_clone(sunrise_sim::mobs::sensor_scan_tests::kind());
+        mob_type.id = "test:ghost_mob".into();
+        let types = HashMap::from([(mob_type.id.clone(), mob_type)]);
+        let error = resolve_mob_type_keys(types, |_| None).unwrap_err();
+        assert!(error.to_string().contains("test:ghost_mob"), "{error}");
+    }
 }

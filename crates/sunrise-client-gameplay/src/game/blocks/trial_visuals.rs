@@ -4,7 +4,7 @@
 //! flames, the connection particles towards the player, the ambient sound).
 //! Every draw comes from the client level's random.
 use crate::game::ClientGame;
-use sunrise_core::random::{LegacyRandom, RandomSource};
+use sunrise_core::random::RandomSource;
 use sunrise_level::containers::BlockEntity;
 use sunrise_level::particle_options::{ParticleOptions, ParticleType as T};
 use sunrise_sim::mobs::trial_spawner::TrialState;
@@ -12,7 +12,7 @@ use sunrise_sim::mobs::trial_spawner::TrialState;
 type Pos = (i32, i32, i32);
 
 /// `Mth.nextDouble`.
-fn next_double(random: &mut LegacyRandom, min: f64, max: f64) -> f64 {
+fn next_double(random: &mut impl RandomSource, min: f64, max: f64) -> f64 {
     if min >= max {
         min
     } else {
@@ -20,11 +20,11 @@ fn next_double(random: &mut LegacyRandom, min: f64, max: f64) -> f64 {
     }
 }
 /// `Vec3.offsetRandom`.
-fn offset_random(v: [f64; 3], random: &mut LegacyRandom, amount: f32) -> [f64; 3] {
+fn offset_random(v: [f64; 3], random: &mut impl RandomSource, amount: f32) -> [f64; 3] {
     v.map(|c| c + f64::from((random.next_float() - 0.5) * amount))
 }
 /// The pitch of `playLocalSound`'s block event sounds.
-fn event_pitch(random: &mut LegacyRandom) -> f32 {
+fn event_pitch(random: &mut impl RandomSource) -> f32 {
     (random.next_float() - random.next_float()) * 0.2 + 1.0
 }
 fn center(pos: [i32; 3]) -> [f64; 3] {
@@ -47,9 +47,17 @@ impl ClientGame<'_> {
     }
     /// `ClientLevel.playLocalSound`: the sound's seed is the level random's next long, drawn
     /// in turn with the particles' (`Particles::level_random`).
-    fn local_sound(&mut self, name: &str, pos: [i32; 3], volume: f32, pitch: f32) {
+    fn local_sound(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        name: &str,
+        pos: [i32; 3],
+        volume: f32,
+        pitch: f32,
+    ) {
         let seed = self.client.particles.0.level_random().next_long();
         self.play_audio_seeded(
+            lp,
             &format!("minecraft:{name}"),
             Some(center(pos)),
             volume,
@@ -58,25 +66,31 @@ impl ClientGame<'_> {
         );
     }
     /// `LevelEventHandler.levelEvent` 3011 to 3021.
-    pub(in crate::game) fn trial_level_event(&mut self, id: i32, pos: [i32; 3], data: i32) {
+    pub(in crate::game) fn trial_level_event(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: i32,
+        pos: [i32; 3],
+        data: i32,
+    ) {
         // TrialSpawner.FlameParticle.decode.
         let spawn_flame = if data == 1 {
             T::SoulFireFlame
         } else {
             T::Flame
         };
-        let sound = |game: &mut Self, name: &str, volume: f32| {
+        let sound = |game: &mut Self, lp: &mut crate::game::ClientTurn, name: &str, volume: f32| {
             let pitch = event_pitch(game.client.particles.0.level_random());
-            game.local_sound(name, pos, volume, pitch);
+            game.local_sound(lp, name, pos, volume, pitch);
         };
         match id {
             3011 => self.trial_spawn_particles(pos, spawn_flame),
             3012 => {
-                sound(self, "block.trial_spawner.spawn_mob", 1.0);
+                sound(self, lp, "block.trial_spawner.spawn_mob", 1.0);
                 self.trial_spawn_particles(pos, spawn_flame);
             }
             3013 | 3019 => {
-                sound(self, "block.trial_spawner.detect_player", 1.0);
+                sound(self, lp, "block.trial_spawner.detect_player", 1.0);
                 let ty = if id == 3013 {
                     T::TrialSpawnerDetection
                 } else {
@@ -85,16 +99,20 @@ impl ClientGame<'_> {
                 self.detect_player_particles(pos, data, ty);
             }
             3014 => {
-                sound(self, "block.trial_spawner.eject_item", 1.0);
+                sound(self, lp, "block.trial_spawner.eject_item", 1.0);
                 self.eject_item_particles(pos);
             }
             3015 => {
                 if matches!(
-                    self.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .get(&(pos[0], pos[1], pos[2])),
                     Some(BlockEntity::Vault(_))
                 ) {
-                    self.vault_activation_particles(pos, data != 0);
-                    sound(self, "block.vault.activate", 1.0);
+                    self.vault_activation_particles(lp, pos, data != 0);
+                    sound(self, lp, "block.vault.activate", 1.0);
                 }
             }
             3016 => {
@@ -107,7 +125,7 @@ impl ClientGame<'_> {
                     let at = std::array::from_fn(|i| f64::from(pos[i]) + p[i]);
                     self.particle(ty, at, v);
                 }
-                sound(self, "block.vault.deactivate", 1.0);
+                sound(self, lp, "block.vault.deactivate", 1.0);
             }
             3017 => self.eject_item_particles(pos),
             3018 => {
@@ -117,11 +135,12 @@ impl ClientGame<'_> {
                     let at = pos.map(|c| f64::from(c) + random.next_double());
                     self.particle(T::Poof, at, v);
                 }
-                sound(self, "block.cobweb.place", 1.0);
+                sound(self, lp, "block.cobweb.place", 1.0);
             }
             3020 => {
                 sound(
                     self,
+                    lp,
                     "block.trial_spawner.ominous_activate",
                     if data == 0 { 0.3 } else { 1.0 },
                 );
@@ -136,7 +155,7 @@ impl ClientGame<'_> {
                 }
             }
             3021 => {
-                sound(self, "block.trial_spawner.spawn_item", 1.0);
+                sound(self, lp, "block.trial_spawner.spawn_item", 1.0);
                 self.trial_spawn_particles(pos, spawn_flame);
             }
             _ => {}
@@ -172,13 +191,17 @@ impl ClientGame<'_> {
             self.particle(T::Smoke, at, v);
         }
     }
-    fn trial_spawner_block_at(&self, key: Pos) -> Option<(TrialState, bool)> {
+    fn trial_spawner_block_at(
+        &self,
+        lp: &crate::game::ClientTurn,
+        key: Pos,
+    ) -> Option<(TrialState, bool)> {
         let block = self
             .common
             .pack
             .assets
             .registry
-            .state(self.common.world.block(key.0, key.1, key.2))?;
+            .state(lp.common.lv.world.block(key.0, key.1, key.2))?;
         if sunrise_game_data::block_entity_types::factory_block(&block.name)
             != "minecraft:trial_spawner"
         {
@@ -196,12 +219,16 @@ impl ClientGame<'_> {
     }
     /// `TrialSpawner.tickClient`: the state's particles, the spin of the
     /// mob shown inside and the ambient sound.
-    pub(in crate::game) fn client_tick_trial_spawner(&mut self, key: Pos) {
-        let Some((state, ominous)) = self.trial_spawner_block_at(key) else {
+    pub(in crate::game) fn client_tick_trial_spawner(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: Pos,
+    ) {
+        let Some((state, ominous)) = self.trial_spawner_block_at(lp, key) else {
             return;
         };
         let pos = [key.0, key.1, key.2];
-        let time = self.common.world.game_time;
+        let time = self.level_data.game_time;
         let c = center(pos);
         let random = self.client.particles.0.level_random();
         // TrialSpawnerState.ParticleEmission.
@@ -238,7 +265,7 @@ impl ClientGame<'_> {
         for (ty, at) in emitted {
             self.particle(ty, at, [0.0; 3]);
         }
-        if let Some(BlockEntity::TrialSpawner(s)) = self.common.world.block_entities.get_mut(&key)
+        if let Some(BlockEntity::TrialSpawner(s)) = lp.common.lv.world.block_entities.get_mut(&key)
             && let Some(speed) = state.spinning_mob_speed()
         {
             let delay = (s.next_mob_spawns_at - time).max(0) as f64;
@@ -251,13 +278,17 @@ impl ClientGame<'_> {
             } else {
                 "block.trial_spawner.ambient"
             };
-            self.local_sound(name, pos, volume, pitch);
+            self.local_sound(lp, name, pos, volume, pitch);
         }
-        self.update_spawner_display(key);
+        self.update_spawner_display(lp, key);
     }
     /// `VaultBlockEntity.Client.tick`.
-    pub(in crate::game) fn client_tick_vault(&mut self, key: Pos) {
-        let state = self.common.world.block(key.0, key.1, key.2);
+    pub(in crate::game) fn client_tick_vault(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: Pos,
+    ) {
+        let state = lp.common.lv.world.block(key.0, key.1, key.2);
         let Some(block) = self.common.pack.assets.registry.state(state) else {
             return;
         };
@@ -265,14 +296,15 @@ impl ClientGame<'_> {
             return;
         }
         let ominous = block.properties.get("ominous").is_some_and(|v| v == "true");
-        let Some(BlockEntity::Vault(vault)) = self.common.world.block_entities.get_mut(&key) else {
+        let Some(BlockEntity::Vault(vault)) = lp.common.lv.world.block_entities.get_mut(&key)
+        else {
             return;
         };
         vault.update_display_item_spin();
         let shows = vault.display_item.is_some();
         let pos = [key.0, key.1, key.2];
-        if self.common.world.game_time % 20 == 0 {
-            self.vault_connection_particles(pos);
+        if self.level_data.game_time % 20 == 0 {
+            self.vault_connection_particles(lp, pos);
         }
         // emitIdleParticles.
         let random = self.client.particles.0.level_random();
@@ -289,13 +321,18 @@ impl ClientGame<'_> {
             if random.next_float() <= 0.02 {
                 let volume = random.next_float() * 0.25 + 0.75;
                 let pitch = random.next_float() + 0.5;
-                self.local_sound("block.vault.ambient", pos, volume, pitch);
+                self.local_sound(lp, "block.vault.ambient", pos, volume, pitch);
             }
         }
     }
     /// `VaultBlockEntity.Client.emitActivationParticles`.
-    fn vault_activation_particles(&mut self, pos: [i32; 3], ominous: bool) {
-        self.vault_connection_particles(pos);
+    fn vault_activation_particles(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: [i32; 3],
+        ominous: bool,
+    ) {
+        self.vault_connection_particles(lp, pos);
         for _ in 0..20 {
             let at = cage_point(pos, self.client.particles.0.level_random());
             self.particle(T::Smoke, at, [0.0; 3]);
@@ -304,9 +341,9 @@ impl ClientGame<'_> {
     }
     /// `emitConnectionParticlesForNearbyPlayers`: from the keyhole towards
     /// each connected player within the particles' range.
-    fn vault_connection_particles(&mut self, pos: [i32; 3]) {
+    fn vault_connection_particles(&mut self, lp: &mut crate::game::ClientTurn, pos: [i32; 3]) {
         let key = (pos[0], pos[1], pos[2]);
-        let Some(BlockEntity::Vault(vault)) = self.common.world.block_entities.get(&key) else {
+        let Some(BlockEntity::Vault(vault)) = lp.common.lv.world.block_entities.get(&key) else {
             return;
         };
         let me = self
@@ -320,7 +357,7 @@ impl ClientGame<'_> {
         let mut players = Vec::new();
         for uuid in &vault.connected_players {
             if *uuid == me {
-                if let Some(p) = self.common.player.as_ref() {
+                if let Some(p) = lp.common.pl.player.as_ref() {
                     let at = [p.position.x, p.position.y, p.position.z];
                     players.push((at, p.dimensions.height));
                 }
@@ -328,17 +365,18 @@ impl ClientGame<'_> {
                 && let Some(&id) = remote
                     .level_uuids
                     .get(&sunrise_sim::lan::playerdata::ints_uuid(*uuid))
-                && let Some(m) = self
-                    .common
-                    .entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.core.id == id as u32 && !m.removed)
+                && let Some(key) = mod_api::EntityId::from_wire(id)
+                    .and_then(|id| self.client.replicas.key_by_wire(id))
+                && let Some(m) = lp.common.lv.bodies.mobs.get(key)
+                && let Some(base) = self
+                    .client
+                    .replica_store
+                    .view()
+                    .base(key)
+                    .filter(|base| !base.is_removed())
             {
-                players.push((
-                    [m.core.position.x, m.core.position.y, m.core.position.z],
-                    m.height(),
-                ));
+                let at = base.position();
+                players.push(([at.x, at.y, at.z], m.height()));
             }
         }
         if players.is_empty() {
@@ -349,7 +387,7 @@ impl ClientGame<'_> {
             .pack
             .assets
             .registry
-            .state(self.common.world.block(pos[0], pos[1], pos[2]))
+            .state(lp.common.lv.world.block(pos[0], pos[1], pos[2]))
             .and_then(|b| b.properties.get("facing").cloned());
         let step = match facing.as_deref() {
             Some("south") => [0.0, 1.0],
@@ -383,7 +421,7 @@ impl ClientGame<'_> {
 }
 
 /// `randomPosInsideCage`.
-fn cage_point(pos: [i32; 3], random: &mut LegacyRandom) -> [f64; 3] {
+fn cage_point(pos: [i32; 3], random: &mut impl RandomSource) -> [f64; 3] {
     let x = next_double(random, 0.1, 0.9);
     let y = next_double(random, 0.25, 0.75);
     let z = next_double(random, 0.1, 0.9);

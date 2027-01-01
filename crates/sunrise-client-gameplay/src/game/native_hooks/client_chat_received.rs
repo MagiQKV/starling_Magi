@@ -19,8 +19,9 @@ impl crate::game::ClientGame<'_> {
     /// client adds itself and validation errors are not told. Client-side.
     pub(in crate::game) fn native_client_chat_received(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         call: mod_api::__private::ClientChatReceivedCall<'_>,
     ) {
-        self.fire_client_chat_received(call);
+        self.fire_client_chat_received(lp, call);
     }
 }

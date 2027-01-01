@@ -123,6 +123,33 @@ fn rgba(argb: u32) -> [f32; 4] {
     [r, g, b, a].map(|v| f32::from(v) / 255.0)
 }
 
+/// `PlayerRenderState.WaterOverlay`: the submerged overlay's brightness and texture offset,
+/// which vanilla's `ScreenEffectRenderer.submitWater` and NeoForge's `submitFluid` both draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+// exhaustive: vanilla's three-field record; production builds it with `new`
+pub struct WaterOverlay {
+    pub brightness: f32,
+    pub u: f32,
+    pub v: f32,
+}
+impl WaterOverlay {
+    pub fn new(brightness: f32, yaw: f32, pitch: f32) -> Self {
+        Self {
+            brightness,
+            u: -yaw / 64.0,
+            v: pitch / 64.0,
+        }
+    }
+
+    /// NeoForge's default `IClientFluidTypeExtensions.extractOverlay` packs this colour
+    /// with `ARGB.colorFromFloat` before submitting the mod fluid overlay.
+    fn mod_fluid_color(self) -> [f32; 4] {
+        let channel = |c: f32| ((c * 255.0).floor() as i32 & 0xFF) as u32;
+        let b = channel(self.brightness);
+        rgba((channel(0.1) << 24) | (b << 16) | (b << 8) | b)
+    }
+}
+
 /// What the camera sees this frame.
 pub struct ScreenInputs<'a> {
     pub sprites: &'a HashMap<String, Rect>,
@@ -132,8 +159,13 @@ pub struct ScreenInputs<'a> {
     pub partial: f32,
     /// Particle sprite of the view-blocking block around the eye.
     pub block_overlay: Option<String>,
-    /// Eye in water: (lightmap brightness at the eye, yaw, pitch).
-    pub water: Option<(f32, f32, f32)>,
+    /// The eye in water, or in a mod fluid with an overlay: the overlay to draw.
+    pub water: Option<WaterOverlay>,
+    /// The texture `water`'s overlay draws: none for water's `misc/underwater`
+    /// (`ScreenEffectRenderer.submitWater`), else the GUI atlas name of the overlay of the mod
+    /// fluid the eye is in (`IClientFluidTypeExtensions.getRenderOverlayTexture`, drawn by
+    /// NeoForge's `ScreenEffectRenderer.submitFluid`).
+    pub overlay_texture: Option<&'a str>,
     pub on_fire: bool,
     /// `Hud.extractCameraOverlays` draws: the full-screen blits become
     /// screen quads (the spyglass, its fills and the nausea swirl do not).
@@ -263,20 +295,21 @@ impl ScreenEffects {
             ));
         }
         out.extend_from_slice(input.custom[1]);
-        if let Some((brightness, yaw, pitch)) = input.water
-            && let Some(rect) = sprite("misc/underwater")
+        // ScreenEffectRenderer.submitWater, or NeoForge's submitFluid with the mod fluid's
+        // texture: the same quad.
+        let overlay = input.overlay_texture.unwrap_or("misc/underwater");
+        if let Some(water @ WaterOverlay { brightness, u, v }) = input.water
+            && let Some(rect) = sprite(overlay)
         {
-            let (u, v) = (-yaw / 64.0, pitch / 64.0);
             let uv = [[u + 4.0, v + 4.0], [u, v + 4.0], [u, v], [u + 4.0, v]];
+            let color = if input.overlay_texture.is_some() {
+                water.mod_fluid_color()
+            } else {
+                [brightness, brightness, brightness, 0.1]
+            };
             out.push(ScreenQuad {
                 world_tint: true,
-                ..hand_quad(
-                    full,
-                    uv,
-                    rect,
-                    [brightness, brightness, brightness, 0.1],
-                    texture_sampling("misc/underwater"),
-                )
+                ..hand_quad(full, uv, rect, color, texture_sampling(overlay))
             });
         }
         out.extend_from_slice(input.custom[2]);
@@ -428,7 +461,8 @@ mod tests {
             aspect: 1.6,
             partial: 0.0,
             block_overlay: None,
-            water: Some((1.0, 0.0, 0.0)),
+            water: Some(WaterOverlay::new(1.0, 0.0, 0.0)),
+            overlay_texture: None,
             on_fire: false,
             gui_overlays: &[crate::hud_overlays::vignette(320, 240, 1.0, 0.0)],
             custom: [&[]; 3],
@@ -483,7 +517,8 @@ mod tests {
             aspect: 1.6,
             partial: 0.0,
             block_overlay: Some("block/stone".to_owned()),
-            water: Some((1.0, 0.0, 0.0)),
+            water: Some(WaterOverlay::new(1.0, 0.0, 0.0)),
+            overlay_texture: None,
             on_fire: false,
             gui_overlays: &[crate::hud_overlays::vignette(320, 240, 1.0, 0.0)],
             custom: [&[]; 3],
@@ -493,6 +528,105 @@ mod tests {
         // Only the underwater overlay tints the world; the block in the way covers it.
         let tints: Vec<_> = quads.iter().map(|q| q.world_tint).collect();
         assert_eq!(tints, [false, true, false]);
+    }
+    /// #5433: the eye in a mod fluid draws that fluid's overlay texture as water's is drawn
+    /// (NeoForge's `ScreenEffectRenderer.submitFluid`, vanilla's `submitWater`), with its own
+    /// sampling; one the atlas lacks draws none. The quad's colour is `WaterOverlay`'s packed
+    /// `ARGB.colorFromFloat(0.1F, 0.5F, 0.5F, 0.5F)`, 0x197F7F7F, and its UVs start at
+    /// `(-yRot / 64, xRot / 64)`: (-90 / 64, 10 / 64) = (-1.40625, 0.15625).
+    #[test]
+    fn a_mod_fluid_overlay_draws_its_texture_as_water_does() {
+        assert_eq!(
+            WaterOverlay::new(0.5, 90.0, 10.0),
+            WaterOverlay {
+                brightness: 0.5,
+                u: -1.40625,
+                v: 0.15625,
+            }
+        );
+        let rect = |u0: f32| Rect {
+            u0,
+            v0: 0.0,
+            u1: u0 + 0.25,
+            v1: 1.0,
+            w: 16,
+            h: 16,
+        };
+        let sprites: HashMap<_, _> = [
+            ("misc/underwater".to_owned(), rect(0.0)),
+            ("a:fluid/oil/camera".to_owned(), rect(0.5)),
+        ]
+        .into();
+        let flags: HashMap<_, _> = [(
+            "a:fluid/oil/camera".to_owned(),
+            TextureFlags {
+                blur: true,
+                clamp: false,
+            },
+        )]
+        .into();
+        let build = |overlay_texture| {
+            ScreenEffects::default().build(&ScreenInputs {
+                sprites: &sprites,
+                flags: &flags,
+                aspect: 1.6,
+                partial: 0.0,
+                block_overlay: None,
+                water: Some(WaterOverlay::new(0.5, 90.0, 10.0)),
+                overlay_texture,
+                on_fire: false,
+                gui_overlays: &[],
+                custom: [&[]; 3],
+            })
+        };
+        let water = build(None);
+        let oil = build(Some("a:fluid/oil/camera"));
+        assert_eq!((water.len(), oil.len()), (1, 1));
+        assert_eq!(water[0].vertices[0].rect, [0.0, 0.0, 0.25, 1.0]);
+        assert_eq!(oil[0].vertices[0].rect, [0.5, 0.0, 0.75, 1.0]);
+        assert_eq!(oil[0].sampling, SAMPLE_BLUR);
+        assert!(oil[0].world_tint);
+        let grey = 127.0 / 255.0;
+        let uvs = [
+            [2.59375, 4.15625],
+            [-1.40625, 4.15625],
+            [-1.40625, 0.15625],
+            [2.59375, 0.15625],
+        ];
+        for (corner, uv) in oil[0].vertices.iter().zip(uvs) {
+            assert_eq!(corner.color, [grey, grey, grey, 25.0 / 255.0]);
+            assert_eq!(corner.uv, uv);
+        }
+        assert!(build(Some("a:missing")).is_empty());
+    }
+    #[test]
+    fn stock_water_overlay_uses_unquantized_colour() {
+        let rect = Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.25,
+            v1: 1.0,
+            w: 16,
+            h: 16,
+        };
+        let sprites: HashMap<_, _> = [("misc/underwater".to_owned(), rect)].into();
+        let flags = HashMap::new();
+        let quads = ScreenEffects::default().build(&ScreenInputs {
+            sprites: &sprites,
+            flags: &flags,
+            aspect: 1.6,
+            partial: 0.0,
+            block_overlay: None,
+            water: Some(WaterOverlay::new(0.5, 0.0, 0.0)),
+            overlay_texture: None,
+            on_fire: false,
+            gui_overlays: &[],
+            custom: [&[]; 3],
+        });
+        assert_eq!(quads.len(), 1);
+        for corner in &quads[0].vertices {
+            assert_eq!(corner.color, [0.5, 0.5, 0.5, 0.1]);
+        }
     }
     /// A camera-space corner under a 90 degree square projection is at `(x, y)` with `w` its
     /// depth, whatever the depth, so a deeper corner of the same quad draws nearer the centre.
@@ -552,6 +686,7 @@ mod tests {
             partial: 0.0,
             block_overlay: Some("block/stone".to_owned()),
             water: None,
+            overlay_texture: None,
             on_fire: true,
             gui_overlays: &[],
             custom: [&block, &water, &fire],

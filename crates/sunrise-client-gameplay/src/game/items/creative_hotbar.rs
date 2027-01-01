@@ -72,18 +72,23 @@ impl ClientGame<'_> {
     /// each of its nine slots at once (`handleCreativeModeItemAdd`, changed or
     /// not), so a drop later in the tick drops what the server now holds; save
     /// stores the hotbar and says so on the action bar.
-    pub(in crate::game::client_side) fn hotbar_load_or_save(&mut self, index: usize, load: bool) {
+    pub(in crate::game::client_side) fn hotbar_load_or_save(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        index: usize,
+        load: bool,
+    ) {
         let path = sunrise_gameplay_common::game::options_path().with_file_name("hotbar.nbt");
         let known = |id: &str| self.items().get(id).is_some();
         let mut rows = hotbar::load(&path, &known);
         if load {
             for (slot, stack) in rows[index].iter().enumerate() {
-                self.common.inventory[slot] = stack.clone();
-                self.remote_creative_slot_add(slot);
+                lp.common.pl.inventory[slot] = stack.clone();
+                self.remote_creative_slot_add(lp, slot);
             }
             return;
         }
-        rows[index] = self.common.inventory[..hotbar::SIZE].to_vec();
+        rows[index] = lp.common.pl.inventory[..hotbar::SIZE].to_vec();
         if let Err(e) = hotbar::save(&path, &rows, self.items()) {
             // saveHotbar sets the message inside its try, so a failed save says nothing.
             log::warn!("the creative hotbar was not saved: {e}");

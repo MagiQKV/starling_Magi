@@ -48,86 +48,164 @@ impl DamagePost {
     }
 }
 
-/// A level's random and attachments, taken out of its world while the world is read
-/// elsewhere (the mob tick), and put back after.
+/// A level's random (lent, no placeholder) and attachments, out of its world while the world is read elsewhere.
 pub struct LentLevel {
-    random: sunrise_core::random::LegacyRandom,
+    random: crate::world::loan::RandomLoan,
     attachments: sunrise_mod_runtime::attachments::Attachments,
-    attachment_syncs: crate::fast_hash::FxHashSet<sunrise_mod_runtime::attachments::Holder>,
+    attachment_syncs: crate::fast_hash::FxHashSet<sunrise_mod_runtime::attachments::Holder>, // LOOKUP
 }
 impl LentLevel {
-    /// Take `world`'s random and attachments: until [`Self::give_back`] the world has a
-    /// placeholder random and none.
-    pub fn take(world: &mut crate::world::World) -> Self {
-        Self {
-            random: std::mem::replace(
-                &mut *world.random,
-                sunrise_core::random::LegacyRandom::new(0),
-            ),
+    /// Lend `world`'s random and take its attachments; refused, with nothing taken, while its random is lent.
+    pub fn take(
+        world: &mut crate::world::World,
+    ) -> std::result::Result<Self, crate::world::loan::LendRefusal> {
+        let random = crate::world::loan::RandomLoan::lend_from(&mut world.random)?;
+        Ok(Self {
+            random,
             attachments: std::mem::take(&mut world.attachments),
             attachment_syncs: std::mem::take(&mut world.attachment_syncs),
+        })
+    }
+    /// Put them back into `world`, the random first: a refusal writes nothing and returns the whole carrier.
+    #[allow(clippy::result_large_err)] // the refusal returns the whole carrier; callers in other crates match it by value
+    pub fn give_back(
+        self,
+        world: &mut crate::world::World,
+    ) -> std::result::Result<(), crate::world::loan::SettleRefusal<Self>> {
+        let Self {
+            random,
+            attachments,
+            attachment_syncs,
+        } = self;
+        match random.settle_into(&mut world.random) {
+            Ok(()) => {
+                world.attachments = attachments;
+                world.attachment_syncs = attachment_syncs;
+                Ok(())
+            }
+            Err(refusal) => Err(crate::world::loan::SettleRefusal {
+                reason: refusal.reason,
+                loan: Self {
+                    random: refusal.loan,
+                    attachments,
+                    attachment_syncs,
+                },
+            }),
         }
     }
-    /// Put them back into `world`.
-    pub fn give_back(self, world: &mut crate::world::World) {
-        *world.random = self.random;
-        world.attachments = self.attachments;
-        world.attachment_syncs = self.attachment_syncs;
-    }
 }
-/// `Entity.isInvulnerableTo` asked outside a hit (a mod goal's or an entity handle's query):
-/// the hook's answer over `vanilla`, or `vanilla` without a listener. The world is only read,
-/// and the hook's level host reads no random or attachments, so the level lends empty ones.
+/// `Entity.isInvulnerableTo` outside a hit: the hook's answer over `vanilla` on a read-only level with no random.
 pub fn query_invulnerability(
     world: &crate::world::World,
+    game_time: i64,
     registry: &sunrise_world::registry::BlockRegistry,
     tags: Option<&crate::items::Items>,
     block_registries: Option<&crate::command::args::Registries>,
     hooks: &DamageHooks,
+    damage_tags: &sunrise_game_data::tags::TagGeneration,
+    rides: &dyn crate::mobs::MobRides,
     hurting: Hurting<'_>,
     vanilla: bool,
 ) -> bool {
     let Some(hook) = hooks.invulnerable else {
         return vanilla;
     };
-    let mut unread = LentLevel {
-        random: sunrise_core::random::LegacyRandom::new(0),
-        attachments: Default::default(),
-        attachment_syncs: Default::default(),
+    let mut attachments = Default::default();
+    let mut attachment_syncs = Default::default();
+    let held = HeldLevel {
+        shape: world.shape,
+        chunks: &world.chunks,
+        air: world.air,
+        random: None,
+        attachments: &mut attachments,
+        attachment_syncs: &mut attachment_syncs,
     };
     hook(
-        DamageLevel::lent(world, registry, &mut unread, tags, block_registries, hooks),
+        DamageLevel::assemble(
+            held,
+            game_time,
+            registry,
+            tags,
+            block_registries,
+            hooks,
+            damage_tags,
+            rides,
+        ),
         hurting,
         vanilla,
     )
 }
 /// An empty level for tests and probes of hits: an air-only world whose random is seeded
 /// with `seed`.
+#[cfg(any(test, feature = "test-support"))]
 pub struct TestLevel {
     hooks: DamageHooks,
     world: crate::world::World,
     registry: sunrise_world::registry::BlockRegistry,
+    damage_tags: sunrise_game_data::tags::TagGeneration,
+    items: Option<crate::items::Items>,
 }
+#[cfg(any(test, feature = "test-support"))]
 impl TestLevel {
+    /// Its hits read the built-in damage types' vanilla combat tags.
     pub fn new(seed: i64) -> Self {
         Self::with_hooks(seed, DamageHooks::NONE)
     }
     /// [`Self::new`] whose hits run `hooks`.
     pub fn with_hooks(seed: i64, hooks: DamageHooks) -> Self {
+        Self::with_hooks_and_tags(
+            seed,
+            hooks,
+            sunrise_entity_data::damage::test_generation(&[]),
+        )
+    }
+    /// [`Self::new`] whose damage type tags `damage_tags` publishes.
+    pub fn with_damage_tags(
+        seed: i64,
+        damage_tags: sunrise_game_data::tags::TagGeneration,
+    ) -> Self {
+        Self::with_hooks_and_tags(seed, DamageHooks::NONE, damage_tags)
+    }
+    /// [`Self::with_hooks`] whose damage type tags `damage_tags` publishes.
+    pub fn with_hooks_and_tags(
+        seed: i64,
+        hooks: DamageHooks,
+        damage_tags: sunrise_game_data::tags::TagGeneration,
+    ) -> Self {
         let facts =
             br#"{"defaults":{"minecraft:air":0},"states":[["air",true,false,"","minecraft:air"]]}"#;
         Self {
             hooks,
             world: crate::world::World::new(sunrise_world::registry::BlockStateId(0), seed),
             registry: sunrise_world::registry::BlockRegistry::from_facts_json(&facts[..]).unwrap(),
+            damage_tags,
+            items: None,
         }
     }
+    /// [`Self::level`] also lends `items` for protection and tag reads.
+    pub fn with_items(mut self, items: crate::items::Items) -> Self {
+        self.items = Some(items);
+        self
+    }
     pub fn level(&mut self) -> DamageLevel<'_> {
-        DamageLevel::of(&mut self.world, &self.registry, None, None, &self.hooks)
+        DamageLevel::of(
+            &mut self.world,
+            0,
+            &self.registry,
+            self.items.as_ref(),
+            None,
+            &self.hooks,
+            &self.damage_tags,
+            &crate::mobs::EmptyRides,
+        )
+    }
+    /// The tag generation this level's hits read damage type tags from.
+    pub fn damage_tags(&self) -> &sunrise_game_data::tags::TagGeneration {
+        &self.damage_tags
     }
     /// The level's random, for a probe that draws from it outside a hit.
-    pub fn random(&mut self) -> &mut sunrise_core::random::LegacyRandom {
-        &mut self.world.random
+    pub fn random(&mut self) -> &mut sunrise_core::random::LevelRandom {
+        self.world.random.get_mut()
     }
 }
 /// A knockback's strength and direction, as `LivingEntity.knockback` has them

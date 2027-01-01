@@ -13,6 +13,7 @@ impl crate::game::ServerGame<'_> {
     /// the hand it was asked about is refused and undone, never re-decided.
     pub fn player_empty_contents(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &ItemStack,
         target: [i32; 3],
         hit: &Hit,
@@ -31,21 +32,23 @@ impl crate::game::ServerGame<'_> {
             return None;
         }
         // The decision's preconditions: the hand's slot and its whole stack.
-        let slot = self.common.held_slot();
-        let held = self.common.stack_in(slot).cloned();
-        let used = self.storage_transaction(|game, _| {
-            match game.native_empty_contents_event(pos, Some((clicked, face)), stack) {
+        let slot = self.common.held_slot(&lp.common);
+        let held = self.common.stack_in(&lp.common, slot).cloned();
+        let used = self.storage_transaction(lp, |game, lp, _| {
+            match game.native_empty_contents_event(lp, pos, Some((clicked, face)), stack) {
                 None => return Ok(None),
                 Some(false) => return Ok(Some(UseResult::Fail)),
                 Some(true) => {}
             }
-            if game.held_slot() != slot || game.stack_in(slot) != held.as_ref() {
+            if game.held_slot(&lp.common) != slot
+                || game.stack_in(&lp.common, slot) != held.as_ref()
+            {
                 return Err(());
             }
-            game.trigger_block("minecraft:placed_block", target, stack);
+            game.trigger_block(lp, "minecraft:placed_block", target, stack);
             // `BucketItem.getEmptySuccessItem`: the empty bucket, kept full in creative.
-            if !game.creative {
-                *game.held_mut() = Some(ItemStack::new("minecraft:bucket", 1));
+            if !lp.common.pl.creative {
+                *game.held_mut(&mut lp.common) = Some(ItemStack::new("minecraft:bucket", 1));
             }
             Ok(Some(UseResult::Success { swing: true }))
         });
@@ -55,8 +58,12 @@ impl crate::game::ServerGame<'_> {
     /// `BucketItem.emptyContents` plays `playSound(player, …)`: a guest's own client already
     /// played the empty or evaporate `sound` from its prediction (#4684), so those go to the
     /// guest's own list instead of being sent back to them.
-    pub(in crate::game::server_side) fn keep_guest_bucket_sounds(&mut self, sound: &str) {
-        if self.server.lan_acting.is_none() {
+    pub(in crate::game::server_side) fn keep_guest_bucket_sounds(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        sound: &str,
+    ) {
+        if self.server.players.actor_conn().is_none() {
             return;
         }
         if !self.server.audio_capture_active {
@@ -67,7 +74,7 @@ impl crate::game::ServerGame<'_> {
         for entry in std::mem::take(&mut self.server.pending_sounds) {
             let name = entry.event.trim_start_matches("minecraft:");
             if name == want || name == "block.fire.extinguish" {
-                self.server.guest_player_sounds.push((
+                lp.pl.out.player_sounds.push((
                     entry.event,
                     entry.position,
                     entry.volume,

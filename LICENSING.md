@@ -1,6 +1,6 @@
 # Licensing FAQ
 
-Sunrise's code is under the licence in [LICENSE](LICENSE): the PolyForm Shield License 1.0.0 with the Sunrise
+Sunrise's code is under the licence in [LICENSE](LICENSES/Sunrise-PolyForm-Shield.txt): the PolyForm Shield License 1.0.0 with the Sunrise
 Additional Terms 1.0 above it. This page explains it in plain words; it isn't part of the licence, and where they
 differ, the licence decides.
 
@@ -42,7 +42,7 @@ a fork tuned for older hardware), as long as:
 - **It's marked unofficial**: say it's based on Sunrise and link to it. A name containing "Sunrise" is fine with
   "unofficial" beside it. Don't use Sunrise's logo or its sign-in, update, telemetry or signing services.
 
-[LICENSE](LICENSE) has the exact conditions. Sunrise itself follows the same rules.
+[LICENSE](LICENSES/Sunrise-PolyForm-Shield.txt) has the exact conditions. Sunrise itself follows the same rules.
 
 ## What isn't allowed
 
@@ -60,4 +60,4 @@ product uses.
   wording clearer or add permissions, and can never allow a closed or monetized competing product or give
   anyone special rights; you may use any later version.
 - **When you share Sunrise**, pass on the licence (or its URL) and the `Required Notice:` line at the top of
-  [LICENSE](LICENSE).
+  [LICENSE](LICENSES/Sunrise-PolyForm-Shield.txt).

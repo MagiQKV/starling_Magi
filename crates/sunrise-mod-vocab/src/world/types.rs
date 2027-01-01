@@ -48,7 +48,7 @@ pub struct IntGameRuleKey(pub(crate) u32);
 pub struct FluidKey(pub(crate) u32);
 
 impl FluidKey {
-    /// Whether this fluid is in `tag` (`FluidState.is(TagKey)`), over `tags`'s current
+    /// Whether this fluid is in `tag` (`FluidState::is(TagKey)`), over `tags`'s current
     /// authoritative snapshot. An unknown tag is `Some(false)`; unavailable tags or mappings
     /// return `None`.
     pub fn is_in_tag(self, tags: &dyn Tags, tag: TagKey<FluidKey>) -> Option<bool> {
@@ -189,7 +189,7 @@ impl FluidState {
     pub fn is_source(self) -> bool {
         self.source
     }
-    /// Whether this state's fluid is in `tag` (`FluidState.is(TagKey)`), delegating through
+    /// Whether this state's fluid is in `tag` (`FluidState::is(TagKey)`), delegating through
     /// `self.fluid`. An unknown tag is `Some(false)`; unavailable tags or mappings return
     /// `None`.
     pub fn is_in_tag(self, tags: &dyn Tags, tag: TagKey<FluidKey>) -> Option<bool> {
@@ -920,12 +920,14 @@ impl crate::NoBackend for ResistanceCellsError {
 #[non_exhaustive]
 #[derive(sunrise_mod_api_macros::Wire)]
 pub enum ExplosionDestroyError {
-    /// A stale level, or one not in place; a stale source or one in another level; a client.
+    /// A stale level; a stale source or one in another level; a client.
     Unavailable,
     /// A centre or radius that isn't finite.
     InvalidBlast,
     /// A host without a game.
     NoGame,
+    /// An open transaction holds state the blast could touch; nothing was destroyed.
+    Unsettled,
 }
 
 impl crate::NoBackend for ExplosionDestroyError {
@@ -1466,7 +1468,7 @@ pub enum ClipFluid {
     SourceOnly,
     /// `ANY`: stop at every non-empty fluid (`!FluidState.isEmpty`), including waterlogged blocks.
     Any,
-    /// `WATER`: stop at fluids in the `minecraft:water` fluid tag (`FluidState.is(FluidTags.WATER)`), including tagged mod fluids and waterlogged blocks.
+    /// `WATER`: stop at fluids in the `minecraft:water` fluid tag (`FluidState::is(FluidTags.WATER)`), including tagged mod fluids and waterlogged blocks.
     Water,
 }
 
@@ -1999,6 +2001,15 @@ pub trait LevelHost {
     ) -> Result<crate::AttachmentBatch, crate::PartStateError> {
         Err(crate::PartStateError::Stale)
     }
+    /// Validates `entity` against this level's identity and live block-entity generation without snapshotting attachments.
+    // hidden: typed BlockEntityPartState write holder validation.
+    #[doc(hidden)]
+    fn block_entity_part_holder(
+        &self,
+        _entity: crate::BlockEntityRef,
+    ) -> Result<crate::Holder, crate::PartStateError> {
+        Err(crate::PartStateError::Stale)
+    }
     /// Read this level's copy of a block entity's saved data without identity or position
     /// metadata. This never loads chunks or opens loot containers. A mod holder
     /// without declared inventory slots exposes saved `Items` as mod-owned NBT
@@ -2119,6 +2130,10 @@ pub trait LevelHost {
     fn dimension(&self) -> Option<DimensionKey> {
         None
     }
+    /// Shared server game time (`Level.getGameTime`), or `None` in callbacks whose level view has no world time (friction and hit hooks).
+    fn game_time(&self) -> Option<i64> {
+        None
+    }
     /// `LevelReader.enabledFeatures`: the feature flags the world enables.
     fn enabled_features(&self) -> FeatureFlags {
         unimplemented!("LevelHost::enabled_features")
@@ -2200,9 +2215,8 @@ pub trait LevelRandomHost: LevelHost {
     }
     /// Lend the level's live random stream to `draw` for this call by using
     /// [`RandomDraw::run`]. A host that cannot lend the stream declines by not running it,
-    /// as the default implementation does. Draws advance the live stream directly and are
-    /// not rolled back on panic/unwind or transaction abort, matching vanilla
-    /// `Level.getRandom()`.
+    /// as the default implementation does. Draws advance the live stream of the level the host
+    /// writes; a transaction abort restores that stream to where it stood before its first draw.
     ///
     /// Listeners request a draw with `host.with_random(|rng| rng.next_int_bound(bound))`.
     fn lend_random(&mut self, _draw: RandomDraw<'_>) {}
@@ -2222,7 +2236,7 @@ pub trait LevelRandomHost: LevelHost {
 /// fangs, a wither skull, a thrown trident or a wind charge, the igniter or owner of an
 /// explosion, and a pufferfish stinging a mob inside its own tick. A guest that is not in place
 /// is lent from its hub record, for its reads only (no random, no sound); the integrated owner
-/// displaced by another player's turn is not lent. Other damage lends none: damage with no
+/// suspended by another player's turn is not lent. Other damage lends none: damage with no
 /// causing entity (environment, fall, fire, drowning) and the sites that do not lend theirs (a
 /// thrown potion's or an effect cloud's owner, among others). When the victim caused its own
 /// hit (a player's own TNT hurting that player), the source names the victim and nothing else is
@@ -2326,6 +2340,65 @@ pub trait LevelTicksHost: LevelHost {
 
 /// Mutable level services, like vanilla's `ServerLevel`.
 pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
+    /// Emit a gameplay event in this level, using the same position, source and affected-state
+    /// validation and dispatch as `LevelRef::game_event`. Returns false if rejected or on a client.
+    fn game_event(
+        &mut self,
+        _event: &str,
+        _at: [f64; 3],
+        _context: crate::GameEventContext,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::game_event")
+    }
+    /// Visit the non-player entities in this level's entity store whose boxes meet the box, in
+    /// `LevelRef::visit_entities_in` order (players are not included, since they do not have
+    /// entity-store boxes). Return `Break` from the visitor to stop; the
+    /// result is `Ok(Break(()))` for an early stop and `Ok(Continue(()))` otherwise. The visitor
+    /// only reads, so collect the handles and write after the visit returns. Non-finite bounds and
+    /// a client's level return [`LevelReadError::Unavailable`](crate::LevelReadError::Unavailable)
+    /// without calling it.
+    fn visit_entities_in(
+        &self,
+        _min: [f64; 3],
+        _max: [f64; 3],
+        _visit: &mut dyn FnMut(crate::EntityRef) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, crate::LevelReadError> {
+        unimplemented!("LevelWriteHost::visit_entities_in")
+    }
+    /// Teleport an entity in its own level to `pos`, as `/tp` does and the host's
+    /// `entity_teleport_to` does: a rider gets off and its passengers go with it, and `rotation`
+    /// (yaw, pitch in degrees) also turns it. The move is queued, never made during the call: inside
+    /// a transaction, as through its journal, it runs at the outermost commit and an abort drops it,
+    /// so reads before then see the entity where it was. From a block hook that writes the level
+    /// directly (`random_tick`, `scheduled_tick`, `neighbor_changed` and the like) with no
+    /// transaction open, it runs when the batch of block updates the hook ran in has finished, not at
+    /// the call. True means accepted, and a refusal on
+    /// running (a stale handle, a position outside the world's bounds or an entity `/tp` cannot
+    /// place) is only logged. False off an authoritative server, for a handle of another open, or a
+    /// non-finite place or rotation.
+    fn entity_teleport_to(
+        &mut self,
+        _entity: crate::EntityRef,
+        _pos: [f64; 3],
+        _rotation: Option<[f32; 2]>,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::entity_teleport_to")
+    }
+    /// Teleport an entity to `pos` in `dimension` with its motion kept, as
+    /// the host's `entity_teleport_to_level` does. A move to the entity's own level is
+    /// `entity_teleport_to`; a move to another follows the server's usual transfer timing. Like
+    /// `entity_teleport_to`, it is queued, dropped with an aborted transaction, and true means
+    /// accepted.
+    fn entity_teleport_to_level(
+        &mut self,
+        _entity: crate::EntityRef,
+        _dimension: &str,
+        _pos: [f64; 3],
+        _rotation: Option<[f32; 2]>,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::entity_teleport_to_level")
+    }
+
     /// Replace the block at `pos` with `state` through `Level.setBlock(pos, state, flags)`, as
     /// `LevelRef::set_block` does: the old block's block entity goes and the new block's is
     /// created in the write, its neighbour and shape updates run per `flags`, and its level events
@@ -2339,6 +2412,12 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     /// Remove a block through `Level.removeBlock`, preserving its fluid. `moved` marks a piston move.
     fn remove_block(&mut self, _pos: [i32; 3], _moved: bool) -> bool {
         unimplemented!("LevelWriteHost::remove_block")
+    }
+    /// Break a block through `Level.destroyBlock`, preserving its fluid and emitting its
+    /// break effects. Roll block loot when `drop` is true, with no breaking entity or tool.
+    /// Returns false if the block cannot be broken or the host is not authoritative.
+    fn destroy_block(&mut self, _pos: [i32; 3], _drop: bool) -> bool {
+        unimplemented!("LevelWriteHost::destroy_block")
     }
     /// Change a block property through `Level.setBlock` with [`BlockUpdateFlags`], preserving its block entity.
     fn set_block_property(
@@ -2388,6 +2467,41 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     /// `LevelRef::level_event` takes the same `id` and `data`.
     fn level_event(&mut self, _id: i32, _pos: [i32; 3], _data: i32) -> bool {
         unimplemented!("LevelWriteHost::level_event")
+    }
+    /// `BonemealableBlock.isValidBonemealTarget` at `pos`, a mod's `is_valid_bonemeal_target` answer first; false for an unloaded position or a block that takes no bone meal. Changes nothing.
+    fn is_valid_bonemeal_target(&mut self, _pos: [i32; 3]) -> bool {
+        unimplemented!("LevelWriteHost::is_valid_bonemeal_target")
+    }
+    /// `performBonemeal` at `pos` with no validity check, `isBonemealSuccess` roll or level event 1505 (ask `is_valid_bonemeal_target` first). A block subscribing both bonemeal Parts grows through `perform_bonemeal`, any other through its template. True when a grower ran; false with none or only disabled/panicked ones, off an authoritative server, for an unloaded position, when re-entering a position already growing or nesting too deep, and inside a transaction.
+    fn perform_bonemeal(&mut self, _pos: [i32; 3]) -> bool {
+        unimplemented!("LevelWriteHost::perform_bonemeal")
+    }
+    /// `Block.pushEntitiesUp(oldState, newState, level, pos)`: lifts everything standing in the
+    /// part of the block at `pos` that `new_state` adds over `old_state` (a 15/16 farmland or
+    /// path turning into a full block adds the top 1/16) onto the new block's top: players,
+    /// guests and other entities alike, while a rider stays in its vehicle and moves with it.
+    ///
+    /// Call it right BEFORE the [`set_block`](Self::set_block) that makes the change, naming the
+    /// state the block has now and the state the write gives it, exactly as vanilla's
+    /// `Block.pushEntitiesUp(old, new, ...)` runs before `setBlock`, and as the engine's own
+    /// farmland and path block does when it turns to dirt (`FarmBlock.turnToDirt`). The push is
+    /// queued, not run here: it runs after the block write that follows has been applied. Both
+    /// states are kept from this call, so a later write at `pos` (back to `old_state`, say) does
+    /// not cancel the lift, and two states of the same shape move nothing.
+    ///
+    /// Inside an open transaction the push runs at the outermost commit, in call order with the
+    /// other deferred effects, and is discarded on abort; otherwise it runs when the write that
+    /// runs the hook is done, with the write's own level events, in order.
+    ///
+    /// True when the push was queued; false off an authoritative server, for a position that is
+    /// not loaded or outside the build height, or a state the game does not know.
+    fn push_entities_up(
+        &mut self,
+        _pos: [i32; 3],
+        _old_state: BlockState,
+        _new_state: BlockState,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::push_entities_up")
     }
 }
 

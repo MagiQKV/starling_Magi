@@ -1,12 +1,11 @@
 //! Live candidate backing the items loot evaluator without whole-stack cloning or
-//! detached `LootStack` snapshots.
-use crate::items::{DYNAMIC, ItemStack, Items, prototypes_of};
+//! detached stack snapshots.
+use crate::items::{ItemStack, Items, prototypes_of};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use sunrise_core::nbt::Tag;
 use sunrise_world::loot::{
-    ApiExplorationMap, ExplorationMap, LootExplorationView, LootListAccess, LootStackAccess,
-    LootStackEditAccess, LootToolAccess,
+    ApiExplorationMap, LootExplorationView, LootStackAccess, LootStackEditAccess, LootToolAccess,
 };
 
 /// One live candidate in the items loot evaluator.
@@ -17,12 +16,12 @@ use sunrise_world::loot::{
 /// Intermediate signed count/damage, map/exploration flags, and ordered component
 /// edits stay live across consecutive custom functions and global loot modifiers.
 #[derive(Clone, Debug)]
-pub(crate) struct LootCandidate {
+pub struct LootCandidate {
     stack: ItemStack,
     count: i32,
     damage: i32,
     map: bool,
-    exploration: Option<Box<ExplorationMap>>,
+    exploration: Option<Box<ApiExplorationMap>>,
     ominous_amplifier: Option<i32>,
     enchantments: OnceLock<Vec<(String, i32)>>,
     stew_effects: OnceLock<Vec<(String, i32)>>,
@@ -67,38 +66,8 @@ impl LootCandidate {
         candidate
     }
 
-    pub(crate) fn from_loot_stack(value: &sunrise_world::loot::LootStack) -> ItemStack {
-        let mut candidate = Self::from_item(value.item.as_str(), value.count);
-        if value.damage != 0 {
-            candidate.set_damage(value.damage);
-        }
-        if !value.enchantments.is_empty() {
-            candidate.set_enchantments(value.enchantments.clone());
-        }
-        if value.potion.is_some() {
-            candidate.set_potion_id(value.potion.clone());
-        }
-        if value.ominous_amplifier.is_some() {
-            candidate.set_ominous_amplifier(value.ominous_amplifier);
-        }
-        if !value.stew_effects.is_empty() {
-            candidate.set_stew_effects(value.stew_effects.clone());
-        }
-        if !value.names.is_empty() {
-            candidate.set_names_values(value.names.clone());
-        }
-        if !value.components.is_empty() {
-            candidate.set_components(value.components.clone());
-        }
-        candidate.into_item_stack_with(&|_, _| None)
-    }
-
     pub(crate) fn item(&self) -> &str {
         &self.stack.item
-    }
-
-    pub(crate) fn is_dynamic_marker(&self) -> bool {
-        self.stack.item.starts_with(DYNAMIC)
     }
 
     pub(crate) fn count(&self) -> i32 {
@@ -110,67 +79,27 @@ impl LootCandidate {
         self.stack.count = count.max(0) as u32;
     }
 
-    /// Run a vanilla edit on the resident stack once it has the correct removal
-    /// markers, preserving signed count/damage when vanilla leaves them unchanged.
-    pub(crate) fn with_resident_mut<T>(
-        &mut self,
-        items: &Items,
-        edit: impl FnOnce(&mut ItemStack) -> T,
-    ) -> T {
-        self.resolve_component_removals(&prototypes_of(items));
-        let flushed_count = self.stack.count;
-        let flushed_damage = self.stack.damage;
-        let prev_count = self.count;
-        let prev_damage = self.damage;
-        let result = edit(&mut self.stack);
-        if self.stack.count != flushed_count {
-            self.count = self.stack.count as i32;
-        } else {
-            self.count = prev_count;
-        }
-        if self.stack.damage != flushed_damage {
-            self.damage = self.stack.damage as i32;
-        } else {
-            self.damage = prev_damage;
-        }
-        self.ominous_amplifier = self
-            .stack
-            .data()
-            .and_then(|d| d.ominous_amplifier)
-            .map(i32::from);
-        self.enchantments.take();
-        self.stew_effects.take();
-        self.components.take();
-        self.removals.clear();
-        result
-    }
-
     pub(crate) fn max_stack(&mut self, items: &Items) -> i32 {
         self.resolve_component_removals(&prototypes_of(items));
         crate::bundle::max_stack(items, &self.stack) as i32
     }
 
-    pub(crate) fn split_into(mut self, items: &Items, out: &mut Vec<Self>) {
-        if self.count <= 1 || self.is_dynamic_marker() {
-            out.push(self);
-            return;
+    /// `max_stack` for a shared borrow: pending removal markers resolve on a copy.
+    pub(crate) fn max_stack_view(&self, items: &Items) -> i32 {
+        if self.removals.is_empty() && !self.component_edited {
+            return crate::bundle::max_stack(items, &self.stack) as i32;
         }
-        let max = self.max_stack(items).max(1);
-        if self.count <= max {
-            out.push(self);
-            return;
-        }
-        let mut remaining = self.count;
-        while remaining > max {
-            let mut part = self.clone();
-            part.count = max;
-            part.stack.count = max as u32;
-            out.push(part);
-            remaining -= max;
-        }
-        self.count = remaining;
-        self.stack.count = remaining as u32;
-        out.push(self);
+        self.clone().max_stack(items)
+    }
+
+    /// `ItemStack.split(at)`: the head takes `at`, the tail keeps the rest.
+    pub(crate) fn split_at(mut self, at: i32) -> (Self, Self) {
+        let mut head = self.clone();
+        head.count = at;
+        head.stack.count = at.max(0) as u32;
+        self.count = self.count.saturating_sub(at);
+        self.stack.count = self.count.max(0) as u32;
+        (head, self)
     }
 
     pub(crate) fn into_item_stack(self, items: &Items) -> ItemStack {
@@ -496,15 +425,7 @@ impl LootStackEditAccess for LootCandidate {
     }
 
     fn set_exploration(&mut self, exploration: Option<ApiExplorationMap>) {
-        self.exploration = exploration.map(|map| {
-            Box::new(ExplorationMap {
-                destination: map.destination,
-                decoration: map.decoration,
-                zoom: map.zoom,
-                search_radius: map.search_radius,
-                skip_existing_chunks: map.skip_existing_chunks,
-            })
-        });
+        self.exploration = exploration.map(Box::new);
     }
 
     fn push_enchantment(&mut self, id: String, level: i32) {
@@ -643,89 +564,5 @@ impl LootStackEditAccess for LootCandidate {
             .cloned()
             .collect();
         self.set_components(retained);
-    }
-}
-
-/// Items-owned backing for the evaluator's live output list.
-pub(crate) struct LootCandidates(pub(crate) Vec<LootCandidate>);
-
-impl LootListAccess for LootCandidates {
-    fn accepts_component(&self, id: &str, value: &Tag) -> bool {
-        component_payload_ok(id, value)
-    }
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn get(&self, index: usize) -> Option<&dyn LootStackAccess> {
-        self.0
-            .as_slice()
-            .get(index)
-            .map(|stack| stack as &dyn LootStackAccess)
-    }
-
-    fn get_mut(&mut self, index: usize) -> Option<&mut dyn LootStackEditAccess> {
-        self.0
-            .as_mut_slice()
-            .get_mut(index)
-            .map(|stack| stack as &mut dyn LootStackEditAccess)
-    }
-
-    fn push_empty(&mut self, item_id: &str) -> &mut dyn LootStackEditAccess {
-        self.0.push(LootCandidate::from_item(item_id, 1));
-        self.0.last_mut().expect("just pushed")
-    }
-
-    fn insert_empty(
-        &mut self,
-        index: usize,
-        item_id: &str,
-    ) -> Option<&mut dyn LootStackEditAccess> {
-        if index > self.len() {
-            return None;
-        }
-        self.0.insert(index, LootCandidate::from_item(item_id, 1));
-        Some(&mut self.0[index])
-    }
-
-    fn remove(&mut self, index: usize) -> bool {
-        if index >= self.len() {
-            return false;
-        }
-        self.0.remove(index);
-        true
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    fn truncate(&mut self, len: usize) {
-        self.0.truncate(len);
-    }
-
-    fn swap(&mut self, a: usize, b: usize) -> bool {
-        if a >= self.len() || b >= self.len() {
-            return false;
-        }
-        self.0.as_mut_slice().swap(a, b);
-        true
-    }
-
-    fn reverse(&mut self) {
-        self.0.as_mut_slice().reverse();
-    }
-
-    fn reorder(&mut self, from: usize, to: usize) -> bool {
-        if from >= self.len() || to >= self.len() {
-            return false;
-        }
-        match from.cmp(&to) {
-            std::cmp::Ordering::Less => self.0[from..=to].rotate_left(1),
-            std::cmp::Ordering::Greater => self.0[to..=from].rotate_right(1),
-            std::cmp::Ordering::Equal => {}
-        }
-        true
     }
 }

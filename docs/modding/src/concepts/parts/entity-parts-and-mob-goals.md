@@ -26,6 +26,33 @@ and never ask this hook. Server interaction checks remain reach-only.
 The existing family traversal order is retained; exact vanilla section and
 within-section insertion ordering is a separate engine correction.
 
+## Entity events of a thrown type
+
+`handle_entity_event` is vanilla's `Entity.handleEntityEvent` for a content mod's thrown
+projectile, on the client. Attach an `EntityPart` to the thrown type, draw from `event.random`,
+take item crumbs from `host.item_particle_options` and spawn each with `host.add_particle`.
+`Flow::Cancel` takes the event: event 3's eight crumbs at rest are not spawned. `Flow::Continue`
+leaves the game's handling.
+
+```rust,ignore
+fn handle_entity_event(&self, event: &mut HandleEntityEventEvent<'_>) -> Flow {
+    if event.id != 3 {
+        return Flow::Continue;
+    }
+    let (Some(at), Some(stack)) = (event.subject.with_view(|e| e.position()), event.stack) else {
+        return Flow::Continue;
+    };
+    let Some(crumb) = event.subject.host().item_particle_options(stack) else {
+        return Flow::Continue;
+    };
+    for _ in 0..12 {
+        let velocity = std::array::from_fn(|_| (f64::from(event.random.next_float()) - 0.5) * 0.08);
+        event.subject.host().add_particle(&crumb, at, velocity);
+    }
+    Flow::Cancel
+}
+```
+
 ## Entity tags
 
 On the server, `entity.tags(host)` lends an `EntityTags<'_>` view of the entity's scoreboard
@@ -35,7 +62,7 @@ gives `None`. A goal can read its own mob's tags and the tags of other live mobs
 
 Use `entity.tags(host).is_some_and(|tags| tags.contains("mymod:marked"))` for an exact match
 without allocating. View equality compares exact UTF-16 tag membership, ignoring order and
-repeated entries. `tags.iter_utf16()` still yields tags in saved order, so use
+repeated entries. `tags.iter_utf16()` yields tags in the tag set's own traversal order (not the order they were added), so use
 `a.iter_utf16().eq(b.iter_utf16())` when the order matters. To keep the old `Vec<String>`
 equality, including replacement characters for unpaired surrogates, compare
 `a.iter_utf16().map(String::from_utf16_lossy).eq(b.iter_utf16().map(String::from_utf16_lossy))`.
@@ -190,6 +217,15 @@ Both hooks run on both sides, as `ShearsItem.interactLivingEntity` does: their f
 negative amounts repair. It returns the pre-shrink stack only on break, and `None` when
 nothing breaks or the entity or slot is unavailable. Creative players' equipment is
 exempt. The operation does not fire equip effects.
+
+Vanilla mobs do not wear out their head, chest, leg or foot armor. For a mob that should,
+`living.hurt_armor(host, damage_type, damage, slots)` wears the listed pieces as
+`LivingEntity.doHurtEquipment` does for a player: `damage` is the hit before armor absorbed
+any, a `#minecraft:bypasses_armor` type wears nothing, and `armor_hurt` hears the pieces and
+may change or cancel the wear. Call it once for a hit the mob took, from code that holds a
+`ServerHost` such as a command executor, with `&[Head, Chest, Legs, Feet]`. It returns `false`
+inside a transaction, because a worn-out piece cannot be taken back, and from an `armor_hurt`
+listener, which changes the wear through `new_damage` instead.
 
 `mob.set_wanted_position(host, [x, y, z], speed)` writes `MoveControl` directly,
 without pathfinding or requiring loaded terrain. `wanted_position(host)` and

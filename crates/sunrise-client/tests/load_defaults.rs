@@ -15,14 +15,52 @@ use sunrise_client_lib::{
     hud::Rect,
     item_render::{ItemRenderer, NoHost},
 };
+use sunrise_core::identifier::Identifier;
 use sunrise_world::{
     item_defaults::ItemData,
-    loot::{LootData, PackOverlay},
+    loot::{
+        LootData, PackOverlay,
+        bind::{GenerationSources, LootRegistry},
+        kinds::RegistryKind,
+    },
     native_load_context::{DataLoadOrigin, LoadContext, LoadInputs},
     native_load_hooks::{self, NativeLoadHooks},
+    rows::{RegistryRows, RowRegistry},
 };
 
 static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+struct NoSources;
+
+impl RegistryRows for NoSources {
+    fn row(&self, _: RowRegistry, _: &Identifier) -> Option<u32> {
+        None
+    }
+    fn has_tag(&self, _: RowRegistry, _: &Identifier, _: u32) -> bool {
+        false
+    }
+}
+
+impl GenerationSources for NoSources {
+    fn rows(&self) -> &dyn RegistryRows {
+        self
+    }
+    fn has_entry(&self, _: RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+    fn has_tag(&self, _: RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+    fn has_row_tag(&self, _: RowRegistry, _: &Identifier) -> bool {
+        false
+    }
+    fn has_param_set(&self, _: &Identifier) -> bool {
+        false
+    }
+    fn registered(&self) -> Option<&dyn LootRegistry> {
+        None
+    }
+}
 
 /// The producer fires once; gameplay/enchantment metadata, both render loaders,
 /// banners, loot and the content handshake borrow its published snapshot.
@@ -79,6 +117,7 @@ fn default_components_reader_baseline() -> client::Result<()> {
                     CALLS.fetch_add(1, Ordering::Relaxed);
                 }
             },
+            loot_registry: || None,
         })
         .is_ok()
     );
@@ -111,7 +150,7 @@ fn default_components_reader_baseline() -> client::Result<()> {
         &item_data,
     )?;
     let _banners = client::banner::Banners::load(&root, defaults);
-    let _loot = LootData::load(&root, &PackOverlay::NONE, defaults)?;
+    let _loot = LootData::load(&root, &PackOverlay::NONE, defaults, |_| {}, &NoSources)?;
     let identity = client::content_identity::identity(&root, defaults)?;
     assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(client.models.prototypes, server.models.prototypes);

@@ -64,34 +64,40 @@ fn removal_exposes_default_and_honours_the_parts_answer() {
             .prepared()
             .to_path_buf();
         with_game_at(root, |game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
-            let air = game.res.facts().air;
-            let pos = BlockPos::new(2, 64, 2);
-            game.world.set(2, 64, 2, state).unwrap();
-            let removed =
-                game.with_level(|b, level, ticks| b.remove_block(level, ticks, pos, false));
-            assert!(removed);
-            assert_eq!(game.world.block(2, 64, 2), air);
-            assert_eq!(*probe.heard.lock().unwrap(), [air.try_into_api().unwrap()]);
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
+                let air = game.res.facts().air;
+                let pos = BlockPos::new(2, 64, 2);
+                lp.common.lv.world.set(2, 64, 2, state).unwrap();
+                let removed = game.with_level(lp, |b, level, ticks| {
+                    b.remove_block(level, ticks, pos, false)
+                });
+                assert!(removed);
+                assert_eq!(lp.common.lv.world.block(2, 64, 2), air);
+                assert_eq!(*probe.heard.lock().unwrap(), [air.try_into_api().unwrap()]);
 
-            // The Part receives the same dry default but overrides it with the old state.
-            game.world.set(2, 64, 2, state).unwrap();
-            probe.replace.store(true, Ordering::SeqCst);
-            let removed =
-                game.with_level(|b, level, ticks| b.remove_block(level, ticks, pos, true));
-            assert!(
-                !removed,
-                "the single setBlock returns false for an equal state"
-            );
-            assert_eq!(game.world.block(2, 64, 2), state);
-            assert_eq!(
-                *probe.heard.lock().unwrap(),
-                [air.try_into_api().unwrap(); 2]
-            );
+                // The Part receives the same dry default but overrides it with the old state.
+                lp.common.lv.world.set(2, 64, 2, state).unwrap();
+                probe.replace.store(true, Ordering::SeqCst);
+                let removed = game.with_level(lp, |b, level, ticks| {
+                    b.remove_block(level, ticks, pos, true)
+                });
+                assert!(
+                    !removed,
+                    "the single setBlock returns false for an equal state"
+                );
+                assert_eq!(lp.common.lv.world.block(2, 64, 2), state);
+                assert_eq!(
+                    *probe.heard.lock().unwrap(),
+                    [air.try_into_api().unwrap(); 2]
+                );
+            });
         });
     });
 }

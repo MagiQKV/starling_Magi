@@ -9,39 +9,46 @@ use sunrise_game_data::text::Text;
 
 impl crate::game::ClientGame<'_> {
     #[cfg(any(test, feature = "test-support"))]
-    pub fn test_open_gamemode_switcher(&mut self) {
-        self.open_gamemode_switcher();
+    pub fn test_open_gamemode_switcher(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.open_gamemode_switcher(lp);
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn test_close_gamemode_switcher(&mut self, apply: bool) {
-        self.close_gamemode_switcher(apply);
+    pub fn test_close_gamemode_switcher(&mut self, lp: &mut crate::game::ClientTurn, apply: bool) {
+        self.close_gamemode_switcher(lp, apply);
     }
 
-    pub(in crate::game::client_side) fn open_gamemode_switcher(&mut self) {
+    pub(in crate::game::client_side) fn open_gamemode_switcher(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         self.client.gamemode_switcher = Some(GameModeSwitcher::new(
-            self.common.mode,
-            self.common.previous_mode,
+            lp.common.pl.mode,
+            lp.common.pl.previous_mode,
         ));
-        self.set_screen(Screen::GameModeSwitcher);
+        self.set_screen(lp, Screen::GameModeSwitcher);
         self.clear_device_keys();
         self.set_mapping_held("key.attack", false);
         self.set_mapping_held("key.use", false);
-        self.set_client_mining(None);
-        self.capture(false);
+        self.set_client_mining(lp, None);
+        self.capture(lp, false);
     }
 
-    pub(in crate::game::client_side) fn close_gamemode_switcher(&mut self, apply: bool) {
+    pub(in crate::game::client_side) fn close_gamemode_switcher(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        apply: bool,
+    ) {
         let selected = self.client.gamemode_switcher.take().map(|s| s.selected);
-        self.set_screen(Screen::Playing);
-        self.capture(true);
+        self.set_screen(lp, Screen::Playing);
+        self.capture(lp, true);
         if apply
-            && self.common.player.is_some()
+            && lp.common.pl.player.is_some()
             && self.gamemaster()
             && let Some(mode) = selected
-            && mode != self.common.mode
+            && mode != lp.common.pl.mode
         {
-            self.change_game_mode(mode);
+            self.change_game_mode(lp, mode);
         }
     }
 
@@ -51,13 +58,14 @@ impl crate::game::ClientGame<'_> {
     /// bound to a keyboard key matches no mouse button.
     pub(in crate::game::client_side) fn switcher_release(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         button: winit::event::MouseButton,
     ) -> bool {
         if sunrise_client::game_mode_switcher::release_applies(
             &keybinds::mouse_name(button),
             self.client.settings.keys.get("key.debug.modifier"),
         ) {
-            self.close_gamemode_switcher(true);
+            self.close_gamemode_switcher(lp, true);
             return true;
         }
         false
@@ -76,11 +84,23 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
-    pub(in crate::game::client_side) fn draw_gamemode_switcher(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game::client_side) fn draw_gamemode_switcher(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let (w, h) = (batch.width as i32, batch.height as i32);
         let Some(switcher) = &self.client.gamemode_switcher else {
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Background,
+            );
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Foreground,
+            );
             return;
         };
         // GameModeSwitcherScreen: `GameNarrator.NO_TITLE`; its slots are no
@@ -97,7 +117,11 @@ impl crate::game::ClientGame<'_> {
             128.0,
             128.0,
         );
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         let title = Text::translate(&format!("gameMode.{}", selected.name()), &[]);
         let help = Text::translate(
             "debug.gamemodes.select_next",
@@ -112,21 +136,30 @@ impl crate::game::ClientGame<'_> {
         }
         for (index, mode) in MODES.into_iter().enumerate() {
             let (x, y) = slot_origin(w, h, index);
-            batch.sprite(
+            sunrise_client::ui::nine_slice(
+                batch,
                 &self.client.gui.atlas,
                 "gamemode_switcher/slot",
                 x as f32,
                 y as f32,
+                26.0,
+                26.0,
+                u32::MAX,
             );
             if mode == selected {
-                batch.sprite(
+                sunrise_client::ui::nine_slice(
+                    batch,
                     &self.client.gui.atlas,
                     "gamemode_switcher/selection",
                     x as f32,
                     y as f32,
+                    26.0,
+                    26.0,
+                    u32::MAX,
                 );
             }
             self.draw_item_model(
+                lp,
                 batch,
                 &ItemStack::new(ICONS[index], 1),
                 (x + 5) as f32,
@@ -134,6 +167,10 @@ impl crate::game::ClientGame<'_> {
                 0,
             );
         }
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Foreground,
+        );
     }
 }

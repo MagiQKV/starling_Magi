@@ -199,12 +199,13 @@ impl crate::game::ClientGame<'_> {
     /// A `sunrise:levels` play payload's data: routed, or the connection closes with the reason.
     pub(in crate::game::client_side) fn viewed_levels_payload(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         data: &[u8],
     ) -> sunrise_gameplay_common::game::Result<()> {
-        let Err(error) = self.route_viewed_levels(data) else {
+        let Err(error) = self.route_viewed_levels(lp, data) else {
             return Ok(());
         };
-        self.refuse_remote_input(error)
+        self.refuse_remote_input(lp, error)
     }
 
     /// Route the scoped variant of a completed vanilla-first group bundle.
@@ -212,6 +213,7 @@ impl crate::game::ClientGame<'_> {
     /// hold group data for that same slot and epoch.
     pub(in crate::game::client_side) fn route_viewed_bundle(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         runs: &[(&C, &[u8])],
         negotiated: bool,
     ) -> Result<(), RouteError> {
@@ -227,8 +229,8 @@ impl crate::game::ClientGame<'_> {
         });
         if !has_groups {
             for ((outer, _), message) in runs.iter().zip(messages) {
-                self.observe_client_packet(outer);
-                self.route_viewed_message(message)?;
+                self.observe_client_packet(lp, outer);
+                self.route_viewed_message(lp, message)?;
             }
             return Ok(());
         }
@@ -275,28 +277,34 @@ impl crate::game::ClientGame<'_> {
         let [(primary, _), rest @ ..] = runs else {
             return Err(invalid());
         };
-        self.observe_client_packet(primary);
+        self.observe_client_packet(lp, primary);
         if self.live(slot, epoch)? {
-            self.apply_viewed_world_packet(slot, packet, &sections)?;
+            self.apply_viewed_world_packet(lp, slot, packet, &sections)?;
         }
         for (outer, _) in rest {
-            self.observe_client_packet(outer);
+            self.observe_client_packet(lp, outer);
         }
         Ok(())
     }
 
-    pub fn route_viewed_levels(&mut self, data: &[u8]) -> Result<(), RouteError> {
+    pub fn route_viewed_levels(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        data: &[u8],
+    ) -> Result<(), RouteError> {
         // A run's sounds are kept only for a listener: without one they are skipped unread.
         let names = self.viewed_decode_names();
-        self.route_viewed_message(Message::decode_with_names(
-            data,
-            REVISION,
-            super::sounds::listened(),
-            Some(&names),
-        )?)
+        self.route_viewed_message(
+            lp,
+            Message::decode_with_names(data, REVISION, super::sounds::listened(), Some(&names))?,
+        )
     }
 
-    fn route_viewed_message(&mut self, message: Message<'_>) -> Result<(), RouteError> {
+    fn route_viewed_message(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        message: Message<'_>,
+    ) -> Result<(), RouteError> {
         match message {
             Message::Open {
                 level,
@@ -335,18 +343,18 @@ impl crate::game::ClientGame<'_> {
                     };
                     // A sound plays in the player's level, if a mod says where.
                     if SOUNDS.contains(&id) {
-                        self.viewed_level_sound(level, id, body)?;
+                        self.viewed_level_sound(lp, level, id, body)?;
                         continue;
                     }
                     let names = self.viewed_decode_names();
                     let packet = C::decode_reader(id, Reader::new(body).with_names(&names))
                         .map_err(|_| ViewedLevelsError::MalformedPacket(id))?;
-                    self.apply_viewed_world_packet(level, packet, &[])?;
+                    self.apply_viewed_world_packet(lp, level, packet, &[])?;
                 }
                 Ok(())
             }
             Message::Far { kept, released } => self
-                .remote_far_columns(&kept, &released)
+                .remote_far_columns(lp, &kept, &released)
                 .then_some(())
                 .ok_or(RouteError::TooManyFar),
             Message::Close { level } => {
@@ -363,6 +371,7 @@ impl crate::game::ClientGame<'_> {
 
     fn apply_viewed_world_packet(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         level: i32,
         packet: C,
         sections: &[Section],
@@ -371,7 +380,7 @@ impl crate::game::ClientGame<'_> {
         let group_limit = if sections.is_empty() {
             0
         } else {
-            self.connection_group_limit()
+            self.connection_group_limit(lp)
         };
         let Some(world) = self
             .client

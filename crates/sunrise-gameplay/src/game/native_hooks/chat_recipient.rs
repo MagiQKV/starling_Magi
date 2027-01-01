@@ -5,12 +5,13 @@ impl crate::game::ServerGame<'_> {
     /// Server-side.
     pub(in crate::game) fn native_chat_recipient(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         sender: u128,
         sender_name: &str,
         message: &str,
         recipient: u128,
         hidden: &mut bool,
     ) {
-        self.fire_chat_recipient(sender, sender_name, message, recipient, hidden);
+        self.fire_chat_recipient(lp, sender, sender_name, message, recipient, hidden);
     }
 }

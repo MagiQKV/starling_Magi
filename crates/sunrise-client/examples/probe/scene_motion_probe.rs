@@ -15,6 +15,7 @@ use sunrise_client::{
 use sunrise_core::geometry::Aabb;
 use sunrise_core::geometry::Vec3;
 use sunrise_core::{position::BlockPos, random::RandomSource};
+use sunrise_sim::store::entity_store::SyncBits;
 use sunrise_world::attributes::{Modifier, Operation};
 use sunrise_world::move_gate::MoveGate;
 use sunrise_world::movement_statistics::{self, MovementStat, MovementStatisticsWorld};
@@ -142,8 +143,8 @@ fn snapshot(out: &mut impl Write, player: &PlayerMotion) -> Result<()> {
         position(player.ground.supporting_block),
         player.fall_distance.to_bits(),
         position(player.last_climbable),
-        player.needs_sync,
-        player.sync_position,
+        player.sync.contains(SyncBits::NEEDS),
+        player.sync.contains(SyncBits::POSITION),
         player.speed.to_bits(),
         player.no_jump_delay,
         player.head_yaw.to_bits(),
@@ -268,7 +269,7 @@ pub fn main() -> Result<()> {
         std::io::BufReader::new(fs::File::open(dir.join(format!("inputs-{side}.txt")))?).lines()
     {
         let f: Value = serde_json::from_str(&line?)?;
-        scene.health_rules = sunrise_client::health::HealthRules::default();
+        let mut health_rules = sunrise_client::health::HealthRules::default();
         let hashes: Vec<_> = resources
             .attributes()
             .attributes()
@@ -319,6 +320,7 @@ pub fn main() -> Result<()> {
                     .collect()
             })
             .unwrap_or_default();
+        let damage_tags = sunrise_entity_data::damage::test_generation(&[]);
         for op in f["ops"].as_array().unwrap() {
             let mut world = MotionWorld {
                 side: sunrise_client::motion::dry_side(),
@@ -328,8 +330,11 @@ pub fn main() -> Result<()> {
                 assets: &assets,
                 collision_binding: &binding,
                 resources: &resources,
+                game_time: 0,
+                health_rules,
                 health: &resources.health,
                 tag_items: None,
+                damage_tags: &damage_tags,
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
                 damage_hooks: &sunrise_client::health::DamageHooks::NONE,
@@ -371,7 +376,7 @@ pub fn main() -> Result<()> {
                     world.player.health.tick_count = op["value"].as_i64().unwrap() as i32
                 }
                 "rules" => {
-                    world.scene.health_rules = sunrise_client::health::HealthRules {
+                    health_rules = sunrise_client::health::HealthRules {
                         difficulty: [
                             sunrise_world::food::Difficulty::Peaceful,
                             sunrise_world::food::Difficulty::Easy,
@@ -403,12 +408,12 @@ pub fn main() -> Result<()> {
                     world.loop_context,
                     &mut sunrise_client::health::TestLevel::new(0).level(),
                     &resources.health,
-                    world.scene.health_rules,
+                    health_rules,
                 )?,
                 "peaceful" => world.player.peaceful_regeneration(
                     world.loop_context,
                     &|| None,
-                    world.scene.health_rules,
+                    health_rules,
                 )?,
                 "simulation_tick" => {
                     let v = vector(&op["value"]);
@@ -444,12 +449,16 @@ pub fn main() -> Result<()> {
                     world.player.hurt(
                         &mut sunrise_client::health::TestLevel::new(0).level(),
                         &resources.health,
-                        world.scene.health_rules,
+                        health_rules,
                         source,
                         amount,
                     )?;
                 }
-                "seed" => world.scene.random.set_seed(op["value"].as_i64().unwrap()),
+                "seed" => world
+                    .scene
+                    .random
+                    .get_mut()
+                    .set_seed(op["value"].as_i64().unwrap()),
                 "impulse" => world.player.impulse.set_ignore_fall_damage(
                     op["ignore"].as_bool().unwrap(),
                     if op["value"].is_null() {
@@ -716,7 +725,7 @@ pub fn main() -> Result<()> {
                     .as_str()),
                 h.hurt.last_stamp,
                 h.dead,
-                h.sync_velocity,
+                h.sync.contains(SyncBits::VELOCITY),
                 h.data.is_dirty(),
                 h.data.item_dirty(h.ids.health).unwrap(),
                 h.data.item_dirty(h.ids.absorption).unwrap(),
@@ -729,8 +738,8 @@ pub fn main() -> Result<()> {
                 canonical(h.food.saturation),
                 h.food.timer,
                 h.tick_count,
-                scene.health_rules.difficulty as u8,
-                scene.health_rules.natural_regeneration
+                health_rules.difficulty as u8,
+                health_rules.natural_regeneration
             )?;
             player.events.clear();
             writeln!(

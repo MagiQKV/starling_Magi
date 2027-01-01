@@ -1,0 +1,1 @@
+sunrise-sim lan::hub::tests::desired_pose_tests::a_held_pose_survives_update_player_pose lib daily resources

@@ -70,12 +70,12 @@ impl<'__carrier, S: crate::game::SideGame<'__carrier>> DisplayResources
 pub trait NativeBookDisplaysGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// The owning declaration generation, including its typed load refusal.
     /// Cache failures too: malformed input never invokes callbacks every frame.
-    fn ensure_mod_book_displays(&mut self) {
+    fn ensure_mod_book_displays(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
         if self.recipe_tables.books.is_some() {
             return;
         }
         let mut declarations = Vec::new();
-        self.native_recipe_book_categories(&mut declarations);
+        self.native_recipe_book_categories(lp, &mut declarations);
         let books = ModBookIndex::build(declarations, &Resources(self, std::marker::PhantomData));
         if let Err(error) = &books {
             log::error!("recipe book declarations refused: {error:?}");

@@ -6,67 +6,68 @@
 use super::*;
 
 impl crate::game::ClientGame<'_> {
-    /// Starling: on a server, the visible custom names of the other objects, styled as the server
-    /// sent them. Armor stands (the holograms) and mobs name themselves above, from the same
-    /// entity data; text displays draw their own text.
-    pub(super) fn remote_name_tags(&self, camera: glam::DVec3, tags: &mut Vec<NameTag>) {
-        let Some(r) = &self.client.remote else {
+    /// Starling: on a server, the visible custom names of the other objects (boats, carts, items,
+    /// interactions), styled as the server sent them. Players, mobs, armor stands (the holograms),
+    /// item frames and displays name themselves above.
+    pub(super) fn remote_name_tags(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: glam::DVec3,
+        tags: &mut Vec<NameTag>,
+    ) {
+        if self.client.remote.is_none() {
             return;
-        };
-        for (id, (name, visible)) in &r.names {
-            let (Some(name), true) = (name, *visible) else {
-                continue;
-            };
-            let id = *id as u32;
-            let entities = &self.common.entities;
-            if entities.armor_stands.iter().any(|a| a.core.id == id)
-                || entities.mobs.iter().any(|m| m.core.id == id)
+        }
+        let store = &self.client.replica_store;
+        let bodies = &lp.common.lv.bodies;
+        for (key, base) in store.view().iter_bases() {
+            if !base.synced().custom_name_visible()
+                || bodies.mobs.get(key).is_some()
+                || bodies.armor_stands.get(key).is_some()
+                || bodies.item_frames.get(key).is_some()
+                || self.client.replicas.is_local_key(key)
+                || self.display_view(key).is_some()
             {
                 continue;
             }
-            // EntityAttachment.NAME_TAG: the entity's height, then 0.5 up.
-            let Some(t) = r
-                .entities
-                .get(&(id as i32))
-                .filter(|t| t.kind != "minecraft:text_display")
-            else {
+            let Some(name) = store.cold(key).and_then(|cold| cold.custom_name()) else {
                 continue;
             };
-            let origin = glam::DVec3::new(t.position[0], t.position[1], t.position[2]);
-            let at = origin + glam::DVec3::Y * 0.5;
+            let (Some(wire), Some(kind)) = (
+                self.client.replicas.wire_of_key(key),
+                crate::game::client_side::replicas::replica_kind_name(base.kind),
+            ) else {
+                continue;
+            };
+            if kind == "minecraft:player" {
+                continue;
+            }
+            // EntityAttachment.NAME_TAG: the entity's height, then 0.5 up.
+            let p = base.position();
+            let origin = glam::DVec3::new(p.x, p.y, p.z);
+            let height = store.bounds(key).map_or(0.0, |b| b.max_position().y - p.y);
+            let at = origin + glam::DVec3::Y * (height + 0.5);
             if at.distance_squared(camera) >= 64.0 * 64.0 {
                 continue;
             }
-            let light = self.world.light(
+            let light = lp.common.lv.world.light(
                 at.x.floor() as i32,
                 at.y.floor() as i32,
                 at.z.floor() as i32,
             );
             tags.push(NameTag {
                 at,
-                lines: vec![(name.resolve_legacy(), 0.0)],
+                lines: smallvec![(
+                    sunrise_sim::entity_nbt::name_text(name).resolve_legacy(),
+                    0.0
+                )],
                 light,
                 discrete: false,
-                entity_id: id,
-                kind: TagKind::Fixed(entity_kind(&t.kind)),
+                entity_id: wire.get(),
+                kind: TagKind::Fixed(kind),
                 origin,
                 score: true,
             });
         }
     }
-}
-
-/// An entity type's id kept for the life of the process, as a name tag's kind is `&'static str`
-/// (`TagKind::Fixed`). Equal ids share one allocation: a server's few entity types, once each.
-fn entity_kind(id: &str) -> &'static str {
-    use std::collections::BTreeSet;
-    use std::sync::{Mutex, PoisonError};
-    static POOL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
-    let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(&known) = pool.get(id) {
-        return known;
-    }
-    let leaked: &'static str = Box::leak(id.to_owned().into_boxed_str());
-    pool.insert(leaked);
-    leaked
 }

@@ -45,6 +45,17 @@ encode and decode it without a `Host`. A recipe that stores an ingredient in its
 `minecraft:custom_data`, or that keeps a container item's contents, uses these instead of
 copying the item NBT format.
 
+## Special recipes
+
+`is_special(value)` is Java's `Recipe.isSpecial`, asked once per decoded value. It
+defaults to `false`, which makes the recipe an ordinary one: a player learns it from
+`/recipe give`, an advancement reward, a knowledge book or by crafting it (firing
+`player_recipe_discovered`), and under the `limited_crafting` game rule it crafts only
+once learned. A recipe that returns `true` is special: it is unknown to `/recipe give`
+and `/recipe take` (`Unknown recipe`), is left out of `*`, is never awarded, and crafts
+even under `limited_crafting`. Mod crafting recipes have no recipe book display, so
+a learned one is not shown in the book and `/recipe` counts no displays for it.
+
 ## Frozen tag reads and default remainders
 
 All three callbacks read the same resource generation's authoritative item tags.
@@ -112,6 +123,13 @@ loader keeps its typed value with the owning serializer for the generation.
 The mod still reads the recipe's source JSON through `recipes_of_type`, not the
 serializer's native `Value`. Type declarations may be forward references;
 startup validates them after all mods register.
+
+`Recipe.isSpecial` applies to these recipes too: a special one is unknown to
+`/recipe` and is never learned from a reward. Override
+`RecipeSerializer::is_special(&value)` (default `false`), or register a raw
+serializer whose recipes are all special with
+`register_special_raw_recipe_serializer(serializer_id, recipe_type_id)`.
+`limited_crafting` only gates the crafting grid, which never reads these recipes.
 
 Every engine serializer is registered too, including serializers in the
 `minecraft:` namespace. An **unregistered serializer refuses the entire recipe

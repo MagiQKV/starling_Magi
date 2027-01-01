@@ -42,7 +42,7 @@ pub(super) fn a_small_gpu_gets_the_largest_textures_at_half_size() {
     let mut animated = Vec::new();
     let none = HashSet::new();
     let mut full = HashMap::new();
-    HudAtlas::layout_within(&mut images, &mut animated, &none, &none, 1024, &mut full).unwrap();
+    HudAtlas::layout_within(&mut images, &mut animated, &[], &none, 1024, &mut full).unwrap();
     let sizes: HashMap<_, _> = images.iter().map(|i| (i.0.as_str(), i.1)).collect();
     assert_eq!(sizes["entity/big"], 300);
     assert_eq!(sizes["sunrise/slot"], 300);
@@ -51,7 +51,7 @@ pub(super) fn a_small_gpu_gets_the_largest_textures_at_half_size() {
     // What is written by the texel never shrinks, so that much of it does not fit.
     let mut slots = vec![image("sunrise/huge", 600)];
     assert!(
-        HudAtlas::layout_within(&mut slots, &mut animated, &none, &none, 1024, &mut full).is_err()
+        HudAtlas::layout_within(&mut slots, &mut animated, &[], &none, 1024, &mut full).is_err()
     );
 }
 
@@ -64,7 +64,7 @@ pub(super) fn the_interface_shrinks_after_the_rest() {
     let mut images = vec![image("gui/logo", 600), image("entity/big", 400)];
     let none = HashSet::new();
     let mut full = HashMap::new();
-    HudAtlas::layout_within(&mut images, &mut Vec::new(), &none, &none, 1024, &mut full).unwrap();
+    HudAtlas::layout_within(&mut images, &mut Vec::new(), &[], &none, 1024, &mut full).unwrap();
     let sizes: HashMap<_, _> = images.iter().map(|i| (i.0.as_str(), i.1)).collect();
     assert_eq!(sizes["entity/big"], 50);
     assert_eq!(sizes["gui/logo"], 300);

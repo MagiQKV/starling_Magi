@@ -11,7 +11,7 @@ use sunrise_client::{
     clipboard::{self, AppendSelection, SystemClipboard},
     options_ui::{Event, OptionsUi, Page},
     widgets::{Kind, Target},
-    window::{GuiSize, PointerProjection, PointerSample, PointerSpace},
+    window::{GuiFrame, PointerProjection, PointerSample, PointerSpace},
 };
 use sunrise_gameplay_common::game::{api_values::game_rule_registry, pack_discovery::discover};
 use winit::{event::KeyEvent, keyboard::ModifiersState};
@@ -38,9 +38,11 @@ pub struct StartupMenu {
     pub cursor: (f32, f32),
     pub pointer: PointerSample,
     window_pointer_space: std::cell::OnceCell<PointerSpace>,
+    safe_area: Option<([u32; 2], sunrise_hooks::Insets)>,
     modifiers: ModifiersState,
     physical_keys: HashSet<KeyCode>,
     dragging: bool,
+    margin_buttons: HashSet<MouseButton>,
     clipboard: SystemClipboard,
     selection: AppendSelection,
     /// Narrator candidate, admitted only once Game can supply a ClientHost.
@@ -48,6 +50,7 @@ pub struct StartupMenu {
     /// The screens' narration, handed to the game with the title (which
     /// stays the screen already opened).
     narration: sunrise_client::screen_narrator::ScreenNarrator,
+    narration_hover: Option<(f32, f32)>,
     /// Frames drawn, for `widgets::end_frame`.
     frames: u64,
     /// The keyboard's focus (`key_focus`: Tab, the arrows, Enter); the
@@ -71,6 +74,8 @@ pub struct StartupMenu {
     pub reload_packs: bool,
     /// A committed client pack selection, independent of other reload requests.
     pub pack_selection_revision: u64,
+    /// The resolved resource generation the title's language is prepared from.
+    resources: sunrise_assets::resource_source::ResourceSource,
     pub perf: sunrise_client::telemetry::Session,
     pub diagnostic_frame: Option<Instant>,
 }
@@ -117,25 +122,45 @@ impl StartupMenu {
         Ok(menu)
     }
 
-    /// `source`: what the menu bundle was read from (`UiResources::source`), the packs over the
-    /// game's own folder `root`; the folder alone without one.
+    /// Publishes `code` prepared from the menu's resources: the code now live, or `None` when the stack was refused and the live language stays.
+    fn publish_language(&mut self, code: &str) -> Option<packs::LangCode> {
+        let code: packs::LangCode = code.into();
+        packs::with_language_publisher(|publisher| publisher.select(code.clone()));
+        self.publish_selected_language(&code)
+    }
+
+    fn publish_selected_language(&mut self, code: &packs::LangCode) -> Option<packs::LangCode> {
+        let (generation, stack) = sunrise_client::packs::prepared_language(&self.resources, code);
+        match packs::with_language_publisher(|publisher| publisher.publish(code, generation, stack))
+        {
+            packs::Publication::Applied(published) => Some(published.code),
+            _ => None,
+        }
+    }
+
+    /// Publishes the picked language again from `resources`, the mods' layers included; the live code is what the caller commits to `Settings.language`.
+    pub(in crate::game::client_side) fn publish_language_from(
+        &mut self,
+        resources: &sunrise_assets::resource_source::ResourceSource,
+    ) -> Option<packs::LangCode> {
+        self.resources = resources.clone();
+        let code = packs::with_language_publisher(|publisher| publisher.selected());
+        self.publish_selected_language(&code)
+    }
+
+    /// `resources`: what the menu bundle was read from, the packs over the game's own folder.
     pub fn set_root(
         &mut self,
         root: PathBuf,
-        source: Option<sunrise_assets::resource_source::ResourceSource>,
+        resources: sunrise_assets::resource_source::ResourceSource,
         settings: &Settings,
         additional_data: Arc<[Arc<sunrise_level::datapack::DataPack>]>,
         splashes: &str,
     ) {
-        let source = source.unwrap_or_else(|| {
-            sunrise_assets::resource_source::ResourceSource::directory(root.clone())
-        });
         // Starling's skin (the button takes, the pressed label) of the packs just read.
-        sunrise_client::ui::load_skin(&source);
-        sunrise_game_data::lang::set(sunrise_game_data::lang::Language::load(
-            &[&source],
-            &settings.language,
-        ));
+        sunrise_client::ui::load_skin(&resources);
+        self.resources = resources;
+        self.publish_language(&settings.language);
         self.root = root;
         if self.title.is_none() {
             let mut title = Title::new(
@@ -160,7 +185,11 @@ impl StartupMenu {
         }
     }
 
-    pub fn handoff(&mut self, game: &mut crate::game::ClientGame<'_>) {
+    pub fn handoff(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        game: &mut crate::game::ClientGame<'_>,
+    ) {
         let registry = Arc::new(game_rule_registry());
         if let Some(PendingWorldEntry::Local {
             create: Some(options),
@@ -172,11 +201,12 @@ impl StartupMenu {
         if let Some(title) = &mut self.title {
             title.set_rule_registry(registry);
         }
+        game.client.gui_safe_area = self.safe_area;
         // The startup menu's title is the game's from here: its hooks fire now.
         match self.title.take() {
             Some(title) => {
                 let title = title.with_user(|| game.options.player_name());
-                game.show_title_with_registry(title);
+                game.show_title_with_registry(lp, title);
             }
             None if game.client.remote.is_some() => game.client.title.0 = None,
             None => {
@@ -190,12 +220,13 @@ impl StartupMenu {
                 title.last_server = game.client.settings.file.string("lastServer");
                 title.skip_multiplayer_warning =
                     game.client.settings.file.bool("skipMultiplayerWarning");
-                game.show_title(title);
+                game.show_title(lp, title);
             }
         }
         game.client.pending_entry.0 = self.pending.take();
         game.client.perf = std::mem::take(&mut self.perf);
         game.client.cursor = self.cursor;
+        game.client.gui_margin_buttons = std::mem::take(&mut self.margin_buttons);
         if self.key_focus.is_none() {
             game.client.window_cursor = Some(self.pointer);
         }
@@ -204,7 +235,11 @@ impl StartupMenu {
         game.client.clipboard.0 = std::mem::take(&mut self.clipboard);
         game.client.text_selection = std::mem::take(&mut self.selection);
         if let Some(toast) = self.pending_narrator_toast.take() {
-            game.add_system_toast(Some(super::toast_manager::SystemToastId::Narrator), toast);
+            game.add_system_toast(
+                lp,
+                Some(super::toast_manager::SystemToastId::Narrator),
+                toast,
+            );
         }
         game.client.narration = std::mem::take(&mut self.narration);
         // Preserve an existing resource-error screen opened by start_game.
@@ -219,7 +254,7 @@ impl StartupMenu {
                 .take()
                 .or(resource_error);
             game.client.chat_ui.options.offer_catalog();
-            game.set_screen(Screen::Options);
+            game.set_screen(lp, Screen::Options);
             game.client.options_from_title = true;
             if self.dragging {
                 game.client.physical_buttons.insert(MouseButton::Left);
@@ -259,8 +294,13 @@ impl StartupMenu {
                 self.key_nudge = None;
             }
         }
+        let cursor = if self.key_focus.is_some() {
+            self.cursor
+        } else {
+            self.narration_hover.unwrap_or(self.cursor)
+        };
         self.narration
-            .frame(gui, self.cursor, self.key_focus.map(|t| t.rect));
+            .frame(gui, cursor, self.key_focus.map(|t| t.rect));
     }
 
     /// Which screen is open, as far as the keyboard's focus cares.
@@ -610,9 +650,49 @@ impl Loading {
     }
 
     pub fn menu_pointer_projection(&self) -> PointerProjection {
-        let inputs = self.settings.gui_scale_inputs();
-        let size = self.menu_size();
-        let window = self.window.as_deref().map_or_else(
+        let frame = self.gui_frame();
+        PointerProjection::new(frame.with_pointer_space(self.menu_pointer_space(frame.target)))
+    }
+
+    #[inline(always)]
+    pub fn gui_frame(&self) -> GuiFrame {
+        self.gui_frame_for(self.menu_size())
+    }
+
+    #[inline(always)]
+    pub fn gui_frame_for(&self, size: [u32; 2]) -> GuiFrame {
+        let insets = self
+            .menu
+            .safe_area
+            .filter(|(target, _)| *target == size)
+            .map(|(_, insets)| insets);
+        self.settings.gui_frame_with_insets(size, insets)
+    }
+
+    #[inline(always)]
+    pub(in crate::game::client_side) fn begin_menu_gui_frame(
+        &mut self,
+        size: [u32; 2],
+    ) -> GuiFrame {
+        let safe_area = sunrise_hooks::engine::safe_area(size).map(|insets| (size, insets));
+        let changed = self.menu.safe_area != safe_area;
+        self.menu.safe_area = safe_area;
+        let frame = self.gui_frame_for(size);
+        if self.menu.key_focus.is_none() && changed {
+            self.update_menu_cursor();
+        }
+        frame
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[inline(always)]
+    pub fn test_set_menu_safe_area(&mut self, target: [u32; 2], insets: sunrise_hooks::Insets) {
+        self.menu.safe_area = Some((target, insets));
+    }
+
+    #[inline(always)]
+    fn menu_pointer_space(&self, size: [u32; 2]) -> PointerSpace {
+        self.window.as_deref().map_or_else(
             || PointerSpace::new(size, 1.0),
             |window| {
                 *self
@@ -620,11 +700,7 @@ impl Loading {
                     .window_pointer_space
                     .get_or_init(|| PointerSpace::from_window(window))
             },
-        );
-        PointerProjection {
-            gui: GuiSize::new(size, inputs.requested, inputs.unicode),
-            window,
-        }
+        )
     }
 
     fn projected_menu_pointer(&self) -> sunrise_client::window::GuiPointer {
@@ -727,13 +803,11 @@ impl Loading {
                     self.save_menu_settings();
                 }
                 Event::Language(code) => {
-                    sunrise_game_data::lang::set(sunrise_game_data::lang::Language::load(
-                        &[&sunrise_assets::resource_source::ResourceSource::directory(
-                            self.menu.root.clone(),
-                        )],
-                        &code,
-                    ));
-                    self.save_menu_settings();
+                    if let Some(live) = self.menu.publish_language(&code) {
+                        self.settings.language = live.to_string();
+                        self.menu.options.layout_changed();
+                        self.save_menu_settings();
+                    }
                 }
                 Event::Packs(_) => {
                     self.menu.pack_selection_revision =
@@ -966,17 +1040,26 @@ impl Loading {
     }
 
     fn menu_options_click(&mut self, drag: bool, right: bool) {
-        let size = self.menu_size();
-        let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
+        self.menu_options_click_in(self.gui_frame(), self.menu.cursor, drag, right)
+    }
+
+    #[inline(always)]
+    fn menu_options_click_in(
+        &mut self,
+        frame: GuiFrame,
+        cursor: (f32, f32),
+        drag: bool,
+        right: bool,
+    ) {
         let Some(gui) = &self.gui else { return };
         self.menu.options.shift = self.menu.modifiers.shift_key();
         let events = self.menu.options.click(
             &mut self.settings,
             &gui.atlas,
-            self.menu.cursor.0,
-            self.menu.cursor.1,
-            (batch.width, batch.height),
-            [size[0] as i32, size[1] as i32],
+            cursor.0,
+            cursor.1,
+            frame.size(),
+            frame.target.map(|axis| axis as i32),
             drag,
             right,
         );
@@ -1083,9 +1166,9 @@ impl Loading {
 
     /// What the keyboard can focus on the screen last drawn.
     fn menu_key_targets(&self) -> Vec<Target> {
-        let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
+        let frame = self.gui_frame();
         key_focus::keyboard_targets(
-            key_focus::on_screen(key_focus::drawn_targets(), (batch.width, batch.height)),
+            key_focus::on_screen(key_focus::drawn_targets(), frame.size()),
             false,
         )
     }
@@ -1144,12 +1227,12 @@ impl Loading {
         } else {
             (false, false)
         };
-        let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
+        let frame = self.gui_frame();
         let ctx = key_focus::Context {
             slider_edit,
             typing,
             rows_take_enter,
-            gui: (batch.width, batch.height),
+            gui: frame.size(),
         };
         let act = key_focus::act(nav, focus, &targets, ctx);
         if act == Act::Pass {
@@ -1229,9 +1312,9 @@ impl Loading {
         match target.kind {
             Kind::Field => self.menu_key_click(event_loop, key_focus::field_click(target.rect)),
             Kind::Row if !self.menu.options_open => {
-                let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
+                let frame = self.gui_frame();
                 if let Some(title) = &mut self.menu.title {
-                    title.focus_world_row(target.center(), (batch.width, batch.height));
+                    title.focus_world_row(target.center(), frame.size());
                 }
             }
             _ => {}
@@ -1277,16 +1360,63 @@ impl Loading {
         if let WindowEvent::KeyboardInput { event, .. } = &event {
             self.menu_narrator_hotkey(event);
         }
-        // The real mouse takes the pointer back from the keyboard's focus.
         let synthetic = self.menu.key_synthetic;
+        let movement = if let WindowEvent::CursorMoved { position, .. } = &event
+            && self.gui.is_some()
+            && self.menu.pending.is_none()
+        {
+            let frame = self.gui_frame();
+            let projection = PointerProjection::new(
+                frame.with_pointer_space(self.menu_pointer_space(frame.target)),
+            );
+            self.menu.pointer = projection.window.os_sample(*position);
+            Some((
+                frame,
+                projection.project_pointer(self.menu.pointer).subpixel(),
+            ))
+        } else {
+            None
+        };
+        let margin = !synthetic
+            && match (&event, movement) {
+                (WindowEvent::CursorMoved { .. }, Some((frame, cursor))) => !frame.contains(cursor),
+                (WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }, _) => {
+                    let frame = self.gui_frame();
+                    frame.clip().is_some()
+                        && !frame.contains(self.projected_menu_pointer().subpixel())
+                }
+                _ => false,
+            };
         if !synthetic {
-            self.menu_key_focus_mouse(&event);
+            match &event {
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button,
+                    ..
+                } if margin => {
+                    self.menu.margin_buttons.insert(*button);
+                    return Ok(());
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button,
+                    ..
+                } if self.menu.margin_buttons.remove(button) => return Ok(()),
+                WindowEvent::MouseWheel { .. } if margin => return Ok(()),
+                _ => {}
+            }
+            if !margin {
+                self.menu_key_focus_mouse(&event);
+            }
         }
-        // Fullscreen (F11) is the window's: not the screen's input; the
-        // keyboard's own clicks aren't the mouse.
+        if let Some((_, cursor)) = movement
+            && (!margin || self.menu.key_focus.is_none())
+        {
+            self.menu.cursor = cursor;
+        }
         let f11 = matches!(&event, WindowEvent::KeyboardInput { event, .. }
             if event.physical_key == PhysicalKey::Code(KeyCode::F11));
-        if !f11 && !synthetic {
+        if !f11 && !synthetic && !margin {
             super::narrator::narrate_input(&mut self.menu.narration, &event, self.menu.cursor);
         }
         // Screen.keyPressed: Tab, the arrows and Enter move and press the
@@ -1329,14 +1459,12 @@ impl Loading {
             // `PackSelectionScreen.onFilesDrop`: a pack dropped on the window
             // joins the Create New World screen's data packs.
             WindowEvent::DroppedFile(path) => {
-                let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
+                let frame = self.gui_frame();
                 let handled = self.menu.options_open
                     && self.gui.as_ref().is_some_and(|gui| {
-                        self.menu.options.drop_resource_pack(
-                            path.clone(),
-                            &gui.atlas,
-                            (batch.width, batch.height),
-                        )
+                        self.menu
+                            .options
+                            .drop_resource_pack(path.clone(), &gui.atlas, frame.size())
                     });
                 if !handled && let Some(title) = &mut self.menu.title {
                     title.drop_file(path);
@@ -1345,6 +1473,7 @@ impl Loading {
             WindowEvent::Focused(false) => {
                 self.menu.modifiers = ModifiersState::empty();
                 self.menu.physical_keys.clear();
+                self.menu.margin_buttons.clear();
                 self.menu.dragging = false;
                 if let Some(title) = &mut self.menu.title {
                     title.release();
@@ -1380,20 +1509,13 @@ impl Loading {
             }
             WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
                 if self.menu.win.is_some() => {}
-            WindowEvent::CursorMoved { position, .. } => {
-                let projection = self.menu_pointer_projection();
-                self.menu.pointer = projection.window.os_sample(position);
-                self.menu.cursor = projection.project_pointer(self.menu.pointer).subpixel();
+            WindowEvent::CursorMoved { .. } => {
+                let (frame, cursor) = movement.expect("cursor movement was projected");
                 if self.menu.options_open && self.menu.dragging {
-                    self.menu_options_click(true, false);
-                } else if let Some(title) = &mut self.menu.title {
-                    let size = self
-                        .renderer
-                        .as_ref()
-                        .map_or([1280, 720], |r| [r.config.width, r.config.height]);
-                    let b = HudBatch::new(size, self.settings.gui_scale_inputs());
-                    title.drag(self.menu.cursor, (b.width, b.height));
-                    title.drag_field(&self.gui.as_ref().unwrap().atlas, self.menu.cursor.0);
+                    self.menu_options_click_in(frame, cursor, true, false);
+                } else if let (Some(title), Some(gui)) = (&mut self.menu.title, &self.gui) {
+                    title.drag(cursor, frame.size());
+                    title.drag_field(&gui.atlas, cursor.0);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } if self.menu.options_open => {
@@ -1417,31 +1539,24 @@ impl Loading {
                 button: MouseButton::Left,
                 ..
             } => {
-                let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
+                let frame = self.gui_frame();
                 if let (Some(title), Some(gui)) = (&mut self.menu.title, &self.gui) {
                     if state == ElementState::Released {
                         title.release();
                         title.release_field();
                     } else {
-                        let (action, sound) = title.click(
-                            self.menu.cursor.0,
-                            self.menu.cursor.1,
-                            (batch.width, batch.height),
-                        );
+                        let (action, sound) =
+                            title.click(self.menu.cursor.0, self.menu.cursor.1, frame.size());
                         if sound && let Some(audio) = &mut self.audio {
                             audio.play_button_click();
                         }
                         title.press_field(
                             &gui.atlas,
                             self.menu.cursor,
-                            (batch.width, batch.height),
+                            frame.size(),
                             self.menu.modifiers.shift_key(),
                         );
-                        title.press_rules(
-                            &gui.atlas,
-                            self.menu.cursor,
-                            (batch.width, batch.height),
-                        );
+                        title.press_rules(&gui.atlas, self.menu.cursor, frame.size());
                         self.menu_action(event_loop, action);
                     }
                 }
@@ -1453,13 +1568,9 @@ impl Loading {
                 button: MouseButton::Middle,
                 ..
             } => {
-                let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
+                let frame = self.gui_frame();
                 if let Some(title) = &mut self.menu.title {
-                    title.select_world_at(
-                        self.menu.cursor.0,
-                        self.menu.cursor.1,
-                        (batch.width, batch.height),
-                    );
+                    title.select_world_at(self.menu.cursor.0, self.menu.cursor.1, frame.size());
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1475,30 +1586,29 @@ impl Loading {
                 } else {
                     raw
                 } * self.settings.mouse_wheel_sensitivity as f32;
-                let size = self.menu_size();
-                let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
+                let frame = self.gui_frame();
                 if self.menu.options_open && finger {
                     self.menu.options.finger_scroll_at(
                         &self.settings,
-                        (batch.width, batch.height),
+                        frame.size(),
                         self.menu.cursor,
                         amount,
                     );
                 } else if self.menu.options_open {
                     let events = self.menu.options.wheel(
                         &mut self.settings,
-                        (batch.width, batch.height),
+                        frame.size(),
                         self.menu.cursor,
-                        [size[0] as i32, size[1] as i32],
+                        frame.target.map(|axis| axis as i32),
                         amount,
                     );
                     self.menu_option_events(events);
                 } else if let Some(title) = &mut self.menu.title {
                     // Starling: a finger's drag scrolls and never cycles a button.
                     if finger {
-                        title.finger_scroll(amount, self.menu.cursor, (batch.width, batch.height));
+                        title.finger_scroll(amount, self.menu.cursor, frame.size());
                     } else {
-                        title.scroll_worlds(amount, self.menu.cursor, (batch.width, batch.height));
+                        title.scroll_worlds(amount, self.menu.cursor, frame.size());
                     }
                 }
             }
@@ -1535,8 +1645,8 @@ impl Loading {
                         self.menu_option_events(events);
                     }
                 } else {
-                    let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
-                    let action = self.menu.title_key(&event, (batch.width, batch.height));
+                    let frame = self.gui_frame();
+                    let action = self.menu.title_key(&event, frame.size());
                     self.menu_action(event_loop, action);
                 }
             }
@@ -1545,7 +1655,13 @@ impl Loading {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn draw_menu(&mut self, batch: &mut HudBatch) {
+        self.draw_menu_in(self.gui_frame(), batch)
+    }
+
+    #[inline(always)]
+    pub fn draw_menu_in(&mut self, frame: GuiFrame, batch: &mut HudBatch) {
         self.menu.options.diagnostics_status = super::diagnostics::status();
         if let Some(r) = &self.renderer {
             self.menu
@@ -1561,16 +1677,22 @@ impl Loading {
         // (`sunrise_hooks::title`), as on the game's own title screen.
         self.sync_title_mods();
         let logs = sunrise_level::logging::recent_lines();
+        self.menu.narration_hover = None;
         let Some(gui) = &self.gui else {
-            // The pack's screens do not exist yet: the boot screen holds the
-            // window, the wordmark and the console's lines while they load.
             sunrise_client::ui_theme::draw_boot(&self.boot, batch, &logs);
             return;
         };
+        let hover = (frame.clip().is_some() || self.menu.key_focus.is_none()).then(|| {
+            let pointer = frame
+                .with_pointer_space(self.menu_pointer_space(frame.target))
+                .pointer_to_gui(self.menu.pointer);
+            frame.hover(pointer)
+        });
+        self.menu.narration_hover = hover.filter(|_| frame.clip().is_some());
         let cursor = if self.menu.key_focus.is_some() {
             self.menu.cursor
         } else {
-            self.projected_menu_pointer().pixel()
+            hover.unwrap_or(self.menu.cursor)
         };
         // `Gui.setScreen` clears the focus of the screen it leaves
         // (`Screen.clearFocus`): the title behind the options, and the one
@@ -1584,14 +1706,16 @@ impl Loading {
                 title.focused_button = None;
             }
         }
+
         // A content build holds the menu too: its line says what the wait is for.
         if self.menu.pending.is_some() || self.progress.noted().is_some() {
-            self.bar =
-                sunrise_client::level_loading::ease_overlay(self.bar, self.progress.fraction());
+            let bar = self
+                .bar
+                .ease(self.progress.fraction(), std::time::Instant::now());
             sunrise_client::level_loading::draw_loading_overlay(
                 batch,
                 &gui.atlas,
-                self.bar,
+                bar,
                 sunrise_client::level_loading::OverlayFade::OPAQUE,
                 self.settings.file.bool("darkMojangStudiosBackground"),
             );
@@ -1632,7 +1756,7 @@ impl Loading {
                 self.settings
                     .save(&sunrise_gameplay_common::game::options_path());
             }
-            for found in title.lan_found_narrations((batch.width, batch.height)) {
+            for found in title.lan_found_narrations(frame.size()) {
                 sunrise_narrator::say_system_queued(&found.plain());
             }
             let items = match &self.loaded {
@@ -1719,7 +1843,7 @@ fn list_menu_mods(mods: &mut sunrise_mod_package::mod_list::ModList) {
     mods.installed.clear();
     mods.info.clear();
     for path in sunrise_mod_package::find(&sunrise_gameplay_common::game::game_dir().join(DIR)) {
-        let Ok(package) = sunrise_mod_package::Package::read(&path) else {
+        let Ok(package) = sunrise_mod_package::Package::read_for_game(&path) else {
             continue;
         };
         let m = &package.manifest;

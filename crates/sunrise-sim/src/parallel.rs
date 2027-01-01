@@ -83,9 +83,9 @@ pub fn after_tick(ms: f32, cpu_ms: Option<f32>) {
     if shared != was {
         let ms = auto.last_median;
         if shared {
-            log::info!("Sunrise: the tick takes {ms:.1} ms, sharing it among threads");
+            log::info!("Sunrise: the tick takes {ms:.1} ms, sharing it among threads"); // java-string: operator log line, not vanilla text
         } else {
-            log::info!("Sunrise: the tick takes {ms:.1} ms, back on one thread");
+            log::info!("Sunrise: the tick takes {ms:.1} ms, back on one thread"); // java-string: operator log line, not vanilla text
         }
         SHARED.store(u8::from(shared), Ordering::Relaxed);
     }

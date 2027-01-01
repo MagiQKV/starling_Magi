@@ -21,9 +21,14 @@ const Y: i32 = 200;
 const COMMAND: &str = "setblock ~ ~1 ~ minecraft:gold_block";
 
 /// The block ticks pending in the test's chunk: position, block and delay.
-fn pending(game: &ServerGame<'_>) -> Vec<((i32, i32, i32), String, i64)> {
+fn pending(
+    game: &ServerGame<'_>,
+    lp: &crate::game::server_side::ServerTurn,
+) -> Vec<((i32, i32, i32), String, i64)> {
     let table = &game.res.behaviours().table;
-    let mut rows: Vec<_> = game
+    let mut rows: Vec<_> = lp
+        .common
+        .lv
         .block_ticks
         .blocks
         .chunk(BlockPos::new(0, 0, 0).chunk())
@@ -34,7 +39,7 @@ fn pending(game: &ServerGame<'_>) -> Vec<((i32, i32, i32), String, i64)> {
             (
                 (t.pos.x, t.pos.y, t.pos.z),
                 table.info(block).name.to_string(),
-                t.trigger_tick - game.world.game_time,
+                t.trigger_tick - game.level_data.game_time,
             )
         })
         .collect();
@@ -43,15 +48,25 @@ fn pending(game: &ServerGame<'_>) -> Vec<((i32, i32, i32), String, i64)> {
 }
 
 /// The command block's `auto`, `powered` and `conditionMet`.
-fn flags(game: &ServerGame<'_>, pos: (i32, i32, i32)) -> (bool, bool, bool) {
-    let c = game.command_block(pos).expect("a command block entity");
+fn flags(
+    game: &ServerGame<'_>,
+    lp: &crate::game::server_side::ServerTurn,
+    pos: (i32, i32, i32),
+) -> (bool, bool, bool) {
+    let c = game
+        .command_block(&lp.common, pos)
+        .expect("a command block entity");
     (c.auto, c.powered, c.condition_met)
 }
 
-fn name_at(game: &ServerGame<'_>, pos: (i32, i32, i32)) -> String {
+fn name_at(
+    game: &ServerGame<'_>,
+    lp: &crate::game::server_side::ServerTurn,
+    pos: (i32, i32, i32),
+) -> String {
     game.res
         .facts()
-        .get(game.world.block(pos.0, pos.1, pos.2))
+        .get(lp.common.lv.world.block(pos.0, pos.1, pos.2))
         .name
         .to_string()
 }
@@ -81,19 +96,20 @@ fn item(block: &str, data: Option<&str>, conditional: bool) -> ItemStack {
 /// Right-click the top of `ground` at column `x`, `z` holding `stack`; the block goes above it.
 fn place(
     game: &mut ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
     [x, z]: [i32; 2],
     ground: &str,
     stack: ItemStack,
 ) -> (i32, i32, i32) {
-    assert!(game.run_command(&format!("setblock {x} {Y} {z} minecraft:{ground}")));
+    assert!(game.run_command(lp, &format!("setblock {x} {Y} {z} minecraft:{ground}")));
     let hit = Hit {
         pos: [x, Y, z],
         face: [0, 1, 0],
         point: [f64::from(x) + 0.5, f64::from(Y) + 1.0, f64::from(z) + 0.5],
         inside: false,
     };
-    *game.held_mut() = Some(stack);
-    assert!(game.use_hand(Some(&hit)).unwrap());
+    *game.held_mut(&mut lp.common) = Some(stack);
+    assert!(game.use_hand(lp, Some(&hit)).unwrap());
     (x, Y + 1, z)
 }
 
@@ -126,172 +142,178 @@ fn a_placed_command_block_ticks_as_its_loaded_data_asks() {
             let mut resources = None;
             let mut fixture = server_game(&mut resources);
             let game = fixture.game_mut();
-            game.build_registries();
-            game.set_allow_commands(true);
-            game.set_mode(GameMode::Creative);
-            // A forced, lit chunk with its neighbours loaded runs its due block ticks
-            // (`ChunkMap.prepareTickingChunk`, `ServerLevel.isPositionTickingWithEntitiesLoaded`).
-            let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-            chunk.lit = true;
-            game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
-            game.block_ticks
-                .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
-                .unwrap();
-            prepare_entity_ticking_neighborhood(game, BlockPos::new(0, 0, 0).chunk());
-            assert!(game.run_command("forceload add 0 0"));
-            game.update_chunk_tickets();
-            assert!(game.can_use_game_master_blocks());
+            game.with_turn(|game, lp| {
+                game.build_registries();
+                game.set_allow_commands(true);
+                game.set_mode(lp, GameMode::Creative);
+                // A forced, lit chunk with its neighbours loaded runs its due block ticks
+                // (`ChunkMap.prepareTickingChunk`, `ServerLevel.isPositionTickingWithEntitiesLoaded`).
+                let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                chunk.lit = true;
+                lp.common.lv
+                    .world
+                    .chunks
+                    .insert((0, 0), std::sync::Arc::new(chunk));
+                lp.common.lv
+                    .block_ticks
+                    .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
+                    .unwrap();
+                prepare_entity_ticking_neighborhood(game, lp, BlockPos::new(0, 0, 0).chunk());
+                assert!(game.run_command(lp, "forceload add 0 0"));
+                game.update_chunk_tickets(lp);
+                assert!(game.can_use_game_master_blocks(&lp.common));
 
-            // Ctrl + Pick Block of an Always Active repeating block (`addBlockDataToItem`).
-            assert!(game.run_command(&format!(
-                "setblock 14 {Y} 8 minecraft:repeating_command_block{{auto:1b,Command:\"{COMMAND}\"}}"
-            )));
-            let picked = game
-                .picked_stack([14, Y, 8], true)
-                .expect("the repeating block's item");
-            let auto = || Some(format!("auto:1b,Command:\"{COMMAND}\""));
-            let row = |block, data, ground, flags, first_tick, runs| Row {
-                block,
-                data,
-                conditional: false,
-                ground,
-                flags,
-                first_tick,
-                runs,
-            };
-            let rows = [
-                row("picked", None, "stone", (true, false, true), true, true),
-                row(
-                    "repeating_command_block",
-                    auto(),
-                    "stone",
-                    (true, false, true),
-                    true,
-                    true,
-                ),
-                row(
-                    "command_block",
-                    auto(),
-                    "stone",
-                    (true, false, true),
-                    true,
-                    true,
-                ),
-                row(
-                    "chain_command_block",
-                    auto(),
-                    "stone",
-                    (true, false, false),
-                    false,
-                    false,
-                ),
-                row(
-                    "repeating_command_block",
-                    Some(format!("auto:1b,powered:1b,Command:\"{COMMAND}\"")),
-                    "stone",
-                    (true, false, false),
-                    false,
-                    false,
-                ),
-                row(
-                    "repeating_command_block",
-                    Some(format!("auto:0b,Command:\"{COMMAND}\"")),
-                    "stone",
-                    (false, false, false),
-                    false,
-                    false,
-                ),
-                // Powered from the start: the load's tick, and setPlacedBy adds none.
-                row(
-                    "repeating_command_block",
-                    auto(),
-                    "redstone_block",
-                    (true, true, true),
-                    true,
-                    true,
-                ),
-                // No data: setPlacedBy's defaults, auto off for all but a chain.
-                row(
-                    "repeating_command_block",
-                    None,
-                    "stone",
-                    (false, false, false),
-                    false,
-                    false,
-                ),
-                // Conditional with air behind it: due, but its condition is not met.
-                Row {
-                    conditional: true,
-                    ..row(
+                // Ctrl + Pick Block of an Always Active repeating block (`addBlockDataToItem`).
+                assert!(game.run_command(lp, &format!(
+                    "setblock 14 {Y} 8 minecraft:repeating_command_block{{auto:1b,Command:\"{COMMAND}\"}}"
+                )));
+                let picked = game
+                    .picked_stack(lp, [14, Y, 8], true)
+                    .expect("the repeating block's item");
+                let auto = || Some(format!("auto:1b,Command:\"{COMMAND}\""));
+                let row = |block, data, ground, flags, first_tick, runs| Row {
+                    block,
+                    data,
+                    conditional: false,
+                    ground,
+                    flags,
+                    first_tick,
+                    runs,
+                };
+                let rows = [
+                    row("picked", None, "stone", (true, false, true), true, true),
+                    row(
                         "repeating_command_block",
                         auto(),
                         "stone",
-                        (true, false, false),
+                        (true, false, true),
                         true,
+                        true,
+                    ),
+                    row(
+                        "command_block",
+                        auto(),
+                        "stone",
+                        (true, false, true),
+                        true,
+                        true,
+                    ),
+                    row(
+                        "chain_command_block",
+                        auto(),
+                        "stone",
+                        (true, false, false),
                         false,
-                    )
-                },
-            ];
-            let mut placed = Vec::new();
-            for (i, r) in rows.iter().enumerate() {
-                let stack = if r.block == "picked" {
-                    picked.clone()
-                } else {
-                    item(r.block, r.data.as_deref(), r.conditional)
-                };
-                // Two blocks apart, eight to a line, all in chunk (0, 0).
-                let column = [2 * (i % 8) as i32, 4 + 6 * (i / 8) as i32];
-                placed.push(place(game, column, r.ground, stack));
-            }
-            // The picked block's own first tick, from `/setblock` (`BlockInput.place`'s load).
-            let source = (
-                (14, Y, 8),
-                "minecraft:repeating_command_block".to_owned(),
-                1,
-            );
-            let mut due = vec![source.clone()];
-            for (r, &pos) in rows.iter().zip(&placed) {
-                assert_eq!(
-                    flags(game, pos),
-                    r.flags,
-                    "{} on {} at {pos:?}",
-                    r.block,
-                    r.ground
-                );
-                if r.first_tick {
-                    due.push((pos, name_at(game, pos), 1));
+                        false,
+                    ),
+                    row(
+                        "repeating_command_block",
+                        Some(format!("auto:1b,powered:1b,Command:\"{COMMAND}\"")),
+                        "stone",
+                        (true, false, false),
+                        false,
+                        false,
+                    ),
+                    row(
+                        "repeating_command_block",
+                        Some(format!("auto:0b,Command:\"{COMMAND}\"")),
+                        "stone",
+                        (false, false, false),
+                        false,
+                        false,
+                    ),
+                    // Powered from the start: the load's tick, and setPlacedBy adds none.
+                    row(
+                        "repeating_command_block",
+                        auto(),
+                        "redstone_block",
+                        (true, true, true),
+                        true,
+                        true,
+                    ),
+                    // No data: setPlacedBy's defaults, auto off for all but a chain.
+                    row(
+                        "repeating_command_block",
+                        None,
+                        "stone",
+                        (false, false, false),
+                        false,
+                        false,
+                    ),
+                    // Conditional with air behind it: due, but its condition is not met.
+                    Row {
+                        conditional: true,
+                        ..row(
+                            "repeating_command_block",
+                            auto(),
+                            "stone",
+                            (true, false, false),
+                            true,
+                            false,
+                        )
+                    },
+                ];
+                let mut placed = Vec::new();
+                for (i, r) in rows.iter().enumerate() {
+                    let stack = if r.block == "picked" {
+                        picked.clone()
+                    } else {
+                        item(r.block, r.data.as_deref(), r.conditional)
+                    };
+                    // Two blocks apart, eight to a line, all in chunk (0, 0).
+                    let column = [2 * (i % 8) as i32, 4 + 6 * (i / 8) as i32];
+                    placed.push(place(game, lp, column, r.ground, stack));
                 }
-            }
-            due.sort();
-            assert_eq!(pending(game), due, "the first ticks placing scheduled");
+                // The picked block's own first tick, from `/setblock` (`BlockInput.place`'s load).
+                let source = (
+                    (14, Y, 8),
+                    "minecraft:repeating_command_block".to_owned(),
+                    1,
+                );
+                let mut due = vec![source.clone()];
+                for (r, &pos) in rows.iter().zip(&placed) {
+                    assert_eq!(
+                        flags(game, lp, pos),
+                        r.flags,
+                        "{} on {} at {pos:?}",
+                        r.block,
+                        r.ground
+                    );
+                    if r.first_tick {
+                        due.push((pos, name_at(game, lp, pos), 1));
+                    }
+                }
+                due.sort();
+                assert_eq!(pending(game, lp), due, "the first ticks placing scheduled");
 
-            game.world.game_time += 1;
-            game.tick_scheduled().unwrap();
-            assert_eq!(name_at(game, (14, Y + 1, 8)), "minecraft:gold_block");
-            let mut again = vec![source];
-            for (r, &pos) in rows.iter().zip(&placed) {
-                let above = (pos.0, pos.1 + 1, pos.2);
-                let expected = if r.runs {
-                    "minecraft:gold_block"
-                } else {
-                    "minecraft:air"
-                };
-                assert_eq!(
-                    name_at(game, above),
-                    expected,
-                    "what {} at {pos:?} ran",
-                    r.block
-                );
-                if r.first_tick && name_at(game, pos) == "minecraft:repeating_command_block" {
-                    again.push((pos, name_at(game, pos), 1));
+                game.level_data.game_time += 1;
+                game.tick_scheduled(lp).unwrap();
+                assert_eq!(name_at(game, lp, (14, Y + 1, 8)), "minecraft:gold_block");
+                let mut again = vec![source];
+                for (r, &pos) in rows.iter().zip(&placed) {
+                    let above = (pos.0, pos.1 + 1, pos.2);
+                    let expected = if r.runs {
+                        "minecraft:gold_block"
+                    } else {
+                        "minecraft:air"
+                    };
+                    assert_eq!(
+                        name_at(game, lp, above),
+                        expected,
+                        "what {} at {pos:?} ran",
+                        r.block
+                    );
+                    if r.first_tick && name_at(game, lp, pos) == "minecraft:repeating_command_block" {
+                        again.push((pos, name_at(game, lp, pos), 1));
+                    }
                 }
-            }
-            again.sort();
-            assert_eq!(
-                pending(game),
-                again,
-                "only the repeating blocks are due again"
-            );
+                again.sort();
+                assert_eq!(
+                    pending(game, lp),
+                    again,
+                    "only the repeating blocks are due again"
+                );
+            });
         },
     );
 }

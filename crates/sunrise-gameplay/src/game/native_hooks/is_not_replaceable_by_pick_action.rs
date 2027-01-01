@@ -8,11 +8,12 @@ impl crate::game::ServerGame<'_> {
     #[inline(never)]
     pub(in crate::game) fn native_is_not_replaceable_by_pick_action(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         player: u128,
         stack: &ItemStack,
         slot: u32,
         not_replaceable: &mut bool,
     ) {
-        self.fire_is_not_replaceable_by_pick_action(player, stack, slot, not_replaceable);
+        self.fire_is_not_replaceable_by_pick_action(lp, player, stack, slot, not_replaceable);
     }
 }

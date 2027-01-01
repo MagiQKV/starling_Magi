@@ -60,53 +60,63 @@ mod tests {
         let mods: mod_api::Mods = vec![ModEntry::new("paste", Box::new(Mod(reads.clone())))].into();
         with_mods(mods, || {
             sunrise_client_gameplay::game::native_entity_refs::tests::with_client_game(|game| {
-                // Headless has no window, but a client role is what `native_window` asks.
-                game.options.headless = true;
-                game.client.clipboard.0.set_text("pasted");
+                game.with_here(|game, lp| {
+                    // Headless has no window, but a client role is what `native_window` asks.
+                    game.options.headless = true;
+                    game.client.clipboard.0.set_text("pasted");
 
-                game.native_client_tick_pre();
-                game.native_render_gui_pre(&mut false);
-                game.handle_window_event(
-                    &NoEventLoop,
-                    winit::window::WindowId::dummy(),
-                    winit::event::WindowEvent::MouseInput {
-                        device_id: winit::event::DeviceId::dummy(),
-                        state: winit::event::ElementState::Pressed,
-                        button: winit::event::MouseButton::Left,
-                    },
-                    sunrise_client_gameplay::input_trace::InputOrigin::User,
-                );
-                let got = reads.0.lock().unwrap().clone();
-                assert_eq!(
-                    got,
-                    [
-                        ("tick", Some("pasted".to_owned()), true),
-                        ("frame", Some("tick".to_owned()), true),
-                        ("click", Some("frame".to_owned()), true),
-                    ]
-                );
-                assert_eq!(game.client.clipboard.0.text(), "click");
+                    game.native_client_tick_pre(lp);
+                    game.native_render_gui_pre(lp, &mut false);
+                    game.handle_window_event(
+                        lp,
+                        &NoEventLoop,
+                        winit::window::WindowId::dummy(),
+                        winit::event::WindowEvent::MouseInput {
+                            device_id: winit::event::DeviceId::dummy(),
+                            state: winit::event::ElementState::Pressed,
+                            button: winit::event::MouseButton::Left,
+                        },
+                        sunrise_client_gameplay::input_trace::InputOrigin::User,
+                    );
+                    let got = reads.0.lock().unwrap().clone();
+                    assert_eq!(
+                        got,
+                        [
+                            ("tick", Some("pasted".to_owned()), true),
+                            ("frame", Some("tick".to_owned()), true),
+                            ("click", Some("frame".to_owned()), true),
+                        ]
+                    );
+                    assert_eq!(game.client.clipboard.0.text(), "click");
 
-                // The Create-shaped case: a payload handler copies reply text, and a read
-                // after it returns that text.
-                let host: &mut dyn ClientHost = game;
-                assert!(host.set_clipboard_text("reply text"));
-                assert_eq!(host.clipboard_text().as_deref(), Some("reply text"));
+                    // The Create-shaped case: a payload handler copies reply text, and a read
+                    // after it returns that text.
+                    let host: &mut dyn ClientHost =
+                        &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp };
+                    assert!(host.set_clipboard_text("reply text"));
+                    assert_eq!(host.clipboard_text().as_deref(), Some("reply text"));
 
-                // Empty text is ignored.
-                assert!(host.set_clipboard_text(""));
-                assert_eq!(host.clipboard_text().as_deref(), Some("reply text"));
+                    // Empty text is ignored.
+                    assert!(host.set_clipboard_text(""));
+                    assert_eq!(host.clipboard_text().as_deref(), Some("reply text"));
+                });
             });
             for role in [
                 ExecutionRole::IntegratedServer,
                 ExecutionRole::DedicatedServer,
             ] {
                 with_server_role_clipboard(role, |game| {
-                    game.client.clipboard.0.set_text("kept");
-                    let host: &dyn ClientHost = &*game;
-                    assert_eq!(host.clipboard_text(), None);
-                    assert!(!host.set_clipboard_text("lost"));
-                    assert_eq!(game.client.clipboard.0.text(), "kept");
+                    game.with_here(|game, lp| {
+                        game.client.clipboard.0.set_text("kept");
+                        let host: &dyn ClientHost =
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: &*game,
+                                lp: &*lp,
+                            };
+                        assert_eq!(host.clipboard_text(), None);
+                        assert!(!host.set_clipboard_text("lost"));
+                        assert_eq!(game.client.clipboard.0.text(), "kept");
+                    });
                 });
             }
         });

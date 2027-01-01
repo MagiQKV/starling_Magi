@@ -69,7 +69,7 @@ pub trait LevelFluidsBackendMut {
     /// calls for a due fluid tick): the fluid levels, spreads and schedules its next step with
     /// the same random draws, hooks and level events as a queued one. Ticking the empty fluid does
     /// nothing. The queue is not read or changed; `schedule_fluid_tick` queues one. False for a
-    /// refused write, a stale or parked handle, a client and an unloaded or out-of-height
-    /// position.
+    /// refused write, a stale handle, a client and an unloaded or out-of-height position.
+    /// Irrevocable: runs at once; returns false while an open transaction holds state it could touch.
     fn level_fluid_tick(&mut self, level: LevelRef, pos: [i32; 3]) -> bool;
 }

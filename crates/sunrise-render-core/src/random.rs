@@ -11,7 +11,7 @@ pub struct LegacyRandom {
 /// exactly as the original would.
 impl From<&LegacyRandom> for (u64, Option<f64>) {
     fn from(random: &LegacyRandom) -> Self {
-        (random.state, random.gaussian)
+        (random.state(), random.cached_gaussian())
     }
 }
 /// A generator from its state (masked to 48 bits) and cached gaussian.

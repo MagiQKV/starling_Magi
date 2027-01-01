@@ -1,0 +1,10 @@
+ids = [
+  "hook:panel_event",
+  "type:PanelEvent.SlotClicked",
+  "type:RecipeView.extra_inputs",
+  "type:RecipeView.extra_outputs",
+  "type:RecipeWell",
+  "type:WellIcon",
+]
+why = "A recipe viewer page (`RecipeView`) can now show generic extra wells (`extra_inputs` and `extra_outputs`, up to `RecipeView::MAX_WELLS` = 8 each way) for chemicals, pigments, slurries or any other mod resource (#7566). `RecipeWell` holds a `WellIcon` (`Item`, `Fluid`, or a GUI-atlas `Sprite { name, tint }`), an `i64` `amount` (omitted when zero, compactly fitted on the panel with exact values on hover), an optional `unit`, and optional `Text` `tooltip` lines. Clicking an extra well arrives through `PanelEvent::SlotClicked` numbered across the kept (post-truncation) lists (`slots`, `results`, `extra_inputs`, `extra_outputs`), so `PanelEvent::SlotClicked::stack` becomes `Option<Stack>` (`None` for a non-item well; unresolved item slots and `WellIcon::Item` wells do not fire) and `panel_event` moves to version 4."
+migrate = "Update `PanelEvent::SlotClicked` matches to handle `stack: Option<Stack>` (`Some(stack)` for item slots, results and resolved `WellIcon::Item` extra wells; `None` for non-item extra wells, mapped back via `(recipe, slot)` over the post-truncation lists). Pin `panel_event` listeners to version 4 and rebuild against this SDK."

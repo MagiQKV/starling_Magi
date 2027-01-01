@@ -6,6 +6,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// vanilla's answer and the block's parts may change it.
     fn native_can_harvest_block(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         player: u32,
         pos: [i32; 3],
         state: BlockStateId,
@@ -13,6 +14,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_can_harvest_block(
             self,
+            lp,
             player,
             pos,
             state,

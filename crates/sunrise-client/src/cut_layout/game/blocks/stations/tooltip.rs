@@ -104,56 +104,63 @@ pub(crate) mod tests {
             mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
             with_test_factories(factories, || {
                 crate::game::native_entity_refs::tests::with_client_game(|game| {
-                    let draw = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
-                                stack: &ItemStack| {
-                        TEXT_DRAWN.store(false, Ordering::Relaxed);
-                        IMAGE_DRAWN.store(false, Ordering::Relaxed);
-                        game.draw_stack_tooltip(
-                            &mut HudBatch::scratch([320, 240]),
-                            stack,
-                            10.0,
-                            20.0,
-                        );
-                        assert!(TEXT_DRAWN.load(Ordering::Relaxed));
-                        assert!(IMAGE_DRAWN.load(Ordering::Relaxed));
-                    };
-                    draw(game, &ItemStack::new("minecraft:stick", 1));
-                    // The component also draws for view-only stacks that cannot enter storage.
-                    let mut stack = ItemStack::new("minecraft:stick", 65)
-                        .try_into_api()
-                        .unwrap();
-                    for remove_damage in [false, true] {
-                        stack
-                            .set_components(
-                                [(
-                                    sunrise_core::nbt::JavaString::from(if remove_damage {
-                                        "!minecraft:max_damage"
-                                    } else {
-                                        "minecraft:max_damage"
-                                    }),
-                                    if remove_damage {
-                                        sunrise_core::nbt::Tag::Compound(Default::default())
-                                    } else {
-                                        sunrise_core::nbt::Tag::Int(250)
-                                    },
-                                )]
-                                .into(),
-                            )
+                    game.with_here(|game, lp2| {
+                        let draw = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                                    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                                    stack: &ItemStack| {
+                            TEXT_DRAWN.store(false, Ordering::Relaxed);
+                            IMAGE_DRAWN.store(false, Ordering::Relaxed);
+                            game.draw_stack_tooltip(
+                                lp,
+                                &mut HudBatch::scratch([320, 240]),
+                                stack,
+                                10.0,
+                                20.0,
+                            );
+                            assert!(TEXT_DRAWN.load(Ordering::Relaxed));
+                            assert!(IMAGE_DRAWN.load(Ordering::Relaxed));
+                        };
+                        draw(game, lp2, &ItemStack::new("minecraft:stick", 1));
+                        // The component also draws for view-only stacks that cannot enter storage.
+                        let mut stack = ItemStack::new("minecraft:stick", 65)
+                            .try_into_api()
                             .unwrap();
-                        stack.set_damage(251);
-                        assert!(
+                        for remove_damage in [false, true] {
                             stack
-                                .try_into_engine(
-                                    sunrise_gameplay_common::game::tables::GameItems::items(game)
+                                .set_components(
+                                    [(
+                                        sunrise_core::nbt::JavaString::from(if remove_damage {
+                                            "!minecraft:max_damage"
+                                        } else {
+                                            "minecraft:max_damage"
+                                        }),
+                                        if remove_damage {
+                                            sunrise_core::nbt::Tag::Compound(Default::default())
+                                        } else {
+                                            sunrise_core::nbt::Tag::Int(250)
+                                        },
+                                    )]
+                                    .into(),
                                 )
-                                .is_err()
-                        );
-                        draw(
-                            game,
-                            &sunrise_gameplay_common::game::api_values::stack_value(&stack)
-                                .unwrap(),
-                        );
-                    }
+                                .unwrap();
+                            stack.set_damage(251);
+                            assert!(
+                                stack
+                                    .try_into_engine(
+                                        sunrise_gameplay_common::game::tables::GameItems::items(
+                                            game
+                                        )
+                                    )
+                                    .is_err()
+                            );
+                            draw(
+                                game,
+                                lp2,
+                                &sunrise_gameplay_common::game::api_values::stack_value(&stack)
+                                    .unwrap(),
+                            );
+                        }
+                    })
                 });
             });
         });

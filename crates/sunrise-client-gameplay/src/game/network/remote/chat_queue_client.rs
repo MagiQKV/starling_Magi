@@ -19,31 +19,39 @@ impl crate::game::ClientGame<'_> {
 
     /// `ChatListener.handleMessage`: hold the packet's receipt context or
     /// accept it immediately when there is no delay.
-    pub(in crate::game) fn enqueue_chat(&mut self, chat: QueuedChat) {
+    pub(in crate::game) fn enqueue_chat(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        chat: QueuedChat,
+    ) {
         if self.chat_delay_ms() > 0 {
             if let Some(r) = self.client.remote.as_mut() {
                 r.chat_queue.push_back(chat);
             }
         } else {
-            self.accept_chat(chat);
+            self.accept_chat(lp, chat);
         }
     }
 
     /// `ChatListener.Message.accept`: acknowledge a player message after
     /// deciding if it was shown. A validation error always acknowledges its
     /// invalid signature as not shown, even if its error line is visible.
-    pub(in crate::game) fn accept_chat(&mut self, chat: QueuedChat) -> bool {
+    pub(in crate::game) fn accept_chat(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        chat: QueuedChat,
+    ) -> bool {
         let signature = chat.signature;
         let error = matches!(chat.kind, QueuedChatKind::Error { .. });
         if error && let Some(signature) = &signature {
-            self.mark_message_processed(signature, false);
+            self.mark_message_processed(lp, signature, false);
         }
-        let shown = self.show_queued_chat(chat);
+        let shown = self.show_queued_chat(lp, chat);
         if shown && let Some(r) = self.client.remote.as_mut() {
             r.chat_previous = Some(Instant::now());
         }
         if !error && let Some(signature) = &signature {
-            self.mark_message_processed(signature, shown);
+            self.mark_message_processed(lp, signature, shown);
         }
         shown
     }
@@ -51,7 +59,7 @@ impl crate::game::ClientGame<'_> {
     /// `ChatListener.tick`: while paused the wait does not run down; with no
     /// Chat Delay the queue flushes; otherwise the next message the chat takes
     /// shows once the delay has passed since the last shown one.
-    pub fn tick_chat_queue(&mut self) {
+    pub fn tick_chat_queue(&mut self, lp: &mut crate::game::ClientTurn) {
         let delay = self.chat_delay_ms();
         // Minecraft.isPaused: a single-player pausing screen, not every pause menu.
         if self.common.pause {
@@ -69,7 +77,7 @@ impl crate::game::ClientGame<'_> {
                 .as_ref()
                 .is_some_and(|r| !r.chat_queue.is_empty())
             {
-                self.flush_chat_queue();
+                self.flush_chat_queue(lp);
             }
             return;
         }
@@ -87,7 +95,7 @@ impl crate::game::ClientGame<'_> {
             .as_mut()
             .and_then(|r| r.chat_queue.pop_front())
         {
-            if self.accept_chat(chat) {
+            if self.accept_chat(lp, chat) {
                 break;
             }
         }
@@ -95,7 +103,7 @@ impl crate::game::ClientGame<'_> {
 
     /// `ChatListener.flushQueue`: every held-back message shows now, and the
     /// delay starts over.
-    pub(in crate::game) fn flush_chat_queue(&mut self) {
+    pub(in crate::game) fn flush_chat_queue(&mut self, lp: &mut crate::game::ClientTurn) {
         let Some(queue) = self
             .client
             .remote
@@ -105,7 +113,7 @@ impl crate::game::ClientGame<'_> {
             return;
         };
         for chat in queue {
-            self.accept_chat(chat);
+            self.accept_chat(lp, chat);
         }
         if let Some(r) = self.client.remote.as_mut() {
             r.chat_previous = None;
@@ -114,14 +122,14 @@ impl crate::game::ClientGame<'_> {
 
     /// `ChatListener.acceptNextDelayedMessage`: the queue row's click shows the
     /// next held-back message now, even before the delay has elapsed.
-    pub fn accept_next_delayed_message(&mut self) {
+    pub fn accept_next_delayed_message(&mut self, lp: &mut crate::game::ClientTurn) {
         if let Some(chat) = self
             .client
             .remote
             .as_mut()
             .and_then(|r| r.chat_queue.pop_front())
         {
-            self.accept_chat(chat);
+            self.accept_chat(lp, chat);
         }
     }
 }

@@ -12,10 +12,11 @@ impl crate::game::ServerGame<'_> {
     /// bolt, which hits nothing. Server-side.
     pub(in crate::game) fn native_entity_struck_by_lightning(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         entity: EntityRef,
         bolt: EntityRef,
         cancel: &mut bool,
     ) {
-        self.fire_entity_struck_by_lightning(entity, bolt, cancel);
+        self.fire_entity_struck_by_lightning(lp, entity, bolt, cancel);
     }
 }

@@ -5,7 +5,13 @@ use sunrise_gameplay_common::game::remote::minecarts::CartStep;
 pub(in crate::game) trait CartLerpClientExt: Sized {
     fn at(&self, partial: f32) -> (Vec3, Vec3, f32, f32);
     fn new() -> Self;
-    fn tick(&mut self, c: &mut super::super::minecarts::Minecart) -> bool;
+    fn tick_pose(
+        &mut self,
+        pos: Vec3,
+        vel: Vec3,
+        yaw: f32,
+        pitch: f32,
+    ) -> Option<(Vec3, Vec3, f32, f32)>;
 }
 impl CartLerpClientExt for CartLerp {
     /// `NewMinecartBehavior.getCartLerpPosition`, `getCartLerpMovements` and
@@ -66,18 +72,21 @@ impl CartLerpClientExt for CartLerp {
             },
         }
     }
-    /// `NewMinecartBehavior.lerpClientPositionAndRotation`: once the steps
-    /// being played are used up, the queued ones become the current ones;
-    /// the cart then sits where the steps put it at the end of this tick.
-    /// False when it has no steps to play.
-    fn tick(&mut self, c: &mut super::super::minecarts::Minecart) -> bool {
+    /// `NewMinecartBehavior.lerpClientPositionAndRotation` from the cart's pose: queued steps replace the used-up ones, and the pose at the end of this tick is returned, or `None` with no steps to play.
+    fn tick_pose(
+        &mut self,
+        pos: Vec3,
+        vel: Vec3,
+        yaw: f32,
+        pitch: f32,
+    ) -> Option<(Vec3, Vec3, f32, f32)> {
         self.delay -= 1;
         if self.delay <= 0 {
             self.old = CartStep {
-                position: c.core.position,
-                movement: c.core.velocity,
-                yaw: c.yaw,
-                pitch: c.pitch,
+                position: pos,
+                movement: vel,
+                yaw,
+                pitch,
                 weight: 0.0,
             };
             self.current.clear();
@@ -88,14 +97,9 @@ impl CartLerpClientExt for CartLerp {
             }
         }
         if self.current.is_empty() {
-            return false;
+            return None;
         }
-        let (position, movement, yaw, pitch) = self.at(1.0);
-        c.core.position = position;
-        c.core.velocity = movement;
-        c.yaw = yaw;
-        c.pitch = pitch;
-        true
+        Some(self.at(1.0))
     }
 }
 
@@ -103,32 +107,35 @@ impl CartLerpClientExt for CartLerp {
 impl crate::game::ClientGame<'_> {
     /// `ClientPacketListener.handleMinecartAlongTrack`: the steps join the ones
     /// the minecart has queued, if it runs `NewMinecartBehavior`.
-    pub(in crate::game) fn remote_move_minecart(&mut self, p: play::MoveMinecartAlongTrack) {
-        if !self.minecart_improvements()
-            || !self
-                .common
-                .entities
-                .carts
-                .iter()
-                .any(|c| c.core.id == p.id as u32)
-        {
+    pub(in crate::game) fn remote_move_minecart(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: play::MoveMinecartAlongTrack,
+    ) {
+        if !self.minecart_improvements() || self.client.remote.is_none() {
             return;
         }
-        let Some(r) = self.client.remote.as_mut() else {
+        let Some(key) = self
+            .client
+            .replicas
+            .key_by_wire_i32(p.id)
+            .filter(|&key| lp.common.lv.bodies.carts.contains(key))
+        else {
             return;
         };
         let at = |v: [f64; 3]| Vec3::new(v[0], v[1], v[2]);
-        r.cart_lerps
-            .entry(p.id)
-            .or_insert_with(CartLerp::new)
-            .pending
-            .extend(p.steps.iter().map(|s| CartStep {
+        if !self.client.replicas.has_cart_lerp(key) {
+            self.client.replicas.set_cart_lerp(key, CartLerp::new());
+        }
+        if let Some(lerp) = self.client.replicas.cart_lerp_mut(key) {
+            lerp.pending.extend(p.steps.iter().map(|s| CartStep {
                 position: at(s.position),
                 movement: at(s.movement),
                 yaw: sunrise_protocol::buf::unpack_degrees(s.yaw),
                 pitch: sunrise_protocol::buf::unpack_degrees(s.pitch),
                 weight: s.weight,
             }));
+        }
     }
 }
 
@@ -145,9 +152,12 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use sunrise_gameplay_common::game::Screen;
-    use sunrise_gameplay_common::game::minecarts::{CartKind, Minecart, player_cart_seat};
+    use sunrise_gameplay_common::game::minecarts::{
+        CartKind, Minecart, cart_key, player_cart_seat,
+    };
     use sunrise_protocol::connection::Pipe;
     use sunrise_sim::motion::PlayerMotion;
+    use sunrise_sim::store::occupant::ClientOccupant;
 
     struct CameraCalls {
         angles: Arc<AtomicUsize>,
@@ -190,49 +200,70 @@ mod tests {
         )];
         mod_platform::testing::with_mods(mods.into(), || {
             with_client_game(|game| {
-                let (client, _server) = Pipe::pair();
-                game.connect_local(client, "CartCameraTest").unwrap();
-                game.client.remote.as_mut().unwrap().features =
-                    Arc::from(["minecraft:minecart_improvements".to_owned()]);
-                game.common.player = Some(PlayerMotion::new(game.common.motion, Vec3::ZERO));
-                game.client.title.0 = None;
-                game.client.screen = Screen::Playing;
-                game.client.camera_type = sunrise_level::camera_math::CameraType::FirstPerson;
-                game.client.view.eye_height = 1.0;
-                game.client.view.eye_height_old = 1.0;
+                game.with_here(|game, lp| {
+                    let (client, _server) = Pipe::pair();
+                    game.connect_local(lp, client, "CartCameraTest").unwrap();
+                    let remote = game.client.remote.as_mut().unwrap();
+                    remote.features = Arc::from(["minecraft:minecart_improvements".to_owned()]);
+                    remote.entity_id = 7;
+                    let profile = remote.profile;
+                    game.bind_local_replica(mod_api::EntityId::new(7).unwrap(), profile, true)
+                        .expect("the local player is admitted");
+                    lp.common
+                        .pl
+                        .player
+                        .set_live(PlayerMotion::new(game.common.motion, Vec3::ZERO));
+                    game.client.title.0 = None;
+                    game.client.screen = Screen::Playing;
+                    game.client.camera_type = sunrise_level::camera_math::CameraType::FirstPerson;
+                    game.client.view.eye_height = 1.0;
+                    game.client.view.eye_height_old = 1.0;
 
-                let id = 31;
-                let mut cart = Minecart::new(id, CartKind::Rideable, Vec3::new(16.0, 64.0, 24.0));
-                let mut lerp = CartLerp::new();
-                lerp.pending.push(CartStep {
-                    position: Vec3::new(24.0, 68.0, 40.0),
-                    movement: Vec3::ZERO,
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    weight: 1.0,
-                });
-                assert!(lerp.tick(&mut cart));
-                game.common.entities.carts.push(cart);
-                game.client
-                    .remote
-                    .as_mut()
-                    .unwrap()
-                    .cart_lerps
-                    .insert(id as i32, lerp);
-                game.common.riding = Some(id);
+                    let id = 31;
+                    let start = Vec3::new(16.0, 64.0, 24.0);
+                    let cart = Minecart::new(CartKind::Rideable, start);
+                    let key = game.admit_object_replica(
+                        lp,
+                        id,
+                        cart_key(CartKind::Rideable),
+                        start,
+                        [0.0; 2],
+                        cart.bounds_at(start),
+                    );
+                    lp.common.lv.bodies.carts.insert(key, cart);
+                    let mut lerp = CartLerp::new();
+                    lerp.pending.push(CartStep {
+                        position: Vec3::new(24.0, 68.0, 40.0),
+                        movement: Vec3::ZERO,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        weight: 1.0,
+                    });
+                    let (pos, vel, yaw, pitch) = lerp
+                        .tick_pose(start, Vec3::ZERO, 0.0, 0.0)
+                        .expect("a queued step plays");
+                    let mut edit = game.client.replica_store.edit();
+                    edit.set_position(ClientOccupant(key), pos);
+                    if let Some((mut live, _)) = edit.turn_view(key) {
+                        live.set_velocity(vel);
+                        live.set_rotation(yaw, pitch);
+                    }
+                    drop(edit);
+                    game.client.replicas.set_cart_lerp(key, lerp);
+                    game.seat_local_on(id);
 
-                // A quarter of the way from the old cart position to its first queued step,
-                // plus the seat and the local player's interpolated eye height.
-                let expected = [
-                    18.0,
-                    player_cart_seat(Vec3::new(18.0, 65.0, 28.0)).y + 1.0,
-                    28.0,
-                ];
-                let (position, _, _, roll) = game.frame_camera(0.75).unwrap();
-                assert_eq!(position.to_array(), expected);
-                assert_eq!(roll, 0.0);
-                assert_eq!(angles.load(Ordering::Relaxed), 0);
-                assert_eq!(*positions.lock().unwrap(), [expected]);
+                    // A quarter of the way to the cart's first queued step, plus the seat and the local eye height.
+                    let expected = [
+                        18.0,
+                        player_cart_seat(Vec3::new(18.0, 65.0, 28.0)).y + 1.0,
+                        28.0,
+                    ];
+                    let (position, _, _, roll) = game.frame_camera(lp, 0.75).unwrap();
+                    assert_eq!(position.to_array(), expected);
+                    assert_eq!(roll, 0.0);
+                    assert_eq!(angles.load(Ordering::Relaxed), 0);
+                    assert_eq!(*positions.lock().unwrap(), [expected]);
+                })
             });
         });
     }

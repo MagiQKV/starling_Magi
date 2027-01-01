@@ -84,9 +84,9 @@ fn validate_ingredient(
             stack.push((child, children, simple));
         } else {
             let (ingredient, _, simple) = stack.pop().expect("non-empty validate stack");
-            let ordered: std::collections::HashSet<&String> = ingredient.order.iter().collect();
+            let ordered: crate::fast_hash::FxHashSet<&String> = ingredient.order.iter().collect(); // LOOKUP
             if ordered.len() != ingredient.order.len()
-                || !ordered.iter().all(|id| ingredient.items.contains(*id))
+                || !ordered.iter().all(|id| ingredient.items.contains(*id)) // ORDER-FREE: all() boolean
                 || (simple && ordered.len() != ingredient.items.len())
             {
                 return Err("ingredient holder order disagrees with its items".into());

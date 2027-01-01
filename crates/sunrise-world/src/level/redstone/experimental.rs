@@ -2,13 +2,14 @@
 //! first-discovery order. A wire retains the orientation with which it was found.
 use super::*;
 use crate::level::orientation::{Orientation, SideBias};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use sunrise_core::fast_hash::FxHashMap;
 
 #[derive(Default)]
 struct Evaluator {
     off: VecDeque<BlockPos>,
     on: VecDeque<BlockPos>,
-    indices: HashMap<BlockPos, usize>,
+    indices: FxHashMap<BlockPos, usize>, // LOOKUP
     wires: Vec<(BlockPos, i32, Orientation)>,
 }
 impl Evaluator {

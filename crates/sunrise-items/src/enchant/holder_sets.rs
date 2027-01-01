@@ -103,6 +103,7 @@ impl HolderSetBinding {
 mod tests {
     use super::*;
     use serde_json::json;
+    use sunrise_core::fast_hash::FxHashMap;
 
     fn binding() -> HolderSetBinding {
         HolderSetBinding {
@@ -132,9 +133,13 @@ mod tests {
             json!(["test:tool", "minecraft:stick"])
         );
         assert_eq!(definition["exclusive_set"], json!(["test:b", "test:c"]));
-        let entry =
-            super::super::parse_entry("test:a", &definition, &HashMap::new(), &HashMap::new())
-                .unwrap();
+        let entry = super::super::parse_entry(
+            "test:a",
+            &definition,
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+        )
+        .unwrap();
         let items = crate::items::Items::for_tests(HashMap::new());
         assert!(super::super::Enchantments::item_in(
             &items,

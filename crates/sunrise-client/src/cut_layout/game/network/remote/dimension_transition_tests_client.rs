@@ -79,8 +79,9 @@ fn a_failed_presentation_discards_its_draws_without_disabling_its_factory() {
                     );
                     sunrise_client_render::dimension_transition::register(registrations);
                     with_client_game(|game| {
+                        game.with_here(|game, lp| {
                         let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-                        game.connect_local(client, "TransitionTest").unwrap();
+                        game.connect_local(lp, client, "TransitionTest").unwrap();
                         let spawn = |dimension: &str| play::SpawnInfo {
                             dimension_type: 0,
                             dimension: dimension.into(),
@@ -97,14 +98,14 @@ fn a_failed_presentation_discards_its_draws_without_disabling_its_factory() {
                         let nether = spawn(NETHER);
                         game.client.settings.menu_blur = 5;
                         game.enter_remote_dimension(
-                            &overworld,
+                            lp, &overworld,
                             RemoteDimensionEntry::Login,
                             Reason::Other,
                         );
                         for trip in [1, 2] {
                             game.client.remote.as_mut().unwrap().level_load.finish();
                             game.enter_remote_dimension(
-                                &nether,
+                                lp, &nether,
                                 RemoteDimensionEntry::Respawn,
                                 Reason::NetherPortal,
                             );
@@ -115,10 +116,10 @@ fn a_failed_presentation_discards_its_draws_without_disabling_its_factory() {
                             level_loading::draw(&mut vanilla, &game.client.gui.atlas, None, None);
                             assert!(!vanilla.vertices.is_empty());
                             if trip == 1 {
-                                assert_eq!(game.menu_blur(), None);
+                                assert_eq!(game.menu_blur(lp), None);
                                 let mut frame = HudBatch::scratch([320, 240]);
-                                assert!(game.remote_overlay(&mut frame));
-                                assert_eq!(game.menu_blur(), Some(5.0));
+                                assert!(game.remote_overlay(lp, &mut frame));
+                                assert_eq!(game.menu_blur(lp), Some(5.0));
                                 assert!(game.client.mod_clear_particles.get());
                                 assert_eq!(
                                     game.client.requested_camera_type.get(),
@@ -136,13 +137,13 @@ fn a_failed_presentation_discards_its_draws_without_disabling_its_factory() {
                                 game.client.mod_clear_particles.set(incoming);
                                 game.client.requested_camera_type.set(camera);
                                 let mut frame = HudBatch::scratch([320, 240]);
-                                assert!(game.remote_overlay(&mut frame));
+                                assert!(game.remote_overlay(lp, &mut frame));
                                 assert_eq!(
                                     bytemuck::cast_slice::<_, u8>(&frame.vertices),
                                     bytemuck::cast_slice::<_, u8>(&vanilla.vertices)
                                 );
                                 assert_eq!(frame.blends, vanilla.blends);
-                                assert_eq!(game.menu_blur(), incoming.then_some(5.0));
+                                assert_eq!(game.menu_blur(lp), incoming.then_some(5.0));
                                 assert_eq!(game.client.mod_clear_particles.get(), incoming);
                                 assert_eq!(game.client.requested_camera_type.get(), camera);
                                 let pending = game.client.mod_sounds.queued.borrow();
@@ -152,14 +153,14 @@ fn a_failed_presentation_discards_its_draws_without_disabling_its_factory() {
                                         pending[0].1.identifier,
                                         "minecraft:ui.button.click"
                                     );
-                                    assert_eq!(sound.state(game), Some(SoundState::Waiting));
+                                    assert_eq!(sound.state(&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }), Some(SoundState::Waiting));
                                 } else {
                                     assert!(pending.is_empty());
                                 }
                             }
                             if trip == 1 {
                                 game.client.audio.0.heard.clear();
-                                game.tick_sound_engine();
+                                game.tick_sound_engine(lp);
                                 assert_eq!(
                                     game.client.audio.0.heard.get("minecraft:ui.button.click"),
                                     Some(&1)
@@ -176,11 +177,12 @@ fn a_failed_presentation_discards_its_draws_without_disabling_its_factory() {
                             assert_eq!(DRAWS.load(Ordering::Relaxed), 2);
                             game.client.remote.as_mut().unwrap().level_load.finish();
                             game.enter_remote_dimension(
-                                &overworld,
+                                lp, &overworld,
                                 RemoteDimensionEntry::Respawn,
                                 Reason::NetherPortal,
                             );
                         }
+                    })
                     });
                 },
             );

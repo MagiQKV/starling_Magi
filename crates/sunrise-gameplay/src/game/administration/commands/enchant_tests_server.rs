@@ -5,6 +5,7 @@ const RIPTIDE: &str = "minecraft:riptide";
 
 pub fn enchant_outcome(
     game: &mut crate::game::ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
     target: &str,
     level: u32,
     success: bool,
@@ -14,8 +15,9 @@ pub fn enchant_outcome(
 ) {
     let command = format!("enchant {target} {RIPTIDE} {level}");
     game.server.chat_capture = Some(Vec::new());
-    let (ok, outcome) =
-        game.recording_command_outcome(|g| g.as_console(|g| g.run_command(&command)));
+    let (ok, outcome) = game.recording_command_outcome(lp, |g, lp| {
+        g.as_console(lp, |g, lp| g.run_command(lp, &command))
+    });
     let feedback = game.server.chat_capture.take().unwrap();
     assert_eq!(
         (ok, outcome),

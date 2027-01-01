@@ -10,8 +10,8 @@ use crate::content::resource::{Ends, advance_transfer_index, move_once};
 use crate::{
     Capability, Direction, DispenseItemEvent, Dispensed, FLUIDS, FluidResource, FluidStack,
     GameEventContext, Hand, HostBlockStates, HostTransaction, ITEM_FLUIDS, ItemPlace, LevelRef,
-    PlayerRef, ResourceHandler, ScratchError, ServerHost, SoundSource, TransactionError,
-    backend_mut_of,
+    PlayerBodyRef, PlayerRef, ResourceHandler, ScratchError, ServerHost, SoundSource,
+    TransactionError, backend_mut_of,
 };
 
 /// `FluidType.BUCKET_VOLUME`: what a source block holds, and what a placement takes.
@@ -103,8 +103,8 @@ pub fn interact_with_handler(
     let at = match pos {
         Some([x, y, z]) => Some([x, y, z].map(|c| f64::from(c) + 0.5)),
         None => player
-            .entity()
-            .position(host)
+            .body(host)
+            .and_then(|body| body.entity().position(host))
             .map(|[x, y, z]| [x, y + 0.5, z]),
     };
     if let Some(at) = at {
@@ -146,7 +146,9 @@ pub fn trigger_sound_and_game_event(
         false => "minecraft:fluid_place",
     };
     let context = GameEventContext {
-        source_entity: player.map(PlayerRef::entity),
+        source_entity: player
+            .and_then(|player| player.body(host))
+            .map(PlayerBodyRef::entity),
         affected_state: None,
     };
     level.game_event(host, event, at, context);
@@ -382,8 +384,8 @@ fn move_first(
         };
         let want = from.amount(host, index);
         let ends = Ends {
-            from,
-            to,
+            from: Some(from.owner_str()),
+            to: Some(to.owner_str()),
             at: &index,
         };
         let moved = move_once(

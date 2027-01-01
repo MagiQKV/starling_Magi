@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashMap;
+use crate::fast_hash::FxHashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplineError {
@@ -228,7 +228,7 @@ impl CubicSpline {
     fn compile(
         &self,
         inputs: &[Arc<dyn DensitySampler>],
-        ids: &mut HashMap<usize, usize>,
+        ids: &mut FxHashMap<usize, usize>, // LOOKUP
         coordinates: &mut Vec<Arc<dyn DensitySampler>>,
     ) -> Result<Self, SplineError> {
         match self {
@@ -278,7 +278,7 @@ impl SplineSampler {
             return Err(SplineError::NanConstant);
         }
         let mut coordinates = Vec::new();
-        let spline = spline.compile(inputs, &mut HashMap::new(), &mut coordinates)?;
+        let spline = spline.compile(inputs, &mut FxHashMap::default(), &mut coordinates)?; // LOOKUP
         Ok(Self {
             spline,
             coordinates,

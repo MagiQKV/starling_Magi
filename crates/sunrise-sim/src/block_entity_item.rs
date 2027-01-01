@@ -170,9 +170,9 @@ pub fn spawner_entity(stack: &crate::items::ItemStack) -> Option<String> {
 
 /// A part of a block entity's NBT that its item holds as a component.
 #[derive(Clone, Copy)]
-enum Part {
+enum Part<'a> {
     /// The NBT key and the component hold the same value.
-    Same(&'static str, &'static str),
+    Same(&'a str, &'a str),
     /// `Items` as `minecraft:container`, in a container of this many slots.
     Items(usize),
     /// `LootTable` and `LootTableSeed` as `minecraft:container_loot`.
@@ -182,15 +182,15 @@ enum Part {
     /// A decorated pot's `item` as `minecraft:container`.
     PotItem,
     /// Left out of the item's data, with no component.
-    Drop(&'static str),
+    Drop(&'a str),
 }
-const NAME: Part = Part::Same("CustomName", "minecraft:custom_name");
-const LOCK: Part = Part::Same("lock", "minecraft:lock");
+const NAME: Part<'static> = Part::Same("CustomName", "minecraft:custom_name");
+const LOCK: Part<'static> = Part::Same("lock", "minecraft:lock");
 const CONTAINER: &str = "minecraft:container";
 
 /// Each type's `removeComponentsFromTag`, `collectImplicitComponents` and
 /// `applyImplicitComponents`.
-fn parts(id: &str) -> &'static [Part] {
+fn parts(id: &str) -> &'static [Part<'static>] {
     match id {
         "minecraft:chest"
         | "minecraft:trapped_chest"
@@ -230,8 +230,43 @@ fn parts(id: &str) -> &'static [Part] {
     }
 }
 
+/// The implicit components a mod type declared (`BlockEntityTypeBuilder::implicit_component`):
+/// the NBT key and component of each, which hold the same value. Vanilla types have none.
+fn mod_mapping(id: &str) -> &'static [(String, String)] {
+    if id.starts_with("minecraft:") {
+        &[]
+    } else {
+        mod_api::__private::block_entity_implicit_components(id)
+    }
+}
+
+/// A type's parts: its vanilla ones, then the ones a mod type declared as `mapped`.
+fn part_list<'a>(
+    id: &str,
+    mapped: &'a [(String, String)],
+) -> impl Iterator<Item = Part<'a>> + use<'a> {
+    parts(id).iter().copied().chain(
+        mapped
+            .iter()
+            .map(|(key, component)| Part::Same(key, component)),
+    )
+}
+
+/// The value of `component` on the item a type's block entity is picked into or placed from: a
+/// mod type uses its own prototype, since vanilla defaults only apply to the vanilla parts.
+fn default_of(
+    component: &str,
+    mapped: &[(String, String)],
+    defaults: Option<&Compound>,
+) -> Option<Tag> {
+    if mapped.iter().any(|(_, c)| c == component) {
+        return defaults.and_then(|d| d.get_str(component)).cloned();
+    }
+    item_default(component)
+}
+
 /// The component a part reads, and what it holds for `tag` (None: unset).
-fn collect(part: Part, tag: &Tag) -> Option<(&'static str, Option<Tag>)> {
+fn collect<'a>(part: Part<'a>, tag: &Tag) -> Option<(&'a str, Option<Tag>)> {
     Some(match part {
         Part::Same(key, component) => (
             component,
@@ -345,13 +380,42 @@ fn custom_only(saved: &Tag) -> Compound {
 /// `BlockEntity.collectComponents`: explicit components plus the type's implicit components.
 /// Unlike Ctrl + Pick Block, this does not carry the remaining block entity NBT.
 pub fn collected_components(saved: &Tag) -> Compound {
+    collected_components_with_hooks(saved, None)
+}
+
+/// Collect components, applying callback output after the built-in mappings.
+pub fn collected_components_with_hooks(
+    saved: &Tag,
+    output: Option<&mod_api::ImplicitComponentOutput>,
+) -> Compound {
     let id = block_entity_nbt::id(saved).unwrap_or_default();
+    let mut result = collected_with(saved, &id, mod_mapping(&id));
+    merge_hook_output(&mut result, output);
+    result
+}
+
+fn merge_hook_output(collected: &mut Compound, output: Option<&mod_api::ImplicitComponentOutput>) {
+    if let Some(output) = output {
+        for (key, value) in output.entries() {
+            match value {
+                Some(value) => {
+                    collected.insert(key.as_str().into(), value.clone());
+                }
+                None => {
+                    collected.remove(&JavaString::from(key.as_str()));
+                }
+            }
+        }
+    }
+}
+
+fn collected_with(saved: &Tag, id: &str, mapped: &[(String, String)]) -> Compound {
     let mut collected = match saved.get("components") {
         Some(Tag::Compound(c)) => c.clone(),
         _ => Compound::new(),
     };
-    for part in parts(&id) {
-        if let Some((component, value)) = collect(*part, saved) {
+    for part in part_list(id, mapped) {
+        if let Some((component, value)) = collect(part, saved) {
             match value {
                 Some(v) => collected.insert(component.into(), v),
                 None => collected.remove(&JavaString::from(component)),
@@ -361,15 +425,71 @@ pub fn collected_components(saved: &Tag) -> Compound {
     collected
 }
 
+/// [`pick`] for the block entity of `block`: a declared container's empty list is no data,
+/// as `BaseContainerBlockEntity.removeComponentsFromTag` strips `Items`.
+pub fn pick_block(saved: &Tag, block: &str) -> Compound {
+    pick_block_with_hooks(saved, block, None, None)
+}
+
+/// [`pick_with_hooks`] for the block entity of `block`, dropping a declared container's
+/// empty items list as `BaseContainerBlockEntity.removeComponentsFromTag` drops `Items`.
+pub fn pick_block_with_hooks(
+    saved: &Tag,
+    block: &str,
+    defaults: Option<&Compound>,
+    output: Option<&mod_api::ImplicitComponentOutput>,
+) -> Compound {
+    let mut saved = saved.clone();
+    if let Tag::Compound(map) = &mut saved
+        && crate::save::block_mod_item_slots(block) > 0
+    {
+        let path = crate::save::block_entity_encode::mod_items_path(block);
+        block_entity_nbt::drop_empty_items(map, path);
+    }
+    pick_with_hooks(&saved, defaults, output)
+}
+
 /// `addBlockDataToItem`: the component patch Ctrl + Pick Block gives the clone
 /// item of the block entity saved as `saved` (a full, canonical compound).
 pub fn pick(saved: &Tag) -> Compound {
+    pick_with_defaults(saved, None)
+}
+
+/// [`pick`] for a clone item whose prototype holds `defaults` (its default components): a
+/// mod type's declared component equal to the prototype's is no change to the patch.
+pub fn pick_with_defaults(saved: &Tag, defaults: Option<&Compound>) -> Compound {
+    pick_with_hooks(saved, defaults, None)
+}
+
+/// Build a picked-item patch using prototype defaults and callback output.
+pub fn pick_with_hooks(
+    saved: &Tag,
+    defaults: Option<&Compound>,
+    output: Option<&mod_api::ImplicitComponentOutput>,
+) -> Compound {
     let id = block_entity_nbt::id(saved).unwrap_or_default();
+    let hooks = mod_api::__private::block_entity_implicit_hooks(&id);
+    // A failed collect (registered, no output) keeps its keys in the item's data.
+    let remove_keys = hooks
+        .filter(|h| h.hooks.collect.is_none() || output.is_some())
+        .map(|h| h.hooks.remove_keys.as_slice())
+        .unwrap_or_default();
+    pick_with_inner(saved, &id, mod_mapping(&id), defaults, output, remove_keys)
+}
+
+fn pick_with_inner(
+    saved: &Tag,
+    id: &str,
+    mapped: &[(String, String)],
+    defaults: Option<&Compound>,
+    output: Option<&mod_api::ImplicitComponentOutput>,
+    remove_keys: &[String],
+) -> Compound {
     let mut patch = Compound::new();
     // BlockItem.setBlockEntityData after removeComponentsFromTag.
     let mut data = custom_only(saved);
-    for part in parts(&id) {
-        let key = match *part {
+    for part in part_list(id, mapped) {
+        let key = match part {
             Part::Same(key, _) | Part::Drop(key) => key,
             Part::Items(_) => "Items",
             Part::Loot => {
@@ -381,15 +501,26 @@ pub fn pick(saved: &Tag) -> Compound {
         };
         data.remove(&JavaString::from(key));
     }
+    for key in remove_keys {
+        data.remove(&JavaString::from(key.as_str()));
+    }
     if !data.is_empty() {
-        data.insert("id".into(), Tag::String(id.as_str().into()));
+        data.insert("id".into(), Tag::String(id.into()));
         patch.insert(BLOCK_ENTITY_DATA.into(), Tag::Compound(data));
     }
     // ItemStack.applyComponents(collectComponents()): the block entity's own
     // components, then the implicit ones; a value equal to the item's own is
     // no change.
-    for (component, value) in collected_components(saved) {
-        if item_default(&component.to_string_lossy()).as_ref() == Some(&value) {
+    let mut collected = collected_with(saved, id, mapped);
+    merge_hook_output(&mut collected, output);
+    for (component, value) in collected {
+        if defaults
+            .and_then(|d| d.get(&component))
+            .cloned()
+            .or_else(|| default_of(&component.to_string_lossy(), mapped, defaults))
+            .as_ref()
+            == Some(&value)
+        {
             patch.remove(&component);
         } else {
             patch.insert(component, value);
@@ -403,18 +534,48 @@ pub fn pick(saved: &Tag) -> Compound {
 /// item's data of the same type, op-only types only when `game_master`, the
 /// player can use game master blocks), then `applyComponentsFromItemStack`.
 pub fn place(saved: &Tag, components: &Compound, game_master: bool) -> Tag {
-    place_with_load_result(saved, components, game_master).0
+    place_with_load_result(saved, components, game_master, None).0
 }
 
-/// Returns the placed tag and whether `TypedEntityData.loadInto` applied custom data.
+/// Returns the placed tag and whether the placement loaded custom data: `TypedEntityData.loadInto`
+/// applied some, or a mod type's declared implicit component changed the block entity. `defaults`
+/// are the item prototype's default components, which a mod type's declared component falls back to.
 pub fn place_with_load_result(
     saved: &Tag,
     components: &Compound,
     game_master: bool,
+    defaults: Option<&Compound>,
+) -> (Tag, bool) {
+    place_with_hooks(saved, components, game_master, defaults, None)
+}
+
+/// Applies mod-defined implicit components to custom block entity data.
+pub type ApplyMod<'f> = dyn FnMut(&mut Compound, &mut mod_api::ImplicitComponentInput<'_>) + 'f;
+
+/// Place an item and apply its implicit components through the supplied callback.
+pub fn place_with_hooks(
+    saved: &Tag,
+    components: &Compound,
+    game_master: bool,
+    defaults: Option<&Compound>,
+    apply: Option<&mut ApplyMod<'_>>,
 ) -> (Tag, bool) {
     let Some(id) = block_entity_nbt::id(saved) else {
         return (saved.clone(), false);
     };
+    let mapped = mod_mapping(&id);
+    place_with_inner(saved, &id, mapped, components, game_master, defaults, apply)
+}
+
+fn place_with_inner(
+    saved: &Tag,
+    id: &str,
+    mapped: &[(String, String)],
+    components: &Compound,
+    game_master: bool,
+    defaults: Option<&Compound>,
+    apply: Option<&mut ApplyMod<'_>>,
+) -> (Tag, bool) {
     let Tag::Compound(mut tag) = saved.clone() else {
         return (saved.clone(), false);
     };
@@ -424,7 +585,7 @@ pub fn place_with_load_result(
         && data
             .get(&JavaString::from("id"))
             .is_some_and(|t| matches!(t, Tag::String(s) if s.to_string_lossy() == id))
-        && (game_master || !OP_ONLY.contains(&id.as_str()))
+        && (game_master || !OP_ONLY.contains(&id))
     {
         let custom = custom_only(saved);
         let mut merged = custom.clone();
@@ -456,24 +617,32 @@ pub fn place_with_load_result(
     let get = |c: &str| match components.get(&JavaString::from(c)) {
         Some(v) => Some(v.clone()),
         None if components.contains_key(&JavaString::from(format!("!{c}").as_str())) => None,
-        None => item_default(c),
+        None => default_of(c, mapped, defaults),
     };
-    let mut set = |key: &str, value: Option<Tag>| match value {
-        Some(v) => tag.insert(key.into(), v),
-        None => tag.remove(&JavaString::from(key)),
+    let mut mapped_changed = false;
+    let mut set = |key: &str, value: Option<Tag>, declared: bool| {
+        if declared {
+            mapped_changed |= tag.get(&JavaString::from(key)) != value.as_ref();
+        }
+        match value {
+            Some(v) => tag.insert(key.into(), v),
+            None => tag.remove(&JavaString::from(key)),
+        }
     };
-    for part in parts(&id) {
-        match *part {
+    for part in part_list(id, mapped) {
+        match part {
             Part::Same(key, component) => {
+                let declared = mapped.iter().any(|(k, c)| k == key && c == component);
                 read.push(component);
                 // A sign item that carries no text leaves the block's own: a content
                 // sign's declared colour and glow (`createDefaultSignText`).
-                let keeps_text = SIGN_TEXT.contains(&component)
+                let keeps_text = !declared
+                    && SIGN_TEXT.contains(&component)
                     && !components.contains_key(&JavaString::from(component))
                     && !components
                         .contains_key(&JavaString::from(format!("!{component}").as_str()));
                 if !keeps_text {
-                    set(key, get(component));
+                    set(key, get(component), declared);
                 }
             }
             Part::Items(size) => {
@@ -485,13 +654,13 @@ pub fn place_with_load_result(
                         Tag::Compound(item)
                     })
                     .collect();
-                set("Items", Some(Tag::List(items)));
+                set("Items", Some(Tag::List(items)), false);
             }
             Part::Loot => {
                 read.push("minecraft:container_loot");
                 if let Some(loot) = get("minecraft:container_loot") {
-                    set("LootTable", loot.get("loot_table").cloned());
-                    set("LootTableSeed", loot.get("seed").cloned());
+                    set("LootTable", loot.get("loot_table").cloned(), false);
+                    set("LootTableSeed", loot.get("seed").cloned(), false);
                 }
             }
             Part::Waxed => {
@@ -499,27 +668,69 @@ pub fn place_with_load_result(
                 set(
                     "is_waxed",
                     Some(Tag::Byte(i8::from(get("minecraft:waxed").is_some()))),
+                    false,
                 );
             }
             Part::PotItem => {
                 read.push(CONTAINER);
                 let first = container_slots(get(CONTAINER).as_ref()).find(|(slot, _)| *slot == 0);
-                set("item", first.map(|(_, item)| Tag::Compound(item)));
+                set("item", first.map(|(_, item)| Tag::Compound(item)), false);
             }
             Part::Drop(_) => {}
         }
+    }
+    let mut consumed = Vec::new();
+    if let Some(apply) = apply {
+        let before = custom_only(&Tag::Compound(tag.clone()));
+        let mut data = before.clone();
+        let mut input = mod_api::ImplicitComponentInput::new(components, defaults);
+        apply(&mut data, &mut input);
+        consumed = input.into_consumed();
+        for key in METADATA {
+            data.remove(&JavaString::from(key));
+        }
+        mapped_changed |= data != before;
+        for key in before.keys() {
+            tag.remove(key);
+        }
+        tag.extend(data);
     }
     let own: Compound = components
         .iter()
         .filter(|(k, _)| {
             let k = k.to_string_lossy();
-            !k.starts_with('!') && !read.contains(&k.as_str())
+            !k.starts_with('!') && !read.contains(&k.as_str()) && !consumed.iter().any(|c| c == &k)
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     tag.insert("components".into(), Tag::Compound(own));
     let tag = Tag::Compound(tag);
-    (canonical(&tag).unwrap_or(tag), custom_data_loaded)
+    (
+        canonical(&tag).unwrap_or(tag),
+        custom_data_loaded || mapped_changed,
+    )
+}
+
+#[cfg(test)]
+fn pick_with(
+    saved: &Tag,
+    id: &str,
+    mapped: &[(String, String)],
+    defaults: Option<&Compound>,
+) -> Compound {
+    pick_with_inner(saved, id, mapped, defaults, None, &[])
+}
+
+#[cfg(test)]
+fn place_with(
+    saved: &Tag,
+    id: &str,
+    mapped: &[(String, String)],
+    components: &Compound,
+    game_master: bool,
+    defaults: Option<&Compound>,
+) -> (Tag, bool) {
+    place_with_inner(saved, id, mapped, components, game_master, defaults, None)
 }
 
 /// The slots of a `minecraft:container` component.
@@ -542,6 +753,112 @@ fn container_slots(container: Option<&Tag>) -> impl Iterator<Item = (i32, Compou
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pick_strips_only_declared_keys() {
+        let saved = snbt(r#"{id:"example:cell",secret:1,other:2}"#);
+        let plain = pick_with_inner(&saved, "example:cell", &[], None, None, &[]);
+        assert_eq!(
+            plain.get_str(BLOCK_ENTITY_DATA).unwrap().get("secret"),
+            Some(&Tag::Int(1))
+        );
+        let stripped = pick_with_inner(&saved, "example:cell", &[], None, None, &["secret".into()]);
+        let data = stripped.get_str(BLOCK_ENTITY_DATA).unwrap();
+        assert_eq!(data.get("secret"), None);
+        assert_eq!(data.get("other"), Some(&Tag::Int(2)));
+    }
+
+    #[test]
+    fn consumed_only_component_leaves_empty_components() {
+        let saved = snbt(r#"{id:"example:cell"}"#);
+        let components = patch(r#"{"example:used":1}"#);
+        let mut apply = |_: &mut Compound, input: &mut mod_api::ImplicitComponentInput<'_>| {
+            input.get("example:used");
+        };
+        let (placed, _) = place_with_hooks(&saved, &components, false, None, Some(&mut apply));
+        assert_eq!(
+            placed.get("components"),
+            Some(&Tag::Compound(Compound::new()))
+        );
+    }
+
+    #[test]
+    fn last_collect_operation_wins_in_pick() {
+        let saved = snbt(r#"{id:"example:cell"}"#);
+        let defaults = patch(r#"{"example:value":1}"#);
+        let mut output = mod_api::ImplicitComponentOutput::default();
+        output.remove("example:value");
+        output.set("example:value", Tag::Int(2));
+        let picked = pick_with_hooks(&saved, Some(&defaults), Some(&output));
+        assert_eq!(picked.get_str("example:value"), Some(&Tag::Int(2)));
+        assert_eq!(picked.get_str("!example:value"), None);
+    }
+
+    #[test]
+    fn hook_collect_overrides_and_removes_components() {
+        let saved = snbt(r#"{id:"example:cell",components:{"example:a":1,"example:b":2}}"#);
+        let mut output = mod_api::ImplicitComponentOutput::default();
+        output.set("example:a", Tag::Int(3));
+        output.remove("example:b");
+        let result = collected_components_with_hooks(&saved, Some(&output));
+        assert_eq!(result.get_str("example:a"), Some(&Tag::Int(3)));
+        assert_eq!(result.get_str("example:b"), None);
+        let defaults = patch(r#"{"example:a":3,"example:b":2}"#);
+        let picked = pick_with_hooks(&saved, Some(&defaults), Some(&output));
+        assert_eq!(picked.get_str("example:a"), None);
+        assert!(picked.get_str("!example:b").is_none());
+        assert_eq!(picked.get_str("example:b"), None);
+    }
+
+    #[test]
+    fn hook_reads_defaults_and_empty_values() {
+        let saved = snbt(r#"{id:"example:cell"}"#);
+        let defaults = patch(r#"{"example:default":7}"#);
+        let components = patch(r#"{"example:empty":{},"example:other":4}"#);
+        let mut apply = |_: &mut Compound, input: &mut mod_api::ImplicitComponentInput<'_>| {
+            assert_eq!(input.get("example:default"), Some(&Tag::Int(7)));
+            assert_eq!(
+                input.get("example:empty"),
+                Some(&Tag::Compound(Compound::new()))
+            );
+        };
+        let (placed, _) = place_with_hooks(
+            &saved,
+            &components,
+            false,
+            Some(&defaults),
+            Some(&mut apply),
+        );
+        let own = placed.get("components").unwrap();
+        assert_eq!(own.get("example:empty"), None);
+        assert_eq!(own.get("example:other"), Some(&Tag::Int(4)));
+    }
+
+    #[test]
+    fn hook_reads_after_merge_and_leaves_unconsumed_components() {
+        let saved = snbt(r#"{id:"example:cell",x:1,charge:1}"#);
+        let components = patch(
+            r#"{"minecraft:block_entity_data":{id:"example:cell",charge:2},"example:used":3,"example:other":4}"#,
+        );
+        let mut apply = |data: &mut Compound, input: &mut mod_api::ImplicitComponentInput<'_>| {
+            assert_eq!(data.get_str("charge"), Some(&Tag::Int(2)));
+            assert_eq!(input.get("example:used"), Some(&Tag::Int(3)));
+            data.insert("id".into(), Tag::String("bad:id".into()));
+        };
+        let (placed, _) = place_with_hooks(&saved, &components, false, None, Some(&mut apply));
+        assert_eq!(placed.get("id"), saved.get("id"));
+        assert_eq!(
+            placed.get("components").and_then(|c| c.get("example:used")),
+            None
+        );
+        assert_eq!(
+            placed
+                .get("components")
+                .and_then(|c| c.get("example:other")),
+            Some(&Tag::Int(4))
+        );
+    }
+
     use super::*;
 
     fn snbt(text: &str) -> Tag {
@@ -695,15 +1012,180 @@ mod tests {
                 .and_then(|c| c.get("minecraft:custom_name")),
             Some(&Tag::String("Box".into()))
         );
-        // An item without a patch places no empty one, as a chunk saves it.
+        // An item without a patch places an empty one, as a chunk saves it.
         let mut bare = patch.clone();
         bare.remove(&JavaString::from("minecraft:custom_name"));
-        assert_eq!(place(&fresh, &bare, false).get("components"), None);
+        assert_eq!(
+            place(&fresh, &bare, false).get("components"),
+            Some(&Tag::Compound(Compound::new()))
+        );
         // Another type's data is ignored.
         let other = saved("{id:\"example:tank\",x:9,y:9,z:9}");
         assert_eq!(place(&other, &patch, false).get("Amount"), None);
         // An undeclared type has no saved form.
         assert_eq!(canonical(&snbt("{id:\"example:nope\",x:0,y:0,z:0}")), None);
+    }
+
+    fn mapping() -> Vec<(String, String)> {
+        vec![
+            ("CustomName".into(), "minecraft:custom_name".into()),
+            ("Energy".into(), "test:energy".into()),
+        ]
+    }
+    fn patch(text: &str) -> Compound {
+        let Tag::Compound(c) = snbt(text) else {
+            unreachable!()
+        };
+        c
+    }
+    fn get(tag: &Tag, key: &str) -> Option<Tag> {
+        tag.get(key).cloned()
+    }
+
+    #[test]
+    fn a_mod_types_declared_components_leave_its_data_and_override_extras() {
+        let mapped = mapping();
+        let cell = snbt(
+            "{id:\"example:cell\",x:1,y:2,z:3,CustomName:\"Box\",Energy:7,Mode:2,\
+             components:{\"minecraft:custom_name\":\"Old\",\"example:extra\":1b}}",
+        );
+        let collected = collected_with(&cell, "example:cell", &mapped);
+        assert_eq!(
+            collected.get(&JavaString::from("minecraft:custom_name")),
+            Some(&Tag::String("Box".into()))
+        );
+        assert_eq!(
+            collected.get(&JavaString::from("test:energy")),
+            Some(&Tag::Int(7))
+        );
+        assert_eq!(
+            collected.get(&JavaString::from("example:extra")),
+            Some(&Tag::Byte(1))
+        );
+        let picked = pick_with(&cell, "example:cell", &mapped, None);
+        let data = picked
+            .get(&JavaString::from(BLOCK_ENTITY_DATA))
+            .expect("data");
+        assert_eq!(data.get("Mode"), Some(&Tag::Int(2)));
+        assert_eq!(data.get("Energy"), None);
+        assert_eq!(data.get("CustomName"), None);
+        // A key the block entity leaves unset removes the extra component of the same name.
+        let unnamed = snbt(
+            "{id:\"example:cell\",x:1,y:2,z:3,\
+             components:{\"minecraft:custom_name\":\"Old\"}}",
+        );
+        let collected = collected_with(&unnamed, "example:cell", &mapped);
+        assert_eq!(
+            collected.get(&JavaString::from("minecraft:custom_name")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_placed_mod_item_gives_back_declared_components_and_says_so() {
+        let mapped = mapping();
+        let cell = snbt("{id:\"example:cell\",x:1,y:2,z:3,CustomName:\"Box\",Energy:7,Mode:2}");
+        let picked = pick_with(&cell, "example:cell", &mapped, None);
+        let fresh = snbt("{id:\"example:cell\",x:9,y:9,z:9}");
+        let (placed, changed) = place_with(&fresh, "example:cell", &mapped, &picked, false, None);
+        assert!(changed);
+        assert_eq!(get(&placed, "Energy"), Some(Tag::Int(7)));
+        assert_eq!(get(&placed, "CustomName"), Some(Tag::String("Box".into())));
+        assert_eq!(get(&placed, "Mode"), Some(Tag::Int(2)));
+        assert_eq!(get(&placed, "x"), Some(Tag::Int(9)));
+        // The declared components never stay in the block entity's own component patch.
+        for component in ["minecraft:custom_name", "test:energy"] {
+            assert_eq!(
+                placed.get("components").and_then(|c| c.get(component)),
+                None
+            );
+        }
+        // An item with nothing declared changes nothing.
+        let (same, changed) = place_with(
+            &fresh,
+            "example:cell",
+            &mapped,
+            &Compound::new(),
+            false,
+            None,
+        );
+        assert!(!changed);
+        assert_eq!(get(&same, "Energy"), None);
+        // Other components stay the block entity's own.
+        let extra = patch("{\"example:extra\":1b,\"test:energy\":3}");
+        let (placed, changed) = place_with(&fresh, "example:cell", &mapped, &extra, false, None);
+        assert!(changed);
+        assert_eq!(get(&placed, "Energy"), Some(Tag::Int(3)));
+        assert_eq!(
+            placed
+                .get("components")
+                .and_then(|c| c.get("example:extra")),
+            Some(&Tag::Byte(1))
+        );
+    }
+
+    #[test]
+    fn a_prototype_default_and_a_removal_decide_a_declared_component() {
+        let mapped = mapping();
+        let defaults = patch("{\"test:energy\":5}");
+        let fresh = snbt("{id:\"example:cell\",x:9,y:9,z:9}");
+        // An item that does not set it holds the prototype's value.
+        let (placed, changed) = place_with(
+            &fresh,
+            "example:cell",
+            &mapped,
+            &Compound::new(),
+            false,
+            Some(&defaults),
+        );
+        assert!(changed);
+        assert_eq!(get(&placed, "Energy"), Some(Tag::Int(5)));
+        // An item that removes it holds none, whatever the prototype says.
+        let removed = patch("{\"!test:energy\":{}}");
+        let (placed, changed) = place_with(
+            &fresh,
+            "example:cell",
+            &mapped,
+            &removed,
+            false,
+            Some(&defaults),
+        );
+        assert!(!changed);
+        assert_eq!(get(&placed, "Energy"), None);
+        // Picking a value equal to the prototype's leaves the patch alone.
+        let same = snbt("{id:\"example:cell\",x:1,y:2,z:3,Energy:5}");
+        let picked = pick_with(&same, "example:cell", &mapped, Some(&defaults));
+        assert!(picked.get(&JavaString::from("test:energy")).is_none());
+        let other = snbt("{id:\"example:cell\",x:1,y:2,z:3,Energy:6}");
+        let picked = pick_with(&other, "example:cell", &mapped, Some(&defaults));
+        assert_eq!(
+            picked.get(&JavaString::from("test:energy")),
+            Some(&Tag::Int(6))
+        );
+        let none = pick_with(&same, "example:cell", &mapped, None);
+        assert_eq!(
+            none.get(&JavaString::from("test:energy")),
+            Some(&Tag::Int(5))
+        );
+    }
+
+    #[test]
+    fn vanilla_types_ignore_a_declared_mapping() {
+        assert!(mod_mapping("minecraft:chest").is_empty());
+        let chest = saved("{id:\"minecraft:chest\",x:1,y:2,z:3,CustomName:\"Loot\"}");
+        // The vanilla parts alone decide a vanilla type: its name is still its own component.
+        assert_eq!(
+            collected_with(&chest, "minecraft:chest", &[]),
+            collected_components(&chest)
+        );
+        assert_eq!(
+            pick_with(&chest, "minecraft:chest", &[], None),
+            pick(&chest)
+        );
+        assert_eq!(
+            pick_with(&chest, "minecraft:chest", &[], Some(&patch("{}"))),
+            pick(&chest)
+        );
     }
 
     #[test]

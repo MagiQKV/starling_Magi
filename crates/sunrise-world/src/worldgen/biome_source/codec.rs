@@ -41,15 +41,15 @@ pub enum BiomeSourceDefinition {
 }
 #[derive(Clone, Debug)]
 pub struct BiomeSourceCatalog {
-    biomes: BTreeSet<String>,
-    tags: BTreeMap<String, Vec<String>>,
-    presets: BTreeSet<String>,
+    biomes: BTreeSet<String>,            // LOOKUP
+    tags: BTreeMap<String, Vec<String>>, // LOOKUP
+    presets: BTreeSet<String>,           // LOOKUP
 }
 impl BiomeSourceCatalog {
     pub fn new(
-        biomes: &BTreeSet<String>,
-        tags: &BTreeMap<String, Vec<String>>,
-        presets: &BTreeSet<String>,
+        biomes: &BTreeSet<String>,            // LOOKUP
+        tags: &BTreeMap<String, Vec<String>>, // LOOKUP
+        presets: &BTreeSet<String>,           // LOOKUP
     ) -> Result<Self, DecodeError> {
         let biomes = biomes
             .iter()
@@ -59,7 +59,8 @@ impl BiomeSourceCatalog {
             .iter()
             .map(|v| identifier(v))
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let mut resolved = BTreeMap::new();
+        let mut resolved = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: first error only, result keyed
         for (name, members) in tags {
             let members = members
                 .iter()
@@ -214,7 +215,7 @@ impl BiomeSourceCatalog {
     pub fn bind_custom_source(
         &self,
         json: &str,
-        presets: &BTreeMap<String, String>,
+        presets: &BTreeMap<String, String>, // LOOKUP
         seed: i64,
     ) -> Result<ResolvedBiomeSource, BiomeSourceError> {
         let definition = self.decode(json)?;

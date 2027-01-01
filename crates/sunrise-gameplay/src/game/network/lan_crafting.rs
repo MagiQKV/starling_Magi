@@ -4,6 +4,10 @@
 //! guest's inventory, with vanilla's packets: OpenScreen, container clicks
 //! and their corrections, and the grid back into the inventory when the menu
 //! closes (`AbstractContainerMenu.clearContainer`).
+use crate::game::server_side::ServerPlayer;
+use crate::game::server_side::players::{
+    Players, ServerPlayers, ServerPlayersRef, turn_mode_view, turn_progress_view, turn_view,
+};
 use sunrise_gameplay_common::game::lan_menu_data::{FurnaceMenuEffects, GuestMenuEffects};
 use sunrise_gameplay_common::game::{
     api_values::{project_stack, stack_read_metadata},
@@ -12,11 +16,14 @@ use sunrise_gameplay_common::game::{
 };
 use sunrise_items::items::{ItemStack, Items};
 use sunrise_level::containers::{BlockEntity, ModMenuType};
+use sunrise_level::fast_hash::FxHashSet;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
 use sunrise_sim::lan::recipes;
 use sunrise_sim::{
     furnace::FurnaceCooking,
     lan::{
+        ModePartsRef, PlayerBodies as _, PlayerKey, PlayerParts, PlayerPartsRef,
+        PlayerProgress as _, PlayerRecords, ProgressPartsRef,
         guest::Guest,
         menu::{LinkedSlots, ModCraft, Slots, linked_slot_count, write_links},
     },
@@ -45,7 +52,7 @@ impl MenuRemoval {
 #[derive(Default)]
 pub(in crate::game) struct LinkScratch {
     asked: Vec<[i32; 3]>,
-    seen: std::collections::HashSet<(i32, i32, i32)>,
+    seen: FxHashSet<(i32, i32, i32)>, // LOOKUP
     links: Vec<(i32, i32, i32)>,
 }
 
@@ -63,16 +70,21 @@ pub(in crate::game) enum RecipePlacementIntent<'a> {
     },
 }
 
-fn guest_open_window(host: &super::lan::LanHost, conn: u32) -> i32 {
+fn guest_open_window(
+    host: &super::lan::LanHost,
+    players: &Players,
+    turn: &ServerPlayer,
+    conn: u32,
+) -> i32 {
     if let Some(m) = host.hub.guest(conn).and_then(|g| g.menu.as_ref()) {
         return m.window;
     }
-    if let Some((window, _, _)) = super::native_menus::open_menu_of(host, conn) {
+    if let Some((window, _, _)) = super::native_menus::open_menu_of(host, players, turn, conn) {
         return window;
     }
-    host.menus
-        .get(&conn)
-        .and_then(|menus| {
+    conn_player(players, turn, host, conn)
+        .and_then(|player| {
+            let menus = &player.menus;
             menus
                 .crafting
                 .table
@@ -114,19 +126,92 @@ pub(in crate::game) fn input(id: i32) -> Input {
 const ARMOR: [usize; 4] = [39, 38, 37, 36];
 const OFFHAND: usize = 40;
 
+pub(in crate::game) const NO_RECORD: &str = "a listed guest row has a reachable player record";
+
+/// `conn`'s server box wherever its record is: the turn's while it acts, else its slot's, suspended included.
+pub(in crate::game) fn conn_player<'a>(
+    players: &'a Players,
+    turn: &'a ServerPlayer,
+    host: &super::lan::LanHost,
+    conn: u32,
+) -> Option<&'a ServerPlayer> {
+    let key = Players::key_of(host, conn)?;
+    if players.actor() == Some(key) {
+        return Some(turn);
+    }
+    players.get(key).map(|record| &*record.server)
+}
+
+/// [`conn_player`] for writing.
+pub(in crate::game) fn conn_player_mut<'a>(
+    players: &'a mut Players,
+    turn: &'a mut ServerPlayer,
+    host: &super::lan::LanHost,
+    conn: u32,
+) -> Option<&'a mut ServerPlayer> {
+    let key = Players::key_of(host, conn)?;
+    if players.actor() == Some(key) {
+        return Some(turn);
+    }
+    players.get_mut(key).map(|record| &mut *record.server)
+}
+
+/// A guest's item state for reads: the turn's boxes while they act, their slot otherwise.
+pub(in crate::game) fn record_view<'a>(
+    players: &'a Players,
+    lp: &'a crate::game::server_side::ServerTurn,
+    key: PlayerKey,
+) -> PlayerPartsRef<'a> {
+    if players.actor() == Some(key) {
+        return turn_view(&lp.common.pl, &lp.pl);
+    }
+    players.get(key).expect(NO_RECORD).view()
+}
+
+/// A guest's progression for reads: the turn's boxes while they act, their slot otherwise.
+pub(in crate::game) fn progress_record_view<'a>(
+    players: &'a Players,
+    lp: &'a crate::game::server_side::ServerTurn,
+    key: PlayerKey,
+) -> ProgressPartsRef<'a> {
+    if players.actor() == Some(key) {
+        let attachments = &players.header(key).expect(NO_RECORD).attachments;
+        return turn_progress_view(&lp.common.pl, &lp.pl, attachments);
+    }
+    let (record, attachments) = players.record_and_attachments(key).expect(NO_RECORD);
+    record.progress_view(attachments)
+}
+
+/// A guest's mode group for reads: the turn's boxes while they act, their slot otherwise.
+pub(in crate::game) fn mode_record_view<'a>(
+    players: &'a Players,
+    lp: &'a crate::game::server_side::ServerTurn,
+    key: PlayerKey,
+) -> ModePartsRef<'a> {
+    if players.actor() == Some(key) {
+        return turn_mode_view(&lp.common.pl, &lp.pl);
+    }
+    players.get(key).expect(NO_RECORD).mode_view()
+}
+
 /// The guest's inventory, armor, off hand, selection and carried stack into `menu`.
-pub(in crate::game) fn load_player(menu: &mut Menu, g: &Guest) {
+pub(in crate::game) fn load_player(
+    menu: &mut Menu,
+    creative: bool,
+    player: PlayerPartsRef<'_>,
+    levels: i32,
+) {
     for i in 0..36 {
-        menu.set_player_item(i, g.inventory[i].clone());
+        menu.set_player_item(i, player.items.inventory[i].clone());
     }
     for (k, slot) in ARMOR.into_iter().enumerate() {
-        menu.set_player_item(slot, g.armor[k].clone());
+        menu.set_player_item(slot, player.items.armor[k].clone());
     }
-    menu.set_player_item(OFFHAND, g.offhand.clone());
-    menu.selected = g.selected;
-    menu.creative = g.creative();
-    menu.levels = g.xp_level;
-    menu.carried = g.carried.clone();
+    menu.set_player_item(OFFHAND, player.items.offhand.clone());
+    menu.selected = player.selected;
+    menu.creative = creative;
+    menu.levels = levels;
+    menu.carried = player.items.carried.clone();
 }
 
 /// The menu engine's kind for a guest's machine or block-backed mod menu.
@@ -161,15 +246,15 @@ pub(in crate::game) fn machine_menu(
 }
 
 /// `load_player` back.
-pub(in crate::game) fn store_player(menu: &mut Menu, g: &mut Guest) {
+pub(in crate::game) fn store_player(menu: &mut Menu, player: &mut PlayerParts<'_>) {
     for i in 0..36 {
-        g.inventory[i] = menu.player_item(i).cloned();
+        player.items.inventory[i] = menu.player_item(i).cloned();
     }
     for (k, slot) in ARMOR.into_iter().enumerate() {
-        g.armor[k] = menu.player_item(slot).cloned();
+        player.items.armor[k] = menu.player_item(slot).cloned();
     }
-    g.offhand = menu.player_item(OFFHAND).cloned();
-    g.carried = menu.carried.take();
+    *player.items.offhand = menu.player_item(OFFHAND).cloned();
+    *player.items.carried = menu.carried.take();
 }
 
 /// Inventory.placeItemBackInInventory for each stack: what doesn't fit is
@@ -184,9 +269,11 @@ fn place_back(menu: &mut Menu, items: &Items, stacks: impl IntoIterator<Item = I
     }
 }
 
-impl crate::game::ServerGame<'_> {
+impl<'g> crate::game::ServerGame<'g> {
     pub(in crate::game) fn guest_slot_env<'s>(
         &'s self,
+        lp: &'s crate::game::server_side::ServerTurn,
+        at: &'s crate::game::server_side::ServerAtRef<'s, 'g>,
         guest: &'s Guest,
         parts: &'s dyn sunrise_sim::mobs::equip::CanEquip,
     ) -> Env<'s> {
@@ -195,36 +282,45 @@ impl crate::game::ServerGame<'_> {
             player_entity_id: Some(guest.entity_id),
             limited_crafting: self.server.lan.as_ref().unwrap().hub.limited_crafting,
             can_equip: Some(parts),
-            known_recipes: Some(if self.server.lan_acting == Some(guest.conn) {
-                &self.common.level.recipe_book
+            known_recipes: Some(if self.server.players.actor_conn() == Some(guest.conn) {
+                &lp.pl.data.recipe_book
             } else {
-                &guest.recipe_book
+                &self
+                    .server
+                    .players
+                    .get(guest.player)
+                    .expect(NO_RECORD)
+                    .server
+                    .data
+                    .recipe_book
             }),
-            ..self.menu_env()
+            ..self.menu_env(lp, at)
         }
     }
 
     /// Runs `op` on the guest's menu with their inventory copied in and back.
     pub fn guest_menu_op<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         menu: &mut Menu,
         op: impl FnOnce(&mut Menu, &Env) -> R,
     ) -> Option<R> {
-        self.guest_menu_op_with(gi, menu, None, op)
+        self.guest_menu_op_with(lp, gi, menu, None, op)
     }
 
     /// `guest_menu_op` with the mods' answer to a decided pickup, when there is one.
     pub(in crate::game) fn guest_menu_op_with<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         menu: &mut Menu,
         stacked: Option<&sunrise_sim::menu::StackedOutcome>,
         op: impl FnOnce(&mut Menu, &Env) -> R,
     ) -> Option<R> {
-        let result = self.guest_menu_edit(gi, menu, stacked, op)?;
+        let result = self.guest_menu_edit(lp, gi, menu, stacked, op)?;
         let conn = self.server.lan.as_ref()?.hub.guests[gi].conn;
-        self.publish_guest_menu_effects(conn, GuestMenuEffects::take(menu));
+        self.publish_guest_menu_effects(lp, conn, GuestMenuEffects::take(menu));
         Some(result)
     }
 
@@ -232,6 +328,7 @@ impl crate::game::ServerGame<'_> {
     /// caller accepts the action. No `Env` survives this call.
     pub(in crate::game) fn guest_menu_edit<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         menu: &mut Menu,
         stacked: Option<&sunrise_sim::menu::StackedOutcome>,
@@ -245,10 +342,11 @@ impl crate::game::ServerGame<'_> {
         )
         .then(|| {
             let g = &self.server.lan.as_ref().unwrap().hub.guests[gi];
+            let player = record_view(&self.server.players, lp, g.player);
             (0..menu.slot_count())
                 .filter_map(|s| menu.slot(s).cloned())
-                .chain(g.inventory.iter().flatten().cloned())
-                .chain(g.carried.clone())
+                .chain(player.items.inventory.iter().flatten().cloned())
+                .chain(player.items.carried.clone())
                 .collect::<Vec<_>>()
         })
         .filter(|held| {
@@ -261,13 +359,14 @@ impl crate::game::ServerGame<'_> {
         .map(|held| self.level_maps(&held));
         let host = self.server.lan.as_ref()?;
         // `ArmorSlot.mayPlace` asks the parts with the game as `Host`: the menu is the guest's own.
-        let parts = self.menu_can_equip();
+        let parts = self.menu_can_equip(lp);
         let guest = &host.hub.guests[gi];
-        self.load_guest_menu(menu, host, gi);
+        let at = sunrise_gameplay_common::game::SideGame::at_ref(self, lp);
+        self.load_guest_menu(lp, menu, host, gi, &at);
         let env = Env {
             maps: maps.as_ref().map(|m| m as &dyn sunrise_sim::menu::Maps),
             stacked,
-            ..self.guest_slot_env(guest, &parts)
+            ..self.guest_slot_env(lp, &at, guest, &parts)
         };
         menu.brewed_potion_hook = !mod_api::__private::mods().is_empty();
         menu.item_smelted_hook = mod_api::__private::listened(mod_api::HookId::ItemSmelted);
@@ -275,17 +374,16 @@ impl crate::game::ServerGame<'_> {
         if let Some(maps) = maps {
             self.register_made_maps(maps);
         }
-        self.server
-            .lan
-            .as_mut()?
-            .hub
-            .guests
-            .update(gi, |guest| store_player(menu, guest));
+        let key = self.server.lan.as_ref()?.hub.guests[gi].player;
+        let mut players =
+            ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+        store_player(menu, &mut players.parts(key).expect(NO_RECORD));
         Some(result)
     }
 
     pub(in crate::game) fn dispatch_item_smelted(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: mod_api::PlayerRef,
         smelted: &[(ItemStack, u32)],
     ) {
@@ -295,15 +393,22 @@ impl crate::game::ServerGame<'_> {
             };
             let project = |metadata| project_stack(stack, metadata).ok();
             let stack = mod_api::ItemStackView::resident(metadata, &project);
-            self.native_item_smelted(mod_api::__private::ItemSmeltedCall {
-                player,
-                stack,
-                amount_removed: *amount_removed,
-            });
+            self.native_item_smelted(
+                lp,
+                mod_api::__private::ItemSmeltedCall {
+                    player,
+                    stack,
+                    amount_removed: *amount_removed,
+                },
+            );
         }
     }
 
-    pub(in crate::game) fn publish_furnace_menu_effects(&mut self, effects: FurnaceMenuEffects) {
+    pub(in crate::game) fn publish_furnace_menu_effects(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        effects: FurnaceMenuEffects,
+    ) {
         let FurnaceMenuEffects {
             uuid,
             pos,
@@ -312,7 +417,7 @@ impl crate::game::ServerGame<'_> {
             smelted,
         } = effects;
         if award_recipes {
-            let recipes = self.award_furnace_recipes(pos, at);
+            let recipes = self.award_furnace_recipes(lp, pos, at);
             // The extracting player learns what the furnace used, before `item_smelted`.
             let conn = self
                 .server
@@ -321,28 +426,30 @@ impl crate::game::ServerGame<'_> {
                 .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid))
                 .map(|g| g.conn);
             if let Some(conn) = conn {
-                self.as_guest(conn, |game| game.award_recipes(&recipes));
+                self.as_player(lp, conn, |game, lp| game.award_recipes(lp, &recipes));
             }
         }
         if !smelted.is_empty()
             && mod_api::__private::listened(mod_api::HookId::ItemSmelted)
-            && let Some(player) = self.server_player(uuid)
+            && let Some(player) = self.server_player(lp, uuid)
         {
-            self.dispatch_item_smelted(player, &smelted);
+            self.dispatch_item_smelted(lp, player, &smelted);
         }
     }
 
     /// Load the player and slot context for the menu's live queries, without storing any edits.
     fn load_guest_menu<'a>(
         &'a self,
+        lp: &'a crate::game::server_side::ServerTurn,
         menu: &mut Menu,
         host: &'a super::lan::LanHost,
         gi: usize,
+        at: &'a crate::game::server_side::ServerAtRef<'a, 'g>,
     ) -> Env<'a> {
         let guest = &host.hub.guests[gi];
         let open = guest.menu.as_ref();
         let limits = open
-            .map(|opened| opened.slots.stack_limits(&self.common.world, opened.size))
+            .map(|opened| opened.slots.stack_limits(&lp.common.lv.world, opened.size))
             .unwrap_or_default();
         menu.set_container_limits(limits);
         menu.set_block_pos(
@@ -350,18 +457,25 @@ impl crate::game::ServerGame<'_> {
                 .and_then(|opened| opened.pos)
                 .map(|(x, y, z)| [x, y, z]),
         );
-        load_player(menu, guest);
+        let progress = progress_record_view(&self.server.players, lp, guest.player);
+        load_player(
+            menu,
+            mode_record_view(&self.server.players, lp, guest.player).creative(),
+            record_view(&self.server.players, lp, guest.player),
+            progress.experience.level,
+        );
         Env {
             player: Some(guest.uuid),
             player_entity_id: Some(guest.entity_id),
             limited_crafting: host.hub.limited_crafting,
-            known_recipes: Some(&guest.recipe_book),
-            ..self.menu_env()
+            known_recipes: Some(&progress.data.recipe_book),
+            ..self.menu_env(lp, at)
         }
     }
 
     pub(in crate::game) fn publish_guest_menu_effects(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         effects: GuestMenuEffects,
     ) {
@@ -382,48 +496,52 @@ impl crate::game::ServerGame<'_> {
         // `ItemStack.onCraftedBy`'s `Stats.ITEM_CRAFTED` count, before the
         // recipe the take used.
         if !crafted_counts.is_empty() {
-            self.as_guest(conn, |g| {
+            self.as_player(lp, conn, |g, lp| {
                 for (item, count) in crafted_counts {
-                    g.award_stat("crafted", &item, count);
+                    g.award_stat(lp, "crafted", &item, count);
                 }
             });
         }
         if !brewed.is_empty() || !brewed_potion_takes.is_empty() {
-            self.as_guest(conn, |g| {
+            self.as_player(lp, conn, |g, lp| {
                 for stack in &brewed_potion_takes {
-                    g.native_player_brewed_potion(uuid, entity_id, stack);
+                    g.native_player_brewed_potion(lp, uuid, entity_id, stack);
                 }
                 for stack in &brewed {
-                    g.trigger_brewed_potion(stack);
+                    g.trigger_brewed_potion(lp, stack);
                 }
             });
         }
         if !crafted.is_empty() {
-            self.as_guest(conn, |g| g.award_crafted(&crafted));
+            self.as_player(lp, conn, |g, lp| g.award_crafted(lp, &crafted));
         }
         if !item_crafted.is_empty() {
-            self.as_guest(conn, |g| {
-                let player = g.native_acting_id();
+            self.as_player(lp, conn, |g, lp| {
+                let player = g.native_acting_id(lp);
                 for (recipe, stack, inputs) in &item_crafted {
-                    g.native_item_crafted(player, recipe, stack, inputs);
+                    g.native_item_crafted(lp, player, recipe, stack, inputs);
                 }
             });
         }
         if !equipped.is_empty() {
-            self.as_guest(conn, |g| {
+            self.as_player(lp, conn, |g, lp| {
                 for (slot, stack) in equipped {
-                    g.player_equipped(slot, stack.as_ref());
+                    g.player_equipped(lp, slot, stack.as_ref());
                 }
             });
         }
-        self.drop_guest_items(gi, dropped);
+        self.drop_guest_items(lp, gi, dropped);
     }
 
     /// `InventoryMenu.slotsChanged` for guest `uuid`'s crafting grid written outside a click
     /// (a mod's menu slot write, at the root commit): the result made again from the grid, with
     /// `native_prepare_item_craft` as a click has it, kept by the guest and their menu. The
     /// client hears it with the tick's inventory sync.
-    pub(in crate::game::server_side) fn guest_craft_result(&mut self, conn: u32) {
+    pub(in crate::game::server_side) fn guest_craft_result(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) {
         let Some(g) = self
             .server
             .lan
@@ -432,37 +550,44 @@ impl crate::game::ServerGame<'_> {
         else {
             return;
         };
-        let uuid = g.uuid;
+        let (uuid, key) = (g.uuid, g.player);
         let mut result = self
             .recipes()
-            .find(&self.common.loop_context, &g.craft_grid, 2)
+            .find(
+                &self.common.loop_context,
+                record_view(&self.server.players, lp, key).craft2,
+                2,
+            )
             .map(|(_, stack)| stack);
         if mod_api::__private::listened(mod_api::HookId::PrepareItemCraft) {
             let name = g.name.clone();
-            self.native_prepare_item_craft(uuid, &name, None, &mut result);
+            self.native_prepare_item_craft(lp, uuid, &name, None, &mut result);
         }
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
-        if host
-            .hub
-            .update_guest(conn, |g| g.craft_result.clone_from(&result))
-            .is_none()
-        {
+        if host.hub.guest(conn).is_none() {
             return;
         }
-        let menu = host
-            .menus
-            .get_mut(&conn)
-            .and_then(|p| p.crafting.inventory.take());
+        let mut players =
+            ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+        players
+            .parts(key)
+            .expect(NO_RECORD)
+            .craft2_result
+            .clone_from(&result);
+        let menu = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+            .and_then(|p| p.menus.crafting.inventory.take());
         if let Some(mut menu) = menu {
-            menu.set_slot(&self.menu_env(), 0, result);
-            if let Some(play) = self
-                .server
-                .lan
-                .as_mut()
-                .and_then(|host| host.menus.get_mut(&conn))
-            {
+            menu.set_slot(
+                &self.menu_env(
+                    lp,
+                    &sunrise_gameplay_common::game::SideGame::at_ref(self, lp),
+                ),
+                0,
+                result,
+            );
+            if let Some(play) = self.guest_menus_mut(lp, conn) {
                 *play.crafting.inventory = Some(menu);
             }
         }
@@ -472,6 +597,7 @@ impl crate::game::ServerGame<'_> {
     /// crafting grid included. False for other windows.
     pub(in crate::game::server_side) fn lan_inventory_click(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         p: &play::ContainerClick,
     ) -> bool {
@@ -484,17 +610,15 @@ impl crate::game::ServerGame<'_> {
         let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
             return true;
         };
-        if host.hub.guests[gi].spectator() {
+        let key = host.hub.guests[gi].player;
+        if mode_record_view(&self.server.players, lp, key).spectator() {
             return true;
         }
-        let crafting = host.menus.entry(conn).or_default();
-        let mut menu = crafting
-            .crafting
-            .inventory
-            .take()
+        let mut menu = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+            .and_then(|player| player.menus.crafting.inventory.take())
             .unwrap_or_else(|| Box::new(Menu::new(Kind::Inventory)));
-        let grid = host.hub.guests[gi].craft_grid.clone();
-        let Some(changed) = self.guest_menu_click(gi, &mut menu, p, move |menu, env| {
+        let grid = record_view(&self.server.players, lp, key).craft2.clone();
+        let Some(changed) = self.guest_menu_click(lp, gi, &mut menu, p, move |menu, env| {
             for (k, s) in grid.iter().enumerate() {
                 menu.set_slot(env, 1 + k, s.clone());
             }
@@ -507,21 +631,25 @@ impl crate::game::ServerGame<'_> {
         let guest = &host.hub.guests[gi];
         let (uuid, name) = (guest.uuid, guest.name.clone());
         let mut result = menu.slot(0).cloned();
-        self.native_prepare_item_craft(uuid, &name, None, &mut result);
-        let env = self.menu_env();
+        self.native_prepare_item_craft(lp, uuid, &name, None, &mut result);
+        let __at = sunrise_gameplay_common::game::SideGame::at_ref(self, lp);
+        let env = self.menu_env(lp, &__at);
         menu.set_slot(&env, 0, result);
         let Some(host) = self.server.lan.as_mut() else {
             return true;
         };
-        host.hub.guests.update(gi, |g| {
-            for k in 0..4 {
-                g.craft_grid[k] = menu.slot(1 + k).cloned();
-            }
-            g.craft_result = menu.slot(0).cloned();
-        });
-        *host.menus.entry(conn).or_default().crafting.inventory = Some(menu);
+        let mut players =
+            ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+        let player = players.parts(key).expect(NO_RECORD);
+        for k in 0..4 {
+            player.craft2[k] = menu.slot(1 + k).cloned();
+        }
+        *player.craft2_result = menu.slot(0).cloned();
         host.hub
-            .inventory_clicked(conn, p, &self.common.world, &changed);
+            .inventory_clicked(conn, p, &lp.common.lv.world, &changed, &mut players);
+        if let Some(player) = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn) {
+            *player.menus.crafting.inventory = Some(menu);
+        }
         true
     }
 
@@ -532,6 +660,7 @@ impl crate::game::ServerGame<'_> {
     /// undoes the click.
     pub(in crate::game::server_side) fn lan_owned_menu_click(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         p: &play::ContainerClick,
     ) -> Option<bool> {
@@ -542,11 +671,15 @@ impl crate::game::ServerGame<'_> {
         let guest = &host.hub.guests[gi];
         let layout = guest.menu.as_ref().and_then(|m| {
             let layout = m.mod_type.filter(|t| t.owned_slots.is_some())?;
-            (m.window == p.container && !guest.spectator()).then_some(layout)
+            let spectator = mode_record_view(&self.server.players, lp, guest.player).spectator();
+            (m.window == p.container && !spectator).then_some(layout)
         })?;
         let generation = guest.menu_generation;
         let target_uuid = guest.uuid;
-        let offhand_before = guest.offhand.clone();
+        let offhand_before = record_view(&self.server.players, lp, guest.player)
+            .items
+            .offhand
+            .clone();
         let items = guest.native_menu.clone();
         let listens_take =
             mod_api::__private::menu_listens(mod_api::HookId::MenuSlotTake, layout.id);
@@ -559,14 +692,10 @@ impl crate::game::ServerGame<'_> {
                     layout,
                     backing: SlotChangedBacking::Owned { generation },
                 });
-        self.journal_menu_click(conn);
+        self.journal_menu_click(lp, conn);
         let host = self.server.lan.as_mut()?;
-        let mut menu = host
-            .menus
-            .entry(conn)
-            .or_default()
-            .owned_menu
-            .take()
+        let mut menu = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+            .and_then(|player| player.menus.owned_menu.take())
             .filter(|(g, _)| *g == generation)
             .map_or_else(|| Box::new(Menu::new(Kind::Mod(layout))), |(_, menu)| menu);
         let live = |g: &Guest| {
@@ -595,24 +724,29 @@ impl crate::game::ServerGame<'_> {
             true
         };
         // What the guest sees: a listener's writes can reach slots the click itself never touched.
-        let before: Vec<_> = (0..menu.slot_count())
-            .map(|s| host.hub.view_slot(gi, &self.common.world, s))
-            .collect();
+        let before: Vec<_> = {
+            let players =
+                ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+            (0..menu.slot_count())
+                .map(|s| host.hub.view_slot(gi, &lp.common.lv.world, s, &players))
+                .collect()
+        };
         let listened = slot_changed.is_some() || listens_take;
-        let scope = self.storage_scope_guard(listened);
-        let game = &mut *scope.game;
+        let scope = self.storage_scope_guard(lp, listened);
+        let (game, scope_lp) = (&mut *scope.game, &mut *scope.lp);
         if listened {
             game.transactions.last_mut().unwrap().menu_click_active = Some(conn);
-            game.journal_guest_click(conn);
-            game.journal_menu_click(conn);
+            game.journal_guest_click(scope_lp, conn);
+            game.journal_menu_click(scope_lp, conn);
         }
         let applied = game
             .guest_menu_action(
+                scope_lp,
                 gi,
                 &mut menu,
                 Some(click),
                 Some(&prepare),
-                |game, menu, stacked| {
+                |game, lp, menu, stacked| {
                     let gi = game.guest_index(conn)?;
                     game.server
                         .lan
@@ -621,7 +755,7 @@ impl crate::game::ServerGame<'_> {
                         .guest(conn)
                         .filter(|g| live(g))?;
                     let (mut previous, rest) =
-                        game.guest_menu_edit(gi, menu, stacked, |menu, env| {
+                        game.guest_menu_edit(lp, gi, menu, stacked, |menu, env| {
                             prepare(menu, env);
                             menu.track_takes(listens_take);
                             let before = menu.container_items();
@@ -639,7 +773,7 @@ impl crate::game::ServerGame<'_> {
                                 before: &previous,
                                 after: &after,
                             };
-                            if !game.mod_menu_slot_changed(target, Some(menu), snapshots) {
+                            if !game.mod_menu_slot_changed(lp, target, Some(menu), snapshots) {
                                 return None;
                             }
                         }
@@ -647,8 +781,8 @@ impl crate::game::ServerGame<'_> {
                         // click goes on: the next step sees the next result.
                         let menu_live = if let Some(take) = menu.take_notice() {
                             let before_take = menu.container_items();
-                            if game.as_guest(conn, |game| {
-                                game.mod_menu_slot_take(None, target_uuid, layout.id, &take)
+                            if game.as_player(lp, conn, |game, lp| {
+                                game.mod_menu_slot_take(lp, None, target_uuid, layout.id, &take)
                             }) != Some(true)
                             {
                                 return None;
@@ -660,7 +794,7 @@ impl crate::game::ServerGame<'_> {
                                     before: &before_take,
                                     after: &after_take,
                                 };
-                                if !game.mod_menu_slot_changed(target, Some(menu), snapshots) {
+                                if !game.mod_menu_slot_changed(lp, target, Some(menu), snapshots) {
                                     return None;
                                 }
                                 refresh(game, menu)
@@ -686,7 +820,7 @@ impl crate::game::ServerGame<'_> {
                             break;
                         };
                         let gi = game.guest_index(conn)?;
-                        let next = game.guest_menu_edit(gi, menu, None, |menu, env| {
+                        let next = game.guest_menu_edit(lp, gi, menu, None, |menu, env| {
                             menu.resume_click(env, step)
                         })?;
                         if !menu_live {
@@ -694,10 +828,10 @@ impl crate::game::ServerGame<'_> {
                         }
                         rest = next;
                     }
-                    game.after_commit(After::GuestMenu(
-                        conn,
-                        Box::new(GuestMenuEffects::take(menu)),
-                    ));
+                    game.after_commit(
+                        lp,
+                        After::GuestMenu(conn, Box::new(GuestMenuEffects::take(menu))),
+                    );
                     Some(())
                 },
             )
@@ -711,25 +845,35 @@ impl crate::game::ServerGame<'_> {
         {
             let guest = &host.hub.guests[gi];
             // A listener can move the off hand, which the menu's slots don't show.
-            let offhand = guest.offhand != offhand_before
+            let offhand = record_view(&self.server.players, lp, guest.player)
+                .items
+                .offhand
+                != &offhand_before
                 && !(p.input == sunrise_sim::lan::menu::input::SWAP && p.button == 40);
             if live(guest) {
+                let players =
+                    ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
                 let changed: Vec<_> = before
                     .into_iter()
                     .enumerate()
                     .filter_map(|(s, old)| {
-                        (old != host.hub.view_slot(gi, &self.common.world, s)).then_some(s)
+                        (old != host.hub.view_slot(gi, &lp.common.lv.world, s, &players))
+                            .then_some(s)
                     })
                     .collect();
-                host.menus.entry(conn).or_default().owned_menu = Some((generation, menu));
+                if let Some(player) =
+                    conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+                {
+                    player.menus.owned_menu = Some((generation, menu));
+                }
                 if applied {
-                    self.reply_predicted_menu_click(conn, p, changed);
+                    self.reply_predicted_menu_click(lp, conn, p, changed);
                 } else {
-                    self.reply_menu_click(conn, ClickReply::Resend(p.container));
+                    self.reply_menu_click(lp, conn, ClickReply::Resend(p.container));
                 }
             }
             if offhand {
-                self.reply_menu_click(conn, ClickReply::Offhand);
+                self.reply_menu_click(lp, conn, ClickReply::Offhand);
             }
         }
         Some(applied)
@@ -738,6 +882,7 @@ impl crate::game::ServerGame<'_> {
     /// A click in a machine or block-backed mod menu. `None` means a different kind of menu.
     pub(in crate::game) fn lan_machine_click(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         p: &play::ContainerClick,
     ) -> Option<bool> {
@@ -767,10 +912,11 @@ impl crate::game::ServerGame<'_> {
                 .unwrap_or_default();
             (l, links)
         });
-        let unlinked = linked
-            .as_ref()
-            .map(|(l, links)| l.slots().skip(linked_slot_count(&self.common.world, links)));
-        let entity = self.common.world.block_entities.get(&pos)?;
+        let unlinked = linked.as_ref().map(|(l, links)| {
+            l.slots()
+                .skip(linked_slot_count(&lp.common.lv.world, links))
+        });
+        let entity = lp.common.lv.world.block_entities.get(&pos)?;
         let (kind, mut items) = machine_menu(entity, mod_type)?;
         let listens_take = matches!((kind, entity), (Kind::Mod(_), BlockEntity::Mod(_))
             if mod_api::__private::menu_listens(mod_api::HookId::MenuSlotTake, &menu_id));
@@ -788,20 +934,20 @@ impl crate::game::ServerGame<'_> {
                 LinkedSlots::new(world, *l, links).overlay(items);
             }
         };
-        overlay_links(&self.common.world, &mut items);
+        overlay_links(&lp.common.lv.world, &mut items);
         // CrafterBlockEntity.containerData: the disabled slots, then triggered.
-        let crafter_data = match self.common.world.block_entities.get(&pos) {
+        let crafter_data = match lp.common.lv.world.block_entities.get(&pos) {
             Some(BlockEntity::Crafter(c)) => Some((c.disabled, c.is_triggered())),
             _ => None,
         };
-        if host.hub.guests[gi].spectator() {
+        if mode_record_view(&self.server.players, lp, host.hub.guests[gi].player).spectator() {
             // handleContainerClick: nothing changes, and sendAllDataToRemote
             // takes back what the client predicted.
-            self.reply_menu_click(conn, ClickReply::Resend(p.container));
+            self.reply_menu_click(lp, conn, ClickReply::Resend(p.container));
             return Some(true);
         }
         let menu_generation = host.hub.guests[gi].menu_generation;
-        let generation = self.common.world.block_entities.generation(&pos);
+        let generation = lp.common.lv.world.block_entities.generation(&pos);
         let live = |guest: &Guest| {
             guest.menu_generation == menu_generation
                 && guest
@@ -809,15 +955,10 @@ impl crate::game::ServerGame<'_> {
                     .as_ref()
                     .is_some_and(|open| open.window == p.container)
         };
-        self.journal_menu_click(conn);
+        self.journal_menu_click(lp, conn);
         let host = self.server.lan.as_mut()?;
-        let mut menu = host
-            .menus
-            .entry(conn)
-            .or_default()
-            .crafting
-            .machine
-            .take()
+        let mut menu = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+            .and_then(|player| player.menus.crafting.machine.take())
             .filter(|(window, m)| *window == p.container && m.kind() == kind)
             .map_or_else(|| Box::new(Menu::new(kind)), |(_, m)| m);
         menu.set_registry_id(Some(&menu_id));
@@ -826,18 +967,21 @@ impl crate::game::ServerGame<'_> {
             menu.reset_mod_visibility(unlinked.into_iter().flatten());
             let host = self.server.lan.as_ref().unwrap();
             let shown = Self::lan_mod_craft_shown(host, gi, &items);
-            let env = self.load_guest_menu(&mut menu, host, gi);
+            let at = sunrise_gameplay_common::game::SideGame::at_ref(self, lp);
+            let env = self.load_guest_menu(lp, &mut menu, host, gi, &at);
             // Use the shown result without assembling again. If the grid is stale,
             // prepare its new result before any rule or move reads that slot.
             let needs_preview = shown.is_none();
             menu.load_container(&env, &items, shown);
             if needs_preview && let Some(craft) = menu.mod_crafting() {
-                self.lan_mod_craft_settle(gi, pos, &mut menu);
+                self.lan_mod_craft_settle(lp, gi, pos, &mut menu);
                 refreshed_result = Some(craft.result);
             }
         }
-        let refresh = |game: &crate::game::ServerGame<'_>, menu: &mut Menu| {
-            if generation != game.world.block_entities.generation(&pos)
+        let refresh = |game: &crate::game::ServerGame<'_>,
+                       lp: &crate::game::server_side::ServerTurn,
+                       menu: &mut Menu| {
+            if generation != lp.common.lv.world.block_entities.generation(&pos)
                 || !game
                     .server
                     .lan
@@ -847,12 +991,12 @@ impl crate::game::ServerGame<'_> {
             {
                 return false;
             }
-            let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get(&pos) else {
+            let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&pos) else {
                 return false;
             };
             let mut actual = entity.items.clone();
             actual.resize(items.len(), None);
-            overlay_links(&game.world, &mut actual);
+            overlay_links(&lp.common.lv.world, &mut actual);
             let old = menu.container_items();
             // `load_container` recomputes from the grid. Keep the current (possibly
             // customized) result when the listener only edited slots outside the grid.
@@ -866,7 +1010,8 @@ impl crate::game::ServerGame<'_> {
             let Some(gi) = host.hub.guests.connection_index(conn) else {
                 return false;
             };
-            let env = game.load_guest_menu(menu, host, gi);
+            let at = sunrise_gameplay_common::game::SideGame::at_ref(game, lp);
+            let env = game.load_guest_menu(lp, menu, host, gi, &at);
             menu.load_container(&env, &actual, kept_result);
             true
         };
@@ -889,15 +1034,21 @@ impl crate::game::ServerGame<'_> {
             && let Ok(slot) = usize::try_from(click.0)
             && slot < menu.slot_count()
         {
-            let env = self.load_guest_menu(&mut menu, self.server.lan.as_ref().unwrap(), gi);
+            let at = sunrise_gameplay_common::game::SideGame::at_ref(self, lp);
+            let env =
+                self.load_guest_menu(lp, &mut menu, self.server.lan.as_ref().unwrap(), gi, &at);
             if !menu.may_pickup(&env, slot) {
                 // The source refused before quickMoveStack. Correct the client's prediction.
-                if let Some(host) = self.server.lan.as_mut()
+                if let Some(host) = self.server.lan.as_ref()
                     && host.hub.guest(conn).is_some_and(live)
                 {
-                    *host.menus.entry(conn).or_default().crafting.machine =
-                        Some((p.container, menu));
+                    if let Some(player) =
+                        conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+                    {
+                        *player.menus.crafting.machine = Some((p.container, menu));
+                    }
                     self.reply_predicted_menu_click(
+                        lp,
                         conn,
                         p,
                         refreshed_result.into_iter().collect(),
@@ -905,19 +1056,20 @@ impl crate::game::ServerGame<'_> {
                 }
                 return Some(true);
             }
-            if let Some(applied) = self.lan_mod_quick_move(conn, p, Some(&menu)) {
+            if let Some(applied) = self.lan_mod_quick_move(lp, conn, p, Some(&menu)) {
                 if !applied
-                    && let Some(host) = self.server.lan.as_mut()
+                    && let Some(host) = self.server.lan.as_ref()
                     && host.hub.guest(conn).is_some_and(live)
+                    && let Some(player) =
+                        conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
                 {
-                    *host.menus.entry(conn).or_default().crafting.machine =
-                        Some((p.container, menu));
+                    *player.menus.crafting.machine = Some((p.container, menu));
                 }
                 return Some(applied);
             }
             // Refresh the already-admitted menu without asking the pickup rule again.
-            if !refresh(self, &mut menu) {
-                self.reply_menu_click(conn, ClickReply::Resend(p.container));
+            if !refresh(self, lp, &mut menu) {
+                self.reply_menu_click(lp, conn, ClickReply::Resend(p.container));
                 return Some(false);
             }
             true
@@ -926,100 +1078,111 @@ impl crate::game::ServerGame<'_> {
         };
         // The write-back to the block's storage and its effects: inside the click's decision, so
         // an outer abort restores them with the cursor and the slots.
-        let write_back =
-            |game: &mut crate::game::ServerGame<'_>, menu: &mut Menu, changed: bool| {
-                game.journal_block_entity(pos);
-                if let Some((_, links)) = &linked {
-                    for &at in links {
-                        game.journal_block_entity(at);
+        let write_back = |game: &mut crate::game::ServerGame<'_>,
+                          lp: &mut crate::game::server_side::ServerTurn,
+                          menu: &mut Menu,
+                          changed: bool| {
+            game.journal_block_entity(lp, pos);
+            if let Some((_, links)) = &linked {
+                for &at in links {
+                    game.journal_block_entity(lp, at);
+                }
+            }
+            let mut linked_after = Vec::new();
+            match lp.common.lv.world.block_entities.get_mut(&pos) {
+                Some(BlockEntity::Furnace(f)) => {
+                    for k in 0..3 {
+                        f.items[k] = menu.slot(k).cloned();
+                    }
+                    // AbstractFurnaceBlockEntity.setItem: only a new input restarts cooking.
+                    f.input_clicked(
+                        &game.common.loop_context,
+                        server_world_recipes!(game),
+                        items[0].clone(),
+                    );
+                }
+                // BrewingStandBlockEntity.serverTick notices a new ingredient itself.
+                Some(BlockEntity::Brewing(b)) => {
+                    for k in 0..5 {
+                        b.items[k] = menu.slot(k).cloned();
                     }
                 }
-                let mut linked_after = Vec::new();
-                match game.common.world.block_entities.get_mut(&pos) {
-                    Some(BlockEntity::Furnace(f)) => {
-                        for k in 0..3 {
-                            f.items[k] = menu.slot(k).cloned();
-                        }
-                        // AbstractFurnaceBlockEntity.setItem: only a new input restarts cooking.
-                        f.input_clicked(
-                            &game.common.loop_context,
-                            server_world_recipes!(game),
-                            items[0].clone(),
-                        );
+                // The mod's items past its menu's slots stay as they were.
+                Some(BlockEntity::Mod(m)) => {
+                    let n = items.len();
+                    if m.items.len() < n {
+                        m.items.resize(n, None);
                     }
-                    // BrewingStandBlockEntity.serverTick notices a new ingredient itself.
-                    Some(BlockEntity::Brewing(b)) => {
-                        for k in 0..5 {
-                            b.items[k] = menu.slot(k).cloned();
-                        }
+                    let mut after = menu.container_items();
+                    // Linked slots go back to their containers, never into the
+                    // block entity.
+                    if let Some((l, _)) = &linked {
+                        linked_after = l
+                            .slots()
+                            .filter_map(|k| after.get_mut(k).map(Option::take))
+                            .collect();
                     }
-                    // The mod's items past its menu's slots stay as they were.
-                    Some(BlockEntity::Mod(m)) => {
-                        let n = items.len();
-                        if m.items.len() < n {
-                            m.items.resize(n, None);
-                        }
-                        let mut after = menu.container_items();
-                        // Linked slots go back to their containers, never into the
-                        // block entity.
-                        if let Some((l, _)) = &linked {
-                            linked_after = l
-                                .slots()
-                                .filter_map(|k| after.get_mut(k).map(Option::take))
-                                .collect();
-                        }
-                        for (slot, stack) in m.items.iter_mut().zip(after) {
-                            *slot = stack;
-                        }
-                    }
-                    // CrafterBlockEntity.setItem: filling a disabled slot enables it.
-                    Some(BlockEntity::Crafter(c)) => {
-                        for k in 0..9 {
-                            c.items[k] = menu.slot(k).cloned();
-                            c.disabled[k] = menu.data[k] == 1;
-                        }
-                    }
-                    _ => {}
-                }
-                // FurnaceResultSlot.checkTakeAchievements and its observable effects may run
-                // only after the click, including any outer menu decision, is committed, and only for
-                // actual takes (`onTake` / `onQuickCraft`), never direct `Slot.set` edits.
-                let award_recipes = std::mem::take(&mut menu.furnace_awarded);
-                let smelted = std::mem::take(&mut menu.item_smelted);
-                if (award_recipes || !smelted.is_empty())
-                    && let Some(guest) = game
-                        .server
-                        .lan
-                        .as_ref()
-                        .and_then(|host| host.hub.guest(conn))
-                {
-                    let effects = FurnaceMenuEffects {
-                        uuid: guest.uuid,
-                        pos,
-                        at: guest.position,
-                        smelted,
-                        award_recipes,
-                    };
-                    game.after_commit(After::FurnaceMenu(Box::new(effects)));
-                }
-                // Slot.setChanged on a changed container slot: BlockEntity.setChanged,
-                // so the chunk is saved and comparators read the block again.
-                if changed {
-                    game.after_commit(After::Changed(pos));
-                }
-                if let Some((l, links)) = &linked {
-                    let bound = linked_slot_count(&game.world, links).min(l.count);
-                    linked_after.truncate(bound);
-                    for at in write_links(&mut game.world, links, linked_after) {
-                        game.after_commit(After::Changed(at));
+                    for (slot, stack) in m.items.iter_mut().zip(after) {
+                        *slot = stack;
                     }
                 }
-            };
+                // CrafterBlockEntity.setItem: filling a disabled slot enables it.
+                Some(BlockEntity::Crafter(c)) => {
+                    for k in 0..9 {
+                        c.items[k] = menu.slot(k).cloned();
+                        c.disabled[k] = menu.data[k] == 1;
+                    }
+                }
+                _ => {}
+            }
+            // FurnaceResultSlot.checkTakeAchievements and its observable effects may run
+            // only after the click, including any outer menu decision, is committed, and only for
+            // actual takes (`onTake` / `onQuickCraft`), never direct `Slot.set` edits.
+            let award_recipes = std::mem::take(&mut menu.furnace_awarded);
+            let smelted = std::mem::take(&mut menu.item_smelted);
+            if (award_recipes || !smelted.is_empty())
+                && let Some(guest) = game
+                    .server
+                    .lan
+                    .as_ref()
+                    .and_then(|host| host.hub.guest(conn))
+            {
+                let at = ServerPlayersRef::new(&game.server.players, &lp.common.pl, &lp.pl)
+                    .body_view(guest.player)
+                    .expect(NO_RECORD)
+                    .body
+                    .position();
+                let effects = FurnaceMenuEffects {
+                    uuid: guest.uuid,
+                    pos,
+                    at,
+                    smelted,
+                    award_recipes,
+                };
+                game.after_commit(lp, After::FurnaceMenu(Box::new(effects)));
+            }
+            // Slot.setChanged on a changed container slot: BlockEntity.setChanged,
+            // so the chunk is saved and comparators read the block again.
+            if changed {
+                game.after_commit(lp, After::Changed(pos));
+            }
+            if let Some((l, links)) = &linked {
+                let bound = linked_slot_count(&lp.common.lv.world, links).min(l.count);
+                linked_after.truncate(bound);
+                for at in write_links(&mut lp.common.lv.world, links, linked_after) {
+                    game.after_commit(lp, After::Changed(at));
+                }
+            }
+        };
         if heard {
             let host = self.server.lan.as_ref().unwrap();
-            let before: Vec<_> = (0..menu.slot_count())
-                .map(|s| host.hub.view_slot(gi, &self.common.world, s))
-                .collect();
+            let before: Vec<_> = {
+                let players =
+                    ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+                (0..menu.slot_count())
+                    .map(|s| host.hub.view_slot(gi, &lp.common.lv.world, s, &players))
+                    .collect()
+            };
             let original = menu.snapshot();
             let uuid = host.hub.guests[gi].uuid;
             let slot_changed = mod_type.filter(|_| listens_changed).map(|layout| {
@@ -1031,22 +1194,26 @@ impl crate::game::ServerGame<'_> {
                     backing: super::slot_changes::SlotChangedBacking::Block { pos, generation },
                 }
             });
-            let offhand_before = host.hub.guests[gi].offhand.clone();
+            let offhand_before = record_view(&self.server.players, lp, host.hub.guests[gi].player)
+                .items
+                .offhand
+                .clone();
             let applied = self
-                .storage_transaction(|game, _| {
+                .storage_transaction(lp, |game, lp, _| {
                     // `menu_slot_changed` listeners run inside this click: they may not replace
                     // the screen speculatively, and their seen-snapshot rolls back with it.
                     game.transactions.last_mut().unwrap().menu_click_active = Some(conn);
-                    game.journal_guest_click(conn);
-                    game.journal_menu_click(conn);
+                    game.journal_guest_click(lp, conn);
+                    game.journal_menu_click(lp, conn);
                     game.guest_menu_action(
+                        lp,
                         gi,
                         &mut menu,
                         Some(click),
                         Some(&prepare),
-                        |game, menu, stacked| {
+                        |game, lp, menu, stacked| {
                             let (mut previous, mut rest) =
-                                game.guest_menu_edit(gi, menu, stacked, |menu, env| {
+                                game.guest_menu_edit(lp, gi, menu, stacked, |menu, env| {
                                     if !pickup_checked {
                                         prepare(menu, env);
                                     }
@@ -1064,7 +1231,7 @@ impl crate::game::ServerGame<'_> {
                             }
                             loop {
                                 let after = menu.container_items();
-                                write_back(game, menu, after != previous);
+                                write_back(game, lp, menu, after != previous);
                                 // `AbstractContainerMenu.slotsChanged` after each click step: the
                                 // step's input edits, batched, before any take is heard.
                                 if let Some(target) = &slot_changed {
@@ -1072,19 +1239,30 @@ impl crate::game::ServerGame<'_> {
                                         before: &previous,
                                         after: &after,
                                     };
-                                    if !game.mod_menu_slot_changed(target, Some(menu), snapshots) {
+                                    if !game.mod_menu_slot_changed(
+                                        lp,
+                                        target,
+                                        Some(menu),
+                                        snapshots,
+                                    ) {
                                         return None;
                                     }
                                 }
                                 let menu_live = if let Some(take) = menu.take_notice() {
                                     let before_take = menu.container_items();
-                                    if game.as_guest(conn, |game| {
-                                        game.mod_menu_slot_take(Some(pos), uuid, &menu_id, &take)
+                                    if game.as_player(lp, conn, |game, lp| {
+                                        game.mod_menu_slot_take(
+                                            lp,
+                                            Some(pos),
+                                            uuid,
+                                            &menu_id,
+                                            &take,
+                                        )
                                     }) != Some(true)
                                     {
                                         return None;
                                     }
-                                    let live_now = refresh(game, menu);
+                                    let live_now = refresh(game, lp, menu);
                                     // A take listener that consumed inputs readies the next
                                     // result before the click continues.
                                     if live_now && let Some(target) = &slot_changed {
@@ -1094,6 +1272,7 @@ impl crate::game::ServerGame<'_> {
                                             after: &after_take,
                                         };
                                         if !game.mod_menu_slot_changed(
+                                            lp,
                                             target,
                                             Some(menu),
                                             snapshots,
@@ -1105,7 +1284,7 @@ impl crate::game::ServerGame<'_> {
                                 } else if slot_changed.is_some() {
                                     // A `menu_slot_changed` listener may have replaced the block
                                     // or the menu.
-                                    generation == game.world.block_entities.generation(&pos)
+                                    generation == lp.common.lv.world.block_entities.generation(&pos)
                                         && game
                                             .server
                                             .lan
@@ -1137,7 +1316,7 @@ impl crate::game::ServerGame<'_> {
                                     owed
                                 };
                                 let next =
-                                    game.guest_menu_edit(gi, menu, stacked, |menu, env| {
+                                    game.guest_menu_edit(lp, gi, menu, stacked, |menu, env| {
                                         menu.resume_click(env, step)
                                     })?;
                                 if !menu_live {
@@ -1147,18 +1326,18 @@ impl crate::game::ServerGame<'_> {
                                 rest = Ok(next);
                             }
                             menu.track_takes(false);
-                            game.after_commit(After::GuestMenu(
-                                conn,
-                                Box::new(GuestMenuEffects::take(menu)),
-                            ));
+                            game.after_commit(
+                                lp,
+                                After::GuestMenu(conn, Box::new(GuestMenuEffects::take(menu))),
+                            );
                             Some(())
                         },
                     )
                     .ok_or(())
                 })
                 .is_ok();
-            if applied && refresh(self, &mut menu) {
-                self.lan_mod_craft_settle(gi, pos, &mut menu);
+            if applied && refresh(self, lp, &mut menu) {
+                self.lan_mod_craft_settle(lp, gi, pos, &mut menu);
             }
             if !applied {
                 menu.restore(original);
@@ -1167,66 +1346,80 @@ impl crate::game::ServerGame<'_> {
                 && let Some(guest) = host.hub.guest(conn)
             {
                 // A menu showing the off hand (`player_equipment`) answers for it itself.
-                let offhand = guest.offhand != offhand_before
+                let offhand = record_view(&self.server.players, lp, guest.player)
+                    .items
+                    .offhand
+                    != &offhand_before
                     && !(p.input == sunrise_sim::lan::menu::input::SWAP && p.button == 40)
                     && !mod_type.is_some_and(|t| t.player_equipment);
                 if live(guest) {
                     let reply = if !applied {
                         ClickReply::Resend(p.container)
-                    } else if generation != self.common.world.block_entities.generation(&pos) {
+                    } else if generation != lp.common.lv.world.block_entities.generation(&pos) {
                         ClickReply::Close(p.container)
                     } else {
+                        let players = ServerPlayers::new(
+                            &mut self.server.players,
+                            &mut lp.common.pl,
+                            &mut lp.pl,
+                        );
                         let changed = before
                             .into_iter()
                             .enumerate()
                             .filter_map(|(s, old)| {
                                 (refreshed_result == Some(s)
-                                    || old != host.hub.view_slot(gi, &self.common.world, s))
+                                    || old
+                                        != host.hub.view_slot(gi, &lp.common.lv.world, s, &players))
                                 .then_some(s)
                             })
                             .collect();
                         ClickReply::Predicted(p.clone(), changed)
                     };
-                    *host.menus.entry(conn).or_default().crafting.machine =
-                        Some((p.container, menu));
-                    self.reply_menu_click(conn, reply);
+                    if let Some(player) =
+                        conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+                    {
+                        *player.menus.crafting.machine = Some((p.container, menu));
+                    }
+                    self.reply_menu_click(lp, conn, reply);
                 }
                 if offhand {
-                    self.reply_menu_click(conn, ClickReply::Offhand);
+                    self.reply_menu_click(lp, conn, ClickReply::Offhand);
                 }
             }
             return Some(applied);
         }
         let original = menu.snapshot();
         let changed = self.guest_menu_action(
+            lp,
             gi,
             &mut menu,
             Some(click),
             Some(&prepare),
-            |game, menu, stacked| {
-                let changed: Vec<_> = game.guest_menu_edit(gi, menu, stacked, |menu, env| {
-                    if !pickup_checked {
-                        prepare(menu, env);
-                    }
-                    let before: Vec<_> = (0..menu.slot_count())
-                        .map(|s| menu.slot(s).cloned())
-                        .collect();
-                    if pickup_checked {
-                        menu.start_checked_quick_move(env, click.0, click.1).ok()?;
-                    } else {
-                        menu.click(env, click.0, click.1, click.2).ok()?;
-                    }
-                    Some(
-                        (0..menu.slot_count())
-                            .filter(|&s| menu.slot(s) != before[s].as_ref())
-                            .collect(),
-                    )
-                })??;
-                write_back(game, menu, changed.iter().any(|&s| s < items.len()));
-                game.after_commit(After::GuestMenu(
-                    conn,
-                    Box::new(GuestMenuEffects::take(menu)),
-                ));
+            |game, lp, menu, stacked| {
+                let changed: Vec<_> =
+                    game.guest_menu_edit(lp, gi, menu, stacked, |menu, env| {
+                        if !pickup_checked {
+                            prepare(menu, env);
+                        }
+                        let before: Vec<_> = (0..menu.slot_count())
+                            .map(|s| menu.slot(s).cloned())
+                            .collect();
+                        if pickup_checked {
+                            menu.start_checked_quick_move(env, click.0, click.1).ok()?;
+                        } else {
+                            menu.click(env, click.0, click.1, click.2).ok()?;
+                        }
+                        Some(
+                            (0..menu.slot_count())
+                                .filter(|&s| menu.slot(s) != before[s].as_ref())
+                                .collect(),
+                        )
+                    })??;
+                write_back(game, lp, menu, changed.iter().any(|&s| s < items.len()));
+                game.after_commit(
+                    lp,
+                    After::GuestMenu(conn, Box::new(GuestMenuEffects::take(menu))),
+                );
                 Some(changed)
             },
         );
@@ -1240,7 +1433,7 @@ impl crate::game::ServerGame<'_> {
                 .is_some_and(live)
             {
                 for slot in self
-                    .lan_mod_craft_settle(gi, pos, &mut menu)
+                    .lan_mod_craft_settle(lp, gi, pos, &mut menu)
                     .into_iter()
                     .chain(refreshed_result)
                 {
@@ -1254,14 +1447,17 @@ impl crate::game::ServerGame<'_> {
             menu.restore(original);
             None
         };
-        if let Some(host) = self.server.lan.as_mut()
+        if let Some(host) = self.server.lan.as_ref()
             && host.hub.guest(conn).is_some_and(live)
         {
-            *host.menus.entry(conn).or_default().crafting.machine = Some((p.container, menu));
+            if let Some(player) = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+            {
+                *player.menus.crafting.machine = Some((p.container, menu));
+            }
             if let Some(changed) = changed {
-                self.reply_predicted_menu_click(conn, p, changed);
+                self.reply_predicted_menu_click(lp, conn, p, changed);
             } else {
-                self.reply_menu_click(conn, ClickReply::Resend(p.container));
+                self.reply_menu_click(lp, conn, ClickReply::Resend(p.container));
             }
         }
         Some(applied)
@@ -1272,6 +1468,7 @@ impl crate::game::ServerGame<'_> {
     /// their open crafter window.
     pub(in crate::game::server_side) fn lan_crafter_slot_state(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         window: i32,
         slot: i32,
@@ -1283,7 +1480,7 @@ impl crate::game::ServerGame<'_> {
         let Some(pos) = host
             .hub
             .guest(conn)
-            .filter(|g| !g.spectator())
+            .filter(|g| !mode_record_view(&self.server.players, lp, g.player).spectator())
             .and_then(|g| g.menu.as_ref())
             .filter(|m| window != 0 && m.window == window)
             .and_then(|m| match m.slots {
@@ -1294,11 +1491,11 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         if let (Some(BlockEntity::Crafter(c)), Ok(slot)) = (
-            self.common.world.block_entities.get_mut(&pos),
+            lp.common.lv.world.block_entities.get_mut(&pos),
             usize::try_from(slot),
         ) {
             c.set_slot_state(slot, enabled);
-            self.common.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            lp.common.lv.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
         }
     }
 
@@ -1308,10 +1505,12 @@ impl crate::game::ServerGame<'_> {
     /// are missing.
     pub(in crate::game) fn lan_place_recipe(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         p: &sunrise_protocol::packets::recipes::PlaceRecipe,
     ) {
         self.lan_route_place_recipe(
+            lp,
             conn,
             RecipePlacementIntent::Vanilla {
                 container: p.container,
@@ -1323,6 +1522,7 @@ impl crate::game::ServerGame<'_> {
 
     pub(in crate::game) fn lan_route_place_recipe(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         intent: RecipePlacementIntent<'_>,
     ) {
@@ -1330,7 +1530,14 @@ impl crate::game::ServerGame<'_> {
             let host = self.server.lan.as_ref()?;
             let gi = host.hub.guests.iter().position(|g| g.conn == conn)?;
             let g = &host.hub.guests[gi];
-            if !g.placed || !host.hub.here(g) || g.dead || g.health <= 0.0 || g.spectator() {
+            let players = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl);
+            let state = players.body_view(g.player).expect(NO_RECORD);
+            if !g.placed
+                || !host.hub.here(lp.lv.hub_level(), g)
+                || state.death.dead
+                || state.body.health() <= 0.0
+                || mode_record_view(&self.server.players, lp, g.player).spectator()
+            {
                 return None;
             }
             let (container, use_max) = match intent {
@@ -1341,7 +1548,7 @@ impl crate::game::ServerGame<'_> {
                     catalog, use_max, ..
                 } => (catalog.window, use_max),
             };
-            if container != guest_open_window(host, conn) {
+            if container != guest_open_window(host, &self.server.players, &lp.pl, conn) {
                 return None;
             }
             // The server menu uses the world's active data-pack tables, the same
@@ -1357,7 +1564,13 @@ impl crate::game::ServerGame<'_> {
                 }
             };
             // An unknown or impossible recipe is refused outright.
-            if !g.recipe_book.knows(&id) {
+            if !players
+                .progress_view(g.player)
+                .expect(NO_RECORD)
+                .data
+                .recipe_book
+                .knows(&id)
+            {
                 return None;
             }
             if matches!(intent, RecipePlacementIntent::Vanilla { .. })
@@ -1385,7 +1598,7 @@ impl crate::game::ServerGame<'_> {
             }
             return;
         };
-        if !self.guest_menu_still_valid(conn) {
+        if !self.guest_menu_still_valid(lp, conn) {
             if let RecipePlacementIntent::ModBook { display, .. } = intent {
                 log::warn!(
                     "[recipe book] refused mod-book placement for {} on conn {conn}: invalid menu",
@@ -1399,11 +1612,12 @@ impl crate::game::ServerGame<'_> {
                 catalog,
                 display,
                 use_max,
-            } => match self.server_mod_book_place(conn, catalog, display, use_max) {
+            } => match self.server_mod_book_place(lp, conn, catalog, display, use_max) {
                 Ok(PostPlace::Nothing) => {}
                 Ok(PostPlace::Ghost) => {
                     // A policy or callback may have closed or replaced the menu.
                     if self.mod_book_opening_matches(
+                        lp,
                         conn,
                         catalog.window,
                         catalog.instance,
@@ -1433,11 +1647,11 @@ impl crate::game::ServerGame<'_> {
                 }
             },
             RecipePlacementIntent::Vanilla { display, .. } => {
-                self.native_player_recipe_book_click(player, &name, &id, use_max);
+                self.native_player_recipe_book_click(lp, player, &name, &id, use_max);
                 // The writable listener may have replaced the menu, moved the player or changed
                 // their mode: place only into the menu the click named, with the live mode.
-                let Some((gi, creative)) =
-                    self.recipe_click_menu_still_current(conn, container, generation, &dimension)
+                let Some((gi, creative)) = self
+                    .recipe_click_menu_still_current(lp, conn, container, generation, &dimension)
                 else {
                     return;
                 };
@@ -1446,26 +1660,30 @@ impl crate::game::ServerGame<'_> {
                         mod_api::HookId::RecipeBookPlace,
                         sunrise_sim::menu::INVENTORY_MENU,
                     ) {
-                    match self.inventory_book_place(player, &id, use_max, creative) {
+                    match self.inventory_book_place(lp, player, &id, use_max, creative) {
                         mod_api::RecipeBookPlacement::Nothing => None,
                         mod_api::RecipeBookPlacement::Ghost => Some(PostPlace::Ghost),
                         mod_api::RecipeBookPlacement::Grid { .. } => {
                             // The Part ran with the player swapped in: place only into the menu
                             // the click named, with the mode it left.
                             let Some((gi, creative)) = self.recipe_click_menu_still_current(
-                                conn, container, generation, &dimension,
+                                lp, conn, container, generation, &dimension,
                             ) else {
                                 return;
                             };
-                            self.lan_place_in_current_menu(gi, container, &id, use_max, creative)
+                            self.lan_place_in_current_menu(
+                                lp, gi, container, &id, use_max, creative,
+                            )
                         }
                     }
                 } else {
-                    self.lan_place_in_current_menu(gi, container, &id, use_max, creative)
+                    self.lan_place_in_current_menu(lp, gi, container, &id, use_max, creative)
                 };
                 if placed == Some(PostPlace::Ghost)
                     && self
-                        .recipe_click_menu_still_current(conn, container, generation, &dimension)
+                        .recipe_click_menu_still_current(
+                            lp, conn, container, generation, &dimension,
+                        )
                         .is_some()
                     && let Some(host) = self.server.lan.as_mut()
                 {
@@ -1477,6 +1695,7 @@ impl crate::game::ServerGame<'_> {
 
     fn lan_place_in_current_menu(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         container: i32,
         id: &str,
@@ -1500,7 +1719,7 @@ impl crate::game::ServerGame<'_> {
                 Slots::Block(pos) => Some(pos),
                 _ => None,
             })
-            .and_then(|pos| match self.common.world.block_entities.get(&pos) {
+            .and_then(|pos| match lp.common.lv.world.block_entities.get(&pos) {
                 Some(BlockEntity::Furnace(f)) => {
                     let recipe = match f.kind.recipe_type() {
                         "minecraft:blasting" => "blasting",
@@ -1514,25 +1733,18 @@ impl crate::game::ServerGame<'_> {
         if let Some((pos, kind, items)) = furnace {
             // Opening need not have created the click/drag cache yet.
             let mut menu = self
-                .server
-                .lan
-                .as_mut()?
-                .menus
-                .entry(conn)
-                .or_default()
-                .crafting
-                .machine
-                .take()
+                .guest_menus_mut(lp, conn)
+                .and_then(|menus| menus.crafting.machine.take())
                 .filter(|(window, m)| *window == container && m.kind() == kind)
                 .map_or_else(|| Box::new(Menu::new(kind)), |(_, m)| m);
-            let placed = self.guest_menu_op(gi, &mut menu, |menu, env| {
+            let placed = self.guest_menu_op(lp, gi, &mut menu, |menu, env| {
                 for (k, item) in items.iter().enumerate() {
                     menu.set_slot(env, k, item.clone());
                 }
                 menu.place_recipe(env, id, use_max, creative, None)
             });
             let changed = (0..3).any(|k| menu.slot(k) != items[k].as_ref());
-            if let Some(BlockEntity::Furnace(f)) = self.common.world.block_entities.get_mut(&pos) {
+            if let Some(BlockEntity::Furnace(f)) = lp.common.lv.world.block_entities.get_mut(&pos) {
                 for k in 0..3 {
                     f.items[k] = menu.slot(k).cloned();
                 }
@@ -1543,16 +1755,16 @@ impl crate::game::ServerGame<'_> {
                 );
             }
             if changed {
-                self.container_changed(pos);
+                self.container_changed(lp, pos);
             }
-            if let Some(host) = self.server.lan.as_mut() {
-                *host.menus.entry(conn).or_default().crafting.machine = Some((container, menu));
+            if let Some(menus) = self.guest_menus_mut(lp, conn) {
+                *menus.crafting.machine = Some((container, menu));
             }
             // Hub::sync_containers broadcasts the actual changed slots.
             placed
         } else {
             // Handles inventory (window 0), crafting table, and mod crafting menus.
-            self.lan_apply_recipe(gi, container, |menu, env| {
+            self.lan_apply_recipe(lp, gi, container, |menu, env| {
                 menu.place_recipe(env, id, use_max, creative, None)
             })
         }
@@ -1563,6 +1775,7 @@ impl crate::game::ServerGame<'_> {
     /// player may still place recipes.
     fn recipe_click_menu_still_current(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         conn: u32,
         container: i32,
         generation: u64,
@@ -1571,15 +1784,18 @@ impl crate::game::ServerGame<'_> {
         let host = self.server.lan.as_ref()?;
         let gi = host.hub.guests.iter().position(|g| g.conn == conn)?;
         let g = &host.hub.guests[gi];
+        let players = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl);
+        let state = players.body_view(g.player).expect(NO_RECORD);
+        let mode = mode_record_view(&self.server.players, lp, g.player);
         (g.placed
-            && host.hub.here(g)
-            && !g.dead
-            && g.health > 0.0
-            && !g.spectator()
+            && host.hub.here(lp.lv.hub_level(), g)
+            && !state.death.dead
+            && state.body.health() > 0.0
+            && !mode.spectator()
             && g.menu_generation == generation
             && g.dimension == dimension
-            && container == guest_open_window(host, conn))
-        .then(|| (gi, g.creative()))
+            && container == guest_open_window(host, &self.server.players, &lp.pl, conn))
+        .then(|| (gi, mode.creative()))
     }
 
     /// `menu_transfer` for the guest's open mod menu in window `container`: the part of its
@@ -1588,6 +1804,7 @@ impl crate::game::ServerGame<'_> {
     /// answers, the window isn't the guest's mod menu, or no mod listens.
     fn guest_menu_transfer(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         container: i32,
         recipe: &str,
@@ -1607,10 +1824,15 @@ impl crate::game::ServerGame<'_> {
         }
         let (player, menu_id) = (g.uuid, menu.registry_id.to_string());
         let pos = menu.pos.map(|(x, y, z)| [x, y, z]);
-        self.menu_transfer_answer(player, &menu_id, pos, recipe, max, dry_run)
+        self.menu_transfer_answer(lp, player, &menu_id, pos, recipe, max, dry_run)
     }
 
-    pub fn guest_recipe_transfer(&mut self, conn: u32, data: &[u8]) {
+    pub fn guest_recipe_transfer(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        data: &[u8],
+    ) {
         use sunrise_core::vanilla_bytes::Writer;
         let Some(host) = self.server.lan.as_ref() else {
             return;
@@ -1619,22 +1841,23 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let g = &host.hub.guests[gi];
-        if g.brand != "sunrise" || g.spectator() {
+        let mode = mode_record_view(&self.server.players, lp, g.player);
+        if g.brand != "sunrise" || mode.spectator() {
             return;
         }
         let Ok((container, id, all)) = sunrise_sim::lan::recipes::decode_transfer_request(data)
         else {
             return;
         };
-        let blocked = container == 0 && (g.menu.is_some() || g.creative());
+        let blocked = container == 0 && (g.menu.is_some() || mode.creative());
         // A mod menu's part moves the ingredients itself; without one the grid transfer runs.
-        let answered = self.guest_menu_transfer(gi, container, &id, all, false);
+        let answered = self.guest_menu_transfer(lp, gi, container, &id, all, false);
         let result = if let Some(answer) = answered {
             recipes::transfer_outcome(answer.result)
         } else if blocked {
             Err(TransferError::Unavailable)
         } else {
-            self.lan_apply_recipe(gi, container, |menu, env| {
+            self.lan_apply_recipe(lp, gi, container, |menu, env| {
                 menu.transfer_recipe(env, &id, all)
             })
             .unwrap_or(Err(TransferError::Unavailable))
@@ -1658,7 +1881,12 @@ impl crate::game::ServerGame<'_> {
     /// written back: no slot, block entity or `container_changed`, and no
     /// packet but the reply. Each guest can burst ten checks, then gains one
     /// check per server tick (twenty per second at 20 TPS); more go unanswered.
-    pub fn guest_recipe_check(&mut self, conn: u32, data: &[u8]) {
+    pub fn guest_recipe_check(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        data: &[u8],
+    ) {
         use sunrise_protocol::buf::Reader;
         let Some(host) = self.server.lan.as_mut() else {
             return;
@@ -1667,10 +1895,11 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let g = &host.hub.guests[gi];
-        if g.brand != "sunrise" || g.spectator() {
+        let mode = mode_record_view(&self.server.players, lp, g.player);
+        if g.brand != "sunrise" || mode.spectator() {
             return;
         }
-        let unavailable = g.menu.is_some() || g.creative();
+        let unavailable = g.menu.is_some() || mode.creative();
         let mut reader = Reader::new(data);
         let (Ok(container), Ok(tag), Ok(id)) =
             (reader.varint(), reader.varint(), reader.string(512))
@@ -1680,19 +1909,21 @@ impl crate::game::ServerGame<'_> {
         if reader.remaining() != 0 {
             return;
         }
-        let play = host.play.entry(conn).or_default();
+        let Some(play) = self.server.players.get_mut(g.player) else {
+            return;
+        };
         if !play.recipe_check_available() {
             return;
         }
-        play.recipe_checks += RECIPE_CHECK_COST;
+        play.server.recipe_checks += RECIPE_CHECK_COST;
         // A mod menu's part answers with its own cells; the grid's check names the
         // missing ones with `Missing` and never craftable ones.
-        let answered = self.guest_menu_transfer(gi, container, &id, false, true);
+        let answered = self.guest_menu_transfer(lp, gi, container, &id, false, true);
         let check = answered.unwrap_or_else(|| {
             let check = if container == 0 && unavailable {
                 None
             } else {
-                self.lan_check_recipe(gi, container, &id)
+                self.lan_check_recipe(lp, gi, container, &id)
             }
             .unwrap_or(TransferCheck {
                 result: Err(TransferError::Unavailable),
@@ -1725,140 +1956,191 @@ impl crate::game::ServerGame<'_> {
     /// (the window must be the one the guest has open, as for a transfer).
     pub fn lan_check_recipe(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         container: i32,
         id: &str,
     ) -> Option<TransferCheck> {
         let conn = self.server.lan.as_ref()?.hub.guests[gi].conn;
-        let menu = if let Some((pos, t)) = self.lan_mod_crafting_window(gi, container) {
-            let Some(BlockEntity::Mod(m)) = self.common.world.block_entities.get(&pos) else {
+        let menu = if let Some((pos, t)) = self.lan_mod_crafting_window(lp, gi, container) {
+            let Some(BlockEntity::Mod(m)) = lp.common.lv.world.block_entities.get(&pos) else {
                 return None;
             };
             let mut items = m.items.clone();
             items.resize(t.slots, None);
-            let sources = self.lan_recipe_sources(gi, t, pos);
+            let sources = self.lan_recipe_sources(lp, gi, t, pos);
             let host = self.server.lan.as_ref()?;
             let shown = Self::lan_mod_craft_shown(host, gi, &items);
             let limits = (host.hub.guests[gi].menu.as_ref())
-                .map(|opened| opened.slots.stack_limits(&self.common.world, opened.size))
+                .map(|opened| opened.slots.stack_limits(&lp.common.lv.world, opened.size))
                 .unwrap_or_default();
-            let env = self.menu_env();
+            let __at = sunrise_gameplay_common::game::SideGame::at_ref(self, lp);
+            let env = self.menu_env(lp, &__at);
             let mut menu = Menu::new(Kind::Mod(t));
             menu.set_container_limits(limits);
             menu.sources = sources.into_iter().map(|(_, items)| items).collect();
-            load_player(&mut menu, &host.hub.guests[gi]);
+            let guest = &host.hub.guests[gi];
+            load_player(
+                &mut menu,
+                mode_record_view(&self.server.players, lp, guest.player).creative(),
+                record_view(&self.server.players, lp, guest.player),
+                progress_record_view(&self.server.players, lp, guest.player)
+                    .experience
+                    .level,
+            );
             menu.load_container(&env, &items, shown);
             menu
         } else if container == 0 {
             let host = self.server.lan.as_ref()?;
-            let env = self.menu_env();
+            let __at = sunrise_gameplay_common::game::SideGame::at_ref(self, lp);
+            let env = self.menu_env(lp, &__at);
             let mut menu = Menu::new(Kind::Inventory);
-            load_player(&mut menu, &host.hub.guests[gi]);
-            for (k, s) in host.hub.guests[gi].craft_grid.iter().enumerate() {
+            let guest = &host.hub.guests[gi];
+            let player = record_view(&self.server.players, lp, guest.player);
+            let levels = progress_record_view(&self.server.players, lp, guest.player)
+                .experience
+                .level;
+            let creative = mode_record_view(&self.server.players, lp, guest.player).creative();
+            load_player(&mut menu, creative, player, levels);
+            for (k, s) in player.craft2.iter().enumerate() {
                 menu.set_slot(&env, 1 + k, s.clone());
             }
             menu
         } else {
             let host = self.server.lan.as_ref()?;
-            let (_, _, table, _) = (host.menus.get(&conn)?.crafting.table.as_ref())
-                .filter(|(window, ..)| *window == container)?;
+            let (_, _, table, _) = (conn_player(&self.server.players, &lp.pl, host, conn)?
+                .menus
+                .crafting
+                .table
+                .as_ref())
+            .filter(|(window, ..)| *window == container)?;
             let mut menu = Menu::clone(table);
-            load_player(&mut menu, &host.hub.guests[gi]);
+            let guest = &host.hub.guests[gi];
+            load_player(
+                &mut menu,
+                mode_record_view(&self.server.players, lp, guest.player).creative(),
+                record_view(&self.server.players, lp, guest.player),
+                progress_record_view(&self.server.players, lp, guest.player)
+                    .experience
+                    .level,
+            );
             menu
         };
         let host = self.server.lan.as_ref()?;
+        let __at = sunrise_gameplay_common::game::SideGame::at_ref(self, lp);
         let env = Env {
             player: Some(host.hub.guests[gi].uuid),
             player_entity_id: Some(host.hub.guests[gi].entity_id),
             loop_context: &self.common.loop_context,
             limited_crafting: host.hub.limited_crafting,
             can_equip: None,
-            known_recipes: Some(&host.hub.guests[gi].recipe_book),
-            ..self.menu_env()
+            known_recipes: Some(
+                &progress_record_view(&self.server.players, lp, host.hub.guests[gi].player)
+                    .data
+                    .recipe_book,
+            ),
+            ..self.menu_env(lp, &__at)
         };
         Some(menu.check_transfer(&env, id))
     }
 
     pub fn lan_apply_recipe<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         container: i32,
         apply: impl FnOnce(&mut Menu, &Env) -> R,
     ) -> Option<R> {
-        if self.lan_mod_crafting_window(gi, container).is_some() {
-            return self.lan_mod_craft_apply(gi, container, apply);
+        if self.lan_mod_crafting_window(lp, gi, container).is_some() {
+            return self.lan_mod_craft_apply(lp, gi, container, apply);
         }
         let conn = self.server.lan.as_ref()?.hub.guests[gi].conn;
         let host = self.server.lan.as_mut()?;
         let placed = if container == 0 {
-            let crafting = host.menus.entry(conn).or_default();
-            let mut menu = crafting
-                .crafting
-                .inventory
-                .take()
+            let mut menu = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+                .and_then(|player| player.menus.crafting.inventory.take())
                 .unwrap_or_else(|| Box::new(Menu::new(Kind::Inventory)));
-            let grid = host.hub.guests[gi].craft_grid.clone();
-            let placed = self.guest_menu_op(gi, &mut menu, |menu, env| {
+            let key = host.hub.guests[gi].player;
+            let grid = record_view(&self.server.players, lp, key).craft2.clone();
+            let placed = self.guest_menu_op(lp, gi, &mut menu, |menu, env| {
                 for (k, s) in grid.into_iter().enumerate() {
                     menu.set_slot(env, 1 + k, s);
                 }
                 apply(menu, env)
             })?;
             let host = self.server.lan.as_mut()?;
-            host.hub.guests.update(gi, |g| {
-                for k in 0..4 {
-                    g.craft_grid[k] = menu.slot(1 + k).cloned();
-                }
-                g.craft_result = menu.slot(0).cloned();
-            });
-            *host.menus.entry(conn).or_default().crafting.inventory = Some(menu);
-            host.hub.send_inventory(gi);
+            let mut players =
+                ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+            let player = players.parts(key).expect(NO_RECORD);
+            for k in 0..4 {
+                player.craft2[k] = menu.slot(1 + k).cloned();
+            }
+            *player.craft2_result = menu.slot(0).cloned();
+            host.hub.send_inventory(gi, &mut players);
+            if let Some(player) = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+            {
+                *player.menus.crafting.inventory = Some(menu);
+            }
             placed
         } else {
-            let (window, state, mut menu, pos) = host
-                .menus
-                .get_mut(&conn)
-                .and_then(|play| play.crafting.table.lift_if(|(w, ..)| *w == container))?;
-            let placed = self.guest_menu_op(gi, &mut menu, apply)?;
-            let host = self.server.lan.as_mut()?;
-            *host.menus.entry(conn).or_default().crafting.table = Some((window, state, menu, pos));
-            self.lan_send_table_content(conn);
+            let (window, state, mut menu, pos) =
+                conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn).and_then(
+                    |play| play.menus.crafting.table.lift_if(|(w, ..)| *w == container),
+                )?;
+            let placed = self.guest_menu_op(lp, gi, &mut menu, apply)?;
+            *self.guest_menus_mut(lp, conn)?.crafting.table = Some((window, state, menu, pos));
+            self.lan_send_table_content(lp, conn);
             placed
         };
         Some(placed)
     }
 
     /// The guest opened a crafting table (`CraftingTableBlock.getMenuProvider`).
-    pub fn lan_open_crafting(&mut self, conn: u32, pos: [i32; 3]) {
-        if self.guest_may_open(conn, "minecraft:crafting", Some(pos)) != Some(true) {
+    pub fn lan_open_crafting(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        pos: [i32; 3],
+    ) {
+        if self.guest_may_open(lp, conn, "minecraft:crafting", Some(pos)) != Some(true) {
             return;
         }
-        self.guest_replace_menu(conn, false, |game| {
+        self.guest_replace_menu(lp, conn, false, |game, lp| {
             let Some(host) = game.server.lan.as_mut() else {
                 return;
             };
             let title = sunrise_protocol::text::translatable("container.crafting", &[]);
-            let Some(window) = host.hub.open_window(conn, "minecraft:crafting", title) else {
+            let Some(window) = host.hub.open_window(
+                conn,
+                "minecraft:crafting",
+                title,
+                &mut ServerPlayers::new(&mut game.server.players, &mut lp.common.pl, &mut lp.pl),
+            ) else {
                 return;
             };
             let mut menu = Box::new(Menu::new(Kind::Crafting));
             menu.set_registry_id(Some("minecraft:crafting"));
-            *host.menus.entry(conn).or_default().crafting.table = Some((window, 0, menu, pos));
-            game.lan_send_table_content(conn);
-            game.player_menu_opening(conn);
+            if let Some(menus) = game.guest_menus_mut(lp, conn) {
+                *menus.crafting.table = Some((window, 0, menu, pos));
+            }
+            game.lan_send_table_content(lp, conn);
+            game.player_menu_opening(lp, conn);
         })
     }
 
     /// A click on the guest's crafting table window; false for other windows.
     pub(in crate::game::server_side) fn lan_crafting_click(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         p: &play::ContainerClick,
     ) -> bool {
         let Some(host) = self.server.lan.as_mut() else {
             return false;
         };
-        let Some(play) = host.menus.get_mut(&conn) else {
+        let Some(play) = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+            .map(|player| &mut player.menus)
+        else {
             return false;
         };
         // Lifted, not taken: mods deciding the click still see the table open.
@@ -1878,12 +2160,12 @@ impl crate::game::ServerGame<'_> {
             return false;
         };
         if let Some(gi) = gi
-            && !host.hub.guests[gi].spectator()
-            && self.lan_table_valid(&host.hub.guests[gi], pos)
+            && !mode_record_view(&self.server.players, lp, host.hub.guests[gi].player).spectator()
+            && self.lan_table_valid(lp, &host.hub.guests[gi], pos)
         {
             let click = super::lan_pickup::click_of(p);
             let Some(mut changed) =
-                self.guest_menu_op_decided(gi, &mut menu, Some(click), None, |menu, env| {
+                self.guest_menu_op_decided(lp, gi, &mut menu, Some(click), None, |menu, env| {
                     let before: Vec<_> = (0..menu.slot_count())
                         .map(|s| menu.slot(s).cloned())
                         .collect();
@@ -1895,17 +2177,13 @@ impl crate::game::ServerGame<'_> {
             else {
                 // A refused click keeps its menu open. Don't put it back if the
                 // listener closed or replaced the owner while the table was lifted.
-                if let Some(play) = self
-                    .server
-                    .lan
-                    .as_mut()
-                    .and_then(|host| host.menus.get_mut(&conn))
+                if let Some(play) = self.guest_menus_mut(lp, conn)
                     && play.crafting.table.stamp() == owner
                 {
                     play.crafting
                         .table
                         .restore(Some((window, state, menu, pos)));
-                    self.lan_send_table_content(conn);
+                    self.lan_send_table_content(lp, conn);
                 }
                 return true;
             };
@@ -1915,11 +2193,12 @@ impl crate::game::ServerGame<'_> {
             let (uuid, name) = (guest.uuid, guest.name.clone());
             let mut result = menu.slot(0).cloned();
             let vanilla = result.clone();
-            self.native_prepare_item_craft(uuid, &name, Some(pos), &mut result);
+            self.native_prepare_item_craft(lp, uuid, &name, Some(pos), &mut result);
             if result != vanilla && !changed.contains(&0) {
                 changed.push(0);
             }
-            let env = self.menu_env();
+            let __at = sunrise_gameplay_common::game::SideGame::at_ref(self, lp);
+            let env = self.menu_env(lp, &__at);
             menu.set_slot(&env, 0, result);
             let Some(host) = self.server.lan.as_mut() else {
                 return true;
@@ -1929,11 +2208,18 @@ impl crate::game::ServerGame<'_> {
                 let slots: Vec<_> = (0..menu.slot_count())
                     .map(|s| menu.slot(s).cloned())
                     .collect();
-                let corrected = host
-                    .hub
-                    .sync_click_prediction(gi, p, &mut state, &slots, |slot| {
-                        changed.contains(&slot)
-                    });
+                let corrected = host.hub.sync_click_prediction(
+                    gi,
+                    p,
+                    &mut state,
+                    &slots,
+                    |slot| changed.contains(&slot),
+                    &mut ServerPlayers::new(
+                        &mut self.server.players,
+                        &mut lp.common.pl,
+                        &mut lp.pl,
+                    ),
+                );
                 // The inventory menu's broadcast shouldn't repeat what the click settled.
                 host.hub.guests.update(gi, |g| {
                     let settled = p
@@ -1948,34 +2234,42 @@ impl crate::game::ServerGame<'_> {
                 });
             }
         }
-        let Some(host) = self.server.lan.as_mut() else {
+        let Some(menus) = self.guest_menus_mut(lp, conn) else {
             return true;
         };
-        *host.menus.entry(conn).or_default().crafting.table = Some((window, state, menu, pos));
+        *menus.crafting.table = Some((window, state, menu, pos));
         if full {
-            self.lan_send_table_content(conn);
+            self.lan_send_table_content(lp, conn);
         }
         true
     }
 
     /// `CraftingMenu.stillValid`: the block is still a crafting table and the
     /// guest is within reach of it.
-    pub(in crate::game) fn lan_table_valid(&self, g: &Guest, pos: [i32; 3]) -> bool {
+    pub(in crate::game) fn lan_table_valid(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        g: &Guest,
+        pos: [i32; 3],
+    ) -> bool {
         let name = &self
             .res
             .facts()
-            .get(self.common.world.block(pos[0], pos[1], pos[2]))
+            .get(lp.common.lv.world.block(pos[0], pos[1], pos[2]))
             .name;
         &**name == "minecraft:crafting_table"
-            && self
-                .live_guest_view(g)
-                .within_interaction_range(&self.common.loop_context, pos, 4.0)
+            && self.live_guest_view(lp, g).within_interaction_range(
+                &self.common.loop_context,
+                pos,
+                4.0,
+            )
     }
 
     /// Guest `gi`'s open window `container` when it is a mod menu type with a
     /// crafting grid: its block and its type.
     fn lan_mod_crafting_window(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         gi: usize,
         container: i32,
     ) -> Option<((i32, i32, i32), &'static ModMenuType)> {
@@ -1989,7 +2283,7 @@ impl crate::game::ServerGame<'_> {
         };
         let t = m.mod_type.filter(|t| t.crafting.is_some())?;
         matches!(
-            self.world.block_entities.get(&pos),
+            lp.common.lv.world.block_entities.get(&pos),
             Some(BlockEntity::Mod(_))
         )
         .then_some((pos, t))
@@ -2001,12 +2295,13 @@ impl crate::game::ServerGame<'_> {
     /// reach the guest with the tick's container sync.
     fn lan_mod_craft_apply<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         container: i32,
         apply: impl FnOnce(&mut Menu, &Env) -> R,
     ) -> Option<R> {
-        let (pos, t) = self.lan_mod_crafting_window(gi, container)?;
-        let Some(BlockEntity::Mod(m)) = self.common.world.block_entities.get(&pos) else {
+        let (pos, t) = self.lan_mod_crafting_window(lp, gi, container)?;
+        let Some(BlockEntity::Mod(m)) = lp.common.lv.world.block_entities.get(&pos) else {
             return None;
         };
         let mut items = m.items.clone();
@@ -2014,19 +2309,14 @@ impl crate::game::ServerGame<'_> {
         let host = self.server.lan.as_mut()?;
         let conn = host.hub.guests[gi].conn;
         let kind = Kind::Mod(t);
-        let mut menu = host
-            .menus
-            .entry(conn)
-            .or_default()
-            .crafting
-            .machine
-            .take()
+        let mut menu = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+            .and_then(|player| player.menus.crafting.machine.take())
             .filter(|(window, m)| *window == container && m.kind() == kind)
             .map_or_else(|| Box::new(Menu::new(kind)), |(_, m)| m);
         let shown = Self::lan_mod_craft_shown(self.server.lan.as_ref()?, gi, &items);
-        let sources = self.lan_recipe_sources(gi, t, pos);
+        let sources = self.lan_recipe_sources(lp, gi, t, pos);
         menu.sources = sources.iter().map(|(_, items)| items.clone()).collect();
-        let out = self.guest_menu_op(gi, &mut menu, |menu, env| {
+        let out = self.guest_menu_op(lp, gi, &mut menu, |menu, env| {
             menu.load_container(env, &items, shown);
             apply(menu, env)
         })?;
@@ -2034,7 +2324,7 @@ impl crate::game::ServerGame<'_> {
             if after == before {
                 continue;
             }
-            match self.common.world.block_entities.get_mut(&at) {
+            match lp.common.lv.world.block_entities.get_mut(&at) {
                 Some(BlockEntity::Chest(items)) => *items = after,
                 Some(BlockEntity::Mod(m)) => {
                     for (slot, stack) in m.items.iter_mut().zip(after) {
@@ -2043,11 +2333,11 @@ impl crate::game::ServerGame<'_> {
                 }
                 _ => {}
             }
-            self.container_changed(at);
+            self.container_changed(lp, at);
         }
         let after = menu.container_items();
         if after != items {
-            if let Some(BlockEntity::Mod(m)) = self.common.world.block_entities.get_mut(&pos) {
+            if let Some(BlockEntity::Mod(m)) = lp.common.lv.world.block_entities.get_mut(&pos) {
                 if m.items.len() < after.len() {
                     m.items.resize(after.len(), None);
                 }
@@ -2055,18 +2345,10 @@ impl crate::game::ServerGame<'_> {
                     *slot = stack;
                 }
             }
-            self.container_changed(pos);
+            self.container_changed(lp, pos);
         }
-        self.lan_mod_craft_settle(gi, pos, &mut menu);
-        *self
-            .server
-            .lan
-            .as_mut()?
-            .menus
-            .entry(conn)
-            .or_default()
-            .crafting
-            .machine = Some((container, menu));
+        self.lan_mod_craft_settle(lp, gi, pos, &mut menu);
+        *self.guest_menus_mut(lp, conn)?.crafting.machine = Some((container, menu));
         Some(out)
     }
 
@@ -2075,6 +2357,7 @@ impl crate::game::ServerGame<'_> {
     /// and its slots, chest-like or a mod's container, none twice, not `pos`.
     pub fn lan_recipe_sources(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         t: &ModMenuType,
         pos: (i32, i32, i32),
@@ -2088,15 +2371,15 @@ impl crate::game::ServerGame<'_> {
         else {
             return Vec::new();
         };
-        self.native_recipe_sources(uuid, t.id, [pos.0, pos.1, pos.2], &mut asked);
+        self.native_recipe_sources(lp, uuid, t.id, [pos.0, pos.1, pos.2], &mut asked);
         let mut sources = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FxHashSet::default(); // LOOKUP
         for [x, y, z] in asked {
             let at = (x, y, z);
             if at == pos || !seen.insert(at) {
                 continue;
             }
-            let Some(items) = self.linkable_container(at) else {
+            let Some(items) = self.linkable_container(lp, at) else {
                 continue;
             };
             sources.push((at, items.to_vec()));
@@ -2108,12 +2391,16 @@ impl crate::game::ServerGame<'_> {
     /// (`native_recipe_sources`, `native_menu_links`): a chest-like block
     /// entity's (chests, barrels, shulker boxes, hoppers, dispensers,
     /// droppers) or a mod container's. None for anything else.
-    fn linkable_container(&self, at: (i32, i32, i32)) -> Option<&[Option<ItemStack>]> {
-        let state = self.common.world.block(at.0, at.1, at.2).0;
-        match self.common.world.block_entities.get(&at)? {
+    fn linkable_container<'a>(
+        &self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        at: (i32, i32, i32),
+    ) -> Option<&'a [Option<ItemStack>]> {
+        let state = lp.common.lv.world.block(at.0, at.1, at.2).0;
+        match lp.common.lv.world.block_entities.get(&at)? {
             BlockEntity::Chest(items) => Some(items.as_slice()),
             BlockEntity::Mod(m) if !m.id().is_empty() => {
-                let c = self.common.world.block_entities.mod_container(state)?;
+                let c = lp.common.lv.world.block_entities.mod_container(state)?;
                 Some(&m.items[..c.slots.min(m.items.len())])
             }
             _ => None,
@@ -2122,7 +2409,11 @@ impl crate::game::ServerGame<'_> {
 
     /// One guest's open mod menu with linked slots (`links`): the mods name the containers
     /// behind them again (`native_menu_links`), before the hub sends the tick's slot changes.
-    pub(in crate::game) fn lan_menu_links_tick_one(&mut self, conn: u32) {
+    pub(in crate::game) fn lan_menu_links_tick_one(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) {
         if !mod_api::__private::listened(mod_api::HookId::MenuLinks) {
             return;
         }
@@ -2132,16 +2423,16 @@ impl crate::game::ServerGame<'_> {
         let Some(gi) = host.hub.guests.connection_index(conn) else {
             return;
         };
-        self.lan_menu_links_tick_at(gi);
+        self.lan_menu_links_tick_at(lp, gi);
     }
 
-    fn lan_menu_links_tick_at(&mut self, gi: usize) {
+    fn lan_menu_links_tick_at(&mut self, lp: &mut crate::game::server_side::ServerTurn, gi: usize) {
         let host = self.server.lan.as_ref().unwrap();
         let g = &host.hub.guests[gi];
         let Some((t, pos)) = g
             .menu
             .as_ref()
-            .filter(|_| host.hub.here(g) && !self.player_tick_canceled(g.conn))
+            .filter(|_| host.hub.here(lp.lv.hub_level(), g) && !self.player_tick_canceled(g.conn))
             .and_then(|m| match (m.mod_type, m.slots) {
                 (Some(t), Slots::Block(pos)) if t.links.is_some() => Some((t, pos)),
                 _ => None,
@@ -2157,7 +2448,7 @@ impl crate::game::ServerGame<'_> {
         );
         let mut scratch = std::mem::take(&mut self.server.link_scratch);
         scratch.asked.clear();
-        self.native_menu_links(uuid, t.id, [pos.0, pos.1, pos.2], &mut scratch.asked);
+        self.native_menu_links(lp, uuid, t.id, [pos.0, pos.1, pos.2], &mut scratch.asked);
         scratch.links.clear();
         scratch.seen.clear();
         for &at in &scratch.asked {
@@ -2165,7 +2456,7 @@ impl crate::game::ServerGame<'_> {
             if at == pos || !scratch.seen.insert(at) {
                 continue;
             }
-            if self.linkable_container(at).is_some() {
+            if self.linkable_container(lp, at).is_some() {
                 scratch.links.push(at);
             }
         }
@@ -2203,7 +2494,7 @@ impl crate::game::ServerGame<'_> {
     /// hub sends the tick's slot changes, so a tab the player picked or a
     /// chest placed or broken shows in the same tick.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn lan_menu_links_tick(&mut self) {
+    pub fn lan_menu_links_tick(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         if !mod_api::__private::listened(mod_api::HookId::MenuLinks) {
             return;
         }
@@ -2211,7 +2502,7 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         for gi in 0..count {
-            self.lan_menu_links_tick_at(gi);
+            self.lan_menu_links_tick_at(lp, gi);
         }
     }
 
@@ -2234,15 +2525,17 @@ impl crate::game::ServerGame<'_> {
     /// is shown from now on. The result's slot when the mods changed it.
     fn lan_mod_craft_settle(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         pos: (i32, i32, i32),
         menu: &mut Menu,
     ) -> Option<usize> {
-        self.lan_mod_craft_settle_at(gi, Some(pos), menu)
+        self.lan_mod_craft_settle_at(lp, gi, Some(pos), menu)
     }
 
     pub(in crate::game) fn lan_mod_craft_settle_at(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         pos: Option<(i32, i32, i32)>,
         menu: &mut Menu,
@@ -2265,6 +2558,7 @@ impl crate::game::ServerGame<'_> {
         if !same_grid {
             let (uuid, name) = (guest.uuid, guest.name.clone());
             self.native_prepare_item_craft(
+                lp,
                 uuid,
                 &name,
                 pos.map(|(x, y, z)| [x, y, z]),
@@ -2276,19 +2570,20 @@ impl crate::game::ServerGame<'_> {
             menu.load_slot(c.result, result.clone());
         }
         let grid = c.grid_slots().map(|k| menu.slot(k).cloned()).collect();
-        self.lan_mod_craft_store(gi, window, ModCraft { grid, result });
+        self.lan_mod_craft_store(lp, gi, window, ModCraft { grid, result });
         changed.then_some(c.result)
     }
 
     /// Publish the result and the grid it belongs to as one value, before the hub syncs it.
     pub(in crate::game::server_side) fn lan_mod_craft_store(
         &mut self,
+        lp: &crate::game::server_side::ServerTurn,
         gi: usize,
         window: i32,
         craft: ModCraft,
     ) {
         if let Some(host) = self.server.lan.as_ref() {
-            self.journal_menu_click(host.hub.guests[gi].conn);
+            self.journal_menu_click(lp, host.hub.guests[gi].conn);
         }
         if let Some(host) = self.server.lan.as_mut() {
             host.hub.guests.update(gi, |guest| {
@@ -2300,7 +2595,11 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// `CraftingMenu.slotsChanged` for one guest's mod crafting menu.
-    pub(in crate::game) fn lan_mod_crafting_tick_one(&mut self, conn: u32) {
+    pub(in crate::game) fn lan_mod_crafting_tick_one(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) {
         let Some(gi) = self
             .server
             .lan
@@ -2309,10 +2608,14 @@ impl crate::game::ServerGame<'_> {
         else {
             return;
         };
-        self.lan_mod_crafting_tick_at(gi);
+        self.lan_mod_crafting_tick_at(lp, gi);
     }
 
-    fn lan_mod_crafting_tick_at(&mut self, gi: usize) {
+    fn lan_mod_crafting_tick_at(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        gi: usize,
+    ) {
         let Some(host) = self.server.lan.as_ref() else {
             return;
         };
@@ -2320,7 +2623,7 @@ impl crate::game::ServerGame<'_> {
         let Some((t, pos)) = g
             .menu
             .as_ref()
-            .filter(|_| host.hub.here(g) && !self.player_tick_canceled(g.conn))
+            .filter(|_| host.hub.here(lp.lv.hub_level(), g) && !self.player_tick_canceled(g.conn))
             .and_then(|m| match (m.mod_type, m.slots) {
                 (Some(t), Slots::Block(pos)) if t.crafting.is_some() => Some((t, pos)),
                 _ => None,
@@ -2328,7 +2631,7 @@ impl crate::game::ServerGame<'_> {
         else {
             return;
         };
-        let Some(BlockEntity::Mod(m)) = self.common.world.block_entities.get(&pos) else {
+        let Some(BlockEntity::Mod(m)) = lp.common.lv.world.block_entities.get(&pos) else {
             return;
         };
         let mut items = m.items.clone();
@@ -2337,10 +2640,10 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         let mut menu = Menu::new(Kind::Mod(t));
-        self.guest_menu_op(gi, &mut menu, |menu, env| {
+        self.guest_menu_op(lp, gi, &mut menu, |menu, env| {
             menu.load_container(env, &items, None);
         });
-        self.lan_mod_craft_settle(gi, pos, &mut menu);
+        self.lan_mod_craft_settle(lp, gi, pos, &mut menu);
     }
 
     /// `CraftingMenu.slotsChanged` for the guests' mod crafting menus: the
@@ -2348,53 +2651,65 @@ impl crate::game::ServerGame<'_> {
     /// player, a hopper or the mod may have changed, made again only when
     /// the grid changed.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn lan_mod_crafting_tick(&mut self) {
+    pub fn lan_mod_crafting_tick(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         let Some(count) = self.server.lan.as_ref().map(|host| host.hub.guests.len()) else {
             return;
         };
         for gi in 0..count {
-            self.lan_mod_crafting_tick_at(gi);
+            self.lan_mod_crafting_tick_at(lp, gi);
         }
     }
 
     /// `ServerPlayer.tick`'s `stillValid`: a guest's crafting table closes
     /// once it is gone or out of reach, giving its grid back.
-    pub(in crate::game) fn lan_table_tick_one(&mut self, conn: u32) {
+    pub(in crate::game) fn lan_table_tick_one(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) {
         let Some(window) = self.server.lan.as_ref().and_then(|host| {
-            let (window, _, _, pos) = host.menus.get(&conn)?.crafting.table.as_ref()?;
-            let g = host.hub.guest(conn).filter(|g| host.hub.here(g))?;
-            (!self.lan_table_valid(g, *pos)).then_some(*window)
+            let (window, _, _, pos) = conn_player(&self.server.players, &lp.pl, host, conn)?
+                .menus
+                .crafting
+                .table
+                .as_ref()?;
+            let g = host
+                .hub
+                .guest(conn)
+                .filter(|g| host.hub.here(lp.lv.hub_level(), g))?;
+            (!self.lan_table_valid(lp, g, *pos)).then_some(*window)
         }) else {
             return;
         };
         self.reply_menu_click(
+            lp,
             conn,
             sunrise_gameplay_common::game::lan_menu_data::ClickReply::Close(window),
         );
     }
 
     /// The whole crafting table menu for the client (`sendAllDataToRemote`).
-    fn lan_send_table_content(&mut self, conn: u32) {
-        let Some(host) = self.server.lan.as_mut() else {
+    fn lan_send_table_content(&mut self, lp: &mut crate::game::server_side::ServerTurn, conn: u32) {
+        let Some((window, state, own)) = self.guest_menus_mut(lp, conn).and_then(|menus| {
+            let (window, state, menu, _) = menus.crafting.table.as_mut()?;
+            *state = (*state + 1) & 0x7FFF;
+            let own: Vec<Option<ItemStack>> = (0..10).map(|s| menu.slot(s).cloned()).collect();
+            Some((*window, *state, own))
+        }) else {
             return;
         };
-        let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
-            return;
-        };
-        let Some((window, state, menu, _)) = host
-            .menus
-            .get_mut(&conn)
-            .and_then(|p| p.crafting.table.as_mut())
-        else {
-            return;
-        };
-        *state = (*state + 1) & 0x7FFF;
-        let (window, state) = (*window, *state);
-        let mut items: Vec<Option<ItemStack>> = (0..10).map(|s| menu.slot(s).cloned()).collect();
-        let g = &host.hub.guests[gi];
-        items.extend((9..36).chain(0..9).map(|i| g.inventory[i].clone()));
-        host.hub.send_menu_snapshot(gi, window, state, &items);
-        host.hub.guests.update(gi, |g| g.inventory_told());
+        self.with_lan_records(lp, |host, players, _, _| {
+            let gi = host.hub.guests.iter().position(|g| g.conn == conn)?;
+            let mut items = own;
+            let key = host.hub.guests[gi].player;
+            let inventory = players.view(key).expect(NO_RECORD).items.inventory;
+            items.extend((9..36).chain(0..9).map(|i| inventory[i].clone()));
+            host.hub
+                .send_menu_snapshot(gi, window, state, &items, players);
+            let player = players.view(key).expect(NO_RECORD);
+            host.hub.guests.update(gi, |g| g.inventory_told(player));
+            Some(())
+        });
     }
 
     /// `AbstractContainerMenu.removed` of a crafting menu: the closed window
@@ -2405,17 +2720,10 @@ impl crate::game::ServerGame<'_> {
     /// player's inventory, if the guest has one open.
     pub(in crate::game::server_side) fn lan_crafting_table_own_slots(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         conn: u32,
     ) -> Option<usize> {
-        let (_, _, menu, _) = self
-            .server
-            .lan
-            .as_ref()?
-            .menus
-            .get(&conn)?
-            .crafting
-            .table
-            .as_ref()?;
+        let (_, _, menu, _) = self.guest_menus(lp, conn)?.crafting.table.as_ref()?;
         Some(menu.slot_count() - 36)
     }
 
@@ -2423,17 +2731,23 @@ impl crate::game::ServerGame<'_> {
     /// cursor is temporarily in `Game` during a guest turn.
     pub(in crate::game) fn close_guest_menu_cursor(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         window: i32,
     ) -> Option<ItemStack> {
-        self.with_own_record(gi, |host, _, _| {
-            host.hub.guests.update(gi, |g| g.close_menu_cursor(window))
+        self.with_lan_records(lp, |host, players, _, _| {
+            let key = host.hub.guests[gi].player;
+            let mut player = players.parts(key).expect(NO_RECORD);
+            host.hub
+                .guests
+                .update(gi, |g| g.close_menu_cursor(&mut player, window))
         })
     }
 
     /// Return the cursor and inputs, or drop them if the player died or disconnected.
     pub(in crate::game) fn lan_crafting_removed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         window: Option<i32>,
         removal: MenuRemoval,
@@ -2444,17 +2758,24 @@ impl crate::game::ServerGame<'_> {
         let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
             return false;
         };
-        let crafting = &mut host.menus.entry(conn).or_default().crafting;
+        let Some(crafting) = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+            .map(|player| &mut player.menus.crafting)
+        else {
+            return false;
+        };
         let grid: Vec<ItemStack> = if window == Some(0) {
             *crafting.inventory = None;
-            self.with_own_record(gi, |host, _, _| {
-                Some(host.hub.guests.update(gi, |g| {
-                    g.craft_result = None;
-                    g.take_inventory_carried()
+            self.with_lan_records(lp, |host, players, _, _| {
+                let key = host.hub.guests[gi].player;
+                let mut player = players.parts(key).expect(NO_RECORD);
+                *player.craft2_result = None;
+                let carried = host.hub.guests[gi].take_inventory_carried(&mut player);
+                Some(
+                    carried
                         .into_iter()
-                        .chain(g.craft_grid.iter_mut().filter_map(Option::take))
-                        .collect()
-                }))
+                        .chain(player.craft2.iter_mut().filter_map(Option::take))
+                        .collect(),
+                )
             })
             .unwrap_or_default()
         } else {
@@ -2463,7 +2784,7 @@ impl crate::game::ServerGame<'_> {
                 .take_if(|(w, ..)| window.is_none_or(|window| *w == window))
             {
                 Some((window, _, menu, _)) => {
-                    let carried = self.close_guest_menu_cursor(gi, window);
+                    let carried = self.close_guest_menu_cursor(lp, gi, window);
                     carried
                         .into_iter()
                         .chain((1..10).filter_map(|s| menu.slot(s).cloned()))
@@ -2474,42 +2795,79 @@ impl crate::game::ServerGame<'_> {
         };
         if !grid.is_empty() {
             if removal.drops_items() {
-                self.drop_guest_items(gi, grid);
+                if let Some(conn) = self
+                    .server
+                    .lan
+                    .as_ref()
+                    .and_then(|host| host.hub.guests.get(gi))
+                    .map(|g| g.conn)
+                {
+                    self.drop_guest_items_retained(lp, conn, grid);
+                }
             } else {
-                self.lan_place_back(gi, grid);
+                self.lan_place_back(lp, gi, grid);
             }
         }
         true
     }
 
-    /// `Inventory.placeItemBackInInventory` for the stacks a closing menu returned.
-    /// Drop overflow after restoring the active turn, since spawning an item can call mods.
-    pub(in crate::game) fn lan_place_back(&mut self, gi: usize, inputs: Vec<ItemStack>) {
+    /// `Inventory.placeItemBackInInventory` for the stacks a closing menu returned; overflow drops retain any remaining stacks on unwind.
+    pub(in crate::game) fn lan_place_back(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        gi: usize,
+        inputs: Vec<ItemStack>,
+    ) {
         if inputs.is_empty() {
             return;
         }
-        let overflow = self.with_own_record(gi, |lan, items, _| {
-            Some(lan.hub.guests.update(gi, |guest| {
-                let mut menu = Menu::new(Kind::Inventory);
-                load_player(&mut menu, guest);
-                place_back(&mut menu, items, inputs);
-                store_player(&mut menu, guest);
-                std::mem::take(&mut menu.dropped)
-            }))
+        let conn = self
+            .server
+            .lan
+            .as_ref()
+            .and_then(|lan| lan.hub.guests.get(gi))
+            .map(|g| g.conn);
+        let overflow = self.with_lan_records(lp, |lan, players, items, _| {
+            let key = lan.hub.guests[gi].player;
+            let levels = players
+                .progress_view(key)
+                .expect(NO_RECORD)
+                .experience
+                .level;
+            let creative = players.mode_view(key).expect(NO_RECORD).creative();
+            let mut player = players.parts(key).expect(NO_RECORD);
+            let mut menu = Menu::new(Kind::Inventory);
+            load_player(&mut menu, creative, player.view(), levels);
+            place_back(&mut menu, items, inputs);
+            store_player(&mut menu, &mut player);
+            Some(std::mem::take(&mut menu.dropped))
         });
-        if let Some(overflow) = overflow.filter(|stacks| !stacks.is_empty()) {
-            self.drop_guest_items(gi, overflow);
+        if let Some(overflow) = overflow.filter(|stacks| !stacks.is_empty())
+            && let Some(conn) = conn
+        {
+            self.drop_guest_items_retained(lp, conn, overflow);
         }
     }
 
     /// A guest left: what their crafting grids and workstation held goes back into their
     /// inventory before it is saved (dropped where they stood if full).
-    pub(in crate::game::server_side) fn lan_crafting_left(&mut self, g: &mut Guest) {
+    pub(in crate::game::server_side) fn lan_crafting_left(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        g: &mut Guest,
+    ) {
         // The guest's play state stays: their statistics are awarded and saved
         // after this (`HostEvent::Left`), which removes it.
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
+        let at = self
+            .server
+            .players
+            .body_view(g.player)
+            .expect(NO_RECORD)
+            .body
+            .position();
         // If the leaving level could not be opened for normal removal, put
         // its remaining cursors in the same fallback as the remaining inputs.
         let mut grid: Vec<_> = host.hub.take_closed_menu_cursors(g.conn).collect();
@@ -2519,10 +2877,22 @@ impl crate::game::ServerGame<'_> {
         if let Some(menu) = g.menu.as_ref() {
             dropped_processing.extend(menu.take_processing_inputs(&mut g.native_menu));
         }
-        grid.extend(g.take_menu_cursors());
-        grid.extend(g.craft_grid.iter_mut().filter_map(Option::take));
-        let play = host.menus.get_mut(&g.conn);
-        g.craft_result = None;
+        {
+            let mut player = self
+                .server
+                .players
+                .get_mut(g.player)
+                .expect(NO_RECORD)
+                .parts();
+            grid.extend(player.take_menu_cursors());
+            grid.extend(player.craft2.iter_mut().filter_map(Option::take));
+            *player.craft2_result = None;
+        }
+        let play = self
+            .server
+            .players
+            .get_mut(g.player)
+            .map(|record| &mut record.server.menus);
         if let Some(play) = play {
             if let Some((_, _, menu, _)) = play.crafting.table.take() {
                 grid.extend((1..10).filter_map(|s| menu.slot(s).cloned()));
@@ -2533,31 +2903,49 @@ impl crate::game::ServerGame<'_> {
             }
         }
         for stack in dropped_processing {
-            self.spawn_item(stack, g.position, [0.0, 0.1, 0.0], 40);
+            self.spawn_item(lp, stack, at, [0.0, 0.1, 0.0], 40);
         }
         if grid.is_empty() {
             return;
         }
         let mut menu = Menu::new(Kind::Inventory);
-        load_player(&mut menu, g);
+        let record = self.server.players.get(g.player).expect(NO_RECORD);
+        load_player(
+            &mut menu,
+            record.mode_view().creative(),
+            record.view(),
+            record.common.experience.level,
+        );
         place_back(&mut menu, self.items(), grid);
         let dropped = std::mem::take(&mut menu.dropped);
-        store_player(&mut menu, g);
+        store_player(
+            &mut menu,
+            &mut self
+                .server
+                .players
+                .get_mut(g.player)
+                .expect(NO_RECORD)
+                .parts(),
+        );
         for stack in dropped {
-            self.spawn_item(stack, g.position, [0.0, 0.1, 0.0], 40);
+            self.spawn_item(lp, stack, at, [0.0, 0.1, 0.0], 40);
         }
     }
     /// `RecipeCraftingHolder.awardUsedRecipes` for each take, in order: the `recipe_crafted`
     /// trigger, then the recipe becomes known (`ServerPlayer.awardRecipes`; special ones never
     /// do). The host's own clicks and a guest's (a single-player window's included) both land
     /// here.
-    pub(in crate::game) fn award_crafted(&mut self, crafts: &[(String, Vec<Option<ItemStack>>)]) {
+    pub(in crate::game) fn award_crafted(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        crafts: &[(String, Vec<Option<ItemStack>>)],
+    ) {
         for (recipe, ingredients) in crafts {
             // The whole id: the advancements' `recipe_crafted` criteria name
             // `minecraft:x`, and the crafting copy names the recipe bare.
             let recipe = sunrise_sim::crafting::qualified(recipe);
-            self.trigger_recipe_crafted(&recipe, ingredients);
-            self.award_recipes(std::slice::from_ref(&recipe));
+            self.trigger_recipe_crafted(lp, &recipe, ingredients);
+            self.award_recipes(lp, std::slice::from_ref(&recipe));
         }
     }
 }

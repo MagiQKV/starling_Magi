@@ -2,7 +2,7 @@
 //! lectern and mount menus), with the pickup decided by the mods first when any listens to
 //! `item_stacked_on_other` (`stacked_pickup`). The trading menu builds its own and does the same
 //! in `lan_trading.rs`.
-use super::lan_crafting::input;
+use super::lan_crafting::{input, record_view};
 use sunrise_gameplay_common::game::stacked_on_other::Pickup;
 use sunrise_protocol::packets::play;
 use sunrise_sim::menu::{Env, Input, Menu};
@@ -22,13 +22,14 @@ impl crate::game::ServerGame<'_> {
     /// savepoint; a refused one changes nothing and gives `None`, as does a guest who is gone.
     pub(in crate::game) fn guest_menu_op_decided<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         menu: &mut Menu,
         click: Option<Click>,
         prepare: Option<&dyn Fn(&mut Menu, &Env)>,
         op: impl FnOnce(&mut Menu, &Env) -> R,
     ) -> Option<R> {
-        self.guest_menu_op_settled(gi, menu, click, prepare, op, |_, _, _| {})
+        self.guest_menu_op_settled(lp, gi, menu, click, prepare, op, |_, _, _| {})
     }
 
     /// `guest_menu_op_decided` for a menu whose click is written back to storage outside the menu
@@ -37,6 +38,7 @@ impl crate::game::ServerGame<'_> {
     /// is one, so an outer abort restores the storage together with the cursor and the slots.
     pub(in crate::game::server_side) fn guest_menu_op_settled<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         menu: &mut Menu,
         click: Option<Click>,
@@ -44,8 +46,8 @@ impl crate::game::ServerGame<'_> {
         op: impl FnOnce(&mut Menu, &Env) -> R,
         write_back: impl FnOnce(&mut crate::game::ServerGame<'_>, &mut Menu, &R),
     ) -> Option<R> {
-        self.guest_menu_action(gi, menu, click, prepare, |game, menu, stacked| {
-            let ran = game.guest_menu_op_with(gi, menu, stacked, op)?;
+        self.guest_menu_action(lp, gi, menu, click, prepare, |game, lp, menu, stacked| {
+            let ran = game.guest_menu_op_with(lp, gi, menu, stacked, op)?;
             write_back(game, menu, &ran);
             Some(ran)
         })
@@ -55,12 +57,14 @@ impl crate::game::ServerGame<'_> {
     /// The action can release the menu's `Env` between takes and continue inside the savepoint.
     pub(in crate::game) fn guest_menu_action<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         menu: &mut Menu,
         click: Option<Click>,
         prepare: Option<&dyn Fn(&mut Menu, &Env)>,
         action: impl FnOnce(
             &mut crate::game::ServerGame<'_>,
+            &mut crate::game::server_side::ServerTurn,
             &mut Menu,
             Option<&sunrise_sim::menu::StackedOutcome>,
         ) -> Option<R>,
@@ -68,14 +72,14 @@ impl crate::game::ServerGame<'_> {
         let Some((slot, button, mode)) =
             click.filter(|c| matches!(c.2, Input::Pickup | Input::QuickCraft))
         else {
-            return action(self, menu, None);
+            return action(self, lp, menu, None);
         };
         if !sunrise_gameplay_common::game::stacked_listened() {
-            return action(self, menu, None);
+            return action(self, lp, menu, None);
         }
         let mut found = None;
         let mut copy = menu.clone();
-        let planned = self.guest_menu_op(gi, &mut copy, |menu, env| {
+        let planned = self.guest_menu_op(lp, gi, &mut copy, |menu, env| {
             if let Some(prepare) = prepare {
                 prepare(menu, env);
             }
@@ -85,18 +89,10 @@ impl crate::game::ServerGame<'_> {
             found.filter(sunrise_gameplay_common::game::stacked_listens_for),
             planned,
         ) else {
-            return action(self, menu, None);
+            return action(self, lp, menu, None);
         };
         let conn = self.server.lan.as_ref()?.hub.guests[gi].conn;
-        let route = self
-            .server
-            .lan
-            .as_mut()?
-            .menus
-            .entry(conn)
-            .or_default()
-            .hub
-            .id();
+        let route = self.guest_menus_mut(lp, conn)?.hub.id();
         let mut ran = None;
         let (carried, same, resolved_slot, primary) = (
             frozen.carried.clone(),
@@ -106,22 +102,19 @@ impl crate::game::ServerGame<'_> {
         );
         let mut probe = copy.clone();
         let pickup = self.stacked_pickup(
+            lp,
             route,
             frozen,
-            move |game| {
-                let now = game
-                    .server
-                    .lan
-                    .as_ref()?
-                    .hub
-                    .guests
-                    .get(gi)?
+            move |game, lp| {
+                let row = game.server.lan.as_ref()?.hub.guests.get(gi)?;
+                let now = record_view(&game.server.players, lp, row.player)
+                    .items
                     .carried
                     .clone();
                 (now == carried).then(|| same.clone())
             },
-            move |game, carried, clicked| {
-                game.guest_menu_op(gi, &mut probe, |menu, env| {
+            move |game, lp, carried, clicked| {
+                game.guest_menu_op(lp, gi, &mut probe, |menu, env| {
                     menu.probe_carried_vanilla_override(
                         env,
                         resolved_slot,
@@ -132,9 +125,9 @@ impl crate::game::ServerGame<'_> {
                 })
                 .unwrap_or(false)
             },
-            |game, answer| {
-                game.journal_guest_click(conn);
-                ran = action(game, menu, answer);
+            |game, lp, answer| {
+                game.journal_guest_click(lp, conn);
+                ran = action(game, lp, menu, answer);
             },
         );
         match pickup {
@@ -148,6 +141,7 @@ impl crate::game::ServerGame<'_> {
     /// was refused).
     pub(in crate::game::server_side) fn guest_menu_click(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         gi: usize,
         menu: &mut Menu,
         p: &play::ContainerClick,
@@ -156,6 +150,7 @@ impl crate::game::ServerGame<'_> {
         let (slot, button, mode) = click_of(p);
         let prepare: &dyn Fn(&mut Menu, &Env) = &prepare;
         self.guest_menu_op_decided(
+            lp,
             gi,
             menu,
             Some((slot, button, mode)),

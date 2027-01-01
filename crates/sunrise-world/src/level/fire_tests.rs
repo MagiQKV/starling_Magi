@@ -3,6 +3,7 @@
 //! prepared client resources (skipped when absent), as `tests` does.
 use super::tests::{World, fixture};
 use super::*;
+use sunrise_core::random::LegacyRandom;
 
 fn world() -> World<'static> {
     World::new(fixture())
@@ -259,7 +260,7 @@ fn lava_queries_exact_positions_and_faces_in_both_random_tick_branches() {
     let at = BlockPos::new(4, 8, 4);
     let air = w.id("air", &[]);
     // Seed 0 selects the lower branch: three draws at (0,0), (1,1), (1,1).
-    *w.level.random() = LegacyRandom::new(0);
+    *w.level.random() = LevelRandom::for_level(LegacyRandom::new(0));
     w.b().sim(&mut w.level, &mut w.ticks).lava_random_tick(at);
     assert_eq!(
         *w.level.lava_asks.borrow(),
@@ -271,7 +272,7 @@ fn lava_queries_exact_positions_and_faces_in_both_random_tick_branches() {
     );
     w.level.lava_asks.borrow_mut().clear();
     // Seed 2 selects one upward pass to (3,9,5); air never short-circuits.
-    *w.level.random() = LegacyRandom::new(2);
+    *w.level.random() = LevelRandom::for_level(LegacyRandom::new(2));
     w.b().sim(&mut w.level, &mut w.ticks).lava_random_tick(at);
     assert_eq!(
         *w.level.lava_asks.borrow(),

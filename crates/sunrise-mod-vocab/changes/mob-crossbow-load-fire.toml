@@ -1,0 +1,3 @@
+ids = ["type:MobCrossbowError", "handle:MobRef::load_crossbow", "handle:MobRef::shoot_crossbow"]
+why = "A mod's mob that runs its own combat could not use a crossbow: only players and the pillager and piglin goals load and fire one, so a mod had to spawn arrows itself and lose Multishot, piercing, rockets, wear and the crossbow's sounds. The mob can now load the crossbow in either hand from a stack the mod holds, learning how many items to take, and fire it along the mod's aim as the shooter. Refusals are typed and take no ammunition."
+migrate = "Nothing to change. A mod that spawned its own arrows for a mob holding a crossbow can call mob.load_crossbow and mob.shoot_crossbow instead."

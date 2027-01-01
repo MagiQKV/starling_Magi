@@ -281,7 +281,10 @@ impl Titles {
     /// `setTitle`.
     pub fn set_title(&mut self, title: Text) {
         self.title = Some(title);
-        self.time = self.fade_in + self.stay + self.fade_out;
+        self.time = self
+            .fade_in
+            .wrapping_add(self.stay)
+            .wrapping_add(self.fade_out);
     }
     /// `setSubtitle`.
     pub fn set_subtitle(&mut self, subtitle: Text) {
@@ -299,7 +302,10 @@ impl Titles {
             self.fade_out = fade_out;
         }
         if self.time > 0 {
-            self.time = self.fade_in + self.stay + self.fade_out;
+            self.time = self
+                .fade_in
+                .wrapping_add(self.stay)
+                .wrapping_add(self.fade_out);
         }
     }
     /// `clearTitles`.
@@ -387,8 +393,12 @@ impl Titles {
         }
         let t = self.time as f32 - partial;
         let mut alpha = 255;
-        if self.time > self.fade_out + self.stay {
-            let time = (self.fade_in + self.stay + self.fade_out) as f32 - t;
+        if self.time > self.fade_out.wrapping_add(self.stay) {
+            let time = self
+                .fade_in
+                .wrapping_add(self.stay)
+                .wrapping_add(self.fade_out) as f32
+                - t;
             alpha = (time * 255.0 / self.fade_in as f32) as i32;
         }
         if self.time <= self.fade_out {
@@ -1475,6 +1485,82 @@ mod boss_overlay_tests {
         });
         assert_eq!(backgrounds(&draws).len(), 3);
     }
+
+    fn crop_atlas() -> crate::hud::HudAtlas {
+        let unit = |w, h| Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            w,
+            h,
+        };
+        let mut atlas = crate::hud::HudAtlas::build(
+            &sunrise_assets::resource_source::ResourceSource::directory(
+                "/nonexistent/sunrise-test-assets".into(),
+            ),
+        )
+        .unwrap();
+        for (name, rect) in [
+            ("hud/crosshair", unit(15, 15)),
+            ("hud/crosshair_attack_indicator_background", unit(16, 4)),
+            ("hud/crosshair_attack_indicator_progress", unit(16, 4)),
+            ("boss_bar/pink_background", unit(182, 5)),
+            ("boss_bar/pink_progress", unit(182, 5)),
+        ] {
+            let sprite = crate::hud::GuiSprite::Present {
+                rect,
+                scaling: None,
+            };
+            atlas.gui.insert(name.into(), sprite);
+        }
+        atlas
+    }
+
+    fn sprites_only(draws: Vec<GuiDraw>) -> Vec<GuiDraw> {
+        let is_sprite = |d: &GuiDraw| matches!(d, GuiDraw::Sprite { .. });
+        draws.into_iter().filter(is_sprite).collect()
+    }
+
+    #[test]
+    fn a_cropped_crosshair_keeps_its_invert_and_boss_bars_crop_with_alpha_through_one_path() {
+        use crate::hud::{AtlasBlend, Blend as Run};
+        let atlas = crop_atlas();
+
+        let mut batch = crate::hud::HudBatch::scratch([400, 300]);
+        let crosshair = crate::hud_layout::crosshair(400, 300, Some(0.5), false);
+        crate::hud_layout::paint(&mut batch, &atlas, &crosshair);
+        assert_eq!(batch.runs(), [(0..18, Run::Invert)]);
+        // The indicator's progress is 8 of 16 texels wide at (192, 159).
+        let v = &batch.vertices[12..18];
+        assert_eq!((v[0].pos, v[2].pos), ([192.0, 159.0], [200.0, 163.0]));
+        assert_eq!((v[2].uv[0], v[2].uv[1]), (0.5, 1.0));
+
+        let mut batch = crate::hud::HudBatch::scratch([400, 300]);
+        let bar = BossBar {
+            progress: 0.5,
+            ..bars(1).remove(0)
+        };
+        let draws = boss_overlay(400, 300, &[bar], &font(), |_, _| true);
+        crate::hud_layout::paint(&mut batch, &atlas, &sprites_only(draws));
+        assert_eq!(batch.runs(), [(0..12, Run::Alpha)]);
+        // Vanilla `Mth.lerpDiscrete(0.5, 0, 182)` is 91 texels of the 182 wide fill at (109, 12).
+        let v = &batch.vertices[6..12];
+        assert_eq!((v[0].pos, v[2].pos), ([109.0, 12.0], [200.0, 17.0]));
+        assert_eq!((v[2].uv[0], v[2].uv[1]), (0.5, 1.0));
+
+        use crate::ui::DrawRole::{Base, Overlay, Replacement};
+        for role in [Base, Replacement, Overlay] {
+            let invert = crate::hud_layout::gui_blend(crate::hud_layout::Blend::Crosshair);
+            let alpha = crate::hud_layout::gui_blend(crate::hud_layout::Blend::Textured);
+            assert_eq!(invert(role, Some(3)), Run::AtlasPage(3, AtlasBlend::Invert));
+            assert_eq!(alpha(role, Some(3)), Run::AtlasPage(3, AtlasBlend::Alpha));
+            assert_eq!(
+                (invert(role, None), alpha(role, None)),
+                (Run::Invert, Run::Alpha)
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1638,6 +1724,22 @@ mod text_position_tests {
             _ => None,
         });
         assert_eq!(relative, Some(-4));
+    }
+
+    #[test]
+    fn title_times_wrap_without_panicking() {
+        let mut titles = Titles::default();
+        titles.set_times(i32::MAX, 10, 20);
+        titles.set_title(Text::literal("Hi"));
+        assert_eq!(titles.time, i32::MAX.wrapping_add(10).wrapping_add(20));
+
+        titles.set_times(10, 20, 30);
+        titles.set_title(Text::literal("Hi"));
+        titles.set_times(i32::MAX, i32::MAX, 5);
+        assert_eq!(titles.time, i32::MAX.wrapping_add(i32::MAX).wrapping_add(5));
+
+        titles.time = 10;
+        let _ = titles.title(320, 240, 0.0, &font(), 0);
     }
 }
 

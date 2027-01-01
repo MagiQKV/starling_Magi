@@ -227,7 +227,7 @@ pub struct Session {
     pub hero: Option<i32>,
     /// Trade set sequences the session may draw from (the next levels'), lent
     /// by the world's `RandomSequences` and given back when it closes.
-    pub sequences: std::collections::BTreeMap<String, XoroshiroRandom>,
+    pub sequences: std::collections::BTreeMap<String, XoroshiroRandom>, // LOOKUP
     pub selection_hint: usize,
     pub active: Option<usize>,
     pub future_xp: i32,
@@ -268,10 +268,10 @@ impl Session {
     }
     /// The trading mob's random and ambient sound clock, which the session draws
     /// from and resets while it trades (the mob ticks meanwhile).
-    pub fn take_mob_clock(&mut self, m: &crate::mobs::Mob) {
+    pub fn take_mob_clock(&mut self, m: &crate::mobs::Mob, ridden: bool) {
         self.random.clone_from(&m.random);
         self.ambient_sound_time = m.ambient_timer;
-        self.ambient_interval = m.ambient_interval();
+        self.ambient_interval = m.ambient_interval(ridden);
     }
     /// The random and ambient sound clock back to the mob after a trade.
     pub fn give_mob_clock(&self, m: &mut crate::mobs::Mob) {
@@ -443,10 +443,10 @@ pub fn trade_update_pitch(
 /// The trade registries.
 pub struct Trades {
     pub professions: std::sync::Arc<crate::mobs::villager::ResolvedProfessions>,
-    pub trades: BTreeMap<String, Value>,
+    pub trades: BTreeMap<String, Value>, // LOOKUP
     /// villager_trade tags, ordered.
     pub tags: HashMap<String, Vec<String>>,
-    pub sets: BTreeMap<String, Value>,
+    pub sets: BTreeMap<String, Value>, // LOOKUP
     /// potion tags, ordered (`set_random_potion` options).
     pub potion_tags: HashMap<String, Vec<String>>,
 }
@@ -492,8 +492,8 @@ impl Trades {
                 sets.insert(id.to_owned(), v);
             }
         }
-        trades.retain(|id, v| overlay.conditions.allows_id(v, "villager_trade", id));
-        sets.retain(|id, v| overlay.conditions.allows_id(v, "trade_set", id));
+        trades.retain(|id, v| overlay.conditions.allows_id(v, "villager_trade", id)); // ORDER-FREE: per-entry filter
+        sets.retain(|id, v| overlay.conditions.allows_id(v, "trade_set", id)); // ORDER-FREE: per-entry filter
         // Their tags bind through the one tag loader (`TagLoader.load` and `build`).
         let registries = sunrise_world::tag_layers::builtin_ids(root)?;
         let potions = registries.get("potion");
@@ -521,7 +521,7 @@ impl Trades {
     }
     /// Every trade set's random sequence, sorted.
     pub fn sequences(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.sets.keys().filter_map(|k| self.sequence(k)).collect();
+        let mut v: Vec<String> = self.sets.keys().filter_map(|k| self.sequence(k)).collect(); // ORDER-FREE: collected, then sorted
         v.sort();
         v
     }
@@ -608,7 +608,26 @@ pub trait MapMaker {
     ) -> ItemStack;
 }
 /// An `exploration_map` function's settings.
-pub use sunrise_world::loot::ExplorationMap;
+pub use mod_api::ExplorationMap;
+/// `ExplorationMapFunction`'s fields, with its codec defaults for the ones it leaves out.
+pub fn exploration_map_from_json(f: &Value) -> ExplorationMap {
+    ExplorationMap::new(
+        f["destination"]
+            .as_str()
+            .unwrap_or("#minecraft:on_treasure_maps")
+            .trim_start_matches('#')
+            .to_owned(),
+        f["decoration"]
+            .as_str()
+            .unwrap_or("minecraft:mansion")
+            .to_owned(),
+        f["zoom"].as_u64().unwrap_or(2) as u8,
+        f["search_radius"]
+            .as_number()
+            .map_or(50, sunrise_world::loot::number::int_value) as i32,
+        f["skip_existing_chunks"].as_bool().unwrap_or(true),
+    )
+}
 fn int_provider<R: RandomSource>(v: &Value, random: &mut R) -> i32 {
     match v {
         Value::Number(n) => n.as_i64().unwrap_or(0) as i32,
@@ -946,7 +965,7 @@ impl Trades {
                 let Some(maps) = ctx.maps else {
                     return Some((stack, 0));
                 };
-                let map = ExplorationMap::from_json(m);
+                let map = exploration_map_from_json(m);
                 Some((maps.exploration_map(stack, &map, ctx.origin), 0))
             }
             _ => Some((stack, 0)),
@@ -989,15 +1008,10 @@ mod tests {
         let items = items();
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.ambient_interval = 200;
-        let mut m = crate::mobs::Mob::new(
-            1,
-            std::sync::Arc::new(kind),
-            sunrise_core::geometry::Vec3::ZERO,
-            0.0,
-        );
+        let mut m = crate::mobs::Mob::new(std::sync::Arc::new(kind), 0.0);
         m.ambient_timer = 37;
         let mut s = Session::new(vec![offer(4, None)], true);
-        s.take_mob_clock(&m);
+        s.take_mob_clock(&m, false);
         s.notify_trade(0, None, &items);
         s.give_mob_clock(&mut m);
         assert_eq!(m.ambient_timer, -200);
@@ -1300,6 +1314,46 @@ mod tests {
     }
 
     #[test]
+    fn trade_costs_read_prototype_components_under_the_patch() {
+        let mut items = items();
+        items.component_defaults = std::sync::Arc::new(HashMap::from([(
+            "minecraft:ender_pearl".into(),
+            crate::json_nbt::json_to_compound(
+                json!({"minecraft:max_stack_size":16}).as_object().unwrap(),
+            )
+            .unwrap(),
+        )]));
+        let pearl = |id: &str, value: sunrise_core::nbt::Tag| {
+            let patch = sunrise_core::nbt::Tag::compound([(id, value)]);
+            let (damage, extra) = crate::item_data::decode_components(Some(&patch));
+            let mut stack = ItemStack::new("minecraft:ender_pearl", 1);
+            (stack.damage, stack.extra) = (damage, extra);
+            stack
+        };
+        let size = |n| pearl("minecraft:max_stack_size", sunrise_core::nbt::Tag::Int(n));
+        let removed = pearl(
+            "!minecraft:max_stack_size",
+            sunrise_core::nbt::Tag::Compound(Default::default()),
+        );
+        let mut o = offer(1, None);
+        o.base_cost_a.stack = size(16);
+        let plain = ItemStack::new("minecraft:ender_pearl", 1);
+        assert!(o.satisfied_by(&items, Some(&plain), None));
+        assert!(!o.satisfied_by(&items, Some(&size(17)), None));
+        assert!(!o.satisfied_by(&items, Some(&removed), None));
+        // A component without a codec is its tag: list order counts.
+        let steps = |snbt: &str| {
+            pearl(
+                "mymod:steps",
+                sunrise_core::nbt::parse_snbt(snbt).unwrap().0,
+            )
+        };
+        o.base_cost_a.stack = steps("{steps:[1,2],of:3}");
+        assert!(o.satisfied_by(&items, Some(&steps("{of:3,steps:[1,2]}")), None));
+        assert!(!o.satisfied_by(&items, Some(&steps("{steps:[2,1],of:3}")), None));
+    }
+
+    #[test]
     fn renamed_water_bottle_pays_but_changed_potion_contents_do_not() {
         let items = items();
         let mut o = offer(1, None);
@@ -1313,13 +1367,13 @@ mod tests {
         assert_eq!(payment.unwrap().count, 1);
         assert!(
             !o.base_cost_a
-                .test(&bottle.clone().with_potion("minecraft:awkward"))
+                .test(&items, &bottle.clone().with_potion("minecraft:awkward"))
         );
         bottle
             .data_mut()
             .potion_extra
             .push(("custom_color".into(), sunrise_core::nbt::Tag::Int(123)));
-        assert!(!o.base_cost_a.test(&bottle));
+        assert!(!o.base_cost_a.test(&items, &bottle));
     }
 
     #[test]

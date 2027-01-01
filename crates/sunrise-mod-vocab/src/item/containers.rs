@@ -198,6 +198,10 @@ pub struct ModContainer {
     /// The admission rule for each slot, by slot index. Missing entries mean [`Any`](ModContainerInsertRule::Any).
     pub insert_rules: Vec<ModContainerInsertRule>,
     pub menu: Option<String>,
+    /// Where the saved `Items` list lives in the block entity's saved compound, one key per
+    /// level (`["Inventory", "Items"]`); empty keeps the top-level `Items`. The last key names
+    /// the list and the earlier ones nested compounds, which keep their other fields.
+    pub items_path: Vec<String>,
 }
 /// The fluid tanks of a mod block's block entity, in the container's shape:
 /// each tank's capacity in millibuckets, the tanks each face reaches, and

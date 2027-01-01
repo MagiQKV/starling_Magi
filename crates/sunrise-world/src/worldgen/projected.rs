@@ -113,7 +113,7 @@ pub struct SteppedColumnClusterFeature {
     block: BlockStateProvider,
     continue_through: BlockPredicate,
     can_replace: BlockPredicate,
-    cannot_place_on: Arc<BTreeSet<BlockStateId>>,
+    cannot_place_on: Arc<BTreeSet<BlockStateId>>, // LOOKUP
     cluster_reach: IntProvider,
     column_count: IntProvider,
     column_reach: IntProvider,

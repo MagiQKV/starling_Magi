@@ -3,9 +3,13 @@
 pub trait NativeDataBoundGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Items' default components are bound (`DefaultDataComponentsBoundEvent`), then the
     /// tags (`TagsUpdatedEvent`), both for `cause`.
-    fn announce_data_bound(&mut self, cause: mod_api::TagsUpdateCause) {
-        self.native_default_components_bound(cause);
-        self.native_tags_updated(cause);
+    fn announce_data_bound(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        cause: mod_api::TagsUpdateCause,
+    ) {
+        self.native_default_components_bound(lp, cause);
+        self.native_tags_updated(lp, cause);
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> NativeDataBoundGameExt1<'__sg> for G {}
@@ -57,6 +61,7 @@ pub mod tests {
                     let context = reader.context();
                     mod_api::dispatch_modify_default_components(&context, item, components);
                 },
+                loot_registry: crate::game::loot_types::optional_registry,
             },
         );
     }

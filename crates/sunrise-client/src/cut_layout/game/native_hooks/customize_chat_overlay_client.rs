@@ -20,8 +20,10 @@ pub(crate) mod customize_chat_overlay_tests {
         let message = Text::literal("hello from the chat test");
         let mut plain = None;
         with_client_game(|game| {
-            game.client_system_message(message.clone());
-            plain = chat_top(game).0;
+            game.with_here(|game, lp| {
+                game.client_system_message(lp, message.clone());
+                plain = chat_top(game, lp).0;
+            });
         });
         let plain = plain.expect("the message is drawn");
         let seen = Seen::default();
@@ -29,28 +31,30 @@ pub(crate) mod customize_chat_overlay_tests {
             vec![ModEntry::new("lift", Box::new(Lift(Arc::clone(&seen))))].into();
         with_mods(mods, || {
             with_client_game(|game| {
-                game.client_system_message(message.clone());
-                let (moved, scale) = chat_top(game);
-                let moved = moved.expect("the message is drawn");
-                assert!(
-                    (plain - moved - 100.0).abs() < 0.5,
-                    "lifted by 100 GUI pixels: {plain} -> {moved} at scale {scale}"
-                );
-                let (w, h) = {
-                    let b = HudBatch::scratch([1280, 720]);
-                    (b.width as i32, b.height as i32)
-                };
-                assert_eq!(*seen.lock().unwrap(), [(w, h, false, 0, h - 40)]);
-                // Hidden: F1 with the chat closed asks nothing.
-                game.client.chat_ui.hide_gui = true;
-                chat_top(game);
-                assert_eq!(seen.lock().unwrap().len(), 1);
-                // Focused, the chat shows under F1 and is asked again.
-                game.client.screen = sunrise_gameplay_common::game::Screen::Chat;
-                chat_top(game);
-                let seen = seen.lock().unwrap();
-                assert_eq!(seen.len(), 2);
-                assert!(seen[1].2, "focused");
+                game.with_here(|game, lp| {
+                    game.client_system_message(lp, message.clone());
+                    let (moved, scale) = chat_top(game, lp);
+                    let moved = moved.expect("the message is drawn");
+                    assert!(
+                        (plain - moved - 100.0).abs() < 0.5,
+                        "lifted by 100 GUI pixels: {plain} -> {moved} at scale {scale}"
+                    );
+                    let (w, h) = {
+                        let b = HudBatch::scratch([1280, 720]);
+                        (b.width as i32, b.height as i32)
+                    };
+                    assert_eq!(*seen.lock().unwrap(), [(w, h, false, 0, h - 40)]);
+                    // Hidden: F1 with the chat closed asks nothing.
+                    game.client.chat_ui.hide_gui = true;
+                    chat_top(game, lp);
+                    assert_eq!(seen.lock().unwrap().len(), 1);
+                    // Focused, the chat shows under F1 and is asked again.
+                    game.client.screen = sunrise_gameplay_common::game::Screen::Chat;
+                    chat_top(game, lp);
+                    let seen = seen.lock().unwrap();
+                    assert_eq!(seen.len(), 2);
+                    assert!(seen[1].2, "focused");
+                });
             });
         });
     }

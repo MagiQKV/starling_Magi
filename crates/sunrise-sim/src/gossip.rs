@@ -1,7 +1,8 @@
 //! Villager gossip (`GossipContainer` and `GossipType`): what a villager
 //! remembers about each player, how it fades by the day, how it spreads from
 //! villager to villager and the reputation it adds up to.
-use std::collections::BTreeMap;
+use sunrise_core::java_hash_map::JavaHashMap;
+use sunrise_core::java_hash_set::JavaUuid;
 use sunrise_core::nbt::Tag;
 use sunrise_core::random::{LegacyRandom, RandomSource};
 
@@ -94,10 +95,25 @@ impl Entry {
     }
 }
 
-/// `GossipContainer`: per target, the value of each gossip type (0: none).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// `GossipContainer`: per target, the value of each gossip type (0: none), in `HashMap<UUID, _>` order.
+#[derive(Clone, Default)]
 pub struct Gossips {
-    map: BTreeMap<Target, [i32; 5]>,
+    // ORDER: GossipContainer.gossips
+    map: JavaHashMap<JavaUuid, [i32; 5]>,
+}
+impl PartialEq for Gossips {
+    fn eq(&self, other: &Self) -> bool {
+        self.map.len() == other.map.len()
+            && self.map.entries().all(|(k, e)| other.map.get(k) == Some(e))
+    }
+}
+impl Eq for Gossips {}
+impl std::fmt::Debug for Gossips {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.map.entries().map(|(k, e)| (k.0, e)))
+            .finish()
+    }
 }
 impl Gossips {
     pub fn is_empty(&self) -> bool {
@@ -111,19 +127,21 @@ impl Gossips {
     }
     /// Every (target, type, value) held.
     pub fn entries(&self) -> impl Iterator<Item = (Target, GossipType, i32)> + '_ {
-        self.map.iter().flat_map(|(t, e)| {
+        self.map.entries().flat_map(|(t, e)| {
             GossipType::ALL
                 .into_iter()
                 .filter(move |k| e[k.index()] != 0)
-                .map(move |k| (*t, k, e[k.index()]))
+                .map(move |k| (t.0, k, e[k.index()]))
         })
     }
     pub fn get(&self, target: Target, kind: GossipType) -> i32 {
-        self.map.get(&target).map_or(0, |e| e[kind.index()])
+        self.map
+            .get(&JavaUuid(target))
+            .map_or(0, |e| e[kind.index()])
     }
     /// `getReputation`: the weighted sum of every type for a target.
     pub fn reputation(&self, target: Target) -> i32 {
-        self.map.get(&target).map_or(0, |e| {
+        self.map.get(&JavaUuid(target)).map_or(0, |e| {
             GossipType::ALL
                 .into_iter()
                 .map(|t| e[t.index()] * t.weight())
@@ -133,13 +151,13 @@ impl Gossips {
     /// How many targets have a gossip of `kind` whose weighted value passes `test`.
     pub fn count_for_type(&self, kind: GossipType, test: impl Fn(f64) -> bool) -> usize {
         self.map
-            .values()
-            .filter(|e| test(f64::from(e[kind.index()] * kind.weight())))
+            .entries()
+            .filter(|(_, e)| test(f64::from(e[kind.index()] * kind.weight())))
             .count()
     }
     /// `add`: sums up to the type's maximum and forgets values below 2.
     pub fn add(&mut self, target: Target, kind: GossipType, amount: i32) {
-        let entries = self.map.entry(target).or_insert([0; 5]);
+        let entries = self.map.compute_if_absent(JavaUuid(target), || [0; 5]);
         let old = entries[kind.index()];
         entries[kind.index()] = if old == 0 {
             amount
@@ -159,14 +177,14 @@ impl Gossips {
             entries[kind.index()] = 0;
         }
         if entries.iter().all(|v| *v == 0) {
-            self.map.remove(&target);
+            self.map.remove(&JavaUuid(target));
         }
     }
     pub fn remove(&mut self, target: Target, kind: GossipType) {
-        if let Some(e) = self.map.get_mut(&target) {
+        if let Some(e) = self.map.get_mut(&JavaUuid(target)) {
             e[kind.index()] = 0;
             if e.iter().all(|v| *v == 0) {
-                self.map.remove(&target);
+                self.map.remove(&JavaUuid(target));
             }
         }
     }
@@ -186,11 +204,11 @@ impl Gossips {
     }
     fn unpack(&self) -> Vec<Entry> {
         let mut out = Vec::new();
-        for (target, e) in &self.map {
+        for (target, e) in self.map.entries() {
             for kind in GossipType::ALL {
                 if e[kind.index()] != 0 {
                     out.push(Entry {
-                        target: *target,
+                        target: target.0,
                         kind,
                         value: e[kind.index()],
                     });
@@ -237,7 +255,7 @@ impl Gossips {
         for g in &picked {
             let decayed = g.value - g.kind.decay_per_transfer();
             if decayed >= DISCARD_THRESHOLD {
-                let e = self.map.entry(g.target).or_insert([0; 5]);
+                let e = self.map.compute_if_absent(JavaUuid(g.target), || [0; 5]);
                 let slot = &mut e[g.kind.index()];
                 *slot = (*slot).max(decayed);
             }
@@ -278,7 +296,7 @@ impl Gossips {
             if let Some(kind) = kind
                 && value > 0
             {
-                out.map.entry(target).or_insert([0; 5])[kind.index()] = value;
+                out.map.compute_if_absent(JavaUuid(target), || [0; 5])[kind.index()] = value;
             }
         }
         out

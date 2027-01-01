@@ -94,6 +94,8 @@ fn a_client_and_a_server_that_disagree_about_a_parts_state_get_a_correction() {
         (0..20)
             .map(|_| {
                 MotionWorld {
+                    game_time: 0,
+                    health_rules: crate::world::HealthRules::default(),
                     side: crate::motion::dry_side(),
                     entities: &[],
                     player: &mut client,
@@ -106,6 +108,7 @@ fn a_client_and_a_server_that_disagree_about_a_parts_state_get_a_correction() {
                     block_registries: None,
                     loop_context: crate::test_resources::server_loop_context(),
                     damage_hooks: &crate::health::DamageHooks::NONE,
+                    damage_tags: &crate::motion::TEST_DAMAGE_TAGS,
                 }
                 .controlled_simulation_tick(forward)
                 .unwrap();
@@ -128,13 +131,15 @@ fn a_client_and_a_server_that_disagree_about_a_parts_state_get_a_correction() {
             None
         }));
     });
-    let (mut hub, _rx) = hub_with_a_guest();
+    let (mut hub, _rx, mut slab) = hub_with_a_guest();
+    let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
     let ctx = TickCtx {
+        level,
+        game_time: 0,
         sea_level: 63,
         world: &mut walled,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [20.5, 5.0, 20.5],
         spawn_angle: [0.0; 2],
@@ -156,16 +161,19 @@ fn a_client_and_a_server_that_disagree_about_a_parts_state_get_a_correction() {
     } else {
         walk[into - 1]
     };
-    hub.guests.update(0, |g| {
-        (g.position, g.on_ground) = (before, true);
-        g.entity_id = GUEST_ENTITY;
-        let selected = g.selected;
-        g.inventory[selected] = Some(crate::items::ItemStack::new("minecraft:stick", 1));
-    });
+    {
+        let mut body = parts_of(&hub, &mut slab, 0).body;
+        body.set_position(before);
+        body.set_on_ground(true);
+    }
+    hub.guests.update(0, |g| g.entity_id = GUEST_ENTITY);
+    let record = slab.record_mut(hub.guests[0].player).unwrap();
+    let selected = record.selected;
+    record.inventory[selected] = Some(crate::items::ItemStack::new("minecraft:stick", 1));
     let _parts = InParts::enter(Rc::new(crate::collision_parts::ModParts::new(Arc::new(
         loop_context(),
     ))));
-    let (_, refused, _) = hub.collide(0, walk[into], &ctx);
+    let (_, refused, _) = hub.collide(0, walk[into], &ctx, &slab);
     assert!(refused, "the server sends the guest back");
     // Both sides asked the same query about the same player: a player holding a stick.
     {
@@ -191,7 +199,7 @@ fn a_client_and_a_server_that_disagree_about_a_parts_state_get_a_correction() {
         InParts::enter(Rc::new(crate::collision_parts::ModParts::new(Arc::new(
             loop_context(),
         )))),
-        hub.collide(0, walk[into], &ctx),
+        hub.collide(0, walk[into], &ctx, &slab),
     );
     assert_eq!((accepted.0, accepted.1), (false, false));
 }

@@ -14,7 +14,8 @@ pub(in crate::game) mod lectern_signal_tests {
     use sunrise_world::registry::BlockStateId;
 
     fn signal(
-        game: &mut crate::game::ServerGame<'_>,
+        game: &crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
         has_book: bool,
         book: Option<ItemStack>,
         page: i32,
@@ -27,12 +28,14 @@ pub(in crate::game) mod lectern_signal_tests {
             .properties
             .insert("has_book".into(), has_book.to_string());
         let state: BlockStateId = registry.id(&state).unwrap();
-        game.world.set(key.0, key.1, key.2, state).unwrap();
-        game.world
+        lp.common.lv.world.set(key.0, key.1, key.2, state).unwrap();
+        lp.common
+            .lv
+            .world
             .block_entities
             .insert(key, BlockEntity::Lectern(Lectern { book, page }));
         let pos = BlockPos::new(key.0, key.1, key.2);
-        lectern_signal(&game.world, registry, state, pos).unwrap()
+        lectern_signal(&lp.common.lv.world, registry, state, pos).unwrap()
     }
 
     /// `LecternBlock.getAnalogOutputSignal` reads the block entity only while
@@ -43,47 +46,55 @@ pub(in crate::game) mod lectern_signal_tests {
         let mut resources = None;
         let mut fixture = server_game(&mut resources);
         let game = fixture.game_mut();
-        let key = (8, 64, 8);
-        let state = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:lectern")
-            .unwrap();
-        game.world.set(key.0, key.1, key.2, state).unwrap();
-        game.world.block_entities.insert(
-            key,
-            BlockEntity::Lectern(Lectern {
-                book: Some(ItemStack::new("minecraft:writable_book", 1)),
-                page: 0,
-            }),
-        );
-        let signal = |game: &mut crate::game::ServerGame<'_>, state| {
-            game.with_level(|_, level, _| {
-                level.block_entity_analog_signal(
-                    BlockPos::new(key.0, key.1, key.2),
-                    state,
-                    sunrise_core::geometry::Direction::North,
-                )
-            })
-        };
-        assert_eq!(
-            signal(game, state),
-            0,
-            "the block state says the lectern holds no book"
-        );
-        let registry = game.pack.assets.registry;
-        let mut with_book = registry.state(state).unwrap().clone();
-        with_book
-            .properties
-            .insert("has_book".into(), "true".into());
-        let with_book = registry.id(&with_book).unwrap();
-        game.world.set(key.0, key.1, key.2, with_book).unwrap();
-        assert_eq!(
-            signal(game, with_book),
-            15,
-            "with HAS_BOOK the book's page signal"
-        );
+        game.with_turn(|game, lp| {
+            let key = (8, 64, 8);
+            let state = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:lectern")
+                .unwrap();
+            lp.common.lv.world.set(key.0, key.1, key.2, state).unwrap();
+            lp.common.lv.world.block_entities.insert(
+                key,
+                BlockEntity::Lectern(Lectern {
+                    book: Some(ItemStack::new("minecraft:writable_book", 1)),
+                    page: 0,
+                }),
+            );
+            let signal = |game: &mut crate::game::ServerGame<'_>,
+                          lp: &mut crate::game::server_side::ServerTurn,
+                          state| {
+                game.with_level(lp, |_, level, _| {
+                    level.block_entity_analog_signal(
+                        BlockPos::new(key.0, key.1, key.2),
+                        state,
+                        sunrise_core::geometry::Direction::North,
+                    )
+                })
+            };
+            assert_eq!(
+                signal(game, lp, state),
+                0,
+                "the block state says the lectern holds no book"
+            );
+            let registry = game.pack.assets.registry;
+            let mut with_book = registry.state(state).unwrap().clone();
+            with_book
+                .properties
+                .insert("has_book".into(), "true".into());
+            let with_book = registry.id(&with_book).unwrap();
+            lp.common
+                .lv
+                .world
+                .set(key.0, key.1, key.2, with_book)
+                .unwrap();
+            assert_eq!(
+                signal(game, lp, with_book),
+                15,
+                "with HAS_BOOK the book's page signal"
+            );
+        });
     }
 
     /// `LecternBlock.getAnalogOutputSignal` asks for the state's `HAS_BOOK`
@@ -100,24 +111,34 @@ pub(in crate::game) mod lectern_signal_tests {
         let mut resources = None;
         let mut fixture = server_game(&mut resources);
         let game = fixture.game_mut();
-        let writable = Some(ItemStack::new("minecraft:writable_book", 1));
-        let mut written = ItemStack::new("minecraft:written_book", 1);
-        written.data_mut().written = Some(WrittenBook {
-            title: "T".into(),
-            author: "A".into(),
-            pages: vec!["one".into(), "two".into()],
-            ..Default::default()
+        game.with_turn(|game, lp| {
+            let writable = Some(ItemStack::new("minecraft:writable_book", 1));
+            let mut written = ItemStack::new("minecraft:written_book", 1);
+            written.data_mut().written = Some(WrittenBook {
+                title: "T".into(),
+                author: "A".into(),
+                pages: vec!["one".into(), "two".into()],
+                ..Default::default()
+            });
+            // `has_book=false`: no signal, whatever the block entity holds.
+            assert_eq!(signal(game, lp, false, None, 0), 0);
+            assert_eq!(
+                signal(game, lp, false, writable.clone(), 0),
+                0,
+                "state denies"
+            );
+            // `has_book=true`, an entity with no book: page progress 1.0.
+            assert_eq!(signal(game, lp, true, None, 0), 14, "no book");
+            let stone = Some(ItemStack::new("minecraft:stone", 1));
+            assert_eq!(signal(game, lp, true, stone, 0), 14, "no book content");
+            // `writable_book_content` is a writable book's default component.
+            assert_eq!(signal(game, lp, true, writable, 0), 15, "a book");
+            assert_eq!(
+                signal(game, lp, true, Some(written.clone()), 0),
+                1,
+                "page 0"
+            );
+            assert_eq!(signal(game, lp, true, Some(written), 1), 15, "last page");
         });
-        // `has_book=false`: no signal, whatever the block entity holds.
-        assert_eq!(signal(game, false, None, 0), 0);
-        assert_eq!(signal(game, false, writable.clone(), 0), 0, "state denies");
-        // `has_book=true`, an entity with no book: page progress 1.0.
-        assert_eq!(signal(game, true, None, 0), 14, "no book");
-        let stone = Some(ItemStack::new("minecraft:stone", 1));
-        assert_eq!(signal(game, true, stone, 0), 14, "no book content");
-        // `writable_book_content` is a writable book's default component.
-        assert_eq!(signal(game, true, writable, 0), 15, "a book");
-        assert_eq!(signal(game, true, Some(written.clone()), 0), 1, "page 0");
-        assert_eq!(signal(game, true, Some(written), 1), 15, "last page");
     }
 }

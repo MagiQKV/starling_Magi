@@ -8,9 +8,9 @@ pub(in crate::game) use sunrise_client_gameplay::particle_culling::{
 
 /// A `SectionScene` of the game's fields, so `async_particle_culler` can be borrowed beside it.
 macro_rules! section_scene {
-    ($game:expr) => {
+    ($lp:expr; $game:expr) => {
         sunrise_client_gameplay::section_scene::SectionScene {
-            world: &$game.world,
+            world: &$lp.common.lv.world,
             facts: $game.res.facts(),
             renderer: $game.client.renderer.0.as_deref(),
             streaming: &$game.client.streaming,
@@ -21,19 +21,20 @@ macro_rules! section_scene {
 pub(in crate::game) use section_scene;
 
 impl ClientGame<'_> {
-    pub(in crate::game::client_side) fn particle_occlusion_context(
-        &self,
+    pub(in crate::game::client_side) fn particle_occlusion_context<'a>(
+        &'a self,
+        lp: &'a crate::game::ClientTurn,
         camera: glam::DVec3,
-    ) -> ParticleOcclusionContext<'_> {
+    ) -> ParticleOcclusionContext<'a> {
         let at = camera.to_array().map(|value| value.floor() as i32);
         let camera_inside_opaque = state_is_opaque(
             self.common
                 .res
                 .facts()
-                .get(self.common.world.block(at[0], at[1], at[2])),
+                .get(lp.common.lv.world.block(at[0], at[1], at[2])),
         );
         let mode = if self.model_packs_are_vanilla()
-            && self.common.player.is_some()
+            && lp.common.pl.player.is_some()
             && !camera_inside_opaque
         {
             self.client.settings.sunrise.particle_culling
@@ -41,18 +42,21 @@ impl ClientGame<'_> {
             ParticleCullingMode::Off
         };
         ParticleOcclusionContext::new(
-            section_scene!(self),
+            section_scene!(lp; self),
             &self.client.async_particle_culler.0,
             mode,
             camera,
         )
     }
 
-    pub(in crate::game::client_side) fn finish_async_particle_culling(&self) {
+    pub(in crate::game::client_side) fn finish_async_particle_culling(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) {
         self.client
             .async_particle_culler
             .0
             .borrow_mut()
-            .finish_frame(&self.common.world, self.common.res.facts());
+            .finish_frame(&lp.common.lv.world, self.common.res.facts());
     }
 }

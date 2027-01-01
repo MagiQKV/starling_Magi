@@ -7,7 +7,7 @@
 //! `ChunkSnapshot` without loading chunks into `World`, spawning entities, or firing hooks.
 use crate::game::ServerGame;
 use mod_api::__private::SavedChunkReaderBackend;
-use mod_api::{ChunkSnapshot, DimensionKey, LevelRef, SavedChunkError, SavedChunkReader};
+use mod_api::{ChunkSnapshot, LevelRef, SavedChunkError, SavedChunkReader};
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -21,15 +21,6 @@ use sunrise_level::biome::Biomes;
 use sunrise_level::chunk_streamer::chunk_pos_is_valid;
 use sunrise_sim::save::SaveDir;
 use sunrise_world::registry::BlockRegistry;
-
-fn dim_of(key: DimensionKey) -> Dim {
-    match key {
-        DimensionKey::OVERWORLD => Dim::Overworld,
-        DimensionKey::NETHER => Dim::Nether,
-        DimensionKey::END => Dim::End,
-        other => Dim::Extra(other),
-    }
-}
 
 fn region_overlaps_valid_chunks(rx: i32, rz: i32) -> bool {
     let x_near = if rx < 0 {
@@ -108,11 +99,15 @@ impl SavedChunkReaderBackend for EngineSavedChunkReader {
 }
 
 impl ServerGame<'_> {
-    fn level_save_dir(&self, dim: Dim) -> Option<&Arc<SaveDir>> {
-        let save = if dim == self.common.dim {
-            &self.server.save.0
+    fn level_save_dir<'a>(
+        &'a self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) -> Option<&'a Arc<SaveDir>> {
+        let save = if dim == lp.common.lv.dim() {
+            &lp.lv.save.0
         } else {
-            self.server.levels.0.parked_save_dir(dim)?
+            self.server.levels.0.home(dim).map(|l| &l.server.save.0)?
         };
         if save.root.as_os_str().is_empty()
             || save.root.file_name() == Some(OsStr::new(".sunrise-title"))
@@ -125,14 +120,15 @@ impl ServerGame<'_> {
     /// Server-side backend for `LevelRef::saved_chunk_reader`.
     pub(in crate::game) fn level_saved_chunk_reader(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         level: LevelRef,
     ) -> Option<SavedChunkReader> {
         if !self.common.is_logical_server() {
             return None;
         }
-        self.native_level_world(level)?;
-        let dim = dim_of(level.dimension());
-        let save = self.level_save_dir(dim)?;
+        self.native_level_world(lp, level)?;
+        let dim = Dim::from_key(level.dimension());
+        let save = self.level_save_dir(lp, dim)?;
         let states = api_values::block_state::current().ok()?;
         let biomes = world_biomes!(self).clone();
         let properties = self.common.pack.assets.properties.clone();
@@ -173,6 +169,7 @@ impl ServerGame<'_> {
 #[cfg(test)]
 mod tests {
     use crate::game::native_entity_refs::tests::with_game;
+    use crate::game::server_side::ServerAtRef;
     use mod_api::SavedChunkError;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -206,121 +203,137 @@ mod tests {
     #[ignore = "daily"]
     fn saved_chunk_reader_reads_off_thread_last_saved_vs_dirty_and_closes_cleanly() {
         with_game(|game| {
-            let world_root = temp_world_dir("basic");
-            let dim_root = dimension_dir(&world_root, "minecraft:overworld");
-            std::fs::create_dir_all(&dim_root).unwrap();
-            let save = Arc::new(SaveDir::new(
-                dim_root.clone(),
-                LevelShape::OVERWORLD,
-                Some(game.common.res.shared_items()),
-            ));
-            game.server.save.0 = save.clone();
+            game.with_turn(|game, lp| {
+                let world_dir = temp_world_dir("basic");
+                let dim_root = dimension_dir(&world_dir, "minecraft:overworld");
+                std::fs::create_dir_all(&dim_root).unwrap();
+                let save = Arc::new(SaveDir::new(
+                    dim_root.clone(),
+                    LevelShape::OVERWORLD,
+                    Some(game.common.res.shared_items()),
+                ));
+                lp.lv.save.0 = save.clone();
 
-            let stone_key = mod_api::__private::block_key("minecraft:stone").unwrap();
-            let dirt_key = mod_api::__private::block_key("minecraft:dirt").unwrap();
-            let stone_id = api_values::default_state(stone_key).unwrap().0;
-            let dirt_id = api_values::default_state(dirt_key).unwrap().0;
-            let biomes = world_biomes!(game).clone();
-            let desert_idx = biomes.try_id("minecraft:desert").unwrap();
+                let stone_key = mod_api::__private::block_key("minecraft:stone").unwrap();
+                let dirt_key = mod_api::__private::block_key("minecraft:dirt").unwrap();
+                let stone_id = api_values::default_state(stone_key).unwrap().0;
+                let dirt_id = api_values::default_state(dirt_key).unwrap().0;
+                let biomes = world_biomes!(game).clone();
+                let desert_idx = biomes.try_id("minecraft:desert").unwrap();
 
-            // Save chunk (4, -2) to disk without keeping it in game.common.world.chunks.
-            let mut saved_col = Chunk::empty(4, -2);
-            saved_col.lit = true;
-            {
-                let sec = Arc::make_mut(&mut saved_col.sections[4]);
-                sec.set(0, stone_id);
-                let mut light_arr = Box::new([0xF0u8; 4096]);
-                light_arr[0] = (11 << 4) | 5;
-                sec.light = Light::packed(light_arr);
-            }
-            saved_col.set_biome_cell(0, 16, 0, desert_idx);
-            save.save(
-                &[Arc::new(saved_col)],
-                game.common.pack.assets.registry,
-                &biomes,
-            )
-            .expect("save unloaded chunk");
-            assert!(!game.common.world.chunks.contains_key(&(4, -2)));
+                // Save chunk (4, -2) to disk without keeping it in game.common.world.chunks.
+                let mut saved_col = Chunk::empty(4, -2);
+                saved_col.lit = true;
+                {
+                    let sec = Arc::make_mut(&mut saved_col.sections[4]);
+                    sec.set(0, stone_id);
+                    let mut light_arr = Box::new([0xF0u8; 4096]);
+                    light_arr[0] = (11 << 4) | 5;
+                    sec.light = Light::packed(light_arr);
+                }
+                saved_col.set_biome_cell(0, 16, 0, desert_idx);
+                save.save(
+                    &[Arc::new(saved_col)],
+                    game.common.pack.assets.registry,
+                    &biomes,
+                )
+                .expect("save unloaded chunk");
+                assert!(!lp.common.lv.world.chunks.contains_key(&(4, -2)));
 
-            // Save chunk (1, 1) to disk as stone, then load it into game.common.world and dirty it
-            // to dirt WITHOUT saving: SavedChunkReader must see stone (last saved),
-            // ChunkRef::snapshot must see dirt (live in-memory state).
-            let mut dirty_col = Chunk::empty(1, 1);
-            dirty_col.lit = true;
-            Arc::make_mut(&mut dirty_col.sections[4]).set(0, stone_id);
-            save.save(
-                &[Arc::new(dirty_col.clone())],
-                game.common.pack.assets.registry,
-                &biomes,
-            )
-            .expect("save chunk (1, 1)");
-            Arc::make_mut(&mut dirty_col.sections[4]).set(0, dirt_id);
-            game.common.world.chunks.insert((1, 1), Arc::new(dirty_col));
+                // Save chunk (1, 1) to disk as stone, then load it into game.common.world and dirty it
+                // to dirt WITHOUT saving: SavedChunkReader must see stone (last saved),
+                // ChunkRef::snapshot must see dirt (live in-memory state).
+                let mut dirty_col = Chunk::empty(1, 1);
+                dirty_col.lit = true;
+                Arc::make_mut(&mut dirty_col.sections[4]).set(0, stone_id);
+                save.save(
+                    &[Arc::new(dirty_col.clone())],
+                    game.common.pack.assets.registry,
+                    &biomes,
+                )
+                .expect("save chunk (1, 1)");
+                Arc::make_mut(&mut dirty_col.sections[4]).set(0, dirt_id);
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((1, 1), Arc::new(dirty_col));
 
-            let level = game.level("minecraft:overworld").unwrap();
-            let reader = level
-                .saved_chunk_reader(game)
-                .expect("server level provides SavedChunkReader");
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let reader = level
+                    .saved_chunk_reader(&ServerAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    })
+                    .expect("server level provides SavedChunkReader");
 
-            // Background thread reads saved unloaded chunk without loading it into world.
-            let bg_reader = reader.clone();
-            let worker = std::thread::spawn(move || {
-                let snap = bg_reader
-                    .read([4, -2])
-                    .expect("read ok")
-                    .expect("saved chunk exists");
-                assert_eq!(snap.pos(), [4, -2]);
-                assert_eq!(snap.block_state(0, 0, 0).unwrap().block(), stone_key);
-                assert_eq!(snap.light(0, 0, 0), Some((11, 5)));
-                assert!(snap.has_light());
-                let desert = mod_api::BiomeKey::parse("minecraft:desert").unwrap();
-                assert_eq!(snap.biome(0, 0, 0), Some(&desert));
+                // Background thread reads saved unloaded chunk without loading it into world.
+                let bg_reader = reader.clone();
+                let worker = std::thread::spawn(move || {
+                    let snap = bg_reader
+                        .read([4, -2])
+                        .expect("read ok")
+                        .expect("saved chunk exists");
+                    assert_eq!(snap.pos(), [4, -2]);
+                    assert_eq!(snap.block_state(0, 0, 0).unwrap().block(), stone_key);
+                    assert_eq!(snap.light(0, 0, 0), Some((11, 5)));
+                    assert!(snap.has_light());
+                    let desert = mod_api::BiomeKey::parse("minecraft:desert").unwrap();
+                    assert_eq!(snap.biome(0, 0, 0), Some(&desert));
 
-                // Unsaved chunk returns Ok(None).
-                assert!(bg_reader.read([99, 99]).expect("read ok").is_none());
+                    // Unsaved chunk returns Ok(None).
+                    assert!(bg_reader.read([99, 99]).expect("read ok").is_none());
 
-                // Out-of-bounds returns InvalidPos.
+                    // Out-of-bounds returns InvalidPos.
+                    assert_eq!(
+                        bg_reader.read([i32::MAX, 0]).err(),
+                        Some(SavedChunkError::InvalidPos)
+                    );
+                    assert_eq!(
+                        bg_reader.region_chunks(i32::MAX, 0),
+                        Err(SavedChunkError::InvalidPos)
+                    );
+
+                    // Region listing finds saved chunks without decompressing them.
+                    assert_eq!(bg_reader.region_chunks(0, -1).unwrap(), vec![[4, -2]]);
+                    assert_eq!(bg_reader.region_chunks(0, 0).unwrap(), vec![[1, 1]]);
+                    assert!(bg_reader.region_chunks(7, 7).unwrap().is_empty());
+
+                    // Dirty loaded chunk (1, 1) still reads last saved state (stone).
+                    let saved_11 = bg_reader.read([1, 1]).unwrap().unwrap();
+                    assert_eq!(saved_11.block_state(0, 0, 0).unwrap().block(), stone_key);
+                });
+                worker.join().expect("background reader succeeded");
+
+                // Unloaded chunk (4, -2) was never loaded into game.common.world.
+                assert!(!lp.common.lv.world.chunks.contains_key(&(4, -2)));
+
+                // Live ChunkRef::snapshot sees the unsaved dirty edit (dirt).
+                let live_11 = game
+                    .chunk(lp, level, [1, 1])
+                    .unwrap()
+                    .snapshot(&ServerAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    })
+                    .unwrap();
+                assert_eq!(live_11.block_state(0, 0, 0).unwrap().block(), dirt_key);
+
+                // Closing the level immediately invalidates the reader without retaining SaveDir.
+                let dim = lp.common.lv.dim();
+                game.close_saved_chunk_readers_for_dim(dim);
                 assert_eq!(
-                    bg_reader.read([i32::MAX, 0]).err(),
-                    Some(SavedChunkError::InvalidPos)
+                    reader.read([4, -2]).err(),
+                    Some(SavedChunkError::Unavailable)
                 );
                 assert_eq!(
-                    bg_reader.region_chunks(i32::MAX, 0),
-                    Err(SavedChunkError::InvalidPos)
+                    reader.region_chunks(0, -1),
+                    Err(SavedChunkError::Unavailable)
                 );
 
-                // Region listing finds saved chunks without decompressing them.
-                assert_eq!(bg_reader.region_chunks(0, -1).unwrap(), vec![[4, -2]]);
-                assert_eq!(bg_reader.region_chunks(0, 0).unwrap(), vec![[1, 1]]);
-                assert!(bg_reader.region_chunks(7, 7).unwrap().is_empty());
-
-                // Dirty loaded chunk (1, 1) still reads last saved state (stone).
-                let saved_11 = bg_reader.read([1, 1]).unwrap().unwrap();
-                assert_eq!(saved_11.block_state(0, 0, 0).unwrap().block(), stone_key);
+                drop(save);
+                let _ = std::fs::remove_dir_all(&world_dir);
             });
-            worker.join().expect("background reader succeeded");
-
-            // Unloaded chunk (4, -2) was never loaded into game.common.world.
-            assert!(!game.common.world.chunks.contains_key(&(4, -2)));
-
-            // Live ChunkRef::snapshot sees the unsaved dirty edit (dirt).
-            let live_11 = game.chunk(level, [1, 1]).unwrap().snapshot(game).unwrap();
-            assert_eq!(live_11.block_state(0, 0, 0).unwrap().block(), dirt_key);
-
-            // Closing the level immediately invalidates the reader without retaining SaveDir.
-            let dim = game.common.dim;
-            game.close_saved_chunk_readers_for_dim(dim);
-            assert_eq!(
-                reader.read([4, -2]).err(),
-                Some(SavedChunkError::Unavailable)
-            );
-            assert_eq!(
-                reader.region_chunks(0, -1),
-                Err(SavedChunkError::Unavailable)
-            );
-
-            drop(save);
-            let _ = std::fs::remove_dir_all(&world_root);
         });
     }
 
@@ -328,15 +341,16 @@ mod tests {
     #[ignore = "daily"]
     fn saved_chunk_reader_concurrent_pending_writes_and_multithread_datafix_upgrade() {
         with_game(|game| {
-            let world_root = temp_world_dir("concurrent");
-            let dim_root = dimension_dir(&world_root, "minecraft:overworld");
+            game.with_turn(|game, lp| {
+            let world_dir = temp_world_dir("concurrent");
+            let dim_root = dimension_dir(&world_dir, "minecraft:overworld");
             std::fs::create_dir_all(dim_root.join("region")).unwrap();
             let save = Arc::new(SaveDir::new(
                 dim_root.clone(),
                 LevelShape::OVERWORLD,
                 Some(game.common.res.shared_items()),
             ));
-            game.server.save.0 = save.clone();
+            lp.lv.save.0 = save.clone();
 
             let stone_key = mod_api::__private::block_key("minecraft:stone").unwrap();
             let dirt_key = mod_api::__private::block_key("minecraft:dirt").unwrap();
@@ -371,8 +385,8 @@ mod tests {
                 region.sync().expect("sync region");
             }
 
-            let level = game.level("minecraft:overworld").unwrap();
-            let reader = level.saved_chunk_reader(game).unwrap();
+            let level = game.level(lp, "minecraft:overworld").unwrap();
+            let reader = level.saved_chunk_reader(&ServerAtRef { g: &*game, lp: &*lp }).unwrap();
 
             let upgrade_threads: Vec<_> = (0..4)
                 .map(|_| {
@@ -459,10 +473,11 @@ mod tests {
                 .join()
                 .expect("concurrent writer/reader thread succeeded");
 
-            let dim = game.common.dim;
+            let dim = lp.common.lv.dim();
             game.close_saved_chunk_readers_for_dim(dim);
             drop(save);
-            let _ = std::fs::remove_dir_all(&world_root);
+            let _ = std::fs::remove_dir_all(&world_dir);
+          });
         });
     }
 
@@ -470,17 +485,18 @@ mod tests {
     #[ignore = "daily"]
     fn saved_chunk_reader_respects_nether_level_shape_and_rejects_malformed_nbt() {
         with_game(|game| {
-            let world_root = temp_world_dir("shape_and_malformed");
-            let nether_root = dimension_dir(&world_root, "minecraft:the_nether");
+            game.with_turn(|game, lp| {
+            let world_dir = temp_world_dir("shape_and_malformed");
+            let nether_root = dimension_dir(&world_dir, "minecraft:the_nether");
             std::fs::create_dir_all(nether_root.join("region")).unwrap();
             let save = Arc::new(SaveDir::new(
                 nether_root.clone(),
                 LevelShape::NETHER,
                 Some(game.common.res.shared_items()),
             ));
-            let back = game.common.dim;
-            game.enter_level(Dim::Nether).unwrap();
-            game.server.save.0 = save.clone();
+            let back = lp.common.lv.dim();
+            game.set_root_dim(lp, Dim::Nether).unwrap();
+            lp.lv.save.0 = save.clone();
 
             let netherrack_key = mod_api::__private::block_key("minecraft:netherrack").unwrap();
             let netherrack_id = api_values::default_state(netherrack_key).unwrap().0;
@@ -499,8 +515,8 @@ mod tests {
             )
             .expect("save nether chunk");
 
-            let nether = game.level("minecraft:the_nether").unwrap();
-            let reader = nether.saved_chunk_reader(game).expect("nether reader");
+            let nether = game.level(lp, "minecraft:the_nether").unwrap();
+            let reader = nether.saved_chunk_reader(&ServerAtRef { g: &*game, lp: &*lp }).expect("nether reader");
             let snap = reader
                 .read([1, 1])
                 .expect("read nether ok")
@@ -595,9 +611,10 @@ mod tests {
             assert_eq!(safe_snap.section_count(), 16);
 
             game.close_saved_chunk_readers_for_dim(Dim::Nether);
-            game.enter_level(back).unwrap();
+            game.set_root_dim(lp, back).unwrap();
             drop(save);
-            let _ = std::fs::remove_dir_all(&world_root);
+            let _ = std::fs::remove_dir_all(&world_dir);
+          });
         });
     }
 }

@@ -13,13 +13,20 @@ pub mod transaction_packets;
 use super::config_payloads::ConfigIo;
 use super::{
     Body, Joined, NetEvent, Out, Shared,
+    admission::{LoginAttempt, LoginWait, SHUTDOWN},
     data::{CORE_PACK, SyncData},
     io_pool::{self, Session as _},
+    track::ConnIncarnation,
 };
-use crate::raw_payloads::{Side, Transport};
+use crate::raw_payloads::{
+    Side, Transport,
+    ingress::{Refusal, Refused},
+};
 use mod_api::{PayloadFrameStage, PayloadId, PayloadSendError, VirtualHost};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    marker::PhantomData,
     net::TcpStream,
     sync::{
         Arc, Mutex, PoisonError,
@@ -267,23 +274,194 @@ pub fn component_tag(v: &crate::server::json::Json) -> sunrise_core::nbt::Tag {
 
 pub use crate::offline_name::valid_name;
 
-thread_local! {
-    static HOLDING: Cell<bool> = const { Cell::new(false) };
+#[derive(Default)]
+struct Held {
+    bodies: Vec<Body>,
+    #[cfg(feature = "net-trace")]
+    trace: Vec<Option<i64>>,
+    bytes: usize,
+    owner: Option<std::thread::ThreadId>,
 }
 
-/// While one is alive, the packets this thread sends to each player are held
-/// and handed to the player's network thread together by
-/// [`PlayerSender::flush`] or [`flush_all`]: one hand-over per player per tick
-/// rather than one per packet. The bytes and their order don't change.
-pub struct Holding(bool);
+#[derive(Default)]
+struct HeldSlot {
+    bytes: AtomicUsize,
+    inner: Mutex<Held>,
+}
+
+struct HeldFor {
+    held: Arc<HeldSlot>,
+    to: To,
+    incarnation: ConnIncarnation,
+    pending: Arc<AtomicUsize>,
+    owner: std::thread::ThreadId,
+}
+
+#[derive(Default)]
+struct HoldRegistry {
+    entries: Vec<HeldFor>,
+}
+
+impl Drop for HoldRegistry {
+    fn drop(&mut self) {
+        let _ = HOLD_DEPTH.try_with(|d| d.set(0));
+        release_entries(&mut self.entries);
+    }
+}
+
+thread_local! {
+    static HOLD_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static HOLD_THREAD: Cell<Option<std::thread::ThreadId>> = const { Cell::new(None) };
+    static HOLD_REGISTRY: RefCell<HoldRegistry> = RefCell::new(HoldRegistry::default());
+}
+
+fn holding_active() -> bool {
+    HOLD_DEPTH.try_with(|d| d.get() > 0).unwrap_or(false)
+}
+
+fn current_hold_thread() -> Option<std::thread::ThreadId> {
+    HOLD_THREAD
+        .try_with(|cell| {
+            cell.get().unwrap_or_else(|| {
+                let tid = std::thread::current().id();
+                cell.set(Some(tid));
+                tid
+            })
+        })
+        .ok()
+}
+
+fn shrink_held_if_oversized(held: &mut Held) {
+    if held.bodies.capacity() > io_pool::HELD_KEEP {
+        held.bodies = Vec::new();
+    }
+    #[cfg(feature = "net-trace")]
+    if held.trace.capacity() > io_pool::HELD_KEEP {
+        held.trace = Vec::new();
+    }
+}
+
+fn publish_held_locked(
+    held: &mut Held,
+    held_bytes: &AtomicUsize,
+    to: &To,
+    incarnation: ConnIncarnation,
+    pending: &AtomicUsize,
+) {
+    if held.bodies.is_empty() {
+        #[cfg(feature = "net-trace")]
+        held.trace.clear();
+        held.bytes = 0;
+        held_bytes.store(0, Ordering::Relaxed);
+        shrink_held_if_oversized(held);
+        return;
+    }
+    let bytes = std::mem::take(&mut held.bytes);
+    held_bytes.store(0, Ordering::Relaxed);
+    match to {
+        To::Disabled => {
+            held.bodies.clear();
+            #[cfg(feature = "net-trace")]
+            held.trace.clear();
+            pending.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        To::Channel(tx) => {
+            let out = unshared_drain(&mut held.bodies);
+            #[cfg(feature = "net-trace")]
+            held.trace.clear();
+            if tx.send(out).is_err() {
+                pending.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        }
+        To::Pool(outbox, _) => {
+            #[cfg(feature = "net-trace")]
+            outbox.push_drain_traced_for(incarnation, &mut held.bodies, &mut held.trace, None);
+            #[cfg(not(feature = "net-trace"))]
+            outbox.push_drain_for(incarnation, &mut held.bodies, None);
+        }
+    }
+    shrink_held_if_oversized(held);
+}
+
+fn release_entries(entries: &mut Vec<HeldFor>) {
+    for entry in entries.drain(..) {
+        let mut held = entry
+            .held
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if held.owner == Some(entry.owner) {
+            held.owner = None;
+        }
+        publish_held_locked(
+            &mut held,
+            &entry.held.bytes,
+            &entry.to,
+            entry.incarnation,
+            &entry.pending,
+        );
+    }
+}
+
+fn release_held() {
+    let mut entries = match HOLD_REGISTRY.try_with(|r| {
+        r.try_borrow_mut()
+            .map(|mut reg| std::mem::take(&mut reg.entries))
+            .ok()
+    }) {
+        Ok(Some(taken)) => taken,
+        _ => return,
+    };
+    release_entries(&mut entries);
+    if entries.capacity() > io_pool::HELD_KEEP {
+        entries = Vec::new();
+    }
+    let _ = HOLD_REGISTRY.try_with(|r| {
+        if let Ok(mut reg) = r.try_borrow_mut() {
+            if reg.entries.is_empty() {
+                reg.entries = entries;
+            } else {
+                entries.append(&mut reg.entries);
+                reg.entries = entries;
+            }
+        }
+    });
+}
+
+#[doc = "Thread-affine guard that batches packets sent on this thread until the outermost guard drops.\n\n```compile_fail,E0277\nfn assert_send<T: Send>() {}\nassert_send::<sunrise_sim::lan::Holding>();\n```"]
+pub struct Holding {
+    entered: bool,
+    _thread: PhantomData<*const ()>,
+}
 impl Holding {
     pub fn start() -> Self {
-        Self(HOLDING.replace(true))
+        let entered = HOLD_REGISTRY
+            .try_with(|_| {
+                let _ = current_hold_thread();
+                HOLD_DEPTH.try_with(|d| d.set(d.get() + 1)).is_ok()
+            })
+            .unwrap_or(false);
+        Self {
+            entered,
+            _thread: PhantomData,
+        }
     }
 }
 impl Drop for Holding {
     fn drop(&mut self) {
-        HOLDING.set(self.0);
+        if !self.entered {
+            return;
+        }
+        let release_now = HOLD_DEPTH
+            .try_with(|d| {
+                let next = d.get().saturating_sub(1);
+                d.set(next);
+                next == 0
+            })
+            .unwrap_or(false);
+        if release_now {
+            release_held();
+        }
     }
 }
 
@@ -327,11 +505,12 @@ pub struct PlayerSender {
     pub undrained: Arc<Undrained>,
     /// The bytes of the bodies sent and not framed yet.
     pub pending: Arc<AtomicUsize>,
-    /// Bytes a network client may leave queued before it is closed ([`io_pool::MAX_PENDING`]).
     cap: usize,
-    held: Arc<Mutex<Vec<Body>>>,
+    held: Arc<HeldSlot>,
     framing: sunrise_protocol::connection::Framing,
     to: To,
+    /// The connection incarnation every send addresses: its outbox's, or a fresh one with no outbox.
+    incarnation: ConnIncarnation,
     /// The connection's bytes on the wire (after compression and encryption), counted by its
     /// network thread: `sunrise-report`'s network use per player. None for a test's channel.
     wire: Option<Arc<Counters>>,
@@ -373,13 +552,13 @@ impl PlayerSender {
         };
         Box::new(move || {
             let pending = pending.upgrade().map(|p| p.load(Ordering::Acquire));
-            let window = pending.map(|p| io_pool::MAX_PENDING.saturating_sub(p));
+            let window = pending.map(|p| io_pool::PENDING_CAP.saturating_sub(p));
             let held = match held.upgrade() {
-                Some(held) => match held.try_lock() {
+                Some(held) => match held.inner.try_lock() {
                     Ok(h) => format!(
                         "items={} bytes={}",
-                        h.len(),
-                        h.iter().map(|body| body.len()).sum::<usize>()
+                        h.bodies.len(),
+                        h.bodies.iter().map(|body| body.len()).sum::<usize>()
                     ),
                     Err(_) => "busy/poisoned".into(),
                 },
@@ -394,7 +573,7 @@ impl PlayerSender {
             };
             format!(
                 "server window={window:?} capacity={} pending_charge={pending:?} (None=owner dropped) held={held} {outbox}",
-                io_pool::MAX_PENDING
+                io_pool::PENDING_CAP
             )
         })
     }
@@ -418,9 +597,10 @@ impl PlayerSender {
         Self {
             undrained: Arc::default(),
             pending,
-            cap: io_pool::MAX_PENDING,
+            cap: io_pool::PENDING_CAP,
             held: Arc::default(),
             framing: sunrise_protocol::connection::Framing::Network(None),
+            incarnation: io_pool::mint_incarnation(),
             to: To::Channel(tx),
             wire: None,
             payload_transport: Transport::empty(),
@@ -457,9 +637,10 @@ impl PlayerSender {
             virtual_host: None,
             undrained: Arc::default(),
             pending,
-            cap: io_pool::MAX_PENDING,
+            cap: io_pool::PENDING_CAP,
             held: Arc::default(),
             framing: sunrise_protocol::connection::Framing::Memory,
+            incarnation: outbox.incarnation(),
             to: To::Pool(
                 outbox,
                 Arc::new(KeepAliveWatch {
@@ -508,9 +689,10 @@ impl PlayerSender {
         Self {
             undrained: Arc::default(),
             pending: Arc::default(),
-            cap: io_pool::MAX_PENDING,
+            cap: io_pool::PENDING_CAP,
             held: Arc::default(),
             framing: sunrise_protocol::connection::Framing::Network(None),
+            incarnation: io_pool::mint_incarnation(),
             to: To::Disabled,
             wire: None,
             payload_transport: Transport::empty(),
@@ -544,22 +726,53 @@ impl PlayerSender {
             To::Disabled => false,
         }
     }
-    /// Close the connection now, dropping what is still queued for it.
+    /// The connection incarnation this sender's packets are addressed to.
+    pub fn incarnation(&self) -> ConnIncarnation {
+        self.incarnation
+    }
     pub fn close(&self) {
         self.payload_transport.close();
         if let To::Pool(outbox, _) = &self.to {
-            outbox.send(Vec::new(), Some(io_pool::End::Close));
+            let mut empty = Vec::new();
+            outbox.push_drain_for(self.incarnation, &mut empty, Some(io_pool::End::Close));
         }
     }
-    /// Retire the writer while keeping the epoch live so reservations still answer their captured limits.
     #[cfg(test)]
     pub(crate) fn retire_test_writer(&self) {
         if let To::Pool(outbox, _) = &self.to {
-            outbox.send(Vec::new(), Some(io_pool::End::Close));
+            let mut empty = Vec::new();
+            outbox.push_drain_for(self.incarnation, &mut empty, Some(io_pool::End::Close));
         }
     }
-    fn held(&self) -> std::sync::MutexGuard<'_, Vec<Body>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+    pub fn held_is_empty(&self) -> bool {
+        self.held().bodies.is_empty()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_held_bodies(&self) -> Vec<Body> {
+        self.held().bodies.clone()
+    }
+    fn flush_if_held(&self) -> bool {
+        if !matches!(self.to, To::Pool(..)) {
+            return false;
+        }
+        let mut held = self.held();
+        if held.bodies.is_empty() {
+            return false;
+        }
+        publish_held_locked(
+            &mut held,
+            &self.held.bytes,
+            &self.to,
+            self.incarnation,
+            &self.pending,
+        );
+        true
     }
     fn reserve(&self, cost: usize) -> bool {
         self.pending
@@ -568,17 +781,144 @@ impl PlayerSender {
             })
             .is_ok()
     }
-    /// Count a packet's bytes as queued. A network connection is refused (false) past its
-    /// cap, where the caller closes it. A memory connection counts the bytes but never
-    /// refuses: its reader is this process, and a join sends its whole first view in one
-    /// burst. `pending` may then exceed [`io_pool::MAX_PENDING`] until it drains, and
-    /// `prepare_payload` can answer `Backpressure` meanwhile.
-    fn reserve_queued(&self, cost: usize) -> bool {
+    // Enforce self.cap (PENDING_CAP), flushing any held prefix once before retrying and refusing.
+    pub(super) fn reserve_with_hold_flush(&self, cost: usize) -> bool {
+        if self.reserve(cost) {
+            return true;
+        }
+        if self.flush_if_held() {
+            return self.reserve(cost);
+        }
+        false
+    }
+    fn reserve_queued_with_hold_flush(&self, cost: usize) -> bool {
         if matches!(self.framing, sunrise_protocol::connection::Framing::Memory) {
             self.pending.fetch_add(cost, Ordering::AcqRel);
             return true;
         }
-        self.reserve(cost)
+        self.reserve_with_hold_flush(cost)
+    }
+    #[cfg(feature = "net-trace")]
+    fn capture_tick(&self) -> Option<i64> {
+        match &self.to {
+            To::Pool(outbox, _) => outbox.capture_tick(),
+            To::Disabled | To::Channel(_) => None,
+        }
+    }
+    fn hold_push(&self, push: impl FnOnce(&mut Held)) -> bool {
+        if !holding_active() {
+            return false;
+        }
+        let Some(tid) = current_hold_thread() else {
+            return false;
+        };
+        let mut held = self.held();
+        match held.owner {
+            None => {
+                let registered = HOLD_REGISTRY
+                    .try_with(|r| {
+                        let Ok(mut reg) = r.try_borrow_mut() else {
+                            return false;
+                        };
+                        reg.entries.push(HeldFor {
+                            held: Arc::clone(&self.held),
+                            to: self.to.clone(),
+                            incarnation: self.incarnation,
+                            pending: Arc::clone(&self.pending),
+                            owner: tid,
+                        });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !registered {
+                    return false;
+                }
+                held.owner = Some(tid);
+            }
+            Some(owner) if owner == tid => {}
+            Some(_) => return false,
+        }
+        push(&mut held);
+        if held.bytes > io_pool::HELD_FLUSH {
+            publish_held_locked(
+                &mut held,
+                &self.held.bytes,
+                &self.to,
+                self.incarnation,
+                &self.pending,
+            );
+        } else {
+            self.held.bytes.store(held.bytes, Ordering::Relaxed);
+        }
+        true
+    }
+    fn hold_push_drain(&self, bodies: &mut Vec<Body>, bytes: usize) {
+        if bodies.is_empty() {
+            return;
+        }
+        #[cfg(feature = "net-trace")]
+        let tick = self.capture_tick();
+        if self.hold_push(|held| {
+            #[cfg(feature = "net-trace")]
+            {
+                let new_len = held.trace.len() + bodies.len();
+                held.trace.resize(new_len, tick);
+            }
+            held.bodies.append(bodies);
+            held.bytes = held.bytes.saturating_add(bytes);
+        }) {
+            return;
+        }
+        self.publish_unheld_drain(bodies, bytes);
+    }
+    fn publish_unheld_one(&self, body: Body, cost: usize) -> bool {
+        let mut held = self.held();
+        publish_held_locked(
+            &mut held,
+            &self.held.bytes,
+            &self.to,
+            self.incarnation,
+            &self.pending,
+        );
+        match &self.to {
+            To::Disabled => {
+                self.pending.fetch_sub(cost, Ordering::Relaxed);
+                false
+            }
+            To::Channel(tx) => {
+                if tx.send(Out::Packet(body.into_vec())).is_err() {
+                    self.pending.fetch_sub(cost, Ordering::Relaxed);
+                    return false;
+                }
+                true
+            }
+            To::Pool(outbox, _) => outbox.push_one_for(self.incarnation, body, None),
+        }
+    }
+    fn publish_unheld_drain(&self, bodies: &mut Vec<Body>, bytes: usize) {
+        let mut held = self.held();
+        publish_held_locked(
+            &mut held,
+            &self.held.bytes,
+            &self.to,
+            self.incarnation,
+            &self.pending,
+        );
+        match &self.to {
+            To::Disabled => {
+                bodies.clear();
+                self.pending.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            To::Channel(tx) => {
+                let out = unshared_drain(bodies);
+                if tx.send(out).is_err() {
+                    self.pending.fetch_sub(bytes, Ordering::Relaxed);
+                }
+            }
+            To::Pool(outbox, _) => {
+                outbox.push_drain_for(self.incarnation, bodies, None);
+            }
+        }
     }
     /// Prepare a whole encoded packet without publishing it. The channel is diagnostic only;
     /// its wire identifier must already be included in `body`.
@@ -601,7 +941,7 @@ impl PlayerSender {
         // including geometric journal growth (records are at most 256 bytes). This is
         // retained-memory accounting, not a packet count or application-body cap.
         let cost = io_pool::charge(bytes.capacity()).saturating_add(512);
-        if !self.reserve(cost) {
+        if !self.reserve_with_hold_flush(cost) {
             return Err(PayloadSendError::Backpressure);
         }
         Ok(PreparedPayload {
@@ -650,7 +990,7 @@ impl PlayerSender {
             .checked_add(close_cost)
             .ok_or(PayloadSendError::Backpressure)?;
         packets.push((close, close_cost));
-        if !self.reserve(total_cost) {
+        if !self.reserve_with_hold_flush(total_cost) {
             return Err(PayloadSendError::Backpressure);
         }
         Ok(PreparedBundle {
@@ -698,7 +1038,13 @@ impl PlayerSender {
             Ok(admitted) => return admitted,
             Err(body) => body,
         };
-        if !self.reserve_queued(cost) {
+        if holding_active() {
+            let held_bytes = self.held.bytes.load(Ordering::Relaxed);
+            if held_bytes > 0 && held_bytes.saturating_add(cost) > io_pool::HELD_FLUSH {
+                self.flush();
+            }
+        }
+        if !self.reserve_queued_with_hold_flush(cost) {
             if close_on_full {
                 self.close();
             }
@@ -707,26 +1053,24 @@ impl PlayerSender {
         self.publish_reserved(body)
     }
     fn publish_reserved(&self, body: Body) -> bool {
-        if HOLDING.get() {
-            self.held().push(body);
-            true
-        } else {
-            self.flush();
-            match &self.to {
-                To::Disabled => false,
-                To::Channel(tx) => {
-                    let cost = io_pool::body_charge(&body);
-                    if tx.send(Out::Packet(body.into_vec())).is_err() {
-                        self.pending.fetch_sub(cost, Ordering::Relaxed);
-                        return false;
-                    }
-                    true
-                }
-                To::Pool(outbox, _) => outbox.try_send(vec![body], None),
+        let cost = io_pool::body_charge(&body);
+        if holding_active() {
+            #[cfg(feature = "net-trace")]
+            let tick = self.capture_tick();
+            let mut slot = Some(body);
+            if self.hold_push(|held| {
+                held.bodies.push(slot.take().expect("single body"));
+                #[cfg(feature = "net-trace")]
+                held.trace.push(tick);
+                held.bytes = held.bytes.saturating_add(cost);
+            }) {
+                return true;
             }
+            let body = slot.expect("body kept on fallback");
+            return self.publish_unheld_one(body, cost);
         }
+        self.publish_unheld_one(body, cost)
     }
-    /// Packets queued for the network thread or held by the tick, and their bytes.
     pub fn queued(&self) -> (usize, usize) {
         if matches!(self.to, To::Disabled) {
             return (0, 0);
@@ -736,33 +1080,20 @@ impl PlayerSender {
             To::Channel(_) | To::Disabled => 0,
         };
         (
-            waiting + self.held().len(),
+            waiting + self.held().bodies.len(),
             self.pending.load(Ordering::Relaxed),
         )
     }
-    /// Several packets in order, as [`Self::send`] each: under one lock
-    /// while the tick holds them. Shared bodies stay shared up to the wire.
     pub fn send_many<B: Into<Body>>(&self, bodies: impl IntoIterator<Item = B>) {
         if matches!(self.to, To::Disabled) {
             return;
         }
-        if !HOLDING.get() || transaction_packets::active() {
-            bodies
-                .into_iter()
-                .for_each(|body| self.send_body(body.into()));
-            return;
-        }
-        let mut held = self.held();
         for body in bodies {
-            let body = body.into();
-            if !self.reserve_queued(io_pool::charge(body.retained())) {
-                self.close();
+            if !self.queue_body(body.into(), true) {
                 return;
             }
-            held.push(body);
         }
     }
-    /// Queue a bundle (including both delimiters) without interleaving output.
     pub(super) fn send_batch<B: Into<Body>>(&self, bodies: impl IntoIterator<Item = B>) {
         if matches!(self.to, To::Disabled) {
             return;
@@ -778,32 +1109,31 @@ impl PlayerSender {
         let Err(bodies) = transaction_packets::capture(self, bodies, cost) else {
             return;
         };
-        if !self.reserve_queued(cost) {
+        if holding_active() {
+            let held_bytes = self.held.bytes.load(Ordering::Relaxed);
+            if held_bytes > 0 && held_bytes.saturating_add(cost) > io_pool::HELD_FLUSH {
+                self.flush();
+            }
+        }
+        if !self.reserve_queued_with_hold_flush(cost) {
             self.close();
             return;
         }
         self.publish_reserved_many(bodies);
     }
 
-    fn publish_reserved_many(&self, bodies: Vec<Body>) {
+    fn publish_reserved_many(&self, mut bodies: Vec<Body>) {
         if bodies.is_empty() {
             return;
         }
-        if HOLDING.get() {
-            self.held().extend(bodies);
+        let bytes: usize = bodies.iter().map(io_pool::body_charge).sum();
+        if holding_active() {
+            self.hold_push_drain(&mut bodies, bytes);
         } else {
-            self.flush();
-            match &self.to {
-                To::Disabled => {}
-                To::Channel(tx) => drop(tx.send(unshared(bodies))),
-                To::Pool(outbox, _) => outbox.send(bodies, None),
-            }
+            self.publish_unheld_drain(&mut bodies, bytes);
         }
     }
 
-    /// Tracking output is cut only at complete bundles or individual non-bundled
-    /// packets. In particular, a late pairing is a single publication even when
-    /// the tick no longer holds output: reliable publishers cannot split it.
     pub(super) fn send_tracking_bodies(&self, bodies: &mut Vec<Body>) {
         if matches!(self.to, To::Disabled) {
             bodies.clear();
@@ -814,36 +1144,38 @@ impl PlayerSender {
         }
         let prepared = bodies.iter().any(Body::is_prepared);
         let cost = bodies.iter().map(io_pool::body_charge).sum();
-        if HOLDING.get() && !prepared {
-            let mut held = self.held();
-            if self.reserve_queued(cost) {
-                held.append(bodies);
-            } else {
-                drop(held);
+        if holding_active() && !prepared {
+            let held_bytes = self.held.bytes.load(Ordering::Relaxed);
+            if held_bytes > 0 && held_bytes.saturating_add(cost) > io_pool::HELD_FLUSH {
+                self.flush();
+            }
+            if !self.reserve_queued_with_hold_flush(cost) {
                 bodies.clear();
                 self.close();
+                return;
             }
+            self.hold_push_drain(bodies, cost);
             return;
         }
         self.flush();
-        let mut bodies = std::mem::take(bodies);
         let To::Pool(outbox, _) = &self.to else {
             if let To::Channel(tx) = &self.to {
-                drop(tx.send(unshared(bodies)));
+                drop(tx.send(unshared_drain(bodies)));
             }
+            bodies.clear();
             return;
         };
-        if !self.reserve_queued(cost) {
+        if !self.reserve_queued_with_hold_flush(cost) {
+            bodies.clear();
             self.close();
             return;
         }
-        // A pass can be deferred until tracking callbacks. Check the current epoch
-        // at publication, not only when the attachment bytes were prepared.
+        // Check the current epoch at publication, not only when attachment bytes were prepared.
         if prepared {
             if let Some(epoch) = self.payload_transport.epoch() {
                 bodies.retain(|body| body.pairing_epoch().is_none_or(|e| Arc::ptr_eq(e, &epoch)));
                 let published =
-                    epoch.with_active(|| outbox.send(std::mem::take(&mut bodies), None));
+                    epoch.with_active(|| outbox.push_drain_for(self.incarnation, bodies, None));
                 if published.is_some() {
                     return;
                 }
@@ -851,21 +1183,18 @@ impl PlayerSender {
             // Expiring mod attachments never suppress vanilla pairing packets.
             bodies.retain(|body| !body.is_prepared());
         }
-        outbox.send(bodies, None);
+        outbox.push_drain_for(self.incarnation, bodies, None);
     }
-    /// Hand the held packets to the network thread.
     pub fn flush(&self) {
-        let held = std::mem::take(&mut *self.held());
-        if !held.is_empty() {
-            match &self.to {
-                To::Disabled => {}
-                To::Channel(tx) => drop(tx.send(unshared(held))),
-                To::Pool(outbox, _) => outbox.send(held, None),
-            }
-        }
+        let mut held = self.held();
+        publish_held_locked(
+            &mut held,
+            &self.held.bytes,
+            &self.to,
+            self.incarnation,
+            &self.pending,
+        );
     }
-    /// Send a play disconnect with this reason after what was sent before,
-    /// then close.
     pub fn disconnect(&self, reason: sunrise_core::nbt::Tag) {
         self.payload_transport.close();
         self.flush();
@@ -875,19 +1204,18 @@ impl PlayerSender {
             To::Pool(outbox, _) => {
                 let body = play::Clientbound::Disconnect(cfg::Disconnect { reason }).encode();
                 let body = Body::from(body);
-                if !self.reserve_queued(io_pool::charge(body.retained())) {
+                if !self.reserve_queued_with_hold_flush(io_pool::charge(body.retained())) {
                     self.close();
                     return;
                 }
-                outbox.send(vec![body], Some(io_pool::End::Disconnect));
+                outbox.push_one_for(self.incarnation, body, Some(io_pool::End::Disconnect));
             }
         }
     }
 }
 
-/// Held bodies as a test's channel gives them: each its own bytes.
-fn unshared(held: Vec<Body>) -> Out {
-    Out::Packets(held.into_iter().map(Body::into_vec).collect())
+fn unshared_drain(held: &mut Vec<Body>) -> Out {
+    Out::Packets(held.drain(..).map(Body::into_vec).collect())
 }
 
 fn frame_payload_error(id: &PayloadId, e: sunrise_protocol::Error) -> PayloadSendError {
@@ -1075,30 +1403,11 @@ impl Drop for PreparedPayload {
     }
 }
 
-/// Hand every player's held packets to their network threads, waking each
-/// thread once: a wake-up costs a system call, and on a busy machine often
-/// the rest of the core's time slice. Each player's packets keep their order,
-/// also with what is sent to it next.
 pub fn flush_all<'a>(senders: impl IntoIterator<Item = &'a PlayerSender>) {
-    let mut wake: Vec<&Arc<io_pool::Worker>> = Vec::new();
     for s in senders {
-        let held = std::mem::take(&mut *s.held());
-        if held.is_empty() {
-            continue;
-        }
-        match &s.to {
-            To::Disabled => {}
-            To::Channel(tx) => drop(tx.send(unshared(held))),
-            To::Pool(outbox, _) => {
-                if let Some(worker) = outbox.push(held, None)
-                    && !wake.iter().any(|w| Arc::ptr_eq(w, worker))
-                {
-                    wake.push(worker);
-                }
-            }
-        }
+        let mut held = s.held();
+        publish_held_locked(&mut held, &s.held.bytes, &s.to, s.incarnation, &s.pending);
     }
-    wake.into_iter().for_each(|w| w.wake());
 }
 
 /// LegacyQueryHandler: the pre-1.7 server list ping. What the first read
@@ -1263,8 +1572,6 @@ fn serve_connection(
                 let Some(decision) = shared.hand_off(id, intention, peer_ip) else {
                     return Ok(());
                 };
-                // A server draining its players for a stop keeps listening: `try_admit` refuses
-                // an accepted login there as it refuses one no listener heard.
                 if shared.stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -1546,34 +1853,38 @@ fn serve_login(
             None => (offline_uuid(&hello.name), Vec::new()),
         },
     };
-    // verifyLoginAndFinishConnectionSetup: PlayerList.canPlayerLogin, then
-    // duplicates and a full server.
-    if let Some(reason) = shared.try_admit(address, uuid, &name) {
-        let text = refuse(&mut c, shared, "Server thread", &user, &reason);
-        lost(shared, &user, &text);
+    let Some(conn) = shared.next_id() else {
         return Ok(());
-    }
-    // A player a proxy said would arrive (`player-expect`) uses the expectation up
-    // here, as the login starts: one that ran out while the player was still in
-    // configuration (a resource pack prompt) would otherwise make it an ordinary
-    // login from this server's own file.
-    let expected = shared.config.arrivals.as_ref().and_then(|table| {
-        table
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take_until(uuid, std::time::Instant::now())
-    });
-    // A login that does not reach play (it failed in configuration) gives the
-    // expectation back, so the proxy's next attempt is still expected.
-    let put_back = || {
-        if let (Some(deadline), Some(table)) = (expected, shared.config.arrivals.as_ref()) {
-            table.lock().unwrap_or_else(|e| e.into_inner()).put_back(
-                uuid,
-                deadline,
-                std::time::Instant::now(),
-            );
+    };
+    let (attempt, victims) = match shared.verify_login(conn, address, uuid, &name) {
+        Ok(verified) => verified,
+        Err(reason) => {
+            let text = refuse(&mut c, shared, "Server thread", &user, &reason);
+            lost(shared, &user, &text);
+            return Ok(());
         }
     };
+    // Vanilla enables compression before waiting for the old player to leave.
+    let threshold = shared.config.compression_threshold;
+    if threshold >= 0 && !c.is_memory() {
+        c.send(&login::Clientbound::Compression(login::Compression { threshold }).encode())
+            .map_err(e)?;
+        c.set_compression(threshold);
+    }
+    match attempt
+        .wait_for_leave(uuid, victims, &c.reader)
+        .map_err(|e| e.to_string())?
+    {
+        LoginWait::Ready => {}
+        LoginWait::Gone => return Ok(()),
+        LoginWait::Refused(reason) => {
+            let text = refuse(&mut c, shared, "Server thread", &user, &reason);
+            lost(shared, &user, &text);
+            return Ok(());
+        }
+    }
+    // Take the proxy expectation before configuration can outlast it.
+    let expected = attempt.take_expectation(uuid);
     let result = login_and_configure(&mut c, shared, uuid, &name, &user, properties);
     match result {
         Ok(Some(parts)) => {
@@ -1583,19 +1894,14 @@ fn serve_login(
                 parts,
                 address,
                 counted,
-                expected.is_some(),
+                expected,
                 virtual_host,
+                attempt,
             );
             Ok(())
         }
-        Ok(None) => {
-            put_back();
-            shared.release(uuid);
-            Ok(())
-        }
+        Ok(None) => Ok(()),
         Err(err) => {
-            put_back();
-            shared.release(uuid);
             // ServerConfigurationPacketListenerImpl.onDisconnect.
             let profile = format!("{name} ({})", uuid_string(uuid));
             lost(shared, &profile, "Disconnected");
@@ -1630,13 +1936,6 @@ fn login_and_configure(
     // success and the player list.
     let properties =
         super::login_profile::edited(shared.login_profiles.as_ref(), uuid, name, properties);
-    // ServerLoginPacketListenerImpl: memory connections are not compressed.
-    let threshold = shared.config.compression_threshold;
-    if threshold >= 0 && !c.is_memory() {
-        c.send(&login::Clientbound::Compression(login::Compression { threshold }).encode())
-            .map_err(e)?;
-        c.set_compression(threshold);
-    }
     c.send(
         &login::Clientbound::LoginFinished(login::LoginFinished {
             profile: login::GameProfile {
@@ -1738,7 +2037,11 @@ fn login_and_configure(
             packs: vec![core.clone()],
         }),
     )?;
-    let mut info = ClientInformation::new(10);
+    // Vanilla `CommonListenerCookie` seeds `ClientInformation.createDefault()`, whose skin mask is 0.
+    let mut info = ClientInformation {
+        model_customisation: 0,
+        ..ClientInformation::new(10)
+    };
     let mut brand = String::from("vanilla");
     let known_pack = loop {
         let (id, payload) = c.recv().map_err(e)?;
@@ -2545,24 +2848,21 @@ fn wait_alive<T>(
 }
 
 fn play(
-    c: Connection,
+    mut c: Connection,
     shared: &Arc<Shared>,
     parts: Parts,
     address: std::net::SocketAddr,
     counted: Option<super::Counted>,
     expected: bool,
     virtual_host: Option<VirtualHost>,
+    attempt: LoginAttempt,
 ) {
-    let Some(conn) = shared.next_id() else {
-        shared.release(parts.uuid);
-        return;
-    };
+    let conn = attempt.conn;
     #[cfg(feature = "net-trace")]
     let capture = match shared.open_capture(conn, &parts.name) {
         super::CaptureAdmission::Disabled => None,
         super::CaptureAdmission::Opened(clock, writer) => Some((clock, writer)),
         super::CaptureAdmission::Sealed => {
-            shared.release(parts.uuid);
             return;
         }
     };
@@ -2576,7 +2876,6 @@ fn play(
             if let Some((_, capture)) = capture {
                 capture.close(Some("outbox_failed"));
             }
-            shared.release(parts.uuid);
             return;
         }
     };
@@ -2601,9 +2900,10 @@ fn play(
     let sender = PlayerSender {
         undrained: undrained.clone(),
         pending,
-        cap: io_pool::MAX_PENDING,
+        cap: io_pool::PENDING_CAP,
         held: Arc::default(),
         framing: c.writer.framing(),
+        incarnation: outbox.incarnation(),
         to: To::Pool(outbox.clone(), watch.clone()),
         wire: Some(c.reader.counters.clone()),
         payload_transport: parts.payload_transport.clone(),
@@ -2629,7 +2929,7 @@ fn play(
         payload_transport: parts.payload_transport,
         conn,
         shared: shared.clone(),
-        uuid: parts.uuid,
+        login_attempt: Some(attempt),
         name: parts.name.clone(),
         required_pack,
         rate: PacketRate::new(shared.config.rate_limit, Instant::now()),
@@ -2639,6 +2939,10 @@ fn play(
         watch,
         counted,
         undrained,
+        deferred: VecDeque::new(),
+        deferred_bytes: 0,
+        deferred_limit: MAX_DEFERRED_BYTES,
+        ingress_closed: false,
     };
     let joined = Joined {
         conn,
@@ -2653,12 +2957,31 @@ fn play(
         expected,
     };
     let mut session = Box::new(session);
-    if shared
-        .events
-        .send(NetEvent::Joined(Box::new(joined), parts.configured))
-        .is_err()
-    {
-        session.left("server closed".to_owned());
+    let published = {
+        let _admission = shared.admission.lock().unwrap();
+        (!shared.is_stopping()).then(|| {
+            shared
+                .events
+                .send(NetEvent::Joined(Box::new(joined), parts.configured))
+        })
+    };
+    if !matches!(published, Some(Ok(()))) {
+        let (reason, left) = match published {
+            Some(Err(refused)) if refused.reason == Refusal::Pressure => {
+                (Some("multiplayer.disconnect.generic"), refused.to_string())
+            }
+            None => (Some(SHUTDOWN), "server closed".to_owned()),
+            _ => (None, "server closed".to_owned()),
+        };
+        if let Some(reason) = reason {
+            let _ = c.send(
+                &play::Clientbound::Disconnect(cfg::Disconnect {
+                    reason: translatable(reason, &[]),
+                })
+                .encode(),
+            );
+        }
+        session.left(left);
         #[cfg(feature = "net-trace")]
         if let Some(capture) = outbox.take_capture() {
             capture.close(None);
@@ -2688,7 +3011,7 @@ struct PlayConn {
     payload_transport: Arc<Transport>,
     conn: u32,
     shared: Arc<Shared>,
-    uuid: u128,
+    login_attempt: Option<LoginAttempt>,
     name: String,
     required_pack: bool,
     rate: Option<PacketRate>,
@@ -2702,7 +3025,160 @@ struct PlayConn {
     counted: Option<super::Counted>,
     /// Shared with the player's [`PlayerSender`]: what the hub hasn't taken yet.
     undrained: Arc<Undrained>,
+    /// What the hub's full incoming queue held back, in arrival order.
+    deferred: VecDeque<Deferred>,
+    deferred_bytes: usize,
+    /// [`MAX_DEFERRED_BYTES`] outside tests.
+    deferred_limit: usize,
+    /// The hub's incoming queue is gone: the server is stopping.
+    ingress_closed: bool,
 }
+
+/// The charged bytes one connection may hold back while the hub's incoming queue is full.
+const MAX_DEFERRED_BYTES: usize = 8 << 20;
+
+/// One thing a play connection holds back while the hub's incoming queue is full.
+enum Deferred {
+    /// A packet event and its charge.
+    Event(NetEvent, usize),
+    /// A payload, bounded by the connection's own ingress credit; a refused root keeps its turn.
+    Payload(crate::raw_payloads::Incoming),
+}
+
+impl PlayConn {
+    /// Publish held-back events in order until the queue refuses one; `false` once it is closed.
+    fn flush_deferred(&mut self) -> bool {
+        loop {
+            // A packet waits for older payloads queued on the connection, which keeps their order.
+            if matches!(self.deferred.front(), Some(Deferred::Event(..)))
+                && !self.drain_pending_payloads()
+            {
+                return true;
+            }
+            let Some(next) = self.deferred.pop_front() else {
+                return true;
+            };
+            match next {
+                Deferred::Event(mut event, charge) => {
+                    if !self.hold_turn_for_follower(&mut event) {
+                        self.deferred.push_front(Deferred::Event(event, charge));
+                        return true;
+                    }
+                    match self.shared.events.send(event) {
+                        Ok(()) => self.deferred_bytes -= charge,
+                        Err(Refused {
+                            reason: Refusal::Pressure,
+                            mut value,
+                        }) => {
+                            if let NetEvent::Packet(.., turn) = &mut value {
+                                *turn = None;
+                            }
+                            self.deferred.push_front(Deferred::Event(value, charge));
+                            return true;
+                        }
+                        Err(Refused {
+                            reason: Refusal::Closed,
+                            ..
+                        }) => {
+                            self.ingress_closed = true;
+                            self.clear_deferred();
+                            return false;
+                        }
+                    }
+                }
+                Deferred::Payload(incoming) => {
+                    if let Some(held) = self.dispatch_payload(incoming) {
+                        self.deferred.push_front(Deferred::Payload(held));
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    /// Every flushed deferred packet holds its own gameplay barrier; `false` while older payloads wait.
+    fn hold_turn_for_follower(&self, event: &mut NetEvent) -> bool {
+        let NetEvent::Packet(.., turn) = event else {
+            return true;
+        };
+        if turn.is_some() {
+            return true;
+        }
+        let Some(connection) = self.payload_transport.connection.as_ref() else {
+            return true;
+        };
+        *turn = connection.hold_turn();
+        turn.is_some()
+    }
+    /// Hold back `event` behind the others, or `false` (dropping them all) past the limit.
+    fn defer(&mut self, event: NetEvent) -> bool {
+        let charge = self.shared.events.charge_of(&event);
+        match self.deferred_bytes.checked_add(charge) {
+            Some(total) if total <= self.deferred_limit => {
+                self.deferred.push_back(Deferred::Event(event, charge));
+                self.deferred_bytes = total;
+                true
+            }
+            _ => {
+                self.clear_deferred();
+                false
+            }
+        }
+    }
+    fn clear_deferred(&mut self) {
+        self.deferred.clear();
+        self.deferred_bytes = 0;
+    }
+    fn payloads_pending(&self) -> bool {
+        self.payload_transport
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.payloads_pending())
+    }
+    /// Dispatch the connection's queued payloads, older than all held back; `true` once none wait.
+    fn drain_pending_payloads(&mut self) -> bool {
+        if self.payloads_pending()
+            && let Some(held) = crate::raw_payloads::dispatch_pending_server(
+                &self.payload_endpoint,
+                &self.payload_queue(),
+            )
+        {
+            self.deferred.push_front(Deferred::Payload(held));
+            return false;
+        }
+        !self.payloads_pending()
+    }
+    /// A received payload: behind held-back events it waits its turn with them.
+    fn receive_payload(&mut self, incoming: crate::raw_payloads::Incoming) {
+        let incoming = if self.deferred.is_empty() {
+            match self.dispatch_payload(incoming) {
+                Some(held) => held,
+                None => return,
+            }
+        } else {
+            incoming
+        };
+        self.deferred.push_back(Deferred::Payload(incoming));
+    }
+    /// Dispatch a payload now, or get back the main root the full queue refused.
+    fn dispatch_payload(
+        &self,
+        incoming: crate::raw_payloads::Incoming,
+    ) -> Option<crate::raw_payloads::Incoming> {
+        crate::raw_payloads::dispatch_server(
+            incoming,
+            self.payload_endpoint.clone(),
+            self.payload_queue(),
+        )
+    }
+    fn payload_queue(&self) -> crate::raw_payloads::ServerQueue<NetEvent> {
+        crate::raw_payloads::ServerQueue::new(
+            self.shared.events.clone(),
+            self.payload_endpoint.clone(),
+            Some(self.conn),
+        )
+    }
+}
+
 impl io_pool::Session for PlayConn {
     /// Forward the player's packet, or say why it ends the connection: a
     /// required resource pack declined, a rate-limit excess, a cookie response
@@ -2715,6 +3191,9 @@ impl io_pool::Session for PlayConn {
         };
         if self.payload_transport.closed() {
             return Verdict::Go;
+        }
+        if self.ingress_closed {
+            return Verdict::Close("server closed".to_owned());
         }
         let now = Instant::now();
         if let Some(average) = self.rate.as_mut().and_then(|r| r.received(now)) {
@@ -2769,6 +3248,9 @@ impl io_pool::Session for PlayConn {
                 "Unexpected custom data from client".to_owned(),
             )),
             Ok(p) => {
+                if !self.flush_deferred() {
+                    return Verdict::Close("server closed".to_owned());
+                }
                 let p = match p {
                     play::Serverbound::CustomPayload(payload) => {
                         match crate::raw_payloads::Incoming::classify(
@@ -2777,28 +3259,12 @@ impl io_pool::Session for PlayConn {
                             payload,
                         ) {
                             Ok(crate::raw_payloads::Classified::Application(incoming)) => {
-                                crate::raw_payloads::dispatch_server(
-                                    incoming,
-                                    self.payload_endpoint.clone(),
-                                    crate::raw_payloads::ServerQueue::new(
-                                        self.shared.events.clone(),
-                                        self.payload_endpoint.clone(),
-                                        Some(self.conn),
-                                    ),
-                                );
+                                self.receive_payload(incoming);
                                 return Verdict::Go;
                             }
                             Ok(crate::raw_payloads::Classified::Raw(deliveries)) => {
                                 for incoming in deliveries {
-                                    crate::raw_payloads::dispatch_server(
-                                        incoming,
-                                        self.payload_endpoint.clone(),
-                                        crate::raw_payloads::ServerQueue::new(
-                                            self.shared.events.clone(),
-                                            self.payload_endpoint.clone(),
-                                            Some(self.conn),
-                                        ),
-                                    );
+                                    self.receive_payload(incoming);
                                 }
                                 return Verdict::Go;
                             }
@@ -2823,10 +3289,30 @@ impl io_pool::Session for PlayConn {
                 if !self.undrained.handed(payload.len()) {
                     return kick(undrained_exceeded(&self.shared, &self.name));
                 }
-                let event = NetEvent::Packet(self.conn, Box::new(p), payload.len());
-                match self.shared.events.send(event) {
-                    Ok(()) => Verdict::Go,
-                    Err(_) => Verdict::Close("server closed".to_owned()),
+                let event = NetEvent::Packet(self.conn, Box::new(p), payload.len(), None);
+                // Behind held-back events or queued payloads, a packet waits its turn.
+                let refused = if self.deferred.is_empty() && self.drain_pending_payloads() {
+                    match self.shared.events.send(event) {
+                        Ok(()) => return Verdict::Go,
+                        Err(Refused {
+                            reason: Refusal::Closed,
+                            ..
+                        }) => {
+                            self.ingress_closed = true;
+                            return Verdict::Close("server closed".to_owned());
+                        }
+                        Err(Refused {
+                            reason: Refusal::Pressure,
+                            value,
+                        }) => value,
+                    }
+                } else {
+                    event
+                };
+                if self.defer(refused) {
+                    Verdict::Go
+                } else {
+                    kick(undrained_exceeded(&self.shared, &self.name))
                 }
             }
             // A malformed packet disconnects like vanilla's decoder exception.
@@ -2837,10 +3323,13 @@ impl io_pool::Session for PlayConn {
     /// after the last was answered. The game thread times a client out
     /// ([`PlayerSender::timed_out`]).
     fn tick(&mut self, now: Instant) -> Option<Vec<u8>> {
-        self.payload_tick(now)
+        let keep_alive = self.payload_tick(now);
+        self.flush_deferred();
+        keep_alive
     }
     fn left(&mut self, reason: String) {
-        // Publish logout before releasing the profile, even if gameplay filled its queue.
+        self.clear_deferred();
+        // A full gameplay queue must still receive the transport report.
         let _ = self
             .shared
             .events
@@ -2848,9 +3337,10 @@ impl io_pool::Session for PlayConn {
         self.shared.closing.fetch_add(1, Ordering::AcqRel);
     }
     fn closed(&mut self) {
+        self.clear_deferred();
         self.payload_transport.close();
         self.shared.closing.fetch_sub(1, Ordering::AcqRel);
-        self.shared.release(self.uuid);
+        self.login_attempt = None;
         self.counted = None;
     }
 }
@@ -2935,7 +3425,7 @@ type FrameKey = (usize, u128, usize);
 type Frame = Arc<std::sync::OnceLock<Result<Arc<[u8]>, String>>>;
 #[derive(Default)]
 struct FrameCache {
-    frames: crate::fast_hash::FxHashMap<FrameKey, Frame>,
+    frames: crate::fast_hash::FxHashMap<FrameKey, Frame>, // LOOKUP
     order: std::collections::VecDeque<FrameKey>,
     /// The bytes of the frames made and still here.
     bytes: usize,
@@ -3202,7 +3692,11 @@ mod tests {
         let mut negotiation = sunrise_protocol::payload_negotiation::Negotiation::new(
             transport.local.manifest.clone(),
         );
-        let mut info = ClientInformation::new(10);
+        // Vanilla `CommonListenerCookie` seeds `ClientInformation.createDefault()`, whose skin mask is 0.
+        let mut info = ClientInformation {
+            model_customisation: 0,
+            ..ClientInformation::new(10)
+        };
         accept_code_of_conduct(&mut io, "Be kind.", &mut info, &transport, &mut negotiation)
             .unwrap();
         let announced = io.channels.announced.as_ref().map(|list| list.list());
@@ -4297,7 +4791,7 @@ mod tests {
             payload_transport: Transport::empty(),
             conn: 1,
             shared: lan.shared.clone(),
-            uuid: 2,
+            login_attempt: None,
             name: "p".to_owned(),
             required_pack: false,
             rate: None,
@@ -4310,6 +4804,10 @@ mod tests {
             next_keep_alive: Instant::now(),
             counted: None,
             undrained: Arc::default(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
+            deferred_limit: MAX_DEFERRED_BYTES,
+            ingress_closed: false,
         };
         // The bodies after the packets' one-byte VarInt ids.
         let packets = |sequence: i32| {
@@ -4439,7 +4937,7 @@ mod tests {
             payload_transport: Transport::empty(),
             conn: 1,
             shared: lan.shared.clone(),
-            uuid,
+            login_attempt: None,
             name: if uuid == 1 { "Owner" } else { "p" }.to_owned(),
             required_pack: false,
             rate: None,
@@ -4452,6 +4950,10 @@ mod tests {
             next_keep_alive: Instant::now(),
             counted: None,
             undrained: Arc::default(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
+            deferred_limit: MAX_DEFERRED_BYTES,
+            ingress_closed: false,
         };
         let answer = |c: &mut PlayConn, id: i64| c.packet(KEEP_ALIVE, id.to_be_bytes().to_vec());
         // The pending one: accepted.
@@ -4496,7 +4998,7 @@ mod tests {
             payload_transport: Transport::empty(),
             conn: 1,
             shared: lan.shared.clone(),
-            uuid,
+            login_attempt: None,
             name: if uuid == 1 { "Owner" } else { "p" }.to_owned(),
             required_pack: false,
             rate: None,
@@ -4509,6 +5011,10 @@ mod tests {
             next_keep_alive: Instant::now(),
             counted: None,
             undrained: Arc::default(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
+            deferred_limit: MAX_DEFERRED_BYTES,
+            ingress_closed: false,
         };
         // The body after the packet's one-byte VarInt id.
         let response = play::Serverbound::CookieResponse(cfg::CookieResponse {
@@ -4534,6 +5040,538 @@ mod tests {
             conn(2).packet(CLIENT_TICK_END, Vec::new()),
             Verdict::Go
         ));
+    }
+
+    fn pressure_lan(motd: &str) -> crate::lan::Lan {
+        let config = crate::lan::NetConfig {
+            announce: false,
+            listen: false,
+            ..crate::lan::NetConfig::loopback(0, motd.to_owned(), 8)
+        };
+        crate::lan::Lan::start_with(Arc::new(SyncData::empty()), config).unwrap()
+    }
+
+    fn pressure_conn(lan: &crate::lan::Lan, conn: u32) -> PlayConn {
+        PlayConn {
+            sync: Arc::new(SyncData::empty()),
+            payload_sender: PlayerSender::disabled(),
+            payload_endpoint: crate::raw_payloads::Endpoint::shared_server(Arc::new(
+                PlayerSender::disabled(),
+            )),
+            payload_transport: Transport::empty(),
+            conn,
+            shared: lan.shared.clone(),
+            login_attempt: None,
+            name: format!("p{conn}"),
+            required_pack: false,
+            rate: None,
+            watch: Arc::new(KeepAliveWatch {
+                start: Instant::now(),
+                alive: Arc::new(AtomicI64::new(-1)),
+            }),
+            latency: Arc::new(AtomicI32::new(0)),
+            sent_at: None,
+            next_keep_alive: Instant::now() + KEEP_ALIVE_EVERY,
+            counted: None,
+            undrained: Arc::default(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
+            deferred_limit: MAX_DEFERRED_BYTES,
+            ingress_closed: false,
+        }
+    }
+
+    fn fill_ingress(lan: &crate::lan::Lan) -> sunrise_mod_runtime::byte_channel::Permit<NetEvent> {
+        lan.shared.events.hold_test_credit_except(0)
+    }
+
+    fn rotation(yaw: f32) -> play::Serverbound {
+        play::Serverbound::MovePlayerRot(play::MovePlayerRot {
+            yaw,
+            pitch: 0.0,
+            flags: 0,
+        })
+    }
+
+    fn turn(c: &mut PlayConn, yaw: f32) -> io_pool::Verdict {
+        use sunrise_protocol::ids::play::serverbound::MOVE_PLAYER_ROT;
+        c.packet(MOVE_PLAYER_ROT, rotation(yaw).encode()[1..].to_vec())
+    }
+
+    fn published_turns(lan: &crate::lan::Lan) -> Vec<(u32, f32)> {
+        lan.poll()
+            .into_iter()
+            .filter_map(|receipt| match receipt.into_parts().0 {
+                NetEvent::Packet(conn, packet, ..) => match *packet {
+                    play::Serverbound::MovePlayerRot(r) => Some((conn, r.yaw)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A full queue is pressure: packets wait on the connection, then reach the hub in order.
+    #[test]
+    fn packets_refused_by_a_full_queue_wait_and_follow_in_order() {
+        let lan = pressure_lan("Pressure");
+        let mut c = pressure_conn(&lan, 1);
+        let held = fill_ingress(&lan);
+        for yaw in [1.0, 2.0, 3.0] {
+            assert!(matches!(turn(&mut c, yaw), io_pool::Verdict::Go));
+        }
+        assert_eq!(c.deferred.len(), 3);
+        assert!(published_turns(&lan).is_empty());
+        drop(held);
+        assert_eq!(c.tick(Instant::now()), None);
+        assert!(c.deferred.is_empty());
+        assert_eq!(c.deferred_bytes, 0);
+        assert_eq!(published_turns(&lan), [(1, 1.0), (1, 2.0), (1, 3.0)]);
+    }
+
+    /// Only a queue whose hub is gone closes the connection as "server closed".
+    #[test]
+    fn a_closed_queue_closes_the_connection_as_server_closed() {
+        let closed = |verdict: io_pool::Verdict| match verdict {
+            io_pool::Verdict::Close(reason) => reason == "server closed",
+            _ => false,
+        };
+        let lan = pressure_lan("Closed");
+        let mut c = pressure_conn(&lan, 1);
+        drop(lan);
+        assert!(closed(turn(&mut c, 1.0)));
+        assert!(c.ingress_closed);
+
+        let lan = pressure_lan("ClosedWhileHeld");
+        let mut c = pressure_conn(&lan, 2);
+        let held = fill_ingress(&lan);
+        assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+        drop(lan);
+        drop(held);
+        assert_eq!(c.tick(Instant::now()), None);
+        assert!(c.ingress_closed);
+        assert!(c.deferred.is_empty());
+        assert_eq!(c.deferred_bytes, 0);
+        assert!(closed(turn(&mut c, 2.0)));
+    }
+
+    /// Under pressure, only the connection holding back more than its share is kicked.
+    #[test]
+    fn a_connection_past_its_held_back_share_is_kicked_alone() {
+        let lan = pressure_lan("Share");
+        let mut flooding = pressure_conn(&lan, 1);
+        let mut healthy = pressure_conn(&lan, 2);
+        let charge =
+            lan.shared
+                .events
+                .charge_of(&NetEvent::Packet(1, Box::new(rotation(0.0)), 0, None));
+        flooding.deferred_limit = 2 * charge;
+        let held = fill_ingress(&lan);
+        for yaw in [1.0, 2.0] {
+            assert!(matches!(turn(&mut flooding, yaw), io_pool::Verdict::Go));
+        }
+        for yaw in [4.0, 5.0] {
+            assert!(matches!(turn(&mut healthy, yaw), io_pool::Verdict::Go));
+        }
+        let expected = play::Clientbound::Disconnect(cfg::Disconnect {
+            reason: translatable("disconnect.exceeded_packet_rate", &[]),
+        })
+        .encode();
+        match turn(&mut flooding, 3.0) {
+            io_pool::Verdict::Kick(_, body) => assert_eq!(body, expected),
+            _ => panic!("a connection past its held-back share was not kicked"),
+        }
+        assert!(flooding.deferred.is_empty());
+        assert_eq!(flooding.deferred_bytes, 0);
+        drop(held);
+        assert_eq!(healthy.tick(Instant::now()), None);
+        assert_eq!(published_turns(&lan), [(2, 4.0), (2, 5.0)]);
+    }
+
+    /// Keep-alives are still answered on the network thread while packets wait.
+    #[test]
+    fn a_keep_alive_is_answered_while_packets_wait() {
+        use sunrise_protocol::ids::play::serverbound::KEEP_ALIVE;
+        let lan = pressure_lan("KeepAlivePressure");
+        let mut c = pressure_conn(&lan, 1);
+        c.sent_at = Some((7, Instant::now()));
+        let held = fill_ingress(&lan);
+        assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+        assert!(matches!(
+            c.packet(KEEP_ALIVE, 7i64.to_be_bytes().to_vec()),
+            io_pool::Verdict::Go
+        ));
+        assert!(c.sent_at.is_none());
+        assert_eq!(c.watch.alive.load(Ordering::Relaxed), 7);
+        assert_eq!(c.deferred.len(), 1);
+        drop(held);
+        assert_eq!(c.tick(Instant::now()), None);
+        assert_eq!(published_turns(&lan), [(1, 1.0)]);
+    }
+
+    fn payload_conn(
+        lan: &crate::lan::Lan,
+        transport: Arc<Transport>,
+    ) -> (PlayConn, Box<dyn Fn() -> Vec<Vec<u8>>>) {
+        let (sender, out) = PlayerSender::payload_executor_test_sender(transport.clone());
+        let mut c = pressure_conn(lan, 1);
+        c.payload_endpoint = crate::raw_payloads::Endpoint::shared_server(Arc::new(sender.clone()));
+        c.payload_sender = sender;
+        c.payload_transport = transport;
+        (c, Box::new(out))
+    }
+
+    fn probe_payload(c: &mut PlayConn, byte: u8) -> io_pool::Verdict {
+        channel_payload(c, crate::raw_payloads::test_support::CHANNEL, byte)
+    }
+
+    fn channel_payload(c: &mut PlayConn, channel: &str, byte: u8) -> io_pool::Verdict {
+        use sunrise_protocol::ids::play::serverbound::CUSTOM_PAYLOAD;
+        use sunrise_protocol::packets::custom_payload::CustomPayload;
+        let body = play::Serverbound::CustomPayload(CustomPayload {
+            channel: channel.into(),
+            data: vec![byte],
+        })
+        .encode();
+        c.packet(CUSTOM_PAYLOAD, body[1..].to_vec())
+    }
+
+    fn long_suggestion(c: &mut PlayConn) -> io_pool::Verdict {
+        let mut w = ::sunrise_core::vanilla_bytes::Writer::new();
+        w.varint(7);
+        w.string(&"a".repeat(30_000));
+        c.packet(COMMAND_SUGGESTION, w.data)
+    }
+
+    fn published_kinds(lan: &crate::lan::Lan) -> Vec<&'static str> {
+        lan.poll()
+            .into_iter()
+            .map(|receipt| match receipt.into_parts().0 {
+                NetEvent::Packet(_, packet, ..)
+                    if matches!(*packet, play::Serverbound::Unknown(COMMAND_SUGGESTION, _)) =>
+                {
+                    "suggestion"
+                }
+                NetEvent::Packet(..) => "packet",
+                NetEvent::RawPayload(_) => "payload",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    /// A small payload that would fit still waits behind the larger packet held before it.
+    #[test]
+    fn a_payload_never_overtakes_a_held_back_packet() {
+        crate::raw_payloads::test_support::with_peer(|transport| {
+            let lan = pressure_lan("PayloadOrder");
+            let (mut c, out) = payload_conn(&lan, transport.clone());
+            let held = fill_ingress(&lan);
+            assert!(matches!(long_suggestion(&mut c), io_pool::Verdict::Go));
+            drop(held);
+            let Some(Deferred::Event(_, charge)) = c.deferred.front() else {
+                panic!("the suggestion was not held back");
+            };
+            // Room for the payload's small delivery, never for the suggestion's own charge.
+            let held = lan.shared.events.hold_test_credit_except(*charge);
+            assert!(matches!(probe_payload(&mut c, 7), io_pool::Verdict::Go));
+            assert_eq!(c.deferred.len(), 2);
+            assert!(published_kinds(&lan).is_empty());
+            drop(held);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            assert_eq!(published_kinds(&lan), ["suggestion", "payload"]);
+            assert!(out().is_empty());
+            assert!(!transport.closed());
+        });
+    }
+
+    /// A main payload the full queue refuses on the maintenance turn waits, ahead of later packets.
+    #[test]
+    fn a_refused_main_payload_waits_instead_of_disconnecting() {
+        crate::raw_payloads::test_support::with_peer(|transport| {
+            let lan = pressure_lan("PayloadPressure");
+            let (mut c, out) = payload_conn(&lan, transport.clone());
+            assert!(matches!(probe_payload(&mut c, 1), io_pool::Verdict::Go));
+            assert!(matches!(probe_payload(&mut c, 2), io_pool::Verdict::Go));
+            let held = fill_ingress(&lan);
+            assert!(matches!(turn(&mut c, 3.0), io_pool::Verdict::Go));
+            assert_eq!(published_kinds(&lan), ["payload"]);
+            let refilled = fill_ingress(&lan);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(c.deferred.len(), 2);
+            assert!(matches!(c.deferred.front(), Some(Deferred::Payload(_))));
+            assert!(out().is_empty());
+            assert!(!transport.closed());
+            drop((held, refilled));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            assert_eq!(published_kinds(&lan), ["payload", "packet"]);
+        });
+    }
+
+    fn published_labels(lan: &crate::lan::Lan) -> Vec<String> {
+        lan.poll()
+            .into_iter()
+            .map(|receipt| match receipt.into_parts().0 {
+                NetEvent::Packet(_, packet, ..) => match *packet {
+                    play::Serverbound::MovePlayerRot(r) => format!("turn {}", r.yaw),
+                    _ => "packet".to_owned(),
+                },
+                NetEvent::RawPayload(delivery) => match &delivery.incoming.body {
+                    crate::raw_payloads::Body::Payload(bytes) => format!("payload {}", bytes.0[0]),
+                    crate::raw_payloads::Body::Work(_) => "work".to_owned(),
+                },
+                _ => "other".to_owned(),
+            })
+            .collect()
+    }
+
+    /// A packet held back behind a payload waiting for the previous one's turn stays behind it.
+    #[test]
+    fn a_packet_never_overtakes_a_payload_waiting_for_its_turn() {
+        crate::raw_payloads::test_support::with_peer(|transport| {
+            let lan = pressure_lan("PayloadTurns");
+            let (mut c, out) = payload_conn(&lan, transport.clone());
+            let held = fill_ingress(&lan);
+            assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+            assert!(matches!(probe_payload(&mut c, 2), io_pool::Verdict::Go));
+            assert!(matches!(probe_payload(&mut c, 3), io_pool::Verdict::Go));
+            assert!(matches!(turn(&mut c, 4.0), io_pool::Verdict::Go));
+            assert_eq!(c.deferred.len(), 4);
+            assert!(published_labels(&lan).is_empty());
+            drop(held);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(c.deferred.len(), 1);
+            assert_eq!(published_labels(&lan), ["turn 1", "payload 2"]);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            assert_eq!(published_labels(&lan), ["payload 3", "turn 4"]);
+            assert!(out().is_empty());
+            assert!(!transport.closed());
+        });
+    }
+
+    mod network_probe {
+        use super::*;
+        use mod_api::{
+            HandlerThread, Hooks, IPayloadContext, IPayloadHandler, ModEntry, PayloadBytes,
+            Registrar,
+        };
+        pub(super) const CHANNEL: &str = "network_turn_probe:message";
+        pub(super) const MAIN_CHANNEL: &str = "network_turn_probe:main";
+        /// A play payload run on the receiving thread that counts its calls and disconnects.
+        struct Probe(Arc<AtomicUsize>);
+        struct MainProbe;
+        impl IPayloadHandler for MainProbe {
+            fn handle(
+                &self,
+                _: PayloadBytes,
+                _: &mut dyn IPayloadContext,
+            ) -> Result<(), mod_api::PayloadHandleError> {
+                Ok(())
+            }
+        }
+        impl IPayloadHandler for Probe {
+            fn handle(
+                &self,
+                _: PayloadBytes,
+                ctx: &mut dyn IPayloadContext,
+            ) -> Result<(), mod_api::PayloadHandleError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ctx.disconnect(mod_api::Text::literal("network probe"));
+                Ok(())
+            }
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for Probe {
+            fn register(&self, registrar: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                registrar
+                    .payload_handlers()
+                    .registrar("1")
+                    .executes_on(HandlerThread::Network)
+                    .play_to_server(PayloadId(CHANNEL.into()), Arc::new(Probe(self.0.clone())));
+                registrar
+                    .payload_handlers()
+                    .registrar("1")
+                    .executes_on(HandlerThread::Main)
+                    .play_to_server(PayloadId(MAIN_CHANNEL.into()), Arc::new(MainProbe));
+            }
+        }
+        pub(super) fn with_peer<R>(
+            calls: Arc<AtomicUsize>,
+            run: impl FnOnce(Arc<Transport>) -> R,
+        ) -> R {
+            mod_platform::testing::with_mods(
+                vec![ModEntry::new("network_turn_probe", Box::new(Probe(calls)))].into(),
+                || {
+                    mod_platform::__private::part_tests::install_parts_fixture(
+                        mod_api::__private::mods(),
+                    )
+                    .unwrap();
+                    let transport = Transport::capture(
+                        crate::raw_payloads::Side::Server,
+                        crate::raw_payloads::TEST_RECORD_OVERHEAD,
+                    )
+                    .unwrap();
+                    assert!(transport.local.owns(CHANNEL));
+                    transport
+                        .accept(transport.local.manifest.entries())
+                        .unwrap();
+                    transport.finish_configuration().unwrap();
+                    run(transport)
+                },
+            )
+        }
+    }
+
+    /// A receiving-thread payload behind a held-back packet runs only once Game has run that packet.
+    #[test]
+    fn a_network_payload_waits_for_the_held_back_packet_before_it() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        network_probe::with_peer(calls.clone(), |transport| {
+            let lan = pressure_lan("NetworkTurn");
+            let (mut c, _out) = payload_conn(&lan, transport.clone());
+            let held = fill_ingress(&lan);
+            assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+            assert!(matches!(
+                channel_payload(&mut c, network_probe::CHANNEL, 2),
+                io_pool::Verdict::Go
+            ));
+            assert_eq!(c.deferred.len(), 2);
+            drop(held);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            let mut polled = lan.poll();
+            assert_eq!(polled.len(), 1);
+            let (running, credit) = polled.pop().unwrap().into_parts();
+            assert!(matches!(&running, NetEvent::Packet(1, _, _, Some(_))));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!transport.closed());
+            drop((running, credit));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(transport.closed());
+        });
+    }
+
+    /// A receiving-thread payload arriving as pressure clears waits for the flushed deferred packet.
+    #[test]
+    fn a_network_payload_arriving_at_recovery_waits_for_the_flushed_packet() {
+        for flush_before_arrival in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            network_probe::with_peer(calls.clone(), |transport| {
+                let lan = pressure_lan("NetworkTurnRecovery");
+                let (mut c, _out) = payload_conn(&lan, transport.clone());
+                let held = fill_ingress(&lan);
+                assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+                assert_eq!(c.deferred.len(), 1);
+                drop(held);
+                if flush_before_arrival {
+                    assert_eq!(c.tick(Instant::now()), None);
+                    assert!(c.deferred.is_empty());
+                }
+                assert!(matches!(
+                    channel_payload(&mut c, network_probe::CHANNEL, 2),
+                    io_pool::Verdict::Go
+                ));
+                assert!(c.deferred.is_empty());
+                let mut polled = lan.poll();
+                assert_eq!(polled.len(), 1);
+                let (running, credit) = polled.pop().unwrap().into_parts();
+                assert!(matches!(&running, NetEvent::Packet(1, _, _, Some(_))));
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(!transport.closed());
+                assert_eq!(c.tick(Instant::now()), None);
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(!transport.closed());
+                drop((running, credit));
+                assert_eq!(c.tick(Instant::now()), None);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert!(transport.closed());
+            });
+        }
+    }
+
+    /// Dropping or skipping an intervening main payload never releases a network follower before the packet's turn drops.
+    #[test]
+    fn a_network_payload_still_waits_if_an_intervening_main_payload_completes_first() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        network_probe::with_peer(calls.clone(), |transport| {
+            let lan = pressure_lan("NetworkTurnMainGap");
+            let (mut c, _out) = payload_conn(&lan, transport.clone());
+            let held = fill_ingress(&lan);
+            assert!(matches!(turn(&mut c, 1.0), io_pool::Verdict::Go));
+            assert!(matches!(
+                channel_payload(&mut c, network_probe::MAIN_CHANNEL, 2),
+                io_pool::Verdict::Go
+            ));
+            assert!(matches!(
+                channel_payload(&mut c, network_probe::CHANNEL, 3),
+                io_pool::Verdict::Go
+            ));
+            assert_eq!(c.deferred.len(), 3);
+            drop(held);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            let mut polled = lan.poll();
+            assert_eq!(polled.len(), 2);
+            let main_delivery = polled.pop().unwrap();
+            let (running, credit) = polled.pop().unwrap().into_parts();
+            assert!(matches!(&running, NetEvent::Packet(1, _, _, Some(_))));
+            drop(main_delivery);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!transport.closed());
+            drop((running, credit));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(transport.closed());
+        });
+    }
+
+    /// A frozen guest keeps its respawn and discards the rotation after it; the payload still waits for the respawn.
+    #[test]
+    fn a_network_payload_waits_for_a_retained_packet_when_a_later_one_is_discarded() {
+        use sunrise_protocol::ids::play::serverbound::CLIENT_COMMAND;
+        let calls = Arc::new(AtomicUsize::new(0));
+        network_probe::with_peer(calls.clone(), |transport| {
+            let lan = pressure_lan("NetworkTurnRetained");
+            let (mut c, _out) = payload_conn(&lan, transport.clone());
+            let held = fill_ingress(&lan);
+            let respawn = play::Serverbound::ClientCommand(play::ClientCommand { action: 0 });
+            assert!(matches!(
+                c.packet(CLIENT_COMMAND, respawn.encode()[1..].to_vec()),
+                io_pool::Verdict::Go
+            ));
+            assert!(matches!(turn(&mut c, 2.0), io_pool::Verdict::Go));
+            assert!(matches!(
+                channel_payload(&mut c, network_probe::CHANNEL, 3),
+                io_pool::Verdict::Go
+            ));
+            assert_eq!(c.deferred.len(), 3);
+            drop(held);
+            assert_eq!(c.tick(Instant::now()), None);
+            assert!(c.deferred.is_empty());
+            let mut polled = lan.poll();
+            assert_eq!(polled.len(), 2);
+            let (rotation, rotation_credit) = polled.pop().unwrap().into_parts();
+            let (retained, retained_credit) = polled.pop().unwrap().into_parts();
+            assert!(matches!(
+                &retained,
+                NetEvent::Packet(1, packet, _, Some(_))
+                    if matches!(**packet, play::Serverbound::ClientCommand(_))
+            ));
+            assert!(matches!(&rotation, NetEvent::Packet(1, _, _, Some(_))));
+            drop((rotation, rotation_credit));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!transport.closed());
+            drop((retained, retained_credit));
+            assert_eq!(c.tick(Instant::now()), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(transport.closed());
+        });
     }
 
     #[cfg(feature = "net-trace")]
@@ -4579,8 +5617,7 @@ mod tests {
         };
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
 
-        // An in-flight login past try_admit that reaches play after seal is closed without
-        // entering play or escaping manifest accounting.
+        // A login verified before sealing must still pass the capture gate at play entry.
         let dir_sealed = tempfile::tempdir().unwrap();
         let lan = crate::lan::Lan::start_in_capture_dir(
             Arc::new(crate::lan::data::SyncData::empty()),
@@ -4658,9 +5695,10 @@ mod outgoing_budget_tests {
             virtual_host: None,
             undrained: Arc::default(),
             pending,
-            cap: io_pool::MAX_PENDING,
+            cap: io_pool::PENDING_CAP,
             held: Arc::default(),
             framing,
+            incarnation: outbox.incarnation(),
             to: To::Pool(
                 outbox,
                 Arc::new(KeepAliveWatch {
@@ -4690,7 +5728,7 @@ mod outgoing_budget_tests {
         assert_eq!(s.queued(), (0, 0));
         assert!(s.is_live());
 
-        s.cap = io_pool::MAX_PENDING;
+        s.cap = io_pool::PENDING_CAP;
         let transaction = transaction_packets::Scope::begin();
         assert!(s.try_send_play_ping(42));
         assert_eq!(s.queued().0, 0, "tentative packets cannot reach the outbox");
@@ -4717,11 +5755,11 @@ mod outgoing_budget_tests {
         let id = PayloadId("test:raw".into());
         let cost = io_pool::charge(0) + 512;
         let mut permits = Vec::new();
-        for _ in 0..io_pool::MAX_PENDING / cost {
+        for _ in 0..io_pool::PENDING_CAP / cost {
             permits.push(s.prepare_payload(Vec::new(), &id).unwrap());
         }
         assert_eq!(s.pending.load(Ordering::Relaxed), permits.len() * cost);
-        assert!(s.pending.load(Ordering::Relaxed) <= io_pool::MAX_PENDING);
+        assert!(s.pending.load(Ordering::Relaxed) <= io_pool::PENDING_CAP);
         assert!(matches!(
             s.prepare_payload(Vec::new(), &id),
             Err(PayloadSendError::Backpressure)
@@ -4737,9 +5775,9 @@ mod outgoing_budget_tests {
     fn prepared_reservations_refund_and_share_capacity() {
         let s = sender(Framing::Memory);
         let id = PayloadId("test:raw".into());
-        let body = Vec::with_capacity(io_pool::MAX_PENDING - 4096);
+        let body = Vec::with_capacity(io_pool::PENDING_CAP - 4096);
         let p = s.prepare_payload(body, &id).unwrap();
-        assert!(s.pending.load(Ordering::Relaxed) > io_pool::MAX_PENDING - 4096);
+        assert!(s.pending.load(Ordering::Relaxed) > io_pool::PENDING_CAP - 4096);
         assert!(matches!(
             s.prepare_payload(vec![0; 8192], &id),
             Err(PayloadSendError::Backpressure)
@@ -4848,11 +5886,659 @@ mod outgoing_budget_tests {
         ));
         assert_eq!(s.pending.load(Ordering::Relaxed), 0);
         let _hold = Holding::start();
-        for _ in 0..(io_pool::MAX_PENDING / io_pool::charge(0) + 10) {
+        for _ in 0..(io_pool::PENDING_CAP / io_pool::charge(0) + 10) {
             s.send(Vec::new());
         }
-        assert!(s.pending.load(Ordering::Relaxed) <= io_pool::MAX_PENDING);
-        assert!(s.held().len() < io_pool::MAX_PENDING / std::mem::size_of::<Vec<u8>>());
+        assert!(s.pending.load(Ordering::Relaxed) <= io_pool::PENDING_CAP);
+        assert!(s.held().bodies.len() < io_pool::PENDING_CAP / std::mem::size_of::<Vec<u8>>());
+    }
+}
+
+#[cfg(test)]
+mod hold_and_budget_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use sunrise_protocol::connection::{Connection, Framing, Pipe};
+
+    struct QuietSession {
+        closed: Sender<()>,
+    }
+    impl io_pool::Session for QuietSession {
+        fn packet(&mut self, _: i32, _: Vec<u8>) -> io_pool::Verdict {
+            io_pool::Verdict::Go
+        }
+        fn tick(&mut self, _: Instant) -> Option<Vec<u8>> {
+            None
+        }
+        fn left(&mut self, _: String) {}
+        fn closed(&mut self) {
+            let _ = self.closed.send(());
+        }
+    }
+
+    fn served_sender(
+        server: Connection,
+        framing: Framing,
+        capped: bool,
+    ) -> (PlayerSender, std::sync::mpsc::Receiver<()>) {
+        let pending = Arc::default();
+        let outbox = io_pool::Outbox::new(Arc::clone(&pending), capped).unwrap();
+        let (closed_tx, closed_rx) = channel();
+        let (socket, reader, writer) = server.detach();
+        io_pool::adopt(
+            socket,
+            (reader, writer),
+            outbox.clone(),
+            Box::new(QuietSession { closed: closed_tx }),
+            Duration::from_secs(30),
+        );
+        let sender = PlayerSender {
+            payload_transport: Transport::empty(),
+            virtual_host: None,
+            undrained: Arc::default(),
+            pending,
+            cap: io_pool::PENDING_CAP,
+            held: Arc::default(),
+            framing,
+            incarnation: outbox.incarnation(),
+            to: To::Pool(
+                outbox,
+                Arc::new(KeepAliveWatch {
+                    start: Instant::now(),
+                    alive: Arc::new(AtomicI64::new(-1)),
+                }),
+            ),
+            wire: None,
+            datapack_offer: None,
+            known_data_maps: None,
+            config_sync_generation: 0,
+            announced: Arc::default(),
+            viewed_levels: Default::default(),
+            menu_extra_rev: 0,
+        };
+        (sender, closed_rx)
+    }
+
+    fn pooled_unadopted(framing: Framing, capped: bool) -> (PlayerSender, Arc<io_pool::Outbox>) {
+        let pending = Arc::default();
+        let outbox = io_pool::Outbox::new(Arc::clone(&pending), capped).unwrap();
+        let sender = PlayerSender {
+            payload_transport: Transport::empty(),
+            virtual_host: None,
+            undrained: Arc::default(),
+            pending,
+            cap: io_pool::PENDING_CAP,
+            held: Arc::default(),
+            framing,
+            incarnation: outbox.incarnation(),
+            to: To::Pool(
+                outbox.clone(),
+                Arc::new(KeepAliveWatch {
+                    start: Instant::now(),
+                    alive: Arc::new(AtomicI64::new(-1)),
+                }),
+            ),
+            wire: None,
+            datapack_offer: None,
+            known_data_maps: None,
+            config_sync_generation: 0,
+            announced: Arc::default(),
+            viewed_levels: Default::default(),
+            menu_extra_rev: 0,
+        };
+        (sender, outbox)
+    }
+
+    #[test]
+    fn nested_holds_release_once_at_outermost_drop() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let outer = Holding::start();
+        sender.send(vec![1]);
+        {
+            let inner = Holding::start();
+            sender.send(vec![2]);
+            drop(inner);
+            assert!(rx.try_recv().is_err());
+        }
+        sender.send(vec![3]);
+        assert!(rx.try_recv().is_err());
+        drop(outer);
+        let Ok(Out::Packets(batch)) = rx.try_recv() else {
+            panic!("expected one batched release");
+        };
+        assert_eq!(batch, [vec![1], vec![2], vec![3]]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn flush_then_refill_under_one_hold_keeps_single_registry_entry_and_order() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let hold = Holding::start();
+        sender.send(vec![1]);
+        assert_eq!(HOLD_REGISTRY.with(|r| r.borrow().entries.len()), 1);
+        sender.flush();
+        let Ok(Out::Packets(first)) = rx.try_recv() else {
+            panic!("expected flushed batch");
+        };
+        assert_eq!(first, [vec![1]]);
+        sender.send(vec![2]);
+        assert_eq!(HOLD_REGISTRY.with(|r| r.borrow().entries.len()), 1);
+        drop(hold);
+        let Ok(Out::Packets(second)) = rx.try_recv() else {
+            panic!("expected released refill");
+        };
+        assert_eq!(second, [vec![2]]);
+        assert!(sender.held().owner.is_none());
+    }
+
+    #[test]
+    fn standalone_sender_releases_at_outermost_drop() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        {
+            let _hold = Holding::start();
+            sender.send(vec![42]);
+            assert!(rx.try_recv().is_err());
+        }
+        let Ok(Out::Packets(batch)) = rx.try_recv() else {
+            panic!("expected automatic release");
+        };
+        assert_eq!(batch, [vec![42]]);
+    }
+
+    #[test]
+    fn send_many_panics_release_already_yielded_prefix_on_unwind() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let first_body = vec![1u8; 8];
+        let first_cost = io_pool::charge(first_body.capacity());
+        let item_cost = io_pool::charge(16);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _hold = Holding::start();
+            sender.send(first_body);
+            let iter = (0..3u8).map(|i| {
+                if i == 2 {
+                    panic!("iterator panic");
+                }
+                vec![10 + i; 16]
+            });
+            sender.send_many(iter);
+        }));
+        assert!(panicked.is_err());
+        assert!(!holding_active());
+        assert!(sender.held().owner.is_none());
+        let Ok(Out::Packets(batch)) = rx.try_recv() else {
+            panic!("expected prefix release on unwind");
+        };
+        assert_eq!(batch, [vec![1u8; 8], vec![10u8; 16], vec![11u8; 16]]);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            sender.pending.load(Ordering::Relaxed),
+            first_cost + 2 * item_cost
+        );
+
+        struct PanicInto(u8);
+        impl From<PanicInto> for Body {
+            fn from(value: PanicInto) -> Self {
+                if value.0 == 2 {
+                    panic!("into body panic");
+                }
+                Body::from(vec![value.0; 24])
+            }
+        }
+        let (tx2, rx2) = channel();
+        let sender2 = PlayerSender::new(tx2, Arc::default());
+        let panicked2 = catch_unwind(AssertUnwindSafe(|| {
+            let _hold = Holding::start();
+            sender2.send_many([PanicInto(0), PanicInto(1), PanicInto(2)]);
+        }));
+        assert!(panicked2.is_err());
+        assert!(sender2.held().owner.is_none());
+        let Ok(Out::Packets(batch2)) = rx2.try_recv() else {
+            panic!("expected converted prefix release on unwind");
+        };
+        assert_eq!(batch2, [vec![0u8; 24], vec![1u8; 24]]);
+        assert!(rx2.try_recv().is_err());
+        assert_eq!(
+            sender2.pending.load(Ordering::Relaxed),
+            2 * io_pool::charge(24)
+        );
+    }
+
+    #[test]
+    fn send_many_reentrant_iterator_preserves_order_and_nested_hold_threshold() {
+        let (tx1, rx1) = channel();
+        let (tx2, rx2) = channel();
+        let s1 = PlayerSender::new(tx1, Arc::default());
+        let s2 = PlayerSender::new(tx2, Arc::default());
+        {
+            let _hold = Holding::start();
+            s1.send_many((0..3u8).map(|i| {
+                s2.send_many([vec![100 + i]]);
+                if i == 1 {
+                    s1.send_many([vec![99]]);
+                }
+                vec![i]
+            }));
+        }
+        let Ok(Out::Packets(b1)) = rx1.try_recv() else {
+            panic!("expected s1 batch");
+        };
+        let Ok(Out::Packets(b2)) = rx2.try_recv() else {
+            panic!("expected s2 batch");
+        };
+        assert_eq!(b1, [vec![0], vec![99], vec![1], vec![2]]);
+        assert_eq!(b2, [vec![100], vec![101], vec![102]]);
+
+        // Nested batches share Held's 1 MiB threshold immediately per item.
+        let (pooled, outbox) = pooled_unadopted(Framing::Network(None), false);
+        let mut saw_nested_flush = false;
+        {
+            let _hold = Holding::start();
+            pooled.send_many((0..2u8).map(|i| {
+                if i == 1 {
+                    pooled.send_many([vec![2u8; 600 << 10]]);
+                    saw_nested_flush =
+                        outbox.queued() == 1 && pooled.held().bytes <= io_pool::HELD_FLUSH;
+                }
+                vec![if i == 0 { 1u8 } else { 3u8 }; 600 << 10]
+            }));
+            assert_eq!(outbox.queued(), 2);
+            assert!(pooled.held().bytes <= io_pool::HELD_FLUSH);
+        }
+        assert!(saw_nested_flush);
+        let contents = outbox.queued_contents();
+        assert_eq!(contents.len(), 3);
+        assert_eq!(
+            [contents[0][0], contents[1][0], contents[2][0]],
+            [1u8, 2u8, 3u8]
+        );
+    }
+
+    #[test]
+    fn send_many_dropping_outer_hold_publishes_directly_without_stranding() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let mut hold = Some(Holding::start());
+        sender.send_many((0..3u8).map(|i| {
+            if i == 1 {
+                hold.take();
+            }
+            vec![i]
+        }));
+        assert!(hold.is_none());
+        assert!(!holding_active());
+        assert!(sender.held_is_empty());
+        assert!(sender.held().owner.is_none());
+        assert!(HOLD_REGISTRY.with(|r| r.borrow().entries.is_empty()));
+        assert!(matches!(rx.try_recv().unwrap(), Out::Packets(b) if b == [vec![0]]));
+        assert!(matches!(rx.try_recv().unwrap(), Out::Packet(b) if b == [1]));
+        assert!(matches!(rx.try_recv().unwrap(), Out::Packet(b) if b == [2]));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cross_thread_send_while_other_thread_holds_publishes_immediately() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let hold = Holding::start();
+        sender.send(vec![1]);
+        assert!(rx.try_recv().is_err());
+
+        let other = sender.clone();
+        std::thread::spawn(move || {
+            let _other_hold = Holding::start();
+            other.send(vec![2]);
+        })
+        .join()
+        .unwrap();
+
+        // Thread B's send must flush A's prefix and publish immediately without waiting for A.
+        assert!(matches!(rx.try_recv().unwrap(), Out::Packets(b) if b == [vec![1]]));
+        assert!(matches!(rx.try_recv().unwrap(), Out::Packet(b) if b == [2]));
+        assert!(rx.try_recv().is_err());
+        assert!(sender.held_is_empty());
+
+        sender.send(vec![3]);
+        assert!(rx.try_recv().is_err());
+        drop(hold);
+        assert!(matches!(rx.try_recv().unwrap(), Out::Packets(b) if b == [vec![3]]));
+        assert!(sender.held().owner.is_none());
+
+        let again = sender.clone();
+        std::thread::spawn(move || {
+            let _hold = Holding::start();
+            again.send(vec![4]);
+        })
+        .join()
+        .unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), Out::Packets(b) if b == [vec![4]]));
+        assert!(sender.held().owner.is_none());
+    }
+
+    #[test]
+    fn send_many_mid_batch_reserve_failure_closes_and_refunds_all() {
+        // Channel sender stops on mid-batch refusal; already-admitted prefix releases on drop.
+        let (tx, rx) = channel();
+        let mut ch = PlayerSender::new(tx, Arc::default());
+        let item_cost = io_pool::charge(16);
+        ch.cap = 2 * item_cost;
+        {
+            let _hold = Holding::start();
+            ch.send_many([vec![1; 16], vec![2; 16], vec![3; 16]]);
+        }
+        assert_eq!(ch.pending.load(Ordering::Relaxed), 2 * item_cost);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Out::Packets(b) if b == [vec![1; 16], vec![2; 16]])
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Live served pooled sender closes and refunds all pending bytes once worker drains.
+        let (a, b) = Pipe::pair();
+        let client = Connection::local(a);
+        let (mut pooled, closed_rx) =
+            served_sender(Connection::local(b), Framing::Network(None), true);
+        pooled.cap = 2 * item_cost;
+        {
+            let _hold = Holding::start();
+            pooled.send_many([vec![1; 16], vec![2; 16], vec![3; 1024]]);
+        }
+        closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(pooled.pending.load(Ordering::Relaxed), 0);
+        assert!(!pooled.is_live());
+        drop(client);
+    }
+
+    #[test]
+    fn send_many_flushes_incrementally_at_hold_threshold() {
+        let (sender, outbox) = pooled_unadopted(Framing::Network(None), false);
+        let mut saw_mid_batch_flush = false;
+        let _hold = Holding::start();
+        sender.send_many((0..16u8).map(|i| {
+            if i == 8 && outbox.queued() > 0 {
+                saw_mid_batch_flush = true;
+            }
+            vec![i; 256 << 10]
+        }));
+        assert!(saw_mid_batch_flush, "worker should see bytes mid-batch");
+        assert!(sender.held().bytes <= io_pool::HELD_FLUSH);
+    }
+
+    #[test]
+    fn transaction_commit_under_hold_registers_bodies_for_release() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let hold = Holding::start();
+        let scope = transaction_packets::Scope::begin();
+        sender.send(vec![10]);
+        sender.send_batch([vec![11], vec![12]]);
+        scope.finish().unwrap().publish();
+        assert!(rx.try_recv().is_err());
+        drop(hold);
+        let Ok(Out::Packets(batch)) = rx.try_recv() else {
+            panic!("expected committed batch at outermost release");
+        };
+        assert_eq!(batch, [vec![10], vec![11], vec![12]]);
+    }
+
+    #[test]
+    fn release_on_unwind_hands_held_bodies_over() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _hold = Holding::start();
+            sender.send(vec![7]);
+            sender.send(vec![8]);
+            panic!("tick panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(!holding_active());
+        let Ok(Out::Packets(batch)) = rx.try_recv() else {
+            panic!("expected release during unwind");
+        };
+        assert_eq!(batch, [vec![7], vec![8]]);
+    }
+
+    #[cfg(not(feature = "tracker-send-bench"))]
+    #[test]
+    fn second_hold_release_cycle_allocates_nothing() {
+        let (_, probe_check) = sunrise_threads::allocation_probe::measure(|| Box::new([0u8; 32]));
+        assert!(probe_check.calls > 0, "allocation probe must be active");
+        let (sender, outbox) = pooled_unadopted(Framing::Network(None), false);
+        let mut scratch = io_pool::ServeScratch::default();
+        let shared = Body::shared(vec![5u8; 32]);
+        // Warm held, registry, and both outbox/worker swap buffers.
+        for _ in 0..2 {
+            {
+                let _hold = Holding::start();
+                sender.send_many([shared.clone(), shared.clone()]);
+            }
+            outbox.test_recycle_take(&mut scratch);
+        }
+        let ((), counts) = sunrise_threads::allocation_probe::measure(|| {
+            let _hold = Holding::start();
+            sender.send_many([shared.clone(), shared.clone()]);
+        });
+        assert_eq!(counts.calls, 0, "steady-state cycle allocated: {counts:?}");
+        assert_eq!(outbox.queued(), 2);
+        outbox.test_recycle_take(&mut scratch);
+        assert_eq!(sender.pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn high_water_hold_capacity_shrinks_after_release() {
+        let (tx, _rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        {
+            let _hold = Holding::start();
+            for _ in 0..io_pool::HELD_KEEP + 64 {
+                sender.send(Vec::new());
+            }
+        }
+        assert_eq!(sender.held().bodies.capacity(), 0);
+    }
+
+    #[test]
+    fn thread_exit_clears_owner_and_releases_held_bodies() {
+        let (tx, rx) = channel();
+        let sender = PlayerSender::new(tx, Arc::default());
+        let worker_sender = sender.clone();
+        std::thread::spawn(move || {
+            let hold = Holding::start();
+            worker_sender.send(vec![1]);
+            std::mem::forget(hold);
+        })
+        .join()
+        .unwrap();
+        let Ok(Out::Packets(first)) = rx.try_recv() else {
+            panic!("thread teardown should release held bodies");
+        };
+        assert_eq!(first, [vec![1]]);
+        assert!(sender.held().owner.is_none());
+        {
+            let _hold = Holding::start();
+            sender.send(vec![2]);
+        }
+        let Ok(Out::Packets(second)) = rx.try_recv() else {
+            panic!("sender must register again after teardown");
+        };
+        assert_eq!(second, [vec![2]]);
+    }
+
+    #[test]
+    fn reserve_near_cap_flushes_held_before_refusing() {
+        let (sender, outbox) = pooled_unadopted(Framing::Network(None), true);
+        let mut sender = sender;
+        let chunk = vec![1u8; 256 << 10];
+        let cost = io_pool::charge(chunk.capacity());
+        sender.cap = cost + 1024;
+        let _hold = Holding::start();
+        sender.send(chunk);
+        assert_eq!(outbox.queued(), 0);
+        // Second send exceeds cap; reserve_with_hold_flush flushes the held prefix first.
+        sender.send(vec![2u8; 256 << 10]);
+        assert!(sender.held().bodies.is_empty());
+        assert_eq!(outbox.queued(), 1);
+        assert!(!sender.is_live());
+    }
+
+    #[test]
+    fn near_cap_admission_under_paused_framing_follows_pending_cap_and_flushes_held() {
+        let (sender, outbox) = pooled_unadopted(Framing::Network(None), true);
+        let mut scratch = io_pool::ServeScratch::default();
+        let hold = Holding::start();
+
+        let first = vec![1u8; 900 << 10];
+        let second = vec![2u8; 200 << 10];
+        let third = vec![3u8; 900 << 10];
+        let second_cost = io_pool::charge(second.capacity());
+        let third_cost = io_pool::charge(third.capacity());
+        assert!(second_cost + third_cost > io_pool::HELD_ALLOWANCE);
+
+        sender.send(first);
+        assert_eq!(outbox.queued(), 0);
+        assert_eq!(sender.held().bodies.len(), 1);
+
+        sender.send(second);
+        assert_eq!(outbox.queued(), 1);
+        assert_eq!(sender.held().bodies.len(), 1);
+
+        // Worker drains first while second stays held.
+        outbox.test_recycle_take(&mut scratch);
+        assert_eq!(outbox.queued(), 0);
+        assert_eq!(sender.pending.load(Ordering::Relaxed), second_cost);
+
+        // Third flushes second to the outbox while the framing gate keeps it unframed.
+        sender.send(third);
+        assert_eq!(outbox.queued(), 1);
+        assert_eq!(sender.held().bodies.len(), 1);
+        let charged = sender.pending.load(Ordering::Relaxed);
+        assert_eq!(charged, second_cost + third_cost);
+
+        // Admission inside PENDING_CAP succeeds without flushing the held body.
+        let exact_headroom = io_pool::PENDING_CAP - charged;
+        assert!(sender.reserve_with_hold_flush(exact_headroom));
+        assert_eq!(sender.pending.load(Ordering::Relaxed), io_pool::PENDING_CAP);
+        assert_eq!(outbox.queued(), 1);
+        assert_eq!(sender.held().bodies.len(), 1);
+        assert!(sender.is_live());
+        sender.pending.fetch_sub(exact_headroom, Ordering::Relaxed);
+
+        // Past PENDING_CAP flushes the held prefix once before failing while framing stays paused.
+        assert!(!sender.reserve_with_hold_flush(io_pool::MAX_PENDING));
+        assert!(sender.held().bodies.is_empty());
+        assert_eq!(outbox.queued(), 2);
+        assert_eq!(sender.pending.load(Ordering::Relaxed), charged);
+        assert!(sender.is_live());
+
+        // With nothing held, exceeding PENDING_CAP rejects immediately.
+        assert!(!sender.reserve_with_hold_flush(io_pool::MAX_PENDING));
+        assert_eq!(outbox.queued(), 2);
+        assert_eq!(sender.pending.load(Ordering::Relaxed), charged);
+
+        // Once the worker drains both queued bodies, the same reservation fits PENDING_CAP.
+        outbox.test_recycle_take(&mut scratch);
+        assert_eq!(sender.pending.load(Ordering::Relaxed), 0);
+        assert!(sender.reserve_with_hold_flush(io_pool::MAX_PENDING));
+        sender
+            .pending
+            .fetch_sub(io_pool::MAX_PENDING, Ordering::Relaxed);
+
+        // Sending a body past PENDING_CAP closes immediately.
+        let fill = io_pool::PENDING_CAP - io_pool::charge(16);
+        sender.pending.fetch_add(fill, Ordering::AcqRel);
+        sender.send(vec![4u8; 32]);
+        assert!(!sender.is_live());
+        sender.pending.fetch_sub(fill, Ordering::Relaxed);
+        drop(hold);
+        assert_eq!(sender.pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn bounded_hold_draining_pipe_stays_alive_and_stalled_closes_at_pending_cap() {
+        let (a, b) = Pipe::pair();
+        let mut client = Connection::local(a);
+        client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (sender, _closed_rx) =
+            served_sender(Connection::local(b), Framing::Network(None), true);
+
+        let chunk_len = 256 << 10;
+        let chunks = 32usize;
+        let (mid_hold_tx, mid_hold_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            for seq in 0..chunks {
+                let (id, payload) = client.recv().expect("client recv");
+                assert_eq!(id, (seq % 127) as i32);
+                assert_eq!(payload.len(), chunk_len - 1);
+                assert_eq!(payload[0], (seq & 0xff) as u8);
+                if seq == 3 {
+                    let _ = mid_hold_tx.send(());
+                }
+            }
+            client
+        });
+        let make_chunk = |seq: usize| {
+            let mut v = vec![(seq & 0xff) as u8; chunk_len];
+            v[0] = (seq % 127) as u8;
+            v
+        };
+        {
+            let hold = Holding::start();
+            sender.send_many((0..chunks).map(make_chunk));
+            assert!(sender.held().bytes <= io_pool::HELD_FLUSH);
+            mid_hold_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(hold);
+        }
+        let client = reader.join().unwrap();
+        assert!(sender.is_live());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sender.pending.load(Ordering::Relaxed) != 0 {
+            assert!(Instant::now() < deadline, "pending did not drain to zero");
+            std::thread::yield_now();
+        }
+        drop(client);
+
+        // Stalled capped sender stays alive within PENDING_CAP and closes past it.
+        let (stalled, _outbox) = pooled_unadopted(Framing::Network(None), true);
+        let payload = vec![0u8; 1 << 20];
+        let step = io_pool::charge(payload.capacity());
+        let fits = io_pool::PENDING_CAP / step;
+        {
+            let _hold = Holding::start();
+            for _ in 0..fits {
+                stalled.send(vec![0u8; 1 << 20]);
+                assert!(stalled.is_live(), "must stay alive within PENDING_CAP");
+                assert!(stalled.held().bytes <= io_pool::HELD_FLUSH);
+            }
+            stalled.send(vec![0u8; 1 << 20]);
+            assert!(!stalled.is_live(), "must close past PENDING_CAP");
+        }
+    }
+
+    #[cfg(feature = "net-trace")]
+    #[test]
+    fn held_bodies_preserve_send_time_capture_ticks_across_clock_advance() {
+        let (sender, outbox) = pooled_unadopted(Framing::Network(None), false);
+        let clock = Arc::new(AtomicI64::new(100));
+        outbox.test_attach_capture_clock(clock.clone());
+        let hold = Holding::start();
+        sender.send(vec![1]);
+        clock.store(101, Ordering::Relaxed);
+        sender.send_many([vec![2], vec![3]]);
+        clock.store(102, Ordering::Relaxed);
+        sender.send_batch([vec![4]]);
+        clock.store(103, Ordering::Relaxed);
+        drop(hold);
+        assert_eq!(outbox.test_trace_ticks(), [100, 101, 101, 102]);
+        assert_eq!(
+            outbox.queued_contents(),
+            [vec![1], vec![2], vec![3], vec![4]]
+        );
     }
 }
 

@@ -19,7 +19,7 @@ pub enum DataLoadOrigin {
 /// Immutable metadata captured with the loaded item data. Later data loads
 /// borrow the same registry snapshot instead of scanning it again.
 pub struct LoadInputs {
-    registries: BTreeMap<String, Arc<[String]>>,
+    registries: BTreeMap<String, Arc<[String]>>, // LOOKUP
     settings_root: PathBuf,
 }
 
@@ -85,7 +85,8 @@ impl SettingsCapture {
     ) -> Self {
         let registered_settings =
             merge_registered_with_snapshot(settings_root, &settings, registered_keys);
-        let ids: BTreeSet<_> = mod_ids.into_iter().collect();
+        let ids: BTreeSet<_> = mod_ids.into_iter().collect(); // LOOKUP
+        // ORDER-FREE: all() predicate
         let settings = if settings.iter().all(|(id, _)| ids.contains(id.as_str())) {
             settings
         } else {
@@ -195,7 +196,7 @@ fn lookup_settings_table<'a>(
 fn shared_settings(settings: BTreeMap<String, BTreeMap<String, String>>) -> SettingsTable {
     settings
         .into_iter()
-        .map(|(id, values)| (id, values.into_iter().collect()))
+        .map(|(id, values)| (id, values.into_iter().collect())) // ORDER-FREE: sorted keys
         .collect()
 }
 
@@ -203,7 +204,7 @@ fn capture_registered_table<'a>(
     settings_root: &Path,
     registered_keys: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> RegisteredSettingsTable {
-    let mut by_owner: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
+    let mut by_owner: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new(); // LOOKUP
     for (owner, key) in registered_keys {
         by_owner.entry(owner).or_default().insert(key);
     }
@@ -232,14 +233,15 @@ fn merge_registered_with_snapshot<'a>(
     settings: &[(String, Arc<[(String, String)]>)],
     registered_keys: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> RegisteredSettingsTable {
-    let mut by_owner: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
+    let mut by_owner: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new(); // LOOKUP
     for (owner, key) in registered_keys {
         by_owner.entry(owner).or_default().insert(key);
     }
     if by_owner.is_empty() {
         return Arc::from([]);
     }
-    let mut missing_by_owner: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
+    let mut missing_by_owner: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new(); // LOOKUP
+    // ORDER-FREE: sorted keys
     for (&owner, keys) in &by_owner {
         for &key in keys {
             if lookup_settings_table(settings, owner, key).is_none() {
@@ -555,7 +557,7 @@ pub fn capture_registered_settings<'a>(
     settings_root: &Path,
     keys: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> BTreeMap<String, BTreeMap<String, String>> {
-    let mut by_owner: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
+    let mut by_owner: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new(); // LOOKUP
     for (mod_id, key) in keys {
         by_owner.entry(mod_id).or_default().insert(key);
     }
@@ -564,7 +566,7 @@ pub fn capture_registered_settings<'a>(
 
 fn capture_registered_settings_grouped(
     settings_root: &Path,
-    by_owner: &BTreeMap<&str, BTreeSet<&str>>,
+    by_owner: &BTreeMap<&str, BTreeSet<&str>>, // LOOKUP
 ) -> BTreeMap<String, BTreeMap<String, String>> {
     capture_registered_settings_with_diagnostics(settings_root, by_owner, |diagnostics| {
         log::warn!("Registered mod settings omissions at {settings_root:?}:\n{diagnostics}");
@@ -573,7 +575,7 @@ fn capture_registered_settings_grouped(
 
 fn capture_registered_settings_with_diagnostics(
     settings_root: &Path,
-    by_owner: &BTreeMap<&str, BTreeSet<&str>>,
+    by_owner: &BTreeMap<&str, BTreeSet<&str>>, // LOOKUP
     report: impl FnOnce(&str),
 ) -> BTreeMap<String, BTreeMap<String, String>> {
     use std::fmt::Write;
@@ -605,15 +607,16 @@ fn read_captured_value(mut file: fs::File) -> Result<String, String> {
         .map_err(|error| format!("read failed: {error}"))?;
     let value = String::from_utf8(bytes)
         .map_err(|error| format!("invalid UTF-8: {}", error.utf8_error()))?;
-    Ok(value.trim().to_owned())
+    Ok(value.trim().to_owned()) // java-string: mod setting file value, not vanilla text
 }
 
 fn capture_registered_settings_with_report(
     settings_root: &Path,
-    by_owner: &BTreeMap<&str, BTreeSet<&str>>,
+    by_owner: &BTreeMap<&str, BTreeSet<&str>>, // LOOKUP
     mut report: impl FnMut(&str, Option<&OsStr>, &dyn std::fmt::Display),
 ) -> BTreeMap<String, BTreeMap<String, String>> {
-    let mut settings = BTreeMap::new();
+    let mut settings = BTreeMap::new(); // LOOKUP
+    // ORDER-FREE: sorted keys
     for (&mod_id, owner_keys) in by_owner {
         if !is_plain_component(mod_id) {
             report(mod_id, None, &"unsafe package path");
@@ -632,7 +635,7 @@ fn capture_registered_settings_with_report(
             }
             Err(_) => continue,
         };
-        let mut values = BTreeMap::new();
+        let mut values = BTreeMap::new(); // LOOKUP
         for &key in owner_keys {
             if !is_plain_component(key) {
                 report(mod_id, Some(OsStr::new(key)), &"unsafe setting key");
@@ -689,7 +692,7 @@ fn capture_settings_with_report<'a>(
     mod_ids: impl IntoIterator<Item = &'a str>,
     mut report: impl FnMut(&str, Option<&OsStr>, &dyn std::fmt::Display),
 ) -> BTreeMap<String, BTreeMap<String, String>> {
-    let mut settings = BTreeMap::new();
+    let mut settings = BTreeMap::new(); // LOOKUP
     for mod_id in mod_ids
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>()
@@ -729,7 +732,7 @@ fn capture_settings_with_report<'a>(
                 continue;
             }
         };
-        let mut values = BTreeMap::new();
+        let mut values = BTreeMap::new(); // LOOKUP
         for (key, file) in files {
             let key = match key.into_string() {
                 Ok(key) => key,
@@ -1022,7 +1025,7 @@ impl WorldgenContext {
 pub fn read_setting(directory: &Path, key: &str) -> Option<String> {
     fs::read_to_string(directory.join(key))
         .ok()
-        .map(|value| value.trim().to_owned())
+        .map(|value| value.trim().to_owned()) // java-string: mod setting file value, not vanilla text
 }
 
 #[cfg(test)]

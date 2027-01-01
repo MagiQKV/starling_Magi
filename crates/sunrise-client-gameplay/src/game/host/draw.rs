@@ -33,6 +33,7 @@ pub struct GameDrawContext<'a, 'g> {
     /// Only a scoped child owns a clip; its parent keeps the enclosing one.
     pub(in crate::game) clip: Option<crate::game::gui_clips::GuiClip>,
     pub(in crate::game) tooltip_font: Option<&'a EngineTooltipFont<'a>>,
+    pub lp: &'a crate::game::ClientTurn,
 }
 #[cfg(feature = "client")]
 impl DrawContext for GameDrawContext<'_, '_> {
@@ -46,7 +47,7 @@ impl DrawContext for GameDrawContext<'_, '_> {
             return false;
         };
         self.game
-            .native_item_model(&mut *self.surface, item, model, at, size)
+            .native_item_model(self.lp, &mut *self.surface, item, model, at, size)
     }
     #[inline]
     fn quad(&mut self, points: [[f32; 2]; 4], argb: u32) {
@@ -72,7 +73,7 @@ impl DrawContext for GameDrawContext<'_, '_> {
             return false;
         };
         self.game
-            .native_item_registered(&mut *self.surface, item, at, size)
+            .native_item_registered(self.lp, &mut *self.surface, item, at, size)
     }
     #[inline]
     fn text(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool) {
@@ -138,7 +139,7 @@ impl DrawContext for GameDrawContext<'_, '_> {
             return false;
         };
         self.game
-            .native_item_stack_registered(&mut *self.surface, &stack, at, size)
+            .native_item_stack_registered(self.lp, &mut *self.surface, &stack, at, size)
     }
     #[inline]
     fn draw_gui(
@@ -146,6 +147,7 @@ impl DrawContext for GameDrawContext<'_, '_> {
         draw: &mut dyn FnMut(&mut dyn GuiCanvas) -> Result<(), GuiDrawError>,
     ) -> Result<(), GuiDrawError> {
         self.game.draw_gui_canvas(
+            self.lp,
             self.surface,
             self.clip
                 .as_ref()
@@ -196,7 +198,7 @@ impl DrawContext for GameDrawContext<'_, '_> {
         let blocks =
             crate::game::client_side::api_values_client::aggregates::scene_blocks(&scene.blocks)?;
         self.game
-            .native_draw_scene(&mut *self.surface, rect, &blocks, scene, view)
+            .native_draw_scene(self.lp, &mut *self.surface, rect, &blocks, scene, view)
     }
     #[inline]
     fn model_3d(
@@ -204,7 +206,8 @@ impl DrawContext for GameDrawContext<'_, '_> {
         subject: mod_api::Gui3dSubject<'_>,
         view: mod_api::Gui3dView,
     ) -> Result<(), mod_api::Gui3dError> {
-        self.game.native_model_3d(&mut *self.surface, subject, view)
+        self.game
+            .native_model_3d(self.lp, &mut *self.surface, subject, view)
     }
     #[inline]
     fn with_scissor(
@@ -218,13 +221,14 @@ impl DrawContext for GameDrawContext<'_, '_> {
             surface: &mut *self.surface,
             clip: Some(clip),
             tooltip_font: self.tooltip_font,
+            lp: self.lp,
         });
         Ok(())
     }
     #[inline]
     fn entity(&mut self, entity: &GuiEntity, view: GuiEntityView) -> Result<(), GuiEntityError> {
         self.game
-            .native_draw_entity(&mut *self.surface, entity, view)
+            .native_draw_entity(self.lp, &mut *self.surface, entity, view)
     }
     #[inline]
     fn draw_menu_background(&mut self, rect: [f32; 4], in_world: bool) {
@@ -306,7 +310,7 @@ impl DrawContext for GameDrawContext<'_, '_> {
             return;
         };
         self.game
-            .native_gui_draw_item_with(&mut *self.surface, &stack, at, text)
+            .native_gui_draw_item_with(self.lp, &mut *self.surface, &stack, at, text)
     }
 }
 /// [`BlockEntityDrawContext`] on the game's `crate::game::native_block_entity_draw::BlockEntityDraw`.
@@ -314,6 +318,7 @@ impl DrawContext for GameDrawContext<'_, '_> {
 pub(crate) struct GameBlockEntityDrawContext<'a, 'g, 'v> {
     pub(crate) game: &'a crate::game::ClientGame<'g>,
     pub(crate) surface: &'a mut crate::game::native_block_entity_draw::BlockEntityDraw<'v>,
+    pub lp: &'a crate::game::ClientTurn,
 }
 
 /// [`CameraDrawContext`] on the game's `crate::screen_effects::CameraQuads`.
@@ -327,6 +332,7 @@ pub(crate) struct GameCameraDrawContext<'a, 'g> {
 pub(crate) struct GameWorldDrawContext<'a, 'g> {
     pub(crate) game: &'a crate::game::ClientGame<'g>,
     pub(crate) surface: &'a mut sunrise_client::world_geometry::WorldGeometry,
+    pub lp: &'a crate::game::ClientTurn,
 }
 
 /// The only mod surface that appends CPU geometry for named passes.
@@ -334,15 +340,17 @@ pub(crate) struct GameWorldDrawContext<'a, 'g> {
 pub(crate) struct GamePrepareRenderBuffersContext<'a, 'g> {
     game: &'a crate::game::ClientGame<'g>,
     surface: &'a mut sunrise_client::world_geometry::WorldGeometry,
+    pub lp: &'a crate::game::ClientTurn,
 }
 
 #[cfg(feature = "client")]
 impl<'a, 'g> GamePrepareRenderBuffersContext<'a, 'g> {
     pub(crate) fn new(
+        lp: &'a crate::game::ClientTurn,
         game: &'a crate::game::ClientGame<'g>,
         surface: &'a mut sunrise_client::world_geometry::WorldGeometry,
     ) -> Self {
-        Self { game, surface }
+        Self { game, surface, lp }
     }
 }
 
@@ -410,7 +418,7 @@ impl PrepareRenderBuffersContext for GamePrepareRenderBuffersContext<'_, '_> {
         }
         self.surface.prepare_draw(stage, |surface| {
             self.game
-                .native_world_draw_pipeline_quads(surface, pipeline, quads)
+                .native_world_draw_pipeline_quads(self.lp, surface, pipeline, quads)
         })
     }
 
@@ -452,7 +460,7 @@ impl PrepareRenderBuffersContext for GamePrepareRenderBuffersContext<'_, '_> {
         }
         self.surface.prepare_draw(stage, |surface| {
             self.game
-                .native_world_draw_mesh(surface, pipeline, mesh, draw, bindings)
+                .native_world_draw_mesh(self.lp, surface, pipeline, mesh, draw, bindings)
         })
     }
 
@@ -490,7 +498,7 @@ impl PrepareRenderBuffersContext for GamePrepareRenderBuffersContext<'_, '_> {
             return Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid));
         }
         self.surface.prepare_draw(stage, |surface| {
-            self.game.native_world_draw_indirect(surface, draw)
+            self.game.native_world_draw_indirect(self.lp, surface, draw)
         })
     }
 
@@ -532,8 +540,9 @@ impl PrepareRenderBuffersContext for GamePrepareRenderBuffersContext<'_, '_> {
             return Err(PipelineDrawError::Pipeline(RenderPipelineError::Invalid));
         }
         self.surface.prepare_draw(stage, |surface| {
-            self.game
-                .native_world_draw_vertices(surface, pipeline, vertices, indices, draw, bindings)
+            self.game.native_world_draw_vertices(
+                self.lp, surface, pipeline, vertices, indices, draw, bindings,
+            )
         })
     }
 }
@@ -839,7 +848,7 @@ impl FrameGraphContext for GameFrameGraphContext<'_, '_> {
 pub fn test_draw_gui_canvas(
     batch: &mut sunrise_client::hud::HudBatch,
     atlas: &sunrise_client::hud::HudAtlas,
-    game: Option<&crate::game::ClientGame<'_>>,
+    game: Option<(&crate::game::ClientGame<'_>, &crate::game::ClientTurn)>,
     scissor: Option<[f32; 4]>,
     draw: &mut dyn FnMut(&mut dyn GuiCanvas) -> Result<(), GuiDrawError>,
 ) -> Result<(), GuiDrawError> {

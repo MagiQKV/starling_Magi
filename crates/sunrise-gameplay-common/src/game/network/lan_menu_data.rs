@@ -136,7 +136,7 @@ pub struct KeptMerchantGuest {
 }
 
 pub struct KeptMerchantWindow {
-    pub window: Box<dyn FnOnce(&mut Guest)>,
+    pub window: Box<dyn FnOnce(&mut Guest, &mut sunrise_sim::lan::PlayerParts<'_>)>,
     pub heard: Option<HeardMenu>,
     pub owned: Option<(u64, Box<Menu>)>,
 }

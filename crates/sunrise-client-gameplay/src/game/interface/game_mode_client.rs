@@ -11,47 +11,59 @@ impl crate::game::ClientGame<'_> {
         ))
     }
     /// `MultiPlayerGameMode.setLocalMode(GameType)`: updates only the local mode and `Abilities`.
-    pub fn set_local_mode(&mut self, mode: GameMode) {
-        if mode != self.common.mode {
-            self.common.previous_mode = Some(self.common.mode);
+    pub fn set_local_mode(&mut self, lp: &mut crate::game::ClientTurn, mode: GameMode) {
+        if mode != lp.common.pl.mode {
+            lp.common.pl.previous_mode = Some(lp.common.pl.mode);
         }
-        self.common.mode = mode;
+        lp.common.pl.mode = mode;
         self.update_world_options_personal_mode(mode.id());
-        if let (Some(r), Some(p)) = (self.client.remote.as_mut(), self.common.player.as_ref()) {
-            r.sync_body_flight(p.flying, p.flying_speed);
+        if let (Some(r), Some((flying, flying_speed))) = (
+            self.client.remote.as_ref(),
+            lp.common
+                .pl
+                .player
+                .as_ref()
+                .map(|p| (p.flying, p.flying_speed)),
+        ) {
+            r.sync_body_flight(lp, flying, flying_speed);
         }
-        self.finish_local_mode_update(mode);
+        self.finish_local_mode_update(lp, mode);
     }
     /// `MultiPlayerGameMode.setLocalMode(GameType, @Nullable GameType)` for `Login` and `Respawn`.
     pub(in crate::game::client_side) fn set_local_mode_with_previous(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         mode: GameMode,
         previous: Option<GameMode>,
     ) {
-        self.common.mode = mode;
-        self.common.previous_mode = previous;
-        self.finish_local_mode_update(mode);
+        lp.common.pl.mode = mode;
+        lp.common.pl.previous_mode = previous;
+        self.finish_local_mode_update(lp, mode);
     }
-    pub(in crate::game::client_side) fn finish_local_mode_update(&mut self, mode: GameMode) {
+    pub(in crate::game::client_side) fn finish_local_mode_update(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mode: GameMode,
+    ) {
         let r = self
             .client
             .remote
             .as_mut()
             .expect("set_local_mode requires a remote client");
-        self.common.creative = r.update_local_mode_abilities(mode.id());
-        self.apply_remote_abilities();
-        let local_spectator = self.common.spectator();
-        if let Some(player) = self.common.player.as_mut() {
+        lp.common.pl.creative = r.update_local_mode_abilities(lp, mode.id());
+        self.apply_remote_abilities(lp);
+        let local_spectator = self.common.spectator(&lp.common);
+        if let Some(player) = lp.common.pl.player.as_mut() {
             player.local_spectator = local_spectator;
         }
     }
     /// Whether `Screen::Inventory` currently shows the player's own `InventoryScreen`
     /// rather than a container, crafting table, workstation, mount, or server/mod menu.
-    pub fn is_player_inventory_screen(&self) -> bool {
+    pub fn is_player_inventory_screen(&self, lp: &crate::game::ClientTurn) -> bool {
         self.client.screen == Screen::Inventory
-            && self.common.container.is_none()
-            && self.common.station.is_none()
-            && self.common.craft_size == 2
+            && lp.common.pl.container.is_none()
+            && lp.common.pl.station.is_none()
+            && lp.common.pl.craft_size == 2
             && !self.mount_active()
             && self.client.mod_screen.0.is_none()
             && self.remote_menu_type().is_none()
@@ -59,29 +71,32 @@ impl crate::game::ClientGame<'_> {
     /// Reconcile an open player inventory on its screen tick (`InventoryScreen.containerTick`
     /// and `CreativeModeInventoryScreen.containerTick`) against live `instabuild`, keeping
     /// the shared cursor (`carried`) stack across the switch.
-    pub(in crate::game::client_side) fn tick_inventory_screen(&mut self) {
-        if self.common.player.is_none() {
+    pub(in crate::game::client_side) fn tick_inventory_screen(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        if lp.common.pl.player.is_none() {
             return;
         }
         let next = inventory_after_infinite_materials(
             self.client.screen,
-            self.is_player_inventory_screen(),
-            self.instabuild(),
+            self.is_player_inventory_screen(lp),
+            self.instabuild(lp),
         );
         if next == self.client.screen {
             return;
         }
         match next {
             Screen::Creative => {
-                self.set_screen(Screen::Creative);
+                self.set_screen(lp, Screen::Creative);
                 if self.client.screen == Screen::Creative {
-                    self.refresh_creative_tabs();
+                    self.refresh_creative_tabs(lp);
                     self.client.creative_screen.0.reopen();
                     self.refresh_saved_hotbars();
                 }
             }
             Screen::Inventory => {
-                self.set_screen(Screen::Inventory);
+                self.set_screen(lp, Screen::Inventory);
             }
             _ => {}
         }

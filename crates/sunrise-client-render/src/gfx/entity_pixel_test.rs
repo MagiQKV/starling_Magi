@@ -2128,6 +2128,129 @@ pub fn render_hud_frames(
     render_hud_frames_lit(batches, atlas, size, &[255u8; 16 * 16 * 4])
 }
 
+/// [`render_hud_frames`] on an existing [`Renderer`](super::Renderer)'s device and dynamic texture store.
+pub fn render_hud_frames_on_renderer(
+    renderer: &super::Renderer,
+    batches: &[&HudBatch],
+    atlas: &crate::hud::HudAtlas,
+    size: [u32; 2],
+) -> std::result::Result<Vec<Vec<u8>>, String> {
+    let device = &renderer.mod_gpu.device;
+    let queue = &renderer.mod_gpu.queue;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let make = |width, height, format, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let color_tex = make(
+        size[0],
+        size[1],
+        format,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let depth_tex = make(
+        size[0],
+        size[1],
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let atlas_tex = make(
+        atlas.width,
+        atlas.height,
+        format,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    queue.write_texture(
+        atlas_tex.as_image_copy(),
+        &atlas.pixels(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(atlas.width * 4),
+            rows_per_image: Some(atlas.height),
+        },
+        wgpu::Extent3d {
+            width: atlas.width,
+            height: atlas.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let lightmap_tex = make(
+        16,
+        16,
+        format,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    queue.write_texture(
+        lightmap_tex.as_image_copy(),
+        &[255u8; 16 * 16 * 4],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16 * 4),
+            rows_per_image: Some(16),
+        },
+        wgpu::Extent3d {
+            width: 16,
+            height: 16,
+            depth_or_array_layers: 1,
+        },
+    );
+    let atlas_view = atlas_tex.create_view(&Default::default());
+    let lightmap_view = lightmap_tex.create_view(&Default::default());
+    let sampler = device.create_sampler(&Default::default());
+    let mut hud = crate::hud::HudRenderer::new(
+        device,
+        format,
+        &atlas_view,
+        &atlas_view,
+        &atlas_view,
+        &lightmap_view,
+        &sampler,
+        false,
+        Vec::new(),
+    )
+    .map_err(|error| error.to_string())?;
+    hud.atlas_texture = Some(atlas_tex);
+    hud.share_dynamic(renderer.hud.dynamic().clone());
+    let mut uploads = super::upload::Uploads::new(device);
+    let color = color_tex.create_view(&Default::default());
+    let depth = depth_tex.create_view(&Default::default());
+    let mut out = Vec::new();
+    for batch in batches {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        hud.prepare(device, &mut uploads, &mut encoder, batch, size);
+        uploads.finish(&encoder);
+        hud.draw(&mut encoder, &color, &depth, batch, size);
+        out.push(readback_texture(device, queue, &color_tex, encoder)?);
+    }
+    Ok(out)
+}
+
 /// [`render_hud_frames`] with a custom 16x16 RGBA `lightmap`, as [`render_hud_lit`].
 pub fn render_hud_frames_lit(
     batches: &[&HudBatch],

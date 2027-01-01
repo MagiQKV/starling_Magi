@@ -86,7 +86,7 @@ pub enum StructureKind {
     Mineshaft {
         mesa: bool,
         /// #minecraft:mineshaft_blocking
-        blocking: Arc<BTreeSet<BiomeId>>,
+        blocking: Arc<BTreeSet<BiomeId>>, // LOOKUP
     },
     Stronghold,
     Fortress,
@@ -118,7 +118,7 @@ impl std::fmt::Debug for ModType {
 pub struct StructureDef {
     pub name: String,
     pub kind: StructureKind,
-    pub biomes: BTreeSet<BiomeId>,
+    pub biomes: BTreeSet<BiomeId>, // LOOKUP
     pub step: usize,
     pub terrain: TerrainAdjustment,
     /// A structure library's terrain kernel
@@ -143,7 +143,7 @@ enum Placement {
         distance: i32,
         spread: i32,
         count: i32,
-        preferred: BTreeSet<BiomeId>,
+        preferred: BTreeSet<BiomeId>, // LOOKUP
     },
     /// `DimensionOriginStructurePlacement.isStructureChunk`: the set's start
     /// is the generator's origin chunk and no other
@@ -233,7 +233,7 @@ impl RingSections {
 /// ```
 #[derive(Debug)]
 struct AvoidBiomes {
-    biomes: BTreeSet<BiomeId>,
+    biomes: BTreeSet<BiomeId>, // LOOKUP
     radius: i32,
     step: i32,
     y: i32,
@@ -243,7 +243,7 @@ impl AvoidBiomes {
         v: &Value,
         biome_set: &dyn Fn(&Value) -> Result<BTreeSet<BiomeId>, DecodeError>,
     ) -> Result<Self, DecodeError> {
-        let mut biomes = BTreeSet::new();
+        let mut biomes = BTreeSet::new(); // LOOKUP
         match &v["biomes"] {
             Value::Array(list) => {
                 for entry in list {
@@ -365,9 +365,9 @@ pub struct StructureRegistry {
 }
 impl StructureRegistry {
     pub fn new(
-        structures: &BTreeMap<String, String>,
-        sets: &BTreeMap<String, String>,
-        pools: BTreeMap<String, String>,
+        structures: &BTreeMap<String, String>, // LOOKUP
+        sets: &BTreeMap<String, String>,       // LOOKUP
+        pools: BTreeMap<String, String>,       // LOOKUP
         biome_set: &dyn Fn(&Value) -> Result<BTreeSet<BiomeId>, DecodeError>,
         // The structure types the executable's mods registered, looked up
         // before `Unsupported` (`"type": "modid:tower"`).
@@ -626,7 +626,7 @@ impl StructureRegistry {
     }
     /// The preferred biomes of a concentric-ring set (empty for others).
     pub(crate) fn ring_biomes(&self, set: usize) -> &BTreeSet<BiomeId> {
-        static NONE: BTreeSet<BiomeId> = BTreeSet::new();
+        static NONE: BTreeSet<BiomeId> = BTreeSet::new(); // LOOKUP
         match &self.sets[set].placement {
             Placement::ConcentricRings { preferred, .. } => preferred,
             _ => &NONE,
@@ -1609,7 +1609,7 @@ pub fn resolve_aliases(
     position: [i32; 3],
     seed: i64,
 ) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
+    let mut map = BTreeMap::new(); // LOOKUP
     if bindings.is_empty() {
         return map;
     }
@@ -1620,8 +1620,8 @@ pub fn resolve_aliases(
     ));
     fn visit(
         binding: &PoolAliasBinding,
-        random: &mut LegacyRandom,
-        map: &mut BTreeMap<String, String>,
+        random: &mut impl RandomSource,
+        map: &mut BTreeMap<String, String>, // LOOKUP
     ) {
         match binding {
             PoolAliasBinding::Direct { alias, target } => {

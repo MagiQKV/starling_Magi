@@ -428,7 +428,7 @@ mod detached_data_tests {
         let view = data.view();
         assert_eq!(view.id(), "mymod:press");
         assert!(std::ptr::eq(view.nbt(), &nbt));
-        assert_eq!(view.nbt().get(&"Progress".into()), Some(&Tag::Int(7)));
+        assert_eq!(view.nbt().get_str("Progress"), Some(&Tag::Int(7)));
         assert!(view.nbt().contains_key(&"Items".into()));
         assert_eq!(view.item_slots(), 0);
         assert!(view.item_slot(0).is_none() && view.copy_item_slot(0).is_none());

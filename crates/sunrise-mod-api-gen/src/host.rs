@@ -148,7 +148,7 @@ const GOAL_VIEW_ENTITY_ARGS: &[&str] = &[
     "EntityRef",
     "LivingRef",
     "MobRef",
-    "PlayerRef",
+    "PlayerBodyRef",
     "ItemEntityRef",
     "ExperienceOrbRef",
     "MerchantRef",
@@ -655,14 +655,28 @@ enum ForwarderTarget<'a> {
     Table(&'a str),
     Server,
     Client,
+    /// The shared views: the read tiers of the host are also answered from `&ServerGame` and `&ServerTurn`.
+    ServerRef,
+    ClientRef,
 }
 
 impl<'a> ForwarderTarget<'a> {
     fn type_name(self) -> &'a str {
         match self {
             Self::Table(path) => path,
-            Self::Server => "ServerGame",
-            Self::Client => "ClientGame",
+            Self::Server | Self::ServerRef => "ServerGame",
+            Self::Client | Self::ClientRef => "ClientGame",
+        }
+    }
+
+    /// What the forwarders are implemented on: the side's view of its game and its turn.
+    fn view_name(self) -> &'a str {
+        match self {
+            Self::Table(path) => path,
+            Self::Server => "server_side::ServerAt",
+            Self::Client => "client_side::ClientAt",
+            Self::ServerRef => "server_side::ServerAtRef",
+            Self::ClientRef => "client_side::ClientAtRef",
         }
     }
 }
@@ -682,6 +696,7 @@ enum ForwarderCall<'a> {
     Inherent {
         owner: &'a str,
         receiver: Option<ForwarderBorrow>,
+        turn: bool,
     },
 }
 
@@ -712,16 +727,37 @@ fn forwarder_plan(areas: &[Area]) -> Result<Vec<ForwarderImpl<'_>>, String> {
             let table = area.tables.get(tier).map(String::as_str);
             let tier_server_only = area.server_only_tiers.contains(tier);
             let targets: Vec<ForwarderTarget<'_>> = match (table, tier) {
+                (Some(tbl), tier)
+                    if tier.mutable() || matches!(tier, Tier::ServerHost | Tier::ClientHost) =>
+                {
+                    let mut targets = vec![
+                        ForwarderTarget::Table(tbl),
+                        ForwarderTarget::Server,
+                        ForwarderTarget::Client,
+                    ];
+                    if *tier == Tier::ClientHost {
+                        targets.push(ForwarderTarget::ClientRef);
+                    }
+                    targets
+                }
                 (Some(tbl), _) => vec![
                     ForwarderTarget::Table(tbl),
                     ForwarderTarget::Server,
+                    ForwarderTarget::ServerRef,
                     ForwarderTarget::Client,
+                    ForwarderTarget::ClientRef,
                 ],
                 (None, Tier::ServerHost | Tier::BackendMut) => vec![ForwarderTarget::Server],
-                (None, Tier::ClientHost | Tier::ClientBackendMut) => vec![ForwarderTarget::Client],
-                (None, Tier::Host | Tier::Backend | Tier::ClientBackend) => {
-                    vec![ForwarderTarget::Server, ForwarderTarget::Client]
+                (None, Tier::ClientHost) => {
+                    vec![ForwarderTarget::Client, ForwarderTarget::ClientRef]
                 }
+                (None, Tier::ClientBackendMut) => vec![ForwarderTarget::Client],
+                (None, Tier::Host | Tier::Backend | Tier::ClientBackend) => vec![
+                    ForwarderTarget::Server,
+                    ForwarderTarget::ServerRef,
+                    ForwarderTarget::Client,
+                    ForwarderTarget::ClientRef,
+                ],
             };
             for target_kind in targets {
                 let methods = entries
@@ -736,17 +772,30 @@ fn forwarder_plan(areas: &[Area]) -> Result<Vec<ForwarderImpl<'_>>, String> {
                             return Ok((entry, ForwarderCall::Published(path)));
                         }
                         let refuse_on_this_side = match (tier, target_kind) {
-                            (Tier::ClientBackend, ForwarderTarget::Server) => true,
-                            (Tier::Host | Tier::Backend, ForwarderTarget::Client) => {
+                            (
+                                Tier::ClientBackend,
+                                ForwarderTarget::Server | ForwarderTarget::ServerRef,
+                            ) => true,
+                            (
+                                Tier::Host | Tier::Backend,
+                                ForwarderTarget::Client | ForwarderTarget::ClientRef,
+                            ) => {
                                 tier_server_only
                                     || entry.server_only()
                                     || entry.doc_side() == Some(Side::Server)
                             }
-                            (Tier::Host | Tier::Backend, ForwarderTarget::Server) => {
-                                entry.doc_side() == Some(Side::Client)
-                            }
+                            (
+                                Tier::Host | Tier::Backend,
+                                ForwarderTarget::Server | ForwarderTarget::ServerRef,
+                            ) => entry.doc_side() == Some(Side::Client),
                             _ => false,
                         };
+                        let shared_view_write =
+                            matches!(
+                                target_kind,
+                                ForwarderTarget::ServerRef | ForwarderTarget::ClientRef
+                            ) && entry.sig.receiver().is_some_and(|r| r.mutability.is_some());
+                        let refuse_on_this_side = refuse_on_this_side || shared_view_write;
                         let call = if refuse_on_this_side {
                             ForwarderCall::Refusal
                         } else if entry.attrs.iter().any(|a| a.path().is_ident("service")) {
@@ -767,6 +816,7 @@ fn forwarder_plan(areas: &[Area]) -> Result<Vec<ForwarderImpl<'_>>, String> {
                             ForwarderCall::Inherent {
                                 owner: target_kind.type_name(),
                                 receiver,
+                                turn: false,
                             }
                         };
                         Ok((entry, call))
@@ -806,16 +856,41 @@ fn render_forwarders(
         methods,
     } in plan
     {
-        if split.is_none() && matches!(target, ForwarderTarget::Client) {
+        let plan_target = *target;
+        if split.is_none()
+            && matches!(
+                plan_target,
+                ForwarderTarget::ServerRef | ForwarderTarget::ClientRef
+            )
+        {
+            continue;
+        }
+        if split.is_none() && matches!(target, ForwarderTarget::Client | ForwarderTarget::ClientRef)
+        {
             code.push_str("#[cfg(feature = \"client\")]\n");
         }
         let target = match (split, target) {
-            (Some(_), ForwarderTarget::Server | ForwarderTarget::Client) => {
-                Cow::Owned(format!("crate::game::{}", target.type_name()))
-            }
+            (
+                Some(_),
+                ForwarderTarget::Server
+                | ForwarderTarget::Client
+                | ForwarderTarget::ServerRef
+                | ForwarderTarget::ClientRef,
+            ) => Cow::Owned(format!("crate::game::{}", target.view_name())),
             _ => Cow::Borrowed(target.type_name()),
         };
-        writeln!(code, "#[deny(unconditional_recursion)]\nimpl mod_api::prelude::{trait_name} for {target}<'_> {{").unwrap();
+        let lifetimes = if matches!(
+            plan_target,
+            ForwarderTarget::Server
+                | ForwarderTarget::Client
+                | ForwarderTarget::ServerRef
+                | ForwarderTarget::ClientRef
+        ) {
+            "<'_, '_>"
+        } else {
+            "<'_>"
+        };
+        writeln!(code, "#[deny(unconditional_recursion)]\nimpl mod_api::prelude::{trait_name} for {target}{lifetimes} {{").unwrap();
         for (entry, route) in methods {
             let name = &entry.name;
             let sig = entry.sig.to_token_stream();
@@ -832,7 +907,23 @@ fn render_forwarders(
                 }
                 ForwarderCall::Refusal => {
                     let args = signature_args(&entry.sig, name)?;
-                    let value = side_refusal(entry)?;
+                    let shared_view_write =
+                        matches!(
+                            plan_target,
+                            ForwarderTarget::ServerRef | ForwarderTarget::ClientRef
+                        ) && entry.sig.receiver().is_some_and(|r| r.mutability.is_some());
+                    let value = match side_refusal(entry) {
+                        Ok(value)
+                            if shared_view_write && value == "Err(NoBackend::wrong_side())" =>
+                        {
+                            "unreachable!(\"a shared view of the game cannot write\")".to_owned()
+                        }
+                        Ok(value) => value.to_owned(),
+                        Err(_) if shared_view_write => {
+                            "unreachable!(\"a shared view of the game cannot write\")".to_owned()
+                        }
+                        Err(error) => return Err(error),
+                    };
                     if args.is_empty() {
                         writeln!(code, "{sig} {{ {value} }}").unwrap();
                     } else {
@@ -891,26 +982,46 @@ fn render_forwarders(
                         } else {
                             format!(", {args}")
                         };
-                        format!("{table}::{name}(&{table}::of(&self.common){args})")
+                        format!("{table}::{name}(&{table}::of(&self.g.common){args})")
                     } else {
                         format!("{table}::of(self).{name}({args})")
                     }
                 }
                 ForwarderCall::Routed(route) => {
-                    route.call(split.expect("routed layout").1, &method, &args)?
+                    let call = route.call(split.expect("routed layout").1, &method, &args)?;
+                    if route.view {
+                        lend_view(entry, &call)?
+                    } else {
+                        call
+                    }
                 }
-                ForwarderCall::Inherent { owner, receiver } => {
+                ForwarderCall::Inherent {
+                    owner,
+                    receiver,
+                    turn,
+                } => {
                     let owner = if split.is_some() && !owner.contains("::") {
                         Cow::Owned(format!("crate::game::{owner}"))
                     } else {
                         Cow::Borrowed(*owner)
                     };
-                    let args = if receiver.is_none() {
-                        args
-                    } else if args.is_empty() {
-                        "self".into()
-                    } else {
-                        format!("self, {args}")
+                    // On the side's view the game is `self.g`, and a method that takes the turn gets `self.lp`.
+                    let view = split.is_some_and(|(_, package)| package != GameplayPackage::Common);
+                    let (this, turn) = match (view, receiver) {
+                        (true, Some(ForwarderBorrow::Mutable)) => {
+                            ("&mut *self.g", turn.then_some("&mut *self.lp"))
+                        }
+                        (true, Some(ForwarderBorrow::Shared)) => {
+                            ("self.g", turn.then_some("self.lp"))
+                        }
+                        _ => ("self", None),
+                    };
+                    let args = match (receiver.is_none(), args.is_empty(), turn) {
+                        (true, _, _) => args,
+                        (false, true, None) => this.into(),
+                        (false, true, Some(turn)) => format!("{this}, {turn}"),
+                        (false, false, None) => format!("{this}, {args}"),
+                        (false, false, Some(turn)) => format!("{this}, {turn}, {args}"),
                     };
                     let method = if matches!(
                         owner.as_ref(),
@@ -1155,9 +1266,10 @@ fn gameplay_forwarder_plan<'a>(
     let mut plan = forwarder_plan(areas)?;
     plan.retain(|implementation| match implementation.target {
         ForwarderTarget::Table(_) => package == GameplayPackage::Common,
-        ForwarderTarget::Server => package == GameplayPackage::Server,
-        ForwarderTarget::Client => package == GameplayPackage::Client,
+        ForwarderTarget::Server | ForwarderTarget::ServerRef => package == GameplayPackage::Server,
+        ForwarderTarget::Client | ForwarderTarget::ClientRef => package == GameplayPackage::Client,
     });
+    let mut lent = BTreeSet::new();
     for implementation in &mut plan {
         let trait_name = &implementation.trait_name;
         let target = implementation.target;
@@ -1185,7 +1297,9 @@ fn gameplay_forwarder_plan<'a>(
                             None => (call, "table"),
                         }
                     }
-                    ForwarderCall::Inherent { receiver, .. } => {
+                    ForwarderCall::Inherent {
+                        owner, receiver, ..
+                    } => {
                         if let ForwarderTarget::Table(table) = target {
                             split_table(package, table)?;
                             (call, "table")
@@ -1197,7 +1311,18 @@ fn gameplay_forwarder_plan<'a>(
                             };
                             routed_call(route, borrow, package, &game_method(entry)?)?
                         } else if receiver.is_some() {
-                            (call, "local_default")
+                            let turn = routing.lends_turn(package, &key);
+                            if turn {
+                                lent.insert(key.clone());
+                            }
+                            (
+                                ForwarderCall::Inherent {
+                                    owner,
+                                    receiver,
+                                    turn,
+                                },
+                                "local_default",
+                            )
                         } else {
                             return Err("static call requires an explicit owner".into());
                         }
@@ -1246,6 +1371,16 @@ fn gameplay_forwarder_plan<'a>(
             }
         }
         implementation.methods = methods;
+    }
+    for key in routing.lp.get(&package).into_iter().flatten() {
+        if !lent.contains(key) {
+            audit.issue(
+                package,
+                key,
+                "host",
+                "turn row names no forwarder that calls the game directly".into(),
+            );
+        }
     }
     Ok(plan)
 }
@@ -1300,15 +1435,19 @@ pub(crate) fn host_callees(
             match call {
                 ForwarderCall::Routed(route) => {
                     used.insert(label.clone());
-                    note(
-                        route.owner.clone(),
-                        &method,
-                        route.kind,
-                        route.borrow,
-                        arity,
-                    );
+                    // A lent view replaces the receiver; a lent turn is one more argument after it.
+                    let (borrow, arity) = if route.by_view {
+                        (Borrow::None, arity + 1)
+                    } else {
+                        (route.borrow, arity + usize::from(route.lp != Borrow::None))
+                    };
+                    note(route.owner.clone(), &method, route.kind, borrow, arity);
                 }
-                ForwarderCall::Inherent { owner, receiver } => {
+                ForwarderCall::Inherent {
+                    owner,
+                    receiver,
+                    turn,
+                } => {
                     let owner = if owner.contains("::") {
                         owner.to_owned()
                     } else {
@@ -1319,7 +1458,13 @@ pub(crate) fn host_callees(
                         Some(ForwarderBorrow::Shared) => Borrow::Shared,
                         Some(ForwarderBorrow::Mutable) => Borrow::Mutable,
                     };
-                    note(owner, &method, RouteKind::Local, borrow, arity);
+                    note(
+                        owner,
+                        &method,
+                        RouteKind::Local,
+                        borrow,
+                        arity + usize::from(turn),
+                    );
                 }
                 ForwarderCall::Table(owner) => {
                     let owner = split_table(package, owner)?;
@@ -1657,6 +1802,59 @@ fn standard_imports(file: &syn::File) -> String {
     imports
 }
 
+/// A call that answers whether the view is lent, as the view itself: the forwarder's own `self`.
+fn lend_view(entry: &Entry, call: &str) -> Result<String, String> {
+    let name = &entry.name;
+    let syn::ReturnType::Type(_, ty) = &entry.sig.output else {
+        return Err(format!("{name}: a lent view returns it"));
+    };
+    let borrowed = |ty: &Type| -> Option<String> {
+        let Type::Path(path) = ty else { return None };
+        let segment = path.path.segments.last()?;
+        let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+            return None;
+        };
+        match arguments.args.first()? {
+            syn::GenericArgument::Type(Type::Reference(reference))
+                if matches!(&*reference.elem, Type::TraitObject(_)) =>
+            {
+                Some(reference.to_token_stream().to_string())
+            }
+            _ => None,
+        }
+    };
+    let Type::Path(outer) = &**ty else {
+        return Err(format!("{name}: cannot lend its return type"));
+    };
+    match outer
+        .path
+        .segments
+        .last()
+        .map(|segment| segment.ident.to_string())
+        .as_deref()
+    {
+        Some("Option") => {
+            let view =
+                borrowed(ty).ok_or_else(|| format!("{name}: cannot lend its return type"))?;
+            Ok(format!("{call}.map(|()| self as {view})"))
+        }
+        Some("Result") => {
+            let syn::PathArguments::AngleBracketed(arguments) =
+                &outer.path.segments.last().expect("segment").arguments
+            else {
+                return Err(format!("{name}: cannot lend its return type"));
+            };
+            let Some(syn::GenericArgument::Type(inner)) = arguments.args.first() else {
+                return Err(format!("{name}: cannot lend its return type"));
+            };
+            let view =
+                borrowed(inner).ok_or_else(|| format!("{name}: cannot lend its return type"))?;
+            Ok(format!("{call}.map(|gate| gate.map(|()| self as {view}))"))
+        }
+        _ => Err(format!("{name}: cannot lend its return type")),
+    }
+}
+
 fn signature_args(sig: &syn::Signature, name: &str) -> Result<String, String> {
     Ok(sig
         .inputs
@@ -1985,7 +2183,7 @@ pub(super) fn generate_tracked(
         supertraits("ClientBackendMut"),
     );
     let host = format!(
-        "// @generated by cargo run -p xtask -- mod-api; do not edit.\nuse super::*;\n{imports}/// Services supplied by the game to trait mods.\n/// Each method's default panics with its name, so a test double implements only what its test calls; the game implements every one.\n/// The backend accessors are the exception: they default to None, so a double without a backend answers every handle's typed refusal.\n/// Its methods are declared by area in `host/<area>.rs`; `use mod_api::prelude::*` names every area trait.\npub trait Host: {host_supers} {{\n#[doc(hidden)] fn backend(&self) -> Option<BackendRef<'_>> {{ None }}\n#[doc(hidden)] fn capability_providers(&self) -> &'static dyn CapabilityProviders {{ &InstalledProviders }}\n}}\n/// What only the server's hooks are given: writes to the world.\npub trait ServerHost: Host + {server_supers} {{\n#[doc(hidden)] fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {{ None }}\n/// Runs `callback` inside one scoped transaction on this host, committing on `true` and aborting on `false` or unwind.\n/// Returns `Ok(true)` on commit and `Ok(false)` on callback abort. `Err` distinguishes a scope that could not open from a refused commit.\n/// Most callers use [`HostTransaction::transaction`], which wraps this in a typed `Result<T, TransactionError<E>>`.\nfn with_transaction_scope(&mut self, _callback: &mut dyn for<'loan> FnMut(&'loan mut dyn ServerHost, &'loan TransactionContext) -> bool) -> Result<bool, TransactionScopeError> {{ Err(TransactionScopeError::Unavailable) }}\n/// Runs `callback` inside one scoped transaction with a lent single-slot scratch [`ItemPlace`] initialised from `stack`, committing on `true` and aborting on `false` or unwind.\n/// Returns `Ok(Some(final_stack))` on commit, `Ok(None)` on abort, or a typed `Err` when opening or committing is refused or `stack` fails write validation.\n/// Most callers use [`HostTransaction::scratch_stack`], which wraps this in a typed `Result<(T, Option<ItemStack>), ScratchError<E>>`.\nfn with_scratch_stack_scope(&mut self, _stack: ItemStack, _callback: &mut dyn for<'loan> FnMut(&'loan mut dyn ServerHost, &'loan TransactionContext, &'loan ItemPlace) -> bool) -> Result<Option<Option<ItemStack>>, ScratchScopeError> {{ Err(ScratchScopeError::Transaction(TransactionScopeError::Unavailable)) }}\n/// Runs `callback` inside one scoped transaction with a lent two-slot scratch [`ItemPlace`] initialised with `stack` in its first slot, committing on `true` and aborting on `false` or unwind.\n/// Returns `Ok(Some((first, second)))` on commit, `Ok(None)` on abort, or a typed `Err` when opening or committing is refused or `stack` fails write validation.\n/// Most callers use [`HostTransaction::scratch_slots`], which wraps this in a typed `Result<(T, (Option<ItemStack>, Option<ItemStack>)), ScratchError<E>>`.\nfn with_scratch_slots_scope(&mut self, _stack: ItemStack, _callback: &mut dyn for<'loan> FnMut(&'loan mut dyn ServerHost, &'loan TransactionContext, &'loan ItemPlace) -> bool) -> Result<Option<(Option<ItemStack>, Option<ItemStack>)>, ScratchScopeError> {{ Err(ScratchScopeError::Transaction(TransactionScopeError::Unavailable)) }}\n/// Borrows the already-open innermost transaction without closing it or opening a new frame.\n/// Returns `Err(TransactionUnavailable)` if there is no transaction to borrow.\nfn with_current_transaction_scope(&mut self, _callback: &mut dyn for<'loan> FnMut(&'loan mut dyn ServerHost, &'loan TransactionContext)) -> Result<(), TransactionUnavailable> {{ Err(TransactionUnavailable) }}\n/// Whether `tx` names the innermost open transaction on this host (`None` matching when no transaction is open).\nfn transaction_matches(&self, tx: Option<&TransactionContext>) -> bool {{ tx.is_none() }}\n/// Enlists a mod-owned [`SnapshotJournal`] participant in the innermost open transaction.\n#[doc(hidden)] fn enlist_snapshot_journal(&mut self, _tx: &TransactionContext, _id: crate::__private::SnapshotJournalId, _capture: &mut dyn FnMut() -> crate::__private::SnapshotEntry) -> Result<(), InvalidTransactionContext> {{ Err(InvalidTransactionContext) }}\n}}\n/// What only the client's hooks are given: the client's own services.\npub trait ClientHost: Host + {client_supers} {{\n#[doc(hidden)] fn client_backend_mut(&mut self) -> Option<ClientBackendMutRef<'_>> {{ None }}\n}}\n{sides}#[doc(hidden)] pub trait Backend: {backend_supers} {{}}\n#[doc(hidden)] pub trait BackendMut: {backend_mut_supers} {{}}\n#[doc(hidden)] pub trait ClientBackendMut: {client_backend_mut_supers} {{}}\n{methods}"
+        "// @generated by cargo run -p xtask -- mod-api; do not edit.\nuse super::*;\n{imports}/// Services supplied by the game to trait mods.\n/// Each method's default panics with its name, so a test double implements only what its test calls; the game implements every one.\n/// The backend accessors are the exception: they default to None, so a double without a backend answers every handle's typed refusal, and `is_client_side` defaults to the server's.\n/// Its methods are declared by area in `host/<area>.rs`, except the side, which every host answers from what it is; `use mod_api::prelude::*` names every area trait.\npub trait Host: {host_supers} {{\n#[doc(hidden)] fn backend(&self) -> Option<BackendRef<'_>> {{ None }}\n#[doc(hidden)] fn capability_providers(&self) -> &'static dyn CapabilityProviders {{ &InstalledProviders }}\n/// Whether this host is the client's (`Level.isClientSide`): `true` on the client game, `false` on a server or by default.\nfn is_client_side(&self) -> bool {{ false }}\n}}\n/// What only the server's hooks are given: writes to the world.\npub trait ServerHost: Host + {server_supers} {{\n#[doc(hidden)] fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {{ None }}\n/// Runs `callback` inside one scoped transaction on this host, committing on `true` and aborting on `false` or unwind.\n/// Returns `Ok(true)` on commit and `Ok(false)` on callback abort. `Err` distinguishes a scope that could not open from a refused commit.\n/// Most callers use [`HostTransaction::transaction`], which wraps this in a typed `Result<T, TransactionError<E>>`.\nfn with_transaction_scope(&mut self, _callback: &mut dyn for<'loan> FnMut(&'loan mut dyn ServerHost, &'loan TransactionContext) -> bool) -> Result<bool, TransactionScopeError> {{ Err(TransactionScopeError::Unavailable) }}\n/// Runs `callback` inside one scoped transaction with a lent single-slot scratch [`ItemPlace`] initialised from `stack`, committing on `true` and aborting on `false` or unwind.\n/// Returns `Ok(Some(final_stack))` on commit, `Ok(None)` on abort, or a typed `Err` when opening or committing is refused or `stack` fails write validation.\n/// Most callers use [`HostTransaction::scratch_stack`], which wraps this in a typed `Result<(T, Option<ItemStack>), ScratchError<E>>`.\nfn with_scratch_stack_scope(&mut self, _stack: ItemStack, _callback: &mut dyn for<'loan> FnMut(&'loan mut dyn ServerHost, &'loan TransactionContext, &'loan ItemPlace) -> bool) -> Result<Option<Option<ItemStack>>, ScratchScopeError> {{ Err(ScratchScopeError::Transaction(TransactionScopeError::Unavailable)) }}\n/// Runs `callback` inside one scoped transaction with a lent two-slot scratch [`ItemPlace`] initialised with `stack` in its first slot, committing on `true` and aborting on `false` or unwind.\n/// Returns `Ok(Some((first, second)))` on commit, `Ok(None)` on abort, or a typed `Err` when opening or committing is refused or `stack` fails write validation.\n/// Most callers use [`HostTransaction::scratch_slots`], which wraps this in a typed `Result<(T, (Option<ItemStack>, Option<ItemStack>)), ScratchError<E>>`.\nfn with_scratch_slots_scope(&mut self, _stack: ItemStack, _callback: &mut dyn for<'loan> FnMut(&'loan mut dyn ServerHost, &'loan TransactionContext, &'loan ItemPlace) -> bool) -> Result<Option<(Option<ItemStack>, Option<ItemStack>)>, ScratchScopeError> {{ Err(ScratchScopeError::Transaction(TransactionScopeError::Unavailable)) }}\n/// Borrows the already-open innermost transaction without closing it or opening a new frame.\n/// Returns `Err(TransactionUnavailable)` if there is no transaction to borrow.\nfn with_current_transaction_scope(&mut self, _callback: &mut dyn for<'loan> FnMut(&'loan mut dyn ServerHost, &'loan TransactionContext)) -> Result<(), TransactionUnavailable> {{ Err(TransactionUnavailable) }}\n/// Whether `tx` names the innermost open transaction on this host (`None` matching when no transaction is open).\nfn transaction_matches(&self, tx: Option<&TransactionContext>) -> bool {{ tx.is_none() }}\n/// Enlists a mod-owned [`SnapshotJournal`] participant in the innermost open transaction.\n#[doc(hidden)] fn enlist_snapshot_journal(&mut self, _tx: &TransactionContext, _id: crate::__private::SnapshotJournalId, _capture: &mut dyn FnMut() -> crate::__private::SnapshotEntry) -> Result<(), InvalidTransactionContext> {{ Err(InvalidTransactionContext) }}\n}}\n/// What only the client's hooks are given: the client's own services.\npub trait ClientHost: Host + {client_supers} {{\n#[doc(hidden)] fn client_backend_mut(&mut self) -> Option<ClientBackendMutRef<'_>> {{ None }}\n}}\n{sides}#[doc(hidden)] pub trait Backend: {backend_supers} {{}}\n#[doc(hidden)] pub trait BackendMut: {backend_mut_supers} {{}}\n#[doc(hidden)] pub trait ClientBackendMut: {client_backend_mut_supers} {{}}\n{methods}"
     );
     syn::parse_file(&host).map_err(|e| format!("generated Host: {e}"))?;
     Ok(host)
@@ -2096,8 +2294,8 @@ fn goal_view(
                 let name = pat.ident.to_string();
                 match ty.as_str() {
                     "EntityRef" => Some(name),
-                    "LivingRef" | "PlayerRef" | "MobRef" | "ItemEntityRef" | "ExperienceOrbRef"
-                    | "MerchantRef" => Some(format!("{name}.entity()")),
+                    "LivingRef" | "PlayerBodyRef" | "MobRef" | "ItemEntityRef"
+                    | "ExperienceOrbRef" | "MerchantRef" => Some(format!("{name}.entity()")),
                     _ => None,
                 }
             })
@@ -2210,7 +2408,9 @@ mod tests {
             }));
             let generated = crate::gameplay::host_source(&root, package).unwrap();
             let generated: String = generated.chars().filter(|ch| !ch.is_whitespace()).collect();
-            assert!(generated.contains("::native_level_can_survive(self,level,pos,state)"));
+            assert!(
+                generated.contains("::native_level_can_survive(self.g,self.lp,level,pos,state)")
+            );
         }
     }
 
@@ -2245,19 +2445,84 @@ mod tests {
             // puts before a closing `>` or `)` when it breaks a list over lines.
             let generated: String = generated.chars().filter(|ch| !ch.is_whitespace()).collect();
             let generated = generated.replace(",>", ">").replace(",)", ")");
-            assert!(
-                generated.contains(&format!("{side}>::block_state_is_suffocating(self,state)"))
-            );
             assert!(generated.contains(&format!(
-                "{side}>::block_state_correct_tool_for_drops(self,"
+                "{side}>::block_state_is_suffocating(self.g,state)"
+            )));
+            assert!(generated.contains(&format!(
+                "{side}>::block_state_correct_tool_for_drops(self.g,"
             )));
             assert!(!generated.contains(&format!("{common}::block_state_is_suffocating(")));
             assert!(!generated.contains(&format!("{common}::block_state_correct_tool_for_drops(")));
             // A read of the game's own tables is unchanged.
             assert!(generated.contains(&format!(
-                "{common}::block_state_is_solid(&{common}::of(&self.common),state)"
+                "{common}::block_state_is_solid(&{common}::of(&self.g.common),state)"
             )));
         }
+    }
+
+    #[test]
+    fn host_callees_count_lent_view_and_turn_arguments() {
+        let callee = |route: Option<HostRoute>, turn: bool| {
+            let area = Area {
+                stem: "fixture".into(),
+                camel: "Fixture".into(),
+                tiers: BTreeMap::from([(
+                    Tier::ServerHost,
+                    vec![entry("fn read(&self, value: u32) -> u32;")],
+                )]),
+                tables: BTreeMap::new(),
+                server_only_tiers: BTreeSet::new(),
+                doc_hidden_tiers: BTreeSet::new(),
+            };
+            let mut routing = Routing::default();
+            let key = "FixtureServerHost::read";
+            if let Some(route) = route {
+                routing
+                    .host
+                    .entry(GameplayPackage::Server)
+                    .or_default()
+                    .insert(key.into(), route);
+            }
+            if turn {
+                routing
+                    .lp
+                    .entry(GameplayPackage::Server)
+                    .or_default()
+                    .insert(key.into());
+            }
+            let callees = host_callees(&[area], GameplayPackage::Server, &routing).unwrap();
+            let callee = callees.iter().find(|callee| callee.label == key).unwrap();
+            (callee.borrow, callee.arity)
+        };
+        assert_eq!(
+            callee(
+                Some(HostRoute {
+                    kind: RouteKind::Local,
+                    owner: "crate::game::ServerGame".into(),
+                    borrow: Borrow::Shared,
+                    by_view: false,
+                    lp: Borrow::Shared,
+                    view: false,
+                }),
+                false,
+            ),
+            (Borrow::Shared, 2)
+        );
+        assert_eq!(
+            callee(
+                Some(HostRoute {
+                    kind: RouteKind::Local,
+                    owner: "crate::game::ServerGame".into(),
+                    borrow: Borrow::Shared,
+                    by_view: true,
+                    lp: Borrow::None,
+                    view: false,
+                }),
+                false,
+            ),
+            (Borrow::None, 2)
+        );
+        assert_eq!(callee(None, true), (Borrow::Shared, 2));
     }
 
     fn entry(source: &str) -> Entry {

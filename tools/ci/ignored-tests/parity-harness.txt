@@ -53,9 +53,9 @@ sunrise-client-render gfx::entity_batch::tests::classic_translucent_item_quads_s
 sunrise-client-render gfx::oit_features::tests::oit_text_polygon_offset_depth_bias_matches_vanilla_26_3 tools/test_displays_parity.py harness
 sunrise-client-render hud::tests::atlas::packed_sprites_have_clamp_to_edge_padding_matching_vanilla_26_3 tools/test_displays_parity.py harness
 sunrise-client-render hud::tests::text::missing_glyph_quads_match_vanilla_26_3_witness tools/test_displays_parity.py harness
-sunrise-client-lib text_display::tests::non_unit_quaternion_blend_and_matrix_match_vanilla_26_3_bits tools/test_displays_parity.py harness
-sunrise-client-lib text_display::tests::negative_width_or_height_culling_box_matches_vanilla_26_3_bits tools/test_displays_parity.py harness
-sunrise-client-lib text_display::tests::billboard_matrix_matches_vanilla_26_3_bits tools/test_displays_parity.py harness
+sunrise-client-lib display_render::tests::non_unit_quaternion_blend_and_matrix_match_vanilla_26_3_bits tools/test_displays_parity.py harness
+sunrise-client-lib display_render::tests::negative_width_or_height_culling_box_matches_vanilla_26_3_bits tools/test_displays_parity.py harness
+sunrise-client-lib display_render::tests::billboard_matrix_matches_vanilla_26_3_bits tools/test_displays_parity.py harness
 sunrise-client cut_layout::game::client_side::text_displays::display_parity_tests::initial_start_min_value_and_duration_edge_cases_match_vanilla_26_3 tools/test_displays_parity.py harness
 sunrise-client cut_layout::game::client_side::text_displays::display_parity_tests::teleport_duration_unclamped_negative_same_target_and_rotation_match_vanilla_26_3 tools/test_displays_parity.py harness
 sunrise-client cut_layout::game::client_side::text_displays::display_parity_tests::display_shadow_respects_pre_tick_and_invisibility_flag_26_3 tools/test_displays_parity.py harness

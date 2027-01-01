@@ -103,7 +103,7 @@ pub trait LevelDimensionBackendMut {
     /// `LevelRef::portal_destination`, then the exit portal built by `PortalForcer.createPortal`
     /// (the spiral search, obsidian frame and the entry's axis) when none was found, with the
     /// `portal_create` hook told as for travel, which cannot veto it. Refused inside a transaction
-    /// (`InTransaction`): a built portal cannot be rolled back. Needs the chunks around the
+    /// (`Unsettled`): a built portal cannot be rolled back. Needs the chunks around the
     /// built exit loaded (`ChunksNotLoaded`); opens no level. `NoExit` when none was found and
     /// none could be built.
     fn level_find_or_create_portal_exit(

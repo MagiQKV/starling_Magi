@@ -1,9 +1,10 @@
 //! AI goals of native mod mob handles.
 use super::commands::Target;
+use super::native_mob_refs::{mob_body, mob_body_mut, mob_key};
 use super::native_namespaced_id::namespaced;
 use mod_api::{GoalSpec, MobFilter, MobGoalEntry, MobRef};
 use sunrise_sim::mobs::{
-    self, Species,
+    self, MobRows as _, Species,
     goals::{
         Avoid, AvoidEntity, BreathAir, Breed, ClimbOnTopOfPowderSnow, Cx, EatBlock, FleeSun, Float,
         FollowMob, FollowParent, Goal, HurtByTarget, LeapAtTarget, LookAtPlayer, MeleeAttack,
@@ -11,6 +12,7 @@ use sunrise_sim::mobs::{
     },
     nav::NavKind,
 };
+use sunrise_sim::store::key::EntityKey;
 
 /// The goal's kind id ([`GoalSpec::id`]) of a registered goal, by its
 /// internal name: the plain vanilla kinds map to their snake_case id, and a
@@ -60,30 +62,24 @@ impl crate::game::ServerGame<'_> {
     /// (`nearest_target`, `hurt_by_target`) go in through
     /// `add_target_goal`; both selectors take them, as vanilla's two
     /// selectors do.
-    pub fn mob_add_goal(&mut self, mob: MobRef, priority: i32, goal: &GoalSpec) -> bool {
-        let Some(Target::Mob(id)) = self.native_entity_target(mob.entity()) else {
+    pub fn mob_add_goal(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        mob: MobRef,
+        priority: i32,
+        goal: &GoalSpec,
+    ) -> bool {
+        let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        let Some((species, navigation)) = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == id)
-            .map(|m| (m.species(), m.ai.nav.kind))
+        let Some((species, navigation)) = mob_body(lp, id).map(|m| (m.species(), m.ai.nav.kind))
         else {
             return false;
         };
         let Some(goal) = self.boxed_goal(species, navigation, goal) else {
             return false;
         };
-        let Some(m) = self
-            .common
-            .entities
-            .mobs
-            .iter_mut()
-            .find(|m| m.core.id == id)
-        else {
+        let Some(m) = mob_body_mut(lp, id) else {
             return false;
         };
         m.ai.goals.add_boxed(priority, goal);
@@ -92,30 +88,24 @@ impl crate::game::ServerGame<'_> {
 
     /// `GoalSelector.addGoal` on the mob's target selector. The same rules
     /// as `add_goal`.
-    pub fn mob_add_target_goal(&mut self, mob: MobRef, priority: i32, goal: &GoalSpec) -> bool {
-        let Some(Target::Mob(id)) = self.native_entity_target(mob.entity()) else {
+    pub fn mob_add_target_goal(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        mob: MobRef,
+        priority: i32,
+        goal: &GoalSpec,
+    ) -> bool {
+        let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return false;
         };
-        let Some((species, navigation)) = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == id)
-            .map(|m| (m.species(), m.ai.nav.kind))
+        let Some((species, navigation)) = mob_body(lp, id).map(|m| (m.species(), m.ai.nav.kind))
         else {
             return false;
         };
         let Some(goal) = self.boxed_goal(species, navigation, goal) else {
             return false;
         };
-        let Some(m) = self
-            .common
-            .entities
-            .mobs
-            .iter_mut()
-            .find(|m| m.core.id == id)
-        else {
+        let Some(m) = mob_body_mut(lp, id) else {
             return false;
         };
         m.ai.targets.add_boxed(priority, goal);
@@ -128,47 +118,47 @@ impl crate::game::ServerGame<'_> {
     /// unavailable mob, a client, and the dragon. Nothing in a mob's tick
     /// resolves, as its copy is held out there: add what a mod needs in
     /// `entity_join`, which fires for a loaded chunk's mobs too.
-    pub(in crate::game) fn mob_remove_goal(&mut self, mob: MobRef, id: &str) -> Option<usize> {
-        let Some(Target::Mob(entity)) = self.native_entity_target(mob.entity()) else {
+    pub(in crate::game) fn mob_remove_goal(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        mob: MobRef,
+        id: &str,
+    ) -> Option<usize> {
+        let Some(Target::Mob(entity)) = self.native_entity_target(lp, mob.entity()) else {
             return None;
         };
-        let index = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .position(|m| m.core.id == entity)?;
-        Some(self.remove_from_selector(index, id, false))
+        let key = mob_key(lp, entity)?;
+        self.remove_from_selector(lp, key, id, false)
     }
 
     /// `GoalSelector.removeGoal` on the target selector, by kind, as
     /// `remove_goal` does on the goal selector.
     pub(in crate::game) fn mob_remove_target_goal(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         mob: MobRef,
         id: &str,
     ) -> Option<usize> {
-        let Some(Target::Mob(entity)) = self.native_entity_target(mob.entity()) else {
+        let Some(Target::Mob(entity)) = self.native_entity_target(lp, mob.entity()) else {
             return None;
         };
-        let index = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .position(|m| m.core.id == entity)?;
-        Some(self.remove_from_selector(index, id, true))
+        let key = mob_key(lp, entity)?;
+        self.remove_from_selector(lp, key, id, true)
     }
 
     /// `GoalSelector.getRunningGoals` read wider: every goal of the goal
     /// selector as a `MobGoalEntry` (the priority, the kind id and
     /// whether it runs), in registration order. None for a stale or
     /// unavailable mob, a client, and the dragon.
-    pub(in crate::game) fn mob_goals(&self, mob: MobRef) -> Option<Vec<MobGoalEntry>> {
-        let Some(Target::Mob(id)) = self.native_entity_target(mob.entity()) else {
+    pub(in crate::game) fn mob_goals(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        mob: MobRef,
+    ) -> Option<Vec<MobGoalEntry>> {
+        let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return None;
         };
-        let m = self.common.entities.mobs.iter().find(|m| m.core.id == id)?;
+        let m = mob_body(lp, id)?;
         Some(
             m.ai.goals
                 .entries()
@@ -183,11 +173,15 @@ impl crate::game::ServerGame<'_> {
 
     /// Every goal of the target selector, as `goals` reads the goal
     /// selector's.
-    pub(in crate::game) fn mob_target_goals(&self, mob: MobRef) -> Option<Vec<MobGoalEntry>> {
-        let Some(Target::Mob(id)) = self.native_entity_target(mob.entity()) else {
+    pub(in crate::game) fn mob_target_goals(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        mob: MobRef,
+    ) -> Option<Vec<MobGoalEntry>> {
+        let Some(Target::Mob(id)) = self.native_entity_target(lp, mob.entity()) else {
             return None;
         };
-        let m = self.common.entities.mobs.iter().find(|m| m.core.id == id)?;
+        let m = mob_body(lp, id)?;
         Some(
             m.ai.targets
                 .entries()
@@ -200,73 +194,90 @@ impl crate::game::ServerGame<'_> {
         )
     }
 
-    /// One `removeGoal` pass over the mob's selector: the mob list comes
-    /// out, as the mob tick takes it, so the goal's `stop` sees the world
-    /// the tick's `Cx` sees; no hook fires in between. The events a stop
-    /// makes land as any tick's do.
-    fn remove_from_selector(&mut self, index: usize, id: &str, targets: bool) -> usize {
-        let snapshot: Vec<_> = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .map(|m| {
-                sunrise_gameplay_common::game::creatures::seen(
-                    m,
-                    self.common.level.player_uuid,
-                    self.items(),
+    /// Runs `removeGoal` with lent mob rows so `stop` sees tick `Cx`; returns `None` if random is lent.
+    fn remove_from_selector(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        id: &str,
+        targets: bool,
+    ) -> Option<usize> {
+        let snapshot: Vec<_> = {
+            let lv = &lp.common.lv;
+            let rides = self.mob_rides(lp);
+            lv.bodies
+                .mobs
+                .iter()
+                .filter_map(|(key, m)| {
+                    let base = lv.store.base(key)?;
+                    let synced = sunrise_sim::mobs::mob_synced_ref(&lv.store, key)?;
+                    Some(m.seen(
+                        base,
+                        synced,
+                        &rides,
+                        self.common.level.player_uuid,
+                        self.items(),
+                    ))
+                })
+                .collect()
+        };
+        let (removed, events) = self.with_lent_mobs(lp, |game, lp, mobs| {
+            let pos = mobs.row(key)?.base.position();
+            let mut lent = sunrise_sim::health::LentLevel::take(&mut lp.common.lv.world).ok()?;
+            let mob_at = crate::game::server_side::ServerAtRef {
+                g: &*game,
+                lp: &*lp,
+            };
+            let mut w = mob_at.mob_world_base(&snapshot);
+            w.difficulty = game
+                .common
+                .local_difficulty(&lp.common, [pos.x, pos.y, pos.z]);
+            let mut events = Vec::new();
+            let removed = {
+                let mut level = sunrise_sim::health::DamageLevel::lent(
+                    &lp.common.lv.world,
+                    game.common.level_data.game_time,
+                    game.common.pack.assets.registry,
+                    &mut lent,
+                    Some(world_items!(game)),
+                    Some(&game.common.pack.block_registries),
+                    &game.common.damage_hooks,
+                    server_damage_tags!(game),
+                    w.rides,
                 )
-            })
-            .collect();
-        let (removed, events) = self.with_lifted_mobs(
-            sunrise_sim::join_seq::RestoreOrder::SurvivorsFirst,
-            |game, mobs| {
-                #[cfg(any(test, feature = "test-support"))]
-                crate::game::server_side::entity_server::taken_pass_tests::after_take(game);
-                let mut lent = sunrise_sim::health::LentLevel::take(&mut game.common.world);
-                let mut w = game.mob_world_base(&snapshot);
-                let pos = mobs[index].core.position;
-                w.difficulty = game.common.local_difficulty([pos.x, pos.y, pos.z]);
-                let mut events = Vec::new();
-                let removed = {
-                    let mut level = sunrise_sim::health::DamageLevel::lent(
-                        &game.common.world,
-                        game.common.pack.assets.registry,
-                        &mut lent,
-                        Some(world_items!(game)),
-                        Some(&game.common.pack.block_registries),
-                        &game.common.damage_hooks,
-                    )
-                    .with_variants(world_variants!(game))
-                    .with_mob_uuids(&game.common.persist.uuids)
-                    .with_reads(crate::game::server_side::entity_server::hit_reads_of!(game));
-                    let m = &mut mobs[index];
+                .with_clocks(game.common.ui.clocks.loot_values())
+                .with_variants(world_variants!(game))
+                .with_reads(crate::game::server_side::entity_server::hit_reads_of!(lp; game));
+                let removed = mobs.row_mut(key).map(|t| {
                     let mut selector = if targets {
-                        std::mem::take(&mut m.ai.targets)
+                        std::mem::take(&mut t.mob.ai.targets)
                     } else {
-                        std::mem::take(&mut m.ai.goals)
+                        std::mem::take(&mut t.mob.ai.goals)
                     };
                     let mut cx = Cx {
                         w: &w,
                         level: &mut level,
                         events: &mut events,
+                        base: t.base,
+                        synced: t.synced,
                     };
-                    let removed = selector.remove_all(|g| goal_id(g.name()) == id, m, &mut cx);
+                    let removed = selector.remove_all(|g| goal_id(g.name()) == id, t.mob, &mut cx);
                     if targets {
-                        mobs[index].ai.targets = selector;
+                        t.mob.ai.targets = selector;
                     } else {
-                        mobs[index].ai.goals = selector;
+                        t.mob.ai.goals = selector;
                     }
-                    mobs::apply_brain_events(mobs, &mut level, &mut events, 0, &w.teams);
                     removed
-                };
-                drop(w);
-                lent.give_back(&mut game.common.world);
-                (removed, events)
-            },
-        );
-        self.handle_mob_events(events).ok();
-        removed
+                });
+                mobs::apply_brain_events(mobs, &mut level, &mut events, 0, w.teams);
+                removed
+            };
+            drop(w);
+            lent.give_back(&mut lp.common.lv.world).ok()?;
+            Some((removed?, events))
+        })?;
+        self.handle_mob_events(lp, events).ok();
+        Some(removed)
     }
 
     /// The goal `goal` names, built as the species code builds it, for a

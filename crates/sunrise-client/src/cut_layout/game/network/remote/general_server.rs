@@ -90,22 +90,23 @@ pub(crate) mod tests {
         ];
         mod_platform::testing::with_mods(mods.into(), || {
             with_client_game(|game| {
-                let mut pipe = logged_in(game);
+                game.with_here(|game, lp| {
+                let mut pipe = logged_in(game, lp);
                 // A closer non-pickable row meets the ray too; the pickable row behind it
                 // is immediately visible and pickable upon spawn without any attachment_sync.
-                game.handle_packet(spawn(40, "mymod:missile", [0.5, 66.5, 1.2]))
+                game.handle_packet(lp, spawn(40, "mymod:missile", [0.5, 66.5, 1.2]))
                     .unwrap();
                 assert_eq!(
-                    game.entity(40).unwrap().piston_push_reaction(game),
+                    game.entity(lp, 40).unwrap().piston_push_reaction(&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }),
                     Ok(Some(mod_api::PushReaction::IgnoreEntity))
                 );
-                game.handle_packet(spawn(42, PACKAGE, AT)).unwrap();
-                game.refresh_client_pick(1.0);
+                game.handle_packet(lp, spawn(42, PACKAGE, AT)).unwrap();
+                game.refresh_client_pick(lp, 1.0);
                 assert!(
-                    matches!(game.stored_client_pick(), Some(mod_api::CrosshairTarget::Entity { entity, .. }) if entity.id() == 42)
+                    matches!(game.stored_client_pick(lp), Some(mod_api::CrosshairTarget::Entity { entity, .. }) if entity.id() == mod_api::EntityId::new(42).unwrap())
                 );
-                game.remote_use(mod_api::InteractionAttempt::Press);
-                game.remote_start_attack();
+                game.remote_use(lp, mod_api::InteractionAttempt::Press);
+                game.remote_start_attack(lp);
                 let packets: Vec<_> = sent(&mut pipe)
                     .into_iter()
                     .filter_map(|packet| match packet {
@@ -120,93 +121,111 @@ pub(crate) mod tests {
                     [(Event::ClientUse, 42, PACKAGE.into())]
                 );
             });
+            });
             calls.lock().unwrap().clear();
             with_game(|game| {
-                let record = GeneralEntityRecord {
-                    position: AT,
-                    velocity: [0.0; 3],
-                    rotation: [0.0; 2],
-                    owner: None,
-                    custom_name: None,
-                    custom_name_visible: false,
-                    base: Default::default(),
-                    on_ground: false,
-                    fall_distance: 0.0,
-                    uuid: [1, 0, 0, 4],
-                    envelope: GeneralTypeEnvelope {
-                        type_key: PACKAGE.into(),
-                        payload_version: 1,
-                        payload_bytes: Vec::new(),
-                    },
-                    passengers: Vec::new(),
-                };
-                game.load_listed(PACKAGE, None, None, record.to_tag())
+                game.with_turn(|game, lp| {
+                    let record = GeneralEntityRecord {
+                        position: AT,
+                        velocity: [0.0; 3],
+                        rotation: [0.0; 2],
+                        owner: None,
+                        custom_name: None,
+                        custom_name_visible: false,
+                        base: Default::default(),
+                        on_ground: false,
+                        fall_distance: 0.0,
+                        uuid: [1, 0, 0, 4],
+                        envelope: GeneralTypeEnvelope {
+                            type_key: PACKAGE.into(),
+                            payload_version: 1,
+                            payload_bytes: Vec::new(),
+                        },
+                        passengers: Vec::new(),
+                    };
+                    game.load_listed(lp, PACKAGE, None, None, record.to_tag())
+                        .unwrap();
+                    let (row, _) = lp.common.lv.bodies.general.iter().next().unwrap();
+                    let id = lp.common.lv.store.base(row).unwrap().id.get() as i32;
+                    add_guest(game, lp);
+                    let at = Vec3::new(0.5, 65.0, 0.5);
+                    let mut body = PlayerMotion::new(game.motion, at);
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .update(0, |guest| {
+                            guest.load_timeout = 0;
+                            body.entity_id = guest.entity_id;
+                        });
+                    let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                    let mut parts = game.server.players.get_mut(key).unwrap().body_parts();
+                    parts.seed(at.components());
+                    parts.body.install(|_| Box::new(body));
+                    assert_eq!(
+                        game.guest_interact(lp, 1, 0, id, Hand::Main, [0.0, 1.65, -0.25]),
+                        Ok(true)
+                    );
+                    // The named row is still in packet range, but a fresh ray can't see it.
+                    if !lp.common.lv.world.chunks.contains_key(&(0, 0)) {
+                        lp.common
+                            .lv
+                            .world
+                            .chunks
+                            .insert((0, 0), Chunk::empty(0, 0).into());
+                    }
+                    let stone = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:stone")
+                        .unwrap();
+                    lp.common.lv.world.set(0, 65, 1, stone).unwrap();
+                    lp.common.lv.world.set(0, 66, 1, stone).unwrap();
+                    game.as_player(lp, 1, |_, lp| lp.pl.attack_ticks = 20)
+                        .unwrap();
+                    assert_eq!(
+                        game.guest_attack(lp, 1, 0, id),
+                        Ok(false),
+                        "an unclaimed hit cannot hurt a plain row"
+                    );
+                    assert_eq!(game.as_player(lp, 1, |_, lp| lp.pl.attack_ticks), Some(0));
+                    let live = lp
+                        .common
+                        .lv
+                        .store
+                        .by_id(mod_api::EntityId::new(id as u32).unwrap())
+                        .and_then(|entity| entity.entity_key());
+                    assert!(live.is_some_and(|key| lp.common.lv.bodies.general.get(key).is_some()));
+                    game.as_player(lp, 1, |_guest, lp| {
+                        lp.common.pl.player.as_mut().unwrap().position.z = -64.5
+                    })
                     .unwrap();
-                let id = game.entities.general.rows[0].core.id as i32;
-                add_guest(game);
-                let at = Vec3::new(0.5, 65.0, 0.5);
-                let mut body = PlayerMotion::new(game.motion, at);
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |guest| {
-                        guest.position = at.components();
-                        guest.load_timeout = 0;
-                        body.entity_id = guest.entity_id;
-                        guest.motion = Some(Box::new(body));
-                    });
-                game.reset_entity_residency();
-                assert_eq!(
-                    game.guest_interact(1, 0, id, Hand::Main, [0.0, 1.65, -0.25]),
-                    Ok(true)
-                );
-                // The named row is still in packet range, but a fresh ray can't see it.
-                if !game.world.chunks.contains_key(&(0, 0)) {
-                    game.world.chunks.insert((0, 0), Chunk::empty(0, 0).into());
-                }
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                game.world.set(0, 65, 1, stone).unwrap();
-                game.world.set(0, 66, 1, stone).unwrap();
-                game.as_guest(1, |guest| guest.server.attack_ticks = 20)
-                    .unwrap();
-                assert_eq!(
-                    game.guest_attack(1, 0, id),
-                    Ok(false),
-                    "an unclaimed hit cannot hurt a plain row"
-                );
-                assert_eq!(game.as_guest(1, |guest| guest.server.attack_ticks), Some(0));
-                assert!(game.entities.general.row(id as u32).is_some());
-                game.as_guest(1, |guest| guest.player.as_mut().unwrap().position.z = -64.5)
-                    .unwrap();
-                let too_far = Err(mod_api::ActionRefused::OutOfReach);
-                assert_eq!(
-                    game.guest_interact(1, 0, id, Hand::Main, [0.0, 1.65, -0.25]),
-                    too_far
-                );
-                assert_eq!(game.guest_attack(1, 0, id), too_far);
-                assert_eq!(
-                    *calls.lock().unwrap(),
-                    [
-                        (Event::ServerUse, id, PACKAGE.into()),
-                        (Event::Attack, id, PACKAGE.into())
-                    ]
-                );
-                game.persist.removals.push(
-                    sunrise_gameplay_common::game::commands_common::Target::General(id as u32),
-                );
-                assert_eq!(
-                    game.guest_attack(1, 0, id),
-                    Err(mod_api::ActionRefused::InvalidTarget),
-                    "the aim fallback must not recover a pending removal"
-                );
+                    let too_far = Err(mod_api::ActionRefused::OutOfReach);
+                    assert_eq!(
+                        game.guest_interact(lp, 1, 0, id, Hand::Main, [0.0, 1.65, -0.25]),
+                        too_far
+                    );
+                    assert_eq!(game.guest_attack(lp, 1, 0, id), too_far);
+                    assert_eq!(
+                        *calls.lock().unwrap(),
+                        [
+                            (Event::ServerUse, id, PACKAGE.into()),
+                            (Event::Attack, id, PACKAGE.into())
+                        ]
+                    );
+                    lp.common.lv.persist.push_removal(
+                        sunrise_gameplay_common::game::commands_common::Target::General(id as u32),
+                        None,
+                    );
+                    assert_eq!(
+                        game.guest_attack(lp, 1, 0, id),
+                        Err(mod_api::ActionRefused::InvalidTarget),
+                        "the aim fallback must not recover a pending removal"
+                    );
+                });
             });
         });
     }

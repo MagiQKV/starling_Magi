@@ -23,26 +23,21 @@ fn matches_effect(stored: &str, effect: &Identifier) -> bool {
 impl ServerGame<'_> {
     fn post_effects_target(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         player: PlayerRef,
     ) -> Result<PostEffectsTarget, PlayerWorldRefusal> {
         if !self.is_logical_server() {
             return Err(PlayerWorldRefusal::Client);
         }
-        if self.common.native_lifecycle.epoch() != Some(player.entity().epoch()) {
-            return Err(PlayerWorldRefusal::Stale);
-        }
-        if let Some(host) = self.server.lan.as_ref() {
-            if let Some(index) = host
-                .hub
-                .guests
-                .identity_index(player.uuid(), player.entity().id())
+        let key = self
+            .server_player_key(lp, player)
+            .ok_or(PlayerWorldRefusal::Stale)?;
+        if self.server.lan.is_some() {
+            if let Some(guest) = self.player_key_row(key)
+                && ((guest.joined() && guest.participates_online())
+                    || (guest.placed && guest.is_fake()))
             {
-                let guest = &host.hub.guests[index];
-                if (guest.joined() && guest.participates_online())
-                    || (guest.placed && guest.is_fake())
-                {
-                    return Ok(PostEffectsTarget::Guest(guest.conn));
-                }
+                return Ok(PostEffectsTarget::Guest(guest.conn));
             }
             return Err(PlayerWorldRefusal::Stale);
         }
@@ -53,11 +48,10 @@ impl ServerGame<'_> {
                 .player_uuid
                 .map(sunrise_sim::lan::playerdata::ints_uuid)
                 == Some(player.uuid())
-            && self
-                .common
-                .player
-                .as_ref()
-                .is_some_and(|body| body.entity_id as u32 == player.entity().id())
+            && lp.common.pl.player.as_ref().is_some_and(|body| {
+                self.server_player_body(lp, player)
+                    .is_some_and(|handle| body.entity_id as u32 == handle.id().get())
+            })
         {
             return Ok(PostEffectsTarget::Local);
         }
@@ -66,22 +60,33 @@ impl ServerGame<'_> {
 
     fn edit_player_post_effects(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         edit: impl FnOnce(&mut Vec<String>) -> bool,
     ) -> Result<bool, PlayerWorldRefusal> {
-        match self.post_effects_target(player)? {
-            PostEffectsTarget::Guest(conn) => self
-                .server
-                .lan
-                .as_mut()
-                .and_then(|host| {
-                    host.hub.update_guest(conn, |guest| {
-                        let changed = edit(&mut guest.post_effects);
-                        guest.post_effects_dirty |= changed;
-                        changed
-                    })
-                })
-                .ok_or(PlayerWorldRefusal::Stale),
+        match self.post_effects_target(lp, player)? {
+            PostEffectsTarget::Guest(conn) => {
+                use sunrise_sim::lan::PlayerProgress as _;
+                let host = self.server.lan.as_mut().ok_or(PlayerWorldRefusal::Stale)?;
+                let key = host
+                    .hub
+                    .guest(conn)
+                    .ok_or(PlayerWorldRefusal::Stale)?
+                    .player;
+                let mut players = crate::game::server_side::players::ServerPlayers::new(
+                    &mut self.server.players,
+                    &mut lp.common.pl,
+                    &mut lp.pl,
+                );
+                let progress = players
+                    .progress_parts(key)
+                    .ok_or(PlayerWorldRefusal::Stale)?;
+                let changed = edit(&mut progress.data.post_effects);
+                host.hub
+                    .update_guest(conn, |guest| guest.post_effects_dirty |= changed)
+                    .ok_or(PlayerWorldRefusal::Stale)?;
+                Ok(changed)
+            }
             PostEffectsTarget::Local => Ok(edit(&mut self.server.cmds.0.post_effects)),
         }
     }
@@ -89,19 +94,32 @@ impl ServerGame<'_> {
     /// `ServerPlayer.getPostEffects`: ordered active post effects on this server player.
     pub(in crate::game) fn player_post_effects(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         player: PlayerRef,
     ) -> Result<Vec<Identifier>, PlayerWorldRefusal> {
-        let list = match self.post_effects_target(player)? {
+        let list = match self.post_effects_target(lp, player)? {
             PostEffectsTarget::Guest(conn) => {
-                &self
+                use sunrise_sim::lan::PlayerProgress as _;
+                let key = self
                     .server
                     .lan
                     .as_ref()
                     .and_then(|host| host.hub.guest(conn))
                     .ok_or(PlayerWorldRefusal::Stale)?
+                    .player;
+                let players = crate::game::server_side::players::ServerPlayersRef::new(
+                    &self.server.players,
+                    &lp.common.pl,
+                    &lp.pl,
+                );
+                players
+                    .progress_view(key)
+                    .ok_or(PlayerWorldRefusal::Stale)?
+                    .data
                     .post_effects
+                    .clone()
             }
-            PostEffectsTarget::Local => &self.server.cmds.0.post_effects,
+            PostEffectsTarget::Local => self.server.cmds.0.post_effects.clone(),
         };
         Ok(list
             .iter()
@@ -112,10 +130,11 @@ impl ServerGame<'_> {
     /// `ServerPlayer.addPostEffect`: appends `effect` if absent and marks dirty for sync.
     pub(in crate::game) fn player_add_post_effect(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         effect: &Identifier,
     ) -> Result<bool, PlayerWorldRefusal> {
-        self.edit_player_post_effects(player, |list| {
+        self.edit_player_post_effects(lp, player, |list| {
             if list.iter().any(|entry| matches_effect(entry, effect)) {
                 false
             } else {
@@ -128,10 +147,11 @@ impl ServerGame<'_> {
     /// `ServerPlayer.removePostEffect`: removes `effect` if present and marks dirty for sync.
     pub(in crate::game) fn player_remove_post_effect(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         effect: &Identifier,
     ) -> Result<bool, PlayerWorldRefusal> {
-        self.edit_player_post_effects(player, |list| {
+        self.edit_player_post_effects(lp, player, |list| {
             let Some(pos) = list.iter().position(|entry| matches_effect(entry, effect)) else {
                 return false;
             };
@@ -143,9 +163,10 @@ impl ServerGame<'_> {
     /// `ServerPlayer.clearPostEffects`: clears all active post effects and marks dirty for sync.
     pub(in crate::game) fn player_clear_post_effects(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
     ) -> Result<bool, PlayerWorldRefusal> {
-        self.edit_player_post_effects(player, |list| {
+        self.edit_player_post_effects(lp, player, |list| {
             if list.is_empty() {
                 false
             } else {

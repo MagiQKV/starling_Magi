@@ -1,16 +1,14 @@
 //! The game owns mod callback dispatch; the world owns the placement seam.
 use mod_api::__private::RegisteredBlockEntityTransform;
-use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock},
-};
+use std::sync::{Arc, LazyLock};
 use sunrise_core::nbt::{Compound, JavaString, Tag};
+use sunrise_level::fast_hash::FxHashMap;
 use sunrise_world::{
     registry::BlockRegistry,
     worldgen::structure::{Mirror, Rotation},
 };
 
-struct Adapter(HashMap<JavaString, RegisteredBlockEntityTransform>);
+struct Adapter(FxHashMap<JavaString, RegisteredBlockEntityTransform>); // LOOKUP
 
 impl sunrise_world::worldgen::structure::block_entity_transform::BlockEntityTransform for Adapter {
     fn transform(
@@ -76,7 +74,7 @@ pub fn prepare(registry: &BlockRegistry) {
     if registry.structure_block_entity_transform.get().is_some() {
         return;
     }
-    let steps: HashMap<_, _> = mod_api::__private::block_entity_transforms()
+    let steps: FxHashMap<_, _> = mod_api::__private::block_entity_transforms() // LOOKUP
         .into_iter()
         .map(|(id, step)| (JavaString::from(id.as_str()), step))
         .collect();

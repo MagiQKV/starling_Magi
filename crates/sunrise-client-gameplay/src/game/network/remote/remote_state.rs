@@ -30,7 +30,7 @@ impl Remote {
     /// The server's synchronized `minecraft:timeline` registry and bound `minecraft:timeline`
     /// tags, decoded for client `Environment` construction.
     pub(in crate::game) fn synced_timelines(&self) -> sunrise_level::environment::TimelineTable {
-        let mut timelines = std::collections::BTreeMap::new();
+        let mut timelines = std::collections::BTreeMap::new(); // LOOKUP
         if let Some(entries) = self.registries.registries.get("minecraft:timeline") {
             for (name, data) in entries {
                 let Some(tag) = data else {
@@ -47,7 +47,7 @@ impl Remote {
                 }
             }
         }
-        let mut tags = std::collections::BTreeMap::new();
+        let mut tags = std::collections::BTreeMap::new(); // LOOKUP
         if let Some(tag_map) = self.registries.tags.get("minecraft:timeline") {
             for (tag, ids) in tag_map {
                 let members = ids
@@ -72,17 +72,6 @@ impl Remote {
         client_has_level(self.logged_in, self.reconfiguring)
     }
 
-    /// An entity the server added to this client level: its type
-    /// (`minecraft:text_display`) and its position as last sent.
-    pub fn tracked_entity(&self, id: i32) -> Option<(&str, [f64; 3])> {
-        if let Some(row) = self.general.rows.get(&id) {
-            return Some((row.kind(), row.position));
-        }
-        self.entities
-            .get(&id)
-            .map(|t| (t.kind.as_str(), t.position))
-    }
-
     /// A player entity's profile name: the one it was created with, else its
     /// player-list entry's (an entity the list named after it spawned).
     pub(in crate::game) fn level_player_name(&self, id: i32, uuid: &u128) -> Option<&str> {
@@ -101,27 +90,5 @@ impl Remote {
     pub(in crate::game) fn player_uuid(&self, id: u32) -> Option<u128> {
         let uuid = *self.level_players.get(&(id as i32))?;
         (uuid != self.profile).then_some(uuid)
-    }
-
-    /// The client's synced Entity shared flag 0, including the local player.
-    pub(in crate::game) fn entity_on_fire(&self, id: i32) -> Option<bool> {
-        if id == self.entity_id {
-            Some(self.own_on_fire)
-        } else {
-            self.entities.get(&id).map(|t| t.on_fire)
-        }
-    }
-    pub(in crate::game) fn tracked_fire_immunity(&self, id: i32) -> Option<bool> {
-        Some(self.entities.get(&id)?.mod_fire_immune)
-    }
-    pub(in crate::game) fn set_tracked_fire_immunity(&mut self, id: i32, immune: bool) -> bool {
-        self.entities.get_mut(&id).is_some_and(|entity| {
-            entity.mod_fire_immune = immune;
-            true
-        })
-    }
-    /// The kind and last sent position of a tracked server entity.
-    pub fn tracked(&self, id: i32) -> Option<(&str, [f64; 3])> {
-        self.entities.get(&id).map(|t| (&*t.kind, t.position))
     }
 }

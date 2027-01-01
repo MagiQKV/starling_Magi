@@ -3,15 +3,58 @@
 //! buttons, payment slots, the result slot's `onTake`, villager experience and
 //! level-ups with new offers from the next trade set.
 use crate::game::ServerGame;
-use sunrise_game_data::text::Text;
+use crate::game::server_side::creatures_server::borrowed_tick::{mob_read, mob_synced_ref};
 use sunrise_gameplay_common::game::stations_common::{Kind, Station};
 use sunrise_gameplay_common::game::trading_common::MerchantState;
 use sunrise_items::{items::ItemStack, random_sequences::RandomSequences};
+use sunrise_sim::entity_nbt::decode_custom_name_text;
 use sunrise_sim::merchant::{self, MerchantOffer, TradeContext, TradeFeedback};
 use sunrise_sim::mobs::{
-    Mob, Species,
+    Mob, MobEvent, Species,
     villager::{self, VILLAGER_TYPES},
 };
+use sunrise_sim::store::{base::EntityBase, key::EntityKey, occupant::ServerOccupant};
+
+/// The key of the mob that wire id `id` names in the level in place.
+pub(in crate::game) fn mob_key(
+    lp: &crate::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<EntityKey> {
+    let ServerOccupant::Entity(key) = lp.common.lv.store.by_id(mod_api::EntityId::new(id)?)? else {
+        return None;
+    };
+    lp.common.lv.bodies.mobs.get(key).map(|_| key)
+}
+
+/// The mob stored under `key` with its base row.
+pub(in crate::game) fn mob_body(
+    lp: &crate::game::server_side::ServerTurn,
+    key: EntityKey,
+) -> Option<(&Mob, &EntityBase)> {
+    let lv = &lp.common.lv;
+    Some((lv.bodies.mobs.get(key)?, lv.store.base(key)?))
+}
+
+/// The mob that wire id `id` names, with its base row.
+pub(in crate::game) fn mob_ref(
+    lp: &crate::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<(&Mob, &EntityBase)> {
+    mob_body(lp, mob_key(lp, id)?)
+}
+
+fn unhappy_events(lp: &mut crate::game::server_side::ServerTurn, key: EntityKey) -> Vec<MobEvent> {
+    let lv = &mut lp.common.lv;
+    let mut events = Vec::new();
+    if let (Some(m), Some(base), Some(synced)) = (
+        lv.bodies.mobs.get_mut(key),
+        lv.store.base(key),
+        mob_synced_ref(&lv.store, key),
+    ) {
+        villager::set_unhappy(m, base, synced, &mut events);
+    }
+    events
+}
 
 /// `ExplorationMapFunction` in the game world: the nearest structure of the
 /// tag through the generator's `/locate`, a new map centred on it with its
@@ -98,18 +141,49 @@ impl merchant::MapMaker for GameMaps<'_> {
 }
 
 /// The world's `data/minecraft/random_sequences.dat`.
+#[cfg(test)]
 pub(in crate::game::server_side) fn random_sequences_file(
-    world_root: &std::path::Path,
+    world: &std::path::Path,
 ) -> std::path::PathBuf {
-    world_root.join("data/minecraft/random_sequences.dat")
+    world.join("data/minecraft/random_sequences.dat")
+}
+/// The relative path of `data/minecraft/random_sequences.dat`.
+pub(in crate::game::server_side) fn random_sequences_rel() -> sunrise_sim::save::root::RelPath {
+    sunrise_sim::save::root::RelPath::saved_data("random_sequences")
+        .expect("static random_sequences path")
+}
+/// Reads `RandomSequences` through a bound world root's reader fence, treating settled corrupt NBT as absent.
+pub(in crate::game::server_side) fn read_random_sequences_bound(
+    root: &sunrise_sim::save::root::RootHandle,
+) -> std::result::Result<RandomSequences, sunrise_sim::save::root::RootReadError> {
+    let data = root.read_saved_data_with_policy(
+        &random_sequences_rel(),
+        sunrise_sim::save::root::SavedDataReadPolicy::OptionalCorruptAsMissing,
+    )?;
+    Ok(data
+        .map(|d| RandomSequences::from_nbt(&d))
+        .unwrap_or_else(RandomSequences::new_dirty))
+}
+/// Publishes dirty `RandomSequences` through a bound world root's ownership log.
+pub(in crate::game::server_side) fn write_random_sequences_bound(
+    root: &sunrise_sim::save::root::RootHandle,
+    data: &mut RandomSequences,
+) {
+    let Some(data) = data.take_dirty_nbt() else {
+        return;
+    };
+    if let Err(e) = root.write_saved_data(&random_sequences_rel(), data) {
+        log::warn!("the villager random sequences were not written: {e}");
+    }
 }
 /// `RandomSequences` as opening the world reads it. A world with no file gets new data,
 /// which `MinecraftServer`'s `savedDataStorage.computeIfAbsent(RandomSequences.TYPE)` stores
 /// dirty (`SavedDataStorage.set`): its first save writes it.
+#[cfg(test)]
 pub(in crate::game::server_side) fn read_random_sequences(
-    world_root: &std::path::Path,
+    world: &std::path::Path,
 ) -> RandomSequences {
-    sunrise_sim::save::read_dat(&random_sequences_file(world_root))
+    sunrise_sim::save::read_dat(&random_sequences_file(world))
         .and_then(|t| t.get("data").cloned())
         .map(|d| RandomSequences::from_nbt(&d))
         .unwrap_or_else(RandomSequences::new_dirty)
@@ -117,8 +191,9 @@ pub(in crate::game::server_side) fn read_random_sequences(
 /// `SavedDataStorage.saveAndJoin` for `RandomSequences`: written only while dirty, with
 /// whatever it holds then, so the emptied map and the salt a `/random reset *` left reach
 /// the file after a draw, and not without one.
+#[cfg(test)]
 pub(in crate::game::server_side) fn write_random_sequences(
-    world_root: &std::path::Path,
+    world: &std::path::Path,
     data: &mut RandomSequences,
 ) {
     let Some(data) = data.take_dirty_nbt() else {
@@ -131,7 +206,7 @@ pub(in crate::game::server_side) fn write_random_sequences(
             sunrise_core::nbt::Tag::Int(sunrise_world::DATA_VERSION),
         ),
     ]);
-    if let Err(e) = sunrise_sim::save::write_dat(&random_sequences_file(world_root), tag) {
+    if let Err(e) = sunrise_sim::save::write_dat(&random_sequences_file(world), tag) {
         log::warn!("the villager random sequences were not written: {e}");
     }
 }
@@ -139,14 +214,17 @@ pub(in crate::game::server_side) fn write_random_sequences(
 impl ServerGame<'_> {
     /// `RandomSequences` as `random_sequences.dat` (not on a server's guest).
     pub(in crate::game::server_side) fn save_random_sequences(&mut self) {
-        if self.common.is_logical_server() {
-            write_random_sequences(&self.server.world_root, &mut self.server.rand_sequences);
+        if self.common.is_logical_server()
+            && let Ok(root) = self.server.session.0.root()
+        {
+            write_random_sequences_bound(root, &mut self.server.rand_sequences);
         }
     }
     /// `AbstractVillager.addOffersFromTradeSet` with the world's random
     /// sequence of the set, at the merchant's position.
     pub(in crate::game::server_side) fn offers_from_set(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         set: &str,
         variant: &str,
         origin: [f64; 3],
@@ -162,7 +240,7 @@ impl ServerGame<'_> {
         let next_map = self.peek_map_id();
         let tag = |t: &str| self.structure_tag(t);
         let maps = GameMaps {
-            terrain: self.common.end.locator(),
+            terrain: lp.common.lv.end.locator(),
             structure_tag: &tag,
             made: Default::default(),
             next_id: std::cell::Cell::new(next_map),
@@ -180,38 +258,41 @@ impl ServerGame<'_> {
             .offers_from_set(&ctx, set, &mut random);
         let made = maps.made.into_inner();
         self.server.rand_sequences.give_back(sequence, random);
-        self.register_exploration_maps(made);
+        self.register_exploration_maps(lp, made);
         offers
     }
     /// `AbstractVillager.getOffers`: generated on first use.
-    pub fn ensure_offers(&mut self, index: usize) {
-        let species = self.common.entities.mobs[index].species();
+    pub fn ensure_offers(&mut self, lp: &mut crate::game::server_side::ServerTurn, key: EntityKey) {
+        let Some((m, base)) = mob_body(lp, key) else {
+            return;
+        };
+        let species = m.species();
         if species == Species::Villager
             && self
                 .stations()
                 .professions
-                .state_index(&self.common.entities.mobs[index].extra.profession)
+                .state_index(&m.extra.profession)
                 .is_none()
         {
             return;
         }
-        let unset = self.common.entities.mobs[index]
-            .extra
-            .trade
-            .as_ref()
-            .is_none_or(|t| t.unset);
+        let unset = m.extra.trade.as_ref().is_none_or(|t| t.unset);
         if unset {
-            self.journal_merchant_mob(self.common.entities.mobs[index].core.id);
-            let m = &self.common.entities.mobs[index];
+            self.journal_merchant_mob(lp, base.id.get());
+            let Some((m, base)) = mob_body(lp, key) else {
+                return;
+            };
             let variant = format!(
                 "minecraft:{}",
                 VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()]
             );
-            let origin = [m.core.position.x, m.core.position.y, m.core.position.z];
+            let at = base.position();
+            let origin = [at.x, at.y, at.z];
             let offers = if species == Species::WanderingTrader {
                 let mut v = Vec::new();
                 for set in ["buying", "uncommon", "common"] {
                     v.extend(self.offers_from_set(
+                        lp,
                         &format!("minecraft:wandering_trader/{set}"),
                         &variant,
                         origin,
@@ -223,28 +304,36 @@ impl ServerGame<'_> {
                 let level = m.extra.villager_level.max(1);
                 let set = self.stations().trades.set_for(&profession, level);
                 if self.stations().trades.sets.contains_key(&set) {
-                    self.offers_from_set(&set, &variant, origin)
+                    self.offers_from_set(lp, &set, &variant, origin)
                 } else {
                     Vec::new()
                 }
             };
-            let trade = self.common.entities.mobs[index]
-                .extra
-                .trade
-                .get_or_insert_default();
+            let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
+                return;
+            };
+            let trade = m.extra.trade.get_or_insert_default();
             trade.offers = offers;
             trade.unset = false;
         }
     }
     /// `Villager.mobInteract` / `WanderingTrader.mobInteract`: shake the
     /// head without offers, else open the trading screen.
-    pub fn interact_trader(&mut self, index: usize, item: &str) -> sunrise_game_data::Result<bool> {
-        let m = &self.common.entities.mobs[index];
+    pub fn interact_trader(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        item: &str,
+    ) -> sunrise_game_data::Result<bool> {
+        let Some(read) = mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key) else {
+            return Ok(false);
+        };
+        let m = read.mob;
         let species = m.species();
         if !matches!(species, Species::Villager | Species::WanderingTrader)
-            || !m.alive()
+            || !read.synced.alive()
             || item == "minecraft:villager_spawn_egg"
-            || self.common.station.is_some()
+            || lp.common.pl.station.is_some()
             || m.extra.flag2
             || (species == Species::Villager && villager::sleeping(m))
         {
@@ -256,9 +345,8 @@ impl ServerGame<'_> {
             if species == Species::WanderingTrader {
                 return Ok(false);
             }
-            let mut events = Vec::new();
-            villager::set_unhappy(&mut self.common.entities.mobs[index], &mut events);
-            self.handle_mob_events(events)?;
+            let events = unhappy_events(lp, key);
+            self.handle_mob_events(lp, events)?;
             return Ok(true);
         }
         let unresolved = species == Species::Villager
@@ -267,21 +355,22 @@ impl ServerGame<'_> {
                 .professions
                 .state_index(&m.extra.profession)
                 .is_none();
-        self.award_custom_stat("talked_to_villager", 1);
+        self.award_custom_stat(lp, "talked_to_villager", 1);
         if unresolved {
-            let mut events = Vec::new();
-            villager::set_unhappy(&mut self.common.entities.mobs[index], &mut events);
-            self.handle_mob_events(events)?;
+            let events = unhappy_events(lp, key);
+            self.handle_mob_events(lp, events)?;
             return Ok(true);
         }
-        self.ensure_offers(index);
-        let m = &self.common.entities.mobs[index];
+        self.ensure_offers(lp, key);
+        let Some(read) = mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key) else {
+            return Ok(false);
+        };
+        let (m, base) = (read.mob, read.base);
         let trade = m.extra.trade.as_deref().cloned().unwrap_or_default();
         if trade.offers.is_empty() {
             if species == Species::Villager {
-                let mut events = Vec::new();
-                villager::set_unhappy(&mut self.common.entities.mobs[index], &mut events);
-                self.handle_mob_events(events)?;
+                let events = unhappy_events(lp, key);
+                self.handle_mob_events(lp, events)?;
             }
             return Ok(true);
         }
@@ -304,19 +393,24 @@ impl ServerGame<'_> {
             "minecraft:{}",
             VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()]
         );
-        session.take_mob_clock(m);
-        session.origin = [m.core.position.x, m.core.position.y, m.core.position.z];
+        let ridden = m.rider.is_some()
+            || lp
+                .common
+                .lv
+                .store
+                .riding()
+                .first_passenger(ServerOccupant::Entity(key))
+                .is_some();
+        session.take_mob_clock(m, ridden);
+        let at = base.position();
+        session.origin = [at.x, at.y, at.z];
         let (id, name) = (
-            m.core.id,
-            m.custom_name.as_ref().map(|plain| {
-                m.custom_name_text
-                    .clone()
-                    .unwrap_or_else(|| Text::literal(plain))
-            }),
+            base.id.get(),
+            read.synced.custom_name().and_then(decode_custom_name_text),
         );
         if villager {
-            session.reputation = self.villager_reputation(id);
-            session.hero = self.hero_amplifier();
+            session.reputation = self.villager_reputation(lp, id);
+            session.hero = self.hero_amplifier(lp);
             for seq in merchant::Session::sequences_needed(
                 &self.stations().trades,
                 &session.profession,
@@ -334,33 +428,36 @@ impl ServerGame<'_> {
         // setTradingPlayer: a wandering trader stands still while trading, a
         // villager's brain follows and looks at the player
         // (LookAndFollowTradingPlayerSink).
-        self.common.entities.mobs[index].extra.flag2 = true;
-        self.open_merchant_state_server(MerchantState {
-            session: Box::new(session),
-            scroll: 0,
-            dragging: false,
-            focused: None,
-            mob: Some(id),
-            name,
-        });
+        if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
+            m.extra.flag2 = true;
+        }
+        self.open_merchant_state_server(
+            lp,
+            MerchantState {
+                session: Box::new(session),
+                scroll: 0,
+                dragging: false,
+                focused: None,
+                mob: Some(id),
+                name,
+            },
+        );
         Ok(true)
     }
     /// `Villager.setTradingPlayer(null)`: the session goes back to the mob
     /// (special prices stay as they were), the borrowed sequences to the world.
-    pub fn merchant_closed(&mut self, state: &mut MerchantState) {
+    pub fn merchant_closed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        state: &mut MerchantState,
+    ) {
         let session = &mut state.session;
         for (id, r) in std::mem::take(&mut session.sequences) {
             self.server.rand_sequences.give_back(id, r);
         }
         let Some(id) = state.mob else { return };
         let professions = self.stations().professions.clone();
-        let Some(m) = self
-            .common
-            .entities
-            .mobs
-            .iter_mut()
-            .find(|m| m.core.id == id)
-        else {
+        let Some(m) = mob_key(lp, id).and_then(|key| lp.common.lv.bodies.mobs.get_mut(key)) else {
             return;
         };
         m.extra.flag2 = false;
@@ -378,7 +475,13 @@ impl ServerGame<'_> {
     }
     /// Opens a merchant menu without a mob (sunrise-ctl `trade`).
     #[allow(dead_code)]
-    pub(in crate::game) fn open_merchant(&mut self, profession: &str, variant: &str, level: i32) {
+    pub(in crate::game) fn open_merchant(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        profession: &str,
+        variant: &str,
+        level: i32,
+    ) {
         let profession = if profession.contains(':') {
             profession.to_owned()
         } else {
@@ -386,15 +489,16 @@ impl ServerGame<'_> {
         };
         let variant = format!("minecraft:{}", variant.trim_start_matches("minecraft:"));
         let level = level.clamp(1, 5);
-        let origin = self
+        let origin = lp
             .common
+            .pl
             .player
             .as_ref()
             .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
         let mut offers = Vec::new();
         for l in 1..=level {
             let set = self.stations().trades.set_for(&profession, l);
-            offers.extend(self.offers_from_set(&set, &variant, origin));
+            offers.extend(self.offers_from_set(lp, &set, &variant, origin));
         }
         let mut session = merchant::Session::new(offers, true);
         session.profession = profession;
@@ -402,17 +506,21 @@ impl ServerGame<'_> {
         session.level = level;
         session.xp = merchant::min_xp(level);
         session.origin = origin;
-        self.open_merchant_state_server(MerchantState {
-            session: Box::new(session),
-            scroll: 0,
-            dragging: false,
-            focused: None,
-            mob: None,
-            name: None,
-        });
+        self.open_merchant_state_server(
+            lp,
+            MerchantState {
+                session: Box::new(session),
+                scroll: 0,
+                dragging: false,
+                focused: None,
+                mob: None,
+                name: None,
+            },
+        );
     }
     pub(in crate::game::server_side) fn open_merchant_state_server(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         state: MerchantState,
     ) {
         assert!(
@@ -421,39 +529,47 @@ impl ServerGame<'_> {
         );
         let mut s = Station::new_kind(Kind::Merchant, [0, 0, 0]);
         s.merchant = Some(Box::new(state));
-        self.common.station = Some(s);
-        self.server_set_acting_use(false);
+        lp.common.pl.station = Some(s);
+        self.server_set_acting_use(lp, false);
     }
     /// The trading mob's random before a menu click (it ticks meanwhile).
-    pub(in crate::game) fn merchant_sync_in(session: &mut merchant::Session, mob: Option<&Mob>) {
-        if let Some(m) = mob {
-            session.take_mob_clock(m);
-            session.origin = [m.core.position.x, m.core.position.y, m.core.position.z];
+    pub(in crate::game) fn merchant_sync_in(
+        session: &mut merchant::Session,
+        mob: Option<(&Mob, &EntityBase)>,
+        ridden: bool,
+    ) {
+        if let Some((m, base)) = mob {
+            session.take_mob_clock(m, m.rider.is_some() || ridden);
+            let at = base.position();
+            session.origin = [at.x, at.y, at.z];
         }
     }
     /// After a menu click: the session back to the station, its random to
     /// the mob, and what it did (orbs, level-ups, the yes/no voice).
     #[allow(dead_code)]
-    pub(in crate::game) fn merchant_sync_out(&mut self, session: Box<merchant::Session>) {
-        let mob = self
+    pub(in crate::game) fn merchant_sync_out(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        session: Box<merchant::Session>,
+    ) {
+        let mob = lp
             .common
+            .pl
             .station
             .as_ref()
             .and_then(|s| s.merchant.as_ref())
             .and_then(|m| m.mob);
-        if mob
-            .and_then(|id| self.common.entities.mobs.iter().find(|m| m.core.id == id))
-            .is_some_and(|m| {
-                m.species() == Species::Villager
-                    && self
-                        .stations()
-                        .professions
-                        .state_index(&m.extra.profession)
-                        .is_none()
-            })
-        {
-            if let Some(m) = self
+        if mob.and_then(|id| mob_ref(lp, id)).is_some_and(|(m, _)| {
+            m.species() == Species::Villager
+                && self
+                    .stations()
+                    .professions
+                    .state_index(&m.extra.profession)
+                    .is_none()
+        }) {
+            if let Some(m) = lp
                 .common
+                .pl
                 .station
                 .as_mut()
                 .and_then(|s| s.merchant.as_mut())
@@ -462,10 +578,11 @@ impl ServerGame<'_> {
             }
             return;
         }
-        let (mut session, traded) = self.merchant_apply(session, mob, TradeFeedback::Current);
-        self.merchant_traded(mob, &mut session.offers, &traded);
-        if let Some(m) = self
+        let (mut session, traded) = self.merchant_apply(lp, session, mob, TradeFeedback::Current);
+        self.merchant_traded(lp, mob, &mut session.offers, &traded);
+        if let Some(m) = lp
             .common
+            .pl
             .station
             .as_mut()
             .and_then(|s| s.merchant.as_mut())
@@ -477,6 +594,7 @@ impl ServerGame<'_> {
     /// with the index of the offer of each trade made, for `merchant_traded`.
     pub(in crate::game::server_side) fn merchant_apply(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         session: Box<merchant::Session>,
         mob: Option<u32>,
         feedback: TradeFeedback,
@@ -486,18 +604,17 @@ impl ServerGame<'_> {
         let mut traded = Vec::new();
         let (villager, origin) = (session.villager, session.origin);
         if let Some(id) = mob {
-            self.journal_merchant_mob(id);
+            self.journal_merchant_mob(lp, id);
         }
-        let mut silent = false;
-        if let Some(m) = mob.and_then(|id| {
-            self.common
-                .entities
-                .mobs
-                .iter_mut()
-                .find(|m| m.core.id == id)
-        }) {
+        let silent = mob
+            .and_then(|id| mob_key(lp, id))
+            .and_then(|key| mob_synced_ref(&lp.common.lv.store, key))
+            .is_some_and(|s| s.silent());
+        if let Some(m) = mob
+            .and_then(|id| mob_key(lp, id))
+            .and_then(|key| lp.common.lv.bodies.mobs.get_mut(key))
+        {
             session.give_mob_clock(m);
-            silent = m.silent;
             if villager {
                 m.extra.villager_level = session.level.max(1);
             }
@@ -510,11 +627,12 @@ impl ServerGame<'_> {
             match e {
                 merchant::Event::OffersRefreshed => {}
                 merchant::Event::Orb(v) => {
-                    self.merchant_orb([origin[0], origin[1] + 0.5, origin[2]], v as u32)
+                    self.merchant_orb(lp, [origin[0], origin[1] + 0.5, origin[2]], v as u32)
                 }
                 merchant::Event::LevelUp(_) => {
                     if let Some(id) = mob {
                         let _ = self.add_mob_effect(
+                            lp,
                             id,
                             sunrise_level::effects::EffectInstance::new("regeneration", 200, 0),
                             None,
@@ -522,7 +640,9 @@ impl ServerGame<'_> {
                     }
                 }
                 merchant::Event::TradeUpdated(yes, pitch) => {
-                    self.merchant_trade_feedback(villager, yes, origin, pitch, feedback, silent);
+                    self.merchant_trade_feedback(
+                        lp, villager, yes, origin, pitch, feedback, silent,
+                    );
                 }
                 merchant::Event::Traded(index, _offer) => {
                     traded.push(index);
@@ -533,7 +653,7 @@ impl ServerGame<'_> {
                     } else {
                         "minecraft:entity.wandering_trader.yes"
                     };
-                    self.merchant_sound(sound, origin, 1.0);
+                    self.merchant_sound(lp, sound, origin, 1.0);
                 }
             }
         }
@@ -544,6 +664,7 @@ impl ServerGame<'_> {
     /// broadcast before the hit continues to its offers and damage.
     pub(in crate::game::server_side) fn merchant_trade_feedback(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         villager: bool,
         yes: bool,
         at: [f64; 3],
@@ -560,13 +681,14 @@ impl ServerGame<'_> {
         if matches!(feedback, TradeFeedback::AtHurt(_)) && !self.merchant_take_active() {
             if !silent {
                 self.play_immediate_level_sound(
+                    lp,
                     sunrise_gameplay_common::game::level_sounds_common::LevelSound::new(
                         sound, at, 1.0, pitch,
                     ),
                 );
             }
         } else {
-            self.merchant_sound(sound, at, pitch);
+            self.merchant_sound(lp, sound, at, pitch);
         }
     }
     /// `MerchantResultSlot.onTake` for each trade made (`traded` indices into
@@ -576,6 +698,7 @@ impl ServerGame<'_> {
     /// may change the live offer (Bukkit's `PlayerTradeEvent#getTrade`).
     pub(in crate::game::server_side) fn merchant_traded(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         mob: Option<u32>,
         offers: &mut [MerchantOffer],
         traded: &[usize],
@@ -584,18 +707,13 @@ impl ServerGame<'_> {
             let Some(offer) = offers.get_mut(*index) else {
                 continue;
             };
-            self.record_merchant_trade(mob, &offer.result);
+            self.record_merchant_trade(lp, mob, &offer.result);
             // TradeWithVillagerEvent: on the server, in the player's turn.
-            if let (Some(id), Some(_)) = (mob, self.server.lan_acting)
-                && let Some(kind) = self
-                    .common
-                    .entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.core.id == id)
-                    .map(sunrise_gameplay_common::game::native_hooks::mob_kind)
+            if let (Some(id), Some(_)) = (mob, self.server.players.actor_conn())
+                && let Some(kind) = mob_ref(lp, id)
+                    .map(|(m, _)| sunrise_gameplay_common::game::native_hooks::mob_kind(m))
             {
-                let _ = self.native_trade_with_villager(id, &kind, offer);
+                let _ = self.native_trade_with_villager(lp, id, &kind, offer);
             }
         }
     }
@@ -603,29 +721,32 @@ impl ServerGame<'_> {
     /// The completed trade's criterion and statistic, before its collect hook.
     pub(in crate::game::server_side) fn record_merchant_trade(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         mob: Option<u32>,
         result: &sunrise_items::items::ItemStack,
     ) {
-        self.award_custom_stat("traded_with_villager", 1);
+        self.award_custom_stat(lp, "traded_with_villager", 1);
         if let Some(id) = mob {
-            self.journal_merchant_mob(id);
-            self.villager_trade_pending(id);
-            if let Some(villager) = self
-                .common
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == id)
-                .map(|m| self.mob_entity(m))
+            self.journal_merchant_mob(lp, id);
+            self.villager_trade_pending(lp, id);
+            if let Some(key) = mob_key(lp, id)
+                && let Some((m, base)) = mob_body(lp, key)
+                && let Some(synced) = mob_synced_ref(&lp.common.lv.store, key)
             {
-                self.trigger_trade(&villager, result);
+                let villager = self.mob_entity(lp, m, base, synced);
+                self.trigger_trade(lp, &villager, result);
             }
         }
     }
     #[allow(dead_code)]
-    pub(in crate::game) fn merchant_scroll(&mut self, d: f32) -> bool {
-        let Some(m) = self
+    pub(in crate::game) fn merchant_scroll(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        d: f32,
+    ) -> bool {
+        let Some(m) = lp
             .common
+            .pl
             .station
             .as_mut()
             .and_then(|s| s.merchant.as_mut())
@@ -668,6 +789,101 @@ pub(in crate::game) mod tests {
         assert_eq!(scrolled(3, 5, 2.5), 0, "a two-and-a-half notch event");
         assert_eq!(scrolled(0, 5, 1.0), 0, "clamped at the top");
         assert_eq!(scrolled(5, 5, -1.0), 5, "clamped at the bottom");
+    }
+
+    #[test]
+    fn bound_random_sequences_publish_through_ownership_log() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-bound-random-sequences-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ownership = sunrise_sim::save::ownership_log::WorldOwnership::open(&dir)
+            .unwrap()
+            .shared();
+        let root = sunrise_sim::save::root::RootHandle::bound(dir.clone(), ownership.clone());
+        let mut data = RandomSequences::new_dirty();
+        let _ =
+            sunrise_core::random::RandomSource::next_int_bound(data.get("minecraft:test", 42), 100);
+        write_random_sequences_bound(&root, &mut data);
+        let outcomes = ownership.lock().unwrap().drain_outcomes();
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            sunrise_sim::save::ownership::WriteOutcome::Durable {
+                file: sunrise_sim::save::ownership::SaveFile::Data(rel),
+                ..
+            } if rel.as_ref() == "data/minecraft/random_sequences.dat"
+        )));
+        let reopened = read_random_sequences_bound(&root).unwrap();
+        assert_eq!(reopened.ids(), ["minecraft:test"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bound_random_sequences_recovers_corrupt_when_settled_and_refuses_closed_or_undecided() {
+        use sunrise_sim::save::ownership::{
+            CommitId, Generation, Location, LogEntry, PreservedPath, PublishIntent, RecordGen,
+        };
+        use sunrise_sim::save::ownership_log::{OwnershipLog, WorldLayout, WorldOwnership};
+        use sunrise_sim::save::root::{RootHandle, RootReadError};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = random_sequences_file(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not valid nbt").unwrap();
+
+        let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+        let root = RootHandle::bound(dir.path().to_path_buf(), ownership);
+        let mut recovered = read_random_sequences_bound(&root).unwrap();
+        assert!(recovered.ids().is_empty());
+        assert!(recovered.take_dirty_nbt().is_some());
+
+        root.retire().unwrap();
+        assert!(matches!(
+            read_random_sequences_bound(&root),
+            Err(RootReadError::Closed(_))
+        ));
+        drop(root);
+
+        let layout = WorldLayout::new(dir.path());
+        let data_file = layout.data_file(&path).unwrap();
+        let prev_path = path.with_file_name("random_sequences.dat.prev.1");
+        let tmp_path = path.with_file_name("random_sequences.dat.tmp.1");
+        let (mut log, _) = OwnershipLog::open(&layout.log_path()).unwrap();
+        log.append(&[LogEntry::Intent(PublishIntent {
+            id: CommitId(1),
+            target: RecordGen {
+                file: data_file,
+                seq: 1,
+            },
+            old: Generation {
+                at: Location::File {
+                    path: PreservedPath(prev_path),
+                },
+                digest: [0x11; 16],
+                len: 4,
+            },
+            prepared: Generation {
+                at: Location::File {
+                    path: PreservedPath(tmp_path),
+                },
+                digest: [0x22; 16],
+                len: 4,
+            },
+            receives: Default::default(),
+            retires: Default::default(),
+            holds: Default::default(),
+        })])
+        .unwrap();
+        drop(log);
+
+        let undecided_ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+        let undecided_root = RootHandle::bound(dir.path().to_path_buf(), undecided_ownership);
+        assert!(matches!(
+            read_random_sequences_bound(&undecided_root),
+            Err(RootReadError::Undecided { .. })
+        ));
     }
 }
 

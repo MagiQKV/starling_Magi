@@ -35,20 +35,27 @@ fn a_farmland_part_answers_fertility_and_hydration() {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         // A client's copy of the level: no part is asked.
         with_client_game(|game| {
-            let (fertile_asked, farmland_asked, ..) = ask(game);
-            assert!(!fertile_asked && !farmland_asked);
+            game.with_here(|game, lp| {
+                let (fertile_asked, farmland_asked, ..) = ask(game, lp);
+                assert!(!fertile_asked && !farmland_asked);
+            });
         });
         // A server: the farmland's part answers, stone has none.
         with_game(|game| {
-            assert_eq!(
-                ask(game),
-                (true, true, false, true, Some(true), Some(false))
-            );
+            game.with_turn(|game, lp| {
+                assert_eq!(
+                    ask(game, lp),
+                    (true, true, false, true, Some(true), Some(false))
+                );
+            });
         });
     });
 }
 
-fn ask<'g>(game: &mut impl SideGame<'g>) -> (bool, bool, bool, bool, Option<bool>, Option<bool>) {
+fn ask<'g, S: SideGame<'g>>(
+    game: &mut S,
+    lp: &mut sunrise_gameplay_common::game::Turn<S::TurnSide>,
+) -> (bool, bool, bool, bool, Option<bool>, Option<bool>) {
     let registry = game.common().pack.assets.registry;
     let dry = registry.default_state("minecraft:farmland").unwrap();
     let stone = registry.default_state("minecraft:stone").unwrap();
@@ -63,7 +70,7 @@ fn ask<'g>(game: &mut impl SideGame<'g>) -> (bool, bool, bool, bool, Option<bool
         .behaviours()
         .fluid(registry.default_state("minecraft:water").unwrap());
     let (pos, at) = (BlockPos::new(0, 64, 0), BlockPos::new(2, 64, 0));
-    game.with_level(|_, level, _| {
+    game.with_level(lp, |_, level, _| {
         let mut fertile = false;
         level.before_is_fertile(dry, pos, &mut fertile);
         let hydrated = |fluid| {

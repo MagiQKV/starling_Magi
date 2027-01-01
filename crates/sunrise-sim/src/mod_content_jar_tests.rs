@@ -441,7 +441,13 @@ fn assets_only_mod_skips_table_rebuild_and_serves_its_assets() {
         "base tables must stay linked rather than rewritten"
     );
 
-    // Passive assets are still resolved and readable from the mod's source.
+    // Passive assets are readable from `source()` while `data()` stays restricted to `data/`.
+    fixture.write("base/pack.mcmeta", r#"{"pack":{"pack_format":61}}"#);
+    fixture.write("base/assets/minecraft/lang/en_us.json", "{}");
+    fixture.write(
+        "base/data/minecraft/tags/block/base.json",
+        r#"{"values":[]}"#,
+    );
     let resources = super::super::resolved_server_resources(
         &base,
         root,
@@ -457,6 +463,24 @@ fn assets_only_mod_skips_table_rebuild_and_serves_its_assets() {
             .unwrap(),
         r#"{"lang_only.greeting":"Hello"}"#
     );
+    assert!(!resources.data().contains("pack.mcmeta"));
+    assert!(
+        !resources
+            .data()
+            .contains("assets/minecraft/lang/en_us.json")
+    );
+    assert!(
+        resources
+            .data()
+            .contains("data/minecraft/tags/block/base.json")
+    );
+    let data_listed = resources.data().list("");
+    assert!(data_listed.iter().all(|name| name.starts_with("data/")));
+    assert!(
+        data_listed
+            .iter()
+            .any(|name| name == "data/minecraft/tags/block/base.json")
+    );
 
     // Empty inventory with an assets-only mod returns the base root directly.
     let direct = super::super::resource_root(
@@ -468,6 +492,48 @@ fn assets_only_mod_skips_table_rebuild_and_serves_its_assets() {
     )
     .unwrap();
     assert_eq!(direct, base);
+
+    // `code_only_stamp` changes with inventory and base resources, not passive asset bytes.
+    let s1 = super::super::code_only_stamp(&base, &inventory).unwrap();
+    let other_inv = EnabledMods::new([
+        ("lang_only".into(), Side::Client),
+        ("other".into(), Side::Client),
+    ]);
+    let s2 = super::super::code_only_stamp(&base, &other_inv).unwrap();
+    assert_ne!(s1, s2, "inventory change must rotate code_only_stamp");
+    fixture.write(
+        "lang_only/assets/lang_only/lang/en_us.json",
+        r#"{"lang_only.greeting":"Updated"}"#,
+    );
+    let s3 = super::super::code_only_stamp(&base, &inventory).unwrap();
+    assert_eq!(
+        s1, s3,
+        "passive asset edits must not rotate code_only_stamp (read live from mod source)"
+    );
+    fs::write(
+        base.join("sunrise-resources.json"),
+        r#"{"version":"26.3-b"}"#,
+    )
+    .unwrap();
+    let s4 = super::super::code_only_stamp(&base, &inventory).unwrap();
+    assert_ne!(
+        s1, s4,
+        "base resource manifest change must rotate code_only_stamp"
+    );
+    fs::write(base.join("items.json"), r#"{"items":{"replaced":true}}"#).unwrap();
+    let s5 = super::super::code_only_stamp(&base, &inventory).unwrap();
+    assert_ne!(
+        s4, s5,
+        "replacing a mirrored base table with an unchanged manifest must rotate code_only_stamp"
+    );
+
+    assert!(!super::super::needs_known_components(&lang_mod.content));
+    fixture.write(
+        "lang_only/data/lang_only/sunrise/item/coin.json",
+        r#"{"template":"minecraft:iron_ingot"}"#,
+    );
+    let with_item = Content::read(&mod_dir, &pkg.manifest).unwrap();
+    assert!(super::super::needs_known_components(&with_item));
 }
 
 /// A biome modifier a code mod declares applies over the content root with no data pack at

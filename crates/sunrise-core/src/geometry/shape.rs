@@ -7,7 +7,9 @@ use std::sync::{Arc, OnceLock};
 mod create;
 mod face;
 mod join;
+mod rotate;
 pub use join::ShapeOp;
+pub use rotate::ShapeRotation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShapeError {
@@ -134,7 +136,8 @@ impl VoxelShape {
             c.is_empty()
                 || c.len() > 1_048_577
                 || c.iter().any(|v| v.is_nan())
-                || c.windows(2).any(|p| p[0] >= p[1])
+                || c.windows(2)
+                    .any(|p| p[0] > p[1] || (p[0] == p[1] && !p[0].is_finite()))
         }) {
             return Err(ShapeError::InvalidCoordinates);
         }
@@ -194,7 +197,7 @@ impl VoxelShape {
     pub fn block() -> Self {
         Self::block_ref().clone()
     }
-    fn block_ref() -> &'static Self {
+    pub(crate) fn block_ref() -> &'static Self {
         static BLOCK: OnceLock<VoxelShape> = OnceLock::new();
         BLOCK.get_or_init(|| Self::from_cube([1, 1, 1], &[true]).expect("valid unit cube"))
     }
@@ -461,9 +464,15 @@ impl VoxelShape {
         let p_start = self.find_index(p, aabb.min(p) + COLLISION_EPSILON).max(0);
         let p_end = (self.find_index(p, aabb.max(p) - COLLISION_EPSILON) + 1)
             .min(self.sizes[p as usize] as i32);
+        if p_start >= p_end {
+            return amount;
+        }
         let q_start = self.find_index(q, aabb.min(q) + COLLISION_EPSILON).max(0);
         let q_end = (self.find_index(q, aabb.max(q) - COLLISION_EPSILON) + 1)
             .min(self.sizes[q as usize] as i32);
+        if q_start >= q_end {
+            return amount;
+        }
         let occupied_layer = |layer| {
             (p_start..p_end).any(|u| {
                 (q_start..q_end).any(|v| {
@@ -492,6 +501,101 @@ impl VoxelShape {
             for layer in (0..start).rev() {
                 if occupied_layer(layer) {
                     let distance = self.coords[i][layer as usize + 1] - aabb.min(axis);
+                    return if distance <= COLLISION_EPSILON {
+                        java_max(amount, distance)
+                    } else {
+                        amount
+                    };
+                }
+            }
+        }
+        amount
+    }
+    /// Exact equivalent of
+    /// `self.moved(offset).join_is_not_empty(&VoxelShape::from_box(aabb)?, ShapeOp::AND)`
+    /// using the streaming axis merger without translating or allocating shapes.
+    pub fn intersects_aabb_at(&self, offset: Vec3, aabb: Aabb) -> Result<bool, ShapeError> {
+        self.intersects_aabb_with_offset(Some(offset), aabb)
+    }
+    /// Exact equivalent of
+    /// `self.join_is_not_empty(&VoxelShape::from_box(aabb)?, ShapeOp::AND)`
+    /// using the streaming axis merger without allocating shapes.
+    pub fn intersects_aabb(&self, aabb: Aabb) -> Result<bool, ShapeError> {
+        self.intersects_aabb_with_offset(None, aabb)
+    }
+    fn find_index_at(&self, axis: Axis, offset: f64, value: f64) -> i32 {
+        let coords = &self.coords[axis as usize];
+        let mut start = 0;
+        let mut end = coords.len();
+        while start < end {
+            let middle = (start + end) / 2;
+            if value < coords[middle] + offset {
+                end = middle;
+            } else {
+                start = middle + 1;
+            }
+        }
+        start as i32 - 1
+    }
+    /// Bit-exact equivalent of `self.moved(offset).collide(axis, aabb, amount)`
+    /// without allocating a translated [`VoxelShape`].
+    pub fn collide_at(&self, offset: Vec3, axis: Axis, aabb: Aabb, amount: f64) -> f64 {
+        if self.is_empty() {
+            return amount;
+        }
+        if amount.abs() < COLLISION_EPSILON {
+            return 0.0;
+        }
+        let i = axis as usize;
+        let p = Axis::ALL[(i + 1) % 3];
+        let q = Axis::ALL[(i + 2) % 3];
+        let p_off = offset.component(p);
+        let q_off = offset.component(q);
+        let i_off = offset.component(axis);
+        let p_start = self
+            .find_index_at(p, p_off, aabb.min(p) + COLLISION_EPSILON)
+            .max(0);
+        let p_end = (self.find_index_at(p, p_off, aabb.max(p) - COLLISION_EPSILON) + 1)
+            .min(self.sizes[p as usize] as i32);
+        if p_start >= p_end {
+            return amount;
+        }
+        let q_start = self
+            .find_index_at(q, q_off, aabb.min(q) + COLLISION_EPSILON)
+            .max(0);
+        let q_end = (self.find_index_at(q, q_off, aabb.max(q) - COLLISION_EPSILON) + 1)
+            .min(self.sizes[q as usize] as i32);
+        if q_start >= q_end {
+            return amount;
+        }
+        let occupied_layer = |layer| {
+            (p_start..p_end).any(|u| {
+                (q_start..q_end).any(|v| {
+                    let mut cell = [0; 3];
+                    cell[i] = layer;
+                    cell[p as usize] = u;
+                    cell[q as usize] = v;
+                    self.is_full(cell[0], cell[1], cell[2])
+                })
+            })
+        };
+        if amount > 0.0 {
+            let start = self.find_index_at(axis, i_off, aabb.max(axis) - COLLISION_EPSILON) + 1;
+            for layer in start..self.sizes[i] as i32 {
+                if occupied_layer(layer) {
+                    let distance = (self.coords[i][layer as usize] + i_off) - aabb.max(axis);
+                    return if distance >= -COLLISION_EPSILON {
+                        java_min(amount, distance)
+                    } else {
+                        amount
+                    };
+                }
+            }
+        } else if amount < 0.0 {
+            let start = self.find_index_at(axis, i_off, aabb.min(axis) + COLLISION_EPSILON);
+            for layer in (0..start).rev() {
+                if occupied_layer(layer) {
+                    let distance = (self.coords[i][layer as usize + 1] + i_off) - aabb.min(axis);
                     return if distance <= COLLISION_EPSILON {
                         java_max(amount, distance)
                     } else {
@@ -876,6 +980,267 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+    #[test]
+    fn collide_at_matches_moved_collide_bit_for_bit() {
+        let slab = VoxelShape::from_box(Aabb::new(Vec3::ZERO, Vec3::new(1.0, 0.5, 1.0))).unwrap();
+        let stair = VoxelShape::from_cube(
+            [2, 2, 2],
+            &[true, true, false, false, true, true, true, true],
+        )
+        .unwrap();
+        let fence = VoxelShape::from_grid(
+            [
+                vec![0.0, 0.375, 0.625, 1.0],
+                vec![0.0, 1.5],
+                vec![0.0, 0.375, 0.625, 1.0],
+            ],
+            &[false, false, false, false, true, false, false, false, false],
+        )
+        .unwrap();
+        let custom = VoxelShape::from_grid(
+            [
+                vec![0.0, 0.125, 0.50000006, 0.875, 1.0],
+                vec![0.0, 0.25, 0.75, 1.0],
+                vec![0.0, 0.3, 0.7, 1.0],
+            ],
+            &[
+                true, false, true, false, true, false, true, false, false, false, true, false,
+                true, true, false, false, true, false, false, true, false, true, false, true, true,
+                false, false, false, false, true, true, false, true, false, true, true,
+            ],
+        )
+        .unwrap();
+        let shapes = [
+            VoxelShape::empty(),
+            VoxelShape::block(),
+            slab,
+            stair,
+            fence,
+            custom,
+        ];
+        let offsets = [
+            Vec3::ZERO,
+            Vec3::new(-17.0, 63.0, 42.0),
+            Vec3::new(10_000_000.0, -64.0, -10_000_000.0),
+            Vec3::new(f64::from(i32::MAX), f64::from(i32::MIN), 0.125),
+        ];
+        let amounts = [
+            -2.0,
+            -0.5,
+            -COLLISION_EPSILON,
+            -COLLISION_EPSILON * 0.5,
+            -0.0,
+            0.0,
+            COLLISION_EPSILON * 0.5,
+            COLLISION_EPSILON,
+            0.5,
+            2.0,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_0002),
+        ];
+        let boxes = [
+            (-0.5, 0.0),
+            (-0.5, COLLISION_EPSILON * 0.5),
+            (0.1, 0.6),
+            (0.49999992, 0.9),
+            (0.9, 1.4),
+        ];
+        for shape in &shapes {
+            for &offset in &offsets {
+                let moved = shape.moved(offset);
+                for &(ox0, ox1) in &boxes {
+                    for &(oy0, oy1) in &boxes[..3] {
+                        let aabb = Aabb::new(
+                            Vec3::new(offset.x + ox0, offset.y + oy0, offset.z + 0.2),
+                            Vec3::new(offset.x + ox1, offset.y + oy1, offset.z + 0.8),
+                        );
+                        for axis in Axis::ALL {
+                            for &amount in &amounts {
+                                let expected = moved.collide(axis, aabb, amount);
+                                let got = shape.collide_at(offset, axis, aabb, amount);
+                                assert_eq!(
+                                    got.to_bits(),
+                                    expected.to_bits(),
+                                    "offset={offset:?} axis={axis:?} aabb={aabb:?} amount={amount:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn intersects_aabb_at_matches_moved_join_exactly() {
+        let reference =
+            |shape: &VoxelShape, offset: Vec3, aabb: Aabb| -> Result<bool, ShapeError> {
+                let entity = VoxelShape::from_box(aabb)?;
+                shape.moved(offset).join_is_not_empty(&entity, ShapeOp::AND)
+            };
+        // Interior boundary coalescing counterexample: reference folds both into the outside slot.
+        let interior = VoxelShape::from_grid(
+            [
+                vec![0.25, 0.50000006, 0.50000014],
+                vec![0.0, 1.0],
+                vec![0.0, 1.0],
+            ],
+            &[true, true],
+        )
+        .unwrap();
+        let interior_aabb = Aabb::new(Vec3::new(0.49999992, 0.0, 0.0), Vec3::new(0.75, 1.0, 1.0));
+        assert_eq!(reference(&interior, Vec3::ZERO, interior_aabb), Ok(false));
+        assert_eq!(
+            interior.intersects_aabb_at(Vec3::ZERO, interior_aabb),
+            Ok(false)
+        );
+        // Equal-infinity AABB must return Err(InvalidCoordinates) even for an empty shape.
+        let inf_aabb = Aabb::new(
+            Vec3::new(f64::INFINITY, 0.0, 0.0),
+            Vec3::new(f64::INFINITY, 1.0, 1.0),
+        );
+        for shape in [VoxelShape::empty(), VoxelShape::block()] {
+            assert_eq!(
+                reference(&shape, Vec3::ZERO, inf_aabb),
+                Err(ShapeError::InvalidCoordinates)
+            );
+            assert_eq!(
+                shape.intersects_aabb_at(Vec3::ZERO, inf_aabb),
+                Err(ShapeError::InvalidCoordinates)
+            );
+        }
+        // Volume cap must still trigger Err(TooLarge) when merged sizes exceed 1_048_576.
+        let dense = VoxelShape::from_grid(
+            [
+                (0..=1024).map(|i| i as f64 / 1024.0).collect(),
+                (0..=1024).map(|i| i as f64 / 1024.0).collect(),
+                vec![0.0, 1.0],
+            ],
+            &vec![true; 1024 * 1024],
+        )
+        .unwrap();
+        let eighth_z = Aabb::new(Vec3::new(0.0, 0.0, 0.125), Vec3::new(1.0, 1.0, 0.875));
+        assert_eq!(
+            reference(&dense, Vec3::ZERO, eighth_z),
+            Err(ShapeError::TooLarge)
+        );
+        assert_eq!(
+            dense.intersects_aabb_at(Vec3::ZERO, eighth_z),
+            Err(ShapeError::TooLarge)
+        );
+        // Unoccupied grid padding whose translated endpoint overflows to +inf must reach fallback.
+        let padded = VoxelShape::from_grid(
+            [vec![0.0, 1.0e295, f64::MAX], vec![0.0, 1.0], vec![0.0, 1.0]],
+            &[true, false],
+        )
+        .unwrap();
+        let big_offset = Vec3::new(1.0e308, 0.0, 0.0);
+        let probe = Aabb::new(Vec3::new(0.9e308, 0.0, 0.0), Vec3::new(1.1e308, 1.0, 1.0));
+        assert!(probe.max(Axis::X) - probe.min(Axis::X) >= COLLISION_EPSILON);
+        assert!((padded.min(Axis::X) + big_offset.x).is_finite());
+        assert!((padded.max(Axis::X) + big_offset.x).is_finite());
+        assert!(!(padded.coordinates(Axis::X).last().unwrap() + big_offset.x).is_finite());
+        assert_eq!(padded.intersects_aabb_at(big_offset, probe), Ok(true));
+        assert_eq!(
+            padded.intersects_aabb_at(big_offset, probe),
+            reference(&padded, big_offset, probe)
+        );
+        // Non-finite unoccupied grid padding in plain join_is_not_empty uses allocating fallback.
+        let inf_padded = VoxelShape::from_grid(
+            [
+                vec![0.0, 1.0, f64::INFINITY],
+                vec![0.0, 1.0],
+                vec![0.0, 1.0],
+            ],
+            &[true, false],
+        )
+        .unwrap();
+        let finite_overlap =
+            VoxelShape::from_box(Aabb::new(Vec3::ZERO, Vec3::new(0.5, 1.0, 1.0))).unwrap();
+        let finite_disjoint = VoxelShape::from_box(Aabb::new(
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(3.0, 1.0, 1.0),
+        ))
+        .unwrap();
+        assert_eq!(
+            inf_padded.join_is_not_empty(&finite_overlap, ShapeOp::AND),
+            Ok(true)
+        );
+        assert_eq!(
+            inf_padded.join_is_not_empty(&finite_overlap, ShapeOp::AND),
+            inf_padded.join_is_not_empty_allocating(&finite_overlap, ShapeOp::AND)
+        );
+        assert_eq!(
+            inf_padded.join_is_not_empty(&finite_disjoint, ShapeOp::AND),
+            Ok(false)
+        );
+        assert_eq!(
+            inf_padded
+                .intersects_aabb_at(Vec3::ZERO, Aabb::new(Vec3::ZERO, Vec3::new(0.5, 1.0, 1.0))),
+            Ok(true)
+        );
+        // Deterministic sweep over shapes, offsets, quantization bands, and sub-ULP boundaries.
+        let slab = VoxelShape::from_box(Aabb::new(Vec3::ZERO, Vec3::new(1.0, 0.5, 1.0))).unwrap();
+        let stair = VoxelShape::from_cube(
+            [2, 2, 2],
+            &[true, true, false, false, true, true, true, true],
+        )
+        .unwrap();
+        let sub_ulp = VoxelShape::from_grid(
+            [
+                vec![0.0, 0.25, 0.50000006, 0.50000014, 1.0],
+                vec![0.0, 0.5, 1.0],
+                vec![0.0, 0.5, 1.0],
+            ],
+            &[
+                true, false, true, true, false, true, true, true, true, true, false, false, false,
+                true, true, false,
+            ],
+        )
+        .unwrap();
+        let sweep_shapes = [
+            VoxelShape::empty(),
+            VoxelShape::block(),
+            slab,
+            stair,
+            interior,
+            sub_ulp,
+        ];
+        let sweep_offsets = [
+            Vec3::ZERO,
+            Vec3::new(1.0, -2.0, 3.0),
+            Vec3::new(-0.0, 0.0, -0.0),
+            Vec3::new(1.0e-8, 0.0, 0.0),
+            Vec3::new(f64::NAN, 0.0, 0.0),
+        ];
+        let x_ranges = [
+            (0.0, 1.0),
+            (0.49999992, 0.75),
+            (
+                0.5 - COLLISION_EPSILON - 1.0e-9,
+                0.5 + COLLISION_EPSILON + 1.0e-9,
+            ),
+            (0.5, 0.5 + 0.5 * COLLISION_EPSILON),
+            (-1.0e-8, 9.0e-8),
+            (0.25, 0.5),
+            (0.99999995, 1.5),
+            (f64::NAN, 1.0),
+        ];
+        for shape in &sweep_shapes {
+            for &offset in &sweep_offsets {
+                for &(x0, x1) in &x_ranges {
+                    let aabb = Aabb::new(
+                        Vec3::new(offset.x + x0, offset.y + 0.1, offset.z + 0.1),
+                        Vec3::new(offset.x + x1, offset.y + 0.9, offset.z + 0.9),
+                    );
+                    assert_eq!(
+                        shape.intersects_aabb_at(offset, aabb),
+                        reference(shape, offset, aabb),
+                        "offset={offset:?} aabb={aabb:?}"
+                    );
                 }
             }
         }

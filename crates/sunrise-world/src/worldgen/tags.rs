@@ -106,13 +106,13 @@ pub struct TagEntryWithSource {
 }
 #[derive(Clone, Debug, Default)]
 pub struct TagDefinitions {
-    entries: BTreeMap<String, Vec<TagEntryWithSource>>,
+    entries: BTreeMap<String, Vec<TagEntryWithSource>>, // LOOKUP
     insertion_order: Vec<String>,
 }
 #[derive(Clone, Debug)]
 pub struct BuiltTags<T> {
-    pub tags: BTreeMap<String, Vec<T>>,
-    pub missing: BTreeMap<String, Vec<TagEntryWithSource>>,
+    pub tags: BTreeMap<String, Vec<T>>,                     // LOOKUP
+    pub missing: BTreeMap<String, Vec<TagEntryWithSource>>, // LOOKUP
 }
 impl TagDefinitions {
     /// Start a registry's definitions with its built-in convention tags, before
@@ -195,7 +195,7 @@ impl TagDefinitions {
             let Some(entries) = self.entries.get(name) else {
                 continue;
             };
-            let mut seen = BTreeSet::new();
+            let mut seen = BTreeSet::new(); // LOOKUP
             let mut values = Vec::new();
             let mut missing = Vec::new();
             for sourced in entries {

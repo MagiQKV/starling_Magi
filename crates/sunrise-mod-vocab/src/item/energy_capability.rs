@@ -179,36 +179,58 @@ impl EnergyHandler for GameEnergy {
     }
 }
 
-/// Moves up to `max` energy out of `from` into `to` (NeoForge's `EnergyHandlerUtil.move`), in
-/// transaction `tx`: how much moved. Extract from `from` first, then offer the extracted amount
-/// to `to` in the same journal. If `to` takes only part, roll back and retry once with that amount.
-/// An overanswer rolls back the move with `TransactionError::Aborted(Overanswered)`. If the
-/// host refuses a savepoint, the move returns `TransactionError::Unavailable`. A mismatched
-/// loan returns `TransactionError::InvalidContext` before querying either handler.
-pub fn move_energy(
+/// Borrowed energy move endpoint: a [`Capability`] (attributed in [`Overanswered`]) or bare `&dyn EnergyHandler` (must journal writes under `tx`).
+// no wire: borrows a process-local trait object.
+#[non_exhaustive]
+pub struct EnergyEndpoint<'a> {
+    handler: &'a (dyn EnergyHandler + 'a),
+    owner: Option<&'static str>,
+}
+
+impl<'a> From<&'a Capability<dyn EnergyHandler>> for EnergyEndpoint<'a> {
+    fn from(capability: &'a Capability<dyn EnergyHandler>) -> Self {
+        Self {
+            handler: capability,
+            owner: Some(capability.owner_str()),
+        }
+    }
+}
+
+impl<'a> From<&'a (dyn EnergyHandler + 'a)> for EnergyEndpoint<'a> {
+    fn from(handler: &'a (dyn EnergyHandler + 'a)) -> Self {
+        Self {
+            handler,
+            owner: None,
+        }
+    }
+}
+
+/// Moves up to `max` energy from `from` to `to` in `tx` (`EnergyHandlerUtil.move`), retrying partial accepts on rollback and requiring custom endpoints to journal writes under `tx`.
+pub fn move_energy<'a>(
     host: &mut dyn ServerHost,
-    from: &Capability<dyn EnergyHandler>,
-    to: &Capability<dyn EnergyHandler>,
+    from: impl Into<EnergyEndpoint<'a>>,
+    to: impl Into<EnergyEndpoint<'a>>,
     max: u32,
     tx: &TransactionContext,
 ) -> Result<u32, TransactionError<Overanswered>> {
     if !host.transaction_matches(Some(tx)) {
         return Err(TransactionError::InvalidContext);
     }
-    let want = max.min(from.amount(host));
+    let (from, to) = (from.into(), to.into());
+    let want = max.min(from.handler.amount(host));
     if want == 0 {
         return Ok(0);
     }
     move_once(
         host,
         Ends {
-            from,
-            to,
+            from: from.owner,
+            to: to.owner,
             at: &"energy",
         },
         want,
-        |host, tx, want| from.extract(host, tx, want),
-        |host, tx, out| to.insert(host, tx, out),
+        |host, tx, want| from.handler.extract(host, tx, want),
+        |host, tx, out| to.handler.insert(host, tx, out),
     )
 }
 

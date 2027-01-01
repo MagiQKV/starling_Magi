@@ -1,0 +1,1 @@
+sunrise-client-gameplay game::client_side::fishing_client::hooked_target_tests::a_bobber_hooked_into_a_replica_rides_it_at_four_fifths_of_its_height lib daily resources

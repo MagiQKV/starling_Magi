@@ -68,6 +68,21 @@ class HistoryScopeTests(unittest.TestCase):
 
 
 
+class LocalScratchTests(unittest.TestCase):
+    def test_the_tmpfs_disk_folder_is_rejected_like_local(self):
+        for path in (".local/minecraft/jar", ".local-disk/minecraft/jar", ".local-disk/parity-runner/state.json"):
+            with self.subTest(path=path), TemporaryDirectory() as directory:
+                git(directory, "init", "-q", "-b", "main")
+                dest = Path(directory) / path
+                dest.parent.mkdir(parents=True)
+                dest.write_text("x\n")
+                git(directory, "add", "-f", path)
+                git(directory, "commit", "-qm", "scratch")
+                result = check(directory)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(path, result.stderr)
+
+
 class CommercialDenylistTests(unittest.TestCase):
     def repo(self, directory, files):
         git(directory, "init", "-q", "-b", "main")

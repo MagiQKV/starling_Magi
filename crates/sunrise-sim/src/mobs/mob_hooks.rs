@@ -1,6 +1,6 @@
 //! `MobHooks`: the native mod hooks the mob AI asks while it decides, and the
 //! `MobWorld` helpers that ask them.
-use super::{Mob, MobWorld, PlayerView, TargetChange, Who, path::PathType};
+use super::{Mob, MobSyncedRef, MobWorld, PlayerView, TargetChange, Who, path::PathType};
 use sunrise_world::registry::BlockStateId;
 
 /// Native mod hooks the mob AI asks while it decides.
@@ -48,6 +48,8 @@ pub trait MobHooks {
     fn living_change_target(
         &self,
         _mob: &mut Mob,
+        _base: &mut crate::store::base::EntityBase,
+        _synced: MobSyncedRef<'_>,
         _world: &MobWorld<'_>,
         _is_brain: bool,
         target: Option<Who>,

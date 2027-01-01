@@ -222,30 +222,31 @@ fn reload_command_prepares_world_before_applying_listeners_and_preserves_tables_
         .into(),
         || {
             with_game(|game| {
+                game.with_turn(|game, lp| {
                 let root =
                     std::env::temp_dir().join(format!("reload-order-{}", std::process::id()));
-                game.load_world(request(&root)).unwrap();
+                game.load_world(lp, request(&root)).unwrap();
                 let class =
                     mod_api::__private::tag_key(&Identifier::parse("sunrise:class/fence").unwrap())
                         .unwrap()
                         .typed();
                 let fence = mod_api::__private::block_key("minecraft:oak_fence").unwrap();
-                assert!(matches!(mod_api::Tags::blocks(game, class),
+                assert!(matches!(mod_api::Tags::blocks(&sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, class),
                     mod_api::TagMembers::Members(blocks) if blocks.contains(&fence)));
                 assert!(
                     game.items()
                         .block_in_tag("sunrise:class/fence", "minecraft:oak_fence")
                 );
-                assert_eq!(fence.is_in_tag(&*game, class), Some(true));
+                assert_eq!(fence.is_in_tag(&sunrise_gameplay::game::server_side::ServerAtRef { g: &*game, lp: &*lp }, class), Some(true));
                 state.store(0, Ordering::SeqCst);
-                assert!(game.run_command("reload"));
+                assert!(game.run_command(lp, "reload"));
                 assert_eq!(state.load(Ordering::SeqCst), 1);
                 // World preparation sees the previous listener generation.
                 assert!(
                     game.items().block_tags["reload_order:derived"]
                         .contains("minecraft:diamond_block")
                 );
-                assert!(matches!(mod_api::Tags::blocks(game, class),
+                assert!(matches!(mod_api::Tags::blocks(&sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, class),
                     mod_api::TagMembers::Members(blocks) if blocks.contains(&fence)));
                 let old_order = game.items().block_tag_order.clone();
                 let old_sets = game.items().block_tags.clone();
@@ -260,7 +261,7 @@ fn reload_command_prepares_world_before_applying_listeners_and_preserves_tables_
                     Box::new(Missing),
                 )])
                 .unwrap();
-                assert!(!game.run_command("reload"));
+                assert!(!game.run_command(lp, "reload"));
                 assert_eq!(state.load(Ordering::SeqCst), 1);
                 assert_eq!(
                     old,
@@ -284,6 +285,7 @@ fn reload_command_prepares_world_before_applying_listeners_and_preserves_tables_
                 assert_eq!(selected.block_tag_order, old_order);
                 assert_eq!(selected.block_tags, old_sets);
                 let _ = std::fs::remove_dir_all(root);
+            });
             });
         },
     );
@@ -417,21 +419,23 @@ fn reload_command_runs_listeners_on_both_sides_of_function_library() {
             .into();
             mod_platform::testing::with_mods(mods, || {
                 with_game(|game| {
-                    game.load_world(request(scratch.path())).unwrap();
-                    trace.lock().unwrap().clear();
-                    assert!(game.run_command("reload"));
-                    assert_eq!(
-                        *trace.lock().unwrap(),
-                        ["apply before", "parse chosen", "apply after"]
-                    );
-                    assert!(
-                        game.server
-                            .fns
-                            .0
-                            .store
-                            .functions
-                            .contains_key("reload_probe:probe")
-                    );
+                    game.with_turn(|game, lp| {
+                        game.load_world(lp, request(scratch.path())).unwrap();
+                        trace.lock().unwrap().clear();
+                        assert!(game.run_command(lp, "reload"));
+                        assert_eq!(
+                            *trace.lock().unwrap(),
+                            ["apply before", "parse chosen", "apply after"]
+                        );
+                        assert!(
+                            game.server
+                                .fns
+                                .0
+                                .store
+                                .functions
+                                .contains_key("reload_probe:probe")
+                        );
+                    });
                 });
             });
         },
@@ -471,23 +475,25 @@ fn dedicated_world_open_publishes_crafting_item_tags() {
     );
     mod_platform::testing::with_mods(Vec::<ModEntry>::new().into(), || {
         with_game(|game| {
-            game.options.execution_role =
-                sunrise_gameplay_common::game::execution_role::ExecutionRole::DedicatedServer;
-            game.load_world(request(root)).unwrap();
-            use mod_api::LoopContext;
-            use sunrise_level::api_context::LoopReader;
-            let tag = mod_api::__private::tag_key(
-                &mod_api::Identifier::parse("test:crafting_inputs").unwrap(),
-            )
-            .unwrap()
-            .typed();
-            let stick = mod_api::__private::item_key("minecraft:stick").unwrap();
-            let dirt = mod_api::__private::item_key("minecraft:dirt").unwrap();
-            let reader = LoopReader(&game.loop_context);
-            let view = reader.context();
-            assert_eq!(view.is_in_tag(stick, tag), Some(true));
-            assert_eq!(view.is_in_tag(dirt, tag), Some(false));
-            assert_eq!(view.items_in_tag(tag), Some(&[stick][..]));
+            game.with_turn(|game, lp| {
+                game.options.execution_role =
+                    sunrise_gameplay_common::game::execution_role::ExecutionRole::DedicatedServer;
+                game.load_world(lp, request(root)).unwrap();
+                use mod_api::LoopContext;
+                use sunrise_level::api_context::LoopReader;
+                let tag = mod_api::__private::tag_key(
+                    &mod_api::Identifier::parse("test:crafting_inputs").unwrap(),
+                )
+                .unwrap()
+                .typed();
+                let stick = mod_api::__private::item_key("minecraft:stick").unwrap();
+                let dirt = mod_api::__private::item_key("minecraft:dirt").unwrap();
+                let reader = LoopReader(&game.loop_context);
+                let view = reader.context();
+                assert_eq!(view.is_in_tag(stick, tag), Some(true));
+                assert_eq!(view.is_in_tag(dirt, tag), Some(false));
+                assert_eq!(view.items_in_tag(tag), Some(&[stick][..]));
+            });
         });
     });
 }
@@ -579,40 +585,42 @@ fn missing_original_at_reload_preserves_the_published_data_and_reports_its_owner
         r#"{"enabled":["file/test"],"disabled":[]}"#,
     );
     with_game(|game| {
-        install_mod_resources(game, &resources, &package);
-        game.load_world(request(&world)).unwrap();
-        let previous = game.server.fns.0.store.functions["reload_test:keep"].clone();
-        let enabled = game.server.fns.0.enabled().to_vec();
-        write(&function, "say new");
-        std::fs::remove_file(&jar_file).unwrap();
-        let error = game
-            .reload_datapacks(true, &game.level.enabled_features.clone())
-            .err()
-            .unwrap();
-        let ReloadStageError::OriginalJars(mod_api::JarInputsError::Missing(missing)) = error
-        else {
-            panic!("expected typed missing original, got {error:?}");
-        };
-        assert_eq!(missing.owners, ["reload_test"]);
-        assert_eq!(missing.id, jar.id());
-        assert_eq!(missing.version, jar.version());
-        assert_eq!(missing.sha512, jar.sha512());
-        assert_eq!(missing.path, jar_file.display().to_string());
-        let reported = game.cmd_reload().unwrap_err().message.plain();
-        assert!(reported.contains("reload_test: original 1:"), "{reported}");
-        assert!(reported.contains(jar.sha512()), "{reported}");
-        assert_eq!(game.options.resources, resources.prepared().to_owned());
-        assert_eq!(
-            game.server.fns.0.store.functions["reload_test:keep"],
-            previous
-        );
-        assert_eq!(game.server.fns.0.enabled(), enabled);
-        write(&jar_file, &original);
-        assert!(game.run_command("reload"));
-        assert_ne!(
-            game.server.fns.0.store.functions["reload_test:keep"],
-            previous
-        );
+        game.with_turn(|game, lp| {
+            install_mod_resources(game, &resources, &package);
+            game.load_world(lp, request(&world)).unwrap();
+            let previous = game.server.fns.0.store.functions["reload_test:keep"].clone();
+            let enabled = game.server.fns.0.enabled().to_vec();
+            write(&function, "say new");
+            std::fs::remove_file(&jar_file).unwrap();
+            let error = game
+                .reload_datapacks(lp, true, &game.level.enabled_features.clone())
+                .err()
+                .unwrap();
+            let ReloadStageError::OriginalJars(mod_api::JarInputsError::Missing(missing)) = error
+            else {
+                panic!("expected typed missing original, got {error:?}");
+            };
+            assert_eq!(missing.owners, ["reload_test"]);
+            assert_eq!(missing.id, jar.id());
+            assert_eq!(missing.version, jar.version());
+            assert_eq!(missing.sha512, jar.sha512());
+            assert_eq!(missing.path, jar_file.display().to_string());
+            let reported = game.cmd_reload(lp).unwrap_err().message.plain();
+            assert!(reported.contains("reload_test: original 1:"), "{reported}");
+            assert!(reported.contains(jar.sha512()), "{reported}");
+            assert_eq!(game.options.resources, resources.prepared().to_owned());
+            assert_eq!(
+                game.server.fns.0.store.functions["reload_test:keep"],
+                previous
+            );
+            assert_eq!(game.server.fns.0.enabled(), enabled);
+            write(&jar_file, &original);
+            assert!(game.run_command(lp, "reload"));
+            assert_ne!(
+                game.server.fns.0.store.functions["reload_test:keep"],
+                previous
+            );
+        });
     });
 }
 
@@ -684,23 +692,24 @@ fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure(
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
+            game.with_turn(|game, lp| {
             install_mod_resources(game, &resources, &package);
-            game.load_world(request(&world)).unwrap();
+            game.load_world(lp, request(&world)).unwrap();
             assert_eq!(
                 *live.lock().unwrap(),
                 7,
                 "override 2 plus other namespace 5"
             );
-            assert!(game.run_command("datapack disable \"file/test\""));
+            assert!(game.run_command(lp, "datapack disable \"file/test\""));
             assert_eq!(
                 *live.lock().unwrap(),
                 1,
                 "the mod's packaged file is the fallback"
             );
-            assert!(game.run_command("datapack enable \"file/test\""));
+            assert!(game.run_command(lp, "datapack enable \"file/test\""));
             assert_eq!(*live.lock().unwrap(), 7);
             write(&data, "3");
-            assert!(game.run_command("reload"));
+            assert!(game.run_command(lp, "reload"));
             assert_eq!(*live.lock().unwrap(), 8);
             let old_function = game.server.fns.0.store.functions["reload_test:keep"].clone();
             let old_selection = std::fs::read(world.join("datapacks.json")).unwrap();
@@ -710,7 +719,7 @@ fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure(
             write(&function, "say new");
             reject.store(true, Ordering::Relaxed);
             game.server.chat_capture = Some(Vec::new());
-            assert!(!game.run_command("reload"));
+            assert!(!game.run_command(lp, "reload"));
             let replies = game.server.chat_capture.take().unwrap();
             let replies: Vec<_> = replies.iter().map(|reply| reply.plain()).collect();
             assert!(
@@ -729,7 +738,7 @@ fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure(
                 game.server.fns.0.store.functions["reload_test:keep"],
                 old_function
             );
-            assert!(!game.run_command("datapack disable \"file/test\""));
+            assert!(!game.run_command(lp, "datapack disable \"file/test\""));
             assert_eq!(
                 std::fs::read(world.join("datapacks.json")).unwrap(),
                 old_selection
@@ -755,7 +764,7 @@ fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure(
             reject.store(false, Ordering::Relaxed);
             write(&data, "not JSON");
             let error = game
-                .reload_datapacks(true, &game.level.enabled_features.clone())
+                .reload_datapacks(lp, true, &game.level.enabled_features.clone())
                 .err()
                 .unwrap()
                 .to_string();
@@ -768,6 +777,7 @@ fn server_reload_delivers_mod_files_overrides_and_preserves_all_data_on_failure(
                 game.server.fns.0.store.functions["reload_test:keep"],
                 old_function
             );
+        });
         })
     });
     std::fs::remove_dir_all(root).unwrap();
@@ -874,33 +884,35 @@ fn server_reload_skips_unparsable_files_and_delivers_the_rest() {
         .into(),
         || {
             with_game(|game| {
-                install_mod_resources(game, &resources, &package);
-                game.load_world(request(&world)).unwrap();
-                assert_eq!(
-                    *live.lock().unwrap(),
-                    vec![("reload_test:bar".into(), "better".into())],
-                    "the malformed file is skipped and the override wins"
-                );
-                write(&malformed, "\"fixed\"");
-                assert!(game.run_command("reload"));
-                assert_eq!(
-                    *live.lock().unwrap(),
-                    vec![
-                        ("reload_test:bar".into(), "better".into()),
-                        ("reload_test:foo".into(), "fixed".into()),
-                    ],
-                    "a repaired file joins the next reload"
-                );
-                write(&malformed, "still not json");
-                assert!(
-                    game.run_command("reload"),
-                    "a skipped file never fails the reload"
-                );
-                assert_eq!(
-                    *live.lock().unwrap(),
-                    vec![("reload_test:bar".into(), "better".into())],
-                    "the bad file is skipped again"
-                );
+                game.with_turn(|game, lp| {
+                    install_mod_resources(game, &resources, &package);
+                    game.load_world(lp, request(&world)).unwrap();
+                    assert_eq!(
+                        *live.lock().unwrap(),
+                        vec![("reload_test:bar".into(), "better".into())],
+                        "the malformed file is skipped and the override wins"
+                    );
+                    write(&malformed, "\"fixed\"");
+                    assert!(game.run_command(lp, "reload"));
+                    assert_eq!(
+                        *live.lock().unwrap(),
+                        vec![
+                            ("reload_test:bar".into(), "better".into()),
+                            ("reload_test:foo".into(), "fixed".into()),
+                        ],
+                        "a repaired file joins the next reload"
+                    );
+                    write(&malformed, "still not json");
+                    assert!(
+                        game.run_command(lp, "reload"),
+                        "a skipped file never fails the reload"
+                    );
+                    assert_eq!(
+                        *live.lock().unwrap(),
+                        vec![("reload_test:bar".into(), "better".into())],
+                        "the bad file is skipped again"
+                    );
+                });
             })
         },
     );
@@ -962,19 +974,21 @@ fn server_reload_registration_failure_stops_world_open_and_quiet_mods_never_list
     let _ = std::fs::remove_dir_all(&root);
     mod_platform::testing::with_mods(vec![ModEntry::new("quiet", Box::new(Quiet))].into(), || {
         with_game(|game| {
-            // A mod that doesn't implement the hook is never subscribed, so
-            // world open and `/reload` skip the registration graph.
-            assert!(!mod_api::__private::listened(
-                mod_api::HookId::AddServerReloadListeners
-            ));
-            game.load_world(request(&root)).unwrap();
-            assert!(!mod_api::__private::listened(
-                mod_api::HookId::AddServerReloadListeners
-            ));
-            assert!(game.run_command("reload"));
-            assert!(!mod_api::__private::listened(
-                mod_api::HookId::AddServerReloadListeners
-            ));
+            game.with_turn(|game, lp| {
+                // A mod that doesn't implement the hook is never subscribed, so
+                // world open and `/reload` skip the registration graph.
+                assert!(!mod_api::__private::listened(
+                    mod_api::HookId::AddServerReloadListeners
+                ));
+                game.load_world(lp, request(&root)).unwrap();
+                assert!(!mod_api::__private::listened(
+                    mod_api::HookId::AddServerReloadListeners
+                ));
+                assert!(game.run_command(lp, "reload"));
+                assert!(!mod_api::__private::listened(
+                    mod_api::HookId::AddServerReloadListeners
+                ));
+            });
         })
     });
     std::fs::remove_dir_all(&root).unwrap();
@@ -982,12 +996,14 @@ fn server_reload_registration_failure_stops_world_open_and_quiet_mods_never_list
         vec![ModEntry::new("broken_mod", Box::new(Broken))].into(),
         || {
             with_game(|game| {
-                let error = game.load_world(request(&root)).unwrap_err().to_string();
-                assert!(
-                    error.contains("reload listener dependency cycle:"),
-                    "{error}"
-                );
-                assert!(game.server.fns.0.store.functions.is_empty());
+                game.with_turn(|game, lp| {
+                    let error = game.load_world(lp, request(&root)).unwrap_err().to_string();
+                    assert!(
+                        error.contains("reload listener dependency cycle:"),
+                        "{error}"
+                    );
+                    assert!(game.server.fns.0.store.functions.is_empty());
+                });
             })
         },
     );
@@ -1034,12 +1050,14 @@ fn world_open_reports_nested_reload_causes() {
         vec![ModEntry::new("open_refusal", Box::new(Refusing))].into(),
         || {
             with_game(|game| {
+                game.with_turn(|game, lp| {
                 let error = game
-                    .load_world(request(&world.path().join("refused")))
+                    .load_world(lp, request(&world.path().join("refused")))
                     .unwrap_err()
                     .to_string();
                 assert!(error.contains("reload listener open_refusal:listener: open_refusal:table: open_refusal:row: invalid world-open fixture row"), "{error}");
                 assert!(game.server.fns.0.store.functions.is_empty());
+            });
             })
         },
     );
@@ -1157,35 +1175,37 @@ fn server_reload_retains_listeners_for_other_hooks() {
         ListenerKey::<CheckListener>::new(Identifier::parse("reload_test:kept").unwrap());
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            assert!(game.reload_resources().listener(&key).is_none());
-            install_mod_resources(game, &resources, &package);
-            game.load_world(request(&world)).unwrap();
-            let kept = game.reload_resources().listener(&key).unwrap();
-            assert_eq!(*kept.live.lock().unwrap(), 2);
-            assert!(Arc::ptr_eq(
-                &kept,
-                &game.reload_resources().listener(&key).unwrap()
-            ));
-            assert!(game.reload_resources().listener(&wrong_type).is_none());
-            let before = Arc::as_ptr(&kept);
-            write(&data, "3");
-            assert!(game.run_command("reload"));
-            let kept = game.reload_resources().listener(&key).unwrap();
-            assert_eq!(*kept.live.lock().unwrap(), 3);
-            assert_ne!(
-                Arc::as_ptr(&kept),
-                before,
-                "each reload retains fresh objects"
-            );
-            write(&data, "4");
-            reject.store(true, Ordering::Relaxed);
-            assert!(!game.run_command("reload"));
-            let kept = game.reload_resources().listener(&key).unwrap();
-            assert_eq!(
-                *kept.live.lock().unwrap(),
-                3,
-                "a failed reload keeps the last successful store"
-            );
+            game.with_turn(|game, lp| {
+                assert!(game.reload_resources().listener(&key).is_none());
+                install_mod_resources(game, &resources, &package);
+                game.load_world(lp, request(&world)).unwrap();
+                let kept = game.reload_resources().listener(&key).unwrap();
+                assert_eq!(*kept.live.lock().unwrap(), 2);
+                assert!(Arc::ptr_eq(
+                    &kept,
+                    &game.reload_resources().listener(&key).unwrap()
+                ));
+                assert!(game.reload_resources().listener(&wrong_type).is_none());
+                let before = Arc::as_ptr(&kept);
+                write(&data, "3");
+                assert!(game.run_command(lp, "reload"));
+                let kept = game.reload_resources().listener(&key).unwrap();
+                assert_eq!(*kept.live.lock().unwrap(), 3);
+                assert_ne!(
+                    Arc::as_ptr(&kept),
+                    before,
+                    "each reload retains fresh objects"
+                );
+                write(&data, "4");
+                reject.store(true, Ordering::Relaxed);
+                assert!(!game.run_command(lp, "reload"));
+                let kept = game.reload_resources().listener(&key).unwrap();
+                assert_eq!(
+                    *kept.live.lock().unwrap(),
+                    3,
+                    "a failed reload keeps the last successful store"
+                );
+            });
         })
     });
     std::fs::remove_dir_all(root).unwrap();
@@ -1212,17 +1232,19 @@ fn server_completion_reads_published_data_without_world_access_on_first_open() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let scratch = tempfile::tempdir().unwrap();
-            let root = scratch.path().join("published-world");
-            game.load_world(request(&root)).unwrap();
-            game.native_tags_updated(TagsUpdateCause::ServerDataLoad { reload: true });
-            assert_eq!(
-                *seen.lock().unwrap(),
-                [
-                    TagsUpdateCause::ServerDataLoad { reload: false },
-                    TagsUpdateCause::ServerDataLoad { reload: true },
-                ]
-            );
+            game.with_turn(|game, lp| {
+                let scratch = tempfile::tempdir().unwrap();
+                let root = scratch.path().join("published-world");
+                game.load_world(lp, request(&root)).unwrap();
+                game.native_tags_updated(lp, TagsUpdateCause::ServerDataLoad { reload: true });
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    [
+                        TagsUpdateCause::ServerDataLoad { reload: false },
+                        TagsUpdateCause::ServerDataLoad { reload: true },
+                    ]
+                );
+            });
         })
     });
 }
@@ -1384,383 +1406,465 @@ fn data_maps_updated_fires_for_each_registry_on_first_open_and_every_reload() {
     let _data_map_publication = sunrise_sim::data_map_net::isolate_server_publication();
     mod_platform::testing::with_mods(vec![ModEntry::new("probe", Box::new(probe))].into(), || {
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            let root =
-                std::env::temp_dir().join(format!("data-maps-updated-{}", std::process::id()));
-            game.load_world(request(&root)).unwrap();
-            let both = |count: usize| -> Vec<(String, DataMapsUpdateCause)> {
-                // In registry id order.
-                [
-                    "minecraft:block",
-                    "minecraft:block_transformer",
-                    "minecraft:entity_type",
-                    "minecraft:game_event",
-                    "minecraft:item",
-                    "minecraft:villager_profession",
-                    "minecraft:worldgen/biome",
-                ]
-                .into_iter()
-                .cycle()
-                .take(count)
-                .map(|registry| (registry.to_owned(), DataMapsUpdateCause::ServerReload))
-                .collect()
-            };
-            let unknown = Err(DataMapError::UnknownType);
-            assert_eq!(*seen.lock().unwrap(), both(7));
-            assert_eq!(
-                *reads.lock().unwrap(),
-                [[Ok(Some(10)), Ok(Some(5)), Ok(None), unknown, Ok(Some(3))]]
-            );
-            let expected_prof = [
-                Ok(Some(
-                    "minecraft:gameplay/hero_of_the_village/farmer_gift".to_owned(),
-                )),
-                Err(DataMapError::InvalidKey),
-            ];
-            assert_eq!(
-                prof_reads.lock().unwrap().as_slice(),
-                std::slice::from_ref(&expected_prof)
-            );
-            assert!(game.run_command("reload"));
-            assert_eq!(*seen.lock().unwrap(), both(14));
-            assert_eq!(
-                reads.lock().unwrap()[1],
-                [Ok(Some(25)), Ok(None), Ok(None), unknown, Ok(Some(3))]
-            );
-            assert_eq!(prof_reads.lock().unwrap()[1], expected_prof);
-            let _ = std::fs::remove_dir_all(root);
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                let root =
+                    std::env::temp_dir().join(format!("data-maps-updated-{}", std::process::id()));
+                game.load_world(lp, request(&root)).unwrap();
+                let both = |count: usize| -> Vec<(String, DataMapsUpdateCause)> {
+                    // In registry id order.
+                    [
+                        "minecraft:block",
+                        "minecraft:block_transformer",
+                        "minecraft:entity_type",
+                        "minecraft:game_event",
+                        "minecraft:item",
+                        "minecraft:villager_profession",
+                        "minecraft:worldgen/biome",
+                    ]
+                    .into_iter()
+                    .cycle()
+                    .take(count)
+                    .map(|registry| (registry.to_owned(), DataMapsUpdateCause::ServerReload))
+                    .collect()
+                };
+                let unknown = Err(DataMapError::UnknownType);
+                assert_eq!(*seen.lock().unwrap(), both(7));
+                assert_eq!(
+                    *reads.lock().unwrap(),
+                    [[Ok(Some(10)), Ok(Some(5)), Ok(None), unknown, Ok(Some(3))]]
+                );
+                let expected_prof = [
+                    Ok(Some(
+                        "minecraft:gameplay/hero_of_the_village/farmer_gift".to_owned(),
+                    )),
+                    Err(DataMapError::InvalidKey),
+                ];
+                assert_eq!(
+                    prof_reads.lock().unwrap().as_slice(),
+                    std::slice::from_ref(&expected_prof)
+                );
+                assert!(game.run_command(lp, "reload"));
+                assert_eq!(*seen.lock().unwrap(), both(14));
+                assert_eq!(
+                    reads.lock().unwrap()[1],
+                    [Ok(Some(25)), Ok(None), Ok(None), unknown, Ok(Some(3))]
+                );
+                assert_eq!(prof_reads.lock().unwrap()[1], expected_prof);
+                let _ = std::fs::remove_dir_all(root);
+            });
         });
         // A client holds no data maps until synced, then reads synced maps (and updates on reload)
         // through typed keys and `DataMapsUpdateCause::ClientSync`, while `ServerOnly` maps stay absent.
         #[cfg(feature = "client")]
         crate::game::server_side::native_entity_refs::tests::with_client_game(|client| {
-            use sunrise_gameplay_common::game::GameGameExt1;
+            client.with_here(|client, lp| {
+                use sunrise_gameplay_common::game::GameGameExt1;
 
-            assert_eq!(
-                sunrise_gameplay_common::game::tables::WorldTablesExt::data_map_value(
-                    client,
+                assert_eq!(
+                    sunrise_gameplay_common::game::tables::WorldTablesExt::data_map_value(
+                        client,
+                        "minecraft:item",
+                        "minecraft:coal",
+                        "probe:fuel"
+                    ),
+                    Err(DataMapError::Unavailable)
+                );
+                client.init_remote_for_replay(lp).unwrap();
+                let initial_payload = sunrise_sim::data_map_net::encode_sync_payload(
                     "minecraft:item",
-                    "minecraft:coal",
-                    "probe:fuel"
-                ),
-                Err(DataMapError::Unavailable)
-            );
-            client.init_remote_for_replay().unwrap();
-            let initial_payload = sunrise_sim::data_map_net::encode_sync_payload(
-                "minecraft:item",
-                &[(
-                    "probe:fuel".to_owned(),
-                    vec![
-                        ("minecraft:coal".to_owned(), Tag::Int(10)),
-                        ("minecraft:oak_log".to_owned(), Tag::Int(5)),
-                    ],
-                )],
-            )
-            .unwrap();
-            client
-                .apply_packet(sunrise_protocol::packets::play::Clientbound::CustomPayload(
-                    sunrise_protocol::packets::configuration::CustomPayload {
-                        channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
-                        data: initial_payload,
-                    },
-                ))
-                .unwrap();
-            let coal = client
-                .item_key(&Identifier::parse("minecraft:coal").unwrap())
-                .unwrap();
-            let log = client
-                .item_key(&Identifier::parse("minecraft:oak_log").unwrap())
-                .unwrap();
-            assert_eq!(coal.data(client, &FUEL), Ok(Some(10)));
-            assert_eq!(log.data(client, &FUEL), Ok(Some(5)));
-            assert_eq!(
-                coal.data(client, &Fuel("probe:unregistered")),
-                Err(DataMapError::UnknownType)
-            );
-
-            // Reload update replaces coal and drops oak_log on the client.
-            let reload_payload = sunrise_sim::data_map_net::encode_sync_payload(
-                "minecraft:item",
-                &[(
-                    "probe:fuel".to_owned(),
-                    vec![("minecraft:coal".to_owned(), Tag::Int(25))],
-                )],
-            )
-            .unwrap();
-            client
-                .apply_packet(sunrise_protocol::packets::play::Clientbound::CustomPayload(
-                    sunrise_protocol::packets::configuration::CustomPayload {
-                        channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
-                        data: reload_payload,
-                    },
-                ))
-                .unwrap();
-            assert_eq!(coal.data(client, &FUEL), Ok(Some(25)));
-            assert_eq!(log.data(client, &FUEL), Ok(None));
-
-            // Unknown registry and unknown map sync payloads must fail via DetailedPacketError
-            // naming the registry/map without mutating client state or firing ClientSync.
-            let unknown_reg = sunrise_sim::data_map_net::encode_sync_payload(
-                "unknown:registry",
-                &[("unknown:map".to_owned(), vec![])],
-            )
-            .unwrap();
-            let err = client
-                .apply_packet(sunrise_protocol::packets::play::Clientbound::CustomPayload(
-                    sunrise_protocol::packets::configuration::CustomPayload {
-                        channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
-                        data: unknown_reg,
-                    },
-                ))
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("unknown:registry"),
-                "expected unknown registry error, got: {err}"
-            );
-
-            let unknown_map = sunrise_sim::data_map_net::encode_sync_payload(
-                "minecraft:item",
-                &[("probe:not_synced".to_owned(), vec![])],
-            )
-            .unwrap();
-            let err = client
-                .apply_packet(sunrise_protocol::packets::play::Clientbound::CustomPayload(
-                    sunrise_protocol::packets::configuration::CustomPayload {
-                        channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
-                        data: unknown_map,
-                    },
-                ))
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("minecraft:item") && err.contains("probe:not_synced"),
-                "expected unknown map error naming registry and map, got: {err}"
-            );
-
-            // Synced transform rows with an unpaired UTF-16 surrogate or a NaN must fail via
-            // DetailedPacketError before publishing anything or firing ClientSync.
-            let bad_surrogate_transform = sunrise_sim::data_map_net::encode_sync_payload(
-                "minecraft:block",
-                &[(
-                    "neoforge:transformables".to_owned(),
-                    vec![(
-                        "minecraft:stone".to_owned(),
-                        Tag::compound([
-                            ("transformer", Tag::String("minecraft:axe".into())),
-                            (
-                                "transform_data",
-                                Tag::compound([
-                                    (
-                                        "block_state_provider",
-                                        Tag::compound([(
-                                            "id",
-                                            Tag::String("minecraft:dirt".into()),
-                                        )]),
-                                    ),
-                                    (
-                                        "sound",
-                                        Tag::String(sunrise_core::nbt::JavaString(vec![0xd800])),
-                                    ),
-                                ]),
-                            ),
-                        ]),
+                    &[(
+                        "probe:fuel".to_owned(),
+                        vec![
+                            ("minecraft:coal".to_owned(), Tag::Int(10)),
+                            ("minecraft:oak_log".to_owned(), Tag::Int(5)),
+                        ],
                     )],
-                )],
-            )
-            .unwrap();
-            let err = client
-                .apply_packet(sunrise_protocol::packets::play::Clientbound::CustomPayload(
-                    sunrise_protocol::packets::configuration::CustomPayload {
-                        channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
-                        data: bad_surrogate_transform,
-                    },
-                ))
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("minecraft:block") && err.contains("UTF-16"),
-                "expected DetailedPacketError refusing unpaired UTF-16 surrogate, got: {err}"
-            );
-
-            let bad_nan_transform = sunrise_sim::data_map_net::encode_sync_payload(
-                "minecraft:block",
-                &[(
-                    "neoforge:transformables".to_owned(),
-                    vec![(
-                        "minecraft:stone".to_owned(),
-                        Tag::compound([
-                            ("transformer", Tag::String("minecraft:axe".into())),
-                            (
-                                "transform_data",
-                                Tag::compound([
-                                    (
-                                        "block_state_provider",
-                                        Tag::compound([(
-                                            "id",
-                                            Tag::String("minecraft:dirt".into()),
-                                        )]),
-                                    ),
-                                    ("item_damage_per_use", Tag::Float(f32::NAN.to_bits())),
-                                ]),
-                            ),
-                        ]),
-                    )],
-                )],
-            )
-            .unwrap();
-            let err = client
-                .apply_packet(sunrise_protocol::packets::play::Clientbound::CustomPayload(
-                    sunrise_protocol::packets::configuration::CustomPayload {
-                        channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
-                        data: bad_nan_transform,
-                    },
-                ))
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("minecraft:block") && err.contains("non-finite"),
-                "expected DetailedPacketError refusing NaN, got: {err}"
-            );
-            assert_eq!(coal.data(client, &FUEL), Ok(Some(25)));
-
-            assert_eq!(
-                seen.lock()
-                    .unwrap()
-                    .iter()
-                    .rev()
-                    .take(2)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                vec![
-                    ("minecraft:item".to_owned(), DataMapsUpdateCause::ClientSync),
-                    ("minecraft:item".to_owned(), DataMapsUpdateCause::ClientSync),
-                ]
-            );
-            {
-                let reads = reads.lock().unwrap();
-                assert_eq!(
-                    reads[2],
-                    [
-                        Ok(Some(10)),
-                        Ok(Some(5)),
-                        Ok(None),
-                        Err(DataMapError::UnknownType),
-                        Err(DataMapError::UnknownType),
-                    ]
-                );
-                assert_eq!(
-                    reads[3],
-                    [
-                        Ok(Some(25)),
-                        Ok(None),
-                        Ok(None),
-                        Err(DataMapError::UnknownType),
-                        Err(DataMapError::UnknownType),
-                    ]
-                );
-            }
-
-            // Remote prediction: synced neoforge:block_transform_appenders installs a client-owned
-            // effective Transformers generation used by `block_transform`, and a reload clearing it
-            // removes the prediction.
-            let registry = client.pack.assets.registry;
-            client
-                .world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            let andesite = registry.default_state("minecraft:andesite").unwrap();
-            let cobblestone = registry.default_state("minecraft:cobblestone").unwrap();
-            client.world.set(2, 64, 2, andesite).unwrap();
-            let shovel = sunrise_items::items::ItemStack::new("minecraft:iron_shovel", 1);
-            let hit = sunrise_gameplay_common::game::Hit {
-                pos: [2, 64, 2],
-                face: [0, 1, 0],
-                point: [2.5, 65.0, 2.5],
-                inside: false,
-            };
-            assert!(client.block_transform(&shovel, &hit, false).is_none());
-
-            let appender_transform = sunrise_sim::block_transform::parse_transform(
-                &serde_json::json!({
-                    "block_state_provider": {
-                        "type": "minecraft:rule_based",
-                        "rules": [{
-                            "if_true": {
-                                "type": "minecraft:matching_blocks",
-                                "blocks": "minecraft:andesite"
+                )
+                .unwrap();
+                client
+                    .apply_packet(
+                        lp,
+                        sunrise_protocol::packets::play::Clientbound::CustomPayload(
+                            sunrise_protocol::packets::configuration::CustomPayload {
+                                channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
+                                data: initial_payload,
                             },
-                            "then": { "id": "minecraft:cobblestone" }
-                        }]
-                    },
-                    "sound": "minecraft:item.shovel.flatten"
-                }),
-                registry,
-                &|_| None,
-                &|_| true,
-            )
-            .unwrap();
-            let appender_sync = sunrise_sim::data_map_net::encode_sync_payload(
-                "minecraft:block_transformer",
-                &[(
-                    "neoforge:block_transform_appenders".to_owned(),
-                    vec![(
-                        "minecraft:shovel".to_owned(),
-                        Tag::List(vec![appender_transform.to_tag()]),
-                    )],
-                )],
-            )
-            .unwrap();
-            client
-                .apply_packet(sunrise_protocol::packets::play::Clientbound::CustomPayload(
-                    sunrise_protocol::packets::configuration::CustomPayload {
-                        channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
-                        data: appender_sync,
-                    },
-                ))
-                .unwrap();
-            let predicted = client
-                .block_transform(&shovel, &hit, false)
-                .expect("synced appender must apply on remote client prediction");
-            assert_eq!(predicted.0, cobblestone);
+                        ),
+                    )
+                    .unwrap();
+                let coal = client
+                    .item_key(&Identifier::parse("minecraft:coal").unwrap())
+                    .unwrap();
+                let log = client
+                    .item_key(&Identifier::parse("minecraft:oak_log").unwrap())
+                    .unwrap();
+                assert_eq!(
+                    coal.data(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: client,
+                            lp: &*lp
+                        },
+                        &FUEL
+                    ),
+                    Ok(Some(10))
+                );
+                assert_eq!(
+                    log.data(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: client,
+                            lp: &*lp
+                        },
+                        &FUEL
+                    ),
+                    Ok(Some(5))
+                );
+                assert_eq!(
+                    coal.data(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: client,
+                            lp: &*lp
+                        },
+                        &Fuel("probe:unregistered")
+                    ),
+                    Err(DataMapError::UnknownType)
+                );
 
-            // Reload sync removing the appender clears the client prediction.
-            let cleared_sync = sunrise_sim::data_map_net::encode_sync_payload(
-                "minecraft:block_transformer",
-                &[("neoforge:block_transform_appenders".to_owned(), vec![])],
-            )
-            .unwrap();
-            client
-                .apply_packet(sunrise_protocol::packets::play::Clientbound::CustomPayload(
-                    sunrise_protocol::packets::configuration::CustomPayload {
-                        channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
-                        data: cleared_sync,
-                    },
-                ))
+                // Reload update replaces coal and drops oak_log on the client.
+                let reload_payload = sunrise_sim::data_map_net::encode_sync_payload(
+                    "minecraft:item",
+                    &[(
+                        "probe:fuel".to_owned(),
+                        vec![("minecraft:coal".to_owned(), Tag::Int(25))],
+                    )],
+                )
                 .unwrap();
-            assert!(
-                client.block_transform(&shovel, &hit, false).is_none(),
-                "reloaded empty appender must clear client transform prediction"
-            );
-            assert_eq!(
-                seen.lock()
-                    .unwrap()
-                    .iter()
-                    .rev()
-                    .take(2)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                vec![
-                    (
-                        "minecraft:block_transformer".to_owned(),
-                        DataMapsUpdateCause::ClientSync,
+                client
+                    .apply_packet(
+                        lp,
+                        sunrise_protocol::packets::play::Clientbound::CustomPayload(
+                            sunrise_protocol::packets::configuration::CustomPayload {
+                                channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
+                                data: reload_payload,
+                            },
+                        ),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    coal.data(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: client,
+                            lp: &*lp
+                        },
+                        &FUEL
                     ),
-                    (
-                        "minecraft:block_transformer".to_owned(),
-                        DataMapsUpdateCause::ClientSync,
+                    Ok(Some(25))
+                );
+                assert_eq!(
+                    log.data(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: client,
+                            lp: &*lp
+                        },
+                        &FUEL
                     ),
-                ]
-            );
+                    Ok(None)
+                );
+
+                // Unknown registry and unknown map sync payloads must fail via DetailedPacketError
+                // naming the registry/map without mutating client state or firing ClientSync.
+                let unknown_reg = sunrise_sim::data_map_net::encode_sync_payload(
+                    "unknown:registry",
+                    &[("unknown:map".to_owned(), vec![])],
+                )
+                .unwrap();
+                let err = client
+                    .apply_packet(
+                        lp,
+                        sunrise_protocol::packets::play::Clientbound::CustomPayload(
+                            sunrise_protocol::packets::configuration::CustomPayload {
+                                channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
+                                data: unknown_reg,
+                            },
+                        ),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("unknown:registry"),
+                    "expected unknown registry error, got: {err}"
+                );
+
+                let unknown_map = sunrise_sim::data_map_net::encode_sync_payload(
+                    "minecraft:item",
+                    &[("probe:not_synced".to_owned(), vec![])],
+                )
+                .unwrap();
+                let err = client
+                    .apply_packet(
+                        lp,
+                        sunrise_protocol::packets::play::Clientbound::CustomPayload(
+                            sunrise_protocol::packets::configuration::CustomPayload {
+                                channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
+                                data: unknown_map,
+                            },
+                        ),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("minecraft:item") && err.contains("probe:not_synced"),
+                    "expected unknown map error naming registry and map, got: {err}"
+                );
+
+                // Synced transform rows with an unpaired UTF-16 surrogate or a NaN must fail via
+                // DetailedPacketError before publishing anything or firing ClientSync.
+                let bad_surrogate_transform = sunrise_sim::data_map_net::encode_sync_payload(
+                    "minecraft:block",
+                    &[(
+                        "neoforge:transformables".to_owned(),
+                        vec![(
+                            "minecraft:stone".to_owned(),
+                            Tag::compound([
+                                ("transformer", Tag::String("minecraft:axe".into())),
+                                (
+                                    "transform_data",
+                                    Tag::compound([
+                                        (
+                                            "block_state_provider",
+                                            Tag::compound([(
+                                                "id",
+                                                Tag::String("minecraft:dirt".into()),
+                                            )]),
+                                        ),
+                                        (
+                                            "sound",
+                                            Tag::String(sunrise_core::nbt::JavaString(vec![
+                                                0xd800,
+                                            ])),
+                                        ),
+                                    ]),
+                                ),
+                            ]),
+                        )],
+                    )],
+                )
+                .unwrap();
+                let err = client
+                    .apply_packet(
+                        lp,
+                        sunrise_protocol::packets::play::Clientbound::CustomPayload(
+                            sunrise_protocol::packets::configuration::CustomPayload {
+                                channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
+                                data: bad_surrogate_transform,
+                            },
+                        ),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("minecraft:block") && err.contains("UTF-16"),
+                    "expected DetailedPacketError refusing unpaired UTF-16 surrogate, got: {err}"
+                );
+
+                let bad_nan_transform = sunrise_sim::data_map_net::encode_sync_payload(
+                    "minecraft:block",
+                    &[(
+                        "neoforge:transformables".to_owned(),
+                        vec![(
+                            "minecraft:stone".to_owned(),
+                            Tag::compound([
+                                ("transformer", Tag::String("minecraft:axe".into())),
+                                (
+                                    "transform_data",
+                                    Tag::compound([
+                                        (
+                                            "block_state_provider",
+                                            Tag::compound([(
+                                                "id",
+                                                Tag::String("minecraft:dirt".into()),
+                                            )]),
+                                        ),
+                                        ("item_damage_per_use", Tag::Float(f32::NAN.to_bits())),
+                                    ]),
+                                ),
+                            ]),
+                        )],
+                    )],
+                )
+                .unwrap();
+                let err = client
+                    .apply_packet(
+                        lp,
+                        sunrise_protocol::packets::play::Clientbound::CustomPayload(
+                            sunrise_protocol::packets::configuration::CustomPayload {
+                                channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
+                                data: bad_nan_transform,
+                            },
+                        ),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("minecraft:block") && err.contains("non-finite"),
+                    "expected DetailedPacketError refusing NaN, got: {err}"
+                );
+                assert_eq!(
+                    coal.data(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: client,
+                            lp: &*lp
+                        },
+                        &FUEL
+                    ),
+                    Ok(Some(25))
+                );
+
+                assert_eq!(
+                    seen.lock()
+                        .unwrap()
+                        .iter()
+                        .rev()
+                        .take(2)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    vec![
+                        ("minecraft:item".to_owned(), DataMapsUpdateCause::ClientSync),
+                        ("minecraft:item".to_owned(), DataMapsUpdateCause::ClientSync),
+                    ]
+                );
+                {
+                    let reads = reads.lock().unwrap();
+                    assert_eq!(
+                        reads[2],
+                        [
+                            Ok(Some(10)),
+                            Ok(Some(5)),
+                            Ok(None),
+                            Err(DataMapError::UnknownType),
+                            Err(DataMapError::UnknownType),
+                        ]
+                    );
+                    assert_eq!(
+                        reads[3],
+                        [
+                            Ok(Some(25)),
+                            Ok(None),
+                            Ok(None),
+                            Err(DataMapError::UnknownType),
+                            Err(DataMapError::UnknownType),
+                        ]
+                    );
+                }
+
+                // Remote prediction: synced neoforge:block_transform_appenders installs a client-owned
+                // effective Transformers generation used by `block_transform`, and a reload clearing it
+                // removes the prediction.
+                let registry = client.pack.assets.registry;
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                let andesite = registry.default_state("minecraft:andesite").unwrap();
+                let cobblestone = registry.default_state("minecraft:cobblestone").unwrap();
+                lp.common.lv.world.set(2, 64, 2, andesite).unwrap();
+                let shovel = sunrise_items::items::ItemStack::new("minecraft:iron_shovel", 1);
+                let hit = sunrise_gameplay_common::game::Hit {
+                    pos: [2, 64, 2],
+                    face: [0, 1, 0],
+                    point: [2.5, 65.0, 2.5],
+                    inside: false,
+                };
+                assert!(client.block_transform(lp, &shovel, &hit, false).is_none());
+
+                let appender_transform = sunrise_sim::block_transform::parse_transform(
+                    &serde_json::json!({
+                        "block_state_provider": {
+                            "type": "minecraft:rule_based",
+                            "rules": [{
+                                "if_true": {
+                                    "type": "minecraft:matching_blocks",
+                                    "blocks": "minecraft:andesite"
+                                },
+                                "then": { "id": "minecraft:cobblestone" }
+                            }]
+                        },
+                        "sound": "minecraft:item.shovel.flatten"
+                    }),
+                    registry,
+                    &|_| None,
+                    &|_| true,
+                )
+                .unwrap();
+                let appender_sync = sunrise_sim::data_map_net::encode_sync_payload(
+                    "minecraft:block_transformer",
+                    &[(
+                        "neoforge:block_transform_appenders".to_owned(),
+                        vec![(
+                            "minecraft:shovel".to_owned(),
+                            Tag::List(vec![appender_transform.to_tag()]),
+                        )],
+                    )],
+                )
+                .unwrap();
+                client
+                    .apply_packet(
+                        lp,
+                        sunrise_protocol::packets::play::Clientbound::CustomPayload(
+                            sunrise_protocol::packets::configuration::CustomPayload {
+                                channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
+                                data: appender_sync,
+                            },
+                        ),
+                    )
+                    .unwrap();
+                let predicted = client
+                    .block_transform(lp, &shovel, &hit, false)
+                    .expect("synced appender must apply on remote client prediction");
+                assert_eq!(predicted.0, cobblestone);
+
+                // Reload sync removing the appender clears the client prediction.
+                let cleared_sync = sunrise_sim::data_map_net::encode_sync_payload(
+                    "minecraft:block_transformer",
+                    &[("neoforge:block_transform_appenders".to_owned(), vec![])],
+                )
+                .unwrap();
+                client
+                    .apply_packet(
+                        lp,
+                        sunrise_protocol::packets::play::Clientbound::CustomPayload(
+                            sunrise_protocol::packets::configuration::CustomPayload {
+                                channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
+                                data: cleared_sync,
+                            },
+                        ),
+                    )
+                    .unwrap();
+                assert!(
+                    client.block_transform(lp, &shovel, &hit, false).is_none(),
+                    "reloaded empty appender must clear client transform prediction"
+                );
+                assert_eq!(
+                    seen.lock()
+                        .unwrap()
+                        .iter()
+                        .rev()
+                        .take(2)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    vec![
+                        (
+                            "minecraft:block_transformer".to_owned(),
+                            DataMapsUpdateCause::ClientSync,
+                        ),
+                        (
+                            "minecraft:block_transformer".to_owned(),
+                            DataMapsUpdateCause::ClientSync,
+                        ),
+                    ]
+                );
+            });
         });
     });
 }

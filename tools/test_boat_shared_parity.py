@@ -136,9 +136,11 @@ class Side:
             self.cleanups.append((f'{name} proxy', stop.set))
             # A client that stalls before it opens its control socket makes `launch` fail with no game to quit:
             # it is stopped by that socket instead, registered before the launch.
-            sock = self.work / f'game-{name}' / 'c.sock'
+            sock_dir = lab.short_socket_dir('sctl-')
+            self.cleanups.append((f'{name} socket folder', lambda sock_dir=sock_dir: shutil.rmtree(sock_dir, ignore_errors=True)))
+            sock = sock_dir / 'c.sock'
             self.cleanups.append((f'{name} client launch', lambda sock=sock: stop_games_on(sock)))
-            game = Game(bins, resources, self.work / f'game-{name}')
+            game = Game(bins, resources, self.work / f'game-{name}', socket=sock)
             self.cleanups.append((f'{name} client', game.quit))
             game('connect', f'127.0.0.1:{listen}', name)
             game('wait-for', 'loaded', '--timeout', 180)

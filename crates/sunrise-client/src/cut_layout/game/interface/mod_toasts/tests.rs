@@ -28,9 +28,10 @@ fn client_toasts_share_the_draw_list_and_admit_replacements_before_updating() {
             .into();
             mod_platform::testing::with_mods(mods, || {
                 with_client_game(|game| {
+                    game.with_here(|game, lp| {
                     let saves = tempfile::tempdir().unwrap();
-                    game.show_title(game.new_title(saves.path().to_owned()));
-                    game.open_options(true);
+                    game.show_title(lp, game.new_title(saves.path().to_owned()));
+                    game.open_options(lp, true);
                     let kind = Identifier::parse("toast_fixture:progress").unwrap();
                     let sprite_id = Identifier::parse("minecraft:icon/checkmark").unwrap();
                     let sprite = *game.client.gui.atlas.gui_rect("icon/checkmark").unwrap();
@@ -43,7 +44,7 @@ fn client_toasts_share_the_draw_list_and_admit_replacements_before_updating() {
                     description.style.color = Some("#234567".into());
                     first.description = Some(description);
 
-                    let host: &dyn ClientHost = game;
+                    let host: &dyn ClientHost = &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp };
                     let apple_key = host
                         .item_key(&Identifier::parse("minecraft:apple").unwrap())
                         .unwrap();
@@ -71,10 +72,10 @@ fn client_toasts_share_the_draw_list_and_admit_replacements_before_updating() {
                     );
                     assert!(seen.lock().unwrap().is_empty(), "no synchronous dispatch");
 
-                    let draw = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>| {
-                        game.hud([960, 540])
+                    let draw = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn| {
+                        game.hud(lp, [960, 540])
                     };
-                    draw(game);
+                    draw(game, lp);
                     assert_eq!(*seen.lock().unwrap(), ["Queued sprite", "Queued item"]);
                     assert_eq!(
                         mod_entry(&game.client.toast_manager.visible[0].toast)
@@ -83,7 +84,7 @@ fn client_toasts_share_the_draw_list_and_admit_replacements_before_updating() {
                             .display_time(),
                         5000.0
                     );
-                    draw(game);
+                    draw(game, lp);
                     assert_eq!(
                         *seen.lock().unwrap(),
                         ["Queued sprite", "Queued item", "Follow-up"]
@@ -95,7 +96,7 @@ fn client_toasts_share_the_draw_list_and_admit_replacements_before_updating() {
                         entry.request.toast.slide.origin =
                             Some(Instant::now() - Duration::from_millis(700));
                     }
-                    let frame = draw(game);
+                    let frame = draw(game, lp);
                     let options_end = frame
                         .vertices
                         .iter()
@@ -138,7 +139,7 @@ fn client_toasts_share_the_draw_list_and_admit_replacements_before_updating() {
 
                     game.toggle_hide_gui();
                     assert!(
-                        draw(game)
+                        draw(game, lp)
                             .vertices
                             .iter()
                             .all(|v| v.color != rgba(0x12, 0x34, 0x56, 255)),
@@ -148,8 +149,8 @@ fn client_toasts_share_the_draw_list_and_admit_replacements_before_updating() {
 
                     let mut cancelled = ModToast::new(Text::literal("Ignore replacement"));
                     cancelled.kind = Some(kind.clone());
-                    (&*game as &dyn ClientHost).add_toast(cancelled).unwrap();
-                    draw(game);
+                    (&sunrise_client_gameplay::game::client_side::ClientAtRef { g: &*game, lp: &*lp } as &dyn ClientHost).add_toast(cancelled).unwrap();
+                    draw(game, lp);
                     let Toast::Mod(shown) = &mut game.client.toast_manager.visible[0].toast else {
                         panic!("expected mod toast")
                     };
@@ -161,8 +162,8 @@ fn client_toasts_share_the_draw_list_and_admit_replacements_before_updating() {
                     let mut replacement = ModToast::new(Text::literal("New content"));
                     replacement.kind = Some(kind);
                     replacement.display_ms = Some(2500);
-                    (&*game as &dyn ClientHost).add_toast(replacement).unwrap();
-                    draw(game);
+                    (&sunrise_client_gameplay::game::client_side::ClientAtRef { g: &*game, lp: &*lp } as &dyn ClientHost).add_toast(replacement).unwrap();
+                    draw(game, lp);
                     let shown = mod_entry(&game.client.toast_manager.visible[0].toast);
                     assert_eq!(game.client.toast_manager.visible.len(), 3);
                     assert!(game.client.toast_manager.queued.is_empty());
@@ -174,27 +175,27 @@ fn client_toasts_share_the_draw_list_and_admit_replacements_before_updating() {
 
                     game.add_toast(ModToast::new(Text::literal("Queued at disconnect")))
                         .unwrap();
-                    draw(game);
+                    draw(game, lp);
                     assert_eq!(game.client.toast_manager.queued.len(), 1);
                     game.add_toast(ModToast::new(Text::literal("Pending at disconnect")))
                         .unwrap();
                     assert_eq!(game.client.toast_manager.pending_mod.borrow().len(), 1);
-                    game.leave_server(None).unwrap();
-                    draw(game);
+                    game.leave_server(lp, None).unwrap();
+                    draw(game, lp);
                     assert!(game.client.toast_manager.visible.is_empty());
                     assert!(game.client.toast_manager.queued.is_empty());
                     assert_eq!(seen.lock().unwrap().last().unwrap(), "Queued at disconnect");
 
                     game.add_toast(ModToast::new(Text::literal("§a"))).unwrap();
-                    draw(game);
-                    draw(game);
+                    draw(game, lp);
+                    draw(game, lp);
                     let Toast::Mod(entry) = &mut game.client.toast_manager.visible[0].toast else {
                         panic!("expected formatting-only toast");
                     };
                     entry.request.toast.slide.origin =
                         Some(Instant::now() - Duration::from_secs(1));
                     let rect = *game.client.gui.atlas.gui_rect("toast/system").unwrap();
-                    let frame = draw(game);
+                    let frame = draw(game, lp);
                     let frame_bounds = frame
                         .vertices
                         .iter()
@@ -216,6 +217,7 @@ fn client_toasts_share_the_draw_list_and_admit_replacements_before_updating() {
                             },
                         );
                     assert_eq!(frame_bounds, [frame.width - 190.0, 0.0, frame.width, 32.0]);
+                });
                 });
             });
         },

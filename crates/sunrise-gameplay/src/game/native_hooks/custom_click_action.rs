@@ -9,6 +9,7 @@ impl crate::game::ServerGame<'_> {
     /// player is not swapped in. Server-side.
     pub(in crate::game) fn native_custom_click_action(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         player_entity_id: i32,
         name: &str,
@@ -16,6 +17,6 @@ impl crate::game::ServerGame<'_> {
         payload: Option<&Tag>,
         cancel: &mut bool,
     ) {
-        self.fire_custom_click_action(player, player_entity_id, name, id, payload, cancel);
+        self.fire_custom_click_action(lp, player, player_entity_id, name, id, payload, cancel);
     }
 }

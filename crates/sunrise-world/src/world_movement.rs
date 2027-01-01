@@ -8,7 +8,7 @@ use crate::{
     entity_obstruction::EntityIdentity,
 };
 use sunrise_core::geometry::{
-    Aabb, Axis, MovementCollider, ShapeOp, Vec3, VoxelShape, entity_collision_bounds,
+    Aabb, Axis, MovementCollider, Vec3, VoxelShape, entity_collision_bounds,
     oriented::OrientedCollider, try_resolve_step_movement_colliders_into,
 };
 
@@ -72,10 +72,6 @@ thread_local! {
     /// allocates nothing once the list has grown to fit.
     static COLLIDERS: std::cell::RefCell<Vec<OrientedCollider>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// The collected voxel shapes of the collision query in progress, kept between queries
-    /// so repeated entity moves allocate no scratch vector.
-    static SHAPES: std::cell::RefCell<Vec<VoxelShape>> =
-        const { std::cell::RefCell::new(Vec::new()) };
     /// The collected movement colliders (unit cubes + voxel shapes) of the move in progress,
     /// kept between queries so repeated entity moves allocate no scratch vector.
     static MOVEMENT_COLLIDERS: std::cell::RefCell<Vec<MovementCollider>> =
@@ -95,24 +91,6 @@ impl Drop for Colliders {
     fn drop(&mut self) {
         self.0.clear();
         COLLIDERS.with(|list| *list.borrow_mut() = std::mem::take(&mut self.0));
-    }
-}
-
-/// Reuse ordinary collision scratch without pinning an exceptional sweep to the thread.
-struct Shapes(Vec<VoxelShape>);
-
-impl Shapes {
-    fn take() -> Self {
-        Self(SHAPES.with(|list| std::mem::take(&mut *list.borrow_mut())))
-    }
-}
-
-impl Drop for Shapes {
-    fn drop(&mut self) {
-        if self.0.capacity() <= MAX_RETAINED_SHAPE_BYTES / std::mem::size_of::<VoxelShape>() {
-            self.0.clear();
-            SHAPES.with(|list| *list.borrow_mut() = std::mem::take(&mut self.0));
-        }
     }
 }
 
@@ -250,9 +228,8 @@ where
         .movement_border(request.entity, request.bounds)
         .map_err(CollisionScanError::World)?
     {
-        let entity = VoxelShape::from_box(request.bounds).map_err(CollisionScanError::Shape)?;
         return border
-            .join_is_not_empty(&entity, ShapeOp::AND)
+            .intersects_aabb(request.bounds)
             .map(|overlap| !overlap)
             .map_err(CollisionScanError::Shape);
     }
@@ -269,45 +246,41 @@ pub fn in_range_of_ground<W, E>(world: &mut W, bounds: Aabb) -> bool
 where
     W: BlockCollisionWorld<Error = E> + EntityMovementWorld<Error = E>,
 {
-    // getAvailableSpaceBelow collects the colliders of the box one block under
-    // the feet up to them; the body's own colliders come with that box.
+    // getAvailableSpaceBelow collects the colliders of the box one block under the feet.
     let below = bounds.move_by(Vec3::new(0.0, -GROUND_RANGE, 0.0));
     let reach = Aabb::new(below.min_position(), bounds.max_position());
-    let Ok(scan) = BlockCollisionScan::new(
+    let mut colliders = MovementColliders::take();
+    if BlockCollisionScan::collect_colliders(
         world,
-        // collectAllColliders without the body's own context, as
-        // no_collision_empty: it changes only powder snow and a strider's
-        // fluids, neither of which holds a flying player up.
         CollisionContext::empty(false),
         reach,
-        false,
         1_000_000,
-    ) else {
+        &mut colliders.0,
+    )
+    .is_err()
+    {
         return false;
-    };
-    let mut colliders = Shapes::take();
-    for hit in scan {
-        let Ok(hit) = hit else {
-            return false;
-        };
-        colliders.0.push(hit.shape);
     }
     in_range_of_ground_among(bounds, &colliders.0)
 }
 
 /// The collider half: `collectAllColliders(body).isEmpty()` and `Shapes.collide`
 /// one block down from the body.
-fn in_range_of_ground_among(bounds: Aabb, colliders: &[VoxelShape]) -> bool {
-    let Ok(body) = VoxelShape::from_box(bounds) else {
-        return false;
-    };
-    if colliders
-        .iter()
-        .any(|shape| shape.join_is_not_empty(&body, ShapeOp::AND).unwrap_or(true))
+fn in_range_of_ground_among(bounds: Aabb, colliders: &[MovementCollider]) -> bool {
+    if (!bounds.min_position().is_finite() || !bounds.max_position().is_finite())
+        && VoxelShape::from_box(bounds).is_err()
     {
         return false;
     }
-    -VoxelShape::collide_all(Axis::Y, bounds, colliders, -GROUND_RANGE) < GROUND_RANGE
+    if colliders
+        .iter()
+        .any(|collider| collider.intersects_aabb(bounds).unwrap_or(true))
+    {
+        return false;
+    }
+    -VoxelShape::collide_each(colliders, -GROUND_RANGE, |collider, amount| {
+        collider.collide(Axis::Y, bounds, amount)
+    }) < GROUND_RANGE
 }
 
 #[cfg(test)]
@@ -448,29 +421,74 @@ mod ground_range_tests {
     /// player lands.
     #[test]
     fn a_body_on_or_near_the_floor_is_in_range_of_ground() {
-        assert!(in_range_of_ground_among(body(1.0), &[block(0.0, 0.0, 0.0)]));
+        let floor = MovementCollider::Voxel(block(0.0, 0.0, 0.0));
+        let unit = MovementCollider::UnitCube(sunrise_core::position::BlockPos::new(0, 0, 0));
+        let slab = VoxelShape::from_box(Aabb::new(Vec3::ZERO, Vec3::new(1.0, 0.5, 1.0))).unwrap();
+        let translated =
+            MovementCollider::TranslatedVoxel(sunrise_core::position::BlockPos::new(0, 0, 0), slab);
+        assert!(in_range_of_ground_among(
+            body(1.0),
+            std::slice::from_ref(&floor)
+        ));
+        assert!(in_range_of_ground_among(
+            body(1.0),
+            std::slice::from_ref(&unit)
+        ));
+        assert!(in_range_of_ground_among(body(1.0), &[translated]));
         // Hovering half a block up: the ground is still within its reach.
-        assert!(in_range_of_ground_among(body(1.5), &[block(0.0, 0.0, 0.0)]));
+        assert!(in_range_of_ground_among(body(1.5), &[floor]));
+        assert!(in_range_of_ground_among(body(1.5), &[unit]));
     }
 
     /// Nothing within a block below the feet: mid-air, so the player keeps
     /// flying.
     #[test]
     fn a_body_high_in_the_air_is_not_in_range_of_ground() {
-        assert!(!in_range_of_ground_among(
-            body(10.0),
-            &[block(0.0, 0.0, 0.0)]
-        ));
+        let floor = MovementCollider::Voxel(block(0.0, 0.0, 0.0));
+        assert!(!in_range_of_ground_among(body(10.0), &[floor]));
         assert!(!in_range_of_ground_among(body(10.0), &[]));
     }
 
     /// A body inside a block is not standing on ground.
     #[test]
     fn a_body_inside_a_block_is_not_in_range_of_ground() {
+        let floor = MovementCollider::Voxel(block(0.0, 0.0, 0.0));
+        assert!(!in_range_of_ground_among(body(0.5), &[floor]));
         assert!(!in_range_of_ground_among(
             body(0.5),
-            &[block(0.0, 0.0, 0.0)]
+            &[MovementCollider::UnitCube(
+                sunrise_core::position::BlockPos::new(0, 0, 0)
+            )]
         ));
+    }
+
+    /// A shape error during the body-intersection check fails conservatively.
+    #[test]
+    fn shape_error_in_body_check_fails_conservatively() {
+        let dense = VoxelShape::from_grid(
+            [
+                (0..=1024).map(|i| i as f64 / 1024.0).collect(),
+                (0..=1024).map(|i| i as f64 / 1024.0).collect(),
+                vec![0.0, 1.0],
+            ],
+            &vec![true; 1024 * 1024],
+        )
+        .unwrap();
+        let colliding_err = MovementCollider::TranslatedVoxel(
+            sunrise_core::position::BlockPos::new(0, 0, 0),
+            dense,
+        );
+        let floor = MovementCollider::UnitCube(sunrise_core::position::BlockPos::new(0, -1, 0));
+        let probe = Aabb::new(Vec3::new(0.0, 0.0, 0.125), Vec3::new(1.0, 1.0, 0.875));
+        assert_eq!(
+            colliding_err.intersects_aabb(probe),
+            Err(sunrise_core::geometry::ShapeError::TooLarge)
+        );
+        assert!(in_range_of_ground_among(
+            probe,
+            std::slice::from_ref(&floor)
+        ));
+        assert!(!in_range_of_ground_among(probe, &[colliding_err, floor]));
     }
 
     #[test]

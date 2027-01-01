@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "cross_line_proof:block/ticker" }
+  }
+}

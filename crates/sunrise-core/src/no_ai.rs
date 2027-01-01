@@ -17,7 +17,7 @@ pub const REFUSAL: &str = "AI features are off: turn off No AI in the launcher's
 pub fn parse(text: &str) -> bool {
     text.lines().any(|line| {
         line.split_once(':')
-            .is_some_and(|(k, v)| k.trim() == KEY && v.trim() == "true")
+            .is_some_and(|(k, v)| k.trim() == KEY && v.trim() == "true") // java-string: sunrise-extras.txt is Sunrise-only
     })
 }
 
@@ -30,7 +30,7 @@ pub fn is_on(home: &Path) -> bool {
 pub fn with(text: &str, on: bool) -> String {
     let mut out: String = text
         .lines()
-        .filter(|line| line.split_once(':').is_none_or(|(k, _)| k.trim() != KEY))
+        .filter(|line| line.split_once(':').is_none_or(|(k, _)| k.trim() != KEY)) // java-string: sunrise-extras.txt is Sunrise-only
         .flat_map(|line| [line, "\n"])
         .collect();
     out.push_str(&format!("{KEY}:{on}\n"));

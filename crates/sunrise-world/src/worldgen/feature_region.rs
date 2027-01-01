@@ -15,7 +15,8 @@ use crate::{
     registry::BlockStateId,
     tick_data::TickKind,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::{
     position::{BlockPos, ChunkPos},
     ticks::{
@@ -84,7 +85,7 @@ enum ChunkIndex {
         /// Row by row from `origin`; `u32::MAX` where no chunk is.
         cells: Vec<u32>,
     },
-    Sparse(HashMap<(i32, i32), u32>),
+    Sparse(FxHashMap<(i32, i32), u32>), // LOOKUP
 }
 impl ChunkIndex {
     /// The largest grid, in chunk columns.
@@ -96,7 +97,7 @@ impl ChunkIndex {
         let columns = i64::from(positions.iter().map(|p| p.0).max()?) - i64::from(x0) + 1;
         let rows = i64::from(positions.iter().map(|p| p.1).max()?) - i64::from(z0) + 1;
         if columns * rows > Self::GRID_CELLS {
-            let mut map = HashMap::with_capacity(positions.len());
+            let mut map = FxHashMap::with_capacity_and_hasher(positions.len(), Default::default()); // LOOKUP
             for (i, &p) in positions.iter().enumerate() {
                 if map.insert(p, i as u32).is_some() {
                     return None;
@@ -207,6 +208,10 @@ impl<'r, B: TerrainBlockStates> TerrainRegion<'r, B> {
     pub fn with_world_seed(mut self, seed: i64) -> Self {
         self.world_seed = Some(seed);
         self
+    }
+    /// The level the region was built for, if its generator knows it.
+    pub(super) fn known_level_key(&self) -> Option<sunrise_core::level_key::LevelKey> {
+        self.level_key
     }
     /// Supply the level being decorated (`WorldGenLevel.getLevel().dimension()`).
     pub fn with_level_key(mut self, level: Option<sunrise_core::level_key::LevelKey>) -> Self {

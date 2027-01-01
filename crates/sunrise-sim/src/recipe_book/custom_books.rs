@@ -22,7 +22,7 @@ pub struct BookFlags {
 /// The flags of mods' books, by id, in id order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustomBooks {
-    books: BTreeMap<String, BookFlags>,
+    books: BTreeMap<String, BookFlags>, // LOOKUP
 }
 
 impl CustomBooks {
@@ -54,7 +54,7 @@ impl CustomBooks {
     }
     /// Every book with saved flags and its flags, in id order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, BookFlags)> {
-        self.books.iter().map(|(id, flags)| (id.as_str(), *flags))
+        self.books.iter().map(|(id, flags)| (id.as_str(), *flags)) // ORDER-FREE: sorted keys
     }
     /// How many books have saved flags.
     pub fn len(&self) -> usize {
@@ -75,7 +75,7 @@ impl CustomBooks {
             log::warn!("Sunrise: {EXTENSION} is not a compound; mods' recipe books read as closed");
             return Self::default();
         };
-        let mut books = BTreeMap::new();
+        let mut books = BTreeMap::new(); // LOOKUP
         for (id, value) in entries {
             let id = id.to_string_lossy();
             match read_flags(value) {

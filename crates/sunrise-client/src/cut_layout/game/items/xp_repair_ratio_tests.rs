@@ -71,58 +71,68 @@ fn with_parts(test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>, &Ra
 
 /// Holds a Mending diamond pickaxe with `damage`, and the helmet slot an
 /// undamaged Mending diamond helmet.
-fn hold_pickaxe(game: &mut sunrise_gameplay::game::ServerGame<'_>, damage: u32) {
-    game.selected = 0;
+fn hold_pickaxe(
+    _game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    damage: u32,
+) {
+    lp.common.pl.selected = 0;
     let mut pickaxe = ItemStack::new("minecraft:diamond_pickaxe", 1);
     pickaxe.damage = damage;
     pickaxe.enchant("minecraft:mending", 1);
-    game.inventory[0] = Some(pickaxe);
-    game.offhand = None;
+    lp.common.pl.inventory[0] = Some(pickaxe);
+    lp.common.pl.offhand = None;
     let mut helmet = ItemStack::new("minecraft:diamond_helmet", 1);
     helmet.enchant("minecraft:mending", 1);
-    game.armor = [None, None, None, Some(helmet)];
+    lp.common.pl.armor = [None, None, None, Some(helmet)];
 }
 
-fn pickaxe_damage(game: &sunrise_gameplay::game::ServerGame<'_>) -> u32 {
-    game.inventory[0].as_ref().unwrap().damage
+fn pickaxe_damage(
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> u32 {
+    lp.common.pl.inventory[0].as_ref().unwrap().damage
 }
 
 /// Mending with 5 points and a part's `answer`: the pickaxe's damage after,
 /// and the experience left for the player.
 fn mend(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     part: &Ratio,
     damage: u32,
     answer: Option<f32>,
 ) -> (u32, i32) {
-    hold_pickaxe(game, damage);
+    hold_pickaxe(game, lp, damage);
     part.answer(answer);
-    let rest = game.mending(5);
-    (pickaxe_damage(game), rest)
+    let rest = game.mending(lp, 5);
+    (pickaxe_damage(game, lp), rest)
 }
 
 #[test]
 #[ignore = "daily"]
 fn the_ratio_a_part_answers_scales_the_repair() {
     with_parts(|game, pickaxe, helmet| {
-        // No answer is vanilla: 5 points repair 10.
-        assert_eq!(mend(game, pickaxe, 100, None), (90, 0));
-        // The part is asked once, with vanilla Mending's 2.0 per point.
-        assert_eq!(pickaxe.take_asked(), [(5, 2.0)]);
-        // 4.0 repairs 20; 0.5 repairs floor(2.5) = 2 and spends 5 − 2·5/2 = 0.
-        assert_eq!(mend(game, pickaxe, 100, Some(4.0)), (80, 0));
-        assert_eq!(mend(game, pickaxe, 100, Some(0.5)), (98, 0));
-        // 0 takes the positive vanilla repair to nothing: the 5 points stay
-        // the player's.
-        assert_eq!(mend(game, pickaxe, 100, Some(0.0)), (100, 5));
-        // Damage 3 at 2.0: 3 repaired of 10, 5 − 3·5/10 = 4 left. The second
-        // pass finds nothing damaged.
-        assert_eq!(mend(game, pickaxe, 3, Some(2.0)), (0, 4));
-        // At 4.0, 3 repaired of 20 spends 3·5/20 = 0 points: all 5 are left.
-        assert_eq!(mend(game, pickaxe, 3, Some(4.0)), (0, 5));
-        pickaxe.take_asked();
-        // Only the picked stack's part: the undamaged helmet's is never asked.
-        assert!(helmet.take_asked().is_empty());
+        game.with_turn(|game, lp| {
+            // No answer is vanilla: 5 points repair 10.
+            assert_eq!(mend(game, lp, pickaxe, 100, None), (90, 0));
+            // The part is asked once, with vanilla Mending's 2.0 per point.
+            assert_eq!(pickaxe.take_asked(), [(5, 2.0)]);
+            // 4.0 repairs 20; 0.5 repairs floor(2.5) = 2 and spends 5 − 2·5/2 = 0.
+            assert_eq!(mend(game, lp, pickaxe, 100, Some(4.0)), (80, 0));
+            assert_eq!(mend(game, lp, pickaxe, 100, Some(0.5)), (98, 0));
+            // 0 takes the positive vanilla repair to nothing: the 5 points stay
+            // the player's.
+            assert_eq!(mend(game, lp, pickaxe, 100, Some(0.0)), (100, 5));
+            // Damage 3 at 2.0: 3 repaired of 10, 5 − 3·5/10 = 4 left. The second
+            // pass finds nothing damaged.
+            assert_eq!(mend(game, lp, pickaxe, 3, Some(2.0)), (0, 4));
+            // At 4.0, 3 repaired of 20 spends 3·5/20 = 0 points: all 5 are left.
+            assert_eq!(mend(game, lp, pickaxe, 3, Some(4.0)), (0, 5));
+            pickaxe.take_asked();
+            // Only the picked stack's part: the undamaged helmet's is never asked.
+            assert!(helmet.take_asked().is_empty());
+        });
     });
 }
 
@@ -130,15 +140,20 @@ fn the_ratio_a_part_answers_scales_the_repair() {
 #[ignore = "daily"]
 fn bad_ratios_never_break_the_repair() {
     with_parts(|game, pickaxe, _| {
-        // Not finite: refused, vanilla's repair of 10.
-        assert_eq!(mend(game, pickaxe, 100, Some(f32::NAN)), (90, 0));
-        assert_eq!(mend(game, pickaxe, 100, Some(f32::INFINITY)), (90, 0));
-        assert_eq!(mend(game, pickaxe, 100, Some(f32::NEG_INFINITY)), (90, 0));
-        // Negative counts as 0: no damage added, the points left unspent.
-        assert_eq!(mend(game, pickaxe, 100, Some(-1.0)), (100, 5));
-        // Huge: i32::MAX, capped at the damage. 100·5/i32::MAX spends 0 points.
-        assert_eq!(mend(game, pickaxe, 100, Some(1e30)), (0, 5));
-        assert_eq!(mend(game, pickaxe, 100, Some(f32::MAX)), (0, 5));
+        game.with_turn(|game, lp| {
+            // Not finite: refused, vanilla's repair of 10.
+            assert_eq!(mend(game, lp, pickaxe, 100, Some(f32::NAN)), (90, 0));
+            assert_eq!(mend(game, lp, pickaxe, 100, Some(f32::INFINITY)), (90, 0));
+            assert_eq!(
+                mend(game, lp, pickaxe, 100, Some(f32::NEG_INFINITY)),
+                (90, 0)
+            );
+            // Negative counts as 0: no damage added, the points left unspent.
+            assert_eq!(mend(game, lp, pickaxe, 100, Some(-1.0)), (100, 5));
+            // Huge: i32::MAX, capped at the damage. 100·5/i32::MAX spends 0 points.
+            assert_eq!(mend(game, lp, pickaxe, 100, Some(1e30)), (0, 5));
+            assert_eq!(mend(game, lp, pickaxe, 100, Some(f32::MAX)), (0, 5));
+        });
     });
 }
 
@@ -146,28 +161,33 @@ fn bad_ratios_never_break_the_repair() {
 #[ignore = "daily"]
 fn orb_pickup_repairs_through_the_part() {
     with_parts(|game, pickaxe, _| {
-        game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-            game.motion,
-            sunrise_core::geometry::Vec3::ZERO,
-        ));
-        sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
-        let player = game.player(123).unwrap();
-        for (damage, answer, after, experience) in [
-            (100, None, 90, 0),
-            (100, Some(4.0), 80, 0),
-            (100, Some(0.0), 100, 5),
-            (3, Some(2.0), 0, 4),
-        ] {
-            hold_pickaxe(game, damage);
-            pickaxe.answer(answer);
-            game.experience = Default::default();
-            assert!(game.player_set_exp_cooldown(player, 0));
-            game.add_orb([0.0; 3], 5);
-            game.tick_experience();
-            assert_eq!(pickaxe_damage(game), after);
-            assert_eq!(game.experience.total, experience);
-        }
-        assert_eq!(pickaxe.take_asked()[0], (5, 2.0));
+        game.with_turn(|game, lp| {
+            lp.common
+                .pl
+                .player
+                .set_live(sunrise_sim::motion::PlayerMotion::new(
+                    game.motion,
+                    sunrise_core::geometry::Vec3::ZERO,
+                ));
+            sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(game, lp, 20, 123);
+            let player = game.player(lp, 123).unwrap();
+            for (damage, answer, after, experience) in [
+                (100, None, 90, 0),
+                (100, Some(4.0), 80, 0),
+                (100, Some(0.0), 100, 5),
+                (3, Some(2.0), 0, 4),
+            ] {
+                hold_pickaxe(game, lp, damage);
+                pickaxe.answer(answer);
+                lp.common.pl.experience = Default::default();
+                assert!(game.player_set_exp_cooldown(lp, player, 0));
+                game.add_orb(lp, [0.0; 3], 5);
+                game.tick_experience(lp);
+                assert_eq!(pickaxe_damage(game, lp), after);
+                assert_eq!(lp.common.pl.experience.total, experience);
+            }
+            assert_eq!(pickaxe.take_asked()[0], (5, 2.0));
+        });
     });
 }
 
@@ -178,54 +198,57 @@ fn orb_pickup_repairs_through_the_part() {
 #[ignore = "daily"]
 fn a_data_packs_mending_arrives_as_the_ratio() {
     with_parts(|game, pickaxe, _| {
-        let root = std::env::temp_dir().join(format!("sunrise-xp-repair-{}", std::process::id()));
-        let pack = root.join("datapacks/mending");
-        let definitions = pack.join("data/minecraft/enchantment");
-        std::fs::create_dir_all(&definitions).unwrap();
-        std::fs::write(
-            pack.join("pack.mcmeta"),
-            r#"{"pack":{"description":"xp_repair_ratio fixture"}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("datapacks.json"),
-            r#"{"enabled":["file/mending"],"disabled":[]}"#,
-        )
-        .unwrap();
-        let mending = serde_json::json!({
-            "anvil_cost": 4,
-            "description": {"translate": "enchantment.minecraft.mending"},
-            "effects": {"minecraft:repair_with_xp": [
-                {"effect": {"type": "minecraft:multiply", "factor": 0.3}}
-            ]},
-            "max_cost": {"base": 75, "per_level_above_first": 25},
-            "max_level": 1,
-            "min_cost": {"base": 25, "per_level_above_first": 25},
-            "slots": ["any"],
-            "supported_items": "#minecraft:enchantable/durability",
-            "weight": 2
-        });
-        std::fs::write(
-            definitions.join("mending.json"),
-            serde_json::to_vec(&mending).unwrap(),
-        )
-        .unwrap();
-        game.server.world_root = root.clone();
-        let stack = game.reload_datapacks(false, &[]).unwrap();
-        let resources = game.options.resources.clone();
-        game.server.world_tables.0 = game
-            .stage_world_tables(&stack, false, &resources)
-            .unwrap()
-            .tables;
+        game.with_turn(|game, lp| {
+            let root =
+                std::env::temp_dir().join(format!("sunrise-xp-repair-{}", std::process::id()));
+            let pack = root.join("datapacks/mending");
+            let definitions = pack.join("data/minecraft/enchantment");
+            std::fs::create_dir_all(&definitions).unwrap();
+            std::fs::write(
+                pack.join("pack.mcmeta"),
+                r#"{"pack":{"description":"xp_repair_ratio fixture"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("datapacks.json"),
+                r#"{"enabled":["file/mending"],"disabled":[]}"#,
+            )
+            .unwrap();
+            let mending = serde_json::json!({
+                "anvil_cost": 4,
+                "description": {"translate": "enchantment.minecraft.mending"},
+                "effects": {"minecraft:repair_with_xp": [
+                    {"effect": {"type": "minecraft:multiply", "factor": 0.3}}
+                ]},
+                "max_cost": {"base": 75, "per_level_above_first": 25},
+                "max_level": 1,
+                "min_cost": {"base": 25, "per_level_above_first": 25},
+                "slots": ["any"],
+                "supported_items": "#minecraft:enchantable/durability",
+                "weight": 2
+            });
+            std::fs::write(
+                definitions.join("mending.json"),
+                serde_json::to_vec(&mending).unwrap(),
+            )
+            .unwrap();
+            game.server.session.install_fixture_root(root.clone());
+            let stack = game.reload_datapacks(lp, false, &[]).unwrap();
+            let resources = game.options.resources.clone();
+            game.server.world_tables.0 = game
+                .stage_world_tables(lp, &stack, false, &resources)
+                .unwrap()
+                .tables;
 
-        for answer in [None, Some(2.0_f32 / 7.0)] {
-            hold_pickaxe(game, 100);
-            pickaxe.answer(answer);
-            game.mending(7);
-            assert_eq!(pickaxe_damage(game), 98);
-            assert_eq!(pickaxe.take_asked(), [(7, 2.0 / 7.0)]);
-        }
-        let _ = std::fs::remove_dir_all(root);
+            for answer in [None, Some(2.0_f32 / 7.0)] {
+                hold_pickaxe(game, lp, 100);
+                pickaxe.answer(answer);
+                game.mending(lp, 7);
+                assert_eq!(pickaxe_damage(game, lp), 98);
+                assert_eq!(pickaxe.take_asked(), [(7, 2.0 / 7.0)]);
+            }
+            let _ = std::fs::remove_dir_all(root);
+        });
     });
 }
 

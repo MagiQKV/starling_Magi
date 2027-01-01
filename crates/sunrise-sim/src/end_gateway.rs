@@ -5,6 +5,7 @@
 //! `TheEndGatewayBlockEntity.getPortalPosition` (where it lands).
 use crate::nether_portal::{ENTITY_DELAY, PortalState};
 use crate::projectiles::{Projectile, ProjectileKind};
+use crate::store::entity_store::SyncBits;
 use sunrise_core::{geometry::Vec3, position::BlockPos};
 
 /// The End gateway travel of one entity.
@@ -87,27 +88,28 @@ pub fn swept_gateway(
 /// are not looked at.
 pub fn pearl_gateway(
     pearl: &Projectile,
+    pos: Vec3,
     is_gateway: impl FnMut(BlockPos) -> bool,
 ) -> Option<BlockPos> {
     if !matches!(pearl.kind, ProjectileKind::EnderPearl) {
         return None;
     }
     let size = pearl.kind.size() as f32;
-    swept_gateway(pearl.previous, pearl.core.position, size, size, is_gateway)
+    swept_gateway(pearl.previous, pos, size, size, is_gateway)
 }
 
 /// A thrown ender pearl at its gateway's exit `at`
 /// (`EndGatewayBlock.getPortalDestination` for a `ThrownEnderpearl`: a
 /// `TeleportTransition` with no motion, rotation 0 and nothing relative).
 /// It falls from there and takes its owner where it lands.
-pub fn place_pearl(pearl: &mut Projectile, at: Vec3) {
-    pearl.core.position = at;
+pub fn place_pearl(pearl: &mut Projectile, pos: &mut Vec3, vel: &mut Vec3, at: Vec3) {
+    *pos = at;
     pearl.previous = at;
-    pearl.core.velocity = Vec3::ZERO;
+    *vel = Vec3::ZERO;
     pearl.yaw = 0.0;
     pearl.pitch = 0.0;
     // A server tells its clients of the jump at once.
-    pearl.needs_sync = true;
+    pearl.request_sync(SyncBits::NEEDS);
 }
 
 /// The bottom centre of a block (`Vec3.atBottomCenterOf`): where a traveller
@@ -123,6 +125,7 @@ pub fn bottom_center(p: [i32; 3]) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::projectiles::rig::Rig;
 
     /// The gateway of the issue: a block at [702, 100, 0] in the End.
     const GATEWAY: [i32; 3] = [702, 100, 0];
@@ -233,12 +236,12 @@ mod tests {
 
     /// The ticks a projectile flies, thrown east at the gateway, until its
     /// move goes through one (`None` if it never does in 5 ticks).
-    fn thrown_at_gateway(kind: ProjectileKind) -> (Projectile, Option<BlockPos>) {
-        let mut shot = Projectile::new(kind, at(699.5, 100.3, 0.5), None);
-        shot.core.velocity = at(1.5, 0.0, 0.0);
+    fn thrown_at_gateway(kind: ProjectileKind) -> (Rig, Option<BlockPos>) {
+        let mut shot = Rig::new(kind, at(699.5, 100.3, 0.5), None);
+        shot.vel = at(1.5, 0.0, 0.0);
         for _ in 0..5 {
             shot.tick(&Open);
-            if let Some(g) = pearl_gateway(&shot, is_gateway) {
+            if let Some(g) = pearl_gateway(&shot.p, shot.pos, is_gateway) {
                 return (shot, Some(g));
             }
         }
@@ -257,16 +260,17 @@ mod tests {
         assert_eq!(traveller.travel(true), Some(gateway));
         // getPortalDestination: at the exit, no motion and rotation 0.
         let exit = bottom_center([8, 100, 0]);
-        place_pearl(&mut pearl, exit);
-        assert_eq!(pearl.core.position, exit);
+        let Rig { p, pos, vel, .. } = &mut pearl;
+        place_pearl(p, pos, vel, exit);
+        assert_eq!(pearl.pos, exit);
         assert_eq!(pearl.previous, exit);
-        assert_eq!(pearl.core.velocity, Vec3::ZERO);
+        assert_eq!(pearl.vel, Vec3::ZERO);
         assert_eq!((pearl.yaw, pearl.pitch), (0.0, 0.0));
         // It falls straight down from the exit (ThrowableProjectile gravity,
         // then inertia), where it lands and takes its owner along.
         pearl.tick(&Open);
-        assert_eq!((pearl.core.position.x, pearl.core.position.z), (8.5, 0.5));
-        assert!((pearl.core.position.y - (100.0 - 0.03 * 0.99)).abs() < 1e-9);
+        assert_eq!((pearl.pos.x, pearl.pos.z), (8.5, 0.5));
+        assert!((pearl.pos.y - (100.0 - 0.03 * 0.99)).abs() < 1e-9);
         // The pearl is out of the gateway: it does not go back at once.
         assert_eq!(traveller.travel(true), None);
         assert_eq!(traveller.cooldown(), ENTITY_DELAY - 1);
@@ -275,11 +279,11 @@ mod tests {
     #[test]
     fn a_pearl_flying_past_the_gateway_stays_out_of_it() {
         // Thrown one block higher, over the gateway block.
-        let mut pearl = Projectile::new(ProjectileKind::EnderPearl, at(699.5, 101.3, 0.5), None);
-        pearl.core.velocity = at(1.5, 0.0, 0.0);
+        let mut pearl = Rig::new(ProjectileKind::EnderPearl, at(699.5, 101.3, 0.5), None);
+        pearl.vel = at(1.5, 0.0, 0.0);
         for _ in 0..5 {
             pearl.tick(&Open);
-            assert_eq!(pearl_gateway(&pearl, is_gateway), None);
+            assert_eq!(pearl_gateway(&pearl.p, pearl.pos, is_gateway), None);
         }
         // Only the pearl travels: a snowball on the same path is not taken in.
         assert_eq!(thrown_at_gateway(ProjectileKind::Snowball).1, None);

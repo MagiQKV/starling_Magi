@@ -85,9 +85,12 @@ pub(crate) fn game_as_client<'a>(
 
 /// The vertices `beacon_geometry` writes for a camera at (0.5, 70, 0.5).
 #[cfg(test)]
-fn beam_vertices(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) -> usize {
+fn beam_vertices(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) -> usize {
     let mut out = Vec::new();
-    game.beacon_geometry(glam::DVec3::new(0.5, 70.0, 0.5), 0.0, &mut out);
+    game.beacon_geometry(lp, glam::DVec3::new(0.5, 70.0, 0.5), 0.0, &mut out);
     out.len()
 }
 
@@ -97,43 +100,53 @@ fn a_beam_draws_inside_the_render_distance_only_and_leaves_with_its_column() {
     let mut resources = None;
     let mut game = game(&mut resources);
     // The streaming radius keeps a chunk past the render distance, as a server's view distance can.
-    game.client.settings.render_distance = 4;
-    game.client.streaming.radius = 5;
-    game.client.settings.sunrise.lod_distance = 256;
-    game.client.lod.0 = Some(sunrise_client::lod::Lod::new(
-        game.client.streaming.lod_source(),
-        game.worker_context(),
-    ));
-    let beacon = || {
-        BlockEntity::Beacon(Box::new(Beacon {
-            levels: 1,
-            sections: vec![(0xff_ff_ff, 4)],
-            ..Default::default()
-        }))
-    };
-    // The beams' centres are 63 and 64 blocks from the camera.
-    for (x, chunk) in [(63, 3), (64, 4)] {
-        game.world
-            .chunks
-            .insert((chunk, 0), Arc::new(Chunk::empty(chunk, 0)));
-        game.world.block_entities.insert((x, 60, 0), beacon());
-    }
-    let both = beam_vertices(&mut game);
-    assert!(both > 0, "the beam inside the render distance draws");
-    game.world.block_entities.remove(&(64, 60, 0));
-    assert_eq!(
-        beam_vertices(&mut game),
-        both,
-        "the one at 64 blocks is culled"
-    );
-    // Unloaded with its far terrain kept, the beam goes though the camera is in range.
-    let mut gone = [(3, 0)].into_iter().collect();
-    game.forget_remote_columns(&mut gone, true);
-    assert_eq!(
-        beam_vertices(&mut game),
-        0,
-        "an unloaded beacon draws no beam"
-    );
+    game.with_here(|game, lp| {
+        game.client.settings.render_distance = 4;
+        game.client.streaming.radius = 5;
+        game.client.settings.sunrise.lod_distance = 256;
+        game.client.lod.0 = Some(sunrise_client::lod::Lod::new(
+            game.client.streaming.lod_source(),
+            game.worker_context(),
+        ));
+        let beacon = || {
+            BlockEntity::Beacon(Box::new(Beacon {
+                levels: 1,
+                sections: vec![(0xff_ff_ff, 4)],
+                ..Default::default()
+            }))
+        };
+
+        // The beams' centres are 63 and 64 blocks from the camera.
+        for (x, chunk) in [(63, 3), (64, 4)] {
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((chunk, 0), Arc::new(Chunk::empty(chunk, 0)));
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .insert((x, 60, 0), beacon());
+        }
+        let both = beam_vertices(game, lp);
+        assert!(both > 0, "the beam inside the render distance draws");
+        lp.common.lv.world.block_entities.remove(&(64, 60, 0));
+        assert_eq!(
+            beam_vertices(game, lp),
+            both,
+            "the one at 64 blocks is culled"
+        );
+
+        // Unloaded with its far terrain kept, the beam goes though the camera is in range.
+        let mut gone = [(3, 0)].into_iter().collect();
+        game.forget_remote_columns(lp, &mut gone, true);
+        assert_eq!(
+            beam_vertices(game, lp),
+            0,
+            "an unloaded beacon draws no beam"
+        );
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

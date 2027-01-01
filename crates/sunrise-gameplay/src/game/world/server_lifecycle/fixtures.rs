@@ -105,27 +105,39 @@ fn world_saved_panic_during_shutdown() {
         .into(),
         || {
             with_game(|game| {
+                use sunrise_gameplay_common::game::SideGame as _;
                 let root = tempfile::tempdir().unwrap();
-                game.join_world_rest().unwrap();
-                game.server.world_root = root.path().to_path_buf();
-                game.server.save.0 = Arc::new(save::SaveDir::new(
-                    game.server.world_root.clone(),
-                    save::LevelShape::OVERWORLD,
-                    Some(Default::default()),
-                ));
-                game.server.session_lock.0 = Some(save::SessionLock::acquire(root.path()).unwrap());
-                game.server.world_adopted = true;
-                game.level.name = "saved despite listener panic".into();
-                game.native_level_opened(Dim::Overworld);
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let registry = game.pack.assets.registry;
-                let stone = registry.default_state("minecraft:stone").unwrap();
-                game.world.set(POS[0], POS[1], POS[2], stone).unwrap();
-                let stone_api = (&*game as &dyn ServerHost)
-                    .block_state_id("minecraft:stone")
-                    .unwrap();
+                let (stone, stone_api) = game.with_turn(|game, lp| {
+                    game.join_world_rest().unwrap();
+                    lp.lv.save.0 = Arc::new(save::SaveDir::new(
+                        root.path().to_path_buf(),
+                        save::LevelShape::OVERWORLD,
+                        Some(Default::default()),
+                    ));
+                    game.server
+                        .session
+                        .0
+                        .set_lock(save::SessionLock::acquire(root.path()).unwrap());
+                    game.server.world_adopted = true;
+                    game.level.name = "saved despite listener panic".into();
+                    game.native_level_opened(lp, Dim::Overworld);
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    let registry = game.pack.assets.registry;
+                    let stone = registry.default_state("minecraft:stone").unwrap();
+                    lp.common
+                        .lv
+                        .world
+                        .set(POS[0], POS[1], POS[2], stone)
+                        .unwrap();
+                    let stone_api = (&game.at(lp) as &dyn ServerHost)
+                        .block_state_id("minecraft:stone")
+                        .unwrap();
+                    (stone, stone_api)
+                });
 
                 game.run_server_lifecycle(false, |_| Ok(ServerRunOutcome::Orderly))
                     .unwrap();
@@ -154,23 +166,26 @@ fn world_saved_panic_during_shutdown() {
                     save::Level::read(root.path()).unwrap().name,
                     "saved despite listener panic"
                 );
-                let saved = game
-                    .server
-                    .save
-                    .0
-                    .load(0, 0, registry, world_biomes!(game))
-                    .unwrap();
-                assert_eq!(saved.block(1, 64, 1), stone);
-                assert!(game.server.session_lock.0.is_none());
+                game.with_turn(|game, lp| {
+                    let registry = game.pack.assets.registry;
+                    let saved = lp
+                        .lv
+                        .save
+                        .0
+                        .load(0, 0, registry, world_biomes!(game))
+                        .unwrap();
+                    assert_eq!(saved.block(1, 64, 1), stone);
+                    assert!(!game.server.session.0.locked());
 
-                game.native_world_saved(true);
-                assert_eq!(
-                    calls.load(Ordering::Relaxed),
-                    1,
-                    "the panicking callback stays disabled"
-                );
-                assert_eq!(notices.lock().unwrap().last(), Some(&Notice::Saved(None)));
-                assert!(take_hook_panics().is_empty());
+                    game.native_world_saved(lp, true);
+                    assert_eq!(
+                        calls.load(Ordering::Relaxed),
+                        1,
+                        "the panicking callback stays disabled"
+                    );
+                    assert_eq!(notices.lock().unwrap().last(), Some(&Notice::Saved(None)));
+                    assert!(take_hook_panics().is_empty());
+                })
             })
         },
     );
@@ -362,80 +377,93 @@ fn datapack_dimensions_open_prepare_save_and_close_in_creation_order() {
                 .into(),
                 || {
                     with_game(|game| {
-                        game.options.execution_role = ExecutionRole::DedicatedServer;
-                        game.join_world_rest().unwrap();
-                        let mut request = WorldRequest::new(
-                            "stems",
-                            Some("stems"),
-                            Some(1),
-                            false,
-                            None,
-                            Level::default().rule_registry,
-                        )
-                        .unwrap();
-                        request.save_root = root.path().to_path_buf();
+                        game.with_turn(|game, lp| {
+                            game.options.execution_role = ExecutionRole::DedicatedServer;
+                            game.join_world_rest().unwrap();
+                            let mut request = WorldRequest::new(
+                                "stems",
+                                Some("stems"),
+                                Some(1),
+                                false,
+                                None,
+                                Level::default().rule_registry,
+                            )
+                            .unwrap();
+                            request.save_root = root.path().to_path_buf();
 
-                        request.stem_order = Some(&[
-                            "test:last",
-                            "minecraft:the_nether",
-                            "minecraft:overworld",
-                            "test:first",
-                            "minecraft:the_end",
-                        ]);
-                        let prepared = game.prepare_world_and_rules(request).unwrap();
-                        assert!(prepared.level.world_spawn.is_none());
-                        let order = [
-                            "minecraft:overworld",
-                            "test:last",
-                            "minecraft:the_nether",
-                            "test:first",
-                            "minecraft:the_end",
-                        ];
-                        game.native_lifecycle_open_started();
-                        game.finish_open_world(prepared).unwrap();
-                        game.prepare_levels().unwrap();
-                        assert_eq!(game.level.world_spawn, Some([32, 73, 16]));
+                            request.stem_order = Some(&[
+                                "test:last",
+                                "minecraft:the_nether",
+                                "minecraft:overworld",
+                                "test:first",
+                                "minecraft:the_end",
+                            ]);
+                            let prepared = game.prepare_world_and_rules(request).unwrap();
+                            assert!(prepared.level.world_spawn.is_none());
+                            let order = [
+                                "minecraft:overworld",
+                                "test:last",
+                                "minecraft:the_nether",
+                                "test:first",
+                                "minecraft:the_end",
+                            ];
+                            game.native_lifecycle_open_started(lp);
+                            game.finish_open_world(lp, prepared).unwrap();
+                            game.prepare_levels(lp).unwrap();
+                            assert_eq!(game.level.world_spawn, Some([32, 73, 16]));
 
-                        game.enter_level(Dim::Nether).unwrap();
-                        let mut visited = Vec::new();
-                        let _ = game.native_visit_levels(&mut |level| {
-                            visited.push(level.dimension_id());
-                            std::ops::ControlFlow::Continue(())
-                        });
-                        assert_eq!(visited, order);
-                        let listed = listed_at_load.lock().unwrap();
-                        assert_eq!(listed.len(), order.len());
-                        for (i, levels) in listed.iter().enumerate() {
+                            game.set_root_dim(lp, Dim::Nether).unwrap();
+                            let mut visited = Vec::new();
+                            let _ = game.native_visit_levels(lp, &mut |level| {
+                                visited.push(level.dimension_id());
+                                std::ops::ControlFlow::Continue(())
+                            });
+                            assert_eq!(visited, order);
+                            let listed = listed_at_load.lock().unwrap();
+                            assert_eq!(listed.len(), order.len());
+                            for (i, levels) in listed.iter().enumerate() {
+                                assert_eq!(
+                                    levels.iter().map(String::as_str).collect::<Vec<_>>(),
+                                    &order[..=i]
+                                );
+                            }
+
+                            for id in order {
+                                game.set_root_dim(
+                                    lp,
+                                    Dim::try_from_id(id).expect("a published level"),
+                                )
+                                .unwrap();
+                                lp.lv.streaming.forced.insert((0, 0));
+                            }
                             assert_eq!(
-                                levels.iter().map(String::as_str).collect::<Vec<_>>(),
-                                &order[..=i]
+                                game.levels_to_tick(lp)
+                                    .into_iter()
+                                    .map(Dim::id)
+                                    .collect::<Vec<_>>(),
+                                order
                             );
-                        }
+                            game.set_root_dim(lp, Dim::Nether).unwrap();
+                            game.save_game(lp).unwrap();
+                            assert_eq!(lp.common.lv.dim(), Dim::Nether);
+                            game.close_loaded_levels_for_stop(lp);
+                            game.native_lifecycle_world_closed(lp);
+                            Dim::set_extra(std::iter::empty());
 
-                        for id in order {
-                            game.enter_level(Dim::from_id(id)).unwrap();
-                            game.server.streaming.forced.insert((0, 0));
-                        }
-                        assert_eq!(
-                            game.levels_to_tick()
-                                .into_iter()
-                                .map(Dim::id)
-                                .collect::<Vec<_>>(),
-                            order
-                        );
-                        game.enter_level(Dim::Nether).unwrap();
-                        game.save_game().unwrap();
-                        assert_eq!(game.dim, Dim::Nether);
-                        game.close_loaded_levels_for_stop();
-                        game.native_lifecycle_world_closed();
-                        Dim::set_extra(std::iter::empty());
-
-                        let mut expected =
-                            vec!["load:minecraft:overworld".into(), "initialize-spawn".into()];
-                        expected.extend(order[1..].iter().map(|id| format!("load:{id}")));
-                        expected.extend(order.iter().map(|id| format!("save:{id}")));
-                        expected.extend(order.iter().map(|id| format!("unload:{id}")));
-                        assert_eq!(*log.lock().unwrap(), expected);
+                            let mut expected =
+                                vec!["load:minecraft:overworld".into(), "initialize-spawn".into()];
+                            expected.extend(order[1..].iter().map(|id| format!("load:{id}")));
+                            expected.extend(order.iter().map(|id| format!("save:{id}")));
+                            // Stop closes the root level (the nether here) last.
+                            expected.extend(
+                                order
+                                    .iter()
+                                    .filter(|&&id| id != "minecraft:the_nether")
+                                    .chain(["minecraft:the_nether"].iter())
+                                    .map(|id| format!("unload:{id}")),
+                            );
+                            assert_eq!(*log.lock().unwrap(), expected);
+                        })
                     })
                 },
             );
@@ -459,42 +487,49 @@ fn per_level_close_failure_skips_only_that_levels_unload() {
         vec![ModEntry::new("log", Box::new(Log(log.clone())))].into(),
         || {
             with_game(|game| {
-                game.join_world_rest().unwrap();
-                let root = tempfile::tempdir().unwrap();
-                game.server.world_root = root.path().to_path_buf();
-                game.server.save.0 = Arc::new(sunrise_sim::save::SaveDir::new(
-                    game.server.world_root.clone(),
-                    sunrise_sim::save::LevelShape::OVERWORLD,
-                    Some(Default::default()),
-                ));
-                game.level.world_spawn = Some([0, 64, 0]);
-                game.native_lifecycle_open_started();
-                game.open_configured_levels(&[Dim::Overworld, Dim::Nether, Dim::End])
-                    .unwrap();
+                game.with_turn(|game, lp| {
+                    game.join_world_rest().unwrap();
+                    let root = tempfile::tempdir().unwrap();
+                    game.server.session.0.install_fixture_root(root.path());
+                    lp.lv.save.0 = Arc::new(sunrise_sim::save::SaveDir::new(
+                        root.path().to_path_buf(),
+                        sunrise_sim::save::LevelShape::OVERWORLD,
+                        Some(Default::default()),
+                    ));
+                    game.level.world_spawn = Some([0, 64, 0]);
+                    game.native_lifecycle_open_started(lp);
+                    game.open_configured_levels(lp, &[Dim::Overworld, Dim::Nether, Dim::End])
+                        .unwrap();
 
-                let bad_save = Arc::new(sunrise_sim::save::SaveDir::new(
-                    root.path().join("broken_nether"),
-                    sunrise_sim::save::LevelShape::NETHER,
-                    Some(Default::default()),
-                ));
-                bad_save.inject_sync_error_for_test(std::io::Error::other(
-                    "simulated storage sync failure",
-                ));
-                game.server
-                    .levels
-                    .0
-                    .parked_mut(Dim::Nether)
-                    .unwrap()
-                    .replace_save_for_test(bad_save);
+                    let bad_save = Arc::new(sunrise_sim::save::SaveDir::new(
+                        root.path().join("broken_nether"),
+                        sunrise_sim::save::LevelShape::NETHER,
+                        Some(Default::default()),
+                    ));
+                    bad_save.inject_sync_error_for_test(std::io::Error::other(
+                        "simulated storage sync failure",
+                    ));
+                    game.server
+                        .levels
+                        .0
+                        .home_mut(Dim::Nether)
+                        .unwrap()
+                        .replace_save_for_test(bad_save);
 
-                game.close_loaded_levels_for_stop();
-                game.native_lifecycle_world_closed();
+                    game.close_loaded_levels_for_stop(lp);
+                    game.native_lifecycle_world_closed(lp);
+                })
             });
         },
     );
+    // The nether's failed flush faults its close; stop still finishes its owed unload, and the root closes last.
     assert_eq!(
         *log.lock().unwrap(),
-        ["minecraft:overworld", "minecraft:the_end"]
+        [
+            "minecraft:the_nether",
+            "minecraft:the_end",
+            "minecraft:overworld"
+        ]
     );
 }
 
@@ -524,11 +559,13 @@ fn debug_world_uses_fixed_spawn_without_create_spawn_position() {
         .into(),
         || {
             with_game(|game| {
-                game.server.world_debug = true;
-                assert!(game.level.world_spawn.is_none());
-                game.open_configured_levels(&[Dim::Overworld]).unwrap();
-                assert_eq!(game.level.world_spawn, Some([0, 80, 0]));
-                assert_eq!(game.level.world_spawn_angle, [0.0, 0.0]);
+                game.with_turn(|game, lp| {
+                    game.server.world_debug = true;
+                    assert!(game.level.world_spawn.is_none());
+                    game.open_configured_levels(lp, &[Dim::Overworld]).unwrap();
+                    assert_eq!(game.level.world_spawn, Some([0, 80, 0]));
+                    assert_eq!(game.level.world_spawn_angle, [0.0, 0.0]);
+                })
             })
         },
     );

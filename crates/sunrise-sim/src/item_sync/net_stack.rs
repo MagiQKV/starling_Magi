@@ -305,7 +305,7 @@ fn write_block_predicate(
                 self.0.cmp(other.0)
             }
         }
-        let mut ordered = sunrise_core::java_hash_map::JavaHashMap::default();
+        let mut ordered = sunrise_core::java_hash_map::JavaHashMap::default(); // ORDER: StatePropertiesPredicate.PROPERTIES_CODEC
         for (key, matcher) in state {
             ordered.put(Key(key), matcher);
         }
@@ -647,7 +647,7 @@ pub(crate) fn network_stack_projecting(
         if let Some(display @ sunrise_core::nbt::Tag::Compound(_)) =
             d.saved_other("minecraft:tooltip_display")
         {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = crate::fast_hash::FxHashSet::default(); // LOOKUP
             let hidden = match display.get("hidden_components") {
                 Some(sunrise_core::nbt::Tag::List(entries)) => entries
                     .iter()

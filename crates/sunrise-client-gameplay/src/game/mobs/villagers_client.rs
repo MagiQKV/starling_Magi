@@ -7,21 +7,44 @@ use sunrise_level::particle_options::{
 impl ClientGame<'_> {
     /// `handleEntityEvent(event)`'s particles about mob `id`.
     #[sunrise_mod_api_macros::replaceable]
-    pub(in crate::game) fn entity_event_particles(&mut self, id: u32, event: i8) {
-        let Some(m) = self.common.entities.mobs.iter().find(|m| m.core.id == id) else {
+    pub(in crate::game) fn entity_event_particles(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: u32,
+        event: i8,
+    ) {
+        let Some(m) = self
+            .client
+            .replicas
+            .key_by_wire_i32(id as i32)
+            .and_then(|k| lp.common.lv.bodies.mobs.get(k))
+        else {
             return;
         };
         if let Some((kind, burst)) = entity_event_burst(&m.kind.id, event as u8) {
-            self.particles_around_mob(id, kind, burst);
+            self.particles_around_mob(lp, id, kind, burst);
         }
     }
 
     #[sunrise_mod_api_macros::replaceable]
-    fn particles_around_mob(&mut self, id: u32, kind: &'static str, burst: Burst) {
-        let Some(m) = self.common.entities.mobs.iter().find(|m| m.core.id == id) else {
+    fn particles_around_mob(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: u32,
+        kind: &'static str,
+        burst: Burst,
+    ) {
+        let Some(key) = self.client.replicas.key_by_wire_i32(id as i32) else {
             return;
         };
-        let feet = [m.core.position.x, m.core.position.y, m.core.position.z];
+        let Some(m) = lp.common.lv.bodies.mobs.get(key) else {
+            return;
+        };
+        let Some(base) = self.client.replica_store.view().base(key) else {
+            return;
+        };
+        let p = base.position();
+        let feet = [p.x, p.y, p.z];
         let size = [f64::from(m.width()), f64::from(m.height())];
         self.particles_around(kind, feet, size, burst);
     }

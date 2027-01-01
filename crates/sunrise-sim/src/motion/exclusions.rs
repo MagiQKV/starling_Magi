@@ -59,13 +59,16 @@ mod tests {
                 });
             let mut w = MotionWorld {
                 side: crate::motion::dry_side(),
-                tag_items: None,
+                tag_items: Some(&crate::motion::TEST_ITEMS),
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
                 damage_hooks: &crate::health::DamageHooks::NONE,
+                damage_tags: &crate::motion::TEST_DAMAGE_TAGS,
                 entities: &[],
                 player: &mut player,
                 scene,
+                game_time: 0,
+                health_rules: crate::world::HealthRules::default(),
                 assets,
                 collision_binding: &fixture.collision,
                 resources,

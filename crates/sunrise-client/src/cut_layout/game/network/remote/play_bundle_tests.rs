@@ -240,16 +240,17 @@ pub(in crate::game) fn with_probe(
 
 pub(in crate::game) fn connect_probe(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
 ) -> (
     Arc<raw_payloads::Local>,
     sunrise_protocol::connection::ConnReader,
     sunrise_protocol::connection::ConnWriter,
 ) {
     let local = raw_payloads::Local::capture(raw_payloads::Side::Server).unwrap();
-    let (reader, writer) = connect_play_test(game, |reader, writer| {
+    let (reader, writer) = connect_play_test(game, lp, |reader, writer| {
         offer_test_payloads(reader, writer, &local.manifest);
     });
-    spawn_menu_test(game);
+    spawn_menu_test(game, lp);
     (local, reader, writer)
 }
 
@@ -257,117 +258,125 @@ pub(in crate::game) fn connect_probe(
 #[ignore = "daily"]
 fn a_bundle_applies_its_column_and_orders_main_network_and_close() {
     with_probe(|game, witness| {
-        let (local, mut reader, mut writer) = connect_probe(game);
-        let block = |x| {
-            C::BlockUpdate(play::BlockUpdate {
-                pos: [x, 70, 5],
-                state: 0,
-            })
-        };
-        // The same packets handed individually to the vanilla-order handlers.
-        game.handle_packet(column(-1, 0)).unwrap();
-        assert_eq!(game.world.block(-13, 70, 5).0, 1);
-        game.handle_packet(block(-13)).unwrap();
-        let expected = [game.world.block(-13, 70, 5), game.world.block(-13, 71, 5)];
-        assert_eq!(expected.map(|state| state.0), [0, 1]);
-        let delimiter = C::BundleDelimiter(Empty);
-        let payload = |channel: &str, x| {
-            C::CustomPayload(CustomPayload {
-                channel: channel.into(),
-                data: vec![x],
-            })
-        };
-        for packet in [
-            delimiter.clone(),
-            column(0, 0),
-            block(3),
-            payload(MAIN, 1),
-            payload(NETWORK, 2),
-            delimiter.clone(),
-        ] {
-            writer
-                .send(
-                    &packet
-                        .try_encode_with_payload_codecs(&local.codecs)
-                        .unwrap(),
-                )
-                .unwrap();
-        }
+        game.with_here(|game, lp| {
+            let (local, mut reader, mut writer) = connect_probe(game, lp);
+            let block = |x| {
+                C::BlockUpdate(play::BlockUpdate {
+                    pos: [x, 70, 5],
+                    state: 0,
+                })
+            };
+            // The same packets handed individually to the vanilla-order handlers.
+            game.handle_packet(lp, column(-1, 0)).unwrap();
+            assert_eq!(lp.common.lv.world.block(-13, 70, 5).0, 1);
+            game.handle_packet(lp, block(-13)).unwrap();
+            let expected = [
+                lp.common.lv.world.block(-13, 70, 5),
+                lp.common.lv.world.block(-13, 71, 5),
+            ];
+            assert_eq!(expected.map(|state| state.0), [0, 1]);
+            let delimiter = C::BundleDelimiter(Empty);
+            let payload = |channel: &str, x| {
+                C::CustomPayload(CustomPayload {
+                    channel: channel.into(),
+                    data: vec![x],
+                })
+            };
+            for packet in [
+                delimiter.clone(),
+                column(0, 0),
+                block(3),
+                payload(MAIN, 1),
+                payload(NETWORK, 2),
+                delimiter.clone(),
+            ] {
+                writer
+                    .send(
+                        &packet
+                            .try_encode_with_payload_codecs(&local.codecs)
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
 
-        // Receiving the completed turn alone applies neither the column
-        // nor any payload handler on the network thread.
-        wait_for_bundle(game);
-        assert!(witness.order.lock().unwrap().is_empty());
-        assert!(!game.world.loaded(0, 0));
-        game.poll_remote_events(true).unwrap();
-        assert_eq!(
-            [game.world.block(3, 70, 5), game.world.block(3, 71, 5)],
-            expected
-        );
-        assert_eq!(*witness.order.lock().unwrap(), ["main", "network", "work"]);
-        for (channel, value) in [(MAIN, 1), (NETWORK, 2), (NETWORK, 9)] {
+            // Receiving the completed turn alone applies neither the column
+            // nor any payload handler on the network thread.
+            wait_for_bundle(game);
+            assert!(witness.order.lock().unwrap().is_empty());
+            assert!(!lp.common.lv.world.loaded(0, 0));
+            game.poll_remote_events(lp, true).unwrap();
+            assert_eq!(
+                [
+                    lp.common.lv.world.block(3, 70, 5),
+                    lp.common.lv.world.block(3, 71, 5)
+                ],
+                expected
+            );
+            assert_eq!(*witness.order.lock().unwrap(), ["main", "network", "work"]);
+            for (channel, value) in [(MAIN, 1), (NETWORK, 2), (NETWORK, 9)] {
+                loop {
+                    let (id, body) = reader.recv().unwrap();
+                    if let S::CustomPayload(p) =
+                        S::decode_with_payload_codecs(id, &body, &local.codecs).unwrap()
+                    {
+                        assert_eq!(
+                            (p.channel.as_str(), p.data.as_slice()),
+                            (channel, [value].as_slice())
+                        );
+                        break;
+                    }
+                }
+            }
+
+            // A Disconnect member closes the connection, not the iteration.
+            // A cookie and a typed handler still run before the listener is removed.
+            let cookies = game.client.remote.as_ref().unwrap().session.cookies.clone();
+            let cookie = "bundle_probe:after_close";
+            for packet in [
+                delimiter.clone(),
+                C::Disconnect(cfg::Disconnect {
+                    reason: sunrise_core::nbt::Tag::String("bundle closed".into()),
+                }),
+                C::StoreCookie(cfg::StoreCookie {
+                    key: cookie.into(),
+                    payload: vec![17],
+                }),
+                C::Ping(cfg::Ping { id: 179 }),
+                payload(NETWORK, 3),
+                delimiter,
+                payload(MAIN, 5),
+            ] {
+                writer
+                    .send(
+                        &packet
+                            .try_encode_with_payload_codecs(&local.codecs)
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+            // Have the separate MAIN payload queued behind the bundle before
+            // processing either one: only the inline handlers survive the close.
+            game.wait_for_test_remote_event(|event| matches!(event, Event::RawPayload(_)));
+            game.poll_remote_events(lp, true).unwrap();
+            assert!(game.client.remote.is_none());
+            assert_eq!(cookies.lock().unwrap().get(cookie), Some(&vec![17]));
+            assert_eq!(
+                *witness.order.lock().unwrap(),
+                ["main", "network", "work", "network after close"]
+            );
             loop {
-                let (id, body) = reader.recv().unwrap();
-                if let S::CustomPayload(p) =
-                    S::decode_with_payload_codecs(id, &body, &local.codecs).unwrap()
-                {
-                    assert_eq!(
-                        (p.channel.as_str(), p.data.as_slice()),
-                        (channel, [value].as_slice())
-                    );
-                    break;
+                match reader.recv() {
+                    Ok((id, body)) => assert!(!matches!(
+                        S::decode_with_payload_codecs(id, &body, &local.codecs).unwrap(),
+                        S::Pong(pong) if pong.id == 179
+                    )),
+                    Err(error) => {
+                        assert!(error.is_end_of_stream(), "expected EOF, got {error}");
+                        break;
+                    }
                 }
             }
-        }
-
-        // A Disconnect member closes the connection, not the iteration.
-        // A cookie and a typed handler still run before the listener is removed.
-        let cookies = game.client.remote.as_ref().unwrap().session.cookies.clone();
-        let cookie = "bundle_probe:after_close";
-        for packet in [
-            delimiter.clone(),
-            C::Disconnect(cfg::Disconnect {
-                reason: sunrise_core::nbt::Tag::String("bundle closed".into()),
-            }),
-            C::StoreCookie(cfg::StoreCookie {
-                key: cookie.into(),
-                payload: vec![17],
-            }),
-            C::Ping(cfg::Ping { id: 179 }),
-            payload(NETWORK, 3),
-            delimiter,
-            payload(MAIN, 5),
-        ] {
-            writer
-                .send(
-                    &packet
-                        .try_encode_with_payload_codecs(&local.codecs)
-                        .unwrap(),
-                )
-                .unwrap();
-        }
-        // Have the separate MAIN payload queued behind the bundle before
-        // processing either one: only the inline handlers survive the close.
-        game.wait_for_test_remote_event(|event| matches!(event, Event::RawPayload(_)));
-        game.poll_remote_events(true).unwrap();
-        assert!(game.client.remote.is_none());
-        assert_eq!(cookies.lock().unwrap().get(cookie), Some(&vec![17]));
-        assert_eq!(
-            *witness.order.lock().unwrap(),
-            ["main", "network", "work", "network after close"]
-        );
-        loop {
-            match reader.recv() {
-                Ok((id, body)) => assert!(!matches!(
-                    S::decode_with_payload_codecs(id, &body, &local.codecs).unwrap(),
-                    S::Pong(pong) if pong.id == 179
-                )),
-                Err(error) => {
-                    assert!(error.is_end_of_stream(), "expected EOF, got {error}");
-                    break;
-                }
-            }
-        }
+        })
     });
 }
 
@@ -375,50 +384,52 @@ fn a_bundle_applies_its_column_and_orders_main_network_and_close() {
 #[ignore = "daily"]
 fn a_post_disconnect_droppable_reply_cannot_join_the_writer_drain() {
     with_probe(|game, witness| {
-        let (local, reader, mut writer) = connect_probe(game);
-        let session = &game.client.remote.as_ref().unwrap().session;
-        let endpoint = session.payload_endpoint();
-        let epoch = session.payload_transport().epoch().unwrap();
-        endpoint
-            .prepare(
-                &epoch,
-                &PayloadId(MAIN.into()),
-                PayloadBytes(vec![42; DRAIN_LEN]),
-            )
-            .unwrap()
-            .publish()
-            .unwrap();
-        *witness.drain_reader.lock().unwrap() = Some((reader, local.clone()));
-        for packet in [
-            C::BundleDelimiter(Empty),
-            C::Disconnect(cfg::Disconnect {
-                reason: sunrise_core::nbt::Tag::String("bundle closed".into()),
-            }),
-            C::CustomPayload(CustomPayload {
-                channel: NETWORK.into(),
-                data: vec![7],
-            }),
-            C::CustomPayload(CustomPayload {
-                channel: NETWORK.into(),
-                data: vec![8],
-            }),
-            C::BundleDelimiter(Empty),
-        ] {
-            writer
-                .send(
-                    &packet
-                        .try_encode_with_payload_codecs(&local.codecs)
-                        .unwrap(),
+        game.with_here(|game, lp| {
+            let (local, reader, mut writer) = connect_probe(game, lp);
+            let session = &game.client.remote.as_ref().unwrap().session;
+            let endpoint = session.payload_endpoint();
+            let epoch = session.payload_transport().epoch().unwrap();
+            endpoint
+                .prepare(
+                    &epoch,
+                    &PayloadId(MAIN.into()),
+                    PayloadBytes(vec![42; DRAIN_LEN]),
                 )
+                .unwrap()
+                .publish()
                 .unwrap();
-        }
-        wait_for_bundle(game);
-        game.poll_remote_events(true).unwrap();
-        assert!(game.client.remote.is_none());
-        assert_eq!(
-            *witness.order.lock().unwrap(),
-            ["droppable refused", "earlier write drained"]
-        );
+            *witness.drain_reader.lock().unwrap() = Some((reader, local.clone()));
+            for packet in [
+                C::BundleDelimiter(Empty),
+                C::Disconnect(cfg::Disconnect {
+                    reason: sunrise_core::nbt::Tag::String("bundle closed".into()),
+                }),
+                C::CustomPayload(CustomPayload {
+                    channel: NETWORK.into(),
+                    data: vec![7],
+                }),
+                C::CustomPayload(CustomPayload {
+                    channel: NETWORK.into(),
+                    data: vec![8],
+                }),
+                C::BundleDelimiter(Empty),
+            ] {
+                writer
+                    .send(
+                        &packet
+                            .try_encode_with_payload_codecs(&local.codecs)
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+            wait_for_bundle(game);
+            game.poll_remote_events(lp, true).unwrap();
+            assert!(game.client.remote.is_none());
+            assert_eq!(
+                *witness.order.lock().unwrap(),
+                ["droppable refused", "earlier write drained"]
+            );
+        });
     });
 }
 
@@ -470,80 +481,91 @@ pub(in crate::game) fn transfer_to(target: std::net::SocketAddr) -> C {
 fn a_grouped_column_split_across_tcp_reads_is_adopted_as_one_bundle() {
     use std::sync::atomic::Ordering;
     with_probe(|game, _| {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        game.connect_remote_session(&address, "BundleProbe", None, None, false, false, None)
+        game.with_here(|game, lp| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            game.connect_remote_session(
+                lp,
+                &address,
+                "BundleProbe",
+                None,
+                None,
+                false,
+                false,
+                None,
+            )
             .unwrap();
-        let local = raw_payloads::Local::capture(raw_payloads::Side::Server).unwrap();
-        let (_reader, mut writer) =
-            finish_play_test(game, accept_tcp(listener), |reader, writer| {
-                offer_test_payloads(reader, writer, &local.manifest);
+            let local = raw_payloads::Local::capture(raw_payloads::Side::Server).unwrap();
+            let (_reader, mut writer) =
+                finish_play_test(game, lp, accept_tcp(listener), |reader, writer| {
+                    offer_test_payloads(reader, writer, &local.manifest);
+                });
+            spawn_menu_test(game, lp);
+            let counters = game
+                .client
+                .remote
+                .as_ref()
+                .unwrap()
+                .session
+                .counters
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap();
+            let group = C::CustomPayload(CustomPayload {
+                channel: connection_groups::CHANNEL.into(),
+                data: Section {
+                    pos: [0, 4, 0],
+                    entries: vec![Entry {
+                        cell: Cell::of([3, 70, 5]),
+                        group: Some(78),
+                        appearance: None,
+                    }],
+                }
+                .encode()
+                .unwrap(),
             });
-        spawn_menu_test(game);
-        let counters = game
-            .client
-            .remote
-            .as_ref()
-            .unwrap()
-            .session
-            .counters
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap();
-        let group = C::CustomPayload(CustomPayload {
-            channel: connection_groups::CHANNEL.into(),
-            data: Section {
-                pos: [0, 4, 0],
-                entries: vec![Entry {
-                    cell: Cell::of([3, 70, 5]),
-                    group: Some(78),
-                    appearance: None,
-                }],
+            let delimiter = C::BundleDelimiter(Empty).encode();
+            let mut frames = Vec::new();
+            for body in [
+                delimiter.clone(),
+                column(0, 0).encode(),
+                group.try_encode_with_payload_codecs(&local.codecs).unwrap(),
+            ] {
+                writer.frame_into(&writer.contents(&body).unwrap(), &mut frames);
             }
-            .encode()
-            .unwrap(),
+            let before = counters.bytes_in.load(Ordering::Relaxed);
+            let (prefix, suffix) = frames.split_at(frames.len() - 1);
+            let wait_bytes = |sent| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while counters.bytes_in.load(Ordering::Relaxed) < before + sent as i64 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "client did not read the fragment"
+                    );
+                    thread::yield_now();
+                }
+            };
+            writer.write_raw(prefix).unwrap();
+            wait_bytes(prefix.len());
+            game.poll_remote_events(lp, false).unwrap();
+            assert!(!lp.common.lv.world.loaded(0, 0));
+
+            writer.write_raw(suffix).unwrap();
+            wait_bytes(frames.len());
+            game.poll_remote_events(lp, false).unwrap();
+            assert!(
+                !lp.common.lv.world.loaded(0, 0),
+                "no adoption before the closing delimiter"
+            );
+
+            writer.send(&delimiter).unwrap();
+            wait_for_bundle(game);
+            game.poll_remote_events(lp, true).unwrap();
+            assert!(lp.common.lv.world.loaded(0, 0));
+            assert_eq!(lp.common.lv.world.block(3, 70, 5).0, 1);
+            assert_eq!(lp.common.lv.world.connection_group(3, 70, 5), Some(78));
         });
-        let delimiter = C::BundleDelimiter(Empty).encode();
-        let mut frames = Vec::new();
-        for body in [
-            delimiter.clone(),
-            column(0, 0).encode(),
-            group.try_encode_with_payload_codecs(&local.codecs).unwrap(),
-        ] {
-            writer.frame_into(&writer.contents(&body).unwrap(), &mut frames);
-        }
-        let before = counters.bytes_in.load(Ordering::Relaxed);
-        let (prefix, suffix) = frames.split_at(frames.len() - 1);
-        let wait_bytes = |sent| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while counters.bytes_in.load(Ordering::Relaxed) < before + sent as i64 {
-                assert!(
-                    Instant::now() < deadline,
-                    "client did not read the fragment"
-                );
-                thread::yield_now();
-            }
-        };
-        writer.write_raw(prefix).unwrap();
-        wait_bytes(prefix.len());
-        game.poll_remote_events(false).unwrap();
-        assert!(!game.world.loaded(0, 0));
-
-        writer.write_raw(suffix).unwrap();
-        wait_bytes(frames.len());
-        game.poll_remote_events(false).unwrap();
-        assert!(
-            !game.world.loaded(0, 0),
-            "no adoption before the closing delimiter"
-        );
-
-        writer.send(&delimiter).unwrap();
-        wait_for_bundle(game);
-        game.poll_remote_events(true).unwrap();
-        assert!(game.world.loaded(0, 0));
-        assert_eq!(game.world.block(3, 70, 5).0, 1);
-        assert_eq!(game.world.connection_group(3, 70, 5), Some(78));
     });
 }
 
@@ -573,83 +595,85 @@ pub(in crate::game) fn accept_tcp(
 #[ignore = "daily"]
 fn a_bundled_transfer_starts_the_next_session_before_later_members() {
     with_probe(|game, witness| {
-        let (local, _reader, mut writer) = connect_probe(game);
-        // The in-memory fixture represents a multiplayer source here.
-        let source = &mut game.client.remote.as_mut().unwrap().session;
-        source.address = "source.invalid".into();
-        let old = source.cookies.clone();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let destination = listener.local_addr().unwrap();
-        let unexpected = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        unexpected.set_nonblocking(true).unwrap();
-        let (started, observed) = mpsc::channel();
-        *witness.transfer_started.lock().unwrap() = Some(observed);
-        let queued = "bundle_probe:after_bundle";
-        let rejected = CustomPayload {
-            channel: SERVER_ONLY.into(),
-            data: vec![0],
-        };
-        assert!(matches!(
-            raw_payloads::Incoming::classify(
-                source.payload_endpoint().transport(),
-                sunrise_protocol::payload_negotiation::Phase::Play,
-                rejected.clone(),
-            ),
-            Err(raw_payloads::Failure {
-                error: mod_api::PayloadSendError::WrongDirection(_),
-                ..
-            })
-        ));
-        let cookie = "bundle_probe:transfer";
-        old.lock().unwrap().insert(cookie.into(), vec![16]);
-        let target = thread::spawn(move || {
-            let target = accept_transfer_login(listener);
-            started.send(()).unwrap();
-            target
-        });
-        for packet in [
-            C::BundleDelimiter(Empty),
-            transfer_to(destination),
-            C::CustomPayload(CustomPayload {
-                channel: NETWORK.into(),
-                data: vec![4],
-            }),
-            C::CustomPayload(rejected),
-            C::StoreCookie(cfg::StoreCookie {
-                key: cookie.into(),
-                payload: vec![27],
-            }),
-            transfer_to(unexpected.local_addr().unwrap()),
-            C::BundleDelimiter(Empty),
-            C::StoreCookie(cfg::StoreCookie {
-                key: queued.into(),
-                payload: vec![42],
-            }),
-            C::Ping(cfg::Ping { id: 33 }),
-        ] {
-            writer
-                .send(
-                    &packet
-                        .try_encode_with_payload_codecs(&local.codecs)
-                        .unwrap(),
-                )
-                .unwrap();
-        }
-        game.wait_for_test_remote_event(|event| {
+        game.with_here(|game, lp| {
+            let (local, _reader, mut writer) = connect_probe(game, lp);
+            // The in-memory fixture represents a multiplayer source here.
+            let source = &mut game.client.remote.as_mut().unwrap().session;
+            source.address = "source.invalid".into();
+            let old = source.cookies.clone();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let destination = listener.local_addr().unwrap();
+            let unexpected = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            unexpected.set_nonblocking(true).unwrap();
+            let (started, observed) = mpsc::channel();
+            *witness.transfer_started.lock().unwrap() = Some(observed);
+            let queued = "bundle_probe:after_bundle";
+            let rejected = CustomPayload {
+                channel: SERVER_ONLY.into(),
+                data: vec![0],
+            };
+            assert!(matches!(
+                raw_payloads::Incoming::classify(
+                    source.payload_endpoint().transport(),
+                    sunrise_protocol::payload_negotiation::Phase::Play,
+                    rejected.clone(),
+                ),
+                Err(raw_payloads::Failure {
+                    error: mod_api::PayloadSendError::WrongDirection(_),
+                    ..
+                })
+            ));
+            let cookie = "bundle_probe:transfer";
+            old.lock().unwrap().insert(cookie.into(), vec![16]);
+            let target = thread::spawn(move || {
+                let target = accept_transfer_login(listener);
+                started.send(()).unwrap();
+                target
+            });
+            for packet in [
+                C::BundleDelimiter(Empty),
+                transfer_to(destination),
+                C::CustomPayload(CustomPayload {
+                    channel: NETWORK.into(),
+                    data: vec![4],
+                }),
+                C::CustomPayload(rejected),
+                C::StoreCookie(cfg::StoreCookie {
+                    key: cookie.into(),
+                    payload: vec![27],
+                }),
+                transfer_to(unexpected.local_addr().unwrap()),
+                C::BundleDelimiter(Empty),
+                C::StoreCookie(cfg::StoreCookie {
+                    key: queued.into(),
+                    payload: vec![42],
+                }),
+                C::Ping(cfg::Ping { id: 33 }),
+            ] {
+                writer
+                    .send(
+                        &packet
+                            .try_encode_with_payload_codecs(&local.codecs)
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+            game.wait_for_test_remote_event(|event| {
             matches!(event, Event::Packet(packet) if matches!(&**packet, C::Ping(p) if p.id == 33))
         });
-        game.poll_remote_events(true).unwrap();
-        assert_eq!(*witness.order.lock().unwrap(), ["network after transfer"]);
-        let next = &game.client.remote.as_ref().unwrap().session;
-        assert_eq!(next.address, destination.to_string());
-        assert_eq!(old.lock().unwrap().get(cookie), Some(&vec![27]));
-        assert_eq!(old.lock().unwrap().get(queued), Some(&vec![42]));
-        // Probe the same accepted socket after the old listener's cookie writes.
-        let mut target = target.join().unwrap();
-        assert_eq!(login_cookie(&mut target, cookie), Some(vec![16]));
-        assert!(
-            matches!(unexpected.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
-        );
+            game.poll_remote_events(lp, true).unwrap();
+            assert_eq!(*witness.order.lock().unwrap(), ["network after transfer"]);
+            let next = &game.client.remote.as_ref().unwrap().session;
+            assert_eq!(next.address, destination.to_string());
+            assert_eq!(old.lock().unwrap().get(cookie), Some(&vec![27]));
+            assert_eq!(old.lock().unwrap().get(queued), Some(&vec![42]));
+            // Probe the same accepted socket after the old listener's cookie writes.
+            let mut target = target.join().unwrap();
+            assert_eq!(login_cookie(&mut target, cookie), Some(vec![16]));
+            assert!(
+                matches!(unexpected.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        });
     });
 }
 
@@ -661,9 +685,10 @@ fn standalone_transfer_keeps_its_earlier_cookie_even_after_source_eof() {
         return;
     }
     with_client_game(|game| {
+        game.with_here(|game, lp| {
         for eof in [false, true] {
-            let (mut reader, mut writer) = connect_play_test(game, |_, _| {});
-            spawn_menu_test(game);
+            let (mut reader, mut writer) = connect_play_test(game, lp, |_, _| {});
+            spawn_menu_test(game, lp);
             let source = &mut game.client.remote.as_mut().unwrap().session;
             source.address = "source.invalid".into();
             let old = source.cookies.clone();
@@ -713,7 +738,7 @@ fn standalone_transfer_keeps_its_earlier_cookie_even_after_source_eof() {
                     matches!(event, Event::Disconnected { .. })
                 });
             }
-            game.poll_remote_events(true).unwrap();
+            game.poll_remote_events(lp, true).unwrap();
             assert_eq!(
                 game.client.remote.as_ref().unwrap().session.address,
                 destination.to_string()
@@ -740,8 +765,9 @@ fn standalone_transfer_keeps_its_earlier_cookie_even_after_source_eof() {
                 }
             }
             drop(target);
-            game.leave_server(None).unwrap();
+            game.leave_server(lp, None).unwrap();
         }
+    })
     });
 }
 
@@ -753,43 +779,45 @@ fn a_second_admitted_standalone_transfer_keeps_the_first_opening() {
         return;
     }
     with_client_game(|game| {
-        let (_reader, mut writer) = connect_play_test(game, |_, _| {});
-        spawn_menu_test(game);
-        game.client.remote.as_mut().unwrap().session.address = "source.invalid".into();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let first = listener.local_addr().unwrap();
-        let unexpected = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        unexpected.set_nonblocking(true).unwrap();
-        let target = thread::spawn(move || accept_transfer_login(listener));
-        for packet in [
-            transfer_to(first),
-            transfer_to(unexpected.local_addr().unwrap()),
-            C::Ping(cfg::Ping { id: 35 }),
-        ] {
-            writer.send(&packet.encode()).unwrap();
-        }
-        game.wait_for_test_remote_event(|event| {
+        game.with_here(|game, lp| {
+            let (_reader, mut writer) = connect_play_test(game, lp, |_, _| {});
+            spawn_menu_test(game, lp);
+            game.client.remote.as_mut().unwrap().session.address = "source.invalid".into();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let first = listener.local_addr().unwrap();
+            let unexpected = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            unexpected.set_nonblocking(true).unwrap();
+            let target = thread::spawn(move || accept_transfer_login(listener));
+            for packet in [
+                transfer_to(first),
+                transfer_to(unexpected.local_addr().unwrap()),
+                C::Ping(cfg::Ping { id: 35 }),
+            ] {
+                writer.send(&packet.encode()).unwrap();
+            }
+            game.wait_for_test_remote_event(|event| {
             matches!(event, Event::Packet(packet) if matches!(&**packet, C::Ping(p) if p.id == 35))
         });
-        writer.shutdown();
-        game.wait_for_test_remote_event(|event| matches!(event, Event::Disconnected { .. }));
-        let source = game.client.remote.as_ref().unwrap();
-        assert!(!source.session.accepts_packets());
-        let admitted = source.backlog.iter().filter_map(|item| match item {
-            Received::Event(Event::Transfer(task), _) => Some(task.is_eligible()),
-            _ => None,
+            writer.shutdown();
+            game.wait_for_test_remote_event(|event| matches!(event, Event::Disconnected { .. }));
+            let source = game.client.remote.as_ref().unwrap();
+            assert!(!source.session.accepts_packets());
+            let admitted = source.backlog.iter().filter_map(|item| match item {
+                Received::Event(Event::Transfer(task), _) => Some(task.is_eligible()),
+                _ => None,
+            });
+            assert_eq!(admitted.collect::<Vec<_>>(), [true, true]);
+            game.poll_remote_events(lp, true).unwrap();
+            let target = target.join().unwrap();
+            assert_eq!(
+                game.client.remote.as_ref().unwrap().session.address,
+                first.to_string()
+            );
+            assert!(
+                matches!(unexpected.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            );
+            drop(target);
         });
-        assert_eq!(admitted.collect::<Vec<_>>(), [true, true]);
-        game.poll_remote_events(true).unwrap();
-        let target = target.join().unwrap();
-        assert_eq!(
-            game.client.remote.as_ref().unwrap().session.address,
-            first.to_string()
-        );
-        assert!(
-            matches!(unexpected.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
-        );
-        drop(target);
     });
 }
 
@@ -797,61 +825,63 @@ fn a_second_admitted_standalone_transfer_keeps_the_first_opening() {
 #[ignore = "daily"]
 fn a_parked_main_payload_does_not_retire_the_bundle_listener() {
     with_probe(|game, witness| {
-        let (local, _reader, mut writer) = connect_probe(game);
-        // Refund the join's ingress credit before it can admit the parked MAIN payload.
-        if !game.client.remote.as_ref().unwrap().joined {
-            game.drain_test_remote_join();
-        }
-        let old = game.client.remote.as_ref().unwrap().session.cookies.clone();
-        let key = "bundle_probe:after_refusal";
-        for packet in [
-            C::BundleDelimiter(Empty),
-            C::CustomPayload(CustomPayload {
-                channel: SERVER_ONLY.into(),
-                data: vec![0],
-            }),
-            C::StoreCookie(cfg::StoreCookie {
-                key: key.into(),
-                payload: vec![45],
-            }),
-            C::CustomPayload(CustomPayload {
-                channel: NETWORK.into(),
-                data: vec![6],
-            }),
-            C::CustomPayload(CustomPayload {
-                channel: NETWORK.into(),
-                data: vec![3],
-            }),
-            C::BundleDelimiter(Empty),
-        ] {
+        game.with_here(|game, lp| {
+            let (local, _reader, mut writer) = connect_probe(game, lp);
+            // Refund the join's ingress credit before it can admit the parked MAIN payload.
+            if !game.client.remote.as_ref().unwrap().joined {
+                game.drain_test_remote_join(lp);
+            }
+            let old = game.client.remote.as_ref().unwrap().session.cookies.clone();
+            let key = "bundle_probe:after_refusal";
+            for packet in [
+                C::BundleDelimiter(Empty),
+                C::CustomPayload(CustomPayload {
+                    channel: SERVER_ONLY.into(),
+                    data: vec![0],
+                }),
+                C::StoreCookie(cfg::StoreCookie {
+                    key: key.into(),
+                    payload: vec![45],
+                }),
+                C::CustomPayload(CustomPayload {
+                    channel: NETWORK.into(),
+                    data: vec![6],
+                }),
+                C::CustomPayload(CustomPayload {
+                    channel: NETWORK.into(),
+                    data: vec![3],
+                }),
+                C::BundleDelimiter(Empty),
+            ] {
+                writer
+                    .send(
+                        &packet
+                            .try_encode_with_payload_codecs(&local.codecs)
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+            wait_for_bundle(game);
+            let source = &mut game.client.remote.as_mut().unwrap().session;
+            let held = source.hold_test_ingress_credit();
             writer
                 .send(
-                    &packet
-                        .try_encode_with_payload_codecs(&local.codecs)
-                        .unwrap(),
+                    &C::CustomPayload(CustomPayload {
+                        channel: MAIN.into(),
+                        data: vec![20],
+                    })
+                    .try_encode_with_payload_codecs(&local.codecs)
+                    .unwrap(),
                 )
                 .unwrap();
-        }
-        wait_for_bundle(game);
-        let source = &mut game.client.remote.as_mut().unwrap().session;
-        let held = source.hold_test_ingress_credit();
-        writer
-            .send(
-                &C::CustomPayload(CustomPayload {
-                    channel: MAIN.into(),
-                    data: vec![20],
-                })
-                .try_encode_with_payload_codecs(&local.codecs)
-                .unwrap(),
-            )
-            .unwrap();
-        *witness.parked_reader.lock().unwrap() = Some(source.take_parked_test_reader());
-        // The first inline NETWORK handler joins the awakened reader. Only
-        // then can the second one classify and dispatch against the old epoch.
-        game.poll_remote_events(true).unwrap();
-        drop(held);
-        assert!(game.client.remote.is_none());
-        assert_eq!(old.lock().unwrap().get(key), Some(&vec![45]));
-        assert_eq!(*witness.order.lock().unwrap(), ["network after close"]);
+            *witness.parked_reader.lock().unwrap() = Some(source.take_parked_test_reader());
+            // The first inline NETWORK handler joins the awakened reader. Only
+            // then can the second one classify and dispatch against the old epoch.
+            game.poll_remote_events(lp, true).unwrap();
+            drop(held);
+            assert!(game.client.remote.is_none());
+            assert_eq!(old.lock().unwrap().get(key), Some(&vec![45]));
+            assert_eq!(*witness.order.lock().unwrap(), ["network after close"]);
+        });
     });
 }

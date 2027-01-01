@@ -63,14 +63,12 @@ mod tests {
     use super::*;
     use crate::mobs::Species;
     use std::sync::Arc;
-    use sunrise_core::geometry::Vec3;
-
-    fn mob(id: &str, species: Species) -> Mob {
+    fn mob(id: &str, species: Species) -> crate::mobs::TestMob {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
         let k = Arc::make_mut(&mut kind);
         k.id = id.into();
         k.species = species;
-        Mob::new(1, kind, Vec3::ZERO, 0.0)
+        crate::mobs::TestMob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0)
     }
 
     /// `LivingEntity.entityEventForEquipmentBreak` and its inverse agree for
@@ -204,12 +202,23 @@ mod tests {
     #[test]
     fn a_wolfs_armor_throws_scutes_as_it_cracks() {
         use crate::mobs::MobEvent;
+        use sunrise_core::nbt::Tag;
         let mut wolf = mob("minecraft:wolf", Species::Wolf);
-        wolf.extra.set_body(Some("minecraft:wolf_armor".into()));
+        // The item table's `wolf_armor` prototype: 64 points of durability, none lost.
+        let mut armor = ItemStack::new("minecraft:wolf_armor", 1);
+        armor
+            .data_mut()
+            .set_loot_component("minecraft:max_damage", &Some(Tag::Int(64)));
+        armor
+            .data_mut()
+            .set_loot_component("minecraft:damage", &Some(Tag::Int(0)));
+        wolf.extra.set_body_stack(Some(armor));
+        let mut test_level = crate::health::TestLevel::new(0);
         // Levels change below 95%, 69% and 32% of the 64 points left, that is
         // after 4, 20 and 44 points of wear.
-        let hurt = |wolf: &mut Mob, damage: f32| {
-            wolf.hurt_wolf_armor(damage);
+        let mut hurt = |wolf: &mut crate::mobs::TestMob, damage: f32| {
+            wolf.mob
+                .hurt_wolf_armor(&wolf.base, &mut test_level.level(), damage);
             std::mem::take(&mut wolf.outbox)
         };
         let scutes = |events: &[MobEvent]| {

@@ -1,675 +1,615 @@
-//! PURPOSE: ticks experience orbs, primed TNT, falling blocks and the dragon
-//! in the order they joined the level, between the other kinds' batches.
-//! WHY: `ServerLevel.tick` ticks every entity in join order, one kind among
-//! the rest; the mobile entities used to tick as fixed batches (orbs after the
-//! mobs, falling blocks and TNT after the gateways), so a TNT that joined
-//! before a boat blew up after the boat moved (#6509, tick order slice 2).
-//! REFS: vanilla `ServerLevel.tick` (`entityTickList.forEach`),
-//! `EntityTickList`; `join_seq.rs`; `tools/test_tick_order_parity.py`.
-//! LOGS: none. READS-BY: `Game::tick_world`, `tick_mobs`.
-//! ENDS-WHEN: every kind ticks from the join-order walk.
+//! The unified entity walk: `ServerLevel.tick`'s `entityTickList.forEach` over the level's `TickList`, with `baseTick` inside each turn.
 
 use super::Result;
+use super::actors::{ActorRef, Actors as _, Located};
+use super::natural_spawning::NearestPlayers;
+use mod_api::EntityTypeKey;
 use sunrise_core::geometry::Vec3;
-use sunrise_core::random::RandomSource as _;
-use sunrise_gameplay_common::game::collision_source::Mover;
-use sunrise_level::random_source;
-use sunrise_sim::join_seq::{JoinSeq, Joined};
+use sunrise_gameplay_common::game::commands_common::target_id;
+use sunrise_gameplay_common::game::native_entity_refs_common::store_family;
+use sunrise_gameplay_common::game::native_ticks::TickRound as HookRound;
+use sunrise_sim::{
+    store::{
+        entity_store::RuntimeBits, family::Family, key::EntityKey, level_lifetime::LevelInstance,
+        occupant::ServerOccupant,
+    },
+    tick_schedule::{Continuation, TickRound, TurnFrame},
+};
 
-/// Progress through this level tick's ordered entity turns.
-#[derive(Default, Clone)]
-pub struct OrderedTicks {
-    /// Joins at or above this started after the tick began; they tick next tick.
-    /// The general rows' pass (`general/tick.rs`) shares the same cutoff.
-    pub born: JoinSeq,
-    /// The last join number ticked, if any: later ones are still to come.
-    pub done: Option<JoinSeq>,
-    /// TNT and falling blocks from this join onward are eligible only in the legacy late pass.
-    pub late_from: JoinSeq,
-    /// For each batch of another kind, in tick order (see [`Batch`]): the
-    /// lowest join number among it and every batch after it.
-    suffix_min: [JoinSeq; Batch::COUNT],
-    /// The orbs' lava random, made on first use.
-    lava_random: Option<sunrise_core::random::LegacyRandom>,
-    /// Scratch schedule reused by each ordered pass in a level tick. The
-    /// entity lists can change between passes, so this only retains capacity;
-    /// entries are rebuilt from the live lists every time.
-    pending_buf: Vec<(JoinSeq, Pending)>,
-    /// Stand turns that belong after a shulker's turn, kept in join order.
-    pub(in crate::game) armor_stands: std::collections::VecDeque<JoinSeq>,
-    /// The falling blocks (id, join) that ended a tick still falling with a part listening to
-    /// `falling_tick`, delivered after the pass.
-    pub(in crate::game) falling_ticked: Vec<(u32, JoinSeq)>,
-    /// Only consecutive falling ticks without mod callbacks may defer compaction.
-    pub(in crate::game) defer_landings: bool,
-    /// The terminal slots awaiting compaction at the end of that run.
-    pub(in crate::game) landed: sunrise_core::fast_hash::FxHashSet<JoinSeq>,
-    pub(in crate::game) landing_time: sunrise_level::spans::SpanTotal,
-    /// Whether the entity tick hooks are heard this tick, and which types are told alone: the
-    /// server's unsimulated entities of those types are told at their place in this order
-    /// (game/modding/native_ticks.rs).
+/// The `MobWorld` fields that do not change during one entity walk, built once per walk.
+pub(in crate::game) struct WalkMobWorldInputs {
+    pub rain: f32,
+    pub thunder: f32,
+    pub raining: bool,
+    pub thundering: bool,
+    pub clocks: sunrise_world::clock_layout::ClockValues,
+    pub monsters_burn: bool,
+    pub bees_stay_in_hive: bool,
+    pub sky_darken: i32,
+    pub daylight: bool,
+    pub game_time: i64,
+    pub day_time: i64,
+    pub level: sunrise_core::LevelKey,
+    pub sea_level: i32,
+    pub world_seed: i64,
+    pub biome_zoom: sunrise_core::biome::BiomeZoom,
+    pub mob_griefing: bool,
+    pub universal_anger: bool,
+    pub mob_drops: bool,
+    pub pvp: bool,
+    pub max_entity_cramming: i32,
+    pub authoritative: bool,
+    pub mob_hooks: bool,
+    pub goal_host: bool,
+    pub asks_animal_tame: bool,
+    pub asks_living_destroy_block: bool,
+    pub asks_baby_spawn: bool,
+    pub host_player: Option<sunrise_sim::mobs::PlayerView>,
+    pub host_identity: Option<([i32; 4], u32)>,
+    pub default_difficulty: sunrise_sim::mobs::spawning::LocalDifficulty,
+    pub dragon: Option<(u32, sunrise_sim::mobs::TargetInfo)>,
+}
+
+/// What a level's entity walk keeps between its turns: the heard hooks, the round and the walk's hoisted buffers and caches.
+#[derive(Default)]
+pub struct TickWalkState {
+    /// Whether the entity tick hooks are heard in this walk.
     pub told: super::native_ticks::Told,
+    /// The pass this walk stamps and whether the level runs normally.
+    pub round: TickRound,
+    /// Whether this walk has already lent the guest views to a mob turn.
+    pub guest_views_lent: bool,
+    pub(in crate::game) guests_dirty: bool,
+    pub(in crate::game) world_inputs_dirty: bool,
+    pub(in crate::game) leash_boats_dirty: bool,
+    pub(in crate::game) guests: sunrise_gameplay_common::lan::mob_players::GuestViews,
+    pub(in crate::game) grid: sunrise_gameplay::lan::player_grid::PlayerGrid,
+    pub(in crate::game) guest_conns_scratch: Vec<(u32, u128, [f64; 3])>,
+    pub(in crate::game) guest_ids: Vec<(u32, u32)>,
+    // LOOKUP
+    pub(in crate::game) guest_slots: sunrise_level::fast_hash::FxHashMap<u32, usize>,
+    pub(in crate::game) spare: Option<sunrise_sim::mobs::PlayerView>,
+    pub(in crate::game) world_inputs: Option<WalkMobWorldInputs>,
+    pub(in crate::game) mob_keys_scratch: Vec<EntityKey>,
+    pub(in crate::game) turn_guest_events: Vec<(u32, u32, sunrise_sim::mobs::MobEvent)>,
+    pub(in crate::game) turn_moves: Vec<sunrise_sim::mobs::living::section_writes::PositionWrite>,
+    pub(in crate::game) turn_restocks: Vec<sunrise_sim::mobs::villager_brain::RestockNotice>,
+    pub(in crate::game) turn_pending_effects: Vec<sunrise_sim::mobs::MobEvent>,
+    pub(in crate::game) turn_hit_sounds: Vec<sunrise_gameplay_common::game::creatures::NativeSound>,
 }
 
-/// The batches of the other kinds, in the order they tick.
-#[derive(Clone, Copy)]
-pub enum Batch {
-    ArmorStands,
-    Boats,
-    Carts,
-    Fishing,
-    Tridents,
-    Rockets,
-    Items,
-    Mobs,
-    Projectiles,
-    /// The general rows tick last of the kinds (`general/tick.rs`): a slot
-    /// of its own keeps every earlier batch's `ordered_before` draining the
-    /// orbs, TNT and falling blocks that joined before the earliest general
-    /// row, so the mobile kinds keep their join order against them.
-    General,
-}
+impl TickWalkState {
+    fn begin(&mut self, round: TickRound, told: super::native_ticks::Told) {
+        self.round = round;
+        self.told = told;
+        self.begin_creature_pass();
+    }
 
-impl Batch {
-    const COUNT: usize = 10;
-}
+    /// Resets the guest and world caches for a creature pass, keeping every buffer's capacity.
+    pub(in crate::game) fn begin_creature_pass(&mut self) {
+        self.guest_views_lent = false;
+        self.guests_dirty = true;
+        self.world_inputs_dirty = true;
+        self.leash_boats_dirty = true;
+        self.world_inputs = None;
+        self.spare = None;
+        self.guests.clear();
+        self.guest_conns_scratch.clear();
+        self.guest_ids.clear();
+        self.guest_slots.clear();
+    }
 
-#[derive(Clone, Copy)]
-enum Pending {
-    Orb,
-    Tnt,
-    Falling,
-    Dragon,
-    /// An entity the server keeps without simulating it (a display, a marker, an interaction),
-    /// of a type a mod named: only told its tick.
-    Other,
-}
+    /// Drops the walk's world inputs so the clocks' shared totals are unshared before the next tick advances them.
+    pub(in crate::game) fn end_walk(&mut self) {
+        self.world_inputs = None;
+    }
 
-struct OrderedCut {
-    pending: Vec<(JoinSeq, Pending)>,
-    told: super::native_ticks::Told,
-}
+    pub(in crate::game) fn invalidate_guests(&mut self) {
+        self.guests_dirty = true;
+    }
 
-impl OrderedCut {
-    #[inline(always)]
-    fn open_legacy_pass(game: &mut crate::game::ServerGame<'_>, cut: JoinSeq, late: bool) -> Self {
-        let (done, born, late_from) = (
-            game.server.ordered.done,
-            game.server.ordered.born,
-            game.server.ordered.late_from,
-        );
-        // An earlier orb turn can advance `done` past bodies reserved for the late pass.
-        let wanted = |j: JoinSeq| (late || done.is_none_or(|d| j > d)) && j < cut && j < born;
-        let mut pending = std::mem::take(&mut game.server.ordered.pending_buf);
-        pending.clear();
-        let mut offer = |j: JoinSeq, kind: Pending| {
-            let right_pass = match kind {
-                Pending::Orb | Pending::Dragon | Pending::Other => !late,
-                Pending::Tnt | Pending::Falling => late == (j >= late_from),
-            };
-            if right_pass && wanted(j) {
-                pending.push((j, kind));
+    pub(in crate::game) fn invalidate_world(&mut self) {
+        self.world_inputs_dirty = true;
+        self.leash_boats_dirty = true;
+    }
+
+    pub(in crate::game) fn invalidate_all(&mut self) {
+        self.guests_dirty = true;
+        self.world_inputs_dirty = true;
+        self.leash_boats_dirty = true;
+    }
+
+    /// Marks the caches a non-mob family's body can change; mobs invalidate at their own writes, and an item's update listeners hold a `ServerHost`.
+    fn invalidate_after_body(&mut self, family: Family, item_update_heard: bool) {
+        match family {
+            Family::Item if item_update_heard => self.invalidate_all(),
+            Family::Mob
+            | Family::Item
+            | Family::ArmorStand
+            | Family::ItemFrame
+            | Family::Painting
+            | Family::Cushion
+            | Family::Knot
+            | Family::Other => {}
+            Family::Boat => {
+                self.leash_boats_dirty = true;
+                self.guests_dirty = true;
             }
-        };
-        game.common
-            .entities
-            .orbs
-            .iter()
-            .for_each(|e| offer(e.core.join, Pending::Orb));
-        game.common
-            .entities
-            .tnts
-            .iter()
-            .for_each(|e| offer(e.core.join, Pending::Tnt));
-        game.common
-            .entities
-            .falling
-            .iter()
-            .for_each(|e| offer(e.core.join, Pending::Falling));
-        if let Some(dragon) = game.common.entities.dragon.as_ref() {
-            offer(dragon.join, Pending::Dragon);
+            Family::Orb
+            | Family::Projectile
+            | Family::Trident
+            | Family::Rocket
+            | Family::Tnt
+            | Family::Falling
+            | Family::Cart
+            | Family::EyeOfEnder
+            | Family::Hook
+            | Family::Bolt
+            | Family::Crystal
+            | Family::Fangs
+            | Family::OminousSpawner
+            | Family::Cloud
+            | Family::Dragon
+            | Family::General => self.invalidate_all(),
         }
-        let told = game.server.ordered.told;
-        if told.listening() {
-            game.server
-                .others
-                .0
-                .iter()
-                .filter(|o| super::native_ticks_server::other_ticks(&o.kind))
-                .for_each(|o| offer(o.join, Pending::Other));
-        }
-        pending.sort_unstable_by_key(|&(j, _)| j);
-        Self { pending, told }
     }
 }
 
-/// The lowest join number in a batch, or none when it is empty.
-pub(in crate::game::server_side) fn first_join<T: Joined>(list: &[T]) -> Option<JoinSeq> {
-    list.iter().map(Joined::join_seq).min()
+/// A decision that crosses a hook fire, naming the level and exact actor it was made for.
+#[allow(dead_code)]
+pub(in crate::game) type TurnContinuation<T> = Continuation<LevelInstance, ActorRef, T>;
+
+/// What must still be true of an actor when a decision made before a fire is applied after it.
+#[allow(dead_code)]
+pub(in crate::game) trait StillHolds {
+    fn still_holds(
+        &self,
+        game: &crate::game::ServerGame<'_>,
+        lp: &crate::game::server_side::ServerTurn,
+        at: &Located,
+    ) -> bool;
+}
+
+type Lp<'a> = &'a mut crate::game::server_side::ServerTurn;
+
+fn family_of(kind: EntityTypeKey) -> Family {
+    // A mod kind that is no declared general type is only told its tick.
+    store_family(kind).unwrap_or(Family::Other)
+}
+
+/// A body of the `ride` family set zeroes the fall distance it keeps itself when its entity mounts a vehicle.
+trait ResetRideFall {
+    fn reset_ride_fall(&mut self);
+}
+
+macro_rules! ride_fall_distance {
+    ($($body:ty),+ $(,)?) => {$(
+        impl ResetRideFall for $body {
+            fn reset_ride_fall(&mut self) {
+                self.fall_distance = 0.0;
+            }
+        }
+    )+};
+}
+
+ride_fall_distance!(
+    sunrise_sim::thrown_trident::ThrownTrident,
+    sunrise_gameplay_common::game::minecarts::Minecart,
+    sunrise_gameplay_common::game::boats_common::Boat,
+    sunrise_gameplay_common::game::fireworks::Rocket,
+    sunrise_gameplay_common::game::FallingBlock,
+    sunrise_gameplay_common::game::tnt_common::PrimedTnt,
+    sunrise_gameplay_common::game::general::GeneralRow,
+    sunrise_gameplay_common::game::fishing_common::Hook,
+    sunrise_gameplay_common::game::dragon_common::Breath,
+);
+
+impl ResetRideFall for sunrise_sim::projectiles::Projectile {
+    fn reset_ride_fall(&mut self) {
+        self.fall_distance = 0.0;
+        if let Some(arrow) = self.arrow.as_deref_mut() {
+            arrow.fall_distance = 0.0;
+        }
+    }
+}
+
+impl ResetRideFall for sunrise_gameplay_common::game::dragon_common::Crystal {
+    fn reset_ride_fall(&mut self) {
+        self.fall.1 = 0.0;
+    }
+}
+
+/// Whether the entity is gone to simulation: removed, or discarded by a handle and waiting for the level's removal sweep.
+pub(in crate::game) fn entity_removed(
+    lp: &crate::game::server_side::ServerTurn,
+    key: EntityKey,
+) -> bool {
+    let lv = &lp.common.lv;
+    let Some(base) = lv.store.base(key) else {
+        return true;
+    };
+    let id = base.id.get();
+    base.is_removed()
+        || lv.store.life(key).is_some_and(|bits| {
+            bits & (RuntimeBits::REMOVAL_PENDING | RuntimeBits::DESTROYING) != 0
+        })
+        || (!lv.persist.destroying_vehicle_stack.is_empty()
+            && lv
+                .persist
+                .destroying_vehicle_stack
+                .iter()
+                .any(|target| target_id(*target) == Some(id)))
+}
+
+fn occupant_removed(lp: &crate::game::server_side::ServerTurn, at: ServerOccupant) -> bool {
+    match at {
+        ServerOccupant::Entity(key) => entity_removed(lp, key),
+        ServerOccupant::Player(body) => lp.common.lv.store.player_body(body).is_none(),
+    }
 }
 
 impl crate::game::ServerGame<'_> {
-    /// A level tick starts: what has joined so far ticks this tick.
-    pub fn begin_ordered_ticks(&mut self) {
-        let _span = sunrise_level::spans::guard("ordered_ticks");
-        let pending_buf = std::mem::take(&mut self.server.ordered.pending_buf);
-        let landed = std::mem::take(&mut self.server.ordered.landed);
-        let mut armor_stands = std::mem::take(&mut self.server.ordered.armor_stands);
-        armor_stands.clear();
-        let mut falling_ticked = std::mem::take(&mut self.server.ordered.falling_ticked);
-        falling_ticked.clear();
-        let told = self.native_tick_told();
-        let firsts = [
-            first_join(&self.common.entities.armor_stands),
-            first_join(&self.common.entities.boats),
-            first_join(&self.common.entities.carts),
-            self.common.hook.as_ref().map(Joined::join_seq),
-            first_join(&self.common.entities.tridents),
-            first_join(&self.common.entities.rockets),
-            first_join(&self.common.entities.dropped),
-            first_join(&self.common.entities.mobs),
-            first_join(&self.common.entities.projectiles),
-            first_join(&self.common.entities.general.rows),
-        ];
-        // A batch ticks whole, so an entity of the three kinds goes after the
-        // last batch that holds anything that joined before it.
-        let mut suffix_min = [JoinSeq::MAX; Batch::COUNT];
-        let mut lowest = JoinSeq::MAX;
-        for (slot, first) in suffix_min.iter_mut().zip(firsts).rev() {
-            lowest = lowest.min(first.unwrap_or(JoinSeq::MAX));
-            *slot = lowest;
+    /// One level tick's walk over the tick list: each entity or player that was listed when it began and still is, in listing order, then the transfers its turns raised.
+    pub fn tick_entities_walk(&mut self, lp: Lp<'_>, running: bool) -> Result<()> {
+        let _span = sunrise_level::spans::guard("tick_entities_walk");
+        if let Some(writes) = &mut lp.common.lv.world.path_writes {
+            writes.clear();
         }
-        self.server.ordered = OrderedTicks {
-            late_from: self.server.ordered.late_from,
-            born: JoinSeq::upcoming(),
-            done: None,
-            suffix_min,
-            lava_random: None,
-            pending_buf,
-            armor_stands,
-            falling_ticked,
-            defer_landings: false,
-            landed,
-            landing_time: Default::default(),
-            told,
+        let mut hooks = self.native_tick_round(lp);
+        let ticking = self.entity_ticking_area(lp);
+        let listed = self.entity_tick_listed_area(lp);
+        if running {
+            self.tick_lead_sweeps(lp);
+        }
+        let mut walk = lp.common.lv.store.begin_tick_walk();
+        self.server
+            .ordered
+            .begin(TickRound::new(walk.pass(), running), hooks.told);
+        let mut players = self.server.level_players_scratch.take();
+        if running {
+            self.fill_level_players(lp, &mut players);
+        }
+        let nearest = NearestPlayers::new(&players);
+        let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut first_error = None;
+            while let Some(at) = lp.common.lv.store.next_tick_occupant(&mut walk) {
+                if let Err(e) = self.tick_walk_root(lp, at, &ticking, &listed, &mut hooks, &nearest)
+                {
+                    first_error.get_or_insert(e);
+                }
+            }
+            first_error
+        }));
+        self.server.ordered.end_walk();
+        drop(nearest);
+        players.clear();
+        self.server.level_players_scratch.set(players);
+        lp.common.lv.store.end_tick_walk(walk);
+        let first_error = match walked {
+            Ok(first_error) => first_error,
+            Err(payload) => std::panic::resume_unwind(payload),
         };
+        self.drain_transfers_at_level_tick(lp);
+        self.drain_entity_inside(lp);
+        first_error.map_or(Ok(()), Err)
     }
 
-    /// Ticks each ordered entity that joined before `cut` and has not ticked yet.
-    pub fn run_ordered_ticks(&mut self, cut: JoinSeq, late: bool) -> Result<()> {
-        let _span = sunrise_level::spans::guard("ordered_ticks");
-        let mut first_error = None;
-        let mut followed = None;
-        let mut events = false;
-        let entity_ticking = self.entity_ticking_area();
-        let mut ordered_cut = OrderedCut::open_legacy_pass(self, cut, late);
-        // EntityGetter.getEntityCollisions: the boxes that stop these moves (a
-        // boat, a shulker, a happy ghast held still), gathered once for the
-        // run and again after an explosion, which can move or remove them.
-        let mut obstacles: Option<sunrise_sim::entities::ObstacleGrid> = None;
-        let mut nearby = Vec::new();
-        self.server.ordered.defer_landings = mod_api::__private::mods().is_empty();
-        'entity: for (join, kind) in ordered_cut.pending.drain(..) {
-            // TNT, orbs and mod tick callbacks may observe the falling list.
-            if !matches!(kind, Pending::Falling) {
-                self.remove_landed_falling();
+    fn tick_walk_root(
+        &mut self,
+        lp: Lp<'_>,
+        at: ServerOccupant,
+        ticking: &impl Fn(i32, i32) -> bool,
+        listed: &impl Fn(i32, i32) -> bool,
+        hooks: &mut HookRound,
+        nearest: &NearestPlayers<'_>,
+    ) -> Result<()> {
+        let is_player = matches!(at, ServerOccupant::Player(_));
+        if occupant_removed(lp, at) || (!self.server.ordered.round.running && !is_player) {
+            return Ok(());
+        }
+        if let ServerOccupant::Entity(key) = at {
+            let Some(base) = lp.common.lv.store.base(key) else {
+                return Ok(());
+            };
+            if family_of(base.kind) == Family::Mob {
+                self.mob_check_despawn_listed(lp, key, nearest, listed);
             }
-            self.server.ordered.done = Some(join);
-            // ServerLevel.tick: only entities in entity-ticking chunks tick.
-            match kind {
-                Pending::Dragon => {
-                    let Some(dragon) = self
-                        .common
-                        .entities
-                        .dragon
-                        .as_ref()
-                        .filter(|d| d.join == join)
-                    else {
-                        continue;
-                    };
-                    let at = dragon.position;
-                    if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
-                        crate::game::record_turn!(
-                            self.common.dim,
-                            dragon.id,
-                            "minecraft:ender_dragon",
-                            None
-                        );
-                        self.tick_dragon();
-                        if let Some(dragon) = self
-                            .common
-                            .entities
-                            .dragon
-                            .as_ref()
-                            .filter(|d| d.join == join)
-                        {
-                            self.entity_section_step(
-                                dragon.id,
-                                at.components(),
-                                dragon.position.components(),
-                            );
-                        }
-                        obstacles = None;
-                    }
-                }
-                Pending::Tnt => {
-                    let Some(i) = self.common.entities.tnts.locate(join) else {
-                        continue;
-                    };
-                    let at = self.common.entities.tnts[i].core.position;
-                    if entity_ticking(at.x.floor() as i32, at.z.floor() as i32)
-                        && self.entity_position_accessible([at.x, at.y, at.z])
-                    {
-                        let t = &self.common.entities.tnts[i];
-                        crate::game::record_turn!(
-                            self.common.dim,
-                            t.core.id,
-                            "minecraft:tnt",
-                            None
-                        );
-                        let area = t.bounds().expand_towards(t.core.velocity);
-                        obstacles
-                            .get_or_insert_with(|| {
-                                sunrise_sim::entities::ObstacleGrid::new(
-                                    self.entity_collisions(Mover::Passive),
-                                )
-                            })
-                            .near(area.inflate(Vec3::new(1.0, 1.0, 1.0)), &mut nearby);
-                        let count = self.common.entities.tnts.len();
-                        if let Err(e) = self.tick_one_tnt(i, &nearby) {
-                            first_error.get_or_insert(e);
-                        }
-                        if self.common.entities.tnts.len() < count {
-                            obstacles = None;
-                        }
-                    }
-                }
-                Pending::Falling => {
-                    let Some(i) = self.common.entities.falling.locate(join) else {
-                        continue;
-                    };
-                    let at = self.common.entities.falling[i].core.position;
-                    if entity_ticking(at.x.floor() as i32, at.z.floor() as i32)
-                        && self.entity_position_accessible([at.x, at.y, at.z])
-                    {
-                        events = true;
-                        let f = &self.common.entities.falling[i];
-                        crate::game::record_turn!(
-                            self.common.dim,
-                            f.core.id,
-                            "minecraft:falling_block",
-                            None
-                        );
-                        let area = f.bounds().expand_towards(f.core.velocity);
-                        obstacles
-                            .get_or_insert_with(|| {
-                                sunrise_sim::entities::ObstacleGrid::new(
-                                    self.entity_collisions(Mover::Passive),
-                                )
-                            })
-                            .near(area.inflate(Vec3::new(1.0, 1.0, 1.0)), &mut nearby);
-                        if let Err(e) = self.tick_one_falling(i, &nearby) {
-                            first_error.get_or_insert(e);
-                        }
-                    }
-                }
-                Pending::Other => {
-                    let Some(i) = self.server.others.0.locate(join) else {
-                        continue;
-                    };
-                    let at = self.server.others.0[i].position;
-                    if entity_ticking(at.x.floor() as i32, at.z.floor() as i32)
-                        && self.entity_position_accessible([at.x, at.y, at.z])
-                    {
-                        self.native_other_tick_alone(ordered_cut.told, i);
-                    }
-                }
-                Pending::Orb => {
-                    let Some(i) = self.common.entities.orbs.locate(join) else {
-                        continue;
-                    };
-                    let at = self.common.entities.orbs[i].core.position;
-                    if !entity_ticking(at.x.floor() as i32, at.z.floor() as i32)
-                        || !self.entity_position_accessible([at.x, at.y, at.z])
-                    {
-                        continue;
-                    }
-                    crate::game::record_turn!(
-                        self.common.dim,
-                        self.common.entities.orbs[i].core.id,
-                        "minecraft:experience_orb",
-                        None
-                    );
-                    // ExperienceOrb.tick runs scanForMerges before it moves.
-                    // An orb absorbed here is gone before its own turn's
-                    // find_join finds it.
-                    if self.common.is_logical_server() {
-                        self.merge_orb(i);
-                    }
-                    let Some(i) = self.common.entities.orbs.locate(join) else {
-                        continue;
-                    };
-                    let followed = followed.get_or_insert_with(|| self.orb_followed());
-                    let target = self.orb_target(i, followed);
-                    let Some(i) = self.common.entities.orbs.locate(join) else {
-                        continue;
-                    };
-                    // A block of slack around the move: gravity and the pull
-                    // towards a player change it before it is made.
-                    let o = &self.common.entities.orbs[i];
-                    let area = o.bounds().expand_towards(o.core.velocity);
-                    obstacles
-                        .get_or_insert_with(|| {
-                            sunrise_sim::entities::ObstacleGrid::new(
-                                self.entity_collisions(Mover::Passive),
-                            )
-                        })
-                        .near(area.inflate(Vec3::new(1.0, 1.0, 1.0)), &mut nearby);
-                    let orb_id = self.common.entities.orbs[i].core.id;
-                    let vanilla = self.saved_refuses_damage(orb_id, "minecraft:lava", false);
-                    let server = self.common.is_logical_server();
-                    let lava_random = &mut self.server.ordered.lava_random;
-                    // ExperienceOrb's lava section uses the orb tick's own random, not level random.
-                    let mut next_float = || {
-                        lava_random
-                            .get_or_insert_with(random_source::entity)
-                            .next_float()
-                    };
-                    let side = server_game_side!(self);
-                    let motion = sunrise_sim::motion::BodyMotion {
-                        world: &self.common.world,
-                        collision: self.common.collision,
-                        facts: self.common.res.facts(),
-                        blocks: Some(&self.common.res.motion().blocks),
-                        context: &self.common.loop_context,
-                        side: Some(&side),
-                    };
-                    let tick = self.common.entities.orbs[i].move_before_fall(
-                        motion,
-                        target,
-                        server,
-                        &mut next_float,
-                        Some(self.common.border.geometry()),
-                        &self.common.res.motion().fluids,
-                        &nearby,
-                    );
-                    if server {
-                        self.orb_fall(i, tick.step, tick.movement.effect);
-                    }
-                    let Some(i) = self.common.entities.orbs.locate(join) else {
-                        continue;
-                    };
-                    let response = self.common.entities.orbs[i]
-                        .move_restitution(self.common.body_motion(&game_side!(self)), tick);
-                    let entity = (orb_id, "minecraft:experience_orb");
-                    let mut velocity = self.finish_body_restitution(
-                        entity,
-                        self.common.entities.orbs[i].core.position,
-                        response,
-                    );
-                    let Some(mut i) = self.common.entities.orbs.locate(join) else {
-                        continue;
-                    };
-                    let orb = &self.common.entities.orbs[i];
-                    let (footprint, ground) = ((orb.core.position, orb.bounds()), orb.ground);
-                    self.common
-                        .body_motion(&game_side!(self))
-                        .apply_block_speed(orb.core.position, &mut velocity);
-                    if !tick.burnt_out {
-                        let writes = self.body_step_on(entity, footprint, &ground, &mut velocity);
-                        for write in writes {
-                            match write {
-                                mod_api::EntityWrite::Hurt {
-                                    damage_type,
-                                    amount,
-                                } => {
-                                    let Some(name) =
-                                        mod_api::__private::parts_installation::damage_type_name(
-                                            damage_type,
-                                        )
-                                    else {
-                                        continue;
-                                    };
-                                    let Some(kind) = self.common.health_resources.damage.id(name)
-                                    else {
-                                        continue;
-                                    };
-                                    let source = sunrise_sim::health::HurtSource {
-                                        damage_type: name,
-                                        causing: 0,
-                                        direct: 0,
-                                        position: None,
-                                        direct_type: None,
-                                    };
-                                    let vanilla = self
-                                        .resident_item_or_orb_immune(orb_id, entity.1, kind, false);
-                                    let invulnerable = self.native_nonliving_invulnerable(
-                                        orb_id, entity.1, source, vanilla,
-                                    );
-                                    let Some(current) = self.common.entities.orbs.locate(join)
-                                    else {
-                                        continue 'entity;
-                                    };
-                                    i = current;
-                                    if !invulnerable && self.common.entities.orbs[i].hurt(amount) {
-                                        self.common.entities.orbs.remove(i);
-                                        crate::game::record_departure!(
-                                            self.common.dim,
-                                            orb_id,
-                                            "minecraft:experience_orb",
-                                            Some("killed")
-                                        );
-                                        continue 'entity;
-                                    }
-                                }
-                                mod_api::EntityWrite::Push([x, y, z]) => {
-                                    velocity = velocity.add_vector(Vec3::new(x, y, z))
-                                }
-                                mod_api::EntityWrite::SetMovement([x, y, z]) => {
-                                    velocity = Vec3::new(x, y, z)
-                                }
-                                mod_api::EntityWrite::ResetFallDistance => {
-                                    self.common.entities.orbs[i].fall_distance = 0.0
-                                }
-                                mod_api::EntityWrite::SetFireTicks(ticks) => {
-                                    self.common.entities.orbs[i].fire_ticks = ticks
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    let registry = self.common.pack.assets.registry;
-                    let tags = server_world_items!(self);
-                    let block_registries = &self.common.pack.block_registries;
-                    let hooks = &self.common.damage_hooks;
-                    let side = server_game_side!(self);
-                    let o = &mut self.common.entities.orbs[i];
-                    o.core.velocity = velocity;
-                    let pending_sounds = &mut self.server.pending_sounds;
-                    let capture_active = self.server.audio_capture_active;
-                    let lava_random = &mut self.server.ordered.lava_random;
-                    let mut next_float = || {
-                        lava_random
-                            .get_or_insert_with(random_source::entity)
-                            .next_float()
-                    };
-                    let stays = o.finish_tick(
-                        &mut &mut self.common.world,
-                        (
-                            self.common.collision,
-                            self.common.res.facts(),
-                            &self.common.loop_context,
-                            &side,
-                        ),
-                        &self.common.res.motion().fluids,
-                        tick,
-                        server,
-                        sunrise_sim::entities::OrbLavaEffects {
-                            next_float: &mut next_float,
-                            on_sound: &mut |pos, pitch| {
-                                if capture_active {
-                                    pending_sounds.push(
-                                        sunrise_game_data::sound_source::ServerSound::new(
-                                            "minecraft:entity.generic.burn",
-                                            pos,
-                                            0.4,
-                                            pitch,
-                                        ),
-                                    );
-                                }
-                            },
-                            invulnerable: &mut |world| {
-                                let source = sunrise_sim::health::HurtSource {
-                                    damage_type: "minecraft:lava",
-                                    causing: 0,
-                                    direct: 0,
-                                    position: None,
-                                    direct_type: None,
-                                };
-                                sunrise_sim::health::DamageLevel::of(
-                                    world,
-                                    registry,
-                                    Some(tags),
-                                    Some(block_registries),
-                                    hooks,
-                                )
-                                .no_push()
-                                .invulnerability_check(
-                                    sunrise_sim::health::Hurting::Entity(
-                                        orb_id as i32,
-                                        "minecraft:experience_orb",
-                                        source,
-                                    ),
-                                    vanilla,
-                                )
-                            },
-                        },
-                    );
-                    // PowderSnowBlock.entityInside during the move, before an
-                    // orb that is done is removed.
-                    let snow = (o.previous, o.core.position, o.bounds(), o.core.velocity);
-                    self.entity_powder_snow_particles(snow.0, snow.1, snow.2, snow.3, false);
-                    // Its move is filed at once, also for an orb about to go.
-                    let (from, to) = (snow.0, snow.1);
-                    self.entity_section_step(orb_id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
-                    if !stays {
-                        self.common.entities.orbs.remove(i);
-                        crate::game::record_departure!(
-                            self.common.dim,
-                            orb_id,
-                            "minecraft:experience_orb",
-                            Some("discarded")
-                        );
-                    }
-                }
+            let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
+                return Ok(());
+            };
+            let pos = base.position();
+            if !ticking(pos.x.floor() as i32, pos.z.floor() as i32)
+                || !self.entity_position_accessible(lp, [pos.x, pos.y, pos.z])
+            {
+                return Ok(());
             }
         }
-        self.server.ordered.defer_landings = false;
-        self.remove_landed_falling();
-        std::mem::take(&mut self.server.ordered.landing_time).record("fall_finish");
-        self.server.ordered.pending_buf = ordered_cut.pending;
-        self.deliver_falling_ticks();
-        if events && let Err(e) = self.server_process_level_events() {
-            first_error.get_or_insert(e);
+        let seated = (lp.common.lv.store.riding().vehicle_of(at))
+            .is_some_and(|vehicle| !occupant_removed(lp, vehicle));
+        if seated {
+            return Ok(());
+        }
+        let root = TurnFrame {
+            occupant: at,
+            parent: None,
+            seats: (),
+            continuation: (),
+        };
+        self.tick_turn(lp, &root, hooks)
+    }
+
+    /// One turn, then its passengers, as `ServerLevel.tickNonPassenger` and `tickPassenger` do.
+    fn tick_turn(
+        &mut self,
+        lp: Lp<'_>,
+        frame: &TurnFrame<()>,
+        hooks: &mut HookRound,
+    ) -> Result<()> {
+        let turn = match frame.occupant {
+            ServerOccupant::Entity(key) => self.tick_entity_turn(lp, frame, key, hooks),
+            // A player's own tick runs in its guest turn; here it only takes `baseTick` and its seat.
+            ServerOccupant::Player(_) => {
+                self.server.ordered.invalidate_guests();
+                self.turn_seam(lp, frame, |_, _| Ok(()))
+            }
+        };
+        let passengers = self.tick_passengers(lp, frame, hooks);
+        turn.and(passengers)
+    }
+
+    fn tick_entity_turn(
+        &mut self,
+        lp: Lp<'_>,
+        frame: &TurnFrame<()>,
+        key: EntityKey,
+        hooks: &mut HookRound,
+    ) -> Result<()> {
+        let Some(base) = lp.common.lv.store.base(key) else {
+            return Ok(());
+        };
+        let (id, kind) = (base.id.wire() as u32, base.kind);
+        let family = family_of(kind);
+        #[cfg(feature = "state-digest")]
+        let recording = crate::game::state_transcript::is_recording();
+        #[cfg(not(feature = "state-digest"))]
+        let recording = false;
+        let name = (hooks.told.listening() || recording)
+            .then(|| mod_api::__private::entity_type_key_id(kind))
+            .flatten();
+        let name = name.as_deref().unwrap_or_default();
+        crate::game::record_turn!(
+            lp.common.lv.dim(),
+            id,
+            name,
+            frame
+                .parent
+                .and_then(|parent| self.occupant_wire(lp, parent))
+        );
+        if hooks.told.pre {
+            let proceeds = self.native_tick_pre_one(lp, hooks, id, name);
+            self.server.ordered.invalidate_all();
+            if !proceeds {
+                return Ok(());
+            }
+        }
+        if family == Family::Mob {
+            self.sync_sleeping_mob(lp, key);
+        }
+        // ServerLevel.tickNonPassenger fires Post after any uncanceled Pre, even for an entity removed in its tick; one its Pre removed never ticks.
+        let ticks =
+            hooks.told.post && lp.common.lv.store.view().is_live(key) && !entity_removed(lp, key);
+        let result = self.turn_seam(lp, frame, |game, lp| game.tick_entity_body(lp, key, family));
+        if ticks {
+            self.native_tick_post_one(lp, hooks, id, name);
+            self.server.ordered.invalidate_all();
+        }
+        result
+    }
+
+    /// The single seam every turn runs through: `rideTick`'s reset for a passenger, `baseTick`, the family's tick, then the passenger's seat.
+    fn turn_seam(
+        &mut self,
+        lp: Lp<'_>,
+        frame: &TurnFrame<()>,
+        body: impl FnOnce(&mut Self, Lp<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let at = frame.occupant;
+        if frame.parent.is_some() {
+            self.ride_tick_enter(lp, at);
+        }
+        self.base_tick_occupant(lp, at);
+        if occupant_removed(lp, at) {
+            return Ok(());
+        }
+        let result = body(self, lp);
+        if let Some(vehicle) = frame.parent
+            && !occupant_removed(lp, at)
+        {
+            self.ride_tick_leave(lp, vehicle, at);
+        }
+        result
+    }
+
+    /// `rideTick`'s reset: a passenger starts its turn with no motion and no fall.
+    fn ride_tick_enter(&mut self, lp: Lp<'_>, at: ServerOccupant) {
+        let ServerOccupant::Entity(key) = at else {
+            return;
+        };
+        let Some(family) = lp.common.lv.store.base(key).map(|b| family_of(b.kind)) else {
+            return;
+        };
+        {
+            let mut edit = self.edit_server(lp);
+            if let Some((mut actor, _)) = edit.turn_view(key) {
+                actor.set_velocity(Vec3::ZERO);
+                actor.set_fall_distance(0.0);
+            }
+        }
+        let bodies = &mut lp.common.lv.bodies;
+        sunrise_gameplay_common::level_body!(
+            ride, get_mut, bodies, family, key,
+            mob = none,
+            e => e.reset_ride_fall()
+        );
+    }
+
+    /// `rideTick`'s end: the vehicle positions the passenger it just ticked.
+    fn ride_tick_leave(&mut self, lp: Lp<'_>, vehicle: ServerOccupant, at: ServerOccupant) {
+        self.position_passenger(lp, vehicle, at);
+    }
+
+    /// `Entity.baseTick` for an entity and a player; the store detaches riders and each family's body runs the other parts.
+    fn base_tick_occupant(&mut self, lp: Lp<'_>, at: ServerOccupant) {
+        if occupant_removed(lp, at) {
+            return;
+        }
+        self.base_boarding_cooldown(lp, at);
+        if occupant_removed(lp, at) {
+            return;
+        }
+        self.base_handle_portal(lp, at);
+    }
+
+    /// `if (boardingCooldown > 0) --boardingCooldown`, for a mob's own count.
+    fn base_boarding_cooldown(&mut self, lp: Lp<'_>, at: ServerOccupant) {
+        if let ServerOccupant::Entity(key) = at
+            && let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key)
+        {
+            mob.extra.boarding_cooldown = (mob.extra.boarding_cooldown - 1).max(0);
+        }
+    }
+
+    /// `ServerLevel.tickPassenger` for each rider that still rides this turn's vehicle and is listed or a player; a removed vehicle's riders tick at their own slots.
+    fn tick_passengers(
+        &mut self,
+        lp: Lp<'_>,
+        frame: &TurnFrame<()>,
+        hooks: &mut HookRound,
+    ) -> Result<()> {
+        let vehicle = frame.occupant;
+        let riders = lp.common.lv.store.riding().passengers_of(vehicle);
+        if riders.is_empty() || occupant_removed(lp, vehicle) {
+            return Ok(());
+        }
+        let riders = riders.to_vec();
+        let mut first_error = None;
+        for rider in riders {
+            let store = &lp.common.lv.store;
+            let listed =
+                matches!(rider, ServerOccupant::Player(_)) || store.tick_list().contains(rider);
+            if store.riding().vehicle_of(rider) != Some(vehicle)
+                || occupant_removed(lp, rider)
+                || !listed
+            {
+                continue;
+            }
+            let child = TurnFrame {
+                occupant: rider,
+                parent: Some(vehicle),
+                seats: (),
+                continuation: (),
+            };
+            if let Err(e) = self.tick_turn(lp, &child, hooks) {
+                first_error.get_or_insert(e);
+            }
         }
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Close a run of falling blocks before the next entity can observe the list.
-    fn remove_landed_falling(&mut self) {
-        if !self.server.ordered.landed.is_empty() {
-            let landed = &mut self.server.ordered.landed;
-            self.common
-                .entities
-                .falling
-                .retain(|block| !landed.contains(&block.core.join));
-            landed.clear();
-        }
+    /// Each of the 25 families' own tick, run inside a turn after `baseTick`.
+    fn tick_entity_body(&mut self, lp: Lp<'_>, key: EntityKey, family: Family) -> Result<()> {
+        let result = self.run_entity_body(lp, key, family);
+        let item_update_heard = family == Family::Item
+            && mod_api::__private::has_part_hook(mod_api::HookId::OnEntityItemUpdate);
+        self.server
+            .ordered
+            .invalidate_after_body(family, item_update_heard);
+        result
     }
 
-    /// Before a batch ticks, run the ordered entities that joined before
-    /// everything still to tick in the batches from this one on.
-    pub(in crate::game) fn ordered_before(&mut self, batch: Batch) -> Result<()> {
-        let cut = self.server.ordered.suffix_min[batch as usize];
-        if cut == JoinSeq::MAX {
-            return Ok(());
-        }
-        self.run_ordered_ticks(cut, false)
-    }
-}
-
-impl crate::game::ServerGame<'_> {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn orb_moved(&mut self, i: usize, step: sunrise_sim::entities::OrbMove) {
-        let o = &self.common.entities.orbs[i];
-        let effect = self
-            .common
-            .body_motion(&game_side!(self))
-            .legacy_contact(o.core.position, &o.ground);
-        self.orb_fall(i, step, effect);
-    }
-
-    /// The authoritative impact is part of the move, before the captured state's restitution.
-    fn orb_fall(
-        &mut self,
-        i: usize,
-        step: sunrise_sim::entities::OrbMove,
-        effect: sunrise_sim::motion::BodyContact,
-    ) {
-        let o = &self.common.entities.orbs[i];
-        let mut fall = self
-            .common
-            .vehicle_fall_reset(o.fall_distance, step.from, step.moved);
-        if !step.in_water && step.moved.y < 0.0 {
-            fall -= f64::from(step.moved.y as f32);
-        }
-        if o.ground.on_ground {
-            let (id, position, bounds) = (o.core.id, o.core.position, o.bounds());
-            self.common.entities.orbs[i].fall_distance = 0.0;
-            if fall > 0.0 {
-                self.nonliving_fall_on(id, position, effect);
-                self.post_landing_event(position, bounds, false);
+    fn run_entity_body(&mut self, lp: Lp<'_>, key: EntityKey, family: Family) -> Result<()> {
+        match family {
+            Family::Mob => self.tick_mob_body(lp, key),
+            Family::Item => Ok(self.tick_item_body(lp, key)?),
+            Family::Orb => Ok(self.tick_orb_body(lp, key)?),
+            Family::Projectile => self.tick_projectile_body(lp, key),
+            Family::Trident => self.tick_trident_body(lp, key),
+            Family::Rocket => self.tick_rocket_body(lp, key),
+            Family::Tnt => self.tick_tnt_body(lp, key),
+            Family::Falling => self.tick_falling_body(lp, key),
+            Family::Boat => self.tick_boat_body(lp, key),
+            Family::Cart => self.tick_cart_body(lp, key),
+            Family::ArmorStand => self.tick_armor_stand_body(lp, key),
+            Family::ItemFrame => self.tick_item_frame_body(lp, key),
+            Family::Painting => self.tick_painting_body(lp, key),
+            Family::Cushion => self.tick_cushion_body(lp, key),
+            Family::Knot => self.tick_knot_body(lp, key),
+            Family::EyeOfEnder => {
+                self.tick_eye(lp, key);
+                Ok(())
             }
-        } else {
-            self.common.entities.orbs[i].fall_distance = fall;
+            Family::Hook => self.tick_hook_body(lp, key),
+            Family::Bolt => self.tick_bolt_body(lp, key),
+            Family::Crystal => self.tick_crystal_body(lp, key),
+            Family::Fangs => self.tick_fangs_body(lp, key),
+            Family::OminousSpawner => self.tick_ominous_spawner_body(lp, key),
+            Family::Cloud => self.tick_cloud_body(lp, key),
+            Family::Dragon => self.tick_dragon_body(lp, key),
+            // Display, marker and mod-registered rows tick only as an explicit leash knot; the hooks told in the turn are theirs.
+            Family::Other => self.tick_explicit_knot_body(lp, key),
+            Family::General => self.tick_general_body(lp, key),
         }
+    }
+
+    /// The live holder of a continuation's actor, or none once the actor, its level or what the decision relied on changed.
+    #[allow(dead_code)]
+    pub(in crate::game) fn revalidate_continuation<T: StillHolds>(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        continuation: &TurnContinuation<T>,
+    ) -> Option<Located> {
+        let located = (crate::game::server_side::ServerAtRef { g: self, lp })
+            .resolve_exact(continuation.actor)
+            .ok()?;
+        (located.level == continuation.level && continuation.then.still_holds(self, lp, &located))
+            .then_some(located)
     }
 }
 
-use sunrise_gameplay_common::game::collision_source::CollisionSourceGameExt1 as _;
-
-use sunrise_gameplay_common::game::entity_common::EntityCommonGameExt1 as _;
-
-use sunrise_gameplay_common::game::entity_sections::EntitySectionsGameExt1 as _;
-
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt5 as _;
 use sunrise_gameplay_common::game::native_ticks::NativeTicksGameExt1 as _;
 
 #[cfg(test)]
 mod tests {
-    use super::first_join;
-    use sunrise_sim::join_seq::{JoinList, JoinSeq, Joined as _};
+    use super::*;
+
+    fn clean_walk() -> TickWalkState {
+        TickWalkState {
+            guests_dirty: false,
+            world_inputs_dirty: false,
+            leash_boats_dirty: false,
+            ..TickWalkState::default()
+        }
+    }
 
     #[test]
-    fn first_join_uses_join_sequence_when_storage_is_reordered() {
-        struct E {
-            join: JoinSeq,
-        }
-        impl sunrise_sim::join_seq::Joined for E {
-            fn join_seq(&self) -> JoinSeq {
-                self.join
-            }
-            fn set_join_seq(&mut self, join: JoinSeq) {
-                self.join = join;
-            }
-        }
-        let mut list: JoinList<E> = JoinList::default();
-        for _ in 0..3 {
-            list.push(E {
-                join: JoinSeq::UNJOINED,
-            });
-        }
-        let first = list[0].join_seq();
-        list.swap(0, 2);
-        assert_eq!(first_join(&list), Some(first));
+    fn a_heard_item_update_dirties_every_cache_the_listener_could_write() {
+        let mut walk = clean_walk();
+        walk.invalidate_after_body(Family::Item, true);
+        assert!(walk.guests_dirty && walk.world_inputs_dirty && walk.leash_boats_dirty);
+    }
+
+    #[test]
+    fn an_item_nobody_hears_keeps_the_guest_cache() {
+        let mut walk = clean_walk();
+        walk.invalidate_after_body(Family::Item, false);
+        assert!(!walk.guests_dirty && !walk.world_inputs_dirty && !walk.leash_boats_dirty);
+    }
+
+    #[test]
+    fn a_heard_update_leaves_other_quiet_families_quiet() {
+        let mut walk = clean_walk();
+        walk.invalidate_after_body(Family::ArmorStand, true);
+        assert!(!walk.guests_dirty);
     }
 }

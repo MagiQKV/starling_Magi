@@ -23,20 +23,29 @@ pub(crate) fn fixture(
         .into(),
         || {
             with_game(|game| {
-                game.build_registries();
-                game.load_server_loot();
-                game.set_allow_commands(true);
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                game.block_ticks
-                    .add_empty_chunk(ChunkPos::new(0, 0))
-                    .unwrap();
-                assert!(game.run_command("fill 0 79 0 15 79 15 stone"));
-                game.player = Some(PlayerMotion::new(game.motion, Vec3::new(4.5, 80.0, 4.5)));
-                bind_local_player(game, 11, 123);
-                game.set_mode_id(0);
-                game.server.next_entity = 100;
+                game.with_turn(|game, lp| {
+                    game.build_registries();
+                    game.load_server_loot();
+                    game.set_allow_commands(true);
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    lp.common
+                        .lv
+                        .block_ticks
+                        .add_empty_chunk(ChunkPos::new(0, 0))
+                        .unwrap();
+                    assert!(game.run_command(lp, "fill 0 79 0 15 79 15 stone"));
+                    lp.common
+                        .pl
+                        .player
+                        .set_live(PlayerMotion::new(game.motion, Vec3::new(4.5, 80.0, 4.5)));
+                    bind_local_player(game, lp, 11, 123);
+                    game.set_mode_id(lp, 0);
+                    game.server.next_entity = 100;
+                });
                 run(game, &seen);
             })
         },

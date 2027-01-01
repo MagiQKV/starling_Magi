@@ -21,15 +21,18 @@ mod tests {
             return;
         }
         with_game(|game| {
-            game.options.execution_role = ExecutionRole::IntegratedServer;
-            for name in ["two words", "seventeen_letters", "ünicode"] {
-                let host: &mut dyn ServerHost = game;
-                assert_eq!(
-                    host.profiles().resolve_name(name),
-                    ProfileResolution::Done(None),
-                    "{name}"
-                );
-            }
+            game.with_turn(|game, lp| {
+                game.options.execution_role = ExecutionRole::IntegratedServer;
+                for name in ["two words", "seventeen_letters", "ünicode"] {
+                    let host: &mut dyn ServerHost =
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                    assert_eq!(
+                        host.profiles().resolve_name(name),
+                        ProfileResolution::Done(None),
+                        "{name}"
+                    );
+                }
+            })
         });
     }
 }

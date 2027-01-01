@@ -11,7 +11,9 @@
 //! never enters the server's state. A report that fits no age in the window is corrected to
 //! where the server last had the player on the collider, placed under the collider's transform
 //! now. A correction is counted, and never counts toward the floating kick.
-use super::{Hub, TickCtx};
+use super::{Hub, TickCtx, moves::guest_is_riding};
+use crate::lan::{PlayerBodies, player_parts::NO_RECORD};
+use crate::store::{occupant::ServerOccupant, riding::RidingGraph};
 use std::sync::atomic::Ordering;
 use sunrise_core::geometry::{
     Aabb, Vec3,
@@ -36,12 +38,20 @@ pub(super) enum Plan {
 
 impl Hub {
     /// Where guest `i`'s report at `to` stands to the level's colliders; `None` when none matters.
-    pub(super) fn carry_plan(&self, i: usize, to: [f64; 3]) -> Option<Plan> {
+    pub(super) fn carry_plan(
+        &self,
+        i: usize,
+        to: [f64; 3],
+        players: &impl PlayerBodies,
+        riding: &RidingGraph<ServerOccupant>,
+    ) -> Option<Plan> {
         let g = &self.guests[i];
-        if g.vehicle.is_some() || g.spectator() || g.sleeping {
+        let body = players.body_view(g.player).expect(NO_RECORD);
+        let mode = players.mode_view(g.player).expect(NO_RECORD);
+        if guest_is_riding(g, players, riding) || mode.spectator() || mode.is_sleeping() {
             return None;
         }
-        let dimensions = g.dimensions();
+        let dimensions = g.dimensions(body, mode);
         let body = Body {
             half_width: f64::from(dimensions.width) / 2.0,
             height: f64::from(dimensions.height),
@@ -148,6 +158,7 @@ impl Hub {
         to: [f64; 3],
         ctx: &TickCtx,
         plan: Option<Plan>,
+        players: &impl PlayerBodies,
     ) -> (bool, bool, bool) {
         self.guests.update(i, |g| {
             g.carry_hint = None;
@@ -159,17 +170,22 @@ impl Hub {
             self.guests.update(i, |g| {
                 g.on_collider = None;
             });
-            return self.collide(i, to, ctx);
+            return self.collide(i, to, ctx, players);
         };
         match plan {
-            Plan::Near { age } => at_age(age, || self.collide(i, to, ctx)),
+            Plan::Near { age } => at_age(age, || self.collide(i, to, ctx, players)),
             Plan::Left { age } => {
-                let from = self.guests[i]
-                    .on_collider
-                    .map_or(self.guests[i].position, |held| {
-                        [held.reported.x, held.reported.y, held.reported.z]
-                    });
-                let result = at_age(age, || self.collide_from(i, from, to, ctx));
+                let from = self.guests[i].on_collider.map_or_else(
+                    || {
+                        players
+                            .body_view(self.guests[i].player)
+                            .expect(NO_RECORD)
+                            .body
+                            .position()
+                    },
+                    |held| [held.reported.x, held.reported.y, held.reported.z],
+                );
+                let result = at_age(age, || self.collide_from(i, from, to, ctx, players));
                 if result.1 {
                     self.carry_rejected(i);
                 } else {
@@ -190,10 +206,14 @@ impl Hub {
                         let at = fit.frame.to_world(held.local);
                         [at.x, at.y, at.z]
                     }
-                    None => self.guests[i].position,
+                    None => players
+                        .body_view(self.guests[i].player)
+                        .expect(NO_RECORD)
+                        .body
+                        .position(),
                 };
                 let (wrongly, refused, stands) =
-                    at_age(fit.age, || self.collide_from(i, from, to, ctx));
+                    at_age(fit.age, || self.collide_from(i, from, to, ctx, players));
                 if refused {
                     if attached {
                         self.carry_rejected(i);
@@ -220,8 +240,9 @@ impl Hub {
                         [held.committed.x, held.committed.y, held.committed.z],
                         target,
                         ctx,
+                        players,
                     ),
-                    None => as_mover(collider, || self.settle(i, to, target, ctx)),
+                    None => as_mover(collider, || self.settle(i, to, target, ctx, players)),
                 };
                 // What is saved is the place on the collider that was actually reached, so a
                 // later correction never goes past a wall the commit stopped at.

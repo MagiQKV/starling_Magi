@@ -16,13 +16,14 @@ pub trait NativeBotsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// The shared `BlockCollisions` cursor skips missing chunks without loading them.
     fn level_visit_block_collisions(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         level: mod_api::LevelRef,
         aabb: [f64; 6],
         visit: &mut dyn FnMut(&VoxelShape) -> ControlFlow<()>,
     ) -> Option<ControlFlow<()>> {
         let bounds = aabb_of(aabb)?;
         let mut scene = SceneCollisions {
-            world: self.native_level_view_world(level)?,
+            world: self.native_level_view_world(lp, level)?,
             binding: self.collision,
             subject: None,
         };
@@ -44,10 +45,15 @@ pub trait NativeBotsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     /// `CollisionGetter.noBlockCollision(null, aabb)` negated, without moving full cubes.
-    fn level_has_collisions(&self, level: mod_api::LevelRef, aabb: [f64; 6]) -> Option<bool> {
+    fn level_has_collisions(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        level: mod_api::LevelRef,
+        aabb: [f64; 6],
+    ) -> Option<bool> {
         let bounds = aabb_of(aabb)?;
         let mut scene = SceneCollisions {
-            world: self.native_level_view_world(level)?,
+            world: self.native_level_view_world(lp, level)?,
             binding: self.collision,
             subject: None,
         };

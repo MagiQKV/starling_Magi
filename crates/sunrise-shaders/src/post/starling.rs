@@ -26,7 +26,13 @@ pub struct Skipped {
 }
 
 /// Records that program `name` did not load, with its `reasons`.
-pub(super) fn skip(post: &mut Post, name: &str, reasons: Vec<String>) {
+pub(super) fn skip(
+    post: &mut Post,
+    refusal: super::LoaderRefusal,
+    name: &str,
+    reasons: Vec<String>,
+) {
+    post.loader_refusals.push(refusal);
     post.notes.extend(reasons.iter().cloned());
     post.notes.push(format!("{name}: skipped"));
     post.skipped.push(Skipped {

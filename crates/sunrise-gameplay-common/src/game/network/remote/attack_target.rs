@@ -2,8 +2,12 @@ use super::*;
 
 impl crate::game::CommonGame<'_> {
     /// `AttackRange.isInRange` measures from the player's current eyes, not the pick ray's origin.
-    pub fn attack_hit_distance(&self, [x, y, z]: [f64; 3]) -> Option<f64> {
-        let [eye_x, eye_y, eye_z] = self.eye_position()?;
+    pub fn attack_hit_distance(
+        &self,
+        lp: &crate::game::CommonTurn,
+        [x, y, z]: [f64; 3],
+    ) -> Option<f64> {
+        let [eye_x, eye_y, eye_z] = self.eye_position(lp)?;
         Some(Vec3::new(x, y, z).distance(Vec3::new(eye_x, eye_y, eye_z)))
     }
 }

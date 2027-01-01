@@ -6,8 +6,9 @@ impl crate::game::ClientGame<'_> {
     /// Client-side.
     pub(in crate::game) fn native_component_hover(
         &self,
+        lp: &crate::game::ClientTurn,
         call: mod_api::__private::ComponentHoverCall<'_>,
     ) {
-        self.fire_component_hover(call);
+        self.fire_component_hover(lp, call);
     }
 }

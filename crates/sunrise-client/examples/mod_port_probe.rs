@@ -9,7 +9,11 @@
 //! `mods/<id>/carry/`. The root is built in `WORK/sunrise-root`.
 extern crate sunrise_client_lib as sunrise_client;
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::Path,
+};
 use sunrise_client::{
     Result,
     assets::Assets,
@@ -20,9 +24,23 @@ use sunrise_client::{
     mod_content::{self, ContentMod},
     stations::StationRecipes,
 };
-use sunrise_core::{geometry::Axis, random::LegacyRandom};
+use sunrise_core::{
+    geometry::{Axis, Vec3},
+    identifier::Identifier,
+    random::{LegacyRandom, RandomSource},
+};
+use sunrise_game_data::tags::{RegistrySource, TagGeneration, TagSources};
+use sunrise_items::loot_caps::{ItemCaps, ItemRegistries};
 use sunrise_world::chunk::BlockState;
-use sunrise_world::loot::PackOverlay;
+use sunrise_world::loot::access::{
+    BlockFacts as LootBlockFacts, BlockPropertyKind, ClockLayout, ClockValues, LootBlockDefinition,
+    LootFacts, LootOps, LootParam, LootStreams, ParamSet,
+};
+use sunrise_world::loot::eval;
+use sunrise_world::loot::{LootAbilityTool, LootToolAccess, PackOverlay};
+use sunrise_world::proof::k_p1::{ProofEffects, ProofReads};
+use sunrise_world::registry::{BlockRegistry, BlockStateId};
+use sunrise_world::rows::{BlockRow, RegistryRows, RowRegistry};
 
 fn boxes(list: impl IntoIterator<Item = [f64; 6]>) -> Value {
     let mut v: Vec<[f64; 6]> = list.into_iter().collect();
@@ -45,6 +63,212 @@ fn tool(name: &str) -> Option<ItemStack> {
             Some(pick)
         }
         other => Some(ItemStack::new(&format!("minecraft:{other}"), 1)),
+    }
+}
+
+fn identifiers<'s>(ids: impl IntoIterator<Item = &'s str>) -> Result<Vec<Identifier>> {
+    Ok(ids
+        .into_iter()
+        .map(Identifier::parse)
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+fn tag_members(order: &HashMap<String, Vec<String>>) -> Result<Vec<(Identifier, Vec<Identifier>)>> {
+    order
+        .iter()
+        .map(|(tag, members)| {
+            Ok((
+                Identifier::parse(tag)?,
+                identifiers(members.iter().map(String::as_str))?,
+            ))
+        })
+        .collect()
+}
+
+enum PropertyType<'r> {
+    Boolean,
+    Integer { min: i32, max: i32 },
+    Enum(Vec<&'r str>),
+}
+
+/// A block's `StateDefinition` as a loot predicate reads its property types.
+struct StateDefinition<'r> {
+    id: Identifier,
+    types: Vec<(&'r str, PropertyType<'r>)>,
+}
+
+impl<'r> StateDefinition<'r> {
+    fn of(registry: &'r BlockRegistry, state: &'r BlockState) -> Option<Self> {
+        let types = state
+            .properties
+            .keys()
+            .map(|name| {
+                let values = registry.property_values(&state.name, name);
+                let numbers: Option<Vec<i32>> = values.iter().map(|v| v.parse().ok()).collect();
+                let kind = if values.iter().all(|v| matches!(*v, "true" | "false")) {
+                    PropertyType::Boolean
+                } else if let Some((min, max)) =
+                    numbers.and_then(|n| Some((n.iter().copied().min()?, n.iter().copied().max()?)))
+                {
+                    PropertyType::Integer { min, max }
+                } else {
+                    PropertyType::Enum(values)
+                };
+                (name.as_str(), kind)
+            })
+            .collect();
+        Some(Self {
+            id: Identifier::parse(&state.name).ok()?,
+            types,
+        })
+    }
+}
+
+impl LootBlockDefinition for StateDefinition<'_> {
+    fn id(&self) -> &Identifier {
+        &self.id
+    }
+
+    fn property(&self, name: &str) -> Option<BlockPropertyKind<'_>> {
+        let (_, kind) = self.types.iter().find(|(property, _)| *property == name)?;
+        Some(match kind {
+            PropertyType::Boolean => BlockPropertyKind::Boolean,
+            PropertyType::Integer { min, max } => BlockPropertyKind::Integer {
+                min: *min,
+                max: *max,
+            },
+            PropertyType::Enum(values) => BlockPropertyKind::Enum { values },
+        })
+    }
+}
+
+/// The catalog's block loot tables, rolled over the item and block rows and tags they were bound against.
+struct BlockRolls<'a> {
+    items: &'a Items,
+    tags: TagGeneration,
+    reads: ProofReads,
+}
+
+impl<'a> BlockRolls<'a> {
+    fn new(items: &'a Items) -> Result<Self> {
+        let mut blocks: Vec<&str> = items.block_items.keys().map(String::as_str).collect();
+        blocks.sort_unstable();
+        let item_ids: Vec<&str> = items.registry_order.iter().map(|id| &**id).collect();
+        let sources = TagSources {
+            item: RegistrySource {
+                ids: identifiers(item_ids.iter().copied())?,
+                tags: tag_members(&items.item_tag_order)?,
+            },
+            block: RegistrySource {
+                ids: identifiers(blocks.iter().copied())?,
+                tags: tag_members(&items.block_tag_order)?,
+            },
+            ..Default::default()
+        };
+        let rows = blocks
+            .iter()
+            .zip(0..)
+            .map(|(id, row)| (RowRegistry::BLOCK, *id, row))
+            .chain(
+                item_ids
+                    .iter()
+                    .zip(0..)
+                    .map(|(id, row)| (RowRegistry::ITEM, *id, row)),
+            );
+        let layout = ClockLayout::builtin();
+        let totals: std::sync::Arc<[i64]> = layout.ids().map(|_| 0).collect();
+        Ok(Self {
+            items,
+            tags: TagGeneration::bind_with_rows(rows, &sources),
+            reads: ProofReads::new(
+                ClockValues::new(layout, totals).map_err(|error| format!("{error:?}"))?,
+            ),
+        })
+    }
+
+    /// One non-empty-stack roll of `state`'s table broken with `held` (none is the empty stack).
+    fn roll(
+        &self,
+        registry: &BlockRegistry,
+        state: BlockStateId,
+        held: Option<&ItemStack>,
+        random: &mut impl RandomSource,
+    ) -> Result<Vec<ItemStack>> {
+        let (Some(row), Some(name)) = (
+            registry.state(state),
+            self.items.block_loot_table(registry, state),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let generation = self.items.loot_generation();
+        let Some(table) = Identifier::parse(&name)
+            .ok()
+            .and_then(|id| generation.table_id(&id))
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(definition) = StateDefinition::of(registry, row) else {
+            return Ok(Vec::new());
+        };
+        let properties: Vec<(&str, &str)> = row
+            .properties
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        let block = LootBlockFacts {
+            block: BlockRow(
+                self.tags
+                    .row(RowRegistry::BLOCK, &definition.id)
+                    .unwrap_or(u32::MAX),
+            ),
+            properties: &properties,
+            definition: &definition,
+            entity: None,
+        };
+        let empty = ItemStack::new("minecraft:air", 0);
+        let facts = LootFacts {
+            set: ParamSet::default()
+                .with(LootParam::Origin)
+                .with(LootParam::BlockState)
+                .with(LootParam::Tool),
+            origin: Some(Vec3::new(0.5, 0.5, 0.5)),
+            this: None,
+            interacting: None,
+            target: None,
+            attacker: None,
+            direct_attacker: None,
+            last_damage_player: None,
+            damage: None,
+            tool: Some(held.unwrap_or(&empty) as &dyn LootToolAccess),
+            tool_extra: Some(held.unwrap_or(&empty) as &dyn LootAbilityTool),
+            explosion_radius: None,
+            block: Some(block),
+            enchantment_level: None,
+            enchantment_active: None,
+            container: None,
+            luck: 0.0,
+        };
+        let registries = ItemRegistries::bind(&self.tags);
+        let caps = ItemCaps::new(self.items, &registries);
+        let mut effects = ProofEffects::default();
+        let rolled = eval::roll_root(
+            generation,
+            table,
+            LootStreams::Given(random),
+            LootOps {
+                facts: &facts,
+                reads: &self.reads,
+                items: &caps,
+                dynamic: None,
+                effects: &mut effects,
+            },
+        )
+        .map_err(|error| format!("loot table {name}: {error}"))?;
+        Ok(rolled
+            .stacks
+            .into_iter()
+            .filter(|s| s.count > 0 && &*s.item != "minecraft:air")
+            .collect())
     }
 }
 
@@ -115,6 +339,7 @@ fn main() -> Result<()> {
         sunrise_world::item_defaults::read(&root).map_err(|error| format!("items: {error}"))?;
     let items = Items::load(&root, registry, &facts, &PackOverlay::NONE, &defaults)
         .map_err(step("items"))?;
+    let rolls = BlockRolls::new(&items)?;
     let recipes = Recipes::load(&root, &items, &PackOverlay::NONE, &server_load())
         .map_err(step("recipes"))?;
     let stations = StationRecipes::load(&root, &items, &PackOverlay::NONE, &server_load())?;
@@ -192,11 +417,7 @@ fn main() -> Result<()> {
                     let mut random = LegacyRandom::new(0);
                     let held = tool(t);
                     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-                    let roll = sunrise_client::items::BlockLootRoll {
-                        held: held.as_ref(),
-                        ..Default::default()
-                    };
-                    for s in items.block_drops(registry, id, roll, &mut random, None) {
+                    for s in rolls.roll(registry, id, held.as_ref(), &mut random)? {
                         *counts.entry(s.item.to_string()).or_default() += s.count;
                     }
                     drops.insert(t.clone(), json!(counts));

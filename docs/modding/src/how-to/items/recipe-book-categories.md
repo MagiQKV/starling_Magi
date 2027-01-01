@@ -88,9 +88,15 @@ The diagnostic begins `recipe book declarations refused:` and includes the typed
 `InvalidLayout` or `InvalidPlacement`.
 
 Both successful and refused generations are cached until the recipe table changes. A recipe-table
-replacement, new session or server `/reload` rebuilds declarations. Categories are ordered by
-category identifier; a book's search group includes only its own categories, not categories from
-other books sharing a menu.
+replacement, new session or server `/reload` rebuilds declarations. A book's search group includes
+only its own categories, not categories from other books sharing a menu.
+
+## Tab order
+
+A book's tabs and its search results follow the order you push its categories to
+`event.categories`, like the tab list of vanilla's recipe book component. Category identifiers do
+not reorder them. When several mods add categories to one book, the mods' dependency order decides
+whose come first.
 
 ## Binding a book to a menu
 
@@ -130,6 +136,7 @@ fn register_crusher(r: &mut dyn Registrar) -> Result<RecipeBookTypeKey, String> 
         outputs: vec![1],
         insert_rules: vec![],
         menu: Some(MENU.into()),
+        items_path: vec![],
     });
     let book = r.recipe_book_type("mymod:crusher_book")?;
     r.menu_recipe_book(MENU, &book, "mymod:crusher", RecipeBookLayout::Crafting {

@@ -15,6 +15,7 @@ Manifest {
     homepage: None,
     issues: None,
     api: "0.2",
+    game: None,
     side: Both,
     capabilities: [
         Registries,
@@ -86,6 +87,10 @@ Content {
                 hides_neighbor_face: [],
                 supports_external_face_hiding: None,
                 spawn_rule: None,
+                redstone_conductor: None,
+                force_solid: None,
+                outline_offset: None,
+                shape_for_light: None,
                 vegetation: false,
             },
             shapes: None,

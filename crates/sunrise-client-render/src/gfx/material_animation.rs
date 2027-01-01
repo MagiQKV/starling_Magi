@@ -2,7 +2,7 @@
 //! colour's (`SpriteAnimation::material_frame`), and goes into the arrays only when that frame
 //! changes, with every level a box mean of the one above, as the load made the arrays'
 //! (`prepared_textures::box_mip_chain`).
-use super::{prepared_textures::box_mip_chain, upload::Uploads};
+use super::{prepared_textures::box_mip_chain_from, upload::Uploads};
 use crate::sprites::SpriteAnimation;
 
 /// The sprite animations with a LabPBR map, and the frame of each map the arrays hold.
@@ -57,11 +57,10 @@ impl MaterialAnimations {
                     continue;
                 };
                 let from = (pixels.len() / 4).isqrt() as u32;
-                let top = crate::sprites::resample(pixels, from, size);
                 due.push(MaterialFrame {
                     layer: animation.layer,
                     kind,
-                    chain: box_mip_chain(&top, size, 1),
+                    chain: box_mip_chain_from(pixels, from, size),
                 });
             }
         }
@@ -209,6 +208,76 @@ mod tests {
         assert_eq!(chain.len(), (16 + 4 + 1) * 4);
         assert_eq!(&chain[64..80], frame(2).as_slice());
         assert_eq!(&chain[80..], [87, 33, 58, 91]);
+    }
+
+    #[test]
+    fn box_mip_chain_from_covers_multi_step_upscale_downscale_and_non_power_of_two() {
+        let f2 = frame(2);
+        // 2 -> 8: level 0 is 4x4 blocks, level 1 is 2x2 blocks, level 2 is f2, level 3 is mean.
+        let up = box_mip_chain_from(&f2, 2, 8);
+        assert_eq!(up.len(), (64 + 16 + 4 + 1) * 4);
+        fn texel_at(buf: &[u8], side: usize, x: usize, y: usize) -> &[u8] {
+            let i = (y * side + x) * 4;
+            &buf[i..i + 4]
+        }
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(
+                    texel_at(&up[..64 * 4], 8, x, y),
+                    texel_at(&f2, 2, x / 4, y / 4)
+                );
+            }
+        }
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(
+                    texel_at(&up[64 * 4..(64 + 16) * 4], 4, x, y),
+                    texel_at(&f2, 2, x / 2, y / 2)
+                );
+            }
+        }
+        assert_eq!(&up[(64 + 16) * 4..(64 + 16 + 4) * 4], f2.as_slice());
+        assert_eq!(&up[(64 + 16 + 4) * 4..], [87, 33, 58, 91]);
+
+        // 4 -> 2: samples every second texel (0,0), (2,0), (0,2), (2,2), then averages those four.
+        let mut f4 = vec![0u8; 16 * 4];
+        for (dst_xy, px) in [
+            ((0usize, 0usize), [10u8, 20, 30, 40]),
+            ((2, 0), [50, 60, 70, 80]),
+            ((0, 2), [90, 100, 110, 120]),
+            ((2, 2), [130, 140, 150, 160]),
+            ((1, 1), [255, 255, 255, 255]),
+        ] {
+            let i = (dst_xy.1 * 4 + dst_xy.0) * 4;
+            f4[i..i + 4].copy_from_slice(&px);
+        }
+        let down = box_mip_chain_from(&f4, 4, 2);
+        assert_eq!(
+            down,
+            [
+                10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 70, 80, 90,
+                100
+            ]
+        );
+
+        // 3 -> 4 (non-power-of-two): row/col mapping is floor(i * 3 / 4) = [0, 0, 1, 2].
+        let a = [0u8, 0, 0, 255];
+        let b = [100u8, 0, 0, 255];
+        let c = [200u8, 0, 0, 255];
+        let mut f3 = Vec::with_capacity(9 * 4);
+        for row in [a, b, c] {
+            for _ in 0..3 {
+                f3.extend_from_slice(&row);
+            }
+        }
+        let npot = box_mip_chain_from(&f3, 3, 4);
+        assert_eq!(npot.len(), (16 + 4 + 1) * 4);
+        // Level 0 rows: [a, a, b, c], so level 1 rows are [mean(a,a,a,a)=a, mean(b,b,c,c)=150].
+        assert_eq!(
+            &npot[16 * 4..20 * 4],
+            [0, 0, 0, 255, 0, 0, 0, 255, 150, 0, 0, 255, 150, 0, 0, 255]
+        );
+        assert_eq!(&npot[20 * 4..], [75, 0, 0, 255]);
     }
 
     #[test]

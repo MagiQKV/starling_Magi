@@ -1,0 +1,7 @@
+sunrise-client cut_layout::game::creatures::mod_arrow_tests::a_dispenser_shoots_a_content_arrow_as_the_content_arrow lib daily child-process
+sunrise-client cut_layout::game::creatures::mod_arrow_tests::a_mod_arrow_carrying_a_spectral_arrow_item_hits_without_glowing lib daily child-process
+sunrise-client cut_layout::game::creatures::mod_arrow_tests::a_mod_arrow_ticks_through_ordered_tick_and_saves_in_chunk_snapshot lib daily child-process
+sunrise-client cut_layout::game::creatures::mod_arrow_tests::a_player_bow_volley_shoots_content_arrows_with_the_content_damage lib daily child-process
+sunrise-client cut_layout::game::creatures::mod_arrow_tests::a_player_crossbow_shoots_content_arrows_with_the_content_damage lib daily child-process
+sunrise-client cut_layout::game::creatures::mod_arrow_tests::data_and_the_type_selector_see_a_content_arrow_as_its_own_type lib daily child-process
+sunrise-client cut_layout::game::creatures::mod_arrow_tests::each_loaded_mod_arrow_keeps_its_own_compound_by_its_entity_id lib daily child-process

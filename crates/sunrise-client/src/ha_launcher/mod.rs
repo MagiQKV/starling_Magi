@@ -23,6 +23,7 @@ pub mod documents;
 pub mod gallery;
 pub mod launcher;
 pub mod native_ime;
+pub mod notices;
 pub mod platform;
 pub mod search_queue;
 pub mod shader_catalog;
@@ -285,12 +286,21 @@ pub fn start(private: &Path, home: &Path) -> Start {
     // The online build starts the game only for an account that owns it: without one, the
     // launcher opens, whose Play asks for it (`Launcher::action`), as Sunrise's does.
     let owner = crate::accounts::has_owner_in(&private.join("accounts"));
-    if !open && owner && (play || config.open_directly) {
+    // A message from the team opens the launcher once, where it shows: an instance that opens
+    // directly would never show it.
+    let directly =
+        config.open_directly && (play || notices::unread(private, "en", &app_version()).is_empty());
+    if !open && owner && (play || directly) {
         let instance = config.profile_home(home);
         let _ = std::fs::create_dir_all(&instance);
         return Start::Game(instance);
     }
     Start::Launcher
+}
+
+/// The app's version name, empty when Android doesn't say.
+fn app_version() -> String {
+    crate::android::app_version().map_or_else(String::new, |(version, _)| version)
 }
 
 /// The instance the launcher chose in the game folder `folder` (`android-launcher.json`'s profile),
@@ -371,6 +381,9 @@ pub fn game_started(folder: &Path) {
             log::warn!("Launcher: cannot start the performance recording: {error}");
         }
     }
+    // A player whose instance opens directly may never start the launcher, which asks for these.
+    proxy::announce(config.proxy.clone());
+    notices::fetch(sunrise_client::logging::private_home());
     // The theme and its motion came with Config::load.
     client::ui_theme::set_ui_scale_percent(config.ui_scale_percent);
 }
@@ -392,7 +405,12 @@ pub fn run(app: AndroidApp, home: PathBuf) {
     use winit::event_loop::EventLoop;
     use winit::platform::android::EventLoopBuilderExtAndroid;
     backend::initialize(home.clone());
+    // The launcher's process never reaches the game's entry, which loads the language: an account
+    // error showed its key (#1464). English, as the launcher's own text is.
+    sunrise_game_data::lang::install_crate_files(sunrise_hooks::lang::engine::all());
+    sunrise_game_data::lang::set(sunrise_game_data::lang::Language::load(&[], "en_us"));
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
+    notices::fetch(sunrise_client::logging::private_home());
     let mut launcher = launcher::Launcher::new(home);
     let result = EventLoop::builder()
         .with_android_app(app)

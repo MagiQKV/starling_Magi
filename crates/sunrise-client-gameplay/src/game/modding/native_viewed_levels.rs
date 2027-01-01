@@ -38,14 +38,19 @@ impl ClientGame<'_> {
     }
     /// On a client, the world a handle names now: the player's own, or a viewed level's while
     /// the server keeps it open. None before login, for a stale handle and for any other level.
-    pub(in crate::game) fn client_view_world(&self, level: LevelRef) -> Option<&World> {
-        self.client_view_world_result(level).ok()
+    pub(in crate::game) fn client_view_world<'a>(
+        &'a self,
+        lp: &'a crate::game::ClientTurn,
+        level: LevelRef,
+    ) -> Option<&'a World> {
+        self.client_view_world_result(lp, level).ok()
     }
 
-    pub(in crate::game) fn client_view_world_result(
-        &self,
+    pub(in crate::game) fn client_view_world_result<'a>(
+        &'a self,
+        lp: &'a crate::game::ClientTurn,
         level: LevelRef,
-    ) -> Result<&World, LevelReadError> {
+    ) -> Result<&'a World, LevelReadError> {
         let remote = self
             .client
             .remote
@@ -59,7 +64,7 @@ impl ClientGame<'_> {
             return Err(LevelReadError::Stale);
         }
         if level.dimension() == remote.level_key {
-            return Ok(&self.common.world);
+            return Ok(&lp.common.lv.world);
         }
         remote
             .viewed
@@ -98,15 +103,20 @@ impl ClientGame<'_> {
             depth_far,
         ))
     }
-    pub(in crate::game) fn client_level_view_world(&self, level: LevelRef) -> Option<&World> {
-        self.client_view_world(level)
+    pub(in crate::game) fn client_level_view_world<'a>(
+        &'a self,
+        lp: &'a crate::game::ClientTurn,
+        level: LevelRef,
+    ) -> Option<&'a World> {
+        self.client_view_world(lp, level)
     }
 
-    pub(in crate::game) fn client_collision_scan_world(
-        &self,
+    pub(in crate::game) fn client_collision_scan_world<'a>(
+        &'a self,
+        lp: &'a crate::game::ClientTurn,
         level: LevelRef,
-    ) -> Option<(&World, bool)> {
-        self.client_view_world(level).map(|w| (w, true))
+    ) -> Option<(&'a World, bool)> {
+        self.client_view_world(lp, level).map(|w| (w, true))
     }
 
     pub(in crate::game) fn client_level_handle_current(&self, level: LevelRef) -> bool {

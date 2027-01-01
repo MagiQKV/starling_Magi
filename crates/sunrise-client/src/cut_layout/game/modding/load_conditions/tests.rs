@@ -105,23 +105,25 @@ fn malformed_known_recipe_stops_dedicated_world_startup() {
                 std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap()),
                 sunrise_gameplay_common::game::execution_role::ExecutionRole::DedicatedServer,
                 |game| {
-                    let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
-                        "bad-recipes",
-                        Some("test"),
-                        Some(1),
-                        true,
-                        None,
-                        Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
-                    )
-                    .unwrap();
-                    request.save_root = scratch.path().join("refused-startup");
-                    let error = game.load_world(request).err().unwrap().to_string();
-                    assert!(
-                        error.contains("data/testmod/recipe/enabled.json"),
-                        "{error}"
-                    );
-                    assert!(error.contains("invalid result"), "{error}");
-                    assert!(game.recipes().recipe("testmod:enabled").is_none());
+                    game.with_turn(|game, lp| {
+                        let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
+                            "bad-recipes",
+                            Some("test"),
+                            Some(1),
+                            true,
+                            None,
+                            Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
+                        )
+                        .unwrap();
+                        request.save_root = scratch.path().join("refused-startup");
+                        let error = game.load_world(lp, request).err().unwrap().to_string();
+                        assert!(
+                            error.contains("data/testmod/recipe/enabled.json"),
+                            "{error}"
+                        );
+                        assert!(error.contains("invalid result"), "{error}");
+                        assert!(game.recipes().recipe("testmod:enabled").is_none());
+                    });
                 },
             );
         },
@@ -152,6 +154,7 @@ fn load_conditions_recipe_reload_counts_and_failed_candidates_keep_old_recipes()
         .into(),
         || {
             sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
+                game.with_turn(|game, lp| {
                 let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
                     "conditions",
                     Some("test"),
@@ -176,7 +179,7 @@ fn load_conditions_recipe_reload_counts_and_failed_candidates_keep_old_recipes()
                 }]
                 .into();
                 game.mods.dev.push(module);
-                game.load_world(request).unwrap();
+                game.load_world(lp, request).unwrap();
                 assert!(game.items().block_tags["testmod:flag"].contains("minecraft:stone"));
                 assert!(game.recipes().recipe("testmod:content").is_some());
                 assert!(game.recipes().recipe("testmod:enabled").is_some());
@@ -185,7 +188,7 @@ fn load_conditions_recipe_reload_counts_and_failed_candidates_keep_old_recipes()
                 for _ in 0..2 {
                     count.store(0, Ordering::SeqCst);
                     let stack = game
-                        .reload_datapacks(true, &game.level.enabled_features.clone())
+                        .reload_datapacks(lp, true, &game.level.enabled_features.clone())
                         .unwrap();
                     assert_eq!(count.load(Ordering::SeqCst), 6);
                     assert!(game.recipes().recipe("testmod:content").is_some());
@@ -195,7 +198,7 @@ fn load_conditions_recipe_reload_counts_and_failed_candidates_keep_old_recipes()
                     let conditional_recipe =
                         json!({"neoforge:conditions":[{"type":"testmod:flag","value":"content"}]});
                     mode.store(4, Ordering::SeqCst);
-                    game.prepare_pack_condition_reload(&stack).unwrap();
+                    game.prepare_pack_condition_reload(lp, &stack).unwrap();
                     let attempt = game.mods.load_condition_candidate.as_ref().unwrap();
                     assert!(
                         !attempt
@@ -207,7 +210,7 @@ fn load_conditions_recipe_reload_counts_and_failed_candidates_keep_old_recipes()
                     ));
                     assert!(attempt.check_errors().is_err());
                     mode.store(0, Ordering::SeqCst);
-                    game.prepare_pack_condition_reload(&stack).unwrap();
+                    game.prepare_pack_condition_reload(lp, &stack).unwrap();
                     let recovered = game.mods.load_condition_candidate.as_ref().unwrap();
                     assert_eq!(recovered.check_errors(), Ok(()));
                     assert!(
@@ -217,7 +220,7 @@ fn load_conditions_recipe_reload_counts_and_failed_candidates_keep_old_recipes()
                 }
                 mode.store(4, Ordering::SeqCst);
                 count.store(0, Ordering::SeqCst);
-                game.reload_datapacks(true, &game.level.enabled_features.clone())
+                game.reload_datapacks(lp, true, &game.level.enabled_features.clone())
                     .unwrap();
                 assert_eq!(count.load(Ordering::SeqCst), 6);
                 assert!(
@@ -248,7 +251,7 @@ fn load_conditions_recipe_reload_counts_and_failed_candidates_keep_old_recipes()
                 ] {
                     mode.store(bad, Ordering::SeqCst);
                     let error = game
-                        .reload_datapacks(true, &game.level.enabled_features.clone())
+                        .reload_datapacks(lp, true, &game.level.enabled_features.clone())
                         .err()
                         .unwrap();
                     let error = match (bad, error) {
@@ -301,7 +304,7 @@ fn load_conditions_recipe_reload_counts_and_failed_candidates_keep_old_recipes()
                 mode.store(5, Ordering::SeqCst);
                 let error = format!(
                     "{:?}",
-                    game.reload_datapacks(true, &game.level.enabled_features.clone())
+                    game.reload_datapacks(lp, true, &game.level.enabled_features.clone())
                         .err()
                         .unwrap()
                 );
@@ -319,7 +322,7 @@ fn load_conditions_recipe_reload_counts_and_failed_candidates_keep_old_recipes()
                 );
                 game.server.lan = host;
                 mode.store(0, Ordering::SeqCst);
-                game.reload_datapacks(true, &game.level.enabled_features.clone())
+                game.reload_datapacks(lp, true, &game.level.enabled_features.clone())
                     .unwrap();
                 assert!(game.recipes().recipe("testmod:enabled").is_some());
                 assert!(game.recipes().recipe("testmod:content").is_some());
@@ -327,6 +330,7 @@ fn load_conditions_recipe_reload_counts_and_failed_candidates_keep_old_recipes()
                     &old_generation,
                     &game.recipes().by_type["minecraft:crafting"],
                 ));
+            });
             });
         },
     );
@@ -914,148 +918,205 @@ fn first_open_conditions_see_static_tags_and_admitted_biomes() {
         |registry, tag| json!({"type":"neoforge:tag_empty","registry":registry,"tag":tag});
     let not = |condition| json!({"type":"neoforge:not","value":condition});
     with_game(|game| {
-        write(
-            "worldgen/biome/disabled.json",
-            json!({
-                "neoforge:conditions":[{"type":"neoforge:never"}],
-                "neoforge:value":{}
-            }),
-        );
-        let mut enabled = game
-            .common
-            .res
-            .biomes()
-            .builtin_file("minecraft:plains")
-            .unwrap()
-            .clone();
-        enabled["effects"]["water_color"] = json!([1.0, 0.5, 0.0]);
-        enabled["attributes"]["minecraft:visual/cloud_height"] = json!(123.25);
-        enabled["attributes"]["minecraft:gameplay/increased_fire_burnout"] = json!(true);
-        write(
-            "worldgen/biome/enabled.json",
-            json!({
-                "neoforge:conditions":[not(registered("minecraft:plains"))],
-                "neoforge:value":enabled
-            }),
-        );
-        write(
-            "tags/worldgen/biome/disabled.json",
-            json!({"values":["demo:disabled"]}),
-        );
-        // A pack-added placed feature and its tag, read by downstream conditions.
-        write(
-            "worldgen/placed_feature/added.json",
-            json!({"feature":{"type":"minecraft:no_op","config":{}},"placement":[]}),
-        );
-        write(
-            "tags/worldgen/placed_feature/added_tag.json",
-            json!({"values":["demo:added"]}),
-        );
-        for (id, condition) in [
-            (
-                "placed_feature",
-                registered_in("minecraft:worldgen/placed_feature", "demo:added"),
-            ),
-            (
-                "placed_feature_tag",
-                not(tag_empty(
-                    "minecraft:worldgen/placed_feature",
-                    "demo:added_tag",
-                )),
-            ),
-            (
-                "static_tag",
-                not(tag_empty(
-                    "minecraft:point_of_interest_type",
-                    "minecraft:acquirable_job_site",
-                )),
-            ),
-            ("known_biome", registered("demo:enabled")),
-            ("unknown_biome", registered("demo:disabled")),
-            (
-                "empty_biome_tag",
-                tag_empty("minecraft:worldgen/biome", "demo:disabled"),
-            ),
-        ] {
+        game.with_turn(|game, lp| {
             write(
-                &format!("recipe/{id}.json"),
+                "worldgen/biome/disabled.json",
                 json!({
-                    "type":"minecraft:crafting_shapeless", "ingredients":["minecraft:flint"],
-                    "result":{"id":"minecraft:stick"}, "neoforge:conditions":[condition]
+                    "neoforge:conditions":[{"type":"neoforge:never"}],
+                    "neoforge:value":{}
                 }),
             );
-        }
-        let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
-            "condition-winners",
-            Some("test"),
-            Some(1),
-            true,
-            None,
-            Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
-        )
-        .unwrap();
-        request.save_root = scratch.path().to_owned();
-        game.load_world(request).unwrap();
-        let biomes = game.common.world_biomes_base.as_ref().unwrap();
-        assert!(biomes.contains("demo:enabled"));
-        assert_eq!(biomes.get(biomes.id("demo:enabled")).water, 0xff7f00);
-        let local = biomes.pack_file("demo:enabled").unwrap();
-        assert!(local["features"].is_array());
-        assert_eq!(
-            local["attributes"]["minecraft:gameplay/increased_fire_burnout"],
-            true
-        );
-        assert!(!biomes.contains("demo:disabled"));
-        for id in [
-            "demo:static_tag",
-            "demo:known_biome",
-            "demo:empty_biome_tag",
-            "demo:placed_feature",
-            "demo:placed_feature_tag",
-        ] {
-            assert!(
-                game.recipes().recipe(id).is_some(),
-                "missing admitted recipe {id}"
+            let mut enabled = game
+                .common
+                .res
+                .biomes()
+                .builtin_file("minecraft:plains")
+                .unwrap()
+                .clone();
+            enabled["effects"]["water_color"] = json!([1.0, 0.5, 0.0]);
+            enabled["attributes"]["minecraft:visual/cloud_height"] = json!(123.25);
+            enabled["attributes"]["minecraft:gameplay/increased_fire_burnout"] = json!(true);
+            write(
+                "worldgen/biome/enabled.json",
+                json!({
+                    "neoforge:conditions":[not(registered("minecraft:plains"))],
+                    "neoforge:value":enabled
+                }),
             );
-        }
-        assert!(game.recipes().recipe("demo:unknown_biome").is_none());
-        let sync = sunrise_gameplay_common::game::lan_common::sync::sync_data(
-            &game.common.options.resources,
-            &game.common.res.core.item_data,
-            game.items(),
-            &sunrise_gameplay_common::game::pack_files(&game.server.world_tables.0),
-        )
-        .unwrap();
-        let packet = sync
-            .registry_packets(true, &game.server.level_shapes)
-            .into_iter()
-            .find(|packet| packet.registry == BIOME_REGISTRY)
+            write(
+                "tags/worldgen/biome/disabled.json",
+                json!({"values":["demo:disabled"]}),
+            );
+            // A pack-added placed feature and its tag, read by downstream conditions.
+            write(
+                "worldgen/placed_feature/added.json",
+                json!({"feature":{"type":"minecraft:no_op","config":{}},"placement":[]}),
+            );
+            write(
+                "tags/worldgen/placed_feature/added_tag.json",
+                json!({"values":["demo:added"]}),
+            );
+            for (id, condition) in [
+                (
+                    "placed_feature",
+                    registered_in("minecraft:worldgen/placed_feature", "demo:added"),
+                ),
+                (
+                    "placed_feature_tag",
+                    not(tag_empty(
+                        "minecraft:worldgen/placed_feature",
+                        "demo:added_tag",
+                    )),
+                ),
+                (
+                    "static_tag",
+                    not(tag_empty(
+                        "minecraft:point_of_interest_type",
+                        "minecraft:acquirable_job_site",
+                    )),
+                ),
+                ("known_biome", registered("demo:enabled")),
+                ("unknown_biome", registered("demo:disabled")),
+                (
+                    "empty_biome_tag",
+                    tag_empty("minecraft:worldgen/biome", "demo:disabled"),
+                ),
+            ] {
+                write(
+                    &format!("recipe/{id}.json"),
+                    json!({
+                        "type":"minecraft:crafting_shapeless", "ingredients":["minecraft:flint"],
+                        "result":{"id":"minecraft:stick"}, "neoforge:conditions":[condition]
+                    }),
+                );
+            }
+            let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
+                "condition-winners",
+                Some("test"),
+                Some(1),
+                true,
+                None,
+                Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
+            )
             .unwrap();
-        assert!(
-            packet
+            request.save_root = scratch.path().to_owned();
+            game.load_world(lp, request).unwrap();
+            let biomes = game.common.world_biomes_base.as_ref().unwrap();
+            assert!(biomes.contains("demo:enabled"));
+            assert_eq!(biomes.get(biomes.id("demo:enabled")).water, 0xff7f00);
+            let local = biomes.pack_file("demo:enabled").unwrap();
+            assert!(local["features"].is_array());
+            assert_eq!(
+                local["attributes"]["minecraft:gameplay/increased_fire_burnout"],
+                true
+            );
+            assert!(!biomes.contains("demo:disabled"));
+            for id in [
+                "demo:static_tag",
+                "demo:known_biome",
+                "demo:empty_biome_tag",
+                "demo:placed_feature",
+                "demo:placed_feature_tag",
+            ] {
+                assert!(
+                    game.recipes().recipe(id).is_some(),
+                    "missing admitted recipe {id}"
+                );
+            }
+            assert!(game.recipes().recipe("demo:unknown_biome").is_none());
+            let sync = sunrise_gameplay_common::game::lan_common::sync::sync_data(
+                &game.common.options.resources,
+                &game.common.res.core.item_data,
+                game.items(),
+                &sunrise_gameplay_common::game::pack_files(&game.server.world_tables.0),
+                &game.items().loot_generation_arc(),
+                &NoSources,
+            )
+            .unwrap();
+            let packet = sync
+                .registry_packets(true, &game.server.level_shapes)
+                .into_iter()
+                .find(|packet| packet.registry == BIOME_REGISTRY)
+                .unwrap();
+            assert!(
+                packet
+                    .entries
+                    .iter()
+                    .all(|entry| entry.id != "demo:disabled")
+            );
+            let wire = packet
                 .entries
-                .iter()
-                .all(|entry| entry.id != "demo:disabled")
-        );
-        let wire = packet
-            .entries
-            .into_iter()
-            .find(|entry| entry.id == "demo:enabled")
-            .unwrap()
-            .data
-            .unwrap();
-        let wire = sunrise_game_data::scoreboard::tag_to_json(&wire);
-        assert_eq!(wire["effects"]["water_color"], "#ff7f00");
-        assert!(wire.get("neoforge:value").is_none());
-        assert!(wire.get("carvers").is_none());
-        assert!(wire.get("features").is_none());
-        assert_eq!(wire["attributes"]["minecraft:visual/cloud_height"], 123.25);
-        assert!(
-            wire["attributes"]
-                .get("minecraft:gameplay/increased_fire_burnout")
-                .is_none()
-        );
+                .into_iter()
+                .find(|entry| entry.id == "demo:enabled")
+                .unwrap()
+                .data
+                .unwrap();
+            let wire = sunrise_game_data::scoreboard::tag_to_json(&wire);
+            assert_eq!(wire["effects"]["water_color"], "#ff7f00");
+            assert!(wire.get("neoforge:value").is_none());
+            assert!(wire.get("carvers").is_none());
+            assert!(wire.get("features").is_none());
+            assert_eq!(wire["attributes"]["minecraft:visual/cloud_height"], 123.25);
+            assert!(
+                wire["attributes"]
+                    .get("minecraft:gameplay/increased_fire_burnout")
+                    .is_none()
+            );
+        });
     });
+}
+
+struct NoSources;
+
+impl sunrise_world::rows::RegistryRows for NoSources {
+    fn row(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> Option<u32> {
+        None
+    }
+    fn has_tag(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+        _: u32,
+    ) -> bool {
+        false
+    }
+}
+
+impl sunrise_world::loot::bind::GenerationSources for NoSources {
+    fn rows(&self) -> &dyn sunrise_world::rows::RegistryRows {
+        self
+    }
+    fn has_entry(
+        &self,
+        _: sunrise_world::loot::kinds::RegistryKind,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_tag(
+        &self,
+        _: sunrise_world::loot::kinds::RegistryKind,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_row_tag(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_param_set(&self, _: &sunrise_core::identifier::Identifier) -> bool {
+        false
+    }
+    fn registered(&self) -> Option<&dyn sunrise_world::loot::bind::LootRegistry> {
+        None
+    }
 }
 
 #[test]
@@ -1254,7 +1315,8 @@ fn slot_source_and_extended_registry_tag_empty_conditions() {
     };
     std::fs::write(root.join("items.json"), "{}").unwrap();
     let defaults = sunrise_world::item_defaults::read(root).unwrap();
-    let loot = sunrise_world::loot::LootData::load(root, &overlay, &defaults).unwrap();
+    let loot =
+        sunrise_world::loot::LootData::load(root, &overlay, &defaults, |_| {}, &NoSources).unwrap();
     assert!(
         loot.slot_sources()
             .contains_key("boiler:when_damage_tag_present")

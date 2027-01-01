@@ -128,7 +128,7 @@ LocalPlayer.handleEntityEvent	port	crates/sunrise-client-gameplay/src/game/netwo
 LocalPlayer.startUsingItem	port	crates/sunrise-gameplay/src/game/items/use_hand.rs::ServerGame::use_hand
 LocalPlayer.isSlowDueToUsingItem	port	crates/sunrise-gameplay-common/src/game.rs::Game::sync_player_body	the used item's UseEffects.canSprint reaches sprint's slow_item, which stops a sprint starting and ends one
 LocalPlayer.onSyncedDataUpdated	inline	crates/sunrise-client-gameplay/src/game/interface/music.rs::Game::tick_sound_engine	starting to glide starts the elytra flying sound; the living flags are local state on this side
-LocalPlayer.jumpableVehicle	inline	crates/sunrise-gameplay-common/src/game/mobs/mounts_common.rs::Game::charge_mount_jump	gap: minor: saddle and jump-capable check only; no separate vehicle lookup
+LocalPlayer.jumpableVehicle	inline	crates/sunrise-gameplay-common/src/game/mobs/mounts_common.rs::charge_mount_jump_state	gap: minor: saddle and jump-capable check only; no separate vehicle lookup
 LocalPlayer.openTextEdit	port	crates/sunrise-client-gameplay/src/game/interface/sign_edit.rs::Game::open_sign_editor
 LocalPlayer.modifyInputSpeedForSquareMovement	port	crates/sunrise-game-data/src/move_input.rs::square_movement
 LocalPlayer.distanceToUnitSquare	inline	crates/sunrise-game-data/src/move_input.rs::square_movement

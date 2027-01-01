@@ -23,7 +23,9 @@ impl MobHooks for Decide {
     }
     fn living_change_target(
         &self,
-        mob: &mut Mob,
+        _mob: &mut Mob,
+        base: &mut EntityBase,
+        _: MobSyncedRef<'_>,
         _: &MobWorld<'_>,
         brain: bool,
         proposed: Option<Who>,
@@ -31,7 +33,7 @@ impl MobHooks for Decide {
         self.calls
             .lock()
             .unwrap()
-            .push((mob.core.id, brain, proposed));
+            .push((base.id.get(), brain, proposed));
         self.outcome
     }
 }
@@ -44,10 +46,14 @@ fn start_attacking_brain_honors_cancel_and_redirect() {
     assert!(
         with_test_world(&[], |_, types| {
             let kind = Arc::new(types.types["minecraft:iron_golem"].clone());
-            redirected = Some(
-                Mob::new(8, kind, Vec3::new(2.5, 64.0, 0.5), 0.0)
-                    .seen(None, &crate::items::Items::empty()),
-            );
+            let mob = crate::mobs::TestMob::new(8, kind, Vec3::new(2.5, 64.0, 0.5), 0.0);
+            redirected = Some(mob.mob.seen(
+                &mob.base,
+                mob.synced.read(),
+                &crate::mobs::EmptyRides,
+                None,
+                &crate::items::Items::empty(),
+            ));
         }),
         "prepared entity resources are required"
     );
@@ -71,20 +77,23 @@ fn start_attacking_brain_honors_cancel_and_redirect() {
                 let mut world = world.clone();
                 world.player = Some(test_player(Vec3::new(1.5, 64.0, 0.5)));
                 world.mob_hooks = Some(&hook);
-                let mut mob = Mob::new(7, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                init(&mut mob, 7);
-                mem(&mut mob).nearest_attackable.set(Who::Player);
+                let mut mob =
+                    crate::mobs::TestMob::new(7, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                init(&mut mob.mob, 7);
+                mem(&mut mob.mob).nearest_attackable.set(Who::Player);
                 let mut behavior = B::StartAttacking(false, Finder::NearestAttackable);
                 let mut level = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
                 let mut cx = Bx {
+                    base: &mut mob.base,
+                    synced: &mut mob.synced,
                     w: &world,
                     level: &mut level.level(),
                     events: &mut events,
                     now: 0,
                 };
-                assert_eq!(behavior.try_start(&mut mob, &mut cx), expected_start);
-                assert_eq!(attack_target(&mob), expected_target);
+                assert_eq!(behavior.try_start(&mut mob.mob, &mut cx), expected_start);
+                assert_eq!(attack_target(&mob.mob), expected_target);
                 assert_eq!(mob.ai.target, expected_target);
                 assert_eq!(*hook.calls.lock().unwrap(), [(7, true, Some(Who::Player))]);
             }

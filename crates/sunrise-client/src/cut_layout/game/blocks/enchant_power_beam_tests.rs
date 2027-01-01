@@ -113,9 +113,13 @@ fn with_query_probe(
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_game_role(fixture_root(), role, |game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.with_turn(|_, lp| {
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            });
             test(game, &calls);
         });
     });
@@ -139,9 +143,13 @@ fn with_query_probe_client(
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_game_role_client(fixture_root(), role, |game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.with_here(|_, lp| {
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            });
             test(game, &calls);
         });
     });
@@ -155,17 +163,20 @@ fn enchant_power_query_uses_the_supplied_states_tag_default() {
         ExecutionRole::IntegratedServer,
         false,
         |game, calls| {
-            place(game, [4, 0, 0], "minecraft:gold_block");
-            let level = game.level("minecraft:overworld").unwrap();
-            let host: &dyn Host = game;
-            for (name, expected) in [("minecraft:bookshelf", 1.0), ("minecraft:stone", 0.0)] {
-                let candidate = host.block_state_id(name).unwrap();
-                assert_eq!(
-                    level.get_enchant_power_bonus(host, PROVIDER, candidate, TABLE),
-                    Ok(expected)
-                );
-            }
-            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            game.with_turn(|game, lp| {
+                place(game, lp, [4, 0, 0], "minecraft:gold_block");
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let host: &dyn Host =
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
+                for (name, expected) in [("minecraft:bookshelf", 1.0), ("minecraft:stone", 0.0)] {
+                    let candidate = host.block_state_id(name).unwrap();
+                    assert_eq!(
+                        level.get_enchant_power_bonus(host, PROVIDER, candidate, TABLE),
+                        Ok(expected)
+                    );
+                }
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+            });
         },
     );
 }
@@ -178,55 +189,71 @@ fn enchant_power_query_reads_the_named_server_level_and_refuses_cycles() {
         ExecutionRole::IntegratedServer,
         true,
         |game, calls| {
-            place(game, [4, 0, 0], "minecraft:stone");
-            place(game, [2, 0, 0], "minecraft:stone");
-            let overworld = game.level("minecraft:overworld").unwrap();
-            assert_eq!(game.enter_command_level(Dim::Nether), Some(Dim::Overworld));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            place(game, [4, 0, 0], "minecraft:gold_block");
-            let nether = game.level("minecraft:the_nether").unwrap();
-            let host: &dyn Host = game;
-            let glass = host.block_state_id("minecraft:glass").unwrap();
-            assert_eq!(
-                overworld.get_enchant_power_bonus(host, PROVIDER, glass, UNRELATED_TABLE),
-                Ok(-0.5)
-            );
-            assert_eq!(
-                nether.get_enchant_power_bonus(host, PROVIDER, glass, UNRELATED_TABLE),
-                Ok(1.25)
-            );
-            assert_eq!(
-                calls.load(Ordering::Relaxed),
-                4,
-                "each glass provider delegated to the material exactly once"
-            );
-            let bookshelf = host.block_state_id("minecraft:bookshelf").unwrap();
-            assert_eq!(
-                nether
-                    .get_enchant_power_bonus(host, PROVIDER, bookshelf, UNRELATED_TABLE)
-                    .unwrap()
-                    .to_bits(),
-                POWER_NAN.to_bits()
-            );
-            assert_eq!(
-                nether.get_enchant_power_bonus(host, PROVIDER, bookshelf, TABLE),
-                Ok(f32::INFINITY)
-            );
-            place(game, [2, 0, 0], "minecraft:bookshelf");
-            assert_eq!(
-                game.count_bookshelves(TABLE),
-                1,
-                "offers keep the tag default"
-            );
-            game.native_lifecycle
-                .begin_open(Some(mod_api::Authority::IntegratedServer));
-            assert_eq!(
-                nether.get_enchant_power_bonus(game, PROVIDER, glass, UNRELATED_TABLE),
-                Err(LevelReadError::Stale)
-            );
-            assert_eq!(calls.load(Ordering::Relaxed), 7);
+            game.with_turn(|game, lp| {
+                place(game, lp, [4, 0, 0], "minecraft:stone");
+                place(game, lp, [2, 0, 0], "minecraft:stone");
+                let overworld = game.level(lp, "minecraft:overworld").unwrap();
+                assert_eq!(
+                    (lp.common.lv.dim() != Dim::Nether
+                        && !game.common.options.execution_role.is_client())
+                    .then_some(lp.common.lv.dim())
+                    .filter(|_| game.set_root_dim(lp, Dim::Nether).is_ok()),
+                    Some(Dim::Overworld)
+                );
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                place(game, lp, [4, 0, 0], "minecraft:gold_block");
+                let nether = game.level(lp, "minecraft:the_nether").unwrap();
+                let host: &dyn Host =
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
+                let glass = host.block_state_id("minecraft:glass").unwrap();
+                assert_eq!(
+                    overworld.get_enchant_power_bonus(host, PROVIDER, glass, UNRELATED_TABLE),
+                    Ok(-0.5)
+                );
+                assert_eq!(
+                    nether.get_enchant_power_bonus(host, PROVIDER, glass, UNRELATED_TABLE),
+                    Ok(1.25)
+                );
+                assert_eq!(
+                    calls.load(Ordering::Relaxed),
+                    4,
+                    "each glass provider delegated to the material exactly once"
+                );
+                let bookshelf = host.block_state_id("minecraft:bookshelf").unwrap();
+                assert_eq!(
+                    nether
+                        .get_enchant_power_bonus(host, PROVIDER, bookshelf, UNRELATED_TABLE)
+                        .unwrap()
+                        .to_bits(),
+                    POWER_NAN.to_bits()
+                );
+                assert_eq!(
+                    nether.get_enchant_power_bonus(host, PROVIDER, bookshelf, TABLE),
+                    Ok(f32::INFINITY)
+                );
+                place(game, lp, [2, 0, 0], "minecraft:bookshelf");
+                assert_eq!(
+                    game.count_bookshelves(lp, TABLE),
+                    1,
+                    "offers keep the tag default"
+                );
+                game.native_lifecycle
+                    .begin_open(Some(mod_api::Authority::IntegratedServer));
+                assert_eq!(
+                    nether.get_enchant_power_bonus(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        PROVIDER,
+                        glass,
+                        UNRELATED_TABLE
+                    ),
+                    Err(LevelReadError::Stale)
+                );
+                assert_eq!(calls.load(Ordering::Relaxed), 7);
+            });
         },
     );
 }
@@ -239,32 +266,36 @@ fn enchant_power_query_reads_the_logged_in_client_level() {
         ExecutionRole::Client,
         false,
         |game, calls| {
-            let _server = sunrise_client_gameplay::game::client_side::native_client_session::tests::logged_client(game);
+            game.with_here(|game, lp| {
+            let _server = sunrise_client_gameplay::game::client_side::native_client_session::tests::logged_client(game, lp);
             game.native_lifecycle.begin_open(None);
-            game.world
+            lp.common.lv
+                .world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            place(game, [4, 0, 0], "minecraft:stone");
-            let level = game.level("minecraft:overworld").unwrap();
-            let host: &dyn Host = game;
+            place(game, lp, [4, 0, 0], "minecraft:stone");
+            let level = game.level(lp, "minecraft:overworld").unwrap();
+            let host: &dyn Host = &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp };
             let glass = host.block_state_id("minecraft:glass").unwrap();
             assert_eq!(
                 level.get_enchant_power_bonus(host, PROVIDER, glass, UNRELATED_TABLE),
                 Ok(-0.5)
             );
             assert_eq!(calls.load(Ordering::Relaxed), 1);
+        });
         },
     );
 }
 
 pub(crate) fn place<'g, G: sunrise_gameplay_common::game::SideGame<'g>>(
     game: &mut G,
+    lp: &mut sunrise_gameplay_common::game::Turn<G::TurnSide>,
     offset: [i32; 3],
     block: &str,
 ) {
     let state = game.pack.assets.registry.default_state(block).unwrap();
     let [x, y, z] = [0, 1, 2].map(|i| TABLE[i] + offset[i]);
-    game.world.set(x, y, z, state).unwrap();
+    lp.common.lv.world.set(x, y, z, state).unwrap();
 }
 
 #[test]
@@ -281,34 +312,46 @@ fn block_parts_answer_the_enchanting_power_and_the_beam_colour() {
     // bookshelf is worth nothing.
     mod_platform::__private::part_tests::enchant_power_and_beam_game_thread();
     with_game(|game| {
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        // A bookshelf whose part answers 0 is not counted.
-        place(game, [-2, 0, -2], "minecraft:bookshelf");
-        assert_eq!(game.count_bookshelves(TABLE), 0);
-        // Glass answering 2 counts as two bookshelves.
-        place(game, [-2, 0, -1], "minecraft:glass");
-        assert_eq!(game.count_bookshelves(TABLE), 2);
-        // Unless the block between it and the table does not transmit.
-        place(game, [-1, 0, 0], "minecraft:stone");
-        assert_eq!(game.count_bookshelves(TABLE), 0);
+        game.with_turn(|game, lp| {
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            // A bookshelf whose part answers 0 is not counted.
+            place(game, lp, [-2, 0, -2], "minecraft:bookshelf");
+            assert_eq!(game.count_bookshelves(lp, TABLE), 0);
+            // Glass answering 2 counts as two bookshelves.
+            place(game, lp, [-2, 0, -1], "minecraft:glass");
+            assert_eq!(game.count_bookshelves(lp, TABLE), 2);
+            // Unless the block between it and the table does not transmit.
+            place(game, lp, [-1, 0, 0], "minecraft:stone");
+            assert_eq!(game.count_bookshelves(lp, TABLE), 0);
 
-        let registry = game.pack.assets.registry;
-        let color = |game: &sunrise_gameplay::game::ServerGame<'_>, block: &str| {
-            let state = registry.default_state(block).unwrap();
-            game.beacon_color(state, block, [8, 65, 8], [8, 64, 8])
-        };
-        // Glass gives no colour of its own; its part tints the beam red, alpha dropped.
-        assert_eq!(color(game, "minecraft:glass"), Some(0xFF_0000));
-        // Stained glass without a part keeps its dye colour, and stone none.
-        assert_eq!(color(game, "minecraft:red_stained_glass"), Some(0xB0_2E26));
-        assert_eq!(color(game, "minecraft:stone"), None);
+            let registry = game.pack.assets.registry;
+            let color = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                         lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                         block: &str| {
+                let state = registry.default_state(block).unwrap();
+                game.beacon_color(lp, state, block, [8, 65, 8], [8, 64, 8])
+            };
+            // Glass gives no colour of its own; its part tints the beam red, alpha dropped.
+            assert_eq!(color(game, lp, "minecraft:glass"), Some(0xFF_0000));
+            // Stained glass without a part keeps its dye colour, and stone none.
+            assert_eq!(
+                color(game, lp, "minecraft:red_stained_glass"),
+                Some(0xB0_2E26)
+            );
+            assert_eq!(color(game, lp, "minecraft:stone"), None);
+        });
     });
 }
 
 /// Drive the public worker entry, observing real particle requests rather than cache bits.
-pub(crate) fn enchant_particles(game: &sunrise_client_gameplay::game::ClientGame<'_>) -> usize {
+pub(crate) fn enchant_particles(
+    game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
+) -> usize {
     use sunrise_client::{
         animate_tick::{AnimateContext, animate_tick},
         particles::ParticleEngine,
@@ -324,7 +367,7 @@ pub(crate) fn enchant_particles(game: &sunrise_client_gameplay::game::ClientGame
     engine.created_requests = Some(Vec::new());
     let ctx = AnimateContext {
         enchant_power: &game.client.ambience.enchant_power,
-        world: &game.world,
+        world: &lp.common.lv.world,
         facts: game.res.facts(),
         collision: game.res.collision(),
         biomes: game.res.biomes(),
@@ -340,6 +383,7 @@ pub(crate) fn enchant_particles(game: &sunrise_client_gameplay::game::ClientGame
         gateway_particles: &|_, _| 0,
         thundering: false,
         ultrawarm: false,
+        game_time: 0,
         block_parts: None,
     };
     for _ in 0..4096 {
@@ -433,60 +477,67 @@ fn enchant_particles_share_native_power_and_rebuild_only_on_parts_reload() {
         root,
         sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
         |game| {
-            let _server = logged_client(game);
-            game.native_lifecycle.begin_open(None);
-            game.resolve_parts().unwrap();
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            place(game, [0, 0, 0], "minecraft:enchanting_table");
-            place(game, [-2, 0, -1], "minecraft:bookshelf");
-            let shelves = enchant_particles(game);
-            assert_eq!(shelves > 0, !parts, "bookshelf default or explicit zero");
-            assert_eq!(game.count_bookshelves(TABLE), i32::from(!parts));
-            if !parts {
-                place(game, [-1, 0, 0], "minecraft:stone");
-                assert_eq!(enchant_particles(game), 0);
-                assert_eq!(game.count_bookshelves(TABLE), 0);
-                return;
-            }
-            place(game, [-2, 0, -1], CUSTOM);
-            assert_eq!(game.count_bookshelves(TABLE), 2);
-            let calls = CALLS.load(Ordering::Relaxed);
-            assert!(enchant_particles(game) > 0, "custom non-tagged provider");
-            assert_eq!(
-                CALLS.load(Ordering::Relaxed),
-                calls,
-                "no per-frame dispatch"
-            );
-            place(game, [-1, 0, 0], "minecraft:stone");
-            assert_eq!(enchant_particles(game), 0);
-            assert_eq!(game.count_bookshelves(TABLE), 0);
-            place(game, [-1, 0, 0], "minecraft:air");
-            POWER.store(0.0f32.to_bits(), Ordering::Relaxed);
-            assert!(
-                enchant_particles(game) > 0,
-                "old snapshot until parts reload"
-            );
-            assert_eq!(CALLS.load(Ordering::Relaxed), calls);
-            game.resolve_parts().unwrap();
-            assert_eq!(
-                CALLS.load(Ordering::Relaxed),
-                calls + 1,
-                "one query per custom state"
-            );
-            assert_eq!(
-                enchant_particles(game),
-                0,
-                "reloaded answer suppresses particles"
-            );
-            assert_eq!(CALLS.load(Ordering::Relaxed), calls + 1);
-            POWER.store((-0.5f32).to_bits(), Ordering::Relaxed);
-            game.resolve_parts().unwrap();
-            assert!(
-                enchant_particles(game) > 0,
-                "any nonzero power, not only positive"
-            );
+            game.with_here(|game, lp| {
+                let _server = logged_client(game, lp);
+                game.native_lifecycle.begin_open(None);
+                game.resolve_parts(lp).unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                place(game, lp, [0, 0, 0], "minecraft:enchanting_table");
+                place(game, lp, [-2, 0, -1], "minecraft:bookshelf");
+                let shelves = enchant_particles(game, lp);
+                assert_eq!(shelves > 0, !parts, "bookshelf default or explicit zero");
+                assert_eq!(game.count_bookshelves(lp, TABLE), i32::from(!parts));
+                if !parts {
+                    place(game, lp, [-1, 0, 0], "minecraft:stone");
+                    assert_eq!(enchant_particles(game, lp), 0);
+                    assert_eq!(game.count_bookshelves(lp, TABLE), 0);
+                    return;
+                }
+                place(game, lp, [-2, 0, -1], CUSTOM);
+                assert_eq!(game.count_bookshelves(lp, TABLE), 2);
+                let calls = CALLS.load(Ordering::Relaxed);
+                assert!(
+                    enchant_particles(game, lp) > 0,
+                    "custom non-tagged provider"
+                );
+                assert_eq!(
+                    CALLS.load(Ordering::Relaxed),
+                    calls,
+                    "no per-frame dispatch"
+                );
+                place(game, lp, [-1, 0, 0], "minecraft:stone");
+                assert_eq!(enchant_particles(game, lp), 0);
+                assert_eq!(game.count_bookshelves(lp, TABLE), 0);
+                place(game, lp, [-1, 0, 0], "minecraft:air");
+                POWER.store(0.0f32.to_bits(), Ordering::Relaxed);
+                assert!(
+                    enchant_particles(game, lp) > 0,
+                    "old snapshot until parts reload"
+                );
+                assert_eq!(CALLS.load(Ordering::Relaxed), calls);
+                game.resolve_parts(lp).unwrap();
+                assert_eq!(
+                    CALLS.load(Ordering::Relaxed),
+                    calls + 1,
+                    "one query per custom state"
+                );
+                assert_eq!(
+                    enchant_particles(game, lp),
+                    0,
+                    "reloaded answer suppresses particles"
+                );
+                assert_eq!(CALLS.load(Ordering::Relaxed), calls + 1);
+                POWER.store((-0.5f32).to_bits(), Ordering::Relaxed);
+                game.resolve_parts(lp).unwrap();
+                assert!(
+                    enchant_particles(game, lp) > 0,
+                    "any nonzero power, not only positive"
+                );
+            });
         },
     );
 }
@@ -522,20 +573,24 @@ fn mods_add_scanned_offsets_and_decide_which_shelves_count() {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_game_role(fixture_root(), ExecutionRole::IntegratedServer, |game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            // Beyond vanilla's ring; the block halfway, (1, 0, 0), is air.
-            place(game, [3, 0, 0], "minecraft:bookshelf");
-            assert_eq!(game.count_bookshelves(TABLE), 1);
-            place(game, [-2, 0, -2], "minecraft:bookshelf");
-            assert_eq!(game.count_bookshelves(TABLE), 2);
-            place(game, [2, 0, 0], "minecraft:bookshelf");
-            assert_eq!(game.count_bookshelves(TABLE), 2);
-            // Vanilla refuses a shelf whose midpoint doesn't transmit; the listener accepts it.
-            place(game, [0, 0, -1], "minecraft:stone");
-            place(game, [0, 0, -2], "minecraft:bookshelf");
-            assert_eq!(game.count_bookshelves(TABLE), 3);
+            game.with_turn(|game, lp| {
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                // Beyond vanilla's ring; the block halfway, (1, 0, 0), is air.
+                place(game, lp, [3, 0, 0], "minecraft:bookshelf");
+                assert_eq!(game.count_bookshelves(lp, TABLE), 1);
+                place(game, lp, [-2, 0, -2], "minecraft:bookshelf");
+                assert_eq!(game.count_bookshelves(lp, TABLE), 2);
+                place(game, lp, [2, 0, 0], "minecraft:bookshelf");
+                assert_eq!(game.count_bookshelves(lp, TABLE), 2);
+                // Vanilla refuses a shelf whose midpoint doesn't transmit; the listener accepts it.
+                place(game, lp, [0, 0, -1], "minecraft:stone");
+                place(game, lp, [0, 0, -2], "minecraft:bookshelf");
+                assert_eq!(game.count_bookshelves(lp, TABLE), 3);
+            });
         });
     });
 }

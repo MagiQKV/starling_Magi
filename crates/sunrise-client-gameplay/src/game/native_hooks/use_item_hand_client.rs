@@ -3,33 +3,40 @@ use sunrise_gameplay_common::game::side_ops::presentation::PresentationSideGameE
 
 impl crate::game::ClientGame<'_> {
     /// `Player.interactOn`: Fail skips this interaction, not the hand loop.
-    pub(in crate::game) fn entity_interaction(&mut self, hand: Hand, id: i32) -> Option<bool> {
-        if self.common.spectator() || !mod_api::__private::listened(mod_api::HookId::EntityInteract)
+    pub(in crate::game) fn entity_interaction(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        hand: Hand,
+        id: i32,
+    ) -> Option<bool> {
+        if self.common.spectator(&lp.common)
+            || !mod_api::__private::listened(mod_api::HookId::EntityInteract)
         {
             return None;
         }
-        let kind = self.client_entity_interaction_kind(id)?;
-        let stack = self.with_hand(hand, |g| g.held().cloned());
+        let kind = self.client_entity_interaction_kind(lp, id)?;
+        let stack = self.with_hand(lp, hand, |g, lp| g.held(&lp.common).cloned());
         let mut result = None;
-        self.native_entity_interact(hand, id, &kind, stack.as_ref(), &mut result);
+        self.native_entity_interact(lp, hand, id, &kind, stack.as_ref(), &mut result);
         match result? {
             mod_api::InteractionResult::Pass | mod_api::InteractionResult::TryWithEmptyHand => None,
-            answer => Some(self.with_hand(hand, |g| g.interaction_consumed(answer))),
+            answer => Some(self.with_hand(lp, hand, |g, lp| g.interaction_consumed(lp, answer))),
         }
     }
 
     pub(in crate::game) fn client_item_interaction(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         hand: Hand,
         stack: &ItemStack,
     ) -> Option<bool> {
-        if let Some(answer) = self.right_click_item(hand, stack) {
+        if let Some(answer) = self.right_click_item(lp, hand, stack) {
             if answer == mod_api::InteractionResult::Success {
-                self.with_hand(hand, |game| game.swing_arm());
+                self.with_hand(lp, hand, |game, lp| game.swing_arm(lp));
             }
             return Some(answer.consumes_action());
         }
-        self.with_hand(hand, |g| g.use_item_in_hand(stack))
+        self.with_hand(lp, hand, |g, lp| g.use_item_in_hand(lp, stack))
     }
 }
 

@@ -11,35 +11,47 @@ impl crate::game::ServerGame<'_> {
     /// `ItemUtils.createFilledResult(itemStack, player,
     /// getEmptySuccessItem(itemStack, player))` — a survival bucket becomes an
     /// empty one, a creative one stays.
-    pub(in crate::game::server_side) fn bucket_emptied(&mut self, item: &str) {
-        self.award_stat("used", item, 1);
-        if !self.common.creative {
-            *self.common.held_mut() = Some(ItemStack::new("minecraft:bucket", 1));
+    pub(in crate::game::server_side) fn bucket_emptied(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        item: &str,
+    ) {
+        self.award_stat(lp, "used", item, 1);
+        if !lp.common.pl.creative {
+            *self.common.held_mut(&mut lp.common) = Some(ItemStack::new("minecraft:bucket", 1));
         }
     }
 
-    pub(in crate::game) fn server_bucket_liquid_user_entity_id(&self) -> Option<u32> {
+    pub(in crate::game) fn server_bucket_liquid_user_entity_id(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Option<u32> {
         self.server
-            .lan_acting_entity
-            .or_else(|| self.common.player.as_ref().map(|p| p.entity_id as u32))
+            .players
+            .actor_entity()
+            .or_else(|| lp.common.pl.player.as_ref().map(|p| p.entity_id as u32))
     }
 
-    pub(in crate::game) fn server_item_pick(&self) -> Option<Hit> {
-        self.item_pick()
+    pub(in crate::game) fn server_item_pick(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Option<Hit> {
+        self.item_pick(lp)
     }
 
     /// `BucketItem.use`'s guard before it touches the world: `level.mayInteract`,
     /// which on a dedicated server refuses a non-operator inside the spawn
     /// protection radius (at the block the bucket's own ray met), then
     /// `player.mayUseItemAt` (adventure mode's `can_place_on`).
-    pub(in crate::game::server_side) fn bucket_use_refused(&self, pos: [i32; 3]) -> bool {
-        self.server
-            .lan_acting_spawn_protection
-            .is_some_and(|radius| {
-                self.common
-                    .spawn_protects(radius, self.common.dim.id(), pos)
-            })
-            || (!self.may_build() && !self.can_place_on_in_adventure(pos))
+    pub(in crate::game::server_side) fn bucket_use_refused(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) -> bool {
+        lp.pl.action.spawn_protection.is_some_and(|radius| {
+            self.common
+                .spawn_protects(radius, lp.common.lv.dim().id(), pos)
+        }) || (!self.may_build(lp) && !self.can_place_on_in_adventure(lp, pos))
     }
 }
 

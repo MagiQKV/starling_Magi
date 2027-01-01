@@ -12,8 +12,8 @@ impl crate::game::CommonGame<'_> {
     /// No world is open: a client without a player (the title screen). A
     /// server's `Game` (the server thread, a dedicated server, a LAN host)
     /// has no player of its own, and is always in its world.
-    pub fn outside_world(&self) -> bool {
-        self.player.is_none() && self.options.execution_role.is_client()
+    pub fn outside_world(&self, lp: &crate::game::CommonTurn) -> bool {
+        lp.pl.player.is_none() && self.options.execution_role.is_client()
     }
 }
 

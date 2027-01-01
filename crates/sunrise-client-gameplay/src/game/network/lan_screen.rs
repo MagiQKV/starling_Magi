@@ -464,7 +464,10 @@ fn wrap(font: &Font, t: &Text, width: f32) -> Vec<Text> {
         .collect()
 }
 fn widest(font: &Font, lines: &[Text]) -> f32 {
-    lines.iter().map(|l| font.width_text(l)).fold(0.0, f32::max)
+    lines
+        .iter()
+        .map(|l| font.width_text(l))
+        .fold(0.0, sunrise_core::jmath::max_f32)
 }
 /// Centred MultiLineTextWidget lines: each centred on `mid` from `top`, 9 apart.
 fn centred_lines(font: &Font, lines: Vec<Text>, mid: f32, top: f32) -> Vec<(Text, f32, f32)> {
@@ -492,7 +495,10 @@ impl Popup {
             wrap(font, message, POPUP_CONTENT),
         ];
         let row = 2.0 * POPUP_BUTTON + 6.0;
-        let lw = blocks.iter().map(|b| widest(font, b)).fold(row, f32::max);
+        let lw = blocks
+            .iter()
+            .map(|b| widest(font, b))
+            .fold(row, sunrise_core::jmath::max_f32);
         let lh = blocks
             .iter()
             .map(|b| 9.0 * b.len() as f32 + 12.0)
@@ -629,13 +635,14 @@ fn port_error(value: &str) -> Option<&'static str> {
 impl crate::game::ClientGame<'_> {
     pub(in crate::game::client_side) fn remote_world_options_permission(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         permission: bool,
     ) {
         if let Some(o) = self.client.world_options.0.as_mut() {
             let lost = o.gamemaster && !permission;
             o.gamemaster = permission;
             if lost && o.remote {
-                self.close_world_options();
+                self.close_world_options(lp);
             }
         }
     }
@@ -699,7 +706,7 @@ impl crate::game::ClientGame<'_> {
         }
         o.rules = Some(RulesScreen::new(&rules));
     }
-    pub fn open_world_options(&mut self) {
+    pub fn open_world_options(&mut self, lp: &mut crate::game::ClientTurn) {
         let hint = sunrise_sim::lan::available_port();
         let mut port = EditBox::new(0.0, 0.0, 150.0, 20.0);
         port.message = super::screen_info::tr("lanServer.port", &[]);
@@ -711,8 +718,8 @@ impl crate::game::ClientGame<'_> {
                 None => return,
             },
             None if self.external_server() => ServerOptions {
-                default_mode: self.common.mode_id(),
-                personal_mode: self.common.mode_id(),
+                default_mode: self.common.mode_id(&lp.common),
+                personal_mode: self.common.mode_id(&lp.common),
                 cheats: self.common.ui.registries.permission >= 2,
                 difficulty: self.common.ui.difficulty,
                 hardcore: self.common.level.hardcore,
@@ -760,12 +767,12 @@ impl crate::game::ClientGame<'_> {
         };
         options.initial = options.snapshot();
         self.client.world_options.0 = Some(options);
-        self.set_screen(Screen::WorldOptions);
+        self.set_screen(lp, Screen::WorldOptions);
     }
 
-    pub fn close_world_options(&mut self) {
+    pub fn close_world_options(&mut self, lp: &mut crate::game::ClientTurn) {
         self.client.world_options.0 = None;
-        self.set_screen(Screen::Paused);
+        self.set_screen(lp, Screen::Paused);
     }
 
     /// `WorldOptionsScreen.updatePersonalGameModeButton`: update both the displayed
@@ -796,25 +803,28 @@ impl crate::game::ClientGame<'_> {
 
     /// Escape: the question and RestrictionsScreen return to the options
     /// (their onClose), which close; the game rules ask first.
-    pub(in crate::game::client_side) fn world_options_escape(&mut self) {
+    pub(in crate::game::client_side) fn world_options_escape(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         match self.client.world_options.0.as_mut() {
             Some(o) if o.view == View::GameRules => {
                 if o.rules.is_none() {
                     // A server may be slow to answer REQUEST_GAMERULE_VALUES.
                     o.view = View::Options;
                 } else if let Some(exit) = o.rules.as_mut().and_then(RulesScreen::escape) {
-                    self.close_game_rules(exit);
+                    self.close_game_rules(lp, exit);
                 }
             }
             Some(o) if o.view != View::Options => o.view = View::Options,
-            _ => self.close_world_options(),
+            _ => self.close_world_options(lp),
         }
     }
 
     /// InWorldGameRulesScreen's exit, back to the options. Done sends the
     /// changed rules (ServerboundSetGameRulePacket), which the server's
     /// handleSetGameRule sets for a gamemaster and tells its operators.
-    fn close_game_rules(&mut self, exit: Exit) {
+    fn close_game_rules(&mut self, lp: &mut crate::game::ClientTurn, exit: Exit) {
         if let Some(o) = self.client.world_options.0.as_mut() {
             o.view = View::Options;
             o.rules = None;
@@ -824,15 +834,18 @@ impl crate::game::ClientGame<'_> {
         };
         if self.client.remote.is_some() {
             if self.common.ui.registries.permission >= 2 && !changes.is_empty() {
-                self.send(S::SetGameRule(play::SetGameRule {
-                    entries: changes
-                        .into_iter()
-                        .map(|(name, value)| play::GameRuleEntry {
-                            name,
-                            value: value.to_string(),
-                        })
-                        .collect(),
-                }));
+                self.send(
+                    lp,
+                    S::SetGameRule(play::SetGameRule {
+                        entries: changes
+                            .into_iter()
+                            .map(|(name, value)| play::GameRuleEntry {
+                                name,
+                                value: value.to_string(),
+                            })
+                            .collect(),
+                    }),
+                );
             }
             return;
         }
@@ -841,25 +854,37 @@ impl crate::game::ClientGame<'_> {
         }
         for (name, value) in changes {
             self.common.ui.rules.set(&name, value);
-            self.client_system_message(Text::tr("commands.gamerule.set", &[&name, &value]));
+            self.client_system_message(lp, Text::tr("commands.gamerule.set", &[&name, &value]));
         }
-        self.common.sync_rules();
+        self.common.sync_rules(&mut lp.common);
     }
 
-    pub(in crate::game::client_side) fn draw_world_options(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game::client_side) fn draw_world_options(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let Some(view) = self.client.world_options.0.as_ref().map(|o| o.view) else {
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Background,
+            );
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Foreground,
+            );
             return;
         };
         match view {
-            View::Options => self.draw_options_view(batch, self.client.cursor, true),
+            View::Options => self.draw_options_view(lp, batch, self.client.cursor, true),
             View::LockQuestion => {
                 // PopupScreen: the screen behind without the pointer, then the popup.
-                self.draw_options_view(batch, (-1.0, -1.0), false);
-                self.draw_lock_question(batch);
+                self.draw_options_view(lp, batch, (-1.0, -1.0), false);
+                self.draw_lock_question(lp, batch);
             }
-            View::Restrictions => self.draw_restrictions(batch),
+            View::Restrictions => self.draw_restrictions(lp, batch),
             View::GameRules => {
                 if self
                     .client
@@ -880,6 +905,7 @@ impl crate::game::ClientGame<'_> {
                         .unwrap()
                         .draw_background(batch, &self.client.gui.atlas);
                     self.draw_screen_phase(
+                        lp,
                         batch,
                         sunrise_client::screen_draw::RenderPhase::Background,
                     );
@@ -894,6 +920,7 @@ impl crate::game::ClientGame<'_> {
                         .unwrap()
                         .draw_contents(batch, &self.client.gui.atlas, self.client.cursor);
                     self.draw_screen_phase(
+                        lp,
                         batch,
                         sunrise_client::screen_draw::RenderPhase::Foreground,
                     );
@@ -901,20 +928,20 @@ impl crate::game::ClientGame<'_> {
                         ui::tooltip(batch, &self.client.gui.atlas, &tooltip, self.client.cursor);
                     }
                 } else {
-                    ui::menu_background(
+                    ui::menu_background_full(
                         batch,
                         &self.client.gui.atlas,
-                        0.0,
-                        0.0,
                         batch.width,
                         batch.height,
                         true,
                     );
                     self.draw_screen_phase(
+                        lp,
                         batch,
                         sunrise_client::screen_draw::RenderPhase::Background,
                     );
                     self.draw_screen_phase(
+                        lp,
                         batch,
                         sunrise_client::screen_draw::RenderPhase::Foreground,
                     );
@@ -923,7 +950,7 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
-    fn draw_lock_question(&self, batch: &mut HudBatch) {
+    fn draw_lock_question(&self, lp: &mut crate::game::ClientTurn, batch: &mut HudBatch) {
         let o = self.client.world_options.0.as_ref().unwrap();
         // PopupScreen over WorldOptionsScreen: its title and message.
         sunrise_client::widgets::begin_screen(|| {
@@ -943,16 +970,19 @@ impl crate::game::ClientGame<'_> {
         let atlas = &self.client.gui.atlas;
         let (w, h) = (batch.width, batch.height);
         // Screen.extractTransparentBackground.
-        batch.fill_gradient(
+        batch.fill_gradient_target(
             atlas,
-            (0.0, 0.0, w, h),
             rgba(0x10, 0x10, 0x10, 0xC0),
             rgba(0x10, 0x10, 0x10, 0xD0),
         );
         let p = Popup::lock_question(&atlas.font, o.difficulty, (w, h));
         let (fx, fy, fw, fh) = p.frame;
         ui::nine_slice(batch, atlas, "popup/background", fx, fy, fw, fh, u32::MAX);
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         for (line, x, y) in &p.lines {
             batch.text_styled(atlas, line, *x, *y, u32::MAX, true);
         }
@@ -974,10 +1004,14 @@ impl crate::game::ClientGame<'_> {
                 );
             });
         }
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Foreground,
+        );
     }
 
-    fn draw_restrictions(&self, batch: &mut HudBatch) {
+    fn draw_restrictions(&self, lp: &mut crate::game::ClientTurn, batch: &mut HudBatch) {
         sunrise_client::widgets::begin_screen(|| {
             sunrise_client::widgets::ScreenInfo::new(
                 "restrictions",
@@ -986,8 +1020,12 @@ impl crate::game::ClientGame<'_> {
         });
         let atlas = &self.client.gui.atlas;
         let (w, h) = (batch.width, batch.height);
-        ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+        ui::menu_background_full(batch, atlas, w, h, true);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         let title = Text::translate("restrictions_screen.title", &[]);
         let tw = atlas.font.width_text(&title);
         batch.text_styled(
@@ -1027,10 +1065,20 @@ impl crate::game::ClientGame<'_> {
         widgets::with_native_action((2u64 << 32) | 1, || {
             ui::button(batch, atlas, dx, dy, 200.0, 20.0, &label, true, hover);
         });
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Foreground,
+        );
     }
 
-    fn draw_options_view(&mut self, batch: &mut HudBatch, cursor: (f32, f32), active_screen: bool) {
+    fn draw_options_view(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+        cursor: (f32, f32),
+        active_screen: bool,
+    ) {
         sunrise_client::widgets::begin_screen(|| {
             sunrise_client::widgets::ScreenInfo::new(
                 "world_options",
@@ -1041,11 +1089,15 @@ impl crate::game::ClientGame<'_> {
         let (w, h) = (batch.width, batch.height);
         // extractMenuBackground: the in-world background, the list
         // background under the content, then the separators over it.
-        ui::menu_background(batch, atlas, 0.0, 0.0, w, h, true);
+        ui::menu_background_full(batch, atlas, w, h, true);
         ui::list_background(batch, atlas, HEADER, h - FOOTER, true);
         ui::separators(batch, atlas, HEADER, h - FOOTER, true);
         if active_screen {
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Background,
+            );
         }
         let o = self.client.world_options.0.as_mut().unwrap();
         o.scroll = o.scroll.clamp(0.0, o.scroll_limit(h));
@@ -1240,7 +1292,11 @@ impl crate::game::ClientGame<'_> {
         }
         let tooltip = WorldOptions::port_tooltip(&o.port, cursor, o.remote);
         if active_screen {
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Foreground,
+            );
         }
         // The widgets are drawn; the port box's tooltip goes over them.
         if let Some(tip) = tooltip {
@@ -1250,7 +1306,11 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// The mouse wheel over the screen (ScrollableLayout, 10 pixels a step).
-    pub(in crate::game::client_side) fn world_options_scroll(&mut self, delta: f32) -> bool {
+    pub(in crate::game::client_side) fn world_options_scroll(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        delta: f32,
+    ) -> bool {
         let (w, h) = self.gui_size();
         match self.client.world_options.0.as_mut() {
             Some(o) if o.view == View::Options => {
@@ -1259,17 +1319,17 @@ impl crate::game::ClientGame<'_> {
                     match btn {
                         Button::DefaultMode => {
                             o.default_mode = (o.default_mode + step).rem_euclid(4);
-                            self.play_audio_button_click();
+                            self.play_audio_button_click(lp);
                             return true;
                         }
                         Button::PersonalMode => {
                             o.personal_mode = (o.personal_mode + step).rem_euclid(4);
-                            self.play_audio_button_click();
+                            self.play_audio_button_click(lp);
                             return true;
                         }
                         Button::Difficulty => {
                             o.difficulty = ((o.difficulty as i32 + step).rem_euclid(4)) as u8;
-                            self.play_audio_button_click();
+                            self.play_audio_button_click(lp);
                             return true;
                         }
                         Button::Cheats => {
@@ -1278,23 +1338,23 @@ impl crate::game::ClientGame<'_> {
                                 o.default_mode = o.initial.default_mode;
                                 o.personal_mode = o.default_mode;
                             }
-                            self.play_audio_button_click();
+                            self.play_audio_button_click(lp);
                             return true;
                         }
                         Button::Lan => {
                             o.lan = !o.lan;
                             o.port.focused = false;
-                            self.play_audio_button_click();
+                            self.play_audio_button_click(lp);
                             return true;
                         }
                         Button::CommandAccess => {
                             o.guest_commands = !o.guest_commands;
-                            self.play_audio_button_click();
+                            self.play_audio_button_click(lp);
                             return true;
                         }
                         Button::Force => {
                             o.force = !o.force;
-                            self.play_audio_button_click();
+                            self.play_audio_button_click(lp);
                             return true;
                         }
                         _ => {}
@@ -1342,6 +1402,7 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game) fn world_options_press_child(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: u64,
         mapped_cursor: (f32, f32),
     ) -> bool {
@@ -1358,21 +1419,21 @@ impl crate::game::ClientGame<'_> {
                     });
                 self.client.world_options.0 = Some(o);
                 if clicked {
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                 }
                 if let Some(exit) = exit {
-                    self.close_game_rules(exit);
+                    self.close_game_rules(lp, exit);
                 }
                 handled
             }
             View::LockQuestion => match tag {
                 t if t == (1u64 << 32) => {
-                    self.play_audio_button_click();
-                    self.apply_and_close_world_options(o);
+                    self.play_audio_button_click(lp);
+                    self.apply_and_close_world_options(lp, o);
                     true
                 }
                 t if t == ((1u64 << 32) | 1) => {
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     o.view = View::Options;
                     self.client.world_options.0 = Some(o);
                     true
@@ -1390,10 +1451,10 @@ impl crate::game::ClientGame<'_> {
                         (w, h),
                     );
                     if r.action.is_some() {
-                        self.play_audio_button_click();
+                        self.play_audio_button_click(lp);
                         o.view = View::Options;
                         self.client.world_options.0 = Some(o);
-                        self.open_options_at(false, sunrise_client::options_ui::Page::Chat);
+                        self.open_options_at(lp, false, sunrise_client::options_ui::Page::Chat);
                         self.client.options_to_world_options = true;
                         true
                     } else {
@@ -1402,7 +1463,7 @@ impl crate::game::ClientGame<'_> {
                     }
                 }
                 t if t == ((2u64 << 32) | 1) => {
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     o.view = View::Options;
                     self.client.world_options.0 = Some(o);
                     true
@@ -1448,15 +1509,20 @@ impl crate::game::ClientGame<'_> {
                     return false;
                 }
                 o.port.focused = false;
-                self.apply_world_options_button(o, b);
+                self.apply_world_options_button(lp, o, b);
                 true
             }
         }
     }
 
-    fn apply_world_options_button(&mut self, mut o: WorldOptions, b: Button) {
+    fn apply_world_options_button(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mut o: WorldOptions,
+        b: Button,
+    ) {
         o.focused_button = Some(b);
-        self.play_audio_button_click();
+        self.play_audio_button_click(lp);
         match b {
             Button::DefaultMode => o.default_mode = (o.default_mode + 1) % 4,
             Button::PersonalMode => o.personal_mode = (o.personal_mode + 1) % 4,
@@ -1475,7 +1541,7 @@ impl crate::game::ClientGame<'_> {
             Button::GameRules => {
                 if self.client.remote.is_some() {
                     o.rules = None;
-                    self.send(S::ClientCommand(play::ClientCommand { action: 2 }));
+                    self.send(lp, S::ClientCommand(play::ClientCommand { action: 2 }));
                 } else {
                     o.rules = Some(RulesScreen::new(&self.common.ui.rules));
                 }
@@ -1489,20 +1555,23 @@ impl crate::game::ClientGame<'_> {
             Button::Force => o.force = !o.force,
             Button::Cancel => {
                 self.client.world_options.0 = Some(o);
-                self.close_world_options();
+                self.close_world_options(lp);
                 return;
             }
             // A new lock asks first.
             Button::Apply if o.locked != o.initial.locked => o.view = View::LockQuestion,
             Button::Apply => {
-                self.apply_and_close_world_options(o);
+                self.apply_and_close_world_options(lp, o);
                 return;
             }
         }
         self.client.world_options.0 = Some(o);
     }
 
-    pub(in crate::game::client_side) fn world_options_click(&mut self) -> bool {
+    pub(in crate::game::client_side) fn world_options_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         let Some(mut o) = self.client.world_options.0.take() else {
             return false;
         };
@@ -1519,10 +1588,10 @@ impl crate::game::ClientGame<'_> {
                     });
                 self.client.world_options.0 = Some(o);
                 if clicked {
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                 }
                 if let Some(exit) = exit {
-                    self.close_game_rules(exit);
+                    self.close_game_rules(lp, exit);
                 }
                 return handled;
             }
@@ -1532,12 +1601,12 @@ impl crate::game::ClientGame<'_> {
                     ui::hovered(self.client.cursor, bx, by, POPUP_BUTTON, 20.0)
                 });
                 if hit.is_some() {
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                 }
                 match hit {
                     // Yes: apply, then back to the pause menu; No: back to the options.
                     Some(0) => {
-                        self.apply_and_close_world_options(o);
+                        self.apply_and_close_world_options(lp, o);
                         return true;
                     }
                     Some(_) => o.view = View::Options,
@@ -1559,14 +1628,14 @@ impl crate::game::ClientGame<'_> {
                 let (dx, dy) = Restrictions::done(w, h);
                 let done = ui::hovered(self.client.cursor, dx, dy, 200.0, 20.0);
                 if action || done {
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     o.view = View::Options;
                 }
                 self.client.world_options.0 = Some(o);
                 if action {
                     // ChatRestriction.Action.GO_TO_CHAT_SETTINGS: Chat Settings,
                     // which returns to the screen behind RestrictionsScreen.
-                    self.open_options_at(false, sunrise_client::options_ui::Page::Chat);
+                    self.open_options_at(lp, false, sunrise_client::options_ui::Page::Chat);
                     self.client.options_to_world_options = true;
                 }
                 return action || done;
@@ -1584,7 +1653,7 @@ impl crate::game::ClientGame<'_> {
             );
         let hit = o.hit(self.client.cursor, (w, h));
         if let Some(b) = hit {
-            self.apply_world_options_button(o, b);
+            self.apply_world_options_button(lp, o, b);
             return true;
         }
         let handled = o.port.focused;
@@ -1592,23 +1661,24 @@ impl crate::game::ClientGame<'_> {
         handled
     }
 
-    fn apply_and_close_world_options(&mut self, o: WorldOptions) {
+    fn apply_and_close_world_options(&mut self, lp: &mut crate::game::ClientTurn, o: WorldOptions) {
         let wanted = o.snapshot();
         let before = o.initial;
         self.client.world_options.0 = Some(o);
-        self.apply_world_options_client(&before, &wanted);
-        self.close_world_options();
+        self.apply_world_options_client(lp, &before, &wanted);
+        self.close_world_options(lp);
     }
 
     /// `WorldOptionsScreen.sendPublishMessage`: a client system message the
     /// narrator says.
-    fn send_publish_message(&mut self, message: Text) {
+    fn send_publish_message(&mut self, lp: &mut crate::game::ClientTurn, message: Text) {
         self.say_system_queued(&message);
-        self.client_system_message(message);
+        self.client_system_message(lp, message);
     }
 
     pub(in crate::game::client_side) fn world_options_key(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         shortcut: Option<sunrise_client::clipboard::EditShortcut>,
     ) -> bool {
@@ -1655,10 +1725,10 @@ impl crate::game::ClientGame<'_> {
                 | winit::keyboard::KeyCode::NumpadEnter
                 | winit::keyboard::KeyCode::Space => {
                     let yes = o.popup_focus == Some(0);
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     let mut o = self.client.world_options.0.take().unwrap();
                     if yes {
-                        self.apply_and_close_world_options(o);
+                        self.apply_and_close_world_options(lp, o);
                         return true;
                     } else {
                         o.view = View::Options;
@@ -1704,9 +1774,9 @@ impl crate::game::ClientGame<'_> {
                 | winit::keyboard::KeyCode::Space => {
                     let action = r.action.is_some() && o.popup_focus == Some(0);
                     o.view = View::Options;
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     if action {
-                        self.open_options_at(false, sunrise_client::options_ui::Page::Chat);
+                        self.open_options_at(lp, false, sunrise_client::options_ui::Page::Chat);
                         self.client.options_to_world_options = true;
                     }
                     return true;
@@ -1841,7 +1911,7 @@ impl crate::game::ClientGame<'_> {
             | winit::keyboard::KeyCode::NumpadEnter
             | winit::keyboard::KeyCode::Space => {
                 if let Some(btn) = o.focused_button {
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     let mut o = self.client.world_options.0.take().unwrap();
                     match btn {
                         Button::DefaultMode => o.default_mode = (o.default_mode + 1) % 4,
@@ -1859,7 +1929,7 @@ impl crate::game::ClientGame<'_> {
                         Button::GameRules => {
                             if self.client.remote.is_some() {
                                 o.rules = None;
-                                self.send(S::ClientCommand(play::ClientCommand { action: 2 }));
+                                self.send(lp, S::ClientCommand(play::ClientCommand { action: 2 }));
                             } else {
                                 o.rules = Some(RulesScreen::new(&self.common.ui.rules));
                             }
@@ -1873,14 +1943,14 @@ impl crate::game::ClientGame<'_> {
                         Button::Force => o.force = !o.force,
                         Button::Cancel => {
                             self.client.world_options.0 = Some(o);
-                            self.close_world_options();
+                            self.close_world_options(lp);
                             return true;
                         }
                         Button::Apply if o.locked != o.initial.locked => {
                             o.view = View::LockQuestion
                         }
                         Button::Apply => {
-                            self.apply_and_close_world_options(o);
+                            self.apply_and_close_world_options(lp, o);
                             return true;
                         }
                     }
@@ -1948,18 +2018,22 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game::client_side) fn apply_world_options_client(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         before: &Snapshot,
         wanted: &Snapshot,
     ) {
         if self.external_server() {
             if self.common.ui.registries.permission >= 2 {
                 if wanted.difficulty != before.difficulty {
-                    self.send(S::ChangeDifficulty(play::ChangeDifficultyRequest {
-                        difficulty: i32::from(wanted.difficulty),
-                    }));
+                    self.send(
+                        lp,
+                        S::ChangeDifficulty(play::ChangeDifficultyRequest {
+                            difficulty: i32::from(wanted.difficulty),
+                        }),
+                    );
                 }
                 if wanted.locked && !before.locked {
-                    self.send(S::LockDifficulty(play::LockDifficulty { locked: true }));
+                    self.send(lp, S::LockDifficulty(play::LockDifficulty { locked: true }));
                 }
             }
             return;
@@ -1989,7 +2063,7 @@ impl crate::game::ClientGame<'_> {
                             Text::translate("menu.multiplayerOptions.publish.stopped", &[])
                         }
                     };
-                    self.send_publish_message(message);
+                    self.send_publish_message(lp, message);
                 }
             }
         }

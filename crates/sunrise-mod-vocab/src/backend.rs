@@ -231,6 +231,7 @@ pub fn backend_of(host: &dyn Host) -> Option<&dyn Backend> {
 /// use mod_api::{Host, ServerHost};
 /// fn read(host: &dyn Host) { let _ = host.downcast_ref::<dyn ServerHost>(); }
 /// ```
+/// Read-only helpers over `&dyn Host` can query the logical side with [`Host::is_client_side`].
 impl HostSide<'_> {
     /// Borrows this side's host again for a shorter call.
     pub fn reborrow(&mut self) -> HostSide<'_> {
@@ -295,6 +296,9 @@ macro_rules! host_attachment_store {
             fn read_only(&mut self, holder: Holder) -> AttachmentResult<bool> {
                 self.attachments().read_only(holder)
             }
+            fn in_level(&mut self, level: sunrise_mod_runtime::attachments::AttachmentLevel<'_>, f: &mut dyn FnMut(&mut dyn AttachmentStore)) -> AttachmentResult<bool> {
+                self.attachments().in_level(level, f)
+            }
             fn holds(&mut self, holder: Holder, key: &AttachmentStoreKey<'_>) -> AttachmentResult<bool> {
                 self.attachments().holds(holder, key)
             }
@@ -335,8 +339,8 @@ macro_rules! level_random_draws {
             /// `host.with_random(|rng| rng.next_int_bound(bound))`. Returns `None` without
             /// invoking `draw` if the host does not lend an authoritative level stream.
             ///
-            /// Draws advance the live stream directly in vanilla's order and are not rolled
-            /// back on panic/unwind or transaction abort, matching vanilla `Level.getRandom()`.
+            /// Draws advance the live stream of the level the host writes, in vanilla's order, and a
+            /// transaction abort restores that stream to where it stood before its first draw.
             pub fn with_random<T>(&mut self, draw: impl FnOnce(&mut dyn RandomSource) -> T) -> Option<T> {
                 with_random_draw(draw, |draw| self.lend_random(draw))
             }

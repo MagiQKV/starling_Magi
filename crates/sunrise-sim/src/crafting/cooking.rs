@@ -23,7 +23,7 @@ impl Recipes {
         // Every recipe an item names, not just the first: a mod's match-time
         // hook may refuse the one the first recipe would take (`Ingredient::test`).
         let index = self.cook_index.get_or_init(|| {
-            let mut index = CookIndex::new();
+            let mut index = CookIndex::default();
             for (i, c) in self.cooking.iter().enumerate() {
                 let of_kind = index.entry(c.kind.clone()).or_default();
                 for item in &c.ingredient.items {

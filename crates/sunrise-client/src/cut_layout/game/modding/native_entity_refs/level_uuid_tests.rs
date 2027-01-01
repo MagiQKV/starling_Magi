@@ -2,7 +2,10 @@
 //! entity of another, parked, level through that level's UUID index, and the handle it gets
 //! reads and removes the entity once its level is in place.
 use super::tests::{run_fresh_cases, with_game};
-use mod_api::{EntityRef, EntityUuid, Hooks, HostSide, LevelRef, LevelTickPreEvent, ModEntry};
+use mod_api::{
+    EntityId, EntityRef, EntityUuid, Hooks, HostSide, Incarnation, LevelRef, LevelTickPreEvent,
+    ModEntry,
+};
 use std::sync::{Arc, Mutex};
 use sunrise_gameplay_common::game::Dim;
 
@@ -100,40 +103,36 @@ fn a_parked_levels_uuid_lookup_finds_its_entity_until_removed_or_unloaded() {
     let mods = vec![ModEntry::new("level_uuid", Box::new(Lookup(log.clone())))].into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
+            game.with_turn(|game, lp| {
             game.options.dedicated = Some(Vec::new());
             game.build_registries();
-            assert_eq!(game.dim, Dim::Overworld);
+            assert_eq!(lp.common.lv.dim(), Dim::Overworld);
             for (uuid, x) in [(1, 8.5), (2, 9.5)] {
-                assert!(game.as_console(|game| game.run_command(&format!(
+                assert!(game.as_console(lp, |game, lp| game.run_command(lp, &format!(
                     "execute in minecraft:the_nether run summon zombie {x} 70 8.5 {{UUID:[I;7,0,0,{uuid}],NoAI:1b}}"
                 ))));
             }
-            assert_eq!(game.dim, Dim::Overworld);
-            let home = game.level("minecraft:overworld").unwrap();
-            let nether = game.level("minecraft:the_nether").unwrap();
+            assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+            let home = game.level(lp, "minecraft:overworld").unwrap();
+            let nether = game.level(lp, "minecraft:the_nether").unwrap();
             // The zombies' ids, read from the Nether's own memory while it is in place.
-            game.enter_level(Dim::Nether).unwrap();
-            let id = |game: &sunrise_gameplay::game::ServerGame<'_>, last: i32| {
-                let (&id, _) = game
-                    .persist
-                    .uuids
-                    .iter()
-                    .find(|(_, words)| **words == [7, 0, 0, last])
-                    .unwrap();
-                EntityRef::new(nether.epoch(), id)
+            game.set_root_dim(lp, Dim::Nether).unwrap();
+            let id = |_game: &sunrise_gameplay::game::ServerGame<'_>, lp: &sunrise_gameplay::game::server_side::ServerTurn, last: i32| {
+                let id = lp.common.lv.store.iter_live_bases().find(|(_, b)| b.uuid == [7, 0, 0, last]).map(|(_, b)| b.id.get()).unwrap();
+                EntityRef::new(nether.epoch(), EntityId::new(id).unwrap(), Incarnation::ENTITY)
             };
-            let (first, second) = (id(game, 1), id(game, 2));
-            game.enter_level(Dim::Overworld).unwrap();
+            let (first, second) = (id(game, lp, 1), id(game, lp, 2));
+            game.set_root_dim(lp, Dim::Overworld).unwrap();
 
-            game.native_level_tick_pre(home);
-            game.enter_level(Dim::Nether).unwrap();
-            game.native_level_tick_pre(nether);
-            game.enter_level(Dim::Overworld).unwrap();
-            game.native_level_tick_pre(home);
-            game.enter_level(Dim::Nether).unwrap();
-            game.entity_chunks(&[(0, 0)].into_iter().collect(), true);
-            game.enter_level(Dim::Overworld).unwrap();
-            game.native_level_tick_pre(home);
+            game.native_level_tick_pre(lp, home);
+            game.set_root_dim(lp, Dim::Nether).unwrap();
+            game.native_level_tick_pre(lp, nether);
+            game.set_root_dim(lp, Dim::Overworld).unwrap();
+            game.native_level_tick_pre(lp, home);
+            game.set_root_dim(lp, Dim::Nether).unwrap();
+            game.entity_chunks(lp, &[(0, 0)].into_iter().collect(), true);
+            game.set_root_dim(lp, Dim::Overworld).unwrap();
+            game.native_level_tick_pre(lp, home);
 
             assert_eq!(
                 log.lock().unwrap().seen,
@@ -169,6 +168,7 @@ fn a_parked_levels_uuid_lookup_finds_its_entity_until_removed_or_unloaded() {
                     },
                 ]
             );
+        });
         });
     });
 }

@@ -1,0 +1,3 @@
+ids = ["hook:handle_entity_event", "type:HandleEntityEventEvent"]
+why = "Adds the client EntityPart handle_entity_event hook, version 1: vanilla's Entity.handleEntityEvent for a content mod's thrown projectile, told the event byte, the drawn item stack, the level's random and a client host. Flow::Cancel replaces the game's own handling, such as event 3's eight item crumbs."
+migrate = "Nothing to migrate. Attach an EntityPart to the thrown type and implement handle_entity_event; take item crumbs from host.item_particle_options and spawn them with host.add_particle, returning Flow::Cancel for the events it handles."

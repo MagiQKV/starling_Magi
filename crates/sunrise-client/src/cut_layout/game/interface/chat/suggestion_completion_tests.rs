@@ -91,63 +91,65 @@ fn chat_completion_reaches_mods_from_keyboard_and_mouse_isolated() {
         Box::new(Listener(calls.clone())),
     )]
     .into();
-    mod_platform::testing::with_mods(mods, || {
-        game.client.screen = Screen::Chat;
-        game.ui.registries.players = vec!["Steve".into(), "Steven".into()];
-        game.client.chat_ui.chat_screen = Some(ChatScreen::new(
-            &Measure(&game.client.gui.atlas.font),
-            &Commands {
-                dispatcher: chat_tree(&game.client.remote),
-                registries: &game.ui.registries,
-            },
-            "",
-            false,
-            0,
-            640,
-            360,
-            ChatAbilities::new(ChatVisibility::Full),
-        ));
-        game.chat_type("😀 hi st");
-        game.chat_key_code(KeyCode::Tab, None);
-        assert!(calls.lock().unwrap().is_empty(), "only opened the list");
-        game.chat_key_code(KeyCode::Tab, None);
-        game.chat_key_code(KeyCode::Tab, None);
-        assert_eq!(*calls.lock().unwrap(), ["😀 hi Steve", "😀 hi Steven"]);
+    game.with_here(|game, lp| {
+        mod_platform::testing::with_mods(mods, || {
+            game.client.screen = Screen::Chat;
+            game.ui.registries.players = vec!["Steve".into(), "Steven".into()];
+            game.client.chat_ui.chat_screen = Some(ChatScreen::new(
+                &Measure(&game.client.gui.atlas.font),
+                &Commands {
+                    dispatcher: chat_tree(&game.client.remote),
+                    registries: &game.ui.registries,
+                },
+                "",
+                false,
+                0,
+                640,
+                360,
+                ChatAbilities::new(ChatVisibility::Full),
+            ));
+            game.chat_type("😀 hi st");
+            game.chat_key_code(lp, KeyCode::Tab, None);
+            assert!(calls.lock().unwrap().is_empty(), "only opened the list");
+            game.chat_key_code(lp, KeyCode::Tab, None);
+            game.chat_key_code(lp, KeyCode::Tab, None);
+            assert_eq!(*calls.lock().unwrap(), ["😀 hi Steve", "😀 hi Steven"]);
 
-        // Click the suggestion's rendered text rather than assuming its coordinates.
-        let draws = game.client.chat_ui.chat_screen.as_mut().unwrap().draw(
-            &Measure(&game.client.gui.atlas.font),
-            (-1, -1),
-            0,
-            0,
-        );
-        let at = draws
-            .into_iter()
-            .find_map(|d| match d {
-                sunrise_client::screen_draw::Draw::Text { text, x, y, .. }
-                    if text.plain() == "Steve" =>
-                {
-                    Some(((x + 1) as f32, (y + 1) as f32))
-                }
-                _ => None,
-            })
-            .expect("Steve is a visible suggestion");
-        game.client.cursor = at;
-        game.chat_click();
-        assert_eq!(
-            *calls.lock().unwrap(),
-            ["😀 hi Steve", "😀 hi Steven", "😀 hi Steve"]
-        );
-        assert!(
-            game.client
-                .chat_ui
-                .chat_screen
-                .as_mut()
-                .unwrap()
-                .take_suggestion_completion()
-                .is_none()
-        );
-        game.chat_key_code(KeyCode::ArrowDown, None);
-        assert_eq!(calls.lock().unwrap().len(), 3, "navigation does not apply");
+            // Click the suggestion's rendered text rather than assuming its coordinates.
+            let draws = game.client.chat_ui.chat_screen.as_mut().unwrap().draw(
+                &Measure(&game.client.gui.atlas.font),
+                (-1, -1),
+                0,
+                0,
+            );
+            let at = draws
+                .into_iter()
+                .find_map(|d| match d {
+                    sunrise_client::screen_draw::Draw::Text { text, x, y, .. }
+                        if text.plain() == "Steve" =>
+                    {
+                        Some(((x + 1) as f32, (y + 1) as f32))
+                    }
+                    _ => None,
+                })
+                .expect("Steve is a visible suggestion");
+            game.client.cursor = at;
+            game.chat_click(lp);
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["😀 hi Steve", "😀 hi Steven", "😀 hi Steve"]
+            );
+            assert!(
+                game.client
+                    .chat_ui
+                    .chat_screen
+                    .as_mut()
+                    .unwrap()
+                    .take_suggestion_completion()
+                    .is_none()
+            );
+            game.chat_key_code(lp, KeyCode::ArrowDown, None);
+            assert_eq!(calls.lock().unwrap().len(), 3, "navigation does not apply");
+        });
     });
 }

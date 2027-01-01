@@ -230,6 +230,18 @@ pub struct BlockProperties {
     /// `dynamic_light` block's cell light and an outline declared over the template's do not
     /// reach it (see [`SpawnRule::Default`]).
     pub spawn_rule: Option<SpawnRule>,
+    /// Overrides `BlockBehaviour.Properties.isRedstoneConductor` for every state; unset keeps shape or template rules.
+    pub redstone_conductor: Option<bool>,
+    /// `forceSolidOn` (`"on"`) or `forceSolidOff` (`"off"`): `BlockState.isSolid` for every state
+    /// whatever the declared shape; unset keeps the template's answer, else the shape's.
+    pub force_solid: Option<ForceSolid>,
+    /// `false` keeps the selection outline still under an `offset` (collision and interaction
+    /// shapes still move); `true` follows the offset; unset keeps the template's.
+    pub outline_offset: Option<bool>,
+    /// `useShapeForLightOcclusion`: `false` lets light pass the block as if it had no occlusion
+    /// shape, `true` has the shape stop it by face. Needs `occludes`; unset keeps the template's
+    /// answer, else a partial declared outline's.
+    pub shape_for_light: Option<bool>,
     /// Opt into `VegetationBlock` survival independently of the template.
     #[serde(default)]
     pub vegetation: bool,
@@ -251,6 +263,14 @@ pub enum SpawnRule {
     Never,
     /// Only ocelots and parrots spawn on the block (`Blocks::ocelotOrParrot`).
     OcelotOrParrot,
+}
+
+/// `BlockBehaviour.Properties.forceSolidOn` and `forceSolidOff`.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ForceSolid {
+    On,
+    Off,
 }
 
 /// Vanilla's per-column offset mode (`BlockBehaviour.OffsetType`).
@@ -791,6 +811,63 @@ struct FluidFile {
     density: Option<i32>,
     viscosity: Option<i32>,
     light_level: Option<u8>,
+    #[serde(default)]
+    camera: FluidCamera,
+}
+
+/// What a camera inside a mod's fluid sees, as NeoForge's `IClientFluidTypeExtensions` answers
+/// it (`data/<id>/sunrise/fluid/`'s `camera`): each field unset keeps vanilla's look for a fluid
+/// that is neither water nor lava, no overlay and the atmospheric fog. Asked on the client only,
+/// and only for the fluid the camera or the eye is in; water and lava keep their own looks.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FluidCamera {
+    /// `getRenderOverlayTexture`: the texture drawn over the view while the first-person eye
+    /// is in the fluid, as `textures/misc/underwater.png` is for water, and drawn as it is
+    /// (NeoForge's `ScreenEffectRenderer.submitFluid`, vanilla's `submitWater`). A texture id
+    /// `namespace:path`, the file `assets/<namespace>/textures/<path>.png`.
+    pub overlay: Option<String>,
+    /// `modifyFogColor`: the fog colour, `0xRRGGBB`, while the camera is in the fluid, at alpha
+    /// 1 as NeoForge's `ClientHooks.getFogColor` sets it.
+    pub fog_color: Option<u32>,
+    /// `modifyFogRender`: the fog's environmental start, in blocks, while the camera is in the
+    /// fluid; set with `fog_end`.
+    pub fog_start: Option<f32>,
+    /// `modifyFogRender`: the fog's environmental end, in blocks, beyond `fog_start`.
+    pub fog_end: Option<f32>,
+}
+impl FluidCamera {
+    /// Whether it changes anything: a look without one costs the frame nothing.
+    pub fn is_set(&self) -> bool {
+        self.overlay.is_some() || self.fog_color.is_some() || self.fog().is_some()
+    }
+    /// The fog distances, when both are set.
+    pub fn fog(&self) -> Option<(f32, f32)> {
+        self.fog_start.zip(self.fog_end)
+    }
+    /// Refuses an overlay that is not a texture id and a colour above `0xFFFFFF`. The fog
+    /// distances are a Sunrise format rule, not NeoForge's (`modifyFogRender` and `FogData`
+    /// take any): Sunrise refuses them set alone, not finite, or ending at or before they
+    /// start, which is the fog Sunrise's `render_fog` refuses from a listener too.
+    pub fn check(&self) -> Result<(), String> {
+        if self.overlay.as_deref().is_some_and(|id| !namespaced_id(id)) {
+            return Err("camera: overlay is a texture id (namespace:path)".into());
+        }
+        if self.fog_color.is_some_and(|rgb| rgb > 0xFF_FFFF) {
+            return Err("camera: fog_color is RGB, 0 to 16777215 (0xFFFFFF)".into());
+        }
+        match (self.fog_start, self.fog_end) {
+            (None, None) => {}
+            (Some(start), Some(end)) if start.is_finite() && end.is_finite() && end > start => {}
+            (Some(_), Some(_)) => {
+                return Err(
+                    "camera: fog_start and fog_end are finite, the end beyond the start".into(),
+                );
+            }
+            _ => return Err("camera: fog_start and fog_end are set together".into()),
+        }
+        Ok(())
+    }
 }
 
 /// A fluid's `FluidType` numbers, which mods read for one another's fluids: NeoForge's
@@ -870,9 +947,10 @@ impl WorldFluid {
 }
 
 /// How a fluid the mod names looks on the client (`data/<id>/sunrise/fluid/`), as
-/// NeoForge's `IClientFluidTypeExtensions`: `getStillTexture` and `getTintColor`, and its
-/// [`FluidMeasures`]. The fluid needs no block, so it can be a fluid only a tank holds.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// NeoForge's `IClientFluidTypeExtensions`: `getStillTexture` and `getTintColor`, what a
+/// camera inside it sees ([`FluidCamera`]), and its [`FluidMeasures`]. The fluid needs no
+/// block, so it can be a fluid only a tank holds.
+#[derive(Clone, Debug, PartialEq)]
 pub struct FluidLook {
     /// `<mod id>:<path>`.
     pub id: String,
@@ -887,6 +965,8 @@ pub struct FluidLook {
     pub bucket_item: Option<String>,
     /// Its temperature, density, viscosity and light level.
     pub measures: FluidMeasures,
+    /// Its overlay and fog for a camera inside it.
+    pub camera: FluidCamera,
 }
 impl FluidLook {
     /// The registry name of its liquid block: the world fluid's `block`, else the fluid's own
@@ -919,8 +999,8 @@ impl FluidLook {
         })
     }
     /// Refuses names and numbers the game cannot register: an id that is not
-    /// `namespace:path`, a flowing form or generated bucket outside the fluid's namespace, and a
-    /// light level above 15.
+    /// `namespace:path`, a flowing form or generated bucket outside the fluid's namespace, a
+    /// light level above 15, and a camera look [`FluidCamera::check`] refuses.
     pub fn check(&self) -> Result<(), String> {
         let namespace = self.id.split_once(':').map(|(namespace, _)| namespace);
         let own = |id: &str| namespaced_id(id) && id.split_once(':').map(|(n, _)| n) == namespace;
@@ -960,7 +1040,7 @@ impl FluidLook {
         if self.measures.light_level > 15 {
             return Err("light_level is 0 to 15".into());
         }
-        Ok(())
+        self.camera.check()
     }
     /// The block a world fluid is in the world: water's behaviour and states under its
     /// [`Self::block_id`].
@@ -1164,10 +1244,11 @@ pub const DYE_COLORS: [&str; 16] = [
 ];
 
 /// the vanilla entity types a mod's type may copy: thrown item
-/// projectiles (`ThrowableItemProjectile`), then living mobs
-/// ([`LIVING_TEMPLATES`]).
-pub const ENTITY_TEMPLATES: [&str; 9] = [
+/// projectiles (`ThrowableItemProjectile`), arrows ([`ARROW_TEMPLATE`]),
+/// then living mobs ([`LIVING_TEMPLATES`]).
+pub const ENTITY_TEMPLATES: [&str; 10] = [
     "minecraft:snowball",
+    ARROW_TEMPLATE,
     "minecraft:cat",
     "minecraft:drowned",
     "minecraft:parrot",
@@ -1177,6 +1258,22 @@ pub const ENTITY_TEMPLATES: [&str; 9] = [
     "minecraft:wolf",
     "minecraft:zombie",
 ];
+
+/// the arrow template (`Arrow`, an `AbstractArrow`): a type copying it is
+/// a mod's arrow, the ammo its `item` is (`ArrowItem.createArrow`), with its
+/// own `base_damage`.
+pub const ARROW_TEMPLATE: &str = "minecraft:arrow";
+
+/// whether an entity type file declares `damage` at all, whatever its value
+/// (`0` and `-0.0` included): the decoded [`EntityType::damage`] defaults to 0.
+fn names_damage(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Declared {
+        #[serde(default)]
+        damage: Option<serde::de::IgnoredAny>,
+    }
+    serde_json::from_slice::<Declared>(bytes).is_ok_and(|d| d.damage.is_some())
+}
 
 /// the [`ENTITY_TEMPLATES`] that are living mobs: a type copying one is a mob
 /// of its template's class (NeoForge's `EntityType.Builder.of(Zombie::new,
@@ -2074,6 +2171,7 @@ impl Content {
                     viscosity: file.viscosity.unwrap_or(defaults.viscosity),
                     light_level: file.light_level.unwrap_or(defaults.light_level),
                 },
+                camera: file.camera,
             };
             look.check().map_err(|e| format!("{name}: {e}"))?;
             if self.fluids.iter().any(|known| {
@@ -2106,8 +2204,9 @@ impl Content {
             self.fluid_interactions.push(file);
         }
         for (kind, name) in types {
+            let bytes = reader.read(&name)?;
             let file: EntityType =
-                serde_json::from_slice(&reader.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
+                serde_json::from_slice(&bytes).map_err(|e| format!("{name}: {e}"))?;
             file.sounds.validate(&kind)?;
             if !ENTITY_TEMPLATES.contains(&file.template.as_str()) {
                 return Err(format!(
@@ -2118,9 +2217,9 @@ impl Content {
             if file.is_living() {
                 // a mob is spawned, not thrown: nothing throws it, and its
                 // attack is its `minecraft:attack_damage`.
-                if file.item.is_some() || file.damage != 0.0 {
+                if file.item.is_some() || file.damage != 0.0 || file.base_damage.is_some() {
                     return Err(format!(
-                        "{name}: a living type has no item or damage (its template is {})",
+                        "{name}: a living type has no item, damage or base_damage (its template is {})",
                         file.template
                     ));
                 }
@@ -2147,10 +2246,32 @@ impl Content {
             }
             file.validate_thrown_overrides(&name)?;
             let Some(item) = &file.item else {
-                return Err(format!(
-                    "{name}: a thrown type names the item that throws it"
-                ));
+                return Err(if file.is_arrow() {
+                    format!("{name}: an arrow names the item that is its ammo")
+                } else {
+                    format!("{name}: a thrown type names the item that throws it")
+                });
             };
+            if file.is_arrow() {
+                // an arrow's damage is its speed times `base_damage`: `damage`
+                // is refused as declared, even at the thrown types' default.
+                if names_damage(&bytes) {
+                    return Err(format!(
+                        "{name}: an arrow's damage is its base_damage (its template is {})",
+                        file.template
+                    ));
+                }
+                // `AbstractArrow.setBaseDamage` takes any value, and `onHitEntity`
+                // clamps the damage to 0 or more.
+                if file.base_damage.is_some_and(|d| !d.is_finite()) {
+                    return Err(format!("{name}: base_damage is a finite number"));
+                }
+            } else if file.base_damage.is_some() {
+                return Err(format!(
+                    "{name}: only an arrow has base_damage (its template is {})",
+                    file.template
+                ));
+            }
             // its own item, so no vanilla item loses its use to it.
             if !ids.contains(item) {
                 return Err(format!(
@@ -2163,7 +2284,7 @@ impl Content {
                 .any(|t| t.item.as_ref() == Some(item))
             {
                 return Err(format!(
-                    "{name}: item {item:?} already throws another entity type"
+                    "{name}: item {item:?} is already another entity type's item"
                 ));
             }
             if !(file.damage.is_finite() && file.damage >= 0.0) {
@@ -4018,7 +4139,128 @@ capabilities = ["registries"]
             ("data/ruby/sunrise/entity_type/b.json", shared.as_bytes()),
         ];
         let e = smod("type-shared", MANIFEST_TEXT, files).unwrap_err();
-        assert!(e.contains("already throws another entity type"), "{e}");
+        assert!(
+            e.ends_with(
+                "data/ruby/sunrise/entity_type/b.json: item \"ruby:gem\" is already another entity type's item"
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn arrow_types_name_their_ammo_and_may_set_their_base_damage() {
+        let files: &[(&str, &[u8])] = &[
+            ("data/ruby/sunrise/item/shaft.json", ITEM),
+            (
+                "data/ruby/sunrise/entity_type/dart.json",
+                br#"{"template": "minecraft:arrow", "item": "ruby:shaft", "base_damage": 3.5}"#,
+            ),
+            ("data/ruby/sunrise/item/twig.json", ITEM),
+            (
+                "data/ruby/sunrise/entity_type/twig_arrow.json",
+                br#"{"template": "minecraft:arrow", "item": "ruby:twig"}"#,
+            ),
+        ];
+        let content = smod("arrows", MANIFEST_TEXT, files).unwrap();
+        let types: Vec<_> = content
+            .entity_types
+            .iter()
+            .map(|t| {
+                (
+                    t.id.as_str(),
+                    t.is_arrow(),
+                    t.item.as_deref(),
+                    t.base_damage,
+                )
+            })
+            .collect();
+        assert_eq!(
+            types,
+            [
+                ("ruby:dart", true, Some("ruby:shaft"), Some(3.5)),
+                ("ruby:twig_arrow", true, Some("ruby:twig"), None)
+            ]
+        );
+        let arrow = |rest: &str| format!(r#"{{"template": "minecraft:arrow"{rest}}}"#);
+        // Each refusal, from the file name on (the package's own path comes before it).
+        for (case, file, why) in [
+            (
+                "arrow-no-item",
+                arrow(""),
+                "an arrow names the item that is its ammo".to_owned(),
+            ),
+            (
+                "arrow-vanilla-item",
+                arrow(r#", "item": "minecraft:arrow""#),
+                r#"item "minecraft:arrow" is not one of this mod's items"#.to_owned(),
+            ),
+            (
+                "arrow-damage",
+                arrow(r#", "item": "ruby:shaft", "damage": 2.0"#),
+                "an arrow's damage is its base_damage (its template is minecraft:arrow)".to_owned(),
+            ),
+            // Declared at all, even at the thrown types' default of zero.
+            (
+                "arrow-damage-zero",
+                arrow(r#", "item": "ruby:shaft", "damage": 0"#),
+                "an arrow's damage is its base_damage (its template is minecraft:arrow)".to_owned(),
+            ),
+            (
+                "arrow-damage-negative-zero",
+                arrow(r#", "item": "ruby:shaft", "damage": -0.0"#),
+                "an arrow's damage is its base_damage (its template is minecraft:arrow)".to_owned(),
+            ),
+            (
+                "thrown-base-damage",
+                r#"{"template": "minecraft:snowball", "item": "ruby:shaft", "base_damage": 2.0}"#
+                    .to_owned(),
+                "only an arrow has base_damage (its template is minecraft:snowball)".to_owned(),
+            ),
+            (
+                "living-base-damage",
+                r#"{"template": "minecraft:zombie", "base_damage": 2.0}"#.to_owned(),
+                "a living type has no item, damage or base_damage (its template is minecraft:zombie)"
+                    .to_owned(),
+            ),
+            (
+                "arrow-attributes",
+                arrow(r#", "item": "ruby:shaft", "attributes": {"minecraft:max_health": 4}"#),
+                "only a living type has attributes (its template is minecraft:arrow)".to_owned(),
+            ),
+        ] {
+            let files: &[(&str, &[u8])] = &[
+                ("data/ruby/sunrise/item/shaft.json", ITEM),
+                ("data/ruby/sunrise/entity_type/a.json", file.as_bytes()),
+            ];
+            let e = smod(case, MANIFEST_TEXT, files).unwrap_err();
+            let want = format!("data/ruby/sunrise/entity_type/a.json: {why}");
+            assert!(e.ends_with(&want), "{case}: {e}");
+        }
+        // A negative base damage is vanilla's to clamp on a hit, not a refusal.
+        let negative = arrow(r#", "item": "ruby:shaft", "base_damage": -1.0"#);
+        let files: &[(&str, &[u8])] = &[
+            ("data/ruby/sunrise/item/shaft.json", ITEM),
+            ("data/ruby/sunrise/entity_type/a.json", negative.as_bytes()),
+        ];
+        let content = smod("arrow-negative-base-damage", MANIFEST_TEXT, files).unwrap();
+        assert_eq!(content.entity_types[0].base_damage, Some(-1.0));
+        // One type per item, across the arrow and thrown families.
+        let shared = arrow(r#", "item": "ruby:shaft""#);
+        let files: &[(&str, &[u8])] = &[
+            ("data/ruby/sunrise/item/shaft.json", ITEM),
+            ("data/ruby/sunrise/entity_type/a.json", shared.as_bytes()),
+            (
+                "data/ruby/sunrise/entity_type/b.json",
+                br#"{"template": "minecraft:snowball", "item": "ruby:shaft"}"#,
+            ),
+        ];
+        let e = smod("arrow-shared-item", MANIFEST_TEXT, files).unwrap_err();
+        assert!(
+            e.ends_with(
+                "data/ruby/sunrise/entity_type/b.json: item \"ruby:shaft\" is already another entity type's item"
+            ),
+            "{e}"
+        );
     }
 
     #[test]
@@ -4105,12 +4347,12 @@ capabilities = ["registries"]
             (
                 "living-item",
                 zombie(r#", "item": "ruby:gem""#),
-                "a living type has no item or damage",
+                "a living type has no item, damage or base_damage",
             ),
             (
                 "living-damage",
                 zombie(r#", "damage": 2"#),
-                "a living type has no item or damage",
+                "a living type has no item, damage or base_damage",
             ),
             (
                 "living-attribute-id",
@@ -5121,6 +5363,7 @@ capabilities = ["registries"]
                     world: None,
                     bucket_item: None,
                     measures: FluidMeasures::default(),
+                    camera: FluidCamera::default(),
                 },
                 FluidLook {
                     id: "ruby:steam".into(),
@@ -5129,6 +5372,7 @@ capabilities = ["registries"]
                     world: None,
                     bucket_item: None,
                     measures: FluidMeasures::default(),
+                    camera: FluidCamera::default(),
                 },
             ]
         );
@@ -5142,6 +5386,102 @@ capabilities = ["registries"]
             let e = smod("fluid", MANIFEST_TEXT, bad).unwrap_err();
             assert!(e.contains("sprite"), "{e}");
         }
+    }
+
+    /// #5433: `IClientFluidTypeExtensions`' camera answers as data: the overlay texture, the fog
+    /// colour and the fog distances; a fluid without them changes no frame, and bad values are
+    /// refused by name.
+    #[test]
+    fn fluids_declare_what_a_camera_inside_them_sees() {
+        let files: &[(&str, &[u8])] = &[
+            (
+                "data/ruby/sunrise/fluid/molten.json",
+                br#"{"world":{},"camera":{"overlay":"ruby:fluid/molten/camera","fog_color":16733440,"fog_start":0.25,"fog_end":2.0}}"#,
+            ),
+            ("data/ruby/sunrise/fluid/plain.json", br#"{"world":{}}"#),
+        ];
+        let content = smod("fluid-camera", MANIFEST_TEXT, files).unwrap();
+        let camera = |id: &str| {
+            content
+                .fluids
+                .iter()
+                .find(|f| f.id == id)
+                .unwrap()
+                .camera
+                .clone()
+        };
+        let molten = camera("ruby:molten");
+        assert_eq!(molten.overlay.as_deref(), Some("ruby:fluid/molten/camera"));
+        assert_eq!(molten.fog_color, Some(0xFF_5500));
+        assert_eq!(molten.fog(), Some((0.25, 2.0)));
+        assert!(molten.is_set());
+        assert_eq!(camera("ruby:plain"), FluidCamera::default());
+        assert!(!camera("ruby:plain").is_set());
+        // Each refusal by its exact reason, the file named first.
+        let file = "data/ruby/sunrise/fluid/oil.json";
+        let refused = |body: &[u8]| {
+            let bad: &[(&str, &[u8])] = &[(file, body)];
+            smod("bad-fluid-camera", MANIFEST_TEXT, bad).unwrap_err()
+        };
+        let distances = "camera: fog_start and fog_end are finite, the end beyond the start";
+        for (body, why) in [
+            (
+                &br#"{"camera":{"overlay":"camera"}}"#[..],
+                "camera: overlay is a texture id (namespace:path)",
+            ),
+            (
+                &br#"{"camera":{"fog_color":16777216}}"#[..],
+                "camera: fog_color is RGB, 0 to 16777215 (0xFFFFFF)",
+            ),
+            (
+                &br#"{"camera":{"fog_start":1.0}}"#[..],
+                "camera: fog_start and fog_end are set together",
+            ),
+            (
+                &br#"{"camera":{"fog_end":1.0}}"#[..],
+                "camera: fog_start and fog_end are set together",
+            ),
+            (
+                &br#"{"camera":{"fog_start":2.0,"fog_end":2.0}}"#[..],
+                distances,
+            ),
+            (
+                &br#"{"camera":{"fog_start":2.0,"fog_end":1.0}}"#[..],
+                distances,
+            ),
+        ] {
+            assert_eq!(refused(body), format!("{file}: {why}"));
+        }
+        // A distance past f32's range is serde_json's refusal: with this crate's
+        // `float_roundtrip`, an f32 field parses in single precision and 1e39 is out of range.
+        let huge = refused(br#"{"camera":{"fog_start":0,"fog_end":1e39}}"#);
+        assert_eq!(
+            huge.split(" at line ").next(),
+            Some(format!("{file}: number out of range").as_str()),
+            "{huge}"
+        );
+        // JSON reaches no infinity or NaN; a look built in code can, and is refused.
+        for (start, end) in [
+            (0.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 1.0),
+            (0.0, f32::NAN),
+            (f32::NAN, 1.0),
+        ] {
+            let camera = FluidCamera {
+                fog_start: Some(start),
+                fog_end: Some(end),
+                ..FluidCamera::default()
+            };
+            assert_eq!(camera.check(), Err(distances.to_owned()), "{start} {end}");
+        }
+        // An unknown key is serde's refusal, at its place in the file.
+        let unknown = refused(br#"{"camera":{"tint":1}}"#);
+        let fields = "`overlay`, `fog_color`, `fog_start`, `fog_end`";
+        assert_eq!(
+            unknown.split(" at line ").next(),
+            Some(format!("{file}: unknown field `tint`, expected one of {fields}").as_str()),
+            "{unknown}"
+        );
     }
 
     /// `FluidType.Properties`: a file states its own numbers, a missing key keeps water's, and

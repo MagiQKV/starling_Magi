@@ -11,7 +11,12 @@ fn displayed_trade_items_have_no_drop_chance_and_clear_restores_it() {
         let mut player = super::super::world::test_player(Vec3::ZERO);
         player.main_hand = Some("minecraft:emerald".into());
         w.player = Some(player);
-        let mut m = Mob::new(
+        let crate::mobs::TestMob {
+            mob: mut m,
+            mut base,
+            mut synced,
+            ..
+        } = crate::mobs::TestMob::new(
             1,
             Arc::new(types.types["minecraft:villager"].clone()),
             Vec3::ZERO,
@@ -46,6 +51,8 @@ fn displayed_trade_items_have_no_drop_chance_and_clear_restores_it() {
         let level = &mut test_level.level();
         let mut events = Vec::new();
         let mut cx = Bx {
+            base: &mut base,
+            synced: &mut synced,
             w: &w,
             level,
             events: &mut events,

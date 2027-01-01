@@ -60,6 +60,7 @@ impl PackStackServerExt for PackStack {
 impl ServerGame<'_> {
     pub(in crate::game::server_side) fn prepare_server_reload(
         &self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &PackStack,
     ) -> Result<PreparedServerReload, ReloadStageError> {
         sunrise_sim::mod_content::check_jars(
@@ -75,7 +76,7 @@ impl ServerGame<'_> {
         let mut listeners = <mod_api::ServerListenerRegistry as mod_api::__private::game::ServerReloadListenersOrder>::new();
         let loot = super::global_loot_modifiers::register_anchor(&mut listeners)
             .map_err(ReloadStageError::Order)?;
-        self.native_add_server_reload_listeners(&mut listeners);
+        self.native_add_server_reload_listeners(lp, &mut listeners);
         let ordered = listeners.finish().map_err(ReloadStageError::Order)?;
         let steps = prepare_listeners(
             ordered.listeners,
@@ -93,6 +94,7 @@ impl ServerGame<'_> {
     }
     pub(in crate::game::server_side) fn apply_server_reload(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         prepared: PreparedServerReload,
         enabled_features: &[String],
     ) {
@@ -101,7 +103,7 @@ impl ServerGame<'_> {
             HookId::AddServerReloadListeners,
             "server_reload_apply",
             |store| {
-                self.build_native_commands(enabled_features);
+                self.build_native_commands(lp, enabled_features);
                 self.admit_store(*store);
                 Ok::<_, std::convert::Infallible>(())
             },

@@ -9,7 +9,7 @@ fn standing<'a>(
 ) -> (Rig, Guestside<'a>) {
     let rig = Rig::new(Vec::new());
     let mut side = Guestside::new(fixture, walls, 100);
-    side.hub.guests.update(0, |g| g.position = START);
+    side.set_position(START);
     (rig, side)
 }
 
@@ -39,6 +39,7 @@ fn the_move_stops_at_a_wall() {
             &fixture.collision,
             border.geometry(),
             &[],
+            &side.slab,
         )
         .expect("the level answers");
     // The block at x 23 is the wall: the player's box ends against it.
@@ -55,6 +56,7 @@ fn the_move_stops_at_a_wall() {
             &fixture.collision,
             border.geometry(),
             &[],
+            &side.slab,
         ),
         Some(free)
     );

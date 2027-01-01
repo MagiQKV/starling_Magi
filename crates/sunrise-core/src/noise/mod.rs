@@ -4,6 +4,8 @@
 //! use single precision. Keep operation order: algebraic rearrangement changes
 //! world generation. Complete density graphs and terrain generation remain absent.
 mod normal;
+// AVX2 intrinsics behind runtime feature detection.
+#[allow(unsafe_code)]
 mod perlin;
 mod simplex;
 mod stack;

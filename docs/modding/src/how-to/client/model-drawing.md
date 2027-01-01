@@ -114,6 +114,12 @@ retains the definitions, not the suppliers. Call
 resulting `ModelPart` tree for posing and drawing. Baking again and reloading
 resources reuse the definition.
 
+`BlockEntityDrawContext::model_part` shades each face by its polygon's `normal` turned by
+the posed part, as vanilla's `ModelPart.compile` does, not by the order of its corners. While the
+pose stack has only seen rigid turns and uniform scales, the normal pose stays trusted and keeps
+the length you gave it (so a shorter normal shades dimmer); once a non-uniform scale makes the
+normal pose untrusted, `transformNormal` normalizes even if later scales cancel geometrically.
+
 ## Worn humanoid equipment
 
 An item attaches one `ClientItemExtensions` Part in
@@ -504,6 +510,24 @@ draw.fluid_box(&tank.stack, [0.125, 0.0625, 0.125, 0.875, level, 0.875], options
   Valid quads are submitted individually up to the device's vertex and index buffer capacity for
   the combined entity batch without artificial coordinate or quad caps.
 
+To read the sprite, tint and block light level `fluid_box` uses without drawing a box — for
+example to scale a fluid's own tint alpha before passing it to `FluidBoxOptions::with_argb`, or
+to build custom blocks-atlas geometry — call `host.fluid_look(&stack)` on `ClientRenderClientHost`
+(and `ClientReloadHost` during `client_setup` or `client_resources_reloaded`). It returns
+`Option<FluidLook>` (`sprite`, `tint` as `0xAARRGGBB`, and `light` in `0..=15`) from the same
+per-resource-load table (mapping flowing fluid IDs such as `minecraft:flowing_water`,
+`minecraft:flowing_lava` and a mod fluid's flowing form to their source fluid's still appearance,
+and ignoring stack components), or `None` for an empty (`amount == 0` or `minecraft:empty`) or
+unresolved fluid, before the blocks atlas is loaded, or on restricted client hosts without
+fluid-render state (such as client-side `entity_entering_section`). `look.sprite` is the stitched
+**blocks-atlas** key (`block/water_still`, a mod look's stitched `sprite` — including checkerboard
+fallback entries stitched under that ID when the texture failed to load — `sunrise:flat_color`, or
+`missingno` when no look or blocks-atlas entry exists), usable directly with
+`host.texture_sprites(&[&look.sprite])` (to obtain a `SpriteRef` for `WorldDrawn::block_sprites`),
+not with `quad` or `cube` (which look up the 2D GUI/HUD atlas). `fluid_look` clones the cached
+sprite name on each call, so callers that draw per frame should cache the look and invalidate it
+when `host.block_sprites_version()` changes.
+
 ## Carried block entities
 
 A mod that moves blocks (a contraption drawn from an entity renderer) draws the block entities
@@ -531,6 +555,59 @@ draw.pop();
 - One level of nesting: a `block_entity` call from inside a submit that `block_entity` itself
   dispatched returns `BlockEntityDrawRefusal::Nested`, because input a mod controls must never
   recurse without end.
+
+## Living entities in a block or a hand
+
+A mob shown inside a block (vanilla's spawner), in a jar or a cage, carried in a player's arms or
+standing in a machine as a ghost is drawn with `draw.entity(&entity)`, vanilla's
+`SpawnerRenderer.submitEntityInSpawner`: `EntityRenderDispatcher.submit` of an entity that stands
+nowhere. `entity` is a `GuiEntity`, as a screen's `DrawContext::entity` takes.
+
+```rust,ignore
+draw.push();
+draw.translate([0.5, 0.4, 0.5]);
+draw.rotate_about([0.0, 1.0, 0.0], spin_degrees, [0.0; 3]);
+draw.scale([0.53125; 3]);
+draw.entity(&GuiEntity::kind("minecraft:zombie"))?;
+draw.pop();
+```
+
+- The entity's feet are at the pose's origin and it faces `+z`; it is lit by `draw.light()` (set
+  it with `set_light`; `level_light` and `unlit` don't cover it), at the frame's partial tick, with
+  no overlay: a hurt or dying entity shows no red and a swelling creeper no white flash, though
+  its death turn and swell still pose it.
+- `GuiEntity::Kind { kind, data }` makes the entity from its type and saved fields, never adding
+  it to a level, and keeps it for reuse by `kind` and `data`. Up to 256 are kept; one not drawn
+  for 5 seconds of real time (the clock runs while the game is paused or frozen) is dropped at
+  the next sweep, at most 5 seconds later; a 257th drops them all, to be made again as drawn; and
+  all are dropped when the level unloads. `GuiEntity::Existing(handle)` draws a copy of a client
+  entity as it is this frame, with its position and rotations taken as zero.
+- What it draws joins your draw's vertices by your draw's rules. When the frame's entity batch is
+  full at the call, it returns `Ok` and nothing is looked up, made or drawn; once the batch fills
+  during the draw, a renderer's and layer's quads are refused and the vanilla model is trimmed. In
+  a hand a renderer's or layer's `textured_quad` returns false, as yours does. An entity drawn
+  inside a glowing entity's draw is not outlined with it.
+- It draws as in the world: a mod's `register_entity_renderers` renderer in place of its model,
+  else the vanilla model and layers (the blocks it wears, holds or carries too: an enderman's
+  block, a snow golem's pumpkin), then the `register_entity_layers` layers. Its name tag, score,
+  leash, shadow and flames are not drawn, and `render_living_pre` and `render_living_post` are not
+  called for it.
+- The ender dragon draws as vanilla's `EnderDragonRenderer` does, with `yRot` 0: its head points
+  to `-z`, the other way from a living mob's. Its body takes the draw's light; its eyes
+  (`RenderTypes.eyes`) and, while it dies, its death rays draw in the frame's additive pass after
+  the entities. Give `DragonPhase` in its data for a sitting or flying neck and `DragonDeathTime`
+  for a dying dragon (its body dissolves and the rays grow with the tick, up to tick 200, where
+  the server removes the dragon); a client dragon draws at its own death time and keeps its
+  healing beam to its nearest crystal. A
+  block entity draw that draws a dragon is not kept, and with no room in the batch for its body
+  and its eyes and rays twice it is left out whole, before any of it is made.
+- Only the world frame has the additive pass: in a hand, a screen or a screen's scene the dragon
+  is `GuiEntityError::Unavailable` rather than drawn with the wrong blending.
+- An unknown or non-living type is `GuiEntityError::UnknownType`, data naming another type
+  `BadData`, a gone handle (or a dragon's part) `NoEntity`. Entities nest: a renderer or layer
+  can draw entities of other types. Asking for an entity of a type already being drawn (a zombie
+  renderer drawing a zombie, whatever its data) is `GuiEntityError::Nested`, so there is at most
+  one level per living type below the first entity.
 
 ## Before and after a living entity draws
 

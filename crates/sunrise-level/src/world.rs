@@ -1,6 +1,7 @@
 //! Resident client world: streamed chunk columns plus the bookkeeping the game
 //! loop needs to relight and remesh after edits.
 use crate::{
+    biome::Biomes,
     chunk::{CellEdit, Chunk, ColumnLayout, ConnectionCell, LevelShape},
     fast_hash::{FxHashMap, FxHashSet},
     section_mask::SectionMask,
@@ -8,27 +9,33 @@ use crate::{
 use std::sync::{Arc, OnceLock};
 use sunrise_core::{
     identifier::Identifier,
+    position::{BlockPos, ChunkPos},
     random::{LegacyRandom, LevelRandom},
+    short_open_set::ShortOpenHashSet,
 };
 use sunrise_world::registry::BlockStateId;
 
 mod extra_models;
+pub mod loan;
 mod path_type_cache;
 mod pending_entity;
-pub use pending_entity::{EntityLoadReason, PendingEntity};
+pub use pending_entity::{EntityLoadReason, EntityReadGen, LoadedEntityChunk, PendingEntity};
 
 mod modified;
 pub use modified::{ChunkMark, ModifiedChunks};
+
+mod time;
+pub use time::{DayClock, WorldTime};
 
 /// Sections (x, section index, z) waiting to be remeshed, kept by column
 /// (a bit per section index), so the mesh scheduler looks at each column once
 /// rather than at every section of it.
 #[derive(Clone, Debug, Default)]
 pub struct DirtySections {
-    columns: FxHashMap<(i32, i32), SectionMask>,
+    columns: FxHashMap<(i32, i32), SectionMask>, // LOOKUP
     // Raw input changes since the streamer last invalidated cached decisions. An answer changing
     // the mesh of a neighbour does not change that neighbour's raw input.
-    visibility_edits: Option<FxHashMap<(i32, i32), SectionMask>>,
+    visibility_edits: Option<FxHashMap<(i32, i32), SectionMask>>, // LOOKUP
 }
 impl DirtySections {
     pub fn insert(&mut self, key @ (x, sy, z): (i32, i32, i32)) {
@@ -78,11 +85,11 @@ impl DirtySections {
     }
     /// Keep the columns `keep` accepts.
     pub fn retain_columns(&mut self, mut keep: impl FnMut(i32, i32) -> bool) {
-        self.columns.retain(|&(x, z), _| keep(x, z));
+        self.columns.retain(|&(x, z), _| keep(x, z)); // ORDER-FREE: filter by key, kept order unobservable
     }
     /// The columns holding dirty sections, with their section indexes.
     pub fn columns(&self) -> impl Iterator<Item = ((i32, i32), SectionMask)> + '_ {
-        self.columns.iter().map(|(&c, &m)| (c, m))
+        self.columns.iter().map(|(&c, &m)| (c, m)) // ORDER-FREE: render mesh scheduling only, no wire, RNG or save order
     }
     pub fn clear(&mut self) {
         self.columns.clear();
@@ -95,7 +102,215 @@ impl DirtySections {
     }
     /// How many sections are dirty.
     pub fn len(&self) -> usize {
-        self.columns.values().map(SectionMask::len).sum()
+        self.columns.values().map(SectionMask::len).sum() // ORDER-FREE: sum
+    }
+}
+
+/// Per-holder pending block-change sets matching `ChunkHolder.changedBlocksPerSection`.
+#[derive(Clone, Debug)]
+pub struct HolderChanges {
+    // ORDER: ChunkHolder.changedBlocksPerSection
+    sections: Box<[Option<ShortOpenHashSet>]>,
+    has_changed_sections: bool,
+    min_section: i32,
+}
+
+impl HolderChanges {
+    pub fn new(min_section: i32, section_count: usize) -> Self {
+        Self {
+            sections: vec![None; section_count].into_boxed_slice(),
+            has_changed_sections: false,
+            min_section,
+        }
+    }
+
+    pub fn for_shape(shape: LevelShape) -> Self {
+        Self::new(shape.min_section(), shape.section_count())
+    }
+
+    pub fn has_changed_sections(&self) -> bool {
+        self.has_changed_sections
+    }
+
+    /// Record a block change and return true when this holder had no changed section yet.
+    pub fn blocks_changed(&mut self, pos: BlockPos) -> bool {
+        let Some(index) = (pos.y >> 4)
+            .checked_sub(self.min_section)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|&index| index < self.sections.len())
+        else {
+            return false;
+        };
+        let had = self.has_changed_sections;
+        let set = self.sections[index].get_or_insert_with(|| {
+            self.has_changed_sections = true;
+            ShortOpenHashSet::default()
+        });
+        set.add(pos.section_relative() as i16);
+        !had
+    }
+
+    /// Drain changed sections in ascending section-index order, nulling each slot on rollover.
+    pub fn take_sections(&mut self) -> DrainSections<'_> {
+        self.has_changed_sections = false;
+        DrainSections {
+            sections: &mut self.sections,
+            next_index: 0,
+            min_section: self.min_section,
+        }
+    }
+}
+
+/// Ascending section-index drain over a [`HolderChanges`] that nulls every slot on rollover.
+pub struct DrainSections<'a> {
+    // ORDER: ChunkHolder.changedBlocksPerSection
+    sections: &'a mut [Option<ShortOpenHashSet>],
+    next_index: usize,
+    min_section: i32,
+}
+
+impl Iterator for DrainSections<'_> {
+    type Item = (i32, ShortOpenHashSet);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.next_index < self.sections.len() {
+            let index = self.next_index;
+            self.next_index += 1;
+            if let Some(set) = self.sections[index].take() {
+                return Some((self.min_section + index as i32, set));
+            }
+        }
+        None
+    }
+}
+
+impl Drop for DrainSections<'_> {
+    fn drop(&mut self) {
+        for slot in &mut self.sections[self.next_index..] {
+            *slot = None;
+        }
+    }
+}
+
+/// Chunk holders queued for broadcast in first-change order (`ChunkMap.chunksToBroadcast` arrival).
+#[derive(Clone, Debug, Default)]
+pub struct BroadcastQueue {
+    holders: Vec<ChunkPos>,
+}
+
+impl BroadcastQueue {
+    pub fn holders(&self) -> &[ChunkPos] {
+        &self.holders
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.holders.is_empty()
+    }
+}
+
+/// The level's per-holder section change sets and their first-change broadcast queue, kept between sends.
+#[derive(Clone, Debug, Default)]
+pub struct PendingBlockChanges {
+    // LOOKUP
+    by_chunk: FxHashMap<ChunkPos, HolderChanges>,
+    queue: BroadcastQueue,
+}
+
+impl PendingBlockChanges {
+    /// `ChunkHolder.blockChanged` on a holder of `section_count` sections from `min_section`.
+    pub fn blocks_changed(
+        &mut self,
+        pos: BlockPos,
+        min_section: i32,
+        section_count: usize,
+    ) -> bool {
+        let chunk = pos.chunk();
+        let holder = self
+            .by_chunk
+            .entry(chunk)
+            .or_insert_with(|| HolderChanges::new(min_section, section_count));
+        if holder.blocks_changed(pos) {
+            self.queue.holders.push(chunk);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn queue(&self) -> &BroadcastQueue {
+        &self.queue
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Visit each queued holder in first-change order and roll over its section sets.
+    pub fn for_each_holder(&mut self, visit: impl FnMut(ChunkPos, DrainSections<'_>)) {
+        self.drain_except(|_| false, visit);
+    }
+
+    /// [`Self::for_each_holder`] that leaves the holders `defer` names queued with their sets.
+    pub fn drain_except(
+        &mut self,
+        defer: impl Fn(ChunkPos) -> bool,
+        mut visit: impl FnMut(ChunkPos, DrainSections<'_>),
+    ) {
+        let mut kept = Vec::new();
+        for chunk in std::mem::take(&mut self.queue.holders) {
+            if defer(chunk) {
+                kept.push(chunk);
+                continue;
+            }
+            if let Some(mut holder) = self.by_chunk.remove(&chunk)
+                && holder.has_changed_sections()
+            {
+                visit(chunk, holder.take_sections());
+            }
+        }
+        self.queue.holders = kept;
+    }
+}
+
+/// What a reader caching column data compares: column revisions, level shape and air state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorldDomainRevisions {
+    pub chunks: crate::chunk_map::ChunkDomainRevisions,
+    pub shape: LevelShape,
+    pub air: BlockStateId,
+}
+
+/// One write to a sculk-watched block state with the retiring sculk row's identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchedWrite {
+    pub pos: (i32, i32, i32),
+    pub old: u32,
+    pub new: u32,
+    pub retired_generation: Option<u64>,
+}
+
+impl WatchedWrite {
+    /// Captures retiring sculk identity from a known pre-write row.
+    pub fn from_retiring(
+        pos: (i32, i32, i32),
+        old: u32,
+        new: u32,
+        old_watched: bool,
+        row: Option<&crate::containers::BlockEntity>,
+        generation: Option<u64>,
+    ) -> Self {
+        let retired_generation =
+            if old_watched && matches!(row, Some(crate::containers::BlockEntity::Sculk(_))) {
+                generation
+            } else {
+                None
+            };
+        Self {
+            pos,
+            old,
+            new,
+            retired_generation,
+        }
     }
 }
 
@@ -112,10 +327,10 @@ pub struct World {
     pub water_tickets: sunrise_mod_runtime::water_tickets::WaterTickets,
     /// The holders with accepted sync updates since the last flush, whose changes
     /// `flush_attachment_sync` sends.
-    pub attachment_syncs: FxHashSet<sunrise_mod_runtime::attachments::Holder>,
+    pub attachment_syncs: FxHashSet<sunrise_mod_runtime::attachments::Holder>, // LOOKUP
     /// Block entities a moving piston landed since the last flush, whose
     /// synced attachments `flush_attachment_sync` sends whole (#3184).
-    pub attachment_landings: FxHashSet<sunrise_mod_runtime::attachments::Holder>,
+    pub attachment_landings: FxHashSet<sunrise_mod_runtime::attachments::Holder>, // LOOKUP
     /// The capability generations mods' providers advanced here
     /// (`level_invalidate_capabilities`), which kept capabilities compare.
     pub capability_generations: sunrise_mod_runtime::capability_generations::CapabilityGenerations,
@@ -128,30 +343,30 @@ pub struct World {
     pub generator_type: Option<Identifier>,
     pub chunks: crate::chunk_map::ChunkMap,
     /// The light the columns that left the level keep (`light_border.rs`).
-    pub border: crate::fast_hash::FxHashMap<(i32, i32), crate::light_border::Border>,
+    pub(crate) border: crate::fast_hash::FxHashMap<(i32, i32), crate::light_border::Border>, // LOOKUP
     /// Published section support of proto neighbours of saved columns.
-    pub(crate) proto_light_support: crate::fast_hash::FxHashMap<(i32, i32), SectionMask>,
-    pub random: LevelRandom,
+    pub(crate) proto_light_support: crate::fast_hash::FxHashMap<(i32, i32), SectionMask>, // LOOKUP
+    /// `Level.random`, read through `get`/`get_mut` and lent whole to one loan at a time.
+    pub random: loan::Lendable<LevelRandom, loan::RandomField>,
     pub revision: u64,
-    pub health_rules: HealthRules,
     pub air: BlockStateId,
     /// Sections whose geometry changed and need remeshing.
     pub dirty_sections: DirtySections,
     /// Chunks whose light must be recomputed.
-    pub dirty_light: crate::fast_hash::FxHashSet<(i32, i32)>,
+    pub dirty_light: crate::fast_hash::FxHashSet<(i32, i32)>, // LOOKUP
     /// Edits on lit chunks (position, old state, new state), relit
     /// incrementally by streaming.
     pub light_edits: Vec<((i32, i32, i32), u32, u32)>,
     /// Where each light check queued since the last ask sits in `light_edits`, so a repeated
     /// check at the same position queues nothing, as `LevelLightEngine.checkBlock` queues into a
     /// set. An index that no longer holds its position (drained, rolled back) is ignored.
-    pub light_checks: crate::fast_hash::FxHashMap<(i32, i32, i32), usize>,
+    pub light_checks: crate::fast_hash::FxHashMap<(i32, i32, i32), usize>, // LOOKUP
     /// Saved entities of chunks that just loaded, spawned by the game.
-    pub loaded_entities: Vec<((i32, i32), Vec<PendingEntity>)>,
+    pub loaded_entities: Vec<LoadedEntityChunk>,
     /// Chunks loaded since the level's last pass, their entity sections not
     /// ready yet (`PersistentEntitySectionManager`'s PENDING), empty ones too:
     /// the pass ends by readying them (`processPendingLoads`).
-    pub entities_pending: FxHashSet<(i32, i32)>,
+    pub entities_pending: FxHashSet<(i32, i32)>, // LOOKUP
     /// Chunks that just came into this level from a worker, and whether each
     /// was generated rather than read from the save: the game tells native mods.
     pub loaded_chunks: Vec<(i32, i32, bool)>,
@@ -164,29 +379,16 @@ pub struct World {
     /// (the game's carrier transfers). Empty, one load, when no
     /// operation is in flight.
     pub carrier_fences: crate::carrier_fences::Fences,
-    /// Whether the world's `data/` folder already existed when the
-    /// world opened — the carrier store's first-use gate. Captured at
-    /// open, not at transfer time, so a folder created this session
-    /// (by the first save, say) cannot pass for an old one.
-    pub carrier_data_existed_at_open: bool,
     /// Each chest's `ContainerOpenersCounter`: opener count and largest
     /// interaction range.
-    pub chest_openers: FxHashMap<(i32, i32, i32), (i32, f64)>,
+    pub chest_openers: FxHashMap<(i32, i32, i32), (i32, f64)>, // LOOKUP
     /// `BaseContainerBlockEntity.name`: custom names of container block entities.
-    pub block_names: FxHashMap<(i32, i32, i32), sunrise_core::nbt::Tag>,
-    /// States (by id) whose writes are recorded in `watched_writes` (sculk
-    /// blocks, which need a block entity).
-    pub watched: Vec<bool>,
-    /// Writes of watched states: position, previous and new state.
-    pub watched_writes: Vec<((i32, i32, i32), u32, u32)>,
+    pub block_names: FxHashMap<(i32, i32, i32), sunrise_core::nbt::Tag>, // LOOKUP
+    /// Writes of watched states (`set_watching`): position, previous/new state and retiring sculk identity.
+    pub watched_writes: Vec<WatchedWrite>,
     /// `ChunkAccess.inhabitedTime` of resident chunks: ticks a player spent
     /// within spawning range (local difficulty).
-    pub inhabited: FxHashMap<(i32, i32), i64>,
-    pub game_time: i64,
-    pub day_time: i64,
-    /// The End's world clock (`WorldClocks.THE_END`, the End sky flash's), saved apart from
-    /// the game time and, like every clock, still while `advance_time` is off.
-    pub end_clock: i64,
+    pub inhabited: FxHashMap<(i32, i32), i64>, // LOOKUP
     pub weather: Weather,
     /// Every block position written since the log was last drained, kept
     /// only while the world is open to the network (see `lan`).
@@ -194,9 +396,11 @@ pub struct World {
     /// Writes of this tick's block events and block entities, held out of
     /// the log while it is sent: they go out with the next tick's.
     pub block_log_held: Vec<(i32, i32, i32)>,
+    /// The holders' pending block changes: the owner of what the block broadcast sends, `block_log` being the position view derived beside it.
+    pub pending_blocks: PendingBlockChanges,
     /// Positions whose connection cell changed or was cleared since publication. Kept only while
     /// the world is open to the network, alongside the vanilla block log.
-    pub connection_group_log: Option<FxHashSet<(i32, i32, i32)>>,
+    pub connection_group_log: Option<FxHashSet<(i32, i32, i32)>>, // LOOKUP
     /// Only an authoritative world expires connection cells on storage replacement. Client cells
     /// come with the verified block from the server.
     group_lifetime: Option<Arc<sunrise_world::level::Behaviours>>,
@@ -206,15 +410,18 @@ pub struct World {
     pub path_writes: Option<Vec<((i32, i32, i32), u32, u32)>>,
     /// The chunks changed in bulk (`edit_runs`) since the log was last
     /// drained, kept while `block_log` is: sent to the players whole.
-    pub bulk_log: FxHashSet<(i32, i32)>,
+    pub bulk_log: FxHashSet<(i32, i32)>, // LOOKUP
     /// Explicit resends with their light-completion markers (`ChunkResend`). Unlike bulk edits,
+
     /// these do not refresh far terrain for a client that hasn't received the chunk.
     pub chunk_resends: FxHashMap<(i32, i32), ChunkResend>,
+
+    // LOOKUP
     /// The sections whose light changed since the log was last drained, as
     /// a bit per section of each column, kept while `block_log` is
     /// (`ChunkHolder.sectionLightChanged`).
     /// Pending network light updates, indexed from the column's lower light pad.
-    pub light_log: Option<crate::fast_hash::FxHashMap<(i32, i32), SectionMask>>,
+    pub light_log: Option<crate::fast_hash::FxHashMap<(i32, i32), SectionMask>>, // LOOKUP
     /// The villager POIs of each section (`PoiManager`'s sections).
     pub pois: crate::poi_sections::PoiSections<sunrise_world::poi::PoiIdentity>,
     /// Moving-piston states removed during the last tick; retained until the
@@ -226,7 +433,7 @@ pub struct World {
     /// The `ShulkerBoxBlockEntity` lid state of the level, by position, copied
     /// from the block entities after each tick: the collision queries read it
     /// (`ShulkerBoxBlockEntity.getBoundingBox`), as `moving_pistons` for pistons.
-    pub shulkers: FxHashMap<[i32; 3], crate::shulker_box::Shulker>,
+    pub shulkers: FxHashMap<[i32; 3], crate::shulker_box::Shulker>, // LOOKUP
 }
 /// `Level.isRaining` and `isThundering` compare interpolated float strengths to doubles.
 /// Use zero strengths for a level that cannot have weather.
@@ -234,30 +441,19 @@ pub fn weather_flags((rain, thunder): (f32, f32)) -> (bool, bool) {
     (f64::from(rain) > 0.2, f64::from(thunder) > 0.9)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Weather {
+/// The server-global weather timers and flags (`ServerLevelData`'s `WeatherData`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WeatherParams {
     pub clear_time: i32,
     pub rain_time: i32,
     pub thunder_time: i32,
     pub raining: bool,
     pub thundering: bool,
-    pub rain_level: (f32, f32),
-    pub thunder_level: (f32, f32),
 }
-impl Weather {
-    /// `MinecraftServer.getWeatherData` is shared; the Level interpolants are not.
-    pub fn copy_parameters_from(&mut self, weather: Self) {
-        self.clear_time = weather.clear_time;
-        self.rain_time = weather.rain_time;
-        self.thunder_time = weather.thunder_time;
-        self.raining = weather.raining;
-        self.thundering = weather.thundering;
-    }
-
+impl WeatherParams {
     /// The timers of `advanceWeatherCycle`, which run only while
     /// `advance_weather` is on.
-    pub fn tick_timers(&mut self, random: &mut sunrise_core::random::LegacyRandom) {
-        use sunrise_core::random::RandomSource;
+    pub fn tick_timers(&mut self, random: &mut impl sunrise_core::random::RandomSource) {
         let mut uniform =
             |min: i32, max: i32| min + random.next_int_bound(max - min + 1).unwrap_or(0);
         if self.clear_time > 0 {
@@ -289,15 +485,24 @@ impl Weather {
             }
         }
     }
+}
+
+/// One level's rain and thunder interpolants; the timers and flags are the server's `WeatherParams`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Weather {
+    pub rain_level: (f32, f32),
+    pub thunder_level: (f32, f32),
+}
+impl Weather {
     /// The rain and thunder level fade at the end of `advanceWeatherCycle`,
     /// which runs whatever `advance_weather` says, so `/weather` still shows.
-    pub fn tick_levels(&mut self) {
+    pub fn tick_levels(&mut self, params: &WeatherParams) {
         self.thunder_level.0 = self.thunder_level.1;
         self.thunder_level.1 =
-            (self.thunder_level.1 + if self.thundering { 0.01 } else { -0.01 }).clamp(0.0, 1.0);
+            (self.thunder_level.1 + if params.thundering { 0.01 } else { -0.01 }).clamp(0.0, 1.0);
         self.rain_level.0 = self.rain_level.1;
         self.rain_level.1 =
-            (self.rain_level.1 + if self.raining { 0.01 } else { -0.01 }).clamp(0.0, 1.0);
+            (self.rain_level.1 + if params.raining { 0.01 } else { -0.01 }).clamp(0.0, 1.0);
     }
     /// `Level.setRainLevel` and `Level.setThunderLevel`: clamp both strengths to
     /// `[0, 1]` and set both the previous and current interpolants.
@@ -311,9 +516,9 @@ impl Weather {
     /// The levels at their targets at once (rain 1 while it rains, else 0, and thunder the
     /// same), both halves, so the frame shows them at any partial tick: a frozen world under
     /// `SUNRISE_STILL`, which would otherwise have to run about a hundred ticks to fade them.
-    pub fn settle_levels(&mut self) {
+    pub fn settle_levels(&mut self, params: &WeatherParams) {
         let target = |on: bool| if on { 1.0 } else { 0.0 };
-        self.set_levels(target(self.raining), target(self.thundering));
+        self.set_levels(target(params.raining), target(params.thundering));
     }
     /// Level.getRainLevel / getThunderLevel (thunder scales with rain).
     pub fn levels(&self, partial: f32) -> (f32, f32) {
@@ -325,23 +530,23 @@ impl Weather {
     /// `ClientPacketListener.handleGameEvent`'s weather events, the player's level's or a viewed
     /// level's: START_RAINING (1), STOP_RAINING (2), RAIN_LEVEL_CHANGE (7) and
     /// THUNDER_LEVEL_CHANGE (8), with the event's `param`. Any other event is not the weather's.
-    pub fn game_event(&mut self, event: u8, param: f32) {
+    pub fn game_event(&mut self, params: &mut WeatherParams, event: u8, param: f32) {
         match event {
             1 => {
-                self.raining = true;
+                params.raining = true;
                 self.rain_level = (0.0, 0.0);
             }
             2 => {
-                self.raining = false;
+                params.raining = false;
                 self.rain_level = (1.0, 1.0);
             }
             7 => {
                 self.rain_level = (param, param);
-                self.raining = param > 0.0;
+                params.raining = param > 0.0;
             }
             8 => {
                 self.thunder_level = (param, param);
-                self.thundering = param > 0.0;
+                params.thundering = param > 0.0;
             }
             _ => {}
         }
@@ -359,7 +564,7 @@ impl World {
         )>,
     ) {
         if self.chunks.contains_key(&chunk) {
-            let incoming: FxHashSet<_> = entities.iter().map(|(pos, _)| *pos).collect();
+            let incoming: FxHashSet<_> = entities.iter().map(|(pos, _)| *pos).collect(); // LOOKUP
             crate::spans::time("unload_block_entities", || {
                 self.block_entities
                     .unload_column_where(chunk, |p| !incoming.contains(p));
@@ -381,8 +586,11 @@ impl World {
     }
     /// Queue ordinary NBT; transient transfer state is never decoded from it.
     pub fn queue_entity_nbt(&mut self, key: (i32, i32), tags: Vec<sunrise_core::nbt::Tag>) {
-        self.loaded_entities
-            .push((key, tags.into_iter().map(PendingEntity::from).collect()));
+        self.loaded_entities.push(LoadedEntityChunk {
+            key,
+            read_gen: EntityReadGen::NonDisk,
+            entities: tags.into_iter().map(PendingEntity::from).collect(),
+        });
     }
 
     pub fn new(air: BlockStateId, seed: i64) -> Self {
@@ -394,9 +602,8 @@ impl World {
             chunks: Default::default(),
             border: Default::default(),
             proto_light_support: Default::default(),
-            random: LevelRandom::for_level(LegacyRandom::new(seed)),
+            random: loan::Lendable::new(LevelRandom::for_level(LegacyRandom::new(seed))),
             revision: 0,
-            health_rules: HealthRules::default(),
             air,
             fast_lava: false,
             generator_type: None,
@@ -415,18 +622,14 @@ impl World {
             capability_generations: Default::default(),
             block_entities: Default::default(),
             carrier_fences: Default::default(),
-            carrier_data_existed_at_open: false,
             chest_openers: FxHashMap::default(),
             block_names: FxHashMap::default(),
-            watched: Vec::new(),
             watched_writes: Vec::new(),
             inhabited: FxHashMap::default(),
-            game_time: 0,
-            day_time: 1000,
-            end_clock: 0,
             weather: Weather::default(),
             block_log: None,
             block_log_held: Vec::new(),
+            pending_blocks: PendingBlockChanges::default(),
             connection_group_log: None,
             group_lifetime: None,
             path_writes: None,
@@ -545,6 +748,30 @@ impl World {
     pub fn chunk_at(&self, cx: i32, cz: i32) -> Option<&Chunk> {
         self.chunks.get(&(cx, cz)).map(Arc::as_ref)
     }
+    /// The revision of what the level's columns hold (blocks, light, biomes, saved extras).
+    #[inline]
+    pub fn content_revision(&self) -> u64 {
+        self.chunks.content_revision()
+    }
+    /// The revision of which of the level's columns are lit and surrounded.
+    #[inline]
+    pub fn readiness_revision(&self) -> u64 {
+        self.chunks.readiness_revision()
+    }
+    /// The column revisions, level shape and air state a reader caching column data compares.
+    #[inline]
+    pub fn read_domain_revisions(&self) -> WorldDomainRevisions {
+        WorldDomainRevisions {
+            chunks: self.chunks.domain_revisions(),
+            shape: self.shape,
+            air: self.air,
+        }
+    }
+    /// A borrowed reader that pins column `(cx, cz)` and looks its eight neighbours up once each.
+    #[inline]
+    pub fn chunk_cursor(&self, cx: i32, cz: i32) -> crate::chunk_cursor::ChunkCursor<'_> {
+        crate::chunk_cursor::ChunkCursor::new(self, cx, cz)
+    }
 
     /// The biome table index of the noise cell at a block (`ChunkAccess.getNoiseBiome`): a
     /// cell above or below the level reads its top or bottom cells, not the cells the chunks'
@@ -579,6 +806,38 @@ impl World {
     ) -> Option<u16> {
         let [qx, qy, qz] = zoom.quart_at_block(sunrise_core::position::BlockPos::new(x, y, z));
         self.noise_biome(qx << 2, qy << 2, qz << 2)
+    }
+    /// `LevelReader.getBiome` name (`None` when the selected cell's chunk is unloaded).
+    pub fn biome_name_at<'b>(
+        &self,
+        zoom: sunrise_core::biome::BiomeZoom,
+        biomes: &'b Biomes,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<&'b str> {
+        let biome = self.biome_at(zoom, x, y, z)?;
+        Some(&biomes.get(biome).name)
+    }
+    /// Zoomed biome name when loaded, or side-specific fallback when only the queried column is loaded.
+    pub fn biome_name_at_loaded_or<'b>(
+        &self,
+        zoom: sunrise_core::biome::BiomeZoom,
+        biomes: &'b Biomes,
+        x: i32,
+        y: i32,
+        z: i32,
+        client_plains_fallback: bool,
+    ) -> Option<&'b str> {
+        if let Some(name) = self.biome_name_at(zoom, biomes, x, y, z) {
+            return Some(name);
+        }
+        let queried = self.noise_biome(x, y, z)?;
+        if client_plains_fallback {
+            Some("minecraft:plains")
+        } else {
+            Some(&biomes.get(queried).name)
+        }
     }
     /// One above the highest block Y the level's chunks hold.
     pub fn top_y(&self) -> i32 {
@@ -814,10 +1073,21 @@ impl World {
         state: BlockStateId,
         notify: bool,
     ) -> crate::Result<()> {
+        self.set_watching(x, y, z, state, notify, &[])
+    }
+    /// `set_with_notification` that also records a write to a state `sculk_watched` marks in `watched_writes`.
+    pub fn set_watching(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        state: BlockStateId,
+        notify: bool,
+        sculk_watched: &[bool],
+    ) -> crate::Result<()> {
         let Some(chunk) = self.chunks.get_mut(&(x >> 4, z >> 4)) else {
             return Err("write outside resident chunks".into());
         };
-        let (min_y, sections) = (chunk.min_y(), chunk.sections.len() as i32);
         if chunk.section_index(y).is_none() {
             return Err("write outside world height".into());
         }
@@ -829,37 +1099,124 @@ impl World {
             {
                 self.invalidate_replaced_group((x, y, z));
             }
-            self.block_entities
-                .state_changed((x, y, z), previous, state.0);
-            let watches = |id: u32| self.watched.get(id as usize).copied().unwrap_or(false);
-            if watches(previous) || watches(state.0) {
-                self.watched_writes.push(((x, y, z), previous, state.0));
+            self.record_stored_write(
+                (x, y, z),
+                BlockStateId(previous),
+                state,
+                notify,
+                sculk_watched,
+            );
+        }
+        Ok(())
+    }
+    /// Start the network block log with nothing pending, as a level opens to players.
+    pub fn open_block_log(&mut self) {
+        self.block_log = Some(Vec::new());
+        self.pending_blocks = PendingBlockChanges::default();
+    }
+    /// Stop the network block log and drop what was pending, as the last player leaves.
+    pub fn close_block_log(&mut self) {
+        self.block_log = None;
+        self.pending_blocks = PendingBlockChanges::default();
+    }
+    /// A block change for the network that storage did not record (a notification): pending for its holder, the owner, and in the log once.
+    pub fn log_block_change(&mut self, pos: (i32, i32, i32)) {
+        if let Some(log) = &mut self.block_log {
+            if !log.contains(&pos) {
+                log.push(pos);
             }
-            self.revision = self.revision.wrapping_add(1);
-            if notify && let Some(log) = &mut self.block_log {
-                log.push((x, y, z));
-            }
-            if let Some(writes) = &mut self.path_writes {
-                writes.push(((x, y, z), previous, state.0));
-            }
-            self.modified.insert((x >> 4, z >> 4));
-            // The mesher reads a 3x3x3 neighbourhood for AO, and a connected texture's `above`
-            // test reads the cell two above a face's block, so a write marks the sections it
-            // can reach: this section, the one above only on its top layer, the one below on
-            // its bottom two layers, and a neighbour column only on a chunk
-            // border (the diagonal only where both borders meet).
-            self.mark_remesh_at(x, y, z, min_y, sections, true);
-            if self.chunks.get(&(x >> 4, z >> 4)).is_some_and(|c| c.lit) {
-                self.light_edits.push(((x, y, z), previous, state.0));
-            } else {
-                for dz in -1..=1 {
-                    for dx in -1..=1 {
-                        self.dirty_light.insert(((x >> 4) + dx, (z >> 4) + dz));
-                    }
+            self.pend_block_change(pos);
+        }
+    }
+    /// Queue `pos` on its holder's pending sets only, as a held change returns for the next send.
+    pub fn pend_block_change(&mut self, (x, y, z): (i32, i32, i32)) {
+        if let Some(chunk) = self.chunks.get(&(x >> 4, z >> 4)) {
+            let (min_section, sections) = (chunk.min_y() >> 4, chunk.sections.len());
+            self.pending_blocks
+                .blocks_changed(BlockPos::new(x, y, z), min_section, sections);
+        }
+    }
+    /// Captures the retiring sculk row's generation before replacement.
+    pub fn capture_watched_write(
+        &self,
+        pos: (i32, i32, i32),
+        old: u32,
+        new: u32,
+        old_watched: bool,
+    ) -> WatchedWrite {
+        WatchedWrite::from_retiring(
+            pos,
+            old,
+            new,
+            old_watched,
+            self.block_entities.get(&pos),
+            self.block_entities.generation(&pos),
+        )
+    }
+    /// The bookkeeping of a write storage already holds, without storing it again: metadata, save mark, remesh, light and watched writes.
+    pub fn record_stored_write(
+        &mut self,
+        pos: (i32, i32, i32),
+        previous: BlockStateId,
+        state: BlockStateId,
+        notify: bool,
+        sculk_watched: &[bool],
+    ) {
+        self.record_stored_write_with_entity_old(
+            pos,
+            previous,
+            state,
+            previous,
+            notify,
+            sculk_watched,
+        );
+    }
+    /// Like [`Self::record_stored_write`], passing `entity_old` as the prior block state for `block_entities.state_changed`.
+    pub fn record_stored_write_with_entity_old(
+        &mut self,
+        (x, y, z): (i32, i32, i32),
+        previous: BlockStateId,
+        state: BlockStateId,
+        entity_old: BlockStateId,
+        notify: bool,
+        sculk_watched: &[bool],
+    ) {
+        let Some(chunk) = self.chunks.get(&(x >> 4, z >> 4)) else {
+            return;
+        };
+        let (min_y, sections) = (chunk.min_y(), chunk.sections.len() as i32);
+        let (previous, state) = (previous.0, state.0);
+        self.block_entities
+            .state_changed((x, y, z), entity_old.0, state);
+        let watches = |id: u32| sculk_watched.get(id as usize).copied().unwrap_or(false);
+        if watches(previous) || watches(state) {
+            let watched = self.capture_watched_write((x, y, z), previous, state, watches(previous));
+            self.watched_writes.push(watched);
+        }
+        self.revision = self.revision.wrapping_add(1);
+        if notify && let Some(log) = &mut self.block_log {
+            log.push((x, y, z));
+            self.pending_blocks.blocks_changed(
+                BlockPos::new(x, y, z),
+                min_y >> 4,
+                sections as usize,
+            );
+        }
+        if let Some(writes) = &mut self.path_writes {
+            writes.push(((x, y, z), previous, state));
+        }
+        self.modified.insert((x >> 4, z >> 4));
+        // AO reads a 3x3x3 neighbourhood and connected textures two cells up, so every section the write reaches remeshes.
+        self.mark_remesh_at(x, y, z, min_y, sections, true);
+        if self.chunks.get(&(x >> 4, z >> 4)).is_some_and(|c| c.lit) {
+            self.light_edits.push(((x, y, z), previous, state));
+        } else {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    self.dirty_light.insert(((x >> 4) + dx, (z >> 4) + dz));
                 }
             }
         }
-        Ok(())
     }
     /// `getHeight(Heightmap.Types.WORLD_SURFACE, x, z)`: one above the highest
     /// block that isn't `air`, or the column's minimum Y (also where the chunk
@@ -885,8 +1242,18 @@ impl World {
     /// highest block where `blocks` (motion blocking or holding a fluid),
     /// or the column's minimum Y (also where the chunk isn't loaded).
     pub fn motion_blocking(&self, x: i32, z: i32, blocks: impl Fn(BlockStateId) -> bool) -> i32 {
-        let bottom = self.layout().min_y();
-        self.chunks.get(&(x >> 4, z >> 4)).map_or(bottom, |chunk| {
+        self.motion_blocking_with_chunk(x, z, self.chunk_at(x >> 4, z >> 4), blocks)
+    }
+    /// Reads MOTION_BLOCKING with the caller's lookup result for this column.
+    #[inline]
+    pub fn motion_blocking_with_chunk(
+        &self,
+        x: i32,
+        z: i32,
+        chunk: Option<&Chunk>,
+        blocks: impl Fn(BlockStateId) -> bool,
+    ) -> i32 {
+        chunk.map_or(self.layout().min_y(), |chunk| {
             chunk.motion_blocking(x & 15, z & 15, |v| blocks(BlockStateId(v)))
         })
     }
@@ -956,6 +1323,16 @@ impl World {
         &self,
         lo: [i32; 3],
         hi: [i32; 3],
+        matches: impl FnMut(BlockStateId) -> bool,
+    ) -> bool {
+        self.may_hold_with(lo, hi, |cx, cz| self.chunk_at(cx, cz), matches)
+    }
+    /// [`Self::may_hold`] with the caller's column lookup.
+    pub fn may_hold_with<'c>(
+        &self,
+        lo: [i32; 3],
+        hi: [i32; 3],
+        mut chunk_at: impl FnMut(i32, i32) -> Option<&'c Chunk>,
         mut matches: impl FnMut(BlockStateId) -> bool,
     ) -> bool {
         let layout = self.layout();
@@ -967,7 +1344,7 @@ impl World {
         let sections = (lo[1].max(bottom) - bottom) >> 4..=(hi[1].min(top) - bottom) >> 4;
         for cx in lo[0] >> 4..=hi[0] >> 4 {
             for cz in lo[2] >> 4..=hi[2] >> 4 {
-                let Some(chunk) = self.chunks.get(&(cx, cz)) else {
+                let Some(chunk) = chunk_at(cx, cz) else {
                     if matches(self.air) {
                         return true;
                     }
@@ -1170,8 +1547,8 @@ impl World {
         });
         let mut tag = tag.clone();
         if let Tag::Compound(map) = &mut tag {
-            map.remove(&"LootTable".into());
-            map.remove(&"LootTableSeed".into());
+            map.remove_str("LootTable");
+            map.remove_str("LootTableSeed");
         }
         self.with_chunk_extras(key, |extras| {
             let at = extras
@@ -1186,7 +1563,7 @@ impl World {
                                 source.insert("lock".into(), lock);
                             }
                             None => {
-                                source.remove(&"lock".into());
+                                source.remove_str("lock");
                             }
                         }
                     }
@@ -1312,8 +1689,7 @@ pub enum ChunkResend {
     WaitingLight { from_seq: u64 },
 }
 
-/// The game rules and difficulty a player's health reads (`Player.isInvulnerableTo`,
-/// natural regeneration), kept with the world they belong to.
+/// The game rules and difficulty a player's health reads, carried by `LevelData`.
 #[derive(Clone, Copy, Debug)]
 pub struct HealthRules {
     pub difficulty: sunrise_world::food::Difficulty,
@@ -1340,7 +1716,7 @@ impl Default for HealthRules {
 
 #[cfg(test)]
 mod tests {
-    use super::{DirtySections, Weather, World};
+    use super::{DirtySections, Weather, WeatherParams, World};
     use crate::chunk::{Chunk, MIN_Y, SECTIONS};
     use std::sync::Arc;
     use sunrise_world::registry::BlockStateId;
@@ -1453,19 +1829,22 @@ mod tests {
     /// targets at every partial tick, where a tick of fading would have moved them 0.01.
     #[test]
     fn settled_weather_shows_its_targets_at_any_partial_tick() {
-        let mut weather = Weather {
+        let mut params = WeatherParams {
             raining: true,
             thundering: true,
+            ..WeatherParams::default()
+        };
+        let mut weather = Weather {
             rain_level: (0.25, 0.26),
             ..Weather::default()
         };
-        weather.settle_levels();
+        weather.settle_levels(&params);
         for partial in [0.0, 0.37, 1.0] {
             assert_eq!(weather.levels(partial), (1.0, 1.0), "{partial}");
         }
-        weather.raining = false;
-        weather.thundering = false;
-        weather.settle_levels();
+        params.raining = false;
+        params.thundering = false;
+        weather.settle_levels(&params);
         assert_eq!(weather.levels(0.5), (0.0, 0.0));
     }
 
@@ -1598,6 +1977,55 @@ mod tests {
         assert_eq!(world.biome_at(zoom, 16, 64, 8), Some(1));
         assert_eq!(world.biome_at(zoom, 17, 64, 8), Some(2));
         assert_eq!(world.biome_at(zoom, 40, 64, 8), None);
+    }
+
+    /// `World::biome_name_at` reads the zoomed quart's biome and falls back cleanly when that column is absent.
+    #[test]
+    fn biome_name_at_names_the_biome_the_zoom_picks() {
+        use crate::biome::Biomes;
+        use serde_json::json;
+        use sunrise_core::biome::{BiomeZoom, obfuscate_seed};
+        let mut world = World::new(BlockStateId(0), 12345);
+        for (cx, biome) in [(0, 0), (1, 1)] {
+            let mut chunk = Chunk::empty(cx, 0);
+            for qy in 0..SECTIONS as i32 * 4 {
+                for qz in 0..4 {
+                    for qx in 0..4 {
+                        chunk.set_biome_cell(qx, qy, qz, biome);
+                    }
+                }
+            }
+            world.chunks.insert((cx, 0), Arc::new(chunk));
+        }
+        let biomes = Biomes::from_jsons(&[
+            ("minecraft:plains", json!({})),
+            ("minecraft:desert", json!({})),
+        ]);
+        let zoom = BiomeZoom::new(obfuscate_seed(12345));
+        assert_eq!(
+            world.biome_name_at(zoom, &biomes, 16, 64, 8),
+            Some("minecraft:plains")
+        );
+        assert_eq!(
+            world.biome_name_at(zoom, &biomes, 17, 64, 8),
+            Some("minecraft:desert")
+        );
+        assert_eq!(world.biome_name_at(zoom, &biomes, 40, 64, 8), None);
+        // With winning chunk (0, 0) absent and queried chunk (1, 0) present, side fallbacks apply.
+        world.chunks.remove(&(0, 0));
+        assert_eq!(world.biome_name_at(zoom, &biomes, 16, 64, 8), None);
+        assert_eq!(
+            world.biome_name_at_loaded_or(zoom, &biomes, 16, 64, 8, true),
+            Some("minecraft:plains")
+        );
+        assert_eq!(
+            world.biome_name_at_loaded_or(zoom, &biomes, 16, 64, 8, false),
+            Some("minecraft:desert")
+        );
+        assert_eq!(
+            world.biome_name_at_loaded_or(zoom, &biomes, 40, 64, 8, true),
+            None
+        );
     }
 
     /// A box misses a state only where no section it reaches lists it, and

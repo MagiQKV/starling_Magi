@@ -1,14 +1,9 @@
-//! Stock resource handlers and transfer helpers, following NeoForge's `ResourceHandlerUtil`.
-//! Writes and probes take `Some(tx)` for the innermost open transaction or `None` to open a root.
-//! Passing a context that does not match the host's innermost open transaction (including `None`
-//! while a transaction is open) returns `TransactionError::InvalidContext` before consulting
-//! handlers. Probes always roll back. A scope that cannot open is `Unavailable`; a rollback at
-//! requested commit is `CommitRefused`. Neither is a zero transfer or a failed match.
+//! Stock resource handlers and `ResourceHandlerUtil`-style transfer helpers: `Some(tx)`/`None` transaction-checked writes and rollback probes, with read-only `(&dyn Host, &R)` filters.
 use crate::content::resource::{
     advance_transfer_index, checked_transfer, in_turn, insert_candidate, uniform_slots_end,
 };
 use crate::{
-    Capability, HostTransaction, Overanswered, ResourceHandler, ServerHost, StorageSlot,
+    Capability, Host, HostTransaction, Overanswered, ResourceHandler, ServerHost, StorageSlot,
     TransactionContext, TransactionError,
 };
 use std::ops::Range;
@@ -751,15 +746,11 @@ fn try_insert_stacking<R>(
     Ok(done)
 }
 
-/// Takes up to `amount` of the first extractable resource `filter` accepts. A positive amount
-/// opens a rollback probe before scanning, even if nothing matches. An overanswer aborts the
-/// extraction. Pass `Some(tx)` for the innermost open transaction or `None` to open a root.
-/// A scope refusal is an error, not `Ok(None)`. Passing a context that does not match the host's
-/// innermost transaction (including `None` while one is open) returns `InvalidContext`.
+/// Extracts up to `amount` of the first extractable resource accepted by `filter(&dyn Host, &R)` under `tx` (`Some(tx)` or `None` for a root), returning `Err` on context mismatch, scope refusal, or overanswer.
 pub fn extract_first<R>(
     host: &mut dyn ServerHost,
     handler: &dyn ResourceHandler<R>,
-    filter: impl Fn(&R) -> bool,
+    filter: impl Fn(&dyn Host, &R) -> bool,
     amount: u32,
     tx: Option<&TransactionContext>,
 ) -> Result<Option<(R, u32)>, TransactionError<Overanswered>> {
@@ -791,15 +782,11 @@ pub fn extract_first<R>(
     }
 }
 
-/// The first resource `filter` accepts that can be extracted. One rollback scope covers
-/// the whole scan, including all writes made by earlier attempts. Pass `Some(tx)` for the
-/// innermost open transaction or `None` to probe at the root. A mismatch returns
-/// `TransactionError::InvalidContext` without opening the scan.
-/// Returns `Ok(None)` if nothing matched, or `Err` for refusal or an overanswer.
+/// Probes in one rollback scope under `tx` for the first extractable resource accepted by `filter(&dyn Host, &R)`, returning `Err` on context mismatch, scope refusal, or overanswer.
 pub fn find_extractable_resource<R>(
     host: &mut dyn ServerHost,
     handler: &dyn ResourceHandler<R>,
-    filter: impl Fn(&R) -> bool,
+    filter: impl Fn(&dyn Host, &R) -> bool,
     tx: Option<&TransactionContext>,
 ) -> Result<Option<R>, TransactionError<Overanswered>> {
     if !host.transaction_matches(tx) {
@@ -811,12 +798,12 @@ pub fn find_extractable_resource<R>(
 fn probe_extractable<R>(
     host: &mut dyn ServerHost,
     handler: &dyn ResourceHandler<R>,
-    filter: impl Fn(&R) -> bool,
+    filter: impl Fn(&dyn Host, &R) -> bool,
 ) -> Result<Option<R>, TransactionError<Overanswered>> {
     let probe: Result<std::convert::Infallible, _> = host.transaction(|host, tx| {
         let mut indices = 0..handler.size(host);
         while let Some(index) = advance_transfer_index(handler, host, &mut indices, None) {
-            let Some(resource) = handler.resource(host, index).filter(|r| filter(r)) else {
+            let Some(resource) = handler.resource(host, index).filter(|r| filter(&*host, r)) else {
                 continue;
             };
             let Ok(amount) = u32::try_from(handler.amount_int(host, index)) else {
@@ -856,7 +843,7 @@ impl<'a, R> From<&'a Capability<dyn ResourceHandler<R>>> for Attributed<'a, R> {
     fn from(capability: &'a Capability<dyn ResourceHandler<R>>) -> Self {
         Self {
             handler: capability,
-            owner: Some(capability.owner.unwrap_or("the game")),
+            owner: Some(capability.owner_str()),
         }
     }
 }
@@ -897,22 +884,12 @@ impl<R> Attributed<'_, R> {
     }
 }
 
-/// Moves up to `max` of the resources `filter` accepts, in index order. The helper probes what
-/// it can extract, rolls the probe back, inserts, then extracts exactly what went in. A step
-/// that cannot extract that exact amount rolls back. `TransactionError::Aborted(Overanswered)` rolls back the entire
-/// move, even if the caller catches the error and commits the enclosing transaction. Pass a
-/// capability reference to retain its provider in the error, or a `&dyn ResourceHandler<R>`
-/// for a directly composed handler.
-///
-/// Pass `Some(tx)` to run under the innermost open transaction, or `None` to open a root.
-/// A mismatch returns `TransactionError::InvalidContext`. With a valid context, a zero
-/// request returns zero without opening any scope. Each source index is visited once,
-/// probing up to the still-requested amount.
+/// Moves up to `max` of resources accepted by `filter(&dyn Host, &R)` in index order under `tx` (probe-insert-extract, rolling back the whole call on overanswer; pass capabilities for attribution).
 pub fn move_resources<'a, R: 'a>(
     host: &mut dyn ServerHost,
     from: impl Into<Attributed<'a, R>>,
     to: impl Into<Attributed<'a, R>>,
-    filter: impl Fn(&R) -> bool,
+    filter: impl Fn(&dyn Host, &R) -> bool,
     max: u32,
     tx: Option<&TransactionContext>,
 ) -> Result<u32, TransactionError<Overanswered>> {
@@ -927,7 +904,7 @@ pub fn move_resources_stacking<'a, R: 'a>(
     host: &mut dyn ServerHost,
     from: impl Into<Attributed<'a, R>>,
     to: impl Into<Attributed<'a, R>>,
-    filter: impl Fn(&R) -> bool,
+    filter: impl Fn(&dyn Host, &R) -> bool,
     max: u32,
     tx: Option<&TransactionContext>,
 ) -> Result<u32, TransactionError<Overanswered>> {
@@ -940,7 +917,7 @@ pub fn move_resources_stacking<'a, R: 'a>(
 fn move_resources_by<R>(
     host: &mut dyn ServerHost,
     from: Attributed<'_, R>,
-    filter: impl Fn(&R) -> bool,
+    filter: impl Fn(&dyn Host, &R) -> bool,
     max: u32,
     tx: Option<&TransactionContext>,
     insert: impl Fn(
@@ -957,7 +934,11 @@ fn move_resources_by<R>(
             let Some(index) = advance_transfer_index(from.handler, host, &mut indices, None) else {
                 break;
             };
-            let Some(resource) = from.handler.resource(host, index).filter(|r| filter(r)) else {
+            let Some(resource) = from
+                .handler
+                .resource(host, index)
+                .filter(|r| filter(&*host, r))
+            else {
                 continue;
             };
             moved += move_slot(host, &from, (index, &resource), max - moved, false, &insert)?;
@@ -972,7 +953,7 @@ pub fn move_first<'a, R: PartialEq + 'a>(
     host: &mut dyn ServerHost,
     from: impl Into<Attributed<'a, R>>,
     to: impl Into<Attributed<'a, R>>,
-    filter: impl Fn(&R) -> bool,
+    filter: impl Fn(&dyn Host, &R) -> bool,
     max: u32,
     tx: Option<&TransactionContext>,
 ) -> Result<Option<(R, u32)>, TransactionError<Overanswered>> {
@@ -987,7 +968,7 @@ pub fn move_first_stacking<'a, R: PartialEq + 'a>(
     host: &mut dyn ServerHost,
     from: impl Into<Attributed<'a, R>>,
     to: impl Into<Attributed<'a, R>>,
-    filter: impl Fn(&R) -> bool,
+    filter: impl Fn(&dyn Host, &R) -> bool,
     max: u32,
     tx: Option<&TransactionContext>,
 ) -> Result<Option<(R, u32)>, TransactionError<Overanswered>> {
@@ -1000,7 +981,7 @@ pub fn move_first_stacking<'a, R: PartialEq + 'a>(
 fn move_first_by<R: PartialEq>(
     host: &mut dyn ServerHost,
     from: Attributed<'_, R>,
-    filter: impl Fn(&R) -> bool,
+    filter: impl Fn(&dyn Host, &R) -> bool,
     max: u32,
     tx: Option<&TransactionContext>,
     insert: impl Fn(
@@ -1023,7 +1004,7 @@ fn move_first_by<R: PartialEq>(
             };
             if !selected
                 .as_ref()
-                .map_or_else(|| filter(&resource), |r| r == &resource)
+                .map_or_else(|| filter(&*host, &resource), |r| r == &resource)
             {
                 continue;
             }

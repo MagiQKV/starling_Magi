@@ -18,7 +18,11 @@ enum Action {
 }
 impl crate::game::ServerGame<'_> {
     /// Run the permission-3 profiler command and reply only to its originating sender.
-    pub(in crate::game::server_side) fn cmd_modprofile(&mut self, id: &str) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_modprofile(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+    ) -> R<i32> {
         let action = match id {
             "modprofile.start" => Action::Start,
             "modprofile.stop" => Action::Stop,
@@ -34,7 +38,7 @@ impl crate::game::ServerGame<'_> {
                 .unwrap_or(Path::new(".")),
         )?;
         for line in lines {
-            self.feedback_unbroadcast(line);
+            self.feedback_unbroadcast(lp, line);
         }
         Ok(1)
     }

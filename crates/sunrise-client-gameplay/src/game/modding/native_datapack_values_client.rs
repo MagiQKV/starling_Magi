@@ -87,17 +87,19 @@ impl<'g> DatapackValuesSide<'g> for ClientGame<'g> {
 
     fn is_datapack_block_unobstructed(
         &self,
+        lp: &crate::game::ClientTurn,
         level: LevelRef,
         world: &World,
         position: [i32; 3],
     ) -> Result<bool, PlacementQueryError> {
         let (cell, mut obstructs) = datapack_cell_and_blocker(position);
-        let is_active = std::ptr::eq(world, &self.common.world);
+        let is_active = std::ptr::eq(world, &lp.common.lv.world);
 
         if is_active
-            && !self.common.spectator()
-            && self
+            && !self.common.spectator(&lp.common)
+            && lp
                 .common
+                .pl
                 .player
                 .as_ref()
                 .is_some_and(|p| obstructs(p.bounds()))
@@ -108,14 +110,15 @@ impl<'g> DatapackValuesSide<'g> for ClientGame<'g> {
         if is_active {
             let remote = self.client.remote.as_ref();
             return datapack_active_world_entities_unobstructed(
+                lp,
                 self,
                 level,
                 cell,
                 obstructs,
-                |mob| {
+                |entity, mob| {
                     &*mob.kind.id == "minecraft:player"
                         && remote.is_some_and(|r| {
-                            r.remote_player_info_game_mode(mob.core.id as i32) == Some(3)
+                            r.remote_player_info_game_mode(entity.wire_id()) == Some(3)
                         })
                 },
             );
@@ -150,6 +153,7 @@ impl ClientGame<'_> {
         let mut decoder = VanillaValueTableBuilder::new(
             self.common.pack.assets.registry,
             self.common.res.behaviours(),
+            &self.common.ui.registries,
             &block_tags,
             &fluid_tags,
             &biome_names,
@@ -226,7 +230,7 @@ impl ClientGame<'_> {
         else {
             return Ok(None);
         };
-        let mut resources = BTreeMap::new();
+        let mut resources = BTreeMap::new(); // LOOKUP
         let mut builtin_bundle: Option<Option<serde_json::Map<String, serde_json::Value>>> = None;
         for (name, data) in entries {
             if let Some(tag) = data {
@@ -310,21 +314,23 @@ impl ClientGame<'_> {
 
     pub(in crate::game) fn datapack_block_state_provider_state(
         &self,
+        lp: &crate::game::ClientTurn,
         value: BlockStateProviderValue,
         level: LevelRef,
         random: &mut dyn ModRandomSource,
         pos: [i32; 3],
     ) -> Result<BlockState, DatapackValueError> {
-        GameDatapackValues::datapack_block_state_provider_state(self, value, level, random, pos)
+        GameDatapackValues::datapack_block_state_provider_state(self, lp, value, level, random, pos)
     }
 
     pub(in crate::game) fn datapack_block_predicate_test(
         &self,
+        lp: &crate::game::ClientTurn,
         value: BlockPredicateValue,
         level: LevelRef,
         pos: [i32; 3],
     ) -> Result<bool, DatapackValueError> {
-        GameDatapackValues::datapack_block_predicate_test(self, value, level, pos)
+        GameDatapackValues::datapack_block_predicate_test(self, lp, value, level, pos)
     }
 
     pub(in crate::game) fn datapack_holder_set_contains(

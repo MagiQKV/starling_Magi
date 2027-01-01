@@ -14,6 +14,7 @@ use crate::{
 use mod_api::{BlockSoundCause, BlockSoundType, SoundEventKey};
 use serde_json::Value;
 use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 use sunrise_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
 #[path = "data/cache.rs"]
 mod cache;
@@ -265,6 +266,8 @@ pub struct BlockData {
     /// A content block opts into base VegetationBlock survival instead of its
     /// template's survival. The loader leaves native vegetation chains alone.
     pub(super) declared_vegetation: bool,
+    /// Explicit block-wide `redstone_conductor` override for state-only queries.
+    pub(super) declared_redstone_conductor: Option<bool>,
 }
 impl BlockData {
     pub fn is(&self, class: Class) -> bool {
@@ -450,7 +453,7 @@ macro_rules! tags {
         #[derive(Clone, Debug, Default)]
         pub struct Tags { $(pub $field: Arc<BlockSet>,)* }
         impl Tags {
-            pub(super) fn resolve(all: &HashMap<String, Arc<BlockSet>>) -> Self {
+            pub(super) fn resolve(all: &FxHashMap<String, Arc<BlockSet>>) -> Self {
                 Self { $($field: all.get(concat!("minecraft:", $name)).cloned().unwrap_or_default(),)* }
             }
         }
@@ -647,14 +650,14 @@ fn read_json(path: &Path) -> io::Result<Value> {
     serde_json::from_slice(&fs::read(path)?).map_err(|e| invalid(e.to_string()))
 }
 
-fn interned(cache: &mut HashMap<String, Arc<str>>, text: &str) -> Arc<str> {
+fn interned(cache: &mut FxHashMap<String, Arc<str>>, text: &str) -> Arc<str> {
     cache
         .entry(text.to_owned())
         .or_insert_with(|| Arc::from(text))
         .clone()
 }
 
-fn set_type(value: &Value, cache: &mut HashMap<String, Arc<str>>) -> Option<SetType> {
+fn set_type(value: &Value, cache: &mut FxHashMap<String, Arc<str>>) -> Option<SetType> {
     let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
     Some(SetType {
         name: value.get("name")?.as_str()?.into(),
@@ -806,7 +809,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .map_err(|e| invalid(e.to_string()))?;
     }
     let built = definitions.bind(|name, _| table.block_by_name(name).map(|_| name.to_owned()));
-    let mut all_tags = HashMap::new();
+    let mut all_tags = FxHashMap::default(); // LOOKUP
     for (name, members) in &built.tags {
         let mut set = BlockSet::with_capacity(table.block_count());
         for member in members {
@@ -849,10 +852,11 @@ fn build_with_gameplay<G: GameplayStateSource>(
         .collect::<io::Result<Vec<_>>>()?;
 
     let fluid_tags = load_fluid_tags(root)?;
+    let item_axes = load_item_axes(root)?;
 
     // Per-state facts.
     let mut facts = Vec::with_capacity(table.state_count());
-    let mut sound_keys: HashMap<String, SoundEventKey> = HashMap::new();
+    let mut sound_keys: FxHashMap<String, SoundEventKey> = FxHashMap::default(); // LOOKUP
     let mut resolve_sound = |name: &str| {
         if let Some(key) = sound_keys.get(name) {
             return Ok(key.clone());
@@ -937,7 +941,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .and_then(Value::as_i64)
             .unwrap_or(0) as i32
     };
-    let mut strings = HashMap::new();
+    let mut strings: FxHashMap<String, Arc<str>> = FxHashMap::default(); // LOOKUP
     let mut blocks = Vec::with_capacity(table.block_count());
     for (index, json) in blocks_json.iter().enumerate() {
         let block = BlockId(index as u16);
@@ -985,7 +989,8 @@ fn build_with_gameplay<G: GameplayStateSource>(
             None => field("type").and_then(|t| set_type(t, &mut strings)),
         }
         .map(Arc::new);
-        let text = |value: Option<&Value>, strings: &mut HashMap<String, Arc<str>>| {
+        // LOOKUP
+        let text = |value: Option<&Value>, strings: &mut FxHashMap<String, Arc<str>>| {
             value.and_then(Value::as_str).map(|s| interned(strings, s))
         };
         let mut gate_sounds = |key: &str, vanilla: &str| {
@@ -1043,6 +1048,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             classes,
             declared_vegetation: json["declared_vegetation"].as_bool() == Some(true)
                 && !classes.contains(Class::Vegetation),
+            declared_redstone_conductor: json["declared_redstone_conductor"].as_bool(),
             interfaces,
             set_type,
             gate_open,
@@ -1090,7 +1096,8 @@ fn build_with_gameplay<G: GameplayStateSource>(
     }
 
     // Item bindings.
-    let mut items = HashMap::new();
+    let mut items = FxHashMap::default(); // LOOKUP
+    // ORDER-FREE: keyed inserts from unique JSON object keys
     for (item, binding) in behaviour["items"]
         .as_object()
         .ok_or_else(|| fail("missing item bindings"))?
@@ -1148,7 +1155,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
 
     let potted_by_content = potted_by_content(&blocks, &table);
     let liquid_blocks = FluidBlockBindings::new(registry)?;
-    let mut dynamic = HashMap::new();
+    let mut dynamic = FxHashMap::default(); // LOOKUP
     for (id, fact) in facts.iter().enumerate() {
         if fact.shape < 0 {
             let state = BlockStateId(id as u32);
@@ -1164,6 +1171,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         props,
         named,
         tags,
+        item_axes,
         all_tags,
         facts,
         shapes,
@@ -1187,9 +1195,9 @@ fn build_with_gameplay<G: GameplayStateSource>(
 pub(super) fn potted_by_content(
     blocks: &[BlockData],
     table: &StateTable,
-) -> HashMap<BlockId, BlockId> {
+) -> FxHashMap<BlockId, BlockId> {
     let air = table.block_by_name("minecraft:air");
-    let mut map = HashMap::new();
+    let mut map = FxHashMap::default(); // LOOKUP
     for (index, block) in blocks.iter().enumerate() {
         if block.is(Class::FlowerPot)
             && let Some(potted) = block.link
@@ -1265,6 +1273,19 @@ fn load_fluid_tags(root: &Path) -> io::Result<FluidTags> {
     })
 }
 
+/// Members of the `minecraft:axes` item tag, the items that skip a copper statue's pose change.
+fn load_item_axes(root: &Path) -> io::Result<Arc<FxHashSet<String>>> {
+    let mut bound =
+        crate::tag_layers::load(root, "item", &crate::loot::PackOverlay::NONE, |_| true)?;
+    Ok(Arc::new(
+        bound
+            .remove("minecraft:axes")
+            .into_iter()
+            .flatten()
+            .collect(),
+    ))
+}
+
 /// Minimal in-memory behaviour tables for an unsupported plant carried by a piston.
 #[cfg(test)]
 pub(super) fn inert_support_fixture() -> Behaviours {
@@ -1334,6 +1355,7 @@ pub(super) fn inert_support_fixture() -> Behaviours {
                 item: "".into(),
                 dynamic_shape: false,
                 declared_vegetation: false,
+                declared_redstone_conductor: None,
             }
         })
         .collect();
@@ -1369,17 +1391,18 @@ pub(super) fn inert_support_fixture() -> Behaviours {
         props,
         named,
         tags: Tags::default(),
-        all_tags: HashMap::new(),
+        item_axes: Arc::default(),
+        all_tags: FxHashMap::default(),
         facts,
         shapes: Vec::new(),
         shape_info: Vec::new(),
         fluid_tags: FluidTags::default(),
         fluid_definitions: HashMap::new(),
         blocks,
-        items: HashMap::new(),
-        potted_by_content: HashMap::new(),
+        items: FxHashMap::default(),
+        potted_by_content: FxHashMap::default(),
         liquid_blocks: FluidBlockBindings::new(&registry).unwrap(),
-        dynamic: HashMap::new(),
+        dynamic: FxHashMap::default(),
         occlusion_cache: Default::default(),
         growth: Default::default(),
         block_maps: Default::default(),
@@ -1490,6 +1513,7 @@ pub(super) fn can_place_fixture() -> (BlockRegistry, Behaviours) {
                 item,
                 dynamic_shape: false,
                 declared_vegetation: false,
+                declared_redstone_conductor: None,
             }
         })
         .collect();
@@ -1532,17 +1556,18 @@ pub(super) fn can_place_fixture() -> (BlockRegistry, Behaviours) {
         props,
         named,
         tags: Tags::default(),
-        all_tags: HashMap::new(),
+        item_axes: Arc::default(),
+        all_tags: FxHashMap::default(),
         facts,
         shapes: Vec::new(),
         shape_info: Vec::new(),
         fluid_tags: FluidTags::default(),
         fluid_definitions: HashMap::new(),
         blocks,
-        items: HashMap::new(),
-        potted_by_content: HashMap::new(),
+        items: FxHashMap::default(),
+        potted_by_content: FxHashMap::default(),
         liquid_blocks,
-        dynamic: HashMap::new(),
+        dynamic: FxHashMap::default(),
         occlusion_cache: Default::default(),
         growth: Default::default(),
         block_maps: Default::default(),
@@ -1631,5 +1656,258 @@ mod fluid_tag_tests {
         assert_eq!(tags.supports_lily_pad, 8);
         assert_eq!(tags.bubble_column_can_occupy, 4);
         assert_eq!(tags.supports_sugar_cane_adjacently, 0);
+    }
+
+    /// Decoded `Behaviours` honours an explicit `declared_redstone_conductor` override before shulker-box and error checks.
+    #[test]
+    fn declared_redstone_conductor_overrides_shulker_box_and_error_flags() {
+        use serde_json::{Map, json};
+        use sunrise_core::nbt::{Compound, JavaString, Limits, NamedTag, Tag, write_named};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("data/minecraft/tags/fluid")).unwrap();
+        fs::write(root.join("block-tags.json"), b"{}").unwrap();
+
+        let extra = [
+            "minecraft:shulker_box",
+            "test:shulker_false",
+            "test:shulker_true",
+            "test:error_false",
+            "test:error_unset",
+        ];
+        let mut facts_states = Vec::new();
+        let mut defaults = Map::new();
+        let mut blocks_json = Vec::new();
+        let mut behaviour_states = Vec::new();
+        let mut gameplay_states = Vec::new();
+        let mut nbt_states = Vec::new();
+
+        for &name in Named::TEST_NAMES.iter().chain(&extra) {
+            if defaults.contains_key(name) {
+                continue;
+            }
+            defaults.insert(name.into(), json!(facts_states.len()));
+            let mut block_entry = json!({
+                "name": name,
+                "class": if matches!(name, "minecraft:shulker_box" | "test:shulker_false" | "test:shulker_true") {
+                    json!(["ShulkerBoxBlock", "Block"])
+                } else {
+                    json!(["Block"])
+                },
+                "interfaces": [],
+                "fields": {},
+            });
+            if name == "test:shulker_false" || name == "test:error_false" {
+                block_entry["declared_redstone_conductor"] = json!(false);
+            } else if name == "test:shulker_true" {
+                block_entry["declared_redstone_conductor"] = json!(true);
+            }
+            blocks_json.push(block_entry);
+
+            let push_state = |state_flags: u32,
+                              level_prop: Option<u8>,
+                              facts_states: &mut Vec<Value>,
+                              behaviour_states: &mut Vec<Value>,
+                              gameplay_states: &mut Vec<Value>,
+                              nbt_states: &mut Vec<Tag>| {
+                let mut entry = Compound::new();
+                entry.insert(JavaString::from("id"), Tag::String(name.into()));
+                if let Some(level) = level_prop {
+                    let level_str = level.to_string();
+                    let mut props = Compound::new();
+                    props.insert(
+                        JavaString::from("level"),
+                        Tag::String(level_str.as_str().into()),
+                    );
+                    entry.insert(JavaString::from("properties"), Tag::Compound(props));
+                    facts_states.push(json!([name, false, false, "", {
+                        "id": name, "properties": {"level": level_str}
+                    }]));
+                } else {
+                    facts_states.push(json!([name, false, false, "", name]));
+                }
+                nbt_states.push(Tag::Compound(entry));
+                behaviour_states.push(json!([0, state_flags, 0, 0, false, 0, 0, 0, "HARP"]));
+                gameplay_states.push(json!({
+                    "emission": 0,
+                    "dampening": 0,
+                    "hardness": 0.0,
+                    "push": "NORMAL",
+                    "sound": {"place": {"id": ""}, "volume": 1.0, "pitch": 1.0},
+                }));
+            };
+
+            if matches!(name, "minecraft:water" | "minecraft:lava") {
+                for level in 0..16 {
+                    push_state(
+                        0,
+                        Some(level),
+                        &mut facts_states,
+                        &mut behaviour_states,
+                        &mut gameplay_states,
+                        &mut nbt_states,
+                    );
+                }
+            } else {
+                let flags = match name {
+                    "minecraft:shulker_box" => state_flags::CONDUCTOR,
+                    "test:shulker_false" => state_flags::CONDUCTOR_ERROR,
+                    "test:shulker_true" => state_flags::CONDUCTOR,
+                    "test:error_false" => state_flags::CONDUCTOR_ERROR,
+                    "test:error_unset" => state_flags::CONDUCTOR_ERROR,
+                    _ => 0,
+                };
+                push_state(
+                    flags,
+                    None,
+                    &mut facts_states,
+                    &mut behaviour_states,
+                    &mut gameplay_states,
+                    &mut nbt_states,
+                );
+            }
+        }
+
+        let facts_doc = json!({"defaults": defaults, "states": facts_states});
+        fs::write(
+            root.join("facts.json"),
+            serde_json::to_vec(&facts_doc).unwrap(),
+        )
+        .unwrap();
+        let behaviour_doc = json!({
+            "blocks": blocks_json,
+            "states": behaviour_states,
+            "fluids": [
+                "minecraft:empty",
+                "minecraft:flowing_water",
+                "minecraft:water",
+                "minecraft:flowing_lava",
+                "minecraft:lava",
+            ],
+            "fluid_state_definitions": {
+                "minecraft:empty": {"properties": {}, "default": {"id": "minecraft:empty"}},
+                "minecraft:flowing_water": {
+                    "properties": {"falling": ["false", "true"], "level": ["1","2","3","4","5","6","7","8"]},
+                    "default": {"id": "minecraft:flowing_water", "properties": {"falling": "false", "level": "8"}}
+                },
+                "minecraft:water": {
+                    "properties": {"falling": ["false", "true"]},
+                    "default": {"id": "minecraft:water", "properties": {"falling": "false"}}
+                },
+                "minecraft:flowing_lava": {
+                    "properties": {"falling": ["false", "true"], "level": ["1","2","3","4","5","6","7","8"]},
+                    "default": {"id": "minecraft:flowing_lava", "properties": {"falling": "false", "level": "8"}}
+                },
+                "minecraft:lava": {
+                    "properties": {"falling": ["false", "true"]},
+                    "default": {"id": "minecraft:lava", "properties": {"falling": "false"}}
+                }
+            },
+            "items": {},
+            "fire": {"burnOdds": {}, "igniteOdds": {}},
+        });
+        fs::write(
+            root.join("block-behaviours.json"),
+            serde_json::to_vec(&behaviour_doc).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("gameplay-facts.json"),
+            serde_json::to_vec(&json!({"states": gameplay_states})).unwrap(),
+        )
+        .unwrap();
+
+        let empty = VoxelShape::empty();
+        let mut empty_shape = Compound::new();
+        empty_shape.insert(JavaString::from("canonical"), Tag::Byte(1));
+        for (name, axis) in [
+            ("x", sunrise_core::geometry::Axis::X),
+            ("y", sunrise_core::geometry::Axis::Y),
+            ("z", sunrise_core::geometry::Axis::Z),
+        ] {
+            empty_shape.insert(
+                JavaString::from(name),
+                Tag::LongArray(
+                    empty
+                        .coordinates(axis)
+                        .iter()
+                        .map(|v| v.to_bits() as i64)
+                        .collect(),
+                ),
+            );
+        }
+        empty_shape.insert(JavaString::from("occupied"), Tag::ByteArray(Vec::new()));
+        let axes = empty.cube_coordinate_axes();
+        let cube_axes = i8::from(axes[0]) | (i8::from(axes[1]) << 1) | (i8::from(axes[2]) << 2);
+        empty_shape.insert(JavaString::from("cube_axes"), Tag::Byte(cube_axes));
+        empty_shape.insert(
+            JavaString::from("discrete_min"),
+            Tag::IntArray(vec![0, 0, 0]),
+        );
+        empty_shape.insert(
+            JavaString::from("discrete_max"),
+            Tag::IntArray(vec![0, 0, 0]),
+        );
+        empty_shape.insert(
+            JavaString::from("cube"),
+            Tag::Byte(i8::from(empty.is_cube())),
+        );
+
+        let mut collision_root = Compound::new();
+        collision_root.insert(
+            JavaString::from("DataVersion"),
+            Tag::Int(sunrise_core::version::DATA_VERSION),
+        );
+        collision_root.insert(
+            JavaString::from("shapes"),
+            Tag::List(vec![Tag::Compound(empty_shape)]),
+        );
+        collision_root.insert(
+            JavaString::from("cached_shapes"),
+            Tag::IntArray(vec![0; nbt_states.len()]),
+        );
+        collision_root.insert(JavaString::from("states"), Tag::List(nbt_states));
+        let nbt_bytes = write_named(
+            &NamedTag {
+                name: JavaString::from(""),
+                tag: Tag::Compound(collision_root),
+            },
+            Limits::tables(),
+        )
+        .unwrap();
+        fs::write(root.join("cached-collision.nbt"), nbt_bytes).unwrap();
+
+        let registry = load_registry(root).unwrap();
+        let cold = load_uncached(&registry, root).unwrap();
+        let cache = cache::Cache::new(root.join("cache"));
+        cache.write(&registry, root, &cold).unwrap();
+        let warm = cache.load(&registry, root).expect("warm cache hit");
+
+        for behaviours in [&cold, &warm] {
+            let shulker = registry.default_state("minecraft:shulker_box").unwrap();
+            let shulker_false = registry.default_state("test:shulker_false").unwrap();
+            let shulker_true = registry.default_state("test:shulker_true").unwrap();
+            let error_false = registry.default_state("test:error_false").unwrap();
+            let error_unset = registry.default_state("test:error_unset").unwrap();
+
+            assert_eq!(behaviours.state_redstone_conductor(shulker), None);
+            assert_eq!(
+                behaviours.state_redstone_conductor(shulker_false),
+                Some(false)
+            );
+            assert!(!behaviours.is_redstone_conductor(shulker_false));
+            assert_eq!(
+                behaviours.state_redstone_conductor(shulker_true),
+                Some(true)
+            );
+            assert!(behaviours.is_redstone_conductor(shulker_true));
+            assert_eq!(
+                behaviours.state_redstone_conductor(error_false),
+                Some(false)
+            );
+            assert!(!behaviours.is_redstone_conductor(error_false));
+            assert_eq!(behaviours.state_redstone_conductor(error_unset), None);
+        }
     }
 }

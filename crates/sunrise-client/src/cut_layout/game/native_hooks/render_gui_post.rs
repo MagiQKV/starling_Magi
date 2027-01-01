@@ -42,13 +42,15 @@ mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                let mut batch = HudBatch::scratch([640, 480]);
-                game.native_render_gui_post(&mut batch);
-                assert_eq!(batch.vertices.len(), 6);
-                assert!(batch.vertices.iter().all(|v| v.color == 0xff00_ff00));
-                assert_eq!(batch.vertices[0].pos, [2.0, 2.0]);
-                assert!(batch.vertices.iter().any(|v| v.pos == [14.0, 14.0]));
-                assert_eq!(mod_api::__private::take_hook_panics().len(), 1);
+                game.with_here(|game, lp| {
+                    let mut batch = HudBatch::scratch([640, 480]);
+                    game.native_render_gui_post(lp, &mut batch);
+                    assert_eq!(batch.vertices.len(), 6);
+                    assert!(batch.vertices.iter().all(|v| v.color == 0xff00_ff00));
+                    assert_eq!(batch.vertices[0].pos, [2.0, 2.0]);
+                    assert!(batch.vertices.iter().any(|v| v.pos == [14.0, 14.0]));
+                    assert_eq!(mod_api::__private::take_hook_panics().len(), 1);
+                });
             });
         });
     }

@@ -219,6 +219,11 @@
     "category": "test-support",
     "reason": "Compiled only under the testing feature, never in a production build. Set once by the platform crate's test support with the callbacks engine test fixtures need (game key registration, the parts fixture, running with installed mods), so engine crates reach them without depending on the platform; holds no live authoring requests."
   },
+  "testing/menus.rs::NEXT_GENERATION": {
+    "type": "AtomicU64",
+    "category": "monotonic counter",
+    "reason": "Monotonic generation counter for FakeMenus test fixtures (compiled only under test or the testing feature) so MenuRef handles never collide across distinct FakeHost instances."
+  },
   "world/inside_write.rs::SPARE_SWEEP": {
     "type": "std::cell::RefCell<Option<Box<SweepScratch>>>",
     "category": "scratch buffer",

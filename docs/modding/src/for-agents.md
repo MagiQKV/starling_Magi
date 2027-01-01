@@ -75,6 +75,8 @@ Read the book's pages directly for the task you're working on.
 - [Writing hooks](start/writing-hooks.md) gives the crate's shape, [Hooks and the Host](concepts/hooks-and-the-host.md)
   the model, [Parts](concepts/parts.md) per-object behaviour and [Attachments](concepts/attachments.md) per-object
   data.
+- A mod that fails to compile after a game update with `entity()`, `InTransaction` or `id()` errors: follow
+  [Migrating to exact entity and player handles](reference/migrating-entity-handles.md).
 - [Hook notes](reference/hook-notes.md) and [NeoForge counterparts](reference/neoforge-counterparts.md) say what each
   hook does and which NeoForge event it matches.
 - [The manifest and the package](reference/manifest.md) lists every manifest field.

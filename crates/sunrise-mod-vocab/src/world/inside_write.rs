@@ -191,9 +191,9 @@ pub enum BuiltinInsideAction {
     /// `LayeredCauldronBlock.entityInside` `runBefore(EXTINGUISH)`: lower a water or powder-snow
     /// cauldron if burning.
     LayeredCauldronExtinguish { pos: [i32; 3], state: u32 },
-    /// `BaseFireBlock.entityInside` `runAfter(FIRE_IGNITE)`: deal `minecraft:in_fire` damage.
+    /// `BaseFireBlock::entityInside` `runAfter(FIRE_IGNITE)`: deal `minecraft:in_fire` damage.
     FireHurt(f32),
-    /// `LavaFluid.entityInside` and `LavaCauldronBlock.entityInside`: run `Entity.lavaHurt` after ignition.
+    /// `LavaFluid.entityInside` and `LavaCauldronBlock::entityInside`: run `Entity.lavaHurt` after ignition.
     LavaHurt,
 }
 

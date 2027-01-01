@@ -14,7 +14,7 @@ use std::{
 use sunrise_core::{
     geometry::{BlockHit, Direction, Vec3},
     position::{BlockPos, ChunkPos},
-    random::LegacyRandom,
+    random::{LegacyRandom, LevelRandom},
 };
 use sunrise_world::{
     level::{Behaviours, LevelAccess, PlayerContext, Ticks, data::load_registry},
@@ -24,7 +24,7 @@ use sunrise_world::{
 struct Cells {
     cells: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     time: i64,
     analog: HashMap<BlockPos, i32>,
 }
@@ -44,7 +44,7 @@ impl LevelAccess for Cells {
     fn is_loaded(&self, _pos: BlockPos) -> bool {
         true
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -246,7 +246,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut level = Cells {
             cells: HashMap::new(),
             air,
-            random: LegacyRandom::new(0),
+            random: LevelRandom::for_level(LegacyRandom::new(0)),
             time: case["time"].as_i64().unwrap(),
             analog: HashMap::new(),
         };

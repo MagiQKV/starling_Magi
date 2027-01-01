@@ -12,6 +12,7 @@
 //! [`NaturalLevel`] so the game and the differential test world
 //! (tools/test_natural_spawn_parity.py) run the same code; random draws follow
 //! vanilla's order.
+use super::spawn_cap::CapIndex;
 use super::spawn_rules::{self, Reason, SpawnLevel};
 use super::{MobType, Species};
 use crate::biome::SpawnEntry;
@@ -20,12 +21,12 @@ use mod_api::{SpawnCheck, SpawnFlags, SpawnLimits};
 use serde_json::Value;
 use std::{
     borrow::{Borrow, Cow},
-    collections::HashMap,
     fs,
     path::Path,
 };
 use sunrise_core::{
     geometry::{Aabb, ShapeOp, Vec3, VoxelShape},
+    jmath,
     random::RandomSource,
 };
 
@@ -106,7 +107,7 @@ impl Category {
             .find(|c| c.name() == name)
             .unwrap_or(Self::Misc)
     }
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self as usize
     }
     /// `getMaxInstancesPerChunk` under a level's `limits` (vanilla's are
@@ -381,7 +382,12 @@ pub trait NaturalLevel: SpawnLevel {
     /// The registered living entity type.
     fn mob_type(&self, entity: &str) -> Option<&MobType>;
     /// The `natural_mob_spawns` lists by category at a position.
-    fn biome_spawns(&self, x: i32, y: i32, z: i32) -> Option<&HashMap<String, Vec<SpawnEntry>>>;
+    fn biome_spawns(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<&crate::fast_hash::FxHashMap<String, Vec<SpawnEntry>>>;
     /// The `natural_mob_spawns` spawn cost of a type at a position.
     fn spawn_cost(&self, entity: &str, x: i32, y: i32, z: i32) -> Option<SpawnCost>;
     /// The `creature_world_gen_spawn_probability` attribute at a position.
@@ -719,17 +725,17 @@ pub struct Override {
 pub struct StructureSpawns {
     /// Fx-hashed: natural spawning asks for every structure reaching every
     /// position it tries.
-    pub overrides: FxHashMap<String, FxHashMap<String, Override>>,
+    pub overrides: FxHashMap<String, FxHashMap<String, Override>>, // LOOKUP
 }
 impl StructureSpawns {
     /// Read a fresh generation, including mod namespaces and nested structure ids.
     pub fn load(root: &Path) -> Self {
         fn insert(
-            overrides: &mut FxHashMap<String, FxHashMap<String, Override>>,
+            overrides: &mut FxHashMap<String, FxHashMap<String, Override>>, // LOOKUP
             id: String,
             v: &Value,
         ) {
-            let map: FxHashMap<String, Override> = v["spawn_overrides"]
+            let map: FxHashMap<String, Override> = v["spawn_overrides"] // LOOKUP
                 .as_object()
                 .into_iter()
                 .flatten()
@@ -745,7 +751,7 @@ impl StructureSpawns {
                 .collect();
             overrides.insert(id, map);
         }
-        let mut overrides = FxHashMap::default();
+        let mut overrides = FxHashMap::default(); // LOOKUP
         if let Some(Value::Object(entries)) = fs::read(root.join("worldgen/structures.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -942,12 +948,12 @@ pub struct Counted<'a> {
 /// counted mob looked at all of them.
 #[derive(Clone, Debug, Default)]
 pub struct PlayerCells {
-    cells: FxHashMap<(i32, i32), Vec<(u32, i32, i32)>>,
+    cells: FxHashMap<(i32, i32), Vec<(u32, i32, i32)>>, // LOOKUP
 }
 impl PlayerCells {
     /// From each player's block x and z, in the players' order.
     pub fn new(positions: impl IntoIterator<Item = (f64, f64)>) -> Self {
-        let mut cells: FxHashMap<(i32, i32), Vec<(u32, i32, i32)>> = FxHashMap::default();
+        let mut cells: FxHashMap<(i32, i32), Vec<(u32, i32, i32)>> = FxHashMap::default(); // LOOKUP
         for (i, (x, z)) in positions.into_iter().enumerate() {
             let (cx, cz) = ((x.floor() as i32) >> 4, (z.floor() as i32) >> 4);
             cells
@@ -997,7 +1003,7 @@ pub struct SpawnState {
     players: Vec<SpawnPlayer>,
     cells: PlayerCells,
     /// Each chunk asked about: its players' run in `near_list`.
-    players_near: FxHashMap<(i32, i32), (u32, u32)>,
+    players_near: FxHashMap<(i32, i32), (u32, u32)>, // LOOKUP
     near_list: Vec<usize>,
     /// The mobs counted near each player (`playerMobCounts`), by category.
     player_counts: Vec<[i32; 8]>,
@@ -1014,7 +1020,7 @@ pub struct SpawnState {
 #[derive(Debug, Default)]
 pub struct SpawnBuffers {
     charges: Vec<([i32; 3], f64)>,
-    players_near: FxHashMap<(i32, i32), (u32, u32)>,
+    players_near: FxHashMap<(i32, i32), (u32, u32)>, // LOOKUP
     near_list: Vec<usize>,
     player_counts: Vec<[i32; 8]>,
     nearby: Vec<[f64; 3]>,
@@ -1025,6 +1031,15 @@ impl SpawnState {
     /// [`Category::ALL`]), for the debug overlay's spawn counts.
     pub fn counts(&self) -> (i32, [i32; 8]) {
         (self.spawnable_chunks, self.counts)
+    }
+    /// Whether two censuses agree on counts, per-player counts and charges, comparing floats by bits.
+    pub fn census_bits_eq(&self, other: &Self) -> bool {
+        let charge_bits =
+            |c: &[([i32; 3], f64)]| c.iter().map(|&(b, e)| (b, e.to_bits())).collect::<Vec<_>>();
+        self.spawnable_chunks == other.spawnable_chunks
+            && self.counts == other.counts
+            && self.player_counts == other.player_counts
+            && charge_bits(&self.charges) == charge_bits(&other.charges)
     }
     /// `NaturalSpawner.createState`: every non-persistent entity of a
     /// spawning category in a loaded chunk adds its biome's spawn charge, its
@@ -1063,17 +1078,38 @@ impl SpawnState {
         I: IntoIterator,
         I::Item: std::borrow::Borrow<Counted<'a>>,
     {
+        Self::census_in(
+            spawnable_chunks,
+            players,
+            buffers,
+            entities,
+            chunk_loaded,
+            |entity, [x, y, z]| l.spawn_cost(entity, x, y, z),
+        )
+    }
+    fn census_in<'a, I>(
+        spawnable_chunks: i32,
+        players: Vec<SpawnPlayer>,
+        buffers: SpawnBuffers,
+        entities: I,
+        chunk_loaded: impl Fn(i32, i32) -> bool,
+        spawn_cost: impl Fn(&str, [i32; 3]) -> Option<SpawnCost>,
+    ) -> Self
+    where
+        I: IntoIterator,
+        I::Item: std::borrow::Borrow<Counted<'a>>,
+    {
         let mut state = Self::uncounted_in(spawnable_chunks, players, buffers);
         for e in entities {
             let e = e.borrow();
             if e.is_mob && e.persistent || e.category == Category::Misc {
                 continue;
             }
-            let [x, y, z] = e.block;
+            let [x, _, z] = e.block;
             if !chunk_loaded(x >> 4, z >> 4) {
                 continue;
             }
-            if let Some(cost) = l.spawn_cost(e.entity, x, y, z) {
+            if let Some(cost) = spawn_cost(e.entity, e.block) {
                 state.add_charge(e.block, cost.charge);
             }
             if e.is_mob {
@@ -1081,6 +1117,47 @@ impl SpawnState {
             }
             state.counts[e.category.index()] += 1;
         }
+        state
+    }
+    /// [`SpawnState::new_in`] from the level's [`CapIndex`] instead of a census of its entities.
+    pub fn from_cap_index_in<L: NaturalLevel>(
+        l: &L,
+        spawnable_chunks: i32,
+        players: Vec<SpawnPlayer>,
+        buffers: SpawnBuffers,
+        index: &CapIndex,
+    ) -> Self {
+        Self::indexed_in(
+            spawnable_chunks,
+            players,
+            buffers,
+            index,
+            |entity, [x, y, z]| l.spawn_cost(entity, x, y, z),
+        )
+    }
+    fn indexed_in(
+        spawnable_chunks: i32,
+        players: Vec<SpawnPlayer>,
+        buffers: SpawnBuffers,
+        index: &CapIndex,
+        spawn_cost: impl Fn(&str, [i32; 3]) -> Option<SpawnCost>,
+    ) -> Self {
+        let mut state = Self::uncounted_in(spawnable_chunks, players, buffers);
+        for record in index.loaded_live_order() {
+            if let Some(cost) = spawn_cost(&record.entity, record.block) {
+                state.add_charge(record.block, cost.charge);
+            }
+        }
+        for ((cx, cz), mobs) in index.loaded_local_mobs() {
+            // ORDER-FREE: integer sums
+            for i in state.players_near(cx, cz) {
+                let counts = &mut state.player_counts[state.near_list[i]];
+                for (count, add) in counts.iter_mut().zip(mobs) {
+                    *count += add;
+                }
+            }
+        }
+        state.counts = index.loaded_counts();
         state
     }
     /// The state before any entity is counted, over the allocations of an earlier pass.
@@ -1159,6 +1236,7 @@ impl SpawnState {
         start as usize..(start + len) as usize
     }
     fn add_local(&mut self, cx: i32, cz: i32, category: Category) {
+        // ORDER-FREE: integer sums
         for i in self.players_near(cx, cz) {
             self.player_counts[self.near_list[i]][category.index()] += 1;
         }
@@ -1694,7 +1772,7 @@ impl Nearest {
             self.nearby
                 .iter()
                 .map(distance)
-                .fold(f64::INFINITY, f64::min),
+                .fold(f64::INFINITY, jmath::min_f64),
         )
     }
 }
@@ -1702,7 +1780,7 @@ impl Nearest {
 /// [`NaturalLevel::player_positions_near`]: every spawn start asks for the
 /// players near it, and a server's players are spread over the map.
 pub struct PlayerSquares {
-    squares: FxHashMap<(i64, i64), Vec<[f64; 3]>>,
+    squares: FxHashMap<(i64, i64), Vec<[f64; 3]>>, // LOOKUP
     /// Positions too far out (or not numbers) for a square: always handed over.
     unsquared: Vec<[f64; 3]>,
 }
@@ -1711,7 +1789,7 @@ impl PlayerSquares {
     /// Further out than any world border.
     const FAR: f64 = 1.0e9;
     pub fn new(positions: &[[f64; 3]]) -> Self {
-        let mut squares = FxHashMap::<(i64, i64), Vec<[f64; 3]>>::default();
+        let mut squares = FxHashMap::<(i64, i64), Vec<[f64; 3]>>::default(); // LOOKUP
         let mut unsquared = Vec::new();
         for &p in positions {
             if p[0].abs() < Self::FAR && p[2].abs() < Self::FAR {
@@ -1733,7 +1811,7 @@ impl PlayerSquares {
     pub fn near(&self, x: f64, z: f64, extent: f64, out: &mut Vec<[f64; 3]>) {
         out.extend_from_slice(&self.unsquared);
         if !(x.abs() < Self::FAR && z.abs() < Self::FAR && extent <= Self::SIDE) {
-            out.extend(self.squares.values().flatten().copied());
+            out.extend(self.squares.values().flatten().copied()); // ORDER-FREE: callers take a min over the positions
             return;
         }
         let (sx, sz) = Self::square(x, z);
@@ -2057,6 +2135,188 @@ mod tests {
             min: 1,
             max: 1,
             constant: true,
+        }
+    }
+
+    #[test]
+    fn cap_index_state_matches_the_census_bit_for_bit() {
+        use crate::mobs::spawn_cap::CapRecord;
+        use crate::store::key::EntityKey;
+        let mut live: Vec<(EntityKey, CapRecord)> = [
+            (
+                "minecraft:zombie",
+                Category::Monster,
+                true,
+                false,
+                [3, 64, 5],
+            ),
+            (
+                "minecraft:skeleton",
+                Category::Monster,
+                true,
+                false,
+                [20, 70, -3],
+            ),
+            (
+                "minecraft:zombie",
+                Category::Monster,
+                true,
+                true,
+                [4, 64, 4],
+            ),
+            ("minecraft:item", Category::Misc, false, false, [6, 64, 6]),
+            (
+                "minecraft:ender_dragon",
+                Category::Monster,
+                false,
+                false,
+                [-30, 60, 10],
+            ),
+            (
+                "minecraft:zombie",
+                Category::Monster,
+                true,
+                false,
+                [3, 64, 5],
+            ),
+            (
+                "minecraft:cod",
+                Category::WaterAmbient,
+                true,
+                false,
+                [200, 50, 200],
+            ),
+            (
+                "minecraft:bat",
+                Category::Ambient,
+                true,
+                false,
+                [-5, 30, -20],
+            ),
+            (
+                "minecraft:zombie",
+                Category::Monster,
+                true,
+                false,
+                [3, 64, 5],
+            ),
+            (
+                "minecraft:cow",
+                Category::Creature,
+                true,
+                false,
+                [90, 64, 2],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (entity, category, is_mob, persistent, block))| {
+            let record = CapRecord {
+                entity: entity.into(),
+                category,
+                is_mob,
+                persistent,
+                block,
+                rank: i as u64,
+            };
+            (EntityKey::from_parts(i as u32, 1), record)
+        })
+        .collect();
+        let mut index = CapIndex::default();
+        for (cx, cz) in [(0, 0), (1, -1), (-1, -2), (5, 0)] {
+            index.set_visible(cx, cz, true);
+        }
+        for (key, r) in live.iter().rev() {
+            index.observe(*key, None, Some(r.clone()));
+        }
+        index.set_visible(-2, 0, true);
+        index.set_visible(2, 0, true);
+        index.set_visible(1, -1, false);
+        index.set_visible(1, -1, true);
+        // A move to another loaded chunk, a death, and a swap-remove sending the first entity last.
+        let moved = CapRecord {
+            block: [40, 70, 9],
+            ..live[1].1.clone()
+        };
+        index.observe(live[1].0, Some(&live[1].1), Some(moved.clone()));
+        live[1].1 = moved;
+        let (dead, gone) = live.remove(5);
+        index.observe(dead, Some(&gone), None);
+        let last = CapRecord {
+            rank: 99,
+            ..live[0].1.clone()
+        };
+        index.observe(live[0].0, Some(&live[0].1), Some(last.clone()));
+        let first = live.remove(0).0;
+        live.push((first, last));
+        assert!(index.verify_against_rebuild(live.iter().cloned()));
+
+        let loaded = [(0, 0), (1, -1), (-1, -2), (5, 0), (-2, 0), (2, 0)];
+        let counted: Vec<Counted> = live
+            .iter()
+            .map(|(_, r)| Counted {
+                entity: &r.entity,
+                category: r.category,
+                block: r.block,
+                is_mob: r.is_mob,
+                persistent: r.persistent,
+            })
+            .collect();
+        let cost = |entity: &str, [x, y, z]: [i32; 3]| {
+            let charge = match entity {
+                "minecraft:zombie" => 0.1 + f64::from(x) * 0.013 + f64::from(y + z) * 0.007,
+                "minecraft:skeleton" => 0.15,
+                "minecraft:ender_dragon" => 1.1,
+                "minecraft:cow" => 0.3,
+                "minecraft:bat" => 0.0,
+                _ => return None,
+            };
+            Some(SpawnCost {
+                energy_budget: 0.7,
+                charge,
+            })
+        };
+        let players = || {
+            vec![
+                SpawnPlayer {
+                    position: [8.0, 64.0, 8.0],
+                    spectator: false,
+                },
+                SpawnPlayer {
+                    position: [30.0, 64.0, 0.0],
+                    spectator: true,
+                },
+                SpawnPlayer {
+                    position: [150.0, 64.0, 0.0],
+                    spectator: false,
+                },
+            ]
+        };
+        let census = SpawnState::census_in(
+            17,
+            players(),
+            SpawnBuffers::default(),
+            &counted,
+            |cx, cz| loaded.contains(&(cx, cz)),
+            cost,
+        );
+        let indexed = SpawnState::indexed_in(17, players(), SpawnBuffers::default(), &index, cost);
+        assert_ne!(census.player_counts[0], [0; 8]);
+        assert_eq!(indexed.counts(), census.counts());
+        assert_eq!(indexed.player_counts, census.player_counts);
+        let bits = |s: &SpawnState| {
+            s.charges
+                .iter()
+                .map(|(p, c)| (*p, c.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        assert!(bits(&census).len() > 3);
+        assert_eq!(bits(&indexed), bits(&census));
+        for probe in [[3, 64, 5], [10, 64, 10], [-30, 61, 10]] {
+            assert_eq!(
+                indexed.energy_change(probe, 0.4).to_bits(),
+                census.energy_change(probe, 0.4).to_bits()
+            );
         }
     }
 

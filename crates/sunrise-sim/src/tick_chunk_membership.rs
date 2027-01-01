@@ -8,13 +8,13 @@ type Key = (i32, i32);
 
 #[derive(Default)]
 pub struct TickChunkMembership {
-    keys: FxHashSet<Key>,
+    keys: FxHashSet<Key>, // LOOKUP
     revision: Option<u64>,
     added: Vec<Key>,
     removed: Vec<Key>,
     /// Loaded chunks with saved ticks that have not started ticking yet
     /// (`LevelChunkTicks.pendingTicks`, unpacked by `startTickingChunk`).
-    waiting: FxHashSet<Key>,
+    waiting: FxHashSet<Key>, // LOOKUP
 }
 
 impl TickChunkMembership {
@@ -39,7 +39,7 @@ impl TickChunkMembership {
         self.removed.clear();
 
         if let Some(deltas) = self.revision.and_then(|rev| chunks.deltas_since(rev)) {
-            let mut removed_waiting = FxHashSet::default();
+            let mut removed_waiting = FxHashSet::default(); // LOOKUP
             for (_, delta) in deltas {
                 match delta {
                     ChunkMembershipDelta::Added(key) => {
@@ -74,6 +74,7 @@ impl TickChunkMembership {
             return true;
         }
 
+        // ORDER-FREE: per-key removals; the removed list's order is unobserved
         self.keys.retain(|key| {
             if chunks.contains_key(key) {
                 true
@@ -83,7 +84,9 @@ impl TickChunkMembership {
                 false
             }
         });
-        for &key in chunks.keys() {
+        let mut loaded: Vec<Key> = chunks.keys().copied().collect();
+        loaded.sort_unstable();
+        for key in loaded {
             if self.keys.insert(key) {
                 self.added.push(key);
             }

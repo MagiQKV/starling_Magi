@@ -6,7 +6,7 @@
 //! Each test runs again in a child process of its own: the game fixture loads the resources
 //! in-process and installs process-wide tables (the cauldron contents among them).
 
-use mod_api::{Hooks, ModEntry, PlayerRef, ServerHost, prelude::*};
+use mod_api::{Hooks, ModEntry, PlayerRef, ServerHost};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicI32, AtomicUsize},
@@ -67,7 +67,11 @@ fn slow_account(delay: std::time::Duration) -> OwnerProfile {
 }
 
 /// Opens the game's hub as `role`'s server: the startup that follows the profile.
-fn open_hub(game: &mut sunrise_gameplay::game::ServerGame<'_>, role: ExecutionRole) {
+fn open_hub(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    role: ExecutionRole,
+) {
     let settings = LanSettings {
         port: 0,
         guest_commands: false,
@@ -92,7 +96,6 @@ fn open_hub(game: &mut sunrise_gameplay::game::ServerGame<'_>, role: ExecutionRo
         hardcore: false,
         view_distance: 2,
         simulation_distance: 2,
-        dimension: game.dim.id().to_owned(),
         allow_flight: true,
         seed: 0,
         max_players: 4,
@@ -100,7 +103,7 @@ fn open_hub(game: &mut sunrise_gameplay::game::ServerGame<'_>, role: ExecutionRo
         levels: game.server.level_shapes.clone(),
         level_seeds: game.server.levels.0.runtime.seeds(),
     };
-    game.lan_host(settings, net, config).unwrap();
+    game.lan_host(lp, settings, net, config).unwrap();
 }
 
 /// A player joins as `name` with `uuid` and returns their handle.
@@ -111,7 +114,25 @@ fn join(
     name: &str,
 ) -> PlayerRef {
     let (tx, _rx) = std::sync::mpsc::channel();
+    let key = sunrise_sim::lan::PlayerSlab::allocate(
+        &mut game.server.players,
+        sunrise_sim::lan::ActorIdentity {
+            conn,
+            uuid,
+            entity_id: conn as i32,
+            fake: false,
+            name: name.to_owned().into(),
+        },
+    )
+    .unwrap();
+    game.server
+        .players
+        .get_mut(key)
+        .unwrap()
+        .body_parts()
+        .seed([3.0, 64.0, 5.0]);
     let mut guest = Guest::new(
+        key,
         Joined {
             conn,
             uuid,
@@ -129,12 +150,15 @@ fn join(
         10,
     );
     guest.placed = true;
-    game.server.lan.as_mut().unwrap().hub.guests.push(guest);
-    let players = game.players().server_players();
-    *players
-        .iter()
-        .find(|player| player.entity().id() == conn)
+    game.server
+        .lan
+        .as_mut()
         .unwrap()
+        .hub
+        .guests
+        .push(guest, &mut game.server.players);
+    let players = game.native_server_players();
+    *players.iter().find(|player| player.uuid() == uuid).unwrap()
 }
 
 fn leave(game: &mut sunrise_gameplay::game::ServerGame<'_>, conn: u32) {
@@ -144,7 +168,7 @@ fn leave(game: &mut sunrise_gameplay::game::ServerGame<'_>, conn: u32) {
         .unwrap()
         .hub
         .guests
-        .retain(|g| g.conn != conn);
+        .remove_where(&mut game.server.players, |g| g.conn != conn);
 }
 
 /// What each startup hook read of the profile.
@@ -176,23 +200,28 @@ fn the_startup_hooks_read_the_whole_launch_profile_before_the_hub() {
     )];
     mod_platform::testing::with_mods(mods.into(), || {
         super::native_entity_refs::tests::with_game(|game| {
-            // The account answers after the server is created: its creation waits for it,
-            // as `getGameProfile` joins `profileFuture`, so no read sees it half made.
-            let account = slow_account(std::time::Duration::from_millis(200));
-            game.server.singleplayer_profile = Some(SingleplayerProfile::launched(
-                "Owner".into(),
-                OWNER,
-                Some(&account),
-            ));
-            assert!(game.server.lan.is_none(), "no hub yet");
-            game.native_server_about_to_start(false);
-            game.native_server_starting(false);
-            open_hub(game, ExecutionRole::IntegratedServer);
-            assert_eq!(
-                read(game),
-                Some(launched()),
-                "the same snapshot once the hub is up"
-            );
+            game.with_turn(|game, lp| {
+                // The account answers after the server is created: its creation waits for it,
+                // as `getGameProfile` joins `profileFuture`, so no read sees it half made.
+                let account = slow_account(std::time::Duration::from_millis(200));
+                game.server.singleplayer_profile = Some(SingleplayerProfile::launched(
+                    "Owner".into(),
+                    OWNER,
+                    Some(&account),
+                ));
+                assert!(game.server.lan.is_none(), "no hub yet");
+                game.native_server_about_to_start(lp, false);
+                game.native_server_starting(lp, false);
+                open_hub(game, lp, ExecutionRole::IntegratedServer);
+                assert_eq!(
+                    read(&sunrise_gameplay::game::server_side::ServerAt {
+                        g: &mut *game,
+                        lp: &mut *lp
+                    }),
+                    Some(launched()),
+                    "the same snapshot once the hub is up"
+                );
+            });
         });
     });
     let whole = Some(launched());
@@ -209,56 +238,105 @@ fn the_integrated_owner_is_the_launch_profile_matched_by_name() {
         return;
     }
     super::native_entity_refs::tests::with_game(|game| {
-        let account = slow_account(std::time::Duration::ZERO);
-        game.server.singleplayer_profile = Some(SingleplayerProfile::launched(
-            "Owner".into(),
-            OWNER,
-            Some(&account),
-        ));
-        open_hub(game, ExecutionRole::IntegratedServer);
-        // Commands off: the owner is no operator (`IntegratedPlayerList`).
-        let hub = &mut game.server.lan.as_mut().unwrap().hub;
-        hub.ops.insert(OWNER, 0);
-        hub.singleplayer_owner = Some(OWNER);
-        assert_eq!(read(game), Some(launched()), "before the owner joins");
+        game.with_turn(|game, lp| {
+            let account = slow_account(std::time::Duration::ZERO);
+            game.server.singleplayer_profile = Some(SingleplayerProfile::launched(
+                "Owner".into(),
+                OWNER,
+                Some(&account),
+            ));
+            open_hub(game, lp, ExecutionRole::IntegratedServer);
+            // Commands off: the owner is no operator (`IntegratedPlayerList`).
+            let hub = &mut game.server.lan.as_mut().unwrap().hub;
+            hub.ops.insert(OWNER, 0);
+            hub.singleplayer_owner = Some(OWNER);
+            assert_eq!(
+                read(&sunrise_gameplay::game::server_side::ServerAt {
+                    g: &mut *game,
+                    lp: &mut *lp
+                }),
+                Some(launched()),
+                "before the owner joins"
+            );
 
-        let guest = join(game, 12, 12, "guest12");
-        game.server.lan.as_mut().unwrap().hub.ops.insert(12, 4);
-        assert!(
-            !guest.is_singleplayer_owner(game),
-            "a guest who joined first, op 4"
-        );
+            let guest = join(game, 12, 12, "guest12");
+            game.server.lan.as_mut().unwrap().hub.ops.insert(12, 4);
+            assert!(
+                !guest.is_singleplayer_owner(&sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: game,
+                    lp: &*lp
+                }),
+                "a guest who joined first, op 4"
+            );
 
-        let owner = join(game, 13, OWNER, "Owner");
-        assert!(owner.is_singleplayer_owner(game), "the owner at op 0");
-        assert!(!guest.is_singleplayer_owner(game));
+            let owner = join(game, 13, OWNER, "Owner");
+            assert!(
+                owner.is_singleplayer_owner(&sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: game,
+                    lp: &*lp
+                }),
+                "the owner at op 0"
+            );
+            assert!(!guest.is_singleplayer_owner(
+                &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+            ));
 
-        leave(game, 13);
-        assert_eq!(read(game), Some(launched()), "after the owner leaves");
-        assert!(!owner.is_singleplayer_owner(game), "a stale handle");
+            leave(game, 13);
+            assert_eq!(
+                read(&sunrise_gameplay::game::server_side::ServerAt {
+                    g: &mut *game,
+                    lp: &mut *lp
+                }),
+                Some(launched()),
+                "after the owner leaves"
+            );
+            assert!(
+                !owner.is_singleplayer_owner(&sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: game,
+                    lp: &*lp
+                }),
+                "a stale handle"
+            );
 
-        let returning = join(game, 14, OWNER, "Owner");
-        assert!(returning.is_singleplayer_owner(game), "the returning owner");
-        assert!(
-            !owner.is_singleplayer_owner(game),
-            "the old handle stays stale"
-        );
-        leave(game, 14);
+            let returning = join(game, 14, OWNER, "Owner");
+            assert!(
+                returning.is_singleplayer_owner(
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+                ),
+                "the returning owner"
+            );
+            assert!(
+                !owner.is_singleplayer_owner(&sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: game,
+                    lp: &*lp
+                }),
+                "the old handle stays stale"
+            );
+            leave(game, 14);
 
-        // The name decides, ignoring case; the UUID plays no part.
-        let namesake = join(game, 15, 99, "oWNER");
-        assert!(namesake.is_singleplayer_owner(game));
-        leave(game, 15);
-        let renamed = join(game, 16, OWNER, "NotOwner");
-        assert!(
-            !renamed.is_singleplayer_owner(game),
-            "the owner's UUID, another name"
-        );
-        assert_eq!(
-            read(game),
-            Some(launched()),
-            "the profile keeps the owner's UUID"
-        );
+            // The name decides, ignoring case; the UUID plays no part.
+            let namesake = join(game, 15, 99, "oWNER");
+            assert!(namesake.is_singleplayer_owner(
+                &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+            ));
+            leave(game, 15);
+            let renamed = join(game, 16, OWNER, "NotOwner");
+            assert!(
+                !renamed.is_singleplayer_owner(&sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: game,
+                    lp: &*lp
+                }),
+                "the owner's UUID, another name"
+            );
+            assert_eq!(
+                read(&sunrise_gameplay::game::server_side::ServerAt {
+                    g: &mut *game,
+                    lp: &mut *lp
+                }),
+                Some(launched()),
+                "the profile keeps the owner's UUID"
+            );
+        });
     });
 }
 
@@ -271,10 +349,23 @@ fn a_dedicated_server_has_no_singleplayer_owner() {
     let root = super::native_entity_refs::tests::fixture_root();
     let role = ExecutionRole::DedicatedServer;
     super::native_entity_refs::tests::with_game_role(root, role, |game| {
-        open_hub(game, role);
-        let op = join(game, 12, OWNER, "Owner");
-        game.server.lan.as_mut().unwrap().hub.ops.insert(OWNER, 4);
-        assert_eq!(read(game), None);
-        assert!(!op.is_singleplayer_owner(game));
+        game.with_turn(|game, lp| {
+            open_hub(game, lp, role);
+            let op = join(game, 12, OWNER, "Owner");
+            game.server.lan.as_mut().unwrap().hub.ops.insert(OWNER, 4);
+            assert_eq!(
+                read(&sunrise_gameplay::game::server_side::ServerAt {
+                    g: &mut *game,
+                    lp: &mut *lp
+                }),
+                None
+            );
+            assert!(
+                !op.is_singleplayer_owner(&sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: game,
+                    lp: &*lp
+                })
+            );
+        });
     });
 }

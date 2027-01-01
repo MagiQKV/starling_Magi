@@ -6,10 +6,11 @@ use mod_api::{
     __private::game::{CallbackOwner, debug_renderer_callback_type},
     Answered, ClientHost, DebugEntry, DebugGroup, DebugRenderer, Identifier,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::{any::TypeId, borrow::Cow};
+use sunrise_core::fast_hash::FxHashMap;
 
 /// `DebugScreenEntryStatus`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,12 +379,12 @@ pub fn mod_lines<'a>(
 /// F3 overlay is open (`isOverlayVisible`) is the game's `debug`.
 #[derive(Clone, Debug)]
 pub struct DebugEntries {
-    statuses: BTreeMap<String, Status>,
+    statuses: BTreeMap<String, Status>, // LOOKUP
     profile: Option<Profile>,
     file: Option<PathBuf>,
     /// Monotonic `rebuildCurrentList` revision, including unchanged selections.
     version: u64,
-    renderer_owners: HashMap<(&'static str, TypeId, usize), CallbackOwner>,
+    renderer_owners: FxHashMap<(&'static str, TypeId, usize), CallbackOwner>, // LOOKUP
 }
 
 impl Default for DebugEntries {
@@ -393,7 +394,7 @@ impl Default for DebugEntries {
             profile: None,
             file: None,
             version: 0,
-            renderer_owners: HashMap::new(),
+            renderer_owners: FxHashMap::default(),
         };
         entries.reset_to_profile(Profile::Default);
         entries
@@ -448,7 +449,7 @@ impl DebugEntries {
             Some(name) => Some(Profile::parse(name.as_str()?)?),
             None => None,
         };
-        let mut custom = BTreeMap::new();
+        let mut custom = BTreeMap::new(); // LOOKUP
         if let Some(map) = object.get("custom") {
             for (key, status) in map.as_object()? {
                 // Identifier.CODEC: a bare path is in the minecraft namespace.
@@ -561,7 +562,7 @@ impl DebugEntries {
         &mut self,
         renderers: Vec<Answered<DebugRenderer>>,
     ) -> Vec<ActiveDebugRenderer> {
-        let mut seen = HashMap::<(&'static str, TypeId), usize>::new();
+        let mut seen = FxHashMap::<(&'static str, TypeId), usize>::default(); // LOOKUP
         renderers
             .into_iter()
             .map(|renderer| {
@@ -610,6 +611,7 @@ fn upgrade(json: &mut serde_json::Value) {
     };
     // 4650 DebugProfileOverlayReferenceFix: the status `inF3` is `inOverlay`.
     if version < 4650 {
+        // ORDER-FREE: each value is rewritten on its own
         for status in custom.values_mut() {
             if status.as_str() == Some("inF3") {
                 *status = "inOverlay".into();

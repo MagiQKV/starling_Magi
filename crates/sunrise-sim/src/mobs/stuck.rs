@@ -1,13 +1,17 @@
-//! What is stuck in a living entity's body: `LivingEntity.DATA_ARROW_COUNT_ID`
-//! and `DATA_STINGER_COUNT_ID` with the timers that pull them out
-//! (`removeArrowTime`, `removeStingerTime`). A mob keeps it in its `Extra`; a
-//! player's lives with the combat record, which is swapped with the body it
-//! belongs to.
+//! What is stuck in a living body: `LivingEntity.DATA_ARROW_COUNT_ID`/`DATA_STINGER_COUNT_ID` and the timers that pull them out.
 
+/// A player's stuck arrows and stingers with their timers, swapped with the body it belongs to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stuck {
     pub arrows: i32,
     pub stingers: i32,
+    pub remove_arrow_time: i32,
+    pub remove_stinger_time: i32,
+}
+
+/// A mob's `removeArrowTime` and `removeStingerTime`; its counts are synced slots (`MobSyncedWork::arrows`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StuckTimers {
     pub remove_arrow_time: i32,
     pub remove_stinger_time: i32,
 }
@@ -26,19 +30,30 @@ impl Stuck {
     /// `20 * (30 - count)` ticks falls out. Whether the counts changed.
     pub fn tick(&mut self) -> bool {
         let (arrows, stingers) = (self.arrows, self.stingers);
-        Self::decay(&mut self.arrows, &mut self.remove_arrow_time);
-        Self::decay(&mut self.stingers, &mut self.remove_stinger_time);
+        decay(&mut self.arrows, &mut self.remove_arrow_time);
+        decay(&mut self.stingers, &mut self.remove_stinger_time);
         (arrows, stingers) != (self.arrows, self.stingers)
     }
-    fn decay(count: &mut i32, remove_time: &mut i32) {
-        if *count > 0 {
-            if *remove_time <= 0 {
-                *remove_time = 20i32.wrapping_mul(30i32.wrapping_sub(*count));
-            }
-            *remove_time = remove_time.wrapping_sub(1);
-            if *remove_time <= 0 {
-                *count -= 1;
-            }
+}
+
+impl StuckTimers {
+    /// [`Stuck::tick`] over a mob's synced `arrows` and `stingers`. Whether the counts changed.
+    pub fn tick(&mut self, arrows: &mut i32, stingers: &mut i32) -> bool {
+        let before = (*arrows, *stingers);
+        decay(arrows, &mut self.remove_arrow_time);
+        decay(stingers, &mut self.remove_stinger_time);
+        before != (*arrows, *stingers)
+    }
+}
+
+fn decay(count: &mut i32, remove_time: &mut i32) {
+    if *count > 0 {
+        if *remove_time <= 0 {
+            *remove_time = 20i32.wrapping_mul(30i32.wrapping_sub(*count));
+        }
+        *remove_time = remove_time.wrapping_sub(1);
+        if *remove_time <= 0 {
+            *count -= 1;
         }
     }
 }

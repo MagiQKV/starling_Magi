@@ -49,12 +49,14 @@ fn a_cancelled_mapping_press_is_dropped_and_its_release_is_not() {
     .into();
     with_mods(mods, || {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.client.title.0 = None;
-            game.client.screen = Screen::Playing;
-            assert!(game.key_mapping_canceled(Some("key.keyboard.space"), true));
-            assert!(!game.key_mapping_canceled(Some("key.keyboard.space"), false));
-            game.client.screen = Screen::Inventory;
-            assert!(!game.key_mapping_canceled(Some("key.keyboard.space"), true));
+            game.with_here(|game, lp| {
+                game.client.title.0 = None;
+                game.client.screen = Screen::Playing;
+                assert!(game.key_mapping_canceled(lp, Some("key.keyboard.space"), true));
+                assert!(!game.key_mapping_canceled(lp, Some("key.keyboard.space"), false));
+                game.client.screen = Screen::Inventory;
+                assert!(!game.key_mapping_canceled(lp, Some("key.keyboard.space"), true));
+            });
         });
     });
     assert_eq!(take(&log), ["key.jump:true", "key.jump:false"]);
@@ -74,16 +76,18 @@ fn a_cancelled_repeat_keeps_the_hold_and_a_cancelled_first_press_is_never_held()
     .into();
     with_mods(mods, || {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.client.title.0 = None;
-            game.client.screen = Screen::Playing;
-            let space = KeyCode::Space;
-            // The first down is allowed and held; its repeat is cancelled but the hold stays.
-            game.client.physical_keys.insert(space);
-            assert!(!game.key_press_canceled(space, true, false));
-            game.client.physical_keys.insert(space);
-            assert!(game.key_press_canceled(space, true, true));
-            assert!(game.client.physical_keys.contains(&space));
-            assert!(!game.client.rejected_keys.contains(&space));
+            game.with_here(|game, lp| {
+                game.client.title.0 = None;
+                game.client.screen = Screen::Playing;
+                let space = KeyCode::Space;
+                // The first down is allowed and held; its repeat is cancelled but the hold stays.
+                game.client.physical_keys.insert(space);
+                assert!(!game.key_press_canceled(lp, space, true, false));
+                game.client.physical_keys.insert(space);
+                assert!(game.key_press_canceled(lp, space, true, true));
+                assert!(game.client.physical_keys.contains(&space));
+                assert!(!game.client.rejected_keys.contains(&space));
+            });
         });
     });
     let mods = vec![ModEntry::new(
@@ -93,19 +97,21 @@ fn a_cancelled_repeat_keeps_the_hold_and_a_cancelled_first_press_is_never_held()
     .into();
     with_mods(mods, || {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.client.title.0 = None;
-            game.client.screen = Screen::Playing;
-            let space = KeyCode::Space;
-            // A cancelled first press is not held, and neither is its repeat.
-            game.client.physical_keys.insert(space);
-            assert!(game.key_press_canceled(space, true, false));
-            assert!(!game.client.physical_keys.contains(&space));
-            game.client.physical_keys.insert(space);
-            assert!(game.key_press_canceled(space, true, true));
-            assert!(!game.client.physical_keys.contains(&space));
-            // Its release clears the rejection.
-            assert!(!game.key_press_canceled(space, false, false));
-            assert!(!game.client.rejected_keys.contains(&space));
+            game.with_here(|game, lp| {
+                game.client.title.0 = None;
+                game.client.screen = Screen::Playing;
+                let space = KeyCode::Space;
+                // A cancelled first press is not held, and neither is its repeat.
+                game.client.physical_keys.insert(space);
+                assert!(game.key_press_canceled(lp, space, true, false));
+                assert!(!game.client.physical_keys.contains(&space));
+                game.client.physical_keys.insert(space);
+                assert!(game.key_press_canceled(lp, space, true, true));
+                assert!(!game.client.physical_keys.contains(&space));
+                // Its release clears the rejection.
+                assert!(!game.key_press_canceled(lp, space, false, false));
+                assert!(!game.client.rejected_keys.contains(&space));
+            });
         });
     });
 }
@@ -117,10 +123,12 @@ fn a_cancelled_repeat_keeps_the_hold_and_a_cancelled_first_press_is_never_held()
 #[ignore = "daily"]
 fn a_mod_with_no_screen_hook_leaves_set_screen_plain() {
     with_game_of(vec![ModEntry::new("idle", Box::new(Idle))].into(), |game| {
-        game.insert_device_key(KeyCode::KeyW);
-        game.set_screen(Screen::Mod);
-        assert_eq!(game.client.screen, Screen::Mod);
-        assert!(game.client.keys.is_empty());
+        game.with_here(|game, lp| {
+            game.insert_device_key(KeyCode::KeyW);
+            game.set_screen(lp, Screen::Mod);
+            assert_eq!(game.client.screen, Screen::Mod);
+            assert!(game.client.keys.is_empty());
+        });
     });
 }
 
@@ -131,15 +139,17 @@ fn a_mod_with_no_screen_hook_leaves_set_screen_plain() {
 #[ignore = "daily"]
 fn a_new_screen_fires_opening_then_closing_of_the_old_one() {
     run(|game, log, _| {
-        game.set_screen(Screen::Inventory);
-        assert_eq!(game.client.screen, Screen::Inventory);
-        assert_eq!(take(log), ["opening playing->inventory"]);
-        game.set_screen(Screen::Playing);
-        assert_eq!(game.client.screen, Screen::Playing);
-        assert_eq!(
-            take(log),
-            ["opening inventory->playing", "closing inventory"]
-        );
+        game.with_here(|game, lp| {
+            game.set_screen(lp, Screen::Inventory);
+            assert_eq!(game.client.screen, Screen::Inventory);
+            assert_eq!(take(log), ["opening playing->inventory"]);
+            game.set_screen(lp, Screen::Playing);
+            assert_eq!(game.client.screen, Screen::Playing);
+            assert_eq!(
+                take(log),
+                ["opening inventory->playing", "closing inventory"]
+            );
+        });
     });
 }
 
@@ -151,33 +161,35 @@ fn a_new_screen_fires_opening_then_closing_of_the_old_one() {
 fn a_title_screen_opens_through_screen_opening() {
     use sunrise_client::title::Mode;
     run(|game, log, answer| {
-        // No saves: Singleplayer opens Create New World.
-        let saves = std::env::temp_dir().join("sunrise-title-gate-test-no-saves");
-        game.client.title.0 = Some(game.new_title(saves));
-        game.settle_title_mode();
-        assert!(game.client.title.0.as_ref().unwrap().gated);
-        *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
-        game.client.title.0.as_mut().unwrap().enter_singleplayer();
-        assert!(matches!(
-            game.client.title.0.as_ref().unwrap().mode,
-            Mode::Main
-        ));
-        game.settle_title_mode();
-        assert!(matches!(
-            game.client.title.0.as_ref().unwrap().mode,
-            Mode::Main
-        ));
-        assert_eq!(take(log), ["opening title->world_create"]);
-        *answer.lock().unwrap() = None;
-        game.client.title.0.as_mut().unwrap().enter_singleplayer();
-        game.settle_title_mode();
-        assert!(matches!(
-            game.client.title.0.as_ref().unwrap().mode,
-            Mode::Create { .. }
-        ));
-        assert_eq!(take(log), ["opening title->world_create", "closing title"]);
-        game.settle_title_mode();
-        assert!(take(log).is_empty());
+        game.with_here(|game, lp| {
+            // No saves: Singleplayer opens Create New World.
+            let saves = std::env::temp_dir().join("sunrise-title-gate-test-no-saves");
+            game.client.title.0 = Some(game.new_title(saves));
+            game.settle_title_mode(lp);
+            assert!(game.client.title.0.as_ref().unwrap().gated);
+            *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+            game.client.title.0.as_mut().unwrap().enter_singleplayer();
+            assert!(matches!(
+                game.client.title.0.as_ref().unwrap().mode,
+                Mode::Main
+            ));
+            game.settle_title_mode(lp);
+            assert!(matches!(
+                game.client.title.0.as_ref().unwrap().mode,
+                Mode::Main
+            ));
+            assert_eq!(take(log), ["opening title->world_create"]);
+            *answer.lock().unwrap() = None;
+            game.client.title.0.as_mut().unwrap().enter_singleplayer();
+            game.settle_title_mode(lp);
+            assert!(matches!(
+                game.client.title.0.as_ref().unwrap().mode,
+                Mode::Create { .. }
+            ));
+            assert_eq!(take(log), ["opening title->world_create", "closing title"]);
+            game.settle_title_mode(lp);
+            assert!(take(log).is_empty());
+        });
     });
 }
 
@@ -187,11 +199,13 @@ fn a_title_screen_opens_through_screen_opening() {
 #[ignore = "daily"]
 fn an_overlay_fires_opening_before_it_opens() {
     run(|game, log, _| {
-        game.open_sign_editor((0, 64, 0), true);
-        assert!(game.client.sign_edit.is_some());
-        assert_eq!(take(log), ["opening playing->sign_editor"]);
-        game.observe_screen();
-        assert!(take(log).is_empty());
+        game.with_here(|game, lp| {
+            game.open_sign_editor(lp, (0, 64, 0), true);
+            assert!(game.client.sign_edit.is_some());
+            assert_eq!(take(log), ["opening playing->sign_editor"]);
+            game.observe_screen(lp);
+            assert!(take(log).is_empty());
+        });
     });
 }
 
@@ -226,11 +240,13 @@ fn an_overlay_replaced_by_a_vanilla_screen_fires_its_init_post() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let mods = vec![ModEntry::new("pause", Box::new(ToPause(log.clone())))].into();
     with_game_of(mods, |game| {
-        game.client.title.0 = None;
-        game.open_sign_editor((0, 64, 0), true);
-        assert!(game.client.sign_edit.is_none());
-        assert_eq!(game.client.screen, Screen::Paused);
-        assert_eq!(take(&log), ["opening sign_editor", "init paused"]);
+        game.with_here(|game, lp| {
+            game.client.title.0 = None;
+            game.open_sign_editor(lp, (0, 64, 0), true);
+            assert!(game.client.sign_edit.is_none());
+            assert_eq!(game.client.screen, Screen::Paused);
+            assert_eq!(take(&log), ["opening sign_editor", "init paused"]);
+        });
     });
 }
 
@@ -239,16 +255,18 @@ fn an_overlay_replaced_by_a_vanilla_screen_fires_its_init_post() {
 #[ignore = "daily"]
 fn cancelling_opening_keeps_an_overlay_shut() {
     run(|game, log, answer| {
-        *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
-        game.open_sign_editor((0, 64, 0), true);
-        assert!(game.client.sign_edit.is_none());
-        assert_eq!(take(log), ["opening playing->sign_editor"]);
-        let opened = game.open_screen_overlay("link_prompt", |game| {
-            game.client.link_prompt = Some("https://example.com".into())
+        game.with_here(|game, lp| {
+            *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+            game.open_sign_editor(lp, (0, 64, 0), true);
+            assert!(game.client.sign_edit.is_none());
+            assert_eq!(take(log), ["opening playing->sign_editor"]);
+            let opened = game.open_screen_overlay(lp, "link_prompt", |game, _lp| {
+                game.client.link_prompt = Some("https://example.com".into())
+            });
+            assert!(!opened);
+            assert!(game.client.link_prompt.is_none());
+            assert_eq!(take(log), ["opening playing->link_prompt"]);
         });
-        assert!(!opened);
-        assert!(game.client.link_prompt.is_none());
-        assert_eq!(take(log), ["opening playing->link_prompt"]);
     });
 }
 
@@ -256,12 +274,14 @@ fn cancelling_opening_keeps_an_overlay_shut() {
 #[ignore = "daily"]
 fn cancelling_opening_keeps_the_current_screen() {
     run(|game, log, answer| {
-        game.set_screen(Screen::Paused);
-        take(log);
-        *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
-        game.set_screen(Screen::Options);
-        assert_eq!(game.client.screen, Screen::Paused);
-        assert_eq!(take(log), ["opening paused->options"]);
+        game.with_here(|game, lp| {
+            game.set_screen(lp, Screen::Paused);
+            take(log);
+            *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+            game.set_screen(lp, Screen::Options);
+            assert_eq!(game.client.screen, Screen::Paused);
+            assert_eq!(take(log), ["opening paused->options"]);
+        });
     });
 }
 
@@ -299,66 +319,88 @@ fn client_gui_state_matches_screen_init_hook() {
     let mods = vec![ModEntry::new("observe", Box::new(Observe(seen.clone())))].into();
     with_mods(mods, || {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.client.focused = false;
-            assert!(!mod_api::prelude::ScreensClientHost::window_focused(game));
-            game.client.focused = true;
-            assert!(mod_api::prelude::ScreensClientHost::window_focused(game));
-            game.client.title.0 = None;
-            game.client.screen = Screen::Playing;
-            assert!(mod_api::prelude::ScreensClientHost::observed_screen_id(game).is_none());
-            game.client.screen = Screen::Inventory;
-            assert!(mod_api::prelude::ScreensClientHost::observed_screen_id(game).is_none());
-            let mut builder = winit::event_loop::EventLoop::builder();
-            #[cfg(target_os = "linux")]
-            {
-                use winit::platform::x11::EventLoopBuilderExtX11;
-                builder.with_x11().with_any_thread(true);
-            }
-            let event_loop = builder.build().unwrap();
-            #[allow(deprecated)]
-            let window = Arc::new(
-                event_loop
-                    .create_window(
-                        winit::window::Window::default_attributes()
-                            .with_visible(false)
-                            .with_inner_size(winit::dpi::PhysicalSize::new(320, 240)),
+            game.with_here(|game, lp| {
+                game.client.focused = false;
+                assert!(!mod_api::prelude::ScreensClientHost::window_focused(
+                    &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                ));
+                game.client.focused = true;
+                assert!(mod_api::prelude::ScreensClientHost::window_focused(
+                    &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                ));
+                game.client.title.0 = None;
+                game.client.screen = Screen::Playing;
+                assert!(
+                    mod_api::prelude::ScreensClientHost::observed_screen_id(
+                        &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
                     )
-                    .unwrap(),
-            );
-            game.options.offscreen = true;
-            {
-                let renderer = game.new_renderer(window).unwrap();
-                game.set_renderer(renderer);
-            }
-            game.client.screen = Screen::Playing;
-            assert!(mod_api::prelude::ScreensClientHost::observed_screen_id(game).is_none());
-            game.set_screen(Screen::Inventory);
-            game.observe_screen();
-            assert_eq!(
-                mod_api::prelude::ScreensClientHost::observed_screen_id(game)
+                    .is_none()
+                );
+                game.client.screen = Screen::Inventory;
+                assert!(
+                    mod_api::prelude::ScreensClientHost::observed_screen_id(
+                        &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                    )
+                    .is_none()
+                );
+                let mut builder = winit::event_loop::EventLoop::builder();
+                #[cfg(target_os = "linux")]
+                {
+                    use winit::platform::x11::EventLoopBuilderExtX11;
+                    builder.with_x11().with_any_thread(true);
+                }
+                let event_loop = builder.build().unwrap();
+                #[allow(deprecated)]
+                let window = Arc::new(
+                    event_loop
+                        .create_window(
+                            winit::window::Window::default_attributes()
+                                .with_visible(false)
+                                .with_inner_size(winit::dpi::PhysicalSize::new(320, 240)),
+                        )
+                        .unwrap(),
+                );
+                game.options.offscreen = true;
+                {
+                    let renderer = game.new_renderer(window).unwrap();
+                    game.set_renderer(renderer);
+                }
+                game.client.screen = Screen::Playing;
+                assert!(
+                    mod_api::prelude::ScreensClientHost::observed_screen_id(
+                        &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                    )
+                    .is_none()
+                );
+                game.set_screen(lp, Screen::Inventory);
+                game.observe_screen(lp);
+                assert_eq!(
+                    mod_api::prelude::ScreensClientHost::observed_screen_id(
+                        &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                    )
                     .unwrap()
                     .id,
-                "inventory"
-            );
-            game.open_screen_overlay("link_prompt", |game| {
-                game.client.link_prompt = Some("https://example.com".into());
-            });
-            assert_eq!(
-                mod_api::prelude::ScreensClientHost::observed_screen_id(game)
+                    "inventory"
+                );
+                game.open_screen_overlay(lp, "link_prompt", |game, _lp| {
+                    game.client.link_prompt = Some("https://example.com".into());
+                });
+                assert_eq!(
+                    mod_api::prelude::ScreensClientHost::observed_screen_id(
+                        &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }
+                    )
                     .unwrap()
                     .id,
-                "link_prompt"
-            );
-            let seen = seen.lock().unwrap();
-            assert!(
-                seen.iter()
-                    .any(|(event, read)| event == "inventory"
+                    "link_prompt"
+                );
+                let seen = seen.lock().unwrap();
+                assert!(
+                    seen.iter().any(|(event, read)| event == "inventory"
                         && read.as_deref() == Some("inventory"))
-            );
-            assert!(
-                seen.iter().any(|(event, read)| event == "link_prompt"
-                    && read.as_deref() == Some("link_prompt"))
-            );
+                );
+                assert!(seen.iter().any(|(event, read)| event == "link_prompt"
+                    && read.as_deref() == Some("link_prompt")));
+            });
         });
     });
 }
@@ -368,8 +410,10 @@ fn client_gui_state_matches_screen_init_hook() {
 fn no_mods_is_a_plain_assignment() {
     with_mods(Vec::new().into(), || {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.set_screen(Screen::Inventory);
-            assert_eq!(game.client.screen, Screen::Inventory);
+            game.with_here(|game, lp| {
+                game.set_screen(lp, Screen::Inventory);
+                assert_eq!(game.client.screen, Screen::Inventory);
+            });
         });
     });
 }
@@ -381,40 +425,47 @@ fn no_mods_is_a_plain_assignment() {
 fn replacing_a_title_screen_opens_the_mods_screen_over_the_title() {
     use sunrise_client::title::Mode;
     run(|game, log, answer| {
-        let saves = std::env::temp_dir().join("sunrise-title-gate-test-no-saves");
-        game.player = None;
-        game.client.title.0 = Some(game.new_title(saves));
-        game.settle_title_mode();
-        let back: [fn(&mut sunrise_client_gameplay::game::ClientGame<'_>); 1] =
-            [|game| game.key_pressed(KeyCode::Escape, KeyCode::Escape).unwrap()];
-        for back in back {
-            *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
-            game.client
-                .title
-                .0
-                .as_mut()
-                .unwrap()
-                .set_mode(Mode::Select {
-                    worlds: Vec::new(),
-                    selected: None,
-                });
-            game.settle_title_mode();
-            assert_eq!(game.client.screen, Screen::Mod);
-            assert_eq!(game.mod_screen(), Some("screens"));
-            assert!(matches!(
-                game.client.title.0.as_ref().unwrap().mode,
-                Mode::Main
-            ));
-            assert_eq!(take(log), ["opening title->world_select", "closing title"]);
-            *answer.lock().unwrap() = None;
-            back(game);
-            assert_eq!(game.client.screen, Screen::Playing);
-            assert!(matches!(
-                game.client.title.0.as_ref().unwrap().mode,
-                Mode::Main
-            ));
-            assert_eq!(take(log), ["opening mod->title", "closing mod"]);
-        }
+        game.with_here(|game, lp| {
+            let saves = std::env::temp_dir().join("sunrise-title-gate-test-no-saves");
+            lp.common.pl.player.clear();
+            game.client.title.0 = Some(game.new_title(saves));
+            game.settle_title_mode(lp);
+            let back = [
+                |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                 lp: &mut sunrise_client_gameplay::game::ClientTurn| {
+                    game.key_pressed(lp, KeyCode::Escape, KeyCode::Escape)
+                        .unwrap()
+                },
+            ];
+            for back in back {
+                *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+                game.client
+                    .title
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .set_mode(Mode::Select {
+                        worlds: Vec::new(),
+                        selected: None,
+                    });
+                game.settle_title_mode(lp);
+                assert_eq!(game.client.screen, Screen::Mod);
+                assert_eq!(game.mod_screen(), Some("screens"));
+                assert!(matches!(
+                    game.client.title.0.as_ref().unwrap().mode,
+                    Mode::Main
+                ));
+                assert_eq!(take(log), ["opening title->world_select", "closing title"]);
+                *answer.lock().unwrap() = None;
+                back(game, lp);
+                assert_eq!(game.client.screen, Screen::Playing);
+                assert!(matches!(
+                    game.client.title.0.as_ref().unwrap().mode,
+                    Mode::Main
+                ));
+                assert_eq!(take(log), ["opening mod->title", "closing mod"]);
+            }
+        })
     });
 }
 
@@ -423,16 +474,21 @@ fn replacing_a_title_screen_opens_the_mods_screen_over_the_title() {
 #[ignore = "daily"]
 fn replacing_opening_of_an_overlay_opens_the_mods_screen() {
     run(|game, log, answer| {
-        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
-        game.open_book(sunrise_client_gameplay::game::books::BookScreen::View {
-            pages: Vec::new(),
-            page: 0,
-            lectern: None,
+        game.with_here(|game, lp| {
+            *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+            game.open_book(
+                lp,
+                sunrise_client_gameplay::game::books::BookScreen::View {
+                    pages: Vec::new(),
+                    page: 0,
+                    lectern: None,
+                },
+            );
+            assert!(game.client.book.is_none());
+            assert_eq!(game.client.screen, Screen::Mod);
+            assert_eq!(game.mod_screen(), Some("screens"));
+            assert_eq!(take(log), ["opening playing->book_view"]);
         });
-        assert!(game.client.book.is_none());
-        assert_eq!(game.client.screen, Screen::Mod);
-        assert_eq!(game.mod_screen(), Some("screens"));
-        assert_eq!(take(log), ["opening playing->book_view"]);
     });
 }
 
@@ -444,28 +500,30 @@ fn replacing_opening_of_an_overlay_opens_the_mods_screen() {
 fn replacing_opening_opens_another_vanilla_screen_where_it_can() {
     use mod_api::ScreenTarget;
     run(|game, log, answer| {
-        let saves = std::env::temp_dir().join("sunrise-title-gate-test-no-saves");
-        game.client.title.0 = None;
-        game.set_screen(Screen::Dead);
-        take(log);
-        *answer.lock().unwrap() = Some(ScreenOpening::Vanilla(ScreenTarget::Multiplayer));
-        // Leaving the world: no title screen opens in it.
-        game.set_screen(Screen::Playing);
-        assert_eq!(game.client.screen, Screen::Playing);
-        game.show_title(game.new_title(saves));
-        assert_eq!(
-            game.client.title.0.as_ref().unwrap().mode.id(),
-            "multiplayer"
-        );
-        // The replacement fires nothing again.
-        assert_eq!(
-            take(log),
-            [
-                "opening dead->playing",
-                "closing dead",
-                "opening playing->title"
-            ]
-        );
+        game.with_here(|game, lp| {
+            let saves = std::env::temp_dir().join("sunrise-title-gate-test-no-saves");
+            game.client.title.0 = None;
+            game.set_screen(lp, Screen::Dead);
+            take(log);
+            *answer.lock().unwrap() = Some(ScreenOpening::Vanilla(ScreenTarget::Multiplayer));
+            // Leaving the world: no title screen opens in it.
+            game.set_screen(lp, Screen::Playing);
+            assert_eq!(game.client.screen, Screen::Playing);
+            game.show_title(lp, game.new_title(saves));
+            assert_eq!(
+                game.client.title.0.as_ref().unwrap().mode.id(),
+                "multiplayer"
+            );
+            // The replacement fires nothing again.
+            assert_eq!(
+                take(log),
+                [
+                    "opening dead->playing",
+                    "closing dead",
+                    "opening playing->title"
+                ]
+            );
+        });
     });
 }
 
@@ -473,20 +531,22 @@ fn replacing_opening_opens_another_vanilla_screen_where_it_can() {
 #[ignore = "daily"]
 fn replacing_opening_opens_the_mods_screen_instead() {
     run(|game, log, answer| {
-        game.set_screen(Screen::Paused);
-        take(log);
-        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
-        game.set_screen(Screen::Options);
-        assert_eq!(game.client.screen, Screen::Mod);
-        // The second mod answered: the screen is its own, not the passer's.
-        assert_eq!(game.mod_screen(), Some("screens"));
-        // One Opening, for the screen asked for: the replacement does not fire it again.
-        assert_eq!(take(log), ["opening paused->options", "closing paused"]);
-        *answer.lock().unwrap() = None;
-        game.close_mod_screen();
-        assert_eq!(game.client.screen, Screen::Playing);
-        assert_eq!(game.mod_screen(), None);
-        assert_eq!(take(log), ["opening mod->playing", "closing mod"]);
+        game.with_here(|game, lp| {
+            game.set_screen(lp, Screen::Paused);
+            take(log);
+            *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+            game.set_screen(lp, Screen::Options);
+            assert_eq!(game.client.screen, Screen::Mod);
+            // The second mod answered: the screen is its own, not the passer's.
+            assert_eq!(game.mod_screen(), Some("screens"));
+            // One Opening, for the screen asked for: the replacement does not fire it again.
+            assert_eq!(take(log), ["opening paused->options", "closing paused"]);
+            *answer.lock().unwrap() = None;
+            game.close_mod_screen(lp);
+            assert_eq!(game.client.screen, Screen::Playing);
+            assert_eq!(game.mod_screen(), None);
+            assert_eq!(take(log), ["opening mod->playing", "closing mod"]);
+        });
     });
 }
 
@@ -498,13 +558,15 @@ fn replacing_opening_opens_the_mods_screen_instead() {
 fn the_creative_screen_excludes_its_two_tab_rows() {
     with_mods(Vec::new().into(), || {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.client.screen = Screen::Creative;
-            let batch = HudBatch::scratch([854, 480]);
-            let image = game.container_image(&batch);
-            let (x, y) = (image.left as f32, image.top as f32);
-            let areas = game.screen_own_exclusion(&batch);
-            assert_eq!(areas[0], [x, y - 28.0, 195.0, 28.0]);
-            assert_eq!(areas[1], [x, y + 136.0, 195.0, 28.0]);
+            game.with_here(|game, lp| {
+                game.client.screen = Screen::Creative;
+                let batch = HudBatch::scratch([854, 480]);
+                let image = game.container_image(lp, &batch);
+                let (x, y) = (image.left as f32, image.top as f32);
+                let areas = game.screen_own_exclusion(lp, &batch);
+                assert_eq!(areas[0], [x, y - 28.0, 195.0, 28.0]);
+                assert_eq!(areas[1], [x, y + 136.0, 195.0, 28.0]);
+            });
         });
     });
 }
@@ -517,19 +579,21 @@ fn the_creative_screen_excludes_its_two_tab_rows() {
 #[ignore = "daily"]
 fn the_title_appears_and_goes_through_screen_opening() {
     run(|game, log, answer| {
-        let saves = std::env::temp_dir().join("sunrise-title-gate-test-no-saves");
-        game.client.title.0 = None;
-        *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
-        game.show_title(game.new_title(saves));
-        assert!(game.client.title.0.is_some());
-        assert_eq!(take(log), ["opening playing->title"]);
-        game.observe_screen();
-        assert!(take(log).is_empty());
-        *answer.lock().unwrap() = None;
-        game.hide_title();
-        assert!(game.client.title.0.is_none());
-        assert_eq!(take(log), ["opening title->playing", "closing title"]);
-        game.observe_screen();
-        assert!(take(log).is_empty());
+        game.with_here(|game, lp| {
+            let saves = std::env::temp_dir().join("sunrise-title-gate-test-no-saves");
+            game.client.title.0 = None;
+            *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+            game.show_title(lp, game.new_title(saves));
+            assert!(game.client.title.0.is_some());
+            assert_eq!(take(log), ["opening playing->title"]);
+            game.observe_screen(lp);
+            assert!(take(log).is_empty());
+            *answer.lock().unwrap() = None;
+            game.hide_title(lp);
+            assert!(game.client.title.0.is_none());
+            assert_eq!(take(log), ["opening title->playing", "closing title"]);
+            game.observe_screen(lp);
+            assert!(take(log).is_empty());
+        });
     });
 }

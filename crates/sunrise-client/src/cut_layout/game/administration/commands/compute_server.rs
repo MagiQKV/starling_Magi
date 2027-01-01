@@ -3,7 +3,7 @@
 pub(crate) mod tests {
 
     use sunrise_gameplay::game::commands::compute::ComputeContext;
-    use sunrise_gameplay_common::game::commands_common::Target;
+    use sunrise_gameplay_common::game::commands_common::{Target, entity_uuid_of};
 
     #[test]
     #[ignore = "daily"]
@@ -60,7 +60,7 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.server.fns.0.store.predicates.insert(
+        game.with_turn(|game, lp| {game.server.fns.0.store.predicates.insert(
             "minecraft:nested/true".into(),
             json!({"condition": "minecraft:all_of", "terms": []}),
         );
@@ -68,14 +68,14 @@ pub(crate) mod tests {
         for id in ["nested/value", "minecraft:nested/value"] {
             assert_eq!(
                 game.provider_int(
-                    &json!({"type": "minecraft:add", "inputs": [id, 3]}),
+                    lp, &json!({"type": "minecraft:add", "inputs": [id, 3]}),
                     &context
                 ),
                 Ok(20),
             );
             assert_eq!(
                 game.provider_float(
-                    &json!({"type": "minecraft:add", "inputs": [id, 0.5]}),
+                    lp, &json!({"type": "minecraft:add", "inputs": [id, 0.5]}),
                     &context
                 ),
                 Ok(3.0),
@@ -84,7 +84,7 @@ pub(crate) mod tests {
         for predicate in ["nested/true", "minecraft:nested/true"] {
             assert_eq!(
                 game.provider_int(
-                    &json!({
+                    lp, &json!({
                         "type": "minecraft:conditional", "condition": predicate,
                         "on_true": "nested/value", "on_false": -1
                     }),
@@ -94,7 +94,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 game.provider_float(
-                    &json!({
+                    lp, &json!({
                         "type": "minecraft:number_dispatcher",
                         "cases": [{"condition": predicate, "value": "nested/value"}],
                         "default": -1
@@ -107,13 +107,13 @@ pub(crate) mod tests {
         // `/compute entity`: `target_entity` is the selected entity, and the
         // source (here with no entity) is only `this`.
         game.set_allow_commands(true);
-        assert!(game.run_command("scoreboard objectives add points dummy"));
-        game.player = Some(sunrise_sim::motion::PlayerMotion::new(
+        assert!(game.run_command(lp, "scoreboard objectives add points dummy"));
+        lp.common.pl.player.set_live(sunrise_sim::motion::PlayerMotion::new(
             game.motion,
             sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5),
         ));
-        assert!(game.run_command("scoreboard players set @s points 5"));
-        let mut source = game.player_source();
+        assert!(game.run_command(lp, "scoreboard players set @s points 5"));
+        let mut source = game.player_source(lp);
         source.entity = None;
         game.server.command_source = Some(source);
         let on_target = |kind: &str| {
@@ -129,15 +129,15 @@ pub(crate) mod tests {
             ..ComputeContext::default()
         };
         assert_eq!(
-            game.provider_int(&on_target("minecraft:player"), &entity),
+            game.provider_int(lp, &on_target("minecraft:player"), &entity),
             Ok(1)
         );
         assert_eq!(
-            game.provider_int(&on_target("minecraft:cow"), &entity),
+            game.provider_int(lp, &on_target("minecraft:cow"), &entity),
             Ok(0)
         );
         assert_eq!(
-            game.provider_int(&on_target("minecraft:player"), &ComputeContext::default()),
+            game.provider_int(lp, &on_target("minecraft:player"), &ComputeContext::default()),
             Ok(0)
         );
         // `entity_scores` reads the selected holder's live scoreboard value.
@@ -151,48 +151,61 @@ pub(crate) mod tests {
         };
         let five_points = scored(json!({"points": 5}));
         let empty_scores = scored(json!({}));
-        assert_eq!(game.provider_int(&five_points, &entity), Ok(1));
+        assert_eq!(game.provider_int(lp, &five_points, &entity), Ok(1));
         assert_eq!(
-            game.provider_int(&scored(json!({"points": 4})), &entity),
+            game.provider_int(lp, &scored(json!({"points": 4})), &entity),
             Ok(0)
         );
         assert_eq!(
-            game.provider_int(&empty_scores, &ComputeContext::default()),
+            game.provider_int(lp, &empty_scores, &ComputeContext::default()),
             Ok(0)
         );
 
         let kind = game.res.mob_types()["minecraft:pig"].clone();
         let (unidentified, identified) = (12500, 12501);
         for id in [unidentified, identified] {
-            game.common.entities.mobs.push(sunrise_sim::mobs::Mob::new(
-                id,
-                kind.clone(),
+            let mob = sunrise_sim::mobs::Mob::new(kind.clone(), 0.0);
+            let base = sunrise_sim::store::base::EntityBase::new(
+                mod_api::EntityId::new(id).unwrap(),
+                mob.kind.type_key,
+                [0, 0, 0, id as i32],
                 sunrise_core::geometry::Vec3::new(4.5, 200.0, 4.5),
-                0.0,
-            ));
+                sunrise_sim::store::base::DEFAULT_MAX_AIR,
+            );
+            game.admit_new_mob(lp, base, sunrise_sim::store::cold::ColdBase::new(), mob);
         }
         let mob_context = |id| ComputeContext {
             target: Some(Target::Mob(id)),
             ..ComputeContext::default()
         };
-        assert_eq!(game.persist.uuids.get(&unidentified), None);
         assert_eq!(
-            game.provider_int(&five_points, &mob_context(unidentified)),
+            entity_uuid_of(&lp.common.lv.store, unidentified),
+            Some([0, 0, 0, unidentified as i32])
+        );
+        assert_eq!(
+            game.provider_int(lp, &five_points, &mob_context(unidentified)),
             Ok(0)
         );
-        assert_eq!(game.persist.uuids.get(&unidentified), None);
         assert_eq!(
-            game.provider_int(&empty_scores, &mob_context(unidentified)),
+            entity_uuid_of(&lp.common.lv.store, unidentified),
+            Some([0, 0, 0, unidentified as i32])
+        );
+        assert_eq!(
+            game.provider_int(lp, &empty_scores, &mob_context(unidentified)),
             Ok(1)
         );
-        assert_eq!(game.persist.uuids.get(&unidentified), None);
+        assert_eq!(
+            entity_uuid_of(&lp.common.lv.store, unidentified),
+            Some([0, 0, 0, unidentified as i32])
+        );
 
-        let uuid = game.uuid_for(identified);
+        let uuid = game.uuid_for(lp, identified);
+        assert_eq!(entity_uuid_of(&lp.common.lv.store, identified), Some(uuid));
         let holder = sunrise_sim::save::uuid_text(uuid);
         game.score.board.set(&holder, "points", 5);
         assert_eq!(
-            game.provider_int(&five_points, &mob_context(identified)),
+            game.provider_int(lp, &five_points, &mob_context(identified)),
             Ok(1)
-        );
+        );});
     }
 }

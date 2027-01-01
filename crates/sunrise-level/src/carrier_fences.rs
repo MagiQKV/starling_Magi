@@ -5,13 +5,13 @@
 //! the mod write gate — reads one place. With no operation in flight
 //! every check is one load of an empty set.
 
-use std::collections::HashSet;
+use crate::fast_hash::FxHashSet;
 
 /// The locked world cells and carriers of the operations in flight.
 #[derive(Default)]
 pub struct Fences {
-    cells: HashSet<[i32; 3]>,
-    carriers: HashSet<u128>,
+    cells: FxHashSet<[i32; 3]>, // LOOKUP
+    carriers: FxHashSet<u128>,  // LOOKUP
     /// Set when a transfer broke after `prepared`: the fences hold, the
     /// operation stays for recovery at world open, and every further
     /// transfer refuses until the world reopens.

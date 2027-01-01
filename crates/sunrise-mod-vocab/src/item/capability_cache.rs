@@ -1,26 +1,18 @@
 //! `BlockCapabilityCache`: a block capability looked up once and kept, for a pipe that asks its
 //! neighbours every tick (NeoForge's `BlockCapabilityCache`, without its listener: this cache is
-//! polled). Its check is constant time: whether the level is in place, the block entity at the
-//! position, the block state there, the capability generation there and the game's count of mod
-//! switches, each compared with what they were at the lookup.
+//! polled). Its check is constant time: the block entity at the position, the block state
+//! there, the capability generation there, the game's count of mod switches and, for a lookup made
+//! in a transaction, its abort count, each compared with what they were at the lookup.
 use crate::{
     BlockEntityRef, BlockSide, BlockState, Capability, CapabilityKey, Direction, LevelRef,
-    ServerHost,
+    ServerHost, TransactionLifecycle,
 };
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-/// A block capability looked up once and kept. [`get`](Self::get) gives the kept handler while
-/// the level is as in place as it was ([`LevelRef::in_place`]: a parked level lends nothing, as a
-/// fresh lookup there finds nothing), the block entity at its position is the same one (not
-/// replaced, removed or unloaded with its chunk), the block state there is the same (a chest
-/// turned is asked again), no provider has said its answer there changed
-/// ([`LevelRef::invalidate_capabilities`], for an answer that changes with none of that, such as
-/// a machine's side configuration), and no mod has been switched on or off; otherwise it looks
-/// the capability up again. A level that closes leaves its handles stale, and the cache then
-/// finds nothing. Its owner forgets the kept handler with [`invalidate`](Self::invalidate).
+/// Cached block capability handle invalidated on block/entity/chunk/mod/level-close changes; a lookup made in a transaction also expires when one aborts.
 // no wire: holds an owned handler a lookup made in this process; a mod keeps it, never sends it.
 // exhaustive: its fields are private, so mods cannot build or destructure it
 pub struct BlockCapabilityCache<T: ?Sized + 'static> {
@@ -31,12 +23,10 @@ pub struct BlockCapabilityCache<T: ?Sized + 'static> {
 
 /// What a lookup found, and what it was valid for.
 struct Kept<T: ?Sized> {
-    /// Push-invalidated `(pos_valid, session_valid)` flags registered with the level (NeoForge's
-    /// `BlockCapabilityCache` listener): both stay `true` until a block, block-entity, capability,
-    /// chunk-unload, park, epoch-change, or close event invalidates this position. `None` when
-    /// parked/unloaded or on a mock backend.
+    /// Flags armed at the lookup, cleared by block, entity, capability, unload, close or abort events.
     listener: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
-    in_place: bool,
+    /// The game's abort count at a fallback lookup made in a transaction; none outside one.
+    armed_epoch: Option<u64>,
     entity: Option<BlockEntityRef>,
     state: Option<BlockState>,
     generation: Option<u64>,
@@ -80,7 +70,7 @@ impl<T: ?Sized + 'static> BlockCapabilityCache<T> {
 
     #[cold]
     fn refresh(&mut self, host: &mut dyn ServerHost) {
-        // Try push-listener registration first (in-place loaded level on the real server).
+        // Try push-listener registration first (loaded level on the real server).
         let listener = crate::backend_mut_of(host)
             .and_then(|backend| backend.level_register_capability_listener(self.at));
         if let Some(listener) = listener {
@@ -91,7 +81,7 @@ impl<T: ?Sized + 'static> BlockCapabilityCache<T> {
                 .capability(host, self.key, self.at.pos, self.at.side);
             self.kept = Some(Kept {
                 listener: Some(listener),
-                in_place: true,
+                armed_epoch: None,
                 entity: None,
                 state: None,
                 generation: None,
@@ -100,15 +90,18 @@ impl<T: ?Sized + 'static> BlockCapabilityCache<T> {
             });
             return;
         }
-        // Fallback for parked/unloaded/stale levels or mock backends without push listeners.
-        let in_place = self.at.level.in_place(&*host);
+        // Fallback for unloaded/stale levels or mock backends without push listeners.
+        let epoch =
+            crate::backend_of(&*host).map_or(0, |backend| backend.transaction_abort_epoch());
+        let armed_epoch =
+            (host.transaction_lifecycle() != TransactionLifecycle::None).then_some(epoch);
         let entity = host.block_entity(self.at.level, self.at.pos);
         let state = self.at.level.block_state(&*host, self.at.pos);
         let generation = self.at.level.capability_generation(&*host, self.at.pos);
         let mods = host.capability_providers().mods_switched();
         let valid = |kept: &Kept<T>| {
             kept.listener.is_none()
-                && kept.in_place == in_place
+                && kept.armed_epoch.is_none_or(|armed| armed == epoch)
                 && kept.entity == entity
                 && kept.state == state
                 && kept.generation == generation
@@ -121,7 +114,7 @@ impl<T: ?Sized + 'static> BlockCapabilityCache<T> {
                 .capability(host, self.key, self.at.pos, self.at.side);
             self.kept = Some(Kept {
                 listener: None,
-                in_place,
+                armed_epoch,
                 entity,
                 state,
                 generation,

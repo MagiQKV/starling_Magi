@@ -16,10 +16,10 @@ use std::{
 };
 
 pub struct FeatureCatalog {
-    features: BTreeMap<String, Box<RawValue>>,
-    placed: BTreeMap<String, Box<RawValue>>,
-    tags: BTreeMap<String, Vec<String>>,
-    empty_tags: BTreeSet<String>,
+    features: BTreeMap<String, Box<RawValue>>, // LOOKUP
+    placed: BTreeMap<String, Box<RawValue>>,   // LOOKUP
+    tags: BTreeMap<String, Vec<String>>,       // LOOKUP
+    empty_tags: BTreeSet<String>,              // LOOKUP
 }
 /// A placed-feature holder in a biome decoration step. Direct holders keep
 /// their own identity, unlike references to a named registry entry.
@@ -48,9 +48,10 @@ impl Expansion {
     }
 }
 fn resources(
-    source: &BTreeMap<String, String>,
+    source: &BTreeMap<String, String>, // LOOKUP
 ) -> Result<BTreeMap<String, Box<RawValue>>, DecodeError> {
-    let mut result = BTreeMap::new();
+    let mut result = BTreeMap::new(); // LOOKUP
+    // ORDER-FREE: sorted keys
     for (name, json) in source {
         if result
             .insert(identifier(name)?, serde_json::from_str(json)?)
@@ -75,8 +76,8 @@ impl FeatureCatalog {
     /// Stores source JSON without validating unused feature algorithms. Resolving
     /// a root validates its entire reachable tree, including unselected children.
     pub fn from_resources(
-        features: &BTreeMap<String, String>,
-        placed: &BTreeMap<String, String>,
+        features: &BTreeMap<String, String>, // LOOKUP
+        placed: &BTreeMap<String, String>,   // LOOKUP
         tags: &TagDefinitions,
     ) -> Result<Self, DecodeError> {
         let features = resources(features)?;
@@ -97,10 +98,10 @@ impl FeatureCatalog {
         })
     }
     pub(super) fn feature_names(&self) -> impl Iterator<Item = &str> {
-        self.features.keys().map(String::as_str)
+        self.features.keys().map(String::as_str) // ORDER-FREE: sorted keys
     }
     pub(super) fn placed_names(&self) -> impl Iterator<Item = &str> {
-        self.placed.keys().map(String::as_str)
+        self.placed.keys().map(String::as_str) // ORDER-FREE: sorted keys
     }
     pub(super) fn placed_source(&self, id: &str) -> Result<&str, DecodeError> {
         self.placed

@@ -7,10 +7,11 @@ impl crate::game::ClientGame<'_> {
     /// input; `canceled` on a release is ignored, so the game always lets go of what it held.
     pub(in crate::game) fn native_key_mapping_pre(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         mapping: &str,
         pressed: bool,
         canceled: &mut bool,
     ) {
-        self.fire_key_mapping_pre(mapping, pressed, canceled);
+        self.fire_key_mapping_pre(lp, mapping, pressed, canceled);
     }
 }

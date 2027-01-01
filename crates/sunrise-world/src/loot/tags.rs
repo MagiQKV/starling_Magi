@@ -1,7 +1,8 @@
 //! Engine-owned tag reads passed only while evaluating custom loot kinds.
 use crate::tag_layers::TagLayers;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::{io, sync::Arc};
+use sunrise_core::fast_hash::FxHashSet;
 use sunrise_core::identifier::{Identifier, IdentifierError};
 
 pub(super) type BoundTags = HashMap<String, HashMap<String, Vec<String>>>;
@@ -43,6 +44,10 @@ pub trait LootTags {
     fn members(&self, registry: &str, tag: &str) -> Option<Vec<String>>;
     /// The bound item tags, including empty tags, or `None` before the registry binds.
     fn item_tag_names(&self) -> Option<&ItemTagNames>;
+    #[doc = "The names of every bound tag in `registry` (`item`, `block`, `fluid`) that contains `id`, excluding reserved engine-generated `sunrise:class/*` block tags (direct `contains` still supports them), or `None` if that registry's authoritative tags are unavailable or a matching tag name is not a valid identifier."]
+    fn tags_containing(&self, _registry: &str, _id: &str) -> Option<Vec<Identifier>> {
+        None
+    }
     /// Whether one registry value belongs to a tag.
     fn contains(&self, registry: &str, tag: &str, id: &str) -> bool {
         self.members(registry, tag)
@@ -72,25 +77,29 @@ impl LootTags for super::LootData {
         self.item_tag_names.as_ref()
     }
 
+    fn tags_containing(&self, registry: &str, id: &str) -> Option<Vec<Identifier>> {
+        let tags = self.tags.get(registry)?;
+        tags.iter()
+            .filter(|(name, members)| {
+                !(registry == "block" && crate::level::classes::is_generated_tag(name))
+                    && members.iter().any(|member| member == id)
+            })
+            .map(|(name, _)| Identifier::parse(name).ok())
+            .collect()
+    }
+
     fn contains(&self, registry: &str, tag: &str, id: &str) -> bool {
         self.tags
             .get(registry)
             .and_then(|tags| tags.get(tag))
             .is_some_and(|members| members.iter().any(|member| member == id))
     }
-
-    fn damage_type_in_tag(&self, damage_type: &str, tag: &str) -> Option<bool> {
-        self.damage_types
-            .binary_search_by(|id| id.as_str().cmp(damage_type))
-            .ok()?;
-        Some(self.contains("damage_type", tag, damage_type))
-    }
 }
 
 /// Unlike registry tags, cycles in a loot predicate or modifier tag are invalid.
 pub(super) fn check_cycles(registry: &str, tags: &HashMap<String, TagLayers>) -> io::Result<()> {
-    let mut active = HashSet::new();
-    let mut done = HashSet::new();
+    let mut active = FxHashSet::default(); // LOOKUP
+    let mut done = FxHashSet::default(); // LOOKUP
     let mut pending = Vec::new();
     for name in tags.keys().map(String::as_str) {
         pending.push((name, false));

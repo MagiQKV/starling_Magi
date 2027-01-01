@@ -18,7 +18,7 @@ struct Cached {
 /// Clear this cache whenever the gameplay facts change (including resource reload).
 #[derive(Default)]
 pub struct PortalSections {
-    chunks: FxHashMap<(i32, i32), Cached>,
+    chunks: FxHashMap<(i32, i32), Cached>, // LOOKUP
 }
 
 impl PortalSections {

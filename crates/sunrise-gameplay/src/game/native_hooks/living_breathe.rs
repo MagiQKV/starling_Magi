@@ -28,11 +28,12 @@ impl crate::game::ServerGame<'_> {
     /// tick's air update causes (drowning, drying out) are not part of the call.
     pub(in crate::game) fn native_living_breathe(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         entity: mod_api::LivingRef,
         can_breathe: &mut bool,
         consume: &mut i32,
         refill: &mut i32,
     ) {
-        self.fire_living_breathe(entity, can_breathe, consume, refill);
+        self.fire_living_breathe(lp, entity, can_breathe, consume, refill);
     }
 }

@@ -16,7 +16,7 @@ use std::fmt;
 pub enum SelectorError {
     /// The selector names nothing.
     Empty,
-    /// A recipe id, type, input or output must be written `namespace:path`.
+    /// A recipe id or type without `*` must be written `namespace:path`.
     MissingColon,
     /// The namespace holds a character a resource namespace cannot hold.
     InvalidNamespace,
@@ -117,7 +117,9 @@ impl fmt::Display for Namespace {
 
 /// A recipe id or type pattern: a fully qualified resource reference where
 /// `*` matches any run of characters (`minecraft:*_planks`, `mymod:*`). The
-/// pattern `*` alone matches every id or type.
+/// pattern `*` alone matches every id or type. A pattern with a `*` may leave
+/// out the colon (`*_planks`): it is matched against the whole id, so
+/// `*_planks` matches `minecraft:oak_planks` and every other namespace's.
 // exhaustive: its field is private, so only `parse` builds one.
 #[derive(Clone, Debug, PartialEq, Eq, sunrise_mod_api_macros::Wire)]
 #[wire(via = String)]
@@ -127,14 +129,21 @@ impl RecipePattern {
     /// Validate `text` as a `namespace:path` pattern. A `*` stands in for any
     /// run of characters on either side of the colon; the text around it must
     /// still follow the registry's identifier rules. `*` alone matches every
-    /// id or type, as the filter glob has always allowed.
+    /// id or type, as the filter glob has always allowed. A pattern with a `*`
+    /// and no colon is a glob over the whole id, its text checked as a path;
+    /// one with neither could never match a namespaced id, and is refused.
     pub fn parse(text: &str) -> Result<Self, SelectorError> {
         if text.is_empty() {
             return Err(SelectorError::Empty);
         }
         if !text.bytes().all(|byte| byte == b'*') {
             // Validate the pattern's literal parts without treating `*` as a path character.
-            qualified(&text.replace('*', "x"))?;
+            let literal = text.replace('*', "x");
+            if text.contains('*') && !text.contains(':') {
+                qualified(&format!("x:{literal}"))?;
+            } else {
+                qualified(&literal)?;
+            }
         }
         Ok(Self(text.to_owned()))
     }
@@ -173,7 +182,8 @@ enum ReferenceKind {
 }
 
 /// An item reference in a recipe filter: a concrete item, or a tag written
-/// `#namespace:path`.
+/// `#namespace:path`. Without a namespace (`stick`, `#logs`) it is `minecraft`'s,
+/// as a resource location's default namespace is.
 // exhaustive: its fields are private, so the checked constructors are the only ways in.
 #[derive(Clone, Debug, PartialEq, Eq, sunrise_mod_api_macros::Wire)]
 #[wire(via = String)]
@@ -201,18 +211,20 @@ impl RecipeItem {
         Ok(Self { kind, id })
     }
 
-    /// Parse an item id or a `#tag` reference. Both need a namespace.
+    /// Parse an item id or a `#tag` reference. One without a colon is in the
+    /// `minecraft` namespace (`stick` is `minecraft:stick`); an empty namespace
+    /// or path (`:stick`, `mymod:`) is refused.
     pub fn parse(text: &str) -> Result<Self, SelectorError> {
-        match text.strip_prefix('#') {
-            Some(tag) => Ok(Self {
-                kind: ReferenceKind::Tag,
-                id: qualified(tag)?,
-            }),
-            None => Ok(Self {
-                kind: ReferenceKind::Item,
-                id: qualified(text)?,
-            }),
-        }
+        let (kind, reference) = match text.strip_prefix('#') {
+            Some(tag) => (ReferenceKind::Tag, tag),
+            None => (ReferenceKind::Item, text),
+        };
+        let id = if reference.is_empty() || reference.contains(':') {
+            qualified(reference)?
+        } else {
+            qualified(&format!("minecraft:{reference}"))?
+        };
+        Ok(Self { kind, id })
     }
 
     /// The item or tag id, without the leading `#`.
@@ -401,14 +413,25 @@ mod tests {
             RecipePattern::parse("minecraft:*_planks").unwrap().as_str(),
             "minecraft:*_planks"
         );
+        // A glob without a colon is matched against the whole id.
+        assert_eq!(
+            RecipePattern::parse("*_planks").unwrap().as_str(),
+            "*_planks"
+        );
+        assert!(RecipePattern::parse("oak_*").is_ok());
     }
 
     #[test]
     fn malformed_patterns_are_refused_with_a_named_error() {
         assert_eq!(RecipePattern::parse(""), Err(SelectorError::Empty));
+        // No colon and no glob: it could never match a namespaced id.
         assert_eq!(
-            RecipePattern::parse("*_planks"),
+            RecipePattern::parse("oak_planks"),
             Err(SelectorError::MissingColon)
+        );
+        assert_eq!(
+            RecipePattern::parse("*_Planks"),
+            Err(SelectorError::InvalidPath)
         );
         assert_eq!(RecipePattern::parse(":planks"), Err(SelectorError::Empty));
         assert_eq!(RecipePattern::parse("mod:"), Err(SelectorError::Empty));
@@ -437,10 +460,17 @@ mod tests {
             RecipeItem::parse("c:ingots"),
             Ok(RecipeItem::item(identifier("c:ingots")).unwrap())
         );
+        // Without a namespace, an item or a tag is `minecraft`'s.
         assert_eq!(
-            RecipeItem::parse("ingots"),
-            Err(SelectorError::MissingColon)
+            RecipeItem::parse("stick"),
+            Ok(RecipeItem::item(identifier("minecraft:stick")).unwrap())
         );
+        assert_eq!(
+            RecipeItem::parse("#logs"),
+            Ok(RecipeItem::tag(identifier("minecraft:logs")).unwrap())
+        );
+        assert_eq!(RecipeItem::parse(":stick"), Err(SelectorError::Empty));
+        assert_eq!(RecipeItem::parse("#:logs"), Err(SelectorError::Empty));
     }
 
     #[test]
@@ -467,6 +497,15 @@ mod tests {
         assert_eq!(
             decode_item("mymod:"),
             Err(crate::wire::WireError::Invalid("RecipeItem"))
+        );
+        // An empty namespace is refused too; only a missing one defaults to `minecraft`.
+        assert_eq!(
+            decode_item(":stick"),
+            Err(crate::wire::WireError::Invalid("RecipeItem"))
+        );
+        assert_eq!(
+            decode_item("stick"),
+            Ok(RecipeItem::item(identifier("minecraft:stick")).unwrap())
         );
         for empty_namespace in [":ingots", "#:ingots"] {
             assert_eq!(

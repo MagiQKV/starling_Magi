@@ -79,31 +79,31 @@ impl ClientReloadListenerContext for StartupReloadContext<'_> {
 }
 
 struct CapturedReloadContext<'a, 'g> {
-    game: &'a ClientGame<'g>,
+    at: crate::game::client_side::ClientAt<'a, 'g>,
     captured: &'a sunrise_world::native_load_context::SettingsCapture,
 }
 
 impl ClientReloadListenerContext for CapturedReloadContext<'_, '_> {
     fn dist(&self) -> mod_api::Dist {
-        self.game.dist()
+        ClientReloadListenerContext::dist(&self.at)
     }
     fn game_version(&self) -> &'static str {
-        self.game.game_version()
+        ClientReloadListenerContext::game_version(&self.at)
     }
     fn server_data_version(&self) -> i32 {
-        self.game.server_data_version()
+        ClientReloadListenerContext::server_data_version(&self.at)
     }
     fn sunrise_version(&self) -> &'static str {
-        self.game.sunrise_version()
+        ClientReloadListenerContext::sunrise_version(&self.at)
     }
     fn game_tests_enabled(&self) -> bool {
-        self.game.game_tests_enabled()
+        ClientReloadListenerContext::game_tests_enabled(&self.at)
     }
     fn on(&self, mod_id: &str) -> bool {
-        self.game.on(mod_id)
+        ClientReloadListenerContext::on(&self.at, mod_id)
     }
     fn is_loaded(&self, id: &str) -> bool {
-        self.game.is_loaded(id)
+        ClientReloadListenerContext::is_loaded(&self.at, id)
     }
     fn setting(
         &self,
@@ -114,13 +114,13 @@ impl ClientReloadListenerContext for CapturedReloadContext<'_, '_> {
         Ok(spec.read(self.captured.setting(owner, &spec.key)))
     }
     fn math_profile(&self) -> mod_api::MathProfile {
-        self.game.math_profile()
+        ClientReloadListenerContext::math_profile(&self.at)
     }
     fn text_string(&self, text: &mod_api::Text) -> String {
-        self.game.text_string(text)
+        ClientReloadListenerContext::text_string(&self.at, text)
     }
     fn published(&self) -> Option<&dyn ClientReloadHost> {
-        self.game.published()
+        ClientReloadListenerContext::published(&self.at)
     }
 }
 
@@ -129,13 +129,14 @@ impl ClientGame<'_> {
     /// (`native_add_client_reload_listeners`), gated on the hook being
     /// listened to.
     pub fn register_client_reload_listeners(
-        &self,
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
         captured: &sunrise_world::native_load_context::SettingsCapture,
     ) -> mod_api::ClientListenerRegistry {
         let mut listeners = <mod_api::ClientListenerRegistry as ClientReloadListenersOrder>::new();
         if mod_api::__private::listened(HookId::AddClientReloadListeners) {
             let context = CapturedReloadContext {
-                game: self,
+                at: crate::game::client_side::ClientAt { g: self, lp },
                 captured,
             };
             crate::game::native_hooks::add_client_reload_listeners::native_add_client_reload_listeners(

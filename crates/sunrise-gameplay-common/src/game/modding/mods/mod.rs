@@ -102,7 +102,7 @@ pub(in crate::game) fn read_contents(
 
 #[derive(Default)]
 pub struct CodeSwitches {
-    pub(in crate::game) disabled: std::collections::BTreeSet<String>,
+    pub(in crate::game) disabled: std::collections::BTreeSet<String>, // LOOKUP
     pub(in crate::game) applied: std::sync::atomic::AtomicBool,
 }
 
@@ -145,14 +145,14 @@ pub struct ModsState {
     pub startup_admission: Option<Arc<package_files::StartupAdmission>>,
     /// The content mods the loaded resources were built with: a switch the
     /// game can apply live moves it to the player's choice (`switch_mods`).
-    pub applied: Option<std::collections::BTreeSet<String>>,
+    pub applied: Option<std::collections::BTreeSet<String>>, // LOOKUP
     /// A live switch's resource reload is running: when it applied, the server
     /// reloads its data from the new root. Its start, for the log.
     pub live: Option<std::time::Instant>,
     /// The content mods installed, and those of them with only assets and
     /// data (`mod_content::live_switch`): they switch with a world open.
-    pub content_ids: std::collections::BTreeSet<String>,
-    pub live_ids: std::collections::BTreeSet<String>,
+    pub content_ids: std::collections::BTreeSet<String>, // LOOKUP
+    pub live_ids: std::collections::BTreeSet<String>, // LOOKUP
     /// The server's data comes from a root a live switch built, not the one
     /// `res` was loaded from: the world tables are built from it even with no
     /// data pack (`stage_world_tables`).
@@ -163,9 +163,9 @@ pub struct ModsState {
     /// `(content_id, host_id)`.
     pub disabled_served: Arc<[(String, String)]>,
     /// Native hosts with active or withheld served packages at startup.
-    pub restart_bound_hosts: BTreeSet<String>,
+    pub restart_bound_hosts: BTreeSet<String>, // LOOKUP
     /// Built-in mod IDs forced on for this state (in addition to startup's process-wide set).
-    pub required_builtins: BTreeSet<String>,
+    pub required_builtins: BTreeSet<String>, // LOOKUP
     /// The entries of the mods' datapack registries this world session has published, at the
     /// generation of the load or reload that built them; `None` when no mod declared one.
     pub datapack_registries: Option<Arc<mod_api::DatapackRegistrySet>>,
@@ -200,7 +200,7 @@ impl ModsState {
     /// `resolve_effective_mods` resolver over the loaded native and selected content manifests.
     fn resolver_required_builtins(
         &self,
-        wanted_disabled: &std::collections::BTreeSet<String>,
+        wanted_disabled: &std::collections::BTreeSet<String>, // LOOKUP
     ) -> std::collections::BTreeSet<String> {
         let mut manifests: Vec<&sunrise_mod_package::Manifest> =
             self.native.packages().iter().map(|p| &p.manifest).collect();
@@ -210,7 +210,7 @@ impl ModsState {
         }
         let overrides = sunrise_mod_package::dependencies::Overrides::read(&self.overrides_dir)
             .unwrap_or_default();
-        let explicit_on = std::collections::BTreeSet::new();
+        let explicit_on = std::collections::BTreeSet::new(); // LOOKUP
         match sunrise_mod_package::dependencies::resolve_effective_mods(
             &manifests,
             &explicit_on,
@@ -218,7 +218,7 @@ impl ModsState {
             self.installation_side,
             &overrides,
         ) {
-            Ok(effective) => effective.required_builtins.into_keys().collect(),
+            Ok(effective) => effective.required_builtins.into_keys().collect(), // ORDER-FREE: sorted keys
             Err(_) => std::collections::BTreeSet::new(),
         }
     }
@@ -229,12 +229,13 @@ impl ModsState {
     /// saved toggle is off.
     pub fn reconcile_code_switches(
         &self,
-        wanted_disabled: &std::collections::BTreeSet<String>,
+        wanted_disabled: &std::collections::BTreeSet<String>, // LOOKUP
     ) -> (std::collections::BTreeSet<String>, Vec<String>) {
         let resolver_required = self.resolver_required_builtins(wanted_disabled);
         let mut effective = wanted_disabled.clone();
         effective.retain(|id| !self.is_required_builtin(id) && !resolver_required.contains(id));
         let mut waiting = Vec::new();
+        // ORDER-FREE: sorted keys
         for host in &self.restart_bound_hosts {
             let applied_off = self.startup_code_disabled(host);
             let wanted_off = wanted_disabled.contains(host);
@@ -254,7 +255,7 @@ impl ModsState {
     /// restart-bound serving hosts and required built-ins).
     pub fn code_disabled(
         &self,
-        wanted_disabled: &std::collections::BTreeSet<String>,
+        wanted_disabled: &std::collections::BTreeSet<String>, // LOOKUP
         id: &str,
     ) -> bool {
         if self.is_required_builtin(id)
@@ -320,7 +321,7 @@ impl ModsState {
     pub fn select(
         &mut self,
         game_dir: &std::path::Path,
-        enabled: &std::collections::BTreeSet<String>,
+        enabled: &std::collections::BTreeSet<String>, // LOOKUP
     ) {
         let mut disabled_served = Vec::new();
         self.selected =
@@ -440,7 +441,7 @@ pub use item_data_load::{LoadRole, load_item_data};
 pub(in crate::game) fn builtin_registry_names(
     root: &Path,
 ) -> sunrise_game_data::Result<BTreeMap<String, Vec<String>>> {
-    let mut registries: BTreeMap<_, _> = builtin_registries(root)?
+    let mut registries: BTreeMap<_, _> = builtin_registries(root)? // LOOKUP
         .registries
         .into_iter()
         .map(|(name, ids)| (name, ids.names))
@@ -471,8 +472,8 @@ pub(in crate::game) fn registration_registry_names(
 pub fn install_registration_data(
     root: &Path,
     directory: PathBuf,
-    runtime_files: BTreeMap<String, Arc<dyn mod_api::RuntimeFileSource>>,
-    package_files: BTreeMap<String, Arc<dyn mod_api::PackageFileSource>>,
+    runtime_files: BTreeMap<String, Arc<dyn mod_api::RuntimeFileSource>>, // LOOKUP
+    package_files: BTreeMap<String, Arc<dyn mod_api::PackageFileSource>>, // LOOKUP
 ) -> sunrise_game_data::Result<()> {
     let packages = mod_api::__private::loaded_mods();
     // Starling: Android starts before the game files exist (its setup screen prepares them, no
@@ -525,7 +526,11 @@ pub fn register_components(root: &std::path::Path) -> sunrise_game_data::Result<
     let types = builtin
         .get("minecraft:data_component_type")
         .ok_or("missing data component registry")?;
-    let mut seen = std::collections::HashMap::<String, &'static str>::with_capacity(entries.len());
+    let mut seen =
+        sunrise_core::fast_hash::FxHashMap::<String, &'static str>::with_capacity_and_hasher(
+            entries.len(),
+            Default::default(),
+        ); // LOOKUP
     let mut names = Vec::with_capacity(entries.len());
     let mut instance_identity = Vec::new();
     for entry in entries {
@@ -630,7 +635,7 @@ impl std::error::Error for DeclarationFailures {}
 #[derive(Clone, Default)]
 pub struct NativeDeclared {
     pub refusals: Vec<DeclarationRefusal>,
-    pub batches: BTreeMap<&'static str, DeclaredContent>,
+    pub batches: BTreeMap<&'static str, DeclaredContent>, // LOOKUP
 }
 
 impl NativeDeclared {
@@ -775,7 +780,7 @@ pub struct ContentOverlay {
 pub fn refuse_primary_namespace_claims(
     manifests: &[&sunrise_mod_package::Manifest],
 ) -> sunrise_game_data::Result<()> {
-    let mut primary: std::collections::HashSet<&str> = manifests
+    let mut primary: sunrise_core::fast_hash::FxHashSet<&str> = manifests // LOOKUP
         .iter()
         .map(|manifest| manifest.id.as_str())
         .collect();
@@ -947,7 +952,7 @@ pub(in crate::game) fn content_overlay_with_refusals(
         manifest: &p.package.manifest,
         content_only: true,
     });
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = sunrise_core::fast_hash::FxHashSet::default(); // LOOKUP
     let packages: Vec<_> = native
         .chain(content)
         .filter(|source| {
@@ -1009,22 +1014,29 @@ pub(in crate::game) fn content_overlay_with_refusals(
         {
             return Err(e.into());
         }
-        let known = match &mut known {
-            Some(types) => types,
-            None => match mod_content::known_components(root) {
-                Ok(types) => known.insert(types),
-                Err(e) => {
-                    log::warn!("Sunrise: content mods not loaded: {e}");
-                    return Err(e);
+        let empty_known = std::collections::BTreeSet::new(); // LOOKUP
+        // LOOKUP
+        let known_ref: &std::collections::BTreeSet<String> =
+            if mod_content::needs_known_components(&content) {
+                match &mut known {
+                    Some(types) => types,
+                    None => match mod_content::known_components(root) {
+                        Ok(types) => known.insert(types),
+                        Err(e) => {
+                            log::warn!("Sunrise: content mods not loaded: {e}");
+                            return Err(e);
+                        }
+                    },
                 }
-            },
-        };
+            } else {
+                &empty_known
+            };
         let candidate = ContentMod {
             id: m.id.clone(),
             content,
             jars: m.jar.clone(),
         };
-        match mod_content::accept_mod(&mut mods, candidate, known) {
+        match mod_content::accept_mod(&mut mods, candidate, known_ref) {
             Ok(_) => {}
             Err(e) if m.served_by.is_some() => {
                 return Err(Box::new(ServedContentLoadError {
@@ -1428,6 +1440,10 @@ pub fn register_iterated_registries(
             .or_else(|| general.slot(id).map(|_| false))
     })
     .map_err(|errors| errors.join("\n"))?;
+    sunrise_sim::projectiles::bind_thrown_type_keys(mod_api::__private::resolved_entity_type_key)
+        .map_err(|errors| errors.join("\n"))?;
+    sunrise_sim::projectiles::bind_arrow_type_keys(mod_api::__private::resolved_entity_type_key)
+        .map_err(|errors| errors.join("\n"))?;
     if let Some(ids) = builtin.get("minecraft:game_event") {
         mod_api::__private::resolve_game_events(ids.names.iter().map(String::as_str))
             .map_err(|errors| errors.join("\n"))?;
@@ -1471,7 +1487,7 @@ pub(in crate::game) fn register_block_entity_types(
         }),
     );
     let blocks = builtin.get("minecraft:block");
-    let content_blocks: std::collections::HashSet<&str> = mods
+    let content_blocks: sunrise_core::fast_hash::FxHashSet<&str> = mods // LOOKUP
         .iter()
         .flat_map(|m| m.content.blocks.iter().map(|block| block.id.as_str()))
         .collect();
@@ -1537,7 +1553,7 @@ pub(in crate::game) fn register_block_entity_types(
     let blocks = blocks.ok_or("missing block registry")?;
     let behavior: serde_json::Value =
         sunrise_world::json_file::read(&root.join("block-behaviours.json"))?;
-    let classes: std::collections::BTreeMap<&str, Vec<&str>> = behavior["blocks"]
+    let classes: std::collections::BTreeMap<&str, Vec<&str>> = behavior["blocks"] // LOOKUP
         .as_array()
         .ok_or("missing block behaviors")?
         .iter()
@@ -1553,7 +1569,7 @@ pub(in crate::game) fn register_block_entity_types(
         })
         .collect();
     // Use the original valid sets for every addition; listener order cannot relax the constraint.
-    let bases: std::collections::BTreeMap<String, String> = types
+    let bases: std::collections::BTreeMap<String, String> = types // LOOKUP
         .names()
         .filter_map(|kind| {
             let mut valid = types
@@ -1712,27 +1728,31 @@ pub fn validate_entity_type_families(
 /// startup root. Living types are mobs, loaded with vanilla's from the
 /// content root's `entity-types.json`.
 pub(in crate::game) fn register_entity_types(mods: &[sunrise_sim::mod_content::ContentMod]) {
-    use sunrise_sim::{lan::tracking, projectiles};
+    use sunrise_sim::{lan::track, projectiles};
     let mut types = sunrise_sim::mod_content::entity_types(mods);
     let templates = types.iter().map(|t| (t.id.clone(), t.template.clone()));
-    let templates_set = tracking::register_templates(templates);
+    let templates_set = track::register_templates(templates);
     let templates_changed = !templates_set
-        && tracking::templates()
+        && track::templates()
             .iter()
             .copied()
             .ne(types.iter().map(|t| (t.id.as_str(), t.template.as_str())));
     types.retain(|t| t.item.is_some());
+    let (arrows, thrown): (Vec<_>, Vec<_>) = types.into_iter().partition(|t| t.is_arrow());
     let set = projectiles::register_thrown_types(
-        types
+        thrown
             .iter()
             .filter_map(|t| Some((t.id.clone(), t.item.clone()?, t.damage))),
     );
-    let thrown_changed = !set
-        && projectiles::thrown_types()
-            .iter()
-            .map(|t| t.id)
-            .ne(types.iter().map(|t| t.id.as_str()));
-    if templates_changed || thrown_changed {
+    let thrown_changed =
+        !set && projectiles::declared_thrown_ids().ne(thrown.iter().map(|t| t.id.as_str()));
+    let set = projectiles::register_arrow_types(arrows.iter().filter_map(|t| {
+        let base_damage = t.base_damage.unwrap_or(projectiles::ARROW_BASE_DAMAGE);
+        Some((t.id.clone(), t.item.clone()?, base_damage))
+    }));
+    let arrows_changed =
+        !set && projectiles::declared_arrow_ids().ne(arrows.iter().map(|t| t.id.as_str()));
+    if templates_changed || thrown_changed || arrows_changed {
         log::warn!("Sunrise: the mods' entity types changed; restart the game to use them");
     }
 }
@@ -1802,7 +1822,7 @@ pub(in crate::game) type Verdict = Option<std::result::Result<(), &'static str>>
 /// shortcut: a file edited inside an unpacked mod folder keeps the folder's time; `--dev-mod`
 /// folders are never remembered, a player's are replaced whole by the launcher.
 pub(in crate::game) static VERDICTS: std::sync::Mutex<
-    std::collections::BTreeMap<(PathBuf, std::time::SystemTime), Verdict>,
+    std::collections::BTreeMap<(PathBuf, std::time::SystemTime), Verdict>, // LOOKUP
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 pub(in crate::game) fn verdict_key(
@@ -1856,8 +1876,8 @@ pub fn live_switch_of(
     path: &std::path::Path,
     package: &sunrise_mod_package::Package,
     dev: bool,
-    content_ids: &mut std::collections::BTreeSet<String>,
-    live_ids: &mut std::collections::BTreeSet<String>,
+    content_ids: &mut std::collections::BTreeSet<String>, // LOOKUP
+    live_ids: &mut std::collections::BTreeSet<String>,    // LOOKUP
 ) {
     if package.is_code() {
         return;
@@ -1964,7 +1984,7 @@ pub struct ModsReload {
     pub data_source: sunrise_assets::resource_source::ResourceSource,
     pub data_changes: sunrise_assets::resource_source::ResourceSource,
     pub additional_data: Arc<[Arc<sunrise_level::datapack::DataPack>]>,
-    pub enabled: std::collections::BTreeSet<String>,
+    pub enabled: std::collections::BTreeSet<String>, // LOOKUP
     pub selected: Arc<[sunrise_mod_package::selection::SelectedPackage]>,
     pub refused: Arc<Mutex<Vec<MissingJar>>>,
 }
@@ -2064,7 +2084,10 @@ impl crate::game::CommonGame<'_> {
 pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Publish the initial generation's captured settings to its loop readers.
     /// An integrated server has a distinct origin and captures its own inputs.
-    fn refresh_loop_context(&mut self) -> sunrise_game_data::Result<()> {
+    fn refresh_loop_context(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+    ) -> sunrise_game_data::Result<()> {
         let role = self.options.execution_role;
         let load = self.res.core.item_data.context();
         let context = if load.origin() == role.data_load_origin() {
@@ -2072,11 +2095,15 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         } else {
             self.prepare_loop_context(&self.options.resources)?
         };
-        self.install_loop_context(context);
+        self.install_loop_context(lp, context);
         Ok(())
     }
 
-    fn install_loop_context(&mut self, context: PreparedLoopContext) {
+    fn install_loop_context(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        context: PreparedLoopContext,
+    ) {
         self.protect_condition_root();
         self.loop_context = context.game;
         self.refresh_recipe_property_context();
@@ -2084,7 +2111,7 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         if let Some(worldgen) = context.worldgen {
             sunrise_world::native_worldgen_hooks::publish_context(Arc::new(worldgen));
         }
-        self.sync_native_settings_from_loop_context();
+        self.sync_native_settings_from_loop_context(lp);
     }
 
     /// Apply the player's switches at the canonical native dispatch boundary.
@@ -2108,12 +2135,14 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         paths.retain(|p| !self.mods.dev.contains(p));
         paths.extend(self.mods.dev.iter().cloned());
         let (mut content_ids, mut live_ids) = Default::default();
-        let mut info = std::collections::BTreeMap::new();
+        let mut info = std::collections::BTreeMap::new(); // LOOKUP
         let installed = paths
             .iter()
             .map(|path| {
                 let file = path.file_name().unwrap_or_default().to_string_lossy();
-                let package = match sunrise_mod_package::Package::read(path) {
+                // This game's line only: a package for another one is a row naming both lines,
+                // and none of its content is read.
+                let package = match sunrise_mod_package::Package::read_for_game(path) {
                     Ok(package) => package,
                     Err(e) => {
                         log::warn!("Sunrise: mod {file} can't be read: {e}");
@@ -2150,6 +2179,7 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             })
             .collect();
         crate::game::Side::mods_list_mut(self.side_state_mut()).installed = installed;
+        // ORDER-FREE: sorted keys
         for (id, info) in &mut info {
             info.warnings = mod_api::__private::registration_warnings(id)
                 .into_iter()
@@ -2199,6 +2229,17 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> ModGameExt1<'__sg> for G {}
+
+#[cfg(any(test, feature = "test-support"))]
+const LIVING_MOD_TYPE_IDS: [&str; 7] = [
+    "ruby:ghoul",
+    "ruby:settler",
+    "ruby:merchant",
+    "ruby:hound",
+    "ruby:tabby",
+    "ruby:macaw",
+    "ruby:bolt",
+];
 
 /// Mob types loaded from a scratch root whose `entity-types.json` has a
 /// zombie, a villager, a wandering trader, a wolf, a cat and a parrot, and the
@@ -2271,6 +2312,14 @@ pub fn with_living_mod_type_fixture<R>(
         }))
         .unwrap(),
     );
+    mod_api::__private::resolve_entity_types(
+        mod_api::__private::entity_types::VANILLA_NAMES
+            .iter()
+            .copied()
+            .chain(LIVING_MOD_TYPE_IDS),
+        |_| None,
+    )
+    .unwrap();
     let types = sunrise_sim::mobs::MobTypes::load_for_server(&root, attributes).unwrap();
     let result = run(
         &root,

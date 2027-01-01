@@ -1,1 +1,3 @@
 sunrise-client cut_layout::game::server_side::native_entity_refs::tests::destroy_block_passes_breaker_to_loot_and_game_event lib daily child-process
+sunrise-client cut_layout::game::server_side::native_entity_refs::tests::level_writer_destroys_blocks_with_optional_drops lib daily child-process
+sunrise-client cut_layout::game::server_side::native_level_events::tests::a_write_hook_destroys_its_block_with_drops_and_effects lib daily resources

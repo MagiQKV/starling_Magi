@@ -1,0 +1,3 @@
+ids = ["method:LevelWriteHost::destroy_block"]
+why = "Block hooks can break blocks with drops, break effects and the block destroy game event through the level writer they already receive."
+migrate = "Call destroy_block(pos, drop) from a block hook instead of deferring the break until a ServerHost is available."

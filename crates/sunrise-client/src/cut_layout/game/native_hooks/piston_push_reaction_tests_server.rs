@@ -59,6 +59,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
             return;
         }
         with_game_role(root, ExecutionRole::IntegratedServer, |game| {
+            game.with_turn(|game, lp| {
             use sunrise_core::nbt::Tag;
             use sunrise_items::items::ItemStack;
             use sunrise_level::{
@@ -77,13 +78,15 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
             let block = registry.default_state(name).unwrap();
             let piston = state(registry, "minecraft:piston", &[("facing", "east")]);
             let power = registry.default_state("minecraft:redstone_block").unwrap();
-            game.world
+            lp.common.lv
+                .world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.block_ticks
+            lp.common.lv
+                .block_ticks
                 .add_empty_chunk(ChunkPos::new(0, 0))
                 .unwrap();
-            game.with_level(|_, level, _| {
+            game.with_level(lp, |_, level, _| {
                 level.set_raw(BlockPos::new(2, 64, 2), piston);
                 level.set_raw(BlockPos::new(1, 64, 2), power);
                 level.set_raw(BlockPos::new(3, 64, 2), block);
@@ -113,11 +116,11 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
             } else {
                 BlockEntity::Chest(slots.clone())
             };
-            game.world.block_entities.insert(from, entity);
+            lp.common.lv.world.block_entities.insert(from, entity);
             let old_ticker = if case == "furnace" {
                 let states = game.ticking_states();
-                game.world.block_entities.set_states(states);
-                let world = &mut game.world;
+                lp.common.lv.world.block_entities.set_states(states);
+                let world = &mut lp.common.lv.world;
                 let chunks = &world.chunks;
                 let tickers = world.block_entities.tickers(|p| {
                     chunks
@@ -131,9 +134,9 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                 None
             };
             let custom = Tag::String("Moving chest".into());
-            game.world.block_names.insert(from, custom.clone());
+            lp.common.lv.world.block_names.insert(from, custom.clone());
             let lock = Tag::compound([("items", Tag::String("minecraft:diamond".into()))]);
-            game.world.set_block_lock(
+            lp.common.lv.world.set_block_lock(
                 from,
                 &Tag::compound([
                     ("id", Tag::String(name.into())),
@@ -150,7 +153,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                     ),
                 ]),
             );
-            game.world.set_container_stack_limit(from, 13);
+            lp.common.lv.world.set_container_stack_limit(from, 13);
             if case == "loot" || case == "mixed-loot" {
                 let files = [("loot_table/test:carry".into(), vec![br#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#.to_vec()])];
                 let loot = sunrise_world::loot::LootData::load(
@@ -160,34 +163,36 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                         ..sunrise_world::loot::PackOverlay::default()
                     },
                     game.res.item_defaults(),
+                    |_| {},
+                    &DiamondRows,
                 )
                 .unwrap();
                 game.server.server_loot.0.set(Some(Arc::new(loot)));
-                let mut extras = game.world.block_entity_extras(from);
+                let mut extras = lp.common.lv.world.block_entity_extras(from);
                 extras.pending_loot = Some(PendingContainerLoot {
                     table: Tag::String("test:carry".into()),
                     seed: Some(Tag::Long(37)),
                 });
-                game.world.set_block_entity_extras(from, extras);
+                lp.common.lv.world.set_block_entity_extras(from, extras);
             }
             if case == "hopper" || case == "same-scope" {
-                game.server.hoppers.insert(
+                lp.lv.hoppers.insert(
                     from,
                     sunrise_gameplay_common::hoppers::HopperState::with_cooldown(40),
                 );
             }
-            game.server.lid_openers.insert(from, 2);
-            game.world.chest_openers.insert(from, (2, 4.0));
-            game.server.be_anims.level.bells.insert(
+            lp.lv.lid_openers.insert(from, 2);
+            lp.common.lv.world.chest_openers.insert(from, (2, 4.0));
+            lp.lv.anims.bells.insert(
                 [3, 64, 2],
                 sunrise_level::block_entity_ticks::Bell::default(),
             );
-            game.container = Some(from);
+            lp.common.pl.container = Some(from);
             game.server.open_container_slots = Some((from, 27));
             if case == "same-scope" {
                 let far = (5, 64, 2);
                 let air = registry.default_state("minecraft:air").unwrap();
-                game.with_level(|_, level, _| {
+                game.with_level(lp, |_, level, _| {
                     level.carry_mod_block_entity(BlockPos::new(3, 64, 2), BlockPos::new(4, 64, 2));
                     level.set_raw(BlockPos::new(3, 64, 2), air);
                     level.set_raw(BlockPos::new(4, 64, 2), block);
@@ -197,21 +202,21 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                     level.set_raw(BlockPos::new(5, 64, 2), block);
                     assert!(level.land_carried_block_entity(BlockPos::new(5, 64, 2)));
                 });
-                assert_eq!(game.hopper_cooldown(far), 40);
+                assert_eq!(game.hopper_cooldown(lp, far), 40);
                 assert!(
-                    !game.server.hoppers.contains_key(&from)
-                        && !game.server.hoppers.contains_key(&to)
+                    !lp.lv.hoppers.contains_key(&from)
+                        && !lp.lv.hoppers.contains_key(&to)
                 );
                 assert!(
-                    matches!(game.world.block_entities.get(&far),Some(BlockEntity::Chest(after)) if after==&slots)
+                    matches!(lp.common.lv.world.block_entities.get(&far),Some(BlockEntity::Chest(after)) if after==&slots)
                 );
-                assert_eq!(game.world.block_names.get(&far), Some(&custom));
-                assert_eq!(game.world.block_lock(far), Some(&lock));
-                assert_eq!(game.world.container_stack_limit(far), Some(13));
-                assert_eq!(game.world.block_entities.iter_mut().count(), 1);
+                assert_eq!(lp.common.lv.world.block_names.get(&far), Some(&custom));
+                assert_eq!(lp.common.lv.world.block_lock(far), Some(&lock));
+                assert_eq!(lp.common.lv.world.container_stack_limit(far), Some(13));
+                assert_eq!(lp.common.lv.world.block_entities.iter_mut().count(), 1);
                 return;
             }
-            game.with_level(|b, level, ticks| {
+            game.with_level(lp, |b, level, ticks| {
                 b.client_block_event(
                     level,
                     ticks,
@@ -221,19 +226,19 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                 );
             });
             assert!(
-                game.container.is_none(),
+                lp.common.pl.container.is_none(),
                 "source menu closes rather than following another holder"
             );
-            assert!(game.world.block_entities.get(&from).is_none());
-            assert!(!game.world.block_names.contains_key(&from));
-            assert!(game.world.block_lock(from).is_none());
-            assert_eq!(game.world.container_stack_limit(from), None);
-            assert!(!game.server.lid_openers.contains_key(&from));
-            assert!(!game.world.chest_openers.contains_key(&from));
-            assert!(!game.server.be_anims.level.bells.contains_key(&[3, 64, 2]));
+            assert!(lp.common.lv.world.block_entities.get(&from).is_none());
+            assert!(!lp.common.lv.world.block_names.contains_key(&from));
+            assert!(lp.common.lv.world.block_lock(from).is_none());
+            assert_eq!(lp.common.lv.world.container_stack_limit(from), None);
+            assert!(!lp.lv.lid_openers.contains_key(&from));
+            assert!(!lp.common.lv.world.chest_openers.contains_key(&from));
+            assert!(!lp.lv.anims.bells.contains_key(&[3, 64, 2]));
             // Save/reload in flight also keeps the position-owned fields.
             let at = BlockPos::new(4, 64, 2);
-            let moving = game
+            let moving = lp.common.lv
                 .block_ticks
                 .moving_pistons
                 .iter()
@@ -241,25 +246,26 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                 .unwrap()
                 .1;
             let saved = game.saved_moving_piston(
-                at,
+                &lp.common, at,
                 &moving,
                 sunrise_mod_runtime::attachments::CodecContext::empty(),
             );
-            game.world.block_entities.discard_carried(&to);
+            lp.common.lv.world.block_entities.discard_carried(&to);
             let mut extras = sunrise_sim::save::ChunkExtras::default();
             extras.block_entities.push(saved);
-            game.restore_moving_piston(at, moving, Some(&extras));
+            game.restore_moving_piston(&mut lp.common, at, moving, Some(&extras));
             for _ in 0..10 {
-                game.world.game_time += 1;
-                game.with_level(|b, level, ticks| b.client_tick_block_entities(level, ticks));
+                game.level_data.game_time += 1;
+                game.with_level(lp, |b, level, ticks| b.client_tick_block_entities(level, ticks));
             }
-            assert_eq!(game.world.block_entities.iter_mut().count(), 1);
-            assert!(game.world.block_entities.get(&from).is_none());
-            assert_eq!(game.world.block_names.get(&to), Some(&custom));
-            assert_eq!(game.world.block_lock(to), Some(&lock));
-            assert_eq!(game.world.container_stack_limit(to), Some(13));
+            assert_eq!(lp.common.lv.world.block_entities.iter_mut().count(), 1);
+            assert!(lp.common.lv.world.block_entities.get(&from).is_none());
+            assert_eq!(lp.common.lv.world.block_names.get(&to), Some(&custom));
+            assert_eq!(lp.common.lv.world.block_lock(to), Some(&lock));
+            assert_eq!(lp.common.lv.world.container_stack_limit(to), Some(13));
             assert_eq!(
-                game.world
+                lp.common.lv
+                    .world
                     .block_entity_extras(to)
                     .source
                     .unwrap()
@@ -270,11 +276,11 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
             );
             if case == "furnace" {
                 assert!(
-                    matches!(game.world.block_entities.get(&to),Some(BlockEntity::Furnace(f)) if f.lit_remaining==100)
+                    matches!(lp.common.lv.world.block_entities.get(&to),Some(BlockEntity::Furnace(f)) if f.lit_remaining==100)
                 );
                 let states = game.ticking_states();
-                game.world.block_entities.set_states(states);
-                let world = &mut game.world;
+                lp.common.lv.world.block_entities.set_states(states);
+                let world = &mut lp.common.lv.world;
                 let chunks = &world.chunks;
                 let slots = world.block_entities.tickers(|p| {
                     chunks
@@ -284,27 +290,27 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                         .0
                 });
                 assert!(slots.iter().any(|(p, _)| *p == to));
-                assert!(!game.world.block_entities.is_live(old_ticker.unwrap()));
+                assert!(!lp.common.lv.world.block_entities.is_live(old_ticker.unwrap()));
                 assert!(!slots.iter().any(|(p, _)| *p == from));
-                game.tick_furnace(to).unwrap();
+                game.tick_furnace(lp, to).unwrap();
                 assert!(
-                    matches!(game.world.block_entities.get(&to),Some(BlockEntity::Furnace(f)) if f.lit_remaining==99)
+                    matches!(lp.common.lv.world.block_entities.get(&to),Some(BlockEntity::Furnace(f)) if f.lit_remaining==99)
                 );
             } else {
                 assert!(
-                    matches!(game.world.block_entities.get(&to),Some(BlockEntity::Chest(after)) if after==&slots)
+                    matches!(lp.common.lv.world.block_entities.get(&to),Some(BlockEntity::Chest(after)) if after==&slots)
                 );
                 if case == "hopper" {
-                    assert!(!game.server.hoppers.contains_key(&from));
-                    assert_eq!(game.hopper_cooldown(to), 40);
+                    assert!(!lp.lv.hoppers.contains_key(&from));
+                    assert_eq!(game.hopper_cooldown(lp, to), 40);
                 } else if case != "loot" && case != "mixed-loot" {
-                    game.spectator_open_menu([4, 64, 2]);
-                    assert_eq!(game.container, Some(to));
+                    game.spectator_open_menu(lp, [4, 64, 2]);
+                    assert_eq!(lp.common.pl.container, Some(to));
                 }
             }
-            let tag = game.block_entity_nbt([4, 64, 2]).unwrap();
+            let tag = game.block_entity_nbt(lp, [4, 64, 2]).unwrap();
             assert_eq!(tag.get("x"), Some(&Tag::Int(4)));
-            assert!(game.block_entity_nbt([3, 64, 2]).is_none());
+            assert!(game.block_entity_nbt(lp, [3, 64, 2]).is_none());
             if case == "mixed-loot" {
                 assert_eq!(
                     tag.get("LootTable"),
@@ -312,21 +318,22 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                 );
                 assert_eq!(tag.get("LootTableSeed"), Some(&Tag::Long(37)));
                 game.build_registries();
-                assert!(game.as_console(|g| g.run_command(
+                assert!(game.as_console(lp, |g, lp| g.run_command(
+                    lp,
                     "execute if items block 4 64 2 container.* minecraft:diamond run say mixed"
                 )));
-                assert!(game.world.block_entity_extras(to).pending_loot.is_none());
+                assert!(lp.common.lv.world.block_entity_extras(to).pending_loot.is_none());
                 assert_eq!(
-                    game.world.block_entities.get(&to).unwrap().slots(),
+                    lp.common.lv.world.block_entities.get(&to).unwrap().slots(),
                     slots.as_slice()
                 );
             }
             let mut batch = sunrise_sim::save::chunks_with_block_entities(
-                game.world.chunks.values(),
-                &game.world.block_entities,
-                &game.world.block_names,
+                lp.common.lv.world.chunks.values(),
+                &lp.common.lv.world.block_entities,
+                &lp.common.lv.world.block_names,
             );
-            game.attach_save_data(&mut batch[0]);
+            game.attach_save_data(lp, &mut batch[0]);
             let encoded = sunrise_sim::save::encode(
                 &batch[0],
                 registry,
@@ -355,7 +362,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
             assert_eq!(tag.get("CustomName"), Some(&custom));
             assert_eq!(tag.get("lock"), Some(&lock));
             if case == "loot" {
-                let roll = game.world.block_entity_extras(to).pending_loot.unwrap();
+                let roll = lp.common.lv.world.block_entity_extras(to).pending_loot.unwrap();
                 assert_eq!(roll.seed, Some(Tag::Long(37)));
 
                 assert_eq!(
@@ -395,14 +402,14 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                     .find(|(p, _)| *p == to)
                     .unwrap();
                 assert_eq!(entity.slots(), slots.as_slice());
-                game.world.block_entities.remove(&to);
-                game.world.block_entities.insert(to, entity.clone());
-                game.world.chunks.insert((0, 0), Arc::new(loaded));
+                lp.common.lv.world.block_entities.remove(&to);
+                lp.common.lv.world.block_entities.insert(to, entity.clone());
+                lp.common.lv.world.chunks.insert((0, 0), Arc::new(loaded));
                 game.build_registries();
                 for _ in 0..2 {
-                    assert!(game.as_console(|g|g.run_command("execute if items block 4 64 2 container.* minecraft:diamond run say carried")));
-                    assert!(game.world.block_entity_extras(to).pending_loot.is_none());
-                    let count: u32 = game
+                    assert!(game.as_console(lp, |g, lp| g.run_command(lp, "execute if items block 4 64 2 container.* minecraft:diamond run say carried")));
+                    assert!(lp.common.lv.world.block_entity_extras(to).pending_loot.is_none());
+                    let count: u32 = lp.common.lv
                         .world
                         .block_entities
                         .get(&to)
@@ -416,8 +423,69 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                     assert_eq!(count, if case == "loot" { 1 } else { 7 });
                 }
             }
+        })
         });
     });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
+
+struct DiamondRows;
+
+impl sunrise_world::rows::RegistryRows for DiamondRows {
+    fn row(
+        &self,
+        registry: sunrise_world::rows::RowRegistry,
+        id: &sunrise_core::identifier::Identifier,
+    ) -> Option<u32> {
+        (registry == sunrise_world::rows::RowRegistry::ITEM && id.as_str() == "minecraft:diamond")
+            .then_some(0)
+    }
+
+    fn has_tag(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+        _: u32,
+    ) -> bool {
+        false
+    }
+}
+
+impl sunrise_world::loot::bind::GenerationSources for DiamondRows {
+    fn rows(&self) -> &dyn sunrise_world::rows::RegistryRows {
+        self
+    }
+
+    fn has_entry(
+        &self,
+        _: sunrise_world::loot::kinds::RegistryKind,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+
+    fn has_tag(
+        &self,
+        _: sunrise_world::loot::kinds::RegistryKind,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+
+    fn has_row_tag(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+
+    fn has_param_set(&self, _: &sunrise_core::identifier::Identifier) -> bool {
+        false
+    }
+
+    fn registered(&self) -> Option<&dyn sunrise_world::loot::bind::LootRegistry> {
+        None
+    }
+}

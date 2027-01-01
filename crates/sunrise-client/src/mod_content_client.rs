@@ -879,7 +879,7 @@ mod tests {
             use sunrise_core::{
                 geometry::{Direction, Vec3},
                 position::BlockPos,
-                random::LegacyRandom,
+                random::{LegacyRandom, LevelRandom},
             };
             use sunrise_world::level::{
                 LevelAccess, LevelEvent, PlaceContext, PlaceOutcome, Ticks,
@@ -887,7 +887,7 @@ mod tests {
             struct TestLevel {
                 blocks: std::collections::HashMap<BlockPos, BlockStateId>,
                 air: BlockStateId,
-                random: LegacyRandom,
+                random: LevelRandom,
                 events: Vec<LevelEvent>,
                 time: i64,
             }
@@ -902,7 +902,7 @@ mod tests {
                 fn is_loaded(&self, _: BlockPos) -> bool {
                     true
                 }
-                fn random(&mut self) -> &mut LegacyRandom {
+                fn random(&mut self) -> &mut LevelRandom {
                     &mut self.random
                 }
                 fn game_time(&self) -> i64 {
@@ -917,7 +917,7 @@ mod tests {
             let mut level = TestLevel {
                 blocks: [(floor, iron)].into_iter().collect(),
                 air: new.default_state("minecraft:air").unwrap(),
-                random: LegacyRandom::new(1),
+                random: LevelRandom::for_level(LegacyRandom::new(1)),
                 events: Vec::new(),
                 time: 0,
             };
@@ -966,7 +966,7 @@ mod tests {
                 let mut level = TestLevel {
                     blocks: Default::default(),
                     air: new.default_state("minecraft:air").unwrap(),
-                    random: LegacyRandom::new(1),
+                    random: LevelRandom::for_level(LegacyRandom::new(1)),
                     events: Vec::new(),
                     time: 0,
                 };

@@ -28,11 +28,7 @@ use sunrise_protocol::{
         play::{BossAction, Clientbound as C},
     },
 };
-use sunrise_sim::lan::{
-    Joined, NetConfig, Out, PlayerSender,
-    guest::{Guest, SPECTATOR},
-    hub::HubConfig,
-};
+use sunrise_sim::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
 
 /// The fight's tick hook: how often it fired, whether it cancels, and the
 /// answers of `LevelRef::dragon_fight_reset_spike_crystals` while it writes.
@@ -78,7 +74,10 @@ impl Hooks for Probe {
 
 /// Runs `test` in a fresh process (the game fixture installs process-wide
 /// tables) with the probe installed.
-fn with_probe(name: &str, test: impl FnOnce(&mut crate::game::ServerGame<'_>, &Log)) -> bool {
+fn with_probe(
+    name: &str,
+    test: impl FnOnce(&mut crate::game::ServerGame<'_>, &mut crate::game::server_side::ServerTurn, &Log),
+) -> bool {
     if run_fresh_cases(
         &format!("game::server_side::dragon::idle_fight_tests::{name}"),
         "SUNRISE_IDLE_FIGHT_CHILD",
@@ -92,7 +91,9 @@ fn with_probe(name: &str, test: impl FnOnce(&mut crate::game::ServerGame<'_>, &L
         Box::new(Probe(log.clone())),
     )]
     .into();
-    mod_platform::testing::with_mods(mods, || with_game(|game| test(game, &log)));
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| game.with_turn(|game, lp| test(game, lp, &log)))
+    });
     true
 }
 
@@ -125,11 +126,12 @@ const NEAR: [f64; 3] = [0.5, 128.0, 0.5];
 const OVERWORLD: [f64; 3] = [0.5, 100.0, 0.5];
 
 /// A hosting server with no player yet.
-fn host(game: &mut crate::game::ServerGame<'_>) {
+fn host(game: &mut crate::game::ServerGame<'_>, lp: &mut crate::game::server_side::ServerTurn) {
     game.build_registries();
     game.set_allow_commands(true);
-    game.common.player = None;
+    lp.common.pl.player.clear();
     game.lan_host(
+        lp,
         LanSettings {
             port: 0,
             guest_commands: true,
@@ -147,7 +149,6 @@ fn host(game: &mut crate::game::ServerGame<'_>) {
             hardcore: false,
             view_distance: 2,
             simulation_distance: 2,
-            dimension: "minecraft:overworld".into(),
             allow_flight: false,
             seed: 0,
             max_players: 4,
@@ -168,6 +169,7 @@ fn add_guest(
 ) -> mpsc::Receiver<Out> {
     let (tx, rx) = mpsc::channel();
     let mut guest = Guest::new(
+        sunrise_sim::lan::TestSlab::new().alloc(),
         Joined {
             conn,
             uuid: 330 + u128::from(conn),
@@ -190,34 +192,83 @@ fn add_guest(
     guest.loaded = true;
     guest.loading = false;
     guest.load_timeout = 0;
-    game.server.lan.as_mut().unwrap().hub.guests.push(guest);
+    guest.player = sunrise_sim::lan::PlayerSlab::allocate(
+        &mut game.server.players,
+        sunrise_sim::lan::ActorIdentity {
+            conn: guest.conn,
+            uuid: guest.uuid,
+            entity_id: guest.entity_id,
+            fake: guest.is_fake(),
+            name: guest.name.as_str().into(),
+        },
+    )
+    .unwrap();
+    game.server
+        .players
+        .get_mut(guest.player)
+        .unwrap()
+        .body_parts()
+        .seed(at);
+    let lan = game.server.lan.as_mut().unwrap();
+    lan.hub.guests.push(guest, &mut game.server.players);
     rx
 }
 
 /// `TeleportCommand` sending guest `conn` to `dim`.
-fn send(game: &mut crate::game::ServerGame<'_>, conn: u32, dim: Dim, at: [f64; 3]) {
-    game.apply_direct_level_teleport(LevelTeleport {
-        conn,
-        dim,
-        at,
-        rotation: None,
-        motion: crate::teleport_transition::TeleportMotion::Stop,
-        vehicle: None,
-    });
+fn send(
+    game: &mut crate::game::ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+    conn: u32,
+    dim: Dim,
+    at: [f64; 3],
+) {
+    let actor = game.lock_actor(conn).expect("guest actor locked");
+    let source_dim = Dim::try_from_id(&game.command_guest(conn).unwrap().dimension).unwrap();
+    let source = crate::game::server_side::levels::LevelId::loaded(lp, game, source_dim).unwrap();
+    let dest = game.test_admit(
+        lp,
+        crate::game::server_side::admission::LevelChoice::fixture(dim),
+    );
+    game.apply_direct_level_teleport(
+        lp,
+        LevelTeleport {
+            actor,
+            source,
+            dest,
+            at,
+            rotation: None,
+            motion: crate::teleport_transition::TeleportMotion::Stop,
+            vehicle: None,
+        },
+    );
     assert_eq!(game.command_guest(conn).unwrap().dimension, dim.id());
 }
 
-fn tick(game: &mut crate::game::ServerGame<'_>, ticks: usize) {
+fn tick(
+    game: &mut crate::game::ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+    ticks: usize,
+) {
     for _ in 0..ticks {
-        game.tick_server(false).unwrap();
+        game.tick_server(lp, false).unwrap();
     }
 }
 
 /// Opens the End (and with it the fight), then puts the Overworld back in
 /// place.
-fn open_end(game: &mut crate::game::ServerGame<'_>) {
-    assert_eq!(game.enter_command_level(Dim::End), Some(Dim::Overworld));
-    assert_eq!(game.enter_command_level(Dim::Overworld), Some(Dim::End));
+fn open_end(game: &mut crate::game::ServerGame<'_>, lp: &mut crate::game::server_side::ServerTurn) {
+    assert_eq!(
+        (lp.common.lv.dim() != Dim::End && !game.common.options.execution_role.is_client())
+            .then_some(lp.common.lv.dim())
+            .filter(|_| game.set_root_dim(lp, Dim::End).is_ok()),
+        Some(Dim::Overworld)
+    );
+    assert_eq!(
+        (lp.common.lv.dim() != Dim::Overworld && !game.common.options.execution_role.is_client())
+            .then_some(lp.common.lv.dim())
+            .filter(|_| game.set_root_dim(lp, Dim::Overworld).is_ok()),
+        Some(Dim::End)
+    );
 }
 
 /// Two players in the End: one leaves while the other keeps it active. The
@@ -228,40 +279,40 @@ fn open_end(game: &mut crate::game::ServerGame<'_>) {
 fn the_dragon_bar_changes_hands_only_at_the_fights_scans() {
     with_probe(
         "the_dragon_bar_changes_hands_only_at_the_fights_scans",
-        |game, log| {
-            host(game);
-            open_end(game);
+        |game, lp, log| {
+            host(game, lp);
+            open_end(game, lp);
             let stays = add_guest(game, 2, Dim::End, NEAR);
             let leaves = add_guest(game, 3, Dim::End, [10.5, 128.0, 0.5]);
             // Tick 1 scans: both join the audience.
-            tick(game, 1);
+            tick(game, lp, 1);
             assert_eq!(dragon_bar_packets(&stays), [true]);
             assert_eq!(dragon_bar_packets(&leaves), [true]);
             // Scan counter 1 to 4.
-            tick(game, 4);
-            send(game, 3, Dim::Overworld, OVERWORLD);
+            tick(game, lp, 4);
+            send(game, lp, 3, Dim::Overworld, OVERWORLD);
             assert!(
-                game.levels_to_tick().contains(&Dim::End),
+                game.levels_to_tick(lp).contains(&Dim::End),
                 "one player stays"
             );
             // A frozen server runs no fight tick: nothing changes.
-            assert!(game.run_command("tick freeze"));
-            tick(game, 40);
+            assert!(game.run_command(lp, "tick freeze"));
+            tick(game, lp, 40);
             assert_eq!(dragon_bar_packets(&leaves), NONE);
-            assert!(game.run_command("tick unfreeze"));
+            assert!(game.run_command(lp, "tick unfreeze"));
             // Counter 5 to 19.
-            tick(game, 15);
+            tick(game, lp, 15);
             assert_eq!(dragon_bar_packets(&leaves), NONE);
             assert_eq!(log.ticks(), 20);
             // Counter 20: the scan leaves out the player who left, only.
-            tick(game, 1);
+            tick(game, lp, 1);
             assert_eq!(dragon_bar_packets(&leaves), [false]);
             assert_eq!(dragon_bar_packets(&stays), NONE);
             // Back in the End: no bar before the next scan, 20 ticks on.
-            send(game, 3, Dim::End, [10.5, 128.0, 0.5]);
-            tick(game, 19);
+            send(game, lp, 3, Dim::End, [10.5, 128.0, 0.5]);
+            tick(game, lp, 19);
             assert_eq!(dragon_bar_packets(&leaves), NONE);
-            tick(game, 1);
+            tick(game, lp, 1);
             assert_eq!(dragon_bar_packets(&leaves), [true]);
             assert_eq!(dragon_bar_packets(&stays), NONE);
         },
@@ -277,65 +328,65 @@ fn the_dragon_bar_changes_hands_only_at_the_fights_scans() {
 fn a_player_who_left_the_end_leaves_the_dragon_bar_at_the_fights_next_scan() {
     with_probe(
         "a_player_who_left_the_end_leaves_the_dragon_bar_at_the_fights_next_scan",
-        |game, log| {
-            host(game);
-            open_end(game);
+        |game, lp, log| {
+            host(game, lp);
+            open_end(game, lp);
             let rx = add_guest(game, 2, Dim::End, NEAR);
             // Ticks 1 to 5: the first scans and adds the bar.
-            tick(game, 5);
+            tick(game, lp, 5);
             assert_eq!(dragon_bar_packets(&rx), [true]);
             assert_eq!(log.ticks(), 5);
 
             // `/execute in minecraft:overworld run tp`: nothing about the level
             // change removes the bar.
-            send(game, 2, Dim::Overworld, OVERWORLD);
+            send(game, lp, 2, Dim::Overworld, OVERWORLD);
             assert!(
-                !game.levels_to_tick().contains(&Dim::End),
+                !game.levels_to_tick(lp).contains(&Dim::End),
                 "the End is idle"
             );
-            assert!(game.run_command("tick freeze"));
-            tick(game, 40);
+            assert!(game.run_command(lp, "tick freeze"));
+            tick(game, lp, 40);
             assert_eq!(dragon_bar_packets(&rx), NONE);
             assert_eq!(log.ticks(), 5, "no fight tick while frozen");
-            assert!(game.run_command("tick unfreeze"));
+            assert!(game.run_command(lp, "tick unfreeze"));
             // Counter 5 to 19 in the idle End, the hook writing as it runs.
             log.write.store(true, Ordering::SeqCst);
-            tick(game, 15);
+            tick(game, lp, 15);
             log.write.store(false, Ordering::SeqCst);
             assert_eq!(dragon_bar_packets(&rx), NONE);
             assert_eq!(log.ticks(), 20, "the idle End's fight ticks");
             assert_eq!(log.writes_done.load(Ordering::SeqCst), 15);
             assert_eq!(log.writes_refused.load(Ordering::SeqCst), 0);
             // Counter 20: the scan finds nobody in the End.
-            tick(game, 1);
+            tick(game, lp, 1);
             assert_eq!(dragon_bar_packets(&rx), [false]);
 
             // Back, then away again with every fight tick canceled: the hook
             // fires for `emptyTime` 2 to 299 and the scan never runs.
-            send(game, 2, Dim::End, NEAR);
-            tick(game, 20);
+            send(game, lp, 2, Dim::End, NEAR);
+            tick(game, lp, 20);
             assert_eq!(dragon_bar_packets(&rx), [true], "the scan on counter 20");
-            send(game, 2, Dim::Overworld, OVERWORLD);
+            send(game, lp, 2, Dim::Overworld, OVERWORLD);
             log.cancel.store(true, Ordering::SeqCst);
             let before = log.ticks();
-            tick(game, 298);
+            tick(game, lp, 298);
             assert_eq!(log.ticks() - before, 298);
             // `emptyTime` 300 on: no fight tick, so no scan, and the bar stays.
             log.cancel.store(false, Ordering::SeqCst);
-            tick(game, 40);
+            tick(game, lp, 40);
             assert_eq!(log.ticks() - before, 298);
             assert_eq!(dragon_bar_packets(&rx), NONE);
 
             // A player in the End resets `emptyTime`: the fight ticks again,
             // its counter going on from 0. Five ticks there, then the idle
             // End's scan on counter 20 removes the bar.
-            send(game, 2, Dim::End, NEAR);
-            tick(game, 5);
+            send(game, lp, 2, Dim::End, NEAR);
+            tick(game, lp, 5);
             assert_eq!(log.ticks() - before, 303);
-            send(game, 2, Dim::Overworld, OVERWORLD);
-            tick(game, 14);
+            send(game, lp, 2, Dim::Overworld, OVERWORLD);
+            tick(game, lp, 14);
             assert_eq!(dragon_bar_packets(&rx), NONE);
-            tick(game, 1);
+            tick(game, lp, 1);
             assert_eq!(dragon_bar_packets(&rx), [false]);
         },
     );
@@ -350,30 +401,33 @@ fn a_player_who_left_the_end_leaves_the_dragon_bar_at_the_fights_next_scan() {
 fn the_fight_ticks_from_its_levels_opening_and_not_for_a_lone_skipped_spectator() {
     with_probe(
         "the_fight_ticks_from_its_levels_opening_and_not_for_a_lone_skipped_spectator",
-        |game, log| {
-            host(game);
-            open_end(game);
-            tick(game, 320);
+        |game, lp, log| {
+            host(game, lp);
+            open_end(game, lp);
+            tick(game, lp, 320);
             assert_eq!(log.ticks(), 299, "emptyTime 1 to 299");
 
-            assert!(game.run_command("gamerule spectators_generate_chunks false"));
+            assert!(game.run_command(lp, "gamerule spectators_generate_chunks false"));
             let rx = add_guest(game, 2, Dim::End, NEAR);
             let before = log.ticks();
             // The player's ticket resets `emptyTime`. The empty ticks scanned
             // on ticks 1, 21, ... 281 and left the counter at 18; this tick
             // makes it 19, so the next tick scans.
-            tick(game, 1);
+            tick(game, lp, 1);
             assert_eq!(log.ticks() - before, 1, "the fight ticks again");
+            let host = game.server.lan.as_ref().unwrap();
             game.server
-                .lan
-                .as_mut()
+                .players
+                .by_conn_mut(host, 2)
                 .unwrap()
-                .hub
-                .guests
-                .update(0, |g| g.game_mode = SPECTATOR);
+                .mode_parts()
+                .set_mode(sunrise_core::game_mode::GameMode::Spectator);
             let before = log.ticks();
-            tick(game, 340);
-            assert!(game.levels_to_tick().contains(&Dim::End), "Sunrise's pass");
+            tick(game, lp, 340);
+            assert!(
+                game.levels_to_tick(lp).contains(&Dim::End),
+                "Sunrise's pass"
+            );
             assert_eq!(log.ticks() - before, 298, "emptyTime 2 to 299");
             // A spectator is a valid player: the scans that ran added it.
             assert_eq!(dragon_bar_packets(&rx), [true]);

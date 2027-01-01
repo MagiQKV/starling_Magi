@@ -8,12 +8,9 @@
 //! node's children; the tree keeps vanilla's registration order
 //! (`command_order`).
 use super::{command_order::ORDER, command_suggestions::SUGGESTIONS};
+use crate::fast_hash::FxHashMap;
 use serde_json::Value;
-use std::{
-    collections::{HashMap, VecDeque},
-    path::Path,
-    sync::OnceLock,
-};
+use std::{collections::VecDeque, path::Path, sync::OnceLock};
 use sunrise_core::vanilla_bytes::Writer;
 use sunrise_protocol::{
     packets::play::{CommandNode, Commands},
@@ -43,6 +40,7 @@ const INTEGRATED_ONLY: &[&str] = &["publish", "unpublish"];
 /// Commands that check permissions only on dedicated servers
 /// (`checkPermissions` in SeedCommand and VersionCommand).
 const OPEN_WHEN_INTEGRATED: &[&str] = &["seed", "version"];
+#[derive(Clone)]
 pub struct CommandTree {
     pub(super) root: Value,
 }
@@ -156,7 +154,7 @@ impl CommandTree {
             mut nodes,
             mut paths,
         } = CommandGraph::default();
-        let suggestions: HashMap<&str, &'static str> = SUGGESTIONS.iter().copied().collect();
+        let suggestions: FxHashMap<&str, &'static str> = SUGGESTIONS.iter().copied().collect(); // LOOKUP
         let sunrise = if crate::command::vanilla::game_dispatcher()
             .find("pregen")
             .is_some()
@@ -216,14 +214,14 @@ impl CommandTree {
 /// One recipient's usable command nodes, in registration order and without wire indices.
 pub struct CommandGraph {
     nodes: Vec<Node>,
-    paths: HashMap<Vec<String>, usize>,
+    paths: FxHashMap<Vec<String>, usize>, // LOOKUP
 }
 
 impl Default for CommandGraph {
     fn default() -> Self {
         Self {
             nodes: vec![Node::default()],
-            paths: HashMap::from([(Vec::new(), 0)]),
+            paths: FxHashMap::from_iter([(Vec::new(), 0)]),
         }
     }
 }
@@ -372,9 +370,9 @@ fn fill(
     path: &mut Vec<String>,
     level: u8,
     dedicated: bool,
-    suggestions: &HashMap<&str, &'static str>,
+    suggestions: &FxHashMap<&str, &'static str>, // LOOKUP
     nodes: &mut Vec<Node>,
-    paths: &mut HashMap<Vec<String>, usize>,
+    paths: &mut FxHashMap<Vec<String>, usize>, // LOOKUP
 ) {
     let Some(children) = source["children"].as_object() else {
         return;
@@ -383,7 +381,7 @@ fn fill(
     names.sort();
     // Vanilla's registration order; names it doesn't list (the game rules,
     // registered in an identity-hashed order) keep the report's.
-    static ORDERS: OnceLock<HashMap<&str, Vec<&str>>> = OnceLock::new();
+    static ORDERS: OnceLock<FxHashMap<&str, Vec<&str>>> = OnceLock::new(); // LOOKUP
     let orders = ORDERS.get_or_init(|| {
         ORDER
             .iter()

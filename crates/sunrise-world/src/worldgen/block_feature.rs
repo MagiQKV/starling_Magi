@@ -25,12 +25,13 @@ pub type BoundBlockTags = (
 /// few dozen. A tag's blocks are checked when it is made, so binding it later
 /// cannot fail; once bound, reading it takes no lock.
 pub struct BoundTags {
-    blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
+    blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>, // LOOKUP
+    // LOOKUP
     tags: BTreeMap<
         String,
         (
             Vec<String>,
-            std::sync::OnceLock<Arc<BTreeSet<BlockStateId>>>,
+            std::sync::OnceLock<Arc<BTreeSet<BlockStateId>>>, // LOOKUP
         ),
     >,
 }
@@ -64,7 +65,7 @@ impl BoundTags {
 /// The registry-derived integer property classification used by feature block-state codecs.
 /// Shared by generator loading, bounded startup leaf validation and datapack state providers.
 pub fn integer_properties(registry: &BlockRegistry) -> BTreeSet<(String, String)> {
-    let mut values = BTreeMap::<(String, String), bool>::new();
+    let mut values = BTreeMap::<(String, String), bool>::new(); // LOOKUP
     for i in 0..registry.len() {
         let state = registry.state(BlockStateId(i as u32)).unwrap();
         for (key, value) in &state.properties {
@@ -97,7 +98,7 @@ pub struct FeatureBlockBindings<'r> {
     biomes: Option<Arc<super::biome_predicate::BiomePredicateBindings>>,
     pub(crate) fluids: super::fluid_predicate::FluidPredicateBindings,
     pub(crate) codec: BlockStateJsonCodec<'r>,
-    pub(crate) blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
+    pub(crate) blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>, // LOOKUP
     pub(crate) tags: Arc<BoundTags>,
     pub(crate) air: [BlockStateId; 3],
     tree_blocks: std::sync::OnceLock<Arc<super::tree_blocks::TreeBlocks>>,
@@ -198,22 +199,22 @@ impl<'r> FeatureBlockBindings<'r> {
 
     pub fn with_fluid_tags(
         mut self,
-        tags: &BTreeMap<String, Vec<String>>,
+        tags: &BTreeMap<String, Vec<String>>, // LOOKUP
     ) -> Result<Self, DecodeError> {
         self.fluids = self.fluids.with_resolved_tags(tags)?;
         Ok(self)
     }
     pub fn new(
         registry: &'r BlockRegistry,
-        integers: BTreeSet<(String, String)>,
+        integers: BTreeSet<(String, String)>, // LOOKUP
     ) -> Result<Self, DecodeError> {
         Self::with_tags(registry, integers, &BTreeMap::new())
     }
     /// Bind an immutable snapshot of already-resolved block tags.
     pub fn with_tags(
         registry: &'r BlockRegistry,
-        integers: BTreeSet<(String, String)>,
-        tags: &BTreeMap<String, Vec<String>>,
+        integers: BTreeSet<(String, String)>, // LOOKUP
+        tags: &BTreeMap<String, Vec<String>>, // LOOKUP
     ) -> Result<Self, DecodeError> {
         let bound = Self::bind_tags(registry, tags)?;
         Self::with_bound_tags(registry, integers, bound)
@@ -222,9 +223,9 @@ impl<'r> FeatureBlockBindings<'r> {
     /// to share between the bindings made over the same registry and tags.
     pub fn bind_tags(
         registry: &BlockRegistry,
-        tags: &BTreeMap<String, Vec<String>>,
+        tags: &BTreeMap<String, Vec<String>>, // LOOKUP
     ) -> Result<BoundBlockTags, DecodeError> {
-        let mut blocks = BTreeMap::<String, BTreeSet<BlockStateId>>::new();
+        let mut blocks = BTreeMap::<String, BTreeSet<BlockStateId>>::new(); // LOOKUP
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             blocks
@@ -232,7 +233,8 @@ impl<'r> FeatureBlockBindings<'r> {
                 .or_default()
                 .insert(id);
         }
-        let mut bound_tags = BTreeMap::new();
+        let mut bound_tags = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: sorted keys
         for (name, entries) in tags {
             let mut tag_blocks = Vec::with_capacity(entries.len());
             for name in entries {
@@ -252,6 +254,7 @@ impl<'r> FeatureBlockBindings<'r> {
                 return Err(DecodeError::Field("duplicate block tag"));
             }
         }
+        // LOOKUP
         let blocks: Arc<BTreeMap<_, _>> = Arc::new(
             blocks
                 .into_iter()
@@ -270,7 +273,7 @@ impl<'r> FeatureBlockBindings<'r> {
     /// [`FeatureBlockBindings::bind_tags`].
     pub fn with_bound_tags(
         registry: &'r BlockRegistry,
-        integers: BTreeSet<(String, String)>,
+        integers: BTreeSet<(String, String)>, // LOOKUP
         (blocks, tags): BoundBlockTags,
     ) -> Result<Self, DecodeError> {
         let codec = BlockStateJsonCodec::new(registry, integers)
@@ -400,7 +403,7 @@ impl crate::holder_set::HolderLookup for BlockSetLookup<'_, '_> {
             .collect())
     }
     fn entry_keys(&self) -> Option<Result<Vec<String>, String>> {
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeSet::new(); // LOOKUP
         let mut ordered = Vec::with_capacity(self.bindings.blocks.len());
         for i in 0..self.bindings.registry.len() {
             if let Some(state) = self.bindings.registry.state(BlockStateId(i as u32))

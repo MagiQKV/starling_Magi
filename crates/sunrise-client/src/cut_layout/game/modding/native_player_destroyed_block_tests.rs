@@ -72,13 +72,26 @@ impl Hooks for Probe {
     }
 }
 
-fn place(game: &mut sunrise_gameplay::game::ServerGame<'_>, pos: [i32; 3], block: &str) {
+fn place(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    pos: [i32; 3],
+    block: &str,
+) {
     let state = game.pack.assets.registry.default_state(block).unwrap();
-    game.world.set(pos[0], pos[1], pos[2], state).unwrap();
+    lp.common
+        .lv
+        .world
+        .set(pos[0], pos[1], pos[2], state)
+        .unwrap();
 }
 
-fn block(game: &sunrise_gameplay_common::game::CommonGame<'_>, pos: [i32; 3]) -> String {
-    let state = game.world.block(pos[0], pos[1], pos[2]);
+fn block(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    pos: [i32; 3],
+) -> String {
+    let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
     game.res.facts().get(state).name.to_string()
 }
 
@@ -86,26 +99,33 @@ fn block(game: &sunrise_gameplay_common::game::CommonGame<'_>, pos: [i32; 3]) ->
 /// tests set one up: their handle.
 fn with_player(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     mode: GameMode,
     held: Option<ItemStack>,
 ) -> mod_api::PlayerRef {
     game.options.dedicated = Some(Vec::new());
-    let _ = game
+    let _ = lp
+        .common
+        .lv
         .block_ticks
         .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0));
-    game.world
+    lp.common
+        .lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(4.5, 64.0, 4.5)));
-    game.server.lan_acting_uuid = Some(123);
-    game.server.lan_acting_entity = Some(20);
-    game.server.lan_acting_name = Some("Breaker".into());
-    game.server.lan_acting_permission = Some(0);
-    game.set_mode(mode);
-    game.common.inventory[game.common.selected] = held;
-    // The acting player as a hook would name them: this server's entity 20.
-    let epoch = game.native_lifecycle.epoch().unwrap();
-    mod_api::__private::game::player_ref(mod_api::EntityRef::new(epoch, 20), 123)
+    lp.common
+        .pl
+        .player
+        .set_live(PlayerMotion::new(game.motion, Vec3::new(4.5, 64.0, 4.5)));
+    game.server.players.forged_actor().uuid = Some(123);
+    game.server.players.forged_actor().entity = Some(20);
+    game.server.players.forged_actor().name = Some("Breaker".into());
+    lp.pl.permission = 0;
+    game.set_mode(lp, mode);
+    lp.common.pl.inventory[lp.common.pl.selected] = held;
+    game.native_acting_player(lp)
+        .expect("the forged player is acting")
 }
 
 #[test]
@@ -125,93 +145,97 @@ fn a_players_completed_break_is_heard_once_with_the_removed_state() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let take = || std::mem::take(&mut *heard.lock().unwrap());
+            game.with_turn(|game, lp| {
+                let take = || std::mem::take(&mut *heard.lock().unwrap());
 
-            // Survival, with the right tool: stone drops, and the break is heard.
-            let player = with_player(
-                game,
-                GameMode::Survival,
-                Some(ItemStack::new("minecraft:diamond_pickaxe", 1)),
-            );
-            let stone = [6, 64, 4];
-            place(game, stone, "minecraft:stone");
-            assert!(game.player_destroy_block(player, stone, false));
-            assert_eq!(block(game, stone), "minecraft:air");
-            assert_eq!(take(), [(stone, "minecraft:stone".to_owned(), None)]);
-            // Heard before `playerDestroy` counts the block mined; the count comes after.
-            assert_eq!(
-                std::mem::take(&mut *order.lock().unwrap()),
-                ["destroyed", "minecraft:mined minecraft:stone"]
-            );
+                // Survival, with the right tool: stone drops, and the break is heard.
+                let player = with_player(
+                    game,
+                    lp,
+                    GameMode::Survival,
+                    Some(ItemStack::new("minecraft:diamond_pickaxe", 1)),
+                );
+                let stone = [6, 64, 4];
+                place(game, lp, stone, "minecraft:stone");
+                assert!(game.player_destroy_block(lp, player, stone, false));
+                assert_eq!(block(game, lp, stone), "minecraft:air");
+                assert_eq!(take(), [(stone, "minecraft:stone".to_owned(), None)]);
+                // Heard before `playerDestroy` counts the block mined; the count comes after.
+                assert_eq!(
+                    std::mem::take(&mut *order.lock().unwrap()),
+                    ["destroyed", "minecraft:mined minecraft:stone"]
+                );
 
-            // Creative: no drops and an early return in vanilla, still heard once. A chest
-            // carries its saved contents.
-            let player = with_player(game, GameMode::Creative, None);
-            let chest = [7, 64, 4];
-            place(game, chest, "minecraft:chest");
-            let mut contents = vec![None; 27];
-            contents[0] = Some(ItemStack::new("minecraft:diamond", 3));
-            game.world.block_entities.insert(
-                (chest[0], chest[1], chest[2]),
-                sunrise_level::containers::BlockEntity::Chest(contents),
-            );
-            assert!(game.player_destroy_block(player, chest, false));
-            assert_eq!(block(game, chest), "minecraft:air");
-            let heard_now = take();
-            assert_eq!(heard_now.len(), 1);
-            assert_eq!(
-                (heard_now[0].0, heard_now[0].1.as_str()),
-                (chest, "minecraft:chest")
-            );
-            let data = heard_now[0]
-                .2
-                .as_ref()
-                .expect("the removed chest's saved data");
-            let Some(mod_api::Tag::List(items)) = data.get(&"Items".into()) else {
-                panic!("a chest saves its Items");
-            };
-            assert_eq!(items.len(), 1, "the one stack the chest held");
-            let mod_api::Tag::Compound(stack) = &items[0] else {
-                panic!("a saved stack is a compound");
-            };
-            assert_eq!(stack.get(&"count".into()), Some(&mod_api::Tag::Int(3)));
-            assert_eq!(
-                stack.get(&"id".into()),
-                Some(&mod_api::Tag::String("minecraft:diamond".into()))
-            );
+                // Creative: no drops and an early return in vanilla, still heard once. A chest
+                // carries its saved contents.
+                let player = with_player(game, lp, GameMode::Creative, None);
+                let chest = [7, 64, 4];
+                place(game, lp, chest, "minecraft:chest");
+                let mut contents = vec![None; 27];
+                contents[0] = Some(ItemStack::new("minecraft:diamond", 3));
+                lp.common.lv.world.block_entities.insert(
+                    (chest[0], chest[1], chest[2]),
+                    sunrise_level::containers::BlockEntity::Chest(contents),
+                );
+                assert!(game.player_destroy_block(lp, player, chest, false));
+                assert_eq!(block(game, lp, chest), "minecraft:air");
+                let heard_now = take();
+                assert_eq!(heard_now.len(), 1);
+                assert_eq!(
+                    (heard_now[0].0, heard_now[0].1.as_str()),
+                    (chest, "minecraft:chest")
+                );
+                let data = heard_now[0]
+                    .2
+                    .as_ref()
+                    .expect("the removed chest's saved data");
+                let Some(mod_api::Tag::List(items)) = data.get_str("Items") else {
+                    panic!("a chest saves its Items");
+                };
+                assert_eq!(items.len(), 1, "the one stack the chest held");
+                let mod_api::Tag::Compound(stack) = &items[0] else {
+                    panic!("a saved stack is a compound");
+                };
+                assert_eq!(stack.get_str("count"), Some(&mod_api::Tag::Int(3)));
+                assert_eq!(
+                    stack.get_str("id"),
+                    Some(&mod_api::Tag::String("minecraft:diamond".into()))
+                );
 
-            // A break `break_block` cancels keeps the block and is not heard.
-            let player = with_player(
-                game,
-                GameMode::Survival,
-                Some(ItemStack::new("minecraft:diamond_pickaxe", 1)),
-            );
-            cancel_break.store(true, Ordering::Relaxed);
-            let kept = [8, 64, 4];
-            place(game, kept, "minecraft:stone");
-            assert!(!game.player_destroy_block(player, kept, false));
-            assert_eq!(block(game, kept), "minecraft:stone");
-            assert!(take().is_empty());
-            cancel_break.store(false, Ordering::Relaxed);
+                // A break `break_block` cancels keeps the block and is not heard.
+                let player = with_player(
+                    game,
+                    lp,
+                    GameMode::Survival,
+                    Some(ItemStack::new("minecraft:diamond_pickaxe", 1)),
+                );
+                cancel_break.store(true, Ordering::Relaxed);
+                let kept = [8, 64, 4];
+                place(game, lp, kept, "minecraft:stone");
+                assert!(!game.player_destroy_block(lp, player, kept, false));
+                assert_eq!(block(game, lp, kept), "minecraft:stone");
+                assert!(take().is_empty());
+                cancel_break.store(false, Ordering::Relaxed);
 
-            // A piston pushing a torch breaks it from the level's side: not heard.
-            let registry = game.pack.assets.registry;
-            let piston = registry.default_state("minecraft:piston").unwrap();
-            let piston = game.with_props(piston, &[("facing", "east")]).unwrap();
-            let torch = registry.default_state("minecraft:torch").unwrap();
-            let power = registry.default_state("minecraft:redstone_block").unwrap();
-            game.world.set(10, 70, 4, piston).unwrap();
-            game.world.set(11, 70, 4, torch).unwrap();
-            game.with_level(|b, level, ticks| {
-                b.set_block(level, ticks, BlockPos::new(9, 70, 4), power, 3);
-                b.run_block_events(level, ticks);
+                // A piston pushing a torch breaks it from the level's side: not heard.
+                let registry = game.pack.assets.registry;
+                let piston = registry.default_state("minecraft:piston").unwrap();
+                let piston = game.with_props(piston, &[("facing", "east")]).unwrap();
+                let torch = registry.default_state("minecraft:torch").unwrap();
+                let power = registry.default_state("minecraft:redstone_block").unwrap();
+                lp.common.lv.world.set(10, 70, 4, piston).unwrap();
+                lp.common.lv.world.set(11, 70, 4, torch).unwrap();
+                game.with_level(lp, |b, level, ticks| {
+                    b.set_block(level, ticks, BlockPos::new(9, 70, 4), power, 3);
+                    b.run_block_events(level, ticks);
+                });
+                assert_ne!(
+                    block(game, lp, [11, 70, 4]),
+                    "minecraft:torch",
+                    "the torch was pushed away"
+                );
+                assert!(take().is_empty(), "a level-side break is not a player's");
             });
-            assert_ne!(
-                block(game, [11, 70, 4]),
-                "minecraft:torch",
-                "the torch was pushed away"
-            );
-            assert!(take().is_empty(), "a level-side break is not a player's");
         });
     });
 }
@@ -324,8 +348,15 @@ fn with_order_probe(
 ) -> Vec<Seen> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     with_game(|game| {
-        let (player, ..) =
-            sunrise_gameplay::game::native_server::fake_action_tests::fake(game, Some(item), 0);
+        let player = game.with_turn(|game, lp| {
+            let (player, ..) = sunrise_gameplay::game::native_server::fake_action_tests::fake(
+                game,
+                lp,
+                Some(item),
+                0,
+            );
+            player
+        });
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
             "order",
             Box::new(OrderProbe {
@@ -348,12 +379,20 @@ fn a_fakes_break_action_is_heard_before_the_drops_and_the_experience() {
     let stone = [1, 63, 0];
     let mut after = None;
     let seen = with_order_probe("minecraft:diamond_pickaxe", None, None, |game, player| {
-        assert_eq!(
-            game.player_perform_action(player, PlayerAction::BreakBlock { pos: stone }),
-            Ok(mod_api::ActionOutcome::Consumed)
-        );
-        assert_eq!(block(game, stone), "minecraft:air");
-        after = Some((items(game), orb_points(game, stone)));
+        game.with_turn(|game, lp| {
+            assert_eq!(
+                game.player_perform_action(lp, player, PlayerAction::BreakBlock { pos: stone }),
+                Ok(mod_api::ActionOutcome::Consumed)
+            );
+            assert_eq!(block(game, lp, stone), "minecraft:air");
+            after = Some((
+                items(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }),
+                orb_points(
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                    stone,
+                ),
+            ));
+        });
     });
     // Heard once, as the fake's own break, before `playerDestroy`: no dropped item and no
     // experience yet. (A fake keeps no statistics; the mined count's order is checked with
@@ -385,12 +424,20 @@ fn a_listener_writes_the_level_where_the_block_stood() {
         None,
         Some("minecraft:glass"),
         |game, player| {
-            assert_eq!(
-                game.player_perform_action(player, PlayerAction::BreakBlock { pos: stone }),
-                Ok(mod_api::ActionOutcome::Consumed)
-            );
-            after = Some((items(game), orb_points(game, stone)));
-            assert_eq!(block(game, stone), "minecraft:glass");
+            game.with_turn(|game, lp| {
+                assert_eq!(
+                    game.player_perform_action(lp, player, PlayerAction::BreakBlock { pos: stone }),
+                    Ok(mod_api::ActionOutcome::Consumed)
+                );
+                after = Some((
+                    items(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }),
+                    orb_points(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        stone,
+                    ),
+                ));
+                assert_eq!(block(game, lp, stone), "minecraft:glass");
+            });
         },
     );
     assert_eq!(seen.len(), 1);
@@ -404,12 +451,14 @@ fn shears_disarm_a_tripwire_and_the_hook_is_told_the_disarmed_string() {
     use mod_api::PlayerAction;
     let wire = [1, 64, 0];
     let seen = with_order_probe("minecraft:shears", None, None, |game, player| {
-        place(game, wire, "minecraft:tripwire");
-        assert_eq!(
-            game.player_perform_action(player, PlayerAction::BreakBlock { pos: wire }),
-            Ok(mod_api::ActionOutcome::Consumed)
-        );
-        assert_eq!(block(game, wire), "minecraft:air");
+        game.with_turn(|game, lp| {
+            place(game, lp, wire, "minecraft:tripwire");
+            assert_eq!(
+                game.player_perform_action(lp, player, PlayerAction::BreakBlock { pos: wire }),
+                Ok(mod_api::ActionOutcome::Consumed)
+            );
+            assert_eq!(block(game, lp, wire), "minecraft:air");
+        });
     });
     // TripWireBlock.playerWillDestroy sets the disarmed string in the level (flags 260)
     // before the removal, and the hook is told what the removal took out. (Vanilla's
@@ -432,11 +481,17 @@ fn a_target_break_block_replaced_is_told_with_its_own_block_entity() {
         Some("minecraft:chest"),
         None,
         |game, player| {
-            assert_eq!(
-                game.player_perform_action(player, PlayerAction::BreakBlock { pos: target }),
-                Ok(mod_api::ActionOutcome::Consumed)
-            );
-            assert_eq!(block(game, target), "minecraft:air");
+            game.with_turn(|game, lp| {
+                assert_eq!(
+                    game.player_perform_action(
+                        lp,
+                        player,
+                        PlayerAction::BreakBlock { pos: target }
+                    ),
+                    Ok(mod_api::ActionOutcome::Consumed)
+                );
+                assert_eq!(block(game, lp, target), "minecraft:air");
+            });
         },
     );
     // `break_block` put a chest where the stone was and let the break go on: the removal
@@ -488,15 +543,13 @@ impl Hooks for DropsProbe {
                 panic!("a block entity is either resident or removed, never both")
             }
         };
-        let items = data
-            .as_ref()
-            .and_then(|data| match data.get(&"Items".into()) {
-                Some(mod_api::Tag::List(items)) => Some(items.len()),
-                _ => None,
-            });
+        let items = data.as_ref().and_then(|data| match data.get_str("Items") {
+            Some(mod_api::Tag::List(items)) => Some(items.len()),
+            _ => None,
+        });
         let custom_name = data
             .as_ref()
-            .and_then(|data| data.get(&"CustomName".into()).cloned());
+            .and_then(|data| data.get_str("CustomName").cloned());
         let tool = event.tool.as_ref().map(|tool| {
             (
                 mod_api::__private::item_key_id(tool.item())
@@ -538,11 +591,15 @@ impl Hooks for DropsProbe {
     }
 }
 
-fn put_chest(game: &mut sunrise_gameplay::game::ServerGame<'_>, pos: [i32; 3]) {
-    place(game, pos, "minecraft:chest");
+fn put_chest(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    pos: [i32; 3],
+) {
+    place(game, lp, pos, "minecraft:chest");
     let mut contents = vec![None; 27];
     contents[0] = Some(ItemStack::new("minecraft:diamond", 3));
-    game.world.block_entities.insert(
+    lp.common.lv.world.block_entities.insert(
         (pos[0], pos[1], pos[2]),
         sunrise_level::containers::BlockEntity::Chest(contents),
     );
@@ -578,67 +635,75 @@ fn block_drops_lends_the_saved_only_pot_payload() {
     }
 
     with_game(|game| {
-        let player = with_player(
-            game,
-            GameMode::Survival,
-            Some(ItemStack::new("minecraft:diamond_pickaxe", 1)),
-        );
-        let item = Tag::compound([
-            ("id", Tag::String("minecraft:diamond".into())),
-            ("count", Tag::Int(3)),
-        ]);
-        for (pot, site) in [
-            ([7, 64, 4], BreakSite::Player),
-            ([8, 64, 4], BreakSite::Level),
-            ([9, 64, 4], BreakSite::Mob),
-        ] {
-            let [x, y, z] = pot;
-            place(game, pot, "minecraft:decorated_pot");
-            spill::put_saved_entity(
-                &mut game.world,
-                pot,
-                Tag::compound([
-                    ("id", Tag::String("minecraft:decorated_pot".into())),
-                    ("x", Tag::Int(x)),
-                    ("y", Tag::Int(y)),
-                    ("z", Tag::Int(z)),
-                    ("keepPacked", Tag::Byte(0)),
-                    ("item", item.clone()),
-                ]),
+        game.with_turn(|game, lp| {
+            let player = with_player(
+                game,
+                lp,
+                GameMode::Survival,
+                Some(ItemStack::new("minecraft:diamond_pickaxe", 1)),
             );
-            assert!(game.world.block_entities.get(&(x, y, z)).is_none());
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            mod_platform::testing::with_mods(
-                vec![mod_api::ModEntry::new(
-                    "pot-probe",
-                    Box::new(Observe(seen.clone())),
-                )]
-                .into(),
-                || match site {
-                    BreakSite::Player => assert!(game.player_destroy_block(player, pot, false)),
-                    BreakSite::Level => {
-                        // The level destroy path shared with `/setblock ... destroy`.
-                        game.destroy_block_dropping(pot).unwrap();
-                    }
-                    BreakSite::Mob => {
-                        let wither = game
-                            .spawn_mob_raw("minecraft:wither", [4.5, 64.0, 4.5], false)
+            let item = Tag::compound([
+                ("id", Tag::String("minecraft:diamond".into())),
+                ("count", Tag::Int(3)),
+            ]);
+            for (pot, site) in [
+                ([7, 64, 4], BreakSite::Player),
+                ([8, 64, 4], BreakSite::Level),
+                ([9, 64, 4], BreakSite::Mob),
+            ] {
+                let [x, y, z] = pot;
+                place(game, lp, pot, "minecraft:decorated_pot");
+                spill::put_saved_entity(
+                    &mut lp.common.lv.world,
+                    pot,
+                    Tag::compound([
+                        ("id", Tag::String("minecraft:decorated_pot".into())),
+                        ("x", Tag::Int(x)),
+                        ("y", Tag::Int(y)),
+                        ("z", Tag::Int(z)),
+                        ("keepPacked", Tag::Byte(0)),
+                        ("item", item.clone()),
+                    ]),
+                );
+                assert!(lp.common.lv.world.block_entities.get(&(x, y, z)).is_none());
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                mod_platform::testing::with_mods(
+                    vec![mod_api::ModEntry::new(
+                        "pot-probe",
+                        Box::new(Observe(seen.clone())),
+                    )]
+                    .into(),
+                    || match site {
+                        BreakSite::Player => {
+                            assert!(game.player_destroy_block(lp, player, pot, false))
+                        }
+                        BreakSite::Level => {
+                            // The level destroy path shared with `/setblock ... destroy`.
+                            game.destroy_block_dropping(lp, pot).unwrap();
+                        }
+                        BreakSite::Mob => {
+                            let wither = game
+                                .spawn_mob_raw(lp, "minecraft:wither", [4.5, 64.0, 4.5], false)
+                                .unwrap();
+                            game.handle_mob_events(
+                                lp,
+                                vec![MobEvent::BreakBlock {
+                                    pos: pot,
+                                    drop: true,
+                                    by: Some(wither),
+                                    breaker: None,
+                                }],
+                            )
                             .unwrap();
-                        game.handle_mob_events(vec![MobEvent::BreakBlock {
-                            pos: pot,
-                            drop: true,
-                            by: Some(wither),
-                            breaker: None,
-                        }])
-                        .unwrap();
-                    }
-                },
-            );
-            assert_eq!(block(game, pot), "minecraft:air");
-            assert!(spill::saved_entity(&game.world, pot).is_none());
-            let payload = Compound::from([("item".into(), item.clone())]);
-            assert_eq!(*seen.lock().unwrap(), [(false, Some(payload))]);
-        }
+                        }
+                    },
+                );
+                assert_eq!(block(game, lp, pot), "minecraft:air");
+                assert!(spill::saved_entity(&lp.common.lv.world, pot).is_none());
+                let payload = Compound::from([("item".into(), item.clone())]);
+                assert_eq!(*seen.lock().unwrap(), [(false, Some(payload))]);
+            }
+        })
     });
 }
 
@@ -686,32 +751,41 @@ fn mob_block_drops_lend_the_original_entity_after_a_loot_listener_replaces_it() 
         .into(),
         || {
             with_game(|game| {
-                let _ = with_player(game, GameMode::Survival, None);
-                let chest = [7, 64, 4];
-                put_chest(game, chest);
-                let name = mod_api::Tag::String("Original Chest".into());
-                game.world.block_names.insert((7, 64, 4), name.clone());
-                let wither = game
-                    .spawn_mob_raw("minecraft:wither", [4.5, 64.0, 4.5], false)
+                game.with_turn(|game, lp| {
+                    let _ = with_player(game, lp, GameMode::Survival, None);
+                    let chest = [7, 64, 4];
+                    put_chest(game, lp, chest);
+                    let name = mod_api::Tag::String("Original Chest".into());
+                    lp.common
+                        .lv
+                        .world
+                        .block_names
+                        .insert((7, 64, 4), name.clone());
+                    let wither = game
+                        .spawn_mob_raw(lp, "minecraft:wither", [4.5, 64.0, 4.5], false)
+                        .unwrap();
+                    game.handle_mob_events(
+                        lp,
+                        vec![MobEvent::BreakBlock {
+                            pos: chest,
+                            drop: true,
+                            by: Some(wither),
+                            breaker: None,
+                        }],
+                    )
                     .unwrap();
-                game.handle_mob_events(vec![MobEvent::BreakBlock {
-                    pos: chest,
-                    drop: true,
-                    by: Some(wither),
-                    breaker: None,
-                }])
-                .unwrap();
-                assert!(
-                    replacement.lock().unwrap().is_some(),
-                    "a different chest stood during the event"
-                );
-                let seen = seen.lock().unwrap();
-                assert_eq!(seen.len(), 1);
-                assert_eq!(seen[0].items, Some(1));
-                assert_eq!(seen[0].custom_name, Some(name));
-                assert!(seen[0].has_block_entity_data);
-                assert!(!seen[0].has_block_entity);
-                assert_eq!(*handle.lock().unwrap(), None);
+                    assert!(
+                        replacement.lock().unwrap().is_some(),
+                        "a different chest stood during the event"
+                    );
+                    let seen = seen.lock().unwrap();
+                    assert_eq!(seen.len(), 1);
+                    assert_eq!(seen[0].items, Some(1));
+                    assert_eq!(seen[0].custom_name, Some(name));
+                    assert!(seen[0].has_block_entity_data);
+                    assert!(!seen[0].has_block_entity);
+                    assert_eq!(*handle.lock().unwrap(), None);
+                });
             })
         },
     );
@@ -738,113 +812,128 @@ fn block_drops_lends_the_removed_chests_data_without_a_temporary_handle() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let player = with_player(
-                game,
-                GameMode::Survival,
-                Some(ItemStack::new("minecraft:diamond_axe", 1)),
-            );
-            let chest = [7, 64, 4];
-            put_chest(game, chest);
-            game.world.block_names.insert(
-                (chest[0], chest[1], chest[2]),
-                mod_api::Tag::String("Loot Chest".into()),
-            );
-            game.entities.dropped.clear();
-            assert!(game.player_destroy_block(player, chest, false));
-            assert_eq!(block(game, chest), "minecraft:air");
-            // The listener read the name the removal clears from the level and put it on the
-            // chest item the break dropped.
-            let named = game
-                .entities
-                .dropped
-                .iter()
-                .filter(|item| &*item.stack.item == "minecraft:chest")
-                .map(|item| {
-                    item.stack
-                        .extra
-                        .as_ref()
-                        .and_then(|extra| extra.custom_name_plain())
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(named, [Some("Loot Chest".to_owned())]);
-            let heard = std::mem::take(&mut *seen.lock().unwrap());
-            assert_eq!(heard.len(), 1);
-            let removed = &heard[0];
-            assert_eq!(removed.breaker, Some(123));
-            assert_eq!(
-                removed.breaker_entity.map(|entity| entity.id()),
-                Some(20),
-                "the player's own entity"
-            );
-            assert_eq!(
-                removed.tool,
-                Some(("minecraft:diamond_axe".to_owned(), 1)),
-                "the breaking tool is lent lazily"
-            );
-            assert!(
-                !removed.has_block_entity,
-                "no temporary handle for a removed block entity"
-            );
-            assert!(
-                removed.has_block_entity_data,
-                "removed chest data is lent read-only"
-            );
-            assert_eq!(
-                removed.items,
-                Some(1),
-                "the chest's one stack, read during the event"
-            );
-            assert_eq!(
-                removed.custom_name,
-                Some(mod_api::Tag::String("Loot Chest".into())),
-                "the removed chest's CustomName is included in block_entity_data"
-            );
-            assert!(handle.lock().unwrap().is_none());
+            game.with_turn(|game, lp| {
+                let player = with_player(
+                    game,
+                    lp,
+                    GameMode::Survival,
+                    Some(ItemStack::new("minecraft:diamond_axe", 1)),
+                );
+                let chest = [7, 64, 4];
+                put_chest(game, lp, chest);
+                lp.common.lv.world.block_names.insert(
+                    (chest[0], chest[1], chest[2]),
+                    mod_api::Tag::String("Loot Chest".into()),
+                );
+                lp.common.lv.bodies.items = Default::default();
+                assert!(game.player_destroy_block(lp, player, chest, false));
+                assert_eq!(block(game, lp, chest), "minecraft:air");
+                // The listener read the name the removal clears from the level and put it on the
+                // chest item the break dropped.
+                let named = lp
+                    .common
+                    .lv
+                    .bodies
+                    .items
+                    .iter()
+                    .filter(|(_, item)| &*item.stack.item == "minecraft:chest")
+                    .map(|(_, item)| {
+                        item.stack
+                            .extra
+                            .as_ref()
+                            .and_then(|extra| extra.custom_name_plain())
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(named, [Some("Loot Chest".to_owned())]);
+                let heard = std::mem::take(&mut *seen.lock().unwrap());
+                assert_eq!(heard.len(), 1);
+                let removed = &heard[0];
+                assert_eq!(removed.breaker, Some(123));
+                assert_eq!(
+                    removed.breaker_entity.map(|entity| entity.id()),
+                    Some(mod_api::EntityId::new(20).unwrap()),
+                    "the player's own entity"
+                );
+                assert_eq!(
+                    removed.tool,
+                    Some(("minecraft:diamond_axe".to_owned(), 1)),
+                    "the breaking tool is lent lazily"
+                );
+                assert!(
+                    !removed.has_block_entity,
+                    "no temporary handle for a removed block entity"
+                );
+                assert!(
+                    removed.has_block_entity_data,
+                    "removed chest data is lent read-only"
+                );
+                assert_eq!(
+                    removed.items,
+                    Some(1),
+                    "the chest's one stack, read during the event"
+                );
+                assert_eq!(
+                    removed.custom_name,
+                    Some(mod_api::Tag::String("Loot Chest".into())),
+                    "the removed chest's CustomName is included in block_entity_data"
+                );
+                assert!(handle.lock().unwrap().is_none());
 
-            // A block with no block entity gives neither a handle nor lent data.
-            let dirt = [8, 64, 4];
-            place(game, dirt, "minecraft:dirt");
-            assert!(game.player_destroy_block(player, dirt, false));
-            let heard = std::mem::take(&mut *seen.lock().unwrap());
-            assert_eq!(heard.len(), 1);
-            assert!(!heard[0].has_block_entity && !heard[0].has_block_entity_data);
+                // A block with no block entity gives neither a handle nor lent data.
+                let dirt = [8, 64, 4];
+                place(game, lp, dirt, "minecraft:dirt");
+                assert!(game.player_destroy_block(lp, player, dirt, false));
+                let heard = std::mem::take(&mut *seen.lock().unwrap());
+                assert_eq!(heard.len(), 1);
+                assert!(!heard[0].has_block_entity && !heard[0].has_block_entity_data);
 
-            // A level-side break (`drop_resources_now`) of a resident chest placed in the world
-            // hands out a real `block_entity` handle readable via `level.block_entity_data` and
-            // leaves `block_entity_data` as `None`.
-            let resident = [9, 64, 4];
-            put_chest(game, resident);
-            let chest_state = game.world.block(resident[0], resident[1], resident[2]);
-            game.with_level(|_, level, _| {
-                level.drop_resources_now(
-                    BlockPos::new(resident[0], resident[1], resident[2]),
-                    chest_state,
+                // A level-side break (`drop_resources_now`) of a resident chest placed in the world
+                // hands out a real `block_entity` handle readable via `level.block_entity_data` and
+                // leaves `block_entity_data` as `None`.
+                let resident = [9, 64, 4];
+                put_chest(game, lp, resident);
+                let chest_state = lp
+                    .common
+                    .lv
+                    .world
+                    .block(resident[0], resident[1], resident[2]);
+                game.with_level(lp, |_, level, _| {
+                    level.drop_resources_now(
+                        BlockPos::new(resident[0], resident[1], resident[2]),
+                        chest_state,
+                    );
+                });
+                let heard = std::mem::take(&mut *seen.lock().unwrap());
+                assert_eq!(heard.len(), 1);
+                let resident_heard = &heard[0];
+                assert_eq!(resident_heard.breaker, None);
+                assert_eq!(resident_heard.breaker_entity, None);
+                assert_eq!(resident_heard.tool, None);
+                assert!(
+                    resident_heard.has_block_entity,
+                    "a resident chest keeps its real block_entity handle"
+                );
+                assert!(
+                    !resident_heard.has_block_entity_data,
+                    "a resident chest does not also lend removed block_entity_data"
+                );
+                assert_eq!(
+                    resident_heard.items,
+                    Some(1),
+                    "the resident chest's Items are read via level.block_entity_data"
+                );
+                let resident_handle = handle
+                    .lock()
+                    .unwrap()
+                    .expect("the resident chest's BlockEntityRef");
+                assert_eq!(
+                    resident_handle.position(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(resident)
                 );
             });
-            let heard = std::mem::take(&mut *seen.lock().unwrap());
-            assert_eq!(heard.len(), 1);
-            let resident_heard = &heard[0];
-            assert_eq!(resident_heard.breaker, None);
-            assert_eq!(resident_heard.breaker_entity, None);
-            assert_eq!(resident_heard.tool, None);
-            assert!(
-                resident_heard.has_block_entity,
-                "a resident chest keeps its real block_entity handle"
-            );
-            assert!(
-                !resident_heard.has_block_entity_data,
-                "a resident chest does not also lend removed block_entity_data"
-            );
-            assert_eq!(
-                resident_heard.items,
-                Some(1),
-                "the resident chest's Items are read via level.block_entity_data"
-            );
-            let resident_handle = handle
-                .lock()
-                .unwrap()
-                .expect("the resident chest's BlockEntityRef");
-            assert_eq!(resident_handle.position(game), Some(resident));
         });
     });
 }
@@ -855,6 +944,10 @@ fn block_drops_lends_the_removed_chests_data_without_a_temporary_handle() {
 #[ignore = "daily"]
 fn block_drops_names_the_mob_that_broke_the_block() {
     use sunrise_sim::mobs::Mob;
+    use sunrise_sim::store::{
+        base::{DEFAULT_MAX_AIR, EntityBase},
+        cold::ColdBase,
+    };
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
         "drops-probe",
@@ -867,35 +960,43 @@ fn block_drops_names_the_mob_that_broke_the_block() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            with_player(game, GameMode::Survival, None);
-            let kind = game
-                .res
-                .mob_types()
-                .get("minecraft:ravager")
-                .unwrap()
-                .clone();
-            game.entities
-                .mobs
-                .push(Mob::new(51, kind, Vec3::new(5.5, 64.0, 5.5), 0.0));
-            let ravager = game.entity(51).expect("the ravager's handle");
-            let leaves = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:oak_leaves")
-                .unwrap();
-            game.world.set(9, 64, 4, leaves).unwrap();
-            let no_entity = sunrise_gameplay_common::game::spill_common::BlockDropEntity::None;
-            game.entity_block_dropped([9, 64, 4], leaves, Some(51), no_entity, Vec::new());
-            game.world.set(10, 64, 4, leaves).unwrap();
-            game.entity_block_dropped([10, 64, 4], leaves, None, no_entity, Vec::new());
-            let heard = std::mem::take(&mut *seen.lock().unwrap());
-            assert_eq!(heard.len(), 2);
-            assert_eq!(
-                (heard[0].breaker, heard[0].breaker_entity),
-                (None, Some(ravager))
-            );
-            assert_eq!((heard[1].breaker, heard[1].breaker_entity), (None, None));
+            game.with_turn(|game, lp| {
+                with_player(game, lp, GameMode::Survival, None);
+                let kind = game
+                    .res
+                    .mob_types()
+                    .get("minecraft:ravager")
+                    .unwrap()
+                    .clone();
+                let mob = Mob::new(kind, 0.0);
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(51).unwrap(),
+                    mob.kind.type_key,
+                    [0, 0, 0, 51],
+                    Vec3::new(5.5, 64.0, 5.5),
+                    DEFAULT_MAX_AIR,
+                );
+                game.admit_new_mob(lp, base, ColdBase::new(), mob);
+                let ravager = game.entity(lp, 51).expect("the ravager's handle");
+                let leaves = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:oak_leaves")
+                    .unwrap();
+                lp.common.lv.world.set(9, 64, 4, leaves).unwrap();
+                let no_entity = sunrise_gameplay_common::game::spill_common::BlockDropEntity::None;
+                game.entity_block_dropped(lp, [9, 64, 4], leaves, Some(51), no_entity, Vec::new());
+                lp.common.lv.world.set(10, 64, 4, leaves).unwrap();
+                game.entity_block_dropped(lp, [10, 64, 4], leaves, None, no_entity, Vec::new());
+                let heard = std::mem::take(&mut *seen.lock().unwrap());
+                assert_eq!(heard.len(), 2);
+                assert_eq!(
+                    (heard[0].breaker, heard[0].breaker_entity),
+                    (None, Some(ravager))
+                );
+                assert_eq!((heard[1].breaker, heard[1].breaker_entity), (None, None));
+            });
         });
     });
 }
@@ -918,23 +1019,26 @@ fn block_drops_holds_nothing_after_a_listener_panics() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let player = with_player(
-                game,
-                GameMode::Survival,
-                Some(ItemStack::new("minecraft:diamond_axe", 1)),
-            );
-            let chest = [7, 64, 4];
-            put_chest(game, chest);
-            // The platform may contain the panic or let it unwind through the break: either way.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                game.player_destroy_block(player, chest, false)
-            }));
-            let heard = seen.lock().unwrap();
-            assert_eq!(heard.len(), 1, "the listener ran and read the chest");
-            assert_eq!(heard[0].items, Some(1));
-            assert!(!heard[0].has_block_entity);
-            assert!(heard[0].has_block_entity_data);
-            assert!(handle.lock().unwrap().is_none());
+            game.with_turn(|game, lp| {
+                let player = with_player(
+                    game,
+                    lp,
+                    GameMode::Survival,
+                    Some(ItemStack::new("minecraft:diamond_axe", 1)),
+                );
+                let chest = [7, 64, 4];
+                put_chest(game, lp, chest);
+                // The platform may contain the panic or let it unwind through the break: either way.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    game.player_destroy_block(lp, player, chest, false)
+                }));
+                let heard = seen.lock().unwrap();
+                assert_eq!(heard.len(), 1, "the listener ran and read the chest");
+                assert_eq!(heard[0].items, Some(1));
+                assert!(!heard[0].has_block_entity);
+                assert!(heard[0].has_block_entity_data);
+                assert!(handle.lock().unwrap().is_none());
+            });
         });
     });
 }
@@ -982,66 +1086,74 @@ fn block_drops_ignores_a_replacement_block_entity_placed_after_removal() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let player = with_player(
-                game,
-                GameMode::Survival,
-                Some(ItemStack::new("minecraft:diamond_axe", 1)),
-            );
+            game.with_turn(|game, lp| {
+                let player = with_player(
+                    game,
+                    lp,
+                    GameMode::Survival,
+                    Some(ItemStack::new("minecraft:diamond_axe", 1)),
+                );
 
-            // Case 1: break a named chest with contents; replacement chest is placed before drops.
-            let chest = [7, 64, 4];
-            put_chest(game, chest);
-            game.world.block_names.insert(
-                (chest[0], chest[1], chest[2]),
-                mod_api::Tag::String("Original Chest".into()),
-            );
-            assert!(game.player_destroy_block(player, chest, false));
-            assert_eq!(block(game, chest), "minecraft:chest");
-            assert!(
-                game.world
-                    .block_entities
-                    .get(&(chest[0], chest[1], chest[2]))
-                    .is_some(),
-                "replacement chest remains resident after the break"
-            );
-            let heard = std::mem::take(&mut *seen.lock().unwrap());
-            assert_eq!(heard.len(), 1);
-            assert!(
-                !heard[0].has_block_entity,
-                "replacement chest's live handle must not leak into block_drops"
-            );
-            assert!(heard[0].has_block_entity_data);
-            assert_eq!(heard[0].items, Some(1));
-            assert_eq!(
-                heard[0].custom_name,
-                Some(mod_api::Tag::String("Original Chest".into()))
-            );
-            assert!(handle.lock().unwrap().is_none());
+                // Case 1: break a named chest with contents; replacement chest is placed before drops.
+                let chest = [7, 64, 4];
+                put_chest(game, lp, chest);
+                lp.common.lv.world.block_names.insert(
+                    (chest[0], chest[1], chest[2]),
+                    mod_api::Tag::String("Original Chest".into()),
+                );
+                assert!(game.player_destroy_block(lp, player, chest, false));
+                assert_eq!(block(game, lp, chest), "minecraft:chest");
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .get(&(chest[0], chest[1], chest[2]))
+                        .is_some(),
+                    "replacement chest remains resident after the break"
+                );
+                let heard = std::mem::take(&mut *seen.lock().unwrap());
+                assert_eq!(heard.len(), 1);
+                assert!(
+                    !heard[0].has_block_entity,
+                    "replacement chest's live handle must not leak into block_drops"
+                );
+                assert!(heard[0].has_block_entity_data);
+                assert_eq!(heard[0].items, Some(1));
+                assert_eq!(
+                    heard[0].custom_name,
+                    Some(mod_api::Tag::String("Original Chest".into()))
+                );
+                assert!(handle.lock().unwrap().is_none());
 
-            // Case 2: break stone (no block entity); replacement chest is placed before drops.
-            let player = with_player(
-                game,
-                GameMode::Survival,
-                Some(ItemStack::new("minecraft:diamond_pickaxe", 1)),
-            );
-            let stone = [8, 64, 4];
-            place(game, stone, "minecraft:stone");
-            assert!(game.player_destroy_block(player, stone, false));
-            assert_eq!(block(game, stone), "minecraft:chest");
-            assert!(
-                game.world
-                    .block_entities
-                    .get(&(stone[0], stone[1], stone[2]))
-                    .is_some(),
-                "replacement chest remains resident after the break"
-            );
-            let heard = std::mem::take(&mut *seen.lock().unwrap());
-            assert_eq!(heard.len(), 1);
-            assert!(
-                !heard[0].has_block_entity && !heard[0].has_block_entity_data,
-                "a broken block with no block entity must not expose a replacement's handle"
-            );
-            assert!(handle.lock().unwrap().is_none());
+                // Case 2: break stone (no block entity); replacement chest is placed before drops.
+                let player = with_player(
+                    game,
+                    lp,
+                    GameMode::Survival,
+                    Some(ItemStack::new("minecraft:diamond_pickaxe", 1)),
+                );
+                let stone = [8, 64, 4];
+                place(game, lp, stone, "minecraft:stone");
+                assert!(game.player_destroy_block(lp, player, stone, false));
+                assert_eq!(block(game, lp, stone), "minecraft:chest");
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .get(&(stone[0], stone[1], stone[2]))
+                        .is_some(),
+                    "replacement chest remains resident after the break"
+                );
+                let heard = std::mem::take(&mut *seen.lock().unwrap());
+                assert_eq!(heard.len(), 1);
+                assert!(
+                    !heard[0].has_block_entity && !heard[0].has_block_entity_data,
+                    "a broken block with no block entity must not expose a replacement's handle"
+                );
+                assert!(handle.lock().unwrap().is_none());
+            });
         });
     });
 }
@@ -1090,64 +1202,95 @@ fn the_breaking_client_hears_its_predicted_break_with_a_client_host() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_client_game(|game| {
-            let (client, _server) = Pipe::pair();
-            game.connect_local(client, "DestroyedBlock").unwrap();
-            let spawn = SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                seed: 0,
-                game_type: 0,
-                previous_game_type: None,
-                debug: false,
-                flat: true,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            };
-            game.enter_remote_dimension(
-                &spawn,
-                RemoteDimensionEntry::Login,
-                sunrise_client::level_loading::Reason::Other,
-            );
-            game.client.remote.as_mut().unwrap().logged_in = true;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            let torch_pos = [1, 64, 1];
-            let torch = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:torch")
-                .unwrap();
-            game.selected = 0;
-            game.inventory[0] = Some(ItemStack::new("minecraft:diamond_pickaxe", 1));
-            game.set_test_forced_hit(Some(Hit {
-                pos: torch_pos,
-                face: [0, 1, 0],
-                point: [1.5, 65.0, 1.5],
-                inside: false,
-            }));
+            game.with_here(|game, lp| {
+                let (client, _server) = Pipe::pair();
+                game.connect_local(lp, client, "DestroyedBlock").unwrap();
+                let spawn = SpawnInfo {
+                    dimension_type: 0,
+                    dimension: "minecraft:overworld".into(),
+                    seed: 0,
+                    game_type: 0,
+                    previous_game_type: None,
+                    debug: false,
+                    flat: true,
+                    last_death: None,
+                    portal_cooldown: 0,
+                    sea_level: 63,
+                };
+                game.enter_remote_dimension(
+                    lp,
+                    &spawn,
+                    RemoteDimensionEntry::Login,
+                    sunrise_client::level_loading::Reason::Other,
+                );
+                game.client.remote.as_mut().unwrap().logged_in = true;
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                let torch_pos = [1, 64, 1];
+                let torch = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:torch")
+                    .unwrap();
+                lp.common.pl.selected = 0;
+                lp.common.pl.inventory[0] = Some(ItemStack::new("minecraft:diamond_pickaxe", 1));
+                game.set_test_forced_hit(Some(Hit {
+                    pos: torch_pos,
+                    face: [0, 1, 0],
+                    point: [1.5, 65.0, 1.5],
+                    inside: false,
+                }));
 
-            // Adventure with a pickaxe that has no `can_break`: the break is refused before it
-            // is predicted, so nothing is heard and the torch stays.
-            game.set_local_mode(GameMode::Adventure);
-            game.world
-                .set(torch_pos[0], torch_pos[1], torch_pos[2], torch)
-                .unwrap();
-            game.remote_start_attack();
-            assert_eq!(block(game, torch_pos), "minecraft:torch");
-            assert!(heard.lock().unwrap().is_empty());
+                // Adventure with a pickaxe that has no `can_break`: the break is refused before it
+                // is predicted, so nothing is heard and the torch stays.
+                game.set_local_mode(lp, GameMode::Adventure);
+                lp.common
+                    .lv
+                    .world
+                    .set(torch_pos[0], torch_pos[1], torch_pos[2], torch)
+                    .unwrap();
+                game.remote_start_attack(lp);
+                assert_eq!(
+                    game.res
+                        .facts()
+                        .get(
+                            lp.common
+                                .lv
+                                .world
+                                .block(torch_pos[0], torch_pos[1], torch_pos[2])
+                        )
+                        .name
+                        .as_ref(),
+                    "minecraft:torch"
+                );
+                assert!(heard.lock().unwrap().is_empty());
 
-            // Survival: the predicted removal succeeds and is heard once, by the client's host,
-            // with the state that was there and no block entity.
-            game.set_local_mode(GameMode::Survival);
-            game.remote_start_attack();
-            assert_eq!(block(game, torch_pos), "minecraft:air");
-            assert_eq!(
-                *heard.lock().unwrap(),
-                [(true, torch_pos, "minecraft:torch".to_owned(), false)],
-            );
+                // Survival: the predicted removal succeeds and is heard once, by the client's host,
+                // with the state that was there and no block entity.
+                game.set_local_mode(lp, GameMode::Survival);
+                game.remote_start_attack(lp);
+                assert_eq!(
+                    game.res
+                        .facts()
+                        .get(
+                            lp.common
+                                .lv
+                                .world
+                                .block(torch_pos[0], torch_pos[1], torch_pos[2])
+                        )
+                        .name
+                        .as_ref(),
+                    "minecraft:air"
+                );
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    [(true, torch_pos, "minecraft:torch".to_owned(), false)],
+                );
+            });
         });
     });
 }

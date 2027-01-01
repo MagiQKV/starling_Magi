@@ -1,0 +1,2 @@
+# Daily-lane tests (PACKAGE TEST TARGET daily REASON; exact sorted libtest identities, checked in CI).
+sunrise-gameplay game::server_side::sculk_server::tests::mob_slots_unwind_restores_active_top_level_and_nested lib daily resources

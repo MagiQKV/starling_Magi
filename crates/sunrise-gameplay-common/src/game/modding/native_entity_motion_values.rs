@@ -1,12 +1,10 @@
-use crate::game::{
-    commands_common::Target,
-    entity::{Entity as _, EntityHandle, with_entity},
-};
+use crate::game::commands_common::Target;
 use mod_api::EntityRef;
 use sunrise_core::{
     geometry::{Aabb, Axis, Vec3},
     position::BlockPos,
 };
+use sunrise_sim::store::base::BaseFlags;
 
 /// `Entity.calculateViewVector` for a look turned `pitch_offset` degrees down: the unit
 /// vector along `yaw` and `pitch + pitch_offset`.
@@ -33,60 +31,79 @@ pub fn corners(b: Aabb) -> [[f64; 3]; 2] {
     [axes.map(|a| b.min(a)), axes.map(|a| b.max(a))]
 }
 
-impl crate::game::CommonGame<'_> {
-    /// The simulated entity (one of the shared entity walk's lists) with `id`.
-    pub fn native_walk_entity(&self, id: u32) -> Option<EntityHandle> {
-        self.entity_handles()
-            .find(|h| with_entity!(self, *h, e => e.id() == id))
-    }
-}
-
 pub trait NativeEntityMotionValuesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
-    /// The server's copy of the player a target names.
-    fn native_target_guest<'a>(&'a self, t: Target) -> Option<&'a sunrise_sim::lan::guest::Guest>
-    where
-        '__sg: 'a,
-    {
+    /// The connection of the guest a target names: the acting guest for the player in place.
+    fn native_target_conn(
+        &self,
+        _lp: &crate::game::Turn<Self::TurnSide>,
+        t: Target,
+    ) -> Option<u32> {
         match t {
-            Target::Player => self.command_guest(crate::game::Side::lan_acting(self.side_state())?),
-            Target::Guest(conn) => self.command_guest(conn),
+            Target::Player => crate::game::Side::actor_conn(self.side_state()),
+            Target::Guest(conn) => Some(conn),
             _ => None,
         }
     }
 
+    /// The server's copy of the player a target names.
+    fn native_target_guest<'a>(
+        &'a self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        t: Target,
+    ) -> Option<&'a sunrise_sim::lan::guest::Guest>
+    where
+        '__sg: 'a,
+    {
+        self.command_guest(self.native_target_conn(lp, t)?)
+    }
+
     /// Whether the entity stands on a block (`Entity.onGround`). API 379.
-    fn entity_on_ground(&self, entity: EntityRef) -> Option<bool> {
-        let t = self.native_entity_read_target(entity)?;
+    fn entity_on_ground(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        entity: EntityRef,
+    ) -> Option<bool> {
+        let t = self.native_entity_read_target(lp, entity)?;
         if t == Target::Player
-            && let Some(p) = self.player.as_ref()
+            && let Some(p) = lp.common.pl.player.as_ref()
         {
             return Some(p.ground.on_ground);
         }
-        if let Some(g) = self.native_target_guest(t) {
-            return Some(g.on_ground);
+        if let Some(g) = self
+            .native_target_conn(lp, t)
+            .and_then(|conn| self.command_guest_read(lp, conn))
+        {
+            return Some(g.body.body.on_ground());
         }
         if let Target::Hook(id) = t
-            && let Some(on_ground) = self.side_fishing_hook_on_ground(id)
+            && let Some(on_ground) = self.side_fishing_hook_on_ground(lp, id)
         {
             return Some(on_ground);
         }
         Some(
-            self.native_walk_entity(entity.id())
-                .is_some_and(|h| with_entity!(self, h, e => e.on_ground())),
+            self.side_entity_key(lp, entity)
+                .and_then(|key| self.side_entity_base(lp, key))
+                .is_some_and(|base| base.flags.contains(BaseFlags::ON_GROUND)),
         )
     }
 
     /// The unit vector that points up out of the entity's head
     /// (`Entity.getUpVector`): its view vector turned a quarter of a turn
     /// toward the zenith.
-    fn entity_up_vector(&self, entity: EntityRef) -> Option<[f64; 3]> {
-        let [yaw, pitch] = self.entity_rotation(entity)?;
+    fn entity_up_vector(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        entity: EntityRef,
+    ) -> Option<[f64; 3]> {
+        let [yaw, pitch] = self.entity_rotation(lp, entity)?;
         Some(turned_view_vector(yaw, pitch, -90.0))
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> NativeEntityMotionValuesGameExt1<'__sg> for G {}
 
 use crate::game::side_ops::items::ItemsSideGameExt as _;
+
+use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;
 
 use crate::game::commands_common::CommandsCommonGameExt2 as _;
 

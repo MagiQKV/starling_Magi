@@ -60,37 +60,43 @@ fn with_client(
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new("map", Box::new(Map))].into();
     mod_platform::testing::with_mods(mods, || {
         with_client_game(|game| {
-            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(client, "BlockChangeMap").unwrap();
-            let spawn = play::SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                seed: 0,
-                game_type: 1,
-                previous_game_type: None,
-                debug: false,
-                flat: true,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            };
-            game.enter_remote_dimension(
-                &spawn,
-                RemoteDimensionEntry::Login,
-                sunrise_client::level_loading::Reason::Other,
-            );
-            game.client.remote.as_mut().unwrap().logged_in = true;
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(1, 64, 1, stone).unwrap();
-            heard();
+            let (stone, _server) = game.with_here(|game, lp| {
+                let (client, server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, client, "BlockChangeMap").unwrap();
+                let spawn = play::SpawnInfo {
+                    dimension_type: 0,
+                    dimension: "minecraft:overworld".into(),
+                    seed: 0,
+                    game_type: 1,
+                    previous_game_type: None,
+                    debug: false,
+                    flat: true,
+                    last_death: None,
+                    portal_cooldown: 0,
+                    sea_level: 63,
+                };
+                game.enter_remote_dimension(
+                    lp,
+                    &spawn,
+                    RemoteDimensionEntry::Login,
+                    sunrise_client::level_loading::Reason::Other,
+                );
+                game.client.remote.as_mut().unwrap().logged_in = true;
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common.lv.world.set(1, 64, 1, stone).unwrap();
+                heard();
+                (stone, server)
+            });
             test(game, stone);
         });
     });
@@ -98,13 +104,17 @@ fn with_client(
 
 fn update(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     pos: [i32; 3],
     state: BlockStateId,
 ) {
-    game.handle_packet(C::BlockUpdate(play::BlockUpdate {
-        pos,
-        state: state.0 as i32,
-    }))
+    game.handle_packet(
+        lp,
+        C::BlockUpdate(play::BlockUpdate {
+            pos,
+            state: state.0 as i32,
+        }),
+    )
     .unwrap();
 }
 
@@ -116,35 +126,40 @@ fn server_updates_tell_each_changed_block_once() {
     with_client(
         "server_updates_tell_each_changed_block_once",
         |game, stone| {
-            let air = game.world.air;
-            update(game, [1, 64, 1], air);
-            assert_eq!(heard(), [change([1, 64, 1], "stone", "air", false)]);
-            update(game, [1, 64, 1], air);
-            assert!(
-                heard().is_empty(),
-                "a write that keeps the state is not told"
-            );
+            game.with_here(|game, lp| {
+                let air = lp.common.lv.world.air;
+                update(game, lp, [1, 64, 1], air);
+                assert_eq!(heard(), [change([1, 64, 1], "stone", "air", false)]);
+                update(game, lp, [1, 64, 1], air);
+                assert!(
+                    heard().is_empty(),
+                    "a write that keeps the state is not told"
+                );
 
-            // Section (0, 4, 0): y 64..80. Positions are packed as x << 8 | z << 4 | y.
-            let packed = |[x, y, z]: [i32; 3], state: BlockStateId| {
-                i64::from(state.0) << 12 | i64::from(x << 8 | z << 4 | (y & 15))
-            };
-            game.handle_packet(C::SectionBlocksUpdate(play::SectionBlocksUpdate {
-                section: [0, 4, 0],
-                changes: vec![
-                    packed([2, 64, 3], stone),
-                    packed([1, 64, 1], air),
-                    packed([4, 65, 5], stone),
-                ],
-            }))
-            .unwrap();
-            assert_eq!(
-                heard(),
-                [
-                    change([2, 64, 3], "air", "stone", false),
-                    change([4, 65, 5], "air", "stone", false),
-                ]
-            );
+                // Section (0, 4, 0): y 64..80. Positions are packed as x << 8 | z << 4 | y.
+                let packed = |[x, y, z]: [i32; 3], state: BlockStateId| {
+                    i64::from(state.0) << 12 | i64::from(x << 8 | z << 4 | (y & 15))
+                };
+                game.handle_packet(
+                    lp,
+                    C::SectionBlocksUpdate(play::SectionBlocksUpdate {
+                        section: [0, 4, 0],
+                        changes: vec![
+                            packed([2, 64, 3], stone),
+                            packed([1, 64, 1], air),
+                            packed([4, 65, 5], stone),
+                        ],
+                    }),
+                )
+                .unwrap();
+                assert_eq!(
+                    heard(),
+                    [
+                        change([2, 64, 3], "air", "stone", false),
+                        change([4, 65, 5], "air", "stone", false),
+                    ]
+                );
+            });
         },
     );
 }
@@ -157,16 +172,21 @@ fn predictions_and_their_reconciliation_are_told() {
     with_client(
         "predictions_and_their_reconciliation_are_told",
         |game, stone| {
-            game.predict_break([1, 64, 1], stone, 7);
-            assert_eq!(heard(), [change([1, 64, 1], "stone", "air", true)]);
-            update(game, [1, 64, 1], stone);
-            assert!(heard().is_empty(), "held under the prediction");
-            game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence: 7 }))
+            game.with_here(|game, lp| {
+                game.predict_break(lp, [1, 64, 1], stone, 7);
+                assert_eq!(heard(), [change([1, 64, 1], "stone", "air", true)]);
+                update(game, lp, [1, 64, 1], stone);
+                assert!(heard().is_empty(), "held under the prediction");
+                game.handle_packet(
+                    lp,
+                    C::BlockChangedAck(play::BlockChangedAck { sequence: 7 }),
+                )
                 .unwrap();
-            assert_eq!(heard(), [change([1, 64, 1], "air", "stone", false)]);
+                assert_eq!(heard(), [change([1, 64, 1], "air", "stone", false)]);
 
-            game.predict_blocks(&[(BlockPos::new(2, 64, 2), stone)], 8);
-            assert_eq!(heard(), [change([2, 64, 2], "air", "stone", true)]);
+                game.predict_blocks(lp, &[(BlockPos::new(2, 64, 2), stone)], 8);
+                assert_eq!(heard(), [change([2, 64, 2], "air", "stone", true)]);
+            });
         },
     );
 }

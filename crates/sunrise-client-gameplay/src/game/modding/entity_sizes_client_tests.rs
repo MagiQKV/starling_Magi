@@ -4,11 +4,12 @@ use crate::game::client_side::{
     native_client_session::tests::{finish_login, logged_client},
     native_entity_refs::tests::{run_fresh_cases, with_game_role_client},
 };
-use mod_api::{EntitySizeEvent, Hooks, Host, Pose};
+use mod_api::{EntityId, EntitySizeEvent, Hooks, Host, Pose};
 use std::sync::{Arc, Mutex};
 use sunrise_gameplay_common::game::{
     execution_role::ExecutionRole, native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _,
 };
+use sunrise_sim::store::key::EntityKey;
 
 /// Runs each test in a fresh child process because resource loading mutates process-wide tables.
 fn in_fresh_process(test: &str) -> bool {
@@ -33,7 +34,7 @@ struct Log(Arc<Mutex<Seen>>);
 impl Hooks for Log {
     fn entity_size(&self, _: &dyn Host, event: &mut EntitySizeEvent<'_>) {
         let mut seen = self.0.lock().unwrap();
-        let id = event.entity.id();
+        let id = event.entity.id().get();
         seen.sizes
             .push((id, event.pose, event.old_size, *event.size));
         seen.order.push(format!("size {id}"));
@@ -55,40 +56,54 @@ impl Hooks for Log {
 }
 
 /// Runs a loopback client with `Log` listening and an empty origin chunk loaded.
-fn with_loopback_client(test: impl FnOnce(&mut crate::game::ClientGame<'_>, &Mutex<Seen>)) {
+fn with_loopback_client(
+    test: impl FnOnce(&mut crate::game::ClientGame<'_>, &mut crate::game::ClientTurn, &Mutex<Seen>),
+) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let mods = vec![mod_api::ModEntry::new("log", Box::new(Log(seen.clone())))].into();
     mod_platform::testing::with_mods(mods, || {
         let root = crate::prepared_test_root::prepared_root(&[]);
         with_game_role_client(root, ExecutionRole::Client, |game| {
-            let mut server = sunrise_protocol::connection::Connection::local(logged_client(game));
-            server
-                .reader
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            finish_login(game, &mut server);
-            game.native_lifecycle.begin_open(None);
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            test(game, &seen);
+            game.with_here(|game, lp| {
+                let mut server =
+                    sunrise_protocol::connection::Connection::local(logged_client(game, lp));
+                server
+                    .reader
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                finish_login(game, lp, &mut server);
+                game.common.native_lifecycle.begin_open(None);
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                test(game, lp, &seen);
+            });
         });
     });
 }
 
 fn deliver(
     game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
     packet: sunrise_protocol::packets::play::Clientbound,
 ) {
     use sunrise_protocol::{buf::Reader, packets::play::Clientbound};
     let body = packet.encode();
     let mut reader = Reader::new(&body);
     let id = reader.varint().unwrap();
-    game.handle_packet(Clientbound::decode(id, reader.rest()).unwrap())
+    game.handle_packet(lp, Clientbound::decode(id, reader.rest()).unwrap())
         .unwrap();
 }
 
-fn add_entity(game: &mut crate::game::ClientGame<'_>, id: i32, kind: &str, position: [f64; 3]) {
+fn add_entity(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+    id: i32,
+    kind: &str,
+    position: [f64; 3],
+) {
     use sunrise_protocol::packets::play::{AddEntity, Clientbound};
     let kind = game
         .client
@@ -102,6 +117,7 @@ fn add_entity(game: &mut crate::game::ClientGame<'_>, id: i32, kind: &str, posit
         .unwrap();
     deliver(
         game,
+        lp,
         Clientbound::AddEntity(AddEntity {
             id,
             uuid: id as u128,
@@ -118,17 +134,24 @@ fn add_entity(game: &mut crate::game::ClientGame<'_>, id: i32, kind: &str, posit
 
 fn entity_data(
     game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
     id: i32,
     values: Vec<(u8, i32, sunrise_protocol::entity_data::Value)>,
 ) {
     use sunrise_protocol::packets::play::{Clientbound, SetEntityData};
     deliver(
         game,
+        lp,
         Clientbound::SetEntityData(SetEntityData { id, values }),
     );
 }
 
-fn scale(game: &mut crate::game::ClientGame<'_>, id: i32, base: f64) {
+fn scale(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+    id: i32,
+    base: f64,
+) {
     use sunrise_protocol::packets::play::{AttributeSnapshot, Clientbound, UpdateAttributes};
     let attribute = game
         .motion
@@ -138,6 +161,7 @@ fn scale(game: &mut crate::game::ClientGame<'_>, id: i32, base: f64) {
         .registry_id();
     deliver(
         game,
+        lp,
         Clientbound::UpdateAttributes(UpdateAttributes {
             id,
             values: vec![AttributeSnapshot {
@@ -147,6 +171,14 @@ fn scale(game: &mut crate::game::ClientGame<'_>, id: i32, base: f64) {
             }],
         }),
     );
+}
+
+/// The replica key of the client copy `id`, which the test has added.
+fn copy_key(game: &crate::game::ClientGame<'_>, id: i32) -> EntityKey {
+    game.client
+        .replicas
+        .key_by_wire(EntityId::new(id as u32).unwrap())
+        .unwrap()
 }
 
 /// The listener's answer for `size`: width and height doubled.
@@ -161,9 +193,9 @@ fn a_client_copy_is_sized_before_entity_constructing() {
     if in_fresh_process("a_client_copy_is_sized_before_entity_constructing") {
         return;
     }
-    with_loopback_client(|game, seen| {
-        add_entity(game, 31, "minecraft:cow", [8.5, 70.0, 8.5]);
-        add_entity(game, 32, "minecraft:minecart", [4.5, 70.0, 4.5]);
+    with_loopback_client(|game, lp, seen| {
+        add_entity(game, lp, 31, "minecraft:cow", [8.5, 70.0, 8.5]);
+        add_entity(game, lp, 32, "minecraft:minecart", [4.5, 70.0, 4.5]);
         let seen = seen.lock().unwrap();
         assert_eq!(
             seen.order,
@@ -198,9 +230,9 @@ fn a_client_copy_is_sized_by_its_synched_pose_not_its_bed() {
     let (standing, sleeping) = ([0.6, 1.95, 1.62], [0.2_f32; 3]);
     let pose = |id| (6, serializer::POSE, Value::Id(id));
     let bed = |at: Option<[i32; 3]>| (14, serializer::OPTIONAL_BLOCK_POS, Value::OptPos(at));
-    with_loopback_client(|game, seen| {
+    with_loopback_client(|game, lp, seen| {
         for (id, bed_first) in [(66, true), (67, false)] {
-            add_entity(game, id, "minecraft:villager", [8.5, 70.0, 8.5]);
+            add_entity(game, lp, id, "minecraft:villager", [8.5, 70.0, 8.5]);
             let calls = |seen: &Mutex<Seen>| {
                 let seen = seen.lock().unwrap();
                 let calls = seen.sizes.iter().filter(|call| call.0 == id as u32);
@@ -208,34 +240,29 @@ fn a_client_copy_is_sized_by_its_synched_pose_not_its_bed() {
             };
             let mut expected = vec![(id as u32, Pose::Standing, standing, standing)];
             if bed_first {
-                entity_data(game, id, vec![bed(Some([8, 70, 8]))]);
+                entity_data(game, lp, id, vec![bed(Some([8, 70, 8]))]);
                 // The bed moves it but doesn't size it.
                 assert_eq!(calls(seen), expected, "bed first");
-                entity_data(game, id, vec![pose(2)]);
+                entity_data(game, lp, id, vec![pose(2)]);
             } else {
-                entity_data(game, id, vec![pose(2)]);
-                entity_data(game, id, vec![bed(Some([8, 70, 8]))]);
+                entity_data(game, lp, id, vec![pose(2)]);
+                entity_data(game, lp, id, vec![bed(Some([8, 70, 8]))]);
             }
             expected.push((id as u32, Pose::Sleeping, doubled(standing), sleeping));
             assert_eq!(calls(seen), expected, "asleep, bed first {bed_first}");
             // The same pose again: no new size, no new call.
-            entity_data(game, id, vec![pose(2)]);
+            entity_data(game, lp, id, vec![pose(2)]);
             assert_eq!(calls(seen), expected, "asleep, same pose again");
-            let m = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == id as u32)
-                .unwrap();
+            let m = lp.common.lv.bodies.mobs.get(copy_key(game, id)).unwrap();
             assert_eq!((m.width(), m.height()), (0.4, 0.4));
             // Waking: the pose stands it up, before or after the bed is cleared.
             if bed_first {
-                entity_data(game, id, vec![bed(None)]);
+                entity_data(game, lp, id, vec![bed(None)]);
                 assert_eq!(calls(seen), expected, "bed cleared first");
-                entity_data(game, id, vec![pose(0)]);
+                entity_data(game, lp, id, vec![pose(0)]);
             } else {
-                entity_data(game, id, vec![pose(0)]);
-                entity_data(game, id, vec![bed(None)]);
+                entity_data(game, lp, id, vec![pose(0)]);
+                entity_data(game, lp, id, vec![bed(None)]);
             }
             expected.push((id as u32, Pose::Standing, doubled(sleeping), standing));
             assert_eq!(calls(seen), expected, "awake, bed first {bed_first}");
@@ -250,18 +277,18 @@ fn a_client_copy_takes_a_new_scale_at_its_tick() {
     if in_fresh_process("a_client_copy_takes_a_new_scale_at_its_tick") {
         return;
     }
-    with_loopback_client(|game, seen| {
+    with_loopback_client(|game, lp, seen| {
         let at = [8.5, 70.0, 8.5];
-        add_entity(game, 31, "minecraft:cow", at);
+        add_entity(game, lp, 31, "minecraft:cow", at);
         let cow = [0.9, 1.4, 1.3];
-        scale(game, 31, 1.5);
-        scale(game, 31, 2.0);
+        scale(game, lp, 31, 1.5);
+        scale(game, lp, 31, 2.0);
         assert_eq!(
             seen.lock().unwrap().sizes.len(),
             1,
             "no call before the tick"
         );
-        game.tick_remote_entities(true);
+        game.tick_remote_entities(lp, true);
         let scaled = [0.9_f32 * 2.0, 1.4_f32 * 2.0, 1.3_f32 * 2.0];
         assert_eq!(
             seen.lock().unwrap().sizes,
@@ -270,18 +297,18 @@ fn a_client_copy_takes_a_new_scale_at_its_tick() {
                 (31, Pose::Standing, doubled(cow), scaled),
             ]
         );
-        game.tick_remote_entities(true);
+        game.tick_remote_entities(lp, true);
         assert_eq!(seen.lock().unwrap().sizes.len(), 2, "the answer holds");
         let [width, height, _] = doubled(scaled);
-        let m = game.entities.mobs.iter().find(|m| m.core.id == 31).unwrap();
-        let p = m.core.position;
+        let key = copy_key(game, 31);
+        let p = game.client.replica_store.base(key).unwrap().position();
         let half = f64::from(width) / 2.0;
         let min = [p.x - half, p.y, p.z - half];
         let max = [p.x + half, p.y + f64::from(height), p.z + half];
-        let b = m.bounds();
+        let b = game.client.replica_store.bounds(key).unwrap();
         let (lo, hi) = (b.min_position(), b.max_position());
         assert_eq!(([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]), (min, max));
-        assert_eq!(white_outline(game), (min, max));
+        assert_eq!(white_outline(game, lp), (min, max));
     });
 }
 
@@ -293,11 +320,12 @@ fn a_floor_shulkers_client_copy_asks_as_its_lid_moves() {
     if in_fresh_process("a_floor_shulkers_client_copy_asks_as_its_lid_moves") {
         return;
     }
-    with_loopback_client(|game, seen| {
-        add_entity(game, 51, "minecraft:shulker", [8.5, 70.0, 8.5]);
+    with_loopback_client(|game, lp, seen| {
+        add_entity(game, lp, 51, "minecraft:shulker", [8.5, 70.0, 8.5]);
         // Shulker.DATA_ATTACH_FACE_ID down, then DATA_PEEK_ID wide open.
         entity_data(
             game,
+            lp,
             51,
             vec![
                 (16, serializer::DIRECTION, Value::Id(0)),
@@ -307,12 +335,12 @@ fn a_floor_shulkers_client_copy_asks_as_its_lid_moves() {
         let mut heights = Vec::new();
         for _ in 0..4 {
             let before = seen.lock().unwrap().sizes.len();
-            game.tick_remote_entities(true);
+            game.tick_remote_entities(lp, true);
             let seen = seen.lock().unwrap();
             assert_eq!(seen.sizes.len(), before + 1, "one call per lid move");
             let (_, pose, _, vanilla) = *seen.sizes.last().unwrap();
             assert_eq!(pose, Pose::Standing);
-            let m = game.entities.mobs.iter().find(|m| m.core.id == 51).unwrap();
+            let m = lp.common.lv.bodies.mobs.get(copy_key(game, 51)).unwrap();
             assert_eq!(m.vanilla_dims(), vanilla);
             assert_eq!(m.height(), vanilla[1] * 2.0, "the lid's answer is applied");
             heights.push(vanilla[1]);
@@ -330,15 +358,15 @@ fn client_copies_of_other_kinds_ask_and_take_the_answer() {
     if in_fresh_process("client_copies_of_other_kinds_ask_and_take_the_answer") {
         return;
     }
-    with_loopback_client(|game, seen| {
+    with_loopback_client(|game, lp, seen| {
         let at = [8.5, 70.0, 8.5];
-        add_entity(game, 32, "minecraft:minecart", at);
-        add_entity(game, 41, "minecraft:armor_stand", [2.5, 70.0, 2.5]);
-        add_entity(game, 61, "minecraft:block_display", [4.5, 70.0, 4.5]);
+        add_entity(game, lp, 32, "minecraft:minecart", at);
+        add_entity(game, lp, 41, "minecraft:armor_stand", [2.5, 70.0, 2.5]);
+        add_entity(game, lp, 61, "minecraft:block_display", [4.5, 70.0, 4.5]);
         // MINECART (0.98x0.7, eye 0.595), ARMOR_STAND (0.5x1.975, eye 1.7775), BLOCK_DISPLAY (0).
         let (cart, stand) = ([0.98, 0.7, 0.595], [0.5, 1.975, 1.7775]);
         // ArmorStand small flag halves dimensions to BABY_DIMENSIONS (eye 0.9875).
-        entity_data(game, 41, vec![(15, serializer::BYTE, Value::Byte(1))]);
+        entity_data(game, lp, 41, vec![(15, serializer::BYTE, Value::Byte(1))]);
         assert_eq!(
             seen.lock().unwrap().sizes,
             [
@@ -352,21 +380,38 @@ fn client_copies_of_other_kinds_ask_and_take_the_answer() {
         let half = f64::from(width / 2.0);
         let min = [at[0] - half, at[1], at[2] - half];
         let max = [at[0] + half, at[1] + f64::from(height), at[2] + half];
-        let entity = game.entity(32).unwrap();
-        assert_eq!(game.entity_bounding_box(entity), Some([min, max]));
+        let entity = game.entity(lp, 32).unwrap();
+        assert_eq!(game.entity_bounding_box(lp, entity), Some([min, max]));
         // Only the cart and the armor stand show an outline: keep the cart's.
-        game.entities.armor_stands.clear();
-        assert_eq!(white_outline(game), (min, max));
+        let stands: Vec<EntityKey> = lp
+            .common
+            .lv
+            .bodies
+            .armor_stands
+            .iter()
+            .map(|(k, _)| k)
+            .collect();
+        for key in stands {
+            lp.common.lv.bodies.armor_stands.remove(key);
+        }
+        assert_eq!(white_outline(game, lp), (min, max));
         // Aimed above vanilla cart height (70.7) into the doubled box so crosshair hits it.
         game.client.title.0 = None;
-        game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-            game.motion,
-            sunrise_core::geometry::Vec3::new(5.5, 69.5, 8.5),
-        ));
-        (game.yaw, game.pitch, game.entity_reach) = (-90.0, 0.0, 3.0);
-        game.refresh_client_pick(1.0);
+        lp.common
+            .pl
+            .player
+            .set_live(sunrise_sim::motion::PlayerMotion::new(
+                game.motion,
+                sunrise_core::geometry::Vec3::new(5.5, 69.5, 8.5),
+            ));
+        (
+            lp.common.pl.yaw,
+            lp.common.pl.pitch,
+            lp.common.pl.entity_reach,
+        ) = (-90.0, 0.0, 3.0);
+        game.refresh_client_pick(lp, 1.0);
         assert!(matches!(
-            game.crosshair_target(),
+            game.crosshair_target(lp),
             Some(mod_api::CrosshairTarget::Entity { entity: hit, .. }) if hit == entity
         ));
     });

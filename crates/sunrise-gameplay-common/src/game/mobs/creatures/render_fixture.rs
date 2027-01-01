@@ -1,12 +1,12 @@
 use std::sync::Arc;
-use sunrise_core::geometry::Vec3;
 use sunrise_sim::mobs::{Anim, Brain, Mob, MobType, Species};
 
 /// A mob of `species` with the box of its vanilla type, built without the
 /// prepared resources a test machine may not have.
-pub fn mob(id: u32, entity: &str, species: Species, width: f64, height: f64) -> Mob {
+pub fn mob(entity: &str, species: Species, width: f64, height: f64) -> Mob {
     let kind = MobType {
-        type_key: Default::default(),
+        type_key: mod_api::__private::entity_types::vanilla_key(entity)
+            .unwrap_or(mod_api::__private::entity_types::MARKER),
         id: entity.into(),
         species,
         width,
@@ -47,5 +47,5 @@ pub fn mob(id: u32, entity: &str, species: Species, width: f64, height: f64) -> 
         sound_overrides: Default::default(),
         passenger_attachments: Vec::new(),
     };
-    Mob::new(id, Arc::new(kind), Vec3::new(0.0, 64.0, 0.0), 0.0)
+    Mob::new(Arc::new(kind), 0.0)
 }

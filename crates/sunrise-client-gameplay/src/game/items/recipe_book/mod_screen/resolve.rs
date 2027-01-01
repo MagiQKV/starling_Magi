@@ -7,11 +7,13 @@ pub(super) struct Resolver<'a, 'w> {
     game: &'a crate::game::ClientGame<'w>,
     stocks: &'a Stacked,
     placement_stocks: &'a [(ItemStack, i32)],
+    pub lp: &'a crate::game::ClientTurn,
 }
 
 impl<'a, 'w> Resolver<'a, 'w> {
     #[cfg(feature = "client")]
     pub(super) fn new(
+        lp: &'a crate::game::ClientTurn,
         game: &'a crate::game::ClientGame<'w>,
         stocks: &'a Stacked,
         placement_stocks: &'a [(ItemStack, i32)],
@@ -20,6 +22,7 @@ impl<'a, 'w> Resolver<'a, 'w> {
             game,
             stocks,
             placement_stocks,
+            lp,
         }
     }
 
@@ -58,7 +61,7 @@ impl sunrise_sim::recipe_book::mod_presentation::DisplayResolver for Resolver<'_
     fn craftable(&self, recipe: &str, _: &Display, ingredients: &[Ingredient]) -> bool {
         if self
             .game
-            .native_screen_menu()
+            .native_screen_menu(self.lp)
             .is_some_and(|menu| mod_api::RecipeBookLayout::declaring_mod(menu).is_some())
         {
             let Some(plan) = self

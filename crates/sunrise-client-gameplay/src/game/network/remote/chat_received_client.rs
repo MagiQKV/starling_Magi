@@ -8,6 +8,7 @@ impl crate::game::ClientGame<'_> {
     /// `line` or cancel it. False when cancelled.
     pub(in crate::game::client_side) fn chat_received(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         system: bool,
         overlay: bool,
         sender: u128,
@@ -31,15 +32,18 @@ impl crate::game::ClientGame<'_> {
             return true;
         };
         let mut cancel = false;
-        self.native_client_chat_received(mod_api::__private::ClientChatReceivedCall {
-            system,
-            overlay,
-            sender,
-            chat_type: name,
-            player_message: player,
-            message: &mut message,
-            cancel: &mut cancel,
-        });
+        self.native_client_chat_received(
+            lp,
+            mod_api::__private::ClientChatReceivedCall {
+                system,
+                overlay,
+                sender,
+                chat_type: name,
+                player_message: player,
+                message: &mut message,
+                cancel: &mut cancel,
+            },
+        );
         if let Ok(text) = sunrise_sim::api_text::to_engine(&message) {
             *line = text;
         }

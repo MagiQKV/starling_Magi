@@ -1,57 +1,53 @@
-//! A server's levels, one per dimension (`MinecraftServer.levels`).
-//!
-//! The game's tick code reads one level: the one in place, held in `Game`'s
-//! own fields (the world, its streaming and save, block ticks, entities).
-//! A server (the dedicated server and single player's server thread) keeps
-//! the other dimensions' levels here and ticks each one with players or forced
-//! chunks by swapping it into place (`enter_level`), the way `as_guest` swaps a player
-//! in, so the tick code runs unchanged, one level at a time.
-//!
-//! Every level shares the Overworld's clocks, weather parameters, rules, scoreboard, maps and portal arrivals.
+//! A server's levels (`MinecraftServer.levels`), kept in deterministic slots while resting and swapped into the active turn one at a time.
 
 #[path = "levels/starling.rs"]
 mod starling;
 #[allow(unused_imports)]
 pub use self::starling::*;
-use super::entity_residency::{define_resident_access, resident_owners};
-#[cfg(any(test, feature = "state-digest"))]
-use super::resident_walk::MembershipSources;
+use super::level_life::{
+    CloseProgress, CloseStep, LevelLife, LevelPin, LifePhase, MarkOutcome, PinMiss, SlotFault,
+};
+use super::transfer::{OpenScopes, PlayerRecordHomes, TransferBoundary};
 use super::{
-    Dim, Mob,
+    Dim, ServerShared,
     creaking::CreakingLevelState,
-    entity_memory::{
-        EntityMemory, ExceptionalMembership, OffLevel, exceptional_location, mob_membership_subtype,
-    },
-    minecarts,
     nether_portal::PortalLevelState,
     raids::RaidLevelState,
     sculk_server::{SculkLevelState, SculkState},
 };
-use mod_api::DimensionKey;
+use mod_api::WorldEpoch;
+use std::rc::Rc;
 use std::{
     borrow::Cow,
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use sunrise_game_data::Result;
-use sunrise_gameplay_common::game::GameGameExt3;
-use sunrise_gameplay_common::game::commands_common::{OtherEntity, Target};
+use sunrise_gameplay_common::game::CommonLevel;
+use sunrise_gameplay_common::game::commands_common::Target;
 use sunrise_gameplay_common::game::end_state::EndLevelState;
-use sunrise_gameplay_common::game::entity::EntityLists;
-use sunrise_gameplay_common::game::entity_store::EntityStore;
-use sunrise_gameplay_common::game::residency_tick::ResidencyTickGameExt as _;
-use sunrise_gameplay_common::game::transactions::entities::EntityRemovalGameExt as _;
+use sunrise_gameplay_common::game::entity::Entity as _;
+use sunrise_gameplay_common::game::native_entity_refs_common::{store_family, store_kind_id};
+use sunrise_gameplay_common::game::transactions::LevelKey;
 use sunrise_gameplay_common::hoppers::HopperState;
 use sunrise_level::spans::time as span;
 use sunrise_level::world::World;
 use sunrise_level::{block_entity_ticks::BlockEntityLevelTicks, chunk_streamer::ChunkStreamer};
-use sunrise_sim::join_seq::{
-    Joined,
-    residency::{
-        Journal, Kind, Owner,
-        table::{EntityLookup, Location, SourceEntity},
+use sunrise_sim::store::{
+    classes_generated::kind_spec,
+    entity_store::EntityStore,
+    family::Family,
+    key::EntityKey,
+    level_lifetime::{
+        CloseRefused, LevelInstance, LevelLifetime, LevelLives, LevelPin as StorePin,
+        LevelRegistryPin as _, PinMiss as StorePinMiss, RegisterRefused,
     },
+    occupant::ServerOccupant,
+    owner::ServerDirectory,
 };
 use sunrise_sim::{
     random_tick_sections::RandomTickSections,
@@ -60,105 +56,101 @@ use sunrise_sim::{
     ticket_levels::{ChunkTickets, PortalTicket},
     vanillagen::VanillaTerrain,
 };
-use sunrise_world::level::{LevelEvent, Ticks};
+use sunrise_world::level::Ticks;
+
+use crate::game::server_side::ServerTurn;
+use crate::game::server_side::entity_io::{continue_past_refusals, is_publication_refusal};
+use crate::game::server_side::native_departures::DrainReport;
 
 #[cfg(feature = "test-support")]
 pub trait LevelScopeTestExt {
-    fn with_level_in_place<R>(&mut self, dim: Dim, f: impl FnOnce(&mut Self) -> R) -> Option<R>;
+    fn run_in_dim<R>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dim: Dim,
+        f: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn) -> R,
+    ) -> Option<R>;
 }
 
 #[cfg(feature = "test-support")]
 impl LevelScopeTestExt for crate::game::ServerGame<'_> {
-    fn with_level_in_place<R>(&mut self, dim: Dim, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
-        crate::game::ServerGame::with_level_in_place(self, dim, f)
+    fn run_in_dim<R>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dim: Dim,
+        f: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn) -> R,
+    ) -> Option<R> {
+        let id = self.test_admit(lp, super::admission::LevelChoice::fixture(dim));
+        Some(self.run_in_level(lp, id, f).expect("fixture level"))
     }
 }
 
-/// A borrowed counting view: no resident-table scans and no allocation for gauges.
+/// A level's live entities counted from its store by kind, without a family-list scan.
 pub(in crate::game) struct EntityCountView<'a> {
-    pub(in crate::game) fixed: [(&'static str, usize); 19],
-    pub(in crate::game) mobs: &'a [Mob],
-    pub(in crate::game) projectiles: &'a [sunrise_sim::projectiles::Projectile],
-    pub(in crate::game) general: &'a super::general::GeneralRows,
-    pub(in crate::game) others: &'a [OtherEntity],
+    store: &'a EntityStore<ServerOccupant>,
 }
+
 impl EntityCountView<'_> {
     pub(in crate::game::server_side) fn total(&self) -> usize {
-        self.fixed.iter().map(|(_, n)| n).sum::<usize>()
-            + self.projectiles.len()
-            + self.mobs.len()
-            + self.general.len()
-            + self.others.len()
+        self.store.live_count()
     }
+
     pub(in crate::game::server_side) fn registry_counts(&self) -> Vec<(String, u32)> {
-        let mut counts = std::collections::BTreeMap::<String, u32>::new();
-        for &(id, n) in &self.fixed {
-            if n > 0 {
-                *counts.entry(id.to_owned()).or_default() += n as u32;
+        let mut counts = std::collections::BTreeMap::<&'static str, u32>::new(); // LOOKUP
+        for (_, base) in self.store.iter_live_bases() {
+            if let Some(id) = store_kind_id(base.kind) {
+                *counts.entry(id).or_default() += 1;
             }
         }
-        for projectile in self.projectiles {
-            *counts.entry(projectile.kind.id().to_owned()).or_default() += 1;
+        counts
+            .into_iter()
+            .map(|(id, n)| (id.to_owned(), n))
+            .collect()
+    }
+
+    /// Live entities per storage family, indexed by `Family::index`.
+    pub(in crate::game::server_side) fn by_family(&self) -> [usize; Family::COUNT] {
+        let mut counts = [0; Family::COUNT];
+        for (_, base) in self.store.iter_live_bases() {
+            if let Some(family) = store_family(base.kind) {
+                counts[family.index()] += 1;
+            }
         }
-        for mob in self.mobs.iter().filter(|mob| !mob.removed) {
-            *counts.entry(mob.kind.id.clone()).or_default() += 1;
-        }
-        for row in self.general.iter() {
-            *counts
-                .entry(
-                    super::general::general_type_catalog()
-                        .key(row.type_slot)
-                        .to_owned(),
-                )
-                .or_default() += 1;
-        }
-        for row in self.others {
-            *counts.entry(row.kind.clone()).or_default() += 1;
-        }
-        counts.into_iter().collect()
+        counts
+    }
+
+    /// `sunrise-report`'s loose entities: items, experience orbs, projectiles, minecarts and boats.
+    pub(in crate::game::server_side) fn loose(&self) -> [usize; 5] {
+        let counts = self.by_family();
+        [
+            Family::Item,
+            Family::Orb,
+            Family::Projectile,
+            Family::Cart,
+            Family::Boat,
+        ]
+        .map(|family| counts[family.index()])
     }
 }
 
-// Both Game and Parked own these typed families. Keep their instrumentation in one list.
-macro_rules! entity_count_view {
-    ($store:expr, $others:expr) => {
-        crate::game::levels::EntityCountView {
-            fixed: [
-                ("minecraft:item", $store.dropped.len()),
-                ("minecraft:experience_orb", $store.orbs.len()),
-                ("minecraft:minecart", $store.carts.len()),
-                ("minecraft:boat", $store.boats.len()),
-                ("minecraft:falling_block", $store.falling.len()),
-                ("minecraft:painting", $store.paintings.len()),
-                ("minecraft:item_frame", $store.item_frames.len()),
-                ("minecraft:armor_stand", $store.armor_stands.len()),
-                ("minecraft:trident", $store.tridents.len()),
-                ("minecraft:firework_rocket", $store.rockets.len()),
-                ("minecraft:tnt", $store.tnts.len()),
-                ("minecraft:end_crystal", $store.crystals.len()),
-                ("minecraft:leash_knot", $store.knots.len()),
-                (
-                    "minecraft:ominous_item_spawner",
-                    $store.ominous_spawners.len(),
-                ),
-                ("minecraft:cushion", $store.cushions.len()),
-                ("minecraft:area_effect_cloud", $store.breath_clouds.len()),
-                ("minecraft:lightning_bolt", $store.bolts.len()),
-                ("minecraft:evoker_fangs", $store.fangs.perf_count()),
-                // Multipart hitboxes are not independently admitted world entities.
-                (
-                    "minecraft:ender_dragon",
-                    usize::from($store.dragon.as_ref().is_some()),
-                ),
-            ],
-            mobs: &$store.mobs,
-            projectiles: &$store.projectiles,
-            general: &$store.general.rows,
-            others: $others,
-        }
-    };
+/// The counting view over a level's entity store.
+pub(in crate::game) fn entity_counts(lv: &CommonLevel) -> EntityCountView<'_> {
+    EntityCountView { store: &lv.store }
 }
-pub(in crate::game) use entity_count_view;
+
+/// The ids of the level's live entities, their dragon parts, and any raw-backed store rows.
+fn level_entity_ids(lv: &CommonLevel) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for (key, base) in lv.store.view().iter_bases() {
+        if !base.is_removed() {
+            ids.push(base.id.get());
+            ids.extend(lv.store.parts_of(key).map(|part| part.part_id.get()));
+        } else if lv.store.raw(key).is_some() {
+            ids.push(base.id.get());
+        }
+    }
+    ids
+}
 
 fn should_run_idle_maintenance(paused: bool) -> bool {
     !paused
@@ -171,469 +163,170 @@ pub struct ChunkTickingLevelState {
     pub(in crate::game::server_side) random_tick_sections: RandomTickSections,
 }
 
-/// Per-level fence knot ids and broken fence positions.
-#[derive(Default)]
-pub struct KnotLevelState {
-    pub knot_ids: HashMap<[i32; 3], u32>,
-    pub broken_knots: Vec<[i32; 3]>,
-}
-
 /// Per-level queued LAN block, entity, and critical-hit events.
 #[derive(Default)]
 pub struct LanEventLevelState {
     pub block_events: Vec<([i32; 3], i32, i32, u32)>,
     pub entity_events: Vec<(i32, i8)>,
     pub(in crate::game::server_side) critical_hits: Vec<(Option<u32>, i32, bool)>,
+    /// Block log length recorded at this tick's chunk broadcast for the hub pass.
+    pub(in crate::game) blocks_sent: Option<usize>,
 }
 
-/// A level that is not in place: every per-level field of `Game`.
-pub struct Parked {
-    pub world: World,
+/// The server's half of a level: what `ServerState` holds per level.
+pub struct ServerLevel {
     pub streaming: ChunkStreamer,
-    end: EndLevelState,
-    pub save: Arc<SaveDir>,
     // Release streaming and the save reference before retiring entity bodies.
-    pub entities: EntityStore,
-    block_ticks: Ticks,
-    tick_chunks: TickChunkMembership,
-    chunk_ticking: ChunkTickingLevelState,
-    level_events: Vec<LevelEvent>,
+    pub save: ServerShared<Arc<SaveDir>>,
+    pub tick_chunks: TickChunkMembership,
+    pub chunk_ticking: ChunkTickingLevelState,
     /// Entity portal processes and cooldowns belong to this level's entities.
     pub portal_states: PortalLevelState,
-    others: sunrise_sim::join_seq::ResidentList<OtherEntity>,
-    hoppers: HashMap<(i32, i32, i32), HopperState>,
-    knot_state: KnotLevelState,
-    persist: EntityMemory,
-    lectern_pulses: Vec<((i32, i32, i32), i32)>,
-    lid_openers: HashMap<(i32, i32, i32), i32>,
-    lid_opener_entities: HashMap<(i32, i32, i32), u64>,
-    lan_events: Vec<super::QueuedLevelEvent>,
-    lan_queues: LanEventLevelState,
-    /// The hub's tracked entities of this level (`LanHost::states`), as its last tick described
-    /// them: what its players' moves are checked against before this tick describes them again.
-    lan_states: sunrise_sim::lan::entity::States,
-    /// Only the per-level parts of these are used (`swap_level`).
-    anims: BlockEntityLevelTicks,
+    pub hoppers: HashMap<(i32, i32, i32), HopperState>,
+    pub(in crate::game::server_side) lectern_pulses: Vec<((i32, i32, i32), i32)>,
+    pub lid_openers: HashMap<(i32, i32, i32), i32>,
+    pub(in crate::game::server_side) lid_opener_entities:
+        sunrise_core::fast_hash::FxHashMap<(i32, i32, i32), u64>, // LOOKUP
+    pub lan_events: Vec<super::QueuedLevelEvent>,
+    pub(in crate::game) codec_cache: crate::game::server_side::codec_cache::CodecContextCache,
+    pub lan_queues: LanEventLevelState,
+    /// This level's row in the LAN hub; set whenever a hub and this level are both open.
+    pub(in crate::game) hub_level: Option<sunrise_sim::lan::hub::levels::HubLevelId>,
+    pub anims: BlockEntityLevelTicks,
     pub raiding: RaidLevelState,
-    chunk_spawn_enemies: bool,
-    sculk: SculkLevelState,
-    creaking: CreakingLevelState,
+    pub(in crate::game) chunk_spawn_enemies: bool,
+    pub sculk: SculkLevelState,
+    pub(in crate::game::server_side) creaking: CreakingLevelState,
     /// Natural spawning's candidate cache: each level keeps its own players' squares.
-    spawn_scratch: super::natural_spawning::SpawnScratch,
-    /// The level's own world border (`ServerLevel.getWorldBorder`).
-    pub(in crate::game) border: sunrise_level::worldborder::WorldBorder,
+    pub(in crate::game::server_side) spawn_scratch: super::natural_spawning::SpawnScratch,
+    /// `ServerChunkCache.lastSpawnState`: spawnable chunks and each `MobCategory`'s count.
+    pub(in crate::game) spawn_counts: Option<(i32, [i32; 8])>,
+    /// The ender dragon fight (game/mobs/dragon.rs); only the End's is ever loaded.
+    pub fight: super::dragon::Fight,
+    /// The others' view this level's mobs read during its walk.
+    pub(in crate::game) seen: crate::game::server_side::creatures_server::seen_cache::SeenCache,
+    pub mob_outputs: sunrise_gameplay_common::game::creatures::MobOutputLog,
+    pub tick_pass: u64,
 }
 
-impl Parked {
-    /// The parked level's ticket levels, for its readiness to send (`lan::hub::LevelNow`).
-    pub(in crate::game) fn ticket_levels(&self) -> sunrise_sim::ticket_levels::Levels {
-        self.chunk_ticking.tickets.levels()
+impl ServerLevel {
+    /// The row while a hub runs; asking without a hub is a bug.
+    pub fn hub_level(&self) -> sunrise_sim::lan::hub::levels::HubLevelId {
+        self.hub_level
+            .expect("a level open beside a LAN hub has a hub row")
     }
+
+    pub(in crate::game) fn set_hub_level(
+        &mut self,
+        id: Option<sunrise_sim::lan::hub::levels::HubLevelId>,
+    ) {
+        self.hub_level = id;
+    }
+
+    pub fn advance_tick_pass(
+        &mut self,
+        bodies: &mut sunrise_gameplay_common::game::resident_state::LevelBodies,
+    ) -> u64 {
+        if self.tick_pass >= u64::MAX - 1 {
+            bodies.reset_ticked_passes();
+            self.tick_pass = 1;
+        } else {
+            self.tick_pass += 1;
+        }
+        self.tick_pass
+    }
+
+    pub fn was_ticked(
+        &self,
+        bodies: &sunrise_gameplay_common::game::resident_state::LevelBodies,
+        key: EntityKey,
+    ) -> bool {
+        bodies.was_ticked(key, self.tick_pass)
+    }
+}
+
+/// One level's storage reached where it stands, in place or at home, for a restore that runs no callback.
+pub(in crate::game) struct PhysicalLevel<'a> {
+    pub level: &'a mut CommonLevel,
+    pub server: &'a mut ServerLevel,
+}
+
+/// One open level: the two boxes a turn holds while the level is its own.
+pub struct LevelRecord {
+    pub common: Box<CommonLevel>,
+    pub server: Box<ServerLevel>,
+}
+
+impl LevelRecord {
+    /// This level's ticket levels, for its readiness to send (`lan::hub::LevelNow`).
+    pub(in crate::game) fn ticket_levels(&self) -> sunrise_sim::ticket_levels::Levels {
+        self.server.chunk_ticking.tickets.levels()
+    }
+
     #[cfg(test)]
     pub(in crate::game::server_side) fn replace_save_for_test(&mut self, save: Arc<SaveDir>) {
-        self.save = save;
+        self.server.save.0 = save;
     }
 
-    #[inline(always)]
-    pub(in crate::game) fn transfer_root_membership(
-        &self,
-        source: Dim,
-        destination: Dim,
-        id: u32,
-        join: sunrise_sim::join_seq::JoinSeq,
-        root: &OffLevel,
-    ) -> ExceptionalMembership {
-        use sunrise_sim::join_seq::{
-            JoinSeq,
-            residency::{IdentityDetails, table::MembershipRecord},
-        };
-        let (kind, _, subtype) = root.membership_identity();
-        let record = std::num::NonZeroU32::new(id).map(|id| {
-            MembershipRecord::transferred(
-                exceptional_location(source.key(), kind, join),
-                id,
-                IdentityDetails {
-                    known_uuid: self.persist.uuids.get(&id.get()).copied(),
-                    subtype,
-                },
-                Some(exceptional_location(
-                    destination.key(),
-                    kind,
-                    JoinSeq::UNJOINED,
-                )),
-            )
-        });
-        ExceptionalMembership::publish(self.persist.membership_journal(), record)
-    }
-
-    #[inline(always)]
-    fn extract_mob_passenger_for_transfer(&mut self, id: u32) -> Option<Mob> {
-        if let Some(index) = self.entities.mobs.iter().position(|m| m.core.id == id) {
-            Some(self.entities.mobs.remove_for_transfer(index))
-        } else {
-            // Boats and carts are only roots, which the caller takes.
-            match self.persist.take_refused_object(id) {
-                Some(OffLevel::Mob(mob)) => Some(mob),
-                _ => None,
-            }
-        }
-    }
-
-    /// The exact body restored by a cross-level transfer during natural-spawn admission.
-    pub(in crate::game) fn natural_spawn_mob(
-        &self,
-        id: u32,
-        join: sunrise_sim::join_seq::JoinSeq,
-    ) -> Option<(&Mob, Option<mod_api::EntityTags<'_>>)> {
-        let mob = if join.is_joined() {
-            &self.entities.mobs[self.entities.mobs.locate(join)?]
-        } else {
-            self.persist.off_level.get(&id)?.as_mob()?
-        };
-        let tags = match self.persist.raw.get(&id).and_then(|tag| tag.get("Tags")) {
-            Some(sunrise_core::nbt::Tag::List(tags)) => tags.as_slice(),
-            _ => &[],
-        };
-        Some((
-            mob,
-            Some(mod_api::__private::game::borrow_entity_tags(tags)),
-        ))
-    }
-
-    /// Whether `obstructs` returns `true` for any live `blocksBuilding` entity in this parked
-    /// level (`EntityGetter.isUnobstructed`), without allocating.
+    /// Whether `obstructs` returns `true` for any live `blocksBuilding` entity in this level without allocating.
     pub(super) fn any_building_blocker(
         &self,
         mut obstructs: impl FnMut(sunrise_core::geometry::Aabb) -> bool,
     ) -> bool {
-        if self
-            .entities
-            .mobs
-            .iter()
-            .any(|m| !m.removed && obstructs(m.bounds()))
-            || self
-                .entities
-                .dragon
-                .as_ref()
-                .is_some_and(|dragon| obstructs(dragon.body_bounds()))
-        {
-            return true;
-        }
-        let entities = EntityLists {
-            mobs: &self.entities.mobs,
-            dropped: &self.entities.dropped,
-            boats: &self.entities.boats,
-            carts: &self.entities.carts,
-            armor_stands: &self.entities.armor_stands,
-            tnts: &self.entities.tnts,
-            falling: &self.entities.falling,
-            orbs: &self.entities.orbs,
-            projectiles: &self.entities.projectiles,
-            rockets: &self.entities.rockets,
-            tridents: &self.entities.tridents,
-            general: &self.entities.general.rows,
-        };
-        entities
+        let lv = &self.common;
+        lv.store.iter_live_bases().any(|(key, base)| {
+            kind_spec(base.kind)
+                .is_some_and(|spec| matches!(spec.family, Family::Mob | Family::Dragon))
+                && lv.store.bounds(key).is_some_and(&mut obstructs)
+        }) || lv
+            .bodies
             .non_mob_building_blocker_boxes(
-                self.entities.carts.iter().map(minecarts::Minecart::bounds),
-                &self.entities.crystals,
+                &lv.store,
+                lv.bodies
+                    .carts
+                    .iter()
+                    .filter_map(|(key, cart)| lv.store.base(key).map(|base| cart.bounds(base))),
             )
             .any(obstructs)
     }
-
-    resident_owners!(define_resident_access, self, others);
 }
 
 impl crate::game::ServerGame<'_> {
-    /// Visit exactly the actual physical lifetime slot. Resolution releases the
-    /// table and its journal before lending storage; no lift, swap or replacement
-    /// occurs, including when the visitor unwinds. Logical visibility is a caller
-    /// policy, just as for the underlying owner resolver. The visitor must not
-    /// call entity lookup or recursively enter this seam.
-    pub fn with_resident_slot<R>(
-        &mut self,
-        dimension: &mod_api::DimensionKey,
-        id: std::num::NonZeroU32,
-        visit: impl FnOnce(&mut sunrise_mod_runtime::attachments::AttachmentLifetime) -> R,
-    ) -> super::entity_residency::SlotAccess<R> {
-        use super::entity_residency::SlotAccess;
-        let resolved = {
-            self.common
-                .resident_entities
-                .table
-                .borrow_mut()
-                .entity_lookup(dimension, id.get(), |at| {
-                    self.locate_server_resident_owner(at)
-                })
+    /// The actor scopes and store edits still open, across the installed and every parked level.
+    pub(in crate::game) fn open_scopes(&self, lp: &ServerTurn) -> OpenScopes {
+        let levels = &self.server.levels.0;
+        let parked_edits = levels
+            .parked_stores()
+            .map(|store| store.journal().depth() as u32)
+            .sum::<u32>();
+        OpenScopes {
+            actor_scopes: self.server.players.depth() + levels.depth(),
+            edits: lp.common.lv.store.journal().depth() as u32 + parked_edits,
+        }
+    }
+
+    /// Like `open_scopes`, but the active `run_level_tick` frame's own level scopes count as closed.
+    pub(in crate::game) fn level_tick_open_scopes(&self, lp: &ServerTurn) -> OpenScopes {
+        let levels = &self.server.levels.0;
+        let parked_edits = levels
+            .parked_stores()
+            .map(|store| store.journal().depth() as u32)
+            .sum::<u32>();
+        let level_scopes = match levels.level_tick_depth() {
+            Some(d) => {
+                debug_assert!(levels.depth() >= d);
+                levels.depth() - d
+            }
+            None => levels.depth(),
         };
-        let location = match resolved {
-            EntityLookup::Found { location, .. } => location,
-            EntityLookup::Taken => return SlotAccess::Taken,
-            EntityLookup::Missing => return SlotAccess::Missing,
-        };
-        debug_assert!(self.resident_entities.table.try_borrow_mut().is_ok());
-        if matches!(
-            location.owner.kind,
-            sunrise_sim::join_seq::residency::Kind::Player
-                | sunrise_sim::join_seq::residency::Kind::Hook
-        ) {
-            if *dimension != self.common.dim.key() {
-                let dim = match *dimension {
-                    DimensionKey::OVERWORLD => Dim::Overworld,
-                    DimensionKey::NETHER => Dim::Nether,
-                    DimensionKey::END => Dim::End,
-                    key => Dim::Extra(key),
-                };
-                if !self.server.levels.0.parked.contains_key(&dim) {
-                    return SlotAccess::Missing;
-                }
-            }
-            return self.with_specialized_resident_slot(location, visit);
-        }
-        if *dimension == self.common.dim.key() {
-            self.with_resident_owner_slot(location, visit)
-        } else {
-            let dim = match *dimension {
-                mod_api::DimensionKey::OVERWORLD => Dim::Overworld,
-                mod_api::DimensionKey::NETHER => Dim::Nether,
-                mod_api::DimensionKey::END => Dim::End,
-                key => Dim::Extra(key),
-            };
-            self.server
-                .levels
-                .0
-                .parked
-                .get_mut(&dim)
-                .map_or(SlotAccess::Missing, |parked| {
-                    parked.with_resident_owner_slot(location, visit)
-                })
+        OpenScopes {
+            actor_scopes: self.server.players.depth() + level_scopes,
+            edits: lp.common.lv.store.journal().depth() as u32 + parked_edits,
         }
     }
 
-    /// Whether the living entity `id` resident in a parked level is alive (`Entity.isAlive`):
-    /// a remembered target stays remembered while its holder is in another level.
-    pub(in crate::game::server_side) fn parked_living_alive(&self, id: u32) -> bool {
-        let EntityLookup::Found { location, value } = self.server_resident_entity(id) else {
-            return false;
-        };
-        let Some(parked) = (self.server.levels.0.parked.iter())
-            .find(|(dim, _)| dim.key() == location.owner.dimension)
-            .map(|(_, parked)| parked)
-        else {
-            return false;
-        };
-        match value {
-            Target::Mob(_) => (parked.entities.mobs.locate(location.join))
-                .is_some_and(|i| parked.entities.mobs[i].alive()),
-            Target::Stand(_) => (parked.entities.armor_stands.locate(location.join))
-                .is_some_and(|i| parked.entities.armor_stands[i].health > 0.0),
-            Target::Dragon(id) => {
-                (parked.entities.dragon.as_ref()).is_some_and(|d| d.id == id && d.health > 0.0)
-            }
-            _ => false,
-        }
-    }
-
-    /// `ServerLevel.getEntity(UUID)`: search this level's admitted entities, not unloaded
-    /// saves or tracking entries. A departure can overlap a replacement with the same UUID.
-    pub(in crate::game::server_side) fn level_target_by_uuid(
-        &self,
-        dim: Dim,
-        uuid: [i32; 4],
-    ) -> Option<Target> {
-        let dimension = dim.key();
-        let mut table = self.common.resident_entities.table.borrow_mut();
-        let mut after = None;
-        loop {
-            let id = table.level_uuid_candidate(dimension, uuid, after)?;
-            if let EntityLookup::Found {
-                value: (target, true),
-                ..
-            } = table.entity_lookup(&dimension, id.get(), |at| {
-                self.locate_server_resident_owner(at)
-            }) && self.resident_source_target_visible(dimension, target)
-            {
-                return Some(target);
-            }
-            after = Some(id);
-        }
-    }
-
-    /// `PersistentEntitySectionManager.isLoaded(UUID)` for the destination level in place,
-    /// including the in-place player and any guests in this level, independently of command visibility.
-    pub(in crate::game) fn is_loaded_uuid_in_level(&self, uuid: [i32; 4]) -> bool {
-        if self.level_target_by_uuid(self.common.dim, uuid).is_some() {
-            return true;
-        }
-        if self
-            .common
-            .resident_entities
-            .local_player
-            .location()
-            .is_none()
-            && self.server.lan_acting.is_none()
-            && self.common.player.is_some()
-            && self.common.level.player_uuid == Some(uuid)
-        {
-            return true;
-        }
-        self.server
-            .lan
-            .iter()
-            .flat_map(|h| h.hub.guests.iter())
-            .any(|g| {
-                g.placed
-                    && !g.released
-                    && Dim::from_id(&g.dimension) == self.common.dim
-                    && sunrise_sim::lan::playerdata::uuid_ints(g.uuid) == uuid
-            })
-    }
-
-    /// Find the canonical level without swapping or probing physical families.
-    pub(in crate::game) fn resident_target_dimension(&self, target: Target) -> Option<Dim> {
-        let id = self.resident_target_id(target)?;
-        let found = match self.server_resident_entity(id) {
-            EntityLookup::Found { location, value }
-                if value == target
-                    || matches!(
-                        (value, target),
-                        (Target::Player, Target::Guest(_)) | (Target::Guest(_), Target::Player)
-                    ) =>
-            {
-                location
-            }
-            _ => return None,
-        };
-        Some(match found.owner.dimension {
-            DimensionKey::OVERWORLD => Dim::Overworld,
-            DimensionKey::NETHER => Dim::Nether,
-            DimensionKey::END => Dim::End,
-            key => Dim::Extra(key),
-        })
-    }
-
-    /// A new epoch invalidates every old producer before rebinding retained levels.
-    pub fn reset_entity_residency(&mut self) {
-        self.reset_entity_residency_epoch(cfg!(any(test, feature = "state-digest")));
-    }
-
-    #[cfg(test)]
-    pub(in crate::game) fn reset_entity_residency_with_membership(&mut self, enabled: bool) {
-        self.reset_entity_residency_epoch(enabled);
-    }
-
-    #[inline(always)]
-    fn reset_entity_residency_epoch(&mut self, enabled: bool) {
-        let table = self.common.resident_entities.table.get_mut();
-        table.reset_with_membership(enabled);
-        let journal = table.producer();
-        self.bind_resident_owners(
-            &journal,
-            self.common.dim.key(),
-            self.common.is_logical_server(),
-        );
-        self.bind_specialized_resident_owners(&journal);
-        if self.common.is_logical_server() {
-            self.common
-                .persist
-                .bind_exceptional_membership(&journal, self.common.dim.key());
-            for arrival in &mut self.common.end.arrivals {
-                arrival.bind_membership(&journal);
-            }
-            if let Some(super::natural_spawning::NaturalAdmission::Detached(candidate)) =
-                &mut self.server.natural_admission
-            {
-                candidate.membership.rebind(&journal);
-            }
-        }
-        for (dim, parked) in &mut self.server.levels.0.parked {
-            parked.bind_resident_owners(&journal, dim.key(), true);
-            parked
-                .persist
-                .bind_exceptional_membership(&journal, dim.key());
-        }
-    }
-}
-
-impl crate::game::ServerGame<'_> {
-    /// Share the parked stores, world and tickets and the game's transaction/admission records for the lifetime of the result; other shared game borrows remain available.
-    #[cfg(any(test, feature = "state-digest"))]
-    #[inline(always)]
-    pub fn parked_membership_sources(&self, dim: Dim) -> Option<MembershipSources<'_>> {
-        let parked = self.server.levels.0.parked.get(&dim)?;
-        Some(MembershipSources {
-            entities: &parked.entities,
-            others: &parked.others,
-            persist: &parked.persist,
-            world: &parked.world,
-            tickets: &parked.chunk_ticking.tickets,
-            transactions: &self.common.transactions,
-            native_lifecycle: &self.common.native_lifecycle,
-        })
-    }
-
-    /// Resolve through the exact owner, never by trying dimension swaps.
-    pub(in crate::game) fn locate_server_resident_owner(
-        &self,
-        at: Location,
-    ) -> Option<SourceEntity<(Target, bool)>> {
-        if matches!(
-            at.owner.kind,
-            sunrise_sim::join_seq::residency::Kind::Player
-                | sunrise_sim::join_seq::residency::Kind::Hook
-        ) {
-            return self
-                .locate_specialized_resident_owner(at)
-                .map(|mut source| {
-                    source.value.1 &=
-                        self.resident_source_target_visible(at.owner.dimension, source.value.0);
-                    source
-                });
-        }
-        if at.owner.dimension == self.common.dim.key() {
-            // An open transaction's removal reads as gone already.
-            return self.locate_resident_owner(at).map(|mut source| {
-                source.value.1 &= !self.removal_pending(&source.value.0);
-                source
-            });
-        }
-        let dim = match at.owner.dimension {
-            DimensionKey::OVERWORLD => Dim::Overworld,
-            DimensionKey::NETHER => Dim::Nether,
-            DimensionKey::END => Dim::End,
-            key => Dim::Extra(key),
-        };
-        // The transactions stay with the game when a level is parked: its pending removals too.
-        self.server
-            .levels
-            .0
-            .parked
-            .get(&dim)?
-            .locate_resident_owner(at)
-            .map(|mut source| {
-                source.value.1 &= !self.removal_pending_in(dim, &source.value.0);
-                source
-            })
-    }
-
-    pub fn server_resident_entity(&self, id: u32) -> EntityLookup<Target> {
-        let found = self
-            .common
-            .resident_entities
-            .table
-            .borrow_mut()
-            .server_entity_lookup(id, |at| self.locate_server_resident_owner(at));
-        match found {
-            EntityLookup::Found {
-                location,
-                value: (value, true),
-            } => EntityLookup::Found { location, value },
-            EntityLookup::Found {
-                value: (_, false), ..
-            }
-            | EntityLookup::Missing => EntityLookup::Missing,
-            EntityLookup::Taken => EntityLookup::Taken,
-        }
+    pub(in crate::game) fn transfer_boundary_mut(&mut self) -> &mut TransferBoundary {
+        self.server.levels.0.transfer_boundary_mut()
     }
 }
 
@@ -647,8 +340,6 @@ pub struct Pass {
     pub first: bool,
     pub last: bool,
     pub running: Option<bool>,
-    /// Set once this level's player packets were handled before block ticks.
-    pub packets_drained: bool,
 }
 
 impl Default for Pass {
@@ -657,7 +348,6 @@ impl Default for Pass {
             first: true,
             last: true,
             running: None,
-            packets_drained: false,
         }
     }
 }
@@ -692,23 +382,440 @@ pub struct TickTiming {
     pub raw: Vec<sunrise_level::spans::Span>,
 }
 
-/// The levels not in place, by dimension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::game) struct LevelSlotId {
+    index: u32,
+    generation: u32,
+}
+
+enum SlotState {
+    Vacant {
+        generation: u32,
+        next_free: Option<u32>,
+    },
+    Home {
+        generation: u32,
+        record: LevelRecord,
+        life: Rc<LevelLife>,
+    },
+    /// The turn holds the boxes; `life` may carry a fault while the turn still owns them.
+    InTurn {
+        generation: u32,
+        instance: u64,
+        life: Rc<LevelLife>,
+    },
+    /// Produced only by stop's root path; `None` while the turn holds the root's boxes.
+    Shell {
+        generation: u32,
+        life: Rc<LevelLife>,
+        record: Option<LevelRecord>,
+    },
+    /// Parked after a fault: the record and close progress stay until stop finishes them once.
+    Faulted {
+        generation: u32,
+        life: Rc<LevelLife>,
+        record: Option<LevelRecord>,
+    },
+}
+
+impl SlotState {
+    fn generation(&self) -> u32 {
+        match self {
+            Self::Vacant { generation, .. }
+            | Self::Home { generation, .. }
+            | Self::InTurn { generation, .. }
+            | Self::Shell { generation, .. }
+            | Self::Faulted { generation, .. } => *generation,
+        }
+    }
+
+    fn life(&self) -> Option<&Rc<LevelLife>> {
+        match self {
+            Self::Vacant { .. } => None,
+            Self::Home { life, .. }
+            | Self::InTurn { life, .. }
+            | Self::Shell { life, .. }
+            | Self::Faulted { life, .. } => Some(life),
+        }
+    }
+
+    fn instance(&self) -> Option<u64> {
+        self.life().map(|life| life.key.instance)
+    }
+
+    fn is_home(&self) -> bool {
+        matches!(self, Self::Home { .. })
+    }
+
+    /// The slot the turn's boxes belong to: in turn, or the root shell while the turn holds it.
+    fn holds_turn_boxes(&self) -> bool {
+        matches!(self, Self::InTurn { .. } | Self::Shell { record: None, .. })
+    }
+
+    fn with_generation(self, generation: u32) -> Self {
+        match self {
+            Self::Vacant { next_free, .. } => Self::Vacant {
+                generation,
+                next_free,
+            },
+            Self::Home { record, life, .. } => Self::Home {
+                generation,
+                record,
+                life,
+            },
+            Self::InTurn { instance, life, .. } => Self::InTurn {
+                generation,
+                instance,
+                life,
+            },
+            Self::Shell { life, record, .. } => Self::Shell {
+                generation,
+                life,
+                record,
+            },
+            Self::Faulted { life, record, .. } => Self::Faulted {
+                generation,
+                life,
+                record,
+            },
+        }
+    }
+}
+
+struct LevelSlot {
+    /// The stable index its `LevelSlotId`s name; the slot itself moves to keep `slots` in rank order.
+    index: u32,
+    dim: Dim,
+    state: SlotState,
+    /// Open `run_in_level` scopes that return to this slot.
+    pins: u32,
+}
+
+/// What a transfer commit writes: both stores, the server directory, the lifetimes and the player homes.
+pub(in crate::game) struct CommitParts<'a> {
+    pub source: &'a mut EntityStore<ServerOccupant>,
+    pub dest: &'a mut EntityStore<ServerOccupant>,
+    pub directory: &'a mut ServerDirectory,
+    pub lives: &'a LevelLives,
+    pub homes: &'a mut PlayerRecordHomes,
+}
+
+/// The store of a healthy parked slot holding exactly `lifetime`.
+fn parked_store(
+    slot: &mut LevelSlot,
+    lifetime: LevelLifetime,
+) -> Option<&mut EntityStore<ServerOccupant>> {
+    match &mut slot.state {
+        SlotState::Home { record, life, .. }
+            if !life.is_faulted() && life.lifetime() == lifetime =>
+        {
+            Some(&mut record.common.store)
+        }
+        _ => None,
+    }
+}
+
+/// Takes a player body that left for another level out of `edit`'s store, as a transfer commit does: its passengers off, off its vehicle, then unregistered with its directory row.
+pub(in crate::game) fn retire_player_body(
+    edit: &mut sunrise_sim::store::entity_store::ServerEdit<'_>,
+    body: sunrise_sim::lan::player_record::PlayerBody,
+) -> bool {
+    let occupant = ServerOccupant::Player(body);
+    edit.eject_passengers(occupant);
+    edit.stop_riding(occupant);
+    edit.unregister_player_body(body).is_ok()
+}
+
+/// Whether the turn holds `lifetime`'s boxes in a healthy, non-shell slot.
+fn holds_installed(slot: &LevelSlot, lifetime: LevelLifetime) -> bool {
+    matches!(&slot.state, SlotState::InTurn { life, .. } if !life.is_faulted() && life.lifetime() == lifetime)
+}
+
+#[must_use]
+pub(in crate::game) struct LevelToken {
+    from: LevelSlotId,
+    target: LevelSlotId,
+    depth: u32,
+    prev_level_tick_depth: Option<u32>,
+    as_level_tick: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotEntered {
+    Stale,
+    ShellLevel,
+    ClientRole,
+    Opening,
+    Closing,
+    Faulted,
+    Poisoned,
+}
+
+impl std::fmt::Display for NotEntered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Stale => "the level is not open",
+            Self::ShellLevel => "the level is closing",
+            Self::ClientRole => "a client holds no levels",
+            Self::Opening => "the level is still opening",
+            Self::Closing => "the level is being closed",
+            Self::Faulted => "the level faulted and takes no more work",
+            Self::Poisoned => "the level registry is broken",
+        })
+    }
+}
+
+impl std::error::Error for NotEntered {}
+
+/// Why an admission did not give a level.
+#[derive(Debug)]
+pub(in crate::game) enum EnterFailure {
+    /// The registry refused (stale id, the root shell, a faulted or poisoned registry, a client).
+    Refused(NotEntered),
+    /// The level was not open and opening it failed.
+    Open(Box<dyn std::error::Error>),
+}
+
+impl From<NotEntered> for EnterFailure {
+    fn from(why: NotEntered) -> Self {
+        Self::Refused(why)
+    }
+}
+
+impl std::fmt::Display for EnterFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) => why.fmt(f),
+            Self::Open(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for EnterFailure {}
+
+#[derive(Debug)]
+pub(in crate::game) struct Busy;
+
+/// Why a record did not get a slot; the record comes back and its minted lifetime is retired.
+pub(in crate::game) enum InsertRefused {
+    /// The dimension already has a slot.
+    Occupied(LevelRecord),
+    /// The registry would not witness the record's instance: it is open or retired already.
+    Lifetime(LevelRecord, RegisterRefused),
+}
+
+impl InsertRefused {
+    pub(in crate::game) fn why(&self) -> String {
+        match self {
+            Self::Occupied(record) => format!("{} is already open", record.common.dim().id()),
+            Self::Lifetime(record, why) => {
+                format!("{} has no lifetime: {why}", record.common.dim().id())
+            }
+        }
+    }
+}
+
+/// A record whose lifetime the registry minted and that has no slot yet: `insert_minted` slots it, `forget_minted` retires it.
+#[must_use]
+pub(in crate::game) struct Minted {
+    record: LevelRecord,
+    life: Rc<LevelLife>,
+}
+
+impl Minted {
+    /// The registry's exact witness, which a staged hub row and every store pin name.
+    pub(in crate::game) fn lifetime(&self) -> LevelLifetime {
+        self.life.lifetime()
+    }
+}
+
+/// A rest invariant that failed: one slot's, which faults only that slot, or the registry's, which poisons it.
+#[derive(Clone, Debug)]
+pub(in crate::game) enum RestFault {
+    Slot { key: LevelKey, why: String },
+    Registry(&'static str),
+}
+
+impl std::fmt::Display for RestFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Slot { key, why } => write!(f, "level {}#{}: {why}", key.dim.id(), key.instance),
+            Self::Registry(why) => write!(f, "level registry: {why}"),
+        }
+    }
+}
+
+/// What `rest_root` could not do; it never panics, so a record it cannot park comes back here.
+#[must_use]
+pub(in crate::game) struct ReleaseReport {
+    pub(in crate::game) fault: Option<RestFault>,
+    pub(in crate::game) orphan: Option<LevelRecord>,
+}
+
+impl ReleaseReport {
+    fn clean() -> Self {
+        Self {
+            fault: None,
+            orphan: None,
+        }
+    }
+
+    pub(in crate::game) fn into_result(self) -> std::result::Result<(), RestFault> {
+        self.fault.map_or(Ok(()), Err)
+    }
+}
+
+/// Which lifecycle step may enter a lifetime that is not `Live`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game) enum EntryTicket {
+    Opening,
+    Closing,
+}
+
+/// Held only by stop: the one key that reaches a faulted slot's parts.
+pub(in crate::game) struct StopTicket(());
+
+/// Why a level outlives a stop or a registry clear: its lifetime cannot be retired yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game) enum Retention {
+    Held { pins: u32 },
+    Transaction,
+    Departures,
+    Unfinished,
+}
+
+/// A level that stays registered, with its record, because ending it now would drop owed work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game) struct RetainedLevel {
+    pub(in crate::game) dim: Dim,
+    pub(in crate::game) why: Retention,
+}
+
+impl std::fmt::Display for RetainedLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let id = self.dim.id();
+        match self.why {
+            Retention::Held { pins } => write!(f, "{id} is still held ({pins} pins)"),
+            Retention::Transaction => write!(f, "{id} is referenced by an unsettled transaction"),
+            Retention::Departures => write!(f, "{id} still owes leave notices"),
+            Retention::Unfinished => write!(f, "{id} has close steps nobody could run"),
+        }
+    }
+}
+
+/// Stop's terminal result: the first panic and every level that had to stay registered.
+#[derive(Debug, Default)]
+pub struct StopOutcome {
+    pub(in crate::game) panic: Option<String>,
+    pub(in crate::game) retained: Vec<RetainedLevel>,
+}
+
+impl StopOutcome {
+    /// The one error text a shutdown reports for this outcome.
+    pub(in crate::game) fn failure(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(text) = &self.panic {
+            parts.push(format!("the server shutdown panicked: {text}"));
+        }
+        if !self.retained.is_empty() {
+            let levels: Vec<String> = self.retained.iter().map(ToString::to_string).collect();
+            parts.push(format!("levels stayed open at stop: {}", levels.join("; ")));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+/// A shutdown that left levels open: what it still owes once they settle, parked beside the levels it waits on.
+#[derive(Debug)]
+pub(in crate::game) struct RetainedShutdown {
+    pub(in crate::game) levels: Vec<RetainedLevel>,
+    pub(in crate::game) dedicated: bool,
+    pub(in crate::game) failure: Option<String>,
+}
+
+/// Every open level of the server, in a generation-checked slab kept in `MinecraftServer.levels` order.
 #[derive(Default)]
 pub struct Levels {
-    pub parked: HashMap<Dim, Box<Parked>>,
+    /// Slots in rank order, unannounced ones after announced ones in insertion order, vacant ones last.
+    slots: Vec<LevelSlot>,
+    /// `positions[index]` is where the slot `index` names sits in `slots`.
+    positions: Vec<u32>,
+    free: Option<u32>,
+    base_generation: u32,
+    slot_of: sunrise_core::fast_hash::FxHashMap<Dim, LevelSlotId>, // LOOKUP
+    by_instance: sunrise_core::fast_hash::FxHashMap<u64, LevelSlotId>, // LOOKUP
+    builtin_slots: [Option<LevelSlotId>; 3],
+    root: Option<LevelSlotId>,
+    turn: Option<LevelSlotId>,
+    depth: u32,
+    /// The `depth` the active `run_level_tick` frame opened at, which a scheduled level-tick drain may stand in.
+    level_tick_depth: Option<u32>,
+    /// Whether a transfer drain is running; a drain never re-enters itself.
+    draining_transfers: bool,
     order: Vec<Dim>,
     tick_order: Vec<Dim>,
+    tick_dimensions: Vec<Dim>,
     incarnations: Vec<LevelIncarnation>,
+    scope: LevelRegistryScope,
     reset_generation: u64,
-    pub(in crate::game) active_closed: bool,
-    /// The levels a mod asked to have saved (`level_request_save`), each once, saved at the start
-    /// of the next server tick.
+    /// The lifecycle step allowed into one lifetime that is opening or closing.
+    ticket: Option<(u64, EntryTicket)>,
+    /// Levels mods asked to save (`level_request_save`), each once, at the start of the next server tick.
     pub requested_saves: Vec<Dim>,
-    /// The levels mods opened while the server runs, and the requests waiting to be applied.
+    /// Levels mods opened while the server runs, and pending open/unload requests.
     pub runtime: super::runtime_levels::RuntimeTable,
-    /// The entities that travelled to another level lately: the id each had, to the id it
-    /// arrived with and when. A kill credit recorded under the old id follows it there.
-    travels: HashMap<u32, (u32, i64)>,
+    /// Recent cross-level entity transfers (`from -> (to, tick)`) for kill-credit lookup.
+    travels: sunrise_core::fast_hash::FxHashMap<u32, (u32, i64)>, // LOOKUP
+    /// A registry fault: every entry refuses with `Poisoned` from here on.
+    poisoned: Option<&'static str>,
+    /// The one lifetime authority: it witnesses every slot's instance and counts every hold on it, from any layer.
+    lives: LevelLives,
+    /// The server-wide wire-id router over every open level's store.
+    directory: ServerDirectory,
+    /// Where each player record's body lives, for transfers that carry players.
+    player_homes: PlayerRecordHomes,
+    /// Transfer intents raised in turns, drained once every scope has closed.
+    transfer_boundary: TransferBoundary,
+    /// What the hub's clocks were last synced against; entering the same level with nothing changed skips the sync.
+    clock_synced: Option<ClockSyncMark>,
+    /// The shutdown that stopped with levels still open, until they settle and it finishes.
+    retained_shutdown: Option<RetainedShutdown>,
+}
+
+/// Every input of the hub clock sync, with the level it was entered for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClockSyncMark {
+    level: LevelKey,
+    clocks: u64,
+    advancing: bool,
+    wire: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelId {
+    pub(in crate::game) key: LevelKey,
+    slot: LevelSlotId,
+    epoch: Option<WorldEpoch>,
+    scope: LevelRegistryScope,
+    opened: (u64, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game) struct LevelRegistryScope(u64);
+
+impl Default for LevelRegistryScope {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("level registry identities exhausted"),
+        )
+    }
+}
+
+pub(in crate::game) enum LevelResidence {
+    Installed,
+    Home(Dim),
 }
 
 struct LevelIncarnation {
@@ -717,7 +824,105 @@ struct LevelIncarnation {
     open: bool,
 }
 
+/// The slots that hold no record yet in the iteration order of `Levels::iter_home_mut`.
+const VACANT_RANK: usize = usize::MAX;
+
 impl Levels {
+    #[inline(always)]
+    fn at(&self, index: u32) -> Option<&LevelSlot> {
+        self.slots
+            .get(*self.positions.get(index as usize)? as usize)
+    }
+
+    #[inline(always)]
+    fn at_mut(&mut self, index: u32) -> Option<&mut LevelSlot> {
+        let position = *self.positions.get(index as usize)? as usize;
+        self.slots.get_mut(position)
+    }
+
+    /// The slot `id` names, only while its generation is current.
+    #[inline(always)]
+    fn live(&self, id: LevelSlotId) -> Option<&LevelSlot> {
+        self.at(id.index)
+            .filter(|slot| slot.state.generation() == id.generation)
+    }
+
+    #[inline(always)]
+    fn live_mut(&mut self, id: LevelSlotId) -> Option<&mut LevelSlot> {
+        self.at_mut(id.index)
+            .filter(|slot| slot.state.generation() == id.generation)
+    }
+
+    /// Whether `life` may be entered now: `Live`, or opening or closing under that step's ticket.
+    fn admits(&self, life: &LevelLife) -> std::result::Result<(), NotEntered> {
+        if life.is_faulted() {
+            return Err(NotEntered::Faulted);
+        }
+        let ticket = self
+            .ticket
+            .filter(|&(instance, _)| instance == life.key.instance)
+            .map(|(_, ticket)| ticket);
+        match life.phase() {
+            LifePhase::Live => Ok(()),
+            LifePhase::Opening if ticket == Some(EntryTicket::Opening) => Ok(()),
+            LifePhase::Opening => Err(NotEntered::Opening),
+            LifePhase::Closing(_) if ticket == Some(EntryTicket::Closing) => Ok(()),
+            LifePhase::Closing(_) => Err(NotEntered::Closing),
+            LifePhase::Retired => Err(NotEntered::Stale),
+        }
+    }
+
+    /// The loaded-only lookup behind `LevelId::loaded`: never opens, and skips opening, closing, faulted and shell slots.
+    pub(in crate::game) fn locate_open(
+        &self,
+        dim: Dim,
+        epoch: Option<WorldEpoch>,
+        installed: LevelKey,
+    ) -> Option<LevelId> {
+        if self.poisoned.is_some() {
+            return None;
+        }
+        let slot = self.slot(dim)?;
+        let (instance, life) = match &self.live(slot)?.state {
+            SlotState::Home { life, .. } => (life.key.instance, life),
+            SlotState::InTurn { instance, life, .. } if *instance == installed.instance => {
+                (*instance, life)
+            }
+            _ => return None,
+        };
+        if life.phase() != LifePhase::Live || life.is_faulted() {
+            return None;
+        }
+        Some(LevelId {
+            key: LevelKey { dim, instance },
+            slot,
+            epoch,
+            scope: self.scope,
+            opened: self.incarnation(dim)?,
+        })
+    }
+
+    /// The storage lifetime a slot holds now, in any non-vacant state.
+    fn slot_instance(&self, slot: LevelSlotId) -> Option<u64> {
+        self.live(slot)?.state.instance()
+    }
+
+    pub(in crate::game) fn locate_exact(
+        &self,
+        id: LevelId,
+        epoch: Option<WorldEpoch>,
+        installed: LevelKey,
+    ) -> Option<LevelResidence> {
+        if id.scope != self.scope || self.locate_open(id.key.dim, epoch, installed)? != id {
+            return None;
+        }
+        Some(if id.key.instance == installed.instance {
+            LevelResidence::Installed
+        } else {
+            LevelResidence::Home(id.key.dim)
+        })
+    }
+
     #[inline(always)]
     pub(in crate::game) fn incarnation(&self, dim: Dim) -> Option<(u64, u64)> {
         let generation = self
@@ -731,7 +936,10 @@ impl Levels {
     #[inline(always)]
     pub(in crate::game) fn open_incarnation(&mut self, dim: Dim) {
         if let Some(level) = self.incarnations.iter_mut().find(|level| level.dim == dim) {
-            level.generation += 1;
+            level.generation = level
+                .generation
+                .checked_add(1)
+                .expect("level incarnations exhausted");
             level.open = true;
         } else {
             self.incarnations.push(LevelIncarnation {
@@ -755,17 +963,18 @@ impl Levels {
         }
     }
 
-    pub(in crate::game) fn parked_target_visible(&self, dim: Dim, target: &Target) -> Option<bool> {
-        let parked = self.parked.get(&dim)?;
+    pub(in crate::game) fn home_target_visible(&self, dim: Dim, target: &Target) -> Option<bool> {
+        let home = self.home(dim)?;
         Some(
-            !parked.persist.removals.contains(target)
-                && !parked.persist.destroying_vehicles.contains(target),
+            home.common
+                .persist
+                .is_target_visible(&home.common.store, target),
         )
     }
 
-    /// Note that the entity `from` arrived in another level as `to` at `now`. A kill credit
-    /// lasts a hundred ticks, so a travel older than that names nothing still credited.
+    /// Note that entity `from` arrived in another level as `to` at `now` (kept 100 ticks for kill credit).
     pub(in crate::game::server_side) fn note_travel(&mut self, from: u32, to: u32, now: i64) {
+        // ORDER-FREE: expiry is a per-entry age test, whatever the visit order.
         self.travels.retain(|_, &mut (_, at)| now - at <= 100);
         self.travels.insert(from, (to, now));
     }
@@ -775,16 +984,14 @@ impl Levels {
         self.travels.get(&from).map(|&(to, _)| to)
     }
 
-    /// Queue `dim` to be saved at the start of the next server tick; a level already queued is
-    /// not queued twice.
+    /// Queue `dim` to be saved at the start of the next server tick, deduplicated.
     pub fn request_save(&mut self, dim: Dim) {
         if !self.requested_saves.contains(&dim) {
             self.requested_saves.push(dim);
         }
     }
 
-    /// Whether a save of `dim` is still waiting for a tick that admits
-    /// saves (the #2488 gate holds it back).
+    /// Whether a save of `dim` is still waiting for a tick that admits saves.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_pending(&self, dim: Dim) -> bool {
         self.requested_saves.contains(&dim)
@@ -795,127 +1002,1554 @@ impl Levels {
         self.requested_saves.retain(|saved| *saved != dim);
     }
 
-    /// Whether mods have already been notified of `dim` opening.
+    /// Whether mods have already been notified of any level opening.
     pub fn has_loaded_levels(&self) -> bool {
         !self.order.is_empty()
     }
 
-    /// Clear every parked level and dimensions recorded as heard open.
+    /// Clears the registry like `clear_retired`; a level it had to keep is logged.
     pub fn clear(&mut self) {
-        self.parked.clear();
-        self.order.clear();
-        self.reset_generation += 1;
-        self.incarnations.clear();
-        self.tick_order.clear();
-        self.active_closed = false;
-        self.requested_saves.clear();
-        self.runtime.clear();
+        for kept in self.clear_retired(&|_| false) {
+            log::error!("a registry clear kept a level: {kept}");
+        }
     }
 
+    /// The shutdown parked for the levels it waits on, replacing an older one.
+    pub(in crate::game) fn park_shutdown(&mut self, shutdown: RetainedShutdown) {
+        self.retained_shutdown = Some(shutdown);
+    }
+
+    /// The parked shutdown, handed to whoever resumes it.
+    pub(in crate::game) fn take_shutdown(&mut self) -> Option<RetainedShutdown> {
+        self.retained_shutdown.take()
+    }
+
+    /// Whether a shutdown still waits on levels.
+    pub(in crate::game) fn has_parked_shutdown(&self) -> bool {
+        self.retained_shutdown.is_some()
+    }
+
+    /// Why `slot` must outlive a clear or a stop: a hold on its lifetime, a transaction that still references a parked level (`busy` by instance), or leave notices it still owes.
+    fn retention(slot: &mut LevelSlot, busy: &dyn Fn(u64) -> bool) -> Option<Retention> {
+        let pins = slot
+            .pins
+            .saturating_add(slot.state.life().map_or(0, |life| life.pins()));
+        if pins > 0 {
+            return Some(Retention::Held { pins });
+        }
+        if matches!(
+            slot.state,
+            SlotState::Home { .. } | SlotState::Faulted { .. }
+        ) && slot.state.instance().is_some_and(busy)
+        {
+            return Some(Retention::Transaction);
+        }
+        let owes = match &mut slot.state {
+            SlotState::Home { record, .. }
+            | SlotState::Faulted {
+                record: Some(record),
+                ..
+            }
+            | SlotState::Shell {
+                record: Some(record),
+                ..
+            } => !record.common.store.departures().is_empty(),
+            _ => false,
+        };
+        if owes {
+            return Some(Retention::Departures);
+        }
+        matches!(
+            slot.state,
+            SlotState::Faulted {
+                record: Some(_),
+                ..
+            }
+        )
+        .then_some(Retention::Unfinished)
+    }
+
+    /// What keeps `dim` registered after stop's close ran: nothing once its slot is gone or is the root shell.
+    pub(in crate::game) fn stop_leftover(
+        &mut self,
+        dim: Dim,
+        busy: &dyn Fn(u64) -> bool,
+    ) -> Option<RetainedLevel> {
+        let id = self.slot(dim)?;
+        let slot = self.live_mut(id)?;
+        let why = Self::retention(slot, busy).or_else(|| match &slot.state {
+            SlotState::Shell { .. } => None,
+            state => {
+                let drained = state.life().is_some_and(|life| {
+                    life.progress().contains(CloseProgress::DEPARTURES_DRAINED)
+                });
+                Some(if drained {
+                    Retention::Unfinished
+                } else {
+                    Retention::Departures
+                })
+            }
+        })?;
+        Some(RetainedLevel { dim, why })
+    }
+
+    /// Clears every level nothing holds, keeping the active turn's slot and every level a pin, a transaction or owed departures still hold, each at its place in the announced order; the kept ones come back.
+    pub(in crate::game) fn clear_retired(
+        &mut self,
+        busy: &dyn Fn(u64) -> bool,
+    ) -> Vec<RetainedLevel> {
+        assert_eq!(
+            self.depth, 0,
+            "Levels::clear called inside an open level scope"
+        );
+        debug_assert!(
+            self.turn.is_some() || self.root.is_none(),
+            "Levels::clear at rest would leave root naming a dropped level"
+        );
+        let turn_id = self.turn;
+        let max_gen = self
+            .slots
+            .iter()
+            .map(|slot| slot.state.generation())
+            .fold(self.base_generation, u32::max);
+        let next_base = max_gen
+            .checked_add(1)
+            .expect("level slot generations exhausted");
+        let mut kept: Vec<(LevelSlot, bool)> = Vec::new();
+        let mut retained = Vec::new();
+        let mut dropped = Vec::new();
+        for mut slot in std::mem::take(&mut self.slots) {
+            let Some(life) = slot.state.life().cloned() else {
+                dropped.push(slot);
+                continue;
+            };
+            let is_turn = turn_id.is_some_and(|id| {
+                id.index == slot.index && id.generation == slot.state.generation()
+            });
+            if is_turn {
+                debug_assert!(slot.state.holds_turn_boxes(), "turn slot is not in turn");
+                kept.push((slot, true));
+            } else if let Some(why) = Self::retention(&mut slot, busy) {
+                retained.push(RetainedLevel { dim: slot.dim, why });
+                kept.push((slot, false));
+            } else {
+                self.abandon_life(&life);
+                dropped.push(slot);
+            }
+        }
+        self.positions.clear();
+        self.free = None;
+        self.base_generation = next_base;
+        self.slot_of.clear();
+        self.by_instance.clear();
+        self.builtin_slots = [None; 3];
+        self.root = None;
+        self.turn = None;
+        self.depth = 0;
+        self.level_tick_depth = None;
+        self.draining_transfers = false;
+        self.ticket = None;
+        self.clock_synced = None;
+        self.order
+            .retain(|dim| retained.iter().any(|kept| kept.dim == *dim));
+        self.reset_generation = self
+            .reset_generation
+            .checked_add(1)
+            .expect("level registry generations exhausted");
+        self.incarnations
+            .retain(|level| retained.iter().any(|kept| kept.dim == level.dim));
+        self.tick_order.clear();
+        self.tick_dimensions.clear();
+        self.requested_saves.clear();
+        self.runtime.clear();
+        for (slot, is_turn) in kept {
+            let generation = self.base_generation;
+            let index = u32::try_from(self.slots.len()).expect("level slab capacity exhausted");
+            let id = LevelSlotId { index, generation };
+            let LevelSlot {
+                dim, state, pins, ..
+            } = slot;
+            let state = state.with_generation(generation);
+            if let Some(instance) = state.instance() {
+                self.by_instance.insert(instance, id);
+            }
+            self.slots.push(LevelSlot {
+                index,
+                dim,
+                state,
+                pins: if is_turn { 0 } else { pins },
+            });
+            self.positions.push(index);
+            self.index_slot(dim, id);
+            if is_turn {
+                self.turn = Some(id);
+                self.root = Some(id);
+            }
+        }
+        drop(dropped);
+        retained
+    }
+
+    /// Fixtures: mark `active`'s incarnation open again after a fixture reset.
     #[cfg(any(test, feature = "test-support"))]
     #[inline(always)]
     pub fn reset_active_closed_for_test(&mut self, active: Dim) {
-        self.active_closed = false;
         if self.incarnation(active).is_none() {
             self.open_incarnation(active);
         }
     }
 
-    pub(in crate::game::server_side) fn abort_parked_generation(&mut self) {
-        for level in self.parked.values_mut() {
-            level.streaming.abort_generation();
+    /// A slot's rank: its dimension's position in `order`, unannounced ones after every announced one.
+    fn rank(&self, dim: Dim) -> usize {
+        self.order
+            .iter()
+            .position(|&level| level == dim)
+            .unwrap_or(self.order.len())
+    }
+
+    /// Stable-sorts the slots by `order` rank, vacant ones last, and re-points every stable index; records never move.
+    fn reorder(&mut self) {
+        let order = &self.order;
+        self.slots.sort_by_key(|slot| match slot.state {
+            SlotState::Vacant { .. } => VACANT_RANK,
+            _ => order
+                .iter()
+                .position(|&level| level == slot.dim)
+                .unwrap_or(order.len()),
+        });
+        for (position, slot) in self.slots.iter().enumerate() {
+            self.positions[slot.index as usize] =
+                u32::try_from(position).expect("level slab capacity exhausted");
         }
     }
 
-    pub(in crate::game::server_side) fn parked_save_dir(&self, dim: Dim) -> Option<&Arc<SaveDir>> {
-        self.parked.get(&dim).map(|level| &level.save)
+    #[inline(always)]
+    fn builtin_slot_entry(dim: Dim) -> Option<usize> {
+        match dim {
+            Dim::Overworld => Some(0),
+            Dim::Nether => Some(1),
+            Dim::End => Some(2),
+            Dim::Extra(_) => None,
+        }
     }
 
-    /// A parked level, without opening or loading it.
-    pub fn parked_world(&self, dim: Dim) -> Option<&World> {
-        self.parked.get(&dim).map(|level| &level.world)
+    #[inline(always)]
+    fn index_slot(&mut self, dim: Dim, id: LevelSlotId) {
+        self.slot_of.insert(dim, id);
+        if let Some(b) = Self::builtin_slot_entry(dim) {
+            self.builtin_slots[b] = Some(id);
+        }
     }
 
-    /// The world of the level not in place whose dimension is `dimension`
-    /// (`minecraft:the_nether`), found without collecting the parked levels.
-    pub fn parked_world_of(&self, dimension: &str) -> Option<&World> {
-        self.parked
-            .iter()
-            .find(|(dim, _)| dim.id() == dimension)
-            .map(|(_, level)| &level.world)
+    #[inline(always)]
+    fn unindex_slot(&mut self, dim: Dim) {
+        self.slot_of.remove(&dim);
+        if let Some(b) = Self::builtin_slot_entry(dim) {
+            self.builtin_slots[b] = None;
+        }
     }
 
-    /// Block ticks belonging to an open level that is not currently in place.
-    pub(in crate::game) fn parked_block_ticks_of(&self, dimension: &str) -> Option<&Ticks> {
-        self.parked
-            .iter()
-            .find(|(dim, _)| dim.id() == dimension)
-            .map(|(_, level)| &level.block_ticks)
+    fn alloc_slot(&mut self, dim: Dim, make_state: impl FnOnce(u32) -> SlotState) -> LevelSlotId {
+        let id = if let Some(index) = self.free {
+            let slot = self.at_mut(index).expect("free list names a slot");
+            let SlotState::Vacant {
+                generation,
+                next_free,
+            } = slot.state
+            else {
+                unreachable!("free list entry is not Vacant");
+            };
+            slot.dim = dim;
+            slot.state = make_state(generation);
+            slot.pins = 0;
+            self.free = next_free;
+            LevelSlotId { index, generation }
+        } else {
+            let index = u32::try_from(self.slots.len()).expect("level slab capacity exhausted");
+            let generation = self.base_generation;
+            self.slots.push(LevelSlot {
+                index,
+                dim,
+                state: make_state(generation),
+                pins: 0,
+            });
+            self.positions.push(index);
+            LevelSlotId { index, generation }
+        };
+        if let Some(instance) = self.slot_instance(id) {
+            self.by_instance.insert(instance, id);
+        }
+        self.index_slot(dim, id);
+        self.reorder();
+        id
     }
 
-    pub(in crate::game) fn parked_lid_openers_of(
-        &self,
-        dimension: &str,
-    ) -> Option<&HashMap<(i32, i32, i32), i32>> {
-        self.parked_of(dimension).map(|level| &level.lid_openers)
+    /// Returns the slot id if `dim` currently occupies an unpinned `Home` slot.
+    fn closable_home_slot(&self, dim: Dim) -> Option<LevelSlotId> {
+        let id = self.slot(dim)?;
+        let slot = self.live(id)?;
+        let SlotState::Home { life, .. } = &slot.state else {
+            return None;
+        };
+        (slot.pins == 0 && life.pins() == 0).then_some(id)
     }
 
-    /// The world of the level not in place whose dimension is `dimension`, to
-    /// change.
-    pub fn parked_world_mut_of(&mut self, dimension: &str) -> Option<&mut World> {
-        self.parked
-            .iter_mut()
-            .find(|(dim, _)| dim.id() == dimension)
-            .map(|(_, level)| &mut level.world)
-    }
-
-    /// The streaming of the level not in place whose dimension is `dimension`.
-    pub fn parked_streaming_of(&self, dimension: &str) -> Option<&ChunkStreamer> {
-        self.parked
-            .iter()
-            .find(|(dim, _)| dim.id() == dimension)
-            .map(|(_, level)| &level.streaming)
-    }
-
-    /// A parked level's existing generator query worker, without switching levels.
-    pub(in crate::game::server_side) fn parked_locator_of(
-        &self,
-        dimension: &str,
-    ) -> Option<Arc<VanillaTerrain>> {
-        self.parked_of(dimension)?.end.locator.clone()
-    }
-
-    /// The streaming of the level not in place whose dimension is `dimension`, to change.
-    pub(in crate::game::server_side) fn parked_streaming_of_mut(
+    /// Inserts a resting `Live` level into a free or new slab slot; refuses an already occupied `Dim`.
+    #[cfg(test)]
+    pub(in crate::game) fn insert(
         &mut self,
-        dimension: &str,
-    ) -> Option<&mut ChunkStreamer> {
-        self.parked
-            .iter_mut()
-            .find(|(dim, _)| dim.id() == dimension)
-            .map(|(_, level)| &mut level.streaming)
+        record: LevelRecord,
+    ) -> std::result::Result<LevelSlotId, InsertRefused> {
+        let minted = self.mint(record, LifePhase::Live)?;
+        self.insert_minted(minted).map(|(slot, _)| slot)
     }
 
-    /// `ServerChunkCache.tick` of the parked levels that `tick` names: their `UNKNOWN` tickets
-    /// purged (`TicketStorage.purgeStaleTickets`) when `purge`, then their recent FULL lookups
-    /// forgotten (`clearCache`).
-    pub(in crate::game::server_side) fn tick_parked_chunk_caches(
+    /// Witnesses `record`'s instance in the registry's `LevelLives`, starting in `phase`; nothing is slotted yet.
+    pub(in crate::game) fn mint(
         &mut self,
-        purge: bool,
-        tick: impl Fn(Dim) -> bool,
-    ) {
-        for (&dim, level) in &mut self.parked {
-            if tick(dim) {
-                if purge {
-                    level.streaming.purge_unknown_tickets();
-                }
-                level.streaming.clear_full_lookups();
+        record: LevelRecord,
+        phase: LifePhase,
+    ) -> std::result::Result<Minted, InsertRefused> {
+        match self.register_life(LevelKey::of(&record.common), phase) {
+            Ok(life) => Ok(Minted { record, life }),
+            Err(why) => Err(InsertRefused::Lifetime(record, why)),
+        }
+    }
+
+    /// Slots a minted record as `Home` and hands back its lifetime; an occupied `Dim` retires the minted lifetime.
+    pub(in crate::game) fn insert_minted(
+        &mut self,
+        minted: Minted,
+    ) -> std::result::Result<(LevelSlotId, Rc<LevelLife>), InsertRefused> {
+        let dim = minted.record.common.dim();
+        if self.slot(dim).is_some() {
+            return Err(InsertRefused::Occupied(self.forget_minted(minted)));
+        }
+        let Minted { record, life } = minted;
+        let kept = Rc::clone(&life);
+        let slot = self.alloc_slot(dim, |generation| SlotState::Home {
+            generation,
+            record,
+            life,
+        });
+        Ok((slot, kept))
+    }
+
+    /// Retires a minted lifetime that never got a slot and gives its record back to be dropped.
+    pub(in crate::game) fn forget_minted(&mut self, minted: Minted) -> LevelRecord {
+        let Minted { record, life } = minted;
+        self.retire_or_abandon(&life, "a lifetime with no slot was held");
+        record
+    }
+
+    /// The witness of one lifetime from the registry's own `LevelLives`; its instance is the storage's.
+    fn register_life(
+        &mut self,
+        key: LevelKey,
+        phase: LifePhase,
+    ) -> std::result::Result<Rc<LevelLife>, RegisterRefused> {
+        let instance = LevelInstance::new(key.instance)
+            .expect("CommonLevel numbers its storage lifetimes from one");
+        let name = sunrise_core::level_key::LevelKey::from_interned_id(key.dim.id());
+        let watch = self.lives.register(name, instance)?;
+        Ok(LevelLife::new(key, watch, phase))
+    }
+
+    /// Ends `life` in the registry; refused while anything holds it, and then nothing changes.
+    fn retire_life(&mut self, life: &LevelLife) -> std::result::Result<(), CloseRefused> {
+        self.lives.close(life.lifetime().instance)?;
+        self.directory.retire_level(life.lifetime().instance);
+        if life.phase() != LifePhase::Retired {
+            life.set_phase(LifePhase::Retired);
+        }
+        Ok(())
+    }
+
+    /// Ends `life` even while held, for paths that drop its storage regardless; a cut hold poisons the registry.
+    fn retire_or_abandon(&mut self, life: &LevelLife, held: &'static str) {
+        match self.retire_life(life) {
+            Ok(()) | Err(CloseRefused::NotOpen) => {}
+            Err(CloseRefused::Busy { pins }) => {
+                log::error!(
+                    "level {}#{} ended under {pins} holds",
+                    life.key.dim.id(),
+                    life.key.instance
+                );
+                self.abandon_life(life);
+                self.poison(held);
             }
         }
     }
 
-    /// `ServerLevel.setChunkForced`: force a column in an already open level without changing the acting
-    /// player's level; the same queue and load barrier serve the active level.
+    /// A registry reset drops `life` with its slot; holds it cuts are reported, never kept open.
+    fn abandon_life(&mut self, life: &LevelLife) {
+        if life.phase() != LifePhase::Retired {
+            life.set_phase(LifePhase::Retired);
+        }
+        self.directory.retire_level(life.lifetime().instance);
+        if let Some((lifetime, cut)) = self.lives.abandon(life.lifetime().instance)
+            && cut != 0
+        {
+            log::error!(
+                "level {}#{} was dropped under {cut} holds",
+                life.key.dim.id(),
+                lifetime.instance.get()
+            );
+        }
+    }
+
+    /// The one lifetime authority, for store edits and transfer publications: its pins hold the count close checks.
+    pub(in crate::game) fn lives(&self) -> &LevelLives {
+        &self.lives
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::game) fn lives_mut(&mut self) -> &mut LevelLives {
+        &mut self.lives
+    }
+
+    /// How deep `run_in_level` nests now; guest exits drain only at depth zero, a scheduled level-tick drain at the active `run_level_tick` frame's depth.
+    pub(in crate::game) fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    pub(in crate::game) fn level_tick_depth(&self) -> Option<u32> {
+        self.level_tick_depth
+    }
+
+    pub(in crate::game) fn is_draining_transfers(&self) -> bool {
+        self.draining_transfers
+    }
+
+    pub(in crate::game) fn set_draining_transfers(&mut self, active: bool) {
+        self.draining_transfers = active;
+    }
+
+    pub(in crate::game) fn directory(&self) -> &ServerDirectory {
+        &self.directory
+    }
+
+    pub(in crate::game) fn directory_mut(&mut self) -> &mut ServerDirectory {
+        &mut self.directory
+    }
+
+    pub(in crate::game) fn player_homes(&self) -> &PlayerRecordHomes {
+        &self.player_homes
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::game) fn player_homes_mut(&mut self) -> &mut PlayerRecordHomes {
+        &mut self.player_homes
+    }
+
+    pub(in crate::game) fn transfer_boundary(&self) -> &TransferBoundary {
+        &self.transfer_boundary
+    }
+
+    pub(in crate::game) fn transfer_boundary_mut(&mut self) -> &mut TransferBoundary {
+        &mut self.transfer_boundary
+    }
+
+    /// Lends the boundary out so its drain can reach the whole game; `restore_transfer_boundary` puts it back.
+    pub(in crate::game) fn take_transfer_boundary(&mut self) -> TransferBoundary {
+        std::mem::take(&mut self.transfer_boundary)
+    }
+
+    /// Intents raised while the boundary was out go through its publish queue, so the placeholder stays empty.
+    pub(in crate::game) fn restore_transfer_boundary(&mut self, boundary: TransferBoundary) {
+        assert!(
+            self.transfer_boundary.is_empty(),
+            "a transfer intent bypassed the boundary while it drained"
+        );
+        self.transfer_boundary = boundary;
+    }
+
+    /// The exact lifetime `key` names while a slot carries it.
+    pub(in crate::game) fn lifetime_of_key(&self, key: LevelKey) -> Option<LevelLifetime> {
+        self.life(key).map(|life| life.lifetime())
+    }
+
+    /// A store pin on exactly `lifetime`, refused for a faulted, shell, retired or unslotted instance.
+    pub(in crate::game) fn pin_lifetime(
+        &self,
+        lifetime: LevelLifetime,
+    ) -> std::result::Result<StorePin, StorePinMiss> {
+        let slot = self
+            .by_instance
+            .get(&lifetime.instance.get())
+            .and_then(|&id| self.live(id));
+        match slot.map(|slot| &slot.state) {
+            Some(SlotState::Home { life, .. } | SlotState::InTurn { life, .. })
+                if !life.is_faulted() && life.phase() != LifePhase::Retired =>
+            {
+                self.lives.pin(lifetime)
+            }
+            Some(_) => Err(StorePinMiss::Retired),
+            None => self.lives.pin(lifetime).and(Err(StorePinMiss::Retired)),
+        }
+    }
+
+    pub(in crate::game) fn clear_all_mob_outputs(&mut self) {
+        for slot in &mut self.slots {
+            match &mut slot.state {
+                SlotState::Home { record, .. }
+                | SlotState::Faulted {
+                    record: Some(record),
+                    ..
+                }
+                | SlotState::Shell {
+                    record: Some(record),
+                    ..
+                } => record.server.mob_outputs.clear(),
+                SlotState::Vacant { .. }
+                | SlotState::InTurn { .. }
+                | SlotState::Faulted { record: None, .. }
+                | SlotState::Shell { record: None, .. } => {}
+            }
+        }
+    }
+
+    /// Every parked level's store, for open-edit counts across levels.
+    pub(in crate::game) fn parked_stores(
+        &self,
+    ) -> impl Iterator<Item = &EntityStore<ServerOccupant>> {
+        self.iter_home().map(|(_, level)| &level.common.store)
+    }
+
+    /// The parked level holding exactly `instance`, for reads that must not swap levels.
+    pub(in crate::game) fn parked_level_by_instance(
+        &self,
+        instance: LevelInstance,
+    ) -> Option<(&CommonLevel, &ServerLevel)> {
+        let id = *self.by_instance.get(&instance.get())?;
+        match &self.live(id)?.state {
+            SlotState::Home { record, life, .. } if life.lifetime().instance == instance => {
+                Some((&record.common, &record.server))
+            }
+            _ => None,
+        }
+    }
+
+    pub(in crate::game) fn bind_parked_player_directory(
+        &mut self,
+        instance: LevelInstance,
+        body: sunrise_sim::lan::player_record::PlayerBody,
+        id: mod_api::EntityId,
+        uuid: u128,
+    ) -> Option<std::result::Result<(), sunrise_sim::store::owner::ServerClash>> {
+        let slot_id = *self.by_instance.get(&instance.get())?;
+        let position = *self.positions.get(slot_id.index as usize)? as usize;
+        let slot = self.slots.get_mut(position)?;
+        if slot.state.generation() != slot_id.generation {
+            return None;
+        }
+        let SlotState::Home { record, life, .. } = &mut slot.state else {
+            return None;
+        };
+        if life.lifetime().instance != instance
+            || life.is_faulted()
+            || life.phase() == LifePhase::Retired
+        {
+            return None;
+        }
+        let pin = self.lives.pin(life.lifetime()).ok()?;
+        let mut edit = record
+            .common
+            .store
+            .edit_server_direct(&mut self.directory, pin);
+        Some(edit.bind_player_directory(body, id, uuid))
+    }
+
+    pub(in crate::game) fn unbind_parked_player_directory(
+        &mut self,
+        instance: LevelInstance,
+        body: sunrise_sim::lan::player_record::PlayerBody,
+        id: mod_api::EntityId,
+        uuid: u128,
+    ) -> bool {
+        let Some(&slot_id) = self.by_instance.get(&instance.get()) else {
+            return false;
+        };
+        let Some(&position) = self.positions.get(slot_id.index as usize) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get_mut(position as usize) else {
+            return false;
+        };
+        if slot.state.generation() != slot_id.generation {
+            return false;
+        }
+        let SlotState::Home { record, life, .. } = &mut slot.state else {
+            return false;
+        };
+        if life.lifetime().instance != instance
+            || life.is_faulted()
+            || life.phase() == LifePhase::Retired
+        {
+            return false;
+        }
+        let Ok(pin) = self.lives.pin(life.lifetime()) else {
+            return false;
+        };
+        let mut edit = record
+            .common
+            .store
+            .edit_server_direct(&mut self.directory, pin);
+        edit.unbind_player_directory(body, id, uuid)
+    }
+
+    /// Retires one player body (and its directory row) from the parked level holding exactly `instance`.
+    pub(in crate::game) fn unregister_parked_player_body(
+        &mut self,
+        instance: LevelInstance,
+        body: sunrise_sim::lan::player_record::PlayerBody,
+    ) -> bool {
+        let Some(&slot_id) = self.by_instance.get(&instance.get()) else {
+            return false;
+        };
+        let Some(&position) = self.positions.get(slot_id.index as usize) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get_mut(position as usize) else {
+            return false;
+        };
+        if slot.state.generation() != slot_id.generation {
+            return false;
+        }
+        let SlotState::Home { record, life, .. } = &mut slot.state else {
+            return false;
+        };
+        if life.lifetime().instance != instance
+            || life.is_faulted()
+            || life.phase() == LifePhase::Retired
+            || record.common.store.player_body(body).is_none()
+        {
+            return false;
+        }
+        let Ok(pin) = self.lives.pin(life.lifetime()) else {
+            return false;
+        };
+        let mut edit = record
+            .common
+            .store
+            .edit_server_direct(&mut self.directory, pin);
+        retire_player_body(&mut edit, body)
+    }
+
+    /// The two stores a transfer commit moves between, with the registry parts it writes; `installed` is the turn's.
+    pub(in crate::game) fn commit_parts<'a>(
+        &'a mut self,
+        installed: &'a mut EntityStore<ServerOccupant>,
+        from: LevelLifetime,
+        to: LevelLifetime,
+    ) -> Option<CommitParts<'a>> {
+        if from.instance == to.instance {
+            return None;
+        }
+        let Levels {
+            slots,
+            positions,
+            by_instance,
+            directory,
+            lives,
+            player_homes,
+            ..
+        } = self;
+        let position = |lifetime: LevelLifetime| -> Option<usize> {
+            let id = *by_instance.get(&lifetime.instance.get())?;
+            let position = *positions.get(id.index as usize)? as usize;
+            let slot = slots.get(position)?;
+            (slot.state.generation() == id.generation).then_some(position)
+        };
+        let (from_at, to_at) = (position(from)?, position(to)?);
+        let installed_lifetime = installed.lifetime();
+        let (source, dest) = if installed_lifetime == from {
+            if !holds_installed(&slots[from_at], from) {
+                return None;
+            }
+            (installed, parked_store(&mut slots[to_at], to)?)
+        } else if installed_lifetime == to {
+            if !holds_installed(&slots[to_at], to) {
+                return None;
+            }
+            (parked_store(&mut slots[from_at], from)?, installed)
+        } else {
+            let [a, b] = slots.get_disjoint_mut([from_at, to_at]).ok()?;
+            (parked_store(a, from)?, parked_store(b, to)?)
+        };
+        Some(CommitParts {
+            source,
+            dest,
+            directory,
+            lives,
+            homes: player_homes,
+        })
+    }
+
+    #[inline(always)]
+    pub(in crate::game) fn slot(&self, dim: Dim) -> Option<LevelSlotId> {
+        match dim {
+            Dim::Overworld => self.builtin_slots[0],
+            Dim::Nether => self.builtin_slots[1],
+            Dim::End => self.builtin_slots[2],
+            Dim::Extra(_) => self.slot_of.get(&dim).copied(),
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::game) fn get(&self, id: LevelSlotId) -> Option<&LevelRecord> {
+        match &self.live(id)?.state {
+            SlotState::Home { record, .. } => Some(record),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::game) fn get_mut(&mut self, id: LevelSlotId) -> Option<&mut LevelRecord> {
+        match &mut self.live_mut(id)?.state {
+            SlotState::Home { record, .. } => Some(record),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::game) fn turn(&self) -> Option<LevelSlotId> {
+        self.turn
+    }
+
+    /// Takes an unpinned parked slot (`Home`, or `Faulted` for stop) out of the slab and retires its lifetime.
+    #[allow(dead_code)]
+    pub(in crate::game) fn close(
+        &mut self,
+        id: LevelSlotId,
+    ) -> std::result::Result<LevelRecord, Busy> {
+        let next_free = self.free;
+        let Some(slot) = self.live(id) else {
+            return Err(Busy);
+        };
+        let parked = matches!(
+            slot.state,
+            SlotState::Home { .. }
+                | SlotState::Faulted {
+                    record: Some(_),
+                    ..
+                }
+        );
+        let Some(life) = slot.state.life().cloned() else {
+            return Err(Busy);
+        };
+        if slot.pins > 0 || !parked {
+            return Err(Busy);
+        }
+        match self.retire_life(&life) {
+            Ok(()) => {}
+            Err(CloseRefused::Busy { .. }) => return Err(Busy),
+            Err(CloseRefused::NotOpen) => {
+                self.poison("a slot's lifetime is not open in the registry");
+                return Err(Busy);
+            }
+        }
+        let Some(slot) = self.live_mut(id) else {
+            return Err(Busy);
+        };
+        let next_gen = id
+            .generation
+            .checked_add(1)
+            .expect("level slot generations exhausted");
+        let dim = slot.dim;
+        let state = std::mem::replace(
+            &mut slot.state,
+            SlotState::Vacant {
+                generation: next_gen,
+                next_free,
+            },
+        );
+        let record = match state {
+            SlotState::Home { record, .. }
+            | SlotState::Faulted {
+                record: Some(record),
+                ..
+            } => record,
+            _ => unreachable!("checked parked above"),
+        };
+        self.by_instance.remove(&life.key.instance);
+        self.free = Some(id.index);
+        self.unindex_slot(dim);
+        if self.root == Some(id) {
+            self.root = None;
+        }
+        self.reorder();
+        Ok(record)
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(in crate::game) fn is_pinned(&self, dim: Dim) -> bool {
+        let Some(slot) = self.slot(dim).and_then(|id| self.live(id)) else {
+            return false;
+        };
+        slot.pins > 0 || slot.state.life().is_some_and(|life| life.pins() > 0)
+    }
+
+    /// Validates `id` for scoped entry and mints a return token without mutating slab state.
+    pub(in crate::game) fn begin(
+        &mut self,
+        id: LevelSlotId,
+    ) -> std::result::Result<LevelToken, NotEntered> {
+        if self.poisoned.is_some() {
+            return Err(NotEntered::Poisoned);
+        }
+        let Some(slot) = self.live(id) else {
+            return Err(NotEntered::Stale);
+        };
+        match &slot.state {
+            SlotState::Vacant { .. } | SlotState::InTurn { .. } => return Err(NotEntered::Stale),
+            SlotState::Shell { .. } => return Err(NotEntered::ShellLevel),
+            SlotState::Faulted { .. } => return Err(NotEntered::Faulted),
+            SlotState::Home { life, .. } => self.admits(life)?,
+        }
+        let Some(from) = self.turn else {
+            return Err(NotEntered::Stale);
+        };
+        Ok(LevelToken {
+            from,
+            target: id,
+            depth: self.depth + 1,
+            prev_level_tick_depth: self.level_tick_depth,
+            as_level_tick: false,
+        })
+    }
+
+    /// Stop's entry: like `begin`, and it also admits a parked faulted slot so stop can finish its unset steps installed.
+    pub(in crate::game) fn begin_stop(
+        &mut self,
+        id: LevelSlotId,
+        _stop: &StopTicket,
+    ) -> std::result::Result<LevelToken, NotEntered> {
+        let Some(slot) = self.live(id) else {
+            return Err(NotEntered::Stale);
+        };
+        match &slot.state {
+            SlotState::Home { .. }
+            | SlotState::Faulted {
+                record: Some(_), ..
+            } => {}
+            SlotState::Shell { .. } => return Err(NotEntered::ShellLevel),
+            _ => return Err(NotEntered::Stale),
+        }
+        let Some(from) = self.turn else {
+            return Err(NotEntered::Stale);
+        };
+        Ok(LevelToken {
+            from,
+            target: id,
+            depth: self.depth + 1,
+            prev_level_tick_depth: self.level_tick_depth,
+            as_level_tick: false,
+        })
+    }
+
+    /// Moves a parked record into the turn and gives back the boxes the turn held; the slot becomes `InTurn`.
+    fn swap_into_turn(&mut self, index: u32, lp: &mut ServerTurn) -> LevelRecord {
+        let slot = self.at_mut(index).expect("swap target names a slot");
+        let generation = slot.state.generation();
+        let state = std::mem::replace(
+            &mut slot.state,
+            SlotState::Vacant {
+                generation,
+                next_free: None,
+            },
+        );
+        let (mut record, life) = match state {
+            SlotState::Home { record, life, .. }
+            | SlotState::Faulted {
+                record: Some(record),
+                life,
+                ..
+            } => (record, life),
+            other => {
+                slot.state = other;
+                unreachable!("slot {} has no parked record to install", slot.dim.id());
+            }
+        };
+        std::mem::swap(&mut lp.common.lv, &mut record.common);
+        std::mem::swap(&mut lp.lv, &mut record.server);
+        let instance = lp.common.lv.store.instance();
+        lp.common.lv.store.turn_changes_mut().ensure_level(instance);
+        slot.state = SlotState::InTurn {
+            generation,
+            instance: lp.common.lv.instance_id(),
+            life,
+        };
+        record
+    }
+
+    /// Parks boxes that just left the turn in their slot: `Faulted` when the lifetime faulted meanwhile, the shell's record for the root shell.
+    fn park_from_turn(
+        &mut self,
+        index: u32,
+        record: LevelRecord,
+    ) -> std::result::Result<(), LevelRecord> {
+        let Some(slot) = self.at_mut(index) else {
+            return Err(record);
+        };
+        let generation = slot.state.generation();
+        let state = std::mem::replace(
+            &mut slot.state,
+            SlotState::Vacant {
+                generation,
+                next_free: None,
+            },
+        );
+        slot.state = match state {
+            SlotState::InTurn { life, .. } if life.is_faulted() => SlotState::Faulted {
+                generation,
+                life,
+                record: Some(record),
+            },
+            SlotState::InTurn { life, .. } => SlotState::Home {
+                generation,
+                record,
+                life,
+            },
+            SlotState::Shell {
+                life, record: None, ..
+            } => SlotState::Shell {
+                generation,
+                life,
+                record: Some(record),
+            },
+            other => {
+                slot.state = other;
+                return Err(record);
+            }
+        };
+        Ok(())
+    }
+
+    /// Moves the turn's boxes to its slot with a pin and swaps the target's boxes into `lp`.
+    pub(in crate::game) fn swap_in(&mut self, token: &LevelToken, lp: &mut ServerTurn) {
+        debug_assert_eq!(self.turn, Some(token.from));
+        debug_assert_ne!(token.from.index, token.target.index);
+        let outgoing = self.swap_into_turn(token.target.index, lp);
+        if self.park_from_turn(token.from.index, outgoing).is_err() {
+            unreachable!("swap_in origin slot is not in turn");
+        }
+        if let Some(from) = self.at_mut(token.from.index) {
+            from.pins += 1;
+        }
+        self.turn = Some(token.target);
+        self.depth += 1;
+        debug_assert_eq!(self.depth, token.depth);
+        if token.as_level_tick {
+            self.level_tick_depth = Some(self.depth);
+        }
+    }
+
+    /// Restores the scope's origin slot into `lp` and releases its pin.
+    pub(in crate::game) fn swap_out(&mut self, token: LevelToken, lp: &mut ServerTurn) {
+        let current = self.turn.expect("swap_out with no turn");
+        if current != token.from {
+            debug_assert_ne!(token.from.index, current.index);
+            let outgoing = self.swap_into_turn(token.from.index, lp);
+            if self.park_from_turn(current.index, outgoing).is_err() {
+                unreachable!("swap_out current slot is not in turn");
+            }
+            self.turn = Some(token.from);
+        }
+        if let Some(from) = self.at_mut(token.from.index) {
+            from.pins -= 1;
+        }
+        self.depth -= 1;
+        debug_assert_eq!(self.depth, token.depth - 1);
+        self.level_tick_depth = token.prev_level_tick_depth;
+    }
+
+    fn retarget(&mut self, target: LevelSlotId, lp: &mut ServerTurn) {
+        let current = self.turn.expect("retarget with no turn");
+        if current != target {
+            debug_assert_ne!(target.index, current.index);
+            let outgoing = self.swap_into_turn(target.index, lp);
+            if self.park_from_turn(current.index, outgoing).is_err() {
+                unreachable!("retarget current slot is not in turn");
+            }
+            self.turn = Some(target);
+        }
+        if self.depth == 0 {
+            self.root = Some(target);
+        }
+    }
+
+    /// Installs `incoming` in the turn slot and hands back the level it displaced, whose lifetime stays open unslotted.
+    fn replace_turn_slot(&mut self, lp: &mut ServerTurn, incoming: Minted) -> Minted {
+        let Minted { mut record, life } = incoming;
+        std::mem::swap(&mut lp.common.lv, &mut record.common);
+        std::mem::swap(&mut lp.lv, &mut record.server);
+        let instance = lp.common.lv.store.instance();
+        lp.common.lv.store.turn_changes_mut().ensure_level(instance);
+        let displaced = self.rekey_turn(life);
+        let life = displaced.expect("a turn slot carries a lifetime");
+        Minted { record, life }
+    }
+
+    fn claim_in_turn(&mut self, dim: Dim, instance: u64) -> LevelSlotId {
+        assert!(self.slot(dim).is_none(), "{} already has a slot", dim.id());
+        let life = self
+            .register_life(LevelKey { dim, instance }, LifePhase::Live)
+            .unwrap_or_else(|why| panic!("{} cannot be claimed: {why}", dim.id()));
+        let id = self.alloc_slot(dim, |generation| SlotState::InTurn {
+            generation,
+            instance,
+            life,
+        });
+        self.turn = Some(id);
+        self.root = Some(id);
+        self.depth = 0;
+        self.level_tick_depth = None;
+        self.draining_transfers = false;
+        id
+    }
+
+    /// Whether `lp` belongs to the turn currently held by this registry.
+    #[inline(always)]
+    pub(in crate::game) fn holds_turn(&self, lp: &ServerTurn) -> bool {
+        let Some(slot) = self.turn.and_then(|id| self.live(id)) else {
+            return false;
+        };
+        slot.state.holds_turn_boxes()
+            && slot.state.instance() == Some(lp.common.lv.instance_id())
+            && slot.dim == lp.common.lv.dim()
+    }
+
+    /// Registers a turn built in hand during world construction as the registry's root and active turn slot.
+    pub(in crate::game) fn claim_turn(&mut self, lp: &ServerTurn) {
+        self.claim_in_turn(lp.common.lv.dim(), lp.common.lv.instance_id());
+    }
+
+    /// Whether the level in turn can start a new lifetime as `dim`.
+    pub(in crate::game) fn check_adoption(&self, active: Dim, dim: Dim) -> Result<()> {
+        let Some(slot) = self.turn.and_then(|id| self.live(id)) else {
+            return Err("no level is in turn".into());
+        };
+        let home = slot.dim;
+        if !slot.state.holds_turn_boxes() {
+            return Err(format!("{}'s slot is not in turn", home.id()).into());
+        }
+        let holds = slot.pins + slot.state.life().map_or(0, |life| life.pins());
+        if holds != 0 {
+            return Err(format!("{} is held by {holds} pins", home.id()).into());
+        }
+        let shell = matches!(slot.state, SlotState::Shell { .. });
+        if home != dim {
+            if self.slot(dim).is_some() {
+                return Err(format!("{} is already open", dim.id()).into());
+            }
+            if shell {
+                return Err(format!("{} is the closed level", home.id()).into());
+            }
+        }
+        if active != dim && shell {
+            return Err(format!("{} is the closed level", active.id()).into());
+        }
+        Ok(())
+    }
+
+    /// Re-keys the active turn slot to `dim`; a new `instance` is a new lifetime, and the old one retires through the registry.
+    pub(in crate::game) fn adopt_turn(&mut self, dim: Dim, instance: u64) {
+        let unchanged =
+            self.turn
+                .and_then(|id| self.live(id))
+                .is_some_and(|slot| match &slot.state {
+                    SlotState::InTurn { life, .. } => {
+                        life.key.instance == instance && life.key.dim == dim
+                    }
+                    _ => false,
+                });
+        if unchanged {
+            return;
+        }
+        let life = match self.register_life(LevelKey { dim, instance }, LifePhase::Live) {
+            Ok(life) => life,
+            Err(why) => {
+                log::error!("{}#{instance} cannot be adopted: {why}", dim.id());
+                self.poison("an adopted lifetime was refused by the registry");
+                return;
+            }
+        };
+        if let Some(old) = self.rekey_turn(life) {
+            self.retire_or_abandon(&old, "an adopted level replaced a held lifetime");
+        }
+    }
+
+    /// Puts `life` in the turn slot as `InTurn` and hands back the lifetime it carried, not retired.
+    fn rekey_turn(&mut self, life: Rc<LevelLife>) -> Option<Rc<LevelLife>> {
+        let turn_id = self.turn.expect("rekey_turn with no turn");
+        let slot = self.live_mut(turn_id).expect("rekey_turn slot is gone");
+        let old_dim = slot.dim;
+        let generation = slot.state.generation();
+        let (dim, instance) = (life.key.dim, life.key.instance);
+        let state = std::mem::replace(
+            &mut slot.state,
+            SlotState::InTurn {
+                generation,
+                instance,
+                life,
+            },
+        );
+        debug_assert!(state.holds_turn_boxes(), "rekey_turn slot is not in turn");
+        slot.dim = dim;
+        let old = state.life().cloned();
+        if let Some(old) = &old
+            && old.key.instance != instance
+        {
+            self.by_instance.remove(&old.key.instance);
+        }
+        self.by_instance.insert(instance, turn_id);
+        if old_dim != dim {
+            self.unindex_slot(old_dim);
+            self.index_slot(dim, turn_id);
+            self.reorder();
+        }
+        old
+    }
+
+    /// Takes the resting root level into a turn; refused while poisoned or already inside a turn.
+    #[inline(always)]
+    pub(in crate::game) fn take_root(&mut self) -> std::result::Result<LevelRecord, &'static str> {
+        if let Some(why) = self.poisoned {
+            return Err(why);
+        }
+        if self.turn.is_some() {
+            return Err("no level at rest: this call is already inside a turn");
+        }
+        let root = self
+            .root
+            .ok_or("no level at rest: this call is already inside a turn")?;
+        let slot = self
+            .live_mut(root)
+            .ok_or("no level at rest: this call is already inside a turn")?;
+        let generation = slot.state.generation();
+        let state = std::mem::replace(
+            &mut slot.state,
+            SlotState::Vacant {
+                generation,
+                next_free: None,
+            },
+        );
+        let mut record = match state {
+            SlotState::Home { record, life, .. }
+            | SlotState::Faulted {
+                record: Some(record),
+                life,
+                ..
+            } => {
+                slot.state = SlotState::InTurn {
+                    generation,
+                    instance: record.common.instance_id(),
+                    life,
+                };
+                record
+            }
+            SlotState::Shell {
+                life,
+                record: Some(record),
+                ..
+            } => {
+                slot.state = SlotState::Shell {
+                    generation,
+                    life,
+                    record: None,
+                };
+                record
+            }
+            other => {
+                slot.state = other;
+                return Err("no level at rest: this call is already inside a turn");
+            }
+        };
+        let instance = record.common.store.instance();
+        record
+            .common
+            .store
+            .turn_changes_mut()
+            .ensure_level(instance);
+        self.turn = Some(root);
+        Ok(record)
+    }
+
+    /// Returns the turn's level to its own slot and records it as the next turn's root; never panics.
+    #[inline(always)]
+    pub(in crate::game) fn rest_root(&mut self, record: LevelRecord) -> ReleaseReport {
+        let mut report = ReleaseReport::clean();
+        if self.depth != 0 {
+            report.fault = Some(RestFault::Registry(
+                "a turn ended at non-zero level scope depth",
+            ));
+            self.depth = 0;
+        }
+        if self.level_tick_depth.take().is_some() {
+            report.fault = report.fault.or(Some(RestFault::Registry(
+                "a turn ended with an active level tick scope",
+            )));
+        }
+        if std::mem::take(&mut self.draining_transfers) {
+            report.fault = report.fault.or(Some(RestFault::Registry(
+                "a turn ended while draining transfers",
+            )));
+        }
+        let Some(turn) = self.turn.take() else {
+            report.fault = Some(RestFault::Registry("a turn ended with no turn slot"));
+            report.orphan = Some(record);
+            return report;
+        };
+        let matches = self
+            .live(turn)
+            .is_some_and(|slot| slot.dim == record.common.dim());
+        if !matches {
+            report.fault = Some(RestFault::Registry("the turn slot holds another level"));
+            report.orphan = Some(record);
+            return report;
+        }
+        match self.park_from_turn(turn.index, record) {
+            Ok(()) => self.root = Some(turn),
+            Err(record) => {
+                report.fault = Some(RestFault::Registry("the turn slot is not in turn"));
+                report.orphan = Some(record);
+            }
+        }
+        report
+    }
+
+    /// Whether `dim`'s slot is the root shell stop left behind.
+    #[inline(always)]
+    pub(in crate::game) fn is_shell(&self, dim: Dim) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.dim == dim && matches!(slot.state, SlotState::Shell { .. }))
+    }
+
+    /// The resting level in `dim`: `None` if absent, in turn, faulted or a shell.
+    #[inline(always)]
+    pub fn home(&self, dim: Dim) -> Option<&LevelRecord> {
+        let id = self.slot(dim)?;
+        self.get(id)
+    }
+
+    /// The resting level in `dim`, to change.
+    #[inline(always)]
+    pub fn home_mut(&mut self, dim: Dim) -> Option<&mut LevelRecord> {
+        let id = self.slot(dim)?;
+        self.get_mut(id)
+    }
+
+    /// Whether a level rests in `dim`.
+    #[inline(always)]
+    pub fn is_home(&self, dim: Dim) -> bool {
+        self.home(dim).is_some()
+    }
+
+    /// How many levels currently rest at home.
+    pub fn home_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.state.is_home())
+            .count()
+    }
+
+    /// A resting level by its exact dimension identity, without swapping it in.
+    pub fn home_of(&self, dimension: &str) -> Option<&LevelRecord> {
+        self.iter_home()
+            .find(|(dim, _)| dim.id() == dimension)
+            .map(|(_, level)| level)
+    }
+
+    /// A resting level by its exact dimension identity, to change.
+    pub fn home_mut_of(&mut self, dimension: &str) -> Option<&mut LevelRecord> {
+        self.iter_home_mut()
+            .find(|(dim, _)| dim.id() == dimension)
+            .map(|(_, level)| level)
+    }
+
+    pub(in crate::game) fn iter_home(&self) -> impl Iterator<Item = (Dim, &LevelRecord)> {
+        self.slots.iter().filter_map(|slot| match &slot.state {
+            SlotState::Home { record, .. } => Some((slot.dim, record)),
+            _ => None,
+        })
+    }
+
+    /// Every resting level in rank order; `slots` is kept in that order, so this walks it in place.
+    pub(in crate::game) fn iter_home_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (Dim, &mut LevelRecord)> {
+        self.slots
+            .iter_mut()
+            .filter_map(|slot| match &mut slot.state {
+                SlotState::Home { record, .. } => Some((slot.dim, record)),
+                _ => None,
+            })
+    }
+
+    /// Whether the slot that holds the turn's boxes is the root shell.
+    fn installed_is_shell(&self) -> bool {
+        self.turn
+            .and_then(|id| self.live(id))
+            .is_some_and(|slot| matches!(slot.state, SlotState::Shell { .. }))
+    }
+
+    /// The storage lifetime of `dim`'s level, `installed` being the level in place; `None` for a shell or no level.
+    pub(in crate::game) fn level_instance(&self, installed: &CommonLevel, dim: Dim) -> Option<u64> {
+        if installed.dim() == dim {
+            return (!self.installed_is_shell()).then(|| installed.instance_id());
+        }
+        self.home(dim).map(|level| level.common.instance_id())
+    }
+
+    /// `dim`'s level in place or at home, `None` for a shell or no level.
+    pub(in crate::game) fn level_common_mut<'a>(
+        &'a mut self,
+        installed: &'a mut CommonLevel,
+        dim: Dim,
+    ) -> Option<&'a mut CommonLevel> {
+        if installed.dim() == dim {
+            return (!self.installed_is_shell()).then_some(installed);
+        }
+        self.home_mut(dim).map(|level| &mut *level.common)
+    }
+
+    /// The storage lifetime `key` names, in place or at home, without entering it; `None` for a shell, gone level, or other lifetime.
+    pub(in crate::game) fn physical_level<'a>(
+        &'a mut self,
+        lp: &'a mut ServerTurn,
+        key: LevelKey,
+    ) -> Option<PhysicalLevel<'a>> {
+        if lp.common.lv.instance_id() == key.instance {
+            if self.installed_is_shell() {
+                return None;
+            }
+            return Some(PhysicalLevel {
+                level: &mut lp.common.lv,
+                server: &mut lp.lv,
+            });
+        }
+        let slot = *self.by_instance.get(&key.instance)?;
+        let record = self.get_mut(slot)?;
+        Some(PhysicalLevel {
+            level: &mut record.common,
+            server: &mut record.server,
+        })
+    }
+
+    /// `physical_level` with the directory and lifetimes beside it, for a store edit that runs no callback.
+    pub(in crate::game) fn physical_level_edit<'a>(
+        &'a mut self,
+        lp: &'a mut ServerTurn,
+        key: LevelKey,
+    ) -> Option<(PhysicalLevel<'a>, &'a mut ServerDirectory, &'a LevelLives)> {
+        if lp.common.lv.instance_id() == key.instance {
+            if self.installed_is_shell() {
+                return None;
+            }
+            let level = PhysicalLevel {
+                level: &mut lp.common.lv,
+                server: &mut lp.lv,
+            };
+            return Some((level, &mut self.directory, &self.lives));
+        }
+        let Levels {
+            slots,
+            positions,
+            by_instance,
+            directory,
+            lives,
+            ..
+        } = self;
+        let id = *by_instance.get(&key.instance)?;
+        let position = *positions.get(id.index as usize)? as usize;
+        let slot = slots
+            .get_mut(position)
+            .filter(|slot| slot.state.generation() == id.generation)?;
+        let SlotState::Home { record, .. } = &mut slot.state else {
+            return None;
+        };
+        let level = PhysicalLevel {
+            level: &mut record.common,
+            server: &mut record.server,
+        };
+        Some((level, directory, lives))
+    }
+
+    pub(in crate::game) fn announce(&mut self, dim: Dim) {
+        self.order.push(dim);
+        self.reorder();
+    }
+
+    pub(in crate::game) fn retire_at(&mut self, index: usize) {
+        self.order.remove(index);
+        self.reorder();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn drop_home_slot_for_test(&mut self, dim: Dim) -> Option<LevelRecord> {
+        let id = self.slot(dim)?;
+        debug_assert!(self.turn != Some(id), "{} is the level in turn", dim.id());
+        self.close(id).ok()
+    }
+
+    /// The rest invariants, checked every turn: a slot that breaks one is reported alone, an index that disagrees poisons the registry.
+    pub(in crate::game) fn assert_at_rest(&self) -> std::result::Result<(), RestFault> {
+        if self.turn.is_some() {
+            return Err(RestFault::Registry("a turn ended with an active turn slot"));
+        }
+        if self.depth != 0 {
+            return Err(RestFault::Registry(
+                "a turn ended at non-zero level scope depth",
+            ));
+        }
+        if self.level_tick_depth.is_some() {
+            return Err(RestFault::Registry(
+                "a turn ended with an active level tick scope",
+            ));
+        }
+        if self.draining_transfers {
+            return Err(RestFault::Registry("a turn ended while draining transfers"));
+        }
+        let Some(root) = self.root else {
+            return Err(RestFault::Registry(
+                "a turn ended without putting its level to rest",
+            ));
+        };
+        let root_rests = self.live(root).is_some_and(|slot| {
+            matches!(
+                slot.state,
+                SlotState::Home { .. }
+                    | SlotState::Shell {
+                        record: Some(_),
+                        ..
+                    }
+                    | SlotState::Faulted {
+                        record: Some(_),
+                        ..
+                    }
+            )
+        });
+        if !root_rests {
+            return Err(RestFault::Registry(
+                "the root level is not at rest in its slot",
+            ));
+        }
+        let mut occupied = 0usize;
+        let mut previous = 0usize;
+        let mut vacant_seen = false;
+        for (position, slot) in self.slots.iter().enumerate() {
+            if self.positions.get(slot.index as usize) != Some(&(position as u32)) {
+                return Err(RestFault::Registry("a slot's position index is stale"));
+            }
+            let Some(life) = slot.state.life() else {
+                vacant_seen = true;
+                continue;
+            };
+            if vacant_seen {
+                return Err(RestFault::Registry(
+                    "an occupied slot sits after a vacant one",
+                ));
+            }
+            occupied += 1;
+            let key = life.key;
+            if slot.pins != 0 {
+                return Err(RestFault::Slot {
+                    key,
+                    why: format!("{} scope pins at rest", slot.pins),
+                });
+            }
+            let id = LevelSlotId {
+                index: slot.index,
+                generation: slot.state.generation(),
+            };
+            if self.slot_of.get(&slot.dim) != Some(&id) || self.slot(slot.dim) != Some(id) {
+                return Err(RestFault::Registry("a dimension's slot index is stale"));
+            }
+            if self.by_instance.get(&key.instance) != Some(&id) {
+                return Err(RestFault::Registry("a lifetime's instance index is stale"));
+            }
+            match &slot.state {
+                SlotState::Vacant { .. } => {}
+                SlotState::InTurn { .. } | SlotState::Shell { record: None, .. } => {
+                    return Err(RestFault::Registry("a slot is still in turn at rest"));
+                }
+                SlotState::Home { record, .. }
+                | SlotState::Shell {
+                    record: Some(record),
+                    ..
+                }
+                | SlotState::Faulted {
+                    record: Some(record),
+                    ..
+                } => {
+                    if record.common.dim() != slot.dim
+                        || record.common.instance_id() != key.instance
+                    {
+                        return Err(RestFault::Slot {
+                            key,
+                            why: format!("the slot holds {}", record.common.dim().id()),
+                        });
+                    }
+                }
+                SlotState::Faulted { record: None, .. } => {}
+            }
+            let rank = self.rank(slot.dim);
+            if rank < previous {
+                return Err(RestFault::Registry("slots are out of levels order"));
+            }
+            previous = rank;
+        }
+        if self.slot_of.len() != occupied || self.by_instance.len() != occupied {
+            return Err(RestFault::Registry(
+                "a dimension has two slots, or a slot has no index",
+            ));
+        }
+        for dim in [Dim::Overworld, Dim::Nether, Dim::End] {
+            if self.slot(dim) != self.slot_of.get(&dim).copied() {
+                return Err(RestFault::Registry(
+                    "a fast slot index disagrees with slot_of",
+                ));
+            }
+        }
+        if self.order.iter().any(|dim| !self.slot_of.contains_key(dim)) {
+            return Err(RestFault::Registry("a level is announced but has no slot"));
+        }
+        Ok(())
+    }
+
+    pub(in crate::game::server_side) fn abort_home_generation(&mut self) {
+        for (_, level) in self.iter_home_mut() {
+            level.server.streaming.abort_generation();
+        }
+    }
+
+    /// `ServerChunkCache.tick` of levels that `tick` names (resting or in turn): purge `UNKNOWN` tickets when `purge`, then clear FULL lookups.
+    pub(in crate::game::server_side) fn tick_parked_chunk_caches(
+        &mut self,
+        lp: &mut ServerTurn,
+        purge: bool,
+        tick: impl Fn(Dim) -> bool,
+    ) {
+        if tick(lp.common.lv.dim()) {
+            if purge {
+                lp.lv.streaming.purge_unknown_tickets();
+            }
+            lp.lv.streaming.clear_full_lookups();
+        }
+        for (dim, level) in self.iter_home_mut() {
+            if tick(dim) {
+                if purge {
+                    level.server.streaming.purge_unknown_tickets();
+                }
+                level.server.streaming.clear_full_lookups();
+            }
+        }
+    }
+
+    /// `ServerLevel.setChunkForced` on an already open resting level without switching the active level.
     pub(in crate::game::server_side) fn force_parked_chunk(
         &mut self,
         dimension: &str,
@@ -923,30 +2557,25 @@ impl Levels {
         z: i32,
         forced: bool,
     ) -> Option<bool> {
-        let level = self.parked_mut_of(dimension)?;
+        let level = self.home_mut_of(dimension)?;
         Some(
             level
+                .server
                 .streaming
-                .set_forced_loaded(&mut level.world, x, z, forced),
+                .set_forced_loaded(&mut level.common.world, x, z, forced),
         )
-    }
-
-    pub(in crate::game) fn parked_anims(&self, dim: Dim) -> Option<&BlockEntityLevelTicks> {
-        self.parked.get(&dim).map(|level| &level.anims)
-    }
-
-    /// The worlds of the levels not in place.
-    /// A parked level's world border.
-    pub fn parked_border(&self, dim: Dim) -> Option<&sunrise_level::worldborder::WorldBorder> {
-        self.parked.get(&dim).map(|level| &level.border)
     }
 
     pub(in crate::game::server_side) fn install_profession_save_snapshots(
         &self,
         table: Arc<sunrise_sim::mobs::villager::ResolvedProfessions>,
     ) {
-        for level in self.parked.values() {
-            level.save.install_profession_snapshot(table.clone());
+        for (_, level) in self.iter_home() {
+            level
+                .server
+                .save
+                .0
+                .install_profession_snapshot(table.clone());
         }
     }
 
@@ -954,178 +2583,238 @@ impl Levels {
         &self,
         codec: sunrise_mod_runtime::attachments::SharedCodecContext,
     ) {
-        for level in self.parked.values() {
-            level.save.install_codec_context(codec.clone());
+        for (_, level) in self.iter_home() {
+            level.server.save.0.install_codec_context(codec.clone());
         }
     }
 
-    /// The generators of the parked levels, for the world snapshots their workers read.
-    pub(in crate::game::server_side) fn parked_terrains(
-        &self,
-    ) -> impl Iterator<Item = &Arc<VanillaTerrain>> {
-        self.parked
-            .values()
-            .filter_map(|level| level.end.locator.as_ref())
-    }
-
-    pub(in crate::game::server_side) fn parked_worlds(&self) -> impl Iterator<Item = &World> {
-        self.parked.values().map(|level| &level.world)
-    }
-
-    /// The streamers of the levels not in place.
-    pub(in crate::game::server_side) fn parked_streamings(
-        &self,
-    ) -> impl Iterator<Item = &ChunkStreamer> {
-        self.parked.values().map(|level| &level.streaming)
-    }
-
-    /// The level not in place, in `dim`.
-    pub fn parked_mut(&mut self, dim: Dim) -> Option<&mut Parked> {
-        self.parked.get_mut(&dim).map(Box::as_mut)
-    }
-
-    /// A parked level by its exact dimension identity, without swapping it in.
-    pub fn parked_of(&self, dimension: &str) -> Option<&Parked> {
-        self.parked
-            .iter()
-            .find(|(dim, _)| dim.id() == dimension)
-            .map(|(_, level)| level.as_ref())
-    }
-    pub(in crate::game::server_side) fn parked_mut_of(
-        &mut self,
-        dimension: &str,
-    ) -> Option<&mut Parked> {
-        self.parked
-            .iter_mut()
-            .find(|(dim, _)| dim.id() == dimension)
-            .map(|(_, level)| level.as_mut())
-    }
-
-    /// Whether a parked level's general rows hold any of these UUIDs (#792's
-    /// dimension-transfer check: a destination may not already hold a row
-    /// of the travelling tree's UUIDs).
-    pub(in crate::game::server_side) fn parked_general_holds_any_uuid(
+    /// Whether a resting level's store already admits any of these UUIDs.
+    #[allow(dead_code)]
+    pub(in crate::game::server_side) fn home_general_holds_any_uuid(
         &self,
         dim: Dim,
-        uuids: &std::collections::HashSet<[i32; 4]>,
+        uuids: &[[i32; 4]],
     ) -> bool {
-        self.parked.get(&dim).is_some_and(|parked| {
-            parked
-                .entities
-                .general
-                .rows
-                .iter()
-                .any(|row| uuids.contains(&row.uuid))
+        self.home(dim).is_some_and(|home| {
+            uuids.iter().any(|&uuid| {
+                home.common
+                    .store
+                    .by_uuid(sunrise_sim::store::base::uuid_to_u128(uuid))
+                    .is_some()
+            })
         })
     }
 
-    /// The entities of a parked level, counted as `Game::entity_count` counts the one in place.
-    pub(in crate::game::server_side) fn parked_entity_count(&self, dim: Dim) -> Option<usize> {
-        let l = self.parked.get(&dim)?;
-        Some(
-            l.entities.mobs.iter().filter(|m| !m.removed).count()
-                + l.entities.dropped.len()
-                + l.entities.orbs.len()
-                + l.entities.projectiles.len()
-                + l.entities.carts.len()
-                + l.entities.boats.len()
-                + l.entities.falling.len()
-                + l.entities.paintings.len()
-                + l.entities.item_frames.len()
-                + l.entities.armor_stands.len()
-                + l.entities.cushions.len()
-                + l.entities.tridents.len()
-                + l.entities.rockets.len()
-                + l.entities.tnts.len(),
-        )
+    /// The live entities of a resting level, counted as `Game::entity_count` counts the one in place.
+    pub(in crate::game::server_side) fn home_entity_count(&self, dim: Dim) -> Option<usize> {
+        self.home(dim).map(|l| l.common.store.live_count())
     }
 
-    /// The mobs of a parked level.
-    pub(in crate::game::server_side) fn parked_mobs(&self, dim: Dim) -> Option<&[Mob]> {
-        self.parked.get(&dim).map(|level| &*level.entities.mobs)
-    }
-
-    pub(in crate::game::server_side) fn parked_perf_views(
+    pub(in crate::game::server_side) fn home_perf_views(
         &self,
     ) -> impl Iterator<Item = (Dim, &World, EntityCountView<'_>)> {
-        self.parked.iter().map(|(&dim, level)| {
-            (
-                dim,
-                &level.world,
-                entity_count_view!(level.entities, &level.others),
-            )
-        })
+        self.iter_home()
+            .map(|(dim, level)| (dim, &level.common.world, entity_counts(&level.common)))
     }
 
-    /// A parked level's loose entities, for `sunrise-report`: items, experience orbs,
-    /// projectiles, minecarts and boats.
-    pub(in crate::game::server_side) fn parked_entity_counts(
-        &self,
-        dim: Dim,
-    ) -> Option<[usize; 5]> {
-        self.parked.get(&dim).map(|l| {
-            [
-                l.entities.dropped.len(),
-                l.entities.orbs.len(),
-                l.entities.projectiles.len(),
-                l.entities.carts.len(),
-                l.entities.boats.len(),
-            ]
-        })
-    }
-
-    /// The levels that are not in place, by dimension.
-    pub(in crate::game::server_side) fn parked_dims(&self) -> Vec<Dim> {
-        self.parked.keys().copied().collect()
+    /// A resting level's loose entities for `sunrise-report`: items, experience orbs, projectiles, minecarts, and boats.
+    pub(in crate::game::server_side) fn home_entity_counts(&self, dim: Dim) -> Option<[usize; 5]> {
+        self.home(dim).map(|l| entity_counts(&l.common).loose())
     }
 }
 
-/// Build a parked level out of line so `open_level` keeps its stack small while
-/// `make_streaming` decodes worldgen density graphs.
+/// Build a level record out of line so `open_level` keeps its stack small while `make_streaming` decodes density graphs.
 #[inline(never)]
-fn box_parked(
+fn new_level_record(
+    dim: Dim,
+    clock: sunrise_gameplay_common::game::clocks::ClockId,
     world: World,
     streaming: ChunkStreamer,
     locator: Option<Arc<VanillaTerrain>>,
     save: Arc<SaveDir>,
     seed: i64,
     border: sunrise_level::worldborder::WorldBorder,
-) -> Box<Parked> {
-    Box::new(Parked {
+) -> LevelRecord {
+    // Keep this order: the defaults draw thread-local RandomStates.
+    let end = EndLevelState::new(locator);
+    let block_ticks = Ticks::new(seed as i32);
+    let tick_chunks = Default::default();
+    let chunk_ticking = Default::default();
+    let portal_states = Default::default();
+    let hoppers = HashMap::new();
+    let persist = Default::default();
+    let lid_openers = HashMap::new();
+    let lid_opener_entities = Default::default();
+    let lan_queues = Default::default();
+    let anims = Default::default();
+    let raiding = Default::default();
+    // Run SculkState's HashSet defaults in order so thread-local RandomState stays aligned.
+    let sculk = SculkState::with_level().1;
+    let creaking = Default::default();
+    let spawn_scratch = Default::default();
+    let common = Box::new(CommonLevel::new(
         world,
-        streaming,
-        end: EndLevelState::new(locator),
-        save,
-        entities: Default::default(),
-        block_ticks: Ticks::new(seed as i32),
-        tick_chunks: Default::default(),
-        chunk_ticking: Default::default(),
-        level_events: Vec::new(),
-        portal_states: Default::default(),
-        others: Default::default(),
-        hoppers: HashMap::new(),
-        chunk_spawn_enemies: true,
-        knot_state: Default::default(),
-        persist: Default::default(),
-        lectern_pulses: Vec::new(),
-        lid_openers: HashMap::new(),
-        lid_opener_entities: HashMap::new(),
-        lan_events: Vec::new(),
-        lan_queues: Default::default(),
-        lan_states: Default::default(),
-        anims: Default::default(),
-        raiding: Default::default(),
-        // Run SculkState's HashSet defaults in order so thread-local RandomState stays aligned.
-        sculk: SculkState::default().level,
-        creaking: Default::default(),
-        spawn_scratch: Default::default(),
+        dim,
+        clock,
+        end,
+        block_ticks,
+        Vec::new(),
+        persist,
         border,
-    })
+    ));
+    LevelRecord {
+        common,
+        server: Box::new(ServerLevel {
+            streaming,
+            save: ServerShared::new(save),
+            tick_chunks,
+            chunk_ticking,
+            portal_states,
+            hoppers,
+            lectern_pulses: Vec::new(),
+            lid_openers,
+            lid_opener_entities,
+            lan_events: Vec::new(),
+            codec_cache: Default::default(),
+            lan_queues,
+            hub_level: None,
+            anims,
+            raiding,
+            chunk_spawn_enemies: true,
+            sculk,
+            creaking,
+            spawn_scratch,
+            spawn_counts: None,
+            fight: Default::default(),
+            seen: Default::default(),
+            mob_outputs: Default::default(),
+            tick_pass: 1,
+        }),
+    }
+}
+
+/// Why closing a parked level failed: `Open` leaves the level as it was, `Closed` only its save, `Busy` ran nothing.
+#[derive(Debug)]
+pub enum CloseFailure {
+    Open(Box<dyn std::error::Error>),
+    Closed(Box<dyn std::error::Error>),
+    Busy,
+}
+
+impl std::fmt::Display for CloseFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open(error) | Self::Closed(error) => error.fmt(f),
+            Self::Busy => f.write_str("the level is still held"),
+        }
+    }
+}
+
+impl From<Box<dyn std::error::Error>> for CloseFailure {
+    fn from(error: Box<dyn std::error::Error>) -> Self {
+        Self::Open(error)
+    }
+}
+
+impl From<&str> for CloseFailure {
+    fn from(error: &str) -> Self {
+        Self::Open(error.into())
+    }
+}
+
+/// Restores a `run_in_level` scope's origin slot on normal exit or unwind.
+struct LevelGuard<'s, 'g> {
+    game: &'s mut crate::game::ServerGame<'g>,
+    lp: &'s mut ServerTurn,
+    token: Option<LevelToken>,
+}
+
+impl Drop for LevelGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.game.server.levels.0.swap_out(token, self.lp);
+        }
+    }
+}
+
+/// Restores the level-tick depth an installed `run_level_tick` frame replaced, on normal exit or unwind.
+struct LevelTickDepthGuard<'s, 'g> {
+    game: &'s mut crate::game::ServerGame<'g>,
+    prev: Option<u32>,
+}
+
+impl Drop for LevelTickDepthGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.game.server.levels.0.level_tick_depth = self.prev;
+    }
+}
+
+/// Ends a lifecycle step's entry ticket on normal exit or unwind.
+struct TicketGuard<'s, 'g> {
+    game: &'s mut crate::game::ServerGame<'g>,
+    previous: Option<(u64, EntryTicket)>,
+}
+
+impl Drop for TicketGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.game.server.levels.0.end_ticket(self.previous.take());
+    }
+}
+
+/// The one owner of a level lifetime's open, close and stop (§3.3).
+pub(in crate::game) struct LevelLifecycle;
+
+impl LevelLifecycle {
+    /// Opens the vacant `choice`: registration validated first, hub row staged, setup under the opening ticket, then published or faulted in one callback-free step.
+    pub(in crate::game) fn open(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut ServerTurn,
+        choice: super::admission::LevelChoice,
+    ) -> std::result::Result<LevelId, EnterFailure> {
+        game.open_admitted(lp, choice.dim())
+    }
+
+    /// The one-way close of a parked level; it never produces a shell.
+    #[allow(dead_code)]
+    pub(in crate::game) fn close(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut ServerTurn,
+        id: LevelId,
+    ) -> std::result::Result<(), CloseFailure> {
+        game.close_level_then(lp, id, |_| {})
+    }
+}
+
+/// What the close steps that run callbacks do between hooks and slot removal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseMode {
+    /// A runtime unload: chunks told, frames settled, departures drained, saved; a failure faults the lifetime and stop finishes it.
+    Unload,
+    /// Server stop: departures drained under containment, the save only flushes; a failure or panic is kept and the rest still runs.
+    Stop,
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic".to_owned())
 }
 
 impl crate::game::ServerGame<'_> {
-    /// A new level for `dim`, opened from the save (`MinecraftServer.createLevels`).
-    pub fn open_level(&self, dim: Dim) -> Result<Box<Parked>> {
+    /// A new level record for `dim`, built from the save (`MinecraftServer.createLevels`); it has no hub row yet.
+    pub fn open_level(
+        &mut self,
+        lp: &crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) -> Result<LevelRecord> {
+        let clock = self.try_clock_of_dim(dim)?;
+        let shape = self
+            .server
+            .level_shapes
+            .try_get(dim.id())
+            .ok_or_else(|| format!("{} has no level shape", dim.id()))?;
         // A level a mod opened has the seed and generator it asked for.
         let (generate, seed) = match self.runtime_terrain(dim) {
             Some((generate, seed)) => (Some(generate), seed),
@@ -1151,39 +2840,44 @@ impl crate::game::ServerGame<'_> {
                 super::world_loading::worldgen_overrides_of(&self.server.fns.0.data, &conditions)?.0
             }
         };
+        let root = self
+            .server
+            .session
+            .root()
+            .map_err(|_| "the world is closed")?;
         let (streaming, save, locator, generator_type) = super::world_loading::make_streaming(
             &self.common.res,
             &self.common.pack,
             &self.common.options,
             &self.server.settings,
-            &self.server.world_root,
+            root,
             dim,
-            self.server.level_shapes.get(dim.id()),
+            shape,
             seed,
             &self.common.level,
             biomes.clone(),
             &overrides,
             generate,
-            self.server.save.0.chunk_reports().clone(),
-            self.server.save.0.save_failure_reporter().clone(),
+            lp.lv.save.0.chunk_reports().clone(),
+            lp.lv.save.0.save_failure_reporter().clone(),
         )?;
+        self.server.session.register_save(save.clone());
         self.bind_chunk_disk_worker(&save, dim);
-        self.install_save_codec_context(&save);
+        self.install_save_codec_context(lp, &save);
         save.install_profession_snapshot(self.stations().professions.clone());
         if let Some(terrain) = &locator {
             terrain.set_mob_maps(self.mob_map_snapshot());
             terrain.set_biome_keys(&self.biome_key_snapshot());
+            terrain.set_worldgen_session(self.server.worldgen_publisher.id());
         }
         let mut world =
             sunrise_gameplay_common::game::authoritative_world_for_mods(&self.common.res, seed);
         world.attachments = save.load_attachments();
-        world.shape = self.server.level_shapes.get(dim.id());
-        world
-            .weather
-            .copy_parameters_from(self.common.world.weather);
-        if world.shape.can_have_weather(dim == Dim::End) && world.weather.raining {
+        world.shape = shape;
+        let parameters = self.common.level_data.weather;
+        if world.shape.can_have_weather(dim == Dim::End) && parameters.raining {
             world.weather.rain_level.1 = 1.0;
-            if world.weather.thundering {
+            if parameters.thundering {
                 world.weather.thunder_level.1 = 1.0;
             }
         }
@@ -1192,120 +2886,269 @@ impl crate::game::ServerGame<'_> {
         world.infiniburn = Some(self.resolve_level_infiniburn(self.common.dimension_type_of(dim)));
         world.golem_heads = Some(self.resolve_golem_heads());
         let border = self.load_border(dim);
-        Ok(box_parked(world, streaming, locator, save, seed, border))
+        let mut record =
+            new_level_record(dim, clock, world, streaming, locator, save, seed, border);
+        record.common.world_flat = self.world_is_flat();
+        Ok(record)
+    }
+
+    /// Mints `record`'s lifetime and stages its hub row under that exact witness; a refused row retires the lifetime.
+    fn mint_and_stage(
+        &mut self,
+        record: LevelRecord,
+        phase: LifePhase,
+    ) -> Result<(Minted, Option<sunrise_sim::lan::hub::levels::HubLevelId>)> {
+        let mut minted = self
+            .server
+            .levels
+            .0
+            .mint(record, phase)
+            .map_err(|refused| refused.why())?;
+        let lifetime = minted.lifetime();
+        match self.stage_hub_row(&mut minted.record, lifetime) {
+            Ok(row) => Ok((minted, row)),
+            Err(error) => {
+                drop(self.server.levels.0.forget_minted(minted));
+                Err(error)
+            }
+        }
+    }
+
+    /// Stages `record`'s hub row for the registry-minted `lifetime`: views, tracking and joins skip it until it is committed.
+    fn stage_hub_row(
+        &mut self,
+        record: &mut LevelRecord,
+        lifetime: LevelLifetime,
+    ) -> Result<Option<sunrise_sim::lan::hub::levels::HubLevelId>> {
+        let Some(host) = self.server.lan.as_mut() else {
+            return Ok(None);
+        };
+        let dim = record.common.dim();
+        let declared = self
+            .common
+            .dimension_type_of(dim)
+            .default_clock
+            .as_deref()
+            .is_some_and(|name| !name.is_empty());
+        let binding = declared.then(|| record.common.clock());
+        let seed = Self::clock_seed(
+            host.hub.identity(),
+            host.hub.sync_generation(),
+            &self.common,
+        );
+        let row = host
+            .hub
+            .stage_row(lifetime.key, lifetime.instance, seed, binding)
+            .map_err(|why| format!("{} cannot be registered: {why:?}", dim.id()))?;
+        record.server.set_hub_level(Some(row));
+        Ok(Some(row))
+    }
+
+    /// Retires a staged hub row that will never publish; callback-free.
+    fn quarantine_hub_row(&mut self, row: Option<sunrise_sim::lan::hub::levels::HubLevelId>) {
+        if let (Some(row), Some(host)) = (row, self.server.lan.as_mut())
+            && let Err(why) = host.hub.quarantine_row(row)
+        {
+            log::error!("a staged level row was not quarantined: {why:?}");
+        }
+    }
+
+    /// Publishes a staged hub row; callback-free.
+    fn commit_hub_row(
+        &mut self,
+        row: Option<sunrise_sim::lan::hub::levels::HubLevelId>,
+    ) -> std::result::Result<(), String> {
+        if let (Some(row), Some(host)) = (row, self.server.lan.as_mut())
+            && let Err(why) = host.hub.commit_row(row)
+        {
+            let msg = format!("a staged level row did not publish: {why:?}");
+            log::error!("{msg}");
+            return Err(msg);
+        }
+        Ok(())
+    }
+
+    /// One callback-free step: the hub row commits first, then the lifetime goes live and its load counts as published.
+    fn publish_open(
+        &mut self,
+        life: &LevelLife,
+        row: Option<sunrise_sim::lan::hub::levels::HubLevelId>,
+    ) -> std::result::Result<(), String> {
+        self.commit_hub_row(row)?;
+        life.set_phase(LifePhase::Live);
+        life.add_progress(CloseProgress::LOAD_PUBLISHED);
+        Ok(())
+    }
+
+    /// One callback-free step: the lifetime faults and its hub row is quarantined, never visible.
+    fn fault_open(
+        &mut self,
+        key: LevelKey,
+        row: Option<sunrise_sim::lan::hub::levels::HubLevelId>,
+        error: String,
+    ) {
+        self.server
+            .levels
+            .0
+            .mark_faulted(key, SlotFault::OpenSetup(error));
+        self.quarantine_hub_row(row);
     }
 
     /// Every loaded server level in `MinecraftServer.levels` creation order.
-    pub(in crate::game) fn loaded_level_order(&self) -> Vec<Dim> {
-        self.level_creation_order().into_owned()
+    pub(in crate::game) fn loaded_level_order(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Vec<Dim> {
+        self.level_creation_order(lp).into_owned()
     }
 
-    fn level_creation_order(&self) -> Cow<'_, [Dim]> {
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
+    fn level_creation_order(&self, lp: &crate::game::server_side::ServerTurn) -> Cow<'_, [Dim]> {
         #[cfg(any(test, feature = "test-support"))]
-        if self.server.levels.0.order.len()
-            != self.server.levels.0.parked.len() + usize::from(!self.server.levels.0.active_closed)
         {
-            // Isolated Game fixtures can populate level storage without running createLevels.
-            let mut dims = self.server.levels.0.order.clone();
-            let mut unannounced: Vec<_> = (!self.server.levels.0.active_closed)
-                .then_some(self.common.dim)
-                .into_iter()
-                .chain(self.server.levels.0.parked.keys().copied())
-                .filter(|dim| !dims.contains(dim))
-                .collect();
-            unannounced.sort_by_key(|dim| dim_fallback_key(*dim));
-            dims.extend(unannounced);
-            return Cow::Owned(dims);
+            let levels = &self.server.levels.0;
+            let shell_present = levels.is_shell(lp.common.lv.dim());
+            if levels.order.len() != levels.home_count() + 1 - usize::from(shell_present) {
+                // Isolated Game fixtures can populate level storage without running createLevels.
+                let mut dims = levels.order.clone();
+                let mut unannounced: Vec<_> = std::iter::once(lp.common.lv.dim())
+                    .chain(levels.iter_home().map(|(dim, _)| dim))
+                    .filter(|dim| !levels.is_shell(*dim) && !dims.contains(dim))
+                    .collect();
+                unannounced.sort_by_key(|dim| dim_fallback_key(*dim));
+                dims.extend(unannounced);
+                return Cow::Owned(dims);
+            }
         }
         Cow::Borrowed(&self.server.levels.0.order)
     }
 
     /// Open configured levels in registry order before restoring their saved tickets.
-    pub fn open_configured_levels(&mut self, configured: &[Dim]) -> Result<()> {
+    pub fn open_configured_levels(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        configured: &[Dim],
+    ) -> Result<()> {
         if self.common.options.execution_role.is_client() {
             return Ok(());
         }
-        let starting_dim = self.common.dim;
-        // World preparation can build the owner's starting level before the
-        // Overworld. Keep it out of both the current and parked slots until
-        // its registry turn, so earlier `level_load` listeners cannot see it.
+        let starting_dim = lp.common.lv.dim();
+        // Keep a pre-built non-Overworld starting level out of the slab until its registry turn.
         let mut starting_level = if starting_dim != Dim::Overworld {
-            let mut overworld = self.open_level(Dim::Overworld)?;
-            self.replace_level(Dim::Overworld, &mut overworld);
-            self.server.streaming.radius =
+            let overworld = self.open_level(lp, Dim::Overworld)?;
+            let (overworld, row) = self.mint_and_stage(overworld, LifePhase::Live)?;
+            if let Err(why) = self.commit_hub_row(row) {
+                self.quarantine_hub_row(row);
+                return Err(why.into());
+            }
+            let stashed = self.server.levels.0.replace_turn_slot(lp, overworld);
+            self.share_spawn_conditions(lp);
+            lp.lv.streaming.radius =
                 sunrise_gameplay_common::game::streaming_radius::streaming_radius_for(
                     self.server.settings.render_distance,
                     None,
                 );
-            self.read_raids();
-            Some(overworld)
+            self.read_raids(lp);
+            Some(stashed)
         } else {
             None
         };
-        self.native_level_opened(Dim::Overworld);
-        self.initialize_overworld_spawn()?;
-        for dim in configured
-            .iter()
-            .copied()
-            .filter(|&dim| dim != Dim::Overworld)
-        {
+        self.native_level_opened(lp, Dim::Overworld);
+        self.initialize_overworld_spawn(lp)?;
+        for (index, _) in configured.iter().enumerate() {
+            let Some(choice) = super::admission::LevelChoice::configured(
+                configured,
+                index,
+                super::admission::ConfigUse::Startup,
+            ) else {
+                continue;
+            };
+            let dim = choice.dim();
+            if dim == Dim::Overworld {
+                continue;
+            }
             if dim == starting_dim
                 && let Some(level) = starting_level.take()
             {
-                self.server.levels.0.parked.insert(dim, level);
-                self.enter_level(dim)?;
+                let (slot, _) = self
+                    .server
+                    .levels
+                    .0
+                    .insert_minted(level)
+                    .map_err(|refused| refused.why())?;
+                self.server.levels.0.retarget(slot, lp);
+                self.share_spawn_conditions(lp);
             } else {
-                let mut level = self.open_level(dim)?;
-                let left = self.replace_level(dim, &mut level);
-                self.server.levels.0.parked.insert(left, level);
-                self.server.streaming.radius =
+                let level = self.open_level(lp, dim)?;
+                let (level, row) = self.mint_and_stage(level, LifePhase::Live)?;
+                let slot = match self.server.levels.0.insert_minted(level) {
+                    Ok((slot, _)) => slot,
+                    Err(refused) => {
+                        self.quarantine_hub_row(row);
+                        return Err(refused.why().into());
+                    }
+                };
+                if let Err(why) = self.commit_hub_row(row) {
+                    self.quarantine_hub_row(row);
+                    return Err(why.into());
+                }
+                self.server.levels.0.retarget(slot, lp);
+                self.share_spawn_conditions(lp);
+                lp.lv.streaming.radius =
                     sunrise_gameplay_common::game::streaming_radius::streaming_radius_for(
                         self.server.settings.render_distance,
                         None,
                     );
-                self.read_raids();
+                self.read_raids(lp);
             }
-            self.native_level_opened(dim);
+            self.native_level_opened(lp, dim);
         }
-        self.enter_level(starting_dim)?;
+        let root = LevelId::loaded(lp, self, Dim::Overworld).ok_or("the Overworld is not open")?;
+        self.set_root_level(lp, root)
+            .map_err(|why| format!("could not hold the Overworld: {why}"))?;
         Ok(())
     }
 
-    pub(in crate::game) fn update_mob_spawning_flags(&mut self) {
+    pub(in crate::game) fn update_mob_spawning_flags(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         use sunrise_game_data::gamerules::vanilla::{SPAWN_MOBS, SPAWN_MONSTERS};
 
         let rules = &self.common.ui.rules;
         let spawn_enemies = rules.bool_at(SPAWN_MOBS) && rules.bool_at(SPAWN_MONSTERS);
-        self.server.chunk_spawn_enemies = spawn_enemies;
-        for level in self.server.levels.0.parked.values_mut() {
-            level.chunk_spawn_enemies = spawn_enemies;
+        lp.lv.chunk_spawn_enemies = spawn_enemies;
+        for (_, level) in self.server.levels.0.iter_home_mut() {
+            level.server.chunk_spawn_enemies = spawn_enemies;
         }
     }
 
     /// Restore saved tickets for all published levels and wait for their chunks before the first tick.
-    pub fn prepare_levels(&mut self) -> Result<()> {
+    pub fn prepare_levels(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> Result<()> {
         if self.common.options.execution_role.is_client() {
             return Ok(());
         }
-        let back = self.common.dim;
-        let dims = self.loaded_level_order();
+        let dims = self.loaded_level_order(lp);
         for &dim in &dims {
-            self.enter_level(dim)?;
-            Self::load_saved_level_tickets(
-                &self.server.save.0,
-                &mut self.server.streaming,
-                &mut self.server.chunk_ticking.tickets,
-            );
-            self.validate_mod_chunk_tickets(dim);
+            let id = LevelId::loaded(lp, self, dim).ok_or(NotEntered::Stale)?;
+            self.run_in_level(lp, id, |g, lp| {
+                Self::load_saved_level_tickets(
+                    &lp.lv.save.0,
+                    &mut lp.lv.streaming,
+                    &mut lp.lv.chunk_ticking.tickets,
+                );
+                g.validate_mod_chunk_tickets(lp, dim);
+            })?;
         }
         self.server.startup_ticket_restore_pending = false;
         let deadline = Instant::now() + Duration::from_secs(600);
         for dim in dims {
-            self.enter_level(dim)?;
-            self.wait_for_ticket_chunks(deadline);
+            let id = LevelId::loaded(lp, self, dim).ok_or(NotEntered::Stale)?;
+            self.run_in_level(lp, id, |g, lp| {
+                g.wait_for_ticket_chunks(lp, deadline);
+            })?;
         }
-        self.enter_level(back)?;
-        self.update_mob_spawning_flags();
+        self.update_mob_spawning_flags(lp);
         Ok(())
     }
 
@@ -1323,35 +3166,42 @@ impl crate::game::ServerGame<'_> {
         );
     }
 
-    /// A level that opens after startup restores its saved command and portal
-    /// tickets at once. Mod tickets still wait for validation after `level_load`.
-    pub fn open_runtime_level(&self, dim: Dim) -> Result<Box<Parked>> {
-        let mut level = self.open_level(dim)?;
+    /// A level opened after startup restores saved command and portal tickets at once; mod tickets validate after `level_load`.
+    pub fn open_runtime_level(
+        &mut self,
+        lp: &crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) -> Result<LevelRecord> {
+        let mut level = self.open_level(lp, dim)?;
         Self::load_saved_level_tickets(
-            &level.save,
-            &mut level.streaming,
-            &mut level.chunk_ticking.tickets,
+            &level.server.save.0,
+            &mut level.server.streaming,
+            &mut level.server.chunk_ticking.tickets,
         );
         Ok(level)
     }
 
     /// Stream the level in place until each chunk its tickets make block
     /// ticking is a ticking chunk (lit, with its neighbours loaded).
-    pub(in crate::game::server_side) fn wait_for_ticket_chunks(&mut self, deadline: Instant) {
+    pub(in crate::game::server_side) fn wait_for_ticket_chunks(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        deadline: Instant,
+    ) {
         // Forced chunks are checked two chunks out (their ticket block ticks one).
         // A `PORTAL` ticket's chunks are streamed as an area of their own (the
         // network tick does it, which hasn't run yet), whose chunks out to its
         // radius can become ticking chunks: those are waited for.
-        let portal = self.portal_ticket_areas();
+        let portal = self.portal_ticket_areas(lp);
         for area in &portal {
-            if !self.server.streaming.extra.contains(area) {
-                self.server.streaming.extra.push(*area);
+            if !lp.lv.streaming.extra.contains(area) {
+                lp.lv.streaming.extra.push(*area);
             }
         }
         loop {
-            self.update_chunk_tickets();
-            let levels = self.server.chunk_ticking.tickets.levels();
-            let streaming = &self.server.streaming;
+            self.update_chunk_tickets(lp);
+            let levels = lp.lv.chunk_ticking.tickets.levels();
+            let streaming = &lp.lv.streaming;
             let ready = streaming
                 .forced
                 .iter()
@@ -1361,7 +3211,7 @@ impl crate::game::ServerGame<'_> {
                     (cz - reach..=cz + reach).all(|z| {
                         (cx - reach..=cx + reach).all(|x| {
                             !levels.loaded_ticking(x, z)
-                                || super::ticking_chunk(&self.common.world, x, z)
+                                || super::ticking_chunk(&lp.common.lv.world, x, z)
                         })
                     })
                 });
@@ -1372,334 +3222,348 @@ impl crate::game::ServerGame<'_> {
                 log::warn!("Sunrise: the chunks of the saved tickets did not load");
                 return;
             }
-            self.server_update_world();
-            self.server.streaming.wait(Duration::from_millis(5));
+            self.server_update_world(lp);
+            lp.lv.streaming.wait(Duration::from_millis(5));
         }
     }
 
-    /// Exchange the level in place with `p`.
-    fn swap_level(&mut self, p: &mut Parked) {
-        use std::mem::swap;
-        // Caches registered while this level was in place must re-check once it is parked.
-        self.common
-            .world
-            .capability_generations
-            .invalidate_all_listeners();
-        swap(&mut self.common.world, &mut p.world);
-        // The carrier first-use gate belongs to the world, not the
-        // level: a level swap keeps it.
-        self.common.world.carrier_data_existed_at_open = p.world.carrier_data_existed_at_open;
-        swap(&mut self.server.streaming, &mut p.streaming);
-        self.common.end.swap_level(&mut p.end);
-        self.share_spawn_conditions();
-        swap(&mut self.server.save.0, &mut p.save);
-        swap(&mut self.common.block_ticks, &mut p.block_ticks);
-        swap(&mut self.server.tick_chunks, &mut p.tick_chunks);
-        swap(&mut self.server.chunk_ticking, &mut p.chunk_ticking);
-        swap(&mut self.common.level_events, &mut p.level_events);
-        self.server.portals.swap_level(&mut p.portal_states);
-        swap(&mut self.common.entities, &mut p.entities);
-        swap(&mut self.server.others.0, &mut p.others);
-        swap(&mut self.server.hoppers, &mut p.hoppers);
-        swap(&mut self.server.knot_state, &mut p.knot_state);
-        swap(&mut self.common.persist, &mut p.persist);
-        swap(&mut self.server.lectern_pulses, &mut p.lectern_pulses);
-        swap(&mut self.server.lid_openers, &mut p.lid_openers);
-        swap(
-            &mut self.server.lid_opener_entities,
-            &mut p.lid_opener_entities,
-        );
-        swap(&mut self.server.lan_events, &mut p.lan_events);
-        swap(&mut self.server.lan_queues, &mut p.lan_queues);
-        self.server.be_anims.swap_level(&mut p.anims);
-        self.server.raiding.0.swap_level(&mut p.raiding);
-        self.server.sculk.swap_level(&mut p.sculk);
-        self.server.creaking.swap_level(&mut p.creaking);
-        swap(
-            &mut self.server.chunk_spawn_enemies,
-            &mut p.chunk_spawn_enemies,
-        );
-        swap(&mut self.server.spawn_scratch, &mut p.spawn_scratch);
-        swap(&mut self.common.border, &mut p.border);
-    }
-
-    /// Swap the level in place without publishing the one just left.
-    fn replace_level(&mut self, target: Dim, p: &mut Parked) -> Dim {
-        p.world.game_time = self.common.world.game_time;
-        // The level's day time is its default clock's; a level without one follows the
-        // Overworld's.
-        let clock = self.common.level_clock_name(target);
-        p.world.day_time = self.common.switch_clock(&clock);
-        p.world.end_clock = self.common.world.end_clock;
-        p.world
-            .weather
-            .copy_parameters_from(self.common.world.weather);
-        // The game rules and the difficulty are the server's, not a
-        // level's: natural regeneration holds in every dimension.
-        p.world.health_rules = self.common.world.health_rules;
-        // The sculk tables' watched blocks are built once per game.
-        p.world.watched = std::mem::take(&mut self.common.world.watched);
-        self.swap_level(p);
-        // The tracked entities go with their level: a level's moves, read before its tick
-        // describes its entities again, would otherwise meet the last level's (a move
-        // missed the boat under a player while anyone was in another dimension).
-        if let Some(h) = self.server.lan.as_mut() {
-            std::mem::swap(&mut h.states, &mut p.lan_states);
-        }
-        std::mem::replace(&mut self.common.dim, target)
-    }
-
-    /// Activate the target level and park the previous one while keeping shared clocks and weather parameters.
-    pub fn enter_level(&mut self, target: Dim) -> Result<()> {
-        // A client holds no levels.
-        if self.common.options.execution_role.is_client() {
-            return Ok(());
-        }
-        if target != self.common.dim {
-            let (mut p, opened) = match self.server.levels.0.parked.remove(&target) {
-                Some(p) => (p, false),
-                None => (self.open_runtime_level(target)?, true),
-            };
-            let left = self.replace_level(target, &mut p);
-            self.server.levels.0.parked.insert(left, p);
-            if opened {
-                self.server.streaming.radius =
-                    sunrise_gameplay_common::game::streaming_radius::streaming_radius_for(
-                        self.server.settings.render_distance,
-                        None,
-                    );
-                // ServerLevel's constructor reads the level's raids.
-                self.read_raids();
-                self.native_level_opened(target);
-                self.validate_mod_chunk_tickets(target);
-            }
-        }
-        if let Some(h) = self.server.lan.as_mut() {
-            h.hub.set_dimension(target.id());
-        }
-        self.sync_hub_clocks();
-        Ok(())
-    }
-
-    /// Follow the direct mount of a travelling player through complete source objects.
-    /// A later player in the same travelling stack finds no source root: the first
-    /// arrival already moved it, keeping every id that the guests' mounts name.
-    pub(in crate::game::server_side) fn parked_vehicle_root(
+    /// The clock a level of `dim` follows: its dimension type's default clock, or a refusal for a clock the layout lacks.
+    pub(in crate::game) fn try_clock_of_dim(
         &self,
-        from: Dim,
-        mut id: u32,
-    ) -> Option<u32> {
-        let p = self.server.levels.0.parked.get(&from)?;
-        for _ in 0..=p.entities.mobs.len() + p.persist.off_level.len() + 1 {
-            let mob = p
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == id)
-                .or_else(|| p.persist.off_level.get(&id).and_then(OffLevel::as_mob))
-                .filter(|m| !m.removed);
-            if let Some(parent) = mob.and_then(|m| m.extra.mount) {
-                id = parent;
-                continue;
-            }
-            let present = mob.is_some()
-                || p.entities.boats.iter().any(|b| b.core.id == id)
-                || p.entities.carts.iter().any(|c| c.core.id == id);
-            let removed = p
-                .persist
-                .removals
-                .iter()
-                .chain(p.persist.destroying_vehicles.iter())
-                .any(|target| {
-                    matches!(
-                        target, Target::Mob(n) | Target::Boat(n) | Target::Cart(n) if *n == id
-                    )
-                });
-            return (present && !removed).then_some(id);
-        }
-        None
+        dim: Dim,
+    ) -> Result<sunrise_gameplay_common::game::clocks::ClockId> {
+        let default = self.common.dimension_type_of(dim).default_clock.clone();
+        self.common
+            .ui
+            .clocks
+            .clock_for(default.as_deref())
+            .map_err(|_| format!("{} follows a clock the world does not have", dim.id()).into())
     }
 
-    /// Move the source tree's object memory and take its Mob descendants in
-    /// canonical postorder. The caller owns the extracted root and admits it last.
-    /// Transfer removal preserves lifetimes; residency is decided in the destination.
-    pub(in crate::game::server_side) fn move_entity_memory(
+    /// The hub clock sync's inputs for the level in place (T1 #4).
+    fn clock_sync_mark(&self, lp: &ServerTurn) -> ClockSyncMark {
+        ClockSyncMark {
+            level: LevelKey::of(&lp.common.lv),
+            clocks: self.common.ui.clocks.epoch(),
+            advancing: self
+                .common
+                .ui
+                .rules
+                .bool_at(sunrise_game_data::gamerules::vanilla::ADVANCE_TIME),
+            wire: self
+                .server
+                .lan
+                .as_ref()
+                .map(|host| host.hub.sync_generation()),
+        }
+    }
+
+    /// Shared scope body for the exact entries; callers ran `LevelLocator::check` first.
+    fn run_in_slot<R>(
         &mut self,
-        from: Dim,
-        root: u32,
-    ) -> Vec<Mob> {
-        let Some(p) = self.server.levels.0.parked.get_mut(&from) else {
-            return Vec::new();
+        lp: &mut ServerTurn,
+        slot: LevelSlotId,
+        f: impl FnOnce(&mut Self, &mut ServerTurn) -> R,
+    ) -> std::result::Result<R, NotEntered> {
+        let token = self.server.levels.0.begin(slot)?;
+        self.server.levels.0.swap_in(&token, lp);
+        let guard = LevelGuard {
+            game: self,
+            lp,
+            token: Some(token),
         };
-        let mut edges: Vec<_> = p
-            .entities
-            .mobs
-            .iter()
-            .chain(p.persist.off_level.values().filter_map(OffLevel::as_mob))
-            .filter(|mob| !mob.removed)
-            .map(|mob| (mob.extra.mount, mob.extra.vehicle_order, mob.core.id))
-            .collect();
-        edges.sort_by_key(|&(_, order, id)| (order, id));
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (parent, _, id) in edges {
-            if let Some(parent) = parent {
-                children.entry(parent).or_default().push(id);
+        let value = f(&mut *guard.game, &mut *guard.lp);
+        drop(guard);
+        Ok(value)
+    }
+
+    /// The installed level as the active level-tick frame, at the current depth.
+    fn run_installed_level_tick<R>(
+        &mut self,
+        lp: &mut ServerTurn,
+        f: impl FnOnce(&mut Self, &mut ServerTurn) -> R,
+    ) -> R {
+        let levels = &mut self.server.levels.0;
+        let prev = levels.level_tick_depth;
+        levels.level_tick_depth = Some(levels.depth);
+        let guard = LevelTickDepthGuard { game: self, prev };
+        let value = f(&mut *guard.game, lp);
+        drop(guard);
+        value
+    }
+
+    /// `run_in_slot` whose entered frame is the active level-tick frame.
+    fn run_in_slot_level_tick<R>(
+        &mut self,
+        lp: &mut ServerTurn,
+        slot: LevelSlotId,
+        f: impl FnOnce(&mut Self, &mut ServerTurn) -> R,
+    ) -> std::result::Result<R, NotEntered> {
+        let mut token = self.server.levels.0.begin(slot)?;
+        token.as_level_tick = true;
+        self.server.levels.0.swap_in(&token, lp);
+        let guard = LevelGuard {
+            game: self,
+            lp,
+            token: Some(token),
+        };
+        let value = f(&mut *guard.game, &mut *guard.lp);
+        drop(guard);
+        Ok(value)
+    }
+
+    /// The hooks a newly opened level runs once, with it as the turn's level.
+    fn level_opened(&mut self, lp: &mut ServerTurn, dim: Dim) {
+        self.share_spawn_conditions(lp);
+        lp.lv.streaming.radius =
+            sunrise_gameplay_common::game::streaming_radius::streaming_radius_for(
+                self.server.settings.render_distance,
+                None,
+            );
+        // ServerLevel's constructor reads the level's raids.
+        self.read_raids(lp);
+        self.native_level_opened(lp, dim);
+        self.validate_mod_chunk_tickets(lp, dim);
+    }
+
+    /// The one creation path: a live level is returned, a vacant one opened, anything else refused.
+    pub(in crate::game) fn admit_level(
+        &mut self,
+        lp: &mut ServerTurn,
+        choice: super::admission::LevelChoice,
+    ) -> std::result::Result<LevelId, EnterFailure> {
+        match self.admit_existing(lp, choice.dim())? {
+            Some(id) => Ok(id),
+            None => LevelLifecycle::open(self, lp, choice),
+        }
+    }
+
+    /// The registry half of admission: `Some` for a live level, `None` for a vacant `dim`, or why it is refused.
+    fn admit_existing(
+        &self,
+        lp: &ServerTurn,
+        dim: Dim,
+    ) -> std::result::Result<Option<LevelId>, NotEntered> {
+        if self.common.options.execution_role.is_client() {
+            return Err(NotEntered::ClientRole);
+        }
+        let levels = &self.server.levels.0;
+        if levels.poisoned.is_some() {
+            return Err(NotEntered::Poisoned);
+        }
+        if !levels.holds_turn(lp) {
+            return Err(NotEntered::Stale);
+        }
+        let Some(slot) = levels.slot(dim).and_then(|id| levels.live(id)) else {
+            return Ok(None);
+        };
+        match &slot.state {
+            SlotState::Vacant { .. } => Ok(None),
+            SlotState::Shell { .. } => Err(NotEntered::ShellLevel),
+            SlotState::Faulted { .. } => Err(NotEntered::Faulted),
+            SlotState::Home { life, .. } | SlotState::InTurn { life, .. } => {
+                levels.admits(life)?;
+                LevelId::loaded(lp, self, dim)
+                    .map(Some)
+                    .ok_or(NotEntered::Stale)
             }
         }
-        let mut pending = vec![(root, false)];
-        let mut seen = std::collections::HashSet::new();
-        let mut ordered = Vec::new();
-        while let Some((id, done)) = pending.pop() {
-            if done {
-                ordered.push(id);
-            } else if seen.insert(id) {
-                pending.push((id, true));
-                if let Some(riders) = children.get(&id) {
-                    pending.extend(riders.iter().rev().map(|&rider| (rider, false)));
+    }
+
+    /// `LevelLifecycle::open` for a dimension whose slot is vacant.
+    pub(in crate::game) fn open_admitted(
+        &mut self,
+        lp: &mut ServerTurn,
+        dim: Dim,
+    ) -> std::result::Result<LevelId, EnterFailure> {
+        if self.admit_existing(lp, dim)?.is_some() {
+            return Err(EnterFailure::Refused(NotEntered::Stale));
+        }
+        let record = self
+            .open_runtime_level(lp, dim)
+            .map_err(EnterFailure::Open)?;
+        let (minted, row) = self
+            .mint_and_stage(record, LifePhase::Opening)
+            .map_err(EnterFailure::Open)?;
+        let (slot, life) = match self.server.levels.0.insert_minted(minted) {
+            Ok(inserted) => inserted,
+            Err(refused) => {
+                let why = refused.why();
+                drop(refused);
+                self.quarantine_hub_row(row);
+                return Err(EnterFailure::Open(why.into()));
+            }
+        };
+        let key = life.key;
+        let previous = self
+            .server
+            .levels
+            .0
+            .grant_ticket(key.instance, EntryTicket::Opening);
+        let setup = {
+            let ticket = TicketGuard {
+                game: self,
+                previous,
+            };
+            let game = &mut *ticket.game;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                game.run_in_slot(lp, slot, |g, lp| g.level_opened(lp, dim))
+            }))
+        };
+        match setup {
+            Ok(Ok(())) => {
+                if let Err(why) = self.publish_open(&life, row) {
+                    self.fault_open(key, row, why);
+                    return Err(EnterFailure::Refused(NotEntered::Faulted));
+                }
+                LevelId::loaded(lp, self, dim).ok_or(EnterFailure::Refused(NotEntered::Stale))
+            }
+            Ok(Err(why)) => {
+                self.fault_open(key, row, why.to_string());
+                Err(EnterFailure::Refused(why))
+            }
+            Err(payload) => {
+                self.fault_open(key, row, panic_text(payload.as_ref()));
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
+    /// Fixtures: the level `choice` names, admitted or opened; any refusal fails the test.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_admit(
+        &mut self,
+        lp: &mut ServerTurn,
+        choice: super::admission::LevelChoice,
+    ) -> LevelId {
+        let dim = choice.dim();
+        self.admit_level(lp, choice)
+            .unwrap_or_else(|why| panic!("fixture level {} not admitted: {why}", dim.id()))
+    }
+
+    /// Fixtures: admits `dim` through `LevelChoice::fixture(dim)`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_admit_dim(&mut self, lp: &mut ServerTurn, dim: Dim) -> LevelId {
+        self.test_admit(lp, super::admission::LevelChoice::fixture(dim))
+    }
+
+    /// Fixtures: closes the parked level `id` through the lifecycle.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_close(
+        &mut self,
+        lp: &mut ServerTurn,
+        id: LevelId,
+    ) -> std::result::Result<(), CloseFailure> {
+        LevelLifecycle::close(self, lp, id)
+    }
+
+    /// Fixtures: evicts the parked root shell at depth 0, retiring its save.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_evict_shell(&mut self) -> std::result::Result<bool, CloseFailure> {
+        self.evict_shell()
+    }
+
+    /// Drops the parked root shell's record and retires its save; false when there is none.
+    pub(in crate::game) fn evict_shell(&mut self) -> std::result::Result<bool, CloseFailure> {
+        let Some(record) = self
+            .server
+            .levels
+            .0
+            .evict_shell()
+            .map_err(|Busy| CloseFailure::Busy)?
+        else {
+            return Ok(false);
+        };
+        let save = record.server.save.0.clone();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(record))).err();
+        let retired = self.server.session.retire_save(&save);
+        if let Some(payload) = unwound {
+            std::panic::resume_unwind(payload);
+        }
+        retired.map_err(|why| CloseFailure::Closed(why.to_string().into()))?;
+        Ok(true)
+    }
+
+    /// Depth 0 only: the outermost turn's level becomes `id`; a shell the root leaves is evicted.
+    pub(in crate::game) fn set_root_level(
+        &mut self,
+        lp: &mut ServerTurn,
+        id: LevelId,
+    ) -> std::result::Result<(), NotEntered> {
+        if self.server.levels.0.depth != 0 {
+            debug_assert_eq!(
+                self.server.levels.0.depth, 0,
+                "set_root_level called inside a level scope"
+            );
+            return Err(NotEntered::Stale);
+        }
+        if self.common.options.execution_role.is_client() {
+            return Err(NotEntered::ClientRole);
+        }
+        match level_entry::LevelLocator::check(&self.server.levels.0, lp, id)? {
+            level_entry::Located::Installed => {
+                debug_assert_eq!(self.server.levels.0.turn, Some(id.slot));
+                self.server.levels.0.root = Some(id.slot);
+            }
+            level_entry::Located::Home(slot) => {
+                self.server.levels.0.retarget(slot, lp);
+                if let Err(why) = self.evict_shell() {
+                    log::error!("the closed level did not retire: {why}");
                 }
             }
         }
-        use sunrise_sim::join_seq::{
-            JoinSeq,
-            residency::{IdentityDetails, Kind, table::MembershipRecord},
-        };
-        let mut moved = Vec::new();
-        let mut transfers = Vec::new();
-        for id in ordered {
-            p.persist.move_object_to(id, &mut self.common.persist);
-            if id == root {
-                continue;
-            }
-            if let Some(state) = p.portal_states.entities.remove(&id) {
-                self.server.portals.level.entities.insert(id, state);
-            }
-            if let Some(mut mob) = p.extract_mob_passenger_for_transfer(id) {
-                let record = std::num::NonZeroU32::new(id).map(|id| {
-                    MembershipRecord::transferred(
-                        exceptional_location(from.key(), Kind::Mob, mob.core.join),
-                        id,
-                        IdentityDetails {
-                            known_uuid: self.common.persist.uuids.get(&id.get()).copied(),
-                            subtype: mob_membership_subtype(&mob),
-                        },
-                        Some(exceptional_location(
-                            self.common.dim.key(),
-                            Kind::Mob,
-                            JoinSeq::UNJOINED,
-                        )),
-                    )
-                });
-                transfers.push((
-                    id,
-                    ExceptionalMembership::publish(p.persist.membership_journal(), record),
-                ));
-                mob.core.join = JoinSeq::UNJOINED;
-                moved.push(mob);
-            }
-        }
-        self.common.persist.passenger_transfers.extend(transfers);
-        moved
+        Ok(())
     }
 
-    /// An already-owned body changes level, never construction identity.
-    /// `PersistentEntitySectionManager.addEntityUuid` decides its residency:
-    /// a body whose UUID an earlier arrival took is retained off-level.
-    pub(in crate::game::server_side) fn admit_transferred_object(&mut self, mut object: OffLevel) {
-        let id = match &mut object {
-            OffLevel::Mob(mob) => {
-                self.rebind_transferred_entity(mob.core.id, mob);
-                mob.core.id
-            }
-            OffLevel::Boat(boat) => {
-                self.rebind_transferred_entity(boat.core.id, boat);
-                boat.core.id
-            }
-            OffLevel::Cart(cart) => {
-                self.rebind_transferred_entity(cart.core.id, cart);
-                cart.core.id
-            }
-        };
-        self.common.journal_arrival(id);
-        let level = self.common.dim;
-        self.common.entity_attachments.move_collider(id, level);
-        if self.uuid_admission_refused(self.common.persist.uuids.get(&id).copied()) {
-            self.retain_refused_admission(id, object);
-            return;
-        }
-        match object {
-            OffLevel::Mob(mob) => self.common.entities.mobs.push(mob),
-            OffLevel::Boat(boat) => self.common.entities.boats.push(boat),
-            OffLevel::Cart(cart) => self.common.entities.carts.push(cart),
-        }
-    }
-
-    /// Far terrain for a client in `dim`: the level in place may be another
-    /// one, the server ticking its levels in turn.
-    pub(in crate::game) fn lod_source_in(
-        &self,
-        dim: Dim,
-    ) -> Option<Arc<dyn sunrise_level::chunk_streamer::LodSource>> {
-        if dim == self.common.dim {
-            return Some(self.server.streaming.lod_source());
-        }
-        let parked = self.server.levels.0.parked.get(&dim)?;
-        Some(parked.streaming.lod_source())
-    }
-
-    /// Put `dim`'s level in place for a command whose source is there
-    /// (`execute in`, `execute at` a player in another level), opening it if
-    /// nobody is in it; returns the level to put back afterwards. Only a
-    /// server holds other levels.
-    pub fn enter_command_level(&mut self, dim: Dim) -> Option<Dim> {
-        if self.common.options.execution_role.is_client() || dim == self.common.dim {
-            return None;
-        }
-        let back = self.common.dim;
-        match self.enter_level(dim) {
-            Ok(()) => Some(back),
-            Err(e) => {
-                log::error!("could not open {}: {e}", dim.id());
-                None
-            }
-        }
-    }
-
-    /// Run an action with `dim` in place, then restore the caller's level.
-    /// Transactions and entity admission consult the level in place during the action.
-    pub(super) fn with_level_in_place<R>(
+    /// Fixtures: make `dim` the root level at depth 0, admitting it; a no-op on a client.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_root_dim(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         dim: Dim,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> Option<R> {
-        if dim == self.dim {
-            return Some(f(self));
+    ) -> Result<()> {
+        if self.common.options.execution_role.is_client() {
+            return Ok(());
         }
-        let back = self.enter_command_level(dim)?;
-        let result = f(self);
-        self.enter_command_level(back);
-        Some(result)
+        let id = self.test_admit(lp, super::admission::LevelChoice::fixture(dim));
+        self.set_root_level(lp, id)?;
+        Ok(())
     }
 
-    /// Tick shared functions before levels, then player connections, between the server tick hooks.
-    pub fn tick_server(&mut self, paused: bool) -> Result<()> {
+    pub fn tick_server(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        paused: bool,
+    ) -> Result<()> {
         let rng_tick = crate::rng_count::begin_tick();
-        let result = self.with_residency_tick(|game| game.tick_server_body(paused));
+        let holding = sunrise_sim::lan::Holding::start();
+        let result = self.tick_server_body(lp, paused);
+        if self.server.lan.is_some() {
+            sunrise_level::spans::time("lan_handoff", || drop(holding));
+        } else {
+            drop(holding);
+        }
+        self.assert_at_rest(lp);
         if result.is_ok() {
             rng_tick.publish();
         }
         result
     }
 
-    fn tick_server_body(&mut self, paused: bool) -> Result<()> {
+    fn tick_server_body(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        paused: bool,
+    ) -> Result<()> {
         #[cfg(feature = "net-trace")]
         if let Some(host) = self.server.lan.as_ref() {
             host.hub
                 .lan
                 .shared
-                .set_capture_tick(self.common.world.game_time);
+                .set_capture_tick(self.common.level_data.game_time);
         }
         // A panic something caught left a game that carried on: its record ends with the tick.
-        self.server.interrupted_turns.clear();
+        self.server.players.clear_faults();
         // `tickRateManager.tick()` once per server tick, before any level
         // (each `ServerLevel.tick` only reads `runsNormally`), and the native
         // `ServerTickStart` before that level work (NeoForge's
@@ -1709,12 +3573,12 @@ impl crate::game::ServerGame<'_> {
             if let Some(report) = self.common.clock.take_sprint_report() {
                 // ServerTickRateManager.finishTickSprint: the server's sendSuccess.
                 self.server.console_broadcast = Some(true);
-                self.sprint_report(&report);
+                self.sprint_report(lp, &report);
                 self.server.console_broadcast = None;
                 self.send_admin_feedback();
                 self.server.admin_feedback.clear();
                 // Then onTickRateChanged, its mods outside the server's broadcast.
-                self.on_tick_rate_changed();
+                self.on_tick_rate_changed(lp);
             }
             Some(self.common.clock.tick_world_runs())
         } else {
@@ -1722,62 +3586,72 @@ impl crate::game::ServerGame<'_> {
         };
         let server = self.server.serving.is_some() || self.common.options.dedicated.is_some();
         if server {
-            self.run_requested_saves();
+            self.run_requested_saves(lp);
         }
         // A config edited while the server is paused (empty) still reloads.
         // The parts outside every level get spans of their own, so that a slow
         // tick's line and `sunrise-report` say when a mod's tick hook took it.
         if server {
             let _span = sunrise_level::spans::guard("mod_configs_poll");
-            self.native_configs_poll();
+            self.native_configs_poll(lp);
         }
         if let Some(running) = running
             && server
         {
             let _span = sunrise_level::spans::guard("mods_server_tick_start");
-            self.native_lifecycle_server_tick_start(running);
+            self.native_lifecycle_server_tick_start(lp, running);
+        }
+        self.sync_local_player_ticket_seat(lp);
+        if self.server.lan.is_some() {
+            let ingress_dim = self
+                .level_creation_order(lp)
+                .first()
+                .copied()
+                .unwrap_or_else(|| lp.common.lv.dim());
+            if let Some(id) = LevelId::loaded(lp, self, ingress_dim) {
+                let _ = self.run_in_level(lp, id, |g, lp| {
+                    sunrise_level::spans::time("tick_lan_ingress", || g.tick_lan_ingress(lp));
+                });
+            } else {
+                sunrise_level::spans::time("tick_lan_ingress", || self.tick_lan_ingress(lp));
+            }
         }
         if running == Some(true) {
-            span("tick_functions", || self.tick_functions());
+            span("tick_functions", || self.tick_functions(lp));
         }
         let observe_level = running.is_some()
             && (self.server.serving.is_some() || self.common.options.dedicated.is_some());
-        let dimensions = self.level_creation_order().to_vec();
+        let mut dimensions = std::mem::take(&mut self.server.levels.0.tick_dimensions);
+        dimensions.clear();
+        dimensions.extend_from_slice(&self.level_creation_order(lp));
         let mut order = std::mem::take(&mut self.server.levels.0.tick_order);
-        self.select_tick_levels(&mut order);
+        self.select_tick_levels(lp, &mut order);
         let n = order.len();
         let mut result = Ok(());
         for phase in server_tick_phases(&dimensions, &order) {
             if let ServerTickPhase::IdleLevel(dim) = phase {
                 if let Some(runs) = running {
-                    self.count_fight_empty_time(dim, runs);
+                    self.count_fight_empty_time(lp, dim, runs);
                 }
                 if running == Some(true) {
-                    self.tick_level_environment(dim);
+                    self.tick_level_environment(lp, dim);
                     // ServerLevel.tick: the fight still ticks while `emptyTime < 300`.
-                    self.tick_idle_fight(dim);
+                    self.tick_idle_fight(lp, dim);
                 }
                 continue;
             }
             let ServerTickPhase::Level(k, dim) = phase else {
                 if running.is_some() && self.server.lan.is_some() {
-                    let holding = sunrise_sim::lan::Holding::start();
                     result = sunrise_level::spans::time("lan_guest_connections", || {
                         crate::rng_count::in_consumer(
                             crate::rng_count::Consumer::LanGuestConnections,
-                            || self.tick_guest_connections(true),
+                            || self.tick_guest_connections(lp, true),
                         )
                     });
                     if result.is_ok()
                         && let Some(host) = self.server.lan.as_mut()
                     {
                         sunrise_level::spans::time("lan_end_tick", || host.hub.end_tick());
-                    }
-                    drop(holding);
-                    if let Some(host) = self.server.lan.as_ref() {
-                        sunrise_level::spans::time("lan_handoff", || {
-                            sunrise_sim::lan::flush_all(host.hub.guests.iter().map(|g| &g.sender));
-                        });
                     }
                 }
                 break;
@@ -1796,136 +3670,141 @@ impl crate::game::ServerGame<'_> {
                 Dim::End => "level_the_end",
                 Dim::Extra(_) => "level_extra",
             });
-            if let Err(e) = self.enter_level(dim) {
-                result = Err(e);
+            let Some(id) = LevelId::loaded(lp, self, dim) else {
+                result = Err(format!("{} is not open", dim.id()).into());
                 break;
-            }
-            if let Some(runs) = running {
-                self.count_fight_empty_time(dim, runs);
-            }
-            self.server.level_pass = Pass {
-                first: k == 0,
-                last: k + 1 == n,
-                running,
-                packets_drained: false,
             };
-            if observe_level && let Some(level) = self.level(dim.id()) {
-                self.native_level_tick_pre(level);
-            }
-            // ServerChunkCache.tick's purge, before the update that may unload the columns.
-            if running == Some(true) {
-                self.server.streaming.purge_unknown_tickets();
-            }
-            sunrise_level::spans::time("dedicated_streaming", || {
-                self.update_dedicated_streaming();
-            });
-            self.tick_spawn_tickets(running == Some(true), true);
-            sunrise_level::spans::time("update_world", || self.server_update_world());
-            // The end of ServerChunkCache.tick, after its unloads: `clearCache`. A paused or held
-            // server ticks no level.
-            if running.is_some() {
-                self.server.streaming.clear_full_lookups();
-            }
-            let tick_span = sunrise_level::spans::guard("level_tick");
-            // This level's moving colliders, solid to its movers for this tick only.
-            let colliders = self.placed_moving_colliders();
-            let parts = self.common.collision_parts();
-            let history = self
-                .collider_history(&colliders)
-                .map(sunrise_world::moving_colliders::HistoryScope::enter);
-            result = {
-                let _scope = sunrise_world::moving_colliders::Scope::enter_level(
-                    self.collider_level(),
-                    colliders.clone(),
-                );
-                sunrise_sim::block_contact::in_level(
-                    self.common.tick,
-                    (self.server.serving.is_some() || self.common.options.dedicated.is_some())
-                        .then_some(dim.id()),
-                    || {
-                        if paused {
-                            self.tick_lan(true);
-                            Ok(())
-                        } else if k == 0 {
-                            self.tick_server_first(running.unwrap_or(false))
-                        } else {
-                            let running = running.unwrap_or_else(|| self.common.clock.world_runs());
-                            if running {
-                                self.tick_level_environment(dim);
+            let pass = self.run_level_tick(lp, id, |g, lp| -> Result<()> {
+                g.share_spawn_conditions(lp);
+                let mark = g.clock_sync_mark(lp);
+                if g.server.levels.0.clock_synced != Some(mark) {
+                    g.sync_hub_clocks(lp);
+                    g.server.levels.0.clock_synced = Some(mark);
+                }
+                if let Some(runs) = running {
+                    g.count_fight_empty_time(lp, dim, runs);
+                }
+                g.server.level_pass = Pass {
+                    first: k == 0,
+                    last: k + 1 == n,
+                    running,
+                };
+                if observe_level && let Some(level) = g.level(lp, dim.id()) {
+                    g.native_level_tick_pre(lp, level);
+                }
+                // ServerChunkCache.tick's purge, before the update that may unload the columns.
+                if running == Some(true) {
+                    lp.lv.streaming.purge_unknown_tickets();
+                }
+                sunrise_level::spans::time("dedicated_streaming", || {
+                    g.update_dedicated_streaming(lp);
+                });
+                g.tick_spawn_tickets(lp, running == Some(true), true);
+                sunrise_level::spans::time("update_world", || g.server_update_world(lp));
+                // The end of ServerChunkCache.tick, after its unloads: `clearCache`.
+                if running.is_some() {
+                    lp.lv.streaming.clear_full_lookups();
+                }
+                let tick_span = sunrise_level::spans::guard("level_tick");
+                // This level's moving colliders, solid to its movers for this tick only.
+                let colliders = g.placed_moving_colliders(lp);
+                let parts = g.common.collision_parts(&lp.common);
+                let history = g
+                    .collider_history(lp, &colliders)
+                    .map(sunrise_world::moving_colliders::HistoryScope::enter);
+                let tick_result = {
+                    let _scope = sunrise_world::moving_colliders::Scope::enter_level(
+                        g.collider_level(lp),
+                        colliders.clone(),
+                    );
+                    sunrise_sim::block_contact::in_level(
+                        g.common.tick,
+                        (g.server.serving.is_some() || g.common.options.dedicated.is_some())
+                            .then_some(dim.id()),
+                        || {
+                            if paused {
+                                g.tick_lan(lp, true);
+                                Ok(())
+                            } else if k == 0 {
+                                g.tick_server_first(lp, running.unwrap_or(false))
+                            } else {
+                                let running =
+                                    running.unwrap_or_else(|| g.common.clock.world_runs());
+                                if running {
+                                    g.tick_level_environment(lp, dim);
+                                }
+                                // ClientLevel.tick: the sky flash fades in a frozen level too.
+                                g.tick_weather_effects();
+                                g.tick_world(lp, running)
                             }
-                            // ClientLevel.tick: the sky flash fades in a frozen level too.
-                            self.tick_weather_effects();
-                            self.tick_world(running)
-                        }
-                    },
-                )
-            };
-            drop(history);
-            // Then the bodies standing on a collider that moved are carried with it.
-            if result.is_ok() && !paused {
-                sunrise_sim::block_contact::in_level(
-                    self.common.tick,
-                    (self.server.serving.is_some() || self.common.options.dedicated.is_some())
-                        .then_some(dim.id()),
-                    || self.carry_pass(&colliders),
-                );
-            }
-            drop(parts);
-            drop(tick_span);
-            self.drain_entity_inside();
-            if result.is_err() {
-                break;
-            }
-            if observe_level && let Some(level) = self.level(dim.id()) {
-                self.native_level_tick_post(level);
-            }
-            #[cfg(feature = "state-digest")]
-            self.state_digest_tick(dim, running);
-            sunrise_level::spans::time("server_debug", || self.publish_server_debug(dim));
-            // An entity that crossed into a level that already ticked this
-            // server tick is in it when the tick ends (`addDuringTeleport`).
-            if running == Some(true) {
-                let _span = sunrise_level::spans::guard("late_portal_arrivals");
-                let moved = self.land_arrivals_in_earlier_levels(&order[..k]);
-                if moved && k + 1 < n {
-                    result = self.enter_level(dim);
-                    if result.is_err() {
-                        break;
-                    }
+                        },
+                    )
+                };
+                drop(history);
+                // Then the bodies standing on a collider that moved are carried with it.
+                if tick_result.is_ok() && !paused {
+                    sunrise_sim::block_contact::in_level(
+                        g.common.tick,
+                        (g.server.serving.is_some() || g.common.options.dedicated.is_some())
+                            .then_some(dim.id()),
+                        || g.carry_pass(lp, &colliders),
+                    );
+                }
+                drop(parts);
+                drop(tick_span);
+                g.drain_entity_inside(lp);
+                tick_result?;
+                if observe_level && let Some(level) = g.level(lp, dim.id()) {
+                    g.native_level_tick_post(lp, level);
+                }
+                #[cfg(feature = "state-digest")]
+                g.state_digest_tick(lp, dim, running);
+                sunrise_level::spans::time("server_debug", || g.publish_server_debug(lp, dim));
+                // An entity that crossed into an earlier level lands before the tick ends (`addDuringTeleport`).
+                if running == Some(true) {
+                    let _span = sunrise_level::spans::guard("late_portal_arrivals");
+                    g.land_arrivals_in_earlier_levels(lp, &order[..k]);
+                }
+                Ok(())
+            });
+            match pass {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    result = Err(e);
+                    break;
+                }
+                Err(why) => {
+                    result = Err(why.into());
+                    break;
                 }
             }
         }
-        // Vanilla ticks the chunk source of every level, ticked here or not: the levels left
-        // parked purge their tickets and forget their recent lookups too.
+        // Vanilla ticks the chunk source of every level, ticked here or not.
         if running.is_some() {
             self.server
                 .levels
                 .0
-                .tick_parked_chunk_caches(running == Some(true), |dim| !order.contains(&dim));
+                .tick_parked_chunk_caches(lp, running == Some(true), |dim| !order.contains(&dim));
         }
         // Levels held only by loading tickets: stream them without running the world tick.
         if result.is_ok() {
-            result = self.run_view_passes(&order, running == Some(true));
+            result = self.run_view_passes(lp, &order, running == Some(true));
         }
         if result.is_ok() {
-            self.update_parked_light(&order);
-        }
-        if let Some(&first) = order.first()
-            && self.common.dim != first
-        {
-            let _ = self.enter_level(first);
+            self.update_parked_light(lp, &order);
         }
         self.server.levels.0.tick_order = order;
+        self.server.levels.0.tick_dimensions = dimensions;
         self.server.level_pass = Pass::default();
         if result.is_err() {
             self.common.native_lifecycle.cancel_server_tick();
         }
         result?;
         // The levels mods asked to open or close: now that no level is in the middle of a tick.
-        self.apply_runtime_levels();
+        self.apply_runtime_levels(lp);
         let evicted = if should_run_idle_maintenance(paused) {
             let _span = sunrise_level::spans::guard("evict_idle_levels");
-            self.evict_idle_levels()
+            self.evict_idle_levels(lp)
         } else {
             Ok(())
         };
@@ -1937,45 +3816,51 @@ impl crate::game::ServerGame<'_> {
         // the `?` above) never reaches this site.
         {
             let _span = sunrise_level::spans::guard("mods_server_tick_end");
-            self.native_lifecycle_server_tick_end(paused);
+            self.native_lifecycle_server_tick_end(lp, paused);
         }
         Ok(())
     }
 
     /// `tick_server` as a server thread runs it, timed whenever spans are on.
-    pub(in crate::game::server_side) fn tick_server_timed(&mut self, paused: bool) -> Result<()> {
-        self.tick_server_spans(paused, |_| {}).map(|_| ())
+    pub(in crate::game::server_side) fn tick_server_timed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        paused: bool,
+    ) -> Result<()> {
+        self.tick_server_spans(lp, paused, |_| {}).map(|_| ())
     }
 
     /// Return the time in `tick_server` itself, and hand its detailed timing to `record`
     /// while spans are on. The recording and thread-work bookkeeping are outside that time.
     pub fn tick_server_spans(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         paused: bool,
         record: impl FnOnce(TickTiming),
     ) -> Result<Duration> {
         let started = Instant::now();
         sunrise_threads::work::tick_start();
-        let result = self.tick_server_recorded(paused, record);
+        let result = self.tick_server_recorded(lp, paused, record);
         sunrise_threads::work::tick_end(started.elapsed().as_nanos() as u64);
         result
     }
 
     fn tick_server_recorded(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         paused: bool,
         record: impl FnOnce(TickTiming),
     ) -> Result<Duration> {
         if self.common.options.spikes.is_none() && !sunrise_level::spans::recording_here() {
             let started = Instant::now();
-            self.tick_server(paused)?;
+            self.tick_server(lp, paused)?;
             return Ok(started.elapsed());
         }
         // Discard between-tick work (such as the chunk pump) before timing this tick.
         sunrise_level::spans::take_raw();
         let cpu = sunrise_level::spans::thread_cpu();
         let started = Instant::now();
-        let result = self.tick_server(paused);
+        let result = self.tick_server(lp, paused);
         let method = started.elapsed();
         let wall = method.as_secs_f32() * 1000.0;
         let cpu = sunrise_level::spans::thread_cpu()
@@ -1990,7 +3875,8 @@ impl crate::game::ServerGame<'_> {
             && !notes.is_empty()
         {
             log::info!(
-                "Sunrise: {wall:.1} ms tick was busy with: {}",
+                "Sunrise: {} ms tick was busy with: {}",
+                sunrise_core::java_number::format_fixed(f64::from(wall), 1),
                 slowest_steps(&notes)
             );
         }
@@ -2010,6 +3896,16 @@ impl crate::game::ServerGame<'_> {
     /// workers or slept (`MinecraftServer.waitForTasks`'s idle time).
     pub(in crate::game::server_side) fn wait_for_next_server_tick(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        next: &mut Instant,
+        paused: bool,
+    ) -> (Option<Duration>, Duration) {
+        self.wait_for_next_server_tick_with::<false>(lp, next, paused)
+    }
+
+    pub(in crate::game::server_side) fn wait_for_next_server_tick_with<const CAPTURE_PUMP: bool>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         next: &mut Instant,
         paused: bool,
     ) -> (Option<Duration>, Duration) {
@@ -2021,56 +3917,9 @@ impl crate::game::ServerGame<'_> {
         }
         *next += self.common.clock.tick_duration();
         if *next > now {
-            // The chunks loading (the players', force-loaded ones, a
-            // `/pregen` task) keep the workers fed until the next tick.
-            idle = self.pump_chunks(*next, paused);
-            // Integrated servers also service window `OwnerRequest`s while idle
-            // between ticks (`MinecraftServer.waitUntilNextTick`), so synchronous
-            // queries (`StatusExtras`, publish/unpublish, control ops) do not
-            // stall the client frame for up to a full 50 ms server tick.
-            loop {
-                let now = Instant::now();
-                if now >= *next {
-                    break;
-                }
-                let remaining = *next - now;
-                let received = match &self.server.serving {
-                    Some(serving) => {
-                        if serving
-                            .flags
-                            .stop
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            break;
-                        }
-                        serving.tasks.recv_timeout(remaining)
-                    }
-                    None => {
-                        std::thread::sleep(remaining);
-                        idle += now.elapsed();
-                        break;
-                    }
-                };
-                match received {
-                    Ok(request) => {
-                        idle += now.elapsed();
-                        self.serve_owner_request(request);
-                        self.apply_publish();
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        idle += now.elapsed();
-                        break;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        let now2 = Instant::now();
-                        if *next > now2 {
-                            std::thread::sleep(*next - now2);
-                        }
-                        idle += now.elapsed();
-                        break;
-                    }
-                }
-            }
+            // The chunks loading (the players', force-loaded ones, a `/pregen` task) keep the workers fed until the next tick.
+            idle = self.pump_chunks::<CAPTURE_PUMP>(lp, *next, paused)
+                + self.wait_until_next_tick_idle(lp, *next);
         } else if now - *next > Duration::from_secs(2) {
             let behind = now - *next;
             *next = now;
@@ -2079,17 +3928,70 @@ impl crate::game::ServerGame<'_> {
         (None, idle)
     }
 
+    fn wait_until_next_tick_idle(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        next: Instant,
+    ) -> Duration {
+        let mut idle = Duration::ZERO;
+        // Integrated servers also service window `OwnerRequest`s while idle between ticks.
+        loop {
+            let now = Instant::now();
+            if now >= next {
+                break;
+            }
+            let remaining = next - now;
+            let received = match &self.server.serving {
+                Some(serving) => {
+                    if serving
+                        .flags
+                        .stop
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        break;
+                    }
+                    serving.tasks.recv_timeout(remaining)
+                }
+                None => {
+                    std::thread::sleep(remaining);
+                    idle += now.elapsed();
+                    break;
+                }
+            };
+            match received {
+                Ok(request) => {
+                    idle += now.elapsed();
+                    self.serve_owner_request(lp, request);
+                    self.apply_publish(lp);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    idle += now.elapsed();
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let now2 = Instant::now();
+                    if next > now2 {
+                        std::thread::sleep(next - now2);
+                    }
+                    idle += now.elapsed();
+                    break;
+                }
+            }
+        }
+        idle
+    }
+
     /// The levels this server tick runs, in `MinecraftServer.levels` order
     /// (the Overworld, the Nether, the End): every level with a player in
     /// it, forced chunks or a `/pregen` task, or the Overworld while idle.
-    fn select_tick_levels(&self, dims: &mut Vec<Dim>) {
+    fn select_tick_levels(&self, lp: &crate::game::server_side::ServerTurn, dims: &mut Vec<Dim>) {
         dims.clear();
-        let order = self.level_creation_order();
+        let order = self.level_creation_order(lp);
         dims.extend(
             order
                 .iter()
                 .copied()
-                .filter(|&dim| self.should_tick_level(dim)),
+                .filter(|&dim| self.should_tick_level(lp, dim)),
         );
         if dims.is_empty() {
             dims.push(Dim::Overworld);
@@ -2097,18 +3999,18 @@ impl crate::game::ServerGame<'_> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn levels_to_tick(&self) -> Vec<Dim> {
+    pub fn levels_to_tick(&self, lp: &crate::game::server_side::ServerTurn) -> Vec<Dim> {
         let mut dims = Vec::new();
-        self.select_tick_levels(&mut dims);
+        self.select_tick_levels(lp, &mut dims);
         dims
     }
 
-    fn should_tick_level(&self, dim: Dim) -> bool {
+    fn should_tick_level(&self, lp: &crate::game::server_side::ServerTurn, dim: Dim) -> bool {
         // `/forceload`ed chunks, or a native mod's tickets.
-        let streaming = if dim == self.common.dim {
-            Some(&self.server.streaming)
+        let streaming = if dim == lp.common.lv.dim() {
+            Some(&lp.lv.streaming)
         } else {
-            self.server.levels.0.parked.get(&dim).map(|p| &p.streaming)
+            self.server.levels.0.home(dim).map(|p| &p.server.streaming)
         };
         streaming.is_some_and(|s| !s.forced.is_empty())
             || self.server.lan.as_ref().is_some_and(|h| {
@@ -2124,13 +4026,17 @@ impl crate::game::ServerGame<'_> {
             // An arrival or its portal ticket keeps the destination level active.
             || self.has_portal_arrivals(dim)
             || self.server.server_trips.iter().any(|trip| trip.spawn_destination_areas(dim).next().is_some())
-            || !self.portal_tickets_in(dim).is_empty()
+            || !self.portal_tickets_in(lp, dim).is_empty()
             // A viewed `Ticking` area (#3716), for its chunks only.
             || self.viewed_level(dim) == Some(true)
     }
 
     /// A loading-only ticket needs chunk work, not an active simulation.
-    pub(in crate::game::server_side) fn has_spawn_tickets(&self, dim: Dim) -> bool {
+    pub(in crate::game::server_side) fn has_spawn_tickets(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) -> bool {
         if self.server.lan.as_ref().is_some_and(|host| {
             host.hub
                 .lan
@@ -2141,34 +4047,34 @@ impl crate::game::ServerGame<'_> {
         }) {
             return true;
         }
-        if dim == self.common.dim {
-            self.server
-                .chunk_ticking
-                .tickets
-                .spawn_areas()
-                .next()
-                .is_some()
+        if dim == lp.common.lv.dim() {
+            lp.lv.chunk_ticking.tickets.spawn_areas().next().is_some()
         } else {
-            self.server
-                .levels
-                .0
-                .parked
-                .get(&dim)
-                .is_some_and(|p| p.chunk_ticking.tickets.spawn_areas().next().is_some())
+            self.server.levels.0.home(dim).is_some_and(|p| {
+                p.server
+                    .chunk_ticking
+                    .tickets
+                    .spawn_areas()
+                    .next()
+                    .is_some()
+            })
         }
     }
 
     /// The portal tickets of `dim`'s level (`placePortalTicket`, or saved).
-    pub(in crate::game::server_side) fn portal_tickets_in(&self, dim: Dim) -> &[PortalTicket] {
-        if dim == self.common.dim {
-            self.server.chunk_ticking.tickets.portal_tickets()
+    pub(in crate::game) fn portal_tickets_in<'a>(
+        &'a self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) -> &'a [PortalTicket] {
+        if dim == lp.common.lv.dim() {
+            lp.lv.chunk_ticking.tickets.portal_tickets()
         } else {
             self.server
                 .levels
                 .0
-                .parked
-                .get(&dim)
-                .map_or(&[], |p| p.chunk_ticking.tickets.portal_tickets())
+                .home(dim)
+                .map_or(&[], |p| p.server.chunk_ticking.tickets.portal_tickets())
         }
     }
 
@@ -2177,9 +4083,12 @@ impl crate::game::ServerGame<'_> {
     /// keeps `FULL` (level 33), so the outer block-ticking ring is a ticking
     /// chunk too; and at least the chunks its expiry waits for
     /// (`portal_ticket_can_expire`).
-    pub(in crate::game::server_side) fn portal_ticket_areas(&self) -> Vec<((i32, i32), i32)> {
+    pub(in crate::game::server_side) fn portal_ticket_areas(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Vec<((i32, i32), i32)> {
         let block_ticking = i32::from(sunrise_sim::ticket_levels::BLOCK_TICKING);
-        self.server
+        lp.lv
             .chunk_ticking
             .tickets
             .portal_tickets()
@@ -2188,32 +4097,46 @@ impl crate::game::ServerGame<'_> {
             .collect()
     }
 
-    /// Advance light jobs queued on parked levels that neither ticked nor ran a view pass
+    /// Advance light jobs queued on levels that neither ticked nor ran a view pass
     /// this server tick, without switching `self.dim` or running chunk generation/unloads.
-    pub fn update_parked_light(&mut self, ticked: &[Dim]) {
+    pub fn update_parked_light(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ticked: &[Dim],
+    ) {
         let viewed_active = self
             .server
             .lan
             .as_ref()
             .is_some_and(|h| h.hub.viewed.active());
+        let turn_dim = lp.common.lv.dim();
+        let turn_pending = !ticked.contains(&turn_dim)
+            && !(viewed_active && self.needs_view_pass(turn_dim))
+            && !lp.lv.streaming.paused
+            && lp.lv.streaming.has_pending_light(&lp.common.lv.world);
         let pending: Vec<Dim> = self
             .server
             .levels
             .0
-            .parked
-            .iter()
-            .filter_map(|(&dim, parked)| {
+            .iter_home()
+            .filter_map(|(dim, home)| {
                 (!ticked.contains(&dim)
                     && !(viewed_active && self.needs_view_pass(dim))
-                    && !parked.streaming.paused
-                    && parked.streaming.has_pending_light(&parked.world))
+                    && !home.server.streaming.paused
+                    && home.server.streaming.has_pending_light(&home.common.world))
                 .then_some(dim)
             })
             .collect();
+        if turn_pending {
+            self.ask_edited_light_emission(lp, turn_dim);
+            if lp.common.lv.dim() == turn_dim {
+                lp.lv.streaming.update_light(&mut lp.common.lv.world);
+            }
+        }
         for dim in pending {
-            self.ask_edited_light_emission(dim);
-            if let Some(parked) = self.server.levels.0.parked.get_mut(&dim) {
-                parked.streaming.update_light(&mut parked.world);
+            self.ask_edited_light_emission(lp, dim);
+            if let Some(home) = self.server.levels.0.home_mut(dim) {
+                home.server.streaming.update_light(&mut home.common.world);
             }
         }
     }
@@ -2227,7 +4150,10 @@ impl crate::game::ServerGame<'_> {
             .is_some_and(|lists| !lists.lock().unwrap().autosave)
     }
 
-    pub fn evict_idle_levels(&mut self) -> Result<()> {
+    pub fn evict_idle_levels(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> Result<()> {
         // Runtime level opens/closes are applied outside this pass. Read each parked level
         // in creation order, after previous unload listeners have had a chance to activate it.
         for index in 0..self.server.levels.0.order.len() {
@@ -2236,119 +4162,731 @@ impl crate::game::ServerGame<'_> {
             }
             let dim = self.server.levels.0.order[index];
             if dim == Dim::Overworld
-                || !self.server.levels.0.parked.get(&dim).is_some_and(|p| {
-                    (!p.world.chunks.is_empty() || !p.persist.uuids.is_empty())
-                        && !p.streaming.has_unknown_tickets()
+                || !self.server.levels.0.home(dim).is_some_and(|p| {
+                    (!p.common.world.chunks.is_empty() || !p.common.store.is_empty())
+                        && !p.server.streaming.has_unknown_tickets()
                 })
-                || self.should_tick_level(dim)
+                || self.should_tick_level(lp, dim)
                 || self.needs_view_pass(dim)
-                || self.has_spawn_tickets(dim)
+                || self.has_spawn_tickets(lp, dim)
                 || self.has_async_chunk_requests(dim)
                 || self.vehicle_waits_in(dim)
             {
                 continue;
             }
-            self.evict_idle_level_chunks(dim)?;
+            continue_past_refusals(
+                self.evict_idle_level_chunks(lp, dim),
+                format_args!("idle level {}", dim.id()),
+            )?;
         }
         Ok(())
     }
 
-    pub fn evict_idle_level_chunks(&mut self, dim: Dim) -> Result<()> {
+    pub fn evict_idle_level_chunks(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) -> Result<()> {
         if self.saving_disabled() {
             return Ok(());
         }
-        let back = self.common.dim;
-        self.enter_level(dim)?;
-        let prev_radius = self.server.streaming.radius;
-        let prev_paused = self.server.streaming.paused;
-        let prev_extra = std::mem::take(&mut self.server.streaming.extra);
-        self.server.streaming.radius = -1;
-        self.server.streaming.paused = false;
-        self.server.streaming.force_unload_sweep();
-        let evicted = self.server_update_world_with_eviction(true);
-        self.rebuild_chunk_tickets(false);
-        self.server.streaming.radius = prev_radius;
-        self.server.streaming.paused = prev_paused;
-        self.server.streaming.extra = prev_extra;
-        self.enter_level(back)?;
-        evicted
+        let Some(id) = LevelId::loaded(lp, self, dim) else {
+            return Ok(());
+        };
+        match self.run_in_level(lp, id, |g, lp| {
+            let prev_radius = lp.lv.streaming.radius;
+            let prev_paused = lp.lv.streaming.paused;
+            let prev_extra = std::mem::take(&mut lp.lv.streaming.extra);
+            lp.lv.streaming.radius = -1;
+            lp.lv.streaming.paused = false;
+            lp.lv.streaming.force_unload_sweep();
+            let evicted = g.server_update_world_with_eviction(lp, true);
+            g.rebuild_chunk_tickets(lp, false);
+            lp.lv.streaming.radius = prev_radius;
+            lp.lv.streaming.paused = prev_paused;
+            lp.lv.streaming.extra = prev_extra;
+            evicted
+        }) {
+            Ok(evicted) => evicted,
+            Err(_) => Ok(()),
+        }
     }
 
     /// Save and retire an explicitly unloaded runtime level, publishing its chunk and level unloads.
-    pub fn close_parked_level(&mut self, dim: Dim) -> Result<()> {
+    pub fn close_parked_level(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) -> std::result::Result<(), CloseFailure> {
+        self.close_parked_level_then(lp, dim, |_| {})
+    }
+
+    /// As `close_parked_level`; `then` runs once the close is committed and its save retired, even if a destructor panicked.
+    pub(in crate::game) fn close_parked_level_then(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dim: Dim,
+        then: impl FnOnce(&mut Self),
+    ) -> std::result::Result<(), CloseFailure> {
         debug_assert!(
             !dim.is_builtin(),
             "built-in levels stay open until server shutdown"
         );
-        let back = self.common.dim;
-        self.enter_level(dim)?;
-        // Vanilla saves the level's chunks before their unload hooks.
-        self.native_chunks_loaded();
-        self.abort_abandoned_transactions(0);
-        for key in self
-            .server
-            .streaming
-            .columns_with_outstanding_light(&self.common.world)
+        if self.server.players.in_player_action() {
+            return Err(CloseFailure::Busy);
+        }
+        if self.server.levels.0.slot(dim).is_none() {
+            return Err("the level is not open".into());
+        }
+        let Some(id) = LevelId::loaded(lp, self, dim) else {
+            return Err(CloseFailure::Busy);
+        };
+        self.close_level_then(lp, id, then)
+    }
+
+    /// `LevelLifecycle::close`: six one-way steps, each recording its progress bit; a parked close ends `Vacant`.
+    pub(in crate::game) fn close_level_then(
+        &mut self,
+        lp: &mut ServerTurn,
+        id: LevelId,
+        then: impl FnOnce(&mut Self),
+    ) -> std::result::Result<(), CloseFailure> {
+        if self.server.players.in_player_action()
+            || crate::game::server_side::native_departures::departures_draining()
         {
-            if let Some(chunk) = self.common.world.chunks.get_mut(&key) {
-                Arc::make_mut(chunk).lit = false;
-                self.common.world.dirty_light.insert(key);
+            return Err(CloseFailure::Busy);
+        }
+        let levels = &self.server.levels.0;
+        let Some(slot) = levels
+            .closable_home_slot(id.key.dim)
+            .filter(|&slot| slot == id.slot)
+        else {
+            return Err(CloseFailure::Busy);
+        };
+        let Some(life) = levels.life(id.key).cloned() else {
+            return Err("the level is not open".into());
+        };
+        if life.phase() != LifePhase::Live || life.is_faulted() || levels.root == Some(slot) {
+            return Err(CloseFailure::Busy);
+        }
+        if !self.common.transactions.releases(id.key.instance) {
+            return Err(CloseFailure::Busy);
+        }
+        life.set_phase(LifePhase::Closing(CloseStep::HooksRunning));
+        self.close_hook_steps(lp, slot, &life, CloseMode::Unload)?;
+        self.close_bookkeeping(lp, &life);
+        self.retire_closed_slot(slot, &life, then)
+    }
+
+    /// Close steps 3 and 4: what runs callbacks, inside the level under its closing ticket; a failure faults the slot.
+    fn close_hook_steps(
+        &mut self,
+        lp: &mut ServerTurn,
+        slot: LevelSlotId,
+        life: &Rc<LevelLife>,
+        mode: CloseMode,
+    ) -> std::result::Result<(), CloseFailure> {
+        let key = life.key;
+        let depth = self.common.transactions.len();
+        let previous = self
+            .server
+            .levels
+            .0
+            .grant_ticket(key.instance, EntryTicket::Closing);
+        let step = std::cell::Cell::new(CloseStep::HooksRunning);
+        let ran = {
+            let ticket = TicketGuard {
+                game: self,
+                previous,
+            };
+            let game = &mut *ticket.game;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let installed = game.server.levels.0.turn == Some(slot);
+                let body = |g: &mut Self, lp: &mut ServerTurn| -> Result<()> {
+                    g.close_inside(lp, life, mode, depth, &step)
+                };
+                if installed {
+                    body(game, lp).map_err(|e| e.to_string())
+                } else {
+                    match game.run_in_slot(lp, slot, body) {
+                        Ok(done) => done.map_err(|e| e.to_string()),
+                        Err(why) => Err(why.to_string()),
+                    }
+                }
+            }))
+        };
+        let error = match ran {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error,
+            Err(payload) => {
+                let error = panic_text(payload.as_ref());
+                self.server.levels.0.mark_faulted(
+                    key,
+                    SlotFault::CloseAfterHooks {
+                        step: step.get(),
+                        error: error.clone(),
+                    },
+                );
+                if mode == CloseMode::Unload {
+                    std::panic::resume_unwind(payload);
+                }
+                return Err(CloseFailure::Open(error.into()));
+            }
+        };
+        self.server.levels.0.mark_faulted(
+            key,
+            SlotFault::CloseAfterHooks {
+                step: step.get(),
+                error: error.clone(),
+            },
+        );
+        Err(CloseFailure::Open(error.into()))
+    }
+
+    /// Step 3's departure bit, set only when the drain ran and accounted for every row it owed.
+    fn record_drain(life: &LevelLife, report: DrainReport) -> Result<()> {
+        match report {
+            DrainReport::Drained(_) | DrainReport::Empty => {
+                life.add_progress(CloseProgress::DEPARTURES_DRAINED);
+                Ok(())
+            }
+            DrainReport::Deferred | DrainReport::Reentrant => {
+                Err(format!("the owed departures were not drained: {report:?}").into())
             }
         }
-        if let Err(why) = self.save_level(true) {
-            // Not saved: the level stays parked, and the level in place is the one before.
-            self.enter_level(back)?;
-            return Err(why);
+    }
+
+    /// Steps 3 and 4 with the closing level installed.
+    fn close_inside(
+        &mut self,
+        lp: &mut ServerTurn,
+        life: &LevelLife,
+        mode: CloseMode,
+        depth: usize,
+        step: &std::cell::Cell<CloseStep>,
+    ) -> Result<()> {
+        let dim = life.key.dim;
+        match mode {
+            CloseMode::Unload => {
+                // Vanilla saves the level's chunks before their unload hooks.
+                self.native_chunks_loaded(lp);
+                life.add_progress(CloseProgress::CHUNKS_TOLD);
+                self.settle_frames(lp, depth)
+                    .map_err(|why| format!("frames did not settle: {why:?}"))?;
+                let drained = self.drain_departures(lp);
+                Self::record_drain(life, drained)?;
+                for key in lp
+                    .lv
+                    .streaming
+                    .columns_with_outstanding_light(&lp.common.lv.world)
+                {
+                    if let Some(chunk) = lp.common.lv.world.chunks.get_mut(&key) {
+                        Arc::make_mut(chunk).lit = false;
+                        lp.common.lv.world.dirty_light.insert(key);
+                    }
+                }
+                self.save_level(lp, true)?;
+                life.add_progress(CloseProgress::SAVED);
+                step.set(CloseStep::Saved);
+                life.set_phase(LifePhase::Closing(CloseStep::Saved));
+                let chunks: Vec<_> = lp.common.lv.world.chunks.values().cloned().collect();
+                self.native_chunks_unloaded(lp, &chunks);
+            }
+            CloseMode::Stop => {
+                let drained = self.drain_departures_contained(lp, life.key);
+                Self::record_drain(life, drained)?;
+                lp.lv.save.0.flush()?;
+                life.add_progress(CloseProgress::SAVED);
+                step.set(CloseStep::Saved);
+                life.set_phase(LifePhase::Closing(CloseStep::Saved));
+                lp.lv.streaming.abort_generation();
+            }
         }
-        let chunks: Vec<_> = self.common.world.chunks.values().cloned().collect();
-        self.native_chunks_unloaded(&chunks);
-        // Save and unload listeners can leave frames open; undo them before dropping the level.
-        self.abort_abandoned_transactions(0);
+        if life.progress().contains(CloseProgress::LOAD_PUBLISHED)
+            && !life.progress().contains(CloseProgress::UNLOAD_PUBLISHED)
+            && self.server.levels.0.order.contains(&dim)
+        {
+            life.add_progress(CloseProgress::UNLOAD_PUBLISHED);
+            step.set(CloseStep::UnloadPublished);
+            life.set_phase(LifePhase::Closing(CloseStep::UnloadPublished));
+            self.native_level_unload(lp, dim.id());
+        }
+        self.remove_level_fake_players(dim.id());
+        life.add_progress(CloseProgress::FAKE_PLAYERS_REMOVED);
+        let world = &mut lp.common.lv.world;
+        world.capability_generations.invalidate_all_listeners();
+        world.block_entities.invalidate_capability_listeners();
+        world.water_tickets.clear();
+        life.add_progress(CloseProgress::CAPABILITIES_INVALIDATED);
+        self.settle_frames(lp, depth)
+            .map_err(|why| format!("frames did not settle: {why:?}"))?;
         // Its entities' attachments are saved with them; they leave memory too.
-        for id in self.common.persist.uuids.keys() {
-            self.common.entity_attachments.remove(id);
-            self.common.entity_attachments.remove_collider(*id);
+        for id in level_entity_ids(&lp.common.lv) {
+            self.common.entity_attachments.remove(&id);
+            self.common.entity_attachments.remove_collider(id);
         }
-        self.enter_level(back)?;
-        self.native_level_closed(dim);
-        self.server.levels.0.parked.remove(&dim);
+        life.add_progress(CloseProgress::ATTACHMENTS_RETIRED);
         Ok(())
     }
 
-    /// The mods hear `dim`'s level open (`LevelEvent.Load`), on a server.
-    pub fn native_level_opened(&mut self, dim: Dim) {
-        if self.common.is_logical_server() {
-            self.open_level_fight(dim);
+    /// Close step 5, callback-free: the level leaves every table that names it.
+    fn close_bookkeeping(&mut self, lp: &mut ServerTurn, life: &LevelLife) {
+        let dim = life.key.dim;
+        life.set_phase(LifePhase::Closing(CloseStep::Settled));
+        let levels = &mut self.server.levels.0;
+        if let Some(index) = levels.order.iter().position(|&level| level == dim) {
+            levels.retire_at(index);
         }
-        if dim == self.common.dim {
-            self.server.levels.0.active_closed = false;
+        levels.close_incarnation(dim);
+        self.common.creatures.custom_spawners.remove(&dim);
+        self.common.attachment_indexes.remove(&dim);
+        self.common.passages.retire_level(dim.key());
+        let row = if lp.common.lv.instance_id() == life.key.instance {
+            lp.lv.hub_level
+        } else {
+            self.server.levels.0.parked_hub_row(life.key)
+        };
+        if let (Some(row), Some(host)) = (row, self.server.lan.as_mut()) {
+            host.hub.retire_row(row);
+        }
+        self.clear_async_chunk_requests_for_dim(lp, dim);
+        self.close_saved_chunk_readers_for_dim(dim);
+        self.close_detached_generators_for_dim(dim);
+        life.add_progress(CloseProgress::BOOKKEEPING_DONE);
+    }
+
+    /// Close step 6: the registry retires the lifetime, the slot goes `Vacant`, the record drops under `catch_unwind`, and the save retires whatever the drop did.
+    fn retire_closed_slot(
+        &mut self,
+        slot: LevelSlotId,
+        life: &LevelLife,
+        then: impl FnOnce(&mut Self),
+    ) -> std::result::Result<(), CloseFailure> {
+        let Ok(removed) = self.server.levels.0.close(slot) else {
+            self.server.levels.0.mark_faulted(
+                life.key,
+                SlotFault::CloseAfterHooks {
+                    step: CloseStep::Settled,
+                    error: "the closed slot was pinned or moved".into(),
+                },
+            );
+            return Err(CloseFailure::Busy);
+        };
+        let save = removed.server.save.0.clone();
+        // The streamer's drop drains in-flight saves first; a panicking destructor must not skip the retire.
+        let unwound =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(removed))).err();
+        let retired = self.server.session.retire_save(&save);
+        if retired.is_ok() {
+            life.add_progress(CloseProgress::SAVE_RETIRED);
+        }
+        then(self);
+        if let Some(payload) = unwound {
+            std::panic::resume_unwind(payload);
+        }
+        retired.map_err(|why| CloseFailure::Closed(why.to_string().into()))
+    }
+
+    /// Stop's close of a healthy parked level: the normal steps, then whatever a failed step left, by its unset bits.
+    fn stop_parked(
+        &mut self,
+        lp: &mut ServerTurn,
+        slot: LevelSlotId,
+        life: &Rc<LevelLife>,
+        ticket: &StopTicket,
+    ) -> std::result::Result<(), CloseFailure> {
+        life.set_phase(LifePhase::Closing(CloseStep::HooksRunning));
+        match self.close_hook_steps(lp, slot, life, CloseMode::Stop) {
+            Ok(()) => {
+                self.close_bookkeeping(lp, life);
+                self.retire_closed_slot(slot, life, |_| {})
+            }
+            Err(error) => {
+                if let Err(more) = self.stop_faulted(lp, slot, life, ticket) {
+                    log::error!("Exception closing the level {}: {more}", life.key.dim.id());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Stop finishes a faulted parked slot: entered under the stop ticket, only the steps whose bit is unset, once each, never a save; its save still retires.
+    fn stop_faulted(
+        &mut self,
+        lp: &mut ServerTurn,
+        slot: LevelSlotId,
+        life: &Rc<LevelLife>,
+        ticket: &StopTicket,
+    ) -> std::result::Result<(), CloseFailure> {
+        let key = life.key;
+        let refused = self
+            .run_in_stop_slot(lp, slot, ticket, |g, lp| {
+                g.finish_faulted_inside(lp, life);
+            })
+            .err();
+        self.finish_faulted_parked(key, life, ticket);
+        if let Some(why) = refused {
+            let text = format!(
+                "{} could not be entered to finish its close ({why}); it stays open",
+                key.dim.id()
+            );
+            return Err(CloseFailure::Open(text.into()));
+        }
+        if !life.progress().contains(CloseProgress::DEPARTURES_DRAINED) {
+            let text = format!(
+                "{} still owes leave notices after its drain; it stays open",
+                key.dim.id()
+            );
+            return Err(CloseFailure::Open(text.into()));
+        }
+        if !life.progress().contains(CloseProgress::BOOKKEEPING_DONE) {
+            self.close_bookkeeping(lp, life);
+        }
+        self.retire_closed_slot(slot, life, |_| {})
+    }
+
+    /// The unset close steps of a faulted lifetime that is installed: departures resumed under containment, one owed unload hook, then the callback-free ones.
+    fn finish_faulted_inside(&mut self, lp: &mut ServerTurn, life: &LevelLife) {
+        let key = life.key;
+        if !life.progress().contains(CloseProgress::DEPARTURES_DRAINED) {
+            let drained = self.drain_departures_contained(lp, key);
+            if let Err(why) = Self::record_drain(life, drained) {
+                log::error!("{}: {why}", key.dim.id());
+            }
+        }
+        let done = life.progress();
+        if done.contains(CloseProgress::LOAD_PUBLISHED)
+            && !done.contains(CloseProgress::UNLOAD_PUBLISHED)
+            && self.server.levels.0.order.contains(&key.dim)
+        {
+            life.add_progress(CloseProgress::UNLOAD_PUBLISHED);
+            let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.native_level_unload(lp, key.dim.id());
+            }));
+            if let Err(payload) = told {
+                log::error!(
+                    "the unload hook of {} panicked during stop: {}",
+                    key.dim.id(),
+                    panic_text(payload.as_ref())
+                );
+            }
+        }
+        if !done.contains(CloseProgress::FAKE_PLAYERS_REMOVED) {
+            self.remove_level_fake_players(key.dim.id());
+            life.add_progress(CloseProgress::FAKE_PLAYERS_REMOVED);
+        }
+        if !done.contains(CloseProgress::CAPABILITIES_INVALIDATED) {
+            let world = &mut lp.common.lv.world;
+            world.capability_generations.invalidate_all_listeners();
+            world.block_entities.invalidate_capability_listeners();
+            world.water_tickets.clear();
+            life.add_progress(CloseProgress::CAPABILITIES_INVALIDATED);
+        }
+        if !done.contains(CloseProgress::ATTACHMENTS_RETIRED) {
+            for id in level_entity_ids(&lp.common.lv) {
+                self.common.entity_attachments.remove(&id);
+                self.common.entity_attachments.remove_collider(id);
+            }
+            life.add_progress(CloseProgress::ATTACHMENTS_RETIRED);
+        }
+    }
+
+    /// The callback-free steps a faulted parked slot still owes when it could not be entered.
+    fn finish_faulted_parked(&mut self, key: LevelKey, life: &LevelLife, ticket: &StopTicket) {
+        let done = life.progress();
+        if !done.contains(CloseProgress::FAKE_PLAYERS_REMOVED) {
+            self.remove_level_fake_players(key.dim.id());
+            life.add_progress(CloseProgress::FAKE_PLAYERS_REMOVED);
+        }
+        let mut ids = Vec::new();
+        if let Some(parts) = self.server.levels.0.faulted_parts_mut(key, ticket) {
+            if !done.contains(CloseProgress::CAPABILITIES_INVALIDATED) {
+                let world = &mut parts.common.world;
+                world.capability_generations.invalidate_all_listeners();
+                world.block_entities.invalidate_capability_listeners();
+                world.water_tickets.clear();
+                life.add_progress(CloseProgress::CAPABILITIES_INVALIDATED);
+            }
+            if !done.contains(CloseProgress::ATTACHMENTS_RETIRED) {
+                ids.extend(level_entity_ids(parts.common));
+            }
+        }
+        if !done.contains(CloseProgress::ATTACHMENTS_RETIRED) {
+            for id in &ids {
+                self.common.entity_attachments.remove(id);
+                self.common.entity_attachments.remove_collider(*id);
+            }
+            life.add_progress(CloseProgress::ATTACHMENTS_RETIRED);
+        }
+    }
+
+    /// Stop's entry into a faulted (or healthy) parked slot; the scope restores the turn's own level on every exit.
+    fn run_in_stop_slot<R>(
+        &mut self,
+        lp: &mut ServerTurn,
+        slot: LevelSlotId,
+        ticket: &StopTicket,
+        f: impl FnOnce(&mut Self, &mut ServerTurn) -> R,
+    ) -> std::result::Result<R, NotEntered> {
+        let token = self.server.levels.0.begin_stop(slot, ticket)?;
+        self.server.levels.0.swap_in(&token, lp);
+        let guard = LevelGuard {
+            game: self,
+            lp,
+            token: Some(token),
+        };
+        let value = f(&mut *guard.game, &mut *guard.lp);
+        drop(guard);
+        Ok(value)
+    }
+
+    /// The mods hear `dim`'s level open (`LevelEvent.Load`), on a server.
+    pub fn native_level_opened(&mut self, lp: &mut crate::game::server_side::ServerTurn, dim: Dim) {
+        if self.common.is_logical_server() {
+            self.open_level_fight(lp, dim);
         }
         if !self.common.is_logical_server() || self.server.levels.0.order.contains(&dim) {
             return;
         }
-        let journal = self.common.resident_entities.table.borrow().producer();
-        if dim == self.common.dim {
-            self.bind_resident_owners(&journal, dim.key(), true);
-            self.common
-                .persist
-                .bind_exceptional_membership(&journal, dim.key());
-        } else if let Some(parked) = self.server.levels.0.parked.get_mut(&dim) {
-            parked.bind_resident_owners(&journal, dim.key(), true);
-            parked
-                .persist
-                .bind_exceptional_membership(&journal, dim.key());
+        let in_place = dim == lp.common.lv.dim();
+        if !in_place && self.server.levels.0.home_mut(dim).is_none() {
+            log::error!("{} opened with no level to open", dim.id());
+            return;
         }
-        self.bind_dimension_attachments(dim);
+        if let Some(level) = self.level(lp, dim.id()) {
+            let target = if in_place {
+                Some(&mut *lp.common.lv)
+            } else {
+                self.server.levels.0.home_mut(dim).map(|p| &mut *p.common)
+            };
+            if let Some(target) = target {
+                crate::game::attachment_index::bind_level_attachments(
+                    &mut self.common.attachment_indexes,
+                    target,
+                    level,
+                );
+            }
+        }
+        let key = if in_place {
+            Some(LevelKey::of(&lp.common.lv))
+        } else {
+            self.server
+                .levels
+                .0
+                .home(dim)
+                .map(|home| LevelKey::of(&home.common))
+        };
         let levels = &mut self.server.levels.0;
-        levels.order.push(dim);
+        levels.announce(dim);
         levels.open_incarnation(dim);
-        self.init_custom_spawners(dim);
-        self.native_level_load(dim.id());
+        self.init_custom_spawners(lp, dim);
+        self.native_level_load(lp, dim.id());
+        // An opening lifetime publishes its load only when `publish_open` commits it.
+        if let Some(life) = key.and_then(|key| self.server.levels.0.life(key))
+            && life.phase() == LifePhase::Live
+        {
+            life.add_progress(CloseProgress::LOAD_PUBLISHED);
+        }
+    }
+
+    /// Closes every open level with the server: parked ones in order, faulted ones by their unset steps, the root last as the shell.
+    pub fn close_loaded_levels_for_stop(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> StopOutcome {
+        self.stop_levels(lp)
+    }
+
+    /// Stop's one close executor: each level apart, so a panic in one never skips the next; it returns the first panic and every level that had to stay registered.
+    pub(in crate::game) fn stop_levels(&mut self, lp: &mut ServerTurn) -> StopOutcome {
+        assert!(
+            !self.server.players.in_player_action(),
+            "the server stops between player actions"
+        );
+        assert_eq!(
+            self.server.levels.0.depth, 0,
+            "the server stops outside level scopes"
+        );
+        let ticket = StopTicket(());
+        let root_dim = lp.common.lv.dim();
+        let dims = self.loaded_level_order(lp);
+        let faulted: Vec<Dim> = self
+            .server
+            .levels
+            .0
+            .slots
+            .iter()
+            .filter(|slot| {
+                matches!(
+                    slot.state,
+                    SlotState::Faulted {
+                        record: Some(_),
+                        ..
+                    }
+                )
+            })
+            .map(|slot| slot.dim)
+            .collect();
+        let mut outcome = StopOutcome::default();
+        for dim in dims
+            .iter()
+            .copied()
+            .chain(faulted)
+            .filter(|&dim| dim != root_dim)
+        {
+            let panicked = self.stop_contained(dim, |g| g.stop_one_level(lp, dim, &ticket));
+            if let Some(text) = panicked {
+                outcome.panic.get_or_insert(text);
+            }
+            let transactions = &self.common.transactions;
+            if let Some(kept) = self
+                .server
+                .levels
+                .0
+                .stop_leftover(dim, &|instance| !transactions.releases(instance))
+                && !outcome.retained.iter().any(|seen| seen.dim == kept.dim)
+            {
+                outcome.retained.push(kept);
+            }
+        }
+        if let Some(text) = self.stop_contained(root_dim, |g| g.close_root_for_stop(lp, &ticket)) {
+            outcome.panic.get_or_insert(text);
+        }
+        let transactions = &self.common.transactions;
+        outcome.retained.extend(
+            self.server
+                .levels
+                .0
+                .stop_leftover(root_dim, &|instance| !transactions.releases(instance)),
+        );
+        for kept in &outcome.retained {
+            log::error!("stop kept a level open: {kept}");
+        }
+        outcome
+    }
+
+    /// Runs one level's stop under its own `catch_unwind`; after a panic the level gets one more pass over its unset steps.
+    fn stop_contained(
+        &mut self,
+        dim: Dim,
+        mut close: impl FnMut(&mut Self) -> std::result::Result<(), CloseFailure>,
+    ) -> Option<String> {
+        let report =
+            |result: std::thread::Result<std::result::Result<(), CloseFailure>>| match result {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => {
+                    log::error!("Exception closing the level {}: {error}", dim.id());
+                    None
+                }
+                Err(payload) => {
+                    let text = panic_text(payload.as_ref());
+                    log::error!("Exception closing the level {}: {text}", dim.id());
+                    Some(text)
+                }
+            };
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| close(self)));
+        let panicked = report(first)?;
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| close(self)));
+        report(again);
+        Some(panicked)
+    }
+
+    /// One parked level at stop: healthy ones close, faulted ones and closes an unwind cut finish their unset steps.
+    fn stop_one_level(
+        &mut self,
+        lp: &mut ServerTurn,
+        dim: Dim,
+        ticket: &StopTicket,
+    ) -> std::result::Result<(), CloseFailure> {
+        let levels = &self.server.levels.0;
+        let Some(slot) = levels.slot(dim) else {
+            return Ok(());
+        };
+        let Some(entry) = levels.live(slot) else {
+            return Ok(());
+        };
+        let (life, parked_fault) = match &entry.state {
+            SlotState::Home { life, .. } => (Rc::clone(life), false),
+            SlotState::Faulted {
+                life,
+                record: Some(_),
+                ..
+            } => (Rc::clone(life), true),
+            _ => return Ok(()),
+        };
+        if entry.pins > 0
+            || life.pins() > 0
+            || !self.common.transactions.releases(life.key.instance)
+        {
+            return Err(CloseFailure::Busy);
+        }
+        if parked_fault {
+            return self.stop_faulted(lp, slot, &life, ticket);
+        }
+        if life.phase() != LifePhase::Live {
+            self.server.levels.0.mark_faulted(
+                life.key,
+                SlotFault::RestCheck("a close was cut by an unwind".into()),
+            );
+            return self.stop_faulted(lp, slot, &life, ticket);
+        }
+        self.stop_parked(lp, slot, &life, ticket)
+    }
+
+    /// The root goes last: its steps run installed, a faulted root by its unset bits, then its slot becomes the shell.
+    fn close_root_for_stop(
+        &mut self,
+        lp: &mut ServerTurn,
+        _ticket: &StopTicket,
+    ) -> std::result::Result<(), CloseFailure> {
+        let levels = &self.server.levels.0;
+        let Some(turn) = levels.turn else {
+            return Ok(());
+        };
+        let Some(SlotState::InTurn { life, .. }) = levels.live(turn).map(|slot| &slot.state) else {
+            return Ok(());
+        };
+        let life = Rc::clone(life);
+        if life.pins() > 0 || !self.common.transactions.releases(life.key.instance) {
+            return Err(CloseFailure::Busy);
+        }
+        let mut failure = None;
+        if !life.is_faulted() && life.phase() == LifePhase::Live {
+            life.set_phase(LifePhase::Closing(CloseStep::HooksRunning));
+            failure = self
+                .close_hook_steps(lp, turn, &life, CloseMode::Stop)
+                .err();
+        }
+        if life.is_faulted() {
+            self.finish_faulted_inside(lp, &life);
+        }
+        if (failure.is_some() || life.is_faulted())
+            && !life.progress().contains(CloseProgress::DEPARTURES_DRAINED)
+        {
+            let text = format!(
+                "{} still owes leave notices after its drain; it stays open",
+                life.key.dim.id()
+            );
+            return Err(failure.unwrap_or_else(|| CloseFailure::Open(text.into())));
+        }
+        if !life.progress().contains(CloseProgress::BOOKKEEPING_DONE) {
+            self.close_bookkeeping(lp, &life);
+        }
+        self.server
+            .levels
+            .0
+            .shell_installed_root()
+            .map_err(|Busy| CloseFailure::Busy)?;
+        failure.map_or(Ok(()), Err)
     }
 
     /// The mods hear `dim`'s level close (`LevelEvent.Unload`), once for
     /// each open they heard.
-    pub fn native_level_closed(&mut self, dim: Dim) {
+    pub fn native_level_closed(&mut self, lp: &mut crate::game::server_side::ServerTurn, dim: Dim) {
+        if self.server.players.in_player_action() {
+            debug_assert!(false, "a level closes between player actions");
+            return;
+        }
         self.remove_level_fake_players(dim.id());
         if let Some(index) = self
             .server
@@ -2358,62 +4896,38 @@ impl crate::game::ServerGame<'_> {
             .iter()
             .position(|&level| level == dim)
         {
-            self.native_level_unload(dim.id());
-            self.server.levels.0.order.remove(index);
+            self.native_level_unload(lp, dim.id());
+            self.server.levels.0.retire_at(index);
         }
         self.server.levels.0.close_incarnation(dim);
-        if dim == self.common.dim {
-            self.common.world.water_tickets.clear();
-        } else if let Some(world) = self.server.levels.0.parked_world_mut_of(dim.id()) {
+        if dim == lp.common.lv.dim() {
+            let world = &mut lp.common.lv.world;
+            world.capability_generations.invalidate_all_listeners();
+            world.block_entities.invalidate_capability_listeners();
+            world.water_tickets.clear();
+        } else if let Some(world) = self
+            .server
+            .levels
+            .0
+            .home_mut_of(dim.id())
+            .map(|level| &mut level.common.world)
+        {
+            world.capability_generations.invalidate_all_listeners();
+            world.block_entities.invalidate_capability_listeners();
             world.water_tickets.clear();
         }
         self.common.creatures.custom_spawners.remove(&dim);
         self.common.attachment_indexes.remove(&dim);
         self.common.passages.retire_level(dim.key());
-        self.clear_async_chunk_requests_for_dim(dim);
+        self.clear_async_chunk_requests_for_dim(lp, dim);
         self.close_saved_chunk_readers_for_dim(dim);
         self.close_detached_generators_for_dim(dim);
     }
 
-    /// Every level still open closes with the server, however it ends
-    /// (`MinecraftServer.stopServer`'s `level.close()` loop), in vanilla's
-    /// order of its levels: the Overworld, the Nether, the End.
-    pub fn close_loaded_levels_for_stop(&mut self) {
-        let dims = self.loaded_level_order();
-        for dim in dims {
-            if dim == self.common.dim {
-                if self.server.levels.0.active_closed {
-                    continue;
-                }
-                match self.server.save.0.flush() {
-                    Ok(()) => {
-                        self.server.streaming.abort_generation();
-                        self.native_level_closed(dim);
-                        self.server.levels.0.active_closed = true;
-                    }
-                    Err(error) => {
-                        log::error!("Exception closing the level {}: {error}", dim.id());
-                    }
-                }
-            } else if let Some(parked) = self.server.levels.0.parked.get_mut(&dim) {
-                match parked.save.flush() {
-                    Ok(()) => {
-                        parked.streaming.abort_generation();
-                        self.native_level_closed(dim);
-                        self.server.levels.0.parked.remove(&dim);
-                    }
-                    Err(error) => {
-                        log::error!("Exception closing the level {}: {error}", dim.id());
-                    }
-                }
-            }
-        }
-    }
-
     /// Run the requested level save passes. `level_save` fires after a pass even if an
     /// individual record failed and was reported. A failed awaited flush ends the pass with
-    /// an error and no hook. Reopen levels as needed, then restore the active one.
-    pub fn run_requested_saves(&mut self) {
+    /// an error and no hook. Enter each open level in a scope so the active level is restored.
+    pub fn run_requested_saves(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         if sunrise_gameplay_common::game::CommonGame::admit_entity_save().is_err() {
             return;
         }
@@ -2421,36 +4935,50 @@ impl crate::game::ServerGame<'_> {
         if requested.is_empty() || !self.common.is_logical_server() {
             return;
         }
-        let back = self.common.dim;
         for dim in requested {
-            if let Err(e) = self.enter_level(dim).and_then(|()| self.save_level(true)) {
-                log::error!("saving {} on a mod's request failed: {e}", dim.id());
+            let Some(id) = LevelId::loaded(lp, self, dim) else {
+                log::error!(
+                    "saving {} on a mod's request failed: {}",
+                    dim.id(),
+                    NotEntered::Stale
+                );
+                continue;
+            };
+            match self.run_in_level(lp, id, |g, lp| g.save_level(lp, true)) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => log::error!("saving {} on a mod's request failed: {e}", dim.id()),
+                Err(e) => log::error!("saving {} on a mod's request failed: {e}", dim.id()),
             }
-        }
-        if let Err(e) = self.enter_level(back) {
-            log::error!(
-                "returning to {} after a requested save failed: {e}",
-                back.id()
-            );
         }
     }
 
-    pub fn save_all_levels(&mut self, wait: bool) -> Result<()> {
-        let back = self.common.dim;
-        let dims = self.loaded_level_order();
-        let mut saved = Ok(());
+    pub fn save_all_levels(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        wait: bool,
+    ) -> Result<()> {
+        let dims = self.loaded_level_order(lp);
+        let mut failed: Option<Box<dyn std::error::Error>> = None;
         for dim in dims {
-            if let Err(error) = self.enter_level(dim).and_then(|()| self.save_level(wait)) {
-                saved = Err(error);
-                break;
+            let id = LevelId::loaded(lp, self, dim).ok_or(NotEntered::Stale)?;
+            // A failed chunk never stops vanilla's `saveAllChunks` from saving the later levels.
+            if let Err(error) = self.run_in_level(lp, id, |g, lp| g.save_level(lp, wait))? {
+                // A failure that makes the save unsafe outranks an earlier level's refused entity chunks.
+                let refusal = is_publication_refusal;
+                match failed.take() {
+                    Some(first) if refusal(first.as_ref()) && !refusal(error.as_ref()) => {
+                        log::error!("Sunrise: an earlier level also failed to save: {first}");
+                        failed = Some(error);
+                    }
+                    Some(first) => {
+                        log::error!("Sunrise: level {} also failed to save: {error}", dim.id());
+                        failed = Some(first);
+                    }
+                    None => failed = Some(error),
+                }
             }
         }
-        let restored = if self.common.dim != back {
-            self.enter_level(back)
-        } else {
-            Ok(())
-        };
-        saved.and(restored)
+        failed.map_or(Ok(()), Err)
     }
 }
 
@@ -2467,9 +4995,52 @@ fn dim_fallback_key(dim: Dim) -> (u8, &'static str) {
 fn slowest_steps(notes: &[(f32, String)]) -> String {
     let list: Vec<String> = notes
         .iter()
-        .map(|(ms, what)| format!("{what} {ms:.1}"))
+        .map(|(ms, what)| {
+            format!(
+                "{what} {}",
+                sunrise_core::java_number::format_fixed(f64::from(*ms), 1)
+            )
+        })
         .collect();
     list.join(", ")
+}
+
+/// A parked or installed chunk pump: it holds a pin and the exact key, and ends an unsettled column wait on every exit.
+struct PumpScope<'s, 'g> {
+    game: &'s mut crate::game::ServerGame<'g>,
+    lp: &'s mut ServerTurn,
+    key: LevelKey,
+    chunk: (i32, i32),
+    unsettled: bool,
+    pin: LevelPin,
+}
+
+impl PumpScope<'_, '_> {
+    fn parts(
+        &mut self,
+    ) -> std::result::Result<(&mut ChunkStreamer, &mut World), level_parts::PartsMiss> {
+        self.game.full_load_level_exact(self.lp, &self.pin)
+    }
+}
+
+impl Drop for PumpScope<'_, '_> {
+    fn drop(&mut self) {
+        if !std::mem::take(&mut self.unsettled) {
+            return;
+        }
+        let (key, chunk) = (self.key, self.chunk);
+        match self.game.full_load_level_exact(self.lp, &self.pin) {
+            Ok((streaming, world)) => {
+                streaming.end_full_column(world, chunk);
+            }
+            Err(miss) => {
+                // Pinned, so any miss is a broken registry: poison and mark, never skip silently.
+                let levels = &mut self.game.server.levels.0;
+                levels.mark_faulted(key, SlotFault::RestCheck(format!("pump owner {miss:?}")));
+                levels.poison("pump owner unreachable");
+            }
+        }
+    }
 }
 
 impl crate::game::ServerGame<'_> {
@@ -2486,33 +5057,57 @@ impl crate::game::ServerGame<'_> {
     /// the level is gone, and when generation is aborted during the wait.
     pub(in crate::game::server_side) fn load_full_chunk(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         parked: Option<mod_api::LevelRef>,
         chunk: (i32, i32),
     ) -> std::result::Result<(), mod_api::ChunkLoadError> {
         use mod_api::ChunkLoadError;
         use sunrise_level::chunk_streamer::{FullColumn, full_column_ready};
-        let id = parked.map(|level| level.dimension_id());
-        let Some((streaming, world)) = self.full_load_level(id) else {
-            return Err(ChunkLoadError::Unloaded);
+        let (id, raw) = match parked {
+            Some(level) => {
+                let live = self
+                    .live_level(lp, level)
+                    .map_err(|_| ChunkLoadError::Unloaded)?;
+                (live.id(), Some(live.raw()))
+            }
+            None => (
+                LevelId::loaded(lp, self, lp.common.lv.dim()).ok_or(ChunkLoadError::Unloaded)?,
+                None,
+            ),
         };
+        let pin = self
+            .server
+            .levels
+            .0
+            .pin(lp, id)
+            .map_err(|_| ChunkLoadError::Unloaded)?;
+        let key = pin.key();
+        let mut scope = PumpScope {
+            game: self,
+            lp,
+            key,
+            chunk,
+            unsettled: false,
+            pin,
+        };
+        let (streaming, world) = scope.parts().map_err(|_| ChunkLoadError::Unloaded)?;
         match streaming.begin_full_column(world, chunk) {
             FullColumn::Ready => return Ok(()),
             FullColumn::Refused => return Err(ChunkLoadError::Unloaded),
             FullColumn::Failed => return Err(ChunkLoadError::Failed),
             FullColumn::Pending => {}
         }
+        scope.unsettled = true;
         loop {
-            let Some((streaming, world)) = self.full_load_level(id) else {
-                return Err(ChunkLoadError::Unloaded);
-            };
+            let (streaming, world) = scope.parts().map_err(|_| ChunkLoadError::Unloaded)?;
             let alive = streaming.pump_column(world);
-            self.announce_synchronous_loads(parked);
-            let Some((streaming, world)) = self.full_load_level(id) else {
-                return Err(ChunkLoadError::Unloaded);
-            };
+            scope.game.announce_synchronous_loads(scope.lp, key, raw);
+            let (streaming, world) = scope.parts().map_err(|_| ChunkLoadError::Unloaded)?;
             let failed = streaming.full_column_failed(chunk);
             if !alive || failed || full_column_ready(world, chunk) {
-                return if streaming.end_full_column(world, chunk) {
+                let ended = streaming.end_full_column(world, chunk);
+                scope.unsettled = false;
+                return if ended {
                     Ok(())
                 } else if failed {
                     Err(ChunkLoadError::Failed)
@@ -2524,30 +5119,39 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// The streaming and world of the level in place, or of the parked level `parked`.
-    fn full_load_level(
-        &mut self,
-        parked: Option<&str>,
-    ) -> Option<(&mut ChunkStreamer, &mut World)> {
-        match parked {
-            None => Some((&mut self.server.streaming, &mut self.common.world)),
-            Some(id) => {
-                let level = self.server.levels.0.parked_mut_of(id)?;
-                Some((&mut level.streaming, &mut level.world))
-            }
-        }
+    /// The streaming and world of the pinned lifetime, installed or parked, through the exact resolver.
+    fn full_load_level_exact<'a>(
+        &'a mut self,
+        lp: &'a mut crate::game::server_side::ServerTurn,
+        pin: &LevelPin,
+    ) -> std::result::Result<(&'a mut ChunkStreamer, &'a mut World), level_parts::PartsMiss> {
+        let parts = self
+            .server
+            .levels
+            .0
+            .physical_parts_mut(lp, level_parts::LevelAt::Pinned(pin))?;
+        Ok((&mut parts.server.streaming, &mut parts.common.world))
     }
 
-    /// The columns a synchronous load brought into the level, told to the mods as the level's
-    /// own update tells them (`native_chunks_loaded`), their `dynamic_light` cells asked first.
-    fn announce_synchronous_loads(&mut self, parked: Option<mod_api::LevelRef>) {
+    /// The columns a synchronous load brought into the level, announced with dynamic light asked first.
+    fn announce_synchronous_loads(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: LevelKey,
+        parked: Option<mod_api::LevelRef>,
+    ) {
         let Some(level) = parked else {
-            self.ask_loaded_light_emission(0);
-            self.native_chunks_loaded();
+            self.ask_loaded_light_emission(lp, 0);
+            self.native_chunks_loaded(lp);
             return;
         };
-        let id = level.dimension_id();
-        let Some(world) = self.server.levels.0.parked_world_mut_of(id) else {
+        let id = key.dim.id();
+        let levels = &mut self.server.levels.0;
+        let Some(world) = levels
+            .slot_of_key(key)
+            .and_then(|slot| levels.get_mut(slot))
+            .map(|level| &mut level.common.world)
+        else {
             return;
         };
         let loaded = std::mem::take(&mut world.loaded_chunks);
@@ -2555,104 +5159,98 @@ impl crate::game::ServerGame<'_> {
             let dimension =
                 sunrise_gameplay_common::game::light_emission::light_emission_dimension(level);
             for &(x, z, _) in &loaded {
-                self.ask_level_chunk_light_emission(Some(id), dimension, (x, z));
+                self.ask_level_chunk_light_emission(lp, Some(id), dimension, (x, z));
             }
         }
         for (x, z, new) in loaded {
-            self.native_chunk_load(id, [x, z], new);
+            self.native_chunk_load(lp, id, [x, z], new);
         }
     }
 }
 
 impl crate::game::ServerGame<'_> {
     #[inline(always)]
-    fn land_arrivals_in_earlier_levels(&mut self, earlier_levels: &[Dim]) -> bool {
+    fn land_arrivals_in_earlier_levels(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        earlier_levels: &[Dim],
+    ) -> bool {
         let mut moved = false;
         for &earlier in earlier_levels {
-            if self.has_portal_arrivals(earlier) && self.enter_level(earlier).is_ok() {
-                self.land_portal_arrivals();
-                moved = true;
+            if self.has_portal_arrivals(earlier)
+                && let Some(id) = LevelId::loaded(lp, self, earlier)
+            {
+                moved |= self
+                    .run_in_level(lp, id, |g, lp| g.land_portal_arrivals(lp))
+                    .is_ok();
             }
         }
         moved
-    }
-
-    /// Rebind only an already-owning transfer, before installing it in this level.
-    /// Memory still belongs to the parked source until the caller moves it.
-    pub fn rebind_transferred_entity(
-        &mut self,
-        id: u32,
-        entity: &mut impl sunrise_mod_runtime::attachments::HasAttachmentLifetime,
-    ) {
-        let slot = entity.attachment_lifetime();
-        if !slot.is_bound() {
-            return;
-        }
-        let Some(level) = self.level(self.common.dim.id()) else {
-            return;
-        };
-        let Some(map) = self.common.entity_attachments.get_mut(&id) else {
-            return;
-        };
-        slot.bind(
-            map,
-            self.common
-                .attachment_indexes
-                .entry(self.common.dim)
-                .or_default(),
-            mod_api::AttachmentHolder::Entity(mod_api::EntityRef::new(level.epoch(), id)),
-        );
     }
 }
 
 impl crate::game::ServerGame<'_> {
     /// `Game::tick` as a server runs it for its first level: no window lead, which only the window's `Game` has.
-    fn tick_server_first(&mut self, running: bool) -> Result<()> {
+    fn tick_server_first(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        running: bool,
+    ) -> Result<()> {
         if !self.common.is_logical_server() {
             return Err("client-role game cannot tick a server level".into());
         }
         if self.server.hold_server {
             return Ok(());
         }
-        self.abort_open_transactions();
-        self.common.update_interaction_ranges();
-        self.tick_first_level(running)
+        self.abort_open_transactions(lp);
+        self.common.update_interaction_ranges(&mut lp.common);
+        self.tick_first_level(lp, running)
     }
 
     /// `ServerLevel.tick`: advance the world border, then the natural weather cycle.
-    fn tick_level_environment(&mut self, dim: Dim) {
-        self.tick_worldborder(dim);
-        self.tick_level_weather(dim);
+    fn tick_level_environment(&mut self, lp: &mut crate::game::server_side::ServerTurn, dim: Dim) {
+        self.tick_worldborder(lp, dim);
+        self.tick_level_weather(lp, dim);
     }
 
     /// A server's tick of its first active level, with the shared clock and autosave.
-    pub(in crate::game) fn tick_first_level(&mut self, running: bool) -> Result<()> {
+    pub(in crate::game) fn tick_first_level(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        running: bool,
+    ) -> Result<()> {
         if !self.common.is_logical_server() {
             return Err("client-role game cannot tick a server level".into());
         }
         // Only a server ticks its own world from here: its players are guests, swapped in for
-        // their turns (`as_guest`), and the window's player is a client of it.
+        // their turns (`as_player`), and the window's player is a client of it.
         self.common.ticks += 1;
-        span("mods_inventory_ticks", || self.native_inventory_ticks());
+        span("mods_inventory_ticks", || self.native_inventory_ticks(lp));
         if running {
-            self.tick_level_environment(self.common.dim);
-            self.common.world.game_time += 1;
+            self.tick_level_environment(lp, lp.common.lv.dim());
+            self.common.level_data.game_time += 1;
             #[cfg(feature = "net-trace")]
             if let Some(host) = self.server.lan.as_ref() {
                 host.hub
                     .lan
                     .shared
-                    .set_capture_tick(self.common.world.game_time);
+                    .set_capture_tick(self.common.level_data.game_time);
             }
         } else if self.common.clock.still() {
             // Under `SUNRISE_STILL` a frozen world's rain and thunder sit at their levels, as a
             // shader pack's smoothed values do, so `/weather rain` shows full rain without
             // stepping the world (and its mobs) through the fade.
-            self.common.world.weather.settle_levels();
+            lp.common
+                .lv
+                .world
+                .weather
+                .settle_levels(&self.common.level_data.weather);
         }
         // ClientLevel.tick: the sky flash fades in a frozen level too.
         self.tick_weather_effects();
-        let _ = span("player_autosaves", || self.finish_player_autosaves(false));
+        let _ = span("player_autosaves", || {
+            self.finish_player_autosaves(lp, false)
+        });
         // MinecraftServer.tickServer's countdown, then autoSave: three
         // hundred seconds of ticks at the rate the server runs at now.
         self.server.ticks_until_autosave -= 1;
@@ -2661,19 +5259,23 @@ impl crate::game::ServerGame<'_> {
             serving.set_saving(self.common.autosaving);
         }
         if self.common.autosaving {
-            span("autosave", || self.save_game_with(false))?;
+            // MinecraftServer.autoSave keeps its schedule; a refused entity chunk is reported alone.
+            continue_past_refusals(
+                span("autosave", || self.save_game_with(lp, false)),
+                format_args!("the autosave"),
+            )?;
             self.server.ticks_until_autosave = self.next_autosave_interval();
             if let Some(serving) = &self.server.serving {
                 serving.set_saving(false);
             }
         }
         if running {
-            self.advance_clock();
+            self.advance_clock(lp);
             // `ServerLevel.tickTime`, once the clock has moved on.
-            span("scheduled_functions", || self.run_scheduled_functions());
+            span("scheduled_functions", || self.run_scheduled_functions(lp));
         }
-        span("tick_command_extras", || self.tick_command_extras());
-        self.tick_world(running)
+        span("tick_command_extras", || self.tick_command_extras(lp));
+        self.tick_world(lp, running)
     }
 }
 
@@ -2697,14 +5299,289 @@ use sunrise_gameplay_common::game::native_hooks::SharedGameExt1 as _;
 
 use sunrise_gameplay_common::game::piston_push::carrying::CarryingGameExt1 as _;
 
+#[allow(dead_code)]
+#[path = "level_entry.rs"]
+pub(in crate::game) mod level_entry;
+#[path = "level_parts.rs"]
+pub mod level_parts;
+
+impl Levels {
+    /// The registry fault every entry now refuses with.
+    pub(in crate::game) fn poisoned(&self) -> Option<&'static str> {
+        self.poisoned
+    }
+
+    /// Records a registry fault; the first one is kept.
+    pub(in crate::game) fn poison(&mut self, why: &'static str) {
+        if self.poisoned.is_none() {
+            log::error!("level registry poisoned: {why}");
+            self.poisoned = Some(why);
+        }
+    }
+
+    /// The slot that holds `key`'s exact lifetime now, in any non-vacant state.
+    pub(in crate::game) fn slot_of_key(&self, key: LevelKey) -> Option<LevelSlotId> {
+        let id = *self.by_instance.get(&key.instance)?;
+        (self.slot_instance(id)? == key.instance).then_some(id)
+    }
+
+    /// The lifetime `key` names while a slot carries it.
+    pub(in crate::game) fn life(&self, key: LevelKey) -> Option<&Rc<LevelLife>> {
+        self.live(self.slot_of_key(key)?)?.state.life()
+    }
+
+    /// Lets one lifecycle step into `instance` while it is opening or closing.
+    fn grant_ticket(&mut self, instance: u64, ticket: EntryTicket) -> Option<(u64, EntryTicket)> {
+        self.ticket.replace((instance, ticket))
+    }
+
+    /// Ends a lifecycle step's ticket, restoring the one it replaced.
+    fn end_ticket(&mut self, previous: Option<(u64, EntryTicket)>) {
+        self.ticket = previous;
+    }
+
+    /// Pins the lifetime `id` names; refused as an entry would be.
+    pub(in crate::game) fn pin(
+        &mut self,
+        lp: &ServerTurn,
+        id: LevelId,
+    ) -> std::result::Result<LevelPin, NotEntered> {
+        level_entry::LevelLocator::check(self, lp, id)?;
+        let life = self
+            .live(id.slot)
+            .and_then(|slot| slot.state.life())
+            .cloned()
+            .ok_or(NotEntered::Stale)?;
+        self.hold(&life).ok_or(NotEntered::Poisoned)
+    }
+
+    /// A gameplay pin carrying a hold from the registry's `LevelLives`, so every layer counts on one number.
+    fn hold(&mut self, life: &Rc<LevelLife>) -> Option<LevelPin> {
+        match self.lives.pin(life.lifetime()) {
+            Ok(hold) => Some(LevelPin::new(life, hold)),
+            Err(why) => {
+                log::error!(
+                    "level {}#{} has a slot but no open lifetime: {why}",
+                    life.key.dim.id(),
+                    life.key.instance
+                );
+                self.poison("a slot's lifetime is not open in the registry");
+                None
+            }
+        }
+    }
+
+    /// Pins `key`'s exact lifetime without a turn: the lease ledger's entry.
+    pub(in crate::game) fn pin_key(
+        &mut self,
+        key: LevelKey,
+    ) -> std::result::Result<LevelPin, PinMiss> {
+        let slot = self
+            .slot_of_key(key)
+            .and_then(|id| self.live(id))
+            .ok_or(PinMiss::Retired)?;
+        match &slot.state {
+            SlotState::Faulted { .. } => Err(PinMiss::Faulted),
+            SlotState::Vacant { .. } | SlotState::Shell { .. } => Err(PinMiss::Retired),
+            SlotState::Home { life, .. } | SlotState::InTurn { life, .. } => {
+                if life.is_faulted() {
+                    Err(PinMiss::Faulted)
+                } else if life.phase() == LifePhase::Retired {
+                    Err(PinMiss::Retired)
+                } else {
+                    let life = Rc::clone(life);
+                    self.hold(&life).ok_or(PinMiss::Faulted)
+                }
+            }
+        }
+    }
+
+    /// Callback-free and never panics: records the first fault on the lifetime and never moves ownership of installed boxes.
+    pub(in crate::game) fn mark_faulted(&mut self, key: LevelKey, fault: SlotFault) -> MarkOutcome {
+        let Some(id) = self.slot_of_key(key) else {
+            return MarkOutcome::Retired;
+        };
+        let Some(slot) = self.live_mut(id) else {
+            return MarkOutcome::Retired;
+        };
+        let Some(life) = slot.state.life().cloned() else {
+            return MarkOutcome::Retired;
+        };
+        if !life.record_fault(fault) {
+            return MarkOutcome::AlreadyFaulted;
+        }
+        let generation = slot.state.generation();
+        let state = std::mem::replace(
+            &mut slot.state,
+            SlotState::Vacant {
+                generation,
+                next_free: None,
+            },
+        );
+        let (state, outcome) = match state {
+            SlotState::Home { record, life, .. } => (
+                SlotState::Faulted {
+                    generation,
+                    life,
+                    record: Some(record),
+                },
+                MarkOutcome::MarkedParked,
+            ),
+            in_turn @ (SlotState::InTurn { .. } | SlotState::Shell { record: None, .. }) => {
+                (in_turn, MarkOutcome::MarkedInstalled)
+            }
+            other => (other, MarkOutcome::MarkedParked),
+        };
+        slot.state = state;
+        outcome
+    }
+
+    /// The hub row of the record parked in `key`'s slot; none while the turn holds the level's boxes.
+    fn parked_hub_row(&self, key: LevelKey) -> Option<sunrise_sim::lan::hub::levels::HubLevelId> {
+        let id = self.slot_of_key(key)?;
+        match &self.live(id)?.state {
+            SlotState::Home { record, .. }
+            | SlotState::Faulted {
+                record: Some(record),
+                ..
+            }
+            | SlotState::Shell {
+                record: Some(record),
+                ..
+            } => record.server.hub_level,
+            _ => None,
+        }
+    }
+
+    /// The only accessor that reaches a faulted slot's record: stop finishes its unset close steps through it.
+    pub(in crate::game) fn faulted_parts_mut(
+        &mut self,
+        key: LevelKey,
+        _stop: &StopTicket,
+    ) -> Option<level_parts::LevelPartsMut<'_>> {
+        let id = self.slot_of_key(key)?;
+        match &mut self.live_mut(id)?.state {
+            SlotState::Faulted {
+                record: Some(record),
+                ..
+            } => Some(level_parts::LevelPartsMut {
+                dim: key.dim,
+                common: &mut record.common,
+                server: &mut record.server,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Takes the parked root shell out of the slab at depth 0 and retires its lifetime; the caller drops the record and retires its save.
+    pub(in crate::game) fn evict_shell(
+        &mut self,
+    ) -> std::result::Result<Option<LevelRecord>, Busy> {
+        if self.depth != 0 {
+            return Ok(None);
+        }
+        let Some(position) = self.slots.iter().position(|slot| {
+            matches!(
+                slot.state,
+                SlotState::Shell {
+                    record: Some(_),
+                    ..
+                }
+            ) && self.turn.is_none_or(|turn| turn.index != slot.index)
+        }) else {
+            return Ok(None);
+        };
+        let Some(life) = self.slots[position].state.life().cloned() else {
+            return Ok(None);
+        };
+        match self.retire_life(&life) {
+            Ok(()) => {}
+            Err(CloseRefused::Busy { .. }) => return Err(Busy),
+            Err(CloseRefused::NotOpen) => {
+                self.poison("a shell's lifetime is not open in the registry")
+            }
+        }
+        let next_free = self.free;
+        let slot = &mut self.slots[position];
+        let id = LevelSlotId {
+            index: slot.index,
+            generation: slot.state.generation(),
+        };
+        let next_gen = id
+            .generation
+            .checked_add(1)
+            .expect("level slot generations exhausted");
+        let dim = slot.dim;
+        let SlotState::Shell {
+            record: Some(record),
+            ..
+        } = std::mem::replace(
+            &mut slot.state,
+            SlotState::Vacant {
+                generation: next_gen,
+                next_free,
+            },
+        )
+        else {
+            unreachable!("found a parked shell above");
+        };
+        self.by_instance.remove(&life.key.instance);
+        self.free = Some(id.index);
+        self.unindex_slot(dim);
+        if self.root == Some(id) {
+            self.root = None;
+        }
+        self.reorder();
+        Ok(Some(record))
+    }
+
+    /// Stop's root path: the installed root becomes the one shell; its boxes land in it when the turn is released.
+    fn shell_installed_root(&mut self) -> std::result::Result<(), Busy> {
+        let Some(turn) = self.turn else {
+            return Err(Busy);
+        };
+        if self.depth != 0 {
+            return Err(Busy);
+        }
+        let Some(slot) = self.live_mut(turn) else {
+            return Err(Busy);
+        };
+        let generation = slot.state.generation();
+        let state = std::mem::replace(
+            &mut slot.state,
+            SlotState::Vacant {
+                generation,
+                next_free: None,
+            },
+        );
+        slot.state = match state {
+            SlotState::InTurn { life, .. } => SlotState::Shell {
+                generation,
+                life,
+                record: None,
+            },
+            other => {
+                slot.state = other;
+                return Err(Busy);
+            }
+        };
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "level_open_tests.rs"]
+mod level_open_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sunrise_sim::turn_changes::ConsumerId;
 
-    fn dirty_test_chunk(game: &mut crate::game::ServerGame<'_>) {
-        let chunk = sunrise_level::chunk::Chunk::with_layout(0, 0, game.world.layout());
-        game.world.chunks.insert((0, 0), Arc::new(chunk));
-        game.world.modified.insert((0, 0));
+    fn dirty_test_chunk(lp: &mut crate::game::server_side::ServerTurn) {
+        let chunk = sunrise_level::chunk::Chunk::with_layout(0, 0, lp.common.lv.world.layout());
+        lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+        lp.common.lv.world.modified.insert((0, 0));
     }
 
     fn queue_unencodable_entity_record(save: &SaveDir) {
@@ -2722,46 +5599,44 @@ mod tests {
         use sunrise_sim::save::{Level, LevelShape};
         mod_platform::testing::with_mods(Vec::new().into(), || {
             with_game(|game| {
-                let root = tempfile::tempdir().unwrap();
-                game.server.world_root = root.path().to_path_buf();
-                game.server.save.0 = Arc::new(SaveDir::new(
-                    game.server.world_root.clone(),
-                    LevelShape::OVERWORLD,
-                    Some(Default::default()),
-                ));
-                game.level.name = "saved despite two refused records".into();
-                let mut folders = Vec::new();
-                for dim in [Dim::Nether, Dim::End, Dim::Overworld] {
-                    game.enter_level(dim).unwrap();
-                    dirty_test_chunk(game);
-                    folders.push((
-                        dim,
-                        game.server.save.0.root.clone(),
-                        game.server.save.0.shape,
+                game.with_turn(|game, lp| {
+                    let root = tempfile::tempdir().unwrap();
+                    game.server.session.install_fixture_root(root.path());
+                    lp.lv.save.0 = Arc::new(SaveDir::new(
+                        root.path().to_path_buf(),
+                        LevelShape::OVERWORLD,
+                        Some(Default::default()),
                     ));
-                    if dim != Dim::End {
-                        queue_unencodable_entity_record(&game.server.save.0);
+                    game.level.name = "saved despite two refused records".into();
+                    let mut folders = Vec::new();
+                    for dim in [Dim::Nether, Dim::End, Dim::Overworld] {
+                        game.set_root_dim(lp, dim).unwrap();
+                        dirty_test_chunk(lp);
+                        folders.push((dim, lp.lv.save.0.root.clone(), lp.lv.save.0.shape));
+                        if dim != Dim::End {
+                            queue_unencodable_entity_record(&lp.lv.save.0);
+                        }
                     }
-                }
-                assert_eq!(
-                    game.save_all_reply().translation_key(),
-                    Some("commands.save.success")
-                );
-                assert_eq!(game.server.save.0.record_save_failures(), 2);
-                assert_eq!(game.dim, Dim::Overworld);
-                assert_eq!(
-                    Level::read(root.path()).unwrap().name,
-                    "saved despite two refused records"
-                );
-                for (_, folder, shape) in folders {
-                    assert!(
-                        SaveDir::new(folder.clone(), shape, None)
-                            .raw_chunk(0, 0)
-                            .is_some(),
-                        "{} was not written",
-                        folder.display()
+                    assert_eq!(
+                        game.save_all_reply(lp).translation_key(),
+                        Some("commands.save.success")
                     );
-                }
+                    assert_eq!(lp.lv.save.0.record_save_failures(), 2);
+                    assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                    assert_eq!(
+                        Level::read(root.path()).unwrap().name,
+                        "saved despite two refused records"
+                    );
+                    for (_, folder, shape) in folders {
+                        assert!(
+                            SaveDir::new(folder.clone(), shape, None)
+                                .raw_chunk(0, 0)
+                                .is_some(),
+                            "{} was not written",
+                            folder.display()
+                        );
+                    }
+                });
             });
         });
     }
@@ -2777,34 +5652,117 @@ mod tests {
             || {
                 mod_platform::testing::with_mods(Vec::new().into(), || {
                     with_game(|game| {
-                        let root = tempfile::tempdir().unwrap();
-                        game.server.world_root = root.path().to_path_buf();
-                        game.server.save.0 = Arc::new(SaveDir::new(
-                            game.server.world_root.clone(),
-                            LevelShape::OVERWORLD,
-                            Some(Default::default()),
-                        ));
-                        let id = "test_idle:record_failure";
-                        let flat =
-                            RuntimeLevel::new("minecraft:overworld", RuntimeGenerator::Flat, 1);
-                        game.runtime_level_open(id, flat).unwrap();
-                        game.apply_runtime_levels();
-                        assert!(game.runtime_level_is_open(id));
-                        let custom = Dim::extra(id).unwrap();
-                        game.enter_level(custom).unwrap();
-                        dirty_test_chunk(game);
-                        queue_unencodable_entity_record(&game.server.save.0);
-                        let disk = SaveDir::new(
-                            game.server.save.0.root.clone(),
-                            game.server.save.0.shape,
-                            None,
-                        );
-                        game.enter_level(Dim::Overworld).unwrap();
-                        game.close_parked_level(custom).unwrap();
-                        assert_eq!(game.dim, Dim::Overworld);
-                        assert!(!game.server.levels.0.parked.contains_key(&custom));
-                        assert_eq!(game.server.save.0.record_save_failures(), 1);
-                        assert!(disk.raw_chunk(0, 0).is_some());
+                        game.with_turn(|game, lp| {
+                            let root = tempfile::tempdir().unwrap();
+                            game.server.session.install_fixture_root(root.path());
+                            lp.lv.save.0 = Arc::new(SaveDir::new(
+                                root.path().to_path_buf(),
+                                LevelShape::OVERWORLD,
+                                Some(Default::default()),
+                            ));
+                            let id = "test_idle:record_failure";
+                            let flat =
+                                RuntimeLevel::new("minecraft:overworld", RuntimeGenerator::Flat, 1);
+                            game.runtime_level_open(id, flat).unwrap();
+                            game.apply_runtime_levels(lp);
+                            assert!(game.runtime_level_is_open(id));
+                            let custom = Dim::extra(id).unwrap();
+                            game.set_root_dim(lp, custom).unwrap();
+                            dirty_test_chunk(lp);
+                            queue_unencodable_entity_record(&lp.lv.save.0);
+                            let disk =
+                                SaveDir::new(lp.lv.save.0.root.clone(), lp.lv.save.0.shape, None);
+                            game.set_root_dim(lp, Dim::Overworld).unwrap();
+                            game.close_parked_level(lp, custom).unwrap();
+                            assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                            assert!(!game.server.levels.0.is_home(custom));
+                            assert_eq!(lp.lv.save.0.record_save_failures(), 1);
+                            assert!(disk.raw_chunk(0, 0).is_some());
+                        });
+                    });
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_panicking_destructor_of_a_closed_level_still_retires_its_save_and_unpublishes_it() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use mod_api::{RuntimeGenerator, RuntimeLevel};
+        use sunrise_sim::save::{LevelShape, SaveClosed};
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("parked drop");
+            }
+        }
+        sunrise_gameplay_common::game::in_own_process(
+            "game::server_side::levels::tests::a_panicking_destructor_of_a_closed_level_still_retires_its_save_and_unpublishes_it",
+            || {
+                mod_platform::testing::with_mods(Vec::new().into(), || {
+                    with_game(|game| {
+                        let panic_key =
+                            sunrise_mod_runtime::attachments::CheckedAttachmentType::new(
+                                sunrise_mod_runtime::attachments::AttachmentType {
+                                    namespace: "test",
+                                    name: "closed_level_drop_panic",
+                                    default: || PanicOnDrop,
+                                    codec: None,
+                                    copy_on_death: false,
+                                    sync_codec: None,
+                                },
+                            )
+                            .unwrap();
+                        game.with_turn(|game, lp| {
+                            let root = tempfile::tempdir().unwrap();
+                            game.server.session.install_fixture_root(root.path());
+                            lp.lv.save.0 = Arc::new(SaveDir::new(
+                                root.path().to_path_buf(),
+                                LevelShape::OVERWORLD,
+                                Some(Default::default()),
+                            ));
+                            let id = "test_drop:panic";
+                            let flat =
+                                RuntimeLevel::new("minecraft:overworld", RuntimeGenerator::Flat, 1);
+                            game.runtime_level_open(id, flat).unwrap();
+                            game.apply_runtime_levels(lp);
+                            let custom = Dim::extra(id).unwrap();
+                            game.set_root_dim(lp, custom).unwrap();
+                            lp.common.lv.world.attachments.unbind_index();
+                            panic_key
+                                .set(
+                                    &mut lp.common.lv.world.attachments,
+                                    sunrise_mod_runtime::attachments::Holder::Level,
+                                    PanicOnDrop,
+                                )
+                                .unwrap();
+                            game.set_root_dim(lp, Dim::Overworld).unwrap();
+                            let save = game
+                                .server
+                                .levels
+                                .0
+                                .home(custom)
+                                .map(|level| &level.server.save.0)
+                                .unwrap()
+                                .clone();
+                            game.runtime_level_unload(lp, id).unwrap();
+
+                            let unload =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    game.apply_runtime_levels(lp)
+                                }));
+
+                            let payload = unload.expect_err("the destructor panicked");
+                            assert_eq!(
+                                payload.downcast_ref::<&str>().copied(),
+                                Some("parked drop")
+                            );
+                            let refused = save.save_entities(Vec::new()).unwrap_err();
+                            assert!(refused.downcast_ref::<SaveClosed>().is_some());
+                            assert!(!game.runtime_level_is_open(id));
+                            assert!(Dim::extra(id).is_none());
+                        });
                     });
                 });
             },
@@ -2861,59 +5819,69 @@ mod tests {
             .into(),
             || {
                 with_game(|game| {
-                    let root = tempfile::tempdir().unwrap();
-                    game.server.world_root = root.path().to_owned();
-                    game.enter_level(Dim::Nether).unwrap();
-                    for (x, item) in [(0, "minecraft:diamond"), (1, "minecraft:gold_ingot")] {
-                        let chunk = Arc::new(Chunk::with_layout(x, 0, game.world.layout()));
-                        game.world.chunks.insert((x, 0), chunk);
-                        game.world.modified.insert((x, 0));
-                        game.spawn_item(
-                            ItemStack {
-                                item: item.into(),
-                                count: 1,
-                                damage: 0,
-                                extra: None,
-                            },
-                            [f64::from(x * 16) + 0.5, 64.0, 0.5],
-                            [0.0; 3],
-                            0,
+                    game.with_turn(|game, lp| {
+                        let root = tempfile::tempdir().unwrap();
+                        game.server.session.install_fixture_root(root.path());
+                        game.set_root_dim(lp, Dim::Nether).unwrap();
+                        for (x, item) in [(0, "minecraft:diamond"), (1, "minecraft:gold_ingot")] {
+                            let chunk =
+                                Arc::new(Chunk::with_layout(x, 0, lp.common.lv.world.layout()));
+                            lp.common.lv.world.chunks.insert((x, 0), chunk);
+                            lp.common.lv.world.modified.insert((x, 0));
+                            game.spawn_item(
+                                lp,
+                                ItemStack {
+                                    item: item.into(),
+                                    count: 1,
+                                    damage: 0,
+                                    extra: None,
+                                },
+                                [f64::from(x * 16) + 0.5, 64.0, 0.5],
+                                [0.0; 3],
+                                0,
+                            );
+                        }
+                        let previous = Tag::compound([("marker", Tag::Int(47))]);
+                        lp.lv
+                            .save
+                            .0
+                            .save_entities(vec![((0, 0), vec![previous.clone()])])
+                            .unwrap();
+                        let invalid = (0..=DISK_WRITE_NESTING_GUARD)
+                            .fold(Tag::Int(0), |nested, _| Tag::List(vec![nested]));
+                        game.spawn_loaded_entity(lp, (0, 0), invalid);
+                        let disk =
+                            SaveDir::new(lp.lv.save.0.root.clone(), lp.lv.save.0.shape, None);
+                        game.set_root_dim(lp, Dim::Overworld).unwrap();
+                        game.evict_idle_level_chunks(lp, Dim::Nether).unwrap();
+                        game.set_root_dim(lp, Dim::Nether).unwrap();
+                        assert!(lp.common.lv.world.chunks.contains_key(&(0, 0)));
+                        assert!(lp.common.lv.world.modified.contains(&(0, 0)));
+                        assert!(!lp.common.lv.world.chunks.contains_key(&(1, 0)));
+                        assert!(!lp.common.lv.world.modified.contains(&(1, 0)));
+                        let items: Vec<_> = lp.common.lv.store.iter_live_keys().collect();
+                        assert_eq!(items.len(), 1);
+                        assert_eq!(
+                            lp.common
+                                .lv
+                                .bodies
+                                .items
+                                .get(items[0])
+                                .unwrap()
+                                .stack
+                                .item
+                                .as_ref(),
+                            "minecraft:diamond"
                         );
-                    }
-                    let previous = Tag::compound([("marker", Tag::Int(47))]);
-                    game.server
-                        .save
-                        .0
-                        .save_entities(vec![((0, 0), vec![previous.clone()])])
-                        .unwrap();
-                    let invalid = (0..=DISK_WRITE_NESTING_GUARD)
-                        .fold(Tag::Int(0), |nested, _| Tag::List(vec![nested]));
-                    game.spawn_loaded_entity((0, 0), invalid, None);
-                    let disk = SaveDir::new(
-                        game.server.save.0.root.clone(),
-                        game.server.save.0.shape,
-                        None,
-                    );
-                    game.enter_level(Dim::Overworld).unwrap();
-                    game.evict_idle_level_chunks(Dim::Nether).unwrap();
-                    game.enter_level(Dim::Nether).unwrap();
-                    assert!(game.world.chunks.contains_key(&(0, 0)));
-                    assert!(game.world.modified.contains(&(0, 0)));
-                    assert!(!game.world.chunks.contains_key(&(1, 0)));
-                    assert!(!game.world.modified.contains(&(1, 0)));
-                    assert_eq!(game.entities.dropped.len(), 1);
-                    assert_eq!(
-                        game.entities.dropped[0].stack.item.as_ref(),
-                        "minecraft:diamond"
-                    );
-                    assert_eq!(disk.load_entities(0, 0).unwrap(), [previous]);
-                    let neighbor = disk.load_entities(1, 0).unwrap();
-                    assert_eq!(neighbor.len(), 1);
-                    assert_eq!(
-                        neighbor[0].get("Item").and_then(|item| item.get("id")),
-                        Some(&Tag::String("minecraft:gold_ingot".into()))
-                    );
-                    assert!(disk.raw_chunk(1, 0).is_some());
+                        assert_eq!(disk.load_entities(0, 0).unwrap(), [previous]);
+                        let neighbor = disk.load_entities(1, 0).unwrap();
+                        assert_eq!(neighbor.len(), 1);
+                        assert_eq!(
+                            neighbor[0].get("Item").and_then(|item| item.get("id")),
+                            Some(&Tag::String("minecraft:gold_ingot".into()))
+                        );
+                        assert!(disk.raw_chunk(1, 0).is_some());
+                    });
                 })
             },
         );
@@ -2931,1072 +5899,823 @@ mod tests {
         use sunrise_items::items::ItemStack;
 
         with_resident_game(|game| {
-            game.spawn_item(
-                ItemStack::new("minecraft:diamond", 1),
-                [0.5, 64.0, 0.5],
-                [0.0; 3],
-                0,
-            );
-            let id = game.common.entities.dropped[0].core.id;
-            let uuid = game.uuid_for(id);
-            let sections = game.entity_chunks(&HashSet::from([(0, 0)]), true);
-            assert_eq!(sections.len(), 1);
-            let (chunk, records) = &sections[0];
-            assert_eq!(*chunk, (0, 0));
-            assert_eq!(records.len(), 1);
-            assert_eq!(sunrise_sim::entity_nbt::uuid(&records[0]), Some(uuid));
-            assert!(game.common.entities.dropped.is_empty());
-            assert!(!game.common.persist.uuids.contains_key(&id));
+            game.with_turn(|game, lp| {
+                game.spawn_item(
+                    lp,
+                    ItemStack::new("minecraft:diamond", 1),
+                    [0.5, 64.0, 0.5],
+                    [0.0; 3],
+                    0,
+                );
+                let (_, item) = lp
+                    .common
+                    .lv
+                    .store
+                    .iter_live_bases()
+                    .next()
+                    .expect("the item");
+                let uuid = item.uuid;
+                let sections = game.entity_chunks(lp, &HashSet::from([(0, 0)]), true);
+                assert_eq!(sections.len(), 1);
+                let (chunk, records) = &sections[0];
+                assert_eq!(*chunk, (0, 0));
+                assert_eq!(records.len(), 1);
+                assert_eq!(sunrise_sim::entity_nbt::uuid(&records[0]), Some(uuid));
+                assert_eq!(lp.common.lv.store.live_count(), 0);
+                assert!(
+                    lp.common
+                        .lv
+                        .store
+                        .by_uuid(sunrise_sim::store::base::uuid_to_u128(uuid))
+                        .is_none()
+                );
+            });
         });
+    }
+
+    #[test]
+    fn exact_level_addresses_belong_to_one_registry_and_incarnation() {
+        let mut levels = Levels::default();
+        let other = Levels::default();
+        let dim = Dim::Overworld;
+        levels.claim_in_turn(dim, 1);
+        let old = levels
+            .locate_open(dim, None, LevelKey { dim, instance: 1 })
+            .unwrap();
+        assert!(matches!(
+            levels.locate_exact(old, None, LevelKey { dim, instance: 1 }),
+            Some(LevelResidence::Installed)
+        ));
+        assert!(
+            other
+                .locate_exact(old, None, LevelKey { dim, instance: 1 })
+                .is_none()
+        );
+        levels.close_incarnation(dim);
+        assert!(
+            levels
+                .locate_exact(old, None, LevelKey { dim, instance: 1 })
+                .is_none()
+        );
+        levels.open_incarnation(dim);
+        let opened = levels
+            .locate_open(dim, None, LevelKey { dim, instance: 1 })
+            .unwrap();
+        assert_ne!(old, opened);
+        assert!(
+            levels
+                .locate_exact(old, None, LevelKey { dim, instance: 1 })
+                .is_none()
+        );
+        levels.clear();
+        assert!(
+            levels
+                .locate_exact(opened, None, LevelKey { dim, instance: 1 })
+                .is_none()
+        );
     }
 
     #[test]
     fn levels_clear_retires_the_level_order() {
         let mut levels = Levels::default();
-        levels.order.push(Dim::Nether);
+        levels.announce(Dim::Nether);
         assert!(!levels.order.is_empty());
         levels.clear();
         assert!(levels.order.is_empty());
-        assert!(levels.parked.is_empty());
+        assert_eq!(levels.home_count(), 0);
     }
 
     #[test]
     fn idle_maintenance_respects_pause() {
-        // Server pause skips parked-level maintenance; unpaused ticks (including
-        // `/tick freeze`, where `paused == false`) still run it.
+        // Server pause skips resting-level maintenance; unpaused ticks (including `/tick freeze`) still run it.
         assert!(!should_run_idle_maintenance(true));
         assert!(should_run_idle_maintenance(false));
     }
 
-    fn make_flat_terrain(game: &crate::game::ServerGame<'_>, seed: i64) -> Arc<VanillaTerrain> {
-        let directory = game.common.options.resources.join("worldgen");
-        Arc::new(
-            VanillaTerrain::for_flat(
-                sunrise_sim::vanillagen::TerrainResources {
-                    data: Some(&game.common.pack.data_changes),
-                    dir: &directory,
-                    registry: game.common.pack.assets.registry,
-                    biomes: sunrise_gameplay_common::world_biomes!(game),
-                    item_data: &game.common.res.core.item_data,
-                },
-                &Default::default(),
-                seed,
-                &sunrise_world::worldgen::generator::FlatSettings {
-                    layers: vec![
-                        ("minecraft:bedrock".into(), 1),
-                        ("minecraft:dirt".into(), 2),
-                        ("minecraft:grass_block".into(), 1),
-                    ],
-                    biome: "minecraft:plains".into(),
-                    structure_overrides: Some(Vec::new()),
-                    features: false,
-                    lakes: false,
-                },
-                false,
-            )
-            .expect("flat terrain"),
+    fn slab_snapshot(
+        levels: &Levels,
+    ) -> (Vec<(Dim, u8, u32, u32)>, Option<LevelSlotId>, u32, Vec<u32>) {
+        let slots = levels
+            .slots
+            .iter()
+            .map(|slot| {
+                let tag = match slot.state {
+                    SlotState::Vacant { .. } => 0,
+                    SlotState::Home { .. } => 1,
+                    SlotState::InTurn { .. } => 2,
+                    SlotState::Shell { .. } => 3,
+                    SlotState::Faulted { .. } => 4,
+                };
+                (slot.dim, tag, slot.state.generation(), slot.pins)
+            })
+            .collect();
+        (slots, levels.turn, levels.depth, levels.positions.clone())
+    }
+
+    fn park_as_shell(levels: &mut Levels, slot: LevelSlotId) {
+        let parked = levels.live_mut(slot).expect("a live slot");
+        let dim = parked.dim;
+        let generation = parked.state.generation();
+        let vacant = SlotState::Vacant {
+            generation,
+            next_free: None,
+        };
+        let SlotState::Home { record, life, .. } = std::mem::replace(&mut parked.state, vacant)
+        else {
+            panic!("a parked level");
+        };
+        parked.state = SlotState::Shell {
+            generation,
+            life,
+            record: Some(record),
+        };
+        if let Some(index) = levels.order.iter().position(|&level| level == dim) {
+            levels.retire_at(index);
+        }
+    }
+
+    fn fixture_level(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) -> LevelSlotId {
+        game.test_admit(
+            lp,
+            crate::game::server_side::admission::LevelChoice::fixture(dim),
         )
+        .slot
     }
 
     #[test]
     #[ignore = "daily"]
-    fn end_state_swap_level_exchanges_real_locators_and_keeps_siblings() {
-        use crate::game::native_entity_refs::tests::{run_fresh_cases, with_game};
-        use sunrise_core::{geometry::Vec3, position::BlockPos};
-        use sunrise_gameplay_common::game::end_state::{
-            Arriving, EndFlash, EndLevelState, EndState, EyeOfEnder, GatewayArrival, GatewayJob,
-        };
+    fn begin_on_a_stale_or_shell_id_changes_nothing() {
+        use crate::game::native_entity_refs::tests::with_game;
 
-        if run_fresh_cases(
-            "game::server_side::levels::tests::end_state_swap_level_exchanges_real_locators_and_keeps_siblings",
-            "SUNRISE_END_STATE_SWAP_CHILD",
-            &["swap"],
-        ) {
-            return;
-        }
         with_game(|game| {
-            let terrain_a = make_flat_terrain(game, 12345);
-            let terrain_b = make_flat_terrain(game, 67890);
-
-            let mut traveller = sunrise_sim::end_gateway::Traveller::default();
-            traveller.enter_with_delay(BlockPos::new(2, 64, 3), 23);
-            let mut flash = EndFlash::default();
-            flash.tick(150);
-            flash.x_angle = 10.0;
-            flash.y_angle = 20.0;
-            let expected_intensity = flash.intensity(0.5);
-            let expected_pose = flash.pose();
-
-            let mut state = EndState {
-                gateway_cooldown: 17,
-                gateways: [(9, traveller)].into_iter().collect(),
-                arrivals: vec![GatewayArrival {
-                    traveller: Arriving::Live(77),
-                    membership: Default::default(),
-                    job: GatewayJob::Known {
-                        exit: [1, 2, 3],
-                        exact: true,
-                    },
-                    target: Vec3::new(4.0, 5.0, 6.0),
-                }],
-                areas: vec![(3, 4)],
-                tickets: vec![((5, 6), 99)],
-                locator: std::sync::Mutex::new(Some(terrain_a.clone())),
-                eyes: vec![EyeOfEnder {
-                    id: 55,
-                    position: glam::DVec3::new(1.0, 2.0, 3.0),
-                    previous: glam::DVec3::new(0.5, 1.5, 2.5),
-                    velocity: glam::DVec3::new(0.1, 0.2, 0.3),
-                    target: glam::DVec3::new(10.0, 20.0, 30.0),
-                    life: 12,
-                    survive: true,
-                }],
-                flash,
-            };
-            let mut parked = EndLevelState::new(Some(terrain_b.clone()));
-
-            let check_siblings = |s: &EndState| {
-                assert_eq!(s.gateway_cooldown, 17);
-                assert_eq!(s.gateways.len(), 1);
-                let mut copy = s.gateways[&9];
-                assert_eq!(copy.cooldown(), 0);
-                assert!(!copy.is_done());
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let nether_slot = game.server.levels.0.slot(Dim::Nether).unwrap();
+                let stale_slot = LevelSlotId {
+                    index: nether_slot.index,
+                    generation: nether_slot.generation + 1,
+                };
+                let oob_slot = LevelSlotId {
+                    index: 99,
+                    generation: 0,
+                };
+                let before = slab_snapshot(&game.server.levels.0);
                 assert_eq!(
-                    copy.travel_with_delay(true, 23),
-                    Some(BlockPos::new(2, 64, 3))
+                    game.server.levels.0.begin(stale_slot).err(),
+                    Some(NotEntered::Stale)
                 );
-                assert_eq!(copy.cooldown(), 23);
-                assert_eq!(s.arrivals.len(), 1);
-                assert!(matches!(s.arrivals[0].traveller, Arriving::Live(77)));
                 assert_eq!(
-                    s.arrivals[0].job,
-                    GatewayJob::Known {
-                        exit: [1, 2, 3],
-                        exact: true,
-                    }
+                    game.server.levels.0.begin(oob_slot).err(),
+                    Some(NotEntered::Stale)
                 );
-                assert_eq!(s.arrivals[0].target, Vec3::new(4.0, 5.0, 6.0));
-                assert_eq!(s.areas, vec![(3, 4)]);
-                assert_eq!(s.tickets, vec![((5, 6), 99)]);
-                assert_eq!(s.eyes.len(), 1);
-                let eye = &s.eyes[0];
-                assert_eq!(eye.id, 55);
-                assert_eq!(eye.position, glam::DVec3::new(1.0, 2.0, 3.0));
-                assert_eq!(eye.previous, glam::DVec3::new(0.5, 1.5, 2.5));
-                assert_eq!(eye.velocity, glam::DVec3::new(0.1, 0.2, 0.3));
-                assert_eq!(eye.target, glam::DVec3::new(10.0, 20.0, 30.0));
-                assert_eq!(eye.life, 12);
-                assert!(eye.survive);
-                assert_eq!(s.flash.x_angle, 10.0);
-                assert_eq!(s.flash.y_angle, 20.0);
-                assert_eq!(s.flash.intensity(0.5), expected_intensity);
-                assert_eq!(s.flash.pose(), expected_pose);
-            };
+                assert_eq!(slab_snapshot(&game.server.levels.0), before);
 
-            state.swap_level(&mut parked);
-            check_siblings(&state);
-            assert!(Arc::ptr_eq(&state.locator().unwrap(), &terrain_b));
-            assert!(Arc::ptr_eq(parked.locator.as_ref().unwrap(), &terrain_a));
-
-            state.swap_level(&mut parked);
-            check_siblings(&state);
-            assert!(Arc::ptr_eq(&state.locator().unwrap(), &terrain_a));
-            assert!(Arc::ptr_eq(parked.locator.as_ref().unwrap(), &terrain_b));
-
-            let mut empty = EndLevelState::new(None);
-            state.swap_level(&mut empty);
-            check_siblings(&state);
-            assert!(state.locator().is_none());
-            assert!(Arc::ptr_eq(empty.locator.as_ref().unwrap(), &terrain_a));
-
-            state.swap_level(&mut empty);
-            check_siblings(&state);
-            assert!(Arc::ptr_eq(&state.locator().unwrap(), &terrain_a));
-            assert!(empty.locator.is_none());
+                park_as_shell(&mut game.server.levels.0, nether_slot);
+                let before_shell = slab_snapshot(&game.server.levels.0);
+                assert_eq!(
+                    game.server.levels.0.begin(nether_slot).err(),
+                    Some(NotEntered::ShellLevel)
+                );
+                assert_eq!(slab_snapshot(&game.server.levels.0), before_shell);
+                assert_eq!(game.test_evict_shell().ok(), Some(true));
+                assert!(game.server.levels.0.slot(Dim::Nether).is_none());
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
         });
     }
 
     #[test]
     #[ignore = "daily"]
-    fn production_level_swap_exchanges_all_six_subsystems_and_keeps_siblings() {
-        use crate::game::native_entity_refs::tests::{run_fresh_cases, with_game};
-        use std::rc::Rc;
-        use sunrise_core::{geometry::Vec3, position::BlockPos};
-        use sunrise_gameplay_common::game::end_state::{
-            Arriving, EndFlash, EndLevelState, EyeOfEnder, GatewayArrival, GatewayJob,
-        };
-        use sunrise_level::{
-            block_entity_ticks::{Bell, ConduitServer, EndGateway, Ticker},
-            chunk::Chunk,
-            sculk::WardenSpawnTracker,
-            shulker_box::{Shulker, ShulkerStatus},
-        };
-        use sunrise_sim::{
-            mobs::Who,
-            nether_portal::{PortalState, Process},
-            patrol::PatrolSpawner,
-            raid::Raids,
-            save::LevelShape,
-            ticket_levels::SpawnTicketKind,
-        };
-        use sunrise_world::registry::BlockStateId;
+    fn run_in_level_a_b_a_keeps_sentinels_and_rests_every_slot() {
+        use crate::game::native_entity_refs::tests::with_game;
 
-        /// The mask of `chunk`'s one randomly ticking section as the random tick loop leaves
-        /// it: `tick_chunk_view` builds it when it finds the section unchanged a second time.
-        fn built_mask(
-            sections: &mut sunrise_sim::random_tick_sections::RandomTickSections,
-            key: (i32, i32),
-            chunk: &Arc<Chunk>,
-            facts: &sunrise_sim::blocks::BlockFacts,
-            behaviours: &sunrise_world::level::Behaviours,
-        ) -> Rc<sunrise_world::level::RandomTickMask> {
-            let mut mask = None;
-            for _ in 0..2 {
-                let (_, masks) = sections.tick_chunk_view(
-                    key,
-                    chunk,
-                    facts,
-                    |id| behaviours.random_tick_candidate(BlockStateId(id)),
-                    0,
-                    i32::MAX,
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let a = LevelId::loaded(lp, game, Dim::Overworld).unwrap();
+                let b = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                let overworld = lp.common.lv.store.instance();
+                lp.common
+                    .lv
+                    .store
+                    .turn_changes_mut()
+                    .ack_consumer(ConsumerId::Seen);
+                let discontinuities = lp.common.lv.store.turn_changes().discontinuity_count();
+                lp.lv.lid_openers.insert((1, 0, 0), 11);
+                game.run_in_level(lp, b, |g, lp| {
+                    assert_eq!(lp.common.lv.dim(), Dim::Nether);
+                    let nether = lp.common.lv.store.instance();
+                    assert_ne!(nether, overworld);
+                    assert_eq!(lp.common.lv.store.turn_changes().level(), Some(nether));
+                    assert_eq!(g.server.levels.0.depth, 1);
+                    assert!(g.server.levels.0.is_pinned(Dim::Overworld));
+                    lp.lv.lid_openers.insert((2, 0, 0), 22);
+                    g.run_in_level(lp, a, |g, lp| {
+                        assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                        assert_eq!(g.server.levels.0.depth, 2);
+                        assert!(g.server.levels.0.is_pinned(Dim::Nether));
+                        assert_eq!(lp.lv.lid_openers.get(&(1, 0, 0)), Some(&11));
+                        lp.lv.lid_openers.insert((3, 0, 0), 33);
+                    })
+                    .unwrap();
+                    assert_eq!(lp.common.lv.dim(), Dim::Nether);
+                    assert_eq!(g.server.levels.0.depth, 1);
+                    assert_eq!(lp.lv.lid_openers.get(&(2, 0, 0)), Some(&22));
+                })
+                .unwrap();
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                assert_eq!(game.server.levels.0.depth, 0);
+                assert_eq!(lp.lv.lid_openers.get(&(1, 0, 0)), Some(&11));
+                assert_eq!(lp.lv.lid_openers.get(&(3, 0, 0)), Some(&33));
+                let feed = lp.common.lv.store.turn_changes();
+                assert_eq!(feed.level(), Some(overworld));
+                assert_eq!(feed.discontinuity_count(), discontinuities);
+                assert!(!feed.consumer_needs_rebuild(ConsumerId::Seen));
+                assert_eq!(
+                    game.server
+                        .levels
+                        .0
+                        .home(Dim::Nether)
+                        .unwrap()
+                        .server
+                        .lid_openers
+                        .get(&(2, 0, 0)),
+                    Some(&22)
                 );
-                mask = masks.iter().flatten().next().cloned();
-            }
-            mask.expect("the second unchanged tick builds the mask")
-        }
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+            assert!(game.server.levels.0.is_home(Dim::Overworld));
+            assert!(game.server.levels.0.is_home(Dim::Nether));
+            assert!(game.server.levels.0.slots.iter().all(|s| s.pins == 0));
+        });
+    }
 
-        if run_fresh_cases(
-            "game::server_side::levels::tests::production_level_swap_exchanges_all_six_subsystems_and_keeps_siblings",
-            "SUNRISE_LEVEL_SWAP_CHILD",
-            &["swap"],
-        ) {
-            return;
-        }
-        mod_platform::testing::with_mods(Vec::new().into(), || {
-            with_game(|game| {
+    #[test]
+    #[ignore = "daily"]
+    fn a_panic_at_depth_two_restores_the_root_and_every_pin() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::End).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let nether = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                let end = LevelId::loaded(lp, game, Dim::End).unwrap();
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = game.run_in_level(lp, nether, |g, lp| {
+                        let _ = g.run_in_level(lp, end, |_, _| panic!("depth two"));
+                    });
+                }));
+                assert_eq!(
+                    panicked
+                        .expect_err("inner scope panicked")
+                        .downcast_ref::<&str>()
+                        .copied(),
+                    Some("depth two")
+                );
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                assert_eq!(game.server.levels.0.depth, 0);
+                assert!(game.server.levels.0.slots.iter().all(|s| s.pins == 0));
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn close_of_a_pinned_or_turn_level_is_busy_and_changes_nothing() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let ow_slot = game.server.levels.0.slot(Dim::Overworld).unwrap();
+                let nether_slot = game.server.levels.0.slot(Dim::Nether).unwrap();
+                let nether = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                let snap_turn = slab_snapshot(&game.server.levels.0);
+                assert!(matches!(game.server.levels.0.close(ow_slot), Err(Busy)));
+                assert_eq!(slab_snapshot(&game.server.levels.0), snap_turn);
+
+                game.run_in_level(lp, nether, |g, _| {
+                    let snap_pinned = slab_snapshot(&g.server.levels.0);
+                    assert!(matches!(g.server.levels.0.close(ow_slot), Err(Busy)));
+                    assert!(matches!(g.server.levels.0.close(nether_slot), Err(Busy)));
+                    assert_eq!(slab_snapshot(&g.server.levels.0), snap_pinned);
+                })
+                .unwrap();
+
+                game.native_level_closed(lp, Dim::Nether);
+                assert!(game.server.levels.0.close(nether_slot).is_ok());
+                assert!(game.server.levels.0.slot(Dim::Nether).is_none());
+
+                // Wrapper-level Busy: active or pinned custom level runs no save/unload and skips `then`.
                 let root = tempfile::tempdir().unwrap();
-                game.server.world_root = root.path().to_path_buf();
-                game.server.save.0 = Arc::new(SaveDir::new(
-                    game.server.world_root.clone(),
-                    LevelShape::OVERWORLD,
-                    Some(Default::default()),
-                ));
+                game.server.session.install_fixture_root(root.path());
+                let custom_name = "test_busy:close";
+                let flat = mod_api::RuntimeLevel::new(
+                    "minecraft:overworld",
+                    mod_api::RuntimeGenerator::Flat,
+                    1,
+                );
+                game.runtime_level_open(custom_name, flat).unwrap();
+                game.apply_runtime_levels(lp);
+                let custom = Dim::extra(custom_name).unwrap();
+                let custom_id = LevelId::loaded(lp, game, custom).unwrap();
+                let ow_id = LevelId::loaded(lp, game, Dim::Overworld).unwrap();
+                let mut then_calls = 0usize;
+                game.run_in_level(lp, custom_id, |g, lp| {
+                    let active_close = g.close_parked_level_then(lp, custom, |_| {
+                        then_calls += 1;
+                    });
+                    assert!(matches!(active_close, Err(CloseFailure::Busy)));
+                    assert_eq!(then_calls, 0);
+                    assert!(g.server.levels.0.slot(custom).is_some());
+                    assert!(g.server.levels.0.order.contains(&custom));
+                    g.run_in_level(lp, ow_id, |g, lp| {
+                        let pinned_close = g.close_parked_level_then(lp, custom, |_| {
+                            then_calls += 1;
+                        });
+                        assert!(matches!(pinned_close, Err(CloseFailure::Busy)));
+                        assert_eq!(then_calls, 0);
+                        assert!(g.server.levels.0.slot(custom).is_some());
+                        assert!(g.server.levels.0.order.contains(&custom));
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+                let resting_close = game.close_parked_level_then(lp, custom, |_| {
+                    then_calls += 1;
+                });
+                assert!(resting_close.is_ok());
+                assert_eq!(then_calls, 1);
+                assert!(game.server.levels.0.slot(custom).is_none());
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
 
-                // Populate Overworld level bundles before lazy-opening Nether so we also
-                // verify a lazily opened level starts with the default empty bundle state.
-                let grass = game
-                    .common
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:grass_block")
+    #[test]
+    #[ignore = "daily"]
+    fn a_stale_id_after_close_is_not_the_next_occupant() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                let old_slot = fixture_level(game, lp, Dim::Nether);
+                let old_id = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                let _closed = game.server.levels.0.close(old_slot).unwrap();
+                let reused_slot = fixture_level(game, lp, Dim::End);
+                assert_eq!(reused_slot.index, old_slot.index);
+                assert_ne!(reused_slot.generation, old_slot.generation);
+                assert!(game.server.levels.0.get(old_slot).is_none());
+                assert!(game.server.levels.0.get_mut(old_slot).is_none());
+                assert_eq!(
+                    game.server.levels.0.begin(old_slot).err(),
+                    Some(NotEntered::Stale)
+                );
+                assert_eq!(
+                    game.run_in_level(lp, old_id, |_, _| ()),
+                    Err(NotEntered::Stale)
+                );
+                assert!(game.server.levels.0.get(reused_slot).is_some());
+
+                // A whole-registry clear at depth 0 invalidates every pre-clear LevelSlotId, including gen 0.
+                game.server.levels.0.clear();
+                let post_clear = fixture_level(game, lp, Dim::Nether);
+                assert_eq!(post_clear.index, reused_slot.index);
+                assert!(post_clear.generation > reused_slot.generation);
+                for stale in [old_slot, reused_slot] {
+                    assert!(game.server.levels.0.get(stale).is_none());
+                    assert!(game.server.levels.0.get_mut(stale).is_none());
+                    assert_eq!(
+                        game.server.levels.0.begin(stale).err(),
+                        Some(NotEntered::Stale)
+                    );
+                    assert!(matches!(game.server.levels.0.close(stale), Err(Busy)));
+                }
+                assert!(game.server.levels.0.get(post_clear).is_some());
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn set_root_level_inside_a_scope_is_refused() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::End).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let nether = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                let end = LevelId::loaded(lp, game, Dim::End).unwrap();
+                let outcome = game
+                    .run_in_level(lp, nether, |g, lp| {
+                        let clear_outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                g.server.levels.0.clear()
+                            }));
+                        assert!(
+                            clear_outcome.is_err(),
+                            "Levels::clear inside a scope must panic before detaching records"
+                        );
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            g.set_root_level(lp, end)
+                        }))
+                    })
+                    .unwrap();
+                if cfg!(debug_assertions) {
+                    assert!(
+                        outcome.is_err(),
+                        "set_root_level inside a scope must trip debug_assert"
+                    );
+                } else {
+                    assert_eq!(outcome.unwrap(), Err(NotEntered::Stale));
+                }
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn iter_home_preserves_rank_then_insertion_order_across_slot_reuse() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                let unannounced = |game: &mut crate::game::ServerGame<'_>, dim: Dim| {
+                    let record = game.open_level(lp, dim).unwrap();
+                    game.server.levels.0.insert(record).ok().expect("insert")
+                };
+                let nether_slot = unannounced(game, Dim::Nether);
+                let _end_slot = unannounced(game, Dim::End);
+                let _closed = game.server.levels.0.close(nether_slot).unwrap();
+                let reused = unannounced(game, Dim::Nether);
+                assert_eq!(reused.index, nether_slot.index);
+                let dims: Vec<_> = game.server.levels.0.iter_home().map(|(d, _)| d).collect();
+                let dims_mut: Vec<_> = game
+                    .server
+                    .levels
+                    .0
+                    .iter_home_mut()
+                    .map(|(d, _)| d)
+                    .collect();
+                assert_eq!(dims, vec![Dim::End, Dim::Nether]);
+                assert_eq!(dims_mut, vec![Dim::End, Dim::Nether]);
+
+                game.server.levels.0.announce(Dim::Nether);
+                let ranked: Vec<_> = game.server.levels.0.iter_home().map(|(d, _)| d).collect();
+                let ranked_mut: Vec<_> = game
+                    .server
+                    .levels
+                    .0
+                    .iter_home_mut()
+                    .map(|(d, _)| d)
+                    .collect();
+                assert_eq!(ranked, vec![Dim::Nether, Dim::End]);
+                assert_eq!(ranked_mut, vec![Dim::Nether, Dim::End]);
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_level_scope_swaps_boxes_and_runs_nothing_else() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use crate::game::server_side::native_detached_generation::tests::make_flat_terrain;
+        use sunrise_world::food::Difficulty;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let nether = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                let terrain = make_flat_terrain(game);
+                game.server
+                    .levels
+                    .0
+                    .home(Dim::Nether)
                     .unwrap()
-                    .0;
-                let mut chunk_ow = Chunk::with_layout(-7, -8, game.common.world.layout());
-                chunk_ow.set(0, 64, 0, grass);
-                let chunk_ow = Arc::new(chunk_ow);
-                game.server.chunk_ticking.tickets.add_portal((-2, -3));
-                game.server
-                    .chunk_ticking
-                    .tickets
-                    .add_spawn((-4, -5), SpawnTicketKind::Player);
-                let mask_ow = built_mask(
-                    &mut game.server.chunk_ticking.random_tick_sections,
-                    (-7, -8),
-                    &chunk_ow,
-                    game.common.res.facts(),
-                    game.common.res.behaviours(),
-                );
-                game.server.knot_state.knot_ids = [([-1, 70, -2], 402)].into_iter().collect();
-                game.server.knot_state.broken_knots = vec![[-3, 71, -4]];
-                let ow_broken_ptr = game.server.knot_state.broken_knots.as_ptr();
-                game.server.lan_queues.block_events = vec![([-5, 72, -6], 4, 5, 6)];
-                let ow_block_events_ptr = game.server.lan_queues.block_events.as_ptr();
-                game.server.lan_queues.entity_events = vec![(602, 7)];
-                let ow_entity_events_ptr = game.server.lan_queues.entity_events.as_ptr();
-                game.server.lan_queues.critical_hits = vec![(None, 602, false)];
-                let ow_crit_ptr = game.server.lan_queues.critical_hits.as_ptr();
+                    .common
+                    .end
+                    .set_locator(Some(Arc::clone(&terrain)));
 
-                // Lazy-open Nether from Overworld and verify locator parking, raid load,
-                // and default bundle state on the newly opened level.
-                let terrain_ow = make_flat_terrain(game, 11111);
-                let terrain_nether = make_flat_terrain(game, 22222);
-                game.common.end.set_locator(Some(terrain_ow.clone()));
-                game.enter_level(Dim::Nether).unwrap();
-                assert_eq!(game.dim, Dim::Nether);
-                assert_eq!(game.server.raiding.0.level.loaded, Some(Dim::Nether));
-                assert!(game.server.levels.0.order.contains(&Dim::Nether));
-                assert!(
-                    game.server
-                        .chunk_ticking
-                        .tickets
-                        .portal_tickets()
-                        .is_empty()
-                );
-                assert!(
-                    game.server
-                        .chunk_ticking
-                        .tickets
-                        .spawn_areas()
-                        .next()
-                        .is_none()
-                );
-                assert!(
-                    game.server
-                        .chunk_ticking
-                        .tickets
-                        .levels()
-                        .random_tick_bounds()
-                        .is_none()
-                );
-                let fresh_nether_mask = built_mask(
-                    &mut game.server.chunk_ticking.random_tick_sections,
-                    (-7, -8),
-                    &chunk_ow,
-                    game.common.res.facts(),
-                    game.common.res.behaviours(),
-                );
-                assert!(!Rc::ptr_eq(&fresh_nether_mask, &mask_ow));
-                game.server
-                    .chunk_ticking
-                    .random_tick_sections
-                    .remove(&(-7, -8));
-                assert!(game.server.knot_state.knot_ids.is_empty());
-                assert!(game.server.knot_state.broken_knots.is_empty());
-                assert!(game.server.lan_queues.block_events.is_empty());
-                assert!(game.server.lan_queues.entity_events.is_empty());
-                assert!(game.server.lan_queues.critical_hits.is_empty());
-                assert!(Arc::ptr_eq(
-                    &game
+                game.common.level_data.health_rules.difficulty = Difficulty::Normal;
+                let initial = game
+                    .run_in_level(lp, nether, |g, lp| {
+                        g.share_spawn_conditions(lp);
+                        (g.difficulty_id(lp) as u8, g.common.day_time(&lp.common.lv))
+                    })
+                    .unwrap();
+                assert_eq!(terrain.spawn_conditions(), initial);
+                assert_eq!(initial.0, 2);
+
+                game.common.level_data.health_rules.difficulty = Difficulty::Hard;
+                game.run_in_level(lp, nether, |g, lp| {
+                    assert_eq!(terrain.spawn_conditions(), initial);
+                    g.share_spawn_conditions(lp);
+                    assert_eq!(
+                        terrain.spawn_conditions(),
+                        (3, g.common.day_time(&lp.common.lv))
+                    );
+                })
+                .unwrap();
+                assert_eq!(terrain.spawn_conditions().0, 3);
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn assert_at_rest_checks_pins_in_every_build() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            game.with_turn(|_, _| ());
+            let index = game.server.levels.0.slot(Dim::Overworld).unwrap().index;
+            let position = game.server.levels.0.positions[index as usize] as usize;
+            assert!(matches!(
+                game.server.levels.0.slots[position].state,
+                SlotState::Home { .. }
+            ));
+
+            game.server.levels.0.slots[position].pins = 1;
+            let fault = game
+                .server
+                .levels
+                .0
+                .assert_at_rest()
+                .expect_err("pinned slot must fail assert_at_rest");
+            assert!(
+                fault.to_string().contains("pins at rest"),
+                "unexpected fault: {fault}"
+            );
+
+            game.server.levels.0.slots[position].pins = 0;
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
+
+    fn spawn_level_tick_boat(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> u32 {
+        use crate::game::server_side::lan_entities::commit_next_entity_id;
+        use sunrise_core::geometry::Vec3;
+        use sunrise_gameplay_common::game::boats_common::Boat;
+        use sunrise_sim::store::{base::DEFAULT_MAX_AIR, base::EntityBase, cold::ColdBase};
+        let at = Vec3::new(0.5, 64.0, 0.5);
+        let id = commit_next_entity_id(&mut game.server.next_entity);
+        let base = EntityBase::new(
+            mod_api::EntityId::new(id).unwrap(),
+            mod_api::__private::entity_types::OAK_BOAT,
+            [0, 0, 0, id as i32],
+            at,
+            DEFAULT_MAX_AIR,
+        );
+        game.admit_new_boat(lp, base, ColdBase::new(), Boat::new("oak".into(), at, 0.0));
+        id
+    }
+
+    #[test]
+    fn a_level_tick_scope_or_an_active_drain_fails_rest() {
+        let mut levels = Levels {
+            level_tick_depth: Some(0),
+            ..Levels::default()
+        };
+        assert!(matches!(
+            levels.assert_at_rest(),
+            Err(RestFault::Registry(
+                "a turn ended with an active level tick scope"
+            ))
+        ));
+        levels.level_tick_depth = None;
+        levels.set_draining_transfers(true);
+        assert!(matches!(
+            levels.assert_at_rest(),
+            Err(RestFault::Registry("a turn ended while draining transfers"))
+        ));
+        levels.set_draining_transfers(false);
+        assert!(matches!(
+            levels.assert_at_rest(),
+            Err(RestFault::Registry(
+                "a turn ended without putting its level to rest"
+            ))
+        ));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_level_tick_frame_closes_only_its_own_scopes() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let overworld = LevelId::loaded(lp, game, Dim::Overworld).unwrap();
+                let nether = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                game.run_level_tick(lp, overworld, |g, lp| {
+                    assert_eq!(g.server.levels.0.depth(), 0);
+                    assert_eq!(g.server.levels.0.level_tick_depth(), Some(0));
+                    assert!(g.level_tick_open_scopes(lp).is_closed());
+                })
+                .unwrap();
+                assert_eq!(game.server.levels.0.level_tick_depth(), None);
+                game.run_level_tick(lp, nether, |g, lp| {
+                    assert_eq!(lp.common.lv.dim(), Dim::Nether);
+                    assert_eq!(g.server.levels.0.depth(), 1);
+                    assert_eq!(g.server.levels.0.level_tick_depth(), Some(1));
+                    assert!(!g.open_scopes(lp).is_closed());
+                    assert!(g.level_tick_open_scopes(lp).is_closed());
+                    g.run_in_level(lp, overworld, |g, lp| {
+                        assert_eq!(g.server.levels.0.level_tick_depth(), Some(1));
+                        assert!(!g.level_tick_open_scopes(lp).is_closed());
+                    })
+                    .unwrap();
+                    assert!(g.level_tick_open_scopes(lp).is_closed());
+                    let pin = g
                         .server
                         .levels
                         .0
-                        .parked_locator_of(Dim::Overworld.id())
-                        .unwrap(),
-                    &terrain_ow
-                ));
-
-                // Populate active (Nether) level bundles with distinct payloads.
-                let mut chunk_n = Chunk::with_layout(3, 4, game.common.world.layout());
-                chunk_n.set(0, 64, 0, grass);
-                let chunk_n = Arc::new(chunk_n);
-                game.server.chunk_ticking.tickets.add_portal((6, 7));
-                game.server
-                    .chunk_ticking
-                    .tickets
-                    .add_spawn((8, 9), SpawnTicketKind::Search);
-                let mask_n = built_mask(
-                    &mut game.server.chunk_ticking.random_tick_sections,
-                    (3, 4),
-                    &chunk_n,
-                    game.common.res.facts(),
-                    game.common.res.behaviours(),
-                );
-                game.server.knot_state.knot_ids = [([1, 64, 2], 301)].into_iter().collect();
-                game.server.knot_state.broken_knots = vec![[3, 65, 4]];
-                let n_broken_ptr = game.server.knot_state.broken_knots.as_ptr();
-                game.server.lan_queues.block_events = vec![([5, 66, 6], 1, 2, 3)];
-                let n_block_events_ptr = game.server.lan_queues.block_events.as_ptr();
-                game.server.lan_queues.entity_events = vec![(501, 2)];
-                let n_entity_events_ptr = game.server.lan_queues.entity_events.as_ptr();
-                game.server.lan_queues.critical_hits = vec![(Some(9), 501, true)];
-                let n_crit_ptr = game.server.lan_queues.critical_hits.as_ptr();
-
-                // Populate active (Nether) per-level fields and unswapped siblings.
-                game.server.creaking.level.scanned = [(10, 11)].into_iter().collect();
-                game.server.creaking.level.unscanned = [(12, 13)].into_iter().collect();
-                game.server.creaking.level.revision = Some(101);
-                game.server.creaking.hearts = vec![false, true, true];
-
-                game.common.end.set_locator(Some(terrain_nether.clone()));
-                let mut traveller = sunrise_sim::end_gateway::Traveller::default();
-                traveller.enter_with_delay(BlockPos::new(2, 64, 3), 23);
-                game.common.end.gateway_cooldown = 19;
-                game.common.end.gateways = [(9, traveller)].into_iter().collect();
-                game.common.end.areas = vec![(7, 8)];
-                game.common.end.tickets = vec![((9, 10), 40)];
-                game.common.end.arrivals = vec![GatewayArrival {
-                    traveller: Arriving::Live(77),
-                    membership: Default::default(),
-                    job: GatewayJob::Known {
-                        exit: [1, 2, 3],
-                        exact: true,
-                    },
-                    target: Vec3::new(4.0, 5.0, 6.0),
-                }];
-                game.common.end.eyes = vec![EyeOfEnder {
-                    id: 55,
-                    position: glam::DVec3::new(1.0, 2.0, 3.0),
-                    previous: glam::DVec3::new(0.5, 1.5, 2.5),
-                    velocity: glam::DVec3::new(0.1, 0.2, 0.3),
-                    target: glam::DVec3::new(10.0, 20.0, 30.0),
-                    life: 12,
-                    survive: true,
-                }];
-                let mut flash = EndFlash::default();
-                flash.tick(150);
-                flash.x_angle = 11.0;
-                flash.y_angle = 22.0;
-                let expected_flash_intensity = flash.intensity(0.5);
-                game.common.end.flash = flash;
-
-                game.server.portals.level.entities = [(
-                    101,
-                    PortalState {
-                        cooldown: 250,
-                        process: Some(Process {
-                            entry: BlockPos::new(1, 64, 2),
-                            time: 4,
-                            inside: true,
-                        }),
-                    },
-                )]
-                .into_iter()
-                .collect();
-                game.server.portals.before = [(11, Vec3::new(1.0, 2.0, 3.0))].into_iter().collect();
-                game.server.portals.carrying = vec![(Dim::Nether, 12, BlockPos::new(3, 65, 4))];
-                game.server.portals.carried_motion =
-                    [(12, Vec3::new(0.1, 0.2, 0.3))].into_iter().collect();
-                game.server.portals.carried_cooldown = [(12, 7)].into_iter().collect();
-                game.server.portals.carried_at =
-                    [(12, Vec3::new(3.5, 65.0, 4.5))].into_iter().collect();
-                game.server.portals.loaded = true;
-                game.server.portals.dirty = true;
-
-                let shulker_n = Shulker {
-                    open_count: 3,
-                    status: ShulkerStatus::Opening,
-                    progress: 0.5,
-                    progress_old: 0.25,
-                };
-                let bell_n = Bell {
-                    ticks: 12,
-                    shaking: true,
-                    click_direction: Some(2),
-                    last_ring_timestamp: 90,
-                    nearby: Some(vec![7]),
-                    resonating: true,
-                    resonation_ticks: 3,
-                };
-                let gateway_n = EndGateway {
-                    age: 300,
-                    teleport_cooldown: 20,
-                };
-                let mut conduit_n = ConduitServer::default();
-                conduit_n.target = Some(77);
-                game.server.be_anims.level.shulkers =
-                    [([1, 2, 3], shulker_n.clone())].into_iter().collect();
-                game.server.be_anims.level.bells =
-                    [([4, 5, 6], bell_n.clone())].into_iter().collect();
-                game.server.be_anims.level.gateway_servers =
-                    [([7, 8, 9], gateway_n)].into_iter().collect();
-                game.server.be_anims.level.conduit_servers =
-                    [([10, 11, 12], conduit_n)].into_iter().collect();
-                let expected_kinds = vec![None, Some(Ticker::Bell), Some(Ticker::Conduit)];
-                game.server.be_anims.kinds = expected_kinds.clone();
-
-                let mut raids_n = Raids::default();
-                let (id_n, _) = raids_n.create_or_extend([10, 64, 20], 2, Some(1), 11);
-                raids_n.tick = 111;
-                let nbt_n = raids_n.to_nbt();
-                game.server.raiding.0.level.raids = raids_n;
-                game.server.raiding.0.level.loaded = Some(Dim::Nether);
-                game.server.raiding.0.level.unseeded = Some(vec![(id_n, 1)]);
-                game.server.raiding.0.level.bar_hurts = [(id_n, 44)].into_iter().collect();
-                game.server.raiding.0.level.homes = [(id_n, (111, Arc::new(vec![[1, 64, 2]])))]
-                    .into_iter()
-                    .collect();
-                game.server.raiding.0.patrol = PatrolSpawner { next_tick: 777 };
-                game.server.raiding.0.siege.tonight = true;
-                game.server.raiding.0.siege.zombies_to_spawn = 9;
-                game.server.raiding.0.omen_position = Some([5, 65, 6]);
-                game.server.raiding.0.omen_loaded = true;
-
-                game.server.sculk.level.index = Default::default();
-                game.server.sculk.level.index.insert((2, 64, 3));
-                game.server.sculk.level.known = [(2, 3)].into_iter().collect();
-                game.server.sculk.tracker = WardenSpawnTracker {
-                    ticks_since_last_warning: 120,
-                    warning_level: 2,
-                    cooldown_ticks: 45,
-                };
-                game.server.sculk.tables.built = true;
-                game.server.sculk.known_revision = Some(99);
-                game.server.sculk.falling_items = [101].into_iter().collect();
-                game.server.sculk.damaged = [(14, 500)].into_iter().collect();
-                game.server.sculk.last_health = Some(18.5);
-                game.server.sculk.actor = Some(Who::Player);
-                game.server.sculk.ticks = 77;
-                game.server.sculk.tracker_loaded = true;
-                game.server.sculk.listeners = vec![3, 5];
-
-                // Populate parked (Overworld) per-level bundles.
-                let shulker_ow = Shulker {
-                    open_count: 1,
-                    status: ShulkerStatus::Opened,
-                    progress: 1.0,
-                    progress_old: 1.0,
-                };
-                let bell_ow = Bell {
-                    ticks: 5,
-                    shaking: false,
-                    click_direction: None,
-                    last_ring_timestamp: 200,
-                    nearby: None,
-                    resonating: false,
-                    resonation_ticks: 0,
-                };
-                let gateway_ow = EndGateway {
-                    age: 40,
-                    teleport_cooldown: 8,
-                };
-                let mut conduit_ow = ConduitServer::default();
-                conduit_ow.target = Some(88);
-                let mut raids_ow = Raids::default();
-                raids_ow.next_id = 5;
-                let (id_ow, _) = raids_ow.create_or_extend([-30, 70, 40], 3, Some(2), 22);
-                raids_ow.tick = 222;
-                let nbt_ow = raids_ow.to_nbt();
-                {
-                    let parked = game.server.levels.0.parked_mut(Dim::Overworld).unwrap();
-                    parked.creaking.scanned = [(-1, -2)].into_iter().collect();
-                    parked.creaking.unscanned = [(-3, -4)].into_iter().collect();
-                    parked.creaking.revision = Some(202);
-                    parked.end = EndLevelState::new(Some(terrain_ow.clone()));
-                    parked.portal_states.entities = [(
-                        202,
-                        PortalState {
-                            cooldown: 33,
-                            process: None,
-                        },
-                    )]
-                    .into_iter()
-                    .collect();
-                    parked.anims.shulkers =
-                        [([-1, -2, -3], shulker_ow.clone())].into_iter().collect();
-                    parked.anims.bells = [([-4, -5, -6], bell_ow.clone())].into_iter().collect();
-                    parked.anims.gateway_servers =
-                        [([-7, -8, -9], gateway_ow)].into_iter().collect();
-                    parked.anims.conduit_servers =
-                        [([-10, -11, -12], conduit_ow)].into_iter().collect();
-                    parked.raiding.raids = raids_ow;
-                    parked.raiding.loaded = Some(Dim::Overworld);
-                    parked.raiding.unseeded = Some(vec![(id_ow, 2)]);
-                    parked.raiding.bar_hurts = [(id_ow, 66)].into_iter().collect();
-                    parked.raiding.homes = [(id_ow, (222, Arc::new(vec![[-5, 64, -6]])))]
-                        .into_iter()
-                        .collect();
-                    parked.sculk.index = Default::default();
-                    parked.sculk.index.insert((-4, 70, -5));
-                    parked.sculk.known = [(-4, -5)].into_iter().collect();
-                }
-
-                let check_siblings = |g: &crate::game::ServerGame<'_>| {
-                    assert_eq!(g.server.creaking.hearts, vec![false, true, true]);
-                    assert_eq!(g.common.end.gateway_cooldown, 19);
-                    assert_eq!(g.common.end.gateways.len(), 1);
-                    let mut gw = g.common.end.gateways[&9];
-                    assert_eq!(
-                        gw.travel_with_delay(true, 23),
-                        Some(BlockPos::new(2, 64, 3))
-                    );
-                    assert_eq!(g.common.end.areas, vec![(7, 8)]);
-                    assert_eq!(g.common.end.tickets, vec![((9, 10), 40)]);
-                    assert_eq!(g.common.end.arrivals.len(), 1);
-                    assert_eq!(g.common.end.eyes.len(), 1);
-                    assert_eq!(g.common.end.eyes[0].id, 55);
-                    assert_eq!(g.common.end.flash.x_angle, 11.0);
-                    assert_eq!(g.common.end.flash.y_angle, 22.0);
-                    assert_eq!(g.common.end.flash.intensity(0.5), expected_flash_intensity);
-                    assert_eq!(g.server.portals.before.len(), 1);
-                    assert_eq!(
-                        g.server.portals.before.get(&11),
-                        Some(&Vec3::new(1.0, 2.0, 3.0))
-                    );
-                    assert_eq!(
-                        g.server.portals.carrying,
-                        vec![(Dim::Nether, 12, BlockPos::new(3, 65, 4))]
-                    );
-                    assert_eq!(
-                        g.server.portals.carried_motion.get(&12),
-                        Some(&Vec3::new(0.1, 0.2, 0.3))
-                    );
-                    assert_eq!(g.server.portals.carried_cooldown.get(&12), Some(&7));
-                    assert_eq!(
-                        g.server.portals.carried_at.get(&12),
-                        Some(&Vec3::new(3.5, 65.0, 4.5))
-                    );
-                    assert!(g.server.portals.loaded && g.server.portals.dirty);
-                    assert_eq!(g.server.be_anims.kinds, expected_kinds);
-                    assert_eq!(g.server.raiding.0.patrol.next_tick, 777);
-                    assert!(g.server.raiding.0.siege.tonight);
-                    assert_eq!(g.server.raiding.0.siege.zombies_to_spawn, 9);
-                    assert_eq!(g.server.raiding.0.omen_position, Some([5, 65, 6]));
-                    assert!(g.server.raiding.0.omen_loaded);
-                    assert_eq!(g.server.sculk.tracker.warning_level, 2);
-                    assert!(g.server.sculk.tables.built);
-                    assert_eq!(g.server.sculk.known_revision, Some(99));
-                    assert!(g.server.sculk.falling_items.contains(&101));
-                    assert_eq!(g.server.sculk.damaged.get(&14), Some(&500));
-                    assert_eq!(g.server.sculk.last_health, Some(18.5));
-                    assert_eq!(g.server.sculk.actor, Some(Who::Player));
-                    assert_eq!(g.server.sculk.ticks, 77);
-                    assert!(g.server.sculk.tracker_loaded);
-                    assert_eq!(g.server.sculk.listeners, vec![3, 5]);
-                };
-
-                // First transition: Nether -> Overworld through production enter_level / swap_level.
-                game.enter_level(Dim::Overworld).unwrap();
-                assert_eq!(game.dim, Dim::Overworld);
-                check_siblings(game);
-
-                assert_eq!(game.server.creaking.level.scanned.len(), 1);
-                assert!(game.server.creaking.level.scanned.contains(&(-1, -2)));
-                assert_eq!(game.server.creaking.level.unscanned.len(), 1);
-                assert!(game.server.creaking.level.unscanned.contains(&(-3, -4)));
-                assert_eq!(game.server.creaking.level.revision, Some(202));
-                assert!(Arc::ptr_eq(
-                    &game.common.end.locator().unwrap(),
-                    &terrain_ow
-                ));
-                assert_eq!(game.server.portals.level.entities.len(), 1);
-                assert_eq!(game.server.portals.level.entities[&202].cooldown, 33);
-                assert!(game.server.portals.level.entities[&202].process.is_none());
-                assert_eq!(game.server.be_anims.level.shulkers.len(), 1);
-                assert_eq!(
-                    game.server.be_anims.level.shulkers[&[-1, -2, -3]],
-                    shulker_ow
-                );
-                assert_eq!(game.server.be_anims.level.bells.len(), 1);
-                assert_eq!(game.server.be_anims.level.bells[&[-4, -5, -6]], bell_ow);
-                assert_eq!(game.server.be_anims.level.gateway_servers.len(), 1);
-                assert_eq!(
-                    game.server.be_anims.level.gateway_servers[&[-7, -8, -9]],
-                    gateway_ow
-                );
-                assert_eq!(game.server.be_anims.level.conduit_servers.len(), 1);
-                assert_eq!(
-                    game.server.be_anims.level.conduit_servers[&[-10, -11, -12]].target,
-                    Some(88)
-                );
-                assert_eq!(game.server.raiding.0.level.raids.to_nbt(), nbt_ow);
-                assert_eq!(game.server.raiding.0.level.loaded, Some(Dim::Overworld));
-                assert_eq!(
-                    game.server.raiding.0.level.unseeded.as_deref(),
-                    Some(&[(id_ow, 2)][..])
-                );
-                assert_eq!(game.server.raiding.0.level.bar_hurts.len(), 1);
-                assert_eq!(game.server.raiding.0.level.bar_hurts.get(&id_ow), Some(&66));
-                assert_eq!(game.server.raiding.0.level.homes.len(), 1);
-                assert_eq!(game.server.raiding.0.level.homes[&id_ow].0, 222);
-                assert_eq!(
-                    game.server.raiding.0.level.homes[&id_ow].1.as_slice(),
-                    &[[-5, 64, -6]]
-                );
-                assert_eq!(game.server.sculk.level.index.order, vec![(-4, 70, -5)]);
-                assert_eq!(game.server.sculk.level.known.len(), 1);
-                assert!(game.server.sculk.level.known.contains(&(-4, -5)));
-                assert_eq!(
-                    game.server
-                        .chunk_ticking
-                        .tickets
-                        .portal_tickets()
-                        .iter()
-                        .map(|t| t.chunk)
-                        .collect::<Vec<_>>(),
-                    vec![(-2, -3)]
-                );
-                assert_eq!(
-                    game.server
-                        .chunk_ticking
-                        .tickets
-                        .spawn_areas()
-                        .map(|(c, _)| c)
-                        .collect::<Vec<_>>(),
-                    vec![(-4, -5)]
-                );
-                let ow_after_first = built_mask(
-                    &mut game.server.chunk_ticking.random_tick_sections,
-                    (-7, -8),
-                    &chunk_ow,
-                    game.common.res.facts(),
-                    game.common.res.behaviours(),
-                );
-                assert!(Rc::ptr_eq(&ow_after_first, &mask_ow));
-                assert_eq!(
-                    game.server.knot_state.knot_ids.get(&[-1, 70, -2]),
-                    Some(&402)
-                );
-                assert_eq!(game.server.knot_state.knot_ids.len(), 1);
-                assert_eq!(game.server.knot_state.broken_knots, vec![[-3, 71, -4]]);
-                assert_eq!(game.server.knot_state.broken_knots.as_ptr(), ow_broken_ptr);
-                assert_eq!(
-                    game.server.lan_queues.block_events,
-                    vec![([-5, 72, -6], 4, 5, 6)]
-                );
-                assert_eq!(
-                    game.server.lan_queues.block_events.as_ptr(),
-                    ow_block_events_ptr
-                );
-                assert_eq!(game.server.lan_queues.entity_events, vec![(602, 7)]);
-                assert_eq!(
-                    game.server.lan_queues.entity_events.as_ptr(),
-                    ow_entity_events_ptr
-                );
-                assert_eq!(
-                    game.server.lan_queues.critical_hits,
-                    vec![(None, 602, false)]
-                );
-                assert_eq!(game.server.lan_queues.critical_hits.as_ptr(), ow_crit_ptr);
-
-                {
-                    let parked_n = game.server.levels.0.parked.get(&Dim::Nether).unwrap();
-                    assert_eq!(parked_n.creaking.scanned.len(), 1);
-                    assert!(parked_n.creaking.scanned.contains(&(10, 11)));
-                    assert_eq!(parked_n.creaking.unscanned.len(), 1);
-                    assert!(parked_n.creaking.unscanned.contains(&(12, 13)));
-                    assert_eq!(parked_n.creaking.revision, Some(101));
-                    assert!(Arc::ptr_eq(
-                        parked_n.end.locator.as_ref().unwrap(),
-                        &terrain_nether
-                    ));
+                        .pin_lifetime(lp.common.lv.store.lifetime())
+                        .expect("the installed level is open");
+                    lp.common.lv.store.begin_host_scope_pinned(pin);
+                    assert!(!g.level_tick_open_scopes(lp).is_closed());
                     assert!(
-                        game.server
-                            .levels
-                            .0
-                            .parked_terrains()
-                            .any(|t| Arc::ptr_eq(t, &terrain_nether))
+                        lp.common
+                            .lv
+                            .store
+                            .abort_host_scope(g.server.levels.0.directory_mut())
+                            .is_some()
                     );
-                    assert_eq!(parked_n.portal_states.entities.len(), 1);
-                    let ps_n = &parked_n.portal_states.entities[&101];
-                    assert_eq!(ps_n.cooldown, 250);
-                    assert_eq!(
-                        ps_n.process.as_ref().map(|p| p.entry),
-                        Some(BlockPos::new(1, 64, 2))
-                    );
-                    assert_eq!(parked_n.anims.shulkers.len(), 1);
-                    assert_eq!(parked_n.anims.shulkers[&[1, 2, 3]], shulker_n);
-                    assert_eq!(parked_n.anims.bells.len(), 1);
-                    assert_eq!(parked_n.anims.bells[&[4, 5, 6]], bell_n);
-                    assert_eq!(parked_n.anims.gateway_servers.len(), 1);
-                    assert_eq!(parked_n.anims.gateway_servers[&[7, 8, 9]], gateway_n);
-                    assert_eq!(parked_n.anims.conduit_servers.len(), 1);
-                    assert_eq!(
-                        parked_n.anims.conduit_servers[&[10, 11, 12]].target,
-                        Some(77)
-                    );
-                    assert_eq!(parked_n.raiding.raids.to_nbt(), nbt_n);
-                    assert_eq!(parked_n.raiding.loaded, Some(Dim::Nether));
-                    assert_eq!(parked_n.raiding.unseeded.as_deref(), Some(&[(id_n, 1)][..]));
-                    assert_eq!(parked_n.raiding.bar_hurts.len(), 1);
-                    assert_eq!(parked_n.raiding.bar_hurts.get(&id_n), Some(&44));
-                    assert_eq!(parked_n.raiding.homes.len(), 1);
-                    assert_eq!(parked_n.raiding.homes[&id_n].0, 111);
-                    assert_eq!(parked_n.raiding.homes[&id_n].1.as_slice(), &[[1, 64, 2]]);
-                    assert_eq!(parked_n.sculk.index.order, vec![(2, 64, 3)]);
-                    assert_eq!(parked_n.sculk.known.len(), 1);
-                    assert!(parked_n.sculk.known.contains(&(2, 3)));
-                    assert_eq!(
-                        parked_n
-                            .chunk_ticking
-                            .tickets
-                            .portal_tickets()
-                            .iter()
-                            .map(|t| t.chunk)
-                            .collect::<Vec<_>>(),
-                        vec![(6, 7)]
-                    );
-                    assert_eq!(
-                        parked_n
-                            .chunk_ticking
-                            .tickets
-                            .spawn_areas()
-                            .map(|(c, _)| c)
-                            .collect::<Vec<_>>(),
-                        vec![(8, 9)]
-                    );
-                    assert_eq!(parked_n.knot_state.knot_ids.get(&[1, 64, 2]), Some(&301));
-                    assert_eq!(parked_n.knot_state.knot_ids.len(), 1);
-                    assert_eq!(parked_n.knot_state.broken_knots, vec![[3, 65, 4]]);
-                    assert_eq!(parked_n.knot_state.broken_knots.as_ptr(), n_broken_ptr);
-                    assert_eq!(
-                        parked_n.lan_queues.block_events,
-                        vec![([5, 66, 6], 1, 2, 3)]
-                    );
-                    assert_eq!(
-                        parked_n.lan_queues.block_events.as_ptr(),
-                        n_block_events_ptr
-                    );
-                    assert_eq!(parked_n.lan_queues.entity_events, vec![(501, 2)]);
-                    assert_eq!(
-                        parked_n.lan_queues.entity_events.as_ptr(),
-                        n_entity_events_ptr
-                    );
-                    assert_eq!(
-                        parked_n.lan_queues.critical_hits,
-                        vec![(Some(9), 501, true)]
-                    );
-                    assert_eq!(parked_n.lan_queues.critical_hits.as_ptr(), n_crit_ptr);
-                }
-
-                // Return transition: Overworld -> Nether restores both sides completely.
-                game.enter_level(Dim::Nether).unwrap();
-                assert_eq!(game.dim, Dim::Nether);
-                check_siblings(game);
-
-                assert_eq!(game.server.creaking.level.scanned.len(), 1);
-                assert!(game.server.creaking.level.scanned.contains(&(10, 11)));
-                assert_eq!(game.server.creaking.level.unscanned.len(), 1);
-                assert!(game.server.creaking.level.unscanned.contains(&(12, 13)));
-                assert_eq!(game.server.creaking.level.revision, Some(101));
-                assert!(Arc::ptr_eq(
-                    &game.common.end.locator().unwrap(),
-                    &terrain_nether
-                ));
-                assert_eq!(game.server.portals.level.entities.len(), 1);
-                let ps_n = &game.server.portals.level.entities[&101];
-                assert_eq!(ps_n.cooldown, 250);
-                assert_eq!(
-                    ps_n.process.as_ref().map(|p| p.entry),
-                    Some(BlockPos::new(1, 64, 2))
-                );
-                assert_eq!(game.server.be_anims.level.shulkers.len(), 1);
-                assert_eq!(game.server.be_anims.level.shulkers[&[1, 2, 3]], shulker_n);
-                assert_eq!(game.server.be_anims.level.bells.len(), 1);
-                assert_eq!(game.server.be_anims.level.bells[&[4, 5, 6]], bell_n);
-                assert_eq!(game.server.be_anims.level.gateway_servers.len(), 1);
-                assert_eq!(
-                    game.server.be_anims.level.gateway_servers[&[7, 8, 9]],
-                    gateway_n
-                );
-                assert_eq!(game.server.be_anims.level.conduit_servers.len(), 1);
-                assert_eq!(
-                    game.server.be_anims.level.conduit_servers[&[10, 11, 12]].target,
-                    Some(77)
-                );
-                assert_eq!(game.server.raiding.0.level.raids.to_nbt(), nbt_n);
-                assert_eq!(game.server.raiding.0.level.loaded, Some(Dim::Nether));
-                assert_eq!(
-                    game.server.raiding.0.level.unseeded.as_deref(),
-                    Some(&[(id_n, 1)][..])
-                );
-                assert_eq!(game.server.raiding.0.level.bar_hurts.len(), 1);
-                assert_eq!(game.server.raiding.0.level.bar_hurts.get(&id_n), Some(&44));
-                assert_eq!(game.server.raiding.0.level.homes.len(), 1);
-                assert_eq!(game.server.raiding.0.level.homes[&id_n].0, 111);
-                assert_eq!(
-                    game.server.raiding.0.level.homes[&id_n].1.as_slice(),
-                    &[[1, 64, 2]]
-                );
-                assert_eq!(game.server.sculk.level.index.order, vec![(2, 64, 3)]);
-                assert_eq!(game.server.sculk.level.known.len(), 1);
-                assert!(game.server.sculk.level.known.contains(&(2, 3)));
-                assert_eq!(
-                    game.server
-                        .chunk_ticking
-                        .tickets
-                        .portal_tickets()
-                        .iter()
-                        .map(|t| t.chunk)
-                        .collect::<Vec<_>>(),
-                    vec![(6, 7)]
-                );
-                assert_eq!(
-                    game.server
-                        .chunk_ticking
-                        .tickets
-                        .spawn_areas()
-                        .map(|(c, _)| c)
-                        .collect::<Vec<_>>(),
-                    vec![(8, 9)]
-                );
-                let n_after_return = built_mask(
-                    &mut game.server.chunk_ticking.random_tick_sections,
-                    (3, 4),
-                    &chunk_n,
-                    game.common.res.facts(),
-                    game.common.res.behaviours(),
-                );
-                assert!(Rc::ptr_eq(&n_after_return, &mask_n));
-                assert_eq!(game.server.knot_state.knot_ids.get(&[1, 64, 2]), Some(&301));
-                assert_eq!(game.server.knot_state.knot_ids.len(), 1);
-                assert_eq!(game.server.knot_state.broken_knots, vec![[3, 65, 4]]);
-                assert_eq!(game.server.knot_state.broken_knots.as_ptr(), n_broken_ptr);
-                assert_eq!(
-                    game.server.lan_queues.block_events,
-                    vec![([5, 66, 6], 1, 2, 3)]
-                );
-                assert_eq!(
-                    game.server.lan_queues.block_events.as_ptr(),
-                    n_block_events_ptr
-                );
-                assert_eq!(game.server.lan_queues.entity_events, vec![(501, 2)]);
-                assert_eq!(
-                    game.server.lan_queues.entity_events.as_ptr(),
-                    n_entity_events_ptr
-                );
-                assert_eq!(
-                    game.server.lan_queues.critical_hits,
-                    vec![(Some(9), 501, true)]
-                );
-                assert_eq!(game.server.lan_queues.critical_hits.as_ptr(), n_crit_ptr);
-
-                let parked_ow = game.server.levels.0.parked.get(&Dim::Overworld).unwrap();
-                assert_eq!(parked_ow.creaking.scanned.len(), 1);
-                assert!(parked_ow.creaking.scanned.contains(&(-1, -2)));
-                assert_eq!(parked_ow.creaking.unscanned.len(), 1);
-                assert!(parked_ow.creaking.unscanned.contains(&(-3, -4)));
-                assert_eq!(parked_ow.creaking.revision, Some(202));
-                assert!(Arc::ptr_eq(
-                    parked_ow.end.locator.as_ref().unwrap(),
-                    &terrain_ow
-                ));
-                assert_eq!(parked_ow.portal_states.entities.len(), 1);
-                assert_eq!(parked_ow.portal_states.entities[&202].cooldown, 33);
-                assert!(parked_ow.portal_states.entities[&202].process.is_none());
-                assert_eq!(parked_ow.anims.shulkers.len(), 1);
-                assert_eq!(parked_ow.anims.shulkers[&[-1, -2, -3]], shulker_ow);
-                assert_eq!(parked_ow.anims.bells.len(), 1);
-                assert_eq!(parked_ow.anims.bells[&[-4, -5, -6]], bell_ow);
-                assert_eq!(parked_ow.anims.gateway_servers.len(), 1);
-                assert_eq!(parked_ow.anims.gateway_servers[&[-7, -8, -9]], gateway_ow);
-                assert_eq!(parked_ow.anims.conduit_servers.len(), 1);
-                assert_eq!(
-                    parked_ow.anims.conduit_servers[&[-10, -11, -12]].target,
-                    Some(88)
-                );
-                assert_eq!(parked_ow.raiding.raids.to_nbt(), nbt_ow);
-                assert_eq!(parked_ow.raiding.loaded, Some(Dim::Overworld));
-                assert_eq!(
-                    parked_ow.raiding.unseeded.as_deref(),
-                    Some(&[(id_ow, 2)][..])
-                );
-                assert_eq!(parked_ow.raiding.bar_hurts.len(), 1);
-                assert_eq!(parked_ow.raiding.bar_hurts.get(&id_ow), Some(&66));
-                assert_eq!(parked_ow.raiding.homes.len(), 1);
-                assert_eq!(parked_ow.raiding.homes[&id_ow].0, 222);
-                assert_eq!(
-                    parked_ow.raiding.homes[&id_ow].1.as_slice(),
-                    &[[-5, 64, -6]]
-                );
-                assert_eq!(parked_ow.sculk.index.order, vec![(-4, 70, -5)]);
-                assert_eq!(parked_ow.sculk.known.len(), 1);
-                assert!(parked_ow.sculk.known.contains(&(-4, -5)));
-                assert_eq!(
-                    parked_ow
-                        .chunk_ticking
-                        .tickets
-                        .portal_tickets()
-                        .iter()
-                        .map(|t| t.chunk)
-                        .collect::<Vec<_>>(),
-                    vec![(-2, -3)]
-                );
-                assert_eq!(
-                    parked_ow
-                        .chunk_ticking
-                        .tickets
-                        .spawn_areas()
-                        .map(|(c, _)| c)
-                        .collect::<Vec<_>>(),
-                    vec![(-4, -5)]
-                );
-                assert_eq!(parked_ow.knot_state.knot_ids.get(&[-1, 70, -2]), Some(&402));
-                assert_eq!(parked_ow.knot_state.knot_ids.len(), 1);
-                assert_eq!(parked_ow.knot_state.broken_knots, vec![[-3, 71, -4]]);
-                assert_eq!(parked_ow.knot_state.broken_knots.as_ptr(), ow_broken_ptr);
-                assert_eq!(
-                    parked_ow.lan_queues.block_events,
-                    vec![([-5, 72, -6], 4, 5, 6)]
-                );
-                assert_eq!(
-                    parked_ow.lan_queues.block_events.as_ptr(),
-                    ow_block_events_ptr
-                );
-                assert_eq!(parked_ow.lan_queues.entity_events, vec![(602, 7)]);
-                assert_eq!(
-                    parked_ow.lan_queues.entity_events.as_ptr(),
-                    ow_entity_events_ptr
-                );
-                assert_eq!(parked_ow.lan_queues.critical_hits, vec![(None, 602, false)]);
-                assert_eq!(parked_ow.lan_queues.critical_hits.as_ptr(), ow_crit_ptr);
+                    assert!(g.level_tick_open_scopes(lp).is_closed());
+                    let player = sunrise_sim::lan::PlayerSlab::allocate(
+                        &mut g.server.players,
+                        sunrise_sim::lan::ActorIdentity {
+                            conn: 1,
+                            uuid: 123,
+                            entity_id: 20,
+                            fake: false,
+                            name: "guest".into(),
+                        },
+                    )
+                    .unwrap();
+                    let ticket = g.server.players.enter(player, lp, Dim::Nether).unwrap();
+                    assert!(!g.level_tick_open_scopes(lp).is_closed());
+                    assert!(g.server.players.exit(ticket, lp).is_ok());
+                    assert!(g.server.players.retire(player).is_ok());
+                    assert!(g.level_tick_open_scopes(lp).is_closed());
+                })
+                .unwrap();
+                assert_eq!(game.server.levels.0.depth(), 0);
+                assert_eq!(game.server.levels.0.level_tick_depth(), None);
             });
+            game.server.levels.0.assert_at_rest().unwrap();
         });
     }
-}
-
-#[cfg(test)]
-mod departure_order_tests {
-    use super::*;
-    use crate::game::{
-        native_entity_refs::tests::with_resident_game,
-        nether_portal::{Arrival, Plan, TransferredArrivalState},
-    };
-    use sunrise_core::{geometry::Vec3, nbt::Tag, position::BlockPos};
-    use sunrise_level::chunk::Chunk;
 
     #[test]
     #[ignore = "daily"]
-    fn mounted_portal_arrival_lands_passenger_before_root_in_an_earlier_level() {
-        with_resident_game(|game| {
-            let saves = tempfile::tempdir().unwrap();
-            game.server.world_root = saves.path().to_owned();
-            let earlier = game.common.dim;
-            let layout = game.common.world.layout();
-            for x in -1..=1 {
-                for z in -1..=1 {
-                    game.server
-                        .streaming
-                        .insert_remote(&mut game.common.world, Chunk::with_layout(x, z, layout));
-                }
-            }
-            game.common
-                .world
-                .loaded_entities
-                .push(((5, 5), vec![Tag::Int(17).into()]));
-            game.enter_level(Dim::End).unwrap();
+    fn a_level_tick_drain_moves_a_boat_and_refuses_to_reenter() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use crate::game::server_side::transfer::set_next_transit_publish_hook;
+        use std::cell::Cell;
 
-            let boat = game.take_entity_id();
-            let rider = game.take_entity_id();
-            let at = Vec3::new(0.5, 64.0, 0.5);
-            game.common.entities.boats.push(
-                sunrise_gameplay_common::game::boats_common::Boat::new(boat, "oak".into(), at, 0.0),
-            );
-            let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-            let mut mob = Mob::new(rider, kind, at, 0.0);
-            mob.extra.mount = Some(boat);
-            mob.extra.passenger = true;
-            game.common.entities.mobs.push(mob);
-            let tag = game.vehicle_tree_nbt_for(boat, true).unwrap();
-            let state = game.capture_vehicle_tree_state(boat).unwrap();
-            game.remove_portal_vehicle_tree(boat);
-            game.server.portals.arrivals.push(Arrival {
-                plan: Plan::end_portal(Dim::End, earlier, BlockPos::new(0, 64, 0), 1.0, 1.0),
-                tag,
-                tnt_used_portal: false,
-                transferred: Some(TransferredArrivalState::VehicleTree(state)),
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let overworld = LevelId::loaded(lp, game, Dim::Overworld).unwrap();
+                let nether = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                let boats_before = lp.common.lv.bodies.boats.iter().count();
+                let ran = Rc::new(Cell::new(false));
+                let seen = Rc::clone(&ran);
+                game.run_level_tick(lp, nether, |g, lp| {
+                    let boat = spawn_level_tick_boat(g, lp);
+                    assert!(g.teleport_to_level(
+                        lp,
+                        Target::Boat(boat),
+                        Dim::Overworld,
+                        [1.5, 70.0, 1.5],
+                        None,
+                    ));
+                    set_next_transit_publish_hook(move |g, lp| {
+                        assert!(g.server.levels.0.is_draining_transfers());
+                        let depth = g
+                            .run_in_level(lp, overworld, |g, _| g.server.levels.0.depth())
+                            .unwrap();
+                        assert_eq!(depth, 2);
+                        let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            g.drain_transfers(lp)
+                        }));
+                        assert_eq!(
+                            panic_text(&*outer.expect_err("an outer drain re-entered")),
+                            "transfers cannot re-enter drain while a drain is active"
+                        );
+                        let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            g.drain_transfers_at_level_tick(lp)
+                        }));
+                        assert_eq!(
+                            panic_text(&*inner.expect_err("a level-tick drain re-entered")),
+                            "transfers cannot re-enter drain while a drain is active"
+                        );
+                        assert!(g.server.levels.0.is_draining_transfers());
+                        seen.set(true);
+                    });
+                    g.drain_transfers_at_level_tick(lp);
+                    assert!(!g.server.levels.0.is_draining_transfers());
+                    assert!(g.server.levels.0.transfer_boundary().is_empty());
+                    assert_eq!(lp.common.lv.bodies.boats.iter().count(), 0);
+                })
+                .unwrap();
+                assert!(ran.get());
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                assert_eq!(lp.common.lv.bodies.boats.iter().count(), boats_before + 1);
             });
-            assert!(!game.land_arrivals_in_earlier_levels(&[]));
-            assert_eq!(game.server.portals.arrivals.len(), 1);
+            game.server.levels.0.assert_at_rest().unwrap();
+        });
+    }
 
-            assert!(game.land_arrivals_in_earlier_levels(&[earlier]));
+    #[test]
+    #[ignore = "daily"]
+    fn a_panicking_level_tick_or_drain_leaves_the_registry_at_rest() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use crate::game::server_side::transfer::set_next_transit_publish_hook;
 
-            assert_eq!(game.common.dim, earlier);
-            assert!(game.server.portals.arrivals.is_empty());
-            assert_eq!(game.common.world.loaded_entities.len(), 1);
-            assert_eq!(game.common.world.loaded_entities[0].0, (5, 5));
-            assert_eq!(
-                (
-                    game.common.entities.boats.len(),
-                    game.common.entities.mobs.len()
-                ),
-                (1, 1)
-            );
-            let boat = &game.common.entities.boats[0];
-            let rider = &game.common.entities.mobs[0];
-            assert_eq!(rider.extra.mount, Some(boat.core.id));
-            assert!(rider.core.join < boat.core.join);
-            assert!(rider.core.id < boat.core.id);
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let overworld = LevelId::loaded(lp, game, Dim::Overworld).unwrap();
+                let nether = LevelId::loaded(lp, game, Dim::Nether).unwrap();
+                for id in [overworld, nether] {
+                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = game.run_level_tick(lp, id, |_, _| panic!("level tick"));
+                    }));
+                    assert_eq!(
+                        panic_text(&*panicked.expect_err("the level tick panicked")),
+                        "level tick"
+                    );
+                    assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                    assert_eq!(game.server.levels.0.depth(), 0);
+                    assert_eq!(game.server.levels.0.level_tick_depth(), None);
+                }
+                let faulted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = game.run_level_tick(lp, nether, |g, lp| {
+                        let boat = spawn_level_tick_boat(g, lp);
+                        assert!(g.teleport_to_level(
+                            lp,
+                            Target::Boat(boat),
+                            Dim::Overworld,
+                            [1.5, 70.0, 1.5],
+                            None,
+                        ));
+                        set_next_transit_publish_hook(|_, _| panic!("level tick drain"));
+                        g.drain_transfers_at_level_tick(lp);
+                    });
+                }));
+                assert_eq!(
+                    panic_text(&*faulted.expect_err("the drain panicked")),
+                    "level tick drain"
+                );
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                assert_eq!(game.server.levels.0.depth(), 0);
+                assert_eq!(game.server.levels.0.level_tick_depth(), None);
+                assert!(!game.server.levels.0.is_draining_transfers());
+                game.drain_transfers(lp);
+                assert!(!game.server.levels.0.is_draining_transfers());
+            });
+            game.server.levels.0.assert_at_rest().unwrap();
+
+            let turn = game.take_turn().unwrap();
+            game.server.levels.0.level_tick_depth = Some(0);
+            game.server.levels.0.set_draining_transfers(true);
+            let report = game.release_turn(turn);
+            assert!(report.orphan.is_none());
+            assert!(matches!(
+                report.into_result(),
+                Err(RestFault::Registry(
+                    "a turn ended with an active level tick scope"
+                ))
+            ));
+            assert_eq!(game.server.levels.0.level_tick_depth(), None);
+            assert!(!game.server.levels.0.is_draining_transfers());
+            game.server.levels.0.assert_at_rest().unwrap();
         });
     }
 }

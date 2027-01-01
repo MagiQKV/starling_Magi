@@ -509,6 +509,7 @@ pub fn resolve_entity_types<'a>(
         .complete(ids, |mod_id, id| {
             format!("mod {mod_id} requested unknown entity type {id}")
         })?;
+    check_vanilla_entity_prefix(&names).map_err(|error| vec![error])?;
     let names = share_names(names);
     let published = resolved_entity_types().get_or_init(|| {
         sunrise_mod_runtime::registry_keys::EntityTypes::new(names.clone(), is_living)
@@ -522,9 +523,53 @@ pub fn resolve_entity_types<'a>(
     Ok(())
 }
 
+/// Refuse an entity table whose first slots are not vanilla's in registration order, or that names `minecraft:` after them.
+fn check_vanilla_entity_prefix(names: &Names) -> Result<(), String> {
+    let vanilla = crate::entity::vanilla_types::VANILLA_NAMES;
+    for (index, &want) in vanilla.iter().enumerate() {
+        let slot = index as u32;
+        if names.order.get(index) != Some(&slot) || names.id(slot) != Some(want) {
+            let got = names
+                .order
+                .get(index)
+                .and_then(|&at| names.id(at))
+                .unwrap_or("nothing");
+            return Err(format!(
+                "entity type registry position {index} holds {got}, but vanilla registers {want} at slot {slot}"
+            ));
+        }
+    }
+    for &slot in &names.order[vanilla.len()..] {
+        let name = names.id(slot).unwrap_or_default();
+        if name.starts_with("minecraft:") {
+            return Err(format!(
+                "entity type {name} at slot {slot} is in the reserved minecraft namespace after the vanilla prefix"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Complete the built-in menu registry in `ids`' registration order.
 pub fn resolve_menus<'a>(ids: impl IntoIterator<Item = &'a str>) -> Result<(), Vec<String>> {
     resolve_ordered(resolved_menus(), ids, "menu")
+}
+
+/// Intern one menu id into the current load's table without altering its enumeration order.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn intern_menu(id: &str) -> Result<(MenuKey, String), Vec<String>> {
+    let mut table = resolved_menus()
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    let names = table.get_or_insert_with(Default::default);
+    let slot = names
+        .request("sunrise", id)
+        .map_err(|error| vec![format!("invalid menu registry key {id:?}: {error}")])?;
+    let canonical = names
+        .id(slot)
+        .expect("interned menu slot has a canonical name")
+        .to_owned();
+    Ok((MenuKey(slot), canonical))
 }
 
 /// Complete the data-loaded enchantment registry in `ids`' registry order.
@@ -998,5 +1043,62 @@ impl crate::GameEventKey {
             })
             .then_some(Self(slot))
             .ok_or("unknown GameEventKey slot")
+    }
+}
+
+#[cfg(test)]
+mod vanilla_prefix_tests {
+    use super::check_vanilla_entity_prefix;
+    use crate::entity::vanilla_types::VANILLA_NAMES;
+    use sunrise_mod_runtime::registry_keys::{Names, Requests};
+
+    fn completed(names: Names, extra: &[&str]) -> Result<Names, Vec<String>> {
+        names.complete(
+            VANILLA_NAMES.iter().copied().chain(extra.iter().copied()),
+            |_, id| id.to_owned(),
+        )
+    }
+
+    #[test]
+    fn vanilla_prefix_matches() {
+        let names = completed(Requests::default().entity_types, &[]).unwrap();
+        assert_eq!(check_vanilla_entity_prefix(&names), Ok(()));
+    }
+
+    #[test]
+    fn vanilla_prefix_mod_types_after_prefix() {
+        let mut requests = Requests::default();
+        requests.entity_types.request("test", "test:probe").unwrap();
+        requests
+            .entity_types
+            .request("test", "minecraft:player")
+            .unwrap();
+        let names = completed(requests.entity_types, &["test:probe"]).unwrap();
+        assert_eq!(check_vanilla_entity_prefix(&names), Ok(()));
+    }
+
+    #[test]
+    fn vanilla_prefix_reordered_fails() {
+        let mut ids = VANILLA_NAMES.to_vec();
+        ids.swap(0, 1);
+        let names = Requests::default()
+            .entity_types
+            .complete(ids, |_, id| id.to_owned())
+            .unwrap();
+        let error = check_vanilla_entity_prefix(&names).unwrap_err();
+        assert!(error.contains("position 0"), "{error}");
+    }
+
+    #[test]
+    fn vanilla_prefix_refuses_sorted_slots() {
+        let names = completed(Names::default(), &[]).unwrap();
+        assert!(check_vanilla_entity_prefix(&names).is_err());
+    }
+
+    #[test]
+    fn vanilla_prefix_refuses_minecraft_after_prefix() {
+        let names = completed(Requests::default().entity_types, &["minecraft:pigg"]).unwrap();
+        let error = check_vanilla_entity_prefix(&names).unwrap_err();
+        assert!(error.contains("minecraft:pigg"), "{error}");
     }
 }

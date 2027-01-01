@@ -14,10 +14,10 @@ use sunrise_core::{
 };
 #[derive(Clone, Debug)]
 pub struct BlueIceFeature {
-    water: Arc<BTreeSet<BlockStateId>>,
-    packed: Arc<BTreeSet<BlockStateId>>,
-    blue: Arc<BTreeSet<BlockStateId>>,
-    replaceable: BTreeSet<BlockStateId>,
+    water: Arc<BTreeSet<BlockStateId>>,  // LOOKUP
+    packed: Arc<BTreeSet<BlockStateId>>, // LOOKUP
+    blue: Arc<BTreeSet<BlockStateId>>,   // LOOKUP
+    replaceable: BTreeSet<BlockStateId>, // LOOKUP
     output: BlockStateId,
 }
 #[derive(Debug)]
@@ -41,9 +41,9 @@ impl BlueIceFeature {
         let water = bindings.predicate_block_set(r#""minecraft:water""#)?;
         let packed = bindings.predicate_block_set(r#""minecraft:packed_ice""#)?;
         let blue = bindings.predicate_block_set(r#""minecraft:blue_ice""#)?;
-        let mut replaceable: BTreeSet<_> = bindings.air.into_iter().collect();
-        replaceable.extend(water.iter().copied());
-        replaceable.extend(packed.iter().copied());
+        let mut replaceable: BTreeSet<_> = bindings.air.into_iter().collect(); // LOOKUP
+        replaceable.extend(water.iter().copied()); // ORDER-FREE: extends a set
+        replaceable.extend(packed.iter().copied()); // ORDER-FREE: extends a set
         replaceable.extend(
             bindings
                 .predicate_block_set(r#""minecraft:ice""#)?

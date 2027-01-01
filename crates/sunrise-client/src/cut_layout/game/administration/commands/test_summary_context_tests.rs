@@ -41,33 +41,37 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
     let mut resources = None;
     let mut fixture = tests::server_game(&mut resources);
     let game = fixture.game_mut();
-    game.build_registries();
+    game.with_turn(|game, lp| {game.build_registries();
     game.set_allow_commands(true);
     game.level.health = 20.0;
-    game.block_ticks
+    lp.common.lv
+        .block_ticks
         .add_empty_chunk(sunrise_core::position::BlockPos::new(0, 0, 0).chunk())
         .unwrap();
-    assert!(game.run_command("forceload add 0 0"));
-    assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
-    assert!(game.run_command("summon pig 2.5 200.0 2.5 {UUID:[I;0,0,0,99],NoAI:1b}"));
-    let actor = game
-        .entities
-        .mobs
-        .iter()
-        .find(|m| game.persist.uuid_of(m.core.id) == Some([0, 0, 0, 99]))
-        .unwrap()
-        .core
-        .id;
+    assert!(game.run_command(lp, "forceload add 0 0"));
+    assert!(game.run_command(lp, "fill 0 199 0 15 199 15 stone"));
+    assert!(game.run_command(lp, "summon pig 2.5 200.0 2.5 {UUID:[I;0,0,0,99],NoAI:1b}"));
+    let actor_key = lp
+        .common
+        .lv
+        .store
+        .by_uuid(sunrise_sim::lan::playerdata::ints_uuid([0, 0, 0, 99]))
+        .and_then(|occupant| occupant.entity_key())
+        .unwrap();
+    let actor = lp.common.lv.store.base(actor_key).unwrap().id.get();
     for line in [
         "scoreboard objectives add context dummy",
         "scoreboard players set result context 99",
         "scoreboard players set success context 99",
     ] {
-        assert!(game.run_command(line));
+        assert!(game.run_command(lp, line));
     }
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(1.5, 200.0, 1.5)));
+    lp.common.pl.player.set_live(PlayerMotion::new(
+        game.motion,
+        Vec3::new(1.5, 200.0, 1.5),
+    ));
     game.lan_host(
-        sunrise_gameplay::game::lan::LanSettings {
+        lp, sunrise_gameplay::game::lan::LanSettings {
             port: 0,
             guest_commands: true,
             force_game_mode: false,
@@ -83,7 +87,6 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
             hardcore: false,
             view_distance: 2,
             simulation_distance: 2,
-            dimension: Dim::Overworld.id().into(),
             allow_flight: false,
             seed: 0,
             max_players: 4,
@@ -96,7 +99,18 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
     let mut receivers = Vec::new();
     for conn in [2, 7] {
         let (tx, rx) = mpsc::channel();
+        let guest_key = sunrise_sim::lan::PlayerSlab::allocate(
+            &mut game.server.players,
+            sunrise_sim::lan::ActorIdentity {
+                conn,
+                uuid: u128::from(conn),
+                entity_id: (1_000 + conn) as i32,
+                fake: false,
+                name: format!("Issuer{conn}").into(),
+            },
+        ).unwrap();
         let mut guest = Guest::new(
+            guest_key,
             Joined {
                 conn,
                 uuid: u128::from(conn),
@@ -114,13 +128,14 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
             2,
         );
         guest.placed = true;
+        game.server.players.get_mut(guest_key).unwrap().body_parts().seed([8.5, 200.0, 8.5]);
         guest.loaded = true;
-        guest.permission = 2;
-        game.server.lan.as_mut().unwrap().hub.guests.push(guest);
+        game.server.players.get_mut(guest_key).unwrap().server.permission = 2;
+        game.server.lan.as_mut().unwrap().hub.guests.push(guest, &mut game.server.players);
         receivers.push(rx);
     }
     // Added actor/issuer separation: actual execute-as, with the issuer unchanged.
-    assert!(game.run_guest_command(sunrise_gameplay_common::game::lan_actions::GuestCommand {
+    assert!(game.run_guest_command(lp, sunrise_gameplay_common::game::lan_actions::GuestCommand {
         conn: 2, command: "execute as 00000000-0000-0000-0000-000000000063 store result score result context store success score success context run test run minecraft:always_pass".into(),
         permission: 2, integrated: false, quiet: false }));
     let context = game
@@ -144,7 +159,7 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
         1
     );
     for _ in 0..8 {
-        game.tick_game_tests();
+        game.tick_game_tests(lp);
     }
     for g in &game.server.lan.as_ref().unwrap().hub.guests {
         g.sender.flush();
@@ -152,7 +167,7 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
     let _ = chats(&receivers[0]);
     let _ = chats(&receivers[1]);
     assert!(
-        game.run_guest_command(sunrise_gameplay_common::game::lan_actions::GuestCommand {
+        game.run_guest_command(lp, sunrise_gameplay_common::game::lan_actions::GuestCommand {
             conn: 2,
             command: "test run minecraft:always_pass".into(),
             permission: 2,
@@ -175,18 +190,21 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
         Some(Target::Guest(2)),
         "added transient Player-alias normalization control"
     );
-    game.flush_game_test_output();
+    game.flush_game_test_output(lp);
     for g in &game.server.lan.as_ref().unwrap().hub.guests {
         g.sender.flush();
     }
     let _ = chats(&receivers[0]);
     let _ = chats(&receivers[1]);
-    game.enter_command_level(Dim::Nether);
+    let _ = (lp.common.lv.dim() != Dim::Nether && !game.common.options.execution_role.is_client())
+        .then_some(lp.common.lv.dim())
+        .filter(|_| game.set_root_dim(lp, Dim::Nether).is_ok());
+    let nether = game.test_admit_dim(lp, Dim::Nether);
     let outer = Source {
-        dimension: Dim::Nether,
+        level: nether,
         pos: [31.0, 200.0, 31.0],
         silent: true,
-        ..game.player_source()
+        ..game.player_source(lp)
     };
     game.server.command_source = Some(outer.clone());
     game.server.chat_capture = Some(Vec::new());
@@ -194,7 +212,7 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
     let marker = Text::literal("issuer-only-context-control");
     let component = component_nbt(&marker.component());
     game.test_source_output(
-        &context,
+        lp, &context,
         SummaryKind::Success { broadcast: false },
         marker.clone(),
     );
@@ -204,10 +222,10 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
     assert_eq!(chats(&receivers[0]), [component]);
     assert!(chats(&receivers[1]).is_empty());
     assert!(game.server.chat_capture.as_ref().unwrap().is_empty());
-    assert_eq!(game.dim, Dim::Nether);
-    assert_eq!(game.server.lan_acting, None);
+    assert_eq!(lp.common.lv.dim(), Dim::Nether);
+    assert_eq!(game.server.players.actor_conn(), None);
     assert_eq!(
-        game.player.as_ref().unwrap().position,
+        lp.common.pl.player.as_ref().unwrap().position,
         Vec3::new(1.5, 200.0, 1.5)
     );
     assert_eq!(
@@ -225,21 +243,21 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
         .unwrap()
         .hub
         .guests
-        .retain(|g| g.conn != 2);
-    game.test_source_output(&context, SummaryKind::Success { broadcast: true }, marker);
+        .remove_where(&mut game.server.players, |g| g.conn != 2);
+    game.test_source_output(lp, &context, SummaryKind::Success { broadcast: true }, marker);
     game.server
         .game_tests
         .0
         .outbox
         .push(Out::Coordinates(context, vec![Dim::Overworld]));
-    game.flush_game_test_output();
+    game.flush_game_test_output(lp);
     for g in &game.server.lan.as_ref().unwrap().hub.guests {
         g.sender.flush();
     }
     assert!(chats(&receivers[1]).is_empty());
     assert!(game.server.chat_capture.as_ref().unwrap().is_empty());
-    assert_eq!(game.dim, Dim::Nether);
-    assert_eq!(game.server.lan_acting, None);
+    assert_eq!(lp.common.lv.dim(), Dim::Nether);
+    assert_eq!(game.server.players.actor_conn(), None);
     assert_eq!(
         format!("{:?}", game.server.command_source.as_ref().unwrap()),
         format!("{outer:?}")
@@ -270,7 +288,7 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
         Dim::Overworld,
         Rotation::None,
     );
-    game.track_and_start_runner(vec![info], false, None, false);
+    game.track_and_start_runner(lp, vec![info], false, None, false);
     assert!(
         game.server
             .game_tests
@@ -288,7 +306,7 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
             Text::literal("GUI path")
         ),
         Out::Console { .. }
-    ));
+    ));});
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

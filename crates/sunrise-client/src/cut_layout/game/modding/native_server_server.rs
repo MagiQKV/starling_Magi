@@ -16,6 +16,17 @@ pub(crate) mod tests {
     use super::*;
     use crate::game::native_server::tests::with_command_sources;
 
+    fn entity_key(
+        lp: &sunrise_gameplay::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<sunrise_sim::store::key::EntityKey> {
+        lp.common
+            .lv
+            .store
+            .by_id(mod_api::EntityId::new(id)?)?
+            .entity_key()
+    }
+
     #[test]
     #[ignore = "daily"]
     fn self_deop_sends_the_tree_for_the_permission_the_listener_reads() {
@@ -56,6 +67,7 @@ pub(crate) mod tests {
             .into(),
             || {
                 super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.with_turn(|game, lp| {
                     game.options.execution_role = ExecutionRole::DedicatedServer;
                     game.options.dedicated = Some(Vec::new());
                     game.build_registries();
@@ -88,12 +100,12 @@ pub(crate) mod tests {
                     let hub = &mut game.server.lan.as_mut().unwrap().hub;
                     hub.config.integrated = false;
                     hub.ops.insert(12, 4);
-                    hub.refresh_permissions();
+                    hub.refresh_permissions(&mut game.server.players);
                     hub.update_guest(12, |g| g.sender = PlayerSender::new(sent, Arc::default()));
-                    game.send_player_command_tree(12);
+                    game.send_player_command_tree(lp, 12);
                     // GameProfileArgument requires a player-only selector.
                     let (ok, feedback) = game
-                        .run_guest_command_told(GuestCommand {
+                        .run_guest_command_told(lp, GuestCommand {
                             conn: 12,
                             command: "deop @s[type=minecraft:player]".into(),
                             permission: 4,
@@ -125,6 +137,7 @@ pub(crate) mod tests {
                         );
                         assert!(roots.iter().any(|&i| packet.nodes[i as usize].name == "me"));
                     }
+                })
                 })
             },
         );
@@ -212,6 +225,7 @@ pub(crate) mod tests {
             .into(),
             || {
                 super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.with_turn(|game, lp| {
                     if game.native_lifecycle.epoch().is_none() {
                         game.native_lifecycle.world_open_ready().unwrap();
                     }
@@ -240,7 +254,7 @@ pub(crate) mod tests {
                     let unchanged = host.hub.commands_packet(0);
                     for (conn, rx) in [12, 13].into_iter().zip(receivers) {
                         if conn == 12 {
-                            game.lan_guest_joined(conn, &[], [3.0, 64.0, 5.0], None);
+                            game.lan_guest_joined(lp, conn, [3.0, 64.0, 5.0], None);
                             assert!(
                                 game.server
                                     .lan
@@ -252,7 +266,7 @@ pub(crate) mod tests {
                                     .placed
                             );
                         } else {
-                            game.send_player_command_tree(conn);
+                            game.send_player_command_tree(lp, conn);
                         }
                         let mut packets = command_delivery_packets(&rx);
                         let packet = packets
@@ -297,6 +311,7 @@ pub(crate) mod tests {
                     }
                     assert_eq!(*calls.lock().unwrap(), [12, 13]);
                     assert_eq!(panics.load(Ordering::Relaxed), 1);
+                });
                 })
             },
         );
@@ -458,169 +473,210 @@ pub(crate) mod tests {
                         .into(),
                     || {
                         super::super::native_guest_turn_tests::with_guests(|game| {
-                            game.build_registries();
-                            let (sent, received) = std::sync::mpsc::channel();
-                            game.server.lan.as_mut().unwrap().hub.update_guest(12, |g| {
-                                g.permission = 2;
-                                g.sender =
-                                    sunrise_sim::lan::PlayerSender::new(sent, Arc::default());
-                            });
-                            game.register_native_commands();
-                            let delivered: Vec<_> = command_delivery_packets(&received).collect();
-                            let [C::Commands(tree)] = delivered.as_slice() else {
-                                panic!("installing a changed display report sends only its tree");
-                            };
-                            let roots = &tree.nodes[tree.root as usize].children;
-                            assert!(
-                                roots
-                                    .iter()
-                                    .any(|&i| tree.nodes[i as usize].name == "retained")
-                            );
-                            assert!(
-                                !roots
-                                    .iter()
-                                    .any(|&i| tree.nodes[i as usize].name == "before")
-                            );
-                            assert_eq!(
-                                game.server
+                            game.with_turn(|game, lp| {
+                                game.build_registries();
+                                let (sent, received) = std::sync::mpsc::channel();
+                                let key = game
+                                    .server
+                                    .lan
+                                    .as_mut()
+                                    .unwrap()
+                                    .hub
+                                    .update_guest(12, |g| {
+                                        g.sender = sunrise_sim::lan::PlayerSender::new(
+                                            sent,
+                                            Arc::default(),
+                                        );
+                                        g.player
+                                    })
+                                    .unwrap();
+                                game.server.players.get_mut(key).unwrap().server.permission = 2;
+                                game.register_native_commands(lp);
+                                let delivered: Vec<_> =
+                                    command_delivery_packets(&received).collect();
+                                let [C::Commands(tree)] = delivered.as_slice() else {
+                                    panic!(
+                                        "installing a changed display report sends only its tree"
+                                    );
+                                };
+                                let roots = &tree.nodes[tree.root as usize].children;
+                                assert!(
+                                    roots
+                                        .iter()
+                                        .any(|&i| tree.nodes[i as usize].name == "retained")
+                                );
+                                assert!(
+                                    !roots
+                                        .iter()
+                                        .any(|&i| tree.nodes[i as usize].name == "before")
+                                );
+                                let key = game
+                                    .server
                                     .lan
                                     .as_ref()
                                     .unwrap()
                                     .hub
                                     .guest(12)
                                     .unwrap()
-                                    .permission,
-                                2
-                            );
-                            assert_eq!(registrations.load(Ordering::Relaxed), 1);
-                            let old_parse =
-                                game.ui.dispatcher.0.parse("retained", &game.ui.registries);
-                            let old_context = old_parse.executable().unwrap().0;
-                            let (result, outcome) = game.recording_command_outcome(|game| {
-                                game.execute_line("retained", game.server_source())
+                                    .player;
+                                assert_eq!(
+                                    game.server.players.get(key).unwrap().server.permission,
+                                    2
+                                );
+                                assert_eq!(registrations.load(Ordering::Relaxed), 1);
+                                let old_parse =
+                                    game.ui.dispatcher.0.parse("retained", &game.ui.registries);
+                                let old_context = old_parse.executable().unwrap().0;
+                                let (result, outcome) =
+                                    game.recording_command_outcome(lp, |game, lp| {
+                                        let source = game.server_source(lp);
+                                        game.execute_line(lp, "retained", source)
+                                    });
+                                assert_eq!(result, Ok(0));
+                                assert_eq!(outcome, Some((true, 0)));
+                                assert_eq!(*calls.lock().unwrap(), [Some("refresh")]);
+                                changed.store(true, Ordering::Relaxed);
+                                game.register_native_commands(lp);
+                                assert_eq!(registrations.load(Ordering::Relaxed), 1);
+                                let registered =
+                                    game.server.native_commands.0.registered.as_ref().unwrap();
+                                assert!(registered.levels.contains_key("before"));
+                                mod_api::Commands::refresh_commands(
+                                    &mut sunrise_gameplay::game::server_side::ServerAt {
+                                        g: game,
+                                        lp,
+                                    },
+                                );
+                                mod_api::Commands::refresh_commands(
+                                    &mut sunrise_gameplay::game::server_side::ServerAt {
+                                        g: game,
+                                        lp,
+                                    },
+                                );
+                                assert_eq!(
+                                    registrations.load(Ordering::Relaxed),
+                                    1,
+                                    "requests are deferred"
+                                );
+                                game.register_native_commands(lp);
+                                assert!(!game.server.native_commands.0.refresh);
+                                assert_eq!(
+                                    registrations.load(Ordering::Relaxed),
+                                    2,
+                                    "requests coalesce"
+                                );
+                                assert_eq!(
+                                    game.run_native_command(lp, old_context.clone())
+                                        .unwrap_err()
+                                        .key,
+                                    "command.unknown.command"
+                                );
+                                assert_eq!(*calls.lock().unwrap(), [Some("refresh")]);
+                                assert_eq!(
+                                    game.execute_line(lp, "retained", game.server_source(lp)),
+                                    Ok(37)
+                                );
+                                assert_eq!(
+                                    *calls.lock().unwrap(),
+                                    [Some("refresh"), Some("replacement")]
+                                );
+                                assert!(mod_api::__private::set_mod_enabled("replacement", false));
+                                assert_eq!(
+                                    game.execute_line(lp, "retained", game.server_source(lp))
+                                        .unwrap_err()
+                                        .key,
+                                    "command.unknown.command"
+                                );
+                                assert_eq!(
+                                    *calls.lock().unwrap(),
+                                    [Some("refresh"), Some("replacement")]
+                                );
+                                assert!(mod_api::__private::set_mod_enabled("replacement", true));
+                                let commands =
+                                    game.server.native_commands.0.registered.as_ref().unwrap();
+                                assert!(!commands.levels.contains_key("before"));
+                                assert!(commands.levels.contains_key("after"));
+                                let dispatcher = &game.ui.dispatcher.0;
+                                assert!(
+                                    dispatcher
+                                        .parse("after 7", &game.ui.registries)
+                                        .executable()
+                                        .is_ok()
+                                );
+                                assert!(
+                                    dispatcher
+                                        .parse("after nope", &game.ui.registries)
+                                        .executable()
+                                        .is_err()
+                                );
+                                assert!(
+                                    dispatcher
+                                        .parse("before", &game.ui.registries)
+                                        .executable()
+                                        .is_err()
+                                );
+                                game.register_native_commands(lp);
+                                assert_eq!(registrations.load(Ordering::Relaxed), 2);
+                                mod_api::Commands::refresh_commands(
+                                    &mut sunrise_gameplay::game::server_side::ServerAt {
+                                        g: game,
+                                        lp,
+                                    },
+                                );
+                                game.register_native_commands(lp);
+                                assert_eq!(registrations.load(Ordering::Relaxed), 3);
+                                assert!(game.server.native_commands.0.level("after").is_some());
+                                changed.store(false, Ordering::Relaxed);
+                                game.reload_datapacks(
+                                    lp,
+                                    false,
+                                    &game.level.enabled_features.clone(),
+                                )
+                                .unwrap();
+                                let (sent, received) = std::sync::mpsc::channel();
+                                game.server
+                                    .lan
+                                    .as_mut()
+                                    .unwrap()
+                                    .hub
+                                    .update_guest(12, |guest| {
+                                        guest.sender = sunrise_sim::lan::PlayerSender::new(
+                                            sent,
+                                            Default::default(),
+                                        );
+                                    })
+                                    .unwrap();
+                                game.register_native_commands(lp);
+                                let packet = received
+                                    .try_iter()
+                                    .flat_map(|out| match out {
+                                        sunrise_sim::lan::Out::Packet(body) => vec![body],
+                                        sunrise_sim::lan::Out::Packets(bodies) => bodies,
+                                        sunrise_sim::lan::Out::Disconnect(_) => {
+                                            panic!("reload disconnected guest")
+                                        }
+                                    })
+                                    .find_map(|body| {
+                                        let mut reader = sunrise_protocol::buf::Reader::new(&body);
+                                        let id = reader.varint().unwrap();
+                                        match C::decode(id, &body[reader.position()..]).unwrap() {
+                                            C::Commands(packet) => Some(packet),
+                                            _ => None,
+                                        }
+                                    })
+                                    .expect("reload must deliver a command tree");
+                                let names: Vec<_> = packet.nodes[packet.root as usize]
+                                    .children
+                                    .iter()
+                                    .map(|&i| packet.nodes[i as usize].name.as_str())
+                                    .collect();
+                                assert!(!names.is_empty());
+                                assert!(
+                                    !names.contains(&"before"),
+                                    "new reload root must be filtered"
+                                );
+                                assert!(!names.contains(&"after"), "old root must be retired");
                             });
-                            assert_eq!(result, Ok(0));
-                            assert_eq!(outcome, Some((true, 0)));
-                            assert_eq!(*calls.lock().unwrap(), [Some("refresh")]);
-                            changed.store(true, Ordering::Relaxed);
-                            game.register_native_commands();
-                            assert_eq!(registrations.load(Ordering::Relaxed), 1);
-                            let registered =
-                                game.server.native_commands.0.registered.as_ref().unwrap();
-                            assert!(registered.levels.contains_key("before"));
-                            mod_api::Commands::refresh_commands(game);
-                            mod_api::Commands::refresh_commands(game);
-                            assert_eq!(
-                                registrations.load(Ordering::Relaxed),
-                                1,
-                                "requests are deferred"
-                            );
-                            game.register_native_commands();
-                            assert!(!game.server.native_commands.0.refresh);
-                            assert_eq!(
-                                registrations.load(Ordering::Relaxed),
-                                2,
-                                "requests coalesce"
-                            );
-                            assert_eq!(
-                                game.run_native_command(old_context.clone())
-                                    .unwrap_err()
-                                    .key,
-                                "command.unknown.command"
-                            );
-                            assert_eq!(*calls.lock().unwrap(), [Some("refresh")]);
-                            assert_eq!(game.execute_line("retained", game.server_source()), Ok(37));
-                            assert_eq!(
-                                *calls.lock().unwrap(),
-                                [Some("refresh"), Some("replacement")]
-                            );
-                            assert!(mod_api::__private::set_mod_enabled("replacement", false));
-                            assert_eq!(
-                                game.execute_line("retained", game.server_source())
-                                    .unwrap_err()
-                                    .key,
-                                "command.unknown.command"
-                            );
-                            assert_eq!(
-                                *calls.lock().unwrap(),
-                                [Some("refresh"), Some("replacement")]
-                            );
-                            assert!(mod_api::__private::set_mod_enabled("replacement", true));
-                            let commands =
-                                game.server.native_commands.0.registered.as_ref().unwrap();
-                            assert!(!commands.levels.contains_key("before"));
-                            assert!(commands.levels.contains_key("after"));
-                            let dispatcher = &game.ui.dispatcher.0;
-                            assert!(
-                                dispatcher
-                                    .parse("after 7", &game.ui.registries)
-                                    .executable()
-                                    .is_ok()
-                            );
-                            assert!(
-                                dispatcher
-                                    .parse("after nope", &game.ui.registries)
-                                    .executable()
-                                    .is_err()
-                            );
-                            assert!(
-                                dispatcher
-                                    .parse("before", &game.ui.registries)
-                                    .executable()
-                                    .is_err()
-                            );
-                            game.register_native_commands();
-                            assert_eq!(registrations.load(Ordering::Relaxed), 2);
-                            mod_api::Commands::refresh_commands(game);
-                            game.register_native_commands();
-                            assert_eq!(registrations.load(Ordering::Relaxed), 3);
-                            assert!(game.server.native_commands.0.level("after").is_some());
-                            changed.store(false, Ordering::Relaxed);
-                            game.reload_datapacks(false, &game.level.enabled_features.clone())
-                                .unwrap();
-                            let (sent, received) = std::sync::mpsc::channel();
-                            game.server
-                                .lan
-                                .as_mut()
-                                .unwrap()
-                                .hub
-                                .update_guest(12, |guest| {
-                                    guest.sender = sunrise_sim::lan::PlayerSender::new(
-                                        sent,
-                                        Default::default(),
-                                    );
-                                })
-                                .unwrap();
-                            game.register_native_commands();
-                            let packet = received
-                                .try_iter()
-                                .flat_map(|out| match out {
-                                    sunrise_sim::lan::Out::Packet(body) => vec![body],
-                                    sunrise_sim::lan::Out::Packets(bodies) => bodies,
-                                    sunrise_sim::lan::Out::Disconnect(_) => {
-                                        panic!("reload disconnected guest")
-                                    }
-                                })
-                                .find_map(|body| {
-                                    let mut reader = sunrise_protocol::buf::Reader::new(&body);
-                                    let id = reader.varint().unwrap();
-                                    match C::decode(id, &body[reader.position()..]).unwrap() {
-                                        C::Commands(packet) => Some(packet),
-                                        _ => None,
-                                    }
-                                })
-                                .expect("reload must deliver a command tree");
-                            let names: Vec<_> = packet.nodes[packet.root as usize]
-                                .children
-                                .iter()
-                                .map(|&i| packet.nodes[i as usize].name.as_str())
-                                .collect();
-                            assert!(!names.is_empty());
-                            assert!(
-                                !names.contains(&"before"),
-                                "new reload root must be filtered"
-                            );
-                            assert!(!names.contains(&"after"), "old root must be retired");
                         })
                     },
                 );
@@ -634,52 +690,58 @@ pub(crate) mod tests {
         use sunrise_gameplay::game::server_side::commands::execute::Source;
         use sunrise_level::chunk::block_entity::BlockEntity;
         with_command_sources(|game| {
-            let source = Source {
-                block: Some((1, 64, 1)),
-                silent: false,
-                ..game.server_source()
-            };
-            for track in [true, false] {
-                if let Some(BlockEntity::CommandBlock(block)) =
-                    game.world.block_entities.get_mut(&(1, 64, 1))
-                {
-                    block.track_output = track;
-                    block.last_output = None;
-                }
-                game.with_source(source.clone(), |game| {
-                    game.native_feedback(Text::literal("answer"), false)
-                });
-                let Some(BlockEntity::CommandBlock(block)) =
-                    game.world.block_entities.get(&(1, 64, 1))
-                else {
-                    panic!("block missing")
+            game.with_turn(|game, lp| {
+                let source = Source {
+                    block: Some((1, 64, 1)),
+                    silent: false,
+                    ..game.server_source(lp)
                 };
-                assert_eq!(block.last_output.is_some(), track);
-            }
-            game.server.chat_capture = Some(Vec::new());
-            game.with_source(
-                Source {
-                    silent: true,
-                    block: None,
-                    ..source
-                },
-                |game| game.native_feedback(Text::literal("silent"), false),
-            );
-            assert!(game.server.chat_capture.take().unwrap().is_empty());
-            assert!(game.server.command_source.is_none());
-            game.as_guest(12, |game| {
-                let source = game.server_source();
-                game.with_source(source, |game| {
-                    assert!(matches!(
-                        game.native_command_origin(4),
-                        Ok(mod_api::CommandSource::Console { .. })
-                    ));
-                });
-            })
-            .unwrap();
-            game.server.exec.0.functions.push("test:outer".into());
-            assert!(game.native_run_command("list"));
-            assert_eq!(game.server.exec.0.functions, ["test:outer"]);
+                for track in [true, false] {
+                    if let Some(BlockEntity::CommandBlock(block)) =
+                        lp.common.lv.world.block_entities.get_mut(&(1, 64, 1))
+                    {
+                        block.track_output = track;
+                        block.last_output = None;
+                    }
+                    game.with_source(lp, source.clone(), |game, lp| {
+                        game.native_feedback(lp, Text::literal("answer"), false)
+                    })
+                    .unwrap();
+                    let Some(BlockEntity::CommandBlock(block)) =
+                        lp.common.lv.world.block_entities.get(&(1, 64, 1))
+                    else {
+                        panic!("block missing")
+                    };
+                    assert_eq!(block.last_output.is_some(), track);
+                }
+                game.server.chat_capture = Some(Vec::new());
+                game.with_source(
+                    lp,
+                    Source {
+                        silent: true,
+                        block: None,
+                        ..source
+                    },
+                    |game, lp| game.native_feedback(lp, Text::literal("silent"), false),
+                )
+                .unwrap();
+                assert!(game.server.chat_capture.take().unwrap().is_empty());
+                assert!(game.server.command_source.is_none());
+                game.as_player(lp, 12, |game, lp| {
+                    let source = game.server_source(lp);
+                    game.with_source(lp, source, |game, lp| {
+                        assert!(matches!(
+                            game.native_command_origin(lp, 4),
+                            Ok(mod_api::CommandSource::Console { .. })
+                        ));
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+                game.server.exec.0.functions.push("test:outer".into());
+                assert!(game.native_run_command(lp, "list"));
+                assert_eq!(game.server.exec.0.functions, ["test:outer"]);
+            });
         });
     }
 
@@ -733,23 +795,25 @@ pub(crate) mod tests {
                     .into(),
                     || {
                         with_command_sources(|game| {
-                            game.command_block_tick(BlockPos::new(1, 64, 1));
+                            game.with_turn(|game, lp| {
+                            game.command_block_tick(lp, BlockPos::new(1, 64, 1));
                             let Some(BlockEntity::CommandBlock(block)) =
-                                game.world.block_entities.get(&(1, 64, 1))
+                                lp.common.lv.world.block_entities.get(&(1, 64, 1))
                             else {
                                 panic!("block missing")
                             };
                             assert_eq!(block.success_count, 1);
                             let source = heard.lock().unwrap()[0].clone();
                             assert!(
-                                matches!(source, CommandSource::CommandBlock { position: [1, 64, 1], level, .. } if level == game.dim.key())
+                                matches!(source, CommandSource::CommandBlock { position: [1, 64, 1], level, .. } if level == lp.common.lv.dim().key())
                             );
                             assert_eq!(source.permission(), Permission::Gamemasters);
-                            assert!(game.perform_cart_command(99));
-                            assert_eq!(game.entities.carts[0].command.success_count, 1);
-                            assert!(game.entities.carts[0].command.last_output.is_some());
+                            assert!(game.perform_cart_command(lp, 99));
+                            let cart = entity_key(lp, 99).unwrap();
+                            assert_eq!(lp.common.lv.bodies.carts.get(cart).unwrap().command.success_count, 1);
+                            assert!(lp.common.lv.bodies.carts.get(cart).unwrap().command.last_output.is_some());
                             assert!(
-                                matches!(heard.lock().unwrap().last().unwrap(), CommandSource::CommandBlockMinecart { entity, .. } if entity.id() == 99)
+                                matches!(heard.lock().unwrap().last().unwrap(), CommandSource::CommandBlockMinecart { entity, .. } if entity.id().get() == 99)
                             );
                             game.server.chat_capture = Some(Vec::new());
                             let mut function = Function {
@@ -762,7 +826,7 @@ pub(crate) mod tests {
                                 ],
                                 parameters: vec![],
                             };
-                            game.ensure_datapacks();
+                            game.ensure_datapacks(lp);
                             game.server
                                 .fns
                                 .0
@@ -773,7 +837,7 @@ pub(crate) mod tests {
                             function.lines =
                                 vec![FunctionLine::Command("function test:inner".into())];
                             let before = heard.lock().unwrap().len();
-                            game.run_function(&function, None, game.server_source())
+                            game.run_function(lp, &function, None, game.server_source(lp))
                                 .unwrap();
                             assert_eq!(heard.lock().unwrap().len(), before + 1);
                             assert!(
@@ -785,13 +849,14 @@ pub(crate) mod tests {
                             );
                             assert!(game.server.exec.0.functions.is_empty());
                             game.ui.registries.permission = 4;
-                            assert!(!game.run_command("unhandled"));
+                            assert!(!game.run_command(lp, "unhandled"));
                             assert!(game.run_command(
-                                "execute store result storage test:result value int 1 run origin"
+                                lp, "execute store result storage test:result value int 1 run origin"
                             ));
                             assert!(game.run_command(
-                                "execute if data storage test:result {value:1} run origin"
+                                lp, "execute if data storage test:result {value:1} run origin"
                             ));
+                        });
                         });
                     },
                 );
@@ -856,11 +921,12 @@ pub(crate) mod tests {
                     .into(),
                     || {
                         super::super::native_guest_turn_tests::with_guests(|game| {
+                            game.with_turn(|game, lp| {
                             game.build_registries();
-                            game.register_native_commands();
-                            let other = game.player(13).unwrap();
-                            let acting = game.player(12).unwrap();
-                            game.as_guest(12, |game| {
+                            game.register_native_commands(lp);
+                            let other = game.player(lp, 13).unwrap();
+                            let acting = game.player(lp, 12).unwrap();
+                            game.as_player(lp, 12, |game, lp| {
                                 for line in [
                                     "typed give guest13 nope",
                                     "typed give guest13",
@@ -871,11 +937,11 @@ pub(crate) mod tests {
                                     "typed data word 1 true does_not_exist ~ ~ ~",
                                     "typed opt 1 extra",
                                 ] {
-                                    assert_eq!(game.perform_native_command(12, 4, line, false), Some(false), "{line}");
+                                    assert_eq!(game.perform_native_command(lp, 12, 4, line, false), Some(false), "{line}");
                                 }
-                                let random = game.world.random.state();
-                                assert_eq!(game.perform_native_command(12, 0, "protected @r", false), None);
-                                assert_eq!(game.world.random.state(), random, "denied selectors must not resolve");
+                                let random = lp.common.lv.world.random.get().state();
+                                assert_eq!(game.perform_native_command(lp, 12, 0, "protected @r", false), None);
+                                assert_eq!(lp.common.lv.world.random.get().state(), random, "denied selectors must not resolve");
                                 assert!(heard.lock().unwrap().is_empty(), "failed input must not reach listeners");
                                 for line in [
                                     "typed give guest13 37 hello typed world",
@@ -885,18 +951,19 @@ pub(crate) mod tests {
                                     "typed data word -1.25 true stone[minecraft:custom_name='\"Rock\"'] ~1 ~2 ~-3",
                                     "typed data word 2 false dirt ^0 ^0 ^0",
                                 ] {
-                                    assert_eq!(game.perform_native_command(12, 4, line, false), Some(true), "{line}");
+                                    assert_eq!(game.perform_native_command(lp, 12, 4, line, false), Some(true), "{line}");
                                 }
                             }).unwrap();
-                            game.spawn = Some(sunrise_core::geometry::Vec3::new(10.5, 70.0, -2.5));
-                            game.yaw = 45.0;
-                            game.pitch = 30.0;
+                            lp.common.pl.spawn =
+                                Some(sunrise_core::geometry::Vec3::new(10.5, 70.0, -2.5));
+                            lp.common.pl.yaw = 45.0;
+                            lp.common.pl.pitch = 30.0;
                             for (line, key) in [
                                 ("typed give guest13 nope", "parsing.int.expected"),
                                 ("typed give missing 1", "argument.entity.notfound.player"),
                             ] {
                                 game.server.chat_capture = Some(Vec::new());
-                                assert!(game.perform_native_console_command(line));
+                                assert!(game.perform_native_console_command(lp, line));
                                 let output = game.server.chat_capture.take().unwrap();
                                 assert_eq!(
                                     output[0].plain(),
@@ -904,32 +971,32 @@ pub(crate) mod tests {
                                     "{line}"
                                 );
                             }
-                            assert!(game.perform_native_console_command("typed give @s 1"));
+                            assert!(game.perform_native_console_command(lp, "typed give @s 1"));
                             assert_eq!(
                                 heard.lock().unwrap().len(),
                                 6,
                                 "console has no source player"
                             );
-                            assert!(game.perform_native_console_command("typed give guest13 11"));
+                            assert!(game.perform_native_console_command(lp, "typed give guest13 11"));
                             assert!(game.perform_native_console_command(
-                                "typed data console 3 true dirt ~1 ~2 ~3"
+                                lp, "typed data console 3 true dirt ~1 ~2 ~3"
                             ));
                             assert!(game.perform_native_console_command(
-                                "typed data console 3 true dirt ^0.5 ^0.5 ^0.5"
+                                lp, "typed data console 3 true dirt ^0.5 ^0.5 ^0.5"
                             ));
-                            assert!(game.perform_native_console_command("typed repeat guest13 3"));
-                            assert!(game.perform_native_console_command("typed at 1 64.25 ~1"));
+                            assert!(game.perform_native_console_command(lp, "typed repeat guest13 3"));
+                            assert!(game.perform_native_console_command(lp, "typed at 1 64.25 ~1"));
                             // A point is three numbers: two, or text, is a parse error and is not heard
                             // (the count of 12 heard lines below holds neither).
-                            game.perform_native_console_command("typed at 1 64.25");
-                            game.perform_native_console_command("typed at 1 up 3");
+                            game.perform_native_console_command(lp, "typed at 1 64.25");
+                            game.perform_native_console_command(lp, "typed at 1 up 3");
                             assert!(
                                 game.server.command_source.is_none(),
                                 "console source restored"
                             );
-                            game.as_guest(12, |game| {
+                            game.as_player(lp, 12, |game, lp| {
                                 assert!(
-                                    game.native_run_command("execute as guest13 run typed opt 13")
+                                    game.native_run_command(lp, "execute as guest13 run typed opt 13")
                                 )
                             })
                             .unwrap();
@@ -992,27 +1059,20 @@ pub(crate) mod tests {
                                 Some(&Value::Vec3([1.5, 64.25, -2.0]))
                             );
                             drop(heard);
-                            game.server
-                                .lan
-                                .as_mut()
-                                .unwrap()
-                                .hub
-                                .update_guest(12, |g| g.permission = 4)
-                                .unwrap();
+                            let key = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap().player;
+                            game.server.players.get_mut(key).unwrap().server.permission = 4;
                             let inventory = game
                                 .server
-                                .lan
-                                .as_ref()
+                                .players
+                                .by_conn(game.server.lan.as_ref().unwrap(), 12)
                                 .unwrap()
-                                .hub
-                                .guest(12)
-                                .unwrap()
+                                .common
                                 .inventory
                                 .clone();
-                            game.guest_command(12, "/set stone", None);
-                            game.guest_command(12, "typed opt 17", None);
-                            game.guest_command(12, "/give guest12 minecraft:stone 1", None);
-                            game.run_guest_commands();
+                            game.guest_command(lp, 12, "/set stone", None);
+                            game.guest_command(lp, 12, "typed opt 17", None);
+                            game.guest_command(lp, 12, "/give guest12 minecraft:stone 1", None);
+                            game.run_guest_commands(lp);
                             let heard = observations.lock().unwrap();
                             assert_eq!(heard.len(), 14);
                             assert_eq!(heard[12].1.literals, ["/set"]);
@@ -1024,15 +1084,14 @@ pub(crate) mod tests {
                             assert_eq!(heard[13].1.argument("value"), Some(&Value::Integer(17)));
                             assert_eq!(
                                 game.server
-                                    .lan
-                                    .as_ref()
+                                    .players
+                                    .by_conn(game.server.lan.as_ref().unwrap(), 12)
                                     .unwrap()
-                                    .hub
-                                    .guest(12)
-                                    .unwrap()
+                                    .common
                                     .inventory,
                                 inventory
                             );
+                        });
                         });
                     },
                 );
@@ -1072,59 +1131,63 @@ pub(crate) mod fake_action_tests {
     #[ignore = "daily"]
     fn a_fakes_action_is_refused_before_anything_runs() {
         super::super::native_entity_refs::tests::with_game(|game| {
-            let (player, ..) = fake(game, Some("minecraft:water_bucket"), 0);
-            // Out of reach: nothing used, the bucket still full.
-            let far = PlayerAction::UseOn {
-                hand: Hand::Main,
-                pos: [40, 63, 0],
-                hit: BlockHit::new([40.5, 64.0, 0.5], [0, 1, 0], false),
-            };
-            assert_eq!(
-                game.player_perform_action(player, far),
-                Err(ActionRefused::OutOfReach)
-            );
-            assert_eq!(
-                held(game, 2).map(|s| s.item.to_string()).as_deref(),
-                Some("minecraft:water_bucket")
-            );
-            // A real player's handle.
-            let real = game.player(1).unwrap();
-            assert_eq!(
-                game.player_perform_action(real, on_top([1, 63, 0])),
-                Err(ActionRefused::NotFake)
-            );
-            // Inside another action, as a hook running during it would ask.
-            let acting = Acting::start(&game.server.fake_action.0);
-            assert_eq!(
-                game.player_perform_action(player, on_top([1, 63, 0])),
-                Err(ActionRefused::Busy)
-            );
-            drop(acting);
-            assert!(!game.server.fake_action.0.acting());
+            game.with_turn(|game, lp| {
+                let (player, ..) = fake(game, lp, Some("minecraft:water_bucket"), 0);
+                // Out of reach: nothing used, the bucket still full.
+                let far = PlayerAction::UseOn {
+                    hand: Hand::Main,
+                    pos: [40, 63, 0],
+                    hit: BlockHit::new([40.5, 64.0, 0.5], [0, 1, 0], false),
+                };
+                assert_eq!(
+                    game.player_perform_action(lp, player, far),
+                    Err(ActionRefused::OutOfReach)
+                );
+                assert_eq!(
+                    held(game, 2).map(|s| s.item.to_string()).as_deref(),
+                    Some("minecraft:water_bucket")
+                );
+                // A real player's handle.
+                let real = game.player(lp, 1).unwrap();
+                assert_eq!(
+                    game.player_perform_action(lp, real, on_top([1, 63, 0])),
+                    Err(ActionRefused::NotFake)
+                );
+                // Inside another action, as a hook running during it would ask.
+                let acting = Acting::start(&game.server.fake_action.0);
+                assert_eq!(
+                    game.player_perform_action(lp, player, on_top([1, 63, 0])),
+                    Err(ActionRefused::Busy)
+                );
+                drop(acting);
+                assert!(!game.server.fake_action.0.acting());
+            });
         });
     }
     #[test]
     #[ignore = "daily"]
     fn a_fakes_action_leaves_the_per_action_state_as_it_was() {
         super::super::native_entity_refs::tests::with_game(|game| {
-            let (player, ..) = fake(game, Some("minecraft:oak_log"), 0);
-            let before = sunrise_gameplay_common::game::Hit {
-                pos: [7, 7, 7],
-                face: [1, 0, 0],
-                point: [7.0, 7.5, 7.5],
-                inside: true,
-            };
-            game.server.forced_hit = Some(before);
-            assert_eq!(
-                game.player_perform_action(player, on_top([1, 63, 0])),
-                Ok(ActionOutcome::Consumed)
-            );
-            let after = game.server.forced_hit.expect("the forced hit is put back");
-            assert_eq!(
-                (after.pos, after.face, after.point, after.inside),
-                (before.pos, before.face, before.point, before.inside)
-            );
-            assert!(game.server.guest_use.is_none());
+            game.with_turn(|game, lp| {
+                let (player, ..) = fake(game, lp, Some("minecraft:oak_log"), 0);
+                let before = sunrise_gameplay_common::game::Hit {
+                    pos: [7, 7, 7],
+                    face: [1, 0, 0],
+                    point: [7.0, 7.5, 7.5],
+                    inside: true,
+                };
+                game.server.forced_hit = Some(before);
+                assert_eq!(
+                    game.player_perform_action(lp, player, on_top([1, 63, 0])),
+                    Ok(ActionOutcome::Consumed)
+                );
+                let after = game.server.forced_hit.expect("the forced hit is put back");
+                assert_eq!(
+                    (after.pos, after.face, after.point, after.inside),
+                    (before.pos, before.face, before.point, before.inside)
+                );
+                assert!(game.server.guest_use.is_none());
+            });
         });
     }
     /// A fake player's click on a shulker box or an ender chest is refused
@@ -1134,66 +1197,62 @@ pub(crate) mod fake_action_tests {
     #[ignore = "daily"]
     fn a_shulker_box_and_an_ender_chest_a_fake_player_used_are_left_shut() {
         super::super::native_entity_refs::tests::with_game(|game| {
-            let (player, ..) = fake(game, None, 0);
-            let shulker = [1, 64, 0];
-            place(game, shulker, "minecraft:shulker_box");
-            let count = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                game.server
-                    .be_anims
-                    .level
-                    .shulkers
-                    .get(&shulker)
-                    .map(|s| s.open_count)
-            };
-            assert_eq!(
-                game.player_perform_action(player, on_top(shulker)),
-                Ok(ActionOutcome::EffectBlocked(FakeEffect::Menu))
-            );
-            assert!(
-                count(game).is_none_or(|c| c == 0),
-                "the use is refused at the open, nothing opened"
-            );
-            assert!(game.container.is_none());
-            assert_eq!(
-                game.player_perform_action(player, on_top(shulker)),
-                Ok(ActionOutcome::EffectBlocked(FakeEffect::Menu)),
-                "the next use is refused the same way",
-            );
-            assert!(
-                count(game).is_none_or(|c| c == 0),
-                "the count doesn't climb"
-            );
+            game.with_turn(|game, lp| {
+                let (player, ..) = fake(game, lp, None, 0);
+                let shulker = [1, 64, 0];
+                place(game, lp, shulker, "minecraft:shulker_box");
+                let count =
+                    |_game: &sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                        lp.lv.anims.shulkers.get(&shulker).map(|s| s.open_count)
+                    };
+                assert_eq!(
+                    game.player_perform_action(lp, player, on_top(shulker)),
+                    Ok(ActionOutcome::EffectBlocked(FakeEffect::Menu))
+                );
+                assert!(
+                    count(game, lp).is_none_or(|c| c == 0),
+                    "the use is refused at the open, nothing opened"
+                );
+                assert!(lp.common.pl.container.is_none());
+                assert_eq!(
+                    game.player_perform_action(lp, player, on_top(shulker)),
+                    Ok(ActionOutcome::EffectBlocked(FakeEffect::Menu)),
+                    "the next use is refused the same way",
+                );
+                assert!(
+                    count(game, lp).is_none_or(|c| c == 0),
+                    "the count doesn't climb"
+                );
 
-            let diamonds = Some(ItemStack::new("minecraft:diamond", 5));
-            game.server.ender_items[0] = diamonds.clone();
-            let ender = [2, 64, 0];
-            place(game, ender, "minecraft:ender_chest");
-            let key = (ender[0], ender[1], ender[2]);
-            // A raw block state has no stand-in. Establish the closed state
-            // whose preservation this refused action is meant to check.
-            game.open_ender_chest(key);
-            game.close_ender_chest();
-            game.container = None;
-            assert_eq!(
-                game.player_perform_action(player, on_top(ender)),
-                Ok(ActionOutcome::EffectBlocked(FakeEffect::Menu))
-            );
-            assert!(game.server.ender_open.is_none());
-            match game.world.block_entities.get(&key) {
-                Some(sunrise_level::chunk::block_entity::BlockEntity::Chest(items)) => assert!(
-                    items.iter().all(Option::is_none),
-                    "the player's items stayed"
-                ),
-                other => panic!("the ender chest lost its block entity: {other:?}"),
-            }
-            assert_eq!(
-                game.server.ender_items[0], diamonds,
-                "the server's own ender items changed"
-            );
-            assert!(
-                !game.server.lid_openers.contains_key(&key),
-                "its lid stayed open"
-            );
+                let diamonds = Some(ItemStack::new("minecraft:diamond", 5));
+                lp.pl.ender_items[0] = diamonds.clone();
+                let ender = [2, 64, 0];
+                place(game, lp, ender, "minecraft:ender_chest");
+                let key = (ender[0], ender[1], ender[2]);
+                // A raw block state has no stand-in. Establish the closed state
+                // whose preservation this refused action is meant to check.
+                game.open_ender_chest(lp, key);
+                game.close_ender_chest(lp);
+                lp.common.pl.container = None;
+                assert_eq!(
+                    game.player_perform_action(lp, player, on_top(ender)),
+                    Ok(ActionOutcome::EffectBlocked(FakeEffect::Menu))
+                );
+                assert!(lp.pl.ender_open_pos().is_none());
+                match lp.common.lv.world.block_entities.get(&key) {
+                    Some(sunrise_level::chunk::block_entity::BlockEntity::Chest(items)) => assert!(
+                        items.iter().all(Option::is_none),
+                        "the player's items stayed"
+                    ),
+                    other => panic!("the ender chest lost its block entity: {other:?}"),
+                }
+                assert_eq!(
+                    lp.pl.ender_items[0], diamonds,
+                    "the server's own ender items changed"
+                );
+                assert!(!lp.lv.lid_openers.contains_key(&key), "its lid stayed open");
+            });
         });
     }
     #[test]
@@ -1234,42 +1293,44 @@ pub(crate) mod fake_action_tests {
             .into(),
             || {
                 super::super::native_entity_refs::tests::with_game(|game| {
-                    let (player, ..) = fake(game, Some("minecraft:diamond"), 0);
-                    game.server.use_failed = true;
-                    let result = player
-                        .perform_action_scoped(
-                            game,
-                            on_top([1, 63, 0]),
-                            PlayerActionSetup::new(
-                                Some(sunrise_gameplay_common::game::api_values::test_snapshot(
-                                    &ItemStack::new("minecraft:oak_log", 1),
-                                )),
-                                [0.5, 64.0 + f64::from(1.62_f32), 0.5],
-                                123.0,
-                                17.0,
-                                true,
-                            ),
-                        )
-                        .unwrap();
-                    assert!(
-                        heard.load(Ordering::Relaxed),
-                        "normal Host-bearing hook ran"
-                    );
-                    assert_eq!(result.outcome, ActionOutcome::Passed);
-                    assert_eq!(
-                        result.held,
-                        Some(sunrise_gameplay_common::game::api_values::test_snapshot(
-                            &ItemStack::new("minecraft:oak_log", 1)
-                        ))
-                    );
-                    assert!(game.server.use_failed, "outer per-action flag restored");
-                    let level = game.level(game.dim.id()).unwrap();
-                    assert_eq!(
-                        game.level_block(level, [1, 64, 0])
-                            .and_then(mod_api::__private::block_key_id),
-                        Some("minecraft:air")
-                    );
-                    assert_eq!(held(game, 2), Some(ItemStack::new("minecraft:diamond", 1)));
+                    game.with_turn(|game, lp| {
+                        let (player, ..) = fake(game, lp, Some("minecraft:diamond"), 0);
+                        game.server.use_failed = true;
+                        let result = player
+                            .perform_action_scoped(
+                                &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                                on_top([1, 63, 0]),
+                                PlayerActionSetup::new(
+                                    Some(sunrise_gameplay_common::game::api_values::test_snapshot(
+                                        &ItemStack::new("minecraft:oak_log", 1),
+                                    )),
+                                    [0.5, 64.0 + f64::from(1.62_f32), 0.5],
+                                    123.0,
+                                    17.0,
+                                    true,
+                                ),
+                            )
+                            .unwrap();
+                        assert!(
+                            heard.load(Ordering::Relaxed),
+                            "normal Host-bearing hook ran"
+                        );
+                        assert_eq!(result.outcome, ActionOutcome::Passed);
+                        assert_eq!(
+                            result.held,
+                            Some(sunrise_gameplay_common::game::api_values::test_snapshot(
+                                &ItemStack::new("minecraft:oak_log", 1)
+                            ))
+                        );
+                        assert!(game.server.use_failed, "outer per-action flag restored");
+                        let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                        assert_eq!(
+                            game.level_block(lp, level, [1, 64, 0])
+                                .and_then(mod_api::__private::block_key_id),
+                            Some("minecraft:air")
+                        );
+                        assert_eq!(held(game, 2), Some(ItemStack::new("minecraft:diamond", 1)));
+                    });
                 });
             },
         );
@@ -1279,108 +1340,133 @@ pub(crate) mod fake_action_tests {
     fn scoped_fake_use_uses_viewpoint_secondary_use_and_restores_on_refusal() {
         use mod_api::PlayerActionSetup;
         super::super::native_entity_refs::tests::with_game(|game| {
-            let (player, conn, _) = fake(game, Some("minecraft:diamond"), 1);
-            let setup = |item, sneaking| {
-                PlayerActionSetup::new(
+            game.with_turn(|game, lp| {
+                let (player, conn, _) = fake(game, lp, Some("minecraft:diamond"), 1);
+                let setup = |item, sneaking| {
+                    PlayerActionSetup::new(
+                        Some(sunrise_gameplay_common::game::api_values::test_snapshot(
+                            &ItemStack::new(item, 1),
+                        )),
+                        [0.5, 64.0 + f64::from(1.62_f32), 0.5],
+                        0.0,
+                        90.0,
+                        sneaking,
+                    )
+                };
+                // Air use rays from the supplied eyes/look, not the persistent fake's view.
+                let mut viewpoint = setup("minecraft:water_bucket", false);
+                viewpoint.eye = [2.5, 64.0 + f64::from(1.62_f32), 2.5];
+                viewpoint.yaw = 117.0;
+                let result = game
+                    .player_perform_action_scoped(
+                        lp,
+                        player,
+                        PlayerAction::UseItem { hand: Hand::Main },
+                        viewpoint,
+                    )
+                    .unwrap();
+                assert_eq!(result.outcome, ActionOutcome::Consumed);
+                assert_eq!(
+                    result.held,
                     Some(sunrise_gameplay_common::game::api_values::test_snapshot(
-                        &ItemStack::new(item, 1),
-                    )),
-                    [0.5, 64.0 + f64::from(1.62_f32), 0.5],
-                    0.0,
-                    90.0,
-                    sneaking,
-                )
-            };
-            // Air use rays from the supplied eyes/look, not the persistent fake's view.
-            let mut viewpoint = setup("minecraft:water_bucket", false);
-            viewpoint.eye = [2.5, 64.0 + f64::from(1.62_f32), 2.5];
-            viewpoint.yaw = 117.0;
-            let result = game
-                .player_perform_action_scoped(
-                    player,
-                    PlayerAction::UseItem { hand: Hand::Main },
-                    viewpoint,
-                )
-                .unwrap();
-            assert_eq!(result.outcome, ActionOutcome::Consumed);
-            assert_eq!(
-                result.held,
-                Some(sunrise_gameplay_common::game::api_values::test_snapshot(
-                    &ItemStack::new("minecraft:bucket", 1)
-                ))
-            );
-            let level = game.level(game.dim.id()).unwrap();
-            assert_eq!(
-                game.level_block(level, [2, 64, 2])
-                    .and_then(mod_api::__private::block_key_id),
-                Some("minecraft:water")
-            );
-            place(game, [1, 64, 0], "minecraft:chest");
-            let result = game
-                .player_perform_action_scoped(
-                    player,
-                    on_top([1, 64, 0]),
-                    setup("minecraft:oak_log", false),
-                )
-                .unwrap();
-            assert_eq!(
-                result.outcome,
-                ActionOutcome::EffectBlocked(FakeEffect::Menu)
-            );
-            let result = game
-                .player_perform_action_scoped(
-                    player,
-                    on_top([1, 64, 0]),
-                    setup("minecraft:oak_log", true),
-                )
-                .unwrap();
-            assert_eq!(result.outcome, ActionOutcome::Consumed);
-            assert_eq!(
-                result.held, None,
-                "survival placement consumes the temporary stack"
-            );
-            assert_eq!(
-                game.level_block(level, [1, 65, 0])
-                    .and_then(mod_api::__private::block_key_id),
-                Some("minecraft:oak_log")
-            );
-            assert_eq!(
-                game.player_perform_action_scoped(
-                    player,
-                    on_top([40, 63, 0]),
-                    setup("minecraft:oak_log", false)
-                ),
-                Err(ActionRefused::OutOfReach)
-            );
-            let mut invalid = setup("minecraft:oak_log", false);
-            invalid.eye[0] = f64::NAN;
-            assert_eq!(
-                game.player_perform_action_scoped(player, on_top([1, 63, 0]), invalid),
-                Err(ActionRefused::InvalidSetup)
-            );
-            let real = game.player(1).unwrap();
-            assert_eq!(
-                game.player_perform_action_scoped(
-                    real,
-                    on_top([1, 63, 0]),
-                    setup("minecraft:oak_log", false)
-                ),
-                Err(ActionRefused::NotFake)
-            );
-            let acting = Acting::start(&game.server.fake_action.0);
-            assert_eq!(
-                game.player_perform_action_scoped(
-                    player,
-                    on_top([1, 63, 0]),
-                    setup("minecraft:oak_log", false)
-                ),
-                Err(ActionRefused::Busy)
-            );
-            drop(acting);
-            assert_eq!(held(game, 2), Some(ItemStack::new("minecraft:diamond", 1)));
-            let guest = game.server.lan.as_ref().unwrap().hub.guest(conn).unwrap();
-            assert_eq!(guest.game_mode, 1);
-            assert_eq!(guest.position, [0.5, 64.0, 0.5]);
+                        &ItemStack::new("minecraft:bucket", 1)
+                    ))
+                );
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                assert_eq!(
+                    game.level_block(lp, level, [2, 64, 2])
+                        .and_then(mod_api::__private::block_key_id),
+                    Some("minecraft:water")
+                );
+                place(game, lp, [1, 64, 0], "minecraft:chest");
+                let result = game
+                    .player_perform_action_scoped(
+                        lp,
+                        player,
+                        on_top([1, 64, 0]),
+                        setup("minecraft:oak_log", false),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    result.outcome,
+                    ActionOutcome::EffectBlocked(FakeEffect::Menu)
+                );
+                let result = game
+                    .player_perform_action_scoped(
+                        lp,
+                        player,
+                        on_top([1, 64, 0]),
+                        setup("minecraft:oak_log", true),
+                    )
+                    .unwrap();
+                assert_eq!(result.outcome, ActionOutcome::Consumed);
+                assert_eq!(
+                    result.held, None,
+                    "survival placement consumes the temporary stack"
+                );
+                assert_eq!(
+                    game.level_block(lp, level, [1, 65, 0])
+                        .and_then(mod_api::__private::block_key_id),
+                    Some("minecraft:oak_log")
+                );
+                assert_eq!(
+                    game.player_perform_action_scoped(
+                        lp,
+                        player,
+                        on_top([40, 63, 0]),
+                        setup("minecraft:oak_log", false)
+                    ),
+                    Err(ActionRefused::OutOfReach)
+                );
+                let mut invalid = setup("minecraft:oak_log", false);
+                invalid.eye[0] = f64::NAN;
+                assert_eq!(
+                    game.player_perform_action_scoped(lp, player, on_top([1, 63, 0]), invalid),
+                    Err(ActionRefused::InvalidSetup)
+                );
+                let real = game.player(lp, 1).unwrap();
+                assert_eq!(
+                    game.player_perform_action_scoped(
+                        lp,
+                        real,
+                        on_top([1, 63, 0]),
+                        setup("minecraft:oak_log", false)
+                    ),
+                    Err(ActionRefused::NotFake)
+                );
+                let acting = Acting::start(&game.server.fake_action.0);
+                assert_eq!(
+                    game.player_perform_action_scoped(
+                        lp,
+                        player,
+                        on_top([1, 63, 0]),
+                        setup("minecraft:oak_log", false)
+                    ),
+                    Err(ActionRefused::Busy)
+                );
+                drop(acting);
+                assert_eq!(held(game, 2), Some(ItemStack::new("minecraft:diamond", 1)));
+                let guest = game.server.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+                assert_eq!(
+                    game.server
+                        .players
+                        .get(guest.player)
+                        .unwrap()
+                        .mode_view()
+                        .game_mode(),
+                    1
+                );
+                assert_eq!(
+                    game.server
+                        .players
+                        .get(guest.player)
+                        .unwrap()
+                        .body_view()
+                        .body
+                        .position(),
+                    [0.5, 64.0, 0.5]
+                );
+            });
         });
     }
     /// Each field holds a value the use can't have written, so a swap that
@@ -1390,57 +1476,66 @@ pub(crate) mod fake_action_tests {
     fn the_servers_own_player_state_comes_back_after_a_fake_use() {
         use mod_api::PlayerActionSetup;
         super::super::native_entity_refs::tests::with_game(|game| {
-            let (player, ..) = fake(game, None, 0);
-            let dim = game.dim;
-            let config = RespawnConfig {
-                dim,
-                pos: [1, 2, 3],
-                yaw: 0.0,
-                pitch: 0.0,
-                forced: false,
-            };
-            let spawn = sunrise_core::geometry::Vec3::new(1.0, 2.0, 3.0);
-            game.station = Some(Station::new_kind(Kind::Anvil, [4, 5, 6]));
-            game.server.craft_table = Some([7, 8, 9]);
-            game.experience.level = 7;
-            game.server.respawn_config = Some(config);
-            game.spawn = Some(spawn);
-            // An ender inventory left open goes back while the fake player
-            // acts, and its stand-in returns afterwards, as a guest's turn does.
-            let stand_in = (12, 64, 8);
-            game.open_ender_chest(stand_in);
-            game.container = None;
+            game.with_turn(|game, lp| {
+                let (player, ..) = fake(game, lp, None, 0);
+                let dim = lp.common.lv.dim();
+                let config = RespawnConfig {
+                    dim,
+                    pos: [1, 2, 3],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    forced: false,
+                };
+                let spawn = sunrise_core::geometry::Vec3::new(1.0, 2.0, 3.0);
+                lp.common.pl.station = Some(Station::new_kind(Kind::Anvil, [4, 5, 6]));
+                lp.pl.craft_table = Some([7, 8, 9]);
+                lp.common.pl.experience.level = 7;
+                lp.pl.respawn.set_live(Some(config));
+                lp.common.pl.spawn = Some(spawn);
+                // An ender inventory left open goes back while the fake player
+                // acts, and its stand-in returns afterwards, as a guest's turn does.
+                let stand_in = (12, 64, 8);
+                game.open_ender_chest(lp, stand_in);
+                lp.common.pl.container = None;
 
-            place(game, [1, 64, 0], "minecraft:crafting_table");
-            assert_eq!(
-                game.player_perform_action(player, on_top([1, 64, 0])),
-                Ok(ActionOutcome::EffectBlocked(FakeEffect::Menu))
-            );
-            assert_eq!(
-                game.station.as_ref().map(|s| (s.kind, s.pos)),
-                Some((Kind::Anvil, [4, 5, 6])),
-            );
-            assert_eq!(game.server.craft_table, Some([7, 8, 9]));
-            assert_eq!(game.experience.level, 7);
-            assert_eq!(game.server.respawn_config, Some(config));
-            assert_eq!(game.spawn, Some(spawn));
-            assert_eq!(game.server.ender_open, Some(stand_in));
-            assert!(game.world.block_entities.get(&stand_in).is_some());
+                place(game, lp, [1, 64, 0], "minecraft:crafting_table");
+                assert_eq!(
+                    game.player_perform_action(lp, player, on_top([1, 64, 0])),
+                    Ok(ActionOutcome::EffectBlocked(FakeEffect::Menu))
+                );
+                assert_eq!(
+                    lp.common.pl.station.as_ref().map(|s| (s.kind, s.pos)),
+                    Some((Kind::Anvil, [4, 5, 6])),
+                );
+                assert_eq!(lp.pl.craft_table, Some([7, 8, 9]));
+                assert_eq!(lp.common.pl.experience.level, 7);
+                assert_eq!(lp.pl.respawn.live(), Some(config));
+                assert_eq!(lp.common.pl.spawn, Some(spawn));
+                assert_eq!(lp.pl.ender_open_pos(), Some(stand_in));
+                assert!(lp.common.lv.world.block_entities.get(&stand_in).is_some());
 
-            let setup = PlayerActionSetup::new(
-                Some(sunrise_gameplay_common::game::api_values::test_snapshot(
-                    &ItemStack::new("minecraft:fishing_rod", 1),
-                )),
-                [0.5, 64.0 + f64::from(1.62_f32), 0.5],
-                0.0,
-                0.0,
-                false,
-            );
-            let rod = player
-                .perform_action_scoped(game, PlayerAction::UseItem { hand: Hand::Main }, setup)
-                .unwrap();
-            assert_eq!(rod.outcome, ActionOutcome::Consumed, "the rod casts");
-            assert!(game.hook.is_none(), "no hook is left for nobody to reel in");
+                let setup = PlayerActionSetup::new(
+                    Some(sunrise_gameplay_common::game::api_values::test_snapshot(
+                        &ItemStack::new("minecraft:fishing_rod", 1),
+                    )),
+                    [0.5, 64.0 + f64::from(1.62_f32), 0.5],
+                    0.0,
+                    0.0,
+                    false,
+                );
+                let rod = player
+                    .perform_action_scoped(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        PlayerAction::UseItem { hand: Hand::Main },
+                        setup,
+                    )
+                    .unwrap();
+                assert_eq!(rod.outcome, ActionOutcome::Consumed, "the rod casts");
+                assert!(
+                    lp.common.lv.bodies.hooks.iter().next().is_none(),
+                    "no hook is left for nobody to reel in"
+                );
+            });
         });
     }
 
@@ -1509,39 +1604,41 @@ pub(crate) mod fake_action_tests {
         let mods = vec![ModEntry::new("deployer", Box::new(Deployer(seen.clone())))].into();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                let (player, ..) = fake(game, Some("minecraft:oak_log"), 0);
-                seen.lock().unwrap().player = Some(player);
-                seen.lock().unwrap().setup = Some(PlayerActionSetup::new(
-                    Some(sunrise_gameplay_common::game::api_values::test_snapshot(
-                        &ItemStack::new("minecraft:oak_log", 1),
-                    )),
-                    [0.5, 64.0 + f64::from(1.62_f32), 0.5],
-                    0.0,
-                    60.0,
-                    false,
-                ));
-                let level = game.level(game.dim.id()).unwrap();
-                game.native_level_tick_pre(level);
-                game.native_level_tick_post(level);
-                let used = |stage| {
-                    (
-                        stage,
-                        true,
-                        Ok(ActionOutcome::Consumed),
-                        Err(ActionRefused::Busy),
-                    )
-                };
-                assert_eq!(seen.lock().unwrap().answers, [used("pre"), used("post")]);
-                let log = game.level_block_property(level, [0, 64, 1], "axis");
-                assert_eq!(
-                    log,
-                    Some("y"),
-                    "the pre listener's scoped use placed its log"
-                );
-                let log = game.level_block_property(level, [1, 64, 0], "axis");
-                assert_eq!(log, Some("y"), "the post listener's use placed the log");
-                assert_eq!(held(game, 2), None);
-                assert!(!game.has_open_transaction());
+                game.with_turn(|game, lp| {
+                    let (player, ..) = fake(game, lp, Some("minecraft:oak_log"), 0);
+                    seen.lock().unwrap().player = Some(player);
+                    seen.lock().unwrap().setup = Some(PlayerActionSetup::new(
+                        Some(sunrise_gameplay_common::game::api_values::test_snapshot(
+                            &ItemStack::new("minecraft:oak_log", 1),
+                        )),
+                        [0.5, 64.0 + f64::from(1.62_f32), 0.5],
+                        0.0,
+                        60.0,
+                        false,
+                    ));
+                    let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                    game.native_level_tick_pre(lp, level);
+                    game.native_level_tick_post(lp, level);
+                    let used = |stage| {
+                        (
+                            stage,
+                            true,
+                            Ok(ActionOutcome::Consumed),
+                            Err(ActionRefused::Busy),
+                        )
+                    };
+                    assert_eq!(seen.lock().unwrap().answers, [used("pre"), used("post")]);
+                    let log = game.level_block_property(lp, level, [0, 64, 1], "axis");
+                    assert_eq!(
+                        log,
+                        Some("y"),
+                        "the pre listener's scoped use placed its log"
+                    );
+                    let log = game.level_block_property(lp, level, [1, 64, 0], "axis");
+                    assert_eq!(log, Some("y"), "the post listener's use placed the log");
+                    assert_eq!(held(game, 2), None);
+                    assert!(!game.has_open_transaction());
+                });
             });
         });
     }
@@ -1573,39 +1670,47 @@ pub(crate) mod fake_action_tests {
         // The client library reaches the hook through the game's installed callbacks.
         crate::entry::install_client_hooks();
         with_game(|game| {
-            let (player, ..) = fake(game, Some("minecraft:oak_log"), 0);
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(FAR[0], FAR[1], FAR[2], stone).unwrap();
-            let far = |game: &sunrise_gameplay::game::ServerGame<'_>, pos: [i32; 3]| {
-                let host = game.server.lan.as_ref().unwrap();
-                let g = host.hub.guests.iter().find(|g| g.uuid == 2).unwrap();
-                g.within_interaction_range(&game.loop_context, pos, 4.0)
-            };
-            assert_eq!(
-                game.player_perform_action(player, on_top(FAR)),
-                Err(ActionRefused::OutOfReach)
-            );
-            assert!(!far(game, FAR));
-            let mods = vec![ModEntry::new("remote_reach", Box::new(RemoteReach))].into();
-            mod_platform::testing::with_mods(mods, || {
-                assert!(far(game, FAR));
-                assert!(
-                    !far(game, [10, 63, 3]),
-                    "only the block the mod answers for"
-                );
+            game.with_turn(|game, lp| {
+                let (player, ..) = fake(game, lp, Some("minecraft:oak_log"), 0);
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .set(FAR[0], FAR[1], FAR[2], stone)
+                    .unwrap();
+                let far = |game: &sunrise_gameplay::game::ServerGame<'_>, pos: [i32; 3]| {
+                    let host = game.server.lan.as_ref().unwrap();
+                    let g = host.hub.guests.iter().find(|g| g.uuid == 2).unwrap();
+                    sunrise_sim::lan::GuestRead::of(g, &game.server.players)
+                        .unwrap()
+                        .within_interaction_range(&game.loop_context, pos, 4.0)
+                };
                 assert_eq!(
-                    game.player_perform_action(player, on_top(FAR)),
-                    Ok(ActionOutcome::Consumed)
+                    game.player_perform_action(lp, player, on_top(FAR)),
+                    Err(ActionRefused::OutOfReach)
                 );
+                assert!(!far(game, FAR));
+                let mods = vec![ModEntry::new("remote_reach", Box::new(RemoteReach))].into();
+                mod_platform::testing::with_mods(mods, || {
+                    assert!(far(game, FAR));
+                    assert!(
+                        !far(game, [10, 63, 3]),
+                        "only the block the mod answers for"
+                    );
+                    assert_eq!(
+                        game.player_perform_action(lp, player, on_top(FAR)),
+                        Ok(ActionOutcome::Consumed)
+                    );
+                });
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let log = game.level_block_property(lp, level, [10, 64, 0], "axis");
+                assert_eq!(log, Some("y"), "the far use placed the log");
             });
-            let level = game.level(game.dim.id()).unwrap();
-            let log = game.level_block_property(level, [10, 64, 0], "axis");
-            assert_eq!(log, Some("y"), "the far use placed the log");
         });
     }
 }

@@ -18,8 +18,8 @@ fn offset(p: [i32; 3], d: [i32; 3]) -> [i32; 3] {
 #[derive(Clone, Debug)]
 pub struct ChorusPlantFeature {
     air: [BlockStateId; 3],
-    support: Arc<BTreeSet<BlockStateId>>,
-    connectors: BTreeSet<BlockStateId>,
+    support: Arc<BTreeSet<BlockStateId>>, // LOOKUP
+    connectors: BTreeSet<BlockStateId>,   // LOOKUP
     plant: [BlockStateId; 64],
     flower: BlockStateId,
 }
@@ -69,7 +69,7 @@ impl ChorusPlantFeature {
         let flower = registry
             .id(&flower)
             .ok_or(DecodeError::Field("chorus flower age"))?;
-        let mut connectors = BTreeSet::new();
+        let mut connectors = BTreeSet::new(); // LOOKUP
         for name in ["minecraft:chorus_plant", "minecraft:chorus_flower"] {
             connectors.extend(
                 bindings

@@ -2,6 +2,9 @@
 use super::*;
 
 #[cfg(test)]
+#[path = "payloads/fake_host_tests.rs"]
+mod fake_host_tests;
+#[cfg(test)]
 #[path = "payloads/group_tests.rs"]
 mod group_tests;
 #[cfg(test)]

@@ -168,11 +168,14 @@ impl NativeConfigs {
     }
 }
 
-pub trait NativeConfigsGameExt1<'__sg>:
-    crate::game::SideGame<'__sg> + mod_api::ConfigContext
-{
+pub trait NativeConfigsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Loads the installed configs of `kinds` and notifies each registration's owner.
-    fn native_configs_load(&mut self, kinds: &[ConfigKind], world: Option<&Path>) {
+    fn native_configs_load(
+        &mut self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        kinds: &[ConfigKind],
+        world: Option<&Path>,
+    ) {
         let configs = registered_configs();
         self.native_configs.started = true;
         // FML `ConfigTracker.loadConfigs` opens one registration, delivers its event, then
@@ -184,49 +187,55 @@ pub trait NativeConfigsGameExt1<'__sg>:
                 .native_configs
                 .open(config, &common.config_root, world)
             {
-                config.notify_snapshot(ConfigEvent::Loading(self), &snapshot);
+                let at = self.at_ref(lp);
+                config.notify_snapshot(
+                    ConfigEvent::Loading(crate::game::SideAtRef::as_config_context(&at)),
+                    &snapshot,
+                );
             }
         }
     }
 
     /// The window's `Client` and `Common` configs, once: after client setup
     /// and before its title, connection or ordinary runtime callbacks.
-    fn native_configs_client_start(&mut self) {
+    fn native_configs_client_start(&mut self, lp: &crate::game::Turn<Self::TurnSide>) {
         if !self.native_configs.started {
             use ConfigKind::{Client, Common};
-            self.native_configs_load(&[Client, Common], None);
+            self.native_configs_load(lp, &[Client, Common], None);
         }
     }
 
     /// A server about to open `world`: a dedicated server loads its
     /// `Common` configs too, a single player's server thread only `Server`.
-    fn native_configs_server_start(&mut self, world: &Path, dedicated: bool) {
+    fn native_configs_server_start(
+        &mut self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        world: &Path,
+        dedicated: bool,
+    ) {
         use ConfigKind::{Common, Server};
         let kinds: &[ConfigKind] = if dedicated && !self.native_configs.started {
             &[Common, Server]
         } else {
             &[Server]
         };
-        self.native_configs_load(kinds, Some(world));
+        self.native_configs_load(lp, kinds, Some(world));
     }
 
     /// Hands changed files over again, at most once a second.
-    fn native_configs_poll(&mut self) {
+    fn native_configs_poll(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
         if !self.native_configs.due(Instant::now()) {
             return;
         }
         for (config, snapshot) in self.native_configs.changed() {
             config.notify_snapshot(
-                ConfigEvent::Reloading(super::execution_role::host_side(self)),
+                ConfigEvent::Reloading(crate::game::SideAt::host_side(&mut self.at(lp))),
                 &snapshot,
             );
         }
     }
 }
-impl<'__sg, G: crate::game::SideGame<'__sg> + mod_api::ConfigContext> NativeConfigsGameExt1<'__sg>
-    for G
-{
-}
+impl<'__sg, G: crate::game::SideGame<'__sg>> NativeConfigsGameExt1<'__sg> for G {}
 
 #[cfg(test)]
 #[path = "native_configs/tests.rs"]

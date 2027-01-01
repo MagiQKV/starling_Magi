@@ -34,7 +34,7 @@ impl crate::game::ClientGame<'_> {
     pub(super) fn system_sample(&self) -> sunrise_client::system_stats::SystemSample {
         self.client.stats_overlay.system.latest()
     }
-    pub(super) fn stats_view(&mut self) -> StatsView {
+    pub(super) fn stats_view(&mut self, lp: &crate::game::ClientTurn) -> StatsView {
         let now = Instant::now();
         if let Some(r) = &self.client.renderer.0
             && self
@@ -62,7 +62,7 @@ impl crate::game::ClientGame<'_> {
             system: self.client.stats_overlay.system.latest(),
             gpu_allocated,
             gpu_reserved,
-            chunks: self.world.chunks.len(),
+            chunks: lp.common.lv.world.chunks.len(),
             meshed_sections: self.client.streaming.meshed_total,
             streaming_queue: stage("queued"),
             meshing: stage("meshing"),
@@ -104,11 +104,15 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// The Stats overlay's panel, when it shows.
-    pub(super) fn draw_stats_overlay(&mut self, batch: &mut HudBatch) {
+    pub(super) fn draw_stats_overlay(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         if !self.client.stats_overlay.shown {
             return;
         }
-        let view = self.stats_view();
+        let view = self.stats_view(lp);
         let mut ui = Ui::new(&self.client.gui.atlas, batch, (-1.0, -1.0));
         view.draw(&mut ui);
         ui.finish();
@@ -119,9 +123,13 @@ impl crate::game::ClientGame<'_> {
         self.client.stats_overlay.shown = !self.client.stats_overlay.shown;
     }
 
-    pub(super) fn perf_command(&mut self, words: &[&str]) -> Result<Option<Value>> {
+    pub(super) fn perf_command(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+        words: &[&str],
+    ) -> Result<Option<Value>> {
         match words.first().copied() {
-            Some("perf") => Ok(Some(self.stats_view().json())),
+            Some("perf") => Ok(Some(self.stats_view(lp).json())),
             Some("overlay") => {
                 let shown = match words.get(1).copied() {
                     Some("off") => false,

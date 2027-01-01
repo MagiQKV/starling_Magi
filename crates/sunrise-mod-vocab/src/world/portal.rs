@@ -79,8 +79,8 @@ pub enum PortalError {
     EnteringNotAllowed,
     /// No exit portal was found, and for `find_or_create_portal_exit` none could be built.
     NoExit,
-    /// Inside a transaction: a built portal cannot be rolled back.
-    InTransaction,
+    /// An open transaction or unsettled state blocks building a portal, which cannot be rolled back.
+    Unsettled,
     /// The entity's width or height is not a finite, non-negative number a float holds.
     InvalidSize,
     /// The destination level is not open, or a chunk the search or the build reads is not loaded.

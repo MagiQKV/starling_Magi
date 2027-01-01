@@ -2,66 +2,71 @@
 use sunrise_core::geometry::Vec3;
 #[allow(unused_imports)]
 use sunrise_sim::{
-    lan::{guest::Guest, hub::CommittedMove},
+    lan::{BodyParts, ModePartsRef, ProgressPartsRef, guest::Guest, hub::CommittedMove},
     motion::{MotionResources, PlayerMotion},
 };
 
-pub fn initialize(resources: &MotionResources, guest: &mut Guest) {
-    let p = Vec3::new(guest.position[0], guest.position[1], guest.position[2]);
-    let mut motion = PlayerMotion::new(resources, p);
-    motion.body_yaw = guest.carried_body_yaw.take().unwrap_or_else(|| {
+/// Installs the first body; its Bodyless values stay pending until the next turn entry settles them.
+pub fn initialize(
+    resources: &MotionResources,
+    _guest: &Guest,
+    body: &mut BodyParts<'_>,
+    progress: ProgressPartsRef<'_>,
+    mode: ModePartsRef<'_>,
+) {
+    let [x, y, z] = body.body.view().position();
+    let p = Vec3::new(x, y, z);
+    let yaw = *body.yaw;
+    // The stream its saved data's load already drew from, else the one fresh seed this body takes.
+    let random = body
+        .carry
+        .loaded_random
+        .take()
+        .unwrap_or_else(sunrise_level::random_source::fresh_entity_random);
+    let mut motion = PlayerMotion::new_with_random(resources, p, random);
+    motion.body_yaw = body.carry.carried_body_yaw.take().unwrap_or_else(|| {
         // Entity.load initializes the joining player's body yaw from its saved view.
-        if guest.saved.is_some() {
-            guest.yaw
+        if progress.data.persistent.is_some() {
+            yaw
         } else {
             0.0
         }
     });
-    let spectator = guest.spectator();
+    let spectator = mode.spectator();
     motion.spectator = spectator;
     motion.local_spectator = spectator;
-    if let Some(tick_count) = guest.carried_tick_count.take() {
+    if let Some(tick_count) = body.carry.carried_tick_count.take() {
         motion.health.tick_count = tick_count;
     }
-    guest.motion = Some(Box::new(motion));
-    let entity_id = guest.entity_id as u32;
-    let accepted_hit = guest.carried_hit.take();
-    if let Some(motion) = guest.motion.as_mut() {
-        motion.health.accepted_hit = accepted_hit;
-        motion.health.last_hurt_mob = guest.carried_last_hurt_mob.take();
-        // The stream its saved data's load already drew from, or a fresh one.
-        motion.random = guest.loaded_random.take().unwrap_or_else(|| {
-            sunrise_core::random::EntityRandom::own(sunrise_sim::mobs::entity_random(entity_id, p))
-        });
-    }
+    motion.health.accepted_hit = body.carry.carried_hit.take();
+    motion.health.last_hurt_mob = body.carry.carried_last_hurt_mob.take();
     // The first body after joining burns, breathes and falls on as saved.
-    let g = &mut *guest;
-    if let Some(saved) = g.loaded_body.take()
-        && let Some(m) = g.motion.as_mut()
-    {
-        saved.apply(m);
-        m.set_walking_speed_base(g.abilities.walking_speed);
+    if let Some(saved) = body.carry.loaded_body.take() {
+        saved.apply(&mut motion);
+        motion.set_walking_speed_base(mode.abilities.walking_speed);
         // LivingEntity.readAdditionalSaveData: the saved attributes.
-        m.apply_saved_attributes(g.saved.as_ref().and_then(|t| t.get("attributes")));
+        motion.apply_saved_attributes(
+            progress
+                .data
+                .persistent
+                .as_ref()
+                .and_then(|t| t.get("attributes")),
+        );
     }
     // ServerPlayer.restoreFrom: a body that follows another takes its
     // attributes (a scale of 0.1 stays 0.1 after a respawn or a trip
     // to another level).
-    let g = &mut *guest;
-    if let Some(carried) = g.carried_attributes.take()
-        && let Some(m) = g.motion.as_mut()
-    {
-        m.apply_saved_attributes(Some(&carried));
+    if let Some(carried) = body.carry.carried_attributes.take() {
+        motion.apply_saved_attributes(Some(&carried));
     }
     // The saved golden hearts go on the first body of a player who
     // has been here before.
-    let saved = guest.saved_absorption.take();
-    if let (Some(m), Some(amount)) = (guest.motion.as_mut(), saved) {
-        m.internal_set_absorption(amount);
+    if let Some(amount) = body.carry.saved_absorption.take() {
+        motion.internal_set_absorption(amount);
     }
-    let kept = guest.logs_kept.take();
-    if let (Some(m), Some((hurts, attacks))) = (guest.motion.as_mut(), kept) {
-        m.hurt_log = hurts;
-        m.attack_log = attacks;
+    if let Some((hurts, attacks)) = body.carry.logs_kept.take() {
+        motion.hurt_log = hurts;
+        motion.attack_log = attacks;
     }
+    body.body.install(|_| Box::new(motion));
 }

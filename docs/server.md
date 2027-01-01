@@ -427,12 +427,12 @@ game built in `ServerGame::new`, the integrated server on its own thread. On tha
 
 **Binaries.** The release archives hold `sunrise-client`, `sunrise-ctl`, `sunrise-prepare` and
 `sunrise-server`. On Linux the release also has `sunrise-server-linux-x86_64.tar.gz`: `sunrise-server`,
-`sunrise-prepare` and `sunrise-engine`, the game built with `--no-default-features` (no sound, no
+`sunrise-prepare` and `sunrise-engine`, the game built with `--no-default-features --features sunrise-extras` (no sound, no
 controllers, no Play with Friends: the `friends` feature; nor Discord presence or the "I'm playing" ping, which
 only the official executable has), which links neither `libasound.so.2` nor `libudev.so.1`. `release.yml` builds it after the
 client archive (`xtask package-server`) and fails if `tools/check_imports.py --server` finds either library;
 CI lints the same build. `sunrise-server` runs `sunrise-engine` when it is beside it or on the PATH, else
-`sunrise-client`. Build it yourself with `cargo build --release -p sunrise-game --no-default-features`
+`sunrise-client`. Build it yourself with `cargo build --release -p sunrise-game --no-default-features --features sunrise-extras`
 and copy `target/release/sunrise-client` as `sunrise-engine`. macOS and Windows have no such libraries to
 avoid, so they keep the one archive.
 
@@ -846,9 +846,9 @@ reproducible by anyone, and show the same gameplay on both sides.
     cores when they share one (the report records which).
 - **Bots:** `sunrise-bots` (PR 5), a small Rust load client on `sunrise-protocol`. It handles handshake,
   offline login and configuration, accepts teleports, answers keep-alives and pings, acknowledges chunk
-  batches as vanilla's client does, and sends movement at 20 Hz. The bots play in creative and fly 24 blocks
-  above their spawn point: they never touch terrain, so they need no copy of the world, and no server can
-  refuse a move for walking into a block. Each behaviour is deterministic per bot from a seed:
+  batches as vanilla's client does, and sends movement at 20 Hz. The idle, walk and explore bots fly in creative
+  above their spawn point. A bot's seed determines its activity schedule. Terrain, chunk arrival and nearby entities
+  affect the actions it can send:
   - `idle`: hovers above spawn;
   - `walk`: flies to random points within 48 blocks of spawn at sprint speed (5.6 blocks/s);
   - `explore`: flies straight outwards at creative flying speed (22 blocks/s), which forces chunk generation;
@@ -856,15 +856,17 @@ reproducible by anyone, and show the same gameplay on both sides.
   - `fight`: survival bots (`gamemode=survival`, `force-gamemode=true`, `allow-flight=true`) that track the entities the server
     sends, walk to the nearest living one and attack it every 5 ticks, vanilla's bare-hand cooldown; with `--pvp true` (the
     default) they attack each other too, which needs `pvp=true` on the server. The report counts `attacks`.
+  - `random`: each bot switches among wandering, travelling, standing, swapping hotbar slots, attacking nearby
+    mobs and attempting stone placement. Activity choice uses its own seeded random stream and advances on the
+    bot's tick even during a climb or a chunk wait. Placement packets count as attempts.
+
+  See [Saved-world spread](#saved-world-spread) for the dedicated-server reference workload.
 
   For controlled chunk-pacing tests, use `--behaviour explore --ack-mode 64`: the bot sends exactly
   one acknowledgement per completed chunk batch, requesting 64 chunks per tick. The default
   `--ack-mode vanilla` keeps vanilla estimation. Unlike `flood-acks`, this option adds no
   unsolicited acknowledgements. The summary records `ack_mode`.
 
-  A `build` behaviour (breaking and placing blocks) needs the bots to read terrain and comes later. Runs use
-  1, 10, 25, 50 and 100 bots, joining 1 per second. Bots are needed because 100 real vanilla clients can't run
-  on one machine.
 - **Measured** (once a second, for 5 minutes after the last bot joins, after a 1-minute warm-up):
   - TPS and MSPT (average, P50/P95/P99), from each server's own `/tick query` (vanilla's
     `ServerTickRateManager`; Sunrise implements the same command and clock), so every server measures itself
@@ -880,6 +882,19 @@ reproducible by anyone, and show the same gameplay on both sides.
   machine, commit, Java version, settings and every run) and prints a comparison table. Results are
   published like the client benchmark, with the machine, the versions and the exact commands. TPS is derived
   from `/tick query`'s average (20 while it fits in 50 ms), since the command reports times, not the rate.
+  Sunrise starts a `sunrise-report` capture at the start of measurement by default and strips inherited
+  capture env vars (`SUNRISE_TRACE`, `SUNRISE_PROFILE`, `SUNRISE_STARTUP_TRACE`, `SUNRISE_SHADER_PACK_TIMING`,
+  `SUNRISE_GPU_PASS_DETAIL`) from benchmarked servers. The driver anchors `measure_window` and
+  `measured_seconds` after capture acknowledgment, saves each completed capture beside the JSON report
+  (including with `--out`), and attaches the run record when `sunrise-perf` is available. Use `--no-profile`
+  for an unrecorded run or `--profile=--no-samples` to keep the capture without CPU sampling. Each run
+  records `invocation`, `round`, `run_id` (scoped by invocation ID and `-r<N>` across `--repeat` rounds so
+  captures never overwrite one another even across repeated CLI calls), `profile_recording`, the requested `profile_seconds` within the server's 600-second cap,
+  `profile_coverage`, and the basename in `profile` when saved. `profile_coverage` derives capture bounds
+  and `stop_reason` directly from the saved `.hzperf` (marking capped, short, non-normal, or corrupt
+  captures as not complete) and records `attached` (`false`, with `complete: false`, if
+  `sunrise-perf attach` fails). Capture or attachment failures appear in `profile_error`. Other servers
+  run without this capture.
 - **First run (PR 5,** on a busy shared Mac mini, so the numbers are noisy). With 1 bot Sunrise ticks in
   3.5 ms against vanilla's 11.2 ms and uses 1.6 GB against 3.6 GB. At 10 and 25 `mixed` bots Sunrise falls
   to about 10 TPS where vanilla keeps 20, and at 50 both land at about 15 TPS. The work isn't equal yet:
@@ -945,6 +960,102 @@ reproducible by anyone, and show the same gameplay on both sides.
     its worst single P99 the lowest at every count.
 - **Ownership.** perf-server-1 owns making the tick faster. This work only measures it, files what it finds,
   and fixes startup, RAM and packaging.
+
+### Saved-world spread
+
+`tools/bench.py --scenario spread` runs the dedicated Sunrise spread preset. It uses 50 random bots and
+distinct seeded columns in a square extending 5,000 blocks either side of the origin. The bots hold still
+during setup. The runner checks that every bot joined, verifies the server loaded each assigned column,
+and waits for the bots to receive their chunks and acknowledge both absolute teleports. The 60-second
+warm-up begins after placement. During travel, the 96-block leash turns a bot towards its home after it
+crosses the radius. Movement and streaming can extend beyond that radius.
+
+Build the bot driver once and use it for all runs. Use the same release command, toolchain, feature flags
+and environment in both game checkouts. These commands build each executable on the same machine.
+
+```sh
+# In the benchmark checkout
+cargo build --locked --release -p sunrise-bots
+
+# In each game checkout, using separate target directories
+cargo build --locked --release -p sunrise-game
+```
+
+Use the corresponding `target/release/sunrise-client` files as game binaries. Use one supervisor
+(`sunrise-server`) for both arms and point it explicitly at each engine. This keeps the wrapper constant
+while changing the engine and avoids comparing artifacts built with different optimization settings.
+Prepare matching server resources once and point both arms at them.
+
+```sh
+python3 tools/bench.py --scenario spread --exe "$SUPERVISOR" --engine "$A_ENGINE" \
+  --server-commit "$A_COMMIT" --bots-bin "$BOTS" --resources "$RESOURCES" \
+  --pre-generated "$WORLD" --out "$RUN"
+```
+
+`--pre-generated` copies the source before every server start. Reports record the copy's SHA-256 over
+sorted relative paths and content digests, the seed and resolved settings, tool and executable SHA-256
+hashes, source commit labels when supplied, and the start and end game ticks. Ordinary `--spread BLOCKS`
+remains available for ad hoc runs. `--save-world DIR` exports a successful single run after the server
+stops and requires a fresh destination. Use `--scratch-dir` to place the temporary copies on a suitable disk.
+
+The spread preset subscribes `Bot0` to the dedicated server's tick debug packets, ops all bots so each
+connection can query `time query gametime`, and paces all bots in strict lockstep at 20 Hz (tick `t + 1`
+is never released until every live bot has completed tick `t`) over a fixed warmup tick count followed by
+a fixed window tick count. At both window boundaries, all bots pause at the exact boundary tick while a
+two-phase fence runs: first, every bot sends `time query gametime` on its own TCP connection so all
+in-flight inputs for ticks `<= bot_tick` are processed in server ticks `<= drained_game_tick`; second,
+`Bot0` queries `time query gametime` until it receives a `game_tick > drained_game_tick`, confirming
+receipt of the end-of-tick `DebugSample` for `drained_game_tick` before `Bot0`'s reader emits one atomic
+JSON event containing `game_tick`, `drained_game_tick`, `bot_tick`, and the per-bot snapshot. The runner
+verifies contiguity across all `end_tick - start_tick` fenced samples and then trims the scored
+`raw_ticks` window to `[start_tick, end_drained_tick]` (`end_drained_tick - start_tick + 1` samples), so
+any trailing post-drain idle ticks (`end_tick - 1 - end_drained_tick`) are recorded as diagnostics and
+cannot dilute the MSPT verdict. Rolling `tick query` console probes stop before the window deadline so
+they do not delay the end boundary. Runs with `drained_game_tick >= game_tick`, `end_drained_tick <
+start_tick`, missing samples, or a sample-count mismatch are rejected. The raw nanoseconds measure the tick method, including level and
+player ticking and idle-player handling. The whole-window figures use the median and nearest-rank p95 and
+p99. The separate rolling MSPT figures are means of the server's `tick query` observations and the worst
+observed rolling p99. They cover a different interval within each tick and can include samples from before
+the window. Performance capture is off by default. For diagnostic runs, `--profile SECONDS` targets the
+window midpoint and saves a separate `.hzperf` recording.
+
+The report retains per-second online samples and the atomic start and end boundary snapshots, including
+both aggregate and per-bot window deltas. For each bot, the driver records executed bot ticks, sent
+movement, hotbar, attack and placement packets, movement corrections, ticks blocked by missing chunks,
+per-activity tick counts, start and end chunk coordinates, chunk transition counts, and deterministic
+digests of visited chunk coordinates (`chunks_digest`), every successful movement send (`moves_digest`:
+bot tick, XYZ, yaw/pitch, and ground flag), and movement/interaction targets (`targets_digest`).
+Server-dependent counters (chunk arrivals, unique arrivals, resends, unloads, and the server's loaded
+entity and item counts around the boundaries) are also recorded per run and surfaced in paired
+diagnostics to help explain performance differences. Packet sends and loaded populations measure
+observable work. The server does not expose which moves, attacks or placements committed inside this
+window.
+
+For the paired gate, declare a maximum A/A delta in milliseconds for each whole-window metric before
+the cohort, and qualify the workload on an identical-binary A/A control in both execution orders before
+trusting an A/B verdict. This command runs the A/A qualification pairs first and then the A/B pairs,
+reversing the arm order after each pair. For a full control with both stages on the parent, set
+`B_ENGINE` and `B_COMMIT` to the same binary and commit as A.
+
+```sh
+python3 tools/bench.py --scenario spread --exe "$SUPERVISOR" \
+  --engine "$A_ENGINE" --compare-engine "$B_ENGINE" \
+  --server-commit "$A_COMMIT" --compare-commit "$B_COMMIT" \
+  --bots-bin "$BOTS" --resources "$RESOURCES" --pre-generated "$WORLD" --out "$COHORT" \
+  --build-command 'cargo build --locked --release -p sunrise-game' --pairs 5 \
+  --noise "median=$MEDIAN_BOUND_MS" --noise "p95=$P95_BOUND_MS" --noise "p99=$P99_BOUND_MS"
+```
+
+The report includes every arm, its order, and per-pair server diagnostics (`game_ticks`, chunk-streaming
+counters, and loaded populations). Every pair must match on world digest, spread positions, loaded player
+counts, and per-bot workload evidence (counters, activity ticks, chunk coordinates/path digest, and
+target digest) so unequal per-bot workloads with identical aggregate sums cannot pass. The game tick
+count and tick durations are performance outcomes. The verdict is inconclusive when a run fails, per-bot
+workload evidence differs, any absolute A/A delta exceeds its bound, or the two A/B order medians differ
+by more than the bound. For each metric, the tool gives the two orders equal weight, then classifies the
+B-minus-A estimate as faster below the negative bound, slower above the bound, and equal within it.
+Conflicting metric directions yield an inconclusive verdict. The supplied build command is recorded as
+provenance for the existing binaries.
 
 ## 10. Working version for 2026-10-23
 

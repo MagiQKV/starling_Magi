@@ -2,13 +2,14 @@
 //! is not the invocation's entity.
 use super::{CommandArgument, CommandArgumentValue, CommandInvocation, InvocationRecord};
 use crate::wire::{Reader, Writer};
-use crate::{DimensionKey, EntityRef, PlayerRef, WorldEpoch};
+use crate::{
+    DimensionKey, EntityId, EntityRef, Incarnation, PlayerBodyRef, PlayerRecord, PlayerRef,
+    WorldEpoch,
+};
 
-fn alex() -> PlayerRef {
-    PlayerRef {
-        entity: EntityRef::new(WorldEpoch::new(3), 12),
-        uuid: 0xa1e8,
-    }
+fn alex() -> PlayerBodyRef {
+    let player = PlayerRef::new(WorldEpoch::new(3), PlayerRecord::new(12).unwrap(), 0xa1e8);
+    PlayerBodyRef::new(player, EntityId::new(12).unwrap(), Incarnation::ENTITY)
 }
 
 fn invocation() -> CommandInvocation {
@@ -33,10 +34,14 @@ fn encoded<T: crate::wire::Wire>(value: &T) -> Vec<u8> {
 
 #[test]
 fn player_follows_a_changed_entity() {
-    let mob = EntityRef::new(WorldEpoch::new(3), 40);
+    let mob = EntityRef::new(
+        WorldEpoch::new(3),
+        EntityId::new(40).unwrap(),
+        Incarnation::ENTITY,
+    );
     let command = invocation().with_player(alex());
     assert_eq!(command.entity, Some(alex().entity()));
-    assert_eq!(command.player(), Some(alex()));
+    assert_eq!(command.player(), Some(alex().player()));
 
     let mut cleared = command.clone();
     cleared.entity = None;
@@ -48,7 +53,7 @@ fn player_follows_a_changed_entity() {
 
     // Put back, the entity is Alex's again.
     replaced.entity = Some(alex().entity());
-    assert_eq!(replaced.player(), Some(alex()));
+    assert_eq!(replaced.player(), Some(alex().player()));
 
     let as_mob = command.with_entity(mob);
     assert_eq!((as_mob.entity, as_mob.player()), (Some(mob), None));
@@ -56,7 +61,11 @@ fn player_follows_a_changed_entity() {
 
 #[test]
 fn invocations_round_trip_through_wire() {
-    let mob = EntityRef::new(WorldEpoch::new(3), 40);
+    let mob = EntityRef::new(
+        WorldEpoch::new(3),
+        EntityId::new(40).unwrap(),
+        Incarnation::ENTITY,
+    );
     for command in [
         invocation(),
         invocation().with_entity(mob),
@@ -70,7 +79,11 @@ fn invocations_round_trip_through_wire() {
 
 #[test]
 fn a_record_whose_player_is_not_its_entity_does_not_decode() {
-    let mob = EntityRef::new(WorldEpoch::new(3), 40);
+    let mob = EntityRef::new(
+        WorldEpoch::new(3),
+        EntityId::new(40).unwrap(),
+        Incarnation::ENTITY,
+    );
     for entity in [Some(mob), None] {
         let mut record = InvocationRecord::from(&invocation());
         record.entity = entity;
@@ -81,7 +94,11 @@ fn a_record_whose_player_is_not_its_entity_does_not_decode() {
 
 #[test]
 fn a_changed_entity_encodes_without_its_old_player() {
-    let mob = EntityRef::new(WorldEpoch::new(3), 40);
+    let mob = EntityRef::new(
+        WorldEpoch::new(3),
+        EntityId::new(40).unwrap(),
+        Incarnation::ENTITY,
+    );
     let mut changed = invocation().with_player(alex());
     changed.entity = Some(mob);
     let mut cleared = invocation().with_player(alex());

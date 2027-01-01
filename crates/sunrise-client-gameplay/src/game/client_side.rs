@@ -8,6 +8,9 @@ use {crate::game::*, sunrise_gameplay_common::game::*};
 #[cfg(feature = "client")]
 #[path = "runtime/activity.rs"]
 pub mod activity;
+#[cfg(all(test, feature = "client"))]
+#[path = "network/remote/add_entity_replace_tests.rs"]
+mod add_entity_replace_tests;
 #[cfg(feature = "client")]
 #[path = "interface/advancements/mod_client.rs"]
 pub(in crate::game) mod advancements_client;
@@ -359,6 +362,9 @@ pub(in crate::game) mod native_audio_streams;
 #[path = "modding/native_block_entity_draw.rs"]
 pub mod native_block_entity_draw;
 #[cfg(feature = "client")]
+#[path = "modding/native_block_model_properties.rs"]
+pub(in crate::game) mod native_block_model_properties;
+#[cfg(feature = "client")]
 #[path = "modding/native_block_sprites.rs"]
 pub(in crate::game) mod native_block_sprites;
 #[cfg(all(test, feature = "client"))]
@@ -456,12 +462,30 @@ pub mod native_render_state_modifiers;
 #[cfg(feature = "client")]
 #[path = "modding/native_section_dirty.rs"]
 pub(in crate::game) mod native_section_dirty;
+#[cfg(any(test, feature = "test-support"))]
+#[path = "../proof/p1_p9_client.rs"]
+mod p1_p9_client;
 #[cfg(feature = "client")]
 #[path = "interface/pack_layers.rs"]
 pub(in crate::game) mod pack_layers;
 #[cfg(feature = "client")]
 #[path = "mobs/part_shearing_client.rs"]
 pub(in crate::game) mod part_shearing_client;
+#[cfg(feature = "client")]
+#[path = "entities/passenger_rotation_fixture.rs"]
+pub(in crate::game) mod passenger_rotation_fixture;
+#[cfg(feature = "client")]
+#[path = "entities/replica_effects.rs"]
+pub(in crate::game) mod replica_effects;
+#[allow(dead_code)]
+#[path = "network/replica_facts.rs"]
+pub(in crate::game) mod replica_facts;
+#[cfg(feature = "client")]
+#[path = "network/replica_rides.rs"]
+pub(in crate::game) mod replica_rides;
+#[allow(dead_code)]
+#[path = "network/replicas.rs"]
+pub mod replicas;
 #[cfg(feature = "client")]
 #[cfg(test)]
 #[path = "interface/shader_options_device_tests.rs"]
@@ -479,6 +503,7 @@ mod world_text_frame_tests;
 pub use crate::game::native_hooks as native_hooks_client;
 #[path = "modding/native_hotbar_slot.rs"]
 pub mod native_hotbar_slot;
+
 #[cfg(feature = "client")]
 #[path = "modding/native_instance_groups.rs"]
 pub(in crate::game) mod native_instance_groups;
@@ -567,6 +592,9 @@ pub(in crate::game) mod native_terrain_model;
 #[cfg(feature = "client")]
 #[path = "modding/native_text_meshes.rs"]
 pub(in crate::game) mod native_text_meshes;
+#[cfg(feature = "client")]
+#[path = "modding/native_use_prediction.rs"]
+pub(in crate::game) mod native_use_prediction;
 #[cfg(feature = "client")]
 #[path = "modding/native_viewed_levels.rs"]
 pub(in crate::game) mod native_viewed_levels;
@@ -726,6 +754,13 @@ pub(in crate::game) mod shader_pack_display_tests;
 #[cfg(test)]
 #[path = "interface/shader_pack_hdr_tests.rs"]
 pub(in crate::game) mod shader_pack_hdr_tests;
+#[cfg(feature = "client")]
+#[path = "interface/shader_pack_load.rs"]
+pub(in crate::game) mod shader_pack_load;
+#[cfg(feature = "client")]
+#[cfg(test)]
+#[path = "interface/shader_pack_load_tests.rs"]
+mod shader_pack_load_tests;
 #[cfg(feature = "client")]
 #[cfg(test)]
 #[path = "interface/shader_pack_switch_tests.rs"]
@@ -1272,8 +1307,104 @@ pub(in crate::game) enum ParentScreen {
     Mod(String),
 }
 
+/// The game and its turn together, mutably: what a mod's host and the slot rules ask of the client's game.
 #[cfg(feature = "client")]
+pub struct ClientAt<'a, 'g> {
+    pub g: &'a mut crate::game::ClientGame<'g>,
+    pub lp: &'a mut crate::game::ClientTurn,
+}
+
+/// The same, shared.
+#[cfg(feature = "client")]
+pub struct ClientAtRef<'a, 'g> {
+    pub g: &'a crate::game::ClientGame<'g>,
+    pub lp: &'a crate::game::ClientTurn,
+}
+
+#[cfg(feature = "client")]
+impl sunrise_gameplay_common::game::SideAtRef for ClientAtRef<'_, '_> {
+    fn as_host(&self) -> &dyn mod_api::Host {
+        self
+    }
+    fn as_block_states_backend(&self) -> &dyn mod_api::prelude::BlockStatesBackend {
+        self
+    }
+    fn as_config_context(&self) -> &dyn mod_api::ConfigContext {
+        self
+    }
+    fn as_reload_context(&self) -> &dyn mod_api::ReloadContext {
+        self
+    }
+    fn as_client_text_host(&self) -> Option<&dyn mod_api::prelude::ClientTextClientHost> {
+        Some(self)
+    }
+}
+
+#[cfg(feature = "client")]
+impl sunrise_gameplay_common::game::SideAtRef for ClientAt<'_, '_> {
+    fn as_host(&self) -> &dyn mod_api::Host {
+        self
+    }
+    fn as_block_states_backend(&self) -> &dyn mod_api::prelude::BlockStatesBackend {
+        self
+    }
+    fn as_config_context(&self) -> &dyn mod_api::ConfigContext {
+        self
+    }
+    fn as_reload_context(&self) -> &dyn mod_api::ReloadContext {
+        self
+    }
+    fn as_client_text_host(&self) -> Option<&dyn mod_api::prelude::ClientTextClientHost> {
+        Some(self)
+    }
+}
+
+#[cfg(feature = "client")]
+impl<'g> sunrise_gameplay_common::game::SideAt for ClientAt<'_, 'g> {
+    type Game = crate::game::ClientGame<'g>;
+    type Turn = crate::game::ClientTurn;
+    fn parts(&mut self) -> (&mut Self::Game, &mut Self::Turn) {
+        (&mut *self.g, &mut *self.lp)
+    }
+    fn host_side(&mut self) -> mod_api::HostSide<'_> {
+        mod_api::HostSide::Client(self)
+    }
+    fn as_pack_discovery_context_mut(&mut self) -> &mut dyn mod_api::PackDiscoveryContext {
+        self
+    }
+    fn as_client_host_mut(&mut self) -> Option<&mut dyn mod_api::ClientHost> {
+        Some(self)
+    }
+    fn attachment_store(&mut self) -> &mut dyn mod_api::AttachmentStore {
+        self
+    }
+}
+
+/// Per-frame CPU geometry storage that `render_with_hooks` takes and returns to keep its capacity.
+#[derive(Default)]
+pub(in crate::game::client_side) struct FrameScratch {
+    /// Block entities the camera draws.
+    pub(in crate::game::client_side) block_entity_camera: Vec<([i32; 3], u32)>,
+    /// Block entities near enough to warm the GPU cache.
+    pub(in crate::game::client_side) block_entity_cache: Vec<([i32; 3], u32)>,
+    pub(in crate::game::client_side) hand: Vec<Vertex>,
+    pub(in crate::game::client_side) hand_items: Vec<(u32, i32)>,
+    pub(in crate::game::client_side) weather: Vec<sunrise_client::weather::Vertex>,
+    /// Snow columns, appended to `weather` after the rain ones.
+    pub(in crate::game::client_side) snow: Vec<sunrise_client::weather::Vertex>,
+    pub(in crate::game::client_side) outline: Vec<[f64; 6]>,
+}
+
 pub struct ClientState {
+    /// The replicas this client holds: wire ids, keys, serials and their client-only columns.
+    pub replicas: replicas::ReplicaRegistry,
+    /// The session-wide serial counter replicas are minted from; never reset across registries.
+    pub replica_serials: replicas::ReplicaSerials,
+    /// The replicas' bases, bounds and synced bodies, keyed like `replicas`.
+    pub replica_store:
+        sunrise_sim::store::entity_store::EntityStore<sunrise_sim::store::occupant::ClientOccupant>,
+    /// Per-replica facts the endpoint learned from the server (control, movement, ticking).
+    pub endpoint_facts: replica_facts::EndpointFactTable,
     /// Single player's server while it loads its world (`Minecraft.doWorldLoad`).
     pub integrated_starting: Option<integrated_client::Starting>,
     pub(in crate::game::client_side) station_loom: loom::LoomState,
@@ -1376,7 +1507,9 @@ pub struct ClientState {
     /// moved by `Entity.turn` and a boat's `clampRotation` as the view is
     /// (`LocalPlayer.getRopeHoldPosition` eases the held lead from it).
     pub rope_rot_old: (f32, f32),
-    pub(in crate::game::client_side) previous_eye: f32,
+    /// The riders `client_position_local_chain` seated this tick, which `client_position_riders` must not seat again.
+    pub(in crate::game) local_chain_seated: Vec<sunrise_sim::store::key::EntityKey>,
+    pub(in crate::game) compact_churn: u32,
     /// A quick craft drag over inventory slots: (button, game slots so far).
     pub inv_drag: Option<(i32, Vec<usize>)>,
     /// The mouse buttons whose press a container hook took: their release is the hooks' too.
@@ -1406,6 +1539,7 @@ pub struct ClientState {
     /// Keys whose first press a mod cancelled (`key_mapping_pre`): their repeats are never held.
     pub rejected_keys: HashSet<KeyCode>,
     pub physical_buttons: HashSet<MouseButton>,
+    pub(in crate::game::client_side) gui_margin_buttons: HashSet<MouseButton>,
     pub drag_button: Option<MouseButton>,
     /// Control + left click as a right click (macOS).
     pub(in crate::game::client_side) right_click_emulation:
@@ -1484,10 +1618,16 @@ pub struct ClientState {
     pub screen: Screen,
     /// What `window_resize` last reported: the physical size and the GUI settings behind the scaled size.
     pub(in crate::game::client_side) resize_state: Option<ResizeState>,
+    pub(in crate::game::client_side) resize_gui_geometry:
+        Option<sunrise_client::window::GuiGeometry>,
     /// Avoid an endless rebuild loop if the new device is lost as well.
     pub(in crate::game::client_side) last_device_recovery: Option<Instant>,
     /// CPU geometry storage retained across frames, including empty/title frames.
     pub(in crate::game::client_side) entity_vertices: Vec<Vertex>,
+    /// The HUD batch each frame and loading screen refills, keeping its buffers' capacity.
+    pub(in crate::game::client_side) hud_batch: sunrise_client::hud::HudBatch,
+    /// The frame's other CPU geometry storage (`FrameScratch`).
+    pub(in crate::game::client_side) frame_scratch: FrameScratch,
     /// Sunrise Extras' dynamic lights this frame (`dynamic_lights.rs`), and how brightly each
     /// item glows (built the first time the extra is on).
     pub(in crate::game::client_side) dynamic_lights: Vec<[f32; 4]>,
@@ -1502,8 +1642,13 @@ pub struct ClientState {
     /// Runs of `entity_vertices` by entity, for a shader pack's per-entity draws; recorded only
     /// while `pack_ids` is set (game/interface/shader_packs.rs).
     pub entity_spans: std::cell::RefCell<Vec<sunrise_client::gfx::pack_draw::EntitySpan>>,
+    /// Each mob's `getRenderOffset` this frame, sampled once and shared by its model, shadow and flames.
+    pub(in crate::game) mob_offsets:
+        std::cell::RefCell<sunrise_sim::store::column::SlotColumn<glam::DVec3>>,
     /// The runs of `entity_geometry`'s ordered pass, kept to reuse their storage.
     pub entity_runs: Vec<entity_client::DrawRun>,
+    /// The keys `entity_runs` index, kept to reuse their storage.
+    pub(in crate::game) entity_run_keys: Vec<sunrise_sim::store::key::EntityKey>,
     /// Which entity this frame's entity vertices belong to (`Frame::entity_motion`).
     pub entity_motion: std::cell::RefCell<Vec<(u32, u64)>>,
     /// The GPU-posed vertex count at each of `entity_motion`'s marks (`Frame::entity_motion_posed`).
@@ -1544,6 +1689,7 @@ pub struct ClientState {
     pub(in crate::game::client_side) world_geometry:
         Option<sunrise_client::world_geometry::WorldGeometry>,
     /// Read-only renderer snapshot cached while `self.renderer` is temporarily taken for `Renderer::render` so `ClientHost` queries still see framebuffer size and prepared-model limits.
+    pub(in crate::game) gui_safe_area: Option<([u32; 2], sunrise_hooks::Insets)>,
     pub(in crate::game) render_snapshot: std::cell::Cell<Option<RenderSnapshot>>,
     /// A session VSync change came while `Renderer::render` had the renderer out: the surface is reconfigured once it is back (`apply_pending_present_mode`).
     pub(in crate::game) present_mode_pending: bool,
@@ -1608,7 +1754,8 @@ pub struct ClientState {
     /// Songs playing from jukeboxes (tracked sound handles).
     pub(in crate::game::client_side) jukebox_sounds: HashMap<(i32, i32, i32), u64>,
     /// Remote guardian eye targets reused between ticks.
-    pub(in crate::game::client_side) guardian_look_scratch: Vec<(usize, [f64; 3])>,
+    pub(in crate::game::client_side) guardian_look_scratch:
+        Vec<(sunrise_sim::store::key::EntityKey, [f64; 3])>,
     pub(in crate::game::client_side) explicit_particle_quads:
         sunrise_client::particles::ParticleQuads,
     /// Sign text being edited (`SignEditScreen`).
@@ -1656,6 +1803,8 @@ pub struct ClientState {
     /// Whether the main and off hand's slots were set to a new stack that
     /// the hand doesn't show yet (`Game::hand_stack_replaced`).
     pub(in crate::game::client_side) hands_replaced: [bool; 2],
+    /// Selected hotbar slot at the previous nonempty main-hand re-equip check (`ClientHooks.slotMainHand`).
+    pub(in crate::game::client_side) reequip_main_slot: usize,
     pub hand_strength: sunrise_sim::attack_strength::AttackStrength,
     /// Video options a mod set for this session only (`set_session_vsync`, `set_session_clouds`): never in `settings`, so never saved.
     pub(in crate::game) session_video: SessionVideo,
@@ -1731,7 +1880,8 @@ pub struct ClientState {
     pub see_through_collector: text_displays::SeeThroughCollector,
     pub(in crate::game::client_side) translucent_display_collector:
         text_displays::TranslucentDisplayCollector,
-    pub(in crate::game::client_side) display_visible_scratch: Vec<(i32, f64)>,
+    pub(in crate::game::client_side) display_visible_scratch:
+        Vec<(sunrise_sim::store::key::EntityKey, f64)>,
     pub(in crate::game::client_side) block_display_parts_scratch: Vec<u32>,
     pub(in crate::game::client_side) display_inline_profiles_scratch:
         Vec<std::sync::Arc<serde_json::Value>>,
@@ -1739,9 +1889,6 @@ pub struct ClientState {
         i32,
         sunrise_gameplay_common::game::interactions_common::RemoteInteraction,
     >,
-    /// The fence knots a server tracks to this client, by entity id, at their
-    /// block (`LeashFenceKnotEntity`).
-    pub(in crate::game::client_side) remote_knots: HashMap<u32, [i32; 3]>,
     pub(in crate::game::client_side) text_display_vertices: usize,
     pub(in crate::game) skin_slots: sunrise_client::skins::SkinSlots,
     /// What `apply_player_skin_override` resolved for the selected dynamic texture.
@@ -1755,11 +1902,10 @@ pub struct ClientState {
     pub(in crate::game::client_side) cart_models: minecarts_client::CartModels,
     /// The horse inventory (game/interface/mount_menu.rs).
     pub mount_menu: mount_menu::MountMenu,
-    /// The other players' hooks a server tracks to this client.
-    pub(in crate::game) remote_hooks: Vec<fishing_client::RemoteHook>,
     pub remote_clouds: Vec<sunrise_client_gameplay::remote::projectiles::RemoteCloud>,
     pub(in crate::game::client_side) tick_hit: std::cell::Cell<Option<Option<Hit>>>,
-    pub(in crate::game::client_side) tick_mob: Option<Option<(usize, f64, [f64; 3])>>,
+    pub(in crate::game::client_side) tick_mob:
+        Option<Option<(sunrise_sim::store::key::EntityKey, f64, [f64; 3])>>,
     pub(in crate::game::client_side) predicted_equipment_modifiers: Vec<(String, String)>,
     pub(in crate::game::client_side) trident_model: Option<sunrise_client::mobs::Part>,
     pub(in crate::game::client_side) arrow_model: Option<sunrise_client::mobs::Part>,
@@ -1784,7 +1930,7 @@ pub struct ClientState {
     /// The item panel beside container screens (`game/modding/native_panel.rs`).
     pub panel: native_panel::Panel,
     /// Sunrise's own shader pack, while one is picked (`game/modding/native_shaders.rs`).
-    pub(in crate::game::client_side) native_shaders: native_shaders::NativeShaders,
+    pub(in crate::game) native_shaders: native_shaders::NativeShaders,
     /// Native client mods' key mappings (game/modding/native_key_mappings.rs).
     pub mod_keys: sunrise_client::keymapping::ModKeys,
     /// The mod whose own screen is open (`Screen::Mod`).
@@ -1885,6 +2031,10 @@ pub struct ClientState {
     pub requested_camera_type: std::cell::Cell<Option<sunrise_level::camera_math::CameraType>>,
     /// The local player as a model (third person, the inventory).
     pub player_model: Option<Mob>,
+    /// Synced slots paired with `player_model` (not in `replica_store`).
+    pub player_model_synced: Option<sunrise_sim::mobs::MobSyncedWork>,
+    /// `player_model`'s previous-tick transform, owned by the detached model (never a replica's).
+    pub player_model_old: Option<sunrise_sim::mobs::OldLiving>,
 
     pub pending_entry: ClientOnly<Option<PendingWorldEntry>>,
     /// A pack reload staged on a worker until `drive_pack_reload` applies it.
@@ -1934,7 +2084,9 @@ pub struct ClientState {
     pub title: ClientShared<Option<Title>>,
     pub armor_stand_assets: ClientOnly<armor_stands_client::ArmorStandAssets>,
     pub client_item_extension_owners: client_item_extensions::ItemExtensionOwners,
-    pub text_displays: ClientOnly<indexmap::IndexMap<i32, text_displays::RemoteTextDisplay>>,
+    /// Each display's render state by storage key; ticks and frames walk it in the replica store's lookup order.
+    pub display_render:
+        ClientOnly<sunrise_sim::store::column::SlotColumn<text_displays::DisplayRender>>,
     /// Player skin downloads, and which skin each atlas skin slot holds
     /// (least recently shown first).
     pub(in crate::game::client_side) skin_downloads:
@@ -2010,9 +2162,6 @@ pub struct ClientState {
     // Starling's own state.
     // Their types stay the game's own (`pub(in crate::game)`): `private_interfaces` allowed
     // where a field holds one.
-    /// The pack the renderer is making on its own thread: its ids, set once it draws.
-    #[allow(private_interfaces)]
-    pub pack_making: Option<shader_packs::Making>,
     /// The shader pack and profile the renderer's pack was loaded for (`shader_pack_inputs`).
     pub shader_choice: Option<(String, String)>,
     /// The touch controls (game/starling/touch).
@@ -2109,6 +2258,88 @@ pub(in crate::game) struct ClientConstructEffects {
     pub(in crate::game) chat_ui: chat::ChatUiState,
 }
 
+impl ClientState {
+    pub fn tracked(&self, id: i32) -> Option<(&'static str, [f64; 3])> {
+        let key = self.replicas.key_by_wire_i32(id)?;
+        if self.replicas.is_local_key(key) {
+            return None;
+        }
+        let base = self.replica_store.view().base(key)?;
+        let kind = replicas::replica_kind_name(base.kind)?;
+        let pos = self
+            .replicas
+            .live_pose(key)
+            .map_or_else(|| base.position(), |pose| pose.codec_base);
+        Some((kind, [pos.x, pos.y, pos.z]))
+    }
+
+    pub fn tracked_entity(&self, id: i32) -> Option<(&'static str, [f64; 3])> {
+        if let Some(row) = self.remote.as_ref().and_then(|r| r.general.rows.get(&id)) {
+            return Some((row.kind(), row.position));
+        }
+        self.tracked(id)
+    }
+
+    pub(in crate::game) fn entity_on_fire(&self, id: i32) -> Option<bool> {
+        if let Some(r) = self.remote.as_ref()
+            && id == r.entity_id
+        {
+            return Some(r.own_on_fire);
+        }
+        let key = self.replicas.key_by_wire_i32(id)?;
+        if self.replicas.is_local_key(key) {
+            return None;
+        }
+        let base = self.replica_store.view().base(key)?;
+        Some(
+            base.synced()
+                .shared_flag(sunrise_sim::store::base::SHARED_FLAG_ON_FIRE),
+        )
+    }
+
+    pub(in crate::game) fn tracked_fire_immunity(&self, id: i32) -> Option<bool> {
+        let key = self.replicas.key_by_wire_i32(id)?;
+        if self.replicas.is_local_key(key) {
+            return None;
+        }
+        Some(self.replicas.live_pose(key)?.mod_fire_immune)
+    }
+
+    pub(in crate::game) fn set_tracked_fire_immunity(&mut self, id: i32, immune: bool) -> bool {
+        let Some(key) = self.replicas.key_by_wire_i32(id) else {
+            return false;
+        };
+        if self.replicas.is_local_key(key) {
+            return false;
+        }
+        let Some(pose) = self.replicas.live_pose_mut(key) else {
+            return false;
+        };
+        pose.mod_fire_immune = immune;
+        true
+    }
+
+    pub(in crate::game) fn knot_fence_by_wire(&self, id: u32) -> Option<[i32; 3]> {
+        let key = self.replicas.key_by_wire(mod_api::EntityId::new(id)?)?;
+        let base = self.replica_store.view().base(key)?;
+        if base.kind != mod_api::__private::entity_types::LEASH_KNOT {
+            return None;
+        }
+        let pos = base.position();
+        Some([
+            pos.x.floor() as i32,
+            pos.y.floor() as i32,
+            pos.z.floor() as i32,
+        ])
+    }
+
+    pub(in crate::game) fn has_remote_replica(&self, id: i32) -> bool {
+        self.replicas
+            .key_by_wire_i32(id)
+            .is_some_and(|key| !self.replicas.is_local_key(key))
+    }
+}
+
 #[cfg(feature = "client")]
 impl ClientState {
     #[cfg(test)]
@@ -2170,6 +2401,19 @@ impl ClientState {
             Vec::new()
         };
         Box::new(Self {
+            replicas: replicas::ReplicaRegistry::new(
+                sunrise_sim::lan::view_transition::RoleBinding {
+                    role: sunrise_sim::lan::view_transition::ViewRole::Active,
+                    epoch: sunrise_sim::lan::view_transition::ViewEpoch::FIRST,
+                    level: sunrise_core::LevelKey::OVERWORLD,
+                },
+            ),
+            replica_serials: Default::default(),
+            replica_store: sunrise_sim::store::entity_store::EntityStore::new(
+                sunrise_sim::store::level_lifetime::LevelLives::default()
+                    .open(sunrise_core::LevelKey::OVERWORLD),
+            ),
+            endpoint_facts: replica_facts::EndpointFactTable::new(),
             integrated_starting: None,
             station_loom: Default::default(),
             client_inside: Default::default(),
@@ -2224,7 +2468,8 @@ impl ClientState {
             view_arrival: Default::default(),
             drop_spam_throttler: Default::default(),
             rope_rot_old: (0.0, 10.0),
-            previous_eye: 1.62,
+            local_chain_seated: Vec::new(),
+            compact_churn: 0,
             inv_drag: None,
             container_buttons: HashSet::new(),
             container_owned_up: false,
@@ -2240,6 +2485,7 @@ impl ClientState {
             physical_keys: HashSet::new(),
             rejected_keys: HashSet::new(),
             physical_buttons: HashSet::new(),
+            gui_margin_buttons: HashSet::new(),
             drag_button: None,
             right_click_emulation: Default::default(),
             cursor: (0.0, 0.0),
@@ -2277,15 +2523,20 @@ impl ClientState {
             gpu_pass_detail: false,
             screen: Screen::Playing,
             resize_state: None,
+            resize_gui_geometry: None,
             last_device_recovery: None,
             entity_vertices: Vec::new(),
+            hud_batch: sunrise_client::hud::HudBatch::scratch([1, 1]),
+            frame_scratch: FrameScratch::default(),
             dynamic_lights: Vec::new(),
             luminance: Default::default(),
             see_through_vertices: Vec::new(),
             shadow_only_vertices: Default::default(),
             frame_batch_reserved_quads: Default::default(),
             entity_spans: Default::default(),
+            mob_offsets: Default::default(),
             entity_runs: Vec::new(),
+            entity_run_keys: Vec::new(),
             entity_motion: Default::default(),
             entity_motion_posed: Default::default(),
             skin_frame: Default::default(),
@@ -2306,6 +2557,7 @@ impl ClientState {
             prepared_model_draws: Default::default(),
             model_copy_order: RefCell::default(),
             world_geometry: Some(Default::default()),
+            gui_safe_area: None,
             render_snapshot: std::cell::Cell::new(None),
             present_mode_pending: false,
             debug_renderers_version: None,
@@ -2361,6 +2613,7 @@ impl ClientState {
             sway: Default::default(),
             visible_hands: [(0, None), (0, None)],
             hands_replaced: [false; 2],
+            reequip_main_slot: 0,
             hand_strength: Default::default(),
             session_video: SessionVideo::default(),
             look: Default::default(),
@@ -2407,7 +2660,6 @@ impl ClientState {
             block_display_parts_scratch: Vec::new(),
             display_inline_profiles_scratch: Vec::new(),
             interactions: Default::default(),
-            remote_knots: Default::default(),
             text_display_vertices: 0,
             skin_slots: sunrise_client::skins::SkinSlots::new(sunrise_client::hud::SKIN_SLOTS),
             player_skin_slot: None,
@@ -2417,7 +2669,6 @@ impl ClientState {
             trim_slots: Default::default(),
             cart_models: prepared.cart_models,
             mount_menu: Default::default(),
-            remote_hooks: Vec::new(),
             remote_clouds: Vec::new(),
             tick_hit: Default::default(),
             tick_mob: None,
@@ -2483,6 +2734,8 @@ impl ClientState {
             requested_camera_type: Default::default(),
             darkness_blend: (0.0, 0.0),
             player_model: None,
+            player_model_synced: None,
+            player_model_old: None,
             pending_entry: wc.pending_entry,
             pack_reload: wc.pack_reload,
             server_packs: wc.server_packs,
@@ -2510,7 +2763,7 @@ impl ClientState {
             title: wc.title,
             armor_stand_assets: extra.armor_stand_assets,
             client_item_extension_owners: Default::default(),
-            text_displays: wc.text_displays,
+            display_render: wc.display_render,
             skin_downloads: extra.skin_downloads,
             recipe_ui: wc.recipe_ui,
             spawners: wc.spawners,
@@ -2543,7 +2796,6 @@ impl ClientState {
             pending_save: wc.pending_save,
             tab_list: wc.tab_list,
             adv_ui: wc.adv_ui,
-            pack_making: None,
             shader_choice: None,
             touch: Default::default(),
             pad: Default::default(),
@@ -2609,14 +2861,19 @@ impl sunrise_gameplay_common::game::Side for ClientState {
     type Nominal<'g> = crate::game::ClientGame<'g>;
 
     #[inline(always)]
-    fn streaming_state(&self) -> &sunrise_level::chunk_streamer::ChunkState {
+    fn streaming_state<'a>(
+        &'a self,
+        _lp: &'a crate::game::ClientTurn,
+    ) -> &'a sunrise_level::chunk_streamer::ChunkState {
         self.streaming.chunks().state()
     }
 
     #[inline(always)]
-    fn shulkers(
-        &self,
-    ) -> &sunrise_level::fast_hash::FxHashMap<[i32; 3], sunrise_level::shulker_box::Shulker> {
+    fn shulkers<'a>(
+        &'a self,
+        _lp: &'a crate::game::ClientTurn,
+    ) -> &'a sunrise_level::fast_hash::FxHashMap<[i32; 3], sunrise_level::shulker_box::Shulker>
+    {
         &self.be_anims.shulkers
     }
 
@@ -2646,47 +2903,6 @@ impl sunrise_gameplay_common::game::Side for ClientState {
     }
 
     const IS_SERVER: bool = false;
-    fn host_side<'a, 'g>(game: &'g mut crate::game::ClientGame<'a>) -> mod_api::HostSide<'g> {
-        mod_api::HostSide::Client(game)
-    }
-    fn as_host<'a, 'g>(game: &'g crate::game::ClientGame<'a>) -> &'g dyn mod_api::Host {
-        game
-    }
-    fn as_block_states_backend<'a, 'g>(
-        game: &'g crate::game::ClientGame<'a>,
-    ) -> &'g dyn mod_api::prelude::BlockStatesBackend {
-        game
-    }
-    fn as_config_context<'a, 'g>(
-        game: &'g crate::game::ClientGame<'a>,
-    ) -> &'g dyn mod_api::ConfigContext {
-        game
-    }
-    fn as_reload_context<'a, 'g>(
-        game: &'g crate::game::ClientGame<'a>,
-    ) -> &'g dyn mod_api::ReloadContext {
-        game
-    }
-    fn as_pack_discovery_context_mut<'a, 'g>(
-        game: &'g mut crate::game::ClientGame<'a>,
-    ) -> &'g mut dyn mod_api::PackDiscoveryContext {
-        game
-    }
-    fn as_client_host_mut<'a, 'g>(
-        game: &'g mut crate::game::ClientGame<'a>,
-    ) -> Option<&'g mut dyn mod_api::ClientHost> {
-        Some(game)
-    }
-    fn as_client_text_host<'a, 'g>(
-        game: &'g crate::game::ClientGame<'a>,
-    ) -> Option<&'g dyn mod_api::prelude::ClientTextClientHost> {
-        Some(game)
-    }
-    fn attachment_store<'a, 'g>(
-        game: &'g mut crate::game::ClientGame<'a>,
-    ) -> &'g mut dyn mod_api::AttachmentStore {
-        game
-    }
 }
 
 #[cfg(feature = "client")]
@@ -2780,28 +2996,32 @@ impl crate::game::ClientGame<'_> {
 
 #[cfg(all(feature = "client", any(test, feature = "test-support")))]
 impl ClientGame<'_> {
-    pub fn test_set_pointer_grab(&self, grab: bool) -> bool {
-        self.set_pointer_grab(grab)
+    pub fn test_set_pointer_grab(&self, lp: &crate::game::ClientTurn, grab: bool) -> bool {
+        self.set_pointer_grab(lp, grab)
     }
 
     pub fn test_pointer_grabbed(&self) -> bool {
         self.pointer_grabbed()
     }
 
-    pub fn test_apply_pointer_grab_request(&mut self) {
-        self.apply_pointer_grab_request();
+    pub fn test_apply_pointer_grab_request(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.apply_pointer_grab_request(lp);
     }
 
-    pub fn test_grabbed_pointer_motion(&mut self, delta: [f64; 2]) {
-        self.grabbed_pointer_motion(delta);
+    pub fn test_grabbed_pointer_motion(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        delta: [f64; 2],
+    ) {
+        self.grabbed_pointer_motion(lp, delta);
     }
 
     pub fn test_mod_screen_grabs_pointer(&self) -> bool {
         self.mod_screen_grabs_pointer()
     }
 
-    pub fn test_screen_pointer_motion(&self, delta: [f64; 2]) {
-        self.screen_pointer_motion(delta);
+    pub fn test_screen_pointer_motion(&self, lp: &crate::game::ClientTurn, delta: [f64; 2]) {
+        self.screen_pointer_motion(lp, delta);
     }
 
     pub fn test_screen_grab(&self) -> bool {
@@ -3165,11 +3385,18 @@ impl<'a> ClientGame<'a> {
             session_verifier,
             profile_resolver,
         );
+        let (common, common_turn) =
+            sunrise_gameplay_common::game::ConstructInit::<true>::assemble_common(res, wp);
         #[cfg(test)]
         assert_eq!(client.previous, prepared_at);
         crate::game::ClientGame {
-            common: sunrise_gameplay_common::game::ConstructInit::<true>::assemble_common(res, wp),
+            common,
             client: *client,
+            here: Some(sunrise_gameplay_common::game::Turn {
+                common: common_turn,
+                lv: (),
+                pl: Default::default(),
+            }),
         }
     }
 }

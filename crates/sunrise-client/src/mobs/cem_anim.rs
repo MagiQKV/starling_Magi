@@ -9,7 +9,8 @@
 //! entity's `var.*` / `varb.*`, which persist from frame to frame, the `global_var.*` /
 //! `global_varb.*` every entity shares, and `render.*`, which nothing reads back yet.
 
-use super::{Mob, Part, anim::Poses, anim::State};
+use super::{Mob, MobSyncedRef, Part, anim::Poses, anim::State};
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -17,6 +18,7 @@ use std::{
 };
 use sunrise_core::use_animation::UseAnimation;
 use sunrise_optifine::cem::expr::{Expr, compile};
+use sunrise_sim::store::base::EntityBase;
 
 /// The model variables of a part, in slot order.
 const PART_VARS: [&str; 11] = [
@@ -183,7 +185,7 @@ pub struct Animation {
 /// Each entity's variables, by entity id.
 #[derive(Default)]
 struct Saved {
-    entities: HashMap<u32, Vars>,
+    entities: FxHashMap<u32, Vars>, // LOOKUP
     /// The frame of the last eviction, so that a full table is scanned once a frame at most.
     evicted: Option<u32>,
 }
@@ -364,7 +366,7 @@ pub(super) fn compile_animation(
     };
     let mut steps = Vec::new();
     let mut count = 0;
-    let mut unknown = std::collections::HashSet::new();
+    let mut unknown = FxHashSet::default(); // LOOKUP
     'entries: for (this, part, pairs) in entries {
         for (target, src) in pairs.iter() {
             count += 1;
@@ -436,18 +438,35 @@ pub struct SyncedFlags {
 
 impl Animation {
     /// Runs the animation for `m` over `poses`, which the vanilla animation has set.
-    pub fn run(&self, m: &Mob, s: &State, poses: &mut Poses, synced: SyncedFlags) {
-        self.run_in(&frame(), m, s, poses, synced);
+    pub fn run(
+        &self,
+        m: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        s: &State,
+        poses: &mut Poses,
+        flags: SyncedFlags,
+    ) {
+        self.run_in(&frame(), m, base, synced, s, poses, flags);
     }
 
     /// `run` in `frame`.
-    fn run_in(&self, frame: &Frame, m: &Mob, s: &State, poses: &mut Poses, synced: SyncedFlags) {
+    fn run_in(
+        &self,
+        frame: &Frame,
+        m: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        s: &State,
+        poses: &mut Poses,
+        flags: SyncedFlags,
+    ) {
         // The matching random-model rule's number: a grazing cow reads 2.
-        let rule_index = super::cem::rule_index(&self.rules, m);
+        let rule_index = super::cem::rule_index(&self.rules, m, synced);
         self.run_with(
-            m.core.id,
+            base.id.get(),
             frame.frame_counter,
-            |slots| params(m, s, frame, rule_index, slots, synced),
+            |slots| params(m, base, synced, s, frame, rule_index, slots, flags),
             poses,
         );
     }
@@ -577,23 +596,26 @@ impl Saved {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn params(
     m: &Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
     s: &State,
     frame: &Frame,
     rule_index: f32,
     slots: &mut [f32],
-    synced: SyncedFlags,
+    flags: SyncedFlags,
 ) {
     let max_health = super::finalize::max_health(m);
     let (dx, dy, dz) = (
-        m.core.position.x - frame.player[0],
-        m.core.position.y - frame.player[1],
-        m.core.position.z - frame.player[2],
+        base.position().x - frame.player[0],
+        base.position().y - frame.player[1],
+        base.position().z - frame.player[2],
     );
     // The movement's direction against the head's: EMF's move_forward and move_strafing.
     let (forward, strafing) = {
-        let (vx, vz) = (m.core.velocity.x as f32, m.core.velocity.z as f32);
+        let (vx, vz) = (base.velocity.x as f32, base.velocity.z as f32);
         let len = (vx * vx + vz * vz).sqrt();
         if len < 1.0e-4 {
             (0.0, 0.0)
@@ -614,9 +636,9 @@ fn params(
     };
     // The arm the current swing moves: the main arm unless the swing named its hand.
     let swinging = m.ai.swinging || m.extra.swing_right_arm.is_some();
-    let swing_right = m.extra.swing_right_arm.unwrap_or(!m.main_arm_left());
+    let swing_right = m.extra.swing_right_arm.unwrap_or(!synced.main_arm_left());
     // `HumanoidArm`'s items: the main hand is on the main arm.
-    let (right_hand, left_hand) = if m.main_arm_left() {
+    let (right_hand, left_hand) = if synced.main_arm_left() {
         (m.extra.off_hand_id(), m.extra.main_hand_id())
     } else {
         (m.extra.main_hand_id(), m.extra.off_hand_id())
@@ -630,24 +652,22 @@ fn params(
             HeadYaw => s.y_rot,
             HeadPitch => s.x_rot,
             SwingProgress => s.swing,
-            Health => m.health,
+            Health => synced.health(),
             MaxHealth => max_health,
             // Whole ticks, as vanilla's `hurtTime` and `deathTime` are ints and EMF reads
             // them so: an expression comparing exact values stays exact.
             HurtTime => m.hurt_time.max(0) as f32,
             DeathTime => m.death_time.max(0) as f32,
-            PosX => m.core.position.x as f32,
-            PosY => m.core.position.y as f32,
-            PosZ => m.core.position.z as f32,
+            PosX => base.position().x as f32,
+            PosY => base.position().y as f32,
+            PosZ => base.position().z as f32,
             // EMF's getEntityRX/RY: radians, lerped within the tick (`Mth.rotLerp`) from the
             // pitch and the body yaw. A pack's turn-in-place counter-rotation reads it.
-            RotX => (m.previous_head_pitch
-                + super::living::wrap(m.head_pitch - m.previous_head_pitch) * s.partial)
+            RotX => (s.old.pitch + super::living::wrap(base.pitch - s.old.pitch) * s.partial)
                 .to_radians(),
-            RotY => (m.previous_body_yaw
-                + super::living::wrap(m.body_yaw - m.previous_body_yaw) * s.partial)
+            RotY => (s.old.body_yaw + super::living::wrap(m.body_yaw - s.old.body_yaw) * s.partial)
                 .to_radians(),
-            Id => m.core.id as f32,
+            Id => base.id.get() as f32,
             // OptiFine's `time` loops at 27720 ticks to keep float precision.
             Time => (frame.time % 27720.0) as f32,
             DayTime => (frame.day_time % 24000.0) as f32,
@@ -677,39 +697,61 @@ fn params(
             // above), which the draw doesn't have: 0 for now.
             HeightAboveGround | FluidDepthUp => 0.0,
             // The synced `Mob.isAggressive`, which a client's mobs have too.
-            Aggressive => flag(m.ai.aggressive),
-            Alive => flag(m.alive()),
-            Burning => flag(m.is_on_fire_with_synced(synced.on_fire)),
+            Aggressive => flag(synced.aggressive()),
+            Alive => flag(synced.alive()),
+            Burning => flag(m.is_on_fire_with_synced(base, flags.on_fire)),
             Child => flag(s.baby),
-            Glowing => flag(synced.glowing.unwrap_or_else(|| m.is_currently_glowing())),
+            Glowing => flag(flags.glowing.unwrap_or_else(|| m.is_currently_glowing())),
             Hurt => flag(m.hurt_time > 0),
-            InWater => flag(m.fluids.in_water),
-            InLava => flag(m.fluids.in_lava),
+            InWater => flag(
+                base.flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_WATER),
+            ),
+            InLava => flag(
+                base.flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_LAVA),
+            ),
             // `isInWaterOrRain` without the rain: whether rain reaches the mob needs the
             // weather and the sky above it, which the draw doesn't have.
-            Wet => flag(m.fluids.in_water),
-            Invisible => flag(m.invisible),
-            OnGround => flag(m.ground.on_ground),
-            Riding => flag(m.extra.passenger),
-            // `Entity.isVehicle`: SetPassengers names its first rider.
-            Ridden => flag(m.extra.rider.is_some() || m.rider.is_some()),
+            Wet => flag(
+                base.flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_WATER),
+            ),
+            Invisible => flag(synced.invisible()),
+            OnGround => flag(
+                base.flags
+                    .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
+            ),
+            Riding => flag(s.vehicle.is_some()),
+            // `Entity.isVehicle`: the replica riding graph, or a player SetPassengers names.
+            Ridden => flag(s.ridden || m.rider.is_some()),
             Climbing => flag(m.climbing),
-            Jumping => flag(!m.ground.on_ground && m.core.velocity.y > 0.0),
+            Jumping => flag(
+                !base
+                    .flags
+                    .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND)
+                    && base.velocity.y > 0.0,
+            ),
             Paused => flag(frame.paused),
             InGui => flag(IN_GUI.get()),
             FirstPerson => flag(frame.first_person),
             ThirdPerson => flag(!frame.first_person && !frame.third_person_reversed),
             ThirdPersonReversed => flag(frame.third_person_reversed),
-            RightHanded => flag(!m.main_arm_left()),
+            RightHanded => flag(!synced.main_arm_left()),
             // The tamed animals' DATA_FLAGS_ID, and the species that keep their own.
             Sitting => flag(m.sitting().unwrap_or(m.extra.sitting_pose)),
             Tamed => flag(m.extra.tame),
-            Sprinting => flag(m.extra.sprinting),
-            Sneaking => flag(m.extra.crouching),
+            Sprinting => flag(synced.sprinting()),
+            Sneaking => flag(synced.crouching()),
             // A player's `isBlocking`: the item in use blocks attacks.
             Blocking => flag(m.extra.use_animation == UseAnimation::Block),
             // `isVisuallyCrawling`: the swimming pose out of water.
-            Crawling => flag(swim_pose && !m.fluids.in_water),
+            Crawling => flag(
+                swim_pose
+                    && !base
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::IN_WATER),
+            ),
             Swimming => flag(swim_pose),
             // DATA_LIVING_ENTITY_FLAGS' using bit (the client counts the ticks).
             UsingItem => flag(m.extra.using_item > 0),
@@ -854,6 +896,8 @@ mod tests {
         animation.run_in(
             &Frame::default(),
             &m,
+            &base_of(&m),
+            synced_of(&m).read(),
             &still(),
             &mut poses,
             SyncedFlags::default(),
@@ -865,6 +909,8 @@ mod tests {
         animation.run_in(
             &Frame::default(),
             &m,
+            &base_of(&m),
+            synced_of(&m).read(),
             &still(),
             &mut poses,
             SyncedFlags::default(),
@@ -947,16 +993,13 @@ mod tests {
 
     #[test]
     fn the_parameters_come_from_the_mob_and_its_state() {
-        let mut m = Mob::new(
-            1,
-            crate::mobs::sensor_scan_tests::kind(),
-            sunrise_core::geometry::Vec3::new(3.0, 4.0, 0.0),
-            0.0,
-        );
+        let mut m = Mob::new(crate::mobs::sensor_scan_tests::kind(), 0.0);
+        let mut base = base_at(&m, sunrise_core::geometry::Vec3::new(3.0, 4.0, 0.0));
         m.hurt_time = 5;
-        m.fire_ticks = 3;
-        m.ground.on_ground = false;
-        m.core.velocity = sunrise_core::geometry::Vec3::new(0.0, 0.1, 0.0);
+        base.fire_ticks = 3;
+        base.flags
+            .set(sunrise_sim::store::base::BaseFlags::ON_GROUND, false);
+        base.velocity = sunrise_core::geometry::Vec3::new(0.0, 0.1, 0.0);
         let s = State {
             pos: 1.5,
             speed: 0.0,
@@ -968,6 +1011,9 @@ mod tests {
             partial: 0.25,
             observer: None,
             data: None,
+            vehicle: None,
+            ridden: false,
+            old: m.server_old(),
         };
         let model = bone("root", vec![]);
         let animation = animate(
@@ -989,7 +1035,15 @@ mod tests {
             ..Frame::default()
         };
         let mut poses = Poses::new(&model);
-        animation.run_in(&frame, &m, &s, &mut poses, SyncedFlags::default());
+        animation.run_in(
+            &frame,
+            &m,
+            &base,
+            synced_of(&m).read(),
+            &s,
+            &mut poses,
+            SyncedFlags::default(),
+        );
         // `hurt_time` reads the whole 5 ticks, not the partial-tick 4.75: vanilla's
         // `hurtTime` is an int and EMF reads it so.
         assert_eq!(poses.get("root")[..6], [5.0, 1.5, 30.0, 7.0, 5.0, 2.0]);
@@ -1009,6 +1063,8 @@ mod tests {
             animation.run_in(
                 &frame,
                 &m,
+                &base_of(&m),
+                synced_of(&m).read(),
                 &still(),
                 &mut poses,
                 SyncedFlags {
@@ -1035,6 +1091,8 @@ mod tests {
             animation.run_in(
                 &Frame::default(),
                 &m,
+                &base_of(&m),
+                synced_of(&m).read(),
                 &still(),
                 &mut poses,
                 SyncedFlags {
@@ -1053,11 +1111,14 @@ mod tests {
         let model = bone("root", vec![]);
         let animation = animate(&model, &[("root.tx", "is_burning")]);
         for (fire_ticks, on_fire) in [(20, false), (0, true)] {
-            m.fire_ticks = fire_ticks;
+            let mut base = base_of(&m);
+            base.fire_ticks = fire_ticks;
             let mut poses = Poses::new(&model);
             animation.run_in(
                 &Frame::default(),
                 &m,
+                &base,
+                synced_of(&m).read(),
                 &still(),
                 &mut poses,
                 SyncedFlags {
@@ -1071,12 +1132,27 @@ mod tests {
 
     /// A mob at the origin of the test species.
     fn mob() -> Mob {
-        Mob::new(
-            1,
-            crate::mobs::sensor_scan_tests::kind(),
-            sunrise_core::geometry::Vec3::ZERO,
-            0.0,
+        Mob::new(crate::mobs::sensor_scan_tests::kind(), 0.0)
+    }
+
+    /// The body of `m` at `position`, with the id these tests use.
+    fn base_at(m: &Mob, position: sunrise_core::geometry::Vec3) -> EntityBase {
+        EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            m.kind.type_key,
+            [0; 4],
+            position,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
         )
+    }
+
+    fn base_of(m: &Mob) -> EntityBase {
+        base_at(m, sunrise_core::geometry::Vec3::ZERO)
+    }
+
+    /// The synced state of `m` as a fresh mob has it.
+    fn synced_of(m: &Mob) -> crate::mobs::MobSyncedWork {
+        crate::mobs::MobSyncedWork::for_mob(m, None)
     }
 
     /// A state with every value at rest.
@@ -1092,19 +1168,23 @@ mod tests {
             partial: 0.0,
             observer: None,
             data: None,
+            vehicle: None,
+            ridden: false,
+            old: mob().server_old(),
         }
     }
 
     #[test]
     fn the_flags_come_from_the_synced_mob_fields() {
         let mut m = mob();
-        m.ai.aggressive = true;
+        let mut work = synced_of(&m);
+        work.set_aggressive(true);
+        work.set_sprinting(true);
+        work.set_crouching(true);
+        // A left-handed mob: its main arm is the left.
+        work.set_left_handed(true);
         m.extra.sitting_pose = true;
         m.extra.tame = true;
-        m.extra.sprinting = true;
-        m.extra.crouching = true;
-        // The player's main hand option set to left.
-        m.extra.main_hand_left = true;
         m.extra.use_animation = UseAnimation::Block;
         // The swimming pose out of water: crawling.
         m.extra.pose = 3;
@@ -1113,7 +1193,6 @@ mod tests {
         m.extra.set_main_hand(Some("minecraft:stick".into()));
         // A swing that names no hand moves the main arm: the left.
         m.ai.swinging = true;
-        m.extra.rider = Some(7);
         let model = bone("root", vec![]);
         let animation = animate(
             &model,
@@ -1131,7 +1210,12 @@ mod tests {
         animation.run_in(
             &Frame::default(),
             &m,
-            &still(),
+            &base_of(&m),
+            work.read(),
+            &State {
+                ridden: true,
+                ..still()
+            },
             &mut poses,
             SyncedFlags::default(),
         );
@@ -1146,16 +1230,21 @@ mod tests {
     #[test]
     fn rot_y_and_rot_x_are_lerped_radians() {
         let mut m = mob();
-        (m.previous_body_yaw, m.body_yaw) = (170.0, -170.0);
-        (m.previous_head_pitch, m.head_pitch) = (10.0, 30.0);
+        let mut base = base_of(&m);
+        m.body_yaw = -170.0;
+        base.pitch = 30.0;
         let model = bone("root", vec![]);
         let animation = animate(&model, &[("root.tx", "rot_y"), ("root.ty", "rot_x")]);
         let mut s = still();
         s.partial = 0.5;
+        s.old.body_yaw = 170.0;
+        s.old.pitch = 10.0;
         let mut poses = Poses::new(&model);
         animation.run_in(
             &Frame::default(),
             &m,
+            &base,
+            synced_of(&m).read(),
             &s,
             &mut poses,
             SyncedFlags::default(),
@@ -1171,12 +1260,16 @@ mod tests {
         m.extra.pose = 3;
         let model = bone("root", vec![]);
         let animation = animate(&model, &[("root.tx", "is_swimming + is_crawling * 2")]);
-        let mut read = |in_water: bool| {
-            m.fluids.in_water = in_water;
+        let read = |in_water: bool| {
+            let mut base = base_of(&m);
+            base.flags
+                .set(sunrise_sim::store::base::BaseFlags::IN_WATER, in_water);
             let mut poses = Poses::new(&model);
             animation.run_in(
                 &Frame::default(),
                 &m,
+                &base,
+                synced_of(&m).read(),
                 &still(),
                 &mut poses,
                 SyncedFlags::default(),
@@ -1190,7 +1283,7 @@ mod tests {
     fn a_fox_sits_by_its_own_flags() {
         let mut m = mob();
         m.kind = std::sync::Arc::new(crate::mobs::MobType {
-            type_key: Default::default(),
+            type_key: mod_api::__private::entity_types::FOX,
             species: crate::mobs::Species::Fox,
             ..(*m.kind).clone()
         });
@@ -1202,6 +1295,8 @@ mod tests {
             animation.run_in(
                 &Frame::default(),
                 &m,
+                &base_of(&m),
+                synced_of(&m).read(),
                 &still(),
                 &mut poses,
                 SyncedFlags::default(),
@@ -1236,7 +1331,15 @@ mod tests {
                 ..Frame::default()
             };
             let mut poses = Poses::new(&model);
-            animation.run_in(&frame, &m, &s, &mut poses, SyncedFlags::default());
+            animation.run_in(
+                &frame,
+                &m,
+                &base_of(&m),
+                synced_of(&m).read(),
+                &s,
+                &mut poses,
+                SyncedFlags::default(),
+            );
             poses.get("root")[0]
         };
         // A preview in a frame the world drew, then one in a frame it didn't: each starts from
@@ -1383,7 +1486,14 @@ mod tests {
         let animation = animate(&model, &[("root.tx", "is_in_gui"), ("root.ty", "time")]);
         let run = || {
             let mut poses = Poses::new(&model);
-            animation.run(&m, &s, &mut poses, SyncedFlags::default());
+            animation.run(
+                &m,
+                &base_of(&m),
+                synced_of(&m).read(),
+                &s,
+                &mut poses,
+                SyncedFlags::default(),
+            );
             let p = *poses.get("root");
             [p[0], p[1]]
         };

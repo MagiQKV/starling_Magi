@@ -290,10 +290,13 @@ pub(crate) fn with_input_game(
     .into();
     with_mods(mods, || {
         with_client_game(|game| {
-            let _peer = logged_client(game);
-            // Keep the single-player pause layout while the redraw uses the local session.
-            game.client.integrated = Some(Integrated::stopped_for_test());
-            let (_window_loop, id) = attach_offscreen_window(game);
+            let (_peer, _window_loop, id) = game.with_here(|game, lp| {
+                let peer = logged_client(game, lp);
+                // Keep the single-player pause layout while the redraw uses the local session.
+                game.client.integrated = Some(Integrated::stopped_for_test());
+                let (window_loop, id) = attach_offscreen_window(game, lp);
+                (peer, window_loop, id)
+            });
             test(game, id, &state);
             assert!(
                 game.error.is_none(),
@@ -322,20 +325,23 @@ pub(crate) fn take(state: &Mutex<State>) -> Vec<Seen> {
 
 pub(crate) fn send(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     id: WindowId,
     event: WindowEvent,
 ) {
-    game.handle_window_event(&NoLoop, id, event, InputOrigin::User);
+    game.handle_window_event(lp, &NoLoop, id, event, InputOrigin::User);
 }
 
 /// Winit's KeyEvent platform field is private. Feed its normalized input to
 /// the production window-key adapter, not directly to the screen hooks.
 pub(crate) fn key(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     key: KeyCode,
     state: ElementState,
 ) {
     game.dispatch_window_key(
+        lp,
         &NoLoop,
         WindowKeyInput {
             physical: PhysicalKey::Code(key),
@@ -344,6 +350,6 @@ pub(crate) fn key(
             text: None,
             shortcut: None,
         },
-        |_| false,
+        |_, _lp| false,
     );
 }

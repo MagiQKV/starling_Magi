@@ -51,6 +51,7 @@ fn each_loaded_pick_is_told_to_the_block_parts_after_its_vanilla_effects() {
         gateway_particles: &|_, _| 0,
         thundering: false,
         ultrawarm: false,
+        game_time: 0,
         block_parts: Some(&has_part),
     };
     let engine = || {

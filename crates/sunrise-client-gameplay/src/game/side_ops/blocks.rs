@@ -4,6 +4,7 @@ impl SideOps for crate::game::client_side::ClientState {
     type Game<'g> = crate::game::ClientGame<'g>;
 
     fn side_encode_live_block_entity(
+        lp: &crate::game::ClientTurn,
         game: &Self::Game<'_>,
         key: (i32, i32, i32),
         entity: &BlockEntity,
@@ -11,10 +12,11 @@ impl SideOps for crate::game::client_side::ClientState {
     ) -> Tag {
         game.client_encode_live_block_entity(key, entity, block)
     }
-    fn side_station_changed(game: &mut Self::Game<'_>) {
-        game.client_station_changed()
+    fn side_station_changed(lp: &mut crate::game::ClientTurn, game: &mut Self::Game<'_>) {
+        game.client_station_changed(lp)
     }
     fn side_combiner_take_effects(
+        lp: &mut crate::game::ClientTurn,
         game: &mut Self::Game<'_>,
         kind: stations_common::Kind,
         pos: [i32; 3],
@@ -23,18 +25,27 @@ impl SideOps for crate::game::client_side::ClientState {
         game.client_combiner_take_effects(kind, pos, level_change)
     }
     fn side_move_local_player(
+        lp: &mut crate::game::ClientTurn,
         game: &mut Self::Game<'_>,
         mover: MoverType,
         movement: Vec3,
         auto_jump: bool,
     ) -> Result<Option<Vec3>> {
-        game.client_move_local_player(mover, movement, auto_jump)
+        game.client_move_local_player(lp, mover, movement, auto_jump)
     }
-    fn side_push_piston_entities(game: &mut Self::Game<'_>, pushes: Vec<piston_push::Push>) {
-        game.client_push_piston_entities(pushes)
+    fn side_push_piston_entities(
+        lp: &mut crate::game::ClientTurn,
+        game: &mut Self::Game<'_>,
+        pushes: Vec<piston_push::Push>,
+    ) {
+        game.client_push_piston_entities(lp, pushes)
     }
-    fn side_carry_pass(game: &mut Self::Game<'_>, start: &Prepared) {
-        game.client_carry_pass(start)
+    fn side_carry_pass(
+        lp: &mut crate::game::ClientTurn,
+        game: &mut Self::Game<'_>,
+        start: &Prepared,
+    ) {
+        game.client_carry_pass(lp, start)
     }
 }
 use sunrise_core::geometry::Vec3;

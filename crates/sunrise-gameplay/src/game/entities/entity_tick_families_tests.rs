@@ -8,11 +8,91 @@ use std::sync::{Arc, Mutex};
 use sunrise_core::{geometry::Vec3, position::ChunkPos};
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
 use sunrise_sim::entities::ArmorStand;
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase},
+    cold::ColdBase,
+    entity_store::FamilyBody,
+    key::EntityKey,
+};
 use sunrise_sim::thrown_trident::ThrownTrident;
 
 const AT: Vec3 = Vec3::new(4.5, 64.0, 4.5);
 const STAND: u32 = 71;
 const TRIDENT: u32 = 72;
+
+fn ids(
+    lp: &crate::game::server_side::ServerTurn,
+    keys: impl Iterator<Item = EntityKey>,
+) -> Vec<u32> {
+    keys.map(|key| lp.common.lv.store.base(key).unwrap().id.get())
+        .collect()
+}
+
+fn admit(
+    game: &mut ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+    id: u32,
+    kind: &str,
+    bounds: sunrise_core::geometry::Aabb,
+    insert: impl FnOnce(&mut sunrise_gameplay_common::game::resident_state::LevelBodies, EntityKey),
+) {
+    let kind = mod_api::__private::resolved_entity_type_key(kind).unwrap();
+    let base = EntityBase::new(
+        mod_api::EntityId::new(id).unwrap(),
+        kind,
+        [0, 0, 0, id as i32],
+        AT,
+        DEFAULT_MAX_AIR,
+    );
+    crate::game::server_side::entity_io::admit_loaded_body(
+        game,
+        lp,
+        base,
+        ColdBase::new(),
+        bounds,
+        FamilyBody::for_kind(kind),
+        &[],
+        true,
+        insert,
+    )
+    .unwrap();
+}
+
+fn admit_stand(game: &mut ServerGame<'_>, lp: &mut crate::game::server_side::ServerTurn, id: u32) {
+    let stand = ArmorStand::new(AT, 0.0);
+    let bounds = stand.bounds_at(AT);
+    admit(
+        game,
+        lp,
+        id,
+        "minecraft:armor_stand",
+        bounds,
+        |bodies, key| {
+            bodies.armor_stands.insert(key, stand);
+        },
+    );
+}
+
+fn admit_trident(
+    game: &mut ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+    id: u32,
+) {
+    let trident = ThrownTrident::remote(AT, 0.0, 0.0);
+    let bounds = trident.bounds_at(AT);
+    admit(game, lp, id, "minecraft:trident", bounds, |bodies, key| {
+        bodies.tridents.insert(key, trident);
+    });
+}
+
+fn stand_ticks(lp: &crate::game::server_side::ServerTurn) -> u32 {
+    let (key, _) = lp.common.lv.bodies.armor_stands.iter().next().unwrap();
+    lp.common.lv.store.base(key).unwrap().tick_count
+}
+
+fn first_trident_age(lp: &crate::game::server_side::ServerTurn) -> u32 {
+    lp.common.lv.bodies.tridents.iter().next().unwrap().1.age
+}
 
 /// What the listener heard, in order: the phase, the entity and its type.
 type Heard = Arc<Mutex<Vec<(&'static str, u32, String)>>>;
@@ -64,7 +144,15 @@ impl Hooks for Listen {
     }
 }
 
-fn with_families(test: impl FnOnce(&mut ServerGame<'_>, &Heard, &Cancel, &Discard)) {
+fn with_families(
+    test: impl FnOnce(
+        &mut ServerGame<'_>,
+        &mut crate::game::server_side::ServerTurn,
+        &Heard,
+        &Cancel,
+        &Discard,
+    ),
+) {
     let heard = Heard::default();
     let cancel = Cancel::default();
     let discard = Discard::default();
@@ -77,30 +165,39 @@ fn with_families(test: impl FnOnce(&mut ServerGame<'_>, &Heard, &Cancel, &Discar
     mod_platform::testing::with_mods(Arc::from([entry]), || {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
-            prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
-            game.build_registries();
-            assert!(game.as_console(|g| g.run_command("forceload add 0 0")));
-            game.sync_tick_chunks();
-            assert!(game.entity_ticking_area()(4, 4));
-            game.server.next_entity = 100;
-            assert!(game.as_console(|g| {
-                g.run_command("summon minecraft:item_frame 8 100 8 {Facing:3b}")
-                    && g.run_command("summon minecraft:glow_item_frame 10 100 8 {Facing:3b}")
-                    && g.run_command("summon minecraft:painting 12 100 8 {facing:0b}")
-            }));
-            game.entities
-                .armor_stands
-                .push(ArmorStand::new(STAND, AT, 0.0));
-            game.entities
-                .tridents
-                .push(ThrownTrident::remote(TRIDENT, AT, 0.0, 0.0));
-            test(game, &heard, &cancel, &discard);
+            game.with_turn(|game, lp| {
+                prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
+                game.build_registries();
+                assert!(game.as_console(lp, |g, lp| g.run_command(lp, "forceload add 0 0")));
+                game.sync_tick_chunks(lp);
+                assert!(game.entity_ticking_area(lp)(4, 4));
+                game.server.next_entity = 100;
+                assert!(game.as_console(lp, |g, lp| {
+                    g.run_command(lp, "summon minecraft:item_frame 8 100 8 {Facing:3b}")
+                        && g.run_command(
+                            lp,
+                            "summon minecraft:glow_item_frame 10 100 8 {Facing:3b}",
+                        )
+                        && g.run_command(lp, "summon minecraft:painting 12 100 8 {facing:0b}")
+                }));
+                admit_stand(game, lp, STAND);
+                admit_trident(game, lp, TRIDENT);
+                test(game, lp, &heard, &cancel, &discard);
+            });
         });
     });
 }
 
 fn heard(heard: &Heard) -> Vec<(&'static str, u32, String)> {
     std::mem::take(&mut *heard.lock().unwrap())
+}
+
+/// What the listener heard of the entities in `wanted`, in order.
+fn heard_of(heard_list: &Heard, wanted: &[u32]) -> Vec<(&'static str, u32, String)> {
+    heard(heard_list)
+        .into_iter()
+        .filter(|(_, id, _)| wanted.contains(id))
+        .collect()
 }
 
 fn told(id: u32, kind: &str) -> [(&'static str, u32, String); 2] {
@@ -110,88 +207,112 @@ fn told(id: u32, kind: &str) -> [(&'static str, u32, String); 2] {
 #[test]
 #[ignore = "daily"]
 fn item_and_glow_item_frames_are_told_their_tick() {
-    with_families(|game, listened, _, _| {
-        assert_eq!(game.entities.item_frames.len(), 2);
+    with_families(|game, lp, listened, _, _| {
+        assert_eq!(lp.common.lv.bodies.item_frames.iter().len(), 2);
         // Summoned in this order: the item frame, then the glow item frame.
-        let (frame, glow) = (
-            game.entities.item_frames[0].id,
-            game.entities.item_frames[1].id,
+        let frames = ids(
+            lp,
+            lp.common.lv.bodies.item_frames.iter().map(|(key, _)| key),
         );
+        let (frame, glow) = (frames[0], frames[1]);
         heard(listened);
-        game.tick_item_frames();
+        game.tick_entities_walk(lp, true).unwrap();
         let expected = [
             told(frame, "minecraft:item_frame"),
             told(glow, "minecraft:glow_item_frame"),
         ]
         .concat();
-        assert_eq!(heard(listened), expected);
-        assert!(game.entities.item_frames.iter().all(|f| f.ticks == 1));
+        assert_eq!(heard_of(listened, &frames), expected);
+        assert!(
+            lp.common
+                .lv
+                .bodies
+                .item_frames
+                .iter()
+                .all(|(_, f)| f.ticks == 1)
+        );
     });
 }
 
 #[test]
 #[ignore = "daily"]
 fn a_painting_is_told_its_tick() {
-    with_families(|game, listened, _, _| {
-        let id = game.entities.paintings[0].id;
+    with_families(|game, lp, listened, _, _| {
+        let id = ids(lp, lp.common.lv.bodies.paintings.iter().map(|(key, _)| key))[0];
         heard(listened);
-        game.tick_paintings();
-        assert_eq!(heard(listened), told(id, "minecraft:painting"));
-        assert_eq!(game.entities.paintings[0].ticks, 1);
+        game.tick_entities_walk(lp, true).unwrap();
+        assert_eq!(heard_of(listened, &[id]), told(id, "minecraft:painting"));
+        assert_eq!(
+            lp.common.lv.bodies.paintings.iter().next().unwrap().1.ticks,
+            1
+        );
     });
 }
 
 #[test]
 #[ignore = "daily"]
 fn an_armor_stand_is_told_its_tick() {
-    with_families(|game, listened, _, _| {
+    with_families(|game, lp, listened, _, _| {
         heard(listened);
-        game.tick_armor_stands().unwrap();
-        assert_eq!(heard(listened), told(STAND, "minecraft:armor_stand"));
-        assert_eq!(game.entities.armor_stands[0].tick_count, 1);
+        game.tick_entities_walk(lp, true).unwrap();
+        assert_eq!(
+            heard_of(listened, &[STAND]),
+            told(STAND, "minecraft:armor_stand")
+        );
+        assert_eq!(stand_ticks(lp), 1);
     });
 }
 
 #[test]
 #[ignore = "daily"]
 fn a_thrown_trident_is_told_its_tick() {
-    with_families(|game, listened, _, _| {
-        let age = game.entities.tridents[0].age;
+    with_families(|game, lp, listened, _, _| {
+        let age = first_trident_age(lp);
         heard(listened);
-        game.tick_tridents();
-        assert_eq!(heard(listened), told(TRIDENT, "minecraft:trident"));
-        assert_eq!(game.entities.tridents[0].age, age + 1);
+        game.tick_entities_walk(lp, true).unwrap();
+        assert_eq!(
+            heard_of(listened, &[TRIDENT]),
+            told(TRIDENT, "minecraft:trident")
+        );
+        assert_eq!(first_trident_age(lp), age + 1);
     });
 }
 
 #[test]
 #[ignore = "daily"]
 fn a_canceled_pre_skips_the_tick_and_the_post_of_each_family() {
-    with_families(|game, listened, cancel, _| {
-        let frames = game
-            .entities
-            .item_frames
+    with_families(|game, lp, listened, cancel, _| {
+        let frames = ids(
+            lp,
+            lp.common.lv.bodies.item_frames.iter().map(|(key, _)| key),
+        );
+        let painting = ids(lp, lp.common.lv.bodies.paintings.iter().map(|(key, _)| key))[0];
+        let age = first_trident_age(lp);
+        let cancelled: Vec<u32> = frames
             .iter()
-            .map(|f| f.id)
-            .collect::<Vec<_>>();
-        let painting = game.entities.paintings[0].id;
-        let age = game.entities.tridents[0].age;
-        cancel
-            .lock()
-            .unwrap()
-            .extend(frames.iter().copied().chain([painting, STAND, TRIDENT]));
+            .copied()
+            .chain([painting, STAND, TRIDENT])
+            .collect();
+        cancel.lock().unwrap().extend(cancelled.iter().copied());
         heard(listened);
-        game.tick_item_frames();
-        game.tick_paintings();
-        game.tick_armor_stands().unwrap();
-        game.tick_tridents();
-        let phases = heard(listened);
+        game.tick_entities_walk(lp, true).unwrap();
+        let phases = heard_of(listened, &cancelled);
         assert_eq!(phases.len(), frames.len() + 3);
         assert!(phases.iter().all(|(phase, _, _)| *phase == "pre"));
-        assert!(game.entities.item_frames.iter().all(|f| f.ticks == 0));
-        assert_eq!(game.entities.paintings[0].ticks, 0);
-        assert_eq!(game.entities.armor_stands[0].tick_count, 0);
-        assert_eq!(game.entities.tridents[0].age, age);
+        assert!(
+            lp.common
+                .lv
+                .bodies
+                .item_frames
+                .iter()
+                .all(|(_, f)| f.ticks == 0)
+        );
+        assert_eq!(
+            lp.common.lv.bodies.paintings.iter().next().unwrap().1.ticks,
+            0
+        );
+        assert_eq!(stand_ticks(lp), 0);
+        assert_eq!(first_trident_age(lp), age);
     });
 }
 
@@ -203,49 +324,30 @@ fn times(phases: &[(&'static str, u32, String)], phase: &str, id: u32) -> usize 
         .count()
 }
 
-/// The first of three entities is discarded by the listener when told its Post: the tick does not
-/// panic, and the other two are each told their Pre and their Post once.
+/// The first of three entities per family is discarded in its Post; the others are still told once each.
 #[test]
 #[ignore = "daily"]
 fn discarding_the_first_in_its_post_spares_the_other_frames_paintings_and_tridents() {
-    with_families(|game, listened, _, discard| {
-        assert!(game.as_console(|g| {
-            g.run_command("summon minecraft:item_frame 6 102 8 {Facing:3b}")
-                && g.run_command("summon minecraft:painting 6 100 8 {facing:0b}")
-                && g.run_command("summon minecraft:painting 2 100 8 {facing:0b}")
+    with_families(|game, lp, listened, _, discard| {
+        assert!(game.as_console(lp, |g, lp| {
+            g.run_command(lp, "summon minecraft:item_frame 6 102 8 {Facing:3b}")
+                && g.run_command(lp, "summon minecraft:painting 6 100 8 {facing:0b}")
+                && g.run_command(lp, "summon minecraft:painting 2 100 8 {facing:0b}")
         }));
-        game.entities
-            .tridents
-            .push(ThrownTrident::remote(TRIDENT + 1, AT, 0.0, 0.0));
-        game.entities
-            .tridents
-            .push(ThrownTrident::remote(TRIDENT + 2, AT, 0.0, 0.0));
-        let frames = game
-            .entities
-            .item_frames
-            .iter()
-            .map(|f| f.id)
-            .collect::<Vec<_>>();
-        let paintings = game
-            .entities
-            .paintings
-            .iter()
-            .map(|p| p.id)
-            .collect::<Vec<_>>();
-        let tridents = game
-            .entities
-            .tridents
-            .iter()
-            .map(|t| t.core.id)
-            .collect::<Vec<_>>();
+        admit_trident(game, lp, TRIDENT + 1);
+        admit_trident(game, lp, TRIDENT + 2);
+        let frames = ids(
+            lp,
+            lp.common.lv.bodies.item_frames.iter().map(|(key, _)| key),
+        );
+        let paintings = ids(lp, lp.common.lv.bodies.paintings.iter().map(|(key, _)| key));
+        let tridents = ids(lp, lp.common.lv.bodies.tridents.iter().map(|(key, _)| key));
         for family in [&frames, &paintings, &tridents] {
             assert_eq!(family.len(), 3);
             discard.lock().unwrap().push(family[0]);
         }
         heard(listened);
-        game.tick_item_frames();
-        game.tick_paintings();
-        game.tick_tridents();
+        game.tick_entities_walk(lp, true).unwrap();
         let phases = heard(listened);
         for family in [&frames, &paintings, &tridents] {
             for &id in &family[1..] {

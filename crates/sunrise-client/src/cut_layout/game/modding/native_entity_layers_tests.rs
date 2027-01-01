@@ -19,7 +19,8 @@ use sunrise_client::mesher::Vertex;
 use sunrise_client_gameplay::game::native_entity_layers::{LayerRegistration, StockLayerContext};
 use sunrise_client_gameplay::game::native_entity_renderers::RegisteredEntityRenderer;
 use sunrise_gameplay_common::game::entity_type_rows::EntityTypeRows;
-use sunrise_sim::mobs::Mob;
+use sunrise_sim::mobs::{Mob, MobSyncedWork};
+use sunrise_sim::store::occupant::ClientOccupant;
 
 /// A load's entity types: a boat, a zombie, an armour stand, the ender dragon, the player and a mod's
 /// living type.
@@ -403,24 +404,68 @@ fn mob(game: &sunrise_client_gameplay::game::ClientGame<'_>, kind: &str, slim: b
     } else {
         game.res.mob_types().get(kind).unwrap().clone()
     };
-    let at = sunrise_core::geometry::Vec3::new(FEET[0], FEET[1], FEET[2]);
-    let mut mob = Mob::new(90, kind, at, 0.0);
+    let mut mob = Mob::new(kind, 0.0);
     mob.slim = slim;
     mob
+}
+
+/// The wire id the scene's entity is drawn under.
+const WIRE: u32 = 90;
+
+/// The pose of `mob` standing at [`FEET`].
+fn pose_of(mob: &Mob) -> sunrise_client_gameplay::game::client_side::replicas::OwnedPose {
+    let at = sunrise_core::geometry::Vec3::new(FEET[0], FEET[1], FEET[2]);
+    sunrise_client_gameplay::game::client_side::replicas::OwnedPose {
+        pos: at,
+        old_pos: at,
+        yaw: 0.0,
+        old_yaw: 0.0,
+        pitch: 0.0,
+        old_pitch: 0.0,
+        head_yaw: 0.0,
+        old_head_yaw: 0.0,
+        eye_height: mob.eye_height() as f32,
+        kind: mob.kind.type_key,
+    }
 }
 
 /// The mods' layers one frame draws over a mob of `kind` (a player of the slim model when
 /// `slim`).
 fn layer_frame(
-    game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     kind: &str,
     slim: bool,
 ) -> Vec<Vertex> {
+    game.spawn_entity(lp, WIRE as i32, kind, FEET, [0.0; 3]);
     let mut out = Vec::new();
     let mob = mob(game, kind, slim);
+    let key = game
+        .client
+        .replicas
+        .key_by_wire(mod_api::EntityId::new(WIRE).unwrap())
+        .unwrap();
+    let base = game.client.replica_store.base(key).unwrap();
+    let synced = sunrise_sim::mobs::mob_synced_ref(&game.client.replica_store, key).unwrap();
     let layers = game.mod_layers(&mob);
     let ctx = StockLayerContext::none(1.0, CAMERA, LIGHT);
-    game.mod_layer_geometry(&mob, None, None, layers, &ctx, 1.0, CAMERA, LIGHT, &mut out);
+    game.mod_layer_geometry(
+        lp,
+        &mob,
+        base,
+        game.client.replicas.old_living(key).unwrap(),
+        synced,
+        WIRE,
+        &pose_of(&mob),
+        None,
+        None,
+        layers,
+        &ctx,
+        1.0,
+        CAMERA,
+        LIGHT,
+        &mut out,
+    );
     out
 }
 
@@ -510,7 +555,9 @@ fn in_scene(
     .into();
     mod_platform::testing::with_mods(mods, || {
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            game.resolve_entity_renderers();
+            game.with_here(|game, lp| {
+                game.resolve_entity_renderers(lp);
+            });
             check(game, &scene);
         });
     });
@@ -522,17 +569,19 @@ fn a_living_type_draws_its_layers_in_the_order_they_were_added() {
     in_scene(
         "a_living_type_draws_its_layers_in_the_order_they_were_added",
         |game, scene| {
-            let zombie = layer_frame(game, "minecraft:zombie", false);
-            assert_eq!(
-                quads(&zombie),
-                [100.0, 200.0],
-                "the first mod's, then the second's"
-            );
-            assert_eq!((scene.zombie.calls(), scene.second.calls()), (1, 1));
-            assert!(
-                layer_frame(game, "minecraft:cow", false).is_empty(),
-                "a type with none"
-            );
+            game.with_here(|game, lp| {
+                let zombie = layer_frame(game, lp, "minecraft:zombie", false);
+                assert_eq!(
+                    quads(&zombie),
+                    [100.0, 200.0],
+                    "the first mod's, then the second's"
+                );
+                assert_eq!((scene.zombie.calls(), scene.second.calls()), (1, 1));
+                assert!(
+                    layer_frame(game, lp, "minecraft:cow", false).is_empty(),
+                    "a type with none"
+                );
+            });
         },
     );
 }
@@ -569,17 +618,22 @@ fn a_mob_looks_up_only_its_own_types_or_models_layers() {
 #[ignore = "daily"]
 fn a_player_draws_the_layers_of_its_model() {
     in_scene("a_player_draws_the_layers_of_its_model", |game, scene| {
-        assert_eq!(
-            quads(&layer_frame(game, "minecraft:player", false)),
-            [300.0]
-        );
-        assert_eq!(quads(&layer_frame(game, "minecraft:player", true)), [400.0]);
-        assert_eq!((scene.wide.calls(), scene.slim.calls()), (1, 1));
-        assert_eq!(
-            scene.zombie.calls(),
-            0,
-            "the zombie's layers are not a player's"
-        );
+        game.with_here(|game, lp| {
+            assert_eq!(
+                quads(&layer_frame(game, lp, "minecraft:player", false)),
+                [300.0]
+            );
+            assert_eq!(
+                quads(&layer_frame(game, lp, "minecraft:player", true)),
+                [400.0]
+            );
+            assert_eq!((scene.wide.calls(), scene.slim.calls()), (1, 1));
+            assert_eq!(
+                scene.zombie.calls(),
+                0,
+                "the zombie's layers are not a player's"
+            );
+        });
     });
 }
 
@@ -589,59 +643,91 @@ fn this_windows_player_is_told_its_own_entity_id() {
     in_scene(
         "this_windows_player_is_told_its_own_entity_id",
         |game, scene| {
-            // This window's own entity id, as the server gave it.
-            match game.client.remote.as_mut() {
-                Some(remote) => remote.entity_id = 4321,
-                None => {
-                    let at = sunrise_core::geometry::Vec3::ZERO;
-                    let mut player = sunrise_sim::motion::PlayerMotion::new(game.motion, at);
-                    player.entity_id = 4321;
-                    game.player = Some(player);
+            game.with_here(|game, lp| {
+                // This window's own entity id, as the server gave it.
+                match game.client.remote.as_mut() {
+                    Some(remote) => remote.entity_id = 4321,
+                    None => {
+                        let at = sunrise_core::geometry::Vec3::ZERO;
+                        let mut player = sunrise_sim::motion::PlayerMotion::new(game.motion, at);
+                        player.entity_id = 4321;
+                        lp.common.pl.player.set_live(player);
+                    }
                 }
-            }
-            let own = u32::try_from(game.own_entity_id()).unwrap();
-            assert_eq!(own, 4321);
-            // Drawn from a model made for the frame, with id 0, as `tick_player_model` makes it.
-            let mut model = mob(game, "minecraft:player", false);
-            model.core.id = 0;
-            let who = sunrise_client_gameplay::game::native_mob_draw::PlayerRender {
-                name: "own",
-                local: true,
-            };
-            let layers = game.mod_layers(&model);
-            let mut out = Vec::new();
-            let ctx = StockLayerContext::none(1.0, CAMERA, LIGHT);
-            game.mod_layer_geometry(
-                &model,
-                Some(who),
-                None,
-                layers,
-                &ctx,
-                1.0,
-                CAMERA,
-                LIGHT,
-                &mut out,
-            );
-            assert_eq!(scene.wide.id.load(Ordering::Relaxed), own);
-            // Another player keeps its own mob's id.
-            let other = mob(game, "minecraft:player", false);
-            let layers = game.mod_layers(&other);
-            let who = sunrise_client_gameplay::game::native_mob_draw::PlayerRender {
-                name: "other",
-                local: false,
-            };
-            game.mod_layer_geometry(
-                &other,
-                Some(who),
-                None,
-                layers,
-                &ctx,
-                1.0,
-                CAMERA,
-                LIGHT,
-                &mut out,
-            );
-            assert_eq!(scene.wide.id.load(Ordering::Relaxed), 90);
+                let own = u32::try_from(game.own_entity_id(lp)).unwrap();
+                assert_eq!(own, 4321);
+                game.spawn_entity(lp, own as i32, "minecraft:player", FEET, [0.0; 3]);
+                game.spawn_entity(lp, WIRE as i32, "minecraft:player", FEET, [0.0; 3]);
+                // Drawn from a model made for the frame, with wire id 0, as `tick_player_model` makes it.
+                let model = mob(game, "minecraft:player", false);
+                let who = sunrise_client_gameplay::game::native_mob_draw::PlayerRender {
+                    name: "own",
+                    local: true,
+                };
+                let layers = game.mod_layers(&model);
+                let own_key = game
+                    .client
+                    .replicas
+                    .key_by_wire(mod_api::EntityId::new(own).unwrap())
+                    .unwrap();
+                let own_base = game.client.replica_store.base(own_key).unwrap();
+                let own_synced =
+                    sunrise_sim::mobs::mob_synced_ref(&game.client.replica_store, own_key).unwrap();
+                let mut out = Vec::new();
+                let ctx = StockLayerContext::none(1.0, CAMERA, LIGHT);
+                game.mod_layer_geometry(
+                    lp,
+                    &model,
+                    own_base,
+                    game.client.replicas.old_living(own_key).unwrap(),
+                    own_synced,
+                    0,
+                    &pose_of(&model),
+                    Some(who),
+                    None,
+                    layers,
+                    &ctx,
+                    1.0,
+                    CAMERA,
+                    LIGHT,
+                    &mut out,
+                );
+                assert_eq!(scene.wide.id.load(Ordering::Relaxed), own);
+                // Another player keeps its own mob's id.
+                let other = mob(game, "minecraft:player", false);
+                let layers = game.mod_layers(&other);
+                let who = sunrise_client_gameplay::game::native_mob_draw::PlayerRender {
+                    name: "other",
+                    local: false,
+                };
+                let other_key = game
+                    .client
+                    .replicas
+                    .key_by_wire(mod_api::EntityId::new(WIRE).unwrap())
+                    .unwrap();
+                let other_base = game.client.replica_store.base(other_key).unwrap();
+                let other_synced =
+                    sunrise_sim::mobs::mob_synced_ref(&game.client.replica_store, other_key)
+                        .unwrap();
+                game.mod_layer_geometry(
+                    lp,
+                    &other,
+                    other_base,
+                    game.client.replicas.old_living(other_key).unwrap(),
+                    other_synced,
+                    WIRE,
+                    &pose_of(&other),
+                    Some(who),
+                    None,
+                    layers,
+                    &ctx,
+                    1.0,
+                    CAMERA,
+                    LIGHT,
+                    &mut out,
+                );
+                assert_eq!(scene.wide.id.load(Ordering::Relaxed), WIRE);
+            });
         },
     );
 }
@@ -652,29 +738,36 @@ fn a_failing_layer_skips_only_that_frame_and_stays_active() {
     in_scene(
         "a_failing_layer_skips_only_that_frame_and_stays_active",
         |game, scene| {
-            let _ = mod_api::__private::take_hook_panics();
-            assert!(
-                layer_frame(game, "minecraft:pig", false).is_empty(),
-                "the failing frame drops only its own geometry"
-            );
-            assert_eq!(scene.pig.calls(), 1);
-            assert!(
-                mod_api::__private::take_hook_panics().is_empty(),
-                "an Err return never queues a panic notice"
-            );
-            assert_eq!(
-                quads(&layer_frame(game, "minecraft:pig", false)),
-                [500.0],
-                "the next frame asks the layer again without waiting for reload"
-            );
-            assert_eq!(scene.pig.calls(), 2);
-            sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(game);
-            assert_eq!(quads(&layer_frame(game, "minecraft:pig", false)), [500.0]);
-            assert_eq!(
-                scene.pig.calls(),
-                3,
-                "the reload replaced and kept it active"
-            );
+            game.with_here(|game, lp| {
+                let _ = mod_api::__private::take_hook_panics();
+                assert!(
+                    layer_frame(game, lp, "minecraft:pig", false).is_empty(),
+                    "the failing frame drops only its own geometry"
+                );
+                assert_eq!(scene.pig.calls(), 1);
+                assert!(
+                    mod_api::__private::take_hook_panics().is_empty(),
+                    "an Err return never queues a panic notice"
+                );
+                assert_eq!(
+                    quads(&layer_frame(game, lp, "minecraft:pig", false)),
+                    [500.0],
+                    "the next frame asks the layer again without waiting for reload"
+                );
+                assert_eq!(scene.pig.calls(), 2);
+                sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(
+                    game, lp,
+                );
+                assert_eq!(
+                    quads(&layer_frame(game, lp, "minecraft:pig", false)),
+                    [500.0]
+                );
+                assert_eq!(
+                    scene.pig.calls(),
+                    3,
+                    "the reload replaced and kept it active"
+                );
+            });
         },
     );
 }
@@ -685,9 +778,10 @@ fn a_panicking_layer_stays_disabled_across_reload_without_affecting_siblings() {
     in_scene(
         "a_panicking_layer_stays_disabled_across_reload_without_affecting_siblings",
         |game, scene| {
+            game.with_here(|game, lp| {
             let _ = mod_api::__private::take_hook_panics();
             assert_eq!(
-                quads(&layer_frame(game, "minecraft:sheep", false)),
+                quads(&layer_frame(game, lp, "minecraft:sheep", false)),
                 [650.0, 700.0],
                 "the panicking layer rolls back while siblings from the same and other mods draw"
             );
@@ -706,7 +800,7 @@ fn a_panicking_layer_stays_disabled_across_reload_without_affecting_siblings() {
             );
 
             assert_eq!(
-                quads(&layer_frame(game, "minecraft:sheep", false)),
+                quads(&layer_frame(game, lp, "minecraft:sheep", false)),
                 [650.0, 700.0],
                 "disabled on subsequent frames while siblings continue"
             );
@@ -719,9 +813,9 @@ fn a_panicking_layer_stays_disabled_across_reload_without_affecting_siblings() {
 
             // The same callbacks now take each other's slots on the sheep renderer.
             scene.first_layers.lock().unwrap().swap(0, 1);
-            sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(game);
+            sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(game, lp);
             assert_eq!(
-                quads(&layer_frame(game, "minecraft:sheep", false)),
+                quads(&layer_frame(game, lp, "minecraft:sheep", false)),
                 [650.0, 700.0],
                 "the healthy layer takes the old slot without inheriting poison"
             );
@@ -738,15 +832,16 @@ fn a_panicking_layer_stays_disabled_across_reload_without_affecting_siblings() {
 
             let replacement = Raised::new(625.0);
             scene.first_layers.lock().unwrap()[1].1 = replacement.clone();
-            sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(game);
+            sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(game, lp);
             assert_eq!(
-                quads(&layer_frame(game, "minecraft:sheep", false)),
+                quads(&layer_frame(game, lp, "minecraft:sheep", false)),
                 [650.0, 625.0, 700.0],
                 "a fresh callback in the disabled one's slot draws in registration order"
             );
             assert_eq!(replacement.calls(), 1);
             assert_eq!(scene.sheep_panic.calls(), 1);
             assert!(mod_api::__private::take_hook_panics().is_empty());
+        });
         },
     );
 }
@@ -770,15 +865,50 @@ fn vertex_keys(verts: &[Vertex]) -> Vec<VertexKey> {
         .collect()
 }
 
+/// A mob of `kind` to draw as the replica `wire`.
+struct Placed {
+    wire: u32,
+    kind: &'static str,
+    mob: Mob,
+    synced: Option<Box<dyn FnOnce(&mut MobSyncedWork)>>,
+}
+
 fn draw_single_mob(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
-    mob: Mob,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    placed: Placed,
 ) -> Vec<Vertex> {
-    game.entities.mobs.clear();
-    game.entities.mobs.push(mob);
-    game.prepare_entity_culling();
+    lp.common.lv.bodies.mobs = Default::default();
+    game.spawn_entity(lp, placed.wire as i32, placed.kind, FEET, [0.0; 3]);
+    let key = game
+        .client
+        .replicas
+        .key_by_wire_i32(placed.wire as i32)
+        .unwrap();
+    lp.common.lv.bodies.mobs.insert(key, placed.mob);
+    if let Some(write) = placed.synced {
+        let store = &game.client.replica_store;
+        let mut work = MobSyncedWork::lend(
+            store.base(key).unwrap(),
+            store.cold(key).unwrap(),
+            store.body(key).unwrap(),
+        )
+        .unwrap();
+        write(&mut work);
+        let base = *game.client.replica_store.base(key).unwrap();
+        let mut edit = game.client.replica_store.edit();
+        if let Some(mut synced) = edit.synced(ClientOccupant(key)) {
+            work.write_back(
+                lp.common.lv.bodies.mobs.get(key).unwrap(),
+                &base,
+                &mut synced,
+            );
+        }
+        edit.commit();
+    }
+    game.prepare_entity_culling(lp);
     let mut out = Vec::new();
-    game.mob_geometry(CAMERA, 1.0, &mut out);
+    game.mob_geometry(lp, CAMERA, 1.0, &mut out);
     out
 }
 
@@ -804,10 +934,9 @@ fn wide_player(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
     id: u32,
     chestplate: bool,
-) -> Mob {
+) -> Placed {
     let kind = game.client_res().player_type().clone().unwrap();
-    let at = sunrise_core::geometry::Vec3::new(FEET[0], FEET[1], FEET[2]);
-    let mut m = Mob::new(id, kind, at, 0.0);
+    let mut m = Mob::new(kind, 0.0);
     m.slim = false;
     if chestplate {
         m.extra.set_slot_stack(
@@ -818,7 +947,12 @@ fn wide_player(
             )),
         );
     }
-    m
+    Placed {
+        wire: id,
+        kind: "minecraft:player",
+        mob: m,
+        synced: None,
+    }
 }
 
 #[test]
@@ -827,90 +961,98 @@ fn hiding_snow_golem_head_removes_the_carved_pumpkin_and_lists_it() {
     in_child(
         "hiding_snow_golem_head_removes_the_carved_pumpkin_and_lists_it",
         |game| {
-            let snow_golem = |game: &sunrise_client_gameplay::game::ClientGame<'_>,
-                              sheared: bool| {
-                let mut m = mob(game, "minecraft:snow_golem", false);
-                m.extra.sheared = sheared;
-                m
-            };
-            let with_pumpkin = draw_single_mob(game, snow_golem(game, false));
-            let sheared_only = draw_single_mob(game, snow_golem(game, true));
-            assert!(
-                with_pumpkin.len() > sheared_only.len(),
-                "unsheared snow golem draws its carved pumpkin"
-            );
-
-            #[derive(Default)]
-            struct Observed {
-                snow_golem: Vec<StockLayer>,
-                zombie: Vec<StockLayer>,
-                horse: Vec<StockLayer>,
-                player_wide: Vec<StockLayer>,
-            }
-            struct HidePumpkin(Arc<Mutex<Observed>>);
-            #[mod_api::__subscriptions]
-            impl Hooks for HidePumpkin {
-                fn register_entity_layers(
-                    &self,
-                    _: &RegistrationContext,
-                    event: &mut RegisterEntityLayersEvent<'_>,
-                ) {
-                    let mut obs = self.0.lock().unwrap();
-                    obs.snow_golem = event
-                        .layers
-                        .stock_layers(&LayerTarget::Entity("minecraft:snow_golem".into()))
-                        .to_vec();
-                    obs.zombie = event
-                        .layers
-                        .stock_layers(&LayerTarget::Entity("minecraft:zombie".into()))
-                        .to_vec();
-                    obs.horse = event
-                        .layers
-                        .stock_layers(&LayerTarget::Entity("minecraft:horse".into()))
-                        .to_vec();
-                    obs.player_wide = event
-                        .layers
-                        .stock_layers(&LayerTarget::Player(PlayerModel::Wide))
-                        .to_vec();
-                    event
-                        .layers
-                        .hide(
-                            LayerTarget::Entity("minecraft:snow_golem".into()),
-                            StockLayer::SnowGolemHead,
-                        )
-                        .unwrap();
-                }
-            }
-            let observed = Arc::new(Mutex::new(Observed::default()));
-            let mods = vec![mod_api::ModEntry::new(
-                "hide_pumpkin",
-                Box::new(HidePumpkin(observed.clone())),
-            )]
-            .into();
-            mod_platform::testing::with_mods(mods, || {
-                game.resolve_entity_renderers();
-                let obs = observed.lock().unwrap();
-                assert!(obs.snow_golem.contains(&StockLayer::SnowGolemHead));
-                assert!(!obs.zombie.contains(&StockLayer::SnowGolemHead));
-                assert!(obs.zombie.contains(&StockLayer::Armor(
-                    ArmorLayerSlot::Chest,
-                    ArmorLayerPass::Base
-                )));
-                assert!(obs.zombie.contains(&StockLayer::HeldItem(Hand::Main)));
-                assert!(obs.zombie.contains(&StockLayer::CustomHead));
-                assert!(obs.horse.is_empty());
-                assert!(obs.player_wide.contains(&StockLayer::Cape));
-                assert!(obs.player_wide.contains(&StockLayer::Wings));
-                assert!(obs.player_wide.contains(&StockLayer::Arrow));
-                assert!(obs.player_wide.contains(&StockLayer::BeeStinger));
-                drop(obs);
-
-                let hidden_pumpkin = draw_single_mob(game, snow_golem(game, false));
-                assert_eq!(
-                    vertex_keys(&hidden_pumpkin),
-                    vertex_keys(&sheared_only),
-                    "hiding SnowGolemHead removes only the carved pumpkin"
+            game.with_here(|game, lp| {
+                let snow_golem = |game: &sunrise_client_gameplay::game::ClientGame<'_>,
+                                  sheared: bool| {
+                    let m = mob(game, "minecraft:snow_golem", false);
+                    Placed {
+                        wire: WIRE,
+                        kind: "minecraft:snow_golem",
+                        mob: m,
+                        synced: Some(Box::new(move |w: &mut MobSyncedWork| {
+                            w.species_mut().unwrap().set_sheared(sheared);
+                        })),
+                    }
+                };
+                let with_pumpkin = draw_single_mob(game, lp, snow_golem(game, false));
+                let sheared_only = draw_single_mob(game, lp, snow_golem(game, true));
+                assert!(
+                    with_pumpkin.len() > sheared_only.len(),
+                    "unsheared snow golem draws its carved pumpkin"
                 );
+
+                #[derive(Default)]
+                struct Observed {
+                    snow_golem: Vec<StockLayer>,
+                    zombie: Vec<StockLayer>,
+                    horse: Vec<StockLayer>,
+                    player_wide: Vec<StockLayer>,
+                }
+                struct HidePumpkin(Arc<Mutex<Observed>>);
+                #[mod_api::__subscriptions]
+                impl Hooks for HidePumpkin {
+                    fn register_entity_layers(
+                        &self,
+                        _: &RegistrationContext,
+                        event: &mut RegisterEntityLayersEvent<'_>,
+                    ) {
+                        let mut obs = self.0.lock().unwrap();
+                        obs.snow_golem = event
+                            .layers
+                            .stock_layers(&LayerTarget::Entity("minecraft:snow_golem".into()))
+                            .to_vec();
+                        obs.zombie = event
+                            .layers
+                            .stock_layers(&LayerTarget::Entity("minecraft:zombie".into()))
+                            .to_vec();
+                        obs.horse = event
+                            .layers
+                            .stock_layers(&LayerTarget::Entity("minecraft:horse".into()))
+                            .to_vec();
+                        obs.player_wide = event
+                            .layers
+                            .stock_layers(&LayerTarget::Player(PlayerModel::Wide))
+                            .to_vec();
+                        event
+                            .layers
+                            .hide(
+                                LayerTarget::Entity("minecraft:snow_golem".into()),
+                                StockLayer::SnowGolemHead,
+                            )
+                            .unwrap();
+                    }
+                }
+                let observed = Arc::new(Mutex::new(Observed::default()));
+                let mods = vec![mod_api::ModEntry::new(
+                    "hide_pumpkin",
+                    Box::new(HidePumpkin(observed.clone())),
+                )]
+                .into();
+                mod_platform::testing::with_mods(mods, || {
+                    game.resolve_entity_renderers(lp);
+                    let obs = observed.lock().unwrap();
+                    assert!(obs.snow_golem.contains(&StockLayer::SnowGolemHead));
+                    assert!(!obs.zombie.contains(&StockLayer::SnowGolemHead));
+                    assert!(obs.zombie.contains(&StockLayer::Armor(
+                        ArmorLayerSlot::Chest,
+                        ArmorLayerPass::Base
+                    )));
+                    assert!(obs.zombie.contains(&StockLayer::HeldItem(Hand::Main)));
+                    assert!(obs.zombie.contains(&StockLayer::CustomHead));
+                    assert!(obs.horse.is_empty());
+                    assert!(obs.player_wide.contains(&StockLayer::Cape));
+                    assert!(obs.player_wide.contains(&StockLayer::Wings));
+                    assert!(obs.player_wide.contains(&StockLayer::Arrow));
+                    assert!(obs.player_wide.contains(&StockLayer::BeeStinger));
+                    drop(obs);
+
+                    let hidden_pumpkin = draw_single_mob(game, lp, snow_golem(game, false));
+                    assert_eq!(
+                        vertex_keys(&hidden_pumpkin),
+                        vertex_keys(&sheared_only),
+                        "hiding SnowGolemHead removes only the carved pumpkin"
+                    );
+                });
             });
         },
     );
@@ -922,11 +1064,12 @@ fn hiding_player_chestplate_and_redrawing_conditionally_matches_baseline() {
     in_child(
         "hiding_player_chestplate_and_redrawing_conditionally_matches_baseline",
         |game| {
+            game.with_here(|game, lp| {
             const HIDE_ID: u32 = 201;
             const KEEP_ID: u32 = 202;
-            let bare_hidden = draw_single_mob(game, wide_player(game, HIDE_ID, false));
-            let baseline_kept = draw_single_mob(game, wide_player(game, KEEP_ID, true));
-            let bare_kept = draw_single_mob(game, wide_player(game, KEEP_ID, false));
+            let bare_hidden = draw_single_mob(game, lp, wide_player(game, HIDE_ID, false));
+            let baseline_kept = draw_single_mob(game, lp, wide_player(game, KEEP_ID, true));
+            let bare_kept = draw_single_mob(game, lp, wide_player(game, KEEP_ID, false));
             assert!(
                 baseline_kept.len() > bare_kept.len(),
                 "wearing a diamond chestplate emits armour vertices"
@@ -996,20 +1139,21 @@ fn hiding_player_chestplate_and_redrawing_conditionally_matches_baseline() {
             )]
             .into();
             mod_platform::testing::with_mods(mods, || {
-                game.resolve_entity_renderers();
-                let drawn_hidden = draw_single_mob(game, wide_player(game, HIDE_ID, true));
+                game.resolve_entity_renderers(lp);
+                let drawn_hidden = draw_single_mob(game, lp, wide_player(game, HIDE_ID, true));
                 assert_eq!(
                     vertex_keys(&drawn_hidden),
                     vertex_keys(&bare_hidden),
                     "player {HIDE_ID} draws no chestplate vertices"
                 );
-                let drawn_kept = draw_single_mob(game, wide_player(game, KEEP_ID, true));
+                let drawn_kept = draw_single_mob(game, lp, wide_player(game, KEEP_ID, true));
                 assert_eq!(
                     vertex_keys(&drawn_kept),
                     vertex_keys(&baseline_kept),
                     "player {KEEP_ID} redraws the chestplate identically to the unmodded baseline"
                 );
             });
+        });
         },
     );
 }
@@ -1020,150 +1164,153 @@ fn refused_stock_hides_and_draws_and_rollback_on_layer_failure() {
     in_child(
         "refused_stock_hides_and_draws_and_rollback_on_layer_failure",
         |game| {
-            const PROBE_ID: u32 = 301;
-            const ERR_ID: u32 = 302;
-            const PANIC_ID: u32 = 303;
-            let bare_probe = draw_single_mob(game, wide_player(game, PROBE_ID, false));
-            let bare_err = draw_single_mob(game, wide_player(game, ERR_ID, false));
-            let bare_panic = draw_single_mob(game, wide_player(game, PANIC_ID, false));
+            game.with_here(|game, lp| {
+                const PROBE_ID: u32 = 301;
+                const ERR_ID: u32 = 302;
+                const PANIC_ID: u32 = 303;
+                let bare_probe = draw_single_mob(game, lp, wide_player(game, PROBE_ID, false));
+                let bare_err = draw_single_mob(game, lp, wide_player(game, ERR_ID, false));
+                let bare_panic = draw_single_mob(game, lp, wide_player(game, PANIC_ID, false));
 
-            #[derive(Default)]
-            struct Results {
-                hide_zombie_pumpkin: Option<Result<(), String>>,
-                hide_player_pumpkin: Option<Result<(), String>>,
-                draw_unhidden_cape: Option<Result<(), String>>,
-                draw_unsupported_pumpkin: Option<Result<(), String>>,
-            }
-            struct ProbingLayer(Arc<Mutex<Results>>);
-            impl EntityRenderLayer for ProbingLayer {
-                fn submit(
-                    &self,
-                    entity: &EntityRenderState,
-                    _: Option<&dyn FrameModel>,
-                    draw: &mut dyn BlockEntityDrawContext,
-                    stock: &mut dyn StockLayerDraw,
-                ) -> Result<(), String> {
-                    match entity.id {
-                        PROBE_ID => {
-                            let mut r = self.0.lock().unwrap();
-                            r.draw_unhidden_cape = Some(stock.draw_stock_layer(StockLayer::Cape));
-                            r.draw_unsupported_pumpkin =
-                                Some(stock.draw_stock_layer(StockLayer::SnowGolemHead));
-                            Ok(())
+                #[derive(Default)]
+                struct Results {
+                    hide_zombie_pumpkin: Option<Result<(), String>>,
+                    hide_player_pumpkin: Option<Result<(), String>>,
+                    draw_unhidden_cape: Option<Result<(), String>>,
+                    draw_unsupported_pumpkin: Option<Result<(), String>>,
+                }
+                struct ProbingLayer(Arc<Mutex<Results>>);
+                impl EntityRenderLayer for ProbingLayer {
+                    fn submit(
+                        &self,
+                        entity: &EntityRenderState,
+                        _: Option<&dyn FrameModel>,
+                        draw: &mut dyn BlockEntityDrawContext,
+                        stock: &mut dyn StockLayerDraw,
+                    ) -> Result<(), String> {
+                        match entity.id {
+                            PROBE_ID => {
+                                let mut r = self.0.lock().unwrap();
+                                r.draw_unhidden_cape =
+                                    Some(stock.draw_stock_layer(StockLayer::Cape));
+                                r.draw_unsupported_pumpkin =
+                                    Some(stock.draw_stock_layer(StockLayer::SnowGolemHead));
+                                Ok(())
+                            }
+                            ERR_ID => {
+                                stock.draw_stock_layer(StockLayer::Armor(
+                                    ArmorLayerSlot::Chest,
+                                    ArmorLayerPass::Base,
+                                ))?;
+                                draw.quad(
+                                    "block/stone",
+                                    [
+                                        [0.0, 101.0, 0.0],
+                                        [0.0, 100.0, 0.0],
+                                        [1.0, 100.0, 0.0],
+                                        [1.0, 101.0, 0.0],
+                                    ],
+                                    [0.0, 0.0, 16.0, 16.0],
+                                    0xFF_FFFF,
+                                );
+                                Err("rollback both stock and custom draw".into())
+                            }
+                            PANIC_ID => {
+                                stock.draw_stock_layer(StockLayer::Armor(
+                                    ArmorLayerSlot::Chest,
+                                    ArmorLayerPass::Base,
+                                ))?;
+                                draw.quad(
+                                    "block/stone",
+                                    [
+                                        [0.0, 101.0, 0.0],
+                                        [0.0, 100.0, 0.0],
+                                        [1.0, 100.0, 0.0],
+                                        [1.0, 101.0, 0.0],
+                                    ],
+                                    [0.0, 0.0, 16.0, 16.0],
+                                    0xFF_FFFF,
+                                );
+                                panic!("panic after stock draw");
+                            }
+                            _ => Ok(()),
                         }
-                        ERR_ID => {
-                            stock.draw_stock_layer(StockLayer::Armor(
-                                ArmorLayerSlot::Chest,
-                                ArmorLayerPass::Base,
-                            ))?;
-                            draw.quad(
-                                "block/stone",
-                                [
-                                    [0.0, 101.0, 0.0],
-                                    [0.0, 100.0, 0.0],
-                                    [1.0, 100.0, 0.0],
-                                    [1.0, 101.0, 0.0],
-                                ],
-                                [0.0, 0.0, 16.0, 16.0],
-                                0xFF_FFFF,
-                            );
-                            Err("rollback both stock and custom draw".into())
-                        }
-                        PANIC_ID => {
-                            stock.draw_stock_layer(StockLayer::Armor(
-                                ArmorLayerSlot::Chest,
-                                ArmorLayerPass::Base,
-                            ))?;
-                            draw.quad(
-                                "block/stone",
-                                [
-                                    [0.0, 101.0, 0.0],
-                                    [0.0, 100.0, 0.0],
-                                    [1.0, 100.0, 0.0],
-                                    [1.0, 101.0, 0.0],
-                                ],
-                                [0.0, 0.0, 16.0, 16.0],
-                                0xFF_FFFF,
-                            );
-                            panic!("panic after stock draw");
-                        }
-                        _ => Ok(()),
                     }
                 }
-            }
-            struct ProbeMod(Arc<Mutex<Results>>);
-            #[mod_api::__subscriptions]
-            impl Hooks for ProbeMod {
-                fn register_entity_layers(
-                    &self,
-                    _: &RegistrationContext,
-                    event: &mut RegisterEntityLayersEvent<'_>,
-                ) {
-                    let mut r = self.0.lock().unwrap();
-                    r.hide_zombie_pumpkin = Some(event.layers.hide(
-                        LayerTarget::Entity("minecraft:zombie".into()),
-                        StockLayer::SnowGolemHead,
-                    ));
-                    r.hide_player_pumpkin = Some(event.layers.hide(
-                        LayerTarget::Player(PlayerModel::Wide),
-                        StockLayer::SnowGolemHead,
-                    ));
-                    drop(r);
-                    let target = LayerTarget::Player(PlayerModel::Wide);
-                    event
-                        .layers
-                        .hide(
-                            target.clone(),
-                            StockLayer::Armor(ArmorLayerSlot::Chest, ArmorLayerPass::Base),
-                        )
-                        .unwrap();
-                    event
-                        .layers
-                        .add(target, Arc::new(ProbingLayer(self.0.clone())))
-                        .unwrap();
+                struct ProbeMod(Arc<Mutex<Results>>);
+                #[mod_api::__subscriptions]
+                impl Hooks for ProbeMod {
+                    fn register_entity_layers(
+                        &self,
+                        _: &RegistrationContext,
+                        event: &mut RegisterEntityLayersEvent<'_>,
+                    ) {
+                        let mut r = self.0.lock().unwrap();
+                        r.hide_zombie_pumpkin = Some(event.layers.hide(
+                            LayerTarget::Entity("minecraft:zombie".into()),
+                            StockLayer::SnowGolemHead,
+                        ));
+                        r.hide_player_pumpkin = Some(event.layers.hide(
+                            LayerTarget::Player(PlayerModel::Wide),
+                            StockLayer::SnowGolemHead,
+                        ));
+                        drop(r);
+                        let target = LayerTarget::Player(PlayerModel::Wide);
+                        event
+                            .layers
+                            .hide(
+                                target.clone(),
+                                StockLayer::Armor(ArmorLayerSlot::Chest, ArmorLayerPass::Base),
+                            )
+                            .unwrap();
+                        event
+                            .layers
+                            .add(target, Arc::new(ProbingLayer(self.0.clone())))
+                            .unwrap();
+                    }
                 }
-            }
-            let results = Arc::new(Mutex::new(Results::default()));
-            let mods = vec![mod_api::ModEntry::new(
-                "probe_stock",
-                Box::new(ProbeMod(results.clone())),
-            )]
-            .into();
-            mod_platform::testing::with_mods(mods, || {
-                let _ = mod_api::__private::take_hook_panics();
-                game.resolve_entity_renderers();
+                let results = Arc::new(Mutex::new(Results::default()));
+                let mods = vec![mod_api::ModEntry::new(
+                    "probe_stock",
+                    Box::new(ProbeMod(results.clone())),
+                )]
+                .into();
+                mod_platform::testing::with_mods(mods, || {
+                    let _ = mod_api::__private::take_hook_panics();
+                    game.resolve_entity_renderers(lp);
 
-                let out_probe = draw_single_mob(game, wide_player(game, PROBE_ID, true));
-                assert_eq!(vertex_keys(&out_probe), vertex_keys(&bare_probe));
-                {
-                    let r = results.lock().unwrap();
-                    assert!(r.hide_zombie_pumpkin.as_ref().unwrap().is_err());
-                    assert!(r.hide_player_pumpkin.as_ref().unwrap().is_err());
-                    assert!(r.draw_unhidden_cape.as_ref().unwrap().is_err());
-                    assert!(r.draw_unsupported_pumpkin.as_ref().unwrap().is_err());
-                }
+                    let out_probe = draw_single_mob(game, lp, wide_player(game, PROBE_ID, true));
+                    assert_eq!(vertex_keys(&out_probe), vertex_keys(&bare_probe));
+                    {
+                        let r = results.lock().unwrap();
+                        assert!(r.hide_zombie_pumpkin.as_ref().unwrap().is_err());
+                        assert!(r.hide_player_pumpkin.as_ref().unwrap().is_err());
+                        assert!(r.draw_unhidden_cape.as_ref().unwrap().is_err());
+                        assert!(r.draw_unsupported_pumpkin.as_ref().unwrap().is_err());
+                    }
 
-                let out_err = draw_single_mob(game, wide_player(game, ERR_ID, true));
-                assert_eq!(
-                    vertex_keys(&out_err),
-                    vertex_keys(&bare_err),
-                    "Err return rolls back both draw_stock_layer and custom draw vertices"
-                );
-                assert!(mod_api::__private::take_hook_panics().is_empty());
+                    let out_err = draw_single_mob(game, lp, wide_player(game, ERR_ID, true));
+                    assert_eq!(
+                        vertex_keys(&out_err),
+                        vertex_keys(&bare_err),
+                        "Err return rolls back both draw_stock_layer and custom draw vertices"
+                    );
+                    assert!(mod_api::__private::take_hook_panics().is_empty());
 
-                let out_panic = draw_single_mob(game, wide_player(game, PANIC_ID, true));
-                assert_eq!(
-                    vertex_keys(&out_panic),
-                    vertex_keys(&bare_panic),
-                    "panic rolls back both draw_stock_layer and custom draw vertices"
-                );
-                assert_eq!(
-                    mod_api::__private::take_hook_panics(),
-                    [mod_api::__private::HookPanicReport {
-                        mod_id: "probe_stock",
-                        hook: "EntityRenderLayer::submit",
-                    }]
-                );
+                    let out_panic = draw_single_mob(game, lp, wide_player(game, PANIC_ID, true));
+                    assert_eq!(
+                        vertex_keys(&out_panic),
+                        vertex_keys(&bare_panic),
+                        "panic rolls back both draw_stock_layer and custom draw vertices"
+                    );
+                    assert_eq!(
+                        mod_api::__private::take_hook_panics(),
+                        [mod_api::__private::HookPanicReport {
+                            mod_id: "probe_stock",
+                            hook: "EntityRenderLayer::submit",
+                        }]
+                    );
+                });
             });
         },
     );

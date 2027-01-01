@@ -144,8 +144,12 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// `Scoreboard.getPlayersTeam`.
-    pub(in crate::game) fn holder_team(&self, holder: ScoreHolder) -> Option<TeamRef> {
-        let key = self.score_holder_key(&holder)?;
+    pub(in crate::game) fn holder_team(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        holder: ScoreHolder,
+    ) -> Option<TeamRef> {
+        let key = self.score_holder_key(lp, &holder)?;
         self.team_handle(self.common.score.board.players_team(&key)?)
     }
 
@@ -326,12 +330,13 @@ impl crate::game::ServerGame<'_> {
     /// `Scoreboard.addPlayerToTeam`.
     pub(in crate::game) fn team_join(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         team: TeamRef,
         holder: ScoreHolder,
     ) -> Result<bool, TeamError> {
         let name = self.team_for_write(team)?;
         let (key, _) = self
-            .score_holder_for_write(&holder)
+            .score_holder_for_write(lp, &holder)
             .ok_or(TeamError::UnknownHolder)?;
         let changed = self.common.score.board.add_to_team(&key, &name);
         self.sync_score_registries();
@@ -339,11 +344,16 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// `Scoreboard.removePlayerFromTeam(holder, team)`.
-    pub(in crate::game) fn team_leave(&mut self, team: TeamRef, holder: ScoreHolder) -> bool {
+    pub(in crate::game) fn team_leave(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        team: TeamRef,
+        holder: ScoreHolder,
+    ) -> bool {
         let Ok(name) = self.team_for_write(team) else {
             return false;
         };
-        let Some(key): Option<String> = self.score_holder_key(&holder) else {
+        let Some(key): Option<String> = self.score_holder_key(lp, &holder) else {
             return false;
         };
         if self.common.score.board.players_team(&key).map(|t| &t.name) != Some(&name) {
@@ -409,226 +419,476 @@ mod tests {
         use sunrise_gameplay_common::game::server_side::native_scoreboard::tests::guest;
 
         with_game_at(crate::prepared_test_root::prepared_root(&[]), |game| {
-            game.server.world_root = game.server.save.0.root.clone();
-            let saved_board = open_lan(game);
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .push(guest(123, 1));
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .push(guest(456, 2));
-            let (a, b) = (game.player(123).unwrap(), game.player(456).unwrap());
-            let text = mod_api::Text::literal;
-            assert_eq!(
-                ScoreboardServerHost::visit_teams(game, &mut |_| panic!("empty board")),
-                Ok(ControlFlow::Continue(()))
-            );
-
-            // A name is any string; only a taken one is refused.
-            let red = ScoreboardServerHost::add_team(game, "red").unwrap();
-            assert_eq!(
-                ScoreboardServerHost::add_team(game, "red"),
-                Err(TeamError::NameTaken)
-            );
-            for odd in ["", "*", &"x".repeat(100)] {
-                assert!(ScoreboardServerHost::add_team(game, odd).is_ok());
-            }
-            assert_eq!(game.team("red"), Some(red));
-            let mut first_team = Vec::new();
-            assert_eq!(
-                ScoreboardServerHost::visit_teams(game, &mut |team| {
-                    first_team.push(team);
-                    ControlFlow::Break(())
-                }),
-                Ok(ControlFlow::Break(()))
-            );
-            assert_eq!(first_team, [red]);
-            assert_eq!(red.name(game), Some("red"));
-            let mut unexpected_visits = 0;
-            let mut count = |_: &str| {
-                unexpected_visits += 1;
-                ControlFlow::Continue(())
-            };
-            assert_eq!(
-                red.visit_members(game, &mut count),
-                Ok(ControlFlow::Continue(()))
-            );
-
-            // Vanilla's defaults, then every option, through to the board.
-            assert_eq!(red.display_name(game), Ok(text("red")));
-            assert_eq!(red.color(game), Ok(None));
-            assert_eq!(red.friendly_fire(game), Some(true));
-            assert_eq!(red.see_friendly_invisibles(game), Some(true));
-            assert_eq!(red.name_tag_visibility(game), Some(TeamVisibility::Always));
-            assert_eq!(red.collision_rule(game), Some(CollisionRule::Always));
-            assert!(red.set_color(game, Some(TeamColor::Red)));
-            red.set_prefix(game, text("[R] ")).unwrap();
-            red.set_suffix(game, text(" *")).unwrap();
-            red.set_display_name(game, text("Reds")).unwrap();
-            assert!(red.set_friendly_fire(game, false));
-            assert!(red.set_see_friendly_invisibles(game, false));
-            assert!(red.set_name_tag_visibility(game, TeamVisibility::HideForOtherTeams));
-            assert!(red.set_death_message_visibility(game, TeamVisibility::Never));
-            assert!(red.set_collision_rule(game, CollisionRule::PushOwnTeam));
-            assert_eq!(red.color(game), Ok(Some(TeamColor::Red)));
-            assert_eq!(red.prefix(game), Ok(text("[R] ")));
-            assert_eq!(red.suffix(game), Ok(text(" *")));
-            assert_eq!(red.display_name(game), Ok(text("Reds")));
-            assert_eq!(red.friendly_fire(game), Some(false));
-            assert_eq!(red.see_friendly_invisibles(game), Some(false));
-            assert_eq!(
-                red.name_tag_visibility(game),
-                Some(TeamVisibility::HideForOtherTeams)
-            );
-            assert_eq!(
-                red.death_message_visibility(game),
-                Some(TeamVisibility::Never)
-            );
-            assert_eq!(red.collision_rule(game), Some(CollisionRule::PushOwnTeam));
-            let on_board = game.score.board.team("red").unwrap();
-            assert_eq!(on_board.color.as_deref(), Some("red"));
-            assert!(!on_board.allow_friendly_fire);
-            assert_eq!(on_board.collision_rule, sb::CollisionRule::PushOwnTeam);
-
-            // A player and that player's entity are one holder, keyed by the name.
-            let as_player = ScoreHolder::Player(a);
-            let as_entity = ScoreHolder::Entity(a.entity());
-            assert_eq!(red.join(game, as_player.clone()), Ok(true));
-            assert_eq!(red.join(game, as_entity.clone()), Ok(true));
-            let members = |game: &crate::game::ServerGame<'_>| {
-                let mut names = Vec::new();
+            game.with_turn(|game, lp| {
+                game.server
+                    .session
+                    .0
+                    .install_fixture_root(&lp.lv.save.0.root);
+                let saved_board = open_lan(game, lp);
+                let mut first = guest(123, 1);
+                first.player = sunrise_sim::lan::PlayerSlab::allocate(
+                    &mut game.server.players,
+                    sunrise_sim::lan::ActorIdentity {
+                        conn: first.conn,
+                        uuid: first.uuid,
+                        entity_id: first.entity_id,
+                        fake: first.is_fake(),
+                        name: first.name.as_str().into(),
+                    },
+                )
+                .unwrap();
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .guests
+                    .push(first, &mut game.server.players);
+                let mut second = guest(456, 2);
+                second.player = sunrise_sim::lan::PlayerSlab::allocate(
+                    &mut game.server.players,
+                    sunrise_sim::lan::ActorIdentity {
+                        conn: second.conn,
+                        uuid: second.uuid,
+                        entity_id: second.entity_id,
+                        fake: second.is_fake(),
+                        name: second.name.as_str().into(),
+                    },
+                )
+                .unwrap();
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .guests
+                    .push(second, &mut game.server.players);
+                let (a, b) = (game.player(lp, 123).unwrap(), game.player(lp, 456).unwrap());
+                for conn in [1, 2] {
+                    let body = sunrise_sim::motion::PlayerMotion::new(
+                        game.motion,
+                        sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+                    );
+                    crate::game::native_guest_turn_tests::give_admitted_guest_body(
+                        game, lp, conn, body, false,
+                    );
+                }
+                let text = mod_api::Text::literal;
                 assert_eq!(
-                    red.visit_members(game, &mut |name| {
-                        names.push(name.to_owned());
-                        ControlFlow::Continue(())
-                    }),
+                    ScoreboardServerHost::visit_teams(
+                        &crate::game::server_side::ServerAt { g: game, lp },
+                        &mut |_| panic!("empty board")
+                    ),
                     Ok(ControlFlow::Continue(()))
                 );
-                names
-            };
-            assert_eq!(members(game), ["guest1"]);
-            for who in [
-                as_player.clone(),
-                as_entity.clone(),
-                ScoreHolder::Name("guest1".into()),
-            ] {
-                assert_eq!(game.holder_team(who), Some(red));
-            }
-            assert!(game.score.board.players_team("guest1").is_some());
-            // An offline name joins like any string; an entity that is not here does not resolve.
-            assert_eq!(
-                red.join(game, ScoreHolder::Name("offline".into())),
-                Ok(true)
-            );
-            // The Java hash set walks bucket 1 (offline) before bucket 10 (guest1).
-            assert_eq!(members(game), ["offline", "guest1"]);
-            let mut first = Vec::new();
-            assert_eq!(
-                red.visit_members(game, &mut |name| {
-                    first.push(name.to_owned());
-                    ControlFlow::Break(())
-                }),
-                Ok(ControlFlow::Break(()))
-            );
-            assert_eq!(first, ["offline"]);
-            let nobody = ScoreHolder::Entity(mod_api::EntityRef::new(
-                game.native_lifecycle.epoch().unwrap(),
-                9_999_999,
-            ));
-            assert_eq!(
-                red.join(game, nobody.clone()),
-                Err(TeamError::UnknownHolder)
-            );
-            assert_eq!(game.holder_team(nobody), None);
 
-            // Joining another team moves the holder off the old one.
-            let blue = ScoreboardServerHost::add_team(game, "blue").unwrap();
-            assert_eq!(blue.join(game, as_player.clone()), Ok(true));
-            assert_eq!(game.holder_team(as_player.clone()), Some(blue));
-            assert_eq!(members(game), ["offline"]);
-            // Leaving a team the holder is not on changes nothing.
-            assert!(!red.leave(game, as_player.clone()));
-            assert!(blue.leave(game, as_player.clone()));
-            assert_eq!(game.holder_team(as_player.clone()), None);
-            assert!(!blue.leave(game, as_player.clone()));
-            assert_eq!(blue.join(game, ScoreHolder::Player(b)), Ok(true));
+                // A name is any string; only a taken one is refused.
+                let red = ScoreboardServerHost::add_team(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    "red",
+                )
+                .unwrap();
+                assert_eq!(
+                    ScoreboardServerHost::add_team(
+                        &mut crate::game::server_side::ServerAt { g: game, lp },
+                        "red"
+                    ),
+                    Err(TeamError::NameTaken)
+                );
+                for odd in ["", "*", &"x".repeat(100)] {
+                    assert!(
+                        ScoreboardServerHost::add_team(
+                            &mut crate::game::server_side::ServerAt { g: game, lp },
+                            odd
+                        )
+                        .is_ok()
+                    );
+                }
+                assert_eq!(game.team("red"), Some(red));
+                let mut first_team = Vec::new();
+                assert_eq!(
+                    ScoreboardServerHost::visit_teams(
+                        &crate::game::server_side::ServerAt { g: game, lp },
+                        &mut |team| {
+                            first_team.push(team);
+                            ControlFlow::Break(())
+                        }
+                    ),
+                    Ok(ControlFlow::Break(()))
+                );
+                assert_eq!(first_team, [red]);
+                assert_eq!(
+                    red.name(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Some("red")
+                );
+                let mut unexpected_visits = 0;
+                let mut count = |_: &str| {
+                    unexpected_visits += 1;
+                    ControlFlow::Continue(())
+                };
+                assert_eq!(
+                    red.visit_members(
+                        &crate::game::server_side::ServerAtRef { g: game, lp },
+                        &mut count
+                    ),
+                    Ok(ControlFlow::Continue(()))
+                );
 
-            // The command sees the mod's team and the mod sees the command's changes.
-            game.ui.registries.permission = 4;
-            assert!(game.run_command("team modify red color blue"));
-            assert_eq!(red.color(game), Ok(Some(TeamColor::Blue)));
-            assert!(game.run_command("team join red guest1"));
-            assert_eq!(game.holder_team(as_player.clone()), Some(red));
-            assert!(game.run_command("team leave guest1"));
+                // Vanilla's defaults, then every option, through to the board.
+                assert_eq!(
+                    red.display_name(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Ok(text("red"))
+                );
+                assert_eq!(
+                    red.color(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Ok(None)
+                );
+                assert_eq!(
+                    red.friendly_fire(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Some(true)
+                );
+                assert_eq!(
+                    red.see_friendly_invisibles(&crate::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(true)
+                );
+                assert_eq!(
+                    red.name_tag_visibility(&crate::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(TeamVisibility::Always)
+                );
+                assert_eq!(
+                    red.collision_rule(&crate::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(CollisionRule::Always)
+                );
+                assert!(red.set_color(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    Some(TeamColor::Red)
+                ));
+                red.set_prefix(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    text("[R] "),
+                )
+                .unwrap();
+                red.set_suffix(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    text(" *"),
+                )
+                .unwrap();
+                red.set_display_name(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    text("Reds"),
+                )
+                .unwrap();
+                assert!(red.set_friendly_fire(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    false
+                ));
+                assert!(red.set_see_friendly_invisibles(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    false
+                ));
+                assert!(red.set_name_tag_visibility(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    TeamVisibility::HideForOtherTeams
+                ));
+                assert!(red.set_death_message_visibility(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    TeamVisibility::Never
+                ));
+                assert!(red.set_collision_rule(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    CollisionRule::PushOwnTeam
+                ));
+                assert_eq!(
+                    red.color(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Ok(Some(TeamColor::Red))
+                );
+                assert_eq!(
+                    red.prefix(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Ok(text("[R] "))
+                );
+                assert_eq!(
+                    red.suffix(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Ok(text(" *"))
+                );
+                assert_eq!(
+                    red.display_name(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Ok(text("Reds"))
+                );
+                assert_eq!(
+                    red.friendly_fire(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Some(false)
+                );
+                assert_eq!(
+                    red.see_friendly_invisibles(&crate::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(false)
+                );
+                assert_eq!(
+                    red.name_tag_visibility(&crate::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(TeamVisibility::HideForOtherTeams)
+                );
+                assert_eq!(
+                    red.death_message_visibility(&crate::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(TeamVisibility::Never)
+                );
+                assert_eq!(
+                    red.collision_rule(&crate::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(CollisionRule::PushOwnTeam)
+                );
+                let on_board = game.score.board.team("red").unwrap();
+                assert_eq!(on_board.color.as_deref(), Some("red"));
+                assert!(!on_board.allow_friendly_fire);
+                assert_eq!(on_board.collision_rule, sb::CollisionRule::PushOwnTeam);
 
-            // A guest's tracked board follows the board, teams included.
-            game.lan_sync_scoreboard();
-            let view = sunrise_sim::lan::scoreboard::View::of(&game.score.board);
-            assert_eq!(
-                game.server.lan.as_ref().unwrap().hub.guests[0].scoreboard,
-                view
-            );
+                // A player and that player's entity are one holder, keyed by the name.
+                let as_player = ScoreHolder::Player(a);
+                let as_entity =
+                    ScoreHolder::Entity(game.server_player_body(lp, a).unwrap().entity());
+                assert_eq!(
+                    red.join(
+                        &mut crate::game::server_side::ServerAt { g: game, lp },
+                        as_player.clone()
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    red.join(
+                        &mut crate::game::server_side::ServerAt { g: game, lp },
+                        as_entity.clone()
+                    ),
+                    Ok(true)
+                );
+                let members =
+                    |game: &crate::game::ServerGame<'_>,
+                     lp: &crate::game::server_side::ServerTurn| {
+                        let mut names = Vec::new();
+                        assert_eq!(
+                            red.visit_members(
+                                &crate::game::server_side::ServerAtRef { g: game, lp },
+                                &mut |name| {
+                                    names.push(name.to_owned());
+                                    ControlFlow::Continue(())
+                                }
+                            ),
+                            Ok(ControlFlow::Continue(()))
+                        );
+                        names
+                    };
+                assert_eq!(members(game, lp), ["guest1"]);
+                for who in [
+                    as_player.clone(),
+                    as_entity.clone(),
+                    ScoreHolder::Name("guest1".into()),
+                ] {
+                    assert_eq!(game.holder_team(lp, who), Some(red));
+                }
+                assert!(game.score.board.players_team("guest1").is_some());
+                // An offline name joins like any string; an entity that is not here does not resolve.
+                assert_eq!(
+                    red.join(
+                        &mut crate::game::server_side::ServerAt { g: game, lp },
+                        ScoreHolder::Name("offline".into())
+                    ),
+                    Ok(true)
+                );
+                // The Java hash set walks bucket 1 (offline) before bucket 10 (guest1).
+                assert_eq!(members(game, lp), ["offline", "guest1"]);
+                let mut first = Vec::new();
+                assert_eq!(
+                    red.visit_members(
+                        &crate::game::server_side::ServerAtRef { g: game, lp },
+                        &mut |name| {
+                            first.push(name.to_owned());
+                            ControlFlow::Break(())
+                        }
+                    ),
+                    Ok(ControlFlow::Break(()))
+                );
+                assert_eq!(first, ["offline"]);
+                let nobody = ScoreHolder::Entity(mod_api::EntityRef::new(
+                    game.native_lifecycle.epoch().unwrap(),
+                    mod_api::EntityId::new(9_999_999).unwrap(),
+                    mod_api::Incarnation::ENTITY,
+                ));
+                assert_eq!(
+                    red.join(
+                        &mut crate::game::server_side::ServerAt { g: game, lp },
+                        nobody.clone()
+                    ),
+                    Err(TeamError::UnknownHolder)
+                );
+                assert_eq!(game.holder_team(lp, nobody), None);
 
-            // Saved, the file holds the team and its members.
-            game.save_scoreboard();
-            let saved = sunrise_sim::save::read_dat(&saved_board).unwrap();
-            let loaded = sb::Scoreboard::unpack(saved.get("data").unwrap());
-            assert_eq!(loaded.team("red").unwrap().color.as_deref(), Some("blue"));
-            assert!(loaded.players_team("offline").is_some());
+                // Joining another team moves the holder off the old one.
+                let blue = ScoreboardServerHost::add_team(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    "blue",
+                )
+                .unwrap();
+                assert_eq!(
+                    blue.join(
+                        &mut crate::game::server_side::ServerAt { g: game, lp },
+                        as_player.clone()
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(game.holder_team(lp, as_player.clone()), Some(blue));
+                assert_eq!(members(game, lp), ["offline"]);
+                // Leaving a team the holder is not on changes nothing.
+                assert!(!red.leave(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    as_player.clone()
+                ));
+                assert!(blue.leave(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    as_player.clone()
+                ));
+                assert_eq!(game.holder_team(lp, as_player.clone()), None);
+                assert!(!blue.leave(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    as_player.clone()
+                ));
+                assert_eq!(
+                    blue.join(
+                        &mut crate::game::server_side::ServerAt { g: game, lp },
+                        ScoreHolder::Player(b)
+                    ),
+                    Ok(true)
+                );
 
-            // Reopened, the saved team is there before any write or tick, and a handle from
-            // before the open is stale.
-            game.native_lifecycle_open_started();
-            game.score = Default::default();
-            game.native_lifecycle_world_ready();
-            let red_again = game.team("red").unwrap();
-            assert_ne!(red_again, red);
-            assert_eq!(red.name(game), None);
-            assert_eq!(red_again.color(game), Ok(Some(TeamColor::Blue)));
+                // The command sees the mod's team and the mod sees the command's changes.
+                game.ui.registries.permission = 4;
+                assert!(game.run_command(lp, "team modify red color blue"));
+                assert_eq!(
+                    red.color(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Ok(Some(TeamColor::Blue))
+                );
+                assert!(game.run_command(lp, "team join red guest1"));
+                assert_eq!(game.holder_team(lp, as_player.clone()), Some(red));
+                assert!(game.run_command(lp, "team leave guest1"));
 
-            // Removed, and added again under its name: the old handle stays stale.
-            assert!(red_again.remove(game));
-            assert_eq!(game.holder_team(ScoreHolder::Name("offline".into())), None);
-            let renamed = ScoreboardServerHost::add_team(game, "red").unwrap();
-            assert_ne!(renamed, red_again);
-            assert_eq!(red_again.name(game), None);
-            assert_eq!(red_again.display_name(game), Err(TeamError::Stale));
-            assert_eq!(
-                red_again.visit_members(game, &mut count),
-                Err(TeamMembersReadError::Stale)
-            );
-            assert_eq!(unexpected_visits, 0);
-            assert_eq!(
-                red_again.join(game, ScoreHolder::Name("x".into())),
-                Err(TeamError::Stale)
-            );
-            assert!(!red_again.remove(game));
-            assert!(!red_again.set_color(game, None));
-            // The command's removal makes a handle stale the same way.
-            assert!(game.run_command("team remove red"));
-            assert_eq!(renamed.name(game), None);
+                // A guest's tracked board follows the board, teams included.
+                game.lan_sync_scoreboard();
+                let view = sunrise_sim::lan::scoreboard::View::of(&game.score.board);
+                assert_eq!(
+                    game.server.lan.as_ref().unwrap().hub.guests[0].scoreboard,
+                    view
+                );
 
-            // An aborted transaction puts the teams back, as it does the objectives.
-            let before = game.score.board.clone();
-            let aborted: Result<(), ()> = game.storage_transaction(|host, _| {
-                let temp = ScoreboardServerHost::add_team(host, "temp").map_err(|_| ())?;
-                temp.join(host, ScoreHolder::Name("p".into()))
+                // Saved, the file holds the team and its members.
+                game.save_scoreboard();
+                let saved = sunrise_sim::save::read_dat(&saved_board).unwrap();
+                let loaded = sb::Scoreboard::unpack(saved.get("data").unwrap());
+                assert_eq!(loaded.team("red").unwrap().color.as_deref(), Some("blue"));
+                assert!(loaded.players_team("offline").is_some());
+
+                // Reopened, the saved team is there before any write or tick, and a handle from
+                // before the open is stale.
+                game.native_lifecycle_open_started(lp);
+                game.score = Default::default();
+                game.native_lifecycle_world_ready(lp);
+                let red_again = game.team("red").unwrap();
+                assert_ne!(red_again, red);
+                assert_eq!(
+                    red.name(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    None
+                );
+                assert_eq!(
+                    red_again.color(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Ok(Some(TeamColor::Blue))
+                );
+
+                // Removed, and added again under its name: the old handle stays stale.
+                assert!(red_again.remove(&mut crate::game::server_side::ServerAt { g: game, lp }));
+                assert_eq!(
+                    game.holder_team(lp, ScoreHolder::Name("offline".into())),
+                    None
+                );
+                let renamed = ScoreboardServerHost::add_team(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    "red",
+                )
+                .unwrap();
+                assert_ne!(renamed, red_again);
+                assert_eq!(
+                    red_again.name(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    None
+                );
+                assert_eq!(
+                    red_again.display_name(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    Err(TeamError::Stale)
+                );
+                assert_eq!(
+                    red_again.visit_members(
+                        &crate::game::server_side::ServerAtRef { g: game, lp },
+                        &mut count
+                    ),
+                    Err(TeamMembersReadError::Stale)
+                );
+                assert_eq!(unexpected_visits, 0);
+                assert_eq!(
+                    red_again.join(
+                        &mut crate::game::server_side::ServerAt { g: game, lp },
+                        ScoreHolder::Name("x".into())
+                    ),
+                    Err(TeamError::Stale)
+                );
+                assert!(!red_again.remove(&mut crate::game::server_side::ServerAt { g: game, lp }));
+                assert!(!red_again.set_color(
+                    &mut crate::game::server_side::ServerAt { g: game, lp },
+                    None
+                ));
+                // The command's removal makes a handle stale the same way.
+                assert!(game.run_command(lp, "team remove red"));
+                assert_eq!(
+                    renamed.name(&crate::game::server_side::ServerAtRef { g: game, lp }),
+                    None
+                );
+
+                // An aborted transaction puts the teams back, as it does the objectives.
+                let before = game.score.board.clone();
+                let aborted: Result<(), ()> = game.storage_transaction(lp, |host, lp, _| {
+                    let temp = ScoreboardServerHost::add_team(
+                        &mut crate::game::server_side::ServerAt { g: host, lp },
+                        "temp",
+                    )
                     .map_err(|_| ())?;
-                assert!(temp.set_color(host, Some(TeamColor::Gold)));
-                Err(())
+                    temp.join(
+                        &mut crate::game::server_side::ServerAt { g: host, lp },
+                        ScoreHolder::Name("p".into()),
+                    )
+                    .map_err(|_| ())?;
+                    assert!(temp.set_color(
+                        &mut crate::game::server_side::ServerAt { g: host, lp },
+                        Some(TeamColor::Gold)
+                    ));
+                    Err(())
+                });
+                assert!(aborted.is_err());
+                assert_eq!(game.score.board, before);
+                assert!(game.team("temp").is_none());
+                let _ = std::fs::remove_file(&saved_board);
             });
-            assert!(aborted.is_err());
-            assert_eq!(game.score.board, before);
-            assert!(game.team("temp").is_none());
-            let _ = std::fs::remove_file(&saved_board);
         });
     }
 }

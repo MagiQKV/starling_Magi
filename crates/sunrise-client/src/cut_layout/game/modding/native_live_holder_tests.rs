@@ -74,9 +74,11 @@ fn thousand_live_block_entity_ticks() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game_at(
             root.prepared().to_path_buf(),
             |game| {
+                game.with_turn(|game, lp| {
                 for x in 0..4 {
                     for z in 0..4 {
-                        game.world
+                        lp.common.lv
+                            .world
                             .chunks
                             .insert((x, z), Arc::new(Chunk::empty(x, z)));
                     }
@@ -89,11 +91,12 @@ fn thousand_live_block_entity_ticks() {
                     .unwrap();
                 let positions: Vec<_> = (0..1000).map(|i| (i % 40, 64, i / 40)).collect();
                 for &pos in positions.iter().chain(std::iter::once(&(0, 63, 0))) {
-                    game.world.set(pos.0, pos.1, pos.2, block).unwrap();
+                    lp.common.lv.world.set(pos.0, pos.1, pos.2, block).unwrap();
                     let mut entity =
                         ModBlockEntity::new("live_bench:ticker".into(), Default::default());
                     entity.data = vec![0];
-                    game.world
+                    lp.common.lv
+                        .world
                         .block_entities
                         .insert(pos, BlockEntity::Mod(Box::new(entity)));
                 }
@@ -101,7 +104,7 @@ fn thousand_live_block_entity_ticks() {
                 for round in 0..260 {
                     let start = Instant::now();
                     for &pos in &positions {
-                        game.tick_mod_block_entity(pos);
+                        game.tick_mod_block_entity(lp, pos);
                     }
                     let elapsed = start.elapsed().as_nanos();
                     if round >= 20 {
@@ -111,7 +114,7 @@ fn thousand_live_block_entity_ticks() {
                 times.sort_unstable();
                 if mode == "write" {
                     let BlockEntity::Mod(sink) =
-                        game.world.block_entities.get(&(0, 63, 0)).unwrap()
+                        lp.common.lv.world.block_entities.get(&(0, 63, 0)).unwrap()
                     else {
                         panic!("sink removed")
                     };
@@ -124,6 +127,7 @@ fn thousand_live_block_entity_ticks() {
                     times[228],
                     times[237]
                 );
+            });
             },
         );
     });
@@ -159,9 +163,12 @@ pub(super) fn with_mod_parts(name: &str, test: impl FnOnce(std::path::PathBuf)) 
 
 pub(super) fn mod_holder(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
 ) -> mod_api::BlockEntityRef {
     game.options.dedicated = Some(Vec::new());
-    game.world
+    lp.common
+        .lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
     let stone = game
@@ -170,13 +177,15 @@ pub(super) fn mod_holder(
         .registry
         .default_state("minecraft:stone")
         .unwrap();
-    game.world.set(1, 64, 1, stone).unwrap();
+    lp.common.lv.world.set(1, 64, 1, stone).unwrap();
     let holder = ModBlockEntity::new("live_bench:ticker".into(), Default::default());
-    game.world
+    lp.common
+        .lv
+        .world
         .block_entities
         .insert((1, 64, 1), BlockEntity::Mod(Box::new(holder)));
-    let level = game.level("minecraft:overworld").unwrap();
-    game.block_entity(level, [1, 64, 1]).unwrap()
+    let level = game.level(lp, "minecraft:overworld").unwrap();
+    game.block_entity(lp, level, [1, 64, 1]).unwrap()
 }
 
 #[test]
@@ -186,80 +195,199 @@ fn data_slot_sizing_after_creation_and_load_joins_the_existing_journal() {
     const NAME: &str = "cut_layout::game::native_live_holder_tests::data_slot_sizing_after_creation_and_load_joins_the_existing_journal";
     with_mod_parts(NAME, |root| {
         sunrise_gameplay::game::native_entity_refs::tests::with_game_at(root, |game| {
-            let entity = mod_holder(game);
-            let pos = (1, 64, 1);
-            assert_eq!(entity.data_slots(game), Some(vec![]));
-            assert!(
-                !entity.set_data_slot(game, 0, 1).unwrap(),
-                "scalar writes cannot declare slots"
-            );
-            assert_eq!(entity.set_data_slots(game, vec![0]), Ok(true));
-            let revision = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                let BlockEntity::Mod(entity) = game.world.block_entities.get(&pos).unwrap() else {
-                    panic!("mod holder missing")
-                };
-                entity.revision()
-            };
-            let before_revision = revision(game);
-            game.world.modified.clear();
-            assert!(!entity.set_data_slot(game, 0, 0).unwrap());
-            assert!(!entity.set_data_slot(game, 1, 1).unwrap());
-            assert_eq!(entity.set_data_slots(game, vec![0]), Ok(false));
-            assert_eq!(revision(game), before_revision);
-            assert!(
-                game.world.modified.is_empty(),
-                "no-op sends no Changed notice"
-            );
-            assert_eq!(entity.data_slots(game), Some(vec![0]));
-            let aborted: Result<(), TransactionError<()>> = (game as &mut dyn ServerHost)
-                .transaction(|host, _| {
-                    assert_eq!(entity.set_data_slots(host, vec![30, 40]), Ok(true));
-                    host.transaction(|host, _| {
-                        assert!(entity.set_data_slot(host, 0, 50).unwrap());
-                        Ok::<_, ()>(())
-                    })
+            game.with_turn(|game, lp| {
+                let entity = mod_holder(game, lp);
+                let pos = (1, 64, 1);
+                assert_eq!(
+                    entity.data_slots(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(vec![])
+                );
+                assert!(
+                    !entity
+                        .set_data_slot(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            0,
+                            1
+                        )
+                        .unwrap(),
+                    "scalar writes cannot declare slots"
+                );
+                assert_eq!(
+                    entity.set_data_slots(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        vec![0]
+                    ),
+                    Ok(true)
+                );
+                let revision =
+                    |_game: &sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                        let BlockEntity::Mod(entity) =
+                            lp.common.lv.world.block_entities.get(&pos).unwrap()
+                        else {
+                            panic!("mod holder missing")
+                        };
+                        entity.revision()
+                    };
+                let before_revision = revision(game, lp);
+                lp.common.lv.world.modified.clear();
+                assert!(
+                    !entity
+                        .set_data_slot(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            0,
+                            0
+                        )
+                        .unwrap()
+                );
+                assert!(
+                    !entity
+                        .set_data_slot(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            1,
+                            1
+                        )
+                        .unwrap()
+                );
+                assert_eq!(
+                    entity.set_data_slots(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        vec![0]
+                    ),
+                    Ok(false)
+                );
+                assert_eq!(revision(game, lp), before_revision);
+                assert!(
+                    lp.common.lv.world.modified.is_empty(),
+                    "no-op sends no Changed notice"
+                );
+                assert_eq!(
+                    entity.data_slots(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(vec![0])
+                );
+                let aborted: Result<(), TransactionError<()>> =
+                    (&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
+                        as &mut dyn ServerHost)
+                        .transaction(|host, _| {
+                            assert_eq!(entity.set_data_slots(host, vec![30, 40]), Ok(true));
+                            host.transaction(|host, _| {
+                                assert!(entity.set_data_slot(host, 0, 50).unwrap());
+                                Ok::<_, ()>(())
+                            })
+                            .unwrap();
+                            Err(())
+                        });
+                assert_eq!(aborted, Err(TransactionError::Aborted(())));
+                assert_eq!(
+                    entity.data_slots(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(vec![0])
+                );
+                assert!(game.transactions.is_empty());
+                assert_eq!(
+                    entity.set_data_slots(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        vec![0; 256]
+                    ),
+                    Ok(true)
+                );
+                assert!(
+                    entity
+                        .set_data_slot(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            255,
+                            7
+                        )
+                        .unwrap()
+                );
+                let mut wide = vec![0; 257];
+                wide[256] = 9;
+                assert_eq!(
+                    entity.set_data_slots(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        wide.clone()
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    entity.data_slots(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(wide)
+                );
+                let saved = sunrise_sim::save::block_entity_encode::encode(
+                    pos,
+                    lp.common.lv.world.block_entities.get(&pos).unwrap(),
+                    "minecraft:stone",
+                    &Default::default(),
+                );
+                let (loaded_pos, loaded) = sunrise_sim::save::decode_block_entity(&saved).unwrap();
+                lp.common.lv.world.block_entities.remove(&pos);
+                assert_eq!(
+                    entity.set_data_slots(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        vec![8]
+                    ),
+                    Err(BlockEntityDataError::Stale)
+                );
+                assert_eq!(loaded_pos, pos);
+                lp.common.lv.world.block_entities.insert(loaded_pos, loaded);
+                assert_eq!(
+                    entity.data_slots(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    None,
+                    "old identity stays stale after load"
+                );
+                let entity = game
+                    .block_entity(
+                        lp,
+                        game.level(lp, "minecraft:overworld").unwrap(),
+                        [1, 64, 1],
+                    )
                     .unwrap();
-                    Err(())
-                });
-            assert_eq!(aborted, Err(TransactionError::Aborted(())));
-            assert_eq!(entity.data_slots(game), Some(vec![0]));
-            assert!(game.transactions.is_empty());
-            assert_eq!(entity.set_data_slots(game, vec![0; 256]), Ok(true));
-            assert!(entity.set_data_slot(game, 255, 7).unwrap());
-            let mut wide = vec![0; 257];
-            wide[256] = 9;
-            assert_eq!(entity.set_data_slots(game, wide.clone()), Ok(true));
-            assert_eq!(entity.data_slots(game), Some(wide));
-            let saved = sunrise_sim::save::block_entity_encode::encode(
-                pos,
-                game.world.block_entities.get(&pos).unwrap(),
-                "minecraft:stone",
-                &Default::default(),
-            );
-            let (loaded_pos, loaded) = sunrise_sim::save::decode_block_entity(&saved).unwrap();
-            game.world.block_entities.remove(&pos);
-            assert_eq!(
-                entity.set_data_slots(game, vec![8]),
-                Err(BlockEntityDataError::Stale)
-            );
-            assert_eq!(loaded_pos, pos);
-            game.world.block_entities.insert(loaded_pos, loaded);
-            assert_eq!(
-                entity.data_slots(game),
-                None,
-                "old identity stays stale after load"
-            );
-            let entity = game
-                .block_entity(game.level("minecraft:overworld").unwrap(), [1, 64, 1])
-                .unwrap();
-            assert_eq!(
-                entity.data_slots(game),
-                Some(vec![]),
-                "menu data is transient, not saved NBT"
-            );
-            assert_eq!(entity.set_data_slots(game, vec![0]), Ok(true));
-            assert!(entity.set_data_slot(game, 0, 1).unwrap());
-            assert_eq!(entity.data_slots(game), Some(vec![1]));
+                assert_eq!(
+                    entity.data_slots(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(vec![]),
+                    "menu data is transient, not saved NBT"
+                );
+                assert_eq!(
+                    entity.set_data_slots(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        vec![0]
+                    ),
+                    Ok(true)
+                );
+                assert!(
+                    entity
+                        .set_data_slot(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            0,
+                            1
+                        )
+                        .unwrap()
+                );
+                assert_eq!(
+                    entity.data_slots(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some(vec![1])
+                );
+            });
         });
     });
 }
@@ -341,84 +469,93 @@ fn a_declared_type_ticks_once_whichever_path_named_it() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game_at(
             root.prepared().to_path_buf(),
             |game| {
-                game.options.dedicated = Some(Vec::new());
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let registry = game.pack.assets.registry;
-                let press = registry.default_state(BOTH_BLOCK).unwrap();
-                let bare = registry.default_state(BARE_BLOCK).unwrap();
-                game.world.set(1, 64, 1, press).unwrap();
-                game.world.set(2, 64, 1, bare).unwrap();
-                for (pos, kind) in [
-                    ((1, 64, 1), "tick_paths:both"),
-                    ((2, 64, 1), "tick_paths:bare"),
-                ] {
-                    game.world.block_entities.insert(
-                        pos,
-                        BlockEntity::Mod(Box::new(ModBlockEntity::new(
-                            kind.into(),
-                            Default::default(),
-                        ))),
-                    );
-                }
-                // The level binds by the actual type and state; the bare type has no ticker.
-                game.bind_server_ticking_states();
-                let tickers = game.world.block_entity_tickers();
-                assert_eq!(
-                    tickers.iter().filter(|(pos, _)| *pos == (1, 64, 1)).count(),
-                    1
-                );
-                assert!(
-                    !tickers.iter().any(|(pos, _)| *pos == (2, 64, 1)),
-                    "a type with no ticker never reaches the ticking list"
-                );
-                // Exactly one tick per game tick, the type named by both paths:
-                // the declaration and the part each count once, not twice.
-                for expected in [1, 2, 3] {
-                    game.tick_mod_block_entity((1, 64, 1));
-                    let BlockEntity::Mod(entity) =
-                        game.world.block_entities.get(&(1, 64, 1)).unwrap()
-                    else {
-                        panic!("press entity missing")
-                    };
-                    assert_eq!(entity.data, vec![1; expected]);
-                }
-                let inactive = game.with_props(press, &[("enabled", "false")]).unwrap();
-                game.world.set(1, 64, 1, inactive).unwrap();
-                assert!(
-                    !game
+                game.with_turn(|game, lp| {
+                    game.options.dedicated = Some(Vec::new());
+                    lp.common
+                        .lv
                         .world
-                        .block_entity_tickers()
-                        .iter()
-                        .any(|(pos, _)| *pos == (1, 64, 1))
-                );
-                assert!(!game.tick_mod_block_entity((1, 64, 1)));
-                game.world.set(1, 64, 1, press).unwrap();
-                assert!(
-                    game.world
-                        .block_entity_tickers()
-                        .iter()
-                        .any(|(pos, _)| *pos == (1, 64, 1))
-                );
-                assert!(game.tick_mod_block_entity((1, 64, 1)));
-                let Some(BlockEntity::Mod(press_row)) = game.world.block_entities.get(&(1, 64, 1))
-                else {
-                    panic!("press entity missing after rebind");
-                };
-                assert_eq!(press_row.data, [1, 1, 1, 1]);
-                // A declared type with no listener stays inert through its tick
-                // call: no data, no write.
-                game.tick_mod_block_entity((2, 64, 1));
-                let BlockEntity::Mod(entity) = game.world.block_entities.get(&(2, 64, 1)).unwrap()
-                else {
-                    panic!("bare entity missing")
-                };
-                assert!(
-                    entity.data.is_empty(),
-                    "a type no path gave a ticker changes nothing"
-                );
-                assert_eq!(entity.revision().changes(), 0, "no listener, no write");
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    let registry = game.pack.assets.registry;
+                    let press = registry.default_state(BOTH_BLOCK).unwrap();
+                    let bare = registry.default_state(BARE_BLOCK).unwrap();
+                    lp.common.lv.world.set(1, 64, 1, press).unwrap();
+                    lp.common.lv.world.set(2, 64, 1, bare).unwrap();
+                    for (pos, kind) in [
+                        ((1, 64, 1), "tick_paths:both"),
+                        ((2, 64, 1), "tick_paths:bare"),
+                    ] {
+                        lp.common.lv.world.block_entities.insert(
+                            pos,
+                            BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                                kind.into(),
+                                Default::default(),
+                            ))),
+                        );
+                    }
+                    // The level binds by the actual type and state; the bare type has no ticker.
+                    game.bind_server_ticking_states(lp);
+                    let tickers = lp.common.lv.world.block_entity_tickers();
+                    assert_eq!(
+                        tickers.iter().filter(|(pos, _)| *pos == (1, 64, 1)).count(),
+                        1
+                    );
+                    assert!(
+                        !tickers.iter().any(|(pos, _)| *pos == (2, 64, 1)),
+                        "a type with no ticker never reaches the ticking list"
+                    );
+                    // Exactly one tick per game tick, the type named by both paths:
+                    // the declaration and the part each count once, not twice.
+                    for expected in [1, 2, 3] {
+                        game.tick_mod_block_entity(lp, (1, 64, 1));
+                        let BlockEntity::Mod(entity) =
+                            lp.common.lv.world.block_entities.get(&(1, 64, 1)).unwrap()
+                        else {
+                            panic!("press entity missing")
+                        };
+                        assert_eq!(entity.data, vec![1; expected]);
+                    }
+                    let inactive = game.with_props(press, &[("enabled", "false")]).unwrap();
+                    lp.common.lv.world.set(1, 64, 1, inactive).unwrap();
+                    assert!(
+                        !lp.common
+                            .lv
+                            .world
+                            .block_entity_tickers()
+                            .iter()
+                            .any(|(pos, _)| *pos == (1, 64, 1))
+                    );
+                    assert!(!game.tick_mod_block_entity(lp, (1, 64, 1)));
+                    lp.common.lv.world.set(1, 64, 1, press).unwrap();
+                    assert!(
+                        lp.common
+                            .lv
+                            .world
+                            .block_entity_tickers()
+                            .iter()
+                            .any(|(pos, _)| *pos == (1, 64, 1))
+                    );
+                    assert!(game.tick_mod_block_entity(lp, (1, 64, 1)));
+                    let Some(BlockEntity::Mod(press_row)) =
+                        lp.common.lv.world.block_entities.get(&(1, 64, 1))
+                    else {
+                        panic!("press entity missing after rebind");
+                    };
+                    assert_eq!(press_row.data, [1, 1, 1, 1]);
+                    // A declared type with no listener stays inert through its tick
+                    // call: no data, no write.
+                    game.tick_mod_block_entity(lp, (2, 64, 1));
+                    let BlockEntity::Mod(entity) =
+                        lp.common.lv.world.block_entities.get(&(2, 64, 1)).unwrap()
+                    else {
+                        panic!("bare entity missing")
+                    };
+                    assert!(
+                        entity.data.is_empty(),
+                        "a type no path gave a ticker changes nothing"
+                    );
+                    assert_eq!(entity.revision().changes(), 0, "no listener, no write");
+                });
             },
         );
     });

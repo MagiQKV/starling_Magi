@@ -2,9 +2,10 @@
 //! would give and records every one-player send.
 use super::*;
 use crate::{
-    Backend, BackendMut, ChunkRef, DimensionKey, EntityReadError, EntityRef, Host, IPayloadContext,
-    LevelReadError, LevelRef, PAYLOAD_BUNDLE_LIMIT, PayloadAccepted, PayloadBundle, PayloadBytes,
-    PayloadSendError, PayloadToken, PlayerRef, Players, ServerHost, ToClient, Wire, WorldEpoch,
+    Backend, BackendMut, ChunkRef, DimensionKey, EntityId, EntityReadError, EntityRef, Host,
+    IPayloadContext, Incarnation, LevelReadError, LevelRef, PayloadAccepted, PayloadBundle,
+    PayloadBytes, PayloadSendError, PayloadToken, PlayerBodyRef, PlayerRecord, PlayerRef, Players,
+    ServerHost, ToClient, Wire, WorldEpoch,
 };
 use core::ops::ControlFlow;
 use std::collections::HashMap;
@@ -15,7 +16,16 @@ struct Counter {
 }
 
 fn player(id: u32) -> PlayerRef {
-    crate::__private::game::player_ref(EntityRef::new(WorldEpoch::new(1), id), id.into())
+    crate::__private::game::player_ref(
+        WorldEpoch::new(1),
+        PlayerRecord::new(id.into()).unwrap(),
+        id.into(),
+    )
+}
+
+/// The fixture's player `id` is the record and entity `id` both.
+fn record_id(player: PlayerRef) -> u32 {
+    u32::try_from(player.record().get()).unwrap()
 }
 
 fn overworld() -> LevelRef {
@@ -118,7 +128,7 @@ impl crate::prelude::EntityIdentityBackend for Double {
         }
         Ok(self
             .trackers
-            .get(&entity.id())
+            .get(&entity.id().get())
             .ok_or(EntityReadError::Stale)?
             .iter()
             .copied()
@@ -127,12 +137,26 @@ impl crate::prelude::EntityIdentityBackend for Double {
 }
 impl crate::prelude::EntityPositionBackend for Double {
     fn entity_position(&self, entity: EntityRef) -> Option<[f64; 3]> {
-        self.positions.get(&entity.id()).copied()
+        self.positions.get(&entity.id().get()).copied()
+    }
+}
+impl crate::prelude::EntitiesBackend for Double {
+    fn player_body(&self, player: PlayerRef) -> Option<PlayerBodyRef> {
+        if !self.everyone.0.contains(&player) {
+            return None;
+        }
+        let id = EntityId::new(record_id(player))?;
+        Some(mod_vocab::__private::game::player_body_ref(
+            player,
+            id,
+            Incarnation::ENTITY,
+        ))
     }
 }
 crate::impl_backend_areas!(
     Double,
     except(
+        entities,
         level_entities,
         level_chunks,
         entity_identity,
@@ -150,7 +174,7 @@ impl crate::prelude::PayloadsBackendMut for Double {
         if self.refused.contains(&player) {
             return Err(PayloadSendError::StaleEpoch);
         }
-        self.sent.push((player.entity().id(), bytes.0));
+        self.sent.push((record_id(player), bytes.0));
         Ok(PayloadAccepted::Queued)
     }
     fn player_send_bundled_payloads(
@@ -162,7 +186,7 @@ impl crate::prelude::PayloadsBackendMut for Double {
         if self.refused.contains(&player) {
             return Err(PayloadSendError::StaleEpoch);
         }
-        self.sent_bundles.push((player.entity().id(), entries));
+        self.sent_bundles.push((record_id(player), entries));
         Ok(PayloadAccepted::Queued)
     }
 }
@@ -171,24 +195,12 @@ impl Double {
         &self,
         bundle: &PayloadBundle,
     ) -> Result<Vec<(String, Vec<u8>)>, PayloadSendError> {
-        let raw = mod_vocab::__private::game::bundled_payloads(bundle);
-        if raw.len() > PAYLOAD_BUNDLE_LIMIT {
-            return Err(PayloadSendError::BundleTooLarge {
-                count: raw.len() as u64,
-                limit: PAYLOAD_BUNDLE_LIMIT as u64,
-            });
-        }
-        let mut entries = Vec::with_capacity(raw.len());
-        for (id, bytes, token) in raw {
-            if let Some(token) = token {
-                self.table.check_token(token)?;
-            }
-            if self.table.drop_counters(&id.0).is_some() {
-                return Err(PayloadSendError::DroppableInBundle(id.clone()));
-            }
-            entries.push((id.0.clone(), bytes.to_vec()));
-        }
-        Ok(entries)
+        Ok(self
+            .table
+            .validate_bundle(bundle)?
+            .into_iter()
+            .map(|(id, bytes)| (id.0.clone(), bytes.to_vec()))
+            .collect())
     }
     fn deliver_bundle_entries(
         &mut self,
@@ -199,7 +211,7 @@ impl Double {
         for &player in players {
             if !self.refused.contains(&player) {
                 self.sent_bundles
-                    .push((player.entity().id(), entries.to_vec()));
+                    .push((record_id(player), entries.to_vec()));
                 accepted += 1;
             }
         }
@@ -380,7 +392,11 @@ fn a_stale_token_is_refused_before_anything_is_sent() {
         refused
     );
     assert_eq!(stale.send_tracking_chunk(&mut host, chunk, &value), refused);
-    let entity = EntityRef::new(WorldEpoch::new(1), 9);
+    let entity = EntityRef::new(
+        WorldEpoch::new(1),
+        EntityId::new(9).unwrap(),
+        Incarnation::ENTITY,
+    );
     assert_eq!(
         stale.send_tracking_entity(&mut host, entity, true, &value),
         refused
@@ -392,7 +408,13 @@ fn a_stale_token_is_refused_before_anything_is_sent() {
 fn tracking_an_entity_reaches_its_trackers_and_itself_once_when_asked() {
     let (mut host, down, _) = setup();
     let value = Counter { counter: 1 };
-    let entity = |id| EntityRef::new(WorldEpoch::new(1), id);
+    let entity = |id: u32| {
+        EntityRef::new(
+            WorldEpoch::new(1),
+            EntityId::new(id).unwrap(),
+            Incarnation::ENTITY,
+        )
+    };
     // A zombie (entity 9) seen by players 1, 2 and 3.
     assert_eq!(
         down.send_tracking_entity(&mut host, entity(9), false, &value),
@@ -434,7 +456,11 @@ fn unavailable_tracking_refuses_before_any_further_lookup_or_delivery() {
     host.tracking_unavailable = true;
     let value = Counter { counter: 1 };
     let chunk = ChunkRef::new(overworld(), [0, 0]);
-    let entity = player(2).entity();
+    let entity = EntityRef::new(
+        WorldEpoch::new(1),
+        EntityId::new(2).unwrap(),
+        Incarnation::ENTITY,
+    );
     assert_eq!(
         down.send_tracking_chunk(&mut host, chunk, &value),
         Err(PayloadSendError::Unavailable)
@@ -452,7 +478,11 @@ fn an_empty_tracking_view_is_a_successful_send_to_zero_players() {
     host.watchers.clear();
     let value = Counter { counter: 1 };
     let chunk = ChunkRef::new(overworld(), [0, 0]);
-    let entity = player(4).entity();
+    let entity = EntityRef::new(
+        WorldEpoch::new(1),
+        EntityId::new(4).unwrap(),
+        Incarnation::ENTITY,
+    );
     assert_eq!(down.send_tracking_chunk(&mut host, chunk, &value), Ok(0));
     assert_eq!(
         down.send_tracking_entity(&mut host, entity, false, &value),
@@ -544,7 +574,13 @@ fn payload_bundle_reaches_every_target_and_reuses_staged_entries() {
     assert_eq!(bundle_recipients(&host), [2, 4]);
     host.sent_bundles.clear();
 
-    let entity = |id| EntityRef::new(WorldEpoch::new(1), id);
+    let entity = |id: u32| {
+        EntityRef::new(
+            WorldEpoch::new(1),
+            EntityId::new(id).unwrap(),
+            Incarnation::ENTITY,
+        )
+    };
     assert_eq!(
         bundle.send_tracking_entity(&mut host, entity(9), false),
         Ok(3)
@@ -586,7 +622,11 @@ fn payload_bundle_allows_empty_and_refuses_over_limit_or_stale_token_before_look
     host.sent_bundles.clear();
 
     let chunk = ChunkRef::new(overworld(), [0, 0]);
-    let entity = EntityRef::new(WorldEpoch::new(1), 9);
+    let entity = EntityRef::new(
+        WorldEpoch::new(1),
+        EntityId::new(9).unwrap(),
+        Incarnation::ENTITY,
+    );
 
     // Pin 4097 and 4096 independently of PAYLOAD_BUNDLE_LIMIT.
     let mut oversized = PayloadBundle::new();
@@ -704,7 +744,15 @@ fn payload_bundle_skips_refused_players_and_reports_unavailable_tracking() {
         Ok(0)
     );
     assert_eq!(
-        bundle.send_tracking_entity(&mut host, EntityRef::new(WorldEpoch::new(1), 77), true),
+        bundle.send_tracking_entity(
+            &mut host,
+            EntityRef::new(
+                WorldEpoch::new(1),
+                EntityId::new(77).unwrap(),
+                Incarnation::ENTITY
+            ),
+            true
+        ),
         Ok(0)
     );
     assert!(host.sent_bundles.is_empty());
@@ -715,7 +763,15 @@ fn payload_bundle_skips_refused_players_and_reports_unavailable_tracking() {
         Err(PayloadSendError::Unavailable)
     );
     assert_eq!(
-        bundle.send_tracking_entity(&mut host, player(2).entity(), true),
+        bundle.send_tracking_entity(
+            &mut host,
+            EntityRef::new(
+                WorldEpoch::new(1),
+                EntityId::new(2).unwrap(),
+                Incarnation::ENTITY
+            ),
+            true
+        ),
         Err(PayloadSendError::Unavailable)
     );
     assert!(host.sent_bundles.is_empty());

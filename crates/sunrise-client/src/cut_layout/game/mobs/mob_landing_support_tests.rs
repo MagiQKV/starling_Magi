@@ -9,6 +9,7 @@ use crate::settings::Settings;
 use std::sync::Arc;
 use sunrise_core::position::ChunkPos;
 use sunrise_level::chunk::Chunk;
+use sunrise_sim::store::base::BaseFlags;
 use {
     crate::game::*,
     sunrise_gameplay_common::game::{Options, Progress, execution_role},
@@ -48,19 +49,24 @@ fn game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.reset_entity_residency();
-    game.native_lifecycle
-        .begin_open(Some(mod_api::Authority::IntegratedServer));
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.block_ticks
-        .add_empty_chunk(ChunkPos::new(0, 0))
-        .unwrap();
-    game.load_ticking_neighbourhood(0, 0);
-    assert!(game.run_command("fill 0 99 0 15 99 15 stone"));
+    game.with_turn(|game, lp| {
+        game.native_lifecycle
+            .begin_open(Some(mod_api::Authority::IntegratedServer));
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        lp.common.load_ticking_neighbourhood(0, 0);
+        assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
+    });
     game
 }
 
@@ -69,43 +75,52 @@ fn game<'a>(
 fn drop_pig(x: f64) -> (f32, Option<[i32; 3]>, f64) {
     let mut resources = None;
     let mut game = game(&mut resources);
-    for command in [
-        "forceload add 0 0".to_owned(),
-        "tick freeze".to_owned(),
-        "fill 0 98 0 15 98 15 stone".to_owned(),
-        "fill 0 99 0 15 110 15 air".to_owned(),
-        "setblock 8 99 8 honey_block".to_owned(),
-        "setblock 9 99 8 stone".to_owned(),
-        format!(
-            "summon pig {x} 106 8.5 {{PersistenceRequired:1b,Silent:1b,Health:10f,\
+    game.with_turn(|game, lp| {
+        for command in [
+            "forceload add 0 0".to_owned(),
+            "tick freeze".to_owned(),
+            "fill 0 98 0 15 98 15 stone".to_owned(),
+            "fill 0 99 0 15 110 15 air".to_owned(),
+            "setblock 8 99 8 honey_block".to_owned(),
+            "setblock 9 99 8 stone".to_owned(),
+            format!(
+                "summon pig {x} 106 8.5 {{PersistenceRequired:1b,Silent:1b,Health:10f,\
              attributes:[{{id:\"minecraft:movement_speed\",base:0.0d}}],UUID:[I;68173,0,0,1]}}"
-        ),
-    ] {
-        assert!(game.run_command(&command), "{command}");
-    }
-    for _ in 0..24 {
-        assert!(game.run_command("tick step 1"));
-        game.tick_server(false).unwrap();
-    }
-    let pig = game
-        .entities
-        .mobs
-        .iter()
-        .find(|m| m.species() == sunrise_sim::mobs::Species::Pig)
-        .expect("the pig");
-    assert!(pig.ground.on_ground, "the pig has landed");
-    let support = pig.ground.supporting_block.map(|p| [p.x, p.y, p.z]);
-    let (health, y) = (pig.health, pig.core.position.y);
-    let handle = game
-        .entity(pig.core.id)
-        .expect("the landed pig's live handle");
-    assert!(game.run_command("fill 8 99 8 9 99 8 air"));
-    assert_eq!(
-        game.entity_on_block(handle),
-        support,
-        "the read does not rescan between moves"
-    );
-    (health, support, y)
+            ),
+        ] {
+            assert!(game.run_command(lp, &command), "{command}");
+        }
+        for _ in 0..24 {
+            assert!(game.run_command(lp, "tick step 1"));
+            game.tick_server(lp, false).unwrap();
+        }
+        let (pig_key, pig) = lp
+            .common
+            .lv
+            .bodies
+            .mobs
+            .iter()
+            .find(|(_, m)| m.species() == sunrise_sim::mobs::Species::Pig)
+            .expect("the pig");
+        let base = lp.common.lv.store.base(pig_key).unwrap();
+        assert!(
+            base.flags.contains(BaseFlags::ON_GROUND),
+            "the pig has landed"
+        );
+        let support = pig.ground.supporting_block.map(|p| [p.x, p.y, p.z]);
+        let health = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, pig_key)
+            .unwrap()
+            .health();
+        let (y, id) = (base.position().y, base.id.get());
+        let handle = game.entity(lp, id).expect("the landed pig's live handle");
+        assert!(game.run_command(lp, "fill 8 99 8 9 99 8 air"));
+        assert_eq!(
+            game.entity_on_block(lp, handle),
+            support,
+            "the read does not rescan between moves"
+        );
+        (health, support, y)
+    })
 }
 
 #[test]

@@ -13,8 +13,8 @@ use crate::{
 pub(super) fn light_region_ready(
     world: &World,
     in_range: impl Fn(i32, i32) -> bool,
-    decorated: &FxHashSet<(i32, i32)>,
-    protos: &FxHashMap<(i32, i32), Option<Proto>>,
+    decorated: &FxHashSet<(i32, i32)>,             // LOOKUP
+    protos: &FxHashMap<(i32, i32), Option<Proto>>, // LOOKUP
     x: i32,
     z: i32,
 ) -> bool {

@@ -14,3 +14,6 @@
 mod fields;
 pub use fields::{EntityFields, HasEntityFields};
 pub mod damage;
+pub mod damage_source;
+#[cfg(any(test, feature = "test-support"))]
+pub mod proof;

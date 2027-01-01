@@ -108,6 +108,7 @@ impl crate::game::ServerGame<'_> {
     /// inventory, and `replace` says whether the client is first sent a close.
     pub(in crate::game) fn player_open_chest_menu(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: mod_api::PlayerRef,
         rows: u8,
         title: Text,
@@ -122,8 +123,8 @@ impl crate::game::ServerGame<'_> {
         sunrise_protocol::buf::check_network_nbt(&title)
             .map_err(|_| OpenMenuError::TitleNotEncodable)?;
         let guest = self
-            .online_player_record(player)
-            .filter(|g| !g.dead && !g.disconnect_pending)
+            .online_player_record(lp, player)
+            .filter(|g| !self.guest_is_dead(lp, g) && !g.disconnect_pending)
             .ok_or(OpenMenuError::PlayerUnavailable)?;
         let conn = guest.conn;
         if self.menu_click_in_progress(conn) {
@@ -138,6 +139,7 @@ impl crate::game::ServerGame<'_> {
         items.resize(usize::from(rows) * 9, None);
         let (window, generation) = self
             .request_native_menu_open(
+                lp,
                 conn,
                 NativeMenuOpen {
                     menu,
@@ -156,28 +158,45 @@ impl crate::game::ServerGame<'_> {
     /// Returns the vanilla window id (`1..=100`) and generation when installed. A transaction
     /// or an older publication stages the request with a negative identity and generation zero,
     /// without changing the current menu or allocating a wire id.
-    fn request_native_menu_open(&mut self, conn: u32, open: NativeMenuOpen) -> Option<(i32, u64)> {
-        if self.menu_open_waits(conn) {
-            return Some((self.defer_menu_open(conn, PendingMenuOpen::Native(open)), 0));
+    fn request_native_menu_open(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        open: NativeMenuOpen,
+    ) -> Option<(i32, u64)> {
+        if self.menu_open_waits(lp, conn) {
+            return Some((
+                self.defer_menu_open(lp, conn, PendingMenuOpen::Native(open)),
+                0,
+            ));
         }
-        self.in_menu_owner_level(conn, |game| game.install_native_menu(conn, open))?
+        self.in_menu_owner_level(lp, conn, |game, lp| {
+            game.install_native_menu(lp, conn, open)
+        })?
     }
 
     pub(in crate::game) fn install_pending_menu_open(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         request: PendingMenuOpen,
     ) {
-        let opened = self.in_menu_owner_level(conn, |game| match request {
-            PendingMenuOpen::Native(open) => game.install_native_menu(conn, open).is_some(),
+        let opened = self.in_menu_owner_level(lp, conn, |game, lp| match request {
+            PendingMenuOpen::Native(open) => game.install_native_menu(lp, conn, open).is_some(),
             PendingMenuOpen::ModMenu(open) => {
-                matches!(game.finish_open_mod_menu(conn, open), Ok(Some(_)))
+                matches!(game.finish_open_mod_menu(lp, conn, open), Ok(Some(_)))
             }
             PendingMenuOpen::Block(player, entity) => {
-                matches!(game.finish_player_open_menu(conn, player, entity), Ok(true))
+                matches!(
+                    game.finish_player_open_menu(lp, conn, player, entity),
+                    Ok(true)
+                )
             }
             PendingMenuOpen::Ender(player, title) => {
-                matches!(game.finish_open_ender_chest(conn, player, title), Ok(true))
+                matches!(
+                    game.finish_open_ender_chest(lp, conn, player, title),
+                    Ok(true)
+                )
             }
         });
         if opened != Some(true) {
@@ -185,12 +204,35 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    fn install_native_menu(&mut self, conn: u32, open: NativeMenuOpen) -> Option<(i32, u64)> {
+    /// Whether the guest is dead, by its record: the turn's boxes while it acts, its slot otherwise.
+    fn guest_is_dead(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        guest: &sunrise_sim::lan::guest::Guest,
+    ) -> bool {
+        use sunrise_sim::lan::PlayerBodies as _;
+        crate::game::server_side::players::ServerPlayersRef::new(
+            &self.server.players,
+            &lp.common.pl,
+            &lp.pl,
+        )
+        .body_view(guest.player)
+        .expect("a listed guest row has a reachable player record")
+        .death
+        .dead
+    }
+
+    fn install_native_menu(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        open: NativeMenuOpen,
+    ) -> Option<(i32, u64)> {
         let guest = self.server.lan.as_ref()?.hub.guest(conn)?;
         if !guest.placed || !guest.participates_online() {
             return None;
         }
-        if guest.disconnect_pending || (open.content.is_some() && guest.dead) {
+        if guest.disconnect_pending || (open.content.is_some() && self.guest_is_dead(lp, guest)) {
             return None;
         }
         if self.menu_click_in_progress(conn) {
@@ -205,10 +247,10 @@ impl crate::game::ServerGame<'_> {
             extra,
             content,
         } = open;
-        self.guest_replace_menu(conn, replace == MenuReplace::CloseFirst, |game| {
+        self.guest_replace_menu(lp, conn, replace == MenuReplace::CloseFirst, |game, lp| {
             let gi = game.guest_index(conn)?;
             // The first contents show the player's own inventory and cursor, in their turn too.
-            let opened = game.with_own_record(gi, |lan, _, _| {
+            let opened = game.with_lan_records(lp, |lan, players, _, _| {
                 if lan.hub.guests[gi].disconnect_pending {
                     return None;
                 }
@@ -222,6 +264,7 @@ impl crate::game::ServerGame<'_> {
                     extra,
                     content.as_ref().map(|c| c.kind),
                     None,
+                    players,
                 )?;
                 if let Some(content) = content {
                     lan.hub.guests.update(gi, |g| {
@@ -234,30 +277,32 @@ impl crate::game::ServerGame<'_> {
                 }
                 Some((window, lan.hub.guests[gi].menu_generation))
             })?;
-            game.player_menu_opening(conn);
+            game.player_menu_opening(lp, conn);
             Some(opened)
         })
     }
     /// `ServerPlayer.containerCounter`: the window id the player's last opened menu took.
     pub(in crate::game) fn player_container_counter(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         player: mod_api::PlayerRef,
     ) -> Option<i32> {
         if !self.common.is_logical_server() {
             return None;
         }
-        Some(self.online_player_record(player)?.next_window)
+        Some(self.online_player_record(lp, player)?.next_window)
     }
     /// `ServerPlayer.nextContainerCounter` with no menu after it: the counter moves as an open
     /// moves it, and nothing opens or closes.
     pub(in crate::game) fn player_next_container_counter(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: mod_api::PlayerRef,
     ) -> Option<i32> {
         if !self.common.is_logical_server() {
             return None;
         }
-        let conn = self.online_player_record(player)?.conn;
+        let conn = self.online_player_record(lp, player)?.conn;
         self.server
             .lan
             .as_mut()?
@@ -270,6 +315,7 @@ impl crate::game::ServerGame<'_> {
     /// `replace` is the provider's choice of the client's close, as for `open_menu`.
     pub fn player_open_mod_menu(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: mod_api::PlayerRef,
         request: ModMenuOpen,
     ) -> Result<Option<MenuRef>, mod_api::OpenMenuError> {
@@ -303,8 +349,8 @@ impl crate::game::ServerGame<'_> {
             .map_err(|_| OpenMenuError::TitleNotEncodable)?;
         // A live handle of a connected player; a fake player has no connection.
         let guest = self
-            .online_player_record(player)
-            .filter(|g| !g.dead && !g.disconnect_pending)
+            .online_player_record(lp, player)
+            .filter(|g| !self.guest_is_dead(lp, g) && !g.disconnect_pending)
             .ok_or(OpenMenuError::PlayerUnavailable)?;
         if extra.len() > sunrise_protocol::menu_extra::max_data(guest.sender.menu_extra_rev) {
             return Err(OpenMenuError::TooLarge);
@@ -334,16 +380,19 @@ impl crate::game::ServerGame<'_> {
             opening_hand,
             replace,
         };
-        if self.menu_open_waits(conn) {
-            let staged = self.defer_menu_open(conn, PendingMenuOpen::ModMenu(open));
+        if self.menu_open_waits(lp, conn) {
+            let staged = self.defer_menu_open(lp, conn, PendingMenuOpen::ModMenu(open));
             return Ok(Some(menu_ref(player, staged, 0)));
         }
-        self.in_menu_owner_level(conn, |game| game.finish_open_mod_menu(conn, open))
-            .ok_or(OpenMenuError::PlayerUnavailable)?
+        self.in_menu_owner_level(lp, conn, |game, lp| {
+            game.finish_open_mod_menu(lp, conn, open)
+        })
+        .ok_or(OpenMenuError::PlayerUnavailable)?
     }
 
     fn finish_open_mod_menu(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         open: PendingModMenuOpen,
     ) -> Result<Option<MenuRef>, mod_api::OpenMenuError> {
@@ -361,8 +410,8 @@ impl crate::game::ServerGame<'_> {
             replace,
         } = open;
         let guest = self
-            .online_player_record(player)
-            .filter(|g| g.conn == conn && !g.dead && !g.disconnect_pending)
+            .online_player_record(lp, player)
+            .filter(|g| g.conn == conn && !self.guest_is_dead(lp, g) && !g.disconnect_pending)
             .ok_or(OpenMenuError::PlayerUnavailable)?;
         if extra.len() > sunrise_protocol::menu_extra::max_data(guest.sender.menu_extra_rev) {
             return Err(OpenMenuError::TooLarge);
@@ -380,22 +429,28 @@ impl crate::game::ServerGame<'_> {
             return Err(OpenMenuError::ClickInProgress);
         }
         if !self
-            .guest_may_open(conn, &id, pos)
+            .guest_may_open(lp, conn, &id, pos)
             .ok_or(OpenMenuError::PlayerUnavailable)?
         {
             return Ok(None);
         }
         let guest = self
-            .online_player_record(player)
-            .filter(|g| g.conn == conn && !g.dead && !g.disconnect_pending)
+            .online_player_record(lp, player)
+            .filter(|g| g.conn == conn && !self.guest_is_dead(lp, g) && !g.disconnect_pending)
             .ok_or(OpenMenuError::PlayerUnavailable)?;
-        let opening_item = opening_hand.map(|hand| (hand, self.held_by(guest, hand).1.cloned()));
+        let opening_item = opening_hand.map(|hand| {
+            (
+                hand,
+                Self::held_by(self.guest_view(lp, guest), hand).1.cloned(),
+            )
+        });
         let pos = pos.map(|[x, y, z]| (x, y, z));
         let opener_block = pos
-            .and_then(|pos| self.menu_opener_block(pos, &id))
+            .and_then(|pos| self.menu_opener_block(&lp.common, pos, &id))
             .map(Into::into);
         let (window, generation) = self
             .install_native_menu(
+                lp,
                 conn,
                 NativeMenuOpen {
                     menu: id,
@@ -417,7 +472,12 @@ impl crate::game::ServerGame<'_> {
     }
     /// Internal handle lookup for the native menu `uuid` has open as window `window`, for
     /// server-side recipe-book and slot-backing paths.
-    pub fn native_menu_ref(&self, uuid: u128, window: i32) -> Option<MenuRef> {
+    pub fn native_menu_ref(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        uuid: u128,
+        window: i32,
+    ) -> Option<MenuRef> {
         let conn = self.native_conn(uuid)?;
         self.server
             .lan
@@ -427,13 +487,14 @@ impl crate::game::ServerGame<'_> {
             .menu
             .as_ref()
             .filter(|m| m.window == window && m.slots == Slots::Native && !m.removed)?;
-        self.player_container_menu(self.player(uuid)?)
+        self.player_container_menu(lp, self.player(lp, uuid)?)
             .filter(|menu| menu.fields().window == window)
     }
     /// Replaces what the player's open native menu shows, without reopening it
     /// (`AbstractContainerMenu.sendAllDataToRemote`): the whole contents in one packet.
     pub(in crate::game) fn menu_set_items(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         menu: MenuRef,
         items: Vec<Option<ItemStack>>,
     ) -> Result<(), mod_api::MenuItemsRefusal> {
@@ -446,11 +507,11 @@ impl crate::game::ServerGame<'_> {
         }
         let player = menu.fields().player;
         let window = menu.fields().window;
-        if self.online_player_record(player).is_none() {
+        if self.online_player_record(lp, player).is_none() {
             return Err(MenuItemsRefusal::NoPlayer);
         }
         let guest = self
-            .native_menu_guest(menu)
+            .native_menu_guest(lp, menu)
             .ok_or(MenuItemsRefusal::NotOpen)?;
         let conn = guest.conn;
         let open = guest
@@ -467,7 +528,7 @@ impl crate::game::ServerGame<'_> {
         items.resize(size, None);
         let transactional = !self.common.transactions.is_empty();
         if transactional {
-            self.journal_menus(player);
+            self.journal_menus(lp, player);
             self.server
                 .lan
                 .as_mut()
@@ -476,16 +537,17 @@ impl crate::game::ServerGame<'_> {
                 .guests
                 .update(gi, |g| g.native_menu = items);
         } else {
-            self.with_own_record(gi, |host, _, _| {
+            self.with_lan_records(lp, |host, players, _, _| {
                 host.hub
                     .guests
                     .update(gi, |g| g.native_menu = items.clone());
-                host.hub.send_menu_content(gi, items);
+                host.hub.send_menu_content(gi, items, players);
                 Some(())
             });
         }
         if transactional {
             self.reply_menu_click(
+                lp,
                 conn,
                 sunrise_gameplay_common::game::lan_menu_data::ClickReply::Resend(window),
             );
@@ -517,10 +579,16 @@ impl GuestMenus {
 /// The menu `conn` has open, whichever way the game keeps it: a block's
 /// container, a trade, a crafting table, a workstation, a lectern or a
 /// mount's inventory. Not the player's own inventory menu.
-pub fn open_menu_of(host: &LanHost, conn: u32) -> Option<(i32, &str, Option<[i32; 3]>)> {
+pub fn open_menu_of<'h>(
+    host: &'h LanHost,
+    players: &'h crate::game::server_side::players::Players,
+    turn: &'h crate::game::server_side::ServerPlayer,
+    conn: u32,
+) -> Option<(i32, &'h str, Option<[i32; 3]>)> {
     let g = host.hub.guest(conn)?;
-    let play = host.play.get(&conn);
-    let menus = host.menus.get(&conn);
+    let play = players.by_conn(host, conn);
+    let menus = crate::game::server_side::lan_crafting::conn_player(players, turn, host, conn)
+        .map(|player| &player.menus);
     if let Some(m) = &g.menu {
         // A vehicle's menu is keyed by a stand-in, not a block.
         let pos = m
@@ -539,14 +607,14 @@ pub fn open_menu_of(host: &LanHost, conn: u32) -> Option<(i32, &str, Option<[i32
             sunrise_gameplay_common::game::lan_station_data::menu_of(st.kind)?.0,
             Some(st.pos),
         )
-    } else if let Some(l) = play.and_then(|p| p.lectern.as_ref()) {
+    } else if let Some(l) = play.and_then(|p| p.server.lectern.as_ref()) {
         (
             l.window,
             "minecraft:lectern",
             Some([l.key.0, l.key.1, l.key.2]),
         )
     } else {
-        let m = play.and_then(|p| p.mount_window.as_ref())?;
+        let m = play.and_then(|p| p.server.mount_window.as_ref())?;
         (m.window, MOUNT_MENU, None)
     };
     Some((window, menu, pos))
@@ -557,11 +625,16 @@ impl crate::game::ServerGame<'_> {
     /// `ServerPlayer.openMenu` / `openHorseInventory`: called only after
     /// constructing the menu, queuing its open packet and sending full contents.
     /// Remember it before dispatch so a hook can close it synchronously.
-    pub fn player_menu_opening(&mut self, conn: u32) {
-        let Some(host) = self.server.lan.as_mut() else {
+    pub fn player_menu_opening(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) {
+        let Some(host) = self.server.lan.as_ref() else {
             return;
         };
-        let Some((window, menu, pos)) = open_menu_of(host, conn) else {
+        let Some((window, menu, pos)) = open_menu_of(host, &self.server.players, &lp.pl, conn)
+        else {
             return;
         };
         let Some(guest) = host.hub.guest(conn) else {
@@ -577,30 +650,39 @@ impl crate::game::ServerGame<'_> {
                 .as_ref()
                 .and_then(|menu| menu.block_openers.clone()),
         };
-        host.menus.entry(conn).or_default().menu_heard = Some(menu.clone());
-        self.player_menu_changed(conn, menu, true);
+        if let Some(menus) = self.guest_menus_mut(lp, conn) {
+            menus.menu_heard = Some(menu.clone());
+        }
+        self.player_menu_changed(lp, conn, menu, true);
     }
 
     /// `conn`'s tracked menu closes with the guest's state in place
     /// (`ServerPlayer.doCloseContainer`). Close listeners are checked independently
     /// of open listeners.
-    pub(in crate::game) fn player_menu_closing(&mut self, conn: u32, window: i32, generation: u64) {
-        let heard = self
-            .server
-            .lan
-            .as_mut()
-            .and_then(|host| host.menus.get_mut(&conn))
-            .and_then(|p| {
-                p.owned_menu = None;
-                p.menu_heard
-                    .take_if(|menu| menu.window == window && menu.generation == generation)
-            });
+    pub(in crate::game) fn player_menu_closing(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        window: i32,
+        generation: u64,
+    ) {
+        let heard = self.guest_menus_mut(lp, conn).and_then(|p| {
+            p.owned_menu = None;
+            p.menu_heard
+                .take_if(|menu| menu.window == window && menu.generation == generation)
+        });
         if let Some(old) = heard {
-            self.player_menu_changed(conn, old, false);
+            self.player_menu_changed(lp, conn, old, false);
         }
     }
 
-    fn player_menu_changed(&mut self, conn: u32, menu: HeardMenu, open: bool) {
+    fn player_menu_changed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        menu: HeardMenu,
+        open: bool,
+    ) {
         let hook = if open {
             mod_api::HookId::PlayerContainerOpen
         } else {
@@ -612,7 +694,9 @@ impl crate::game::ServerGame<'_> {
             .as_deref()
             .copied()
             .unwrap_or_default()
-            .map(|opener| opener.filter(|&(pos, _)| self.common.mod_menu_at(pos).is_some()));
+            .map(|opener| {
+                opener.filter(|&(pos, _)| self.common.mod_menu_at(&lp.common, pos).is_some())
+            });
         if !heard && openers == [None; 2] {
             return;
         }
@@ -626,24 +710,24 @@ impl crate::game::ServerGame<'_> {
         };
         let uuid = guest.uuid;
         let name = (heard && open).then(|| guest.name.clone());
-        let dimension = self.common.dim.id();
-        self.player_hook(conn, move |g| {
+        let dimension = lp.common.lv.dim().id();
+        self.player_hook(lp, conn, move |g, lp| {
             for (pos, generation) in openers.into_iter().flatten() {
-                g.mod_container_player_opener_for(pos, open, Some(generation));
+                g.mod_container_player_opener_for(lp, pos, open, Some(generation));
             }
             if heard {
-                let player = g.player(uuid);
+                let player = g.player(lp, uuid);
                 let handle = player.and_then(|player| {
                     let closing = menu_ref(player, menu.window, menu.generation);
-                    g.native_menu_guest(closing)?;
+                    g.native_menu_guest(lp, closing)?;
                     Some(closing)
                 });
                 if let Some(name) = name {
                     g.native_player_container_open(
-                        uuid, &name, dimension, &menu.menu, menu.pos, handle,
+                        lp, uuid, &name, dimension, &menu.menu, menu.pos, handle,
                     );
                 } else if !open && let Some(player) = player {
-                    g.native_player_container_close(player, &menu.menu, menu.pos, handle);
+                    g.native_player_container_close(lp, player, &menu.menu, menu.pos, handle);
                 }
             }
         });
@@ -651,24 +735,33 @@ impl crate::game::ServerGame<'_> {
 
     /// Runs a player hook with the guest's state in place, or as it is when
     /// the guest has no body to swap in.
-    fn player_hook(&mut self, conn: u32, f: impl FnOnce(&mut Self)) {
+    fn player_hook(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        f: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn),
+    ) {
         let mut f = Some(f);
-        if self.server.lan_acting != Some(conn) {
-            self.as_guest(conn, |g| {
+        if self.server.players.actor_conn() != Some(conn) {
+            self.as_player(lp, conn, |g, lp| {
                 if let Some(f) = f.take() {
-                    f(g);
+                    f(g, lp);
                 }
             });
         }
         if let Some(f) = f {
-            f(self);
+            f(self, lp);
         }
     }
 
     /// Delivers a detached `AbstractContainerMenu.removed` event: ends backed slot places
     /// and invokes the owning `MenuPart::menu_removed` (with `player: None` if the player is
     /// already gone).
-    pub(in crate::game) fn deliver_menu_removed(&mut self, event: NativeMenuEvent) {
+    pub(in crate::game) fn deliver_menu_removed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        event: NativeMenuEvent,
+    ) {
         let NativeMenuEvent::Closed {
             uuid,
             window,
@@ -681,68 +774,72 @@ impl crate::game::ServerGame<'_> {
         else {
             return;
         };
-        self.menu_places_closed(uuid, window);
+        self.menu_places_closed(lp, uuid, window);
         if mod_api::__private::has_part_hook(mod_api::HookId::MenuRemoved) {
             use sunrise_gameplay_common::game::api_values::TryIntoApi;
             let owned_slots: Vec<_> = owned_slots
                 .iter()
                 .map(|slot| slot.as_ref().and_then(|stack| stack.try_into_api().ok()))
                 .collect();
-            let player = self.player(uuid);
-            self.native_menu_removed(mod_api::__private::MenuRemovedCall {
-                menu: &menu,
-                block: block.as_deref(),
-                player,
-                uuid,
-                window,
-                opening_hand,
-                owned_slots: &owned_slots,
-            });
+            let player = self.player(lp, uuid);
+            self.native_menu_removed(
+                lp,
+                mod_api::__private::MenuRemovedCall {
+                    menu: &menu,
+                    block: block.as_deref(),
+                    player,
+                    uuid,
+                    window,
+                    opening_hand,
+                    owned_slots: &owned_slots,
+                },
+            );
         }
     }
 
     /// The notices the hub collected, dispatched with the hub in `self.lan` and no guest turn active.
-    pub fn run_native_menu_events(&mut self) {
-        loop {
-            let Some(host) = self.server.lan.as_mut() else {
-                return;
-            };
-            if host.hub.native_menu_events.is_empty() {
-                return;
-            }
-            match host.hub.native_menu_events.remove(0) {
-                NativeMenuEvent::ReturnCarried { conn, item } => {
-                    if let Some(gi) = self.guest_index(conn) {
-                        self.lan_place_back(gi, vec![item]);
-                    }
+    pub fn run_native_menu_events(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        self.with_deferred_menu_drop_pass(lp, |game, lp| {
+            loop {
+                let Some(host) = game.server.lan.as_mut() else {
+                    return;
+                };
+                if host.hub.native_menu_events.is_empty() {
+                    return;
                 }
-                NativeMenuEvent::ReturnProcessingInputs {
-                    conn,
-                    items,
-                    drop_instead,
-                } => {
-                    if let Some(gi) = self.guest_index(conn) {
-                        let dead = self
-                            .server
-                            .lan
-                            .as_ref()
-                            .is_some_and(|host| host.hub.guests[gi].dead);
-                        if drop_instead || dead {
-                            self.drop_guest_items(gi, items);
-                        } else {
-                            self.lan_place_back(gi, items);
+                match host.hub.native_menu_events.remove(0) {
+                    NativeMenuEvent::ReturnCarried { conn, item } => {
+                        if let Some(gi) = game.guest_index(conn) {
+                            game.lan_place_back(lp, gi, vec![item]);
                         }
                     }
-                }
-                event @ NativeMenuEvent::Closed { .. } => {
-                    self.deliver_menu_removed(event);
-                }
-                // A write to a backed menu's storage (#3385): its slots looked at again.
-                NativeMenuEvent::PlacesChanged { uuid, window } => {
-                    self.menu_places_changed(uuid, window)
+                    NativeMenuEvent::ReturnProcessingInputs {
+                        conn,
+                        items,
+                        drop_instead,
+                    } => {
+                        if let Some(gi) = game.guest_index(conn) {
+                            let dead =
+                                game.server.lan.as_ref().is_some_and(|host| {
+                                    game.guest_is_dead(lp, &host.hub.guests[gi])
+                                });
+                            if drop_instead || dead {
+                                game.drop_guest_items_retained(lp, conn, items);
+                            } else {
+                                game.lan_place_back(lp, gi, items);
+                            }
+                        }
+                    }
+                    event @ NativeMenuEvent::Closed { .. } => {
+                        game.deliver_menu_removed(lp, event);
+                    }
+                    // A write to a backed menu's storage (#3385): its slots looked at again.
+                    NativeMenuEvent::PlacesChanged { uuid, window } => {
+                        game.menu_places_changed(lp, uuid, window)
+                    }
                 }
             }
-        }
+        });
     }
 }
 
@@ -759,27 +856,50 @@ pub mod tests {
     use sunrise_sim::lan::{Out, PlayerSender};
 
     /// Guest 1 (UUID 123) on a world open to LAN, and what their client is sent.
-    pub fn watched_guest(game: &mut crate::game::ServerGame<'_>) -> mpsc::Receiver<Out> {
-        open_to_lan(game);
+    pub fn watched_guest(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> mpsc::Receiver<Out> {
+        open_to_lan(game, lp);
         watch_guest_in_hub(game)
     }
 
     pub fn watch_guest_in_hub(game: &mut crate::game::ServerGame<'_>) -> mpsc::Receiver<Out> {
         let (tx, rx) = mpsc::channel();
+        let key = sunrise_sim::lan::PlayerSlab::allocate(
+            &mut game.server.players,
+            sunrise_sim::lan::ActorIdentity {
+                conn: 1,
+                uuid: 123,
+                entity_id: 20,
+                fake: false,
+                name: "guest1".into(),
+            },
+        )
+        .unwrap();
         let mut player = guest(1);
+        player.player = key;
         player.sender = PlayerSender::new(tx, Arc::default());
-        game.server.lan.as_mut().unwrap().hub.guests.push(player);
+        game.server
+            .lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .push(player, &mut game.server.players);
         rx
     }
 
     pub fn open(
         game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
         rows: u8,
         title: &str,
         replace: MenuReplace,
     ) -> MenuRef {
-        let player = game.player(123).unwrap();
-        let host: &mut dyn ServerHost = game;
+        let player = game.player(lp, 123).unwrap();
+        let mut at = sunrise_gameplay_common::game::SideGame::at(game, lp);
+        let host: &mut dyn ServerHost = &mut at;
         player
             .open_chest_menu(
                 host,
@@ -795,13 +915,14 @@ pub mod tests {
     /// key of [`MOD_MENU`].
     pub fn mod_menu_guest(
         game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
     ) -> (mpsc::Receiver<Out>, mod_api::MenuKey) {
-        let rx = watched_guest(game);
+        let rx = watched_guest(game, lp);
         game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
             g.brand = "sunrise".into();
             g.sender.menu_extra_rev = 1;
         });
-        let key = super::super::native_guest_turn_tests::register_test_menu(game, MOD_MENU);
+        let key = super::super::native_guest_turn_tests::register_test_menu(game, lp, MOD_MENU);
         rx.try_iter().for_each(drop); // Registry setup sent reload packets, not part of these opens.
         (rx, key)
     }

@@ -44,7 +44,7 @@ pub fn place<T>(list: &[T], from: usize, is: impl Fn(&T) -> bool) -> Option<usiz
 /// told during the loop changed the list (`places`, by id), then by its id (`slots`), if it is
 /// still there.
 pub fn slot_place(
-    places: &Option<sunrise_level::fast_hash::FxHashMap<u32, usize>>,
+    places: &Option<sunrise_level::fast_hash::FxHashMap<u32, usize>>, // LOOKUP
     slots: &[u32],
     slot: usize,
 ) -> Option<usize> {
@@ -161,9 +161,9 @@ pub trait NativeTicksGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// A round for a family about to tick, on the server or on a client, with zero preparation
     /// when neither `entity_tick_pre`, `entity_tick_post` nor `entity_entering_section` is
     /// subscribed.
-    fn native_tick_round(&mut self) -> TickRound {
+    fn native_tick_round(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) -> TickRound {
         let told = self.native_tick_told();
-        let sections = self.side_tick_uses_server_sections();
+        let sections = self.side_tick_uses_server_sections(lp);
         TickRound {
             told,
             sections,
@@ -178,12 +178,19 @@ pub trait NativeTicksGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     /// `native_entity_tick_pre` for one entity about to tick: returns whether its tick runs.
-    fn native_tick_pre_one(&mut self, round: &mut TickRound, id: u32, kind: &str) -> bool {
+    fn native_tick_pre_one(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        round: &mut TickRound,
+        id: u32,
+        kind: &str,
+    ) -> bool {
         if !round.told.pre {
             return true;
         }
         let mut canceled = false;
-        self.native_entity_tick_pre(self.dim.id(), id, kind, &mut canceled);
+        let __dim = lp.common.lv.dim().id();
+        self.native_entity_tick_pre(&mut *lp, __dim, id, kind, &mut canceled);
         if canceled {
             round.canceled.push(id);
         }
@@ -191,9 +198,16 @@ pub trait NativeTicksGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     /// `native_entity_tick_post` for one entity, right after its tick, its move filed and told.
-    fn native_tick_post_one(&mut self, round: &TickRound, id: u32, kind: &str) {
+    fn native_tick_post_one(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        round: &TickRound,
+        id: u32,
+        kind: &str,
+    ) {
         if round.told.post {
-            self.native_entity_tick_post(self.dim.id(), id, kind);
+            let __dim = lp.common.lv.dim().id();
+            self.native_entity_tick_post(&mut *lp, __dim, id, kind);
         }
     }
 }

@@ -15,10 +15,12 @@ use crate::game::ClientGame;
 use crate::game::client_side::remote_client::RemoteDimensionEntry;
 use std::sync::Arc;
 use sunrise_client::level_loading::Reason;
+use sunrise_core::LevelKey;
 use sunrise_protocol::packets::{
     Empty,
     play::{self, Serverbound as S},
 };
+use sunrise_sim::lan::view_transition::{RoleBinding, RoleSet, ViewRole, ViewTransition};
 
 /// `ClientboundRespawnPacket.KEEP_ALL_DATA`: the Respawn of a travel.
 const KEEP_ALL_DATA: i8 = 3;
@@ -37,20 +39,96 @@ impl ClientGame<'_> {
     /// the level with its loading screen.
     pub(in crate::game::client_side) fn enter_respawn_level(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         p: &play::Respawn,
         entry: RemoteDimensionEntry,
         reason: Reason,
     ) {
         let Some(travel) = self.take_travel(p) else {
-            if let Some(r) = self.client.remote.as_mut() {
-                r.viewed.clear();
-            }
-            self.enter_remote_dimension(&p.spawn, entry, reason);
+            self.enter_remote_dimension_with_roles(lp, &p.spawn, entry, reason, Some(None));
             return;
         };
-        self.keep_as_viewed(travel.slot, travel.entered.columns, p.spawn.seed);
-        self.enter_remote_dimension(&p.spawn, entry, reason);
-        self.adopt_viewed_world(travel.entered);
+        self.keep_as_viewed(lp, travel.slot, travel.entered.columns, p.spawn.seed);
+        self.enter_remote_dimension_with_roles(
+            lp,
+            &p.spawn,
+            entry,
+            reason,
+            Some(Some(travel.slot)),
+        );
+        self.adopt_viewed_world(lp, travel.entered);
+    }
+
+    /// A respawn's role rebuild at its place in the level entry: a respawn that is no travel also drops every viewed world.
+    pub(in crate::game::client_side) fn apply_respawn_roles(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        dimension: &str,
+        roles: Option<Option<i32>>,
+    ) {
+        let Some(travel_slot) = roles else {
+            return;
+        };
+        self.rebuild_view_roles(lp, dimension, travel_slot);
+        if travel_slot.is_none()
+            && let Some(r) = self.client.remote.as_mut()
+        {
+            r.viewed.clear();
+        }
+    }
+
+    /// Rebuilds the replica registry's view roles on Respawn, swapping on travel or resetting otherwise.
+    fn rebuild_view_roles(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        dimension: &str,
+        travel_slot: Option<i32>,
+    ) {
+        let entered = match LevelKey::parse(dimension) {
+            Ok(entered) => entered,
+            Err(err) => {
+                log::warn!("Sunrise: the replicas stay bound, the level is invalid: {err}");
+                return;
+            }
+        };
+        let held = self.client.replicas.binding();
+        if held.level == entered {
+            return;
+        }
+        let Some(epoch) = held.epoch.next() else {
+            log::warn!("Sunrise: the replicas stay bound, the view epochs are spent");
+            return;
+        };
+        let active = RoleBinding {
+            role: ViewRole::Active,
+            epoch,
+            level: entered,
+        };
+        let viewed_role = |slot: i32| u8::try_from(slot).ok().filter(|&slot| slot < 31);
+        let transition = match travel_slot.and_then(viewed_role) {
+            Some(slot) => ViewTransition::Swap {
+                a: active,
+                b: RoleBinding {
+                    role: ViewRole::Viewed(slot),
+                    epoch,
+                    level: held.level,
+                },
+            },
+            None => {
+                let open = self.client.remote.as_ref().map_or(RoleSet::EMPTY, |r| {
+                    (r.viewed.worlds.keys().copied())
+                        .filter_map(viewed_role)
+                        .fold(RoleSet::EMPTY, |set, slot| set.with(ViewRole::Viewed(slot)))
+                });
+                ViewTransition::Reset {
+                    retire: open.with(ViewRole::Active),
+                    reopen: std::iter::once(active).collect(),
+                }
+            }
+        };
+        if let Err(refused) = self.apply_view_transition(lp, &transition) {
+            log::warn!("Sunrise: the view transition was refused: {refused}");
+        }
     }
 
     /// The viewed world `p` travels into, taken out, if it is one: a Respawn keeping all data
@@ -79,26 +157,27 @@ impl ClientGame<'_> {
     /// for the server's `swap` to bind it to `slot`. Its columns leave the player's level for the
     /// mods, as when it goes (`forget_all_remote_columns`); a placeholder stands until
     /// `enter_remote_dimension` makes the new level's world.
-    fn keep_as_viewed(&mut self, slot: i32, cap: u32, seed: i64) {
+    fn keep_as_viewed(&mut self, lp: &mut crate::game::ClientTurn, slot: i32, cap: u32, seed: i64) {
         // Hidden ring slots are not part of the view the server is replacing this level with.
-        let mut hidden = self
+        let mut hidden = lp
             .common
+            .lv
             .world
             .chunks
             .resident_keys()
-            .filter(|key| !self.common.world.chunks.contains_key(key))
+            .filter(|key| !lp.common.lv.world.chunks.contains_key(key))
             .collect();
-        self.forget_remote_columns(&mut hidden, false);
-        let mut columns: Vec<(i32, i32)> = self.common.world.chunks.keys().copied().collect();
+        self.forget_remote_columns(lp, &mut hidden, false);
+        let mut columns: Vec<(i32, i32)> = lp.common.lv.world.chunks.keys().copied().collect();
         columns.sort_unstable();
         for (x, z) in columns {
-            self.client_chunk_unload(x, z, false);
+            self.client_chunk_unload(lp, x, z, false);
         }
         // The mods' extra block models were for the player's level.
-        self.common.world.clear_extra_models();
+        lp.common.lv.world.clear_extra_models();
         let air = self.common.res.facts().air;
         let world = std::mem::replace(
-            &mut self.common.world,
+            &mut lp.common.lv.world,
             sunrise_gameplay_common::game::world_for_mods(air, seed),
         );
         let Some(r) = self.client.remote.as_mut() else {
@@ -107,6 +186,9 @@ impl ClientGame<'_> {
         let clock = default_clock(r, &r.dimension);
         let mut kept = ViewedWorld::new(r.level.clone(), r.chunk_format.clone(), clock, world, cap);
         kept.nether_shading = self.client.streaming.nether_shading;
+        kept.game_time = self.common.level_data.game_time;
+        kept.day_time = self.common.day_time(&lp.common.lv);
+        kept.weather = self.common.level_data.weather;
         r.viewed.hold_left(slot, kept);
     }
 
@@ -115,20 +197,22 @@ impl ClientGame<'_> {
     /// then those its chunk packets carried, with the data sent since. Each column then loads for
     /// the mods, as a chunk packet's does. The level is on the client already: no loading screen
     /// waits for it, and the server hears at once that it is loaded.
-    fn adopt_viewed_world(&mut self, entered: ViewedWorld) {
+    fn adopt_viewed_world(&mut self, lp: &mut crate::game::ClientTurn, entered: ViewedWorld) {
         let ViewedWorld {
             mut world,
             block_entities: mut sent,
+            weather,
             ..
         } = entered;
-        self.common.world.weather = world.weather;
+        self.common.level_data.weather = weather;
+        lp.common.lv.world.weather = world.weather;
         let mut columns: Vec<(i32, i32)> = world.chunks.keys().copied().collect();
         columns.sort_unstable();
         for key in &columns {
             if let Some(chunk) = world.chunks.remove(key) {
                 self.client
                     .streaming
-                    .insert_remote(&mut self.common.world, Arc::unwrap_or_clone(chunk));
+                    .insert_remote(&mut lp.common.lv.world, Arc::unwrap_or_clone(chunk));
             }
         }
         let mut kept: Vec<(i32, i32, i32)> = world.block_entities.keys().copied().collect();
@@ -137,25 +221,25 @@ impl ClientGame<'_> {
             let _load = sunrise_level::spans::raw_flight_guard("load_block_entities");
             for pos in kept {
                 if let Some(entity) = world.block_entities.remove(&pos) {
-                    self.common.world.block_entities.insert(pos, entity);
+                    lp.common.lv.world.block_entities.insert(pos, entity);
                     sunrise_level::spans::note_block_entity_loads(1);
-                    let state = self.common.world.block(pos.0, pos.1, pos.2);
-                    self.sync_block_entity(pos, None, state);
+                    let state = lp.common.lv.world.block(pos.0, pos.1, pos.2);
+                    self.sync_block_entity(lp, pos, None, state);
                 }
             }
         }
         for key in columns {
             if let Some(infos) = sent.remove(&key) {
-                self.load_block_entities(key, &infos);
+                self.load_block_entities(lp, key, &infos);
             }
-            self.ask_chunk_light_emission(key);
-            self.client_chunk_load(key.0, key.1);
+            self.ask_chunk_light_emission(lp, key);
+            self.client_chunk_load(lp, key.0, key.1);
         }
         if let Some(r) = self.client.remote.as_mut() {
             r.awaiting_viewed_chunk_center = true;
             r.level_load.finish();
         }
-        self.send(S::PlayerLoaded(Empty));
+        self.send(lp, S::PlayerLoaded(Empty));
     }
 }
 

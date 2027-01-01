@@ -60,7 +60,13 @@ enum TerrainDraws {
 /// The world's tags replaced, as a server's tags packet (which `/reload` sends) replaces them:
 /// `minecraft:logs` holds `logs`, `minecraft:swords` `swords` and `minecraft:skeletons`
 /// `skeletons`.
-fn retag(game: &mut ClientGame<'_>, logs: &[&str], swords: &[&str], skeletons: &[&str]) {
+fn retag(
+    game: &mut ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    logs: &[&str],
+    swords: &[&str],
+    skeletons: &[&str],
+) {
     let builtin = game.client.remote.as_ref().unwrap().builtin.clone();
     let update = crate::game::client_side::remote_tags::tests::update(
         &builtin,
@@ -70,7 +76,8 @@ fn retag(game: &mut ClientGame<'_>, logs: &[&str], swords: &[&str], skeletons: &
             ("minecraft:entity_type", "minecraft:skeletons", skeletons),
         ],
     );
-    game.handle_packet(Clientbound::UpdateTags(update)).unwrap();
+    game.handle_packet(lp, Clientbound::UpdateTags(update))
+        .unwrap();
 }
 
 /// The ids the pack gives the held or rendered oak log, stone, oak slab, iron sword and stick
@@ -131,128 +138,141 @@ fn tag_id_frames(name: &str, draws: TerrainDraws) {
         ],
     );
     with_client_game(|game| {
-        let blocks = |game: &ClientGame<'_>| {
-            [
-                state(game, "minecraft:oak_log", &[("axis", "y")]),
-                state(
-                    game,
-                    "minecraft:oak_slab",
-                    &[("type", "bottom"), ("waterlogged", "false")],
-                ),
-            ]
-        };
-        let Some(_event_loop) = scene_of(game, matches!(draws, TerrainDraws::Flat), blocks) else {
-            sunrise_client_render::gfx::test_gpu::skip_or_fail(format_args!(
-                "{name}: this adapter has no flat section draws"
-            ));
-            return;
-        };
-        let native = slabs_drawn(game);
-        for pixel in native {
-            assert!(pixel != RED && pixel != GREEN, "{native:?}");
-        }
-        // The server's tags: oak logs, iron swords and skeletons.
-        retag(
-            game,
-            &["minecraft:oak_log"],
-            &["minecraft:iron_sword"],
-            &["minecraft:skeleton"],
-        );
-        let items = game.items();
-        assert!(
-            items.block_tags["minecraft:logs"].contains("minecraft:oak_log")
-                && items.item_tags["minecraft:swords"].contains("minecraft:iron_sword")
-                && (items.entity_type_tags).contains("minecraft:skeletons", "minecraft:skeleton"),
-            "the fixture's tags list oak logs, iron swords and skeletons"
-        );
+        game.with_here(|game, lp| {
+            let blocks = |game: &ClientGame<'_>| {
+                [
+                    state(game, "minecraft:oak_log", &[("axis", "y")]),
+                    state(
+                        game,
+                        "minecraft:oak_slab",
+                        &[("type", "bottom"), ("waterlogged", "false")],
+                    ),
+                ]
+            };
+            let Some(_event_loop) = scene_of(game, lp, matches!(draws, TerrainDraws::Flat), blocks)
+            else {
+                sunrise_client_render::gfx::test_gpu::skip_or_fail(format_args!(
+                    "{name}: this adapter has no flat section draws"
+                ));
+                return;
+            };
+            let native = slabs_drawn(game, lp);
+            for pixel in native {
+                assert!(pixel != RED && pixel != GREEN, "{native:?}");
+            }
+            // The server's tags: oak logs, iron swords and skeletons.
+            retag(
+                game,
+                lp,
+                &["minecraft:oak_log"],
+                &["minecraft:iron_sword"],
+                &["minecraft:skeleton"],
+            );
+            let items = game.items();
+            assert!(
+                items.block_tags["minecraft:logs"].contains("minecraft:oak_log")
+                    && items.item_tags["minecraft:swords"].contains("minecraft:iron_sword")
+                    && (items.entity_type_tags)
+                        .contains("minecraft:skeletons", "minecraft:skeleton"),
+                "the fixture's tags list oak logs, iron swords and skeletons"
+            );
 
-        game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
-        assert_eq!(
-            pack_frames(game, slabs_drawn),
-            [GREEN, RED],
-            "the log through %minecraft:logs"
-        );
-        // The way this case's terrain reads its ids: the section arena has a normal stream only
-        // where the pack's per-section draws read no pages (`follow_arena_layout`).
-        let renderer = game.client.renderer.0.as_ref().unwrap();
-        let (pages, normals) = (
-            renderer.section_arena_pages().0,
-            renderer.section_arena_normals().0,
-        );
-        match draws {
-            TerrainDraws::Pages => assert!(pages && !normals, "per-section draws read the pages"),
-            TerrainDraws::Normals => assert!(normals, "per-section draws read the stream"),
-            TerrainDraws::Flat => {}
-        }
-        assert_eq!(
-            item_and_entity_ids(game),
-            [42, 0, 0, 10, 65535, 20, 65535],
-            "the files' tags"
-        );
+            game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
+            assert_eq!(
+                pack_frames(game, lp, slabs_drawn),
+                [GREEN, RED],
+                "the log through %minecraft:logs"
+            );
+            // The way this case's terrain reads its ids: the section arena has a normal stream only
+            // where the pack's per-section draws read no pages (`follow_arena_layout`).
+            let renderer = game.client.renderer.0.as_ref().unwrap();
+            let (pages, normals) = (
+                renderer.section_arena_pages().0,
+                renderer.section_arena_normals().0,
+            );
+            match draws {
+                TerrainDraws::Pages => {
+                    assert!(pages && !normals, "per-section draws read the pages")
+                }
+                TerrainDraws::Normals => assert!(normals, "per-section draws read the stream"),
+                TerrainDraws::Flat => {}
+            }
+            assert_eq!(
+                item_and_entity_ids(game),
+                [42, 0, 0, 10, 65535, 20, 65535],
+                "the files' tags"
+            );
 
-        retag(
-            game,
-            &["minecraft:stone"],
-            &["minecraft:stick"],
-            &["minecraft:zombie"],
-        );
-        assert_eq!(
-            pack_frames(game, slabs_drawn),
-            [RED, RED],
-            "oak logs left the tag"
-        );
-        assert_eq!(
-            item_and_entity_ids(game),
-            [0, 42, 0, 65535, 10, 65535, 20],
-            "the replaced tags"
-        );
-        retag(
-            game,
-            &["minecraft:oak_slab"],
-            &["minecraft:stick"],
-            &["minecraft:zombie"],
-        );
-        assert_eq!(
-            pack_frames(game, slabs_drawn),
-            [RED, GREEN],
-            "the slab joined the tag"
-        );
-        assert_eq!(item_and_entity_ids(game), [0, 0, 42, 65535, 10, 65535, 20]);
+            retag(
+                game,
+                lp,
+                &["minecraft:stone"],
+                &["minecraft:stick"],
+                &["minecraft:zombie"],
+            );
+            assert_eq!(
+                pack_frames(game, lp, slabs_drawn),
+                [RED, RED],
+                "oak logs left the tag"
+            );
+            assert_eq!(
+                item_and_entity_ids(game),
+                [0, 42, 0, 65535, 10, 65535, 20],
+                "the replaced tags"
+            );
+            retag(
+                game,
+                lp,
+                &["minecraft:oak_slab"],
+                &["minecraft:stick"],
+                &["minecraft:zombie"],
+            );
+            assert_eq!(
+                pack_frames(game, lp, slabs_drawn),
+                [RED, GREEN],
+                "the slab joined the tag"
+            );
+            assert_eq!(item_and_entity_ids(game), [0, 0, 42, 65535, 10, 65535, 20]);
 
-        // Dropped, loaded again with oak logs in the tag, and the tags replaced while it builds.
-        game.client.settings.sunrise.shader_pack = String::new();
-        drawn_frame(game);
-        settle(game);
-        retag(
-            game,
-            &["minecraft:oak_log"],
-            &["minecraft:iron_sword"],
-            &["minecraft:skeleton"],
-        );
-        game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
-        drawn_frame(game);
-        assert!(game.client.pack_ids.is_some(), "the pack loads");
-        assert!(
-            game.client
-                .renderer
-                .0
-                .as_ref()
-                .unwrap()
-                .shader_pack_kind()
-                .is_none(),
-            "its pipelines are still building"
-        );
-        retag(
-            game,
-            &["minecraft:oak_slab"],
-            &["minecraft:stick"],
-            &["minecraft:zombie"],
-        );
-        assert_eq!(
-            pack_frames(game, slabs_drawn),
-            [RED, GREEN],
-            "the tags replaced while it built"
-        );
-        assert_eq!(item_and_entity_ids(game), [0, 0, 42, 65535, 10, 65535, 20]);
+            // Dropped, loaded again with oak logs in the tag, and the tags replaced while it builds.
+            game.client.settings.sunrise.shader_pack = String::new();
+            drawn_frame(game, lp);
+            settle(game, lp);
+            retag(
+                game,
+                lp,
+                &["minecraft:oak_log"],
+                &["minecraft:iron_sword"],
+                &["minecraft:skeleton"],
+            );
+            game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
+            drawn_frame(game, lp);
+            game.test_wait_shader_pack_load();
+            drawn_frame(game, lp);
+            assert!(game.client.pack_ids.is_some(), "the pack loads");
+            assert!(
+                game.client
+                    .renderer
+                    .0
+                    .as_ref()
+                    .unwrap()
+                    .shader_pack_kind()
+                    .is_none(),
+                "its pipelines are still building"
+            );
+            retag(
+                game,
+                lp,
+                &["minecraft:oak_slab"],
+                &["minecraft:stick"],
+                &["minecraft:zombie"],
+            );
+            assert_eq!(
+                pack_frames(game, lp, slabs_drawn),
+                [RED, GREEN],
+                "the tags replaced while it built"
+            );
+            assert_eq!(item_and_entity_ids(game), [0, 0, 42, 65535, 10, 65535, 20]);
+        });
     });
 }

@@ -12,8 +12,6 @@ pub enum PlaceFeatureRefusal {
     Stale,
     /// The call was made on a client; features are placed on the server.
     Client,
-    /// The level is not the one in place, the one being ticked; only that one is written.
-    NotInPlace,
     /// A chunk of the 3x3 around `pos` is not loaded (`PlaceCommand.checkLoaded`), or `pos` is
     /// outside the level's height, or a write there is held by another operation.
     NotLoaded,
@@ -25,6 +23,8 @@ pub enum PlaceFeatureRefusal {
     /// feature has not run: all its positions must first pass that filter. A nested
     /// placed feature can still have written before an inner biome filter refuses.
     BiomeFilter,
+    /// An open transaction holds state the placement could touch; nothing was placed.
+    Unsettled,
 }
 
 impl std::fmt::Display for PlaceFeatureRefusal {
@@ -32,10 +32,10 @@ impl std::fmt::Display for PlaceFeatureRefusal {
         f.write_str(match self {
             Self::Stale => "the level handle names no level of this world",
             Self::Client => "features are placed on the server only",
-            Self::NotInPlace => "the level is not the one being ticked",
             Self::NotLoaded => "the chunks around the position are not loaded",
             Self::BiomeFilter => "direct placement reached a biome filter without a top feature",
             Self::UnknownFeature => "no feature has that id",
+            Self::Unsettled => "an open transaction holds state the placement could touch",
         })
     }
 }

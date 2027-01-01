@@ -191,7 +191,7 @@ mod tests {
                     Type {
                         schema: 0,
                         load: Box::new(|fields| {
-                            if !matches!(fields.get(&"points".into()), Some(Tag::Int(_))) {
+                            if !matches!(fields.get_str("points"), Some(Tag::Int(_))) {
                                 return Err("points must be an int".into());
                             }
                             Ok((fields.clone(), Vec::new()))

@@ -17,12 +17,13 @@ use super::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock, TryLockError,
         atomic::{AtomicUsize, Ordering},
     },
 };
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::{density::Beardifier, position::ChunkPos};
 
 pub(super) type Starts = Arc<Vec<Arc<StructureStart>>>;
@@ -157,8 +158,8 @@ struct StartCache {
 }
 #[derive(Default)]
 struct StartShard {
-    new: HashMap<(i32, i32), Starts>,
-    old: HashMap<(i32, i32), Starts>,
+    new: FxHashMap<(i32, i32), Starts>, // LOOKUP
+    old: FxHashMap<(i32, i32), Starts>, // LOOKUP
 }
 impl StartShard {
     /// Room for one more in the new generation.
@@ -217,8 +218,8 @@ impl StartCache {
             census.0 += shard.new.len() + shard.old.len();
             census.1 += shard
                 .new
-                .values()
-                .chain(shard.old.values())
+                .values() // ORDER-FREE: counts only
+                .chain(shard.old.values()) // ORDER-FREE: counts only
                 .filter(|s| !s.is_empty())
                 .count();
         }
@@ -330,7 +331,7 @@ impl GeneratorData {
 impl StructureState {
     pub(super) fn new(
         data: &Arc<GeneratorData>,
-        possible_biomes: &BTreeSet<BiomeId>,
+        possible_biomes: &BTreeSet<BiomeId>, // LOOKUP
         rings: Arc<OnceLock<Rings>>,
     ) -> Result<Option<Self>, GeneratorError> {
         let (Some(resources), Some(raw)) = (&data.structures, &data.structure_resources) else {
@@ -603,7 +604,7 @@ impl StructureState {
         let sunrise_core::nbt::Tag::Compound(map) = piece else {
             return None;
         };
-        let id = match map.get(&"id".into()) {
+        let id = match map.get_str("id") {
             Some(sunrise_core::nbt::Tag::String(s)) => s.to_string_lossy(),
             _ => return None,
         };
@@ -917,11 +918,12 @@ impl StructureState {
         // Vanilla keeps each structure's references in a LongOpenHashSet and
         // places the starts in its iteration order; reorder each structure's
         // starts within the slots they already occupy.
-        let mut slots: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut slots: BTreeMap<usize, Vec<usize>> = BTreeMap::new(); // LOOKUP
         for (i, start) in out.iter().enumerate() {
             slots.entry(start.structure).or_default().push(i);
         }
         let original = out.clone();
+        // ORDER-FREE: sorted keys, groups write disjoint slots
         for slots in slots.values().filter(|s| s.len() > 1) {
             let keys: Vec<i64> = slots
                 .iter()
@@ -930,6 +932,7 @@ impl StructureState {
                     i64::from(c.x as u32) | (i64::from(c.z as u32) << 32)
                 })
                 .collect();
+            // ORDER-FREE: writes disjoint slots of the output
             for (&slot, &from) in slots.iter().zip(&super::long_set::iteration_order(&keys)) {
                 out[slot] = original[slots[from]].clone();
             }
@@ -1047,7 +1050,7 @@ fn saved_piece_name(piece: &sunrise_core::nbt::Tag) -> Option<String> {
     let sunrise_core::nbt::Tag::Compound(map) = piece else {
         return None;
     };
-    let sunrise_core::nbt::Tag::String(id) = map.get(&"id".into())? else {
+    let sunrise_core::nbt::Tag::String(id) = map.get_str("id")? else {
         return None;
     };
     let id = id.to_string_lossy().to_lowercase();
@@ -1225,7 +1228,7 @@ mod tests {
             let Tag::Compound(start) = &mut legacy else {
                 unreachable!()
             };
-            let Some(Tag::List(children)) = start.get_mut(&"Children".into()) else {
+            let Some(Tag::List(children)) = start.get_str_mut("Children") else {
                 unreachable!()
             };
             let Tag::Compound(piece) = &mut children[0] else {
@@ -1244,7 +1247,7 @@ mod tests {
             let Tag::Compound(start) = &mut broken else {
                 unreachable!()
             };
-            let Some(Tag::List(children)) = start.get_mut(&"Children".into()) else {
+            let Some(Tag::List(children)) = start.get_str_mut("Children") else {
                 unreachable!()
             };
             let Tag::Compound(piece) = &mut children[1] else {

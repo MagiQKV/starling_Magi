@@ -1,0 +1,11 @@
+sunrise-gameplay game::server_side::levels::level_open_tests::a_parked_level_binds_its_own_world_under_its_own_dimension lib daily resources
+sunrise-gameplay game::server_side::levels::level_open_tests::opening_a_level_that_is_neither_in_place_nor_parked_announces_nothing lib daily resources
+sunrise-gameplay game::server_side::levels::level_open_tests::every_adopted_world_lifetime_gets_a_fresh_identity_even_in_the_same_dimension lib daily resources
+sunrise-gameplay game::server_side::levels::level_open_tests::adopting_a_dimension_that_is_already_open_is_refused_before_anything_changes lib daily resources
+sunrise-gameplay game::server_side::levels::level_open_tests::adopting_a_parked_dimension_is_refused_even_without_a_held_slot lib daily resources
+sunrise-gameplay game::server_side::levels::level_open_tests::replace_world_commits_fresh_identity_before_dropping_a_panicking_old_world lib daily resources
+sunrise-gameplay game::server_side::levels::level_open_tests::read_raids_for_loads_target_dimension_raids_while_placeholder_is_active lib daily resources
+sunrise-client cut_layout::game::server_side::runtime_levels_tests::an_unload_whose_save_fails_to_retire_still_closes_the_level lib daily resources
+sunrise-client cut_layout::game::server_side::runtime_levels_tests::a_delete_whose_save_fails_to_retire_still_removes_the_closed_level lib daily resources
+sunrise-gameplay game::server_side::levels::level_open_tests::a_world_whose_dimension_is_already_parked_is_refused_before_startup_changes_anything lib daily resources
+sunrise-gameplay game::server_side::levels::level_open_tests::a_world_whose_spawn_dimension_is_parked_is_refused_before_startup_publishes_anything lib daily resources

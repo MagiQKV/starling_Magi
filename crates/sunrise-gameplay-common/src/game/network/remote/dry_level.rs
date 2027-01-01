@@ -4,7 +4,7 @@ use sunrise_world::level::{BlockId, LevelAccess, PlacementContext, Ticks};
 
 use crate::game::mod_api_host::{FireOddsLevel, PredictedLevel};
 use crate::game::side_ops::world::WorldSideGameExt as _;
-use std::{cell::RefCell, collections::HashSet};
+use std::cell::RefCell;
 
 /// The live level behind a prediction, providing mod dispatch when it has a game host.
 pub trait PredictionBase: LevelAccess {
@@ -21,12 +21,15 @@ pub trait PredictionBase: LevelAccess {
 pub struct DryLevel<'w> {
     pub(in crate::game) base: &'w dyn PredictionBase,
     pub changed: sunrise_world::level::PreviewBlocks,
-    pub(in crate::game) removed_entities: HashSet<BlockPos>,
+    // LOOKUP
+    pub(in crate::game) removed_entities: sunrise_level::fast_hash::FxHashSet<BlockPos>,
     /// For a predicted break, the order in which the simulation reaches the after-shape notices.
     pub notice_order: Option<RefCell<Vec<BlockPos>>>,
-    pub(in crate::game) random: sunrise_core::random::LegacyRandom,
+    pub(in crate::game) random: sunrise_core::random::LevelRandom,
     /// The sounds the use plays (a door's creak).
     pub sounds: Vec<DrySound>,
+    /// Whether the predicted block use ate a slice of cake (`PlayerEffect::EatCake`).
+    pub ate_cake: bool,
     /// The server owns liquid-container writes, including a part's replacement.
     pub filled_container: bool,
     /// The live level's ticks a mod's placement and survival hooks read, where the guess
@@ -41,13 +44,14 @@ pub trait DryLevelGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Capture the simulation's portion of `setPlacedBy` on the staged level.
     fn capture_placed_by(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         pos: BlockPos,
         state: BlockStateId,
     ) -> (
         Vec<sunrise_world::level::ticks::PlacementOperation>,
-        sunrise_core::random::LegacyRandom,
+        sunrise_core::random::LevelRandom,
     ) {
-        self.side_with_level_access(true, |behaviours, level, ticks| {
+        self.side_with_level_access(lp, true, |behaviours, level, ticks| {
             let random = level.random().clone();
             let mut dry = DryLevel::new(level);
             dry.random = random;
@@ -64,12 +68,14 @@ pub trait DryLevelGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// throws on is refused (`Behaviours::state_for_resolved_placement`).
     fn preview_state_for_placement(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         block: BlockId,
         context: &PlacementContext,
     ) -> std::result::Result<Option<BlockStateId>, sunrise_world::level::DirectionalRefusal> {
-        self.with_placement_preview_level(|behaviours, level, ticks| {
+        self.side_with_level_access(lp, true, |behaviours, level, ticks| {
+            let random = level.random().clone();
             let mut dry = DryLevel::new(level);
-            dry.random = (*level.world.random).clone();
+            dry.random = random;
             dry.reads = Some(ticks);
             behaviours.state_for_resolved_placement(&mut dry, ticks, block, context)
         })
@@ -80,6 +86,7 @@ pub trait DryLevelGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// and the hit. `sneaking` is the side's own `isSecondaryUseActive`.
     fn block_place_context(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         hit: &crate::game::Hit,
         item: &str,
         sneaking: bool,
@@ -98,13 +105,13 @@ pub trait DryLevelGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             hit: sunrise_core::geometry::Vec3::new(hit.point[0], hit.point[1], hit.point[2]),
             inside: hit.inside,
             source: sunrise_world::level::PlacementSource::Player {
-                yaw: self.yaw,
-                pitch: self.pitch,
+                yaw: lp.common.pl.yaw,
+                pitch: lp.common.pl.pitch,
                 sneaking,
                 rotation: None,
             },
             item: item.to_owned(),
-            can_use_game_master_blocks: self.can_use_game_master_blocks(),
+            can_use_game_master_blocks: self.can_use_game_master_blocks(&lp.common),
         }
     }
 
@@ -114,9 +121,10 @@ pub trait DryLevelGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// writes, of which it makes none, would be dropped.
     fn preview_can_place(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         context: &sunrise_world::level::PlaceContext,
     ) -> std::result::Result<bool, sunrise_world::level::DirectionalRefusal> {
-        self.with_placement_preview_level(|behaviours, level, ticks| {
+        self.with_placement_preview_level(lp, |behaviours, level, ticks| {
             let mut dry = DryLevel::new(level);
             dry.reads = Some(ticks);
             behaviours.can_place(&mut dry, ticks, context)
@@ -131,6 +139,7 @@ pub trait DryLevelGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// as vanilla builds a plain context here.
     fn redstone_ore_passes_to_placement(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         hit: &crate::game::Hit,
         held: Option<&sunrise_items::items::ItemStack>,
         sneaking: bool,
@@ -143,20 +152,21 @@ pub trait DryLevelGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         }) else {
             return false;
         };
-        let ctx = self.block_place_context(hit, &stack.item, sneaking);
+        let ctx = self.block_place_context(lp, hit, &stack.item, sneaking);
         // A player's context always resolves (only a directional one can be refused).
-        self.preview_can_place(&ctx) == Ok(true)
+        self.preview_can_place(lp, &ctx) == Ok(true)
     }
 
     /// Trace the optional initial write and state-level callback off the live world.
     /// Both steps use the same scratch level so the callback sees the write's shape updates.
     fn preview_set_placed_by(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         pos: BlockPos,
         state: BlockStateId,
         write_flags: Option<i32>,
     ) -> sunrise_world::level::PreviewBlocks {
-        self.with_level(|behaviours, level, _| {
+        self.with_level(lp, |behaviours, level, _| {
             let random = level.random().clone();
             let mut dry = DryLevel::new(level);
             dry.random = random;
@@ -181,10 +191,11 @@ impl<'__sg, G: crate::game::SideGame<'__sg>> DryLevelGameExt1<'__sg> for G {}
 pub trait DryLevelGameExt2<'__sg>: crate::game::SideGame<'__sg> {
     fn check_dry_fire_odds_view(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         stage: impl FnOnce(&sunrise_world::level::Behaviours, &mut dyn LevelAccess, &mut Ticks),
         check: impl FnOnce(&dyn mod_api::LevelHost),
     ) {
-        self.with_level(|behaviours, base, _| {
+        self.with_level(lp, |behaviours, base, _| {
             let mut dry = DryLevel::new(base);
             stage(behaviours, &mut dry, &mut Ticks::default());
             check(
@@ -257,23 +268,31 @@ impl sunrise_world::level::LevelAccess for DryLevel<'_> {
     }
     #[inline]
     fn emit(&mut self, event: sunrise_world::level::LevelEvent) {
-        if let sunrise_world::level::LevelEvent::Sound {
-            pos,
-            sound,
-            source,
-            volume,
-            pitch,
-        } = event
-        {
-            let source = match source {
-                // Block-use prediction already plays uncategorized sounds on Blocks.
-                None
-                | Some(
-                    sunrise_world::level::LevelSoundSource::Blocks
-                    | sunrise_world::level::LevelSoundSource::BlockPlacement { .. },
-                ) => mod_api::SoundSource::Blocks,
-            };
-            self.sounds.push((pos, sound, source, volume, pitch));
+        match event {
+            sunrise_world::level::LevelEvent::Sound {
+                pos,
+                sound,
+                source,
+                volume,
+                pitch,
+            } => {
+                let source = match source {
+                    // Block-use prediction already plays uncategorized sounds on Blocks.
+                    None
+                    | Some(
+                        sunrise_world::level::LevelSoundSource::Blocks
+                        | sunrise_world::level::LevelSoundSource::BlockPlacement { .. },
+                    ) => mod_api::SoundSource::Blocks,
+                };
+                self.sounds.push((pos, sound, source, volume, pitch));
+            }
+            sunrise_world::level::LevelEvent::Player {
+                effect: sunrise_world::level::PlayerEffect::EatCake,
+                ..
+            } => {
+                self.ate_cake = true;
+            }
+            _ => {}
         }
     }
     #[inline]
@@ -499,7 +518,7 @@ impl sunrise_world::level::LevelAccess for DryLevel<'_> {
             .flatten()
     }
     #[inline]
-    fn random(&mut self) -> &mut sunrise_core::random::LegacyRandom {
+    fn random(&mut self) -> &mut sunrise_core::random::LevelRandom {
         &mut self.random
     }
     /// A mod's bone meal answer is read, never grown here: the preview asks
@@ -562,20 +581,20 @@ impl sunrise_world::level::LevelAccess for DryLevel<'_> {
         &self,
         ticks: &sunrise_world::level::Ticks,
         _: Option<&sunrise_world::level::PreviewBlocks>,
-        state: BlockStateId,
-        ground: BlockStateId,
-        ground_pos: sunrise_core::position::BlockPos,
+        query: sunrise_world::level::SoilQuery,
         sustains: &mut Option<bool>,
     ) -> bool {
         self.asks_mods
             && self.base.before_can_sustain_plant(
                 self.reads.unwrap_or(ticks),
                 Some(&self.changed),
-                state,
-                ground,
-                ground_pos,
+                query,
                 sustains,
             )
+    }
+    #[inline]
+    fn asks_can_sustain_plant(&self) -> bool {
+        self.asks_mods && self.base.asks_can_sustain_plant()
     }
     #[inline]
     fn before_may_place_on(
@@ -629,10 +648,13 @@ impl<'w> DryLevel<'w> {
         Self {
             base,
             changed: HashMap::new(),
-            removed_entities: HashSet::new(),
+            removed_entities: Default::default(),
             notice_order: None,
-            random: sunrise_core::random::LegacyRandom::new(0),
+            random: sunrise_core::random::LevelRandom::for_level(
+                sunrise_core::random::LegacyRandom::new(0),
+            ),
             sounds: Vec::new(),
+            ate_cake: false,
             filled_container: false,
             reads: None,
             asks_mods: true,

@@ -57,44 +57,48 @@ fn the_block_beside_a_fence_answers_whether_it_connects() {
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
-            // The connector at x 0 and the target east of it at x 1, on row `z`: the
-            // connector's east side.
-            let mut place = |connector: &str, target: &str, z| {
-                let [connector, target] =
-                    [connector, target].map(|name| registry.default_state(name).unwrap());
-                let at = BlockPos::new(0, 64, z);
-                game.with_level(|b, level, ticks| {
-                    b.set_block(level, ticks, at, connector, 3);
-                    b.set_block(level, ticks, BlockPos::new(1, 64, z), target, 3);
-                });
-                registry
-                    .state(game.world.block(0, 64, z))
-                    .unwrap()
-                    .properties["east"]
-                    .clone()
-            };
-            assert_eq!(place("minecraft:oak_fence", "minecraft:lantern", 0), "true");
-            assert_eq!(
-                place("minecraft:oak_fence", "minecraft:soul_lantern", 2),
-                "false"
-            );
-            assert_eq!(place("minecraft:oak_fence", "minecraft:stone", 4), "false");
-            assert_eq!(
-                place("minecraft:cobblestone_wall", "minecraft:lantern", 6),
-                "low"
-            );
-            // A panicking part is contained: glass keeps vanilla's sturdy face.
-            assert_eq!(place("minecraft:oak_fence", "minecraft:glass", 8), "true");
-            // The connector's own part has the last word.
-            assert_eq!(
-                place("minecraft:birch_fence", "minecraft:lantern", 10),
-                "false"
-            );
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                // The connector at x 0 and the target east of it at x 1, on row `z`: the
+                // connector's east side.
+                let mut place = |connector: &str, target: &str, z| {
+                    let [connector, target] =
+                        [connector, target].map(|name| registry.default_state(name).unwrap());
+                    let at = BlockPos::new(0, 64, z);
+                    game.with_level(lp, |b, level, ticks| {
+                        b.set_block(level, ticks, at, connector, 3);
+                        b.set_block(level, ticks, BlockPos::new(1, 64, z), target, 3);
+                    });
+                    registry
+                        .state(lp.common.lv.world.block(0, 64, z))
+                        .unwrap()
+                        .properties["east"]
+                        .clone()
+                };
+                assert_eq!(place("minecraft:oak_fence", "minecraft:lantern", 0), "true");
+                assert_eq!(
+                    place("minecraft:oak_fence", "minecraft:soul_lantern", 2),
+                    "false"
+                );
+                assert_eq!(place("minecraft:oak_fence", "minecraft:stone", 4), "false");
+                assert_eq!(
+                    place("minecraft:cobblestone_wall", "minecraft:lantern", 6),
+                    "low"
+                );
+                // A panicking part is contained: glass keeps vanilla's sturdy face.
+                assert_eq!(place("minecraft:oak_fence", "minecraft:glass", 8), "true");
+                // The connector's own part has the last word.
+                assert_eq!(
+                    place("minecraft:birch_fence", "minecraft:lantern", 10),
+                    "false"
+                );
+            });
         })
     });
 }

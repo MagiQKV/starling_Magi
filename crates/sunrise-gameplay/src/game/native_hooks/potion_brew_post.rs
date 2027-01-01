@@ -10,9 +10,10 @@ impl crate::game::ServerGame<'_> {
     /// canceled Pre never consumes the ingredient. Server-side.
     pub(in crate::game) fn native_potion_brew_post(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         stacks: &mut [Option<ItemStack>; 5],
     ) {
-        self.fire_potion_brew_post(pos, stacks);
+        self.fire_potion_brew_post(lp, pos, stacks);
     }
 }

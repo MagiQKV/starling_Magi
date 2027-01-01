@@ -96,7 +96,7 @@ mod tests {
             encode: |n, _| Ok(Some([("value".into(), Tag::Int(*n))].into())),
             decode: |form, _| {
                 DECODES.fetch_add(1, Ordering::Relaxed);
-                match form.get(&"value".into()) {
+                match form.get_str("value") {
                     Some(Tag::Int(n)) => Ok(*n),
                     _ => Err(AttachmentError::Decode),
                 }

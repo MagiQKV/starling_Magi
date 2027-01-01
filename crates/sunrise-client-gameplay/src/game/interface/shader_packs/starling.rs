@@ -5,12 +5,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// A pack the renderer is making on its own thread (`Renderer::load_shader_pack`): its ids,
-/// which entity spans use once it draws.
-pub(in crate::game) struct Making {
-    pub(super) ids: PackIds,
-}
-
 /// What the Auto profile does to a pack on this device. Packs written for a PC spend most of a
 /// phone's frame on their pixels, water and shadow map, so it takes one of the pack's own light
 /// profiles (Complementary on a Snapdragon 8 Gen 2 at distance 10: 46 ms of GPU on LOW, 28 ms on
@@ -51,7 +45,7 @@ impl AutoProfile {
 /// The pack's option values: the chosen `profile` (`LOW`), then what the player chose on the
 /// Shader Options page, which Auto's limits leave alone, then `SUNRISE_SHADER_OPTIONS` lists
 /// values over it (`shadowDistance=64.0 SHADOW_QUALITY=0 !BLOOM`).
-pub(super) fn picked_values(
+pub(in crate::game) fn picked_values(
     properties: &Properties,
     options: &BTreeMap<String, sunrise_shaders::PackOption>,
     name: &str,
@@ -128,6 +122,7 @@ impl crate::game::ClientGame<'_> {
     /// held back.
     pub(in crate::game) fn shader_pack_unfit(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         name: &str,
         dimension: i32,
         notes: &[String],
@@ -144,11 +139,7 @@ impl crate::game::ClientGame<'_> {
         log::warn!(
             "shader pack {name}: not run on OpenGL ES ({program} could not be made); it stays picked"
         );
-        self.client.pack_ids = None;
-        if let Some(renderer) = &mut self.client.renderer.0 {
-            // This dimension is marked loaded without a pack, so it is not built again.
-            let _ = renderer.set_shader_pack(dimension, None, &[]);
-        }
+        self.shader_pack_without_pack(lp, dimension);
         let first = {
             let mut said = SAID_UNFIT
                 .lock()
@@ -160,7 +151,7 @@ impl crate::game::ClientGame<'_> {
             first
         };
         if first {
-            self.client_system_message(Text::colored(
+            self.client_system_message(lp, Text::colored(
                 format!(
                     "Shader pack {name} can't draw the world on OpenGL ES, so it is off for now. \
                      It runs on Vulkan (Graphics API, in Diagnostics) and stays picked."
@@ -183,7 +174,7 @@ impl crate::game::ClientGame<'_> {
         match &self.client.shader_choice {
             Some((name, profile))
                 if profile == AUTO_PROFILE
-                    && !light_shader_pack(name)
+                    && !sunrise_client::graphics::light_shader_pack(name)
                     && !sunrise_shader_api::package::is_pack(
                         &Self::shader_packs_dir().join(name),
                     ) =>
@@ -199,19 +190,18 @@ impl crate::game::ClientGame<'_> {
     /// unless the player turned the safeguard off (Turn Off Heavy Packs, the Shaders page):
     /// then the pack stays picked and the rebuilt renderer loads it again. The message names the
     /// switch, so a player whose pack keeps turning itself off finds why.
-    pub(in crate::game) fn shader_pack_lost_device(&mut self) {
+    pub(in crate::game) fn shader_pack_lost_device(&mut self, lp: &mut crate::game::ClientTurn) {
         if self.client.settings.sunrise.shader_pack.is_empty() {
             return;
         }
         self.client.pack_ids = None;
-        self.client.pack_making = None;
         if !self.client.settings.sunrise.shader_pack_guard {
             let name = self.client.settings.sunrise.shader_pack.clone();
             log::warn!(
                 "shader pack {name}: the graphics device was lost; it stays on (Turn Off Heavy \
                  Packs is off)"
             );
-            self.client_system_message(Text::colored(
+            self.client_system_message(lp, Text::colored(
                 format!(
                     "The GPU gave up with shader pack {name}; it stays on (Turn Off Heavy Packs \
                      is off)"
@@ -223,7 +213,7 @@ impl crate::game::ClientGame<'_> {
         let name = std::mem::take(&mut self.client.settings.sunrise.shader_pack);
         log::error!("shader pack {name}: turned off after the graphics device was lost");
         self.client.settings.save(&Self::options_path());
-        self.client_system_message(Text::colored(
+        self.client_system_message(lp, Text::colored(
             format!(
                 "Shader pack {name} was too heavy for this device and was turned off. To keep it \
                  on, turn off Turn Off Heavy Packs in Settings > Shaders."

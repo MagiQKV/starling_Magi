@@ -24,7 +24,7 @@ use sunrise_level::{
     containers::{BlockEntity, ModMenuType},
 };
 use sunrise_sim::{
-    lan::{guest::Guest, guest_list::GuestList, menu::Slots},
+    lan::{PlayerProgress as _, guest::Guest, guest_list::GuestList, menu::Slots},
     menu::Menu,
 };
 
@@ -323,6 +323,7 @@ impl crate::game::ServerGame<'_> {
     /// action: a listener failed, an output was invalid, or a slot can't be reported.
     pub(in crate::game) fn mod_menu_slot_changed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         menu: &SlotChangedMenu,
         live: Option<&mut Menu>,
         snapshots: SlotSnapshots<'_>,
@@ -335,10 +336,10 @@ impl crate::game::ServerGame<'_> {
             }
         };
         if changed.is_empty() {
-            self.record_slot_changed_seen(menu);
+            self.record_slot_changed_seen(lp, menu);
             return true;
         }
-        let context = match self.slot_changed_context(menu, snapshots.after, live.as_deref()) {
+        let context = match self.slot_changed_context(lp, menu, snapshots.after, live.as_deref()) {
             Ok(context) => context,
             Err(refusal) => {
                 log_unreportable(menu, &refusal);
@@ -346,9 +347,9 @@ impl crate::game::ServerGame<'_> {
             }
         };
         // Outputs land inside the guard too, so writing them reports nothing again.
-        let outcome = self.with_slot_changed_guard(menu.target(), |game| {
-            let writes = game.fire_slot_changed_for_guest(menu, &changed, &context)?;
-            game.apply_slot_writes(menu, &writes, live);
+        let outcome = self.with_slot_changed_guard(lp, menu.target(), |game, lp| {
+            let writes = game.fire_slot_changed_for_guest(lp, menu, &changed, &context)?;
+            game.apply_slot_writes(lp, menu, &writes, live);
             Some(())
         });
         // A listener writing the menu it hears is reported once, by the outer call.
@@ -361,6 +362,7 @@ impl crate::game::ServerGame<'_> {
     /// so every path presents listeners the same snapshot.
     fn slot_changed_context(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         menu: &SlotChangedMenu,
         items: &[Option<ItemStack>],
         live: Option<&Menu>,
@@ -383,15 +385,21 @@ impl crate::game::ServerGame<'_> {
                 .map(|m| m.links.as_slice())
         {
             for (k, stack) in l.slots().zip(
-                sunrise_sim::lan::menu::read_links(&self.common.world, links, l.count)
+                sunrise_sim::lan::menu::read_links(&lp.common.lv.world, links, l.count)
                     .into_iter()
                     .chain(std::iter::repeat(None)),
             ) {
                 full_items[k] = stack;
             }
         }
+        let records = crate::game::server_side::players::ServerPlayersRef::new(
+            &self.server.players,
+            &lp.common.pl,
+            &lp.pl,
+        );
         let mut lifted = Menu::new(sunrise_sim::menu::Kind::Mod(layout));
-        let mut env = self.menu_env();
+        let __at = sunrise_gameplay_common::game::SideGame::at_ref(self, lp);
+        let mut env = self.menu_env(lp, &__at);
         env.loop_context = &self.common.loop_context;
         if let Some(host) = self.server.lan.as_ref()
             && let Some(guest) = guest
@@ -399,7 +407,13 @@ impl crate::game::ServerGame<'_> {
             env.player = Some(guest.uuid);
             env.player_entity_id = Some(guest.entity_id);
             env.limited_crafting = host.hub.limited_crafting;
-            env.known_recipes = Some(&guest.recipe_book);
+            env.known_recipes = if self.server.players.actor_conn() == Some(guest.conn) {
+                Some(&lp.pl.data.recipe_book as &dyn sunrise_sim::menu::KnownRecipes)
+            } else {
+                records.progress_view(guest.player).map(|progress| {
+                    &progress.data.recipe_book as &dyn sunrise_sim::menu::KnownRecipes
+                })
+            };
         }
         lifted.load_container(&env, &full_items, None);
         context_from_menu(&lifted, menu.uuid, menu.pos())
@@ -407,31 +421,33 @@ impl crate::game::ServerGame<'_> {
 
     fn with_slot_changed_guard<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         target: SlotChangedTarget,
-        f: impl FnOnce(&mut Self) -> R,
+        f: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn) -> R,
     ) -> Option<R> {
         if self.server.slot_changed_active.contains(&target) {
             return None;
         }
         self.server.slot_changed_active.push(target);
         let guard = SlotChangedGuard { game: self };
-        Some(f(guard.game))
+        Some(f(guard.game, lp))
     }
 
     /// Invoke `menu_slot_changed` as `menu`'s guest and return the validated writes, or `None`
     /// on a listener panic or an invalid write.
     fn fire_slot_changed_for_guest(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         menu: &SlotChangedMenu,
         changed: &[MenuSlotChange],
         context: &SlotChangedSnapshot,
     ) -> Option<Vec<(usize, Option<ItemStack>)>> {
         let conn = menu.conn;
-        if self.server.lan_acting == Some(conn) || self.server.lan_guest_swaps.contains(&conn) {
-            self.fire_validated_slot_changed(menu, changed, context)
+        if self.server.players.conn_in_action(conn) {
+            self.fire_validated_slot_changed(lp, menu, changed, context)
         } else {
-            self.as_guest(conn, |game| {
-                game.fire_validated_slot_changed(menu, changed, context)
+            self.as_player(lp, conn, |game, lp| {
+                game.fire_validated_slot_changed(lp, menu, changed, context)
             })
             .flatten()
         }
@@ -439,6 +455,7 @@ impl crate::game::ServerGame<'_> {
 
     fn fire_validated_slot_changed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         menu: &SlotChangedMenu,
         changed: &[MenuSlotChange],
         context: &SlotChangedSnapshot,
@@ -447,12 +464,15 @@ impl crate::game::ServerGame<'_> {
         let mut outputs = Vec::new();
         let failures = mod_api::runtime::isolated_failures();
         context.with_context(|context| {
-            self.native_menu_slot_changed(mod_api::__private::MenuSlotChangedCall {
-                menu: menu_id,
-                changed,
-                context,
-                outputs: &mut outputs,
-            });
+            self.native_menu_slot_changed(
+                lp,
+                mod_api::__private::MenuSlotChangedCall {
+                    menu: menu_id,
+                    changed,
+                    context,
+                    outputs: &mut outputs,
+                },
+            );
         });
         if mod_api::runtime::isolated_failures() != failures {
             log::error!("menu_slot_changed: a listener failed for {menu_id}; the change is undone");
@@ -463,12 +483,12 @@ impl crate::game::ServerGame<'_> {
                 WriteScope::Owned(menu.layout.owned_slots.as_deref().unwrap_or_default())
             }
             SlotChangedBacking::Block { pos, .. } => {
-                WriteScope::Block(self.common.world.container_stack_limit(pos))
+                WriteScope::Block(lp.common.lv.world.container_stack_limit(pos))
             }
         };
         match validate_slot_writes(
             self.items(),
-            |stack| self.containers().max_stack(stack),
+            |stack| self.containers(lp).max_stack(stack),
             menu.layout,
             scope,
             outputs,
@@ -490,6 +510,7 @@ impl crate::game::ServerGame<'_> {
     /// is the one the menu was admitted on.
     fn apply_slot_writes(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         menu: &SlotChangedMenu,
         writes: &[(usize, Option<ItemStack>)],
         live: Option<&mut Menu>,
@@ -497,8 +518,8 @@ impl crate::game::ServerGame<'_> {
         let slots = menu.layout.slots;
         let stored = match menu.backing {
             SlotChangedBacking::Owned { generation } => {
-                if let Some(player) = self.player(menu.uuid) {
-                    self.journal_menus(player);
+                if let Some(player) = self.player(lp, menu.uuid) {
+                    self.journal_menus(lp, player);
                 }
                 let Some(host) = self.server.lan.as_mut() else {
                     return;
@@ -523,13 +544,14 @@ impl crate::game::ServerGame<'_> {
                 stored
             }
             SlotChangedBacking::Block { pos, generation } => {
-                if generation != self.common.world.block_entities.generation(&pos) {
+                if generation != lp.common.lv.world.block_entities.generation(&pos) {
                     return;
                 }
                 if !writes.is_empty() {
-                    self.journal_block_entity(pos);
+                    self.journal_block_entity(lp, pos);
                 }
-                let Some(BlockEntity::Mod(entity)) = self.common.world.block_entities.get_mut(&pos)
+                let Some(BlockEntity::Mod(entity)) =
+                    lp.common.lv.world.block_entities.get_mut(&pos)
                 else {
                     return;
                 };
@@ -545,7 +567,7 @@ impl crate::game::ServerGame<'_> {
                 }
                 let stored = entity.items.clone();
                 if mutated {
-                    self.after_commit(After::Changed(pos));
+                    self.after_commit(lp, After::Changed(pos));
                 }
                 stored
             }
@@ -559,12 +581,16 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         }
-        self.record_slot_changed_seen(menu);
+        self.record_slot_changed_seen(lp, menu);
     }
 
     /// Remember what `menu`'s own storage holds now as its last reported snapshot (every listening
     /// viewer's, for a block), journaled inside a transaction so a rollback restores the previous.
-    fn record_slot_changed_seen(&mut self, menu: &SlotChangedMenu) {
+    fn record_slot_changed_seen(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        menu: &SlotChangedMenu,
+    ) {
         match menu.backing {
             SlotChangedBacking::Owned { generation } => {
                 let Some(seen) = self
@@ -577,27 +603,28 @@ impl crate::game::ServerGame<'_> {
                 else {
                     return;
                 };
-                self.record_owned_slot_changed_seen(menu.conn, generation, seen);
+                self.record_owned_slot_changed_seen(lp, menu.conn, generation, seen);
             }
             SlotChangedBacking::Block { pos, .. } => {
-                let Some(BlockEntity::Mod(entity)) = self.common.world.block_entities.get(&pos)
+                let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&pos)
                 else {
                     return;
                 };
                 let items = entity.items.clone();
-                self.record_block_slot_changed_seen(pos, &items);
+                self.record_block_slot_changed_seen(lp, pos, &items);
             }
         }
     }
 
     fn record_owned_slot_changed_seen(
         &mut self,
+        lp: &crate::game::server_side::ServerTurn,
         conn: u32,
         generation: u64,
         items: Vec<Option<ItemStack>>,
     ) {
         if !self.common.transactions.is_empty() {
-            self.journal_menu_click(conn);
+            self.journal_menu_click(lp, conn);
         }
         if let Some(host) = self.server.lan.as_mut()
             && let Some(gi) = host.hub.guests.connection_index(conn)
@@ -611,18 +638,24 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    fn record_block_slot_changed_seen(&mut self, pos: Pos, items: &[Option<ItemStack>]) {
+    fn record_block_slot_changed_seen(
+        &mut self,
+        lp: &crate::game::server_side::ServerTurn,
+        pos: Pos,
+        items: &[Option<ItemStack>],
+    ) {
         let viewers: Vec<(u32, usize)> = self
             .server
             .lan
             .as_ref()
             .map(|host| {
+                let level = lp.lv.hub_level();
                 host.hub
                     .guests
                     .block_mod_menu_viewers(pos)
                     .iter()
                     .map(|&gi| &host.hub.guests[gi])
-                    .filter(|g| g.placed && host.hub.here(g))
+                    .filter(|g| g.placed && host.hub.here(level, g))
                     .filter_map(|g| {
                         let open = g.menu.as_ref()?;
                         let layout = open.mod_type?;
@@ -633,7 +666,7 @@ impl crate::game::ServerGame<'_> {
             .unwrap_or_default();
         if !self.common.transactions.is_empty() {
             for &(conn, _) in &viewers {
-                self.journal_menu_click(conn);
+                self.journal_menu_click(lp, conn);
             }
         }
         let Some(host) = self.server.lan.as_mut() else {
@@ -658,6 +691,7 @@ impl crate::game::ServerGame<'_> {
     /// outputs share a transaction of their own, which a failure aborts.
     pub(in crate::game::server_side) fn notify_owned_menu_slot_changed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         generation: u64,
         fallback_before: &[Option<ItemStack>],
     ) {
@@ -697,7 +731,7 @@ impl crate::game::ServerGame<'_> {
         let Some((menu, before, after)) = found else {
             return;
         };
-        self.notify_slot_changed(&menu, &before, &after);
+        self.notify_slot_changed(lp, &menu, &before, &after);
     }
 
     /// `menu_slot_changed` for the block-backed mod menus open on `pos` after a committed or
@@ -707,8 +741,12 @@ impl crate::game::ServerGame<'_> {
     /// held before a committed transaction, for viewers with nothing reported yet.
     pub(in crate::game::server_side) fn notify_block_menu_slot_changed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: Pos,
-        fallback_before: impl FnOnce(&Self) -> Option<Vec<Option<ItemStack>>>,
+        fallback_before: impl FnOnce(
+            &Self,
+            &crate::game::server_side::ServerTurn,
+        ) -> Option<Vec<Option<ItemStack>>>,
     ) {
         if self
             .server
@@ -719,16 +757,17 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         let viewers = self.server.lan.as_ref().map_or_else(Vec::new, |host| {
-            listening_block_menu_viewers(&host.hub.guests, |g| host.hub.here(g), pos)
+            let level = lp.lv.hub_level();
+            listening_block_menu_viewers(&host.hub.guests, |g| host.hub.here(level, g), pos)
         });
         let Some(rep) = viewers
             .iter()
-            .find(|v| Some(v.conn) == self.server.lan_acting)
+            .find(|v| Some(v.conn) == self.server.players.actor_conn())
             .or(viewers.first())
         else {
             return;
         };
-        let Some(BlockEntity::Mod(entity)) = self.common.world.block_entities.get(&pos) else {
+        let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&pos) else {
             return;
         };
         #[cfg(any(test, feature = "test-support"))]
@@ -736,11 +775,11 @@ impl crate::game::ServerGame<'_> {
         let after = resized_items(&entity.items, rep.layout.slots);
         let before = match &rep.seen {
             Some(seen) => seen.clone(),
-            None => match fallback_before(self) {
+            None => match fallback_before(self, lp) {
                 Some(fallback) => resized_items(&fallback, rep.layout.slots),
                 None if !rep.sent.is_empty() => resized_items(&rep.sent, rep.layout.slots),
                 None => {
-                    self.record_block_slot_changed_seen(pos, &after);
+                    self.record_block_slot_changed_seen(lp, pos, &after);
                     return;
                 }
             },
@@ -752,10 +791,10 @@ impl crate::game::ServerGame<'_> {
             layout: rep.layout,
             backing: SlotChangedBacking::Block {
                 pos,
-                generation: self.common.world.block_entities.generation(&pos),
+                generation: lp.common.lv.world.block_entities.generation(&pos),
             },
         };
-        self.notify_slot_changed(&menu, &before, &after);
+        self.notify_slot_changed(lp, &menu, &before, &after);
     }
 
     /// Report a committed or external write: the listener's outputs commit in a transaction of
@@ -763,17 +802,18 @@ impl crate::game::ServerGame<'_> {
     /// snapshot even if the listener failed, so the same change is not reported twice.
     fn notify_slot_changed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         menu: &SlotChangedMenu,
         before: &[Option<ItemStack>],
         after: &[Option<ItemStack>],
     ) {
         let snapshots = SlotSnapshots { before, after };
-        let _ = self.storage_transaction(|game, _| {
-            game.mod_menu_slot_changed(menu, None, snapshots)
+        let _ = self.storage_transaction(lp, |game, lp, _| {
+            game.mod_menu_slot_changed(lp, menu, None, snapshots)
                 .then_some(())
                 .ok_or(())
         });
-        self.record_slot_changed_seen(menu);
+        self.record_slot_changed_seen(lp, menu);
     }
 }
 
@@ -820,10 +860,17 @@ fn listening_block_menu_viewers(
     viewers
 }
 
-/// Whether any guest has a block-backed mod menu open at `pos`: the one index lookup a write to
+/// Whether any guest passing `here` has a block-backed mod menu open at `pos`: the one index lookup a write to
 /// an unviewed block costs before `notify_block_menu_slot_changed`.
-pub(in crate::game::server_side) fn block_menu_viewed(guests: &GuestList, pos: Pos) -> bool {
-    !guests.block_mod_menu_viewers(pos).is_empty()
+pub(in crate::game::server_side) fn block_menu_viewed(
+    guests: &GuestList,
+    here: impl Fn(&Guest) -> bool,
+    pos: Pos,
+) -> bool {
+    guests
+        .block_mod_menu_viewers(pos)
+        .iter()
+        .any(|&gi| here(&guests[gi]))
 }
 
 use sunrise_gameplay_common::game::tables::GameItems as _;
@@ -1239,29 +1286,31 @@ mod tests {
             }
         }
 
-        let make_guest = |conn: u32, placed: bool, dim: &str| {
-            let (tx, _) = std::sync::mpsc::channel();
-            let mut g = Guest::new(
-                Joined {
-                    conn,
-                    uuid: u128::from(conn) + 500,
-                    name: format!("guest{conn}"),
-                    properties: Vec::new(),
-                    info: sunrise_protocol::packets::configuration::ClientInformation::new(8),
-                    brand: "sunrise".into(),
-                    sender: PlayerSender::new(tx, Arc::default()),
-                    latency: Arc::default(),
-                    address: "127.0.0.1:25565".parse().unwrap(),
-                    expected: false,
-                },
-                conn as i32 + 20,
-                [0.0, 64.0, 0.0],
-                8,
-            );
-            g.placed = placed;
-            g.dimension = dim.to_owned();
-            g
-        };
+        let make_guest =
+            |slab: &mut sunrise_sim::lan::TestSlab, conn: u32, placed: bool, dim: &str| {
+                let (tx, _) = std::sync::mpsc::channel();
+                let mut g = Guest::new(
+                    slab.alloc_at([0.0, 64.0, 0.0]),
+                    Joined {
+                        conn,
+                        uuid: u128::from(conn) + 500,
+                        name: format!("guest{conn}"),
+                        properties: Vec::new(),
+                        info: sunrise_protocol::packets::configuration::ClientInformation::new(8),
+                        brand: "sunrise".into(),
+                        sender: PlayerSender::new(tx, Arc::default()),
+                        latency: Arc::default(),
+                        address: "127.0.0.1:25565".parse().unwrap(),
+                        expected: false,
+                    },
+                    conn as i32 + 20,
+                    [0.0, 64.0, 0.0],
+                    8,
+                );
+                g.placed = placed;
+                g.dimension = dim.to_owned();
+                g
+            };
         let layout = |id: &'static str| -> &'static ModMenuType {
             Box::leak(Box::new(ModMenuType {
                 id,
@@ -1318,18 +1367,37 @@ mod tests {
                 .collect::<Vec<_>>()
             };
             let mut guests = GuestList::default();
+            let mut slab = sunrise_sim::lan::TestSlab::new();
             // Nobody counts: a viewer of another block, an unplaced guest, a guest in another
             // dimension and a viewer of a menu type no part listens on.
-            guests.push(make_guest(1, true, "minecraft:overworld"));
-            guests.push(make_guest(2, false, "minecraft:overworld"));
-            guests.push(make_guest(3, true, "minecraft:the_nether"));
-            guests.push(make_guest(4, true, "minecraft:overworld"));
+            guests.push(
+                make_guest(&mut slab, 1, true, "minecraft:overworld"),
+                &mut slab,
+            );
+            guests.push(
+                make_guest(&mut slab, 2, false, "minecraft:overworld"),
+                &mut slab,
+            );
+            guests.push(
+                make_guest(&mut slab, 3, true, "minecraft:the_nether"),
+                &mut slab,
+            );
+            guests.push(
+                make_guest(&mut slab, 4, true, "minecraft:overworld"),
+                &mut slab,
+            );
             guests.update(0, |g| g.menu = Some(open_at(listening, other)));
             guests.update(1, |g| g.menu = Some(open_at(listening, target)));
             guests.update(2, |g| g.menu = Some(open_at(listening, target)));
             guests.update(3, |g| g.menu = Some(open_at(silent, target)));
             // The index finds the target's open menus; the filters leave none of them.
-            assert!(super::block_menu_viewed(&guests, target));
+            let overworld = |g: &sunrise_sim::lan::guest::Guest| g.placed_in("minecraft:overworld");
+            assert!(super::block_menu_viewed(&guests, overworld, target));
+            assert!(!super::block_menu_viewed(
+                &guests,
+                |g| g.placed_in("minecraft:the_end"),
+                target
+            ));
             assert!(viewers(&guests).is_empty());
             // A placed guest here with the listening menu open at the target is the one viewer.
             guests.update(0, |g| g.menu = Some(open_at(listening, target)));
@@ -1338,10 +1406,10 @@ mod tests {
             guests.update(0, |g| g.menu = None);
             assert!(viewers(&guests).is_empty());
             guests.update(0, |g| g.menu = Some(open_at(listening, target)));
-            guests.remove(0);
+            guests.remove(0, &mut slab);
             assert!(viewers(&guests).is_empty());
             // A block nobody has a menu open on costs this one lookup.
-            assert!(!super::block_menu_viewed(&guests, other));
+            assert!(!super::block_menu_viewed(&guests, overworld, other));
         });
     }
 }

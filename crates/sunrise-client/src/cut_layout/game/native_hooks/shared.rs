@@ -204,106 +204,160 @@ pub(in crate::game) mod tests {
                 }
                 assert_eq!(keys.shared.get(), keys.own.get());
                 with_game_at(root.unwrap().prepared().to_path_buf(), |game| {
-                    game.options.dedicated = Some(Vec::new());
-                    game.world
-                        .chunks
-                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                    let level = game.level(game.dim.id()).unwrap();
-                    let stone = game
-                        .pack
-                        .assets
-                        .registry
-                        .default_state("minecraft:stone")
-                        .unwrap();
-                    for (x, block) in [
-                        (1, FIRST),
-                        (2, SECOND),
-                        (3, EMPTY),
-                        (4, PLAIN),
-                        (5, "minecraft:chest"),
-                    ] {
-                        let state = game.pack.assets.registry.default_state(block).unwrap();
-                        assert_eq!(
-                            game.level_set_block(level, [x, 63, 0], stone, BlockUpdateFlags::NONE),
-                            Ok(true)
-                        );
-                        assert_eq!(
-                            game.level_set_block(level, [x, 64, 0], state, BlockUpdateFlags::NONE),
-                            Ok(true)
-                        );
-                        let pos = (x, 64, 0);
-                        if block == PLAIN {
-                            // No declared type claims it, and no mod adds it to `minecraft:banner`'s
-                            // valid blocks, so its template creates no entity (`validateBlockState`).
-                            assert!(game.world.block_entities.get(&pos).is_none());
-                            assert!(game.block_entity(level, [x, 64, 0]).is_none());
-                            continue;
+                    game.with_turn(|game, lp| {
+                        game.options.dedicated = Some(Vec::new());
+                        lp.common
+                            .lv
+                            .world
+                            .chunks
+                            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                        let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                        let stone = game
+                            .pack
+                            .assets
+                            .registry
+                            .default_state("minecraft:stone")
+                            .unwrap();
+                        for (x, block) in [
+                            (1, FIRST),
+                            (2, SECOND),
+                            (3, EMPTY),
+                            (4, PLAIN),
+                            (5, "minecraft:chest"),
+                        ] {
+                            let state = game.pack.assets.registry.default_state(block).unwrap();
+                            assert_eq!(
+                                game.level_set_block(
+                                    lp,
+                                    level,
+                                    [x, 63, 0],
+                                    stone,
+                                    BlockUpdateFlags::NONE
+                                ),
+                                Ok(true)
+                            );
+                            assert_eq!(
+                                game.level_set_block(
+                                    lp,
+                                    level,
+                                    [x, 64, 0],
+                                    state,
+                                    BlockUpdateFlags::NONE
+                                ),
+                                Ok(true)
+                            );
+                            let pos = (x, 64, 0);
+                            if block == PLAIN {
+                                // No declared type claims it, and no mod adds it to `minecraft:banner`'s
+                                // valid blocks, so its template creates no entity (`validateBlockState`).
+                                assert!(lp.common.lv.world.block_entities.get(&pos).is_none());
+                                assert!(game.block_entity(lp, level, [x, 64, 0]).is_none());
+                                continue;
+                            }
+                            let handle = game.block_entity(lp, level, [x, 64, 0]).unwrap();
+                            if block == "minecraft:chest" {
+                                assert_eq!(
+                                    handle
+                                        .kind(&sunrise_gameplay::game::server_side::ServerAtRef {
+                                            g: game,
+                                            lp: &*lp
+                                        })
+                                        .as_ref(),
+                                    keys.vanilla.get()
+                                );
+                                let probe = level
+                                    .capability(
+                                        &mut sunrise_gameplay::game::server_side::ServerAt {
+                                            g: game,
+                                            lp,
+                                        },
+                                        &PROBE,
+                                        [x, 64, 0],
+                                        None,
+                                    )
+                                    .unwrap();
+                                assert_eq!((probe.value(), probe.owner()), (26, "be_user".into()));
+                                continue;
+                            }
+                            let Some(BlockEntity::Mod(entity)) =
+                                lp.common.lv.world.block_entities.get(&pos)
+                            else {
+                                panic!("declared type did not override its banner template");
+                            };
+                            if block == EMPTY {
+                                assert_eq!(entity.id(), "be_test:empty");
+                                assert!(entity.nbt.is_empty());
+                                continue;
+                            }
+                            assert_eq!(entity.id(), "be_test:shared");
+                            assert_eq!(entity.nbt.get_str("energy"), Some(&Tag::Long(6300)));
+                            assert_eq!(
+                                handle
+                                    .kind(&sunrise_gameplay::game::server_side::ServerAtRef {
+                                        g: game,
+                                        lp: &*lp
+                                    })
+                                    .as_ref(),
+                                keys.shared.get()
+                            );
+                            let probe = level
+                                .capability(
+                                    &mut sunrise_gameplay::game::server_side::ServerAt {
+                                        g: game,
+                                        lp,
+                                    },
+                                    &PROBE,
+                                    [x, 64, 0],
+                                    None,
+                                )
+                                .unwrap();
+                            assert_eq!((probe.value(), probe.owner()), (6300, "be_user".into()));
+                            game.tick_mod_block_entity(lp, pos);
+                            let saved = save::block_entity_encode::encode(
+                                pos,
+                                lp.common.lv.world.block_entities.get(&pos).unwrap(),
+                                block,
+                                &Default::default(),
+                            );
+                            assert_eq!(saved.get("energy"), Some(&Tag::Long(6301)));
+                            let (saved_pos, restored) =
+                                save::decode_block_entity_for_block(&saved, block).unwrap();
+                            assert_eq!(saved_pos, pos);
+                            assert_eq!(restored.id(), "be_test:shared");
+                            assert!(save::decode_block_entity_for_block(&saved, EMPTY).is_none());
+                            lp.common.lv.world.block_entities.insert(pos, restored);
+                            game.tick_mod_block_entity(lp, pos);
+                            let saved = save::block_entity_encode::encode(
+                                pos,
+                                lp.common.lv.world.block_entities.get(&pos).unwrap(),
+                                block,
+                                &Default::default(),
+                            );
+                            assert_eq!(saved.get("energy"), Some(&Tag::Long(6302)));
                         }
-                        let handle = game.block_entity(level, [x, 64, 0]).unwrap();
-                        if block == "minecraft:chest" {
-                            assert_eq!(handle.kind(game).as_ref(), keys.vanilla.get());
-                            let probe = level.capability(game, &PROBE, [x, 64, 0], None).unwrap();
-                            assert_eq!((probe.value(), probe.owner()), (26, "be_user".into()));
-                            continue;
-                        }
-                        let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get(&pos)
-                        else {
-                            panic!("declared type did not override its banner template");
-                        };
-                        if block == EMPTY {
-                            assert_eq!(entity.id(), "be_test:empty");
-                            assert!(entity.nbt.is_empty());
-                            continue;
-                        }
-                        assert_eq!(entity.id(), "be_test:shared");
-                        assert_eq!(entity.nbt.get(&"energy".into()), Some(&Tag::Long(6300)));
-                        assert_eq!(handle.kind(game).as_ref(), keys.shared.get());
-                        let probe = level.capability(game, &PROBE, [x, 64, 0], None).unwrap();
-                        assert_eq!((probe.value(), probe.owner()), (6300, "be_user".into()));
-                        game.tick_mod_block_entity(pos);
-                        let saved = save::block_entity_encode::encode(
-                            pos,
-                            game.world.block_entities.get(&pos).unwrap(),
-                            block,
-                            &Default::default(),
-                        );
-                        assert_eq!(saved.get("energy"), Some(&Tag::Long(6301)));
-                        let (saved_pos, restored) =
-                            save::decode_block_entity_for_block(&saved, block).unwrap();
-                        assert_eq!(saved_pos, pos);
-                        assert_eq!(restored.id(), "be_test:shared");
-                        assert!(save::decode_block_entity_for_block(&saved, EMPTY).is_none());
-                        game.world.block_entities.insert(pos, restored);
-                        game.tick_mod_block_entity(pos);
-                        let saved = save::block_entity_encode::encode(
-                            pos,
-                            game.world.block_entities.get(&pos).unwrap(),
-                            block,
-                            &Default::default(),
-                        );
-                        assert_eq!(saved.get("energy"), Some(&Tag::Long(6302)));
-                    }
 
-                    // A level hook's `LevelWriteHost::set_block` fires the same hook in its write.
-                    let first = game.pack.assets.registry.default_state(FIRST).unwrap();
-                    use sunrise_gameplay_common::game::api_values::TryIntoApi;
-                    let written = game.with_level(|_, level, ticks| {
-                        LevelWriteHost::set_block(
-                            &mut sunrise_gameplay_common::game::mod_api_host::LevelTicks::new(
-                                level, ticks,
-                            ),
-                            [5, 64, 0],
-                            first.try_into_api().unwrap(),
-                            BlockUpdateFlags::NONE,
-                        )
+                        // A level hook's `LevelWriteHost::set_block` fires the same hook in its write.
+                        let first = game.pack.assets.registry.default_state(FIRST).unwrap();
+                        use sunrise_gameplay_common::game::api_values::TryIntoApi;
+                        let written = game.with_level(lp, |_, level, ticks| {
+                            LevelWriteHost::set_block(
+                                &mut sunrise_gameplay_common::game::mod_api_host::LevelTicks::new(
+                                    level, ticks,
+                                ),
+                                [5, 64, 0],
+                                first.try_into_api().unwrap(),
+                                BlockUpdateFlags::NONE,
+                            )
+                        });
+                        assert!(written);
+                        let Some(BlockEntity::Mod(entity)) =
+                            lp.common.lv.world.block_entities.get(&(5, 64, 0))
+                        else {
+                            panic!("a level write did not create the declared block entity");
+                        };
+                        assert_eq!(entity.id(), "be_test:shared");
+                        assert_eq!(entity.nbt.get_str("energy"), Some(&Tag::Long(6300)));
                     });
-                    assert!(written);
-                    let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get(&(5, 64, 0))
-                    else {
-                        panic!("a level write did not create the declared block entity");
-                    };
-                    assert_eq!(entity.id(), "be_test:shared");
-                    assert_eq!(entity.nbt.get(&"energy".into()), Some(&Tag::Long(6300)));
                 });
             },
         );
@@ -430,40 +484,59 @@ pub(in crate::game) mod tests {
         )
         .unwrap();
 
-        for (name, hanging) in cases
-            .map(|(name, _, hanging)| (name, hanging))
-            .into_iter()
-            .chain([
-                ("minecraft:oak_sign", false),
-                ("minecraft:oak_hanging_sign", true),
-            ])
-        {
-            match game.new_block_entity(name) {
+        game.with_turn(|game, lp| {
+            for (name, hanging) in cases
+                .map(|(name, _, hanging)| (name, hanging))
+                .into_iter()
+                .chain([
+                    ("minecraft:oak_sign", false),
+                    ("minecraft:oak_hanging_sign", true),
+                ])
+            {
+                match game.new_block_entity(lp, name) {
+                    Some(sunrise_level::containers::BlockEntity::Sign(sign)) => {
+                        assert_eq!(sign.hanging, hanging, "{name}")
+                    }
+                    entity => panic!("{name}: expected a sign, got {entity:?}"),
+                }
+            }
+            // `createDefaultSignText`: a declared colour and glow on both sides of a new sign, black
+            // and unlit on one that declares none.
+            let mut text = |name| match game.new_block_entity(lp, name) {
                 Some(sunrise_level::containers::BlockEntity::Sign(sign)) => {
-                    assert_eq!(sign.hanging, hanging, "{name}")
+                    assert_eq!(sign.front.color, sign.back.color);
+                    assert_eq!(sign.front.glowing, sign.back.glowing);
+                    (sign.front.color, sign.front.glowing)
                 }
                 entity => panic!("{name}: expected a sign, got {entity:?}"),
+            };
+            assert_eq!(text("ruby:notice_banner"), (3, true));
+            assert_eq!(text("ruby:board_shelf"), (15, false));
+            assert_eq!(text("minecraft:oak_sign"), (15, false));
+            assert!(game.new_block_entity(lp, "ruby:road_sign").is_none());
+            assert!(matches!(
+                game.new_block_entity(lp, "minecraft:white_banner"),
+                Some(sunrise_level::containers::BlockEntity::Banner(_))
+            ));
+            // `StructureBlockEntity` takes its mode from the block state (default LOAD).
+            let registry = game.pack.assets.registry;
+            let default = registry.default_state("minecraft:structure_block").unwrap();
+            for mode in ["load", "save", "corner", "data"] {
+                let mut state = registry.state(default).unwrap().clone();
+                if mode == "load" {
+                    assert_eq!(state.properties["mode"], "load");
+                }
+                state.properties.insert("mode".into(), mode.to_owned());
+                let state = registry.resolve(&state).unwrap();
+                match game.new_block_entity_for_state(lp, state) {
+                    Some(sunrise_level::containers::BlockEntity::StructureBlock(block)) => {
+                        assert_eq!(block.mode.serialized_name(), mode);
+                    }
+                    entity => panic!("{mode}: expected a structure block, got {entity:?}"),
+                }
             }
-        }
-        // `createDefaultSignText`: a declared colour and glow on both sides of a new sign, black
-        // and unlit on one that declares none.
-        let mut text = |name| match game.new_block_entity(name) {
-            Some(sunrise_level::containers::BlockEntity::Sign(sign)) => {
-                assert_eq!(sign.front.color, sign.back.color);
-                assert_eq!(sign.front.glowing, sign.back.glowing);
-                (sign.front.color, sign.front.glowing)
-            }
-            entity => panic!("{name}: expected a sign, got {entity:?}"),
-        };
-        assert_eq!(text("ruby:notice_banner"), (3, true));
-        assert_eq!(text("ruby:board_shelf"), (15, false));
-        assert_eq!(text("minecraft:oak_sign"), (15, false));
-        assert!(game.new_block_entity("ruby:road_sign").is_none());
-        assert!(matches!(
-            game.new_block_entity("minecraft:white_banner"),
-            Some(sunrise_level::containers::BlockEntity::Banner(_))
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 
     #[cfg(feature = "client")]
@@ -529,7 +602,7 @@ pub(in crate::game) mod tests {
         options.resources = root.clone();
         options.execution_role =
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client;
-        let game = sunrise_client_gameplay::game::ClientGame::new(
+        let mut game = sunrise_client_gameplay::game::ClientGame::new(
             &loaded.resources,
             loaded.client_res.unwrap(),
             loaded.pack,
@@ -551,72 +624,85 @@ pub(in crate::game) mod tests {
         let mods = (0..3)
             .map(|i| ModEntry::new("listener", Box::new(Listener(i, trace.clone()))))
             .collect::<Vec<_>>();
-        mod_platform::testing::with_mods(mods.into(), || {
-            let run = |fire: bool| {
-                trace.lock().unwrap().clear();
-                let mut canceled = false;
-                if fire {
-                    game.test_fire_block_highlight(
-                        [1, 2, 3],
-                        sunrise_gameplay_common::game::native_hooks::BlockStateId(7),
-                        0.5,
-                        &mut canceled,
-                    );
-                } else {
-                    mod_api::dispatch_block_highlight(
-                        &game,
-                        [1, 2, 3],
-                        sunrise_gameplay_common::game::api_values::TryIntoApi::try_into_api(
-                            &sunrise_gameplay_common::game::native_hooks::BlockStateId(7),
-                        )
-                        .unwrap(),
-                        0.5,
-                        &mut canceled,
-                    );
-                }
-                let cancel_trace = trace.lock().unwrap().clone();
-                trace.lock().unwrap().clear();
-                let view =
-                    sunrise_client_gameplay::game::client_side::screen_build::ObservedScreen {
-                        id: "inventory",
-                        overlay: false,
-                        mod_screen: None,
-                        menu: None,
-                        menu_generation: None,
-                        dialog_key: None,
-                        sub_page: 0,
-                        title: None,
-                        rect: [0.0; 4],
-                        screen_size: [0.0; 2],
-                        slots: 0,
-                        mouse: [0.0; 2],
-                        partial_tick: 0.0,
-                        regions: Vec::new(),
-                    };
-                let mut areas = Vec::new();
-                if fire {
-                    game.test_fire_screen_exclusion_areas(&view.view(), &mut areas);
-                } else {
-                    mod_api::dispatch_screen_exclusion_areas(&game, &view.view(), &mut areas);
-                }
-                let collect_trace = trace.lock().unwrap().clone();
-                trace.lock().unwrap().clear();
-                let forward = game.movement_dispatch_fixture(fire);
-                (
-                    canceled,
-                    cancel_trace,
-                    areas,
-                    collect_trace,
-                    forward,
-                    trace.lock().unwrap().clone(),
-                )
-            };
-            let old = run(false);
-            assert!(old.0);
-            assert_eq!(old.1, [0, 1]);
-            assert_eq!(old.3, [0, 1, 2]);
-            assert_eq!(old.4, 4.0);
-            assert_eq!(old, run(true));
+        game.with_here(|game, lp| {
+            mod_platform::testing::with_mods(mods.into(), || {
+                let run = |fire: bool| {
+                    trace.lock().unwrap().clear();
+                    let mut canceled = false;
+                    if fire {
+                        game.test_fire_block_highlight(
+                            lp,
+                            [1, 2, 3],
+                            sunrise_gameplay_common::game::native_hooks::BlockStateId(7),
+                            0.5,
+                            &mut canceled,
+                        );
+                    } else {
+                        mod_api::dispatch_block_highlight(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp,
+                            },
+                            [1, 2, 3],
+                            sunrise_gameplay_common::game::api_values::TryIntoApi::try_into_api(
+                                &sunrise_gameplay_common::game::native_hooks::BlockStateId(7),
+                            )
+                            .unwrap(),
+                            0.5,
+                            &mut canceled,
+                        );
+                    }
+                    let cancel_trace = trace.lock().unwrap().clone();
+                    trace.lock().unwrap().clear();
+                    let view =
+                        sunrise_client_gameplay::game::client_side::screen_build::ObservedScreen {
+                            id: "inventory",
+                            overlay: false,
+                            mod_screen: None,
+                            menu: None,
+                            menu_generation: None,
+                            dialog_key: None,
+                            sub_page: 0,
+                            title: None,
+                            rect: [0.0; 4],
+                            screen_size: [0.0; 2],
+                            slots: 0,
+                            mouse: [0.0; 2],
+                            partial_tick: 0.0,
+                            regions: Vec::new(),
+                        };
+                    let mut areas = Vec::new();
+                    if fire {
+                        game.test_fire_screen_exclusion_areas(lp, &view.view(), &mut areas);
+                    } else {
+                        mod_api::dispatch_screen_exclusion_areas(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp,
+                            },
+                            &view.view(),
+                            &mut areas,
+                        );
+                    }
+                    let collect_trace = trace.lock().unwrap().clone();
+                    trace.lock().unwrap().clear();
+                    let forward = game.movement_dispatch_fixture(lp, fire);
+                    (
+                        canceled,
+                        cancel_trace,
+                        areas,
+                        collect_trace,
+                        forward,
+                        trace.lock().unwrap().clone(),
+                    )
+                };
+                let old = run(false);
+                assert!(old.0);
+                assert_eq!(old.1, [0, 1]);
+                assert_eq!(old.3, [0, 1, 2]);
+                assert_eq!(old.4, 4.0);
+                assert_eq!(old, run(true));
+            });
         });
     }
 
@@ -652,7 +738,7 @@ pub(in crate::game) mod tests {
                 .unwrap();
                 let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
                 options.resources = root.clone();
-                let game = sunrise_client_gameplay::game::ClientGame::new(
+                let mut game = sunrise_client_gameplay::game::ClientGame::new(
                     &loaded.resources,
                     loaded.client_res.unwrap(),
                     loaded.pack,
@@ -670,7 +756,9 @@ pub(in crate::game) mod tests {
                     crate::game::profile_resolver,
                 )
                 .unwrap();
-                assert_eq!(game.screen_hovered_stack(), None);
+                game.with_here(|game, lp| {
+                    assert_eq!(game.screen_hovered_stack(lp), None);
+                });
             },
         );
     }
@@ -718,6 +806,7 @@ pub(in crate::game) mod tests {
                         outputs: vec![VAULT_SLOT],
                         insert_rules: Vec::new(),
                         menu: None,
+                        items_path: Vec::new(),
                     },
                 );
 
@@ -764,137 +853,276 @@ pub(in crate::game) mod tests {
             .prepared()
             .to_path_buf();
         with_game_at(root, |game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            // Populate stock tables through the game's real declarations -> table path.
-            game.tick_block_entities_with(&mut ()).unwrap();
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                // Populate stock tables through the game's real declarations -> table path.
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
 
-            let level = game.level(game.dim.id()).unwrap();
-            let vault_pos = [1, 64, 0];
-            let tank_pos = [2, 64, 0];
-            let battery_pos = [3, 64, 0];
-            for (pos, id) in [(vault_pos, VAULT), (tank_pos, TANK), (battery_pos, BATTERY)] {
-                let state = game.pack.assets.registry.default_state(id).unwrap();
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let vault_pos = [1, 64, 0];
+                let tank_pos = [2, 64, 0];
+                let battery_pos = [3, 64, 0];
+                for (pos, id) in [(vault_pos, VAULT), (tank_pos, TANK), (battery_pos, BATTERY)] {
+                    let state = game.pack.assets.registry.default_state(id).unwrap();
+                    assert_eq!(
+                        game.level_set_block(lp, level, pos, state, BlockUpdateFlags::NONE),
+                        Ok(true)
+                    );
+                }
+
+                // The largest saved slot index remains accessible through the sided handler.
+                let items = level
+                    .capability(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        &ITEMS,
+                        vault_pos,
+                        Some(Direction::Up),
+                    )
+                    .unwrap();
+                assert_eq!(items.owner(), "the game");
                 assert_eq!(
-                    game.level_set_block(level, pos, state, BlockUpdateFlags::NONE),
-                    Ok(true)
+                    items.size(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }),
+                    1
                 );
-            }
+                let dirt = ItemResource::of(
+                    &mod_api::ItemStack::new(
+                        mod_api::__private::item_key("minecraft:dirt").unwrap(),
+                        1,
+                    )
+                    .unwrap(),
+                );
+                assert_eq!(
+                    sunrise_gameplay::game::server_side::ServerAt { g: game, lp }.transaction(
+                        |host, tx| Ok::<_, ()>(items.insert_at(host, tx, 0, &dirt, 7))
+                    ),
+                    Ok(Ok(7))
+                );
+                assert_eq!(
+                    items.amount(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        0
+                    ),
+                    7
+                );
+                assert_eq!(
+                    items.resource(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        0
+                    ),
+                    Some(dirt.clone())
+                );
+                let vault_key = (vault_pos[0], vault_pos[1], vault_pos[2]);
+                let saved = save::block_entity_encode::encode(
+                    vault_key,
+                    lp.common.lv.world.block_entities.get(&vault_key).unwrap(),
+                    VAULT,
+                    &Default::default(),
+                );
+                let (saved_pos, restored) =
+                    save::decode_block_entity_for_block(&saved, VAULT).unwrap();
+                assert_eq!(saved_pos, vault_key);
+                let BlockEntity::Mod(reloaded) = &restored else {
+                    panic!("expected mod block entity for vault");
+                };
+                assert_eq!(reloaded.items.len(), VAULT_SLOT + 1);
+                assert_eq!(
+                    reloaded.items[VAULT_SLOT].as_ref(),
+                    Some(&sunrise_items::items::ItemStack::new("minecraft:dirt", 7))
+                );
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .insert(vault_key, restored);
+                assert_eq!(
+                    items.amount(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        0
+                    ),
+                    7
+                );
+                assert_eq!(
+                    items.resource(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        0
+                    ),
+                    Some(dirt)
+                );
 
-            // The largest saved slot index remains accessible through the sided handler.
-            let items = level
-                .capability(game, &ITEMS, vault_pos, Some(Direction::Up))
-                .unwrap();
-            assert_eq!(items.owner(), "the game");
-            assert_eq!(items.size(game), 1);
-            let dirt = ItemResource::of(
-                &mod_api::ItemStack::new(
-                    mod_api::__private::item_key("minecraft:dirt").unwrap(),
+                // 2. 17-tank declaration exposes tank 16 (capacity 1,000,001), zero-capacity tank 0
+                // refuses fill, and a malformed negative saved amount decodes as empty without overflow.
+                let fluids = level
+                    .capability(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        &FLUIDS,
+                        tank_pos,
+                        Some(Direction::Up),
+                    )
+                    .unwrap();
+                assert_eq!(fluids.owner(), "the game");
+                assert_eq!(
+                    fluids.size(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }),
+                    2
+                );
+                let water = FluidResource::of(&FluidStack::new(
+                    mod_api::__private::fluid_key("minecraft:water").unwrap(),
                     1,
-                )
-                .unwrap(),
-            );
-            assert_eq!(
-                game.transaction(|host, tx| Ok::<_, ()>(items.insert_at(host, tx, 0, &dirt, 7))),
-                Ok(Ok(7))
-            );
-            assert_eq!(items.amount(game, 0), 7);
-            assert_eq!(items.resource(game, 0), Some(dirt.clone()));
-            let vault_key = (vault_pos[0], vault_pos[1], vault_pos[2]);
-            let saved = save::block_entity_encode::encode(
-                vault_key,
-                game.world.block_entities.get(&vault_key).unwrap(),
-                VAULT,
-                &Default::default(),
-            );
-            let (saved_pos, restored) = save::decode_block_entity_for_block(&saved, VAULT).unwrap();
-            assert_eq!(saved_pos, vault_key);
-            let BlockEntity::Mod(reloaded) = &restored else {
-                panic!("expected mod block entity for vault");
-            };
-            assert_eq!(reloaded.items.len(), VAULT_SLOT + 1);
-            assert_eq!(
-                reloaded.items[VAULT_SLOT].as_ref(),
-                Some(&sunrise_items::items::ItemStack::new("minecraft:dirt", 7))
-            );
-            game.world.block_entities.insert(vault_key, restored);
-            assert_eq!(items.amount(game, 0), 7);
-            assert_eq!(items.resource(game, 0), Some(dirt));
+                ));
+                assert_eq!(
+                    fluids.capacity(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        0,
+                        Some(&water)
+                    ),
+                    0
+                );
+                assert_eq!(
+                    fluids.capacity(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        1,
+                        Some(&water)
+                    ),
+                    1_000_001
+                );
+                let tank_key = (tank_pos[0], tank_pos[1], tank_pos[2]);
+                if let Some(BlockEntity::Mod(entity)) =
+                    lp.common.lv.world.block_entities.get_mut(&tank_key)
+                {
+                    let mut list = vec![Tag::Compound(Compound::new()); 17];
+                    list[16] = Tag::compound([
+                        ("Fluid", Tag::String("minecraft:water".into())),
+                        ("Amount", Tag::Int(i32::MIN)),
+                    ]);
+                    entity.nbt.insert("fluids".into(), Tag::List(list));
+                } else {
+                    panic!("expected mod block entity for tank");
+                }
+                assert_eq!(
+                    fluids.amount(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        1
+                    ),
+                    0
+                );
+                assert_eq!(
+                    fluids.resource(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        1
+                    ),
+                    None
+                );
+                assert_eq!(
+                    sunrise_gameplay::game::server_side::ServerAt { g: game, lp }.transaction(
+                        |host, tx| Ok::<_, ()>((
+                            fluids.insert_at(host, tx, 0, &water, 1000),
+                            fluids.insert_at(host, tx, 1, &water, 1_000_001),
+                        ))
+                    ),
+                    Ok((Ok(0), Ok(1_000_001)))
+                );
+                assert_eq!(
+                    fluids.amount(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        0
+                    ),
+                    0
+                );
+                assert_eq!(
+                    fluids.resource(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        0
+                    ),
+                    None
+                );
+                assert_eq!(
+                    fluids.amount(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        1
+                    ),
+                    1_000_001
+                );
+                assert_eq!(
+                    fluids.resource(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        1
+                    ),
+                    Some(water)
+                );
 
-            // 2. 17-tank declaration exposes tank 16 (capacity 1,000,001), zero-capacity tank 0
-            // refuses fill, and a malformed negative saved amount decodes as empty without overflow.
-            let fluids = level
-                .capability(game, &FLUIDS, tank_pos, Some(Direction::Up))
-                .unwrap();
-            assert_eq!(fluids.owner(), "the game");
-            assert_eq!(fluids.size(game), 2);
-            let water = FluidResource::of(&FluidStack::new(
-                mod_api::__private::fluid_key("minecraft:water").unwrap(),
-                1,
-            ));
-            assert_eq!(fluids.capacity(game, 0, Some(&water)), 0);
-            assert_eq!(fluids.capacity(game, 1, Some(&water)), 1_000_001);
-            let tank_key = (tank_pos[0], tank_pos[1], tank_pos[2]);
-            if let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get_mut(&tank_key) {
-                let mut list = vec![Tag::Compound(Compound::new()); 17];
-                list[16] = Tag::compound([
-                    ("Fluid", Tag::String("minecraft:water".into())),
-                    ("Amount", Tag::Int(i32::MIN)),
-                ]);
-                entity.nbt.insert("fluids".into(), Tag::List(list));
-            } else {
-                panic!("expected mod block entity for tank");
-            }
-            assert_eq!(fluids.amount(game, 1), 0);
-            assert_eq!(fluids.resource(game, 1), None);
-            assert_eq!(
-                game.transaction(|host, tx| Ok::<_, ()>((
-                    fluids.insert_at(host, tx, 0, &water, 1000),
-                    fluids.insert_at(host, tx, 1, &water, 1_000_001),
-                ))),
-                Ok((Ok(0), Ok(1_000_001)))
-            );
-            assert_eq!(fluids.amount(game, 0), 0);
-            assert_eq!(fluids.resource(game, 0), None);
-            assert_eq!(fluids.amount(game, 1), 1_000_001);
-            assert_eq!(fluids.resource(game, 1), Some(water));
-
-            // 3. Zero-capacity energy buffer with saved energy and max_extract > capacity exposes
-            // the sided handler and extracts inside the normal transaction.
-            let battery_key = (battery_pos[0], battery_pos[1], battery_pos[2]);
-            if let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get_mut(&battery_key)
-            {
-                entity.nbt.insert("energy".into(), Tag::Int(800));
-            } else {
-                panic!("expected mod block entity for battery");
-            }
-            assert!(
-                level
-                    .capability(game, &ENERGY, battery_pos, Some(Direction::West))
-                    .is_none()
-            );
-            let battery = level
-                .capability(game, &ENERGY, battery_pos, Some(Direction::East))
-                .unwrap();
-            assert_eq!(battery.owner(), "the game");
-            assert_eq!(battery.capacity(game), 0);
-            assert_eq!(battery.amount(game), 800);
-            assert_eq!(
-                game.transaction(|host, tx| Ok::<_, ()>((
-                    battery.insert(host, tx, 100),
-                    battery.extract(host, tx, 600),
-                ))),
-                Ok((Ok(0), Ok(500)))
-            );
-            assert_eq!(battery.amount(game), 300);
-            let abort: Result<(), mod_api::TransactionError<()>> = game.transaction(|host, tx| {
-                assert_eq!(battery.extract(host, tx, 200), Ok(200));
-                Err(())
+                // 3. Zero-capacity energy buffer with saved energy and max_extract > capacity exposes
+                // the sided handler and extracts inside the normal transaction.
+                let battery_key = (battery_pos[0], battery_pos[1], battery_pos[2]);
+                if let Some(BlockEntity::Mod(entity)) =
+                    lp.common.lv.world.block_entities.get_mut(&battery_key)
+                {
+                    entity.nbt.insert("energy".into(), Tag::Int(800));
+                } else {
+                    panic!("expected mod block entity for battery");
+                }
+                assert!(
+                    level
+                        .capability(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            &ENERGY,
+                            battery_pos,
+                            Some(Direction::West)
+                        )
+                        .is_none()
+                );
+                let battery = level
+                    .capability(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        &ENERGY,
+                        battery_pos,
+                        Some(Direction::East),
+                    )
+                    .unwrap();
+                assert_eq!(battery.owner(), "the game");
+                assert_eq!(
+                    battery.capacity(&mut sunrise_gameplay::game::server_side::ServerAt {
+                        g: game,
+                        lp
+                    }),
+                    0
+                );
+                assert_eq!(
+                    battery
+                        .amount(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }),
+                    800
+                );
+                assert_eq!(
+                    sunrise_gameplay::game::server_side::ServerAt { g: game, lp }.transaction(
+                        |host, tx| Ok::<_, ()>((
+                            battery.insert(host, tx, 100),
+                            battery.extract(host, tx, 600),
+                        ))
+                    ),
+                    Ok((Ok(0), Ok(500)))
+                );
+                assert_eq!(
+                    battery
+                        .amount(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }),
+                    300
+                );
+                let abort: Result<(), mod_api::TransactionError<()>> =
+                    sunrise_gameplay::game::server_side::ServerAt { g: game, lp }.transaction(
+                        |host, tx| {
+                            assert_eq!(battery.extract(host, tx, 200), Ok(200));
+                            Err(())
+                        },
+                    );
+                assert!(abort.is_err());
+                assert_eq!(
+                    battery
+                        .amount(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }),
+                    300
+                );
             });
-            assert!(abort.is_err());
-            assert_eq!(battery.amount(game), 300);
         });
     }
 }

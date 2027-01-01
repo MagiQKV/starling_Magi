@@ -11,33 +11,85 @@ pub struct PreparedTextures {
     pub(super) pbr: Option<(Vec<u8>, Vec<u8>, u32, u32, u32)>,
 }
 
+fn mip_chain_bytes(size: u32) -> usize {
+    let mut total = 0usize;
+    let mut side = size as usize;
+    while side > 0 {
+        total += side * side * 4;
+        if side == 1 {
+            break;
+        }
+        side /= 2;
+    }
+    total
+}
+
+fn box_mip_chain_layer(layer: &[u8], size: u32, out: &mut Vec<u8>) {
+    let mut prev_start = out.len();
+    out.extend_from_slice(layer);
+    let mut side = size as usize;
+    while side > 1 {
+        let half = side / 2;
+        let next_start = out.len();
+        let next_bytes = half * half * 4;
+        out.resize(next_start + next_bytes, 0);
+        let (before, dst) = out.split_at_mut(next_start);
+        let src = &before[prev_start..];
+        let row_bytes = side * 4;
+        for y in 0..half {
+            let r0 = (2 * y) * row_bytes;
+            let r1 = r0 + row_bytes;
+            let dst_row = y * half * 4;
+            for x in 0..half {
+                let s00 = r0 + (2 * x) * 4;
+                let s01 = s00 + 4;
+                let s10 = r1 + (2 * x) * 4;
+                let s11 = s10 + 4;
+                let d = dst_row + x * 4;
+                for c in 0..4 {
+                    dst[d + c] = ((u32::from(src[s00 + c])
+                        + u32::from(src[s01 + c])
+                        + u32::from(src[s10 + c])
+                        + u32::from(src[s11 + c])
+                        + 2)
+                        / 4) as u8;
+                }
+            }
+        }
+        prev_start = next_start;
+        side = half;
+    }
+}
+
 /// Every level of `layers` square RGBA layers of `size`, each the mean of four texels of the
 /// one above, layer major: the LabPBR maps' mips (their channels are data, not colour).
 pub(super) fn box_mip_chain(pixels: &[u8], size: u32, layers: u32) -> Vec<u8> {
     let layer_bytes = (size * size * 4) as usize;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(mip_chain_bytes(size) * layers as usize);
     for layer in pixels.chunks_exact(layer_bytes).take(layers as usize) {
-        let mut level = layer.to_vec();
-        let mut side = size as usize;
-        out.extend_from_slice(&level);
-        while side > 1 {
-            let half = side / 2;
-            let mut next = Vec::with_capacity(half * half * 4);
-            for y in 0..half {
-                for x in 0..half {
-                    for c in 0..4 {
-                        let at = |dx: usize, dy: usize| {
-                            u32::from(level[((2 * y + dy) * side + 2 * x + dx) * 4 + c])
-                        };
-                        next.push(((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8);
-                    }
-                }
-            }
-            out.extend_from_slice(&next);
-            level = next;
-            side = half;
-        }
+        box_mip_chain_layer(layer, size, &mut out);
     }
+    out
+}
+
+/// Box mip chain for one square LabPBR map resampled from edge `from` to `size`, using whole-texel expansion above `from` on the power-of-two upscale path.
+pub(super) fn box_mip_chain_from(pixels: &[u8], from: u32, size: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(mip_chain_bytes(size));
+    if from == size {
+        box_mip_chain_layer(pixels, size, &mut out);
+        return out;
+    }
+    if from < size && from.is_power_of_two() && size.is_power_of_two() {
+        let mut side = size;
+        while side > from {
+            crate::sprites::resample_into(pixels, from, side, &mut out);
+            side /= 2;
+        }
+        box_mip_chain_layer(pixels, from, &mut out);
+        return out;
+    }
+    let top = crate::sprites::resample(pixels, from, size);
+    box_mip_chain_layer(&top, size, &mut out);
     out
 }
 

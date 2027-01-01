@@ -45,7 +45,7 @@
 //! ```ignore
 //! use sunrise_world::level::{self, Behaviours, LevelAccess, LevelEvent, PlaceContext, PlacementSource, Ticks, flags};
 //!
-//! struct GameLevel { chunks: Chunks, random: LegacyRandom, time: i64, events: Vec<LevelEvent> }
+//! struct GameLevel { chunks: Chunks, random: LevelRandom, time: i64, events: Vec<LevelEvent> }
 //! impl level::BlockEntityNeighbors for GameLevel {}
 //! impl LevelAccess for GameLevel {
 //!     fn block_state(&self, pos: BlockPos) -> BlockStateId { self.chunks.get(pos) }
@@ -54,7 +54,7 @@
 //!         Some(old)
 //!     }
 //!     fn is_loaded(&self, pos: BlockPos) -> bool { self.chunks.contains(pos.chunk()) }
-//!     fn random(&mut self) -> &mut LegacyRandom { &mut self.random }
+//!     fn random(&mut self) -> &mut LevelRandom { &mut self.random }
 //!     fn game_time(&self) -> i64 { self.time }
 //!     fn block_light(&self, pos: BlockPos) -> i32 { self.chunks.block_light(pos) }
 //!     fn sky_light(&self, pos: BlockPos) -> i32 { self.chunks.sky_light(pos) }
@@ -94,11 +94,12 @@ use crate::{
     registry::{BlockRegistry, BlockStateId},
 };
 use std::{collections::HashMap, io, path::Path, sync::Arc, sync::RwLock};
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 use sunrise_core::{
     LevelKey,
     geometry::{Aabb, Direction, VoxelShape},
     position::{BlockPos, ChunkPos},
-    random::LegacyRandom,
+    random::LevelRandom,
 };
 use sunrise_core::{
     connection_kind::ConnectionKind, dimension::Dimension, neighbour_update::NeighbourUpdate,
@@ -139,6 +140,7 @@ pub mod signal_access;
 mod signals;
 mod speleothem;
 mod survive;
+mod switches;
 mod tick;
 mod timeline;
 mod update;
@@ -160,6 +162,8 @@ mod infiniburn_tests;
 mod piston_carry_tests;
 #[cfg(test)]
 mod sculk_vein_water_tests;
+#[cfg(test)]
+mod soil_survival_bench;
 #[cfg(test)]
 #[path = "tests/state_change.rs"]
 mod state_change_tests;
@@ -236,7 +240,7 @@ pub fn vanilla_sea_level(level: LevelKey) -> i32 {
 }
 
 #[derive(Default)]
-struct SeaLevels(HashMap<LevelKey, i32>);
+struct SeaLevels(FxHashMap<LevelKey, i32>); // LOOKUP
 
 impl SeaLevels {
     fn set(&mut self, levels: Vec<(LevelKey, i32)>) {
@@ -386,6 +390,17 @@ pub enum LevelEvent {
         pos: BlockPos,
         tag: sunrise_core::nbt::Tag,
     },
+    /// A retiring creaking heart whose protector must be torn down.
+    CreakingHeartRemoved {
+        pos: BlockPos,
+        creaking: (Option<u32>, [i32; 4]),
+    },
+    /// A shrieking sculk shrieker was removed with side effects.
+    SculkShriekerRemoved {
+        pos: BlockPos,
+        old: BlockStateId,
+        warning_level: i32,
+    },
     /// `Block.dropResources(state, level, pos)`: the caller evaluates the
     /// block's loot table (no tool, no breaker) and pops the items.
     DropResources { pos: BlockPos, state: BlockStateId },
@@ -455,6 +470,19 @@ pub enum LevelEvent {
         event: &'static str,
         state: Option<BlockStateId>,
     },
+    /// `Level.gameEvent(event, at, context)` raised by a mod from the level's write host: the
+    /// server posts it through the mod path, validating the source entity then.
+    ContextualGameEvent {
+        at: [f64; 3],
+        event: &'static str,
+        context: mod_api::GameEventContext,
+    },
+    /// A mod's `Block.pushEntitiesUp`, both states kept from the call: the cell may change again first.
+    PushEntitiesUp {
+        pos: BlockPos,
+        old: BlockStateId,
+        new: BlockStateId,
+    },
 }
 
 /// What spreads from one block to another (`LevelAccess::allow_spread`).
@@ -473,6 +501,22 @@ pub use block_entity_neighbors::BlockEntityNeighbors;
 /// The blocks a preview standing in for a level changed (a client's guess at a click), which a
 /// placement or survival hook asked from inside it reads over that level.
 pub type PreviewBlocks = HashMap<BlockPos, BlockStateId>;
+
+/// `IBlockExtension.canSustainPlant`'s question: whether the soil `ground` at `ground_pos`
+/// holds the plant `plant` on its `facing` side. `facing` is the soil's face the plant is
+/// on: `Up` for a plant standing on it, the side of the log for a cocoa pod, `Down` for a
+/// hanging mangrove propagule. `plant_pos` is where the plant itself is, which a chorus
+/// plant's shape update, a crop's growth probes and a chorus flower's stalk probe don't pass
+/// to the soil; only the engine's re-entry guard reads it.
+// exhaustive: NeoForge's four inputs and the plant's position; a new one is a new question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoilQuery {
+    pub plant: BlockStateId,
+    pub plant_pos: BlockPos,
+    pub ground: BlockStateId,
+    pub ground_pos: BlockPos,
+    pub facing: Direction,
+}
 
 /// The world as seen by block behaviour. Implemented by the game and tests.
 pub trait LevelAccess: BlockEntityNeighbors {
@@ -859,9 +903,16 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// `BonemealableBlock.performBonemeal` for the block `state` at `pos`:
     /// the growth itself, after `is_bonemeal_success` said yes. The meal is
     /// used up either way, as vanilla uses it up. `ticks` schedules the ticks
-    /// the growth schedules, as `before_update_shape` hands them. The default
-    /// does nothing.
-    fn perform_bonemeal(&mut self, _ticks: &mut Ticks, _pos: BlockPos, _state: BlockStateId) {}
+    /// the growth schedules, as `before_update_shape` hands them. `None` (the
+    /// default) when no mod performs for this block; `Some` says whether one ran.
+    fn perform_bonemeal(
+        &mut self,
+        _ticks: &mut Ticks,
+        _pos: BlockPos,
+        _state: BlockStateId,
+    ) -> Option<bool> {
+        None
+    }
     /// `Block.affectNeighborsAfterRemoval` of a mod's part for the block `state` that stood
     /// at `pos` (`moved`: pushed by a piston), after the block's own class ran: the updates it
     /// asks for go in `updates` in order, and the level runs them. It is inside the level's
@@ -943,20 +994,25 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn fence_gate_in_wall(&self, _state: BlockStateId) -> Option<bool> {
         None
     }
-    /// `IBlockExtension.canSustainPlant` for the soil `ground` at `ground_pos`
-    /// and the plant `state` above it, before the plant answers `mayPlaceOn`.
-    /// An answer put in `sustains` is the result. `ticks` and `preview` are as for
-    /// `before_state_for_placement`. Returns the same inert signal as
-    /// `before_can_survive` (false by default).
+    /// `IBlockExtension.canSustainPlant` for `query`, before the plant's own rule
+    /// reads its ground. An answer put in `sustains` is the result. `ticks` and
+    /// `preview` are as for `before_state_for_placement`. Returns the same inert
+    /// signal as `before_can_survive` (false by default).
     fn before_can_sustain_plant(
         &self,
         _ticks: &Ticks,
         _preview: Option<&PreviewBlocks>,
-        _state: BlockStateId,
-        _ground: BlockStateId,
-        _ground_pos: BlockPos,
+        _query: SoilQuery,
         _sustains: &mut Option<bool>,
     ) -> bool {
+        false
+    }
+    /// Whether a part may answer `IBlockExtension.canSustainPlant`, read once per block
+    /// operation before its first soil question: with none, `before_can_sustain_plant` is not
+    /// called and the reads only the soil needs (a crop's own survival rule) are skipped. A
+    /// level that answers `before_can_sustain_plant` must return true here. The default is
+    /// false.
+    fn asks_can_sustain_plant(&self) -> bool {
         false
     }
     /// Whether a part may answer `IBlockExtension.isFertile`: asked once per
@@ -1108,7 +1164,7 @@ pub trait LevelAccess: BlockEntityNeighbors {
         false
     }
     /// Vanilla `level.random` (a `LegacyRandomSource`).
-    fn random(&mut self) -> &mut LegacyRandom;
+    fn random(&mut self) -> &mut LevelRandom;
     fn game_time(&self) -> i64;
     fn block_light(&self, _pos: BlockPos) -> i32 {
         0
@@ -1513,6 +1569,8 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// placed at `pos` (`BlockEntity.loadWithComponents`): a bee nest a grown
     /// tree placed gets its bees. Levels without block entities drop it.
     fn load_block_entity(&mut self, _pos: BlockPos, _nbt: sunrise_core::nbt::Compound) {}
+    /// Ensure a template-placed block with no NBT gets its default block entity.
+    fn ensure_default_block_entity(&mut self, _pos: BlockPos) {}
     fn create_feature_spawner(&mut self, _pos: BlockPos, _nbt: sunrise_core::nbt::Compound) {}
     /// Biome identifier at `pos` (`minecraft:plains`), for features placed by
     /// block behaviour (bone meal flowers). None when unknown.
@@ -1556,19 +1614,20 @@ pub struct Behaviours {
     pub props: Props,
     pub named: Named,
     pub tags: Tags,
-    all_tags: HashMap<String, Arc<data::BlockSet>>,
+    pub item_axes: Arc<FxHashSet<String>>,            // LOOKUP
+    all_tags: FxHashMap<String, Arc<data::BlockSet>>, // LOOKUP
     facts: Vec<StateFacts>,
     shapes: Vec<VoxelShape>,
     shape_info: Vec<data::ShapeInfo>,
     pub fluid_tags: data::FluidTags,
     fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<BlockData>,
-    items: HashMap<String, ItemBinding>,
-    potted_by_content: HashMap<BlockId, BlockId>,
+    items: FxHashMap<String, ItemBinding>,          // LOOKUP
+    potted_by_content: FxHashMap<BlockId, BlockId>, // LOOKUP
     liquid_blocks: FluidBlockBindings,
     /// Uncached (position- or block-entity-dependent) collision shapes.
-    dynamic: HashMap<BlockStateId, crate::dynamic_support::DynamicSupport>,
-    occlusion_cache: RwLock<HashMap<(i32, i32, u8), bool>>,
+    dynamic: FxHashMap<BlockStateId, crate::dynamic_support::DynamicSupport>, // LOOKUP
+    occlusion_cache: RwLock<FxHashMap<(i32, i32, u8), bool>>, // LOOKUP
     growth: growth::Growth,
     /// The open world's NeoForge block data maps.
     block_maps: block_maps::Slot,
@@ -1701,9 +1760,11 @@ impl Behaviours {
     pub fn is_redstone_conductor(&self, state: BlockStateId) -> bool {
         self.has_flag(state, data::state_flags::CONDUCTOR)
     }
-    /// The vanilla conductor predicate for a state alone. Shulker boxes use the live
-    /// block entity's bounds; the empty-level export only sees their closed shape.
+    /// Vanilla conductor predicate for a state alone; explicit overrides win over shulker-box and empty-level checks.
     pub fn state_redstone_conductor(&self, state: BlockStateId) -> Option<bool> {
+        if let Some(declared) = self.data(state).declared_redstone_conductor {
+            return Some(declared);
+        }
         if self.data(state).is(classes::Class::ShulkerBox)
             || self.has_flag(state, data::state_flags::CONDUCTOR_ERROR)
         {
@@ -2156,6 +2217,16 @@ impl Behaviours {
     ) {
         self.sim(level, ticks).entity_inside(pos);
     }
+    /// Like [`Self::entity_inside`] when the block's current `state` has already been read.
+    pub fn entity_inside_state<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) {
+        self.sim(level, ticks).entity_inside_state(pos, state);
+    }
     /// Whether [`Self::entity_inside`] may do anything at a block of `state`:
     /// the entity-sensing blocks' classes it looks for. At any other block it
     /// only reads the state.
@@ -2299,6 +2370,8 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     /// `RedstoneWireBlock.shouldSignal` is false while a wire samples its
     /// neighbours (`getBlockSignal`).
     pub wire_signal_off: std::cell::Cell<bool>,
+    /// `LevelAccess::asks_can_sustain_plant`, read once on the first soil question.
+    soil_listens: std::cell::Cell<Option<bool>>,
 }
 /// A read-only view of a level for the queries that change nothing: `SignalGetter`,
 /// and the block, shape and moving-piston reads its wire connections ask. `Sim`
@@ -2400,6 +2473,7 @@ impl Behaviours {
             landing_block: None,
             placement_refusal: None,
             wire_signal_off: std::cell::Cell::new(false),
+            soil_listens: std::cell::Cell::new(None),
         }
     }
 }
@@ -2477,7 +2551,7 @@ mod liquid_container_tests {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.base.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.base.random()
         }
         fn game_time(&self) -> i64 {
@@ -2653,6 +2727,86 @@ mod liquid_container_tests {
                 .kind()
                 .same_family(FluidKind::Water)
         );
+    }
+}
+
+#[cfg(test)]
+mod entity_inside_state_tests {
+    use super::{tests::TestLevel, *};
+
+    struct SensingLevel {
+        base: TestLevel,
+        count: usize,
+    }
+
+    impl BlockEntityNeighbors for SensingLevel {}
+
+    impl LevelAccess for SensingLevel {
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.base.block_state(pos)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            self.base.set_raw(pos, state)
+        }
+        fn is_loaded(&self, pos: BlockPos) -> bool {
+            self.base.is_loaded(pos)
+        }
+        fn random(&mut self) -> &mut LevelRandom {
+            self.base.random()
+        }
+        fn game_time(&self) -> i64 {
+            self.base.game_time()
+        }
+        fn count_entities(&self, _area: Aabb, _query: EntityQuery) -> usize {
+            self.count
+        }
+        fn emit(&mut self, event: LevelEvent) {
+            self.base.emit(event);
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_inside_state_matches_entity_inside_for_sensing_blocks() {
+        let fixture = tests::fixture();
+        let b = &fixture.behaviours;
+        let state = |name| fixture.registry.default_state(name).unwrap();
+        let at = BlockPos::new(0, 64, 0);
+        let below = BlockPos::new(0, 63, 0);
+        let stone = state("minecraft:stone");
+        assert!(!b.senses_entities(stone));
+        for block in [
+            "minecraft:oak_pressure_plate",
+            "minecraft:detector_rail",
+            "minecraft:oak_button",
+            "minecraft:tripwire",
+        ] {
+            let block_state = state(block);
+            assert!(b.senses_entities(block_state), "{block}");
+            let mut dense = SensingLevel {
+                base: TestLevel::new(b),
+                count: 1,
+            };
+            let mut sparse = SensingLevel {
+                base: TestLevel::new(b),
+                count: 1,
+            };
+            for level in [&mut dense, &mut sparse] {
+                level.set_raw(below, stone);
+                level.set_raw(at, block_state);
+            }
+            let mut dense_ticks = Ticks::default();
+            let mut sparse_ticks = Ticks::default();
+            b.entity_inside(&mut dense, &mut dense_ticks, at);
+            b.entity_inside_state(&mut sparse, &mut sparse_ticks, at, block_state);
+            assert_eq!(dense.block_state(at), sparse.block_state(at), "{block}");
+            assert_eq!(dense.base.events, sparse.base.events, "{block}");
+            assert_eq!(
+                dense_ticks.has_block_tick(at, b.block(block_state)),
+                sparse_ticks.has_block_tick(at, b.block(block_state)),
+                "{block}"
+            );
+        }
     }
 }
 

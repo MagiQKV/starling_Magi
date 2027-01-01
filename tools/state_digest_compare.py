@@ -9,7 +9,7 @@ GROUPS = (
     'tick', 'dim', 'walk_error', 'entities', 'randoms', 'hangings', 'cushions', 'other_entities', 'server_thrown_eyes',
     'fangs', 'lightning', 'end_crystals', 'dragon', 'breath_clouds', 'ominous_spawners', 'leash_knots',
     'fishing_hooks', 'server_thrown_potions', 'seats', 'entity_identity', 'entity_shared', 'players',
-    'retained_entities', 'entity_memory', 'entity_portals', 'server_entity_state',
+    'entity_memory','entity_portals', 'server_entity_state',
     'server_portal_travel', 'server_player_transit', 'block_entities', 'level_random', 'counters', 'scheduled',
 )
 

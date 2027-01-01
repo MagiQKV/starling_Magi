@@ -19,6 +19,7 @@ pub trait GameSlotRules<'g>: crate::game::SideGame<'g> {
 
     fn rule(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         menu: &str,
         slot: usize,
         stack: &ItemStack,
@@ -67,7 +68,7 @@ pub trait GameSlotRules<'g>: crate::game::SideGame<'g> {
             let view = mod_api::MenuSlotContext::new(context.player, context.pos, &read);
             // The shared dispatcher discards only a failed callback's answers, reports the
             // failure, and continues the live slot check with the other parts.
-            self.native_menu_slot_rules(mod_api::__private::MenuSlotRulesCall {
+            self.native_menu_slot_rules(lp, mod_api::__private::MenuSlotRulesCall {
                 menu,
                 slot,
                 container: context.container,
@@ -87,6 +88,7 @@ pub trait GameSlotRules<'g>: crate::game::SideGame<'g> {
 
     fn pick_all(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         menu: &str,
         slot: usize,
         carried: &ItemStack,
@@ -105,15 +107,18 @@ pub trait GameSlotRules<'g>: crate::game::SideGame<'g> {
             };
             let read = |container, index| context.slot(container, index)?.try_into_api().ok();
             let view = mod_api::MenuSlotContext::new(context.player, context.pos, &read);
-            self.native_menu_pick_all(mod_api::__private::MenuPickAllCall {
-                menu,
-                slot,
-                container: context.container,
-                carried: &carried,
-                stack: &stack,
-                context: &view,
-                allowed,
-            });
+            self.native_menu_pick_all(
+                lp,
+                mod_api::__private::MenuPickAllCall {
+                    menu,
+                    slot,
+                    container: context.container,
+                    carried: &carried,
+                    stack: &stack,
+                    context: &view,
+                    allowed,
+                },
+            );
         });
     }
 }

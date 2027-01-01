@@ -33,6 +33,7 @@ impl Hooks for Last {
 
 pub(crate) fn finish_login(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     server: &mut sunrise_protocol::connection::Connection,
 ) {
     use sunrise_protocol::packets::{Empty, configuration as cfg, login};
@@ -57,7 +58,7 @@ pub(crate) fn finish_login(
     server
         .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
         .unwrap();
-    game.acknowledge_test_configuration();
+    game.acknowledge_test_configuration(lp);
     server.recv().unwrap();
 }
 
@@ -105,21 +106,23 @@ pub(crate) fn ranged_stack() -> sunrise_items::items::ItemStack {
 
 pub(crate) fn sent_actions(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
     server: &mut sunrise_protocol::connection::Connection,
 ) -> Vec<(&'static str, i32)> {
-    let mut actions = sent_packets(game, server);
+    let mut actions = sent_packets(game, lp, server);
     actions.retain(|(kind, _)| *kind != "swing");
     actions
 }
 
 pub(crate) fn sent_packets(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
     server: &mut sunrise_protocol::connection::Connection,
 ) -> Vec<(&'static str, i32)> {
     use sunrise_protocol::packets::{configuration::Ping, play::Serverbound as S};
     // An attack can already have queued Punch. Fence with a distinct packet so
     // that attack's swing cannot terminate observation before the following use.
-    game.send(S::Pong(Ping { id: i32::MIN }));
+    game.send(lp, S::Pong(Ping { id: i32::MIN }));
     let mut actions = Vec::new();
     loop {
         let (id, payload) = server.recv().unwrap();
@@ -150,31 +153,33 @@ fn unchanged_attack_listener_preserves_the_committed_point_through_a_wall() {
         }
         mod_platform::testing::with_mods(mods.into(), || {
             with_pick_game("minecraft:pig", 2.5, |game, server| {
-                let entity = game.entity(31).unwrap();
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                game.world.set(1, 2, 0, stone).unwrap();
-                let target = CrosshairTarget::Entity {
-                    entity,
-                    point: [2.25, 2.6, 0.5],
-                };
-                *selected.lock().unwrap() = Some(target);
-                game.refresh_client_pick(1.0);
-                assert_eq!(game.crosshair_target(), Some(target));
-                assert!(
-                    game.targeting_entity_hit(entity).is_none(),
-                    "a new occlusion ray would reject it"
-                );
-                game.remote_start_attack();
-                assert_eq!(
-                    sent_actions(game, server),
-                    [("attack", 31)],
-                    "a no-op attack listener must not change the selected attack"
-                );
+                game.with_here(|game, lp| {
+                    let entity = game.entity(lp, 31).unwrap();
+                    let stone = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:stone")
+                        .unwrap();
+                    lp.common.lv.world.set(1, 2, 0, stone).unwrap();
+                    let target = CrosshairTarget::Entity {
+                        entity,
+                        point: [2.25, 2.6, 0.5],
+                    };
+                    *selected.lock().unwrap() = Some(target);
+                    game.refresh_client_pick(lp, 1.0);
+                    assert_eq!(game.crosshair_target(lp), Some(target));
+                    assert!(
+                        game.targeting_entity_hit(lp, entity).is_none(),
+                        "a new occlusion ray would reject it"
+                    );
+                    game.remote_start_attack(lp);
+                    assert_eq!(
+                        sent_actions(game, lp, server),
+                        [("attack", 31)],
+                        "a no-op attack listener must not change the selected attack"
+                    );
+                });
             })
         });
     }
@@ -191,29 +196,31 @@ fn attack_range_indicator_obeys_block_and_miss_replacements() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_pick_game("minecraft:pig", 3.5, |game, _| {
-            game.inventory[0] = Some(ranged_stack());
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(4, 2, 0, stone).unwrap();
-            game.refresh_client_pick(1.0);
-            assert!(matches!(
-                game.crosshair_target(),
-                Some(CrosshairTarget::Block { .. })
-            ));
-            assert!(
-                game.crosshair_living().is_none(),
-                "no raw attack-range indicator behind the selected block"
-            );
-            policy.lock().unwrap().override_result = Some(None);
-            game.refresh_client_pick(1.0);
-            assert!(
-                game.crosshair_living().is_none(),
-                "no raw attack-range indicator on a selected miss"
-            );
+            game.with_here(|game, lp| {
+                lp.common.pl.inventory[0] = Some(ranged_stack());
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common.lv.world.set(4, 2, 0, stone).unwrap();
+                game.refresh_client_pick(lp, 1.0);
+                assert!(matches!(
+                    game.crosshair_target(lp),
+                    Some(CrosshairTarget::Block { .. })
+                ));
+                assert!(
+                    game.crosshair_living(lp).is_none(),
+                    "no raw attack-range indicator behind the selected block"
+                );
+                policy.lock().unwrap().override_result = Some(None);
+                game.refresh_client_pick(lp, 1.0);
+                assert!(
+                    game.crosshair_living(lp).is_none(),
+                    "no raw attack-range indicator on a selected miss"
+                );
+            });
         })
     });
 }
@@ -234,36 +241,38 @@ fn forward_moving_pick_survives_a_noop_listener_and_extended_replacements() {
         };
         mod_platform::testing::with_mods(mods.into(), || {
             with_pick_game("minecraft:pig", 5.5, |game, _| {
-                game.inventory[0] = Some(ranged_stack());
-                game.previous_position.x -= 1.0;
-                game.refresh_client_pick(1.0);
-                let Some(CrosshairTarget::Entity { entity, point }) = game.crosshair_target()
-                else {
-                    panic!("the moving attack-range ray reaches this pig");
-                };
-                assert_eq!(entity.id(), 31);
-                if let Some(vanilla) = vanilla_point {
-                    assert_eq!(
-                        point, vanilla,
-                        "a no-op listener keeps the exact original hit point"
-                    );
-                } else {
-                    vanilla_point = Some(point);
-                }
-                assert!(game.pick_distance(point) > 4.5);
-                if subscribe {
-                    let replacement = CrosshairTarget::Entity {
-                        entity,
-                        point: [5.25, 2.6, 0.5],
+                game.with_here(|game, lp| {
+                    lp.common.pl.inventory[0] = Some(ranged_stack());
+                    game.previous_position.x -= 1.0;
+                    game.refresh_client_pick(lp, 1.0);
+                    let Some(CrosshairTarget::Entity { entity, point }) = game.crosshair_target(lp)
+                    else {
+                        panic!("the moving attack-range ray reaches this pig");
                     };
-                    *selected.lock().unwrap() = Some(replacement);
-                    game.refresh_client_pick(1.0);
-                    assert_eq!(
-                        game.crosshair_target(),
-                        Some(replacement),
-                        "replacement uses the movement-extended envelope too"
-                    );
-                }
+                    assert_eq!(entity.id().get(), 31);
+                    if let Some(vanilla) = vanilla_point {
+                        assert_eq!(
+                            point, vanilla,
+                            "a no-op listener keeps the exact original hit point"
+                        );
+                    } else {
+                        vanilla_point = Some(point);
+                    }
+                    assert!(game.pick_distance(point) > 4.5);
+                    if subscribe {
+                        let replacement = CrosshairTarget::Entity {
+                            entity,
+                            point: [5.25, 2.6, 0.5],
+                        };
+                        *selected.lock().unwrap() = Some(replacement);
+                        game.refresh_client_pick(lp, 1.0);
+                        assert_eq!(
+                            game.crosshair_target(lp),
+                            Some(replacement),
+                            "replacement uses the movement-extended envelope too"
+                        );
+                    }
+                })
             })
         });
     }
@@ -281,22 +290,24 @@ fn attack_range_pick_outside_interact_range_falls_through_to_item_use() {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_pick_game(kind, 4.5, |game, server| {
-                game.inventory[0] = Some(ranged_stack());
-                let entity = game.entity(31).unwrap();
-                let target = CrosshairTarget::Entity {
-                    entity,
-                    point: [4.5, 2.6, 0.5],
-                };
-                *selected.lock().unwrap() = Some(target);
-                game.refresh_client_pick(1.0);
-                assert_eq!(game.crosshair_target(), Some(target));
-                game.remote_use(mod_api::InteractionAttempt::Press);
-                let actions = sent_actions(game, server);
-                assert!(!actions.iter().any(|(kind, _)| *kind == "interact"));
-                assert!(
-                    actions.iter().any(|(kind, _)| *kind == "item"),
-                    "the stored entity passes to item use, never a block behind it"
-                );
+                game.with_here(|game, lp| {
+                    lp.common.pl.inventory[0] = Some(ranged_stack());
+                    let entity = game.entity(lp, 31).unwrap();
+                    let target = CrosshairTarget::Entity {
+                        entity,
+                        point: [4.5, 2.6, 0.5],
+                    };
+                    *selected.lock().unwrap() = Some(target);
+                    game.refresh_client_pick(lp, 1.0);
+                    assert_eq!(game.crosshair_target(lp), Some(target));
+                    game.remote_use(lp, mod_api::InteractionAttempt::Press);
+                    let actions = sent_actions(game, lp, server);
+                    assert!(!actions.iter().any(|(kind, _)| *kind == "interact"));
+                    assert!(
+                        actions.iter().any(|(kind, _)| *kind == "item"),
+                        "the stored entity passes to item use, never a block behind it"
+                    );
+                });
             })
         });
     }
@@ -319,20 +330,30 @@ pub(crate) fn with_picked_cushion(
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_pick_game("minecraft:cushion", 2.5, |game, server| {
-            game.entities.cushions.update(0, |c| c.position.y = 2.5);
-            game.inventory[0] = Some(sunrise_items::items::ItemStack::new("minecraft:stick", 1));
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(3, 2, 0, stone).unwrap();
-            let target = CrosshairTarget::Entity {
-                entity: game.entity(31).unwrap(),
-                point: [2.5, 2.6, 0.5],
-            };
-            *selected.lock().unwrap() = Some(target);
+            let target = game.with_here(|game, lp| {
+                let key = lp.common.lv.bodies.cushions.iter().next().unwrap().0;
+                let mut pos = game.client.replica_store.base(key).unwrap().position();
+                pos.y = 2.5;
+                let mut edit = game.client.replica_store.edit();
+                edit.set_position(sunrise_sim::store::occupant::ClientOccupant(key), pos);
+                edit.flush();
+                drop(edit);
+                lp.common.pl.inventory[0] =
+                    Some(sunrise_items::items::ItemStack::new("minecraft:stick", 1));
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common.lv.world.set(3, 2, 0, stone).unwrap();
+                let target = CrosshairTarget::Entity {
+                    entity: game.entity(lp, 31).unwrap(),
+                    point: [2.5, 2.6, 0.5],
+                };
+                *selected.lock().unwrap() = Some(target);
+                target
+            });
             run(game, server, target)
         })
     });
@@ -344,18 +365,24 @@ pub(crate) fn with_picked_cushion(
 #[ignore = "daily"]
 fn a_click_on_a_cushion_at_a_non_finite_position_is_refused() {
     with_picked_cushion(|game, server, target| {
-        game.entities
-            .cushions
-            .update(0, |c| c.position.x = f64::NAN);
-        game.refresh_client_pick(1.0);
-        assert_eq!(game.crosshair_target(), Some(target));
-        game.remote_use(mod_api::InteractionAttempt::Press);
-        assert!(
-            !sent_actions(game, server)
-                .iter()
-                .any(|(kind, _)| *kind == "interact"),
-            "a cushion without a box is not interacted with"
-        );
+        game.with_here(|game, lp| {
+            let key = lp.common.lv.bodies.cushions.iter().next().unwrap().0;
+            let mut pos = game.client.replica_store.base(key).unwrap().position();
+            pos.x = f64::NAN;
+            let mut edit = game.client.replica_store.edit();
+            edit.set_position(sunrise_sim::store::occupant::ClientOccupant(key), pos);
+            edit.flush();
+            drop(edit);
+            game.refresh_client_pick(lp, 1.0);
+            assert_eq!(game.crosshair_target(lp), Some(target));
+            game.remote_use(lp, mod_api::InteractionAttempt::Press);
+            assert!(
+                !sent_actions(game, lp, server)
+                    .iter()
+                    .any(|(kind, _)| *kind == "interact"),
+                "a cushion without a box is not interacted with"
+            );
+        });
     });
 }
 
@@ -367,10 +394,12 @@ fn a_click_on_a_cushion_at_a_non_finite_position_is_refused() {
 #[ignore = "daily"]
 fn a_free_cushion_takes_the_click_and_sends_one_interact() {
     with_picked_cushion(|game, server, target| {
-        game.refresh_client_pick(1.0);
-        assert_eq!(game.crosshair_target(), Some(target));
-        game.remote_use(mod_api::InteractionAttempt::Press);
-        assert_eq!(sent_packets(game, server), [("interact", 31)]);
+        game.with_here(|game, lp| {
+            game.refresh_client_pick(lp, 1.0);
+            assert_eq!(game.crosshair_target(lp), Some(target));
+            game.remote_use(lp, mod_api::InteractionAttempt::Press);
+            assert_eq!(sent_packets(game, lp, server), [("interact", 31)]);
+        });
     });
 }
 
@@ -381,20 +410,25 @@ fn a_free_cushion_takes_the_click_and_sends_one_interact() {
 fn a_click_on_a_cushion_with_a_synced_passenger_passes_to_the_item() {
     use sunrise_protocol::packets::play::{self, Clientbound as C};
     with_picked_cushion(|game, server, target| {
-        game.refresh_client_pick(1.0);
-        assert_eq!(game.crosshair_target(), Some(target));
-        game.spawn_entity(77, "minecraft:marker", [0.5, 70.0, 0.5], [0.0; 3]);
-        game.handle_packet(C::SetPassengers(play::SetPassengers {
-            vehicle: 31,
-            passengers: vec![77],
-        }))
-        .unwrap();
-        game.remote_use(mod_api::InteractionAttempt::Press);
-        let actions = sent_actions(game, server);
-        assert!(
-            actions.contains(&("item", 0)),
-            "an occupied cushion does not consume the click: {actions:?}"
-        );
+        game.with_here(|game, lp| {
+            game.refresh_client_pick(lp, 1.0);
+            assert_eq!(game.crosshair_target(lp), Some(target));
+            game.spawn_entity(lp, 77, "minecraft:marker", [0.5, 70.0, 0.5], [0.0; 3]);
+            game.handle_packet(
+                lp,
+                C::SetPassengers(play::SetPassengers {
+                    vehicle: 31,
+                    passengers: vec![77],
+                }),
+            )
+            .unwrap();
+            game.remote_use(lp, mod_api::InteractionAttempt::Press);
+            let actions = sent_actions(game, lp, server);
+            assert!(
+                actions.contains(&("item", 0)),
+                "an occupied cushion does not consume the click: {actions:?}"
+            );
+        });
     });
 }
 
@@ -402,19 +436,21 @@ fn a_click_on_a_cushion_with_a_synced_passenger_passes_to_the_item() {
 #[ignore = "daily"]
 fn a_click_on_a_free_cushion_while_sneaking_passes_to_the_item() {
     with_picked_cushion(|game, server, target| {
-        game.client.remote.as_mut().unwrap().last_input |=
-            sunrise_gameplay_common::game::remote::SHIFT_INPUT;
-        game.refresh_client_pick(1.0);
-        assert_eq!(game.crosshair_target(), Some(target));
-        game.remote_use(mod_api::InteractionAttempt::Press);
-        let packets = sent_packets(game, server);
-        assert!(packets.contains(&("item", 0)), "{packets:?}");
-        assert!(
-            !packets
-                .iter()
-                .any(|(kind, _)| matches!(*kind, "block" | "swing")),
-            "{packets:?}"
-        );
+        game.with_here(|game, lp| {
+            game.client.remote.as_mut().unwrap().last_input |=
+                sunrise_gameplay_common::game::remote::SHIFT_INPUT;
+            game.refresh_client_pick(lp, 1.0);
+            assert_eq!(game.crosshair_target(lp), Some(target));
+            game.remote_use(lp, mod_api::InteractionAttempt::Press);
+            let packets = sent_packets(game, lp, server);
+            assert!(packets.contains(&("item", 0)), "{packets:?}");
+            assert!(
+                !packets
+                    .iter()
+                    .any(|(kind, _)| matches!(*kind, "block" | "swing")),
+                "{packets:?}"
+            );
+        });
     });
 }
 
@@ -431,39 +467,42 @@ impl Hooks for CountPicks {
 fn tick_pick_survives_creative_break_then_use_until_the_next_pick() {
     mod_platform::testing::with_mods(Vec::new().into(), || {
         with_pick_game("minecraft:pig", 10.0, |game, server| {
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(2, 2, 0, stone).unwrap();
-            game.world.set(3, 2, 0, stone).unwrap();
-            game.creative = true;
-            game.refresh_client_pick(1.0);
-            assert_eq!(game.pick().unwrap().pos, [2, 2, 0]);
-            game.remote_start_attack();
-            assert!(
-                game.res.facts().is_air(game.world.block(2, 2, 0)),
-                "creative break is predicted"
-            );
-            assert_eq!(
-                game.pick().unwrap().pos,
-                [2, 2, 0],
-                "the same tick still uses the old hit"
-            );
-            game.inventory[0] = Some(sunrise_items::items::ItemStack::new("minecraft:stick", 1));
-            game.remote_use(mod_api::InteractionAttempt::Press);
-            assert!(
-                sent_actions(game, server).contains(&("block", 2)),
-                "use sends the stored hit, not the block behind"
-            );
-            game.refresh_client_pick(1.0);
-            assert_eq!(
-                game.pick().unwrap().pos,
-                [3, 2, 0],
-                "the next tick picks again"
-            );
+            game.with_here(|game, lp| {
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common.lv.world.set(2, 2, 0, stone).unwrap();
+                lp.common.lv.world.set(3, 2, 0, stone).unwrap();
+                lp.common.pl.creative = true;
+                game.refresh_client_pick(lp, 1.0);
+                assert_eq!(game.pick(lp).unwrap().pos, [2, 2, 0]);
+                game.remote_start_attack(lp);
+                assert!(
+                    game.res.facts().is_air(lp.common.lv.world.block(2, 2, 0)),
+                    "creative break is predicted"
+                );
+                assert_eq!(
+                    game.pick(lp).unwrap().pos,
+                    [2, 2, 0],
+                    "the same tick still uses the old hit"
+                );
+                lp.common.pl.inventory[0] =
+                    Some(sunrise_items::items::ItemStack::new("minecraft:stick", 1));
+                game.remote_use(lp, mod_api::InteractionAttempt::Press);
+                assert!(
+                    sent_actions(game, lp, server).contains(&("block", 2)),
+                    "use sends the stored hit, not the block behind"
+                );
+                game.refresh_client_pick(lp, 1.0);
+                assert_eq!(
+                    game.pick(lp).unwrap().pos,
+                    [3, 2, 0],
+                    "the next tick picks again"
+                );
+            });
         })
     });
 }
@@ -480,37 +519,39 @@ fn paused_ticks_pick_and_the_frame_can_overwrite_the_tick_target() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_pick_game("minecraft:pig", 10.0, |game, _| {
+            game.with_here(|game, lp| {
             let stone = game
                 .pack
                 .assets
                 .registry
                 .default_state("minecraft:stone")
                 .unwrap();
-            game.world.set(2, 2, 0, stone).unwrap();
-            game.world.set(2, 2, 2, stone).unwrap();
+            lp.common.lv.world.set(2, 2, 0, stone).unwrap();
+            lp.common.lv.world.set(2, 2, 2, stone).unwrap();
             game.previous_position = Vec3::new(0.5, 1.0, 2.5);
             game.pause = true;
-            game.client_tick_steps(2, None).unwrap();
+            game.client_tick_steps(lp, 2, None).unwrap();
             assert_eq!(
                 *calls.lock().unwrap(),
                 [1.0, 1.0],
                 "paused client ticks still pick exactly once"
             );
             assert_eq!(
-                game.pick().unwrap().pos,
+                game.pick(lp).unwrap().pos,
                 [2, 2, 0],
                 "tick uses current eyes"
             );
-            game.refresh_client_pick(0.0);
+            game.refresh_client_pick(lp, 0.0);
             assert_eq!(
-                game.pick().unwrap().pos,
+                game.pick(lp).unwrap().pos,
                 [2, 2, 2],
                 "highlight and crosshair read the interpolated frame pick"
             );
             assert!(
-                matches!(game.crosshair_target(), Some(CrosshairTarget::Block { pos, .. }) if pos.z == 2)
+                matches!(game.crosshair_target(lp), Some(CrosshairTarget::Block { pos, .. }) if pos.z == 2)
             );
             assert_eq!(*calls.lock().unwrap(), [1.0, 1.0, 0.0]);
+        });
         })
     });
 }
@@ -543,32 +584,32 @@ fn pick_origin_is_the_eye_used_for_each_pick_and_isolated_per_listener() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_pick_game("minecraft:pig", 10.0, |game, _| {
-            let player_eye = f64::from(game.player.as_ref().unwrap().dimensions.eye_height);
-            game.previous_position = Vec3::new(4.5, 5.0, 8.5);
-            game.refresh_client_pick(1.0);
-            game.refresh_client_pick(0.25);
+            game.with_here(|game, lp| {
+                let player_eye =
+                    f64::from(lp.common.pl.player.as_ref().unwrap().dimensions.eye_height);
+                game.previous_position = Vec3::new(4.5, 5.0, 8.5);
+                game.refresh_client_pick(lp, 1.0);
+                game.refresh_client_pick(lp, 0.25);
 
-            let mob = game
-                .entities
-                .mobs
-                .iter_mut()
-                .find(|mob| mob.core.id == 31)
-                .unwrap();
-            mob.previous = Vec3::new(6.0, 4.0, -1.5);
-            let mob_eye = f64::from(mob.eye_height() as f32);
-            game.remote_set_camera(31);
-            assert_eq!(game.remote_camera_id(), Some(31));
-            game.refresh_client_pick(0.25);
+                let mob_key = game.client.replicas.key_by_wire_i32(31).unwrap();
+                let mob = lp.common.lv.bodies.mobs.get(mob_key).unwrap();
+                let mob_eye = f64::from(mob.eye_height() as f32);
+                game.client.replicas.live_pose_mut(mob_key).unwrap().old_pos =
+                    Vec3::new(6.0, 4.0, -1.5);
+                game.remote_set_camera(lp, 31);
+                assert_eq!(game.remote_camera_id(), Some(31));
+                game.refresh_client_pick(lp, 0.25);
 
-            assert_eq!(
-                *origins.lock().unwrap(),
-                [
-                    [0.5, 1.0 + player_eye, 0.5],
-                    [3.5, 4.0 + player_eye, 6.5],
-                    [7.0, 3.5 + mob_eye, -1.0],
-                ],
-                "a listener receives the sampled camera eye, not a prior listener's edit"
-            );
+                assert_eq!(
+                    *origins.lock().unwrap(),
+                    [
+                        [0.5, 1.0 + player_eye, 0.5],
+                        [3.5, 4.0 + player_eye, 6.5],
+                        [7.0, 3.5 + mob_eye, -1.0],
+                    ],
+                    "a listener receives the sampled camera eye, not a prior listener's edit"
+                );
+            });
         });
     });
 }
@@ -581,7 +622,7 @@ impl mod_api::EntityPart for RiderPart {
             .subject
             .with_view(|view| view.handle())
             .expect("live resident entity");
-        assert_eq!(entity.id(), 31);
+        assert_eq!(entity.id().get(), 31);
         *self.0.lock().unwrap() += 1;
         event.allowed = true;
         if self.1 {
@@ -608,43 +649,48 @@ fn rider_pick_refuses_a_camera_changed_by_its_listener() {
     )];
     mod_platform::testing::with_mods(mods.into(), || {
         with_pick_game("minecraft:pig", 1.5, |game, _| {
-            let kind = game
-                .client
-                .remote
-                .as_ref()
-                .unwrap()
-                .builtin
-                .get("minecraft:entity_type")
-                .unwrap()
-                .id("minecraft:oak_boat")
+            game.with_here(|game, lp| {
+                let kind = game
+                    .client
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .builtin
+                    .get("minecraft:entity_type")
+                    .unwrap()
+                    .id("minecraft:oak_boat")
+                    .unwrap();
+                game.handle_packet(
+                    lp,
+                    C::AddEntity(play::AddEntity {
+                        id: 32,
+                        uuid: 32,
+                        kind,
+                        position: [0.5, 1.0, 0.5],
+                        velocity: [0.0; 3],
+                        pitch: 0,
+                        yaw: 0,
+                        head_yaw: 0,
+                        data: 0,
+                    }),
+                )
                 .unwrap();
-            game.handle_packet(C::AddEntity(play::AddEntity {
-                id: 32,
-                uuid: 32,
-                kind,
-                position: [0.5, 1.0, 0.5],
-                velocity: [0.0; 3],
-                pitch: 0,
-                yaw: 0,
-                head_yaw: 0,
-                data: 0,
-            }))
-            .unwrap();
-            game.remote_set_passengers(32, vec![7, 31]);
-            assert_eq!(game.pick_camera_id(), Some(7));
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(3, 2, 0, stone).unwrap();
-            game.refresh_client_pick(1.0);
-            assert_eq!(*calls.lock().unwrap(), 1);
-            assert_eq!(game.pick_camera_id(), Some(31));
-            assert!(game.crosshair_target().is_none());
-            assert!(game.mob_hit().is_none());
-            assert!(!game.entity_targeted());
+                game.remote_set_passengers(lp, 32, vec![7, 31]);
+                assert_eq!(game.pick_camera_id(lp), Some(7));
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common.lv.world.set(3, 2, 0, stone).unwrap();
+                game.refresh_client_pick(lp, 1.0);
+                assert_eq!(*calls.lock().unwrap(), 1);
+                assert_eq!(game.pick_camera_id(lp), Some(31));
+                assert!(game.crosshair_target(lp).is_none());
+                assert!(game.mob_hit(lp).is_none());
+                assert!(!game.entity_targeted(lp));
+            });
         });
     });
 }
@@ -674,26 +720,29 @@ fn client_pick_listener_can_select_pig_occluded_by_closer_block() {
     )];
     mod_platform::testing::with_mods(mods.into(), || {
         with_pick_game("minecraft:pig", 2.5, |game, _| {
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(1, 2, 0, stone).unwrap();
-            game.refresh_client_pick(1.0);
-            assert!(
-                matches!(
-                    game.crosshair_target(),
-                    Some(CrosshairTarget::Entity { entity, .. }) if entity.id() == 31
-                ),
-                "listener selected the pig behind the closer block"
-            );
-            assert_eq!(
-                game.mob_hit()
-                    .map(|(i, _, _)| game.entities.mobs[i].core.id),
-                Some(31)
-            );
+            game.with_here(|game, lp| {
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common.lv.world.set(1, 2, 0, stone).unwrap();
+                game.refresh_client_pick(lp, 1.0);
+                assert!(
+                    matches!(
+                        game.crosshair_target(lp),
+                        Some(CrosshairTarget::Entity { entity, .. }) if entity.id().get() == 31
+                    ),
+                    "listener selected the pig behind the closer block"
+                );
+                assert_eq!(
+                    game.mob_hit(lp).map(|(key, _, _)| {
+                        game.client.replicas.wire_of_key(key).unwrap().get()
+                    }),
+                    Some(31)
+                );
+            });
         });
     });
 }

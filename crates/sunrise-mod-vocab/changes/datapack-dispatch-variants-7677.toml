@@ -1,0 +1,8 @@
+ids = [
+    "type:DatapackFieldKind.Dispatch",
+    "type:DatapackVariants",
+    "type:DatapackVariantSchema",
+    "handle:DatapackVariantSchema::new",
+]
+why = "#7677: a datapack registry's dispatch takes its variants from a custom registry, as NeoForge's dispatch over a Registry<MapCodec<? extends T>> does. DatapackFieldKind::Dispatch's variants is a DatapackVariants: Declared(list) is the declaring mod's own list (unchanged meaning), Registry(key) is a RegistryKey<DatapackVariantSchema> whose entries are the variant types, so any mod adds a serializer with Registrar::register_entry and a variant's id is its registry entry's id. Registration resolves the set once custom registries freeze, so an installed schema, the snapshot a peer receives and every decode hold the variants themselves and no lookup runs per entry. An undeclared, wrong-type, cyclic, over-deep, oversized, or invalid variant registry refuses installation naming the mod and registry chain, and a registry-backed dispatch has no default (declare the field optional to leave it out)."
+migrate = "A schema that lists variants writes DatapackFieldKind::Dispatch { key, variants: DatapackVariants::Declared(vec![DatapackVariant::new(id, fields), ..]) }; nothing else changes. A mod that wants other mods to extend a dispatch publishes a RegistryKey<DatapackVariantSchema> const and declares that registry, and dependent mods register a DatapackVariantSchema per variant."

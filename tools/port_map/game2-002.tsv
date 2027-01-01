@@ -29,7 +29,7 @@ FallingBlockEntity.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/
 FallingBlockEntity.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/falling_block_nbt.rs::falling_block_from_nbt	gap: minor: TileEntityData is not read; damage settings come from falling_block::Damage::from_nbt
 FallingBlockEntity.fillCrashReportCategory	skip:debug		crash report detail
 FallingBlockEntity.getTypeName	skip:data	-	the anvil death text is its damage type's message id (death.attack.anvil), which takes no block-name argument; game/entities/falling_damage.rs picks falling_anvil, falling_stalactite or falling_block
-FallingBlockEntity.teleport	inline	crates/sunrise-gameplay/src/game/blocks/falling_blocks.rs::ServerGame::fall_step	the portal move itself is falling_through_portal; the End-crossing duplicate tick (`forceTickAfterTeleportToDuplicate`) is in fall_step
+FallingBlockEntity.teleport	inline	crates/sunrise-gameplay/src/game/blocks/falling_blocks.rs::ServerGame::fall_crossing	the portal move itself is falling_through_portal; a crossing into or out of the End (not a Nether one) runs the source landing tick (`forceTickAfterTeleportToDuplicate`) on a copy of the block in fall_crossing, while the deferred transfer moves the untouched block as the arrival copy, which holds still in fall_step until it drains
 ItemEntity.restoreFrom	skip:other		the ItemEntity value moves between levels with thrower kept; nothing to copy
 ItemEntity.setFluidMovement	inline	crates/sunrise-sim/src/entities.rs::ItemEntity::tick	water and lava drag and buoyancy are applied in tick
 ItemEntity.fireImmune	inline	crates/sunrise-gameplay-common/src/game/entities/entity_common.rs::item_can_burn	shared fire-immunity rule (!stack_can_be_hurt_by(in_fire)) used by server item ticks and client renderer dropped_item_is_on_fire; client Mod API entity_is_on_fire checks stack_can_be_hurt_by directly in native_entity_state_client.rs
@@ -38,14 +38,14 @@ ItemEntity.hurtServer	inline	crates/sunrise-gameplay/src/game/entities/explosion
 ItemEntity.addAdditionalSaveData	port	crates/sunrise-sim/src/entities/item_nbt.rs::item_entity_to_nbt
 ItemEntity.readAdditionalSaveData	port	crates/sunrise-sim/src/entities/item_nbt.rs::item_entity_from_nbt	a missing Item returns None, which matches the discard
 ItemEntity.getName	inline	crates/sunrise-gameplay-common/src/game/administration/commands_common.rs::Game::target_name	the command target's name for a dropped item: its saved CustomName, else the stack's `item_name` (minecraft:item_name), else the item's display name
-ItemEntity.teleport	port	crates/sunrise-gameplay/src/game/blocks/nether_portal.rs::Game::spawn_teleported_entity	the recreated item immediately calls merge_with_neighbours after either portal arrival or an explicit cross-level teleport, before its first tick
+ItemEntity.teleport	port	crates/sunrise-gameplay/src/game/entities/transfer.rs::settle	the item's body moves to the destination level with its store row; the neighbour merge runs in its own tick (items/item_entities.rs::merge_item_neighbours)
 ItemEntity.getVisualRotationYInDegrees	inline	crates/sunrise-client-gameplay/src/game/interface/item_draw.rs::Game::dropped_item_geometry	spin is applied in radians there; no degree conversion
 ItemEntity.getSlot	missing		a dropped item is not addressable as an entity slot: `game/administration/commands/mod.rs` has no item entity case
-PrimedTnt.defineSynchedData	inline	crates/sunrise-gameplay/src/game/network/lan_entities.rs::tnt_meta	DATA_FUSE_ID (8, default 80) and DATA_BLOCK_STATE_ID (9, default minecraft:tnt) are stored on PrimedTnt, synced via tnt_meta, validated on wire decode, and applied in remote_projectiles.rs
-PrimedTnt.explode	inline	crates/sunrise-gameplay/src/game/entities/tnt.rs::Game::tick_one_tnt	the power is the tnt's own field (explosion_power, 4 by default); usedPortal selects the existing calculator that spares Nether portal blocks and gives them no blast resistance
+PrimedTnt.defineSynchedData	inline	crates/sunrise-gameplay/src/game/entities/tnt.rs::sync_tnt_slots	DATA_FUSE_ID (8, default 80) and DATA_BLOCK_STATE_ID (9, default minecraft:tnt) are generated slots of the primed TNT class, kept current by sync_tnt_slots
+PrimedTnt.explode	inline	crates/sunrise-gameplay/src/game/entities/tnt.rs::tick_tnt_body	the power is the tnt's own field (explosion_power, 4 by default); usedPortal selects the existing calculator that spares Nether portal blocks and gives them no blast resistance
 PrimedTnt.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/tnt_nbt.rs::tnt_to_nbt	the fuse and the block state are saved
 PrimedTnt.restoreFrom	missing		`PrimedTnt` has no owner field, so the igniter is not kept through a dimension change
-PrimedTnt.teleport	port	crates/sunrise-gameplay/src/game/blocks/nether_portal.rs::Game::spawn_teleported_entity	both portal arrivals and explicit cross-level teleports mark the recreated TNT's transient used_portal state; it is not saved
+PrimedTnt.teleport	port	crates/sunrise-gameplay/src/game/entities/transfer.rs::settle	settle marks an arriving TNT's used_portal state when its portal arrival carries it
 Blaze.registerGoals	port	crates/sunrise-sim/src/mobs/nether.rs::register_blaze	gap: minor: MoveTowardsRestriction goal (priority 5) is not registered
 Blaze.createAttributes	skip:data		attribute defaults come from data tables
 Blaze.isCharged	inline	crates/sunrise-sim/src/mobs/nether.rs::BlazeAttack::tick	the charged state is m.extra.flag, set in the attack goal tick
@@ -137,8 +137,8 @@ Shulker.ShulkerNearestAttackGoal.getTargetSearchArea	inline	crates/sunrise-sim/s
 Shulker.ShulkerPeekGoal.canContinueToUse	port	crates/sunrise-sim/src/mobs/shulker.rs::Peek::can_continue
 Silverfish.registerGoals	port	crates/sunrise-sim/src/mobs/hostile.rs::register
 Silverfish.createAttributes	skip:data		attribute defaults come from data tables
-Silverfish.getWalkTargetValue	inline	crates/sunrise-sim/src/mobs/ai.rs::walk_target_value	a block standing on an infested host is worth 10, else the monster light value (with its own test)
-Enderman.getWalkTargetValue	port	crates/sunrise-sim/src/mobs/ai.rs::walk_target_value	0 everywhere, so its stroll picks one of the ten at random
-Pillager.getWalkTargetValue	port	crates/sunrise-sim/src/mobs/ai.rs::walk_target_value	0 everywhere
-Warden.getWalkTargetValue	port	crates/sunrise-sim/src/mobs/ai.rs::walk_target_value	0 everywhere
+Silverfish.getWalkTargetValue	inline	crates/sunrise-sim/src/mobs/ai/social.rs::walk_target_value	a block standing on an infested host is worth 10, else the monster light value (with its own test)
+Enderman.getWalkTargetValue	port	crates/sunrise-sim/src/mobs/ai/social.rs::walk_target_value	0 everywhere, so its stroll picks one of the ten at random
+Pillager.getWalkTargetValue	port	crates/sunrise-sim/src/mobs/ai/social.rs::walk_target_value	0 everywhere
+Warden.getWalkTargetValue	port	crates/sunrise-sim/src/mobs/ai/social.rs::walk_target_value	0 everywhere
 Silverfish.checkSilverfishSpawnRules	port	crates/sunrise-sim/src/mobs/spawn_rules.rs::check_spawn_rules	the Endermite and Silverfish arm

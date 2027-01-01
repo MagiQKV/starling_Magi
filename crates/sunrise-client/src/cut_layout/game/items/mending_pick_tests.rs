@@ -31,60 +31,62 @@ fn repair_orb(id: &str, chest: bool, table: &Enchantments, orb: i32) -> (u32, i3
     mod_platform::testing::with_mods(Default::default(), || {
         let mut result = None;
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            let root = tempfile::tempdir().unwrap();
-            let pack = root.path().join("datapacks/mending");
-            std::fs::create_dir_all(&pack).unwrap();
-            std::fs::write(
-                pack.join("pack.mcmeta"),
-                r#"{"pack":{"description":"Mending fixture"}}"#,
-            )
-            .unwrap();
-            std::fs::write(
-                root.path().join("datapacks.json"),
-                r#"{"enabled":["file/mending"],"disabled":[]}"#,
-            )
-            .unwrap();
-            game.server.world_root = root.path().to_path_buf();
-            let packs = game.reload_datapacks(false, &[]).unwrap();
-            let resources = game.options.resources.clone();
-            game.server.world_tables.0 = game
-                .stage_world_tables(&packs, false, &resources)
-                .unwrap()
-                .tables;
-            game.server
-                .world_tables
-                .0
-                .as_mut()
-                .unwrap()
-                .stations
-                .enchantments = std::sync::Arc::new(table.clone());
-            let mut stack = ItemStack::new(
+            game.with_turn(|game, lp| {
+                let root = tempfile::tempdir().unwrap();
+                let pack = root.path().join("datapacks/mending");
+                std::fs::create_dir_all(&pack).unwrap();
+                std::fs::write(
+                    pack.join("pack.mcmeta"),
+                    r#"{"pack":{"description":"Mending fixture"}}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    root.path().join("datapacks.json"),
+                    r#"{"enabled":["file/mending"],"disabled":[]}"#,
+                )
+                .unwrap();
+                game.server.session.install_fixture_root(root.path());
+                let packs = game.reload_datapacks(lp, false, &[]).unwrap();
+                let resources = game.options.resources.clone();
+                game.server.world_tables.0 = game
+                    .stage_world_tables(lp, &packs, false, &resources)
+                    .unwrap()
+                    .tables;
+                game.server
+                    .world_tables
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .stations
+                    .enchantments = std::sync::Arc::new(table.clone());
+                let mut stack = ItemStack::new(
+                    if chest {
+                        "minecraft:diamond_chestplate"
+                    } else {
+                        "minecraft:diamond_pickaxe"
+                    },
+                    1,
+                );
+                stack.damage = 20;
+                stack.set_crafting_enchantments(vec![(id.into(), 1)]);
+                lp.common.pl.inventory.fill(None);
+                lp.common.pl.armor.fill(None);
+                lp.common.pl.offhand = None;
                 if chest {
-                    "minecraft:diamond_chestplate"
+                    lp.common.pl.armor[1] = Some(stack);
                 } else {
-                    "minecraft:diamond_pickaxe"
-                },
-                1,
-            );
-            stack.damage = 20;
-            stack.set_crafting_enchantments(vec![(id.into(), 1)]);
-            game.inventory.fill(None);
-            game.armor.fill(None);
-            game.offhand = None;
-            if chest {
-                game.armor[1] = Some(stack);
-            } else {
-                game.common.inventory[game.common.selected] = Some(stack);
-            }
-            let remaining = game.mending(orb);
-            let damage = if chest {
-                game.armor[1].as_ref()
-            } else {
-                game.inventory[game.selected].as_ref()
-            }
-            .unwrap()
-            .damage;
-            result = Some((damage, remaining));
+                    lp.common.pl.inventory[lp.common.pl.selected] = Some(stack);
+                }
+                let remaining = game.mending(lp, orb);
+                let damage = if chest {
+                    lp.common.pl.armor[1].as_ref()
+                } else {
+                    lp.common.pl.inventory[lp.common.pl.selected].as_ref()
+                }
+                .unwrap()
+                .damage;
+                result = Some((damage, remaining));
+            });
         });
         result.unwrap()
     })
@@ -167,17 +169,21 @@ fn mending_pick_uses_hook_granted_enchantment() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            game.inventory.fill(None);
-            game.armor.fill(None);
-            game.offhand = None;
-            let mut stack = ItemStack::new("minecraft:diamond_pickaxe", 1);
-            stack.damage = 20;
-            assert!(stack.enchantments().is_empty());
-            game.common.inventory[game.common.selected] = Some(stack);
-            assert_eq!(game.mending(7), 0);
-            let current = game.inventory[game.selected].as_ref().unwrap();
-            assert_eq!(current.damage, 6);
-            assert!(current.enchantments().is_empty());
+            game.with_turn(|game, lp| {
+                lp.common.pl.inventory.fill(None);
+                lp.common.pl.armor.fill(None);
+                lp.common.pl.offhand = None;
+                let mut stack = ItemStack::new("minecraft:diamond_pickaxe", 1);
+                stack.damage = 20;
+                assert!(stack.enchantments().is_empty());
+                lp.common.pl.inventory[lp.common.pl.selected] = Some(stack);
+                assert_eq!(game.mending(lp, 7), 0);
+                let current = lp.common.pl.inventory[lp.common.pl.selected]
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(current.damage, 6);
+                assert!(current.enchantments().is_empty());
+            });
         });
     });
 }

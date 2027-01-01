@@ -312,6 +312,11 @@ pub(super) enum Action {
     DeleteProfile(u32),
     ConfirmDeleteProfile(u32),
     Dismiss,
+    /// The link of the team's message on the screen.
+    OpenNotice,
+    /// The team's messages, all of them.
+    News,
+    OpenNews(usize),
     DisplayMarginDelta(DisplayOption, i32),
     ToggleBundled(&'static str),
     WorldFiles,
@@ -1029,6 +1034,19 @@ impl Launcher {
         if self.catalog.editing.is_some() || self.targets.is_empty() {
             return false;
         }
+        // News is text to read: up and down scroll it, left and right take its buttons.
+        if self.notices.is_empty()
+            && !self.exit_confirmation
+            && let Some(news) = &mut self.news
+            && let Some(step) = match key {
+                Key::Named(NamedKey::ArrowUp) => Some(-60.0),
+                Key::Named(NamedKey::ArrowDown) => Some(60.0),
+                _ => None,
+            }
+        {
+            news.scroll = (news.scroll + step).max(0.0);
+            return true;
+        }
         let button = match key {
             Key::Named(NamedKey::ArrowUp) => Button::DPadUp,
             Key::Named(NamedKey::ArrowDown) => Button::DPadDown,
@@ -1249,6 +1267,8 @@ impl Launcher {
             || self.chooser.is_some()
             || self.login.visible
             || self.setup_destination_open
+            || !self.notices.is_empty()
+            || self.news.is_some()
             || self.exit_confirmation;
         self.anim.step(
             self.catalog.page,
@@ -1945,7 +1965,7 @@ impl Launcher {
                     && self.catalog.settings_category == SettingsCategory::Overview);
             let status = self.error.as_deref().unwrap_or(&self.catalog.status);
             if !status.is_empty() && !page.is_catalog() {
-                let reserved = if links { 216.0 } else { 116.0 };
+                let reserved = if links { 316.0 } else { 116.0 };
                 let fitted = ui.fit_text(
                     Face::Regular,
                     12.5,
@@ -1962,6 +1982,14 @@ impl Launcher {
                 );
             }
             if links {
+                button(
+                    &mut ui,
+                    &mut self.targets,
+                    [w - 318.0, h - 38.0, 92.0, 28.0],
+                    "News",
+                    Action::News,
+                    false,
+                );
                 button(
                     &mut ui,
                     &mut self.targets,
@@ -2089,6 +2117,12 @@ impl Launcher {
                     primary,
                 );
             }
+        }
+        if self.news.is_some() {
+            self.draw_news(&mut ui, w, h);
+        }
+        if !self.notices.is_empty() {
+            self.draw_notice(&mut ui, w, h);
         }
         if self.exit_confirmation {
             self.targets.clear();
@@ -3571,6 +3605,179 @@ impl Launcher {
             Action::InstallModalProject,
             true,
         );
+    }
+
+    /// News: every message of the team, with its longer text.
+    fn draw_news(&mut self, ui: &mut Ui, w: f32, h: f32) {
+        let Some(news) = &mut self.news else {
+            return;
+        };
+        self.targets.clear();
+        self.list_targets.clear();
+        self.list_view = None;
+        let theme = crate::ha_launcher::client::ui_theme::active_theme();
+        ui.draw_theme_background(0.0, 0.0, w, h, &theme);
+        let width = (w - 48.0).min(680.0);
+        let x = (w - width) * 0.5;
+        ui.text(Face::SemiBold, 24.0, x, 26.0, my3_text(), "News");
+        const LINE: f32 = 21.0;
+        let (top, bottom) = (70.0, h - 14.0);
+        let inner = width - 40.0;
+        ui.set_clip(Some([0.0, top, w, (bottom - top).max(1.0)]));
+        let mut y = top - news.scroll;
+        if news.items.is_empty() {
+            let none = "No news yet. New messages show here after the next start.";
+            ui.text(Face::Regular, 14.0, x, y + 6.0, my3_muted(), none);
+        }
+        for (index, item) in news.items.iter().enumerate() {
+            let title = wrap_text_lines(ui, Face::SemiBold, 18.0, &item.title, inner);
+            // Paragraph by paragraph: `wrap_text_lines` stops at a card's worth of lines.
+            let mut lines = Vec::new();
+            for paragraph in item.more.lines() {
+                if paragraph.trim().is_empty() {
+                    lines.push(String::new());
+                } else {
+                    lines.extend(wrap_text_lines(ui, Face::Regular, 14.5, paragraph, inner));
+                }
+            }
+            let dated = if item.date.is_some() { 20.0 } else { 0.0 };
+            let linked = if item.link.is_some() { 56.0 } else { 0.0 };
+            let text = lines.len() as f32 * LINE;
+            let height = 18.0 + title.len() as f32 * 24.0 + dated + 8.0 + text + linked + 18.0;
+            if y + height > top && y < bottom {
+                ui.rounded(x, y, width, height, 18.0, my3_surface());
+                ui.border(x, y, width, height, 18.0, my3_border());
+                let mut at = y + 18.0;
+                for line in &title {
+                    ui.text(Face::SemiBold, 18.0, x + 20.0, at, my3_text(), line);
+                    at += 24.0;
+                }
+                if let Some(date) = &item.date {
+                    ui.text(Face::Regular, 12.0, x + 20.0, at, my3_accent(), date);
+                    at += dated;
+                }
+                at += 8.0;
+                for line in &lines {
+                    if at + LINE > top && at < bottom {
+                        ui.text(Face::Regular, 14.5, x + 20.0, at, my3_muted(), line);
+                    }
+                    at += LINE;
+                }
+                if let Some((label, _, host)) = &item.link {
+                    let wide = (ui.measure(Face::SemiBold, 15.0, label) + 44.0).min(inner);
+                    let rect = [x + 20.0, at + 12.0, wide, 44.0];
+                    // The button shows cut at the list's edge; only what shows takes a tap.
+                    let mut hit = Vec::new();
+                    button(ui, &mut hit, rect, label, Action::OpenNews(index), true);
+                    if let Some(shown) = ui.clip_rect(rect) {
+                        self.targets.push((shown, Action::OpenNews(index)));
+                    }
+                    if ui.measure(Face::Regular, 11.5, host) + wide + 10.0 <= inner {
+                        let left = rect[0] + wide + 10.0;
+                        ui.text(Face::Regular, 11.5, left, at + 27.0, my3_muted(), host);
+                    }
+                }
+            }
+            y += height + 12.0;
+        }
+        ui.set_clip(None);
+        let content = y + news.scroll - top;
+        let maximum = (content - (bottom - top)).max(0.0);
+        if news.scroll > maximum {
+            news.scroll = maximum;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        if maximum > 0.0 {
+            let view = bottom - top;
+            let thumb = (view * view / content).max(20.0).min(view);
+            let at = top + (view - thumb) * (news.scroll / maximum).clamp(0.0, 1.0);
+            ui.rounded(w - 10.0, at, 4.0, thumb, 2.0, my3_muted());
+        }
+        let close = [x + width - 92.0, 20.0, 92.0, 38.0];
+        button(
+            ui,
+            &mut self.targets,
+            close,
+            "Close",
+            Action::Dismiss,
+            false,
+        );
+    }
+
+    /// The team's message (`notices`): what doesn't fit is cut with an ellipsis, the link has the
+    /// rest.
+    fn draw_notice(&mut self, ui: &mut Ui, w: f32, h: f32) {
+        let Some(notice) = self.notices.front() else {
+            return;
+        };
+        self.targets.clear();
+        self.list_targets.clear();
+        self.list_view = None;
+        let modal_t = self.anim.modal_anim.clamp(0.2, 1.0);
+        ui.fill(
+            0.0,
+            0.0,
+            w,
+            h,
+            crate::ha_launcher::client::hud::rgba(0, 0, 0, (190.0 * modal_t) as u8),
+        );
+        const LINE: f32 = 20.0;
+        let width = (w - 32.0).min(520.0);
+        let inner = width - 44.0;
+        let mut title = wrap_text_lines(ui, Face::SemiBold, 20.0, &notice.title, inner);
+        title.truncate(2);
+        let mut lines = wrap_text_lines(ui, Face::Regular, 14.0, &notice.text, inner);
+        // The title, the buttons and the margins around the text.
+        let around = 22.0 + title.len() as f32 * 26.0 + 10.0 + 20.0 + 44.0 + 20.0;
+        let room = (((h - 24.0 - around) / LINE) as usize).max(1);
+        if lines.len() > room {
+            lines.truncate(room);
+            if let Some(last) = lines.last_mut() {
+                last.push('…');
+            }
+        }
+        let height = around + lines.len() as f32 * LINE;
+        let x = (w - width) * 0.5;
+        let y = (h - height) * 0.5 + (1.0 - modal_t) * 8.0;
+        ui.rounded(x, y, width, height, 20.0, my3_surface());
+        ui.border(x, y, width, height, 20.0, my3_border());
+        let mut at = y + 22.0;
+        for line in &title {
+            ui.text(Face::SemiBold, 20.0, x + 22.0, at, my3_text(), line);
+            at += 26.0;
+        }
+        at += 10.0;
+        for line in &lines {
+            ui.text(Face::Regular, 14.0, x + 22.0, at, my3_muted(), line);
+            at += LINE;
+        }
+        let row = y + height - 64.0;
+        let Some((label, _, host)) = &notice.link else {
+            let ok = [x + 22.0, row, inner, 44.0];
+            button(ui, &mut self.targets, ok, "OK", Action::Dismiss, true);
+            return;
+        };
+        let ok = [x + 22.0, row, 84.0, 44.0];
+        button(ui, &mut self.targets, ok, "OK", Action::Dismiss, false);
+        let wide = (ui.measure(Face::SemiBold, 15.0, label) + 44.0).min(inner - 94.0);
+        let open = [x + 22.0 + inner - wide, row, wide, 44.0];
+        button(ui, &mut self.targets, open, label, Action::OpenNotice, true);
+        // Where the button goes, when there is room for it between the two.
+        let left = x + 22.0 + 84.0;
+        let gap = open[0] - left;
+        let measured = ui.measure(Face::Regular, 11.5, host);
+        if measured + 16.0 <= gap {
+            ui.text(
+                Face::Regular,
+                11.5,
+                open[0] - 8.0 - measured,
+                row + 15.0,
+                my3_muted(),
+                host,
+            );
+        }
     }
 
     fn draw_diagnostics_summary_modal(&mut self, ui: &mut Ui, w: f32, h: f32) {
@@ -6273,6 +6480,38 @@ impl Launcher {
                 }
                 self.open_chooser(chooser::Kind::Profile);
             }
+            Some(Action::OpenNotice) => {
+                if let Some((_, address, _)) = self.notices.front().and_then(|n| n.link.clone())
+                    && crate::ha_launcher::platform::open_url(&address)
+                {
+                    self.close_notice();
+                }
+            }
+            Some(Action::Dismiss) if !self.notices.is_empty() && !self.exit_confirmation => {
+                self.close_notice();
+            }
+            Some(Action::News) => {
+                self.news = Some(News {
+                    items: crate::ha_launcher::notices::all(
+                        &crate::ha_launcher::client::logging::private_home(),
+                        &crate::ha_launcher::platform::language(),
+                    ),
+                    scroll: 0.0,
+                });
+                self.pending_focus = Some(Action::Dismiss);
+            }
+            Some(Action::OpenNews(index)) => {
+                if let Some((_, address, _)) = self
+                    .news
+                    .as_ref()
+                    .and_then(|news| news.items.get(index)?.link.as_ref())
+                {
+                    crate::ha_launcher::platform::open_url(address);
+                }
+            }
+            Some(Action::Dismiss) if self.news.is_some() && !self.exit_confirmation => {
+                self.news = None;
+            }
             Some(Action::Dismiss) => {
                 self.setup_destination_open = false;
                 self.exit_confirmation = false;
@@ -7021,7 +7260,9 @@ impl Launcher {
                     if let Some(drag) = &mut self.drag {
                         let delta = drag.update(t.location.x, t.location.y, density_f64);
                         if drag.moved {
-                            if let Some(chooser) = &mut self.chooser {
+                            if let Some(news) = &mut self.news {
+                                news.scroll = (news.scroll + delta).max(0.0);
+                            } else if let Some(chooser) = &mut self.chooser {
                                 chooser.scroll = (chooser.scroll + delta).max(0.0);
                             } else if let Some(modal) = &mut self.catalog.project_modal {
                                 modal.scroll = (modal.scroll + delta).max(0.0);
@@ -7097,6 +7338,12 @@ fn capitalize(s: &str) -> String {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
     }
+}
+
+/// News, open over the launcher: the messages and how far down they are.
+pub(super) struct News {
+    pub items: Vec<crate::ha_launcher::notices::Notice>,
+    pub scroll: f32,
 }
 
 fn wrap_text_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Vec<String> {

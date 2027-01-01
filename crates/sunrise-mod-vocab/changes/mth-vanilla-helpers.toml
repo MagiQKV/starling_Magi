@@ -1,0 +1,3 @@
+ids = ["fn:mth::approach", "fn:mth::approach_degrees", "fn:mth::ceil", "fn:mth::ceil_f32", "fn:mth::degrees_difference", "fn:mth::degrees_difference_abs", "fn:mth::floor", "fn:mth::floor_f32", "fn:mth::positive_modulo_f32", "fn:mth::positive_modulo_f64", "fn:mth::rot_lerp_f32", "fn:mth::rot_lerp_f64", "fn:mth::rotate_if_necessary", "fn:mth::wrap_degrees_f32", "fn:mth::wrap_degrees_f64", "fn:mth::wrap_degrees_i32"]
+why = "mod_api::mth now carries the rest of vanilla's Mth helpers a mod needs to match its results bit for bit: floor and ceil, positive modulo, angle wrapping and differences, rotation lerp and stepping."
+migrate = "Additive: nothing to change. Prefer these over hand-written equivalents, which round differently at the edges."

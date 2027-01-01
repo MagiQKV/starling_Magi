@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["crates/sunrise-telemetry-server", "third_party/wgpu-hal", "third_party/naga", "third_party/libmimalloc-sys", "third_party/android-activity", "third_party/winit", "third_party/ndk-context", "tools/fixtures/paper-trace-mod", "tools/fixtures/mod-pipeline-bench"]
+exclude = ["crates/sunrise-telemetry-server", "third_party/wgpu-hal", "third_party/naga", "third_party/libmimalloc-sys", "third_party/android-activity", "third_party/winit", "third_party/ndk-context", "tools/fixtures/paper-trace-mod", "tools/fixtures/mod-pipeline-bench", "tools/fixtures/cross-line-proof"]
 members = [
     "crates/starling-catalog",
     "crates/starling-platform",
@@ -12,7 +12,6 @@ members = [
     "crates/sunrise-game",
     "crates/sunrise-official",
     "extras/mods/*",
-    "extras/libraries/*",
     "crates/sunrise-heartbeat",
     "crates/sunrise-core",
     "crates/sunrise-platform",

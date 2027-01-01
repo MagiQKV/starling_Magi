@@ -83,49 +83,51 @@ mod customize_boss_event_progress_tests {
             crate::prepared_test_root::prepared_root(&[]),
             ExecutionRole::Client,
             |game| {
-                // Inject a malformed 3-word UUID past packet decoding so conversion fails cleanly.
-                let name = Tag::compound([
-                    ("object", Tag::String("player".into())),
-                    (
-                        "player",
-                        Tag::compound([
-                            ("name", Tag::String("Steve".into())),
-                            ("id", Tag::IntArray(vec![1, 2, 3])),
-                        ]),
-                    ),
-                ]);
-                game.client.boss_overlay.apply(
-                    &BossEvent {
-                        id: 1,
-                        action: BossAction::Add {
-                            name,
-                            progress: 1.0,
-                            color: 0,
-                            overlay: 0,
-                            darken: false,
-                            music: false,
-                            fog: false,
+                game.with_here(|game, lp| {
+                    // Inject a malformed 3-word UUID past packet decoding so conversion fails cleanly.
+                    let name = Tag::compound([
+                        ("object", Tag::String("player".into())),
+                        (
+                            "player",
+                            Tag::compound([
+                                ("name", Tag::String("Steve".into())),
+                                ("id", Tag::IntArray(vec![1, 2, 3])),
+                            ]),
+                        ),
+                    ]);
+                    game.client.boss_overlay.apply(
+                        &BossEvent {
+                            id: 1,
+                            action: BossAction::Add {
+                                name,
+                                progress: 1.0,
+                                color: 0,
+                                overlay: 0,
+                                darken: false,
+                                music: false,
+                                fog: false,
+                            },
                         },
-                    },
-                    0,
-                );
-                assert!(matches!(
-                    crate::game::client_side::api_values_client::mod_bar_value(
-                        &game.client.boss_overlay.mod_bar(0, 0).unwrap()
-                    ),
-                    Err(TextFormError::Malformed)
-                ));
-                let vanilla = game.boss_bar_draws(480, 270);
-                assert!(!backgrounds(&vanilla).is_empty());
-                let seen = Seen::default();
-                let mods = vec![ModEntry::new(
-                    "rearrange",
-                    Box::new(Rearrange(Arc::clone(&seen))),
-                )]
-                .into();
-                with_mods(mods, || {
-                    assert_eq!(game.boss_bar_draws(480, 270), vanilla);
-                    assert!(seen.lock().unwrap().is_empty());
+                        0,
+                    );
+                    assert!(matches!(
+                        crate::game::client_side::api_values_client::mod_bar_value(
+                            &game.client.boss_overlay.mod_bar(0, 0).unwrap()
+                        ),
+                        Err(TextFormError::Malformed)
+                    ));
+                    let vanilla = game.boss_bar_draws(lp, 480, 270);
+                    assert!(!backgrounds(&vanilla).is_empty());
+                    let seen = Seen::default();
+                    let mods = vec![ModEntry::new(
+                        "rearrange",
+                        Box::new(Rearrange(Arc::clone(&seen))),
+                    )]
+                    .into();
+                    with_mods(mods, || {
+                        assert_eq!(game.boss_bar_draws(lp, 480, 270), vanilla);
+                        assert!(seen.lock().unwrap().is_empty());
+                    });
                 });
             },
         );
@@ -141,15 +143,17 @@ mod customize_boss_event_progress_tests {
             crate::prepared_test_root::prepared_root(&[]),
             ExecutionRole::Client,
             |game| {
-                add_bars(game);
-                assert_eq!(
-                    backgrounds(&game.boss_bar_draws(w, h)),
-                    [
-                        ("boss_bar/pink_background".to_owned(), left, 12),
-                        ("boss_bar/blue_background".to_owned(), left, 31),
-                        ("boss_bar/red_background".to_owned(), left, 50),
-                    ]
-                );
+                game.with_here(|game, lp| {
+                    add_bars(game);
+                    assert_eq!(
+                        backgrounds(&game.boss_bar_draws(lp, w, h)),
+                        [
+                            ("boss_bar/pink_background".to_owned(), left, 12),
+                            ("boss_bar/blue_background".to_owned(), left, 31),
+                            ("boss_bar/red_background".to_owned(), left, 50),
+                        ]
+                    );
+                });
             },
         );
         let seen = Seen::default();
@@ -163,26 +167,28 @@ mod customize_boss_event_progress_tests {
                 crate::prepared_test_root::prepared_root(&[]),
                 ExecutionRole::Client,
                 |game| {
-                    add_bars(game);
-                    assert_eq!(
-                        backgrounds(&game.boss_bar_draws(w, h)),
-                        [
-                            ("boss_bar/pink_background".to_owned(), left, 12),
-                            (
-                                "boss_bar/red_background".to_owned(),
-                                left + 10,
-                                12 + 30 + 19
-                            ),
-                        ]
-                    );
-                    assert_eq!(
-                        *seen.lock().unwrap(),
-                        [
-                            (1, BossBarColor::Pink, left, 12, 19),
-                            (2, BossBarColor::Blue, left, 42, 19),
-                            (3, BossBarColor::Red, left, 61, 19),
-                        ]
-                    );
+                    game.with_here(|game, lp| {
+                        add_bars(game);
+                        assert_eq!(
+                            backgrounds(&game.boss_bar_draws(lp, w, h)),
+                            [
+                                ("boss_bar/pink_background".to_owned(), left, 12),
+                                (
+                                    "boss_bar/red_background".to_owned(),
+                                    left + 10,
+                                    12 + 30 + 19
+                                ),
+                            ]
+                        );
+                        assert_eq!(
+                            *seen.lock().unwrap(),
+                            [
+                                (1, BossBarColor::Pink, left, 12, 19),
+                                (2, BossBarColor::Blue, left, 42, 19),
+                                (3, BossBarColor::Red, left, 61, 19),
+                            ]
+                        );
+                    });
                 },
             );
         });

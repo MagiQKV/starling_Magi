@@ -7,6 +7,7 @@ use super::{
     nav::NavKind,
     raider,
 };
+use crate::store::base::EntityBase;
 use sunrise_core::{geometry::Vec3, random::RandomSource};
 
 /// `DefaultDoorBreakTime`: `BreakDoorGoal.getDoorBreakTime` is
@@ -53,21 +54,22 @@ struct Interact {
 impl Interact {
     /// `DoorInteractGoal.canUse`: the mob bumped into something and a
     /// wooden door is on its path within 1.5 blocks, or at its own head.
-    fn can_use(&mut self, m: &Mob, w: &MobWorld) -> bool {
+    fn can_use(&mut self, m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
         if !can_navigate_ground(m) || !m.ground.horizontal_collision {
             return false;
         }
         let Some(path) = m.ai.nav.path.as_ref().filter(|p| !p.is_done()) else {
             return false;
         };
+        let at = base.position();
         for node in path
             .nodes
             .iter()
             .take((path.next + 2).min(path.nodes.len()))
         {
             self.door = [node.x, node.y + 1, node.z];
-            let dx = m.core.position.x - f64::from(node.x);
-            let dz = m.core.position.z - f64::from(node.z);
+            let dx = at.x - f64::from(node.x);
+            let dz = at.z - f64::from(node.z);
             if dx * dx + dz * dz <= 2.25 {
                 self.has_door = wooden_door(w, self.door);
                 if self.has_door {
@@ -75,7 +77,6 @@ impl Interact {
                 }
             }
         }
-        let at = m.core.position;
         self.door = [
             at.x.floor() as i32,
             at.y.floor() as i32 + 1,
@@ -151,13 +152,13 @@ impl BreakDoor {
         }
     }
     /// `BreakDoorGoal.canUse` after `DoorInteractGoal.canUse`.
-    fn can_break(&mut self, m: &Mob, w: &MobWorld) -> bool {
-        self.interact.can_use(m, w)
+    fn can_break(&mut self, m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
+        self.interact.can_use(m, base, w)
             // NeoForge: `EventHooks.canEntityGrief` for the zombie, then the
             // door's `canEntityDestroy`; `LivingDestroyBlockEvent` comes at
             // the break.
-            && w.can_grief(m.core.id)
-            && w.can_entity_destroy(m.core.id, self.interact.door, true)
+            && w.can_grief(base.id.get())
+            && w.can_entity_destroy(base.id.get(), self.interact.door, true)
             && self.valid_difficulty(w)
             && !self.interact.is_open(w)
     }
@@ -177,16 +178,16 @@ impl Goal for BreakDoor {
         if self.vindicator {
             return raider::has_active_raid(m)
                 && m.random.next_int_bound(reduced(10)).unwrap_or(1) == 0
-                && self.can_break(m, cx.w);
+                && self.can_break(m, cx.base, cx.w);
         }
-        m.extra.can_break_doors && self.can_break(m, cx.w)
+        m.extra.can_break_doors && self.can_break(m, cx.base, cx.w)
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         (!self.vindicator || raider::has_active_raid(m))
             && self.break_time <= DOOR_BREAK_TIME
             && !self.interact.is_open(cx.w)
-            && closer_to_center(self.interact.door, m.core.position, 2.0)
+            && closer_to_center(self.interact.door, cx.base.position(), 2.0)
             && self.valid_difficulty(cx.w)
     }
     #[inline]
@@ -197,9 +198,9 @@ impl Goal for BreakDoor {
         }
     }
     #[inline]
-    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+    fn stop(&mut self, _: &mut Mob, cx: &mut Cx) {
         cx.events.push(MobEvent::DestroyProgress {
-            mob: m.core.id,
+            mob: cx.base.id.get(),
             pos: self.interact.door,
             progress: -1,
         });
@@ -221,7 +222,7 @@ impl Goal for BreakDoor {
         let progress = (self.break_time as f32 / DOOR_BREAK_TIME as f32 * 10.0) as i32;
         if progress != self.last_break_progress {
             cx.events.push(MobEvent::DestroyProgress {
-                mob: m.core.id,
+                mob: cx.base.id.get(),
                 pos: door,
                 progress,
             });
@@ -229,7 +230,7 @@ impl Goal for BreakDoor {
         }
         if self.break_time == DOOR_BREAK_TIME && self.valid_difficulty(cx.w) {
             cx.events.push(MobEvent::BreakDoor {
-                mob: m.core.id,
+                mob: cx.base.id.get(),
                 pos: door,
             });
         }
@@ -255,7 +256,7 @@ impl Goal for RaiderOpenDoor {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        self.interact.can_use(m, cx.w) && raider::has_active_raid(m)
+        self.interact.can_use(m, cx.base, cx.w) && raider::has_active_raid(m)
     }
     #[inline]
     fn can_continue(&mut self, _m: &mut Mob, _cx: &mut Cx) -> bool {
@@ -292,14 +293,14 @@ impl InteractWithDoor {
             .then(|| w.prop(p[0], p[1], p[2], "open") == Some("true"))
     }
     /// `closeDoorsThatIHaveOpenedOrPassedThrough`.
-    fn close_doors(&mut self, m: &Mob, cx: &mut Cx, from: [i32; 3], to: [i32; 3]) {
+    fn close_doors(&mut self, cx: &mut Cx, from: [i32; 3], to: [i32; 3]) {
         let doors = std::mem::take(&mut self.doors);
         for door in doors {
             if from == door || to == door {
                 self.doors.push(door);
                 continue;
             }
-            if !closer_to_center(door, m.core.position, 3.0)
+            if !closer_to_center(door, cx.base.position(), 3.0)
                 || Self::door_open(cx.w, door) != Some(true)
             {
                 continue;
@@ -366,13 +367,14 @@ impl Goal for InteractWithDoor {
                 self.doors.push(p);
             }
         }
-        self.close_doors(m, cx, from, to);
+        self.close_doors(cx, from, to);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::TestMob;
     use crate::mobs::path::{Path, PathNode, PathType};
     use std::sync::Arc;
 
@@ -415,7 +417,7 @@ mod tests {
                 let mut world = world.clone();
                 world.mob_griefing = true;
                 world.difficulty.hard = true;
-                let mut mob = Mob::new(
+                let mut mob = TestMob::new(
                     1,
                     Arc::new(types.types.get("minecraft:zombie").unwrap().clone()),
                     Vec3::new(0.5, 64.0, 0.5),
@@ -436,9 +438,15 @@ mod tests {
                     reached: true,
                 });
                 let mut goal = BreakDoor::zombie();
-                assert!(goal.can_break(&mob, &world), "the rule lets it break");
+                assert!(
+                    goal.can_break(&mob.mob, &mob.base, &world),
+                    "the rule lets it break"
+                );
                 world.mob_hooks = Some(&deny);
-                assert!(!goal.can_break(&mob, &world), "the mod keeps the door");
+                assert!(
+                    !goal.can_break(&mob.mob, &mob.base, &world),
+                    "the mod keeps the door"
+                );
                 // The door's own answer comes after griefing: no keeps it, yes
                 // breaks it, and with griefing off a yes breaks nothing.
                 for (door, breaks) in [
@@ -465,7 +473,12 @@ mod tests {
                     ),
                 ] {
                     world.mob_hooks = Some(door);
-                    assert_eq!(goal.can_break(&mob, &world), breaks, "{}", door.may);
+                    assert_eq!(
+                        goal.can_break(&mob.mob, &mob.base, &world),
+                        breaks,
+                        "{}",
+                        door.may
+                    );
                 }
             }
         ));

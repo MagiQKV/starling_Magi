@@ -31,12 +31,14 @@ fn animal_save_uses_the_parsed_love_cause_instead_of_stale_raw() {
         Some(Tag::compound([("value", Tag::Int(7))])),
     ] {
         let raw = raw(cause);
-        let mut mob = mob_from_nbt(&raw, &types, 1, None).unwrap();
+        let (mut base, mut mob, synced) = mob_from_nbt(&raw, &types, 1, None).unwrap();
+        base.uuid = [57, 0, 0, 1];
         assert_eq!(mob.extra.love_cause, None);
         for input in [None, Some(&raw)] {
             let saved = mob_to_nbt(
                 &mob,
-                [57, 0, 0, 1],
+                &base,
+                synced.read(),
                 input,
                 None,
                 |_| None,
@@ -51,7 +53,8 @@ fn animal_save_uses_the_parsed_love_cause_instead_of_stale_raw() {
             mob.extra.love_cause = Some(valid);
             let saved = mob_to_nbt(
                 &mob,
-                [57, 0, 0, 1],
+                &base,
+                synced.read(),
                 input,
                 None,
                 |_| None,
@@ -62,12 +65,14 @@ fn animal_save_uses_the_parsed_love_cause_instead_of_stale_raw() {
         }
     }
     let loaded_raw = raw(Some(Tag::IntArray(valid.to_vec())));
-    let mut mob = mob_from_nbt(&loaded_raw, &types, 2, None).unwrap();
+    let (mut base, mut mob, synced) = mob_from_nbt(&loaded_raw, &types, 2, None).unwrap();
+    base.uuid = [57, 0, 0, 2];
     assert_eq!(mob.extra.love_cause, Some(valid));
     assert_eq!(
         mob_to_nbt(
             &mob,
-            [57, 0, 0, 2],
+            &base,
+            synced.read(),
             None,
             None,
             |_| None,
@@ -80,7 +85,8 @@ fn animal_save_uses_the_parsed_love_cause_instead_of_stale_raw() {
     assert!(
         mob_to_nbt(
             &mob,
-            [57, 0, 0, 2],
+            &base,
+            synced.read(),
             Some(&loaded_raw),
             None,
             |_| None,
@@ -95,7 +101,8 @@ fn animal_save_uses_the_parsed_love_cause_instead_of_stale_raw() {
     assert_eq!(
         mob_to_nbt(
             &mob,
-            [57, 0, 0, 2],
+            &base,
+            synced.read(),
             Some(&loaded_raw),
             None,
             |_| None,

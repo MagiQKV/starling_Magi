@@ -308,11 +308,14 @@ def tree(folder: Path, package: str, environment: dict | None = None) -> str:
                 prebuilt_game.rustc_host(), "--prefix", "depth", "-f", "{p}|{f}"], cwd=folder, env=environment)
 
 
-def dep_info(path: Path) -> list[str]:
-    """The files rustc read, from the first rule of a Makefile-style dep-info file (`\\ ` escapes a space)."""
-    rule = path.read_text().split("\n", 1)[0]
+def dep_info(path: Path) -> tuple[list[str], PurePath | None]:
+    """The files rustc read and the OUT_DIR it recorded, if the library read that variable."""
+    rule, _, records = path.read_text().partition("\n")
     _, _, files = rule.partition(": ")
-    return [file.replace("\x00", " ") for file in files.replace("\\ ", "\x00").split()]
+    reads = [file.replace("\x00", " ") for file in files.replace("\\ ", "\x00").split()]
+    marker = "# env-dep:OUT_DIR="
+    out_dir = next((line.removeprefix(marker) for line in records.splitlines() if line.startswith(marker)), None)
+    return reads, plain_path(out_dir) if out_dir else None
 
 
 def root_forms(roots: list[Path], crate: Crate) -> list[str]:
@@ -474,8 +477,14 @@ def collect_build(messages: list[dict], label: str, by_directory: dict[Path, Cra
         artifact = Path(message["filenames"][0])
         digest = artifact.name.split(".")[0].rsplit("-", 1)[1]
         info = artifact.parent / f"{message['target']['name'].replace('-', '_')}-{digest}.d"
-        for read in dep_info(info):
+        reads, compiler_out_dir = dep_info(info)
+        relocated = (crate.generated and out_dir is not None and compiler_out_dir is not None
+                     and compiler_out_dir != plain_path(out_dir))
+        for read in reads:
             path = Path(os.path.normpath(workspace_root / read))
+            if relocated and plain_path(path).parent == compiler_out_dir and path.name in outputs:
+                if path.is_file() and path.read_bytes() == (out_dir / path.name).read_bytes():
+                    continue
             key = source_key(path, workspace_root, crate, out_dir)
             if key is not None:
                 files[key] = path.read_bytes()

@@ -31,7 +31,9 @@ pub trait KeysHost {
     ///
     /// `minecraft:worldgen/world_preset` has no published complete registry owner, so this
     /// returns `None` for it even when prepared preset files exist or a world selected that
-    /// preset.
+    /// preset. `minecraft:recipe_type` resolves both vanilla and enabled mod recipe types once
+    /// published, without requiring an open world, and excludes serializers unless independently
+    /// registered as types.
     fn registry_entry(&self, registry: &str, id: &str) -> Option<RegistryEntry>;
     /// Side: both.
     /// Visit the canonical entry IDs in the current side's registry, in the table's existing
@@ -40,7 +42,11 @@ pub trait KeysHost {
     /// Return `ControlFlow::Break(())` to stop, or `ControlFlow::Continue(())` to keep visiting.
     /// Returns `Ok(Continue(()))` on completion, including for an empty registry, or
     /// `Ok(Break(()))` on early stop. An unknown registry or one not exposed on this side
-    /// returns [`RegistryReadError::UnknownRegistry`]. Without a live session, returns [`RegistryReadError::Unavailable`]. Neither calls `visit`.
+    /// returns [`RegistryReadError::UnknownRegistry`]. Without a live session, returns
+    /// [`RegistryReadError::Unavailable`], except `minecraft:recipe_type` which is readable once
+    /// published without an open world and visits vanilla and enabled mod recipe types (excluding
+    /// serializers unless independently registered as types) in unspecified order. Neither error
+    /// calls `visit`.
     fn visit_registry_entries(
         &self,
         registry: &str,

@@ -5,12 +5,14 @@ use sunrise_level::containers::BlockEntity;
 pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     fn native_on_chunk_unloaded(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         pos: [i32; 3],
         block_entity: BlockEntityRef,
         entity: BlockEntityDataView<'_>,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_on_chunk_unloaded(
             self,
+            lp,
             pos,
             block_entity,
             entity,
@@ -24,6 +26,7 @@ pub trait OnChunkUnloadedGameExt2<'__sg>: crate::game::SideGame<'__sg> {
     /// unloads, each once, while they are still in the world's block entities.
     fn notify_chunk_block_entities_unloaded(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         level: mod_api::LevelRef,
         chunk: (i32, i32),
     ) {
@@ -32,7 +35,7 @@ pub trait OnChunkUnloadedGameExt2<'__sg>: crate::game::SideGame<'__sg> {
         }
         // Keep the outgoing set and original generations across callbacks. The loans give the
         // mutable side Host no alias to these rows, and hand them back for normal column cleanup.
-        let block_entities = &mut self.world.block_entities;
+        let block_entities = &mut lp.common.lv.world.block_entities;
         let positions: Vec<_> = block_entities.mods_in(chunk).copied().collect();
         let unloading: Vec<_> = positions
             .into_iter()
@@ -47,9 +50,9 @@ pub trait OnChunkUnloadedGameExt2<'__sg>: crate::game::SideGame<'__sg> {
         for (pos, handle, lease, row) in unloading {
             if let BlockEntity::Mod(entity) = &row {
                 let data = ResidentReadBlockEntity::stored(entity);
-                self.native_on_chunk_unloaded(pos, handle, BlockEntityDataView::new(&data));
+                self.native_on_chunk_unloaded(lp, pos, handle, BlockEntityDataView::new(&data));
             }
-            self.world.block_entities.put(lease, row);
+            lp.common.lv.world.block_entities.put(lease, row);
         }
     }
 }

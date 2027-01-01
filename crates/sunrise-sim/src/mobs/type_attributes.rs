@@ -136,12 +136,7 @@ mod tests {
         let zombie = &types.types["minecraft:zombie"];
         assert_eq!(zombie.max_health, 10.0);
         assert_eq!(zombie.armor_toughness, 20.0);
-        let mob = super::super::Mob::new(
-            1,
-            Arc::new(zombie.clone()),
-            sunrise_core::geometry::Vec3::ZERO,
-            0.0,
-        );
+        let mob = super::super::Mob::new(Arc::new(zombie.clone()), 0.0);
         assert_eq!(super::super::armor::values(&mob).1, 20.0);
         let mut kind = zombie.clone();
         let row = HashMap::from([("minecraft:armor_toughness".to_owned(), f64::NAN)]);
@@ -162,14 +157,7 @@ mod tests {
         .unwrap();
         let catalog = catalog();
         let types = super::super::MobTypes::load_for_server(root.path(), &catalog).unwrap();
-        let mob_of = |kind: &MobType| {
-            super::super::Mob::new(
-                1,
-                Arc::new(kind.clone()),
-                sunrise_core::geometry::Vec3::ZERO,
-                0.0,
-            )
-        };
+        let mob_of = |kind: &MobType| super::super::Mob::new(Arc::new(kind.clone()), 0.0);
         let loaded = &types.types["minecraft:zombie"];
         let mob = mob_of(loaded);
         assert_eq!(default_value(&mob, Attr::MaxHealth), Some(20.0));

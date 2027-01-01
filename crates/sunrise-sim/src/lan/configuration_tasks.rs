@@ -1,5 +1,6 @@
 //! Server-thread task queues and progress shared with each connection worker.
 use super::config_payloads::ConfigSender;
+use super::track::ConnIncarnation;
 use crate::{
     raw_payloads::{Endpoint, Transport, connection::Epoch},
     world_spawn::PlayerSpawnFinder,
@@ -27,7 +28,7 @@ struct Entry {
 
 pub struct Tasks {
     incarnation: u64,
-    sessions: BTreeMap<u64, Entry>,
+    sessions: BTreeMap<u64, Entry>, // LOOKUP
 }
 impl Tasks {
     pub fn new(incarnation: u64) -> Self {
@@ -40,10 +41,17 @@ impl Tasks {
         let (incarnation, id) = mod_api::__private::configuration_connection_parts(connection);
         (incarnation == self.incarnation).then_some(id)
     }
+    /// The connection's incarnation: unique per connection of this `Lan`, never reused.
+    pub fn conn_incarnation(&self, connection: ConfigurationConnection) -> Option<ConnIncarnation> {
+        ConnIncarnation::from_u64(self.local_id(connection)?.checked_add(1)?)
+    }
     pub fn insert(&mut self, request: &ConfigurationRequest) {
         let Some(id) = self.local_id(request.connection) else {
             return;
         };
+        if let Some(conn) = self.conn_incarnation(request.connection) {
+            request.session.bind_conn(conn);
+        }
         self.sessions.insert(
             id,
             Entry {
@@ -124,23 +132,25 @@ impl Tasks {
     }
     /// `getChunkRangeFuture` keeps the requested generation work alive apart from the ticket's age.
     pub fn loading_spawns(&self, dimension: &'static str) -> impl Iterator<Item = (i32, i32)> + '_ {
-        self.sessions.values().filter_map(move |entry| {
-            let state = entry
-                .session
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match state.spawn.as_ref() {
-                Some(SpawnTask::Load(spawn))
-                    if spawn.level.id == dimension
-                        && !state.closed
-                        && !entry.session.transport().closed() =>
-                {
-                    Some(spawn.chunk())
+        self.sessions // ORDER-FREE: sorted keys
+            .values()
+            .filter_map(move |entry| {
+                let state = entry
+                    .session
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match state.spawn.as_ref() {
+                    Some(SpawnTask::Load(spawn))
+                        if spawn.level.id == dimension
+                            && !state.closed
+                            && !entry.session.transport().closed() =>
+                    {
+                        Some(spawn.chunk())
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
-        })
+            })
     }
 
     /// Visit the next session without retaining a borrow across a task callback.
@@ -164,11 +174,14 @@ impl Tasks {
             })
     }
 }
+pub use crate::store::level_lifetime::LevelInstance;
+
 /// The particular open of the destination level, not just its dimension name.
 #[derive(Clone, Copy, Debug)]
 pub struct SpawnLevel {
     pub id: &'static str,
     pub generation: u32,
+    pub instance: LevelInstance,
 }
 
 /// The prepared place and angle survive the configuration acknowledgement.
@@ -217,6 +230,7 @@ pub enum SpawnTask {
 struct State {
     spawn: Option<SpawnTask>,
     prepared_spawn: Option<PreparedSpawn>,
+    conn: Option<ConnIncarnation>,
     task_types: Option<Vec<mod_api::Identifier>>,
     at: usize,
     started: bool,
@@ -284,6 +298,15 @@ impl Session {
             _ => None,
         };
         state.spawn = Some(task);
+    }
+
+    pub(crate) fn bind_conn(&self, conn: ConnIncarnation) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).conn = Some(conn);
+    }
+
+    /// The connection incarnation the task map bound this session to.
+    pub fn conn(&self) -> Option<ConnIncarnation> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).conn
     }
 
     pub fn prepared_spawn(&self) -> Option<PreparedSpawn> {
@@ -668,6 +691,7 @@ mod tests {
             level: SpawnLevel {
                 id: "minecraft:the_nether",
                 generation: 0,
+                instance: LevelInstance::FIRST,
             },
             position: [-0.5, 67.0, 48.5],
             rotation: [135.0, -20.0],

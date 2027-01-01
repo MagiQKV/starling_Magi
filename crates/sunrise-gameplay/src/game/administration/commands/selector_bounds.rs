@@ -23,7 +23,11 @@ impl crate::game::ServerGame<'_> {
     /// `Entity.getBoundingBox`: use each simulated kind's existing physical
     /// box. None means no authoritative box is modeled here yet; the selector
     /// retains its existing point fallback for those kinds.
-    pub(in crate::game) fn selector_target_bounds(&self, target: Target) -> Option<Aabb> {
+    pub(in crate::game) fn selector_target_bounds(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        target: Target,
+    ) -> Option<Aabb> {
         match target {
             Target::Other(_)
             | Target::Fangs(_)
@@ -31,13 +35,17 @@ impl crate::game::ServerGame<'_> {
             | Target::Spawner(_)
             | Target::Cloud(_) => None,
             Target::Frame(_) | Target::Painting(_) | Target::Cushion(_) => {
-                with_server_entity_projection(self, target, |entity| entity.projected_raw_bounds())
-                    .flatten()
-                    .map(extents)
+                with_server_entity_projection(lp, self, target, |entity| {
+                    entity.projected_raw_bounds()
+                })
+                .flatten()
+                .map(extents)
             }
-            Target::Knot(id) => self.natural_knot(id).map(knot_bounds),
-            other => with_server_entity_projection(self, other, |entity| entity.projected_bounds())
-                .flatten(),
+            Target::Knot(id) => self.natural_knot(lp, id).map(knot_bounds),
+            other => {
+                with_server_entity_projection(lp, self, other, |entity| entity.projected_bounds())
+                    .flatten()
+            }
         }
     }
 }

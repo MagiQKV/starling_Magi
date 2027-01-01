@@ -58,6 +58,7 @@ impl ClientGame<'_> {
     }
     pub(in crate::game::client_side) fn render_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         words: &[&str],
     ) -> Result<Option<Value>> {
         let int = |i: usize| -> Result<i32> {
@@ -69,7 +70,7 @@ impl ClientGame<'_> {
         match words[0] {
             "setblock" => {
                 let state = self.parse_state(words.get(4).ok_or("missing state")?)?;
-                self.common.world.set(int(1)?, int(2)?, int(3)?, state)?;
+                lp.common.lv.world.set(int(1)?, int(2)?, int(3)?, state)?;
                 Ok(Some(json!({ "ok": true, "state": state.0 })))
             }
             "fill" => {
@@ -79,7 +80,7 @@ impl ClientGame<'_> {
                 for x in a[0].min(b[0])..=a[0].max(b[0]) {
                     for y in a[1].min(b[1])..=a[1].max(b[1]) {
                         for z in a[2].min(b[2])..=a[2].max(b[2]) {
-                            self.common.world.set(x, y, z, state)?;
+                            lp.common.lv.world.set(x, y, z, state)?;
                             count += 1;
                         }
                     }
@@ -104,12 +105,14 @@ impl ClientGame<'_> {
                     | ParticleType::BlockMarker => {
                         ParticleOptions::block(ty, "block/stone".into(), 0x808080)
                     }
-                    ParticleType::Item => self
-                        .item_particle(&sunrise_items::items::ItemStack::new("minecraft:apple", 1)),
+                    ParticleType::Item => self.item_particle(
+                        lp,
+                        &sunrise_items::items::ItemStack::new("minecraft:apple", 1),
+                    ),
                     ParticleType::ItemSlime
                     | ParticleType::ItemSnowball
                     | ParticleType::ItemCobweb => {
-                        self.ensure_item_particle_sprites();
+                        self.ensure_item_particle_sprites(lp);
                         ParticleOptions::simple(ty)
                     }
                     _ => ParticleOptions::simple(ty),
@@ -133,16 +136,17 @@ impl ClientGame<'_> {
             }
             "signedit" => {
                 let key = (int(1)?, int(2)?, int(3)?);
-                let state = self.common.world.block(key.0, key.1, key.2);
+                let state = lp.common.lv.world.block(key.0, key.1, key.2);
                 let entity = self
-                    .new_block_entity_for_state(state)
+                    .new_block_entity_for_state(lp, state)
                     .filter(|e| matches!(e, sunrise_level::containers::BlockEntity::Sign(_)))
                     .ok_or("no sign there")?;
-                self.common
+                lp.common
+                    .lv
                     .world
                     .block_entities
                     .get_or_insert_with(key, || entity);
-                self.open_sign_editor(key, words.get(4) != Some(&"back"));
+                self.open_sign_editor(lp, key, words.get(4) != Some(&"back"));
                 Ok(Some(json!({ "ok": true })))
             }
             other => Err(format!("unknown render command {other}").into()),

@@ -1,11 +1,9 @@
 use super::*;
+use crate::game::container_loot_level::{BlockRollKind, BlockTableRoll};
 use sunrise_items::items::BlockLootRoll;
 
 impl GameLevel<'_> {
-    /// A block's loot table reads an enchantment's level
-    /// (`ApplyBonusCount.run`, `BonusLevelTableCondition.test`): NeoForge's
-    /// `EnchantedBlockLootEvent`. Change `level` to change what that read
-    /// uses. Server-side, authoritative levels only.
+    /// NeoForge's `EnchantedBlockLootEvent`: a mod changes the enchantment level a block's loot table reads (authoritative levels only).
     #[inline(always)]
     pub(in crate::game) fn native_enchanted_block_loot(
         &self,
@@ -13,11 +11,7 @@ impl GameLevel<'_> {
     ) {
         self.fire_enchanted_block_loot(call);
     }
-    /// `Block.getDrops` of `state` at `pos` for `entity`, from its table's
-    /// random sequence, else the level random, the mods having their say on
-    /// the levels the table reads. The roll decides each read, the level
-    /// fires the hook and the roll goes on with the answer; so the listeners
-    /// can hold this level, the roll keeps the randoms until it ends.
+    /// `Block.getDrops` of `state` at `pos`: its table rolled from its random sequence, else the level random.
     pub fn roll_block_loot(
         &mut self,
         pos: BlockPos,
@@ -37,75 +31,26 @@ impl GameLevel<'_> {
                         &self.facts.get(state).name,
                         self.items,
                         |key, entity, block| self.encode_live_block_entity(key, entity, block),
+                        state,
                     )
                 })
             })
             .flatten();
-        sunrise_world::loot::copy::with_storage(self.loot_storage.clone(), || {
-            sunrise_world::loot::copy::with_block_source(source.or(captured.as_deref()), || {
-                let (items, registry, seed) = (self.items, self.registry, self.seed);
-                // ORIGIN is the block's centre and its location checks read this level,
-                // so the roll keeps the randoms until it ends.
-                let mut random = self.world.random.clone();
-                let mut sequences = std::mem::take(&mut *self.rand_sequences);
-                let view = self.location_view();
-                let read = |predicate: &serde_json::Value, at: [f64; 3]| {
-                    sunrise_sim::advancements::location(predicate, at, &view)
-                };
-                let roll = BlockLootRoll {
-                    location: Some(sunrise_sim::advancements::loot_location(
-                        at.map(|c| f64::from(c) + 0.5),
-                        &read,
-                    )),
-                    ..roll
-                };
-                if !self.native_authoritative
-                    || !mod_api::__private::listened(mod_api::HookId::EnchantedBlockLoot)
-                {
-                    let drops = items.block_drops(
-                        registry,
-                        state,
-                        roll,
-                        &mut random,
-                        Some((&mut sequences, seed)),
-                    );
-                    self.world.random = random;
-                    *self.rand_sequences = sequences;
-                    return drops;
-                }
-                let tool = roll.held;
-                let level = &*self;
-                let levels = |enchantment: &str, mut read: u32| {
-                    if let Some(enchantment) =
-                        sunrise_sim::enchantment_levels::identifier(enchantment)
-                    {
-                        level.native_enchanted_block_loot(super::fire::EnchantedBlockLootCall {
-                            dimension: level.dimension,
-                            pos,
-                            state,
-                            tool,
-                            enchantment: &enchantment,
-                            level: &mut read,
-                            entity,
-                        });
-                    }
-                    read
-                };
-                let roll = BlockLootRoll {
-                    levels: Some(&levels),
-                    ..roll
-                };
-                let drops = items.block_drops(
-                    registry,
-                    state,
-                    roll,
-                    &mut random,
-                    Some((&mut sequences, seed)),
-                );
-                self.world.random = random;
-                *self.rand_sequences = sequences;
-                drops
-            })
+        let Some(table) = self.items.block_loot_table(self.registry, state) else {
+            return Vec::new();
+        };
+        self.roll_block_table(BlockTableRoll {
+            table: &table,
+            pos,
+            state,
+            kind: BlockRollKind::Break,
+            roll,
+            source: source.or(captured.as_deref()),
+            entity,
+        })
+        .unwrap_or_else(|error| {
+            log::error!("block loot {table} at {pos:?}: {error}");
+            Vec::new()
         })
     }
 }
@@ -144,7 +89,7 @@ pub mod tests {
                 }),
                 enchantment: event.enchantment.to_string(),
                 level: event.level,
-                entity: event.entity.map(|entity| entity.id()),
+                entity: event.entity.map(|entity| entity.id().get()),
             });
             if let Some(answer) = self.answer {
                 event.level = answer;

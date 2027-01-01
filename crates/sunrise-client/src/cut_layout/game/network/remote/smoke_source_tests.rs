@@ -65,93 +65,99 @@ fn client_placement_predicts_signal_fire_from_a_block_part() {
             root.path().to_path_buf(),
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
             |game| {
-                let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-                game.connect_local(pipe, "SmokePrediction").unwrap();
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-                game.set_local_mode(sunrise_command::args::GameMode::Survival);
-                for (i, (block, expected)) in [
-                    ("smoke_test:bale", true),
-                    ("minecraft:hay_block", true),
-                    ("minecraft:dirt", false),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let x = i as i32 * 2;
-                    let below = game.pack.assets.registry.default_state(block).unwrap();
-                    game.world.set(x, 64, 0, below).unwrap();
-                    let hit = sunrise_gameplay_common::game::Hit {
-                        pos: [x, 64, 0],
-                        face: [0, 1, 0],
-                        point: [f64::from(x) + 0.5, 65.0, 0.5],
-                        inside: false,
-                    };
-                    let preview = game
-                        .remote_can_place(&hit, &ItemStack::new("minecraft:campfire", 1))
-                        .expect("campfire prediction");
-                    let pos = sunrise_core::position::BlockPos::new(x, 65, 0);
-                    assert_eq!(preview.pos, pos);
-                    let predicted = preview.changes.iter().find(|(at, _)| *at == pos).unwrap().1;
-                    let state = game.pack.assets.registry.state(predicted).unwrap();
-                    assert_eq!(
-                        state.properties.get("signal_fire").map(String::as_str),
-                        Some(if expected { "true" } else { "false" }),
-                        "{block}"
-                    );
-                    assert_eq!(
-                        game.world.block(x, 65, 0),
-                        game.res.facts().air,
-                        "prediction stays dry"
-                    );
-
-                    // Place the source under an existing cosy campfire instead.
-                    let campfire = game
-                        .pack
-                        .assets
-                        .registry
-                        .default_state("minecraft:campfire")
-                        .unwrap();
-                    let ground = game
-                        .pack
-                        .assets
-                        .registry
-                        .default_state("minecraft:stone")
-                        .unwrap();
-                    game.world.set(x, 63, 0, ground).unwrap();
-                    game.common
+                game.with_here(|game, lp| {
+                    let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
+                    game.connect_local(lp, pipe, "SmokePrediction").unwrap();
+                    lp.common
+                        .lv
                         .world
-                        .set(x, 64, 0, game.common.res.facts().air)
-                        .unwrap();
-                    game.world.set(x, 65, 0, campfire).unwrap();
-                    let hit = sunrise_gameplay_common::game::Hit {
-                        pos: [x, 63, 0],
-                        face: [0, 1, 0],
-                        point: [f64::from(x) + 0.5, 64.0, 0.5],
-                        inside: false,
-                    };
-                    let preview = game
-                        .remote_can_place(&hit, &ItemStack::new(block, 1))
-                        .expect("placement under campfire");
-                    assert_eq!(preview.pos, sunrise_core::position::BlockPos::new(x, 64, 0));
-                    let predicted = preview
-                        .changes
-                        .iter()
-                        .find(|(at, _)| *at == pos)
-                        .map_or(campfire, |(_, state)| *state);
-                    let state = game.pack.assets.registry.state(predicted).unwrap();
-                    assert_eq!(
-                        state.properties.get("signal_fire").map(String::as_str),
-                        Some(if expected { "true" } else { "false" }),
-                        "neighbour shape update over {block}"
-                    );
-                    assert_eq!(
-                        game.world.block(x, 65, 0),
-                        campfire,
-                        "neighbour prediction stays dry"
-                    );
-                }
+                        .chunks
+                        .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                    game.set_local_mode(lp, sunrise_command::args::GameMode::Survival);
+                    for (i, (block, expected)) in [
+                        ("smoke_test:bale", true),
+                        ("minecraft:hay_block", true),
+                        ("minecraft:dirt", false),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let x = i as i32 * 2;
+                        let below = game.pack.assets.registry.default_state(block).unwrap();
+                        lp.common.lv.world.set(x, 64, 0, below).unwrap();
+                        let hit = sunrise_gameplay_common::game::Hit {
+                            pos: [x, 64, 0],
+                            face: [0, 1, 0],
+                            point: [f64::from(x) + 0.5, 65.0, 0.5],
+                            inside: false,
+                        };
+                        let preview = game
+                            .remote_can_place(lp, &hit, &ItemStack::new("minecraft:campfire", 1))
+                            .expect("campfire prediction");
+                        let pos = sunrise_core::position::BlockPos::new(x, 65, 0);
+                        assert_eq!(preview.pos, pos);
+                        let predicted =
+                            preview.changes.iter().find(|(at, _)| *at == pos).unwrap().1;
+                        let state = game.pack.assets.registry.state(predicted).unwrap();
+                        assert_eq!(
+                            state.properties.get("signal_fire").map(String::as_str),
+                            Some(if expected { "true" } else { "false" }),
+                            "{block}"
+                        );
+                        assert_eq!(
+                            lp.common.lv.world.block(x, 65, 0),
+                            game.res.facts().air,
+                            "prediction stays dry"
+                        );
+
+                        // Place the source under an existing cosy campfire instead.
+                        let campfire = game
+                            .pack
+                            .assets
+                            .registry
+                            .default_state("minecraft:campfire")
+                            .unwrap();
+                        let ground = game
+                            .pack
+                            .assets
+                            .registry
+                            .default_state("minecraft:stone")
+                            .unwrap();
+                        lp.common.lv.world.set(x, 63, 0, ground).unwrap();
+                        lp.common
+                            .lv
+                            .world
+                            .set(x, 64, 0, game.common.res.facts().air)
+                            .unwrap();
+                        lp.common.lv.world.set(x, 65, 0, campfire).unwrap();
+                        let hit = sunrise_gameplay_common::game::Hit {
+                            pos: [x, 63, 0],
+                            face: [0, 1, 0],
+                            point: [f64::from(x) + 0.5, 64.0, 0.5],
+                            inside: false,
+                        };
+                        let preview = game
+                            .remote_can_place(lp, &hit, &ItemStack::new(block, 1))
+                            .expect("placement under campfire");
+                        assert_eq!(preview.pos, sunrise_core::position::BlockPos::new(x, 64, 0));
+                        let predicted = preview
+                            .changes
+                            .iter()
+                            .find(|(at, _)| *at == pos)
+                            .map_or(campfire, |(_, state)| *state);
+                        let state = game.pack.assets.registry.state(predicted).unwrap();
+                        assert_eq!(
+                            state.properties.get("signal_fire").map(String::as_str),
+                            Some(if expected { "true" } else { "false" }),
+                            "neighbour shape update over {block}"
+                        );
+                        assert_eq!(
+                            lp.common.lv.world.block(x, 65, 0),
+                            campfire,
+                            "neighbour prediction stays dry"
+                        );
+                    }
+                })
             },
         );
     });

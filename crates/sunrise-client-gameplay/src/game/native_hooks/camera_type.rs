@@ -5,9 +5,10 @@ impl crate::game::ClientGame<'_> {
     /// leaves, and `next` comes in as `CameraType.cycle` and may be set to another.
     pub(in crate::game) fn native_camera_type_cycle(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         previous: mod_api::CameraType,
         next: &mut mod_api::CameraType,
     ) {
-        self.fire_camera_type_cycle(previous, next);
+        self.fire_camera_type_cycle(lp, previous, next);
     }
 }

@@ -12,6 +12,7 @@ use sunrise_core::position::BlockPos;
 use sunrise_items::items::Items;
 use sunrise_level::world::World;
 pub use sunrise_sim::motion::{FrictionLevel, read_friction};
+use sunrise_sim::store::base::EntityBase;
 use sunrise_world::{
     native_load_context::LoopSide,
     registry::{BlockRegistry, BlockStateId},
@@ -24,9 +25,13 @@ pub struct GameSide<'a> {
     pub dim: super::Dim,
     /// The level handle of the open world, absent before a world has an epoch.
     pub level: Option<LevelRef>,
+    /// `Level.getGameTime`, which a rain read's random-free view needs.
+    pub game_time: i64,
     pub facts: &'a sunrise_items::blocks::BlockFacts,
     pub tables: super::native_block_tables::BlockTables<'a>,
     pub biomes: &'a sunrise_level::biome::Biomes,
+    /// `BiomeManager`'s zoom of this level, for `LevelReader::getBiome`.
+    pub biome_zoom: sunrise_core::biome::BiomeZoom,
     pub behaviours: &'a sunrise_world::level::Behaviours,
     pub features: &'a std::sync::Arc<[String]>,
     pub items: &'a Items,
@@ -39,14 +44,48 @@ pub struct GameSide<'a> {
     pub tag_items: Option<&'a Items>,
 }
 
+/// The installed actor's attachment map, sourced per side: the server's player header, the client's own player.
+#[derive(Clone, Copy)]
+pub struct ActorAttachments<'a>(
+    pub Option<&'a sunrise_mod_runtime::attachments::ResidentAttachments>,
+);
+
+/// What a side tells `game_side!` about the turn beside its common tables.
+#[derive(Clone, Copy)]
+pub struct SideMeta<'a> {
+    pub player_uuid: Option<u128>,
+    pub player_incarnation: Option<mod_api::Incarnation>,
+    pub level: Option<LevelRef>,
+    pub session_lock: bool,
+    pub actor_attachments: ActorAttachments<'a>,
+}
+
+impl SideMeta<'_> {
+    /// A meta with no actor map, for turns that read no player attachments.
+    pub fn without_actor(
+        player_uuid: Option<u128>,
+        level: Option<LevelRef>,
+        session_lock: bool,
+    ) -> Self {
+        Self {
+            player_uuid,
+            player_incarnation: None,
+            level,
+            session_lock,
+            actor_attachments: ActorAttachments(None),
+        }
+    }
+}
+
 /// The game's tables a hit on the player in place reads that this side does not otherwise hold.
 pub struct HitBorrows<'a> {
     pub living_types: sunrise_sim::health::LivingTypeKeys,
     pub attributes: &'a std::sync::Arc<sunrise_world::attributes::entity::Catalog>,
     pub player_effects: &'a sunrise_level::effects::PlayerEffects,
     pub player_uuid: Option<u128>,
-    pub player_attachments: &'a mod_api::Attachments,
-    pub entity_attachments: &'a sunrise_level::fast_hash::FxHashMap<u32, mod_api::Attachments>,
+    pub player_incarnation: Option<mod_api::Incarnation>,
+    pub player_attachments: Option<&'a mod_api::Attachments>,
+    pub entity_attachments: &'a sunrise_level::fast_hash::FxHashMap<u32, mod_api::Attachments>, // LOOKUP
 }
 
 impl sunrise_sim::motion::SideLevel for GameSide<'_> {
@@ -56,8 +95,10 @@ impl sunrise_sim::motion::SideLevel for GameSide<'_> {
                 world,
                 self.facts,
                 self.biomes,
+                self.biome_zoom,
                 self.behaviours,
                 self.dim,
+                self.game_time,
                 pos,
             )
     }
@@ -83,7 +124,8 @@ impl sunrise_sim::motion::SideLevel for GameSide<'_> {
             player_effects: Some(borrows.player_effects),
             player_equipment: self.player_equipment,
             player_uuid: borrows.player_uuid,
-            player_attachments: Some(borrows.player_attachments),
+            player_incarnation: borrows.player_incarnation,
+            player_attachments: borrows.player_attachments,
             entity_attachments: Some(borrows.entity_attachments),
         })
     }
@@ -148,7 +190,11 @@ pub fn friction(
         return true;
     }
     let entity = entity.and_then(|(id, kind)| {
-        let handle = EntityRef::new(level.side.world_epoch()?, id);
+        let handle = EntityRef::new(
+            level.side.world_epoch()?,
+            mod_api::EntityId::new(id)?,
+            mod_api::Incarnation::ENTITY,
+        );
         Some((handle, mod_api::__private::resolved_entity_type_key(kind)))
     });
     FrictionView(level, entity).adjust(pos, state, friction)
@@ -359,13 +405,14 @@ impl crate::game::CommonGame<'_> {}
 pub trait NativeSurfaceGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     fn level_friction(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         level: LevelRef,
         pos: [i32; 3],
         state: BlockStateId,
         entity: Option<EntityRef>,
     ) -> Result<Option<f32>, LevelReadError> {
-        let world = self.native_level_view_world(level).ok_or_else(|| {
-            if self.side_level_handle_current(level) {
+        let world = self.native_level_view_world(lp, level).ok_or_else(|| {
+            if self.side_level_handle_current(lp, level) {
                 LevelReadError::Unavailable
             } else {
                 LevelReadError::Stale
@@ -375,23 +422,30 @@ pub trait NativeSurfaceGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         if facts.states.get(state.0 as usize).is_none() {
             return Err(LevelReadError::Unavailable);
         }
+        let Some(dim) = Dim::try_from_id(level.dimension_id()) else {
+            return Err(LevelReadError::Unavailable);
+        };
+        let biome_zoom = self
+            .native_level_biome_zoom(lp, level)
+            .ok_or(LevelReadError::Unavailable)?;
         let level = FrictionLevel {
             world,
             registry: self.pack.assets.registry,
             context: &self.loop_context,
             side: &GameSide {
-                dim: Dim::from_id(level.dimension_id()),
+                dim,
                 level: Some(level),
-                ..game_side!(
+                biome_zoom,
+                ..game_side!(lp;
                     self,
-                    crate::game::side_ops::world::WorldSideGameExt::side_game_side_meta(self)
+                    crate::game::side_ops::world::WorldSideGameExt::side_game_side_meta(self, &lp.common, &lp.pl)
                 )
             },
             coefficient: &|id| facts.states.get(id.0 as usize).map(|facts| facts.friction),
         };
         let entity = entity
             .map(|entity| {
-                self.entity_kind(entity)
+                self.entity_kind(lp, entity)
                     .map(|kind| (entity, Some(kind)))
                     .ok_or(LevelReadError::Stale)
             })
@@ -405,27 +459,37 @@ use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;
 
 use crate::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
+use crate::game::native_level_refs_common::NativeLevelRefsCommonGameExt1 as _;
+
 pub trait BoatFrictionGameExt<'g>: crate::game::SideGame<'g> {
     /// The friction of `state` at `pos` under the boat `b` (`AbstractBoat.getGroundFriction`,
     /// `Leashable.angularFriction`), from `own`, the block's value.
-    fn boat_friction(&self, b: &Boat, pos: BlockPos, state: BlockStateId, own: f32) -> f32 {
+    fn boat_friction(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        b: &Boat,
+        base: &EntityBase,
+        pos: BlockPos,
+        state: BlockStateId,
+        own: f32,
+    ) -> f32 {
         if !block_state::block_listens(mod_api::HookId::Friction, state) {
             return own;
         }
         let facts = self.res.facts();
         let level = FrictionLevel {
-            world: &self.world,
+            world: &lp.common.lv.world,
             registry: self.pack.assets.registry,
             context: &self.loop_context,
-            side: &game_side!(
+            side: &game_side!(lp;
                 self,
-                crate::game::side_ops::world::WorldSideGameExt::side_game_side_meta(self)
+                crate::game::side_ops::world::WorldSideGameExt::side_game_side_meta(self, &lp.common, &lp.pl)
             ),
             coefficient: &|id| facts.states.get(id.0 as usize).map(|facts| facts.friction),
         };
         read_friction(
             level,
-            Some((b.core.id, b.entity_type_name())),
+            Some((base.id.get(), b.entity_type_name())),
             pos,
             state,
             own,

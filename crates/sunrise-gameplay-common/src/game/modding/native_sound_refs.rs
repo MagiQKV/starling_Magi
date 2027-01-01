@@ -11,6 +11,7 @@ pub mod tests {
     pub fn guest(conn: u32, uuid: u128, at: [f64; 3]) -> (Guest, Receiver<Out>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut g = Guest::new(
+            sunrise_sim::lan::TestSlab::new().alloc(),
             Joined {
                 conn,
                 uuid,

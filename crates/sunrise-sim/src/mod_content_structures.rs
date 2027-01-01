@@ -96,7 +96,7 @@ pub(super) fn apply(
     base: &Path,
     overlay: &Overlay<'_>,
     modifiers: &[Modifier],
-    tags: &BTreeMap<String, TagMerge>,
+    tags: &BTreeMap<String, TagMerge>, // LOOKUP
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     let bundle = "worldgen/structures.json";
@@ -104,7 +104,7 @@ pub(super) fn apply(
     let J::Obj(entries) = &doc else {
         return Err(format!("{bundle}: not an object").into());
     };
-    let ids: BTreeSet<String> = entries.iter().map(|(id, _)| id.clone()).collect();
+    let ids: BTreeSet<String> = entries.iter().map(|(id, _)| id.clone()).collect(); // LOOKUP
     let structure_tags = modifier_tags(base, overlay, tags, "worldgen/structure")?;
     let registry = biomes::Registry {
         what: "structure",
@@ -112,13 +112,13 @@ pub(super) fn apply(
         tags: &structure_tags,
     };
     let (categories, entity_tags) = modifier_entities(base, overlay, tags)?;
-    let entity_ids = categories.keys().cloned().collect();
+    let entity_ids = categories.keys().cloned().collect(); // ORDER-FREE: collected into a BTreeSet
     let entities = biomes::Registry {
         what: "entity type",
         ids: &entity_ids,
         tags: &entity_tags,
     };
-    let mut changed: BTreeMap<String, J> = BTreeMap::new();
+    let mut changed: BTreeMap<String, J> = BTreeMap::new(); // LOOKUP
     // Apply ADD before REMOVE, preserving overlay traversal order.
     for m in modifiers
         .iter()
@@ -171,6 +171,7 @@ pub(super) fn apply(
             .map_err(|e| format!("{}: {id}: {e}", m.name))?;
         }
     }
+    // ORDER-FREE: sorted keys
     for (id, structure) in changed {
         let text = serde_json::to_string(&structure)?;
         let (ns, path) = id.split_once(':').ok_or("structure id has no namespace")?;
@@ -187,7 +188,7 @@ fn edit(
     doc: &mut J,
     action: &Action,
     removed: &[String],
-    categories: &BTreeMap<String, String>,
+    categories: &BTreeMap<String, String>, // LOOKUP
 ) -> std::result::Result<(), String> {
     if doc.get("spawn_overrides").is_none() {
         if !matches!(action, Action::Add(s) if !s.is_empty()) {

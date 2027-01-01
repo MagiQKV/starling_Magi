@@ -10,15 +10,15 @@ use sunrise_gameplay_common::game::native_equipment_read::{hand_slot, lend_equip
 use sunrise_gameplay_common::game::native_living_body::{mob_effect, visit_mob_effects};
 use sunrise_items::items::EntityTypeTags;
 use sunrise_sim::mobs::Mob;
-use sunrise_sim::mobs::{finalize, villager};
+use sunrise_sim::mobs::{MobRead, finalize, villager};
 
 impl GoalCx<'_, '_> {
     fn live_living_mob(&self, living: LivingRef) -> Option<&Mob> {
-        match self.resolve(living.entity())? {
-            Resolved::Own => Some(self.m),
-            Resolved::Live(mob) => Some(mob),
-            _ => None,
-        }
+        self.entity_mob(living.entity()).map(|read| read.mob)
+    }
+
+    fn live_living_read(&self, living: LivingRef) -> Option<MobRead<'_>> {
+        self.entity_row(living.entity())
     }
 
     pub(super) fn r_living_effect(
@@ -42,7 +42,7 @@ impl GoalCx<'_, '_> {
         visit: &mut dyn FnMut(ActiveEffect) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, EntityReadError> {
         let mob = self.live_entity_for_read(living.entity())?;
-        Ok(visit_mob_effects(mob, visit))
+        Ok(visit_mob_effects(mob.mob, visit))
     }
 
     pub(super) fn r_living_potion_affected(&self, living: LivingRef, effect: EffectKey) -> bool {
@@ -62,7 +62,7 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_living_is_gliding(&self, living: LivingRef) -> Option<bool> {
-        Some(self.live_living_mob(living)?.extra.fall_flying)
+        Some(self.live_living_read(living)?.synced.fall_flying())
     }
 
     pub(super) fn r_living_is_sleeping(&self, living: LivingRef) -> Option<bool> {
@@ -184,7 +184,7 @@ impl GoalCx<'_, '_> {
         living: LivingRef,
         target: mod_api::EntityRef,
     ) -> Option<bool> {
-        let mob = self.live_living_mob(living)?;
+        let read = self.entity_row(living.entity())?;
         let [min, max] = if self.is_game_entity(target) {
             mod_api::__private::backend_read(self.host, |backend| {
                 backend.entity_bounding_box(target)
@@ -197,7 +197,10 @@ impl GoalCx<'_, '_> {
             sunrise_core::geometry::Vec3::new(min[0], min[1], min[2]),
             sunrise_core::geometry::Vec3::new(max[0], max[1], max[2]),
         );
-        Some(mob.melee_reaches(self.w, bounds))
+        Some(
+            read.mob
+                .melee_reaches(read.base, read.synced, self.w, bounds),
+        )
     }
 
     pub(super) fn r_living_bed_orientation(&self, living: LivingRef) -> Option<mod_api::Direction> {
@@ -252,7 +255,7 @@ impl GoalCx<'_, '_> {
         Ok(self
             .w
             .attributes
-            .attribute_names_for(&mob.kind.id)
+            .attribute_names_for(&mob.mob.kind.id)
             .try_for_each(visit))
     }
 
@@ -263,33 +266,37 @@ impl GoalCx<'_, '_> {
         visit: &mut dyn FnMut(AttributeModifierView<'_>) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, EntityReadError> {
         let mob = self.live_entity_for_read(living.entity())?;
-        let modifiers = mob_attribute_modifiers(mob, self.w.attributes, id)
+        let modifiers = mob_attribute_modifiers(mob.mob, self.w.attributes, id)
             .ok_or(EntityReadError::Unavailable)?;
         Ok(visit_attribute_modifiers(modifiers, visit))
     }
 
     pub(super) fn r_living_used_item_hand(&self, living: LivingRef) -> Option<Hand> {
-        let mob = self.live_living_mob(living)?;
-        sunrise_sim::mobs::spear_use::is_using_item(mob).then_some(if mob.extra.using_off_hand {
-            Hand::Off
-        } else {
-            Hand::Main
-        })
+        let read = self.live_living_read(living)?;
+        sunrise_sim::mobs::spear_use::is_using_item(read.mob).then_some(
+            if read.synced.using_off_hand() {
+                Hand::Off
+            } else {
+                Hand::Main
+            },
+        )
     }
     pub(super) fn r_living_is_climbing(&self, living: LivingRef) -> Option<bool> {
-        let mob = self.live_living_mob(living)?;
-        Some(self.w.goal_host?.mob_is_climbing(mob))
+        let read = self.entity_row(living.entity())?;
+        Some(self.w.goal_host?.mob_is_climbing(read))
     }
 
     pub(super) fn r_living_last_attacker(&self, living: LivingRef) -> Option<mod_api::EntityRef> {
-        let mob = self.live_living_mob(living)?;
-        let id = match mob.recent_hurt_by()? {
+        let read = self.entity_row(living.entity())?;
+        let id = match read.mob.recent_hurt_by(read.base)? {
             sunrise_sim::mobs::Who::Mob(id) => {
                 return self
                     .lookup_entity(id)
                     .or_else(|| self.w.goal_host?.mob_attacker_elsewhere(id));
             }
-            sunrise_sim::mobs::Who::Player => self.w.goal_host?.mob_player_credit(mob)??,
+            sunrise_sim::mobs::Who::Player => {
+                self.w.goal_host?.mob_player_credit(read.mob, read.base)??
+            }
         };
         self.lookup_entity(id)
     }
@@ -301,7 +308,7 @@ impl GoalCx<'_, '_> {
         let (id, tick) = match self.resolve(living.entity()) {
             Some(Resolved::Player) => self.w.selected_player()?.last_hurt,
             Some(Resolved::Own) => self.m.last_hurt_mob,
-            Some(Resolved::Live(mob)) => mob.last_hurt_mob,
+            Some(Resolved::Live(read)) => read.mob.last_hurt_mob,
             // A snapshot row carries no record, and an unavailable mob answers nothing.
             Some(Resolved::Seen(_) | Resolved::Unavailable) => None,
             // Holders that resolve in the ordinary game view: its raw record, resolved below.
@@ -315,17 +322,14 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_living_kill_credit(&self, living: LivingRef) -> Option<mod_api::EntityRef> {
-        let mob = self.live_living_mob(living)?;
-        if let Some(credit) = self.w.goal_host?.mob_player_credit(mob) {
+        let read = self.entity_row(living.entity())?;
+        if let Some(credit) = self.w.goal_host?.mob_player_credit(read.mob, read.base) {
             return self.lookup_entity(credit?);
         }
         self.r_living_last_attacker(living)
     }
     pub(super) fn r_living_can_use_portal(&self, living: LivingRef) -> Option<bool> {
-        Some(
-            self.w
-                .goal_host?
-                .mob_can_use_portal(self.live_living_mob(living)?),
-        )
+        let read = self.entity_row(living.entity())?;
+        Some(self.w.goal_host?.mob_can_use_portal(read))
     }
 }

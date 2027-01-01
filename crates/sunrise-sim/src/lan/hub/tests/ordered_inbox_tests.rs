@@ -1,30 +1,7 @@
 //! Ordered Hub/action-stream tests. No prepared resources or game process.
+use super::pending_move_tests::with_input_context_in;
 use super::*;
-
-fn with_input_context<T>(run: impl FnOnce(&mut TickCtx<'_>) -> T) -> T {
-    let mut world = World::new(sunrise_world::registry::BlockStateId(0), 0);
-    let mut next_entity = 2;
-    let border = crate::worldborder::WorldBorder::default();
-    run(&mut TickCtx {
-        sea_level: 63,
-        world: &mut world,
-        entities: &[],
-        next_entity: &mut next_entity,
-        spawn: [0.5, 64.0, 0.5],
-        spawn_angle: [0.0; 2],
-        spawn_dimension: "minecraft:overworld",
-        difficulty: 2,
-        difficulty_locked: false,
-        clock_rate: 1.0,
-        tick_rate: 20.0,
-        tick_frozen: false,
-        tick_steps: Default::default(),
-        collision: None,
-        border: &border,
-        streaming: None,
-        ticking: None,
-    })
-}
+use crate::store::riding::RidingGraph;
 
 fn publish_packet(hub: &Hub, packet: S) {
     let guest = &hub.guests[0];
@@ -32,22 +9,24 @@ fn publish_packet(hub: &Hub, packet: S) {
     hub.lan
         .shared
         .events
-        .send(NetEvent::Packet(guest.conn, Box::new(packet), 0))
+        .send(NetEvent::Packet(guest.conn, Box::new(packet), 0, None))
         .unwrap();
 }
 
 #[test]
 fn provider_credit_survives_poll_inbox_and_derived_action_segment() {
-    let (mut hub, _out) = hub_with_a_guest();
+    let (mut hub, _out, mut slab) = hub_with_a_guest();
     let provider = hub.lan.shared.events.clone();
     publish_packet(&hub, S::Punch(sunrise_protocol::packets::Empty));
     let reserved = provider.stats().reserved_bytes;
     assert!(reserved > 0);
-    with_input_context(|ctx| {
-        drop(hub.poll(ctx));
+    let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+    with_input_context_in(level, |ctx| {
+        drop(hub.poll(ctx, &mut slab));
+        hub.begin_ingress();
         assert_eq!(provider.stats().queued_items, 0);
         assert_eq!(provider.stats().reserved_bytes, reserved);
-        let events = hub.drain_packets(ctx);
+        let events = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
         assert!(events.iter().any(
             |e| matches!(e, HostEvent::Packet(_, packet) if matches!(&**packet, S::Punch(_)))
         ));
@@ -60,15 +39,16 @@ fn provider_credit_survives_poll_inbox_and_derived_action_segment() {
 
 #[test]
 fn leaving_physical_guest_keeps_then_discards_its_queued_input_credit() {
-    let (mut hub, _out) = hub_with_a_guest();
+    let (mut hub, _out, mut slab) = hub_with_a_guest();
     let provider = hub.lan.shared.events.clone();
     publish_packet(&hub, S::Punch(sunrise_protocol::packets::Empty));
     let conn = hub.guests[0].conn;
     provider
         .send(NetEvent::Left(conn, "test departure".into()))
         .unwrap();
-    with_input_context(|ctx| {
-        let events = hub.poll(ctx);
+    let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+    with_input_context_in(level, |ctx| {
+        let events = hub.poll(ctx, &mut slab);
         assert!(hub.guests.is_empty());
         assert!(provider.stats().reserved_bytes > 0);
         assert!(
@@ -83,12 +63,14 @@ fn leaving_physical_guest_keeps_then_discards_its_queued_input_credit() {
 
 #[test]
 fn derived_action_replies_wait_for_the_next_frozen_receiving_turn() {
-    let (mut hub, _out) = hub_with_a_guest();
+    let (mut hub, _out, mut slab) = hub_with_a_guest();
     let provider = hub.lan.shared.events.clone();
     publish_packet(&hub, S::Punch(sunrise_protocol::packets::Empty));
-    with_input_context(|ctx| {
-        drop(hub.poll(ctx));
-        let events = hub.drain_packets(ctx);
+    let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+    with_input_context_in(level, |ctx| {
+        drop(hub.poll(ctx, &mut slab));
+        hub.begin_ingress();
+        let events = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
         for event in events {
             if matches!(event, HostEvent::Packet(_, _)) {
                 publish_packet(&hub, S::Punch(sunrise_protocol::packets::Empty));
@@ -96,18 +78,23 @@ fn derived_action_replies_wait_for_the_next_frozen_receiving_turn() {
         }
         assert_eq!(provider.stats().queued_items, 1);
         assert!(hub.guests[0].inbox.is_empty());
-        drop(hub.drain_packets(ctx)); // No new receiving turn, no feedback drain.
+        drop(hub.drain_packets(ctx, &mut slab, &RidingGraph::new())); // No new receiving turn, no feedback drain.
         assert_eq!(provider.stats().queued_items, 1);
-        drop(hub.poll(ctx));
-        drop(hub.drain_packets(ctx));
+        drop(hub.poll(ctx, &mut slab));
+        hub.begin_ingress();
+        drop(hub.drain_packets(ctx, &mut slab, &RidingGraph::new()));
         assert_eq!(provider.stats().reserved_bytes, 0);
     });
 }
 
 fn raw_hub(
     transport: Arc<crate::raw_payloads::Transport>,
-) -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
-    let (mut hub, _old_output) = hub_with_a_guest();
+) -> (
+    Hub,
+    std::sync::mpsc::Receiver<crate::lan::Out>,
+    crate::lan::TestSlab,
+) {
+    let (mut hub, _old_output, slab) = hub_with_a_guest();
     let (tx, out) = std::sync::mpsc::channel();
     let sender =
         crate::lan::PlayerSender::new_with_payload_transport(tx, Arc::default(), transport);
@@ -116,7 +103,7 @@ fn raw_hub(
         g.loaded = true;
         g.load_timeout = 0;
     });
-    (hub, out)
+    (hub, out, slab)
 }
 
 fn publish_raw(hub: &Hub, bytes: Vec<u8>) {
@@ -140,19 +127,22 @@ fn rotation(yaw: f32) -> S {
 #[test]
 fn raw_boundary_orders_earlier_actions_callback_effect_and_later_movement() {
     crate::raw_payloads::test_support::with_peer(|transport| {
-        let (mut hub, _out) = raw_hub(transport.clone());
+        let (mut hub, _out, mut slab) = raw_hub(transport.clone());
         let provider = hub.lan.shared.events.clone();
         publish_packet(&hub, rotation(10.0));
         publish_packet(&hub, S::Punch(sunrise_protocol::packets::Empty));
         publish_raw(&hub, vec![7]);
         publish_packet(&hub, rotation(30.0));
-        with_input_context(|ctx| {
-            drop(hub.poll(ctx));
+        let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+        with_input_context_in(level, |ctx| {
+            drop(hub.poll(ctx, &mut slab));
+            hub.begin_ingress();
             let tick = hub.ticks;
-            let events = hub.drain_packets(ctx);
+            let events = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
             assert!(hub.packets_paused());
             assert_eq!(
-                hub.guests[0].yaw, 10.0,
+                view_of(&hub, &slab, 0).yaw,
+                10.0,
                 "later rotation must not apply before the callback"
             );
             let mut trace = Vec::new();
@@ -173,10 +163,8 @@ fn raw_boundary_orders_earlier_actions_callback_effect_and_later_movement() {
                         // This is the Game-owned action-stream boundary, not an
                         // invented IPayloadContext. The prepared-data Game test
                         // exercises the registered handler/root transaction itself.
-                        hub.guests.update(0, |g| {
-                            g.yaw = 20.0;
-                        });
-                        assert_eq!(hub.guests[0].yaw, 20.0);
+                        *parts_of(&hub, &mut slab, 0).yaw = 20.0;
+                        assert_eq!(view_of(&hub, &slab, 0).yaw, 20.0);
                         trace.push("callback effect");
                         // A reply arriving during the callback cannot be read by resume.
                         publish_packet(&hub, rotation(99.0));
@@ -185,14 +173,15 @@ fn raw_boundary_orders_earlier_actions_callback_effect_and_later_movement() {
                 }
             }
             assert_eq!(trace, ["earlier action", "raw boundary", "callback effect"]);
-            drop(hub.drain_packets(ctx));
+            drop(hub.drain_packets(ctx, &mut slab, &RidingGraph::new()));
             assert!(!hub.packets_paused());
-            assert_eq!(hub.guests[0].yaw, 30.0);
+            assert_eq!(view_of(&hub, &slab, 0).yaw, 30.0);
             assert_eq!(hub.ticks, tick, "resume must not poll or run maintenance");
             assert_eq!(provider.stats().queued_items, 1);
-            drop(hub.poll(ctx));
-            drop(hub.drain_packets(ctx));
-            assert_eq!(hub.guests[0].yaw, 99.0);
+            drop(hub.poll(ctx, &mut slab));
+            hub.begin_ingress();
+            drop(hub.drain_packets(ctx, &mut slab, &RidingGraph::new()));
+            assert_eq!(view_of(&hub, &slab, 0).yaw, 99.0);
             assert_eq!(provider.stats().reserved_bytes, 0);
         });
     });
@@ -201,7 +190,7 @@ fn raw_boundary_orders_earlier_actions_callback_effect_and_later_movement() {
 #[test]
 fn raw_resume_initializes_guest_and_ticks_floating_only_once() {
     crate::raw_payloads::test_support::with_peer(|transport| {
-        let (mut hub, _out) = raw_hub(transport);
+        let (mut hub, _out, mut slab) = raw_hub(transport);
         hub.guests.update(0, |g| {
             g.load_timeout = 7;
             g.client_is_floating = true;
@@ -209,10 +198,12 @@ fn raw_resume_initializes_guest_and_ticks_floating_only_once() {
         });
         publish_raw(&hub, vec![1]);
         publish_raw(&hub, vec![2]);
-        with_input_context(|ctx| {
-            drop(hub.poll(ctx));
+        let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+        with_input_context_in(level, |ctx| {
+            drop(hub.poll(ctx, &mut slab));
+            hub.begin_ingress();
             for expected_paused in [true, true, false] {
-                drop(hub.drain_packets(ctx));
+                drop(hub.drain_packets(ctx, &mut slab, &RidingGraph::new()));
                 assert_eq!(hub.packets_paused(), expected_paused);
                 assert_eq!(hub.guests[0].load_timeout, 6);
                 assert_eq!(
@@ -227,7 +218,7 @@ fn raw_resume_initializes_guest_and_ticks_floating_only_once() {
 #[test]
 fn frozen_movement_does_not_discard_registered_raw_or_consume_later_movement() {
     crate::raw_payloads::test_support::with_peer(|transport| {
-        let (mut hub, _out) = raw_hub(transport);
+        let (mut hub, _out, mut slab) = raw_hub(transport);
         hub.guests.update(0, |g| {
             g.held = true;
             g.placed = false;
@@ -235,21 +226,23 @@ fn frozen_movement_does_not_discard_registered_raw_or_consume_later_movement() {
         publish_packet(&hub, rotation(10.0));
         publish_raw(&hub, vec![1]);
         publish_packet(&hub, rotation(30.0));
-        with_input_context(|ctx| {
-            let before = hub.guests[0].yaw;
-            drop(hub.poll(ctx));
-            let events = hub.drain_packets(ctx);
+        let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+        with_input_context_in(level, |ctx| {
+            let before = view_of(&hub, &slab, 0).yaw;
+            drop(hub.poll(ctx, &mut slab));
+            hub.begin_ingress();
+            let events = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
             assert!(events.iter().any(|e| matches!(e, HostEvent::RawPayload(_))));
-            assert_eq!(hub.guests[0].yaw, before);
+            assert_eq!(view_of(&hub, &slab, 0).yaw, before);
             assert_eq!(
                 hub.guests[0].inbox.len(),
                 1,
                 "filter must not cross raw boundary"
             );
             drop(events);
-            drop(hub.drain_packets(ctx));
+            drop(hub.drain_packets(ctx, &mut slab, &RidingGraph::new()));
             assert!(hub.guests[0].inbox.is_empty());
-            assert_eq!(hub.guests[0].yaw, before);
+            assert_eq!(view_of(&hub, &slab, 0).yaw, before);
         });
     });
 }
@@ -257,32 +250,36 @@ fn frozen_movement_does_not_discard_registered_raw_or_consume_later_movement() {
 #[test]
 fn cancelled_epoch_and_left_physical_connection_never_yield_raw_callbacks() {
     crate::raw_payloads::test_support::with_peer(|transport| {
-        let (mut hub, _out) = raw_hub(transport.clone());
+        let (mut hub, _out, mut slab) = raw_hub(transport.clone());
         let provider = hub.lan.shared.events.clone();
         publish_raw(&hub, vec![1]);
         transport.close();
-        with_input_context(|ctx| {
-            drop(hub.poll(ctx));
-            let events = hub.drain_packets(ctx);
+        let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+        with_input_context_in(level, |ctx| {
+            drop(hub.poll(ctx, &mut slab));
+            hub.begin_ingress();
+            let events = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
             assert!(!events.iter().any(|e| matches!(e, HostEvent::RawPayload(_))));
             drop(events);
             assert_eq!(provider.stats().reserved_bytes, 0);
         });
     });
     crate::raw_payloads::test_support::with_peer(|transport| {
-        let (mut hub, _out) = raw_hub(transport);
+        let (mut hub, _out, mut slab) = raw_hub(transport);
         let provider = hub.lan.shared.events.clone();
         let conn = hub.guests[0].conn;
         publish_raw(&hub, vec![1]);
         provider
             .send(NetEvent::Left(conn, "left physical incarnation".into()))
             .unwrap();
-        with_input_context(|ctx| {
-            let events = hub.poll(ctx);
+        let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+        with_input_context_in(level, |ctx| {
+            let events = hub.poll(ctx, &mut slab);
             assert!(!events.iter().any(|e| matches!(e, HostEvent::RawPayload(_))));
             drop(events);
             assert_eq!(provider.stats().reserved_bytes, 0);
-            drop(hub.drain_packets(ctx));
+            hub.begin_ingress();
+            drop(hub.drain_packets(ctx, &mut slab, &RidingGraph::new()));
             assert!(!hub.packets_paused());
         });
     });
@@ -291,7 +288,7 @@ fn cancelled_epoch_and_left_physical_connection_never_yield_raw_callbacks() {
 #[test]
 fn large_private_raw_and_thousands_of_tiny_records_use_byte_credit_not_wire_caps() {
     crate::raw_payloads::test_support::with_peer(|transport| {
-        let (mut hub, _out) = raw_hub(transport.clone());
+        let (mut hub, _out, mut slab) = raw_hub(transport.clone());
         let provider = hub.lan.shared.events.clone();
         publish_raw(&hub, vec![0; 9 << 20]);
         for _ in 0..2000 {
@@ -299,11 +296,13 @@ fn large_private_raw_and_thousands_of_tiny_records_use_byte_credit_not_wire_caps
         }
         let reserved = provider.stats().reserved_bytes;
         assert!(transport.reserve_ingress(8 << 20).is_err());
-        with_input_context(|ctx| {
-            drop(hub.poll(ctx));
+        let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+        with_input_context_in(level, |ctx| {
+            drop(hub.poll(ctx, &mut slab));
+            hub.begin_ingress();
             assert_eq!(provider.stats().reserved_bytes, reserved);
             assert_eq!(hub.guests[0].inbox.len(), 2001);
-            let first = hub.drain_packets(ctx);
+            let first = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
             assert_eq!(
                 provider.stats().reserved_bytes,
                 reserved,
@@ -320,7 +319,7 @@ fn large_private_raw_and_thousands_of_tiny_records_use_byte_credit_not_wire_caps
             drop(first);
             let mut callbacks = 1;
             while hub.packets_paused() {
-                let events = hub.drain_packets(ctx);
+                let events = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
                 callbacks += events
                     .iter()
                     .filter(|e| matches!(e, HostEvent::RawPayload(_)))
@@ -341,17 +340,19 @@ fn large_private_raw_and_thousands_of_tiny_records_use_byte_credit_not_wire_caps
 #[test]
 fn raw_disconnect_rejects_later_input_before_left_notification_is_polled() {
     crate::raw_payloads::test_support::with_peer(|transport| {
-        let (mut hub, _out) = raw_hub(transport.clone());
+        let (mut hub, _out, mut slab) = raw_hub(transport.clone());
         let provider = hub.lan.shared.events.clone();
         publish_packet(&hub, rotation(10.0));
         publish_raw(&hub, vec![1]);
         publish_packet(&hub, rotation(30.0));
         publish_packet(&hub, S::Punch(sunrise_protocol::packets::Empty));
-        with_input_context(|ctx| {
-            drop(hub.poll(ctx));
-            let first = hub.drain_packets(ctx);
+        let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+        with_input_context_in(level, |ctx| {
+            drop(hub.poll(ctx, &mut slab));
+            hub.begin_ingress();
+            let first = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
             assert!(hub.packets_paused());
-            assert_eq!(hub.guests[0].yaw, 10.0);
+            assert_eq!(view_of(&hub, &slab, 0).yaw, 10.0);
             let mut disconnected = false;
             for event in first {
                 if let HostEvent::RawPayload(delivery) = event {
@@ -370,7 +371,7 @@ fn raw_disconnect_rejects_later_input_before_left_notification_is_polled() {
             );
             assert_eq!(hub.guests[0].inbox.len(), 2);
             assert!(provider.stats().reserved_bytes > 0);
-            let resumed = hub.drain_packets(ctx);
+            let resumed = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
             assert!(
                 !resumed.iter().any(|event| matches!(
                     event,
@@ -379,7 +380,11 @@ fn raw_disconnect_rejects_later_input_before_left_notification_is_polled() {
             );
             drop(resumed);
             assert!(!hub.packets_paused());
-            assert_eq!(hub.guests[0].yaw, 10.0, "later movement must not apply");
+            assert_eq!(
+                view_of(&hub, &slab, 0).yaw,
+                10.0,
+                "later movement must not apply"
+            );
             assert!(hub.guests[0].inbox.is_empty());
             assert_eq!(
                 provider.stats().reserved_bytes,
@@ -394,7 +399,7 @@ fn raw_disconnect_rejects_later_input_before_left_notification_is_polled() {
 fn raw_never_overtakes_deferred_movement_and_cannot_reset_its_next_tick_deferral() {
     for raw_before_move in [false, true] {
         crate::raw_payloads::test_support::with_peer(|transport| {
-            let (mut hub, _out) = raw_hub(transport);
+            let (mut hub, _out, mut slab) = raw_hub(transport);
             publish_packet(&hub, S::Attack(play::Attack { id: 7 }));
             publish_packet(&hub, S::Punch(sunrise_protocol::packets::Empty));
             if raw_before_move {
@@ -404,11 +409,14 @@ fn raw_never_overtakes_deferred_movement_and_cannot_reset_its_next_tick_deferral
             if !raw_before_move {
                 publish_raw(&hub, vec![1]);
             }
-            with_input_context(|ctx| {
-                drop(hub.poll(ctx));
-                let first = hub.drain_packets(ctx);
+            let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+            with_input_context_in(level, |ctx| {
+                drop(hub.poll(ctx, &mut slab));
+                hub.begin_ingress();
+                let first = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
                 assert_eq!(
-                    hub.guests[0].yaw, 0.0,
+                    view_of(&hub, &slab, 0).yaw,
+                    0.0,
                     "action must defer subsequent movement"
                 );
                 assert!(first.iter().any(|e| matches!(e, HostEvent::Packet(_, packet) if matches!(&**packet, S::Attack(_)))));
@@ -424,18 +432,20 @@ fn raw_never_overtakes_deferred_movement_and_cannot_reset_its_next_tick_deferral
                 drop(first);
                 if raw_before_move {
                     assert!(hub.packets_paused());
-                    drop(hub.drain_packets(ctx));
+                    drop(hub.drain_packets(ctx, &mut slab, &RidingGraph::new()));
                     assert_eq!(
-                        hub.guests[0].yaw, 0.0,
+                        view_of(&hub, &slab, 0).yaw,
+                        0.0,
                         "raw resume must retain the action's next-tick movement hold"
                     );
                 }
                 assert!(!hub.packets_paused());
                 assert!(!hub.guests[0].inbox.is_empty());
                 // Only the next receiving/tick turn may apply the deferred move.
-                drop(hub.poll(ctx));
-                let second = hub.drain_packets(ctx);
-                assert_eq!(hub.guests[0].yaw, 10.0);
+                drop(hub.poll(ctx, &mut slab));
+                hub.begin_ingress();
+                let second = hub.drain_packets(ctx, &mut slab, &RidingGraph::new());
+                assert_eq!(view_of(&hub, &slab, 0).yaw, 10.0);
                 assert_eq!(
                     second
                         .iter()
@@ -445,7 +455,7 @@ fn raw_never_overtakes_deferred_movement_and_cannot_reset_its_next_tick_deferral
                 );
                 drop(second);
                 if hub.packets_paused() {
-                    drop(hub.drain_packets(ctx));
+                    drop(hub.drain_packets(ctx, &mut slab, &RidingGraph::new()));
                 }
                 assert!(!hub.packets_paused());
                 assert!(hub.guests[0].inbox.is_empty());

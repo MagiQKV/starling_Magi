@@ -7,15 +7,17 @@ impl crate::game::ServerGame<'_> {
     /// stack data and `Block.setPlacedBy` companions exist, before consumption.
     pub(in crate::game) fn native_on_block_placed_by(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         call: super::fire::OnBlockPlacedByCall<'_>,
     ) {
-        self.fire_on_block_placed_by(call);
+        self.fire_on_block_placed_by(lp, call);
     }
 
     /// Dispatch only for this stack's subscribers, without converting an
     /// unobserved stack or constructing a placement event.
     pub(in crate::game) fn block_item_placed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &ItemStack,
         placer: Option<mod_api::PlayerRef>,
         ctx: &PlacementContext,
@@ -23,12 +25,12 @@ impl crate::game::ServerGame<'_> {
         if !mod_api::__private::item_listens(mod_api::HookId::OnBlockPlacedBy, &stack.item) {
             return;
         }
-        let Some(level) = self.level(self.common.dim.id()) else {
+        let Some(level) = self.level(lp, lp.common.lv.dim().id()) else {
             return;
         };
         // setPlacedBy (for example a jukebox) can change the state again.
         let pos = ctx.pos;
-        let state = self.common.world.block(pos.x, pos.y, pos.z);
+        let state = lp.common.lv.world.block(pos.x, pos.y, pos.z);
         let face = match ctx.face {
             Direction::Down => mod_api::BlockFace::Down,
             Direction::Up => mod_api::BlockFace::Up,
@@ -37,15 +39,18 @@ impl crate::game::ServerGame<'_> {
             Direction::West => mod_api::BlockFace::West,
             Direction::East => mod_api::BlockFace::East,
         };
-        self.native_on_block_placed_by(super::fire::OnBlockPlacedByCall {
-            stack,
-            placer,
-            level,
-            pos: [pos.x, pos.y, pos.z],
-            state,
-            face,
-            click: [ctx.hit.x, ctx.hit.y, ctx.hit.z],
-        });
+        self.native_on_block_placed_by(
+            lp,
+            super::fire::OnBlockPlacedByCall {
+                stack,
+                placer,
+                level,
+                pos: [pos.x, pos.y, pos.z],
+                state,
+                face,
+                click: [ctx.hit.x, ctx.hit.y, ctx.hit.z],
+            },
+        );
     }
 }
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;

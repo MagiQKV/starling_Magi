@@ -63,8 +63,8 @@ pub enum StructureTemplateError {
     Stale,
     /// The operation is unavailable on this side, phase, host, or missing structure resources.
     Unavailable,
-    /// A parked level cannot place a template while a Host transaction is open.
-    InTransaction,
+    /// An open transaction or unsettled state blocks placing a template, which cannot be rolled back.
+    Unsettled,
     /// The template identifier does not parse or contains a `.` or `..` path segment.
     InvalidId,
     /// No structure template with this identifier exists in the world or data packs.

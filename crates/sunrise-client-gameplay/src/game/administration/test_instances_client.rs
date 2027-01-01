@@ -24,6 +24,7 @@ impl ClientGame<'_> {
     /// everything (`see_through`).
     pub(in crate::game::client_side) fn test_instance_marker_geometry(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         camera: glam::DVec3,
         out: &mut Vec<Vertex>,
         see_through: &mut super::text_displays::SeeThroughCollector,
@@ -43,7 +44,7 @@ impl ClientGame<'_> {
             .collect();
         let render_distance = self.effective_render_distance();
         // Test instance blocks show a box: `boxes` lists them without a scan of every block entity.
-        for (pos, entity) in self.common.world.block_entities.boxes() {
+        for (pos, entity) in lp.common.lv.world.block_entities.boxes() {
             let BlockEntity::TestInstanceBlock(b) = entity else {
                 continue;
             };
@@ -92,6 +93,7 @@ impl ClientGame<'_> {
             let o = glam::DVec3::from_array(text_at) - camera;
             let st_start = see_through.start();
             patches.extend(self.name_tag_quads(
+                lp,
                 o,
                 &[(Text::literal(text), 0.0)],
                 0xFF,

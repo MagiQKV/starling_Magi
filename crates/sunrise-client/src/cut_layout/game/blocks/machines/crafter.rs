@@ -33,42 +33,49 @@ pub(crate) mod part_remainder_tests {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         mod_platform::testing::with_mods(mods, || {
             sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                sunrise_gameplay::game::native_entity_refs::tests::resolve_parts(game).unwrap();
-                let state = game
-                    .block_state_id("minecraft:crafter[orientation=north_up]")
-                    .unwrap();
-                let pos = BlockPos::new(0, 100, 0);
-                let grid = [
-                    "milk_bucket",
-                    "milk_bucket",
-                    "milk_bucket",
-                    "sugar",
-                    "egg",
-                    "sugar",
-                    "wheat",
-                    "wheat",
-                    "wheat",
-                ];
-                let mut crafter = Crafter::default();
-                for (slot, item) in crafter.items.iter_mut().zip(grid) {
-                    *slot = Some(ItemStack::new(&format!("minecraft:{item}"), 1));
-                }
-                game.world
-                    .block_entities
-                    .insert((0, 100, 0), BlockEntity::Crafter(crafter));
-                game.entities.dropped.clear();
-                game.crafter_dispense(pos, state).unwrap();
-                let output: Vec<_> = game
-                    .entities
-                    .dropped
-                    .iter()
-                    .map(|e| (e.stack.item.to_string(), e.stack.count))
-                    .collect();
-                assert_eq!(
-                    output,
-                    [("minecraft:cake".to_owned(), 1)],
-                    "the Part suppresses all three data-only buckets"
-                );
+                game.with_turn(|game, lp| {
+                    sunrise_gameplay::game::native_entity_refs::tests::resolve_parts(game, lp)
+                        .unwrap();
+                    let state = game
+                        .block_state_id("minecraft:crafter[orientation=north_up]")
+                        .unwrap();
+                    let pos = BlockPos::new(0, 100, 0);
+                    let grid = [
+                        "milk_bucket",
+                        "milk_bucket",
+                        "milk_bucket",
+                        "sugar",
+                        "egg",
+                        "sugar",
+                        "wheat",
+                        "wheat",
+                        "wheat",
+                    ];
+                    let mut crafter = Crafter::default();
+                    for (slot, item) in crafter.items.iter_mut().zip(grid) {
+                        *slot = Some(ItemStack::new(&format!("minecraft:{item}"), 1));
+                    }
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .insert((0, 100, 0), BlockEntity::Crafter(crafter));
+                    lp.common.lv.bodies.items = Default::default();
+                    game.crafter_dispense(lp, pos, state).unwrap();
+                    let output: Vec<_> = lp
+                        .common
+                        .lv
+                        .bodies
+                        .items
+                        .iter()
+                        .map(|(_, e)| (e.stack.item.to_string(), e.stack.count))
+                        .collect();
+                    assert_eq!(
+                        output,
+                        [("minecraft:cake".to_owned(), 1)],
+                        "the Part suppresses all three data-only buckets"
+                    );
+                });
             });
         });
     }

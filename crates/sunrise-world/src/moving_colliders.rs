@@ -12,7 +12,7 @@
 use crate::entity_obstruction::EntityIdentity;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     rc::Rc,
     sync::{Arc, OnceLock},
 };
@@ -42,7 +42,7 @@ pub struct Placed {
 #[derive(Default)]
 struct Index {
     placed: Vec<(Aabb, Placed)>,
-    cells: HashMap<[i32; 3], Vec<u32>>,
+    cells: sunrise_core::fast_hash::FxHashMap<[i32; 3], Vec<u32>>, // LOOKUP
     big: Vec<u32>,
     /// The box holding every collider.
     all: Option<Aabb>,
@@ -285,6 +285,7 @@ fn visit_scene(area: Aabb, mover: u64, mut f: impl FnMut(u32, &OrientedCollider)
         && let Some(history) = HISTORY.with(|cell| cell.borrow().clone())
     {
         let history = history.borrow();
+        // ORDER-FREE: sorted keys
         for (&id, tracked) in &history.tracked {
             if !tracked.swept.is_some_and(|swept| swept.intersects(area))
                 || (mover != 0 && tracked.exempt.iter().any(|id| u64::from(*id) == mover))
@@ -390,7 +391,7 @@ struct Tracked {
 pub struct History {
     now: u64,
     /// By entity id, so a walk over them is in id order.
-    tracked: BTreeMap<u32, Tracked>,
+    tracked: BTreeMap<u32, Tracked>, // LOOKUP
 }
 
 impl History {
@@ -421,8 +422,9 @@ impl History {
             }
         }
         if self.tracked.len() != placed.len() {
-            let ids: std::collections::HashSet<u32> = placed.placed().map(|p| p.id).collect();
-            self.tracked.retain(|id, _| ids.contains(id));
+            let ids: sunrise_core::fast_hash::FxHashSet<u32> = // LOOKUP
+                placed.placed().map(|p| p.id).collect();
+            self.tracked.retain(|id, _| ids.contains(id)); // ORDER-FREE: retain is order-free
         }
     }
 
@@ -443,6 +445,7 @@ impl History {
     /// Calls `f` with each collider that has been in `area` at some tick of the log, in entity
     /// id order, until it answers true.
     pub fn near(&self, area: Aabb, mut f: impl FnMut(u32) -> bool) {
+        // ORDER-FREE: sorted keys
         for (id, tracked) in &self.tracked {
             if tracked.swept.is_some_and(|s| s.intersects(area)) && f(*id) {
                 return;

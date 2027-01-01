@@ -9,6 +9,7 @@ impl crate::game::ClientGame<'_> {
     /// None when a listener canceled, for another player, and from inside an `anvil_update` listener.
     pub(in crate::game) fn player_anvil_update(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         player: mod_api::PlayerRef,
         pos: [i32; 3],
         inputs: &mod_api::item::menu::AnvilUpdateInputs<'_>,
@@ -16,7 +17,7 @@ impl crate::game::ClientGame<'_> {
         if anvil_update_dispatch_running() || self.local_player() != Some(player) {
             return None;
         }
-        let entity = i32::try_from(player.entity().id()).ok()?;
-        run_player_anvil_update(self, player, entity, pos, inputs)
+        let entity = i32::try_from(self.client_player_body(player)?.id().get()).ok()?;
+        run_player_anvil_update(lp, self, player, entity, pos, inputs)
     }
 }

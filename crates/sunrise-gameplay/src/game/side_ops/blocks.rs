@@ -3,37 +3,51 @@ impl SideOps for crate::game::server_side::ServerState {
     type Game<'g> = crate::game::ServerGame<'g>;
 
     fn side_encode_live_block_entity(
+        lp: &crate::game::server_side::ServerTurn,
         game: &Self::Game<'_>,
         key: (i32, i32, i32),
         entity: &BlockEntity,
         block: &str,
     ) -> Tag {
-        game.server_encode_live_block_entity(key, entity, block)
+        game.server_encode_live_block_entity(lp, key, entity, block)
     }
-    fn side_station_changed(game: &mut Self::Game<'_>) {
-        game.server_station_changed()
+    fn side_station_changed(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+    ) {
+        game.server_station_changed(lp)
     }
     fn side_combiner_take_effects(
+        lp: &mut crate::game::server_side::ServerTurn,
         game: &mut Self::Game<'_>,
         kind: stations_common::Kind,
         pos: [i32; 3],
         level_change: i32,
     ) -> bool {
-        game.server_combiner_take_effects(kind, pos, level_change)
+        game.server_combiner_take_effects(lp, kind, pos, level_change)
     }
     fn side_move_local_player(
+        lp: &mut crate::game::server_side::ServerTurn,
         game: &mut Self::Game<'_>,
         mover: MoverType,
         movement: Vec3,
         auto_jump: bool,
     ) -> Result<Option<Vec3>> {
-        game.server_move_local_player(mover, movement, auto_jump)
+        game.server_move_local_player(lp, mover, movement, auto_jump)
     }
-    fn side_push_piston_entities(game: &mut Self::Game<'_>, pushes: Vec<piston_push::Push>) {
-        game.server_push_piston_entities(pushes)
+    fn side_push_piston_entities(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        pushes: Vec<piston_push::Push>,
+    ) {
+        game.server_push_piston_entities(lp, pushes)
     }
-    fn side_carry_pass(game: &mut Self::Game<'_>, start: &Prepared) {
-        game.server_carry_pass(start)
+    fn side_carry_pass(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        start: &Prepared,
+    ) {
+        game.server_carry_pass(lp, start)
     }
 }
 use sunrise_core::geometry::Vec3;

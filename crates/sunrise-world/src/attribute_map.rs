@@ -66,9 +66,9 @@ pub trait QueryWorld<H, I> {
 /// never inserted into `instances`.
 #[derive(Clone)]
 pub struct AttributeMap<H, I> {
-    pub instances: ObjectOpenMap<H, I>,
-    pub updates: ObjectOpenSet<I>,
-    pub sync: ObjectOpenSet<I>,
+    pub instances: ObjectOpenMap<H, I>, // ORDER: AttributeMap.attributes
+    pub updates: ObjectOpenSet<I>,      // ORDER: AttributeMap.attributesToUpdate
+    pub sync: ObjectOpenSet<I>,         // ORDER: AttributeMap.attributesToSync
 }
 impl<H, I> Default for AttributeMap<H, I> {
     fn default() -> Self {

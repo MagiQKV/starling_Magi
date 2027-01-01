@@ -12,6 +12,7 @@ use sunrise_client::hud::{HudBatch, rgba};
 use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::mobs::{Mob, Species, llama, nautilus};
+use sunrise_sim::store::{base::EntityBase, key::EntityKey};
 
 /// `AbstractChestedHorse.INV_CHEST_COUNT`.
 pub(in crate::game) const CHEST_SIZE: usize = 15;
@@ -50,27 +51,42 @@ impl crate::game::ClientGame<'_> {
     pub(in crate::game::client_side) fn mount_active(&self) -> bool {
         self.client.screen == Screen::Inventory && self.client.mount_menu.open.is_some()
     }
-    pub(in crate::game::client_side) fn mount_mob_index(&self, id: u32) -> Option<usize> {
-        self.common
-            .entities
-            .mobs
-            .iter()
-            .position(|m| m.core.id == id)
+    pub(in crate::game::client_side) fn mount_mob_key(
+        &self,
+        lp: &crate::game::ClientTurn,
+        id: u32,
+    ) -> Option<EntityKey> {
+        let key = self.client.replicas.key_by_wire_i32(id as i32)?;
+        lp.common.lv.bodies.mobs.contains(key).then_some(key)
     }
-    /// `AbstractHorse.openCustomInventoryScreen` for a tamed adult mount.
-    pub fn open_mount_menu(&mut self, index: usize) {
-        let m = &self.common.entities.mobs[index];
+    /// `AbstractHorse.openCustomInventoryScreen` for a tamed adult mount; `tags` is the mount's level's tag generation.
+    pub fn open_mount_menu(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: EntityKey,
+        tags: &sunrise_game_data::tags::TagGeneration,
+    ) {
+        let Some(m) = lp.common.lv.bodies.mobs.get(key) else {
+            return;
+        };
+        let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)
+        else {
+            return;
+        };
+        let Some(wire) = self.client.replicas.wire_of_key(key) else {
+            return;
+        };
         let species = m.species();
         if !has_mount_menu(species) {
             return;
         }
         let mut items = m.extra.items.clone();
         items.resize(CHEST_SIZE, None);
-        let show_armor = shows_body(species);
+        let show_armor = shows_body(tags, species);
         self.client.mount_menu.open = Some(Open {
-            mob: m.core.id,
+            mob: wire.get(),
             species,
-            columns: mount_columns(m),
+            columns: mount_columns(m, synced),
             saddle: m.saddle_item(),
             armor: show_armor
                 .then(|| m.equipment_stacks()[6].clone())
@@ -79,17 +95,22 @@ impl crate::game::ClientGame<'_> {
             show_saddle: shows_saddle(species),
             show_armor,
         });
-        self.show_mount_menu();
+        self.show_mount_menu(lp);
     }
     /// Open the screen for the server's already installed mount window. Its
     /// equipment and chest stacks arrive in the menu's content packets.
     pub(in crate::game::client_side) fn open_remote_mount_menu(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         entity: u32,
         species: Species,
         items: Vec<Option<ItemStack>>,
-    ) {
+    ) -> sunrise_game_data::Result<()> {
+        let Some(tags) = self.client.remote.as_ref().and_then(|r| r.tag_generation()) else {
+            return self.refuse_remote_input(lp, "the mount menu opened before the server's tags");
+        };
         let columns = items.len() / 3;
+        let show_armor = shows_body(tags, species);
         self.client.mount_menu.open = Some(Open {
             mob: entity,
             species,
@@ -98,40 +119,46 @@ impl crate::game::ClientGame<'_> {
             armor: None,
             items,
             show_saddle: shows_saddle(species),
-            show_armor: shows_body(species),
+            show_armor,
         });
-        self.show_mount_menu();
+        self.show_mount_menu(lp);
+        Ok(())
     }
-    pub(in crate::game::client_side) fn show_mount_menu(&mut self) {
+    pub(in crate::game::client_side) fn show_mount_menu(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if self.common.is_logical_server() {
-            self.common.carried = None;
+            lp.common.pl.carried = None;
         }
-        self.clear_station_client();
-        self.common.container = None;
-        self.common.craft_size = 2;
-        self.set_screen(Screen::Inventory);
-        self.capture(false);
+        self.clear_station_client(lp);
+        lp.common.pl.container = None;
+        lp.common.pl.craft_size = 2;
+        self.set_screen(lp, Screen::Inventory);
+        self.capture(lp, false);
     }
     /// Riding a mount that has a horse inventory (`HasCustomInventoryScreen`).
-    pub(in crate::game::client_side) fn riding_mount_with_menu(&self) -> bool {
-        self.common
-            .riding
-            .and_then(|id| self.mount_mob_index(id))
-            .is_some_and(|i| has_mount_menu(self.common.entities.mobs[i].species()))
+    pub(in crate::game::client_side) fn riding_mount_with_menu(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> bool {
+        self.local_vehicle()
+            .and_then(|id| self.mount_mob_key(lp, id))
+            .and_then(|key| lp.common.lv.bodies.mobs.get(key))
+            .is_some_and(|m| has_mount_menu(m.species()))
     }
     /// A server closed its window: the screen's copy goes.
     pub(in crate::game::client_side) fn mount_menu_reset(&mut self) {
         self.client.mount_menu.open = None;
     }
     /// The entity type of the open mount menu's mount (`minecraft:horse`).
-    pub(in crate::game::client_side) fn mount_menu_entity(&self) -> Option<String> {
+    pub(in crate::game::client_side) fn mount_menu_entity(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<String> {
         let open = self.client.mount_menu.open.as_ref()?;
-        let m = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == open.mob)?;
+        let key = self.mount_mob_key(lp, open.mob)?;
+        let m = lp.common.lv.bodies.mobs.get(key)?;
         Some(m.kind.id.to_string())
     }
     /// The chest columns of the open mount menu (the server's window's).
@@ -144,7 +171,7 @@ impl crate::game::ClientGame<'_> {
     /// `Player.isWithinEntityInteractionRange(mount, 4.0)`: 7 blocks away, 9
     /// in creative).
     #[allow(dead_code)]
-    pub fn tick_mount_menu(&mut self) {
+    pub fn tick_mount_menu(&mut self, lp: &mut crate::game::ClientTurn) {
         // A server's menu ends when the server closes it.
         if self.client.remote.is_some() {
             return;
@@ -153,20 +180,23 @@ impl crate::game::ClientGame<'_> {
             return;
         };
         let mob = open.mob;
-        let mount = self.mount_mob_index(mob).map(|i| {
-            (
-                self.common.entities.mobs[i].alive(),
-                self.common.entities.mobs[i].bounds(),
-            )
+        let mount = self.mount_mob_key(lp, mob).and_then(|key| {
+            let base = *self.client.replica_store.view().base(key)?;
+            let m = lp.common.lv.bodies.mobs.get(key)?;
+            let synced = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)?;
+            Some((synced.alive(), m.bounds(&base)))
         });
         let valid = match mount {
-            Some((true, bounds)) => self.common.within_entity_interaction_range(&bounds, 4.0),
+            Some((true, bounds)) => {
+                self.common
+                    .within_entity_interaction_range(&mut lp.common, &bounds, 4.0)
+            }
             _ => false,
         };
         if !valid {
-            self.close_container_client();
-            self.set_screen(Screen::Playing);
-            self.capture(true);
+            self.close_container_client(lp);
+            self.set_screen(lp, Screen::Playing);
+            self.capture(lp, true);
         }
     }
     /// Closing the screen clears the client's open mount menu copy.
@@ -273,7 +303,11 @@ impl crate::game::ClientGame<'_> {
         }
     }
     /// A click in the mount menu before the generic handling.
-    pub(in crate::game::client_side) fn mount_click(&mut self, right: bool) -> bool {
+    pub(in crate::game::client_side) fn mount_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        right: bool,
+    ) -> bool {
         // A server's menu: the click goes out like any container click.
         if !self.mount_active() || self.client.remote.is_some() {
             return false;
@@ -281,15 +315,17 @@ impl crate::game::ClientGame<'_> {
         let Some(r) = self.client.renderer.0.as_ref() else {
             return true;
         };
-        let batch = self.interface_batch([r.config.width, r.config.height]);
-        let Some(slot) = self.slot_at(&batch, self.client.cursor.0, self.client.cursor.1) else {
+        let frame = self.gui_frame_for([r.config.width, r.config.height]);
+        let Some(slot) =
+            self.slot_at_in(lp, frame.size(), self.client.cursor.0, self.client.cursor.1)
+        else {
             return true;
         };
         let shift = self.has_shift_down();
         if shift {
-            self.mount_quick_move(slot);
+            self.mount_quick_move(lp, slot);
         } else if slot >= SADDLE {
-            self.click_filtered(slot, right);
+            self.click_filtered(lp, slot, right);
         } else {
             return false;
         }
@@ -300,29 +336,33 @@ impl crate::game::ClientGame<'_> {
         (9..36).chain(0..9).collect()
     }
     /// `AbstractMountInventoryMenu.quickMoveStack`.
-    pub(in crate::game::client_side) fn mount_quick_move(&mut self, slot: usize) {
+    pub(in crate::game::client_side) fn mount_quick_move(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        slot: usize,
+    ) {
         let Some(open) = self.client.mount_menu.open.as_ref() else {
             return;
         };
         let (columns, show_saddle, show_armor) = (open.columns, open.show_saddle, open.show_armor);
-        let Some(mut stack) = self.slot_mut(slot).take() else {
+        let Some(mut stack) = self.slot_mut(lp, slot).take() else {
             return;
         };
         if slot >= SADDLE {
             let player = Self::mount_player_slots();
-            self.move_to(&mut stack, &player, true);
+            self.move_to(lp, &mut stack, &player, true);
         } else {
             let armor_free = self.mount_slot_mut(ARMOR).is_none();
             let saddle_free = self.mount_slot_mut(SADDLE).is_none();
             let armor_ok = show_armor && self.mount_slot_rules(ARMOR, &stack).0 && armor_free;
             let saddle_ok = show_saddle && self.mount_slot_rules(SADDLE, &stack).0 && saddle_free;
             if armor_ok {
-                self.move_to(&mut stack, &[ARMOR], false);
+                self.move_to(lp, &mut stack, &[ARMOR], false);
             } else if saddle_ok {
-                self.move_to(&mut stack, &[SADDLE], false);
+                self.move_to(lp, &mut stack, &[SADDLE], false);
             } else {
                 let chest: Vec<usize> = (0..columns * 3).map(|i| CHEST + i).collect();
-                let moved = columns > 0 && self.move_to(&mut stack, &chest, false);
+                let moved = columns > 0 && self.move_to(lp, &mut stack, &chest, false);
                 if !moved {
                     // Between the hotbar and the main inventory.
                     let other: Vec<usize> = if slot < 9 {
@@ -330,17 +370,18 @@ impl crate::game::ClientGame<'_> {
                     } else {
                         (0..9).collect()
                     };
-                    self.move_to(&mut stack, &other, false);
+                    self.move_to(lp, &mut stack, &other, false);
                 }
             }
         }
         if stack.count > 0 {
-            *self.slot_mut(slot) = Some(stack);
+            *self.slot_mut(lp, slot) = Some(stack);
         }
     }
     /// `HorseInventoryScreen`'s background, slot frames and the mount.
     pub(in crate::game::client_side) fn draw_mount_background(
         &self,
+        lp: &mut crate::game::ClientTurn,
         batch: &mut HudBatch,
         ox: f32,
         oy: f32,
@@ -357,23 +398,54 @@ impl crate::game::ClientGame<'_> {
         };
         batch.sprite_region(atlas, background, [ox, oy, 176.0, 166.0], 256.0, 256.0);
         if open.columns > 0 {
-            batch.sprite_region(
+            batch.sprite_sub(
                 atlas,
                 "container/horse/chest_slots",
-                [ox + 79.0, oy + 17.0, open.columns as f32 * 18.0, 54.0],
-                90.0,
-                54.0,
+                [90.0, 54.0],
+                [0.0, 0.0, open.columns as f32 * 18.0, 54.0],
+                [ox + 79.0, oy + 17.0],
             );
         }
         if open.show_saddle {
-            batch.sprite(atlas, "container/slot", ox + 7.0, oy + 17.0);
+            sunrise_client::ui::nine_slice(
+                batch,
+                atlas,
+                "container/slot",
+                ox + 7.0,
+                oy + 17.0,
+                18.0,
+                18.0,
+                u32::MAX,
+            );
         }
         if open.show_armor {
-            batch.sprite(atlas, "container/slot", ox + 7.0, oy + 35.0);
+            sunrise_client::ui::nine_slice(
+                batch,
+                atlas,
+                "container/slot",
+                ox + 7.0,
+                oy + 35.0,
+                18.0,
+                18.0,
+                u32::MAX,
+            );
         }
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         if open.show_saddle && open.saddle.is_none() {
-            batch.sprite(atlas, "container/slot/saddle", ox + 8.0, oy + 18.0);
+            sunrise_client::ui::nine_slice(
+                batch,
+                atlas,
+                "container/slot/saddle",
+                ox + 8.0,
+                oy + 18.0,
+                16.0,
+                16.0,
+                u32::MAX,
+            );
         }
         if open.show_armor && open.armor.is_none() {
             let sprite = if llama::is_llama(open.species) {
@@ -383,39 +455,47 @@ impl crate::game::ClientGame<'_> {
             } else {
                 "container/slot/horse_armor"
             };
-            batch.sprite(atlas, sprite, ox + 8.0, oy + 36.0);
+            sunrise_client::ui::nine_slice(
+                batch,
+                atlas,
+                sprite,
+                ox + 8.0,
+                oy + 36.0,
+                16.0,
+                16.0,
+                u32::MAX,
+            );
         }
         let grey = rgba(64, 64, 64, 255);
-        let title = match self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == open.mob)
-        {
-            Some(m) => m.custom_name.clone().unwrap_or_else(|| {
-                let key = format!(
-                    "entity.minecraft.{}",
-                    m.kind.id.trim_start_matches("minecraft:")
-                );
-                self.translate_with_fallback(&key, &key)
-            }),
+        let key = self.mount_mob_key(lp, open.mob);
+        let mob = key.and_then(|key| lp.common.lv.bodies.mobs.get(key));
+        let synced =
+            key.and_then(|key| sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key));
+        let title = match mob {
+            Some(m) => match synced.and_then(|synced| synced.custom_name()) {
+                Some(name) => sunrise_sim::entity_nbt::name_text(name).plain(),
+                None => {
+                    let key = format!(
+                        "entity.minecraft.{}",
+                        m.kind.id.trim_start_matches("minecraft:")
+                    );
+                    self.translate_with_fallback(&key, &key)
+                }
+            },
             None => String::new(),
         };
         super::screen_info::name_container(|| title.clone());
         batch.text(atlas, &title, ox + 8.0, oy + 6.0, grey, false);
         let inventory = self.translate_with_fallback("container.inventory", "Inventory");
         batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
-        if let Some(m) = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == open.mob)
-        {
+        let base = key.and_then(|key| self.client.replica_store.base(key));
+        if let (Some(m), Some(base), Some(synced)) = (mob, base, synced) {
             self.draw_mob_preview(
+                lp,
                 batch,
                 m,
+                base,
+                synced,
                 ox + 26.0,
                 oy + 18.0,
                 ox + 78.0,
@@ -430,8 +510,11 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game::client_side) fn draw_mob_preview(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         mob: &Mob,
+        base: &EntityBase,
+        synced: sunrise_sim::mobs::MobSyncedRef<'_>,
         x0: f32,
         y0: f32,
         x1: f32,
@@ -446,31 +529,46 @@ impl crate::game::ClientGame<'_> {
         } else {
             self.client.cursor
         };
-        let x_angle = ((cx - cursor.0) / 40.0).atan();
-        let y_angle = ((cy - cursor.1) / 40.0).atan();
+        let x_angle = sunrise_core::jmath::atan(f64::from((cx - cursor.0) / 40.0)) as f32;
+        let y_angle = sunrise_core::jmath::atan(f64::from((cy - cursor.1) / 40.0)) as f32;
+        let at = base.position();
         let mut m = mob.clone();
-        m.previous = m.core.position;
         m.body_yaw = 180.0 + x_angle * 20.0;
-        m.previous_body_yaw = m.body_yaw;
         m.head_yaw = m.body_yaw + x_angle * 20.0;
-        m.previous_head_yaw = m.head_yaw;
-        m.head_pitch = -y_angle * 20.0;
-        m.previous_head_pitch = m.head_pitch;
+        let mut posed = *base;
+        posed.pitch = -y_angle * 20.0;
+        // The preview's own previous-tick pose: held still where it is drawn.
+        let old = sunrise_sim::mobs::OldLiving {
+            pos: at,
+            yaw: posed.yaw,
+            pitch: posed.pitch,
+            head_yaw: m.head_yaw,
+            body_yaw: m.body_yaw,
+        };
         m.hurt_time = 0;
         m.death_time = 0;
-        let camera = glam::DVec3::new(m.core.position.x, m.core.position.y, m.core.position.z);
+        let camera = glam::DVec3::new(at.x, at.y, at.z);
         let atlas = &self.client.gui.atlas;
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         let mut verts = Vec::new();
+        let data = super::humanoid_setup_anim::HiddenLayersData {
+            game: self,
+            hidden_layers: super::stock_layer_mask::StockLayerMask::EMPTY,
+            lp,
+            offset: sunrise_client::mobs::render::sample_render_offset(&m, &posed, 1.0),
+        };
         // A screen preview: custom entity model animations see is_in_gui = 1.
         sunrise_client::mobs::cem_anim::in_gui(|| {
             sunrise_client::mobs::render::render_with(
                 &m,
+                &posed,
+                old,
+                synced,
                 1.0,
                 camera,
                 &lookup,
                 240 | 240 << 8,
-                self,
+                &data,
                 &[],
                 &mut verts,
             );
@@ -480,7 +578,9 @@ impl crate::game::ClientGame<'_> {
             * glam::Mat4::from_scale(glam::Vec3::new(size, size, -size))
             * glam::Mat4::from_translation(glam::Vec3::new(0.0, height / 2.0 + offset_y, 0.0))
             * glam::Mat4::from_rotation_z(std::f32::consts::PI)
-            * glam::Mat4::from_rotation_x((y_angle * 20.0).to_radians());
+            * glam::Mat4::from_rotation_x(
+                y_angle * 20.0 * sunrise_core::geometry::trig::DEG_TO_RAD,
+            );
         let mut quads: Vec<(f32, [[f32; 2]; 4], [[f32; 2]; 4], u32)> = Vec::new();
         for q in verts.as_chunks::<4>().0 {
             let p: [glam::Vec3; 4] =
@@ -575,10 +675,39 @@ pub(in crate::game) mod tests {
         assert!(!fits(Species::Llama, "minecraft:iron_horse_armor"));
     }
 
+    fn horse_armor_tags(wearers: &[&str]) -> sunrise_game_data::tags::TagGeneration {
+        use sunrise_core::identifier::Identifier;
+        use sunrise_game_data::tags::{RegistrySource, TagGeneration, TagSources};
+        use sunrise_world::rows::RowRegistry;
+        let id = |text: &str| Identifier::parse(text).unwrap();
+        let sources = TagSources {
+            entity_type: RegistrySource {
+                ids: wearers.iter().map(|name| id(name)).collect(),
+                tags: vec![(
+                    id("minecraft:can_wear_horse_armor"),
+                    wearers.iter().map(|name| id(name)).collect(),
+                )],
+            },
+            entity_keys: wearers
+                .iter()
+                .map(|name| {
+                    let key = mod_api::__private::entity_types::vanilla_key(name).unwrap();
+                    (key, id(name))
+                })
+                .collect(),
+            ..TagSources::default()
+        };
+        let rows = wearers.iter().enumerate();
+        let rows = rows.map(|(row, name)| (RowRegistry::ENTITY_TYPE, *name, row as u32));
+        TagGeneration::bind_with_rows(rows, &sources)
+    }
+
     #[test]
     fn llamas_wear_no_saddle() {
-        assert!(shows_body(Species::TraderLlama));
+        let tags = horse_armor_tags(&["minecraft:horse"]);
+        assert!(shows_body(&tags, Species::TraderLlama));
+        assert!(shows_body(&tags, Species::Horse));
         assert!(!shows_saddle(Species::Llama));
-        assert!(shows_saddle(Species::Donkey) && !shows_body(Species::Donkey));
+        assert!(shows_saddle(Species::Donkey) && !shows_body(&tags, Species::Donkey));
     }
 }

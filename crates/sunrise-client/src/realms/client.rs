@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use sunrise_core::version;
+use sunrise_core::{fast_hash::FxHashMap, java_string, version};
 
 /// `RealmsClient.Environment.PRODUCTION`'s base URL.
 pub const DEFAULT_REALMS_HOST: &str = "https://pc.realms.minecraft.net";
@@ -81,7 +81,7 @@ pub struct RealmServer {
     pub players: Vec<PlayerInfo>,
     /// The world slots by id: only in the detail answer too (`RealmsServer.slots`).
     #[serde(default = "empty_slots", deserialize_with = "slots")]
-    pub slots: std::collections::HashMap<i32, RealmSlot>,
+    pub slots: FxHashMap<i32, RealmSlot>, // LOOKUP
     /// The settings tab's region preference (`RealmsServer.regionSelectionPreference`).
     #[serde(default)]
     pub region_selection_preference: Option<RegionSelectionPreferenceDto>,
@@ -150,9 +150,8 @@ pub struct RealmSlot {
 /// `RealmsServer.finalizeSlots`: the JSON's `slots` list (`slotList`) by slot id, each slot's
 /// options a JSON string of their own (`RealmsSlot.RealmsWorldOptionsJsonAdapter`), and the
 /// world slots 1 to 3 it lacks empty (`RealmsSlot.defaults`).
-fn slots<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<std::collections::HashMap<i32, RealmSlot>, D::Error> {
+fn slots<'de, D: Deserializer<'de>>(d: D) -> Result<FxHashMap<i32, RealmSlot>, D::Error> {
+    // LOOKUP
     #[derive(Deserialize, Default)]
     #[serde(rename_all = "camelCase")]
     struct Raw {
@@ -184,7 +183,8 @@ fn slots<'de, D: Deserializer<'de>>(
 }
 
 /// `RealmsSlot.defaults` for world slots 1 to 3: empty, not hardcore.
-fn empty_slots() -> std::collections::HashMap<i32, RealmSlot> {
+fn empty_slots() -> FxHashMap<i32, RealmSlot> {
+    // LOOKUP
     (1..=3)
         .map(|slot_id| {
             let slot = RealmSlot {
@@ -824,7 +824,13 @@ impl WorldTemplateList {
             .map(|list| {
                 list.iter()
                     .filter_map(|template| {
-                        serde_json::from_value::<WorldTemplate>(template.clone()).ok()
+                        match serde_json::from_value::<WorldTemplate>(template.clone()) {
+                            Ok(template) => Some(template),
+                            Err(error) => {
+                                log::error!("Realms: could not parse a world template: {error}");
+                                None
+                            }
+                        }
                     })
                     .collect()
             })
@@ -857,10 +863,29 @@ fn option_string_or<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
     })
 }
 
-/// `JsonUtils.getUriNullable`: absent, null or an empty string is no link (the service
-/// sends `""` for a template without a publisher page or trailer).
+/// `JsonUtils.getUriNullable`: absent, null or `""` is no link, any other text must be a `URI.create` URI.
 fn uri_or<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(option_string_or(d)?.filter(|text| !text.is_empty()))
+    let Some(text) = option_string_or(d)?.filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    sunrise_core::java_uri::parse(&text).map_err(<D::Error as serde::de::Error>::custom)?;
+    Ok(Some(text))
+}
+
+/// `RealmsNews.parse`: a page or `newsLink` that does not read leaves no link and is logged.
+fn parse_news_link(json: &str) -> Option<String> {
+    #[derive(Deserialize, Default)]
+    struct News {
+        #[serde(rename = "newsLink", default, deserialize_with = "uri_or")]
+        news_link: Option<String>,
+    }
+    match serde_json::from_str::<News>(json) {
+        Ok(news) => news.news_link,
+        Err(error) => {
+            log::error!("Realms: could not parse the news: {error}");
+            None
+        }
+    }
 }
 
 /// `JsonUtils.getIntOr`: a number or the decimal text of one.
@@ -1095,7 +1120,6 @@ impl RealmsError {
     }
     /// `RealmsError.parse` of a non-2xx answer.
     fn from_answer(status: u16, body: &str, html: bool) -> Self {
-        let body = body.trim();
         let service = |code, reason, message| Self::Service {
             status,
             code,
@@ -1111,7 +1135,7 @@ impl RealmsError {
                 .find("<body>")
                 .zip(body.find("</body>"))
                 .filter(|(a, b)| b > a)
-                .map(|(a, b)| body[a + 6..b].trim().to_owned());
+                .map(|(a, b)| java_string::java_trim(&body[a + 6..b]).to_owned());
             return service(None, None, inner);
         }
         if let Ok(serde_json::Value::Object(o)) = serde_json::from_str::<serde_json::Value>(body) {
@@ -1235,7 +1259,7 @@ impl RealmsClient {
         if status == 503 || status == 277 {
             let pause = response
                 .header("Retry-After")
-                .and_then(|s| s.trim().parse().ok())
+                .and_then(|s| s.trim().parse().ok()) // java-string: HTTP header value, not Java text
                 .unwrap_or(5);
             return Err(RealmsError::Retry(pause));
         }
@@ -1597,14 +1621,7 @@ impl RealmsClient {
             self.request("GET", &self.url("mco/v1/news"), Duration::from_secs(10)),
             None,
         )?;
-        #[derive(Deserialize, Default)]
-        struct News {
-            #[serde(rename = "newsLink", default)]
-            news_link: Option<String>,
-        }
-        Ok(serde_json::from_str::<News>(&json)
-            .ok()
-            .and_then(|news| news.news_link))
+        Ok(parse_news_link(&json))
     }
 
     /// `RealmsClient.clientCompatible`: `GET mco/client/compatible`, whose text answer names
@@ -1748,7 +1765,7 @@ impl RealmsClient {
             };
             let retry_after = response
                 .header("Retry-After")
-                .and_then(|s| s.trim().parse::<u64>().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok()) // java-string: HTTP header value, not Java text
                 .unwrap_or(0);
             let status = response.status();
             let body = response.into_string().unwrap_or_default();
@@ -1794,7 +1811,7 @@ impl RealmsClient {
 
     /// `RealmsClient.redeemInviteCode`: `POST api/v1.0/invite/codes/use/{code}`.
     pub(crate) fn redeem_invite_code(&self, code: &str) -> Result<(), RealmsError> {
-        let code = path_segment(code.trim())?;
+        let code = path_segment(java_string::java_trim(code))?;
         self.frontend(
             "POST",
             &format!("api/v1.0/invite/codes/use/{code}"),
@@ -1942,7 +1959,7 @@ mod tests {
                 .find_map(|l| {
                     let (k, v) = l.split_once(':')?;
                     k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse().ok())?
+                        .then(|| v.trim().parse().ok())? // java-string: HTTP header value, not Java text
                 })
                 .unwrap_or(0usize);
             while seen.len() < head + length {
@@ -1965,7 +1982,7 @@ mod tests {
     fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
         request.lines().find_map(|l| {
             let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case(name).then(|| v.trim())
+            k.eq_ignore_ascii_case(name).then(|| v.trim()) // java-string: HTTP header value, not Java text
         })
     }
 

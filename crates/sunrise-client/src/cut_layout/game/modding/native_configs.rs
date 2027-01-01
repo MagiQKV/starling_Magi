@@ -85,18 +85,23 @@ pub(crate) mod tests {
         let mods: Mods = vec![ModEntry::new("phase_probe", Box::new(Probe(calls.clone())))].into();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                game.native_configs_client_start();
-                game.native_configs_client_start();
+                game.with_here(|game, lp| {
+                    game.native_configs_client_start(lp);
+                    game.native_configs_client_start(lp);
+                });
             });
             with_game(|game| {
-                let key =
-                    mod_api::__private::setting_key_by_name("phase_probe", "unloaded").unwrap();
-                assert_eq!(game.setting(key), Ok(SettingValue::Toggle(false)));
-                for (world, expected) in [("phase-world-one", true), ("phase-world-two", false)] {
-                    game.native_configs_server_start(Path::new(world), false);
-                    game.native_configs_server_stop();
-                    assert_eq!(game.setting(key), Ok(SettingValue::Toggle(expected)));
-                }
+                game.with_turn(|game, lp| {
+                    let key =
+                        mod_api::__private::setting_key_by_name("phase_probe", "unloaded").unwrap();
+                    assert_eq!(game.setting(key), Ok(SettingValue::Toggle(false)));
+                    for (world, expected) in [("phase-world-one", true), ("phase-world-two", false)]
+                    {
+                        game.native_configs_server_start(lp, Path::new(world), false);
+                        game.native_configs_server_stop(lp);
+                        assert_eq!(game.setting(key), Ok(SettingValue::Toggle(expected)));
+                    }
+                })
             });
         });
         assert_eq!(

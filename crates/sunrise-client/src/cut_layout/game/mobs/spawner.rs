@@ -58,72 +58,81 @@ pub(crate) mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                game.options.dedicated = Some(Vec::new());
-                game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-                    game.motion,
-                    Vec3::new(8.5, 64.0, 8.5),
-                ));
-                for key in [far, near] {
-                    let spawner = Spawner {
-                        spawn_delay: 3,
-                        ..Spawner::default()
-                    };
-                    game.world
+                game.with_turn(|game, lp| {
+                    game.options.dedicated = Some(Vec::new());
+                    game.hold_console_body(
+                        lp,
+                        Box::new(sunrise_sim::motion::PlayerMotion::new(
+                            game.motion,
+                            Vec3::new(8.5, 64.0, 8.5),
+                        )),
+                    );
+                    for key in [far, near] {
+                        let spawner = Spawner {
+                            spawn_delay: 3,
+                            ..Spawner::default()
+                        };
+                        lp.common
+                            .lv
+                            .world
+                            .block_entities
+                            .insert(key, BlockEntity::Spawner(Box::new(spawner)));
+                    }
+                    let state = |lp: &sunrise_gameplay::game::server_side::ServerTurn, key| match lp
+                        .common
+                        .lv
+                        .world
                         .block_entities
-                        .insert(key, BlockEntity::Spawner(Box::new(spawner)));
-                }
-                let state = |game: &sunrise_gameplay::game::ServerGame<'_>, key| match game
-                    .world
-                    .block_entities
-                    .get(&key)
-                {
-                    Some(BlockEntity::Spawner(s)) => (s.spawn_delay, s.required_player_range),
-                    _ => panic!("the spawner is gone"),
-                };
-                game.tick_spawner(far).unwrap();
-                game.tick_spawner(near).unwrap();
-                assert_eq!(
-                    state(game, far),
-                    (2, 16),
-                    "no player near, but the mod keeps it going"
-                );
-                assert_eq!(
-                    state(game, near),
-                    (3, 16),
-                    "a player beside it, but the mod idles it"
-                );
-                let dimension = game.dim.id().to_owned();
-                assert_eq!(
-                    *heard.lock().unwrap(),
-                    [
-                        (dimension.clone(), [8, 64, 120], false),
-                        (dimension.clone(), [8, 64, 12], true)
-                    ]
-                );
-                // At delay 0 the far spawner the mod forces active runs its spawn, which
-                // with nothing to spawn draws its next delay: the spawn reads the tick's
-                // answer, since asking the level again would find no player and stop it.
-                game.world.chunks.insert(
-                    (0, 7),
-                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 7)),
-                );
-                heard.lock().unwrap().clear();
-                game.world.block_entities.insert(
-                    far,
-                    BlockEntity::Spawner(Box::new(Spawner {
-                        spawn_delay: 0,
-                        ..Spawner::default()
-                    })),
-                );
-                game.tick_spawner(far).unwrap();
-                let (delay, range) = state(game, far);
-                assert!((200..800).contains(&delay), "{delay}");
-                assert_eq!(range, 16);
-                assert_eq!(
-                    *heard.lock().unwrap(),
-                    [(dimension, [8, 64, 120], false)],
-                    "asked once for the tick, not again by the spawn"
-                );
+                        .get(&key)
+                    {
+                        Some(BlockEntity::Spawner(s)) => (s.spawn_delay, s.required_player_range),
+                        _ => panic!("the spawner is gone"),
+                    };
+                    game.tick_spawner(lp, far).unwrap();
+                    game.tick_spawner(lp, near).unwrap();
+                    assert_eq!(
+                        state(lp, far),
+                        (2, 16),
+                        "no player near, but the mod keeps it going"
+                    );
+                    assert_eq!(
+                        state(lp, near),
+                        (3, 16),
+                        "a player beside it, but the mod idles it"
+                    );
+                    let dimension = lp.common.lv.dim().id().to_owned();
+                    assert_eq!(
+                        *heard.lock().unwrap(),
+                        [
+                            (dimension.clone(), [8, 64, 120], false),
+                            (dimension.clone(), [8, 64, 12], true)
+                        ]
+                    );
+                    // At delay 0 the far spawner the mod forces active runs its spawn, which
+                    // with nothing to spawn draws its next delay: the spawn reads the tick's
+                    // answer, since asking the level again would find no player and stop it.
+                    lp.common.lv.world.chunks.insert(
+                        (0, 7),
+                        std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 7)),
+                    );
+                    heard.lock().unwrap().clear();
+                    lp.common.lv.world.block_entities.insert(
+                        far,
+                        BlockEntity::Spawner(Box::new(Spawner {
+                            spawn_delay: 0,
+                            ..Spawner::default()
+                        })),
+                    );
+                    game.tick_spawner(lp, far).unwrap();
+                    let (delay, range) = state(lp, far);
+                    assert!((200..800).contains(&delay), "{delay}");
+                    assert_eq!(range, 16);
+                    assert_eq!(
+                        *heard.lock().unwrap(),
+                        [(dimension, [8, 64, 120], false)],
+                        "asked once for the tick, not again by the spawn"
+                    );
+                });
             });
         });
     }
@@ -136,19 +145,24 @@ pub(crate) mod tests {
     fn with_spawner_game(test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>)) {
         let root = crate::prepared_test_root::prepared_root(&[]);
         sunrise_gameplay::game::native_entity_refs::tests::with_game_at(root, |game| {
-            game.options.dedicated = Some(Vec::new());
-            for cx in -1..=1 {
-                for cz in -1..=1 {
-                    game.world.chunks.insert(
-                        (cx, cz),
-                        std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(cx, cz)),
-                    );
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                for cx in -1..=1 {
+                    for cz in -1..=1 {
+                        lp.common.lv.world.chunks.insert(
+                            (cx, cz),
+                            std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(cx, cz)),
+                        );
+                    }
                 }
-            }
-            game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-                game.motion,
-                Vec3::new(8.5, 77.0, 8.5),
-            ));
+                game.hold_console_body(
+                    lp,
+                    Box::new(sunrise_sim::motion::PlayerMotion::new(
+                        game.motion,
+                        Vec3::new(8.5, 77.0, 8.5),
+                    )),
+                );
+            });
             test(game);
         });
     }
@@ -159,14 +173,20 @@ pub(crate) mod tests {
 
     /// One server tick of a spawner at `AT` loaded from `snbt` (its saved block entity); the
     /// spawner's delay after it.
-    fn tick_spawner_from(game: &mut sunrise_gameplay::game::ServerGame<'_>, snbt: &str) -> i32 {
+    fn tick_spawner_from(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+        snbt: &str,
+    ) -> i32 {
         use sunrise_sim::mobs::spawner::SpawnerExt as _;
         let (tag, _) = sunrise_core::nbt::parse_snbt(snbt).expect("snbt");
-        game.world
+        lp.common
+            .lv
+            .world
             .block_entities
             .insert(AT, BlockEntity::Spawner(Box::new(Spawner::load(&tag))));
-        game.tick_spawner(AT).unwrap();
-        match game.world.block_entities.get(&AT) {
+        game.tick_spawner(lp, AT).unwrap();
+        match lp.common.lv.world.block_entities.get(&AT) {
             Some(BlockEntity::Spawner(s)) => s.spawn_delay,
             _ => panic!("the spawner is gone"),
         }
@@ -179,14 +199,17 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_spawner_adds_armor_stands_up_to_its_nearby_limit() {
         with_spawner_game(|game| {
-            let delay = tick_spawner_from(
-                game,
-                "{Delay:0,MinSpawnDelay:321,MaxSpawnDelay:321,SpawnCount:4,MaxNearbyEntities:2,\
+            game.with_turn(|game, lp| {
+                let delay = tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,MinSpawnDelay:321,MaxSpawnDelay:321,SpawnCount:4,MaxNearbyEntities:2,\
                  SpawnData:{entity:{id:\"minecraft:armor_stand\"}}}",
-            );
-            assert_eq!(game.entities.armor_stands.len(), 2);
-            assert!(game.entities.mobs.is_empty());
-            assert_eq!(delay, DELAY);
+                );
+                assert_eq!(lp.common.lv.bodies.armor_stands.iter().len(), 2);
+                assert_eq!(lp.common.lv.bodies.mobs.iter().len(), 0);
+                assert_eq!(delay, DELAY);
+            });
         });
     }
 
@@ -197,28 +220,32 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_spawner_adds_boats_and_minecarts_and_counts_wooden_boats_as_one_class() {
         with_spawner_game(|game| {
-            tick_spawner_from(
-                game,
-                "{Delay:0,SpawnCount:1,SpawnData:{entity:{id:\"minecraft:oak_boat\"}}}",
-            );
-            assert_eq!(game.entities.boats.len(), 1);
-            tick_spawner_from(
-                game,
-                "{Delay:0,SpawnCount:1,MaxNearbyEntities:1,\
+            game.with_turn(|game, lp| {
+                tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,SpawnCount:1,SpawnData:{entity:{id:\"minecraft:oak_boat\"}}}",
+                );
+                assert_eq!(lp.common.lv.bodies.boats.iter().len(), 1);
+                tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,SpawnCount:1,MaxNearbyEntities:1,\
                  SpawnData:{entity:{id:\"minecraft:birch_boat\"}}}",
-            );
-            assert_eq!(
-                game.entities.boats.len(),
-                1,
-                "the oak boat counts for the birch boat spawner"
-            );
-            tick_spawner_from(
-                game,
-                // Up to four attempts, as one may meet the boat's collision box.
-                "{Delay:0,SpawnCount:4,MaxNearbyEntities:1,\
+                );
+                assert_eq!(
+                    lp.common.lv.bodies.boats.iter().len(),
+                    1,
+                    "the oak boat counts for the birch boat spawner"
+                );
+                tick_spawner_from(
+                    game,
+                    lp, // Up to four attempts, as one may meet the boat's collision box.
+                    "{Delay:0,SpawnCount:4,MaxNearbyEntities:1,\
                  SpawnData:{entity:{id:\"minecraft:minecart\"}}}",
-            );
-            assert_eq!(game.entities.carts.len(), 1);
+                );
+                assert_eq!(lp.common.lv.bodies.carts.iter().len(), 1);
+            });
         });
     }
 
@@ -227,14 +254,17 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_spawner_adds_primed_tnt() {
         with_spawner_game(|game| {
-            let delay = tick_spawner_from(
-                game,
-                "{Delay:0,MinSpawnDelay:321,MaxSpawnDelay:321,SpawnCount:1,\
+            game.with_turn(|game, lp| {
+                let delay = tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,MinSpawnDelay:321,MaxSpawnDelay:321,SpawnCount:1,\
                  SpawnData:{entity:{id:\"minecraft:tnt\",fuse:40s}}}",
-            );
-            assert_eq!(game.entities.tnts.len(), 1);
-            assert_eq!(game.entities.tnts[0].fuse, 40);
-            assert_eq!(delay, DELAY);
+                );
+                assert_eq!(lp.common.lv.bodies.tnts.iter().len(), 1);
+                assert_eq!(lp.common.lv.bodies.tnts.iter().next().unwrap().1.fuse, 40);
+                assert_eq!(delay, DELAY);
+            });
         });
     }
 
@@ -246,25 +276,29 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_spawner_counts_the_item_frames_beside_it() {
         with_spawner_game(|game| {
-            game.summon_with_nbt("minecraft:item_frame", [9.5, 64.5, 8.5], "{Facing:3b}")
-                .unwrap()
-                .expect("the frame beside the spawner");
-            tick_spawner_from(
-                game,
-                "{Delay:0,SpawnCount:4,MaxNearbyEntities:1,\
+            game.with_turn(|game, lp| {
+                game.summon_with_nbt(lp, "minecraft:item_frame", [9.5, 64.5, 8.5], "{Facing:3b}")
+                    .unwrap()
+                    .expect("the frame beside the spawner");
+                tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,SpawnCount:4,MaxNearbyEntities:1,\
                  SpawnData:{entity:{id:\"minecraft:item_frame\"}}}",
-            );
-            assert_eq!(
-                game.entities.item_frames.len(),
-                1,
-                "the frame beside it counts"
-            );
-            tick_spawner_from(
-                game,
-                "{Delay:0,SpawnCount:4,MaxNearbyEntities:2,\
+                );
+                assert_eq!(
+                    lp.common.lv.bodies.item_frames.iter().len(),
+                    1,
+                    "the frame beside it counts"
+                );
+                tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,SpawnCount:4,MaxNearbyEntities:2,\
                  SpawnData:{entity:{id:\"minecraft:item_frame\"}}}",
-            );
-            assert_eq!(game.entities.item_frames.len(), 2);
+                );
+                assert_eq!(lp.common.lv.bodies.item_frames.iter().len(), 2);
+            });
         });
     }
 
@@ -277,21 +311,26 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_spawner_sees_the_passengers_it_added() {
         with_spawner_game(|game| {
-            let delay = tick_spawner_from(
-                game,
-                "{Delay:0,MinSpawnDelay:321,MaxSpawnDelay:321,SpawnCount:4,MaxNearbyEntities:6,\
+            game.with_turn(|game, lp| {
+                let delay = tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,MinSpawnDelay:321,MaxSpawnDelay:321,SpawnCount:4,MaxNearbyEntities:6,\
                  SpawnData:{entity:{id:\"minecraft:armor_stand\",\
                  Passengers:[{id:\"minecraft:pig\",UUID:[I;1,2,3,4]}]}}}",
-            );
-            assert_eq!(game.entities.armor_stands.len(), 1);
-            let pigs = game
-                .entities
-                .mobs
-                .iter()
-                .filter(|m| m.kind.id == "minecraft:pig")
-                .count();
-            assert_eq!(pigs, 1);
-            assert_eq!(delay, DELAY);
+                );
+                assert_eq!(lp.common.lv.bodies.armor_stands.iter().len(), 1);
+                let pigs = lp
+                    .common
+                    .lv
+                    .bodies
+                    .mobs
+                    .iter()
+                    .filter(|(_, m)| m.kind.id == "minecraft:pig")
+                    .count();
+                assert_eq!(pigs, 1);
+                assert_eq!(delay, DELAY);
+            });
         });
     }
 
@@ -323,7 +362,7 @@ pub(crate) mod tests {
                 .order
                 .lock()
                 .unwrap()
-                .push(("join", Some(event.subject.id())));
+                .push(("join", Some(event.subject.id().get())));
             if self.0.cancel.load(Ordering::SeqCst) {
                 mod_api::Flow::Cancel
             } else {
@@ -375,24 +414,27 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_canceled_join_counts_as_a_spawn_but_not_as_a_nearby_entity() {
         with_gate(|game, gate| {
-            use std::sync::atomic::Ordering;
-            gate.cancel.store(true, Ordering::SeqCst);
-            let joins = gate.joins.load(Ordering::SeqCst);
-            let delay = tick_spawner_from(
-                game,
-                "{Delay:0,MinSpawnDelay:321,MaxSpawnDelay:321,SpawnCount:2,MaxNearbyEntities:1,\
+            game.with_turn(|game, lp| {
+                use std::sync::atomic::Ordering;
+                gate.cancel.store(true, Ordering::SeqCst);
+                let joins = gate.joins.load(Ordering::SeqCst);
+                let delay = tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,MinSpawnDelay:321,MaxSpawnDelay:321,SpawnCount:2,MaxNearbyEntities:1,\
                  SpawnData:{entity:{id:\"minecraft:armor_stand\"}}}",
-            );
-            assert!(game.entities.armor_stands.is_empty());
-            assert_eq!(
-                gate.joins.load(Ordering::SeqCst) - joins,
-                2,
-                "both attempts spawn"
-            );
-            // Each kept-out stand's ENTITY_PLACE still goes out, before the next attempt joins.
-            let order: Vec<&str> = gate.order.lock().unwrap().iter().map(|e| e.0).collect();
-            assert_eq!(order, ["join", "place", "join", "place"]);
-            assert_eq!(delay, DELAY);
+                );
+                assert_eq!(lp.common.lv.bodies.armor_stands.iter().len(), 0);
+                assert_eq!(
+                    gate.joins.load(Ordering::SeqCst) - joins,
+                    2,
+                    "both attempts spawn"
+                );
+                // Each kept-out stand's ENTITY_PLACE still goes out, before the next attempt joins.
+                let order: Vec<&str> = gate.order.lock().unwrap().iter().map(|e| e.0).collect();
+                assert_eq!(order, ["join", "place", "join", "place"]);
+                assert_eq!(delay, DELAY);
+            });
         });
     }
 
@@ -403,24 +445,27 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn each_spawned_entity_places_itself_before_the_next_attempt() {
         with_gate(|game, gate| {
-            tick_spawner_from(
-                game,
-                "{Delay:0,SpawnCount:2,MaxNearbyEntities:6,\
+            game.with_turn(|game, lp| {
+                tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,SpawnCount:2,MaxNearbyEntities:6,\
                  SpawnData:{entity:{id:\"minecraft:armor_stand\"}}}",
-            );
-            assert_eq!(game.entities.armor_stands.len(), 2);
-            let order = gate.order.lock().unwrap().clone();
-            let [
-                ("join", Some(a)),
-                ("place", Some(pa)),
-                ("join", Some(b)),
-                ("place", Some(pb)),
-            ] = order[..]
-            else {
-                panic!("{order:?}");
-            };
-            assert_ne!(a, b);
-            assert_eq!((pa, pb), (a, b), "each event's source is its own stand");
+                );
+                assert_eq!(lp.common.lv.bodies.armor_stands.iter().len(), 2);
+                let order = gate.order.lock().unwrap().clone();
+                let [
+                    ("join", Some(a)),
+                    ("place", Some(pa)),
+                    ("join", Some(b)),
+                    ("place", Some(pb)),
+                ] = order[..]
+                else {
+                    panic!("{order:?}");
+                };
+                assert_ne!(a, b);
+                assert_eq!((pa, pb), (a, b), "each event's source is its own stand");
+            });
         });
     }
 
@@ -430,28 +475,32 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_spawner_spawn_is_no_loaded_record_or_command_strike() {
         with_gate(|game, gate| {
-            use std::sync::atomic::Ordering;
-            let (joins, loads) = (
-                gate.joins.load(Ordering::SeqCst),
-                gate.loads.load(Ordering::SeqCst),
-            );
-            tick_spawner_from(
-                game,
-                "{Delay:0,SpawnCount:1,SpawnData:{entity:{id:\"minecraft:armor_stand\"}}}",
-            );
-            assert_eq!(game.entities.armor_stands.len(), 1);
-            assert_eq!(gate.joins.load(Ordering::SeqCst) - joins, 1);
-            tick_spawner_from(
-                game,
-                "{Delay:0,SpawnCount:1,SpawnData:{entity:{id:\"minecraft:lightning_bolt\"}}}",
-            );
-            assert_eq!(game.entities.bolts.len(), 1);
-            assert_eq!(gate.loads.load(Ordering::SeqCst), loads);
-            assert!(
-                gate.strikes.lock().unwrap().is_empty(),
-                "{:?}",
-                gate.strikes.lock().unwrap()
-            );
+            game.with_turn(|game, lp| {
+                use std::sync::atomic::Ordering;
+                let (joins, loads) = (
+                    gate.joins.load(Ordering::SeqCst),
+                    gate.loads.load(Ordering::SeqCst),
+                );
+                tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,SpawnCount:1,SpawnData:{entity:{id:\"minecraft:armor_stand\"}}}",
+                );
+                assert_eq!(lp.common.lv.bodies.armor_stands.iter().len(), 1);
+                assert_eq!(gate.joins.load(Ordering::SeqCst) - joins, 1);
+                tick_spawner_from(
+                    game,
+                    lp,
+                    "{Delay:0,SpawnCount:1,SpawnData:{entity:{id:\"minecraft:lightning_bolt\"}}}",
+                );
+                assert_eq!(lp.common.lv.bodies.bolts.iter().len(), 1);
+                assert_eq!(gate.loads.load(Ordering::SeqCst), loads);
+                assert!(
+                    gate.strikes.lock().unwrap().is_empty(),
+                    "{:?}",
+                    gate.strikes.lock().unwrap()
+                );
+            });
         });
     }
 
@@ -463,46 +512,117 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_running_delay_counts_down_without_drawing() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-            );
-            game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-                game.motion,
-                Vec3::new(8.5, 64.0, 8.5),
-            ));
-            let key = (8, 64, 12);
-            let spawner = Spawner {
-                spawn_delay: 3,
-                ..Spawner::default()
-            };
-            game.world
-                .block_entities
-                .insert(key, BlockEntity::Spawner(Box::new(spawner)));
-            let delay = |game: &sunrise_gameplay::game::ServerGame<'_>| match game
-                .world
-                .block_entities
-                .get(&key)
-            {
-                Some(BlockEntity::Spawner(s)) => s.spawn_delay,
-                _ => panic!("the spawner is gone"),
-            };
-            for expected in [2, 1, 0] {
-                let mut before = game.world.random.clone();
-                game.tick_spawner(key).unwrap();
-                assert_eq!(delay(game), expected);
-                assert_eq!(
-                    game.world.random.next_long(),
-                    before.next_long(),
-                    "no draw at delay {expected}"
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
                 );
-                assert!(game.entities.mobs.is_empty());
-            }
-            let mut before = game.world.random.clone();
-            game.tick_spawner(key).unwrap();
-            assert!((200..800).contains(&delay(game)), "{}", delay(game));
-            assert_ne!(game.world.random.next_long(), before.next_long());
+                game.hold_console_body(
+                    lp,
+                    Box::new(sunrise_sim::motion::PlayerMotion::new(
+                        game.motion,
+                        Vec3::new(8.5, 64.0, 8.5),
+                    )),
+                );
+                let key = (8, 64, 12);
+                let spawner = Spawner {
+                    spawn_delay: 3,
+                    ..Spawner::default()
+                };
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .insert(key, BlockEntity::Spawner(Box::new(spawner)));
+                let delay = |lp: &sunrise_gameplay::game::server_side::ServerTurn| match lp
+                    .common
+                    .lv
+                    .world
+                    .block_entities
+                    .get(&key)
+                {
+                    Some(BlockEntity::Spawner(s)) => s.spawn_delay,
+                    _ => panic!("the spawner is gone"),
+                };
+                for expected in [2, 1, 0] {
+                    let mut before = lp.common.lv.world.random.get().clone();
+                    game.tick_spawner(lp, key).unwrap();
+                    assert_eq!(delay(lp), expected);
+                    assert_eq!(
+                        lp.common.lv.world.random.get_mut().next_long(),
+                        before.next_long(),
+                        "no draw at delay {expected}"
+                    );
+                    assert_eq!(lp.common.lv.bodies.mobs.iter().len(), 0);
+                }
+                let mut before = lp.common.lv.world.random.get().clone();
+                game.tick_spawner(lp, key).unwrap();
+                assert!((200..800).contains(&delay(lp)), "{}", delay(lp));
+                assert_ne!(
+                    lp.common.lv.world.random.get_mut().next_long(),
+                    before.next_long()
+                );
+            });
+        });
+    }
+
+    /// A trial tracks an armor stand by UUID until the stand dies or is removed.
+    #[test]
+    #[ignore = "daily"]
+    fn a_trial_spawner_adds_and_tracks_an_armor_stand() {
+        use sunrise_core::java_hash_set::JavaUuid;
+        use sunrise_sim::mobs::trial_spawner::{TrialSpawner, TrialSpawnerExt as _, TrialState};
+        with_spawner_game(|game| {
+            let (tag, _) = sunrise_core::nbt::parse_snbt(
+                "{spawn_data:{entity:{id:\"minecraft:armor_stand\"}}}",
+            )
+            .expect("snbt");
+            let mut spawner = TrialSpawner::load(&tag, None);
+            game.with_turn(|game, lp| {
+                game.server_tick_trial_spawner(lp, AT, &mut spawner, TrialState::Active, false)
+                    .unwrap();
+                assert_eq!(
+                    lp.common.lv.bodies.armor_stands.iter().len(),
+                    1,
+                    "the trial spawns a stand"
+                );
+                assert_eq!(lp.common.lv.bodies.mobs.iter().len(), 0);
+                let (key, _) = lp.common.lv.bodies.armor_stands.iter().next().unwrap();
+                let uuid = lp.common.lv.store.base(key).unwrap().uuid;
+                assert_eq!(
+                    spawner.current_mobs.iter().copied().collect::<Vec<_>>(),
+                    [JavaUuid(uuid)],
+                    "and tracks it by UUID"
+                );
+                assert_eq!(spawner.total_mobs_spawned, 1);
+
+                game.level_data.game_time += 1;
+                game.server_tick_trial_spawner(lp, AT, &mut spawner, TrialState::Active, false)
+                    .unwrap();
+                assert_eq!(
+                    spawner.current_mobs.len(),
+                    1,
+                    "still tracked while it stays"
+                );
+                assert_eq!(lp.common.lv.bodies.armor_stands.iter().len(), 1);
+
+                // A dead armor stand whose row is still present is untracked (`LivingEntity.isAlive`).
+                lp.common
+                    .lv
+                    .bodies
+                    .armor_stands
+                    .get_mut(key)
+                    .unwrap()
+                    .health = 0.0;
+                game.level_data.game_time += 1;
+                game.server_tick_trial_spawner(lp, AT, &mut spawner, TrialState::Active, false)
+                    .unwrap();
+                assert!(
+                    spawner.current_mobs.is_empty(),
+                    "a dead stand leaves the trial even while its row stays"
+                );
+            });
         });
     }
 }

@@ -167,6 +167,45 @@ pub struct BlockSprites {
     pub cube: bool,
 }
 
+/// Textures drawn by an item's default ownerless, levelless GUI model (`item_sprites`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct ItemSprites {
+    /// Distinct quad `(texture, tint_index)` pairs in draw order; built-in special models emit no quads here.
+    pub layers: Vec<ItemSprite>,
+    /// The first layer's particle sprite (`particleMaterial`), if the model has a layer.
+    pub particle: Option<String>,
+}
+
+impl ItemSprites {
+    /// Construct an [`ItemSprites`] value from resolved layers and optional particle sprite.
+    pub fn new(layers: Vec<ItemSprite>, particle: Option<String>) -> Self {
+        Self { layers, particle }
+    }
+}
+
+/// One texture an item's model draws ([`ItemSprites::layers`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct ItemSprite {
+    /// Sprite identifier (`minecraft:item/apple`), corresponding to `textures/<path>.png` for pack-backed sprites.
+    pub texture: String,
+    /// Quad tint index (`-1` when untinted), resolved against the item's `ItemTintSource` table.
+    pub tint_index: i32,
+}
+
+impl ItemSprite {
+    /// Construct an [`ItemSprite`] entry from a sprite identifier and tint index.
+    pub fn new(texture: String, tint_index: i32) -> Self {
+        Self {
+            texture,
+            tint_index,
+        }
+    }
+}
+
 /// An atlas the client stitches its sprites into (vanilla's `TextureAtlas`), as
 /// `texture_atlas_stitched` names it. Sunrise packs vanilla's many atlases into these two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

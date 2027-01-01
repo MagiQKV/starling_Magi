@@ -1,39 +1,43 @@
 //! Client-side spawner display mobs, spinning geometry, and particles.
 use crate::game::ClientGame;
-use std::collections::HashMap;
+use indexmap::IndexMap;
 use sunrise_client_render::block_entity_reach::Reach;
 use sunrise_core::{geometry::Vec3, random::RandomSource};
 use sunrise_gameplay_common::game::native_hooks::spawner_active::GameHooks as _;
 use sunrise_level::containers::BlockEntity;
 use sunrise_level::particle_options::{ParticleOptions, ParticleType};
 use sunrise_sim::mobs::{
-    Mob,
+    Mob, MobSyncedWork,
     spawner::{SpawnDataExt, SpawnerExt},
 };
+use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
 type Pos = sunrise_level::block_entities::Pos;
 
 /// What the spawner code keeps between ticks.
 #[derive(Default)]
 pub(in crate::game) struct SpawnerState {
-    /// The mob shown in each spawner and the id it was made for
-    /// (`getOrCreateDisplayEntity`).
-    pub(in crate::game) displays: HashMap<Pos, (String, Mob)>,
+    /// Each spawner's shown mob, its id, render base and synced slots (`getOrCreateDisplayEntity`).
+    pub(in crate::game) displays: IndexMap<Pos, (String, Mob, EntityBase, MobSyncedWork)>, // ORDER: BaseSpawner.displayEntity per spawner, drawn in insertion order
 }
 
 impl ClientGame<'_> {
     /// The client ticks of these spawners, then the shown mobs of spawners
     /// that are gone go.
     #[allow(dead_code)]
-    pub(in crate::game) fn client_tick_spawners(&mut self, keys: &[Pos]) {
+    pub(in crate::game) fn client_tick_spawners(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        keys: &[Pos],
+    ) {
         for &key in keys {
-            self.client_tick_spawner(key);
+            self.client_tick_spawner(lp, key);
         }
-        self.forget_spawner_displays();
+        self.forget_spawner_displays(lp);
     }
     /// Drops the display mobs of spawners and trial spawners that are gone.
-    pub(in crate::game) fn forget_spawner_displays(&mut self) {
-        let entities = &self.common.world.block_entities;
+    pub(in crate::game) fn forget_spawner_displays(&mut self, lp: &mut crate::game::ClientTurn) {
+        let entities = &lp.common.lv.world.block_entities;
         self.client.spawners.0.displays.retain(|k, _| {
             matches!(
                 entities.get(k),
@@ -43,11 +47,17 @@ impl ClientGame<'_> {
     }
     /// `Mob.handleEntityEvent` 20 (`spawnAnim` on a client): the poof about
     /// mob `id`.
-    pub(in crate::game) fn poof_particles(&mut self, id: u32) {
-        let Some(m) = self.common.entities.mobs.iter().find(|m| m.core.id == id) else {
+    pub(in crate::game) fn poof_particles(&mut self, lp: &mut crate::game::ClientTurn, id: u32) {
+        let Some(key) = self.client.replicas.key_by_wire_i32(id as i32) else {
             return;
         };
-        let (at, w, h) = (m.core.position, f64::from(m.width()), f64::from(m.height()));
+        let Some(m) = lp.common.lv.bodies.mobs.get(key) else {
+            return;
+        };
+        let Some(base) = self.client.replica_store.view().base(key) else {
+            return;
+        };
+        let (at, w, h) = (base.position(), f64::from(m.width()), f64::from(m.height()));
         let options = ParticleOptions::simple(ParticleType::Poof);
         for _ in 0..20 {
             let r = self.client.particles.0.level_random();
@@ -79,9 +89,13 @@ impl ClientGame<'_> {
         }
     }
     /// The client copy's tick: particles and the spin while a player is near.
-    pub(in crate::game) fn client_tick_spawner(&mut self, key: Pos) {
+    pub(in crate::game) fn client_tick_spawner(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: Pos,
+    ) {
         let near = {
-            let Some(BlockEntity::Spawner(s)) = self.common.world.block_entities.get(&key) else {
+            let Some(BlockEntity::Spawner(s)) = lp.common.lv.world.block_entities.get(&key) else {
                 return;
             };
             let range = f64::from(s.required_player_range);
@@ -90,25 +104,26 @@ impl ClientGame<'_> {
                 f64::from(key.1) + 0.5,
                 f64::from(key.2) + 0.5,
             ];
-            self.common.player.as_ref().is_some_and(|p| {
+            lp.common.pl.player.as_ref().is_some_and(|p| {
                 let d = (p.position.x - center[0]).powi(2)
                     + (p.position.y - center[1]).powi(2)
                     + (p.position.z - center[2]).powi(2);
                 !p.health.dead_or_dying()
-                    && !self.common.spectator()
+                    && !self.common.spectator(&lp.common)
                     && (range < 0.0 || d < range * range)
             })
         };
         let near = self.spawner_active(
+            lp,
             || mod_api::Spawner::Block {
                 pos: mod_api::BlockPos::new(key.0, key.1, key.2),
             },
             near,
         );
-        let display = self.update_spawner_display(key);
+        let display = self.update_spawner_display(lp, key);
         let pos = [key.0, key.1, key.2];
         let random = self.client.particles.0.level_random();
-        let Some(BlockEntity::Spawner(s)) = self.common.world.block_entities.get_mut(&key) else {
+        let Some(BlockEntity::Spawner(s)) = lp.common.lv.world.block_entities.get_mut(&key) else {
             return;
         };
         if let Some(p) = s.client_tick(near, display, random, pos) {
@@ -124,9 +139,13 @@ impl ClientGame<'_> {
     }
     /// `getOrCreateDisplayEntity`: the mob shown in the spawner, made again
     /// when its type changes. False when there is none.
-    pub(in crate::game) fn update_spawner_display(&mut self, key: Pos) -> bool {
-        let Some(kind) = self.spawner_display_kind(key) else {
-            self.client.spawners.0.displays.remove(&key);
+    pub(in crate::game) fn update_spawner_display(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: Pos,
+    ) -> bool {
+        let Some(kind) = self.spawner_display_kind(lp, key) else {
+            self.client.spawners.0.displays.shift_remove(&key);
             return false;
         };
         if self
@@ -135,24 +154,39 @@ impl ClientGame<'_> {
             .0
             .displays
             .get(&key)
-            .is_none_or(|(k, _)| *k != kind)
+            .is_none_or(|(k, _, _, _)| *k != kind)
         {
             let Some(t) = self.common.res.mob_types().get(&kind).cloned() else {
                 return false;
             };
-            let mob = Mob::new(u32::MAX, t, Vec3::ZERO, 0.0);
-            self.client.spawners.0.displays.insert(key, (kind, mob));
+            let mob = Mob::new(t, 0.0);
+            let id = mod_api::EntityId::new(u32::MAX).expect("the display id is nonzero");
+            let base = EntityBase::new(id, mob.kind.type_key, [0; 4], Vec3::ZERO, DEFAULT_MAX_AIR);
+            let synced = MobSyncedWork::for_mob(&mob, None);
+            self.client
+                .spawners
+                .0
+                .displays
+                .insert(key, (kind, mob, base, synced));
         }
         true
     }
-    pub(in crate::game) fn client_update_spawner_display(&mut self, key: Pos) -> bool {
-        self.update_spawner_display(key)
+    pub(in crate::game) fn client_update_spawner_display(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: Pos,
+    ) -> bool {
+        self.update_spawner_display(lp, key)
     }
     /// The type of the mob a spawner shows: its next data's id, when the game
     /// knows the mob.
     /// A trial spawner shows one only in the states with a spinning mob.
-    pub(in crate::game::client_side) fn spawner_display_kind(&self, key: Pos) -> Option<String> {
-        let id = match self.common.world.block_entities.get(&key)? {
+    pub(in crate::game::client_side) fn spawner_display_kind(
+        &self,
+        lp: &crate::game::ClientTurn,
+        key: Pos,
+    ) -> Option<String> {
+        let id = match lp.common.lv.world.block_entities.get(&key)? {
             BlockEntity::Spawner(s) => s.next_data()?.id()?,
             BlockEntity::TrialSpawner(s) => {
                 let block = self
@@ -160,7 +194,7 @@ impl ClientGame<'_> {
                     .pack
                     .assets
                     .registry
-                    .state(self.common.world.block(key.0, key.1, key.2))?;
+                    .state(lp.common.lv.world.block(key.0, key.1, key.2))?;
                 if sunrise_game_data::block_entity_types::factory_block(&block.name)
                     != "minecraft:trial_spawner"
                 {
@@ -182,6 +216,7 @@ impl ClientGame<'_> {
     /// spawner near the camera, small and turning.
     pub(in crate::game) fn spawner_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: glam::DVec3,
         alpha: f64,
         out: &mut Vec<sunrise_client_render::render_geometry::Vertex>,
@@ -195,7 +230,7 @@ impl ClientGame<'_> {
             self.client.renderer.0.as_ref().filter(|_| {
                 self.client.pack_ids.is_some() && self.client.occlusion.0.shadow_casters.0
             });
-        for (key, (_, mob)) in &self.client.spawners.0.displays {
+        for (key, (_, mob, base, synced)) in &self.client.spawners.0.displays {
             let at = glam::DVec3::new(f64::from(key.0), f64::from(key.1), f64::from(key.2));
             if !Reach::Default.should_render([key.0, key.1, key.2], camera, 0) {
                 continue;
@@ -209,7 +244,7 @@ impl ClientGame<'_> {
             {
                 continue;
             }
-            let (spin, scale) = match self.common.world.block_entities.get(key) {
+            let (spin, scale) = match lp.common.lv.world.block_entities.get(key) {
                 Some(BlockEntity::Spawner(s)) => {
                     s.display_pose(alpha as f32, mob.width(), mob.height())
                 }
@@ -224,29 +259,60 @@ impl ClientGame<'_> {
             };
             let origin = glam::Mat4::from_translation(
                 (at - camera).as_vec3() + glam::Vec3::new(0.5, 0.4, 0.5),
-            ) * glam::Mat4::from_rotation_y(spin.to_radians())
+            ) * glam::Mat4::from_rotation_y(spin * sunrise_core::mth::DEG_TO_RAD)
                 * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.2, 0.0))
-                * glam::Mat4::from_rotation_x((-30.0_f32).to_radians())
+                * glam::Mat4::from_rotation_x(-30.0 * sunrise_core::mth::DEG_TO_RAD)
                 * glam::Mat4::from_scale(glam::Vec3::splat(scale));
-            let light = self.common.world.light(key.0, key.1, key.2);
+            let tables = sunrise_client::mobs_render::ClientMobRender {
+                models: self.client_res().client_mob_models(),
+                data: self.client_res().client_mob_data(),
+            };
+            // EntityRenderDispatcher.submit translates the display entity by its renderer offset.
+            let offset = sunrise_client::mobs::render::RenderDataSource::render_offset(
+                &tables,
+                mob,
+                base,
+                alpha as f32,
+            );
+            let origin = origin * glam::Mat4::from_translation(offset.as_vec3());
+            let old = sunrise_sim::mobs::OldLiving {
+                pos: base.position(),
+                yaw: base.yaw,
+                pitch: base.pitch,
+                head_yaw: mob.head_yaw,
+                body_yaw: mob.body_yaw,
+            };
+            let light = lp.common.lv.world.light(key.0, key.1, key.2);
             let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
             self.mark_entity(out.len(), &mob.kind.id);
             if mob.species() == sunrise_sim::mobs::Species::SulfurCube {
                 self.sulfur_cube_body_geometry(
                     mob,
+                    synced.read(),
                     alpha as f32,
-                    sunrise_client::mobs::render::base_transform_at(mob, alpha as f32, origin),
+                    sunrise_client::mobs::render::base_transform_at(
+                        mob,
+                        base,
+                        old,
+                        synced.read(),
+                        sunrise_client::mobs::render::Riding::default(),
+                        alpha as f32,
+                        origin,
+                    ),
                     packed,
                     out,
                 );
             }
             sunrise_client::mobs::render::render_posed(
                 mob,
+                base,
+                old,
+                synced.read(),
                 alpha as f32,
                 origin,
                 &lookup,
                 packed,
-                self,
+                &crate::game::client_side::ClientAtRef { g: self, lp },
                 out,
             );
         }

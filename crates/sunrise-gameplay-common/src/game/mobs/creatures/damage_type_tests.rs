@@ -2,10 +2,7 @@ use super::*;
 
 #[test]
 fn named_damage_keeps_its_registry_id_with_or_without_an_attacker() {
-    let named = sunrise_sim::mobs::NamedDamage::new(
-        "example:fan_fire",
-        sunrise_sim::mobs::NamedDamage::IS_FIRE,
-    );
+    let named = sunrise_sim::mobs::NamedDamage::new("example:fan_fire");
     for attacker in [None, Some(Who::Mob(7)), Some(Who::Player)] {
         assert_eq!(
             source_damage_type(Damage {

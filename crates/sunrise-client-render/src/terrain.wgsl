@@ -790,6 +790,20 @@ fn hdr_mark(tier: u32, y: f32) -> f32 {
     if color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
     return solid_finish(in, texel, color);
 }
+// `fs_solid` as `fs_translucent` works a pixel out, for PowerVR's old OpenGL ES drivers
+// (gfx/flat.rs's `is_old_powervr_gl`): there `fs_solid` turned black for good a moment into the
+// world, while `fs_translucent` kept its colours in the same frame, from the same vertex shader and
+// textures. No emissive overlay (frames with some keep `fs_solid`), and a fading distant tile
+// draws whole.
+@fragment fn fs_solid_plain(wire: TerrainWire) -> @location(0) vec4<f32> {
+    let in = from_wire(wire);
+    let texel = sprite(in.uv, in.layer & 0x7fffu);
+    var color = texel * in.color;
+    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    if color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
+    let finished = apply_fog(color, in.spherical, in.cylindrical);
+    return frame_stored(vec4(finished.rgb, 1.0));
+}
 fn solid_color(in: TerrainOut) -> vec4<f32> {
     let dx = dpdx(in.local);
     let dy = dpdy(in.local);

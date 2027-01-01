@@ -7,6 +7,102 @@ use sunrise_gameplay::game::server_side::advancements::View;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::advancements as adv;
 use sunrise_sim::advancements::Tree;
+use sunrise_sim::mobs::Mob;
+use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+use sunrise_sim::store::cold::ColdBase;
+use sunrise_sim::store::key::EntityKey;
+
+struct NoSources;
+
+impl sunrise_world::rows::RegistryRows for NoSources {
+    fn row(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> Option<u32> {
+        None
+    }
+    fn has_tag(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+        _: u32,
+    ) -> bool {
+        false
+    }
+}
+
+impl sunrise_world::loot::bind::GenerationSources for NoSources {
+    fn rows(&self) -> &dyn sunrise_world::rows::RegistryRows {
+        self
+    }
+    fn has_entry(
+        &self,
+        _: sunrise_world::loot::kinds::RegistryKind,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_tag(
+        &self,
+        _: sunrise_world::loot::kinds::RegistryKind,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_row_tag(
+        &self,
+        _: sunrise_world::rows::RowRegistry,
+        _: &sunrise_core::identifier::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_param_set(&self, _: &sunrise_core::identifier::Identifier) -> bool {
+        false
+    }
+    fn registered(&self) -> Option<&dyn sunrise_world::loot::bind::LootRegistry> {
+        None
+    }
+}
+
+fn entity_key(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    lp.common
+        .lv
+        .store
+        .by_id(mod_api::EntityId::new(id)?)?
+        .entity_key()
+}
+
+fn admit_mob(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+    mob: Mob,
+) -> EntityKey {
+    let base = EntityBase::new(
+        mod_api::EntityId::new(id).unwrap(),
+        mob.kind.type_key,
+        [0, 0, 0, id as i32],
+        Vec3::new(4.5, 200.0, 4.5),
+        DEFAULT_MAX_AIR,
+    );
+    game.admit_new_mob(lp, base, ColdBase::new(), mob)
+}
+
+fn admit_inert_mob(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+    mob: Mob,
+) -> EntityKey {
+    let key = admit_mob(game, lp, id, mob);
+    game.with_mob_synced(lp, key, |w| {
+        w.set_no_ai(true);
+        w.set_no_gravity(true);
+    });
+    key
+}
+
 #[cfg(test)]
 #[path = "inventory_changed_tests.rs"]
 pub(crate) mod inventory_changed_tests;
@@ -45,16 +141,26 @@ pub(crate) mod tests {
         )
         .unwrap();
         super::super::native_entity_refs::tests::with_game(|game| {
-            game.adv.tree = Arc::new(Tree::load(&scratch.join("data")));
-            let origin = sunrise_core::geometry::Vec3::ZERO;
-            game.player = Some(sunrise_sim::motion::PlayerMotion::new(game.motion, origin));
-            let mut helmet = ItemStack::new("minecraft:iron_helmet", 1);
-            helmet.damage = 164;
-            game.armor[0] = Some(helmet);
-            let source = sunrise_sim::health::NO_ATTACK.player_source("minecraft:falling_anvil", 0);
-            game.hurt_helmet(&source, 8.0);
-            assert_eq!(game.armor[0], None);
-            assert!(game.adv.progress.has(ID, "worn"));
+            game.with_turn(|game, lp| {
+                game.adv.tree = Arc::new(Tree::load(
+                    &scratch.join("data"),
+                    sunrise_world::loot::default_generation(),
+                    &NoSources,
+                ));
+                let origin = sunrise_core::geometry::Vec3::ZERO;
+                lp.common
+                    .pl
+                    .player
+                    .set_live(sunrise_sim::motion::PlayerMotion::new(game.motion, origin));
+                let mut helmet = ItemStack::new("minecraft:iron_helmet", 1);
+                helmet.damage = 164;
+                lp.common.pl.armor[0] = Some(helmet);
+                let source =
+                    sunrise_sim::health::NO_ATTACK.player_source("minecraft:falling_anvil", 0);
+                game.hurt_helmet(lp, &source, 8.0);
+                assert_eq!(lp.common.pl.armor[0], None);
+                assert!(lp.common.pl.adv_progress.has(ID, "worn"));
+            });
         });
         std::fs::remove_dir_all(scratch).unwrap();
     }
@@ -94,58 +200,59 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
-        let kind = game.res.mob_types()["minecraft:pig"].clone();
-        game.entities.mobs.push(sunrise_sim::mobs::Mob::new(
-            12500,
-            kind,
-            Vec3::new(4.5, 200.0, 4.5),
-            0.0,
-        ));
-        let matches = |game: &sunrise_gameplay::game::ServerGame<'_>, key: &str, want: Value| {
-            let view = game.entity_view_of(Target::Mob(12500));
-            assert_eq!(view.kind, "minecraft:pig");
-            assert!(view.nbt.is_none());
-            let mut predicate = serde_json::Map::new();
-            predicate.insert(
-                key.into(),
-                serde_json::json!({"minecraft:custom_name": want}),
-            );
-            adv::entity(
-                &Value::Object(predicate),
-                &view,
-                &View(game),
-                [4.5, 200.0, 4.5],
-            )
-        };
-        for key in ["components", "minecraft:components"] {
-            assert!(!matches(&game, key, serde_json::json!("Bob")));
-        }
-        for (name, unequal) in [
-            (serde_json::json!("Bob"), serde_json::json!("minecraft:Bob")),
-            (serde_json::json!("minecraft:Bob"), serde_json::json!("Bob")),
-            (
-                serde_json::json!({"text": "Bob", "color": "red", "bold": true}),
-                serde_json::json!("Bob"),
-            ),
-            (
-                serde_json::json!({"text": "B", "extra": [{"text": "ob"}]}),
-                serde_json::json!("Bob"),
-            ),
-        ] {
-            let text = sunrise_game_data::scoreboard::comp_text(&name);
-            game.entities.mobs[0].custom_name = Some(text.plain());
-            game.entities.mobs[0].custom_name_text = Some(text);
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            let kind = game.res.mob_types()["minecraft:pig"].clone();
+            let mob_key = admit_mob(game, lp, 12500, Mob::new(kind, 0.0));
+            let matches = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                           lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                           key: &str,
+                           want: Value| {
+                let view = game.entity_view_of(lp, Target::Mob(12500));
+                assert_eq!(view.kind, "minecraft:pig");
+                assert!(view.nbt.is_none());
+                let mut predicate = serde_json::Map::new();
+                predicate.insert(
+                    key.into(),
+                    serde_json::json!({"minecraft:custom_name": want}),
+                );
+                adv::entity(
+                    &Value::Object(predicate),
+                    &view,
+                    &View(game, lp),
+                    [4.5, 200.0, 4.5],
+                )
+            };
             for key in ["components", "minecraft:components"] {
-                assert!(matches(&game, key, name.clone()), "{key}: {name}");
-                assert!(!matches(&game, key, unequal.clone()), "{key}: {unequal}");
+                assert!(!matches(game, lp, key, serde_json::json!("Bob")));
             }
-        }
-        game.entities.mobs[0].custom_name = None;
-        game.entities.mobs[0].custom_name_text = None;
-        for key in ["components", "minecraft:components"] {
-            assert!(!matches(&game, key, serde_json::json!("Bob")));
-        }
+            for (name, unequal) in [
+                (serde_json::json!("Bob"), serde_json::json!("minecraft:Bob")),
+                (serde_json::json!("minecraft:Bob"), serde_json::json!("Bob")),
+                (
+                    serde_json::json!({"text": "Bob", "color": "red", "bold": true}),
+                    serde_json::json!("Bob"),
+                ),
+                (
+                    serde_json::json!({"text": "B", "extra": [{"text": "ob"}]}),
+                    serde_json::json!("Bob"),
+                ),
+            ] {
+                let text = sunrise_game_data::scoreboard::comp_text(&name);
+                let tag = sunrise_game_data::scoreboard::component_tag(&text.component());
+                game.with_mob_synced(lp, mob_key, |w| {
+                    w.set_custom_name(Some(sunrise_sim::store::synced::types::SlotComponent(tag)));
+                });
+                for key in ["components", "minecraft:components"] {
+                    assert!(matches(game, lp, key, name.clone()), "{key}: {name}");
+                    assert!(!matches(game, lp, key, unequal.clone()), "{key}: {unequal}");
+                }
+            }
+            game.with_mob_synced(lp, mob_key, |w| w.set_custom_name(None));
+            for key in ["components", "minecraft:components"] {
+                assert!(!matches(game, lp, key, serde_json::json!("Bob")));
+            }
+        })
     }
     #[test]
     #[ignore = "daily"]
@@ -183,69 +290,82 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
-        let kind = game.res.mob_types()["minecraft:zombie"].clone();
-        let actor = |id| {
-            let mut mob =
-                sunrise_sim::mobs::Mob::new(id, kind.clone(), Vec3::new(4.5, 200.0, 4.5), 0.0);
-            mob.no_ai = true;
-            mob.no_gravity = true;
-            mob
-        };
-        game.entities.mobs.push(actor(32300));
-        let matches = |game: &sunrise_gameplay::game::ServerGame<'_>, id, effects: Value| {
-            let view = game.entity_view_of(Target::Mob(id));
-            assert_eq!(view.kind, "minecraft:zombie");
-            adv::entity(
-                &serde_json::json!({"minecraft:effects": effects}),
-                &view,
-                &View(game),
-                [4.5, 200.0, 4.5],
-            )
-        };
-        let speed_two = serde_json::json!({"minecraft:speed": {"amplifier": 2}});
-        assert!(!matches(&game, 32300, speed_two.clone()));
-        game.entities.mobs[0].add_effect_with("minecraft:speed", -1, 2, false, false);
-        // Vanilla's five-argument effect constructor uses particle visibility for the icon.
-        let mut hidden_speed = sunrise_sim::mobs::StoredEffect::new("minecraft:speed", -1, 2);
-        hidden_speed.show_icon = false;
-        assert_eq!(game.entities.mobs[0].extra.effects, vec![hidden_speed]);
-        assert_eq!(
-            game.entity_view_of(Target::Mob(32300)).effects,
-            vec![("minecraft:speed".to_owned(), 2, -1)]
-        );
-        assert!(matches(&game, 32300, speed_two));
-        assert!(!matches(
-            &game,
-            32300,
-            serde_json::json!({"minecraft:speed": {"amplifier": 5}})
-        ));
-        game.entities.mobs[0].add_effect("minecraft:fire_resistance", 400, 0);
-        assert!(matches(
-            &game,
-            32300,
-            serde_json::json!({
-                "minecraft:speed": {"amplifier": 2},
-                "minecraft:fire_resistance": {"amplifier": 0, "duration": 400}
-            })
-        ));
-        let mut finite = actor(32301);
-        finite.add_effect("minecraft:speed", 400, 0);
-        game.entities.mobs.push(finite);
-        assert!(matches(
-            &game,
-            32301,
-            serde_json::json!({
-                "minecraft:speed": {"amplifier": 0, "duration": 400}
-            })
-        ));
-        assert!(!matches(
-            &game,
-            32301,
-            serde_json::json!({
-                "minecraft:speed": {"amplifier": 0, "duration": {"max": 399}}
-            })
-        ));
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            let kind = game.res.mob_types()["minecraft:zombie"].clone();
+            let actor = || Mob::new(kind.clone(), 0.0);
+            let mob_key = admit_inert_mob(game, lp, 32300, actor());
+            let matches = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                           lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                           id,
+                           effects: Value| {
+                let view = game.entity_view_of(lp, Target::Mob(id));
+                assert_eq!(view.kind, "minecraft:zombie");
+                adv::entity(
+                    &serde_json::json!({"minecraft:effects": effects}),
+                    &view,
+                    &View(game, lp),
+                    [4.5, 200.0, 4.5],
+                )
+            };
+            let speed_two = serde_json::json!({"minecraft:speed": {"amplifier": 2}});
+            assert!(!matches(game, lp, 32300, speed_two.clone()));
+            game.with_mob_turn(lp, mob_key, |t| {
+                t.mob
+                    .add_effect_with(t.synced, "minecraft:speed", -1, 2, false, false)
+            });
+            // Vanilla's five-argument effect constructor uses particle visibility for the icon.
+            let mut hidden_speed = sunrise_sim::mobs::StoredEffect::new("minecraft:speed", -1, 2);
+            hidden_speed.show_icon = false;
+            assert_eq!(
+                lp.common.lv.bodies.mobs.get(mob_key).unwrap().extra.effects,
+                vec![hidden_speed]
+            );
+            assert_eq!(
+                game.entity_view_of(lp, Target::Mob(32300)).effects,
+                vec![("minecraft:speed".to_owned(), 2, -1)]
+            );
+            assert!(matches(game, lp, 32300, speed_two));
+            assert!(!matches(
+                game,
+                lp,
+                32300,
+                serde_json::json!({"minecraft:speed": {"amplifier": 5}})
+            ));
+            game.with_mob_turn(lp, mob_key, |t| {
+                t.mob
+                    .add_effect(t.synced, "minecraft:fire_resistance", 400, 0)
+            });
+            assert!(matches(
+                game,
+                lp,
+                32300,
+                serde_json::json!({
+                    "minecraft:speed": {"amplifier": 2},
+                    "minecraft:fire_resistance": {"amplifier": 0, "duration": 400}
+                })
+            ));
+            let finite = admit_inert_mob(game, lp, 32301, actor());
+            game.with_mob_turn(lp, finite, |t| {
+                t.mob.add_effect(t.synced, "minecraft:speed", 400, 0)
+            });
+            assert!(matches(
+                game,
+                lp,
+                32301,
+                serde_json::json!({
+                    "minecraft:speed": {"amplifier": 0, "duration": 400}
+                })
+            ));
+            assert!(!matches(
+                game,
+                lp,
+                32301,
+                serde_json::json!({
+                    "minecraft:speed": {"amplifier": 0, "duration": {"max": 399}}
+                })
+            ));
+        });
     }
 }
 
@@ -294,71 +414,97 @@ pub(crate) mod structure_tag_tests {
         )
         .unwrap();
         let set = |s: &str| json!(s);
-        let holds = |game: &sunrise_gameplay::game::ServerGame<'_>, tag: &str, id: &str| {
-            id_matches(&set(tag), "worldgen/structure", id, &View(game))
-        };
-        // A world without packs: the game's own tags.
-        assert!(game.server.world_tables.0.is_none());
-        assert!(holds(
-            &game,
-            "#minecraft:village",
-            "minecraft:village_taiga"
-        ));
-        assert!(holds(&game, "#shipwreck", "minecraft:shipwreck_beached"));
-        assert!(!holds(&game, "#minecraft:village", "minecraft:shipwreck"));
-        assert!(!View(&game).in_tag("worldgen/structure", "mypack:village", "minecraft:igloo"));
+        game.with_turn(|game, lp| {
+            let holds = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                         lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                         tag: &str,
+                         id: &str| {
+                id_matches(&set(tag), "worldgen/structure", id, &View(game, lp))
+            };
+            // A world without packs: the game's own tags.
+            assert!(game.server.world_tables.0.is_none());
+            assert!(holds(
+                game,
+                lp,
+                "#minecraft:village",
+                "minecraft:village_taiga"
+            ));
+            assert!(holds(game, lp, "#shipwreck", "minecraft:shipwreck_beached"));
+            assert!(!holds(
+                game,
+                lp,
+                "#minecraft:village",
+                "minecraft:shipwreck"
+            ));
+            assert!(!View(game, lp).in_tag(
+                "worldgen/structure",
+                "mypack:village",
+                "minecraft:igloo"
+            ));
 
-        // A pack's own tag (nesting the game's) and an addition to the game's.
-        let dir =
-            std::env::temp_dir().join(format!("sunrise-structure-tags-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let pack = dir.join("datapacks").join("mypack");
-        let tags = pack.join("data/mypack/tags/worldgen/structure");
-        let game_tags = pack.join("data/minecraft/tags/worldgen/structure");
-        std::fs::create_dir_all(&tags).unwrap();
-        std::fs::create_dir_all(&game_tags).unwrap();
-        std::fs::write(
-            pack.join("pack.mcmeta"),
-            r#"{"pack":{"description":"fixture"}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            tags.join("village.json"),
-            r##"{"values": ["#minecraft:village", "minecraft:igloo"]}"##,
-        )
-        .unwrap();
-        std::fs::write(
-            game_tags.join("shipwreck.json"),
-            r#"{"values": ["minecraft:ocean_ruin_cold"]}"#,
-        )
-        .unwrap();
-        let settings = json!({"enabled": ["file/mypack"], "disabled": []});
-        std::fs::write(dir.join("datapacks.json"), settings.to_string()).unwrap();
-        game.server.world_root = dir.clone();
-        let stack = sunrise_gameplay::game::functions::pack_stack(
-            &dir,
-            &root,
-            &sunrise_assets::resource_source::ResourceSource::directory(root.clone()),
-            &Default::default(),
-            false,
-            &[],
-            &[],
-        );
-        game.server.world_tables.0 = game
-            .stage_world_tables(&stack, false, &root)
-            .unwrap()
-            .tables;
-        assert!(game.server.world_tables.0.is_some());
-        assert!(holds(&game, "#mypack:village", "minecraft:igloo"));
-        assert!(holds(&game, "#mypack:village", "minecraft:village_plains"));
-        assert!(!holds(&game, "#mypack:village", "minecraft:shipwreck"));
-        assert!(holds(
-            &game,
-            "#minecraft:shipwreck",
-            "minecraft:ocean_ruin_cold"
-        ));
-        assert!(holds(&game, "#minecraft:shipwreck", "minecraft:shipwreck"));
-        let _ = std::fs::remove_dir_all(&dir);
+            // A pack's own tag (nesting the game's) and an addition to the game's.
+            let dir =
+                std::env::temp_dir().join(format!("sunrise-structure-tags-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let pack = dir.join("datapacks").join("mypack");
+            let tags = pack.join("data/mypack/tags/worldgen/structure");
+            let game_tags = pack.join("data/minecraft/tags/worldgen/structure");
+            std::fs::create_dir_all(&tags).unwrap();
+            std::fs::create_dir_all(&game_tags).unwrap();
+            std::fs::write(
+                pack.join("pack.mcmeta"),
+                r#"{"pack":{"description":"fixture"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                tags.join("village.json"),
+                r##"{"values": ["#minecraft:village", "minecraft:igloo"]}"##,
+            )
+            .unwrap();
+            std::fs::write(
+                game_tags.join("shipwreck.json"),
+                r#"{"values": ["minecraft:ocean_ruin_cold"]}"#,
+            )
+            .unwrap();
+            let settings = json!({"enabled": ["file/mypack"], "disabled": []});
+            std::fs::write(dir.join("datapacks.json"), settings.to_string()).unwrap();
+            game.server.session.install_fixture_root(dir.clone());
+            let stack = sunrise_gameplay::game::functions::pack_stack(
+                &dir,
+                &root,
+                &sunrise_assets::resource_source::ResourceSource::directory(root.clone()),
+                &Default::default(),
+                false,
+                &[],
+                &[],
+            );
+            game.server.world_tables.0 = game
+                .stage_world_tables(lp, &stack, false, &root)
+                .unwrap()
+                .tables;
+            assert!(game.server.world_tables.0.is_some());
+            assert!(holds(game, lp, "#mypack:village", "minecraft:igloo"));
+            assert!(holds(
+                game,
+                lp,
+                "#mypack:village",
+                "minecraft:village_plains"
+            ));
+            assert!(!holds(game, lp, "#mypack:village", "minecraft:shipwreck"));
+            assert!(holds(
+                game,
+                lp,
+                "#minecraft:shipwreck",
+                "minecraft:ocean_ruin_cold"
+            ));
+            assert!(holds(
+                game,
+                lp,
+                "#minecraft:shipwreck",
+                "minecraft:shipwreck"
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }
 
@@ -404,7 +550,7 @@ pub(crate) mod random_chance_command_tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
         game.set_allow_commands(true);
 
         let dir = std::env::temp_dir().join(format!("sunrise-h122-unit-{}", std::process::id()));
@@ -435,10 +581,10 @@ pub(crate) mod random_chance_command_tests {
             .unwrap();
         }
         std::fs::write(folder.join("pig.json"),r#"{"type":"minecraft:entity_properties","entity":"this","predicate":{"minecraft:entity_type":"minecraft:pig"}}"#).unwrap();
-        game.server.world_root = dir.clone();
-        game.reload_datapacks(false, &[]).unwrap();
-        assert!(game.run_command("scoreboard objectives add h122 dummy"));
-        assert!(game.run_command("function h122:admit"));
+        game.server.session.install_fixture_root(dir.clone());
+        game.reload_datapacks(lp, false, &[]).unwrap();
+        assert!(game.run_command(lp, "scoreboard objectives add h122 dummy"));
+        assert!(game.run_command(lp, "function h122:admit"));
         assert_eq!(game.score.board.score("pack", "h122").unwrap().value, 17);
         let tag = Tag::compound([
             ("id", Tag::String("minecraft:pig".into())),
@@ -455,21 +601,21 @@ pub(crate) mod random_chance_command_tests {
             ("NoAI", Tag::Byte(1)),
             ("NoGravity", Tag::Byte(1)),
         ]);
-        let id = game.load_mob(tag, None).unwrap();
-        assert_eq!(game.persist.uuids.get(&id), Some(&[122, 0, 0, 1]));
-        assert_eq!(game.entity_view_of(Target::Mob(id)).kind, "minecraft:pig");
-        let clock = game.world.game_time;
-        assert!(game.run_command("execute as 0000007a-0000-0000-0000-000000000001 if predicate h122:pig run scoreboard players set identity h122 1"));
+        let id = game.load_mob(lp, tag, None).unwrap();
+        assert_eq!(sunrise_gameplay_common::game::commands_common::entity_uuid_of(&lp.common.lv.store, id), Some([122, 0, 0, 1]));
+        assert_eq!(game.entity_view_of(lp, Target::Mob(id)).kind, "minecraft:pig");
+        let clock = game.level_data.game_time;
+        assert!(game.run_command(lp, "execute as 0000007a-0000-0000-0000-000000000001 if predicate h122:pig run scoreboard players set identity h122 1"));
         assert_eq!(game.score.board.score("identity", "h122").unwrap().value, 1);
         for row in &rows {
             let seed = row["seed"].as_i64().unwrap();
             let name = format!("h122:case_{}", row["case"]);
             assert!(game.server.fns.0.store.predicates.contains_key(&name));
-            game.world.random.set_seed(seed);
-            game.run_command("scoreboard players set branch h122 -99");
+            lp.common.lv.world.random.get_mut().set_seed(seed);
+            game.run_command(lp, "scoreboard players set branch h122 -99");
             game.server.exec.0 = Default::default();
-            let source = game.player_source();
-            game.execute_line(&format!("execute as 0000007a-0000-0000-0000-000000000001 if predicate {name} run scoreboard players set branch h122 1"),source).unwrap();
+            let source = game.player_source(lp);
+            game.execute_line(lp, &format!("execute as 0000007a-0000-0000-0000-000000000001 if predicate {name} run scoreboard players set branch h122 1"),source).unwrap();
             assert_eq!(
                 game.score.board.score("branch", "h122").unwrap().value,
                 if row["result"].as_bool().unwrap() {
@@ -479,7 +625,7 @@ pub(crate) mod random_chance_command_tests {
                 },
                 "{row}"
             );
-            let continuation: Vec<i64> = (0..4).map(|_| game.world.random.next_long()).collect();
+            let continuation: Vec<i64> = (0..4).map(|_| lp.common.lv.world.random.get_mut().next_long()).collect();
             let expected: Vec<i64> = row["continuation"]
                 .as_array()
                 .unwrap()
@@ -488,8 +634,8 @@ pub(crate) mod random_chance_command_tests {
                 .collect();
             assert_eq!(continuation, expected, "actual world RNG {row}");
         }
-        assert_eq!(game.world.game_time, clock);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(game.level_data.game_time, clock);
+        std::fs::remove_dir_all(dir).unwrap();});
     }
 }
 
@@ -514,18 +660,20 @@ pub(crate) mod custom_data_equipment_tests {
     #[ignore = "daily"]
     fn actual_mob_equipment_projects_typed_custom_data_into_named_predicate_evaluation() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
+            game.with_turn(|game, lp| {
             game.build_registries();
             game.set_allow_commands(true);
-            game.world.chunks.insert(
+            lp.common.lv.world.chunks.insert(
                 (0, 0),
                 std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
             );
-            game.block_ticks
+            lp.common.lv
+                .block_ticks
                 .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
                 .unwrap();
-            assert!(game.run_command("forceload add 0 0"));
-            assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
-            let clock = game.world.game_time;
+            assert!(game.run_command(lp, "forceload add 0 0"));
+            assert!(game.run_command(lp, "fill 0 199 0 15 199 15 stone"));
+            let clock = game.level_data.game_time;
             let rich = r#"{h289:1b,nested:{k:7,extra:9},entries:[{k:1b,extra:2b},{k:2b}],wide:9007199254740993L,spare:"keep"}"#;
             let mut failures = Vec::new();
             for (i, data) in [(1, Some(rich)), (2, None)] {
@@ -535,24 +683,22 @@ pub(crate) mod custom_data_equipment_tests {
                     format!(",components:{{\"minecraft:custom_data\":{d}}}")
                 });
                 let x = f64::from(i) + 0.5;
-                assert!(game.run_command(&format!(
+                assert!(game.run_command(lp, &format!(
                 "summon minecraft:pig {x} 200 4.5 {{UUID:[I;289,1,0,{i}],NoAI:1b,NoGravity:1b,Silent:1b,PersistenceRequired:1b,Health:10f,equipment:{{mainhand:{{id:\"minecraft:stick\",count:1{components}}}}}}}"
             )));
-                assert!(game.world.loaded(i, 4));
+                assert!(lp.common.lv.world.loaded(i, 4));
                 assert_eq!(
-                    &*game.res.facts().get(game.world.block(i, 199, 4)).name,
+                    &*game.res.facts().get(lp.common.lv.world.block(i, 199, 4)).name,
                     "minecraft:stone"
                 );
-                assert!(game.run_command(&format!("execute as {actor} if entity @s[type=pig,nbt={{UUID:[I;289,1,0,{i}],NoAI:1b,Health:10f,Pos:[{x}d,200d,4.5d]}}]")));
-                let id = *game
-                    .persist
-                    .uuids
-                    .iter()
-                    .find(|(_, value)| **value == uuid)
-                    .expect("actual admitted UUID")
-                    .0;
-                let mob = game.entities.mobs.iter().find(|m| m.core.id == id).unwrap();
-                assert!(mob.no_ai);
+                assert!(game.run_command(lp, &format!("execute as {actor} if entity @s[type=pig,nbt={{UUID:[I;289,1,0,{i}],NoAI:1b,Health:10f,Pos:[{x}d,200d,4.5d]}}]")));
+                let id = lp.common.lv.store.iter_live_bases().find(|(_, b)| b.uuid == uuid).map(|(_, b)| b.id.get()).expect("actual admitted UUID");
+                let mob = lp.common.lv.bodies.mobs.get(entity_key(lp, id).unwrap()).unwrap();
+                assert!(
+                    sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, entity_key(lp, id).unwrap())
+                        .unwrap()
+                        .no_ai()
+                );
                 let stack = finalize::item_stack(mob, finalize::MAINHAND)
                     .expect("actual loaded equipment stack");
                 assert_eq!((&*stack.item, stack.count), ("minecraft:stick", 1));
@@ -567,31 +713,45 @@ pub(crate) mod custom_data_equipment_tests {
                         Some(&expected)
                     );
                     assert_eq!(
-                        stack.custom_data().unwrap().get(&"h289".into()),
+                        stack.custom_data().unwrap().get_str("h289"),
                         Some(&Tag::Byte(1))
                     );
                     assert_eq!(
-                        stack.custom_data().unwrap().get(&"wide".into()),
+                        stack.custom_data().unwrap().get_str("wide"),
                         Some(&Tag::Long(9_007_199_254_740_993))
                     );
                     // Contradictory retained raw equipment must not replace actual stack state.
                     let (wrong, _) = parse_snbt(r#"{equipment:{mainhand:{id:"minecraft:stick",count:1,components:{"minecraft:custom_data":{h289:2b}}}}}"#).unwrap();
-                    let raw = game
-                        .persist
-                        .raw
-                        .entry(id)
-                        .or_insert_with(|| Tag::Compound(Default::default()));
-                    let Tag::Compound(raw) = raw else {
+                    let mut raw = lp
+                        .common
+                        .lv
+                        .store
+                        .raw(entity_key(lp, id).unwrap())
+                        .cloned()
+                        .unwrap_or_else(|| Tag::Compound(Default::default()));
+                    let Tag::Compound(compound) = &mut raw else {
                         panic!("actual raw compound")
                     };
-                    raw.insert("equipment".into(), wrong.get("equipment").unwrap().clone());
-                    assert!(game.run_command(&format!("execute if data entity {actor} equipment.mainhand.components{{\"minecraft:custom_data\":{{h289:1b}}}}")));
+                    compound.insert("equipment".into(), wrong.get("equipment").unwrap().clone());
+                    game.replace_persist_raw(lp, id, Some(raw));
+                    assert!(game.run_command(lp, &format!("execute if data entity {actor} equipment.mainhand.components{{\"minecraft:custom_data\":{{h289:1b}}}}")));
                 } else {
                     assert!(stack.custom_data().is_none());
-                    assert!(game.run_command(&format!("execute unless data entity {actor} equipment.mainhand.components.\"minecraft:custom_data\"")));
+                    assert!(game.run_command(lp, &format!("execute unless data entity {actor} equipment.mainhand.components.\"minecraft:custom_data\"")));
                 }
-                let mob = game.entities.mobs.iter().find(|m| m.core.id == id).unwrap();
-                let view = game.mob_entity(mob);
+                let mob = lp.common.lv.bodies.mobs.get(entity_key(lp, id).unwrap()).unwrap();
+                let mob_base = lp
+                    .common
+                    .lv
+                    .store
+                    .base(entity_key(lp, id).unwrap())
+                    .unwrap();
+                let synced = sunrise_sim::mobs::mob_synced_ref(
+                    &lp.common.lv.store,
+                    entity_key(lp, id).unwrap(),
+                )
+                .unwrap();
+                let view = game.mob_entity(lp, mob, mob_base, synced);
                 assert_eq!(
                     (
                         &*view.equipment[0].as_ref().unwrap().id,
@@ -618,25 +778,27 @@ pub(crate) mod custom_data_equipment_tests {
                 };
                 for (pattern, want) in probes {
                     let actual =
-                        game.conditions_hold(&condition(pattern), Some(&view), [x, 200.0, 4.5]);
+                        game.conditions_hold(lp, &condition(pattern), Some(&view), [x, 200.0, 4.5]);
                     if actual != want {
                         failures.push((i, pattern, actual, want));
                     }
                 }
-                // Existing non-equipment views are unprojected and retain unsupported legacy behavior.
-                assert!(game.loot_item_filter(&item_predicate("{h289:99b}"), &stack));
-                assert_eq!(game.world.game_time, clock, "zero observation ticks");
+                // A stack's own view reads its effective custom_data.
+                assert!(!game.loot_item_filter(lp, &item_predicate("{h289:99b}"), &stack));
+                assert_eq!(game.level_data.game_time, clock, "zero observation ticks");
             }
             assert!(
                 failures.is_empty(),
                 "actual mob-equipment custom_data mismatch: {failures:?}"
             );
         });
+        });
     }
 }
 
 #[cfg(test)]
 pub(crate) mod movement_predicate_tests {
+    use super::entity_key;
     use serde_json::json;
     use sunrise_core::geometry::Vec3;
     use sunrise_core::position::BlockPos;
@@ -649,14 +811,15 @@ pub(crate) mod movement_predicate_tests {
         let mut resources = None;
         let mut fixture = server_game(&mut resources);
         let game = fixture.game_mut();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
         game.set_allow_commands(true);
-        game.block_ticks
+        lp.common.lv
+            .block_ticks
             .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
             .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
-        assert!(game.world.loaded(4, 4));
+        assert!(game.run_command(lp, "forceload add 0 0"));
+        assert!(game.run_command(lp, "fill 0 199 0 15 199 15 stone"));
+        assert!(lp.common.lv.world.loaded(4, 4));
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("movement-world");
         let pack = root.join("datapacks/movement");
@@ -697,29 +860,31 @@ pub(crate) mod movement_predicate_tests {
             r#"{"type":"minecraft:all_of","terms":[]}"#,
         )
         .unwrap();
-        game.server.world_root = root;
-        game.reload_datapacks(false, &[]).unwrap();
-        assert!(game.run_command("scoreboard objectives add motion dummy"));
-        assert!(game.run_command("execute if predicate motion:always"));
-        let clock = game.world.game_time;
+        game.server.session.install_fixture_root(root);
+        game.reload_datapacks(lp, false, &[]).unwrap();
+        assert!(game.run_command(lp, "scoreboard objectives add motion dummy"));
+        assert!(game.run_command(lp, "execute if predicate motion:always"));
+        let clock = game.level_data.game_time;
         let actor = "000002a1-0000-0000-0000-000000000001";
-        assert!(game.run_command("summon pig 4.5 200 4.5 {UUID:[I;673,0,0,1],NoAI:1b,NoGravity:1b,Health:10f,Motion:[0d,0d,0d]}"));
-        assert!(game.run_command(&format!("execute as {actor} if entity @s[type=pig,nbt={{UUID:[I;673,0,0,1],Health:10f,Pos:[4.5d,200d,4.5d],Motion:[0d,0d,0d],NoAI:1b,NoGravity:1b}}]")));
-        assert!(game.run_command(&format!("execute as {actor} if predicate motion:identity")));
-        let id = *game
-            .persist
-            .uuids
-            .iter()
-            .find(|(_, u)| **u == [673, 0, 0, 1])
-            .unwrap()
-            .0;
-        let mob = game.entities.mobs.iter().find(|m| m.core.id == id).unwrap();
-        assert_eq!(mob.core.velocity, Vec3::ZERO);
-        assert_eq!(mob.fall_distance, 0.0);
-        assert!(mob.no_ai && mob.no_gravity);
-        assert!(mob.extra.mount.is_none());
+        assert!(game.run_command(lp, "summon pig 4.5 200 4.5 {UUID:[I;673,0,0,1],NoAI:1b,NoGravity:1b,Health:10f,Motion:[0d,0d,0d]}"));
+        assert!(game.run_command(lp, &format!("execute as {actor} if entity @s[type=pig,nbt={{UUID:[I;673,0,0,1],Health:10f,Pos:[4.5d,200d,4.5d],Motion:[0d,0d,0d],NoAI:1b,NoGravity:1b}}]")));
+        assert!(game.run_command(lp, &format!("execute as {actor} if predicate motion:identity")));
+        let id = lp.common.lv.store.iter_live_bases().find(|(_, b)| b.uuid == [673, 0, 0, 1]).map(|(_, b)| b.id.get()).unwrap();
+        let key = entity_key(lp, id).unwrap();
+        assert_eq!(lp.common.lv.store.base(key).unwrap().velocity, Vec3::ZERO);
+        assert_eq!(lp.common.lv.store.base(key).unwrap().fall_distance, 0.0);
+        let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap();
+        assert!(synced.no_ai() && synced.no_gravity());
+        assert!(
+            lp.common
+                .lv
+                .store
+                .riding()
+                .vehicle_of(sunrise_sim::store::occupant::ServerOccupant::Entity(key))
+                .is_none()
+        );
         let view = game.entity_view_of(
-            sunrise_gameplay_common::game::commands_common::Target::Mob(id),
+            lp, sunrise_gameplay_common::game::commands_common::Target::Mob(id),
         );
         assert_eq!(view.kind, "minecraft:pig");
         let mut failures = Vec::new();
@@ -732,13 +897,13 @@ pub(crate) mod movement_predicate_tests {
                     .predicates
                     .contains_key(&format!("motion:{name}"))
             );
-            let direct = game.conditions_hold(&p, Some(&view), [4.5, 200.0, 4.5]);
+            let direct = game.conditions_hold(lp, &p, Some(&view), [4.5, 200.0, 4.5]);
             if direct != want {
                 failures.push(format!("direct {name}: {direct} != {want}"));
             }
-            assert!(game.run_command("scoreboard players set result motion 91"));
-            assert!(game.run_command("scoreboard players set success motion 17"));
-            game.run_command(&format!("execute store result score result motion store success score success motion as {actor} if predicate motion:{name}"));
+            assert!(game.run_command(lp, "scoreboard players set result motion 91"));
+            assert!(game.run_command(lp, "scoreboard players set success motion 17"));
+            game.run_command(lp, &format!("execute store result score result motion store success score success motion as {actor} if predicate motion:{name}"));
             for key in ["result", "success"] {
                 let value = game.score.board.score(key, "motion").unwrap().value;
                 if value != i32::from(want) {
@@ -746,11 +911,11 @@ pub(crate) mod movement_predicate_tests {
                 }
             }
         }
-        assert_eq!(game.world.game_time, clock, "zero observation ticks");
+        assert_eq!(game.level_data.game_time, clock, "zero observation ticks");
         assert!(
             failures.is_empty(),
             "actual movement predicate mismatches: {failures:?}"
-        );
+        );});
     }
 }
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

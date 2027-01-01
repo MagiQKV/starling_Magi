@@ -219,28 +219,31 @@ pub(in crate::game::client_side) fn stonecutter_scroll_to(
 }
 
 impl ClientGame<'_> {
-    pub fn open_station_client(&mut self, station: Station) {
-        self.common.station = Some(station);
+    pub fn open_station_client(&mut self, lp: &mut crate::game::ClientTurn, station: Station) {
+        lp.common.pl.station = Some(station);
         self.client.station_ui = Some(StationUi::new());
         self.client.station_loom = Default::default();
     }
 
-    pub fn clear_station_client(&mut self) {
-        self.common.station = None;
+    pub fn clear_station_client(&mut self, lp: &mut crate::game::ClientTurn) {
+        lp.common.pl.station = None;
         self.client.station_ui = None;
         self.client.station_loom = Default::default();
     }
 
-    pub(in crate::game) fn close_station_client(&mut self) {
+    pub(in crate::game) fn close_station_client(&mut self, lp: &mut crate::game::ClientTurn) {
         assert!(
             !self.is_logical_server(),
             "close_station_client called on Server role"
         );
-        self.clear_station_client();
+        self.clear_station_client(lp);
     }
 
-    pub(in crate::game::client_side) fn station_and_ui(&self) -> Option<(&Station, &StationUi)> {
-        let s = self.common.station.as_ref()?;
+    pub(in crate::game::client_side) fn station_and_ui<'a>(
+        &'a self,
+        lp: &'a crate::game::ClientTurn,
+    ) -> Option<(&'a Station, &'a StationUi)> {
+        let s = lp.common.pl.station.as_ref()?;
         let Some(ui) = self.client.station_ui.as_ref() else {
             debug_assert!(false, "open client station missing StationUi");
             return None;
@@ -248,10 +251,11 @@ impl ClientGame<'_> {
         Some((s, ui))
     }
 
-    pub(in crate::game::client_side) fn station_and_ui_mut(
-        &mut self,
-    ) -> Option<(&mut Station, &mut StationUi)> {
-        let s = self.common.station.as_mut()?;
+    pub(in crate::game::client_side) fn station_and_ui_mut<'a>(
+        &'a mut self,
+        lp: &'a mut crate::game::ClientTurn,
+    ) -> Option<(&'a mut Station, &'a mut StationUi)> {
+        let s = lp.common.pl.station.as_mut()?;
         let Some(ui) = self.client.station_ui.as_mut() else {
             debug_assert!(false, "open client station missing StationUi");
             return None;

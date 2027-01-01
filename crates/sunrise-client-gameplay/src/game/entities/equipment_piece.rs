@@ -3,6 +3,9 @@ use super::stock_layer_mask::StockLayerMask;
 use super::*;
 use mod_api::{ArmorLayerPass, ArmorLayerSlot, StockLayer};
 use sunrise_client::mobs::render::EquipmentModel;
+use sunrise_client_render::equipment_layer::EquipmentLayer;
+#[cfg(feature = "client")]
+use sunrise_client_render::equipment_layer::LayerType;
 use sunrise_sim::mobs::finalize::EquipmentRead;
 
 pub(in crate::game) use sunrise_client::mobs::render::ArmorSlot;
@@ -111,8 +114,69 @@ pub(in crate::game) struct EquipmentAssetLayer {
     pub use_player_texture: bool,
     pub color_when_undyed: Option<u32>,
 }
+impl From<&EquipmentLayer> for EquipmentAssetLayer {
+    fn from(layer: &EquipmentLayer) -> Self {
+        Self {
+            texture: layer.sprite.clone(),
+            dyeable: layer.dyeable,
+            use_player_texture: layer.use_player_texture,
+            color_when_undyed: layer.color_when_undyed,
+        }
+    }
+}
 pub(in crate::game) type EquipmentAssets =
     HashMap<String, HashMap<String, Vec<EquipmentAssetLayer>>>;
+
+/// A `SimpleEquipmentLayer`: the `kind` layers of the asset the stack in `slot` names, drawn on `model`.
+#[cfg(feature = "client")]
+struct BodyRoute {
+    slot: usize,
+    kind: LayerType,
+    model: &'static str,
+}
+
+/// The body-armour then saddle layers of a species, in vanilla's layer order.
+#[cfg(feature = "client")]
+fn body_routes(mob: &Mob) -> [Option<BodyRoute>; 2] {
+    use LayerType as L;
+    use sunrise_sim::mobs::Species as S;
+    let adult = !mob.is_baby();
+    let armor = match mob.species() {
+        S::Horse => Some(("horse_armor#main", L::HorseBody)),
+        S::ZombieHorse | S::SkeletonHorse => Some(("undead_horse_armor#main", L::HorseBody)),
+        S::Nautilus | S::ZombieNautilus if adult => Some(("nautilus_armor#main", L::NautilusBody)),
+        S::Wolf if adult => Some(("wolf_armor#main", L::WolfBody)),
+        S::HappyGhast => Some((
+            if adult {
+                "happy_ghast_harness#main"
+            } else {
+                "happy_ghast_baby_harness#main"
+            },
+            L::HappyGhastBody,
+        )),
+        _ => None,
+    };
+    let saddle = match mob.species() {
+        S::Horse => Some(("horse#saddle", L::HorseSaddle)),
+        S::Donkey => Some(("donkey#saddle", L::DonkeySaddle)),
+        S::Mule => Some(("mule#saddle", L::MuleSaddle)),
+        S::SkeletonHorse => Some(("skeleton_horse#saddle", L::SkeletonHorseSaddle)),
+        S::ZombieHorse => Some(("zombie_horse#saddle", L::ZombieHorseSaddle)),
+        S::Camel => Some(("camel#saddle", L::CamelSaddle)),
+        S::CamelHusk => Some(("camel#saddle", L::CamelHuskSaddle)),
+        S::Pig => Some(("pig#saddle", L::PigSaddle)),
+        S::Strider => Some(("strider#saddle", L::StriderSaddle)),
+        S::Nautilus | S::ZombieNautilus => Some(("nautilus#saddle", L::NautilusSaddle)),
+        _ => None,
+    };
+    let route = |slot, (model, kind)| BodyRoute { slot, kind, model };
+    [
+        armor.map(|a| route(sunrise_items::equipment::BODY, a)),
+        saddle
+            .filter(|_| adult)
+            .map(|s| route(sunrise_items::equipment::SADDLE, s)),
+    ]
+}
 
 fn resolve_piece<'a>(
     equippable: sunrise_sim::item_sync::Equippable,
@@ -157,7 +221,9 @@ fn resolve_piece<'a>(
 impl crate::game::ClientGame<'_> {
     pub(in crate::game::client_side) fn mob_equipment_layers(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        synced: sunrise_sim::mobs::MobSyncedRef<'_>,
         pass: EquipmentPass,
         hidden_layers: StockLayerMask,
     ) -> Vec<sunrise_client::mobs::render::Layer> {
@@ -181,15 +247,18 @@ impl crate::game::ClientGame<'_> {
                 else {
                     continue;
                 };
-                let Some(key) =
-                    render::equipment_model_key(mob, layer, self.client_res().client_mob_models())
-                else {
+                let Some(key) = render::equipment_model_key(
+                    mob,
+                    synced,
+                    layer,
+                    self.client_res().client_mob_models(),
+                ) else {
                     continue;
                 };
                 // The mob renderer resolves CEM textures before applying their emissive overlay.
                 // Do not submit the default texture's glow a second time here.
                 for material in self
-                    .equipment_materials(&piece, &read, pass)
+                    .equipment_materials(lp, &piece, &read, pass)
                     .into_iter()
                     .filter(|m| !m.glows)
                 {
@@ -213,56 +282,87 @@ impl crate::game::ClientGame<'_> {
         out
     }
 
-    /// `SimpleEquipmentLayer` for the body armour of a horse, an undead horse or a nautilus: the
-    /// `horse_body` or `nautilus_body` layers of the equipment asset the stack's `equippable`
-    /// names (`EquipmentLayerRenderer`), in any namespace.
+    /// `SimpleEquipmentLayer` and `WolfArmorLayer`: the layers of the asset a body or saddle stack's `equippable` names, dyed by the stack.
     fn body_equipment_layers(&self, mob: &Mob) -> Vec<sunrise_client::mobs::render::Layer> {
         use sunrise_client::mobs::render;
-        use sunrise_sim::mobs::Species as S;
-        let (model, kind) = match mob.species() {
-            S::Horse => ("horse_armor#main", "horse_body"),
-            S::ZombieHorse | S::SkeletonHorse => ("undead_horse_armor#main", "horse_body"),
-            S::Nautilus | S::ZombieNautilus if !mob.is_baby() => {
-                ("nautilus_armor#main", "nautilus_body")
-            }
-            _ => return Vec::new(),
-        };
-        let Some(stack) = mob.extra.body_stack() else {
-            return Vec::new();
-        };
-        let Some(equippable) = sunrise_sim::item_sync::equippable(stack, self.common.res.items())
-        else {
-            return Vec::new();
-        };
-        let Some(layers) = equippable
-            .asset_id
-            .as_ref()
-            .filter(|_| equippable.slot == "body")
-            .and_then(|asset| self.client.armor_stand_assets.0.equipment.get(asset))
-            .and_then(|kinds| kinds.get(kind))
-        else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-        for layer in layers {
-            let color = crate::game::client_side::armor_stands_client::layer_color(
-                layer.dyeable,
-                layer.color_when_undyed,
-                Some(stack),
-            );
-            if color == 0 {
+        for route in body_routes(mob).into_iter().flatten() {
+            let Some(stack) = mob.extra.slot_stack(route.slot) else {
                 continue;
+            };
+            let Some(asset) = sunrise_sim::item_sync::equippable(stack, self.common.res.items())
+                .and_then(|equippable| equippable.asset_id)
+            else {
+                continue;
+            };
+            let layers = self
+                .client
+                .armor_stand_assets
+                .0
+                .equipment
+                .get(&asset)
+                .and_then(|kinds| kinds.get(route.kind.name()))
+                .map_or(&[][..], Vec::as_slice);
+            for layer in layers {
+                let color = crate::game::client_side::armor_stands_client::layer_color(
+                    layer.dyeable,
+                    layer.color_when_undyed,
+                    Some(stack),
+                );
+                if color == 0 {
+                    continue;
+                }
+                let Some((name, _)) = self
+                    .client
+                    .gui
+                    .atlas
+                    .sprites
+                    .get_key_value(layer.texture.as_str())
+                else {
+                    continue;
+                };
+                out.push(render::Layer::equipment(route.model, name, color, 0));
             }
-            let Some((name, _)) = self
+            if route.kind == LayerType::WolfBody
+                && let Some(cracks) =
+                    render::wolf_armor_cracks(stack, self.items().stack_max_damage(stack) as i32)
+            {
+                out.push(render::Layer::equipment(
+                    route.model,
+                    cracks,
+                    0xFFFF_FFFF,
+                    0,
+                ));
+            }
+        }
+        if mob.species() == sunrise_sim::mobs::Species::HappyGhast
+            && sunrise_sim::mobs::happy_ghast::is_leash_holder(mob)
+            && mob
+                .extra
+                .slot_stack(sunrise_items::equipment::BODY)
+                .is_some_and(|stack| {
+                    self.items()
+                        .item_tags
+                        .get("minecraft:harnesses")
+                        .is_some_and(|tag| tag.contains(&*stack.item))
+                })
+            && let Some((name, _)) = self
                 .client
                 .gui
                 .atlas
                 .sprites
-                .get_key_value(layer.texture.as_str())
-            else {
-                continue;
-            };
-            out.push(render::Layer::equipment(model, name, color, 0));
+                .get_key_value("entity/ghast/happy_ghast_ropes")
+        {
+            out.push(render::Layer::equipment(
+                if mob.is_baby() {
+                    "happy_ghast_baby_ropes#main"
+                } else {
+                    "happy_ghast_ropes#main"
+                },
+                name,
+                0xFFFF_FFFF,
+                0,
+            ));
         }
         out
     }
@@ -318,6 +418,7 @@ pub(in crate::game) struct ResolvedEquipmentLayer<'a> {
 impl crate::game::ClientGame<'_> {
     pub(in crate::game::client_side) fn equipment_materials<'a>(
         &'a self,
+        lp: &crate::game::ClientTurn,
         piece: &EquipmentPiece<'_>,
         read: &EquipmentRead<'_>,
         pass: EquipmentPass,
@@ -354,7 +455,7 @@ impl crate::game::ClientGame<'_> {
         let glow = |name: &str| emissive.overlay(name).and_then(bind);
         if pass == EquipmentPass::Draw
             && let Some(materials) =
-                self.extended_equipment_materials(piece, read, trim, texture, glow)
+                self.extended_equipment_materials(lp, piece, read, trim, texture, glow)
         {
             return materials;
         }
@@ -667,7 +768,7 @@ mod material_tests {
                 .get("minecraft:horse")
                 .unwrap()
                 .clone();
-            let mut horse = Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
+            let mut horse = Mob::new(kind, 0.0);
             let mut armor = ItemStack::new("example:obsidian_horse_armor", 1);
             armor.data_mut().set_other(
                 "minecraft:equippable",
@@ -677,8 +778,16 @@ mod material_tests {
                 ])),
             );
             horse.extra.set_body_stack(Some(armor));
-            let layers =
-                game.mob_equipment_layers(&horse, EquipmentPass::Draw, StockLayerMask::EMPTY);
+            let horse_synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&horse, None);
+            let layers = game.with_here(|game, lp| {
+                game.mob_equipment_layers(
+                    lp,
+                    &horse,
+                    horse_synced.read(),
+                    EquipmentPass::Draw,
+                    StockLayerMask::EMPTY,
+                )
+            });
             assert_eq!(layers.len(), 1);
             assert_eq!(&*layers[0].model, "horse_armor#main");
             assert_eq!(&*layers[0].texture, texture);

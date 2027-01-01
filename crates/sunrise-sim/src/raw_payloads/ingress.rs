@@ -148,6 +148,10 @@ impl<T> Producer<T> {
     pub fn send(&self, value: T) -> Result<(), Refused<T>> {
         self.prepare(value)?.publish()
     }
+    /// The owned bytes `value` is charged when sent on this channel.
+    pub fn charge_of(&self, value: &T) -> usize {
+        (self.charge)(value)
+    }
     /// Apply backpressure on the receiving thread without refusing this record.
     pub fn send_wait(&self, value: T) -> Result<(), Refused<T>> {
         let charge = (self.charge)(&value);
@@ -171,6 +175,23 @@ impl<T> Producer<T> {
         self.sender
             .reserve(total_bytes - byte_channel::message_overhead::<T>())
             .expect("hold the remaining test ingress credit")
+    }
+
+    /// Hold all free credit but `spare` bytes until the permit drops, probing for the capacity.
+    #[cfg(test)]
+    pub fn hold_test_credit_except(&self, spare: usize) -> byte_channel::Permit<T> {
+        let (mut fits, mut over) = (0, usize::MAX >> 1);
+        while over - fits > 1 {
+            let mid = fits + (over - fits) / 2;
+            if self.sender.reserve(mid).is_ok() {
+                fits = mid;
+            } else {
+                over = mid;
+            }
+        }
+        self.sender
+            .reserve(fits - spare)
+            .expect("hold the free test ingress credit")
     }
 
     pub fn send_terminal(&self, value: T) -> Result<(), Refused<T>> {

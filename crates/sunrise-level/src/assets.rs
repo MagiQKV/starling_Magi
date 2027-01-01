@@ -122,7 +122,7 @@ pub struct Assets {
     pub properties: Properties,
     pub material_states: [BlockStateId; 6],
     /// Block names in `#minecraft:blocks_fluid_flow` (fluid flow vectors).
-    pub blocks_fluid_flow: BTreeSet<String>,
+    pub blocks_fluid_flow: BTreeSet<String>, // LOOKUP
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -163,9 +163,11 @@ impl Assets {
             );
         }
         let members = |tag: &str| built.tags.get(tag).into_iter().flatten();
+        // LOOKUP
         let motion: BTreeSet<_> = members("minecraft:blocks_motion_in_heightmap")
             .map(String::as_str)
             .collect();
+        // LOOKUP
         let no_leaves: BTreeSet<_> = members("minecraft:blocks_motion_in_heightmap_no_leaves")
             .map(String::as_str)
             .collect();

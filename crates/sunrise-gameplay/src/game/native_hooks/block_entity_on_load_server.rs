@@ -3,17 +3,21 @@ use super::*;
 use mod_api::{BlockEntityScope, BlockEntitySideScope};
 
 impl crate::game::ServerGame<'_> {
-    pub(in crate::game) fn server_fire_pending_block_entity_loads(&mut self) {
-        self.fire_pending_block_entity_data_loads();
-        if !self.common.world.block_entities.has_pending_on_load() {
+    pub(in crate::game) fn server_fire_pending_block_entity_loads(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        self.fire_pending_block_entity_data_loads(lp);
+        if !lp.common.lv.world.block_entities.has_pending_on_load() {
             return;
         }
-        let Some(level) = self.level(self.common.dim.id()) else {
+        let Some(level) = self.level(lp, lp.common.lv.dim().id()) else {
             return;
         };
-        let mut remaining = self.common.world.block_entities.pending_on_load_len();
-        while let Some((pos, generation)) = self
+        let mut remaining = lp.common.lv.world.block_entities.pending_on_load_len();
+        while let Some((pos, generation)) = lp
             .common
+            .lv
             .world
             .block_entities
             .next_on_load_in_batch(&mut remaining)
@@ -21,7 +25,7 @@ impl crate::game::ServerGame<'_> {
             if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntityOnLoad) {
                 continue;
             }
-            let Some(BlockEntity::Mod(entity)) = self.common.world.block_entities.get(&pos) else {
+            let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&pos) else {
                 continue;
             };
             let Some(id) = mod_api::__private::block_entity_type_key(entity.id()) else {
@@ -32,7 +36,7 @@ impl crate::game::ServerGame<'_> {
                 [pos.0, pos.1, pos.2],
                 generation,
             );
-            let mut access = ResidentBlockEntityAccess::on_load(self, subject);
+            let mut access = ResidentBlockEntityAccess::on_load(lp, self, subject);
             sunrise_gameplay_common::game::native_hooks::native_block_entity_on_load(
                 mod_api::__private::BlockEntityOnLoadCall {
                     id,
@@ -45,23 +49,31 @@ impl crate::game::ServerGame<'_> {
     /// A replacement can inherit a ticker slot later in the current pass.
     /// Deliver its attachment notice before lending its resident row to that tick.
     /// Returns whether the resident ticker was dispatched.
-    pub fn tick_mod_block_entity(&mut self, pos: Pos) -> bool {
+    pub fn tick_mod_block_entity(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: Pos,
+    ) -> bool {
         if mod_api::__private::any_mod_disabled()
-            && let Some(BlockEntity::Mod(entity)) = self.common.world.block_entities.get(&pos)
+            && let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&pos)
             && mod_api::__private::block_entity_owner_disabled(entity.id())
         {
             return false;
         }
-        if self.common.world.block_entities.has_pending_on_load()
-            || self.common.world.block_entities.has_pending_data_load()
+        if lp.common.lv.world.block_entities.has_pending_on_load()
+            || lp.common.lv.world.block_entities.has_pending_data_load()
         {
-            let generation = self.common.world.block_entities.generation(&pos);
-            self.fire_pending_block_entity_loads();
-            if self.common.world.block_entities.generation(&pos) != generation {
+            // A load callback can stop this slot or restart it under a new token: compare both.
+            let generation = lp.common.lv.world.block_entities.generation(&pos);
+            let token = lp.common.lv.world.block_entities.ticker_token(&pos);
+            self.fire_pending_block_entity_loads(lp);
+            if lp.common.lv.world.block_entities.generation(&pos) != generation
+                || lp.common.lv.world.block_entities.ticker_token(&pos) != token
+            {
                 return false;
             }
         }
-        self.tick_mod_block_entity_loaded(pos)
+        self.tick_mod_block_entity_loaded(lp, pos)
     }
 }
 

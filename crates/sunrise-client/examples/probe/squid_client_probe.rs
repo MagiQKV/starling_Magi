@@ -7,9 +7,10 @@ use std::{
 };
 use sunrise_client::{
     Result,
-    mobs::{Mob, MobTypes, aquatic},
+    mobs::{Mob, MobSyncedWork, MobTypes, aquatic},
 };
 use sunrise_core::geometry::Vec3;
+use sunrise_sim::store::base::{BaseFlags, EntityBase};
 
 pub fn main() -> Result<()> {
     let args: Vec<_> = crate::args().collect();
@@ -23,9 +24,18 @@ pub fn main() -> Result<()> {
         let kind = Arc::new(
             types.types[&format!("minecraft:{}", row["species"].as_str().unwrap())].clone(),
         );
-        let mut mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
-        mob.fluids.in_water = row["water"].as_bool().unwrap();
-        mob.core.velocity = Vec3::new(
+        let mut mob = Mob::new(kind, 0.0);
+        let synced = MobSyncedWork::for_mob(&mob, None);
+        let mut base = EntityBase::new(
+            mod_api::EntityId::new(1).expect("a probe mob's id is not zero"),
+            mob.kind.type_key,
+            [0; 4],
+            Vec3::ZERO,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        );
+        base.flags
+            .set(BaseFlags::IN_WATER, row["water"].as_bool().unwrap());
+        base.velocity = Vec3::new(
             row["x"].as_f64().unwrap(),
             row["y"].as_f64().unwrap(),
             row["z"].as_f64().unwrap(),
@@ -37,10 +47,10 @@ pub fn main() -> Result<()> {
         if row["reset"].as_bool().unwrap() {
             aquatic::squid_cycle_event(&mut mob);
         }
-        let velocity = mob.core.velocity;
-        aquatic::squid_client_step(&mut mob, &mut Vec::new());
+        let velocity = base.velocity;
+        aquatic::squid_client_step(&mut mob, &mut base, synced.read(), &mut Vec::new());
         assert_eq!(
-            velocity, mob.core.velocity,
+            velocity, base.velocity,
             "a remote animation must preserve packet velocity"
         );
         write!(out, "{:08x}", mob.body_yaw.to_bits())?;

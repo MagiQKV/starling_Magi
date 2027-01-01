@@ -10,9 +10,13 @@ pub(in crate::game) fn native_tags_updated(
 
 pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// Tags changed on this side (NeoForge's `TagsUpdatedEvent`), after they are readable.
-    fn native_tags_updated(&mut self, cause: mod_api::TagsUpdateCause) {
+    fn native_tags_updated(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        cause: mod_api::TagsUpdateCause,
+    ) {
         native_tags_updated(
-            <Self::State as crate::game::Side>::as_reload_context(self),
+            crate::game::SideAtRef::as_reload_context(&self.at_ref(lp)),
             cause,
         );
     }

@@ -5,12 +5,11 @@ impl ServerGame<'_> {
         false
     }
 
-    /// `PlayerList.isOp` for the player acting now: a server's guest by their
-    /// own level, else the window's player.
-    pub(in crate::game) fn acting_player_is_op(&self) -> bool {
-        self.server
-            .lan_acting_permission
-            .unwrap_or(self.common.ui.registries.permission)
-            > 0
+    /// `PlayerList.isOp` for the player acting now: their record's permission level.
+    pub(in crate::game) fn acting_player_is_op(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> bool {
+        lp.pl.permission > 0
     }
 }

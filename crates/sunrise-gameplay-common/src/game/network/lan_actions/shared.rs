@@ -23,7 +23,7 @@ pub struct GuestCommand {
     pub quiet: bool,
 }
 
-/// Why a guest's turn didn't start (`as_guest_at`).
+/// Why a guest's turn didn't start (`as_player_at`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnRefused {
     /// No guest has that `conn` at that place in the list, or it has no body.
@@ -94,15 +94,20 @@ mod issue_6825_tests {
     }
 
     fn reach_reads_the_live_body() {
+        use sunrise_sim::lan::{GuestRead, TestRecord, guest::LiveGuestView};
         let resources = motion_resources();
-        let mut g = crate::game::native_player_death::tests::new_guest(1, 123);
-        g.position = [0.0, 0.0, 0.0];
+        let g = crate::game::native_player_death::tests::new_guest(1, 123);
+        let mut record = TestRecord::new();
         let mut motion = sunrise_sim::motion::PlayerMotion::new(&resources, Vec3::ZERO);
         motion.dimensions = Pose::Standing.dimensions(1.0);
-        g.motion = Some(Box::new(motion));
-        let set_range = |g: &mut sunrise_sim::lan::guest::Guest, amount: f64, present: bool| {
-            g.motion
-                .as_mut()
+        let mut parts = record.body_parts();
+        parts.body.install(|_| Box::new(motion));
+        parts.body.settle(sunrise_sim::lan::HealthApply::Always);
+        let set_range = |record: &mut TestRecord, amount: f64, present: bool| {
+            record
+                .body_parts()
+                .body
+                .motion_mut()
                 .unwrap()
                 .set_modifier(
                     "minecraft:entity_interaction_range",
@@ -113,51 +118,40 @@ mod issue_6825_tests {
                 )
                 .unwrap();
         };
+        let reach = |record: &TestRecord, bounds: &Aabb| {
+            guest_within_entity_range(
+                &LiveGuestView::from_guest(GuestRead {
+                    row: &g,
+                    player: record.view(),
+                    body: record.body_view(),
+                    progress: record.progress_view(),
+                    mode: record.mode_view(),
+                }),
+                bounds,
+                4.0,
+            )
+        };
 
         // Eight blocks away: out of the 3-block default plus the menus' 4-block buffer.
         let far = Aabb::new(Vec3::new(8.0, 0.0, 0.0), Vec3::new(9.0, 2.0, 1.0));
-        assert!(!guest_within_entity_range(
-            &sunrise_sim::lan::guest::LiveGuestView::from_guest(&g),
-            &far,
-            4.0,
-        ));
-        set_range(&mut g, 2.0, true);
-        assert!(guest_within_entity_range(
-            &sunrise_sim::lan::guest::LiveGuestView::from_guest(&g),
-            &far,
-            4.0,
-        ));
+        assert!(!reach(&record, &far));
+        set_range(&mut record, 2.0, true);
+        assert!(reach(&record, &far));
 
         // Six blocks away: inside the default 3 plus 4, outside a live range lowered to 1.
         let six = Aabb::new(Vec3::new(6.0, 0.0, 0.0), Vec3::new(7.0, 2.0, 1.0));
-        set_range(&mut g, 0.0, false);
-        assert!(guest_within_entity_range(
-            &sunrise_sim::lan::guest::LiveGuestView::from_guest(&g),
-            &six,
-            4.0,
-        ));
-        set_range(&mut g, -2.0, true);
-        assert!(!guest_within_entity_range(
-            &sunrise_sim::lan::guest::LiveGuestView::from_guest(&g),
-            &six,
-            4.0,
-        ));
-        set_range(&mut g, 0.0, false);
+        set_range(&mut record, 0.0, false);
+        assert!(reach(&record, &six));
+        set_range(&mut record, -2.0, true);
+        assert!(!reach(&record, &six));
+        set_range(&mut record, 0.0, false);
 
         // The same guest standing reaches a box above it; swimming lowers the eyes
         // by 1.22 blocks and the box leaves the range.
         let above = Aabb::new(Vec3::new(0.0, 7.5, 0.0), Vec3::new(1.0, 8.5, 1.0));
-        assert!(guest_within_entity_range(
-            &sunrise_sim::lan::guest::LiveGuestView::from_guest(&g),
-            &above,
-            4.0,
-        ));
-        g.motion.as_mut().unwrap().dimensions = Pose::Swimming.dimensions(1.0);
-        assert!(!guest_within_entity_range(
-            &sunrise_sim::lan::guest::LiveGuestView::from_guest(&g),
-            &above,
-            4.0,
-        ));
+        assert!(reach(&record, &above));
+        record.body_parts().body.motion_mut().unwrap().dimensions = Pose::Swimming.dimensions(1.0);
+        assert!(!reach(&record, &above));
     }
 }
 /// Kept at LAN action scope to preserve its published internals target path.

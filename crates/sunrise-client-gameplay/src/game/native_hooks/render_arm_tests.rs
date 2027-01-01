@@ -83,51 +83,57 @@ fn a_render_arm_textured_quad_is_refused_as_a_hand_draw() {
             root,
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
             |game| {
-                let mut render = sunrise_client_render::assets::RenderAssets::unpublished();
-                render.mod_pipelines = Pipelines::load(
-                    &sunrise_assets::resource_source::ResourceSource::directory(
-                        "/nonexistent/sunrise-test-assets".into(),
-                    ),
-                    7,
-                )
-                .unwrap();
-                game.client.client_pack.render = Arc::new(render);
-                let texture = Identifier::parse("arm-texture:dynamic/panel").unwrap();
-                game.client.dynamic_textures.bind(1, 64);
-                game.client
-                    .dynamic_textures
-                    .create("arm-texture", &texture, [2, 2], 1, &[0x7f; 16])
+                game.with_here(|game, lp| {
+                    let mut render = sunrise_client_render::assets::RenderAssets::unpublished();
+                    render.mod_pipelines = Pipelines::load(
+                        &sunrise_assets::resource_source::ResourceSource::directory(
+                            "/nonexistent/sunrise-test-assets".into(),
+                        ),
+                        7,
+                    )
                     .unwrap();
-                let render_type = game
-                    .client
-                    .client_pack
-                    .render
-                    .textured_render_type(BuiltinRenderType::EntitySolid, &texture)
-                    .unwrap();
-                *state.render_type.lock().unwrap() = Some(render_type);
-                // Outside a hand draw the same quad draws, naming its texture.
-                let mut outside = crate::game::client_side::native_block_entity_draw::tests::draw();
-                assert!(game.native_draw_textured_quad(
-                    &mut outside,
-                    render_type,
-                    MARK,
-                    UNIT_UV,
-                    0xFF_FF_FF
-                ));
-                let outside = outside.into_vertices();
-                assert_eq!(outside.len(), 4);
-                assert!(
-                    outside
-                        .iter()
-                        .all(|v| v.layer == DYNAMIC_TEXTURE_SOLID_OVERLAY)
-                );
-                crate::game::client_side::item_use_client::tests::stand_in_first_person(game);
-                let arm = game.hand_geometry(0.0);
-                // A sword in the main hand: `render_hand` is asked, `render_arm` is not.
-                let sword = sunrise_items::items::ItemStack::new("minecraft:iron_sword", 1);
-                game.common.inventory[game.common.selected] = Some(sword);
-                game.client.visible_hands[0].1 = game.inventory[game.selected].clone();
-                drawn = Some((arm, game.hand_geometry(0.0)));
+                    game.client.client_pack.render = Arc::new(render);
+                    let texture = Identifier::parse("arm-texture:dynamic/panel").unwrap();
+                    game.client.dynamic_textures.bind(1, 64);
+                    game.client
+                        .dynamic_textures
+                        .create("arm-texture", &texture, [2, 2], 1, &[0x7f; 16], |_| Ok(()))
+                        .unwrap();
+                    let render_type = game
+                        .client
+                        .client_pack
+                        .render
+                        .textured_render_type(BuiltinRenderType::EntitySolid, &texture)
+                        .unwrap();
+                    *state.render_type.lock().unwrap() = Some(render_type);
+                    // Outside a hand draw the same quad draws, naming its texture.
+                    let mut outside =
+                        crate::game::client_side::native_block_entity_draw::tests::draw();
+                    assert!(game.native_draw_textured_quad(
+                        &mut outside,
+                        render_type,
+                        MARK,
+                        UNIT_UV,
+                        0xFF_FF_FF
+                    ));
+                    let outside = outside.into_vertices();
+                    assert_eq!(outside.len(), 4);
+                    assert!(
+                        outside
+                            .iter()
+                            .all(|v| v.layer == DYNAMIC_TEXTURE_SOLID_OVERLAY)
+                    );
+                    crate::game::client_side::item_use_client::tests::stand_in_first_person(
+                        game, lp,
+                    );
+                    let arm = game.hand_geometry(lp, 0.0);
+                    // A sword in the main hand: `render_hand` is asked, `render_arm` is not.
+                    let sword = sunrise_items::items::ItemStack::new("minecraft:iron_sword", 1);
+                    lp.common.pl.inventory[lp.common.pl.selected] = Some(sword);
+                    game.client.visible_hands[0].1 =
+                        lp.common.pl.inventory[lp.common.pl.selected].clone();
+                    drawn = Some((arm, game.hand_geometry(lp, 0.0)));
+                })
             },
         );
     });

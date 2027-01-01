@@ -6,6 +6,7 @@
     "push_reaction": "IGNORE_ENTITY",
     "offset": "NONE",
     "random_ticks": true,
-    "spawn_rule": "never"
+    "spawn_rule": "never",
+    "force_solid": "on"
   }
 }

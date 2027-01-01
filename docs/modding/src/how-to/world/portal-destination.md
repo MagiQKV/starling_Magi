@@ -52,7 +52,7 @@ the entity's angle, `Set(degrees)` replaces it. Clamp the resulting pitch to -90
 | `InvalidSize` | The width or height is negative, not finite, or more than an `f32` holds. Large boxes are fine. |
 | `Unavailable` | This side or build cannot answer. |
 | `ChunksNotLoaded` | The destination level is not open, or a chunk the search or the build reads is not loaded. |
-| `InTransaction` | `find_or_create_portal_exit` ran inside a transaction: a built portal cannot be rolled back. |
+| `Unsettled` | `find_or_create_portal_exit` ran while a transaction was open or state was unsettled: a built portal cannot be rolled back. |
 
 ## Diverges from vanilla
 

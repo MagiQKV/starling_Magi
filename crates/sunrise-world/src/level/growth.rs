@@ -98,7 +98,7 @@ impl Behaviours {
                 sunrise_core::bounding_box::BoundingBox::new([i32::MIN; 3], [i32::MAX; 3]);
             let mut place_feature =
                 |w: &mut LevelFeatureWorld<'_, '_, L>,
-                 r: &mut sunrise_core::random::LegacyRandom,
+                 r: &mut sunrise_core::random::LevelRandom,
                  feature: FeatureKey<'_>,
                  p: [i32; 3]| { Ok(features.place_for_piece(feature, w, r, p)) };
             let mut site = Site {
@@ -156,7 +156,7 @@ impl Behaviours {
             };
             let mut place_feature =
                 |w: &mut LevelFeatureWorld<'_, '_, L>,
-                 r: &mut sunrise_core::random::LegacyRandom,
+                 r: &mut sunrise_core::random::LevelRandom,
                  feature: FeatureKey<'_>,
                  p: [i32; 3]| { Ok(features.place_for_piece(feature, w, r, p)) };
             for cx in cx0..=cx1 {

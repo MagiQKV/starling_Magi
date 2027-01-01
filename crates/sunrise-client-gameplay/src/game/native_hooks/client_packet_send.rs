@@ -16,9 +16,10 @@ impl crate::game::ClientGame<'_> {
     /// Play-phase pongs pass through this hook; mods cancel by returning `Flow::Cancel`.
     pub(in crate::game) fn native_client_packet_send(
         &self,
+        lp: &crate::game::ClientTurn,
         packet: &ClientPacket<'_>,
         canceled: &mut bool,
     ) {
-        self.fire_client_packet_send(packet, canceled);
+        self.fire_client_packet_send(lp, packet, canceled);
     }
 }

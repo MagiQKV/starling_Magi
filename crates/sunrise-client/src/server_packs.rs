@@ -48,8 +48,11 @@ pub fn valid_url(url: &str) -> bool {
 
 /// `DownloadedPackSource.tryParseSha1Hash`: 40 hex digits, else no check.
 pub fn parse_sha1(hash: &str) -> Option<String> {
-    (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| hash.to_ascii_lowercase())
+    (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| {
+        hash.chars()
+            .map(sunrise_core::java_string::to_lower_char)
+            .collect()
+    })
 }
 
 /// One pack to download (`DownloadQueue.DownloadRequest`).

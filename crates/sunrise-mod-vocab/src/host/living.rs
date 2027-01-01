@@ -9,8 +9,8 @@ pub trait LivingHost {
     /// player, an armor stand or the dragon), or None for another kind or a
     /// stale handle.
     ///
-    /// On a client, only the local player is one: the client keeps the others'
-    /// equipment, effects and health only as far as it draws them. API 382.
+    /// On a client this includes tracked living entities and reads the state
+    /// the client has received. API 382.
     fn living(&self, entity: EntityRef) -> Option<LivingRef>;
 }
 /// The handles' reads of the `living` area, implemented by the game and reached through [`Backend`].
@@ -23,8 +23,8 @@ pub trait LivingBackend {
     /// namespaced as the registry has it, the ticks left (-1 infinite), the
     /// amplifier and the flags. The effect is a registration-slot key resolved at load.
     /// None when it has the effect not, before effect resolution, or for an armor
-    /// stand, the dragon or a stale handle; on a client, for any entity but the
-    /// local player, whose copy of what the server sent it is read.
+    /// stand, the dragon or a stale handle. On a client, reads effects received
+    /// from the server.
     fn living_effect(&self, living: LivingRef, effect: EffectKey) -> Option<ActiveEffect>;
     /// Side: both.
     /// Visits the entity's active effects (`LivingEntity.getActiveEffects`) in their store's
@@ -32,7 +32,7 @@ pub trait LivingBackend {
     /// returned; `Continue(())` means it completed, with no calls when there are no effects.
     /// A stale handle returns [`EntityReadError::Stale`]. Armor stands, the dragon and other
     /// bodies without readable effects return [`EntityReadError::Unavailable`]. On a client,
-    /// only the local player's server-synced effects can be read.
+    /// visits effects received from the server.
     fn living_visit_effects(
         &self,
         living: LivingRef,
@@ -40,9 +40,8 @@ pub trait LivingBackend {
     ) -> Result<core::ops::ControlFlow<()>, EntityReadError>;
     /// Side: both.
     /// Whether the entity has `effect` (`LivingEntity.hasEffect`), using its resolved key.
-    /// False before effect resolution, for an armor stand, the dragon or a stale handle;
-    /// on a client, for any entity but the local player, whose copy of what the server
-    /// sent it is read.
+    /// False before effect resolution, for an armor stand, the dragon or a stale handle.
+    /// On a client, checks effects received from the server.
     fn living_potion_affected(&self, living: LivingRef, effect: EffectKey) -> bool;
     /// Side: both.
     /// The ticks the entity has glided (`LivingEntity.getFallFlyingTicks`),
@@ -105,15 +104,17 @@ pub trait LivingBackend {
     /// `Damageable#getAbsorptionAmount`), the extra hearts that take a hit before
     /// health does. Resolves as `living_health` does: during a player's turn only
     /// that player. None for an armor stand and the dragon, which carry none.
+    /// On a client, the server synchronizes the amount for players only.
     fn living_absorption(&self, living: LivingRef) -> Option<f32>;
     /// Side: both.
     /// The entity's maximum health (`LivingEntity.getMaxHealth`; Paper's
     /// `Damageable#getMaxHealth`). Players and guests read their attribute
     /// map; a mob, an armor stand and the dragon their own fields (the
     /// armor stand the fixed 20 the game seeds it with, the dragon its
-    /// 200) until live attribute maps cover them.
+    /// 200) until live attribute maps cover them. A client reads a tracked
+    /// entity's synchronized max-health attribute or its type default.
     fn living_max_health(&self, living: LivingRef) -> Option<f32>;
-    /// Side: server.
+    /// Side: both.
     /// Whether the entity is alive (`LivingEntity.isAlive`; Paper's
     /// `Entity#isDead` is its inverse). A dying mob, mid death
     /// animation, is not.
@@ -153,8 +154,8 @@ pub trait LivingBackend {
     /// Side: both.
     /// The effective value of an attribute on a living entity
     /// (`AttributeMap.getValue`). None for an unknown or absent attribute, an
-    /// unavailable entity, a stale handle, or on a client for any entity but
-    /// the local player, whose copy of the synced instances it reads. A mob,
+    /// unavailable entity or a stale handle. On a client, reads the synced
+    /// effective value or the entity type's default before it arrives. A server mob,
     /// an armor stand and the dragon answer from their live attribute map: the
     /// type's defaults, the saved `attributes`, and the modifiers of what they
     /// wear or hold.
@@ -224,7 +225,7 @@ pub trait LivingBackend {
     /// preserved (`DropChances.isPreserved`). None for a player, an armor stand, the dragon, a
     /// stale handle or on a client.
     fn living_equipment_drop_chance(&self, living: LivingRef, slot: EquipmentSlot) -> Option<f32>;
-    /// Side: server.
+    /// Side: both.
     /// `TamableAnimal.isTame`, `AbstractHorse.isTamed`: None for a kind that
     /// can't be tamed or a stale handle. API @API:living_refs@.
     fn living_is_tamed(&self, living: LivingRef) -> Option<bool>;
@@ -565,6 +566,27 @@ pub trait LivingBackendMut {
         slot: EquipmentSlot,
         amount: i32,
     ) -> Option<ItemStack>;
+    /// Side: server.
+    /// Wears the armor in `slots` from a hit of `damage`, the amount before
+    /// armor absorbed any, of `damage_type` (an exact registered id), as
+    /// vanilla's `doHurtEquipment` does when `getDamageAfterArmorAbsorb`
+    /// reaches it. A `#minecraft:bypasses_armor` type wears nothing. Each `equippable`
+    /// piece with `damage_on_hurt` that is damageable and not immune to the
+    /// type loses `max(1, damage / 4)` durability, rounded down, Unbreaking
+    /// applied, and may break. `armor_hurt` hears the pieces once, before the
+    /// wear, and may change or cancel it. Nothing is hurt: call it for a hit
+    /// the entity took. Mobs wear any listed slot; a player only head, chest,
+    /// legs and feet, and nothing in creative. False for a client, an armor
+    /// stand, the dragon, a stale handle, an unregistered type or a non-finite
+    /// `damage`, inside a transaction (the wear cannot be undone) and from an
+    /// `armor_hurt` listener.
+    fn living_hurt_armor(
+        &mut self,
+        living: LivingRef,
+        damage_type: &str,
+        damage: f32,
+        slots: &[EquipmentSlot],
+    ) -> bool;
     /// Side: server.
     /// Throws `stack`, which the mod holds, from the eyes (`LivingEntity.drop`,
     /// `ServerPlayer.drop`), never through a slot: along the view with a

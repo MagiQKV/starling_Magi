@@ -172,9 +172,10 @@ impl crate::game::ServerGame<'_> {
     /// or entity table. This also covers construction and the post-clone set-spawn event.
     pub fn with_cloning_player<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         scope: CloneScope,
-        run: impl FnOnce(&mut Self) -> R,
+        run: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn) -> R,
     ) -> Option<R> {
         let guest = self.command_guest(conn)?;
         let identity = ScopedPlayer {
@@ -183,7 +184,7 @@ impl crate::game::ServerGame<'_> {
             entity: matches!(scope, CloneScope::LendBody).then_some(guest.entity_id as u32),
         };
         self.common.player_state.cloning_players.push(identity);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self, lp)));
         self.common.player_state.cloning_players.pop();
         match result {
             Ok(result) => Some(result),
@@ -195,84 +196,67 @@ impl crate::game::ServerGame<'_> {
     /// and End credits return (`was_death = false`).
     ///
     /// Expects old-player removal/menu-close work to have completed against the old state
-    /// and the destination level to be open (`self.enter_level`). Copies eligible
+    /// and the destination level to be admitted. Copies eligible
     /// attachments into a fresh replacement map unconditionally, retains the old player
     /// when `player_clone` is listened, assigns the replacement's destination dimension
     /// without placing it, reinitializes the replacement `ServerPlayer`, and dispatches
-    /// `player_clone` with both holders journaled to `host.transaction`.
+    /// `player_clone` with both holders journaled to `host.transaction`; without `hooks` (recovery) no mod code runs.
     pub(in crate::game::server_side) fn restore_cloned_player(
         &mut self,
-        conn: u32,
+        lp: &mut crate::game::server_side::ServerTurn,
+        removed: &mut crate::game::server_side::respawn_scope::RemovedPlayer,
         destination: Dim,
-        was_death: bool,
-        restore_replacement: impl FnOnce(&mut sunrise_sim::lan::guest::Guest),
-        after_clone: impl FnOnce(&mut Self),
+        hooks: bool,
+        restore_replacement: impl FnOnce(
+            &mut sunrise_sim::lan::guest::Guest,
+            &mut sunrise_sim::lan::PlayerParts<'_>,
+            &mut sunrise_sim::lan::BodyParts<'_>,
+            &mut sunrise_sim::lan::ProgressParts<'_>,
+            &mut sunrise_sim::lan::ModeParts<'_>,
+        ),
+        after_clone: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn),
     ) -> bool {
-        let Some((uuid, name)) = self.command_guest(conn).map(|g| (g.uuid, g.name.clone())) else {
+        let (conn, was_death) = (removed.conn, removed.was_death);
+        let Some((uuid, name, key)) = self
+            .command_guest(conn)
+            .map(|g| (g.uuid, g.name.clone(), g.player))
+        else {
             return false;
         };
         debug_assert!(
             self.transactions.is_empty(),
             "respawn must not replace an open journal's player"
         );
-        let Some(map) = self
-            .server
-            .lan
-            .as_mut()
-            .and_then(|host| host.hub.guests.attachments_mut(conn))
-        else {
-            return false;
+        let mut original = if hooks {
+            let _ = self.with_cloning_player(lp, conn, CloneScope::Constructing, |game, lp| {
+                game.reinitialize_server_player(lp, uuid, conn);
+            });
+            let previous = self.place_retained_attachments(lp, removed, key, uuid);
+            self.retain_original_player(lp, conn, previous)
+        } else {
+            None
         };
-        let previous = std::mem::take(&mut **map);
-        let _ = self.with_cloning_player(conn, CloneScope::Constructing, |game| {
-            game.reinitialize_server_player(uuid, conn);
-        });
-        let encode_context = self.attachment_codec_context();
-        let Some(map) = self
-            .server
-            .lan
-            .as_mut()
-            .and_then(|host| host.hub.guests.attachments_mut(conn))
-        else {
-            return false;
-        };
-        map.copy_clone_attachments_from(
-            &previous,
-            was_death,
-            encode_context.as_ref(),
-            mod_api::__private::registered_clone_attachment_policy,
-            |owner, namespace, name, error| {
-                mod_api::__private::report_attachment_clone_error(
-                    Holder::Player(uuid),
-                    owner,
-                    namespace,
-                    name,
-                    error,
-                );
-            },
-        );
-        let mut original = self.retain_original_player(conn, previous);
         // NeoForge's clone keeps only the `PlayerPersisted` part of a mod's saved compound.
         self.keep_only_player_persisted(conn);
         if self
-            .install_guest_body(conn, |g| {
-                g.dimension = destination.id().to_owned();
-                restore_replacement(g);
-            })
+            .install_guest_body(conn, |g, _, _| g.dimension = destination.id().to_owned())
             .is_none()
+            || self
+                .restore_replacement_record(conn, restore_replacement)
+                .is_none()
         {
             return false;
         }
         if was_death && let Some(portal) = self.guest_portal(conn) {
             *portal = Default::default();
         }
-        self.refresh_parked_guest_protection(conn);
-        self.with_cloning_player(conn, CloneScope::LendBody, |game| {
+        self.with_cloning_player(lp, conn, CloneScope::LendBody, |game, lp| {
             if let Some(original) = &mut original {
                 game.transactions
                     .push_retained_original(Arc::clone(&original.attachments.slot));
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     game.native_player_clone(
+                        lp,
                         uuid,
                         &name,
                         was_death,
@@ -284,49 +268,75 @@ impl crate::game::ServerGame<'_> {
                     std::panic::resume_unwind(panic);
                 }
             }
-            after_clone(game);
+            if hooks {
+                after_clone(game, lp);
+            }
         })
         .is_some()
+    }
+
+    /// Run the replacement's restore over its row and its whole record (items, body, progression).
+    fn restore_replacement_record(
+        &mut self,
+        conn: u32,
+        restore: impl FnOnce(
+            &mut sunrise_sim::lan::guest::Guest,
+            &mut sunrise_sim::lan::PlayerParts<'_>,
+            &mut sunrise_sim::lan::BodyParts<'_>,
+            &mut sunrise_sim::lan::ProgressParts<'_>,
+            &mut sunrise_sim::lan::ModeParts<'_>,
+        ),
+    ) -> Option<()> {
+        let host = self.server.lan.as_mut()?;
+        let key = host.hub.guest(conn)?.player;
+        let (record, attachments) = self.server.players.record_and_attachments_mut(key)?;
+        let (mut player, mut body, mut progress, mut mode) = record.all(attachments);
+        host.hub.update_guest(conn, |g| {
+            restore(g, &mut player, &mut body, &mut progress, &mut mode)
+        })
     }
 
     /// `ServerPlayer.restoreFrom`: retain the old player's state before replacing any data.
     pub fn retain_original_player(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         conn: u32,
         detached_attachments: Attachments,
     ) -> Option<RetainedOriginalPlayer> {
         if !mod_api::__private::listened(mod_api::HookId::PlayerClone) {
             return None;
         }
-        let guest = self.server.lan.as_ref()?.hub.guest(conn)?;
+        let guest = self.command_guest_read(lp, conn)?;
+        let items = guest.player.items;
         Some(RetainedOriginalPlayer {
             uuid: guest.uuid,
-            position: guest.position,
+            position: guest.position(),
             dimension: guest.dimension.clone(),
-            level: self.level(&guest.dimension),
-            health: guest.health,
+            level: self.level(lp, &guest.dimension),
+            health: guest.body.body.health(),
             experience: PlayerExperience::from(mod_api::__private::built::PlayerExperience {
-                level: guest.xp_level,
-                progress: guest.xp_progress,
-                total: guest.xp_total,
+                level: guest.progress.experience.level,
+                progress: guest.progress.experience.progress,
+                total: guest.progress.experience.total,
             }),
             effects: guest
+                .progress
                 .effects
                 .list
                 .iter()
                 .map(sunrise_gameplay_common::game::native_living_body::active_effect)
                 .collect(),
-            inventory: guest.inventory.clone(),
-            armor: guest.armor.clone(),
-            offhand: guest.offhand.clone(),
-            equipment: guest.equipment.clone(),
+            inventory: items.inventory.to_vec(),
+            armor: items.armor.clone(),
+            offhand: items.offhand.clone(),
+            equipment: items.equipment.clone(),
             persistent_data: super::native_player_persistent_data::persistent_data_compound(
-                guest.saved.as_ref(),
+                guest.progress.data.persistent.as_ref(),
             )
             .cloned(),
             attachments: RetainedOriginalAttachments::new(
                 detached_attachments,
-                self.attachment_codec_context(),
+                self.attachment_codec_context(lp),
             ),
         })
     }

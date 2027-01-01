@@ -10,11 +10,12 @@ impl crate::game::ClientGame<'_> {
     /// draw-local visibility.
     pub(in crate::game) fn native_render_living_pre(
         &self,
+        lp: &crate::game::ClientTurn,
         entity: &MobRender<'_>,
         draw: &mut BlockEntityDraw,
         model: &mut dyn FrameModelEdit,
         canceled: &mut bool,
     ) {
-        self.fire_render_living_pre(entity, draw, model, canceled);
+        self.fire_render_living_pre(lp, entity, draw, model, canceled);
     }
 }

@@ -195,12 +195,19 @@ impl Modifier {
             return Ok(Self::Passthrough);
         };
         Ok(
-            match super::super::tags::identifier(m["type"].as_str().unwrap_or(""))?.as_str() {
+            match super::super::tags::identifier(
+                m["type"].as_str().ok_or(DecodeError::Field("type"))?,
+            )?
+            .as_str()
+            {
                 "minecraft:passthrough" => Self::Passthrough,
                 "minecraft:clear" => Self::Clear,
-                "minecraft:append_loot" => {
-                    Self::AppendLoot(m["loot_table"].as_str().unwrap_or_default().to_owned())
-                }
+                "minecraft:append_loot" => Self::AppendLoot(
+                    m["loot_table"]
+                        .as_str()
+                        .ok_or(DecodeError::Field("loot_table"))?
+                        .to_owned(),
+                ),
                 "minecraft:append_static" => match json_to_nbt(&m["data"]) {
                     Tag::Compound(c) => Self::AppendStatic(c),
                     _ => Self::AppendStatic(Compound::new()),
@@ -260,7 +267,7 @@ pub enum Processor {
     Nop,
     BlockIgnore(BTreeSet<String>),
     BlockRot {
-        rottable: Option<Arc<BTreeSet<BlockStateId>>>,
+        rottable: Option<Arc<BTreeSet<BlockStateId>>>, // LOOKUP
         integrity: f32,
     },
     Gravity {
@@ -1047,6 +1054,8 @@ pub fn place_in_world<W: FeatureWorld + PlacementContext>(
                 transform.transform(info.pos, &mut nbt, settings.rotation, settings.mirror);
             }
             world.set_block_entity(info.pos, *nbt)?;
+        } else {
+            world.ensure_template_block_entity(info.pos)?;
         }
         if let Some(previous) = previous {
             if resources.source_fluid(state) {
@@ -1155,7 +1164,7 @@ fn place_entities<W: PlacementContext>(
             "Pos".into(),
             Tag::List(pos.iter().map(|v| Tag::Double(v.to_bits())).collect()),
         );
-        nbt.remove(&"UUID".into());
+        nbt.remove_str("UUID");
         if nbt.contains_key(&"block_pos".into()) {
             nbt.insert("block_pos".into(), Tag::IntArray(block_pos.to_vec()));
         }
@@ -1175,7 +1184,7 @@ fn place_entities<W: PlacementContext>(
                 a
             }
         };
-        if let Some(Tag::List(rot)) = nbt.get(&"Rotation".into()).cloned()
+        if let Some(Tag::List(rot)) = nbt.get_str("Rotation").cloned()
             && let Some(Tag::Float(bits)) = rot.first()
         {
             let yaw = wrap(f32::from_bits(*bits));
@@ -1195,7 +1204,7 @@ fn place_entities<W: PlacementContext>(
             nbt.insert("Rotation".into(), Tag::List(rot));
         }
         // HangingEntity.rotate/mirror: the facing turns with the template.
-        if let Some(&Tag::Byte(f)) = nbt.get(&"Facing".into()) {
+        if let Some(&Tag::Byte(f)) = nbt.get_str("Facing") {
             nbt.insert("Facing".into(), Tag::Byte(turn_facing(f, mirror, rotation)));
         }
         if settings.finalize_entities {

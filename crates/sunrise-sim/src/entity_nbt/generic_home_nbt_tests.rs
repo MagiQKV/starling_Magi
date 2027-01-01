@@ -1,12 +1,24 @@
 use super::*;
-use crate::mobs::Species;
+use crate::mobs::{MobSyncedWork, Species};
 
-fn mob(species: Species, id: &str) -> Mob {
+fn entity_at(at: Vec3) -> EntityBase {
+    EntityBase::new(
+        mod_api::EntityId::new(1).unwrap(),
+        mod_api::__private::entity_types::PIG,
+        [0; 4],
+        at,
+        crate::store::base::DEFAULT_MAX_AIR,
+    )
+}
+
+fn mob(species: Species, id: &str) -> (EntityBase, Mob, MobSyncedWork) {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.species = species;
     ty.id = id.into();
-    Mob::new(1, kind, Vec3::new(3.5, 201.0, 0.5), 0.0)
+    let m = Mob::new(kind, 0.0);
+    let synced = MobSyncedWork::for_mob(&m, None);
+    (entity_at(Vec3::new(3.5, 201.0, 0.5)), m, synced)
 }
 fn stale() -> Tag {
     Tag::compound([
@@ -18,29 +30,44 @@ fn stale() -> Tag {
 
 #[test]
 fn spawned_trader_home_restricts_and_survives_save() {
-    let mut m = mob(Species::WanderingTrader, "minecraft:wandering_trader");
+    let (_, mut m, synced) = mob(Species::WanderingTrader, "minecraft:wandering_trader");
     crate::mobs::trader::start_visit(&mut m, [4, 201, 0]);
-    m.core.position = Vec3::new(19.5, 201.0, 0.5);
-    assert!(crate::mobs::trader::within_home(&m));
-    m.core.position = Vec3::new(20.5, 201.0, 0.5);
-    assert!(!crate::mobs::trader::within_home(&m));
-    let saved = mob_to_nbt(&m, [0; 4], None, None, |_| None, &Default::default());
+    let inside = entity_at(Vec3::new(19.5, 201.0, 0.5));
+    assert!(crate::mobs::trader::within_home(&m, &inside));
+    let outside = entity_at(Vec3::new(20.5, 201.0, 0.5));
+    assert!(!crate::mobs::trader::within_home(&m, &outside));
+    let saved = mob_to_nbt(
+        &m,
+        &outside,
+        synced.read(),
+        None,
+        None,
+        |_| None,
+        &Default::default(),
+    );
     assert_eq!(saved.get("home_radius"), Some(&Tag::Int(16)));
     assert_eq!(saved.get("home_pos"), Some(&Tag::IntArray(vec![4, 201, 0])));
-    let mut loaded = mob(Species::WanderingTrader, "minecraft:wandering_trader");
-    loaded.core.position = m.core.position;
+    let (_, mut loaded, _) = mob(Species::WanderingTrader, "minecraft:wandering_trader");
     read_mob_home(&mut loaded, &saved);
-    assert!(!crate::mobs::trader::within_home(&loaded));
+    assert!(!crate::mobs::trader::within_home(&loaded, &outside));
 }
 
 #[test]
 fn generic_home_output_uses_model_and_removes_stale_raw_fields() {
-    let mut m = mob(Species::Pig, "minecraft:pig");
+    let (base, mut m, synced) = mob(Species::Pig, "minecraft:pig");
     let raw = stale();
     for raw in [None, Some(&raw)] {
         for radius in [0, 5, -2, -1] {
             m.ai.home = Some(([4, 5, 6], radius));
-            let saved = mob_to_nbt(&m, [0; 4], raw, None, |_| None, &Default::default());
+            let saved = mob_to_nbt(
+                &m,
+                &base,
+                synced.read(),
+                raw,
+                None,
+                |_| None,
+                &Default::default(),
+            );
             if radius == -1 {
                 assert!(saved.get("home_radius").is_none());
                 assert!(saved.get("home_pos").is_none());
@@ -50,7 +77,15 @@ fn generic_home_output_uses_model_and_removes_stale_raw_fields() {
             }
         }
         m.ai.home = None;
-        let saved = mob_to_nbt(&m, [0; 4], raw, None, |_| None, &Default::default());
+        let saved = mob_to_nbt(
+            &m,
+            &base,
+            synced.read(),
+            raw,
+            None,
+            |_| None,
+            &Default::default(),
+        );
         assert!(saved.get("home_radius").is_none());
         assert!(saved.get("home_pos").is_none());
         if raw.is_some() {
@@ -61,7 +96,7 @@ fn generic_home_output_uses_model_and_removes_stale_raw_fields() {
 
 #[test]
 fn negative_home_updates_retain_position_without_replacing_runtime_ai() {
-    let mut m = mob(Species::Pig, "minecraft:pig");
+    let (_, mut m, _) = mob(Species::Pig, "minecraft:pig");
     m.ai.home = Some(([4, 5, 6], 5));
     m.ai.jump = true;
     m.ai.speed = 0.37;
@@ -84,7 +119,7 @@ fn negative_home_updates_retain_position_without_replacing_runtime_ai() {
 
 #[test]
 fn fresh_home_loads_apply_radius_and_position_codec_defaults() {
-    let m = mob(Species::Pig, "minecraft:pig");
+    let (_, m, _) = mob(Species::Pig, "minecraft:pig");
     let types = [(m.kind.id.clone(), m.kind.clone())].into();
     for radius in [0, 5, -1, -2] {
         for pos in [
@@ -100,7 +135,7 @@ fn fresh_home_loads_apply_radius_and_position_codec_defaults() {
             if let Some(pos) = pos.clone() {
                 put(&mut raw, "home_pos", pos);
             }
-            let loaded = mob_from_nbt(&raw, &types, 1, None).unwrap();
+            let (_, loaded, _) = mob_from_nbt(&raw, &types, 1, None).unwrap();
             let expected_pos = if radius >= 0 && pos == Some(Tag::IntArray(vec![4, 5, 6])) {
                 [4, 5, 6]
             } else {
@@ -138,12 +173,20 @@ fn turtle_and_creaking_keep_their_own_home_position_writer() {
         (Species::Turtle, "minecraft:turtle"),
         (Species::Creaking, "minecraft:creaking"),
     ] {
-        let mut m = mob(species, id);
+        let (base, mut m, synced) = mob(species, id);
         m.extra.home = Some([4, 5, 6]);
         for raw in [None, Some(&raw)] {
             for home in [None, Some(([7, 8, 9], 5))] {
                 m.ai.home = home;
-                let saved = mob_to_nbt(&m, [0; 4], raw, None, |_| None, &Default::default());
+                let saved = mob_to_nbt(
+                    &m,
+                    &base,
+                    synced.read(),
+                    raw,
+                    None,
+                    |_| None,
+                    &Default::default(),
+                );
                 assert_eq!(saved.get("home_pos"), Some(&Tag::IntArray(vec![4, 5, 6])));
                 assert_eq!(
                     saved.get("home_radius"),

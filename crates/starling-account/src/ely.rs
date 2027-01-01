@@ -29,6 +29,28 @@ fn exchange(endpoint: &str, body: Value) -> Result<Value, String> {
     }
 }
 
+/// Ely.by's own rule for a name (elyby/accounts, `UsernameValidator`): up to 16 letters of any
+/// alphabet, digits and these signs. Only Mojang's names are `A-Z`, `0-9` and `_`: holding Ely.by's
+/// to that refused accounts that sign in on its site (#1464, #1466).
+fn valid_name(name: &str) -> bool {
+    (1..=16).contains(&name.chars().count())
+        && name
+            .chars()
+            .all(|c| c.is_alphabetic() || c.is_ascii_digit() || "-_.!$%^&*()[]:;".contains(c))
+}
+
+/// `name` as one segment of a URL's path.
+pub fn path_segment(name: &str) -> String {
+    name.bytes().fold(String::new(), |mut out, b| {
+        if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        out
+    })
+}
+
 fn decode(value: &Value, client: &str) -> Result<(Account, Secrets), String> {
     let profile = &value["selectedProfile"];
     let uuid = str_field(profile, "id")
@@ -36,11 +58,7 @@ fn decode(value: &Value, client: &str) -> Result<(Account, Secrets), String> {
         .replace('-', "")
         .to_lowercase();
     let name = str_field(profile, "name").unwrap_or_default();
-    if uuid.len() != 32
-        || !uuid.bytes().all(|b| b.is_ascii_hexdigit())
-        || !(1..=16).contains(&name.len())
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if uuid.len() != 32 || !uuid.bytes().all(|b| b.is_ascii_hexdigit()) || !valid_name(&name) {
         return Err("starling.account.error.ely_profile".into());
     }
     let token = str_field(value, "accessToken")
@@ -139,7 +157,10 @@ fn refresh_with(
 }
 
 fn update_textures(account: &mut Account) {
-    let url = format!("https://skinsystem.ely.by/textures/{}", account.name);
+    let url = format!(
+        "https://skinsystem.ely.by/textures/{}",
+        path_segment(&account.name)
+    );
     if let Ok((200, value)) = send(agent().get(&url), None, "Ely.by skins") {
         account.skin = str_field(&value["SKIN"], "url").map(|url| {
             let model = if value["SKIN"]["metadata"]["model"] == "slim" {
@@ -240,6 +261,26 @@ mod tests {
             REFUSED
         );
         server.join().unwrap();
+    }
+    #[test]
+    fn names_follow_elybys_rule_not_mojangs() {
+        let sign_in = |name: &str| {
+            decode(
+                &json!({"accessToken":"x","selectedProfile":{"id":"0123456789abcdef0123456789abcdef","name":name}}),
+                "c",
+            )
+        };
+        for name in ["Player", "a-b.c", "Игрок", "x[1]:;!$%^&*()"] {
+            assert_eq!(sign_in(name).unwrap().0.name, name);
+        }
+        for name in ["", "two words", "a/b", "seventeen_letters"] {
+            assert_eq!(
+                sign_in(name).unwrap_err(),
+                "starling.account.error.ely_profile"
+            );
+        }
+        assert_eq!(path_segment("a-b_c.1"), "a-b_c.1");
+        assert_eq!(path_segment("Я:%"), "%D0%AF%3A%25");
     }
     #[test]
     fn provider_identity_is_distinct_and_secrets_are_redacted() {

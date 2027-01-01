@@ -18,8 +18,8 @@ use crate::{
     Result,
     blocks::MAP_COLORS,
     mobs::data::{
-        PartAnswers, PathComputationType, STURDY_TOP, VALID_EMPTY_SPAWN, VALID_SPAWN,
-        VALID_SPAWN_ICE, VALID_SPAWN_LEAVES,
+        PartAnswers, PathComputationType, REDSTONE_CONDUCTOR, SOLID, STURDY_TOP, VALID_EMPTY_SPAWN,
+        VALID_SPAWN, VALID_SPAWN_ICE, VALID_SPAWN_LEAVES,
     },
 };
 use mod_api::{
@@ -40,8 +40,8 @@ use sunrise_core::{
 };
 use sunrise_mod_package::content::{
     Block, BlockEntityType, BlockShapes, Content, ContextCollision, CreativeTab, EntityType,
-    FluidLook, Item, LocalDeclaration, MenuType, MobEffect, Rarity, SpawnRule, StateProperty,
-    StateValues, check_face_rule_properties,
+    FluidLook, ForceSolid, Item, LocalDeclaration, MenuType, MobEffect, Rarity, SpawnRule,
+    StateProperty, StateValues, check_face_rule_properties,
 };
 use sunrise_mod_package::manifest::{
     JarInputsError, JarRef, collect_jar_requirements, missing_jars,
@@ -50,6 +50,7 @@ use sunrise_world::{
     block_collision::ScaffoldingCollision,
     block_properties::BlockDefinitionProperties,
     fluid::{FluidKind, FluidState},
+    worldgen::additions::{self, Addition},
 };
 
 /// A content mod to put in the root: its id, its content, and the Java jars
@@ -77,13 +78,14 @@ pub fn drop_dangling_remainders(
     let vanilla = builtin_item_keys(base)?;
     let mut dropped = Vec::new();
     loop {
-        let admitted: BTreeSet<_> = mods
+        let admitted: BTreeSet<_> = mods // LOOKUP
             .iter()
             .flat_map(declared_item_ids)
             .map(str::to_owned)
             .collect();
         let before = mods.len();
         mods.retain(|layer| {
+            // ORDER-FREE: content's Vec, not the set
             let invalid = layer.content.items.iter().find_map(|item| {
                 let rest = item.crafting_remainder.as_deref()?;
                 (rest == "minecraft:air" || !(vanilla.contains(rest) || admitted.contains(rest)))
@@ -263,94 +265,41 @@ fn tag_file(file: &str) -> Option<(&str, &str)> {
     Some((ns, rest.strip_prefix("tags/")?.strip_suffix(".json")?))
 }
 
-/// The key of a mod's structure set, template pool or processor list file
-/// that adds its entries to other sets, pools or lists (vanilla's, another
-/// mod's) instead of being one of its own. Vanilla data never has it.
-const ADD_TO: &str = "sunrise:add_to";
-/// An addition's place among the others (lower first; 1000 by default), as
-/// Lithostitched's modifiers' `priority`.
-const PRIORITY: &str = "sunrise:priority";
-/// The bundles a mod may add to, and the list each entry goes into.
-const ADDABLE: [(&str, &str); 3] = [
-    ("worldgen/structure_sets.json", "structures"),
-    ("worldgen/template_pools.json", "elements"),
-    ("worldgen/processor_lists.json", "processors"),
-];
-
-/// A mod file's additions (`sunrise:add_to`): its entries appended to the
-/// list of each set, pool or processor list it names, as Lithostitched's
-/// `add_structure_set_entries`, `add_template_pool_elements` and
-/// `add_processor_list_processors` do for NeoForge and Fabric packs.
-struct Addition {
-    targets: Vec<String>,
-    list: &'static str,
-    entries: Vec<J>,
-    priority: i64,
+/// The mod file's additions (`sunrise:add_to`) when `bundle` takes them.
+fn addition(bundle: &str, text: &str) -> Result<Option<Addition>> {
+    let Some(list) = bundle
+        .strip_prefix("worldgen/")
+        .and_then(|b| b.strip_suffix(".json"))
+        .and_then(additions::list_of)
+    else {
+        return Ok(None);
+    };
+    Ok(Addition::read(list, text)?)
 }
-impl Addition {
-    /// What a mod file of `bundle` adds, if it is an addition file.
-    fn read(bundle: &str, text: &str) -> Result<Option<Self>> {
-        let Some((_, list)) = ADDABLE.iter().find(|(b, _)| *b == bundle) else {
-            return Ok(None);
-        };
-        if !text.contains(ADD_TO) {
-            return Ok(None);
-        }
-        let doc: J = serde_json::from_str(text)?;
-        let Some(targets) = doc.get(ADD_TO) else {
-            return Ok(None);
-        };
-        let targets = match targets {
-            J::Str(s) => vec![s.clone()],
-            J::Arr(a) => a
-                .iter()
-                .map(|v| match v {
-                    J::Str(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect::<Option<_>>()
-                .ok_or(format!("{ADD_TO}: not a list of ids"))?,
-            _ => return Err(format!("{ADD_TO}: not an id or a list of ids").into()),
-        };
-        let Some(J::Arr(entries)) = doc.get(list) else {
-            return Err(format!("{ADD_TO} without a {list} list").into());
-        };
-        let priority = match doc.get(PRIORITY) {
-            None => 1000,
-            Some(J::Num(n)) => n.as_i64().ok_or(format!("{PRIORITY}: not an integer"))?,
-            Some(_) => return Err(format!("{PRIORITY}: not an integer").into()),
-        };
-        Ok(Some(Self {
-            targets,
-            list,
-            entries: entries.clone(),
-            priority,
-        }))
-    }
-    /// Appends the entries to each target in the bundle `doc` (id → the
-    /// file's text). A target nobody defines is skipped, as a tag entry
-    /// naming an unknown id is.
-    fn apply(&self, doc: &mut J) -> Result<()> {
-        for target in &self.targets {
+
+/// Applies `additions` to the bundle `doc` (id → the file's text) by priority (lower first);
+/// equal priorities keep the order given, which is mod order, then file order. A target nobody
+/// defines is skipped, as a tag entry naming an unknown id is.
+fn apply_additions(doc: &mut J, additions: &[Addition]) -> Result<()> {
+    for addition in additions::sort_by_priority(additions) {
+        let entries: Vec<J> = addition
+            .entries()
+            .iter()
+            .map(|e| serde_json::from_value(e.clone()))
+            .collect::<std::result::Result<_, _>>()?;
+        for target in addition.targets() {
             let Some(J::Str(text)) = doc.get(target) else {
                 continue;
             };
             let mut v: J = serde_json::from_str(text).map_err(|e| format!("{target}: {e}"))?;
-            let Some(J::Arr(list)) = v.get_mut(self.list) else {
+            let Some(J::Arr(list)) = v.get_mut(addition.list()) else {
                 continue;
             };
-            list.extend(self.entries.iter().cloned());
+            list.extend(entries.iter().cloned());
             doc.set(target, J::Str(serde_json::to_string(&v)?));
         }
-        Ok(())
     }
-}
-
-/// Applies `additions` to the bundle `doc` by priority (lower first); equal priorities keep the
-/// order given, which is mod order, then file order.
-fn apply_additions(doc: &mut J, additions: &mut [Addition]) -> Result<()> {
-    additions.sort_by_key(|a| a.priority);
-    additions.iter().try_for_each(|a| a.apply(doc))
+    Ok(())
 }
 
 /// The worldgen loader's bundles of biomes and of placed feature tags.
@@ -370,7 +319,7 @@ fn place_in_biomes(
     biome_tags: Option<J>,
     placed: Option<J>,
     biome_doc: Option<J>,
-    tags: &BTreeMap<String, TagMerge>,
+    tags: &BTreeMap<String, TagMerge>, // LOOKUP
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     let bundle = |doc: Option<J>, name: &str| -> Result<BTreeMap<String, String>> {
@@ -398,7 +347,7 @@ fn place_in_biomes(
         None => read_json(&base.join(BIOMES))?,
     };
     let biome_tags = seed_convention_tags("worldgen/biome", bundle(biome_tags, BIOME_TAGS)?)?;
-    let placed: BTreeSet<String> = bundle(placed, PLACED_FEATURES)?.into_keys().collect();
+    let placed: BTreeSet<String> = bundle(placed, PLACED_FEATURES)?.into_keys().collect(); // LOOKUP
     let feature_tags = bundle(None, FEATURE_TAGS)?;
     let (entity_categories, entity_tags) = modifier_entities(base, overlay, tags)?;
     let carver_ids = biomes::carver_ids(&base.join(CARVERS))?;
@@ -413,6 +362,7 @@ fn place_in_biomes(
         entity_tags,
     };
     let before = doc.clone();
+    // ORDER-FREE: apply's Vec, sets only passed
     for (id, text) in saved.apply(&mut doc, modifiers, &biome_tags, &placed, warnings)? {
         if let Some(J::Str(old)) = before.get(&id) {
             saved.unmodified.insert(id.clone(), old.clone());
@@ -428,9 +378,10 @@ fn place_in_biomes(
 fn modifier_entities(
     base: &Path,
     overlay: &Overlay<'_>,
-    tags: &BTreeMap<String, TagMerge>,
+    tags: &BTreeMap<String, TagMerge>, // LOOKUP
 ) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
     let entities_path = out_path(overlay, "entity-types.json");
+    // LOOKUP
     let entity_categories: BTreeMap<String, String> = match entities_path.exists() {
         true => match read_json(&entities_path)? {
             J::Obj(entries) => entries
@@ -455,10 +406,10 @@ fn modifier_entities(
 fn modifier_tags(
     base: &Path,
     overlay: &Overlay<'_>,
-    tags: &BTreeMap<String, TagMerge>,
+    tags: &BTreeMap<String, TagMerge>, // LOOKUP
     registry: &str,
 ) -> Result<BTreeMap<String, String>> {
-    let mut result = BTreeMap::new();
+    let mut result = BTreeMap::new(); // LOOKUP
     for ns in fs::read_dir(base.join("data"))
         .into_iter()
         .flatten()
@@ -476,6 +427,7 @@ fn modifier_tags(
         }
     }
     let prefix = format!("{registry}/");
+    // ORDER-FREE: sorted keys
     for file in tags.keys() {
         if let Some((ns, path)) =
             tag_file(file).and_then(|(ns, rel)| Some((ns, rel.strip_prefix(&prefix)?)))
@@ -493,14 +445,15 @@ fn modifier_tags(
 /// convention tags for `registry`, matching the world's tag layering order.
 fn seed_convention_tags(
     registry: &str,
-    over: BTreeMap<String, String>,
+    over: BTreeMap<String, String>, // LOOKUP
 ) -> Result<BTreeMap<String, String>> {
-    let mut result: BTreeMap<String, String> =
+    let mut result: BTreeMap<String, String> = // LOOKUP
         sunrise_world::tag_layers::convention::json_entries(registry)
             .iter()
             .cloned()
             .collect();
     let no_conditions = sunrise_world::conditions::LoadConditions::default();
+    // ORDER-FREE: sorted keys
     for (id, json) in over {
         let Some(base_json) = result.get(&id).map(String::as_str) else {
             result.insert(id, json);
@@ -534,14 +487,14 @@ struct SavedModifiers {
     /// Each modifier's mod, file and text, in the order they apply.
     modifiers: Vec<[String; 3]>,
     /// The biomes the modifiers changed, as they were before.
-    unmodified: BTreeMap<String, String>,
-    feature_tags: BTreeMap<String, String>,
-    entity_categories: BTreeMap<String, String>,
-    entity_tags: BTreeMap<String, String>,
+    unmodified: BTreeMap<String, String>, // LOOKUP
+    feature_tags: BTreeMap<String, String>,      // LOOKUP
+    entity_categories: BTreeMap<String, String>, // LOOKUP
+    entity_tags: BTreeMap<String, String>,       // LOOKUP
     #[serde(default)]
-    carver_ids: BTreeSet<String>,
+    carver_ids: BTreeSet<String>, // LOOKUP
     #[serde(default)]
-    carver_tags: BTreeMap<String, String>,
+    carver_tags: BTreeMap<String, String>, // LOOKUP
 }
 
 impl SavedModifiers {
@@ -549,15 +502,17 @@ impl SavedModifiers {
         &self,
         doc: &mut J,
         modifiers: &[biomes::Modifier],
-        biome_tags: &BTreeMap<String, String>,
-        placed: &BTreeSet<String>,
+        biome_tags: &BTreeMap<String, String>, // LOOKUP
+        placed: &BTreeSet<String>,             // LOOKUP
         warnings: &mut Vec<String>,
     ) -> Result<Vec<(String, String)>> {
+        // LOOKUP
         let biome_ids: BTreeSet<String> = match &*doc {
             J::Obj(o) => o.iter().map(|(k, _)| k.clone()).collect(),
             _ => return Err(format!("{BIOMES}: not an object").into()),
         };
-        let entity_ids: BTreeSet<String> = self.entity_categories.keys().cloned().collect();
+        // LOOKUP
+        let entity_ids: BTreeSet<String> = self.entity_categories.keys().cloned().collect(); // ORDER-FREE: sorted keys into a set
         let registries = biomes::Registries::of(
             &biome_ids,
             biome_tags,
@@ -621,6 +576,7 @@ pub fn biome_modifiers_over_packs(
     // What the generator reads without the modifiers over the packs.
     let packed = packs.apply("biomes", read(BIOMES)?);
     let mut start = packed.clone();
+    // ORDER-FREE: sorted keys
     for (id, text) in &saved.unmodified {
         if packs.entries("biomes").all(|(p, _)| p != id)
             && let Some(value) = start.get_mut(id)
@@ -632,6 +588,7 @@ pub fn biome_modifiers_over_packs(
     let mut doc = J::Obj(start.into_iter().map(|(id, t)| (id, J::Str(t))).collect());
     // Pack tag files after the root's, over the built-in convention tags, as the worldgen loader merges them.
     let mut biome_tags = seed_convention_tags("worldgen/biome", read(BIOME_TAGS)?)?;
+    // ORDER-FREE: pack order, not these maps
     for (id, pack, json) in packs.tags("biome_tags") {
         let tag: J = match serde_json::from_str(json) {
             Ok(tag) => tag,
@@ -690,7 +647,7 @@ pub mod biomes;
 /// The overlay being written: `out` mirrors `base` through links, and a
 /// directory becomes real only when something inside it is written.
 struct Overlay<'a> {
-    written: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    written: std::sync::Mutex<std::collections::BTreeSet<String>>, // LOOKUP
     base: &'a Path,
     out: &'a Path,
 }
@@ -830,33 +787,33 @@ pub use load_conditions::{build_with_conditions, resource_root_with_conditions};
 
 /// The block and item ids and tags a content root has, for tag entries.
 struct Known {
-    blocks: std::collections::BTreeSet<String>,
-    items: std::collections::BTreeSet<String>,
+    blocks: std::collections::BTreeSet<String>, // LOOKUP
+    items: std::collections::BTreeSet<String>,  // LOOKUP
     /// The worldgen loader's biomes and biome tags.
-    biomes: std::collections::BTreeSet<String>,
-    biome_tags: std::collections::BTreeSet<String>,
+    biomes: std::collections::BTreeSet<String>, // LOOKUP
+    biome_tags: std::collections::BTreeSet<String>, // LOOKUP
     /// `data/<ns>/tags/<kind>/<path>.json` files the mods add.
-    tag_files: std::collections::BTreeSet<String>,
+    tag_files: std::collections::BTreeSet<String>, // LOOKUP
     /// Block and item tag paths, by kind. A missing kind means the base has no folder to consult.
-    vanilla_tags: BTreeMap<&'static str, BTreeSet<String>>,
+    vanilla_tags: BTreeMap<&'static str, BTreeSet<String>>, // LOOKUP
 }
 impl Known {
     fn new(
         base: &Path,
         plan: &Plan,
-        tags: &BTreeMap<String, TagMerge>,
+        tags: &BTreeMap<String, TagMerge>, // LOOKUP
         mod_biomes: impl Iterator<Item = String>,
     ) -> Result<Self> {
         use std::io::ErrorKind::{NotADirectory, NotFound};
 
-        let mut blocks: std::collections::BTreeSet<String> =
+        let mut blocks: std::collections::BTreeSet<String> = // LOOKUP
             plan.defaults.keys().cloned().collect();
-        blocks.extend(plan.blocks.iter().map(|b| b.decl.id.clone()));
-        let mut items = std::collections::BTreeSet::new();
+        blocks.extend(plan.blocks.iter().map(|b| b.decl.id.clone())); // ORDER-FREE: plan's Vec, set insert
+        let mut items = std::collections::BTreeSet::new(); // LOOKUP
         if let J::Obj(o) = read_json(&base.join("items.json"))? {
             items.extend(o.into_iter().map(|(k, _)| k));
         }
-        items.extend(plan.items.iter().map(|i| i.rename.to.clone()));
+        items.extend(plan.items.iter().map(|i| i.rename.to.clone())); // ORDER-FREE: plan's Vec, set insert
         let keys = |name: &str| -> Result<std::collections::BTreeSet<String>> {
             Ok(match base.join(name).exists() {
                 true => match read_json(&base.join(name))? {
@@ -868,7 +825,7 @@ impl Known {
         };
         let mut biomes = keys(BIOMES)?;
         biomes.extend(mod_biomes);
-        let mut vanilla_tags = BTreeMap::new();
+        let mut vanilla_tags = BTreeMap::new(); // LOOKUP
         for kind in ["block", "item"] {
             let dir = base.join(format!("data/minecraft/tags/{kind}"));
             let names = if let Some(files) =
@@ -892,7 +849,7 @@ impl Known {
             items,
             biomes,
             biome_tags: keys(BIOME_TAGS)?,
-            tag_files: tags.keys().cloned().collect(),
+            tag_files: tags.keys().cloned().collect(), // ORDER-FREE: sorted keys
             vanilla_tags,
         })
     }
@@ -1174,15 +1131,7 @@ pub fn resolved_resources_with(
     use sunrise_assets::resource_source::{Resource, ResourceRoot, ResourceSource};
     let base_source = ResourceSource::directory(base.to_path_buf());
     let loaded = load_layers(jar_store, mods)?;
-    let mut data = base_source
-        .list("data/")
-        .into_iter()
-        .map(|name| {
-            let resource = Resource::file(base_source.clone(), name.clone());
-            (name, resource)
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut changes = BTreeMap::new();
+    let mut changes = BTreeMap::new(); // LOOKUP
     for group in &loaded {
         let declarations = format!("data/{}/sunrise/", group.source.id);
         for layer in &group.layers {
@@ -1202,7 +1151,7 @@ pub fn resolved_resources_with(
             serde_json::from_slice(&fs::read(prepared.join(GENERATED_FILES))?)?;
         let generated_source = ResourceSource::directory(prepared.clone());
         root_lifetime::retain_source(&prepared, &generated_source);
-        let mut generated_assets = BTreeMap::new();
+        let mut generated_assets = BTreeMap::new(); // LOOKUP
         for name in generated {
             if !sunrise_assets::resource_source::stays_inside(&name) {
                 return Err(format!("invalid generated resource name: {name}").into());
@@ -1215,16 +1164,13 @@ pub fn resolved_resources_with(
             }
         }
         if !generated_assets.is_empty() {
-            let mut files = base_source
-                .list("")
-                .into_iter()
-                .map(|name| {
-                    let resource = Resource::file(base_source.clone(), name.clone());
-                    (name, resource)
-                })
-                .collect::<BTreeMap<_, _>>();
-            files.extend(generated_assets);
-            assets_base = ResourceSource::indexed(files);
+            assets_base = ResourceSource::overlay_with_layers(
+                base_source.clone(),
+                generated_assets,
+                std::collections::BTreeSet::new(),
+                BTreeMap::new(),
+                None,
+            );
         }
     }
     let data_layers: std::sync::Arc<[(String, ResourceSource)]> = loaded
@@ -1241,22 +1187,30 @@ pub fn resolved_resources_with(
     // example trim materials and dimension effects). Selected asset packs
     // remain above the asset names without changing the server data source.
     if !changes.is_empty() {
-        let mut files = assets_base
-            .list("")
-            .into_iter()
-            .map(|name| {
-                let resource = Resource::file(assets_base.clone(), name.clone());
-                (name, resource)
-            })
-            .collect::<BTreeMap<_, _>>();
-        files.extend(changes.clone());
-        assets_base = ResourceSource::indexed(files);
+        assets_base = ResourceSource::overlay_with_layers(
+            assets_base,
+            changes.clone(),
+            std::collections::BTreeSet::new(),
+            BTreeMap::new(),
+            None,
+        );
     }
     let assets = merge_assets(assets_base, layer_sources)?;
-    data.extend(changes.clone());
+    let base_data = base_source.restricted_to_prefix("data/");
+    let data_source = if changes.is_empty() {
+        base_data
+    } else {
+        ResourceSource::overlay_with_layers(
+            base_data,
+            changes.clone(),
+            std::collections::BTreeSet::new(),
+            BTreeMap::new(),
+            None,
+        )
+    };
     Ok(ResourceRoot::new(prepared, cache, assets)
         .with_data(
-            ResourceSource::indexed(data),
+            data_source,
             ResourceSource::indexed_with_sources(changes, data_layers),
         )
         .with_mod_layers(mod_layers))
@@ -1281,17 +1235,22 @@ pub fn resolved_server_resources(
             if layer_sources.is_empty() {
                 return Ok(assets_base);
             }
-            let mut files = assets_base
-                .list("")
-                .into_iter()
-                .map(|name| (name.clone(), Resource::file(assets_base.clone(), name)))
-                .collect::<BTreeMap<_, _>>();
+            let mut overrides = BTreeMap::new(); // LOOKUP
             for (_, source) in layer_sources {
                 for name in source.list("assets/") {
-                    files.insert(name.clone(), Resource::file(source.clone(), name));
+                    overrides.insert(name.clone(), Resource::file(source.clone(), name));
                 }
             }
-            Ok(ResourceSource::indexed(files))
+            if overrides.is_empty() {
+                return Ok(assets_base);
+            }
+            Ok(ResourceSource::overlay_with_layers(
+                assets_base,
+                overrides,
+                std::collections::BTreeSet::new(),
+                BTreeMap::new(),
+                None,
+            ))
         },
     )
 }
@@ -1410,6 +1369,58 @@ pub fn check_jars(root: &Path, jar_store: &Path) -> std::result::Result<(), JarI
         return Err(JarInputsError::Missing(Box::new(missing)));
     }
     Ok(())
+}
+
+/// Stamp for code-only / assets-only overlays: hashes inventory, build/exe metadata, base path, manifest, and base table metadata.
+fn code_only_stamp(
+    base: &Path,
+    inventory: &sunrise_mod_package::enabled::EnabledMods,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let base = real_base(base)?;
+    let build = match crate::save::level_mods::build_commit() {
+        Some(commit) => commit.to_owned(),
+        None => {
+            let exe = std::env::current_exe()?;
+            let meta = fs::metadata(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+            let modified = meta
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            format!("exe {} {}", meta.len(), modified.as_nanos())
+        }
+    };
+    let resources =
+        String::from_utf8_lossy(&fs::read(base.join("sunrise-resources.json"))?).into_owned();
+    let mut parts = vec![
+        "sunrise mod content code-only 2".to_owned(),
+        serde_json::to_string(inventory)?,
+        build,
+        base.display().to_string(),
+        resources,
+    ];
+    for name in JSON_TABLES.iter().chain(&NBT_TABLES).chain(&TAG_BUNDLES) {
+        let path = base.join(name);
+        if path.exists() {
+            let m = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let modified = m
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            parts.push(format!(
+                "{} {} {}",
+                path.display(),
+                m.len(),
+                modified.as_nanos()
+            ));
+        }
+    }
+    let mut hasher = Sha256::new();
+    for part in &parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// What a content root is built from: this build of the game, the base's

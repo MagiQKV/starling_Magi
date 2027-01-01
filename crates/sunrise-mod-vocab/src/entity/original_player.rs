@@ -264,7 +264,7 @@ mod tests {
                 },
                 decode: |tag, _| {
                     DECODES.fetch_add(1, Ordering::SeqCst);
-                    match tag.get(&"n".into()) {
+                    match tag.get_str("n") {
                         Some(Tag::Int(n)) => Ok(*n),
                         _ => Err(AttachmentError::Decode),
                     }
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(
             original
                 .persistent_data()
-                .and_then(|data| data.get(&"tag".into())),
+                .and_then(|data| data.get_str("tag")),
             Some(&Tag::Int(12))
         );
 

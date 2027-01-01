@@ -2,8 +2,12 @@ use super::*;
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    /// `C::AddEntity`: admit the entity before replacing an old ID.
-    pub(in crate::game::client_side) fn apply_add_entity_packet(&mut self, p: play::AddEntity) {
+    /// `C::AddEntity`: discard the id's previous occupant, then insert this replica.
+    pub(in crate::game::client_side) fn apply_add_entity_packet(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: play::AddEntity,
+    ) {
         let kind = self
             .client
             .remote
@@ -15,6 +19,16 @@ impl crate::game::ClientGame<'_> {
                     .map(str::to_owned)
             })
             .unwrap_or_default();
+        self.add_entity_of_kind(lp, p, &kind);
+    }
+
+    /// `addEntity` (see `entities/lightning.rs`) of `p` as the entity type `kind` names: one replica, admitted once and placed by its family.
+    pub(in crate::game::client_side) fn add_entity_of_kind(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: play::AddEntity,
+        kind: &str,
+    ) {
         // `createEntityFromPacket`: an unlisted PlayerInfo still supplies its profile.
         if kind == "minecraft:player"
             && !self
@@ -29,24 +43,29 @@ impl crate::game::ClientGame<'_> {
             );
             return;
         }
-        // ClientLevel.addEntity removes any existing entity with the same id before inserting.
-        self.detach_camera_if_matching(|cam_id| cam_id == p.id);
-        self.client.audio.0.remove_sound_entity(p.id as u32);
         let rotation = [p.yaw, p.pitch, p.head_yaw].map(sunrise_protocol::buf::unpack_degrees);
-        // ClientLevel.addEntity discards the old entity before inserting the new one.
-        if self
-            .client
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.general.rows.contains_key(&p.id))
-        {
-            self.apply_remove_entities_packet(play::RemoveEntities { ids: vec![p.id] });
+        // ClientLevel.addEntity: discard any existing occupant before inserting the new replica (#6871).
+        let occupied = self.client.replicas.key_by_wire_i32(p.id).is_some()
+            || self.client.remote.as_ref().is_some_and(|r| {
+                r.level_entity_uuids.contains_key(&p.id) || r.general.rows.contains_key(&p.id)
+            });
+        if occupied {
+            self.apply_remove_entities_packet(lp, play::RemoveEntities { ids: vec![p.id] });
+        } else {
+            self.detach_camera_if_matching(lp, |cam_id| cam_id == p.id);
+            self.client.audio.0.remove_sound_entity(p.id as u32);
+        }
+        // EntityLookup.add: an entity whose UUID another live entity holds is dropped.
+        if self.client.remote.as_ref().is_some_and(|r| {
+            r.level_uuids
+                .get(&p.uuid)
+                .is_some_and(|holder| *holder != p.id)
+        }) {
+            log::warn!("Duplicate entity UUID {:032x}: {}", p.uuid, p.id);
+            return;
         }
         if let Some(r) = self.client.remote.as_mut() {
-            // ClientLevel.addEntity: an id it holds already is removed
-            // and added again, after the player.
             r.ticked_before_player.remove(&(p.id as u32));
-            // A new entity looks its PlayerInfo up afresh.
             r.level_player_textures.remove(&p.id);
             r.level_player_infos.remove(&p.id);
             if let Some(old_uuid) = r.level_entity_uuids.insert(p.id, p.uuid)
@@ -55,12 +74,7 @@ impl crate::game::ClientGame<'_> {
             {
                 r.level_uuids.remove(&old_uuid);
             }
-            if let Some(old_id) = r.level_uuids.insert(p.uuid, p.id)
-                && old_id != p.id
-                && r.level_entity_uuids.get(&old_id) == Some(&p.uuid)
-            {
-                r.level_entity_uuids.remove(&old_id);
-            }
+            r.level_uuids.insert(p.uuid, p.id);
             if kind == "minecraft:player" {
                 r.level_players.insert(p.id, p.uuid);
                 r.level_player_infos
@@ -75,70 +89,121 @@ impl crate::game::ClientGame<'_> {
                 r.level_player_names.remove(&p.id);
             }
         }
-        // Entity.getTeam: a mob is on a team by its UUID, a player by
-        // its profile name (`Game::scoreboard_name`).
-        self.common
-            .persist
-            .uuids
-            .insert(p.id as u32, sunrise_sim::lan::playerdata::uuid_ints(p.uuid));
+        let uuid = sunrise_sim::lan::playerdata::uuid_ints(p.uuid);
         let holder = if kind == "minecraft:player" {
             Holder::Player(p.uuid)
         } else {
             Holder::Entity(p.id as u32)
         };
-        // The constructor's `EntityEvent.Size` comes before `EntityConstructing`.
-        let constructed = self.native_constructing_size(p.id as u32, &kind);
-        self.initialize_entity(holder, &kind);
-        let replace = self.tracks_remote_entity(p.id);
-        self.spawn_entity(p.id, &kind, p.position, rotation);
-        if let Some(r) = self.client.remote.as_mut() {
-            r.cart_lerps.remove(&p.id);
-            r.lerps.remove(&p.id);
+        if let Some(key) = self.spawn_entity_with_uuid(lp, p.id, uuid, kind, p.position, rotation) {
+            let Some(replica) = EntityId::from_wire(p.id)
+                .and_then(|wire| self.client.replicas.mint_by_wire(wire))
+                .filter(|&replica| self.client.replicas.resolve_exact(replica) == Some(key))
+            else {
+                return;
+            };
+            self.client.replicas.remove_cart_lerp(key);
+            if let Some(pose) = self.client.replicas.live_pose_mut(key) {
+                pose.linear = None;
+            }
+            // The object or projectile family places its body on this replica, never a second admission.
+            let slot = Slot::Added(replica, key);
+            let placed = match self
+                .place_remote_object(lp, slot, p.id, uuid, kind, p.position, rotation, p.data)
+            {
+                Placement::NotFamily => {
+                    self.place_remote_projectile(lp, slot, kind, &p, (rotation[0], rotation[1]))
+                }
+                placed => placed,
+            };
+            match placed {
+                Placement::Refused => {
+                    // The family discarded the entity in `recreateFromPacket`: no generic replica stays behind.
+                    self.retire_replica(lp, p.id);
+                    if let Some(r) = self.client.remote.as_mut()
+                        && r.level_entity_uuids.remove(&p.id) == Some(p.uuid)
+                        && r.level_uuids.get(&p.uuid) == Some(&p.id)
+                    {
+                        r.level_uuids.remove(&p.uuid);
+                    }
+                    return;
+                }
+                Placement::NotFamily if self.client.replicas.column_of(key).is_none() => {
+                    if let Err(err) = self.client.replicas.finish_placement_for(
+                        replica,
+                        key,
+                        ReplicaColumn::BaseOnly,
+                    ) {
+                        log::warn!(
+                            "Sunrise: failed to finish BaseOnly placement for entity {} ({kind}): {err}",
+                            p.id
+                        );
+                    }
+                }
+                Placement::Placed | Placement::NotFamily => {}
+            }
         }
-        if !self.spawn_remote_object(p.id, &kind, p.position, rotation, p.data) {
-            self.spawn_added_projectile(&p, &kind, (rotation[0], rotation[1]), replace);
-        }
+        // The constructor's `EntityEvent.Size` comes after replica attach and before `EntityConstructing`.
+        let constructed = self.native_constructing_size(lp, p.id as u32, kind);
+        self.initialize_entity(lp, holder, kind);
         // Entity.recreateFromPacket: objects must exist before applying motion.
-        self.remote_motion(p.id, p.velocity);
+        self.remote_motion(lp, p.id, p.velocity);
         if self.minecart_improvements()
-            && self
-                .common
-                .entities
-                .carts
-                .iter()
-                .any(|c| c.core.id == p.id as u32)
-            && let Some(r) = self.client.remote.as_mut()
+            && self.client.remote.is_some()
+            && let Some(key) = self.client.replicas.key_by_wire_i32(p.id)
+            && lp.common.lv.bodies.carts.contains(key)
         {
-            r.cart_lerps.insert(p.id, CartLerp::new());
+            self.client.replicas.set_cart_lerp(key, CartLerp::new());
         }
-        self.move_remote_text_display(p.id, p.position, Some((rotation[0], rotation[1])));
+        self.move_display(p.id, Some(p.position), Some((rotation[0], rotation[1])));
         self.move_remote_interaction(p.id, p.position);
-        self.pick_section_sync_id(p.id as u32);
-        self.entity_section_joined(p.id as u32, p.position);
-        self.native_constructed_size(p.id as u32, constructed);
+        self.pick_section_sync_id(lp, p.id as u32);
+        self.entity_section_joined(lp, p.id as u32, p.position);
+        self.native_constructed_size(lp, p.id as u32, constructed);
     }
     /// `C::EntityPositionSync`: its arms of `apply_packet`, guard and order kept.
     pub(in crate::game) fn apply_entity_position_sync_packet(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         p: play::EntityPositionSync,
     ) {
         let path = match p.path {
             play::PositionPath::Linear(at) => Path::Linear(at),
             play::PositionPath::Stepped(steps) => Path::Stepped(steps),
         };
+        let key = self.client.replicas.key_by_wire_i32(p.id);
         // handleEntityPositionSync: the position codec's base is set.
-        if let Some(t) = self
-            .client
-            .remote
-            .as_mut()
-            .and_then(|r| r.entities.get_mut(&p.id))
+        if let Some(key) = key
+            && let Some(pose) = self.client.replicas.live_pose_mut(key)
         {
-            t.codec_base = path.end();
+            let [x, y, z] = path.end();
+            pose.codec_base = Vec3::new(x, y, z);
         }
-        self.remote_position_sync_and_file(p.id, path, p.yaw, p.pitch, p.on_ground);
+        let authoritative = key.is_some_and(|key| {
+            let source = self.live_fact_source(false);
+            let facts = ReplicaFacts::new(&self.client.replicas, &source);
+            is_local_instance_authoritative(
+                self.client.replica_store.view().riding(),
+                ClientOccupant(key),
+                Side::Client,
+                &facts,
+            )
+        });
+        if !authoritative {
+            self.remote_position_sync_and_file(lp, p.id, path, p.yaw, p.pitch, p.on_ground);
+        }
     }
     /// `C::HurtAnimation`: its arms of `apply_packet`, guard and order kept.
-    pub(in crate::game) fn apply_hurt_animation_packet(&mut self, p: play::HurtAnimation) {
+    pub(in crate::game) fn apply_hurt_animation_packet(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: play::HurtAnimation,
+    ) {
+        let mob = self
+            .client
+            .replicas
+            .key_by_wire_i32(p.id)
+            .and_then(|key| lp.common.lv.bodies.mobs.get_mut(key));
         if self
             .client
             .remote
@@ -146,50 +211,58 @@ impl crate::game::ClientGame<'_> {
             .is_some_and(|r| r.entity_id == p.id)
         {
             // Player.animateHurt: the tilt turns around the yaw.
-            if let Some(pl) = self.common.player.as_mut() {
+            if let Some(pl) = lp.common.pl.player.as_mut() {
                 pl.health.animate_hurt_dir(p.yaw);
             }
-        } else if let Some(m) = self
-            .common
-            .mob_index
-            .get_mut(&mut self.common.entities.mobs, p.id as u32)
-        {
+        } else if let Some(m) = mob {
             m.hurt_time = 10;
             if &*m.kind.id == "minecraft:player" {
                 m.extra.hurt_dir = p.yaw;
             }
         } else {
-            self.remote_dragon_hurt(p.id);
+            self.remote_dragon_hurt(lp, p.id);
         }
     }
     /// `C::MoveVehicle`: its arms of `apply_packet`, guard and order kept.
-    pub(in crate::game) fn apply_move_vehicle_packet(&mut self, p: play::MoveVehicle) {
-        // handleMoveVehicle: the vehicle this client moves goes where the server says,
-        // unless it is within 1e-5 already, and is reported back at once.
-        if let Some(at) = self.driven_client_position() {
+    pub(in crate::game) fn apply_move_vehicle_packet(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: play::MoveVehicle,
+    ) {
+        // handleMoveVehicle: the vehicle this client moves goes where the server says unless within 1e-5, and is reported back at once.
+        if let Some(at) = self.driven_client_position(lp) {
             let to = Vec3::new(p.position[0], p.position[1], p.position[2]);
             if to.subtract(at).length() > f64::from(1.0e-5_f32) {
-                self.remote_move_vehicle_and_file(p.position, (p.yaw, p.pitch));
+                self.remote_move_vehicle_and_file(lp, p.position, (p.yaw, p.pitch));
             }
-            if let Some(report) = self.remote_vehicle_packets().into_iter().next() {
-                self.send(report);
+            if let Some(report) = self.driven_move_vehicle(lp) {
+                self.send(lp, report);
             }
         }
     }
     /// `C::ProjectilePower`: its arms of `apply_packet`, guard and order kept.
-    pub(in crate::game) fn apply_projectile_power_packet(&mut self, p: play::ProjectilePower) {
-        // ClientPacketListener.handleProjectilePowerPacket: the power a
-        // hurting projectile accelerates by, sent bundled with its motion.
-        super::super::remote_projectiles::remote_projectile_power(
-            &mut self.common.entities.projectiles,
-            p.id,
-            p.power,
-        );
+    pub(in crate::game) fn apply_projectile_power_packet(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: play::ProjectilePower,
+    ) {
+        // handleProjectilePowerPacket: the power a hurting projectile accelerates by.
+        if let Some(key) = self.client.replicas.key_by_wire_i32(p.id) {
+            super::super::remote_projectiles::remote_projectile_power(
+                &mut lp.common.lv.bodies.projectiles,
+                key,
+                p.power,
+            );
+        }
     }
     /// `C::RemoveEntities`: its arms of `apply_packet`, guard and order kept.
-    pub(in crate::game) fn apply_remove_entities_packet(&mut self, p: play::RemoveEntities) {
+    pub(in crate::game) fn apply_remove_entities_packet(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: play::RemoveEntities,
+    ) {
         for &id in &p.ids {
-            self.forget_remote_entity_construction(id);
+            self.forget_remote_entity_construction(lp, id);
             self.forget_client_collider(id);
             if let Some(r) = self.client.remote.as_mut() {
                 if let Some(uuid) = r.level_players.remove(&id) {
@@ -200,69 +273,62 @@ impl crate::game::ClientGame<'_> {
                 r.level_player_infos.remove(&id);
                 r.attachments.remove(&Holder::Entity(id as u32));
             }
-            self.pick_section_remove(id as u32);
+            self.pick_section_remove(lp, id as u32);
         }
-        self.remove_entities(&p.ids);
+        self.remove_entities(lp, &p.ids);
     }
     /// `C::RotateHead`: its arms of `apply_packet`, guard and order kept.
     pub(in crate::game) fn apply_rotate_head_packet(&mut self, p: play::RotateHead) {
         // ClientPacketListener.handleRotateMob: lerpHeadTo(yHeadRot, 3).
-        if let Some(r) = self.client.remote.as_mut() {
-            let yaw = sunrise_protocol::buf::unpack_degrees(p.head_yaw);
-            r.head_lerps.insert(p.id, (yaw, 3));
+        let yaw = sunrise_protocol::buf::unpack_degrees(p.head_yaw);
+        if let Some(key) = self.client.replicas.key_by_wire_i32(p.id)
+            && let Some(pose) = self.client.replicas.live_pose_mut(key)
+        {
+            pose.head_step
+                .get_or_insert_with(HeadRotationStep::default)
+                .set_target(yaw, 3);
         }
     }
     /// `C::SetEntityLink`: its arms of `apply_packet`, guard and order kept.
     pub(in crate::game::client_side) fn apply_set_entity_link_packet(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         p: play::SetEntityLink,
     ) {
-        // ClientPacketListener.handleEntityLinkPacket: who holds a mob's
-        // lead (this player, another player, a mob or a fence knot), for
-        // the rope.
+        // handleEntityLinkPacket: who holds a mob's lead (this player, another player, a mob or a fence knot).
         let me = self.client.remote.as_ref().map(|r| r.entity_id);
         use sunrise_sim::mobs::leash::Holder;
         let holder = match p.dest {
             0 => None,
             d if Some(d) == me => Some(Holder::Player),
-            d => match self.client.remote_knots.get(&(d as u32)) {
-                Some(&block) => Some(Holder::Knot(block)),
-                // Not a known knot yet: kept by id until the knot
-                // arrives (game/network/remote_objects.rs).
+            d => match self.client.knot_fence_by_wire(d as u32) {
+                Some(block) => Some(Holder::Knot(block)),
+                // Not a known knot yet: kept by id until the knot arrives.
                 None if self
-                    .common
-                    .entities
-                    .boats
-                    .iter()
-                    .any(|b| b.core.id == d as u32) =>
+                    .client
+                    .replicas
+                    .key_by_wire_i32(d)
+                    .is_some_and(|key| lp.common.lv.bodies.boats.contains(key)) =>
                 {
                     Some(Holder::Boat(d as u32))
                 }
                 None => Some(Holder::Mob(d as u32)),
             },
         };
-        if let Some(m) = self
-            .common
-            .mob_index
-            .get_mut(&mut self.common.entities.mobs, p.source as u32)
-        {
+        let Some(source) = self.client.replicas.key_by_wire_i32(p.source) else {
+            return;
+        };
+        if let Some(m) = lp.common.lv.bodies.mobs.get_mut(source) {
             m.extra.leash = holder;
-        } else if let Some(i) = self
-            .common
-            .entities
-            .boats
-            .iter()
-            .position(|b| b.core.id == p.source as u32)
-        {
-            self.common.entities.boats.update(i, |b| {
-                // A leashed boat or raft (AbstractBoat is Leashable).
-                b.leash = holder;
-            });
+        } else if let Some(b) = lp.common.lv.bodies.boats.get_mut(source) {
+            // A leashed boat or raft (AbstractBoat is Leashable).
+            b.leash = holder;
         }
     }
     /// `C::SetEntityMotion`: its arms of `apply_packet`, guard and order kept.
     pub(in crate::game) fn apply_set_entity_motion_packet(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         p: play::SetEntityMotion,
     ) -> Result<()> {
         // ClientPacketListener.handleSetEntityMotion: knockback on this player.
@@ -272,181 +338,132 @@ impl crate::game::ClientGame<'_> {
             .as_ref()
             .is_some_and(|r| r.entity_id == p.id)
         {
-            if let Some(pl) = self.common.player.as_mut() {
+            if let Some(pl) = lp.common.pl.player.as_mut() {
                 pl.velocity = Vec3::new(p.velocity[0], p.velocity[1], p.velocity[2]);
             }
             return Ok(());
         }
         // The same packet for another entity: Entity.lerpMotion.
-        self.remote_motion(p.id, p.velocity);
+        self.remote_motion(lp, p.id, p.velocity);
         Ok(())
     }
     /// `C::SwingAnimation`: its arms of `apply_packet`, guard and order kept.
-    pub(in crate::game) fn apply_swing_animation_packet(&mut self, p: play::SwingAnimation) {
-        // ClientPacketListener.handleSwingAnimation: the entity swings
-        // (LivingEntity.swing, which a swing in its first half ignores).
+    pub(in crate::game) fn apply_swing_animation_packet(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: play::SwingAnimation,
+    ) {
+        // handleSwingAnimation: the entity swings (LivingEntity.swing ignores a swing in its first half).
         let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
+        let Ok(kind) = u8::try_from(p.kind) else {
+            log::warn!("Swing animation kind {} is out of range", p.kind);
+            return;
+        };
         let animation = sunrise_sim::first_person_sim::SwingAnimation {
-            kind: p.kind.clamp(0, 255) as u8,
+            kind,
             duration: p.duration,
         };
+        let key = self.client.replicas.key_by_wire_i32(p.id);
+        let mob = key.and_then(|key| lp.common.lv.bodies.mobs.get_mut(key));
+        let synced =
+            key.and_then(|key| sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key));
         if self
             .client
             .remote
             .as_ref()
             .is_some_and(|r| r.entity_id == p.id)
         {
-            self.swing_hand(hand, animation);
-        } else if let Some(m) = self
-            .common
-            .mob_index
-            .get_mut(&mut self.common.entities.mobs, p.id as u32)
-        {
-            m.swing_hand_modified(hand == Hand::Off, animation);
+            self.swing_hand(lp, hand, animation);
+        } else if let (Some(m), Some(synced)) = (mob, synced) {
+            m.swing_hand_modified(synced, hand == Hand::Off, animation);
         }
     }
     /// `C::TakeItemEntity`: its arms of `apply_packet`, guard and order kept.
     pub(in crate::game::client_side) fn apply_take_item_entity_packet(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         p: play::TakeItemEntity,
     ) {
-        // A client mod hears the pickup while what was taken is still whole (#5595): only of an
-        // entity this client tracks, as vanilla acts only on one (`if (from != null)`).
+        // A client mod hears the pickup while what was taken is still whole (#5595), only of an entity this client tracks.
         if mod_api::__private::listened(mod_api::HookId::ClientTakeItemEntity)
-            && let Some(collected) = self.entity(p.item as u32)
+            && let Some(collected) = self.entity(lp, p.item as u32)
         {
-            let collector = self.entity(p.player as u32);
-            self.native_client_take_item_entity(collected, collector, p.amount);
+            let collector = self.entity(lp, p.player as u32);
+            self.native_client_take_item_entity(lp, collected, collector, p.amount);
         }
-        // ClientPacketListener.handleTakeItemEntity: the pickup sound at
-        // the orb, item or arrow, whoever collects it (the server sends
-        // none); an entity this client doesn't track sounds at this player.
-        let orb_at = self
-            .common
-            .entities
-            .orbs
-            .iter()
-            .find(|o| o.core.id == p.item as u32)
-            .map(|o| o.core.position);
-        let orb = orb_at.is_some();
-        let item = self
-            .common
-            .entities
-            .dropped
-            .iter()
-            .find(|d| d.core.id == p.item as u32);
-        let shot = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .find(|s| s.core.id == p.item as u32);
-        let shot = shot.map(|s| s.core.position).or_else(|| {
-            self.common
-                .entities
-                .tridents
-                .iter()
-                .find(|t| t.core.id == p.item as u32)
-                .map(|t| t.core.position)
+        // handleTakeItemEntity: the pickup sound at the taken entity, whoever collects it; an untracked one sounds at this player.
+        let key = self.client.replicas.key_by_wire_i32(p.item);
+        let bodies = &lp.common.lv.bodies;
+        let orb = key.is_some_and(|k| bodies.orbs.contains(k));
+        let held = key.is_some_and(|k| {
+            bodies.items.contains(k)
+                || bodies.projectiles.contains(k)
+                || bodies.tridents.contains(k)
         });
-        let at = match (item, shot) {
-            (Some(d), _) => Some([d.core.position.x, d.core.position.y, d.core.position.z]),
-            (None, Some(s)) => Some([s.x, s.y, s.z]),
-            (None, None)
-                if self
-                    .client
-                    .remote
-                    .as_ref()
-                    .is_some_and(|r| r.entity_id == p.player) =>
-            {
-                self.common.eye_position()
-            }
-            (None, None) => None,
+        let position = key.and_then(|k| {
+            self.client
+                .replica_store
+                .view()
+                .base(k)
+                .map(EntityBase::position)
+        });
+        let orb_at = position.filter(|_| orb);
+        let collector_is_local = self
+            .client
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.entity_id == p.player);
+        let at = match position.filter(|_| held) {
+            Some(held_at) => Some([held_at.x, held_at.y, held_at.z]),
+            None if collector_is_local => self.common.eye_position(&lp.common),
+            None => None,
         };
-        // `ClientPacketListener.random`, the listener's own stream: a
-        // pickup pitch is never a draw of the level's.
+        use sunrise_core::random::RandomSource as _;
+        // `ClientPacketListener.random`, the listener's own stream: never a draw of the level's.
         if let Some(o) = orb_at {
-            let mut r = sunrise_level::random_source::create();
+            let mut r = sunrise_level::random_source::fresh_client_random();
             let pitch = (r.next_float() - r.next_float()) * 0.35 + 0.9;
             self.play_audio(
+                lp,
                 "minecraft:entity.experience_orb.pickup",
                 Some([o.x, o.y, o.z]),
                 0.1,
                 pitch,
             );
         } else if let Some(at) = at {
-            let mut r = sunrise_level::random_source::create();
+            let mut r = sunrise_level::random_source::fresh_client_random();
             let pitch = ((r.next_float() - r.next_float()) * 0.7 + 1.0) * 2.0;
-            self.play_audio("minecraft:entity.item.pickup", Some(at), 0.2, pitch);
+            self.play_audio(lp, "minecraft:entity.item.pickup", Some(at), 0.2, pitch);
         }
         // ItemPickupParticle toward the collector (this player, another one or a mob).
-        let collector = if self
-            .client
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.entity_id == p.player)
-        {
+        let collector = if collector_is_local {
             super::super::pickups::Collector::Player
         } else {
             super::super::pickups::Collector::Mob(p.player as u32)
         };
-        if let Some(item) = self
-            .common
-            .entities
-            .dropped
-            .iter()
-            .find(|d| d.core.id == p.item as u32)
-            .cloned()
-        {
-            self.add_pickup(
-                super::super::pickups::Taken::Item(Box::new(item)),
-                collector,
-            );
-        } else if let Some(orb) = self
-            .common
-            .entities
-            .orbs
-            .iter()
-            .find(|o| o.core.id == p.item as u32)
-            .cloned()
-        {
-            self.add_pickup(super::super::pickups::Taken::Orb(Box::new(orb)), collector);
-        } else if let Some(shot) = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .find(|s| s.core.id == p.item as u32)
-            .cloned()
-        {
-            // An arrow flies to its collector too, then goes.
-            self.add_pickup(
-                super::super::pickups::Taken::Arrow(Box::new(shot)),
-                collector,
-            );
-        } else if let Some(i) = self
-            .common
-            .entities
-            .tridents
-            .iter()
-            .position(|t| t.core.id == p.item as u32)
-        {
-            // So does a trident: a server's client keeps them apart.
-            let trident = self.common.entities.tridents.remove(i);
-            self.add_pickup(
-                super::super::pickups::Taken::Trident(Box::new(trident)),
-                collector,
-            );
+        if let Some(key) = key {
+            let pose = self.replica_snapshot_pose(lp, key);
+            let bodies = &mut lp.common.lv.bodies;
+            let taken = if let Some(item) = bodies.items.get(key).cloned() {
+                Some(super::super::pickups::Taken::Item(Box::new(item)))
+            } else if let Some(experience) = bodies.orbs.get(key).cloned() {
+                Some(super::super::pickups::Taken::Orb(Box::new(experience)))
+            } else if let Some(shot) = bodies.projectiles.get(key).cloned() {
+                Some(super::super::pickups::Taken::Arrow(Box::new(shot)))
+            } else {
+                bodies
+                    .tridents
+                    .remove(key)
+                    .map(|trident| super::super::pickups::Taken::Trident(Box::new(trident)))
+            };
+            if let (Some(taken), Some(pose)) = (taken, pose) {
+                self.add_pickup(lp, taken, collector, p.item as u32, pose);
+            }
         }
-        // An orb stays: the server may still hold merged ones in it. An item shrinks by the
-        // amount taken and goes only when its stack is empty, so a survivor stays in view.
+        // An orb stays: the server may hold merged ones. An item shrinks by the amount taken and goes when empty.
         if !orb {
-            let remaining = self
-                .common
-                .entities
-                .dropped
-                .iter_mut()
-                .find(|d| d.core.id == p.item as u32)
+            let remaining = key
+                .and_then(|k| lp.common.lv.bodies.items.get_mut(k))
                 .map(|item| {
                     if item.stack.count > 0 {
                         item.stack.count = item.stack.count.saturating_sub(p.amount.max(0) as u32);
@@ -454,22 +471,22 @@ impl crate::game::ClientGame<'_> {
                     item.stack.count
                 });
             if remaining.is_none_or(|count| count == 0) {
-                self.remove_entity(p.item);
+                self.apply_remove_entities_packet(lp, play::RemoveEntities { ids: vec![p.item] });
             }
         }
     }
     /// `C::TeleportEntity`: its arms of `apply_packet`, guard and order kept.
     pub(in crate::game::client_side) fn apply_teleport_entity_packet(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         p: play::TeleportEntity,
     ) -> Result<()> {
-        // handleTeleportEntity: setValuesFromPositionPacket counts a relative part
-        // from where the entity is on this client (PositionMoveRotation.of).
-        if self.driven_vehicle(p.id as u32).is_some() {
+        let key = self.client.replicas.key_by_wire_i32(p.id);
+        // handleTeleportEntity: a relative part counts from where the entity is on this client (PositionMoveRotation.of).
+        if let Some(key) = key
+            && let Some((at, yaw, pitch, velocity)) = self.driven_vehicle(lp, key)
+        {
             use play::relative as rel;
-            let Some((at, yaw, pitch, velocity)) = self.driven_vehicle(p.id as u32) else {
-                return Ok(());
-            };
             let pick = |bit: i32, current: f64, change: f64| {
                 if p.relatives & bit != 0 {
                     current + change
@@ -498,131 +515,54 @@ impl crate::game::ClientGame<'_> {
                 pick(rel::DELTA_Y, velocity.y, p.delta[1]),
                 pick(rel::DELTA_Z, velocity.z, p.delta[2]),
             );
-            // The tracked endpoint stays the server's latest, for the relative
-            // teleports that come once nobody here drives it.
-            if let Some(t) = self
-                .client
-                .remote
-                .as_mut()
-                .and_then(|r| r.entities.get_mut(&p.id))
+            self.teleport_driven_vehicle(lp, key, position, rotation, delta, p.on_ground);
+            return Ok(());
+        }
+        if self.has_display(p.id) {
+            self.teleport_display(lp, p.id, p.position, p.yaw, p.pitch, p.relatives);
+            self.entity_section_moved_id(lp, p.id as u32);
+            return Ok(());
+        }
+        let arr = |v: Vec3| [v.x, v.y, v.z];
+        let (base, now_yaw, now_pitch, old_pos, old_yaw, old_pitch, now_vel) =
+            if let Some(i) = self.client.interactions.get(&p.id) {
+                (
+                    [i.position.x, i.position.y, i.position.z],
+                    i.yaw,
+                    i.pitch,
+                    [i.previous.x, i.previous.y, i.previous.z],
+                    i.previous_yaw,
+                    i.previous_pitch,
+                    [0.0; 3],
+                )
+            } else if let Some(key) = key
+                && let Some(b) = self.client.replica_store.view().base(key)
             {
-                t.position = position;
-            }
-            self.teleport_driven_vehicle(position, rotation, delta, p.on_ground);
-            return Ok(());
-        }
-        if self.client.text_displays.0.contains_key(&p.id) {
-            self.teleport_remote_text_display(p.id, p.position, p.yaw, p.pitch, p.relatives);
-            self.entity_section_moved_id(p.id as u32);
-            return Ok(());
-        }
-        let (base, now_yaw, now_pitch, old_pos, old_yaw, old_pitch, now_vel) = if let Some(m) = self
-            .common
-            .mob_index
-            .get(&self.common.entities.mobs, p.id as u32)
-        {
-            let at = self
-                .client
-                .remote
-                .as_ref()
-                .and_then(|r| r.stepped.get(&p.id))
-                .map_or_else(|| mob_pos_rot(m), |h| h.heading(mob_pos_rot(m)));
-            (
-                at.position,
-                at.yaw,
-                at.pitch,
-                [m.previous.x, m.previous.y, m.previous.z],
-                m.previous_yaw,
-                m.previous_head_pitch,
-                [m.core.velocity.x, m.core.velocity.y, m.core.velocity.z],
-            )
-        } else if let Some(i) = self.client.interactions.get(&p.id) {
-            (
-                [i.position.x, i.position.y, i.position.z],
-                i.yaw,
-                i.pitch,
-                [i.previous.x, i.previous.y, i.previous.z],
-                i.previous_yaw,
-                i.previous_pitch,
-                [0.0; 3],
-            )
-        } else if let Some(a) = self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .find(|a| a.core.id == p.id as u32)
-        {
-            let cur = PosRot {
-                position: [a.core.position.x, a.core.position.y, a.core.position.z],
-                yaw: a.yaw,
-                pitch: a.pitch,
+                let current = PosRot {
+                    position: arr(b.position()),
+                    yaw: b.yaw,
+                    pitch: b.pitch,
+                };
+                let pose = self.client.replicas.live_pose(key);
+                let at = pose
+                    .and_then(|pose| pose.stepped.as_ref())
+                    .map_or(current, |h| h.heading(current));
+                let (old_at, old_yaw, old_pitch) = pose
+                    .map_or((b.position(), b.yaw, b.pitch), |pose| {
+                        (pose.old_pos, pose.old_yaw, pose.old_pitch)
+                    });
+                (
+                    at.position,
+                    at.yaw,
+                    at.pitch,
+                    arr(old_at),
+                    old_yaw,
+                    old_pitch,
+                    arr(b.velocity),
+                )
+            } else {
+                ([0.0; 3], 0.0, 0.0, [0.0; 3], 0.0, 0.0, [0.0; 3])
             };
-            let at = self
-                .client
-                .remote
-                .as_ref()
-                .and_then(|r| r.stepped.get(&p.id))
-                .map_or(cur, |h| h.heading(cur));
-            (
-                at.position,
-                at.yaw,
-                at.pitch,
-                [a.previous.x, a.previous.y, a.previous.z],
-                a.previous_yaw,
-                a.previous_pitch,
-                [a.core.velocity.x, a.core.velocity.y, a.core.velocity.z],
-            )
-        } else if let Some(b) = self
-            .common
-            .entities
-            .boats
-            .iter()
-            .find(|b| b.core.id == p.id as u32)
-        {
-            (
-                [b.core.position.x, b.core.position.y, b.core.position.z],
-                b.yaw,
-                b.pitch,
-                [b.previous.x, b.previous.y, b.previous.z],
-                b.previous_yaw,
-                b.pitch,
-                [b.core.velocity.x, b.core.velocity.y, b.core.velocity.z],
-            )
-        } else if let Some(c) = self
-            .common
-            .entities
-            .carts
-            .iter()
-            .find(|c| c.core.id == p.id as u32)
-        {
-            (
-                [c.core.position.x, c.core.position.y, c.core.position.z],
-                c.yaw,
-                c.pitch,
-                [c.previous.x, c.previous.y, c.previous.z],
-                c.previous_yaw,
-                c.previous_pitch,
-                [c.core.velocity.x, c.core.velocity.y, c.core.velocity.z],
-            )
-        } else if let Some(t) = self
-            .client
-            .remote
-            .as_ref()
-            .and_then(|r| r.entities.get(&p.id))
-        {
-            (
-                t.position,
-                t.yaw,
-                t.pitch,
-                t.previous,
-                t.previous_yaw,
-                t.previous_pitch,
-                [0.0; 3],
-            )
-        } else {
-            ([0.0; 3], 0.0, 0.0, [0.0; 3], 0.0, 0.0, [0.0; 3])
-        };
         let resolve = |origin: [f64; 3], origin_yaw: f32, origin_pitch: f32| {
             let coord = |bit: i32, i: usize| {
                 if p.relatives & bit != 0 {
@@ -646,7 +586,7 @@ impl crate::game::ClientGame<'_> {
             } else {
                 p.pitch
             })
-            .clamp(-90.0, 90.0);
+            .clamp(-90.0, 90.0); // fallback: Entity.setXRot clamps a pitch, it is not a wire id
             PosRot {
                 position: pos,
                 yaw,
@@ -669,6 +609,7 @@ impl crate::game::ClientGame<'_> {
         ];
         // setValuesFromPositionPacket: interpolated unless too far; old pose resolved separately on snap.
         self.move_entity_with_old(
+            lp,
             p.id,
             Some(Path::Linear(target.position)),
             Some((target.yaw, target.pitch)),
@@ -676,11 +617,25 @@ impl crate::game::ClientGame<'_> {
             MovePacket::Teleport,
             Some(snap_old),
         );
-        self.remote_motion(p.id, delta);
-        self.entity_section_moved_id(p.id as u32);
+        self.remote_motion(lp, p.id, delta);
+        self.entity_section_moved_id(lp, p.id as u32);
         Ok(())
     }
 }
+
+use crate::game::client_side::replica_facts::ReplicaFacts;
+
+use sunrise_sim::store::base::EntityBase;
+use sunrise_sim::store::occupant::ClientOccupant;
+
+use sunrise_sim::store::riding_authority::{Side, is_local_instance_authoritative};
+
+use crate::game::client_side::replicas::{HeadRotationStep, ReplicaColumn};
+
+#[cfg(feature = "client")]
+use crate::game::client_side::remote_objects::{Placement, Slot};
+#[cfg(feature = "client")]
+use mod_api::EntityId;
 
 use sunrise_gameplay_common::game::side_ops::presentation::PresentationSideGameExt as _;
 

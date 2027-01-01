@@ -51,14 +51,14 @@ pub fn pending_block_entity_pos(
     nbt: &Compound,
     heights: std::ops::Range<i32>,
 ) -> Option<[i32; 3]> {
-    let id = match nbt.get(&"id".into()) {
+    let id = match nbt.get_str("id") {
         Some(Tag::String(id)) => Identifier::parse(&id.to_string_lossy()).ok(),
         _ => None,
     };
     if id.is_none() {
         log::error!(
             "Skipping block entity with invalid type: {:?}",
-            nbt.get(&"id".into())
+            nbt.get_str("id")
         );
         return None;
     }

@@ -11,14 +11,14 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    sync::OnceLock,
+    sync::{Arc, OnceLock, RwLock},
 };
 use sunrise_assets::{
     bake::{BlockModelTransform, ModelQuad, RenderType, bake_block_model},
     blockstate::{
-        BlockStateDefinition, BlockStateFile, Variant, VariantSet,
+        BlockStateDefinition, BlockStateFile, Variant,
         bind::{Properties, PropertySchema, PropertyValues, SelectedModels},
-        choice::CompiledChoices,
+        choice::{CompiledChoices, PropertyValues as ModelPropertyValues},
     },
     model::Direction,
 };
@@ -160,6 +160,13 @@ pub struct StateModels {
     baked: Vec<(Variant, BakedModel)>,
     /// Standalone models by id: their index in `baked`.
     standalone: BTreeMap<String, u32>,
+    /// By state id: whether its models are picked by a client-side model property, the one
+    /// flag a state without a select pays.
+    selecting: Vec<bool>,
+    /// The state ids whose models read each model property, by property id.
+    property_states: BTreeMap<String, Vec<u32>>,
+    /// The properties' current values, which a select reads each time its block is meshed.
+    property_values: RwLock<Arc<ModelPropertyValues>>,
 }
 fn key(variant: &Variant) -> VariantKey {
     (variant.model.clone(), variant.rotations, variant.uv_lock)
@@ -282,6 +289,13 @@ fn bind_layer(
 ) -> std::result::Result<(BlockStateDefinition, Vec<Option<SelectedModels>>), String> {
     match BlockStateFile::from_json(text).map_err(|e| e.to_string())? {
         BlockStateFile::Vanilla(definition) => {
+            for property in definition.select_properties() {
+                if !definitions.is_some_and(|table| table.has_property(property)) {
+                    return Err(format!(
+                        "no mod registered the block model property {property}"
+                    ));
+                }
+            }
             let bound = definition
                 .bind(schema, possible)
                 .map_err(|e| e.to_string())?;
@@ -483,12 +497,9 @@ impl StateModels {
                             .map(|selector| &selector.variant),
                     )
                 {
-                    match choice {
-                        VariantSet::Single(v) => {
-                            variants.insert(key(v));
-                        }
-                        VariantSet::Weighted(v) => variants.extend(v.iter().map(|(v, _)| key(v))),
-                    }
+                    choice.each_variant(&mut |v| {
+                        variants.insert(key(v));
+                    });
                 }
                 choices.push(CompiledChoices::new(&definition)?);
             }
@@ -532,13 +543,24 @@ impl StateModels {
     ) -> Self {
         let mut single_models = Vec::with_capacity(states.len());
         let mut alternative_models = Vec::with_capacity(states.len());
-        for state in &states {
+        let mut selecting = Vec::with_capacity(states.len());
+        let mut property_states: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for (id, state) in states.iter().enumerate() {
             let Some((definition, selected)) = state else {
                 single_models.push(None);
                 alternative_models.push(None);
+                selecting.push(false);
                 continue;
             };
             let choice = &choices[*definition];
+            let properties = choice.properties(selected);
+            selecting.push(!properties.is_empty());
+            for property in properties {
+                let ids = property_states.entry(property.to_owned()).or_default();
+                if ids.last() != Some(&(id as u32)) {
+                    ids.push(id as u32);
+                }
+            }
             let single = choice.single_variant(selected).copied();
             single_models.push(single);
             if single.is_some() {
@@ -561,7 +583,44 @@ impl StateModels {
             alternative_models,
             baked,
             standalone: BTreeMap::new(),
+            selecting,
+            property_states,
+            property_values: RwLock::default(),
         }
+    }
+    /// The model properties some state's models read (the ones a game needs to ask a mod for).
+    pub fn model_properties(&self) -> impl Iterator<Item = &str> {
+        self.property_states.keys().map(String::as_str)
+    }
+    /// Sets the model properties' current values: a property absent from `values` answers
+    /// nothing, and its selects draw their fallbacks. Returns the properties some state reads
+    /// whose value changed; the sections holding [`Self::states_selecting`] those need meshing
+    /// again to draw it.
+    pub fn set_model_property_values(&self, values: ModelPropertyValues) -> Vec<String> {
+        let mut current = self
+            .property_values
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = self
+            .property_states
+            .keys()
+            .filter(|property| current.get(*property) != values.get(*property))
+            .cloned()
+            .collect();
+        *current = Arc::new(values);
+        changed
+    }
+    /// The ids of the states whose models read any of `properties`, in order.
+    pub fn states_selecting(&self, properties: &[String]) -> Vec<u32> {
+        let mut ids: Vec<u32> = properties
+            .iter()
+            .filter_map(|property| self.property_states.get(property))
+            .flatten()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
     /// Bakes `names`, models no blockstate needs to name (vanilla's
     /// standalone models, NeoForge's `ModelEvent.RegisterStandalone`), as
@@ -790,7 +849,21 @@ impl StateModels {
     fn each_seeded(&self, state: BlockStateId, seed: i64, mut f: impl FnMut(u32)) -> Result<()> {
         let (choice, selected) = self.state(state).ok_or("unbound gallery block state")?;
         let mut random = LegacyRandom::new(seed);
-        self.choices[*choice].for_each(selected, &mut random, |&model| {
+        // Only a state with a select reads the properties.
+        let shared;
+        let none = ModelPropertyValues::new();
+        let values = if self.selecting.get(state.0 as usize) == Some(&true) {
+            shared = Arc::clone(
+                &self
+                    .property_values
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            &*shared
+        } else {
+            &none
+        };
+        self.choices[*choice].for_each_with(selected, &mut random, values, |&model| {
             f(model);
         })?;
         Ok(())

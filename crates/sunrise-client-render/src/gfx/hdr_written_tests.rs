@@ -380,7 +380,12 @@ impl<'a> Draw<'a> {
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let mut entries = vec![];
-        for binding in 0..if terrain { 13 } else { 8 } {
+        // The entity shader's map pages follow its own eight (map_pages.rs).
+        for binding in 0..if terrain {
+            13
+        } else {
+            8 + crate::hud::MAP_PAGE_COUNT as u32
+        } {
             let sampler = if terrain {
                 binding == 2 || binding == 4
             } else {
@@ -762,6 +767,7 @@ fn float_plain_fragments_keep_rgb_and_write_only_coverage() {
                 vec![
                     ("fs_opaque", 1.0),
                     ("fs_solid", 1.0),
+                    ("fs_solid_plain", 1.0),
                     ("fs_solid_mirror", 1.0),
                     ("fs_translucent", coverage),
                     ("fs_native_model", 1.0),
@@ -1234,6 +1240,41 @@ fn actual_cloud_plain_matches_entity_cloud_pixels() {
 /// light, the sun straight on the face, a surface writes the light of its colour as drawn, on the
 /// float frame and through the compatibility frame's marks alike; a light source's tier still
 /// gains.
+/// PowerVR's old OpenGL ES drivers draw their solid terrain with `fs_solid_plain`: the pixels are
+/// `fs_solid`'s, fogged, fading in or cut out.
+#[test]
+fn the_plain_solid_shader_draws_the_same_pixels() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, None);
+    // The texel's alpha (100 is cut out, 180 kept), the distance and the section's visibility.
+    for (alpha, distance, visibility) in [
+        (255, 0.0, 1.0),
+        (180, 40.0, 1.0),
+        (255, 40.0, 0.3),
+        (255, 200.0, 1.0),
+        (100, 0.0, 1.0),
+    ] {
+        let globals = super::super::Globals {
+            fog_color: [0.2, 0.3, 0.4, 1.0],
+            fog: [0.0, 100.0, 0.0, 100.0],
+            misc: [distance, visibility, 0.0, 0.0],
+            filtering: [0.0, 1.0, 0.0, 0.0],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let mut draw = Draw::new(&device, &queue, true, &globals, alpha);
+        draw.raw = true;
+        draw.hdr_lighting = false;
+        let background = [0.9, 0.1, 0.9, 0.25];
+        let mut drawn = |entry| draw.render(&mut hdr, false, entry, 0, 0, background);
+        let (solid, plain) = (drawn("fs_solid"), drawn("fs_solid_plain"));
+        assert_eq!(solid, plain, "{alpha} {distance} {visibility}");
+        assert_eq!((plain[3] - 0.25).abs() < 0.01, alpha == 100, "{plain:?}");
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn lit_surfaces_stay_at_their_sdr_light() {

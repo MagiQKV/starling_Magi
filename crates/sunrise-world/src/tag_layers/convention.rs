@@ -7,8 +7,9 @@
 
 use super::TagLayers;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 
 const DATA: &str = include_str!("../../data/convention_tags.json");
 
@@ -44,10 +45,10 @@ pub struct ConventionTag {
 }
 
 struct Parsed {
-    by_registry: BTreeMap<String, Vec<ConventionTag>>,
-    names_by_registry: HashMap<String, HashSet<String>>,
-    layers_by_registry: HashMap<String, HashMap<String, TagLayers>>,
-    json_by_registry: HashMap<String, Vec<(String, String)>>,
+    by_registry: BTreeMap<String, Vec<ConventionTag>>, // LOOKUP
+    names_by_registry: FxHashMap<String, FxHashSet<String>>, // LOOKUP
+    layers_by_registry: FxHashMap<String, HashMap<String, TagLayers>>, // LOOKUP
+    json_by_registry: FxHashMap<String, Vec<(String, String)>>, // LOOKUP
 }
 
 static PARSED: OnceLock<Parsed> = OnceLock::new();
@@ -56,13 +57,14 @@ fn parsed() -> &'static Parsed {
     PARSED.get_or_init(|| {
         let spec: SpecFile =
             serde_json::from_str(DATA).expect("built-in convention_tags.json must parse");
-        let mut by_registry = BTreeMap::new();
-        let mut names_by_registry = HashMap::new();
-        let mut layers_by_registry = HashMap::new();
-        let mut json_by_registry = HashMap::new();
+        let mut by_registry = BTreeMap::new(); // LOOKUP
+        let mut names_by_registry = FxHashMap::default(); // LOOKUP
+        let mut layers_by_registry = FxHashMap::default(); // LOOKUP
+        let mut json_by_registry = FxHashMap::default(); // LOOKUP
         for reg in spec.registries {
             let mut tags = Vec::with_capacity(reg.tags.len());
-            let mut names = HashSet::with_capacity(reg.tags.len());
+            // LOOKUP
+            let mut names = FxHashSet::with_capacity_and_hasher(reg.tags.len(), Default::default());
             let mut layers = HashMap::with_capacity(reg.tags.len());
             let mut jsons = Vec::with_capacity(reg.tags.len());
             for tag in reg.tags {

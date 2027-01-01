@@ -52,6 +52,7 @@ impl ServerGame<'_> {
     /// (false) once [`MAX_NESTED_BREAKS`] breaks are inside one another.
     pub fn player_destroy_block(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         pos: [i32; 3],
         into_inventory: bool,
@@ -60,18 +61,18 @@ impl ServerGame<'_> {
             return false;
         }
         let mut broke = false;
-        self.native_as_player_handle(player, |game| {
-            if !game.acting_in_level_in_place() {
+        self.native_as_player_handle(lp, player, |game, lp| {
+            if !game.acting_in_level_in_place(lp) {
                 return;
             }
             // Only this break owns these drops. Other breaks, including ones made by
             // callbacks, cannot inherit this destination, even if this call unwinds.
             let mut drops = into_inventory.then(Vec::new);
-            let result = game.with_hand(Hand::Main, |game| {
-                game.player_break_block(pos, drops.as_mut())
+            let result = game.with_hand(lp, Hand::Main, |game, lp| {
+                game.player_break_block(lp, pos, drops.as_mut())
             });
             for stack in drops.into_iter().flatten() {
-                game.give_or_drop(stack);
+                game.give_or_drop(lp, stack);
             }
             broke = result.unwrap_or_else(|e| {
                 log::warn!("a mod's break at {pos:?} failed: {e}");
@@ -83,16 +84,21 @@ impl ServerGame<'_> {
 
     /// `CommonHooks.fireBlockBreak` for `player` at `pos`, breaking nothing
     /// (`PlayerInteractionBackendMut::player_break_canceled` says what is refused).
-    pub fn player_break_canceled(&mut self, player: PlayerRef, pos: [i32; 3]) -> Option<bool> {
-        if !self.native_authoritative() || !self.native_player_current(player) {
+    pub fn player_break_canceled(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        player: PlayerRef,
+        pos: [i32; 3],
+    ) -> Option<bool> {
+        if !self.native_authoritative() || !self.native_player_current(lp, player) {
             return None;
         }
         let _nested = NestedBreak::enter()?;
         let mut canceled = None;
-        self.native_as_player_handle(player, |game| {
-            if game.acting_in_level_in_place() && game.world.loaded(pos[0], pos[2]) {
+        self.native_as_player_handle(lp, player, |game, lp| {
+            if game.acting_in_level_in_place(lp) && lp.common.lv.world.loaded(pos[0], pos[2]) {
                 canceled = game
-                    .break_block_allowed(pos)
+                    .break_block_allowed(lp, pos)
                     .inspect_err(|e| log::warn!("a mod's break ask at {pos:?} failed: {e}"))
                     .ok()
                     .map(|allowed| allowed.is_none());
@@ -106,13 +112,14 @@ impl ServerGame<'_> {
     /// refused).
     pub fn player_place_canceled(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         pos: [i32; 3],
         face: BlockFace,
         state: BlockStateId,
     ) -> Option<bool> {
         self.pack.assets.registry.state(state)?;
-        if !self.native_authoritative() || !self.native_player_current(player) {
+        if !self.native_authoritative() || !self.native_player_current(lp, player) {
             return None;
         }
         let _nested = NestedBreak::enter()?;
@@ -120,15 +127,19 @@ impl ServerGame<'_> {
         let normal = block_face_direction(face).normal();
         let against = [0, 1, 2].map(|axis| pos[axis].wrapping_sub(normal[axis]));
         let mut canceled = None;
-        self.native_as_player_handle(player, |game| {
-            if game.acting_in_level_in_place()
-                && game.world.loaded(pos[0], pos[2])
-                && game.world.loaded(against[0], against[2])
+        self.native_as_player_handle(lp, player, |game, lp| {
+            if game.acting_in_level_in_place(lp)
+                && lp.common.lv.world.loaded(pos[0], pos[2])
+                && lp.common.lv.world.loaded(against[0], against[2])
             {
-                let placed_against = game.world.block(against[0], against[1], against[2]);
+                let placed_against = lp.common.lv.world.block(against[0], against[1], against[2]);
                 let mut placing = false;
+                let placer = game
+                    .server_player_body(lp, player)
+                    .map(|body| body.entity());
                 game.native_entity_place(
-                    Some(player.entity()),
+                    lp,
+                    placer,
                     BlockPos::new(pos[0], pos[1], pos[2]),
                     state,
                     placed_against,
@@ -150,17 +161,19 @@ impl ServerGame<'_> {
     /// block entity data. True when the block was removed.
     pub(in crate::game::server_side) fn remove_block_as_player(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         creative: bool,
         correct_tool: bool,
     ) -> bool {
         let source = self
             .server
-            .lan_acting_uuid
+            .players
+            .actor_uuid()
             .map(sunrise_world::level::LevelEventPlayer);
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
-        let block_entity = self.removed_block_entity_data(pos, state);
-        let removed = self.with_level(|b, level, ticks| {
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
+        let block_entity = self.removed_block_entity_data(lp, pos, state);
+        let removed = self.with_level(lp, |b, level, ticks| {
             b.player_destroy_block(
                 level,
                 ticks,
@@ -171,8 +184,8 @@ impl ServerGame<'_> {
             )
         });
         if removed {
-            self.invalidate_active_player_breaks(pos);
-            self.native_player_destroyed_block(pos, state, block_entity);
+            self.invalidate_active_player_breaks(lp, pos);
+            self.native_player_destroyed_block(lp, pos, state, block_entity);
         }
         removed
     }

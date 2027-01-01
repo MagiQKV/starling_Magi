@@ -74,7 +74,7 @@ pub fn custom_particle_options(tag: &Tag) -> Option<ParticleOptions> {
     let Tag::Compound(map) = tag else {
         return None;
     };
-    let Some(Tag::String(name)) = map.get(&"type".into()) else {
+    let Some(Tag::String(name)) = map.get_str("type") else {
         return None;
     };
     let name = name.to_string_lossy();
@@ -82,7 +82,7 @@ pub fn custom_particle_options(tag: &Tag) -> Option<ParticleOptions> {
         return particle_options(ty, map);
     }
     let mut fields = map.clone();
-    fields.remove(&"type".into());
+    fields.remove_str("type");
     match mod_api::__private::decode_particle_map(&name, &fields)? {
         Ok(value) => ParticleOptions::typed(value),
         Err(error) => {
@@ -163,13 +163,13 @@ pub fn particle_options(ty: ParticleType, map: &Compound) -> Option<ParticleOpti
             let Tag::Compound(dest) = field("destination")? else {
                 return None;
             };
-            let Some(Tag::String(kind)) = dest.get(&"type".into()) else {
+            let Some(Tag::String(kind)) = dest.get_str("type") else {
                 return None;
             };
             if kind.to_string_lossy() != "minecraft:block" {
                 return None;
             }
-            let pos = tag_block_pos(dest.get(&"pos".into()))?;
+            let pos = tag_block_pos(dest.get_str("pos"))?;
             ParticleOptions::vibration(
                 PositionSource::Block(pos),
                 pos.map(|c| f64::from(c) + 0.5),
@@ -198,7 +198,7 @@ mod tests {
                     "pulse",
                     false,
                     mod_api::ParticleMapCodec::new(
-                        |fields, _| match fields.get(&"strength".into()) {
+                        |fields, _| match fields.get_str("strength") {
                             Some(Tag::Int(value)) if !fields.contains_key(&"type".into()) => {
                                 Ok(*value)
                             }

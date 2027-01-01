@@ -132,6 +132,9 @@ Client mods that bridge external input devices (such as controllers) can drive v
 `ClientHost::inject_key`, `inject_char`, `inject_pointer_move`, `inject_pointer_button`, `inject_scroll`,
 `turn_player`, and `set_os_cursor_hidden`. Read the open screen's navigation and recipe-book state with
 `ClientHost::last_input_type`, `is_input_captured`, `screen_focus`, `screen_targets`, and `recipe_book`.
+`screen_focus().and_then(|focus| focus.widget)` names the focused child by the `ScreenWidgetId` that
+`screen_widgets().children()` lists, so compare it with your own widgets' ids to tell which one has
+focus (for example, to pause movement keys while your text field is focused), not their rectangles.
 Pure world and player reads (`LevelRef::state_for_placement`, `PlayerRef::clone_item_stack`,
 `PlayerRef::has_item_cooldown`, `LevelRef::is_raining_at`, `PlayerRef::may_use_item_at`, and
 `Tags::registry_tag`) are available on both sides through `&dyn Host`. See the rustdoc on `ClientHost`

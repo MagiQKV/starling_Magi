@@ -4,7 +4,6 @@
 //! `get_enchantment_level` (`GetEnchantmentLevelEvent`).
 use mod_api::Identifier;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::sync::Arc;
 use sunrise_items::item_data::Levels;
 use sunrise_items::items::ItemStack;
@@ -12,7 +11,7 @@ use sunrise_items::items::ItemStack;
 thread_local! {
     /// Each enchantment id the game has handed a mod, parsed once (`None`
     /// for one the API can't name). The registry bounds it.
-    static IDS: RefCell<HashMap<Arc<str>, Option<Identifier>>> = RefCell::default();
+    static IDS: RefCell<crate::fast_hash::FxHashMap<Arc<str>, Option<Identifier>>> = RefCell::default(); // LOOKUP
     /// The list handed to the mods, kept between reads so a read whose
     /// levels no mod changes allocates nothing.
     static SPARE: Cell<Vec<(Identifier, u32)>> = const { Cell::new(Vec::new()) };

@@ -27,27 +27,29 @@ mod tests {
     fn a_mod_edits_a_fluid_tooltip() {
         // Load the real registries on the client side before resolving the fluid.
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            let water = mod_api::__private::fluid_key("minecraft:water").unwrap();
-            let stack = FluidStack::new(water, 750);
-            let plain = |lines: Vec<(Text, u32)>| -> Vec<(String, u32)> {
-                lines.into_iter().map(|(t, c)| (t.plain(), c)).collect()
-            };
-            assert_eq!(
-                plain(game.fluid_tooltip_lines(&stack)),
-                [
-                    ("Water".to_owned(), u32::MAX),
-                    ("750 mB".to_owned(), rgba(170, 170, 170, 255))
-                ]
-            );
-            let mods: Mods = vec![ModEntry::new("fluid-tips", Box::new(Relabel))].into();
-            mod_platform::testing::with_mods(mods, || {
+            game.with_here(|game, lp| {
+                let water = mod_api::__private::fluid_key("minecraft:water").unwrap();
+                let stack = FluidStack::new(water, 750);
+                let plain = |lines: Vec<(Text, u32)>| -> Vec<(String, u32)> {
+                    lines.into_iter().map(|(t, c)| (t.plain(), c)).collect()
+                };
                 assert_eq!(
-                    plain(game.fluid_tooltip_lines(&stack)),
+                    plain(game.fluid_tooltip_lines(lp, &stack)),
                     [
-                        ("750 mB".to_owned(), rgba(170, 170, 170, 255)),
-                        ("Tank 3".to_owned(), 0xff55ffff)
+                        ("Water".to_owned(), u32::MAX),
+                        ("750 mB".to_owned(), rgba(170, 170, 170, 255))
                     ]
                 );
+                let mods: Mods = vec![ModEntry::new("fluid-tips", Box::new(Relabel))].into();
+                mod_platform::testing::with_mods(mods, || {
+                    assert_eq!(
+                        plain(game.fluid_tooltip_lines(lp, &stack)),
+                        [
+                            ("750 mB".to_owned(), rgba(170, 170, 170, 255)),
+                            ("Tank 3".to_owned(), 0xff55ffff)
+                        ]
+                    );
+                });
             });
         });
     }

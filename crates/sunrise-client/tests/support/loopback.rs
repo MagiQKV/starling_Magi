@@ -57,12 +57,26 @@ impl Drop for Resources {
 
 pub struct Host {
     pub hub: Hub,
+    level: sunrise_sim::lan::hub::levels::HubLevelId,
     world: World,
     next_entity: u32,
+    slab: sunrise_sim::lan::TestSlab,
 }
 
 impl Host {
-    pub fn start(sync: SyncData, title: &str, server_known: LocalDataMaps) -> Self {
+    pub fn start(mut sync: SyncData, title: &str, server_known: LocalDataMaps) -> Self {
+        sync.dynamic
+            .registries
+            .entry("minecraft:dimension_type".into())
+            .or_insert_with(|| {
+                [
+                    "minecraft:overworld",
+                    "minecraft:the_nether",
+                    "minecraft:the_end",
+                ]
+                .map(|name| (name.to_owned(), None))
+                .to_vec()
+            });
         let sync = Arc::new(sync);
         let net = NetConfig {
             announce: false,
@@ -85,7 +99,6 @@ impl Host {
             view_distance: 3,
             simulation_distance: 3,
             integrated: true,
-            dimension: "minecraft:overworld".into(),
             seed: 1,
             max_players: 8,
             levels: Default::default(),
@@ -95,10 +108,14 @@ impl Host {
             load_context(DataLoadOrigin::ServerDataLoad)
                 .loop_context(sunrise_world::native_load_context::LoopSide::Server, []),
         );
+        let mut hub = Hub::new(lan, sync, encoder, config, load);
+        let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
         Self {
-            hub: Hub::new(lan, sync, encoder, config, load),
+            hub,
+            level,
             world: World::new(BlockStateId(0), 0),
             next_entity: 100,
+            slab: sunrise_sim::lan::TestSlab::new(),
         }
     }
 
@@ -108,10 +125,11 @@ impl Host {
 
     pub fn tick(&mut self) {
         let mut ctx = TickCtx {
+            level: self.level,
             sea_level: 63,
             world: &mut self.world,
-            entities: &[],
             next_entity: &mut self.next_entity,
+            game_time: 0,
             spawn: [8.5, f64::from(MIN_Y + 5), 8.5],
             spawn_angle: [0.0; 2],
             spawn_dimension: "minecraft:overworld",
@@ -126,13 +144,23 @@ impl Host {
             streaming: None,
             ticking: None,
         };
-        for event in self.hub.tick(&mut ctx) {
+        for event in self.hub.tick(
+            &mut ctx,
+            &mut self.slab,
+            &sunrise_sim::store::riding::RidingGraph::new(),
+        ) {
             if let HostEvent::Joined(conn, _) = event
-                && let Some(i) = self.hub.begin_player_join(conn, &ctx)
+                && let Some(i) = self.hub.begin_player_join(conn, &ctx, &mut self.slab)
             {
+                let permission = sunrise_sim::lan::PlayerRecords::mode_view(
+                    &self.slab,
+                    self.hub.guests[i].player,
+                )
+                .unwrap()
+                .permission;
                 self.hub
-                    .send_commands(i, self.hub.commands_packet(self.hub.guests[i].permission));
-                self.hub.finish_player_join(i, &ctx);
+                    .send_commands(i, self.hub.commands_packet(permission));
+                self.hub.finish_player_join(i, &ctx, &mut self.slab);
             }
         }
     }

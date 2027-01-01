@@ -53,8 +53,8 @@ pub struct Registry {
     gpu_shaders: HashMap<String, Arc<super::polytone_gpu::GpuShader>>,
 }
 
-/// A sound for the engine's queue: id, position, volume, pitch, delayed by the distance.
-type Sound = (&'static str, [f64; 3], f32, f32, bool);
+/// A sound for the engine's queue: id, position, volume, pitch, delayed by the distance, source entity.
+type Sound = (&'static str, [f64; 3], f32, f32, bool, Option<usize>);
 
 /// Where a particle's colormap colour comes from.
 enum TintSource {
@@ -1068,7 +1068,7 @@ fn emit_sounds(emitters: &[SoundEmitter], ctx: &mut Ctx, out: &mut Vec<Sound>) {
         let volume = field(ctx, "volume").unwrap_or(1.0) as f32;
         let pitch = field(ctx, "pitch").unwrap_or(1.0) as f32;
         let name = ctx.registry.sound_name(&emitter.sound);
-        out.push((name, at, volume, pitch, emitter.distance_delay));
+        out.push((name, at, volume, pitch, emitter.distance_delay, None));
     }
 }
 
@@ -1841,8 +1841,8 @@ mod tests {
             facts: crate::blocks::BlockFacts {
                 states: vec![],
                 air: BlockStateId(0),
-                woods: HashMap::new(),
-                sign_texts: HashMap::new(),
+                woods: Default::default(),
+                sign_texts: Default::default(),
             },
             collision: BlockCollisionRegistry::new(Arc::new(cached)).unwrap(),
         }

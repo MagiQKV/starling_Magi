@@ -24,6 +24,15 @@ pub(crate) mod wire_graph;
 pub(crate) use wire_cache::WireConnections;
 pub(crate) use wire_graph::WireGraph;
 
+/// The way from a door half to its other half.
+pub(crate) fn door_other_half(b: &super::Behaviours, state: BlockStateId) -> Direction {
+    if b.table.text(state, b.props.half) == "lower" {
+        Direction::Up
+    } else {
+        Direction::Down
+    }
+}
+
 const SIGNAL_ORDER: [Direction; 6] = [
     Direction::Down,
     Direction::Up,
@@ -833,8 +842,29 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.schedule_tick(pos, block, delay);
         }
     }
+    /// `by` replaces the plain game event with one that names its source.
+    fn switch_event(
+        &mut self,
+        pos: BlockPos,
+        event: &'static str,
+        by: Option<mod_api::GameEventContext>,
+    ) {
+        match by {
+            None => self.game_event(pos, event),
+            Some(context) => self.emit(LevelEvent::ContextualGameEvent {
+                at: [pos.x, pos.y, pos.z].map(|c| f64::from(c) + 0.5),
+                event,
+                context,
+            }),
+        }
+    }
     /// `ButtonBlock.press`.
-    pub(crate) fn button_press(&mut self, pos: BlockPos, state: BlockStateId) {
+    pub(crate) fn button_press(
+        &mut self,
+        pos: BlockPos,
+        state: BlockStateId,
+        by: Option<mod_api::GameEventContext>,
+    ) {
         let b = self.b;
         self.set_block_and_update(pos, b.table.set_bool(state, b.props.powered, true));
         self.attached_update_neighbours(pos, state);
@@ -843,7 +873,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if let Some(set) = data.set_type.clone() {
             self.sound(pos, &set.button_on, 1.0, 1.0);
         }
-        self.game_event(pos, "minecraft:block_activate");
+        self.switch_event(pos, "minecraft:block_activate", by);
     }
     /// `ButtonBlock.tick`.
     pub(crate) fn button_tick(&mut self, pos: BlockPos, state: BlockStateId) {
@@ -950,7 +980,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
     }
     /// `LeverBlock.pull`.
-    pub(crate) fn lever_pull(&mut self, pos: BlockPos, state: BlockStateId) {
+    pub(crate) fn lever_pull(
+        &mut self,
+        pos: BlockPos,
+        state: BlockStateId,
+        by: Option<mod_api::GameEventContext>,
+    ) {
         let b = self.b;
         let state = b.table.cycle(state, b.props.powered);
         self.set_block_and_update(pos, state);
@@ -963,14 +998,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             volume: 0.3,
             pitch: if powered { 0.6 } else { 0.5 },
         });
-        self.game_event(
-            pos,
-            if powered {
-                "minecraft:block_activate"
-            } else {
-                "minecraft:block_deactivate"
-            },
-        );
+        let event = if powered {
+            "minecraft:block_activate"
+        } else {
+            "minecraft:block_deactivate"
+        };
+        self.switch_event(pos, event, by);
     }
 
     // ---- consumers ----
@@ -983,11 +1016,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     ) {
         let b = self.b;
         let p = b.props;
-        let other = if b.table.text(state, p.half) == "lower" {
-            Direction::Up
-        } else {
-            Direction::Down
-        };
+        let other = door_other_half(b, state);
         let signal = self.has_neighbor_signal(pos) || self.has_neighbor_signal(rel(pos, other));
         if b.block(state) != changed && signal != b.table.bool(state, p.powered) {
             if signal != b.table.bool(state, p.open) {

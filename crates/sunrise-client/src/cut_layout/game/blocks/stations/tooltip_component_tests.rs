@@ -292,200 +292,212 @@ fn gather_wrapping_fixtures_preserve_empty_lines_and_exclude_components() {
     .into();
 
     with_mod_factories(mods, |game| {
-        let stick = ItemStack::new("minecraft:stick", 1);
-        *config.bundle.lock().unwrap() = Some(populated_bundle().try_into_api().unwrap());
-        game.client.gui.atlas.font = synthetic_ascii_fonts([("default", 5)]);
-        let font = &game.client.gui.atlas.font;
-        let long_text = sunrise_game_data::text::Text::literal(
-            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron",
-        );
-        const RIGHT_WRAP: [&str; 3] = [
-            "alpha beta gamma delta epsilon",
-            "zeta eta theta iota kappa lambda",
-            "mu nu xi omicron",
-        ];
+        game.with_here(|game, lp| {
+            let stick = ItemStack::new("minecraft:stick", 1);
+            *config.bundle.lock().unwrap() = Some(populated_bundle().try_into_api().unwrap());
+            game.client.gui.atlas.font = synthetic_ascii_fonts([("default", 5)]);
+            let font = &game.client.gui.atlas.font;
+            let long_text = sunrise_game_data::text::Text::literal(
+                "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron",
+            );
+            const RIGHT_WRAP: [&str; 3] = [
+                "alpha beta gamma delta epsilon",
+                "zeta eta theta iota kappa lambda",
+                "mu nu xi omicron",
+            ];
 
-        // Fixtures A & B: fits right and right-edge flip without wrapping.
-        let short = sunrise_game_data::text::Text::literal("alpha beta");
-        for mouse_x in [10, 260] {
-            let gathered = game
+            // Fixtures A & B: fits right and right-edge flip without wrapping.
+            let short = sunrise_game_data::text::Text::literal("alpha beta");
+            for mouse_x in [10, 260] {
+                let gathered = game
+                    .gather_tooltip_components(
+                        lp,
+                        &stick,
+                        vec![(short.clone(), u32::MAX)],
+                        mouse_x,
+                        (320.0, 240.0),
+                    )
+                    .unwrap_ready();
+                assert_eq!(text_lines(&gathered), ["alpha beta"]);
+            }
+
+            // Fixture C: right-half narrow screen wrap (mouse_x > screen_width / 2 -> 180 - 12 - 8 = 160).
+            let right_wrap = game
                 .gather_tooltip_components(
+                    lp,
                     &stick,
-                    vec![(short.clone(), u32::MAX)],
-                    mouse_x,
+                    vec![(long_text.clone(), u32::MAX)],
+                    180,
                     (320.0, 240.0),
                 )
                 .unwrap_ready();
-            assert_eq!(text_lines(&gathered), ["alpha beta"]);
-        }
+            assert_eq!(text_lines(&right_wrap), RIGHT_WRAP);
 
-        // Fixture C: right-half narrow screen wrap (mouse_x > screen_width / 2 -> 180 - 12 - 8 = 160).
-        let right_wrap = game
-            .gather_tooltip_components(
-                &stick,
-                vec![(long_text.clone(), u32::MAX)],
-                180,
-                (320.0, 240.0),
-            )
-            .unwrap_ready();
-        assert_eq!(text_lines(&right_wrap), RIGHT_WRAP);
+            // Fixture D: left-half narrow screen wrap (mouse_x < screen_width / 2 -> 320 - 16 - 100 = 204).
+            let left_wrap = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(long_text.clone(), u32::MAX)],
+                    100,
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            assert_eq!(
+                text_lines(&left_wrap),
+                [
+                    "alpha beta gamma delta epsilon zeta eta",
+                    "theta iota kappa lambda mu nu xi omicron",
+                ]
+            );
 
-        // Fixture D: left-half narrow screen wrap (mouse_x < screen_width / 2 -> 320 - 16 - 100 = 204).
-        let left_wrap = game
-            .gather_tooltip_components(
-                &stick,
-                vec![(long_text.clone(), u32::MAX)],
-                100,
-                (320.0, 240.0),
-            )
-            .unwrap_ready();
-        assert_eq!(
-            text_lines(&left_wrap),
-            [
-                "alpha beta gamma delta epsilon zeta eta",
-                "theta iota kappa lambda mu nu xi omicron",
-            ]
-        );
+            // Fixture E: exact midpoint (mouse_x == screen_width / 2 -> 320 - 16 - 160 = 144).
+            let mid_wrap = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(long_text.clone(), u32::MAX)],
+                    160,
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            assert_eq!(
+                text_lines(&mid_wrap),
+                [
+                    "alpha beta gamma delta",
+                    "epsilon zeta eta theta iota",
+                    "kappa lambda mu nu xi",
+                    "omicron"
+                ]
+            );
 
-        // Fixture E: exact midpoint (mouse_x == screen_width / 2 -> 320 - 16 - 160 = 144).
-        let mid_wrap = game
-            .gather_tooltip_components(
-                &stick,
-                vec![(long_text.clone(), u32::MAX)],
-                160,
-                (320.0, 240.0),
-            )
-            .unwrap_ready();
-        assert_eq!(
-            text_lines(&mid_wrap),
-            [
-                "alpha beta gamma delta",
-                "epsilon zeta eta theta iota",
-                "kappa lambda mu nu xi",
-                "omicron"
-            ]
-        );
+            // Fixture F: explicit max_width wraps a tooltip that otherwise fits.
+            config.max_width.store(50, Ordering::Relaxed);
+            let max_wrap = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(
+                        sunrise_game_data::text::Text::literal("alpha beta gamma delta"),
+                        u32::MAX,
+                    )],
+                    10,
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            assert_eq!(text_lines(&max_wrap), ["alpha beta", "gamma", "delta"]);
 
-        // Fixture F: explicit max_width wraps a tooltip that otherwise fits.
-        config.max_width.store(50, Ordering::Relaxed);
-        let max_wrap = game
-            .gather_tooltip_components(
-                &stick,
-                vec![(
-                    sunrise_game_data::text::Text::literal("alpha beta gamma delta"),
-                    u32::MAX,
-                )],
-                10,
-                (320.0, 240.0),
-            )
-            .unwrap_ready();
-        assert_eq!(text_lines(&max_wrap), ["alpha beta", "gamma", "delta"]);
+            // Fixture G: max_width tighter than screen wrap (80 < 160) wins.
+            config.max_width.store(80, Ordering::Relaxed);
+            let tighter = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(long_text.clone(), u32::MAX)],
+                    180,
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            assert_eq!(
+                text_lines(&tighter),
+                [
+                    "alpha beta gamma",
+                    "delta epsilon",
+                    "zeta eta theta",
+                    "iota kappa",
+                    "lambda mu nu xi",
+                    "omicron"
+                ]
+            );
 
-        // Fixture G: max_width tighter than screen wrap (80 < 160) wins.
-        config.max_width.store(80, Ordering::Relaxed);
-        let tighter = game
-            .gather_tooltip_components(
-                &stick,
-                vec![(long_text.clone(), u32::MAX)],
-                180,
-                (320.0, 240.0),
-            )
-            .unwrap_ready();
-        assert_eq!(
-            text_lines(&tighter),
-            [
-                "alpha beta gamma",
-                "delta epsilon",
-                "zeta eta theta",
-                "iota kappa",
-                "lambda mu nu xi",
-                "omicron"
-            ]
-        );
+            // Fixture H: max_width wider than screen wrap (200 > 160) keeps screen wrap width.
+            config.max_width.store(200, Ordering::Relaxed);
+            let wider = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(long_text.clone(), u32::MAX)],
+                    180,
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            assert_eq!(text_lines(&wider), RIGHT_WRAP);
 
-        // Fixture H: max_width wider than screen wrap (200 > 160) keeps screen wrap width.
-        config.max_width.store(200, Ordering::Relaxed);
-        let wider = game
-            .gather_tooltip_components(
-                &stick,
-                vec![(long_text.clone(), u32::MAX)],
-                180,
-                (320.0, 240.0),
-            )
-            .unwrap_ready();
-        assert_eq!(text_lines(&wider), RIGHT_WRAP);
+            // Fixtures I & J: empty line preserved, custom override wins, bundle kept.
+            config.max_width.store(60, Ordering::Relaxed);
+            config.mode.store(1, Ordering::Relaxed);
+            let mixed = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(long_text.clone(), u32::MAX)],
+                    10,
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            let n = 7;
+            assert_eq!(mixed.len(), 11);
+            assert_eq!(
+                text_lines(&mixed[..n]),
+                [
+                    "alpha beta",
+                    "gamma delta",
+                    "epsilon zeta",
+                    "eta theta",
+                    "iota kappa",
+                    "lambda mu nu",
+                    "xi omicron",
+                ]
+            );
+            // Empty text line preserved as a single empty text component right after wrapped text.
+            assert_eq!(text_lines(&mixed[n..=n]), [""]);
+            // Override factory won: WideData(250, 12) -> WideClient(500, 12).
+            let tooltip_font = EngineTooltipFont::new(font, &DEFAULT_TOOLTIP_FONT_ID);
+            let wide = mixed[n + 1]
+                .downcast_ref::<WideClient>()
+                .expect("override factory should prepare WideClient");
+            assert_eq!((wide.0, wide.1), (500, 12));
+            assert_eq!(
+                game.measure_prepared_item(&mixed[n + 1], &tooltip_font),
+                Some((500, 12))
+            );
+            // Bundle component kept in order.
+            assert!(mixed[n + 2].as_bundle().is_some());
+            assert_eq!(text_lines(&mixed[n + 3..]), ["tail"]);
 
-        // Fixtures I & J: empty line preserved, custom override wins, bundle kept.
-        config.max_width.store(60, Ordering::Relaxed);
-        config.mode.store(1, Ordering::Relaxed);
-        let mixed = game
-            .gather_tooltip_components(
-                &stick,
-                vec![(long_text.clone(), u32::MAX)],
-                10,
-                (320.0, 240.0),
-            )
-            .unwrap_ready();
-        let n = 7;
-        assert_eq!(mixed.len(), 11);
-        assert_eq!(
-            text_lines(&mixed[..n]),
-            [
-                "alpha beta",
-                "gamma delta",
-                "epsilon zeta",
-                "eta theta",
-                "iota kappa",
-                "lambda mu nu",
-                "xi omicron",
-            ]
-        );
-        // Empty text line preserved as a single empty text component right after wrapped text.
-        assert_eq!(text_lines(&mixed[n..=n]), [""]);
-        // Override factory won: WideData(250, 12) -> WideClient(500, 12).
-        let tooltip_font = EngineTooltipFont::new(font, &DEFAULT_TOOLTIP_FONT_ID);
-        let wide = mixed[n + 1]
-            .downcast_ref::<WideClient>()
-            .expect("override factory should prepare WideClient");
-        assert_eq!((wide.0, wide.1), (500, 12));
-        assert_eq!(
-            game.measure_prepared_item(&mixed[n + 1], &tooltip_font),
-            Some((500, 12))
-        );
-        // Bundle component kept in order.
-        assert!(mixed[n + 2].as_bundle().is_some());
-        assert_eq!(text_lines(&mixed[n + 3..]), ["tail"]);
+            // Fixture K: wide custom (500px) and bundle (96px) excluded from tooltipTextWidth.
+            config.max_width.store(-1, Ordering::Relaxed);
+            config.mode.store(2, Ordering::Relaxed);
+            let excluded = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(sunrise_game_data::text::Text::literal("short"), u32::MAX)],
+                    10,
+                    (100.0, 240.0),
+                )
+                .unwrap_ready();
+            assert_eq!(excluded.len(), 3);
+            assert_eq!(text_lines(&excluded[..1]), ["short"]);
+            assert!(excluded[1].downcast_ref::<WideClient>().is_some());
+            assert!(excluded[2].as_bundle().is_some());
 
-        // Fixture K: wide custom (500px) and bundle (96px) excluded from tooltipTextWidth.
-        config.max_width.store(-1, Ordering::Relaxed);
-        config.mode.store(2, Ordering::Relaxed);
-        let excluded = game
-            .gather_tooltip_components(
-                &stick,
-                vec![(sunrise_game_data::text::Text::literal("short"), u32::MAX)],
-                10,
-                (100.0, 240.0),
-            )
-            .unwrap_ready();
-        assert_eq!(excluded.len(), 3);
-        assert_eq!(text_lines(&excluded[..1]), ["short"]);
-        assert!(excluded[1].downcast_ref::<WideClient>().is_some());
-        assert!(excluded[2].as_bundle().is_some());
-
-        // Unregistered custom component aborts preparation with MissingFactory.
-        config.mode.store(3, Ordering::Relaxed);
-        assert!(matches!(
-            game.gather_tooltip_components(
-                &stick,
-                vec![(sunrise_game_data::text::Text::literal("short"), u32::MAX)],
-                10,
-                (320.0, 240.0),
-            ),
-            GatheredTooltip::PrepareError(TooltipComponentPrepareError::MissingFactory {
-                owner: Some("gather_mod"),
-                ..
-            })
-        ));
+            // Unregistered custom component aborts preparation with MissingFactory.
+            config.mode.store(3, Ordering::Relaxed);
+            assert!(matches!(
+                game.gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(sunrise_game_data::text::Text::literal("short"), u32::MAX)],
+                    10,
+                    (320.0, 240.0),
+                ),
+                GatheredTooltip::PrepareError(TooltipComponentPrepareError::MissingFactory {
+                    owner: Some("gather_mod"),
+                    ..
+                })
+            ));
+        });
     });
 }
 
@@ -606,62 +618,66 @@ fn two_pass_draw_order_geometry_and_zero_sized_components() {
     .into();
 
     with_mod_factories(mods, |game| {
-        let mut components = vec![
-            PreparedTooltipItem::Text {
-                text: sunrise_game_data::text::Text::literal("A"),
-                color: u32::MAX,
-            },
-            game.prepare_tooltip_component(&TooltipComponent::custom(ZeroWidthData))
-                .unwrap(),
-            game.prepare_tooltip_component(&TooltipComponent::custom(ZeroHeightData))
-                .unwrap(),
-            game.prepare_tooltip_component(&TooltipComponent::custom(PanelData))
-                .unwrap(),
-        ];
-        let mut batch = HudBatch::scratch([320, 240]);
-        let rect = game.draw_prepared_tooltip(
-            &mut batch,
-            None,
-            &mut components,
-            [10, 20],
-            &DefaultTooltipPositioner,
-            true,
-        );
-        // x = 10 + 12 = 22, y = 20 - 12 = 8, w = 80, h = 0 + 10 + 6 + 0 + 16 = 32.
-        assert_eq!(rect, Some([22.0, 8.0, 80.0, 32.0]));
-        // The box keeps the original height, but the next component is placed using
-        // the zero-width component's new height after each draw callback.
-        assert_eq!(
-            std::mem::take(&mut *log.lock().unwrap()),
-            [
-                "zero_w:text(22,20)",
-                "zero_h:text(22,30)",
-                "panel:text(22,30)",
-                "zero_w:image(22,20,80,32)",
-                "zero_h:image(22,37,80,32)",
-                "panel:image(22,37,80,32)",
-            ]
-        );
+        game.with_here(|game, lp| {
+            let mut components = vec![
+                PreparedTooltipItem::Text {
+                    text: sunrise_game_data::text::Text::literal("A"),
+                    color: u32::MAX,
+                },
+                game.prepare_tooltip_component(&TooltipComponent::custom(ZeroWidthData))
+                    .unwrap(),
+                game.prepare_tooltip_component(&TooltipComponent::custom(ZeroHeightData))
+                    .unwrap(),
+                game.prepare_tooltip_component(&TooltipComponent::custom(PanelData))
+                    .unwrap(),
+            ];
+            let mut batch = HudBatch::scratch([320, 240]);
+            let rect = game.draw_prepared_tooltip(
+                lp,
+                &mut batch,
+                None,
+                &mut components,
+                [10, 20],
+                &DefaultTooltipPositioner,
+                true,
+            );
+            // x = 10 + 12 = 22, y = 20 - 12 = 8, w = 80, h = 0 + 10 + 6 + 0 + 16 = 32.
+            assert_eq!(rect, Some([22.0, 8.0, 80.0, 32.0]));
+            // The box keeps the original height, but the next component is placed using
+            // the zero-width component's new height after each draw callback.
+            assert_eq!(
+                std::mem::take(&mut *log.lock().unwrap()),
+                [
+                    "zero_w:text(22,20)",
+                    "zero_h:text(22,30)",
+                    "panel:text(22,30)",
+                    "zero_w:image(22,20,80,32)",
+                    "zero_h:image(22,37,80,32)",
+                    "panel:image(22,37,80,32)",
+                ]
+            );
 
-        // Single-component tooltip: height starts at -2 (16 - 2 = 14) with no +2 gap.
-        let mut single = vec![
-            game.prepare_tooltip_component(&TooltipComponent::custom(SingleData))
-                .unwrap(),
-        ];
-        let mut single_batch = HudBatch::scratch([320, 240]);
-        let single_rect = game.draw_prepared_tooltip(
-            &mut single_batch,
-            None,
-            &mut single,
-            [10, 20],
-            &DefaultTooltipPositioner,
-            true,
-        );
-        assert_eq!(single_rect, Some([22.0, 8.0, 40.0, 14.0]));
-        assert_eq!(
-            std::mem::take(&mut *log.lock().unwrap()),
-            ["single:text(22,8)", "single:image(22,8,40,14)"]
-        );
+            // Single-component tooltip: height starts at -2 (16 - 2 = 14) with no +2 gap.
+            let mut single = vec![
+                game.prepare_tooltip_component(&TooltipComponent::custom(SingleData))
+                    .unwrap(),
+            ];
+            let mut single_batch = HudBatch::scratch([320, 240]);
+            let single_rect = game.draw_prepared_tooltip(
+                lp,
+                &mut single_batch,
+                None,
+                &mut single,
+                [10, 20],
+                &DefaultTooltipPositioner,
+                true,
+            );
+            assert_eq!(single_rect, Some([22.0, 8.0, 40.0, 14.0]));
+            assert_eq!(
+                std::mem::take(&mut *log.lock().unwrap()),
+                ["single:text(22,8)", "single:image(22,8,40,14)"]
+            );
+        });
     });
 }
 
@@ -819,86 +835,90 @@ fn render_tooltip_pre_observes_components_replaces_font_without_rewrap_and_cance
     let mods: Mods = vec![ModEntry::new("pre_mod", Box::new(PreMod(state.clone())))].into();
 
     with_mod_factories(mods, |game| {
-        let stick = ItemStack::new("minecraft:stick", 1);
-        *state.bundle_stack.lock().unwrap() = Some(populated_bundle().try_into_api().unwrap());
-        game.client.gui.atlas.font = synthetic_ascii_fonts([("default", 5), ("alt", 14)]);
-        let line = sunrise_game_data::text::Text::literal("one two three four five six");
+        game.with_here(|game, lp| {
+            let stick = ItemStack::new("minecraft:stick", 1);
+            *state.bundle_stack.lock().unwrap() = Some(populated_bundle().try_into_api().unwrap());
+            game.client.gui.atlas.font = synthetic_ascii_fonts([("default", 5), ("alt", 14)]);
+            let line = sunrise_game_data::text::Text::literal("one two three four five six");
 
-        let mut prepared = game
-            .gather_tooltip_components(&stick, vec![(line, u32::MAX)], 10, (320.0, 240.0))
-            .unwrap_ready();
-        assert_eq!(prepared.len(), 5);
-        assert_eq!(text_lines(&prepared), ["one two", "three four", "five six"]);
+            let mut prepared = game
+                .gather_tooltip_components(lp, &stick, vec![(line, u32::MAX)], 10, (320.0, 240.0))
+                .unwrap_ready();
+            assert_eq!(prepared.len(), 5);
+            assert_eq!(text_lines(&prepared), ["one two", "three four", "five six"]);
 
-        // Mode 1: move place and switch font to minecraft:alt without rewrapping.
-        let mut batch = HudBatch::scratch([320, 240]);
-        let rect = game.draw_prepared_tooltip(
-            &mut batch,
-            Some(&stick),
-            &mut prepared,
-            [10, 20],
-            &DefaultTooltipPositioner,
-            true,
-        );
-        // "three four" is 140px in alt; the box has three text lines, the bundle and custom panel.
-        assert_eq!(rect, Some([52.0, 38.0, 140.0, 87.0]));
-        assert_eq!(state.pre_observed_texts.load(Ordering::Relaxed), 3);
-        assert!(state.pre_saw_bundle.load(Ordering::Relaxed));
-        assert!(state.pre_saw_custom.load(Ordering::Relaxed));
-        assert_eq!(
-            std::mem::take(&mut *state.fonts_seen.lock().unwrap()),
-            [
-                "w:minecraft:alt",
-                "h:minecraft:alt",
-                "t:minecraft:alt",
-                "h:minecraft:alt",
-                "i:minecraft:alt",
-                "h:minecraft:alt",
-            ]
-        );
-        assert_eq!(state.draws.load(Ordering::Relaxed), 1);
-        assert!(
-            batch
-                .vertices
-                .iter()
-                .any(|v| v.color == rgba(0x11, 0x22, 0x33, 0xFF))
-        );
+            // Mode 1: move place and switch font to minecraft:alt without rewrapping.
+            let mut batch = HudBatch::scratch([320, 240]);
+            let rect = game.draw_prepared_tooltip(
+                lp,
+                &mut batch,
+                Some(&stick),
+                &mut prepared,
+                [10, 20],
+                &DefaultTooltipPositioner,
+                true,
+            );
+            // "three four" is 140px in alt; the box has three text lines, the bundle and custom panel.
+            assert_eq!(rect, Some([52.0, 38.0, 140.0, 87.0]));
+            assert_eq!(state.pre_observed_texts.load(Ordering::Relaxed), 3);
+            assert!(state.pre_saw_bundle.load(Ordering::Relaxed));
+            assert!(state.pre_saw_custom.load(Ordering::Relaxed));
+            assert_eq!(
+                std::mem::take(&mut *state.fonts_seen.lock().unwrap()),
+                [
+                    "w:minecraft:alt",
+                    "h:minecraft:alt",
+                    "t:minecraft:alt",
+                    "h:minecraft:alt",
+                    "i:minecraft:alt",
+                    "h:minecraft:alt",
+                ]
+            );
+            assert_eq!(state.draws.load(Ordering::Relaxed), 1);
+            assert!(
+                batch
+                    .vertices
+                    .iter()
+                    .any(|v| v.color == rgba(0x11, 0x22, 0x33, 0xFF))
+            );
 
-        // Mode 2: cancel in Pre skips tooltip background and components, keeping Pre's custom draw.
-        state.pre_mode.store(2, Ordering::Relaxed);
-        let mut cancelled_batch = HudBatch::scratch([320, 240]);
-        let cancelled = game.draw_prepared_tooltip(
-            &mut cancelled_batch,
-            Some(&stick),
-            &mut prepared,
-            [10, 20],
-            &DefaultTooltipPositioner,
-            true,
-        );
-        assert_eq!(cancelled, None);
-        assert_eq!(state.draws.load(Ordering::Relaxed), 1);
-        assert!(state.fonts_seen.lock().unwrap().is_empty());
-        assert!(
-            cancelled_batch
-                .vertices
-                .iter()
-                .any(|v| v.color == rgba(0xAA, 0xBB, 0xCC, 0xFF)),
-            "custom Pre draw must remain after cancel"
-        );
-        assert!(
-            !cancelled_batch
-                .vertices
-                .iter()
-                .any(|v| v.color == rgba(0x11, 0x22, 0x33, 0xFF)),
-            "cancelled tooltip must not draw custom component"
-        );
-        assert!(
-            !cancelled_batch
-                .vertices
-                .iter()
-                .any(|v| v.color == rgba(0x10, 0x00, 0x10, 0xF0)),
-            "cancelled tooltip must not draw vanilla background"
-        );
+            // Mode 2: cancel in Pre skips tooltip background and components, keeping Pre's custom draw.
+            state.pre_mode.store(2, Ordering::Relaxed);
+            let mut cancelled_batch = HudBatch::scratch([320, 240]);
+            let cancelled = game.draw_prepared_tooltip(
+                lp,
+                &mut cancelled_batch,
+                Some(&stick),
+                &mut prepared,
+                [10, 20],
+                &DefaultTooltipPositioner,
+                true,
+            );
+            assert_eq!(cancelled, None);
+            assert_eq!(state.draws.load(Ordering::Relaxed), 1);
+            assert!(state.fonts_seen.lock().unwrap().is_empty());
+            assert!(
+                cancelled_batch
+                    .vertices
+                    .iter()
+                    .any(|v| v.color == rgba(0xAA, 0xBB, 0xCC, 0xFF)),
+                "custom Pre draw must remain after cancel"
+            );
+            assert!(
+                !cancelled_batch
+                    .vertices
+                    .iter()
+                    .any(|v| v.color == rgba(0x11, 0x22, 0x33, 0xFF)),
+                "cancelled tooltip must not draw custom component"
+            );
+            assert!(
+                !cancelled_batch
+                    .vertices
+                    .iter()
+                    .any(|v| v.color == rgba(0x10, 0x00, 0x10, 0xF0)),
+                "cancelled tooltip must not draw vanilla background"
+            );
+        });
     });
 }
 
@@ -985,39 +1005,50 @@ fn tooltip_texture_and_item_resource_tooltip_with_custom_components() {
     .into();
 
     with_mod_factories(mods, |game| {
-        let stick = ItemStack::new("minecraft:stick", 1);
-        let mut batch = HudBatch::scratch([320, 240]);
-        game.draw_stack_tooltip(&mut batch, &stick, 10.0, 20.0);
-        assert_eq!(texture_calls.load(Ordering::Relaxed), 1);
-        assert!(
-            batch
-                .vertices
-                .iter()
-                .any(|v| v.color == rgba(0x22, 0x66, 0x99, 0xFF)),
-            "render_tooltip_texture background must apply to custom-component tooltips"
-        );
-        assert!(
-            batch
-                .vertices
-                .iter()
-                .any(|v| v.color == rgba(0x33, 0x44, 0x55, 0xFF)),
-            "custom component must draw alongside the textured box"
-        );
-
-        // ItemResource::tooltip stays line-only (TooltipElement::Text) for both custom and bundle items.
-        for stack in [stick, populated_bundle()] {
-            let resource = ItemResource::of(
-                &sunrise_gameplay_common::game::api_values::test_snapshot(&stack),
-            );
-            let lines = resource.tooltip(game, false, false).unwrap();
-            assert!(!lines.is_empty());
+        game.with_here(|game, lp| {
+            let stick = ItemStack::new("minecraft:stick", 1);
+            let mut batch = HudBatch::scratch([320, 240]);
+            game.draw_stack_tooltip(lp, &mut batch, &stick, 10.0, 20.0);
+            assert_eq!(texture_calls.load(Ordering::Relaxed), 1);
             assert!(
-                lines
+                batch
+                    .vertices
                     .iter()
-                    .all(|element| matches!(element, TooltipElement::Text(..))),
-                "ItemResource::tooltip must return only TooltipElement::Text: {lines:?}"
+                    .any(|v| v.color == rgba(0x22, 0x66, 0x99, 0xFF)),
+                "render_tooltip_texture background must apply to custom-component tooltips"
             );
-        }
+            assert!(
+                batch
+                    .vertices
+                    .iter()
+                    .any(|v| v.color == rgba(0x33, 0x44, 0x55, 0xFF)),
+                "custom component must draw alongside the textured box"
+            );
+
+            // ItemResource::tooltip stays line-only (TooltipElement::Text) for both custom and bundle items.
+            for stack in [stick, populated_bundle()] {
+                let resource = ItemResource::of(
+                    &sunrise_gameplay_common::game::api_values::test_snapshot(&stack),
+                );
+                let lines = resource
+                    .tooltip(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp,
+                        },
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                assert!(!lines.is_empty());
+                assert!(
+                    lines
+                        .iter()
+                        .all(|element| matches!(element, TooltipElement::Text(..))),
+                    "ItemResource::tooltip must return only TooltipElement::Text: {lines:?}"
+                );
+            }
+        })
     });
 }
 
@@ -1114,47 +1145,49 @@ fn show_tooltip_with_item_in_hand_controls_carried_visibility() {
 
     let mods: Mods = vec![ModEntry::new("hand_mod", Box::new(HandMod))].into();
     with_mod_factories(mods, |game| {
-        let stick = ItemStack::new("minecraft:stick", 1);
-        let apple = ItemStack::new("minecraft:apple", 1);
-        game.set_screen(Screen::Inventory);
-        game.inventory[9] = Some(stick.clone());
-        game.inventory[10] = Some(apple.clone());
+        game.with_here(|game, lp| {
+            let stick = ItemStack::new("minecraft:stick", 1);
+            let apple = ItemStack::new("minecraft:apple", 1);
+            game.set_screen(lp, Screen::Inventory);
+            lp.common.pl.inventory[9] = Some(stick.clone());
+            lp.common.pl.inventory[10] = Some(apple.clone());
 
-        game.carried = None;
-        assert!(game.tooltip_with_carried(&stick));
-        assert!(game.tooltip_with_carried(&apple));
+            lp.common.pl.carried = None;
+            assert!(game.tooltip_with_carried(lp, &stick));
+            assert!(game.tooltip_with_carried(lp, &apple));
 
-        game.carried = Some(ItemStack::new("minecraft:stone", 1));
-        assert!(game.tooltip_with_carried(&stick));
-        assert!(!game.tooltip_with_carried(&apple));
+            lp.common.pl.carried = Some(ItemStack::new("minecraft:stone", 1));
+            assert!(game.tooltip_with_carried(lp, &stick));
+            assert!(!game.tooltip_with_carried(lp, &apple));
 
-        let mut batch = HudBatch::scratch([512, 512]);
-        let (ox, oy) = game.inventory_origin(&batch);
+            let mut batch = HudBatch::scratch([512, 512]);
+            let (ox, oy) = game.inventory_origin(lp, &batch);
 
-        let (sx, sy) = game.slot_position(9);
-        game.client.cursor = (ox + sx + 8.0, oy + sy + 8.0);
-        assert_eq!(
-            game.slot_at(&batch, game.client.cursor.0, game.client.cursor.1),
-            Some(9)
-        );
-        game.draw_slot_tooltip(&mut batch);
-        assert!(
-            !batch.vertices.is_empty(),
-            "show_tooltip_with_item_in_hand = true keeps slot tooltip visible while carrying"
-        );
+            let (sx, sy) = game.slot_position(lp, 9);
+            game.client.cursor = (ox + sx + 8.0, oy + sy + 8.0);
+            assert_eq!(
+                game.slot_at(lp, &batch, game.client.cursor.0, game.client.cursor.1),
+                Some(9)
+            );
+            game.draw_slot_tooltip(lp, &mut batch);
+            assert!(
+                !batch.vertices.is_empty(),
+                "show_tooltip_with_item_in_hand = true keeps slot tooltip visible while carrying"
+            );
 
-        batch.vertices.clear();
-        let (ax, ay) = game.slot_position(10);
-        game.client.cursor = (ox + ax + 8.0, oy + ay + 8.0);
-        assert_eq!(
-            game.slot_at(&batch, game.client.cursor.0, game.client.cursor.1),
-            Some(10)
-        );
-        game.draw_slot_tooltip(&mut batch);
-        assert!(
-            batch.vertices.is_empty(),
-            "show_tooltip_with_item_in_hand = false hides slot tooltip while carrying"
-        );
+            batch.vertices.clear();
+            let (ax, ay) = game.slot_position(lp, 10);
+            game.client.cursor = (ox + ax + 8.0, oy + ay + 8.0);
+            assert_eq!(
+                game.slot_at(lp, &batch, game.client.cursor.0, game.client.cursor.1),
+                Some(10)
+            );
+            game.draw_slot_tooltip(lp, &mut batch);
+            assert!(
+                batch.vertices.is_empty(),
+                "show_tooltip_with_item_in_hand = false hides slot tooltip while carrying"
+            );
+        });
     });
 }
 
@@ -1174,6 +1207,7 @@ fn audit_88_no_listener_fast_path_and_deep_local_text() {
     // it, but vanilla's item tooltip still passes it to the positioner intact.
     const WIDE: &str = "long item name near a screen edge";
     let assert_unwrapped = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                            lp: &mut sunrise_client_gameplay::game::ClientTurn,
                             stack: &ItemStack| {
         let original_font = std::mem::replace(
             &mut game.client.gui.atlas.font,
@@ -1181,6 +1215,7 @@ fn audit_88_no_listener_fast_path_and_deep_local_text() {
         );
         let gathered = game
             .gather_tooltip_components(
+                lp,
                 stack,
                 vec![(sunrise_game_data::text::Text::literal(WIDE), u32::MAX)],
                 145,
@@ -1196,29 +1231,32 @@ fn audit_88_no_listener_fast_path_and_deep_local_text() {
     // Part 1: no listeners at all — an unconvertible stack still gathers and renders its lines.
     let empty_mods: Mods = Vec::<ModEntry>::new().into();
     with_mod_factories(empty_mods, |game| {
-        let unconvertible = ItemStack::new("missing:unregistered_item", 1);
-        assert!(unconvertible.try_into_api().is_err());
-        let lines = vec![(sunrise_game_data::text::Text::literal("Plain"), u32::MAX)];
-        let mut gathered = game
-            .gather_tooltip_components(&unconvertible, lines.clone(), 10, (320.0, 240.0))
-            .unwrap_ready();
-        assert_eq!(text_lines(&gathered), ["Plain"]);
+        game.with_here(|game, lp| {
+            let unconvertible = ItemStack::new("missing:unregistered_item", 1);
+            assert!(unconvertible.try_into_api().is_err());
+            let lines = vec![(sunrise_game_data::text::Text::literal("Plain"), u32::MAX)];
+            let mut gathered = game
+                .gather_tooltip_components(lp, &unconvertible, lines.clone(), 10, (320.0, 240.0))
+                .unwrap_ready();
+            assert_eq!(text_lines(&gathered), ["Plain"]);
 
-        let mut batch = HudBatch::scratch([320, 240]);
-        let pre = game.tooltip_pre_components(
-            &mut batch,
-            Some(&unconvertible),
-            &mut gathered,
-            [10, 20],
-            &DefaultTooltipPositioner,
-        );
-        assert_eq!(
-            pre,
-            Some(([10, 20], Cow::Borrowed(&*DEFAULT_TOOLTIP_FONT_ID)))
-        );
-        game.draw_stack_tooltip_lines(&mut batch, &unconvertible, lines, 10.0, 20.0);
-        assert!(!batch.vertices.is_empty());
-        assert_unwrapped(game, &stick);
+            let mut batch = HudBatch::scratch([320, 240]);
+            let pre = game.tooltip_pre_components(
+                lp,
+                &mut batch,
+                Some(&unconvertible),
+                &mut gathered,
+                [10, 20],
+                &DefaultTooltipPositioner,
+            );
+            assert_eq!(
+                pre,
+                Some(([10, 20], Cow::Borrowed(&*DEFAULT_TOOLTIP_FONT_ID)))
+            );
+            game.draw_stack_tooltip_lines(lp, &mut batch, &unconvertible, lines, 10.0, 20.0);
+            assert!(!batch.vertices.is_empty());
+            assert_unwrapped(game, lp, &stick);
+        });
     });
 
     // Part 2: listeners active — unconvertible stack skips Pre without cancelling, and a
@@ -1321,83 +1359,89 @@ fn audit_88_no_listener_fast_path_and_deep_local_text() {
     .into();
 
     with_mod_factories(mods, |game| {
-        // With Pre alone listening, Gather never runs, so Pre sees the wide line unsplit.
-        assert!(mod_api::__private::set_mod_enabled("deep_text_mod", false));
-        let mut gathered = assert_unwrapped(game, &stick);
-        let mut pre_batch = HudBatch::scratch([160, 240]);
-        assert!(
-            game.tooltip_pre_components(
+        game.with_here(|game, lp| {
+            // With Pre alone listening, Gather never runs, so Pre sees the wide line unsplit.
+            assert!(mod_api::__private::set_mod_enabled("deep_text_mod", false));
+            let mut gathered = assert_unwrapped(game, lp, &stick);
+            let mut pre_batch = HudBatch::scratch([160, 240]);
+            assert!(
+                game.tooltip_pre_components(
+                    lp,
+                    &mut pre_batch,
+                    Some(&stick),
+                    &mut gathered,
+                    [145, 20],
+                    &DefaultTooltipPositioner,
+                )
+                .is_some()
+            );
+            assert_eq!(*pre_only_seen.lock().unwrap(), [Some(WIDE.to_owned())]);
+            assert!(mod_api::__private::set_mod_enabled("pre_only_mod", false));
+            assert!(mod_api::__private::set_mod_enabled("deep_text_mod", true));
+
+            // An enabled Gather listener cannot take a stack that does not cross the API
+            // boundary: Gather is skipped and the wide line survives unwrapped.
+            assert_unwrapped(game, lp, &ItemStack::new("missing:unregistered_item", 1));
+
+            let unconvertible = ItemStack::new("missing:unregistered_item", 1);
+            let mut one_line = vec![PreparedTooltipItem::Text {
+                text: sunrise_game_data::text::Text::literal("Keep"),
+                color: u32::MAX,
+            }];
+            let mut pre_batch = HudBatch::scratch([320, 240]);
+            let pre = game.tooltip_pre_components(
+                lp,
                 &mut pre_batch,
-                Some(&stick),
-                &mut gathered,
-                [145, 20],
-                &DefaultTooltipPositioner,
-            )
-            .is_some()
-        );
-        assert_eq!(*pre_only_seen.lock().unwrap(), [Some(WIDE.to_owned())]);
-        assert!(mod_api::__private::set_mod_enabled("pre_only_mod", false));
-        assert!(mod_api::__private::set_mod_enabled("deep_text_mod", true));
-
-        // An enabled Gather listener cannot take a stack that does not cross the API
-        // boundary: Gather is skipped and the wide line survives unwrapped.
-        assert_unwrapped(game, &ItemStack::new("missing:unregistered_item", 1));
-
-        let unconvertible = ItemStack::new("missing:unregistered_item", 1);
-        let mut one_line = vec![PreparedTooltipItem::Text {
-            text: sunrise_game_data::text::Text::literal("Keep"),
-            color: u32::MAX,
-        }];
-        let mut pre_batch = HudBatch::scratch([320, 240]);
-        let pre = game.tooltip_pre_components(
-            &mut pre_batch,
-            Some(&unconvertible),
-            &mut one_line,
-            [10, 20],
-            &DefaultTooltipPositioner,
-        );
-        assert_eq!(
-            pre,
-            Some(([10, 20], Cow::Borrowed(&*DEFAULT_TOOLTIP_FONT_ID)))
-        );
-        assert_eq!(
-            pre_calls.load(Ordering::Relaxed),
-            0,
-            "stack conversion failure skips Pre without cancelling"
-        );
-
-        let mut gathered = game
-            .gather_tooltip_components(
-                &stick,
-                vec![(sunrise_game_data::text::Text::literal("Seed"), u32::MAX)],
-                10,
-                (320.0, 240.0),
-            )
-            .unwrap_ready();
-        assert_eq!(gathered.len(), 4);
-        assert_eq!(text_lines(&gathered), ["Before", "deep", "After"]);
-        assert!(gathered[2].downcast_ref::<SiblingClient>().is_some());
-
-        let mut draw_batch = HudBatch::scratch([320, 240]);
-        assert!(
-            game.draw_prepared_tooltip(
-                &mut draw_batch,
-                Some(&stick),
-                &mut gathered,
+                Some(&unconvertible),
+                &mut one_line,
                 [10, 20],
                 &DefaultTooltipPositioner,
-                true
-            )
-            .is_some()
-        );
-        assert_eq!(pre_calls.load(Ordering::Relaxed), 1);
-        assert!(
-            draw_batch
-                .vertices
-                .iter()
-                .any(|v| v.color == rgba(0x44, 0x88, 0xCC, 0xFF)),
-            "valid sibling custom component must still render"
-        );
+            );
+            assert_eq!(
+                pre,
+                Some(([10, 20], Cow::Borrowed(&*DEFAULT_TOOLTIP_FONT_ID)))
+            );
+            assert_eq!(
+                pre_calls.load(Ordering::Relaxed),
+                0,
+                "stack conversion failure skips Pre without cancelling"
+            );
+
+            let mut gathered = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(sunrise_game_data::text::Text::literal("Seed"), u32::MAX)],
+                    10,
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            assert_eq!(gathered.len(), 4);
+            assert_eq!(text_lines(&gathered), ["Before", "deep", "After"]);
+            assert!(gathered[2].downcast_ref::<SiblingClient>().is_some());
+
+            let mut draw_batch = HudBatch::scratch([320, 240]);
+            assert!(
+                game.draw_prepared_tooltip(
+                    lp,
+                    &mut draw_batch,
+                    Some(&stick),
+                    &mut gathered,
+                    [10, 20],
+                    &DefaultTooltipPositioner,
+                    true
+                )
+                .is_some()
+            );
+            assert_eq!(pre_calls.load(Ordering::Relaxed), 1);
+            assert!(
+                draw_batch
+                    .vertices
+                    .iter()
+                    .any(|v| v.color == rgba(0x44, 0x88, 0xCC, 0xFF)),
+                "valid sibling custom component must still render"
+            );
+        });
     });
 }
 
@@ -1725,130 +1769,134 @@ fn panic_containment_rolls_back_partial_paint_and_disables_only_failing_factory(
     .into();
 
     with_mod_factories(mods, |game| {
-        let assert_aborts = |mut component: PreparedTooltipItem| {
+        game.with_here(|game, lp| {
+            let mut assert_aborts = |mut component: PreparedTooltipItem| {
+                let mut batch = HudBatch::scratch([320, 240]);
+                assert_eq!(
+                    game.draw_prepared_tooltip(
+                        lp,
+                        &mut batch,
+                        None,
+                        std::slice::from_mut(&mut component),
+                        [10, 20],
+                        &DefaultTooltipPositioner,
+                        true,
+                    ),
+                    None
+                );
+                assert!(
+                    !batch.vertices.is_empty(),
+                    "Pre listener paint must survive"
+                );
+                assert!(
+                    batch
+                        .vertices
+                        .iter()
+                        .all(|v| v.color == rgba(0xAA, 0xBB, 0xCC, 0xFF)),
+                    "neither the background nor either component pass may leave paint"
+                );
+            };
+
+            // 1. Factory creation panic: caught and disabled on subsequent tooltips.
+            assert!(matches!(
+                game.prepare_tooltip_component(&TooltipComponent::custom(CreatePanicData)),
+                Err(TooltipComponentPrepareError::FactoryFailed { .. })
+            ));
+            assert_eq!(create_calls.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                game.prepare_tooltip_component(&TooltipComponent::custom(CreatePanicData)),
+                Err(TooltipComponentPrepareError::FactoryFailed { .. })
+            ));
+            assert_eq!(create_calls.load(Ordering::Relaxed), 1);
+
+            // 2. Width failure aborts instead of producing a 0px measurement.
+            let width_comp = game
+                .prepare_tooltip_component(&TooltipComponent::custom(WidthPanicData))
+                .unwrap();
+            assert_aborts(width_comp);
+            assert_eq!(width_calls.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                game.prepare_tooltip_component(&TooltipComponent::custom(WidthPanicData)),
+                Err(TooltipComponentPrepareError::FactoryFailed { .. })
+            ));
+
+            // Height failure aborts at the initial measurement or after either pass. Even
+            // a failure after the image callback must discard all the tooltip's paint.
+            for (query, payload) in [
+                (1, TooltipComponent::custom(HeightPanicData::<1>)),
+                (2, TooltipComponent::custom(HeightPanicData::<2>)),
+                (3, TooltipComponent::custom(HeightPanicData::<3>)),
+            ] {
+                let before = height_calls.load(Ordering::Relaxed);
+                assert_aborts(game.prepare_tooltip_component(&payload).unwrap());
+                assert_eq!(height_calls.load(Ordering::Relaxed) - before, query);
+                assert!(matches!(
+                    game.prepare_tooltip_component(&payload),
+                    Err(TooltipComponentPrepareError::FactoryFailed { .. })
+                ));
+            }
+
+            // 4. show_tooltip_with_item_in_hand panic: caught, returns false, disables factory.
+            let hand_comp = game
+                .prepare_tooltip_component(&TooltipComponent::custom(HandPanicData))
+                .unwrap();
+            assert!(
+                !hand_comp
+                    .as_custom()
+                    .unwrap()
+                    .show_tooltip_with_item_in_hand()
+            );
+            assert_eq!(hand_calls.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                game.prepare_tooltip_component(&TooltipComponent::custom(HandPanicData)),
+                Err(TooltipComponentPrepareError::FactoryFailed { .. })
+            ));
+
+            // 5 & 6. Either pass can fail; after a successful text pass the image failure must
+            // still discard the text, the partial image, and the background together.
+            for payload in [
+                TooltipComponent::custom(DrawTextPanicData),
+                TooltipComponent::custom(DrawImagePanicData),
+            ] {
+                assert_aborts(game.prepare_tooltip_component(&payload).unwrap());
+            }
+            assert_eq!(text_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(image_calls.load(Ordering::Relaxed), 1);
+            assert!(image_component_text_drawn.load(Ordering::Relaxed));
+
+            // Subsequent tooltips skip disabled factories while the healthy owner can still draw.
+            assert!(matches!(
+                game.prepare_tooltip_component(&TooltipComponent::custom(DrawTextPanicData)),
+                Err(TooltipComponentPrepareError::FactoryFailed { .. })
+            ));
+            assert!(matches!(
+                game.prepare_tooltip_component(&TooltipComponent::custom(DrawImagePanicData)),
+                Err(TooltipComponentPrepareError::FactoryFailed { .. })
+            ));
             let mut batch = HudBatch::scratch([320, 240]);
-            assert_eq!(
+            let mut sibling = game
+                .prepare_tooltip_component(&TooltipComponent::custom(SiblingData))
+                .unwrap();
+            assert!(
                 game.draw_prepared_tooltip(
+                    lp,
                     &mut batch,
                     None,
-                    std::slice::from_mut(&mut component),
+                    std::slice::from_mut(&mut sibling),
                     [10, 20],
                     &DefaultTooltipPositioner,
                     true,
-                ),
-                None
+                )
+                .is_some()
             );
-            assert!(
-                !batch.vertices.is_empty(),
-                "Pre listener paint must survive"
-            );
+            assert_eq!(sibling_calls.load(Ordering::Relaxed), 1);
             assert!(
                 batch
                     .vertices
                     .iter()
-                    .all(|v| v.color == rgba(0xAA, 0xBB, 0xCC, 0xFF)),
-                "neither the background nor either component pass may leave paint"
+                    .any(|v| v.color == rgba(0x12, 0xEF, 0x34, 0xFF))
             );
-        };
-
-        // 1. Factory creation panic: caught and disabled on subsequent tooltips.
-        assert!(matches!(
-            game.prepare_tooltip_component(&TooltipComponent::custom(CreatePanicData)),
-            Err(TooltipComponentPrepareError::FactoryFailed { .. })
-        ));
-        assert_eq!(create_calls.load(Ordering::Relaxed), 1);
-        assert!(matches!(
-            game.prepare_tooltip_component(&TooltipComponent::custom(CreatePanicData)),
-            Err(TooltipComponentPrepareError::FactoryFailed { .. })
-        ));
-        assert_eq!(create_calls.load(Ordering::Relaxed), 1);
-
-        // 2. Width failure aborts instead of producing a 0px measurement.
-        let width_comp = game
-            .prepare_tooltip_component(&TooltipComponent::custom(WidthPanicData))
-            .unwrap();
-        assert_aborts(width_comp);
-        assert_eq!(width_calls.load(Ordering::Relaxed), 1);
-        assert!(matches!(
-            game.prepare_tooltip_component(&TooltipComponent::custom(WidthPanicData)),
-            Err(TooltipComponentPrepareError::FactoryFailed { .. })
-        ));
-
-        // Height failure aborts at the initial measurement or after either pass. Even
-        // a failure after the image callback must discard all the tooltip's paint.
-        for (query, payload) in [
-            (1, TooltipComponent::custom(HeightPanicData::<1>)),
-            (2, TooltipComponent::custom(HeightPanicData::<2>)),
-            (3, TooltipComponent::custom(HeightPanicData::<3>)),
-        ] {
-            let before = height_calls.load(Ordering::Relaxed);
-            assert_aborts(game.prepare_tooltip_component(&payload).unwrap());
-            assert_eq!(height_calls.load(Ordering::Relaxed) - before, query);
-            assert!(matches!(
-                game.prepare_tooltip_component(&payload),
-                Err(TooltipComponentPrepareError::FactoryFailed { .. })
-            ));
-        }
-
-        // 4. show_tooltip_with_item_in_hand panic: caught, returns false, disables factory.
-        let hand_comp = game
-            .prepare_tooltip_component(&TooltipComponent::custom(HandPanicData))
-            .unwrap();
-        assert!(
-            !hand_comp
-                .as_custom()
-                .unwrap()
-                .show_tooltip_with_item_in_hand()
-        );
-        assert_eq!(hand_calls.load(Ordering::Relaxed), 1);
-        assert!(matches!(
-            game.prepare_tooltip_component(&TooltipComponent::custom(HandPanicData)),
-            Err(TooltipComponentPrepareError::FactoryFailed { .. })
-        ));
-
-        // 5 & 6. Either pass can fail; after a successful text pass the image failure must
-        // still discard the text, the partial image, and the background together.
-        for payload in [
-            TooltipComponent::custom(DrawTextPanicData),
-            TooltipComponent::custom(DrawImagePanicData),
-        ] {
-            assert_aborts(game.prepare_tooltip_component(&payload).unwrap());
-        }
-        assert_eq!(text_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(image_calls.load(Ordering::Relaxed), 1);
-        assert!(image_component_text_drawn.load(Ordering::Relaxed));
-
-        // Subsequent tooltips skip disabled factories while the healthy owner can still draw.
-        assert!(matches!(
-            game.prepare_tooltip_component(&TooltipComponent::custom(DrawTextPanicData)),
-            Err(TooltipComponentPrepareError::FactoryFailed { .. })
-        ));
-        assert!(matches!(
-            game.prepare_tooltip_component(&TooltipComponent::custom(DrawImagePanicData)),
-            Err(TooltipComponentPrepareError::FactoryFailed { .. })
-        ));
-        let mut batch = HudBatch::scratch([320, 240]);
-        let mut sibling = game
-            .prepare_tooltip_component(&TooltipComponent::custom(SiblingData))
-            .unwrap();
-        assert!(
-            game.draw_prepared_tooltip(
-                &mut batch,
-                None,
-                std::slice::from_mut(&mut sibling),
-                [10, 20],
-                &DefaultTooltipPositioner,
-                true,
-            )
-            .is_some()
-        );
-        assert_eq!(sibling_calls.load(Ordering::Relaxed), 1);
-        assert!(
-            batch
-                .vertices
-                .iter()
-                .any(|v| v.color == rgba(0x12, 0xEF, 0x34, 0xFF))
-        );
+        });
     });
 }
 
@@ -1914,24 +1962,33 @@ fn unconvertible_engine_text_and_bundle_preserved_without_api_roundtrip() {
     // Without listeners: unconvertible text & unconvertible bundle both survive Gather & draw.
     let empty_mods: Mods = Vec::<ModEntry>::new().into();
     with_mod_factories(empty_mods, |game| {
-        let stick = ItemStack::new("minecraft:stick", 1);
-        let text = make_unconvertible_text();
-        let gathered = game
-            .gather_tooltip_components(&stick, vec![(text.clone(), u32::MAX)], 10, (320.0, 240.0))
-            .unwrap_ready();
-        assert_eq!(text_lines(&gathered), ["Visible"]);
-        let mut batch = HudBatch::scratch([320, 240]);
-        let rect = game.draw_tooltip_lines(&mut batch, &[(text.clone(), u32::MAX)], 10.0, 20.0);
-        assert!(rect.is_some());
-        assert!(!batch.vertices.is_empty());
+        game.with_here(|game, lp| {
+            let stick = ItemStack::new("minecraft:stick", 1);
+            let text = make_unconvertible_text();
+            let gathered = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(text.clone(), u32::MAX)],
+                    10,
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            assert_eq!(text_lines(&gathered), ["Visible"]);
+            let mut batch = HudBatch::scratch([320, 240]);
+            let rect =
+                game.draw_tooltip_lines(lp, &mut batch, &[(text.clone(), u32::MAX)], 10.0, 20.0);
+            assert!(rect.is_some());
+            assert!(!batch.vertices.is_empty());
 
-        let bundle = make_unconvertible_bundle();
-        let gathered_bundle = game
-            .gather_tooltip_components(&bundle, vec![(text, u32::MAX)], 10, (320.0, 240.0))
-            .unwrap_ready();
-        assert_eq!(gathered_bundle.len(), 2);
-        assert_eq!(text_lines(&gathered_bundle[..1]), ["Visible"]);
-        assert!(gathered_bundle[1].as_bundle().is_some());
+            let bundle = make_unconvertible_bundle();
+            let gathered_bundle = game
+                .gather_tooltip_components(lp, &bundle, vec![(text, u32::MAX)], 10, (320.0, 240.0))
+                .unwrap_ready();
+            assert_eq!(gathered_bundle.len(), 2);
+            assert_eq!(text_lines(&gathered_bundle[..1]), ["Visible"]);
+            assert!(gathered_bundle[1].as_bundle().is_some());
+        });
     });
 
     // With Gather + Pre listeners attached: unconvertible engine text skips Gather and Pre
@@ -1945,58 +2002,74 @@ fn unconvertible_engine_text_and_bundle_preserved_without_api_roundtrip() {
     )]
     .into();
     with_mod_factories(mods, |game| {
-        let stick = ItemStack::new("minecraft:stick", 1);
-        let text = make_unconvertible_text();
-        let mut gathered = game
-            .gather_tooltip_components(&stick, vec![(text.clone(), u32::MAX)], 10, (320.0, 240.0))
-            .unwrap_ready();
-        assert_eq!(text_lines(&gathered), ["Visible"]);
-        assert_eq!(gather_calls.load(Ordering::Relaxed), 0);
+        game.with_here(|game, lp| {
+            let stick = ItemStack::new("minecraft:stick", 1);
+            let text = make_unconvertible_text();
+            let mut gathered = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(text.clone(), u32::MAX)],
+                    10,
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            assert_eq!(text_lines(&gathered), ["Visible"]);
+            assert_eq!(gather_calls.load(Ordering::Relaxed), 0);
 
-        let mut item_batch = HudBatch::scratch([320, 240]);
-        let rect = game.draw_prepared_tooltip(
-            &mut item_batch,
-            Some(&stick),
-            &mut gathered,
-            [10, 20],
-            &DefaultTooltipPositioner,
-            true,
-        );
-        assert!(rect.is_some());
-        assert!(!item_batch.vertices.is_empty());
-        assert_eq!(pre_calls.load(Ordering::Relaxed), 0);
-
-        let mut non_item_batch = HudBatch::scratch([320, 240]);
-        let non_item_rect =
-            game.draw_tooltip_lines(&mut non_item_batch, &[(text.clone(), u32::MAX)], 10.0, 20.0);
-        assert!(non_item_rect.is_some());
-        assert!(!non_item_batch.vertices.is_empty());
-        assert_eq!(pre_calls.load(Ordering::Relaxed), 0);
-
-        let bundle = make_unconvertible_bundle();
-        let mut gathered_bundle = game
-            .gather_tooltip_components(
-                &bundle,
-                vec![(sunrise_game_data::text::Text::literal("Bundle"), u32::MAX)],
-                10,
-                (320.0, 240.0),
-            )
-            .unwrap_ready();
-        assert_eq!(gathered_bundle.len(), 2);
-        assert!(gathered_bundle[1].as_bundle().is_some());
-        let mut bundle_batch = HudBatch::scratch([320, 240]);
-        assert!(
-            game.draw_prepared_tooltip(
-                &mut bundle_batch,
-                Some(&bundle),
-                &mut gathered_bundle,
+            let mut item_batch = HudBatch::scratch([320, 240]);
+            let rect = game.draw_prepared_tooltip(
+                lp,
+                &mut item_batch,
+                Some(&stick),
+                &mut gathered,
                 [10, 20],
                 &DefaultTooltipPositioner,
                 true,
-            )
-            .is_some()
-        );
-        assert_eq!(pre_calls.load(Ordering::Relaxed), 0);
+            );
+            assert!(rect.is_some());
+            assert!(!item_batch.vertices.is_empty());
+            assert_eq!(pre_calls.load(Ordering::Relaxed), 0);
+
+            let mut non_item_batch = HudBatch::scratch([320, 240]);
+            let non_item_rect = game.draw_tooltip_lines(
+                lp,
+                &mut non_item_batch,
+                &[(text.clone(), u32::MAX)],
+                10.0,
+                20.0,
+            );
+            assert!(non_item_rect.is_some());
+            assert!(!non_item_batch.vertices.is_empty());
+            assert_eq!(pre_calls.load(Ordering::Relaxed), 0);
+
+            let bundle = make_unconvertible_bundle();
+            let mut gathered_bundle = game
+                .gather_tooltip_components(
+                    lp,
+                    &bundle,
+                    vec![(sunrise_game_data::text::Text::literal("Bundle"), u32::MAX)],
+                    10,
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            assert_eq!(gathered_bundle.len(), 2);
+            assert!(gathered_bundle[1].as_bundle().is_some());
+            let mut bundle_batch = HudBatch::scratch([320, 240]);
+            assert!(
+                game.draw_prepared_tooltip(
+                    lp,
+                    &mut bundle_batch,
+                    Some(&bundle),
+                    &mut gathered_bundle,
+                    [10, 20],
+                    &DefaultTooltipPositioner,
+                    true,
+                )
+                .is_some()
+            );
+            assert_eq!(pre_calls.load(Ordering::Relaxed), 0);
+        });
     });
 }
 
@@ -2066,32 +2139,41 @@ fn unregistered_custom_component_aborts_before_pre_texture_and_paint_without_lat
     .into();
 
     with_mod_factories(mods, |game| {
-        let stick = ItemStack::new("minecraft:stick", 1);
-        let lines = vec![(sunrise_game_data::text::Text::literal("Stick"), u32::MAX)];
-        assert!(matches!(
-            game.gather_tooltip_components(&stick, lines.clone(), 10, (320.0, 240.0)),
-            GatheredTooltip::PrepareError(TooltipComponentPrepareError::MissingFactory {
-                owner: Some("probe_mod"),
-                ..
-            })
-        ));
+        game.with_here(|game, lp| {
+            let stick = ItemStack::new("minecraft:stick", 1);
+            let lines = vec![(sunrise_game_data::text::Text::literal("Stick"), u32::MAX)];
+            assert!(matches!(
+                game.gather_tooltip_components(lp, &stick, lines.clone(), 10, (320.0, 240.0)),
+                GatheredTooltip::PrepareError(TooltipComponentPrepareError::MissingFactory {
+                    owner: Some("probe_mod"),
+                    ..
+                })
+            ));
 
-        let mut aborted_batch = HudBatch::scratch([320, 240]);
-        game.draw_stack_tooltip_lines(&mut aborted_batch, &stick, lines.clone(), 10.0, 20.0);
-        assert!(
-            aborted_batch.vertices.is_empty(),
-            "missing factory must abort before painting"
-        );
-        assert_eq!(state.pre_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(state.texture_calls.load(Ordering::Relaxed), 0);
+            let mut aborted_batch = HudBatch::scratch([320, 240]);
+            game.draw_stack_tooltip_lines(
+                lp,
+                &mut aborted_batch,
+                &stick,
+                lines.clone(),
+                10.0,
+                20.0,
+            );
+            assert!(
+                aborted_batch.vertices.is_empty(),
+                "missing factory must abort before painting"
+            );
+            assert_eq!(state.pre_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(state.texture_calls.load(Ordering::Relaxed), 0);
 
-        // Non-latching: the next ordinary tooltip renders normally through Pre & Texture.
-        state.inject_unregistered.store(false, Ordering::Relaxed);
-        let mut next_batch = HudBatch::scratch([320, 240]);
-        game.draw_stack_tooltip_lines(&mut next_batch, &stick, lines, 10.0, 20.0);
-        assert!(!next_batch.vertices.is_empty());
-        assert_eq!(state.pre_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(state.texture_calls.load(Ordering::Relaxed), 1);
+            // Non-latching: the next ordinary tooltip renders normally through Pre & Texture.
+            state.inject_unregistered.store(false, Ordering::Relaxed);
+            let mut next_batch = HudBatch::scratch([320, 240]);
+            game.draw_stack_tooltip_lines(lp, &mut next_batch, &stick, lines, 10.0, 20.0);
+            assert!(!next_batch.vertices.is_empty());
+            assert_eq!(state.pre_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(state.texture_calls.load(Ordering::Relaxed), 1);
+        });
     });
 }
 
@@ -2266,41 +2348,43 @@ fn panicking_tooltip_payload_drop_contained_across_prepare_cancel_and_removal() 
     .into();
 
     with_mod_factories(mods, |game| {
-        let _ = mod_api::__private::take_hook_panics();
-        let stick = ItemStack::new("minecraft:stick", 1);
-        let hover = |stack: &ItemStack| {
-            let lines = vec![(sunrise_game_data::text::Text::literal("Item"), u32::MAX)];
-            game.gather_tooltip_components(stack, lines, 10, (320.0, 240.0))
-        };
+        game.with_here(|game, lp| {
+            let _ = mod_api::__private::take_hook_panics();
+            let stick = ItemStack::new("minecraft:stick", 1);
+            let mut hover = |stack: &ItemStack| {
+                let lines = vec![(sunrise_game_data::text::Text::literal("Item"), u32::MAX)];
+                game.gather_tooltip_components(lp, stack, lines, 10, (320.0, 240.0))
+            };
 
-        let first = hover(&stick);
-        if mode == 1 {
-            assert!(matches!(first, GatheredTooltip::Cancelled));
-        } else {
-            assert_eq!(first.unwrap_ready().len(), if mode == 2 { 2 } else { 3 });
-        }
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-        assert_eq!(producer_calls.load(Ordering::Relaxed), 1);
+            let first = hover(&stick);
+            if mode == 1 {
+                assert!(matches!(first, GatheredTooltip::Cancelled));
+            } else {
+                assert_eq!(first.unwrap_ready().len(), if mode == 2 { 2 } else { 3 });
+            }
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert_eq!(producer_calls.load(Ordering::Relaxed), 1);
 
-        // Nothing manually disables the failed producer between hovers. Only the
-        // item line and the healthy Gather sibling's component should remain.
-        assert_eq!(hover(&stick).unwrap_ready().len(), 2);
-        assert_eq!(producer_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(sibling_calls.load(Ordering::Relaxed), 2);
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            mod_api::__private::take_hook_panics(),
-            [mod_api::__private::HookPanicReport {
-                mod_id: "drop_producer",
-                hook: "data_drop",
-            }]
-        );
+            // Nothing manually disables the failed producer between hovers. Only the
+            // item line and the healthy Gather sibling's component should remain.
+            assert_eq!(hover(&stick).unwrap_ready().len(), 2);
+            assert_eq!(producer_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(sibling_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                mod_api::__private::take_hook_panics(),
+                [mod_api::__private::HookPanicReport {
+                    mod_id: "drop_producer",
+                    hook: "data_drop",
+                }]
+            );
 
-        if item_case {
-            let apple = ItemStack::new("minecraft:apple", 1);
-            assert_eq!(hover(&apple).unwrap_ready().len(), 3);
-            assert_eq!(healthy_item_calls.load(Ordering::Relaxed), 1);
-        }
+            if item_case {
+                let apple = ItemStack::new("minecraft:apple", 1);
+                assert_eq!(hover(&apple).unwrap_ready().len(), 3);
+                assert_eq!(healthy_item_calls.load(Ordering::Relaxed), 1);
+            }
+        })
     });
 }
 
@@ -2407,65 +2491,78 @@ fn item_tooltip_font_wraps_in_gather_pre_replaces_without_rewrap_and_anchor_quan
     .into();
 
     with_mod_factories(mods, |game| {
-        // Install three distinct space-advance fonts so Gather wrapping vs Pre measurement have
-        // unambiguous pixel widths:
-        // - default:    'a'=3, ' '=2  -> "aa aa" = 14px (1 line at max_width=25)
-        // - item_wide:  'a'=8, ' '=4  -> "aa aa" = 36px -> splits at max_width=25 into ["aa", "aa"] (each 16px)
-        // - pre_wider:  'a'=15,' '=4  -> each split "aa" measures 30px (no rewrap to 4 lines!)
-        let default_json = r#"{"providers":[{"type":"space","advances":{" ":2,"a":3}}]}"#;
-        let item_json = r#"{"providers":[{"type":"space","advances":{" ":4,"a":8}}]}"#;
-        let pre_json = r#"{"providers":[{"type":"space","advances":{" ":4,"a":15}}]}"#;
-        let source = sunrise_assets::resource_source::ResourceSource::indexed(
-            std::collections::BTreeMap::from([
-                (
-                    "assets/minecraft/font/default.json".into(),
-                    sunrise_assets::resource_source::Resource::bytes(
-                        default_json.as_bytes().to_vec(),
+        game.with_here(|game, lp| {
+            // Install three distinct space-advance fonts so Gather wrapping vs Pre measurement have
+            // unambiguous pixel widths:
+            // - default:    'a'=3, ' '=2  -> "aa aa" = 14px (1 line at max_width=25)
+            // - item_wide:  'a'=8, ' '=4  -> "aa aa" = 36px -> splits at max_width=25 into ["aa", "aa"] (each 16px)
+            // - pre_wider:  'a'=15,' '=4  -> each split "aa" measures 30px (no rewrap to 4 lines!)
+            let default_json = r#"{"providers":[{"type":"space","advances":{" ":2,"a":3}}]}"#;
+            let item_json = r#"{"providers":[{"type":"space","advances":{" ":4,"a":8}}]}"#;
+            let pre_json = r#"{"providers":[{"type":"space","advances":{" ":4,"a":15}}]}"#;
+            let source = sunrise_assets::resource_source::ResourceSource::indexed(
+                std::collections::BTreeMap::from([
+                    (
+                        "assets/minecraft/font/default.json".into(),
+                        sunrise_assets::resource_source::Resource::bytes(
+                            default_json.as_bytes().to_vec(),
+                        ),
                     ),
-                ),
-                (
-                    "assets/minecraft/font/item_wide.json".into(),
-                    sunrise_assets::resource_source::Resource::bytes(item_json.as_bytes().to_vec()),
-                ),
-                (
-                    "assets/minecraft/font/pre_wider.json".into(),
-                    sunrise_assets::resource_source::Resource::bytes(pre_json.as_bytes().to_vec()),
-                ),
-            ]),
-        );
-        game.client.gui.atlas.font = sunrise_client::font::Font::metrics(&source);
-        game.client.armor_stand_assets.0.extensions =
-            sunrise_client_gameplay::game::ClientGame::prepare_client_item_extensions(
-                &game.client.gui,
-                &mut game.client.client_item_extension_owners,
+                    (
+                        "assets/minecraft/font/item_wide.json".into(),
+                        sunrise_assets::resource_source::Resource::bytes(
+                            item_json.as_bytes().to_vec(),
+                        ),
+                    ),
+                    (
+                        "assets/minecraft/font/pre_wider.json".into(),
+                        sunrise_assets::resource_source::Resource::bytes(
+                            pre_json.as_bytes().to_vec(),
+                        ),
+                    ),
+                ]),
             );
+            game.client.gui.atlas.font = sunrise_client::font::Font::metrics(&source);
+            game.client.armor_stand_assets.0.extensions =
+                sunrise_client_gameplay::game::ClientGame::prepare_client_item_extensions(
+                    &game.client.gui,
+                    &mut game.client.client_item_extension_owners,
+                );
 
-        let stick = ItemStack::new("minecraft:stick", 1);
-        let text = sunrise_game_data::text::Text::literal("aa aa");
-        let anchor = quantize_tooltip_anchor((10.75, 20.25));
-        assert_eq!(anchor, [10, 20]);
+            let stick = ItemStack::new("minecraft:stick", 1);
+            let text = sunrise_game_data::text::Text::literal("aa aa");
+            let anchor = quantize_tooltip_anchor((10.75, 20.25));
+            assert_eq!(anchor, [10, 20]);
 
-        let mut components = game
-            .gather_tooltip_components(&stick, vec![(text, u32::MAX)], anchor[0], (320.0, 240.0))
-            .unwrap_ready();
-        // Wrapped using item_wide (36px > 25px -> 2 lines of "aa"), NOT default (14px -> 1 line).
-        assert_eq!(text_lines(&components), ["aa", "aa"]);
+            let mut components = game
+                .gather_tooltip_components(
+                    lp,
+                    &stick,
+                    vec![(text, u32::MAX)],
+                    anchor[0],
+                    (320.0, 240.0),
+                )
+                .unwrap_ready();
+            // Wrapped using item_wide (36px > 25px -> 2 lines of "aa"), NOT default (14px -> 1 line).
+            assert_eq!(text_lines(&components), ["aa", "aa"]);
 
-        // Pre receives the newly queried default font and anchor [10, 20], replaces font with pre_wider, and edits
-        // only y -> 40. Final rect must use truncated x = 10 (+12 = 22), edited y = 40 (-12 = 28),
-        // pre_wider width of "aa" = 30, and 2 lines height = 20 (never rewrapped in pre_wider).
-        let mut batch = HudBatch::scratch([320, 240]);
-        let rect = game.draw_prepared_tooltip(
-            &mut batch,
-            Some(&stick),
-            &mut components,
-            anchor,
-            &DefaultTooltipPositioner,
-            true,
-        );
-        assert_eq!(state.phase.load(Ordering::Relaxed), 5);
-        assert_eq!(*state.seen_pre_place.lock().unwrap(), Some((10, 20)));
-        assert_eq!(rect, Some([22.0, 28.0, 30.0, 20.0]));
+            // Pre receives the newly queried default font and anchor [10, 20], replaces font with pre_wider, and edits
+            // only y -> 40. Final rect must use truncated x = 10 (+12 = 22), edited y = 40 (-12 = 28),
+            // pre_wider width of "aa" = 30, and 2 lines height = 20 (never rewrapped in pre_wider).
+            let mut batch = HudBatch::scratch([320, 240]);
+            let rect = game.draw_prepared_tooltip(
+                lp,
+                &mut batch,
+                Some(&stick),
+                &mut components,
+                anchor,
+                &DefaultTooltipPositioner,
+                true,
+            );
+            assert_eq!(state.phase.load(Ordering::Relaxed), 5);
+            assert_eq!(*state.seen_pre_place.lock().unwrap(), Some((10, 20)));
+            assert_eq!(rect, Some([22.0, 28.0, 30.0, 20.0]));
+        });
     });
 }
 
@@ -2504,32 +2601,41 @@ fn gather_wraps_logical_arabic_advances_but_measures_visual_lines() {
             Vec::new()
         };
         with_mod_factories(mods.into(), |game| {
-            game.client.gui.atlas.font = sunrise_client::font::Font::metrics(&source);
-            let stack = ItemStack::new("minecraft:stick", 1);
-            let line = sunrise_game_data::text::Text::literal("\u{644}\u{627} \u{644}\u{627}");
-            let width = if listened { 320.0 } else { 51.0 };
-            let mut components = game
-                .gather_tooltip_components(&stack, vec![(line, u32::MAX)], 10, (width, 240.0))
-                .unwrap_ready();
-            let (lines, expected_rect): (&[&str], _) = if listened {
-                (
-                    &["\u{644}\u{627}", "\u{644}\u{627}"],
-                    [22.0, 8.0, 5.0, 20.0],
-                )
-            } else {
-                (&["\u{644}\u{627} \u{644}\u{627}"], [22.0, 8.0, 12.0, 8.0])
-            };
-            assert_eq!(text_lines(&components), lines);
-            let mut batch = HudBatch::scratch([width as u32, 240]);
-            let rect = game.draw_prepared_tooltip(
-                &mut batch,
-                Some(&stack),
-                &mut components,
-                [10, 20],
-                &DefaultTooltipPositioner,
-                true,
-            );
-            assert_eq!(rect, Some(expected_rect));
+            game.with_here(|game, lp| {
+                game.client.gui.atlas.font = sunrise_client::font::Font::metrics(&source);
+                let stack = ItemStack::new("minecraft:stick", 1);
+                let line = sunrise_game_data::text::Text::literal("\u{644}\u{627} \u{644}\u{627}");
+                let width = if listened { 320.0 } else { 51.0 };
+                let mut components = game
+                    .gather_tooltip_components(
+                        lp,
+                        &stack,
+                        vec![(line, u32::MAX)],
+                        10,
+                        (width, 240.0),
+                    )
+                    .unwrap_ready();
+                let (lines, expected_rect): (&[&str], _) = if listened {
+                    (
+                        &["\u{644}\u{627}", "\u{644}\u{627}"],
+                        [22.0, 8.0, 5.0, 20.0],
+                    )
+                } else {
+                    (&["\u{644}\u{627} \u{644}\u{627}"], [22.0, 8.0, 12.0, 8.0])
+                };
+                assert_eq!(text_lines(&components), lines);
+                let mut batch = HudBatch::scratch([width as u32, 240]);
+                let rect = game.draw_prepared_tooltip(
+                    lp,
+                    &mut batch,
+                    Some(&stack),
+                    &mut components,
+                    [10, 20],
+                    &DefaultTooltipPositioner,
+                    true,
+                );
+                assert_eq!(rect, Some(expected_rect));
+            });
         });
     }
 }
@@ -2618,107 +2724,112 @@ fn only_hovered_slots_check_show_tooltip_with_item_in_hand() {
     .into();
 
     with_mod_factories(mods, |game| {
-        game.open_station_client(
-            sunrise_gameplay_common::game::stations_common::Station::new(
-                sunrise_gameplay_common::game::stations_common::Kind::Anvil,
-                [0, 64, 0],
-            ),
-        );
-        game.station_changed();
-        game.inventory[9] = Some(ItemStack::new("minecraft:stick", 1));
-        game.carried = Some(ItemStack::new("minecraft:stone", 1));
+        game.with_here(|game, lp| {
+            game.open_station_client(
+                lp,
+                sunrise_gameplay_common::game::stations_common::Station::new(
+                    sunrise_gameplay_common::game::stations_common::Kind::Anvil,
+                    [0, 64, 0],
+                ),
+            );
+            game.station_changed(lp);
+            lp.common.pl.inventory[9] = Some(ItemStack::new("minecraft:stick", 1));
+            lp.common.pl.carried = Some(ItemStack::new("minecraft:stone", 1));
 
-        let mut batch = HudBatch::scratch([512, 512]);
-        let (ox, oy) = game.inventory_origin(&batch);
-        // Find the inventory slot holding our stick in the station's slot table.
-        let slot = (0..46)
-            .find(|&i| {
-                game.slot_view(i)
-                    .as_ref()
-                    .is_some_and(|s| s.item.as_ref() == "minecraft:stick")
-            })
-            .expect("stick should be visible in station player inventory");
-        let (sx, sy) = game.slot_position_any(slot).unwrap();
-        game.client.cursor = (ox + sx + 8.0, oy + sy + 8.0);
-        assert_eq!(
-            game.slot_at(&batch, game.client.cursor.0, game.client.cursor.1),
-            Some(slot)
-        );
+            let mut batch = HudBatch::scratch([512, 512]);
+            let (ox, oy) = game.inventory_origin(lp, &batch);
+            // Find the inventory slot holding our stick in the station's slot table.
+            let slot = (0..46)
+                .find(|&i| {
+                    game.slot_view(lp, i)
+                        .as_ref()
+                        .is_some_and(|s| s.item.as_ref() == "minecraft:stick")
+                })
+                .expect("stick should be visible in station player inventory");
+            let (sx, sy) = game.slot_position_any(lp, slot).unwrap();
+            game.client.cursor = (ox + sx + 8.0, oy + sy + 8.0);
+            assert_eq!(
+                game.slot_at(lp, &batch, game.client.cursor.0, game.client.cursor.1),
+                Some(slot)
+            );
 
-        assert!(game.draw_station(&mut batch));
-        assert_eq!(
-            hand_calls.load(Ordering::Relaxed),
-            1,
-            "station draw must check show_tooltip_with_item_in_hand once per hovered slot"
-        );
-        assert_eq!(
-            gather_calls.load(Ordering::Relaxed),
-            1,
-            "tooltip must render on first true show_tooltip_with_item_in_hand answer"
-        );
+            assert!(game.draw_station(lp, &mut batch));
+            assert_eq!(
+                hand_calls.load(Ordering::Relaxed),
+                1,
+                "station draw must check show_tooltip_with_item_in_hand once per hovered slot"
+            );
+            assert_eq!(
+                gather_calls.load(Ordering::Relaxed),
+                1,
+                "tooltip must render on first true show_tooltip_with_item_in_hand answer"
+            );
 
-        // Both previews bypass that same callback (which would now answer false).
-        game.open_station_client(
-            sunrise_gameplay_common::game::stations_common::Station::new(
-                sunrise_gameplay_common::game::stations_common::Kind::Stonecutter,
-                [0, 64, 0],
-            ),
-        );
-        game.station_changed();
-        let recipe = game
-            .station_recipes()
-            .stonecutting
-            .iter()
-            .position(|r| r.result.item.as_ref() == "minecraft:deepslate_tile_slab")
-            .expect("stonecutter must have a deepslate tile slab recipe");
-        let station = game.station.as_mut().unwrap();
-        station.inputs[0] = Some(ItemStack::new("minecraft:deepslate", 1));
-        station.stone.recipes = vec![recipe];
-        game.carried = Some(ItemStack::new("minecraft:stone", 1));
-        let mut batch = HudBatch::scratch([512, 512]);
-        let (ox, oy) = game.inventory_origin(&batch);
-        game.client.cursor = (ox + 60.0, oy + 25.0);
-        assert!(game.draw_station(&mut batch));
-        assert_eq!(hand_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            gather_calls.load(Ordering::Relaxed),
-            2,
-            "stonecutter preview gathers"
-        );
+            // Both previews bypass that same callback (which would now answer false).
+            game.open_station_client(
+                lp,
+                sunrise_gameplay_common::game::stations_common::Station::new(
+                    sunrise_gameplay_common::game::stations_common::Kind::Stonecutter,
+                    [0, 64, 0],
+                ),
+            );
+            game.station_changed(lp);
+            let recipe = game
+                .station_recipes()
+                .stonecutting
+                .iter()
+                .position(|r| r.result.item.as_ref() == "minecraft:deepslate_tile_slab")
+                .expect("stonecutter must have a deepslate tile slab recipe");
+            let station = lp.common.pl.station.as_mut().unwrap();
+            station.inputs[0] = Some(ItemStack::new("minecraft:deepslate", 1));
+            station.stone.recipes = vec![recipe];
+            lp.common.pl.carried = Some(ItemStack::new("minecraft:stone", 1));
+            let mut batch = HudBatch::scratch([512, 512]);
+            let (ox, oy) = game.inventory_origin(lp, &batch);
+            game.client.cursor = (ox + 60.0, oy + 25.0);
+            assert!(game.draw_station(lp, &mut batch));
+            assert_eq!(hand_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                gather_calls.load(Ordering::Relaxed),
+                2,
+                "stonecutter preview gathers"
+            );
 
-        use sunrise_sim::merchant::{ItemCost, MerchantOffer, Session};
-        game.open_remote_merchant(
-            Session::new(
-                vec![MerchantOffer {
-                    base_cost_a: ItemCost {
-                        stack: ItemStack::new("minecraft:stick", 1),
-                    },
-                    cost_b: None,
-                    result: ItemStack::new("minecraft:bread", 1),
-                    uses: 0,
-                    max_uses: 12,
-                    reward_exp: true,
-                    special_price_diff: 0,
-                    demand: 0,
-                    price_multiplier: 0.0,
-                    xp: 1,
-                }],
-                true,
-            ),
-            None,
-        );
-        game.carried = Some(ItemStack::new("minecraft:stone", 1));
-        let mut batch = HudBatch::scratch([512, 512]);
-        let (ox, oy) = game.inventory_origin(&batch);
-        // Merchant screen is shifted left 50px; hover the first payment in the first offer.
-        game.client.cursor = (ox - 40.0, oy + 26.0);
-        assert!(game.draw_station(&mut batch));
-        assert_eq!(hand_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            gather_calls.load(Ordering::Relaxed),
-            3,
-            "merchant preview gathers"
-        );
+            use sunrise_sim::merchant::{ItemCost, MerchantOffer, Session};
+            game.open_remote_merchant(
+                lp,
+                Session::new(
+                    vec![MerchantOffer {
+                        base_cost_a: ItemCost {
+                            stack: ItemStack::new("minecraft:stick", 1),
+                        },
+                        cost_b: None,
+                        result: ItemStack::new("minecraft:bread", 1),
+                        uses: 0,
+                        max_uses: 12,
+                        reward_exp: true,
+                        special_price_diff: 0,
+                        demand: 0,
+                        price_multiplier: 0.0,
+                        xp: 1,
+                    }],
+                    true,
+                ),
+                None,
+            );
+            lp.common.pl.carried = Some(ItemStack::new("minecraft:stone", 1));
+            let mut batch = HudBatch::scratch([512, 512]);
+            let (ox, oy) = game.inventory_origin(lp, &batch);
+            // Merchant screen is shifted left 50px; hover the first payment in the first offer.
+            game.client.cursor = (ox - 40.0, oy + 26.0);
+            assert!(game.draw_station(lp, &mut batch));
+            assert_eq!(hand_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                gather_calls.load(Ordering::Relaxed),
+                3,
+                "merchant preview gathers"
+            );
+        });
     });
 }
 
@@ -2787,39 +2898,42 @@ fn tooltip_height_and_local_y_use_wrapping_signed_i32_arithmetic() {
     let mods: Mods = vec![ModEntry::new("wrap_mod", Box::new(WrapMod(seen.clone())))].into();
 
     with_mod_factories(mods, |game| {
-        let mut components = vec![
-            game.prepare_tooltip_component(&TooltipComponent::custom(WrapData {
-                tag: "first",
-                height: i32::MAX,
-            }))
-            .unwrap(),
-            game.prepare_tooltip_component(&TooltipComponent::custom(WrapData {
-                tag: "second",
-                height: 10,
-            }))
-            .unwrap(),
-        ];
-        let mut batch = HudBatch::scratch([320, 240]);
-        let _ = game.draw_prepared_tooltip(
-            &mut batch,
-            None,
-            &mut components,
-            [10, 20],
-            &DefaultTooltipPositioner,
-            true,
-        );
-        // Total height wraps: 0_i32.wrapping_add(i32::MAX).wrapping_add(10) == i32::MIN + 9.
-        let expected_h = 0_i32.wrapping_add(i32::MAX).wrapping_add(10);
-        // DefaultTooltipPositioner keeps y = 20 - 12 = 8 (since 8 + expected_h + 6 < 240).
-        // Pass 2 local_y after index 0: 8_i32.wrapping_add(i32::MAX).wrapping_add(2) == i32::MIN + 9.
-        let expected_second_y = 8_i32.wrapping_add(i32::MAX).wrapping_add(2);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![
-                ("first", 8, expected_h),
-                ("second", expected_second_y, expected_h)
-            ]
-        );
+        game.with_here(|game, lp| {
+            let mut components = vec![
+                game.prepare_tooltip_component(&TooltipComponent::custom(WrapData {
+                    tag: "first",
+                    height: i32::MAX,
+                }))
+                .unwrap(),
+                game.prepare_tooltip_component(&TooltipComponent::custom(WrapData {
+                    tag: "second",
+                    height: 10,
+                }))
+                .unwrap(),
+            ];
+            let mut batch = HudBatch::scratch([320, 240]);
+            let _ = game.draw_prepared_tooltip(
+                lp,
+                &mut batch,
+                None,
+                &mut components,
+                [10, 20],
+                &DefaultTooltipPositioner,
+                true,
+            );
+            // Total height wraps: 0_i32.wrapping_add(i32::MAX).wrapping_add(10) == i32::MIN + 9.
+            let expected_h = 0_i32.wrapping_add(i32::MAX).wrapping_add(10);
+            // DefaultTooltipPositioner keeps y = 20 - 12 = 8 (since 8 + expected_h + 6 < 240).
+            // Pass 2 local_y after index 0: 8_i32.wrapping_add(i32::MAX).wrapping_add(2) == i32::MIN + 9.
+            let expected_second_y = 8_i32.wrapping_add(i32::MAX).wrapping_add(2);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![
+                    ("first", 8, expected_h),
+                    ("second", expected_second_y, expected_h)
+                ]
+            );
+        });
     });
 }
 
@@ -2861,28 +2975,32 @@ fn widget_tooltip_uses_the_same_positioner_for_pre_and_paint() {
     )]
     .into();
     with_mod_factories(mods, |game| {
-        let lines = [(sunrise_game_data::text::Text::literal(""), u32::MAX)];
-        let mut batch = HudBatch::scratch([320, 240]);
-        let widget = [50, 40, 22, 22];
-        assert_eq!(
-            game.draw_tooltip_lines_positioned(
-                &mut batch,
-                &lines,
-                [61, 51],
-                &WidgetTooltipPositioner::Menu(widget)
-            ),
-            Some([92.0, 64.0, 0.0, 8.0]),
-        );
-        assert_eq!(
-            game.draw_tooltip_lines_positioned(
-                &mut batch,
-                &lines,
-                [10, 20],
-                &WidgetTooltipPositioner::BelowOrAbove(widget)
-            ),
-            Some([53.0, 66.0, 0.0, 8.0]),
-        );
-        assert_eq!(*seen.lock().unwrap(), [[73, 64], [53, 66]]);
+        game.with_here(|game, lp| {
+            let lines = [(sunrise_game_data::text::Text::literal(""), u32::MAX)];
+            let mut batch = HudBatch::scratch([320, 240]);
+            let widget = [50, 40, 22, 22];
+            assert_eq!(
+                game.draw_tooltip_lines_positioned(
+                    lp,
+                    &mut batch,
+                    &lines,
+                    [61, 51],
+                    &WidgetTooltipPositioner::Menu(widget)
+                ),
+                Some([92.0, 64.0, 0.0, 8.0]),
+            );
+            assert_eq!(
+                game.draw_tooltip_lines_positioned(
+                    lp,
+                    &mut batch,
+                    &lines,
+                    [10, 20],
+                    &WidgetTooltipPositioner::BelowOrAbove(widget)
+                ),
+                Some([53.0, 66.0, 0.0, 8.0]),
+            );
+            assert_eq!(*seen.lock().unwrap(), [[73, 64], [53, 66]]);
+        });
     });
 }
 

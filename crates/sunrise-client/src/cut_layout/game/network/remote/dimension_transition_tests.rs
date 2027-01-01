@@ -82,102 +82,109 @@ fn dimension_transition_screen_is_selected_at_entry_drawn_and_dropped() {
                     );
                     sunrise_client_render::dimension_transition::register(registrations);
                     with_client_game(|game| {
-                        let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-                        game.connect_local(client, "TransitionTest").unwrap();
-                        let spawn = |dimension: &str| play::SpawnInfo {
-                            dimension_type: 0,
-                            dimension: dimension.into(),
-                            seed: 0,
-                            game_type: 0,
-                            previous_game_type: None,
-                            debug: false,
-                            flat: true,
-                            last_death: None,
-                            portal_cooldown: 0,
-                            sea_level: 63,
-                        };
-                        let respawn = |dimension, keep| {
-                            C::Respawn(play::Respawn {
-                                spawn: spawn(dimension),
-                                keep,
-                            })
-                        };
-                        game.enter_remote_dimension(
-                            &spawn(A),
-                            RemoteDimensionEntry::Login,
-                            Reason::Other,
-                        );
-                        let tracker = &mut game.client.remote.as_mut().unwrap().level_load;
-                        assert!(
-                            tracker.transition_screen().is_none(),
-                            "login skips incoming A"
-                        );
-                        tracker.finish();
+                        game.with_here(|game, lp| {
+                            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                            game.connect_local(lp, client, "TransitionTest").unwrap();
+                            let spawn = |dimension: &str| play::SpawnInfo {
+                                dimension_type: 0,
+                                dimension: dimension.into(),
+                                seed: 0,
+                                game_type: 0,
+                                previous_game_type: None,
+                                debug: false,
+                                flat: true,
+                                last_death: None,
+                                portal_cooldown: 0,
+                                sea_level: 63,
+                            };
+                            let respawn = |dimension, keep| {
+                                C::Respawn(play::Respawn {
+                                    spawn: spawn(dimension),
+                                    keep,
+                                })
+                            };
+                            game.enter_remote_dimension(
+                                lp,
+                                &spawn(A),
+                                RemoteDimensionEntry::Login,
+                                Reason::Other,
+                            );
+                            let tracker = &mut game.client.remote.as_mut().unwrap().level_load;
+                            assert!(
+                                tracker.transition_screen().is_none(),
+                                "login skips incoming A"
+                            );
+                            tracker.finish();
 
-                        game.set_screen(Screen::Dead);
-                        game.handle_packet(respawn(B, 0)).unwrap();
-                        let tracker = &game.client.remote.as_ref().unwrap().level_load;
-                        assert_eq!(tracker.reason, Reason::Other);
-                        assert!(
-                            tracker.transition_screen().is_none(),
-                            "death skips incoming B and conditional A to B"
-                        );
+                            game.set_screen(lp, Screen::Dead);
+                            game.handle_packet(lp, respawn(B, 0)).unwrap();
+                            let tracker = &game.client.remote.as_ref().unwrap().level_load;
+                            assert_eq!(tracker.reason, Reason::Other);
+                            assert!(
+                                tracker.transition_screen().is_none(),
+                                "death skips incoming B and conditional A to B"
+                            );
 
-                        game.handle_packet(respawn(A, 3)).unwrap();
-                        let tracker = &mut game.client.remote.as_mut().unwrap().level_load;
-                        assert!(
-                            tracker.transition_screen().is_none(),
-                            "an open vanilla screen also stays in place"
-                        );
-                        assert!(CALLS.lock().unwrap().is_empty());
-                        tracker.finish();
+                            game.handle_packet(lp, respawn(A, 3)).unwrap();
+                            let tracker = &mut game.client.remote.as_mut().unwrap().level_load;
+                            assert!(
+                                tracker.transition_screen().is_none(),
+                                "an open vanilla screen also stays in place"
+                            );
+                            assert!(CALLS.lock().unwrap().is_empty());
+                            tracker.finish();
 
-                        game.handle_packet(respawn(B, 3)).unwrap();
-                        let tracker = &game.client.remote.as_ref().unwrap().level_load;
-                        let mut batch = HudBatch::scratch([320, 240]);
-                        assert!(game.draw_dimension_transition_screen(
-                            &mut batch,
-                            tracker,
-                            Some(0.25)
-                        ));
-                        assert!(!batch.vertices.is_empty());
+                            game.handle_packet(lp, respawn(B, 3)).unwrap();
+                            let tracker = &game.client.remote.as_ref().unwrap().level_load;
+                            let mut batch = HudBatch::scratch([320, 240]);
+                            assert!(game.draw_dimension_transition_screen(
+                                lp,
+                                &mut batch,
+                                tracker,
+                                Some(0.25)
+                            ));
+                            assert!(!batch.vertices.is_empty());
 
-                        game.handle_packet(respawn(END, 3)).unwrap();
-                        let tracker = &game.client.remote.as_ref().unwrap().level_load;
-                        let mut updated = HudBatch::scratch([320, 240]);
-                        assert!(game.draw_dimension_transition_screen(
-                            &mut updated,
-                            tracker,
-                            Some(0.75)
-                        ));
-                        assert!(!updated.vertices.is_empty());
-                        assert_eq!(
-                            *CALLS.lock().unwrap(),
-                            [
-                                Call::Create("marker:travel", ApiReason::Other),
-                                Call::Draw(ApiReason::Other, ApiReason::Other, Some(0.25)),
-                                Call::Draw(ApiReason::Other, ApiReason::EndPortal, Some(0.75)),
-                            ]
-                        );
+                            game.handle_packet(lp, respawn(END, 3)).unwrap();
+                            let tracker = &game.client.remote.as_ref().unwrap().level_load;
+                            let mut updated = HudBatch::scratch([320, 240]);
+                            assert!(game.draw_dimension_transition_screen(
+                                lp,
+                                &mut updated,
+                                tracker,
+                                Some(0.75)
+                            ));
+                            assert!(!updated.vertices.is_empty());
+                            assert_eq!(
+                                *CALLS.lock().unwrap(),
+                                [
+                                    Call::Create("marker:travel", ApiReason::Other),
+                                    Call::Draw(ApiReason::Other, ApiReason::Other, Some(0.25)),
+                                    Call::Draw(ApiReason::Other, ApiReason::EndPortal, Some(0.75)),
+                                ]
+                            );
 
-                        game.client.remote.as_mut().unwrap().level_load.finish();
-                        let tracker = &game.client.remote.as_ref().unwrap().level_load;
-                        assert!(!game.draw_dimension_transition_screen(
-                            &mut updated,
-                            tracker,
-                            None
-                        ));
-                        game.handle_packet(respawn("minecraft:overworld", 3))
-                            .unwrap();
-                        let tracker = &game.client.remote.as_ref().unwrap().level_load;
-                        let mut vanilla = HudBatch::scratch([320, 240]);
-                        assert!(!game.draw_dimension_transition_screen(
-                            &mut vanilla,
-                            tracker,
-                            None
-                        ));
-                        game.draw_level_loading_background(&mut vanilla, tracker.reason);
-                        assert!(!vanilla.vertices.is_empty());
+                            game.client.remote.as_mut().unwrap().level_load.finish();
+                            let tracker = &game.client.remote.as_ref().unwrap().level_load;
+                            assert!(!game.draw_dimension_transition_screen(
+                                lp,
+                                &mut updated,
+                                tracker,
+                                None
+                            ));
+                            game.handle_packet(lp, respawn("minecraft:overworld", 3))
+                                .unwrap();
+                            let tracker = &game.client.remote.as_ref().unwrap().level_load;
+                            let mut vanilla = HudBatch::scratch([320, 240]);
+                            assert!(!game.draw_dimension_transition_screen(
+                                lp,
+                                &mut vanilla,
+                                tracker,
+                                None
+                            ));
+                            game.draw_level_loading_background(&mut vanilla, tracker.reason);
+                            assert!(!vanilla.vertices.is_empty());
+                        });
                     });
                 },
             );

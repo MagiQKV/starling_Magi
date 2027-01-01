@@ -370,10 +370,10 @@ fn block_order<'a>(
 /// template state's offset and the index of a declared combination (`combinations`), whose own
 /// order is by declared name, the first slowest. With every declared name after the template's
 /// this is the template's states times the combinations, as before.
-fn state_order(template: &[(String, u32)], declared: &[(String, u32)]) -> Vec<(u32, u32)> {
+fn state_order(template: &[(String, u32)], declared_props: &[(String, u32)]) -> Vec<(u32, u32)> {
     // (name, values, its own side's stride, from the template)
     let mut all: Vec<(&str, u32, u32, bool)> = Vec::new();
-    for (side, from_template) in [(template, true), (declared, false)] {
+    for (side, from_template) in [(template, true), (declared_props, false)] {
         let mut stride = 1;
         let mut strides = Vec::new();
         for (_, len) in side.iter().rev() {
@@ -408,10 +408,11 @@ fn state_order(template: &[(String, u32)], declared: &[(String, u32)]) -> Vec<(u
 /// the first name varying slowest. So the first combination is every
 /// property at its default, which is the one a template state maps to.
 fn combinations(
-    declared: &BTreeMap<String, StateProperty>,
-    default_state: &BTreeMap<String, String>,
+    declared: &BTreeMap<String, StateProperty>, // LOOKUP
+    default_state: &BTreeMap<String, String>,   // LOOKUP
 ) -> Result<Vec<Vec<(String, String)>>> {
     let mut orders: Vec<(&str, Vec<&str>)> = Vec::new();
+    // ORDER-FREE: sorted keys
     for (name, property) in declared {
         let mut values = property.values();
         if let Some(default) = default_state.get(name) {
@@ -463,13 +464,20 @@ fn with_solid_bit(flags: i64, force: Option<bool>, shape: &VoxelShape) -> i64 {
     (flags & !1) | i64::from(definition.calculate_solid(Some(shape)))
 }
 
-/// `flags` with its redstone conductor bit (bit 2, `state_flags::CONDUCTOR`) set from `shape`:
-/// vanilla's default `isRedstoneConductor` is `isCollisionShapeFullBlock`, so a declared shape
-/// that is not the full cube stops conducting, and one that is starts (#7154).
-fn with_conductor_bit(flags: i64, shape: &VoxelShape) -> Result<i64> {
+/// Rewrites bit 2 (`CONDUCTOR`) and clears bit 20 (`CONDUCTOR_ERROR`) from `declared`, else `shape`, else keeps `flags`.
+fn with_conductor_bit(
+    flags: i64,
+    declared: Option<bool>,
+    shape: Option<&VoxelShape>,
+) -> Result<i64> {
     const CONDUCTOR: i64 = 1 << 2;
-    let full = !shape.join_is_not_empty(&VoxelShape::block(), ShapeOp::XOR)?;
-    Ok((flags & !CONDUCTOR) | if full { CONDUCTOR } else { 0 })
+    const CONDUCTOR_ERROR: i64 = 1 << 20;
+    let conducts = match (declared, shape) {
+        (Some(declared), _) => declared,
+        (None, Some(shape)) => !shape.join_is_not_empty(&VoxelShape::block(), ShapeOp::XOR)?,
+        (None, None) => return Ok(flags),
+    };
+    Ok((flags & !(CONDUCTOR | CONDUCTOR_ERROR)) | if conducts { CONDUCTOR } else { 0 })
 }
 
 /// Puts a declared state property's values on one of a block's state rows.
@@ -589,7 +597,7 @@ fn resolve_state_values<'a, 's, T>(
     properties: impl Fn(u32) -> Option<&'a J>,
 ) -> Result<Vec<&'s T>> {
     let names = spec.property_names();
-    let mut used = BTreeSet::new();
+    let mut used = BTreeSet::new(); // LOOKUP
     let mut selected = Vec::with_capacity(order.len());
     for &(state, combo) in order {
         let values = names
@@ -698,7 +706,7 @@ struct NewBlock<'a> {
     /// The template's light emission per state in registry order, read where a declared
     /// `spawn_rule` of `default` needs it and the block declares no light of its own.
     template_emission: Vec<u8>,
-    context_shapes: BTreeMap<String, Vec<VoxelShape>>,
+    context_shapes: BTreeMap<String, Vec<VoxelShape>>, // LOOKUP
     state_light: Option<Vec<u8>>,
     default: u32,
     /// The declared state properties' combinations, every property at its
@@ -726,7 +734,9 @@ impl NewBlock<'_> {
 
     /// Vanilla caches occlusion using the outline at BlockPos.ZERO, not the block-local outline.
     fn declared_occlusion(&self, index: usize, shape: &VoxelShape) -> VoxelShape {
-        self.offset_limits[index].map_or_else(
+        // A still outline (`outline_offset: false`) is cached where it was declared.
+        let still = self.decl.properties.outline_offset == Some(false);
+        self.offset_limits[index].filter(|_| !still).map_or_else(
             || shape.clone(),
             |limits| {
                 let [x, y, z] = sunrise_core::random::column_offset(limits, 0, 0);
@@ -760,20 +770,21 @@ struct NewItem {
 struct Plan<'a> {
     blocks: Vec<NewBlock<'a>>,
     items: Vec<NewItem>,
+    item_registration_order: Vec<String>,
     /// Every vanilla item id, including items omitted from the search tab.
-    vanilla_items: BTreeSet<String>,
+    vanilla_items: BTreeSet<String>, // LOOKUP
     effects: Vec<&'a MobEffect>,
     fluids: Vec<&'a FluidLook>,
     entity_types: Vec<&'a EntityType>,
     block_entity_types: Vec<&'a BlockEntityType>,
-    block_entity_factories: BTreeMap<&'a str, &'a str>,
+    block_entity_factories: BTreeMap<&'a str, &'a str>, // LOOKUP
     menu_types: Vec<&'a MenuType>,
     /// Vanilla's state count (the tables' length before).
     states: usize,
     /// Each vanilla block's default state.
-    defaults: BTreeMap<String, u32>,
+    defaults: BTreeMap<String, u32>, // LOOKUP
     /// The gameplay rows' sound objects, by block, for `sounds` overrides.
-    sounds: BTreeMap<String, J>,
+    sounds: BTreeMap<String, J>, // LOOKUP
     /// The mods' creative tabs, in mod order.
     tabs: Vec<&'a CreativeTab>,
 }
@@ -815,12 +826,13 @@ pub struct DeclaredContent {
 /// Validate the independent checks before deciding whether to add the owner's batch.
 pub fn accept_declared(
     mods: &mut Vec<ContentMod>,
-    declared: &BTreeMap<&'static str, DeclaredContent>,
+    declared: &BTreeMap<&'static str, DeclaredContent>, // LOOKUP
     manifests: &[&sunrise_mod_package::Manifest],
-    known: &BTreeSet<String>,
+    known: &BTreeSet<String>, // LOOKUP
     errors: &mut Vec<DeclarationRefusal>,
 ) -> Result<()> {
     let mut namespace_error = None;
+    // ORDER-FREE: sorted keys
     for (&id, batch) in declared {
         let already_refused = errors.iter().any(|refusal| refusal.mod_id == id);
         let before = errors.len();
@@ -951,7 +963,7 @@ pub fn accept_declared(
 pub fn accept_mod(
     mods: &mut Vec<ContentMod>,
     candidate: ContentMod,
-    known: &BTreeSet<String>,
+    known: &BTreeSet<String>, // LOOKUP
 ) -> Result<()> {
     validate_components(&candidate.content, known)?;
     let own = (
@@ -968,25 +980,35 @@ pub fn accept_mod(
     Ok(())
 }
 
+/// Whether `content` declares any item or item-bearing block requiring `items.json` component validation.
+pub fn needs_known_components(content: &sunrise_mod_package::Content) -> bool {
+    !content.items.is_empty() || content.blocks.iter().any(|b| b.item)
+}
+
 fn validate_components(
     content: &sunrise_mod_package::Content,
-    known: &BTreeSet<String>,
+    known: &BTreeSet<String>, // LOOKUP
 ) -> Result<()> {
-    for (id, components) in content.items.iter().map(|i| (&i.id, &i.components)).chain(
+    if !needs_known_components(content) {
+        return Ok(());
+    }
+    let entries = content.items.iter().map(|i| (&i.id, &i.components)).chain(
         content
             .blocks
             .iter()
             .filter(|b| b.item)
             .map(|b| (&b.id, &b.components)),
-    ) {
-        validate_components_for(components, known).map_err(|error| format!("{id}: {error}"))?;
+    );
+    for (id, item_components) in entries {
+        validate_components_for(item_components, known)
+            .map_err(|error| format!("{id}: {error}"))?;
     }
     Ok(())
 }
 
 fn validate_components_for(
-    components: &BTreeMap<String, serde_json::Value>,
-    known: &BTreeSet<String>,
+    components: &BTreeMap<String, serde_json::Value>, // LOOKUP
+    known: &BTreeSet<String>,                         // LOOKUP
 ) -> Result<()> {
     let patch = component_patch(components)?;
     Ok(patch_components(&mut J::Obj(Vec::new()), &patch, known)?)
@@ -996,7 +1018,7 @@ fn validate_components_for(
 fn patch_components(
     entry: &mut J,
     patch: &[(String, J)],
-    known: &BTreeSet<String>,
+    known: &BTreeSet<String>, // LOOKUP
 ) -> std::result::Result<(), String> {
     for (key, value) in patch {
         let kind = key.strip_prefix('!').unwrap_or(key);
@@ -1056,6 +1078,7 @@ impl Plan<'_> {
     /// such as a zombie's `movement_speed` can come back one ulp off.
     fn entity_types_json(&self, bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
         use serde_json::value::RawValue;
+        // LOOKUP
         let rows: BTreeMap<String, Box<RawValue>> =
             serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut out = bytes.trim_ascii_end().to_vec();

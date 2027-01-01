@@ -4,15 +4,14 @@ use sunrise_client::{
     Result,
     items::ItemStack,
     mobs::{
-        Anim, Brain, Flags, Mob, MobType, Species,
+        Anim, Brain, Flags, Mob, MobSyncedWork, MobType, Species,
         allay::interaction::{Interaction, predict},
     },
 };
-use sunrise_core::geometry::Vec3;
 
 fn kind() -> Arc<MobType> {
     Arc::new(MobType {
-        type_key: Default::default(),
+        type_key: mod_api::__private::entity_types::ALLAY,
         id: "minecraft:allay".into(),
         species: Species::Allay,
         width: 0.6,
@@ -74,7 +73,8 @@ pub fn main() -> Result<()> {
                     for dancing in [false, true] {
                         for ready in [false, true] {
                             for creative in [false, true] {
-                                let mut mob = Mob::new(37, kind(), Vec3::ZERO, 0.0);
+                                let mut mob = Mob::new(kind(), 0.0);
+                                let synced = MobSyncedWork::for_mob(&mob, None);
                                 mob.extra.flag = dancing;
                                 mob.extra.egg_time = i32::from(!ready);
                                 if holding {
@@ -92,6 +92,7 @@ pub fn main() -> Result<()> {
                                     });
                                     let result = predict(
                                         &mut mob,
+                                        synced.read(),
                                         offer.as_ref(),
                                         main,
                                         duplicates,

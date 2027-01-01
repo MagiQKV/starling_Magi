@@ -5,6 +5,7 @@
 //! and fall reset, the 0.2 climb against a wall, the ridden fall reset of
 //! `handleMoveVehicle`, and the `isPushable` veto.
 use super::*;
+use crate::store::base::BaseFlags;
 use std::sync::Arc;
 
 /// Every `AbstractHorse`: horses, donkeys, mules, the undead horses, camels
@@ -89,21 +90,24 @@ fn an_equine_and_a_flying_monster_are_never_on_a_climbable() {
         |world, registry| wall_with(Some("minecraft:vine"), world, registry),
         |w, types| {
             let at = Vec3::new(1.5, 2.0, 1.5);
-            let mob = |id: &str| Mob::new(1, Arc::new(types.types[id].clone()), at, 0.0);
+            let mob =
+                |id: &str| crate::mobs::TestMob::new(1, Arc::new(types.types[id].clone()), at, 0.0);
+            let on_climbable =
+                |m: &crate::mobs::TestMob| m.mob.on_climbable(&m.base, m.synced.read(), w);
             // The control: a cow's block is a vine, so it is on a climbable.
             assert!(
-                mob("minecraft:cow").on_climbable(w),
+                on_climbable(&mob("minecraft:cow")),
                 "a cow in vines is on a climbable"
             );
             for id in NEVER_CLIMBS {
                 let m = mob(id);
-                assert!(!m.on_climbable(w), "{id} is on a climbable");
+                assert!(!on_climbable(&m), "{id} is on a climbable");
             }
             // Spider.onClimbable: the flag, not the block.
             let mut spider = mob("minecraft:spider");
-            assert!(!spider.on_climbable(w), "a spider at rest is not climbing");
+            assert!(!on_climbable(&spider), "a spider at rest is not climbing");
             spider.climbing = true;
-            assert!(spider.on_climbable(w), "a climbing spider is climbable");
+            assert!(on_climbable(&spider), "a climbing spider is climbable");
         },
     );
     // Without the vanilla data under .local/sunrise-client the world cannot
@@ -123,16 +127,18 @@ fn a_horse_in_vines_is_still_pushable() {
         |w, types| {
             let pushable_after_a_tick = |id: &str| {
                 let kind = Arc::new(types.types[id].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(1.5, 2.0, 1.5), 0.0);
-                m.ground.on_ground = true;
+                let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(1.5, 2.0, 1.5), 0.0);
+                m.base.flags.set(BaseFlags::ON_GROUND, true);
                 let mut events = Vec::new();
+                let old_pos = m.server_old().pos;
                 crate::mobs::ai::tick(
-                    &mut m,
+                    &mut m.turn(),
+                    old_pos,
                     w,
                     &mut crate::health::TestLevel::new(1).level(),
                     &mut events,
                 );
-                (m.on_climbable, m.pushable())
+                (m.on_climbable, m.mob.pushable(m.synced.read(), 1, w.rides))
             };
             let cow = pushable_after_a_tick("minecraft:cow");
             assert_eq!(cow, (true, false), "a cow in vines is held by them");
@@ -158,18 +164,20 @@ fn a_horse_falls_through_vines_at_full_speed() {
         };
         crate::mobs::world::with_built_test_world(&[], build, |w, types| {
             let kind = Arc::new(types.types[id].clone());
-            let mut m = Mob::new(1, kind, Vec3::new(1.5, 12.0, 1.1), 0.0);
-            m.ground.on_ground = false;
+            let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(1.5, 12.0, 1.1), 0.0);
+            m.base.flags.set(BaseFlags::ON_GROUND, false);
             let mut drops = Vec::new();
-            while !m.ground.on_ground && drops.len() < 200 {
-                let before = m.core.position.y;
-                m.travel(
+            while !m.base.flags.contains(BaseFlags::ON_GROUND) && drops.len() < 200 {
+                let before = m.base.position().y;
+                m.mob.travel(
+                    &mut m.base,
+                    &mut m.synced,
                     w,
                     &mut crate::health::TestLevel::new(0).level(),
                     Vec3::ZERO,
                     &mut Vec::new(),
                 );
-                drops.push(before - m.core.position.y);
+                drops.push(before - m.base.position().y);
             }
             out = Some(drops);
         });
@@ -210,14 +218,16 @@ fn a_horse_pressed_into_a_ladder_gains_no_height() {
             let climbed = |id: &str| {
                 let kind = Arc::new(types.types[id].clone());
                 // In the ladder block, facing the wall at z = 2.
-                let mut m = Mob::new(1, kind, Vec3::new(1.5, 1.0, 1.0), 0.0);
-                m.ground.on_ground = true;
+                let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(1.5, 1.0, 1.0), 0.0);
+                m.base.flags.set(BaseFlags::ON_GROUND, true);
                 // The speed its move control would ask for this tick.
                 m.ai.speed = 0.3;
-                let start = m.core.position.y;
+                let start = m.base.position().y;
                 let mut pressed = false;
                 for _ in 0..10 {
-                    m.travel(
+                    m.mob.travel(
+                        &mut m.base,
+                        &mut m.synced,
                         w,
                         &mut crate::health::TestLevel::new(0).level(),
                         Vec3::new(0.0, 0.0, 1.0),
@@ -225,7 +235,7 @@ fn a_horse_pressed_into_a_ladder_gains_no_height() {
                     );
                     pressed |= m.ground.horizontal_collision;
                 }
-                (pressed, m.core.position.y - start)
+                (pressed, m.base.position().y - start)
             };
             let (cow_pressed, cow_rise) = climbed("minecraft:cow");
             assert!(cow_pressed, "the cow reached the wall");

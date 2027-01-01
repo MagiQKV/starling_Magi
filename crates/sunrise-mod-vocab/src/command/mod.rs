@@ -1,6 +1,9 @@
 //! Parsed native command input and the source that executes it.
 
-use crate::{DimensionKey, EntityRef, Identifier, ItemStack, LevelRef, PermissionLevel, PlayerRef};
+use crate::{
+    DimensionKey, EntityRef, Identifier, ItemStack, LevelRef, PermissionLevel, PlayerBodyRef,
+    PlayerRef,
+};
 use sunrise_core::nbt::Compound;
 
 /// The origin passed to a registered server command's executor, independent of
@@ -192,7 +195,7 @@ pub struct CommandInvocation {
     pub rotation: [f32; 2],
     /// `entity` as a player, set with it by `with_player`. `player()` answers it only while
     /// `entity` is still its entity, and a record where the two differ does not decode.
-    player: Option<PlayerRef>,
+    player: Option<PlayerBodyRef>,
 }
 
 /// `CommandInvocation`'s wire record: its fields in order. Decoding refuses a player whose
@@ -205,7 +208,7 @@ struct InvocationRecord {
     position: [f64; 3],
     entity: Option<EntityRef>,
     rotation: [f32; 2],
-    player: Option<PlayerRef>,
+    player: Option<PlayerBodyRef>,
 }
 
 impl From<&CommandInvocation> for InvocationRecord {
@@ -217,7 +220,7 @@ impl From<&CommandInvocation> for InvocationRecord {
             position: invocation.position,
             entity: invocation.entity,
             rotation: invocation.rotation,
-            player: invocation.player(),
+            player: invocation.player_body(),
         }
     }
 }
@@ -227,7 +230,7 @@ impl TryFrom<InvocationRecord> for CommandInvocation {
     fn try_from(record: InvocationRecord) -> Result<Self, Self::Error> {
         if record
             .player
-            .is_some_and(|player| record.entity != Some(player.entity()))
+            .is_some_and(|body| record.entity != Some(body.entity()))
         {
             return Err("the player is not the invocation's entity");
         }
@@ -274,7 +277,7 @@ impl CommandInvocation {
     }
 
     /// The same invocation executing as `player`.
-    pub fn with_player(self, player: PlayerRef) -> Self {
+    pub fn with_player(self, player: PlayerBodyRef) -> Self {
         Self {
             entity: Some(player.entity()),
             player: Some(player),
@@ -286,8 +289,13 @@ impl CommandInvocation {
     /// the player `with_player` set, while `entity` is still theirs. A command that needs one
     /// maps `None` to its own failure, such as `permissions.requires.player`.
     pub fn player(&self) -> Option<PlayerRef> {
+        self.player_body().map(PlayerBodyRef::player)
+    }
+
+    /// The body the command executes as when it is a player's, under the same rule as `player`.
+    pub fn player_body(&self) -> Option<PlayerBodyRef> {
         self.player
-            .filter(|player| self.entity == Some(player.entity()))
+            .filter(|body| self.entity == Some(body.entity()))
     }
 
     /// The last argument registered under `name`, or `None` when it is absent.

@@ -1,6 +1,5 @@
 //! Per-connection outgoing play packet capture behind `net-trace` and `SUNRISE_PACKET_CAPTURE`.
 use std::{
-    collections::HashMap,
     fs::{File, OpenOptions},
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
@@ -200,7 +199,7 @@ struct SessionEntry {
 struct RunState {
     sealed: bool,
     active_sessions: usize,
-    player_ordinals: HashMap<String, u32>,
+    player_ordinals: crate::fast_hash::FxHashMap<String, u32>, // LOOKUP
     sessions: Vec<SessionEntry>,
 }
 
@@ -697,7 +696,9 @@ fn writer_loop(
     if let Some(gate) = start_gate {
         let _ = gate.recv_timeout(Duration::from_secs(5));
     }
-    let mut files: HashMap<usize, OpenFile> = HashMap::new();
+    // LOOKUP
+    let mut files: crate::fast_hash::FxHashMap<usize, OpenFile> =
+        crate::fast_hash::FxHashMap::default();
     let mut inflater = sunrise_protocol::frame::Inflater::default();
     let mut logged_write_err = false;
     let mut logged_overflow = false;
@@ -812,7 +813,7 @@ fn writer_loop(
     let fallbacks: Vec<(usize, Option<(u64, &'static str)>)> = {
         let st = state.lock().unwrap_or_else(PoisonError::into_inner);
         files
-            .keys()
+            .keys() // ORDER-FREE: each session finalized and written by its own id
             .map(|&sid| (sid, st.sessions[sid].fallback_close))
             .collect()
     };

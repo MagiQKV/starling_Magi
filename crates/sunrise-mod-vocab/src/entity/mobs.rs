@@ -193,7 +193,7 @@ impl PathNode {
     }
 }
 
-/// `Pose`: the stance a living entity's box follows (`Entity.setPose`),
+/// `Pose`: the stance a living entity's box follows (`Entity::setPose`),
 /// vanilla 26.3's set. A species' own box reads its state where its
 /// `getDefaultDimensions` does; a stance a species never takes answers its
 /// standing box.
@@ -221,6 +221,29 @@ pub enum Pose {
     Inhaling,
 }
 impl Pose {
+    /// The network id (`Pose.id`), the inverse of [`Pose::from_id`].
+    pub fn id(self) -> i32 {
+        match self {
+            Self::Standing => 0,
+            Self::FallFlying => 1,
+            Self::Sleeping => 2,
+            Self::Swimming => 3,
+            Self::SpinAttack => 4,
+            Self::Crouching => 5,
+            Self::LongJumping => 6,
+            Self::Dying => 7,
+            Self::Croaking => 8,
+            Self::UsingTongue => 9,
+            Self::Sitting => 10,
+            Self::Roaring => 11,
+            Self::Sniffing => 12,
+            Self::Emerging => 13,
+            Self::Digging => 14,
+            Self::Sliding => 15,
+            Self::Shooting => 16,
+            Self::Inhaling => 17,
+        }
+    }
     /// The pose the network id (`Pose.id`) names; an unknown id is standing
     /// (`ByIdMap`'s out-of-bounds strategy).
     pub fn from_id(id: i32) -> Self {

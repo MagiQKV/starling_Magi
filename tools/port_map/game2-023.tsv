@@ -72,31 +72,31 @@ MapItemSavedData.addClientSideDecorations	port	crates/sunrise-client-gameplay/sr
 MapItemSavedData.HoldingPlayer.createPatch	port	crates/sunrise-gameplay-common/src/game/blocks/maps/data.rs::MapData::update_packet	the dirty rectangle is copied into the patch
 MapItemSavedData.HoldingPlayer.markColorsDirty	inline	crates/sunrise-gameplay-common/src/game/blocks/maps/data.rs::MapData::update_color	the holder dirty rectangle is widened in update_color
 MapItemSavedData.MapPatch.applyToMap	port	crates/sunrise-client-gameplay/src/game/blocks/maps/mod_client.rs::Game::remote_map_item_data	the patch loop writes each colour through update_color
-LootContext.createVisitedEntry	inline	crates/sunrise-world/src/loot.rs::Context::table_raw	gap: minor: only the loot-table cycle guard (visited list); predicates and modifiers are not tracked
-LootContext.EntityTarget.getByName	port	crates/sunrise-world/src/loot.rs::Context::target	-
-LootPool.addRandomItems	inline	crates/sunrise-world/src/loot.rs::Context::table_raw	pool condition, bonus rolls, the rolls loop and the pool modifier are in table_raw
+LootContext.createVisitedEntry	inline	crates/sunrise-world/src/loot/visit.rs::enter_table	tables, predicates, modifiers and number providers each enter a visit stack that refuses a cycle
+LootContext.EntityTarget.getByName	port	crates/sunrise-world/src/loot/conditions.rs::target_facts	-
+LootPool.addRandomItems	inline	crates/sunrise-world/src/loot/pool.rs::roll_pool	pool condition, bonus rolls, the rolls loop and the pool modifier are in roll_pool
 LootPool.validate	skip:data	-	validation of references in datagen tables
 LootPool.Builder.addAll	skip:java	-	builder
 LootPool.Builder.build	skip:java	-	builder
 LootTable.validate	skip:data	-	validation of references in datagen tables
-LootTable.getAvailableSlots	inline	crates/sunrise-world/src/loot/fill.rs::LootData::fill_with	gap: minor: every slot index is shuffled, not only the empty ones; the callers fill empty containers
+LootTable.getAvailableSlots	inline	crates/sunrise-gameplay-common/src/game/world/container_loot_level.rs::place_fill	the empty slots are listed and shuffled, then the split stacks fill them
 LootTable.Builder.build	skip:java	-	builder
 LootItem.lootTableItem	skip:java	-	builder factory for a loot entry
 LootPoolEntryContainer.commonFields	skip:java	-	codec field group
 LootPoolEntryContainer.validate	skip:data	-	validation of references in datagen tables
-LootPoolEntryContainer.adjustOutput	inline	crates/sunrise-world/src/loot.rs::Context::create	the entry modifier is applied to each created stack
-LootPoolEntryContainer.canRun	inline	crates/sunrise-world/src/loot.rs::Context::expand	the entry condition check is the first step of expand
+LootPoolEntryContainer.adjustOutput	inline	crates/sunrise-world/src/loot/pool.rs::create	the entry modifier is applied to each created stack
+LootPoolEntryContainer.canRun	inline	crates/sunrise-world/src/loot/pool.rs::expand_into	the entry condition check is the first step of expand_into
 LootPoolEntryContainer.Builder.otherwise	skip:java	-	builder
 LootPoolEntryContainer.Builder.append	skip:java	-	builder, no vanilla caller
 LootPoolEntryContainer.Builder.then	skip:java	-	builder, no vanilla caller
-entries/TagEntry.addExpandedEntries	port	crates/sunrise-world/src/loot.rs::Context::expand	one choice per tag member when expand is set
+entries/TagEntry.addExpandedEntries	port	crates/sunrise-world/src/loot/pool.rs::member_rows	one choice per tag member when expand is set
 entries/TagEntry.tagContents	skip:java	-	builder
 entries/TagEntry.expandTag	skip:java	-	builder
-EnchantRandomlyFunction.run	inline	crates/sunrise-items/src/items.rs::LootContext::modifiers	gap: minor: no ADDITIONAL_TRADE_COST component when includeAdditionalCostComponent is set
-EnchantRandomlyFunction.enchantItem	inline	crates/sunrise-items/src/items.rs::LootContext::modifiers	gap: minor: book conversion, level roll and enchant are inline; no ADDITIONAL_TRADE_COST component
+EnchantRandomlyFunction.run	inline	crates/sunrise-world/src/loot/functions/enchant.rs::apply	gap: minor: no ADDITIONAL_TRADE_COST component when includeAdditionalCostComponent is set
+EnchantRandomlyFunction.enchantItem	inline	crates/sunrise-world/src/loot/functions/enchant.rs::apply	gap: minor: book conversion, level roll and enchant are inline; no ADDITIONAL_TRADE_COST component
 EnchantRandomlyFunction.Builder.withEnchantment	skip:java	-	builder
 EnchantRandomlyFunction.Builder.build	skip:java	-	builder
-EnchantWithLevelsFunction.run	inline	crates/sunrise-items/src/items.rs::LootContext::modifiers	gap: minor: no ADDITIONAL_TRADE_COST component when the parameter is present
+EnchantWithLevelsFunction.run	inline	crates/sunrise-world/src/loot/functions/enchant.rs::apply	gap: minor: no ADDITIONAL_TRADE_COST component when the parameter is present
 EnchantWithLevelsFunction.Builder.withOptions	skip:java	-	builder
 EnchantWithLevelsFunction.Builder.build	skip:java	-	builder
 ExplorationMapFunction.claimStructureAt	missing	-	minor: no structure reference is added for the explored structure when the map is filled; Sunrise keeps chunk references only (vanillagen.rs)

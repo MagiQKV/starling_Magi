@@ -70,7 +70,8 @@ fn datapack_game_reload_delivers_only_successful_generations_and_disconnects_ref
         vec![ModEntry::new("registry_test", Box::new(Synced))].into(),
         || {
             with_game(|game| {
-                game.load_world(request(root)).unwrap();
+                game.with_turn(|game, lp| {
+                game.load_world(lp, request(root)).unwrap();
                 let offer = datapack_net::offer()
                     .unwrap()
                     .expect("synchronized registry offer required");
@@ -91,14 +92,14 @@ fn datapack_game_reload_delivers_only_successful_generations_and_disconnects_ref
                     Some(&DatapackValue::Int(7))
                 );
                 let rx = sunrise_gameplay::game::server_side::lan::world_spawn_sync_tests::host_for(
-                    game,
+                    game, lp,
                 );
                 game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
                     g.brand = "sunrise".into();
                     g.sender.datapack_offer = Some(offer.into());
                 });
                 write(&entry, r#"{"power":9}"#);
-                assert!(game.run_command("reload"));
+                assert!(game.run_command(lp, "reload"));
                 assert!(
                     apply_packets(&rx, &mut datapacks) > 0,
                     "the coordinator must send its committed set"
@@ -112,7 +113,7 @@ fn datapack_game_reload_delivers_only_successful_generations_and_disconnects_ref
                     Some(&DatapackValue::Int(9))
                 );
                 write(&entry, "{broken");
-                assert!(!game.run_command("reload"));
+                assert!(!game.run_command(lp, "reload"));
                 assert_eq!(
                     apply_packets(&rx, &mut datapacks),
                     0,
@@ -135,8 +136,9 @@ fn datapack_game_reload_delivers_only_successful_generations_and_disconnects_ref
                     .guests
                     .update(0, |g| g.sender.datapack_offer = Some(Arc::from([255_u8])));
                 write(&entry, r#"{"power":11}"#);
-                assert!(game.run_command("reload"));
+                assert!(game.run_command(lp, "reload"));
                 assert!(rx.try_iter().any(|out| matches!(out, Out::Disconnect(sunrise_core::nbt::Tag::String(reason)) if String::from_utf16_lossy(&reason.0).contains("registries are unreadable"))));
+            });
             });
         },
     );

@@ -108,7 +108,7 @@ Paths in the table are relative to each crate's `src/`.
   Use `is_logical_server()` or `is_dedicated_server()` for role-specific behaviour. The integrated server
   can also set `options.dedicated`. On the client, `remote` tracks the connection independently of the role.
 - Server `game/network/lan_actions/turns_server.rs` runs a guest's packet or tick through `guest_turn`,
-  putting that guest's player state in place and restoring the previous state at exit. `with_guest_swap`
+  putting that guest's player state in place and restoring the previous state at exit. `with_player_swap`
   is the command and fixture entry point. `game/world/levels.rs` selects the active dimension and parks
   the other levels. The block log, level events and entity tracker propagate results to each client.
 
@@ -140,7 +140,7 @@ python3 tools/parity.py dedicated_server server_entities server_player_damage
 | Command state and chat UI | Common `game/interface/chat_common.rs` (`WorldCommandState`); Client `game/interface/chat.rs` (`ChatUiState`). |
 | Block entity render and tick state | Render `block_entity_anim.rs` (`BlockEntityAnims`); Level `block_entity_ticks.rs` (including `gateway_servers` and `conduit_servers`). Look up re-exports in Shell `client_lib.rs`. |
 | `HostSide` selection and `ExecutionRole` | Common `game/runtime/execution_role.rs` and `execution_role.rs`; each side implements `host_side` in its side module. |
-| Packet enums and `EntityLists` | `packet_enum!` in `crates/sunrise-protocol/src/packets/`; `EntityLists` is declared inside a macro in Common `game/entities/entity_types.rs`. |
+| Packet enums, `EntityStore` and `LevelBodies` | `packet_enum!` in `crates/sunrise-protocol/src/packets/`; `EntityStore` (identity, position, riding) in `crates/sunrise-sim/src/store/entity_store.rs`; `LevelBodies`, one typed column per family keyed by the store's `EntityKey`, is declared inside the `level_bodies!` macro in Common `game/entities/resident_state.rs`. |
 | Engine UI and extension hooks | [UI kit](ui-kit.md) for internal UI and `crates/sunrise-hooks/src/` for platform extensions. Mod UI lives in `crates/sunrise-mod-vocab/src/client/` and `crates/sunrise-mod-vocab/src/host/`. |
 
 ## Moving or renaming code

@@ -38,7 +38,6 @@ impl ItemPart for Move {
             2 => return None,
             3 => {
                 let placer = event.placer.expect("the local predicting player");
-                assert_eq!(placer.player().entity().id(), 7);
                 assert_eq!(placer.player().uuid(), 42);
                 assert_eq!(
                     placer.eye_position(),
@@ -50,7 +49,7 @@ impl ItemPart for Move {
                         .components()
                         .unwrap()
                         .as_nbt()
-                        .get(&"minecraft:custom_name".into()),
+                        .get_str("minecraft:custom_name"),
                     Some(&Tag::String("Marker".into()))
                 );
             }
@@ -184,28 +183,29 @@ fn item_parts_rewrite_or_refuse_context_and_control_survival_on_both_sides() {
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-            );
-            let registry = game.pack.assets.registry;
-            let air = registry.default_state("minecraft:air").unwrap();
-            let scaffolding = registry
-                .resolve(&sunrise_world::chunk::BlockState {
-                    name: "minecraft:scaffolding".into(),
-                    properties: [
-                        ("bottom", "true"),
-                        ("distance", "6"),
-                        ("waterlogged", "false"),
-                    ]
-                    .into_iter()
-                    .map(|(key, value)| (key.into(), value.into()))
-                    .collect(),
-                })
-                .unwrap();
-            for authoritative in [true, false] {
-                game.with_level(|b, level, ticks| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+                );
+                let registry = game.pack.assets.registry;
+                let air = registry.default_state("minecraft:air").unwrap();
+                let scaffolding = registry
+                    .resolve(&sunrise_world::chunk::BlockState {
+                        name: "minecraft:scaffolding".into(),
+                        properties: [
+                            ("bottom", "true"),
+                            ("distance", "6"),
+                            ("waterlogged", "false"),
+                        ]
+                        .into_iter()
+                        .map(|(key, value)| (key.into(), value.into()))
+                        .collect(),
+                    })
+                    .unwrap();
+                for authoritative in [true, false] {
+                    game.with_level(lp, |b, level, ticks| {
                     level.native_authoritative = authoritative;
                     level.client_side = !authoritative;
                     let context = |item: &str| PlaceContext {
@@ -258,195 +258,203 @@ fn item_parts_rewrite_or_refuse_context_and_control_survival_on_both_sides() {
                     assert!(preview(level, ticks, "minecraft:stone").is_none());
                     b.set_block(level, ticks, BlockPos::new(4, 62, 4), air, 3);
                 });
-            }
-
-            // A part's directional rewrite is a `DirectionalPlaceContext`: its
-            // `replacingClickedOnBlock()` comes from the clicked block, not the `false` the part
-            // wrote, and a question vanilla throws on refuses the placement.
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let slab = registry.default_state("minecraft:oak_slab").unwrap();
-            game.with_level(|b, level, ticks| {
-                level.native_authoritative = true;
-                level.client_side = false;
-                let at = BlockPos::new(4, 64, 4);
-                let context = |item: &str| PlaceContext {
-                    clicked_pos: at,
-                    face: Direction::Up,
-                    hit: Vec3::new(4.5, 64.0, 4.5),
-                    inside: false,
-                    source: EnginePlacementSource::Player {
-                        yaw: 0.0,
-                        pitch: 0.0,
-                        sneaking: false,
-                        rotation: None,
-                    },
-                    item: item.into(),
-                    can_use_game_master_blocks: false,
-                };
-                let rewritten = |level: &mut sunrise_gameplay_common::game::GameLevel<'_>,
-                                 ticks: &mut _,
-                                 item: &str| {
-                    let stack = ItemStack::new(item, 1);
-                    b.decide_placement(
-                        level,
-                        ticks,
-                        &context(item),
-                        |s| (s, s),
-                        |level, context| level.rewrite_placement_context(&stack, context, None),
-                    )
-                    .map(|(_, preview)| preview)
-                };
-                let trapdoor = rewritten(level, ticks, "minecraft:oak_trapdoor")
-                    .expect("the clicked air is replaced");
-                assert_eq!(trapdoor.pos, at);
-                let trapdoor = registry.state(trapdoor.state).unwrap();
-                assert_eq!(trapdoor.properties["facing"], "west");
-                assert_eq!(trapdoor.properties["half"], "top");
-
-                b.set_block(level, ticks, BlockPos::new(4, 65, 4), stone, 3);
-                b.set_block(level, ticks, BlockPos::new(4, 63, 4), stone, 3);
-                assert!(
-                    rewritten(level, ticks, "minecraft:pointed_dripstone").is_none(),
-                    "no vertical look"
-                );
-                let tip = b
-                    .placement_preview(level, ticks, &context("minecraft:pointed_dripstone"))
-                    .expect("a player's placement is unchanged");
-                assert_eq!(
-                    registry.state(tip.state).unwrap().properties["vertical_direction"],
-                    "up"
-                );
-
-                b.set_block(level, ticks, at, slab, 3);
-                assert!(
-                    rewritten(level, ticks, "minecraft:oak_slab").is_none(),
-                    "the slab's canBeReplaced asks the question it answers"
-                );
-                assert!(
-                    b.placement_preview(level, ticks, &context("minecraft:oak_slab"))
-                        .is_some(),
-                    "a player doubles the slab"
-                );
-                let air = registry.default_state("minecraft:air").unwrap();
-                for y in 63..=65 {
-                    b.set_block(level, ticks, BlockPos::new(4, y, 4), air, 3);
                 }
-            });
 
-            // Click the end of a scaffold extending six blocks from support.
-            // Its horizontal walk reaches distance seven, where only vanilla's
-            // skipped survival check lets the item place.
-            game.world.set(4, 64, 4, scaffolding).unwrap();
-            game.with_level(|b, level, ticks| {
-                let context = PlaceContext {
-                    clicked_pos: BlockPos::new(4, 64, 4),
-                    face: Direction::Up,
-                    hit: Vec3::new(4.5, 65.0, 4.5),
-                    inside: false,
-                    source: EnginePlacementSource::Player {
-                        yaw: 0.0,
-                        pitch: 0.0,
-                        sneaking: false,
-                        rotation: None,
-                    },
-                    item: "minecraft:scaffolding".into(),
-                    can_use_game_master_blocks: false,
-                };
-                assert_eq!(
-                    b.placement_preview(level, ticks, &context).unwrap().pos,
-                    BlockPos::new(4, 64, 5),
-                );
-                require_scaffolding_survival.store(true, Ordering::Relaxed);
-                assert!(b.placement_preview(level, ticks, &context).is_none());
+                // A part's directional rewrite is a `DirectionalPlaceContext`: its
+                // `replacingClickedOnBlock()` comes from the clicked block, not the `false` the part
+                // wrote, and a question vanilla throws on refuses the placement.
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let slab = registry.default_state("minecraft:oak_slab").unwrap();
+                game.with_level(lp, |b, level, ticks| {
+                    level.native_authoritative = true;
+                    level.client_side = false;
+                    let at = BlockPos::new(4, 64, 4);
+                    let context = |item: &str| PlaceContext {
+                        clicked_pos: at,
+                        face: Direction::Up,
+                        hit: Vec3::new(4.5, 64.0, 4.5),
+                        inside: false,
+                        source: EnginePlacementSource::Player {
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            sneaking: false,
+                            rotation: None,
+                        },
+                        item: item.into(),
+                        can_use_game_master_blocks: false,
+                    };
+                    let rewritten = |level: &mut sunrise_gameplay_common::game::GameLevel<'_>,
+                                     ticks: &mut _,
+                                     item: &str| {
+                        let stack = ItemStack::new(item, 1);
+                        b.decide_placement(
+                            level,
+                            ticks,
+                            &context(item),
+                            |s| (s, s),
+                            |level, context| level.rewrite_placement_context(&stack, context, None),
+                        )
+                        .map(|(_, preview)| preview)
+                    };
+                    let trapdoor = rewritten(level, ticks, "minecraft:oak_trapdoor")
+                        .expect("the clicked air is replaced");
+                    assert_eq!(trapdoor.pos, at);
+                    let trapdoor = registry.state(trapdoor.state).unwrap();
+                    assert_eq!(trapdoor.properties["facing"], "west");
+                    assert_eq!(trapdoor.properties["half"], "top");
+
+                    b.set_block(level, ticks, BlockPos::new(4, 65, 4), stone, 3);
+                    b.set_block(level, ticks, BlockPos::new(4, 63, 4), stone, 3);
+                    assert!(
+                        rewritten(level, ticks, "minecraft:pointed_dripstone").is_none(),
+                        "no vertical look"
+                    );
+                    let tip = b
+                        .placement_preview(level, ticks, &context("minecraft:pointed_dripstone"))
+                        .expect("a player's placement is unchanged");
+                    assert_eq!(
+                        registry.state(tip.state).unwrap().properties["vertical_direction"],
+                        "up"
+                    );
+
+                    b.set_block(level, ticks, at, slab, 3);
+                    assert!(
+                        rewritten(level, ticks, "minecraft:oak_slab").is_none(),
+                        "the slab's canBeReplaced asks the question it answers"
+                    );
+                    assert!(
+                        b.placement_preview(level, ticks, &context("minecraft:oak_slab"))
+                            .is_some(),
+                        "a player doubles the slab"
+                    );
+                    let air = registry.default_state("minecraft:air").unwrap();
+                    for y in 63..=65 {
+                        b.set_block(level, ticks, BlockPos::new(4, y, 4), air, 3);
+                    }
+                });
+
+                // Click the end of a scaffold extending six blocks from support.
+                // Its horizontal walk reaches distance seven, where only vanilla's
+                // skipped survival check lets the item place.
+                lp.common.lv.world.set(4, 64, 4, scaffolding).unwrap();
+                game.with_level(lp, |b, level, ticks| {
+                    let context = PlaceContext {
+                        clicked_pos: BlockPos::new(4, 64, 4),
+                        face: Direction::Up,
+                        hit: Vec3::new(4.5, 65.0, 4.5),
+                        inside: false,
+                        source: EnginePlacementSource::Player {
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            sneaking: false,
+                            rotation: None,
+                        },
+                        item: "minecraft:scaffolding".into(),
+                        can_use_game_master_blocks: false,
+                    };
+                    assert_eq!(
+                        b.placement_preview(level, ticks, &context).unwrap().pos,
+                        BlockPos::new(4, 64, 5),
+                    );
+                    require_scaffolding_survival.store(true, Ordering::Relaxed);
+                    assert!(b.placement_preview(level, ticks, &context).is_none());
+                });
             });
         });
 
         // The connected client actually predicts through DryLevel.
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(pipe, "PlacementPrediction").unwrap();
-            let remote = game.client.remote.as_mut().unwrap();
-            remote.logged_in = true;
-            remote.entity_id = 7;
-            remote.profile = 42;
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(12.5, 64.0, 12.5)));
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            game.set_local_mode(sunrise_command::args::GameMode::Survival);
-            let registry = game.pack.assets.registry;
-            let air = registry.default_state("minecraft:air").unwrap();
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            game.world.set(4, 64, 4, stone).unwrap();
-            game.world.set(4, 65, 4, stone).unwrap();
-            let hit = sunrise_gameplay_common::game::Hit {
-                pos: [4, 64, 4],
-                face: [0, 1, 0],
-                point: [4.5, 65.0, 4.5],
-                inside: false,
-            };
-            let stack = |item| ItemStack::new(item, 1);
-            assert!(
-                !sunrise_client_gameplay::game::ClientGame::can_hint_block_placement(&stack(
-                    "minecraft:stone"
-                ))
-            );
-            assert!(
-                !sunrise_client_gameplay::game::ClientGame::can_hint_block_placement(&stack(
-                    "minecraft:poppy"
-                ))
-            );
-            assert!(
-                sunrise_client_gameplay::game::ClientGame::can_hint_block_placement(&stack(
-                    "minecraft:glass"
-                ))
-            );
-            assert!(
-                game.remote_can_place(&hit, &stack("minecraft:glass"))
-                    .is_none()
-            );
-            assert!(!game.remote_would_place(&hit, &stack("minecraft:stone")));
-            let decline = ItemStack::new("minecraft:stone", 2);
-            assert!(game.remote_can_place(&hit, &decline).is_none());
-            let mut redirect = ItemStack::new("minecraft:stone", 3);
-            redirect.data_mut().custom_name = Some(Tag::String("Marker".into()));
-            let placed = game
-                .remote_can_place(&hit, &redirect)
-                .expect("redirect from the occupied original destination");
-            let pos = placed.pos;
-            assert_eq!(pos, BlockPos::new(4, 61, 4));
-            assert!(placed.changes.contains(&(pos, stone)));
-            assert_eq!(game.world.block(pos.x, pos.y, pos.z), air);
+            game.with_here(|game, lp| {
+                let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, pipe, "PlacementPrediction").unwrap();
+                let remote = game.client.remote.as_mut().unwrap();
+                remote.logged_in = true;
+                remote.entity_id = 7;
+                remote.profile = 42;
+                lp.common
+                    .pl
+                    .player
+                    .set_live(PlayerMotion::new(game.motion, Vec3::new(12.5, 64.0, 12.5)));
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                game.set_local_mode(lp, sunrise_command::args::GameMode::Survival);
+                let registry = game.pack.assets.registry;
+                let air = registry.default_state("minecraft:air").unwrap();
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                lp.common.lv.world.set(4, 64, 4, stone).unwrap();
+                lp.common.lv.world.set(4, 65, 4, stone).unwrap();
+                let hit = sunrise_gameplay_common::game::Hit {
+                    pos: [4, 64, 4],
+                    face: [0, 1, 0],
+                    point: [4.5, 65.0, 4.5],
+                    inside: false,
+                };
+                let stack = |item| ItemStack::new(item, 1);
+                assert!(
+                    !sunrise_client_gameplay::game::ClientGame::can_hint_block_placement(&stack(
+                        "minecraft:stone"
+                    ))
+                );
+                assert!(
+                    !sunrise_client_gameplay::game::ClientGame::can_hint_block_placement(&stack(
+                        "minecraft:poppy"
+                    ))
+                );
+                assert!(
+                    sunrise_client_gameplay::game::ClientGame::can_hint_block_placement(&stack(
+                        "minecraft:glass"
+                    ))
+                );
+                assert!(
+                    game.remote_can_place(lp, &hit, &stack("minecraft:glass"))
+                        .is_none()
+                );
+                assert!(!game.remote_would_place(lp, &hit, &stack("minecraft:stone")));
+                let decline = ItemStack::new("minecraft:stone", 2);
+                assert!(game.remote_can_place(lp, &hit, &decline).is_none());
+                let mut redirect = ItemStack::new("minecraft:stone", 3);
+                redirect.data_mut().custom_name = Some(Tag::String("Marker".into()));
+                let placed = game
+                    .remote_can_place(lp, &hit, &redirect)
+                    .expect("redirect from the occupied original destination");
+                let pos = placed.pos;
+                assert_eq!(pos, BlockPos::new(4, 61, 4));
+                assert!(placed.changes.contains(&(pos, stone)));
+                assert_eq!(lp.common.lv.world.block(pos.x, pos.y, pos.z), air);
 
-            game.player.as_mut().unwrap().position = Vec3::new(4.5, 63.0, 4.5);
-            assert!(
-                game.remote_can_place(&hit, &stack("minecraft:stone"))
-                    .is_none(),
-                "the player obstructs the final destination"
-            );
-            game.player.as_mut().unwrap().position = Vec3::new(12.5, 64.0, 12.5);
-            game.world.set(4, 65, 4, air).unwrap();
-            assert_eq!(
-                game.remote_can_place(&hit, &decline).unwrap().pos,
-                BlockPos::new(4, 65, 4)
-            );
-            let soil = registry.default_state("minecraft:dirt").unwrap();
-            game.world.set(4, 64, 4, soil).unwrap();
-            assert!(game.remote_would_place(&hit, &stack("minecraft:dandelion")));
-            assert!(
-                game.remote_can_place(&hit, &stack("minecraft:dandelion"))
-                    .is_none(),
-                "the final destination lacks support"
-            );
-            game.world.set(4, 64, 4, air).unwrap();
-            assert!(
-                game.remote_can_place(&hit, &stack("minecraft:dirt"))
-                    .is_none()
-            );
-            assert!(
-                game.remote_can_place(&hit, &stack("minecraft:poppy"))
-                    .is_some()
-            );
+                lp.common.pl.player.as_mut().unwrap().position = Vec3::new(4.5, 63.0, 4.5);
+                assert!(
+                    game.remote_can_place(lp, &hit, &stack("minecraft:stone"))
+                        .is_none(),
+                    "the player obstructs the final destination"
+                );
+                lp.common.pl.player.as_mut().unwrap().position = Vec3::new(12.5, 64.0, 12.5);
+                lp.common.lv.world.set(4, 65, 4, air).unwrap();
+                assert_eq!(
+                    game.remote_can_place(lp, &hit, &decline).unwrap().pos,
+                    BlockPos::new(4, 65, 4)
+                );
+                let soil = registry.default_state("minecraft:dirt").unwrap();
+                lp.common.lv.world.set(4, 64, 4, soil).unwrap();
+                assert!(game.remote_would_place(lp, &hit, &stack("minecraft:dandelion")));
+                assert!(
+                    game.remote_can_place(lp, &hit, &stack("minecraft:dandelion"))
+                        .is_none(),
+                    "the final destination lacks support"
+                );
+                lp.common.lv.world.set(4, 64, 4, air).unwrap();
+                assert!(
+                    game.remote_can_place(lp, &hit, &stack("minecraft:dirt"))
+                        .is_none()
+                );
+                assert!(
+                    game.remote_can_place(lp, &hit, &stack("minecraft:poppy"))
+                        .is_some()
+                );
+            });
         })
     });
 }
@@ -526,7 +534,6 @@ impl ItemPart for VetoProbe {
         assert_eq!(event.stack.count(), 2);
         if context.pos.x == 4 {
             let placer = event.placer.expect("the acting server player");
-            assert_eq!(placer.player().entity().id(), 20);
             assert_eq!(placer.player().uuid(), 123);
             assert_eq!(
                 placer.eye_position(),

@@ -54,8 +54,11 @@ the damage source built as `EntityRef::hurt` builds it from a type id and its tw
 vanilla, requirements are checked on the level's random and values applied on the victim's own;
 the read runs on a copy of each, so neither stream moves, and it never equips the stack. The
 victim's, attacker's and direct entity's fall distance and flying state are read as an attack
-reads them. It is server only: a client, a stale victim, an unknown item, an unregistered damage
-type, or a victim, `direct` or `causing` in another level than the one in place returns `None`.
+reads them. It is server only: a client, an unknown item, an unregistered damage type, a stale
+victim, a victim, `direct` or `causing` in another level than the one in place, and a victim the
+server keeps no `Entity.random` for (an experience orb, a general row) all return `None` — the
+level's random is never borrowed for a victim whose own the server does not store. A stale `direct`
+or `causing` counts as absent, as in `EntityRef::hurt`.
 `hurt_and_break` remains the durability write."#]
     fn item_components_note4();
 }

@@ -387,7 +387,10 @@ impl Renderer {
         // Never beside compact records: no per-section pack draw reads them
         // (`follow_packed_layout`).
         // With each quad's block id under the running pack's `block.properties`.
-        let ids = self.pack_block_ids.as_deref().map_or(&[][..], |ids| &ids.0);
+        let ids = self
+            .pack_block_ids
+            .as_deref()
+            .map_or(&[][..], |ids| &*ids.0);
         let mut normal_bytes = 0;
         if !packed {
             let uploads = &mut self.section_uploads;
@@ -1021,6 +1024,23 @@ impl Renderer {
             self.sections.set_sections(layout.sections() as i32);
         }
     }
+    pub fn follow_shader_pack_layout(&mut self) -> bool {
+        let previous = self.shader_pack_section_layout();
+        self.follow_arena_layout();
+        self.follow_translucent_layout();
+        self.follow_packed_layout();
+        let dropped = self.take_dropped_sections();
+        previous != self.shader_pack_section_layout() || dropped
+    }
+
+    pub fn shader_pack_section_layout(&self) -> (bool, bool, bool, bool) {
+        (
+            self.arena_storage,
+            self.arena.has_normals(),
+            self.translucent_arena.is_some(),
+            self.packed_quads,
+        )
+    }
     /// Lays the sections out as `translucent_split` says for the shader pack that
     /// runs, before a world frame draws them. A change drops every section and far
     /// tile, as a new renderer has none, and changes the sorted indices' arena with
@@ -1098,12 +1118,11 @@ impl Renderer {
     /// (`poll_shader_pack`) will draw from the game's sections (`PackLoading::draws_of`); `None`
     /// with none. The layouts the sections are in (`follow_arena_layout`,
     /// `follow_translucent_layout`, `follow_packed_layout`) take such a pack as present, drawing
-    /// that, with its terrain drawn as `pack_terrain_inputs` decided for it: the frames drawn
+    /// that, with its terrain drawn as `apply_prepared_shader_pack` decided for it: the frames drawn
     /// meanwhile keep the layout it will draw in rather than drop the sections for the frames
     /// without it and again once it runs.
     pub(super) fn pack_pending(&self) -> Option<PackDraws> {
-        // Starling: what the pack draws once its build thread has translated it.
-        (self.pack_loading.as_ref()).map(|l| l.draws.get().copied().unwrap_or_default())
+        self.pack_loading.as_ref().map(|l| l.draws)
     }
     /// Whether a `shaders/` pack, running or being built (`pack_pending`), has programs that
     /// draw the game's sections (`PackPost::draws_sections`): a pack with none, one of

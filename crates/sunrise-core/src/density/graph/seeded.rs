@@ -19,7 +19,7 @@ enum Factory {
 pub(super) struct SeededContext {
     seed: i64,
     factory: Factory,
-    instances: Mutex<HashMap<NoiseId, Arc<dyn Noise>>>,
+    instances: Mutex<FxHashMap<NoiseId, Arc<dyn Noise>>>, // LOOKUP
 }
 impl SeededContext {
     pub(super) fn end_islands(&self) -> Arc<dyn DensitySampler> {
@@ -34,7 +34,7 @@ impl SeededContext {
         Self {
             seed,
             factory,
-            instances: Mutex::new(HashMap::new()),
+            instances: Mutex::new(FxHashMap::default()),
         }
     }
     pub(super) fn noise(

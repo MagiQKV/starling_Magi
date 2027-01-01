@@ -9,7 +9,8 @@ use super::{
 use crate::wire::{Reader, Wire, WireError, WireSchema, Writer};
 use crate::{
     ChunkRef, ClientHost, EntityReadError, EntityRef, LevelReadError, LevelRef,
-    PAYLOAD_DECODE_BUDGET, PlayerRef, ServerHost, decode_payload, encode_payload, payload_schema,
+    PAYLOAD_DECODE_BUDGET, PlayerBodyRef, PlayerRef, ServerHost, decode_payload, encode_payload,
+    payload_schema,
 };
 use core::ops::ControlFlow;
 use std::{marker::PhantomData, sync::Arc};
@@ -347,10 +348,13 @@ pub(super) fn collect_near(
     let radius_squared = radius * radius;
     match level.visit_online_players(host, &mut |player| {
         if Some(player) != except
-            && player.entity().position(host).is_some_and(|at| {
-                let [dx, dy, dz] = [at[0] - pos[0], at[1] - pos[1], at[2] - pos[2]];
-                dx * dx + dy * dy + dz * dz < radius_squared
-            })
+            && player
+                .body(host)
+                .and_then(|body| body.entity().position(host))
+                .is_some_and(|at| {
+                    let [dx, dy, dz] = [at[0] - pos[0], at[1] - pos[1], at[2] - pos[2]];
+                    dx * dx + dy * dy + dz * dz < radius_squared
+                })
         {
             near.push(player);
         }
@@ -395,7 +399,7 @@ pub(super) fn collect_tracking_entity(
             .players()
             .server_players()
             .into_iter()
-            .find(|player| player.entity() == entity);
+            .find(|player| player.body(host).map(PlayerBodyRef::entity) == Some(entity));
         if let Some(own) = own.filter(|player| !players.contains(player)) {
             players.push(own);
         }

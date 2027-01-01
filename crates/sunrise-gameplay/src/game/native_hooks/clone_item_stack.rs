@@ -10,6 +10,7 @@ impl crate::game::ServerGame<'_> {
     #[inline(always)]
     pub(in crate::game) fn native_clone_item_stack(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         dimension: LevelDimension,
         pos: BlockPos,
         state: BlockStateId,
@@ -18,6 +19,15 @@ impl crate::game::ServerGame<'_> {
         stack: &mut Option<ItemStack>,
     ) {
         let block = &self.common.res.facts().get(state).name;
-        self.fire_clone_item_stack(dimension, pos, block, state, include_data, player, stack);
+        self.fire_clone_item_stack(
+            lp,
+            dimension,
+            pos,
+            block,
+            state,
+            include_data,
+            player,
+            stack,
+        );
     }
 }

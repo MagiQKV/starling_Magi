@@ -44,22 +44,34 @@ fn game(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    game.set_allow_commands(true);
-    // A loaded chunk whose block tick queue is registered.
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.block_ticks
-        .add_empty_chunk(ChunkPos::new(0, 0))
-        .unwrap();
-    assert!(game.run_command("fill 0 99 0 15 99 15 stone"));
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        // A loaded chunk whose block tick queue is registered.
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
+    });
     game
 }
 
 /// The block ticks queued at `pos`: (block, trigger tick).
-fn ticks_at(game: &sunrise_gameplay::game::ServerGame<'_>, pos: BlockPos) -> Vec<(u32, i64)> {
-    game.block_ticks
+fn ticks_at(
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    pos: BlockPos,
+) -> Vec<(u32, i64)> {
+    lp.common
+        .lv
+        .block_ticks
         .blocks
         .chunk(ChunkPos::new(0, 0))
         .unwrap()
@@ -76,29 +88,38 @@ fn a_strict_clone_copies_the_pending_block_ticks_of_its_source() {
     let mut game_resources = None;
     let mut game = game(&mut game_resources);
     let source = BlockPos::new(1, 101, 1);
-    assert!(game.run_command("setblock 1 101 1 sand"));
-    let pending = ticks_at(&game, source);
-    assert_eq!(pending.len(), 1, "the placed sand's fall is queued");
-    // Strict: the clone places the sand without its own tick.
-    assert!(game.run_command("clone 1 101 1 1 101 1 3 101 1 strict replace"));
-    assert_eq!(
-        ticks_at(&game, BlockPos::new(3, 101, 1)),
-        pending,
-        "copied as it was"
-    );
-    assert_eq!(ticks_at(&game, source), pending, "the source keeps its own");
-    // Filtered: the sand's tick comes with it, the dirt below has none.
-    assert!(game.run_command("setblock 5 100 1 dirt"));
-    assert!(game.run_command("setblock 5 101 1 sand"));
-    let pending = ticks_at(&game, BlockPos::new(5, 101, 1));
-    assert!(game.run_command("clone 5 100 1 5 101 1 7 100 1 strict filtered minecraft:sand"));
-    assert_eq!(ticks_at(&game, BlockPos::new(7, 101, 1)), pending);
-    assert_eq!(ticks_at(&game, BlockPos::new(7, 100, 1)), vec![]);
-    // Move: the copy is made after the source was cleared.
-    assert!(game.run_command("setblock 9 101 1 sand"));
-    let pending = ticks_at(&game, BlockPos::new(9, 101, 1));
-    assert!(game.run_command("clone 9 101 1 9 101 1 11 101 1 strict replace move"));
-    assert_eq!(ticks_at(&game, BlockPos::new(11, 101, 1)), pending);
+    game.with_turn(|game, lp| {
+        assert!(game.run_command(lp, "setblock 1 101 1 sand"));
+        let pending = ticks_at(game, lp, source);
+        assert_eq!(pending.len(), 1, "the placed sand's fall is queued");
+        // Strict: the clone places the sand without its own tick.
+        assert!(game.run_command(lp, "clone 1 101 1 1 101 1 3 101 1 strict replace"));
+        assert_eq!(
+            ticks_at(game, lp, BlockPos::new(3, 101, 1)),
+            pending,
+            "copied as it was"
+        );
+        assert_eq!(
+            ticks_at(game, lp, source),
+            pending,
+            "the source keeps its own"
+        );
+        // Filtered: the sand's tick comes with it, the dirt below has none.
+        assert!(game.run_command(lp, "setblock 5 100 1 dirt"));
+        assert!(game.run_command(lp, "setblock 5 101 1 sand"));
+        let pending = ticks_at(game, lp, BlockPos::new(5, 101, 1));
+        assert!(game.run_command(
+            lp,
+            "clone 5 100 1 5 101 1 7 100 1 strict filtered minecraft:sand"
+        ));
+        assert_eq!(ticks_at(game, lp, BlockPos::new(7, 101, 1)), pending);
+        assert_eq!(ticks_at(game, lp, BlockPos::new(7, 100, 1)), vec![]);
+        // Move: the copy is made after the source was cleared.
+        assert!(game.run_command(lp, "setblock 9 101 1 sand"));
+        let pending = ticks_at(game, lp, BlockPos::new(9, 101, 1));
+        assert!(game.run_command(lp, "clone 9 101 1 9 101 1 11 101 1 strict replace move"));
+        assert_eq!(ticks_at(game, lp, BlockPos::new(11, 101, 1)), pending);
+    });
 }
 
 /// Added controls (after the baseline). A destination that already holds a
@@ -112,54 +133,60 @@ fn a_strict_clone_copies_the_pending_block_ticks_of_its_source() {
 fn copied_block_ticks_keep_order_priority_and_dedup() {
     let mut game_resources = None;
     let mut game = game(&mut game_resources);
-    let queued = |game: &sunrise_gameplay::game::ServerGame<'_>, pos: BlockPos| {
-        game.block_ticks
-            .blocks
-            .chunk(ChunkPos::new(0, 0))
-            .unwrap()
-            .queued()
+    game.with_turn(|game, lp| {
+        let queued = |_game: &sunrise_gameplay::game::ServerGame<'_>,
+                      lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                      pos: BlockPos| {
+            lp.common
+                .lv
+                .block_ticks
+                .blocks
+                .chunk(ChunkPos::new(0, 0))
+                .unwrap()
+                .queued()
+                .iter()
+                .filter(|t| t.pos == pos)
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        // The destination's own tick stays the only one.
+        assert!(game.run_command(lp, "setblock 7 101 5 sand"));
+        let own = queued(game, lp, BlockPos::new(7, 101, 5));
+        assert_eq!(own.len(), 1);
+        assert!(game.run_command(lp, "setblock 5 101 5 sand"));
+        assert!(game.run_command(lp, "clone 5 101 5 5 101 5 7 101 5 strict replace"));
+        assert_eq!(
+            queued(game, lp, BlockPos::new(7, 101, 5)),
+            own,
+            "kept, not doubled"
+        );
+        // Priority kept; ordered after what was queued before.
+        assert!(game.run_command(lp, "setblock 1 101 9 sand"));
+        let source = queued(game, lp, BlockPos::new(1, 101, 9))[0];
+        assert!(game.run_command(lp, "clone 1 101 9 1 101 9 3 101 9 strict replace"));
+        let copied = queued(game, lp, BlockPos::new(3, 101, 9));
+        assert_eq!(copied.len(), 1);
+        assert_eq!(
+            (copied[0].kind, copied[0].trigger_tick, copied[0].priority),
+            (source.kind, source.trigger_tick, source.priority)
+        );
+        assert!(copied[0].sub_tick_order > source.sub_tick_order);
+        // A clone that places nothing (a barrier) fails, its tick copied first.
+        assert!(game.run_command(lp, "setblock 9 101 9 sand"));
+        let pending = queued(game, lp, BlockPos::new(9, 101, 9));
+        assert!(game.run_command(lp, "setblock 9 101 9 barrier strict"));
+        assert_eq!(
+            queued(game, lp, BlockPos::new(9, 101, 9)),
+            pending,
+            "the tick stays"
+        );
+        assert!(!game.run_command(lp, "clone 9 101 9 9 101 9 11 101 9 strict replace"));
+        let moved: Vec<_> = queued(game, lp, BlockPos::new(11, 101, 9))
             .iter()
-            .filter(|t| t.pos == pos)
-            .copied()
-            .collect::<Vec<_>>()
-    };
-    // The destination's own tick stays the only one.
-    assert!(game.run_command("setblock 7 101 5 sand"));
-    let own = queued(&game, BlockPos::new(7, 101, 5));
-    assert_eq!(own.len(), 1);
-    assert!(game.run_command("setblock 5 101 5 sand"));
-    assert!(game.run_command("clone 5 101 5 5 101 5 7 101 5 strict replace"));
-    assert_eq!(
-        queued(&game, BlockPos::new(7, 101, 5)),
-        own,
-        "kept, not doubled"
-    );
-    // Priority kept; ordered after what was queued before.
-    assert!(game.run_command("setblock 1 101 9 sand"));
-    let source = queued(&game, BlockPos::new(1, 101, 9))[0];
-    assert!(game.run_command("clone 1 101 9 1 101 9 3 101 9 strict replace"));
-    let copied = queued(&game, BlockPos::new(3, 101, 9));
-    assert_eq!(copied.len(), 1);
-    assert_eq!(
-        (copied[0].kind, copied[0].trigger_tick, copied[0].priority),
-        (source.kind, source.trigger_tick, source.priority)
-    );
-    assert!(copied[0].sub_tick_order > source.sub_tick_order);
-    // A clone that places nothing (a barrier) fails, its tick copied first.
-    assert!(game.run_command("setblock 9 101 9 sand"));
-    let pending = queued(&game, BlockPos::new(9, 101, 9));
-    assert!(game.run_command("setblock 9 101 9 barrier strict"));
-    assert_eq!(
-        queued(&game, BlockPos::new(9, 101, 9)),
-        pending,
-        "the tick stays"
-    );
-    assert!(!game.run_command("clone 9 101 9 9 101 9 11 101 9 strict replace"));
-    let moved: Vec<_> = queued(&game, BlockPos::new(11, 101, 9))
-        .iter()
-        .map(|t| (t.kind, t.trigger_tick))
-        .collect();
-    assert_eq!(moved, vec![(pending[0].kind, pending[0].trigger_tick)]);
+            .map(|t| (t.kind, t.trigger_tick))
+            .collect();
+        assert_eq!(moved, vec![(pending[0].kind, pending[0].trigger_tick)]);
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

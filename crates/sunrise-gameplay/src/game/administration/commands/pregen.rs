@@ -47,6 +47,7 @@ impl PregenTask {
             "unknown".into()
         };
         Text::literal(format!(
+            // java-string: Sunrise-only /pregen text
             "Pregenerating {}: {} of {} chunks ({:.1}%), {rate:.1} chunks/s, {} left",
             self.dim.id(),
             p.done,
@@ -79,6 +80,7 @@ impl crate::game::ServerGame<'_> {
     /// The console and the player who started the task get the progress.
     pub(in crate::game::server_side) fn pregen_report(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         owner: Option<u32>,
         message: Text,
     ) {
@@ -95,7 +97,7 @@ impl crate::game::ServerGame<'_> {
                 }));
             }
         } else if !self.common.is_dedicated_server() {
-            self.server_system_message(message);
+            self.server_system_message(lp, message);
         }
     }
 }

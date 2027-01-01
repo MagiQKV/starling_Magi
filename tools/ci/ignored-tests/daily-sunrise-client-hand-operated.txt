@@ -1,0 +1,1 @@
+sunrise-client cut_layout::game::remote::tests::hand_operated_tests::every_cauldron_counts_as_hand_operated lib daily resources

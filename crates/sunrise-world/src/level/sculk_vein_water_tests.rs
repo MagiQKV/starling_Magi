@@ -7,7 +7,7 @@ use super::*;
 use crate::chunk::BlockState;
 use crate::level::data;
 use std::{collections::HashMap, sync::OnceLock};
-use sunrise_core::random::LegacyRandom;
+use sunrise_core::random::{LegacyRandom, LevelRandom};
 
 struct Fixture {
     registry: BlockRegistry,
@@ -33,7 +33,7 @@ fn fixture() -> &'static Fixture {
 struct Level {
     blocks: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     events: Vec<LevelEvent>,
 }
 impl crate::level::BlockEntityNeighbors for Level {}
@@ -47,7 +47,7 @@ impl LevelAccess for Level {
     fn is_loaded(&self, _pos: BlockPos) -> bool {
         true
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -69,7 +69,7 @@ impl World {
             level: Level {
                 blocks: HashMap::new(),
                 air: f.behaviours.air(),
-                random: LegacyRandom::new(42),
+                random: LevelRandom::for_level(LegacyRandom::new(42)),
                 events: Vec::new(),
             },
             ticks: Ticks::new(0),

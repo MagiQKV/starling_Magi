@@ -6,6 +6,7 @@
 pub mod arm_pose;
 pub mod biome;
 pub mod bounding_box;
+pub mod by_id;
 pub mod carving;
 pub mod character_names;
 pub mod color;
@@ -21,15 +22,19 @@ pub mod graph;
 pub mod identifier;
 pub mod java_character;
 pub mod java_float_parse;
-// The map's slab and table are the crate's only unsafe code; every block carries its SAFETY note.
+// The map's slab and table, and Perlin's AVX2 path, are the crate's only unsafe code.
 #[allow(unsafe_code)]
 pub mod java_hash_map;
 pub mod java_hash_set;
 pub mod java_number;
+pub mod java_string;
+pub mod java_uri;
 pub mod jmath;
 pub mod json_nbt;
 pub mod level_id;
 pub mod level_key;
+pub mod long_byte_open_map;
+pub mod long_open_set;
 pub mod md5;
 pub mod modified_utf8;
 pub mod mth;
@@ -46,6 +51,7 @@ pub mod prepared_test_support;
 pub mod profile;
 pub mod random;
 pub mod release;
+pub mod short_open_set;
 pub mod storage;
 pub mod text;
 pub mod tick_phase;

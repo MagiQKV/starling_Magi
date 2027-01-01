@@ -14,6 +14,7 @@ fn model(v: &VariantSet) -> Value {
         VariantSet::Weighted(entries) => {
             json!({"weighted":entries.iter().map(|(v,w)|json!([variant(v),w])).collect::<Vec<_>>()})
         }
+        VariantSet::Select(_) => json!({"select":true}),
     }
 }
 fn condition(v: &Condition) -> Value {

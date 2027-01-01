@@ -34,7 +34,7 @@ impl LevelAccess for ConnectionLevel {
     fn is_loaded(&self, pos: BlockPos) -> bool {
         self.inner.is_loaded(pos)
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         self.inner.random()
     }
     fn game_time(&self) -> i64 {

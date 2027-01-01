@@ -24,6 +24,7 @@ impl ClientGame<'_> {
     /// usual dispatch, with the same packet observations in their original order.
     pub fn route_connection_group_bundle(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         members: &[C],
         negotiated: bool,
     ) -> sunrise_gameplay_common::game::Result<bool> {
@@ -50,15 +51,15 @@ impl ClientGame<'_> {
                 if sections.is_empty() {
                     return Err(Error::new("connection groups: missing companion packet"));
                 }
-                self.observe_client_packet(first);
-                self.apply_connection_group_packet(first, &sections)?;
+                self.observe_client_packet(lp, first);
+                self.apply_connection_group_packet(lp, first, &sections)?;
                 for packet in rest {
-                    self.observe_client_packet(packet);
+                    self.observe_client_packet(lp, packet);
                 }
                 Ok(())
             })();
             if let Err(error) = result {
-                self.refuse_remote_input(error)?;
+                self.refuse_remote_input(lp, error)?;
             }
             return Ok(true);
         }
@@ -72,8 +73,8 @@ impl ClientGame<'_> {
                 .map(|packet| payload(packet, channel).map(|data| (packet, data)))
                 .collect::<Option<Vec<_>>>()
         {
-            if let Err(error) = self.route_viewed_bundle(&runs, negotiated) {
-                self.refuse_remote_input(error)?;
+            if let Err(error) = self.route_viewed_bundle(lp, &runs, negotiated) {
+                self.refuse_remote_input(lp, error)?;
             }
             return Ok(true);
         }
@@ -82,12 +83,13 @@ impl ClientGame<'_> {
 
     fn apply_connection_group_packet(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         packet: &C,
         sections: &[Section],
     ) -> sunrise_protocol::Result<()> {
-        let limit = self.connection_group_limit();
+        let limit = self.connection_group_limit(lp);
         if let C::LevelChunkWithLight(packet) = packet {
-            if !self.remote_chunk_in_range(packet.x, packet.z) {
+            if !self.remote_chunk_in_range(lp, packet.x, packet.z) {
                 return Err(Error::new("connection groups: column outside the view"));
             }
             let format = self
@@ -98,17 +100,17 @@ impl ClientGame<'_> {
                 .chunk_format
                 .clone();
             let mut chunk = format.column(packet).map_err(Error::new)?;
-            column_groups(&mut chunk, &self.common.world, sections, limit)?;
-            self.remote_chunk(packet, Some((&format, Ok(chunk))));
+            column_groups(&mut chunk, &lp.common.lv.world, sections, limit)?;
+            self.remote_chunk(lp, packet, Some((&format, Ok(chunk))));
         } else {
-            let mut groups = block_groups(&self.common.world, packet, sections)?;
-            self.check_active_group_updates(&groups, limit)?;
+            let mut groups = block_groups(&lp.common.lv.world, packet, sections)?;
+            self.check_active_group_updates(lp, &groups, limit)?;
             match packet {
                 C::BlockUpdate(packet) => {
-                    self.server_block(packet.pos, packet.state, groups.remove(&packet.pos))
+                    self.server_block(lp, packet.pos, packet.state, groups.remove(&packet.pos))
                 }
                 C::SectionBlocksUpdate(packet) => {
-                    self.apply_section_blocks_update_packet(packet, groups)
+                    self.apply_section_blocks_update_packet(lp, packet, groups)
                 }
                 _ => {
                     return Err(Error::new(

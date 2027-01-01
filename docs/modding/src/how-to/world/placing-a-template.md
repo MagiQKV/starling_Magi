@@ -21,8 +21,8 @@ if let Err(reason) = placed {
 ```
 
 Side: server. The call acts on `level` (active or parked), refuses a client with
-`StructureTemplateError::Unavailable`, a stale handle with `StructureTemplateError::Stale`, and a
-parked level inside an open Host transaction with `StructureTemplateError::InTransaction`.
+`StructureTemplateError::Unavailable`, a stale handle with `StructureTemplateError::Stale`, and any
+open Host transaction or unsettled state with `StructureTemplateError::Unsettled`.
 
 ## Where the template comes from
 
@@ -63,7 +63,7 @@ reaches the level:
 |---|---|
 | `Stale` | the level handle is stale or the level is gone |
 | `Unavailable` | the call ran on a client, wrong phase/host, or structure resources are missing |
-| `InTransaction` | a parked level cannot place a template while a Host transaction is open |
+| `Unsettled` | a template cannot be placed while a Host transaction is open or state is unsettled |
 | `InvalidId` | the id doesn't parse, or has a `.` or `..` part |
 | `NotFound` | nothing of that id is in the world, the game or the mods |
 | `InvalidNbt` | the bytes are not a gzipped or plain structure file, or they are past vanilla's limits |
@@ -91,10 +91,10 @@ match level.place_feature(host, "mymod:ender_tree", pos) {
 }
 ```
 
-Side: server, on the level being ticked. Each refusal changes nothing: `PlaceFeatureRefusal::Stale`,
-`Client`, `NotInPlace` (another level than the one in place), `NotLoaded` (a chunk of the ring is not
-loaded, or `pos` is out of height) and `UnknownFeature` (the id has no namespace or names no
-feature). Each is checked before the feature runs.
+Side: server. Each refusal changes nothing: `PlaceFeatureRefusal::Stale`, `Client`, `NotLoaded` (a
+chunk of the ring is not loaded, or `pos` is out of height), `UnknownFeature` (the id has no
+namespace or names no feature) and `Unsettled` (an open Host transaction holds state the placement
+could touch). Each is checked before the feature runs.
 
 `level.place_placed_feature(host, "minecraft:oak_checked", pos)` places a
 `minecraft:worldgen/placed_feature` the way direct `PlacedFeature.place` does: its placement

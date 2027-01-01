@@ -138,7 +138,8 @@ impl NaturalLevel for Column<'_> {
         _x: i32,
         _y: i32,
         _z: i32,
-    ) -> Option<&HashMap<String, Vec<sunrise_client::biome::SpawnEntry>>> {
+    ) -> Option<&sunrise_core::fast_hash::FxHashMap<String, Vec<sunrise_client::biome::SpawnEntry>>>
+    {
         None
     }
     fn spawn_cost(&self, _entity: &str, _x: i32, _y: i32, _z: i32) -> Option<SpawnCost> {

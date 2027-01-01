@@ -84,7 +84,7 @@ pub fn friction_game_thread() -> Arc<std::sync::atomic::AtomicUsize> {
     #[mod_api::sunrise_part]
     impl BlockPart for Witness {
         fn friction(&self, _: crate::LevelSide<'_>, event: &mut FrictionEvent) {
-            if event.entity.is_some_and(|entity| entity.id() == 100)
+            if event.entity.is_some_and(|entity| entity.id().get() == 100)
                 && [event.pos.x, event.pos.y, event.pos.z] == [5, 64, 5]
                 && event.friction == 0.8
             {

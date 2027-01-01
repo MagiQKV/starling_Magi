@@ -11,6 +11,7 @@
 //! goes to the log.
 use super::*;
 use crate::game::api_values::{TryIntoApi, TryIntoEngine};
+use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;
 use crate::game::transactions::decision::{
     self, ActionTarget, GameHost, Identity, InvalidReason, MenuId, Outcome, Reply, Side,
     StaleReason,
@@ -32,14 +33,14 @@ pub enum Pickup {
 }
 
 /// The click, run with the mods' answer (`None`: no listener, the plain click).
-type Perform<'p, S> = Box<dyn FnOnce(&mut S, Option<&StackedOutcome>) + 'p>;
+type Perform<'p, S, L> = Box<dyn FnOnce(&mut S, &mut L, Option<&StackedOutcome>) + 'p>;
 /// What a click reads now, to compare with what it froze.
-type Current<'p, S> = Box<dyn Fn(&S) -> Option<StackedClick> + 'p>;
+type Current<'p, S, L> = Box<dyn Fn(&S, &L) -> Option<StackedClick> + 'p>;
 
-struct Shared<'p, S> {
+struct Shared<'p, S, L> {
     frozen: StackedClick,
-    current: Current<'p, S>,
-    perform: RefCell<Option<Perform<'p, S>>>,
+    current: Current<'p, S, L>,
+    perform: RefCell<Option<Perform<'p, S, L>>>,
     answer: RefCell<Option<StackedOutcome>>,
     /// A slot rule or a stale input refused the mods' edit (`StackedOutcome::refused`).
     refused: Cell<bool>,
@@ -47,12 +48,12 @@ struct Shared<'p, S> {
 
 /// The decision's target: an id that names the route's menu (a second click on it while this one
 /// is active is refused as busy), and what the click froze.
-struct PickupTarget<'p, S> {
+struct PickupTarget<'p, S, L> {
     id: MenuId,
-    shared: Rc<Shared<'p, S>>,
+    shared: Rc<Shared<'p, S, L>>,
 }
 
-impl<S> Clone for PickupTarget<'_, S> {
+impl<S, L> Clone for PickupTarget<'_, S, L> {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
@@ -70,7 +71,7 @@ pub struct PickupReads {
 struct PickupPlan;
 
 impl<'a, 'g, S: crate::game::SideGame<'g>> ActionTarget<GameHost<'a, 'g, S>>
-    for PickupTarget<'_, S>
+    for PickupTarget<'_, S, crate::game::Turn<S::TurnSide>>
 {
     type Reads = PickupReads;
     type View = PickupReads;
@@ -80,7 +81,11 @@ impl<'a, 'g, S: crate::game::SideGame<'g>> ActionTarget<GameHost<'a, 'g, S>>
     fn id(&self) -> MenuId {
         self.id
     }
-    fn capture(&self, host: &GameHost<'a, 'g, S>) -> std::result::Result<PickupReads, Outcome> {
+    fn capture(
+        &self,
+        _lp: &crate::game::Turn<S::TurnSide>,
+        host: &GameHost<'a, 'g, S>,
+    ) -> std::result::Result<PickupReads, Outcome> {
         Ok(PickupReads {
             writes: host.game.transactions.writes(),
         })
@@ -103,21 +108,27 @@ impl<'a, 'g, S: crate::game::SideGame<'g>> ActionTarget<GameHost<'a, 'g, S>>
     /// click would read now must still be what it froze.
     fn validate(
         &self,
+        lp: &crate::game::Turn<S::TurnSide>,
         host: &GameHost<'a, 'g, S>,
         reads: &PickupReads,
     ) -> std::result::Result<(), Outcome> {
         if host.game.transactions.writes() != reads.writes {
             return Err(Outcome::Stale(StaleReason::Mutation));
         }
-        match (self.shared.current)(host.game) {
+        match (self.shared.current)(host.game, lp) {
             Some(now) if now == self.shared.frozen => Ok(()),
             _ => Err(Outcome::Stale(StaleReason::Snapshot)),
         }
     }
-    fn apply(&self, host: &mut GameHost<'a, 'g, S>, _: PickupPlan) {
+    fn apply(
+        &self,
+        lp: &mut crate::game::Turn<S::TurnSide>,
+        host: &mut GameHost<'a, 'g, S>,
+        _: PickupPlan,
+    ) {
         let perform = self.shared.perform.take().expect("a pickup runs once");
         let answer = self.shared.answer.take();
-        perform(host.game, answer.as_ref());
+        perform(host.game, lp, answer.as_ref());
         self.shared
             .refused
             .set(answer.is_some_and(|a| a.refused.get()));
@@ -166,15 +177,22 @@ pub trait StackedOnOtherGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// transaction, no decision, no allocation.
     fn stacked_pickup<'p>(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         route: MenuId,
         frozen: StackedClick,
-        current: impl Fn(&Self) -> Option<StackedClick> + 'p,
-        probe_carried: impl FnOnce(&mut Self, Option<ItemStack>, Option<ItemStack>) -> bool,
-        perform: impl FnOnce(&mut Self, Option<&StackedOutcome>) + 'p,
+        current: impl Fn(&Self, &crate::game::Turn<Self::TurnSide>) -> Option<StackedClick> + 'p,
+        probe_carried: impl FnOnce(
+            &mut Self,
+            &mut crate::game::Turn<Self::TurnSide>,
+            Option<ItemStack>,
+            Option<ItemStack>,
+        ) -> bool,
+        perform: impl FnOnce(&mut Self, &mut crate::game::Turn<Self::TurnSide>, Option<&StackedOutcome>)
+        + 'p,
     ) -> Pickup {
         let server = self.is_logical_server();
         if !stacked_listened_for_side(server) {
-            perform(self, None);
+            perform(self, lp, None);
             return Pickup::Ran;
         }
         let Some(epoch) = self.native_lifecycle.epoch() else {
@@ -186,7 +204,9 @@ pub trait StackedOnOtherGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         else {
             return Pickup::Refused;
         };
-        let actor = mod_api::EntityRef::new(epoch, entity);
+        let Some(actor) = self.side_mint_entity(lp, entity) else {
+            return Pickup::Refused;
+        };
         let identity = Identity {
             side: if server { Side::Server } else { Side::Client },
             world: epoch,
@@ -205,14 +225,15 @@ pub trait StackedOnOtherGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             shared: shared.clone(),
         };
         // The action's savepoint needs a transaction to nest in: the open one, or this one.
-        let (outcome, ran) = self.storage_scope(|game, _| {
+        let (outcome, ran) = self.storage_scope(lp, |game, lp, _| {
             let mut host = GameHost::new(game, identity);
             let fired = shared.clone();
             let outcome = decision::run(
+                lp,
                 &mut host,
                 &target,
                 |_, _| PickupPlan,
-                move |host| fire(host.game, &fired, probe_carried),
+                move |host, lp| fire(host.game, &fired, lp, probe_carried),
             );
             // A replacement the slot's rules refused is undone with everything the listeners wrote.
             let ran = matches!(outcome, Ok(Outcome::Applied)) && !shared.refused.get();
@@ -330,8 +351,14 @@ impl Working {
 /// any bad answer refuses it.
 fn fire<'__sg, __Side: crate::game::SideGame<'__sg>>(
     game: &mut __Side,
-    shared: &Shared<'_, __Side>,
-    probe_carried: impl FnOnce(&mut __Side, Option<ItemStack>, Option<ItemStack>) -> bool,
+    shared: &Shared<'_, __Side, crate::game::Turn<__Side::TurnSide>>,
+    lp: &mut crate::game::Turn<__Side::TurnSide>,
+    probe_carried: impl FnOnce(
+        &mut __Side,
+        &mut crate::game::Turn<__Side::TurnSide>,
+        Option<ItemStack>,
+        Option<ItemStack>,
+    ) -> bool,
 ) -> Reply {
     let frozen = &shared.frozen;
     let (Ok(carried), Ok(clicked)) = (frozen.carried.try_into_api(), frozen.clicked.try_into_api())
@@ -355,7 +382,7 @@ fn fire<'__sg, __Side: crate::game::SideGame<'__sg>>(
     {
         let mut canceled = false;
         let mut click = click_for(frozen, StackedOnOtherDirection::Event, &mut lent);
-        game.native_item_stacked_on_other(&mut click, &mut canceled);
+        game.native_item_stacked_on_other(lp, &mut click, &mut canceled);
         let handled = click.handled;
         let edited = !lent.since(0).is_empty();
         let took = lent
@@ -386,6 +413,7 @@ fn fire<'__sg, __Side: crate::game::SideGame<'__sg>>(
 
     // An `ItemPart` phase: `Flow::Cancel` stops the click, `Flow::Continue` goes on with its edits.
     let part = |game: &mut __Side,
+                lp: &mut crate::game::Turn<__Side::TurnSide>,
                 lent: &mut StackedEdits,
                 working: &mut Working,
                 item: &str,
@@ -395,7 +423,7 @@ fn fire<'__sg, __Side: crate::game::SideGame<'__sg>>(
         let mut canceled = false;
         let mut click = click_for(frozen, direction, lent);
         crate::game::native_hooks::item_stacked_on_other::ItemStackedPartGameExt::item_stacked_on_other_part(
-            game,
+            game,lp,
             item,
             &mut click,
             &mut canceled,
@@ -419,6 +447,7 @@ fn fire<'__sg, __Side: crate::game::SideGame<'__sg>>(
         any_part_ran = true;
         match part(
             game,
+            lp,
             &mut lent,
             &mut working,
             &carried.item,
@@ -441,7 +470,7 @@ fn fire<'__sg, __Side: crate::game::SideGame<'__sg>>(
 
     // 3. Vanilla's carried override (`BundleItem.overrideStackedOnOther`), on the stacks the
     // carried phase left, decides whether the clicked phase is asked.
-    if probe_carried(game, working.carried.clone(), working.clicked.clone()) {
+    if probe_carried(game, lp, working.carried.clone(), working.clicked.clone()) {
         return finish(StackedOutcome {
             policy: part_policy(any_part_ran),
             resume: StackedResume::VanillaCarried,
@@ -457,6 +486,7 @@ fn fire<'__sg, __Side: crate::game::SideGame<'__sg>>(
         any_part_ran = true;
         match part(
             game,
+            lp,
             &mut lent,
             &mut working,
             &clicked.item,

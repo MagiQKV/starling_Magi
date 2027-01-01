@@ -896,8 +896,17 @@ fn uniforms(batch: &HudBatch, size: [u32; 2], scale: f32) -> Vec<u8> {
     data[projection] = 2.0 / w;
     data[projection + 5] = -2.0 / h;
     data[projection + 10] = 2.0 / (near - far);
-    data[projection + 12] = -1.0;
-    data[projection + 13] = 1.0;
+    let [x, y] = batch.gui_origin();
+    data[projection + 12] = if x == 0.0 {
+        -1.0
+    } else {
+        -1.0 + x * data[projection]
+    };
+    data[projection + 13] = if y == 0.0 {
+        1.0
+    } else {
+        1.0 + y * data[projection + 5]
+    };
     data[projection + 14] = (far + near) / (near - far);
     data[projection + 15] = 1.0;
     let transforms = 128;
@@ -983,6 +992,28 @@ mod tests {
         }
         // A pack finds the GUI scale as ScreenSize.x * ProjMat[0][0] / 2.
         assert!((data[8] * data[64] / 2.0 - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pack_text_keeps_the_window_origin_in_a_scaled_capture() {
+        let frame = sunrise_client_input::window::GuiFrame::from_insets(
+            [853, 481],
+            2,
+            true,
+            Some([15, 9, 7, 3]),
+        );
+        let batch = HudBatch::for_frame(&frame);
+        for zoom in [1, 2] {
+            let size = frame.target.map(|axis| axis * zoom);
+            let scale = batch.scale * zoom as f32;
+            let data = uniforms(&batch, size, scale);
+            let data: &[f32] = bytemuck::cast_slice(&data);
+            let [x, y] = frame
+                .gui_to_target([0.0, 0.0])
+                .map(|axis| axis * zoom as f32);
+            assert!((data[76] - (x / size[0] as f32 * 2.0 - 1.0)).abs() < 1e-6);
+            assert!((data[77] - (1.0 - y / size[1] as f32 * 2.0)).abs() < 1e-6);
+        }
     }
 
     #[test]

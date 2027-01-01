@@ -8,6 +8,7 @@ use super::{
 use std::{cmp::Ordering, path::PathBuf};
 use sunrise_core::java_hash_map::{JavaHashMap, JavaKey};
 use sunrise_core::random::java_string_hash;
+use sunrise_core::text::{parse_java_integer, parse_java_long};
 use sunrise_java_properties::{civil_from_days, days_from_civil, now_millis};
 use sunrise_protocol::crypto::uuid_string;
 
@@ -156,7 +157,8 @@ pub trait Entry: Clone {
     type User: Clone;
     fn user(&self) -> &Self::User;
     fn key(user: &Self::User) -> String;
-    fn from_json(o: &Json) -> Option<Self>;
+    /// `None` for an entry with no user (skipped); `Err` where vanilla's constructor throws and the load stops.
+    fn from_json(o: &Json) -> Result<Option<Self>, String>;
     fn serialize(&self, o: &mut Json);
     fn expired(&self, _now: i64) -> bool {
         false
@@ -192,18 +194,22 @@ impl Entry for OpEntry {
     fn key(user: &NameAndId) -> String {
         uuid_string(user.id)
     }
-    fn from_json(o: &Json) -> Option<Self> {
-        let user = NameAndId::from_json(o)?;
-        let level = o
-            .get("level")
-            .and_then(json_int)
-            .map_or(0, |l| l.clamp(0, 4));
-        let bypasses_player_limit = o.get("bypassesPlayerLimit").is_some_and(json_bool);
-        Some(Self {
+    fn from_json(o: &Json) -> Result<Option<Self>, String> {
+        let level = match o.get("level") {
+            None => 0,
+            Some(v) => json_int(v)
+                .ok_or("ops.json: \"level\" is not an int")?
+                .clamp(0, 4),
+        };
+        let bypasses_player_limit = match o.get("bypassesPlayerLimit") {
+            None => false,
+            Some(v) => json_bool(v).ok_or("ops.json: \"bypassesPlayerLimit\" is not a boolean")?,
+        };
+        Ok(NameAndId::from_json(o).map(|user| Self {
             user,
             level,
             bypasses_player_limit,
-        })
+        }))
     }
     fn serialize(&self, o: &mut Json) {
         self.user.append_to(o);
@@ -227,10 +233,8 @@ impl Entry for WhiteEntry {
     fn key(user: &NameAndId) -> String {
         uuid_string(user.id)
     }
-    fn from_json(o: &Json) -> Option<Self> {
-        Some(Self {
-            user: NameAndId::from_json(o)?,
-        })
+    fn from_json(o: &Json) -> Result<Option<Self>, String> {
+        Ok(NameAndId::from_json(o).map(|user| Self { user }))
     }
     fn serialize(&self, o: &mut Json) {
         self.user.append_to(o);
@@ -310,8 +314,8 @@ impl Entry for BanEntry<NameAndId> {
     fn key(user: &NameAndId) -> String {
         uuid_string(user.id)
     }
-    fn from_json(o: &Json) -> Option<Self> {
-        Some(Self::fields(NameAndId::from_json(o)?, o))
+    fn from_json(o: &Json) -> Result<Option<Self>, String> {
+        Ok(NameAndId::from_json(o).map(|user| Self::fields(user, o)))
     }
     fn serialize(&self, o: &mut Json) {
         self.user.append_to(o);
@@ -332,8 +336,10 @@ impl Entry for BanEntry<String> {
     fn key(user: &String) -> String {
         user.clone()
     }
-    fn from_json(o: &Json) -> Option<Self> {
-        Some(Self::fields(o.get("ip")?.as_string()?, o))
+    fn from_json(o: &Json) -> Result<Option<Self>, String> {
+        Ok(o.get("ip")
+            .and_then(Json::as_string)
+            .map(|ip| Self::fields(ip, o)))
     }
     fn serialize(&self, o: &mut Json) {
         o.add("ip", Json::String(self.user.clone()));
@@ -344,23 +350,70 @@ impl Entry for BanEntry<String> {
     }
 }
 
-/// JsonElement.getAsInt / getAsBoolean on primitives.
+/// `LazilyParsedNumber.intValue`: `Integer.parseInt`, else `(int) Long.parseLong`, else `new BigDecimal(text).intValue()`.
+fn lazily_parsed_int(text: &str) -> Option<i32> {
+    if let Some(value) = parse_java_integer(text) {
+        return Some(value);
+    }
+    if let Some(value) = parse_java_long(text) {
+        return Some(value as i32);
+    }
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = [whole, fraction].concat();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let low_bits = |digits: &str| {
+        digits.bytes().fold(0u32, |acc, b| {
+            acc.wrapping_mul(10).wrapping_add(u32::from(b - b'0'))
+        })
+    };
+    let shift = exponent.saturating_sub(fraction.len() as i64);
+    let magnitude = if shift >= 0 {
+        // 10^32 is a multiple of 2^32, so a larger shift leaves no low bits.
+        let scale = u32::try_from(shift)
+            .ok()
+            .filter(|&s| s < 32)
+            .map_or(0, |s| 10u32.pow(s));
+        low_bits(&digits).wrapping_mul(scale)
+    } else {
+        let kept = usize::try_from(shift.unsigned_abs())
+            .ok()
+            .and_then(|dropped| digits.len().checked_sub(dropped))
+            .map_or("", |kept| &digits[..kept]);
+        low_bits(kept)
+    };
+    Some(if negative {
+        (magnitude as i32).wrapping_neg()
+    } else {
+        magnitude as i32
+    })
+}
+/// `JsonElement.getAsInt`: `None` where Gson throws (null, an object, text `Integer.parseInt` rejects).
 fn json_int(v: &Json) -> Option<i32> {
     match v {
-        Json::Number(n) => n
-            .parse::<i64>()
-            .ok()
-            .map(|v| v as i32)
-            .or_else(|| n.parse::<f64>().ok().map(|f| f as i32)),
-        Json::String(s) => s.trim().parse::<i32>().ok(),
+        Json::Number(n) => lazily_parsed_int(n),
+        Json::String(s) => parse_java_integer(s),
+        Json::Array(items) if items.len() == 1 => json_int(&items[0]),
         _ => None,
     }
 }
-fn json_bool(v: &Json) -> bool {
+/// `JsonElement.getAsBoolean`: a number or other text is `Boolean.parseBoolean` of its text, so false; `None` where Gson throws.
+fn json_bool(v: &Json) -> Option<bool> {
     match v {
-        Json::Bool(b) => *b,
-        Json::String(s) => s.eq_ignore_ascii_case("true"),
-        _ => false,
+        Json::Bool(b) => Some(*b),
+        Json::String(s) => Some(s.eq_ignore_ascii_case("true")),
+        Json::Number(_) => Some(false),
+        Json::Array(items) if items.len() == 1 => json_bool(&items[0]),
+        _ => None,
     }
 }
 
@@ -491,7 +544,7 @@ impl<E: Entry> UserList<E> {
             if !matches!(item, Json::Object(_)) {
                 return Err("Expected entry to be an object".into());
             }
-            if let Some(e) = E::from_json(&item) {
+            if let Some(e) = E::from_json(&item)? {
                 self.map.put(JKey(E::key(e.user())), e);
             }
         }
@@ -533,6 +586,24 @@ mod tests {
             entries[0].user.id,
             0x0d2a_cd4f_000a_adb1_0ed8_0000_0000_0fb5
         );
+    }
+
+    #[test]
+    fn op_levels_read_like_get_as_int() {
+        let level = |json: &str| {
+            let mut ops = OpList::new("/nonexistent/ops.json");
+            let entry = format!(
+                r#"[{{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":{json}}}]"#
+            );
+            ops.load_str(&entry).map(|()| ops.entries()[0].level)
+        };
+        assert_eq!(level("3.9"), Ok(3));
+        assert_eq!(level("7"), Ok(4));
+        assert_eq!(level(r#""３""#), Ok(3));
+        assert_eq!(level("4294967299.5"), Ok(3));
+        assert!(level(r#"" 3""#).is_err(), "Integer.parseInt does not trim");
+        assert!(level("true").is_err());
+        assert!(level("null").is_err());
     }
 
     #[test]

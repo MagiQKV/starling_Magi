@@ -2,8 +2,8 @@
 //! `Registries.MAP_DECORATION_TYPE`), frozen once at start. A type's id and sprite live for the
 //! rest of the process, as the vanilla table's do, so a decoration holds them as `&'static str`.
 
+use crate::fast_hash::FxHashMap;
 use mod_api::{Identifier, MapDecorationType};
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// What the game keeps of a registered type.
@@ -17,8 +17,8 @@ struct Entry {
 /// The registered types by id.
 #[derive(Debug, Default)]
 pub struct MapDecorationTypes {
-    by_id: HashMap<&'static str, Entry>,
-    by_sprite: HashMap<&'static str, Entry>,
+    by_id: FxHashMap<&'static str, Entry>,     // LOOKUP
+    by_sprite: FxHashMap<&'static str, Entry>, // LOOKUP
 }
 
 static TYPES: OnceLock<MapDecorationTypes> = OnceLock::new();

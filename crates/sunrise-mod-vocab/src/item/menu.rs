@@ -513,7 +513,8 @@ fn anvil_update_uses_the_active_sides_backend() {
         }
     }
 
-    let player = __private::game::player_ref(EntityRef::new(WorldEpoch::new(1), 7), 42);
+    let player =
+        __private::game::player_ref(WorldEpoch::new(1), crate::PlayerRecord::new(7).unwrap(), 42);
     let inputs = AnvilUpdateInputs {
         left: &ItemStack::of(ItemKey(3)),
         right: None,

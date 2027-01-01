@@ -5,12 +5,15 @@
 //! near it and one in `#minecraft:extinguishes_entities` puts out burning
 //! entities. Only plain water is in those tags in vanilla.
 use crate::game::ServerGame;
+use crate::game::potent_sulfur::keys_in_area;
+use crate::game::server_side::creatures_server::borrowed_tick::lend_mob_synced;
 use sunrise_core::{
     geometry::{Aabb, Direction, Vec3},
     position::BlockPos,
 };
 use sunrise_items::items::ItemStack;
 use sunrise_sim::mobs::{Damage, Species, Who};
+use sunrise_sim::store::{family::Family, occupant::ServerOccupant, query::FamilyTest};
 use sunrise_world::{chunk::BlockState, registry::BlockStateId};
 
 impl ServerGame<'_> {
@@ -38,6 +41,7 @@ impl ServerGame<'_> {
     /// `face` the face it was hit on.
     pub(in crate::game::server_side) fn potion_hit_block(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &ItemStack,
         hit: [i32; 3],
         face: Direction,
@@ -52,8 +56,8 @@ impl ServerGame<'_> {
             [pos[0] + n[0], pos[1] + n[1], pos[2] + n[2]]
         };
         let effect = relative(hit, face);
-        self.douse_fire(effect, owner);
-        self.douse_fire(relative(effect, face.opposite()), owner);
+        self.douse_fire(lp, effect, owner);
+        self.douse_fire(lp, relative(effect, face.opposite()), owner);
         // Direction.Plane.HORIZONTAL.
         for direction in [
             Direction::North,
@@ -61,38 +65,45 @@ impl ServerGame<'_> {
             Direction::South,
             Direction::West,
         ] {
-            self.douse_fire(relative(effect, direction), owner);
+            self.douse_fire(lp, relative(effect, direction), owner);
         }
     }
 
     /// `AbstractThrownPotion.douseFire`: a fire block is destroyed without
     /// drops, a lit candle or candle cake goes out, and a lit campfire goes
     /// out after level event 1009 and its block-change game event.
-    pub fn douse_fire(&mut self, pos: [i32; 3], owner: Option<Who>) {
+    pub fn douse_fire(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+        owner: Option<Who>,
+    ) {
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let name = self.common.res.facts().get(state).name.clone();
         let fire = self.named_block_in_tag("minecraft:fire", &name);
         if fire {
             // Level.destroyBlock(pos, false, this).
-            self.with_level(|b, level, ticks| b.destroy_block(level, ticks, at, false));
+            self.with_level(lp, |b, level, ticks| {
+                b.destroy_block(level, ticks, at, false)
+            });
         }
         let candle =
-            !fire && self.with_level(|b, level, ticks| b.extinguish_candle(level, ticks, at));
+            !fire && self.with_level(lp, |b, level, ticks| b.extinguish_candle(level, ticks, at));
         if !fire
             && !candle
             && let Some(mut lit) = self.lit_campfire(state, &name)
         {
-            self.server_level_event_at(1009, pos, 0);
+            self.server_level_event_at(lp, 1009, pos, 0);
             // `CampfireBlock.douse(entity, ...)`: the block-change game event,
             // sourced from the potion's owner as vanilla passes `getOwner()`.
-            self.post_block_game_event("minecraft:block_change", pos, owner, None);
+            self.post_block_game_event(lp, "minecraft:block_change", pos, owner, None);
             lit.properties.insert("lit".into(), "false".into());
             if let Ok(unlit) = self.common.pack.assets.registry.resolve(&lit) {
-                let _ = self.level_set(pos, unlit);
+                let _ = self.level_set(lp, pos, unlit);
             }
         }
-        let _ = self.server_process_level_events();
+        let _ = self.server_process_level_events(lp);
     }
 
     /// `CampfireBlock.isLitCampfire`: the state of a lit block in
@@ -118,7 +129,13 @@ impl ServerGame<'_> {
     /// (`Enderman.hurtServer`); one in `#extinguishes_entities` puts out
     /// those that burn; one in `#rehydrates_axolotls` refills the air of
     /// the axolotls in the box.
-    pub fn affect_entities_around(&mut self, stack: &ItemStack, at: Vec3, by_player: bool) {
+    pub fn affect_entities_around(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        stack: &ItemStack,
+        at: Vec3,
+        by_player: bool,
+    ) {
         let hurts = self.potion_in_tag(stack, "minecraft:hurts_water_sensitive_entities");
         let extinguishes = self.potion_in_tag(stack, "minecraft:extinguishes_entities");
         // The potion's box is 0.25 wide and high.
@@ -143,26 +160,41 @@ impl ServerGame<'_> {
                 [at.x, at.y, at.z],
             );
             let attacker = by_player.then_some(Who::Player);
-            let attack = self.attack_of_who(attacker);
-            for index in 0..self.common.entities.mobs.len() {
-                let m = &self.common.entities.mobs[index];
+            let attack = self.attack_of_who(lp, attacker);
+            let mut mobs = Vec::new();
+            keys_in_area(lp, reach, &FamilyTest(Family::Mob), &mut mobs);
+            for key in mobs {
+                let (Some(base), Some(m)) = (
+                    lp.common.lv.store.base(key),
+                    lp.common.lv.bodies.mobs.get(key),
+                ) else {
+                    continue;
+                };
                 // WATER_SENSITIVE_OR_ON_FIRE.
                 let sensitive = m.kind.flags.water_sensitive;
-                if m.removed
-                    || !(sensitive || m.is_on_fire())
-                    || !reach.intersects(m.bounds())
-                    || !near(m.core.position)
+                if base.is_removed() || !(sensitive || m.is_on_fire(base)) || !near(base.position())
                 {
                     continue;
                 }
                 if hurts && sensitive {
-                    let mob_id = m.core.id;
-                    let invulnerable = m.invulnerable_flag;
-                    let plan = self.prepare_knockback_credit(mob_id as i32, attacker, &attack);
-                    let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
-                    let m = &mut self.common.entities.mobs[index];
+                    let mob_id = base.id.get();
+                    let invulnerable = base
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::INVULNERABLE);
+                    let mut hurt_base = *base;
+                    let plan = self.prepare_knockback_credit(lp, mob_id as i32, attacker, &attack);
+                    let hit_dim = lp.common.lv.dim();
+                    let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
+                    let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
+                        continue;
+                    };
+                    let Some(mut synced) = lend_mob_synced(&lp.common.lv.store, key) else {
+                        continue;
+                    };
                     m.damage(
-                        crate::game::server_side::entity_server::damage_level_of!(
+                        &mut hurt_base,
+                        &mut synced,
+                        crate::game::server_side::entity_server::damage_level_at!(hit_dim; lp;
                             self,
                             &attack,
                             &mut credit,
@@ -171,46 +203,64 @@ impl ServerGame<'_> {
                         1.0,
                         source,
                     );
-                    self.complete_mob_hurt(index, false);
-                    let Some(m) = self.common.entities.mobs.get_mut(index) else {
+                    self.settle_mob_row(lp, key, Some(&hurt_base), Some(&synced));
+                    self.complete_mob_hurt(lp, key, false);
+                    let passenger = lp
+                        .common
+                        .lv
+                        .store
+                        .riding()
+                        .is_passenger(ServerOccupant::Entity(key));
+                    let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
                         continue;
                     };
-                    // `Enderman.hurtServer` for a thrown potion: the hit is
-                    // `Enderman.hurtWithCleanWater`, then
-                    // `Enderman.repeatedlyTryToTeleport`, which does nothing
-                    // while it rides or once it is dead (`teleport` needs
-                    // `isAlive`) and which the AI step runs.
+                    // `Enderman.hurtServer` for a thrown potion: the clean-water hit, then a teleport the AI step runs unless it rides or is dead.
                     if m.species() == Species::Enderman
                         && !invulnerable
-                        && m.alive()
-                        && !m.extra.passenger
+                        && sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
+                            .is_some_and(|s| s.alive())
+                        && !passenger
                     {
                         m.extra.counter2 = 64;
                     }
-                    self.finish_mob_damage_at(index);
+                    self.finish_mob_damage_at(lp, key);
                 }
-                let m = &mut self.common.entities.mobs[index];
-                if extinguishes && m.is_on_fire() && m.alive() {
-                    m.extinguish_fire();
+                let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
+                    continue;
+                };
+                let Some(mut base) = lp.common.lv.store.base(key).copied() else {
+                    continue;
+                };
+                if extinguishes
+                    && m.is_on_fire(&base)
+                    && sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
+                        .is_some_and(|s| s.alive())
+                {
+                    m.extinguish_fire(&mut base);
+                    self.settle_mob_row(lp, key, Some(&base), None);
                 }
             }
         }
         if extinguishes {
-            self.for_each_player(|g| g.extinguish_player_in_splash(reach, at));
+            self.for_each_player(lp, |g, lp| g.extinguish_player_in_splash(lp, reach, at));
             // Armor stands are living entities too.
+            let mut stands = Vec::new();
+            keys_in_area(lp, reach, &FamilyTest(Family::ArmorStand), &mut stands);
             let mut put_out = Vec::new();
-            for stand in self.common.entities.armor_stands.iter_mut() {
-                if stand.fire_ticks > 0
-                    && stand.health > 0.5
-                    && reach.intersects(stand.bounds())
-                    && near(stand.core.position)
-                {
-                    stand.fire_ticks = 0;
-                    put_out.push([
-                        stand.core.position.x,
-                        stand.core.position.y,
-                        stand.core.position.z,
-                    ]);
+            for key in stands {
+                let (Some(base), Some(stand)) = (
+                    lp.common.lv.store.base(key),
+                    lp.common.lv.bodies.armor_stands.get(key),
+                ) else {
+                    continue;
+                };
+                if base.fire_ticks > 0 && stand.health > 0.5 && near(base.position()) {
+                    let p = base.position();
+                    if let Some((mut actor, _)) = self.edit_server(lp).turn_view(key) {
+                        actor.set_fire_ticks(0);
+                        put_out.push([p.x, p.y, p.z]);
+                    }
+                    self.sync_stand_vitals(lp, key);
                 }
             }
             for stand_at in put_out {
@@ -223,16 +273,22 @@ impl ServerGame<'_> {
                 [at.x - 0.125 - 4.0, at.y - 2.0, at.z - 0.125 - 4.0],
                 [at.x + 0.125 + 4.0, at.y + 0.25 + 2.0, at.z + 0.125 + 4.0],
             );
-            for m in self
-                .common
-                .entities
-                .mobs
-                .iter_mut()
-                .filter(|m| m.species() == Species::Axolotl && !m.removed)
-            {
+            let mut mobs = Vec::new();
+            keys_in_area(lp, reach, &FamilyTest(Family::Mob), &mut mobs);
+            for key in mobs {
+                let Some(position) = lp.common.lv.store.base(key).map(|base| base.position())
+                else {
+                    continue;
+                };
+                let Some(m) = lp.common.lv.bodies.mobs.get(key) else {
+                    continue;
+                };
+                if m.species() != Species::Axolotl {
+                    continue;
+                }
                 let (w, h, _) = m.dims();
                 let half = w / 2.0;
-                let (x, y, z) = (m.core.position.x, m.core.position.y, m.core.position.z);
+                let (x, y, z) = (position.x, position.y, position.z);
                 if x - half < hi[0]
                     && x + half > lo[0]
                     && y < hi[1]
@@ -240,7 +296,9 @@ impl ServerGame<'_> {
                     && z - half < hi[2]
                     && z + half > lo[2]
                 {
-                    m.air = (m.air + 1800).min(sunrise_sim::mobs::axolotl::MAX_AIR);
+                    self.with_mob_synced(lp, key, |s| {
+                        s.set_air((s.air() + 1800).min(sunrise_sim::mobs::axolotl::MAX_AIR));
+                    });
                 }
             }
         }
@@ -249,8 +307,13 @@ impl ServerGame<'_> {
     /// `Entity.extinguishFire` for the player in place (the host's or a
     /// guest's) when it burns, is alive and is in a splash's reach: the
     /// extinguish sound, then the fire out.
-    fn extinguish_player_in_splash(&mut self, reach: Aabb, at: Vec3) {
-        let Some(p) = self.common.player.as_ref() else {
+    fn extinguish_player_in_splash(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        reach: Aabb,
+        at: Vec3,
+    ) {
+        let Some(p) = lp.common.pl.player.as_ref() else {
             return;
         };
         let w = f64::from(p.dimensions.width) / 2.0;
@@ -276,7 +339,7 @@ impl ServerGame<'_> {
         }
         let feet = [p.position.x, p.position.y, p.position.z];
         self.extinguish_sound(feet);
-        if let Some(p) = self.common.player.as_mut() {
+        if let Some(p) = lp.common.pl.player.as_mut() {
             let ticks = p.fire_ticks.min(0);
             p.set_remaining_fire_ticks(ticks);
         }

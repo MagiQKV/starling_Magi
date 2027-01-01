@@ -33,7 +33,7 @@ pub enum Message {
 pub struct Authority {
     pub epoch: u64,
     pub revision: u64,
-    keys: BTreeSet<ResourceId>,
+    keys: BTreeSet<ResourceId>, // LOOKUP
     last_request: u64,
 }
 
@@ -45,7 +45,7 @@ impl Authority {
     pub fn negotiate(
         epoch: u64,
         offered: Vec<ResourceId>,
-        registered: &BTreeSet<ResourceId>,
+        registered: &BTreeSet<ResourceId>, // LOOKUP
     ) -> Self {
         Self {
             epoch,
@@ -119,7 +119,7 @@ pub struct ClientView {
     pub revision: u64,
     pub ready: bool,
     pub books: CustomBooks,
-    keys: BTreeSet<ResourceId>,
+    keys: BTreeSet<ResourceId>, // LOOKUP
 }
 impl ClientView {
     pub fn contains(&self, key: &str) -> bool {
@@ -138,7 +138,7 @@ impl ClientView {
                     return false;
                 }
                 let mut books = CustomBooks::default();
-                let mut keys = BTreeSet::new();
+                let mut keys = BTreeSet::new(); // LOOKUP
                 for (key, flags) in entries {
                     if !registered.contains(&key) {
                         return false;

@@ -55,42 +55,44 @@ pub(crate) mod loot_mine_component_tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
         game.set_allow_commands(true);
-        game.world
+        lp.common.lv
+            .world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.block_ticks
+        lp.common.lv
+            .block_ticks
             .add_empty_chunk(ChunkPos::new(0, 0))
             .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
+        assert!(game.run_command(lp, "forceload add 0 0"));
+        assert!(game.run_command(lp, "fill 0 199 0 15 199 15 stone"));
         assert!(game.run_command(
-            "setblock 12 200 4 chest[facing=north,type=single,waterlogged=false] strict"
+            lp, "setblock 12 200 4 chest[facing=north,type=single,waterlogged=false] strict"
         ));
         assert!(
-            game.run_command("item replace block 12 200 4 container.26 with minecraft:diamond 7")
+            game.run_command(lp, "item replace block 12 200 4 container.26 with minecraft:diamond 7")
         );
-        assert!(game.run_command("item replace block 12 200 4 container.2 with minecraft:decorated_pot[minecraft:pot_decorations={}] 1"));
+        assert!(game.run_command(lp, "item replace block 12 200 4 container.2 with minecraft:decorated_pot[minecraft:pot_decorations={}] 1"));
         let empty = Tag::Compound(Compound::new());
         assert_eq!(
-            (&*slot(&game, 26).item, slot(&game, 26).count),
+            (&*slot(game, lp, 26).item, slot(game, lp, 26).count),
             ("minecraft:diamond", 7)
         );
         assert_eq!(
-            decorations(&slot(&game, 2)),
+            decorations(&slot(game, lp, 2)),
             Some(empty.clone()),
             "direct-item parser/encoder positive control"
         );
         assert!(
-            slot(&game, 2)
+            slot(game, lp, 2)
                 .extra
                 .as_ref()
                 .unwrap()
                 .pot_decorations
                 .is_some()
         );
-        let start = game.world.game_time;
+        let start = game.level_data.game_time;
         let right = "minecraft:angler_pottery_sherd";
         let mut failures = Vec::new();
         for (x, nbt, decorated) in [
@@ -101,11 +103,11 @@ pub(crate) mod loot_mine_component_tests {
                 true,
             ),
         ] {
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 "setblock {x} 200 4 decorated_pot[facing=north,cracked=false,waterlogged=false]{nbt} strict"
             )));
             let pos = [x, 200, 4];
-            let state = game.world.block(x, 200, 4);
+            let state = lp.common.lv.world.block(x, 200, 4);
             let actual = game.pack.assets.registry.state(state).unwrap();
             assert_eq!(&*actual.name, "minecraft:decorated_pot");
             assert_eq!(
@@ -113,14 +115,14 @@ pub(crate) mod loot_mine_component_tests {
                 Some("false")
             );
             assert_eq!(
-                game.world.block(x, 199, 4),
+                lp.common.lv.world.block(x, 199, 4),
                 game.pack
                     .assets
                     .registry
                     .default_state("minecraft:stone")
                     .unwrap()
             );
-            let before = game.pot_data(pos).expect("actual source block entity read");
+            let before = game.pot_data(&lp.common, pos).expect("actual source block entity read");
             assert_eq!(
                 before.get("id"),
                 Some(&Tag::String("minecraft:decorated_pot".into()))
@@ -142,14 +144,14 @@ pub(crate) mod loot_mine_component_tests {
             }
             assert!(before.get("item").is_none() && before.get("LootTable").is_none());
             assert!(
-                game.run_command("item replace block 12 200 4 container.0 with minecraft:stone 3")
+                game.run_command(lp, "item replace block 12 200 4 container.0 with minecraft:stone 3")
             );
-            let initial = slot(&game, 0);
+            let initial = slot(game, lp, 0);
             assert_eq!((&*initial.item, initial.count), ("minecraft:stone", 3));
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 "loot replace block 12 200 4 container.0 1 mine {x} 200 4"
             )));
-            let out = slot(&game, 0);
+            let out = slot(game, lp, 0);
             assert_eq!(
                 (&*out.item, out.count),
                 ("minecraft:decorated_pot", 1),
@@ -181,28 +183,28 @@ pub(crate) mod loot_mine_component_tests {
                 ));
             }
             assert_eq!(
-                game.pot_data(pos),
+                game.pot_data(&lp.common, pos),
                 Some(before),
                 "mine leaves the actual source unchanged"
             );
-            assert_eq!(game.world.block(x, 200, 4), state);
+            assert_eq!(lp.common.lv.world.block(x, 200, 4), state);
             assert_eq!(
-                (&*slot(&game, 26).item, slot(&game, 26).count),
+                (&*slot(game, lp, 26).item, slot(game, lp, 26).count),
                 ("minecraft:diamond", 7)
             );
-            assert_eq!(decorations(&slot(&game, 2)), Some(empty.clone()));
-            assert_eq!(game.world.game_time, start);
+            assert_eq!(decorations(&slot(game, lp, 2)), Some(empty.clone()));
+            assert_eq!(game.level_data.game_time, start);
         }
-        assert!(game.run_command("setblock 10 200 4 dirt strict"));
-        assert!(game.run_command("loot replace block 12 200 4 container.0 1 mine 10 200 4"));
-        let plain = slot(&game, 0);
+        assert!(game.run_command(lp, "setblock 10 200 4 dirt strict"));
+        assert!(game.run_command(lp, "loot replace block 12 200 4 container.0 1 mine 10 200 4"));
+        let plain = slot(game, lp, 0);
         assert_eq!((&*plain.item, plain.count), ("minecraft:dirt", 1));
         assert!(decorations(&plain).is_none());
-        assert_eq!(game.world.game_time, start);
+        assert_eq!(game.level_data.game_time, start);
         assert!(
             failures.is_empty(),
             "actual loot-mine component-copy failures: {failures:#?}"
-        );
+        );});
     }
 }
 
@@ -246,76 +248,110 @@ pub(crate) mod loot_position_tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {
+            game.build_registries();
 
-        game.set_allow_commands(true);
-        game.world.chunks.insert(
-            (0, 0),
-            std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-        );
-        game.block_ticks
-            .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
-            .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        assert!(game.run_command("setblock 4 200 4 chest"));
-        let slot = |game: &mut sunrise_gameplay::game::ServerGame<'_>, i| {
-            game.slot_get(
-                &sunrise_gameplay::game::server_side::commands::items::Slot::Block([4, 200, 4], i),
-            )
-        };
-        let reset = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
-            assert!(game.run_command("item replace block 4 200 4 container.0 with diamond 3"));
-            assert!(game.run_command("item replace block 4 200 4 container.1 with emerald 4"));
-            assert!(game.run_command("item replace block 4 200 4 container.2 with gold_ingot 5"));
-            assert_eq!(
-                slot(game, 0).map(|s| (s.item.to_string(), s.count)),
-                Some(("minecraft:diamond".into(), 3))
+            game.set_allow_commands(true);
+            lp.common.lv.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
             );
-            assert_eq!(
-                slot(game, 1).map(|s| (s.item.to_string(), s.count)),
-                Some(("minecraft:emerald".into(), 4))
-            );
-        };
-        let table = |counts: &[i32]| {
-            serde_json::json!({"pools":counts.iter().map(|count| serde_json::json!({
+            lp.common
+                .lv
+                .block_ticks
+                .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command(lp, "forceload add 0 0"));
+            assert!(game.run_command(lp, "setblock 4 200 4 chest"));
+            let slot = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                        i| {
+                game.slot_get(
+                    lp,
+                    &sunrise_gameplay::game::server_side::commands::items::Slot::Block(
+                        [4, 200, 4],
+                        i,
+                    ),
+                )
+            };
+            let reset =
+                |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                 lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                    assert!(
+                        game.run_command(
+                            lp,
+                            "item replace block 4 200 4 container.0 with diamond 3"
+                        )
+                    );
+                    assert!(
+                        game.run_command(
+                            lp,
+                            "item replace block 4 200 4 container.1 with emerald 4"
+                        )
+                    );
+                    assert!(game.run_command(
+                        lp,
+                        "item replace block 4 200 4 container.2 with gold_ingot 5"
+                    ));
+                    assert_eq!(
+                        slot(game, lp, 0).map(|s| (s.item.to_string(), s.count)),
+                        Some(("minecraft:diamond".into(), 3))
+                    );
+                    assert_eq!(
+                        slot(game, lp, 1).map(|s| (s.item.to_string(), s.count)),
+                        Some(("minecraft:emerald".into(), 4))
+                    );
+                };
+            let table = |counts: &[i32]| {
+                serde_json::json!({"pools":counts.iter().map(|count| serde_json::json!({
             "rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_ingot",
                 "modifier":{"type":"minecraft:set_count","count":count}}]
         })).collect::<Vec<_>>()})
-            .to_string()
-        };
-        let time = game.world.game_time;
-        reset(&mut game);
-        assert!(game.run_command(&format!(
-            "loot replace block 4 200 4 container.0 loot {}",
-            table(&[1])
-        )));
-        assert_eq!(
-            slot(&mut game, 0).map(|s| (s.item.to_string(), s.count)),
-            Some(("minecraft:iron_ingot".into(), 1))
-        );
-        reset(&mut game);
-        assert!(game.run_command(&format!(
-            "loot replace block 4 200 4 container.0 loot {}",
-            table(&[0, 1])
-        )));
-        assert!(
-            slot(&mut game, 0).is_none(),
-            "the emitted zero occupies and clears slot0"
-        );
-        assert_eq!(
-            slot(&mut game, 1).map(|s| (s.item.to_string(), s.count)),
-            Some(("minecraft:iron_ingot".into(), 1))
-        );
-        assert_eq!(slot(&mut game, 2).unwrap().count, 5);
-        reset(&mut game);
-        assert!(game.run_command(&format!(
-            "loot replace block 4 200 4 container.0 2 loot {}",
-            table(&[])
-        )));
-        assert!(slot(&mut game, 0).is_none());
-        assert!(slot(&mut game, 1).is_none());
-        assert_eq!(slot(&mut game, 2).unwrap().count, 5);
-        assert_eq!(game.world.game_time, time);
+                .to_string()
+            };
+            let time = game.level_data.game_time;
+            reset(game, lp);
+            assert!(game.run_command(
+                lp,
+                &format!(
+                    "loot replace block 4 200 4 container.0 loot {}",
+                    table(&[1])
+                )
+            ));
+            assert_eq!(
+                slot(game, lp, 0).map(|s| (s.item.to_string(), s.count)),
+                Some(("minecraft:iron_ingot".into(), 1))
+            );
+            reset(game, lp);
+            assert!(game.run_command(
+                lp,
+                &format!(
+                    "loot replace block 4 200 4 container.0 loot {}",
+                    table(&[0, 1])
+                )
+            ));
+            assert!(
+                slot(game, lp, 0).is_none(),
+                "the emitted zero occupies and clears slot0"
+            );
+            assert_eq!(
+                slot(game, lp, 1).map(|s| (s.item.to_string(), s.count)),
+                Some(("minecraft:iron_ingot".into(), 1))
+            );
+            assert_eq!(slot(game, lp, 2).unwrap().count, 5);
+            reset(game, lp);
+            assert!(game.run_command(
+                lp,
+                &format!(
+                    "loot replace block 4 200 4 container.0 2 loot {}",
+                    table(&[])
+                )
+            ));
+            assert!(slot(game, lp, 0).is_none());
+            assert!(slot(game, lp, 1).is_none());
+            assert_eq!(slot(game, lp, 2).unwrap().count, 5);
+            assert_eq!(game.level_data.game_time, time);
+        });
     }
 }
 
@@ -361,19 +397,21 @@ pub(crate) mod loot_kill_target_tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
         // A real world open publishes its owned loot evaluator before commands run.
         game.load_server_loot();
         game.set_allow_commands(true);
-        game.world
+        lp.common.lv
+            .world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.block_ticks
+        lp.common.lv
+            .block_ticks
             .add_empty_chunk(ChunkPos::new(0, 0))
             .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
-        let clock = game.world.game_time;
+        assert!(game.run_command(lp, "forceload add 0 0"));
+        assert!(game.run_command(lp, "fill 0 199 0 15 199 15 stone"));
+        let clock = game.level_data.game_time;
         let mut differences = Vec::new();
         for (n, color, sheared, wool) in [
             (1, 0, true, "minecraft:white_wool"),
@@ -382,37 +420,36 @@ pub(crate) mod loot_kill_target_tests {
             (4, 14, false, "minecraft:red_wool"),
         ] {
             let uuid = format!("00000024-0000-0000-0000-{n:012x}");
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 "summon sheep 4.5 200 4.5 {{UUID:[I;36,0,0,{n}],Health:8f,NoAI:1b,NoGravity:1b,Age:0,Color:{color}b,Sheared:{}b,Motion:[0d,0d,0d]}}", i32::from(sheared)
             )));
-            let mob = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| game.persist.uuid_of(m.core.id) == Some([36, 0, 0, n]))
+            let key = lp
+                .common
+                .lv
+                .store
+                .by_uuid(sunrise_sim::lan::playerdata::ints_uuid([36, 0, 0, n]))
+                .and_then(|occupant| occupant.entity_key())
                 .unwrap();
+            let base = lp.common.lv.store.base(key).unwrap();
+            let mob = lp.common.lv.bodies.mobs.get(key).unwrap();
+            let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap();
             assert_eq!(mob.kind.id, "minecraft:sheep");
-            assert_eq!(mob.health, 8.0);
-            assert!(mob.no_ai && mob.no_gravity);
+            assert_eq!(synced.health(), 8.0);
+            assert!(synced.no_ai() && synced.no_gravity());
             assert_eq!(mob.extra.color, color);
-            assert_eq!(mob.extra.sheared, sheared);
-            let before = (
-                mob.core.id,
-                mob.core.position,
-                mob.core.velocity,
-                mob.health,
-            );
+            assert_eq!(synced.species().and_then(|s| s.sheared()), Some(sheared));
+            let before = (base.id, base.position(), base.velocity, synced.health());
             let x = 2 + n * 3;
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 "setblock {x} 200 8 chest[facing=north,type=single,waterlogged=false] strict"
             )));
-            let Some(BlockEntity::Chest(initial)) = game.world.block_entities.get(&(x, 200, 8))
+            let Some(BlockEntity::Chest(initial)) = lp.common.lv.world.block_entities.get(&(x, 200, 8))
             else {
                 panic!("real chest required")
             };
             assert!(initial.iter().all(Option::is_none));
-            assert!(game.run_command(&format!("loot insert {x} 200 8 kill {uuid}")));
-            let Some(BlockEntity::Chest(items)) = game.world.block_entities.get(&(x, 200, 8))
+            assert!(game.run_command(lp, &format!("loot insert {x} 200 8 kill {uuid}")));
+            let Some(BlockEntity::Chest(items)) = lp.common.lv.world.block_entities.get(&(x, 200, 8))
             else {
                 panic!("real output chest required")
             };
@@ -431,29 +468,31 @@ pub(crate) mod loot_kill_target_tests {
             if actual != u32::from(!sheared) {
                 differences.push((n, sheared, wool, actual));
             }
-            let mob = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == before.0)
-                .unwrap();
+            let mob = lp.common.lv.bodies.mobs.get(key).unwrap();
+            let base = lp.common.lv.store.base(key).unwrap();
+            let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap();
+            assert_eq!((base.id, base.position(), base.velocity, synced.health()), before);
+            assert_eq!(
+                lp.common
+                    .lv
+                    .store
+                    .by_uuid(sunrise_sim::lan::playerdata::ints_uuid([36, 0, 0, n]))
+                    .and_then(|occupant| occupant.entity_key()),
+                Some(key)
+            );
             assert_eq!(
                 (
-                    mob.core.id,
-                    mob.core.position,
-                    mob.core.velocity,
-                    mob.health
+                    mob.extra.color,
+                    synced.species().and_then(|s| s.sheared())
                 ),
-                before
+                (color, Some(sheared))
             );
-            assert_eq!(game.persist.uuid_of(mob.core.id), Some([36, 0, 0, n]));
-            assert_eq!((mob.extra.color, mob.extra.sheared), (color, sheared));
         }
-        assert_eq!(game.world.game_time, clock);
+        assert_eq!(game.level_data.game_time, clock);
         assert!(
             differences.is_empty(),
             "actual command wool-state differences: {differences:?}"
-        );
+        );});
     }
 }
 

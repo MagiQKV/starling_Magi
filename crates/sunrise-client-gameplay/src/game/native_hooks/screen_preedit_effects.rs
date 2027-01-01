@@ -17,6 +17,7 @@ impl crate::game::ClientGame<'_> {
     /// the new space. The exclusion areas follow this choice in the same frame.
     pub(in crate::game) fn native_screen_render_inventory_mob_effects(
         &self,
+        lp: &crate::game::ClientTurn,
         screen: &ScreenView<'_>,
         available_space: i32,
         compact: &mut bool,
@@ -24,6 +25,7 @@ impl crate::game::ClientGame<'_> {
         canceled: &mut bool,
     ) {
         self.fire_screen_render_inventory_mob_effects(
+            lp,
             screen,
             available_space,
             compact,
@@ -40,6 +42,7 @@ impl crate::game::ClientGame<'_> {
     /// screen is open, even when no text field is focused.
     pub(in crate::game) fn native_screen_preedit_pre(
         &self,
+        lp: &crate::game::ClientTurn,
         screen: &ScreenView<'_>,
         full_text: &str,
         caret_position: usize,
@@ -48,6 +51,7 @@ impl crate::game::ClientGame<'_> {
         canceled: &mut bool,
     ) {
         self.fire_screen_preedit_pre(
+            lp,
             screen,
             full_text,
             caret_position,
@@ -62,12 +66,13 @@ impl crate::game::ClientGame<'_> {
     /// wanted) and `native_screen_preedit_pre` did not cancel. Same arguments.
     pub(in crate::game) fn native_screen_preedit_post(
         &self,
+        lp: &crate::game::ClientTurn,
         screen: &ScreenView<'_>,
         full_text: &str,
         caret_position: usize,
         blocks: &[String],
         focused_block: usize,
     ) {
-        self.fire_screen_preedit_post(screen, full_text, caret_position, blocks, focused_block);
+        self.fire_screen_preedit_post(lp, screen, full_text, caret_position, blocks, focused_block);
     }
 }

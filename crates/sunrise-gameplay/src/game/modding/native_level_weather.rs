@@ -9,18 +9,20 @@ impl ServerGame<'_> {
     /// Returns false for a negative time, inside `weather_change`, a stale handle or a client.
     pub(in crate::game) fn level_set_weather(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         level: LevelRef,
         clear_ticks: i32,
         weather_ticks: i32,
         raining: bool,
         thundering: bool,
     ) -> bool {
-        if let Err(error) = self.native_level_world_result(level) {
+        if let Err(error) = self.native_level_world_result(lp, level) {
             let mod_id = mod_api::content::crash::current_native_mod().unwrap_or("unknown");
             log::warn!("mod {mod_id}: set_weather refused for {level:?}: {error:?}");
             return false;
         }
         self.set_weather_parameters(
+            lp,
             level.dimension_id(),
             clear_ticks,
             weather_ticks,
@@ -33,6 +35,7 @@ impl ServerGame<'_> {
     /// that isn't finite, a parked level, a stale handle or a client.
     pub(in crate::game) fn level_set_weather_levels(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         level: LevelRef,
         rain: f32,
         thunder: f32,
@@ -44,15 +47,16 @@ impl ServerGame<'_> {
             );
             return false;
         }
-        let world = if !self.is_logical_server() || !self.level_handle_current(level) {
+        let world = if !self.is_logical_server() || !self.level_handle_current(lp, level) {
             None
-        } else if level.dimension() == self.dim.key() {
-            Some(&mut self.common.world)
+        } else if level.dimension() == lp.common.lv.dim().key() {
+            Some(&mut lp.common.lv.world)
         } else {
             self.server
                 .levels
                 .0
-                .parked_world_mut_of(level.dimension_id())
+                .home_mut_of(level.dimension_id())
+                .map(|l| &mut l.common.world)
         };
         let Some(world) = world else {
             let mod_id = mod_api::content::crash::current_native_mod().unwrap_or("unknown");

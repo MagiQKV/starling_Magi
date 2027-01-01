@@ -171,8 +171,8 @@ impl RandomSource for LegacyRandomSource {
 // hidden: the renderer lends its provider RNG through the native callback.
 #[doc(hidden)]
 // exhaustive: a game-only adapter around the precise engine RNG loan.
-pub struct BorrowedRandom<'a>(pub &'a mut LegacyRandom);
-impl RandomSource for BorrowedRandom<'_> {
+pub struct BorrowedRandom<'a, R: EngineRandom = LegacyRandom>(pub &'a mut R);
+impl<R: EngineRandom> RandomSource for BorrowedRandom<'_, R> {
     fn next_int(&mut self) -> i32 {
         EngineRandom::next_int(self.0)
     }

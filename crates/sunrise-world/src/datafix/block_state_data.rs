@@ -10,8 +10,8 @@
 //! `ChunkPalettedStorageFix` compares them by identity, so a state is an
 //! *instance* here: `register` calls make instances, ids without a call share
 //! the instance of the first call for their block.
-use std::collections::HashMap;
 use std::sync::OnceLock;
+use sunrise_core::fast_hash::FxHashMap;
 
 use super::dynamic::{as_str, key, string};
 use sunrise_core::nbt::{Compound, Tag};
@@ -83,8 +83,8 @@ pub struct Data {
     pub instances: Vec<State>,
     /// `MAP`: the instance of each id (after the defaulting of `finalizeMaps`).
     map: Vec<Option<u32>>,
-    id_by_old: HashMap<State, i32>,
-    id_by_old_name: HashMap<String, i32>,
+    id_by_old: FxHashMap<State, i32>,       // LOOKUP
+    id_by_old_name: FxHashMap<String, i32>, // LOOKUP
 }
 
 fn parse_props(s: &str) -> std::io::Result<Vec<(String, String)>> {
@@ -108,8 +108,8 @@ fn parse_data(lines: &[&str]) -> std::io::Result<Data> {
     let mut map: Vec<Option<u32>> = vec![None; 4096];
     let mut defaults: Vec<Option<u32>> = vec![None; 256];
     let mut instances = Vec::new();
-    let mut id_by_old = HashMap::new();
-    let mut id_by_old_name = HashMap::new();
+    let mut id_by_old = FxHashMap::default(); // LOOKUP
+    let mut id_by_old_name = FxHashMap::default(); // LOOKUP
     let invalid = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,

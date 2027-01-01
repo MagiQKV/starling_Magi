@@ -18,25 +18,37 @@ impl crate::game::ClientGame<'_> {
     /// `doAnimateTick` calls `Block.animateTick`: after the block's own effects, before its
     /// fluid's and the next pick. `event.random` is the level's random itself: the part's
     /// draws and the game's own during the call (`add_particle`'s limiter) move it in order.
-    pub fn mod_animate_tick(&mut self, state: BlockStateId, pos: [i32; 3]) {
+    pub fn mod_animate_tick(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        state: BlockStateId,
+        pos: [i32; 3],
+    ) {
         let Some(level) = self.native_client_level() else {
             return;
         };
         self.lend_client_level_random(|game, random| {
-            game.native_animate_tick(super::fire::AnimateTickCall {
-                level,
-                pos: BlockPos::new(pos[0], pos[1], pos[2]),
-                state,
-                random,
-            });
+            game.native_animate_tick(
+                lp,
+                super::fire::AnimateTickCall {
+                    level,
+                    pos: BlockPos::new(pos[0], pos[1], pos[2]),
+                    state,
+                    random,
+                },
+            );
         });
     }
 
     /// A client's random display tick of the mod block `state` at `pos` (`Block.animateTick`),
     /// picked by `ClientLevel.animateTick`'s sampling: its parts add particles and play sounds
     /// through the client host, drawing from the level's `random`. Client-side.
-    pub(in crate::game) fn native_animate_tick(&mut self, call: super::fire::AnimateTickCall<'_>) {
-        self.fire_animate_tick(call);
+    pub(in crate::game) fn native_animate_tick(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        call: super::fire::AnimateTickCall<'_>,
+    ) {
+        self.fire_animate_tick(lp, call);
     }
 }
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;

@@ -79,58 +79,60 @@ fn a_panicking_hidden_status_replacement_leaves_other_rows() {
     log::set_logger(&Diagnostics).unwrap();
     log::set_max_level(log::LevelFilter::Error);
     with_client_game(|game| {
-        mod_platform::__private::install(
-            vec![
-                ModEntry::new("bad-vehicle-painter", Box::new(VehicleReplacement)),
-                ModEntry::new("air-painter", Box::new(AirReplacement)),
-            ]
-            .into(),
-        );
-        sunrise_client_gameplay::game::client_side::mods_client::register_gui_layers(
-            ExecutionRole::Client,
-        );
-        game.client.title.0 = None;
-        game.client.screen = sunrise_gameplay_common::game::Screen::Playing;
-        game.client.chat_ui.hide_gui = true;
-        for (frame, expected) in [
-            &["mount replacement", "air replacement"][..],
-            &["air replacement"],
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let batch = game.hud([640, 480]);
-            assert_eq!(take().as_slice(), expected);
-            assert_eq!(batch.vertices.iter().any(|v| v.color == FAILED), frame == 0);
-            assert!(batch.vertices.iter().any(|v| v.color == SIBLING));
-            assert_eq!(
-                game.client.chat_ui.room.bottom(),
-                if frame == 0 { 100.0 } else { 125.0 }
+        game.with_here(|game, lp| {
+            mod_platform::__private::install(
+                vec![
+                    ModEntry::new("bad-vehicle-painter", Box::new(VehicleReplacement)),
+                    ModEntry::new("air-painter", Box::new(AirReplacement)),
+                ]
+                .into(),
             );
-            if frame == 0 {
-                // The shared queue retains the failure under F1.
-                let [
-                    sunrise_client_gameplay::game::toast_manager::VisibleToast {
-                        toast:
-                            sunrise_client_gameplay::game::toast_manager::Toast::Diagnostic {
-                                toast,
-                                ..
-                            },
-                        ..
-                    },
-                ] = game.client.toast_manager.visible.as_slice()
-                else {
-                    panic!("expected one mandatory mod error toast");
-                };
+            sunrise_client_gameplay::game::client_side::mods_client::register_gui_layers(
+                ExecutionRole::Client,
+            );
+            game.client.title.0 = None;
+            game.client.screen = sunrise_gameplay_common::game::Screen::Playing;
+            game.client.chat_ui.hide_gui = true;
+            for (frame, expected) in [
+                &["mount replacement", "air replacement"][..],
+                &["air replacement"],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let batch = game.hud(lp, [640, 480]);
+                assert_eq!(take().as_slice(), expected);
+                assert_eq!(batch.vertices.iter().any(|v| v.color == FAILED), frame == 0);
+                assert!(batch.vertices.iter().any(|v| v.color == SIBLING));
                 assert_eq!(
-                    toast.message.as_ref().unwrap().component(),
-                    serde_json::json!({
-                        "translate": "sunrise.mods.hook_panic.description",
-                        "with": [{"text": "bad-vehicle-painter"}, {"text": "gui_layer_draw"}],
-                    })
+                    game.client.chat_ui.room.bottom(),
+                    if frame == 0 { 100.0 } else { 125.0 }
                 );
+                if frame == 0 {
+                    // The shared queue retains the failure under F1.
+                    let [
+                        sunrise_client_gameplay::game::toast_manager::VisibleToast {
+                            toast:
+                                sunrise_client_gameplay::game::toast_manager::Toast::Diagnostic {
+                                    toast,
+                                    ..
+                                },
+                            ..
+                        },
+                    ] = game.client.toast_manager.visible.as_slice()
+                    else {
+                        panic!("expected one mandatory mod error toast");
+                    };
+                    assert_eq!(
+                        toast.message.as_ref().unwrap().component(),
+                        serde_json::json!({
+                            "translate": "sunrise.mods.hook_panic.description",
+                            "with": [{"text": "bad-vehicle-painter"}, {"text": "gui_layer_draw"}],
+                        })
+                    );
+                }
             }
-        }
+        })
     });
     let errors = ERRORS.lock().unwrap();
     let reports: Vec<_> = errors.iter().filter(|msg| msg.contains(PANIC)).collect();

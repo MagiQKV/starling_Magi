@@ -365,6 +365,9 @@ mod tests {
         fn fill_gradient(&mut self, _: [f32; 4], _: u32, _: u32) -> Result<(), GuiDrawError> {
             Ok(())
         }
+        fn end_portal(&mut self, _: [f32; 4]) -> Result<(), GuiDrawError> {
+            Ok(())
+        }
         fn fluid(&mut self, _: &FluidStack, _: [f32; 4]) -> Result<(), GuiDrawError> {
             Ok(())
         }

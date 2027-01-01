@@ -37,34 +37,42 @@ impl crate::game::ServerGame<'_> {
     /// `TestCommand.run`.
     pub(in crate::game::server_side) fn run_tests(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         finder: &Finder,
         retry: Retry,
         steps: i32,
         per_row: i32,
     ) -> R<i32> {
-        self.clear_game_tests();
+        self.clear_game_tests(lp);
         let mut infos = Vec::new();
-        for pos in self.finder_positions(finder) {
-            infos.extend(self.test_info_at(pos, retry));
+        for pos in self.finder_positions(lp, finder) {
+            infos.extend(self.test_info_at(lp, pos, retry));
         }
         for (key, def) in self.finder_tests(finder) {
-            infos.extend(self.test_info_for(key, def, steps, retry)?);
+            infos.extend(self.test_info_for(lp, key, def, steps, retry)?);
         }
         if infos.is_empty() {
-            self.feedback_unbroadcast(Text::translate("commands.test.no_tests", &[]));
+            self.feedback_unbroadcast(lp, Text::translate("commands.test.no_tests", &[]));
             return Ok(0);
         }
         self.server.game_tests.0.failed.clear();
-        self.feedback_unbroadcast(Text::translate(
-            "commands.test.run.running",
-            &[Text::literal(infos.len().to_string())],
-        ));
-        let grid = Grid::new(self.test_around(), per_row);
-        self.track_and_start_command_runner(infos, grid);
+        self.feedback_unbroadcast(
+            lp,
+            Text::translate(
+                "commands.test.run.running",
+                &[Text::literal(infos.len().to_string())],
+            ),
+        );
+        let grid = Grid::new(self.test_around(lp), per_row);
+        self.track_and_start_command_runner(lp, infos, grid);
         Ok(1)
     }
     /// `CommandSourceStack.sendFailure`.
-    pub(in crate::game::server_side) fn test_failure(&mut self, message: Text) {
+    pub(in crate::game::server_side) fn test_failure(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        message: Text,
+    ) {
         if self
             .server
             .command_source
@@ -74,6 +82,7 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         self.send_command_output(
+            lp,
             mod_api::CommandFeedback::Failure,
             message.with_color(text::RED),
         );
@@ -81,23 +90,29 @@ impl crate::game::ServerGame<'_> {
     /// `createGameTestInfo`: the test of a test instance block.
     pub(in crate::game::server_side) fn test_info_at(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: Pos,
         retry: Retry,
     ) -> Option<Info> {
-        let key = self.test_instance_at(pos).and_then(|b| b.data.test.clone());
-        if self.test_instance_at(pos).is_none() {
-            self.test_failure(Text::translate(
-                "commands.test.error.test_instance_not_found.position",
-                &[pos.0, pos.1, pos.2].map(|v| Text::literal(v.to_string())),
-            ));
+        let key = self
+            .test_instance_at(lp, pos)
+            .and_then(|b| b.data.test.clone());
+        if self.test_instance_at(lp, pos).is_none() {
+            self.test_failure(
+                lp,
+                Text::translate(
+                    "commands.test.error.test_instance_not_found.position",
+                    &[pos.0, pos.1, pos.2].map(|v| Text::literal(v.to_string())),
+                ),
+            );
             return None;
         }
         let Some(def) = key.as_deref().and_then(|k| self.test_def(k)) else {
-            let name = self.test_name(pos);
-            self.test_failure(Text::translate(
-                "commands.test.error.non_existant_test",
-                &[name],
-            ));
+            let name = self.test_name(lp, pos);
+            self.test_failure(
+                lp,
+                Text::translate("commands.test.error.non_existant_test", &[name]),
+            );
             return None;
         };
         let key = key.unwrap_or_default();
@@ -106,37 +121,41 @@ impl crate::game::ServerGame<'_> {
         } else {
             format!("minecraft:{key}")
         };
-        if !self.verify_test_structure(&def.structure) {
+        if !self.verify_test_structure(lp, &def.structure) {
             return None;
         }
-        let rotation = self.test_rotation(pos);
+        let rotation = self.test_rotation(lp, pos);
         let id = self.server.game_tests.0.next_id();
-        Some(Info::new(id, key, def, Some(pos), self.common.dim, rotation).with_retry(retry))
+        Some(Info::new(id, key, def, Some(pos), lp.common.lv.dim(), rotation).with_retry(retry))
     }
     /// `toGameTestInfo`: a test without a block, in the level in place.
     pub(in crate::game::server_side) fn test_info_for(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         key: String,
         def: TestDef,
         steps: i32,
         retry: Retry,
     ) -> R<Option<Info>> {
-        if !self.verify_test_structure(&def.structure) {
+        if !self.verify_test_structure(lp, &def.structure) {
             return Ok(None);
         }
         // `server.getLevel(dimension)`: the server's levels.
         let dim = match def.dimension.as_str() {
             "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end" => {
-                Some(Dim::from_id(&def.dimension))
+                Dim::try_from_id(&def.dimension)
             }
             _ => None,
         }
-        .filter(|d| *d == self.common.dim || !self.common.options.execution_role.is_client());
+        .filter(|d| *d == lp.common.lv.dim() || !self.common.options.execution_role.is_client());
         let Some(dim) = dim else {
-            self.test_failure(Text::literal(format!(
-                "Could not resolve level for dimension: {}",
-                def.dimension
-            )));
+            self.test_failure(
+                lp,
+                Text::literal(format!(
+                    "Could not resolve level for dimension: {}",
+                    def.dimension
+                )),
+            );
             return Ok(None);
         };
         let rotation = rotation_for_steps(steps).ok_or_else(|| err("command.failed", &[]))?;
@@ -146,8 +165,12 @@ impl crate::game::ServerGame<'_> {
         ))
     }
     /// `TestCommand.verify`.
-    pub(in crate::game) fn test_verify(&mut self, ctx: &Context) -> R<i32> {
-        self.clear_game_tests();
+    pub(in crate::game) fn test_verify(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
+        self.clear_game_tests(lp);
         let tests = match ctx.get("tests") {
             Some(Arg::Str(pattern)) => sunrise_command::args::select_resources(
                 self.common.ui.registries.ids("minecraft:test_instance"),
@@ -160,16 +183,16 @@ impl crate::game::ServerGame<'_> {
         };
         let finder = Finder::Selection { tests, copies: 1 };
         let mut infos = Vec::new();
-        for pos in self.finder_positions(&finder) {
-            infos.extend(self.test_info_at(pos, Retry::none()));
+        for pos in self.finder_positions(lp, &finder) {
+            infos.extend(self.test_info_at(lp, pos, Retry::none()));
         }
         for (key, def) in self.finder_tests(&finder) {
-            infos.extend(self.test_info_for(key, def, 0, Retry::none())?);
+            infos.extend(self.test_info_for(lp, key, def, 0, Retry::none())?);
         }
         self.server.game_tests.0.failed.clear();
         let batches = verify_batches(&infos, || self.server.game_tests.0.next_id());
-        let grid = Grid::new(self.test_around(), 10).clearing();
-        self.track_and_start_batches(batches, RunnerOptions::verify(grid));
+        let grid = Grid::new(self.test_around(lp), 10).clearing();
+        self.track_and_start_batches(lp, batches, RunnerOptions::verify(grid));
         Ok(1)
     }
 }

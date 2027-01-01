@@ -1,0 +1,5 @@
+ids = [
+    "fn:move_energy",
+]
+why = "Allow move_energy to accept a mod's own &dyn EnergyHandler alongside &Capability<dyn EnergyHandler> through EnergyEndpoint, mirroring NeoForge's EnergyHandlerUtil.move and Sunrise's resource_util::Attributed pattern, so cable networks and directly composed handlers can transfer without fabricating a Capability."
+migrate = "Calls passing &Capability<dyn EnergyHandler> continue to work via From<&Capability<dyn EnergyHandler>> for EnergyEndpoint; update code naming move_energy's function-pointer type, or pass a &dyn EnergyHandler directly (leaving Overanswered.owner None if a bare handler overanswers). Rebuild native mods against the updated SDK."

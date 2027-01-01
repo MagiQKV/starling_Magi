@@ -1,7 +1,11 @@
 use crate::catalog::{Catalog, Hook, Side};
 use crate::source::{GameDomain, SourceLayout};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +80,8 @@ pub(crate) struct Routing {
     pub(crate) hooks: BTreeMap<String, HookRoute>,
     pub(crate) host: BTreeMap<GameplayPackage, BTreeMap<String, HostRoute>>,
     pub(crate) items: BTreeMap<GameplayPackage, HostRoute>,
+    /// Host entries a side forwards straight to its game whose method takes the turn as `lp`.
+    pub(crate) lp: BTreeMap<GameplayPackage, BTreeSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -85,9 +91,10 @@ pub(crate) struct HookRoute {
     pub(crate) receiver_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Borrow {
+    #[default]
     None,
     Shared,
     Mutable,
@@ -109,6 +116,15 @@ pub(crate) struct HostRoute {
     pub(crate) kind: RouteKind,
     pub(crate) owner: String,
     pub(crate) borrow: Borrow,
+    /// The callee takes the side's view as its first parameter (`at`), so the forwarder lends `self`.
+    #[serde(default)]
+    pub(crate) by_view: bool,
+    /// How the callee takes the turn (`lp`) after its receiver; `none` when it does not take one.
+    #[serde(default)]
+    pub(crate) lp: Borrow,
+    /// The callee only decides whether the view is lent (`()` for the view); the forwarder lends `self`.
+    #[serde(default)]
+    pub(crate) view: bool,
 }
 
 impl HostRoute {
@@ -154,20 +170,43 @@ impl HostRoute {
                 "{method}: callee owner is outside the target's dependency graph"
             ));
         }
+        // The game's side answers through its view (`ServerAt`/`ClientAt`): `self.g` is the game and `self.lp` the turn.
+        let view = package != GameplayPackage::Common;
         let receiver = match (self.kind, self.borrow, package) {
             (_, Borrow::None, _) => None,
-            (RouteKind::Common, Borrow::Shared, p) if p != GameplayPackage::Common => {
-                Some("&self.common")
-            }
-            (RouteKind::Common, Borrow::Mutable, p) if p != GameplayPackage::Common => {
-                Some("&mut self.common")
-            }
+            (RouteKind::Common, Borrow::Shared, _) if view => Some("&self.g.common"),
+            (RouteKind::Common, Borrow::Mutable, _) if view => Some("&mut self.g.common"),
+            (_, Borrow::Shared, _) if view => Some("self.g"),
+            (_, Borrow::Mutable, _) if view => Some("&mut *self.g"),
             _ => Some("self"),
+        };
+        if self.by_view && !view {
+            return Err(format!("{method}: only a side's view can be lent"));
+        }
+        let receiver = if self.by_view { Some("self") } else { receiver };
+        let lends_turn = receiver.is_some() && view && !self.by_view;
+        if self.lp != Borrow::None && !lends_turn {
+            return Err(format!(
+                "{method}: the turn is lent only after a receiver on a side's view"
+            ));
+        }
+        let lp = match (lends_turn, self.lp, self.kind) {
+            (false, ..) | (_, Borrow::None, _) => None,
+            (true, Borrow::Mutable, RouteKind::Common) => Some("&mut self.lp.common"),
+            (true, Borrow::Shared, RouteKind::Common) => Some("&self.lp.common"),
+            (true, Borrow::Mutable, _) => Some("&mut *self.lp"),
+            (true, Borrow::Shared, _) => Some("self.lp"),
         };
         let args = match (receiver, args.is_empty()) {
             (None, _) => args.to_owned(),
-            (Some(receiver), true) => receiver.to_owned(),
-            (Some(receiver), false) => format!("{receiver}, {args}"),
+            (Some(receiver), true) => match lp {
+                Some(lp) => format!("{receiver}, {lp}"),
+                None => receiver.to_owned(),
+            },
+            (Some(receiver), false) => match lp {
+                Some(lp) => format!("{receiver}, {lp}, {args}"),
+                None => format!("{receiver}, {args}"),
+            },
         };
         if trait_route {
             let game = package.game_type();
@@ -204,6 +243,12 @@ impl Routing {
 
     pub(crate) fn host_route(&self, package: GameplayPackage, key: &str) -> Option<&HostRoute> {
         self.host.get(&package)?.get(key)
+    }
+
+    pub(crate) fn lends_turn(&self, package: GameplayPackage, key: &str) -> bool {
+        self.lp
+            .get(&package)
+            .is_some_and(|entries| entries.contains(key))
     }
 
     pub(crate) fn catalog(&self, root: &Path) -> Result<Catalog, String> {

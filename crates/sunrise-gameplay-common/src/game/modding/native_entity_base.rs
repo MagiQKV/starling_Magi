@@ -15,7 +15,7 @@ pub mod owned {
 
 /// The base state vanilla gives every entity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EntityBase {
+pub struct NativeEntityBase {
     /// `Entity.getRemainingFireTicks`, saved as the short `Fire`.
     pub fire_ticks: i32,
     /// `Entity.isInvulnerable`, saved as `Invulnerable`.
@@ -28,7 +28,7 @@ pub struct EntityBase {
     pub glowing: bool,
 }
 
-impl EntityBase {
+impl NativeEntityBase {
     /// The values a saved entity compound holds, as `Entity.load` reads them.
     pub fn read(tag: Option<&Tag>) -> Self {
         let Some(tag) = tag else {

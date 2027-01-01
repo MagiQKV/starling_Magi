@@ -14,10 +14,16 @@ const FSH: &str = "#version 330\nlayout(std140) uniform Tint {\n    float value;
     layout(location = 0) out vec4 fragColor;\n\
     void main() {\n    fragColor = vec4(value, 0.0, 0.0, 1.0);\n}\n";
 
-/// One pass of the disc or the stars (`stars`) after `CoreSky::prepare` uploaded the blocks
+enum SkyPart {
+    Disc,
+    DarkDisc,
+    Stars,
+}
+
+/// One pass of the selected part after `CoreSky::prepare` uploaded the blocks
 /// (and `poly_globals`): the red of the target's middle.
-fn red(device: &wgpu::Device, queue: &wgpu::Queue, sky: &mut CoreSky, stars: bool) -> u8 {
-    pixel(device, queue, sky, stars, None)[0]
+fn red(device: &wgpu::Device, queue: &wgpu::Queue, sky: &mut CoreSky, part: SkyPart) -> u8 {
+    pixel(device, queue, sky, part, None)[0]
 }
 
 /// [`red`]'s whole pixel, with `poly_globals` uploaded.
@@ -25,7 +31,7 @@ fn pixel(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     sky: &mut CoreSky,
-    stars: bool,
+    part: SkyPart,
     poly_globals: Option<&super::super::expression_blocks::PolyGlobalsBytes>,
 ) -> [u8; 4] {
     const SIZE: u32 = 16;
@@ -72,7 +78,13 @@ fn pixel(
     for extra in sky.expression_blocks() {
         extra.set_globals(poly_globals);
     }
-    sky.prepare(&mut uploads, &mut encoder, &blocks, Some(&blocks));
+    sky.prepare(
+        &mut uploads,
+        &mut encoder,
+        Some(&blocks),
+        Some(&blocks),
+        Some(&blocks),
+    );
     {
         let color_view = color.create_view(&Default::default());
         let depth_view = depth.create_view(&Default::default());
@@ -97,10 +109,10 @@ fn pixel(
             }),
             ..Default::default()
         });
-        if stars {
-            sky.draw_stars(&mut pass);
-        } else {
-            sky.draw_disc(&mut pass);
+        match part {
+            SkyPart::Disc => sky.draw_disc(&mut pass),
+            SkyPart::DarkDisc => sky.draw_dark_disc(&mut pass),
+            SkyPart::Stars => sky.draw_stars(&mut pass),
         }
     }
     encoder.copy_texture_to_buffer(
@@ -125,8 +137,8 @@ fn pixel(
     pixels[at..at + 4].try_into().unwrap()
 }
 
-/// The disc and the stars each read their own `Tint`, from their own shader's file (the same
-/// name in both): each its own value, in a block after vanilla's four. Values a unorm byte
+/// Both discs read the sky's `Tint` and the stars read their own, in a block after vanilla's four.
+/// Values a unorm byte
 /// holds exactly (0.2 is 51, 0.6 is 153).
 #[test]
 #[ignore = "daily"]
@@ -178,12 +190,13 @@ fn a_pack_sky_and_stars_read_their_expression_uniforms() {
     for blocks in sky.expression_blocks() {
         blocks.evaluate(&Default::default());
     }
-    assert_eq!(red(&device, &queue, &mut sky, false), 51);
-    assert_eq!(red(&device, &queue, &mut sky, true), 153);
+    assert_eq!(red(&device, &queue, &mut sky, SkyPart::Disc), 51);
+    assert_eq!(red(&device, &queue, &mut sky, SkyPart::DarkDisc), 51);
+    assert_eq!(red(&device, &queue, &mut sky, SkyPart::Stars), 153);
 }
 
 /// Polytone's `PolyGlobals`, imported from the built-in `polytone_globals.glsl` beside an
-/// expression uniform: the disc and the stars each read the block's bytes as the game gives
+/// expression uniform: the discs and the stars each read the block's bytes as the game gives
 /// them (the player's block at x 153, y 64), and their own `Tint` in its block after it.
 #[test]
 #[ignore = "daily"]
@@ -234,7 +247,7 @@ fn a_pack_sky_reads_poly_globals() {
     .unwrap_or_else(|e| panic!("{e}"))
     .expect("the pipelines");
     let reads: Vec<bool> = sky.expression_blocks().map(|b| b.reads_globals()).collect();
-    assert_eq!(reads, [true, true]);
+    assert_eq!(reads, [true, true, true]);
     for blocks in sky.expression_blocks() {
         blocks.evaluate(&Default::default());
     }
@@ -243,10 +256,12 @@ fn a_pack_sky_reads_poly_globals() {
         ..Default::default()
     }
     .std140();
-    let mut drawn = |stars, given| pixel(&device, &queue, &mut sky, stars, given);
-    assert_eq!(drawn(false, Some(&globals)), [64, 51, 153, 255]);
-    assert_eq!(drawn(true, Some(&globals)), [64, 153, 153, 255]);
+    let mut drawn = |part, given| pixel(&device, &queue, &mut sky, part, given);
+    assert_eq!(drawn(SkyPart::Disc, Some(&globals)), [64, 51, 153, 255]);
+    assert_eq!(drawn(SkyPart::DarkDisc, Some(&globals)), [64, 51, 153, 255]);
+    assert_eq!(drawn(SkyPart::Stars, Some(&globals)), [64, 153, 153, 255]);
     // No globals given: the block reads zeros.
-    assert_eq!(drawn(false, None), [0, 51, 0, 255]);
-    assert_eq!(drawn(true, None), [0, 153, 0, 255]);
+    assert_eq!(drawn(SkyPart::Disc, None), [0, 51, 0, 255]);
+    assert_eq!(drawn(SkyPart::DarkDisc, None), [0, 51, 0, 255]);
+    assert_eq!(drawn(SkyPart::Stars, None), [0, 153, 0, 255]);
 }

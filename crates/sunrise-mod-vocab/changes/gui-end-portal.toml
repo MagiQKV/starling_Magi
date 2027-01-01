@@ -1,0 +1,3 @@
+ids = ["method:GuiCanvas::end_portal"]
+why = "GuiCanvas::end_portal(rect) fills a rectangle with the End portal's starfield (vanilla 26.3 WinScreen's GuiGraphicsExtractor.fill(RenderPipelines.END_PORTAL, ...) over end_sky.png and end_portal.png), projected from the screen and moving with the game time, under the canvas's pose and scissor. A local mod port's screen needs it for a starfield background."
+migrate = "Call canvas.end_portal([x, y, w, h]) inside DrawContext::draw_gui."

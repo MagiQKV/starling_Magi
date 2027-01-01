@@ -24,7 +24,7 @@ mod condition;
 mod config;
 mod custom;
 mod discover;
-mod identity;
+pub mod identity;
 mod lang;
 mod macros;
 mod options;
@@ -48,28 +48,36 @@ pub use config::{
 };
 pub use custom::{Custom, Val};
 pub use discover::{Found, candidates, discover};
-pub use identity::{IRIS_VERSION, asked as asks_for_identity};
+pub use identity::{
+    IRIS_VERSION, asked as asks_for_identity, asked_cancellable as asks_for_identity_cancellable,
+};
 pub use lang::Lang;
 pub use macros::{MC_VERSION, Macros, RENDER_STAGES, render_stage};
 pub use options::{
-    PackOption, apply as apply_options, choose as choose_option, chosen_file, chosen_text, options,
-    parse_chosen, read_properties, switches_on, value_options, with_options,
+    MAX_OPTION_INCLUDE_BYTES, OptionRead, PackOption, admitted_options_and_switches,
+    apply as apply_options, choose as choose_option, chosen_file, chosen_text, options,
+    options_from_admitted, options_from_sources, parse_chosen, properties_from_admitted,
+    properties_from_sources, properties_macros, read_properties, read_properties_from_sources,
+    source_options_and_switches, switches_on, value_options, walk_included_option_files,
+    with_options,
 };
-pub use pack::{Pack, PackError};
+pub use pack::{Pack, PackError, PackInputs};
 pub use post::{
     Blend, BufferObject, BufferSize, CELESTIAL_BLEND, CustomImage, DEVICELESS_INTERFACE_LIMITS,
     Factor, GameInputs, Group, ImageSize, Indirect, ModPackProgram, ModPackProgramRequest,
 };
 pub use post::{
-    Post, PostProgram, STARS_BLEND, ShadowCulling, Skipped, SkySwitches, TRANSLUCENT_BLEND,
-    dimension_folder, dimension_folder_named, load_post, program_stages,
+    ComputeStageAttempt, LoaderRefusal, Post, PostProgram, STARS_BLEND, ShadowCulling, Skipped,
+    SkySwitches, TRANSLUCENT_BLEND, dimension_folder, dimension_folder_named, load_post,
+    load_post_cancellable, load_post_with_sizes, post_program_fallback_chains,
+    post_program_supported, program_enabled_from_sources, program_stages,
 };
-pub use preprocess::{Diagnostic, Origin, Preprocessed, preprocess};
+pub use preprocess::{Diagnostic, Origin, Preprocessed, include_targets, preprocess};
 pub use properties::{Entry, Note, Properties, Tonemap};
 pub use screens::{Item as ScreenItem, Screens};
 pub use textures::{
     CustomTexture, Dim as TextureDim, EVERY_STAGE, PngError, Texels, Texture, TextureSource,
-    decode_png, load_textures, resolve_resources,
+    decode_png, load_textures, resolve_resources, resolve_resources_cancellable,
 };
 pub use translate::{
     AlphaTest, ComputeProgram, DRAW_UNIFORMS, Error, GbuffersInputs, GeometryInputs, Image,

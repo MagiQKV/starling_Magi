@@ -1,0 +1,10 @@
+ids = [
+    "fn:content::resource_util::extract_first",
+    "fn:content::resource_util::find_extractable_resource",
+    "fn:content::resource_util::move_first",
+    "fn:content::resource_util::move_first_stacking",
+    "fn:content::resource_util::move_resources",
+    "fn:content::resource_util::move_resources_stacking",
+]
+why = "A transfer helper's predicate now receives the host beside the candidate, as NeoForge 26.3's ResourceHandlerUtil runs the caller's predicate in the caller's own scope. A mod's own container rule (its isValidForInsertion, which reads through the host) can be the predicate without copying the helper's probe."
+migrate = "Give every filter two arguments: `|_, r| ...` where it ignores the host, or `|host, r| ...` where the rule reads the host. Pass the current transaction as before. Rebuild native mods against the updated SDK."

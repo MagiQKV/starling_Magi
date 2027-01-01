@@ -2,8 +2,8 @@
 //! `PlayerRef` (docs/modding/src/how-to/native-mods.md): `Player.getLastDeathLocation` and
 //! `setLastDeathLocation`, as a `GlobalPos` (the dimension's key and the
 //! block), so a death in a dimension that is not open still reads. It is kept
-//! in the player's record (swapped into `level.last_death` for the player's
-//! turn), saved as `LastDeathLocation`, and sent with their next respawn
+//! in the player's record (`PlayerData.last_death`), saved as
+//! `LastDeathLocation`, and sent with their next respawn
 //! packet, which is what the recovery compass follows. Players resolve
 //! through the shared player-handle path (`native_server.rs`), so reads return
 //! None for a stale handle, for a player who isn't online here or whose record
@@ -16,8 +16,12 @@ use sunrise_core::position::BlockPos;
 pub trait NativePlayerDeathGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// The dimension and block of the player's last death
     /// (`Player.getLastDeathLocation`).
-    fn player_last_death_location(&self, player: PlayerRef) -> Option<GlobalPos> {
-        let (dimension, [x, y, z]) = self.native_player_last_death_record(player)?;
+    fn player_last_death_location(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<GlobalPos> {
+        let (dimension, [x, y, z]) = self.native_player_last_death_record(lp, player)?;
         let dimension = Identifier::parse(&dimension).ok()?;
         Some(GlobalPos::new(dimension, BlockPos::new(x, y, z)))
     }
@@ -45,6 +49,7 @@ pub mod tests {
 
         let (tx, _rx) = mpsc::channel();
         let mut guest = Guest::new(
+            sunrise_sim::lan::TestSlab::new().alloc(),
             Joined {
                 conn,
                 uuid,

@@ -39,7 +39,7 @@ GuiGraphicsExtractor.enableScissor	port	crates/sunrise-client-render/src/screen_
 GuiGraphicsExtractor.outline	port	crates/sunrise-client-gameplay/src/game/interface/key_focus.rs::draw_outline	gap: minor: the one-pixel outline is drawn only as the keyboard focus ring, in white; no other screen outlines a rectangle
 GuiGraphicsExtractor.innerFill	port	crates/sunrise-client-render/src/hud/batch.rs::HudBatch::fill	gap: minor: one colour only; a second gradient colour (color2) is not drawn
 GuiGraphicsExtractor.textWithWordWrap	port	crates/sunrise-client-render/src/screen_draw.rs::Measure::split	gap: minor: only the wrap; the caller draws each line at y+9
-GuiGraphicsExtractor.blitSprite	port	crates/sunrise-client-render/src/hud/batch.rs::HudBatch::sprite_scaled	gap: minor: tile and nine-slice scaling is in ui.rs (tiled, draw_nine_slice)
+GuiGraphicsExtractor.blitSprite	port	crates/sunrise-client-render/src/ui.rs::nine_slice	whole-sprite (nine_slice) and sub-rect (sprite_sub) scaling and modifiers in ui.rs
 GuiGraphicsExtractor.blitNineSliceInnerSegment	port	crates/sunrise-client-render/src/ui.rs::draw_nine_slice	inner segments of a nine-slice sprite
 GuiGraphicsExtractor.blitTiledSprite	port	crates/sunrise-client-render/src/ui.rs::tiled
 GuiGraphicsExtractor.innerBlit	port	crates/sunrise-client-render/src/screen_draw.rs::blit	texture rectangle by UV; the atlas lookup is in HudBatch::rect_uv

@@ -24,6 +24,7 @@ pub(crate) mod tests {
                     health::{DamageLevel, LentLevel},
                     mobs::{Mob, ai},
                     motion::MotionWorld,
+                    store::base::{DEFAULT_MAX_AIR, EntityBase},
                 };
 
                 let trace = Trace::default();
@@ -35,22 +36,24 @@ pub(crate) mod tests {
                     .into(),
                     || {
                         with_game(|game| {
+                            game.with_turn(|game, lp2| {
                             game.options.dedicated = Some(Vec::new());
-                            let (common, server) =
-                                sunrise_gameplay_common::game::SideGame::common_and_state_mut(game);
-                            server
+                            lp2.lv
                                 .streaming
-                                .insert_remote(&mut common.world, Chunk::empty(0, 0));
+                                .insert_remote(&mut lp2.common.lv.world, Chunk::empty(0, 0));
                             let registry = game.pack.assets.registry;
                             let farmland = registry.default_state("minecraft:farmland").unwrap();
                             let [x, y, z] = FIELD;
-                            game.world.set(x, y, z, farmland).unwrap();
+                            lp2.common.lv.world.set(x, y, z, farmland).unwrap();
                             let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-                            let mut lent = LentLevel::take(&mut game.world);
+                            let mut lent = LentLevel::take(&mut lp2.common.lv.world).unwrap();
                             {
-                                let view = game.mob_world_base(&[]);
+                                let host = sunrise_gameplay::game::server_side::ServerAtRef { g: &*game, lp: &*lp2 };
+                                let view = host.mob_world_base(&[]);
+                                let damage_tags = sunrise_entity_data::damage::test_generation(&[]);
                                 let mut level = DamageLevel::lent(
-                                    &game.world,
+                                    &lp2.common.lv.world,
+                                    game.level_data.game_time,
                                     registry,
                                     &mut lent,
                                     Some(sunrise_gameplay_common::game::tables::GameItems::items(
@@ -58,6 +61,8 @@ pub(crate) mod tests {
                                     )),
                                     Some(&game.pack.block_registries),
                                     &game.damage_hooks,
+                                    &damage_tags,
+                                    &sunrise_sim::mobs::EmptyRides,
                                 );
                                 for walking in [false, true] {
                                     let (start_y, velocity) = if walking {
@@ -66,19 +71,28 @@ pub(crate) mod tests {
                                         // Even the smallest random draw cannot pass this short fall.
                                         (64.125, Vec3::new(0.0, -0.5, 0.0))
                                     };
-                                    let mut mob = Mob::new(
-                                        LANDING,
-                                        pig.clone(),
+                                    let mut mob = Mob::new(pig.clone(), 0.0);
+                                    let mut base = EntityBase::new(
+                                        mod_api::EntityId::new(LANDING).unwrap(),
+                                        mob.kind.type_key,
+                                        [0, 0, 0, LANDING as i32],
                                         Vec3::new(1.5, start_y, 1.5),
-                                        0.0,
+                                        DEFAULT_MAX_AIR,
                                     );
                                     mob.ai.goals = Default::default();
                                     mob.ai.targets = Default::default();
-                                    mob.ground.on_ground = walking;
-                                    mob.core.velocity = velocity;
+                                    base.flags.set(sunrise_sim::store::base::BaseFlags::ON_GROUND, walking);
+                                    base.velocity = velocity;
+                                    let mut synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
                                     let mut trample = None;
+                                    let old_pos = mob.server_old().pos;
                                     let progress = ai::tick_until_consumption(
-                                        &mut mob,
+                                        &mut sunrise_sim::mobs::MobTurn {
+                                            mob: &mut mob,
+                                            base: &mut base,
+                                            synced: &mut synced,
+                                        },
+                                        old_pos,
                                         &view,
                                         &mut level,
                                         &mut Vec::new(),
@@ -89,24 +103,25 @@ pub(crate) mod tests {
                                         matches!(progress, ai::TickProgress::Complete(true)),
                                         "walking={walking}: {progress:?}"
                                     );
-                                    assert!(mob.ground.on_ground);
-                                    assert_eq!(mob.core.position.y, LANDING_Y);
-                                    assert_eq!(mob.fall_distance, 0.0);
-                                    assert_eq!(mob.core.position.x > 1.5, walking);
+                                    assert!(base.flags.contains(sunrise_sim::store::base::BaseFlags::ON_GROUND));
+                                    assert_eq!(base.position().y, LANDING_Y);
+                                    assert_eq!(base.fall_distance, 0.0);
+                                    assert_eq!(base.position().x > 1.5, walking);
                                 }
                             }
-                            lent.give_back(&mut game.world);
+                            lent.give_back(&mut lp2.common.lv.world).unwrap();
 
                             // The guest motion pass finishes a short fall by itself:
                             // `None` means no continuation and no return to the owning host.
                             let mut guest =
                                 PlayerMotion::new(game.motion, Vec3::new(1.5, LANDING_Y, 1.5));
                             guest.fall_distance = 0.125;
-                            let (player_uuid, level, session_lock) =
-                                sunrise_gameplay_common::game::side_ops::world::WorldSideGameExt::side_game_side_meta(game);
-                            let side = game_side!(
+                            let meta =
+                                sunrise_gameplay_common::game::side_ops::world::WorldSideGameExt::side_game_side_meta(game, &lp2.common, &lp2.pl);
+                            let session_lock = meta.session_lock;
+                            let side = game_side!(lp2;
                                 game.common,
-                                (player_uuid, level, session_lock),
+                                meta,
                                 game.common.level.enabled_features.as_arc(),
                                 session_lock.then(|| game.common.res.items())
                             );
@@ -118,16 +133,20 @@ pub(crate) mod tests {
                                 (None, Some(tables)) => &tables.items,
                                 (None, None) => game.common.res.items(),
                             };
+                            let damage_tags = sunrise_entity_data::damage::test_generation(&[]);
                             let mut motion = MotionWorld {
                                 side: &side,
                                 entities: &[],
                                 player: &mut guest,
-                                scene: &mut game.common.world,
+                                scene: &mut lp2.common.lv.world,
                                 assets: &game.common.pack.assets,
                                 collision_binding: game.common.collision,
                                 resources: game.common.motion,
+                                game_time: game.common.level_data.game_time,
+                                health_rules: game.common.level_data.health_rules,
                                 health: &game.common.health_resources,
                                 tag_items: Some(items),
+                                damage_tags: &damage_tags,
                                 loop_context: &game.common.loop_context,
                                 damage_hooks: &game.common.damage_hooks,
                                 block_registries: Some(&game.common.pack.block_registries),
@@ -144,8 +163,9 @@ pub(crate) mod tests {
                                     .is_none()
                             );
                             assert_eq!(guest.fall_distance, 0.0);
-                            assert_eq!(game.world.block(x, y, z), farmland);
+                            assert_eq!(lp2.common.lv.world.block(x, y, z), farmland);
                             assert!(trace.lock().unwrap().is_empty());
+                        });
                         });
                     },
                 );

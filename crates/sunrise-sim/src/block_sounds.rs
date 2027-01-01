@@ -3,6 +3,7 @@
 use crate::blocks::BlockFacts;
 use crate::mobs::{Mob, MobWorld};
 use crate::motion::FrictionLevel;
+use crate::store::base::EntityBase;
 use mod_api::{BlockSoundCause, BlockSoundType};
 use std::borrow::Cow;
 use sunrise_core::position::BlockPos;
@@ -48,13 +49,14 @@ impl MobWorld<'_> {
     pub(crate) fn block_sound_type(
         &self,
         m: &Mob,
+        base: &EntityBase,
         [x, y, z]: [i32; 3],
         state: BlockStateId,
         cause: BlockSoundCause,
     ) -> Cow<'_, BlockSoundType> {
         let (pos, entity) = (
             BlockPos::new(x, y, z),
-            Some((m.core.id, m.kind.id.as_str())),
+            Some((base.id.get(), m.kind.id.as_str())),
         );
         let level = FrictionLevel {
             world: self.world,

@@ -1,0 +1,2 @@
+# PACKAGE TEST TARGET daily REASON
+sunrise-client cut_layout::game::server_side::commands::component_default_predicate_tests::item_tests_read_prototype_components_under_the_patch lib daily resources

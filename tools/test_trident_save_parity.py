@@ -17,10 +17,11 @@ def fields(entity, keys):
 
 def groups():
     trident = '@e[type=trident,limit=1]'
-    keys = ['pickup', 'HasBeenShot', 'LeftOwner']
+    keys = ['pickup', 'HasBeenShot', 'LeftOwner', 'crit']
     saves = []
     for saved in ['', 'pickup:0b', 'pickup:1b', 'pickup:2b',
-                  'HasBeenShot:1b,LeftOwner:1b', 'HasBeenShot:0b,LeftOwner:0b']:
+                  'HasBeenShot:1b,LeftOwner:1b', 'HasBeenShot:0b,LeftOwner:0b',
+                  'crit:1b', 'crit:0b']:
         saves.append(command('/kill @e[type=trident]', False))
         suffix = ',' + saved if saved else ''
         saves.append(command('/summon trident 12.5 234 8.5 {NoGravity:1b' + suffix + '}'))
@@ -28,7 +29,9 @@ def groups():
     saves.extend([
         {'op': 'tick', 'n': 1},
         *fields(trident, keys),
-        command(f'/data merge entity {trident} {{pickup:0b,HasBeenShot:0b,LeftOwner:0b}}'),
+        command(f'/data merge entity {trident} {{pickup:0b,HasBeenShot:0b,LeftOwner:0b,crit:1b}}'),
+        *fields(trident, keys),
+        command(f'/data merge entity {trident} {{crit:0b}}'),
         *fields(trident, keys),
         command('/kill @e[type=trident]', False),
     ])
@@ -77,12 +80,13 @@ def groups():
     ]):
         x = 4096 + index * 48
         entity = f'@e[type={kind},limit=1]'
-        saved_keys = keys if kind == 'trident' else keys[1:]
+        saved_keys = keys if kind == 'trident' else ['HasBeenShot', 'LeftOwner']
+        crit_tag = f',crit:{shot}b' if kind == 'trident' else ''
         reloads.extend([
             command(f'/forceload add {x} 4096', False),
             {'op': 'wait_chunks', 'chunks': [[x >> 4, 256]]},
             command(f'/summon {kind} {x + 8}.5 300 4104.5 '
-                    f'{{NoGravity:1b,HasBeenShot:{shot}b,LeftOwner:{shot}b}}'),
+                    f'{{NoGravity:1b,HasBeenShot:{shot}b,LeftOwner:{shot}b{crit_tag}}}'),
             *fields(entity, saved_keys),
             command(f'/forceload remove {x} 4096', False),
             {'op': 'tick', 'n': 60},

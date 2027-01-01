@@ -1,25 +1,26 @@
-use super::{Base, flag, motion, position, rotation};
+use super::{Base, flag};
 use crate::{
     entities::ExperienceOrb,
     nbt_path::int_value,
-    save::{float, number, put},
+    save::{number, put},
+    store::base::EntityBase,
 };
-use sunrise_core::nbt::Tag;
+use sunrise_core::{geometry::Vec3, nbt::Tag};
 
 /// `ExperienceOrb`: Fire, Health, Age, Value, Count.
-pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
-    let base = Base {
+pub fn orb_to_nbt(o: &ExperienceOrb, base: &EntityBase) -> Tag {
+    let writer = Base {
         id: "minecraft:experience_orb",
-        uuid,
-        position: o.core.position,
-        motion: o.core.velocity,
-        rotation: o.rotation,
+        uuid: base.uuid,
+        position: base.position(),
+        motion: base.velocity,
+        rotation: [base.yaw, base.pitch],
         on_ground: o.ground.on_ground,
-        fall_distance: o.fall_distance,
+        fall_distance: base.fall_distance,
     };
-    let mut tag = base.tag(None);
+    let mut tag = writer.tag(None);
     for (key, value) in [
-        ("Fire", Tag::Short(o.fire_ticks as i16)),
+        ("Fire", Tag::Short(base.fire_ticks as i16)),
         ("Health", Tag::Short(o.health as i16)),
         ("Air", Tag::Short(o.air as i16)),
         // `putShort("Age", (short) age)`.
@@ -30,29 +31,24 @@ pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
         put(&mut tag, key, value);
     }
     // Entity.saveWithoutId writes NoGravity only when set.
-    if o.no_gravity {
+    if o.no_gravity || base.synced().no_gravity() {
         put(&mut tag, "NoGravity", Tag::Byte(1));
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove_str("NoGravity");
     }
     tag
 }
-/// One orb with its merged `Count`.
-pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
-    let Some(position) = position(tag) else {
-        return Vec::new();
-    };
+/// One orb's body fields with its merged `Count`.
+pub fn orb_from_nbt(tag: &Tag, position: Vec3) -> ExperienceOrb {
     // `ExperienceOrb.readAdditionalSaveData`: `input.read("Count", ExtraCodecs.POSITIVE_INT).orElse(1)`.
     let count = number(tag.get("Count"))
         .map(|n| n as i32)
         .filter(|&n| n >= 1)
         .unwrap_or(1) as u32;
-    let orb = ExperienceOrb {
+    ExperienceOrb {
         size_answer: None,
-        fire_ticks: number(tag.get("Fire")).unwrap_or(0) as i16 as i32,
         attachment_lifetime: Default::default(),
-        fall_distance: float(tag.get("fall_distance")).unwrap_or(0.0),
-        rotation: rotation(tag),
         no_gravity: flag(tag, "NoGravity"),
-        core: crate::entity_core::EntityCore::new(0, position, motion(tag)),
         previous: position,
         // `getShortOr("Value", 0)`, unclamped.
         value: number(tag.get("Value")).unwrap_or(0) as i16 as i32,
@@ -60,11 +56,11 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
         age: tag.get("Age").and_then(int_value).unwrap_or(0) as i16 as i32,
         ground: sunrise_world::ground_support::GroundState::from_ground_flag(flag(tag, "OnGround")),
         count,
-        ticks: 0,
         health: number(tag.get("Health")).unwrap_or(5) as i32,
         air: number(tag.get("Air")).map_or(300, |air| air as i32), // getIntOr("Air", max)
         // ExperienceOrb's transient followingPlayer is never saved, so a loaded orb starts without one.
         following: None,
-    };
-    vec![orb]
+        first_tick: true,
+        stuck: Vec3::ZERO,
+    }
 }

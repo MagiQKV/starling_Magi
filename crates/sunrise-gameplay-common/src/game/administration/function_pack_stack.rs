@@ -58,7 +58,7 @@ impl PackStack {
                     .map(|(id, source)| DataPack::from_source(id.clone(), source.clone())),
             );
         }
-        let mut files = std::collections::BTreeMap::new();
+        let mut files = std::collections::BTreeMap::new(); // LOOKUP
         for (key, bytes) in contributed {
             if !sunrise_sim::lan::data::is_pack_registry_file(&key)
                 && let Err(e) = serde_json::from_slice::<Box<serde_json::value::RawValue>>(&bytes)
@@ -85,7 +85,7 @@ impl PackStack {
             );
         }
         layers.push(DataPack::from_source(
-            "mod_files".into(),
+            sunrise_world::worldgen::overrides::CONTRIBUTED_PACK.into(),
             sunrise_assets::resource_source::ResourceSource::indexed(files),
         ));
         layers.extend(self.enabled_packs().cloned());

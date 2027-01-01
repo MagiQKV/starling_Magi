@@ -7,6 +7,10 @@ use sunrise_gameplay_common::game::native_server::{
     ArgType, Dispatcher, HashMap, command_tree, json, register_dispatcher,
 };
 use sunrise_sim::mobs::Mob;
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase},
+    cold::ColdBase,
+};
 
 pub(crate) struct SelectorCommands(pub(crate) Arc<Mutex<Vec<CommandInvocation>>>);
 
@@ -136,28 +140,32 @@ fn entity_selection_has_no_additional_count_cap() {
                 .into(),
                 || {
                     sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
+                        game.with_turn(|game, lp| {
                         game.build_registries();
-                        game.register_native_commands();
+                        game.register_native_commands(lp);
                         let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
                         // Reversed insertion order rules out accidental list/ID ordering.
                         for id in (1000..1300).rev() {
                             let x = id - 1000 + 4;
                             sunrise_gameplay_common::game::test_fixtures::fixture_resident_column(
-                                &mut game.world,
+                                &mut lp.common.lv.world,
                                 ((x >> 4) as i32, 0),
                             );
-                            game.entities.mobs.push(Mob::new(
-                                id,
-                                cow.clone(),
+                            let mob = Mob::new(cow.clone(), 0.0);
+                            let base = EntityBase::new(
+                                mod_api::EntityId::new(id).unwrap(),
+                                mob.kind.type_key,
+                                [0, 0, 0, id as i32],
                                 Vec3::new(f64::from(x), 64.0, 5.0),
-                                0.0,
-                            ));
+                                DEFAULT_MAX_AIR,
+                            );
+                            game.admit_new_mob(lp, base, ColdBase::new(), mob);
                         }
-                        let epoch = game.player(12).unwrap().entity().epoch();
-                        game.as_guest(12, |game| {
+                        let epoch = game.player(lp, 12).unwrap().epoch();
+                        game.as_player(lp, 12, |game, lp| {
                             assert_eq!(
                                 game.perform_native_command(
-                                    12,
+                                    lp, 12,
                                     4,
                                     "selectall @e[type=minecraft:cow,sort=nearest]",
                                     false,
@@ -172,10 +180,17 @@ fn entity_selection_has_no_additional_count_cap() {
                             calls[0].argument("targets"),
                             Some(&Value::Entities(
                                 (1000..1300)
-                                    .map(|id| mod_api::EntityRef::new(epoch, id))
+                                    .map(|id| {
+                                        mod_api::EntityRef::new(
+                                            epoch,
+                                            mod_api::EntityId::new(id).unwrap(),
+                                            mod_api::Incarnation::ENTITY,
+                                        )
+                                    })
                                     .collect()
                             ))
                         );
+                    });
                     });
                 },
             );

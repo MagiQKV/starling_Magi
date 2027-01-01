@@ -1,20 +1,23 @@
 use super::{
-    BodyDigest, EntityGroups, Group, hash_guest, optional_tag, player_body, portal_values,
-    random_words, respawn, rotation, stack, tag, typed_shared, vec_bits, vec3,
+    EntityGroups, Group, hash_guest, optional_tag, player_body, portal_values, respawn, rotation,
+    tag, vec_bits, vec3,
 };
 use crate::game::{
     ServerGame,
-    server_side::nether_portal::{Plan, TransferredArrivalState},
+    lan_crafting::NO_RECORD,
+    server_side::{
+        nether_portal::Plan,
+        players::{Member, ServerPlayersRef},
+    },
 };
 use std::hash::{DefaultHasher, Hash};
-use sunrise_core::{geometry::Vec3, nbt::Tag, random::LegacyRandom};
-use sunrise_gameplay_common::game::{
-    end_state::{Arriving, GatewayJob},
-    entity::Entity,
-    entity_memory::{OffLevel, RemovedVehicle},
-};
+use sunrise_core::{geometry::Vec3, nbt::Tag};
+use sunrise_gameplay_common::game::end_state::GatewayJob;
 use sunrise_items::items::Items;
-use sunrise_sim::join_seq::JoinSeq;
+use sunrise_sim::{
+    lan::PlayerProgress as _,
+    store::entity_store::{RuntimeBits, SyncBits},
+};
 
 fn ordered<K: Copy + Ord, V>(entries: impl Iterator<Item = (K, V)>) -> Vec<(K, V)> {
     let mut sorted: Vec<_> = entries.collect();
@@ -30,94 +33,78 @@ fn sorted<T: Ord>(entries: impl Iterator<Item = T>) -> Vec<T> {
 
 pub(super) fn level(
     game: &ServerGame<'_>,
-    shared: &mut EntityGroups,
-    items: &Items,
+    lp: &crate::game::server_side::ServerTurn,
+    shared: &EntityGroups,
     out: &mut String,
 ) {
-    retained(game, shared, items).append(out, "retained_entities");
-    saved(game, shared).append(out, "entity_memory");
+    saved(game, lp, shared).append(out, "entity_memory");
     let mut portals = Group::default();
-    for (&id, &state) in ordered(game.server.portals.level.entities.iter()) {
-        portal_values(state).hash(portals.row(id, JoinSeq::UNJOINED));
+    let states = &lp.lv.portal_states.entities;
+    for (&id, &state) in ordered(states.iter()) {
+        portal_values(state).hash(portals.row(id));
     }
     portals.append(out, "entity_portals");
 }
 
-fn entity(h: &mut DefaultHasher, e: &impl Entity, random: &LegacyRandom) {
-    e.native_type().hash(h);
-    vec3(h, e.position());
-    vec3(h, e.velocity());
-    (rotation(e.rotation()), e.is_removed(), random_words(random)).hash(h);
+fn merge_living_entries<T>(mut entries: Vec<(u32, bool, usize, T)>) -> Vec<(u32, T)> {
+    entries.sort_unstable_by_key(|entry| (entry.0, entry.1, entry.2));
+    entries.dedup_by_key(|entry| entry.0);
+    entries
+        .into_iter()
+        .map(|(id, _, _, value)| (id, value))
+        .collect()
 }
 
-fn retained(game: &ServerGame<'_>, shared: &mut EntityGroups, items: &Items) -> Group {
-    let p = &game.common.persist;
-    let mut group = Group::default();
-    p.off_level.len().hash(&mut group.hash);
-    for (&id, body) in ordered(p.off_level.iter()) {
-        let h = group.row(id, JoinSeq::UNJOINED);
-        std::mem::discriminant(body).hash(h);
-        match body {
-            OffLevel::Mob(mob) => {
-                entity(h, mob, &mob.random);
-                (
-                    mob.health.to_bits(),
-                    mob.extra.mount,
-                    mob.extra.vehicle_order,
-                )
-                    .hash(h);
-                mob.hash_body(h, items);
-                typed_shared(game, shared, mob);
-            }
-            OffLevel::Boat(boat) => {
-                entity(h, boat, &boat.random);
-                boat.hash_body(h, items);
-                typed_shared(game, shared, boat);
-            }
-            OffLevel::Cart(cart) => {
-                entity(h, cart, &cart.random);
-                cart.damage.to_bits().hash(h);
-                cart.hash_body(h, items);
-                typed_shared(game, shared, cart);
-            }
-        }
-    }
-    p.removed_vehicles.len().hash(&mut group.hash);
-    for (&id, body) in ordered(p.removed_vehicles.iter()) {
-        let h = group.row(id, JoinSeq::UNJOINED);
-        std::mem::discriminant(body).hash(h);
-        match body {
-            RemovedVehicle::Mob { position, kind } => {
-                vec3(h, *position);
-                kind.hash(h);
-            }
-            RemovedVehicle::Boat(boat) => {
-                entity(h, boat, &boat.random);
-                boat.hash_body(h, items);
-                typed_shared(game, shared, boat);
-            }
-            RemovedVehicle::Cart(cart) => {
-                entity(h, cart, &cart.random);
-                cart.damage.to_bits().hash(h);
-                cart.hash_body(h, items);
-                typed_shared(game, shared, cart);
-            }
-        }
-    }
-    group
-}
-
-fn saved(game: &ServerGame<'_>, shared: &EntityGroups) -> Group {
-    let p = &game.common.persist;
+fn saved(
+    game: &ServerGame<'_>,
+    lp: &crate::game::server_side::ServerTurn,
+    shared: &EntityGroups,
+) -> Group {
+    let p = &lp.common.lv.persist;
+    let store = &lp.common.lv.store;
     let mut group = Group::default();
     let h = &mut group.hash;
-    sorted(p.transient.iter()).hash(h);
-    ordered(p.no_physics.iter()).hash(h);
-    ordered(p.forced_meta.iter()).hash(h);
-    p.removals.hash(h);
+    sorted(
+        store
+            .view()
+            .iter_bases()
+            .filter(|&(key, _)| {
+                store
+                    .runtime(key)
+                    .is_some_and(|bits| bits.has_life(RuntimeBits::TRANSIENT))
+            })
+            .map(|(_, base)| base.id.get()),
+    )
+    .hash(h);
+    let removals: Vec<_> = p.removals.iter().map(|(target, _)| *target).collect();
+    removals.hash(h);
     sorted(p.restored.iter()).hash(h);
-    sorted(p.sync_body_position.iter()).hash(h);
-    sorted(p.score_destroyed.iter()).hash(h);
+    sorted(
+        store
+            .view()
+            .iter_bases()
+            .filter(|&(key, _)| {
+                store
+                    .sync(key)
+                    .is_some_and(|bits| bits.contains(SyncBits::POSITION))
+            })
+            .map(|(_, base)| base.id.get()),
+    )
+    .hash(h);
+    let mut score_destroyed = sorted(
+        store
+            .view()
+            .iter_bases()
+            .filter(|&(key, _)| {
+                store
+                    .runtime(key)
+                    .is_some_and(|bits| bits.has_life(RuntimeBits::SCORE_DESTROYED))
+            })
+            .map(|(_, base)| base.id.get())
+            .chain(p.released_score_destroyed.iter().map(|&(_, id)| id)),
+    );
+    score_destroyed.dedup();
+    score_destroyed.hash(h);
     p.dragon_death_canceled
         .as_ref()
         .map(|ids| sorted(ids.iter()))
@@ -125,13 +112,12 @@ fn saved(game: &ServerGame<'_>, shared: &EntityGroups) -> Group {
     sorted(p.hidden_entity_sections.iter()).hash(h);
     (p.unreadable_entity_sections, p.entity_metadata_on_disk).hash(h);
 
-    let uuids = ordered(
-        p.uuids
-            .iter()
-            .filter(|(id, _)| !shared.visited.contains(*id)),
-    );
-    uuids.hash(h);
-    let raw = ordered(p.raw.iter().filter(|(id, _)| !shared.visited.contains(*id)));
+    let raw = ordered(store.view().iter_bases().filter_map(|(key, base)| {
+        let id = base.id.get();
+        (!shared.visited.contains(&id))
+            .then(|| store.raw(key).map(|value| (id, value)))
+            .flatten()
+    }));
     raw.len().hash(h);
     for (id, value) in raw {
         id.hash(h);
@@ -153,7 +139,11 @@ fn saved(game: &ServerGame<'_>, shared: &EntityGroups) -> Group {
         vec3(h, *at);
         tag(h, value);
     }
-    let colliders = sorted(game.common.entity_attachments.colliders_in(game.common.dim));
+    let colliders = sorted(
+        game.common
+            .entity_attachments
+            .colliders_in(lp.common.lv.dim()),
+    );
     colliders.len().hash(h);
     for id in colliders {
         id.hash(h);
@@ -168,32 +158,85 @@ fn saved(game: &ServerGame<'_>, shared: &EntityGroups) -> Group {
     group
 }
 
-pub(super) fn server(game: &ServerGame<'_>, items: &Items, out: &mut String) {
+pub(super) fn server(
+    game: &ServerGame<'_>,
+    lp: &crate::game::server_side::ServerTurn,
+    items: &Items,
+    out: &mut String,
+) {
     if !game.server.level_pass.last {
         out.push_str("server_entity_state=- server_portal_travel=- server_player_transit=- ");
         return;
     }
-    cross_level_entities(game).append(out, "server_entity_state");
-    travel(game, items).append(out, "server_portal_travel");
-    player_transit(game, items).append(out, "server_player_transit");
+    cross_level_entities(game, lp).append(out, "server_entity_state");
+    travel(game).append(out, "server_portal_travel");
+    player_transit(game, lp, items).append(out, "server_player_transit");
 }
 
-fn cross_level_entities(game: &ServerGame<'_>) -> Group {
-    let server = &game.server;
+fn cross_level_entities(game: &ServerGame<'_>, lp: &crate::game::server_side::ServerTurn) -> Group {
     let mut group = Group::default();
     let h = &mut group.hash;
-    let credits = ordered(server.last_hurt_by_player.iter());
+    let mut credits = Vec::new();
+    let mut killers = Vec::new();
+    let mut loves = Vec::new();
+    let mut died = Vec::new();
+    let levels = std::iter::once(&*lp.common.lv).chain(
+        game.server
+            .levels
+            .0
+            .iter_home()
+            .map(|(_, level)| &*level.common),
+    );
+    for lv in levels {
+        for (key, cold) in lv.bodies.living.iter() {
+            let Some(id) = lv.store.base(key).map(|base| base.id.get()) else {
+                continue;
+            };
+            if let Some(credit) = cold.credit {
+                credits.push((id, false, 0, credit));
+            }
+            if let Some(killer) = cold.lead_killer {
+                killers.push((id, false, 0, killer));
+            }
+            if let Some(love) = cold.love {
+                loves.push((id, false, 0, love));
+            }
+            if cold.died {
+                died.push(id);
+            }
+        }
+        let released = &lv.persist.released_deaths;
+        for (idx, entry) in released.iter().enumerate() {
+            let rev = released.len() - idx;
+            if let Some(credit) = entry.credit {
+                credits.push((entry.id, true, rev, credit));
+            }
+            if let Some(killer) = entry.lead_killer {
+                killers.push((entry.id, true, rev, killer));
+            }
+            if let Some(love) = entry.love {
+                loves.push((entry.id, true, rev, love));
+            }
+            if entry.died {
+                died.push(entry.id);
+            }
+        }
+    }
+    let credits = merge_living_entries(credits);
     credits.len().hash(h);
     for (id, credit) in credits {
         (id, credit.0).hash(h);
     }
-    let killers = ordered(server.lead_killers.iter());
+    let killers = merge_living_entries(killers);
     killers.len().hash(h);
     for (id, (uuid, dim)) in killers {
         (id, uuid, dim.id()).hash(h);
     }
-    ordered(server.love_cause.iter()).hash(h);
-    sorted(server.died.iter()).hash(h);
+    let loves = merge_living_entries(loves);
+    loves.hash(h);
+    died.sort_unstable();
+    died.dedup();
+    died.hash(h);
     let attachments = ordered(game.common.entity_attachments.iter());
     attachments.len().hash(h);
     group.count = attachments.len();
@@ -202,7 +245,7 @@ fn cross_level_entities(game: &ServerGame<'_>) -> Group {
         tag(
             h,
             &Tag::Compound(
-                data.try_to_nbt(game.server_attachment_codec_context().as_ref())
+                data.try_to_nbt(game.server_attachment_codec_context(lp).as_ref())
                     .expect("staged attachments encode"),
             ),
         );
@@ -241,50 +284,17 @@ fn gateway_job(h: &mut DefaultHasher, job: GatewayJob) {
     }
 }
 
-fn travel(game: &ServerGame<'_>, items: &Items) -> Group {
+fn travel(game: &ServerGame<'_>) -> Group {
     let portals = &game.server.portals;
     let end = &game.common.end;
     let mut group = Group::default();
     let h = &mut group.hash;
-    portals.arrivals.len().hash(h);
-    for arrival in &portals.arrivals {
-        plan(h, &arrival.plan);
-        tag(h, &arrival.tag);
-        arrival.tnt_used_portal.hash(h);
-        match &arrival.transferred {
-            None => 0u8.hash(h),
-            Some(TransferredArrivalState::Entity(row)) => {
-                1u8.hash(h);
-                (row.initialized, row.died, row.transient, row.source).hash(h);
-                row.attachments.is_some().hash(h);
-                if let Some(data) = &row.attachments {
-                    tag(
-                        h,
-                        &Tag::Compound(
-                            data.try_to_nbt(game.server_attachment_codec_context().as_ref())
-                                .expect("staged attachments encode"),
-                        ),
-                    );
-                }
-                row.accepted_hit.is_some().hash(h);
-                if let Some(hit) = &row.accepted_hit {
-                    let source = hit.source();
-                    (
-                        source.damage_type,
-                        source.causing,
-                        source.direct,
-                        source.direct_type,
-                        source.position.map(vec_bits),
-                    )
-                        .hash(h);
-                    stack(h, hit.weapon.as_ref(), items);
-                }
-            }
-            Some(TransferredArrivalState::VehicleTree(tree)) => {
-                (2u8, &tree.name, tree.is_transient()).hash(h);
-            }
-        }
+    portals.pending.len().hash(h);
+    for pending in &portals.pending {
+        (pending.root, pending.cause.id()).hash(h);
+        plan(h, &pending.plan);
     }
+    sorted(portals.present.iter()).hash(h);
     portals.carrying.len().hash(h);
     for (dim, id, entry) in &portals.carrying {
         (dim.id(), id, entry).hash(h);
@@ -304,15 +314,7 @@ fn travel(game: &ServerGame<'_>, items: &Items) -> Group {
     for arrival in &end.arrivals {
         gateway_job(h, arrival.job);
         vec3(h, arrival.target);
-        std::mem::discriminant(&arrival.traveller).hash(h);
-        match &arrival.traveller {
-            Arriving::Live(id) => id.hash(h),
-            Arriving::Pearl(pearl) => {
-                pearl.core.id.hash(h);
-                entity(h, pearl.as_ref(), &pearl.random.0);
-                (pearl.owner_uuid, pearl.uuid).hash(h);
-            }
-        }
+        arrival.traveller.hash(h);
     }
     (end.gateway_cooldown, &end.areas, &end.tickets).hash(h);
 
@@ -337,19 +339,25 @@ fn travel(game: &ServerGame<'_>, items: &Items) -> Group {
     teleports.len().hash(h);
     for teleport in teleports {
         (
-            teleport.conn,
-            teleport.dim.id(),
+            teleport.actor.key,
+            teleport.actor.body,
+            teleport.source.key,
+            teleport.dest.key,
             vec_bits(teleport.at),
             teleport.rotation.map(rotation),
             teleport.vehicle,
         )
             .hash(h);
     }
-    group.count = portals.arrivals.len() + end.arrivals.len() + trips.len() + teleports.len();
+    group.count = portals.pending.len() + end.arrivals.len() + trips.len() + teleports.len();
     group
 }
 
-fn player_transit(game: &ServerGame<'_>, items: &Items) -> Group {
+fn player_transit(
+    game: &ServerGame<'_>,
+    lp: &crate::game::server_side::ServerTurn,
+    items: &Items,
+) -> Group {
     let mut group = Group::default();
     let guests = game
         .server
@@ -359,7 +367,7 @@ fn player_transit(game: &ServerGame<'_>, items: &Items) -> Group {
         .filter(|g| !g.placed)
         .map(|g| (g.conn, g));
     for (_, guest) in ordered(guests) {
-        let h = group.row(guest.entity_id as u32, JoinSeq::UNJOINED);
+        let h = group.row(guest.entity_id as u32);
         (
             &guest.dimension,
             guest.held,
@@ -368,31 +376,42 @@ fn player_transit(game: &ServerGame<'_>, items: &Items) -> Group {
             guest.awaiting_teleport.map(|(id, at)| (id, vec_bits(at))),
         )
             .hash(h);
-        optional_tag(h, guest.saved.as_ref());
-        hash_guest(game, h, guest, items, None);
+        let players = ServerPlayersRef::new(&game.server.players, &lp.common.pl, &lp.pl);
+        let progress = players.progress_view(guest.player).expect(NO_RECORD);
+        optional_tag(h, progress.data.persistent.as_ref());
+        hash_guest(game, lp, h, guest, items, None);
     }
-    let displaced = &game.server.lan_displaced_players.0;
-    displaced.len().hash(&mut group.hash);
-    for player in displaced {
-        let h = group.row(player.record_conn, JoinSeq::UNJOINED);
+    let mut suspended: Vec<_> = game.server.players.suspensions().collect();
+    suspended.reverse();
+    suspended.len().hash(&mut group.hash);
+    for suspension in suspended {
+        let Some(boxes) = game.server.players.record(suspension.member) else {
+            continue;
+        };
+        let identity = match suspension.member {
+            Member::Console => None,
+            Member::Player(key) => game.server.players.identity(key),
+        };
+        let body = boxes.common.player.as_deref();
+        let h = group.row(suspension.by_conn);
         (
-            &player.name,
-            player.uuid,
-            player.fake,
-            std::mem::discriminant(&player.mode),
-            player.dimension.id(),
-            player.input_sneak,
-            player.selected,
-            player.riding,
-            rotation([player.yaw, player.pitch]),
-            player.experience.level,
-            player.experience.progress.to_bits(),
-            player.experience.total,
+            identity.map(|identity| &*identity.name),
+            identity.map(|identity| identity.uuid),
+            identity.is_some_and(|identity| identity.fake),
+            std::mem::discriminant(&boxes.common.mode),
+            suspension.level.id(),
+            boxes.server.action.input.sneak,
+            boxes.common.selected,
+            game.suspended_vehicle_id(lp, suspension),
+            rotation([boxes.common.yaw, boxes.common.pitch]),
+            boxes.common.experience.level,
+            boxes.common.experience.progress.to_bits(),
+            boxes.common.experience.total,
         )
             .hash(h);
-        player.stats.values.hash(h);
-        player.body.is_some().hash(h);
-        if let Some(body) = &player.body {
+        boxes.common.stats.values.hash(h);
+        body.is_some().hash(h);
+        if let Some(body) = body {
             (
                 body.entity_id,
                 body.health.health().to_bits(),

@@ -6,6 +6,7 @@ impl crate::game::ClientGame<'_> {
     /// block's parts for a non-air `state` at `pos`; true when one cancelled vanilla's sound.
     pub(in crate::game) fn mod_play_break_sound(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         state: BlockStateId,
         pos: [i32; 3],
     ) -> bool {
@@ -14,19 +15,23 @@ impl crate::game::ClientGame<'_> {
         if self.native_window()
             && mod_api::__private::has_scoped_hook(mod_api::HookId::PlayBreakSound)
         {
-            self.native_play_break_sound(super::fire::PlayBreakSoundCall {
-                state,
-                pos: BlockPos::new(pos[0], pos[1], pos[2]),
-                cancel: &mut cancel,
-            });
+            self.native_play_break_sound(
+                lp,
+                super::fire::PlayBreakSoundCall {
+                    state,
+                    pos: BlockPos::new(pos[0], pos[1], pos[2]),
+                    cancel: &mut cancel,
+                },
+            );
         }
         cancel
     }
 
     pub(in crate::game) fn native_play_break_sound(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         call: super::fire::PlayBreakSoundCall<'_>,
     ) {
-        self.fire_play_break_sound(call);
+        self.fire_play_break_sound(lp, call);
     }
 }

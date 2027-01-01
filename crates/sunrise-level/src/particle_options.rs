@@ -11,8 +11,8 @@ use sunrise_world::particle_options::ParticleOptions as PersistentOptions;
 /// What an emitter seeds on the custom particle it spawns: its own `red`... `custom` and customs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Seed {
-    pub fields: BTreeMap<String, f64>,
-    pub customs: BTreeMap<String, f64>,
+    pub fields: BTreeMap<String, f64>,  // LOOKUP
+    pub customs: BTreeMap<String, f64>, // LOOKUP
 }
 
 /// `ParticleOptions` with the parameters of the option classes used here.

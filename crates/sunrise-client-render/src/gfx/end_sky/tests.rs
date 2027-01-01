@@ -201,7 +201,13 @@ fn separate_draws_match_combined_celestial_pixels() {
                 binding: 4,
                 resource: wgpu::BindingResource::Sampler(&sampler),
             },
-        ],
+        ]
+        .into_iter()
+        // The entity shader's map pages (map_pages.rs).
+        .chain(crate::gfx::map_pages::bindings(
+            [&lightmap; crate::hud::MAP_PAGE_COUNT],
+        ))
+        .collect::<Vec<_>>(),
     });
     let indices = Renderer::quad_indices(&device, VERTICES / 4 + 1);
     let mut resident = EndSky::default();

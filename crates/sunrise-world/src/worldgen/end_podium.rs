@@ -16,7 +16,7 @@ pub struct EndPodiumFeature {
     end_stone: BlockStateId,
     portal: BlockStateId,
     torches: [BlockStateId; 4],
-    same_blocks: [Arc<BTreeSet<BlockStateId>>; 3],
+    same_blocks: [Arc<BTreeSet<BlockStateId>>; 3], // LOOKUP
 }
 #[derive(Debug)]
 pub enum EndPodiumError<E> {

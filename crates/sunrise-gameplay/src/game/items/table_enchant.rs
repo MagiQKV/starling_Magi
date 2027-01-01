@@ -5,7 +5,7 @@ use super::*;
 /// Says once per item that its `apply_enchantments` parts answered a count other than the
 /// input's, which the table can't hold.
 fn refuse_table_count(item: &str, input: u32, answered: u32) {
-    static REFUSED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    static REFUSED: std::sync::Mutex<std::collections::BTreeSet<String>> = // LOOKUP
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     if REFUSED
         .lock()
@@ -26,6 +26,7 @@ impl crate::game::ServerGame<'_> {
     /// no such part costs one table lookup.
     pub fn table_enchant(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         seed: i32,
         row: usize,
         cost: i32,
@@ -39,7 +40,7 @@ impl crate::game::ServerGame<'_> {
         let list = stations::enchantment_list(enchantments, self.items(), seed, row, cost, input);
         let vanilla = stations::apply_enchantment_list(input, list.clone())?;
         let mut result = vanilla.clone();
-        self.native_apply_enchantments(input, &list, &mut result);
+        self.native_apply_enchantments(lp, input, &list, &mut result);
         if result.count != input.count {
             refuse_table_count(&input.item, input.count, result.count);
             return Some(vanilla);

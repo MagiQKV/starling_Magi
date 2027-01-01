@@ -8,10 +8,9 @@ use sunrise_sim::mobs::living::Fluids;
 
 fn row() -> GeneralRow {
     GeneralRow {
-        core: sunrise_sim::entity_core::EntityCore::new(1, Vec3::new(0.5, 64.0, 0.5), Vec3::ZERO),
         uuid: [1, 2, 3, 4],
         type_slot: 0,
-        previous: Vec3::new(0.5, 64.0, 0.5),
+        previous: START,
         rotation: [10.0, 20.0],
         previous_rotation: [10.0, 20.0],
         owner: None,
@@ -29,14 +28,25 @@ fn row() -> GeneralRow {
         under_water: false,
         payload_version: 1,
         payload_bytes: Vec::new(),
-        mount: None,
-        vehicle_order: 0,
         boarding_cooldown: 0,
         attachment_lifetime: Default::default(),
     }
 }
 
 const MIN_Y: i32 = -64;
+
+/// Where a fresh row stands.
+const START: Vec3 = Vec3::new(0.5, 64.0, 0.5);
+
+/// The base tick of `row` at `at` with `velocity`; the position and velocity live with the body.
+fn tick(
+    row: &mut GeneralRow,
+    (at, velocity): (Vec3, &mut Vec3),
+    mounted: bool,
+    scan: impl FnOnce(Aabb, Vec3, f64, &mut Vec3) -> Fluids,
+) -> bool {
+    row.base_tick((at, velocity), bounds(), HEIGHT, (mounted, MIN_Y), scan)
+}
 
 /// The row's type height; the engine passes the type's, which these plain rows have no catalog for.
 const HEIGHT: f64 = 0.6;
@@ -90,14 +100,15 @@ fn the_base_tick_counts_remembers_and_cools_down() {
     let mut row = row();
     row.tick_count = i32::MAX;
     row.boarding_cooldown = 1;
-    row.core.position = Vec3::new(3.0, 70.0, 4.0);
+    let at = Vec3::new(3.0, 70.0, 4.0);
+    let mut velocity = Vec3::ZERO;
     row.rotation = [30.0, 40.0];
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, dry));
+    assert!(tick(&mut row, (at, &mut velocity), false, dry));
     assert_eq!(row.tick_count, i32::MIN);
     assert_eq!(row.previous, Vec3::new(3.0, 70.0, 4.0));
     assert_eq!(row.previous_rotation, [30.0, 40.0]);
     assert_eq!(row.boarding_cooldown, 0);
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, dry));
+    assert!(tick(&mut row, (at, &mut velocity), false, dry));
     assert_eq!(row.tick_count, i32::MIN + 1);
     assert_eq!(row.boarding_cooldown, 0);
 }
@@ -108,10 +119,10 @@ fn the_base_tick_counts_remembers_and_cools_down() {
 #[test]
 fn a_riding_row_starts_at_rest_and_is_pushed_by_a_current() {
     let mut row = row();
-    row.core.velocity = Vec3::new(1.0, 2.0, 3.0);
-    assert!(row.base_tick(bounds(), HEIGHT, true, MIN_Y, water));
-    assert!((row.core.velocity.x - 0.014).abs() < 1.0e-12);
-    assert_eq!((row.core.velocity.y, row.core.velocity.z), (0.0, 0.0));
+    let mut velocity = Vec3::new(1.0, 2.0, 3.0);
+    assert!(tick(&mut row, (START, &mut velocity), true, water));
+    assert!((velocity.x - 0.014).abs() < 1.0e-12);
+    assert_eq!((velocity.y, velocity.z), (0.0, 0.0));
     assert!(row.fluids.in_water);
 }
 
@@ -120,9 +131,10 @@ fn a_riding_row_starts_at_rest_and_is_pushed_by_a_current() {
 #[test]
 fn water_pushes_the_row_and_resets_its_fall() {
     let mut row = row();
+    let mut velocity = Vec3::ZERO;
     row.fall_distance = 5.0;
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, water));
-    assert!((row.core.velocity.x - 0.014).abs() < 1.0e-12);
+    assert!(tick(&mut row, (START, &mut velocity), false, water));
+    assert!((velocity.x - 0.014).abs() < 1.0e-12);
     assert_eq!(row.fall_distance, 0.0);
     assert!(row.fluids.in_water && !row.fluids.in_lava);
     assert_eq!(row.fluids.water, 0.9);
@@ -130,10 +142,10 @@ fn water_pushes_the_row_and_resets_its_fall() {
         !row.under_water,
         "wasEyeInWater is the sample taken before this tick's scan"
     );
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, water));
+    assert!(tick(&mut row, (START, &mut velocity), false, water));
     assert!(row.under_water);
-    assert!((row.core.velocity.x - 0.028).abs() < 1.0e-12);
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, dry));
+    assert!((velocity.x - 0.028).abs() < 1.0e-12);
+    assert!(tick(&mut row, (START, &mut velocity), false, dry));
     assert!(!row.fluids.in_water);
     assert!(
         !row.under_water,
@@ -147,10 +159,10 @@ fn water_pushes_the_row_and_resets_its_fall() {
 fn a_no_physics_row_is_pushed_by_a_current() {
     let mut row = row();
     row.no_physics = true;
-    row.core.velocity = Vec3::new(0.0, 1.0, 0.0);
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, water));
-    assert!((row.core.velocity.x - 0.014).abs() < 1.0e-12);
-    assert_eq!((row.core.velocity.y, row.core.velocity.z), (1.0, 0.0));
+    let mut velocity = Vec3::new(0.0, 1.0, 0.0);
+    assert!(tick(&mut row, (START, &mut velocity), false, water));
+    assert!((velocity.x - 0.014).abs() < 1.0e-12);
+    assert_eq!((velocity.y, velocity.z), (1.0, 0.0));
     assert!(row.fluids.in_water);
 }
 
@@ -161,46 +173,46 @@ fn a_no_physics_row_is_pushed_by_a_current() {
 fn the_eye_is_085_of_the_height_above_the_feet() {
     let seen = std::cell::Cell::new(0.0);
     let mut row = row();
-    assert!(
-        row.base_tick(bounds(), HEIGHT, false, MIN_Y, |bounds, at, eye, pushed| {
+    let mut velocity = Vec3::ZERO;
+    assert!(tick(
+        &mut row,
+        (START, &mut velocity),
+        false,
+        |bounds, at, eye, pushed| {
             seen.set(eye);
             dry(bounds, at, eye, pushed)
-        })
-    );
+        }
+    ));
     assert_eq!(seen.get(), 64.0 + f64::from(0.6_f32 * 0.85_f32));
 
     let mut row = self::row();
-    assert!(row.base_tick(
-        bounds(),
-        HEIGHT,
+    assert!(tick(
+        &mut row,
+        (START, &mut velocity),
         false,
-        MIN_Y,
         water_up_to(64.0 + 0.9 * HEIGHT)
     ));
     assert!(row.fluids.in_water && row.fluids.eye_in_water);
-    assert!(row.base_tick(
-        bounds(),
-        HEIGHT,
+    assert!(tick(
+        &mut row,
+        (START, &mut velocity),
         false,
-        MIN_Y,
         water_up_to(64.0 + 0.9 * HEIGHT)
     ));
     assert!(row.under_water);
 
     let mut row = self::row();
-    assert!(row.base_tick(
-        bounds(),
-        HEIGHT,
+    assert!(tick(
+        &mut row,
+        (START, &mut velocity),
         false,
-        MIN_Y,
         water_up_to(64.0 + 0.8 * HEIGHT)
     ));
     assert!(row.fluids.in_water && !row.fluids.eye_in_water);
-    assert!(row.base_tick(
-        bounds(),
-        HEIGHT,
+    assert!(tick(
+        &mut row,
+        (START, &mut velocity),
         false,
-        MIN_Y,
         water_up_to(64.0 + 0.8 * HEIGHT)
     ));
     assert!(!row.under_water);
@@ -211,15 +223,16 @@ fn the_eye_is_085_of_the_height_above_the_feet() {
 #[test]
 fn lava_halves_the_fall_but_not_on_the_first_tick() {
     let mut row = row();
+    let mut velocity = Vec3::ZERO;
     row.fall_distance = 8.0;
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, lava));
+    assert!(tick(&mut row, (START, &mut velocity), false, lava));
     assert_eq!(row.fall_distance, 8.0);
     assert!(!row.fluids.in_lava);
-    assert!((row.core.velocity.z - 0.007).abs() < 1.0e-12);
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, lava));
+    assert!((velocity.z - 0.007).abs() < 1.0e-12);
+    assert!(tick(&mut row, (START, &mut velocity), false, lava));
     assert_eq!(row.fall_distance, 4.0);
     assert!(row.fluids.in_lava);
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, lava));
+    assert!(tick(&mut row, (START, &mut velocity), false, lava));
     assert_eq!(row.fall_distance, 2.0);
 }
 
@@ -227,21 +240,22 @@ fn lava_halves_the_fall_but_not_on_the_first_tick() {
 #[test]
 fn a_row_below_the_world_is_discarded() {
     let mut row = row();
-    row.core.position.y = f64::from(MIN_Y - 64);
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, dry));
-    row.core.position.y = f64::from(MIN_Y - 64) - 0.001;
-    assert!(!row.base_tick(bounds(), HEIGHT, false, MIN_Y, dry));
+    let mut velocity = Vec3::ZERO;
+    let at = Vec3::new(START.x, f64::from(MIN_Y - 64), START.z);
+    assert!(tick(&mut row, (at, &mut velocity), false, dry));
+    let below = Vec3::new(START.x, f64::from(MIN_Y - 64) - 0.001, START.z);
+    assert!(!tick(&mut row, (below, &mut velocity), false, dry));
 }
 
 /// The base tick applies no gravity and makes no move: what the type's own tick does is its own.
 #[test]
 fn the_base_tick_neither_falls_nor_moves() {
     let mut row = row();
-    row.core.velocity = Vec3::new(0.2, -0.3, 0.1);
-    row.core.position = Vec3::new(1.0, 80.0, 1.0);
-    assert!(row.base_tick(bounds(), HEIGHT, false, MIN_Y, dry));
-    assert_eq!(row.core.velocity, Vec3::new(0.2, -0.3, 0.1));
-    assert_eq!(row.core.position, Vec3::new(1.0, 80.0, 1.0));
+    let mut velocity = Vec3::new(0.2, -0.3, 0.1);
+    let at = Vec3::new(1.0, 80.0, 1.0);
+    assert!(tick(&mut row, (at, &mut velocity), false, dry));
+    assert_eq!(velocity, Vec3::new(0.2, -0.3, 0.1));
+    assert_eq!(row.previous, Vec3::new(1.0, 80.0, 1.0));
 }
 
 /// A downward move stopped by the floor: the row stands, has collided vertically below and its
@@ -250,7 +264,6 @@ fn the_base_tick_neither_falls_nor_moves() {
 fn landing_grounds_the_row_and_forgets_its_fall() {
     let mut row = row();
     row.fall_distance = 3.0;
-    row.core.velocity = Vec3::new(0.1, -0.5, 0.2);
     row.finish_move(Vec3::new(0.1, -0.5, 0.2), Vec3::new(0.1, -0.25, 0.2));
     assert!(row.on_ground && row.vertical_collision && row.vertical_collision_below);
     assert!(!row.horizontal_collision);
@@ -305,28 +318,7 @@ fn a_ceiling_blocks_the_rise_without_grounding_the_row() {
 fn a_no_physics_row_skips_the_end_of_the_move() {
     let mut row = row();
     row.no_physics = true;
-    row.core.velocity = Vec3::new(0.5, -0.5, 0.5);
     row.finish_move(Vec3::new(0.5, -0.5, 0.5), Vec3::ZERO);
     assert!(!row.horizontal_collision && !row.vertical_collision && !row.on_ground);
     assert_eq!(row.fall_distance, 0.0);
-    assert_eq!(row.core.velocity, Vec3::new(0.5, -0.5, 0.5));
-}
-
-/// A `noPhysics` row's placement clears the flags a move before it left, as `Entity.move` does.
-#[test]
-fn a_no_physics_placement_clears_the_collision_flags() {
-    let mut row = row();
-    row.horizontal_collision = true;
-    row.vertical_collision = true;
-    row.vertical_collision_below = true;
-    row.no_physics = true;
-    let mut gate = MoveGate::new();
-    gate.arm(
-        1,
-        sunrise_world::entity_move::MoverType::SelfMovement,
-        Vec3::new(1.0, 0.0, 0.0),
-    );
-    row.move_entity(&mut gate, Vec3::new(1.0, 0.0, 0.0));
-    assert_eq!(row.core.position, Vec3::new(1.5, 64.0, 0.5));
-    assert!(!row.horizontal_collision && !row.vertical_collision && !row.vertical_collision_below);
 }

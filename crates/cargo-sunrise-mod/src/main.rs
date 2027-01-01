@@ -138,7 +138,8 @@ fn main() -> ExitCode {
             pinned_manifest(Path::new("."))?;
             // Resolved once: the report and the manifest name the same build, even when a Nightly
             // is published in between.
-            let requested = build.unwrap_or(sunrise_release_sign::NIGHTLY);
+            let default_nightly = default_nightly_tag();
+            let requested = build.unwrap_or(&default_nightly);
             let sunrise = resolve_build(requested)?;
             let project = Path::new(".");
             // The lock names the SDK's local packages, so it moves with the pin: a release
@@ -148,6 +149,10 @@ fn main() -> ExitCode {
             if lock.as_ref().is_some_and(|lock| lock.is_symlink()) {
                 return Err("Cargo.lock is a link; pin follows it with the project's own file".into());
             }
+            let fetched = sdk_fetch::fetch_build(project, &sunrise)
+                .map_err(|e| sdk_fetch::named(requested, &sunrise, e))?;
+            sdk_fetch::check_requested_game(requested, &fetched.index.build.game)
+                .map_err(|e| sdk_fetch::named(requested, &sunrise, e))?;
             sdk_cmds::pin_report(entry, project, &sunrise)?;
             repin(project, &sdk_fetch::fetch_build, requested, &sunrise)?;
             if lock.is_some() {
@@ -318,6 +323,14 @@ const PAGE_TEMPLATE: [(&str, &str); 2] = [
 
 /// Makes the mod `args` asks for, fetching its SDK with `fetch` if it has native code.
 fn new(args: &[String], fetch: FetchSdk) -> Result<(), String> {
+    new_with(args, &resolve_build, fetch)
+}
+
+fn new_with(
+    args: &[String],
+    resolve: &dyn Fn(&str) -> Result<String, String>,
+    fetch: FetchSdk,
+) -> Result<(), String> {
     let usage = || help::of("new").expect("new has help");
     let unexpected = |arg: &str| {
         let reason = match arg {
@@ -387,7 +400,7 @@ fn new(args: &[String], fetch: FetchSdk) -> Result<(), String> {
             return Err("--sunrise needs --template native".into());
         }
         None | Some("content") => {}
-        Some("native") => return new_native(dir, &id, sunrise, fetch, fill),
+        Some("native") => return new_native(dir, &id, sunrise, resolve, fetch, fill),
         Some(_) => return Err("--template is content or native".into()),
     }
     let manifest_text = fill(
@@ -453,10 +466,53 @@ fn new(args: &[String], fetch: FetchSdk) -> Result<(), String> {
     Ok(())
 }
 
+fn default_nightly_tag_for(game: &str) -> String {
+    if game == sunrise_release_sign::LEGACY_GAME_LINE {
+        sunrise_release_sign::NIGHTLY.to_owned()
+    } else {
+        sunrise_release_sign::channel_tag_for(sunrise_release_sign::Channel::Nightly, Some(game))
+    }
+}
+
+fn default_nightly_tag() -> String {
+    default_nightly_tag_for(sunrise_mod_package::sdk::GAME)
+}
+
+fn resolve_keys<'a>(
+    base: &sdk_fetch::Base,
+    sdk_keys: &'a [sunrise_release_sign::PublicKey],
+    release_keys: &'a [sunrise_release_sign::PublicKey],
+    sunrise: &str,
+) -> &'a [sunrise_release_sign::PublicKey] {
+    // Only local folder Nightly fixtures use debug-only SDK trust; URLs and stable/dev tags stay on release keys.
+    if matches!(base, sdk_fetch::Base::Folder(_))
+        && sunrise_release_sign::parse_nightly_tag(sunrise).is_some()
+    {
+        sdk_keys
+    } else {
+        release_keys
+    }
+}
+
+fn resolve_build_from(
+    base: &sdk_fetch::Base,
+    sdk_keys: &[sunrise_release_sign::PublicKey],
+    release_keys: &[sunrise_release_sign::PublicKey],
+    sunrise: &str,
+) -> Result<String, String> {
+    sdk_fetch::resolve(
+        base,
+        resolve_keys(base, sdk_keys, release_keys, sunrise),
+        sunrise,
+    )
+}
+
 /// Resolve the build name (a sha or release tag) that a native mod will pin.
 fn resolve_build(sunrise: &str) -> Result<String, String> {
-    sdk_fetch::resolve(
-        &sdk_fetch::Base::from_env(),
+    let base = sdk_fetch::Base::from_env();
+    resolve_build_from(
+        &base,
+        &sdk_fetch::keys(),
         &sdk_fetch::release_keys(),
         sunrise,
     )
@@ -492,6 +548,8 @@ fn repin(dir: &Path, fetch: FetchSdk, requested: &str, sunrise: &str) -> Result<
     // The new build's SDK must exist and verify before anything is written; the mixins revision
     // is the SDK's own unless the manifest pins one.
     let sdk = fetch(dir, sunrise).map_err(|e| sdk_fetch::named(requested, sunrise, e))?;
+    sdk_fetch::check_requested_game(requested, &sdk.index.build.game)
+        .map_err(|e| sdk_fetch::named(requested, sunrise, e))?;
     let game = sdk.index.build.game.as_str();
     let mut doc: toml_edit::DocumentMut = text
         .parse()
@@ -510,6 +568,10 @@ fn repin(dir: &Path, fetch: FetchSdk, requested: &str, sunrise: &str) -> Result<
         doc["native"]["game"].as_value_mut().expect("native game"),
         game,
     );
+    // A written top-level `game` must keep agreeing with `[native] game`.
+    if let Some(written) = doc.get_mut("game").and_then(|item| item.as_value_mut()) {
+        internals::set_string(written, game);
+    }
     // Every check passes before anything is written.
     let text = doc.to_string();
     Manifest::parse(&text)?;
@@ -550,14 +612,16 @@ fn new_native(
     dir: &Path,
     id: &str,
     sunrise: Option<&str>,
+    resolve: &dyn Fn(&str) -> Result<String, String>,
     fetch: FetchSdk,
     fill: impl Fn(&str, &str) -> String,
 ) -> Result<(), String> {
     if id.len() > 64 {
         return Err(format!("mod id {id}: 64 characters at most"));
     }
-    let requested = sunrise.unwrap_or(sunrise_release_sign::NIGHTLY);
-    let sunrise = resolve_build(requested)?;
+    let default_nightly = default_nightly_tag();
+    let requested = sunrise.unwrap_or(&default_nightly);
+    let sunrise = resolve(requested)?;
     let sunrise = sunrise.as_str();
     // The folder is made exclusively, so anything already at the path (a dangling link included)
     // is refused untouched, and a failed fetch removes only what this run made.
@@ -570,6 +634,11 @@ fn new_native(
     })?;
     // The SDK is fetched now, so a failed pin leaves no folder; the mixins revision is its own.
     let sdk = fetch(dir, sunrise)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(dir);
+        })
+        .map_err(|e| sdk_fetch::named(requested, sunrise, e))?;
+    sdk_fetch::check_requested_game(requested, &sdk.index.build.game)
         .inspect_err(|_| {
             let _ = std::fs::remove_dir_all(dir);
         })
@@ -671,10 +740,29 @@ impl PackageOutput {
 }
 
 /// The manifest text a package carries: the project's with derived `api` and `capabilities`
-/// defaults, and, for a native build, the mixins revision selected by that build.
+/// defaults, the top-level `game` line the game checks before it reads the package, and, for a
+/// native build, the mixins revision selected by that build.
 fn completed_manifest(text: &str, mixins: Option<&str>) -> Result<String, String> {
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{MANIFEST}: {e}"))?;
+    // A native mod is built for the game of its pinned SDK (`[native] game`, validated to agree
+    // with a written `game`); a content mod, for the game this tool is built from.
+    let line = doc
+        .get("native")
+        .and_then(|native| native.get("game"))
+        .and_then(|game| game.as_str())
+        .unwrap_or(sunrise_mod_package::sdk::GAME)
+        .to_owned();
+    if let Some(written) = doc.get("game").and_then(|game| game.as_str())
+        && written != line
+    {
+        return Err(format!(
+            "{MANIFEST}: game = {written:?}, but this build is for game {line}; delete the line, the tool writes it"
+        ));
+    }
     let root = doc.as_table_mut();
+    if !root.contains_key("game") {
+        root.insert("game", toml_edit::value(line));
+    }
     if !root.contains_key("api") {
         root.insert("api", toml_edit::value(sunrise_mod_package::manifest::API));
     }
@@ -1153,6 +1241,27 @@ mod tests {
         assert_eq!(std::fs::read(path.join(MANIFEST)).unwrap(), before);
     }
 
+    #[test]
+    fn pin_refreshes_a_written_top_level_game_and_keeps_its_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("greeter");
+        new(&template_args(&path, "native"), &offline).unwrap();
+        let manifest = path.join(MANIFEST);
+        let line = sunrise_mod_package::sdk::GAME;
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("game = '{line}' # the line\n{text}")).unwrap();
+        let newer = "89abcdef0123456789abcdef0123456789abcdef";
+        repin(&path, &offline_for_game("26.2"), newer, newer).unwrap();
+        let written = std::fs::read_to_string(&manifest).unwrap();
+        assert!(
+            written.starts_with("game = \"26.2\" # the line\n"),
+            "{written}"
+        );
+        let package = Package::read(&path).unwrap();
+        assert_eq!(package.manifest.game.as_deref(), Some("26.2"));
+        assert_eq!(package.manifest.native.unwrap().game, "26.2");
+    }
+
     fn build_in(root: &Path) -> Result<PathBuf, String> {
         super::build_in(root, &Package::read(root)?.manifest)
     }
@@ -1303,6 +1412,18 @@ mod tests {
         let smod = build_in(&path).unwrap();
         assert_eq!(smod, path.join("target/sunrise-mod/gems.smod"));
         let package = Package::read(&smod).unwrap();
+        // A content package carries the game line it was built for, which the game checks first.
+        assert_eq!(
+            package.manifest.game.as_deref(),
+            Some(sunrise_mod_package::sdk::GAME)
+        );
+        let packed = Package::entry(&smod, MANIFEST, 1 << 20).unwrap().unwrap();
+        let packed = String::from_utf8(packed).unwrap();
+        assert!(
+            packed.contains(&format!("game = \"{}\"", sunrise_mod_package::sdk::GAME)),
+            "{packed}"
+        );
+        assert!(Package::read_for_game(&smod).is_ok());
         let content = Content::read(&smod, &package.manifest).unwrap();
         assert!(
             content
@@ -1871,5 +1992,136 @@ served_by = \"horizon_java\"
         std::fs::remove_file(recipe).unwrap();
         check_remainder("runes_extra:host_bowl");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn default_nightly_tag_matches_game_line() {
+        assert_eq!(default_nightly_tag_for("26.3"), "nightly");
+        assert_eq!(default_nightly_tag_for("26.4"), "nightly-26.4");
+        assert_eq!(default_nightly_tag_for("26.4.1"), "nightly-26.4.1");
+    }
+
+    #[test]
+    fn resolve_build_accepts_ephemeral_folder_nightly_and_keeps_other_tags_on_release_keys() {
+        use sunrise_release_sign::{self as sign, SigningKey};
+
+        let (signer, _) = SigningKey::generate().unwrap();
+        let ephemeral = sign::parse_keys(&signer.public_base64()).unwrap()[0];
+        let release_keys = sdk_fetch::release_keys();
+        let mut sdk_keys = release_keys.clone();
+        sdk_keys.push(ephemeral);
+
+        let root = tempfile::tempdir().unwrap();
+        let folder_base = sdk_fetch::Base::Folder(root.path().to_owned());
+        let url_base = sdk_fetch::Base::Url("https://example.invalid/releases".into());
+
+        assert_eq!(
+            resolve_keys(&folder_base, &sdk_keys, &release_keys, "nightly-26.4"),
+            sdk_keys.as_slice()
+        );
+        assert_eq!(
+            resolve_keys(&folder_base, &sdk_keys, &release_keys, "nightly-26.4.1"),
+            sdk_keys.as_slice()
+        );
+        assert_eq!(
+            resolve_keys(&url_base, &sdk_keys, &release_keys, "nightly-26.4"),
+            release_keys.as_slice()
+        );
+        assert_eq!(
+            resolve_keys(&folder_base, &sdk_keys, &release_keys, "26.4-0.1.0"),
+            release_keys.as_slice()
+        );
+        assert_eq!(
+            resolve_keys(
+                &folder_base,
+                &sdk_keys,
+                &release_keys,
+                "dev-26.4-2026-12-20-0123456"
+            ),
+            release_keys.as_slice()
+        );
+
+        let build_id = format!("nightly-26.4-2026-12-20-{}", &OLD_BUILD[..7]);
+        let nightly_dir = root.path().join("nightly-26.4");
+        std::fs::create_dir_all(&nightly_dir).unwrap();
+        let sdk_json = format!(
+            r#"{{"schema":1,"build":{{"commit":"{OLD_BUILD}","game":"26.4","date":"2026-12-20"}}}}"#
+        );
+        let release_json = format!(
+            r#"{{"contract":1,"launcher_min":"1.0.0","channel":"nightly","build":"{build_id}","commit":"{OLD_BUILD}","version_id":"26.4","vanilla":"26.4","protocol":778,"java_major":25,"rust":"1.99.1"}}"#
+        );
+        std::fs::write(nightly_dir.join("sdk.json"), &sdk_json).unwrap();
+        std::fs::write(nightly_dir.join(sign::RELEASE_FILE), &release_json).unwrap();
+        let sums = sign::sums_file(&[
+            ("sdk.json".into(), sign::sha256_hex(sdk_json.as_bytes())),
+            (
+                sign::RELEASE_FILE.into(),
+                sign::sha256_hex(release_json.as_bytes()),
+            ),
+        ]);
+        std::fs::write(nightly_dir.join(sign::SUMS), &sums).unwrap();
+        std::fs::write(
+            nightly_dir.join(sign::SIGNATURE),
+            signer.sign("nightly-26.4", sums.as_bytes()),
+        )
+        .unwrap();
+        std::fs::write(
+            nightly_dir.join(sign::SIGNATURE_V2),
+            signer.sign(&build_id, sums.as_bytes()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_build_from(&folder_base, &sdk_keys, &release_keys, "nightly-26.4").unwrap(),
+            OLD_BUILD
+        );
+        let err = resolve_build_from(&folder_base, &release_keys, &release_keys, "nightly-26.4")
+            .unwrap_err();
+        assert!(err.contains("signature doesn't match"), "{err}");
+
+        let stable_dir = root.path().join("26.4-0.1.0");
+        std::fs::create_dir_all(&stable_dir).unwrap();
+        std::fs::write(stable_dir.join("sdk.json"), &sdk_json).unwrap();
+        let stable_sums =
+            sign::sums_file(&[("sdk.json".into(), sign::sha256_hex(sdk_json.as_bytes()))]);
+        std::fs::write(stable_dir.join(sign::SUMS), &stable_sums).unwrap();
+        std::fs::write(
+            stable_dir.join(sign::SIGNATURE),
+            signer.sign("26.4-0.1.0", stable_sums.as_bytes()),
+        )
+        .unwrap();
+        let stable_err =
+            resolve_build_from(&folder_base, &sdk_keys, &release_keys, "26.4-0.1.0").unwrap_err();
+        assert!(
+            stable_err.contains("signature doesn't match"),
+            "{stable_err}"
+        );
+    }
+
+    #[test]
+    fn the_packed_manifest_carries_the_game_line_of_the_build() {
+        let content = "id = 'gems'\nname = 'Gems'\nversion = '1.0.0'\n";
+        let packed = completed_manifest(content, None).unwrap();
+        let line = sunrise_mod_package::sdk::GAME;
+        assert_eq!(
+            Manifest::parse(&packed).unwrap().game.as_deref(),
+            Some(line)
+        );
+        // A native mod is built for its pinned game, which the line follows.
+        let native = format!(
+            "{content}[native]\ngame = '26.2'\nsunrise = '{}'\n",
+            "a".repeat(40)
+        );
+        let packed = completed_manifest(&native, None).unwrap();
+        assert_eq!(
+            Manifest::parse(&packed).unwrap().game.as_deref(),
+            Some("26.2")
+        );
+        // A line the author wrote is kept when it is the build's, and refused when it is not.
+        let written = format!("{content}game = '{line}'\n");
+        let packed = completed_manifest(&written, None).unwrap();
+        assert_eq!(packed.matches("game =").count(), 1, "{packed}");
+        let error = completed_manifest(&format!("{content}game = '99.9'\n"), None).unwrap_err();
+        assert!(error.contains("99.9") && error.contains(line), "{error}");
     }
 }

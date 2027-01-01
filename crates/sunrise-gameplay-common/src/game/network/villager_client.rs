@@ -1,7 +1,7 @@
 //! Villager registry indices shared by matching mod loads; no additional packet format.
 pub use sunrise_protocol::{entity_data::Value, registry::Builtin};
 use sunrise_sim::mobs::villager::VILLAGER_TYPES;
-pub use sunrise_sim::mobs::{Mob, Species, villager::ResolvedProfessions};
+pub use sunrise_sim::mobs::{Mob, villager::ResolvedProfessions};
 /// VillagerData as the network sends it: the type and the profession by
 /// their built-in registry ids, then the level.
 pub fn villager_data(m: &mut Mob, data: &[i32], builtin: &Builtin) {
@@ -27,35 +27,6 @@ pub fn villager_data(m: &mut Mob, data: &[i32], builtin: &Builtin) {
         m.extra.profession = sunrise_sim::mobs::villager::ProfessionState::from_index(p);
     }
     m.extra.villager_level = level.max(1);
-}
-
-pub fn server_meta(
-    m: &Mob,
-    hub: &sunrise_sim::lan::hub::Hub,
-    player: Option<i32>,
-    time: i64,
-    meta: &mut Vec<(u8, i32, Value)>,
-    defaults: &mut Vec<(u8, i32, Value)>,
-    table: &ResolvedProfessions,
-) {
-    crate::game::lan_mob_metadata::mob_meta(m, hub, player, time, meta, defaults);
-    let index = match m.species() {
-        Species::Villager => 19,
-        Species::ZombieVillager => 20,
-        _ => return,
-    };
-    for (field, _, value) in meta {
-        if *field == index
-            && let Value::Ids(data) = value
-            && data.len() == 3
-        {
-            // Unknown saved names keep the existing none projection, without changing the save.
-            data[1] = table
-                .state_index(&m.extra.profession)
-                .and_then(|slot| i32::try_from(slot).ok())
-                .unwrap_or(0);
-        }
-    }
 }
 
 pub use std::sync::Arc;

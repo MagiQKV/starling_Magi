@@ -24,14 +24,14 @@ pub struct Scratch {
 impl crate::game::CommonGame<'_> {
     /// Keeps scratch stack `id` as it is, if the innermost transaction hasn't yet.
     fn keep_scratch(&mut self, id: u64) {
-        let Some(level) = self.transactions.levels.last_mut() else {
+        let Some(frame) = self.transactions.frames.last_mut() else {
             return;
         };
-        if level.scratch_kept.contains_key(&id) {
+        if frame.scratch_kept.contains_key(&id) {
             return;
         }
         if let Some(was) = self.transactions.scratch.get(&id).cloned() {
-            level.scratch_kept.insert(id, was);
+            frame.scratch_kept.insert(id, was);
         }
     }
 
@@ -83,9 +83,9 @@ impl crate::game::CommonGame<'_> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn current_scratch_kept_count(&self) -> usize {
         self.transactions
-            .levels
+            .frames
             .last()
-            .map_or(0, |level| level.scratch_kept.len())
+            .map_or(0, |frame| frame.scratch_kept.len())
     }
 }
 
@@ -95,21 +95,27 @@ pub trait ScratchGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// `false` or unwind. Reports a refused commit separately from callback abort.
     fn scratch_scope(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         item: Option<Arc<str>>,
         stack: ItemStack,
-        f: impl for<'loan> FnOnce(&'loan mut Self, &'loan TransactionContext, &'loan ItemPlace) -> bool,
+        f: impl for<'loan> FnOnce(
+            &'loan mut Self,
+            &'loan mut crate::game::Turn<Self::TurnSide>,
+            &'loan TransactionContext,
+            &'loan ItemPlace,
+        ) -> bool,
     ) -> Result<Option<Scratch>, TransactionScopeError> {
-        let (_, settled) = self.run_storage_scope(|game, frame| {
+        let (_, settled) = self.run_storage_scope(lp, |game, lp, frame| {
             let slot = game.transactions.insert_scratch(Scratch {
                 item,
                 stack: Some(stack),
                 overflow: None,
             });
-            if let Some(level) = game.transactions.levels.last_mut() {
-                level.owned_scratch = Some(slot.id());
+            if let Some(frame) = game.transactions.frames.last_mut() {
+                frame.owned_scratch = Some(slot.id());
             }
             let place = ItemPlace::Scratch(slot);
-            let commit = frame.lend(|tx| f(game, tx, &place));
+            let commit = frame.lend(|tx| f(game, lp, tx, &place));
             ((), commit)
         });
         match settled {

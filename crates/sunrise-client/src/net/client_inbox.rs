@@ -1,15 +1,16 @@
 //! Application-lifetime client work. Each connection owns its packet receive provider.
+use crate::fast_hash::FxHashMap;
 use mod_api::{__private::game::CallbackOwner, ClientExecutor, ClientHost};
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Mutex},
 };
 
 pub struct ClientTasks {
     // None closes the queue, including for retained producers.
     queue: Arc<Mutex<Option<VecDeque<ClientTask>>>>,
-    owners: RefCell<HashMap<&'static str, CallbackOwner>>,
+    owners: RefCell<FxHashMap<&'static str, CallbackOwner>>, // LOOKUP
 }
 
 impl Default for ClientTasks {

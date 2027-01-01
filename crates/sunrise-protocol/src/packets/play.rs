@@ -257,12 +257,16 @@ impl Codec<PositionPath> for PositionPath {
         Ok(match r.varint()? {
             1 => {
                 let n = r.count(r.remaining() / 25)?;
+                if n == 0 {
+                    return Err(Error::new("a stepped position path has no steps"));
+                }
                 Self::Stepped(
                     (0..n)
                         .map(|_| Ok((Vec3d::read(r)?, r.varint()?)))
                         .collect::<Result<_>>()?,
                 )
             }
+            // `ByIdMap.continuous` with `OutOfBoundsStrategy.ZERO`: an unknown type is `Linear`.
             _ => Self::Linear(Vec3d::read(r)?),
         })
     }
@@ -624,6 +628,19 @@ packet!(
     ClockState { clock: i32 => VarInt, total_ticks: i64 => VarLong, partial_tick: f32 => Float, rate: f32 => Float }
 );
 packet!(SetTime { game_time: i64 => Long, clocks: Vec<ClockState> => List<ClockState> });
+/// Appends `C::SetTime(SetTime { game_time, clocks: clocks.to_vec() }).encode()` to `out` without building the owned list.
+pub fn encode_set_time(out: &mut Vec<u8>, game_time: i64, clocks: &[ClockState]) {
+    let mut w = Writer {
+        data: std::mem::take(out),
+    };
+    w.varint(crate::ids::play::clientbound::SET_TIME);
+    w.i64(game_time);
+    w.varint(i32::try_from(clocks.len()).expect("clock count fits a VarInt"));
+    for clock in clocks {
+        <ClockState as Codec<ClockState>>::write(clock, &mut w);
+    }
+    *out = w.data;
+}
 packet!(TitlesAnimation { fade_in: i32 => Int, stay: i32 => Int, fade_out: i32 => Int });
 /// SoundEvent holder: a registry id, or an inline location with optional range.
 pub struct SoundHolder;
@@ -1222,16 +1239,16 @@ impl Codec<SetStructureBlock> for SetStructureBlock {
         let name = r.string(32767)?;
         let mut offset = [0; 3];
         for v in &mut offset {
-            *v = i32::from(r.i8()?).clamp(-48, 48);
+            *v = i32::from(r.i8()?).clamp(-48, 48); // fallback: ServerboundSetStructureBlockPacket(FriendlyByteBuf)
         }
         let mut size = [0; 3];
         for v in &mut size {
-            *v = i32::from(r.i8()?).clamp(0, 48);
+            *v = i32::from(r.i8()?).clamp(0, 48); // fallback: ServerboundSetStructureBlockPacket(FriendlyByteBuf)
         }
         let mirror = r.varint()?;
         let rotation = r.varint()?;
         let data = r.string(128)?;
-        let integrity = r.f32()?.clamp(0.0, 1.0);
+        let integrity = r.f32()?.clamp(0.0, 1.0); // fallback: ServerboundSetStructureBlockPacket(FriendlyByteBuf)
         let seed = r.varlong()?;
         let flags = r.i8()?;
         Ok(Self {

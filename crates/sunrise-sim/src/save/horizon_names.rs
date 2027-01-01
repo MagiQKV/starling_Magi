@@ -48,7 +48,7 @@ fn adopt_in_entity(entity: &mut Tag) {
     while let Some(entity) = work.pop() {
         adopt(entity);
         if let Tag::Compound(map) = entity
-            && let Some(Tag::List(passengers)) = map.get_mut(&"Passengers".into())
+            && let Some(Tag::List(passengers)) = map.get_str_mut("Passengers")
         {
             work.extend(passengers.iter_mut());
         }

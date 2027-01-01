@@ -58,14 +58,16 @@ fn decoded_numeric_amplifiers_roundtrip_without_raw_input() {
     let types = types();
     for (value, expected) in cases {
         let raw = input(value.clone());
-        let mob = mob_from_nbt(&raw, &types, 7, None).unwrap();
+        let (mut base, mob, synced) = mob_from_nbt(&raw, &types, 7, None).unwrap();
+        base.uuid = [158, 0, 0, 1];
         let mut loaded = crate::mobs::StoredEffect::new("minecraft:night_vision", 200, expected);
         loaded.show_icon = false;
         assert_eq!(mob.extra.effects, [loaded], "{value:?}");
         for source in [None, Some(&raw)] {
             let saved = mob_to_nbt(
                 &mob,
-                [158, 0, 0, 1],
+                &base,
+                synced.read(),
                 source,
                 None,
                 |_| None,
@@ -78,7 +80,7 @@ fn decoded_numeric_amplifiers_roundtrip_without_raw_input() {
             assert_eq!(effect.get("ambient"), Some(&Tag::Byte(1)));
             assert_eq!(effect.get("show_particles"), Some(&Tag::Byte(0)));
             assert_eq!(effect.get("show_icon"), Some(&Tag::Byte(0)));
-            let back = mob_from_nbt(&saved, &types, 8, None).unwrap();
+            let (_, back, _) = mob_from_nbt(&saved, &types, 8, None).unwrap();
             assert_eq!(back.extra.effects, mob.extra.effects);
         }
     }
@@ -112,11 +114,13 @@ fn a_mobs_show_icon_roundtrips_apart_from_show_particles() {
         (&[], true, None),
     ];
     for (fields, icon, particles) in cases {
-        let mob = mob_from_nbt(&with(fields), &types, 7, None).unwrap();
+        let (mut base, mob, synced) = mob_from_nbt(&with(fields), &types, 7, None).unwrap();
+        base.uuid = [158, 0, 0, 1];
         assert_eq!(mob.extra.effects[0].show_icon, icon, "{fields:?}");
         let saved = mob_to_nbt(
             &mob,
-            [158, 0, 0, 1],
+            &base,
+            synced.read(),
             None,
             None,
             |_| None,
@@ -131,13 +135,15 @@ fn a_mobs_show_icon_roundtrips_apart_from_show_particles() {
 #[test]
 fn modeled_amplifier_mutation_overrides_stale_raw_and_omits_zero() {
     let raw = input(Some(Tag::Byte(12)));
-    let mut mob = mob_from_nbt(&raw, &types(), 7, None).unwrap();
+    let (mut base, mut mob, synced) = mob_from_nbt(&raw, &types(), 7, None).unwrap();
+    base.uuid = [158, 0, 0, 2];
     for amplifier in [0, 128, 255, 1] {
         mob.extra.effects[0].amplifier = amplifier;
         for source in [None, Some(&raw)] {
             let saved = mob_to_nbt(
                 &mob,
-                [158, 0, 0, 2],
+                &base,
+                synced.read(),
                 source,
                 None,
                 |_| None,
@@ -179,12 +185,14 @@ fn hidden_effect_amplifiers_load_as_unsigned_bytes_at_every_depth() {
         let deeper = chain.hidden.as_deref().expect("the second hidden effect");
         (chain.amplifier, deeper.amplifier)
     };
-    let mob = mob_from_nbt(&raw, &types, 7, None).unwrap();
+    let (mut base, mob, synced) = mob_from_nbt(&raw, &types, 7, None).unwrap();
+    base.uuid = [158, 0, 0, 3];
     assert_eq!(amplifiers(&mob), (200, 255));
 
     let saved = mob_to_nbt(
         &mob,
-        [158, 0, 0, 3],
+        &base,
+        synced.read(),
         None,
         None,
         |_| None,
@@ -194,6 +202,6 @@ fn hidden_effect_amplifiers_load_as_unsigned_bytes_at_every_depth() {
     assert_eq!(hidden.get("amplifier"), Some(&Tag::Byte(-56)));
     let deepest = hidden.get("hidden_effect").unwrap();
     assert_eq!(deepest.get("amplifier"), Some(&Tag::Byte(-1)));
-    let back = mob_from_nbt(&saved, &types, 8, None).unwrap();
+    let (_, back, _) = mob_from_nbt(&saved, &types, 8, None).unwrap();
     assert_eq!(amplifiers(&back), (200, 255));
 }

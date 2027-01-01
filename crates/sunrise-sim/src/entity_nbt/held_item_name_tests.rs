@@ -1,9 +1,30 @@
 use super::*;
+use crate::mobs::MobSyncedWork;
+
+/// The game's answers for a death with no enchantments and no listener.
+struct PlainEquipment;
+impl crate::mobs::drops::DeathEquipment for PlainEquipment {
+    fn prevents_drop(&self, _: &crate::items::ItemStack) -> bool {
+        false
+    }
+    fn max_damage(&self, _: &crate::items::ItemStack) -> i32 {
+        0
+    }
+    fn enchanted_chance(&mut self, chance: f32, _: &mut sunrise_core::random::LegacyRandom) -> f32 {
+        chance
+    }
+    fn choose(&mut self, choice: crate::mobs::drops::EquipmentChoice<'_>) -> f32 {
+        choice.chance
+    }
+}
+
+fn base_of(mob: &Mob, id: u32) -> EntityBase {
+    crate::mobs::living::test_base(mob, id, Vec3::ZERO)
+}
 
 #[test]
 fn horse_head_and_body_survive_save_load_and_drop_independently() {
-    use crate::mobs::drops::{self, Death, Drop};
-    use sunrise_world::loot::{LootData, PackOverlay};
+    use crate::mobs::drops::{self, Drop};
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../.local/sunrise-client")
         .join(sunrise_core::VANILLA_VERSION);
@@ -16,7 +37,7 @@ fn horse_head_and_body_survive_save_load_and_drop_independently() {
         .into_iter()
         .map(|(id, kind)| (id, Arc::new(kind)))
         .collect();
-    let mut zombie = Mob::new(3, Arc::clone(&types["minecraft:zombie"]), Vec3::ZERO, 0.0);
+    let mut zombie = Mob::new(Arc::clone(&types["minecraft:zombie"]), 0.0);
     let saddle = crate::items::ItemStack::new("minecraft:saddle", 3);
     zombie.set_saddle(Some(saddle.clone()));
     let mut offhand = crate::items::ItemStack::new("minecraft:shield", 2);
@@ -27,11 +48,21 @@ fn horse_head_and_body_survive_save_load_and_drop_independently() {
         crate::mobs::finalize::OFFHAND,
         offhand.clone(),
     );
-    let saved = mob_to_nbt(&zombie, [0; 4], None, None, |_| None, &Default::default());
-    let zombie = mob_from_nbt(&saved, &types, 4, None).unwrap();
+    let zombie_base = base_of(&zombie, 3);
+    let zombie_synced = MobSyncedWork::for_mob(&zombie, None);
+    let saved = mob_to_nbt(
+        &zombie,
+        &zombie_base,
+        zombie_synced.read(),
+        None,
+        None,
+        |_| None,
+        &Default::default(),
+    );
+    let (_, zombie, _) = mob_from_nbt(&saved, &types, 4, None).unwrap();
     assert_eq!(zombie.saddle_item(), Some(saddle));
     assert_eq!(zombie.equipment_stacks()[1], Some(offhand));
-    let mut horse = Mob::new(1, Arc::clone(&types["minecraft:horse"]), Vec3::ZERO, 0.0);
+    let mut horse = Mob::new(Arc::clone(&types["minecraft:horse"]), 0.0);
     horse.extra.set_slot_id(
         sunrise_items::equipment::HEAD,
         Some("minecraft:iron_helmet".into()),
@@ -49,15 +80,19 @@ fn horse_head_and_body_survive_save_load_and_drop_independently() {
         stacks[6].as_ref().unwrap().item.as_ref(),
         "minecraft:diamond_horse_armor"
     );
+    let mut horse_base = base_of(&horse, 1);
+    horse_base.uuid = [1, 2, 3, 4];
+    let horse_synced = MobSyncedWork::for_mob(&horse, None);
     let raw = mob_to_nbt(
         &horse,
-        [1, 2, 3, 4],
+        &horse_base,
+        horse_synced.read(),
         None,
         None,
         |_| None,
         &Default::default(),
     );
-    let mut horse = mob_from_nbt(&raw, &types, 2, None).unwrap();
+    let (_, mut horse, mut horse_synced) = mob_from_nbt(&raw, &types, 2, None).unwrap();
     assert_eq!(horse.extra.head_id(), Some("minecraft:iron_helmet"));
     assert_eq!(horse.extra.body_id(), Some("minecraft:diamond_horse_armor"));
     assert_eq!(horse.equipment_stacks()[6], Some(armor.clone()));
@@ -65,36 +100,27 @@ fn horse_head_and_body_survive_save_load_and_drop_independently() {
     chances[drops::SLOTS.iter().position(|s| *s == "head").unwrap()] = 2.0;
     chances[drops::SLOTS.iter().position(|s| *s == "body").unwrap()] = 2.0;
     horse.extra.drop_chances = Some(Box::new(chances));
-    let defaults = sunrise_world::item_defaults::read(&root).unwrap();
-    let loot = LootData::load(&root, &PackOverlay::new(&[]), &defaults).unwrap();
-    let death = Death {
-        loot: &loot,
-        this_nbt: None,
-        damage: None,
-        player: None,
-        player_killed: false,
-        luck: 0.0,
-        vehicle: None,
-        mob_drops: true,
-        world_seed: 0,
-        variants: None,
-    };
-    let (items, _) = drops::die(
+    let mut prelude = drops::death_prelude(&mut horse);
+    let out = std::mem::take(&mut prelude.drops);
+    let items = drops::finish_death(
         &mut horse,
-        &death,
-        &mut crate::random_sequences::RandomSequences::default(),
-        &mut sunrise_core::random::LegacyRandom::new(7),
+        &mut horse_synced,
+        prelude,
+        out,
+        true,
+        false,
+        false,
+        &mut PlainEquipment,
     );
     assert!(
         items
             .iter()
-            .any(|drop| matches!(drop, Drop::Stack(s) if s == &armor))
+            .any(|drop| matches!(drop, Drop::Item(s) if s == &armor))
     );
     let ids: Vec<_> = items
         .into_iter()
         .filter_map(|drop| match drop {
             Drop::Item(s) => Some(s.item.to_string()),
-            Drop::Stack(s) => Some(s.item.to_string()),
             _ => None,
         })
         .collect();
@@ -116,22 +142,26 @@ fn a_worn_piece_keeps_its_damage_and_name_through_the_save() {
         .into_iter()
         .map(|(id, kind)| (id, Arc::new(kind)))
         .collect();
-    let mut mob = Mob::new(1, Arc::clone(&types["minecraft:zombie"]), Vec3::ZERO, 0.0);
+    let mut mob = Mob::new(Arc::clone(&types["minecraft:zombie"]), 0.0);
     let mut helmet = crate::items::ItemStack::new("minecraft:iron_helmet", 1);
     helmet.damage = 40;
     helmet.data_mut().custom_name = Some(sunrise_core::nbt::Tag::String("Hat".into()));
     helmet.data_mut().trim = Some(("minecraft:gold".into(), "minecraft:coast".into()));
     assert!(mob.set_equipment_stack(5, Some(helmet.clone())));
     assert!(mob.set_equipment_stack(0, Some(helmet)));
+    let mut mob_base = base_of(&mob, 1);
+    mob_base.uuid = [1, 2, 3, 4];
+    let mob_synced = MobSyncedWork::for_mob(&mob, None);
     let raw = mob_to_nbt(
         &mob,
-        [1, 2, 3, 4],
+        &mob_base,
+        mob_synced.read(),
         None,
         None,
         |_| None,
         &Default::default(),
     );
-    let loaded = mob_from_nbt(&raw, &types, 2, None).unwrap();
+    let (_, loaded, _) = mob_from_nbt(&raw, &types, 2, None).unwrap();
     let worn = crate::mobs::finalize::item_stack(&loaded, crate::mobs::finalize::HEAD).unwrap();
     assert_eq!(worn.damage, 40);
     assert_eq!(worn.custom_name().as_deref(), Some("Hat"));
@@ -170,19 +200,23 @@ fn replacing_a_named_item_does_not_restore_its_old_name_on_save() {
         .into_iter()
         .map(|(id, kind)| (id, Arc::new(kind)))
         .collect();
-    let mut mob = Mob::new(1, Arc::clone(&types["minecraft:zombie"]), Vec3::ZERO, 0.0);
+    let mut mob = Mob::new(Arc::clone(&types["minecraft:zombie"]), 0.0);
     let mut sword = crate::items::ItemStack::new("minecraft:diamond_sword", 1);
     sword.data_mut().custom_name = Some(sunrise_core::nbt::Tag::String("Old Sword".into()));
     mob.extra.set_main_hand_stack(Some(sword));
+    let mut mob_base = base_of(&mob, 1);
+    mob_base.uuid = [1, 2, 3, 4];
+    let mob_synced = MobSyncedWork::for_mob(&mob, None);
     let raw = mob_to_nbt(
         &mob,
-        [1, 2, 3, 4],
+        &mob_base,
+        mob_synced.read(),
         None,
         None,
         |_| None,
         &Default::default(),
     );
-    let mut loaded = mob_from_nbt(&raw, &types, 2, None).unwrap();
+    let (loaded_base, mut loaded, loaded_synced) = mob_from_nbt(&raw, &types, 2, None).unwrap();
     assert_eq!(
         loaded
             .extra
@@ -197,13 +231,14 @@ fn replacing_a_named_item_does_not_restore_its_old_name_on_save() {
         .set_main_hand(Some("minecraft:diamond_sword".into()));
     let saved = mob_to_nbt(
         &loaded,
-        [1, 2, 3, 4],
+        &loaded_base,
+        loaded_synced.read(),
         Some(&raw),
         None,
         |_| None,
         &Default::default(),
     );
-    let restored = mob_from_nbt(&saved, &types, 3, None).unwrap();
+    let (_, restored, _) = mob_from_nbt(&saved, &types, 3, None).unwrap();
     assert_eq!(
         restored.extra.main_hand_id(),
         Some("minecraft:diamond_sword")

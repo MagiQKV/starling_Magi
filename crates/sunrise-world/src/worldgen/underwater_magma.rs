@@ -12,7 +12,7 @@ pub struct UnderwaterMagmaFeature {
     search: i32,
     radius: i32,
     probability: f32,
-    water: Arc<BTreeSet<BlockStateId>>,
+    water: Arc<BTreeSet<BlockStateId>>, // LOOKUP
     air: [BlockStateId; 3],
     magma: BlockStateId,
     faces: BoundOcclusionFaces,

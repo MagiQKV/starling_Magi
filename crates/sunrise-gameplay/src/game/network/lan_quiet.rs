@@ -6,8 +6,9 @@
 //! feedback and no failure in anyone's chat. A batch waits in a queue and runs
 //! [`PER_TICK`] lines a player a tick, so a mod can't flood a server; each
 //! finished batch is one line in the server's log.
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use sunrise_gameplay_common::game::lan_actions::GuestCommand;
+use sunrise_level::fast_hash::FxHashMap;
 use sunrise_protocol::quiet;
 
 /// Lines a player may have waiting at most; a batch past it loses the rest.
@@ -84,8 +85,11 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// The waiting batches, [`PER_TICK`] lines a player this tick, in order.
-    pub(in crate::game) fn run_quiet_commands(&mut self) {
-        let mut left: HashMap<u32, usize> = HashMap::new();
+    pub(in crate::game) fn run_quiet_commands(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        let mut left: FxHashMap<u32, usize> = FxHashMap::default(); // LOOKUP
         let mut i = 0;
         loop {
             let Some(host) = self.server.lan.as_mut() else {
@@ -114,7 +118,7 @@ impl crate::game::ServerGame<'_> {
             }
             *budget -= 1;
             let line = batch.lines.pop_front().expect("not empty");
-            let ok = self.run_quiet_line(conn, &line);
+            let ok = self.run_quiet_line(lp, conn, &line);
             if let Some(batch) = self.server.lan.as_mut().and_then(|h| h.quiet.get_mut(i)) {
                 batch.ran += 1;
                 batch.failed += usize::from(!ok);
@@ -125,7 +129,12 @@ impl crate::game::ServerGame<'_> {
     /// One line as `guest_command` would run it for `conn`, quietly. False
     /// when it is refused or fails. A command that carries a chat message
     /// (`say`, `msg`...) is refused: it would need the player's signature.
-    fn run_quiet_line(&mut self, conn: u32, line: &str) -> bool {
+    fn run_quiet_line(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        line: &str,
+    ) -> bool {
         let allowed = self.common.options.dedicated.is_some() || self.common.allow_commands();
         let Some(host) = self.server.lan.as_ref() else {
             return false;
@@ -134,13 +143,14 @@ impl crate::game::ServerGame<'_> {
         if !integrated && (!host.settings.guest_commands || !allowed) {
             return false;
         }
-        let Some((permission, uuid, name)) = host
+        let Some((key, uuid, name)) = host
             .hub
             .guest(conn)
-            .map(|g| (g.permission, g.uuid, g.name.clone()))
+            .map(|g| (g.player, g.uuid, g.name.clone()))
         else {
             return false;
         };
+        let permission = self.guest_permission(lp, key);
         let command = line.strip_prefix('/').unwrap_or(line);
         if !self.signable_arguments(permission, command).is_empty() {
             return false;
@@ -148,17 +158,20 @@ impl crate::game::ServerGame<'_> {
         // The mods hear it as they hear a typed command; the batch is quiet,
         // so their replies go nowhere.
         let mut canceled = false;
-        self.native_player_command(uuid, &name, command, &mut canceled, &mut Vec::new());
+        self.native_player_command(lp, uuid, &name, command, &mut canceled, &mut Vec::new());
         if canceled {
             return false;
         }
-        self.run_guest_command(GuestCommand {
-            conn,
-            command: command.to_owned(),
-            permission,
-            integrated,
-            quiet: true,
-        })
+        self.run_guest_command(
+            lp,
+            GuestCommand {
+                conn,
+                command: command.to_owned(),
+                permission,
+                integrated,
+                quiet: true,
+            },
+        )
     }
 }
 

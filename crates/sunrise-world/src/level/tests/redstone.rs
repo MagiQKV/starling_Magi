@@ -1752,3 +1752,121 @@ fn leaves_count_their_distance_from_a_log_and_decay_only_at_seven() {
         );
     }
 }
+
+/// A wall lever or button on `stone` with an iron door behind that block: only conduction
+/// reaches the door, and the prediction matches what a real use then does.
+fn switch_and_door(w: &mut World, switch: &str) -> (BlockPos, BlockPos) {
+    w.floor(0, 5, "stone");
+    let stone = w.id("stone", &[]);
+    let support = BlockPos::new(1, 2, 0);
+    let at = BlockPos::new(0, 2, 0);
+    let door = BlockPos::new(2, 1, 0);
+    w.put(support, stone);
+    w.set(at, w.id(switch, &[("face", "wall"), ("facing", "west")]));
+    for (half, pos) in [("lower", door), ("upper", BlockPos::new(2, 2, 0))] {
+        w.put(
+            pos,
+            w.id("iron_door", &[("half", half), ("facing", "west")]),
+        );
+    }
+    w.level.events.clear();
+    (at, door)
+}
+
+fn switch_events<'a>(w: &'a World<'_>) -> Vec<&'a LevelEvent> {
+    w.level
+        .events
+        .iter()
+        .filter(|e| matches!(e, LevelEvent::ContextualGameEvent { .. }))
+        .collect()
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_pressed_button_opens_the_door_it_powers_and_releases() {
+    let mut w = world!();
+    let (button, door) = switch_and_door(&mut w, "stone_button");
+    let by = mod_api::GameEventContext::default();
+    let predict = |w: &World, target| w.b().powered_after_use(&w.level, &w.ticks, button, target);
+    assert_eq!(predict(&w, door), Some(true));
+    assert_eq!(predict(&w, BlockPos::new(2, 2, 0)), Some(true));
+    assert_eq!(predict(&w, BlockPos::new(4, 1, 0)), Some(false));
+    assert_eq!(
+        w.prop(button, "powered"),
+        "false",
+        "predicting changes nothing"
+    );
+    assert_eq!(w.prop(door, "open"), "false");
+
+    assert!(
+        w.f.behaviours
+            .press_button(&mut w.level, &mut w.ticks, button, by)
+    );
+    assert_eq!(w.prop(button, "powered"), "true");
+    assert_eq!(w.prop(door, "open"), "true");
+    assert_eq!(
+        switch_events(&w),
+        [&LevelEvent::ContextualGameEvent {
+            at: [0.5, 2.5, 0.5],
+            event: "minecraft:block_activate",
+            context: by,
+        }]
+    );
+    assert!(w.level.events.iter().any(|e| matches!(
+        e,
+        LevelEvent::Sound { sound, .. } if &**sound == "minecraft:block.stone_button.click_on"
+    )));
+    assert!(
+        !w.f.behaviours
+            .press_button(&mut w.level, &mut w.ticks, button, by),
+        "a pressed button stays as it is"
+    );
+    assert!(
+        !w.f.behaviours
+            .pull_lever(&mut w.level, &mut w.ticks, button, by)
+    );
+    for _ in 0..20 {
+        w.tick();
+    }
+    assert_eq!(w.prop(button, "powered"), "false");
+    assert_eq!(w.prop(door, "open"), "false");
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_pulled_lever_toggles_and_the_prediction_follows_its_state() {
+    let mut w = world!();
+    let (lever, door) = switch_and_door(&mut w, "lever");
+    let by = mod_api::GameEventContext::default();
+    let predict = |w: &World| w.b().powered_after_use(&w.level, &w.ticks, lever, door);
+    for (powered, open, after, event) in [
+        ("true", "true", false, "minecraft:block_activate"),
+        ("false", "false", true, "minecraft:block_deactivate"),
+    ] {
+        w.level.events.clear();
+        assert!(
+            w.f.behaviours
+                .pull_lever(&mut w.level, &mut w.ticks, lever, by)
+        );
+        assert_eq!(w.prop(lever, "powered"), powered);
+        assert_eq!(w.prop(door, "open"), open);
+        assert_eq!(predict(&w), Some(after));
+        assert_eq!(
+            switch_events(&w),
+            [&LevelEvent::ContextualGameEvent {
+                at: [0.5, 2.5, 0.5],
+                event,
+                context: by,
+            }]
+        );
+    }
+    assert!(
+        !w.f.behaviours
+            .press_button(&mut w.level, &mut w.ticks, lever, by)
+    );
+    assert_eq!(
+        w.b().powered_after_use(&w.level, &w.ticks, door, lever),
+        None,
+        "a door is not a switch"
+    );
+}

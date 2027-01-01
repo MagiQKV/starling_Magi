@@ -20,6 +20,8 @@ pub struct ClosingSave {
     #[allow(dead_code)]
     pub started: Instant,
     pub stage: Stage,
+    /// The entity chunks whose publication was refused, reported once the rest of the save is written.
+    pub refused: Vec<String>,
 }
 #[allow(dead_code)]
 pub enum Stage {

@@ -14,11 +14,12 @@ impl crate::game::ClientGame<'_> {
     /// hotbar...) is queued here, as `key_pressed` did for them before the sync with Sunrise.
     pub(in crate::game) fn mobile_mapped_key(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         down: bool,
         raw: KeyCode,
     ) -> Result<()> {
-        self.mapped_key(key, down, false, raw, Source::Keyboard)?;
+        self.mapped_key(lp, key, down, false, raw, Source::Keyboard)?;
         // As `mapped_key_event_from`: a mod's mappings screen holds the click (the replay's
         // playback, which held it too, left with sync 3).
         if down

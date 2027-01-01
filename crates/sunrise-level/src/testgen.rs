@@ -48,10 +48,10 @@ impl TestTerrain {
     }
     fn height(x: i32, z: i32) -> i32 {
         let (x, z) = (f64::from(x), f64::from(z));
-        let h = 68.0
-            + 10.0 * (x / 47.0).sin() * (z / 61.0).cos()
-            + 5.0 * ((x + z) / 23.0).sin()
-            + 3.0 * (x / 11.0).cos() * (z / 13.0).sin();
+        let h = 68.0 // java-math: Sunrise-only test terrain, not vanilla generation
+            + 10.0 * (x / 47.0).sin() * (z / 61.0).cos() // java-math: test terrain
+            + 5.0 * ((x + z) / 23.0).sin() // java-math: test terrain
+            + 3.0 * (x / 11.0).cos() * (z / 13.0).sin(); // java-math: test terrain
         h as i32
     }
 }

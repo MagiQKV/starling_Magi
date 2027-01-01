@@ -7,13 +7,6 @@ use crate::*;
 #[sunrise_mod_api_macros::host_area]
 pub trait LevelTickingBackend {
     /// Side: server.
-    /// Whether this is the level in place: the one the server ticks now, whose block entities
-    /// the game's own capabilities read and write and whose capabilities
-    /// `LevelRef::capability` looks up. False for a level parked while the server ticks
-    /// another (its blocks can still be read), for a handle of an earlier open, and on a
-    /// client.
-    fn level_in_place(&self, level: LevelRef) -> bool;
-    /// Side: server.
     /// `Some(true)` when this resident, in-bounds position has entity-ticking tickets.
     /// `Some(false)` for unloaded or out-of-bounds positions or tickets that forbid ticking.
     /// With no ticket system, resident in-bounds chunks tick; an active but empty ticket
@@ -44,13 +37,15 @@ pub trait LevelTickingBackendMut {
     /// Run the block at `pos`'s scheduled tick now (`ServerLevel.tickBlock`): the path a due
     /// tick from the queue takes, the block's part first, else `BlockState.tick`, with the same
     /// random draws and level events. The queue is not read or changed; `schedule_block_tick`
-    /// queues one. False for a refused write, a stale or parked handle, a client and an
-    /// unloaded or out-of-height position.
+    /// queues one. False for a refused write, a stale handle, a client and an unloaded or
+    /// out-of-height position.
+    /// Irrevocable: runs at once; returns false while an open transaction holds state it could touch.
     fn level_block_tick(&mut self, level: LevelRef, pos: [i32; 3]) -> bool;
     /// Side: server.
     /// Random-tick `pos` now, as `ServerLevel.tickChunk` does for a position it picked: the
     /// block's `randomTick` when it ticks randomly (its part first), then lava's fluid random
     /// tick, with the same random draws and level events. False as for `block_tick`.
+    /// Irrevocable: runs at once; returns false while an open transaction holds state it could touch.
     fn level_block_random_tick(&mut self, level: LevelRef, pos: [i32; 3]) -> bool;
     /// Side: server.
     /// Queue a tick of `block` at `pos` in `delay` game ticks
@@ -71,7 +66,7 @@ pub trait LevelTickingBackendMut {
     /// `Ok(false)` when the position's chunk has no tick container (unloaded, or loaded with no
     /// tick list yet), for a position a carrier transfer holds and for a block with no world
     /// form. The height is not checked, as `LevelTicks.schedule` checks only the container.
-    /// `Err` for a stale handle, a client or a level not in place. The in-line hosts'
+    /// `Err` for a stale handle or a client. The in-line hosts'
     /// `LevelTicksHost::schedule_block_tick_with_priority` makes the same engine call into the
     /// same queue with the same [`TickPriority`].
     fn level_schedule_block_tick(

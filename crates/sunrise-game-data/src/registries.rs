@@ -39,7 +39,7 @@ pub struct Registries {
     pub items: Vec<String>,
     pub item_tags: Vec<String>,
     /// Block id -> (property, allowed values).
-    pub blocks: BTreeMap<String, Vec<(String, Vec<String>)>>,
+    pub blocks: BTreeMap<String, Vec<(String, Vec<String>)>>, // LOOKUP
     pub block_tags: Vec<String>,
     /// Entity types that `summon` can create.
     pub summonable: Vec<String>,
@@ -47,6 +47,8 @@ pub struct Registries {
     pub entity_types: Vec<String>,
     pub effects: Vec<String>,
     pub enchantments: Vec<String>,
+    /// The world's bound enchantment tags once installed; `None` falls back to the export's.
+    pub enchantment_tags: Option<Vec<String>>,
     pub structures: Vec<String>,
     pub biomes: Vec<String>,
     pub dimensions: Vec<String>,
@@ -66,7 +68,7 @@ pub struct Registries {
     /// `ClientSuggestionProvider.customCompletionSuggestions`: the extra chat
     /// completions the server sent (ClientboundCustomChatCompletionsPacket),
     /// each once.
-    pub custom_completions: std::collections::BTreeSet<String>,
+    pub custom_completions: std::collections::BTreeSet<String>, // LOOKUP
     /// Scoreboard objective names, team names and tracked score holders.
     pub objectives: Vec<String>,
     pub teams: Vec<String>,
@@ -101,25 +103,25 @@ pub struct Registries {
     pub target_point: Option<[String; 3]>,
     /// Every registry's element and tag ids (`minecraft:item` -> ...), as
     /// the server's registry access and reloadable registries hold them.
-    pub by_registry: BTreeMap<String, RegistryIds>,
+    pub by_registry: BTreeMap<String, RegistryIds>, // LOOKUP
     /// Mod selector tokens in host token-name order or in the order received from the server.
     pub selector_tokens: Vec<SelectorToken>,
     /// Blocks whose default state has a block entity.
-    pub block_entities: std::collections::BTreeSet<String>,
+    pub block_entities: std::collections::BTreeSet<String>, // LOOKUP
     /// Block tag -> member blocks.
-    pub block_tag_members: BTreeMap<String, Vec<String>>,
+    pub block_tag_members: BTreeMap<String, Vec<String>>, // LOOKUP
     /// Data component types with a codec (not transient).
     pub persistent_components: Vec<String>,
     /// Recipes `/recipe` can give (not special).
     pub learnable_recipes: Vec<String>,
     /// Advancement id -> criterion names.
-    pub advancement_criteria: BTreeMap<String, Vec<String>>,
+    pub advancement_criteria: BTreeMap<String, Vec<String>>, // LOOKUP
     /// World clock -> time markers shown in commands.
-    pub clock_time_markers: BTreeMap<String, Vec<String>>,
+    pub clock_time_markers: BTreeMap<String, Vec<String>>, // LOOKUP
     /// Trigger objectives the source may use (`/trigger` suggestions).
     pub trigger_objectives: Vec<String>,
     /// Objectives with the `trigger` criterion -> holder -> whether its score is locked.
-    pub trigger_scores: BTreeMap<String, BTreeMap<String, bool>>,
+    pub trigger_scores: BTreeMap<String, BTreeMap<String, bool>>, // LOOKUP
     /// The `ConfiguredFeature` codec for an inline `minecraft:worldgen/feature`
     /// value (`ResourceOrIdArgument`), where the source has the server's live
     /// features; None leaves the decode to when the command runs.
@@ -181,7 +183,7 @@ impl CustomCompletionAction {
 /// `ClientSuggestionProvider.modifyCustomCompletions`: the server adds,
 /// removes or replaces the extra chat completions.
 pub fn modify_custom_completions(
-    set: &mut std::collections::BTreeSet<String>,
+    set: &mut std::collections::BTreeSet<String>, // LOOKUP
     action: CustomCompletionAction,
     entries: &[String],
 ) {
@@ -253,7 +255,9 @@ impl Registries {
             "minecraft:predicate",
             "minecraft:item_modifier",
         ];
+        // ORDER-FREE: keyed inserts into a BTreeMap
         for (name, entry) in r["by_registry"].as_object().into_iter().flatten() {
+            // ORDER-FREE: keyed inserts into a BTreeMap
             if RELOADED.contains(&name.as_str()) || self.by_registry.contains_key(name) {
                 continue;
             }
@@ -280,18 +284,24 @@ impl Registries {
             self.block_entities = strings(&r["block_entities"]).into_iter().collect();
         }
         if self.block_tag_members.is_empty() {
+            // ORDER-FREE: keyed inserts into a BTreeMap
             for (tag, members) in r["block_tag_members"].as_object().into_iter().flatten() {
+                // ORDER-FREE: keyed inserts into a BTreeMap
                 self.block_tag_members.insert(tag.clone(), strings(members));
             }
         }
         if self.clock_time_markers.is_empty() {
+            // ORDER-FREE: keyed inserts into a BTreeMap
             for (clock, markers) in r["clock_time_markers"].as_object().into_iter().flatten() {
+                // ORDER-FREE: keyed inserts into a BTreeMap
                 self.clock_time_markers
                     .insert(clock.clone(), strings(markers));
             }
         }
         if self.advancement_criteria.is_empty() {
+            // ORDER-FREE: keyed inserts into a BTreeMap
             for (id, criteria) in r["advancement_criteria"].as_object().into_iter().flatten() {
+                // ORDER-FREE: keyed inserts into a BTreeMap
                 self.advancement_criteria
                     .insert(id.clone(), strings(criteria));
             }
@@ -331,7 +341,9 @@ impl Registries {
             self.entity_types.sort();
             self.entity_types.dedup();
         }
+        // ORDER-FREE: keyed inserts into a BTreeMap
         for (name, ids) in &e.by_registry {
+            // ORDER-FREE: keyed inserts into a BTreeMap
             if !self.by_registry.contains_key(name) {
                 self.by_registry.insert(name.clone(), ids.clone());
             }

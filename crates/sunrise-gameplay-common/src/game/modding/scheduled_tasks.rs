@@ -6,9 +6,10 @@ use mod_api::{
     MAX_PENDING_TASKS, ScheduleError, ServerHost, TaskId,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
 };
+use sunrise_core::fast_hash::FxHashMap;
 
 pub type ServerTask = Box<dyn FnOnce(&mut dyn ServerHost)>;
 /// The owning mod's `[mod] id` (when scheduled inside a mod call) and its callable, detached from
@@ -59,9 +60,9 @@ pub struct ScheduledTasks {
     /// Waiting tasks by due tick, then id (the order they were scheduled).
     pub(in crate::game) queue: BTreeMap<(u64, TaskId), PendingTask>,
     /// Each waiting task's due tick, to find it again on cancel.
-    pub(in crate::game) due: HashMap<TaskId, u64>,
+    pub(in crate::game) due: FxHashMap<TaskId, u64>, // LOOKUP
     /// How many tasks each named mod has waiting.
-    pub(in crate::game) pending: HashMap<&'static str, usize>,
+    pub(in crate::game) pending: FxHashMap<&'static str, usize>, // LOOKUP
 }
 
 impl ScheduledTasks {

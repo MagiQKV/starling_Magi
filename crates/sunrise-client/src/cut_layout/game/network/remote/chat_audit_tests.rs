@@ -26,9 +26,11 @@ pub(crate) fn with_delayed_chat(
     // The game fixture registers keys and particle providers; keep them in the child.
     in_own_process(test, || {
         with_client_game(|game| {
-            game.init_remote_for_replay().unwrap();
-            game.client.remote.as_mut().unwrap().has_logical_player = true;
-            game.client.settings.chat_delay = 1.0;
+            game.with_here(|game, lp| {
+                game.init_remote_for_replay(lp).unwrap();
+                game.client.remote.as_mut().unwrap().has_logical_player = true;
+                game.client.settings.chat_delay = 1.0;
+            });
             check(game);
         });
     });
@@ -118,6 +120,7 @@ pub(crate) fn add_signed_sender(
 
 pub(crate) fn deliver_signed(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     key: &RsaPrivateKey,
     mut packet: play::PlayerChat,
 ) -> Signature {
@@ -131,7 +134,7 @@ pub(crate) fn deliver_signed(
     let bytes = key.sign(SignatureHash::Sha256, &payload).unwrap();
     let signature = secure_chat::signature(&bytes).unwrap();
     packet.signature = Some(bytes);
-    game.handle_packet(C::PlayerChat(packet)).unwrap();
+    game.handle_packet(lp, C::PlayerChat(packet)).unwrap();
     signature
 }
 
@@ -141,84 +144,95 @@ fn disguised_chat_has_a_system_tag_but_is_player_chat() {
     with_delayed_chat(
         "cut_layout::game::remote::chat_audit_tests::disguised_chat_has_a_system_tag_but_is_player_chat",
         |game| {
-            game.client
-                .settings
-                .file
-                .set("onlyShowSecureChat", V::Bool(true));
+            game.with_here(|game, lp| {
+                game.client
+                    .settings
+                    .file
+                    .set("onlyShowSecureChat", V::Bool(true));
 
-            // Before a logical local player exists, disguised chat is rejected on accept.
-            game.client.remote.as_mut().unwrap().has_logical_player = false;
-            game.handle_packet(C::DisguisedChat(play::DisguisedChat {
-                message: Tag::String("before login".into()),
-                chat_type: bound(),
-            }))
-            .unwrap();
-            assert_eq!(game.chat_queue_len(), 1);
-            game.tick_chat_queue();
-            assert_eq!(game.chat_queue_len(), 0);
-            assert!(game.chat_ui_for_test().chat.recent_lines(1).is_empty());
-            game.client.remote.as_mut().unwrap().has_logical_player = true;
+                // Before a logical local player exists, disguised chat is rejected on accept.
+                game.client.remote.as_mut().unwrap().has_logical_player = false;
+                game.handle_packet(
+                    lp,
+                    C::DisguisedChat(play::DisguisedChat {
+                        message: Tag::String("before login".into()),
+                        chat_type: bound(),
+                    }),
+                )
+                .unwrap();
+                assert_eq!(game.chat_queue_len(), 1);
+                game.tick_chat_queue(lp);
+                assert_eq!(game.chat_queue_len(), 0);
+                assert!(game.chat_ui_for_test().chat.recent_lines(1).is_empty());
+                game.client.remote.as_mut().unwrap().has_logical_player = true;
 
-            game.handle_packet(C::SystemChat(play::SystemChat {
-                content: Tag::String("server".into()),
-                overlay: false,
-            }))
-            .unwrap();
-            game.handle_packet(C::DisguisedChat(play::DisguisedChat {
-                message: Tag::String("disguised".into()),
-                chat_type: bound(),
-            }))
-            .unwrap();
-            assert_eq!(game.chat_queue_len(), 1);
-            assert_eq!(game.chat_ui_for_test().chat.recent_lines(2), ["server"]);
-            game.tick_chat_queue();
-            assert_eq!(game.chat_queue_len(), 0);
-            assert!(game.chat_ui_for_test().chat.recent_lines(1)[0].contains("disguised"));
-            assert_eq!(tracker_offset(game), 0);
+                game.handle_packet(
+                    lp,
+                    C::SystemChat(play::SystemChat {
+                        content: Tag::String("server".into()),
+                        overlay: false,
+                    }),
+                )
+                .unwrap();
+                game.handle_packet(
+                    lp,
+                    C::DisguisedChat(play::DisguisedChat {
+                        message: Tag::String("disguised".into()),
+                        chat_type: bound(),
+                    }),
+                )
+                .unwrap();
+                assert_eq!(game.chat_queue_len(), 1);
+                assert_eq!(game.chat_ui_for_test().chat.recent_lines(2), ["server"]);
+                game.tick_chat_queue(lp);
+                assert_eq!(game.chat_queue_len(), 0);
+                assert!(game.chat_ui_for_test().chat.recent_lines(1)[0].contains("disguised"));
+                assert_eq!(tracker_offset(game), 0);
 
-            let (chat_ui, font) = game.chat_ui_and_font_for_test();
-            let chat = &mut chat_ui.chat;
-            chat.options = ChatOptions::default();
-            chat.smooth = false;
-            chat.hide_indicator = false;
-            // At the default scale the newest row is just above y=60, and the
-            // second row is 9 px above it. x=1 lands on the indicator bar.
-            let (disguised, _) = chat.focused_tags(font, 100, 1.0, 59.0);
-            let (server, _) = chat.focused_tags(font, 100, 1.0, 50.0);
-            assert_eq!(
-                disguised.unwrap().translation_key(),
-                Some("chat.tag.system")
-            );
-            assert_eq!(
-                server.unwrap().translation_key(),
-                Some("chat.tag.system_single_player")
-            );
-            assert!(chat.focused_tags(font, 100, 5.0, 59.0).1.is_empty());
-            assert!(chat.layout(100, 0.0, true).iter().any(|draw| matches!(
-                draw,
-                GuiDraw::Fill {
-                    x0: -4,
-                    x1: -2,
-                    y1: 60,
-                    color: 0xffd0d0d0,
-                    ..
-                }
-            )));
+                let (chat_ui, font) = game.chat_ui_and_font_for_test();
+                let chat = &mut chat_ui.chat;
+                chat.options = ChatOptions::default();
+                chat.smooth = false;
+                chat.hide_indicator = false;
+                // At the default scale the newest row is just above y=60, and the
+                // second row is 9 px above it. x=1 lands on the indicator bar.
+                let (disguised, _) = chat.focused_tags(font, 100, 1.0, 59.0);
+                let (server, _) = chat.focused_tags(font, 100, 1.0, 50.0);
+                assert_eq!(
+                    disguised.unwrap().translation_key(),
+                    Some("chat.tag.system")
+                );
+                assert_eq!(
+                    server.unwrap().translation_key(),
+                    Some("chat.tag.system_single_player")
+                );
+                assert!(chat.focused_tags(font, 100, 5.0, 59.0).1.is_empty());
+                assert!(chat.layout(100, 0.0, true).iter().any(|draw| matches!(
+                    draw,
+                    GuiDraw::Fill {
+                        x0: -4,
+                        x1: -2,
+                        y1: 60,
+                        color: 0xffd0d0d0,
+                        ..
+                    }
+                )));
 
-            chat.set_abilities(font, ChatAbilities::new(ChatVisibility::System));
-            let visible = chat
-                .layout(100, 0.0, true)
-                .into_iter()
-                .filter_map(|draw| match draw {
-                    GuiDraw::Text { text, .. } => Some(text.plain()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                visible,
-                ["server"],
-                "disguised chat retains the player source"
-            );
+                chat.set_abilities(font, ChatAbilities::new(ChatVisibility::System));
+                let visible = chat
+                    .layout(100, 0.0, true)
+                    .into_iter()
+                    .filter_map(|draw| match draw {
+                        GuiDraw::Text { text, .. } => Some(text.plain()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    visible,
+                    ["server"],
+                    "disguised chat retains the player source"
+                );
+            });
         },
     );
 }
@@ -229,25 +243,30 @@ fn delete_chat_removes_a_queued_fully_filtered_message_without_ack() {
     with_delayed_chat(
         "cut_layout::game::remote::chat_audit_tests::delete_chat_removes_a_queued_fully_filtered_message_without_ack",
         |game| {
-            let key = RsaPrivateKey::generate(2048).unwrap();
-            add_signed_sender(game, &key, ALICE);
-            let mut packet = player_chat(ALICE, 0, "filtered then deleted");
-            packet.filter = (1, Vec::new());
-            deliver_signed(game, &key, packet);
-            assert_eq!(game.chat_queue_len(), 1);
-            assert_eq!(tracker_offset(game), 0);
+            game.with_here(|game, lp| {
+                let key = RsaPrivateKey::generate(2048).unwrap();
+                add_signed_sender(game, &key, ALICE);
+                let mut packet = player_chat(ALICE, 0, "filtered then deleted");
+                packet.filter = (1, Vec::new());
+                deliver_signed(game, lp, &key, packet);
+                assert_eq!(game.chat_queue_len(), 1);
+                assert_eq!(tracker_offset(game), 0);
 
-            // The most recent signed packet supplied this cached signature.
-            game.handle_packet(C::DeleteChat(play::DeleteChat {
-                signature: (0, None),
-            }))
-            .unwrap();
-            assert_eq!(game.chat_queue_len(), 0);
-            game.tick_chat_queue();
-            let seen = take_seen_update(game);
-            assert_eq!(seen.update.offset, 0);
-            assert!(seen.last_seen.is_empty());
-            assert!(game.chat_ui_for_test().chat.recent_lines(1).is_empty());
+                // The most recent signed packet supplied this cached signature.
+                game.handle_packet(
+                    lp,
+                    C::DeleteChat(play::DeleteChat {
+                        signature: (0, None),
+                    }),
+                )
+                .unwrap();
+                assert_eq!(game.chat_queue_len(), 0);
+                game.tick_chat_queue(lp);
+                let seen = take_seen_update(game);
+                assert_eq!(seen.update.offset, 0);
+                assert!(seen.last_seen.is_empty());
+                assert!(game.chat_ui_for_test().chat.recent_lines(1).is_empty());
+            });
         },
     );
 }
@@ -258,69 +277,76 @@ fn delayed_chat_uses_only_show_secure_chat_from_receipt() {
     with_delayed_chat(
         "cut_layout::game::remote::chat_audit_tests::delayed_chat_uses_only_show_secure_chat_from_receipt",
         |game| {
-            add_sender(game, ALICE);
-            game.client
-                .settings
-                .file
-                .set("onlyShowSecureChat", V::Bool(true));
-            game.handle_packet(C::PlayerChat(player_chat(ALICE, 0, "unsigned, hidden")))
-                .unwrap();
-            assert_eq!(game.chat_queue_len(), 1);
-            game.client
-                .settings
-                .file
-                .set("onlyShowSecureChat", V::Bool(false));
-            game.tick_chat_queue();
-            assert_eq!(game.chat_queue_len(), 0);
-            assert!(game.chat_ui_for_test().chat.recent_lines(1).is_empty());
+            game.with_here(|game, lp| {
+                add_sender(game, ALICE);
+                game.client
+                    .settings
+                    .file
+                    .set("onlyShowSecureChat", V::Bool(true));
+                game.handle_packet(lp, C::PlayerChat(player_chat(ALICE, 0, "unsigned, hidden")))
+                    .unwrap();
+                assert_eq!(game.chat_queue_len(), 1);
+                game.client
+                    .settings
+                    .file
+                    .set("onlyShowSecureChat", V::Bool(false));
+                game.tick_chat_queue(lp);
+                assert_eq!(game.chat_queue_len(), 0);
+                assert!(game.chat_ui_for_test().chat.recent_lines(1).is_empty());
 
-            game.handle_packet(C::PlayerChat(player_chat(ALICE, 1, "unsigned, visible")))
+                game.handle_packet(
+                    lp,
+                    C::PlayerChat(player_chat(ALICE, 1, "unsigned, visible")),
+                )
                 .unwrap();
-            game.client
-                .settings
-                .file
-                .set("onlyShowSecureChat", V::Bool(true));
-            game.tick_chat_queue();
-            assert_eq!(game.chat_queue_len(), 0);
-            assert!(game.chat_ui_for_test().chat.recent_lines(1)[0].contains("unsigned, visible"));
+                game.client
+                    .settings
+                    .file
+                    .set("onlyShowSecureChat", V::Bool(true));
+                game.tick_chat_queue(lp);
+                assert_eq!(game.chat_queue_len(), 0);
+                assert!(
+                    game.chat_ui_for_test().chat.recent_lines(1)[0].contains("unsigned, visible")
+                );
 
-            // Language changes while queued re-evaluate decoration and trust on acceptance.
-            game.client
-                .settings
-                .file
-                .set("onlyShowSecureChat", V::Bool(false));
-            let key = RsaPrivateKey::generate(2048).unwrap();
-            add_signed_sender(game, &key, BOB);
-            sunrise_game_data::lang::set(sunrise_game_data::lang::Language::of(
-                "test_before",
-                [
-                    ("chat.type.text".into(), "<%s> %s".into()),
-                    ("test.delayed_msg".into(), "before".into()),
-                ],
-            ));
-            let mut packet = player_chat(BOB, 2, "after");
-            packet.unsigned_content = Some(Tag::Compound(
-                [("translate".into(), Tag::String("test.delayed_msg".into()))].into(),
-            ));
-            deliver_signed(game, &key, packet);
-            assert_eq!(game.chat_queue_len(), 1);
-            sunrise_game_data::lang::set(sunrise_game_data::lang::Language::of(
-                "test_after",
-                [
-                    ("chat.type.text".into(), "<%s> %s".into()),
-                    ("test.delayed_msg".into(), "after".into()),
-                ],
-            ));
-            game.accept_next_delayed_message();
-            assert_eq!(game.chat_queue_len(), 0);
-            let newest = game.chat_ui_for_test().chat.recent_lines(1);
-            assert!(newest[0].contains("after"), "{newest:?}");
-            let (chat_ui, font) = game.chat_ui_and_font_for_test();
-            let chat = &mut chat_ui.chat;
-            chat.options = ChatOptions::default();
-            chat.smooth = false;
-            chat.hide_indicator = false;
-            assert!(chat.focused_tags(font, 100, 1.0, 59.0).0.is_none());
+                // Language changes while queued re-evaluate decoration and trust on acceptance.
+                game.client
+                    .settings
+                    .file
+                    .set("onlyShowSecureChat", V::Bool(false));
+                let key = RsaPrivateKey::generate(2048).unwrap();
+                add_signed_sender(game, &key, BOB);
+                sunrise_game_data::lang::set(sunrise_game_data::lang::Language::of(
+                    "test_before",
+                    [
+                        ("chat.type.text".into(), "<%s> %s".into()),
+                        ("test.delayed_msg".into(), "before".into()),
+                    ],
+                ));
+                let mut packet = player_chat(BOB, 2, "after");
+                packet.unsigned_content = Some(Tag::Compound(
+                    [("translate".into(), Tag::String("test.delayed_msg".into()))].into(),
+                ));
+                deliver_signed(game, lp, &key, packet);
+                assert_eq!(game.chat_queue_len(), 1);
+                sunrise_game_data::lang::set(sunrise_game_data::lang::Language::of(
+                    "test_after",
+                    [
+                        ("chat.type.text".into(), "<%s> %s".into()),
+                        ("test.delayed_msg".into(), "after".into()),
+                    ],
+                ));
+                game.accept_next_delayed_message(lp);
+                assert_eq!(game.chat_queue_len(), 0);
+                let newest = game.chat_ui_for_test().chat.recent_lines(1);
+                assert!(newest[0].contains("after"), "{newest:?}");
+                let (chat_ui, font) = game.chat_ui_and_font_for_test();
+                let chat = &mut chat_ui.chat;
+                chat.options = ChatOptions::default();
+                chat.smooth = false;
+                chat.hide_indicator = false;
+                assert!(chat.focused_tags(font, 100, 1.0, 59.0).0.is_none());
+            });
         },
     );
 }

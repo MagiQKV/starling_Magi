@@ -80,12 +80,15 @@ fn sky_pack(shaders: &[&str]) -> ResourceSource {
 /// The light texture F3's lightmap chart reads back once frames have drawn it, with the chart
 /// open (the game asks the renderer for the readback each frame): a frame copies it, the device
 /// maps the copy once the frame is done, and a later frame takes it in.
-fn drawn_texture(game: &mut crate::game::ClientGame<'_>) -> [u8; 16 * 16 * 4] {
+fn drawn_texture(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+) -> [u8; 16 * 16 * 4] {
     game.client.screen = super::Screen::Playing;
     game.client.debug = true;
     game.client.debug_charts.lightmap = true;
     for _ in 0..32 {
-        game.render_with(|renderer, frame| renderer.render(frame, None))
+        game.render_with(lp, |renderer, frame| renderer.render(frame, None))
             .unwrap();
         let renderer = game.client.renderer.0.as_ref().unwrap();
         renderer
@@ -125,44 +128,48 @@ fn a_packs_lightmap_draws_its_expression_uniform() {
     if case == "outline" {
         // An outline-only modifier is enough to enable expression evaluation.
         return with_client_game(|game| {
-            let pack = sky_pack(&["rendertype_lines"]);
-            game.client.gui =
-                crate::game::UiResources::load(&pack, std::path::Path::new("")).unwrap();
-            let _event_loop = frame_scene(game);
-            assert!(game.reads_pack_expressions());
+            game.with_here(|game, lp| {
+                let pack = sky_pack(&["rendertype_lines"]);
+                game.client.gui =
+                    crate::game::UiResources::load(&pack, std::path::Path::new("")).unwrap();
+                let _event_loop = frame_scene(game, lp);
+                assert!(game.reads_pack_expressions(lp));
+            });
         });
     }
     with_client_game(|game| {
-        // The pack's resources as the game loads them: the atlas resolves the uniform, and the
-        // renderer the game builds over them takes the shader with it.
-        game.client.gui =
-            crate::game::UiResources::load(&pack(), std::path::Path::new("")).unwrap();
-        assert!(game.client.gui.atlas.lightmap_shader.is_some());
-        assert_eq!(game.client.gui.atlas.lightmap_expressions.len(), 1);
-        let _event_loop = frame_scene(game);
-        // The expression context's strings, given room up front: every frame rewrites them in
-        // place, so their buffers (address and capacity) are the same after the frames.
-        let context = &mut game.client.expression_frame;
-        context.dimension = String::with_capacity(64);
-        context.biome = String::with_capacity(64);
-        let buffers = |game: &crate::game::ClientGame<'_>| {
+        game.with_here(|game, lp| {
+            // The pack's resources as the game loads them: the atlas resolves the uniform, and the
+            // renderer the game builds over them takes the shader with it.
+            game.client.gui =
+                crate::game::UiResources::load(&pack(), std::path::Path::new("")).unwrap();
+            assert!(game.client.gui.atlas.lightmap_shader.is_some());
+            assert_eq!(game.client.gui.atlas.lightmap_expressions.len(), 1);
+            let _event_loop = frame_scene(game, lp);
+            // The expression context's strings, given room up front: every frame rewrites them in
+            // place, so their buffers (address and capacity) are the same after the frames.
+            let context = &mut game.client.expression_frame;
+            context.dimension = String::with_capacity(64);
+            context.biome = String::with_capacity(64);
+            let buffers = |game: &crate::game::ClientGame<'_>| {
+                let context = &game.client.expression_frame;
+                [&context.dimension, &context.biome].map(|s| (s.as_ptr(), s.capacity()))
+            };
+            let before = buffers(game);
+            let texture = drawn_texture(game, lp);
+            assert!(game.reads_pack_expressions(lp));
+            for texel in texture.chunks(4) {
+                assert_eq!(texel, [51, 0, 0, 255]);
+            }
+            for _ in 0..3 {
+                game.render_with(lp, |renderer, frame| renderer.render(frame, None))
+                    .unwrap();
+            }
+            assert_eq!(buffers(game), before);
             let context = &game.client.expression_frame;
-            [&context.dimension, &context.biome].map(|s| (s.as_ptr(), s.capacity()))
-        };
-        let before = buffers(game);
-        let texture = drawn_texture(game);
-        assert!(game.reads_pack_expressions());
-        for texel in texture.chunks(4) {
-            assert_eq!(texel, [51, 0, 0, 255]);
-        }
-        for _ in 0..3 {
-            game.render_with(|renderer, frame| renderer.render(frame, None))
-                .unwrap();
-        }
-        assert_eq!(buffers(game), before);
-        let context = &game.client.expression_frame;
-        assert_eq!(context.dimension, "minecraft:overworld");
-        assert_eq!(context.biome, BIOME);
+            assert_eq!(context.dimension, "minecraft:overworld");
+            assert_eq!(context.biome, BIOME);
+        });
     });
 }
 
@@ -170,33 +177,35 @@ fn a_packs_lightmap_draws_its_expression_uniform() {
 /// their registry's own frame, into the strings that frame already has.
 fn the_particles_frame_keeps_its_strings() {
     with_client_game(|game| {
-        let registry = sunrise_client::particles::polytone::Registry::read(
-            &ResourceSource::indexed(Default::default()),
-            Default::default(),
-            game.pack.assets.registry,
-        );
-        {
-            let mut held = registry.frame.write().unwrap();
-            held.dimension = String::with_capacity(64);
-            held.biome = String::with_capacity(64);
-        }
-        let registry = std::sync::Arc::new(registry);
-        game.client.client_pack.polytone_particles = Some(registry.clone());
-        let _event_loop = frame_scene(game);
-        game.client.screen = super::Screen::Playing;
-        let buffers = || {
+        game.with_here(|game, lp| {
+            let registry = sunrise_client::particles::polytone::Registry::read(
+                &ResourceSource::indexed(Default::default()),
+                Default::default(),
+                game.pack.assets.registry,
+            );
+            {
+                let mut held = registry.frame.write().unwrap();
+                held.dimension = String::with_capacity(64);
+                held.biome = String::with_capacity(64);
+            }
+            let registry = std::sync::Arc::new(registry);
+            game.client.client_pack.polytone_particles = Some(registry.clone());
+            let _event_loop = frame_scene(game, lp);
+            game.client.screen = super::Screen::Playing;
+            let buffers = || {
+                let held = registry.frame.read().unwrap();
+                [&held.dimension, &held.biome].map(|s| (s.as_ptr(), s.capacity()))
+            };
+            let before = buffers();
+            for _ in 0..3 {
+                game.render_with(lp, |renderer, frame| renderer.render(frame, None))
+                    .unwrap();
+            }
+            assert_eq!(buffers(), before);
             let held = registry.frame.read().unwrap();
-            [&held.dimension, &held.biome].map(|s| (s.as_ptr(), s.capacity()))
-        };
-        let before = buffers();
-        for _ in 0..3 {
-            game.render_with(|renderer, frame| renderer.render(frame, None))
-                .unwrap();
-        }
-        assert_eq!(buffers(), before);
-        let held = registry.frame.read().unwrap();
-        assert_eq!(held.dimension, "minecraft:overworld");
-        assert_eq!(held.biome, BIOME);
+            assert_eq!(held.dimension, "minecraft:overworld");
+            assert_eq!(held.biome, BIOME);
+        });
     });
 }
 
@@ -205,58 +214,65 @@ fn the_particles_frame_keeps_its_strings() {
 /// edges) draws its value.
 fn the_sky_draws_its_expression_uniform() {
     with_client_game(|game| {
-        game.client.gui = crate::game::UiResources::load(
-            &sky_pack(&["sky", "stars", "rendertype_lines"]),
-            std::path::Path::new(""),
-        )
-        .unwrap();
-        let atlas = &game.client.gui.atlas;
-        let values = |expressions: &[sunrise_client::polytone_post::ExpressionUniform]| {
-            let frame = sunrise_level::environment::Frame::default();
-            expressions
-                .iter()
-                .map(|e| e.evaluate(&frame))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(values(&atlas.sky_expressions), [0.2]);
-        assert_eq!(values(&atlas.stars_expressions), [0.5]);
-        assert_eq!(values(&atlas.lines_expressions), [0.75]);
-        let _event_loop = frame_scene(game);
-        assert!(game.reads_pack_expressions());
-        // No shader imports `PolyGlobals`: the frame makes none for them, though in a world it
-        // requests a post effect (vanilla's `end_of_frame`).
-        assert!(!game.reads_poly_globals());
-        assert_eq!(corner(game), [51, 0, 0]);
-        assert_eq!(game.requested_post_effects(), ["minecraft:end_of_frame"]);
-        assert!(
-            !game
-                .client
-                .renderer
-                .0
-                .as_ref()
-                .unwrap()
-                .post_effects_read_poly_globals()
-        );
+        game.with_here(|game, lp| {
+            game.client.gui = crate::game::UiResources::load(
+                &sky_pack(&["sky", "stars", "rendertype_lines"]),
+                std::path::Path::new(""),
+            )
+            .unwrap();
+            let atlas = &game.client.gui.atlas;
+            let values = |expressions: &[sunrise_client::polytone_post::ExpressionUniform]| {
+                let frame = sunrise_level::environment::Frame::default();
+                expressions
+                    .iter()
+                    .map(|e| e.evaluate(&frame))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(values(&atlas.sky_expressions), [0.2]);
+            assert_eq!(values(&atlas.stars_expressions), [0.5]);
+            assert_eq!(values(&atlas.lines_expressions), [0.75]);
+            let _event_loop = frame_scene(game, lp);
+            assert!(game.reads_pack_expressions(lp));
+            // No shader imports `PolyGlobals`: the frame makes none for them, though in a world it
+            // requests a post effect (vanilla's `end_of_frame`).
+            assert!(!game.reads_poly_globals(lp));
+            assert_eq!(corner(game, lp), [51, 0, 0]);
+            assert_eq!(game.requested_post_effects(lp), ["minecraft:end_of_frame"]);
+            assert!(
+                !game
+                    .client
+                    .renderer
+                    .0
+                    .as_ref()
+                    .unwrap()
+                    .post_effects_read_poly_globals()
+            );
+        });
     });
 }
 
 /// A frame's screenshot: the colour of the pixel two in from the top left corner.
-fn corner(game: &mut crate::game::ClientGame<'_>) -> [u8; 3] {
-    corner_of(game, frame)
+fn corner(game: &mut crate::game::ClientGame<'_>, lp: &mut crate::game::ClientTurn) -> [u8; 3] {
+    corner_of(game, lp, frame)
 }
 
 /// A game frame.
 pub(in crate::game::client_side) fn frame(
     game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
 ) -> sunrise_game_data::Result<bool> {
-    game.render_with(|renderer, frame| renderer.render(frame, None))
+    game.render_with(lp, |renderer, frame| renderer.render(frame, None))
 }
 
 /// The colour of the pixel two in from the top left corner of the frame `draw` draws (a game
 /// frame, a loading screen's), from a screenshot of it.
 pub(in crate::game::client_side) fn corner_of(
     game: &mut crate::game::ClientGame<'_>,
-    draw: impl FnOnce(&mut crate::game::ClientGame<'_>) -> sunrise_game_data::Result<bool>,
+    lp: &mut crate::game::ClientTurn,
+    draw: impl FnOnce(
+        &mut crate::game::ClientGame<'_>,
+        &mut crate::game::ClientTurn,
+    ) -> sunrise_game_data::Result<bool>,
 ) -> [u8; 3] {
     game.client.renderer.0.as_mut().unwrap().screenshot =
         Some(sunrise_client::gfx::ScreenshotRequest {
@@ -265,7 +281,7 @@ pub(in crate::game::client_side) fn corner_of(
             scaled: false,
             background: false,
         });
-    draw(game).unwrap();
+    draw(game, lp).unwrap();
     let result = game
         .client
         .renderer
@@ -288,44 +304,46 @@ pub(in crate::game::client_side) fn corner_of(
 /// `PolyGlobals`.
 fn the_sky_draws_poly_globals() {
     with_client_game(|game| {
-        let fsh = "#version 330\n#moj_import <polytone_globals.glsl>\n\
-                   layout(std140) uniform Tint {\n    float value;\n};\n\
-                   layout(location = 0) out vec4 fragColor;\n\
-                   void main() {\n    fragColor = vec4(float(PolyPlayerBlockPos.y) / 255.0, \
-                   value, 0.0, 1.0);\n}\n";
-        let screenquad = "#version 330\nlayout(location = 0) out vec2 texCoord;\nvoid main() {\n    \
-             vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n    \
-             gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);\n    texCoord = uv;\n}\n";
-        let tint = r#"{"Tint": "0.2"}"#;
-        let files = [
-            ("assets/minecraft/shaders/core/sky.vsh", SKY_VSH),
-            ("assets/minecraft/shaders/core/sky.fsh", fsh),
-            (
-                "assets/minecraft/polytone/shader_modifiers/core/sky.json",
-                tint,
-            ),
-            ("assets/minecraft/shaders/core/screenquad.vsh", screenquad),
-            ("assets/minecraft/shaders/core/lightmap.fsh", fsh),
-            (
-                "assets/minecraft/polytone/shader_modifiers/core/lightmap.json",
-                tint,
-            ),
-        ];
-        let pack = ResourceSource::indexed(
-            files
-                .into_iter()
-                .map(|(path, text)| (path.to_owned(), Resource::bytes(text.as_bytes().to_vec())))
-                .collect(),
-        );
-        game.client.gui = crate::game::UiResources::load(&pack, std::path::Path::new("")).unwrap();
-        assert!(game.client.gui.atlas.sky_shader.is_some());
-        assert!(game.client.gui.atlas.lightmap_shader.is_some());
-        let _event_loop = frame_scene(game);
-        assert!(game.reads_poly_globals());
-        assert_eq!(corner(game), [64, 51, 0]);
-        for texel in drawn_texture(game).chunks(4) {
-            assert_eq!(texel, [64, 51, 0, 255]);
-        }
+        game.with_here(|game, lp| {
+            let fsh = "#version 330\n#moj_import <polytone_globals.glsl>\n\
+                       layout(std140) uniform Tint {\n    float value;\n};\n\
+                       layout(location = 0) out vec4 fragColor;\n\
+                       void main() {\n    fragColor = vec4(float(PolyPlayerBlockPos.y) / 255.0, \
+                       value, 0.0, 1.0);\n}\n";
+            let screenquad = "#version 330\nlayout(location = 0) out vec2 texCoord;\nvoid main() {\n    \
+                 vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n    \
+                 gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);\n    texCoord = uv;\n}\n";
+            let tint = r#"{"Tint": "0.2"}"#;
+            let files = [
+                ("assets/minecraft/shaders/core/sky.vsh", SKY_VSH),
+                ("assets/minecraft/shaders/core/sky.fsh", fsh),
+                (
+                    "assets/minecraft/polytone/shader_modifiers/core/sky.json",
+                    tint,
+                ),
+                ("assets/minecraft/shaders/core/screenquad.vsh", screenquad),
+                ("assets/minecraft/shaders/core/lightmap.fsh", fsh),
+                (
+                    "assets/minecraft/polytone/shader_modifiers/core/lightmap.json",
+                    tint,
+                ),
+            ];
+            let pack = ResourceSource::indexed(
+                files
+                    .into_iter()
+                    .map(|(path, text)| (path.to_owned(), Resource::bytes(text.as_bytes().to_vec())))
+                    .collect(),
+            );
+            game.client.gui = crate::game::UiResources::load(&pack, std::path::Path::new("")).unwrap();
+            assert!(game.client.gui.atlas.sky_shader.is_some());
+            assert!(game.client.gui.atlas.lightmap_shader.is_some());
+            let _event_loop = frame_scene(game, lp);
+            assert!(game.reads_poly_globals(lp));
+            assert_eq!(corner(game, lp), [64, 51, 0]);
+            for texel in drawn_texture(game, lp).chunks(4) {
+                assert_eq!(texel, [64, 51, 0, 255]);
+            }
+        });
     });
 }
 
@@ -334,51 +352,56 @@ fn the_sky_draws_poly_globals() {
 /// `PolyGlobals` too, the player's block height (64) in red over the whole frame.
 fn a_post_effect_reads_poly_globals() {
     with_client_game(|game| {
-        let effect = r#"{"passes": [{"vertex_shader": "minecraft:post/globals",
-            "fragment_shader": "minecraft:post/globals", "inputs": [],
-            "output": "minecraft:main"}]}"#;
-        let fsh = "#version 330\n#moj_import <polytone_globals.glsl>\n\
-                   layout(location = 0) out vec4 fragColor;\n\
-                   void main() {\n    fragColor = vec4(float(PolyPlayerBlockPos.y) / 255.0, \
-                   0.2, 0.0, 1.0);\n}\n";
-        let vsh = "#version 330\nvoid main() {\n    \
-                   vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n    \
-                   gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);\n}\n";
-        let files = [
-            ("assets/minecraft/post_effect/globals.json", effect),
-            ("assets/minecraft/shaders/post/globals.vsh", vsh),
-            ("assets/minecraft/shaders/post/globals.fsh", fsh),
-        ];
-        let pack = ResourceSource::indexed(
-            files
-                .into_iter()
-                .map(|(path, text)| (path.to_owned(), Resource::bytes(text.as_bytes().to_vec())))
-                .collect(),
-        );
-        game.client.gui = crate::game::UiResources::load(&pack, std::path::Path::new("")).unwrap();
-        game.pack.source = pack;
-        let _event_loop = frame_scene(game);
-        assert!(!game.reads_poly_globals());
-        // Only `end_of_frame` requested: nothing reads them, nothing builds them.
-        corner(game);
-        assert!(
-            !game
-                .client
-                .renderer
-                .0
-                .as_ref()
-                .unwrap()
-                .post_effects_read_poly_globals()
-        );
-        game.client.post_effects = vec!["minecraft:globals".to_owned()];
-        assert_eq!(corner(game), [64, 51, 0]);
-        assert!(
-            game.client
-                .renderer
-                .0
-                .as_ref()
-                .unwrap()
-                .post_effects_read_poly_globals()
-        );
+        game.with_here(|game, lp| {
+            let effect = r#"{"passes": [{"vertex_shader": "minecraft:post/globals",
+                "fragment_shader": "minecraft:post/globals", "inputs": [],
+                "output": "minecraft:main"}]}"#;
+            let fsh = "#version 330\n#moj_import <polytone_globals.glsl>\n\
+                       layout(location = 0) out vec4 fragColor;\n\
+                       void main() {\n    fragColor = vec4(float(PolyPlayerBlockPos.y) / 255.0, \
+                       0.2, 0.0, 1.0);\n}\n";
+            let vsh = "#version 330\nvoid main() {\n    \
+                       vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n    \
+                       gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);\n}\n";
+            let files = [
+                ("assets/minecraft/post_effect/globals.json", effect),
+                ("assets/minecraft/shaders/post/globals.vsh", vsh),
+                ("assets/minecraft/shaders/post/globals.fsh", fsh),
+            ];
+            let pack = ResourceSource::indexed(
+                files
+                    .into_iter()
+                    .map(|(path, text)| {
+                        (path.to_owned(), Resource::bytes(text.as_bytes().to_vec()))
+                    })
+                    .collect(),
+            );
+            game.client.gui =
+                crate::game::UiResources::load(&pack, std::path::Path::new("")).unwrap();
+            game.pack.source = pack;
+            let _event_loop = frame_scene(game, lp);
+            assert!(!game.reads_poly_globals(lp));
+            // Only `end_of_frame` requested: nothing reads them, nothing builds them.
+            corner(game, lp);
+            assert!(
+                !game
+                    .client
+                    .renderer
+                    .0
+                    .as_ref()
+                    .unwrap()
+                    .post_effects_read_poly_globals()
+            );
+            game.client.post_effects = vec!["minecraft:globals".to_owned()];
+            assert_eq!(corner(game, lp), [64, 51, 0]);
+            assert!(
+                game.client
+                    .renderer
+                    .0
+                    .as_ref()
+                    .unwrap()
+                    .post_effects_read_poly_globals()
+            );
+        });
     });
 }

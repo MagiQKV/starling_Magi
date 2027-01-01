@@ -22,7 +22,7 @@ use std::{cell::Cell, path::PathBuf, time::Instant};
 use sunrise_core::{
     geometry::{BlockHit, Direction, Vec3},
     position::{BlockPos, ChunkPos},
-    random::LegacyRandom,
+    random::{LegacyRandom, LevelRandom},
     ticks::ChunkTicks,
 };
 use sunrise_world::{
@@ -70,7 +70,7 @@ struct Cells {
     origin: (i32, i32, i32),
     size: (i32, i32, i32),
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     time: i64,
     /// Level traffic, so the run can say what a circuit costs in reads and
     /// writes rather than only in time.
@@ -86,7 +86,7 @@ impl Cells {
             origin: ORIGIN,
             size: BOX,
             air,
-            random: LegacyRandom::new(0),
+            random: LevelRandom::for_level(LegacyRandom::new(0)),
             time: 0,
             reads: Cell::new(0),
             writes: Cell::new(0),
@@ -125,7 +125,7 @@ impl LevelAccess for Cells {
     fn is_loaded(&self, _pos: BlockPos) -> bool {
         true
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {

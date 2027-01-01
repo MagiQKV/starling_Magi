@@ -61,6 +61,12 @@ impl Identifier<'_> {
         Tag::String(JavaString(value))
     }
 
+    /// Whether this key uses the default `minecraft` namespace.
+    pub fn is_minecraft(&self) -> bool {
+        self.namespace
+            .is_none_or(|units| units.iter().copied().eq("minecraft".encode_utf16()))
+    }
+
     /// Compare a snapshot's UTF-8 key without allocating a canonical tag or UTF-16 buffer.
     pub fn matches_str(&self, value: &str) -> bool {
         let (namespace, path) = value.split_once(':').unwrap_or(("minecraft", value));

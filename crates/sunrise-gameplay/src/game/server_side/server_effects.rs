@@ -1,5 +1,6 @@
 //! Server-owned sound queue, capture lifecycle, and portable effect helpers.
 use crate::game::ServerGame;
+use crate::game::server_side::creatures_server::borrowed_tick::mob_read;
 use sunrise_game_data::sound_source::ServerSound;
 
 impl ServerGame<'_> {
@@ -190,29 +191,30 @@ impl ServerGame<'_> {
     /// belong to the call site, not to the event's name.
     pub(in crate::game) fn play_mob_bound_sound(
         &mut self,
-        index: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: sunrise_sim::store::key::EntityKey,
         event: &str,
         source: usize,
         volume: f32,
         pitch: f32,
         except_actor: bool,
     ) {
-        let mob = &self.common.entities.mobs[index];
+        let Some(mob) = mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key) else {
+            return;
+        };
+        let position = mob.base.position();
         let (at, id, silent) = (
-            [
-                mob.core.position.x,
-                mob.core.position.y,
-                mob.core.position.z,
-            ],
-            mob.core.id,
-            mob.silent,
+            [position.x, position.y, position.z],
+            mob.base.id.get(),
+            mob.synced.silent(),
         );
-        let except = except_actor.then(|| self.native_acting_entity());
+        let except = except_actor.then(|| self.native_acting_entity(lp));
         self.server_play_bound_sound(event, source, at, volume, pitch, id, silent, except);
     }
 
     pub(in crate::game) fn server_particle_at(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         particle: sunrise_sim::lan::server_effects::ServerParticle,
         at: [f64; 3],
         velocity: [f64; 3],
@@ -226,15 +228,18 @@ impl ServerGame<'_> {
         } else {
             [1.0; 3]
         };
-        self.server_send_particles(sunrise_sim::lan::server_effects::ServerQueuedParticle {
-            dimension: self.common.dim.id(),
-            particle,
-            at,
-            spread: velocity,
-            speed,
-            count: 0,
-            randomization: 0,
-            except: None,
-        });
+        self.server_send_particles(
+            sunrise_sim::lan::server_effects::ServerQueuedParticle {
+                dimension: lp.common.lv.dim().id(),
+                particle,
+                at,
+                spread: velocity,
+                speed,
+                count: 0,
+                randomization: 0,
+                except: None,
+            },
+            lp,
+        );
     }
 }

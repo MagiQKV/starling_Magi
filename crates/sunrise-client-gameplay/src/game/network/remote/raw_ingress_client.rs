@@ -27,14 +27,16 @@ impl crate::game::ClientGame<'_> {
     }
     pub fn apply_staged_attachment_sync(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         staged: sunrise_protocol::attachment_sync::StagedMessage,
     ) {
         let (message, payload) = staged.into_message();
-        self.observe_client_packet(&C::CustomPayload(payload));
-        self.remote_attachment_sync(message);
+        self.observe_client_packet(lp, &C::CustomPayload(payload));
+        self.remote_attachment_sync(lp, message);
     }
     pub(in crate::game::client_side) fn dispatch_packet_turn(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         mut events: VecDeque<Received>,
         overdue: bool,
         before_tick: bool,
@@ -64,12 +66,14 @@ impl crate::game::ClientGame<'_> {
             if let Received::Event(Event::Packet(packet), _) = &item
                 && let C::ForgetLevelChunk(p) = &**packet
             {
-                self.observe_client_packet(packet);
+                self.observe_client_packet(lp, packet);
                 forgotten.insert((p.pos[0], p.pos[1]));
                 forgotten_credits.push(item.into_event_credit());
                 continue;
             }
-            sunrise_level::spans::time("pr_forget", || self.forget_remote_packets(&mut forgotten));
+            sunrise_level::spans::time("pr_forget", || {
+                self.forget_remote_packets(lp, &mut forgotten)
+            });
             forgotten_credits.clear();
             let chunk = matches!(item, Received::Chunk(_, _));
             // Starling: an overdue backlog takes all its chunk packets, or on a phone
@@ -119,17 +123,17 @@ impl crate::game::ClientGame<'_> {
                     {
                         continue;
                     }
-                    self.observe_client_packet(&packet);
+                    self.observe_client_packet(lp, &packet);
                     if let C::LevelChunkWithLight(p) = *packet {
                         sunrise_level::spans::time("pr_chunk", || {
-                            self.remote_chunk(&p, Some((&format, column)))
+                            self.remote_chunk(lp, &p, Some((&format, column)))
                         });
                     }
                     *chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
                     continue;
                 }
             };
-            self.handle_remote_event(event, &mut turn)?;
+            self.handle_remote_event(lp, event, &mut turn)?;
             if turn.opening.is_some() {
                 // The handoff already closed reader admission. Freeze any
                 // published tail before dropping any older receipt, then keep
@@ -149,10 +153,11 @@ impl crate::game::ClientGame<'_> {
                     .chain(tail.into_iter().map(|receipt| receipt.into_parts()));
                 for (event, _credit) in admitted {
                     if matches!(event, Event::Cookie(_) | Event::Transfer(_)) {
-                        self.handle_remote_event(event, &mut turn)?;
+                        self.handle_remote_event(lp, event, &mut turn)?;
                     }
                 }
                 self.install_remote_transfer(
+                    lp,
                     turn.opening.take().expect("handoff kept its first opening"),
                 )?;
                 return Ok(());
@@ -163,11 +168,13 @@ impl crate::game::ClientGame<'_> {
             }
         }
         if let Some(end) = turn.end.take() {
-            self.finish_remote_disconnect(end)?;
+            self.finish_remote_disconnect(lp, end)?;
             return Ok(());
         }
         if self.client.remote.is_some() {
-            sunrise_level::spans::time("pr_forget", || self.forget_remote_packets(&mut forgotten));
+            sunrise_level::spans::time("pr_forget", || {
+                self.forget_remote_packets(lp, &mut forgotten)
+            });
         }
         if let Some(r) = self.client.remote.as_mut() {
             r.backlog_since = if events.is_empty() {
@@ -181,6 +188,7 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game::client_side) fn finish_remote_disconnect(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         event: Event,
     ) -> Result<()> {
         let Event::Disconnected {
@@ -195,7 +203,7 @@ impl crate::game::ClientGame<'_> {
         if let Some(remote) = &self.client.remote {
             remote.session.shutdown_and_wait();
         }
-        self.reset_book_view();
+        self.reset_book_view(lp);
         log::info!("Sunrise: disconnected: {reason}");
         let by = if from_server {
             sunrise_hooks::connection::By::Server
@@ -210,9 +218,9 @@ impl crate::game::ClientGame<'_> {
             _ => Text::literal(reason),
         };
         if after_login {
-            self.leave_server(Some(screen_reason))
+            self.leave_server(lp, Some(screen_reason))
         } else {
-            self.finish_leave_server(Some(screen_reason))
+            self.finish_leave_server(lp, Some(screen_reason))
         }
     }
     pub(in crate::game::client_side) fn handle_listener_transfer(
@@ -234,6 +242,7 @@ impl crate::game::ClientGame<'_> {
     /// the chunk decoder/frame quota cannot split a bundle at a column packet.
     pub fn handle_play_bundle(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         bundle: sunrise_client_lib::net::CompletedBundle,
         turn: &mut ListenerTurn,
     ) -> Result<()> {
@@ -274,16 +283,17 @@ impl crate::game::ClientGame<'_> {
                 })
                 .collect::<Option<Vec<_>>>()
             else {
-                return self.refuse_remote_input("connection groups: unexpected packet in bundle");
+                return self
+                    .refuse_remote_input(lp, "connection groups: unexpected packet in bundle");
             };
-            self.route_connection_group_bundle(&group_packets, negotiated)?;
+            self.route_connection_group_bundle(lp, &group_packets, negotiated)?;
             return Ok(());
         }
         // One PacketProcessor task: a handler failure leaves the prefix applied and skips the suffix.
         for packet in packets {
             match io.bundle_member(packet) {
                 BundleStep::Event(event) => {
-                    if let Err(error) = self.handle_remote_event(event, turn) {
+                    if let Err(error) = self.handle_remote_event(lp, event, turn) {
                         log::warn!("Sunrise: bundle packet handler failed: {error}");
                         self.record_packet_error(turn, || io.packet_error());
                         break;
@@ -309,11 +319,12 @@ impl crate::game::ClientGame<'_> {
                     match Incoming::classify(endpoint.transport(), Phase::Play, payload) {
                         Ok(Classified::Application(incoming)) => {
                             for task in dispatch_bundle(incoming, &endpoint) {
-                                self.run_payload(endpoint.clone(), task);
+                                self.run_payload(lp, endpoint.clone(), task);
                             }
                         }
                         Ok(Classified::Other(payload)) => {
                             self.handle_remote_event(
+                                lp,
                                 Event::Packet(Box::new(C::CustomPayload(payload))),
                                 turn,
                             )?;
@@ -344,6 +355,7 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game::client_side) fn handle_remote_event(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         event: Event,
         turn: &mut ListenerTurn,
     ) -> Result<()> {
@@ -360,19 +372,19 @@ impl crate::game::ClientGame<'_> {
                 name,
                 uuid,
             } => {
-                if let Some(remote) = &mut self.client.remote {
-                    remote.custom_registries = custom_registries;
-                }
-                if let Err(error) = self.set_registries(registries) {
-                    return self.refuse_remote_input(error);
-                }
-                // Vanilla `ClientConfigurationPacketListenerImpl.handleConfigurationFinished` ->
-                // `RegistryDataCollector.collectGameRegistries` throws on registry decode failure
-                // and disconnects via `ClientCommonPacketListenerImpl.onPacketError`.
-                if let Err(error) = self.install_client_datapack_receiver(datapacks) {
-                    log::warn!("Sunrise: failed to bind datapack vanilla values: {error}");
-                    self.record_packet_error(turn, packet_error_notice);
-                    return Ok(());
+                if let Err(error) =
+                    self.publish_configured_registries(lp, registries, datapacks, custom_registries)
+                {
+                    match error {
+                        super::connection::ConfigurationRefusal::Registry(error) => {
+                            return self.refuse_remote_input(lp, error);
+                        }
+                        super::connection::ConfigurationRefusal::DatapackVanillaValues(error) => {
+                            log::warn!("Sunrise: failed to bind datapack vanilla values: {error}");
+                            self.record_packet_error(turn, packet_error_notice);
+                            return Ok(());
+                        }
+                    }
                 }
                 self.connection_joined();
                 self.close_dialogs();
@@ -386,7 +398,7 @@ impl crate::game::ClientGame<'_> {
                         "Loading terrain...",
                     );
                 }
-                self.begin_book_negotiation();
+                self.begin_book_negotiation(lp);
             }
             Event::Features(features) => {
                 if let Some(remote) = &mut self.client.remote {
@@ -428,19 +440,19 @@ impl crate::game::ClientGame<'_> {
             Event::Cookie(task) => task.handle(),
             Event::Configuration(task) => {
                 if let Some(effect) = task.handle() {
-                    self.handle_remote_event(effect, turn)?;
+                    self.handle_remote_event(lp, effect, turn)?;
                 }
             }
             Event::FinishConfiguration(change) => change.acknowledge(),
             Event::Reconfiguring(resume) => {
-                self.reset_book_view();
+                self.reset_book_view(lp);
                 // handleConfigurationStart: the held-back chat shows, then
                 // clearClientLevel opens ServerReconfigScreen over no level.
-                self.flush_chat_queue();
-                self.send_chat_acknowledgement();
+                self.flush_chat_queue(lp);
+                self.send_chat_acknowledgement(lp);
                 self.close_dialogs();
                 // clearClientLevel posts Unload before clearing the level.
-                self.unload_client_level();
+                self.unload_client_level(lp);
                 // Minecraft.clearClientLevel -> updateLevelInEngines(null) stops
                 // sound immediately after the level-unload event fires.
                 self.stop_sounds_for_new_level();
@@ -448,6 +460,7 @@ impl crate::game::ClientGame<'_> {
                 // offers its own far terrain, or none, and announces its
                 // own features again.
                 if let Some(remote) = &mut self.client.remote {
+                    remote.configured_tags_published = false;
                     remote.datapacks = Default::default();
                     remote.custom_registries = Default::default();
                     remote.client_data_maps = Default::default();
@@ -468,7 +481,8 @@ impl crate::game::ClientGame<'_> {
                 if let Some(remote) = &self.client.remote {
                     remote.session.reset_far_terrain();
                 }
-                self.remove_local_player_body();
+                self.reset_game_mode_state();
+                self.remove_local_player_body(lp);
                 // The cleared level's camera goes with it: frames without a level extract none.
                 self.client.native_camera_frame = None;
                 self.client.post_effects.clear();
@@ -481,18 +495,23 @@ impl crate::game::ClientGame<'_> {
                     r.starling.sprint_echoes.clear();
                 }
                 self.clear_spectated_entity_post_effect();
-                self.set_screen(Screen::Playing);
-                self.capture(false);
-                self.forget_all_remote_columns();
+                self.clear_narrator();
+                self.set_screen(lp, Screen::Playing);
+                self.hud_disconnected();
+                self.capture(lp, false);
+                self.forget_all_remote_columns(lp);
                 self.common.native_lifecycle.begin_close();
-                self.native_lifecycle_world_closed();
+                self.native_lifecycle_world_closed(lp);
                 let ticks = self.common.ticks;
                 if let Some(r) = self.client.remote.as_mut() {
                     self.client.packet_holds.borrow_mut().clear();
                     r.reconfiguring = Some(ticks);
                     r.server_chat_tree = None;
                     r.logged_in = false;
+                    r.loaded_sent = false;
                 }
+                // setScreen(ServerReconfigScreen) runs KeyMapping.releaseAll before any redraw.
+                self.release_mappings_on_screen_open();
                 resume.acknowledge();
             }
             Event::Reconfigured {
@@ -500,29 +519,31 @@ impl crate::game::ClientGame<'_> {
                 datapacks,
                 custom_registries,
             } => {
-                if let Some(r) = self.client.remote.as_mut() {
-                    r.custom_registries = custom_registries;
+                let registries = match self.client.remote.as_ref() {
+                    Some(r) => registries.reconfigured(&r.registries),
+                    None => registries,
+                };
+                if let Err(error) =
+                    self.publish_configured_registries(lp, registries, datapacks, custom_registries)
+                {
+                    match error {
+                        super::connection::ConfigurationRefusal::Registry(error) => {
+                            return self.refuse_remote_input(lp, error);
+                        }
+                        super::connection::ConfigurationRefusal::DatapackVanillaValues(error) => {
+                            log::warn!("Sunrise: failed to bind datapack vanilla values: {error}");
+                            self.record_packet_error(turn, packet_error_notice);
+                            return Ok(());
+                        }
+                    }
                 }
-                if let Err(error) = self.set_registries(registries) {
-                    return self.refuse_remote_input(error);
-                }
-                // handleConfigurationStart → clearClientLevel, and the next
-                // ClientPacketListener starts with no players or scoreboard,
-                // no waypoints (its own ClientWaypointManager: a proxy's next
-                // server never untracks the last one's), and its new
-                // ClientSuggestionProvider with no custom chat completions.
-                // clearClientLevel clears the narrator.
-                self.clear_narrator();
-                self.hud_disconnected();
-                self.common.score.board = Default::default();
+                self.common.score.replace_board(Default::default());
                 self.clear_waypoints();
                 if let Some(r) = self.client.remote.as_mut() {
-                    r.datapacks = Default::default();
                     r.client_data_maps = Default::default();
                     r.client_data_maps_received = false;
                     r.client_base_transformers = None;
                     r.client_effective_transformers = None;
-                    r.datapack_vanilla_values = None;
                     r.clear_attachments();
                     r.players.clear();
                     r.tab_players.clear();
@@ -532,24 +553,21 @@ impl crate::game::ClientGame<'_> {
                     r.has_logical_player = false;
                     r.listed.clear();
                     r.signatures = Default::default();
+                    r.chat_sessions.clear();
+                    r.chat_validators.clear();
+                    r.skin_textures.clear();
+                    r.debug_query = Default::default();
                     r.custom_completions.clear();
                 }
                 self.common.ui.registries.custom_completions.clear();
-                // Vanilla `ClientConfigurationPacketListenerImpl.handleConfigurationFinished` ->
-                // `RegistryDataCollector.collectGameRegistries` disconnects via `onPacketError`.
-                if let Err(error) = self.install_client_datapack_receiver(datapacks) {
-                    log::warn!("Sunrise: failed to bind datapack vanilla values: {error}");
-                    self.record_packet_error(turn, packet_error_notice);
-                    return Ok(());
-                }
-                self.begin_book_negotiation();
+                self.begin_book_negotiation(lp);
             }
             Event::Transfer(task) => {
                 if let Some(packet) = task.into_eligible_packet() {
                     self.handle_listener_transfer(packet, turn)?;
                 }
             }
-            Event::PackPush(p) => self.handle_pack_push(p),
+            Event::PackPush(p) => self.handle_pack_push(lp, p),
             Event::PackPop(id) => self.handle_pack_pop(id),
             Event::ServerLinks(links) => {
                 if let Some(r) = self.client.remote.as_mut() {
@@ -557,10 +575,11 @@ impl crate::game::ClientGame<'_> {
                 }
             }
             Event::ShowDialog { dialog, registries } => {
-                self.show_dialog_in_phase(&dialog, Some(registries));
+                self.show_dialog_in_phase(lp, &dialog, Some(registries));
             }
-            Event::ClearDialog => self.clear_dialog(),
-            Event::CodeOfConduct(text) => self.handle_code_of_conduct(text),
+            Event::ClearDialog => self.clear_dialog(lp),
+            Event::ResetChat => self.client.chat_ui.chat.clear_messages(),
+            Event::CodeOfConduct(text) => self.handle_code_of_conduct(lp, text),
             Event::DecodeError(e) => {
                 if let Some(r) = self.client.remote.as_mut() {
                     r.decode_errors += 1;
@@ -572,19 +591,19 @@ impl crate::game::ClientGame<'_> {
             event @ Event::Disconnected { .. } => {
                 turn.end.get_or_insert(event);
             }
-            Event::Bundle(bundle) => self.handle_play_bundle(*bundle, turn)?,
+            Event::Bundle(bundle) => self.handle_play_bundle(lp, *bundle, turn)?,
             Event::RawPayload(incoming) => {
                 if let Some(remote) = self.client.remote.as_ref() {
-                    self.run_payload(remote.session.payload_endpoint(), *incoming);
+                    self.run_payload(lp, remote.session.payload_endpoint(), *incoming);
                 }
             }
-            Event::ObservePacket(packet) => self.observe_client_packet(&packet),
-            Event::AttachmentSync(staged) => self.apply_staged_attachment_sync(*staged),
+            Event::ObservePacket(packet) => self.observe_client_packet(lp, &packet),
+            Event::AttachmentSync(staged) => self.apply_staged_attachment_sync(lp, *staged),
             Event::Packet(packet) => match *packet {
                 C::CustomPayload(p) if p.channel == sunrise_sim::perf_net::CHANNEL => {
-                    self.remote_perf_reply(&p.data)
+                    self.remote_perf_reply(lp, &p.data)
                 }
-                packet => match self.handle_packet(packet) {
+                packet => match self.handle_packet(lp, packet) {
                     // ClientCommonPacketListenerImpl.onPacketError: close first and keep any earlier reason.
                     Err(e) if e.is::<PacketError>() => {
                         log::warn!("Sunrise: disconnected: {e}");
@@ -608,7 +627,11 @@ impl crate::game::ClientGame<'_> {
     }
     /// `Minecraft.runTick`: exhaust the packet phase before starting client tasks. A
     /// worker-decoded column defers its position, every later packet and the task phase.
-    pub fn poll_remote_events(&mut self, before_tick: bool) -> Result<()> {
+    pub fn poll_remote_events(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        before_tick: bool,
+    ) -> Result<()> {
         let mut receive = !before_tick;
         let mut chunks = Duration::ZERO;
         loop {
@@ -632,7 +655,7 @@ impl crate::game::ClientGame<'_> {
             let overdue = remote
                 .backlog_since
                 .is_some_and(|since| since.elapsed() >= BACKLOG_LIMIT);
-            self.dispatch_packet_turn(events, overdue, before_tick, &mut chunks)?;
+            self.dispatch_packet_turn(lp, events, overdue, before_tick, &mut chunks)?;
             if self
                 .client
                 .remote
@@ -644,16 +667,22 @@ impl crate::game::ClientGame<'_> {
             // A handler may have published more packets or installed another listener.
             receive = true;
         }
-        self.send_suggestion_request();
+        self.send_suggestion_request(lp);
         while self.client.client_tasks.0.is_open()
             && let Some(task) = self.client.pending_client_tasks.0.pop_front()
         {
-            task.run(self);
+            task.run(&mut crate::game::client_side::ClientAt {
+                g: &mut *self,
+                lp: &mut *lp,
+            });
         }
         Ok(())
     }
     #[cfg(feature = "test-support")]
-    pub fn test_dispatch_ready_packets(&mut self) -> Result<bool> {
+    pub fn test_dispatch_ready_packets(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Result<bool> {
         // Only dispatch ingress at a checkpoint, without running the separate client task phase.
         let remote = self.client.remote.as_mut().expect("owner client connected");
         let mut events = std::mem::take(&mut remote.backlog);
@@ -666,7 +695,7 @@ impl crate::game::ClientGame<'_> {
             .backlog_since
             .is_some_and(|since| since.elapsed() >= BACKLOG_LIMIT);
         let mut chunks = Duration::ZERO;
-        self.dispatch_packet_turn(events, overdue, false, &mut chunks)?;
+        self.dispatch_packet_turn(lp, events, overdue, false, &mut chunks)?;
         let remote = self.client.remote.as_ref().expect("owner client connected");
         Ok(remote.backlog.is_empty())
     }

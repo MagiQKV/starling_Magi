@@ -179,9 +179,11 @@ impl ViewedCaps {
     ) -> (Self, Option<u32>) {
         let mut caps = Self::default();
         for cap in ChunkCap::ALL {
-            if let Some(n) =
-                property(cap.property()).and_then(|v| v.as_ref().trim().parse::<u32>().ok())
-            {
+            let Some(v) = property(cap.property()) else {
+                continue;
+            };
+            let text = v.as_ref().trim(); // java-string: sunrise-only cap properties
+            if let Ok(n) = text.parse::<u32>() {
                 *caps.slot(cap) = n;
             }
         }
@@ -199,13 +201,13 @@ pub type Areas = BTreeMap<String, Vec<ChunkArea>>;
 /// them that is not one of those counts as loaded: a `Loaded` area's square and the ring past it
 /// ((2r + 3)²), and a `Ticking` area's block-ticking and `FULL` rings.
 pub fn chunks<'a>(areas: impl Iterator<Item = &'a ChunkArea> + Clone) -> (u32, u32) {
-    let mut ticking = FxHashSet::default();
+    let mut ticking = FxHashSet::default(); // LOOKUP
     for a in areas.clone().filter(|a| a.mode == ChunkAreaMode::Ticking) {
         square(a.center, a.radius as i32, |c| {
             ticking.insert(c);
         });
     }
-    let mut loaded = FxHashSet::default();
+    let mut loaded = FxHashSet::default(); // LOOKUP
     for a in areas {
         let (center, r) = a.extra();
         square(center, r + 1, |c| {
@@ -263,17 +265,18 @@ pub fn check(
             max: MAX_AREAS as u32,
         });
     }
-    let mut levels: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let mut levels: BTreeMap<String, (u32, u32)> = BTreeMap::new(); // LOOKUP
     for a in &all {
         levels.entry(a.level.clone()).or_default();
     }
-    let viewed = levels.keys().filter(|l| l.as_str() != own).count() as u32;
+    let viewed = levels.keys().filter(|l| l.as_str() != own).count() as u32; // ORDER-FREE: count only
     if viewed > u32::from(max_levels) {
         return Err(ChunkAreaRefusal::TooManyLevels {
             asked: viewed,
             cap: u32::from(max_levels),
         });
     }
+    // ORDER-FREE: sorted keys, each level on its own
     for (level, counts) in &mut levels {
         *counts = chunks(all.iter().copied().filter(|a| a.level == *level));
         let (loaded, ticking) = *counts;

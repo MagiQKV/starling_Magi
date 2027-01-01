@@ -3,10 +3,11 @@ use crate::game::owner_link::OwnerRequest;
 use crate::game::{Dim, PackResources, Resources};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering},
         mpsc::{Receiver, Sender},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use sunrise_game_data::Result;
@@ -49,6 +50,10 @@ pub struct Flags {
     pub paused: AtomicBool,
     pub stop: AtomicBool,
     pub finished: AtomicBool,
+    pub retained_shutdown: AtomicBool,
+    pub retained_id: AtomicU64,
+    pub ended: Mutex<bool>,
+    pub ended_cv: Condvar,
     pub failure: Mutex<Option<String>>,
     /// The owning window's report inbox, shared with this server and its region workers.
     pub reports: Arc<Reports>,
@@ -102,6 +107,152 @@ impl Flags {
         }
         true
     }
+
+    /// Marks the server thread ended for client waiters without requiring thread exit.
+    pub fn notify_ended(&self) {
+        self.finished.store(true, Ordering::Release);
+        *self.ended.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.ended_cv.notify_all();
+    }
+
+    /// Waits until the server signals end (normal exit or retained parking) or the thread finishes.
+    pub fn wait_ended_or_thread(&self, thread: &JoinHandle<()>) {
+        let mut ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
+        while !*ended && !self.finished.load(Ordering::Acquire) && !thread.is_finished() {
+            let (guard, _) = self
+                .ended_cv
+                .wait_timeout(ended, Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner());
+            ended = guard;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RetainedShutdownReply {
+    Completed,
+    Retained,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetainedRecoverySummary {
+    pub completed: usize,
+    pub retained: usize,
+    pub failed: usize,
+}
+
+struct RetainedIntegratedEntry {
+    id: u64,
+    resume: Sender<Sender<RetainedShutdownReply>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+static NEXT_RETAINED_INTEGRATED: AtomicU64 = AtomicU64::new(1);
+static RETAINED_INTEGRATED: LazyLock<Mutex<Vec<RetainedIntegratedEntry>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Registers a retained integrated server so a production owner keeps it alive and drives recovery.
+pub fn park_retained_integrated_server(resume: Sender<Sender<RetainedShutdownReply>>) -> u64 {
+    let id = NEXT_RETAINED_INTEGRATED.fetch_add(1, Ordering::Relaxed);
+    RETAINED_INTEGRATED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(RetainedIntegratedEntry {
+            id,
+            resume,
+            thread: None,
+        });
+    id
+}
+
+/// Transfers a retained server thread handle to the production recovery owner without joining yet.
+pub fn attach_retained_integrated_thread(id: u64, thread: JoinHandle<()>) {
+    let mut guard = RETAINED_INTEGRATED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.iter_mut().find(|entry| entry.id == id) {
+        entry.thread = Some(thread);
+        return;
+    }
+    drop(guard);
+    let _ = thread.join();
+}
+
+/// Reports whether `id` is still registered as a retained integrated server.
+pub fn has_retained_integrated_server(id: u64) -> bool {
+    RETAINED_INTEGRATED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|entry| entry.id == id)
+}
+
+/// Drives one recovery pass on retained integrated server `id`, joining only on explicit completion.
+pub fn resume_retained_integrated_server(id: u64) -> Option<RetainedShutdownReply> {
+    let tx = RETAINED_INTEGRATED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.resume.clone())?;
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let reply = match tx.send(reply_tx) {
+        Ok(()) => match reply_rx.recv() {
+            Ok(status) => status,
+            Err(_) => {
+                let message = "recovery worker disconnected before replying".to_string();
+                log::error!("Sunrise: retained integrated server {id} recovery failed: {message}");
+                RetainedShutdownReply::Failed(message)
+            }
+        },
+        Err(_) => {
+            let message = "recovery worker channel disconnected".to_string();
+            log::error!("Sunrise: retained integrated server {id} recovery failed: {message}");
+            RetainedShutdownReply::Failed(message)
+        }
+    };
+    match &reply {
+        RetainedShutdownReply::Completed => {
+            let thread = {
+                let mut guard = RETAINED_INTEGRATED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard
+                    .iter()
+                    .position(|entry| entry.id == id)
+                    .and_then(|idx| guard.remove(idx).thread)
+            };
+            if let Some(thread) = thread {
+                let _ = thread.join();
+            }
+        }
+        RetainedShutdownReply::Retained => {}
+        RetainedShutdownReply::Failed(reason) => {
+            log::error!("Sunrise: retained integrated server {id} stayed unsettled: {reason}");
+        }
+    }
+    Some(reply)
+}
+
+/// Drives recovery on every retained integrated server and joins only those whose shutdown completes.
+pub fn resume_retained_integrated_servers() -> RetainedRecoverySummary {
+    let ids: Vec<u64> = RETAINED_INTEGRATED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|entry| entry.id)
+        .collect();
+    let mut summary = RetainedRecoverySummary::default();
+    for id in ids {
+        match resume_retained_integrated_server(id) {
+            Some(RetainedShutdownReply::Completed) => summary.completed += 1,
+            Some(RetainedShutdownReply::Retained) => summary.retained += 1,
+            Some(RetainedShutdownReply::Failed(_)) => summary.failed += 1,
+            None => {}
+        }
+    }
+    summary
 }
 
 // Signal even if serve returns an error or unwinds; no game data is touched here.
@@ -114,7 +265,7 @@ impl Finished {
 
 impl Drop for Finished {
     fn drop(&mut self) {
-        self.0.finished.store(true, Ordering::Release);
+        self.0.notify_ended();
     }
 }
 
@@ -202,3 +353,45 @@ pub type RunComponentHarness = fn(
     ComponentHarness,
     ProfileResolverFactory,
 ) -> Result<()>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discard_entry(id: u64) {
+        let mut guard = RETAINED_INTEGRATED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = guard.iter().position(|entry| entry.id == id) {
+            guard.remove(idx);
+        }
+    }
+
+    #[test]
+    fn disconnected_recovery_worker_is_never_treated_as_completed() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = park_retained_integrated_server(tx);
+        drop(rx);
+
+        let reply = resume_retained_integrated_server(id);
+        assert!(matches!(reply, Some(RetainedShutdownReply::Failed(_))));
+        assert!(has_retained_integrated_server(id));
+        discard_entry(id);
+    }
+
+    #[test]
+    fn dropped_recovery_reply_is_never_treated_as_completed() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = park_retained_integrated_server(tx);
+        let worker = std::thread::spawn(move || {
+            let reply = rx.recv().unwrap();
+            drop(reply);
+        });
+
+        let reply = resume_retained_integrated_server(id);
+        worker.join().unwrap();
+        assert!(matches!(reply, Some(RetainedShutdownReply::Failed(_))));
+        assert!(has_retained_integrated_server(id));
+        discard_entry(id);
+    }
+}

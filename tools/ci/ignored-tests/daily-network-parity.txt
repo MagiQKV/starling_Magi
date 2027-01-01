@@ -1,6 +1,5 @@
 # Daily 26.3 network parity tests (play bundles, post_effects lifecycle, and strict entity_data decoding):
 # ignored-tests.yml generates their private vanilla witnesses via tools/test_network_parity.py --prepare-witness.
-sunrise-gameplay-common game::remote::entity_data_schema::tests::entity_data_schema_matches_26_3 lib daily resources
 sunrise-client cut_layout::game::client_side::remote_client::ingress_state::bundle_parity_tests::dependent_entity_bundle_never_splits_across_poll_or_tick_26_3 lib daily child-process
 sunrise-client cut_layout::game::client_side::remote_client::ingress_state::bundle_parity_tests::entity_data_validation_inline_painting_and_pre_login_bundle_errors_26_3 lib daily child-process
 sunrise-client cut_layout::game::client_side::remote_client::ingress_state::bundle_parity_tests::genpvp_ping_rotation_and_keepalive_bundle_apply_atomically_in_order_26_3 lib daily child-process
@@ -14,3 +13,4 @@ sunrise-client-lib net::tests::unknown_entity_data_serializer_disconnects_play_s
 sunrise-protocol entity_data::tests::unknown_entity_data_serializers_fail_decode_like_26_3 lib daily resources
 sunrise-protocol entity_data::tests::valid_26_3_optional_global_pos_and_painting_variant_decode_completely lib daily resources
 sunrise-protocol packets::configuration::tests::configuration_decodes_post_effects_packet_26_3 lib daily resources
+sunrise-sim proof::entity_data_schema::tests::entity_data_schema_matches_26_3 lib daily resources

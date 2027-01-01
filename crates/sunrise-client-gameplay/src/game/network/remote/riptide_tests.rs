@@ -12,12 +12,13 @@ pub const START: Vec3 = Vec3::new(4.5, 64.0, 4.5);
 /// z in {0, 1} and y in 15..=17.
 pub fn arena<'g, G: sunrise_gameplay_common::game::SideGame<'g>>(
     game: &mut G,
+    lp: &mut sunrise_gameplay_common::game::Turn<G::TurnSide>,
     roof: bool,
-    insert: impl FnOnce(&mut G, Chunk),
+    insert: impl FnOnce(&mut G, &mut sunrise_gameplay_common::game::Turn<G::TurnSide>, Chunk),
 ) {
     let plains = game.res.biomes().id("minecraft:plains");
     let mut chunk = Chunk::empty(0, 0);
-    let bottom = game.world.bottom_y() >> 2;
+    let bottom = lp.common.lv.world.bottom_y() >> 2;
     for x in 0..=1 {
         for y in 15..=17 {
             for z in 0..=1 {
@@ -25,25 +26,30 @@ pub fn arena<'g, G: sunrise_gameplay_common::game::SideGame<'g>>(
             }
         }
     }
-    insert(game, chunk);
+    insert(game, lp, chunk);
     let registry = game.pack.assets.registry;
     let stone = registry.default_state("minecraft:stone").unwrap();
     for z in 4..=12 {
-        game.world.set(4, 63, z, stone).unwrap();
+        lp.common.lv.world.set(4, 63, z, stone).unwrap();
     }
     if roof {
         // A low roof blocks rain; use water at the feet for this collision case.
         let water = registry.default_state("minecraft:water").unwrap();
-        game.world.set(4, 64, 4, water).unwrap();
-        game.world.set(4, 66, 4, stone).unwrap();
+        lp.common.lv.world.set(4, 64, 4, water).unwrap();
+        lp.common.lv.world.set(4, 66, 4, stone).unwrap();
     }
-    game.world.weather.raining = true;
-    game.world.weather.settle_levels();
+    game.level_data.weather.raining = true;
+    lp.common
+        .lv
+        .world
+        .weather
+        .settle_levels(&game.level_data.weather);
 }
 
 pub fn server_to_client(
     rx: &Receiver<Out>,
     client: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
 ) -> Vec<play::PlayerPosition> {
     let mut teleports = Vec::new();
     for body in rx.try_iter().flat_map(|out| match out {
@@ -57,7 +63,7 @@ pub fn server_to_client(
         if let C::PlayerPosition(ref position) = packet {
             teleports.push(position.clone());
         }
-        client.handle_packet(packet).unwrap();
+        client.handle_packet(lp, packet).unwrap();
     }
     teleports
 }

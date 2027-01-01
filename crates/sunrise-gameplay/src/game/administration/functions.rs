@@ -4,6 +4,7 @@ use super::commands::{
     R, Target, err,
     execute::{ExecState, Source},
 };
+use crate::game::server_side::levels::LevelId;
 use mod_api::__private::reload::ReloadStageError;
 use std::sync::Arc;
 use sunrise_command::{Arg, Context};
@@ -12,9 +13,14 @@ use sunrise_game_data::{
     scoreboard::bracketed,
     text::{self, Text},
 };
+use sunrise_gameplay_common::game::Dim;
 pub use sunrise_gameplay_common::game::function_pack_stack::PackStack;
 use sunrise_level::datapack::{self, DataPack, DataPacks, DataStore, Function};
-use sunrise_sim::save;
+use sunrise_sim::save::root::RelPath;
+
+fn rel_path(rel: &str) -> RelPath {
+    RelPath::new(rel).expect("a constant world-relative path is plain")
+}
 
 /// A `TimerQueue` event.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,15 +78,16 @@ impl PreparedFunctionCall {
             && s.eyes == source.eyes
             && s.silent == source.silent
             && s.store == source.store
-            && s.dimension == source.dimension
             && s.level == source.level
+            && s.origin == source.origin
+            && s.teleport_level == source.teleport_level
             && s.block == source.block
             && s.cart == source.cart
     }
 }
 
 pub fn pack_stack(
-    world_root: &std::path::Path,
+    world_dir: &std::path::Path,
     resources: &std::path::Path,
     builtin_source: &sunrise_assets::resource_source::ResourceSource,
     content_source: &sunrise_assets::resource_source::ResourceSource,
@@ -89,9 +96,9 @@ pub fn pack_stack(
     additional: &[Arc<DataPack>],
 ) -> PackStack {
     let packs = sunrise_gameplay_common::game::pack_discovery::data_repository(
-        world_root, resources, additional,
+        world_dir, resources, additional,
     );
-    let enabled = datapack::enabled_ids(world_root, &packs, enabled_features);
+    let enabled = datapack::enabled_ids(world_dir, &packs, enabled_features);
     PackStack::new(
         builtin_source,
         content_source,
@@ -126,7 +133,7 @@ pub(in crate::game) fn creation_stack(
 
 pub(in crate::game) struct OverlayFiles {
     pub(in crate::game) files: Vec<(String, Vec<Vec<u8>>)>,
-    pub(in crate::game) read_errors: std::collections::BTreeMap<String, String>,
+    pub(in crate::game) read_errors: std::collections::BTreeMap<String, String>, // LOOKUP
     pub(in crate::game) priority_layers: Vec<sunrise_world::loot::RecipePriorityLayer>,
 }
 
@@ -188,46 +195,55 @@ impl FnState {
 impl crate::game::ServerGame<'_> {
     // ---- loading -----------------------------------------------------------
 
-    fn datapack_settings_path(&self) -> std::path::PathBuf {
-        self.server.world_root.join("datapacks.json")
+    /// Runs the lower crates' path-based pack discovery `f` on the world directory under one admission; an empty path without a world.
+    fn with_pack_world_dir<T>(&self, f: impl Fn(&std::path::Path) -> T) -> T {
+        self.with_world_dir(&f)
+            .unwrap_or_else(|| f(std::path::Path::new("")))
     }
     /// Discover and load the data packs of the world (once, or on `/reload`).
-    pub fn ensure_datapacks(&mut self) {
-        if self.server.fns.0.loaded || self.server.world_root.as_os_str().is_empty() {
+    pub fn ensure_datapacks(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        if self.server.fns.0.loaded || self.server.session.root().is_err() {
             return;
         }
         if let Err(error) =
-            self.reload_datapacks(false, &self.common.level.enabled_features.clone())
+            self.reload_datapacks(lp, false, &self.common.level.enabled_features.clone())
         {
             log::warn!("Sunrise: {}", error.diagnostic());
         }
     }
     pub fn open_world_datapacks(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         enabled_features: &[String],
         prepared: Option<&mut super::world_loading::PreparedWorld>,
     ) -> Result<(PackStack, Option<super::world_loading::PreparedTerrain>), ReloadStageError> {
         // Function admission parses commands immediately, including block arguments.
         // Populate static registries on first open; admission synchronizes pack IDs.
         self.build_registries();
-        self.load_datapacks(false, enabled_features, prepared)
+        self.load_datapacks(lp, false, enabled_features, prepared)
     }
 
     pub fn reload_datapacks(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         run_load: bool,
         enabled_features: &[String],
     ) -> Result<PackStack, ReloadStageError> {
-        self.load_datapacks(run_load, enabled_features, None)
+        self.load_datapacks(lp, run_load, enabled_features, None)
             .map(|(stack, _)| stack)
     }
 
     fn load_datapacks(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         run_load: bool,
         enabled_features: &[String],
         opening: Option<&mut super::world_loading::PreparedWorld>,
     ) -> Result<(PackStack, Option<super::world_loading::PreparedTerrain>), ReloadStageError> {
+        assert!(
+            self.common.transactions.is_empty(),
+            "load_datapacks must run at a settled boundary",
+        );
         let opening_world = !run_load;
         sunrise_sim::mod_content::check_jars(
             &self.common.options.resources,
@@ -256,30 +272,42 @@ impl crate::game::ServerGame<'_> {
             .as_ref()
             .map_or(&self.common.pack.data_changes, |root| root.data_changes())
             .clone();
-        if opening_world {
-            // `DataPackConfig` keeps `vanilla` in Disabled across opens.
-            self.server.cmds.0.vanilla_disabled =
-                datapack::vanilla_disabled(&self.server.world_root);
-        }
+        // An opening world's state is the server's only once its level is known to fit.
         let additional =
             sunrise_gameplay_common::game::pack_discovery::data_packs(&self.common.mods);
-        let stack = pack_stack(
-            &self.server.world_root,
-            &resources,
-            data,
-            &changes,
-            self.server.cmds.0.vanilla_disabled,
-            enabled_features,
-            &additional,
-        );
-        let prepared = self.begin_condition_reload(&stack, &resources)?;
+        let discover = |world_dir: &std::path::Path| {
+            let vanilla_disabled = if opening_world {
+                // `DataPackConfig` keeps `vanilla` in Disabled across opens.
+                datapack::vanilla_disabled(world_dir)
+            } else {
+                self.server.cmds.0.vanilla_disabled
+            };
+            let stack = pack_stack(
+                world_dir,
+                &resources,
+                data,
+                &changes,
+                vanilla_disabled,
+                enabled_features,
+                &additional,
+            );
+            (vanilla_disabled, stack)
+        };
+        let (vanilla_disabled, stack) = match opening.as_deref() {
+            Some(world) => discover(&world.save_root),
+            None => self.with_pack_world_dir(discover),
+        };
+        if opening_world && opening.is_none() {
+            self.server.cmds.0.vanilla_disabled = vanilla_disabled;
+        }
+        let prepared = self.begin_condition_reload(lp, &stack, &resources)?;
         let context = self
             .common
             .prepare_loop_context(&resources)
             .map_err(|error| ReloadStageError::DataSource(error.to_string()))?;
         let world = if run_load {
             Some(
-                self.prepare_world_reload(&stack, &resources)
+                self.prepare_world_reload(lp, &stack, &resources)
                     .map_err(|error| ReloadStageError::DataSource(error.to_string()))?,
             )
         } else {
@@ -290,7 +318,7 @@ impl crate::game::ServerGame<'_> {
             // This load warns again about saved attribute bases clamped to their bounds (#3728).
             sunrise_sim::living_attributes::LOAD_CLAMPS.begin_load();
             let tables = self
-                .stage_world_tables(&stack, false, &resources)
+                .stage_world_tables(lp, &stack, false, &resources)
                 .map_err(|error| ReloadStageError::DataSource(error.to_string()))?;
             let biomes = tables.tables.as_ref().map(|tables| &tables.biomes);
             if let Some(opening) = opening {
@@ -299,18 +327,28 @@ impl crate::game::ServerGame<'_> {
                 let mut pack = self.common.pack.clone();
                 pack.data_changes = changes;
                 pack.additional_data = additional.clone().into();
+                let game = &*self;
+                let turn = &*lp;
                 terrain = Some(
                     opening
                         .prepare_terrain(
-                            &self.common.res,
+                            &game.common.res,
                             &pack,
                             &options,
-                            &self.server.settings,
+                            &game.server.settings,
                             biomes.expect("opening stages the biome registry"),
+                            |dim| game.check_world_adoption(turn, dim),
                         )
                         .map_err(|error| ReloadStageError::DataSource(error.to_string()))?,
                 );
+                self.commit_world_open(lp, opening, vanilla_disabled);
+                if let Some(refused) = &opening.refused {
+                    return Err(ReloadStageError::DataSource(refused.to_string()));
+                }
             }
+            let staged = tables.tables.as_ref().ok_or_else(|| {
+                ReloadStageError::DataSource("world tables not staged".to_owned())
+            })?;
             let wire = super::lan::sync::prepare_world_sync_data(
                 &resources,
                 &self.common.res.core.item_data,
@@ -327,6 +365,11 @@ impl crate::game::ServerGame<'_> {
                     .as_ref()
                     .map(|tables| tables.packed_registries.clone()),
                 tables.advancements.clone(),
+                &staged.items.loot_generation_arc(),
+                &crate::game::loot_facts::generation_sources(
+                    staged.tag_generation(),
+                    &staged.items,
+                ),
             )
             .map_err(|error| ReloadStageError::DataSource(format!("world registries: {error}")))?;
             Some((tables, wire))
@@ -345,7 +388,7 @@ impl crate::game::ServerGame<'_> {
             self.common.pack.mod_layers = root.mod_layers().clone();
             self.common.mods.data_switched = true;
         }
-        self.install_loop_context(context);
+        self.install_loop_context(lp, context);
         if opening_world {
             self.server.fns.0 = Default::default();
         }
@@ -358,19 +401,19 @@ impl crate::game::ServerGame<'_> {
         // content tables, as `ReloadableServerResources` does. World open must
         // also install its tables before function admission validates inline holders.
         if let Some(world) = world {
-            self.install_world_tables(world);
+            self.install_world_tables(lp, world);
         } else if let Some((initial, wire)) = initial {
             if let Some(terrain) = &terrain {
                 self.server.level_shapes = terrain.shapes.clone();
-                self.common.end.set_locator(terrain.locator.clone());
-                self.share_spawn_conditions();
+                lp.common.lv.end.set_locator(terrain.locator.clone());
+                self.share_spawn_conditions(lp);
             }
-            self.open_world_tables(initial)
+            self.open_world_tables(lp, initial)
                 .map_err(|error| ReloadStageError::DataSource(error.to_string()))?;
             super::lan::sync::install_world_sync_data(wire);
         }
-        self.apply_server_reload(prepared, enabled_features);
-        self.run_native_advancement_grants();
+        self.apply_server_reload(lp, prepared, enabled_features);
+        self.run_native_advancement_grants(lp);
         // The schedule is the world's live `TimerQueue` `SavedData`, not pack
         // content: firing an event (`TimerQueue.tick`) and `/schedule clear`
         // (`TimerQueue.remove`) drop it from the queue, and a reload only
@@ -469,7 +512,10 @@ impl crate::game::ServerGame<'_> {
             .chain(self.server.cmds.0.vanilla_disabled.then_some("vanilla"))
             .collect();
         let json = serde_json::json!({"enabled": self.server.fns.0.enabled, "disabled": disabled});
-        let _ = std::fs::write(self.datapack_settings_path(), json.to_string());
+        let Ok(root) = self.server.session.root() else {
+            return;
+        };
+        let _ = root.write_bytes_atomic(&rel_path("datapacks.json"), json.to_string().as_bytes());
     }
     pub fn sync_function_registries(&mut self) {
         self.sync_schedule_registry();
@@ -623,13 +669,17 @@ impl crate::game::ServerGame<'_> {
 
     // ---- scheduled events ------------------------------------------------------
 
-    fn schedule_path(&self) -> std::path::PathBuf {
-        self.server
-            .world_root
-            .join("data/minecraft/scheduled_events.dat")
+    fn schedule_path() -> RelPath {
+        rel_path("data/minecraft/scheduled_events.dat")
     }
     fn load_schedule(&mut self) {
-        let Some(root) = save::read_dat(&self.schedule_path()) else {
+        let Some(root) = self
+            .server
+            .session
+            .root()
+            .ok()
+            .and_then(|root| root.read_dat(&Self::schedule_path()).ok().flatten())
+        else {
             return;
         };
         let Some(Tag::List(events)) = root.get("data").and_then(|d| d.get("events")) else {
@@ -676,11 +726,14 @@ impl crate::game::ServerGame<'_> {
                 ])
             })
             .collect();
-        if events.is_empty() && !self.schedule_path().exists() {
+        let Ok(root) = self.server.session.root() else {
+            return;
+        };
+        if events.is_empty() && !root.exists(&Self::schedule_path()) {
             return;
         }
-        let _ = save::write_dat(
-            &self.schedule_path(),
+        let _ = root.write_dat(
+            &Self::schedule_path(),
             Tag::compound([
                 ("data", Tag::compound([("events", Tag::List(list))])),
                 ("DataVersion", Tag::Int(sunrise_world::DATA_VERSION)),
@@ -693,31 +746,36 @@ impl crate::game::ServerGame<'_> {
     /// `ServerFunctionManager.tick`: the `#minecraft:load` functions after a
     /// reload, then the `#minecraft:tick` ones, before the levels tick (and
     /// before the game time moves on).
-    pub(in crate::game::server_side) fn tick_functions(&mut self) {
+    pub(in crate::game::server_side) fn tick_functions(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         // Load the lazy scoreboard and command storage before a load tag writes to them.
         self.load_scoreboard();
         self.server.exec.0 = ExecState::default();
-        let source = self.server_source();
+        let source = self.server_source(lp);
         if self.server.fns.0.load_pending {
             self.server.fns.0.load_pending = false;
             for f in self.server.fns.0.store.tag_functions("minecraft:load") {
-                self.run_function_by_id(&f, None, source.clone());
+                self.run_function_by_id(lp, &f, None, source.clone());
             }
         }
         for f in self.server.fns.0.store.tag_functions("minecraft:tick") {
-            self.run_function_by_id(&f, None, source.clone());
+            self.run_function_by_id(lp, &f, None, source.clone());
         }
     }
     /// `ServerLevel.tickTime`'s `getScheduledEvents().tick`: the scheduled
     /// functions due at the game time this tick has just reached.
-    pub fn run_scheduled_functions(&mut self) {
-        self.ensure_datapacks();
+    pub fn run_scheduled_functions(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        self.ensure_datapacks(lp);
         if !self.common.is_logical_server() {
             return;
         }
         self.server.exec.0 = ExecState::default();
-        let source = self.server_source();
-        let now = self.common.world.game_time;
+        let overworld = LevelId::loaded(lp, self, Dim::Overworld)
+            .expect("the Overworld is loaded while a world is open");
+        let source = self.server_source_at(lp, overworld);
+        let now = self.level_data.game_time;
         loop {
             let due = self
                 .server
@@ -734,19 +792,25 @@ impl crate::game::ServerGame<'_> {
             match event.id.strip_prefix('#') {
                 Some(tag) => {
                     for f in self.server.fns.0.store.tag_functions(tag) {
-                        self.run_function_by_id(&f, None, source.clone());
+                        self.run_function_by_id(lp, &f, None, source.clone());
                     }
                 }
-                None => self.run_function_by_id(&event.id, None, source.clone()),
+                None => self.run_function_by_id(lp, &event.id, None, source.clone()),
             }
         }
     }
-    fn run_function_by_id(&mut self, id: &str, args: Option<&Tag>, source: Source) {
+    fn run_function_by_id(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        args: Option<&Tag>,
+        source: Source,
+    ) {
         self.server.exec.0.commands = 0;
         if let Some(f) = self.server.fns.0.store.functions.get(id).cloned() {
             // `ServerFunctionManager.execute` logs a function that failed to
             // instantiate or run; its lines' own failures stay silent.
-            if let Err(e) = self.run_function(&f, args, source) {
+            if let Err(e) = self.run_function(lp, &f, args, source) {
                 log::warn!(
                     "Sunrise: failed to run function {id}: {}",
                     e.message.plain()
@@ -757,21 +821,25 @@ impl crate::game::ServerGame<'_> {
 
     /// The function branch of advancement rewards: resolve the optional function
     /// and execute it as the rewarded player, with suppressed output and GAMEMASTER permission.
-    pub(in crate::game::server_side) fn run_advancement_reward_function(&mut self, id: &str) {
-        self.ensure_datapacks();
+    pub(in crate::game::server_side) fn run_advancement_reward_function(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+    ) {
+        self.ensure_datapacks(lp);
         let Some(function) = self.server.fns.0.store.functions.get(id).cloned() else {
             return;
         };
-        let Some(pos) = self.target_position(Target::Player) else {
+        let Some(pos) = self.target_position(lp, Target::Player) else {
             return;
         };
         // createCommandSourceStack belongs to the player, not an enclosing
         // execute's position, rotation, output sink or store callback.
         let source = Source {
             pos,
-            rot: self.target_rotation(Target::Player),
+            rot: self.target_rotation(lp, Target::Player),
             silent: true,
-            ..self.player_source()
+            ..self.player_source(lp)
         };
         // The existing runner applies this level to nested function calls too.
         let permission = self
@@ -781,7 +849,7 @@ impl crate::game::ServerGame<'_> {
             .permission
             .replace(sunrise_command::vanilla::GAMEMASTERS);
         let callback = self.server.exec.0.callback.take();
-        let result = self.run_function(&function, None, source);
+        let result = self.run_function(lp, &function, None, source);
         self.server.exec.0.callback = callback;
         self.server.fns.0.permission = permission;
         if let Err(error) = result {
@@ -795,7 +863,13 @@ impl crate::game::ServerGame<'_> {
     // ---- running -----------------------------------------------------------------
 
     /// Run one function with `source`: its commands in order, until a `return`.
-    pub fn run_function(&mut self, f: &Function, args: Option<&Tag>, source: Source) -> R<Outcome> {
+    pub fn run_function(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        f: &Function,
+        args: Option<&Tag>,
+        source: Source,
+    ) -> R<Outcome> {
         let failure = |key: &str, a: &[String]| {
             let args: Vec<&dyn std::fmt::Display> =
                 a.iter().map(|s| s as &dyn std::fmt::Display).collect();
@@ -816,32 +890,29 @@ impl crate::game::ServerGame<'_> {
         }
         self.server.exec.0.functions.push(f.id.clone());
         let outer = self.server.exec.0.returned.take();
-        let level = std::mem::replace(
-            &mut self.common.ui.registries.permission,
-            self.server.fns.0.command_level(),
-        );
+        let level = self.server.fns.0.command_level();
         let inner = Source {
             silent: true,
             store: None,
             ..source
         };
-        for line in lines {
-            let _ = self.execute_line(&line, inner.clone());
-            if self.server.exec.0.returned.is_some() {
-                break;
+        self.with_source_permission(level, |g| {
+            for line in lines {
+                let _ = g.execute_line(lp, &line, inner.clone());
+                if g.server.exec.0.returned.is_some() {
+                    break;
+                }
+                if g.server.exec.0.commands
+                    > g.common
+                        .ui
+                        .rules
+                        .int_at(sunrise_game_data::gamerules::vanilla::MAX_COMMAND_SEQUENCE_LENGTH)
+                        .max(1) as u32
+                {
+                    break;
+                }
             }
-            if self.server.exec.0.commands
-                > self
-                    .common
-                    .ui
-                    .rules
-                    .int_at(sunrise_game_data::gamerules::vanilla::MAX_COMMAND_SEQUENCE_LENGTH)
-                    .max(1) as u32
-            {
-                break;
-            }
-        }
-        self.common.ui.registries.permission = level;
+        });
         let returned = std::mem::replace(&mut self.server.exec.0.returned, outer);
         self.server.exec.0.functions.pop();
         Ok(match returned {
@@ -862,25 +933,23 @@ impl crate::game::ServerGame<'_> {
         if !f.is_macro() {
             return Ok(());
         }
-        let level = std::mem::replace(
-            &mut self.common.ui.registries.permission,
-            self.server.fns.0.command_level(),
-        );
+        let level = self.server.fns.0.command_level();
         let d = self.function_dispatcher();
-        let mut out = Ok(());
-        for (line, entry) in lines.iter().zip(&f.lines) {
-            if matches!(entry, datapack::FunctionLine::Macro(_))
-                && let Err(error) = d.parse(line, &self.common.ui.registries).executable()
-            {
-                out = Err((
-                    "commands.function.error.parse".into(),
-                    vec![f.id.clone(), line.clone(), error.message.plain()],
-                ));
-                break;
+        self.with_source_permission(level, |g| {
+            let mut out = Ok(());
+            for (line, entry) in lines.iter().zip(&f.lines) {
+                if matches!(entry, datapack::FunctionLine::Macro(_))
+                    && let Err(error) = d.parse(line, &g.common.ui.registries).executable()
+                {
+                    out = Err((
+                        "commands.function.error.parse".into(),
+                        vec![f.id.clone(), line.clone(), error.message.plain()],
+                    ));
+                    break;
+                }
             }
-        }
-        self.common.ui.registries.permission = level;
-        out
+            out
+        })
     }
     /// The tree every function line is checked against, a plain line at load and a macro line
     /// after substitution: the session's (live rules, enabled features and the mods' commands,
@@ -921,6 +990,7 @@ impl crate::game::ServerGame<'_> {
     /// `if function`: what each function returns (None if it did not).
     pub(in crate::game::server_side) fn call_function_ref(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         name: &str,
         args: Option<&Tag>,
     ) -> R<Vec<Option<i32>>> {
@@ -929,10 +999,10 @@ impl crate::game::ServerGame<'_> {
             .server
             .command_source
             .clone()
-            .unwrap_or_else(|| self.player_source());
+            .unwrap_or_else(|| self.player_source(lp));
         let mut out = Vec::new();
         for f in functions {
-            out.push(match self.run_function(&f, args, source.clone())? {
+            out.push(match self.run_function(lp, &f, args, source.clone())? {
                 Outcome::NoReturn => None,
                 Outcome::Value(v) => Some(v),
                 Outcome::Fail => Some(0),
@@ -945,12 +1015,16 @@ impl crate::game::ServerGame<'_> {
 
     /// `FunctionCommand.decorateOutputIfNeeded`: consume only this invocation's
     /// prepared call before its body can invoke another function.
-    pub(in crate::game::server_side) fn cmd_function(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_function(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let source = self
             .server
             .command_source
             .clone()
-            .unwrap_or_else(|| self.player_source());
+            .unwrap_or_else(|| self.player_source(lp));
         let call = if self
             .server
             .exec
@@ -963,16 +1037,20 @@ impl crate::game::ServerGame<'_> {
                 self.server.exec.0.prepared_function.take().unwrap().call,
             )
         } else {
-            let Some(call) = self.prepare_function_call(ctx)? else {
+            let Some(call) = self.prepare_function_call(lp, ctx)? else {
                 return Ok(0);
             };
-            self.start_function_call(&call.functions);
+            self.start_function_call(lp, &call.functions);
             call
         };
-        self.execute_function_call(call)
+        self.execute_function_call(lp, call)
     }
     /// `FunctionCommand.getArgumentTag`: retain the existing resolution and argument validation.
-    fn prepare_function_call(&mut self, ctx: &Context) -> R<Option<FunctionCall>> {
+    fn prepare_function_call(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<Option<FunctionCall>> {
         let Some(Arg::Resource(name)) = ctx.get("name").cloned() else {
             return Ok(None);
         };
@@ -982,8 +1060,8 @@ impl crate::game::ServerGame<'_> {
             return Err(err("commands.function.scheduled.no_functions", &[&id]));
         }
         let args = if ctx.has("with") {
-            let r = self.data_ref_named(ctx, 0, "source")?;
-            let data = self.data_of(&r)?;
+            let r = self.data_ref_named(lp, ctx, 0, "source")?;
+            let data = self.data_of(lp, &r)?;
             let tag = match ctx.get("path") {
                 Some(Arg::Str(p)) => {
                     let path = sunrise_game_data::nbt_path::NbtPath::parse(p)
@@ -1016,7 +1094,11 @@ impl crate::game::ServerGame<'_> {
         Ok(Some(FunctionCall { functions, args }))
     }
     /// `FunctionCommand.FunctionCustomExecutor.runGuarded`: send the existing start reply.
-    fn start_function_call(&mut self, functions: &[Function]) {
+    fn start_function_call(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        functions: &[Function],
+    ) {
         let message = if functions.len() == 1 {
             Text::translate(
                 "commands.function.scheduled.single",
@@ -1033,21 +1115,25 @@ impl crate::game::ServerGame<'_> {
                 )],
             )
         };
-        self.feedback(message);
+        self.feedback(lp, message);
     }
     /// `FunctionCommand.decorateOutputIfNeeded`: retain body, result and callback delivery.
-    fn execute_function_call(&mut self, call: FunctionCall) -> R<i32> {
+    fn execute_function_call(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        call: FunctionCall,
+    ) -> R<i32> {
         let FunctionCall { functions, args } = call;
         let source = self
             .server
             .command_source
             .clone()
-            .unwrap_or_else(|| self.player_source());
+            .unwrap_or_else(|| self.player_source(lp));
         let mut sum: i32 = 0;
         let mut any = false;
         let mut failed = false;
         for f in functions {
-            match self.run_function(&f, args.as_ref(), source.clone())? {
+            match self.run_function(lp, &f, args.as_ref(), source.clone())? {
                 Outcome::NoReturn => {}
                 Outcome::Value(v) => {
                     any = true;
@@ -1056,15 +1142,18 @@ impl crate::game::ServerGame<'_> {
                         "commands.function.result",
                         &[Text::literal(f.id.clone()), Text::literal(v.to_string())],
                     );
-                    self.feedback(message);
+                    self.feedback(lp, message);
                 }
                 Outcome::Fail => {
                     any = true;
                     failed = true;
-                    self.feedback(Text::translate(
-                        "commands.function.result",
-                        &[Text::literal(f.id.clone()), Text::literal("0")],
-                    ));
+                    self.feedback(
+                        lp,
+                        Text::translate(
+                            "commands.function.result",
+                            &[Text::literal(f.id.clone()), Text::literal("0")],
+                        ),
+                    );
                 }
             }
         }
@@ -1081,6 +1170,7 @@ impl crate::game::ServerGame<'_> {
     /// eligible direct plain-function calls are prepared, before their bodies.
     pub(in crate::game::server_side) fn prepare_function_batch(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         ctx: &Context,
         sources: &[Source],
     ) -> Option<Vec<PreparedFunctionCall>> {
@@ -1111,7 +1201,10 @@ impl crate::game::ServerGame<'_> {
         }
         // No start or slot is published until the existing validation succeeds.
         let call = self
-            .with_source(sources[0].clone(), |g| g.prepare_function_call(ctx))
+            .with_source(lp, sources[0].clone(), |g, lp| {
+                g.prepare_function_call(lp, ctx)
+            })
+            .ok()?
             .ok()??;
         let call = std::sync::Arc::new(call);
         let tasks: Vec<_> = sources
@@ -1123,8 +1216,8 @@ impl crate::game::ServerGame<'_> {
             })
             .collect();
         for task in &tasks {
-            self.with_source(task.source.clone(), |g| {
-                g.start_function_call(&task.call.functions)
+            let _ = self.with_source(lp, task.source.clone(), |g, lp| {
+                g.start_function_call(lp, &task.call.functions)
             });
         }
         Some(tasks)
@@ -1143,7 +1236,12 @@ impl crate::game::ServerGame<'_> {
         self.finish_return(Some(value));
         Ok(value)
     }
-    pub(in crate::game::server_side) fn cmd_schedule(&mut self, id: &str, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_schedule(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        ctx: &Context,
+    ) -> R<i32> {
         if id == "schedule.clear" {
             let Some(Arg::Resource(name)) = ctx.get("function").cloned() else {
                 return Ok(0);
@@ -1154,10 +1252,13 @@ impl crate::game::ServerGame<'_> {
             if count == 0 {
                 return Err(err("commands.schedule.cleared.failure", &[&name]));
             }
-            self.feedback(Text::translate(
-                "commands.schedule.cleared.success",
-                &[Text::literal(count.to_string()), Text::literal(name)],
-            ));
+            self.feedback(
+                lp,
+                Text::translate(
+                    "commands.schedule.cleared.success",
+                    &[Text::literal(count.to_string()), Text::literal(name)],
+                ),
+            );
             self.sync_schedule_registry();
             return Ok(count as i32);
         }
@@ -1172,7 +1273,7 @@ impl crate::game::ServerGame<'_> {
             return Err(err("commands.schedule.same_tick", &[]));
         }
         let replace = !ctx.has("append");
-        let tick_time = self.common.world.game_time + i64::from(time);
+        let tick_time = self.level_data.game_time + i64::from(time);
         let schedule_id = match name.strip_prefix('#') {
             // An unknown tag is empty, and scheduling it is allowed.
             Some(_) => name.clone(),
@@ -1210,21 +1311,28 @@ impl crate::game::ServerGame<'_> {
         } else {
             "commands.schedule.created.function"
         };
-        self.feedback(Text::translate(
-            key,
-            &[
-                Text::literal(name.trim_start_matches('#').to_owned()),
-                Text::literal(time.to_string()),
-                Text::literal(tick_time.to_string()),
-            ],
-        ));
+        self.feedback(
+            lp,
+            Text::translate(
+                key,
+                &[
+                    Text::literal(name.trim_start_matches('#').to_owned()),
+                    Text::literal(time.to_string()),
+                    Text::literal(tick_time.to_string()),
+                ],
+            ),
+        );
         self.sync_schedule_registry();
         Ok((tick_time.rem_euclid(i64::from(i32::MAX))) as i32)
     }
     /// ReloadCommand: the message, then the (asynchronous) reload; returns 0.
-    pub fn cmd_reload(&mut self) -> R<i32> {
-        self.feedback(Text::translate("commands.reload.success", &[]));
-        self.reload_datapacks(true, &self.common.level.enabled_features.clone())
+    pub fn cmd_reload(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> R<i32> {
+        assert!(
+            self.common.transactions.is_empty(),
+            "cmd_reload must run at a settled boundary",
+        );
+        self.feedback(lp, Text::translate("commands.reload.success", &[]));
+        self.reload_datapacks(lp, true, &self.common.level.enabled_features.clone())
             .map_err(Self::reload_failure)?;
         Ok(0)
     }
@@ -1306,12 +1414,16 @@ impl crate::game::ServerGame<'_> {
     }
     /// `DataPackCommand.createPack`: a pack folder with its `data` folder and a
     /// `pack.mcmeta` in the world's datapacks folder.
-    fn create_pack(&mut self, ctx: &Context) -> R<i32> {
+    fn create_pack(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let id = match ctx.get("id") {
             Some(Arg::Str(s)) => s.clone(),
             _ => String::new(),
         };
-        let description = self.component_arg(ctx, "description")?;
+        let description = self.component_arg(lp, ctx, "description")?;
         // FileUtil.isValidPathSegment: lowercase letters, digits, '-', '.' and '_'.
         let valid = !id.is_empty()
             && id != "."
@@ -1326,12 +1438,14 @@ impl crate::game::ServerGame<'_> {
             return Err(err("commands.datapack.create.invalid_full_name", &[&id]));
         }
         // Without a world there is no datapacks folder to write to.
-        if self.server.world_root.as_os_str().is_empty() {
+        let Ok(root) = self.server.session.root().cloned() else {
             return Err(err("commands.datapack.create.io_failure", &[&id]));
-        }
-        let datapacks = self.server.world_root.join("datapacks");
-        let pack = datapacks.join(&id);
-        if pack.exists() {
+        };
+        let datapacks = rel_path("datapacks");
+        let Ok(pack) = datapacks.join(&id) else {
+            return Err(err("commands.datapack.create.io_failure", &[&id]));
+        };
+        if root.exists(&pack) {
             return Err(err("commands.datapack.create.already_exists", &[&id]));
         }
         // The data pack version (SharedConstants), written as a bare major
@@ -1344,22 +1458,21 @@ impl crate::game::ServerGame<'_> {
                 "max_format": pack_format,
             }
         });
-        let written = std::fs::create_dir_all(&datapacks)
-            .and_then(|()| std::fs::create_dir(&pack))
-            .and_then(|()| std::fs::create_dir(pack.join("data")))
-            .and_then(|()| {
-                std::fs::write(
-                    pack.join("pack.mcmeta"),
-                    serde_json::to_string_pretty(&mcmeta).unwrap_or_default(),
-                )
-            });
+        let mcmeta = serde_json::to_string_pretty(&mcmeta).unwrap_or_default();
+        let written = (|| -> Result<(), ()> {
+            let data = pack.join("data").map_err(|_| ())?;
+            let meta = pack.join("pack.mcmeta").map_err(|_| ())?;
+            root.create_dir_all(&data).map_err(|_| ())?;
+            root.write_bytes_atomic(&meta, mcmeta.as_bytes())
+                .map_err(|_| ())
+        })();
         if written.is_err() {
             return Err(err("commands.datapack.create.io_failure", &[&id]));
         }
-        self.feedback(Text::translate(
-            "commands.datapack.create.success",
-            &[Text::literal(id)],
-        ));
+        self.feedback(
+            lp,
+            Text::translate("commands.datapack.create.success", &[Text::literal(id)]),
+        );
         Ok(1)
     }
     fn missing_pack_features(&self, id: &str) -> Vec<String> {
@@ -1382,11 +1495,13 @@ impl crate::game::ServerGame<'_> {
     fn reload_pack_repository(&mut self) {
         let additional =
             sunrise_gameplay_common::game::pack_discovery::data_packs(&self.common.mods);
-        let packs = sunrise_gameplay_common::game::pack_discovery::data_repository(
-            &self.server.world_root,
-            &self.common.options.resources,
-            &additional,
-        );
+        let packs = self.with_pack_world_dir(|world_dir| {
+            sunrise_gameplay_common::game::pack_discovery::data_repository(
+                world_dir,
+                &self.common.options.resources,
+                &additional,
+            )
+        });
         self.server.fns.0.packs = packs.into_iter().map(Arc::new).collect();
         self.server.fns.0.enabled = datapack::selected_ids(
             self.server.fns.0.packs.iter().map(Arc::as_ref),
@@ -1426,7 +1541,12 @@ impl crate::game::ServerGame<'_> {
         }
         Ok(())
     }
-    pub(in crate::game::server_side) fn cmd_datapack(&mut self, id: &str, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_datapack(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        ctx: &Context,
+    ) -> R<i32> {
         let name = match ctx.get("name") {
             Some(Arg::Str(n)) => Some(n.clone()),
             _ => None,
@@ -1445,44 +1565,53 @@ impl crate::game::ServerGame<'_> {
             .collect();
         available.sort_by(|a, b| datapack::compare_ids(a, b));
         match id {
-            "datapack.create" => self.create_pack(ctx),
+            "datapack.create" => self.create_pack(lp, ctx),
             "datapack.list" => {
                 let want_enabled = ctx.has("enabled") || (!ctx.has("available"));
                 let want_available = ctx.has("available") || (!ctx.has("enabled"));
                 let mut total = 0;
                 if want_enabled {
                     if selected.is_empty() {
-                        self.feedback(Text::translate("commands.datapack.list.enabled.none", &[]));
+                        self.feedback(
+                            lp,
+                            Text::translate("commands.datapack.list.enabled.none", &[]),
+                        );
                     } else {
                         let links: Vec<Text> =
                             selected.iter().map(|p| self.pack_link(p, true)).collect();
                         total += links.len();
-                        self.feedback(Text::translate(
-                            "commands.datapack.list.enabled.success",
-                            &[
-                                Text::literal(links.len().to_string()),
-                                sunrise_sim::scoreboard_cmd::format_list(links),
-                            ],
-                        ));
+                        self.feedback(
+                            lp,
+                            Text::translate(
+                                "commands.datapack.list.enabled.success",
+                                &[
+                                    Text::literal(links.len().to_string()),
+                                    sunrise_sim::scoreboard_cmd::format_list(links),
+                                ],
+                            ),
+                        );
                     }
                 }
                 if want_available {
                     if available.is_empty() {
-                        self.feedback(Text::translate(
-                            "commands.datapack.list.available.none",
-                            &[],
-                        ));
+                        self.feedback(
+                            lp,
+                            Text::translate("commands.datapack.list.available.none", &[]),
+                        );
                     } else {
                         let links: Vec<Text> =
                             available.iter().map(|p| self.pack_link(p, false)).collect();
                         total += links.len();
-                        self.feedback(Text::translate(
-                            "commands.datapack.list.available.success",
-                            &[
-                                Text::literal(links.len().to_string()),
-                                sunrise_sim::scoreboard_cmd::format_list(links),
-                            ],
-                        ));
+                        self.feedback(
+                            lp,
+                            Text::translate(
+                                "commands.datapack.list.available.success",
+                                &[
+                                    Text::literal(links.len().to_string()),
+                                    sunrise_sim::scoreboard_cmd::format_list(links),
+                                ],
+                            ),
+                        );
                     }
                 }
                 Ok(total as i32)
@@ -1531,11 +1660,18 @@ impl crate::game::ServerGame<'_> {
                         enabled.insert(position, name.clone());
                     }
                 }
-                self.feedback(Text::translate(
-                    "commands.datapack.modify.enable",
-                    &[self.pack_link(&name, true)],
-                ));
-                self.apply_pack_change(&enabled, vanilla_disabled)?;
+                assert!(
+                    self.common.transactions.is_empty(),
+                    "apply_pack_change must run at a settled boundary",
+                );
+                self.feedback(
+                    lp,
+                    Text::translate(
+                        "commands.datapack.modify.enable",
+                        &[self.pack_link(&name, true)],
+                    ),
+                );
+                self.apply_pack_change(lp, &enabled, vanilla_disabled)?;
                 Ok(self.selected_packs().len() as i32)
             }
             _ => {
@@ -1555,11 +1691,18 @@ impl crate::game::ServerGame<'_> {
                 }
                 let vanilla_disabled = name == "vanilla" || self.server.cmds.0.vanilla_disabled;
                 enabled.retain(|p| p != &name);
-                self.feedback(Text::translate(
-                    "commands.datapack.modify.disable",
-                    &[self.pack_link(&name, true)],
-                ));
-                self.apply_pack_change(&enabled, vanilla_disabled)?;
+                assert!(
+                    self.common.transactions.is_empty(),
+                    "apply_pack_change must run at a settled boundary",
+                );
+                self.feedback(
+                    lp,
+                    Text::translate(
+                        "commands.datapack.modify.disable",
+                        &[self.pack_link(&name, true)],
+                    ),
+                );
+                self.apply_pack_change(lp, &enabled, vanilla_disabled)?;
                 Ok(self.selected_packs().len() as i32)
             }
         }
@@ -1567,44 +1710,57 @@ impl crate::game::ServerGame<'_> {
     /// `ReloadCommand.reloadPacks`: no message of its own. It reloads the
     /// server's data as `/reload` does (`reload_datapacks`), the content
     /// tables with the functions.
-    fn apply_pack_change(&mut self, enabled: &[String], vanilla_disabled: bool) -> R<()> {
+    pub(in crate::game) fn apply_pack_change(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        enabled: &[String],
+        vanilla_disabled: bool,
+    ) -> R<()> {
+        assert!(
+            self.common.transactions.is_empty(),
+            "apply_pack_change must run at a settled boundary",
+        );
         // One resolve for the store and the tables, as `/reload`'s is: the
         // timers already in memory stay, and none come back from disk
         // (`ServerFunctionManager` keeps its queue over a pack change).
         let additional =
             sunrise_gameplay_common::game::pack_discovery::data_packs(&self.common.mods);
-        let mut stack = pack_stack(
-            &self.server.world_root,
-            &self.common.options.resources,
-            &self.common.pack.data_source,
-            &self.common.pack.data_changes,
-            vanilla_disabled,
-            &self.common.level.enabled_features,
-            &additional,
-        );
+        let mut stack = self.with_pack_world_dir(|world_dir| {
+            pack_stack(
+                world_dir,
+                &self.common.options.resources,
+                &self.common.pack.data_source,
+                &self.common.pack.data_changes,
+                vanilla_disabled,
+                &self.common.level.enabled_features,
+                &additional,
+            )
+        });
         stack.enabled = datapack::selected_ids(stack.packs.iter().map(Arc::as_ref), enabled);
         let prepared = self
-            .prepare_pack_condition_reload(&stack)
+            .prepare_pack_condition_reload(lp, &stack)
             .map_err(Self::reload_failure)?;
         let root = self.common.options.resources.clone();
         let context = self.common.prepare_loop_context(&root).map_err(|error| {
             Self::reload_failure(ReloadStageError::DataSource(error.to_string()))
         })?;
-        let world = self.prepare_world_reload(&stack, &root).map_err(|error| {
-            Self::reload_failure(ReloadStageError::DataSource(error.to_string()))
-        })?;
+        let world = self
+            .prepare_world_reload(lp, &stack, &root)
+            .map_err(|error| {
+                Self::reload_failure(ReloadStageError::DataSource(error.to_string()))
+            })?;
         prepared.bind_loot(&world);
         // `MinecraftServer.reloadResources`: publish the selection only after preparation succeeds.
-        self.install_loop_context(context);
+        self.install_loop_context(lp, context);
         self.server.fns.0.packs = stack.packs.clone();
         self.server.fns.0.enabled = stack.enabled.clone();
         self.server.cmds.0.vanilla_disabled = vanilla_disabled;
         self.common.pack.additional_data = additional.into();
         self.save_datapack_settings();
         self.server.fns.0.load_pending = true;
-        self.install_world_tables(world);
-        self.apply_server_reload(prepared, &self.common.level.enabled_features.clone());
-        self.run_native_advancement_grants();
+        self.install_world_tables(lp, world);
+        self.apply_server_reload(lp, prepared, &self.common.level.enabled_features.clone());
+        self.run_native_advancement_grants(lp);
         Ok(())
     }
 
@@ -1621,17 +1777,23 @@ impl crate::game::ServerGame<'_> {
 
     /// `ResourceOrIdArgument.getLootPredicate`: accept the inline or named
     /// predicate, then test it with the existing source entity and origin.
-    pub fn check_predicate(&mut self, id: &str) -> R<bool> {
-        self.ensure_datapacks();
+    pub fn check_predicate(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+    ) -> R<bool> {
+        use crate::game::commands::compute::{loan_failed, loot_failed};
+        use crate::game::loot_facts::level_id_for_loan;
+        use crate::game::server_side::level_loan::LevelLoanScope;
+        use sunrise_level::world::loan::RandomLoan;
+        use sunrise_world::loot::bind::InlineKind;
+        self.ensure_datapacks(lp);
         // ResourceOrIdArgument retains either an inline value or a named id.
         // Both use the same evaluator and command-source context below.
         let json = if id.starts_with('{') {
             let (tag, _) = sunrise_core::nbt::parse_snbt(id)
                 .map_err(|e| err("argument.nbt.invalid", &[&e]))?;
-            let value = sunrise_game_data::scoreboard::tag_to_json(&tag);
-            sunrise_world::loot::validate_typed_loot_condition(&value)
-                .map_err(|e| err("argument.nbt.invalid", &[&e]))?;
-            value
+            sunrise_game_data::scoreboard::tag_to_json(&tag)
         } else {
             self.server
                 .fns
@@ -1652,13 +1814,68 @@ impl crate::game::ServerGame<'_> {
                     )
                 })?
         };
+        let node = self
+            .bind_command_loot(lp, InlineKind::Condition, &json, "predicate")
+            .map_err(|e| err("argument.nbt.invalid", &[&e]))?;
         let source = self
             .server
             .command_source
             .clone()
-            .unwrap_or_else(|| self.player_source());
-        let view = source.entity.map(|t| self.entity_view_scored(t, &json));
-        Ok(self.command_conditions_hold(&json, view.as_ref(), source.pos))
+            .unwrap_or_else(|| self.player_source(lp));
+        let level = level_id_for_loan(self, lp)
+            .ok_or_else(|| loan_failed("the level is not loaded: its random cannot be lent"))?;
+        let mut scope = LevelLoanScope::<RandomLoan>::open(self, lp, level).map_err(loan_failed)?;
+        let held = scope.run(|game, lp, loan| {
+            game.predicate_holds(lp, &node, source.entity, source.pos, &mut loan.random)
+        });
+        scope.finish().map_err(loan_failed)?;
+        held.map_err(loan_failed)?.map_err(loot_failed)
+    }
+
+    /// `LootItemCondition.test` of a bound `/execute if predicate` condition in the `command` context: THIS_ENTITY and ORIGIN.
+    fn predicate_holds(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        node: &sunrise_world::loot::bind::InlineNode,
+        this: Option<Target>,
+        origin: [f64; 3],
+        random: &mut sunrise_core::random::LevelRandom,
+    ) -> Result<bool, String> {
+        use crate::game::commands::compute::command_facts;
+        use sunrise_world::loot::access::{LootCx, LootOps, LootParam};
+        use sunrise_world::loot::bind::InlineRoot;
+        let InlineRoot::Condition(condition) = node.root else {
+            return Err("the bound predicate is not a condition".to_owned());
+        };
+        let subject = this.and_then(|target| self.loot_subject(lp, target));
+        let capture = self.capture_roll(lp, node.read_needs(), subject.iter());
+        let mut ops = crate::game::loot_facts::loot_operands(self, lp)
+            .ok_or_else(|| "the world's loot tables are not loaded".to_owned())?;
+        let scope = ops.entity_scope_with(&capture);
+        let this = subject.as_ref().and_then(|subject| subject.reads(scope));
+        let mut facts = command_facts(origin, None, None);
+        if let Some(this) = &this {
+            facts.set = facts.set.with(LootParam::ThisEntity);
+            facts.this = Some(this.facts());
+        }
+        let (reads, _pool, mut effects, caps) = ops.split();
+        let mut cx = LootCx {
+            ops: LootOps {
+                facts: &facts,
+                reads: &reads,
+                items: &caps,
+                dynamic: None,
+                effects: &mut effects,
+            },
+            stream: random,
+        };
+        sunrise_world::loot::conditions::test_condition(
+            &node.generation,
+            condition,
+            &mut cx,
+            &mut sunrise_world::loot::visit::VisitStack::default(),
+        )
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -1673,56 +1890,75 @@ mod tests {
             "game::server_side::functions::tests::tick_functions_write_to_the_overworld_before_its_idle_environment_tick",
             || {
                 crate::game::native_entity_refs::tests::with_game(|game| {
-                    use sunrise_gameplay_common::game::Dim;
-                    game.server.world_root = game.options.game_dir.clone().unwrap();
-                    game.build_registries();
-                    game.enter_level(Dim::Nether).unwrap();
-                    game.server.streaming.forced.insert((0, 0));
-                    assert_eq!(game.levels_to_tick(), [Dim::Nether]);
-                    assert_eq!(
+                    game.with_turn(|game, lp| {
+                        use crate::game::server_side::admission::LevelChoice;
+                        let fixture_dir = game.options.game_dir.clone().unwrap();
+                        game.server.session.install_fixture_root(fixture_dir);
+                        game.build_registries();
+                        let nether = game
+                            .admit_level(lp, LevelChoice::fixture(Dim::Nether))
+                            .unwrap();
+                        game.set_root_level(lp, nether).unwrap();
+                        lp.lv.streaming.forced.insert((0, 0));
+                        assert_eq!(game.levels_to_tick(lp), [Dim::Nether]);
+                        assert_eq!(
+                            game.server
+                                .levels
+                                .0
+                                .home(Dim::Overworld)
+                                .map(|l| &l.common.world)
+                                .unwrap()
+                                .weather
+                                .rain_level
+                                .1,
+                            0.0
+                        );
+                        let id = "test:change_environment";
+                        game.server.fns.0.loaded = true;
+                        game.server.fns.0.store.functions.insert(
+                            id.into(),
+                            Function {
+                                id: id.into(),
+                                lines: [
+                                    "execute in minecraft:overworld run worldborder set 20 5t",
+                                    "execute in minecraft:overworld run weather rain 40t",
+                                ]
+                                .into_iter()
+                                .map(|line| datapack::FunctionLine::Command(line.into()))
+                                .collect(),
+                                parameters: Vec::new(),
+                            },
+                        );
                         game.server
+                            .fns
+                            .0
+                            .store
+                            .function_tags
+                            .insert("minecraft:tick".into(), vec![(id.into(), true, false)]);
+
+                        game.tick_server(lp, false).unwrap();
+
+                        assert_eq!(game.levels_to_tick(lp), [Dim::Nether]);
+                        assert_eq!(lp.common.lv.dim(), Dim::Nether);
+                        let border = game
+                            .server
                             .levels
                             .0
-                            .parked_world(Dim::Overworld)
-                            .unwrap()
-                            .weather
-                            .rain_level
-                            .1,
-                        0.0
-                    );
-                    let id = "test:change_environment";
-                    game.server.fns.0.loaded = true;
-                    game.server.fns.0.store.functions.insert(
-                        id.into(),
-                        Function {
-                            id: id.into(),
-                            lines: [
-                                "execute in minecraft:overworld run worldborder set 20 5t",
-                                "execute in minecraft:overworld run weather rain 40t",
-                            ]
-                            .into_iter()
-                            .map(|line| datapack::FunctionLine::Command(line.into()))
-                            .collect(),
-                            parameters: Vec::new(),
-                        },
-                    );
-                    game.server
-                        .fns
-                        .0
-                        .store
-                        .function_tags
-                        .insert("minecraft:tick".into(), vec![(id.into(), true, false)]);
-
-                    game.tick_server(false).unwrap();
-
-                    assert_eq!(game.levels_to_tick(), [Dim::Nether]);
-                    assert_eq!(game.dim, Dim::Nether);
-                    let border = game.server.levels.0.parked_border(Dim::Overworld).unwrap();
-                    assert_eq!((border.target_size(), border.remaining_ticks()), (20.0, 4));
-                    let world = game.server.levels.0.parked_world(Dim::Overworld).unwrap();
-                    assert!(world.chunks.is_empty());
-                    assert_eq!(world.weather.rain_level, (0.0, 0.01));
-                    assert_eq!(game.world.weather.rain_time, 39);
+                            .home(Dim::Overworld)
+                            .map(|l| &l.common.border)
+                            .unwrap();
+                        assert_eq!((border.target_size(), border.remaining_ticks()), (20.0, 4));
+                        let world = game
+                            .server
+                            .levels
+                            .0
+                            .home(Dim::Overworld)
+                            .map(|l| &l.common.world)
+                            .unwrap();
+                        assert!(world.chunks.is_empty());
+                        assert_eq!(world.weather.rain_level, (0.0, 0.01));
+                        assert_eq!(game.level_data.weather.rain_time, 39);
+                    });
                 });
             },
         );
@@ -1749,7 +1985,11 @@ mod tests {
         )
         .unwrap();
     }
-    fn open_datapack_world(game: &mut crate::game::ServerGame<'_>, root: &std::path::Path) {
+    fn open_datapack_world(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        root: &std::path::Path,
+    ) {
         let mut request = crate::game::world_loading::WorldRequest::new(
             "test",
             Some("test"),
@@ -1760,7 +2000,7 @@ mod tests {
         )
         .unwrap();
         request.save_root = root.to_path_buf();
-        game.load_world(request).unwrap();
+        game.load_world(lp, request).unwrap();
     }
 
     #[test]
@@ -1769,24 +2009,26 @@ mod tests {
         use crate::game::native_entity_refs::tests::with_game;
         let root = datapack_world("datapack-rescan", &["a"]);
         with_game(|game| {
-            open_datapack_world(game, &root);
-            add_datapack(&root, "b");
-            // `getPack` reads the repository as it stands: not yet scanned.
-            assert!(!game.run_command("datapack enable \"file/b\""));
-            assert!(game.run_command("datapack list available"));
-            assert!(
-                game.server
-                    .fns
-                    .0
-                    .packs
-                    .iter()
-                    .any(|pack| pack.id == "file/b")
-            );
-            assert!(game.run_command("datapack enable \"file/b\""));
-            assert_eq!(
-                game.server.fns.0.enabled.last().map(String::as_str),
-                Some("file/b")
-            );
+            game.with_turn(|game, lp| {
+                open_datapack_world(game, lp, &root);
+                add_datapack(&root, "b");
+                // `getPack` reads the repository as it stands: not yet scanned.
+                assert!(!game.run_command(lp, "datapack enable \"file/b\""));
+                assert!(game.run_command(lp, "datapack list available"));
+                assert!(
+                    game.server
+                        .fns
+                        .0
+                        .packs
+                        .iter()
+                        .any(|pack| pack.id == "file/b")
+                );
+                assert!(game.run_command(lp, "datapack enable \"file/b\""));
+                assert_eq!(
+                    game.server.fns.0.enabled.last().map(String::as_str),
+                    Some("file/b")
+                );
+            });
         });
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1797,15 +2039,19 @@ mod tests {
         use crate::game::native_entity_refs::tests::with_game;
         let root = datapack_world("datapack-vanilla-off", &["a"]);
         with_game(|game| {
-            open_datapack_world(game, &root);
-            assert!(game.run_command("datapack disable vanilla"));
-            assert!(game.server.cmds.0.vanilla_disabled);
+            game.with_turn(|game, lp| {
+                open_datapack_world(game, lp, &root);
+                assert!(game.run_command(lp, "datapack disable vanilla"));
+                assert!(game.server.cmds.0.vanilla_disabled);
+            });
         });
         with_game(|game| {
-            assert!(!game.server.cmds.0.vanilla_disabled);
-            open_datapack_world(game, &root);
-            assert!(game.server.cmds.0.vanilla_disabled);
-            assert!(!game.selected_packs().contains(&"vanilla".to_owned()));
+            game.with_turn(|game, lp| {
+                assert!(!game.server.cmds.0.vanilla_disabled);
+                open_datapack_world(game, lp, &root);
+                assert!(game.server.cmds.0.vanilla_disabled);
+                assert!(!game.selected_packs().contains(&"vanilla".to_owned()));
+            });
         });
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1821,19 +2067,21 @@ mod tests {
         )
         .unwrap();
         with_game(|game| {
-            open_datapack_world(game, &root);
-            assert!(game.run_command("datapack enable \"file/b\" after \"vanilla\""));
-            assert_eq!(game.server.fns.0.enabled, ["file/b", "file/a"]);
-            assert!(game.run_command("datapack disable \"file/b\""));
-            assert!(game.run_command("datapack enable \"file/b\" before \"vanilla\""));
-            assert_eq!(game.server.fns.0.enabled, ["file/b", "file/a"]);
-            // `getPack(existing, false)` runs whatever the name is.
-            assert!(game.run_command("datapack disable vanilla"));
-            assert!(!game.run_command("datapack enable vanilla after \"nosuchpack\""));
-            assert!(game.server.cmds.0.vanilla_disabled);
-            assert!(!game.run_command("datapack enable vanilla after \"vanilla\""));
-            assert!(game.run_command("datapack enable vanilla after \"file/a\""));
-            assert!(!game.server.cmds.0.vanilla_disabled);
+            game.with_turn(|game, lp| {
+                open_datapack_world(game, lp, &root);
+                assert!(game.run_command(lp, "datapack enable \"file/b\" after \"vanilla\""));
+                assert_eq!(game.server.fns.0.enabled, ["file/b", "file/a"]);
+                assert!(game.run_command(lp, "datapack disable \"file/b\""));
+                assert!(game.run_command(lp, "datapack enable \"file/b\" before \"vanilla\""));
+                assert_eq!(game.server.fns.0.enabled, ["file/b", "file/a"]);
+                // `getPack(existing, false)` runs whatever the name is.
+                assert!(game.run_command(lp, "datapack disable vanilla"));
+                assert!(!game.run_command(lp, "datapack enable vanilla after \"nosuchpack\""));
+                assert!(game.server.cmds.0.vanilla_disabled);
+                assert!(!game.run_command(lp, "datapack enable vanilla after \"vanilla\""));
+                assert!(game.run_command(lp, "datapack enable vanilla after \"file/a\""));
+                assert!(!game.server.cmds.0.vanilla_disabled);
+            });
         });
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1849,26 +2097,32 @@ mod tests {
         )
         .unwrap();
         with_game(|game| {
-            open_datapack_world(game, &root);
-            game.level.enabled_features = vec![
-                "minecraft:vanilla".into(),
-                "minecraft:trade_rebalance".into(),
-            ]
-            .into();
-            game.reload_datapacks(true, &game.level.enabled_features.clone())
-                .unwrap();
-            assert!(
-                game.server
-                    .fns
-                    .0
-                    .enabled
-                    .contains(&"trade_rebalance".to_owned())
-            );
-            assert!(!game.run_command("datapack enable \"file/b\" after \"trade_rebalance\""));
-            assert!(!game.run_command("datapack enable \"file/b\" before \"trade_rebalance\""));
-            assert!(!game.server.fns.0.enabled.contains(&"file/b".to_owned()));
-            assert!(game.run_command("datapack enable \"file/b\" after \"file/a\""));
-            assert!(game.server.fns.0.enabled.contains(&"file/b".to_owned()));
+            game.with_turn(|game, lp| {
+                open_datapack_world(game, lp, &root);
+                game.level.enabled_features = vec![
+                    "minecraft:vanilla".into(),
+                    "minecraft:trade_rebalance".into(),
+                ]
+                .into();
+                game.reload_datapacks(lp, true, &game.level.enabled_features.clone())
+                    .unwrap();
+                assert!(
+                    game.server
+                        .fns
+                        .0
+                        .enabled
+                        .contains(&"trade_rebalance".to_owned())
+                );
+                assert!(
+                    !game.run_command(lp, "datapack enable \"file/b\" after \"trade_rebalance\"")
+                );
+                assert!(
+                    !game.run_command(lp, "datapack enable \"file/b\" before \"trade_rebalance\"")
+                );
+                assert!(!game.server.fns.0.enabled.contains(&"file/b".to_owned()));
+                assert!(game.run_command(lp, "datapack enable \"file/b\" after \"file/a\""));
+                assert!(game.server.fns.0.enabled.contains(&"file/b".to_owned()));
+            });
         });
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1935,306 +2189,324 @@ mod tests {
         use sunrise_core::geometry::Vec3;
         use sunrise_sim::motion::PlayerMotion;
         with_game(|game| {
-            game.options.dedicated = None;
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(4.5, 202.0, 4.5)));
-            game.creative = true;
-            // Supply the synthetic chunk before forceload's synchronous load barrier.
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-            );
-            let scratch = tempfile::tempdir().unwrap();
-            game.server.world_root = scratch.path().join("h155-causal-world");
-            let pack = game.server.world_root.join("datapacks/h155_causal");
-            let dir = pack.join("data/h155c/function");
-            std::fs::create_dir_all(&dir).unwrap();
-            let f = sunrise_core::version::DATA_PACK_FORMAT;
-            std::fs::write(pack.join("pack.mcmeta"), serde_json::json!({"pack":{"description":"H155 causal controls","pack_format":f.0,"min_format":[f.0,f.1],"max_format":[f.0,f.1]}}).to_string()).unwrap();
-            let body = "execute if score @s h155c_id matches 1 run scoreboard players operation #seen_a h155c = #r h155c\nexecute if score @s h155c_id matches 2 run scoreboard players operation #seen_b h155c = #r h155c\nscoreboard players add #calls h155c 1\nscoreboard players operation #trace h155c *= #ten h155c\nscoreboard players operation #trace h155c += @s h155c_id\n";
-            for (name, tail) in [
-                ("zero", "return 0\n"),
-                ("five", "return 5\n"),
-                ("fail", "return fail\n"),
-                ("none", ""),
-            ] {
-                std::fs::write(
-                    dir.join(format!("{name}.mcfunction")),
-                    format!("{body}{tail}"),
-                )
-                .unwrap();
-            }
-            for (name, text) in [
-                (
-                    "early",
-                    "scoreboard players add #early h155c 1\nreturn 0\nscoreboard players add #late h155c 1\n",
-                ),
-                ("inner", "scoreboard players add #inner h155c 1\nreturn 0\n"),
-                (
-                    "outer",
-                    "function h155c:inner\nscoreboard players add #outer h155c 1\nreturn 5\n",
-                ),
-                (
-                    "nested",
-                    "execute as @e[type=pig,tag=h155c,sort=nearest,limit=2] run function h155c:inner\nreturn 0\n",
-                ),
-                (
-                    "macro",
-                    "$scoreboard players add #macro h155c $(amount)\nreturn 0\n",
-                ),
-            ] {
-                std::fs::write(dir.join(format!("{name}.mcfunction")), text).unwrap();
-            }
-            std::fs::create_dir_all(pack.join("data/h155c/tags/function")).unwrap();
-            std::fs::write(
-                pack.join("data/h155c/tags/function/pair.json"),
-                r#"{"values":["h155c:zero","h155c:five"]}"#,
-            )
-            .unwrap();
-            game.reload_datapacks(false, &game.level.enabled_features.clone())
-                .unwrap();
-            game.build_registries();
-            game.set_allow_commands(true);
-            assert_eq!(game.server.fns.0.store.tag_functions("h155c:pair").len(), 2);
-            assert!(
-                game.server
-                    .fns
-                    .0
-                    .store
-                    .functions
-                    .get("h155c:macro")
-                    .unwrap()
-                    .is_macro()
-            );
-            assert!(game.run_command("forceload add 0 0 15 15"));
-            assert!(game.world.loaded(4, 4));
-            assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
-            for (n, x) in [(1, 4.5), (2, 8.5)] {
-                assert!(game.run_command(&format!("summon pig {x} 200 4.5 {{UUID:[I;155,2,0,{n}],Tags:[\"h155c\"],NoAI:1b,NoGravity:1b,Health:10f}}")));
-                assert!(game.run_command(&format!("execute if entity @e[type=pig,nbt={{UUID:[I;155,2,0,{n}],Health:10f,NoAI:1b,NoGravity:1b,Pos:[{x}d,200d,4.5d]}}]")));
-            }
-            assert!(game.run_command("scoreboard objectives add h155c dummy"));
-            assert!(game.run_command("scoreboard objectives add h155c_id dummy"));
-            for (holder, id) in [
-                ("@s".to_owned(), 3),
-                ("@e[nbt={UUID:[I;155,2,0,1]},limit=1]".to_owned(), 1),
-                ("@e[nbt={UUID:[I;155,2,0,2]},limit=1]".to_owned(), 2),
-            ] {
-                assert!(
-                    game.run_command(&format!("scoreboard players set {holder} h155c_id {id}"))
-                );
-            }
-            assert!(game.run_command("scoreboard players set #ten h155c 10"));
-            fn score(g: &crate::game::ServerGame<'_>, h: &str) -> i32 {
-                g.score.board.score(h, "h155c").unwrap().value
-            }
-            fn reset(g: &mut crate::game::ServerGame<'_>) {
-                for h in [
-                    "#calls", "#trace", "#seen_a", "#seen_b", "#early", "#late", "#inner",
-                    "#outer", "#macro",
-                ] {
-                    assert!(g.run_command(&format!("scoreboard players set {h} h155c 0")));
-                }
-                assert!(g.run_command("scoreboard players set #r h155c 91"));
-                assert!(g.run_command("scoreboard players set #s h155c 17"));
-            }
-            fn capture(
-                g: &mut crate::game::ServerGame<'_>,
-                line: &str,
-            ) -> (Vec<String>, Vec<(bool, i32)>) {
-                g.server.chat_capture = Some(Vec::new());
-                g.server.cmds.0.results = Some(Vec::new());
-                assert!(g.run_command(line));
-                let texts = g.server.chat_capture.take().unwrap();
-                let callbacks = g.server.cmds.0.results.take().unwrap();
-                println!("causal raw {line}: {texts:?} callbacks={callbacks:?}");
-                assert!(
-                    g.server.exec.0.prepared_function.is_none(),
-                    "no prepared call after command/error/return"
-                );
-                (
-                    texts
-                        .iter()
-                        .map(|m| m.translation_key().unwrap_or("literal").to_owned())
-                        .collect(),
-                    callbacks,
-                )
-            }
-            let start = "commands.function.scheduled.single".to_owned();
-            let result = "commands.function.result".to_owned();
-            let prefix = "execute store result score #r h155c store success score #s h155c as @e[type=pig,tag=h155c,sort=nearest,limit=2] run ";
-            let clock = game.world.game_time;
-            let chunks = game.world.chunks.len();
-            for (name, value, success) in [
-                ("zero", Some(0), true),
-                ("five", Some(5), true),
-                ("fail", Some(0), false),
-                ("none", None, false),
-            ] {
-                reset(game);
-                let (keys, callbacks) = capture(game, &format!("{prefix}function h155c:{name}"));
-                let mut expected = vec![start.clone(); 2];
-                if value.is_some() {
-                    expected.extend(vec![result.clone(); 2]);
-                }
-                assert_eq!(keys, expected);
-                assert_eq!(
-                    callbacks,
-                    value.map_or_else(Vec::new, |v| vec![(success, v); 2])
-                );
-                assert_eq!((score(game, "#calls"), score(game, "#trace")), (2, 12));
-                assert_eq!(score(game, "#seen_a"), 91);
-                assert_eq!(
-                    score(game, "#seen_b"),
-                    value.unwrap_or(91),
-                    "first source callback/store precedes second body"
-                );
-                assert_eq!(score(game, "#r"), value.unwrap_or(91));
-                assert_eq!(
-                    score(game, "#s"),
-                    if value.is_some() {
-                        i32::from(success)
-                    } else {
-                        17
+            game.with_turn(|game, lp| {
+                game.options.dedicated = None;
+                let console_body = Box::new(PlayerMotion::new(
+                    game.motion,
+                    Vec3::new(4.5, 202.0, 4.5),
+                ));
+                game.with_console_body(lp, console_body, |game, lp| {
+                    lp.common.pl.creative = true;
+                    // Supply the synthetic chunk before forceload's synchronous load barrier.
+                    lp.common.lv.world.chunks.insert(
+                        (0, 0),
+                        std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+                    );
+                    let scratch = tempfile::tempdir().unwrap();
+                    let world = scratch.path().join("h155-causal-world");
+                    std::fs::create_dir_all(&world).unwrap();
+                    game.server.session.install_fixture_root(world.clone());
+                    let pack = world.join("datapacks/h155_causal");
+                    let dir = pack.join("data/h155c/function");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let f = sunrise_core::version::DATA_PACK_FORMAT;
+                    std::fs::write(pack.join("pack.mcmeta"), serde_json::json!({"pack":{"description":"H155 causal controls","pack_format":f.0,"min_format":[f.0,f.1],"max_format":[f.0,f.1]}}).to_string()).unwrap();
+                    let body = "execute if score @s h155c_id matches 1 run scoreboard players operation #seen_a h155c = #r h155c\nexecute if score @s h155c_id matches 2 run scoreboard players operation #seen_b h155c = #r h155c\nscoreboard players add #calls h155c 1\nscoreboard players operation #trace h155c *= #ten h155c\nscoreboard players operation #trace h155c += @s h155c_id\n";
+                    for (name, tail) in [
+                        ("zero", "return 0\n"),
+                        ("five", "return 5\n"),
+                        ("fail", "return fail\n"),
+                        ("none", ""),
+                    ] {
+                        std::fs::write(
+                            dir.join(format!("{name}.mcfunction")),
+                            format!("{body}{tail}"),
+                        )
+                        .unwrap();
                     }
-                );
-            }
-            // Each actual actor owns its leaf store; shared ancestors still deliver oldest first.
-            reset(game);
-            for n in [1, 2] {
-                assert!(game.run_command(&format!(
-                    "scoreboard players set @e[nbt={{UUID:[I;155,2,0,{n}]}},limit=1] h155c 91"
-                )));
-            }
-            let (keys, callbacks) = capture(
-                game,
-                "execute store result score #chain h155c as @e[type=pig,tag=h155c,sort=nearest,limit=2] store success score #chain h155c store result score @s h155c run function h155c:five",
-            );
-            assert_eq!(
-                keys,
-                vec![start.clone(), start.clone(), result.clone(), result.clone()]
-            );
-            assert_eq!(callbacks, vec![(true, 5); 2]);
-            assert_eq!(
-                score(game, "#chain"),
-                1,
-                "ancestor result then child success"
-            );
-            assert_eq!((score(game, "#calls"), score(game, "#trace")), (2, 12));
-            for n in [1, 2] {
-                let (_, callbacks) = capture(
-                    game,
-                    &format!(
-                        "scoreboard players get @e[nbt={{UUID:[I;155,2,0,{n}]}},limit=1] h155c"
-                    ),
-                );
-                assert_eq!(
-                    callbacks,
-                    vec![(true, 5)],
-                    "actual actor's own result store"
-                );
-            }
-            // These ineligible variants preserve the legacy path, not a Java-order parity claim.
-            for line in [
-                "execute as @e[type=pig,tag=h155c,sort=nearest,limit=2] if entity @s run function h155c:zero",
-                "execute run execute as @e[type=pig,tag=h155c,sort=nearest,limit=2] run function h155c:zero",
-                "execute as @e[type=pig,tag=h155c,sort=nearest,limit=2] run function h155c:macro {amount:1}",
-            ] {
-                reset(game);
-                let (keys, callbacks) = capture(game, line);
-                assert_eq!(
-                    keys,
-                    vec![start.clone(), result.clone(), start.clone(), result.clone()],
-                    "unchanged ineligible path"
-                );
-                assert_eq!(callbacks, vec![(true, 0); 2]);
-            }
-            reset(game);
-            let (keys, callbacks) = capture(
-                game,
-                "execute as @e[type=pig,tag=h155c,sort=nearest,limit=2] run function #h155c:pair",
-            );
-            assert_eq!(
-                keys,
-                vec![
-                    "commands.function.scheduled.multiple".to_owned(),
-                    result.clone(),
-                    result.clone(),
-                    "commands.function.scheduled.multiple".to_owned(),
-                    result.clone(),
-                    result.clone()
-                ]
-            );
-            assert_eq!(callbacks, vec![(true, 5); 2]);
-            assert_eq!(score(game, "#calls"), 4);
-            reset(game);
-            let source = Source {
-                silent: true,
-                ..game.player_source()
-            };
-            let (keys, callbacks) = game.with_source(source, |g| {
-                capture(g, &format!("{prefix}function h155c:zero"))
-            });
-            assert!(keys.is_empty());
-            assert_eq!(callbacks, vec![(true, 0); 2]);
-            assert_eq!(score(game, "#trace"), 12);
-            reset(game);
-            let (keys, callbacks) = capture(game, &format!("{prefix}function h155c:missing"));
-            assert!(keys.is_empty());
-            assert_eq!(callbacks, vec![(false, 0); 2]);
-            assert_eq!(score(game, "#calls"), 0);
-            for line in [
-                "function h155c:five",
-                "execute as @e[type=pig,tag=h155c,sort=nearest,limit=1] run function h155c:five",
-            ] {
-                reset(game);
-                let (keys, callbacks) = capture(game, line);
-                assert_eq!(keys, vec![start.clone(), result.clone()]);
-                assert_eq!(callbacks, vec![(true, 5)]);
-            }
-            reset(game);
-            let (keys, callbacks) = capture(game, &format!("{prefix}function h155c:outer"));
-            assert_eq!(
-                keys,
-                vec![start.clone(), start.clone(), result.clone(), result.clone()]
-            );
-            assert_eq!(callbacks, vec![(true, 5); 2]);
-            assert_eq!((score(game, "#inner"), score(game, "#outer")), (2, 2));
-            reset(game);
-            let (keys, callbacks) = capture(game, "function h155c:nested");
-            assert_eq!(keys, vec![start.clone(), result.clone()]);
-            assert_eq!(callbacks, vec![(true, 0)]);
-            assert_eq!(score(game, "#inner"), 2);
-            reset(game);
-            let (_, callbacks) = capture(game, &format!("{prefix}function h155c:early"));
-            assert_eq!(callbacks, vec![(true, 0); 2]);
-            assert_eq!((score(game, "#early"), score(game, "#late")), (2, 0));
-            // These are preservation/cleanup controls, not a Java limit-parity claim.
-            for budget in [1, 4] {
-                reset(game);
-                assert!(
-                    game.run_command(&format!("gamerule max_command_sequence_length {budget}"))
-                );
-                let (keys, callbacks) = capture(game, &format!("{prefix}function h155c:early"));
-                if budget == 1 {
-                    assert!(keys.is_empty() && callbacks.is_empty());
-                    assert_eq!(score(game, "#early"), 0);
-                } else {
+                    for (name, text) in [
+                        (
+                            "early",
+                            "scoreboard players add #early h155c 1\nreturn 0\nscoreboard players add #late h155c 1\n",
+                        ),
+                        ("inner", "scoreboard players add #inner h155c 1\nreturn 0\n"),
+                        (
+                            "outer",
+                            "function h155c:inner\nscoreboard players add #outer h155c 1\nreturn 5\n",
+                        ),
+                        (
+                            "nested",
+                            "execute as @e[type=pig,tag=h155c,sort=nearest,limit=2] run function h155c:inner\nreturn 0\n",
+                        ),
+                        (
+                            "macro",
+                            "$scoreboard players add #macro h155c $(amount)\nreturn 0\n",
+                        ),
+                    ] {
+                        std::fs::write(dir.join(format!("{name}.mcfunction")), text).unwrap();
+                    }
+                    std::fs::create_dir_all(pack.join("data/h155c/tags/function")).unwrap();
+                    std::fs::write(
+                        pack.join("data/h155c/tags/function/pair.json"),
+                        r#"{"values":["h155c:zero","h155c:five"]}"#,
+                    )
+                    .unwrap();
+                    game.reload_datapacks(lp, false, &game.level.enabled_features.clone())
+                        .unwrap();
+                    game.build_registries();
+                    game.set_allow_commands(true);
+                    assert_eq!(game.server.fns.0.store.tag_functions("h155c:pair").len(), 2);
+                    assert!(
+                        game.server
+                            .fns
+                            .0
+                            .store
+                            .functions
+                            .get("h155c:macro")
+                            .unwrap()
+                            .is_macro()
+                    );
+                    assert!(game.run_command(lp, "forceload add 0 0 15 15"));
+                    assert!(lp.common.lv.world.loaded(4, 4));
+                    assert!(game.run_command(lp, "fill 0 199 0 15 199 15 stone"));
+                    for (n, x) in [(1, 4.5), (2, 8.5)] {
+                        assert!(game.run_command(lp, &format!("summon pig {x} 200 4.5 {{UUID:[I;155,2,0,{n}],Tags:[\"h155c\"],NoAI:1b,NoGravity:1b,Health:10f}}")));
+                        assert!(game.run_command(lp, &format!("execute if entity @e[type=pig,nbt={{UUID:[I;155,2,0,{n}],Health:10f,NoAI:1b,NoGravity:1b,Pos:[{x}d,200d,4.5d]}}]")));
+                    }
+                    assert!(game.run_command(lp, "scoreboard objectives add h155c dummy"));
+                    assert!(game.run_command(lp, "scoreboard objectives add h155c_id dummy"));
+                    for (holder, id) in [
+                        ("@s".to_owned(), 3),
+                        ("@e[nbt={UUID:[I;155,2,0,1]},limit=1]".to_owned(), 1),
+                        ("@e[nbt={UUID:[I;155,2,0,2]},limit=1]".to_owned(), 2),
+                    ] {
+                        assert!(
+                            game.run_command(lp, &format!("scoreboard players set {holder} h155c_id {id}"))
+                        );
+                    }
+                    assert!(game.run_command(lp, "scoreboard players set #ten h155c 10"));
+                    fn score(g: &crate::game::ServerGame<'_>, h: &str) -> i32 {
+                        g.score.board.score(h, "h155c").unwrap().value
+                    }
+                    fn reset(
+                        g: &mut crate::game::ServerGame<'_>,
+                        lp: &mut crate::game::server_side::ServerTurn,
+                    ) {
+                        for h in [
+                            "#calls", "#trace", "#seen_a", "#seen_b", "#early", "#late", "#inner",
+                            "#outer", "#macro",
+                        ] {
+                            assert!(g.run_command(lp, &format!("scoreboard players set {h} h155c 0")));
+                        }
+                        assert!(g.run_command(lp, "scoreboard players set #r h155c 91"));
+                        assert!(g.run_command(lp, "scoreboard players set #s h155c 17"));
+                    }
+                    fn capture(
+                        g: &mut crate::game::ServerGame<'_>,
+                        lp: &mut crate::game::server_side::ServerTurn,
+                        line: &str,
+                    ) -> (Vec<String>, Vec<(bool, i32)>) {
+                        g.server.chat_capture = Some(Vec::new());
+                        g.server.cmds.0.results = Some(Vec::new());
+                        assert!(g.run_command(lp, line));
+                        let texts = g.server.chat_capture.take().unwrap();
+                        let callbacks = g.server.cmds.0.results.take().unwrap();
+                        println!("causal raw {line}: {texts:?} callbacks={callbacks:?}");
+                        assert!(
+                            g.server.exec.0.prepared_function.is_none(),
+                            "no prepared call after command/error/return"
+                        );
+                        (
+                            texts
+                                .iter()
+                                .map(|m| m.translation_key().unwrap_or("literal").to_owned())
+                                .collect(),
+                            callbacks,
+                        )
+                    }
+                    let start = "commands.function.scheduled.single".to_owned();
+                    let result = "commands.function.result".to_owned();
+                    let prefix = "execute store result score #r h155c store success score #s h155c as @e[type=pig,tag=h155c,sort=nearest,limit=2] run ";
+                    let clock = game.level_data.game_time;
+                    let chunks = lp.common.lv.world.chunks.len();
+                    for (name, value, success) in [
+                        ("zero", Some(0), true),
+                        ("five", Some(5), true),
+                        ("fail", Some(0), false),
+                        ("none", None, false),
+                    ] {
+                        reset(game, lp);
+                        let (keys, callbacks) = capture(game, lp, &format!("{prefix}function h155c:{name}"));
+                        let mut expected = vec![start.clone(); 2];
+                        if value.is_some() {
+                            expected.extend(vec![result.clone(); 2]);
+                        }
+                        assert_eq!(keys, expected);
+                        assert_eq!(
+                            callbacks,
+                            value.map_or_else(Vec::new, |v| vec![(success, v); 2])
+                        );
+                        assert_eq!((score(game, "#calls"), score(game, "#trace")), (2, 12));
+                        assert_eq!(score(game, "#seen_a"), 91);
+                        assert_eq!(
+                            score(game, "#seen_b"),
+                            value.unwrap_or(91),
+                            "first source callback/store precedes second body"
+                        );
+                        assert_eq!(score(game, "#r"), value.unwrap_or(91));
+                        assert_eq!(
+                            score(game, "#s"),
+                            if value.is_some() {
+                                i32::from(success)
+                            } else {
+                                17
+                            }
+                        );
+                    }
+                    // Each actual actor owns its leaf store; shared ancestors still deliver oldest first.
+                    reset(game, lp);
+                    for n in [1, 2] {
+                        assert!(game.run_command(lp, &format!(
+                            "scoreboard players set @e[nbt={{UUID:[I;155,2,0,{n}]}},limit=1] h155c 91"
+                        )));
+                    }
+                    let (keys, callbacks) = capture(
+                        game,
+                        lp,
+                        "execute store result score #chain h155c as @e[type=pig,tag=h155c,sort=nearest,limit=2] store success score #chain h155c store result score @s h155c run function h155c:five",
+                    );
+                    assert_eq!(
+                        keys,
+                        vec![start.clone(), start.clone(), result.clone(), result.clone()]
+                    );
+                    assert_eq!(callbacks, vec![(true, 5); 2]);
+                    assert_eq!(
+                        score(game, "#chain"),
+                        1,
+                        "ancestor result then child success"
+                    );
+                    assert_eq!((score(game, "#calls"), score(game, "#trace")), (2, 12));
+                    for n in [1, 2] {
+                        let (_, callbacks) = capture(
+                            game,
+                            lp,
+                            &format!(
+                                "scoreboard players get @e[nbt={{UUID:[I;155,2,0,{n}]}},limit=1] h155c"
+                            ),
+                        );
+                        assert_eq!(
+                            callbacks,
+                            vec![(true, 5)],
+                            "actual actor's own result store"
+                        );
+                    }
+                    // These ineligible variants preserve the legacy path, not a Java-order parity claim.
+                    for line in [
+                        "execute as @e[type=pig,tag=h155c,sort=nearest,limit=2] if entity @s run function h155c:zero",
+                        "execute run execute as @e[type=pig,tag=h155c,sort=nearest,limit=2] run function h155c:zero",
+                        "execute as @e[type=pig,tag=h155c,sort=nearest,limit=2] run function h155c:macro {amount:1}",
+                    ] {
+                        reset(game, lp);
+                        let (keys, callbacks) = capture(game, lp, line);
+                        assert_eq!(
+                            keys,
+                            vec![start.clone(), result.clone(), start.clone(), result.clone()],
+                            "unchanged ineligible path"
+                        );
+                        assert_eq!(callbacks, vec![(true, 0); 2]);
+                    }
+                    reset(game, lp);
+                    let (keys, callbacks) = capture(
+                        game,
+                        lp,
+                        "execute as @e[type=pig,tag=h155c,sort=nearest,limit=2] run function #h155c:pair",
+                    );
+                    assert_eq!(
+                        keys,
+                        vec![
+                            "commands.function.scheduled.multiple".to_owned(),
+                            result.clone(),
+                            result.clone(),
+                            "commands.function.scheduled.multiple".to_owned(),
+                            result.clone(),
+                            result.clone()
+                        ]
+                    );
+                    assert_eq!(callbacks, vec![(true, 5); 2]);
+                    assert_eq!(score(game, "#calls"), 4);
+                    reset(game, lp);
+                    let source = Source {
+                        silent: true,
+                        ..game.player_source(lp)
+                    };
+                    let (keys, callbacks) = game
+                        .with_source(lp, source, |g, lp| {
+                            capture(g, lp, &format!("{prefix}function h155c:zero"))
+                        })
+                        .unwrap();
+                    assert!(keys.is_empty());
+                    assert_eq!(callbacks, vec![(true, 0); 2]);
+                    assert_eq!(score(game, "#trace"), 12);
+                    reset(game, lp);
+                    let (keys, callbacks) = capture(game, lp, &format!("{prefix}function h155c:missing"));
+                    assert!(keys.is_empty());
+                    assert_eq!(callbacks, vec![(false, 0); 2]);
+                    assert_eq!(score(game, "#calls"), 0);
+                    for line in [
+                        "function h155c:five",
+                        "execute as @e[type=pig,tag=h155c,sort=nearest,limit=1] run function h155c:five",
+                    ] {
+                        reset(game, lp);
+                        let (keys, callbacks) = capture(game, lp, line);
+                        assert_eq!(keys, vec![start.clone(), result.clone()]);
+                        assert_eq!(callbacks, vec![(true, 5)]);
+                    }
+                    reset(game, lp);
+                    let (keys, callbacks) = capture(game, lp, &format!("{prefix}function h155c:outer"));
+                    assert_eq!(
+                        keys,
+                        vec![start.clone(), start.clone(), result.clone(), result.clone()]
+                    );
+                    assert_eq!(callbacks, vec![(true, 5); 2]);
+                    assert_eq!((score(game, "#inner"), score(game, "#outer")), (2, 2));
+                    reset(game, lp);
+                    let (keys, callbacks) = capture(game, lp, "function h155c:nested");
+                    assert_eq!(keys, vec![start.clone(), result.clone()]);
                     assert_eq!(callbacks, vec![(true, 0)]);
-                    assert_eq!((score(game, "#early"), score(game, "#late")), (1, 0));
-                    assert_eq!(keys.iter().filter(|k| **k == start).count(), 2);
-                }
-                assert!(game.run_command("gamerule max_command_sequence_length 65536"));
-                reset(game);
-                let (keys, callbacks) = capture(game, &format!("{prefix}function h155c:five"));
-                assert_eq!(
-                    keys,
-                    vec![start.clone(), start.clone(), result.clone(), result.clone()]
-                );
-                assert_eq!(callbacks, vec![(true, 5); 2]);
-                assert_eq!(score(game, "#seen_b"), 5);
-            }
-            assert_eq!(game.world.game_time, clock);
-            assert_eq!(game.world.chunks.len(), chunks);
+                    assert_eq!(score(game, "#inner"), 2);
+                    reset(game, lp);
+                    let (_, callbacks) = capture(game, lp, &format!("{prefix}function h155c:early"));
+                    assert_eq!(callbacks, vec![(true, 0); 2]);
+                    assert_eq!((score(game, "#early"), score(game, "#late")), (2, 0));
+                    // These are preservation/cleanup controls, not a Java limit-parity claim.
+                    for budget in [1, 4] {
+                        reset(game, lp);
+                        assert!(
+                            game.run_command(lp, &format!("gamerule max_command_sequence_length {budget}"))
+                        );
+                        let (keys, callbacks) = capture(game, lp, &format!("{prefix}function h155c:early"));
+                        if budget == 1 {
+                            assert!(keys.is_empty() && callbacks.is_empty());
+                            assert_eq!(score(game, "#early"), 0);
+                        } else {
+                            assert_eq!(callbacks, vec![(true, 0)]);
+                            assert_eq!((score(game, "#early"), score(game, "#late")), (1, 0));
+                            assert_eq!(keys.iter().filter(|k| **k == start).count(), 2);
+                        }
+                        assert!(game.run_command(lp, "gamerule max_command_sequence_length 65536"));
+                        reset(game, lp);
+                        let (keys, callbacks) = capture(game, lp, &format!("{prefix}function h155c:five"));
+                        assert_eq!(
+                            keys,
+                            vec![start.clone(), start.clone(), result.clone(), result.clone()]
+                        );
+                        assert_eq!(callbacks, vec![(true, 5); 2]);
+                        assert_eq!(score(game, "#seen_b"), 5);
+                    }
+                    assert_eq!(game.level_data.game_time, clock);
+                    assert_eq!(lp.common.lv.world.chunks.len(), chunks);
+                })
+            });
         });
     }
 
@@ -2245,180 +2517,189 @@ mod tests {
         use sunrise_core::geometry::Vec3;
         use sunrise_sim::motion::PlayerMotion;
         with_game(|game| {
-            game.options.dedicated = None;
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(4.5, 202.0, 4.5)));
-            game.creative = true;
-            // Supply the synthetic chunk before forceload's synchronous load barrier.
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-            );
-            let scratch = tempfile::tempdir().unwrap();
-            game.server.world_root = scratch.path().join("h155-world");
-            let pack = game.server.world_root.join("datapacks/h155_unit");
-            let dir = pack.join("data/h155/function");
-            std::fs::create_dir_all(&dir).unwrap();
-            let format = sunrise_core::version::DATA_PACK_FORMAT;
-            std::fs::write(
-                pack.join("pack.mcmeta"),
-                serde_json::json!({"pack": {
-                    "description":"H155 actual Game regression", "pack_format":format.0,
-                    "min_format":[format.0,format.1], "max_format":[format.0,format.1]
-                }})
-                .to_string(),
-            )
-            .unwrap();
-            let body = "scoreboard players add #calls h155 1\nscoreboard players add @s h155 1\nscoreboard players operation #trace h155 *= #ten h155\nscoreboard players operation #trace h155 += @s h155_id\n";
-            for (name, tail) in [
-                ("zero", "return 0\n"),
-                ("five", "return 5\n"),
-                ("fail", "return fail\n"),
-                ("fallthrough", ""),
-            ] {
-                std::fs::write(
-                    dir.join(format!("{name}.mcfunction")),
-                    format!("{body}{tail}"),
-                )
-                .unwrap();
-            }
-            std::fs::write(
-                dir.join("admit.mcfunction"),
-                "scoreboard players add #pack h155 1\nreturn 1\n",
-            )
-            .unwrap();
-            game.reload_datapacks(false, &game.level.enabled_features.clone())
-                .unwrap();
-            game.build_registries();
-            game.set_allow_commands(true);
-            for name in ["zero", "five", "fail", "fallthrough", "admit"] {
-                assert!(
-                    game.server
-                        .fns
-                        .0
-                        .store
-                        .functions
-                        .contains_key(&format!("h155:{name}"))
-                );
-                assert!(
-                    game.ui
-                        .registries
-                        .functions
-                        .contains(&format!("h155:{name}"))
-                );
-            }
-            assert!(game.run_command("forceload add 0 0 15 15"));
-            assert!(game.world.loaded(4, 4));
-            assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
-            for (n, x) in [(1, 4.5), (2, 8.5)] {
-                assert!(game.run_command(&format!("summon pig {x} 200 4.5 {{UUID:[I;155,1,0,{n}],Tags:[\"h155u\"],NoAI:1b,NoGravity:1b,Silent:1b,PersistenceRequired:1b,Health:10f}}")));
-                assert!(game.run_command(&format!("execute if entity @e[type=pig,nbt={{UUID:[I;155,1,0,{n}],Health:10f,NoAI:1b,NoGravity:1b,Pos:[{x}d,200d,4.5d]}}]")));
-            }
-            assert!(game.run_command("scoreboard objectives add h155 dummy"));
-            assert!(game.run_command("scoreboard objectives add h155_id dummy"));
-            assert!(game.run_command("scoreboard players set #ten h155 10"));
-            assert!(game.run_command("scoreboard players set @s h155_id 3"));
-            let actor = |n| format!("@e[nbt={{UUID:[I;155,1,0,{n}]}},limit=1]");
-            for n in [1, 2] {
-                assert!(
-                    game.run_command(&format!("scoreboard players set {} h155_id {n}", actor(n)))
-                );
-            }
-            assert!(game.run_command("scoreboard players set #pack h155 0"));
-            assert!(game.run_command("function h155:admit"));
-            assert_eq!(game.score.board.score("#pack", "h155").unwrap().value, 1);
-            let clock = game.world.game_time;
-            let chunks = game.world.chunks.len();
-            let mut mismatches = Vec::new();
-            for (name, value, success) in [
-                ("zero", Some(0), true),
-                ("five", Some(5), true),
-                ("fail", Some(0), false),
-                ("fallthrough", None, false),
-            ] {
-                for route in ["direct", "one", "two", "nonfork"] {
-                    for holder in [
-                        "#calls".to_owned(),
-                        "#trace".to_owned(),
-                        "@s".to_owned(),
-                        actor(1),
-                        actor(2),
+            game.with_turn(|game, lp| {
+                game.options.dedicated = None;
+                let console_body = Box::new(PlayerMotion::new(
+                    game.motion,
+                    Vec3::new(4.5, 202.0, 4.5),
+                ));
+                game.with_console_body(lp, console_body, |game, lp| {
+                    lp.common.pl.creative = true;
+                    // Supply the synthetic chunk before forceload's synchronous load barrier.
+                    lp.common.lv.world.chunks.insert(
+                        (0, 0),
+                        std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+                    );
+                    let scratch = tempfile::tempdir().unwrap();
+                    let world = scratch.path().join("h155-world");
+                    std::fs::create_dir_all(&world).unwrap();
+                    game.server.session.install_fixture_root(world.clone());
+                    let pack = world.join("datapacks/h155_unit");
+                    let dir = pack.join("data/h155/function");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let format = sunrise_core::version::DATA_PACK_FORMAT;
+                    std::fs::write(
+                        pack.join("pack.mcmeta"),
+                        serde_json::json!({"pack": {
+                            "description":"H155 actual Game regression", "pack_format":format.0,
+                            "min_format":[format.0,format.1], "max_format":[format.0,format.1]
+                        }})
+                        .to_string(),
+                    )
+                    .unwrap();
+                    let body = "scoreboard players add #calls h155 1\nscoreboard players add @s h155 1\nscoreboard players operation #trace h155 *= #ten h155\nscoreboard players operation #trace h155 += @s h155_id\n";
+                    for (name, tail) in [
+                        ("zero", "return 0\n"),
+                        ("five", "return 5\n"),
+                        ("fail", "return fail\n"),
+                        ("fallthrough", ""),
                     ] {
+                        std::fs::write(
+                            dir.join(format!("{name}.mcfunction")),
+                            format!("{body}{tail}"),
+                        )
+                        .unwrap();
+                    }
+                    std::fs::write(
+                        dir.join("admit.mcfunction"),
+                        "scoreboard players add #pack h155 1\nreturn 1\n",
+                    )
+                    .unwrap();
+                    game.reload_datapacks(lp, false, &game.level.enabled_features.clone())
+                        .unwrap();
+                    game.build_registries();
+                    game.set_allow_commands(true);
+                    for name in ["zero", "five", "fail", "fallthrough", "admit"] {
                         assert!(
-                            game.run_command(&format!("scoreboard players set {holder} h155 0"))
+                            game.server
+                                .fns
+                                .0
+                                .store
+                                .functions
+                                .contains_key(&format!("h155:{name}"))
+                        );
+                        assert!(
+                            game.ui
+                                .registries
+                                .functions
+                                .contains(&format!("h155:{name}"))
                         );
                     }
-                    assert!(game.run_command("scoreboard players set #r h155 91"));
-                    assert!(game.run_command("scoreboard players set #s h155 17"));
-                    let middle = match route {
-                        "one" => "as @e[type=pig,tag=h155u,sort=nearest,limit=1] ",
-                        "two" => "as @e[type=pig,tag=h155u,sort=nearest,limit=2] ",
-                        "nonfork" => "positioned 4.5 202 4.5 ",
-                        _ => "",
-                    };
-                    game.server.chat_capture = Some(Vec::new());
+                    assert!(game.run_command(lp, "forceload add 0 0 15 15"));
+                    assert!(lp.common.lv.world.loaded(4, 4));
+                    assert!(game.run_command(lp, "fill 0 199 0 15 199 15 stone"));
+                    for (n, x) in [(1, 4.5), (2, 8.5)] {
+                        assert!(game.run_command(lp, &format!("summon pig {x} 200 4.5 {{UUID:[I;155,1,0,{n}],Tags:[\"h155u\"],NoAI:1b,NoGravity:1b,Silent:1b,PersistenceRequired:1b,Health:10f}}")));
+                        assert!(game.run_command(lp, &format!("execute if entity @e[type=pig,nbt={{UUID:[I;155,1,0,{n}],Health:10f,NoAI:1b,NoGravity:1b,Pos:[{x}d,200d,4.5d]}}]")));
+                    }
+                    assert!(game.run_command(lp, "scoreboard objectives add h155 dummy"));
+                    assert!(game.run_command(lp, "scoreboard objectives add h155_id dummy"));
+                    assert!(game.run_command(lp, "scoreboard players set #ten h155 10"));
+                    assert!(game.run_command(lp, "scoreboard players set @s h155_id 3"));
+                    let actor = |n| format!("@e[nbt={{UUID:[I;155,1,0,{n}]}},limit=1]");
+                    for n in [1, 2] {
+                        assert!(
+                            game.run_command(lp, &format!("scoreboard players set {} h155_id {n}", actor(n)))
+                        );
+                    }
+                    assert!(game.run_command(lp, "scoreboard players set #pack h155 0"));
+                    assert!(game.run_command(lp, "function h155:admit"));
+                    assert_eq!(game.score.board.score("#pack", "h155").unwrap().value, 1);
+                    let clock = game.level_data.game_time;
+                    let chunks = lp.common.lv.world.chunks.len();
+                    let mut mismatches = Vec::new();
+                    for (name, value, success) in [
+                        ("zero", Some(0), true),
+                        ("five", Some(5), true),
+                        ("fail", Some(0), false),
+                        ("fallthrough", None, false),
+                    ] {
+                        for route in ["direct", "one", "two", "nonfork"] {
+                            for holder in [
+                                "#calls".to_owned(),
+                                "#trace".to_owned(),
+                                "@s".to_owned(),
+                                actor(1),
+                                actor(2),
+                            ] {
+                                assert!(
+                                    game.run_command(lp, &format!("scoreboard players set {holder} h155 0"))
+                                );
+                            }
+                            assert!(game.run_command(lp, "scoreboard players set #r h155 91"));
+                            assert!(game.run_command(lp, "scoreboard players set #s h155 17"));
+                            let middle = match route {
+                                "one" => "as @e[type=pig,tag=h155u,sort=nearest,limit=1] ",
+                                "two" => "as @e[type=pig,tag=h155u,sort=nearest,limit=2] ",
+                                "nonfork" => "positioned 4.5 202 4.5 ",
+                                _ => "",
+                            };
+                            game.server.chat_capture = Some(Vec::new());
+                            game.server.cmds.0.results = Some(Vec::new());
+                            let accepted = game.run_command(lp, &format!("execute store result score #r h155 store success score #s h155 {middle}run function h155:{name}"));
+                            let messages = game.server.chat_capture.take().unwrap();
+                            let callbacks = game.server.cmds.0.results.take().unwrap();
+                            assert!(accepted, "actual registered function command");
+                            let count = if route == "two" { 2 } else { 1 };
+                            assert_eq!(
+                                game.score.board.score("#calls", "h155").unwrap().value,
+                                count
+                            );
+                            assert_eq!(
+                                game.score.board.score("#trace", "h155").unwrap().value,
+                                match route {
+                                    "two" => 12,
+                                    "one" => 1,
+                                    _ => 3,
+                                }
+                            );
+                            assert_eq!(
+                                callbacks,
+                                value.map_or_else(Vec::new, |v| vec![(success, v); count as usize])
+                            );
+                            assert_eq!(
+                                game.score.board.score("#r", "h155").unwrap().value,
+                                value.unwrap_or(91)
+                            );
+                            assert_eq!(
+                                game.score.board.score("#s", "h155").unwrap().value,
+                                if value.is_some() {
+                                    i32::from(success)
+                                } else {
+                                    17
+                                }
+                            );
+                            let keys: Vec<_> = messages
+                                .iter()
+                                .map(|m| m.translation_key().unwrap_or("literal").to_owned())
+                                .collect();
+                            let mut expected =
+                                vec!["commands.function.scheduled.single".to_owned(); count as usize];
+                            if value.is_some() {
+                                expected
+                                    .extend(vec!["commands.function.result".to_owned(); count as usize]);
+                            }
+                            if keys != expected {
+                                mismatches.push((name, route, keys, expected));
+                            }
+                        }
+                    }
+                    assert!(game.run_command(lp, "scoreboard players set #plain h155 0"));
                     game.server.cmds.0.results = Some(Vec::new());
-                    let accepted = game.run_command(&format!("execute store result score #r h155 store success score #s h155 {middle}run function h155:{name}"));
-                    let messages = game.server.chat_capture.take().unwrap();
-                    let callbacks = game.server.cmds.0.results.take().unwrap();
-                    assert!(accepted, "actual registered function command");
-                    let count = if route == "two" { 2 } else { 1 };
+                    assert!(game.run_command(lp, "execute as @e[type=pig,tag=h155u,sort=nearest,limit=2] run scoreboard players add #plain h155 1"));
                     assert_eq!(
-                        game.score.board.score("#calls", "h155").unwrap().value,
-                        count
+                        game.server.cmds.0.results.take().unwrap(),
+                        vec![(true, 1), (true, 2)]
                     );
-                    assert_eq!(
-                        game.score.board.score("#trace", "h155").unwrap().value,
-                        match route {
-                            "two" => 12,
-                            "one" => 1,
-                            _ => 3,
-                        }
+                    assert_eq!(game.score.board.score("#plain", "h155").unwrap().value, 2);
+                    assert_eq!(game.level_data.game_time, clock);
+                    assert_eq!(lp.common.lv.world.chunks.len(), chunks);
+                    assert!(
+                        mismatches.is_empty(),
+                        "actual fork function feedback order mismatches: {mismatches:?}"
                     );
-                    assert_eq!(
-                        callbacks,
-                        value.map_or_else(Vec::new, |v| vec![(success, v); count as usize])
-                    );
-                    assert_eq!(
-                        game.score.board.score("#r", "h155").unwrap().value,
-                        value.unwrap_or(91)
-                    );
-                    assert_eq!(
-                        game.score.board.score("#s", "h155").unwrap().value,
-                        if value.is_some() {
-                            i32::from(success)
-                        } else {
-                            17
-                        }
-                    );
-                    let keys: Vec<_> = messages
-                        .iter()
-                        .map(|m| m.translation_key().unwrap_or("literal").to_owned())
-                        .collect();
-                    let mut expected =
-                        vec!["commands.function.scheduled.single".to_owned(); count as usize];
-                    if value.is_some() {
-                        expected
-                            .extend(vec!["commands.function.result".to_owned(); count as usize]);
-                    }
-                    if keys != expected {
-                        mismatches.push((name, route, keys, expected));
-                    }
-                }
-            }
-            assert!(game.run_command("scoreboard players set #plain h155 0"));
-            game.server.cmds.0.results = Some(Vec::new());
-            assert!(game.run_command("execute as @e[type=pig,tag=h155u,sort=nearest,limit=2] run scoreboard players add #plain h155 1"));
-            assert_eq!(
-                game.server.cmds.0.results.take().unwrap(),
-                vec![(true, 1), (true, 2)]
-            );
-            assert_eq!(game.score.board.score("#plain", "h155").unwrap().value, 2);
-            assert_eq!(game.world.game_time, clock);
-            assert_eq!(game.world.chunks.len(), chunks);
-            assert!(
-                mismatches.is_empty(),
-                "actual fork function feedback order mismatches: {mismatches:?}"
-            );
+                })
+            });
         });
     }
 
@@ -2430,19 +2711,21 @@ mod tests {
 
         let mut ran = false;
         with_game(|game| {
-            ran = true;
-            let inner = Function {
-                id: "test:inner".into(),
-                lines: vec![FunctionLine::Command("return 1".into())],
-                parameters: vec![],
-            };
-            game.server.exec.0.functions.push("test:outer".into());
-            let source = game.server_source();
-            game.run_function(&inner, None, source.clone()).unwrap();
-            assert_eq!(game.server.exec.0.functions, ["test:outer"]);
-            game.server.exec.0.functions.clear();
-            game.run_function(&inner, None, source).unwrap();
-            assert!(game.server.exec.0.functions.is_empty());
+            game.with_turn(|game, lp| {
+                ran = true;
+                let inner = Function {
+                    id: "test:inner".into(),
+                    lines: vec![FunctionLine::Command("return 1".into())],
+                    parameters: vec![],
+                };
+                game.server.exec.0.functions.push("test:outer".into());
+                let source = game.server_source(lp);
+                game.run_function(lp, &inner, None, source.clone()).unwrap();
+                assert_eq!(game.server.exec.0.functions, ["test:outer"]);
+                game.server.exec.0.functions.clear();
+                game.run_function(lp, &inner, None, source).unwrap();
+                assert!(game.server.exec.0.functions.is_empty());
+            });
         });
         assert!(ran, "the prepared-resource fixture must run this case");
     }
@@ -2739,6 +3022,181 @@ mod tests {
         };
         assert_eq!(read("data_maps/item/p.json").unwrap(), b"{\"a\":1}");
         assert_eq!(read("worldgen/biome/p.json").unwrap(), b"{\"b\":2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mod's contributed pools and processor lists join the worldgen overrides below a world
+    /// pack's, and its `sunrise:add_to` files append to the base's entries instead of replacing them.
+    #[test]
+    fn contributed_template_pools_and_processor_lists_reach_the_worldgen_overrides() {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-contributed-pools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pack = dir.join("datapacks").join("pack");
+        std::fs::create_dir_all(pack.join("data/pkg/worldgen/template_pool/village")).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"description":"fixture"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pack.join("data/pkg/worldgen/template_pool/village/shared.json"),
+            r#"{"fallback":"minecraft:empty","elements":[],"from":"pack"}"#,
+        )
+        .unwrap();
+        let settings = serde_json::json!({"enabled": ["file/pack"], "disabled": []});
+        std::fs::write(dir.join("datapacks.json"), settings.to_string()).unwrap();
+        let stack = pack_stack(
+            &dir,
+            std::path::Path::new(""),
+            &Default::default(),
+            &Default::default(),
+            true,
+            &[],
+            &[],
+        );
+        let json = |from: &str| {
+            format!(r#"{{"fallback":"minecraft:empty","elements":[],"from":"{from}"}}"#)
+        };
+        let processors = |from: &str| format!(r#"{{"processors":[],"from":"{from}"}}"#);
+        let add_to = |target: &str, list: &str, priority: i64, entry: &str| {
+            format!(r#"{{"sunrise:add_to":["{target}"],"sunrise:priority":{priority},"{list}":["{entry}"]}}"#)
+                .into_bytes()
+        };
+        let data = stack.data_packs(vec![
+            (
+                "worldgen/template_pool/pkg:village/houses".to_owned(),
+                json("mod").into_bytes(),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/shared".to_owned(),
+                json("mod").into_bytes(),
+            ),
+            (
+                "worldgen/template_pool/minecraft:village/plains/houses".to_owned(),
+                json("mod").into_bytes(),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/broken".to_owned(),
+                b"{not json".to_vec(),
+            ),
+            (
+                "worldgen/processor_list/pkg:weathered".to_owned(),
+                processors("mod").into_bytes(),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/later_desert".to_owned(),
+                add_to("minecraft:village/desert/houses", "elements", 1000, "later"),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/earlier_desert".to_owned(),
+                add_to("minecraft:village/desert/houses", "elements", 5, "earlier"),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/other_mod".to_owned(),
+                add_to("othermod:houses", "elements", 1000, "ours"),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/over_pack".to_owned(),
+                add_to("pkg:village/shared", "elements", 1000, "extra"),
+            ),
+            (
+                "worldgen/processor_list/pkg:mossy".to_owned(),
+                add_to("minecraft:mossify_10_percent", "processors", 1000, "moss"),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/malformed".to_owned(),
+                br#"{"sunrise:add_to":5,"elements":[]}"#.to_vec(),
+            ),
+        ]);
+        let (overrides, warnings) = sunrise_level::datapack::worldgen_overrides(
+            &data,
+            &sunrise_world::conditions::LoadConditions::vanilla(),
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("village/malformed") && warnings[0].contains("sunrise:add_to"),
+            "{warnings:?}"
+        );
+        let entry = |bundle: &str, id: &str| {
+            overrides
+                .entries(bundle)
+                .find(|(entry, _)| *entry == id)
+                .map(|(_, text)| {
+                    serde_json::from_str::<serde_json::Value>(text).unwrap()["from"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+        };
+        assert_eq!(
+            entry("template_pools", "pkg:village/houses").as_deref(),
+            Some("mod")
+        );
+        assert_eq!(
+            entry("template_pools", "minecraft:village/plains/houses").as_deref(),
+            Some("mod")
+        );
+        assert_eq!(
+            entry("template_pools", "pkg:village/shared").as_deref(),
+            Some("pack")
+        );
+        assert_eq!(entry("template_pools", "pkg:village/broken"), None);
+        assert_eq!(
+            entry("processor_lists", "pkg:weathered").as_deref(),
+            Some("mod")
+        );
+        // The additions leave no entry of their own and reach the base's: vanilla's pool, another
+        // mod's, a pack's override and a processor list, lower priority first.
+        for id in ["later_desert", "over_pack", "other_mod"] {
+            assert_eq!(entry("template_pools", &format!("pkg:village/{id}")), None);
+        }
+        let base = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(id, text)| ((*id).to_owned(), (*text).to_owned()))
+                .collect()
+        };
+        let list = |merged: &std::collections::BTreeMap<String, String>, id: &str, key: &str| {
+            serde_json::from_str::<serde_json::Value>(&merged[id]).unwrap()[key].clone()
+        };
+        let pools = overrides.apply(
+            "template_pools",
+            base(&[
+                (
+                    "minecraft:village/desert/houses",
+                    r#"{"elements":["vanilla"]}"#,
+                ),
+                ("othermod:houses", r#"{"elements":["theirs"]}"#),
+            ]),
+        );
+        assert_eq!(
+            list(&pools, "minecraft:village/desert/houses", "elements"),
+            serde_json::json!(["vanilla", "earlier", "later"])
+        );
+        assert_eq!(
+            list(&pools, "othermod:houses", "elements"),
+            serde_json::json!(["theirs", "ours"])
+        );
+        assert_eq!(
+            list(&pools, "pkg:village/shared", "elements"),
+            serde_json::json!(["extra"])
+        );
+        assert_eq!(
+            list(&pools, "pkg:village/shared", "from"),
+            serde_json::json!("pack")
+        );
+        let lists = overrides.apply(
+            "processor_lists",
+            base(&[(
+                "minecraft:mossify_10_percent",
+                r#"{"processors":["vanilla"]}"#,
+            )]),
+        );
+        assert_eq!(
+            list(&lists, "minecraft:mossify_10_percent", "processors"),
+            serde_json::json!(["vanilla", "moss"])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

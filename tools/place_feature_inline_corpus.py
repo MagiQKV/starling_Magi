@@ -27,6 +27,64 @@ CASES = [
     ('unknown_name', 13, 6, 'minecraft:h170_missing_feature', None),
 ]
 
+# label, x, z, setup_block, feature, placed, probes (list of NBT paths, or None for non-entity)
+TEMPLATE_BLOCK_ENTITY_CASES = [
+    (
+        'template_idless_brushable', 1, 11, None,
+        '{type:"minecraft:template",templates:[{weight:1,data:{id:"minecraft:empty",rotations:["none"]}}],'
+        'processors:{processors:[{processor_type:"minecraft:rule",rules:[{'
+        'input_predicate:{predicate_type:"minecraft:block_match",block:"minecraft:air"},'
+        'location_predicate:{predicate_type:"minecraft:always_true"},'
+        'output_state:{id:"minecraft:suspicious_sand"},'
+        'block_entity_modifier:{type:"minecraft:append_static",'
+        'data:{LootTable:"minecraft:archaeology/desert_well"}}}]}]}}',
+        'minecraft:suspicious_sand', ('id', 'LootTable'),
+    ),
+    (
+        'template_foreign_id_brushable', 5, 11, None,
+        '{type:"minecraft:template",templates:[{weight:1,data:{id:"minecraft:empty",rotations:["none"]}}],'
+        'processors:{processors:[{processor_type:"minecraft:rule",rules:[{'
+        'input_predicate:{predicate_type:"minecraft:block_match",block:"minecraft:air"},'
+        'location_predicate:{predicate_type:"minecraft:always_true"},'
+        'output_state:{id:"minecraft:suspicious_sand"},'
+        'block_entity_modifier:{type:"minecraft:append_static",'
+        'data:{id:"minecraft:chest",LootTable:"minecraft:archaeology/desert_well"}}}]}]}}',
+        'minecraft:suspicious_sand', ('id', 'LootTable'),
+    ),
+    (
+        'template_foreign_id_non_entity', 9, 11, None,
+        '{type:"minecraft:template",templates:[{weight:1,data:{id:"minecraft:empty",rotations:["none"]}}],'
+        'processors:{processors:[{processor_type:"minecraft:rule",rules:[{'
+        'input_predicate:{predicate_type:"minecraft:block_match",block:"minecraft:air"},'
+        'location_predicate:{predicate_type:"minecraft:always_true"},'
+        'output_state:{id:"minecraft:stone"},'
+        'block_entity_modifier:{type:"minecraft:append_static",'
+        'data:{id:"minecraft:chest",LootTable:"minecraft:chests/igloo_chest"}}}]}]}}',
+        'minecraft:stone', None,
+    ),
+    (
+        'template_foreign_id_copper_chest', 13, 11, None,
+        '{type:"minecraft:template",templates:[{weight:1,data:{id:"minecraft:empty",rotations:["none"]}}],'
+        'processors:{processors:[{processor_type:"minecraft:rule",rules:[{'
+        'input_predicate:{predicate_type:"minecraft:block_match",block:"minecraft:air"},'
+        'location_predicate:{predicate_type:"minecraft:always_true"},'
+        'output_state:{id:"minecraft:copper_chest"},'
+        'block_entity_modifier:{type:"minecraft:append_static",'
+        'data:{id:"minecraft:brushable_block",LootTable:"minecraft:chests/igloo_chest"}}}]}]}}',
+        'minecraft:copper_chest', ('id', 'LootTable'),
+    ),
+    (
+        'template_nbtfree_over_sculk', 1, 14, 'minecraft:sculk_sensor',
+        '{type:"minecraft:template",templates:[{weight:1,data:{id:"minecraft:empty",rotations:["none"]}}],'
+        'processors:{processors:[{processor_type:"minecraft:rule",rules:[{'
+        'input_predicate:{predicate_type:"minecraft:block_match",block:"minecraft:air"},'
+        'location_predicate:{predicate_type:"minecraft:always_true"},'
+        'output_state:{id:"minecraft:suspicious_sand"},'
+        'block_entity_modifier:{type:"minecraft:passthrough"}}]}]}}',
+        'minecraft:suspicious_sand', ('id',),
+    ),
+]
+
 
 def place_feature_inline(full=False):
     ops = []
@@ -76,7 +134,22 @@ def place_feature_inline(full=False):
             admission=False)
         for dy in (1, 2):
             cmd(f'/execute if block {x} {Y + dy} {z} air', f'{label}-above-{dy}', admission=False)
+    for label, x, z, setup_block, feature, placed, probes in TEMPLATE_BLOCK_ENTITY_CASES:
+        if setup_block:
+            cmd(f'/setblock {x} {Y} {z} {setup_block}', label + '-setup', 1)
+            cmd(f'/data get block {x} {Y} {z} id', label + '-setup-id', admission=False)
+        cmd(f'/place feature {feature} {x} {Y} {z}', label + '-place', admission=False)
+        cmd(f'/execute if block {x} {Y} {z} {placed}', label + '-placed', admission=False)
+        if probes is None:
+            cmd(f'/data get block {x} {Y} {z}', label + '-no-entity', admission=False)
+        else:
+            for field in probes:
+                cmd(f'/data get block {x} {Y} {z} {field}', f'{label}-{field}', admission=False)
     cmd('/execute store result score now h170 run time query gametime', 'clock-now', diagnostic=True)
     cmd('/scoreboard players operation now h170 -= start h170', 'clock-delta-op', 0)
     cmd('/scoreboard players get now h170', 'clock-delta', 0)
+    # Step one tick so deferred sculk cleanup runs, then re-probe the replaced brushable entity.
+    cmd('/tick step 1', 'template-sculk-step', admission=False)
+    ops.append({'op': 'tick', 'n': 2})
+    cmd(f'/data get block 1 {Y} 14 id', 'template_nbtfree_over_sculk-after-tick-id', admission=False)
     return ops

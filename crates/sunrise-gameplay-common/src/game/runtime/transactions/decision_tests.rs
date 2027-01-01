@@ -11,7 +11,13 @@ fn run(
     decide: impl FnOnce(&MenuState) -> Plan,
     fire: impl FnOnce(&mut Harness) -> Reply,
 ) -> Result<Outcome, Admission> {
-    super::run(host, menu, |_, state| decide(state), fire)
+    super::run(
+        &mut (),
+        host,
+        menu,
+        |_, state| decide(state),
+        |host, _| fire(host),
+    )
 }
 
 // Observable root-publication labels, independent of the plan representation.
@@ -31,7 +37,7 @@ fn dropped() -> Effect {
 }
 fn cost(amount: u32) -> Effect {
     Effect::Effect(super::super::DeferredEffect::CustomStat {
-        player: 1,
+        player: sunrise_sim::lan::PlayerKey::CONSOLE,
         key: "minecraft:interact_with_anvil",
         amount: amount as i32,
     })
@@ -77,8 +83,16 @@ impl Harness {
             identity: Identity {
                 side: Side::Server,
                 world,
-                actor: EntityRef::new(world, 1),
-                target: EntityRef::new(world, 2),
+                actor: EntityRef::new(
+                    world,
+                    mod_api::EntityId::new(1).unwrap(),
+                    mod_api::Incarnation::ENTITY,
+                ),
+                target: EntityRef::new(
+                    world,
+                    mod_api::EntityId::new(2).unwrap(),
+                    mod_api::Incarnation::ENTITY,
+                ),
             },
             actor: Residence::Found,
             target: Residence::Found,
@@ -132,10 +146,11 @@ impl Harness {
 }
 
 impl ActionHost for Harness {
+    type Turn = ();
     fn identity(&self) -> Identity {
         self.identity
     }
-    fn residence(&self, holder: EntityRef) -> Residence {
+    fn residence(&self, _lp: &(), holder: EntityRef) -> Residence {
         if holder == self.identity.actor {
             self.actor
         } else {
@@ -150,7 +165,7 @@ impl ActionHost for Harness {
             .iter()
             .any(|f| f.action.as_ref().is_some_and(|a| a.menu == menu))
     }
-    fn open_action(&mut self, menu: MenuId) -> TransactionFrame {
+    fn open_action(&mut self, _lp: &mut (), menu: MenuId) -> TransactionFrame {
         self.open(Some(menu))
     }
     fn action_is_current(&self, savepoint: TransactionFrame, menu: MenuId) -> bool {
@@ -158,7 +173,7 @@ impl ActionHost for Harness {
             .last()
             .is_some_and(|f| f.id == savepoint && f.action.as_ref().is_some_and(|a| a.menu == menu))
     }
-    fn close_action(&mut self, savepoint: TransactionFrame, commit: bool) {
+    fn close_action(&mut self, _lp: &mut (), savepoint: TransactionFrame, commit: bool) {
         let at = self.frames.iter().position(|f| f.id == savepoint).unwrap();
         while self.frames.len() > at + 1 {
             self.close(false);
@@ -402,7 +417,7 @@ fn reentrant_same_menu_admission_busy_zero_inner_tokens() {
 }
 
 fn token(host: &mut Harness, menu: &Menu, plan: Plan) -> Decision {
-    let savepoint = host.open_action(menu.id);
+    let savepoint = host.open_action(&mut (), menu.id);
     let inner = menu.inner.borrow();
     Decision(Proposed {
         identity: host.identity,
@@ -423,7 +438,10 @@ fn single_apply_writes_once_publishes_once() {
     let (mut host, menu) = fixture();
     let decision = token(&mut host, &menu, menu.read(placement));
     let epoch = menu.inner.borrow().epoch;
-    assert_eq!(apply(&mut host, decision, Reply::Allow), Outcome::Applied);
+    assert_eq!(
+        apply(&mut (), &mut host, decision, Reply::Allow),
+        Outcome::Applied
+    );
     // Placement is two writes (cursor, slot), each advancing the epoch once.
     assert_eq!(menu.inner.borrow().epoch.0, epoch.0 + 2);
     assert_eq!(host.applies, 1);
@@ -444,7 +462,7 @@ fn every_refused_outcome_consumes_token_without_writes() {
         let decision = token(&mut host, &menu, menu.read(placement));
         menu.edit(&mut host, |s| s.cursor = stack("minecraft:stone", 4));
         let epoch = menu.inner.borrow().epoch;
-        assert_ne!(apply(&mut host, decision, reply), Outcome::Applied);
+        assert_ne!(apply(&mut (), &mut host, decision, reply), Outcome::Applied);
         assert_eq!(menu.inner.borrow().epoch, epoch);
         host.close(false);
         assert_eq!(menu.read(Clone::clone), state());
@@ -523,7 +541,7 @@ fn save_during_action_savepoint_refused() {
     assert_eq!(
         host.place(&menu, |_| {
             // Production save admission uses this exact process-wide signal.
-            assert!(!sunrise_sim::join_seq::visibility::passes_settled());
+            assert!(!crate::game::transactions::save_gate_settled());
             Reply::Allow
         }),
         Outcome::Applied
@@ -535,6 +553,7 @@ fn save_during_action_savepoint_refused() {
 fn no_subscriber_zero_decision_allocations_same_baseline_effect_order() {
     let (mut host, menu) = fixture();
     let outcome = route(
+        &mut (),
         false,
         &mut host,
         &menu,
@@ -548,7 +567,7 @@ fn no_subscriber_zero_decision_allocations_same_baseline_effect_order() {
             Outcome::Applied
         },
         |_, _| panic!("allocated subscribed plan"),
-        |_| panic!("dispatch"),
+        |_, _| panic!("dispatch"),
     );
     assert_eq!(outcome, Ok(Outcome::Applied));
     assert_eq!((host.decisions, host.dispatches), (0, 0));
@@ -749,10 +768,10 @@ fn token_from_another_session_invalid_input_zero_mutations() {
     let (mut first, menu) = fixture();
     let decision = token(&mut first, &menu, menu.read(placement));
     let mut other = Harness::new();
-    other.open_action(menu.id);
+    other.open_action(&mut (), menu.id);
     let epoch = menu.inner.borrow().epoch;
     assert_eq!(
-        apply(&mut other, decision, Reply::Allow),
+        apply(&mut (), &mut other, decision, Reply::Allow),
         Outcome::InvalidInput(InvalidReason::ForeignSavepoint)
     );
     assert_eq!(menu.inner.borrow().epoch, epoch);

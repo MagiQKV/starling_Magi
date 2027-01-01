@@ -173,7 +173,9 @@ impl World {
 
     /// Update the neighbouring missing columns for a new section-status snapshot.
     pub fn publish_light_border(&mut self, key: (i32, i32), before: SectionMask) {
-        self.border.remove(&key);
+        if self.border.remove(&key).is_some() {
+            self.chunks.bump_content_revision();
+        }
         self.publish_light_support(key, before, self.chunks[&key].light_support);
     }
 
@@ -186,6 +188,7 @@ impl World {
         if current == before {
             return;
         }
+        self.chunks.bump_content_revision();
         self.publish_saved_neighbour_support(key, current & !before);
         self.expire_saved_neighbour_support(key, before & !current);
         for near in neighbours(key).filter(|near| self.chunks.resident_get(near).is_none()) {
@@ -266,10 +269,14 @@ impl World {
                 })
             })
             .collect();
-        if kept.is_empty() {
-            self.border.remove(&key);
+        let changed = if kept.is_empty() {
+            self.border.remove(&key).is_some()
         } else {
             self.border.insert(key, Border(kept));
+            true
+        };
+        if changed {
+            self.chunks.bump_content_revision();
         }
         self.prune_border_neighbours(key);
     }
@@ -281,9 +288,12 @@ impl World {
             }
             let supported = self.border_support(near, None);
             let border = self.border.get_mut(&near).expect("border exists");
+            let held = border.0.len();
             border.0.retain(|layer| supported.contains(layer.section));
-            if border.0.is_empty() {
-                self.border.remove(&near);
+            let pruned = border.0.len() != held;
+            let removed = border.0.is_empty() && self.border.remove(&near).is_some();
+            if pruned || removed {
+                self.chunks.bump_content_revision();
             }
         }
     }

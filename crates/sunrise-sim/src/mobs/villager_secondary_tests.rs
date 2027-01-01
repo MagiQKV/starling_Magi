@@ -1,4 +1,6 @@
 use super::*;
+use crate::mobs::TestMob;
+use crate::store::base::EntityBase;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -8,7 +10,7 @@ fn fixture(
     blocks: &[([i32; 3], &str)],
     profession: u8,
     entries: &[&str],
-    run: impl FnOnce(&mut Mob, &MobWorld<'_>),
+    run: impl FnOnce(&mut Mob, &EntityBase, &MobWorld<'_>),
 ) {
     let root = std::env::var_os("SUNRISE_TEST_RESOURCES").expect("prepared resources");
     assert!(super::super::super::world::with_resource_test_world(
@@ -31,14 +33,14 @@ fn fixture(
             }
         },
         |w, types| {
-            let mut m = Mob::new(
+            let mut m = TestMob::new(
                 1,
                 Arc::new(types.types["minecraft:villager"].clone()),
                 Vec3::new(0.0, 64.0, 0.0),
                 0.0,
             );
             super::super::super::villager::set_profession(
-                &mut m,
+                &mut m.mob,
                 crate::mobs::villager::profession_table(),
                 usize::from(profession),
             );
@@ -61,7 +63,7 @@ fn fixture(
             let mut view = w.clone();
             view.block_tags = &tags;
             SCAN_READS.with(|reads| reads.set(0));
-            run(&mut m, &view);
+            run(&mut m.mob, &m.base, &view);
         }
     ));
 }
@@ -77,7 +79,7 @@ fn farmer_without_entries_matches_vanilla() {
         ],
         5,
         &[],
-        |m, w| {
+        |m, base, w| {
             // Independent copy of the original vanilla-only predicate and traversal.
             let mut vanilla = Vec::new();
             for x in -4..=4 {
@@ -90,7 +92,7 @@ fn farmer_without_entries_matches_vanilla() {
                     }
                 }
             }
-            sense_secondary(m, w);
+            sense_secondary(m, base, w);
             let actual = mem(m).secondary_job_site.value().unwrap();
             assert_eq!(actual, vec![[-4, 62, 4], [1, 63, 0]]);
             assert_eq!(actual, vanilla);
@@ -108,8 +110,8 @@ fn farmer_tag_adds_to_farmland() {
         ],
         5,
         &["minecraft:soul_sand"],
-        |m, w| {
-            sense_secondary(m, w);
+        |m, base, w| {
+            sense_secondary(m, base, w);
             assert_eq!(
                 mem(m).secondary_job_site.value(),
                 Some(vec![[0, 63, 1], [1, 63, 0]])
@@ -125,8 +127,8 @@ fn fisherman_with_entries_runs_the_same_sensor() {
         &[([1, 64, 1], "minecraft:water_cauldron")],
         6,
         &["minecraft:water_cauldron"],
-        |m, w| {
-            sense_secondary(m, w);
+        |m, base, w| {
+            sense_secondary(m, base, w);
             assert_eq!(mem(m).secondary_job_site.value(), Some(vec![[1, 64, 1]]));
             assert_eq!(SCAN_READS.with(|reads| reads.get()), 405);
         },
@@ -140,8 +142,8 @@ fn profession_without_entries_skips_the_scan() {
         &[([1, 64, 1], "minecraft:water_cauldron")],
         6,
         &[],
-        |m, w| {
-            sense_secondary(m, w);
+        |m, base, w| {
+            sense_secondary(m, base, w);
             assert_eq!(SCAN_READS.with(|reads| reads.get()), 0);
             assert_eq!(mem(m).secondary_job_site.value(), None);
             assert_eq!(
@@ -163,8 +165,8 @@ fn scan_bounds_are_inclusive() {
         ],
         6,
         &["minecraft:soul_sand"],
-        |m, w| {
-            sense_secondary(m, w);
+        |m, base, w| {
+            sense_secondary(m, base, w);
             assert_eq!(mem(m).secondary_job_site.value(), Some(vec![[-4, 62, 4]]));
         },
     );
@@ -180,7 +182,7 @@ fn custom_profession_detects_declared_secondary_sites() {
         ],
         0,
         &[],
-        |mob, world| {
+        |mob, base, world| {
             let id = |s| mod_api::Identifier::parse(s).unwrap();
             let definition = mod_api::ProfessionDefinition {
                 key: mod_api::ProfessionKey(id("test:engineer")),
@@ -200,7 +202,7 @@ fn custom_profession_detects_declared_secondary_sites() {
             let mut view = world.clone();
             view.professions = &table;
             crate::mobs::villager::set_profession(mob, &table, 15);
-            sense_secondary(mob, &view);
+            sense_secondary(mob, base, &view);
             assert_eq!(
                 mem(mob).secondary_job_site.value().unwrap(),
                 vec![[1, 63, 0]]

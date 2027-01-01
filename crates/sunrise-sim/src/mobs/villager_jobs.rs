@@ -210,7 +210,7 @@ pub(super) fn assign_profession(m: &mut Mob, cx: &mut Bx, r: &mut bool) -> bool 
     let Some(p) = mem(m).potential_job_site.value() else {
         return false;
     };
-    if !closer_to_center(p, m.core.position, 2.0) {
+    if !closer_to_center(p, cx.base.position(), 2.0) {
         return false;
     }
     let mm = mem(m);
@@ -236,7 +236,7 @@ pub(super) fn validate_poi(
     running: &mut bool,
 ) -> bool {
     let Some(p) = which.get(m) else { return false };
-    if !closer_to_center(p, m.core.position, 16.0) {
+    if !closer_to_center(p, cx.base.position(), 16.0) {
         return false;
     }
     if !poi_exists(m, cx.w, p, filter) {

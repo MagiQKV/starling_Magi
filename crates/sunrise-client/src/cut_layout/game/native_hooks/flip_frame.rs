@@ -45,34 +45,37 @@ mod tests {
         let mods = vec![ModEntry::new("moments", Box::new(Moments(heard.clone())))];
         mod_platform::testing::with_mods(mods.into(), || {
             with_client_game(|game| {
-                let _event_loop = frame_scene(game);
-                let elapsed = Duration::from_millis(16);
-                let frame = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
-                             shown,
-                             moments: &[&str]| {
-                    game.extras_frame(elapsed);
-                    assert_eq!(game.render_and_flip(elapsed).unwrap(), shown);
-                    assert_eq!(*heard.lock().unwrap(), moments);
-                    heard.lock().unwrap().clear();
-                };
+                game.with_here(|game, lp| {
+                    let _event_loop = frame_scene(game, lp);
+                    let elapsed = Duration::from_millis(16);
+                    let frame = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                                 lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                                 shown,
+                                 moments: &[&str]| {
+                        game.extras_frame(lp, elapsed);
+                        assert_eq!(game.render_and_flip(lp, elapsed).unwrap(), shown);
+                        assert_eq!(*heard.lock().unwrap(), moments);
+                        heard.lock().unwrap().clear();
+                    };
 
-                frame(game, true, &["pre", "post", "flip"]);
+                    frame(game, lp, true, &["pre", "post", "flip"]);
 
-                let saves = tempfile::tempdir().unwrap();
-                let title = game.new_title(saves.path().to_path_buf());
-                *game.test_title_mut() = Some(title);
-                game.render_with(|_, frame| {
-                    assert!(frame.title);
-                    Ok(false)
-                })
-                .unwrap();
-                frame(game, true, &["pre", "post", "flip"]);
+                    let saves = tempfile::tempdir().unwrap();
+                    let title = game.new_title(saves.path().to_path_buf());
+                    *game.test_title_mut() = Some(title);
+                    game.render_with(lp, |_, frame| {
+                        assert!(frame.title);
+                        Ok(false)
+                    })
+                    .unwrap();
+                    frame(game, lp, true, &["pre", "post", "flip"]);
 
-                // A minimized window: the frame is prepared, never drawn.
-                game.test_renderer_mut().as_mut().unwrap().suspended = true;
-                frame(game, false, &["pre", "post"]);
-                *game.test_title_mut() = None;
-                frame(game, false, &["pre", "post"]);
+                    // A minimized window: the frame is prepared, never drawn.
+                    game.test_renderer_mut().as_mut().unwrap().suspended = true;
+                    frame(game, lp, false, &["pre", "post"]);
+                    *game.test_title_mut() = None;
+                    frame(game, lp, false, &["pre", "post"]);
+                });
             });
         });
     }

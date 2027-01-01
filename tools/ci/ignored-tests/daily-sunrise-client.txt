@@ -15,6 +15,8 @@ sunrise-client cut_layout::game::server_side::container_loot::tests::random_sele
 sunrise-client cut_layout::game::server_side::container_loot::tests::seeds_and_fill_listeners lib daily child-process
 sunrise-client cut_layout::game::server_side::container_loot::tests::transfers_between_containers lib daily child-process
 sunrise-client cut_layout::game::crafting_recipe_kind_tests::registered_crafting_remainder_drops_through_server_item_toss lib daily resources
+sunrise-client cut_layout::game::server_side::crafting_recipe_kind_tests_server::special_mod_crafting_recipe_is_unknown_to_recipe_command lib daily resources
+sunrise-client cut_layout::game::server_side::crafting_recipe_kind_tests_server::special_mod_machine_recipe_is_skipped_by_recipe_command_and_pickup_awards lib daily resources
 sunrise-client cut_layout::game::server_side::crafting_recipe_kind_tests_server::unregistered_serializer_failed_reload_preserves_previous_recipes lib daily resources
 sunrise-gameplay game::server_side::dedicated::tests::console_logging_survives_closed_stdout lib daily child-process
 sunrise-client cut_layout::game::server_side::dispenser::decision_tests::crown_is_prepared_once_for_three_and_eight_dispenser_candidates lib daily resources
@@ -220,7 +222,7 @@ sunrise-gameplay game::server_side::transaction_entities_tests::a_spawn_a_join_l
 sunrise-gameplay game::server_side::transaction_entities_tests::a_spawn_joins_at_the_root_commit lib daily child-process
 sunrise-gameplay game::server_side::transaction_entities_tests::a_spawn_then_abort_leaves_no_entity_map_or_hook lib daily child-process
 sunrise-gameplay game::server_side::transaction_entities_tests::a_spawned_then_removed_entity_never_joins_or_leaves lib daily child-process
-sunrise-gameplay game::server_side::transaction_entities_tests::a_transaction_covers_its_own_level_and_another_levels_spawn_is_told_at_once lib daily child-process
+sunrise-gameplay game::server_side::transaction_entities_tests::a_transaction_covers_another_levels_spawns_and_undoes_them_on_abort lib daily child-process
 sunrise-gameplay game::server_side::transaction_entities_tests::a_traveller_arriving_inside_an_aborted_action_stays lib daily child-process
 sunrise-gameplay game::server_side::transaction_entities_tests::an_aborted_spawn_is_in_no_tracking_pass lib daily child-process
 sunrise-gameplay game::server_side::transaction_entities_tests::an_aborted_spawn_puts_back_the_raw_record_it_wrote_over lib daily child-process
@@ -232,7 +234,6 @@ sunrise-gameplay game::server_side::transaction_entities_tests::ids_never_go_bac
 sunrise-gameplay game::server_side::transaction_entities_tests::late_id_kinds_spawned_then_aborted_are_removed lib daily child-process
 sunrise-gameplay game::server_side::transaction_entities_tests::outside_a_transaction_joins_and_leaves_are_told_at_the_call lib daily child-process
 sunrise-client cut_layout::game::client_side::viewed_worlds::switch::tests::a_level_opened_after_login_is_forgotten_once_left lib daily resources
-sunrise-client cut_layout::game::server_side::visibility_unwind_tests::visibility_listener_unwind_does_not_block_an_outside_save lib daily child-process
 sunrise-client cut_layout::game::server_side::wake_time::tests::a_later_listener_reads_and_replaces_the_earlier_adjustment lib daily resources
 sunrise-client cut_layout::game::server_side::wind::wind_charged_tests::a_mobs_burst_leaves_vehicles_alone_with_mob_griefing_off lib daily game-boot
 sunrise-client cut_layout::game::client_side::wind_client::wind_charged_tests::a_silent_wind_charge_bursts_without_a_sound lib daily game-boot

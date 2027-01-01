@@ -265,6 +265,38 @@ fn a_local_content_package_satisfies_a_required_edge_without_the_registry() {
 }
 
 #[test]
+fn a_staged_content_library_carries_the_sdk_game_line_and_another_line_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("content");
+    std::fs::create_dir(&dir).unwrap();
+    let toml = dir.join(sunrise_mod_package::manifest::MANIFEST);
+    let text =
+        "id='content'\nname='Content'\nversion='1.0.0'\napi='0.2'\ncapabilities=['registries']\n";
+    std::fs::write(&toml, text).unwrap();
+    let into = root.path().join("staged.smod");
+    let package = Package::read(&dir).unwrap();
+    stage_content(&package, &dir, &into, "26.4").unwrap();
+    let staged = Package::read_for_line(&into, "26.4").unwrap();
+    assert_eq!(staged.manifest.game.as_deref(), Some("26.4"));
+
+    // An archive made for another line, and an untagged one off 26.3, are refused.
+    let other = root.path().join("other.smod");
+    let error = stage_content(&staged, &into, &other, "26.3").unwrap_err();
+    assert!(error.contains("26.4") && error.contains("26.3"), "{error}");
+    let untagged = root.path().join("untagged.smod");
+    std::fs::write(&untagged, Package::pack_directory(&dir).unwrap()).unwrap();
+    let package = Package::read(&untagged).unwrap();
+    assert!(stage_content(&package, &untagged, &other, "26.4").is_err());
+    assert!(!other.exists());
+
+    // So is a folder that declares another line.
+    std::fs::write(&toml, format!("{text}game='26.3'\n")).unwrap();
+    let package = Package::read(&dir).unwrap();
+    assert!(stage_content(&package, &dir, &other, "26.4").is_err());
+    assert!(!other.exists());
+}
+
+#[test]
 fn required_edges_reach_through_registry_libraries_and_optional_edges_add_nothing() {
     let addon = manifest(
         "addon",

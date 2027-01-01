@@ -41,15 +41,15 @@ WitherMobEffect.shouldApplyEffectTickThisTick	port	crates/sunrise-level/src/effe
 AbstractInterpolationHandler.adjustInterpolationPosition	skip:other		Sunrise moves a remote entity only through SteppedInterpolation, so there is no client-side move to add to the target
 AbstractInterpolationHandler.adjustInterpolationTargetFromDeltas	skip:other		same: the entity never drifts from where the interpolation put it (see SteppedInterpolation::interpolate)
 AbstractInterpolationHandler.setLastPositionAndRotation	skip:other		only feeds the delta adjustments above; Sunrise's own last is the start of the step
-AgeableMob.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	the baby flag (baby_index) and AGE_LOCKED after it; a kind outside baby_index (sulfur cube, nautilus, happy ghast) sends neither
+AgeableMob.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, AgeableMobC)
 AgeableMob.getAge	inline	crates/sunrise-client-gameplay/src/game/network/remote_mob_data.rs::apply	m.extra.age on the host; a remote client only learns baby or not (-1 or 0)
 AgeableMob.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	modeled Age, ForcedAge and AgeLocked for baby-capable creatures; zombie nautiluses omit ignored raw age keys
 AgeableMob.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	Age/ForcedAge through NumericTag.intValue; AgeLocked unchanged
 AgeableMob.canBeABaby	port	crates/sunrise-sim/src/mobs/species.rs::can_be_a_baby	false for the frog, parrot, zombie nautilus, camel husk, slime and magma cube, true for the rest of the ageable tree and for the zombie/piglin/zoglin synced flag
 AgeableMob.isBaby	port	crates/sunrise-sim/src/mobs/living.rs::Mob::is_baby	canBeABaby && getAge() < 0: a negative Age alone is not a baby, so the box, voice, breeding, growth and loot stay an adult's
-AgeableMob.canAgeUp	port	crates/sunrise-sim/src/mobs/ai.rs::can_age_up	isBaby && !isAgeLocked: the growing branch of Animal.mobInteract and of the feeding paths, and the age step
+AgeableMob.canAgeUp	port	crates/sunrise-sim/src/mobs/ai/social.rs::can_age_up	isBaby && !isAgeLocked: the growing branch of Animal.mobInteract and of the feeding paths, and the age step
 AnimationState.getTimeInMillis	port	crates/sunrise-sim/src/mobs/keyframes.rs::AnimationState::millis
-AreaEffectCloud.defineSynchedData	port	crates/sunrise-gameplay/src/game/network/lan_entities.rs::Game::lan_projectile_states	radius, waiting and particle for dragon breath and lingering clouds; read back in remote_arrows.rs::remote_projectile_data
+AreaEffectCloud.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, AreaEffectCloudC)
 AreaEffectCloud.setRadius	inline	crates/sunrise-gameplay/src/game/items/potions_server.rs::Game::tick_potion_cloud	loaded radius and nonzero per-tick/per-use changes clamp to 0..32
 AreaEffectCloud.refreshDimensions	inline	crates/sunrise-gameplay/src/game/items/potions_server.rs::Game::tick_potion_cloud	the affected box is rebuilt from the radius every check
 AreaEffectCloud.readAdditionalSaveData	port	crates/sunrise-gameplay/src/game/items/potions_server.rs::Game::load_potion_cloud	loads potion contents and optional custom particle alongside the radius, timers and use settings; owner resolution remains unmodeled
@@ -57,7 +57,7 @@ AreaEffectCloud.addAdditionalSaveData	port	crates/sunrise-gameplay-common/src/ga
 AreaEffectCloud.get	skip:other		entity data component accessor for predicates and /data; Sunrise keeps the cloud's potion in PotionCloud
 AreaEffectCloud.applyImplicitComponents	inline	crates/sunrise-gameplay/src/game/items/potions_server.rs::Game::splash	the lingering branch takes the thrown stack's potion contents and duration scale
 AreaEffectCloud.applyImplicitComponent	inline	crates/sunrise-gameplay/src/game/items/potions_server.rs::Game::splash	same: potion contents and duration scale
-Avatar.defineSynchedData	port	crates/sunrise-sim/src/lan/hub.rs::Hub::player_state	entry 15 (main arm) is paired when left and resets to right on a tracked change; entry 16 carries skin parts
+Avatar.defineSynchedData	port	crates/sunrise-sim/src/lan/player_body.rs::sync_live_metadata	entry 15 (main arm) and entry 16 (skin parts) are stored with the other live slots of the player
 Avatar.isModelPartShown	port	crates/sunrise-client-gameplay/src/game/network/remote/status_client.rs::Game::update_remote_skins	the Skin Customization cape option reaches the drawn player
 Bucketable.loadDefaultDataFromBucketTag	port	crates/sunrise-sim/src/entity_nbt.rs::apply_item_components	NoAI, Silent, NoGravity, Glowing, Invulnerable, PersistenceRequired and Health, read from the bucket's entity data
 ContainerUser.getLivingEntity	skip:java		interface cast; every container user here is the player
@@ -68,37 +68,37 @@ ConversionType.convertCommon	port	crates/sunrise-gameplay/src/game/mobs/zombie_v
 ConversionType.copyComponent	inline	crates/sunrise-gameplay/src/game/mobs/zombie_villagers.rs::carry_over	gap: minor: the custom name is kept by carry_over and convert_mob, custom data is not
 Crackiness.byFraction	port	crates/sunrise-sim/src/mobs/golem.rs::crackiness	iron golem thresholds 0.75, 0.5, 0.25; wolf armor 0.95, 0.69, 0.32 are in mobs/render.rs::layers and mobs.rs::Mob::hurt_wolf_armor
 Crackiness.byDamage	inline	crates/sunrise-client/src/mobs/render.rs::layers	wolf armor: durability left over max picks the crack texture; a golem uses its health instead
-Display.onSyncedDataUpdated	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::metadata	gap: minor: text displays a remote server sends only; start delay, duration and render state flags are tracked
-Display.createTransformation	port	crates/sunrise-client/src/text_display.rs::TextDisplayData::matrix	translation, left rotation, scale, right rotation plus the billboard turn
-Display.tick	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::tick	start tick, interpolation duration and render state refresh; text displays only
-Display.defineSynchedData	port	crates/sunrise-client/src/text_display.rs::TextDisplayData::default	the defaults of entries 8 to 22
+Display.onSyncedDataUpdated	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::DisplayRender::latch	gap: minor: text displays a remote server sends only; start delay, duration and render state flags are tracked
+Display.createTransformation	port	crates/sunrise-client/src/display_render.rs::TextDisplayData::matrix	translation, left rotation, scale, right rotation plus the billboard turn
+Display.tick	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::DisplayRender::tick	start tick, interpolation duration and render state refresh; text displays only
+Display.defineSynchedData	port	crates/sunrise-client/src/display_render.rs::TextDisplayData::default	the defaults of entries 8 to 22
 Display.readAdditionalSaveData	port	crates/sunrise-gameplay/src/game/world/persist/display.rs::ServerGame::read_display_nbt	decode the resident display fields, matrix transformation included
 Display.setTransformation	port	crates/sunrise-gameplay/src/game/modding/native_display_refs.rs::ServerGame::display_set_transformation	the four transformation components are set directly on the resident display
-Display.addAdditionalSaveData	port	crates/sunrise-sim/src/text_display_data/resident.rs::DisplayState::write_nbt	the display transformation, duration, culling, brightness, billboard and shadow settings in the saved compound
-Display.BlockDisplay.addAdditionalSaveData	inline	crates/sunrise-sim/src/text_display_data/resident.rs::DisplayState::write_nbt	block_state, defaulting to air
-Display.ItemDisplay.addAdditionalSaveData	inline	crates/sunrise-sim/src/text_display_data/resident.rs::DisplayState::write_nbt	item_display context and the nonempty item stack
-Display.getInterpolatedBoundingBox	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::interpolated_bounding_box	translates the cached culling box to the interpolated origin for Game::display_in_view_with_frustum
+Display.addAdditionalSaveData	port	crates/sunrise-gameplay/src/game/world/persist/display.rs::write_display_nbt	the display transformation, duration, culling, brightness, billboard and shadow settings in the saved compound
+Display.BlockDisplay.addAdditionalSaveData	inline	crates/sunrise-gameplay/src/game/world/persist/display.rs::write_display_nbt	block_state, defaulting to air
+Display.ItemDisplay.addAdditionalSaveData	inline	crates/sunrise-gameplay/src/game/world/persist/display.rs::write_display_nbt	item_display context and the nonempty item stack
+Display.getInterpolatedBoundingBox	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::DisplayView::interpolated_bounding_box	translates the cached culling box to the interpolated origin for Game::display_in_view_with_frustum
 Display.setBrightnessOverride	missing		minor: server side setter; there is no local display entity
 Display.getBrightnessOverride	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::Game::text_display_geometry	the packed sky and block light of the brightness entry (-1 uses the world light)
-Display.calculateInterpolationProgress	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::progress
-Display.updateCulling	port	crates/sunrise-client/src/text_display.rs::culling_box	noCulling when width or height is 0 (`no_culling`); else the width/height AABB
-Display.shouldRenderAtSqrDistance	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::in_range	strict squared-distance comparison at the live position against (view_range * 64 * view scale)^2
+Display.calculateInterpolationProgress	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::DisplayView::progress
+Display.updateCulling	port	crates/sunrise-client/src/display_render.rs::culling_box	noCulling when width or height is 0 (`no_culling`); else the width/height AABB
+Display.shouldRenderAtSqrDistance	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::DisplayView::in_range	strict squared-distance comparison at the live position against (view_range * 64 * view scale)^2
 Display.getTeamColor	missing		minor: glow_color_override is read but a glowing display gets no coloured outline
-Display.createFreshRenderState	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::tick	the copy of the synced data when no interpolation runs
-Display.createInterpolatedRenderState	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::tick	the new start state is the old one blended to the last drawn progress (TextDisplayData::blend)
+Display.createFreshRenderState	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::DisplayRender::tick	the copy of the synced data when no interpolation runs
+Display.createInterpolatedRenderState	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::DisplayRender::tick	the new start state is the old one blended to the last drawn progress (TextDisplayData::blend)
 Display.BlockDisplay	home	crates/sunrise-client/src/game/entities/text_displays.rs	a block display submits its block model under the display's transformation, lit and tracked like an entity (Game::block_item_display_geometry)
 Display.ItemDisplay	home	crates/sunrise-client/src/game/entities/text_displays.rs	an item display submits its item model with the display context (Game::block_item_display_geometry)
-Display.TextDisplay.defineSynchedData	port	crates/sunrise-client/src/text_display.rs::TextDisplayData::default	text, line width 200, background 0x40000000, opacity -1, flags 0
-Display.TextDisplay.onSyncedDataUpdated	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::metadata	the text render state ids mark the render state dirty
+Display.TextDisplay.defineSynchedData	port	crates/sunrise-client/src/display_render.rs::TextDisplayData::default	text, line width 200, background 0x40000000, opacity -1, flags 0
+Display.TextDisplay.onSyncedDataUpdated	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::DisplayRender::latch	the text render state ids mark the render state dirty
 Display.TextDisplay.loadFlag	inline	crates/sunrise-gameplay/src/game/world/persist/display.rs::ServerGame::read_display_nbt	load the resident style flags and alignment; the tracker packs the synched byte
 Display.TextDisplay.readAdditionalSaveData	port	crates/sunrise-gameplay/src/game/world/persist/display.rs::ServerGame::read_display_nbt	a saved text display's fields are loaded once as resident settings
-Display.TextDisplay.storeFlag	inline	crates/sunrise-sim/src/text_display_data/resident.rs::DisplayState::write_nbt	writes the three resident style flags as NBT booleans
-Display.TextDisplay.addAdditionalSaveData	port	crates/sunrise-sim/src/text_display_data/resident.rs::DisplayState::write_nbt	text, layout, opacity, background and style flags; gap: dynamic text resolution
-Display.TextDisplay.updateRenderSubState	port	crates/sunrise-client/src/text_display.rs::TextDisplayData::blend	text, line width, opacity and background blend over the interpolation
-Display.TextDisplay.createFreshTextRenderState	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::tick	the plain copy of the synced text data
-Display.TextDisplay.createInterpolatedTextRenderState	port	crates/sunrise-client/src/text_display.rs::TextDisplayData::blend	opacity and the four background channels interpolate linearly
-Display.TextDisplay.cacheDisplay	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::Game::text_display_geometry	the split lines and widths are cached in RemoteTextDisplay::lines until the render state changes
-Display.TransformationInterpolator.get	port	crates/sunrise-client/src/text_display.rs::TextDisplayData::blend	translation and scale lerp, both rotations slerp
+Display.TextDisplay.storeFlag	inline	crates/sunrise-gameplay/src/game/world/persist/display.rs::write_display_nbt	writes the three resident style flags as NBT booleans
+Display.TextDisplay.addAdditionalSaveData	port	crates/sunrise-gameplay/src/game/world/persist/display.rs::write_display_nbt	text, layout, opacity, background and style flags; gap: dynamic text resolution
+Display.TextDisplay.updateRenderSubState	port	crates/sunrise-client/src/display_render.rs::TextDisplayData::blend	text, line width, opacity and background blend over the interpolation
+Display.TextDisplay.createFreshTextRenderState	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::DisplayRender::tick	the plain copy of the synced text data
+Display.TextDisplay.createInterpolatedTextRenderState	port	crates/sunrise-client/src/display_render.rs::TextDisplayData::blend	opacity and the four background channels interpolate linearly
+Display.TextDisplay.cacheDisplay	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::Game::text_display_geometry	the split lines and widths are cached in DisplayRender::lines until the render state changes
+Display.TransformationInterpolator.get	port	crates/sunrise-client/src/display_render.rs::TextDisplayData::blend	translation and scale lerp, both rotations slerp
 DropChances.filterDefaultValues	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	only the chances that are not the default 0.085 are written; an all-default set is dropped from the tage and reload
 DropChances.toEnumMap	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	the saved drop_chances compound read back by slot name, missing slots keeping the default
 DropChances.withEquipmentChance	port	crates/sunrise-sim/src/mobs/finalize.rs::set_drop_chance	stored per slot in extra.drop_chances

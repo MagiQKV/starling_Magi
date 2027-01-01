@@ -11,14 +11,15 @@ use std::{
 /// parse Java decimal strings; enum and boolean properties use exact names.
 pub struct BlockStateJsonCodec<'a> {
     registry: &'a BlockRegistry,
-    integers: BTreeSet<(String, String)>,
-    counts: BTreeMap<String, usize>,
+    integers: BTreeSet<(String, String)>, // LOOKUP
+    counts: BTreeMap<String, usize>,      // LOOKUP
 }
 impl<'a> BlockStateJsonCodec<'a> {
     pub fn new(
         registry: &'a BlockRegistry,
-        integers: BTreeSet<(String, String)>,
+        integers: BTreeSet<(String, String)>, // LOOKUP
     ) -> io::Result<Self> {
+        // ORDER-FREE: sorted, fixed error
         for (block, property) in &integers {
             let state = registry
                 .default_state(block)
@@ -27,7 +28,7 @@ impl<'a> BlockStateJsonCodec<'a> {
                 return Err(invalid("integer property is absent from block registry"));
             }
         }
-        let mut counts = BTreeMap::new();
+        let mut counts = BTreeMap::new(); // LOOKUP
         for state in &registry.data.states {
             *counts.entry(state.name.clone()).or_insert(0) += 1;
         }

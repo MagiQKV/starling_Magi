@@ -69,8 +69,8 @@ def main(argv=None):
         listed = subprocess.run([artifact, group, '--list'], cwd=scratch, env=env, capture_output=True, text=True, check=True).stdout
         if len([line for line in listed.splitlines() if line.startswith(group + '::') and line.endswith(': test')]) != count:
             raise AssertionError(f'{group}: wrong listed test count')
-        ran = oracle_harness.run_tests([artifact, group, '--include-ignored', '--nocapture'], build,
-                                        group.replace('::', '-'), timeout=3600, cwd=scratch, env=env)
+        ran = oracle_harness.run_tests([artifact, group, '--include-ignored', '--nocapture'],
+                                       build, group.replace('::', '-'), timeout=3600, cwd=scratch, env=env)
         print(ran)
         # Fresh-process fixtures print their own summaries before the outer suite does.
         summaries = re.findall(r'^test result: ok\. (\d+) passed; 0 failed;', ran, re.MULTILINE)

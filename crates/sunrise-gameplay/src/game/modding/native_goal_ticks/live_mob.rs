@@ -4,15 +4,19 @@
 //! snapshot is intentionally not accepted: it cannot answer these reads.
 use super::{GoalCx, Resolved};
 use mod_api::{LivingRef, MobGoalEntry, MobRef, PathType, RaidRef};
-use sunrise_sim::mobs::{self, Mob};
+use sunrise_sim::mobs::{self, Mob, MobRead};
 
 impl GoalCx<'_, '_> {
-    fn live_mob(&self, mob: MobRef) -> Option<&Mob> {
+    fn live_mob_row(&self, mob: MobRef) -> Option<MobRead<'_>> {
         match self.resolve(mob.entity())? {
-            Resolved::Own if !self.m.removed => Some(self.m),
-            Resolved::Live(mob) if !mob.removed => Some(mob),
+            Resolved::Own if !self.own().is_removed() => Some(self.own()),
+            Resolved::Live(read) if !read.is_removed() => Some(read),
             _ => None,
         }
+    }
+
+    fn live_mob(&self, mob: MobRef) -> Option<&Mob> {
+        self.live_mob_row(mob).map(|read| read.mob)
     }
 
     pub(super) fn r_mob_goals(&self, mob: MobRef) -> Option<Vec<MobGoalEntry>> {
@@ -58,17 +62,17 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_mob_can_use_portal(&self, mob: MobRef) -> Option<bool> {
-        Some(self.w.goal_host?.mob_can_use_portal(self.live_mob(mob)?))
+        let read = self.live_mob_row(mob)?;
+        Some(self.w.goal_host?.mob_can_use_portal(read))
     }
 
     pub(super) fn r_mob_target(&self, mob: MobRef) -> Option<LivingRef> {
-        self.w
-            .goal_host?
-            .mob_target(self.live_mob(mob)?, self.m, self.w)
+        let read = self.live_mob_row(mob)?;
+        self.w.goal_host?.mob_target(read, self.own(), self.w)
     }
 
     pub(super) fn r_mob_is_aggressive(&self, mob: MobRef) -> Option<bool> {
-        Some(self.live_mob(mob)?.ai.aggressive)
+        Some(self.live_mob_row(mob)?.synced.aggressive())
     }
 
     pub(super) fn r_mob_is_in_sitting_pose(&self, mob: MobRef) -> Option<bool> {
@@ -81,11 +85,17 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_mob_requires_custom_persistence(&self, mob: MobRef) -> Option<bool> {
-        Some(mobs::ai::requires_custom_persistence(self.live_mob(mob)?))
+        let read = self.live_mob_row(mob)?;
+        Some(mobs::ai::requires_custom_persistence(
+            read.base.id.get(),
+            read.mob,
+            read.synced,
+            self.w.rides,
+        ))
     }
 
     pub(super) fn r_mob_no_ai(&self, mob: MobRef) -> Option<bool> {
-        Some(self.live_mob(mob)?.no_ai)
+        Some(self.live_mob_row(mob)?.synced.no_ai())
     }
 
     pub(super) fn r_mob_restrict_center(&self, mob: MobRef) -> Option<[i32; 3]> {
@@ -105,7 +115,7 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_mob_left_handed(&self, mob: MobRef) -> Option<bool> {
-        Some(self.live_mob(mob)?.extra.left_handed)
+        Some(self.live_mob_row(mob)?.synced.left_handed())
     }
 
     pub(super) fn r_mob_can_pick_up_loot(&self, mob: MobRef) -> Option<bool> {

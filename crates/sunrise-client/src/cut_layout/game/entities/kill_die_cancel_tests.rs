@@ -38,11 +38,27 @@ impl Hooks for ProbeMod {
     }
 }
 
-fn porkchops(game: &sunrise_gameplay::game::ServerGame<'_>) -> usize {
-    game.entities
-        .dropped
+fn entity_key(
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<sunrise_sim::store::key::EntityKey> {
+    lp.common
+        .lv
+        .store
+        .by_id(mod_api::EntityId::new(id)?)?
+        .entity_key()
+}
+
+fn porkchops(
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> usize {
+    lp.common
+        .lv
+        .bodies
+        .items
         .iter()
-        .filter(|i| &*i.stack.item == "minecraft:porkchop")
+        .filter(|(_, i)| &*i.stack.item == "minecraft:porkchop")
         .count()
 }
 
@@ -64,75 +80,81 @@ fn a_vetoed_kill_keeps_the_mob_and_a_later_kill_dies_once_isolated() {
     .into();
     with_mods(mods, || {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
+            game.with_turn(|game, lp| {
             game.build_registries();
             game.load_server_loot();
             game.set_allow_commands(true);
-            game.world
+            lp.common.lv
+                .world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.block_ticks
+            lp.common.lv
+                .block_ticks
                 .add_empty_chunk(ChunkPos::new(0, 0))
                 .unwrap();
-            assert!(game.run_command("fill 0 99 0 15 99 15 stone"));
-            game.sculk_prepare();
-            assert!(game.run_command("setblock 8 100 8 sculk_sensor"));
-            game.sculk_sync_index();
-            assert!(game.run_command("summon pig 5.5 100 8.5 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b,UUID:[I;593,0,0,1]}"));
-            let pig = game
-                .entities
+            assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
+            game.sculk_prepare(lp);
+            assert!(game.run_command(lp, "setblock 8 100 8 sculk_sensor"));
+            game.sculk_sync_index(lp);
+            assert!(game.run_command(lp, "summon pig 5.5 100 8.5 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b,UUID:[I;593,0,0,1]}"));
+            let pig = lp
+                .common
+                .lv
+                .bodies
                 .mobs
                 .iter()
-                .find(|m| m.species() == sunrise_sim::mobs::Species::Pig)
-                .unwrap()
-                .core
-                .id;
+                .find(|(_, m)| m.species() == sunrise_sim::mobs::Species::Pig)
+                .map(|(key, _)| lp.common.lv.store.base(key).unwrap().id.get())
+                .unwrap();
             let calls = |p: &Probe| std::mem::take(&mut *p.calls.lock().unwrap());
             // Vetoed: the death is asked during the command and refused.
             probe.veto.store(true, Ordering::Relaxed);
-            let posted = deaths(game, |g| assert!(run(g, &format!("kill {PIG}")).0));
+            let posted = deaths(game, |g| assert!(run(g, lp, &format!("kill {PIG}")).0));
             assert_eq!(calls(&probe).len(), 1, "the veto is asked during /kill");
             assert_eq!(posted, [], "no event for a vetoed death");
-            let m = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == pig)
-                .unwrap();
+            let m = sunrise_sim::mobs::mob_read(
+                &lp.common.lv.bodies.mobs,
+                &lp.common.lv.store,
+                entity_key(lp, pig).unwrap(),
+            )
+            .unwrap();
             assert_eq!(
-                (m.health, m.death_time),
+                (m.synced.health(), m.mob.death_time),
                 (5.0, 0),
                 "listener's healing survives"
             );
-            assert_eq!(porkchops(game), 0, "no loot");
-            let later = deaths(game, |g| g.tick_creature_entities().unwrap());
+            assert_eq!(porkchops(game, lp), 0, "no loot");
+            let later = deaths(game, |g| g.tick_creature_entities(lp).unwrap());
             assert_eq!((calls(&probe).len(), later), (0, vec![]), "nothing more");
             assert!(
-                game.entities
-                    .mobs
-                    .iter()
-                    .any(|m| m.core.id == pig && m.alive())
+                entity_key(lp, pig)
+                    .and_then(|key| {
+                        sunrise_sim::mobs::mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key)
+                    })
+                    .is_some_and(|m| m.synced.alive())
             );
             // Allowed: one call, one event, one loot drop, and no more next tick.
             probe.veto.store(false, Ordering::Relaxed);
-            let posted = deaths(game, |g| assert!(run(g, &format!("kill {PIG}")).0));
+            let posted = deaths(game, |g| assert!(run(g, lp, &format!("kill {PIG}")).0));
             let allowed = calls(&probe);
             assert_eq!(allowed.iter().map(|c| c.0).collect::<Vec<_>>(), [pig]);
             assert_eq!(posted.len(), 1, "one death event");
-            assert_eq!(porkchops(game), 1, "its loot, during the command");
-            let again = deaths(game, |g| assert!(run(g, &format!("kill {PIG}")).0));
-            let later = deaths(game, |g| g.tick_creature_entities().unwrap());
+            assert_eq!(porkchops(game, lp), 1, "its loot, during the command");
+            let again = deaths(game, |g| assert!(run(g, lp, &format!("kill {PIG}")).0));
+            let later = deaths(game, |g| g.tick_creature_entities(lp).unwrap());
             assert_eq!(
-                (calls(&probe).len(), again, later, porkchops(game)),
+                (calls(&probe).len(), again, later, porkchops(game, lp)),
                 (0, vec![], vec![], 1),
                 "a second kill and the next tick do not die again"
             );
-            let m = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == pig)
-                .unwrap();
-            assert!(!m.removed && m.health == 0.0, "the body stays");
+            let m = sunrise_sim::mobs::mob_read(
+                &lp.common.lv.bodies.mobs,
+                &lp.common.lv.store,
+                entity_key(lp, pig).unwrap(),
+            )
+            .unwrap();
+            assert!(!m.base.is_removed() && m.synced.health() == 0.0, "the body stays");
+        });
         });
     });
 }

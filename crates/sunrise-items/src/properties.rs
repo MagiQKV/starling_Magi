@@ -90,7 +90,7 @@ pub fn damage_bar(damage: i32, max_damage: i32) -> Option<ItemBar> {
         return None;
     }
     let damage = damage.min(max_damage);
-    let width = (13.0 - damage as f32 * 13.0 / max_damage as f32).round() as i32;
+    let width = sunrise_core::jmath::round_f32(13.0 - damage as f32 * 13.0 / max_damage as f32);
     let health = ((max_damage as f32 - damage as f32) / max_damage as f32).max(0.0);
     Some(ItemBar {
         width,

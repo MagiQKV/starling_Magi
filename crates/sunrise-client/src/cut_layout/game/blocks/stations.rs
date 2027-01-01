@@ -63,6 +63,7 @@ pub(crate) mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
+                game.with_here(|game, lp| {
                 let name = Tag::compound([("text", Tag::String(BASE_NAME.into()))]);
                 let mut stack = sunrise_items::items::ItemStack::new("minecraft:iron_sword", 1);
                 stack
@@ -72,12 +73,12 @@ pub(crate) mod tests {
                     &sunrise_gameplay_common::game::api_values::test_snapshot(&stack),
                 );
                 let inventory: Vec<_> = game
-                    .stack_tooltip_lines(&stack, false, false)
+                    .stack_tooltip_lines(lp, &stack, false, false)
                     .into_iter()
                     .map(|(text, color)| TooltipElement::Text(text.try_into_api().unwrap(), color))
                     .collect();
                 let advanced = game.options_advanced_tooltips();
-                assert!(resource.tooltip(game, advanced, false).unwrap() == inventory);
+                assert!(resource.tooltip(&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }, advanced, false).unwrap() == inventory);
                 let attribute_line =
                     TooltipElement::Text(mod_api::Text::literal("attribute listener"), u32::MAX);
                 assert!(inventory.contains(&attribute_line));
@@ -91,7 +92,7 @@ pub(crate) mod tests {
                 );
                 assert!(
                     !hidden
-                        .tooltip(game, false, false)
+                        .tooltip(&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }, false, false)
                         .unwrap()
                         .contains(&attribute_line)
                 );
@@ -106,7 +107,7 @@ pub(crate) mod tests {
                 let attributes_hidden = ItemResource::of(
                     &sunrise_gameplay_common::game::api_values::test_snapshot(&attributes_hidden),
                 );
-                let lines = attributes_hidden.tooltip(game, false, false).unwrap();
+                let lines = attributes_hidden.tooltip(&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }, false, false).unwrap();
                 assert!(lines.contains(&attribute_line));
                 assert!(lines.contains(&TooltipElement::Text(
                     mod_api::Text::literal("listener"),
@@ -121,7 +122,7 @@ pub(crate) mod tests {
                     .data_mut()
                     .charged
                     .push(sunrise_items::items::ItemStack::new("minecraft:arrow", 1));
-                let lines = game.stack_tooltip_lines(&crossbow, false, false);
+                let lines = game.stack_tooltip_lines(lp, &crossbow, false, false);
                 assert_eq!(
                     lines
                         .iter()
@@ -132,7 +133,7 @@ pub(crate) mod tests {
                 );
 
                 for advanced in [false, true] {
-                    let lines = resource.tooltip(game, advanced, false).unwrap();
+                    let lines = resource.tooltip(&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }, advanced, false).unwrap();
                     assert!(lines.last().is_some_and(|line| {
                         *line == TooltipElement::Text(mod_api::Text::literal("listener"), u32::MAX)
                     }));
@@ -144,6 +145,7 @@ pub(crate) mod tests {
                         advanced
                     );
                 }
+            })
             });
         });
     }
@@ -219,59 +221,61 @@ pub(crate) mod tests {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                game.client.settings.file.set(
-                    "advancedItemTooltips",
-                    sunrise_client::options_file::V::Bool(true),
-                );
-                let stick = sunrise_items::items::ItemStack::new("minecraft:stick", 1);
-                let lines: Vec<String> = game
-                    .stack_tooltip_lines(&stick, false, false)
-                    .iter()
-                    .map(|(text, _)| text.plain())
-                    .collect();
-                assert_eq!(lines, ["Stick", "part", "minecraft:stick", "event"]);
-                // `hide_tooltip`: no name, Part line, or tooltip event line.
-                let mut hidden = stick.clone();
-                hidden.data_mut().set_other(
-                    "minecraft:tooltip_display",
-                    Some(sunrise_core::nbt::Tag::compound([(
-                        "hide_tooltip",
-                        sunrise_core::nbt::Tag::Byte(1),
-                    )])),
-                );
-                let lines: Vec<String> = game
-                    .stack_tooltip_lines(&hidden, false, false)
-                    .iter()
-                    .map(|(text, _)| text.plain())
-                    .collect();
-                assert!(
-                    !lines
+                game.with_here(|game, lp| {
+                    game.client.settings.file.set(
+                        "advancedItemTooltips",
+                        sunrise_client::options_file::V::Bool(true),
+                    );
+                    let stick = sunrise_items::items::ItemStack::new("minecraft:stick", 1);
+                    let lines: Vec<String> = game
+                        .stack_tooltip_lines(lp, &stick, false, false)
                         .iter()
-                        .any(|l| l == "Stick" || l == "part" || l == "event"),
-                    "{lines:?}"
-                );
-                // The creative screen's inventory and hotbar slots aren't creative
-                // tab slots: still hidden there.
-                game.set_screen(sunrise_gameplay_common::game::Screen::Creative);
-                let inventory: Vec<String> = game
-                    .stack_tooltip_lines(&hidden, false, false)
-                    .iter()
-                    .map(|(text, _)| text.plain())
-                    .collect();
-                assert!(
-                    !inventory
+                        .map(|(text, _)| text.plain())
+                        .collect();
+                    assert_eq!(lines, ["Stick", "part", "minecraft:stick", "event"]);
+                    // `hide_tooltip`: no name, Part line, or tooltip event line.
+                    let mut hidden = stick.clone();
+                    hidden.data_mut().set_other(
+                        "minecraft:tooltip_display",
+                        Some(sunrise_core::nbt::Tag::compound([(
+                            "hide_tooltip",
+                            sunrise_core::nbt::Tag::Byte(1),
+                        )])),
+                    );
+                    let lines: Vec<String> = game
+                        .stack_tooltip_lines(lp, &hidden, false, false)
                         .iter()
-                        .any(|l| l == "Stick" || l == "part" || l == "event"),
-                    "{inventory:?}"
-                );
-                // A creative tab's own slot (`TooltipFlag.isCreative`) shows it anyway.
-                let creative: Vec<String> = game
-                    .stack_tooltip_lines(&hidden, false, true)
-                    .iter()
-                    .map(|(text, _)| text.plain())
-                    .collect();
-                assert_eq!(creative[..2], ["Stick", "part"]);
-                assert_eq!(creative.last().map(String::as_str), Some("event"));
+                        .map(|(text, _)| text.plain())
+                        .collect();
+                    assert!(
+                        !lines
+                            .iter()
+                            .any(|l| l == "Stick" || l == "part" || l == "event"),
+                        "{lines:?}"
+                    );
+                    // The creative screen's inventory and hotbar slots aren't creative
+                    // tab slots: still hidden there.
+                    game.set_screen(lp, sunrise_gameplay_common::game::Screen::Creative);
+                    let inventory: Vec<String> = game
+                        .stack_tooltip_lines(lp, &hidden, false, false)
+                        .iter()
+                        .map(|(text, _)| text.plain())
+                        .collect();
+                    assert!(
+                        !inventory
+                            .iter()
+                            .any(|l| l == "Stick" || l == "part" || l == "event"),
+                        "{inventory:?}"
+                    );
+                    // A creative tab's own slot (`TooltipFlag.isCreative`) shows it anyway.
+                    let creative: Vec<String> = game
+                        .stack_tooltip_lines(lp, &hidden, false, true)
+                        .iter()
+                        .map(|(text, _)| text.plain())
+                        .collect();
+                    assert_eq!(creative[..2], ["Stick", "part"]);
+                    assert_eq!(creative.last().map(String::as_str), Some("event"));
+                });
             });
         });
     }
@@ -337,19 +341,21 @@ pub(crate) mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                game.client.settings.file.set(
-                    "advancedItemTooltips",
-                    sunrise_client::options_file::V::Bool(false),
-                );
-                let mut banner = sunrise_sim::mobs::raider::ominous_banner();
-                banner.count = 3;
-                let lines: Vec<String> = game
-                    .stack_tooltip_lines(&banner, false, false)
-                    .iter()
-                    .map(|(text, _)| text.plain())
-                    .collect();
-                assert!(ran_second.load(Ordering::Relaxed));
-                assert_eq!(lines, ["Ominous Banner", "listener one"]);
+                game.with_here(|game, lp| {
+                    game.client.settings.file.set(
+                        "advancedItemTooltips",
+                        sunrise_client::options_file::V::Bool(false),
+                    );
+                    let mut banner = sunrise_sim::mobs::raider::ominous_banner();
+                    banner.count = 3;
+                    let lines: Vec<String> = game
+                        .stack_tooltip_lines(lp, &banner, false, false)
+                        .iter()
+                        .map(|(text, _)| text.plain())
+                        .collect();
+                    assert!(ran_second.load(Ordering::Relaxed));
+                    assert_eq!(lines, ["Ominous Banner", "listener one"]);
+                });
             });
         });
     }

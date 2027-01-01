@@ -11,6 +11,7 @@ use crate::*;
 pub struct AttachmentCaptureKey<'a> {
     namespace: &'a str,
     name: &'a str,
+    level: Option<crate::LevelRef>,
 }
 
 impl<'a> AttachmentCaptureKey<'a> {
@@ -23,11 +24,23 @@ impl<'a> AttachmentCaptureKey<'a> {
         Self {
             namespace: checked.namespace(),
             name: checked.name(),
+            level: None,
         }
+    }
+
+    pub(crate) fn with_level(mut self, level: Option<crate::LevelRef>) -> Self {
+        self.level = level;
+        self
     }
 
     pub fn id(&self) -> (&str, &str) {
         (self.namespace, self.name)
+    }
+
+    // hidden: the game reads the owning level to index attachments; mods never need it.
+    #[doc(hidden)]
+    pub fn level(&self) -> Option<crate::LevelRef> {
+        self.level
     }
 }
 
@@ -149,7 +162,7 @@ impl<T: Clone + Send + Sync + 'static> AttachmentRowMut<'_, T> {
     fn holder_for_write(&self, host: &dyn ServerHost) -> Result<Holder, AttachmentRowError> {
         host.attachment_validate_write(self.row.write_token())?;
         Ok(match self.row.holder {
-            AttachmentHolder::Entity(entity) => Holder::Entity(entity.id()),
+            AttachmentHolder::Entity(entity) => Holder::Entity(entity.id().get()),
             AttachmentHolder::Player(player) => Holder::Player(player.uuid()),
             AttachmentHolder::Chunk(chunk) => Holder::Chunk(chunk.pos()),
             AttachmentHolder::BlockEntity(entity) => Holder::BlockEntity(entity.position),

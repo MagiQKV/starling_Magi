@@ -204,7 +204,10 @@ pub(crate) fn cases(hand: Hand) -> Vec<Case> {
 }
 
 #[cfg(feature = "client")]
-pub(crate) fn advancement_tree(game: &mut sunrise_gameplay_common::game::CommonGame<'_>) {
+pub(crate) fn advancement_tree(
+    game: &mut sunrise_gameplay_common::game::CommonGame<'_>,
+    lp: &mut sunrise_gameplay_common::game::CommonTurn,
+) {
     use sunrise_sim::advancements as a;
     let mut tree = a::Tree::default();
     for (index, name) in ["item_used_on_block", "default_block_use"]
@@ -230,8 +233,8 @@ pub(crate) fn advancement_tree(game: &mut sunrise_gameplay_common::game::CommonG
         });
     }
     game.adv.tree = Arc::new(tree);
-    game.adv.loaded = true;
-    game.adv.progress = Default::default();
+    lp.pl.adv_loaded = true;
+    lp.pl.adv_progress = Default::default();
 }
 
 #[cfg(feature = "client")]

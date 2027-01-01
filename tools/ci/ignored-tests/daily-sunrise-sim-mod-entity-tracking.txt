@@ -1,0 +1,1 @@
+sunrise-sim lan::track::settings::tests::a_mod_type_tracks_with_its_templates_settings lib daily child-process

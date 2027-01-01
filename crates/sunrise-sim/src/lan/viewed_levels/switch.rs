@@ -18,19 +18,67 @@
 //! the epochs spent, the view of the level entered is closed before the travel
 //! (`Hub::before_travel`), which then swaps nothing (`sunrise_protocol::viewed_levels`).
 use super::super::{
+    PlayerBodies,
     chunk_watch::ChunkWatchKind,
-    hub::{AttachmentSnapshot, Hub, tracked},
+    hub::{AttachmentSnapshot, Hub, levels::HubLevelId, tracked},
+    player_parts::NO_RECORD,
+    view_transition::{RoleBinding, RoleSet, ViewEpoch, ViewRole, ViewTransition},
     weather,
 };
 use super::view::View;
+use smallvec::smallvec;
+use sunrise_core::LevelKey;
 use sunrise_mod_runtime::attachments::Holder;
 use sunrise_protocol::viewed_levels::{self, Level};
+
+/// The role a viewed level's client name binds: its slot or Login index; none past 31.
+fn viewed_role(level: Level) -> Option<ViewRole> {
+    let slot = u8::try_from(level.number()).ok().filter(|&slot| slot < 31);
+    slot.map(ViewRole::Viewed)
+}
+
+/// A swap rebuilds only the own level and the slot of the level left; any other travel resets all.
+pub(in crate::lan) fn travel_transition(
+    entered: LevelKey,
+    left: LevelKey,
+    swap: Option<Level>,
+    open: RoleSet,
+    epoch: ViewEpoch,
+) -> ViewTransition {
+    let swapped = swap.and_then(|named| Some((named, viewed_role(named)?)));
+    let Some((named, role)) = swapped else {
+        return ViewTransition::Reset {
+            retire: open.with(ViewRole::Active),
+            reopen: smallvec![RoleBinding {
+                role: ViewRole::Active,
+                epoch,
+                level: entered,
+            }],
+        };
+    };
+    let epoch = match named {
+        Level::Bound { epoch, .. } => ViewEpoch::new(u64::from(epoch.unsigned_abs())),
+        Level::Index(_) => epoch,
+    };
+    ViewTransition::Swap {
+        a: RoleBinding {
+            role: ViewRole::Active,
+            epoch,
+            level: entered,
+        },
+        b: RoleBinding {
+            role,
+            epoch,
+            level: left,
+        },
+    }
+}
 
 impl Hub {
     /// Name the view of the level left, if the client will swap worlds. With the epochs spent,
     /// close the destination view before Respawn so the client takes it as an ordinary travel.
-    pub(in crate::lan) fn before_travel(&mut self, i: usize) -> Option<Level> {
-        let entered = &self.config.dimension;
+    pub(in crate::lan) fn before_travel(&mut self, level: HubLevelId, i: usize) -> Option<Level> {
+        let entered = self.row(level).key.id();
         self.guests.update(i, |g| {
             let answer = g.sender.viewed_levels;
             if answer.bindings()
@@ -52,11 +100,15 @@ impl Hub {
     /// Returns the last weather sent to the promoted view, if any.
     pub(in crate::lan) fn leave_level(
         &mut self,
+        level: HubLevelId,
         i: usize,
         left: &str,
         swap: Option<Level>,
+        players: &mut impl PlayerBodies,
     ) -> Option<weather::State> {
-        let entered = self.config.dimension.clone();
+        let entered_key = self.row(level).key;
+        let entered = entered_key.id();
+        let left_key = LevelKey::parse(left).expect("the level left has a valid id");
         let watching = self.chunk_watches.recording();
         let (kept, weather) = self.guests.update(i, |g| {
             let own = std::mem::take(&mut g.sent_chunks);
@@ -65,16 +117,25 @@ impl Hub {
             g.tracked_view = None;
             // Its client keeps nothing of the level entered past its view yet.
             g.viewed.own.reset();
-            // The client drops both levels' entities: the server sends them again.
-            g.tracker.clear();
-            let Some(level) = swap else {
-                g.viewed.forget_views();
+            let open = (g.viewed.views.values())
+                .filter_map(|view| viewed_role(view.level))
+                .fold(RoleSet::EMPTY, RoleSet::with);
+            let epoch = ViewEpoch::new(g.viewed.epochs.unsigned_abs());
+            let transition = travel_transition(entered_key, left_key, swap, open, epoch);
+            // The client drops the entities of the levels the transition retires: sent again.
+            if transition.retires(ViewRole::Active) {
+                g.tracker.clear();
+            }
+            let (Some(level), ViewTransition::Swap { .. }) = (swap, &transition) else {
+                g.viewed.views.retain(|_, view| {
+                    viewed_role(view.level).is_some_and(|r| !transition.retires(r))
+                });
                 return (Vec::new(), None);
             };
             let view = g
                 .viewed
                 .views
-                .remove(&entered)
+                .remove(entered)
                 .expect("planned destination view");
             // The level left keeps what its client holds; the next pass starts its linger.
             let mut old = View::new(level);
@@ -86,7 +147,8 @@ impl Hub {
             let mut kept: Vec<_> = g.sent_chunks.iter().copied().collect();
             kept.sort_unstable();
             if watching {
-                let ((cx, cz), r) = (g.chunk(), g.view_distance);
+                let body = players.body_view(g.player).expect(NO_RECORD);
+                let ((cx, cz), r) = (g.chunk(body), g.view_distance);
                 for &key in kept.iter().filter(|&&(x, z)| tracked(cx, cz, r, x, z)) {
                     if g.watched.insert(key) {
                         self.chunk_watches.push(g, ChunkWatchKind::Watch, key);
@@ -106,5 +168,42 @@ impl Hub {
                 }));
         }
         weather
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roles(set: RoleSet) -> Vec<ViewRole> {
+        set.roles().collect()
+    }
+
+    #[test]
+    fn a_swap_keeps_a_third_open_view_out_of_both_scopes_and_a_reset_retires_all() {
+        let open = RoleSet::of(&[ViewRole::Viewed(0), ViewRole::Viewed(1)]);
+        let epoch = ViewEpoch::new(7);
+        let named = Some(Level::Bound { slot: 0, epoch: 9 });
+        let swap = travel_transition(LevelKey::NETHER, LevelKey::OVERWORLD, named, open, epoch);
+        assert_eq!(swap.validate(), Ok(()));
+        let expected = vec![ViewRole::Active, ViewRole::Viewed(0)];
+        assert_eq!(roles(swap.client_retirement_scope()), expected);
+        let resent: Vec<_> = swap.server_resend_scope().iter().map(|b| b.role).collect();
+        assert_eq!(resent, expected);
+        assert!(!swap.retires(ViewRole::Viewed(1)));
+        let reset = travel_transition(LevelKey::NETHER, LevelKey::OVERWORLD, None, open, epoch);
+        assert_eq!(reset.validate(), Ok(()));
+        let all = [ViewRole::Active, ViewRole::Viewed(0), ViewRole::Viewed(1)];
+        assert_eq!(roles(reset.client_retirement_scope()), all);
+    }
+
+    #[test]
+    fn a_swap_into_a_slot_past_the_role_set_resets_every_view() {
+        let open = RoleSet::of(&[ViewRole::Viewed(1)]);
+        let named = Some(Level::Index(40));
+        let epoch = ViewEpoch::FIRST;
+        let travel = travel_transition(LevelKey::NETHER, LevelKey::END, named, open, epoch);
+        assert!(matches!(travel, ViewTransition::Reset { .. }));
+        assert!(travel.retires(ViewRole::Viewed(1)));
     }
 }

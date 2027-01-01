@@ -37,13 +37,13 @@ pub fn menu_types(mods: &[ContentMod]) -> Vec<(&MenuType, &str)> {
     menus
 }
 
-static FLUID_LOOKS: std::sync::RwLock<BTreeMap<String, FluidLook>> =
+static FLUID_LOOKS: std::sync::RwLock<BTreeMap<String, FluidLook>> = // LOOKUP
     std::sync::RwLock::new(BTreeMap::new());
 
 /// Remembers how the mods' fluids look (`data/<id>/sunrise/fluid/`) and their
 /// measures, for `FluidTypeProperties` on either side.
 pub fn set_fluid_looks(mods: &[ContentMod]) {
-    let looks: BTreeMap<String, FluidLook> = mods
+    let looks: BTreeMap<String, FluidLook> = mods // LOOKUP
         .iter()
         .flat_map(|m| &m.content.fluids)
         .map(|f| (f.id.clone(), f.clone()))

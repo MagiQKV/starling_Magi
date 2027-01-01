@@ -1,25 +1,4 @@
-//! The two gameplay randoms vanilla keeps apart by owner: an entity's own
-//! (`Entity.random`) and the level's (`Level.random`). Both are plain
-//! `LegacyRandom`s, both made by `RandomSource.create()`. The types change no
-//! draw. They make a function that names one owner refuse the other.
-//!
-//! Vanilla has more owners than these two, and none of them is ever wrapped as
-//! `EntityRandom` or `LevelRandom`: the fishing hook's synchronized random
-//! (`FishingHook.syncronizedRandom`, reseeded every tick), `ShufflingList`'s,
-//! `Raid`'s, `EnchantmentMenu`'s, `EnderDragonFight`'s, `WanderingTraderSpawner`'s
-//! and `MinecraftServer`'s. Typing the hook's as `EntityRandom` would make its
-//! two randoms interchangeable again.
-//!
-//! Both types implement `RandomSource`, so generic helpers take either. Each
-//! is `Clone`: a clone is a copy of the owner's state, not a second owner, so
-//! code that clones one to get around a borrow must write the copy back. Their
-//! `fork` and `fork_positional` return randoms typed as the owner that are not
-//! it. Nothing in vanilla's entity or level code forks these owners; don't
-//! store a fork as one.
-//!
-//! Until every parameter that wants an owner names it, both also deref to
-//! `LegacyRandom`, so code that takes a bare `&mut LegacyRandom` still
-//! compiles. That guard is off until the `Deref` goes.
+//! Typed random-stream owners: one type per vanilla owner, so a function that names one refuses the others.
 use super::{InvalidBound, LegacyPositionalRandom, LegacyRandom, PositionalRandom, RandomSource};
 use crate::position::BlockPos;
 
@@ -31,25 +10,23 @@ macro_rules! owner_random {
         pub struct $name(LegacyRandom);
 
         impl $name {
-            /// The one way to make this owner's random, so every site that
-            /// wraps one can be found.
+            /// The one way to make this owner's random, so every wrapping site can be found.
             #[inline]
             pub const fn $make(random: LegacyRandom) -> Self {
                 #[cfg(feature = "rng-count")]
                 let random = random.with_level_owned($level_owned);
                 Self(random)
             }
+
+            /// The 48-bit generator state (differential tests compare it).
+            #[inline]
+            pub fn state(&self) -> u64 { self.0.state() }
+
+            /// The cached second `nextGaussian` value, if one is pending.
+            #[inline]
+            pub fn cached_gaussian(&self) -> Option<f64> { self.0.cached_gaussian() }
         }
 
-        impl std::ops::Deref for $name {
-            type Target = LegacyRandom;
-            #[inline]
-            fn deref(&self) -> &LegacyRandom { &self.0 }
-        }
-        impl std::ops::DerefMut for $name {
-            #[inline]
-            fn deref_mut(&mut self) -> &mut LegacyRandom { &mut self.0 }
-        }
 
         impl RandomSource for $name {
             type Positional = $positional;
@@ -69,16 +46,15 @@ macro_rules! owner_random {
             fn next_double(&mut self) -> f64 { self.0.next_double() }
             #[inline]
             fn next_gaussian(&mut self) -> f64 { self.0.next_gaussian() }
-            /// Typed as this owner's, but not it (see the module docs).
+            /// A fork is typed as this owner's but is not it.
             #[inline]
             fn fork_positional(&mut self) -> $positional { $positional(self.0.fork_positional()) }
-            /// Typed as this owner's, but not it (see the module docs).
+            /// A fork is typed as this owner's but is not it.
             #[inline]
             fn fork(&mut self) -> Self { Self(self.0.fork()) }
         }
 
-        /// `fork_positional`'s factory: its randoms are typed as the owner's
-        /// without being it.
+        /// `fork_positional`'s factory: its randoms are typed as the owner's without being it.
         #[repr(transparent)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct $positional(LegacyPositionalRandom);
@@ -98,30 +74,47 @@ macro_rules! owner_random {
 }
 
 owner_random!(
-    /// An entity's own random, vanilla's `Entity.random`. The other owners
-    /// (the module docs list them) are never wrapped as one.
+    /// An entity's own random, vanilla's `Entity.random`.
     EntityRandom,
     EntityPositional,
     own,
     false
 );
 owner_random!(
-    /// The level's random, vanilla's `Level.random`. The other owners
-    /// (the module docs list them) are never wrapped as one.
+    /// The level's random, vanilla's `Level.random`.
     LevelRandom,
     LevelPositional,
     for_level,
     true
 );
-
-#[cfg(feature = "rng-count")]
-impl LevelRandom {
-    /// Wrap a temporary placeholder without counting draws on it as live level draws.
-    #[inline]
-    pub(super) const fn untracked(random: LegacyRandom) -> Self {
-        Self(random.with_level_owned(false))
-    }
-}
+owner_random!(
+    /// `WanderingTraderSpawner.random`, the spawner's own stream.
+    SpawnerRandom,
+    SpawnerPositional,
+    for_spawner,
+    false
+);
+owner_random!(
+    /// `FishingHook.syncronizedRandom`, reseeded every tick; never an `EntityRandom`.
+    HookSyncRandom,
+    HookSyncPositional,
+    for_hook,
+    false
+);
+owner_random!(
+    /// `RandomSource.create(lootTableSeed)`, a loot roll's own seeded stream.
+    SeededLootRandom,
+    SeededLootPositional,
+    for_loot,
+    false
+);
+owner_random!(
+    /// The client listener's random for cosmetic draws, never gameplay.
+    ClientRandom,
+    ClientPositional,
+    for_client,
+    false
+);
 
 #[cfg(test)]
 mod tests {
@@ -147,6 +140,22 @@ mod tests {
         );
         assert_eq!(
             draws(&mut LevelRandom::for_level(LegacyRandom::new(42))),
+            expected
+        );
+        assert_eq!(
+            draws(&mut SpawnerRandom::for_spawner(LegacyRandom::new(42))),
+            expected
+        );
+        assert_eq!(
+            draws(&mut HookSyncRandom::for_hook(LegacyRandom::new(42))),
+            expected
+        );
+        assert_eq!(
+            draws(&mut SeededLootRandom::for_loot(LegacyRandom::new(42))),
+            expected
+        );
+        assert_eq!(
+            draws(&mut ClientRandom::for_client(LegacyRandom::new(42))),
             expected
         );
         let fork = LevelRandom::for_level(LegacyRandom::new(42)).fork();

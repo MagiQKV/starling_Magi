@@ -68,37 +68,47 @@ fn block_entity_neighbor_traversal_keeps_far_chunk_unloaded() {
     mod_platform::testing::with_mods(mods.clone(), || {
         mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world.chunks.clear();
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
-            let chest = registry.default_state("minecraft:chest").unwrap();
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            // Each case has its conductor loaded and its far cell across a chunk edge.
-            for (source, adjacent, far) in [
-                ((14, 64, 8), (15, 64, 8), (16, 64, 8)),
-                ((1, 64, 8), (0, 64, 8), (-1, 64, 8)),
-                ((8, 64, 14), (8, 64, 15), (8, 64, 16)),
-                ((8, 64, 1), (8, 64, 0), (8, 64, -1)),
-            ] {
-                game.world.set(source.0, source.1, source.2, chest).unwrap();
-                game.world
-                    .set(adjacent.0, adjacent.1, adjacent.2, stone)
-                    .unwrap();
-                let resident = game.world.chunks.len();
-                notices.lock().unwrap().clear();
-                queries.store(0, Ordering::SeqCst);
-                game.container_changed(source);
-                assert_eq!(queries.load(Ordering::SeqCst), 1);
-                assert!(notices.lock().unwrap().contains(&(
-                    BlockPos::new(far.0, far.1, far.2),
-                    BlockPos::new(source.0, source.1, source.2),
-                )));
-                assert_eq!(game.world.chunks.len(), resident);
-                assert!(!game.world.loaded(far.0, far.2));
-            }
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common.lv.world.chunks.clear();
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                let chest = registry.default_state("minecraft:chest").unwrap();
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                // Each case has its conductor loaded and its far cell across a chunk edge.
+                for (source, adjacent, far) in [
+                    ((14, 64, 8), (15, 64, 8), (16, 64, 8)),
+                    ((1, 64, 8), (0, 64, 8), (-1, 64, 8)),
+                    ((8, 64, 14), (8, 64, 15), (8, 64, 16)),
+                    ((8, 64, 1), (8, 64, 0), (8, 64, -1)),
+                ] {
+                    lp.common
+                        .lv
+                        .world
+                        .set(source.0, source.1, source.2, chest)
+                        .unwrap();
+                    lp.common
+                        .lv
+                        .world
+                        .set(adjacent.0, adjacent.1, adjacent.2, stone)
+                        .unwrap();
+                    let resident = lp.common.lv.world.chunks.len();
+                    notices.lock().unwrap().clear();
+                    queries.store(0, Ordering::SeqCst);
+                    game.container_changed(lp, source);
+                    assert_eq!(queries.load(Ordering::SeqCst), 1);
+                    assert!(notices.lock().unwrap().contains(&(
+                        BlockPos::new(far.0, far.1, far.2),
+                        BlockPos::new(source.0, source.1, source.2),
+                    )));
+                    assert_eq!(lp.common.lv.world.chunks.len(), resident);
+                    assert!(!lp.common.lv.world.loaded(far.0, far.2));
+                }
+            })
         });
     });
 }

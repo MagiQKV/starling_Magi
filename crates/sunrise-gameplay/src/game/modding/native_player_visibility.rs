@@ -1,9 +1,10 @@
 //! Whether one player's client is shown another, by the rules the entity tracker follows, and a
 //! block-change acknowledgement and a block shown to one player.
 use mod_api::{PlayerRef, PlayerWorldRefusal as Refusal};
-use sunrise_gameplay_common::game::native_server::PlayerRead;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
-use sunrise_sim::lan::{guest::Guest, player_shown::player_shown};
+use sunrise_sim::lan::{
+    PlayerBodies as _, PlayerRecords as _, guest::Guest, player_shown::player_shown,
+};
 use sunrise_world::registry::BlockStateId;
 
 /// `BlockPos.asLong` packs x and z in 26 signed bits and y in 12: a value outside wraps.
@@ -12,15 +13,13 @@ const VERTICAL: std::ops::Range<i32> = -(1 << 11)..(1 << 11);
 
 impl crate::game::ServerGame<'_> {
     /// The server's record of a player in its list, by handle.
-    fn listed_guest(&self, player: PlayerRef) -> Result<&Guest, Refusal> {
-        if self.common.native_lifecycle.epoch() != Some(player.entity().epoch()) {
-            return Err(Refusal::Stale);
-        }
-        let guests = &self.server.lan.as_ref().ok_or(Refusal::Stale)?.hub.guests;
-        let index = guests
-            .identity_index(player.uuid(), player.entity().id())
-            .ok_or(Refusal::Stale)?;
-        let guest = &guests[index];
+    fn listed_guest(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        player: PlayerRef,
+    ) -> Result<&Guest, Refusal> {
+        let key = self.server_player_key(lp, player).ok_or(Refusal::Stale)?;
+        let guest = self.player_key_row(key).ok_or(Refusal::Stale)?;
         if guest.is_fake() {
             Err(Refusal::NoConnection)
         } else if guest.placed {
@@ -32,15 +31,24 @@ impl crate::game::ServerGame<'_> {
     /// The connection of a player a client stands behind, in their turn or out of it.
     pub(in crate::game::server_side) fn player_connection(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         player: PlayerRef,
     ) -> Result<u32, Refusal> {
         if !self.common.is_logical_server() {
             return Err(Refusal::Client);
         }
-        let conn = match self.player_handle_read(player).ok_or(Refusal::Stale)? {
-            PlayerRead::Acting { .. } => self.server.lan_acting.ok_or(Refusal::NoConnection)?,
-            PlayerRead::Guest(g) if !g.is_fake() => g.conn,
-            PlayerRead::Guest(_) => return Err(Refusal::NoConnection),
+        let view = self.player_handle_view(lp, player).ok_or(Refusal::Stale)?;
+        let conn = if self.player_in_turn(view.key()) {
+            self.server
+                .players
+                .actor_conn()
+                .ok_or(Refusal::NoConnection)?
+        } else {
+            let guest = self.player_key_row(view.key()).ok_or(Refusal::Stale)?;
+            if guest.is_fake() {
+                return Err(Refusal::NoConnection);
+            }
+            guest.conn
         };
         let guest = self.server.lan.as_ref().and_then(|lan| lan.hub.guest(conn));
         match guest {
@@ -53,10 +61,11 @@ impl crate::game::ServerGame<'_> {
     /// next tick's block changes.
     pub(in crate::game) fn player_ack_block_changes(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         sequence: i32,
     ) -> Result<(), Refusal> {
-        let conn = self.player_connection(player)?;
+        let conn = self.player_connection(lp, player)?;
         if sequence < 0 {
             return Err(Refusal::NegativeSequence { sequence });
         }
@@ -67,11 +76,12 @@ impl crate::game::ServerGame<'_> {
     /// `Player.sendBlockChange`: one `BlockUpdate` to that player's client, now.
     pub fn player_show_block(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         pos: [i32; 3],
         state: BlockStateId,
     ) -> Result<(), Refusal> {
-        let conn = self.player_connection(player)?;
+        let conn = self.player_connection(lp, player)?;
         let [x, y, z] = pos;
         if !(HORIZONTAL.contains(&x) && VERTICAL.contains(&y) && HORIZONTAL.contains(&z)) {
             return Err(Refusal::PositionNotSendable { pos });
@@ -94,13 +104,17 @@ impl crate::game::ServerGame<'_> {
     /// `ServerPlayer.broadcastToPlayer` of `target` for `viewer` (`lan::player_shown`).
     pub(in crate::game) fn player_sees(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         viewer: PlayerRef,
         target: PlayerRef,
     ) -> Result<bool, Refusal> {
         if !self.common.is_logical_server() {
             return Err(Refusal::Client);
         }
-        let (v, t) = (self.listed_guest(viewer)?, self.listed_guest(target)?);
+        let (v, t) = (
+            self.listed_guest(lp, viewer)?,
+            self.listed_guest(lp, target)?,
+        );
         if v.uuid == t.uuid {
             return Ok(true);
         }
@@ -109,11 +123,27 @@ impl crate::game::ServerGame<'_> {
             .lan
             .as_ref()
             .and_then(|lan| lan.hub.hidden.get(&t.uuid).copied());
+        let players = crate::game::server_side::players::ServerPlayersRef::new(
+            &self.server.players,
+            &lp.common.pl,
+            &lp.pl,
+        );
+        let watching = players
+            .body_view(t.player)
+            .expect(crate::game::lan_crafting::NO_RECORD)
+            .presence
+            .watching;
+        let v_mode = players
+            .mode_view(v.player)
+            .expect(crate::game::lan_crafting::NO_RECORD);
+        let t_mode = players
+            .mode_view(t.player)
+            .expect(crate::game::lan_crafting::NO_RECORD);
         Ok(player_shown(
-            v.spectator(),
-            v.permission,
-            t.spectator(),
-            t.watching,
+            v_mode.spectator(),
+            v_mode.permission,
+            t_mode.spectator(),
+            watching,
             hidden,
         ))
     }

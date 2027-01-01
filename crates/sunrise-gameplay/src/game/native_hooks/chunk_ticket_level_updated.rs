@@ -9,10 +9,11 @@ impl crate::game::ServerGame<'_> {
     /// Server-side.
     pub(in crate::game) fn native_chunk_ticket_level_updated(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         chunk: ChunkRef,
         old: mod_api::ChunkTicketLevel,
         new: mod_api::ChunkTicketLevel,
     ) {
-        self.fire_chunk_ticket_level_updated(chunk, old, new);
+        self.fire_chunk_ticket_level_updated(lp, chunk, old, new);
     }
 }

@@ -28,6 +28,12 @@ pub fn with_mods<R>(mods: crate::Mods, f: impl FnOnce() -> R) -> R {
     )
 }
 
+/// Run with these mods and their registered Parts (including payload declarations) installed on this thread, restoring prior scopes on exit, refusal or unwind.
+pub fn with_registered_mods<R>(mods: crate::Mods, f: impl FnOnce() -> R) -> Result<R, Vec<String>> {
+    initialize_platform();
+    mod_vocab::testing::with_registered_parts(mods, crate::parts::tests::install_parts_fixture, f)
+}
+
 /// Install explicit raw serializer/type pairs for resource-loader fixtures.
 /// Each listed ID is declared in both independent registries by its namespace owner.
 pub fn with_recipe_types<R>(ids: &[&'static str], f: impl FnOnce() -> R) -> R {
@@ -41,23 +47,18 @@ pub fn with_recipe_types<R>(ids: &[&'static str], f: impl FnOnce() -> R) -> R {
             }
         }
     }
-    let entries = || {
-        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-        for id in ids {
-            groups
-                .entry(id.split_once(':').unwrap().0)
-                .or_default()
-                .push(*id);
-        }
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for id in ids {
         groups
-            .into_iter()
-            .map(|(ns, ids)| crate::ModEntry::new(ns, Box::new(RawTypes(ids))))
-            .collect::<Vec<_>>()
-    };
-    with_mods(entries().into(), || {
-        crate::__private::part_tests::install_parts_fixture(&entries()).unwrap();
-        f()
-    })
+            .entry(id.split_once(':').unwrap().0)
+            .or_default()
+            .push(*id);
+    }
+    let entries: Vec<_> = groups
+        .into_iter()
+        .map(|(ns, ids)| crate::ModEntry::new(ns, Box::new(RawTypes(ids))))
+        .collect();
+    with_registered_mods(entries.into(), f).unwrap()
 }
 
 #[cfg(test)]
@@ -129,4 +130,63 @@ fn a_mod_scope_does_not_freeze_the_next_scopes_registration() {
             );
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn with_registered_mods_restores_prior_parts_on_exit_refusal_and_unwind() {
+    struct Stat(&'static str);
+    #[mod_api::__subscriptions]
+    impl crate::Hooks for Stat {
+        fn register(&self, r: &mut dyn crate::Registrar, _: &crate::RegistrationContext) {
+            r.register_custom_stat(self.0).unwrap();
+        }
+    }
+    struct DuplicateStat;
+    #[mod_api::__subscriptions]
+    impl crate::Hooks for DuplicateStat {
+        fn register(&self, r: &mut dyn crate::Registrar, _: &crate::RegistrationContext) {
+            let _ = r.register_custom_stat("dup");
+            let _ = r.register_custom_stat("dup");
+        }
+    }
+
+    let outer: crate::Mods = vec![crate::ModEntry::new("outer", Box::new(Stat("one")))].into();
+    let inner: crate::Mods = vec![crate::ModEntry::new("inner", Box::new(Stat("two")))].into();
+    let bad: crate::Mods = vec![crate::ModEntry::new("bad", Box::new(DuplicateStat))].into();
+
+    with_registered_mods(outer, || {
+        assert_eq!(
+            mod_vocab::__private::custom_stat_declarations(),
+            ["outer:one"]
+        );
+        with_registered_mods(inner.clone(), || {
+            assert_eq!(
+                mod_vocab::__private::custom_stat_declarations(),
+                ["inner:two"]
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            mod_vocab::__private::custom_stat_declarations(),
+            ["outer:one"]
+        );
+        assert!(with_registered_mods(bad, || unreachable!()).is_err());
+        assert_eq!(
+            mod_vocab::__private::custom_stat_declarations(),
+            ["outer:one"]
+        );
+        let unwound = std::panic::catch_unwind(|| {
+            let panicked: crate::Mods =
+                vec![crate::ModEntry::new("inner", Box::new(Stat("two")))].into();
+            let _ = with_registered_mods(panicked, || panic!("boom"));
+        });
+        assert!(unwound.is_err());
+        assert_eq!(
+            mod_vocab::__private::custom_stat_declarations(),
+            ["outer:one"]
+        );
+    })
+    .unwrap();
+    assert!(mod_vocab::__private::custom_stat_declarations().is_empty());
 }

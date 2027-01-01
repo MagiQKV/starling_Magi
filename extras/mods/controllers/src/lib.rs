@@ -511,7 +511,8 @@ impl RuntimeState {
         // DualSense adaptive triggers + lightbar.
         let health = host
             .local_player()
-            .and_then(|p| host.living(p.entity()))
+            .and_then(|p| p.body(host))
+            .and_then(|b| host.living(b.entity()))
             .and_then(|l| l.health(host));
         let in_menu = host.observed_screen_id().is_some();
         let has_window = host.window_focused() || snap.settings.play_in_background;
@@ -1452,7 +1453,8 @@ impl mod_api::Hooks for Controllers {
         let a = event.original.position;
         let dist = host
             .local_player()
-            .and_then(|p| p.entity().position(host))
+            .and_then(|p| p.body(host))
+            .and_then(|b| b.entity().position(host))
             .map(|b| {
                 let dx = a[0] - b[0];
                 let dy = a[1] - b[1];

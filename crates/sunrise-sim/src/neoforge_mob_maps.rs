@@ -1,9 +1,10 @@
 //! Immutable, per-world built-in data maps. File codecs run before installation;
 //! simulation readers use exact registry identities and never parse JSON or lock
 //! a process-global current world. The common store owns each generation.
+use crate::fast_hash::FxHashMap;
 use crate::mobs::{Species, parrot, species, villager::VILLAGER_TYPES};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 #[derive(Clone, Copy, Debug)]
@@ -158,7 +159,7 @@ fn resource(value: &Value, name: &str) -> Result<String, String> {
         .map_err(|e| format!("{name}: {e}"))
 }
 fn number(value: &serde_json::value::RawValue) -> Result<&str, String> {
-    let text = value.get().trim();
+    let text = value.get().trim(); // java-string: JSON token text, no vanilla trim
     // RawValue already guarantees JSON syntax; only its value kind is unknown.
     if matches!(text.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
         Ok(text)
@@ -320,26 +321,27 @@ pub fn vanilla_layer(kind: Kind) -> BTreeMap<String, Value> {
 
 #[derive(Debug, Default)]
 pub struct NeoForgeMobMaps {
-    villager_distances: Option<HashMap<String, f32>>,
+    villager_distances: Option<FxHashMap<String, f32>>, // LOOKUP
     monster_room_mobs: Option<Arc<sunrise_world::worldgen::weighted::OptionalWeightedList<String>>>,
     parrot_imitations: Option<ParrotImitations>,
-    villager_types: Option<HashMap<String, u8>>,
-    hero_gifts: Option<HashMap<String, String>>,
-    vibration_frequencies: Option<HashMap<String, i32>>,
-    villager_compostables: Option<HashMap<String, bool>>,
+    villager_types: Option<FxHashMap<String, u8>>, // LOOKUP
+    hero_gifts: Option<FxHashMap<String, String>>, // LOOKUP
+    vibration_frequencies: Option<FxHashMap<String, i32>>, // LOOKUP
+    villager_compostables: Option<FxHashMap<String, bool>>, // LOOKUP
 }
 #[derive(Debug)]
 struct ParrotImitations {
-    by_id: HashMap<String, &'static str>,
+    by_id: FxHashMap<String, &'static str>, // LOOKUP
     sounds: Vec<&'static str>,
 }
-fn keyed<T>(values: BTreeMap<String, T>) -> HashMap<String, T> {
+fn keyed<T>(values: BTreeMap<String, T>) -> FxHashMap<String, T> {
     values
         .into_iter()
         .map(|(id, value)| (local_id(&id).to_owned(), value))
         .collect()
 }
-static VANILLA_DISTANCES: LazyLock<HashMap<String, f32>> = LazyLock::new(|| {
+// LOOKUP
+static VANILLA_DISTANCES: LazyLock<FxHashMap<String, f32>> = LazyLock::new(|| {
     vanilla_species()
         .filter_map(|(species, id)| {
             Some((
@@ -349,7 +351,8 @@ static VANILLA_DISTANCES: LazyLock<HashMap<String, f32>> = LazyLock::new(|| {
         })
         .collect()
 });
-static VANILLA_IMITATIONS: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
+// LOOKUP
+static VANILLA_IMITATIONS: LazyLock<FxHashMap<String, &'static str>> = LazyLock::new(|| {
     vanilla_species()
         .filter_map(|(species, id)| Some((local_id(&id).to_owned(), parrot::imitation(species)?)))
         .collect()
@@ -385,7 +388,7 @@ impl NeoForgeMobMaps {
         // Membership is vanilla union map keys. A removed vanilla entry uses
         // the parrot's own ambient sound, including in the cached rare draw.
         let union: BTreeSet<String> = VANILLA_IMITATIONS
-            .keys()
+            .keys() // ORDER-FREE: collected into a sorted set
             .map(|id| full_id(id))
             .chain(values.keys().cloned())
             .collect();

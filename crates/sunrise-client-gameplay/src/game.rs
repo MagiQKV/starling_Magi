@@ -37,8 +37,12 @@ use sunrise_gameplay_common::game::integrated_link;
 use sunrise_gameplay_common::game::saving;
 #[cfg(feature = "client")]
 macro_rules! client_game_side {
-    ($s:expr, $meta:expr) => {
+    ($lp:expr; $s:expr, $meta:expr) => {
+        client_game_side!($lp; $s, $meta; $lp.common.lv.dim())
+    };
+    ($lp:expr; $s:expr, $meta:expr; $dim:expr) => {
         sunrise_gameplay_common::game_side!(
+            $lp.common;
             $s.common,
             $meta,
             match &$s.client.remote {
@@ -48,7 +52,9 @@ macro_rules! client_game_side {
             $s.client
                 .remote
                 .as_ref()
-                .and_then(|remote| remote.tags.as_ref())
+                .and_then(|remote| remote.tags.as_ref()),
+            $s.client.streaming.biome_zoom;
+            $dim
         )
     };
 }
@@ -214,6 +220,7 @@ pub(in crate::game) struct SessionVideo {
 /// Read-only renderer state cached while `Game::renderer` is temporarily taken for `Renderer::render` so `ClientHost` queries keep working inside stage callbacks.
 #[derive(Clone, Copy)]
 pub(in crate::game) struct RenderSnapshot {
+    pub(in crate::game) gui_frame: Option<sunrise_client::window::GuiFrame>,
     pub(in crate::game) framebuffer: [u32; 2],
     pub(in crate::game) prepared_generation: Option<u64>,
     pub(in crate::game) staged_prepared_draws: u64,
@@ -272,6 +279,12 @@ impl ClientGame<'_> {
     /// device recovery, any newly opened device), a pack refused before is tried again
     /// (`native_shaders::follow_device`).
     pub fn set_renderer(&mut self, mut renderer: Box<Renderer>) {
+        self.client.native_shaders.has_had_renderer = true;
+        self.client
+            .native_shaders
+            .translation
+            .renderer_replaced(self.client.renderer.0.as_deref_mut());
+        self.client.native_shaders.running.clear();
         // The old renderer's pack builds still running: the new one waits for them, so the swap
         // doesn't.
         if let Some(old) = &mut self.client.renderer.0 {
@@ -298,7 +311,31 @@ impl ClientGame<'_> {
 pub struct ClientGame<'a> {
     pub common: sunrise_gameplay_common::game::CommonGame<'a>,
     pub client: client_side::ClientState,
+    /// The turn the client runs in; taken by `with_here` while a turn is running.
+    pub here: Option<ClientTurn>,
 }
+
+/// The client's side of a turn: the common boxes and the client's own player.
+#[cfg(feature = "client")]
+pub struct ClientSide;
+#[cfg(feature = "client")]
+impl sunrise_gameplay_common::game::TurnSide for ClientSide {
+    type Lv = ();
+    type Pl = ClientPlayer;
+}
+/// The client's own player beside the common player box.
+#[cfg(feature = "client")]
+#[derive(Default)]
+pub struct ClientPlayer {
+    /// The client's own player's attachment map.
+    pub attachments: sunrise_mod_runtime::attachments::ResidentAttachments,
+}
+#[cfg(feature = "client")]
+impl sunrise_gameplay_common::game::HasTurn for client_side::ClientState {
+    type TurnSide = ClientSide;
+}
+#[cfg(feature = "client")]
+pub type ClientTurn = sunrise_gameplay_common::game::Turn<ClientSide>;
 #[cfg(feature = "client")]
 impl<'a> std::ops::Deref for ClientGame<'a> {
     type Target = sunrise_gameplay_common::game::CommonGame<'a>;
@@ -774,7 +811,7 @@ pub(in crate::game) use client_side::remote_chunks;
 pub(in crate::game) use client_side::remote_mob_data;
 #[cfg(all(feature = "client", any(test, feature = "test-support")))]
 pub mod remote_mob_data_test_support {
-    pub use super::remote_mob_data::{apply_registry_data, tests::fixture_mob};
+    pub use super::remote_mob_data::{apply_anger_end, tests::fixture_mob};
 }
 #[cfg(feature = "client")]
 #[allow(unused_imports)]
@@ -1079,7 +1116,7 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// The orb's sprite and the camera's axes, once a frame however many runs of orbs draw.
-    pub(super) fn orb_frame(&self) -> OrbFrame {
+    pub(super) fn orb_frame(&self, lp: &crate::game::ClientTurn) -> OrbFrame {
         let sprite = self
             .client
             .gui
@@ -1087,11 +1124,14 @@ impl crate::game::ClientGame<'_> {
             .sprites
             .get("entity/experience/experience_orb")
             .copied();
-        let (yaw, pitch) = (self.common.yaw.to_radians(), self.common.pitch.to_radians());
+        let (yaw, pitch) = (
+            sunrise_core::jmath::to_radians(f64::from(lp.common.pl.yaw)),
+            sunrise_core::jmath::to_radians(f64::from(lp.common.pl.pitch)),
+        );
         let forward = glam::Vec3::new(
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
+            (-sunrise_core::jmath::sin(yaw) * sunrise_core::jmath::cos(pitch)) as f32,
+            -sunrise_core::jmath::sin(pitch) as f32,
+            (sunrise_core::jmath::cos(yaw) * sunrise_core::jmath::cos(pitch)) as f32,
         );
         let right = forward.cross(glam::Vec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
@@ -1108,8 +1148,8 @@ impl crate::game::ClientGame<'_> {
 #[cfg(any(test, feature = "test-support"))]
 impl crate::game::ClientGame<'_> {
     #[cfg(any(test, feature = "test-support"))]
-    pub fn hud(&mut self, size: [u32; 2]) -> HudBatch {
-        self.hud_with_reload(size, None)
+    pub fn hud(&mut self, lp: &mut ClientTurn, size: [u32; 2]) -> HudBatch {
+        self.hud_with_reload(lp, size, None)
     }
 }
 #[cfg(feature = "client")]
@@ -1154,8 +1194,9 @@ pub(in crate::game) struct WrappedClientInit {
         client_side::ClientOnly<Vec<sunrise_client::debug_entries::ActiveDebugRenderer>>,
     pickups: client_side::ClientOnly<pickups::Pickups>,
     title: client_side::ClientShared<Option<Title>>,
-    text_displays:
-        client_side::ClientOnly<indexmap::IndexMap<i32, text_displays::RemoteTextDisplay>>,
+    display_render: client_side::ClientOnly<
+        sunrise_sim::store::column::SlotColumn<text_displays::DisplayRender>,
+    >,
     recipe_ui: client_side::ClientOnly<recipe_book::RecipeUi>,
     spawners: client_side::ClientOnly<client_side::spawner_client::SpawnerState>,
     mod_screen: client_side::ClientOnly<Option<client_side::native_hooks_client::OpenNativeScreen>>,
@@ -1216,7 +1257,7 @@ impl<const NO_SLOT: bool> ConstructInit<NO_SLOT> {
             debug_renderers: client_side::ClientOnly::new(Vec::new()),
             pickups: client_side::ClientOnly::new(Default::default()),
             title: client_side::ClientShared::new(None),
-            text_displays: client_side::ClientOnly::new(Default::default()),
+            display_render: client_side::ClientOnly::new(Default::default()),
             recipe_ui: client_side::ClientOnly::new(Default::default()),
             spawners: client_side::ClientOnly::new(Default::default()),
             mod_screen: client_side::ClientOnly::new(None),
@@ -1348,7 +1389,22 @@ use client_side::screen_info;
 
 use sunrise_gameplay_common::game::SideGame;
 impl<'g> SideGame<'g> for ClientGame<'g> {
+    type TurnSide = ClientSide;
     type State = client_side::ClientState;
+    type At<'a>
+        = client_side::ClientAt<'a, 'g>
+    where
+        Self: 'a;
+    type AtRef<'a>
+        = client_side::ClientAtRef<'a, 'g>
+    where
+        Self: 'a;
+    fn at<'a>(&'a mut self, lp: &'a mut ClientTurn) -> Self::At<'a> {
+        client_side::ClientAt { g: self, lp }
+    }
+    fn at_ref<'a>(&'a self, lp: &'a ClientTurn) -> Self::AtRef<'a> {
+        client_side::ClientAtRef { g: self, lp }
+    }
     fn side_state(&self) -> &Self::State {
         &self.client
     }
@@ -1427,18 +1483,26 @@ impl ClientGame<'_> {
     const MOTION_OWN_PLAYER_FIRE: u64 = sunrise_gameplay_common::game::MOTION_OWN_PLAYER | 1;
 }
 
-impl sunrise_sim::crafting::CraftingRemainder for ClientGame<'_> {
+impl sunrise_sim::crafting::CraftingRemainder for crate::game::client_side::ClientAt<'_, '_> {
     fn crafting_remainder(
         &self,
         stack: &sunrise_items::items::ItemStack,
     ) -> Option<sunrise_items::items::ItemStack> {
-        sunrise_gameplay_common::game::native_block_states::NativeBlockStatesGameExt1::crafting_remainder(self, stack)
+        sunrise_gameplay_common::game::native_block_states::NativeBlockStatesGameExt1::crafting_remainder(&*self.g, &*self.lp, stack)
+    }
+}
+impl sunrise_sim::crafting::CraftingRemainder for crate::game::client_side::ClientAtRef<'_, '_> {
+    fn crafting_remainder(
+        &self,
+        stack: &sunrise_items::items::ItemStack,
+    ) -> Option<sunrise_items::items::ItemStack> {
+        sunrise_gameplay_common::game::native_block_states::NativeBlockStatesGameExt1::crafting_remainder(self.g, self.lp, stack)
     }
 }
 
-impl sunrise_sim::menu::SlotRules for ClientGame<'_> {
+impl sunrise_sim::menu::SlotRules for crate::game::client_side::ClientAt<'_, '_> {
     fn listens(&self, menu: &str) -> bool {
-        sunrise_gameplay_common::game::slot_rules::GameSlotRules::listens(self, menu)
+        sunrise_gameplay_common::game::slot_rules::GameSlotRules::listens(&*self.g, menu)
     }
 
     fn rule(
@@ -1452,12 +1516,12 @@ impl sunrise_sim::menu::SlotRules for ClientGame<'_> {
         max_stack: &mut u32,
     ) {
         sunrise_gameplay_common::game::slot_rules::GameSlotRules::rule(
-            self, menu, slot, stack, context, may_place, may_pickup, max_stack,
+            &*self.g, &*self.lp, menu, slot, stack, context, may_place, may_pickup, max_stack,
         );
     }
 
     fn pick_all_listens(&self, menu: &str) -> bool {
-        sunrise_gameplay_common::game::slot_rules::GameSlotRules::pick_all_listens(self, menu)
+        sunrise_gameplay_common::game::slot_rules::GameSlotRules::pick_all_listens(&*self.g, menu)
     }
 
     fn pick_all(
@@ -1470,18 +1534,55 @@ impl sunrise_sim::menu::SlotRules for ClientGame<'_> {
         allowed: &mut bool,
     ) {
         sunrise_gameplay_common::game::slot_rules::GameSlotRules::pick_all(
-            self, menu, slot, carried, stack, context, allowed,
+            &*self.g, &*self.lp, menu, slot, carried, stack, context, allowed,
+        );
+    }
+}
+impl sunrise_sim::menu::SlotRules for crate::game::client_side::ClientAtRef<'_, '_> {
+    fn listens(&self, menu: &str) -> bool {
+        sunrise_gameplay_common::game::slot_rules::GameSlotRules::listens(self.g, menu)
+    }
+
+    fn rule(
+        &self,
+        menu: &str,
+        slot: usize,
+        stack: &sunrise_items::items::ItemStack,
+        context: sunrise_sim::menu::SlotContext<'_>,
+        may_place: &mut bool,
+        may_pickup: &mut bool,
+        max_stack: &mut u32,
+    ) {
+        sunrise_gameplay_common::game::slot_rules::GameSlotRules::rule(
+            self.g, self.lp, menu, slot, stack, context, may_place, may_pickup, max_stack,
+        );
+    }
+
+    fn pick_all_listens(&self, menu: &str) -> bool {
+        sunrise_gameplay_common::game::slot_rules::GameSlotRules::pick_all_listens(self.g, menu)
+    }
+
+    fn pick_all(
+        &self,
+        menu: &str,
+        slot: usize,
+        carried: &sunrise_items::items::ItemStack,
+        stack: &sunrise_items::items::ItemStack,
+        context: sunrise_sim::menu::SlotContext<'_>,
+        allowed: &mut bool,
+    ) {
+        sunrise_gameplay_common::game::slot_rules::GameSlotRules::pick_all(
+            self.g, self.lp, menu, slot, carried, stack, context, allowed,
         );
     }
 }
 
-impl mod_api::AttachmentHost for ClientGame<'_> {
+impl mod_api::AttachmentHost for crate::game::client_side::ClientAt<'_, '_> {
     fn validate_attachment_key(
         &self,
         write: &mod_api::AttachmentStoreKey<'_>,
     ) -> std::result::Result<(), mod_api::AttachmentError> {
-        sunrise_gameplay_common::game::mod_api_host_common::GameAttachmentHost::validate_attachment_key(
-            self, write,
+        sunrise_gameplay_common::game::mod_api_host_common::GameAttachmentHost::validate_attachment_key(&*self.g, write,
         )
     }
 
@@ -1492,7 +1593,7 @@ impl mod_api::AttachmentHost for ClientGame<'_> {
         sync: bool,
     ) -> std::result::Result<(), mod_api::AttachmentError> {
         sunrise_gameplay_common::game::mod_api_host_common::GameAttachmentHost::validate_attachment(
-            self, namespace, name, sync,
+            &*self.g, namespace, name, sync,
         )
     }
 
@@ -1502,16 +1603,35 @@ impl mod_api::AttachmentHost for ClientGame<'_> {
         access: mod_api::AttachmentAccess,
     ) -> std::result::Result<&mut mod_api::Attachments, mod_api::AttachmentError> {
         sunrise_gameplay_common::game::mod_api_host_common::GameAttachmentHost::attachments(
-            self, holder, access,
+            &mut *self.g,
+            &mut *self.lp,
+            holder,
+            access,
         )
     }
 
     fn attachment_decode_context(&self) -> sunrise_mod_runtime::attachments::SharedCodecContext {
-        sunrise_gameplay_common::game::mod_api_host_common::GameAttachmentHost::attachment_decode_context(
-            self,
+        sunrise_gameplay_common::game::mod_api_host_common::GameAttachmentHost::attachment_decode_context(&*self.g, &*self.lp,
         )
     }
 }
 
 #[cfg(all(feature = "client", any(test, feature = "test-support")))]
 pub use client_side::native_entity_refs;
+
+#[cfg(feature = "client")]
+impl ClientGame<'_> {
+    /// Runs `f` with the turn the client holds; the entry from the window and the shell.
+    pub fn with_here<R>(&mut self, f: impl FnOnce(&mut Self, &mut ClientTurn) -> R) -> R {
+        let mut turn = self
+            .here
+            .take()
+            .expect("no turn in `here`: this call is already inside a turn");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, &mut turn)));
+        self.here = Some(turn);
+        match r {
+            Ok(v) => v,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+}

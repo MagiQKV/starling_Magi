@@ -2,6 +2,7 @@
 //! template containers): turned into client containers, with loot tables
 //! unpacked as `RandomizableContainer.unpackLootTable` would on first open.
 use crate::{containers::BlockEntity, items::ItemStack};
+use mod_api::ExplorationMap;
 use std::sync::Arc;
 use {
     sunrise_core::nbt::{Compound, JavaString, Tag},
@@ -14,67 +15,29 @@ use {
 const PENDING_MAP: &str = "sunrise:exploration_map";
 const CUSTOM_DATA: &str = "minecraft:custom_data";
 
-/// A generated chest's item, with its exploration map search kept in
-/// `minecraft:custom_data` (which vanilla loads as is).
-fn loot_item(s: &sunrise_world::loot::LootStack) -> ItemStack {
-    let mut item = ItemStack {
-        item: Arc::from(s.item.as_str()),
-        count: s.count.max(0) as u32,
-        damage: s.damage.max(0) as u32,
-        extra: None,
+/// Keep `map`'s search on `item` in `minecraft:custom_data` until the game can run it.
+pub fn set_pending_map(item: &mut ItemStack, map: &ExplorationMap) {
+    let search = Tag::compound([
+        ("destination", Tag::String(map.destination.as_str().into())),
+        ("decoration", Tag::String(map.decoration.as_str().into())),
+        ("zoom", Tag::Byte(map.zoom as i8)),
+        ("search_radius", Tag::Int(map.search_radius)),
+        (
+            "skip_existing_chunks",
+            Tag::Byte(i8::from(map.skip_existing_chunks)),
+        ),
+    ]);
+    let data = item.data_mut();
+    let mut custom = match data.other(CUSTOM_DATA) {
+        Some(Tag::Compound(custom)) => custom.clone(),
+        _ => Compound::new(),
     };
-    if let Some(map) = &s.exploration {
-        let search = Tag::compound([
-            ("destination", Tag::String(map.destination.as_str().into())),
-            ("decoration", Tag::String(map.decoration.as_str().into())),
-            ("zoom", Tag::Byte(map.zoom as i8)),
-            ("search_radius", Tag::Int(map.search_radius)),
-            (
-                "skip_existing_chunks",
-                Tag::Byte(i8::from(map.skip_existing_chunks)),
-            ),
-        ]);
-        item.data_mut()
-            .set_other(CUSTOM_DATA, Some(Tag::compound([(PENDING_MAP, search)])));
-    }
-    item
-}
-
-/// A rolled stack as an item with its enchantments (stored ones on a
-/// book), potion and ominous bottle level.
-pub fn loot_item_with_components(s: &sunrise_world::loot::LootStack) -> ItemStack {
-    let mut item = loot_item(s);
-    for (id, level) in &s.enchantments {
-        let level = (*level).max(0) as u32;
-        if &*item.item == "minecraft:enchanted_book" {
-            crate::item_data::set_level(&mut item.data_mut().stored_enchantments, id, level);
-        } else {
-            item.enchant(id, level);
-        }
-    }
-    if let Some(potion) = &s.potion {
-        item = item.with_potion(potion);
-    }
-    if let Some(level) = s.ominous_amplifier.filter(|l| *l > 0) {
-        item.data_mut().ominous_amplifier = Some(level.clamp(0, 4) as u8);
-    }
-    // set_stew_effect's `suspicious_stew_effects`.
-    for (effect, duration) in &s.stew_effects {
-        item.data_mut()
-            .stew_effects
-            .push((Arc::from(effect.as_str()), *duration));
-    }
-    for (id, text) in &s.names {
-        item.data_mut().set_loot_name(id, text);
-    }
-    for (id, value) in &s.components {
-        item.data_mut().set_loot_component(id, value);
-    }
-    item
+    custom.insert(JavaString::from(PENDING_MAP), search);
+    data.set_other(CUSTOM_DATA, Some(Tag::Compound(custom)));
 }
 
 /// The exploration map search an item still waits for, removed from it.
-pub fn take_pending_map(item: &mut ItemStack) -> Option<sunrise_world::loot::ExplorationMap> {
+pub fn take_pending_map(item: &mut ItemStack) -> Option<ExplorationMap> {
     let data = item.extra.as_deref_mut()?;
     let Tag::Compound(mut custom) = data.other(CUSTOM_DATA)?.clone() else {
         return None;
@@ -93,13 +56,13 @@ pub fn take_pending_map(item: &mut ItemStack) -> Option<sunrise_world::loot::Exp
         Some(Tag::Byte(v)) => Some(i32::from(*v)),
         _ => None,
     };
-    Some(sunrise_world::loot::ExplorationMap {
-        destination: text("destination")?,
-        decoration: text("decoration")?,
-        zoom: int("zoom").unwrap_or(2).clamp(0, 4) as u8,
-        search_radius: int("search_radius").unwrap_or(50),
-        skip_existing_chunks: int("skip_existing_chunks").unwrap_or(1) != 0,
-    })
+    Some(ExplorationMap::new(
+        text("destination")?,
+        text("decoration")?,
+        int("zoom").unwrap_or(2).clamp(0, 4) as u8,
+        int("search_radius").unwrap_or(50),
+        int("skip_existing_chunks").unwrap_or(1) != 0,
+    ))
 }
 
 /// Whether an item still waits for its exploration map search.
@@ -149,7 +112,11 @@ fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
             None
         }
     });
-    let id = declared.or_else(|| fallback.as_ref().map(BlockEntity::id))?;
+    let id = declared.or_else(|| {
+        fallback
+            .as_ref()
+            .map(|entity| crate::save::block_entity_id(entity, block))
+    })?;
     // A mod container loads as a saved one does: its declared slots, its table before
     // its items.
     if declared.is_some() && crate::save::block_mod_item_slots(block) > 0 {
@@ -164,13 +131,16 @@ fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
     }
     let mut tag = nbt.clone();
     // RandomizableContainer.tryLoadLootTable: with a table the items are not read.
-    if declared.is_none() && text(&tag, "LootTable").is_some() {
+    if declared.is_none()
+        && fallback
+            .as_ref()
+            .is_some_and(|entity| crate::save::randomizable_container(entity, block))
+        && text(&tag, "LootTable").is_some()
+    {
         tag.remove(&JavaString::from("Items"));
     }
-    // The declaration owns identity; structures supply its payload, not a factory call.
-    if declared.is_some() || !tag.contains_key(&JavaString::from("id")) {
-        tag.insert("id".into(), Tag::String(id.into()));
-    }
+    // The placed block owns entity identity, overwriting any foreign processor `id`.
+    tag.insert("id".into(), Tag::String(id.into()));
     for axis in ["x", "y", "z"] {
         tag.insert(axis.into(), Tag::Int(0));
     }
@@ -262,7 +232,6 @@ pub fn generated_container(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sunrise_world::loot::{ExplorationMap, LootStack};
 
     #[test]
     #[ignore = "daily"]
@@ -329,18 +298,18 @@ mod tests {
                     panic!("declared type did not override {block}");
                 };
                 assert_eq!(entity.id(), "test:machine");
-                assert_eq!(entity.nbt.get(&"energy".into()), Some(&Tag::Long(900)));
+                assert_eq!(entity.nbt.get_str("energy"), Some(&Tag::Long(900)));
                 if block == "test:ornate_banner" {
                     assert_eq!(
-                        entity.nbt.get(&"LootTable".into()),
+                        entity.nbt.get_str("LootTable"),
                         Some(&Tag::String("test:loot".into()))
                     );
                     assert!(entity.items.is_empty());
-                    assert_eq!(entity.nbt.get(&"Items".into()), nbt.get(&"Items".into()));
+                    assert_eq!(entity.nbt.get_str("Items"), nbt.get_str("Items"));
                     continue;
                 }
                 // RandomizableContainer.tryLoadLootTable: a table leaves the payload and Items is not read.
-                assert_eq!(entity.nbt.get(&"LootTable".into()), None);
+                assert_eq!(entity.nbt.get_str("LootTable"), None);
                 assert!(entity.items.iter().all(Option::is_none));
                 let (_, loot) = generated_container(block, &nbt).unwrap();
                 assert!(loot.is_some(), "the press's table waits beside it");
@@ -421,64 +390,56 @@ mod tests {
         assert!(g.exact_teleport);
     }
 
-    #[test]
-    fn placed_chest_loot_keeps_its_enchantments_and_potions() {
-        let stack =
-            |item: &str, enchantments: Vec<(String, i32)>, potion: Option<&str>| LootStack {
-                item: item.into(),
-                count: 1,
-                damage: 0,
-                enchantments,
-                potion: potion.map(str::to_owned),
-                map: false,
-                exploration: None,
-                ominous_amplifier: None,
-                stew_effects: Vec::new(),
-                names: Vec::new(),
-                components: Vec::new(),
-            };
-        // An End city chest's enchant_with_levels roll.
-        let boots = loot_item_with_components(&stack(
-            "minecraft:diamond_boots",
-            vec![
-                ("minecraft:protection".into(), 3),
-                ("minecraft:unbreaking".into(), 2),
-            ],
-            None,
-        ));
-        assert_eq!(boots.enchantments().len(), 2);
-        // A book's go into stored_enchantments.
-        let book = loot_item_with_components(&stack(
-            "minecraft:enchanted_book",
-            vec![("minecraft:mending".into(), 1)],
-            None,
-        ));
-        assert!(book.enchantments().is_empty());
-        assert_eq!(book.stored_enchantments().len(), 1);
-        let arrow = loot_item_with_components(&stack(
-            "minecraft:tipped_arrow",
-            Vec::new(),
-            Some("minecraft:slowness"),
-        ));
-        assert_eq!(arrow.potion(), Some("minecraft:slowness"));
-    }
-
     /// Publishing a new world's pack snapshot does not change in-flight rolls.
     #[test]
     fn loot_snapshot_retains_in_flight_data_on_publication() {
-        use sunrise_world::loot::PackOverlay;
+        use sunrise_core::identifier::Identifier;
+        use sunrise_world::loot::bind::{GenerationSources, LootRegistry};
+        use sunrise_world::loot::{PackOverlay, kinds::RegistryKind};
+        use sunrise_world::rows::{RegistryRows, RowRegistry};
+        struct NoSources;
+        impl RegistryRows for NoSources {
+            fn row(&self, _: RowRegistry, _: &Identifier) -> Option<u32> {
+                None
+            }
+            fn has_tag(&self, _: RowRegistry, _: &Identifier, _: u32) -> bool {
+                false
+            }
+        }
+        impl GenerationSources for NoSources {
+            fn rows(&self) -> &dyn RegistryRows {
+                self
+            }
+            fn has_entry(&self, _: RegistryKind, _: &Identifier) -> bool {
+                false
+            }
+            fn has_tag(&self, _: RegistryKind, _: &Identifier) -> bool {
+                false
+            }
+            fn has_row_tag(&self, _: RowRegistry, _: &Identifier) -> bool {
+                false
+            }
+            fn has_param_set(&self, _: &Identifier) -> bool {
+                false
+            }
+            fn registered(&self) -> Option<&dyn LootRegistry> {
+                None
+            }
+        }
         let root =
             std::env::temp_dir().join(format!("sunrise-loot-snapshot-{}", std::process::id()));
         std::fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
         std::fs::write(root.join("items.json"), "{}").unwrap();
         let defaults = sunrise_world::item_defaults::read(&root).unwrap();
-        let first = Arc::new(LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap());
+        let first = Arc::new(
+            LootData::load(&root, &PackOverlay::NONE, &defaults, |_| {}, &NoSources).unwrap(),
+        );
         let files = [(
             "loot_table/chests/x".to_owned(),
             vec![br#"{"pools": []}"#.to_vec()],
         )];
         let packs = PackOverlay::new(&files);
-        let other = Arc::new(LootData::load(&root, &packs, &defaults).unwrap());
+        let other = Arc::new(LootData::load(&root, &packs, &defaults, |_| {}, &NoSources).unwrap());
 
         let snapshot = LootSnapshot::default();
         let worker = snapshot.clone();
@@ -492,25 +453,19 @@ mod tests {
 
     #[test]
     fn exploration_maps_wait_in_custom_data_until_searched() {
-        let mut stack = LootStack {
-            item: "minecraft:buried_treasure_map".into(),
-            count: 1,
-            damage: 0,
-            enchantments: Vec::new(),
-            potion: None,
-            map: true,
-            exploration: Some(Box::new(ExplorationMap::from_json(&serde_json::json!({
-                "decoration": "minecraft:red_x",
-                "destination": "#minecraft:on_treasure_maps",
-                "skip_existing_chunks": false,
-                "zoom": 1
-            })))),
-            ominous_amplifier: None,
-            stew_effects: Vec::new(),
-            names: Vec::new(),
-            components: Vec::new(),
+        let search = ExplorationMap::new(
+            "minecraft:on_treasure_maps".into(),
+            "minecraft:red_x".into(),
+            1,
+            50,
+            false,
+        );
+        let map_item = |id: &str| {
+            let mut item = ItemStack::new(id, 1);
+            set_pending_map(&mut item, &search);
+            item
         };
-        let mut item = loot_item(&stack);
+        let mut item = map_item("minecraft:buried_treasure_map");
         assert!(has_pending_map(&item));
         // The rest of custom_data stays.
         if let Some(Tag::Compound(mut custom)) = item.data().unwrap().other(CUSTOM_DATA).cloned() {
@@ -518,30 +473,18 @@ mod tests {
             item.data_mut()
                 .set_other(CUSTOM_DATA, Some(Tag::Compound(custom)));
         }
-        let map = take_pending_map(&mut item).unwrap();
-        assert_eq!(
-            map,
-            ExplorationMap {
-                destination: "minecraft:on_treasure_maps".into(),
-                decoration: "minecraft:red_x".into(),
-                zoom: 1,
-                search_radius: 50,
-                skip_existing_chunks: false,
-            }
-        );
+        assert_eq!(take_pending_map(&mut item), Some(search.clone()));
         assert!(!has_pending_map(&item));
         assert!(take_pending_map(&mut item).is_none());
         let custom = item.data().unwrap().preserved_components();
         assert_eq!(custom.len(), 1);
         assert_eq!(custom[0].1.get("note"), Some(&Tag::Int(7)));
         // Only the search: the component goes away with it.
-        stack.item = "minecraft:abandoned_camp_map".into();
-        let mut item = loot_item(&stack);
+        let mut item = map_item("minecraft:abandoned_camp_map");
         take_pending_map(&mut item).unwrap();
         assert!(item.data().unwrap().preserved_components().is_empty());
         // A plain item has nothing pending.
-        stack.exploration = None;
-        assert!(!has_pending_map(&loot_item(&stack)));
+        assert!(!has_pending_map(&ItemStack::new("minecraft:map", 1)));
     }
 
     /// The End cities' tower tops save their banners' patterns in the
@@ -581,5 +524,112 @@ mod tests {
             panic!("a banner block makes a banner block entity");
         };
         assert!(bare.layers.is_empty());
+    }
+
+    /// Chunk promotion derives entity identity from the placed block state for both ID-less and foreign-ID NBT.
+    #[test]
+    fn promoted_block_entities_derive_identity_from_placed_block() {
+        let Tag::Compound(idless_sand) = Tag::compound([(
+            "LootTable",
+            Tag::String("minecraft:archaeology/desert_well".into()),
+        )]) else {
+            unreachable!()
+        };
+        let Tag::Compound(foreign_sand) = Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            (
+                "LootTable",
+                Tag::String("minecraft:archaeology/desert_well".into()),
+            ),
+            (
+                "Items",
+                Tag::List(vec![Tag::compound([
+                    ("Slot", Tag::Byte(0)),
+                    ("id", Tag::String("minecraft:stick".into())),
+                    ("count", Tag::Int(1)),
+                ])]),
+            ),
+        ]) else {
+            unreachable!()
+        };
+        let Tag::Compound(foreign_stone) = Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            (
+                "LootTable",
+                Tag::String("minecraft:chests/igloo_chest".into()),
+            ),
+        ]) else {
+            unreachable!()
+        };
+        let Tag::Compound(foreign_container) = Tag::compound([
+            ("id", Tag::String("minecraft:brushable_block".into())),
+            (
+                "LootTable",
+                Tag::String("minecraft:chests/igloo_chest".into()),
+            ),
+        ]) else {
+            unreachable!()
+        };
+        let Tag::Compound(foreign_pot) = Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            (
+                "LootTable",
+                Tag::String("minecraft:pots/trial_chambers/corridor".into()),
+            ),
+        ]) else {
+            unreachable!()
+        };
+        let pending = vec![
+            ([1, 64, 1], idless_sand),
+            ([2, 64, 1], foreign_sand),
+            ([3, 64, 1], foreign_stone),
+            ([4, 64, 1], foreign_container.clone()),
+            ([5, 64, 1], foreign_container),
+            ([6, 64, 1], foreign_pot),
+        ];
+        let promoted = promote(&pending, |pos| match pos[0] {
+            1 | 2 => "minecraft:suspicious_sand",
+            3 => "minecraft:stone",
+            4 => "minecraft:copper_chest",
+            5 => "minecraft:barrel",
+            6 => "minecraft:decorated_pot",
+            _ => "minecraft:air",
+        });
+        assert_eq!(promoted.modelled.len(), 4);
+        for x in [1, 2] {
+            let entity = promoted
+                .modelled
+                .iter()
+                .find(|(pos, _)| *pos == (x, 64, 1))
+                .map(|(_, entity)| entity)
+                .unwrap_or_else(|| panic!("missing brushable at x={x}"));
+            let BlockEntity::Brushable(brushable) = entity else {
+                panic!("expected Brushable at x={x}, got {entity:?}");
+            };
+            assert_eq!(
+                brushable.loot_table,
+                Some(Tag::String("minecraft:archaeology/desert_well".into()))
+            );
+            assert!(!promoted.pending_loot.contains_key(&(x, 64, 1)));
+        }
+        assert!(
+            !promoted.modelled.iter().any(|(pos, _)| *pos == (3, 64, 1)),
+            "stone must drop foreign block entity NBT"
+        );
+        for x in [4, 5] {
+            let entity = promoted
+                .modelled
+                .iter()
+                .find(|(pos, _)| *pos == (x, 64, 1))
+                .map(|(_, entity)| entity)
+                .unwrap_or_else(|| panic!("missing chest container at x={x}"));
+            assert!(matches!(entity, BlockEntity::Chest(slots) if slots.len() == 27));
+            assert!(promoted.pending_loot.contains_key(&(x, 64, 1)));
+        }
+        assert_eq!(promoted.unmodelled.len(), 1);
+        assert_eq!(
+            promoted.unmodelled[0].get("id"),
+            Some(&Tag::String("minecraft:decorated_pot".into()))
+        );
     }
 }

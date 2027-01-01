@@ -27,7 +27,7 @@ impl mod_api::Hooks for Registration {
             .transform(
                 move |data: &mut mod_api::Compound, t: mod_api::StructureTransform| {
                     calls.lock().unwrap().push(t);
-                    let facing = match data.get(&"facing".into()) {
+                    let facing = match data.get_str("facing") {
                         Some(Tag::String(s)) => s.to_string().unwrap(),
                         _ => return Err(mod_api::TransformRefusal::new("missing facing")),
                     };
@@ -226,7 +226,7 @@ fn template(resources: &StructureResources, block: &str, data: &Compound) -> Str
         ("size", Tag::List(vec![Tag::Int(1); 3])),
         (
             "palette",
-            Tag::List(vec![Tag::compound([("Name", Tag::String(block.into()))])]),
+            Tag::List(vec![Tag::compound([("id", Tag::String(block.into()))])]),
         ),
         (
             "blocks",
@@ -419,7 +419,7 @@ fn structure_transform_placement_rotations_mirrors_unset_and_refusal() {
                 )
             );
             assert_eq!(
-                world.stored.unwrap().get(&"facing".into()),
+                world.stored.unwrap().get_str("facing"),
                 Some(&Tag::String(expected.into()))
             );
         }
@@ -427,7 +427,7 @@ fn structure_transform_placement_rotations_mirrors_unset_and_refusal() {
         for (mirror, expected) in [(Mirror::LeftRight, "east"), (Mirror::FrontBack, "west")] {
             let (world, _) = place(&resources, "test:machine", "east", Rotation::None, mirror);
             assert_eq!(
-                world.stored.unwrap().get(&"facing".into()),
+                world.stored.unwrap().get_str("facing"),
                 Some(&Tag::String(expected.into()))
             );
             assert!(calls.lock().unwrap().pop().is_some());
@@ -465,7 +465,7 @@ fn structure_transform_placement_rotations_mirrors_unset_and_refusal() {
             Mirror::None,
         );
         assert_eq!(
-            world.stored.unwrap().get(&"facing".into()),
+            world.stored.unwrap().get_str("facing"),
             Some(&Tag::String("east".into()))
         );
         let logs = LOG.0.lock().unwrap();
@@ -682,83 +682,85 @@ fn structure_transform_survives_real_datapack_reload_with_its_registry() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let dir = tempfile::tempdir().unwrap();
-            let mut request = WorldRequest::new(
-                "transform_reload",
-                Some("transform_reload"),
-                Some(1),
-                true,
-                None,
-                Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
-            )
-            .unwrap();
-            request.save_root = dir.path().to_owned();
-            let prepared = game.prepare_world_and_rules(request).unwrap();
-            game.finish_open_world(prepared).unwrap();
-            let registry = game.pack.assets.registry;
-            let frozen = registry
-                .structure_block_entity_transform
-                .get()
-                .unwrap()
-                .clone();
-            let transforms = StateTransforms::from_json(
-                &std::fs::read_to_string(
-                    game.options
-                        .resources
-                        .join("worldgen/blocks/structure-blocks.json"),
+            game.with_turn(|game, lp| {
+                let dir = tempfile::tempdir().unwrap();
+                let mut request = WorldRequest::new(
+                    "transform_reload",
+                    Some("transform_reload"),
+                    Some(1),
+                    true,
+                    None,
+                    Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
                 )
-                .unwrap(),
-                registry.len(),
-            )
-            .unwrap();
-            let resources = StructureResources::new(
-                registry,
-                transforms,
-                dir.path(),
-                Default::default(),
-                &Default::default(),
-            );
-            let check_placement = || {
-                let (world, _) = place_block(
-                    &resources,
-                    "test:machine",
-                    "north",
-                    "minecraft:furnace",
-                    Rotation::Clockwise90,
-                    Mirror::None,
-                );
-                assert_eq!(
-                    world.stored.unwrap().get(&"facing".into()),
-                    Some(&Tag::String("east".into()))
-                );
-                assert_eq!(
-                    registry.state(world.state).unwrap().properties["facing"],
-                    "east"
-                );
-            };
-            check_placement();
-            assert!(game.run_command("reload"));
-            assert!(std::ptr::eq(registry, game.pack.assets.registry));
-            assert!(Arc::ptr_eq(
-                &frozen,
-                game.pack
-                    .assets
-                    .registry
+                .unwrap();
+                request.save_root = dir.path().to_owned();
+                let prepared = game.prepare_world_and_rules(request).unwrap();
+                game.finish_open_world(lp, prepared).unwrap();
+                let registry = game.pack.assets.registry;
+                let frozen = registry
                     .structure_block_entity_transform
                     .get()
                     .unwrap()
-            ));
-            check_placement();
-            assert_eq!(
-                *calls.lock().unwrap(),
-                vec![
-                    mod_api::StructureTransform::new(
-                        mod_api::StructureRotation::Clockwise90,
-                        mod_api::StructureMirror::None
+                    .clone();
+                let transforms = StateTransforms::from_json(
+                    &std::fs::read_to_string(
+                        game.options
+                            .resources
+                            .join("worldgen/blocks/structure-blocks.json"),
+                    )
+                    .unwrap(),
+                    registry.len(),
+                )
+                .unwrap();
+                let resources = StructureResources::new(
+                    registry,
+                    transforms,
+                    dir.path(),
+                    Default::default(),
+                    &Default::default(),
+                );
+                let check_placement = || {
+                    let (world, _) = place_block(
+                        &resources,
+                        "test:machine",
+                        "north",
+                        "minecraft:furnace",
+                        Rotation::Clockwise90,
+                        Mirror::None,
                     );
-                    2
-                ]
-            );
+                    assert_eq!(
+                        world.stored.unwrap().get_str("facing"),
+                        Some(&Tag::String("east".into()))
+                    );
+                    assert_eq!(
+                        registry.state(world.state).unwrap().properties["facing"],
+                        "east"
+                    );
+                };
+                check_placement();
+                assert!(game.run_command(lp, "reload"));
+                assert!(std::ptr::eq(registry, game.pack.assets.registry));
+                assert!(Arc::ptr_eq(
+                    &frozen,
+                    game.pack
+                        .assets
+                        .registry
+                        .structure_block_entity_transform
+                        .get()
+                        .unwrap()
+                ));
+                check_placement();
+                assert_eq!(
+                    *calls.lock().unwrap(),
+                    vec![
+                        mod_api::StructureTransform::new(
+                            mod_api::StructureRotation::Clockwise90,
+                            mod_api::StructureMirror::None
+                        );
+                        2
+                    ]
+                );
+            })
         })
     });
 }

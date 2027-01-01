@@ -1,0 +1,7 @@
+# PACKAGE TEST TARGET daily REASON
+sunrise-gameplay game::client_side::potions::tests::lingering_potion_cloud_ticks_shrinks_applies_and_expires_via_ordered_tick lib daily resources
+sunrise-gameplay game::server_side::transactions_server::tests::host_transaction_abort_rolls_back_spawns_removals_synced_data_and_tags lib daily resources
+sunrise-gameplay game::server_side::transactions_server::tests::nested_host_transaction_commit_and_outer_abort_rolls_back_store_writes lib daily resources
+sunrise-sim mobs::world::env_witness_tests::mob_world_sky_light_honours_has_skylight_in_overworld_end_and_nether lib daily resources
+sunrise-sim mobs::world::env_witness_tests::mob_world_is_bright_outside_respects_sky_darken_and_fixed_time lib daily resources
+sunrise-sim mobs::world::env_witness_tests::mob_world_env_evaluates_bees_stay_in_hive_at_rain_0_1_and_night lib daily resources

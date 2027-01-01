@@ -88,8 +88,12 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// A dialog the game itself shows, in the server dialogs' look.
-    pub(in crate::game) fn show_local_dialog(&mut self, tag: &Tag) {
-        self.show_dialog(tag);
+    pub(in crate::game) fn show_local_dialog(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        tag: &Tag,
+    ) {
+        self.show_dialog(lp, tag);
         if let Some(open) = self.client.dialogs.0.open.as_mut() {
             open.local = true;
         }

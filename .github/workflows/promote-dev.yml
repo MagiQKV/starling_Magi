@@ -1,83 +1,195 @@
 name: promote dev
-# A Dev build is published as two drafts, sdk-<sha> and dev-<date>-<short> (nightly-build.yml kind dev), tested from
-# them (docs/release-flow.md "Dev"), and made public here, by hand, with nothing rebuilt: both drafts are checked as
-# launchers check them, the game's sdk.json must be its SDK's, then the SDK is made public, then the game, then the
-# Dev builds older than a week are pruned and the SDK's generated modding book is published.
+# Promotes a Dev build's draft SDK (sdk-<sha>) and game draft (dev-[<target>-]<date>-<short>) to public, SDK first.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: The Dev build's draft, dev-<date>-<short>
+        description: The Dev build's draft, dev-[<target>-]<date>-<short>
         type: string
         required: true
 permissions:
   contents: read
 concurrency:
-  group: promote-dev
+  group: promote-dev-${{ inputs.tag }}
   cancel-in-progress: false
 defaults:
   run:
     shell: bash
 jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # required to view draft releases ($TAG and sdk-<sha>)
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      target: ${{ steps.resolve.outputs.target }}
+      branch: ${{ steps.resolve.outputs.branch }}
+      sign_for: ${{ steps.resolve.outputs.sign_for }}
+      also_for: ${{ steps.resolve.outputs.also_for }}
+      game_id: ${{ steps.resolve.outputs.game_id }}
+      sdk_id: ${{ steps.resolve.outputs.sdk_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Authorize branch, validate tag, and resolve release IDs
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
+          VERSIONED_26_3_TAGS: ${{ vars.VERSIONED_26_3_TAGS }}
+        run: |
+          set -euo pipefail
+          if [[ "${RELEASES_PAUSED:-}" == "1" ]]; then
+            echo "::error::refused: RELEASES_PAUSED=1 — cannot promote a draft dev release to public while releases are paused"
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/auth.out" "$RUNNER_TEMP/tag.out"
+          GITHUB_OUTPUT="$RUNNER_TEMP/auth.out" python3 tools/release_train.py authorize \
+            --publish-kind dev --dry-run false --require-publish
+          target=$(awk -F= '$1 == "target" { print $2; exit }' "$RUNNER_TEMP/auth.out")
+          branch=$(awk -F= '$1 == "branch" { print $2; exit }' "$RUNNER_TEMP/auth.out")
+          [[ -n "$target" && -n "$branch" ]] || { echo "::error::authorize did not output target and branch"; exit 1; }
+          GITHUB_OUTPUT="$RUNNER_TEMP/tag.out" python3 tools/release_train.py parse-release-tag \
+            --publish-kind dev --tag "$TAG" --target "$target"
+          sign_for=$(awk -F= '$1 == "sign_for" { print $2; exit }' "$RUNNER_TEMP/tag.out")
+          also_for=$(awk -F= '$1 == "also_for" { print $2; exit }' "$RUNNER_TEMP/tag.out")
+          short=$(awk -F= '$1 == "short" { print $2; exit }' "$RUNNER_TEMP/tag.out")
+          [[ -n "$sign_for" && "$also_for" == "$TAG" && -n "$short" ]] \
+            || { echo "::error::parse-release-tag returned unexpected outputs for $TAG"; exit 1; }
+          git fetch -q --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+          game_meta=$(gh release view "$TAG" --json databaseId,targetCommitish,isDraft)
+          game_id=$(jq -r '.databaseId // empty' <<< "$game_meta")
+          is_draft=$(jq -r '.isDraft' <<< "$game_meta")
+          sha=$(jq -r '.targetCommitish // empty' <<< "$game_meta")
+          [[ "$is_draft" == true ]] || { echo "::error::$TAG is not a draft"; exit 1; }
+          [[ "$game_id" =~ ^[0-9]+$ ]] || { echo "::error::could not resolve release id for $TAG"; exit 1; }
+          python3 tools/release_train.py parse-release-tag \
+            --publish-kind dev --tag "$TAG" --target "$target" --short "$short" --commit "$sha" > /dev/null
+          git merge-base --is-ancestor "$sha" "refs/remotes/origin/$branch" \
+            || { echo "::error::$TAG targets $sha, which is not on $branch"; exit 1; }
+          SHA="$sha" TARGET="$target" python3 -c 'import os; from tools import release_train as t; t.assert_commit_version(os.environ["SHA"], os.environ["TARGET"])'
+          sdk_meta=$(gh release view "sdk-$sha" --json databaseId)
+          sdk_id=$(jq -r '.databaseId // empty' <<< "$sdk_meta")
+          [[ "$sdk_id" =~ ^[0-9]+$ ]] || { echo "::error::could not resolve release id for sdk-$sha"; exit 1; }
+          {
+            echo "sha=$sha"
+            echo "target=$target"
+            echo "branch=$branch"
+            echo "sign_for=$sign_for"
+            echo "also_for=$also_for"
+            echo "game_id=$game_id"
+            echo "sdk_id=$sdk_id"
+          } >> "$GITHUB_OUTPUT"
+
   promote:
-    if: github.ref == 'refs/heads/main'
-    # A publisher stays on GitHub's runner (tests/test_nightly.py).
+    needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write  # the two releases, and to see them while they are drafts
+      contents: write
+    concurrency:
+      group: sdk-release-write-${{ needs.resolve.outputs.sha }}
+      cancel-in-progress: false
+      queue: max
     outputs:
-      sha: ${{ steps.check.outputs.sha }}
+      sha: ${{ needs.resolve.outputs.sha }}
       sdk: ${{ steps.public.outputs.sdk }}
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ inputs.tag }}
-      SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Both drafts, complete and signed as launchers check them
-        id: check
-        run: |
-          set -euo pipefail
-          [[ "$TAG" =~ ^dev-[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9a-f]{7})$ ]] || { echo "::error::$TAG is not dev-<date>-<short>"; exit 1; }
-          short=${BASH_REMATCH[1]}
-          [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]] || { echo "::error::$TAG is not a draft"; exit 1; }
-          sha=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)
-          [[ "$sha" =~ ^[0-9a-f]{40}$ && "${sha:0:7}" == "$short" ]] || { echo "::error::$TAG targets $sha, not a commit $short…"; exit 1; }
-          game="$RUNNER_TEMP/$TAG" sdk="$RUNNER_TEMP/sdk-$sha"
-          gh release download "$TAG" -D "$game"
-          gh release download "sdk-$sha" -D "$sdk"
-          python3 tools/ci/nightly.py verify-sums --tag dev --publishing "$game"
-          python3 tools/ci/nightly.py verify-sums --tag "$TAG" --signature SHA256SUMS.v2.sig --publishing "$game"
-          python3 tools/ci/nightly.py verify-sums --tag "sdk-$sha" --publishing "$sdk"
-          python3 tools/ci/nightly.py require-sdk --draft "$sha"
-          cmp "$game/sdk.json" "$sdk/sdk.json" || { echo "::error::$TAG carries another SDK index than sdk-$sha's"; exit 1; }
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - name: The SDK public, then the game
+      - name: Verify both sdk-<sha> and the Dev game release, then publish SDK first
         id: public
         env:
-          SHA: ${{ steps.check.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          TARGET: ${{ needs.resolve.outputs.target }}
+          SIGN_FOR: ${{ needs.resolve.outputs.sign_for }}
+          ALSO_FOR: ${{ needs.resolve.outputs.also_for }}
+          GAME_ID: ${{ needs.resolve.outputs.game_id }}
+          SDK_ID: ${{ needs.resolve.outputs.sdk_id }}
+          RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
+          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: |
           set -euo pipefail
-          sdk=false
-          if [[ "$(gh release view "sdk-$SHA" --json isDraft --jq .isDraft)" == true ]]; then
-            gh release edit "sdk-$SHA" --draft=false --prerelease --latest=false
-            sdk=true
+          if [[ "${RELEASES_PAUSED:-}" == "1" ]]; then
+            echo "::error::refused: RELEASES_PAUSED=1 — cannot promote sdk-$SHA or $TAG to public while releases are paused"
+            exit 1
           fi
-          echo "sdk=$sdk" >> "$GITHUB_OUTPUT"
-          gh release edit "$TAG" --draft=false --prerelease --latest=false
-          python3 tools/ci/nightly.py prune-dev --days 7
-          echo "### Made public: $([[ $sdk == true ]] && echo "sdk-$SHA, then ")$TAG" >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/ci/nightly.py check-no-recovery --id "$SDK_ID"
+          python3 tools/ci/nightly.py check-no-recovery --id "$GAME_ID"
+          sdk_live=$(gh api "repos/$GITHUB_REPOSITORY/releases/$SDK_ID")
+          game_live=$(gh api "repos/$GITHUB_REPOSITORY/releases/$GAME_ID")
+          [[ "$(jq -r '.tag_name // empty' <<< "$sdk_live")" == "sdk-$SHA" ]] \
+            || { echo "::error::release $SDK_ID no longer matches sdk-$SHA"; exit 1; }
+          [[ "$(jq -r '.tag_name // empty' <<< "$game_live")" == "$TAG" ]] \
+            || { echo "::error::release $GAME_ID no longer matches $TAG"; exit 1; }
+          [[ "$(jq -r '.draft' <<< "$game_live")" == true ]] \
+            || { echo "::error::$TAG is no longer a draft"; exit 1; }
+          sdk_is_draft=$(jq -r '.draft' <<< "$sdk_live")
+          sdk="$RUNNER_TEMP/sdk-$SHA"
+          game="$RUNNER_TEMP/$TAG"
+          rm -rf "$sdk" "$game"
+          python3 tools/ci/nightly.py download-release-by-id "$SDK_ID" "$sdk" --expect-tag "sdk-$SHA" > /dev/null
+          python3 tools/ci/nightly.py download-release-by-id "$GAME_ID" "$game" --expect-tag "$TAG" > /dev/null
+          [[ ! -f "$sdk/sunrise-attach-recovery.json" && ! -f "$game/sunrise-attach-recovery.json" ]] \
+            || { echo "::error::refused: active sunrise-attach-recovery.json WAL asset detected"; exit 1; }
+          python3 tools/ci/nightly.py verify-sums --tag "sdk-$SHA" --publishing "$sdk"
+          python3 - "$SHA" "$TARGET" "$sdk" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from tools.ci import nightly
+
+          sha, target, sdk_dir = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+          doc = nightly.checked_index(sha, (sdk_dir / nightly.SDK_INDEX).read_bytes())
+          got_game = doc.get("build", {}).get("game")
+          if got_game != target:
+              raise SystemExit(f"::error::sdk-{sha} sdk.json build.game is {got_game!r}, expected {target!r}")
+          required = set(nightly.SDK_CORE_ARCHIVES if nightly.decouple_macos() else nightly.SDK_ARCHIVES)
+          present = {p.name for p in sdk_dir.iterdir() if p.is_file()}
+          listed = {name for name, _ in nightly.sums_rows(f"sdk-{sha}", (sdk_dir / "SHA256SUMS").read_bytes())}
+          missing_present = sorted((required | {nightly.SDK_INDEX}) - present)
+          if missing_present:
+              raise SystemExit(f"::error::sdk-{sha} is missing required assets: {', '.join(missing_present)}")
+          missing_listed = sorted((required | {nightly.SDK_INDEX}) - listed)
+          if missing_listed:
+              raise SystemExit(f"::error::sdk-{sha} SHA256SUMS is missing required assets: {', '.join(missing_listed)}")
+          PY
+          python3 tools/ci/nightly.py verify-sums --tag "$SIGN_FOR" --publishing "$game"
+          python3 tools/ci/nightly.py verify-sums --tag "$TAG" --signature SHA256SUMS.v2.sig --publishing "$game"
+          got_version_id=$(jq -r '.version_id // empty' "$game/sunrise-release.json")
+          got_build=$(jq -r '.build // empty' "$game/sunrise-release.json")
+          got_commit=$(jq -r '.commit // empty' "$game/sunrise-release.json")
+          got_channel=$(jq -r '.channel // empty' "$game/sunrise-release.json")
+          [[ "$got_version_id" == "$TARGET" && "$got_build" == "$TAG" && "$got_commit" == "$SHA" && "$got_channel" == "dev" ]] \
+            || { echo "::error::$TAG sunrise-release.json mismatch (version_id=${got_version_id:-<missing>}, build=${got_build:-<missing>}, commit=${got_commit:-<missing>}, channel=${got_channel:-<missing>})"; exit 1; }
+          python3 tools/ci/nightly.py sdk-index-match "$SHA" "$game/sdk.json" "$sdk/sdk.json"
+          sdk_promoted=false
+          if [[ "$sdk_is_draft" == true ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$SDK_ID" \
+              -F draft=false -F prerelease=true -f make_latest=false > /dev/null
+            sdk_promoted=true
+          fi
+          echo "sdk=$sdk_promoted" >> "$GITHUB_OUTPUT"
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$GAME_ID" \
+            -F draft=false -F prerelease=true -f make_latest=false > /dev/null
+          python3 tools/ci/nightly.py prune-dev --days 7 --target "$TARGET"
+          echo "### Made public: $([[ "$sdk_promoted" == true ]] && echo "sdk-$SHA, then ")$TAG" >> "$GITHUB_STEP_SUMMARY"
 
   # The SDK's generated modding book, once the SDK is public (when it was public already, its publication did it).
   book:
-    needs: promote
-    if: needs.promote.outputs.sdk == 'true'
+    needs: [resolve, promote]
+    if: needs.promote.outputs.sdk == 'true' && github.ref == 'refs/heads/main'
     permissions:
       contents: write  # the orphan branch modding-book-generated
     uses: ./.github/workflows/modding-book-generated.yml
     with:
-      commit: ${{ needs.promote.outputs.sha }}
+      commit: ${{ needs.resolve.outputs.sha }}

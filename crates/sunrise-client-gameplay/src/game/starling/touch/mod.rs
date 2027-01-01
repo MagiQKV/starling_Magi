@@ -116,6 +116,14 @@ pub(super) fn tap_opened_screen(landed: Option<ScreenMark>, now: ScreenMark) -> 
 /// A wide button: 16 GUI pixels tall, as wide as its label, as vanilla's buttons.
 const WIDE_HEIGHT: f32 = 16.0;
 
+/// Whether a held finger, not a tap, uses `info`: food, a bow, armor. A carpet or a saddle is worn
+/// by animals only (`Player.canUseSlot`): a tap places the carpet as any block (#785).
+#[cfg(target_os = "android")]
+pub(super) fn hold_uses(info: &sunrise_client::items::ItemInfo) -> bool {
+    !matches!(info.equip_slot.as_deref(), Some("body" | "saddle"))
+        && sunrise_gameplay_common::game::remote::item_has_use(info)
+}
+
 /// The layout in its file, for the title's options (no game yet).
 fn saved_layout() -> LayoutConfig {
     std::fs::read_to_string(LAYOUT_FILE)
@@ -157,6 +165,8 @@ pub(super) struct Touch {
     hold_uses: bool,
     /// The gyroscope is listened to (the layout aims with it and the controls play).
     gyro_on: bool,
+    /// No body of the player yet, as the frame or event began (`menu_world_loading`).
+    pub(in crate::game) without_body: bool,
     /// The on-screen keyboard was asked for.
     keyboard: bool,
     /// The keyboard is wanted over the text field shown now: a typing screen opened, or a tap
@@ -530,10 +540,10 @@ impl crate::game::ClientGame<'_> {
     pub(super) fn has_touch(&self) -> bool {
         (cfg!(target_os = "android") || self.client.touch.seen) && self.touch_shown()
     }
-    fn touch_playing(&self) -> bool {
+    fn touch_playing(&self, lp: &crate::game::ClientTurn) -> bool {
         self.client.screen == Screen::Playing
             && self.client.title.0.is_none()
-            && self.player.is_some()
+            && lp.common.pl.player.is_some()
             && !self.over_world_screen()
     }
 
@@ -656,7 +666,7 @@ impl crate::game::ClientGame<'_> {
     /// The unit ray from the eyes through the finger on the screen (the camera's own projection:
     /// its vertical field of view and the window's shape), for [`ClientGame::aim`] and the stored
     /// pick (`refresh_client_pick`).
-    pub(in crate::game) fn touch_aim_dir(&self) -> Option<[f64; 3]> {
+    pub(in crate::game) fn touch_aim_dir(&self, lp: &crate::game::ClientTurn) -> Option<[f64; 3]> {
         let p = self.touch_aim_point()?;
         let fov = self.client.locator_camera?.3;
         let [w, h] = self.touch_size().map(f64::from);
@@ -665,8 +675,9 @@ impl crate::game::ClientGame<'_> {
             1.0 - 2.0 * f64::from(p[1]) / h,
         );
         let t = (f64::from(fov).to_radians() / 2.0).tan();
-        let forward = glam::DVec3::from_array(super::view_vector(self.yaw, self.pitch));
-        let yaw = f64::from(self.yaw).to_radians();
+        let forward =
+            glam::DVec3::from_array(super::view_vector(lp.common.pl.yaw, lp.common.pl.pitch));
+        let yaw = f64::from(lp.common.pl.yaw).to_radians();
         // The screen's right (yaw 0 faces +z, its right is -x) and up.
         let right = glam::DVec3::new(-yaw.cos(), 0.0, -yaw.sin());
         let up = right.cross(forward);
@@ -677,28 +688,28 @@ impl crate::game::ClientGame<'_> {
     /// The look along [`ClientGame::touch_aim_dir`] (yaw near the player's own): what the server is
     /// told the player looks at and places with while a finger aims, so a block or mob acted on
     /// off the crosshair is in view to it (and its anticheat).
-    pub(super) fn touch_aim_rotation(&self) -> Option<(f32, f32)> {
-        let [x, y, z] = self.touch_aim_dir()?;
+    pub(super) fn touch_aim_rotation(&self, lp: &crate::game::ClientTurn) -> Option<(f32, f32)> {
+        let [x, y, z] = self.touch_aim_dir(lp)?;
         let yaw = (-x).atan2(z).to_degrees() as f32;
         let pitch = (-y).clamp(-1.0, 1.0).asin().to_degrees() as f32;
-        let turn = (yaw - self.yaw).rem_euclid(360.0);
+        let turn = (yaw - lp.common.pl.yaw).rem_euclid(360.0);
         let turn = if turn > 180.0 { turn - 360.0 } else { turn };
-        Some((self.yaw + turn, pitch))
+        Some((lp.common.pl.yaw + turn, pitch))
     }
 
     /// A block, with no mob before it, under the finger (or the crosshair), that a press breaks:
     /// a content mod's crank too, which a tap turns (game/kinetics.rs).
-    fn touch_on_block(&self) -> bool {
-        self.pick_entity_hit().is_none() && self.pick().is_some()
+    fn touch_on_block(&self, lp: &mut crate::game::ClientTurn) -> bool {
+        self.pick_entity_hit(lp).is_none() && self.pick(lp).is_some()
     }
 
     /// Tap to interact has no crosshair, and outlines a block only while a finger aims at it.
-    pub(super) fn touch_hides_crosshair(&self) -> bool {
+    pub(super) fn touch_hides_crosshair(&self, lp: &crate::game::ClientTurn) -> bool {
         self.touch_taps()
             && !self
-                .held()
+                .held(&lp.common)
                 .into_iter()
-                .chain(self.offhand.as_ref())
+                .chain(lp.common.pl.offhand.as_ref())
                 .any(|s| sunrise_client::android_controls::projectile_crosshair(&s.item))
     }
     pub(super) fn touch_hides_outline(&self) -> bool {
@@ -729,7 +740,7 @@ impl crate::game::ClientGame<'_> {
     /// Once a frame: aiming by turning the phone, while the layout asks for it and the touch
     /// controls play (the sensor is listened to only then). Its turn goes on the view as the
     /// mouse's would (`Entity.turn`).
-    pub(in crate::game) fn touch_gyro(&mut self) {
+    pub(in crate::game) fn touch_gyro(&mut self, lp: &mut crate::game::ClientTurn) {
         #[cfg(target_os = "android")]
         let wanted = self.client.touch.live
             && self.client.mobile.controls.editor.is_none()
@@ -739,7 +750,7 @@ impl crate::game::ClientGame<'_> {
         let wanted = self.client.touch.live
             && self.client.touch.editor.is_none()
             && self.has_touch()
-            && self.player.is_some()
+            && lp.common.pl.player.is_some()
             && self.client.touch.config.as_ref().is_some_and(|c| c.gyro);
         #[cfg(target_os = "android")]
         if self.mobile_controls_enabled() {
@@ -763,14 +774,14 @@ impl crate::game::ClientGame<'_> {
                 return;
             }
             let mut turn = sunrise_client::mouse::Rotation {
-                x_rot: self.pitch,
-                y_rot: self.yaw,
-                x_rot_o: self.pitch,
-                y_rot_o: self.yaw,
+                x_rot: lp.common.pl.pitch,
+                y_rot: lp.common.pl.yaw,
+                x_rot_o: lp.common.pl.pitch,
+                y_rot_o: lp.common.pl.yaw,
             };
             turn.turn(f64::from(yaw / 0.15), f64::from(pitch / 0.15));
-            self.yaw = turn.y_rot;
-            self.pitch = turn.x_rot;
+            lp.common.pl.yaw = turn.y_rot;
+            lp.common.pl.pitch = turn.x_rot;
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -796,6 +807,7 @@ impl crate::game::ClientGame<'_> {
     /// A touch event; true when it was taken (the caller passes the rest on).
     pub(super) fn touch_event(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         event_loop: &dyn EventLoopCtl,
         id: WindowId,
         event: &WindowEvent,
@@ -809,14 +821,14 @@ impl crate::game::ClientGame<'_> {
         }
         self.client.touch.seen = true;
         // The touch controls come back with a touch after a keyboard, a mouse or a controller.
-        self.input_used(InputMode::Touch);
+        self.input_used(lp, InputMode::Touch);
         self.client.last_input = Instant::now();
         // The offer of the Starling folder, over the title, takes the touches while it shows.
         #[cfg(target_os = "android")]
         if self.files_offer_touch(t)
             || self.update_offer_touch(t)
             || self.native_builds_touch(t)
-            || self.catalog_touch(t)
+            || self.catalog_touch(lp, t)
         {
             return true;
         }
@@ -847,18 +859,18 @@ impl crate::game::ClientGame<'_> {
         }
         #[cfg(target_os = "android")]
         if self.mobile_controls_enabled() {
-            self.mobile_touch(t, event_loop, id);
+            self.mobile_touch(lp, t, event_loop, id);
             return true;
         }
         // The extra buttons: held while a finger is on them.
         if t.phase == TouchPhase::Started
-            && let Some((id, bind)) = self.extra_button_at(p)
+            && let Some((id, bind)) = self.extra_button_at(lp, p)
         {
             self.client
                 .touch
                 .extra_keys
                 .push((t.id, id.clone(), bind.clone()));
-            self.extra_button(&id, &bind, true);
+            self.extra_button(lp, &id, &bind, true);
             return true;
         }
         if let Some(i) = self
@@ -870,12 +882,12 @@ impl crate::game::ClientGame<'_> {
         {
             if matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
                 let (_, id, bind) = self.client.touch.extra_keys.remove(i);
-                self.extra_button(&id, &bind, false);
+                self.extra_button(lp, &id, &bind, false);
             }
             return true;
         }
         if self.client.touch.editor.is_some()
-            && (self.touch_playing() || self.client.title.0.is_some())
+            && (self.touch_playing(lp) || self.client.title.0.is_some())
         {
             let [w, h] = self.touch_size();
             let config = self
@@ -891,6 +903,7 @@ impl crate::game::ClientGame<'_> {
             }
             if action == Some(EditorAction::Add) {
                 self.open_options_at(
+                    lp,
                     self.client.title.0.is_some(),
                     sunrise_client::options_ui::Page::Controls,
                 );
@@ -911,17 +924,17 @@ impl crate::game::ClientGame<'_> {
             let _ = self.touch_key_tap(KeyCode::Escape);
             return true;
         }
-        if !self.touch_playing()
+        if !self.touch_playing(lp)
             && !self.client.touch.pointer.owns(t.id)
-            && self.slot_touch_event(event_loop, id, t)
+            && self.slot_touch_event(lp, event_loop, id, t)
         {
-            self.keyboard_after_tap(t, p);
+            self.keyboard_after_tap(lp, t, p);
             return true;
         }
         // The mouse finger stays the mouse until it lifts, even if the screen closed under it.
-        if !self.touch_playing() || self.client.touch.pointer.owns(t.id) {
+        if !self.touch_playing(lp) || self.client.touch.pointer.owns(t.id) {
             let slop = touch::slop(layout.width, layout.height);
-            self.touch_menu_pointer(event_loop, id, t, p, slop);
+            self.touch_menu_pointer(lp, event_loop, id, t, p, slop);
             return true;
         }
         self.client.touch.controls.three_fingers = self
@@ -935,7 +948,7 @@ impl crate::game::ClientGame<'_> {
             .touch
             .controls
             .event(&layout, t.id, t.phase, p, Instant::now());
-        self.touch_apply(actions);
+        self.touch_apply(lp, actions);
         true
     }
 
@@ -946,6 +959,7 @@ impl crate::game::ClientGame<'_> {
 
     pub(super) fn touch_menu_pointer(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         events: &dyn EventLoopCtl,
         id: WindowId,
         t: &winit::event::Touch,
@@ -970,9 +984,9 @@ impl crate::game::ClientGame<'_> {
             self.client.settings.mouse_wheel_sensitivity as f32,
         );
         for mouse in self.client.touch.pointer.event(t, slop, Instant::now()) {
-            self.handle_window_event(events, id, mouse, InputOrigin::User);
+            self.handle_window_event(lp, events, id, mouse, InputOrigin::User);
         }
-        self.keyboard_after_tap(t, p);
+        self.keyboard_after_tap(lp, t, p);
     }
 
     /// The catalog is only on Android (`mod_catalog`): elsewhere Back has none to close.
@@ -982,11 +996,17 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Android's back key: Escape (pause, close a screen), or Done in the layout editor.
-    pub(super) fn touch_back_key(&mut self, event: &KeyEvent) -> bool {
+    pub(super) fn touch_back_key(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event: &KeyEvent,
+    ) -> bool {
         #[cfg(target_os = "android")]
-        if self.mobile_back_key(event) {
+        if self.mobile_back_key(lp, event) {
             return true;
         }
+        #[cfg(not(target_os = "android"))]
+        let _ = lp;
         if event.logical_key != Key::Named(NamedKey::BrowserBack) {
             return false;
         }
@@ -1003,13 +1023,18 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Once per loop iteration, before the pads are read.
-    pub(super) fn touch_frame(&mut self, event_loop: &dyn EventLoopCtl) {
-        self.touch_keys_flush(event_loop);
+    pub(super) fn touch_frame(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+    ) {
+        self.touch_keys_flush(lp, event_loop);
         #[cfg(target_os = "android")]
         if self.mobile_controls_enabled() {
-            self.client.touch.live = self.touch_playing();
-            self.mobile_frame(event_loop);
-            self.touch_keyboard_frame();
+            self.client.touch.live = self.touch_playing(lp);
+            self.mobile_frame(lp, event_loop);
+            self.touch_slots_frame(lp, event_loop, Instant::now());
+            self.touch_keyboard_frame(lp);
             return;
         }
         let now = Instant::now();
@@ -1037,22 +1062,13 @@ impl crate::game::ClientGame<'_> {
             }
             self.client.touch.faces = faces;
         }
-        if let Some(id) = self.client.window.0.as_ref().map(|w| w.id()) {
-            self.client.touch.pointer.set_hold_presses(
-                self.client.title.0.is_none()
-                    && matches!(self.client.screen, Screen::Inventory | Screen::Creative),
-            );
-            for mouse in self.client.touch.pointer.frame_events(now) {
-                self.handle_window_event(event_loop, id, mouse, InputOrigin::User);
-            }
-            self.slot_touch_frame(event_loop, id);
-        }
-        let live = self.touch_playing();
+        self.touch_slots_frame(lp, event_loop, now);
+        let live = self.touch_playing(lp);
         if self.client.touch.live && !live {
             // A screen opened over the world: let go of everything the fingers held.
             let actions = self.client.touch.controls.reset();
-            self.touch_apply(actions);
-            self.custom_buttons_up();
+            self.touch_apply(lp, actions);
+            self.custom_buttons_up(lp);
             if self.client.touch.editor.take().is_some() {
                 self.save_touch_layout();
             }
@@ -1064,7 +1080,7 @@ impl crate::game::ClientGame<'_> {
             self.client.last_input = now;
         }
         let actions = self.client.touch.controls.frame(now);
-        self.touch_apply(actions);
+        self.touch_apply(lp, actions);
         if self.client.touch.use_until.is_some_and(|t| now >= t) {
             self.client.touch.use_until = None;
             self.client.pad.touch_trigger(0, 0.0);
@@ -1076,11 +1092,32 @@ impl crate::game::ClientGame<'_> {
         if self.client.touch.tapped.is_some_and(|(t, _)| now >= t) {
             self.client.touch.tapped = None;
         }
-        self.touch_gyro();
-        self.touch_keyboard_frame();
+        self.touch_gyro(lp);
+        self.touch_keyboard_frame(lp);
     }
 
-    fn touch_keyboard_frame(&mut self) {
+    /// Once a frame, with either set of touch controls: what a finger held still does on the
+    /// screens with slots.
+    fn touch_slots_frame(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+        now: Instant,
+    ) {
+        let Some(id) = self.client.window.0.as_ref().map(|w| w.id()) else {
+            return;
+        };
+        self.client.touch.pointer.set_hold_presses(
+            self.client.title.0.is_none()
+                && matches!(self.client.screen, Screen::Inventory | Screen::Creative),
+        );
+        for mouse in self.client.touch.pointer.frame_events(now) {
+            self.handle_window_event(lp, event_loop, id, mouse, InputOrigin::User);
+        }
+        self.slot_touch_frame(lp, event_loop, id);
+    }
+
+    fn touch_keyboard_frame(&mut self, lp: &mut crate::game::ClientTurn) {
         #[cfg(target_os = "android")]
         if self.mobile_keyboard_active() {
             return;
@@ -1090,7 +1127,7 @@ impl crate::game::ClientGame<'_> {
         // (chat, sign, book, command block) open it with them; the other text fields on a tap on
         // them. Android shows it only to a focused window: back from the background, it is asked
         // for again once the focus is back.
-        let context = self.text_context();
+        let context = self.text_context(lp);
         if context != self.client.touch.context {
             self.client.touch.context = context;
             self.client.touch.wanted = matches!(
@@ -1116,7 +1153,7 @@ impl crate::game::ClientGame<'_> {
         // On Android the keyboard's editor shows it (text_mirror.rs).
         #[cfg(target_os = "android")]
         if self.client.window.0.is_some() {
-            self.android_keyboard(keyboard);
+            self.android_keyboard(lp, keyboard);
         }
         #[cfg(not(target_os = "android"))]
         if keyboard != self.client.touch.keyboard
@@ -1133,7 +1170,12 @@ impl crate::game::ClientGame<'_> {
     /// A tap decides the keyboard wherever it landed, a slot too: on the text field it comes up,
     /// beside it it goes away. A finger that moved (a list scrolling) leaves it as it is.
     /// True when the tap opened another screen (it decided nothing: see [`tap_opened_screen`]).
-    pub(super) fn keyboard_after_tap(&mut self, t: &winit::event::Touch, p: [f32; 2]) -> bool {
+    pub(super) fn keyboard_after_tap(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        t: &winit::event::Touch,
+        p: [f32; 2],
+    ) -> bool {
         if t.phase != TouchPhase::Ended {
             return false;
         }
@@ -1156,11 +1198,11 @@ impl crate::game::ClientGame<'_> {
         let batch = self.interface_batch(self.touch_size());
         let gui = self.interface_point(p, batch.scale);
         self.client.touch.field_tap = Some([gui.0, gui.1]);
-        let Some(context) = self.text_context() else {
+        let Some(context) = self.text_context(lp) else {
             return false;
         };
         let cursor = std::mem::replace(&mut self.client.cursor, gui);
-        let on = self.on_text_field();
+        let on = self.on_text_field(lp);
         self.client.cursor = cursor;
         let lift = self.keyboard_height() as f32 / batch.scale;
         let wanted = keyboard_wanted_after_tap(
@@ -1206,11 +1248,11 @@ impl crate::game::ClientGame<'_> {
     }
 
     #[cfg(target_os = "android")]
-    pub(super) fn touch_request_keyboard(&mut self) {
-        self.client.touch.context = self.text_context().or(Some("manual"));
+    pub(super) fn touch_request_keyboard(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.client.touch.context = self.text_context(lp).or(Some("manual"));
         self.client.touch.wanted = true;
         self.client.touch.keyboard_request = true;
-        self.android_keyboard(true);
+        self.android_keyboard(lp, true);
     }
 
     #[cfg(target_os = "android")]
@@ -1220,7 +1262,11 @@ impl crate::game::ClientGame<'_> {
 
     /// Use the widget's focus report, not a list of screen names. Called after GUI drawing,
     /// so the very tap that focused a mod's EditBox can open the keyboard too.
-    pub(super) fn touch_text_field(&mut self, field: Option<[f32; 4]>) {
+    pub(super) fn touch_text_field(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        field: Option<[f32; 4]>,
+    ) {
         self.client.touch.focused_field = field;
         if let Some([px, py]) = self.client.touch.field_tap.take()
             && let Some([x, y, w, h]) = field
@@ -1230,15 +1276,20 @@ impl crate::game::ClientGame<'_> {
             && py < y + h
         {
             #[cfg(target_os = "android")]
-            self.touch_request_keyboard();
+            self.touch_request_keyboard(lp);
         }
+        #[cfg(not(target_os = "android"))]
+        let _ = lp;
     }
 
     pub(super) fn widget_text_focused(&self) -> bool {
         self.client.touch.focused_field.is_some()
     }
 
-    pub(super) fn text_context(&mut self) -> Option<&'static str> {
+    pub(super) fn text_context(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Option<&'static str> {
         #[cfg(target_os = "android")]
         if self.catalog_typing() {
             return Some("catalog");
@@ -1258,13 +1309,13 @@ impl crate::game::ClientGame<'_> {
             Some("book")
         } else if self.client.command_block_screen.0.is_some() {
             Some("command")
-        } else if self.station_typing() {
+        } else if self.station_typing(lp) {
             Some("anvil")
         } else if self.client.screen == Screen::Creative
             && self.client.creative_screen.0.tab().search
         {
             Some("creative")
-        } else if self.recipe_search_focused() {
+        } else if self.recipe_search_focused(lp) {
             Some("recipe")
         } else if self
             .client
@@ -1281,7 +1332,7 @@ impl crate::game::ClientGame<'_> {
         } else if self.client.screen == Screen::WorldOptions && self.world_options_typing() {
             // The open world's game rules and the LAN port: boxes of digits.
             Some("world")
-        } else if self.text_field_focused() {
+        } else if self.text_field_focused(lp) {
             // TextMirror supports richer selection sync for known fields.
             // All other fields supported by the normal IME path use the
             // native keyboard without adding a per-screen allowlist here.
@@ -1296,12 +1347,12 @@ impl crate::game::ClientGame<'_> {
 
     /// Whether the cursor (where a tap just landed) is on the text field shown now; None where
     /// the field's place is not known.
-    pub(super) fn on_text_field(&mut self) -> Option<bool> {
+    pub(super) fn on_text_field(&mut self, lp: &mut crate::game::ClientTurn) -> Option<bool> {
         let (size, cursor) = (self.gui_size(), self.client.cursor);
         let inside = |r: [f32; 4]| {
             cursor.0 >= r[0] && cursor.0 < r[0] + r[2] && cursor.1 >= r[1] && cursor.1 < r[1] + r[3]
         };
-        match self.text_context()? {
+        match self.text_context(lp)? {
             "title" => self
                 .client
                 .title
@@ -1319,15 +1370,15 @@ impl crate::game::ClientGame<'_> {
             "dialog" => Some(self.dialog_typing()),
             "native-field" => Some(match self.client.touch.focused_field {
                 Some(rect) => inside(rect),
-                None => self.text_field_focused(),
+                None => self.text_field_focused(lp),
             }),
-            context => self.text_field_rect(context).map(inside),
+            context => self.text_field_rect(lp, context).map(inside),
         }
     }
 
     /// The text field's box in GUI pixels, a little larger for a finger, on the screens that
     /// draw one at a known place (vanilla's layouts).
-    fn text_field_rect(&self, context: &str) -> Option<[f32; 4]> {
+    fn text_field_rect(&self, lp: &crate::game::ClientTurn, context: &str) -> Option<[f32; 4]> {
         let batch = self.interface_batch(self.touch_size());
         let w = batch.width;
         match context {
@@ -1339,7 +1390,7 @@ impl crate::game::ClientGame<'_> {
             "command" => Some([w / 2.0 - 150.0, 50.0, 300.0, 20.0]),
             // AnvilScreen's name box (62, 24), 103 wide.
             "anvil" => {
-                let (ox, oy) = self.inventory_origin(&batch);
+                let (ox, oy) = self.inventory_origin(lp, &batch);
                 Some([ox + 60.0, oy + 21.0, 107.0, 16.0])
             }
             // CreativeModeInventoryScreen's search box (82, 6), 80 wide.
@@ -1436,7 +1487,7 @@ impl crate::game::ClientGame<'_> {
         )
     }
 
-    fn touch_apply(&mut self, actions: Vec<Action>) {
+    fn touch_apply(&mut self, lp: &mut crate::game::ClientTurn, actions: Vec<Action>) {
         for action in actions {
             match action {
                 Action::Stick(stick) => self.client.pad.touch_stick(stick),
@@ -1451,7 +1502,7 @@ impl crate::game::ClientGame<'_> {
                 // Held on a block it breaks it; on a mob or the air it is the right button
                 // held (interact, eat, draw a bow), as Bedrock's press.
                 Action::HoldStart(_) => {
-                    self.client.touch.hold_uses = !self.touch_on_block();
+                    self.client.touch.hold_uses = !self.touch_on_block(lp);
                     let trigger = if self.client.touch.hold_uses { 0 } else { 1 };
                     self.client.pad.touch_trigger(trigger, 1.0);
                 }
@@ -1482,11 +1533,11 @@ impl crate::game::ClientGame<'_> {
                 // toggles the debug screen).
                 Action::Press(Button::Debug) => {
                     self.client.physical_keys.insert(KeyCode::F3);
-                    self.debug_key(KeyCode::F3, KeyAction::Press);
+                    self.debug_key(lp, KeyCode::F3, KeyAction::Press);
                 }
                 Action::Release(Button::Debug) => {
                     self.client.physical_keys.remove(&KeyCode::F3);
-                    self.debug_key(KeyCode::F3, KeyAction::Release);
+                    self.debug_key(lp, KeyCode::F3, KeyAction::Release);
                 }
                 // A combination's key pressed and let go while F3 is held: KeyboardHandler runs it,
                 // and F3's release then leaves the debug screen as it was.
@@ -1496,9 +1547,9 @@ impl crate::game::ClientGame<'_> {
                         sunrise_client::keybinds::key_code(self.client.settings.keys.get(binding))
                     {
                         self.client.physical_keys.insert(key);
-                        self.debug_key(key, KeyAction::Press);
+                        self.debug_key(lp, key, KeyAction::Press);
                         self.client.physical_keys.remove(&key);
-                        self.debug_key(key, KeyAction::Release);
+                        self.debug_key(lp, key, KeyAction::Release);
                     }
                 }
                 // F3 is used now: its release leaves the debug screen as it was.
@@ -1531,7 +1582,7 @@ impl crate::game::ClientGame<'_> {
                         self.client.touch.tapped = Some((now + USE_PULSE * 2, p));
                     }
                     // A mob under the finger is hit, as Bedrock's tap; the rest is used.
-                    if self.touch_taps() && self.pick_entity_hit().is_some() {
+                    if self.touch_taps() && self.pick_entity_hit(lp).is_some() {
                         self.client.pad.touch_trigger(1, 1.0);
                         self.client.touch.attack_until = Some(now + USE_PULSE);
                     } else {
@@ -1539,12 +1590,12 @@ impl crate::game::ClientGame<'_> {
                         self.client.touch.use_until = Some(now + USE_PULSE);
                     }
                 }
-                Action::Slot(slot) => self.selected = slot,
+                Action::Slot(slot) => lp.common.pl.selected = slot,
                 Action::ToggleStats => self.toggle_stats_overlay(),
-                Action::EditLayout => self.open_touch_editor(),
+                Action::EditLayout => self.open_touch_editor(lp),
             }
         }
-        self.touch_sync_sneak();
+        self.touch_sync_sneak(lp);
     }
 
     /// A toggle mapping (0 sneak, 1 sprint) held or let go by the touch controls: its state is the
@@ -1576,8 +1627,8 @@ impl crate::game::ClientGame<'_> {
     /// Hold or let go of sneak as the Sneak button says, in its mode and with the player's flight:
     /// only on the playing screen, as vanilla lets go of the keys under a screen and gives a
     /// toggled one back when it closes.
-    fn touch_sync_sneak(&mut self) {
-        let flying = self.player.as_ref().is_some_and(|p| p.flying);
+    fn touch_sync_sneak(&mut self, lp: &mut crate::game::ClientTurn) {
+        let flying = lp.common.pl.player.as_ref().is_some_and(|p| p.flying);
         let mode = self
             .client
             .touch
@@ -1590,7 +1641,7 @@ impl crate::game::ClientGame<'_> {
         if self.client.screen == Screen::Dead {
             self.client.touch.controls.clear_sneak();
         }
-        let sneaking = self.touch_playing() && self.client.touch.controls.sneaking();
+        let sneaking = self.touch_playing(lp) && self.client.touch.controls.sneaking();
         // Also when something let go of the keys under it (the window losing focus).
         let lost = sneaking && !self.client.vanilla_mappings.toggle_state(0).is_down;
         if sneaking != self.client.touch.sneaking || lost {
@@ -1599,38 +1650,38 @@ impl crate::game::ClientGame<'_> {
             self.touch_set_toggle(0, false);
             // As a press of the key reaches the game (it gets a sleeper up).
             if pressed {
-                let _ = self.key_pressed(KeyCode::ShiftLeft, KeyCode::ShiftLeft);
+                let _ = self.key_pressed(lp, KeyCode::ShiftLeft, KeyCode::ShiftLeft);
             }
         }
     }
 
-    pub(super) fn open_touch_editor(&mut self) {
+    pub(super) fn open_touch_editor(&mut self, lp: &mut crate::game::ClientTurn) {
         #[cfg(target_os = "android")]
         if self.mobile_controls_enabled() {
-            self.mobile_open_editor();
+            self.mobile_open_editor(lp);
             return;
         }
         let actions = self.client.touch.controls.reset();
-        self.touch_apply(actions);
+        self.touch_apply(lp, actions);
         self.client.touch.editor = Some(LayoutEditor::default());
     }
 
     /// The controls over the HUD while playing (or the layout editor), the close button over
     /// screens.
-    pub(super) fn draw_touch(&self, batch: &mut HudBatch) {
+    pub(super) fn draw_touch(&self, lp: &crate::game::ClientTurn, batch: &mut HudBatch) {
         // Calibrate... shows nothing over the test world but its line above the hotbar.
         if self.perf_calibrating() {
             return;
         }
         #[cfg(target_os = "android")]
         if self.mobile_controls_enabled() {
-            self.mobile_draw(batch);
+            self.mobile_draw(lp, batch);
             return;
         }
         if !self.touch_shown() {
             return;
         }
-        let (playing, closable) = (self.touch_playing(), self.touch_closable());
+        let (playing, closable) = (self.touch_playing(lp), self.touch_closable());
         // F1 hides the buttons with the HUD; they still work, and F3 held shows them again.
         if playing
             && self.client.chat_ui.hide_gui
@@ -1746,14 +1797,19 @@ impl crate::game::ClientGame<'_> {
                 );
                 ring_of(&mut ui, Shape::Round, p, radius, rgba(255, 255, 255, 210));
                 let breaking = self.client.touch.controls.holding() && !self.client.touch.hold_uses;
-                let progress = self.mining.as_ref().map_or(0.0, |m| m.progress);
+                let progress = lp.common.pl.mining.as_ref().map_or(0.0, |m| m.progress);
                 let inner = (radius - 1.5 * gui).max(0.0) * progress.clamp(0.0, 1.0);
                 if breaking && inner > 0.0 {
                     circle(&mut ui, p, inner, rgba(255, 255, 255, 90));
                     ring_of(&mut ui, Shape::Round, p, inner, rgba(255, 255, 255, 220));
                 }
             }
-            let sneaking = self.player.as_ref().is_some_and(|p| p.shift_key_down);
+            let sneaking = lp
+                .common
+                .pl
+                .player
+                .as_ref()
+                .is_some_and(|p| p.shift_key_down);
             for (button, c, r, a) in &layout.buttons {
                 if *a <= 0.0 {
                     continue;
@@ -1837,11 +1893,11 @@ impl crate::game::ClientGame<'_> {
 
     /// Let go of everything the fingers held (the app went to the background, or the player took
     /// up a keyboard, a mouse or a controller).
-    pub(super) fn touch_release_all(&mut self) {
+    pub(super) fn touch_release_all(&mut self, lp: &mut crate::game::ClientTurn) {
         #[cfg(target_os = "android")]
-        self.android_release_touch_keys(true);
+        self.android_release_touch_keys(lp, true);
         let actions = self.client.touch.controls.reset();
-        self.touch_apply(actions);
+        self.touch_apply(lp, actions);
         // No window events here: the screen gets them back when the app returns.
         let _ = self.client.touch.pointer.cancel();
         // The gyroscope rests in the background; the next frame that aims listens again.
@@ -1855,8 +1911,12 @@ impl crate::game::ClientGame<'_> {
 
     /// The extra button under window pixel `p` while playing (not in the layout editor): its
     /// group, button id.
-    fn extra_button_at(&self, p: [f32; 2]) -> Option<(String, String)> {
-        if !self.touch_playing() || self.client.touch.editor.is_some() {
+    fn extra_button_at(
+        &self,
+        lp: &crate::game::ClientTurn,
+        p: [f32; 2],
+    ) -> Option<(String, String)> {
+        if !self.touch_playing(lp) || self.client.touch.editor.is_some() {
             return None;
         }
         let config = self.client.touch.config.as_ref()?;
@@ -1971,6 +2031,7 @@ impl crate::game::ClientGame<'_> {
     /// `touch down|move|up|tap X Y [FINGER]`: a finger at a GUI pixel, as the touch screen's.
     pub(super) fn touch_input_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         words: &[&str],
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
@@ -2022,22 +2083,32 @@ impl crate::game::ClientGame<'_> {
                 force: None,
                 id: finger,
             };
-            self.handle_window_event(event_loop, id, WindowEvent::Touch(touch), InputOrigin::User);
+            self.handle_window_event(
+                lp,
+                event_loop,
+                id,
+                WindowEvent::Touch(touch),
+                InputOrigin::User,
+            );
         }
-        Ok(Some(json!({ "ok": true, "screen": self.screen_label() })))
+        Ok(Some(json!({ "ok": true, "screen": self.screen_label(lp) })))
     }
 
-    pub(super) fn touch_command(&mut self, words: &[&str]) -> Result<Option<Value>> {
+    pub(super) fn touch_command(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        words: &[&str],
+    ) -> Result<Option<Value>> {
         if words.first() != Some(&"touch-layout") {
             return Ok(None);
         }
         #[cfg(target_os = "android")]
         if self.mobile_controls_enabled() {
-            return self.mobile_layout_command(words);
+            return self.mobile_layout_command(lp, words);
         }
         match words.get(1).copied() {
             None => {}
-            Some("edit") => self.open_touch_editor(),
+            Some("edit") => self.open_touch_editor(lp),
             Some("done") => {
                 if self.client.touch.editor.take().is_some() {
                     self.save_touch_layout();
@@ -2067,7 +2138,13 @@ impl crate::game::ClientGame<'_> {
 
     /// A finger landed on or lifted from one of the layout's extra buttons: one of the player's
     /// own.
-    fn extra_button(&mut self, id: &str, bind: &str, finger: bool) {
+    fn extra_button(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: &str,
+        bind: &str,
+        finger: bool,
+    ) {
         use sunrise_client::settings::CustomAction;
         if id != touch::CUSTOM_BUTTONS {
             return;
@@ -2095,14 +2172,14 @@ impl crate::game::ClientGame<'_> {
             self.client.touch.custom_down.push(held);
         }
         match button.map(|b| b.action) {
-            Some(CustomAction::Send(line)) if finger => self.handle_chat_input(&line),
-            Some(action) => self.custom_key(&action, on),
+            Some(CustomAction::Send(line)) if finger => self.handle_chat_input(lp, &line),
+            Some(action) => self.custom_key(lp, &action, on),
             None => {}
         }
     }
 
     /// The custom buttons on let go, as a screen opening lets go of every key.
-    fn custom_buttons_up(&mut self) {
+    fn custom_buttons_up(&mut self, lp: &mut crate::game::ClientTurn) {
         for held in std::mem::take(&mut self.client.touch.custom_down) {
             let action = self.client.touch.config.as_ref().and_then(|c| {
                 let id = held
@@ -2112,13 +2189,18 @@ impl crate::game::ClientGame<'_> {
                 Some(button.action.clone())
             });
             if let Some(action) = action {
-                self.custom_key(&action, false);
+                self.custom_key(lp, &action, false);
             }
         }
     }
 
     /// A custom button's key goes down or up.
-    fn custom_key(&mut self, action: &sunrise_client::settings::CustomAction, pressed: bool) {
+    fn custom_key(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        action: &sunrise_client::settings::CustomAction,
+        pressed: bool,
+    ) {
         use sunrise_client::settings::CustomAction;
         let key = match action {
             CustomAction::Send(_) => return,
@@ -2137,7 +2219,7 @@ impl crate::game::ClientGame<'_> {
                 self.client.physical_keys.remove(&key);
                 KeyAction::Release
             };
-            self.debug_key(key, state);
+            self.debug_key(lp, key, state);
         } else if pressed {
             let _ = self.control_key_down(key);
         } else {
@@ -2363,7 +2445,7 @@ mod keyboard_tap_tests {
     fn a_tap_on_a_slot_of_the_phones_menus_decides_the_keyboard() {
         let source = include_str!("../mobile_controls/mod.rs");
         let call = source
-            .find("self.slot_touch_event(events, id, t)")
+            .find("self.slot_touch_event(lp, events, id, t)")
             .expect("mobile_touch hands the menus' slots to slot_touch_event");
         let branch = &source[call..];
         let branch = &branch[..branch.find("return;").expect("the branch returns")];
@@ -2371,6 +2453,19 @@ mod keyboard_tap_tests {
             branch.contains("self.keyboard_after_tap("),
             "the slot branch of mobile_touch must call keyboard_after_tap before it returns"
         );
+    }
+
+    /// The phone's branch of `touch_frame` returns early: a finger held on a stack splits it only
+    /// if that branch runs the slots' frame too (#786).
+    #[test]
+    fn the_phones_frame_runs_the_held_finger_on_a_slot() {
+        let source = include_str!("mod.rs");
+        let frame = source
+            .find("pub(super) fn touch_frame(")
+            .expect("touch_frame");
+        let branch = &source[frame..];
+        let branch = &branch[..branch.find("return;").expect("the phone's branch returns")];
+        assert!(branch.contains("self.touch_slots_frame("));
     }
 }
 

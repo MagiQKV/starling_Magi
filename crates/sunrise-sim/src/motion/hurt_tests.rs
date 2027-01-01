@@ -25,7 +25,9 @@ fn set_hook() -> (health::DamageHooks, fn(i32) -> Vec<(String, f32)>) {
             | Hurting::Dragon(e, s)
             | Hurting::ArmorStand(e, s)
             | Hurting::Entity(e, _, s) => (e, format!("{} {}", s.damage_type, s.causing)),
-            Hurting::Mob(mob, source) => (mob.core.id as i32, format!("{:?}", source.kind)),
+            Hurting::Mob(_, base, _, source) => {
+                (base.id.get() as i32, format!("{:?}", source.kind))
+            }
         };
         if !matches!(entity, 9001..=9005 | 9011..=9013) {
             return false;
@@ -67,7 +69,7 @@ fn set_hook() -> (health::DamageHooks, fn(i32) -> Vec<(String, f32)>) {
 #[test]
 #[ignore = "daily"]
 fn a_hit_in_the_hurt_cooldown_knocks_nobody_back() {
-    let mut test_level = crate::health::TestLevel::new(0);
+    let mut test_level = crate::health::TestLevel::new(0).with_items(crate::items::Items::empty());
     let level = &mut test_level.level();
     let root = crate::prepared_test_root::prepared_root(&[]);
     let assets = crate::assets::Assets::load(&root).unwrap();
@@ -122,7 +124,8 @@ fn player_post_records_fresh_hit_decision() {
         post: Some(post),
         ..health::DamageHooks::NONE
     };
-    let mut level = health::TestLevel::with_hooks(0, hooks);
+    let mut level =
+        health::TestLevel::with_hooks(0, hooks).with_items(crate::items::Items::empty());
     let health = &resources.health;
     let rules = health::HealthRules::default();
     let attack = health.damage.id("minecraft:mob_attack").unwrap();
@@ -166,7 +169,7 @@ fn player_post_records_fresh_hit_decision() {
 #[test]
 #[ignore = "daily"]
 fn a_shield_fully_blocks_a_hit_scaled_down_by_easy() {
-    let mut test_level = crate::health::TestLevel::new(0);
+    let mut test_level = crate::health::TestLevel::new(0).with_items(crate::items::Items::empty());
     let level = &mut test_level.level();
     use sunrise_world::blocking_rules::{BlockingRules, DamageReduction, ItemDamageFunction};
     let root = crate::prepared_test_root::prepared_root(&[]);
@@ -228,7 +231,9 @@ fn hard_scales_a_mob_hit_by_one_and_a_half() {
         let before = player.health.health();
         player
             .hurt_caused_by(
-                &mut health::TestLevel::new(0).level(),
+                &mut health::TestLevel::new(0)
+                    .with_items(crate::items::Items::empty())
+                    .level(),
                 health,
                 rules,
                 id,
@@ -253,7 +258,7 @@ fn hard_scales_a_mob_hit_by_one_and_a_half() {
 #[test]
 #[ignore = "daily"]
 fn an_arrow_kills_a_player_at_one_health() {
-    let mut test_level = crate::health::TestLevel::new(0);
+    let mut test_level = crate::health::TestLevel::new(0).with_items(crate::items::Items::empty());
     let level = &mut test_level.level();
     let root = crate::prepared_test_root::prepared_root(&[]);
     let assets = crate::assets::Assets::load(&root).unwrap();
@@ -275,7 +280,8 @@ fn an_arrow_kills_a_player_at_one_health() {
 #[ignore = "daily"]
 fn the_native_damage_hook_changes_or_cancels_a_players_hit() {
     let (hooks, seen) = set_hook();
-    let mut test_level = crate::health::TestLevel::with_hooks(0, hooks);
+    let mut test_level =
+        crate::health::TestLevel::with_hooks(0, hooks).with_items(crate::items::Items::empty());
     let level = &mut test_level.level();
     let root = crate::prepared_test_root::prepared_root(&[]);
     let assets = crate::assets::Assets::load(&root).unwrap();
@@ -306,7 +312,7 @@ fn the_native_damage_hook_changes_or_cancels_a_players_hit() {
 #[test]
 #[ignore = "daily"]
 fn the_void_spares_a_player_whose_client_has_not_loaded() {
-    let mut test_level = crate::health::TestLevel::new(0);
+    let mut test_level = crate::health::TestLevel::new(0).with_items(crate::items::Items::empty());
     let level = &mut test_level.level();
     let root = crate::prepared_test_root::prepared_root(&[]);
     let assets = crate::assets::Assets::load(&root).unwrap();
@@ -338,7 +344,7 @@ fn the_void_spares_a_player_whose_client_has_not_loaded() {
 #[test]
 #[ignore = "daily"]
 fn a_bypassing_hit_leaves_the_armor_instances_dirty() {
-    let mut test_level = crate::health::TestLevel::new(0);
+    let mut test_level = crate::health::TestLevel::new(0).with_items(crate::items::Items::empty());
     let level = &mut test_level.level();
     let root = crate::prepared_test_root::prepared_root(&[]);
     let assets = crate::assets::Assets::load(&root).unwrap();
@@ -434,7 +440,7 @@ fn datapack_damage_uses_custom_identity_armor_fire_and_reloaded_tags() {
         p
     };
     let rules = HealthRules::default();
-    let mut test_level = TestLevel::new(0);
+    let mut test_level = TestLevel::new(0).with_items(crate::items::Items::empty());
     let mut armored = player();
     assert!(
         armored

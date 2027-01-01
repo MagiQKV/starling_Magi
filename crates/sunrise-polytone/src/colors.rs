@@ -3,7 +3,7 @@
 //! properties form joins with dots (`{"text": {"xpbar": ...}}` is `text.xpbar`); a value is a
 //! number or a hex string.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value as Json;
 
@@ -215,11 +215,10 @@ impl PackColors {
         self.color(&format!("redstone.{power}"))
     }
 
-    /// `effect.<id>` or `effect.<id>.color` (the deprecated `potion.<id>` too): mob effects'
-    /// colours by id without vanilla's namespace, as the effects table names them. `water` and
-    /// `empty` are left out: they change nothing on the real mod.
+    /// `effect.<id>[.color]` / `potion.<id>`: effect colours in sorted dotted-key order (`.color` wins; skips `water`/`empty`).
     pub fn effects(&self) -> Vec<(String, u32)> {
-        let mut out = Vec::new();
+        let mut out: Vec<(String, u32)> = Vec::new();
+        let mut index: HashMap<&str, usize> = HashMap::new();
         for (key, value) in &self.entries {
             let Some(rest) = key
                 .strip_prefix("effect.")
@@ -231,11 +230,16 @@ impl PackColors {
             if id.ends_with(".particle") || matches!(id, "water" | "empty" | "minecraft:water") {
                 continue;
             }
-            if let Some(color) = parse_color(value) {
-                let id = id.strip_prefix("minecraft:").unwrap_or(id);
+            let Some(color) = parse_color(value) else {
+                continue;
+            };
+            let id = id.strip_prefix("minecraft:").unwrap_or(id);
+            match index.get(id) {
                 // `effect.<id>.color` wins over the plain key whichever comes first.
-                out.retain(|(other, _)| other != id || !key.ends_with(".color"));
-                if !out.iter().any(|(other, _)| other == id) {
+                Some(&seen) if key.ends_with(".color") => out[seen].1 = color,
+                Some(_) => {}
+                None => {
+                    index.insert(id, out.len());
                     out.push((id.to_owned(), color));
                 }
             }
@@ -407,6 +411,33 @@ mod tests {
             ]
         );
         assert_eq!((c.redstone(15), c.redstone(0)), (Some(0x00ff00), None));
+    }
+
+    #[test]
+    fn effect_colors_keep_the_first_place_and_the_color_key_wins() {
+        let mut p = PackColors::default();
+        p.add_properties(concat!(
+            "effect.speed=aa0000\n",
+            "effect.speed.color=00aa00\n",
+            "effect.haste=bb0000\n",
+            "effect.luck=0a0b0c\n",
+            "effect.glowing.color=0000aa\n",
+            "potion.glowing=0d0e0f\n",
+            "potion.luck=0c0b0a\n",
+        ));
+        p.add_json(
+            "",
+            &json!({"effect": {"minecraft:haste": {"color": "00bb00"}}}),
+        );
+        assert_eq!(
+            p.effects(),
+            [
+                ("glowing".to_owned(), 0x0000aa),
+                ("haste".to_owned(), 0x00bb00),
+                ("luck".to_owned(), 0x0a0b0c),
+                ("speed".to_owned(), 0x00aa00),
+            ]
+        );
     }
 
     #[test]

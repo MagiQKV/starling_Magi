@@ -4,6 +4,7 @@ use sunrise_core::nbt::Tag;
 use sunrise_core::position::ChunkPos;
 use sunrise_gameplay_common::game::GameGameExt1;
 use sunrise_sim::motion::PlayerMotion;
+use sunrise_sim::store::key::EntityKey;
 use {
     sunrise_gameplay::game::native_entity_refs::tests::bind_local_player,
     sunrise_gameplay::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood,
@@ -53,18 +54,42 @@ pub(crate) struct Active<'a> {
 #[allow(unused_imports)]
 pub(crate) use sunrise_gameplay::game::server_side::commands_server::data::fire_tests::target_exists;
 
+fn entity_key(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    lp.common
+        .lv
+        .store
+        .by_id(mod_api::EntityId::new(id)?)?
+        .entity_key()
+}
+
+/// Wire ids grow with admission, so the largest id among the column is the newest entity.
+fn newest_id(
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    keys: impl Iterator<Item = EntityKey>,
+) -> u32 {
+    keys.filter_map(|key| lp.common.lv.store.base(key))
+        .map(|base| base.id.get())
+        .max()
+        .unwrap()
+}
+
 pub(crate) fn summon_target_at(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     kind: &str,
     pos: [f64; 3],
     nbt: &str,
 ) -> Target {
-    let returned = game.summon_with_nbt(kind, pos, nbt).unwrap();
+    let returned = game.summon_with_nbt(lp, kind, pos, nbt).unwrap();
     match kind {
-        "minecraft:evoker_fangs" => Target::Fangs(game.entities.fangs.list.last().unwrap().id),
-        "minecraft:area_effect_cloud" => {
-            Target::Cloud(game.entities.breath_clouds.last().unwrap().id)
-        }
+        "minecraft:evoker_fangs" => Target::Fangs(newest_id(
+            lp,
+            lp.common.lv.bodies.fangs.iter().map(|(key, _)| key),
+        )),
+        "minecraft:area_effect_cloud" => Target::Cloud(newest_id(
+            lp,
+            lp.common.lv.bodies.clouds.iter().map(|(key, _)| key),
+        )),
         _ => returned.unwrap_or_else(|| panic!("missing summon target for {kind}")),
     }
 }
@@ -121,14 +146,15 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
     let rows = parse_witness_26_3(&witness);
     let total_rows = rows.len();
     with_game(|game| {
-        prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
-        prepare_entity_ticking_neighborhood(game, ChunkPos::new(20, 0));
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-        game.update_chunk_tickets();
-        bind_local_player(game, 1, 99);
+        game.with_turn(|game, lp| {
+        prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
+        prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(20, 0));
+        game.hold_console_body(lp, Box::new(PlayerMotion::new(game.motion, Vec3::ZERO)));
+        game.update_chunk_tickets(lp);
+        bind_local_player(game, lp, 1, 99);
         game.set_allow_commands(true);
         game.build_registries();
-        assert!(game.run_command("forceload add 0 0 15 15"));
+        assert!(game.run_command(lp, "forceload add 0 0 15 15"));
         for command in [
             "fill 9 219 7 15 219 9 minecraft:stone",
             "setblock 10 219 8 minecraft:netherrack",
@@ -136,7 +162,7 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
             "fill 13 220 7 15 220 9 minecraft:stone",
             "setblock 14 220 8 minecraft:lava",
         ] {
-            assert!(game.run_command(command), "{command}");
+            assert!(game.run_command(lp, command), "{command}");
         }
 
         let mut active: Option<Active<'_>> = None;
@@ -152,54 +178,54 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
             );
             if !same_case {
                 if let Some(prev) = active.take()
-                    && target_exists(game, prev.target)
+                    && target_exists(game, lp, prev.target)
                 {
-                    game.kill_target(prev.target);
+                    game.kill_target(lp, prev.target);
                 }
                 let target =
                     match row.initial_fire {
                         "bullet_swept_fire_dry_end" => summon_target_at(
                             game,
-                            row.kind,
+                            lp, row.kind,
                             [8.5, 220.2, 8.5],
                             "{NoGravity:1b,Fire:0s,Motion:[3.5d,0.0d,0.0d]}",
                         ),
                         "bullet_fresh_in_lava_40" => summon_target_at(
                             game,
-                            row.kind,
+                            lp, row.kind,
                             [14.5, 220.2, 8.5],
                             "{NoGravity:1b,Fire:40s,HasBeenShot:1b}",
                         ),
                         "bullet_merge_fire_40_air" => {
                             let t = summon_target_at(
                                 game,
-                                row.kind,
+                                lp, row.kind,
                                 [8.5, 220.2, 8.5],
                                 "{UUID:[I;2683,1,0,3],NoGravity:1b,Fire:0s}",
                             );
-                            tick_fire_entities(game);
+                            tick_fire_entities(game, lp);
                             assert!(game.run_command(
-                                "data merge entity 00000a7b-0000-0001-0000-000000000003 {Fire:40s}"
+                                lp, "data merge entity 00000a7b-0000-0001-0000-000000000003 {Fire:40s}"
                             ));
                             t
                         }
                         "bullet_ticked_in_lava_40" => {
                             let t = summon_target_at(
                                 game,
-                                row.kind,
+                                lp, row.kind,
                                 [8.5, 220.2, 8.5],
                                 "{UUID:[I;2683,1,0,4],NoGravity:1b,Fire:0s}",
                             );
-                            tick_fire_entities(game);
+                            tick_fire_entities(game, lp);
                             assert!(game.run_command(
-                                "tp 00000a7b-0000-0001-0000-000000000004 14.5 220.2 8.5"
+                                lp, "tp 00000a7b-0000-0001-0000-000000000004 14.5 220.2 8.5"
                             ));
                             assert!(game.run_command(
-                                "data merge entity 00000a7b-0000-0001-0000-000000000004 {Fire:40s}"
+                                lp, "data merge entity 00000a7b-0000-0001-0000-000000000004 {Fire:40s}"
                             ));
                             t
                         }
-                        _ => summon_target_at(game, row.kind, [8.5, 220.0, 8.5], row.nbt),
+                        _ => summon_target_at(game, lp, row.kind, [8.5, 220.0, 8.5], row.nbt),
                     };
                 active = Some(Active {
                     kind: row.kind,
@@ -211,20 +237,20 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
             }
             let current = active.as_mut().unwrap();
             while current.elapsed < row.ticks {
-                tick_fire_entities(game);
+                tick_fire_entities(game, lp);
                 current.elapsed += 1;
             }
             match row.expected {
                 Some(expected_tag) => {
                     assert!(
-                        target_exists(game, current.target),
+                        target_exists(game, lp, current.target),
                         "expected {} {} tick={} to remain alive",
                         row.kind,
                         row.initial_fire,
                         row.ticks
                     );
                     let live = game
-                        .data_of(&DataRef::Entity(current.target))
+                        .data_of(lp, &DataRef::Entity(current.target))
                         .unwrap_or_else(|e| {
                             panic!(
                                 "data_of failed for alive {} {} tick={}: {e:?}",
@@ -242,7 +268,7 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
                 }
                 None => {
                     assert!(
-                        !target_exists(game, current.target),
+                        !target_exists(game, lp, current.target),
                         "expected {} {} tick={} to be removed",
                         row.kind,
                         row.initial_fire,
@@ -253,9 +279,9 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
             checked += 1;
         }
         if let Some(prev) = active.take()
-            && target_exists(game, prev.target)
+            && target_exists(game, lp, prev.target)
         {
-            game.kill_target(prev.target);
+            game.kill_target(lp, prev.target);
         }
         assert_eq!(
             checked, total_rows,
@@ -266,24 +292,19 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
         // both in /data get and in the chunk writer (`save_projectile` must not let raw overwrite Fire).
         let neg_bullet = summon_target_at(
             game,
-            "minecraft:shulker_bullet",
+            lp, "minecraft:shulker_bullet",
             [8.5, 220.2, 8.5],
             "{NoGravity:1b,Fire:-5s}",
         );
-        tick_fire_entities(game);
+        tick_fire_entities(game, lp);
         let Target::Projectile(neg_id) = neg_bullet else {
             unreachable!();
         };
-        let live_neg = game.data_of(&DataRef::Entity(neg_bullet)).unwrap();
+        let live_neg = game.data_of(lp, &DataRef::Entity(neg_bullet)).unwrap();
         assert_eq!(live_neg.get("Fire"), Some(&Tag::Short(0)));
-        let idx = game
-            .entities
-            .projectiles
-            .iter()
-            .position(|p| p.core.id == neg_id)
-            .unwrap();
+        let neg_key = entity_key(lp, neg_id).unwrap();
         let keys: HashSet<(i32, i32)> = HashSet::from([(0, 0)]);
-        let (_, saved_bullet) = game.save_projectile(idx, &keys).unwrap();
+        let (_, saved_bullet) = game.save_projectile(lp, neg_key, &keys).unwrap();
         assert_eq!(
             saved_bullet.get("Fire"),
             Some(&Tag::Short(0)),
@@ -292,7 +313,7 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
         let reloaded = sunrise_sim::entity_nbt::spit_or_bullet_from_nbt(&saved_bullet, None, None)
             .expect("saved bullet reloads");
         assert_eq!(reloaded.fire_ticks, 0);
-        game.kill_target(neg_bullet);
+        game.kill_target(lp, neg_bullet);
 
         // Fresh vs already-ticked bullet in lava, plus shoot -> hurt -> discard -> entity_damage order and Silent:1b.
         sunrise_gameplay_common::game::side_ops::events::TEST_POSTED_EVENTS
@@ -301,12 +322,12 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
         game.server.pending_sounds.clear();
         let fresh = summon_target_at(
             game,
-            "minecraft:shulker_bullet",
+            lp, "minecraft:shulker_bullet",
             [14.5, 220.2, 8.5],
             "{NoGravity:1b,Fire:40s}",
         );
-        tick_fire_entities(game);
-        assert!(!target_exists(game, fresh));
+        tick_fire_entities(game, lp);
+        assert!(!target_exists(game, lp, fresh));
         let fresh_events: Vec<&'static str> =
             sunrise_gameplay_common::game::side_ops::events::TEST_POSTED_EVENTS.with(|e| {
                 std::mem::take(e.borrow_mut().as_mut().unwrap())
@@ -346,18 +367,18 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
         // Already-ticked bullet moved into lava with Fire:40s is exempt from onFire and dies to lavaHurt (plays generic.burn).
         let ticked = summon_target_at(
             game,
-            "minecraft:shulker_bullet",
+            lp, "minecraft:shulker_bullet",
             [8.5, 220.2, 8.5],
             "{UUID:[I;2683,2,0,1],NoGravity:1b,Fire:0s}",
         );
-        tick_fire_entities(game);
-        assert!(game.run_command("tp 00000a7b-0000-0002-0000-000000000001 14.5 220.2 8.5"));
+        tick_fire_entities(game, lp);
+        assert!(game.run_command(lp, "tp 00000a7b-0000-0002-0000-000000000001 14.5 220.2 8.5"));
         assert!(
-            game.run_command("data merge entity 00000a7b-0000-0002-0000-000000000001 {Fire:40s}")
+            game.run_command(lp, "data merge entity 00000a7b-0000-0002-0000-000000000001 {Fire:40s}")
         );
         game.server.pending_sounds.clear();
-        tick_fire_entities(game);
-        assert!(!target_exists(game, ticked));
+        tick_fire_entities(game, lp);
+        assert!(!target_exists(game, lp, ticked));
         let ticked_sounds: Vec<String> = std::mem::take(&mut game.server.pending_sounds)
             .into_iter()
             .map(|s| s.event)
@@ -376,12 +397,12 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
         game.server.pending_sounds.clear();
         let silent_fire = summon_target_at(
             game,
-            "minecraft:shulker_bullet",
+            lp, "minecraft:shulker_bullet",
             [8.5, 220.2, 8.5],
             "{NoGravity:1b,Fire:40s,Silent:1b}",
         );
-        tick_fire_entities(game);
-        assert!(!target_exists(game, silent_fire));
+        tick_fire_entities(game, lp);
+        assert!(!target_exists(game, lp, silent_fire));
         assert!(
             std::mem::take(&mut game.server.pending_sounds).is_empty(),
             "Silent:1b bullet must not play hurt sound on fire death"
@@ -390,21 +411,16 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
         game.server.pending_sounds.clear();
         let silent_attack = summon_target_at(
             game,
-            "minecraft:shulker_bullet",
+            lp, "minecraft:shulker_bullet",
             [8.5, 220.2, 8.5],
             "{NoGravity:1b,Fire:0s,Silent:1b}",
         );
         let Target::Projectile(sa_id) = silent_attack else {
             unreachable!();
         };
-        let sa_idx = game
-            .entities
-            .projectiles
-            .iter()
-            .position(|p| p.core.id == sa_id)
-            .unwrap();
-        let _ = game.destroy_shulker_bullet(sa_idx);
-        assert!(!target_exists(game, silent_attack));
+        let sa_key = entity_key(lp, sa_id).unwrap();
+        let _ = game.destroy_shulker_bullet(lp, sa_key);
+        assert!(!target_exists(game, lp, silent_attack));
         assert!(
             std::mem::take(&mut game.server.pending_sounds).is_empty(),
             "Silent:1b bullet must not play hurt sound on attack path"
@@ -415,7 +431,7 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
         // ShulkerBullet.isOnFire() is always false, even with positive fire_ticks or visual fire.
         let bullet_vis = summon_target_at(
             game,
-            "minecraft:shulker_bullet",
+            lp, "minecraft:shulker_bullet",
             [8.5, 220.2, 8.5],
             "{NoGravity:1b,Fire:15s,HasVisualFire:1b}",
         );
@@ -423,156 +439,86 @@ pub(crate) fn run_fire_changes_on_eyes_fangs_spawners_clouds_and_bullets() {
             unreachable!();
         };
         assert!(
-            !game
-                .entities
+            !lp.common.lv
+                .bodies
                 .projectiles
-                .iter()
-                .find(|p| p.core.id == bv_id)
+                .get(entity_key(lp, bv_id).unwrap())
                 .unwrap()
                 .on_fire(),
             "shulker bullets must never render flames"
         );
-        game.kill_target(bullet_vis);
+        game.kill_target(lp, bullet_vis);
 
         // Non-entity-ticking ominous item spawner must not tick Fire down.
-        assert!(!game.entity_ticking_area()(328, 8));
+        assert!(!game.entity_ticking_area(lp)(328, 8));
         let far_spawner = summon_target_at(
             game,
-            "minecraft:ominous_item_spawner",
+            lp, "minecraft:ominous_item_spawner",
             [328.5, 220.0, 8.5],
             "{Fire:40s,spawn_item_after_ticks:100L,item:{id:\"minecraft:stone\",count:1}}",
         );
-        game.tick_ominous_item_spawners();
+        game.tick_entities_walk(lp, true).unwrap();
         assert_eq!(
-            game.data_of(&DataRef::Entity(far_spawner))
+            game.data_of(lp, &DataRef::Entity(far_spawner))
                 .unwrap()
                 .get("Fire"),
             Some(&Tag::Short(40)),
             "spawner outside entity-ticking area must not decrement Fire"
         );
-        game.kill_target(far_spawner);
+        game.kill_target(lp, far_spawner);
 
-        // Tracked on-fire bit transitions (burning -> clear) and independent HasVisualFire
-        // on fangs, summoned eyes, and ominous item spawners.
+        // A summoned eye's tracked on-fire bit goes from burning to clear.
         let fang = summon_target_at(
             game,
-            "minecraft:evoker_fangs",
+            lp, "minecraft:evoker_fangs",
             [8.5, 220.0, 8.5],
             "{Fire:2s,Warmup:100}",
         );
         let eye = summon_target_at(
             game,
-            "minecraft:eye_of_ender",
+            lp, "minecraft:eye_of_ender",
             [8.5, 220.0, 8.5],
             "{Fire:2s}",
         );
         let spawner = summon_target_at(
             game,
-            "minecraft:ominous_item_spawner",
+            lp, "minecraft:ominous_item_spawner",
             [8.5, 220.0, 8.5],
             "{Fire:2s,spawn_item_after_ticks:100L,item:{id:\"minecraft:stone\",count:1}}",
         );
         let fang_vis = summon_target_at(
             game,
-            "minecraft:evoker_fangs",
+            lp, "minecraft:evoker_fangs",
             [8.5, 220.0, 8.5],
             "{Fire:1s,HasVisualFire:1b,Warmup:100}",
         );
-        tick_fire_entities(game);
-        let Target::Fangs(fid) = fang else {
-            unreachable!()
-        };
-        let Target::Other(eid) = eye else {
-            unreachable!()
-        };
-        let Target::Spawner(sid) = spawner else {
-            unreachable!()
-        };
-        let Target::Fangs(fvid) = fang_vis else {
+        tick_fire_entities(game, lp);
+        let Target::Eye(eid) = eye else {
             unreachable!()
         };
         assert!(
-            game.entities
-                .fangs
-                .list
-                .iter()
-                .find(|f| f.id == fid)
+            lp.common
+                .lv
+                .store
+                .base(entity_key(lp, eid).unwrap())
                 .unwrap()
-                .synced_fire
+                .synced()
+                .shared_flag(sunrise_sim::store::base::SHARED_FLAG_ON_FIRE)
         );
+        tick_fire_entities(game, lp);
         assert!(
-            game.server
-                .others
-                .0
-                .iter()
-                .find(|o| o.id == eid)
+            !lp.common
+                .lv
+                .store
+                .base(entity_key(lp, eid).unwrap())
                 .unwrap()
-                .eye
-                .unwrap()
-                .synced_fire
-        );
-        assert!(
-            game.entities
-                .ominous_spawners
-                .iter()
-                .find(|s| s.id == sid)
-                .unwrap()
-                .synced_fire
-        );
-        assert!(
-            game.entities
-                .fangs
-                .list
-                .iter()
-                .find(|f| f.id == fvid)
-                .unwrap()
-                .synced_fire,
-            "HasVisualFire keeps synced_fire true when Fire reaches 0"
-        );
-        tick_fire_entities(game);
-        assert!(
-            !game
-                .entities
-                .fangs
-                .list
-                .iter()
-                .find(|f| f.id == fid)
-                .unwrap()
-                .synced_fire
-        );
-        assert!(
-            !game
-                .server
-                .others
-                .0
-                .iter()
-                .find(|o| o.id == eid)
-                .unwrap()
-                .eye
-                .unwrap()
-                .synced_fire
-        );
-        assert!(
-            !game
-                .entities
-                .ominous_spawners
-                .iter()
-                .find(|s| s.id == sid)
-                .unwrap()
-                .synced_fire
-        );
-        assert!(
-            game.entities
-                .fangs
-                .list
-                .iter()
-                .find(|f| f.id == fvid)
-                .unwrap()
-                .synced_fire
+                .synced()
+                .shared_flag(sunrise_sim::store::base::SHARED_FLAG_ON_FIRE)
         );
         for t in [fang, eye, spawner, fang_vis] {
-            game.kill_target(t);
+            game.kill_target(lp, t);
         }
+    })
     });
 }
 

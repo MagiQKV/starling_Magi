@@ -48,9 +48,13 @@ fn inside(p: (f32, f32), x: f32, y: f32, w: f32, h: f32) -> bool {
 impl crate::game::ClientGame<'_> {
     /// `LoomScreen.containerChanged`: the error flag, whether the pattern
     /// buttons show (only when an input changed), and the scroller reset.
-    pub(in crate::game::client_side) fn loom_screen_changed(&mut self) {
-        let Some(s) = self
+    pub(in crate::game::client_side) fn loom_screen_changed(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        let Some(s) = lp
             .common
+            .pl
             .station
             .as_mut()
             .filter(|s| s.kind == Kind::Loom)
@@ -76,23 +80,28 @@ impl crate::game::ClientGame<'_> {
     }
     /// `LoomScreen.mouseClicked` on a pattern button: `clickMenuButton`, and
     /// the select sound when the menu took it.
-    fn loom_button(&mut self, index: usize) -> bool {
+    fn loom_button(&mut self, lp: &mut crate::game::ClientTurn, index: usize) -> bool {
         let mut taken = false;
         let flag = &mut taken;
-        self.menu_session(|menu, env, _| {
+        self.menu_session(lp, |menu, env, _| {
             *flag = menu.button(env, index as i32);
             Some(*flag)
         });
         if taken {
-            self.play_audio("minecraft:ui.loom.select_pattern", None, 1.0, 1.0);
-            self.remote_station_button(index as i32);
+            self.play_audio(lp, "minecraft:ui.loom.select_pattern", None, 1.0, 1.0);
+            self.remote_station_button(lp, index as i32);
         }
         taken
     }
     /// A left click inside the loom's pattern grid or scroller.
-    pub(in crate::game::client_side) fn loom_click(&mut self, local: (f32, f32)) -> bool {
-        let Some(start_row) = self
+    pub(in crate::game::client_side) fn loom_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        local: (f32, f32),
+    ) -> bool {
+        let Some(start_row) = lp
             .common
+            .pl
             .station
             .as_ref()
             .filter(|_| self.client.station_loom.display)
@@ -104,21 +113,25 @@ impl crate::game::ClientGame<'_> {
             for column in 0..4 {
                 let index = (row + start_row) * 4 + column;
                 let (x, y) = (60.0 + column as f32 * BUTTON, 13.0 + row as f32 * BUTTON);
-                if inside(local, x, y, BUTTON, BUTTON) && self.loom_button(index) {
+                if inside(local, x, y, BUTTON, BUTTON) && self.loom_button(lp, index) {
                     return true;
                 }
             }
         }
-        if inside(local, 119.0, 9.0, 12.0, 56.0) && self.common.station.is_some() {
+        if inside(local, 119.0, 9.0, 12.0, 56.0) && lp.common.pl.station.is_some() {
             self.client.station_loom.scrolling = true;
             return true;
         }
         false
     }
     /// The pattern buttons a controller can focus (GUI origin relative).
-    pub(in crate::game::client_side) fn loom_targets(&self) -> Vec<[f32; 4]> {
-        let Some(loom) = self
+    pub(in crate::game::client_side) fn loom_targets(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Vec<[f32; 4]> {
+        let Some(loom) = lp
             .common
+            .pl
             .station
             .as_ref()
             .map(|_| &self.client.station_loom)
@@ -140,7 +153,10 @@ impl crate::game::ClientGame<'_> {
             .collect()
     }
     /// `LoomScreen.mouseDragged` on the scroller.
-    pub(in crate::game::client_side) fn loom_drag(&mut self) -> bool {
+    pub(in crate::game::client_side) fn loom_drag(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         let Some(size) = self
             .client
             .renderer
@@ -150,9 +166,9 @@ impl crate::game::ClientGame<'_> {
         else {
             return false;
         };
-        let (_, oy) = self.inventory_origin(&self.interface_batch(size));
+        let (_, oy) = self.inventory_origin_in(lp, self.gui_frame_for(size).size());
         let cursor_y = self.client.cursor.1;
-        if self.common.station.is_none() {
+        if lp.common.pl.station.is_none() {
             return false;
         }
         let l = &mut self.client.station_loom;
@@ -164,12 +180,19 @@ impl crate::game::ClientGame<'_> {
         }
         false
     }
-    pub(in crate::game::client_side) fn loom_release(&mut self) -> bool {
-        self.common.station.is_some() && std::mem::take(&mut self.client.station_loom.scrolling)
+    pub(in crate::game::client_side) fn loom_release(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
+        lp.common.pl.station.is_some() && std::mem::take(&mut self.client.station_loom.scrolling)
     }
     /// `LoomScreen.mouseScrolled`.
-    pub(in crate::game::client_side) fn loom_scroll(&mut self, d: f32) -> bool {
-        if self.common.station.is_none() {
+    pub(in crate::game::client_side) fn loom_scroll(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        d: f32,
+    ) -> bool {
+        if lp.common.pl.station.is_none() {
             return false;
         }
         let l = &mut self.client.station_loom;
@@ -244,9 +267,16 @@ impl crate::game::ClientGame<'_> {
                         );
                     }
                 }
-                ScreenDraw::Sprite { id, x, y, .. } => {
-                    batch.sprite(atlas, id, ox + *x as f32, oy + *y as f32)
-                }
+                ScreenDraw::Sprite { id, x, y, w, h } => sunrise_client::ui::nine_slice(
+                    batch,
+                    atlas,
+                    id,
+                    ox + *x as f32,
+                    oy + *y as f32,
+                    *w as f32,
+                    *h as f32,
+                    u32::MAX,
+                ),
                 ScreenDraw::Banner {
                     base,
                     layers,
@@ -309,12 +339,13 @@ impl crate::game::ClientGame<'_> {
     /// `screen_layout::loom`); returns the hovered pattern's tooltip.
     pub(in crate::game::client_side) fn draw_loom(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         batch: &mut HudBatch,
         ox: f32,
         oy: f32,
         local: (f32, f32),
     ) -> Option<Vec<(sunrise_game_data::text::Text, u32)>> {
-        let s = self.common.station.as_ref()?;
+        let s = lp.common.pl.station.as_ref()?;
         let l = &self.client.station_loom;
         let dye = s.inputs[1]
             .as_ref()

@@ -1,17 +1,28 @@
-use sunrise_gameplay_common::game::remote::named_hand_operated;
+use sunrise_gameplay_common::game::remote::hand_operated;
 
-/// A cauldron's fill level is a use this client predicts, and a guest's
-/// host forwards its sound: every cauldron state counts, not only the
-/// doors and levers.
+/// Every cauldron is hand-operated like doors and levers; an iron door (`BlockSetType.canOpenByHand` false) and water are not.
 #[test]
+#[ignore = "daily"]
 fn every_cauldron_counts_as_hand_operated() {
+    let root = crate::prepared_test_root::prepared_root(&[&["block-behaviours.json"]]);
+    let registry = sunrise_world::level::data::load_registry(&root).unwrap();
+    let behaviours = sunrise_world::level::Behaviours::load(&registry, &root).unwrap();
+    let operated = |name: &str| hand_operated(&behaviours, registry.default_state(name).unwrap());
     for name in [
         "minecraft:cauldron",
         "minecraft:water_cauldron",
         "minecraft:lava_cauldron",
         "minecraft:powder_snow_cauldron",
+        "minecraft:oak_door",
+        "minecraft:lever",
     ] {
-        assert!(named_hand_operated(name), "{name}");
+        assert!(operated(name), "{name}");
     }
-    assert!(!named_hand_operated("minecraft:water"));
+    for name in [
+        "minecraft:iron_door",
+        "minecraft:iron_trapdoor",
+        "minecraft:water",
+    ] {
+        assert!(!operated(name), "{name}");
+    }
 }

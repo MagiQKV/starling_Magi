@@ -4,6 +4,7 @@
 //! menu model does not have to name the server side of the house.
 use super::{Menu, Slots, asks_still_valid, tests::guest};
 use crate::items::ItemStack;
+use crate::lan::{GuestRead, TestRecord};
 use crate::menu::{Input, Kind, tests::bare_env_in};
 use std::sync::Arc;
 use sunrise_world::native_load_context::{
@@ -97,7 +98,7 @@ fn installed_slot_rules_change_mod_menu_placement() {
     assert_eq!(name(&after), "3");
     assert_eq!(tab_list(&after), Some("3".to_owned()));
     // The motion value hooks read it too, and change nothing without it.
-    let cow = crate::mobs::Mob::new(
+    let cow = crate::mobs::TestMob::new(
         1,
         crate::mobs::sensor_scan_tests::kind(),
         sunrise_core::geometry::Vec3::ZERO,
@@ -105,7 +106,7 @@ fn installed_slot_rules_change_mod_menu_placement() {
     );
     let values = |context: &LoopContext| {
         let (mut jump, mut speed, mut flying) = (0.5, 0.1, 0.02);
-        let cow = crate::health::LivingLend::mob(&cow, &|| None);
+        let cow = crate::health::LivingLend::mob(&cow.mob, &cow.base, cow.synced.read(), &|| None);
         crate::motion::native_living_jump_power(context, cow, &mut jump);
         crate::motion::native_living_speed(context, cow, &mut speed);
         crate::motion::native_living_flying_speed(context, cow, &mut flying);
@@ -257,13 +258,18 @@ fn installed_slot_rules_change_mod_menu_placement() {
     // Heal and drown read it as well.
     let health = |context: &LoopContext| {
         let (mut amount, mut cancel) = (2.0, false);
-        let healed_mob = crate::mobs::Mob::new(
+        let healed_mob = crate::mobs::TestMob::new(
             1,
             crate::mobs::sensor_scan_tests::kind(),
             sunrise_core::geometry::Vec3::ZERO,
             0.0,
         );
-        let healed = crate::health::LivingLend::mob(&healed_mob, &|| None);
+        let healed = crate::health::LivingLend::mob(
+            &healed_mob.mob,
+            &healed_mob.base,
+            healed_mob.synced.read(),
+            &|| None,
+        );
         crate::hunger::native_living_heal(context, healed, &mut amount, &mut cancel);
         let (mut drowning, mut damage, mut cancel_drown) = (false, 2.0, false);
         crate::breathing::native_living_drown(
@@ -344,6 +350,8 @@ fn installed_slot_rules_change_mod_menu_placement() {
                 .insert(k, crate::containers::BlockEntity::Chest(vec![None; 27]));
         }
         let guest = guest();
+        let mut record = TestRecord::new();
+        record.body_parts().seed([0.0, 64.0, 0.0]);
         let menu = Menu {
             window: 1,
             active_chest: None,
@@ -368,7 +376,18 @@ fn installed_slot_rules_change_mod_menu_placement() {
             removed: false,
             slot_changed_seen: None,
         };
-        menu.still_valid(context, &world, &guest)
+        let player = record.view();
+        menu.still_valid(
+            context,
+            &world,
+            GuestRead {
+                row: &guest,
+                player,
+                body: record.body_view(),
+                progress: record.progress_view(),
+                mode: record.mode_view(),
+            },
+        )
     };
     let asked = || STILL_VALID_ASKED.get();
     // The guest's eyes are at (0, 65.62, 0), its reach 4.5 plus 4: a chest 3
@@ -415,6 +434,8 @@ fn installed_slot_rules_change_mod_menu_placement() {
     let blockless = |context: &LoopContext| {
         let world = crate::world::World::new(sunrise_world::registry::BlockStateId(0), 0);
         let guest = guest();
+        let mut record = TestRecord::new();
+        record.body_parts().seed([0.0, 64.0, 0.0]);
         let menu = Menu {
             window: 1,
             active_chest: None,
@@ -439,7 +460,18 @@ fn installed_slot_rules_change_mod_menu_placement() {
             removed: false,
             slot_changed_seen: None,
         };
-        menu.still_valid(context, &world, &guest)
+        let player = record.view();
+        menu.still_valid(
+            context,
+            &world,
+            GuestRead {
+                row: &guest,
+                player,
+                body: record.body_view(),
+                progress: record.progress_view(),
+                mode: record.mode_view(),
+            },
+        )
     };
     assert!(blockless(&after));
     assert!(!blockless(&before));

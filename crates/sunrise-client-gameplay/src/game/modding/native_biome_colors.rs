@@ -14,14 +14,14 @@ impl ClientGame<'_> {
     /// does). Call it when your colours change (a new season, a new day of a
     /// slow fade) and once when the player joins, not every frame: a rebuild
     /// takes the workers a few seconds.
-    pub(in crate::game) fn refresh_biome_colors(&mut self) {
+    pub(in crate::game) fn refresh_biome_colors(&mut self, lp: &mut crate::game::ClientTurn) {
         // A world's own table is asked from the biome files' colours each
         // time, so a mod's colours do not stack; a plain world's is the pack's.
         if let (Some(base), Some(current)) =
             (&self.common.world_biomes_base, &self.common.world_biomes)
         {
             let Some(biomes) = base.recolored_from(current, |biome, colors| {
-                self.native_biome_colors(biome, colors)
+                self.native_biome_colors(lp, biome, colors)
             }) else {
                 return;
             };
@@ -29,7 +29,7 @@ impl ClientGame<'_> {
         } else {
             let base = self.common.res.biomes().clone();
             let biomes = base
-                .with_colors(|biome, colors| self.native_biome_colors(biome, colors))
+                .with_colors(|biome, colors| self.native_biome_colors(lp, biome, colors))
                 .map_or_else(|| base.clone(), Arc::new);
             if Arc::ptr_eq(&biomes, &self.client.client_pack.context.chunk.biomes) {
                 return;
@@ -40,7 +40,7 @@ impl ClientGame<'_> {
         self.side_clear_lod();
         self.client
             .streaming
-            .reload_resources(&mut self.common.world, context);
+            .reload_resources(&mut lp.common.lv.world, context);
     }
 }
 

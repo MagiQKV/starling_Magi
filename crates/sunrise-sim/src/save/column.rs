@@ -22,14 +22,14 @@ pub(super) fn keep_claims(saved: &mut NamedTag, old: &NamedTag) {
     let Tag::Compound(root) = &mut saved.tag else {
         return;
     };
-    let Some(Tag::Compound(sections)) = root.get_mut(&"Sections".into()) else {
+    let Some(Tag::Compound(sections)) = root.get_str_mut("Sections") else {
         return;
     };
     sections.for_each_mut(|_, section| {
         let Tag::Compound(section) = section else {
             return;
         };
-        let Some(Tag::List(records)) = section.get_mut(&"Records".into()) else {
+        let Some(Tag::List(records)) = section.get_str_mut("Records") else {
             return;
         };
         for r in records {
@@ -38,7 +38,7 @@ pub(super) fn keep_claims(saved: &mut NamedTag, old: &NamedTag) {
             };
             if let Tag::Compound(r) = r {
                 if tickets == 0 {
-                    r.remove(&"free_tickets".into());
+                    r.remove_str("free_tickets");
                 } else {
                     r.insert("free_tickets".into(), Tag::Int(tickets));
                 }
@@ -227,7 +227,7 @@ pub(super) fn put_calculated_blending(root: &mut NamedTag, data: &BlendingData) 
     let Tag::Compound(map) = &mut root.tag else {
         return;
     };
-    let Some(saved) = map.get(&"blending_data".into()) else {
+    let Some(saved) = map.get_str("blending_data") else {
         return;
     };
     let (min_section, max_section, heights) = data.pack();
@@ -465,8 +465,8 @@ pub(super) fn encode_full(
                 && pending.is_none()
                 && let Tag::Compound(map) = &mut saved
             {
-                map.remove(&"LootTable".into());
-                map.remove(&"LootTableSeed".into());
+                map.remove_str("LootTable");
+                map.remove_str("LootTableSeed");
             }
             // The overlay may restore an unchanged stack's original patch. Apply
             // catalog validation without rebuilding the Java table when replacing or
@@ -613,7 +613,7 @@ pub(super) fn encode_full(
             ])
         });
         if !chunk.structure_refs.is_empty()
-            && let Some(Tag::Compound(s)) = map.get_mut(&"structures".into())
+            && let Some(Tag::Compound(s)) = map.get_str_mut("structures")
         {
             let mut refs: std::collections::BTreeMap<&str, Vec<i64>> = Default::default();
             for (id, (x, z)) in &chunk.structure_refs {
@@ -642,7 +642,7 @@ pub(super) fn encode_full(
             })
             .collect();
         if !starts.is_empty()
-            && let Some(Tag::Compound(s)) = map.get_mut(&"structures".into())
+            && let Some(Tag::Compound(s)) = map.get_str_mut("structures")
         {
             s.insert("starts".into(), Tag::Compound(starts));
         }
@@ -923,7 +923,6 @@ fn decode_column(
                         be.1,
                         crate::containers::BlockEntity::Banner(_)
                             | crate::containers::BlockEntity::Sign(_)
-                            | crate::containers::BlockEntity::Mod(_)
                     ) {
                         text(e.get("CustomName")).map(|name| string(&name))
                     } else {
@@ -942,8 +941,8 @@ fn decode_column(
                     }
                     let mut source = e.clone();
                     if randomizable && let Tag::Compound(map) = &mut source {
-                        map.remove(&"LootTable".into());
-                        map.remove(&"LootTableSeed".into());
+                        map.remove_str("LootTable");
+                        map.remove_str("LootTableSeed");
                     }
                     extras.block_entity_sources.push((be.0, source));
                     chunk.block_entities.push(be);

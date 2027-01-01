@@ -82,29 +82,54 @@ fn fluid(id: &str, amount: u32) -> FluidResource {
 /// Loads chunk (0, 0) through the game's own streaming, under a `/forceload` ticket (asked for
 /// unless the world already holds one), waiting for it as `Game::pump_chunks` does, then runs
 /// a server tick: the first one builds the tables of the mods' tanks.
-fn load_tank_chunk(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
-    if !game.world.chunks.contains_key(&(0, 0)) {
-        assert!(game.run_command("forceload add 8 8") || game.run_command("forceload query 8 8"));
+fn load_tank_chunk(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
+    if !lp.common.lv.world.chunks.contains_key(&(0, 0)) {
+        assert!(
+            game.run_command(lp, "forceload add 8 8")
+                || game.run_command(lp, "forceload query 8 8")
+        );
     }
     let deadline = Instant::now() + Duration::from_secs(120);
-    while !game.world.chunks.contains_key(&(0, 0)) {
+    while !lp.common.lv.world.chunks.contains_key(&(0, 0)) {
         assert!(Instant::now() < deadline, "chunk (0, 0) did not load");
-        game.server.streaming.wait(Duration::from_millis(5));
-        game.side_update_world();
+        lp.lv.streaming.wait(Duration::from_millis(5));
+        game.side_update_world(lp);
     }
-    game.tick_world(true).unwrap();
+    game.tick_world(lp, true).unwrap();
 }
 
 /// Each tank's fluid and amount, as the game's `FLUIDS` capability reports them.
 fn contents(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     level: LevelRef,
     pos: [i32; 3],
 ) -> Vec<(Option<FluidResource>, u32)> {
-    let tanks = level.capability(game, &FLUIDS, pos, None).unwrap();
+    let tanks = level
+        .capability(
+            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+            &FLUIDS,
+            pos,
+            None,
+        )
+        .unwrap();
     assert_eq!(tanks.owner(), "the game");
-    (0..tanks.size(game))
-        .map(|tank| (tanks.resource(game, tank), tanks.amount(game, tank)))
+    (0..tanks.size(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }))
+        .map(|tank| {
+            (
+                tanks.resource(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    tank,
+                ),
+                tanks.amount(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    tank,
+                ),
+            )
+        })
         .collect()
 }
 
@@ -141,61 +166,96 @@ fn a_committed_mod_tank_survives_a_world_save_close_and_reopen() {
 
     let mut placed = None;
     with_game_at(root.clone(), |game| {
-        game.load_world(request(&saves, true)).unwrap();
-        game.set_allow_commands(true);
-        load_tank_chunk(game);
-        let pos = [8, 100, 8];
-        let level = game.level("minecraft:overworld").unwrap();
-        // `/setblock`: the game's own placement, which makes the block entity.
-        assert!(game.run_command(&format!("setblock {} {} {} {TANK}", pos[0], pos[1], pos[2])));
-        assert!(matches!(
-            game.world.block_entities.get(&(pos[0], pos[1], pos[2])),
-            Some(BlockEntity::Mod(entity)) if entity.id() == TANK
-        ));
-        let tanks = level.capability(game, &FLUIDS, pos, None).unwrap();
-        assert_eq!(
-            game.storage_transaction(|host, tx| Ok::<_, ()>((
-                tanks
-                    .insert_at(host, tx, 0, &fluid(BRINE, 1), 1500)
-                    .unwrap(),
-                tanks
-                    .insert_at(host, tx, 1, &fluid("minecraft:lava", 1), 1000)
-                    .unwrap(),
-            ))),
-            Ok((1500, 1000))
-        );
-        // An aborted transaction's insert is rolled back and must not be saved.
-        assert_eq!(
-            game.storage_transaction(|host, tx| {
-                assert_eq!(tanks.insert_at(host, tx, 0, &fluid(BRINE, 1), 500), Ok(500));
-                Err::<(), _>("abort")
-            }),
-            Err("abort")
-        );
-        assert_eq!(contents(game, level, pos), expected());
-        // The integrated server's save: what the autosave and the pause menu run (`save-all` is a
-        // dedicated server's command). It waits for the region files to be written.
-        game.save_game().unwrap();
-        assert!(
-            saves
-                .join("dimensions/minecraft/overworld/region/r.0.0.mca")
-                .exists()
-        );
-        placed = Some(pos);
+        game.with_turn(|game, lp| {
+            game.load_world(lp, request(&saves, true)).unwrap();
+            game.set_allow_commands(true);
+            load_tank_chunk(game, lp);
+            let pos = [8, 100, 8];
+            let level = game.level(lp, "minecraft:overworld").unwrap();
+            // `/setblock`: the game's own placement, which makes the block entity.
+            assert!(game.run_command(
+                lp,
+                &format!("setblock {} {} {} {TANK}", pos[0], pos[1], pos[2])
+            ));
+            assert!(matches!(
+                lp.common.lv.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+                Some(BlockEntity::Mod(entity)) if entity.id() == TANK
+            ));
+            let tanks = level
+                .capability(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    &FLUIDS,
+                    pos,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                game.storage_transaction(lp, |host, lp, tx| Ok::<_, ()>((
+                    tanks
+                        .insert_at(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: host, lp },
+                            tx,
+                            0,
+                            &fluid(BRINE, 1),
+                            1500
+                        )
+                        .unwrap(),
+                    tanks
+                        .insert_at(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: host, lp },
+                            tx,
+                            1,
+                            &fluid("minecraft:lava", 1),
+                            1000
+                        )
+                        .unwrap(),
+                ))),
+                Ok((1500, 1000))
+            );
+            // An aborted transaction's insert is rolled back and must not be saved.
+            assert_eq!(
+                game.storage_transaction(lp, |host, lp, tx| {
+                    assert_eq!(
+                        tanks.insert_at(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: host, lp },
+                            tx,
+                            0,
+                            &fluid(BRINE, 1),
+                            500
+                        ),
+                        Ok(500)
+                    );
+                    Err::<(), _>("abort")
+                }),
+                Err("abort")
+            );
+            assert_eq!(contents(game, lp, level, pos), expected());
+            // The integrated server's save: what the autosave and the pause menu run (`save-all` is a
+            // dedicated server's command). It waits for the region files to be written.
+            game.save_game(lp).unwrap();
+            assert!(
+                saves
+                    .join("dimensions/minecraft/overworld/region/r.0.0.mca")
+                    .exists()
+            );
+            placed = Some(pos);
+        });
     });
     let pos = placed.unwrap();
 
     // A new game on the same folder: nothing of the first one is in memory.
     with_game_at(root, |game| {
-        game.load_world(request(&saves, false)).unwrap();
-        game.set_allow_commands(true);
-        load_tank_chunk(game);
-        assert!(matches!(
-            game.world.block_entities.get(&(pos[0], pos[1], pos[2])),
-            Some(BlockEntity::Mod(entity)) if entity.id() == TANK
-        ));
-        let level = game.level("minecraft:overworld").unwrap();
-        assert_eq!(contents(game, level, pos), expected());
+        game.with_turn(|game, lp| {
+            game.load_world(lp, request(&saves, false)).unwrap();
+            game.set_allow_commands(true);
+            load_tank_chunk(game, lp);
+            assert!(matches!(
+                lp.common.lv.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+                Some(BlockEntity::Mod(entity)) if entity.id() == TANK
+            ));
+            let level = game.level(lp, "minecraft:overworld").unwrap();
+            assert_eq!(contents(game, lp, level, pos), expected());
+        });
     });
     let _ = std::fs::remove_dir_all(&saves);
 }

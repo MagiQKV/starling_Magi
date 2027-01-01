@@ -5,7 +5,7 @@ fn placement_preview_checks_obstruction_without_changing_the_level() {
 }
 
 pub(in crate::game) fn run_placement_preview_checks_obstruction_without_changing_the_level() {
-    use sunrise_core::{position::BlockPos, random::LegacyRandom};
+    use sunrise_core::{position::BlockPos, random::LevelRandom};
     use sunrise_gameplay_common::game::remote::dry_level::DryLevel;
     use sunrise_world::{
         level::{Behaviours, LevelAccess, PlaceContext, PlaceOutcome, Ticks, data::load_registry},
@@ -48,7 +48,7 @@ pub(in crate::game) fn run_placement_preview_checks_obstruction_without_changing
             assert_eq!(pos, BlockPos::new(0, 1, 0));
             !self.obstructed
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             panic!("preview must not advance the live level's random source");
         }
         fn game_time(&self) -> i64 {
@@ -155,7 +155,7 @@ fn redstone_updates_respect_the_preview_level_side() {
 
 pub(in crate::game) fn run_redstone_updates_respect_the_preview_level_side() {
     use std::collections::HashMap;
-    use sunrise_core::{geometry::Direction, position::BlockPos, random::LegacyRandom};
+    use sunrise_core::{geometry::Direction, position::BlockPos, random::LevelRandom};
     use sunrise_world::{
         level::{Behaviours, BlockEntityNeighbors, LevelAccess, Ticks, data::load_registry, flags},
         registry::BlockStateId,
@@ -185,7 +185,7 @@ pub(in crate::game) fn run_redstone_updates_respect_the_preview_level_side() {
         fn is_client_side(&self) -> bool {
             self.client_side
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             panic!("preview must not advance the live level's random source");
         }
         fn game_time(&self) -> i64 {

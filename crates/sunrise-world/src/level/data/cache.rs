@@ -23,8 +23,8 @@ use std::{
 
 // Bump a version and its file name for format changes or resolution changes not reflected by the fingerprint.
 const MAGIC: &[u8; 8] = b"HZBEHAV\0";
-const VERSION: u32 = 8;
-const FILE_NAME: &str = "behaviours-v8.bin";
+const VERSION: u32 = 10;
+const FILE_NAME: &str = "behaviours-v10.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
 const REGISTRY_VERSION: u32 = 1;
 const REGISTRY_FILE_NAME: &str = "registry-v1.bin";
@@ -34,7 +34,7 @@ static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
 static CACHE: OnceLock<Cache> = OnceLock::new();
 
 /// Snapshot directory and its per-cache source-digest memo.
-struct Cache {
+pub(super) struct Cache {
     dir: PathBuf,
     /// Source hashes already computed for this cache: the client's tables and
     /// the world generator's are loaded from the same folder, and hashing its
@@ -44,7 +44,7 @@ struct Cache {
 }
 
 impl Cache {
-    fn new(dir: PathBuf) -> Self {
+    pub(super) fn new(dir: PathBuf) -> Self {
         Self {
             dir,
             sources: Mutex::new(Vec::new()),
@@ -67,6 +67,7 @@ struct Snapshot {
     shapes: Vec<Shape>,
     shape_info: Vec<[u8; 3]>,
     fluid_tags: [u8; 6],
+    item_axes: Vec<String>,
     fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<Block>,
     items: HashMap<String, Item>,
@@ -146,6 +147,7 @@ struct Block {
     item: String,
     dynamic_shape: bool,
     declared_vegetation: bool,
+    declared_redstone_conductor: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -176,7 +178,7 @@ impl Cache {
         let mut hasher = Sha256::new();
         hasher.update(b"sunrise resolved behaviours 3");
         hasher.update(self.sources_digest(root)?);
-        for kind in ["block", "fluid"] {
+        for kind in ["block", "fluid", "item"] {
             let entries = crate::tag_layers::convention::json_entries(kind);
             hash_str(&mut hasher, kind);
             hasher.update((entries.len() as u64).to_le_bytes());
@@ -187,7 +189,7 @@ impl Cache {
         }
         // The registry argument may be modified independently of facts.json.
         hasher.update((registry.len() as u64).to_le_bytes());
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = sunrise_core::fast_hash::FxHashSet::default(); // LOOKUP
         for index in 0..registry.len() {
             let state = registry
                 .state(BlockStateId(index as u32))
@@ -216,16 +218,18 @@ impl Cache {
             .map(|relative| root.join(relative))
             .collect();
         let data = root.join("data");
-        let mut fluids = Vec::new();
+        let mut tag_files = Vec::new();
         for namespace in crate::json_folder::namespaces(&data) {
-            match crate::json_folder::list(&data.join(namespace).join("tags/fluid")) {
-                Ok(files) => fluids.extend(files.into_iter().map(|(_, path)| path)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            for kind in ["fluid", "item"] {
+                match crate::json_folder::list(&data.join(&namespace).join("tags").join(kind)) {
+                    Ok(files) => tag_files.extend(files.into_iter().map(|(_, path)| path)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
-        fluids.sort();
-        paths.extend(fluids);
+        tag_files.sort();
+        paths.extend(tag_files);
         self.paths_digest(root, &paths)
     }
 
@@ -503,6 +507,8 @@ impl Snapshot {
             .iter()
             .map(|info| [info.full_faces, info.nonempty_faces, info.wall_cover])
             .collect();
+        let mut item_axes: Vec<String> = behaviours.item_axes.iter().cloned().collect();
+        item_axes.sort();
         let f = behaviours.fluid_tags;
         let fluid_tags = [
             f.water,
@@ -547,6 +553,7 @@ impl Snapshot {
                 item: block.item.to_string(),
                 dynamic_shape: block.dynamic_shape,
                 declared_vegetation: block.declared_vegetation,
+                declared_redstone_conductor: block.declared_redstone_conductor,
             })
             .collect();
         let items = behaviours
@@ -572,6 +579,7 @@ impl Snapshot {
             shapes,
             shape_info,
             fluid_tags,
+            item_axes,
             fluid_definitions: behaviours.fluid_definitions.clone(),
             blocks,
             items,
@@ -588,7 +596,8 @@ impl Snapshot {
         {
             return Err(invalid("cached behaviour table size mismatch"));
         }
-        let all_tags: HashMap<String, Arc<BlockSet>> = self
+        // LOOKUP
+        let all_tags: FxHashMap<String, Arc<BlockSet>> = self
             .tags
             .into_iter()
             .map(|(key, value)| (key, Arc::new(BlockSet(value))))
@@ -748,6 +757,7 @@ impl Snapshot {
                     item: Arc::from(wire.item),
                     dynamic_shape: wire.dynamic_shape,
                     declared_vegetation: wire.declared_vegetation,
+                    declared_redstone_conductor: wire.declared_redstone_conductor,
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -773,9 +783,10 @@ impl Snapshot {
                     },
                 ))
             })
-            .collect::<io::Result<HashMap<_, _>>>()?;
+            .collect::<io::Result<FxHashMap<_, _>>>()?;
         let liquid_blocks = FluidBlockBindings::new(registry)?;
-        let mut dynamic = HashMap::new();
+        // LOOKUP
+        let mut dynamic = FxHashMap::default();
         for (id, fact) in facts.iter().enumerate() {
             if fact.shape < 0 {
                 let state = BlockStateId(id as u32);
@@ -792,6 +803,7 @@ impl Snapshot {
             props,
             named,
             tags,
+            item_axes: Arc::new(self.item_axes.into_iter().collect()),
             all_tags,
             facts,
             shapes,
@@ -887,7 +899,7 @@ fn write_snapshot(
 type RegistryLoad = (BlockRegistry, Vec<(bool, bool)>);
 
 impl Cache {
-    fn load(&self, registry: &BlockRegistry, root: &Path) -> Option<Behaviours> {
+    pub(super) fn load(&self, registry: &BlockRegistry, root: &Path) -> Option<Behaviours> {
         let bytes = fs::read(self.dir.join(FILE_NAME)).ok()?;
         let fingerprint = self.fingerprint(registry, root).ok()?;
         let expanded = decode_snapshot(&bytes, MAGIC, VERSION, &fingerprint)?;
@@ -895,7 +907,7 @@ impl Cache {
         snapshot.restore(registry).ok()
     }
 
-    fn write(
+    pub(super) fn write(
         &self,
         registry: &BlockRegistry,
         root: &Path,

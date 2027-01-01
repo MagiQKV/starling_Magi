@@ -161,6 +161,7 @@ impl ClientGame<'_> {
     /// (`forcePage`), a web link goes through the confirm-link flow.
     pub(in crate::game::client_side) fn book_follow_link(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         link: sunrise_game_data::text::ClickEvent,
         count: usize,
         lectern: Option<(i32, i32, i32)>,
@@ -175,13 +176,13 @@ impl ClientGame<'_> {
                 if let Some(key) = lectern {
                     // LecternScreen.forcePage: the menu's button 100 + page.
                     if target != *page as i32 {
-                        self.lectern_button(key, 100 + target);
+                        self.lectern_button(lp, key, 100 + target);
                     }
                 } else if target != *page as i32 {
                     *page = target as usize;
                 }
             }
-            ClickEvent::OpenUrl(url) => self.click_url(url),
+            ClickEvent::OpenUrl(url) => self.click_url(lp, url),
             // closeContainerOnServer, then clickCommandAction with no screen
             // after the command: the book closes and the command runs. A
             // lectern's screen goes with its menu; a book is still the screen
@@ -192,8 +193,8 @@ impl ClientGame<'_> {
                 } else {
                     None
                 };
-                self.close_book();
-                self.click_command(&command);
+                self.close_book(lp);
+                self.click_command(lp, &command);
                 if let Some(book) = book {
                     self.command_prompt_returns_to(super::remote_chat::Behind::Book(Box::new(
                         book,
@@ -206,7 +207,7 @@ impl ClientGame<'_> {
                 self.client.clipboard.0.set(&value);
             }
             // defaultHandleGameClickEvent: the dialog opens over the book.
-            ClickEvent::ShowDialog(dialog) => self.show_dialog_ref(&dialog),
+            ClickEvent::ShowDialog(dialog) => self.show_dialog_ref(lp, &dialog),
             // Screen.defaultHandleGameClickEvent: custom actions retain the book.
             ClickEvent::Custom { id, payload } => {
                 if let Some(remote) = &self.client.remote {
@@ -224,6 +225,7 @@ impl ClientGame<'_> {
     /// quill, `BookViewScreen` for a written book.
     pub(in crate::game::client_side) fn book_screen(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: &ItemStack,
     ) -> Option<BookScreen> {
         Some(match &*stack.item {
@@ -238,7 +240,7 @@ impl ClientGame<'_> {
                 let mut page_edit = book_page_box();
                 page_edit.set_value(&pages[0]);
                 BookScreen::Edit {
-                    slot: self.common.held_slot(),
+                    slot: self.common.held_slot(&lp.common),
                     pages,
                     page: 0,
                     signing: false,
@@ -257,56 +259,68 @@ impl ClientGame<'_> {
     }
     /// `MultiPlayerGameMode.useItem`'s own use of a book and quill on a
     /// server's client: its editor opens here at once.
-    pub fn remote_use_book(&mut self, stack: &ItemStack) -> bool {
+    pub fn remote_use_book(&mut self, lp: &mut crate::game::ClientTurn, stack: &ItemStack) -> bool {
         if &*stack.item != "minecraft:writable_book" {
             return false;
         }
-        if let Some(screen) = self.book_screen(stack) {
-            self.open_book(screen);
+        if let Some(screen) = self.book_screen(lp, stack) {
+            self.open_book(lp, screen);
         }
         true
     }
     /// `ClientPacketListener.handleOpenBook`: the written book in that hand.
-    pub(in crate::game::client_side) fn remote_open_book(&mut self, hand: i32) {
+    pub(in crate::game::client_side) fn remote_open_book(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        hand: i32,
+    ) {
         let hand = if hand == 1 { Hand::Off } else { Hand::Main };
-        let screen = self.with_hand(hand, |g| {
-            let stack = g.held().filter(|s| &*s.item == "minecraft:written_book")?;
-            g.book_screen(&stack.clone())
+        let screen = self.with_hand(lp, hand, |g, lp| {
+            let stack = g
+                .held(&lp.common)
+                .filter(|s| &*s.item == "minecraft:written_book")?;
+            g.book_screen(lp, &stack.clone())
         });
         if let Some(screen) = screen {
             // ClientboundOpenBookPacket: setScreen(BookViewScreen) replaces the screen the
+
             // player had open (PikaNetwork shows its notices this way over an inventory),
+
             // which leaves the inventory or the creative tabs as Escape does.
             match self.client.screen {
                 Screen::Inventory => {
-                    self.close_container_client();
+                    self.close_container_client(lp);
                     self.client.screen = Screen::Playing;
                 }
                 Screen::Creative => {
-                    if let Some(c) = self.carried.take() {
-                        let _ = self.add_stack_to_inventory(c);
+                    if let Some(c) = lp.common.pl.carried.take() {
+                        let _ = self.add_stack_to_inventory(lp, c);
                     }
                     self.client.screen = Screen::Playing;
                 }
                 _ => {}
             }
-            self.open_book(screen);
+            self.open_book(lp, screen);
         }
     }
     /// Opens `screen` (through `open_screen_overlay`: a mod may keep it shut).
-    pub fn open_book(&mut self, screen: BookScreen) {
-        self.open_screen_overlay(screen.id(), |game| {
+    pub fn open_book(&mut self, lp: &mut crate::game::ClientTurn, screen: BookScreen) {
+        self.open_screen_overlay(lp, screen.id(), |game, lp| {
             game.client.book = Some(screen);
             game.clear_device_keys();
             game.set_mapping_held("key.use", false);
-            game.capture(false);
+            game.capture(lp, false);
         });
     }
     /// `BookEditScreen` to `BookSignScreen` and back, each a
     /// `Minecraft.setScreen` (through `open_screen_overlay`).
-    pub(in crate::game::client_side) fn set_book_signing(&mut self, on: bool) {
+    pub(in crate::game::client_side) fn set_book_signing(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        on: bool,
+    ) {
         let id = if on { "book_sign" } else { "book_edit" };
-        self.open_screen_overlay(id, |game| {
+        self.open_screen_overlay(lp, id, |game, _lp| {
             if let Some(book @ BookScreen::Edit { .. }) = game.client.book.as_mut() {
                 if on {
                     book.begin_signing();
@@ -316,7 +330,7 @@ impl ClientGame<'_> {
             }
         });
     }
-    pub(in crate::game) fn close_book(&mut self) {
+    pub(in crate::game) fn close_book(&mut self, lp: &mut crate::game::ClientTurn) {
         // A server's lectern: LecternScreen's menu closes (closeContainer).
         if matches!(
             self.client.book,
@@ -326,17 +340,20 @@ impl ClientGame<'_> {
             })
         ) && self.client.remote.is_some()
         {
-            self.remote_close_container();
+            self.remote_close_container(lp);
         }
         if self.client.book.take().is_some() {
-            self.refresh_screen_widgets();
+            self.refresh_screen_widgets(lp);
         }
-        self.capture(self.client.screen == super::Screen::Playing && !self.screen_over_playing());
+        self.capture(
+            lp,
+            self.client.screen == super::Screen::Playing && !self.screen_over_playing(),
+        );
     }
     /// `BookEditScreen.saveChanges` and `BookSignScreen`'s Sign and Close:
     /// trailing empty pages dropped, the book in hand updated here and, on a
     /// server's client, sent (ServerboundEditBookPacket).
-    pub fn save_book(&mut self, sign: bool) {
+    pub fn save_book(&mut self, lp: &mut crate::game::ClientTurn, sign: bool) {
         let Some(BookScreen::Edit {
             slot, pages, title, ..
         }) = self.client.book.take()
@@ -349,11 +366,14 @@ impl ClientGame<'_> {
         }
         let title = sign.then(|| title.trim().to_owned());
         if self.client.remote.is_some() {
-            self.send(S::EditBook(play::EditBook {
-                slot: slot as i32,
-                pages: pages.clone(),
-                title: title.clone(),
-            }));
+            self.send(
+                lp,
+                S::EditBook(play::EditBook {
+                    slot: slot as i32,
+                    pages: pages.clone(),
+                    title: title.clone(),
+                }),
+            );
         }
         let author = self
             .client
@@ -363,12 +383,13 @@ impl ClientGame<'_> {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| self.common.options.player_name());
         self.common
-            .write_book_with_author(slot, pages, title, author);
-        self.refresh_screen_widgets();
-        self.capture(true);
+            .write_book_with_author(&mut lp.common, slot, pages, title, author);
+        self.refresh_screen_widgets(lp);
+        self.capture(lp, true);
     }
     pub(in crate::game::client_side) fn book_key(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         shortcut: Option<sunrise_client::clipboard::EditShortcut>,
     ) -> bool {
@@ -378,23 +399,28 @@ impl ClientGame<'_> {
             self.book_shortcut(shortcut);
             return true;
         }
-        self.book_input(Some(key), None)
+        self.book_input(lp, Some(key), None)
     }
     /// A key and the text it typed in the open book (the keyboard, or a
     /// controller's on-screen keyboard).
-    pub fn book_input(&mut self, key: Option<KeyCode>, text: Option<&str>) -> bool {
+    pub fn book_input(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: Option<KeyCode>,
+        text: Option<&str>,
+    ) -> bool {
         match self.client.book.as_mut() {
             Some(BookScreen::View { .. }) => match key {
                 Some(KeyCode::Escape) => {
-                    self.close_book();
+                    self.close_book(lp);
                     true
                 }
                 Some(KeyCode::PageUp) => {
-                    self.turn_page(false);
+                    self.turn_page(lp, false);
                     true
                 }
                 Some(KeyCode::PageDown) => {
-                    self.turn_page(true);
+                    self.turn_page(lp, true);
                     true
                 }
                 _ => false,
@@ -404,7 +430,7 @@ impl ClientGame<'_> {
                 // `shouldCloseOnEsc`: Escape is `Screen.onClose`, which closes
                 // the whole book and saves nothing.
                 Some(KeyCode::Escape) => {
-                    self.close_book();
+                    self.close_book(lp);
                     true
                 }
                 // `BookSignScreen.keyPressed` signs whenever the title box is
@@ -414,7 +440,7 @@ impl ClientGame<'_> {
                         |b| matches!(b, BookScreen::Edit { title, .. } if title.is_empty()),
                     );
                     if !empty {
-                        self.save_book(true);
+                        self.save_book(lp, true);
                     }
                     !empty
                 }
@@ -433,15 +459,15 @@ impl ClientGame<'_> {
                 // `shouldCloseOnEsc` either: Escape is `Screen.onClose`, and
                 // only Done calls `saveChanges`.
                 Some(KeyCode::Escape) => {
-                    self.close_book();
+                    self.close_book(lp);
                     true
                 }
                 Some(KeyCode::PageUp) => {
-                    self.turn_page(false);
+                    self.turn_page(lp, false);
                     true
                 }
                 Some(KeyCode::PageDown) => {
-                    self.turn_page(true);
+                    self.turn_page(lp, true);
                     true
                 }
                 Some(KeyCode::ArrowUp) => {
@@ -778,7 +804,11 @@ impl ClientGame<'_> {
         }
     }
     /// The page buttons (`pageForward` adds a page while editing).
-    pub(in crate::game::client_side) fn turn_page(&mut self, forward: bool) {
+    pub(in crate::game::client_side) fn turn_page(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        forward: bool,
+    ) {
         let mut lectern_page = None;
         match self.client.book.as_mut() {
             Some(BookScreen::Edit {
@@ -818,51 +848,67 @@ impl ClientGame<'_> {
         // LecternScreen's page buttons click the menu's (1 back, 2 forward);
         // the page turns with the server's data slot and level event 1043.
         if let Some(key) = lectern_page {
-            self.lectern_button(key, if forward { 2 } else { 1 });
+            self.lectern_button(lp, key, if forward { 2 } else { 1 });
             return;
         }
-        self.play_audio("minecraft:item.book.page_turn", None, 1.0, 1.0);
+        self.play_audio(lp, "minecraft:item.book.page_turn", None, 1.0, 1.0);
     }
     /// `LecternBlock.openScreen`: reading the lectern's book.
     #[allow(dead_code)]
-    pub(in crate::game) fn open_lectern(&mut self, pos: [i32; 3]) -> bool {
+    pub(in crate::game) fn open_lectern(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: [i32; 3],
+    ) -> bool {
         assert!(
             !self.is_logical_server(),
             "open_lectern called on Server role"
         );
         let key = (pos[0], pos[1], pos[2]);
-        let Some(BlockEntity::Lectern(l)) = self.common.world.block_entities.get(&key) else {
+        let Some(BlockEntity::Lectern(l)) = lp.common.lv.world.block_entities.get(&key) else {
             return false;
         };
         let Some(book) = &l.book else { return false };
         let pages = view_pages(book.data());
         let page = (l.page.max(0) as usize).min(pages.len().saturating_sub(1));
-        self.open_book(BookScreen::View {
-            pages,
-            page,
-            lectern: Some(key),
-        });
+        self.open_book(
+            lp,
+            BookScreen::View {
+                pages,
+                page,
+                lectern: Some(key),
+            },
+        );
         true
     }
     /// LecternScreen's Take Book: the menu's button 3. The book leaves the
     /// lectern, so the screen closes (the server closes the menu once the
     /// book is gone; a server's client closes at once rather than wait).
-    pub(in crate::game::client_side) fn take_lectern_book(&mut self, key: (i32, i32, i32)) {
+    pub(in crate::game::client_side) fn take_lectern_book(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: (i32, i32, i32),
+    ) {
         if self.client.remote.is_none() {
             return;
         }
-        self.lectern_button(key, 3);
-        if self.may_build() && self.lectern_book_open() {
-            self.close_book();
+        self.lectern_button(lp, key, 3);
+        if self.may_build(lp) && self.lectern_book_open() {
+            self.close_book(lp);
         }
     }
     /// A `LecternMenu` button of the open lectern screen: on a server it is
     /// sent (`handleInventoryButtonClick`); here the lectern's menu takes it
     /// with the player's inventory, and the screen follows the block entity.
-    pub(in crate::game) fn lectern_button(&mut self, key: (i32, i32, i32), id: i32) {
+    pub(in crate::game) fn lectern_button(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: (i32, i32, i32),
+        id: i32,
+    ) {
         let _ = key;
         if self.client.remote.is_some() {
-            let _ = self.remote_button_click(id);
+            let _ = self.remote_button_click(lp, id);
         }
     }
     #[inline(always)]
@@ -879,6 +925,7 @@ impl ClientGame<'_> {
     /// screen (the page arrows, Take Book, Done), then its page.
     pub fn book_control(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         action: Option<&str>,
     ) -> sunrise_game_data::Result<serde_json::Value> {
         let lectern = match &self.client.book {
@@ -888,10 +935,10 @@ impl ClientGame<'_> {
         };
         match action {
             None => {}
-            Some("next") => self.turn_page(true),
-            Some("back") => self.turn_page(false),
+            Some("next") => self.turn_page(lp, true),
+            Some("back") => self.turn_page(lp, false),
             Some("take") => match lectern {
-                Some(key) => self.take_lectern_book(key),
+                Some(key) => self.take_lectern_book(lp, key),
                 None => return Err("not a lectern".into()),
             },
             // The book and quill's buttons: Sign, then Sign and Close; Done
@@ -901,16 +948,18 @@ impl ClientGame<'_> {
                     signing: true,
                     title,
                     ..
-                }) if !title.trim().is_empty() => self.save_book(true),
-                Some(BookScreen::Edit { .. }) => self.set_book_signing(true),
+                }) if !sunrise_core::java_character::is_blank(title.as_str()) => {
+                    self.save_book(lp, true)
+                }
+                Some(BookScreen::Edit { .. }) => self.set_book_signing(lp, true),
                 _ => return Err("not a book and quill".into()),
             },
             Some("done") => match self.client.book.as_mut() {
                 Some(BookScreen::Edit { signing: true, .. }) => {
-                    self.set_book_signing(false);
+                    self.set_book_signing(lp, false);
                 }
-                Some(BookScreen::Edit { .. }) => self.save_book(false),
-                _ => self.close_book(),
+                Some(BookScreen::Edit { .. }) => self.save_book(lp, false),
+                _ => self.close_book(lp),
             },
             Some(other) => return Err(format!("unknown book button {other}").into()),
         }
@@ -930,12 +979,19 @@ impl ClientGame<'_> {
     }
     /// A server's `minecraft:lectern` menu: LecternScreen, its book and
     /// page to come (`remote_lectern_book`, `remote_lectern_page`).
-    pub(in crate::game::client_side) fn remote_open_lectern(&mut self, key: (i32, i32, i32)) {
-        self.open_book(BookScreen::View {
-            pages: Vec::new(),
-            page: 0,
-            lectern: Some(key),
-        });
+    pub(in crate::game::client_side) fn remote_open_lectern(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: (i32, i32, i32),
+    ) {
+        self.open_book(
+            lp,
+            BookScreen::View {
+                pages: Vec::new(),
+                page: 0,
+                lectern: Some(key),
+            },
+        );
     }
     /// `LecternScreen.bookChanged`: the menu's book slot.
     pub(in crate::game::client_side) fn remote_lectern_book(&mut self, book: Option<ItemStack>) {
@@ -962,6 +1018,7 @@ impl ClientGame<'_> {
     }
     pub(in crate::game) fn book_press_child(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: u64,
         mapped_cursor: (f32, f32),
     ) -> bool {
@@ -971,19 +1028,21 @@ impl ClientGame<'_> {
             .0
             .as_ref()
             .map_or([1, 1], |r| [r.config.width, r.config.height]);
-        let b = HudBatch::new(size, self.client.settings.gui_scale_inputs());
-        let left = ((b.width - 192.0) / 2.0).floor();
-        let click = |game: &mut Self| game.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
+        let (width, _) = self.gui_frame_for(size).size();
+        let left = ((width - 192.0) / 2.0).floor();
+        let click = |game: &mut Self, lp: &mut crate::game::ClientTurn| {
+            game.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0)
+        };
         match tag {
             0 => {
                 // Page forward
                 match &self.client.book {
                     Some(BookScreen::Edit { signing: false, .. }) => {
-                        self.turn_page(true);
+                        self.turn_page(lp, true);
                         true
                     }
                     Some(BookScreen::View { pages, page, .. }) if *page + 1 < pages.len() => {
-                        self.turn_page(true);
+                        self.turn_page(lp, true);
                         true
                     }
                     _ => false,
@@ -997,11 +1056,11 @@ impl ClientGame<'_> {
                         page,
                         ..
                     }) if *page > 0 => {
-                        self.turn_page(false);
+                        self.turn_page(lp, false);
                         true
                     }
                     Some(BookScreen::View { page, .. }) if *page > 0 => {
-                        self.turn_page(false);
+                        self.turn_page(lp, false);
                         true
                     }
                     _ => false,
@@ -1011,11 +1070,11 @@ impl ClientGame<'_> {
                 // BookSignScreen: Sign and Close
                 let ok = matches!(
                     &self.client.book,
-                    Some(BookScreen::Edit { signing: true, title, .. }) if !title.trim().is_empty()
+                    Some(BookScreen::Edit { signing: true, title, .. }) if !sunrise_core::java_character::is_blank(title.as_str())
                 );
                 if ok {
-                    click(self);
-                    self.save_book(true);
+                    click(self, lp);
+                    self.save_book(lp, true);
                 }
                 ok
             }
@@ -1025,8 +1084,8 @@ impl ClientGame<'_> {
                     &self.client.book,
                     Some(BookScreen::Edit { signing: true, .. })
                 ) {
-                    click(self);
-                    self.set_book_signing(false);
+                    click(self, lp);
+                    self.set_book_signing(lp, false);
                     true
                 } else {
                     false
@@ -1038,8 +1097,8 @@ impl ClientGame<'_> {
                     &self.client.book,
                     Some(BookScreen::Edit { signing: false, .. })
                 ) {
-                    click(self);
-                    self.set_book_signing(true);
+                    click(self, lp);
+                    self.set_book_signing(lp, true);
                     true
                 } else {
                     false
@@ -1051,8 +1110,8 @@ impl ClientGame<'_> {
                     &self.client.book,
                     Some(BookScreen::Edit { signing: false, .. })
                 ) {
-                    click(self);
-                    self.save_book(false);
+                    click(self, lp);
+                    self.save_book(lp, false);
                     true
                 } else {
                     false
@@ -1061,8 +1120,8 @@ impl ClientGame<'_> {
             6 => {
                 // BookViewScreen / LecternScreen: Done
                 if matches!(&self.client.book, Some(BookScreen::View { .. })) {
-                    click(self);
-                    self.close_book();
+                    click(self, lp);
+                    self.close_book(lp);
                     true
                 } else {
                     false
@@ -1073,11 +1132,11 @@ impl ClientGame<'_> {
                 if let Some(BookScreen::View {
                     lectern: Some(key), ..
                 }) = &self.client.book
-                    && self.may_build()
+                    && self.may_build(lp)
                 {
                     let key = *key;
-                    click(self);
-                    self.take_lectern_book(key);
+                    click(self, lp);
+                    self.take_lectern_book(lp, key);
                     true
                 } else {
                     false
@@ -1116,9 +1175,13 @@ impl ClientGame<'_> {
             _ => false,
         }
     }
-    pub(in crate::game::client_side) fn book_click(&mut self, size: [u32; 2]) -> bool {
-        let b = self.interface_batch(size);
-        let (w, left) = (b.width, ((b.width - 192.0) / 2.0).floor());
+    pub(in crate::game::client_side) fn book_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        size: [u32; 2],
+    ) -> bool {
+        let (w, _) = self.gui_frame_for(size).size();
+        let left = ((w - 192.0) / 2.0).floor();
         let (mx, my) = self.client.cursor;
         // MouseHandler: a click within 250 ms of the last one on this screen is a double click.
         let now = std::time::Instant::now();
@@ -1129,21 +1192,23 @@ impl ClientGame<'_> {
         self.client.book_last_click = Some(now);
         let inside =
             |x: f32, y: f32, bw: f32, bh: f32| mx >= x && my >= y && mx < x + bw && my < y + bh;
-        let click = |game: &mut Self| game.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
+        let click = |game: &mut Self, lp: &mut crate::game::ClientTurn| {
+            game.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0)
+        };
         match &self.client.book {
             Some(BookScreen::Edit {
                 signing: true,
                 title,
                 ..
             }) => {
-                let blank = title.trim().is_empty();
+                let blank = sunrise_core::java_character::is_blank(title.as_str());
                 if inside(w / 2.0 - 100.0, 196.0, 98.0, 20.0) && !blank {
-                    click(self);
-                    self.save_book(true);
+                    click(self, lp);
+                    self.save_book(lp, true);
                     return true;
                 } else if inside(w / 2.0 + 2.0, 196.0, 98.0, 20.0) {
-                    click(self);
-                    self.set_book_signing(false);
+                    click(self, lp);
+                    self.set_book_signing(lp, false);
                     return true;
                 } else if inside(left + 36.0, 50.0, 114.0, 9.0) {
                     self.book_title_click(left + 36.0, mx);
@@ -1153,18 +1218,18 @@ impl ClientGame<'_> {
             Some(BookScreen::Edit { page, .. }) => {
                 let page = *page;
                 if inside(left + 116.0, 159.0, 23.0, 13.0) {
-                    self.turn_page(true);
+                    self.turn_page(lp, true);
                     return true;
                 } else if page > 0 && inside(left + 43.0, 159.0, 23.0, 13.0) {
-                    self.turn_page(false);
+                    self.turn_page(lp, false);
                     return true;
                 } else if inside(w / 2.0 - 100.0, 196.0, 98.0, 20.0) {
-                    click(self);
-                    self.set_book_signing(true);
+                    click(self, lp);
+                    self.set_book_signing(lp, true);
                     return true;
                 } else if inside(w / 2.0 + 2.0, 196.0, 98.0, 20.0) {
-                    click(self);
-                    self.save_book(false);
+                    click(self, lp);
+                    self.save_book(lp, false);
                     return true;
                 } else if inside(left + 36.0, 32.0, 114.0, 14.0 * 9.0) {
                     self.book_page_click(left + 36.0, 32.0, mx, my, double);
@@ -1179,27 +1244,27 @@ impl ClientGame<'_> {
                 let (page, count, lectern) = (*page, pages.len(), *lectern);
                 // The text's click event first, then the buttons.
                 if let Some(link) = pages.get(page).and_then(|t| self.book_link_at(t, left)) {
-                    self.book_follow_link(link, count, lectern);
+                    self.book_follow_link(lp, link, count, lectern);
                     return true;
                 } else if page + 1 < count && inside(left + 116.0, 159.0, 23.0, 13.0) {
-                    self.turn_page(true);
+                    self.turn_page(lp, true);
                     return true;
                 } else if page > 0 && inside(left + 43.0, 159.0, 23.0, 13.0) {
-                    self.turn_page(false);
+                    self.turn_page(lp, false);
                     return true;
-                } else if let Some(key) = lectern.filter(|_| self.may_build()) {
+                } else if let Some(key) = lectern.filter(|_| self.may_build(lp)) {
                     if inside(w / 2.0 - 100.0, 196.0, 98.0, 20.0) {
-                        click(self);
-                        self.close_book();
+                        click(self, lp);
+                        self.close_book(lp);
                         return true;
                     } else if inside(w / 2.0 + 2.0, 196.0, 98.0, 20.0) {
-                        click(self);
-                        self.take_lectern_book(key);
+                        click(self, lp);
+                        self.take_lectern_book(lp, key);
                         return true;
                     }
                 } else if inside((w - 200.0) / 2.0, 196.0, 200.0, 20.0) {
-                    click(self);
-                    self.close_book();
+                    click(self, lp);
+                    self.close_book(lp);
                     return true;
                 }
             }
@@ -1207,7 +1272,11 @@ impl ClientGame<'_> {
         }
         false
     }
-    pub(in crate::game::client_side) fn draw_book(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game::client_side) fn draw_book(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let mut hovered = None;
         let Some(book) = &self.client.book else {
             return;
@@ -1217,15 +1286,10 @@ impl ClientGame<'_> {
         let (mx, my) = self.client.cursor;
         let hover =
             |x: f32, y: f32, bw: f32, bh: f32| mx >= x && my >= y && mx < x + bw && my < y + bh;
-        self.render_transparent_background("book", batch);
+        self.render_transparent_background(lp, "book", batch);
         let left = ((w - 192.0) / 2.0).floor();
         let top = 2.0;
-        if let Some(mut r) = atlas.sprites.get("gui/book").copied() {
-            let (du, dv) = ((r.u1 - r.u0) / r.w as f32, (r.v1 - r.v0) / r.h as f32);
-            r.u1 = r.u0 + 192.0 * du;
-            r.v1 = r.v0 + 192.0 * dv;
-            batch.rect_uv(left, top, 192.0, 192.0, r, u32::MAX);
-        }
+        batch.sprite_region(atlas, "gui/book", [left, top, 192.0, 192.0], 256.0, 256.0);
         // The page, or the signing title on it: a field to a controller, which opens its keyboard.
         if matches!(book, BookScreen::Edit { .. }) {
             widgets::target_as(
@@ -1260,7 +1324,7 @@ impl ClientGame<'_> {
                     let rect = [left + x, top + 157.0, 23.0, 13.0];
                     let is_hovered = hover(rect[0], rect[1], rect[2], rect[3]);
                     let label = Text::translate(key, &[]);
-                    match widgets::with_native_action(tag, || {
+                    let resolved = match widgets::with_native_action(tag, || {
                         widgets::resolve_engine_widget(widgets::EngineWidgetInput {
                             bucket: widgets::WidgetBucket::Button,
                             rect,
@@ -1272,35 +1336,26 @@ impl ClientGame<'_> {
                             tab_order_group: 0,
                         })
                     }) {
-                        widgets::ResolvedEngineWidget::Skip => {}
+                        widgets::ResolvedEngineWidget::Skip => None,
                         widgets::ResolvedEngineWidget::Unchanged => {
-                            let sprite = if is_hovered {
-                                format!("widget/{name}_highlighted")
-                            } else {
-                                format!("widget/{name}")
-                            };
-                            batch.sprite(atlas, &sprite, rect[0], rect[1]);
+                            Some((is_hovered, rect, u32::MAX))
                         }
                         widgets::ResolvedEngineWidget::Draw(props) => {
                             let lit = props
                                 .override_render_highlighted_sprite
                                 .unwrap_or(props.active && props.hovered);
-                            let sprite = if lit {
-                                format!("widget/{name}_highlighted")
-                            } else {
-                                format!("widget/{name}")
-                            };
-                            let tint = widgets::white_abgr_alpha(props.alpha);
-                            batch.sprite_scaled(
-                                atlas,
-                                &sprite,
-                                props.rect[0],
-                                props.rect[1],
-                                props.rect[2],
-                                props.rect[3],
-                                tint,
-                            );
+                            Some((lit, props.rect, widgets::white_abgr_alpha(props.alpha)))
                         }
+                    };
+                    if let Some((lit, r, tint)) = resolved {
+                        let sprite = if lit {
+                            format!("widget/{name}_highlighted")
+                        } else {
+                            format!("widget/{name}")
+                        };
+                        sunrise_client::ui::nine_slice(
+                            batch, atlas, &sprite, r[0], r[1], r[2], r[3], tint,
+                        );
                     }
                 }
             }
@@ -1495,7 +1550,7 @@ impl ClientGame<'_> {
                         w / 2.0 - 100.0,
                         98.0,
                         &tr("book.finalizeButton", "Sign and Close"),
-                        !title.trim().is_empty(),
+                        !sunrise_core::java_character::is_blank(title.as_str()),
                     );
                 });
                 widgets::with_native_action(3, || {
@@ -1667,7 +1722,7 @@ impl ClientGame<'_> {
                 page_buttons(batch, *page > 0, *page + 1 < pages.len());
                 // LecternScreen.createMenuControls: Done and Take Book only with
                 // build permission, else BookViewScreen's wide Done.
-                if lectern.is_some() && self.may_build() {
+                if lectern.is_some() && self.may_build(lp) {
                     widgets::with_native_action(6, || {
                         button(batch, w / 2.0 - 100.0, 98.0, &tr("gui.done", "Done"), true);
                     });
@@ -1697,13 +1752,13 @@ impl ClientGame<'_> {
             }
         }
         if let Some(book_id) = self.client.book.as_ref().map(BookScreen::id) {
-            self.draw_overlay_mounted_widgets(batch, book_id);
+            self.draw_overlay_mounted_widgets(lp, batch, book_id);
         }
         if let Some(style) = hovered {
             if let Some(cursor) = link_cursor(&style) {
                 sunrise_client::widgets::request_cursor(cursor);
             }
-            self.component_hover_effect(batch, &style, (mx, my));
+            self.component_hover_effect(lp, batch, &style, (mx, my));
         }
     }
 }

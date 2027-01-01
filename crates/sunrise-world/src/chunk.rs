@@ -1,8 +1,8 @@
 //! Saved section palettes and storage-level chunk access. Changes here do not
 //! run block behavior, lighting, heightmaps, neighbor updates or scheduled ticks.
 pub use crate::block_state_properties::BlockProperties;
-use std::collections::HashMap;
 use std::io;
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::{
     position::{BlockPos, ChunkPos},
     storage::PackedStorage,
@@ -174,7 +174,9 @@ impl PalettedContainer {
     pub fn to_nbt(&self) -> Tag {
         let mut map = self.extra.clone();
         let mut palette: Vec<&Tag> = Vec::with_capacity(self.palette.len());
-        let mut seen: HashMap<&Tag, u32> = HashMap::with_capacity(self.palette.len());
+        // LOOKUP
+        let mut seen: FxHashMap<&Tag, u32> =
+            FxHashMap::with_capacity_and_hasher(self.palette.len(), Default::default());
         let mut ids = Vec::with_capacity(self.entries);
         for index in 0..self.entries {
             let id = self.storage.as_ref().map_or(0, |s| s.get(index).unwrap()) as usize;
@@ -307,7 +309,7 @@ impl ChunkData {
         let Tag::List(sections) = root.tag.get("sections").unwrap() else {
             unreachable!()
         };
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new(); // LOOKUP
         for section in sections {
             let Some(Tag::Byte(y)) = section.get("Y") else {
                 return Err(invalid("section is missing byte Y"));
@@ -449,12 +451,41 @@ fn int_or_zero(tag: &Tag, name: &str) -> i32 {
 fn out_of_bounds() -> io::Error {
     invalid("section index out of bounds")
 }
-pub struct BlockSection<'r> {
+/// A section's blocks: one state with no heap, or a palette with live counts over packed ids.
+enum SectionStorage {
+    Uniform(BlockStateId),
+    Mixed(MixedSection),
+}
+/// Palette slots whose count is zero are dead and listed in `free`.
+struct MixedSection {
     palette: Vec<BlockStateId>,
     last: Option<(BlockStateId, u32)>,
     counts: Vec<u16>,
     free: Vec<u32>,
-    storage: Option<PackedStorage>,
+    storage: PackedStorage,
+}
+impl MixedSection {
+    /// Whether a column can adopt it as a list palette: 4 to 8 bits and no dead slot.
+    fn is_list(&self) -> bool {
+        (4..=8).contains(&self.storage.bits()) && self.counts.iter().all(|&count| count != 0)
+    }
+}
+/// A proto section's blocks handed to a column section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SectionColumnParts {
+    /// Every block holds this state.
+    Uniform(u32),
+    /// Distinct live states and their ids packed `bits` wide.
+    List {
+        palette: Vec<u32>,
+        bits: u8,
+        words: Vec<u64>,
+    },
+    /// Neither: unpack the states with `fill_states`.
+    Fallback,
+}
+pub struct BlockSection<'r> {
+    storage: SectionStorage,
     registry: &'r BlockRegistry,
     extra: Compound,
 }
@@ -462,16 +493,19 @@ impl<'r> BlockSection<'r> {
     /// The section's heap bytes: its packed storage, and its palette, counts
     /// and free list (`sunrise-ctl memory`; extra NBT not counted).
     pub fn heap_bytes(&self) -> [usize; 2] {
-        [
-            self.storage.as_ref().map_or(0, PackedStorage::heap_bytes),
-            self.palette.capacity() * std::mem::size_of::<BlockStateId>()
-                + self.counts.capacity() * std::mem::size_of::<u16>()
-                + self.free.capacity() * std::mem::size_of::<u32>(),
-        ]
+        match &self.storage {
+            SectionStorage::Uniform(_) => [0, 0],
+            SectionStorage::Mixed(mixed) => [
+                mixed.storage.heap_bytes(),
+                mixed.palette.capacity() * std::mem::size_of::<BlockStateId>()
+                    + mixed.counts.capacity() * std::mem::size_of::<u16>()
+                    + mixed.free.capacity() * std::mem::size_of::<u32>(),
+            ],
+        }
     }
     /// Bits per block of its packed storage, 0 for a single-state section.
     pub fn storage_bits(&self) -> u8 {
-        self.storage.as_ref().map_or(0, PackedStorage::bits)
+        self.bits()
     }
     pub fn registry(&self) -> &'r BlockRegistry {
         self.registry
@@ -481,14 +515,18 @@ impl<'r> BlockSection<'r> {
             return Err(invalid("state ID outside registry"));
         }
         Ok(Self {
-            palette: vec![state],
-            last: Some((state, 0)),
-            counts: vec![4096],
-            free: Vec::new(),
-            storage: None,
+            storage: SectionStorage::Uniform(state),
             registry,
             extra: Compound::new(),
         })
+    }
+    /// Sets every block to `state`, releasing any palette and words.
+    pub fn fill_uniform(&mut self, state: BlockStateId) -> io::Result<()> {
+        if self.registry.state(state).is_none() {
+            return Err(invalid("state ID outside registry"));
+        }
+        self.storage = SectionStorage::Uniform(state);
+        Ok(())
     }
     pub fn from_nbt(tag: &Tag, registry: &'r BlockRegistry) -> io::Result<Self> {
         let container = PalettedContainer::from_nbt(tag, 4096, 4)?;
@@ -512,13 +550,20 @@ impl<'r> BlockSection<'r> {
     /// Test current distinct states without unpacking all 4,096 cells. The
     /// predicate should be pure; unused palette slots are intentionally skipped.
     pub fn any_state(&self, mut predicate: impl FnMut(BlockStateId) -> bool) -> bool {
-        self.palette
-            .iter()
-            .zip(&self.counts)
-            .any(|(&state, &count)| count != 0 && predicate(state))
+        match &self.storage {
+            SectionStorage::Uniform(state) => predicate(*state),
+            SectionStorage::Mixed(mixed) => mixed
+                .palette
+                .iter()
+                .zip(&mixed.counts)
+                .any(|(&state, &count)| count != 0 && predicate(state)),
+        }
     }
     pub fn bits(&self) -> u8 {
-        self.storage.as_ref().map_or(0, PackedStorage::bits)
+        match &self.storage {
+            SectionStorage::Uniform(_) => 0,
+            SectionStorage::Mixed(mixed) => mixed.storage.bits(),
+        }
     }
     #[inline]
     pub fn get(&self, index: usize) -> io::Result<BlockStateId> {
@@ -531,11 +576,11 @@ impl<'r> BlockSection<'r> {
     /// one, unpacked word by word.
     pub(crate) fn fill_states(&self, out: &mut [u32; 4096]) {
         match &self.storage {
-            None => out.fill(self.palette[0].0),
-            Some(storage) => {
-                storage.unpack_into(out);
+            SectionStorage::Uniform(state) => out.fill(state.0),
+            SectionStorage::Mixed(mixed) => {
+                mixed.storage.unpack_into(out);
                 for v in out.iter_mut() {
-                    *v = self.palette[*v as usize].0;
+                    *v = mixed.palette[*v as usize].0;
                 }
             }
         }
@@ -544,14 +589,58 @@ impl<'r> BlockSection<'r> {
     #[inline]
     pub(crate) fn state(&self, index: usize) -> BlockStateId {
         debug_assert!(index < 4096);
-        let id = self.storage.as_ref().map_or(0, |s| s.read(index));
-        self.palette[id as usize]
+        match &self.storage {
+            SectionStorage::Uniform(state) => *state,
+            SectionStorage::Mixed(mixed) => mixed.palette[mixed.storage.read(index) as usize],
+        }
     }
     /// The state of every block, when the section stores only one (no
     /// word array).
     #[inline]
-    pub(crate) fn uniform_state(&self) -> Option<BlockStateId> {
-        self.storage.is_none().then(|| self.palette[0])
+    pub fn uniform_state(&self) -> Option<BlockStateId> {
+        match &self.storage {
+            SectionStorage::Uniform(state) => Some(*state),
+            SectionStorage::Mixed(_) => None,
+        }
+    }
+    /// Moves the blocks out for a column section and leaves `replacement`, or answers `Fallback` untouched.
+    pub(crate) fn take_column_parts(&mut self, replacement: BlockStateId) -> SectionColumnParts {
+        assert!(
+            self.registry.state(replacement).is_some(),
+            "replacement block state {replacement:?} is not in this section's registry"
+        );
+        match &self.storage {
+            SectionStorage::Uniform(state) => {
+                let state = state.0;
+                self.storage = SectionStorage::Uniform(replacement);
+                SectionColumnParts::Uniform(state)
+            }
+            SectionStorage::Mixed(mixed) if mixed.is_list() => {
+                let SectionStorage::Mixed(mixed) =
+                    std::mem::replace(&mut self.storage, SectionStorage::Uniform(replacement))
+                else {
+                    unreachable!("matched a mixed section")
+                };
+                SectionColumnParts::List {
+                    palette: mixed.palette.into_iter().map(|state| state.0).collect(),
+                    bits: mixed.storage.bits(),
+                    words: mixed.storage.into_words(),
+                }
+            }
+            SectionStorage::Mixed(_) => SectionColumnParts::Fallback,
+        }
+    }
+    /// The parts `take_column_parts` moves out, as copies, leaving the section as it is.
+    pub fn clone_column_parts(&self) -> SectionColumnParts {
+        match &self.storage {
+            SectionStorage::Uniform(state) => SectionColumnParts::Uniform(state.0),
+            SectionStorage::Mixed(mixed) if mixed.is_list() => SectionColumnParts::List {
+                palette: mixed.palette.iter().map(|state| state.0).collect(),
+                bits: mixed.storage.bits(),
+                words: mixed.storage.words().to_vec(),
+            },
+            SectionStorage::Mixed(_) => SectionColumnParts::Fallback,
+        }
     }
     pub fn set(&mut self, index: usize, state: BlockStateId) -> io::Result<BlockStateId> {
         if index >= 4096 {
@@ -560,85 +649,83 @@ impl<'r> BlockSection<'r> {
         if state.0 as usize >= self.registry.len() {
             return Err(invalid("state ID outside registry"));
         }
-        // A uniform section has one palette slot, all 4,096 blocks and no free
-        // slots, so a write either matches it or grows it to two states.
-        let Some(storage) = self.storage.as_ref() else {
-            debug_assert!(self.palette.len() == 1 && self.counts == [4096] && self.free.is_empty());
-            let old = self.palette[0];
-            if old == state {
+        // A uniform section has one state, so a write either matches it or grows it to two.
+        let mixed = match &mut self.storage {
+            SectionStorage::Uniform(old) => {
+                let old = *old;
+                if old == state {
+                    return Ok(old);
+                }
+                let bits = bits_for_palette(2, 4);
+                let mut storage =
+                    PackedStorage::new(bits, 4096).map_err(|e| invalid(e.to_string()))?;
+                storage.write(index, 1);
+                self.storage = SectionStorage::Mixed(MixedSection {
+                    palette: vec![old, state],
+                    last: Some((state, 1)),
+                    counts: vec![4095, 1],
+                    free: Vec::new(),
+                    storage,
+                });
                 return Ok(old);
             }
-            let bits = bits_for_palette(2, 4);
-            let mut storage = PackedStorage::new(bits, 4096).map_err(|e| invalid(e.to_string()))?;
-            storage.write(index, 1);
-            self.storage = Some(storage);
-            self.palette.push(state);
-            self.counts[0] = 4095;
-            self.counts.push(1);
-            self.last = Some((state, 1));
-            return Ok(old);
+            SectionStorage::Mixed(mixed) => mixed,
         };
         // The slot at `index` is the old state's id, so no palette lookup is
         // needed for it; only the new state has to be resolved. Reading and
         // writing that slot share one position computation; growing the palette
         // re-packs the storage, which looks the position up again.
-        let mut slot = storage.slot_of(index);
-        let old_id = storage.read_at(slot);
-        let old = self.palette[old_id as usize];
+        let mut slot = mixed.storage.slot_of(index);
+        let old_id = mixed.storage.read_at(slot);
+        let old = mixed.palette[old_id as usize];
         if old == state {
             return Ok(old);
         }
-        let id = match id_in(&self.palette, &self.counts, &mut self.last, state) {
+        let id = match id_in(&mixed.palette, &mixed.counts, &mut mixed.last, state) {
             Some(id) => id,
-            None if self.counts[old_id as usize] == 1 => {
+            None if mixed.counts[old_id as usize] == 1 => {
                 // Replacing the last occurrence can reuse its slot without repacking.
-                self.palette[old_id as usize] = state;
-                self.last = Some((state, old_id));
+                mixed.palette[old_id as usize] = state;
+                mixed.last = Some((state, old_id));
                 return Ok(old);
             }
             None => {
-                if let Some(id) = self.free.pop() {
-                    self.palette[id as usize] = state;
-                    self.last = Some((state, id));
+                if let Some(id) = mixed.free.pop() {
+                    mixed.palette[id as usize] = state;
+                    mixed.last = Some((state, id));
                     id
                 } else {
-                    let id = self.palette.len() as u32;
-                    let next_bits = bits_for_palette(self.palette.len() + 1, 4);
-                    if next_bits != self.bits() {
-                        let mut storage = PackedStorage::new(next_bits, 4096)
+                    let id = mixed.palette.len() as u32;
+                    let next_bits = bits_for_palette(mixed.palette.len() + 1, 4);
+                    if next_bits != mixed.storage.bits() {
+                        mixed.storage = mixed
+                            .storage
+                            .widened(next_bits)
                             .map_err(|e| invalid(e.to_string()))?;
-                        for i in 0..4096 {
-                            storage.write(i, self.storage.as_ref().unwrap().read(i));
-                        }
-                        slot = storage.slot_of(index);
-                        self.storage = Some(storage);
+                        slot = mixed.storage.slot_of(index);
                     }
-                    self.palette.push(state);
-                    self.counts.push(0);
-                    self.last = Some((state, id));
+                    mixed.palette.push(state);
+                    mixed.counts.push(0);
+                    mixed.last = Some((state, id));
                     id
                 }
             }
         };
-        self.storage.as_mut().unwrap().write_at(slot, id);
+        mixed.storage.write_at(slot, id);
         // Both counts are read once and written back once: the two checks below
         // use the values this call produced.
-        let old_count = self.counts[old_id as usize] - 1;
-        self.counts[old_id as usize] = old_count;
-        let new_count = self.counts[id as usize] + 1;
-        self.counts[id as usize] = new_count;
+        let old_count = mixed.counts[old_id as usize] - 1;
+        mixed.counts[old_id as usize] = old_count;
+        let new_count = mixed.counts[id as usize] + 1;
+        mixed.counts[id as usize] = new_count;
         if old_count == 0 {
-            self.free.push(old_id);
-            if self.last == Some((old, old_id)) {
-                self.last = None;
+            mixed.free.push(old_id);
+            if mixed.last == Some((old, old_id)) {
+                mixed.last = None;
             }
         }
         if new_count == 4096 {
-            self.palette = vec![state];
-            self.last = Some((state, 0));
-            self.counts = vec![4096];
-            self.free.clear();
-            self.storage = None;
+            self.storage = SectionStorage::Uniform(state);
         }
         Ok(old)
     }
@@ -673,13 +760,17 @@ impl<'r> BlockSection<'r> {
         if old == air {
             added += 1;
         }
-        let Some(id) = id_in(&self.palette, &self.counts, &mut self.last, state) else {
+        // A uniform section already is what the first write wrote.
+        let SectionStorage::Mixed(mixed) = &mut self.storage else {
+            return Ok(added);
+        };
+        let Some(id) = id_in(&mixed.palette, &mixed.counts, &mut mixed.last, state) else {
             return Ok(added);
         };
         // Ids are unique among live palette slots, so a cell already holds
         // `state` exactly when it holds `id`, and held `air` exactly when it
         // held `air_id` (written as a sentinel: no slot is that large).
-        let air_id = id_in(&self.palette, &self.counts, &mut self.last, air).unwrap_or(u32::MAX);
+        let air_id = id_in(&mixed.palette, &mixed.counts, &mut mixed.last, air).unwrap_or(u32::MAX);
         let head = index(top);
         // A run in one column moves 256 entries per Y. While a word holds a
         // whole number of those steps (every width generation produces: 1, 2, 4,
@@ -688,12 +779,7 @@ impl<'r> BlockSection<'r> {
         // `set` per block: the palette edits and non-air counts are the same,
         // and the run's state is already in the palette by now.
         const STRIDE: usize = 1 << 8;
-        let fixed = match self.storage.as_ref() {
-            // No word array: every block already is what the first write wrote.
-            None => return Ok(added),
-            Some(storage) => storage.fixed_shift(STRIDE),
-        };
-        if !fixed {
+        if !mixed.storage.fixed_shift(STRIDE) {
             // A cell that already held the run's state is not counted, so a run
             // of air over air adds nothing here; the top block above is counted
             // either way.
@@ -704,17 +790,16 @@ impl<'r> BlockSection<'r> {
             }
             return Ok(added);
         }
-        let counts = &mut self.counts;
-        let free = &mut self.free;
-        let last = &mut self.last;
-        let palette = &self.palette;
+        let MixedSection {
+            palette,
+            last,
+            counts,
+            free,
+            storage,
+        } = mixed;
         // `counts[id]` is read nowhere in the loop, so its shares are added up.
         let mut gained = 0u16;
-        let mut run = self
-            .storage
-            .as_mut()
-            .expect("the section is not uniform")
-            .word_run(head, STRIDE, id);
+        let mut run = storage.word_run(head, STRIDE, id);
         // Counted down rather than iterated over the Y range: the range's own
         // bookkeeping was a sixth of the loop's instructions.
         let mut left = top - y_start;
@@ -738,48 +823,52 @@ impl<'r> BlockSection<'r> {
             }
         }
         counts[id as usize] += gained;
-        if self.counts[id as usize] == 4096 {
-            self.palette = vec![state];
-            self.last = Some((state, 0));
-            self.counts = vec![4096];
-            self.free.clear();
-            self.storage = None;
+        if counts[id as usize] == 4096 {
+            self.storage = SectionStorage::Uniform(state);
         }
         Ok(added)
     }
     pub fn compact(&mut self) -> io::Result<()> {
-        let values: Vec<_> = (0..4096).map(|i| self.get(i).unwrap()).collect();
-        self.palette.clear();
-        self.last = None;
-        self.counts.clear();
-        self.free.clear();
-        for state in &values {
-            if let Some(id) = id_in(&self.palette, &self.counts, &mut self.last, *state) {
-                self.counts[id as usize] += 1;
+        let mut values = [0u32; 4096];
+        self.fill_states(&mut values);
+        let (mut palette, mut counts, mut last) = (Vec::new(), Vec::<u16>::new(), None);
+        for &value in &values {
+            let state = BlockStateId(value);
+            if let Some(id) = id_in(&palette, &counts, &mut last, state) {
+                counts[id as usize] += 1;
             } else {
-                self.palette.push(*state);
-                self.counts.push(1);
-                self.last = Some((*state, self.palette.len() as u32 - 1));
+                palette.push(state);
+                counts.push(1);
+                last = Some((state, palette.len() as u32 - 1));
             }
         }
-        let bits = bits_for_palette(self.palette.len(), 4);
-        self.storage = if bits == 0 {
-            None
-        } else {
-            let mut storage = PackedStorage::new(bits, 4096).map_err(|e| invalid(e.to_string()))?;
-            let mut last = None;
-            for (i, state) in values.iter().enumerate() {
-                let id = id_in(&self.palette, &self.counts, &mut last, *state).unwrap();
-                storage.set(i, id).unwrap();
-            }
-            Some(storage)
-        };
+        let bits = bits_for_palette(palette.len(), 4);
+        if bits == 0 {
+            self.storage = SectionStorage::Uniform(palette[0]);
+            return Ok(());
+        }
+        let mut storage = PackedStorage::new(bits, 4096).map_err(|e| invalid(e.to_string()))?;
+        let mut seen = None;
+        for (i, &value) in values.iter().enumerate() {
+            let id = id_in(&palette, &counts, &mut seen, BlockStateId(value)).unwrap();
+            storage.write(i, id);
+        }
+        self.storage = SectionStorage::Mixed(MixedSection {
+            palette,
+            last,
+            counts,
+            free: Vec::new(),
+            storage,
+        });
         Ok(())
     }
     pub fn to_nbt(&self) -> io::Result<Tag> {
         let mut map = self.extra.clone();
-        let palette = self
-            .palette
+        let (palette, storage) = match &self.storage {
+            SectionStorage::Uniform(state) => (std::slice::from_ref(state), None),
+            SectionStorage::Mixed(mixed) => (&mixed.palette[..], Some(&mixed.storage)),
+        };
+        let palette = palette
             .iter()
             .map(|id| {
                 self.registry
@@ -789,7 +878,7 @@ impl<'r> BlockSection<'r> {
             })
             .collect::<io::Result<Vec<_>>>()?;
         map.insert(key("palette"), Tag::List(palette));
-        if let Some(storage) = &self.storage {
+        if let Some(storage) = storage {
             map.insert(
                 key("data"),
                 Tag::LongArray(storage.words().iter().map(|&w| w as i64).collect()),
@@ -899,8 +988,30 @@ mod tests {
         assert!(PalettedContainer::from_nbt(&tag, 4096, 4).is_err());
     }
 
+    /// The section layout before uniform sections went inline, kept as the reference.
+    struct Reference<'r> {
+        palette: Vec<BlockStateId>,
+        counts: Vec<u16>,
+        free: Vec<u32>,
+        storage: Option<PackedStorage>,
+        registry: &'r BlockRegistry,
+    }
+    impl<'r> Reference<'r> {
+        fn uniform(state: BlockStateId, registry: &'r BlockRegistry) -> Self {
+            Self {
+                palette: vec![state],
+                counts: vec![4096],
+                free: Vec::new(),
+                storage: None,
+                registry,
+            }
+        }
+        fn bits(&self) -> u8 {
+            self.storage.as_ref().map_or(0, PackedStorage::bits)
+        }
+    }
     /// The pre-optimization `get`, kept to compare against in the benchmark.
-    fn baseline_get(section: &BlockSection<'_>, index: usize) -> io::Result<BlockStateId> {
+    fn baseline_get(section: &Reference<'_>, index: usize) -> io::Result<BlockStateId> {
         if index >= 4096 {
             return Err(invalid("section index out of bounds"));
         }
@@ -912,7 +1023,7 @@ mod tests {
     }
     /// The pre-optimization `set`, kept to compare against in the benchmark.
     fn baseline_set(
-        section: &mut BlockSection<'_>,
+        section: &mut Reference<'_>,
         index: usize,
         state: BlockStateId,
     ) -> io::Result<BlockStateId> {
@@ -984,10 +1095,9 @@ mod tests {
         Ok(old)
     }
 
-    /// `main`'s `fill_run`, unchanged except that it writes through `set`
-    /// (checked against `baseline_set` above) instead of that file's own copy.
+    /// `main`'s `fill_run` over the reference layout, writing through `baseline_set`.
     fn reference_fill_run(
-        section: &mut BlockSection<'_>,
+        section: &mut Reference<'_>,
         x: i32,
         y_start: i32,
         z: i32,
@@ -1006,11 +1116,11 @@ mod tests {
         let index = |y: i32| ((y as usize) << 8) | ((z as usize) << 4) | x as usize;
         let top = y_start + len - 1;
         let mut added = 0u16;
-        let old = section.set(index(top), state)?;
+        let old = baseline_set(section, index(top), state)?;
         if old == air {
             added += 1;
         }
-        let Some(id) = id_in(&section.palette, &section.counts, &mut section.last, state) else {
+        let Some(id) = id_in(&section.palette, &section.counts, &mut None, state) else {
             return Ok(added);
         };
         let Some(storage) = section.storage.as_mut() else {
@@ -1031,14 +1141,10 @@ mod tests {
             }
             if section.counts[old_id as usize] == 0 {
                 section.free.push(old_id);
-                if section.last == Some((old_state, old_id)) {
-                    section.last = None;
-                }
             }
         }
         if section.counts[id as usize] == 4096 {
             section.palette = vec![state];
-            section.last = Some((state, 0));
             section.counts = vec![4096];
             section.free.clear();
             section.storage = None;
@@ -1047,24 +1153,33 @@ mod tests {
     }
 
     /// Palette order, counts, free slots, width and every packed word.
-    fn assert_fields(section: &BlockSection<'_>, reference: &BlockSection<'_>, what: &str) {
-        assert_eq!(section.palette, reference.palette, "{what}: palette");
-        assert_eq!(section.counts, reference.counts, "{what}: counts");
-        assert_eq!(section.free, reference.free, "{what}: free slots");
+    fn assert_fields(section: &BlockSection<'_>, reference: &Reference<'_>, what: &str) {
+        let (palette, counts, free, words) = match &section.storage {
+            SectionStorage::Uniform(state) => (vec![*state], vec![4096], Vec::new(), None),
+            SectionStorage::Mixed(mixed) => (
+                mixed.palette.clone(),
+                mixed.counts.clone(),
+                mixed.free.clone(),
+                Some(mixed.storage.words()),
+            ),
+        };
+        assert_eq!(palette, reference.palette, "{what}: palette");
+        assert_eq!(counts, reference.counts, "{what}: counts");
+        assert_eq!(free, reference.free, "{what}: free slots");
         assert_eq!(section.bits(), reference.bits(), "{what}: bits");
         assert_eq!(
-            section.storage.as_ref().map(|s| s.words()),
+            words,
             reference.storage.as_ref().map(|s| s.words()),
             "{what}: packed words"
         );
     }
 
     /// Every block, as `get` reads it.
-    fn assert_blocks(section: &BlockSection<'_>, reference: &BlockSection<'_>, what: &str) {
+    fn assert_blocks(section: &BlockSection<'_>, reference: &Reference<'_>, what: &str) {
         for index in 0..4096 {
             assert_eq!(
                 section.state(index),
-                reference.state(index),
+                baseline_get(reference, index).unwrap(),
                 "{what}: block {index}"
             );
         }
@@ -1100,7 +1215,7 @@ mod tests {
             (4096, 29),
         ] {
             let mut section = BlockSection::uniform(air, &registry).unwrap();
-            let mut reference = BlockSection::uniform(air, &registry).unwrap();
+            let mut reference = Reference::uniform(air, &registry);
             let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             let mut next = || {
                 rng ^= rng << 13;
@@ -1115,7 +1230,7 @@ mod tests {
                     let what = format!("distinct {distinct} step {step} set {index}");
                     assert_eq!(
                         section.set(index, state).unwrap(),
-                        reference.set(index, state).unwrap(),
+                        baseline_set(&mut reference, index, state).unwrap(),
                         "{what}"
                     );
                     assert_fields(&section, &reference, &what);
@@ -1209,7 +1324,7 @@ mod tests {
     fn set_matches_baseline_under_random_edits() {
         let registry = benchmark_registry(64);
         for &(distinct, seed) in &[(1u64, 1u64), (2, 2), (16, 3), (17, 4), (24, 5), (64, 6)] {
-            let mut base = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
+            let mut base = Reference::uniform(BlockStateId(0), &registry);
             let mut fast = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
             let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             let mut next = || {
@@ -1237,17 +1352,8 @@ mod tests {
                 }
                 assert_eq!(base.bits(), fast.bits());
             }
-            assert_eq!(base.palette, fast.palette);
-            assert_eq!(base.counts, fast.counts);
-            assert_eq!(base.free, fast.free);
-            for index in 0..4096 {
-                assert_eq!(
-                    baseline_get(&base, index).unwrap(),
-                    fast.get(index).unwrap(),
-                    "distinct {distinct} index {index}"
-                );
-            }
-            assert_eq!(base.to_nbt().unwrap(), fast.to_nbt().unwrap());
+            assert_fields(&fast, &base, &format!("distinct {distinct}"));
+            assert_blocks(&fast, &base, &format!("distinct {distinct}"));
         }
     }
 
@@ -1287,7 +1393,7 @@ mod tests {
             .collect();
         let make = || BlockSection::uniform(BlockStateId(0), &registry).unwrap();
 
-        let mut base = make();
+        let mut base = Reference::uniform(BlockStateId(0), &registry);
         let mut fast = make();
         for &(index, value) in &ops {
             assert_eq!(
@@ -1295,19 +1401,14 @@ mod tests {
                 fast.set(index, BlockStateId(value)).unwrap()
             );
         }
-        assert_eq!(base.bits(), fast.bits());
-        assert_eq!(base.palette, fast.palette);
-        assert_eq!(base.counts, fast.counts);
-        assert_eq!(base.free, fast.free);
-        assert_eq!(base.to_nbt().unwrap(), fast.to_nbt().unwrap());
-        for i in 0..4096 {
-            assert_eq!(baseline_get(&base, i).unwrap(), fast.get(i).unwrap());
-        }
+        assert_fields(&fast, &base, "benchmark edits");
+        assert_blocks(&fast, &base, "benchmark edits");
 
         let mut times = [Vec::new(), Vec::new()];
         for round in 0..ROUNDS {
             for optimized in [round % 2 == 0, round % 2 != 0] {
                 let mut section = make();
+                let mut reference = Reference::uniform(BlockStateId(0), &registry);
                 let started = Instant::now();
                 for &(index, value) in &ops {
                     if optimized {
@@ -1316,14 +1417,14 @@ mod tests {
                             .unwrap();
                     } else {
                         baseline_set(
-                            &mut section,
+                            &mut reference,
                             black_box(index),
                             black_box(BlockStateId(value)),
                         )
                         .unwrap();
                     }
                 }
-                black_box(&section);
+                black_box((&section, &reference.palette));
                 if round > 0 {
                     times[usize::from(optimized)]
                         .push(started.elapsed().as_secs_f64() * 1e9 / OPS as f64);
@@ -1382,6 +1483,132 @@ mod tests {
             get_times[1][0],
             get_times[0][0] / get_times[1][0]
         );
+    }
+
+    /// A uniform section holds no heap, grows on the first differing write and gives it back on collapse.
+    #[test]
+    fn uniform_sections_hold_no_heap() {
+        let registry = benchmark_registry(8);
+        let mut section = BlockSection::uniform(BlockStateId(3), &registry).unwrap();
+        assert_eq!(section.heap_bytes(), [0, 0]);
+        assert_eq!(section.uniform_state(), Some(BlockStateId(3)));
+        assert_eq!(section.set(70, BlockStateId(3)).unwrap(), BlockStateId(3));
+        assert_eq!(section.heap_bytes(), [0, 0]);
+        assert_eq!(section.set(70, BlockStateId(5)).unwrap(), BlockStateId(3));
+        assert_eq!(section.uniform_state(), None);
+        assert!(section.heap_bytes()[0] > 0);
+        assert_eq!(section.set(70, BlockStateId(3)).unwrap(), BlockStateId(5));
+        assert_eq!(section.uniform_state(), Some(BlockStateId(3)));
+        assert_eq!(section.heap_bytes(), [0, 0]);
+        assert_eq!(section.get(70).unwrap(), BlockStateId(3));
+    }
+
+    #[test]
+    fn fill_uniform_replaces_every_block_and_refuses_unknown_states() {
+        let registry = benchmark_registry(8);
+        let mut section = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
+        for index in 0..40 {
+            section
+                .set(index * 97, BlockStateId(index as u32 % 7))
+                .unwrap();
+        }
+        let mut before = [0u32; 4096];
+        section.fill_states(&mut before);
+        assert!(section.fill_uniform(BlockStateId(8)).is_err());
+        let mut after = [0u32; 4096];
+        section.fill_states(&mut after);
+        assert_eq!(before, after, "a refused fill leaves the blocks");
+        section.fill_uniform(BlockStateId(6)).unwrap();
+        assert_eq!(section.uniform_state(), Some(BlockStateId(6)));
+        assert_eq!(section.heap_bytes(), [0, 0]);
+        section.fill_states(&mut after);
+        assert_eq!(after, [6; 4096]);
+    }
+
+    /// Column parts decode to what `fill_states` reads: a uniform state, a live list palette of 4 to 8 bits, or nothing.
+    #[test]
+    fn column_parts_hold_the_section_blocks() {
+        let registry = benchmark_registry(600);
+        let replacement = BlockStateId(599);
+        let mut dead = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
+        for (index, state) in [(1, 1), (2, 2), (2, 0)] {
+            dead.set(index, BlockStateId(state)).unwrap();
+        }
+        let mut cases = vec![("dead slot", dead, false)];
+        for distinct in [1u32, 2, 16, 17, 64, 200, 256, 257, 500] {
+            let mut section = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
+            for index in 0..4096 {
+                section
+                    .set(index, BlockStateId((index as u32 * 7919) % distinct))
+                    .unwrap();
+            }
+            cases.push(("mixed", section, (2..=256).contains(&distinct)));
+        }
+        for (name, mut section, list) in cases {
+            let what = format!("{name}, {} bits", section.bits());
+            let mut states = [0u32; 4096];
+            section.fill_states(&mut states);
+            let parts = section.clone_column_parts();
+            match &parts {
+                SectionColumnParts::Uniform(state) => assert_eq!(states, [*state; 4096], "{what}"),
+                SectionColumnParts::List {
+                    palette,
+                    bits,
+                    words,
+                } => {
+                    assert!(list && (4..=8).contains(bits), "{what}");
+                    let storage = PackedStorage::from_words(*bits, 4096, words.clone()).unwrap();
+                    for (index, &state) in states.iter().enumerate() {
+                        assert_eq!(palette[storage.read(index) as usize], state, "{what}");
+                    }
+                    let column = sunrise_core::paletted::PalettedContainer::from_list_words(
+                        sunrise_core::paletted::Strategy::blocks(10),
+                        palette.clone(),
+                        *bits,
+                        words.clone(),
+                    )
+                    .expect(&what);
+                    let mut unpacked = [0u32; 4096];
+                    column.unpack(&mut unpacked);
+                    assert_eq!(unpacked, states, "{what}");
+                }
+                SectionColumnParts::Fallback => {
+                    assert!(!list && section.uniform_state().is_none(), "{what}");
+                }
+            }
+            assert_eq!(section.take_column_parts(replacement), parts, "{what}");
+            let mut left = [0u32; 4096];
+            section.fill_states(&mut left);
+            if parts == SectionColumnParts::Fallback {
+                assert_eq!(left, states, "{what}: a fallback keeps the blocks");
+            } else {
+                assert_eq!(section.uniform_state(), Some(replacement), "{what}");
+                assert_eq!(section.heap_bytes(), [0, 0], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn taking_column_parts_refuses_a_replacement_outside_the_registry_untouched() {
+        let registry = benchmark_registry(8);
+        let uniform = BlockSection::uniform(BlockStateId(3), &registry).unwrap();
+        let mut list = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
+        for index in 0..4096 {
+            list.set(index, BlockStateId(index as u32 % 5)).unwrap();
+        }
+        for mut section in [uniform, list] {
+            let mut before = [0u32; 4096];
+            section.fill_states(&mut before);
+            let parts = section.clone_column_parts();
+            let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                section.take_column_parts(BlockStateId(u32::MAX))
+            }));
+            assert!(taken.is_err());
+            let mut after = [0u32; 4096];
+            section.fill_states(&mut after);
+            assert_eq!(after, before);
+            assert_eq!(section.clone_column_parts(), parts);
+        }
     }
 
     /// `BlockEntity.getPosFromTag`: a saved position in another chunk keeps its

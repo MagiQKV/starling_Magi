@@ -147,8 +147,9 @@ impl RadialRuntime {
         let Some(player) = host.local_player() else {
             return false;
         };
-        let sleeping = host
-            .living(player.entity())
+        let sleeping = player
+            .body(host)
+            .and_then(|b| host.living(b.entity()))
             .and_then(|living| living.is_sleeping(host))
             .unwrap_or(false);
         !sleeping

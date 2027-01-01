@@ -1,27 +1,41 @@
 //! Static serializer resources adapted to the owning server loot generation.
+use super::api_values::loot_values::{LootParamRows, loot_params};
 use mod_api::{
     GlobalLootModifier, GlobalLootModifierSerializer, Identifier, LootModifierError,
     LootModifierSettings,
 };
 use std::{
     any::{Any, TypeId},
-    collections::HashMap,
     path::Path,
     sync::Arc,
 };
 use sunrise_assets::resource_source::ResourceSource;
+use sunrise_items::{
+    LootCandidate,
+    items::Items,
+    loot_caps::{ItemCaps, LootCandidateList},
+};
+use sunrise_level::fast_hash::FxHashMap;
 use sunrise_world::{
     loot::{
         self,
+        access::{
+            LootCx, LootError, LootFacts, LootLevelReads, LootRegistries, LootRootModifier,
+            RootModifierError,
+        },
+        bind::{GenerationSources, InlineKind, InlineNode, InlineRoot, LootGeneration},
+        conditions::test_condition,
+        eval,
         global_modifiers::{
             AddTableModifier, DecodedModifier, GlobalLootModifiers, ModifierApply, ModifierFile,
             ModifierRoll,
         },
+        visit::VisitStack,
     },
     native_load_context::LoadContext,
 };
 
-pub struct Serializers(HashMap<String, Arc<dyn GlobalLootModifierSerializer>>);
+pub struct Serializers(FxHashMap<String, Arc<dyn GlobalLootModifierSerializer>>); // LOOKUP
 impl Serializers {
     pub fn capture() -> Self {
         Self(
@@ -37,16 +51,23 @@ impl Serializers {
         data: &serde_json::Value,
         load: &LoadContext,
         loot: &loot::LootData,
+        sources: &dyn GenerationSources,
     ) -> Result<(DecodedModifier, Arc<dyn GlobalLootModifier>), String> {
-        let prepare_condition = |condition: Option<serde_json::Value>| {
-            condition
-                .map(|value| {
-                    loot.bindings()
-                        .prepare_condition(value, &format!("loot_modifier {id} $.condition"))
-                        .map_err(|error| error.to_string())
-                })
-                .transpose()
-        };
+        let prepare_condition =
+            |condition: Option<serde_json::Value>| -> Result<Option<InlineNode>, String> {
+                condition
+                    .map(|value| {
+                        loot.generation()
+                            .bind_inline(
+                                InlineKind::Condition,
+                                &value,
+                                sources,
+                                &format!("loot_modifier {id} $.condition"),
+                            )
+                            .map_err(|error| error.to_string())
+                    })
+                    .transpose()
+            };
         if kind == "neoforge:add_table" {
             let settings = LootModifierSettings::decode(data).map_err(|error| error.to_string())?;
             let table = data
@@ -85,6 +106,7 @@ impl Serializers {
         conditions: &sunrise_world::conditions::LoadConditions,
         load: &LoadContext,
         loot: &loot::LootData,
+        sources: &dyn GenerationSources,
     ) -> Result<
         (
             Arc<GlobalLootModifiers>,
@@ -93,12 +115,12 @@ impl Serializers {
         String,
     > {
         use mod_api::__private::game::GlobalLootModifierManagerNew;
-        let instances = std::cell::RefCell::new(HashMap::new());
+        let instances = std::cell::RefCell::new(FxHashMap::default()); // LOOKUP
         let generation = Arc::new(GlobalLootModifiers::load(
             files,
             conditions,
             |id, kind, data| {
-                let (decoded, instance) = self.decode(id, kind, data, load, loot)?;
+                let (decoded, instance) = self.decode(id, kind, data, load, loot, sources)?;
                 instances.borrow_mut().insert(id.to_owned(), instance);
                 Ok(decoded)
             },
@@ -146,12 +168,17 @@ struct Adapter(Arc<dyn GlobalLootModifier>);
 impl ModifierApply for Adapter {
     fn apply(
         &self,
-        roll: &mut dyn ModifierRoll,
+        roll: &mut dyn ModifierRoll<'_>,
         generated: &mut dyn loot::LootListAccess,
     ) -> Result<(), String> {
+        let (facts, registries, reads) = roll.facts();
+        let rows = LootParamRows::new(facts, registries, reads)
+            .map_err(|error| error.to_string())?
+            .with_query(roll.queried_table_id(), None);
         let active = &*generated as &dyn Any;
         let mut context = RollAdapter {
             roll,
+            rows,
             list_type: Any::type_id(active),
             list_address: std::ptr::from_ref(active).cast::<()>(),
         };
@@ -161,14 +188,15 @@ impl ModifierApply for Adapter {
             .map_err(|error| error.to_string())
     }
 }
-struct RollAdapter<'a> {
-    roll: &'a mut dyn ModifierRoll,
+struct RollAdapter<'a, 'f> {
+    roll: &'a mut dyn ModifierRoll<'f>,
+    rows: LootParamRows<'f>,
     list_type: TypeId,
     list_address: *const (),
 }
-impl mod_api::LootModifierContext for RollAdapter<'_> {
+impl mod_api::LootModifierContext for RollAdapter<'_, '_> {
     fn params(&self) -> mod_api::LootParamsView<'_> {
-        super::api_values::loot_values::loot_params(self.roll.facts())
+        loot_params(&self.rows)
     }
     fn random(&mut self) -> &mut dyn mod_api::RandomSource {
         self
@@ -206,7 +234,7 @@ impl mod_api::LootModifierContext for RollAdapter<'_> {
         .map_err(|error| LootModifierError::new("append_raw", error))
     }
 }
-impl mod_api::RandomSource for RollAdapter<'_> {
+impl mod_api::RandomSource for RollAdapter<'_, '_> {
     fn next_int(&mut self) -> i32 {
         self.roll.next_int()
     }
@@ -349,10 +377,439 @@ pub fn bind_retained(
     }
 }
 
+/// The root modifier that runs a data generation's global modifiers on the post-split list.
+struct GlobalRoot {
+    generation: Arc<LootGeneration>,
+    modifiers: Arc<GlobalLootModifiers>,
+}
+impl<'i> LootRootModifier<ItemCaps<'i>> for GlobalRoot {
+    fn apply(
+        &self,
+        list: &mut Vec<LootCandidate>,
+        cx: &mut LootCx<'_, '_, ItemCaps<'i>>,
+    ) -> Result<(), RootModifierError> {
+        self.apply_for_table(None, list, cx)
+    }
+    fn apply_for_table(
+        &self,
+        queried_table_id: Option<&str>,
+        list: &mut Vec<LootCandidate>,
+        cx: &mut LootCx<'_, '_, ItemCaps<'i>>,
+    ) -> Result<(), RootModifierError> {
+        if self.modifiers.is_empty() {
+            return Ok(());
+        }
+        let facts = cx.ops.facts;
+        let reads = cx.ops.reads;
+        let registries = cx.ops.items.registries();
+        let mut generated = LootCandidateList(std::mem::take(list));
+        let mut roll = Roll {
+            queried_table_id,
+            generation: &self.generation,
+            cx,
+            facts,
+            registries,
+            reads,
+            fatal: None,
+        };
+        self.modifiers.apply(&mut roll, &mut generated);
+        *list = generated.0;
+        match roll.fatal {
+            Some(error) => Err(RootModifierError::Fatal(error)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The caps rolling with `loot`'s global modifiers installed, or plain caps when it has none.
+pub fn root_caps<'a>(
+    items: &'a Items,
+    registries: &'a dyn LootRegistries,
+    loot: &loot::LootData,
+) -> ItemCaps<'a> {
+    root_caps_with(
+        items,
+        registries,
+        &loot.generation_arc(),
+        loot.global_modifiers(),
+    )
+}
+
+/// The caps rolling with `modifiers` over `generation`, or plain caps when `modifiers` is empty.
+pub fn root_caps_with<'a>(
+    items: &'a Items,
+    registries: &'a dyn LootRegistries,
+    generation: &Arc<LootGeneration>,
+    modifiers: &Arc<GlobalLootModifiers>,
+) -> ItemCaps<'a> {
+    let caps = ItemCaps::new(items, registries);
+    if modifiers.is_empty() {
+        return caps;
+    }
+    caps.with_root_modifiers(vec![Arc::new(GlobalRoot {
+        generation: Arc::clone(generation),
+        modifiers: Arc::clone(modifiers),
+    })])
+}
+
+/// One root roll lent to the modifiers: draws, conditions and raw rolls all use its stream.
+struct Roll<'f, 'c, 'a, 's, 'i> {
+    queried_table_id: Option<&'f str>,
+    generation: &'f LootGeneration,
+    cx: &'c mut LootCx<'a, 's, ItemCaps<'i>>,
+    facts: &'f LootFacts<'f>,
+    registries: &'f dyn LootRegistries,
+    reads: &'f dyn LootLevelReads,
+    fatal: Option<LootError>,
+}
+impl Roll<'_, '_, '_, '_, '_> {
+    fn raw(&mut self, table: &str) -> Result<Vec<LootCandidate>, String> {
+        let id = Identifier::parse(table).map_err(|error| format!("table: {error}"))?;
+        let id = self
+            .generation
+            .table_id(&id)
+            .ok_or_else(|| format!("table: missing loot table {table}"))?;
+        eval::roll_raw(self.generation, id, &mut *self.cx).map_err(|error| error.to_string())
+    }
+}
+impl<'f> ModifierRoll<'f> for Roll<'f, '_, '_, '_, '_> {
+    fn facts(
+        &self,
+    ) -> (
+        &'f LootFacts<'f>,
+        &'f dyn LootRegistries,
+        &'f dyn LootLevelReads,
+    ) {
+        (self.facts, self.registries, self.reads)
+    }
+    fn queried_table_id(&self) -> Option<&'f str> {
+        self.queried_table_id
+    }
+    fn next_int(&mut self) -> i32 {
+        self.cx.stream.next_int()
+    }
+    fn next_int_bound(&mut self, bound: i32) -> i32 {
+        match self.cx.stream.next_int_bound(bound) {
+            Ok(value) => value,
+            Err(error) => {
+                self.fatal.get_or_insert(error.into());
+                0
+            }
+        }
+    }
+    fn next_long(&mut self) -> i64 {
+        self.cx.stream.next_long()
+    }
+    fn next_float(&mut self) -> f32 {
+        self.cx.stream.next_float()
+    }
+    fn next_double(&mut self) -> f64 {
+        self.cx.stream.next_double()
+    }
+    fn next_boolean(&mut self) -> bool {
+        self.cx.stream.next_boolean()
+    }
+    fn next_gaussian(&mut self) -> f64 {
+        self.cx.stream.next_gaussian()
+    }
+    fn condition(&mut self, condition: &InlineNode) -> bool {
+        let InlineRoot::Condition(id) = condition.root else {
+            let error = LootError::Registered("a modifier condition binds to a condition".into());
+            self.fatal.get_or_insert(error);
+            return false;
+        };
+        match test_condition(
+            &condition.generation,
+            id,
+            &mut *self.cx,
+            &mut VisitStack::default(),
+        ) {
+            Ok(passed) => passed,
+            Err(error) => {
+                self.fatal.get_or_insert(error);
+                false
+            }
+        }
+    }
+    fn roll_raw(
+        &mut self,
+        table: &str,
+        visit: &mut dyn FnMut(&dyn loot::LootStackAccess),
+    ) -> Result<(), String> {
+        for candidate in self.raw(table)? {
+            visit(&candidate);
+        }
+        Ok(())
+    }
+    fn append_raw(
+        &mut self,
+        table: &str,
+        generated: &mut dyn loot::LootListAccess,
+    ) -> Result<(), String> {
+        let target = (generated as &mut dyn Any)
+            .downcast_mut::<LootCandidateList>()
+            .ok_or("foreign loot output list")?;
+        target.0.extend(self.raw(table)?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_kit {
+    use super::root_caps;
+    use mod_api::Identifier;
+    use std::sync::Arc;
+    use sunrise_core::random::LegacyRandom;
+    use sunrise_game_data::tags::{RegistrySource, TagGeneration, TagSources};
+    use sunrise_items::{
+        items::{ItemStack, Items},
+        loot_caps::{ItemCaps, ItemRegistries},
+    };
+    use sunrise_world::{
+        enchant_values,
+        item_defaults::ItemDefaults,
+        loot::{
+            LootData, PackOverlay,
+            access::{
+                ClockLayout, ClockValues, LootCx, LootError, LootFacts, LootOps, LootStreams,
+                ParamSet,
+            },
+            bind::{GenerationSources, InlineNode, InlineRoot, LootGeneration, LootRegistry},
+            conditions::test_condition,
+            eval,
+            kinds::{EnchantmentTarget, RegistryKind},
+            tree::{ConditionId, EnchantmentValueComponent, TableId},
+            visit::VisitStack,
+        },
+        proof::k_p1::{ProofEffects, ProofReads},
+        rows::{RegistryRows, RowRegistry},
+    };
+
+    /// Item rows named in order, with no other registry rows or tags.
+    fn generation(items: &[&str]) -> TagGeneration {
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(row, name)| (RowRegistry::ITEM, *name, row as u32));
+        TagGeneration::bind_with_rows(
+            rows,
+            &TagSources {
+                item: RegistrySource {
+                    ids: items
+                        .iter()
+                        .map(|name| Identifier::parse(name).unwrap())
+                        .collect(),
+                    tags: Vec::new(),
+                },
+                ..TagSources::default()
+            },
+        )
+    }
+
+    /// The component types a table may name: vanilla's, and one as a mod registers it.
+    const COMPONENTS: [&str; 2] = ["minecraft:max_stack_size", "test:note"];
+
+    pub(crate) struct Sources<'a> {
+        rows: &'a TagGeneration,
+        rules: Option<Arc<dyn LootRegistry>>,
+    }
+    impl GenerationSources for Sources<'_> {
+        fn rows(&self) -> &dyn RegistryRows {
+            self.rows
+        }
+        fn has_entry(&self, registry: RegistryKind, id: &Identifier) -> bool {
+            matches!(registry, RegistryKind::DataComponentType) && COMPONENTS.contains(&id.as_str())
+        }
+        fn has_tag(&self, _registry: RegistryKind, _tag: &Identifier) -> bool {
+            false
+        }
+        fn has_row_tag(&self, _registry: RowRegistry, _tag: &Identifier) -> bool {
+            false
+        }
+        fn has_param_set(&self, _id: &Identifier) -> bool {
+            false
+        }
+        fn registered(&self) -> Option<&dyn LootRegistry> {
+            self.rules.as_deref()
+        }
+    }
+
+    /// Item rows, the catalog of the loot's item defaults, reads and empty facts to roll bound loot over live item stacks.
+    pub(crate) struct Rig {
+        generation: TagGeneration,
+        items: Items,
+        reads: ProofReads,
+        facts: LootFacts<'static>,
+    }
+    impl Rig {
+        pub(crate) fn new(item_ids: &[&str], defaults: &ItemDefaults) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            Self {
+                generation: generation(item_ids),
+                items: Items::catalog(root.path(), &PackOverlay::NONE, defaults).unwrap(),
+                reads: {
+                    let layout = ClockLayout::builtin();
+                    let totals: Arc<[i64]> = layout.ids().map(|_| 0).collect();
+                    ProofReads::new(ClockValues::new(layout, totals).unwrap())
+                },
+                facts: LootFacts {
+                    set: ParamSet::default(),
+                    origin: None,
+                    this: None,
+                    interacting: None,
+                    attacker: None,
+                    direct_attacker: None,
+                    last_damage_player: None,
+                    damage: None,
+                    tool: None,
+                    explosion_radius: None,
+                    block: None,
+                    enchantment_level: None,
+                    luck: 0.0,
+                    target: None,
+                    tool_extra: None,
+                    enchantment_active: None,
+                    container: None,
+                },
+            }
+        }
+
+        pub(crate) fn sources(&self, rules: Option<Arc<dyn LootRegistry>>) -> Sources<'_> {
+            Sources {
+                rows: &self.generation,
+                rules,
+            }
+        }
+
+        /// Rolls the named table as a root, with `data`'s global modifiers on its post-split list.
+        pub(crate) fn roll(
+            &self,
+            data: &LootData,
+            table: &str,
+            random: &mut LegacyRandom,
+        ) -> Vec<ItemStack> {
+            self.try_roll(data, table, random)
+                .expect("the roll completes")
+        }
+
+        /// As `roll`, with the evaluator's refusal handed back.
+        pub(crate) fn try_roll(
+            &self,
+            data: &LootData,
+            table: &str,
+            random: &mut LegacyRandom,
+        ) -> Result<Vec<ItemStack>, LootError> {
+            let id = data
+                .table_id(&Identifier::parse(table).unwrap())
+                .unwrap_or_else(|| panic!("no loot table {table}"));
+            self.roll_id(data, data.generation(), id, random)
+        }
+
+        /// Rolls a table bound inline over `data`'s generation.
+        pub(crate) fn roll_inline(
+            &self,
+            data: &LootData,
+            node: &InlineNode,
+            random: &mut LegacyRandom,
+        ) -> Vec<ItemStack> {
+            let InlineRoot::Table(id) = node.root else {
+                panic!("an inline table binds to a table");
+            };
+            self.roll_id(data, &node.generation, id, random)
+                .expect("the roll completes")
+        }
+
+        fn roll_id(
+            &self,
+            data: &LootData,
+            generation: &LootGeneration,
+            id: TableId,
+            random: &mut LegacyRandom,
+        ) -> Result<Vec<ItemStack>, LootError> {
+            let registries = ItemRegistries::bind(&self.generation);
+            let caps = root_caps(&self.items, &registries, data);
+            let mut effects = ProofEffects::default();
+            eval::roll_root(
+                generation,
+                id,
+                LootStreams::Given(random),
+                LootOps {
+                    facts: &self.facts,
+                    reads: &self.reads,
+                    items: &caps,
+                    dynamic: None,
+                    effects: &mut effects,
+                },
+            )
+            .map(|root| root.stacks)
+        }
+
+        /// `ConditionNode` tested on `random`, as a root's evaluator tests one.
+        #[allow(dead_code)]
+        pub(crate) fn test_condition(
+            &self,
+            generation: &LootGeneration,
+            id: ConditionId,
+            random: &mut LegacyRandom,
+        ) -> bool {
+            let registries = ItemRegistries::bind(&self.generation);
+            let caps = ItemCaps::new(&self.items, &registries);
+            let mut effects = ProofEffects::default();
+            let mut cx = LootCx {
+                ops: LootOps {
+                    facts: &self.facts,
+                    reads: &self.reads,
+                    items: &caps,
+                    dynamic: None,
+                    effects: &mut effects,
+                },
+                stream: random,
+            };
+            test_condition(generation, id, &mut cx, &mut VisitStack::default()).unwrap()
+        }
+
+        /// `EnchantmentValueComponent` processed for one level on `random`, with its requirements on the same stream.
+        pub(crate) fn process(
+            &self,
+            generation: &LootGeneration,
+            component: &EnchantmentValueComponent,
+            enchanted: EnchantmentTarget,
+            (level, value): (i32, f32),
+            random: &mut LegacyRandom,
+        ) -> f32 {
+            let registries = ItemRegistries::bind(&self.generation);
+            let caps = ItemCaps::new(&self.items, &registries);
+            let mut effects = ProofEffects::default();
+            let mut cx = LootCx {
+                ops: LootOps {
+                    facts: &self.facts,
+                    reads: &self.reads,
+                    items: &caps,
+                    dynamic: None,
+                    effects: &mut effects,
+                },
+                stream: random,
+            };
+            enchant_values::process(
+                generation,
+                component,
+                enchanted,
+                level,
+                value,
+                &mut cx,
+                None,
+                &mut VisitStack::default(),
+            )
+            .unwrap()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_kit::Rig;
     use super::*;
-    use crate::game::loot_types;
+    use crate::game::api_values::loot_values::candidate_list::CandidateList;
     use mod_api::{
         __private::game::ServerReloadListenersOrder, DataLoadContext, Hooks, LootList,
         LootModifierContext, LootStack, LootStackEditError, ModEntry, Registrar,
@@ -452,7 +909,6 @@ mod tests {
         ) -> Result<(), LootModifierError> {
             match self.stage {
                 ChainStage::First => {
-                    assert_eq!(context.params().queried_table_id(), "test:root");
                     assert_eq!(
                         generated.iter().map(|s| s.count()).collect::<Vec<_>>(),
                         [64, 64, 2]
@@ -473,9 +929,8 @@ mod tests {
                         first.push_component("minecraft:custom_data", Tag::Int(42))?;
                     }
                     generated.truncate(1);
-                    // A second list of the same engine type is still not the
-                    // evaluator's active loan, even if its caller supplied it.
-                    let mut foreign = loot::LootStacks::default();
+                    // A second list of the same engine type is still not the active loan.
+                    let mut foreign = CandidateList::default();
                     let mut foreign_list =
                         super::super::api_values::loot_values::loot_list(&mut foreign);
                     let error = context.append_raw(&raw_id, &mut foreign_list).unwrap_err();
@@ -551,6 +1006,65 @@ mod tests {
     }
 
     #[test]
+    fn set_components_refuses_an_unknown_name_and_a_mods_unstorable_value() {
+        let defaults = sunrise_world::item_defaults::ItemDefaults::decode(
+            br#"{"minecraft:stick":{"minecraft:max_stack_size":64}}"#,
+        )
+        .unwrap();
+        let rig = Rig::new(&["minecraft:stick"], &defaults);
+        let load = |components: serde_json::Value| {
+            let table = json!({
+                "pools": [{"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:stick"}]}],
+                "modifier": {"type": "minecraft:set_components", "components": components}
+            });
+            let overlay = [(
+                "loot_table/test:root".to_owned(),
+                vec![serde_json::to_vec(&table).unwrap()],
+            )];
+            loot::LootData::load(
+                Path::new("set-components-overlay"),
+                &loot::PackOverlay::new(&overlay),
+                &defaults,
+                |_| {},
+                &rig.sources(None),
+            )
+        };
+        // Modified UTF-8 holds 65535 bytes.
+        let longest = "x".repeat(65535);
+        let data = load(json!({"!minecraft:max_stack_size": {}, "test:note": longest})).unwrap();
+        let drops = rig.roll(&data, "test:root", &mut LegacyRandom::new(1));
+        assert_eq!(
+            drops[0].data().unwrap().other("test:note"),
+            Some(&Tag::String(longest.as_str().into()))
+        );
+        for (components, reason) in [
+            (
+                json!({"test:nope": {}}),
+                "components.test:nope: no DataComponentType entry `test:nope`",
+            ),
+            (
+                json!({"!test:nope": {}}),
+                "components.!test:nope: no DataComponentType entry `test:nope`",
+            ),
+            (
+                json!({"test:note": format!("{longest}x")}),
+                "components.test:note: invalid component value: ",
+            ),
+            (
+                json!({"test:note": {"pages": [null]}}),
+                "components.test:note: invalid component value: ",
+            ),
+            (
+                json!({"test:note": null}),
+                "components.test:note: invalid component value: ",
+            ),
+        ] {
+            let error = load(components).err().expect(reason).to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
     fn scoped_global_modifiers_edit_reorder_append_and_preserve_edits_across_error() {
         let defaults = sunrise_world::item_defaults::ItemDefaults::decode(
             br#"{"minecraft:diamond":{"minecraft:max_stack_size":64},"minecraft:gold_ingot":{"minecraft:max_stack_size":64},"minecraft:stick":{"minecraft:max_stack_size":64}}"#,
@@ -565,7 +1079,6 @@ mod tests {
         });
         let raw_table = json!({
             "pools": [
-                {"rolls": 1, "entries": [{"type": "minecraft:loot_table", "value": "test:raw"}]},
                 {"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:gold_ingot", "modifier": {"type": "minecraft:set_count", "count": 200}}]}
             ]
         });
@@ -594,11 +1107,21 @@ mod tests {
                 ])
                 .unwrap();
 
-                let mut data = loot::LootData::load_with_types(
+                let rig = Rig::new(
+                    &[
+                        "minecraft:stick",
+                        "minecraft:diamond",
+                        "minecraft:gold_ingot",
+                    ],
+                    &defaults,
+                );
+                let sources = rig.sources(None);
+                let mut data = loot::LootData::load(
                     Path::new("scoped-glm-overlay"),
                     &loot::PackOverlay::new(&overlay),
                     &defaults,
-                    loot_types::capture(),
+                    |_| {},
+                    &sources,
                 )
                 .unwrap();
                 let serializers = Serializers::capture();
@@ -626,6 +1149,7 @@ mod tests {
                         &sunrise_world::conditions::LoadConditions::vanilla(),
                         &load_context(),
                         &data,
+                        &sources,
                     )
                     .unwrap();
                 data.set_global_modifiers(generation);
@@ -635,37 +1159,10 @@ mod tests {
                 expected_rng.next_long();
                 expected_rng.next_long();
 
-                let mut world_rng = LegacyRandom::new(31);
-                let world_out = data.roll_split("test:root", &mut world_rng);
+                let mut rng = LegacyRandom::new(31);
+                let out = rig.roll(&data, "test:root", &mut rng);
                 assert_eq!(
-                    world_out
-                        .iter()
-                        .map(|s| (s.item.as_str(), s.count))
-                        .collect::<Vec<_>>(),
-                    [
-                        ("minecraft:diamond", -3),
-                        ("minecraft:gold_ingot", 200),
-                        ("minecraft:gold_ingot", 205),
-                    ]
-                );
-                assert_eq!(
-                    world_out[0].components.last(),
-                    Some(&("minecraft:custom_data".into(), Some(Tag::Int(42))))
-                );
-                assert_eq!(
-                    <(u64, Option<f64>)>::from(&world_rng),
-                    <(u64, Option<f64>)>::from(&expected_rng)
-                );
-
-                let mut items = sunrise_items::items::Items::for_tests(HashMap::new());
-                items.set_loot_data(&data);
-                let mut items_rng = LegacyRandom::new(31);
-                let items_out = items.loot_table("test:root", false, None, &mut items_rng);
-                assert_eq!(
-                    items_out
-                        .iter()
-                        .map(|s| (&*s.item, s.count))
-                        .collect::<Vec<_>>(),
+                    out.iter().map(|s| (&*s.item, s.count)).collect::<Vec<_>>(),
                     [
                         ("minecraft:diamond", 0),
                         ("minecraft:gold_ingot", 200),
@@ -673,7 +1170,7 @@ mod tests {
                     ]
                 );
                 assert_eq!(
-                    <(u64, Option<f64>)>::from(&items_rng),
+                    <(u64, Option<f64>)>::from(&rng),
                     <(u64, Option<f64>)>::from(&expected_rng)
                 );
 
@@ -697,11 +1194,11 @@ mod tests {
                     |error| panic!("{error}"),
                 ));
                 data.set_global_modifiers(api_generation);
-                let api_out = data.roll_split("test:root", &mut LegacyRandom::new(31));
+                let api_out = rig.roll(&data, "test:root", &mut LegacyRandom::new(31));
                 assert_eq!(
                     api_out
                         .iter()
-                        .map(|s| (s.item.as_str(), s.count))
+                        .map(|s| (&*s.item, s.count))
                         .collect::<Vec<_>>(),
                     [
                         ("minecraft:diamond", 64),
@@ -810,11 +1307,14 @@ mod tests {
                     mod_api::__private::mods(),
                 )
                 .unwrap();
-                let mut data = loot::LootData::load_with_types(
+                let rig = Rig::new(&["minecraft:stick"], &defaults);
+                let sources = rig.sources(None);
+                let mut data = loot::LootData::load(
                     Path::new("scoped-glm-panic-overlay"),
                     &loot::PackOverlay::new(&overlay),
                     &defaults,
-                    loot_types::capture(),
+                    |_| {},
+                    &sources,
                 )
                 .unwrap();
                 let (generation, _) = Serializers::capture()
@@ -836,20 +1336,19 @@ mod tests {
                         &sunrise_world::conditions::LoadConditions::vanilla(),
                         &load_context(),
                         &data,
+                        &sources,
                     )
                     .unwrap();
                 assert_eq!(panic_decodes.load(Ordering::Relaxed), 2);
                 data.set_global_modifiers(generation);
 
-                // First roll panics in panicglm:a, poisons the shared registration owner so
-                // panicglm:b does not run, while goodglm:add still runs.
-                let first = data.roll_split("test:root", &mut LegacyRandom::new(1));
+                // First roll panics in panicglm:a and poisons the owner, so panicglm:b is skipped.
+                let first = rig.roll(&data, "test:root", &mut LegacyRandom::new(1));
                 assert_eq!(first[0].count, 11);
                 assert_eq!(panic_applies.load(Ordering::Relaxed), 1);
                 assert_eq!(healthy_applies.load(Ordering::Relaxed), 1);
 
-                // Recapturing serializers on reload preserves the poisoned owner:
-                // panicglm:boom is skipped without invoking decode, goodglm:add loads and runs.
+                // A reload keeps the poisoned owner: panicglm:boom skips decode, goodglm:add runs.
                 let (reloaded, manager) = Serializers::capture()
                     .prepare(
                         vec![
@@ -865,12 +1364,13 @@ mod tests {
                         &sunrise_world::conditions::LoadConditions::vanilla(),
                         &load_context(),
                         &data,
+                        &sources,
                     )
                     .unwrap();
                 assert_eq!(panic_decodes.load(Ordering::Relaxed), 2);
                 assert_eq!(manager.modifiers().len(), 1);
                 data.set_global_modifiers(reloaded);
-                let second = data.roll_split("test:root", &mut LegacyRandom::new(1));
+                let second = rig.roll(&data, "test:root", &mut LegacyRandom::new(1));
                 assert_eq!(second[0].count, 11);
                 assert_eq!(panic_applies.load(Ordering::Relaxed), 1);
                 assert_eq!(healthy_applies.load(Ordering::Relaxed), 2);

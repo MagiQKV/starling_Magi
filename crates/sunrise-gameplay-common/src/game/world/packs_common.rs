@@ -17,7 +17,7 @@ pub fn reload_files(
     listener: &Identifier,
     converter: &FileToIdConverter,
 ) -> ReloadFiles {
-    let mut selected = std::collections::BTreeMap::new();
+    let mut selected = std::collections::BTreeMap::new(); // LOOKUP
     for pack in packs {
         for file in pack.list_under(top, &[converter.directory()]) {
             if let Some(id) = file
@@ -28,7 +28,8 @@ pub fn reload_files(
             }
         }
     }
-    let mut files = std::collections::BTreeMap::new();
+    let mut files = std::collections::BTreeMap::new(); // LOOKUP
+    // ORDER-FREE: sorted keys
     for (id, (pack, path)) in selected {
         // A file that vanishes or fails to read between listing and reading is one bad
         // entry, as vanilla's `scanDirectory` treats a parse failure: log it, skip it.

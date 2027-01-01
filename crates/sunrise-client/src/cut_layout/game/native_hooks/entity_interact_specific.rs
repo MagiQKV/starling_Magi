@@ -34,45 +34,48 @@ mod tests {
     #[ignore = "daily"]
     fn specific_click_keeps_location_and_stops_after_a_claim() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            for claim in [false, true] {
-                let seen = Arc::new(Mutex::new(Vec::new()));
-                let mods = vec![
-                    mod_api::ModEntry::new(
-                        "first",
-                        Box::new(Probe {
-                            name: "first",
-                            claim,
-                            seen: seen.clone(),
-                        }),
-                    ),
-                    mod_api::ModEntry::new(
-                        "second",
-                        Box::new(Probe {
-                            name: "second",
-                            claim: false,
-                            seen: seen.clone(),
-                        }),
-                    ),
-                ];
-                mod_platform::testing::with_mods(mods.into(), || {
-                    let mut claimed = false;
-                    let stack = ItemStack::new("minecraft:stick", 1);
-                    let at = [0.25, 1.5, -0.125];
-                    game.native_entity_interact_specific(
-                        7,
-                        "minecraft:cow",
-                        Some(&stack),
-                        at,
-                        &mut claimed,
-                    );
-                    assert_eq!(claimed, claim);
-                    let mut expected = vec![("first", at)];
-                    if !claim {
-                        expected.push(("second", at));
-                    }
-                    assert_eq!(*seen.lock().unwrap(), expected);
-                });
-            }
+            game.with_turn(|game, lp| {
+                for claim in [false, true] {
+                    let seen = Arc::new(Mutex::new(Vec::new()));
+                    let mods = vec![
+                        mod_api::ModEntry::new(
+                            "first",
+                            Box::new(Probe {
+                                name: "first",
+                                claim,
+                                seen: seen.clone(),
+                            }),
+                        ),
+                        mod_api::ModEntry::new(
+                            "second",
+                            Box::new(Probe {
+                                name: "second",
+                                claim: false,
+                                seen: seen.clone(),
+                            }),
+                        ),
+                    ];
+                    mod_platform::testing::with_mods(mods.into(), || {
+                        let mut claimed = false;
+                        let stack = ItemStack::new("minecraft:stick", 1);
+                        let at = [0.25, 1.5, -0.125];
+                        game.native_entity_interact_specific(
+                            lp,
+                            7,
+                            "minecraft:cow",
+                            Some(&stack),
+                            at,
+                            &mut claimed,
+                        );
+                        assert_eq!(claimed, claim);
+                        let mut expected = vec![("first", at)];
+                        if !claim {
+                            expected.push(("second", at));
+                        }
+                        assert_eq!(*seen.lock().unwrap(), expected);
+                    });
+                }
+            })
         });
     }
 }

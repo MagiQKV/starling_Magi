@@ -246,7 +246,9 @@ impl OverworldGenerator {
         source: Arc<ResolvedBiomeSource>,
         structures: bool,
     ) -> Result<Self, GeneratorError> {
-        let id = stem["generator"]["type"].as_str().unwrap_or_default();
+        let id = stem["generator"]["type"]
+            .as_str()
+            .ok_or_else(|| resource("chunk generator has no type"))?;
         match &stem["generator"]["settings"] {
             Value::String(name) if !data.settings.contains_key(name) => {
                 return Err(resource(format!(
@@ -1027,7 +1029,7 @@ mod tests {
             let pending: Vec<_> = chunk
                 .block_entities
                 .iter()
-                .map(|(pos, nbt)| (*pos, nbt.get(&"LootTable".into()).cloned()))
+                .map(|(pos, nbt)| (*pos, nbt.get_str("LootTable").cloned()))
                 .collect();
             assert_eq!(
                 pending,

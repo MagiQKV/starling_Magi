@@ -42,7 +42,7 @@ impl Ingredient {
         if order.len() == self.items.len() {
             return order;
         }
-        let seen: std::collections::HashSet<_> = order.iter().copied().collect();
+        let seen: crate::fast_hash::FxHashSet<_> = order.iter().copied().collect(); // LOOKUP
         let mut rest: Vec<_> = self
             .items
             .iter()

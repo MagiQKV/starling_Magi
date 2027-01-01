@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock, Weak},
 };
+use sunrise_core::fast_hash::FxHashMap;
 
 /// One file: its path inside the folder without `.json` (`a/b`, as an id has
 /// it), the file, and its bytes or the error reading it gave.
@@ -41,11 +42,10 @@ struct InFlight {
     result: Mutex<Option<Result<Arc<Folder>, (io::ErrorKind, String)>>>,
     ready: Condvar,
 }
-static IN_FLIGHT: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<InFlight>>>> =
-    OnceLock::new();
+static IN_FLIGHT: OnceLock<Mutex<FxHashMap<PathBuf, Arc<InFlight>>>> = OnceLock::new(); // LOOKUP
 
-fn in_flight() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<InFlight>>> {
-    IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+fn in_flight() -> &'static Mutex<FxHashMap<PathBuf, Arc<InFlight>>> {
+    IN_FLIGHT.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 fn find(open: &[(PathBuf, Weak<Folder>)], dir: &Path) -> Option<Arc<Folder>> {

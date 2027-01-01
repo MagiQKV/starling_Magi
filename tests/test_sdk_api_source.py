@@ -262,12 +262,14 @@ class CollectTests(unittest.TestCase):
     def tearDown(self):
         self.folder.cleanup()
 
-    def messages(self, build, generated, reads=("crates/api/src/lib.rs",), cfgs=()):
+    def messages(self, build, generated, reads=("crates/api/src/lib.rs",), cfgs=(), compiler_out=None):
         out = self.root / f"target/out-{build}"
         out.mkdir()
         (out / "gen.rs").write_text(generated)
         info = self.root / f"target/api-{build}0.d"
-        info.write_text(f"/t/libapi.rmeta: {' '.join(reads)} {out}/gen.rs\n")
+        compiler_out = compiler_out or out
+        info.write_text(f"/t/libapi.rmeta: {' '.join(reads)} {compiler_out}/gen.rs\n"
+                        f"\n# env-dep:OUT_DIR={compiler_out}\n")
         package_id = "path+file:///w/crates/api#0.1.0"
         return [
             {"reason": "build-script-executed", "package_id": package_id, "out_dir": str(out), "cfgs": list(cfgs),
@@ -291,6 +293,21 @@ class CollectTests(unittest.TestCase):
         files = self.collect(*(self.messages(build, "pub struct Hook;\n") for build in "abc"))
         self.assertEqual(files, {"crates/api/generated/gen.rs": b"pub struct Hook;\n",
                                  "crates/api/src/lib.rs": (self.root / "crates/api/src/lib.rs").read_bytes()})
+
+    def test_rustc_can_read_an_identical_copy_of_generated_output(self):
+        shared = self.root / "cache/out-dirs/shared"
+        shared.mkdir(parents=True)
+        generated = "pub struct Hook;\n"
+        (shared / "gen.rs").write_text(generated)
+        files = self.collect(*(self.messages(build, generated, compiler_out=shared) for build in "ab"))
+        self.assertEqual(files["crates/api/generated/gen.rs"], generated.encode())
+
+    def test_rustc_generated_output_with_different_contents_is_refused(self):
+        shared = self.root / "cache/out-dirs/shared"
+        shared.mkdir(parents=True)
+        (shared / "gen.rs").write_text("pub struct Other;\n")
+        self.assertEqual(self.refusal(self.messages("a", "pub struct Hook;\n", compiler_out=shared)),
+                         "E_SOURCE_OUTSIDE_CRATE")
 
     def test_generated_output_that_differs_between_builds_is_refused(self):
         self.assertEqual(self.refusal(self.messages("a", "pub struct Hook;\n"),
@@ -449,7 +466,7 @@ class RelocationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             info = Path(folder) / "x.d"
             info.write_text("/t/libx.rmeta: src/lib.rs src/my\\ file.rs /o/gen.rs\n\nsrc/lib.rs:\n")
-            self.assertEqual(api_source.dep_info(info), ["src/lib.rs", "src/my file.rs", "/o/gen.rs"])
+            self.assertEqual(api_source.dep_info(info), (["src/lib.rs", "src/my file.rs", "/o/gen.rs"], None))
 
 
 class LockTests(unittest.TestCase):
@@ -491,13 +508,14 @@ class BuiltinLibraryStagingTests(unittest.TestCase):
         staged, builtin_dirs = api_source.stage_builtin_libraries(
             metadata, workspace, by_name, game, workspace_root, commit
         )
-        self.assertIn("builtin/geckolib", builtin_dirs)
-        self.assertEqual(builtin_dirs["builtin/geckolib"], "extras/libraries/geckolib")
-        self.assertIn("builtin/geckolib/Cargo.toml", staged)
-        self.assertIn("builtin/geckolib/sunrise-mod.toml", staged)
-        self.assertIn("builtin/geckolib/src/lib.rs", staged)
-        cargo_text = staged["builtin/geckolib/Cargo.toml"].decode()
-        self.assertIn("../../crates/sunrise-mod-api", cargo_text)
+        # Whichever built-in libraries exist (none once the registry carries them all) are staged whole.
+        self.assertNotIn("builtin/geckolib", builtin_dirs)
+        for dst_dir, src_dir in builtin_dirs.items():
+            self.assertTrue(src_dir.startswith("extras/"))
+            self.assertIn(f"{dst_dir}/Cargo.toml", staged)
+            self.assertIn(f"{dst_dir}/sunrise-mod.toml", staged)
+            self.assertIn(f"{dst_dir}/src/lib.rs", staged)
+            self.assertIn("../../crates/sunrise-mod-api", staged[f"{dst_dir}/Cargo.toml"].decode())
         tracked = set(
             filter(
                 None,

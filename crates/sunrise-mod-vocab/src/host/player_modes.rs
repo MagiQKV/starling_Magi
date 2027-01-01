@@ -29,7 +29,7 @@ pub trait PlayerModesBackend {
     /// Side: both.
     /// `ServerPlayerGameMode.getGameModeForPlayer` on a server; `AbstractClientPlayer.gameMode`
     /// (the entity's resolved `PlayerInfo`) on a client. Paper `HumanEntity#getGameMode`.
-    /// None for stale, offline or unavailable players (including displaced outer players), and on
+    /// None for stale, offline or unavailable players (including suspended players), and on
     /// a client before `ADD_PLAYER` resolves the entity's `PlayerInfo`. Distinct from
     /// `player_abilities`, which reads `LocalPlayer.abilities`.
     fn player_game_mode(&self, player: PlayerRef) -> Option<GameMode>;
@@ -70,7 +70,7 @@ pub trait PlayerModesBackendMut {
     /// player's game mode changes (`GameType.updatePlayerAbilities`), and are
     /// saved with the player. The two speed values are stored as supplied, like
     /// `Abilities.setFlyingSpeed` and `setWalkingSpeed`. Returns false for a stale,
-    /// unavailable or displaced outer player.
+    /// unavailable or suspended player.
     fn player_set_abilities(&mut self, player: PlayerRef, abilities: PlayerAbilities) -> bool;
     /// Side: server.
     /// Changes a player's game mode as `ServerPlayer.setGameMode` and

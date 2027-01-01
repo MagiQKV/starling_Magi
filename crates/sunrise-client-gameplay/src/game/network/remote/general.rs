@@ -6,13 +6,25 @@ pub mod tests {
     #[cfg(test)]
     use crate::game::client_side::remote_client::general::tick_remote_general;
 
-    #[cfg(test)]
-    use sunrise_gameplay_common::game::remote::Lerp;
-
     use indexmap::IndexMap;
 
     #[cfg(test)]
-    use std::collections::HashMap;
+    use crate::game::client_side::replicas::{LivePose, ReplicaRegistry, ReplicaSerials};
+
+    #[cfg(test)]
+    use mod_api::EntityId;
+
+    #[cfg(test)]
+    use sunrise_core::{LevelKey, geometry::Vec3};
+
+    #[cfg(test)]
+    use sunrise_world::{linear_interpolation::LinearInterpolation, stepped_interpolation::PosRot};
+
+    #[cfg(test)]
+    use sunrise_sim::{
+        lan::view_transition::{RoleBinding, ViewEpoch, ViewRole},
+        store::key::EntityKey,
+    };
 
     #[cfg(test)]
     #[test]
@@ -25,17 +37,30 @@ pub mod tests {
             mod_api::EntityRenderAttachments::default(),
         );
         let mut rows = IndexMap::from([(5, row)]);
-        let mut lerps = HashMap::from([(
-            5,
-            Lerp {
-                target: [3.0, 70.0, 0.0],
-                rotation: Some((90.0, 30.0)),
-                steps: 3,
+        let mut serials = ReplicaSerials::default();
+        let mut replicas = ReplicaRegistry::new(RoleBinding {
+            role: ViewRole::Active,
+            epoch: ViewEpoch::new(1),
+            level: LevelKey::OVERWORLD,
+        });
+        let key = EntityKey::from_parts(0, 1);
+        replicas.attach(&mut serials, EntityId::from_wire(5).unwrap(), key);
+        let mut pose = LivePose::new(Vec3::new(0.0, 70.0, 0.0), 0.0, 0.0);
+        let mut linear = LinearInterpolation::default();
+        linear.interpolate_to(
+            PosRot {
+                position: [0.0, 70.0, 0.0],
+                yaw: 0.0,
+                pitch: 0.0,
             },
-        )]);
+            Some([3.0, 70.0, 0.0]),
+            Some((90.0, 30.0)),
+        );
+        pose.linear = Some(linear);
+        replicas.set_live_pose(key, pose);
         let mut seen = Vec::new();
         for _ in 0..4 {
-            tick_remote_general(&mut rows, &mut lerps);
+            tick_remote_general(&mut rows, &mut replicas);
             let r = &rows[&5];
             seen.push((r.previous[0], r.position[0], r.rotation, r.age));
         }

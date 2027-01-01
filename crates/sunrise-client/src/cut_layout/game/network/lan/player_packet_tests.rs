@@ -11,7 +11,9 @@ use sunrise_core::{
     nbt::{self, Tag},
 };
 use sunrise_gameplay_common::game::GameGameExt1;
+use sunrise_gameplay_common::game::commands_common::Target;
 use sunrise_gameplay_common::game::lan_common::LanSettings;
+use sunrise_gameplay_common::game::side_ops::player::PlayerSideGameExt as _;
 use sunrise_level::chunk::Chunk;
 use sunrise_protocol::packets::play;
 use sunrise_protocol::packets::play::Clientbound as C;
@@ -22,7 +24,7 @@ use sunrise_protocol::{
 use sunrise_sim::lan::NetConfig;
 use sunrise_sim::lan::hub::HubConfig;
 use sunrise_sim::lan::{
-    Joined, Out, PlayerSender,
+    GuestRead, Joined, Out, PlayerSender,
     guest::{Guest, InboxItem},
 };
 use {
@@ -40,13 +42,26 @@ fn witness(rows: &mut Map<String, Value>, name: &str, actual: Value, expected: V
 
 fn join(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     conn: u32,
     loaded: bool,
 ) -> mpsc::Receiver<Out> {
     let (tx, rx) = mpsc::channel();
     let id = 1000 + conn as i32;
     game.server.next_entity = game.server.next_entity.max(id as u32 + 1);
+    let key = sunrise_sim::lan::PlayerSlab::allocate(
+        &mut game.server.players,
+        sunrise_sim::lan::ActorIdentity {
+            conn,
+            uuid: u128::from(conn),
+            entity_id: id,
+            fake: false,
+            name: format!("PacketPlayer{conn}").into(),
+        },
+    )
+    .unwrap();
     let mut guest = Guest::new(
+        key,
         Joined {
             conn,
             uuid: u128::from(conn),
@@ -63,24 +78,35 @@ fn join(
         START,
         2,
     );
-    guest.dimension = game.dim.id().to_owned();
+    guest.dimension = lp.common.lv.dim().id().to_owned();
     guest.placed = true;
     guest.loaded = loaded;
     guest.load_timeout = if loaded { 0 } else { 60 };
-    (guest.yaw, guest.pitch) = (17.0, -12.0);
-    game.server.lan.as_mut().unwrap().hub.guests.push(guest);
-    game.reset_entity_residency();
+    {
+        let mut body = game.server.players.get_mut(key).unwrap().body_parts();
+        body.seed(START);
+        (*body.yaw, *body.pitch) = (17.0, -12.0);
+    }
+    let server = &mut game.server;
+    server
+        .lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .guests
+        .push(guest, &mut server.players);
     rx
 }
 
 fn packet_tick(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     conn: u32,
     packets: impl IntoIterator<Item = S>,
 ) {
-    let back = game.dim;
-    let level = Dim::from_id(&guest(game, conn).dimension);
-    game.enter_level(level).unwrap();
+    let back = lp.common.lv.dim();
+    let level = Dim::try_from_id(&guest(game, conn).dimension).expect("a published level");
+    game.set_root_dim(lp, level).unwrap();
     game.server
         .lan
         .as_mut()
@@ -95,27 +121,53 @@ fn packet_tick(
             }));
         });
     game.server.level_pass = Default::default();
-    game.tick_lan_packets();
+    game.tick_lan_ingress(lp);
     assert_eq!(
-        game.dim, level,
+        lp.common.lv.dim(),
+        level,
         "packet pass did not restore its source level"
     );
     guest(game, conn).sender.flush();
-    game.enter_level(back).unwrap();
+    game.set_root_dim(lp, back).unwrap();
 }
 
 fn guest<'a>(game: &'a sunrise_gameplay::game::ServerGame<'_>, conn: u32) -> &'a Guest {
     game.server.lan.as_ref().unwrap().hub.guest(conn).unwrap()
 }
 
-fn pose(guest: &Guest) -> Value {
-    let [x, y, z] = guest.position.map(f64::to_bits);
+fn read<'a>(game: &'a sunrise_gameplay::game::ServerGame<'_>, conn: u32) -> GuestRead<'a> {
+    let host = game.server.lan.as_ref().unwrap();
+    host.hub.guest_read(conn, &game.server.players).unwrap()
+}
+
+fn parts<'a>(
+    game: &'a mut sunrise_gameplay::game::ServerGame<'_>,
+    conn: u32,
+) -> sunrise_sim::lan::BodyParts<'a> {
+    let key = guest(game, conn).player;
+    game.server.players.get_mut(key).unwrap().body_parts()
+}
+
+fn place(game: &mut sunrise_gameplay::game::ServerGame<'_>, conn: u32, at: [f64; 3]) {
+    let key = guest(game, conn).player;
+    let host = game.server.lan.as_mut().unwrap();
+    let mut body = game.server.players.get_mut(key).unwrap().body_parts();
+    host.hub.update_guest(conn, |g| g.place(&mut body, at));
+}
+
+fn look(game: &mut sunrise_gameplay::game::ServerGame<'_>, conn: u32, yaw: f32, pitch: f32) {
+    let body = parts(game, conn);
+    (*body.yaw, *body.pitch) = (yaw, pitch);
+}
+
+fn pose(guest: GuestRead<'_>) -> Value {
+    let [x, y, z] = guest.body.body.position().map(f64::to_bits);
     json!([
         x,
         y,
         z,
-        guest.yaw.to_bits() as i32,
-        guest.pitch.to_bits() as i32
+        guest.body.yaw.to_bits() as i32,
+        guest.body.pitch.to_bits() as i32
     ])
 }
 
@@ -134,17 +186,21 @@ fn receive(rx: &mpsc::Receiver<Out>) -> Vec<C> {
         .collect()
 }
 
-fn credits(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<String, Value>) {
-    game.enter_level(Dim::End).unwrap();
-    game.server
+fn credits(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    rows: &mut Map<String, Value>,
+) {
+    game.set_root_dim(lp, Dim::End).unwrap();
+    lp.lv
         .streaming
-        .insert_remote(&mut game.common.world, Chunk::empty(0, 0));
+        .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
     assert!(
-        game.set_state_named([0, 100, 0], "minecraft:end_portal", &[])
+        game.set_state_named(lp, [0, 100, 0], "minecraft:end_portal", &[])
             .unwrap()
     );
-    let rx = join(game, 7, true);
-    game.handle_server_portal(7);
+    let rx = join(game, lp, 7, true);
+    game.handle_server_portal(lp, 7);
     assert!(
         receive(&rx)
             .iter()
@@ -158,6 +214,7 @@ fn credits(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Str
         .update_guest(7, |g| g.last_action_tick = 0);
     packet_tick(
         game,
+        lp,
         7,
         [S::MovePlayerPosRot(play::MovePlayerPosRot {
             x: 0.75,
@@ -168,7 +225,7 @@ fn credits(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Str
             flags: 1,
         })],
     );
-    rows.insert("141/credits_pose".into(), pose(guest(game, 7)));
+    rows.insert("141/credits_pose".into(), pose(read(game, 7)));
     witness(
         rows,
         "141/credits_idle_credit",
@@ -181,6 +238,7 @@ fn credits(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Str
     );
     packet_tick(
         game,
+        lp,
         7,
         [S::MovePlayerPos(play::MovePlayerPos {
             x: 0.75,
@@ -194,10 +252,11 @@ fn credits(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Str
         json!(rx.try_iter().any(|p| matches!(p, Out::Disconnect(_)))),
     );
 
-    let rx = join(game, 8, true);
-    game.handle_server_portal(8);
+    let rx = join(game, lp, 8, true);
+    game.handle_server_portal(lp, 8);
     packet_tick(
         game,
+        lp,
         8,
         [S::MovePlayerRot(play::MovePlayerRot {
             yaw: f32::NAN,
@@ -209,10 +268,11 @@ fn credits(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Str
         "141/invalid_rotation".into(),
         json!(rx.try_iter().any(|p| matches!(p, Out::Disconnect(_)))),
     );
-    game.enter_level(Dim::Overworld).unwrap();
-    let _rx = join(game, 9, true);
+    game.set_root_dim(lp, Dim::Overworld).unwrap();
+    let _rx = join(game, lp, 9, true);
     packet_tick(
         game,
+        lp,
         9,
         [S::MovePlayerPos(play::MovePlayerPos {
             x: 0.75,
@@ -229,7 +289,11 @@ fn credits(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Str
     );
 }
 
-fn use_item(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<String, Value>) {
+fn use_item(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    rows: &mut Map<String, Value>,
+) {
     for kind in ["empty", "disabled", "survival", "spectator"] {
         game.server
             .lan
@@ -237,19 +301,34 @@ fn use_item(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<St
             .unwrap()
             .hub
             .update_guest(VIEWER, |g| {
-                (g.yaw, g.pitch) = (17.0, -12.0);
                 g.last_action_tick = 0;
                 g.ack_up_to.set(-1);
-                g.game_mode = if kind == "spectator" { 3 } else { 0 };
-                g.offhand = (kind != "empty")
-                    .then(|| sunrise_items::items::ItemStack::new("minecraft:snowball", 3));
             });
+        set_mode(
+            game,
+            VIEWER,
+            if kind == "spectator" {
+                sunrise_core::game_mode::GameMode::Spectator
+            } else {
+                sunrise_core::game_mode::GameMode::Survival
+            },
+        );
+        look(game, VIEWER, 17.0, -12.0);
+        let host = game.server.lan.as_ref().unwrap();
+        game.server
+            .players
+            .by_conn_mut(host, VIEWER)
+            .unwrap()
+            .common
+            .offhand = (kind != "empty")
+            .then(|| sunrise_items::items::ItemStack::new("minecraft:snowball", 3));
         let saved = game.level.enabled_features.clone();
         if kind == "disabled" {
             game.level.enabled_features = Vec::<String>::new().into();
         }
         packet_tick(
             game,
+            lp,
             VIEWER,
             [S::UseItem(play::UseItem {
                 hand: 1,
@@ -258,25 +337,43 @@ fn use_item(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<St
                 pitch: -485.0,
             })],
         );
-        let g = guest(game, VIEWER);
+        let g = read(game, VIEWER);
+        let offhand = &game
+            .server
+            .players
+            .by_conn(game.server.lan.as_ref().unwrap(), VIEWER);
         rows.insert(
             format!("142/{kind}"),
             json!([
-                g.yaw.to_bits() as i32,
-                g.pitch.to_bits() as i32,
-                g.offhand.as_ref().map_or(0, |s| s.count),
+                g.body.yaw.to_bits() as i32,
+                g.body.pitch.to_bits() as i32,
+                offhand
+                    .unwrap()
+                    .common
+                    .offhand
+                    .as_ref()
+                    .map_or(0, |s| s.count),
                 g.ack_up_to.get(),
                 i32::from(g.last_action_tick != 0)
             ]),
         );
         game.level.enabled_features = saved;
     }
+    set_mode(game, VIEWER, sunrise_core::game_mode::GameMode::Survival);
+}
+
+fn set_mode(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    conn: u32,
+    mode: sunrise_core::game_mode::GameMode,
+) {
+    let host = game.server.lan.as_ref().unwrap();
     game.server
-        .lan
-        .as_mut()
+        .players
+        .by_conn_mut(host, conn)
         .unwrap()
-        .hub
-        .update_guest(VIEWER, |g| g.game_mode = 0);
+        .mode_parts()
+        .set_mode(mode);
 }
 
 fn input(shift: bool) -> S {
@@ -285,7 +382,11 @@ fn input(shift: bool) -> S {
     })
 }
 
-fn interact(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<String, Value>) {
+fn interact(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    rows: &mut Map<String, Value>,
+) {
     let interact = |id, secondary| {
         S::Interact(play::Interact {
             id,
@@ -295,48 +396,57 @@ fn interact(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<St
         })
     };
     for shift in [true, false] {
-        packet_tick(game, VIEWER, [input(!shift), interact(-1, shift)]);
+        packet_tick(game, lp, VIEWER, [input(!shift), interact(-1, shift)]);
         rows.insert(
             format!("143/missing_{shift}"),
-            json!(guest(game, VIEWER).sneaking),
+            json!(read(game, VIEWER).body.presence.sneaking),
         );
     }
     for (conn, shift) in [(3, true), (4, false)] {
-        let _out = join(game, conn, true);
-        assert!(game.as_console(|g| g.run_command("summon oak_boat 1.5 100 0.5")));
-        let boat = game.entities.boats.last().unwrap().core.id;
+        let _out = join(game, lp, conn, true);
+        assert!(game.as_console(lp, |g, lp| g.run_command(lp, "summon oak_boat 1.5 100 0.5")));
+        let boat = last_boat(lp);
         packet_tick(
             game,
+            lp,
             conn,
             [input(!shift), interact(boat as i32, shift), input(!shift)],
         );
         rows.insert(
             format!("143/boat_{shift}"),
-            json!(guest(game, conn).vehicle == Some(boat)),
+            json!(game.side_guest_vehicle(lp, conn) == Some(boat)),
         );
         if !shift {
-            rows.insert("143/next_input".into(), json!(guest(game, conn).sneaking));
+            rows.insert(
+                "143/next_input".into(),
+                json!(read(game, conn).body.presence.sneaking),
+            );
         }
     }
 }
 
+fn last_boat(lp: &sunrise_gameplay::game::server_side::ServerTurn) -> u32 {
+    let store = &lp.common.lv.store;
+    let boats = &lp.common.lv.bodies.boats;
+    let ids = boats.iter().filter_map(|(key, _)| store.base(key));
+    ids.map(|base| base.id.get()).max().unwrap()
+}
+
 fn spectate(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     rx: &mpsc::Receiver<Out>,
     rows: &mut Map<String, Value>,
 ) {
     let shoot = |uuid| S::TeleportToEntity(play::TeleportToEntity { uuid });
-    let _peer = join(game, 2, true);
-    let host = game.server.lan.as_mut().unwrap();
-    host.hub.update_guest(VIEWER, |g| g.game_mode = 3);
-    host.hub.update_guest(2, |g| {
-        g.place([10.5, 104.0, 7.5]);
-        (g.yaw, g.pitch) = (-35.0, 20.0);
-    });
-    packet_tick(game, VIEWER, [shoot(2)]);
-    rows.insert("144/player".into(), pose(guest(game, VIEWER)));
+    let _peer = join(game, lp, 2, true);
+    set_mode(game, VIEWER, sunrise_core::game_mode::GameMode::Spectator);
+    place(game, 2, [10.5, 104.0, 7.5]);
+    look(game, 2, -35.0, 20.0);
+    packet_tick(game, lp, VIEWER, [shoot(2)]);
+    rows.insert("144/player".into(), pose(read(game, VIEWER)));
     receive(rx);
-    packet_tick(game, VIEWER, [shoot((1u128 << 64) | 1)]);
+    packet_tick(game, lp, VIEWER, [shoot((1u128 << 64) | 1)]);
     rows.insert(
         "144/missing".into(),
         json!(
@@ -346,33 +456,26 @@ fn spectate(
                 .count()
         ),
     );
-    assert!(game.as_console(|g| g.run_command("summon oak_boat 2.5 100 3.5")));
-    let boat = game.entities.boats.last().unwrap().core.id;
+    assert!(game.as_console(lp, |g, lp| g.run_command(lp, "summon oak_boat 2.5 100 3.5")));
+    let boat = last_boat(lp);
     for active in [false, true] {
         let i = game.guest_index(VIEWER).unwrap();
         if active {
-            game.guest_set_camera(i, Some(boat as i32));
-            assert!(guest(game, VIEWER).watching);
+            game.guest_set_camera(lp, i, Some(boat as i32));
+            assert!(read(game, VIEWER).body.presence.watching);
         }
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .update_guest(VIEWER, |g| {
-                g.place(START);
-                g.vehicle = Some(boat);
-            });
-        game.as_guest(VIEWER, |g| {
-            let body = g.player.as_mut().unwrap();
+        place(game, VIEWER, START);
+        assert!(game.start_riding_target(lp, Target::Guest(VIEWER), Target::Boat(boat), true));
+        game.as_player(lp, VIEWER, |_g, lp| {
+            let body = lp.common.pl.player.as_mut().unwrap();
             body.fall_distance = 7.25;
             body.velocity = Vec3::new(0.125, -0.25, 0.5);
         });
         guest(game, VIEWER).sender.flush();
         receive(rx);
-        packet_tick(game, VIEWER, [shoot(2)]);
-        let viewer = guest(game, VIEWER);
-        let body = viewer.motion.as_ref().unwrap();
+        packet_tick(game, lp, VIEWER, [shoot(2)]);
+        let viewer = read(game, VIEWER);
+        let body = viewer.body.body.motion().unwrap();
         let packets: Vec<_> = receive(rx)
             .iter()
             .filter_map(|p| match p {
@@ -394,11 +497,12 @@ fn spectate(
             &format!("144/same_level_{active}"),
             json!([
                 packets,
-                viewer.vehicle.is_none(),
-                !viewer.watching && !game.server.cmds.0.guest_cameras.contains_key(&VIEWER),
+                game.side_guest_vehicle(lp, VIEWER).is_none(),
+                !viewer.body.presence.watching
+                    && !game.server.cmds.0.guest_cameras.contains_key(&VIEWER),
                 body.fall_distance.to_bits() as i64,
                 vector_bits(body.velocity),
-                viewer.first_good == viewer.position,
+                viewer.first_good == viewer.body.body.position(),
             ]),
             json!([
                 expected_packets,
@@ -414,14 +518,15 @@ fn spectate(
         (90u128, Dim::Overworld, "overworld", 6.25),
         (10, Dim::Nether, "the_nether", 8.25),
     ] {
-        let from = game.dim;
-        game.enter_level(dim).unwrap();
-        assert!(game.as_console(|g| g.run_command(&format!(
-            "summon armor_stand {x} 101 2.75 {{UUID:[I;0,0,0,{word}],Rotation:[63f,0f]}}"
-        ))));
-        game.enter_level(from).unwrap();
-        packet_tick(game, VIEWER, [shoot(word)]);
-        let viewer = guest(game, VIEWER);
+        let from = lp.common.lv.dim();
+        game.set_root_dim(lp, dim).unwrap();
+        assert!(game.as_console(lp, |g, lp| g.run_command(
+            lp,
+            &format!("summon armor_stand {x} 101 2.75 {{UUID:[I;0,0,0,{word}],Rotation:[63f,0f]}}")
+        )));
+        game.set_root_dim(lp, from).unwrap();
+        packet_tick(game, lp, VIEWER, [shoot(word)]);
+        let viewer = read(game, VIEWER);
         rows.insert(format!("144/stand_{name}"), pose(viewer));
         rows.insert(
             format!("144/level_{name}"),
@@ -442,12 +547,12 @@ fn spectate(
             "summon item_frame 7.5 100.5 3.5 {UUID:[I;0,0,0,12],block_pos:[I;7,100,3],Facing:1b,Fixed:1b}",
         ),
     ] {
-        let from = game.dim;
-        game.enter_level(dim).unwrap();
-        assert!(game.as_console(|g| g.run_command(command)));
-        game.enter_level(from).unwrap();
-        packet_tick(game, VIEWER, [shoot(word)]);
-        rows.insert(format!("144/{name}"), pose(guest(game, VIEWER)));
+        let from = lp.common.lv.dim();
+        game.set_root_dim(lp, dim).unwrap();
+        assert!(game.as_console(lp, |g, lp| g.run_command(lp, command)));
+        game.set_root_dim(lp, from).unwrap();
+        packet_tick(game, lp, VIEWER, [shoot(word)]);
+        rows.insert(format!("144/{name}"), pose(read(game, VIEWER)));
     }
 
     receive(rx);
@@ -461,10 +566,10 @@ fn spectate(
             event: &mut mod_api::PlayerChangedDimensionEvent<'_>,
         ) {
             let player = host.players().acting_player().unwrap();
-            let entity = player.entity();
+            let entity = player.body(host).unwrap().entity();
             let level = entity.level(host).unwrap();
-            let in_place = level.in_place(host);
             let dim = level.dimension().id(host).unwrap().to_owned();
+            let in_place = dim == host.dimension();
             let pos = entity.position(host).unwrap();
             self.0.lock().unwrap().push((
                 event.from.to_owned(),
@@ -499,7 +604,7 @@ fn spectate(
         )]
         .into();
         mod_api::testing::engine_platform::with_mods(mods, || {
-            packet_tick(game, VIEWER, [shoot(10), shoot(target)]);
+            packet_tick(game, lp, VIEWER, [shoot(10), shoot(target)]);
         });
         if name == "mixed_return" {
             assert_eq!(
@@ -553,7 +658,7 @@ fn spectate(
                 transitions,
                 corrections,
                 guest(game, VIEWER).dimension,
-                pose(guest(game, VIEWER))
+                pose(read(game, VIEWER))
             ]),
             json!([
                 expected_levels,
@@ -584,7 +689,7 @@ fn vehicle_packet() -> S {
     })
 }
 
-fn correction_sample(packets: &[C], guest: &Guest) -> Value {
+fn correction_sample(packets: &[C], guest: GuestRead<'_>) -> Value {
     let corrections: Vec<_> = packets
         .iter()
         .filter_map(|p| match p {
@@ -599,26 +704,30 @@ fn correction_sample(packets: &[C], guest: &Guest) -> Value {
         .collect();
     json!([
         corrections,
-        guest.yaw.to_bits() as i32,
-        guest.pitch.to_bits() as i32,
+        guest.body.yaw.to_bits() as i32,
+        guest.body.pitch.to_bits() as i32,
         guest.awaiting_teleport.map(|(id, _)| id),
     ])
 }
 
-fn resend(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<String, Value>) {
+fn resend(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    rows: &mut Map<String, Value>,
+) {
     for (n, route) in ["vehicle", "player", "loading_vehicle", "loading_player"]
         .into_iter()
         .enumerate()
     {
         let conn = 20 + n as u32;
-        let rx = join(game, conn, !route.starts_with("loading_"));
+        let rx = join(game, lp, conn, !route.starts_with("loading_"));
         let i = game.guest_index(conn).unwrap();
         game.server
             .lan
             .as_mut()
             .unwrap()
             .hub
-            .teleport(i, Some(START));
+            .teleport(i, Some(START), &mut game.server.players);
         for elapsed in 1..=22 {
             let mut packet = None;
             if elapsed >= 19 {
@@ -633,7 +742,7 @@ fn resend(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Stri
                 });
             }
             receive(&rx);
-            packet_tick(game, conn, packet);
+            packet_tick(game, lp, conn, packet);
             let packets = receive(&rx);
             if elapsed >= 19 {
                 let angles = |yaw: f32, pitch: f32| (yaw.to_bits() as i32, pitch.to_bits() as i32);
@@ -652,7 +761,7 @@ fn resend(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Stri
                 witness(
                     rows,
                     &format!("145/{route}_{elapsed}"),
-                    correction_sample(&packets, guest(game, conn)),
+                    correction_sample(&packets, read(game, conn)),
                     json!([sent, yaw, pitch, if resends { 2 } else { 1 }]),
                 );
             }
@@ -663,15 +772,15 @@ fn resend(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Stri
         (25, "status"),
         (26, "position"),
     ] {
-        let rx = join(game, conn, true);
+        let rx = join(game, lp, conn, true);
         let yaw: f32 = if conn == 24 { 17.0 } else { 270.0 };
         let pitch = -12.0_f32;
         let i = game.guest_index(conn).unwrap();
+        *parts(game, conn).yaw = yaw;
         let hub = &mut game.server.lan.as_mut().unwrap().hub;
-        hub.guests.update(i, |g| g.yaw = yaw);
-        hub.teleport(i, Some(START));
+        hub.teleport(i, Some(START), &mut game.server.players);
         for _ in 0..20 {
-            packet_tick(game, conn, []);
+            packet_tick(game, lp, conn, []);
         }
         receive(&rx);
         let packets = match kind {
@@ -694,12 +803,12 @@ fn resend(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Stri
                 flags: 1,
             })],
         };
-        packet_tick(game, conn, packets);
+        packet_tick(game, lp, conn, packets);
         let now = if conn == 24 { yaw } else { -90.0 };
         witness(
             rows,
             &format!("145/{kind}"),
-            correction_sample(&receive(&rx), guest(game, conn)),
+            correction_sample(&receive(&rx), read(game, conn)),
             json!([
                 [[2, yaw.to_bits() as i32, pitch.to_bits() as i32, [0, 0, 0]]],
                 now.to_bits() as i32,
@@ -712,42 +821,57 @@ fn resend(game: &mut sunrise_gameplay::game::ServerGame<'_>, rows: &mut Map<Stri
 
 fn crystal_round_trip(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     rows: &mut Map<String, Value>,
 ) {
     let key = (1, 0);
-    game.server
+    lp.lv
         .streaming
-        .insert_remote(&mut game.common.world, Chunk::empty(key.0, key.1));
+        .insert_remote(&mut lp.common.lv.world, Chunk::empty(key.0, key.1));
     let tag = nbt::parse_snbt(
         r#"{id:"minecraft:end_crystal",UUID:[I;0,0,0,130],Pos:[18.5d,100d,0.5d],Rotation:[-132.25f,31.5f],Invulnerable:1b,beam_target:[I;0,128,0],Fire:120s,data:{marker:42}}"#,
     ).unwrap().0;
-    game.spawn_loaded_entity(key, tag, None);
-    let crystal = game.entities.crystals.last_mut().unwrap();
-    let id = crystal.id;
+    game.spawn_loaded_entity(lp, key, tag);
+    let crystal_key = lp
+        .common
+        .lv
+        .bodies
+        .crystals
+        .iter()
+        .map(|(key, _)| key)
+        .last()
+        .unwrap();
+    let id = lp.common.lv.store.base(crystal_key).unwrap().id.get();
     let rotation = [-132.25_f32, 31.5].map(|angle| angle.to_bits() as i32);
     witness(
         rows,
         "146/loaded_crystal",
         json!([
-            game.target_rotation(sunrise_gameplay::game::commands::Target::Crystal(id))
+            game.target_rotation(lp, sunrise_gameplay::game::commands::Target::Crystal(id))
                 .map(|angle| angle.to_bits() as i32),
-            game.entities.crystals.last().unwrap().invulnerable,
-            game.entities.crystals.last().unwrap().beam,
-            game.entities.crystals.last().unwrap().fire,
+            lp.common
+                .lv
+                .bodies
+                .crystals
+                .get(crystal_key)
+                .unwrap()
+                .invulnerable,
+            lp.common.lv.bodies.crystals.get(crystal_key).unwrap().beam,
+            lp.common.lv.bodies.crystals.get(crystal_key).unwrap().fire,
         ]),
         json!([rotation, true, [0, 128, 0], 120]),
     );
     let moved_pos = Vec3::new(20.5, 102.0, 2.5);
-    let crystal = game.entities.crystals.last_mut().unwrap();
+    let crystal = lp.common.lv.bodies.crystals.get_mut(crystal_key).unwrap();
     crystal.position = moved_pos;
     crystal.invulnerable = false;
     crystal.beam = None;
-    game.clear_crystal_fire();
+    game.clear_crystal_fire(lp);
     let (_, tags) = game
-        .entity_chunks(&HashSet::from([key]), true)
+        .entity_chunks(lp, &HashSet::from([key]), true)
         .pop()
         .unwrap();
-    assert!(game.entities.crystals.iter().all(|c| c.id != id));
+    assert!(!lp.common.lv.bodies.crystals.contains(crystal_key));
     let tag = tags
         .into_iter()
         .find(|tag| sunrise_sim::entity_nbt::kind(tag).as_deref() == Some("minecraft:end_crystal"))
@@ -762,11 +886,24 @@ fn crystal_round_trip(
     );
     let binary = nbt::write_network(&tag, nbt::Limits::default()).unwrap();
     let (saved, _) = nbt::read_network(&binary, nbt::Limits::default()).unwrap();
-    game.spawn_loaded_entity(key, saved, None);
-    let c = game.entities.crystals.last().unwrap();
-    assert_eq!(c.position, moved_pos);
+    game.spawn_loaded_entity(lp, key, saved);
+    let crystal_key = lp
+        .common
+        .lv
+        .bodies
+        .crystals
+        .iter()
+        .map(|(key, _)| key)
+        .last()
+        .unwrap();
+    let c = lp.common.lv.bodies.crystals.get(crystal_key).unwrap();
+    let id = lp.common.lv.store.base(crystal_key).unwrap().id.get();
     assert_eq!(
-        game.crystal_nbt(c)
+        lp.common.lv.store.base(crystal_key).unwrap().position(),
+        moved_pos
+    );
+    assert_eq!(
+        game.crystal_nbt(lp, c)
             .get("data")
             .and_then(|d| d.get("marker")),
         Some(&Tag::Int(42)),
@@ -776,7 +913,7 @@ fn crystal_round_trip(
         rows,
         "146/reloaded_crystal",
         json!([
-            game.target_rotation(sunrise_gameplay::game::commands::Target::Crystal(c.id))
+            game.target_rotation(lp, sunrise_gameplay::game::commands::Target::Crystal(id))
                 .map(|angle| angle.to_bits() as i32),
             c.invulnerable,
             c.beam,
@@ -815,57 +952,59 @@ fn run_witness() {
         tests::fixture_root(),
         ExecutionRole::DedicatedServer,
         |game| {
-            game.options.dedicated = Some(Vec::new());
-            game.build_registries();
-            let levels = game.server.level_shapes.clone();
-            let level_seeds = game.server.levels.0.runtime.seeds();
-            game.lan_host(
-                LanSettings {
-                    port: 0,
-                    guest_commands: true,
-                    force_game_mode: false,
-                },
-                NetConfig {
-                    listen: false,
-                    announce: false,
-                    lod_distance: 0,
-                    ..NetConfig::lan(0, String::new(), 16)
-                },
-                HubConfig {
-                    default_game_mode: 0,
-                    guest_commands: true,
-                    force_game_mode: false,
-                    hardcore: false,
-                    view_distance: 2,
-                    simulation_distance: 2,
-                    dimension: Dim::Overworld.id().to_owned(),
-                    allow_flight: true,
-                    seed: 0,
-                    max_players: 16,
-                    integrated: false,
-                    levels,
-                    level_seeds,
-                },
-            )
-            .unwrap();
-            game.server
-                .streaming
-                .insert_remote(&mut game.common.world, Chunk::empty(0, 0));
-            let rx = join(game, VIEWER, true);
-            let mut rows = Map::new();
-            credits(game, &mut rows);
-            use_item(game, &mut rows);
-            interact(game, &mut rows);
-            spectate(game, &rx, &mut rows);
-            resend(game, &mut rows);
-            crystal_round_trip(game, &mut rows);
-            assert_eq!(rows["141/repeated_position"], true);
-            assert_eq!(rows["141/invalid_rotation"], true);
-            assert_eq!(rows["144/missing"], 0);
-            let report = serde_json::to_vec_pretty(&rows).unwrap();
-            if let Some(path) = std::env::var_os(REPORT) {
-                std::fs::write(path, report).unwrap();
-            }
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.build_registries();
+                let levels = game.server.level_shapes.clone();
+                let level_seeds = game.server.levels.0.runtime.seeds();
+                game.lan_host(
+                    lp,
+                    LanSettings {
+                        port: 0,
+                        guest_commands: true,
+                        force_game_mode: false,
+                    },
+                    NetConfig {
+                        listen: false,
+                        announce: false,
+                        lod_distance: 0,
+                        ..NetConfig::lan(0, String::new(), 16)
+                    },
+                    HubConfig {
+                        default_game_mode: 0,
+                        guest_commands: true,
+                        force_game_mode: false,
+                        hardcore: false,
+                        view_distance: 2,
+                        simulation_distance: 2,
+                        allow_flight: true,
+                        seed: 0,
+                        max_players: 16,
+                        integrated: false,
+                        levels,
+                        level_seeds,
+                    },
+                )
+                .unwrap();
+                lp.lv
+                    .streaming
+                    .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
+                let rx = join(game, lp, VIEWER, true);
+                let mut rows = Map::new();
+                credits(game, lp, &mut rows);
+                use_item(game, lp, &mut rows);
+                interact(game, lp, &mut rows);
+                spectate(game, lp, &rx, &mut rows);
+                resend(game, lp, &mut rows);
+                crystal_round_trip(game, lp, &mut rows);
+                assert_eq!(rows["141/repeated_position"], true);
+                assert_eq!(rows["141/invalid_rotation"], true);
+                assert_eq!(rows["144/missing"], 0);
+                let report = serde_json::to_vec_pretty(&rows).unwrap();
+                if let Some(path) = std::env::var_os(REPORT) {
+                    std::fs::write(path, report).unwrap();
+                }
+            })
         },
     );
 }

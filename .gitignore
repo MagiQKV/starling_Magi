@@ -1,5 +1,6 @@
 /game-files/
-/.local/
+/.local
+/.local-disk
 /target/
 **/__pycache__/
 *.py[cod]
@@ -51,3 +52,4 @@
 # Visual Studio editor state.
 .vs/
 /.android-patch/
+/benchmarks/**/*.hzperf

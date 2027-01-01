@@ -219,10 +219,10 @@ impl RandomSource for OutOfRange {
 
 /// Runs its wrapped modifier with [`OutOfRange`] instead of the chain's random.
 #[derive(Debug)]
-struct OwnRandom {
+struct TestPlacementRandom {
     inner: PlacementModifierRef,
 }
-impl ApiPlacementModifier for OwnRandom {
+impl ApiPlacementModifier for TestPlacementRandom {
     fn modify(
         &self,
         context: &mut dyn PlacementModifierContext,
@@ -233,8 +233,8 @@ impl ApiPlacementModifier for OwnRandom {
         context.apply_modifier(&self.inner, &mut OutOfRange, origin, output)
     }
 }
-struct OwnRandomType;
-impl PlacementModifierType for OwnRandomType {
+struct TestPlacementRandomType;
+impl PlacementModifierType for TestPlacementRandomType {
     fn decode(
         &self,
         context: &dyn PlacementModifierDecodeContext,
@@ -245,7 +245,7 @@ impl PlacementModifierType for OwnRandomType {
                 "missing inner placement modifier",
             )));
         };
-        Ok(Arc::new(OwnRandom {
+        Ok(Arc::new(TestPlacementRandom {
             inner: context.modifier(inner_tag)?,
         }))
     }
@@ -261,7 +261,7 @@ fn a_mod_random_out_of_range_fails_placement_without_panicking() {
     types.insert(
         "testmod:own_random".to_owned(),
         Arc::new(ModifierType {
-            inner: Arc::new(OwnRandomType),
+            inner: Arc::new(TestPlacementRandomType),
         }),
     );
     let chain = with_test_placement_modifier_types(&types, || {

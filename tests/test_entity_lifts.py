@@ -12,7 +12,7 @@ FIELDS = (
 DOT = r"\s*\.\s*"
 RAW_TAKE = re.compile(
     r"(?:std::)?mem::take\s*\(\s*&mut\s+"
-    r"(?:self|game|lists)" + DOT + r"(?:common" + DOT + r")?(?:entities" + DOT + r")?(?:"
+    r"(?:self|game|lists)" + DOT + r"(?:common" + DOT + r")?(?:lv" + DOT + r")?(?:entities" + DOT + r")?(?:"
     + FIELDS.replace(r"\.", DOT) + r")\s*\)"
     r"|std::mem::take\(&mut self\$\(\.\$list\)\+\)"
     r"|std::mem::take\(\s*projectiles\s*\)"
@@ -36,6 +36,7 @@ class EntityLifts(unittest.TestCase):
         for text in (
             "std::mem::take(&mut self.mobs)",
             "std::mem::take(&mut self.common.entities.mobs)",
+            "std::mem::take(&mut self.common.lv.entities.mobs)",
             "std::mem::take(&mut game.entities.dropped)",
             "mem::take(\n &mut game.common\n .entities\n .projectiles\n)",
             "mem::take(\n &mut game.creatures.projectiles\n)",

@@ -7,6 +7,7 @@ use sunrise_level::{
 
 /// Mutable position-owned server data borrowed by the level adapter.
 pub struct PositionState<'a> {
+    // LOOKUP
     pub gateways: &'a mut sunrise_level::fast_hash::FxHashMap<
         [i32; 3],
         sunrise_level::block_entity_ticks::EndGateway,
@@ -44,7 +45,7 @@ pub(in crate::game) fn take_position_data(world: &mut World, from: Pos) -> Compo
         })
         .or_else(|| match world.block_entities.get(&from) {
             Some(sunrise_level::containers::BlockEntity::Mod(e)) => {
-                e.nbt.get(&"CustomName".into()).cloned()
+                e.nbt.get_str("CustomName").cloned()
             }
             _ => None,
         });
@@ -63,13 +64,13 @@ pub(in crate::game) fn take_position_data(world: &mut World, from: Pos) -> Compo
     data
 }
 pub(in crate::game) fn land_position_data(world: &mut World, at: Pos, data: &Compound) {
-    if let Some(name) = data.get(&"Name".into()) {
+    if let Some(name) = data.get_str("Name") {
         world.block_names.insert(at, name.clone());
     }
     let pending_loot = data
-        .get(&"PendingLoot".into())
+        .get_str("PendingLoot")
         .and_then(PendingContainerLoot::from_tag);
-    let mut source = data.get(&"Source".into()).cloned();
+    let mut source = data.get_str("Source").cloned();
     if let Some(Tag::Compound(fields)) = &mut source {
         for (name, n) in [("x", at.0), ("y", at.1), ("z", at.2)] {
             fields.insert(name.into(), Tag::Int(n));

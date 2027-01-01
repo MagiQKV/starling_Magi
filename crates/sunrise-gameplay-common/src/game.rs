@@ -118,64 +118,12 @@ macro_rules! acting_equipment {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! game_side {
-    ($s:expr) => {
-        $crate::game::native_surface::GameSide {
-            dim: $s.dim,
-            level: $s.native_lifecycle.epoch().and_then(|epoch| {
-                let key = $s.dim.key();
-                let id = mod_api::__private::dimension_id(key)?;
-                Some(mod_api::LevelRef::with_generation(
-                    epoch,
-                    key,
-                    $crate::game::Side::levels_generation(
-                        {
-                            use $crate::game::SideGame as _;
-                            ($s).side_state()
-                        },
-                        id,
-                    ),
-                ))
-            }),
-            facts: $s.res.facts(),
-            tables: $crate::game::native_block_tables::BlockTables::new(&$s.res, &$s.pack),
-            biomes: $crate::world_biomes!($s),
-            behaviours: $s.res.behaviours(),
-            features: $crate::game::side_ops::tables::SideOps::side_level_features(
-                {
-                    use $crate::game::SideGame as _;
-                    ($s).side_state()
-                },
-                $s.level.enabled_features.as_arc(),
-            ),
-            items: $s.res.items(),
-            damage_types: &$s.health_resources.damage,
-            player_equipment: $crate::acting_equipment!($s),
-            hit_borrows: $crate::game::native_surface::HitBorrows {
-                living_types: $s.res.living_type_keys(),
-                attributes: $s.motion.attributes(),
-                player_effects: &$s.potions.effects,
-                player_uuid: $crate::game::Side::lan_acting_uuid({
-                    use $crate::game::SideGame as _;
-                    ($s).side_state()
-                }),
-                player_attachments: &$s.player_state.attachments,
-                entity_attachments: &*$s.entity_attachments,
-            },
-            tag_items: $crate::game::side_ops::tables::SideOps::side_game_tag_items(
-                {
-                    use $crate::game::SideGame as _;
-                    ($s).side_state()
-                },
-                &$s.res,
-            ),
-        }
-    };
-    ($s:expr, $meta:expr) => {{
-        let (player_uuid, level, session_lock): (Option<u128>, Option<mod_api::LevelRef>, bool) =
-            $meta;
-        $crate::game_side!(
+    ($lp:expr; $s:expr, $meta:expr) => {{
+        let meta: $crate::game::native_surface::SideMeta<'_> = $meta;
+        let session_lock = meta.session_lock;
+        $crate::game_side!($lp.common;
             $s,
-            (player_uuid, level, session_lock),
+            meta,
             $crate::game::side_ops::tables::SideOps::side_level_features(
                 $crate::game::SideGame::side_state($s),
                 $s.level.enabled_features.as_arc()
@@ -187,29 +135,45 @@ macro_rules! game_side {
                 )
             } else {
                 session_lock.then(|| $s.res.items())
-            }
+            },
+            $crate::game::Side::streaming_state($crate::game::SideGame::side_state($s), &$lp)
+                .biome_zoom;
+            $lp.common.lv.dim()
         )
     }};
-    ($s:expr, $meta:expr, $features:expr, $tags:expr) => {{
-        let (player_uuid, level, _session_lock): (Option<u128>, Option<mod_api::LevelRef>, bool) =
-            $meta;
+    ($lp:expr; $s:expr, $meta:expr, $features:expr, $tags:expr) => {
+        $crate::game_side!(
+            $lp.common;
+            $s,
+            $meta,
+            $features,
+            $tags,
+            sunrise_core::biome::BiomeZoom::new(0);
+            $lp.common.lv.dim()
+        )
+    };
+    ($lp:expr; $s:expr, $meta:expr, $features:expr, $tags:expr, $biome_zoom:expr; $dim:expr) => {{
+        let meta: $crate::game::native_surface::SideMeta<'_> = $meta;
         $crate::game::native_surface::GameSide {
-            dim: $s.dim,
-            level,
+            dim: $dim,
+            game_time: $s.level_data.game_time,
+            level: meta.level,
             facts: $s.res.facts(),
             tables: $crate::game::native_block_tables::BlockTables::new(&$s.res, &$s.pack),
             biomes: $crate::world_biomes!($s),
+            biome_zoom: $biome_zoom,
             behaviours: $s.res.behaviours(),
             features: $features,
             items: $s.res.items(),
             damage_types: &$s.health_resources.damage,
-            player_equipment: $crate::acting_equipment!($s),
+            player_equipment: $crate::acting_equipment!($lp.pl),
             hit_borrows: $crate::game::native_surface::HitBorrows {
                 living_types: $s.res.living_type_keys(),
                 attributes: $s.motion.attributes(),
-                player_effects: &$s.potions.effects,
-                player_uuid,
-                player_attachments: &$s.player_state.attachments,
+                player_effects: &$lp.pl.potion_effects,
+                player_uuid: meta.player_uuid,
+                player_incarnation: meta.player_incarnation,
+                player_attachments: meta.actor_attachments.0.map(|map| &**map),
                 entity_attachments: &*$s.entity_attachments,
             },
             tag_items: $tags,
@@ -300,6 +264,8 @@ pub mod data_map_json;
 pub mod debug_lines;
 #[path = "game/blocks/decorated_pot.rs"]
 pub mod decorated_pot;
+#[path = "game/entities/departures.rs"]
+pub mod departures;
 #[path = "game/interface/developer_launch.rs"]
 pub mod developer_launch;
 #[path = "game/world/end_common.rs"]
@@ -307,8 +273,6 @@ pub mod end_common;
 pub mod entity_ids;
 #[path = "game/modding/entity_sections.rs"]
 pub mod entity_sections;
-#[path = "game/entities/entity_store.rs"]
-pub mod entity_store;
 #[path = "game/modding/entity_type_rows.rs"]
 pub mod entity_type_rows;
 #[path = "game/items/equip_answers.rs"]
@@ -317,8 +281,12 @@ pub mod equip_answers;
 pub mod execution_role;
 #[path = "game/world/integrated_common.rs"]
 pub mod integrated_common;
+#[path = "game/irrevocable_gate.rs"]
+pub mod irrevocable_gate;
 #[path = "game/modding/item_snapshot.rs"]
 pub mod item_snapshot;
+#[path = "game/world/level_data.rs"]
+pub mod level_data;
 #[path = "game/runtime/memory_common.rs"]
 pub mod memory_common;
 #[path = "game/modding/native_chunk_snapshot.rs"]
@@ -429,8 +397,6 @@ pub mod minecarts;
 pub mod mod_api_host;
 #[path = "game/modding/mod_api_host_common.rs"]
 pub mod mod_api_host_common;
-#[path = "game/modding/mod_crafting_commands.rs"]
-pub mod mod_crafting_commands;
 #[path = "game/modding/mods/mod.rs"]
 pub mod mods;
 #[path = "game/mobs/mounts_common.rs"]
@@ -572,6 +538,8 @@ pub mod native_world_columns;
 pub mod native_worldgen;
 #[path = "game/modding/native_worldgen_parts.rs"]
 pub mod native_worldgen_parts;
+#[path = "game/modding/native_worldgen_survive.rs"]
+pub mod native_worldgen_survive;
 #[path = "game/mobs/ominous_item_spawner/common.rs"]
 pub mod ominous_item_spawner_common;
 #[path = "game/modding/pack_finders/common.rs"]
@@ -705,9 +673,7 @@ pub use sunrise_core::{
 #[allow(unused_imports)]
 pub use sunrise_core::{geometry::Vec3, random::RandomSource};
 #[allow(unused_imports)]
-pub use sunrise_gameplay_common::lan::idle as lan_idle;
-#[allow(unused_imports)]
-pub use sunrise_gameplay_common::{interaction_shapes, item_areas, mob_index};
+pub use sunrise_gameplay_common::interaction_shapes;
 #[allow(unused_imports)]
 pub use sunrise_level::random_source;
 #[allow(unused_imports)]
@@ -935,12 +901,95 @@ pub struct InteractTarget {
     pub location: [f64; 3],
 }
 
+/// Shared `minecraft:air` item identifier reused for empty main-hand collision snapshots.
+pub static AIR_ITEM: std::sync::LazyLock<Arc<str>> =
+    std::sync::LazyLock::new(|| Arc::from("minecraft:air"));
+
+/// Borrowed slice of `(min, max)` entity boxes whose `&BoxSlice` also iterates like `&Vec`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BoxSlice<'w>(pub &'w [([f64; 3], [f64; 3])]);
+
+impl std::ops::Deref for BoxSlice<'_> {
+    type Target = [([f64; 3], [f64; 3])];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a BoxSlice<'_> {
+    type Item = &'a ([f64; 3], [f64; 3]);
+    type IntoIter = std::slice::Iter<'a, ([f64; 3], [f64; 3])>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'w> IntoIterator for BoxSlice<'w> {
+    type Item = &'w ([f64; 3], [f64; 3]);
+    type IntoIter = std::slice::Iter<'w, ([f64; 3], [f64; 3])>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// The entity store a [`GameLevel`] reads: a server level's, or the client's replicas.
+#[derive(Clone, Copy)]
+pub enum LevelEntities<'w> {
+    Server(
+        &'w sunrise_sim::store::entity_store::EntityStore<
+            sunrise_sim::store::occupant::ServerOccupant,
+        >,
+    ),
+    Client(
+        &'w sunrise_sim::store::entity_store::EntityStore<
+            sunrise_sim::store::occupant::ClientOccupant,
+        >,
+    ),
+}
+impl<'w> LevelEntities<'w> {
+    #[inline]
+    pub fn base(
+        self,
+        key: sunrise_sim::store::key::EntityKey,
+    ) -> Option<&'w sunrise_sim::store::base::EntityBase> {
+        match self {
+            Self::Server(store) => store.base(key),
+            Self::Client(store) => store.base(key),
+        }
+    }
+    #[inline]
+    pub fn bounds(self, key: sunrise_sim::store::key::EntityKey) -> Option<Aabb> {
+        match self {
+            Self::Server(store) => store.bounds(key),
+            Self::Client(store) => store.bounds(key),
+        }
+    }
+    #[inline]
+    pub fn mob_synced(
+        self,
+        key: sunrise_sim::store::key::EntityKey,
+    ) -> Option<sunrise_sim::mobs::MobSyncedRef<'w>> {
+        match self {
+            Self::Server(store) => sunrise_sim::mobs::mob_synced_ref(store, key),
+            Self::Client(store) => sunrise_sim::mobs::mob_synced_ref(store, key),
+        }
+    }
+}
+
 /// The client world as seen by the vanilla block-behaviour library.
 pub struct GameLevel<'w> {
     pub cake_probe: bool,
     pub cake_requested: std::cell::Cell<bool>,
     pub cake_answer: Option<bool>,
     pub api_level: Option<mod_api::LevelRef>,
+    pub level_key: transactions::LevelKey,
     pub part_state_index: Option<
         &'w std::sync::Arc<
             std::sync::Mutex<
@@ -948,7 +997,7 @@ pub struct GameLevel<'w> {
             >,
         >,
     >,
-    pub attachment_query_scopes: &'w sunrise_mod_runtime::attachments::AttachmentQueryScopes,
+    pub transactions: &'w mut transactions::OpenTransactions,
     pub attachment_decode_context: sunrise_mod_runtime::attachments::SharedCodecContext,
     pub positions: piston_carry_common::PositionState<'w>,
     pub border: &'w sunrise_core::geometry::border::BorderGeometry,
@@ -967,35 +1016,36 @@ pub struct GameLevel<'w> {
     pub environment: &'w Environment,
     pub raining: bool,
     pub thundering: bool,
+    /// `Level::getGameTime`, from this game's `LevelData`.
+    pub game_time: i64,
+    pub day_time: i64,
+    /// Block states a sculk listener watches (`LevelData.sculk_watched`); every block write records against it.
+    pub sculk_watched: &'w [bool],
     /// The world's enabled feature flags as this side knows them (`LevelReader.enabledFeatures`).
     pub enabled_features: &'w std::sync::Arc<[String]>,
     pub player_box: Option<([f64; 3], [f64; 3])>,
     /// The LAN guests in this level who trigger blocks (not spectators).
-    pub guest_boxes: Vec<([f64; 3], [f64; 3])>,
+    pub guest_boxes: BoxSlice<'w>,
     /// Other players that block placement during a guest turn, including live
     /// ancestor bodies; None outside one, where `guest_boxes` are those players.
-    pub building_player_boxes: Option<Vec<([f64; 3], [f64; 3])>>,
+    pub building_player_boxes: Option<&'w [([f64; 3], [f64; 3])]>,
     pub player_collision: Option<PlayerCollision>,
     /// Minecart boxes (detector rails).
-    pub cart_boxes: Vec<([f64; 3], [f64; 3])>,
-    /// The item frames a comparator reads through a conductor.
-    pub item_frames: &'w [sunrise_sim::entities::ItemFrame],
-    /// The minecarts, in `cart_boxes` order, for a detector rail's comparator.
-    pub carts: &'w mut sunrise_sim::join_seq::JoinList<minecarts::Minecart, false>,
+    pub cart_boxes: &'w [([f64; 3], [f64; 3])],
     /// Arrow and thrown trident boxes (wooden buttons).
-    pub arrow_boxes: Vec<([f64; 3], [f64; 3])>,
-    /// Every entity on the walk; see `entity::for_each_entity`.
-    pub other_entities: entity::EntityLists<'w>,
-    /// End crystals, which aren't on the walk yet.
-    pub crystals: &'w [dragon_common::Crystal],
+    pub arrow_boxes: &'w [([f64; 3], [f64; 3])],
+    /// The level's entity store: identity, position and bounds of every entity in it.
+    pub store: LevelEntities<'w>,
+    /// The level's typed bodies, keyed like `store` (item frames, minecarts, crystals and the rest).
+    pub bodies: &'w mut resident_state::LevelBodies,
     /// The fishing hooks here, which aren't on the walk either. None ignores
     /// block triggers, so each counts on a plate or tripwire. The flag says
     /// whether it also reaches `entityInside` (`applyEffectsFromBlocks`): not
     /// a hook on an entity, whose tick skips that step.
-    pub trigger_hooks: Vec<(Aabb, bool)>,
+    pub trigger_hooks: &'w [(Aabb, bool)],
     /// The lightning bolts here: none ignores block triggers
     /// (`Entity.isIgnoringBlockTriggers`).
-    pub trigger_extras: Vec<Aabb>,
+    pub trigger_extras: &'w [Aabb],
     pub biomes: &'w Biomes,
     pub biome_keys: Option<&'w mod_api::__private::BiomeKeys>,
     /// `BiomeManager`'s zoom over this level's seed, for `biome_name`.
@@ -1009,7 +1059,8 @@ pub struct GameLevel<'w> {
     pub loot: Option<std::sync::Arc<sunrise_world::loot::LootData>>,
     pub loot_storage: std::sync::Arc<sunrise_world::loot::copy::StorageData>,
     /// The level's world clocks, for `time_check` in loot conditions.
-    pub loot_clocks: std::collections::BTreeMap<String, i64>,
+    pub clocks: &'w clocks::WorldClocks,
+    pub tag_generation: Option<&'w sunrise_game_data::tags::TagGeneration>,
     pub registry: &'static sunrise_world::registry::BlockRegistry,
     pub block_registries: &'w sunrise_command::args::Registries,
     pub rules: sunrise_world::level::GameRules,
@@ -1017,7 +1068,7 @@ pub struct GameLevel<'w> {
     pub difficulty: i32,
     /// The feet of the players who keep fire spreading around them: the local
     /// player and the LAN guests in this level, spectators aside.
-    pub fire_players: Vec<[f64; 3]>,
+    pub fire_players: &'w [[f64; 3]],
     /// Block loot random sequences (`ServerLevel.getRandomSequence`).
     pub rand_sequences: &'w mut sunrise_items::random_sequences::RandomSequences,
     pub pending: &'w mut spill_common::Pending,
@@ -1044,6 +1095,8 @@ pub struct GameLevel<'w> {
     pub native_player: Option<u128>,
     /// The acting player's entity id, beside `native_player`.
     pub native_player_entity: Option<i32>,
+    /// The incarnation of the acting player's current body, beside `native_player_entity`.
+    pub native_player_incarnation: Option<mod_api::Incarnation>,
     /// Direct liquid part writes may not bypass an open Game transaction.
     pub liquid_transaction_open: bool,
     /// `Level.isDebug`: `setBlock` changes nothing.
@@ -1057,7 +1110,7 @@ pub struct GameLevel<'w> {
     pub drop_entity: Option<mod_api::EntityRef>,
     /// `LootContextParams.INTERACTING_ENTITY` of a block-interaction drop: the
     /// player whose click `use_without_item` runs for.
-    pub interacting: Option<sunrise_world::loot::LootEntity>,
+    pub interacting: Option<container_loot_level::OwnedEntityFacts>,
     /// `LootContextParams.TOOL` of a block-interaction drop, when an item triggered the interaction (`None` for bare-hand `use_without_item`).
     pub interacting_tool: Option<ItemStack>,
     /// What a location predicate of such a drop reads beyond the level's own
@@ -1129,23 +1182,55 @@ pub fn server_only_block_use(
 impl GameLevel<'_> {
     /// `LilyPadBlock.entityInside`: the boxes of the boats that can break a pad.
     pub fn boat_trigger_boxes(&self) -> impl Iterator<Item = Aabb> + '_ {
-        self.entities().boats.iter().map(boats_common::Boat::bounds)
+        let store = self.store;
+        self.bodies
+            .boats
+            .iter()
+            .filter_map(move |(key, _)| store.bounds(key))
     }
     /// How many entities in `area` press plates and tripwires, or with
     /// `LIVING` only the living ones; a constant so a list of other kinds
     /// compiles to no loop at all.
     fn count_triggers<const LIVING: bool>(&self, area: Aabb) -> usize {
-        use entity::{Entity as _, for_each_entity};
-        let mut count = 0;
-        for_each_entity!(self.entities(), entity => {
-            if (!LIVING || entity.is_living())
-                && entity.triggers_blocks()
-                && area.intersects(entity.bounds())
-            {
-                count += 1;
-            }
-        });
-        count
+        fn count<const LIVING: bool, E: entity::Entity>(
+            store: LevelEntities<'_>,
+            column: &sunrise_sim::store::column::SlotColumn<E>,
+            area: Aabb,
+        ) -> usize {
+            column
+                .iter()
+                .filter(|&(key, e)| {
+                    store.base(key).is_some_and(|base| {
+                        (!LIVING || e.is_living())
+                            && e.triggers_blocks(base)
+                            && area.intersects(e.bounds(base))
+                    })
+                })
+                .count()
+        }
+        let (s, b) = (self.store, &*self.bodies);
+        let mobs = b
+            .mobs
+            .iter()
+            .filter(|&(key, m)| {
+                s.base(key).is_some_and(|base| {
+                    !base.is_removed()
+                        && m.species() != sunrise_sim::mobs::Species::Bat
+                        && area.intersects(m.bounds(base))
+                })
+            })
+            .count();
+        mobs + count::<LIVING, _>(s, &b.items, area)
+            + count::<LIVING, _>(s, &b.boats, area)
+            + count::<LIVING, _>(s, &b.carts, area)
+            + count::<LIVING, _>(s, &b.armor_stands, area)
+            + count::<LIVING, _>(s, &b.tnts, area)
+            + count::<LIVING, _>(s, &b.falling, area)
+            + count::<LIVING, _>(s, &b.orbs, area)
+            + count::<LIVING, _>(s, &b.projectiles, area)
+            + count::<LIVING, _>(s, &b.rockets, area)
+            + count::<LIVING, _>(s, &b.tridents, area)
+            + count::<LIVING, _>(s, &b.general, area)
     }
     /// Every entity box that blocks building: the players who aren't
     /// spectators, the minecarts and the `Blockers` (a removed mob or a marker
@@ -1157,20 +1242,26 @@ impl GameLevel<'_> {
                 Vec3::new(hi[0], hi[1], hi[2]),
             )
         };
-        let b = self.entities();
-        self.player_box
+        let (store, b) = (self.store, &*self.bodies);
+        let guests: &[_] = self.building_player_boxes.unwrap_or(self.guest_boxes.0);
+        let mut boxes: Vec<Aabb> = self
+            .player_box
             .iter()
-            .chain(
-                self.building_player_boxes
-                    .as_ref()
-                    .unwrap_or(&self.guest_boxes),
-            )
+            .chain(guests)
             .map(boxed)
-            .chain(b.mobs.iter().filter(|m| !m.removed).map(Mob::bounds))
-            .chain(
-                b.non_mob_building_blocker_boxes(self.cart_boxes.iter().map(boxed), self.crystals),
-            )
-            .collect()
+            .chain(b.mobs.iter().filter_map(|(key, m)| {
+                store
+                    .base(key)
+                    .filter(|base| !base.is_removed())
+                    .map(|base| m.bounds(base))
+            }))
+            .collect();
+        let carts = self.cart_boxes.iter().map(boxed);
+        match store {
+            LevelEntities::Server(s) => boxes.extend(b.non_mob_building_blocker_boxes(s, carts)),
+            LevelEntities::Client(s) => boxes.extend(b.non_mob_building_blocker_boxes(s, carts)),
+        }
+        boxes
     }
 }
 
@@ -1188,7 +1279,6 @@ pub struct FallingBlock {
     pub attachment_lifetime: sunrise_mod_runtime::attachments::AttachmentLifetime,
     /// `Entity.yRot` and `xRot` (`/tp`, `/data get ... Rotation`).
     pub rotation: [f32; 2],
-    pub core: sunrise_sim::entity_core::EntityCore,
     pub state: BlockStateId,
     /// `FallingBlockEntity.fall` and `recreateFromPacket` set `blocksBuilding`;
     /// constructing an entity from NBT leaves the default false.
@@ -1211,9 +1301,8 @@ pub struct FallingBlock {
     /// `Entity.remainingFireTicks` (`Fire`): lava sets it, and it never counts
     /// down, as `FallingBlockEntity.tick` runs no `baseTick`.
     pub fire_ticks: i32,
-    /// `Entity.syncVelocity`, set by `markHurt` (lava's hurt): a server sends
-    /// its motion to the clients tracking it after its next update.
-    pub sync_velocity: bool,
+    /// Pending `SyncBits` delta published to the store when the falling block's tick commits.
+    pub sync_delta: sunrise_sim::store::entity_store::SyncBits,
     /// `Entity.stuckSpeedMultiplier`: a cobweb it is in scales its next move.
     pub stuck: Vec3,
     pub damage: sunrise_sim::falling_block::Damage,
@@ -1222,14 +1311,6 @@ pub struct FallingBlock {
     /// What `entity_size` answered at its last size refresh (`EntityEvent.Size`): its box takes
     /// the answer while it holds for its vanilla size.
     pub size_answer: Option<sunrise_sim::pose::SizeAnswer>,
-}
-
-// Starling: the macros in a module of their own, so the game module calls no macro at its top:
-// horizon-mixins can't tell what such a call defines, and refused a native mod's macros in every
-// function under the game module (E_UNSUPPORTED_MACRO).
-mod falling_block_joined {
-    use super::FallingBlock;
-    sunrise_sim::impl_joined_core!(FallingBlock);
 }
 
 impl sunrise_sim::entity_rules::EntityRules for FallingBlock {
@@ -1250,15 +1331,10 @@ mod falling_block_attachments {
 impl FallingBlock {
     /// `EntityType.FALLING_BLOCK.getDimensions()`: width, height and eye height.
     const DIMENSIONS: [f32; 3] = [0.98, 0.98, 0.833_000_06];
-    /// Its box (`falling_block::bounds`), or its `entity_size` answer's.
-    pub fn bounds(&self) -> sunrise_core::geometry::Aabb {
-        let vanilla = sunrise_sim::falling_block::bounds(self.core.position);
-        sunrise_sim::pose::SizeAnswer::sized_box(
-            self.size_answer,
-            Self::DIMENSIONS,
-            self.core.position,
-            vanilla,
-        )
+    /// Its box at `pos` (`falling_block::bounds`), or its `entity_size` answer's.
+    pub fn bounds_at(&self, pos: Vec3) -> sunrise_core::geometry::Aabb {
+        let vanilla = sunrise_sim::falling_block::bounds(pos);
+        sunrise_sim::pose::SizeAnswer::sized_box(self.size_answer, Self::DIMENSIONS, pos, vanilla)
     }
     /// Where `FallingBlockRenderer` draws the block's model corner, `alpha`
     /// into the tick: centred on the entity, then moved by `offset`, the
@@ -1267,19 +1343,28 @@ impl FallingBlock {
     /// pointed dripstone keeps the place it hung at while it falls.
     pub fn model_origin(
         &self,
+        pos: Vec3,
         alpha: f64,
         offset: impl Fn(BlockStateId, i32, i32) -> Option<[f64; 3]>,
     ) -> glam::DVec3 {
-        let [dx, dy, dz] = offset(
-            self.state,
-            self.core.position.x.floor() as i32,
-            self.core.position.z.floor() as i32,
-        )
-        .unwrap_or([0.0; 3]);
+        let [dx, dy, dz] =
+            offset(self.state, pos.x.floor() as i32, pos.z.floor() as i32).unwrap_or([0.0; 3]);
         glam::DVec3::new(
-            self.previous.x + (self.core.position.x - self.previous.x) * alpha - 0.5 + dx,
-            self.previous.y + (self.core.position.y - self.previous.y) * alpha + dy,
-            self.previous.z + (self.core.position.z - self.previous.z) * alpha - 0.5 + dz,
+            self.previous.x + (pos.x - self.previous.x) * alpha - 0.5 + dx,
+            self.previous.y + (pos.y - self.previous.y) * alpha + dy,
+            self.previous.z + (pos.z - self.previous.z) * alpha - 0.5 + dz,
+        )
+    }
+    pub fn sync_delta(&self) -> sunrise_sim::store::entity_store::SyncBits {
+        self.sync_delta
+    }
+    pub fn request_sync(&mut self, bits: sunrise_sim::store::entity_store::SyncBits) {
+        self.sync_delta.insert(bits);
+    }
+    pub fn take_sync_delta(&mut self) -> sunrise_sim::store::entity_store::SyncBits {
+        std::mem::replace(
+            &mut self.sync_delta,
+            sunrise_sim::store::entity_store::SyncBits::EMPTY,
         )
     }
 }
@@ -1302,7 +1387,7 @@ pub struct Resources {
 
 pub struct WorldCore {
     pub item_data: Arc<sunrise_world::item_defaults::ItemData>,
-    facts: BlockFacts,
+    facts: Arc<BlockFacts>,
     pub biomes: Arc<Biomes>,
     environment: Environment,
     pub collision: Arc<BlockCollisionRegistry<'static>>,
@@ -1379,10 +1464,13 @@ pub struct WorldTables {
     /// `Registries.TEST_ENVIRONMENT` and `Registries.TEST_INSTANCE`, frozen at world open.
     pub test_environments: Arc<HashMap<String, crate::test_environments::Environment>>,
     pub test_instances: Arc<HashMap<String, crate::test_instances::TestDef>>,
+    /// The tag binding of this load or `/reload`, published with the tables it was bound from.
+    pub tag_generation: Arc<sunrise_game_data::tags::TagGeneration>,
 }
 
 pub struct PreparedParts {
     block_states: Arc<api_values::block_state::Index>,
+    block_tags: Option<Arc<native_worldgen_parts::BlockTagTables>>,
     parts: Option<mod_api::Parts>,
     cauldrons: Arc<cauldron_interactions::Table>,
 }
@@ -1392,6 +1480,11 @@ pub use condition_reload_state::PreparedWorldReload;
 impl WorldTables {
     /// The registries [`WorldTables::pack_tags`] holds.
     pub const PACK_TAG_REGISTRIES: [&'static str; 2] = ["worldgen/biome", "worldgen/structure"];
+
+    /// The level's tag generation (vanilla's `RegistryAccess` tags as `DamageSources` and `MobWorld` read them).
+    pub fn tag_generation(&self) -> &Arc<sunrise_game_data::tags::TagGeneration> {
+        &self.tag_generation
+    }
 }
 
 /// The equipment slot of `armor[index]`: head, chest, legs, feet.
@@ -1400,7 +1493,7 @@ pub fn durability_damage(damage: f32) -> f32 {
     (damage / 4.0).max(1.0)
 }
 /// The durability damage a mod left for `slot` (`mod_api::ArmorHurt::new_damage`, cast to int
-/// as vanilla casts it); an entry it removed keeps vanilla's `fallback`.
+/// as vanilla casts it, at most `i32::MAX`); an entry it removed keeps vanilla's `fallback`.
 pub fn answered_wear(
     entries: &[mod_api::ArmorHurt],
     slot: sunrise_core::equipment_slot::EquipmentSlot,
@@ -1409,7 +1502,7 @@ pub fn answered_wear(
     entries
         .iter()
         .find(|e| e.slot == slot)
-        .map_or(fallback, |e| e.new_damage as u32)
+        .map_or(fallback, |e| (e.new_damage as u32).min(i32::MAX as u32))
 }
 
 pub fn armor_slot(index: usize) -> sunrise_core::equipment_slot::EquipmentSlot {
@@ -1444,7 +1537,7 @@ pub struct PackResources {
 /// A quick craft drag as the screen draws it: each dragged slot's count and
 /// whether the slot caps it (None: hidden), and what stays in hand.
 pub struct DragView {
-    pub slots: HashMap<usize, Option<(u32, bool)>>,
+    pub slots: sunrise_level::fast_hash::FxHashMap<usize, Option<(u32, bool)>>, // LOOKUP
     pub left: Option<u32>,
 }
 pub fn equipment_modifier_applies(group: &str, slot: &str) -> bool {
@@ -1502,11 +1595,13 @@ pub struct QueuedLevelEvent {
 #[derive(Default)]
 pub struct TickScratch {
     pub ticking: Vec<(i32, i32)>,
+    pub guest_boxes: Vec<([f64; 3], [f64; 3])>,
+    pub guest_feet: Vec<([f64; 3], bool)>,
     pub inside: Vec<BlockPos>,
     pub standing: Vec<(BlockPos, bool, f64)>,
     pub boat_cells: Vec<BlockPos>,
     pub touched: Vec<BlockPos>,
-    pub sensing: Vec<BlockPos>,
+    pub sensing: Vec<(BlockPos, BlockStateId)>,
     pub rest: Vec<BlockPos>,
     pub later: Vec<BlockPos>,
 }
@@ -1532,47 +1627,23 @@ pub trait Side:
     type Nominal<'g>;
 
     const IS_SERVER: bool;
-    fn streaming_state(&self) -> &sunrise_level::chunk_streamer::ChunkState;
-    fn shulkers(
-        &self,
-    ) -> &sunrise_level::fast_hash::FxHashMap<[i32; 3], sunrise_level::shulker_box::Shulker>;
+    fn streaming_state<'a>(
+        &'a self,
+        lp: &'a crate::game::Turn<Self::TurnSide>,
+    ) -> &'a sunrise_level::chunk_streamer::ChunkState;
+    fn shulkers<'a>(
+        &'a self,
+        lp: &'a crate::game::Turn<Self::TurnSide>,
+    ) -> &'a sunrise_level::fast_hash::FxHashMap<[i32; 3], sunrise_level::shulker_box::Shulker>;
     fn auto_jump(&self) -> bool;
     fn main_hand_left(&self) -> bool;
     fn operator_items_tab(&self) -> bool;
     fn mods_list(&self) -> &sunrise_mod_package::mod_list::ModList;
     fn mods_list_mut(&mut self) -> &mut sunrise_mod_package::mod_list::ModList;
-    fn host_side<'a, 'g>(game: &'g mut Self::Nominal<'a>) -> mod_api::HostSide<'g>;
-    fn as_host<'a, 'g>(game: &'g Self::Nominal<'a>) -> &'g dyn mod_api::Host;
-    fn as_block_states_backend<'a, 'g>(
-        game: &'g Self::Nominal<'a>,
-    ) -> &'g dyn mod_api::prelude::BlockStatesBackend;
-    fn as_config_context<'a, 'g>(game: &'g Self::Nominal<'a>) -> &'g dyn mod_api::ConfigContext;
-    fn as_reload_context<'a, 'g>(game: &'g Self::Nominal<'a>) -> &'g dyn mod_api::ReloadContext;
-    fn as_pack_discovery_context_mut<'a, 'g>(
-        game: &'g mut Self::Nominal<'a>,
-    ) -> &'g mut dyn mod_api::PackDiscoveryContext;
-    fn as_server_host_mut<'a, 'g>(
-        _game: &'g mut Self::Nominal<'a>,
-    ) -> Option<&'g mut dyn mod_api::ServerHost> {
-        None
-    }
-    fn as_client_host_mut<'a, 'g>(
-        _game: &'g mut Self::Nominal<'a>,
-    ) -> Option<&'g mut dyn mod_api::ClientHost> {
-        None
-    }
-    fn as_client_text_host<'a, 'g>(
-        _game: &'g Self::Nominal<'a>,
-    ) -> Option<&'g dyn mod_api::prelude::ClientTextClientHost> {
-        None
-    }
-    fn attachment_store<'a, 'g>(
-        game: &'g mut Self::Nominal<'a>,
-    ) -> &'g mut dyn mod_api::AttachmentStore;
     fn world_tables(&self) -> Option<&WorldTables> {
         None
     }
-    fn lan_acting_uuid(&self) -> Option<u128> {
+    fn actor_uuid(&self) -> Option<u128> {
         None
     }
     fn levels_generation(&self, _id: &str) -> u32 {
@@ -1591,28 +1662,22 @@ pub trait Side:
     fn held_out(&self) -> &[u32] {
         &[]
     }
-    fn lan_acting(&self) -> Option<u32> {
+    fn actor_conn(&self) -> Option<u32> {
         None
     }
-    fn lan_acting_entity(&self) -> Option<u32> {
+    fn actor_entity(&self) -> Option<u32> {
         None
     }
-    fn lan_acting_fake(&self) -> bool {
+    fn actor_fake(&self) -> bool {
         false
     }
-    fn lan_guest_swaps(&self) -> &[u32] {
-        &[]
-    }
-    fn acting_abilities(&self) -> Option<sunrise_sim::lan::abilities::PlayerAbilities> {
-        None
+    fn conn_in_action(&self, _conn: u32) -> bool {
+        false
     }
     fn native_command_filter(&self) -> bool {
         false
     }
-    fn riding_order(&self) -> i64 {
-        0
-    }
-    fn lan_acting_name(&self) -> Option<&str> {
+    fn actor_name(&self) -> Option<&str> {
         None
     }
     fn server_tick_deadline(&self) -> Option<Instant> {
@@ -1630,17 +1695,97 @@ pub struct CommonGame<'a> {
     pub health_resources: sunrise_sim::health::HealthResources,
     pub damage_tag_generation: u64,
     pub pack: PackResources,
-    pub world: World,
     /// The biome table the world plays with: the game's own with the world's
     /// packs over it (`Biomes::with_packs`), `None` before a world opens.
     pub world_biomes: Option<Arc<Biomes>>,
     /// `world_biomes` as the biome files made it, before `native_biome_colors`.
     pub world_biomes_base: Option<Arc<Biomes>>,
     pub options: Options,
-    pub player: Option<PlayerMotion>,
-    pub spawn: Option<Vec3>,
     pub clock: FixedStep,
     pub previous_position: Vec3,
+    /// Status effects and thrown potions (game/items/potions.rs).
+    pub potions: potions_common::PotionState,
+    pub scratch_slot: Option<ItemStack>,
+    /// Minecraft.pause: a single-player screen that pauses the game is open.
+    pub pause: bool,
+    pub ticks: u64,
+    /// What ends the game with an error; kept as it is, so main can tell a debug crash.
+    pub error: Option<Box<dyn std::error::Error>>,
+    pub level: Level,
+    /// The time, weather, health rules and sculk table every level of this game shares.
+    pub level_data: LevelData,
+    /// The side, registries and mod settings of this game's resource generation, which
+    /// its menus lend to the hooks they fire inside a loop; rebuilt by `refresh_loop_context`.
+    pub loop_context: Arc<sunrise_world::native_load_context::LoopContext>,
+    /// This thread's authority over the game's tick-owned state (`parallel::TickThread`): a
+    /// `Game` never leaves the thread that built it.
+    pub tick: sunrise_sim::parallel::TickThread,
+    /// Authoritative store for this game side's native mod settings registered with `SettingsRegistrar::register_setting`.
+    pub native_settings: native_hooks::mod_settings::SharedSettings,
+    /// The native damage hooks every level of this game lends to its hits.
+    pub damage_hooks: sunrise_sim::health::DamageHooks,
+    pub creatures: creatures::Creatures,
+    /// The hand an item use acts with (`InteractionHand`): the off hand only
+    /// for its turn in `use_item` and while its item is being used.
+    pub hand: Hand,
+    /// This game's world is autosaving this tick (`MinecraftServer.isSaving`).
+    pub autosaving: bool,
+    pub flash: u32,
+    pub server_items: Option<Arc<Items>>,
+    pub end: end_state::EndState,
+    pub painting_variants: sunrise_gameplay_common::painting_variants::PaintingVariants,
+    pub maps: maps::Maps,
+    /// The mount the last `position_rider` put the player on, to tell the tick
+    /// a seat is taken (`Entity.moveTo`, no camera sweep) from the ones that
+    /// follow it (`positionRider`, interpolated as usual).
+    pub posed_rider: Option<u32>,
+    /// Block entity data of broken blocks waiting for their dropped item.
+    pub pending: spill_common::Pending,
+    /// The open `host.transaction`s, innermost last (`transactions.rs`).
+    pub transactions: transactions::OpenTransactions,
+    /// Block-entity positions retained between ticks for client effects.
+    pub spawner_tick_positions: Vec<sunrise_level::block_entities::Pos>,
+    pub trial_spawner_tick_positions: Vec<sunrise_level::block_entities::Pos>,
+    /// The `[[native.loop]]` slots' state, per published loop (`published_loops.rs`).
+    loop_states: published_loops::LoopStates,
+    pub item_features: sunrise_items::creative_catalog::ItemFeatureRequirements,
+    pub creative_contents: native_hooks::CreativeCache,
+    pub entity_initialization: entity_initialization_common::EntityInitialization,
+    pub kinetic_feedback: sunrise_level::fast_hash::FxHashMap<i32, i64>, // LOOKUP
+    pub control: Option<sunrise_sim::control::Server>,
+    /// Sunrise mods (`game/modding/mods/mod.rs`), none running unless turned on.
+    pub mods: mods::ModsState,
+    /// Every item and recipe, for mods (`game/modding/native_recipes.rs`), made once.
+    pub recipe_tables: native_recipe_tables::RecipeTables,
+    /// The native lifecycle bookkeeping.
+    pub native_lifecycle: native_lifecycle_common::NativeLifecycle,
+    /// The game's `config/` folder beside `options.txt` (or `server.properties` on a dedicated server), lent by `Host::config_dir`.
+    pub config_root: std::sync::Arc<std::path::Path>,
+    /// Native mods' config files this game loaded (game/modding/native_configs.rs).
+    pub native_configs: native_configs::NativeConfigs,
+    /// Private custom-book connection and placement state.
+    pub native_net: native_net_common::NativeNet,
+    /// What happened, for `events` and `wait-for` (game/runtime/events.rs).
+    pub events: events_common::Events,
+    /// The overworld's last `sky_darken` and its inputs (time, rain, thunder).
+    sky_darken_memo: std::cell::Cell<Option<((Dim, i64, u32, u32), i32)>>,
+    pub entity_attachments: native_collider_state::EntityMaps,
+    pub collider_placements: native_collider_state::Placements,
+    /// Typed per-level membership follows dimensions, not the temporary world swap.
+    pub attachment_indexes: attachment_indexes::Indexes,
+    /// The passages mods registered in each level, and a client's copy (`native_passages.rs`).
+    pub passages: native_passages::Passages,
+    /// Live attachments and original snapshots retained during player replacement.
+    pub player_state: player_state::PlayerState,
+    pub ui: chat_common::WorldCommandState,
+    pub score: scoreboard_common::ScoreState,
+    pub adv: advancements_common::AdvState,
+}
+/// The state of the acting player: what a player's turn exchanges as a whole.
+pub struct CommonPlayer {
+    /// The record's one body state: its K4 body inline when live, else the values it holds.
+    pub player: sunrise_sim::lan::BodyState,
+    pub spawn: Option<Vec3>,
     pub eye: f32,
     pub yaw: f32,
     pub pitch: f32,
@@ -1653,34 +1798,13 @@ pub struct CommonGame<'a> {
     pub container: Option<(i32, i32, i32)>,
     /// Open workstation menu (enchanting table, anvil, ...).
     pub station: Option<stations_common::Station>,
-    /// Status effects and thrown potions (game/items/potions.rs).
-    pub potions: potions_common::PotionState,
-    pub scratch_slot: Option<ItemStack>,
     pub mining: Option<Mining>,
     pub use_delay: u32,
     pub creative: bool,
     /// The game mode; `creative` mirrors `mode == Creative`.
     pub mode: sunrise_command::args::GameMode,
-    /// Minecraft.pause: a single-player screen that pauses the game is open.
-    pub pause: bool,
-    pub ticks: u64,
-    /// What ends the game with an error; kept as it is, so main can tell a debug crash.
-    pub error: Option<Box<dyn std::error::Error>>,
-    pub level: Level,
-    /// The side, registries and mod settings of this game's resource generation, which
-    /// its menus lend to the hooks they fire inside a loop; rebuilt by `refresh_loop_context`.
-    pub loop_context: Arc<sunrise_world::native_load_context::LoopContext>,
-    /// This thread's authority over the game's tick-owned state (`parallel::TickThread`): a
-    /// `Game` never leaves the thread that built it.
-    pub tick: sunrise_sim::parallel::TickThread,
-    /// Authoritative store for this game side's native mod settings registered with `SettingsRegistrar::register_setting`.
-    pub native_settings: native_hooks::mod_settings::SharedSettings,
-    /// The native damage hooks every level of this game lends to its hits.
-    pub damage_hooks: sunrise_sim::health::DamageHooks,
-    pub entities: entity_store::EntityStore,
-    /// `mobs` by network id, for the packets that name one (`game/mobs/mob_index.rs`).
-    pub mob_index: mob_index::MobIndex,
-    pub creatures: creatures::Creatures,
+    /// `Player.getAbilities()`; the body's flight flags follow it.
+    pub abilities: sunrise_sim::lan::abilities::PlayerAbilities,
     /// Item being used (eaten): hotbar slot and ticks used.
     pub using: Option<(usize, u32)>,
     /// `getUseDuration` at the use's start, as a mod left it (`game/items/item_use.rs`).
@@ -1697,82 +1821,20 @@ pub struct CommonGame<'a> {
     /// the fields above. Nothing in the game reads these yet; they are kept
     /// for mods and saves.
     pub equipment: sunrise_items::equipment::Equipment,
-    /// The hand an item use acts with (`InteractionHand`): the off hand only
-    /// for its turn in `use_item` and while its item is being used.
-    pub hand: Hand,
     /// `Player.getCooldowns()`: the `use_cooldown` component's entries, what
     /// `itemDecorations` shades a slot by. A server's players have their own
-    /// (`GuestPlay::cooldowns`), swapped in for their turn.
+    /// (`PlayerRecord`), swapped in for their turn.
     pub cooldowns: sunrise_items::cooldowns::Cooldowns,
-    /// This game's world is autosaving this tick (`MinecraftServer.isSaving`).
-    pub autosaving: bool,
     pub experience: Experience,
     /// `Player.DATA_SCORE_ID`, independent of `totalExperience`.
     pub player_score: i32,
     /// The arm swing (`LivingEntity.SwingState`) and how many swings started.
     pub swing: sunrise_sim::first_person_sim::SwingState,
     pub swings_started: u32,
-    pub flash: u32,
     /// The head of the bed while sleeping; the visual timer also survives waking.
     pub sleeping: Option<[i32; 3]>,
     pub sleep_timer: i32,
-    pub dim: Dim,
-    pub server_items: Option<Arc<Items>>,
-    /// The world is superflat (`ServerLevel.isFlat`, for every dimension).
-    pub world_flat: bool,
     pub portal_player: sunrise_sim::nether_portal::PortalState,
-    pub portal_sections: sunrise_sim::portal_sections::PortalSections,
-    pub end: end_state::EndState,
-    pub block_ticks: Ticks,
-    pub level_events: Vec<LevelEvent>,
-    pub painting_variants: sunrise_gameplay_common::painting_variants::PaintingVariants,
-    pub maps: maps::Maps,
-    /// The boat the player rides.
-    pub riding: Option<u32>,
-    /// The mount the last `position_rider` put the player on, to tell the tick
-    /// a seat is taken (`Entity.moveTo`, no camera sweep) from the ones that
-    /// follow it (`positionRider`, interpolated as usual).
-    pub posed_rider: Option<u32>,
-    /// Block entity data of broken blocks waiting for their dropped item.
-    pub pending: spill_common::Pending,
-    /// The player's fishing hook.
-    pub hook: sunrise_sim::join_seq::ResidentSlot<fishing_common::Hook>,
-    /// The open `host.transaction`s, innermost last (`transactions.rs`).
-    pub transactions: transactions::OpenTransactions,
-    /// Block-entity positions retained between ticks for client effects.
-    pub spawner_tick_positions: Vec<sunrise_level::block_entities::Pos>,
-    pub trial_spawner_tick_positions: Vec<sunrise_level::block_entities::Pos>,
-    /// The `[[native.loop]]` slots' state, per published loop (`published_loops.rs`).
-    loop_states: published_loops::LoopStates,
-    pub item_features: sunrise_items::creative_catalog::ItemFeatureRequirements,
-    pub creative_contents: native_hooks::CreativeCache,
-    pub entity_initialization: entity_initialization_common::EntityInitialization,
-    pub kinetic_feedback: HashMap<i32, i64>,
-    pub control: Option<sunrise_sim::control::Server>,
-    /// Sunrise mods (`game/modding/mods/mod.rs`), none running unless turned on.
-    pub mods: mods::ModsState,
-    /// Every item and recipe, for mods (`game/modding/native_recipes.rs`), made once.
-    pub recipe_tables: native_recipe_tables::RecipeTables,
-    /// The native lifecycle bookkeeping.
-    pub native_lifecycle: native_lifecycle_common::NativeLifecycle,
-    pub resident_entities: resident_state::ResidentEntities,
-    /// The game's `config/` folder beside `options.txt` (or `server.properties` on a dedicated server), lent by `Host::config_dir`.
-    pub config_root: std::sync::Arc<std::path::Path>,
-    /// Native mods' config files this game loaded (game/modding/native_configs.rs).
-    pub native_configs: native_configs::NativeConfigs,
-    /// Private custom-book connection and placement state.
-    pub native_net: native_net_common::NativeNet,
-    /// What happened, for `events` and `wait-for` (game/runtime/events.rs).
-    pub events: events_common::Events,
-    /// The overworld's last `sky_darken` and its inputs (time, rain, thunder).
-    sky_darken_memo: std::cell::Cell<Option<((Dim, i64, u32, u32), i32)>>,
-    pub persist: entity_memory::EntityMemory,
-    pub entity_attachments: native_collider_state::EntityMaps,
-    pub collider_placements: native_collider_state::Placements,
-    /// Typed per-level membership follows dimensions, not the temporary world swap.
-    pub attachment_indexes: attachment_indexes::Indexes,
-    /// The passages mods registered in each level, and a client's copy (`native_passages.rs`).
-    pub passages: native_passages::Passages,
     /// MultiPlayerGameMode.previousLocalPlayerMode (F3+N goes back to it).
     pub previous_mode: Option<sunrise_command::args::GameMode>,
     /// `Player.entityInteractionRange` and `blockInteractionRange`, refreshed
@@ -1780,15 +1842,229 @@ pub struct CommonGame<'a> {
     /// +2): the pick helpers' `&self` reach.
     pub entity_reach: f64,
     pub block_reach: f64,
-    /// Live attachments and original snapshots retained during player replacement.
-    pub player_state: player_state::PlayerState,
-    pub ui: chat_common::WorldCommandState,
     pub mount: mounts_common::MountState,
     pub stats: sunrise_gameplay_common::stats::Stats,
-    pub score: scoreboard_common::ScoreState,
-    pub border: sunrise_level::worldborder::WorldBorder,
-    pub adv: advancements_common::AdvState,
+    pub adv_progress: sunrise_sim::advancements::Progress,
+    pub adv_loaded: bool,
+    /// The inventory last seen by `inventory_changed`.
+    pub adv_last_inventory: u64,
+    pub potion_effects: sunrise_level::effects::PlayerEffects,
+    /// Death message key set by the cause of death (e.g. /kill).
+    pub death_cause: Option<String>,
 }
+
+/// A player with nothing in it: what a guest's boxes hold before their first turn, where every
+/// field the turn sets from the hub row is overwritten and the rest starts as the types default.
+impl Default for CommonPlayer {
+    fn default() -> Self {
+        Self {
+            player: Default::default(),
+            spawn: Default::default(),
+            eye: Default::default(),
+            yaw: Default::default(),
+            pitch: Default::default(),
+            inventory: Default::default(),
+            selected: Default::default(),
+            carried: Default::default(),
+            craft_grid: Default::default(),
+            craft_size: Default::default(),
+            container: Default::default(),
+            station: Default::default(),
+            mining: Default::default(),
+            use_delay: Default::default(),
+            creative: Default::default(),
+            mode: sunrise_command::args::GameMode::Survival,
+            abilities: Default::default(),
+            using: Default::default(),
+            use_duration: Default::default(),
+            use_start: Default::default(),
+            armor: Default::default(),
+            offhand: Default::default(),
+            equipment: Default::default(),
+            cooldowns: Default::default(),
+            experience: Default::default(),
+            player_score: Default::default(),
+            swing: Default::default(),
+            swings_started: Default::default(),
+            sleeping: Default::default(),
+            sleep_timer: Default::default(),
+            portal_player: Default::default(),
+            previous_mode: Default::default(),
+            entity_reach: Default::default(),
+            block_reach: Default::default(),
+            mount: Default::default(),
+            stats: Default::default(),
+            adv_progress: Default::default(),
+            adv_loaded: Default::default(),
+            adv_last_inventory: Default::default(),
+            potion_effects: Default::default(),
+            death_cause: Default::default(),
+        }
+    }
+}
+
+impl CommonPlayer {
+    /// What `AdvState::default()` used to reset beside the tree: the player's own progress.
+    pub fn reset_advancements(&mut self) {
+        self.adv_progress = Default::default();
+        self.adv_loaded = Default::default();
+        self.adv_last_inventory = Default::default();
+    }
+    /// What `PotionState::default()` used to reset beside the thrown potions.
+    pub fn reset_potions(&mut self) {
+        self.potion_effects = Default::default();
+    }
+}
+
+/// The two halves a side's turn is made of, one pair per side.
+pub trait TurnSide {
+    type Lv;
+    type Pl;
+}
+
+/// The level and the acting player the common code works on.
+pub struct CommonTurn {
+    pub lv: Box<CommonLevel>,
+    pub pl: Box<CommonPlayer>,
+}
+
+/// What a turn is handed: the common boxes and the side's own.
+pub struct Turn<S: TurnSide> {
+    pub common: CommonTurn,
+    pub lv: S::Lv,
+    pub pl: S::Pl,
+}
+
+/// A side state names the turn its side runs.
+pub trait HasTurn {
+    type TurnSide: TurnSide;
+}
+
+/// The state of one level: what a level exchange moves as a whole.
+pub struct CommonLevel {
+    pub world: World,
+    pub store:
+        sunrise_sim::store::entity_store::EntityStore<sunrise_sim::store::occupant::ServerOccupant>,
+    pub bodies: resident_state::LevelBodies,
+    dim: Dim,
+    clock: clocks::ClockId,
+    pub end: end_state::EndLevelState,
+    pub block_ticks: Ticks,
+    pub level_events: Vec<LevelEvent>,
+    pub persist: entity_memory::EntityMemory,
+    pub border: sunrise_level::worldborder::WorldBorder,
+    /// Composter streams by chunk, owned by this storage lifetime.
+    pub composter_randoms: transactions::ComposterRandoms,
+    /// Per-chunk portal-block cache of this level's world; a new lifetime starts empty.
+    pub portal_sections: sunrise_sim::portal_sections::PortalSections,
+    /// The world is superflat (`ServerLevel.isFlat`, the same for every dimension).
+    pub world_flat: bool,
+    instance_id: u64,
+}
+
+impl CommonLevel {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        world: World,
+        dim: Dim,
+        clock_id: clocks::ClockId,
+        end: end_state::EndLevelState,
+        block_ticks: Ticks,
+        level_events: Vec<LevelEvent>,
+        persist: entity_memory::EntityMemory,
+        border: sunrise_level::worldborder::WorldBorder,
+    ) -> Self {
+        let instance_id = Self::next_instance_id();
+        let store = sunrise_sim::store::entity_store::EntityStore::new(
+            sunrise_sim::store::level_lifetime::LevelLifetime {
+                key: sunrise_core::LevelKey::from_interned_id(dim.id()),
+                instance: sunrise_sim::store::level_lifetime::LevelInstance::new(instance_id)
+                    .expect("non-zero instance id"),
+            },
+        );
+        Self {
+            world,
+            store,
+            bodies: resident_state::LevelBodies::default(),
+            dim,
+            clock: clock_id,
+            end,
+            block_ticks,
+            level_events,
+            persist,
+            border,
+            composter_randoms: Default::default(),
+            portal_sections: Default::default(),
+            world_flat: false,
+            instance_id,
+        }
+    }
+
+    #[inline(always)]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    #[inline(always)]
+    pub fn dim(&self) -> Dim {
+        self.dim
+    }
+
+    #[inline(always)]
+    pub fn clock(&self) -> clocks::ClockId {
+        self.clock
+    }
+
+    /// Ends `slot`'s storage lifetime and installs `dim`'s next one, a new level on `world` with `slot`'s other parts; returns the old world to drop.
+    pub fn replace_lifetime(
+        slot: &mut Self,
+        dim: Dim,
+        clock_id: clocks::ClockId,
+        world: World,
+        tx: &transactions::OpenTransactions,
+    ) -> World {
+        assert!(
+            tx.releases(slot.instance_id),
+            "cannot replace world storage while referenced by an open transaction"
+        );
+        let next = Self::succeeding(slot, dim, clock_id, world);
+        std::mem::replace(slot, next).world
+    }
+
+    /// Ends a test fixture's storage lifetime and installs `dim`'s next one on the same world.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replace_lifetime_for_test(slot: &mut Self, dim: Dim, clock_id: clocks::ClockId) {
+        let air = slot.world.air;
+        let world = std::mem::replace(&mut slot.world, World::new(air, 0));
+        let next = Self::succeeding(slot, dim, clock_id, world);
+        *slot = next;
+    }
+
+    /// A new level for `dim` on `world` that takes `old`'s End state, ticks, events, memory, border and flatness; its store, bodies and portal cache start empty.
+    fn succeeding(old: &mut Self, dim: Dim, clock_id: clocks::ClockId, world: World) -> Self {
+        let world_flat = old.world_flat;
+        let mut next = Self::new(
+            world,
+            dim,
+            clock_id,
+            std::mem::take(&mut old.end),
+            std::mem::take(&mut old.block_ticks),
+            std::mem::take(&mut old.level_events),
+            std::mem::take(&mut old.persist),
+            std::mem::take(&mut old.border),
+        );
+        next.world_flat = world_flat;
+        next
+    }
+
+    fn next_instance_id() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("common level identities exhausted")
+    }
+}
+
 /// The open world's dimensions past vanilla's three. One per process, as a window
 /// and its server thread name the same dimensions.
 pub static EXTRA_DIMS: std::sync::RwLock<Vec<mod_api::DimensionKey>> =
@@ -1805,15 +2081,23 @@ pub enum Dim {
     Extra(mod_api::DimensionKey),
 }
 impl Dim {
+    /// The dimension named by `key`; every key past the three built-ins is an `Extra`, resident or not.
+    pub fn from_key(key: mod_api::DimensionKey) -> Self {
+        match key {
+            mod_api::DimensionKey::OVERWORLD => Self::Overworld,
+            mod_api::DimensionKey::NETHER => Self::Nether,
+            mod_api::DimensionKey::END => Self::End,
+            key => Self::Extra(key),
+        }
+    }
+
     /// The level the world has for `level`; None for a `Custom` level it lacks.
     pub fn from_level(level: LevelDimension) -> Option<Self> {
         Some(match level {
             LevelDimension::Overworld => Self::Overworld,
             LevelDimension::Nether => Self::Nether,
             LevelDimension::End => Self::End,
-            LevelDimension::Custom(key) => {
-                Self::exists(key.id()).then(|| Self::from_id(key.id()))?
-            }
+            LevelDimension::Custom(key) => Self::try_from_id(key.id())?,
         })
     }
 
@@ -1837,7 +2121,8 @@ impl Dim {
         level
             .world_spawn_dimension
             .as_deref()
-            .map_or(Self::Overworld, Self::from_id)
+            .and_then(Self::try_from_id)
+            .unwrap_or(Self::Overworld)
     }
 
     /// The level as block behaviour and the mods name it.
@@ -1869,12 +2154,22 @@ impl Dim {
             }
         }
     }
-    pub fn from_id(id: &str) -> Self {
+    /// The level `id` names when the open world has it; `None` for a name it does not know.
+    pub fn try_from_id(id: &str) -> Option<Self> {
+        match id {
+            "minecraft:overworld" => Some(Self::Overworld),
+            "minecraft:the_nether" => Some(Self::Nether),
+            "minecraft:the_end" => Some(Self::End),
+            _ => Self::extra(id),
+        }
+    }
+    /// The level `id` names whether or not the world has published it yet, unlike [`Self::try_from_id`].
+    pub fn named(id: &str) -> Self {
         match id {
             "minecraft:overworld" => Self::Overworld,
             "minecraft:the_nether" => Self::Nether,
             "minecraft:the_end" => Self::End,
-            _ => Self::extra(id).unwrap_or(Self::Overworld),
+            _ => Self::Extra(mod_api::__private::dimension_key(id)),
         }
     }
     /// `Level.getSeaLevel` of the level: the sea level its noise settings give a mod's level, else
@@ -1933,7 +2228,7 @@ impl Dim {
         *EXTRA_LEVELS.write().unwrap() = extra;
     }
     /// Adds the dimension `id` a remote server sent, which no local world told of, so that
-    /// [`Self::from_id`] finds it.
+    /// [`Self::try_from_id`] finds it.
     pub fn add_extra(id: &str) {
         if !Self::exists(id) {
             let key = mod_api::__private::dimension_key(id);
@@ -2172,8 +2467,8 @@ impl crate::game::CommonGame<'_> {
     /// `Level.canHaveWeather`, from the level's dimension type (sky light, no
     /// ceiling) and the End, which vanilla names by id. Every rain, thunder
     /// and lightning rule asks this, never the dimension's id.
-    fn level_key(&self) -> sunrise_core::LevelKey {
-        sunrise_core::LevelKey::builtin_or_overworld(self.dim.id())
+    fn level_key(&self, lp: &crate::game::CommonTurn) -> sunrise_core::LevelKey {
+        sunrise_core::LevelKey::builtin_or_overworld(lp.lv.dim().id())
     }
     pub fn dimension_type_of(
         &self,
@@ -2184,8 +2479,8 @@ impl crate::game::CommonGame<'_> {
         )
     }
 
-    pub fn eye_position(&self) -> Option<[f64; 3]> {
-        let p = self.player.as_ref()?;
+    pub fn eye_position(&self, lp: &crate::game::CommonTurn) -> Option<[f64; 3]> {
+        let p = lp.pl.player.as_ref()?;
         Some([
             p.position.x,
             p.position.y + f64::from(p.dimensions.eye_height),
@@ -2193,8 +2488,8 @@ impl crate::game::CommonGame<'_> {
         ])
     }
     /// `Player.blockInteractionRange`: the block pick's and mining's reach.
-    pub fn reach(&self) -> f64 {
-        self.block_reach
+    pub fn reach(&self, lp: &crate::game::CommonTurn) -> f64 {
+        lp.pl.block_reach
     }
     /// Outline shapes that depend on more than the block state, as one box
     /// in block space: `LightBlock` and `ScaffoldingBlock.getShape` are a full
@@ -2203,9 +2498,11 @@ impl crate::game::CommonGame<'_> {
     /// grows with the lid (`ShulkerBoxBlockEntity.getBoundingBox`).
     fn context_outline(
         &self,
+        lp: &crate::game::CommonTurn,
         pos: [i32; 3],
         state: BlockStateId,
         player_context: bool,
+        // LOOKUP
         shulkers: &sunrise_level::fast_hash::FxHashMap<
             [i32; 3],
             sunrise_level::shulker_box::Shulker,
@@ -2213,7 +2510,7 @@ impl crate::game::CommonGame<'_> {
     ) -> Option<[f64; 6]> {
         let name = &self.res.facts().get(state).name;
         if matches!(&**name, "minecraft:light" | "minecraft:scaffolding") {
-            return (player_context && self.held().is_some_and(|s| *s.item == **name))
+            return (player_context && self.held(lp).is_some_and(|s| *s.item == **name))
                 .then_some([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         }
         if !crate::chests::is_shulker_box(name) {
@@ -2246,61 +2543,17 @@ impl crate::game::CommonGame<'_> {
     /// pose and blindness (Player.isMobilityRestricted, which stops a sprint).
     /// The window's or the guest's own body reads the item in its selected slot
     /// (`getMainHandItem`) for the shapes that depend on it.
-    pub fn sync_main_hand(&mut self) {
-        let held = self
+    pub fn sync_main_hand(&mut self, lp: &mut crate::game::CommonTurn) {
+        let held = lp
+            .pl
             .inventory
-            .get(self.selected)
+            .get(lp.pl.selected)
             .and_then(Option::as_ref)
             .filter(|stack| stack.count > 0)
             .map(|stack| stack.item.clone());
-        if let Some(player) = self.player.as_mut() {
+        if let Some(player) = lp.pl.player.as_mut() {
             player.main_hand = held;
         }
-    }
-    /// Where a loot roll at `origin` happens, for a mod's own loot kinds:
-    /// the block entity it may copy from, and this level as
-    /// `LootContext.getLevel` gives it (`Level.isRaining`: rain above 0.2;
-    /// `isThundering`: thunder above 0.9; neither where `canHaveWeather` is
-    /// false: a level with a ceiling or no sky light, or the End).
-    pub fn loot_place_at(
-        &self,
-        origin: [f64; 3],
-        block_entity: Option<sunrise_core::nbt::Tag>,
-    ) -> sunrise_world::loot::LootPlace {
-        let (block_entity, block_components) = match block_entity {
-            Some(saved) => {
-                let source = spill_common::source_snapshot(saved, None, None);
-                (Some(source.nbt), Some(source.components))
-            }
-            None => (None, None),
-        };
-        let levels = self.world.weather.levels(1.0);
-        // Level.canHaveWeather: sky light, no ceiling and not the End.
-        let can_have_weather =
-            self.world.shape.sky_light && !self.world.shape.has_ceiling && self.dim != Dim::End;
-        let (raining, thundering) = weather::loot_weather(levels, can_have_weather);
-        sunrise_world::loot::LootPlace {
-            origin: Some(origin),
-            block_entity,
-            block_components,
-            storage: Some(self.score.storage.snapshot()),
-            level: Some(sunrise_world::loot::LootLevel {
-                dimension: self.dim.id().to_owned(),
-                game_time: self.world.game_time,
-                day_time: self.world.day_time,
-                raining,
-                thundering,
-                clocks: self.loot_clock_ticks(),
-            }),
-        }
-    }
-    /// The item entities `tick_dropped_items` took out, back in the level,
-    /// before those its hooks spawned meanwhile (`addFreshEntity` appends).
-    /// They keep their join numbers; the spawned ones got theirs on joining.
-    pub fn put_back_dropped(&mut self, items: sunrise_sim::join_seq::JoinList<ItemEntity>) {
-        self.entities
-            .dropped
-            .restore(items, sunrise_sim::join_seq::RestoreOrder::SurvivorsFirst);
     }
     /// `AbstractCandleBlock.getParticleOffsets`, in sixteenths of a block:
     /// `CandleBlock.PARTICLE_OFFSETS` by its `candles` (one to four wicks),
@@ -2320,24 +2573,24 @@ impl crate::game::CommonGame<'_> {
         }
     }
     /// A column whose surface is a full solid, non-fluid, non-leaf block open to the sky.
-    pub fn land_column(&self, x: i32, z: i32) -> Option<i32> {
-        if self.dim == Dim::Nether {
+    pub fn land_column(&self, lp: &crate::game::CommonTurn, x: i32, z: i32) -> Option<i32> {
+        if lp.lv.dim() == Dim::Nether {
             // Below the bedrock ceiling: a solid floor with two air blocks above.
             for y in (32..120).rev() {
-                let floor = self.res.facts().get(self.world.block(x, y - 1, z));
+                let floor = self.res.facts().get(lp.lv.world.block(x, y - 1, z));
                 if floor.full_collision
                     && floor.fluid == Fluid::None
-                    && self.res.facts().is_air(self.world.block(x, y, z))
-                    && self.res.facts().is_air(self.world.block(x, y + 1, z))
+                    && self.res.facts().is_air(lp.lv.world.block(x, y, z))
+                    && self.res.facts().is_air(lp.lv.world.block(x, y + 1, z))
                 {
                     return Some(y);
                 }
             }
             return None;
         }
-        let mut y = self.world.top_y() - 1;
-        while y > self.world.bottom_y() {
-            let s = self.world.block(x, y, z);
+        let mut y = lp.lv.world.top_y() - 1;
+        while y > lp.lv.world.bottom_y() {
+            let s = lp.lv.world.block(x, y, z);
             if !self.res.facts().is_air(s) {
                 let f = self.res.facts().get(s);
                 let ok = f.full_collision
@@ -2361,20 +2614,24 @@ impl crate::game::CommonGame<'_> {
 
     /// The cauldron at `pos`, and whether water is above it
     /// (`CauldronInteractions.isUnderWater`).
-    pub fn cauldron_at(&self, pos: [i32; 3]) -> Option<(sunrise_world::chunk::BlockState, bool)> {
+    pub fn cauldron_at(
+        &self,
+        lp: &crate::game::CommonTurn,
+        pos: [i32; 3],
+    ) -> Option<(sunrise_world::chunk::BlockState, bool)> {
         let registry = self.pack.assets.registry;
-        let id = self.world.block(pos[0], pos[1], pos[2]);
+        let id = lp.lv.world.block(pos[0], pos[1], pos[2]);
         let state = registry
             .state(id)
             .filter(|s| cauldron_interactions::snapshot().contains_block(&s.name))
             .cloned()?;
-        let above = self.world.block(pos[0], pos[1] + 1, pos[2]);
+        let above = lp.lv.world.block(pos[0], pos[1] + 1, pos[2]);
         let under_water = cauldrons::is_under_water(self.res.facts(), above);
         Some((state, under_water))
     }
 
-    pub fn bed_facing(&self, head: [i32; 3]) -> i32 {
-        let state = self.world.block(head[0], head[1], head[2]);
+    pub fn bed_facing(&self, lp: &crate::game::CommonTurn, head: [i32; 3]) -> i32 {
+        let state = lp.lv.world.block(head[0], head[1], head[2]);
         let facing = self
             .pack
             .assets
@@ -2386,42 +2643,27 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// Clear all entity collections shared by server and client games.
-    pub fn clear_shared_entities(&mut self) {
-        self.entities.mobs.clear();
-        self.entities.dropped.clear();
-        self.entities.orbs.clear();
-        self.entities.projectiles.clear();
-        self.entities.falling.clear();
-        self.entities.tnts.clear();
-        self.entities.boats.clear();
-        self.entities.carts.clear();
-        self.entities.armor_stands.clear();
-        self.entities.cushions.clear();
-        self.entities.item_frames.clear();
-        self.entities.paintings.clear();
-        self.entities.dragon.discard();
-        self.entities.crystals.clear();
-        self.entities.breath_clouds.clear();
-        self.entities.tridents.clear();
-        self.entities.rockets.clear();
-        self.entities.bolts.clear();
-        self.entities.ominous_spawners.clear();
-        self.entities.fangs.list.clear();
-        self.potions.clear_thrown();
-        self.end.clear_remote_eyes();
-        self.riding = None;
-        self.persist = Default::default();
+    pub fn clear_shared_entities(&mut self, lp: &mut crate::game::CommonTurn) {
+        lp.lv.store = sunrise_sim::store::entity_store::EntityStore::new(lp.lv.store.lifetime());
+        lp.lv.bodies.clear();
+        lp.lv.persist = Default::default();
         self.entity_attachments.clear();
     }
 
     /// The non-air blocks of a box in this world, with counts per block.
-    pub fn blocks_json(&self, lo: [i32; 3], hi: [i32; 3]) -> serde_json::Value {
+    pub fn blocks_json(
+        &self,
+        lp: &crate::game::CommonTurn,
+        lo: [i32; 3],
+        hi: [i32; 3],
+    ) -> serde_json::Value {
         let mut list = Vec::new();
+        // LOOKUP
         let mut census: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
         for y in lo[1]..=hi[1] {
             for z in lo[2]..=hi[2] {
                 for x in lo[0]..=hi[0] {
-                    let state = self.world.block(x, y, z);
+                    let state = lp.lv.world.block(x, y, z);
                     if self.res.facts().is_air(state) {
                         continue;
                     }
@@ -2452,6 +2694,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// built-in level's.
     fn dimension_type<'__loan>(
         &'__loan self,
+        lp: &crate::game::Turn<Self::TurnSide>,
     ) -> &'__loan sunrise_world::dimension_type::DimensionFacts
     where
         '__sg: '__loan,
@@ -2467,7 +2710,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let level = remote
             .map(|(name, _)| name)
             .filter(|level| !level.is_empty())
-            .unwrap_or_else(|| self.dim.id());
+            .unwrap_or_else(|| lp.common.lv.dim().id());
         self.dimension_facts_for(
             sunrise_core::LevelKey::parse(level).unwrap_or(sunrise_core::LevelKey::OVERWORLD),
         )
@@ -2494,16 +2737,31 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             DimensionFacts::of_level(key)
         }
     }
-    fn outline_context_kind(&self) -> sunrise_world::collision_context::EntityContextKind {
-        self.side_outline_camera_kind()
+    fn outline_context_kind(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+    ) -> sunrise_world::collision_context::EntityContextKind {
+        self.side_outline_camera_kind(lp)
     }
     /// A block's outline boxes in world space (`getShape` plus the random offset).
-    fn outline_boxes(&self, pos: [i32; 3]) -> Vec<[f64; 6]> {
-        self.outline_boxes_in_context(&self.world, self.side_state().shulkers(), pos, true)
+    fn outline_boxes(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        pos: [i32; 3],
+    ) -> Vec<[f64; 6]> {
+        self.outline_boxes_in_context(
+            lp,
+            &lp.common.lv.world,
+            self.side_state().shulkers(lp),
+            pos,
+            true,
+        )
     }
     fn outline_boxes_in_context(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         world: &World,
+        // LOOKUP
         shulkers: &sunrise_level::fast_hash::FxHashMap<
             [i32; 3],
             sunrise_level::shulker_box::Shulker,
@@ -2512,6 +2770,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         player_context: bool,
     ) -> Vec<[f64; 6]> {
         self.outline_boxes_iter(
+            lp,
             world,
             world.block(pos[0], pos[1], pos[2]),
             shulkers,
@@ -2523,6 +2782,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// The declared outline uses vanilla's inside-ray test and interaction override.
     fn clip_declared_outline(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         state: BlockStateId,
         pos: [i32; 3],
         origin: [f64; 3],
@@ -2534,8 +2794,14 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let facts = self.res.facts().get(state);
         let cached = self.collision.cached_shapes();
         use native_state_shapes::Outline;
-        let (outline, offset) =
-            self.selected_outline(&self.world, state, self.side_state().shulkers(), pos, true);
+        let (outline, offset) = self.selected_outline(
+            lp,
+            &lp.common.lv.world,
+            state,
+            self.side_state().shulkers(lp),
+            pos,
+            true,
+        );
         let boxes: Cow<'_, [Aabb]> = match outline {
             Outline::Published(shape) | Outline::Declared(shape, _) => Cow::Borrowed(shape.boxes()),
             Outline::Dynamic(b) => Cow::Owned(vec![Aabb::new(
@@ -2595,56 +2861,68 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     /// The first block outline hit within `reach` along the unit `dir`.
-    fn clip_ray(&self, origin: [f64; 3], dir: [f64; 3], reach: f64) -> Option<Hit> {
-        self.clip_ray_fluids(origin, dir, reach, false)
+    fn clip_ray(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        reach: f64,
+    ) -> Option<Hit> {
+        self.clip_ray_fluids(lp, origin, dir, reach, false)
     }
     /// `LocalPlayer.moveTowardsClosestSpace` at the body's four corners
     /// (aiStep, unless a spectator or a passenger): a corner inside a
     /// suffocating block sets a 0.1 speed towards the nearest side that is
     /// free, on that side's axis; a later corner overwrites an earlier one.
     /// Suffocating is `LocalPlayer.suffocatesAt` (`closest_space_nudge`).
-    fn closest_space_nudge(&self) -> [Option<f64>; 2] {
-        match self.player.as_ref() {
-            Some(p) if !p.spectator && self.riding.is_none() => {
-                closest_space_nudge(p, &self.world, self.collision, self.level_suffocation())
-            }
+    fn closest_space_nudge(&self, lp: &crate::game::Turn<Self::TurnSide>) -> [Option<f64>; 2] {
+        let riding = self.side_player_vehicle(lp).is_some();
+        match lp.common.pl.player.as_ref() {
+            Some(p) if !p.spectator && !riding => closest_space_nudge(
+                p,
+                &lp.common.lv.world,
+                self.collision,
+                self.level_suffocation(),
+            ),
             _ => [None; 2],
         }
     }
-    fn sync_player_body(&mut self) {
-        self.sync_main_hand();
-        let glider = self.glider_worn();
-        let sleeping = self.sleeping.is_some();
-        let item_in_use = self
+    fn sync_player_body(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        self.sync_main_hand(&mut lp.common);
+        let glider = self.glider_worn(&lp.common);
+        let sleeping = lp.common.pl.sleeping.is_some();
+        let item_in_use = lp
+            .common
+            .pl
             .using
             .and_then(|(slot, _)| {
                 if slot == held_items::OFFHAND_SLOT {
-                    self.offhand.as_ref()
+                    lp.common.pl.offhand.as_ref()
                 } else {
-                    self.inventory.get(slot)?.as_ref()
+                    lp.common.pl.inventory.get(slot)?.as_ref()
                 }
             })
             .and_then(|s| self.items().get(&s.item));
         let item_use_speed = item_in_use.map(|i| i.use_speed);
         let item_use_slows_sprint = item_in_use.is_some_and(|i| !i.can_sprint);
-        let respiration = self.armor[0]
+        let respiration = lp.common.pl.armor[0]
             .as_ref()
             .map_or(0, |s| s.enchantment_level("minecraft:respiration") as i32);
-        let leather_boots = worn_boots::leather_boots(&self.armor);
-        let freeze_immune = self.wears_freeze_immune();
-        let nudge = self.closest_space_nudge();
-        let fast_lava = self.dimension_type().fast_lava;
-        let blind = self.potions.effects.get("blindness").is_some();
+        let leather_boots = worn_boots::leather_boots(&lp.common.pl.armor);
+        let freeze_immune = self.wears_freeze_immune(&lp.common);
+        let nudge = self.closest_space_nudge(lp);
+        let fast_lava = self.dimension_type(lp).fast_lava;
+        let blind = lp.common.pl.potion_effects.get("blindness").is_some();
         let server_owns_glide =
             !side_ops::world::SideOps::side_client_has_integrated(self.side_state());
-        let (common, state) = self.common_and_state_mut();
-        let Some(player) = common.player.as_mut() else {
+        let (_common, state) = self.common_and_state_mut();
+        let Some(player) = lp.common.pl.player.as_mut() else {
             return;
         };
         player.nudge = nudge;
         player.mobility_restricted = blind;
-        player.yaw = common.yaw;
-        player.pitch = common.pitch;
+        player.yaw = lp.common.pl.yaw;
+        player.pitch = lp.common.pl.pitch;
         player.auto_jump_enabled = state.auto_jump();
         player.item_use_speed = item_use_speed;
         player.item_use_slows_sprint = item_use_slows_sprint;
@@ -2665,82 +2943,110 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// the swing from being sent back to the player who made it). `thrown_from_hand` names the
     /// player as the thrower, as the drop key does. The item's id, none for an empty stack or a
     /// toss a mod canceled.
-    fn drop_stack_from_eyes(&mut self, stack: ItemStack, thrown_from_hand: bool) -> Option<u32> {
-        self.side_drop_stack_from_eyes(stack, thrown_from_hand)
+    fn drop_stack_from_eyes(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        stack: ItemStack,
+        thrown_from_hand: bool,
+    ) -> Option<u32> {
+        self.side_drop_stack_from_eyes(lp, stack, thrown_from_hand)
     }
     /// Run vanilla block behaviour against the world through `LevelAccess`.
     fn with_level<R>(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
     ) -> R {
-        self.ensure_stateful_entity_table();
-        let result = self.side_with_level_access(false, f);
-        self.side_after_with_level();
+        self.ensure_stateful_entity_table(lp);
+        let result = self.side_with_level_access(lp, false, f);
+        self.side_after_with_level(lp);
         result
     }
 
     /// Placement queries need neither trigger snapshots nor live factory setup or effect drains.
     fn with_placement_preview_level<R>(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         f: impl FnOnce(&Behaviours, &GameLevel<'_>, &Ticks) -> R,
     ) -> R {
-        self.side_with_level_access(true, |behaviours, level, ticks| f(behaviours, level, ticks))
+        self.side_with_level_access(lp, true, |behaviours, level, ticks| {
+            f(behaviours, level, ticks)
+        })
     }
 
-    fn native_block_ignite_allowed(&mut self, pos: BlockPos, cause: &'static str) -> bool {
-        self.with_level(|_, level, _| level.allow_block_ignite(pos, cause))
+    fn native_block_ignite_allowed(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        pos: BlockPos,
+        cause: &'static str,
+    ) -> bool {
+        self.with_level(lp, |_, level, _| level.allow_block_ignite(pos, cause))
     }
     fn native_cauldron_level_change_allowed(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         pos: BlockPos,
         from: i32,
         to: i32,
         reason: &'static str,
     ) -> bool {
-        self.with_level(|_, level, _| level.allow_cauldron_level_change(pos, from, to, reason))
+        self.with_level(lp, |_, level, _| {
+            level.allow_cauldron_level_change(pos, from, to, reason)
+        })
     }
     /// Level.setBlock(pos, state, UPDATE_ALL) with neighbour/shape updates.
-    fn level_set(&mut self, pos: [i32; 3], state: BlockStateId) -> Result<()> {
-        self.level_set_with_flags(pos, state, level_flags::UPDATE_ALL)
+    fn level_set(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        pos: [i32; 3],
+        state: BlockStateId,
+    ) -> Result<()> {
+        self.level_set_with_flags(lp, pos, state, level_flags::UPDATE_ALL)
     }
     /// Level.setBlock with the caller's update flags.
     fn level_set_with_flags(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         pos: [i32; 3],
         state: BlockStateId,
         flags: i32,
     ) -> Result<()> {
-        self.set_block_live(pos, state, flags, false);
-        self.side_process_level_events()
+        self.set_block_live(lp, pos, state, flags, false);
+        self.side_process_level_events(lp)
     }
 
     /// `Level.setBlock` with the full server available at the block-entity drop site.
     fn set_block_live(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         pos: [i32; 3],
         state: BlockStateId,
         flags: i32,
         create_entity: bool,
     ) -> bool {
-        self.side_set_block_live(pos, state, flags, create_entity)
+        self.side_set_block_live(lp, pos, state, flags, create_entity)
     }
-    fn attack_block(&mut self, pos: [i32; 3]) -> Result<()> {
-        let note = self.with_level(|b, level, ticks| {
+    fn attack_block(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        pos: [i32; 3],
+    ) -> Result<()> {
+        let note = self.with_level(lp, |b, level, ticks| {
             b.attack_block(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
         });
         // NoteBlock.attack awards the statistic.
         if note {
-            self.side_award_custom_stat("play_noteblock", 1);
+            self.side_award_custom_stat(lp, "play_noteblock", 1);
         }
-        self.side_process_level_events()
+        self.side_process_level_events(lp)
     }
     /// `DistanceManager`'s tickets of the level in place, from every player in
     /// it (the local player, LAN guests, a server's players; a spectator the
     /// rule skips holds none), its forced chunks and its portal tickets. A game
     /// with neither a server nor a player (the headless fixtures) ticks
     /// everywhere.
-    fn update_chunk_tickets(&mut self) {
-        self.side_update_chunk_tickets();
+    fn update_chunk_tickets(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        self.side_update_chunk_tickets(lp);
     }
 
     /// Copies the moving-piston block entities into the world, where the
@@ -2749,16 +3055,19 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// A client runs this for every block change that ends a piston's move,
     /// so it stays linear in the pistons moving: a clock of a thousand pistons
     /// ends two thousand moves at once.
-    fn sync_moving_pistons(&mut self) {
+    fn sync_moving_pistons(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
         use sunrise_level::fast_hash::{FxHashMap, FxHashSet};
-        let previous = std::mem::take(&mut self.world.moving_pistons);
-        let current: Vec<_> = self
+        let previous = std::mem::take(&mut lp.common.lv.world.moving_pistons);
+        let current: Vec<_> = lp
+            .common
+            .lv
             .block_ticks
             .moving_pistons
             .iter()
             .map(|(p, piston)| ([p.x, p.y, p.z], piston.shape_state()))
             .collect();
         // The positions drawn by `current` or `fallback` so far.
+        // LOOKUP
         let mut drawn: FxHashSet<[i32; 3]> = current.iter().map(|(p, _)| *p).collect();
         let mut fallback: Vec<_> = previous
             .into_iter()
@@ -2768,30 +3077,36 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         // A finished piston stays drawn until the chunk mesh shows the block
         // it placed, however many ticks that takes. Pistons share a few
         // sections, so each section is asked once.
-        let older = std::mem::take(&mut self.world.moving_piston_fallback);
+        let older = std::mem::take(&mut lp.common.lv.world.moving_piston_fallback);
+        // LOOKUP
         let mut pending: FxHashMap<(i32, i32, i32), bool> = FxHashMap::default();
         for (pos, piston) in older {
             if drawn.contains(&pos) {
                 continue;
             }
-            let Some(section) = self.section_of(pos) else {
+            let Some(section) = self.section_of(&lp.common, pos) else {
                 continue;
             };
             if *pending
                 .entry(section)
-                .or_insert_with(|| self.side_section_mesh_pending_in(section))
+                .or_insert_with(|| self.side_section_mesh_pending_in(lp, section))
             {
                 drawn.insert(pos);
                 fallback.push((pos, piston));
             }
         }
-        self.world.moving_piston_fallback = fallback;
-        self.world.moving_pistons = current;
+        lp.common.lv.world.moving_piston_fallback = fallback;
+        lp.common.lv.world.moving_pistons = current;
     }
     /// `DecoratedPotBlock.playerWillDestroy`: a pot mined with an item in
     /// `breaks_decorated_pots`, unless an enchantment prevents shattering, is
     /// cracked first (flags 260), so it shatters into its sherds.
-    fn crack_mined_pot(&mut self, pos: [i32; 3], state: BlockStateId) -> BlockStateId {
+    fn crack_mined_pot(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        pos: [i32; 3],
+        state: BlockStateId,
+    ) -> BlockStateId {
         let registry = &self.pack.assets.registry;
         let Some(mut pot) = registry
             .state(state)
@@ -2800,7 +3115,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         else {
             return state;
         };
-        let Some(held) = self.held() else {
+        let Some(held) = self.held(&lp.common) else {
             return state;
         };
         let breaks = self
@@ -2823,33 +3138,50 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             return state;
         };
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
-        self.with_level(|b, level, ticks| b.set_block(level, ticks, at, cracked, 260));
+        self.with_level(lp, |b, level, ticks| {
+            b.set_block(level, ticks, at, cracked, 260)
+        });
         cracked
     }
     /// The `ItemStack.interactLivingEntity` fallback in `Player.interactOn`,
     /// currently for native Mob entries after the entity's own action passed.
-    fn item_interact_mob(&mut self, target: Option<InteractTarget>) -> bool {
-        if self.spectator() || !mod_api::__private::has_part_hook(mod_api::HookId::ItemInteractMob)
+    fn item_interact_mob(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        target: Option<InteractTarget>,
+    ) -> bool {
+        if self.spectator(&lp.common)
+            || !mod_api::__private::has_part_hook(mod_api::HookId::ItemInteractMob)
         {
             return false;
         }
-        let Some(index) = self.mob_interaction_target(target) else {
+        let Some(key) = self.mob_interaction_target(lp, target) else {
             return false;
         };
-        let mob = &self.entities.mobs[index];
-        if mob.removed || !mob.alive() {
+        let (Some(base), Some(synced), Some(mob)) = (
+            self.side_entity_base(lp, key),
+            self.side_mob_synced(lp, key),
+            lp.common.lv.bodies.mobs.get(key),
+        ) else {
+            return false;
+        };
+        if base.is_removed() || !synced.alive() {
             return false;
         }
         let (entity, kind) = (
-            mob.core.id as i32,
+            base.id.wire(),
             sunrise_command::args::normalize(&mob.kind.id),
         );
-        let Some(stack) = self.held().filter(|stack| stack.count > 0).cloned() else {
+        let Some(stack) = self
+            .held(&lp.common)
+            .filter(|stack| stack.count > 0)
+            .cloned()
+        else {
             return false;
         };
         let mut result = None;
-        self.native_item_interact_mob(self.hand, entity, &kind, &stack, &mut result);
-        result.is_some_and(|answer| self.interaction_consumed(answer))
+        self.native_item_interact_mob(lp, self.hand, entity, &kind, &stack, &mut result);
+        result.is_some_and(|answer| self.interaction_consumed(lp, answer))
     }
     /// Landing rules (farmland trampling, turtle eggs) wrote or removed the block
     /// raw: finish `Level.setBlock`'s neighbour updates, so a crop on trampled
@@ -2867,6 +3199,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// landing player in place (`post_landing_vibration`).
     fn landing_block_updates(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         player: Option<u128>,
         event: &sunrise_sim::landing::FallEvent,
     ) -> Option<LandingVibration> {
@@ -2904,7 +3237,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 with_entity,
             } => {
                 // A cancelled change put the block back: nothing happened.
-                let current = self.world.block(position.x, position.y, position.z);
+                let current = lp.common.lv.world.block(position.x, position.y, position.z);
                 let cancelled = match kind {
                     LandingEvent::BlockChange => current != state,
                     LandingEvent::BlockDestroy => current == state,
@@ -2927,28 +3260,41 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 position,
                 data,
             } => {
-                self.side_level_event_at(event, [position.x, position.y, position.z], data);
+                self.side_level_event_at(lp, event, [position.x, position.y, position.z], data);
                 return None;
             }
             _ => return None,
         };
-        if self.landing_change_cancelled(player, position, from, to) {
-            self.world
+        if self.landing_change_cancelled(lp, player, position, from, to) {
+            lp.common
+                .lv
+                .world
                 .set(position.x, position.y, position.z, from)
                 .ok();
             return None;
         }
         if matches!(event, FallEvent::Destroy { .. }) {
-            self.side_level_event_at(2001, [position.x, position.y, position.z], from.0 as i32);
+            self.side_level_event_at(
+                lp,
+                2001,
+                [position.x, position.y, position.z],
+                from.0 as i32,
+            );
         }
-        self.with_level(|b, level, ticks| b.notify_written(level, ticks, position, flags));
+        self.with_level(lp, |b, level, ticks| {
+            b.notify_written(level, ticks, position, flags)
+        });
         vibration
     }
     /// Post a landing's block game event (`FarmlandBlock.turnToBaseBlock`'s
     /// BLOCK_CHANGE, `TurtleEggBlock.decreaseEggs`' BLOCK_DESTROY) as the player
-    /// whose landing it was, who must be in place (`as_guest`). A sculk sensor, a
+    /// whose landing it was, who must be in place (`as_player`). A sculk sensor, a
     /// calibrated sensor and a warden hear it.
-    fn post_landing_vibration(&mut self, vibration: LandingVibration) {
+    fn post_landing_vibration(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        vibration: LandingVibration,
+    ) {
         let at = [
             vibration.position.x,
             vibration.position.y,
@@ -2957,35 +3303,43 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let who = vibration
             .from_entity
             .then_some(sunrise_sim::mobs::Who::Player);
-        self.side_post_block_game_event(vibration.event, at, who, Some(vibration.state));
+        self.side_post_block_game_event(lp, vibration.event, at, who, Some(vibration.state));
     }
     /// Whether a mod cancelled a landing's block change
     /// (`native_entity_change_block_pre`): asked with the two blocks' names and
     /// the player whose landing it was (`None` when no player did it).
     fn landing_change_cancelled(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         player: Option<u128>,
         position: BlockPos,
         from: BlockStateId,
         to: BlockStateId,
     ) -> bool {
-        self.side_landing_change_cancelled(player, position, from, to)
+        self.side_landing_change_cancelled(lp, player, position, from, to)
     }
-    fn tick(&mut self) -> Result<()> {
-        self.side_tick()
+    fn tick(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) -> Result<()> {
+        self.side_tick(lp)
     }
 
     /// The brush's `ProjectileUtil.getHitResultOnViewVector` excludes only the source entity.
-    fn mob_hit_within(&self, reach: f64) -> Option<(usize, f64, [f64; 3])> {
-        let source = self.side_pick_camera_id();
-        let (eye, dir) = self.aim()?;
+    fn mob_hit_within(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        reach: f64,
+    ) -> Option<(sunrise_sim::store::key::EntityKey, f64, [f64; 3])> {
+        let source = self.side_pick_camera_id(lp);
+        let (eye, dir) = self.aim(lp)?;
         let mut nearest = f64::INFINITY;
-        let mut best: Option<(usize, f64, [f64; 3])> = None;
-        for (i, m) in self.entities.mobs.iter().enumerate() {
-            if m.removed || Some(m.core.id) == source {
+        let mut best: Option<(sunrise_sim::store::key::EntityKey, f64, [f64; 3])> = None;
+        for (key, m) in lp.common.lv.bodies.mobs.iter() {
+            let Some(base) = self.side_entity_base(lp, key) else {
+                continue;
+            };
+            if base.is_removed() || Some(base.id.get()) == source {
                 continue;
             }
-            if let Some(t) = ray_box(eye, dir, reach, m.bounds())
+            if let Some(t) = ray_box(eye, dir, reach, m.bounds(base))
                 && t != 0.0
                 && t < nearest
             {
@@ -2995,39 +3349,45 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                     eye[1] + dir[1] * t,
                     eye[2] + dir[2] * t,
                 );
-                best = Some((i, t, interact_location(point, m.core.position)));
+                best = Some((key, t, interact_location(point, base.position())));
             }
         }
         best
     }
     /// `Player.isSweepAttack` with the player's speed as it is, then
     /// `native_sweep_attack`, on either side: whether the hit on `target` sweeps.
-    fn sweep_decision(&mut self, scale: f32, crit: bool, target: &str) -> bool {
-        let Some(p) = self.player.as_ref() else {
+    fn sweep_decision(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        scale: f32,
+        crit: bool,
+        target: &str,
+    ) -> bool {
+        let Some(p) = lp.common.pl.player.as_ref() else {
             return false;
         };
-        let sword = self.held().is_some_and(|s| {
+        let sword = self.held(&lp.common).is_some_and(|s| {
             let sword = self
                 .res
                 .items()
                 .item_tags
                 .get("minecraft:swords")
                 .is_some_and(|tag| tag.contains(&*s.item));
-            self.stack_can_perform(s, item_abilities::ability::SWORD_SWEEP, sword)
+            self.stack_can_perform(lp, s, item_abilities::ability::SWORD_SWEEP, sword)
         });
         let vanilla = p.is_sweep_attack(scale, crit, sword);
         let (mut sweeping, mut canceled) = (vanilla, false);
         // `setCanceled` skips later mods and keeps the current `sweeping`.
-        self.native_sweep_attack(target, vanilla, &mut sweeping, &mut canceled);
+        self.native_sweep_attack(lp, target, vanilla, &mut sweeping, &mut canceled);
         sweeping
     }
     /// Voxel traversal that also stops at fluid source blocks (bucket pick).
-    fn pick_fluid(&self) -> Option<Hit> {
-        let (origin, dir) = self.aim()?;
+    fn pick_fluid(&self, lp: &crate::game::Turn<Self::TurnSide>) -> Option<Hit> {
+        let (origin, dir) = self.aim(lp)?;
         let mut t = 0.0;
         let mut last = origin.map(|v| v.floor() as i32);
         let mut first = true;
-        while t <= self.reach() {
+        while t <= self.reach(&lp.common) {
             let p = [
                 origin[0] + dir[0] * t,
                 origin[1] + dir[1] * t,
@@ -3037,7 +3397,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             // `BlockGetter.traverseBlocks` visits the block the ray starts in
             // first: the eyes' own water, under water (#3787).
             if first || b != last {
-                let state = self.world.block(b[0], b[1], b[2]);
+                let state = lp.common.lv.world.block(b[0], b[1], b[2]);
                 let f = self.res.facts().get(state);
                 let face = [last[0] - b[0], last[1] - b[1], last[2] - b[2]];
                 if f.fluid != Fluid::None
@@ -3054,10 +3414,10 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                             inside: false,
                         });
                     }
-                    let above = self.world.block(b[0], b[1] + 1, b[2]);
+                    let above = lp.common.lv.world.block(b[0], b[1] + 1, b[2]);
                     let same_above = self.res.facts().get(above).fluid == f.fluid;
                     if let Some((face, point)) =
-                        clip_start_source(origin, dir, self.reach(), b, same_above)
+                        clip_start_source(origin, dir, self.reach(&lp.common), b, same_above)
                     {
                         return Some(Hit {
                             pos: b,
@@ -3072,7 +3432,9 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                     // outline, not its cell; it passes through the empty part
                     // of a torch, a fence or a flower to the water behind.
                     if let Some(hit) =
-                        outline_stop(origin, dir, self.reach(), b, face, || self.outline_boxes(b))
+                        outline_stop(origin, dir, self.reach(&lp.common), b, face, || {
+                            self.outline_boxes(lp, b)
+                        })
                     {
                         return Some(hit);
                     }
@@ -3091,6 +3453,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// transform type.
     fn block_transform(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         hit: &Hit,
         sneaking: bool,
@@ -3102,14 +3465,15 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         String,
         TransformKind,
     )> {
-        let mut random = self.world.random.clone();
-        self.block_transform_with_random(stack, hit, sneaking, &mut random)
+        let mut random = lp.common.lv.world.random.get().clone();
+        self.block_transform_with_random(lp, stack, hit, sneaking, &mut random)
     }
 
     /// Like [`Self::block_transform`], drawing from `random` so authoritative
     /// actions advance the level's own `LevelRandom`.
     fn block_transform_with_random(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         hit: &Hit,
         sneaking: bool,
@@ -3122,17 +3486,25 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         String,
         TransformKind,
     )> {
-        let blocking = self
+        let blocking = lp
+            .common
+            .pl
             .offhand
             .as_ref()
-            .is_some_and(|s| self.blocks_attacks(s).is_some())
+            .is_some_and(|s| self.blocks_attacks(lp, s).is_some())
             && !sneaking;
         self.block_transform_in_with_random(
+            lp,
             stack,
             hit,
             TransformContext {
-                world: &self.world,
-                player: self.player.is_some().then(|| self.own_entity_id() as u32),
+                world: &lp.common.lv.world,
+                player: lp
+                    .common
+                    .pl
+                    .player
+                    .is_some()
+                    .then(|| self.own_entity_id(lp) as u32),
                 hand: self.hand,
                 blocking,
                 simulated: false,
@@ -3143,6 +3515,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
 
     fn block_transform_in(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         hit: &Hit,
         context: TransformContext<'_>,
@@ -3154,12 +3527,13 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         String,
         TransformKind,
     )> {
-        let mut random = context.world.random.clone();
-        self.block_transform_in_with_random(stack, hit, context, &mut random)
+        let mut random = context.world.random.get().clone();
+        self.block_transform_in_with_random(lp, stack, hit, context, &mut random)
     }
 
     fn block_transform_in_with_random(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         hit: &Hit,
         context: TransformContext<'_>,
@@ -3235,7 +3609,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             world,
             registry,
             pos,
-            sea_level: self.dim.sea_level(),
+            sea_level: lp.common.lv.dim().sea_level(),
         };
         let fallback;
         let transformers = match self.side_transformers() {
@@ -3289,7 +3663,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 ability,
                 simulated,
             });
-            self.mod_tool_modification(stack, block, &tool, &mut state, &mut cancel);
+            self.mod_tool_modification(lp, stack, block, &tool, &mut state, &mut cancel);
             if cancel {
                 return None;
             }
@@ -3303,9 +3677,15 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         }
         None
     }
-    fn set_state_named(&mut self, pos: [i32; 3], name: &str, keep: &[&str]) -> Result<bool> {
+    fn set_state_named(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        pos: [i32; 3],
+        name: &str,
+        keep: &[&str],
+    ) -> Result<bool> {
         let registry = &self.pack.assets.registry;
-        let old = self.world.block(pos[0], pos[1], pos[2]);
+        let old = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let Some(default) = registry.default_state(name) else {
             return Ok(false);
         };
@@ -3318,27 +3698,37 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             }
         }
         let id = registry.resolve(&state).unwrap_or(default);
-        self.level_set(pos, id)?;
+        self.level_set(lp, pos, id)?;
         Ok(true)
     }
-    fn can_place_used_fire(&mut self, target: [i32; 3]) -> bool {
+    fn can_place_used_fire(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        target: [i32; 3],
+    ) -> bool {
         let pos = BlockPos::new(target[0], target[1], target[2]);
-        let direction = match ((self.yaw / 90.0 + 0.5).floor() as i32).rem_euclid(4) {
+        let direction = match ((lp.common.pl.yaw / 90.0 + 0.5).floor() as i32).rem_euclid(4) {
             0 => Direction::South,
             1 => Direction::West,
             2 => Direction::North,
             _ => Direction::East,
         };
-        self.with_level(|b, level, ticks| b.fire_can_be_placed_at(level, ticks, pos, direction))
+        self.with_level(lp, |b, level, ticks| {
+            b.fire_can_be_placed_at(level, ticks, pos, direction)
+        })
     }
-    fn place_used_fire(&mut self, target: [i32; 3]) -> Result<()> {
+    fn place_used_fire(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        target: [i32; 3],
+    ) -> Result<()> {
         let pos = BlockPos::new(target[0], target[1], target[2]);
-        let state = self.with_level(|b, level, ticks| b.fire_state_for(level, ticks, pos));
-        self.level_set(target, state)
+        let state = self.with_level(lp, |b, level, ticks| b.fire_state_for(level, ticks, pos));
+        self.level_set(lp, target, state)
     }
     /// `Player.giveExperiencePoints` changes the score before the XP bar and reports level changes once.
-    fn give_experience_points(&mut self, points: i32) {
-        self.side_give_experience_points(points);
+    fn give_experience_points(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>, points: i32) {
+        self.side_give_experience_points(lp, points);
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> GameGameExt1<'__sg> for G {}
@@ -3390,7 +3780,7 @@ impl<const NO_SLOT: bool> ConstructInit<NO_SLOT> {
     pub fn assemble_common<'a>(
         res: &'a Arc<Resources>,
         wp: Box<WrappedPrepInit>,
-    ) -> CommonGame<'a> {
+    ) -> (CommonGame<'a>, CommonTurn) {
         let loop_side = wp.options.execution_role.loop_side();
         let mod_sources = wp.options.mods.clone();
         let creative = wp.options.creative;
@@ -3398,117 +3788,181 @@ impl<const NO_SLOT: bool> ConstructInit<NO_SLOT> {
         let look = wp.options.look;
         let yaw = look.map_or(wp.level.rotation[0], |l| l.0);
         let pitch = look.map_or(wp.level.rotation[1], |l| l.1);
-        CommonGame {
-            world_biomes: None,
-            world_biomes_base: None,
-            res: res.clone(),
-            rest_loader: None,
-            collision: res.collision(),
-            motion: res.motion(),
-            health_resources: res.motion().health.clone(),
-            damage_tag_generation: 1,
-            pack: wp.pack,
-            world: wp.world,
-            options: wp.options,
-            player: None,
+        let collision = res.collision();
+        let motion = res.motion();
+        let health_resources = res.motion().health.clone();
+        let pack = wp.pack;
+        let world = wp.world;
+        let options = wp.options;
+        let clock = wp.clock;
+        let craft_grid = vec![None; 9];
+        let potions = Default::default();
+        let mode = if creative {
+            sunrise_command::args::GameMode::Creative
+        } else {
+            sunrise_command::args::GameMode::Survival
+        };
+        let level = wp.level;
+        let loop_context = Self::build_loop_context(res, loop_side);
+        let tick = wp.tick;
+        let native_settings = mod_sources.settings.clone();
+        let damage_hooks = native_hooks::DAMAGE_HOOKS;
+        let creatures = Default::default();
+        let use_start = Default::default();
+        let equipment = Default::default();
+        let hand = Hand::Main;
+        let cooldowns = Default::default();
+        let experience = Experience::default();
+        let swing = Default::default();
+        let dim = Dim::Overworld;
+        let portal_player = Default::default();
+        let end = Default::default();
+        let block_ticks = Ticks::new(0);
+        let painting_variants = wp.painting_variants;
+        let maps = maps::Maps::default();
+        let pending = Default::default();
+        let transactions = Default::default();
+        let loop_states = Default::default();
+        let item_features = wp.item_features;
+        let creative_contents = Default::default();
+        let entity_initialization = Default::default();
+        let kinetic_feedback = Default::default();
+        let events = Default::default();
+        let mods = mod_sources;
+        let recipe_tables = Default::default();
+        let native_lifecycle = Default::default();
+        let config_root = mod_api::__private::RegistrationData::resolved_config_dir();
+        let native_configs = Default::default();
+        let native_net = Default::default();
+        let sky_darken_memo = Default::default();
+        let persist = Default::default();
+        let entity_attachments = Default::default();
+        let collider_placements = Default::default();
+        let attachment_indexes = Default::default();
+        let passages = Default::default();
+        let player_state = Default::default();
+        let ui = wp.ui;
+        let mount = Default::default();
+        let stats = Default::default();
+        let score = Default::default();
+        let border = Default::default();
+        let adv = Default::default();
+        let lv = Box::new(CommonLevel::new(
+            world,
+            dim,
+            clocks::ClockId::OVERWORLD,
+            Default::default(),
+            block_ticks,
+            Vec::new(),
+            persist,
+            border,
+        ));
+        let pl = Box::new(CommonPlayer {
+            player: sunrise_sim::lan::BodyState::bodyless(sunrise_sim::lan::Bodyless::at([
+                0.0, 0.0, 0.0,
+            ])),
             spawn: None,
-            clock: wp.clock,
-            previous_position: Vec3::ZERO,
             eye: 1.62,
             yaw,
             pitch,
             inventory,
             selected: 0,
             carried: None,
-            craft_grid: vec![None; 9],
+            craft_grid,
             craft_size: 2,
             container: None,
             station: None,
-            potions: Default::default(),
-            scratch_slot: None,
             mining: None,
             use_delay: 0,
             creative,
-            mode: if creative {
-                sunrise_command::args::GameMode::Creative
-            } else {
-                sunrise_command::args::GameMode::Survival
-            },
-            pause: false,
-            ticks: 0,
-            error: None,
-            level: wp.level,
-            loop_context: Self::build_loop_context(res, loop_side),
-            tick: wp.tick,
-            native_settings: mod_sources.settings.clone(),
-            damage_hooks: native_hooks::DAMAGE_HOOKS,
-            entities: Default::default(),
-            mob_index: Default::default(),
-            creatures: Default::default(),
+            mode,
+            abilities: Default::default(),
             using: None,
             use_duration: 0,
-            use_start: Default::default(),
+            use_start,
             armor: [None, None, None, None],
             offhand: None,
-            equipment: Default::default(),
-            hand: Hand::Main,
-            cooldowns: Default::default(),
-            autosaving: false,
-            experience: Experience::default(),
+            equipment,
+            cooldowns,
+            experience,
             player_score: 0,
-            swing: Default::default(),
+            swing,
             swings_started: 0,
-            flash: 0,
             sleeping: None,
             sleep_timer: 0,
-            dim: Dim::Overworld,
-            world_flat: false,
-            portal_player: Default::default(),
-            portal_sections: Default::default(),
-            end: Default::default(),
-            block_ticks: Ticks::new(0),
-            level_events: Vec::new(),
-            painting_variants: wp.painting_variants,
-            maps: maps::Maps::default(),
-            riding: None,
-            posed_rider: None,
-            pending: Default::default(),
-            hook: Default::default(),
-            transactions: Default::default(),
-            spawner_tick_positions: Vec::new(),
-            trial_spawner_tick_positions: Vec::new(),
-            loop_states: Default::default(),
-            item_features: wp.item_features,
-            creative_contents: Default::default(),
-            entity_initialization: Default::default(),
-            kinetic_feedback: HashMap::new(),
-            control: None,
-            events: Default::default(),
-            mods: mod_sources,
-            recipe_tables: Default::default(),
-            native_lifecycle: Default::default(),
-            resident_entities: Default::default(),
-            config_root: mod_api::__private::RegistrationData::resolved_config_dir(),
-            native_configs: Default::default(),
-            native_net: Default::default(),
-            sky_darken_memo: Default::default(),
-            persist: Default::default(),
-            entity_attachments: Default::default(),
-            collider_placements: Default::default(),
-            attachment_indexes: Default::default(),
-            passages: Default::default(),
+            portal_player,
             previous_mode: None,
             entity_reach: 3.0,
             block_reach: 4.5,
-            player_state: Default::default(),
+            mount,
+            stats,
+            adv_progress: Default::default(),
+            adv_loaded: Default::default(),
+            adv_last_inventory: Default::default(),
+            potion_effects: Default::default(),
+            death_cause: Default::default(),
+        });
+        let game = CommonGame {
+            world_biomes: None,
+            world_biomes_base: None,
+            res: res.clone(),
+            rest_loader: None,
+            collision,
+            motion,
+            health_resources,
+            damage_tag_generation: 1,
+            pack,
+            options,
+            clock,
+            previous_position: Vec3::ZERO,
+            potions,
+            scratch_slot: None,
+            pause: false,
+            ticks: 0,
+            error: None,
+            level,
+            level_data: LevelData::default(),
+            loop_context,
+            tick,
+            native_settings,
+            damage_hooks,
+            creatures,
+            hand,
+            autosaving: false,
+            flash: 0,
+            end,
+            painting_variants,
+            maps,
+            posed_rider: None,
+            pending,
+            transactions,
+            spawner_tick_positions: Vec::new(),
+            trial_spawner_tick_positions: Vec::new(),
+            loop_states,
+            item_features,
+            creative_contents,
+            entity_initialization,
+            kinetic_feedback,
+            control: None,
+            events,
+            mods,
+            recipe_tables,
+            native_lifecycle,
+            config_root,
+            native_configs,
+            native_net,
+            sky_darken_memo,
+            entity_attachments,
+            collider_placements,
+            attachment_indexes,
+            passages,
+            player_state,
             server_items: None,
-            ui: wp.ui,
-            mount: Default::default(),
-            stats: Default::default(),
-            score: Default::default(),
-            border: Default::default(),
-            adv: Default::default(),
-        }
+            ui,
+            score,
+            adv,
+        };
+        (game, CommonTurn { lv, pl })
     }
 }
 
@@ -3628,7 +4082,7 @@ pub fn outline_stop(
         inside: false,
     })
 }
-/// `VoxelShape.clip` of a fluid source's shape for a ray that starts in the
+/// `VoxelShape::clip` of a fluid source's shape for a ray that starts in the
 /// source's own block `cell`: the face and point it hits, in `pick_fluid`'s
 /// `Hit` terms. `FlowingFluid.getShape` is the whole block under the same
 /// fluid and `getOwnHeight` (8/9) tall otherwise. A start inside the shape
@@ -3693,7 +4147,7 @@ pub use sunrise_gameplay_common::game_master_blocks::is_game_master_block;
 pub mod test_neighbourhood {
     //! Shared fixture step for tests that tick entities on prepared data.
 
-    impl crate::game::CommonGame<'_> {
+    impl crate::game::CommonTurn {
         /// Loads the chunks within 2 columns of `(cx, cz)` that are not loaded yet.
         /// Entity ticking waits for every chunk in that 5x5 neighbourhood
         /// (`ChunkMap.prepareEntityTickingChunk`), so a fixture that ticks mobs,
@@ -3701,15 +4155,16 @@ pub mod test_neighbourhood {
         pub fn load_ticking_neighbourhood(&mut self, cx: i32, cz: i32) {
             for z in cz - 2..=cz + 2 {
                 for x in cx - 2..=cx + 2 {
-                    if self.world.chunks.contains_key(&(x, z)) {
+                    if self.lv.world.chunks.contains_key(&(x, z)) {
                         continue;
                     }
-                    self.world.chunks.insert(
+                    self.lv.world.chunks.insert(
                         (x, z),
                         std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(x, z)),
                     );
                     // A chunk that is already registered keeps its ticks.
                     let _ = self
+                        .lv
                         .block_ticks
                         .add_empty_chunk(sunrise_core::position::ChunkPos::new(x, z));
                 }
@@ -3782,6 +4237,9 @@ pub mod end_state;
 #[path = "game/world/entity_memory.rs"]
 pub mod entity_memory;
 
+#[path = "game/world/resident_memory.rs"]
+pub mod resident_memory;
+
 #[path = "game/world/world_preload.rs"]
 pub mod world_preload;
 
@@ -3829,9 +4287,6 @@ pub mod lan_common;
 
 #[path = "game/network/lan_menu_data.rs"]
 pub mod lan_menu_data;
-
-#[path = "game/network/lan_mob_metadata.rs"]
-pub mod lan_mob_metadata;
 
 #[path = "game/network/lan_particle_data.rs"]
 pub mod lan_particle_data;
@@ -3950,9 +4405,6 @@ pub mod native_recipe_tables;
 #[path = "game/modding/native_net_common.rs"]
 pub mod native_net_common;
 
-#[path = "game/modding/dragon_parts_table.rs"]
-pub mod dragon_parts_table;
-
 #[path = "game/modding/attachment_indexes.rs"]
 pub mod attachment_indexes;
 
@@ -4029,37 +4481,35 @@ use self::item_abilities::ItemAbilitiesGameExt1 as _;
 use self::transactions::entities::EntityRemovalGameExt as _;
 
 pub trait GameGameExt3<'__sg>: crate::game::SideGame<'__sg> {
+    /// Whether a known-present resident row in `dimension` is not hidden by a removal mark or pending removal.
     fn resident_source_target_visible(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         dimension: mod_api::DimensionKey,
         target: commands_common::Target,
     ) -> bool {
         let player = match target {
             commands_common::Target::Guest(conn) => Some(conn),
-            commands_common::Target::Player => crate::game::Side::lan_acting(self.side_state()),
+            commands_common::Target::Player => crate::game::Side::actor_conn(self.side_state()),
             _ => None,
         };
         if player
-            .and_then(|conn| self.command_guest(conn))
+            .and_then(|conn| self.command_guest_read(lp, conn))
             .is_some_and(|guest| !guest.body_present())
         {
             return false;
         }
-        if dimension == self.dim.key() {
-            return !self.target_removed(&target);
+        if dimension == lp.common.lv.dim().key() {
+            return !self.target_removed(lp, &target);
         }
-        let dim = match dimension {
-            mod_api::DimensionKey::OVERWORLD => Dim::Overworld,
-            mod_api::DimensionKey::NETHER => Dim::Nether,
-            mod_api::DimensionKey::END => Dim::End,
-            key => Dim::Extra(key),
-        };
+        let dim = Dim::from_key(dimension);
         side_ops::world::SideOps::side_parked_target_visible(self.side_state(), dim, &target)
-            .is_none_or(|visible| visible && !self.removal_pending_in(dim, &target))
+            .is_none_or(|visible| visible && !self.removal_pending_in(lp, dim, &target))
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> GameGameExt3<'__sg> for G {}
 
+pub use level_data::LevelData;
 pub use side_ops::blocks::BlocksSideGameExt as _;
 pub use side_ops::events::EventsSideGameExt as _;
 pub use side_ops::items::ItemsSideGameExt as _;
@@ -4079,13 +4529,52 @@ pub use tables::WorldTablesExt as _;
 pub use transactions::TransactionsGameExt as _;
 pub use weather::WeatherGameExt as _;
 
-pub trait SideGame<'g>:
-    std::ops::DerefMut<Target = CommonGame<'g>>
-    + sunrise_sim::crafting::CraftingRemainder
-    + sunrise_sim::menu::SlotRules
-    + Sized
-{
+/// What a shared view of a side's game answers as a host.
+pub trait SideAtRef {
+    fn as_host(&self) -> &dyn mod_api::Host;
+    fn as_block_states_backend(&self) -> &dyn mod_api::prelude::BlockStatesBackend;
+    fn as_config_context(&self) -> &dyn mod_api::ConfigContext;
+    fn as_reload_context(&self) -> &dyn mod_api::ReloadContext;
+    fn as_client_text_host(&self) -> Option<&dyn mod_api::prelude::ClientTextClientHost> {
+        None
+    }
+}
+
+/// What the mutable view of a side's game answers as a host.
+pub trait SideAt: SideAtRef {
+    type Game;
+    type Turn;
+    /// The game and its turn, borrowed apart.
+    fn parts(&mut self) -> (&mut Self::Game, &mut Self::Turn);
+    fn host_side(&mut self) -> mod_api::HostSide<'_>;
+    fn as_pack_discovery_context_mut(&mut self) -> &mut dyn mod_api::PackDiscoveryContext;
+    fn as_server_host_mut(&mut self) -> Option<&mut dyn mod_api::ServerHost> {
+        None
+    }
+    fn as_client_host_mut(&mut self) -> Option<&mut dyn mod_api::ClientHost> {
+        None
+    }
+    fn attachment_store(&mut self) -> &mut dyn mod_api::AttachmentStore;
+}
+
+pub trait SideGame<'g>: std::ops::DerefMut<Target = CommonGame<'g>> + Sized {
+    /// The game and its turn together, mutably: what a mod's host, the slot rules and the crafting remainders ask of it.
+    type At<'a>: SideAt<Game = Self, Turn = Turn<Self::TurnSide>>
+        + sunrise_sim::crafting::CraftingRemainder
+        + sunrise_sim::menu::SlotRules
+    where
+        Self: 'a;
+    /// The same, shared.
+    type AtRef<'a>: SideAtRef
+        + sunrise_sim::crafting::CraftingRemainder
+        + sunrise_sim::menu::SlotRules
+    where
+        Self: 'a;
+    fn at<'a>(&'a mut self, lp: &'a mut Turn<Self::TurnSide>) -> Self::At<'a>;
+    fn at_ref<'a>(&'a self, lp: &'a Turn<Self::TurnSide>) -> Self::AtRef<'a>;
+    type TurnSide: TurnSide;
     type State: Side<Nominal<'g> = Self>
+        + HasTurn<TurnSide = Self::TurnSide>
         + crate::game::side_ops::blocks::SideOps<Game<'g> = Self>
         + crate::game::side_ops::events::SideOps<Game<'g> = Self>
         + crate::game::side_ops::items::SideOps<Game<'g> = Self>
@@ -4109,12 +4598,6 @@ pub trait SideGame<'g>:
     fn side_state(&self) -> &Self::State;
     fn side_state_mut(&mut self) -> &mut Self::State;
 
-    fn host_side(&mut self) -> mod_api::HostSide<'_> {
-        Self::State::host_side(self)
-    }
-    fn as_host(&self) -> &dyn mod_api::Host {
-        Self::State::as_host(self)
-    }
     fn common_and_state_mut(&mut self) -> (&mut CommonGame<'g>, &mut Self::State);
 }
 

@@ -7,12 +7,13 @@ impl crate::game::ServerGame<'_> {
     /// block reaction. The player's state is swapped in. Server-side.
     pub(in crate::game) fn native_player_flyable_fall(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         player_entity_id: i32,
         name: &str,
         distance: f64,
         multiplier: f32,
     ) {
-        self.fire_player_flyable_fall(player, player_entity_id, name, distance, multiplier);
+        self.fire_player_flyable_fall(lp, player, player_entity_id, name, distance, multiplier);
     }
 }

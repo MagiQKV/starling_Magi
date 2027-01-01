@@ -58,17 +58,21 @@ impl crate::game::ClientGame<'_> {
 #[cfg(feature = "client")]
 #[cfg(any(test, feature = "test-support"))]
 impl crate::game::ClientGame<'_> {
-    pub fn acknowledge_test_configuration(&mut self) {
+    pub fn acknowledge_test_configuration(&mut self, lp: &mut crate::game::ClientTurn) {
         self.wait_for_test_remote_event(|event| matches!(event, Event::FinishConfiguration(_)));
-        self.poll_remote_events(true).unwrap();
+        self.poll_remote_events(lp, true).unwrap();
     }
 
-    pub fn drain_test_remote_join(&mut self) {
+    pub fn drain_test_remote_join(&mut self, lp: &mut crate::game::ClientTurn) {
         self.wait_for_test_remote_event(|event| matches!(event, Event::Joined { .. }));
-        self.poll_remote_events(true).unwrap();
+        self.poll_remote_events(lp, true).unwrap();
     }
 
-    pub fn dispatch_test_remote_event(&mut self, event: Event) -> super::Result<()> {
+    pub fn dispatch_test_remote_event(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event: Event,
+    ) -> super::Result<()> {
         let (tx, rx) = sunrise_client_lib::net::ingress::channel(1024, |_| 1).unwrap();
         tx.send(event).unwrap();
         let (event, credit) = rx.try_recv_owned().unwrap().into_parts();
@@ -78,7 +82,7 @@ impl crate::game::ClientGame<'_> {
             .unwrap()
             .backlog
             .push_back(Received::Event(event, credit));
-        self.poll_remote_events(true)
+        self.poll_remote_events(lp, true)
     }
 }
 

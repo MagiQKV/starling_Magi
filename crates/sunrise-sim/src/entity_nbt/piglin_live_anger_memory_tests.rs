@@ -1,11 +1,19 @@
 use super::*;
+use crate::mobs::MobSyncedWork;
+use crate::store::base::EntityBase;
 
 fn mob() -> Mob {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     let ty = Arc::make_mut(&mut kind);
     ty.id = "minecraft:piglin".into();
     ty.species = crate::mobs::Species::Piglin;
-    Mob::new(1, kind, Vec3::ZERO, 0.0)
+    Mob::new(kind, 0.0)
+}
+/// The body a live piglin saves from, with the UUID the guarded-anger tests use.
+fn body(m: &Mob) -> EntityBase {
+    let mut base = crate::mobs::living::test_base(m, 1, Vec3::ZERO);
+    base.uuid = [42, 43, 44, 45];
+    base
 }
 fn raw() -> Tag {
     Tag::compound([(
@@ -48,13 +56,15 @@ fn guarded_event_saves_actual_uuid_and_remaining_long_ttl() {
         crate::mobs::piglin::set_guarded_anger_target(&mut m, Some(actor));
         assert_eq!(crate::mobs::piglin::angry_at(&m), Some(600));
         assert_eq!(m.ai.target, Some(Who::Player));
+        let base = body(&m);
         for remaining in [600, 520] {
             crate::mobs::piglin::set_angry_at(&mut m, remaining);
-            for base in [None, Some(&raw)] {
+            for loaded in [None, Some(&raw)] {
                 let saved = mob_to_nbt(
                     &m,
-                    [42, 43, 44, 45],
-                    base,
+                    &base,
+                    MobSyncedWork::for_mob(&m, None).read(),
+                    loaded,
                     None,
                     |_| None,
                     &Default::default(),
@@ -66,7 +76,7 @@ fn guarded_event_saves_actual_uuid_and_remaining_long_ttl() {
                         ("ttl", Tag::Long(i64::from(remaining))),
                     ]))
                 );
-                if base.is_some() {
+                if loaded.is_some() {
                     assert_unrelated(&saved);
                 }
             }
@@ -74,10 +84,7 @@ fn guarded_event_saves_actual_uuid_and_remaining_long_ttl() {
     }
 }
 
-/// `Piglin.readAdditionalSaveData` reads the brain's `ANGRY_AT` memory
-/// back: the actor's UUID and the ticks left (`ExpirableValue`'s TTL).
-/// Sunrise wrote the memory but never read it, so a piglin that a player
-/// had angered came back calm after its chunk reloaded.
+/// `Piglin.readAdditionalSaveData` reads the brain's `ANGRY_AT` memory back: the actor's UUID and the TTL.
 #[test]
 fn a_saved_guarded_anger_loads_its_uuid_and_ticks() {
     // A whole saved piglin: its id, a position and the brain's memory.
@@ -105,20 +112,18 @@ fn a_saved_guarded_anger_loads_its_uuid_and_ticks() {
         ("value", uuid.clone()),
         ("ttl", Tag::Long(99)),
     ]));
-    let loaded = mob_from_nbt(&ticking, &types, 2, None).unwrap();
+    let (_, loaded, _) = mob_from_nbt(&ticking, &types, 2, None).unwrap();
     assert_eq!(crate::mobs::piglin::angry_at(&loaded), Some(99));
     assert_eq!(
         loaded.extra.piglin.guarded_angry_at,
         Some(Some([90, 91, 92, 93]))
     );
-    // `ExpirableValue` leaves the TTL out when it never expires, and a
-    // long past the counter's range holds as long as it can: the counter
-    // keeps the longest it can while the goal ticks it down.
+    // `ExpirableValue` leaves the TTL out when it never expires, and a long past the counter's range holds as long as it can: the counter keeps the longest it can while the goal ticks it down.
     for memory in [
         Tag::compound([("value", uuid.clone())]),
         Tag::compound([("value", uuid.clone()), ("ttl", Tag::Long(1 << 40))]),
     ] {
-        let loaded = mob_from_nbt(&saved(memory), &types, 3, None).unwrap();
+        let (_, loaded, _) = mob_from_nbt(&saved(memory), &types, 3, None).unwrap();
         assert_eq!(loaded.extra.anger, i32::MAX);
         assert_eq!(
             loaded.extra.piglin.guarded_angry_at,
@@ -135,7 +140,8 @@ fn expired_owned_memory_cannot_resurrect_stale_raw_anger() {
     m.ai.target = None;
     let saved = mob_to_nbt(
         &m,
-        [42, 43, 44, 45],
+        &body(&m),
+        MobSyncedWork::for_mob(&m, None).read(),
         Some(&raw()),
         None,
         |_| None,
@@ -151,7 +157,8 @@ fn calm_loaded_and_missing_identity_states_are_distinct() {
     assert!(
         memory(&mob_to_nbt(
             &m,
-            [42, 43, 44, 45],
+            &body(&m),
+            MobSyncedWork::for_mob(&m, None).read(),
             None,
             None,
             |_| None,
@@ -163,7 +170,8 @@ fn calm_loaded_and_missing_identity_states_are_distinct() {
     // Loaded Brain semantics stay outside this live event projection.
     let untouched = mob_to_nbt(
         &m,
-        [42, 43, 44, 45],
+        &body(&m),
+        MobSyncedWork::for_mob(&m, None).read(),
         Some(&raw),
         None,
         |_| None,
@@ -175,7 +183,8 @@ fn calm_loaded_and_missing_identity_states_are_distinct() {
     assert_eq!(m.ai.target, Some(Who::Player));
     let saved = mob_to_nbt(
         &m,
-        [42, 43, 44, 45],
+        &body(&m),
+        MobSyncedWork::for_mob(&m, None).read(),
         Some(&raw),
         None,
         |_| None,

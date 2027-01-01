@@ -15,6 +15,7 @@ Manifest {
     homepage: None,
     issues: None,
     api: "0.2",
+    game: None,
     side: Client,
     capabilities: [
         Registries,
@@ -76,6 +77,10 @@ Content {
                 hides_neighbor_face: [],
                 supports_external_face_hiding: None,
                 spawn_rule: None,
+                redstone_conductor: None,
+                force_solid: None,
+                outline_offset: None,
+                shape_for_light: None,
                 vegetation: false,
             },
             shapes: None,
@@ -140,6 +145,20 @@ Content {
                 density: 1100,
                 viscosity: 1200,
                 light_level: 7,
+            },
+            camera: FluidCamera {
+                overlay: Some(
+                    "fluid_full:misc/brine_camera",
+                ),
+                fog_color: Some(
+                    3355647,
+                ),
+                fog_start: Some(
+                    0.25,
+                ),
+                fog_end: Some(
+                    6.0,
+                ),
             },
         },
     ],

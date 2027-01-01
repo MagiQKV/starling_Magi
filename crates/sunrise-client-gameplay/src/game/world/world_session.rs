@@ -6,7 +6,10 @@ use sunrise_sim::save::level_mods;
 impl crate::game::ClientGame<'_> {
     /// `onAbort`: the confirm screen's Back or Escape reopens the Data
     /// Packs screen with the selection it had.
-    pub(in crate::game::client_side) fn reopen_data_packs(&mut self) -> Result<()> {
+    pub(in crate::game::client_side) fn reopen_data_packs(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Result<()> {
         let action = self
             .client
             .title
@@ -14,51 +17,54 @@ impl crate::game::ClientGame<'_> {
             .as_mut()
             .and_then(|t| t.reopen_data_packs_action());
         if let Some(action) = action {
-            self.title_action(action)?;
+            self.title_action(lp, action)?;
         }
         Ok(())
     }
 
     /// What the title screen asked for, from a click or Enter.
-    pub fn title_action(&mut self, action: Action) -> Result<()> {
+    pub fn title_action(&mut self, lp: &mut crate::game::ClientTurn, action: Action) -> Result<()> {
         match action {
-            Action::Quit => self.begin_closing_save(true)?,
+            Action::Quit => self.begin_closing_save(lp, true)?,
             Action::Launcher => {
                 #[cfg(target_os = "android")]
                 crate::ha_launcher::back_to_launcher();
-                self.begin_closing_save(true)?;
+                self.begin_closing_save(lp, true)?;
             }
-            Action::Options => self.open_options(true),
+            Action::Options => self.open_options(lp, true),
             Action::Accessibility => {
-                self.open_options_at(true, sunrise_client::options_ui::Page::Accessibility)
+                self.open_options_at(lp, true, sunrise_client::options_ui::Page::Accessibility)
             }
             Action::Language => {
-                self.open_options_at(true, sunrise_client::options_ui::Page::Language)
+                self.open_options_at(lp, true, sunrise_client::options_ui::Page::Language)
             }
-            Action::Sounds => self.open_options_at(true, sunrise_client::options_ui::Page::Sound),
+            Action::Sounds => {
+                self.open_options_at(lp, true, sunrise_client::options_ui::Page::Sound)
+            }
             Action::Credits => {
-                self.open_options_at(true, sunrise_client::options_ui::Page::Credits)
+                self.open_options_at(lp, true, sunrise_client::options_ui::Page::Credits)
             }
-            Action::Mods => self.open_options_at(true, sunrise_client::options_ui::Page::Mods),
+            Action::Mods => self.open_options_at(lp, true, sunrise_client::options_ui::Page::Mods),
             Action::OpenUri(uri) => packs::open_uri(&uri),
             Action::CopyText(text) => {
                 use sunrise_client::clipboard::Clipboard;
                 self.client.clipboard.0.set(&text);
             }
-            Action::Play { folder } => self.open_world(&folder, None, None, false, None)?,
+            Action::Play { folder } => self.open_world(lp, &folder, None, None, false, None)?,
             Action::Create {
                 folder,
                 name,
                 seed,
                 creative,
                 options,
-            } => self.open_world(&folder, Some(&name), seed, creative, Some(&options))?,
+            } => self.open_world(lp, &folder, Some(&name), seed, creative, Some(&options))?,
             Action::Connect {
                 address,
                 name,
                 lan,
                 realm,
             } => self.connect_server_with_options(
+                lp,
                 &address,
                 &self.common.options.player_name(),
                 None,
@@ -68,11 +74,11 @@ impl crate::game::ClientGame<'_> {
             )?,
             Action::DataPacks { dir, selected } => {
                 self.clear_device_keys();
-                self.set_screen(Screen::Options);
+                self.set_screen(lp, Screen::Options);
                 self.client.options_from_title = true;
                 let resources = self.common.vanilla_root();
                 let additional = self
-                    .discover_mod_packs(mod_api::PackType::ServerData)
+                    .discover_mod_packs(lp, mod_api::PackType::ServerData)
                     .into_iter()
                     .filter_map(|pack| {
                         crate::game::client_side::pack_discovery_client::selection_with_icon(
@@ -93,6 +99,7 @@ impl crate::game::ClientGame<'_> {
     /// Enter a local world from the client: it runs on the client's server thread.
     pub(in crate::game::client_side) fn open_world(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         folder: &str,
         name: Option<&str>,
         seed: Option<i64>,
@@ -209,13 +216,16 @@ impl crate::game::ClientGame<'_> {
             world_content::remember_running();
         }
         sunrise_gameplay_common::game::world_preload::world_data_used();
-        if self.defer_world_entry(PendingWorldEntry::Local {
-            folder: folder.to_owned(),
-            name: name.map(str::to_owned),
-            seed,
-            creative,
-            create: create.cloned().map(Box::new),
-        })? {
+        if self.defer_world_entry(
+            lp,
+            PendingWorldEntry::Local {
+                folder: folder.to_owned(),
+                name: name.map(str::to_owned),
+                seed,
+                creative,
+                create: create.cloned().map(Box::new),
+            },
+        )? {
             return Ok(());
         }
         // A world saved with mods that are not loaded now asks first (#3856), unless the player
@@ -223,7 +233,7 @@ impl crate::game::ClientGame<'_> {
         if create.is_none() {
             let dir = std::env::current_dir()?.join("saves").join(folder);
             if !level_mods::is_confirmed(&dir) {
-                let missing = self.ask_missing_mods(&dir);
+                let missing = self.ask_missing_mods(lp, &dir);
                 if !missing.is_empty() {
                     if let Some(title) = self.client.title.0.as_mut() {
                         title.ask_missing_mods(folder, missing);
@@ -285,7 +295,7 @@ impl crate::game::ClientGame<'_> {
                 sunrise_core::VANILLA_VERSION
             ),
         );
-        self.open_integrated(folder, name, seed, creative, create)
+        self.open_integrated(lp, folder, name, seed, creative, create)
     }
 
     /// Leaving the game with a world open (window closed, Quit, `quit`):
@@ -316,23 +326,23 @@ impl crate::game::ClientGame<'_> {
             .finish(&sunrise_level::logging::game_home(), settings);
     }
 
-    pub fn save_for_exit(&mut self) -> Result<()> {
+    pub fn save_for_exit(&mut self, lp: &mut crate::game::ClientTurn) -> Result<()> {
         // Native application termination can bypass CloseRequested. Finish any
         // save screen synchronously here, before the process can go away.
         while self.client.pending_save.0.is_some() {
-            self.poll_closing_save()?;
+            self.poll_closing_save(lp)?;
             if self.client.pending_save.0.is_some() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
         // A repro recording is finished and bundled before the process may go away.
-        self.repro_on_exit();
+        self.repro_on_exit(lp);
         self.finish_perf();
         self.connection_left(sunrise_hooks::connection::Left::Quit);
         if self.client.saved_for_exit {
             return Ok(());
         }
-        self.client_logging_out();
+        self.client_logging_out(lp);
         if self.client.title.0.is_some() {
             self.client.saved_for_exit = true;
             return Ok(());
@@ -356,13 +366,16 @@ impl crate::game::ClientGame<'_> {
         Ok(())
     }
 
-    pub(in crate::game::client_side) fn close_world(&mut self) -> Result<()> {
+    pub(in crate::game::client_side) fn close_world(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Result<()> {
         self.client.destroying.clear();
-        self.set_client_mining(None);
+        self.set_client_mining(lp, None);
         // Pause-menu and death-screen exits use the normal world-close action.
         // A recording cannot cross into another world, and a replay feeding the
         // title screen is nonsense.
-        self.repro_world_closed();
+        self.repro_world_closed(lp);
         self.clear_waypoints();
         sunrise_level::environment::Environment::set_level_attributes(
             Vec::new(),
@@ -373,9 +386,9 @@ impl crate::game::ClientGame<'_> {
         // Mod screens' living scenes go with the world their entities were copied from.
         self.client.live_scenes.0.get_mut().clear();
         if self.external_server() {
-            return self.leave_server(None);
+            return self.leave_server(lp, None);
         }
-        self.begin_closing_save(false)
+        self.begin_closing_save(lp, false)
     }
 }
 

@@ -99,89 +99,108 @@ fn six_slot_menu_shift_click_uses_hotbar_zero_before_any_container_write() {
             )],
             || {
                 with_guests_at(root.prepared().to_owned(), |game| {
-                    register_test_menu(game, MENU);
-                    game.world
-                        .chunks
-                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                    let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
-                    if from_save {
-                        game.world.set(POS.0, POS.1, POS.2, state).unwrap();
-                        let tag = Tag::compound([
-                            ("id", Tag::String(BLOCK.into())),
-                            ("x", Tag::Int(POS.0)),
-                            ("y", Tag::Int(POS.1)),
-                            ("z", Tag::Int(POS.2)),
-                            (
-                                "Items",
-                                Tag::List(vec![Tag::compound([
-                                    ("Slot", Tag::Byte(1)),
-                                    ("id", Tag::String("minecraft:stone".into())),
-                                    ("count", Tag::Int(2)),
-                                ])]),
-                            ),
-                        ]);
-                        let entity = save::decode_block_entity_for_block(&tag, BLOCK).unwrap();
-                        game.world.load_chunk_block_entities((0, 0), vec![entity]);
-                    } else {
-                        assert!(game.set_block_live(
-                            [POS.0, POS.1, POS.2],
-                            state,
-                            BlockUpdateFlags::NONE.bits(),
-                            true,
-                        ));
-                    }
-                    let tables = game.native_containers();
-                    game.world.block_entities.set_mod_containers(tables);
+                    game.with_turn(|game, lp| {
+                        register_test_menu(game, lp, MENU);
+                        lp.common
+                            .lv
+                            .world
+                            .chunks
+                            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                        let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
+                        if from_save {
+                            lp.common.lv.world.set(POS.0, POS.1, POS.2, state).unwrap();
+                            let tag = Tag::compound([
+                                ("id", Tag::String(BLOCK.into())),
+                                ("x", Tag::Int(POS.0)),
+                                ("y", Tag::Int(POS.1)),
+                                ("z", Tag::Int(POS.2)),
+                                (
+                                    "Items",
+                                    Tag::List(vec![Tag::compound([
+                                        ("Slot", Tag::Byte(1)),
+                                        ("id", Tag::String("minecraft:stone".into())),
+                                        ("count", Tag::Int(2)),
+                                    ])]),
+                                ),
+                            ]);
+                            let entity = save::decode_block_entity_for_block(&tag, BLOCK).unwrap();
+                            lp.common
+                                .lv
+                                .world
+                                .load_chunk_block_entities((0, 0), vec![entity]);
+                        } else {
+                            assert!(game.set_block_live(
+                                lp,
+                                [POS.0, POS.1, POS.2],
+                                state,
+                                BlockUpdateFlags::NONE.bits(),
+                                true,
+                            ));
+                        }
+                        let tables = game.native_containers();
+                        lp.common.lv.world.block_entities.set_mod_containers(tables);
 
-                    let stack = ItemStack::new("minecraft:stone", 10);
-                    let untouched = ItemStack::new("minecraft:oak_log", 3);
-                    game.server
-                        .lan
-                        .as_mut()
-                        .unwrap()
-                        .hub
-                        .guests
-                        .update(0, |guest| {
-                            guest.brand = "sunrise".into();
-                            guest.sender.menu_extra_rev =
-                                sunrise_protocol::menu_extra::LIVE_DATA_REVISION;
-                            guest.inventory[0] = Some(stack.clone());
-                            guest.inventory[6] = Some(untouched.clone());
-                        });
-                    assert_eq!(game.open_block_menu(12, POS), MenuOpen::Opened);
-                    let window = game.server.lan.as_ref().unwrap().hub.guests[0]
-                        .menu
-                        .as_ref()
-                        .unwrap()
-                        .window;
-                    game.lan_guest_packet(12, container_click(window, 33, 1));
+                        let stack = ItemStack::new("minecraft:stone", 10);
+                        let untouched = ItemStack::new("minecraft:oak_log", 3);
+                        game.server
+                            .lan
+                            .as_mut()
+                            .unwrap()
+                            .hub
+                            .guests
+                            .update(0, |guest| {
+                                guest.brand = "sunrise".into();
+                                guest.sender.menu_extra_rev =
+                                    sunrise_protocol::menu_extra::LIVE_DATA_REVISION;
+                            });
+                        let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                        {
+                            let common = &mut game.server.players.get_mut(key).unwrap().common;
+                            common.inventory[0] = Some(stack.clone());
+                            common.inventory[6] = Some(untouched.clone());
+                        }
+                        assert_eq!(game.open_block_menu(lp, 12, POS), MenuOpen::Opened);
+                        let window = game.server.lan.as_ref().unwrap().hub.guests[0]
+                            .menu
+                            .as_ref()
+                            .unwrap()
+                            .window;
+                        game.lan_guest_packet(lp, 12, container_click(window, 33, 1));
 
-                    assert_eq!(CLICK.get(), Some((6, 33)));
-                    let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
-                    let inventory = &guest.inventory;
-                    assert_eq!(inventory[0], None, "the clicked hotbar slot must empty");
-                    assert_eq!(inventory[6].as_ref(), Some(&untouched));
-                    let slots = sunrise_sim::lan::menu::Slots::Block(POS)
-                        .read(&game.world, guest)
-                        .unwrap();
-                    assert_eq!(
-                        slots,
-                        [
-                            Some(stack),
-                            from_save.then(|| ItemStack::new("minecraft:stone", 2)),
-                            None,
-                            None,
-                            None,
-                            None
-                        ]
-                    );
-                    let total: u32 = slots
-                        .iter()
-                        .chain(inventory)
-                        .flatten()
-                        .map(|stack| stack.count)
-                        .sum();
-                    assert_eq!(total, if from_save { 15 } else { 13 });
+                        assert_eq!(CLICK.get(), Some((6, 33)));
+                        let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
+                        let record = game.server.players.get(key).unwrap();
+                        let inventory = &record.common.inventory;
+                        assert_eq!(inventory[0], None, "the clicked hotbar slot must empty");
+                        assert_eq!(inventory[6].as_ref(), Some(&untouched));
+                        let slots = sunrise_sim::lan::menu::Slots::Block(POS)
+                            .read(
+                                &lp.common.lv.world,
+                                sunrise_sim::lan::GuestView {
+                                    row: guest,
+                                    player: record.view(),
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            slots,
+                            [
+                                Some(stack),
+                                from_save.then(|| ItemStack::new("minecraft:stone", 2)),
+                                None,
+                                None,
+                                None,
+                                None
+                            ]
+                        );
+                        let total: u32 = slots
+                            .iter()
+                            .chain(inventory)
+                            .flatten()
+                            .map(|stack| stack.count)
+                            .sum();
+                        assert_eq!(total, if from_save { 15 } else { 13 });
+                    });
                 })
             },
         );

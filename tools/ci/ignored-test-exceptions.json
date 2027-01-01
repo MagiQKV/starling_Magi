@@ -986,24 +986,24 @@
   {
     "package": "sunrise-client-lib",
     "target": "lib",
-    "test": "text_display::tests::non_unit_quaternion_blend_and_matrix_match_vanilla_26_3_bits",
-    "path": "crates/sunrise-client/src/text_display.rs",
+    "test": "display_render::tests::non_unit_quaternion_blend_and_matrix_match_vanilla_26_3_bits",
+    "path": "crates/sunrise-client/src/display_render.rs",
     "reason": "run by tools/test_displays_parity.py",
     "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
   },
   {
     "package": "sunrise-client-lib",
     "target": "lib",
-    "test": "text_display::tests::negative_width_or_height_culling_box_matches_vanilla_26_3_bits",
-    "path": "crates/sunrise-client/src/text_display.rs",
+    "test": "display_render::tests::negative_width_or_height_culling_box_matches_vanilla_26_3_bits",
+    "path": "crates/sunrise-client/src/display_render.rs",
     "reason": "run by tools/test_displays_parity.py",
     "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
   },
   {
     "package": "sunrise-client-lib",
     "target": "lib",
-    "test": "text_display::tests::billboard_matrix_matches_vanilla_26_3_bits",
-    "path": "crates/sunrise-client/src/text_display.rs",
+    "test": "display_render::tests::billboard_matrix_matches_vanilla_26_3_bits",
+    "path": "crates/sunrise-client/src/display_render.rs",
     "reason": "run by tools/test_displays_parity.py",
     "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
   },

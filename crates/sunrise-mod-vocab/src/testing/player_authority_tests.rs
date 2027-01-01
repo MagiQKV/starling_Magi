@@ -1,6 +1,6 @@
 use crate::prelude::PlayersHost;
 use crate::testing::FakeHost;
-use crate::{EntityRef, GameMode, PlayerRef, WorldEpoch};
+use crate::{GameMode, PlayerRecord, PlayerRef, WorldEpoch};
 
 #[test]
 fn newly_joined_player_has_no_game_master_authority() {
@@ -76,18 +76,16 @@ fn stale_handles_cannot_read_player_authority_or_mode() {
     fixture.set_game_mode(GameMode::Creative);
     fixture.permission_level = 2;
     let player = host.player(1).unwrap();
-    let entity = player.entity();
+    let next_record = PlayerRecord::new(player.record().get() + 1).unwrap();
 
     for stale in [
-        PlayerRef {
-            entity: EntityRef::new(WorldEpoch::new(entity.epoch().get() + 1), entity.id()),
-            ..player
-        },
-        PlayerRef {
-            entity: EntityRef::new(entity.epoch(), entity.id() + 1),
-            ..player
-        },
-        PlayerRef { uuid: 2, ..player },
+        PlayerRef::new(
+            WorldEpoch::new(player.epoch().get() + 1),
+            player.record(),
+            player.uuid(),
+        ),
+        PlayerRef::new(player.epoch(), next_record, player.uuid()),
+        PlayerRef::new(player.epoch(), player.record(), 2),
     ] {
         assert_eq!(stale.can_use_game_master_blocks(&host), None);
         assert_eq!(stale.has_infinite_materials(&host), None);

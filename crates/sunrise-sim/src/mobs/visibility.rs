@@ -2,6 +2,7 @@
 //! (`LivingEntity.getVisibilityPercent`).
 
 use super::{MobWorld, Seen, Species};
+use crate::store::base::EntityBase;
 
 /// What decides how visible a mob is to another: its armour cover and the worn
 /// head that lowers its `mob_visibility`.
@@ -77,13 +78,19 @@ impl MobWorld<'_> {
     /// 2-block floor `TargetingConditions.test` keeps: `range` times its
     /// visibility, which a mod's `living_visibility` scales last and which
     /// clamps to 0..=10 as vanilla's does.
-    pub fn reach_sqr(&self, target: u32, looking: &super::Mob, range: f64) -> f64 {
+    pub fn reach_sqr(
+        &self,
+        target: u32,
+        looking: &super::Mob,
+        looking_base: &EntityBase,
+        range: f64,
+    ) -> f64 {
         let Some(seen) = self.seen(target) else {
             return range * range;
         };
         let visibility = seen.visibility_percent(looking.species());
         let visibility = match self.mob_hooks {
-            Some(hooks) => hooks.living_visibility_mob(target, looking.core.id, visibility),
+            Some(hooks) => hooks.living_visibility_mob(target, looking_base.id.get(), visibility),
             None => visibility,
         };
         (range * visibility.clamp(0.0, 10.0)).max(2.0).powi(2)
@@ -95,7 +102,7 @@ mod tests {
     use super::*;
     use crate::mobs::goals::{Cx, Goal, NearestTarget};
     use crate::mobs::world::with_test_world;
-    use crate::mobs::{Mob, MobHooks, PlayerView};
+    use crate::mobs::{MobHooks, PlayerView, TestMob};
     use sunrise_core::geometry::Vec3;
 
     /// A mod's `living_visibility` that hides every zombie from everyone.
@@ -122,15 +129,19 @@ mod tests {
     /// as prey, with `prepare` changing the zombie and `hooks` set on the world.
     fn golem_targets(
         distance: f64,
-        prepare: impl FnOnce(&mut Mob),
+        prepare: impl FnOnce(&mut TestMob),
         hooks: Option<&dyn MobHooks>,
     ) -> Option<bool> {
         let mut seen = None;
         with_test_world(&[], |_, types| {
             let kind = std::sync::Arc::new(types.types["minecraft:zombie"].clone());
-            let mut zombie = Mob::new(2, kind, Vec3::new(0.5 + distance, 64.0, 0.5), 0.0);
+            let mut zombie = TestMob::new(2, kind, Vec3::new(0.5 + distance, 64.0, 0.5), 0.0);
             prepare(&mut zombie);
-            seen = Some(zombie.seen(None, &crate::items::Items::empty()));
+            seen = Some(zombie.seen(
+                &crate::mobs::EmptyRides,
+                None,
+                &crate::items::Items::empty(),
+            ));
         });
         // No prepared data: the world did not run, as other mob tests skip.
         let seen = seen?;
@@ -139,16 +150,18 @@ mod tests {
             let mut w = w.clone();
             w.mob_hooks = hooks;
             let kind = std::sync::Arc::new(types.types["minecraft:iron_golem"].clone());
-            let mut golem = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let mut golem = TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
             let mut goal = NearestTarget::species(&[Species::Zombie], false).interval(0);
             let (mut test_level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
             let level = &mut test_level.level();
             let mut cx = Cx {
                 w: &w,
+                base: &mut golem.base,
+                synced: &mut golem.synced,
                 level,
                 events: &mut events,
             };
-            result = Some(goal.can_use(&mut golem, &mut cx));
+            result = Some(goal.can_use(&mut golem.mob, &mut cx));
         });
         result
     }
@@ -159,7 +172,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn an_invisible_mob_is_found_from_less_far() {
-        let invisible = |m: &mut Mob| m.invisible = true;
+        let invisible = |m: &mut TestMob| m.synced.set_invisible(true);
         let Some(visible) = golem_targets(10.0, |_| {}, None) else {
             return;
         };

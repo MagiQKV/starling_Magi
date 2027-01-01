@@ -703,11 +703,10 @@ impl BlockEntity {
             return Some(Self::Campfire(Box::default()));
         }
         if name == "minecraft:structure_block" {
-            // The entity's mode is the state's (`StructureBlock.MODE`); the block's
-            // state is not known here, so a new one starts in its default, SAVE.
+            // The block state is unknown here, so start with vanilla's default LOAD mode.
             return Some(Self::StructureBlock(Box::new(
                 crate::structure_block::StructureBlock::new(
-                    crate::structure_block::StructureMode::Save,
+                    crate::structure_block::StructureMode::Load,
                 ),
             )));
         }
@@ -727,6 +726,23 @@ impl BlockEntity {
             return Some(Self::PotentSulfur(PotentSulfur::default()));
         }
         None
+    }
+    /// Copies the block state's `mode` property onto a newly created test or structure block entity.
+    pub fn take_state_mode(&mut self, mode: &str) {
+        match self {
+            Self::TestBlock(test) => {
+                if let Some(mode) = crate::test_block::TestBlockMode::of_serialized_name(mode) {
+                    test.mode = mode;
+                }
+            }
+            Self::StructureBlock(structure) => {
+                if let Some(mode) = crate::structure_block::StructureMode::of_serialized_name(mode)
+                {
+                    structure.mode = mode;
+                }
+            }
+            _ => {}
+        }
     }
     /// `BlockEntity.isValidBlockState`: whether this kind of entity belongs
     /// under `name`'s block — vanilla keeps a set block's existing entity
@@ -1263,6 +1279,22 @@ mod tests {
         }
         // PistonHeadBlock is not a SkullBlock despite the suffix.
         assert!(BlockEntity::for_block("minecraft:piston_head").is_none());
+    }
+
+    /// `StructureBlock`'s default mode is LOAD, and its block entity takes the state's.
+    #[test]
+    fn a_structure_block_takes_its_mode_from_the_block_state() {
+        use crate::structure_block::StructureMode;
+        let mut entity = BlockEntity::for_block("minecraft:structure_block").unwrap();
+        let mode = |entity: &BlockEntity| match entity {
+            BlockEntity::StructureBlock(block) => block.mode,
+            _ => panic!("a structure block"),
+        };
+        assert_eq!(mode(&entity), StructureMode::Load);
+        for wanted in StructureMode::ALL {
+            entity.take_state_mode(wanted.serialized_name());
+            assert_eq!(mode(&entity), wanted);
+        }
     }
 
     /// `JukeboxBlockEntity`'s single slot is a `Container` slot, so a hopper

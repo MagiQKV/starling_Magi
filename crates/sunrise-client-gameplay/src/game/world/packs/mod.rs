@@ -17,7 +17,10 @@ use sunrise_assets::resource_source::ResourceRoot;
 #[cfg(feature = "client")]
 use sunrise_client::gfx::PreparedTextures;
 #[cfg(feature = "client")]
-use sunrise_client::{hud::HudAtlas, level_loading::OverlayFade};
+use sunrise_client::{
+    hud::HudAtlas,
+    level_loading::{OVERLAY_FADE_IN, OverlayFade},
+};
 use sunrise_client::{
     pack_screen::{self, Compat, PackInfo, Source as PackSource},
     packs::{self, Pack, Position},
@@ -291,9 +294,12 @@ impl crate::game::ClientGame<'_> {
             title.drop_file(path.to_path_buf());
         }
     }
-    pub(in crate::game::client_side) fn resource_pack_infos(&mut self) -> Vec<PackInfo> {
+    pub(in crate::game::client_side) fn resource_pack_infos(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Vec<PackInfo> {
         let additional: Vec<_> = self
-            .discover_mod_packs(mod_api::PackType::ClientResources)
+            .discover_mod_packs(lp, mod_api::PackType::ClientResources)
             .into_iter()
             .map(into_resource_pack)
             .collect();
@@ -334,8 +340,8 @@ impl crate::game::ClientGame<'_> {
     }
     /// The packs the pack screen offers and the current selection
     /// (`PackSelectionScreen` makes its `PackSelectionModel` from them).
-    pub fn refresh_pack_lists(&mut self) {
-        let infos = self.resource_pack_infos();
+    pub fn refresh_pack_lists(&mut self, lp: &mut crate::game::ClientTurn) {
+        let infos = self.resource_pack_infos(lp);
         let configs = pack_configs(&self.common.vanilla_root());
         let o = &mut self.client.chat_ui.options;
         o.pack_infos = infos;
@@ -352,27 +358,28 @@ impl crate::game::ClientGame<'_> {
     /// a worker under the progress overlay (`LoadingOverlay` over
     /// `ReloadableResourceManager.createReload`'s background executor), so
     /// the window keeps drawing; `drive_pack_reload` applies it.
-    pub(in crate::game) fn reload_packs(&mut self) {
-        if let Err(e) = self.spawn_pack_reload(ReloadKind::Selection) {
-            self.selection_reload_failed(&format!("could not start the pack reload: {e}"));
+    pub(in crate::game) fn reload_packs(&mut self, lp: &mut crate::game::ClientTurn) {
+        if let Err(e) = self.spawn_pack_reload(lp, ReloadKind::Selection) {
+            self.selection_reload_failed(lp, &format!("could not start the pack reload: {e}"));
         }
     }
     /// NeoForge's `Minecraft.rollbackResourcePacks`: reset the selection and
     /// reload only if an optional pack was selected; otherwise show the error.
-    pub fn selection_reload_failed(&mut self, error: &str) {
+    pub fn selection_reload_failed(&mut self, lp: &mut crate::game::ClientTurn, error: &str) {
         log::warn!("Sunrise: resource reload failed: {error}");
         let mut all = packs::discover(&self.common.vanilla_root(), &packs_dir());
         all.extend(
-            self.discover_mod_packs(mod_api::PackType::ClientResources)
+            self.discover_mod_packs(lp, mod_api::PackType::ClientResources)
                 .into_iter()
                 .map(into_resource_pack),
         );
         if packs::has_optional_pack(&packs::enabled(&all, &self.client.settings.resource_packs)) {
             clear_selection(&mut self.client.settings);
-            if self.spawn_pack_reload(ReloadKind::Selection).is_ok() {
+            if self.spawn_pack_reload(lp, ReloadKind::Selection).is_ok() {
                 // addResourcePackLoadFailToast(null), SystemToast.addOrUpdate.
                 let title = sunrise_game_data::text::Text::translate("resourcePack.load_fail", &[]);
                 self.add_or_update_system_toast(
+                    lp,
                     super::toast_manager::SystemToastId::PackLoadFailure,
                     sunrise_client::toasts::SystemToast::new(title, None),
                 );
@@ -381,6 +388,7 @@ impl crate::game::ClientGame<'_> {
         }
         if self.client.screen != super::Screen::Options {
             self.open_options_at(
+                lp,
                 self.client.title.0.is_some(),
                 sunrise_client::options_ui::Page::Packs,
             );
@@ -391,7 +399,11 @@ impl crate::game::ClientGame<'_> {
     /// worker (`createReload`'s background executor); the frame draws its
     /// progress meanwhile, and the overlay takes no input (`LoadingOverlay`),
     /// so what is held is released (`KeyMapping.releaseAll`).
-    pub fn spawn_pack_reload(&mut self, kind: ReloadKind) -> std::io::Result<()> {
+    pub fn spawn_pack_reload(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        kind: ReloadKind,
+    ) -> std::io::Result<()> {
         // A selection reload, including startup rollback, needs tail-owned mob metadata.
         // An in-flight reload finishes first (vanilla's `pendingReload`).
         if kind == ReloadKind::Selection
@@ -463,11 +475,12 @@ impl crate::game::ClientGame<'_> {
             .common
             .capture_candidate_settings(&self.common.options.resources)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let client_listeners = self.register_client_reload_listeners(&captured);
+        let client_listeners = self.register_client_reload_listeners(lp, &captured);
         let texture_atlases = super::client_reload::collect_texture_atlases();
         let emissive_sprites = super::client_reload::collect_emissive_sprites();
         crate::game::client_side::mods_client::register_fluid_models(
             self.common.options.execution_role,
+            sunrise_client::fluid_models::register,
         );
         let stage = move |progress: &sunrise_gameplay_common::game::Progress| {
             let Some(client_res) = client_res_slot.get() else {
@@ -499,6 +512,10 @@ impl crate::game::ClientGame<'_> {
         #[cfg(test)]
         let stage = mod_api::testing::inherit_mods(stage);
         self.client.pack_reload.0 = Some(PackReload::spawn(kind, stage)?);
+        self.client
+            .native_shaders
+            .translation
+            .resources_changed(self.client.renderer.0.as_deref_mut());
         self.client.reload_overlay = Some(ReloadOverlay::default());
         Ok(())
     }
@@ -514,9 +531,9 @@ impl crate::game::ClientGame<'_> {
     ) -> Option<(f32, OverlayFade)> {
         let overlay = self.client.reload_overlay.as_mut()?;
         let now = Instant::now();
-        let since = |at: Instant| now.duration_since(at).as_millis() as u64;
-        let fade_in = since(*overlay.fade_in.get_or_insert(now));
-        let Some(fade) = OverlayFade::at(fade_in, overlay.fade_out.map(since)) else {
+        let since = |at: Instant| now.duration_since(at);
+        let fade_in = *overlay.fade_in.get_or_insert(now);
+        let Some(fade) = OverlayFade::at(since(fade_in), overlay.fade_out_at().map(since)) else {
             self.client.reload_overlay = None;
             return None;
         };
@@ -526,25 +543,30 @@ impl crate::game::ClientGame<'_> {
             .0
             .as_ref()
             .map_or(1.0, |reload| reload.progress.fraction());
-        overlay.bar = sunrise_client::level_loading::ease_overlay(overlay.bar, actual);
-        Some((overlay.bar, fade))
+        Some((overlay.bar.ease(actual, now), fade))
     }
     /// `LoadingOverlay.tick` once the reload is done: the staged pack is
     /// applied on the render thread, and its outcome goes to whoever asked
     /// (`reloadResourcePacks`' callback, or `PackReloadConfig.Callbacks`).
-    pub fn drive_pack_reload(&mut self) {
-        let Some((kind, staged)) = self
-            .client
-            .pack_reload
-            .0
-            .as_mut()
-            .and_then(PackReload::finished)
-        else {
+    pub fn drive_pack_reload(&mut self, lp: &mut crate::game::ClientTurn) {
+        let Some(reload) = self.client.pack_reload.0.as_mut() else {
+            return;
+        };
+        // A server's reload keeps Sunrise's worker-relative hold in `PackReload`.
+        if reload.kind() == ReloadKind::Selection
+            && let Some(overlay) = &self.client.reload_overlay
+            && !overlay.fade_in_done(Instant::now(), reload.started.elapsed())
+        {
+            return;
+        }
+        let Some((kind, staged)) = reload.finished() else {
             return;
         };
         self.client.pack_reload.0 = None;
-        let result =
-            staged.and_then(|staged| self.apply_staged_pack(staged).map_err(|e| e.to_string()));
+        let result = staged.and_then(|staged| {
+            self.apply_staged_pack(lp, staged)
+                .map_err(|e| e.to_string())
+        });
         if let Some(overlay) = &mut self.client.reload_overlay {
             overlay.fade_out = Some(Instant::now());
         }
@@ -552,21 +574,25 @@ impl crate::game::ClientGame<'_> {
             ReloadKind::Selection => {
                 self.mods_reloaded(result.is_ok());
                 if let Err(e) = result {
-                    self.selection_reload_failed(&e);
+                    self.selection_reload_failed(lp, &e);
                 }
             }
             ReloadKind::Server => {
                 if let Err(e) = &result {
                     log::warn!("Sunrise: server resource pack reload failed: {e}");
                 }
-                self.finish_pack_reload(result.is_ok());
+                self.finish_pack_reload(lp, result.is_ok());
             }
         }
     }
     /// The render-thread half: the renderer on the new pack's textures, then
     /// the swap (`ReloadInstance`'s application listeners).
     #[sunrise_mod_api_macros::replaceable]
-    pub fn apply_staged_pack(&mut self, staged: StagedPack) -> sunrise_game_data::Result<()> {
+    pub fn apply_staged_pack(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        staged: StagedPack,
+    ) -> sunrise_game_data::Result<()> {
         let StagedPack {
             root,
             client_applies,
@@ -664,7 +690,9 @@ impl crate::game::ClientGame<'_> {
             .skip_modded_splashes_if_vanilla_modified;
         let gui = gui.with_splashes(&pack.source, &self.common.vanilla_root(), skip);
         let has_renderer = renderer.is_some();
-        let upload = self.publish_client_atlases(&client_pack.render, gui, renderer);
+        // `ParticleEngine.clearParticles` runs before the atlas upload: active and pending pickups go.
+        self.client.pickups.0.clear();
+        let upload = self.publish_client_atlases(lp, &client_pack.render, gui, renderer);
         // With the atlas visible, admit the models at the model manager's point
         // in the listener order. All renderer and model validation is finished.
         self.apply_client_reload(client_applies, |game: &mut super::ClientGame<'_>| {
@@ -695,10 +723,14 @@ impl crate::game::ClientGame<'_> {
                 sunrise_client::custom_armor::load_from(&game.client.armor_stand_assets.0.root);
             game.client.armor_stand_assets.0.extensions = item_extensions;
             game.client.entity_models = entity_models;
-            game.side_clear_random_tick_sections();
-            game.portal_sections.clear();
+            game.side_clear_random_tick_sections(lp);
+            lp.common.lv.portal_sections.clear();
             game.options.resources = root.clone();
             game.client.falling_vertices.get_mut().clear();
+            game.client
+                .native_shaders
+                .translation
+                .resources_changed(game.client.renderer.0.as_deref_mut());
             game.pack = pack;
             game.client.client_pack = client_pack;
             // The joined level's environment for the frame has the packs' layers over its type.
@@ -736,6 +768,7 @@ impl crate::game::ClientGame<'_> {
                     &game.client.gui.atlas.sprites,
                     &game.client.gui.atlas.translucent,
                 );
+                game.client.pickups.0.clear();
             }
             // Villager hats come from the pack's texture metadata (shared data, swapped in place).
             *game
@@ -778,16 +811,11 @@ impl crate::game::ClientGame<'_> {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 std::mem::take(&mut game.client.gui.atlas.blinks);
-            // Read with the language in use when the reload started: one picked since then wins.
-            let code = lang::code_snapshot();
-            lang::set(if language.code == code {
-                language
-            } else {
-                lang::Language::load(&[&game.pack.source], &code)
-            });
-            // Book search terms and resolved result icons belong to these resources.
-            game.client.recipe_ui.0.reset_screen();
-            game.refresh_remote_language();
+            if let Some(code) = game.publish_language(language)
+                && *code != *game.client.settings.language
+            {
+                game.commit_language(&code);
+            }
             game.client
                 .audio
                 .0
@@ -796,14 +824,16 @@ impl crate::game::ClientGame<'_> {
             // Packs that replace a leaf resource fall back to `Off` before the
             // reload marks every section dirty.
             game.client.streaming.leaf_culling = game.effective_leaf_culling();
+            // The new catalog's block model properties, before the sections mesh with it.
+            game.sync_block_model_properties(lp);
             let context = game.worker_context();
             game.client
                 .streaming
-                .reload_resources(&mut game.common.world, context);
+                .reload_resources(&mut lp.common.lv.world, context);
             game.client.pending_uploads.0.clear();
             game.install_model_upload(upload);
             if has_renderer {
-                game.apply_ui_settings();
+                game.apply_ui_settings(lp);
             }
             // Sunrise's own shader pack is built again: its sprite tags name the old atlas's
             // layers, and a new renderer runs no pack.
@@ -811,11 +841,11 @@ impl crate::game::ClientGame<'_> {
                 &std::mem::take(&mut game.client.native_shaders.picked),
             );
             game.client.chat_ui.chat.rescale(&game.client.gui.atlas);
-            game.install_loop_context(loop_context);
-            game.resolve_entity_renderers();
-            game.native_model_baking_completed();
+            game.install_loop_context(lp, loop_context);
+            game.resolve_entity_renderers(lp);
+            game.native_model_baking_completed(lp);
         });
-        self.native_client_resources_reloaded();
+        self.native_client_resources_reloaded(lp);
         Ok(())
     }
 }
@@ -900,10 +930,18 @@ fn stage_pack_with_emissive(
                         let game = sunrise_assets::resource_source::ResourceSource::directory(
                             vanilla_root.to_path_buf(),
                         );
+
                         // The game's own textures give the sprites' GUI sizes: a pack's
+
                         // texture keeps them (`a_pack_texture_keeps_the_default_textures_gui_size`).
-                        HudAtlas::build_over_and_limit(&source, &game, &game, max_atlas_size)
-                            .map_err(|e| e.to_string())
+                        HudAtlas::build_over_and_limit(
+                            &source,
+                            &game,
+                            &game,
+                            max_atlas_size,
+                            &sunrise_client::fluid_models::camera_looks(),
+                        )
+                        .map_err(|e| e.to_string())
                     },
                 );
                 let panorama = sunrise_gameplay_common::game::resource_load::named_scope(
@@ -917,7 +955,7 @@ fn stage_pack_with_emissive(
                     || {
                         (
                             sunrise_level::sound_events::SoundRegistry::load(&source),
-                            lang::Language::load(&[&source], &lang::code()),
+                            StagedLanguage::prepare(&source),
                         )
                     },
                 );
@@ -1019,9 +1057,9 @@ pub struct StagedPack {
     pub cem: Arc<sunrise_client::mobs::cem::CemModels>,
     /// The block entities' models, the packs' custom entity models over vanilla's.
     pub block_entity_shapes: Arc<sunrise_client::block_entity_render::BlockEntityShapes>,
-    /// The root's sound events and current language.
+    /// The root's sound events and the language it prepared for the published code.
     pub sounds: sunrise_level::sound_events::SoundRegistry,
-    pub language: lang::Language,
+    pub language: StagedLanguage,
     pub(in crate::game) entity_models: super::EntityModels,
     pub(in crate::game) settings: Option<sunrise_world::native_load_context::SettingsCapture>,
 }
@@ -1057,14 +1095,12 @@ pub struct PackReload {
     pub progress: super::Progress,
     pub(in crate::game) kind: ReloadKind,
     pub handle: Option<std::thread::JoinHandle<StageResult>>,
-    /// When the overlay went up. `LoadingOverlay.fadeInStart`, set on the
-    /// first frame it draws.
+    /// When the worker was spawned; `hold` counts from here.
     pub(in crate::game) started: Instant,
-    /// How long the overlay stays up before the reload may be applied.
+    /// How long after `started` the reload may be applied.
     pub hold: Duration,
 }
-/// `LoadingOverlay` over a pack reload, from its first frame until it has
-/// faded out (`Minecraft.setOverlay(null)`), two seconds after the reload.
+/// `LoadingOverlay` over a pack reload, until it has faded out (`Minecraft.setOverlay(null)`).
 #[derive(Default)]
 #[cfg(feature = "client")]
 pub struct ReloadOverlay {
@@ -1073,12 +1109,185 @@ pub struct ReloadOverlay {
     /// `fadeOutStart`: when the reload was applied.
     pub(in crate::game) fade_out: Option<Instant>,
     /// `currentProgress`: the bar as drawn.
-    pub(in crate::game) bar: f32,
+    pub(in crate::game) bar: sunrise_client::level_loading::OverlayBar,
 }
-/// `LoadingOverlay.isReadyToFadeOut`: a reload started from inside the game
-/// (`fadeIn`) is not ready while `Util.getMillis() - fadeInStart < 1000L`, so
-/// a pack that stages in a few frames still shows its overlay for a second
-/// instead of flashing.
+#[cfg(feature = "client")]
+impl ReloadOverlay {
+    /// No earlier than the fade-in's end, so a reload applied early still fades in first.
+    pub(in crate::game) fn fade_out_at(&self) -> Option<Instant> {
+        let fade_out = self.fade_out?;
+        Some(match self.fade_in {
+            Some(fade_in) => fade_out.max(fade_in + OVERLAY_FADE_IN),
+            None => fade_out,
+        })
+    }
+    /// Whether the fade-in was drawn or `waited` reached the deadline (a hidden window may never draw).
+    pub(in crate::game) fn fade_in_done(&self, now: Instant, waited: Duration) -> bool {
+        if waited >= OVERLAY_FADE_IN_DEADLINE {
+            return true;
+        }
+        match self.fade_in {
+            Some(at) => now.saturating_duration_since(at) >= OVERLAY_FADE_IN,
+            None => false,
+        }
+    }
+}
+/// A language code as the player selected it.
+#[cfg(feature = "client")]
+pub type LangCode = Arc<str>;
+
+/// The language that is live and the resource generation it was prepared from.
+#[cfg(feature = "client")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    pub code: LangCode,
+    pub generation: packs::ResourceGeneration,
+}
+
+/// What [`LanguagePublisher::publish`] did with a prepared stack.
+#[cfg(feature = "client")]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Publication {
+    Applied(Published),
+    /// The stack failed: the previous language and the state derived from it stay.
+    Kept(lang::LangStackError),
+    /// The player selected another code since the stack was prepared: prepare that one.
+    Superseded(LangCode),
+}
+
+/// The one boundary a language is published through, for pack reloads and manual selection alike.
+#[cfg(feature = "client")]
+#[derive(Default)]
+pub struct LanguagePublisher {
+    selected: Option<LangCode>,
+    current: Option<Published>,
+}
+
+#[cfg(feature = "client")]
+impl LanguagePublisher {
+    /// The player's pick, which a stack prepared for another code no longer matches.
+    pub fn select(&mut self, code: LangCode) {
+        self.selected = Some(code);
+    }
+    /// The picked code, else the one that is live.
+    pub fn selected(&self) -> LangCode {
+        self.selected.clone().unwrap_or_else(lang::code_snapshot)
+    }
+    pub fn current(&self) -> Option<&Published> {
+        self.current.as_ref()
+    }
+    /// Publishes `stack` for `requested`, unless the selection moved on or a failure keeps the previous language.
+    pub fn publish(
+        &mut self,
+        requested: &LangCode,
+        generation: packs::ResourceGeneration,
+        stack: Result<packs::PreparedLanguage, lang::LangStackError>,
+    ) -> Publication {
+        let selected = self.selected();
+        if *requested != selected {
+            return Publication::Superseded(selected);
+        }
+        match stack {
+            Ok(language) => {
+                lang::set(lang::Language::clone(&language));
+                let published = Published {
+                    code: requested.clone(),
+                    generation,
+                };
+                self.current = Some(published.clone());
+                Publication::Applied(published)
+            }
+            Err(error) => {
+                log::warn!("Sunrise: kept the previous language, {requested} was refused: {error}");
+                Publication::Kept(error)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+thread_local! {
+    static LANGUAGE: std::cell::RefCell<LanguagePublisher> = std::cell::RefCell::default();
+}
+
+/// Runs `f` against the single client-owned language publisher shared by title and in-game UI.
+#[cfg(feature = "client")]
+pub(in crate::game) fn with_language_publisher<R>(
+    f: impl FnOnce(&mut LanguagePublisher) -> R,
+) -> R {
+    LANGUAGE.with_borrow_mut(f)
+}
+
+/// A language prepared by a pack reload's worker for the code published when it started.
+#[cfg(feature = "client")]
+pub struct StagedLanguage {
+    pub requested: LangCode,
+    pub generation: packs::ResourceGeneration,
+    pub stack: Result<packs::PreparedLanguage, lang::LangStackError>,
+}
+
+#[cfg(feature = "client")]
+impl StagedLanguage {
+    pub fn prepare(source: &sunrise_assets::resource_source::ResourceSource) -> Self {
+        let requested = lang::code_snapshot();
+        let (generation, stack) = packs::prepared_language(source, &requested);
+        Self {
+            requested,
+            generation,
+            stack,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.stack.as_ref().ok()?.get(key)
+    }
+}
+
+#[cfg(feature = "client")]
+impl crate::game::ClientGame<'_> {
+    /// Publishes a reload's language, re-preparing the selected code if it changed; a refused stack changes nothing.
+    /// Returns the code now live, which the caller commits to `Settings.language`.
+    pub(in crate::game) fn publish_language(&mut self, staged: StagedLanguage) -> Option<LangCode> {
+        let StagedLanguage {
+            requested,
+            generation,
+            stack,
+        } = staged;
+        let publication =
+            LANGUAGE.with_borrow_mut(|publisher| publisher.publish(&requested, generation, stack));
+        let publication = match publication {
+            Publication::Superseded(selected) => {
+                let (generation, stack) = packs::prepared_language(&self.pack.source, &selected);
+                LANGUAGE
+                    .with_borrow_mut(|publisher| publisher.publish(&selected, generation, stack))
+            }
+            settled => settled,
+        };
+        let Publication::Applied(published) = publication else {
+            return None;
+        };
+        // Book search terms and resolved result icons belong to these resources.
+        self.client.recipe_ui.0.reset_screen();
+        self.refresh_remote_language();
+        Some(published.code)
+    }
+
+    /// `LanguageManager.setSelected` through the shared publisher: the live code, or `None` when the stack was refused.
+    pub fn select_language(&mut self, code: &str) -> Option<LangCode> {
+        let code: LangCode = code.into();
+        LANGUAGE.with_borrow_mut(|publisher| publisher.select(code.clone()));
+        let (generation, stack) = packs::prepared_language(&self.pack.source, &code);
+        self.publish_language(StagedLanguage {
+            requested: code,
+            generation,
+            stack,
+        })
+    }
+}
+
+/// The longest a player's reload waits for its overlay's fade-in to be drawn.
+pub const OVERLAY_FADE_IN_DEADLINE: Duration = Duration::from_millis(1000);
+/// Worker-relative minimum hold kept for server reloads.
 pub const OVERLAY_HOLD: Duration = Duration::from_millis(1000);
 #[cfg(feature = "client")]
 impl PackReload {
@@ -1087,7 +1296,11 @@ impl PackReload {
         kind: ReloadKind,
         stage: impl FnOnce(&super::Progress) -> StageResult + Send + 'static,
     ) -> std::io::Result<Self> {
-        Self::spawn_holding(kind, OVERLAY_HOLD, stage)
+        let hold = match kind {
+            ReloadKind::Selection => Duration::ZERO,
+            ReloadKind::Server => OVERLAY_HOLD,
+        };
+        Self::spawn_holding(kind, hold, stage)
     }
     /// `spawn` with the overlay's hold spelled out, so a test need not wait it.
     pub fn spawn_holding(
@@ -1112,8 +1325,7 @@ impl PackReload {
     pub(in crate::game::client_side) fn kind(&self) -> ReloadKind {
         self.kind
     }
-    /// The staged pack once the worker is done and the overlay has had its
-    /// second (taken once); none while either is outstanding.
+    /// The staged pack once the worker is done and `hold` has passed.
     pub fn finished(&mut self) -> Option<(ReloadKind, StageResult)> {
         if self.started.elapsed() < self.hold || !self.handle.as_ref()?.is_finished() {
             return None;
@@ -1143,3 +1355,158 @@ mod pack_generation_rebuild_tests;
 
 #[cfg(all(test, feature = "client"))]
 mod retained_mod_gpu_tests;
+
+#[cfg(all(test, feature = "client"))]
+mod overlay_gate_tests {
+    use super::*;
+
+    #[test]
+    fn a_players_reload_waits_for_the_overlays_fade_in() {
+        let now = Instant::now();
+        let mut overlay = ReloadOverlay::default();
+        let soon = Duration::from_millis(10);
+        assert!(!overlay.fade_in_done(now, soon), "no frame drawn yet");
+        overlay.fade_in = Some(now);
+        assert!(!overlay.fade_in_done(now + OVERLAY_FADE_IN - Duration::from_millis(1), soon));
+        assert!(overlay.fade_in_done(now + OVERLAY_FADE_IN, soon));
+    }
+
+    #[test]
+    fn a_reload_stops_waiting_for_a_frame_that_never_comes() {
+        let overlay = ReloadOverlay::default();
+        let now = Instant::now();
+        assert!(!overlay.fade_in_done(now, OVERLAY_FADE_IN_DEADLINE - Duration::from_millis(1)));
+        assert!(overlay.fade_in_done(now, OVERLAY_FADE_IN_DEADLINE));
+    }
+
+    #[test]
+    fn a_reload_applied_before_the_first_frame_fades_in_first() {
+        let now = Instant::now();
+        let mut overlay = ReloadOverlay {
+            fade_out: Some(now + Duration::from_secs(1)),
+            ..Default::default()
+        };
+        assert_eq!(overlay.fade_out_at(), Some(now + Duration::from_secs(1)));
+        overlay.fade_in = Some(now + Duration::from_millis(1500));
+        assert_eq!(
+            overlay.fade_out_at(),
+            Some(now + Duration::from_millis(1500) + OVERLAY_FADE_IN)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod reload_overlay_deadline_tests;
+
+#[cfg(all(test, feature = "client"))]
+mod language_publisher_tests {
+    use super::*;
+    use lang::{LangLayers, LangStackError, LayerRead};
+
+    /// One language file's layers, read as the stack read them.
+    struct Stack(Vec<LayerRead>);
+    impl lang::ResourceSource for Stack {
+        fn read(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn namespaces(&self) -> Vec<String> {
+            vec!["minecraft".into()]
+        }
+        fn lang_file(&self, path: &str) -> Result<Option<Arc<LangLayers>>, LangStackError> {
+            if path != "assets/minecraft/lang/en_us.json" {
+                return Ok(None);
+            }
+            lang::merge_lang_file(path, self.0.clone().into_iter()).map(|l| Some(Arc::new(l)))
+        }
+    }
+
+    fn bytes(pack: &str, json: &str) -> LayerRead {
+        LayerRead::Bytes {
+            pack: pack.into(),
+            bytes: json.as_bytes().to_vec(),
+        }
+    }
+
+    fn prepared(layers: Vec<LayerRead>) -> Result<packs::PreparedLanguage, LangStackError> {
+        lang::Language::try_load(&[&Stack(layers)], "en_us").map(Arc::new)
+    }
+
+    fn generation(
+        source: &sunrise_assets::resource_source::ResourceSource,
+    ) -> packs::ResourceGeneration {
+        packs::prepared_language(source, "en_us").0
+    }
+
+    #[test]
+    fn a_refused_stack_keeps_the_language_and_an_unreadable_layer_only_skips_itself() {
+        let _isolated = lang::isolate_publication(lang::Language::of(
+            "en_us",
+            [("k".into(), "previous".into())],
+        ));
+        let generation = generation(&Default::default());
+        let en: LangCode = "en_us".into();
+        let mut publisher = LanguagePublisher::default();
+        publisher.select(en.clone());
+        let unreadable = || LayerRead::IoFailed {
+            pack: "broken".into(),
+            error: std::io::ErrorKind::InvalidData,
+        };
+        let good = || bytes("low", r#"{"k":"low","only":"low"}"#);
+
+        let published = publisher.publish(
+            &en,
+            generation,
+            prepared(vec![good(), unreadable(), bytes("high", r#"{"k":"high"}"#)]),
+        );
+        assert!(matches!(published, Publication::Applied(_)));
+        assert_eq!(
+            (lang::get("k"), lang::get("only")),
+            ("high".to_owned(), "low".to_owned())
+        );
+        let live = publisher.current().cloned();
+
+        for (refused, error) in [
+            (
+                bytes("syntax", "{ not json"),
+                LangStackError::Syntax {
+                    pack: "syntax".into(),
+                    path: "assets/minecraft/lang/en_us.json".into(),
+                },
+            ),
+            (
+                bytes("value", r#"{"k":{"text":"no"}}"#),
+                LangStackError::Value {
+                    pack: "value".into(),
+                    key: "k".into(),
+                },
+            ),
+        ] {
+            let stack = prepared(vec![
+                good(),
+                unreadable(),
+                refused,
+                bytes("high", r#"{"k":"newer"}"#),
+            ]);
+            assert_eq!(
+                publisher.publish(&en, generation, stack),
+                Publication::Kept(error)
+            );
+            assert_eq!(lang::get("k"), "high");
+            assert_eq!(publisher.current().cloned(), live);
+        }
+    }
+
+    #[test]
+    fn a_stack_prepared_for_another_code_is_superseded_by_the_selection() {
+        let _isolated = lang::isolate_publication(lang::Language::of("en_us", []));
+        let generation = generation(&Default::default());
+        let mut publisher = LanguagePublisher::default();
+        publisher.select("de_de".into());
+        let stack = prepared(vec![bytes("low", r#"{"k":"english"}"#)]);
+        assert_eq!(
+            publisher.publish(&"en_us".into(), generation, stack),
+            Publication::Superseded("de_de".into())
+        );
+        assert_eq!(lang::get("k"), "k");
+    }
+}

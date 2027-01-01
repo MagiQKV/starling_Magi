@@ -49,36 +49,40 @@ pub(crate) mod hatch_tests {
     #[ignore = "daily"]
     fn ghastling_and_tadpole_hatches_match_vanilla_persistence() {
         with_headless_game(|game| {
-            for (block, kind) in [
-                ("minecraft:dried_ghast", "spawn_ghastling"),
-                ("minecraft:frogspawn", "hatch"),
-            ] {
-                game.common.level_events.push(LevelEvent::BlockEvent {
-                    pos: BlockPos::new(4, 64, 4),
-                    state: game
-                        .common
-                        .pack
-                        .assets
-                        .registry
-                        .default_state(block)
-                        .unwrap(),
-                    kind,
-                });
-            }
-            game.server_process_level_events().unwrap();
+            game.with_turn(|game, lp| {
+                for (block, kind) in [
+                    ("minecraft:dried_ghast", "spawn_ghastling"),
+                    ("minecraft:frogspawn", "hatch"),
+                ] {
+                    lp.common.lv.level_events.push(LevelEvent::BlockEvent {
+                        pos: BlockPos::new(4, 64, 4),
+                        state: game
+                            .common
+                            .pack
+                            .assets
+                            .registry
+                            .default_state(block)
+                            .unwrap(),
+                        kind,
+                    });
+                }
+                game.server_process_level_events(lp).unwrap();
 
-            let (ghastling, tadpoles) = game.entities.mobs.split_first().unwrap();
-            assert_eq!(ghastling.kind.id, "minecraft:happy_ghast");
-            assert!(ghastling.is_baby());
-            assert!(!ghastling.persistent);
-            assert!((2..=5).contains(&tadpoles.len()));
-            for tadpole in tadpoles {
-                assert_eq!(tadpole.kind.id, "minecraft:tadpole");
-                assert!(tadpole.persistent);
-            }
-            let (_, saved) = game.save_mob(0, &[(0, 0)].into()).unwrap();
-            assert_eq!(saved.get("Age"), Some(&Tag::Int(-24000)));
-            assert_eq!(saved.get("PersistenceRequired"), Some(&Tag::Byte(0)));
+                let mut mobs = lp.common.lv.bodies.mobs.iter();
+                let (ghastling_key, ghastling) = mobs.next().unwrap();
+                let tadpoles: Vec<_> = mobs.map(|(_, tadpole)| tadpole).collect();
+                assert_eq!(ghastling.kind.id, "minecraft:happy_ghast");
+                assert!(ghastling.is_baby());
+                assert!(!ghastling.persistent);
+                assert!((2..=5).contains(&tadpoles.len()));
+                for tadpole in tadpoles {
+                    assert_eq!(tadpole.kind.id, "minecraft:tadpole");
+                    assert!(tadpole.persistent);
+                }
+                let (_, saved) = game.save_mob(lp, ghastling_key, &[(0, 0)].into()).unwrap();
+                assert_eq!(saved.get("Age"), Some(&Tag::Int(-24000)));
+                assert_eq!(saved.get("PersistenceRequired"), Some(&Tag::Byte(0)));
+            });
         });
     }
 }
@@ -97,6 +101,7 @@ pub(crate) mod item_collision_tests {
     #[ignore = "daily"]
     fn a_dropped_item_rests_on_a_boat_but_falls_through_a_minecart() {
         with_headless_game(|game| {
+            game.with_turn(|game, lp| {
             game.build_registries();
             game.set_allow_commands(true);
             let stone = game
@@ -112,33 +117,43 @@ pub(crate) mod item_collision_tests {
                     chunk.set(x, 199, z, stone);
                 }
             }
-            game.world.chunks.insert((0, 0), Arc::new(chunk));
-            game.block_ticks
+            lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+            lp.common.lv
+                .block_ticks
                 .add_empty_chunk(ChunkPos::new(0, 0))
                 .unwrap();
-            game.load_ticking_neighbourhood(0, 0);
-            assert!(game.run_command("forceload add 0 0"));
-            assert!(game.run_command("summon minecart 4.5 200 4.5"));
-            assert!(game.run_command("summon oak_boat 10.5 200 10.5"));
+            lp.common.load_ticking_neighbourhood(0, 0);
+            assert!(game.run_command(lp, "forceload add 0 0"));
+            assert!(game.run_command(lp, "summon minecart 4.5 200 4.5"));
+            assert!(game.run_command(lp, "summon oak_boat 10.5 200 10.5"));
             for (x, z) in [(4.5, 4.5), (10.5, 10.5)] {
-                assert!(game.run_command(&format!(
+                assert!(game.run_command(lp, &format!(
                 "summon item {x} 201.5 {z} {{Item:{{id:\"minecraft:stick\",count:1}},Motion:[0.0d,0.0d,0.0d]}}"
             )));
             }
             for _ in 0..60 {
-                game.tick_world(true).unwrap();
+                game.tick_world(lp, true).unwrap();
             }
             let rest = |x: f64| {
-                game.entities
-                    .dropped
+                lp.common
+                    .lv
+                    .bodies
+                    .items
                     .iter()
-                    .find(|d| (d.core.position.x - x).abs() < 0.5)
-                    .map(|d| d.core.position.y)
+                    .map(|(key, _)| lp.common.lv.store.base(key).unwrap().position())
+                    .find(|p| (p.x - x).abs() < 0.5)
+                    .map(|p| p.y)
                     .unwrap()
             };
             assert_eq!(rest(4.5), 200.0, "through the minecart to the stone");
-            let boat_top = game.entities.boats[0].bounds().max_position().y;
+            let boat_top = {
+                let (key, boat) = lp.common.lv.bodies.boats.iter().next().unwrap();
+                boat.bounds_at(lp.common.lv.store.base(key).unwrap().position())
+                    .max_position()
+                    .y
+            };
             assert_eq!(rest(10.5), boat_top, "on the boat");
+        });
         });
     }
 }

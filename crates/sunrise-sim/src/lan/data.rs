@@ -2,11 +2,12 @@
 //! network order, with their data for clients that do not know the vanilla
 //! pack) and the tags of every registry, loaded from the prepared resources
 //! (`data/minecraft/...`) and the registries report.
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::{advancements::Tree, chunk::LevelShapes, items::Items};
 use indexmap::IndexSet;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -17,6 +18,7 @@ use sunrise_protocol::{
     packets::configuration::{RegistryData, RegistryEntry, RegistryTags, TagEntry, UpdateTags},
     registry::{Builtin, Dynamic},
 };
+use sunrise_world::loot::bind::{GenerationSources, LootGeneration};
 use sunrise_world::worldgen::biome::BiomeDefinition;
 use sunrise_world::{damage_source::Catalog, level::classes::is_generated_tag};
 
@@ -90,9 +92,9 @@ pub fn is_dynamic_registry(registry: &str) -> bool {
 /// worldgen/dimension condition loading, startup `WorldRest`, and staged world entry.
 #[derive(Default)]
 pub struct StaticLayerView {
-    pub ids: BTreeMap<String, std::collections::BTreeSet<String>>,
-    pub tags: BTreeMap<String, BTreeMap<String, Vec<String>>>,
-    pub prebound_tags: BTreeMap<String, BTreeMap<String, bool>>,
+    pub ids: BTreeMap<String, std::collections::BTreeSet<String>>, // LOOKUP
+    pub tags: BTreeMap<String, BTreeMap<String, Vec<String>>>,     // LOOKUP
+    pub prebound_tags: BTreeMap<String, BTreeMap<String, bool>>,   // LOOKUP
 }
 
 impl StaticLayerView {
@@ -108,15 +110,16 @@ impl StaticLayerView {
             .map(|(registry, tags)| {
                 (
                     registry.as_str(),
-                    tags.iter()
+                    tags.iter() // ORDER-FREE: sorted keys
                         .map(|(tag, held)| (tag.as_str(), *held))
                         .collect::<Vec<_>>(),
                 )
             })
+            // ORDER-FREE: sorted keys
             .chain(self.tags.iter().map(|(registry, tags)| {
                 (
                     registry.as_str(),
-                    tags.iter()
+                    tags.iter() // ORDER-FREE: sorted keys
                         .map(|(tag, members)| (tag.as_str(), !members.is_empty()))
                         .collect::<Vec<_>>(),
                 )
@@ -125,7 +128,7 @@ impl StaticLayerView {
             .with_registries(
                 self.ids
                     .iter()
-                    .map(|(registry, ids)| (registry.as_str(), ids.iter().map(String::as_str))),
+                    .map(|(registry, ids)| (registry.as_str(), ids.iter().map(String::as_str))), // ORDER-FREE: sorted keys
             )
             .with_tags(tags)
     }
@@ -145,10 +148,11 @@ where
     I: IntoIterator<Item = (&'a str, bool)>,
 {
     let mut view = StaticLayerView::default();
+    // ORDER-FREE: inserts into sorted map
     for (registry, tags) in prebound_tags {
         view.prebound_tags.insert(
             registry.to_owned(),
-            tags.into_iter()
+            tags.into_iter() // ORDER-FREE: inserts into sorted map
                 .map(|(tag, held)| (tag.to_owned(), held))
                 .collect(),
         );
@@ -178,6 +182,7 @@ where
             dir.entry_ids().iter().map(ToString::to_string).collect(),
         );
     }
+    // ORDER-FREE: sorted keys
     for (registry, ids) in &view.ids {
         if view.prebound_tags.contains_key(registry) {
             continue;
@@ -255,7 +260,7 @@ pub fn registry_tag_bindings(
         None => std::borrow::Cow::Borrowed(registry),
     };
     sunrise_world::tag_layers::load(resources, &kind, overlay, contains)
-        .map(|tags| tags.into_iter().collect())
+        .map(|tags| tags.into_iter().collect()) // ORDER-FREE: collected into sorted map
         .map_err(|error| error.to_string())
 }
 
@@ -274,7 +279,7 @@ pub fn is_pack_registry_file(key: &str) -> bool {
 fn mod_entries(resources: &Path, dir: &str, entries: &mut Vec<((String, String), Value, bool)>) {
     let namespaces = sunrise_world::json_folder::namespaces(&resources.join("data"));
     for ns in namespaces.into_iter().filter(|ns| ns != "minecraft") {
-        let mut found = BTreeMap::new();
+        let mut found = BTreeMap::new(); // ORDER: FallbackResourceManager.listResources
         walk(
             &resources.join("data").join(&ns).join(dir),
             &ns,
@@ -288,7 +293,7 @@ fn mod_entries(resources: &Path, dir: &str, entries: &mut Vec<((String, String),
 /// A data-driven registry: entry names in network order and their NBT.
 #[derive(Clone)]
 struct Entries {
-    names: Vec<String>,
+    entry_names: Vec<String>,
     data: Vec<Tag>,
     /// Optional per-entry NBT sent to `ConnectionType::Sunrise` peers (preserving custom
     /// holder-set objects for client-side re-binding), while `data` carries vanilla-readable
@@ -308,14 +313,14 @@ impl FrozenDamage {
         catalog: &sunrise_world::damage_source::Catalog,
         overlay: &sunrise_world::loot::PackOverlay<'_>,
     ) -> Self {
-        let packed: HashSet<_> = overlay.kind("damage_type").map(|(id, _)| id).collect();
+        let packed: FxHashSet<_> = overlay.kind("damage_type").map(|(id, _)| id).collect(); // LOOKUP
         let mut definitions: Vec<_> = catalog.entries().map(|(_, d)| d).collect();
         definitions.sort_by_cached_key(|d| {
             let (ns, path) = d.name.split_once(':').expect("canonical damage identifier");
             (format!("{path}.json"), ns.to_owned())
         });
         Self(Entries {
-            names: definitions.iter().map(|d| d.name.clone()).collect(),
+            entry_names: definitions.iter().map(|d| d.name.clone()).collect(),
             data: definitions.iter().map(|d| d.to_nbt()).collect(),
             sunrise_data: None,
             from_pack: definitions
@@ -364,13 +369,18 @@ impl WorldTags {
 
     fn for_registry(&self, registry: &str) -> Option<&sunrise_world::loot::RegistryTags> {
         let kind = registry.strip_prefix("minecraft:")?;
-        if kind == "damage_type" {
-            Some(&self.damage)
-        } else {
-            self.items
+        match kind {
+            "damage_type" => Some(&self.damage),
+            // A rejected reload keeps these bindings, which the files no longer give.
+            "instrument" => self
+                .items
+                .tags_loaded(crate::items::TagRegistry::Instrument)
+                .then_some(&*self.items.instrument_tag_order),
+            _ => self
+                .items
                 .ordered_tags()
                 .into_iter()
-                .find_map(|(name, tags)| (name == kind).then_some(tags))
+                .find_map(|(name, tags)| (name == kind).then_some(tags)),
         }
     }
 }
@@ -470,7 +480,7 @@ fn synchronized_entries(
 ) -> Vec<((String, String), Value, bool)> {
     let path = key.trim_start_matches("minecraft:");
     let enchantments = key == "minecraft:enchantment";
-    let mut found = BTreeMap::new();
+    let mut found = BTreeMap::new(); // ORDER: FallbackResourceManager.listResources
     walk(&root.join(path), "minecraft", &mut found, enchantments);
     let mut entries: Vec<_> = found
         .into_iter()
@@ -585,6 +595,52 @@ pub fn decode_open_command_block(data: &[u8]) -> Option<(i32, i32, i32)> {
 }
 
 impl SyncData {
+    /// Clone this sync snapshot while keeping one synchronized registry and its tag group from `kept`.
+    pub fn keep_registry(&self, registry: &str, kept: &Self) -> Self {
+        let mut dynamic = self.dynamic.clone();
+        match kept.dynamic.registries.get(registry) {
+            Some(entries) => {
+                dynamic
+                    .registries
+                    .insert(registry.to_owned(), entries.clone());
+            }
+            None => {
+                dynamic.registries.remove(registry);
+            }
+        }
+        let mut registries = self.registries.clone();
+        registries.retain(|(key, _)| key != registry);
+        if let Some(entry) = kept.registries.iter().find(|(key, _)| key == registry) {
+            registries.push(entry.clone());
+        }
+        let mut tags = self.tags.clone();
+        tags.registries.retain(|group| group.registry != registry);
+        if let Some(group) = kept
+            .tags
+            .registries
+            .iter()
+            .find(|group| group.registry == registry)
+        {
+            tags.registries.push(group.clone());
+        }
+        Self {
+            generation: self.generation,
+            content_identity: self.content_identity,
+            builtin: self.builtin.clone(),
+            dynamic,
+            registries,
+            packed_registries: self.packed_registries.clone(),
+            tags,
+            custom_registry_tags: self.custom_registry_tags.clone(),
+            features: self.features.clone(),
+            commands: self.commands.clone(),
+            recipes: self.recipes.clone(),
+            stonecutter_buttons: self.stonecutter_buttons.clone(),
+            advancements: self.advancements.clone(),
+            effect_particle_ids: std::sync::Mutex::new(Default::default()),
+        }
+    }
+
     /// Admit the typed pack winners and collect conditions from the other
     /// files used by the lazy wire reader, even if typed admission fails.
     /// Keep tombstones available for dependent diagnostics on a refused candidate.
@@ -593,7 +649,7 @@ impl SyncData {
         resources: &Path,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
         overlay: &sunrise_world::loot::PackOverlay<'_>,
-        read_errors: &BTreeMap<String, String>,
+        read_errors: &BTreeMap<String, String>, // LOOKUP
         text_registries: &crate::command::Registries,
         sound_exists: impl Fn(&str) -> bool,
     ) -> (PackRegistryDefinitions, Result<(), String>) {
@@ -648,21 +704,48 @@ impl SyncData {
             commands: None,
             recipes: recipes.data,
             stonecutter_buttons: Arc::default(),
-            advancements: super::advancements::ServerAdvancements::load(
-                Path::new(""),
-                &sunrise_world::loot::PackOverlay::NONE,
+            advancements: super::advancements::ServerAdvancements::from_tree(
+                Arc::new(Tree::default()),
                 super::recipes::BookProjections::default(),
             ),
             content_identity: None,
         }
     }
+
+    /// Gives the sync the dimension types of vanilla's three levels, which `Hub::register_level` looks up; a registry already set is kept.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn add_vanilla_dimension_types(&mut self) {
+        self.dynamic
+            .registries
+            .entry("minecraft:dimension_type".to_owned())
+            .or_insert_with(|| {
+                [
+                    "minecraft:overworld",
+                    "minecraft:the_end",
+                    "minecraft:the_nether",
+                ]
+                .map(|name| (name.to_owned(), None))
+                .to_vec()
+            });
+    }
+
     pub fn load(
         resources: &Path,
         overlay: &sunrise_world::loot::PackOverlay,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
         sources: &crate::crafting::ResolvedSources,
+        generation: Arc<LootGeneration>,
+        generation_sources: &dyn GenerationSources,
     ) -> Result<Self, String> {
-        Self::load_with(resources, overlay, None, defaults, sources)
+        Self::load_with(
+            resources,
+            overlay,
+            None,
+            defaults,
+            sources,
+            generation,
+            generation_sources,
+        )
     }
 
     /// `load` with the open world's biomes: when its data packs added or
@@ -673,8 +756,19 @@ impl SyncData {
         biomes: Option<&crate::biome::Biomes>,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
         sources: &crate::crafting::ResolvedSources,
+        generation: Arc<LootGeneration>,
+        generation_sources: &dyn GenerationSources,
     ) -> Result<Self, String> {
-        Self::load_with_kept(resources, overlay, biomes, None, defaults, sources)
+        Self::load_with_kept(
+            resources,
+            overlay,
+            biomes,
+            None,
+            defaults,
+            sources,
+            generation,
+            generation_sources,
+        )
     }
 
     /// Reload tags and reloadable data against the registries frozen at open,
@@ -685,6 +779,8 @@ impl SyncData {
         kept: &Self,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
         sources: &crate::crafting::ResolvedSources,
+        generation: Arc<LootGeneration>,
+        generation_sources: &dyn GenerationSources,
         advancements: &Arc<Tree>,
         world_tags: Option<&WorldTags>,
     ) -> Result<Self, String> {
@@ -698,6 +794,8 @@ impl SyncData {
             SyncLoad::Reload,
             defaults,
             sources,
+            generation,
+            generation_sources,
             Some(advancements),
             world_tags,
         )
@@ -712,6 +810,8 @@ impl SyncData {
         kept: Option<&Self>,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
         sources: &crate::crafting::ResolvedSources,
+        generation: Arc<LootGeneration>,
+        generation_sources: &dyn GenerationSources,
     ) -> Result<Self, String> {
         Self::load_with_frozen(
             resources,
@@ -723,6 +823,8 @@ impl SyncData {
             SyncLoad::Fresh,
             defaults,
             sources,
+            generation,
+            generation_sources,
             None,
             None,
         )
@@ -738,6 +840,8 @@ impl SyncData {
         kept: &Self,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
         sources: &crate::crafting::ResolvedSources,
+        generation: Arc<LootGeneration>,
+        generation_sources: &dyn GenerationSources,
     ) -> Result<Self, String> {
         Self::load_with_frozen(
             resources,
@@ -749,6 +853,8 @@ impl SyncData {
             SyncLoad::SameFiles,
             defaults,
             sources,
+            generation,
+            generation_sources,
             None,
             None,
         )
@@ -764,6 +870,8 @@ impl SyncData {
         packed: Option<&Arc<PackRegistryDefinitions>>,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
         sources: &crate::crafting::ResolvedSources,
+        generation: Arc<LootGeneration>,
+        generation_sources: &dyn GenerationSources,
         advancements: Option<&Arc<Tree>>,
         world_tags: Option<&WorldTags>,
     ) -> Result<Self, String> {
@@ -777,6 +885,8 @@ impl SyncData {
             SyncLoad::Fresh,
             defaults,
             sources,
+            generation,
+            generation_sources,
             advancements,
             world_tags,
         )
@@ -792,6 +902,8 @@ impl SyncData {
         mode: SyncLoad,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
         sources: &crate::crafting::ResolvedSources,
+        generation: Arc<LootGeneration>,
+        generation_sources: &dyn GenerationSources,
         advancements: Option<&Arc<Tree>>,
         world_tags: Option<&WorldTags>,
     ) -> Result<Self, String> {
@@ -856,7 +968,7 @@ impl SyncData {
                     (*key).into(),
                     damage
                         .0
-                        .names
+                        .entry_names
                         .iter()
                         .map(|name| (name.clone(), None))
                         .collect(),
@@ -884,9 +996,9 @@ impl SyncData {
                         &prepared
                     }
                 };
-                let names = table.registry_order();
+                let order = table.registry_order();
                 let entries = Entries {
-                    data: names
+                    data: order
                         .iter()
                         .map(|name| {
                             let file = table
@@ -900,15 +1012,19 @@ impl SyncData {
                         })
                         .collect::<Result<_, _>>()?,
                     sunrise_data: None,
-                    from_pack: names
+                    from_pack: order
                         .iter()
                         .map(|&name| table.pack_file(name).is_some() || modified.contains(name))
                         .collect(),
-                    names: names.into_iter().map(str::to_owned).collect(),
+                    entry_names: order.into_iter().map(str::to_owned).collect(),
                 };
                 dynamic.registries.insert(
                     (*key).into(),
-                    entries.names.iter().map(|id| (id.clone(), None)).collect(),
+                    entries
+                        .entry_names
+                        .iter()
+                        .map(|id| (id.clone(), None))
+                        .collect(),
                 );
                 registries.push(((*key).into(), entries));
                 continue;
@@ -926,7 +1042,7 @@ impl SyncData {
                 // without the gameplay-only exported damage catalog.
                 let mut files = sunrise_world::damage_source::resource_files(resources, path)
                     .map_err(|e| e.to_string())?;
-                let packed: HashSet<_> = overlay.kind(path).map(|(id, _)| id).collect();
+                let packed: FxHashSet<_> = overlay.kind(path).map(|(id, _)| id).collect(); // LOOKUP
                 for (id, versions) in overlay.kind(path) {
                     files.insert(
                         id.into(),
@@ -938,7 +1054,7 @@ impl SyncData {
                     // Only the load conditions are decoded as a `Value`: the definition's own
                     // parser accepts numbers `Value` refuses (an exhaustion of `1e400` is
                     // infinity, as in vanilla), so the whole file must not go through it.
-                    let top: BTreeMap<String, &serde_json::value::RawValue> =
+                    let top: BTreeMap<String, &serde_json::value::RawValue> = // LOOKUP
                         serde_json::from_slice(&bytes)
                             .map_err(|e| format!("damage type {id}: {e}"))?;
                     let mut keys = serde_json::Map::new();
@@ -993,7 +1109,7 @@ impl SyncData {
             }
             file_order(&mut entries);
             let mut e = Entries {
-                names: Vec::new(),
+                entry_names: Vec::new(),
                 data: Vec::new(),
                 sunrise_data: None,
                 from_pack: Vec::new(),
@@ -1010,7 +1126,7 @@ impl SyncData {
                 } else {
                     sunrise_tags.push(v.clone());
                 }
-                e.names.push(format!("{ns}:{p}"));
+                e.entry_names.push(format!("{ns}:{p}"));
                 e.data.push(v);
                 e.from_pack.push(from_pack);
             }
@@ -1019,7 +1135,7 @@ impl SyncData {
             }
             dynamic.registries.insert(
                 (*key).to_owned(),
-                e.names.iter().map(|n| (n.clone(), None)).collect(),
+                e.entry_names.iter().map(|n| (n.clone(), None)).collect(),
             );
             registries.push(((*key).to_owned(), e));
         }
@@ -1044,7 +1160,7 @@ impl SyncData {
             registries.push((
                 consume_effects::REGISTRY.to_owned(),
                 Entries {
-                    names,
+                    entry_names: names,
                     data,
                     sunrise_data: None,
                     from_pack,
@@ -1064,7 +1180,7 @@ impl SyncData {
             // TagLoader.loadPendingTags does not rebind a registry when
             // no tags were built. Play reloads and future joins both send
             // the complete current snapshot, including retained bindings.
-            let loaded: HashSet<_> = tags
+            let loaded: FxHashSet<_> = tags // LOOKUP
                 .registries
                 .iter()
                 .map(|r| r.registry.as_str())
@@ -1120,9 +1236,14 @@ impl SyncData {
                     })
                     .map_err(|error| error.to_string())?;
                     startup::time("sync.advancements", || {
-                        let tree = advancements
-                            .cloned()
-                            .unwrap_or_else(|| Tree::shared(&resources.join("data"), overlay));
+                        let tree = advancements.cloned().unwrap_or_else(|| {
+                            Tree::shared(
+                                &resources.join("data"),
+                                overlay,
+                                generation,
+                                generation_sources,
+                            )
+                        });
                         super::advancements::ServerAdvancements::from_tree(tree, projections)
                     })
                 }
@@ -1153,7 +1274,7 @@ impl SyncData {
                 holders.registries.insert(
                     key.clone(),
                     entries
-                        .names
+                        .entry_names
                         .iter()
                         .cloned()
                         .zip(entries.data.iter().cloned().map(Some))
@@ -1161,6 +1282,7 @@ impl SyncData {
                 );
             }
         }
+        // ORDER-FREE: inserts into keyed map
         for tags in &self.tags.registries {
             if holders.registries.contains_key(&tags.registry) {
                 holders.tags.insert(
@@ -1278,7 +1400,7 @@ impl SyncData {
                 RegistryData {
                     registry: key.clone(),
                     entries: e
-                        .names
+                        .entry_names
                         .iter()
                         .zip(data_slice)
                         .zip(&e.from_pack)
@@ -1304,7 +1426,8 @@ impl SyncData {
         builtin: &'a Builtin,
         dynamic: &'a Dynamic,
         key: &str,
-    ) -> Option<HashMap<&'a str, i32>> {
+    ) -> Option<FxHashMap<&'a str, i32>> {
+        // LOOKUP
         if let Some(ids) = builtin.get(key) {
             return Some(
                 ids.names
@@ -1430,7 +1553,7 @@ impl SyncData {
         dirs.sort_by(|a, b| a.id().cmp(b.id()));
         let mut registries = Vec::with_capacity(dirs.len());
         for dir in dirs {
-            let names: HashMap<String, i32> = dir
+            let names: FxHashMap<String, i32> = dir // LOOKUP
                 .entry_ids()
                 .iter()
                 .enumerate()
@@ -1515,6 +1638,8 @@ fn changed_dimension_type(name: &str, data: &Tag, levels: &LevelShapes) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::advancements::NoSources;
+    use sunrise_world::loot::default_generation;
 
     fn pack_entries(
         key: &str,
@@ -1821,7 +1946,15 @@ mod tests {
         let rejected = files(br#"{"values":["speed","unknown"]}"#);
         let defaults = sunrise_world::item_defaults::read(root).unwrap();
         let sources = crate::crafting::ResolvedSources::default();
-        let opened = SyncData::load(root, &PackOverlay::new(&valid), &defaults, &sources).unwrap();
+        let opened = SyncData::load(
+            root,
+            &PackOverlay::new(&valid),
+            &defaults,
+            &sources,
+            default_generation(),
+            &NoSources,
+        )
+        .unwrap();
         let mut connected = Dynamic::default();
         connected.add_tags(&opened.tags);
         let overlay = PackOverlay::new(&rejected);
@@ -1831,7 +1964,14 @@ mod tests {
             &opened,
             &defaults,
             &sources,
-            &Arc::new(Tree::load_with(&root.join("data"), &overlay)),
+            default_generation(),
+            &NoSources,
+            &Arc::new(Tree::load_with(
+                &root.join("data"),
+                &overlay,
+                default_generation(),
+                &NoSources,
+            )),
             None,
         )
         .unwrap();
@@ -1851,7 +1991,15 @@ mod tests {
         let mut fresh_join = Dynamic::default();
         fresh_join.add_tags(&reloaded.tags);
         assert_eq!(fresh_join.tag(registry, tag), connected.tag(registry, tag));
-        let fresh_world = SyncData::load(root, &overlay, &defaults, &sources).unwrap();
+        let fresh_world = SyncData::load(
+            root,
+            &overlay,
+            &defaults,
+            &sources,
+            default_generation(),
+            &NoSources,
+        )
+        .unwrap();
         assert!(
             !fresh_world
                 .tags
@@ -1859,6 +2007,84 @@ mod tests {
                 .iter()
                 .any(|r| r.registry == registry)
         );
+    }
+
+    #[test]
+    fn first_join_after_a_rejected_reload_sends_the_kept_instrument_tags() {
+        use sunrise_world::loot::PackOverlay;
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        for name in ["items.json", "registries.json"] {
+            std::fs::write(root.join(name), "{}").unwrap();
+        }
+        let instruments = root.join("data/minecraft/instrument");
+        let tag_files = root.join("data/minecraft/tags/instrument");
+        std::fs::create_dir_all(&instruments).unwrap();
+        std::fs::create_dir_all(&tag_files).unwrap();
+        std::fs::write(
+            instruments.join("horn.json"),
+            r#"{"description":"Horn","range":256.0,"sound_event":"minecraft:horn","use_duration":7.0}"#,
+        )
+        .unwrap();
+        let names = ["goat_horns", "regular_goat_horns", "screaming_goat_horns"];
+        for name in names {
+            let file = tag_files.join(format!("{name}.json"));
+            std::fs::write(file, r#"{"values":["horn"]}"#).unwrap();
+        }
+        let defaults = sunrise_world::item_defaults::read(root).unwrap();
+        let mut opened = Items::empty();
+        opened
+            .load_resource_registries(root, &PackOverlay::NONE, &defaults)
+            .unwrap();
+        let (packed, admitted) = SyncData::stage_registry_definitions(
+            root,
+            &defaults,
+            &PackOverlay::NONE,
+            &BTreeMap::new(),
+            &Default::default(),
+            |_| true,
+        );
+        admitted.unwrap();
+
+        // `/reload` over files none of which binds, before anyone has joined.
+        let broken = names.map(|name| {
+            (
+                format!("tags/minecraft:instrument/{name}"),
+                vec![br#"{"replace":true,"values":["demo:missing"]}"#.to_vec()],
+            )
+        });
+        let overlay = PackOverlay::new(&broken);
+        let mut reloaded = Items::empty();
+        reloaded
+            .load_resource_registries(root, &overlay, &defaults)
+            .unwrap();
+        reloaded.retain_unbound_tags(&opened);
+        let damage = Catalog::default();
+        let world_tags = WorldTags::new(Arc::new(reloaded), &damage);
+        let joined = SyncData::load_with_frozen_damage(
+            root,
+            &overlay,
+            &FrozenDamage::new(&damage, &overlay),
+            None,
+            Some(&Arc::new(packed)),
+            &defaults,
+            &crate::crafting::ResolvedSources::default(),
+            default_generation(),
+            &NoSources,
+            None,
+            Some(&world_tags),
+        )
+        .unwrap();
+        let mut client = Dynamic::default();
+        client.add_tags(&joined.tags);
+        for name in names {
+            let tag = format!("minecraft:{name}");
+            assert_eq!(
+                client.tag("minecraft:instrument", &tag),
+                Some(&[0][..]),
+                "{tag}"
+            );
+        }
     }
 
     #[test]
@@ -1884,6 +2110,8 @@ mod tests {
         let tree = Arc::new(Tree::load_with(
             &data,
             &PackOverlay::new(&files("minecraft:tick")),
+            default_generation(),
+            &NoSources,
         ));
         let reloaded = SyncData::reload(
             root,
@@ -1891,6 +2119,8 @@ mod tests {
             &SyncData::empty(),
             &sunrise_world::item_defaults::read(root).unwrap(),
             &crate::crafting::ResolvedSources::default(),
+            default_generation(),
+            &NoSources,
             &tree,
             None,
         )
@@ -1920,6 +2150,8 @@ mod tests {
             &PackOverlay::new(&files),
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &crate::crafting::ResolvedSources::default(),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         let heat = open.id("minecraft:damage_type", "demo:heat").unwrap();
@@ -1962,9 +2194,13 @@ mod tests {
             &open,
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &crate::crafting::ResolvedSources::default(),
+            default_generation(),
+            &NoSources,
             &Arc::new(Tree::load_with(
                 &root.join("data"),
                 &PackOverlay::new(&changed),
+                default_generation(),
+                &NoSources,
             )),
             None,
         )
@@ -2007,7 +2243,9 @@ mod tests {
                 &root,
                 &PackOverlay::new(&changed),
                 &sunrise_world::item_defaults::read(&root).unwrap(),
-                &crate::crafting::ResolvedSources::default()
+                &crate::crafting::ResolvedSources::default(),
+                default_generation(),
+                &NoSources
             )
             .is_err()
         );
@@ -2016,6 +2254,8 @@ mod tests {
             &PackOverlay::NONE,
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &crate::crafting::ResolvedSources::default(),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         assert!(fresh.id("minecraft:damage_type", "demo:heat").is_none());
@@ -2033,6 +2273,8 @@ mod tests {
             },
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &crate::crafting::ResolvedSources::default(),
+            default_generation(),
+            &NoSources,
         )
         .err()
         .unwrap();
@@ -2109,7 +2351,7 @@ mod tests {
         sync.registries.push((
             "minecraft:enchantment".into(),
             Entries {
-                names: names.clone(),
+                entry_names: names.clone(),
                 data: found.iter().map(|(_, value, _)| value.clone()).collect(),
                 sunrise_data: None,
                 from_pack: found.iter().map(|(_, _, packed)| *packed).collect(),
@@ -2281,6 +2523,8 @@ mod tests {
             &PackOverlay::new(&files),
             &item_defaults::read(root.path()).unwrap(),
             &crate::crafting::ResolvedSources::default(),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         let registry = format!("minecraft:{kind}");
@@ -2466,6 +2710,8 @@ mod tests {
             &sunrise_world::loot::PackOverlay::new(&files),
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &crate::crafting::ResolvedSources::default(),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         let packets = sync.registry_packets(true, &LevelShapes::VANILLA);
@@ -2768,6 +3014,8 @@ mod tests {
             Some(&biomes),
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &crate::crafting::ResolvedSources::default(),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         let packets = sync.registry_packets(true, &LevelShapes::VANILLA);
@@ -2796,7 +3044,7 @@ mod tests {
         sync.registries.push((
             "minecraft:dialog".to_owned(),
             Entries {
-                names: vec!["minecraft:quick_actions".into(), "test:menu".into()],
+                entry_names: vec!["minecraft:quick_actions".into(), "test:menu".into()],
                 data: vec![json_to_nbt(&serde_json::json!({ "type": "minecraft:dialog_list" })); 2],
                 sunrise_data: None,
                 from_pack: vec![false, true],
@@ -2820,7 +3068,7 @@ mod tests {
         sync.registries.push((
             "minecraft:dialog".into(),
             Entries {
-                names: vec!["minecraft:quick_actions".into()],
+                entry_names: vec!["minecraft:quick_actions".into()],
                 data: vec![data],
                 sunrise_data: None,
                 from_pack: vec![false],
@@ -2854,7 +3102,7 @@ mod tests {
         sync.registries.push((
             "minecraft:enchantment".to_owned(),
             Entries {
-                names: vec!["hs_consumer:custom_edge".into()],
+                entry_names: vec!["hs_consumer:custom_edge".into()],
                 data: vec![resolved.clone()],
                 sunrise_data: Some(vec![custom_object.clone()]),
                 from_pack: vec![true],

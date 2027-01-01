@@ -6,7 +6,7 @@
 use mod_api::NbtDataType;
 use std::{fs, io, path::Path, process::ExitCode};
 use sunrise_core::nbt::{Limits, Tag, parse_snbt, read_named};
-use sunrise_world::datafix::{files, upgrade_compound};
+use sunrise_world::datafix::{self, files, schema::Ty, upgrade_compound};
 
 fn copy(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
@@ -76,20 +76,32 @@ fn single_compounds(cases: &Path, expected: &Path) -> Result<(), Box<dyn std::er
             return Err(format!("bad standalone datafix case: {line}").into());
         };
         let kind = match kind {
-            "item_stack" => NbtDataType::ItemStack,
-            "block_state" => NbtDataType::BlockState,
-            "block_entity" => NbtDataType::BlockEntity,
-            "entity" => NbtDataType::Entity,
-            "entity_tree" => NbtDataType::EntityTree,
+            "item_stack" => Some(NbtDataType::ItemStack),
+            "block_state" => Some(NbtDataType::BlockState),
+            "block_entity" => Some(NbtDataType::BlockEntity),
+            "entity" => Some(NbtDataType::Entity),
+            "entity_tree" => Some(NbtDataType::EntityTree),
+            // A template file, as `TemplateSource.readStructure` upgrades one.
+            "structure" => None,
             _ => return Err(format!("unknown datafix type: {kind}").into()),
         };
         let (Tag::Compound(tag), _) = parse_snbt(snbt)? else {
             return Err(format!("{name}: expected a compound").into());
         };
-        let actual = upgrade_compound(kind, version.parse()?, tag)
-            .map_err(|error| format!("{name}: {error}"))?;
+        let version = version.parse()?;
+        let actual = match kind {
+            Some(kind) => {
+                let upgraded = upgrade_compound(kind, version, tag);
+                Tag::Compound(upgraded.map_err(|error| format!("{name}: {error}"))?)
+            }
+            None => {
+                let mut template = Tag::Compound(tag);
+                datafix::update(Ty::Structure, &mut template, version, datafix::CURRENT);
+                template
+            }
+        };
         // Compare tags, not rendered JSON: a count written as a byte rather than an int differs.
-        assert_eq!(Some(&Tag::Compound(actual)), expected.get(name), "{name}");
+        assert_eq!(Some(&actual), expected.get(name), "{name}");
     }
     Ok(())
 }

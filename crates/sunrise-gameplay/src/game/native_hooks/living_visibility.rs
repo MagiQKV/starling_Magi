@@ -7,11 +7,12 @@ impl crate::game::ServerGame<'_> {
     /// check sees it from. `visibility` comes in as vanilla's percent.
     pub(in crate::game) fn native_living_visibility(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         entity: LivingRef,
         looking: Option<EntityRef>,
         visibility: &mut f64,
     ) {
-        self.fire_living_visibility(entity, looking, visibility);
+        self.fire_living_visibility(lp, entity, looking, visibility);
     }
 
     /// What a mod's `living_visibility` makes of `visibility` for the entity
@@ -19,6 +20,7 @@ impl crate::game::ServerGame<'_> {
     /// `visibility` unchanged when no mod listens.
     pub fn scaled_visibility(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         target: impl FnOnce(mod_api::WorldEpoch) -> EntityRef,
         looking: u32,
         visibility: f64,
@@ -31,8 +33,10 @@ impl crate::game::ServerGame<'_> {
         };
         let mut visibility = visibility;
         self.native_living_visibility(
+            lp,
             LivingRef::new(target(epoch)),
-            Some(EntityRef::new(epoch, looking)),
+            mod_api::EntityId::new(looking)
+                .map(|id| EntityRef::new(epoch, id, mod_api::Incarnation::ENTITY)),
             &mut visibility,
         );
         // CommonHooks.getEntityVisibilityMultiplier: never below 0.

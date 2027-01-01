@@ -41,21 +41,21 @@ pub fn segment_box(from: Vec3, d: Vec3, b: Aabb) -> Option<f64> {
 mod tests {
     use super::{ThrownTrident, breeze_deflect};
     use sunrise_core::geometry::Vec3;
+    use sunrise_core::random::LegacyRandom;
+    use sunrise_sim::store::entity_store::SyncBits;
 
     /// A trident summoned at rest still reads pitch 0 after its first tick
     /// and -17.999998 after the second, when it starts falling; one summoned
     /// with Motion [0, 0.5, 0] reads 17.999998 after its first (#13168).
     #[test]
     fn a_flying_trident_turns_a_fifth_of_the_way_each_tick() {
-        let mut t = ThrownTrident::remote(1, Vec3::ZERO, 0.0, 0.0);
-        t.turn_towards_movement();
+        let mut t = ThrownTrident::remote(Vec3::ZERO, 0.0, 0.0);
+        t.turn_towards_movement(Vec3::ZERO);
         assert_eq!((t.yaw, t.pitch), (0.0, 0.0));
-        t.core.velocity = Vec3::new(0.0, -0.05, 0.0);
-        t.turn_towards_movement();
+        t.turn_towards_movement(Vec3::new(0.0, -0.05, 0.0));
         assert_eq!((t.yaw, t.pitch), (0.0, -17.999998));
-        let mut up = ThrownTrident::remote(2, Vec3::ZERO, 0.0, 0.0);
-        up.core.velocity = Vec3::new(0.0, 0.5, 0.0);
-        up.turn_towards_movement();
+        let mut up = ThrownTrident::remote(Vec3::ZERO, 0.0, 0.0);
+        up.turn_towards_movement(Vec3::new(0.0, 0.5, 0.0));
         assert_eq!(up.pitch, 17.999998);
     }
 
@@ -66,17 +66,17 @@ mod tests {
     #[test]
     fn a_stuck_trident_is_discarded_when_life_reaches_1200() {
         use sunrise_sim::entities::arrows::Pickup;
-        let mut t = ThrownTrident::remote(1, Vec3::ZERO, 0.0, 0.0);
+        let mut t = ThrownTrident::remote(Vec3::ZERO, 0.0, 0.0);
         t.life = 1198;
         assert!(!t.tick_despawn());
         assert_eq!(t.life, 1199);
         assert!(t.tick_despawn());
         assert_eq!(t.life, 1200);
-        let mut loaded = ThrownTrident::remote(2, Vec3::ZERO, 0.0, 0.0);
+        let mut loaded = ThrownTrident::remote(Vec3::ZERO, 0.0, 0.0);
         loaded.life = 5000;
         assert!(loaded.tick_despawn());
         // Loyalty only exempts a trident that can be picked up.
-        let mut loyal = ThrownTrident::remote(3, Vec3::ZERO, 0.0, 0.0);
+        let mut loyal = ThrownTrident::remote(Vec3::ZERO, 0.0, 0.0);
         (loyal.loyalty, loyal.pickup, loyal.life) = (3, Pickup::Allowed, 1199);
         assert!(!loyal.tick_despawn());
         assert_eq!(loyal.life, 1199);
@@ -91,9 +91,10 @@ mod tests {
     /// trident that was about to despawn starts the count over.
     #[test]
     fn a_trident_that_starts_falling_restarts_its_life() {
-        let mut t = ThrownTrident::remote(1, Vec3::ZERO, 0.0, 0.0);
+        let mut t = ThrownTrident::remote(Vec3::ZERO, 0.0, 0.0);
         (t.in_ground, t.life) = (true, 1199);
-        t.start_falling();
+        let mut vel = Vec3::ZERO;
+        t.start_falling(&mut vel, &mut LegacyRandom::new(1));
         assert_eq!((t.in_ground, t.life), (false, 0));
     }
 
@@ -129,16 +130,28 @@ mod tests {
         use sunrise_core::nbt::Tag;
         let registry = stone_registry();
         let saved = |t: &ThrownTrident| {
-            t.to_nbt([0; 4], &registry, None, &Default::default())
-                .get("SoundEvent")
-                .cloned()
+            t.to_nbt(
+                [0; 4],
+                (Vec3::ZERO, Vec3::ZERO),
+                &registry,
+                None,
+                &Default::default(),
+            )
+            .get("SoundEvent")
+            .cloned()
         };
         let sound = |id: &str| Some(Tag::String(id.into()));
-        let mut t = ThrownTrident::remote(1, Vec3::ZERO, 0.0, 0.0);
+        let mut t = ThrownTrident::remote(Vec3::ZERO, 0.0, 0.0);
         assert_eq!(saved(&t), sound("minecraft:item.trident.hit_ground"));
         assert_eq!(t.hit_ground_sound(), "minecraft:item.trident.hit_ground");
         assert_eq!(saved(&t), sound("minecraft:entity.arrow.hit"));
-        let tag = t.to_nbt([0; 4], &registry, None, &Default::default());
+        let tag = t.to_nbt(
+            [0; 4],
+            (Vec3::ZERO, Vec3::ZERO),
+            &registry,
+            None,
+            &Default::default(),
+        );
         let n = sunrise_sim::entity_nbt::trident_from_nbt(&tag).unwrap();
         let mut back = ThrownTrident::from_nbt(n, &tag, &registry);
         assert_eq!(back.hit_ground_sound(), "minecraft:entity.arrow.hit");
@@ -180,7 +193,13 @@ mod tests {
         // `inGroundTime` is not saved: Loyalty's count starts at 0 whatever
         // `life` was, so a negative `life` does not hold the trident back.
         assert_eq!((back.life, back.in_ground_time), (-1, 0));
-        let saved = back.to_nbt([1; 4], &registry, None, &Default::default());
+        let saved = back.to_nbt(
+            [1; 4],
+            (Vec3::ZERO, Vec3::ZERO),
+            &registry,
+            None,
+            &Default::default(),
+        );
         assert_eq!(saved.get("life"), Some(&Tag::Short(-1)));
         assert_eq!(saved.get("shake"), Some(&Tag::Byte(-1)));
     }
@@ -190,14 +209,26 @@ mod tests {
     fn a_trident_round_trips_its_in_block_state() {
         use sunrise_core::nbt::Tag;
         let registry = stone_registry();
-        let mut t = ThrownTrident::remote(1, Vec3::ZERO, 0.0, 0.0);
+        let mut t = ThrownTrident::remote(Vec3::ZERO, 0.0, 0.0);
         assert!(
-            t.to_nbt([1; 4], &registry, None, &Default::default())
-                .get("inBlockState")
-                .is_none()
+            t.to_nbt(
+                [1; 4],
+                (Vec3::ZERO, Vec3::ZERO),
+                &registry,
+                None,
+                &Default::default()
+            )
+            .get("inBlockState")
+            .is_none()
         );
         t.last_state = registry.default_state("minecraft:stone");
-        let tag = t.to_nbt([1; 4], &registry, None, &Default::default());
+        let tag = t.to_nbt(
+            [1; 4],
+            (Vec3::ZERO, Vec3::ZERO),
+            &registry,
+            None,
+            &Default::default(),
+        );
         assert_eq!(
             tag.get("inBlockState"),
             Some(&Tag::String("minecraft:stone".into()))
@@ -217,9 +248,15 @@ mod tests {
             Some(Tag::Double(bits)) => Some(f64::from_bits(*bits)),
             _ => None,
         };
-        let fresh = ThrownTrident::remote(1, Vec3::ZERO, 0.0, 0.0);
+        let fresh = ThrownTrident::remote(Vec3::ZERO, 0.0, 0.0);
         assert_eq!(
-            fall(&fresh.to_nbt([1; 4], &registry, None, &Default::default())),
+            fall(&fresh.to_nbt(
+                [1; 4],
+                (Vec3::ZERO, Vec3::ZERO),
+                &registry,
+                None,
+                &Default::default()
+            )),
             Some(0.0)
         );
         let tag = Tag::compound([
@@ -229,7 +266,13 @@ mod tests {
         let loaded = sunrise_sim::entity_nbt::trident_from_nbt(&tag).unwrap();
         let back = ThrownTrident::from_nbt(loaded, &tag, &registry);
         assert_eq!(
-            fall(&back.to_nbt([1; 4], &registry, None, &Default::default())),
+            fall(&back.to_nbt(
+                [1; 4],
+                (Vec3::ZERO, Vec3::ZERO),
+                &registry,
+                None,
+                &Default::default()
+            )),
             Some(5.0)
         );
     }
@@ -238,15 +281,13 @@ mod tests {
     /// `nextFloat() * 0.2F` draws (computed from Java's LCG) scale x, y, z.
     #[test]
     fn a_falling_trident_scales_its_velocity_by_three_draws() {
-        let mut t = ThrownTrident::remote(42, Vec3::ZERO, 0.0, 0.0);
-        // The network id does not seed the projectile's independent entity random.
-        t.random = sunrise_core::random::LegacyRandom::new(42);
+        let mut t = ThrownTrident::remote(Vec3::ZERO, 0.0, 0.0);
+        let mut velocity = Vec3::new(1.0, 1.0, 1.0);
         t.in_ground = true;
-        t.core.velocity = Vec3::new(1.0, 1.0, 1.0);
-        t.start_falling();
+        t.start_falling(&mut velocity, &mut LegacyRandom::new(42));
         assert!(!t.in_ground);
         assert_eq!(
-            t.core.velocity,
+            velocity,
             Vec3::new(0.14551274478435516, 0.0109330415725708, 0.13664469122886658)
         );
     }
@@ -262,23 +303,88 @@ mod tests {
 
     #[test]
     fn piston_move_releases_a_stuck_trident_with_start_falling_velocity() {
-        let mut trident = ThrownTrident::remote(1, Vec3::new(0.5, 100.0, 0.5), 0.0, 0.0);
+        let start = Vec3::new(0.5, 100.0, 0.5);
+        let mut trident = ThrownTrident::remote(start, 0.0, 0.0);
         trident.in_ground = true;
-        trident.core.velocity = Vec3::new(1.0, -2.0, 3.0);
-        let mut random = trident.random.clone();
+        let mut pos = start;
+        let mut velocity = Vec3::new(1.0, -2.0, 3.0);
+        let mut random = LegacyRandom::new(7);
         let expected =
-            sunrise_sim::projectiles::start_falling_velocity(trident.core.velocity, &mut random);
+            sunrise_sim::projectiles::start_falling_velocity(velocity, &mut LegacyRandom::new(7));
 
-        trident.move_by_piston(Vec3::new(0.5, 0.0, 0.0));
-        assert!(trident.piston_release_bounds().is_some());
-        trident.release_after_piston(false);
+        trident.move_by_piston(&mut pos, Vec3::new(0.5, 0.0, 0.0));
+        assert!(trident.piston_release_bounds(pos).is_some());
+        trident.release_after_piston(&mut velocity, &mut random, false);
         assert!(trident.in_ground);
-        assert_eq!(trident.core.velocity, Vec3::new(1.0, -2.0, 3.0));
+        assert_eq!(velocity, Vec3::new(1.0, -2.0, 3.0));
 
-        trident.release_after_piston(true);
+        trident.release_after_piston(&mut velocity, &mut random, true);
         assert!(!trident.in_ground);
-        assert_eq!(trident.core.velocity, expected);
-        assert!(trident.needs_sync);
-        assert!(trident.piston_release_bounds().is_none());
+        assert_eq!(velocity, expected);
+        assert!(trident.sync_delta.contains(SyncBits::NEEDS));
+        assert!(trident.piston_release_bounds(pos).is_none());
+    }
+
+    /// `summon minecraft:trident {crit:1b}` survives `/data get`, chunk reload, and `/data merge {crit:0b}`.
+    #[test]
+    fn a_trident_keeps_its_crit_flag_through_summon_data_and_reload() {
+        use sunrise_core::nbt::Tag;
+        let registry = stone_registry();
+        let crit = |tag: &Tag| tag.get("crit").cloned();
+        let at = || {
+            (
+                "Pos",
+                Tag::List(vec![
+                    Tag::Double(7.5_f64.to_bits()),
+                    Tag::Double(0.0_f64.to_bits()),
+                    Tag::Double(7.5_f64.to_bits()),
+                ]),
+            )
+        };
+        // `/summon minecraft:trident 7.5 0 7.5 {crit:1b}` (the fuzz scenario).
+        let summoned = Tag::compound([at(), ("crit", Tag::Byte(1))]);
+        let loaded = sunrise_sim::entity_nbt::trident_from_nbt(&summoned).unwrap();
+        assert!(loaded.critical);
+        let t = ThrownTrident::from_nbt(loaded, &summoned, &registry);
+        assert!(t.critical);
+        // `/data get`: `to_nbt` writes the live flag back as `crit:1b`.
+        let read = t.to_nbt(
+            [1; 4],
+            (Vec3::ZERO, Vec3::ZERO),
+            &registry,
+            None,
+            &Default::default(),
+        );
+        assert_eq!(crit(&read), Some(Tag::Byte(1)));
+        // Chunk save and reload keeps it.
+        let reloaded = sunrise_sim::entity_nbt::trident_from_nbt(&read).unwrap();
+        let mut resident = ThrownTrident::from_nbt(reloaded, &read, &registry);
+        assert!(resident.critical);
+        assert_eq!(
+            crit(&resident.to_nbt(
+                [1; 4],
+                (Vec3::ZERO, Vec3::ZERO),
+                &registry,
+                None,
+                &Default::default()
+            )),
+            Some(Tag::Byte(1))
+        );
+        // `/data merge {crit:0b}` on the resident trident clears it.
+        let merged = Tag::compound([at(), ("crit", Tag::Byte(0))]);
+        let patch = sunrise_sim::entity_nbt::trident_from_nbt(&merged).unwrap();
+        assert!(!patch.critical);
+        resident.load_nbt(patch, &merged, &registry);
+        assert!(!resident.critical);
+        assert_eq!(
+            crit(&resident.to_nbt(
+                [1; 4],
+                (Vec3::ZERO, Vec3::ZERO),
+                &registry,
+                None,
+                &Default::default()
+            )),
+            Some(Tag::Byte(0))
+        );
     }
 }

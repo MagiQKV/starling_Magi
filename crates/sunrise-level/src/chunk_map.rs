@@ -93,7 +93,23 @@ impl Drop for GroupResidency {
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 fn next_revision() -> u64 {
-    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
+    NEXT_REVISION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |r| r.checked_add(1))
+        .expect("chunk map revisions never wrap")
+}
+
+/// One fresh revision for both the content and the readiness domain.
+fn visibility_revisions() -> (u64, u64) {
+    let revision = next_revision();
+    (revision, revision)
+}
+
+/// One map's monotone revisions of visible columns (`membership`), their contents and their lit/surrounded state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkDomainRevisions {
+    pub membership: u64,
+    pub content: u64,
+    pub readiness: u64,
 }
 
 /// The membership changes one map keeps for the consumers that read them
@@ -115,18 +131,22 @@ pub enum ChunkMembershipDelta {
 pub struct ChunkMap {
     columns: Columns,
     // The x-then-z projection of visible membership; gameplay still iterates the hash map.
-    ordered: BTreeSet<Key>,
+    ordered: BTreeSet<Key>, // ORDER: Sunrise x-then-z resident order, no vanilla field
     /// In-range coordinates already uniquely index their ring slots. Only hidden occupants
     /// need a modulo index. They retain their blocks, attachments and light, but none of
     /// the normal map reads (including mesh/tick membership) can see them.
-    hidden: FxHashMap<(i64, i64), Arc<Chunk>>,
+    hidden: FxHashMap<(i64, i64), Arc<Chunk>>, // LOOKUP
     cache_range: Option<ClientChunkRange>,
     /// Columns a server keeps on this client past the cache's view (`sunrise:levels` `far`): a
     /// centre move never hides one, and one is admitted wherever it is.
-    far: FxHashSet<Key>,
+    far: FxHashSet<Key>, // LOOKUP
     /// Bumped each time `far` changes, for the consumers that cache what it held.
     far_changes: u64,
     revision: u64,
+    /// Bumped by every write a visible or hidden column's contents may take.
+    content_revision: u64,
+    /// Bumped by every change to which columns are lit or surrounded.
+    readiness_revision: u64,
     /// The oldest revision `recent_deltas` still answers for: the revision of
     /// the change it last dropped, or the revision that cleared them. A
     /// consumer holding an older one rebuilds, it does not replay.
@@ -137,17 +157,17 @@ pub struct ChunkMap {
     /// nothing about this one's keys.
     recent_deltas: VecDeque<(u64, ChunkMembershipDelta)>,
     /// The resident chunks generation has not placed its animals in yet.
-    fresh: FxHashSet<Key>,
+    fresh: FxHashSet<Key>, // LOOKUP
     attachment_observer: Option<Arc<dyn AttachmentObserver>>,
     group_residency: Option<GroupResidency>,
     /// For each column, how many of the 3×3 columns around it (itself
     /// included) are resident; absent when none is. `surrounded` asks one
     /// map instead of nine every tick, for every ticking chunk.
-    near: FxHashMap<Key, u8>,
+    near: FxHashMap<Key, u8>, // LOOKUP
     /// Resident columns whose `near < 9` (the outer 1-chunk perimeter).
     /// Far smaller than `near`, so `is_ticking_ready` checks an L1-resident
     /// set instead of probing the full `near` map after `columns.get`.
-    not_surrounded: FxHashSet<Key>,
+    not_surrounded: FxHashSet<Key>, // LOOKUP
     /// While a server sends this level to players (`track_send_ready`): the columns ready to send
     /// as far as this map can tell, and those that became so, in the order they did.
     send_ready: Option<SendReady>,
@@ -157,7 +177,7 @@ pub struct ChunkMap {
 /// resident and lit (`ChunkHolder.getChunkToSend` waits for the light). Its neighbours and its ticket
 /// level, the other parts, are the sender's to check.
 struct SendReady {
-    ready: FxHashSet<Key>,
+    ready: FxHashSet<Key>, // LOOKUP
     /// Taken through a shared map (`take_send_ready`): a server polls them where vanilla polls the
     /// chunk source's executor, a move packet's handling included, which holds the level shared.
     became: std::sync::Mutex<Vec<Key>>,
@@ -173,6 +193,8 @@ impl Default for ChunkMap {
             far: FxHashSet::default(),
             far_changes: 0,
             revision,
+            content_revision: next_revision(),
+            readiness_revision: next_revision(),
             min_valid_revision: revision,
             recent_deltas: VecDeque::new(),
             fresh: FxHashSet::default(),
@@ -218,7 +240,7 @@ impl ChunkMap {
             0,
             self.columns
                 .values()
-                .chain(self.hidden.values())
+                .chain(self.hidden.values()) // ORDER-FREE: sum of lengths
                 .map(|c| c.connection_groups.len())
                 .sum(),
         );
@@ -250,6 +272,7 @@ impl ChunkMap {
         for (key, chunk) in &mut self.columns {
             bind_saved_attachments(&*observer, *key, chunk);
         }
+        self.bump_content_revision();
         self.attachment_observer = Some(observer);
     }
 
@@ -283,6 +306,7 @@ impl ChunkMap {
             .columns
             .get_mut(key)
             .ok_or(AttachmentError::MissingHolder)?;
+        self.content_revision = next_revision();
         let saved = Arc::make_mut(Arc::make_mut(chunk).saved.get_or_insert_default());
         attachment_compound(saved.root.get(&ATTACHMENTS_KEY.into()))?;
         if let Some(observer) = &self.attachment_observer
@@ -323,6 +347,7 @@ impl ChunkMap {
             .copied()
             .filter(|&key| !range.contains(key) && !self.far.contains(&key))
             .collect();
+        // ORDER-FREE: each column moves to its own client cache slot
         for &key in &hidden {
             let chunk = self
                 .columns
@@ -331,6 +356,9 @@ impl ChunkMap {
             self.remove_visible(key);
             let previous = self.hidden.insert(range.slot(key), chunk);
             debug_assert!(previous.is_none(), "one column per client cache slot");
+        }
+        if !hidden.is_empty() || !shown.is_empty() {
+            self.bump_visibility();
         }
         self.cache_range = Some(range);
         (hidden, shown)
@@ -380,6 +408,9 @@ impl ChunkMap {
             }
         }
         self.far_changes += 1;
+        if !shown.is_empty() {
+            self.bump_visibility();
+        }
         shown
     }
 
@@ -421,17 +452,58 @@ impl ChunkMap {
     /// Light is owned by the level, not by the block cache's current view.
     pub fn resident_get_mut(&mut self, key: &Key) -> Option<&mut Arc<Chunk>> {
         if let Some(chunk) = self.columns.get_mut(key) {
+            (self.content_revision, self.readiness_revision) = visibility_revisions();
             return Some(chunk);
         }
         if self.hidden.is_empty() {
             return None;
         }
         let chunk = self.hidden.get_mut(&self.cache_range?.slot(*key))?;
-        ((chunk.x, chunk.z) == *key).then_some(chunk)
+        if (chunk.x, chunk.z) != *key {
+            return None;
+        }
+        (self.content_revision, self.readiness_revision) = visibility_revisions();
+        Some(chunk)
     }
 
     pub fn membership_revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The revision of what the columns hold: blocks, light, biomes and saved extras.
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision
+    }
+
+    /// The revision of which columns are lit and surrounded.
+    pub fn readiness_revision(&self) -> u64 {
+        self.readiness_revision
+    }
+
+    /// All three read-domain revisions at once, for a reader that caches what it read.
+    pub fn domain_revisions(&self) -> ChunkDomainRevisions {
+        ChunkDomainRevisions {
+            membership: self.revision,
+            content: self.content_revision,
+            readiness: self.readiness_revision,
+        }
+    }
+
+    /// A column's contents changed through a path this map does not see (its border light).
+    pub fn bump_content_revision(&mut self) -> u64 {
+        self.content_revision = next_revision();
+        self.content_revision
+    }
+
+    /// Whether a column is lit or surrounded changed through a path this map does not see.
+    pub fn bump_readiness_revision(&mut self) -> u64 {
+        self.readiness_revision = next_revision();
+        self.readiness_revision
+    }
+
+    /// A column became visible, hidden or writable: both what it holds and its readiness.
+    fn bump_visibility(&mut self) {
+        (self.content_revision, self.readiness_revision) = visibility_revisions();
     }
     fn record_delta(&mut self, delta: ChunkMembershipDelta) {
         if self.recent_deltas.len() >= MAX_RECENT_DELTAS
@@ -522,6 +594,7 @@ impl ChunkMap {
         if previous.is_none() {
             self.add_visible(key);
         }
+        self.bump_visibility();
         self.recheck_send_ready(key);
         previous
     }
@@ -578,6 +651,7 @@ impl ChunkMap {
             None
         };
         if let Some(chunk) = &previous {
+            self.bump_visibility();
             if let Some(residency) = &mut self.group_residency {
                 residency.replace(chunk.connection_groups.len(), 0);
             }
@@ -606,6 +680,7 @@ impl ChunkMap {
             if let Some(send) = &mut self.send_ready {
                 send.ready.clear();
             }
+            self.bump_visibility();
             self.revision = next_revision();
             self.recent_deltas.clear();
             self.recent_deltas
@@ -657,6 +732,7 @@ impl ChunkMap {
     /// A resident column lit in place (its light came in, `Streaming::apply_lit`): it counts for
     /// sending as one inserted lit does.
     pub fn note_lit(&mut self, key: Key) {
+        self.bump_visibility();
         self.recheck_send_ready(key);
     }
     fn recheck_send_ready(&mut self, key: Key) {
@@ -684,7 +760,7 @@ impl ChunkMap {
         if self.fresh.is_empty() {
             Vec::new()
         } else if self.fresh.len() == 1 {
-            self.fresh.iter().copied().collect()
+            self.fresh.iter().copied().collect() // ORDER-FREE: one element
         } else {
             self.columns
                 .keys()
@@ -696,10 +772,15 @@ impl ChunkMap {
     pub fn remove_fresh(&mut self, key: &Key) {
         self.fresh.remove(key);
     }
+    /// A column to write: its contents and `lit` may change, so both revisions move.
     pub fn get_mut(&mut self, key: &Key) -> Option<&mut Arc<Chunk>> {
-        self.columns.get_mut(key)
+        let chunk = self.columns.get_mut(key)?;
+        (self.content_revision, self.readiness_revision) = visibility_revisions();
+        Some(chunk)
     }
+    /// Every visible column to write: their contents and `lit` may change.
     pub fn values_mut(&mut self) -> ValuesMut<'_, Key, Arc<Chunk>> {
+        self.bump_visibility();
         self.columns.values_mut()
     }
 }
@@ -728,6 +809,7 @@ impl crate::light::LightWorld for ChunkMap {
         light: crate::chunk::Light,
         changed: &mut crate::light::LightChanges,
     ) {
+        self.bump_content_revision();
         self.columns.set_section_light(cx, s, cz, light, changed);
     }
     fn layout(&self) -> crate::chunk::ColumnLayout {
@@ -823,7 +905,7 @@ mod tests {
         default: || 0,
         codec: Some(AttachmentCodec {
             encode: |n, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-            decode: |form, _| match form.get(&"n".into()) {
+            decode: |form, _| match form.get_str("n") {
                 Some(Tag::Int(n)) => Ok(*n),
                 _ => Err(AttachmentError::Decode),
             },

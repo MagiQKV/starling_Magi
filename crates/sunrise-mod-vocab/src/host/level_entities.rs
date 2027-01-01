@@ -95,7 +95,7 @@ pub trait LevelEntitiesBackend {
     /// In the active level, the local or acting player comes first, then the placed
     /// guests in server order. A parked level has only its placed guests. Each
     /// resolvable player is visited once under their own UUID. Fake players and
-    /// players displaced by a nested guest turn are skipped.
+    /// players suspended by a nested guest turn are skipped.
     ///
     /// The visitor can make shared reads on the same host. Return `ControlFlow::Continue(())`
     /// to keep visiting or `ControlFlow::Break(())` to stop. The visit returns
@@ -273,9 +273,9 @@ pub trait LevelEntitiesBackendMut {
     /// move or remove an entity of a parked level in that level.
     ///
     /// A stale handle or a level that isn't open (nobody entered it and nothing opened it)
-    /// returns [`LevelReadError::Stale`]. A client, non-finite bounds, or a parked level while a
-    /// Host transaction is open return [`LevelReadError::Unavailable`]. A refused visit does
-    /// not call the visitor.
+    /// returns [`LevelReadError::Stale`]. A client or non-finite bounds return
+    /// [`LevelReadError::Unavailable`]; a Host transaction does not refuse a parked level. A
+    /// refused visit does not call the visitor.
     fn level_visit_entities_in_parked(
         &mut self,
         level: LevelRef,

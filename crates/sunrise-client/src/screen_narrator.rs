@@ -10,8 +10,8 @@
 //! input events the game hands it schedule the narration, and the frames run
 //! it when due. The frames only record while the narrator can speak
 //! (`shouldRunNarration`), whatever its status.
+use crate::fast_hash::FxHashMap;
 use crate::widgets::{self, ElementType, ListKind, Narratable, Narration, ScreenInfo, What};
-use std::collections::HashMap;
 use std::time::Instant;
 use sunrise_narrator::screen::{Output, Priority, ScreenNarration, Trigger, find_narratable};
 
@@ -49,7 +49,7 @@ struct Open {
     gui: (f32, f32),
     state: ScreenNarration,
     /// Each container list row's `lastNarratable`, by list and row.
-    row_last: HashMap<(u64, usize), u64>,
+    row_last: FxHashMap<(u64, usize), u64>, // LOOKUP
     /// `LevelLoadingScreen.lastNarration`.
     last_repeat: i64,
 }
@@ -190,7 +190,7 @@ fn update_narration_state(
     out: &mut Output<'_>,
     ctx: &Ctx<'_>,
     last: &mut Option<u64>,
-    row_last: &mut HashMap<(u64, usize), u64>,
+    row_last: &mut FxHashMap<(u64, usize), u64>, // LOOKUP
 ) {
     let info = ctx.info;
     let replaces_title =
@@ -221,7 +221,7 @@ fn update_narrated_widget(
     out: &mut Output<'_>,
     ctx: &Ctx<'_>,
     last: &mut Option<u64>,
-    row_last: &mut HashMap<(u64, usize), u64>,
+    row_last: &mut FxHashMap<(u64, usize), u64>, // LOOKUP
 ) {
     let mut active: Vec<&Narratable> = ctx
         .frame
@@ -270,7 +270,7 @@ fn narrate(
     out: &mut Output<'_>,
     n: &Narratable,
     ctx: &Ctx<'_>,
-    row_last: &mut HashMap<(u64, usize), u64>,
+    row_last: &mut FxHashMap<(u64, usize), u64>, // LOOKUP
 ) {
     let focused = ctx.focused(n);
     // AbstractWidget.defaultButtonNarrationText's usage.
@@ -473,7 +473,7 @@ fn narrate_row(
     row: (u64, usize),
     children: &[&Narratable],
     ctx: &Ctx<'_>,
-    row_last: &mut HashMap<(u64, usize), u64>,
+    row_last: &mut FxHashMap<(u64, usize), u64>, // LOOKUP
 ) {
     let entries: Vec<(u64, Priority)> = children
         .iter()
@@ -699,7 +699,7 @@ impl ScreenNarrator {
                 id: info.id.clone(),
                 gui,
                 state: ScreenNarration::default(),
-                row_last: HashMap::new(),
+                row_last: FxHashMap::default(),
                 last_repeat: now,
             });
         } else if resized && let Some(open) = &mut self.open {

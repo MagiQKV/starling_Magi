@@ -15,14 +15,14 @@ const HOLDERS: u32 = 10_000;
 const ROUNDS: u32 = 1000;
 const VALUE_CODEC: AttachmentCodec<u32> = AttachmentCodec {
     encode: |value, _| Ok(Some([("n".into(), Tag::Int(*value as i32))].into())),
-    decode: |saved, _| match saved.get(&"n".into()) {
+    decode: |saved, _| match saved.get_str("n") {
         Some(Tag::Int(value)) => Ok(*value as u32),
         _ => Err(AttachmentError::Decode),
     },
 };
 const VALUE_RAW_CODEC: runtime::AttachmentCodec<u32> = runtime::AttachmentCodec {
     encode: |value, _| Ok(Some([("n".into(), Tag::Int(*value as i32))].into())),
-    decode: |saved, _| match saved.get(&"n".into()) {
+    decode: |saved, _| match saved.get_str("n") {
         Some(Tag::Int(value)) => Ok(*value as u32),
         _ => Err(AttachmentError::Decode),
     },
@@ -62,7 +62,12 @@ struct BenchHost {
     maps: Vec<Attachments>,
 }
 fn holder(id: u32) -> AttachmentHolder {
-    AttachmentHolder::Entity(EntityRef::new(WorldEpoch::new(1), id))
+    let entity = EntityRef::new(
+        WorldEpoch::new(1),
+        EntityId::new(id + 1).unwrap(),
+        Incarnation::ENTITY,
+    );
+    AttachmentHolder::Entity(entity)
 }
 impl BenchHost {
     fn new(cold: bool, indexed: bool, value: &AttachmentKey<u32>) -> Self {
@@ -99,7 +104,7 @@ impl BenchHost {
             }
             host.maps.push(map);
             if !cold {
-                value.set(&mut host, Holder::Entity(id), id).unwrap();
+                value.set(&mut host, Holder::Entity(id + 1), id).unwrap();
             }
         }
         host
@@ -156,8 +161,9 @@ impl AttachmentHost for BenchHost {
         let Holder::Entity(id) = holder else {
             return Err(AttachmentError::MissingHolder);
         };
+        let index = id.checked_sub(1).ok_or(AttachmentError::MissingHolder)?;
         self.maps
-            .get_mut(id as usize)
+            .get_mut(index as usize)
             .ok_or(AttachmentError::MissingHolder)
     }
 }
@@ -165,7 +171,8 @@ fn contribution(holder: AttachmentHolder, value: &u32) -> u64 {
     let AttachmentHolder::Entity(entity) = holder else {
         unreachable!()
     };
-    u64::from(entity.id()) + u64::from(*value)
+    // Holders are numbered from 0 while wire ids start at 1.
+    u64::from(entity.id().get() - 1) + u64::from(*value)
 }
 fn api(host: &dyn Host, value: &AttachmentKey<u32>) -> u64 {
     let scope = host.attachment_read_scope().unwrap();

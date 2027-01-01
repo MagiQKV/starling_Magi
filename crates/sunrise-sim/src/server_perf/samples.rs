@@ -18,6 +18,17 @@ pub struct Finished {
     pub overhead: Overhead,
 }
 
+pub enum StartOutcome {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Started(Sampling),
+    /// Platform has no stack sampler (non-Linux); expected, not a capture failure.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    Unsupported,
+    /// Platform supports sampling (Linux) and samples were requested, but setup failed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Failed,
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::{Sampling, Stopped};
 #[cfg(not(target_os = "linux"))]
@@ -44,13 +55,15 @@ mod linux {
             window_s: f64,
             over_ms: f32,
             options: &SamplerOptions,
-        ) -> Option<Self> {
+            benchmark: bool,
+        ) -> StartOutcome {
             if !sampler::sampled_thread(thread) {
                 log::warn!(
                     "Sunrise: this platform cannot sample the {thread} thread; capturing without samples"
                 );
-                return None;
+                return StartOutcome::Failed;
             }
+            let block_s = if benchmark { 1.0 } else { block_s(window_s) };
             let config = profile::Config {
                 sampler: sampler::Config {
                     hz: Sampling::hz(options),
@@ -63,19 +76,19 @@ mod linux {
                     vec![thread.into()]
                 },
                 ticks_over_ms: f64::from(over_ms),
-                block_s: block_s(window_s),
+                block_s,
                 ..profile::Config::default()
             };
             match profile::start(config) {
-                Ok(session) => Some(Self(
+                Ok(session) => StartOutcome::Started(Self(
                     session,
-                    heap_sample::start(heap_sample::Config::from_env(block_s(window_s))),
+                    heap_sample::start(heap_sample::Config::from_env(block_s)),
                 )),
                 Err(e) => {
                     log::warn!(
                         "Sunrise: could not start the sampler ({e}); capturing without samples"
                     );
-                    None
+                    StartOutcome::Failed
                 }
             }
         }
@@ -110,6 +123,10 @@ mod linux {
     }
 
     impl Stopped {
+        pub fn enrollment_failed(&self) -> bool {
+            self.0.enrollment_error.is_some()
+        }
+
         /// Symbolizes and converts; reads the running binary's debug info, so run it off the tick thread.
         pub fn finish(
             self,
@@ -142,13 +159,18 @@ mod other {
     pub enum Stopped {}
 
     impl Sampling {
-        /// No sampler backend on this platform: the capture records why it has no samples
-        /// (`WARNING_CODE_SAMPLER_UNAVAILABLE`).
-        pub fn start(thread: &'static str, _: f64, _: f32, _: &SamplerOptions) -> Option<Self> {
+        /// An unavailable backend leaves a sampler warning in the capture.
+        pub fn start(
+            thread: &'static str,
+            _: f64,
+            _: f32,
+            _: &SamplerOptions,
+            _: bool,
+        ) -> StartOutcome {
             log::warn!(
                 "Sunrise: this platform has no stack sampler for the {thread} thread; capturing without samples"
             );
-            None
+            StartOutcome::Unsupported
         }
 
         pub fn rttime_wall_only(&self) -> bool {
@@ -169,6 +191,10 @@ mod other {
     }
 
     impl Stopped {
+        pub fn enrollment_failed(&self) -> bool {
+            match *self {}
+        }
+
         pub fn finish(self, _: Side, _: Unit, _: &[String], _: &mut Interner) -> Finished {
             match self {}
         }

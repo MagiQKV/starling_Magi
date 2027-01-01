@@ -213,6 +213,34 @@ block-use packet again. This local phase still runs if the server's item-on-bloc
 phase consumes the click. Only a pass on both sides allows the same hand's air
 use and then, if that passes, the other hand's turn.
 
+For a client mod's own block-use callback, `ClientHost::predict_set_block` can
+predict a block-state write. `ClientHost::predict_set_block_entity_data(pos,
+&data)` replaces the mod-owned NBT payload of the locally loaded block
+entity at `pos`. It returns `false` outside a block-use prediction, when the
+target is not a loaded mod block entity, when the data cannot be applied, or
+when nothing changes (just like `predict_set_block`).
+The change is immediately visible to client reads and rendering. As long as
+the same block entity stays in place, a block acknowledgement leaves its
+data alone, even if the server refused the use. Server block entity updates
+merge into the current payload as soon as they arrive, including during a
+prediction. A later acknowledgement cannot undo those updates.
+
+If a predicted block-state change displaces the entity, the ordinary block
+prediction rules still apply: even if a later predicted block write in the
+same use writes the original block back (`A -> B -> A`), a correction or ack
+that settles back to the original block restores the retained original entity
+and any server updates it received rather than keeping data written to the
+temporary replacement.
+
+`ClientHost::predict_feed(nutrition, saturation_modifier)` applies
+`FoodData.eat(nutrition, saturationModifier)` to the client's own player inside
+a predicted block use, using Java's clamps and float arithmetic. The updated
+food and saturation are immediately visible to client reads (`needs_food`,
+`has_enough_food`, `can_eat`, `food`) and the HUD. As in vanilla, no block
+acknowledgement undoes the food write; only the server's `SetHealth` packet
+replaces it. It returns `false` outside a predicted use or when no local player
+body is present.
+
 The original swing policy applies. Changing the selected slot, held stacks,
 eye position, aim direction or reach before the result supersedes the pending
 item turn. For example, walking without turning cannot redirect an empty

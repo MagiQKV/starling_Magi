@@ -143,10 +143,10 @@ DisplayRenderer.getBlockLightLevel	port	crates/sunrise-client-gameplay/src/game/
 DisplayRenderer.getShadowRadius	port	crates/sunrise-client/src/shadows.rs::display_caster	the interpolated radius, which shadows::shadow clamps to 32
 DisplayRenderer.getShadowStrength	port	crates/sunrise-client/src/shadows.rs::display_caster	the interpolated strength, which shadows::shadow fades over the camera distance
 DisplayRenderer.submit	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::Game::text_display_geometry	text displays here; block and item displays in crates/sunrise-client/src/game/text_displays.rs::Game::block_item_display_geometry
-DisplayRenderer.calculateOrientation	port	crates/sunrise-client/src/text_display.rs::TextDisplayData::matrix	billboard orientation (fixed, horizontal, vertical, center)
+DisplayRenderer.calculateOrientation	port	crates/sunrise-client/src/display_render.rs::TextDisplayData::matrix	billboard orientation (fixed, horizontal, vertical, center)
 DisplayRenderer.extractRenderState	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::Game::text_display_geometry	interpolation progress and the entity yaw and pitch are read there
-DisplayRenderer.BlockDisplayRenderer.extractRenderState	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::show	DATA_BLOCK_STATE_ID read into the display state
-DisplayRenderer.ItemDisplayRenderer.extractRenderState	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::RemoteTextDisplay::show	DATA_ITEM_STACK and DATA_ITEM_DISPLAY_ID read into the display state
+DisplayRenderer.BlockDisplayRenderer.extractRenderState	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::block_item_display_geometry	DATA_BLOCK_STATE_ID read into the display state
+DisplayRenderer.ItemDisplayRenderer.extractRenderState	inline	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::block_item_display_geometry	DATA_ITEM_STACK and DATA_ITEM_DISPLAY_ID read into the display state
 DisplayRenderer.ItemDisplayRenderer.submitInner	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::Game::block_item_display_geometry	the item under the display's transformation, in its display context
 DisplayRenderer.TextDisplayRenderer.extractRenderState	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::Game::text_display_geometry	render state comes from the text display's metadata
 DisplayRenderer.TextDisplayRenderer.submitInner	port	crates/sunrise-client-gameplay/src/game/entities/text_displays.rs::Game::text_display_geometry	text, background and opacity

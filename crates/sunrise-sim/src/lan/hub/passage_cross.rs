@@ -3,6 +3,7 @@
 //! as any move; the position packet that accepts the crossing; and a refusal. The game finds
 //! the passage, asks the mods and works out where the player comes out, in between.
 use super::*;
+use crate::store::{occupant::ServerOccupant, riding::RidingGraph};
 use mod_api::PassageCrossRefusal as Refusal;
 use sunrise_protocol::packets::configuration::CustomPayload;
 use sunrise_protocol::passage_sync::{self, Message};
@@ -61,6 +62,8 @@ impl Hub {
         payload: CustomPayload,
         ctx: &TickCtx,
         events: &mut Vec<HostEvent>,
+        players: &mut impl PlayerProgress,
+        riding: &RidingGraph<ServerOccupant>,
     ) -> bool {
         let conn = self.guests[i].conn;
         let cross = match passage_sync::decode_cross(&payload.data) {
@@ -70,21 +73,32 @@ impl Hub {
                 return false;
             }
         };
-        if let Some(why) = self.passage_refusal(i) {
-            self.refuse_passage(i, cross.id, why);
+        if let Some(why) = self.passage_refusal(i, players, riding) {
+            self.refuse_passage(i, cross.id, why, players);
             return false;
         }
         // No client tick's move: the player's ground flag and look stay as the server has them.
-        let g = &self.guests[i];
-        let flags = u8::from(g.on_ground);
-        let rot = (g.yaw, g.pitch);
+        let body = self.body_of(i, players);
+        let flags = u8::from(body.body.on_ground());
+        let rot = (body.yaw, body.pitch);
         // The caller reads the position at once, so the report is committed in place, never held.
-        self.position_change(i, cross.from, rot, flags, Hearing::Crossing, ctx, events);
+        self.position_change_with_riding(
+            i,
+            cross.from,
+            rot,
+            flags,
+            Hearing::Crossing,
+            ctx,
+            events,
+            players,
+            riding,
+        );
         let g = &self.guests[i];
-        if g.awaiting_teleport.is_some() || g.position != crossing_source(cross.from) {
+        let at = self.body_of(i, players).body.position();
+        if g.awaiting_teleport.is_some() || at != crossing_source(cross.from) {
             // The move check sent its own correction, or kept the player where they were.
             if g.awaiting_teleport.is_none() {
-                self.resend_teleport(i, None);
+                self.resend_teleport(i, None, players);
             }
             self.tell_refusal(i, cross.id, Refusal::MoveRefused);
             return false;
@@ -97,17 +111,23 @@ impl Hub {
 
     /// Why guest `i` may not cross a passage now, whatever the passage: the checks before
     /// the move to where it crossed from, which the game makes again after the mods' veto.
-    pub fn passage_refusal(&self, i: usize) -> Option<Refusal> {
+    pub fn passage_refusal(
+        &self,
+        i: usize,
+        players: &impl PlayerBodies,
+        riding: &RidingGraph<ServerOccupant>,
+    ) -> Option<Refusal> {
         let g = &self.guests[i];
-        if g.dead {
+        let body = self.body_of(i, players);
+        if body.death.dead {
             Some(Refusal::Dead)
-        } else if g.landing || !g.client_loaded() {
+        } else if g.landing || !g.client_loaded(body) {
             Some(Refusal::NotLoaded)
         } else if g.awaiting_teleport.is_some() {
             Some(Refusal::Pending)
-        } else if g.vehicle.is_some() {
+        } else if super::moves::guest_is_riding(g, players, riding) {
             Some(Refusal::Riding)
-        } else if g.sleeping {
+        } else if players.mode_view(g.player).expect(NO_RECORD).is_sleeping() {
             Some(Refusal::Sleeping)
         } else {
             None
@@ -127,27 +147,33 @@ impl Hub {
         to: [f64; 3],
         turn: f32,
         motion: impl FnOnce([f64; 3]) -> [f64; 3],
+        players: &mut impl PlayerBodies,
     ) {
-        self.guests.update(i, |g| {
-            g.yaw = wrap_degrees(g.yaw + turn);
-            g.head_yaw = g.yaw;
-            g.first_good = to;
-            if let Some(m) = g.motion.as_mut() {
-                let [x, y, z] = motion([m.velocity.x, m.velocity.y, m.velocity.z]);
-                m.velocity = sunrise_core::geometry::Vec3::new(x, y, z);
-            }
-        });
+        let mut body = players.body_parts(self.guests[i].player).expect(NO_RECORD);
+        *body.yaw = wrap_degrees(*body.yaw + turn);
+        body.presence.head_yaw = *body.yaw;
+        if let Some(m) = body.body.motion_mut() {
+            let [x, y, z] = motion([m.velocity.x, m.velocity.y, m.velocity.z]);
+            m.velocity = sunrise_core::geometry::Vec3::new(x, y, z);
+        }
+        self.guests.update(i, |g| g.first_good = to);
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA, X, X_ROT, Y, Y_ROT, Z};
         let all = X | Y | Z | Y_ROT | X_ROT | DELTA_X | DELTA_Y | DELTA_Z | ROTATE_DELTA;
-        self.teleport_relative(i, Some(to), all, [0.0; 3]);
+        self.teleport_relative(i, Some(to), all, [0.0; 3], players);
     }
 
     /// Refuses guest `i`'s crossing of passage `id`: the client is told `why`, then put back
     /// where the server has the player, as Immersive Portals does (`teleportEntityGeneral`
     /// to its own position). The flying ticks go on.
-    pub fn refuse_passage(&mut self, i: usize, id: u64, why: Refusal) {
+    pub fn refuse_passage(
+        &mut self,
+        i: usize,
+        id: u64,
+        why: Refusal,
+        players: &mut impl PlayerBodies,
+    ) {
         self.tell_refusal(i, id, why);
-        self.resend_teleport(i, None);
+        self.resend_teleport(i, None, players);
     }
 
     fn tell_refusal(&self, i: usize, id: u64, why: Refusal) {
@@ -159,7 +185,13 @@ impl Hub {
 impl Hub {
     /// ServerLevel.removePlayerImmediately: remove the old body and its pairs, not
     /// the connection or the tab-list entry. `respawn` places the new body later.
-    pub fn remove_player_for_respawn(&mut self, i: usize) {
+    pub fn remove_player_for_respawn(&mut self, i: usize, players: &mut impl PlayerBodies) {
+        if !self.guests[i].respawning {
+            let pose = BodyPose::of(self.body_of(i, players));
+            self.guests.retain_body(i, pose);
+        }
+        let leave_ticket = (self.guests[i].placed && !self.guests[i].is_fake())
+            .then(|| (self.guests[i].dimension.clone(), self.guests[i].uuid));
         let id = self.guests.update(i, |g| {
             g.stop_riding();
             g.placed = false;
@@ -178,6 +210,11 @@ impl Hub {
             g.viewed.own.reset();
             g.entity_id
         });
+        if let Some((dim, uuid)) = leave_ticket {
+            self.record_section_leave(dim, uuid);
+        }
+        let conn = self.guests[i].incarnation();
+        self.remove_viewer_from_all_k9(conn, Some(id as u32));
         self.respawned(id);
     }
 
@@ -215,34 +252,40 @@ impl Hub {
         rotation: Option<[f32; 2]>,
         keep_attributes: bool,
         ctx: &TickCtx,
+        players: &mut impl PlayerProgress,
     ) {
-        let info = self.spawn_info(i, 0, ctx.sea_level);
-        self.close_container_for(i);
+        let info = self.spawn_info(ctx.level, i, 0, ctx.sea_level, &*players);
+        self.close_container_for(i, players);
+        let abilities = players
+            .mode_view(self.guests[i].player)
+            .expect(NO_RECORD)
+            .abilities_packet();
+        let mut body = players.body_parts(self.guests[i].player).expect(NO_RECORD);
         self.guests.update(i, |g| {
             // A new player: a mod's collision exclusions were the dead one's (#3717).
-            g.collision_exclusions.clear();
+            body.body.collision_exclusions_mut().clear();
             // restartClientLoadTimerAfterRespawn: the client loads a whole new level before it
             // reports it loaded.
             g.load_timeout = super::super::guest::CLIENT_LOADED_TIMEOUT;
             g.loading = true;
             g.sent_health = None;
-            g.sent_health_data = false;
-            g.sent_pose = crate::pose::Pose::Standing;
+            g.sent_model_customisation = 0;
+            if let Some(entity) = body.body.entity_mut() {
+                entity.init_client_info(g.info.main_hand, g.info.model_customisation);
+            }
             // ServerPlayer.restoreFrom: the game mode again (onUpdateAbilities).
-            g.send(&g.abilities_packet());
+            g.send(&abilities);
             // The new player faces the level's respawn direction (snapTo), or
             // the one its TeleportTransition carries.
-            [g.yaw, g.pitch] = rotation.unwrap_or(ctx.spawn_angle);
-            g.place(at);
-            if let Some(body) = g.motion.as_mut() {
-                body.position = sunrise_core::geometry::Vec3::new(at[0], at[1], at[2]);
+            [*body.yaw, *body.pitch] = rotation.unwrap_or(ctx.spawn_angle);
+            g.place(&mut body, at);
+            if let Some(motion) = body.body.motion_mut() {
+                motion.position = sunrise_core::geometry::Vec3::new(at[0], at[1], at[2]);
             }
             g.send(&C::Respawn(play::Respawn {
                 spawn: info,
                 keep: i8::from(keep_attributes),
             }));
-            g.sent_score = 0; // The replacement LocalPlayer starts with default entity data.
-            g.sent_model_customisation = 0;
             // The client's new body needs the full replacement effect state.
             g.sent_effects.clear();
             g.center = None;
@@ -254,15 +297,23 @@ impl Hub {
             g.tracker.clear();
             g.viewed.own.reset();
         });
-        self.resend_teleport(i, None);
+        let conn = self.guests[i].incarnation();
+        self.remove_viewer_from_all_k9(conn, None);
+        self.respawn_teleport(i, players);
         let spawn = self.default_spawn(ctx.spawn, ctx.spawn_angle, ctx.spawn_dimension);
+        let progress = self.progress_of(i, &*players);
+        let xp = (
+            progress.experience.progress,
+            progress.experience.level,
+            progress.experience.total,
+        );
+        let list = progress.data.post_effects.clone();
         self.guests.update(i, |g| {
             g.send(&spawn);
             g.send(&C::ChangeDifficulty(play::ChangeDifficulty {
                 difficulty: ctx.difficulty,
                 locked: ctx.difficulty_locked,
             }));
-            let xp = (g.xp_progress, g.xp_level, g.xp_total);
             g.send(&C::SetExperience(play::SetExperience {
                 progress: xp.0,
                 level: xp.1,
@@ -270,23 +321,29 @@ impl Hub {
             }));
             g.sent_xp = Some(xp);
             // ServerPlayer.sendPostEffects.
-            let list = g.post_effects.clone();
             g.post_effects_dirty = false;
             g.send(&C::PostEffects(play::PostEffects { effects: list }));
         });
-        self.send_active_effects(i);
+        self.send_active_effects(i, &*players);
         self.send_level_info(i, ctx, true, None);
-        self.send_permission_level(i);
+        self.send_permission_level(i, &*players);
+    }
+
+    /// `ServerGamePacketListenerImpl.handleClientCommand` taking the player `PlayerList.respawn` returned: the
+    /// listener moves to the fresh body and the old one is released.
+    pub fn adopt_respawned_body(&mut self, i: usize) {
+        self.guests.adopt_body(i);
     }
 
     /// The rest of PlayerList.respawn, after sending the command tree.
-    pub fn finish_respawn(&mut self, i: usize) {
+    pub fn finish_respawn(&mut self, i: usize, players: &mut impl PlayerBodies) {
+        let body = self.body_of(i, players);
         // ServerLevel.addRespawnedPlayer: the chunk tracking starts again at the player.
         self.guests.update(i, |g| {
             g.placed = true;
             g.respawning = false;
             g.placed_at = self.ticks;
-            let (cx, cz) = g.chunk();
+            let (cx, cz) = g.chunk(body);
             g.send(&C::SetChunkCacheCenter(play::SetChunkCacheCenter {
                 x: cx,
                 z: cz,
@@ -296,56 +353,18 @@ impl Hub {
             g.center_sent = Some((cx, cz));
             // ServerPlayer.initInventoryMenu.
         });
-        self.send_inventory(i);
+        self.record_guest_joined(i, players);
+        self.send_inventory(i, players);
         // PlayerList.sendAllPlayerInfo: the replacement's held slot, which a respawn without
         // keep_inventory resets while the client still holds the old selection.
         let g = &self.guests[i];
         g.send(&C::SetHeldSlot(play::SetHeldSlot {
-            slot: g.selected as i32,
+            slot: players.view(g.player).expect(NO_RECORD).selected as i32,
         }));
     }
 
-    /// The level the players are in: the server holds one at a time, and the
-    /// hub's packets name it.
-    pub fn set_dimension(&mut self, dimension: &str) {
-        if self.config.dimension == dimension {
-            return;
-        }
-        // What this level's players were told stays with it.
-        let leaving = LevelSync {
-            last_clock: self.last_clock,
-            last_rate: self.last_rate,
-            last_level_clock: self.last_level_clock,
-            weather: self.weather,
-        };
-        let entering = self.level_sync.remove(dimension).unwrap_or_default();
-        self.level_sync
-            .insert(std::mem::take(&mut self.config.dimension), leaving);
-        (
-            self.last_clock,
-            self.last_rate,
-            self.last_level_clock,
-            self.weather,
-        ) = (
-            entering.last_clock,
-            entering.last_rate,
-            entering.last_level_clock,
-            entering.weather,
-        );
-        self.config.dimension = dimension.to_owned();
-        self.dimension_type = self
-            .sync
-            .id(
-                "minecraft:dimension_type",
-                self.config.levels.dimension_type(dimension),
-            )
-            .unwrap_or(0);
-        self.encoder
-            .set_dimension(self.config.levels.get(dimension));
-    }
-
-    /// ServerPlayer.teleport(TeleportTransition) into the level the hub now names
-    /// (`set_dimension`): ClientboundRespawnPacket keeping all data, then vanilla's packet order.
+    /// ServerPlayer.teleport(TeleportTransition) into `ctx.level`:
+    /// ClientboundRespawnPacket keeping all data, then vanilla's packet order.
     /// Nothing tracked in the old level is removed one by one: the client drops its whole level.
     ///
     /// Through a `portal`, vanilla finds the exit (an End platform, a Nether
@@ -361,10 +380,11 @@ impl Hub {
         pitch: Option<f32>,
         portal_cooldown: i32,
         ctx: &TickCtx,
+        players: &mut impl PlayerProgress,
     ) -> LevelChange {
-        let info = self.spawn_info(i, portal_cooldown, ctx.sea_level);
-        self.close_container_for(i);
-        let view = self.before_travel(i);
+        let info = self.spawn_info(ctx.level, i, portal_cooldown, ctx.sea_level, &*players);
+        self.close_container_for(i, players);
+        let view = self.before_travel(ctx.level, i);
         let g = &self.guests[i];
         g.send(&C::Respawn(play::Respawn {
             spawn: info,
@@ -378,7 +398,7 @@ impl Hub {
             difficulty: ctx.difficulty,
             locked: ctx.difficulty_locked,
         }));
-        self.send_permission_level(i);
+        self.send_permission_level(i, &*players);
         LevelChange {
             keep_motion: false,
             at,
@@ -395,6 +415,7 @@ impl Hub {
         change: LevelChange,
         portal: bool,
         ctx: &TickCtx,
+        players: &mut impl PlayerProgress,
     ) {
         let LevelChange {
             keep_motion,
@@ -404,25 +425,35 @@ impl Hub {
             view,
         } = change;
         let left = self.guests[i].dimension.clone();
+        let entered = self.row(ctx.level).key.id();
+        let mut body = players.body_parts(self.guests[i].player).expect(NO_RECORD);
         self.guests.update(i, |g| {
             // Out of the old level with its chunks (ChunkMap.removeEntity).
             super::super::chunk_watch::unwatch_all(&mut self.chunk_watches, g);
-            g.dimension = self.config.dimension.clone();
+            g.dimension = entered.to_owned();
             g.level_entered = self.ticks;
             // A mod's collision exclusions were the old level's (#3717).
-            g.collision_exclusions.clear();
+            body.body.collision_exclusions_mut().clear();
             // The load timer is not restarted: vanilla resets the client's loaded state on death and
             // respawn only, and covers a level change with its separate `isChangingDimension` term.
             g.center = None;
             g.view_dirty = false;
-            g.yaw = yaw;
+            *body.yaw = yaw;
             if let Some(pitch) = pitch {
-                g.pitch = pitch;
+                *body.pitch = pitch;
             }
-            g.place(at);
+            g.place(&mut body, at);
+            if let Some(entity) = body.body.entity_mut() {
+                entity.init_client_info(g.info.main_hand, g.info.model_customisation);
+            }
         });
+        if self.guests[i].placed && !self.guests[i].is_fake() {
+            let uuid = self.guests[i].uuid;
+            self.record_section_leave(left.clone(), uuid);
+            self.record_guest_joined(i, players);
+        }
         // Its chunks, queues and entities left behind, or kept as a viewed level (#3716).
-        let viewed_weather = self.leave_level(i, &left, view);
+        let viewed_weather = self.leave_level(ctx.level, i, &left, view, players);
         if portal {
             // A teleport still pending from the old level is void: its late
             // acceptance must not move the player back there.
@@ -433,45 +464,47 @@ impl Hub {
                 g.teleport_counter = (g.teleport_counter + 1) & 0x7FFF_FFFF;
             });
         } else {
-            let velocity = self.guests.update(i, |g| {
-                g.first_good = at;
-                let body = g.motion.as_mut()?;
-                body.position = sunrise_core::geometry::Vec3::new(at[0], at[1], at[2]);
-                if !keep_motion {
-                    body.velocity = sunrise_core::geometry::Vec3::ZERO;
-                }
-                Some(body.velocity.components())
-            });
-            self.send_position_correction(i, None, 0, [0.0; 3], 0.0, velocity);
+            self.guests.update(i, |g| g.first_good = at);
+            let velocity = players
+                .body_parts(self.guests[i].player)
+                .expect(NO_RECORD)
+                .body
+                .motion_mut()
+                .map(|motion| {
+                    motion.position = sunrise_core::geometry::Vec3::new(at[0], at[1], at[2]);
+                    if !keep_motion {
+                        motion.velocity = sunrise_core::geometry::Vec3::ZERO;
+                    }
+                    motion.velocity.components()
+                });
+            self.send_position_correction(i, None, 0, [0.0; 3], 0.0, velocity, players);
         }
         let g = &self.guests[i];
-        g.send(&g.abilities_packet());
+        g.send(
+            &players
+                .mode_view(g.player)
+                .expect(NO_RECORD)
+                .abilities_packet(),
+        );
         self.send_level_info(i, ctx, !portal, viewed_weather);
         // PlayerList.sendAllPlayerInfo: the inventory and the held slot.
-        self.send_inventory(i);
+        self.send_inventory(i, players);
         let g = &self.guests[i];
         g.send(&C::SetHeldSlot(play::SetHeldSlot {
-            slot: g.selected as i32,
+            slot: players.view(g.player).expect(NO_RECORD).selected as i32,
         }));
-        self.send_active_effects(i);
+        self.send_active_effects(i, &*players);
+        let body = self.body_of(i, players);
+        let list = self.progress_of(i, &*players).data.post_effects.clone();
         self.guests.update(i, |g| {
             // ServerPlayer.sendPostEffects.
-            let list = g.post_effects.clone();
             g.post_effects_dirty = false;
             g.send(&C::PostEffects(play::PostEffects { effects: list }));
-            // lastSentExp, lastSentHealth and lastSentFood; the client's new
-            // player starts with the default air and no absorption.
+            // lastSentExp, lastSentHealth and lastSentFood.
             g.sent_health = None;
-            g.sent_health_data = false;
             g.sent_xp = None;
-            g.sent_air = (300, 0.0);
-            g.sent_frozen = 0;
-            // Respawn KEEP_ALL_DATA copies the old player's tracked values,
-            // including shared flags. Preserve the publication baseline so a
-            // flag cleared after the level change is still sent to that client.
-            g.sent_shoulders = [None; 2];
-            g.sent_stuck = (0, 0);
-            let (cx, cz) = g.chunk();
+            g.sent_model_customisation = 0;
+            let (cx, cz) = g.chunk(body);
             g.send(&C::SetChunkCacheCenter(play::SetChunkCacheCenter {
                 x: cx,
                 z: cz,
@@ -483,33 +516,38 @@ impl Hub {
     /// The rest of a portal's [`Self::finish_level_change`] once its exit is found:
     /// the position, LEVEL_CHUNKS_LOAD_START (the client's loading screen
     /// closes once its chunk is in) and TeleportTransition.PLAY_PORTAL_SOUND.
-    pub fn land(&mut self, i: usize, at: [f64; 3], yaw: f32, relatives: i32) {
+    pub fn land(
+        &mut self,
+        i: usize,
+        at: [f64; 3],
+        yaw: f32,
+        relatives: i32,
+        players: &mut impl PlayerBodies,
+    ) {
         use play::relative::{ROTATE_DELTA, Y_ROT};
         use sunrise_core::geometry::Vec3;
 
+        let mut body = players.body_parts(self.guests[i].player).expect(NO_RECORD);
         self.guests.update(i, |g| {
             g.landing = false;
             g.above_ground_ticks = 0;
-            g.place(at); // hold the exit chunk
-            let old_yaw = g.yaw;
-            g.yaw = if relatives & Y_ROT != 0 {
+            g.place(&mut body, at); // hold the exit chunk
+            let old_yaw = *body.yaw;
+            *body.yaw = if relatives & Y_ROT != 0 {
                 old_yaw + yaw
             } else {
                 yaw
             };
-            if let Some(body) = g.motion.as_mut() {
-                body.yaw = g.yaw;
-                body.position = Vec3::new(at[0], at[1], at[2]);
+            let (new_yaw, known) = (*body.yaw, *body.known_movement);
+            if let Some(motion) = body.body.motion_mut() {
+                motion.yaw = new_yaw;
+                motion.position = Vec3::new(at[0], at[1], at[2]);
                 // PositionMoveRotation.of uses the client's last known movement.
                 // These transitions either keep all delta axes or none and do not
                 // rotate pitch when keeping motion.
-                body.velocity = if relatives & ROTATE_DELTA != 0 {
-                    let [x, y, z] = g.known_movement;
-                    let turn = f64::from(old_yaw - g.yaw).to_radians() as f32;
-                    Vec3::new(x, y, z)
-                        .rotate_x(0.0)
-                        .rotate_y(turn)
-                        .add_vector(Vec3::ZERO)
+                motion.velocity = if relatives & ROTATE_DELTA != 0 {
+                    let turn = sunrise_core::jmath::to_radians(f64::from(old_yaw - new_yaw)) as f32;
+                    known.rotate_x(0.0).rotate_y(turn).add_vector(Vec3::ZERO)
                 } else {
                     Vec3::ZERO
                 };
@@ -517,7 +555,7 @@ impl Hub {
         });
         // Send the transition, not the server's resolved motion. The client
         // applies the relative delta to its own potentially newer movement.
-        self.send_position_correction(i, Some(at), relatives, [0.0; 3], yaw, None);
+        self.send_position_correction(i, Some(at), relatives, [0.0; 3], yaw, None, players);
         let g = &self.guests[i];
         g.send(&C::GameEvent(play::GameEvent {
             event: game_event::LEVEL_CHUNKS_LOAD_START,

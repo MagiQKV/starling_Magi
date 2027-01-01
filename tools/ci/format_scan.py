@@ -26,7 +26,7 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 # Every `.rs` file under these folders, checked one file at a time (no child modules followed).
 TREES = ("crates/sunrise-mod-api/src", "crates/sunrise-mod-vocab/src",
-         "crates/sunrise-client/src/game", "crates/sunrise-client/src/cut_layout",
+         "crates/sunrise-client/src/cut_layout",
          "crates/sunrise-sim/src/health", "crates/sunrise-sim/src/mobs/goals",
          "crates/sunrise-sim/src/save/carrier")
 GAMEPLAY_OWNERS = ("sunrise-gameplay-common", "sunrise-gameplay", "sunrise-client-gameplay")

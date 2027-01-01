@@ -541,6 +541,65 @@ def player_state():
     ]
 
 
+def random_tick_kernel():
+    """A sampled single-position tickChunk kernel: block step, then the original state's fluid step."""
+    return [
+        *setup('/gamerule random_tick_speed 0',
+               '/fill 0 208 0 8 212 8 minecraft:air',
+               '/setblock 1 208 1 minecraft:farmland[moisture=7]',
+               '/setblock 1 209 1 minecraft:wheat[age=0]'),
+        # A seeded block transition: wheat draws on the level random and matures within 4096 ticks.
+        {'op': 'sync_randoms', 'uniquifier': 7963, 'entity_id': 7_963_000, 'level_seed': 7963},
+        cmd('/execute if block 1 209 1 minecraft:wheat[age=0]', expect_result=1),
+        {'op': 'random_tick', 'pos': [1, 209, 1], 'n': 4096, 'record': True},
+        cmd('/execute if block 1 209 1 minecraft:wheat[age=7]', expect_result=1),
+        # An ineligible block state: stone is not randomly ticking, so the kernel leaves it alone.
+        cmd('/setblock 3 209 3 minecraft:stone', False),
+        {'op': 'random_tick', 'pos': [3, 209, 3], 'n': 64, 'record': True},
+        cmd('/execute if block 3 209 3 minecraft:stone', expect_result=1),
+        # Block step and separate fluid step both run LavaFluid.randomTick: two draws, two fires.
+        *setup('/fill 4 209 4 6 209 6 minecraft:oak_planks',
+               '/setblock 5 209 5 minecraft:lava',
+               '/fill 4 210 4 6 211 6 minecraft:air'),
+        {'op': 'sync_randoms', 'uniquifier': 7964, 'entity_id': 7_964_000, 'level_seed': 3},
+        cmd('/execute if block 5 209 5 minecraft:lava', expect_result=1),
+        cmd('/execute unless block 4 210 4 minecraft:fire', expect_result=1),
+        cmd('/execute unless block 6 210 4 minecraft:fire', expect_result=1),
+        {'op': 'random_tick', 'pos': [5, 209, 5], 'n': 1, 'record': True},
+        cmd('/execute if block 6 210 4 minecraft:fire', expect_result=1),
+        cmd('/execute if block 4 210 4 minecraft:fire', expect_result=1),
+        # The owner's level is the tick's level: the same pair ticks the Nether, not the Overworld.
+        *setup('/execute in minecraft:the_nether run tp @s 8.5 230 8.5'),
+        {'op': 'settle'},
+        *setup('/fill 4 209 4 6 209 6 minecraft:oak_planks',
+               '/setblock 5 209 5 minecraft:lava',
+               '/fill 4 210 4 6 211 6 minecraft:air'),
+        {'op': 'sync_randoms', 'uniquifier': 7965, 'entity_id': 7_965_000, 'level_seed': 3},
+        cmd('/execute if block 5 209 5 minecraft:lava', expect_result=1),
+        cmd('/execute unless block 4 210 4 minecraft:fire', expect_result=1),
+        cmd('/execute unless block 6 210 4 minecraft:fire', expect_result=1),
+        {'op': 'random_tick', 'pos': [5, 209, 5], 'n': 1, 'record': True},
+        cmd('/execute if block 6 210 4 minecraft:fire', expect_result=1),
+        cmd('/execute if block 4 210 4 minecraft:fire', expect_result=1),
+        # The queued push is the owner's level's: dry farmland pushes its stand up in the Nether.
+        *setup('/setblock 9 209 9 minecraft:farmland[moisture=0]',
+               '/fill 8 210 8 10 210 10 minecraft:air',
+               '/summon minecraft:armor_stand 9.5 209.9375 9.5 '
+               '{UUID:[I;7963,0,0,1],NoGravity:1b}'),
+        cmd('/execute if block 9 209 9 minecraft:farmland[moisture=0]', expect_result=1),
+        {'op': 'random_tick', 'pos': [9, 209, 9], 'n': 1, 'record': True},
+        cmd('/execute if block 9 209 9 minecraft:dirt', expect_result=1),
+        cmd('/data get entity 00001f1b-0000-0000-0000-000000000001 Pos[1]'),
+        *setup('/kill @e[type=minecraft:armor_stand,x=8,y=209,z=8,dx=2,dy=4,dz=2]',
+               '/fill 8 209 8 10 210 10 minecraft:air'),
+        *setup('/fill 4 209 4 6 211 6 minecraft:air',
+               '/execute in minecraft:overworld run tp @s 8.5 230 8.5'),
+        {'op': 'settle'},
+        *setup('/fill 0 208 0 8 212 8 minecraft:air',
+               '/gamerule random_tick_speed 3'),
+    ]
+
+
 def world_blocks():
     return [
         cmd('/setblock 2 205 2 minecraft:stone'),
@@ -1397,6 +1456,248 @@ def vehicle_saved_ground_and_fall():
     ops += [cmd('/tick unfreeze', False), {'op': 'tick', 'n': 3}]
     reads()
     return ops + setup(f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=16]',
+                       f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} air',
+                       f'/forceload remove {x0} {z0}')
+
+
+def lava_cauldron_entity_contacts():
+    """LavaCauldronBlock.entityInside (LAVA_IGNITE, then Entity.lavaHurt) on the kinds that check lava themselves.
+
+    Each stands in its own filled lava cauldron on a stone floor: an experience orb on the cauldron's floor, a
+    NoGravity falling block hanging in it, a boat and a minecart. Then an Invulnerable orb, boat and minecart, whose
+    hurts are refused but whose fire is lit (no burn sound either) and whose TicksFrozen lava clears, and a NoGravity boat that starts in the cauldron's
+    cell and rises out of it in one tick: the boat's two applyEffectsFromBlocks sweep its move, so the cauldron still
+    burns it although its box ends clear of the cauldron (an Invulnerable one shows where it ends, lit). A NoGravity
+    minecart rising the same way is left alone: OldMinecartBehavior's applyEffectsFromBlocks only looks at the cart's
+    box where it is. Then minecarts saved burning (Fire:300s), which run no baseTick: one in dry air keeps its fire,
+    water puts one out, and powder snow puts one out after the burning cart melts it (mob_griefing). Last, two
+    frozen boats: one on the edge between two cauldrons, which meets both in one pass and breaks there, and an
+    Invulnerable one on a fire block, which the fire lights and thaws (BaseFireBlock's CLEAR_FREEZE). Then an
+    Invulnerable NoGravity boat that starts in water and moves into lava fluid two blocks on: the pass applies its
+    steps in order (InsideBlockEffectApplier.StepBasedCollector), so the water puts it out before the lava lights it.
+    Last, an Invulnerable boat and minecart in lava fluid. Then AbstractMinecart.tick's own isInLava check, after
+    its block passes (lavaIgnite, lavaHurt, the fall halved; isInLava is false on a cart's first tick, but a summoned
+    cart loads firstTick from HasTicked, false): an Invulnerable minecart between powder snow and lava fluid placed
+    after one tick, with mob_griefing off, whose passes light it and put it out and which the check relights, an
+    Invulnerable NoGravity minecart hanging in lava fluid whose fall_distance halves each tick, and a minecart in
+    lava fluid that can be hurt. Read after summoning, after one tick and
+    after two: whether each is still there, its Fire, an orb's Health, a moving one's position, a frozen one's
+    TicksFrozen, a minecart's fall_distance, and whether the powder snow is still there.
+    """
+    x0, y0, z0 = 4224, 300, 4224
+    chunk = [[x0 >> 4, z0 >> 4], [x0 >> 4, (z0 >> 4) + 1]]
+    cauldron, rise, burning = 'lava_cauldron', ',NoGravity:1b,Motion:[0.0d,0.6d,0.0d]', ',Fire:300s'
+    subjects = [('experience_orb', '25', ',Value:1', cauldron),
+                ('falling_block', '5', ',BlockState:{Name:"minecraft:sand"},Time:1,NoGravity:1b', cauldron),
+                ('oak_boat', '25', '', cauldron),
+                ('minecart', '25', '', cauldron),
+                ('experience_orb', '25', ',Value:1,Invulnerable:1b', cauldron),
+                ('oak_boat', '25', ',Invulnerable:1b,TicksFrozen:100', cauldron),
+                ('minecart', '25', ',Invulnerable:1b,TicksFrozen:100', cauldron),
+                ('oak_boat', '5', rise, cauldron),
+                ('minecart', '5', rise, cauldron),
+                ('oak_boat', '5', ',Invulnerable:1b' + rise, cauldron),
+                ('minecart', '0', burning, None),
+                ('minecart', '0', burning, 'water'),
+                ('minecart', '0', burning, 'powder_snow'),
+                ('oak_boat', '25', ',TicksFrozen:100', 'lava_cauldron_pair'),
+                ('oak_boat', '0', ',Invulnerable:1b,TicksFrozen:100', 'fire'),
+                ('oak_boat', '0', ',Invulnerable:1b,NoGravity:1b,Motion:[1.5d,0.0d,0.0d]', 'water_then_lava'),
+                ('oak_boat', '0', ',Invulnerable:1b', 'lava'),
+                ('minecart', '0', ',Invulnerable:1b', 'lava'),
+                ('minecart', '0', ',Invulnerable:1b', 'powder_snow_lava_later'),
+                ('minecart', '25', ',Invulnerable:1b,NoGravity:1b,fall_distance:4.0d', 'lava'),
+                ('minecart', '0', '', 'lava')]
+    ops = setup('/weather clear') + [
+        cmd(f'/forceload add {x0} {z0} {x0 + 15} {z0 + 31}', False), {'op': 'wait_chunks', 'chunks': chunk},
+        cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 31} stone', expect_result=512)]
+    where = {}
+    for n, (kind, dy, body, block) in enumerate(subjects, 1):
+        x, z = x0 + 3 * ((n - 1) % 4 + 1), z0 + 2 + 3 * ((n - 1) // 4)
+        where[n] = (x, z)
+        at = f'{x}.5'
+        if block == 'powder_snow_lava_later':
+            # Powder snow at x and lava fluid at x + 1 come after the first tick; the cart's middle on the edge.
+            at = f'{x + 1}.0'
+        elif block == 'lava_cauldron_pair':
+            # Cauldrons at x and x + 1; the boat's middle on the edge between them.
+            for cx in (x, x + 1):
+                ops.append(cmd(f'/setblock {cx} {y0} {z} minecraft:lava_cauldron', expect_result=1))
+            at = f'{x + 1}.0'
+        elif block == 'water_then_lava':
+            # Water where the boat starts, lava fluid two blocks on (+x), air between.
+            ops.append(cmd(f'/setblock {x} {y0} {z} minecraft:water', expect_result=1))
+            ops.append(cmd(f'/setblock {x + 2} {y0} {z} minecraft:lava', expect_result=1))
+        elif block:
+            ops.append(cmd(f'/setblock {x} {y0} {z} minecraft:{block}', expect_result=1))
+        ops.append(cmd(f'/summon {kind} {at} {y0}.{dy} {z}.5 {{UUID:[I;12518,0,{n},1]{body}}}', expect_result=1))
+
+    def reads():
+        for n, (kind, _, body, block) in enumerate(subjects, 1):
+            entity = f'000030e6-0000-0000-0000-{n:04x}00000001'
+            ops.append(cmd(f'/execute if entity {entity}'))
+            keys = (['Fire'] + (['Health'] if kind == 'experience_orb' else [])
+                    + (['Pos[0]'] if 'Motion:[1.5d' in body else []) + (['Pos[1]'] if 'Motion' in body else [])
+                    + (['TicksFrozen'] if 'TicksFrozen' in body else [])
+                    + (['fall_distance'] if 'fall_distance' in body else []))
+            for key in keys:
+                ops.append(cmd(f'/execute as {entity} run data get entity @s {key}'))
+            if block in ('powder_snow', 'powder_snow_lava_later'):
+                x, z = where[n]
+                ops.append(cmd(f'/execute if block {x} {y0} {z} minecraft:powder_snow'))
+
+    reads()
+    for tick in range(2):
+        if tick == 1:
+            # After one tick: the later blocks, with mob_griefing off so the burning cart leaves the powder snow.
+            ops.extend(setup('/gamerule mob_griefing false'))
+            for n, (_, _, _, block) in enumerate(subjects, 1):
+                if block == 'powder_snow_lava_later':
+                    x, z = where[n]
+                    ops.append(cmd(f'/setblock {x} {y0} {z} minecraft:powder_snow', expect_result=1))
+                    ops.append(cmd(f'/setblock {x + 1} {y0} {z} minecraft:lava', expect_result=1))
+        ops.append({'op': 'tick', 'n': 1})
+        reads()
+    return ops + setup('/gamerule mob_griefing true',
+                       f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=32]',
+                       f'/fill {x0} {y0} {z0} {x0 + 15} {y0} {z0 + 31} air',
+                       f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 31} air',
+                       f'/forceload remove {x0} {z0} {x0 + 15} {z0 + 31}')
+
+
+def vehicle_rain():
+    """Entity.applyEffectsFromBlocks' clearFire in rain (isInRain) for boats and minecarts.
+
+    Rain set and 21 ticks let pass, so Level.isRaining holds (the rain level is above 0.2). Then an Invulnerable
+    boat and minecart saved burning (Fire:300s) under the open sky, and the same pair under a stone roof. One tick
+    puts the open-sky pair out and leaves the roofed pair burning. Read after summoning and after the tick: whether
+    each is still there and its Fire. The rain is cleared and let fade before the next group.
+    """
+    x0, y0, z0 = 4288, 300, 4224
+    chunk = [[x0 >> 4, z0 >> 4]]
+    subjects = [('oak_boat', False), ('minecart', False), ('oak_boat', True), ('minecart', True)]
+    ops = setup('/weather clear') + [
+        cmd(f'/forceload add {x0} {z0} {x0 + 15} {z0 + 15}', False), {'op': 'wait_chunks', 'chunks': chunk},
+        cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} stone', expect_result=256)]
+    ops += setup('/weather rain')
+    ops.append({'op': 'tick', 'n': 21})
+    for n, (kind, roofed) in enumerate(subjects, 1):
+        x, z = x0 + 3 * n, z0 + 4
+        if roofed:
+            ops.append(cmd(f'/setblock {x} {y0 + 2} {z} minecraft:stone', expect_result=1))
+        ops.append(cmd(f'/summon {kind} {x}.5 {y0}.0 {z}.5 {{UUID:[I;12519,0,{n},1],Invulnerable:1b,Fire:300s}}',
+                       expect_result=1))
+
+    def reads():
+        for n in range(1, len(subjects) + 1):
+            entity = f'000030e7-0000-0000-0000-{n:04x}00000001'
+            ops.append(cmd(f'/execute if entity {entity}'))
+            ops.append(cmd(f'/execute as {entity} run data get entity @s Fire'))
+
+    reads()
+    ops.append({'op': 'tick', 'n': 1})
+    reads()
+    ops += setup('/weather clear', f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=16]',
+                 f'/fill {x0} {y0} {z0} {x0 + 15} {y0 + 2} {z0 + 15} air',
+                 f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} air')
+    ops.append({'op': 'tick', 'n': 30})
+    return ops + setup(f'/forceload remove {x0} {z0} {x0 + 15} {z0 + 15}')
+
+
+def cart_fire_block():
+    """BaseFireBlock.entityInside for minecarts: CLEAR_FREEZE, FIRE_IGNITE (fireIgnite) and an inFire hurt.
+
+    Four minecarts summoned off any rail on a fire block on a stone floor: a plain one, one saved with a fire
+    cooldown (Fire:-5s, which fireIgnite counts up and applyEffectsFromBlocks keeps once it grew), an
+    Invulnerable one saved frozen (TicksFrozen:100), and one saved with Fire:0s, which fireIgnite lights at once.
+    Each tick runs two applyEffectsFromBlocks passes; the fire hurts (VehicleEntity.hurtServer: 10 each) break the
+    vulnerable carts. Read after summoning and after each of four ticks: whether each is still there, its Fire and
+    its TicksFrozen.
+    """
+    x0, y0, z0 = 4352, 300, 4224
+    chunk = [[x0 >> 4, z0 >> 4]]
+    nbt = ['', 'Fire:-5s', 'Invulnerable:1b,TicksFrozen:100', 'Fire:0s']
+    ops = [cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk},
+           {'op': 'settle', 'required_chunks': chunk},
+           cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} stone', expect_result=256)]
+    for n, extra in enumerate(nbt, 1):
+        x, z = x0 + 3 * n, z0 + 4
+        ops.append(cmd(f'/setblock {x} {y0} {z} minecraft:fire', expect_result=1))
+        tag = f'UUID:[I;12521,0,{n},1]' + (f',{extra}' if extra else '')
+        ops.append(cmd(f'/summon minecart {x}.5 {y0}.0 {z}.5 {{{tag}}}', expect_result=1))
+
+    def reads():
+        for n in range(1, len(nbt) + 1):
+            entity = f'000030e9-0000-0000-0000-{n:04x}00000001'
+            ops.append(cmd(f'/execute if entity {entity}'))
+            ops.append(cmd(f'/execute as {entity} run data get entity @s Fire'))
+            ops.append(cmd(f'/execute as {entity} run data get entity @s TicksFrozen'))
+
+    reads()
+    for _ in range(4):
+        ops.append({'op': 'tick', 'n': 1})
+        reads()
+    return ops + setup(f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=16]',
+                       f'/fill {x0} {y0} {z0} {x0 + 15} {y0} {z0 + 15} air',
+                       f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} air',
+                       f'/forceload remove {x0} {z0}')
+
+
+def tnt_cart_lava_fuse():
+    """MinecartTNT.tick counts the fuse down after super.tick(), whose block passes primed it (#7643).
+
+    A plain TNT minecart in a filled lava cauldron and one in lava fluid, each on a stone floor, summoned with no
+    NBT after the randoms are synchronised. The first lavaHurt of a pass destroys a TNT cart
+    (MinecartTNT.shouldSourceDestroy), and MinecartTNT.destroy primes the fuse with two nextInt(20) from the cart's
+    own random, which Entity.<init> has already drawn the cart's UUID from. The fuse is read after summoning and
+    after each of three ticks.
+    """
+    x0, y0, z0 = 4224, 300, 4224
+    carts = [(x0 + 3, 'lava_cauldron'), (x0 + 6, 'lava')]
+    sel = [f'@e[type=tnt_minecart,x={x}.5,y={y0},z={z0 + 2}.5,distance=..2,limit=1]' for x, _ in carts]
+    ops = [cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': [[x0 >> 4, z0 >> 4]]},
+           cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} stone', expect_result=256)]
+    ops += [cmd(f'/setblock {x} {y0} {z0 + 2} minecraft:{block}', expect_result=1) for x, block in carts]
+    ops.append({'op': 'sync_randoms', 'uniquifier': 7528, 'entity_id': 7528000, 'level_seed': 7528})
+    ops += [cmd(f'/summon tnt_minecart {x}.5 {y0}.25 {z0 + 2}.5', expect_result=1) for x, _ in carts]
+    ops += [cmd(f'/execute as {s} run data get entity @s fuse') for s in sel]
+    for _ in range(3):
+        ops.append({'op': 'tick', 'n': 1})
+        ops += [cmd(f'/execute as {s} run data get entity @s fuse') for s in sel]
+    return ops + setup(f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=16]',
+                       f'/fill {x0} {y0} {z0} {x0 + 15} {y0} {z0 + 15} air',
+                       f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} air',
+                       f'/forceload remove {x0} {z0}')
+
+
+def cart_tripwire_lava():
+    """OldMinecartBehavior.comeOffTrack's move: checkInsideBlocks runs a tripwire's entityInside before
+    applyAndClear's lava breaks the cart (#7797).
+
+    A minecart summoned on a stone floor, off any rail, one block east of a lava source and a tripwire side by side,
+    moving west at 0.4, then given 1 damage with /damage (VehicleEntity.hurtServer: 10). Only its move reaches
+    the two blocks. Its tick takes 1 back, and the move's applyEffectsFromBlocks presses the tripwire, then meets
+    the lava (40), which breaks the cart there, so the tick's own pass never runs. Read after summoning and after
+    one tick: whether the cart is still there and whether the tripwire is powered.
+    """
+    x0, y0, z0 = 4320, 300, 4224
+    x, z = x0 + 4, z0 + 4
+    cart = '000030e8-0000-0000-0000-000100000001'
+    ops = [cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': [[x0 >> 4, z0 >> 4]]},
+           {'op': 'settle', 'required_chunks': [[x0 >> 4, z0 >> 4]]},
+           cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} stone', expect_result=256),
+           cmd(f'/setblock {x} {y0} {z} minecraft:lava', expect_result=1),
+           cmd(f'/setblock {x} {y0} {z + 1} minecraft:tripwire', expect_result=1),
+           cmd(f'/summon minecart {x + 1}.5 {y0} {z + 1}.0 {{UUID:[I;12520,0,1,1],Motion:[-0.4d,0.0d,0.0d]}}',
+               expect_result=1),
+           cmd(f'/damage {cart} 1'),
+           cmd(f'/execute if entity {cart}'),
+           cmd(f'/execute if block {x} {y0} {z + 1} minecraft:tripwire[powered=true]'),
+           {'op': 'tick', 'n': 1},
+           cmd(f'/execute if entity {cart}'),
+           cmd(f'/execute if block {x} {y0} {z + 1} minecraft:tripwire[powered=true]')]
+    return ops + setup(f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=16]',
+                       f'/fill {x0} {y0} {z0} {x0 + 15} {y0} {z0 + 15} air',
                        f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} air',
                        f'/forceload remove {x0} {z0}')
 
@@ -9539,6 +9840,7 @@ def groups():
         ('item equipment slot access', item_equipment_slot_access()),
         ('experience level boundaries', experience_level_boundaries()),
         ('blocks and border', world_blocks()),
+        ('random tick kernel', random_tick_kernel()),
         ('setblock destroy air', setblock_destroy_air()),
         ('block predicate NBT', block_predicate_nbt()),
         ('forceload query order', forceload_query_order()),
@@ -9711,6 +10013,11 @@ def groups():
         ('rocket fall distance', rocket_fall_distance()),
         ('vehicle ground and fall', vehicle_ground_and_fall()),
         ('vehicle saved ground and fall', vehicle_saved_ground_and_fall()),
+        ('lava cauldron entity contacts', lava_cauldron_entity_contacts()),
+        ('vehicle rain', vehicle_rain()),
+        ('cart fire block', cart_fire_block()),
+        ('tnt cart lava fuse', tnt_cart_lava_fuse()),
+        ('cart tripwire lava', cart_tripwire_lava()),
         ('ravager saved movement speed', ravager_saved_movement_speed()),
         (STAND_LIVING_GROUP, armor_stand_living_counters()),
         ('summon custom name replies', summon_custom_name_replies()),

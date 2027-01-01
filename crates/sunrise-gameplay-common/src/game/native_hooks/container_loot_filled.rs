@@ -1,6 +1,5 @@
 use super::*;
 use crate::game::container_loot_level::LootTarget;
-use sunrise_world::loot::LootStack;
 
 // Admission preserves the list's counts through every listener. Only placement
 // trims them; reuse ordinary validation to obtain the effective maximum.
@@ -20,16 +19,17 @@ fn trim_placement_stacks(drops: &mut [ItemStack], items: &sunrise_items::items::
 pub trait ContainerLootFilledGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     fn container_fill_hook(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         table: &str,
         target: LootTarget,
         origin: [f64; 3],
         player: Option<mod_api::PlayerRef>,
-        drops: &mut Vec<LootStack>,
+        drops: &mut Vec<ItemStack>,
     ) {
         if !mod_api::__private::listened(mod_api::HookId::ContainerLootFilled) {
             return;
         }
-        self.with_level(|_, level, _| {
+        self.with_level(lp, |_, level, _| {
             level.container_fill_hook(table, target, origin, player, drops)
         });
     }
@@ -53,7 +53,7 @@ impl GameLevel<'_> {
         target: LootTarget,
         origin: [f64; 3],
         player: Option<mod_api::PlayerRef>,
-        drops: &mut Vec<LootStack>,
+        drops: &mut Vec<ItemStack>,
     ) {
         if !self.native_authoritative
             || !mod_api::__private::listened(mod_api::HookId::ContainerLootFilled)
@@ -76,49 +76,10 @@ impl GameLevel<'_> {
                 },
                 opener: player.map(|p| p.uuid()),
             });
-        let mut stacks: Vec<_> = drops
-            .iter()
-            .map(sunrise_sim::structure_blocks::loot_item_with_components)
-            .collect();
-        let original = stacks.clone();
-        self.native_container_loot_filled(&context, &mut stacks);
-        if stacks != original {
-            trim_placement_stacks(&mut stacks, self.items);
-            *drops = stacks
-                .into_iter()
-                .map(|stack| {
-                    let mut loot = LootStack {
-                        item: stack.item.to_string(),
-                        count: 0,
-                        damage: stack.damage.min(i32::MAX as u32) as i32,
-                        enchantments: Vec::new(),
-                        potion: None,
-                        map: false,
-                        exploration: None,
-                        ominous_amplifier: None,
-                        stew_effects: Vec::new(),
-                        names: Vec::new(),
-                        components: Vec::new(),
-                    };
-                    loot.count = stack.count as i32;
-                    if let Some(sunrise_core::nbt::Tag::Compound(patch)) =
-                        sunrise_items::item_data::component_snapshot(&stack)
-                    {
-                        loot.components = patch
-                            .into_iter()
-                            .map(|(id, tag)| {
-                                let id = id.to_string_lossy();
-                                if let Some(removed) = id.strip_prefix('!') {
-                                    (removed.to_owned(), None)
-                                } else {
-                                    (id, Some(tag))
-                                }
-                            })
-                            .collect();
-                    }
-                    loot
-                })
-                .collect();
+        let original = drops.clone();
+        self.native_container_loot_filled(&context, drops);
+        if *drops != original {
+            trim_placement_stacks(drops, self.items);
         }
     }
 }

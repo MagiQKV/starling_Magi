@@ -40,10 +40,12 @@ pub(crate) mod tests {
             let (mut game, _) = game_with_player(&mut resources, &root);
             let mut crossbow = ItemStack::new(CROSSBOW, 1);
             crossbow.data_mut().charged = vec![ItemStack::new(ARROW, 1)];
-            *game.held_mut() = Some(crossbow.clone());
-            game.shoot_crossbow();
-            assert_eq!(game.held(), Some(&crossbow));
-            assert!(game.entities.projectiles.is_empty());
+            game.with_turn(|game, lp| {
+                *game.held_mut(&mut lp.common) = Some(crossbow.clone());
+                game.shoot_crossbow(lp);
+                assert_eq!(game.held(&lp.common), Some(&crossbow));
+                assert_eq!(lp.common.lv.bodies.projectiles.iter().len(), 0);
+            });
         });
     }
 
@@ -60,25 +62,38 @@ pub(crate) mod tests {
         let (mut game, _) = game_with_player(&mut resources, &root);
         // Shoots a crossbow with `enchantments` and one arrow loaded per shot,
         // and returns how long each new arrow burns for.
-        let mut shoot = |enchantments: &[&str], shots: usize| -> Vec<i32> {
-            let mut crossbow = ItemStack::new(CROSSBOW, 1);
-            for id in enchantments {
-                crossbow.enchant(id, 1);
-            }
-            crossbow.data_mut().charged = vec![ItemStack::new(ARROW, 1); shots];
-            *game.held_mut() = Some(crossbow);
-            let before = game.entities.projectiles.len();
-            game.shoot_crossbow();
-            game.entities.projectiles[before..]
-                .iter()
-                .map(|p| p.arrow.as_ref().expect("an arrow").fire_ticks)
-                .collect()
-        };
-        assert_eq!(shoot(&[], 1), vec![0]);
-        assert_eq!(shoot(&["minecraft:flame"], 1), vec![2000]);
-        assert_eq!(
-            shoot(&["minecraft:flame", "minecraft:multishot"], 3),
-            vec![2000; 3]
-        );
+        game.with_turn(|game, lp| {
+            let mut shoot = |enchantments: &[&str], shots: usize| -> Vec<i32> {
+                let mut crossbow = ItemStack::new(CROSSBOW, 1);
+                for id in enchantments {
+                    crossbow.enchant(id, 1);
+                }
+                crossbow.data_mut().charged = vec![ItemStack::new(ARROW, 1); shots];
+                *game.held_mut(&mut lp.common) = Some(crossbow);
+                let before: Vec<sunrise_sim::store::key::EntityKey> = lp
+                    .common
+                    .lv
+                    .bodies
+                    .projectiles
+                    .iter()
+                    .map(|(key, _)| key)
+                    .collect();
+                game.shoot_crossbow(lp);
+                lp.common
+                    .lv
+                    .bodies
+                    .projectiles
+                    .iter()
+                    .filter(|(key, _)| !before.contains(key))
+                    .map(|(_, p)| p.arrow.as_ref().expect("an arrow").fire_ticks)
+                    .collect()
+            };
+            assert_eq!(shoot(&[], 1), vec![0]);
+            assert_eq!(shoot(&["minecraft:flame"], 1), vec![2000]);
+            assert_eq!(
+                shoot(&["minecraft:flame", "minecraft:multishot"], 3),
+                vec![2000; 3]
+            );
+        });
     }
 }

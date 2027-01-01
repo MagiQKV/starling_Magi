@@ -10,15 +10,15 @@ use sunrise_client::{
 };
 #[cfg(test)]
 use sunrise_core::geometry::Aabb;
-use sunrise_core::{geometry::Vec3, random::LegacyRandom};
+use sunrise_core::geometry::Vec3;
 use sunrise_game_data::text::Text;
-use sunrise_gameplay_common::game::potions_common::{PotionState, ThrownPotion};
 use sunrise_items::items::ItemStack;
 #[cfg(test)]
 use sunrise_level::effects::EffectInstance;
 use sunrise_level::effects::PlayerEffects;
 #[cfg(test)]
 use sunrise_sim::mobs::Who;
+use sunrise_sim::projectiles::ProjectileKind;
 
 /// The player (not one of `skip`, the thrower and who rides with them before
 /// it has left them) whose box, grown by `margin` (`ProjectileUtil.computeMargin`),
@@ -65,58 +65,59 @@ impl crate::game::ClientGame<'_> {
     /// `MobEffectInstance.tickClient`): they count down and blend, and the
     /// server removes them. Their modifiers and flags move the predicted
     /// player.
-    pub fn tick_client_effects(&mut self) {
+    pub fn tick_client_effects(&mut self, lp: &mut crate::game::ClientTurn) {
         client_tick_effects(
-            &mut self.common.potions.effects,
+            &mut lp.common.pl.potion_effects,
             &mut self.client.darkness_blend,
         );
-        self.apply_effect_status();
+        self.apply_effect_status(lp);
     }
-    #[inline(always)]
-    fn with_lifted_remote_thrown(&mut self, work: impl FnOnce(&mut Self, &mut Vec<ThrownPotion>)) {
-        let mut thrown = std::mem::take(&mut self.common.potions.thrown);
-        work(self, &mut thrown);
-        self.common.potions.thrown = thrown;
-    }
-    /// `ThrowableProjectile.tick` on a server's client: it falls and moves
-    /// by itself between the server's updates and stops at a block; only
-    /// the server breaks it.
-    pub fn step_remote_thrown(&mut self) {
-        self.with_lifted_remote_thrown(|game, thrown| {
-            for t in thrown {
-                t.previous = t.position;
-                t.age += 1;
-                game.common.thrown_potion_motion(t);
-                let next = Vec3::new(
-                    t.position.x + t.velocity.x,
-                    t.position.y + t.velocity.y,
-                    t.position.z + t.velocity.z,
-                );
-                let state = game.common.world.block(
-                    next.x.floor() as i32,
-                    next.y.floor() as i32,
-                    next.z.floor() as i32,
-                );
-                if game.common.res.facts().get(state).full_collision {
-                    t.velocity = Vec3::ZERO;
-                } else {
-                    t.position = next;
-                }
-            }
-        });
+    /// The thrown potions in the level (`ProjectileKind::Potion` replicas), as the client draws them.
+    fn thrown_potion_views(&self, lp: &crate::game::ClientTurn) -> Vec<ThrownPotionView> {
+        let replicas = self.client.replica_store.view();
+        lp.common
+            .lv
+            .bodies
+            .projectiles
+            .iter()
+            .filter_map(|(key, p)| {
+                let stack = match &p.kind {
+                    ProjectileKind::Potion(stack, _) => (**stack).clone(),
+                    ProjectileKind::ExperienceBottle => {
+                        ItemStack::new("minecraft:experience_bottle", 1)
+                    }
+                    _ => return None,
+                };
+                let base = replicas.base(key)?;
+                let position = base.position();
+                let previous = self
+                    .client
+                    .replicas
+                    .live_pose(key)
+                    .map_or(position, |pose| pose.old_pos);
+                Some(ThrownPotionView {
+                    id: base.id.get(),
+                    age: p.age,
+                    previous,
+                    position,
+                    stack,
+                })
+            })
+            .collect()
     }
     /// `ThrownItemRenderer` for thrown splash and lingering potions and
     /// experience bottles: the item (GROUND) facing the camera at scale 1,
     /// lit at the light probe (the eye, 0.85 of the 0.25 height).
     pub(in crate::game::client_side) fn thrown_potion_geometry(
         &self,
+        lp: &mut crate::game::ClientTurn,
         camera: glam::DVec3,
         alpha: f64,
         out: &mut Vec<Vertex>,
     ) {
-        let orientation = glam::Mat4::from_quat(self.camera_orientation());
-        for t in &self.common.potions.thrown {
-            if self.hides_as_camera(t.id) {
+        let orientation = glam::Mat4::from_quat(self.camera_orientation(lp));
+        for t in self.thrown_potion_views(lp) {
+            if self.hides_as_camera(lp, t.id) {
                 continue;
             }
             let previous = glam::DVec3::new(t.previous.x, t.previous.y, t.previous.z);
@@ -139,7 +140,7 @@ impl crate::game::ClientGame<'_> {
                 continue;
             }
             let p = previous.lerp(position, alpha);
-            self.run_stock_render_state_modifiers(&t.stack.item, t.id, || {
+            self.run_stock_render_state_modifiers(lp, &t.stack.item, t.id, || {
                 let partial = alpha as f32;
                 super::native_render_state_modifiers::basic_entity_render_state(
                     t.id,
@@ -155,12 +156,12 @@ impl crate::game::ClientGame<'_> {
             });
             let mut owner = owner_at(p.to_array(), 0.0, &t.stack.item);
             owner.entity_id = (t.id != 0).then_some(t.id);
-            let state = self.resolve_item(&t.stack, DisplayContext::Ground, Some(&owner), 0);
+            let state = self.resolve_item(lp, &t.stack, DisplayContext::Ground, Some(&owner), 0);
             if state.is_empty() {
                 continue;
             }
             let pose = glam::Mat4::from_translation((p - camera).as_vec3()) * orientation;
-            let light = self.common.world.light(
+            let light = lp.common.lv.world.light(
                 p.x.floor() as i32,
                 (p.y + 0.2125).floor() as i32,
                 p.z.floor() as i32,
@@ -173,7 +174,7 @@ impl crate::game::ClientGame<'_> {
                 sunrise_gameplay_common::game::MOTION_OBJECT | u64::from(t.id)
             };
             self.mark_motion(out.len(), motion);
-            self.submit_item_world(&state, pose, vertex_light(light), out);
+            self.submit_item_world(lp, &state, pose, vertex_light(light), out);
         }
         self.mark_motion(out.len(), 0);
     }
@@ -182,15 +183,16 @@ impl crate::game::ClientGame<'_> {
     /// (32 or more pixels right of the screen).
     pub(in crate::game::client_side) fn screen_shows_active_effects(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &HudBatch,
     ) -> bool {
         let (ox, image_width) = match self.client.screen {
             Screen::Inventory
-                if self.common.container.is_none()
-                    && self.common.craft_size == 2
+                if lp.common.pl.container.is_none()
+                    && lp.common.pl.craft_size == 2
                     && !self.mount_active() =>
             {
-                (self.inventory_origin(batch).0, 176)
+                (self.inventory_origin(lp, batch).0, 176)
             }
             Screen::Creative => (
                 Self::creative_origin(batch).0,
@@ -202,14 +204,20 @@ impl crate::game::ClientGame<'_> {
     }
     /// `Hud.extractEffects`: icons top-right, beneficial row then harmful row;
     /// every screen but the inventories keeps them.
-    pub(in crate::game::client_side) fn draw_effect_icons(&self, batch: &mut HudBatch) {
-        if self.common.potions.effects.list.is_empty() || self.screen_shows_active_effects(batch) {
+    pub(in crate::game::client_side) fn draw_effect_icons(
+        &self,
+        lp: &crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
+        if lp.common.pl.potion_effects.list.is_empty()
+            || self.screen_shows_active_effects(lp, batch)
+        {
             return;
         }
-        let icons: Vec<hud_overlays::EffectIcon> = self
+        let icons: Vec<hud_overlays::EffectIcon> = lp
             .common
-            .potions
-            .effects
+            .pl
+            .potion_effects
             .list
             .iter()
             .map(hud_overlays::EffectIcon::from)
@@ -223,6 +231,7 @@ impl crate::game::ClientGame<'_> {
     /// panels out once a frame, and its answer is kept in the build.
     pub(in crate::game::client_side) fn draw_inventory_effects(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         origin: (f32, f32),
         image_width: i32,
@@ -232,43 +241,58 @@ impl crate::game::ClientGame<'_> {
             || inventory_effects::EffectsLayout::vanilla(space.available()),
             |layout| layout.effects_layout,
         );
-        let panels = self.effect_panels(&space, &layout);
+        let panels = self.effect_panels(lp, &space, &layout);
         let hovered = inventory_effects::paint(
             batch,
             &self.client.gui.atlas,
             &panels,
             [self.client.cursor.0 as i32, self.client.cursor.1 as i32],
         )?;
-        Some(self.effect_tooltip(batch, hovered))
+        Some(self.effect_tooltip(lp, batch, hovered))
     }
     /// A hovered panel's tooltip lines, after `GatherEffectScreenTooltipsEvent`
     /// (fired only while a mod listens).
     pub(in crate::game::client_side) fn effect_tooltip(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &HudBatch,
         hovered: inventory_effects::HoveredEffectPanel<'_, '_>,
     ) -> Vec<(Text, u32)> {
         let panel = hovered.panel;
         let mut lines = inventory_effects::tooltip(hovered);
         if mod_api::__private::listened(mod_api::HookId::GatherEffectScreenTooltips) {
-            let view = self.screen_view(batch, self.client.screen);
+            let view = self.screen_view(lp, batch, self.client.screen);
             let effect =
                 sunrise_gameplay_common::game::native_living_body::active_effect(panel.effect);
-            self.native_gather_effect_screen_tooltips(&view, &effect, &mut lines);
+            self.native_gather_effect_screen_tooltips(lp, &view, &effect, &mut lines);
         }
         lines
     }
     /// The rectangle `draw_inventory_effects` covers, none with no effects
     /// or too little room right of the window, laid out as `layout` says.
+    #[allow(dead_code)]
     pub(in crate::game::client_side) fn inventory_effects_rect(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &HudBatch,
         origin: [f32; 2],
         image_width: f32,
         layout: &inventory_effects::EffectsLayout,
     ) -> Option<[f32; 4]> {
-        let space = Self::effects_space(batch, origin, image_width);
-        let panels = self.effect_panels(&space, layout);
+        self.inventory_effects_rect_in(lp, batch.size(), origin, image_width, layout)
+    }
+
+    #[inline(always)]
+    pub(in crate::game::client_side) fn inventory_effects_rect_in(
+        &self,
+        lp: &crate::game::ClientTurn,
+        gui: (f32, f32),
+        origin: [f32; 2],
+        image_width: f32,
+        layout: &inventory_effects::EffectsLayout,
+    ) -> Option<[f32; 4]> {
+        let space = Self::effects_space_in(gui, origin, image_width);
+        let panels = self.effect_panels(lp, &space, layout);
         let first = panels.first()?;
         let width = panels.iter().map(|p| p.width).max()?;
         let height = (panels.len() as i32 - 1) * first.spacing + 32;
@@ -281,21 +305,31 @@ impl crate::game::ClientGame<'_> {
         origin: [f32; 2],
         image_width: f32,
     ) -> inventory_effects::EffectsSpace {
+        Self::effects_space_in(batch.size(), origin, image_width)
+    }
+
+    #[inline(always)]
+    pub(in crate::game::client_side) fn effects_space_in(
+        gui: (f32, f32),
+        origin: [f32; 2],
+        image_width: f32,
+    ) -> inventory_effects::EffectsSpace {
         inventory_effects::EffectsSpace {
-            screen_width: batch.width as i32,
+            screen_width: gui.0 as i32,
             origin: [origin[0] as i32, origin[1] as i32],
             image_width: image_width as i32,
         }
     }
-    pub(in crate::game::client_side) fn effect_panels(
+    pub(in crate::game::client_side) fn effect_panels<'a>(
         &self,
+        lp: &'a crate::game::ClientTurn,
         space: &inventory_effects::EffectsSpace,
         layout: &inventory_effects::EffectsLayout,
-    ) -> Vec<inventory_effects::EffectPanel<'_>> {
+    ) -> Vec<inventory_effects::EffectPanel<'a>> {
         inventory_effects::panels(
             space,
             layout,
-            &self.common.potions.effects.list,
+            &lp.common.pl.potion_effects.list,
             self.common.clock.rate(),
             &|key| self.common.pack.names.display_get(key),
             &|text| self.client.gui.atlas.font.width(text).ceil() as i32,
@@ -309,11 +343,12 @@ impl crate::game::ClientGame<'_> {
     /// and the second build reuses the first one's answer.
     pub(in crate::game::client_side) fn inventory_effects_layout(
         &self,
+        lp: &crate::game::ClientTurn,
         space: &inventory_effects::EffectsSpace,
         rect: [f32; 4],
     ) -> inventory_effects::EffectsLayout {
         let mut layout = inventory_effects::EffectsLayout::vanilla(space.available());
-        if self.common.potions.effects.list.is_empty()
+        if lp.common.pl.potion_effects.list.is_empty()
             || space.available() < 32
             || !mod_api::__private::listened(mod_api::HookId::ScreenRenderInventoryMobEffects)
         {
@@ -327,11 +362,14 @@ impl crate::game::ClientGame<'_> {
             return answer;
         }
         // Asked while the screen is laid out: nothing is drawn beside it yet.
-        let view = super::screen_backgrounds::without_regions(
-            &self.screen_view_at(self.client.screen, rect),
-        );
+        let view = super::screen_backgrounds::without_regions(&self.screen_view_at(
+            lp,
+            self.client.screen,
+            rect,
+        ));
         let mut canceled = false;
         self.native_screen_render_inventory_mob_effects(
+            lp,
             &view,
             space.available(),
             &mut layout.compact,
@@ -347,10 +385,13 @@ impl crate::game::ClientGame<'_> {
         );
         layout
     }
-    pub(in crate::game::client_side) fn effects_json(&self) -> serde_json::Value {
+    pub(in crate::game::client_side) fn effects_json(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> serde_json::Value {
         serde_json::json!({
-            "active": self.potions.effects.list.iter().map(|e| serde_json::json!({ "id": e.id, "duration": e.duration, "amplifier": e.amplifier })).collect::<Vec<_>>(),
-            "thrown": self.potions.thrown.iter().map(|t| [t.position.x, t.position.y, t.position.z]).collect::<Vec<_>>(),
+            "active": lp.common.pl.potion_effects.list.iter().map(|e| serde_json::json!({ "id": e.id, "duration": e.duration, "amplifier": e.amplifier })).collect::<Vec<_>>(),
+            "thrown": self.thrown_potion_views(lp).iter().map(|t| [t.position.x, t.position.y, t.position.z]).collect::<Vec<_>>(),
         })
     }
 }
@@ -369,60 +410,14 @@ pub(in crate::game::client_side) fn client_tick_effects(
     *darkness = super::sculk::darkness_blend_tick(effects, *darkness);
 }
 
-/// `handleAddEntity` for a thrown potion or bottle on a server's client:
-/// drawn where the server says (its item comes in its entity data).
-pub fn add_remote_thrown(potions: &mut PotionState, id: u32, kind: &str, at: Vec3, velocity: Vec3) {
-    potions.thrown.retain(|t| t.id != id);
-    let item = match kind {
-        "minecraft:lingering_potion" | "minecraft:experience_bottle" => kind,
-        _ => "minecraft:splash_potion",
-    };
-    potions.thrown.push(ThrownPotion {
-        id,
-        stack: ItemStack::new(item, 1),
-        previous: at,
-        position: at,
-        velocity,
-        age: 0,
-        owner: None,
-        thrower: None,
-        guest: None,
-        left_owner: false,
-        last_deflected_by: None,
-        random: LegacyRandom::new(i64::from(id)),
-    });
-}
-
-/// ThrowableItemProjectile.DATA_ITEM_STACK: the potion it shows.
-pub(in crate::game) fn remote_thrown_item(potions: &mut PotionState, id: u32, stack: ItemStack) {
-    if let Some(t) = potions.thrown.iter_mut().find(|t| t.id == id) {
-        t.stack = stack;
-    }
-}
-
-pub(in crate::game) fn move_remote_thrown(potions: &mut PotionState, id: u32, at: Vec3) -> bool {
-    let Some(t) = potions.thrown.iter_mut().find(|t| t.id == id) else {
-        return false;
-    };
-    t.position = at;
-    true
-}
-
-/// `handleSetEntityMotion` for a thrown potion. False when `id` isn't one.
-pub(in crate::game) fn remote_thrown_motion(
-    potions: &mut PotionState,
+/// A thrown potion as the client draws it: its wire id, age, positions and stack.
+#[cfg(feature = "client")]
+struct ThrownPotionView {
     id: u32,
-    velocity: Vec3,
-) -> bool {
-    let Some(t) = potions.thrown.iter_mut().find(|t| t.id == id) else {
-        return false;
-    };
-    t.velocity = velocity;
-    true
-}
-
-pub(in crate::game) fn remove_remote_thrown(potions: &mut PotionState, id: u32) {
-    potions.thrown.retain(|t| t.id != id);
+    age: u32,
+    previous: Vec3,
+    position: Vec3,
+    stack: ItemStack,
 }
 
 use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
@@ -614,148 +609,168 @@ pub(in crate::game) mod tests {
             }
         }
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            for (screen, screen_id, image_width) in [
-                (Screen::Inventory, "inventory", 176),
-                (Screen::Creative, "creative", 195),
-            ] {
-                game.client.screen = screen;
-                // Fixed panel position; right-side room selects wide or compact.
-                // The longer effect name also clips in the smallest wide layout.
-                for case in [
-                    Case {
-                        room: 200,
-                        id: "speed",
-                        name: "Speed II",
-                        default_tooltip: false,
-                    },
-                    Case {
-                        room: 100,
-                        id: "speed",
-                        name: "Speed II",
-                        default_tooltip: true,
-                    },
-                    Case {
-                        room: 120,
-                        id: "fire_resistance",
-                        name: "Fire Resistance II",
-                        default_tooltip: true,
-                    },
+            game.with_here(|game, lp| {
+                for (screen, screen_id, image_width) in [
+                    (Screen::Inventory, "inventory", 176),
+                    (Screen::Creative, "creative", 195),
                 ] {
-                    game.potions.effects.list = vec![EffectInstance::new(case.id, 450, 1)];
-                    let left = 102 + image_width;
-                    let origin = (100.0, 50.0);
-                    let mut batch = HudBatch::scratch([(left + case.room) as u32, 480]);
-                    game.client.cursor = ((left + 7) as f32, 57.0);
-                    let vanilla = if case.default_tooltip {
-                        vec![
-                            (case.name.to_owned(), u32::MAX),
-                            ("00:22".to_owned(), u32::MAX),
-                        ]
-                    } else {
-                        Vec::new()
-                    };
-                    let lines = game
-                        .draw_inventory_effects(&mut batch, origin, image_width)
-                        .unwrap();
-                    assert_eq!(
-                        lines
-                            .iter()
-                            .map(|(text, color)| (text.plain(), *color))
-                            .collect::<Vec<_>>(),
-                        vanilla
-                    );
-                    // The existing shared renderer draws nothing for an unchanged
-                    // empty list, without running other tooltip hooks.
-                    let painted = batch.vertices.len();
-                    game.draw_tooltip_lines(
-                        &mut batch,
-                        &lines,
-                        game.client.cursor.0,
-                        game.client.cursor.1,
-                    );
-                    assert_eq!(batch.vertices.len() > painted, case.default_tooltip);
-
-                    for suppress in [false, true] {
-                        let calls = Arc::new(AtomicUsize::new(0));
-                        let listener = Mod {
-                            screen: screen_id,
-                            case,
-                            suppress,
-                            calls: calls.clone(),
+                    game.client.screen = screen;
+                    // Fixed panel position; right-side room selects wide or compact.
+                    // The longer effect name also clips in the smallest wide layout.
+                    for case in [
+                        Case {
+                            room: 200,
+                            id: "speed",
+                            name: "Speed II",
+                            default_tooltip: false,
+                        },
+                        Case {
+                            room: 100,
+                            id: "speed",
+                            name: "Speed II",
+                            default_tooltip: true,
+                        },
+                        Case {
+                            room: 120,
+                            id: "fire_resistance",
+                            name: "Fire Resistance II",
+                            default_tooltip: true,
+                        },
+                    ] {
+                        lp.common.pl.potion_effects.list =
+                            vec![EffectInstance::new(case.id, 450, 1)];
+                        let left = 102 + image_width;
+                        let origin = (100.0, 50.0);
+                        let mut batch = HudBatch::scratch([(left + case.room) as u32, 480]);
+                        game.client.cursor = ((left + 7) as f32, 57.0);
+                        let vanilla = if case.default_tooltip {
+                            vec![
+                                (case.name.to_owned(), u32::MAX),
+                                ("00:22".to_owned(), u32::MAX),
+                            ]
+                        } else {
+                            Vec::new()
                         };
-                        let mods: Mods =
-                            vec![ModEntry::new("effect-tips", Box::new(listener.clone()))].into();
-                        mod_platform::testing::with_mods(mods, || {
-                            let lines = game
-                                .draw_inventory_effects(&mut batch, origin, image_width)
-                                .unwrap();
-                            let plain: Vec<_> = lines
+                        let lines = game
+                            .draw_inventory_effects(lp, &mut batch, origin, image_width)
+                            .unwrap();
+                        assert_eq!(
+                            lines
                                 .iter()
                                 .map(|(text, color)| (text.plain(), *color))
-                                .collect();
-                            let mut expected = vanilla.clone();
-                            if suppress {
-                                expected.clear();
-                            } else {
-                                expected.push(("Fast feet".to_owned(), 0xff55ffff));
-                            }
-                            assert_eq!(plain, expected);
-                            assert_eq!(calls.load(Ordering::Relaxed), 1);
-                            let painted = batch.vertices.len();
-                            game.draw_tooltip_lines(
-                                &mut batch,
-                                &lines,
-                                game.client.cursor.0,
-                                game.client.cursor.1,
-                            );
-                            assert_eq!(batch.vertices.len() > painted, !suppress);
+                                .collect::<Vec<_>>(),
+                            vanilla
+                        );
+                        // The existing shared renderer draws nothing for an unchanged
+                        // empty list, without running other tooltip hooks.
+                        let painted = batch.vertices.len();
+                        game.draw_tooltip_lines(
+                            lp,
+                            &mut batch,
+                            &lines,
+                            game.client.cursor.0,
+                            game.client.cursor.1,
+                        );
+                        assert_eq!(batch.vertices.len() > painted, case.default_tooltip);
 
-                            // A miss, a hidden layout and too little room must
-                            // never gather tooltips, even with a subscriber.
-                            game.client.cursor = (0.0, 0.0);
-                            assert!(
-                                game.draw_inventory_effects(&mut batch, origin, image_width)
-                                    .is_none()
-                            );
-                            game.client.cursor = ((left + 7) as f32, 57.0);
-                            let hidden: Mods = vec![
-                                ModEntry::new("effect-tips", Box::new(listener.clone())),
-                                ModEntry::new("hide-panels", Box::new(HidePanels)),
-                            ]
-                            .into();
-                            mod_platform::testing::with_mods(hidden, || {
-                                // Layout hooks run at screen construction, not painting.
-                                game.client.frames += 1;
-                                let space = crate::game::ClientGame::effects_space(
-                                    &batch,
-                                    [origin.0, origin.1],
-                                    image_width as f32,
+                        for suppress in [false, true] {
+                            let calls = Arc::new(AtomicUsize::new(0));
+                            let listener = Mod {
+                                screen: screen_id,
+                                case,
+                                suppress,
+                                calls: calls.clone(),
+                            };
+                            let mods: Mods =
+                                vec![ModEntry::new("effect-tips", Box::new(listener.clone()))]
+                                    .into();
+                            mod_platform::testing::with_mods(mods, || {
+                                let lines = game
+                                    .draw_inventory_effects(lp, &mut batch, origin, image_width)
+                                    .unwrap();
+                                let plain: Vec<_> = lines
+                                    .iter()
+                                    .map(|(text, color)| (text.plain(), *color))
+                                    .collect();
+                                let mut expected = vanilla.clone();
+                                if suppress {
+                                    expected.clear();
+                                } else {
+                                    expected.push(("Fast feet".to_owned(), 0xff55ffff));
+                                }
+                                assert_eq!(plain, expected);
+                                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                                let painted = batch.vertices.len();
+                                game.draw_tooltip_lines(
+                                    lp,
+                                    &mut batch,
+                                    &lines,
+                                    game.client.cursor.0,
+                                    game.client.cursor.1,
                                 );
-                                let layout = game.inventory_effects_layout(
-                                    &space,
-                                    [origin.0, origin.1, image_width as f32, 166.0],
-                                );
-                                let panels = game.effect_panels(&space, &layout);
+                                assert_eq!(batch.vertices.len() > painted, !suppress);
+
+                                // A miss, a hidden layout and too little room must
+                                // never gather tooltips, even with a subscriber.
+                                game.client.cursor = (0.0, 0.0);
                                 assert!(
-                                    inventory_effects::paint(
+                                    game.draw_inventory_effects(
+                                        lp,
                                         &mut batch,
-                                        &game.client.gui.atlas,
-                                        &panels,
-                                        [game.client.cursor.0 as i32, game.client.cursor.1 as i32],
+                                        origin,
+                                        image_width
                                     )
                                     .is_none()
                                 );
-                            });
-                            let mut narrow = HudBatch::scratch([(left + 31) as u32, 480]);
-                            assert!(
-                                game.draw_inventory_effects(&mut narrow, origin, image_width)
+                                game.client.cursor = ((left + 7) as f32, 57.0);
+                                let hidden: Mods = vec![
+                                    ModEntry::new("effect-tips", Box::new(listener.clone())),
+                                    ModEntry::new("hide-panels", Box::new(HidePanels)),
+                                ]
+                                .into();
+                                mod_platform::testing::with_mods(hidden, || {
+                                    // Layout hooks run at screen construction, not painting.
+                                    game.client.frames += 1;
+                                    let space = crate::game::ClientGame::effects_space(
+                                        &batch,
+                                        [origin.0, origin.1],
+                                        image_width as f32,
+                                    );
+                                    let layout = game.inventory_effects_layout(
+                                        lp,
+                                        &space,
+                                        [origin.0, origin.1, image_width as f32, 166.0],
+                                    );
+                                    let panels = game.effect_panels(lp, &space, &layout);
+                                    assert!(
+                                        inventory_effects::paint(
+                                            &mut batch,
+                                            &game.client.gui.atlas,
+                                            &panels,
+                                            [
+                                                game.client.cursor.0 as i32,
+                                                game.client.cursor.1 as i32
+                                            ],
+                                        )
+                                        .is_none()
+                                    );
+                                });
+                                let mut narrow = HudBatch::scratch([(left + 31) as u32, 480]);
+                                assert!(
+                                    game.draw_inventory_effects(
+                                        lp,
+                                        &mut narrow,
+                                        origin,
+                                        image_width
+                                    )
                                     .is_none()
-                            );
-                            assert_eq!(calls.load(Ordering::Relaxed), 1);
-                        });
+                                );
+                                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                            });
+                        }
                     }
                 }
-            }
+            })
         });
     }
 }

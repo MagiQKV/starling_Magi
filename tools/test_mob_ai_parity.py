@@ -555,6 +555,11 @@ def scenarios():
     add('zombie_spear_strength_villager', 200, [
         'mob minecraft:zombie 0.5 -60 0.5 0 365 persistent hand=iron_spear*1 effect=strength:1',
         'mob minecraft:villager 6.5 -60 0.5 90 366 persistent noai'], 'difficulty=1 time=18000')
+    # WitherBoss.checkDespawn: clears noActionTime without drawing nextInt(800) even when non-persistent and far from a player.
+    add('wither_far_no_despawn', 650, [
+        'player 40.5 -60 0.5',
+        'mob minecraft:wither 0.5 -58 0.5 0 42',
+    ], 'difficulty=2 time=18000')
 
     return s
 

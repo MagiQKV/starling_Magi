@@ -55,7 +55,7 @@ pub(in crate::game) fn expand(store: &DataStore, source: &Value) -> Result<Value
     fn resolve(
         store: &DataStore,
         source: &Value,
-        active: &mut BTreeSet<String>,
+        active: &mut BTreeSet<String>, // LOOKUP
     ) -> Result<Value, String> {
         if let Some(name) = source.as_str() {
             if let Some(tag) = name.strip_prefix('#') {
@@ -117,12 +117,13 @@ impl crate::game::ServerGame<'_> {
     /// Other valid context targets are absent in COMMAND_SLOT_SOURCE, never Player fallbacks.
     pub(in crate::game::server_side) fn slot_source_owner(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         container: &Owner,
         source: &Value,
     ) -> Option<Owner> {
         match source["source"].as_str().unwrap_or("container") {
             "container" => Some(container.clone()),
-            "this" => self.source_entity().map(Owner::Entity),
+            "this" => self.source_entity(lp).map(Owner::Entity),
             _ => None,
         }
     }

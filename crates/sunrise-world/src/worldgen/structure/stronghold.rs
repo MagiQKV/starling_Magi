@@ -23,7 +23,7 @@ pub fn ring_positions(
     distance: i32,
     spread: i32,
     count: i32,
-    preferred: &BTreeSet<BiomeId>,
+    preferred: &BTreeSet<BiomeId>, // LOOKUP
     biomes: &mut dyn FnMut(&[[i32; 3]]) -> Vec<BiomeId>,
 ) -> Vec<ChunkPos> {
     ring_searches(seed, distance, spread, count)
@@ -63,7 +63,7 @@ impl RingSearch {
     /// allowed one gives a random block of the square (two draws), not the reservoir search.
     pub fn find_fixed(
         &self,
-        preferred: &BTreeSet<BiomeId>,
+        preferred: &BTreeSet<BiomeId>, // LOOKUP
         biomes: &mut dyn FnMut(&[[i32; 3]]) -> Vec<BiomeId>,
     ) -> ChunkPos {
         let mut search = self.random.clone();
@@ -81,7 +81,7 @@ impl RingSearch {
     }
     pub fn find(
         &self,
-        preferred: &BTreeSet<BiomeId>,
+        preferred: &BTreeSet<BiomeId>, // LOOKUP
         biomes: &mut dyn FnMut(&[[i32; 3]]) -> Vec<BiomeId>,
     ) -> ChunkPos {
         let mut search = self.random.clone();

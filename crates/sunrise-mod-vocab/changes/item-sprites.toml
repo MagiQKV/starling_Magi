@@ -1,0 +1,3 @@
+ids = ["method:prelude::ClientRenderClientHost::item_sprites", "method:ClientReloadHost::item_sprites", "type:ItemSprites", "type:ItemSprite", "handle:ItemSprites::new", "handle:ItemSprite::new"]
+why = "#7179: a client mod reads the textures an item's default model draws with (ItemModelResolver on a default stack, in the GUI): each layer's sprite name and tint index in draw order, and its particle sprite, as block_sprites maps a block. A recipe viewer's colour search ranks items by those sprites' pixels."
+migrate = "Nothing to change: additive."

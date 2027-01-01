@@ -87,8 +87,9 @@ pub(in crate::game) fn vanilla_groups(case: &serde_json::Value) -> Groups {
 /// The same sprites, decoded from the quads a frame of the game drew.
 pub(in crate::game) fn drawn_groups(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
 ) -> Groups {
-    let batch = game.hud_layers(SIZE);
+    let batch = game.hud_layers(lp, SIZE);
     let rects: Vec<(&str, [f32; 4])> = GROUPS
         .iter()
         .flat_map(|(_, names)| names.iter())
@@ -139,35 +140,44 @@ pub(in crate::game) fn id(
 
 pub(in crate::game) fn spawn(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     entity: i32,
     kind: &str,
 ) {
     let kind = id(game, "minecraft:entity_type", kind);
-    game.handle_packet(C::AddEntity(play::AddEntity {
-        id: entity,
-        uuid: entity as u128 + 1000,
-        kind,
-        position: [10.0, 64.0, 12.0],
-        velocity: [0.0; 3],
-        pitch: 0,
-        yaw: 0,
-        head_yaw: 0,
-        data: 0,
-    }))
+    game.handle_packet(
+        lp,
+        C::AddEntity(play::AddEntity {
+            id: entity,
+            uuid: entity as u128 + 1000,
+            kind,
+            position: [10.0, 64.0, 12.0],
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        }),
+    )
     .unwrap();
 }
 
 pub(in crate::game) fn data(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     entity: i32,
     values: Vec<(u8, i32, Value)>,
 ) {
-    game.handle_packet(C::SetEntityData(play::SetEntityData { id: entity, values }))
-        .unwrap();
+    game.handle_packet(
+        lp,
+        C::SetEntityData(play::SetEntityData { id: entity, values }),
+    )
+    .unwrap();
 }
 
 pub(in crate::game) fn attributes(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     entity: i32,
     values: &[(&str, f64)],
 ) {
@@ -179,10 +189,10 @@ pub(in crate::game) fn attributes(
             modifiers: vec![],
         })
         .collect();
-    game.handle_packet(C::UpdateAttributes(play::UpdateAttributes {
-        id: entity,
-        values,
-    }))
+    game.handle_packet(
+        lp,
+        C::UpdateAttributes(play::UpdateAttributes { id: entity, values }),
+    )
     .unwrap();
 }
 
@@ -193,22 +203,27 @@ pub(in crate::game) fn num(v: &serde_json::Value, key: &str) -> f64 {
 /// A mount at `entity` carrying `rider`, with the health the case gives it.
 pub(in crate::game) fn mount(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     entity: i32,
     rider: i32,
     max: f64,
     health: f64,
 ) {
-    spawn(game, entity, "minecraft:horse");
-    attributes(game, entity, &[("minecraft:max_health", max)]);
+    spawn(game, lp, entity, "minecraft:horse");
+    attributes(game, lp, entity, &[("minecraft:max_health", max)]);
     data(
         game,
+        lp,
         entity,
         vec![(9, serializer::FLOAT, Value::Float(health as f32))],
     );
-    game.handle_packet(C::SetPassengers(play::SetPassengers {
-        vehicle: entity,
-        passengers: vec![rider],
-    }))
+    game.handle_packet(
+        lp,
+        C::SetPassengers(play::SetPassengers {
+            vehicle: entity,
+            passengers: vec![rider],
+        }),
+    )
     .unwrap();
 }
 
@@ -248,14 +263,16 @@ pub(in crate::game) fn run_hud_bars_follow_the_camera_player_like_26_3() {
             "{label}: the recording draws the experience bar"
         );
         with_client_game(|game| {
-            set_up(game, case);
-            let drawn = drawn_groups(game);
-            assert_eq!(
-                has_xp(&drawn),
-                has_xp(&expected),
-                "{label}: the HUD drew the experience bar"
-            );
-            assert_eq!(drawn, expected, "{label}: sprites drawn per layer");
+            game.with_here(|game, lp| {
+                set_up(game, lp, case);
+                let drawn = drawn_groups(game, lp);
+                assert_eq!(
+                    has_xp(&drawn),
+                    has_xp(&expected),
+                    "{label}: the HUD drew the experience bar"
+                );
+                assert_eq!(drawn, expected, "{label}: sprites drawn per layer");
+            });
         });
     }
     assert_eq!(cases, 11, "every recorded case ran");

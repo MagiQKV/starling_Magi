@@ -63,7 +63,7 @@ fn registry_probe(
     optimized: bool,
     out: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bundle: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> =
+    let bundle: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> = // LOOKUP
         serde_json::from_str(&std::fs::read_to_string(path)?)?;
     let registry = DensityRegistry::from_json(&bundle["noises"], &bundle["densities"])?;
     let entries: Vec<_> = registry
@@ -158,10 +158,10 @@ fn router_probe(
     optimized: bool,
     out: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bundle: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> =
+    let bundle: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> = // LOOKUP
         serde_json::from_str(&std::fs::read_to_string(path)?)?;
     let mut registry = DensityRegistry::from_json(&bundle["noises"], &bundle["densities"])?;
-    let settings: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+    let settings: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> = // LOOKUP
         serde_json::from_str(&bundle["settings"][setting])?;
     let router = NoiseRouter::from_json(settings["noise_router"].get(), &mut registry)?;
     let mut compiler = DensityCompiler::new_seeded(registry.into_graph(), seed, legacy);
@@ -194,6 +194,7 @@ fn router_probe(
         }
         writeln!(out)?;
     }
+    // ORDER-FREE: sorted keys
     for (preset, json) in &bundle["presets"] {
         let source =
             sunrise_world::worldgen::biome::MultiNoiseBiomeSource::from_quantized_json(json)?;
@@ -359,7 +360,7 @@ fn aquifer_probe(line: &str, out: &mut impl Write) -> Result<(), Box<dyn std::er
             self.picker.level_bound(min, max)
         }
     }
-    let args: Vec<_> = line.split_whitespace().collect();
+    let args: Vec<_> = line.split_whitespace().collect(); // java-string: dev probe parses its own input lines
     let sea = args[1].parse::<i32>()?;
     let fluid = BlockStateId(args[2].parse::<u32>()?);
     let position = [args[3].parse()?, args[4].parse()?, args[5].parse()?];
@@ -580,11 +581,11 @@ fn noise_aquifer_probe(line: &str, out: &mut impl Write) -> Result<(), Box<dyn s
     let fields: Vec<_> = line.splitn(6, ' ').collect();
     let seed: i64 = fields[1].parse()?;
     let legacy = fields[2] == "1";
-    let bundle: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> =
+    let bundle: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> = // LOOKUP
         serde_json::from_str(&std::fs::read_to_string(fields[3])?)?;
     let fixture: serde_json::Value = serde_json::from_str(fields[5])?;
     let mut registry = DensityRegistry::from_json(&bundle["noises"], &bundle["densities"])?;
-    let settings: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+    let settings: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> = // LOOKUP
         serde_json::from_str(&bundle["settings"][fields[4]])?;
     let config_text = fixture
         .get("config")
@@ -733,7 +734,7 @@ fn tags_probe(
     Ok(())
 }
 fn tag_registry_probe(path: &str, out: &mut impl Write) -> Result<(), Box<dyn std::error::Error>> {
-    let bundle: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> =
+    let bundle: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> = // LOOKUP
         serde_json::from_str(&std::fs::read_to_string(path)?)?;
     let files: Vec<_> = bundle["tags"]
         .iter()
@@ -808,7 +809,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if command == "settings_create" {
             let values: Vec<i32> = line
-                .split_whitespace()
+                .split_whitespace() // java-string: dev probe parses its own input lines
                 .skip(1)
                 .map(str::parse)
                 .collect::<Result<_, _>>()?;
@@ -851,7 +852,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if command == "quantize" {
-            let mut values = line.split_whitespace().skip(1);
+            let mut values = line.split_whitespace().skip(1); // java-string: dev probe parses its own input lines
             write!(out, "quantized")?;
             for _ in 0..6 {
                 let value = f32::from_bits(u32::from_str_radix(values.next().ok_or("float")?, 16)?);

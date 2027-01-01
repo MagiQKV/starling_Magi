@@ -3,7 +3,7 @@
 //! their face is lost or when badly hurt, and shrugging off arrows while
 //! closed.
 use super::{
-    Damage, Mob, MobEvent, MobWorld, Species, Who,
+    Damage, Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld, Species, Who,
     anim::{Poses, State},
     control::LookKind,
     goals::{
@@ -12,11 +12,13 @@ use super::{
     },
 };
 use crate::projectiles::{Projectile, ProjectileWorld, STEPS};
+use crate::store::base::EntityBase;
+use crate::store::entity_store::SyncBits;
 use std::f32::consts::PI;
-use sunrise_core::geometry::trig::Mth;
+use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
 use sunrise_core::{
     geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape},
-    random::{LegacyRandom, RandomSource},
+    random::{LevelRandom, RandomSource},
 };
 
 // Shulker state: `variant3` the attach face (3D data value), `counter` the
@@ -50,7 +52,6 @@ pub fn peek_height_scale(m: &Mob) -> Option<f32> {
 }
 
 pub fn register(m: &mut Mob) {
-    m.no_gravity = true;
     m.body_yaw = 0.0;
     m.previous_body_yaw = 0.0;
     if m.extra.color == 0 && m.extra.variant == 0 {
@@ -72,18 +73,20 @@ pub fn register(m: &mut Mob) {
     // attach axis.
     m.ai.targets.add(
         2,
-        NearestTarget::player(true).gate(peaceful_off).when(|m, w| {
-            let Some(p) = w.selected_player() else {
-                return false;
-            };
-            let d = p.position.subtract(m.core.position);
-            let axis = match m.extra.variant3 {
-                0 | 1 => d.y,
-                2 | 3 => d.z,
-                _ => d.x,
-            };
-            axis.abs() <= 4.0 + 0.5
-        }),
+        NearestTarget::player(true)
+            .gate(peaceful_off)
+            .when(|m, base, w| {
+                let Some(p) = w.selected_player() else {
+                    return false;
+                };
+                let d = p.position.subtract(base.position());
+                let axis = match m.extra.variant3 {
+                    0 | 1 => d.y,
+                    2 | 3 => d.z,
+                    _ => d.x,
+                };
+                axis.abs() <= 4.0 + 0.5
+            }),
     );
 }
 fn face_step(face: u8) -> [i32; 3] {
@@ -93,11 +96,12 @@ fn face_step(face: u8) -> [i32; 3] {
 fn opposite(face: u8) -> u8 {
     face.min(5) ^ 1
 }
-fn block_pos(m: &Mob) -> [i32; 3] {
+fn block_pos(base: &EntityBase) -> [i32; 3] {
+    let at = base.position();
     [
-        m.core.position.x.floor() as i32,
-        m.core.position.y.floor() as i32,
-        m.core.position.z.floor() as i32,
+        at.x.floor() as i32,
+        at.y.floor() as i32,
+        at.z.floor() as i32,
     ]
 }
 /// `Shulker.getProgressDeltaAabb`: the shell's box of side `size` from `pos`
@@ -141,8 +145,8 @@ pub fn bounds_at(m: &Mob, position: Vec3) -> Aabb {
 /// on a floor fires from the top of its block, not its middle. The attack goal
 /// runs before `Shulker.tick` eases the peek, so the box is the one the peek
 /// built last tick, as here.
-pub fn bullet_origin(m: &Mob) -> Vec3 {
-    bounds_at(m, m.core.position).center()
+pub fn bullet_origin(m: &Mob, base: &EntityBase) -> Vec3 {
+    bounds_at(m, base.position()).center()
 }
 /// Block queries shared by attachment and teleport candidates. Entity overlap
 /// is checked separately, using the nearby-entity index from MobWorld.
@@ -154,7 +158,10 @@ struct BlockSpace<'w, 'r> {
     powder_walkable: bool,
 }
 impl<'w, 'r> BlockSpace<'w, 'r> {
-    fn context(m: &Mob) -> sunrise_world::collision_context::CollisionContext<'_> {
+    fn context<'a>(
+        m: &'a Mob,
+        base: &EntityBase,
+    ) -> sunrise_world::collision_context::CollisionContext<'a> {
         use sunrise_world::{
             collision_context::{CollisionContext, CollisionEntity, CollisionItem},
             entity_obstruction::EntityIdentity,
@@ -162,9 +169,9 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
         CollisionContext::for_entity(
             CollisionEntity {
                 kind: sunrise_world::collision_context::EntityContextKind::Living,
-                identity: EntityIdentity(u64::from(m.core.id)),
+                identity: EntityIdentity(u64::from(base.id.get())),
                 // A teleport candidate is queried before setPos changes the entity.
-                y: m.core.position.y,
+                y: base.position().y,
                 descending: false,
                 main_hand: Some(
                     m.extra
@@ -178,12 +185,12 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
             false,
         )
     }
-    fn scene(&self, m: &Mob) -> crate::collisions::SceneCollisions<'_, 'r> {
+    fn scene(&self, m: &Mob, base: &EntityBase) -> crate::collisions::SceneCollisions<'_, 'r> {
         crate::collisions::SceneCollisions {
             world: self.world,
             binding: self.binding,
             subject: Some(crate::collisions::PowderSnowSubject {
-                fall_distance: m.fall_distance,
+                fall_distance: base.fall_distance,
                 leather_boots: m
                     .extra
                     .slot_stack(sunrise_items::equipment::FEET)
@@ -195,27 +202,27 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
             }),
         }
     }
-    fn no_collision(&self, m: &Mob, bounds: Aabb) -> bool {
+    fn no_collision(&self, m: &Mob, base: &EntityBase, bounds: Aabb) -> bool {
         use sunrise_world::{
             entity_obstruction::EntityIdentity,
             world_movement::{CollisionCheckRequest, no_world_collision},
         };
         no_world_collision(
-            &mut self.scene(m),
+            &mut self.scene(m, base),
             CollisionCheckRequest {
-                entity: EntityIdentity(u64::from(m.core.id)),
-                context: Self::context(m),
+                entity: EntityIdentity(u64::from(base.id.get())),
+                context: Self::context(m, base),
                 bounds,
                 candidate_budget: 1_000_000,
             },
         )
         .unwrap_or(false)
     }
-    fn can_stay_at(&self, m: &Mob, p: [i32; 3], face: u8) -> bool {
+    fn can_stay_at(&self, m: &Mob, base: &EntityBase, p: [i32; 3], face: u8) -> bool {
         // isPositionBlocked: anything but air blocks, except a moving piston
         // being driven through the shulker's own cell.
         if !self.facts.is_air(self.world.block(p[0], p[1], p[2]))
-            && (p != block_pos(m)
+            && (p != block_pos(base)
                 || self
                     .registry
                     .state(self.world.block(p[0], p[1], p[2]))
@@ -234,10 +241,10 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
             .block(support_pos.x, support_pos.y, support_pos.z);
         let open = opposite(face);
         let Ok(shape) = self.binding.collision_shape_with_context(
-            &mut self.scene(m),
+            &mut self.scene(m, base),
             support,
             support_pos,
-            &Self::context(m),
+            &Self::context(m, base),
         ) else {
             return false;
         };
@@ -251,7 +258,7 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
                         .join_is_not_empty(&face, ShapeOp::XOR)
                         .is_ok_and(|differs| !differs)
                 });
-        full && self.no_collision(m, attachment_box(p, face, m.model_scale()))
+        full && self.no_collision(m, base, attachment_box(p, face, m.model_scale()))
     }
 }
 fn block_space<'w, 'r>(m: &Mob, w: &'w MobWorld<'r>) -> BlockSpace<'w, 'r> {
@@ -264,17 +271,17 @@ fn block_space<'w, 'r>(m: &Mob, w: &'w MobWorld<'r>) -> BlockSpace<'w, 'r> {
             .entity_tag_bit(&m.kind, crate::items::EntityTypeTags::POWDER_SNOW_WALKABLE),
     }
 }
-fn entities_clear(m: &Mob, w: &MobWorld, bounds: Aabb) -> bool {
+fn entities_clear(base: &EntityBase, w: &MobWorld, bounds: Aabb) -> bool {
     let grown = bounds.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
     !w.others_near(grown).any(|s| {
-        s.id != m.core.id
+        s.id != base.id.get()
             && s.alive
             && (s.species == Species::Shulker || (s.species == Species::HappyGhast && !s.baby))
             && s.bounds.intersects(grown)
     })
 }
-fn no_collision(m: &Mob, w: &MobWorld, bounds: Aabb) -> bool {
-    block_space(m, w).no_collision(m, bounds) && entities_clear(m, w, bounds)
+fn no_collision(m: &Mob, base: &EntityBase, w: &MobWorld, bounds: Aabb) -> bool {
+    block_space(m, w).no_collision(m, base, bounds) && entities_clear(base, w, bounds)
 }
 /// `canStayAt`'s `getProgressAabb(getScale(), ...)`: the shell of `size`
 /// fully opened from face `face` of block `p`.
@@ -293,14 +300,14 @@ fn attachment_box(p: [i32; 3], face: u8, size: f32) -> Aabb {
     .deflate(Vec3::new(1.0e-6, 1.0e-6, 1.0e-6))
 }
 /// Shulker.canStayAt, including its separately indexed collidable entities.
-fn can_stay_at(m: &Mob, w: &MobWorld, p: [i32; 3], face: u8) -> bool {
-    block_space(m, w).can_stay_at(m, p, face)
-        && entities_clear(m, w, attachment_box(p, face, m.model_scale()))
+fn can_stay_at(m: &Mob, base: &EntityBase, w: &MobWorld, p: [i32; 3], face: u8) -> bool {
+    block_space(m, w).can_stay_at(m, base, p, face)
+        && entities_clear(base, w, attachment_box(p, face, m.model_scale()))
 }
 /// `findAttachableSurface`: the first face (down, up, north, south, west,
 /// east) to cling to.
-fn attachable(m: &Mob, w: &MobWorld, p: [i32; 3]) -> Option<u8> {
-    (0..6).find(|&f| can_stay_at(m, w, p, f))
+fn attachable(m: &Mob, base: &EntityBase, w: &MobWorld, p: [i32; 3]) -> Option<u8> {
+    (0..6).find(|&f| can_stay_at(m, base, w, p, f))
 }
 /// `BlockUtil.packDifferenceInPosition` within 8 blocks of `pos`.
 fn pack_diff(pos: [i32; 3], to: [i32; 3]) -> i32 {
@@ -310,11 +317,17 @@ fn pack_diff(pos: [i32; 3], to: [i32; 3]) -> i32 {
 }
 /// `Shulker.teleportSomewhere`: up to five tries within 8 blocks; never
 /// without AI.
-fn teleport(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
-    if m.no_ai || !m.alive() {
+fn teleport(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) -> bool {
+    if synced.no_ai() || !synced.alive() {
         return false;
     }
-    let old = block_pos(m);
+    let old = block_pos(base);
     for _ in 0..5 {
         let r = |m: &mut Mob| m.random.next_int_bound(17).unwrap_or(8) - 8;
         let t = [old[0] + r(m), old[1] + r(m), old[2] + r(m)];
@@ -331,11 +344,11 @@ fn teleport(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
             // WorldBorder.isWithinBounds(BlockPos): the block's corner, no margin.
             || w.border
                 .is_some_and(|b| !b.is_within_bounds(f64::from(t[0]), f64::from(t[2]), 0.0))
-            || !no_collision(m, w, unit.deflate(Vec3::new(1.0e-6, 1.0e-6, 1.0e-6)))
+            || !no_collision(m, base, w, unit.deflate(Vec3::new(1.0e-6, 1.0e-6, 1.0e-6)))
         {
             continue;
         }
-        let Some(face) = attachable(m, w, t) else {
+        let Some(face) = attachable(m, base, w, t) else {
             continue;
         };
         // `#minecraft:shulker_does_not_teleport_to` (bedrock) is never clung to.
@@ -357,9 +370,9 @@ fn teleport(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
             let mut cancel = false;
             super::enderman::native_ender_entity_teleport(
                 w.loop_context,
-                m.core.id,
+                base.id.get(),
                 &m.kind.id,
-                [m.core.position.x, m.core.position.y, m.core.position.z],
+                base.position().components(),
                 &mut target,
                 &mut cancel,
             );
@@ -377,19 +390,23 @@ fn teleport(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
         // unRide: whoever rides it gets off where it stands, and it gets
         // off its own vehicle (it lands at the target below).
         events.push(MobEvent::EjectPassengers {
-            mob: m.core.id,
-            from: m.core.position,
+            mob: base.id.get(),
+            from: base.position(),
         });
-        super::riders::stop_riding(m, None);
+        events.push(MobEvent::StopRiding {
+            mob: base.id.get(),
+            at: None,
+        });
         m.extra.variant3 = face;
         events.push(MobEvent::Sound(
             "entity.shulker.teleport",
-            [m.core.position.x, m.core.position.y, m.core.position.z],
+            base.position().components(),
             1.0,
             1.0,
         ));
         super::living::teleports::snap_to_with(
             m,
+            base,
             Vec3::new(
                 f64::from(t[0]) + 0.5,
                 f64::from(t[1]),
@@ -407,7 +424,7 @@ fn teleport(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
                 f64::from(old[1]) + 0.5,
                 f64::from(old[2]) + 0.5,
             ],
-            source: m.core.id,
+            source: base.id.get(),
             state: sunrise_world::registry::BlockStateId(0),
         });
         // Level.levelEvent(2016, oldPos, packedDiff): the teleport's
@@ -417,9 +434,9 @@ fn teleport(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
             pos: old,
             data: pack_diff(old, t),
         });
-        m.needs_sync = true;
+        synced.request_sync(SyncBits::NEEDS);
         m.extra.counter = 0;
-        m.set_ai_target(w, None);
+        m.set_ai_target(base, synced.read(), w, None);
         return true;
     }
     false
@@ -427,6 +444,7 @@ fn teleport(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
 /// `Shulker.setRawPeekAmount`: the shell opens or closes with a sound.
 fn set_peek(
     m: &mut Mob,
+    base: &EntityBase,
     amount: i32,
     events: &mut Vec<MobEvent>,
     catalog: &std::sync::Arc<sunrise_world::attributes::entity::Catalog>,
@@ -470,7 +488,7 @@ fn set_peek(
     };
     events.push(MobEvent::Sound(
         sound,
-        [m.core.position.x, m.core.position.y, m.core.position.z],
+        base.position().components(),
         1.0,
         1.0,
     ));
@@ -481,8 +499,8 @@ fn set_peek(
         } else {
             "minecraft:container_open"
         },
-        at: [m.core.position.x, m.core.position.y, m.core.position.z],
-        source: m.core.id,
+        at: base.position().components(),
+        source: base.id.get(),
         state: sunrise_world::registry::BlockStateId(0),
     });
     // The getAttribute(ARMOR) calls make the instance (saved as an armor entry
@@ -521,29 +539,41 @@ pub fn keep_eased_peek(slot: &mut Mob, old: &Mob) {
 }
 /// `Shulker.tick` additions: stay square on its block, then [`shell_tick`]. Only
 /// `Shulker.finalizeSpawn` sets the yaw (0), so a loaded yaw is kept.
-pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+pub fn tick(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) {
     m.body_yaw = 0.0;
-    m.head_pitch = 0.0;
-    shell_tick(m, w, events);
+    base.pitch = 0.0;
+    shell_tick(m, base, synced, w, events);
 }
 /// `Shulker.tick`'s own part, which runs with or without AI: a shell that
 /// rides nothing keeps a face (or teleports), and the lid eases toward its
 /// raw peek, pushing whatever it opens into.
-pub fn shell_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+pub fn shell_tick(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) {
     // `Shulker.getDeltaMovement` is always zero and `setDeltaMovement` does nothing.
-    m.core.velocity = Vec3::ZERO;
-    let p = block_pos(m);
-    if m.extra.mount.is_none() && !can_stay_at(m, w, p, m.extra.variant3) {
-        match attachable(m, w, p) {
+    base.velocity = Vec3::ZERO;
+    let p = block_pos(base);
+    if w.rides.vehicle(base.id.get()).is_none() && !can_stay_at(m, base, w, p, m.extra.variant3) {
+        match attachable(m, base, w, p) {
             Some(f) => m.extra.variant3 = f,
             None => {
-                teleport(m, w, events);
+                teleport(m, base, synced, w, events);
             }
         }
     }
     let (old, new) = ease_peek(m);
     if new != old {
-        on_peek_change(m, old, new, events);
+        on_peek_change(m, base, old, new, events);
     }
 }
 /// `Shulker.getPhysicalPeek`: the lid's lift for a peek amount.
@@ -553,7 +583,7 @@ fn physical_peek(amount: f32) -> f32 {
 /// `Shulker.onPeekAmountChange`'s push: the step out of the lid's way (the
 /// lift gained, in float, times the scale) and the box the lid swept, while
 /// it opens.
-fn peek_push(m: &Mob, old: f32, new: f32) -> Option<([f64; 3], Aabb)> {
+fn peek_push(m: &Mob, base: &EntityBase, old: f32, new: f32) -> Option<([f64; 3], Aabb)> {
     let dir = opposite(m.extra.variant3);
     let s = face_step(dir);
     let size = m.model_scale();
@@ -567,7 +597,7 @@ fn peek_push(m: &Mob, old: f32, new: f32) -> Option<([f64; 3], Aabb)> {
         dir,
         f64::from(old_p),
         f64::from(new_p),
-        m.core.position,
+        base.position(),
         size,
     );
     Some((delta, area))
@@ -575,10 +605,10 @@ fn peek_push(m: &Mob, old: f32, new: f32) -> Option<([f64; 3], Aabb)> {
 /// `Shulker.onPeekAmountChange`: an opening shell pushes out of its way
 /// every entity in the box the lid swept, through [`MobEvent::LidPush`]
 /// (the game's one lid push picks them and moves them).
-fn on_peek_change(m: &Mob, old: f32, new: f32, events: &mut Vec<MobEvent>) {
-    if let Some((delta, area)) = peek_push(m, old, new) {
+fn on_peek_change(m: &Mob, base: &EntityBase, old: f32, new: f32, events: &mut Vec<MobEvent>) {
+    if let Some((delta, area)) = peek_push(m, base, old, new) {
         events.push(MobEvent::LidPush {
-            shulker: m.core.id,
+            shulker: base.id.get(),
             area,
             delta,
         });
@@ -587,15 +617,15 @@ fn on_peek_change(m: &Mob, old: f32, new: f32, events: &mut Vec<MobEvent>) {
 /// `Shulker.tick`'s `onPeekAmountChange` on a client that is not the server,
 /// after `client_tick` eased the lid: the client moves its own player, which
 /// the [`MobEvent::LidPush`] reaches.
-pub fn client_push(m: &Mob, events: &mut Vec<MobEvent>) {
+pub fn client_push(m: &Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
     let (old, new) = (m.anim.vo[PEEK], m.anim.v[PEEK]);
     if new != old {
-        on_peek_change(m, old, new, events);
+        on_peek_change(m, base, old, new, events);
     }
 }
 /// `ShulkerLookControl.getYRotD`: the look yaw in the open direction's
 /// plane (`None`: the target is on the head's own axis).
-pub fn look_yaw(m: &Mob, at: [f64; 3]) -> Option<f32> {
+pub fn look_yaw(m: &Mob, base: &EntityBase, at: [f64; 3]) -> Option<f32> {
     let open = opposite(m.extra.variant3);
     // `attachFace.getRotation().transform(FORWARD)`: the model's forward
     // rotated as the renderer does (`rotations` uses the same quats).
@@ -603,9 +633,9 @@ pub fn look_yaw(m: &Mob, at: [f64; 3]) -> Option<f32> {
     let s = face_step(open).map(|v| v as f32);
     let right = glam::Vec3::from_array(s).cross(forward);
     let out = glam::Vec3::new(
-        (at[0] - m.core.position.x) as f32,
-        (at[1] - m.eye_y()) as f32,
-        (at[2] - m.core.position.z) as f32,
+        (at[0] - base.position().x) as f32,
+        (at[1] - m.eye_y(base)) as f32,
+        (at[2] - base.position().z) as f32,
     );
     let (delta_right, delta_forward) = (right.dot(out), forward.dot(out));
     if delta_right.abs() <= 1.0e-5 && delta_forward.abs() <= 1.0e-5 {
@@ -634,18 +664,27 @@ fn block_centre(at: Vec3) -> Vec3 {
 }
 
 /// Applies `Shulker.setPos` and returns whether a post-first-tick block change occurred.
-pub(super) fn set_pos(m: &mut Mob, at: Vec3) -> bool {
-    let old = block_pos(m);
-    m.core.position = if m.extra.passenger {
+pub(super) fn set_pos(m: &mut Mob, base: &mut EntityBase, at: Vec3) -> bool {
+    let old = block_pos(base);
+    let placed = if m.extra.passenger {
         at
     } else {
         block_centre(at)
     };
-    let changed = m.age != 0 && block_pos(m) != old;
+    super::set_base_position(base, placed);
+    let changed = base.tick_count != 0 && block_pos(base) != old;
     if changed {
         m.extra.counter = 0;
     }
     changed
+}
+
+/// `Shulker.setPos` on a client-recreated shulker: the block centre, no old slide, and `yBodyRot` 0.
+pub fn snap_spawn(m: &mut Mob, base: &mut EntityBase) {
+    set_pos(m, base, base.position());
+    m.previous = base.position();
+    m.body_yaw = 0.0;
+    m.previous_body_yaw = 0.0;
 }
 
 /// `Shulker.setPos`. A shulker's interpolation handler is `NO_OP`, so a move
@@ -654,29 +693,29 @@ pub(super) fn set_pos(m: &mut Mob, at: Vec3) -> bool {
 /// lid, and, off a vehicle and other than toward the block the current slide
 /// remembers, starts the 6-tick slide from the block it was in before the
 /// packet and snaps `previous` so ordinary interpolation does not also run.
-pub fn client_set_pos(m: &mut Mob, x: f64, y: f64, z: f64) {
-    let old = block_pos(m);
-    if !set_pos(m, Vec3::new(x, y, z)) {
-        return;
+pub fn client_set_pos(m: &mut Mob, base: &mut EntityBase, x: f64, y: f64, z: f64) -> bool {
+    let old = block_pos(base);
+    if !set_pos(m, base, Vec3::new(x, y, z)) {
+        return false;
     }
-    let pos = block_pos(m);
+    let pos = block_pos(base);
     if m.extra.passenger {
-        return;
+        return false;
     }
     let remembered = [m.extra.scratch[1], m.extra.scratch[2], m.extra.scratch[3]];
     if m.extra.scratch[0] > 0 && pos == remembered {
-        return;
+        return false;
     }
     m.extra.scratch[1] = old[0];
     m.extra.scratch[2] = old[1];
     m.extra.scratch[3] = old[2];
     m.extra.scratch[0] = 6;
-    m.previous = m.core.position;
+    true
 }
 /// `Shulker.getRenderPosition`: while the slide has ticks left, the model is
 /// pulled back toward the block it left by `((ticks - partial) / 6)^2`,
 /// times `getScale`. Vanilla's `null` is no offset.
-pub fn render_offset(m: &Mob, alpha: f32) -> glam::DVec3 {
+pub fn render_offset(m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3 {
     let ticks = m.extra.scratch[0];
     if m.species() != Species::Shulker || ticks <= 0 {
         return glam::DVec3::ZERO;
@@ -684,7 +723,7 @@ pub fn render_offset(m: &Mob, alpha: f32) -> glam::DVec3 {
     let mut scale = (f64::from(ticks) - f64::from(alpha)) / 6.0;
     scale *= scale;
     scale *= f64::from(m.model_scale());
-    let current = block_pos(m);
+    let current = block_pos(base);
     let old = [m.extra.scratch[1], m.extra.scratch[2], m.extra.scratch[3]];
     glam::DVec3::new(
         -f64::from(current[0] - old[0]) * scale,
@@ -698,8 +737,8 @@ pub fn accepts(m: &Mob, source: &Damage, attack: &crate::health::Attack) -> bool
 }
 /// `Shulker.hurtServer` after the damage: below half health, a one in four
 /// chance to teleport away.
-pub fn after_hurt(m: &mut Mob) {
-    if m.health < m.attrs.max_health * 0.5 && m.random.next_int_bound(4).unwrap_or(1) == 0 {
+pub fn after_hurt(m: &mut Mob, _base: &EntityBase, synced: MobSyncedRef<'_>) {
+    if synced.health() < m.attrs.max_health * 0.5 && m.random.next_int_bound(4).unwrap_or(1) == 0 {
         // The teleport needs the world, which `Mob::damage` has not: whoever
         // dealt the hurt runs it right after (`hurt_teleport`,
         // `run_pending_teleports`).
@@ -721,10 +760,16 @@ pub fn teleport_pending(m: &Mob) -> bool {
 }
 /// `Shulker.hurtServer`'s low-health `teleportSomewhere()`, inside the hurt
 /// `after_hurt` drew it for (a hurt within the shulker's own tick).
-pub fn hurt_teleport(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+pub fn hurt_teleport(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) {
     if m.species() == Species::Shulker && m.extra.flag {
         m.extra.flag = false;
-        teleport(m, w, events);
+        teleport(m, base, synced, w, events);
     }
 }
 /// The teleport `Shulker.hurtServer` makes inside a hurt: the low-health
@@ -732,25 +777,29 @@ pub fn hurt_teleport(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 /// `hitByShulkerBullet()` (`hit_by_bullet`).
 pub fn run_pending_teleports(
     m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
     w: &MobWorld,
-    level_random: &mut LegacyRandom,
+    level_random: &mut LevelRandom,
     events: &mut Vec<MobEvent>,
 ) {
-    hurt_teleport(m, w, events);
+    hurt_teleport(m, base, synced, w, events);
     if m.extra.flag2 {
         m.extra.flag2 = false;
-        hit_by_shulker_bullet(m, w, level_random, events);
+        hit_by_shulker_bullet(m, base, synced, w, level_random, events);
     }
 }
 /// What a hurt left that no one ran right after it (a hurt the game layer
 /// does not settle at once).
 pub fn ai_step(
     m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
     w: &MobWorld,
-    level_random: &mut LegacyRandom,
+    level_random: &mut LevelRandom,
     events: &mut Vec<MobEvent>,
 ) {
-    run_pending_teleports(m, w, level_random, events);
+    run_pending_teleports(m, base, synced, w, level_random, events);
 }
 /// `Shulker.hitByShulkerBullet` (only queued by an open shulker): it
 /// teleports, and leaves a new one of its colour behind unless shulkers
@@ -758,13 +807,15 @@ pub fn ai_step(
 /// within 8 blocks).
 fn hit_by_shulker_bullet(
     m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
     w: &MobWorld,
-    level_random: &mut LegacyRandom,
+    level_random: &mut LevelRandom,
     events: &mut Vec<MobEvent>,
 ) {
-    let old_position = m.core.position;
-    let old_box = m.bounds();
-    if !teleport(m, w, events) {
+    let old_position = base.position();
+    let old_box = m.bounds(base);
+    if !teleport(m, base, synced, w, events) {
         return;
     }
     let area = old_box.inflate(Vec3::new(8.0, 8.0, 8.0));
@@ -774,7 +825,7 @@ fn hit_by_shulker_bullet(
         .filter(|s| {
             s.alive
                 && s.species == Species::Shulker
-                && s.id != m.core.id
+                && s.id != base.id.get()
                 && s.bounds.intersects(area)
         })
         .count();
@@ -783,9 +834,14 @@ fn hit_by_shulker_bullet(
     if level_random.next_float() < failure_chance {
         return;
     }
-    let mut baby = Mob::new(0, m.kind.clone(), old_position, 0.0);
+    let mut baby = Mob::new(m.kind.clone(), 0.0);
     baby.extra.color = m.extra.color;
-    events.push(MobEvent::Spawn(Box::new(baby)));
+    let baby_synced = MobSyncedWork::for_mob(&baby, None);
+    events.push(MobEvent::Spawn {
+        mob: Box::new(baby),
+        synced: Box::new(baby_synced),
+        at: old_position,
+    });
 }
 /// A ProjectileWorld over the mob world, for aiming a new bullet.
 struct Probe<'a, 'w> {
@@ -816,7 +872,7 @@ impl ProjectileWorld for Probe<'_, '_> {
 }
 /// `level().getDifficulty() != Difficulty.PEACEFUL`, which the shulker's
 /// attack goal and target goal check.
-fn peaceful_off(_m: &Mob, w: &MobWorld) -> bool {
+fn peaceful_off(_m: &Mob, _base: &EntityBase, w: &MobWorld) -> bool {
     w.difficulty.effective != 0.0
 }
 /// `ShulkerAttackGoal`: open up and fire a bullet every one to five and a
@@ -837,22 +893,22 @@ impl Goal for ShulkerAttack {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        m.target_info(cx.w).is_some_and(|t| t.alive) && peaceful_off(m, cx.w)
+        m.target_info(cx.w).is_some_and(|t| t.alive) && peaceful_off(m, cx.base, cx.w)
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.attack_time = 20;
-        set_peek(m, 100, cx.events, cx.w.attributes);
+        set_peek(m, cx.base, 100, cx.events, cx.w.attributes);
     }
     #[inline]
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
-        set_peek(m, 0, cx.events, cx.w.attributes);
+        set_peek(m, cx.base, 0, cx.events, cx.w.attributes);
     }
     /// `Shulker.ShulkerAttackGoal.tick`: the bullet starts at the centre of
     /// the shulker's box ([`bullet_origin`]).
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        if !peaceful_off(m, cx.w) {
+        if !peaceful_off(m, cx.base, cx.w) {
             return;
         }
         self.attack_time -= 1;
@@ -860,8 +916,8 @@ impl Goal for ShulkerAttack {
             return;
         };
         m.look_at_speed([t.position.x, t.eye_y, t.position.z], 180.0, 180.0);
-        if t.position.distance_squared(m.core.position) >= 400.0 {
-            m.set_ai_target(cx.w, None);
+        if t.position.distance_squared(cx.base.position()) >= 400.0 {
+            m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
             return;
         }
         if self.attack_time > 0 {
@@ -877,21 +933,25 @@ impl Goal for ShulkerAttack {
             2 | 3 => 2,
             _ => 0,
         };
-        let seed = m.random.next_long() as u64 | 1;
+        let mut own = crate::save::Constructed::fresh();
         let bullet = Projectile::shulker_bullet(
             &probe,
-            bullet_origin(m),
-            Who::Mob(m.core.id),
+            bullet_origin(m, cx.base),
+            Who::Mob(cx.base.id.get()),
             who,
             axis,
-            seed,
+            &mut own.random,
         );
         cx.events
-            .push(cx.w.route_player_event(MobEvent::Projectile(bullet)));
+            .push(cx.w.route_player_event(MobEvent::Projectile {
+                projectile: Box::new(bullet),
+                velocity: Vec3::ZERO,
+                own,
+            }));
         let pitch = (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0;
         cx.events.push(MobEvent::Sound(
             "entity.shulker.shoot",
-            [m.core.position.x, m.core.position.y, m.core.position.z],
+            cx.base.position().components(),
             2.0,
             pitch,
         ));
@@ -912,7 +972,7 @@ impl Goal for Peek {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         m.ai.target.is_none()
             && m.random.next_int_bound(reduced(40)).unwrap_or(1) == 0
-            && can_stay_at(m, cx.w, block_pos(m), m.extra.variant3)
+            && can_stay_at(m, cx.base, cx.w, block_pos(cx.base), m.extra.variant3)
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, _cx: &mut Cx) -> bool {
@@ -921,12 +981,12 @@ impl Goal for Peek {
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.time = reduced(20 * (1 + m.random.next_int_bound(3).unwrap_or(0)));
-        set_peek(m, 30, cx.events, cx.w.attributes);
+        set_peek(m, cx.base, 30, cx.events, cx.w.attributes);
     }
     #[inline]
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         if m.ai.target.is_none() {
-            set_peek(m, 0, cx.events, cx.w.attributes);
+            set_peek(m, cx.base, 0, cx.events, cx.w.attributes);
         }
     }
     #[inline]
@@ -1001,8 +1061,8 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     } else {
         0.0
     };
-    p.xrot("head", s.x_rot.to_radians());
-    p.yrot("head", (s.y_rot - 180.0).to_radians());
+    p.xrot("head", s.x_rot * DEG_TO_RAD);
+    p.yrot("head", (s.y_rot - 180.0) * DEG_TO_RAD);
 }
 
 #[cfg(test)]
@@ -1012,9 +1072,11 @@ mod space_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::TestMob;
     use crate::mobs::sensor_scan_tests::kind;
     use std::sync::Arc;
     use sunrise_core::nbt::Tag;
+    use sunrise_core::random::LegacyRandom;
 
     use sunrise_world::{
         attribute_map::ValueKind,
@@ -1061,11 +1123,12 @@ mod tests {
             // Construction defines raw peek 0, not a modifier.
             assert_eq!(armor(&m, &catalog), 0.0);
             assert!(modifiers(&m, &catalog).is_empty());
+            let kind = m.kind.clone();
             m.extra
                 .live
                 .edit(
                     &catalog,
-                    &m.kind.id,
+                    &kind.id,
                     "minecraft:armor",
                     true,
                     Vec::new,
@@ -1079,9 +1142,9 @@ mod tests {
                 )
                 .unwrap();
             let mut events = Vec::new();
-            set_peek(&mut m, 30, &mut events, &catalog);
+            set_peek(&mut m.mob, &m.base, 30, &mut events, &catalog);
             assert_eq!(armor(&m, &catalog), 5.5);
-            set_peek(&mut m, 0, &mut events, &catalog);
+            set_peek(&mut m.mob, &m.base, 0, &mut events, &catalog);
             // (5 + 20) * 1.1 = 27.5 for either multiplier; damage alone floors.
             assert!((armor(&m, &catalog) - 27.5).abs() < 1e-12);
             assert_eq!(super::super::armor::values(&m), (27.0, 0.0));
@@ -1091,7 +1154,7 @@ mod tests {
                 .unwrap();
             assert_eq!(covered.amount(), 20.0);
             assert_eq!(covered.operation(), Operation::AddValue);
-            set_peek(&mut m, 0, &mut events, &catalog);
+            set_peek(&mut m.mob, &m.base, 0, &mut events, &catalog);
             assert_eq!(modifiers(&m, &catalog).len(), 2);
             let live = m.extra.live.built().unwrap();
             assert_eq!(
@@ -1104,13 +1167,14 @@ mod tests {
             let types = [(m.kind.id.clone(), m.kind.clone())].into_iter().collect();
             let tag = crate::entity_nbt::mob_to_nbt(
                 &m,
-                [0; 4],
+                &m.base,
+                m.synced.read(),
                 None,
                 None,
                 |_| None,
                 &Default::default(),
             );
-            let loaded = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None).unwrap();
+            let (_, loaded, _) = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None).unwrap();
             assert_eq!(loaded.extra.counter, 30);
             assert!(loaded.extra.live.built().is_none());
             super::super::armor::prepare(&loaded, &catalog);
@@ -1118,17 +1182,17 @@ mod tests {
             assert_eq!(modifiers(&loaded, &catalog).len(), 2);
             m.extra.live.invalidate();
             assert!((armor(&m, &catalog) - 27.5).abs() < 1e-12);
-            set_peek(&mut m, 100, &mut events, &catalog);
+            set_peek(&mut m.mob, &m.base, 100, &mut events, &catalog);
             assert_eq!(armor(&m, &catalog), 5.5);
             m.extra.live.invalidate();
             assert_eq!(modifiers(&m, &catalog).len(), 1);
             assert_eq!(armor(&m, &catalog), 5.5);
-            set_peek(&mut m, 0, &mut events, &catalog);
+            set_peek(&mut m.mob, &m.base, 0, &mut events, &catalog);
             m.extra
                 .live
                 .edit(
                     &catalog,
-                    &m.kind.id,
+                    &kind.id,
                     "minecraft:armor",
                     true,
                     Vec::new,
@@ -1162,10 +1226,10 @@ mod tests {
             },
             |world, _| {
                 let mut m = shulker();
-                m.core.position = Vec3::new(0.5, 64.0, 0.5);
+                m.set_position(Vec3::new(0.5, 64.0, 0.5));
                 m.random = LegacyRandom::new(0);
                 let mut events = Vec::new();
-                set_peek(&mut m, 100, &mut events, world.attributes);
+                set_peek(&mut m.mob, &m.base, 100, &mut events, world.attributes);
                 assert!(modifiers(&m, world.attributes).is_empty());
                 m.movement_emission = Some(super::super::MovementEmission {
                     move_dist: 2.0,
@@ -1174,12 +1238,11 @@ mod tests {
                     on_ground: true,
                     in_water: false,
                 });
-                assert!((0..100).any(|_| teleport(&mut m, world, &mut events)));
+                assert!((0..100).any(|_| {
+                    teleport(&mut m.mob, &mut m.base, &mut m.synced, world, &mut events)
+                }));
                 let emission = m.movement_emission.unwrap();
-                assert_eq!(
-                    emission.last,
-                    [m.core.position.x, m.core.position.y, m.core.position.z]
-                );
+                assert_eq!(emission.last, m.base.position().components());
                 assert_eq!(emission.move_dist, 2.0);
                 assert_eq!(emission.next_step, 3.0);
                 assert_eq!(m.extra.counter, 0);
@@ -1192,7 +1255,7 @@ mod tests {
     #[test]
     fn loading_a_closed_peek_does_not_add_covered() {
         let m = shulker();
-        let types = [(m.kind.id.clone(), m.kind)].into_iter().collect();
+        let types = [(m.kind.id.clone(), m.kind.clone())].into_iter().collect();
         let tag = Tag::compound([
             (
                 "id",
@@ -1201,7 +1264,7 @@ mod tests {
             ("Pos", Tag::List(vec![Tag::Double(0); 3])),
             ("Peek", Tag::Byte(0)),
         ]);
-        let loaded = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None).unwrap();
+        let (_, loaded, _) = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None).unwrap();
         assert_eq!(armor(&loaded, &catalog()), 0.0);
         assert!(modifiers(&loaded, &catalog()).is_empty());
     }
@@ -1212,11 +1275,12 @@ mod tests {
         for peek in [100, 0] {
             let mut m = shulker();
             let modifier = Modifier::new("minecraft:covered", 7.0, Operation::AddValue).unwrap();
-            m.extra
+            m.mob
+                .extra
                 .live
                 .edit(
                     &catalog,
-                    &m.kind.id,
+                    &m.mob.kind.id,
                     "minecraft:armor",
                     true,
                     Vec::new,
@@ -1226,7 +1290,7 @@ mod tests {
             m.extra
                 .live
                 .keep_transient("minecraft:armor", "minecraft:covered", Some(modifier));
-            set_peek(&mut m, peek, &mut Vec::new(), &catalog);
+            set_peek(&mut m.mob, &m.base, peek, &mut Vec::new(), &catalog);
             m.extra.live.invalidate();
             assert_eq!(armor(&m, &catalog), if peek == 0 { 20.0 } else { 0.0 });
         }
@@ -1237,11 +1301,11 @@ mod tests {
     #[test]
     fn a_pushed_position_snaps_to_the_block_centre() {
         let mut m = shulker();
-        m.core.position = Vec3::new(0.5, 4.0, 0.5);
-        client_set_pos(&mut m, 0.5, 3.49, 0.5);
-        assert_eq!(m.core.position, Vec3::new(0.5, 3.0, 0.5));
-        client_set_pos(&mut m, 2.9, 3.0, -0.2);
-        assert_eq!(m.core.position, Vec3::new(2.5, 3.0, -0.5));
+        m.set_position(Vec3::new(0.5, 4.0, 0.5));
+        client_set_pos(&mut m.mob, &mut m.base, 0.5, 3.49, 0.5);
+        assert_eq!(m.base.position(), Vec3::new(0.5, 3.0, 0.5));
+        client_set_pos(&mut m.mob, &mut m.base, 2.9, 3.0, -0.2);
+        assert_eq!(m.base.position(), Vec3::new(2.5, 3.0, -0.5));
     }
 
     #[test]
@@ -1249,33 +1313,40 @@ mod tests {
         let mut m = shulker();
         let at = Vec3::new(63.5, 146.875, -60.5);
         m.extra.passenger = false;
-        m.extra.mount = None;
-        super::super::living::teleports::snap_to(&mut m, at);
-        assert_eq!(m.core.position, Vec3::new(63.5, 147.0, -60.5));
+        super::super::living::teleports::snap_to(&mut m.mob, &mut m.base, at);
+        assert_eq!(m.base.position(), Vec3::new(63.5, 147.0, -60.5));
         assert_eq!(m.previous, at);
 
-        super::super::living::teleports::snap_to(&mut m, Vec3::new(62.3, 146.4, -60.2));
-        assert_eq!(m.core.position, Vec3::new(62.5, 146.0, -60.5));
+        super::super::living::teleports::snap_to(
+            &mut m.mob,
+            &mut m.base,
+            Vec3::new(62.3, 146.4, -60.2),
+        );
+        assert_eq!(m.base.position(), Vec3::new(62.5, 146.0, -60.5));
 
         m.extra.passenger = true;
-        super::super::living::teleports::snap_to(&mut m, at);
-        assert_eq!(m.core.position, at);
+        super::super::living::teleports::snap_to(&mut m.mob, &mut m.base, at);
+        assert_eq!(m.base.position(), at);
 
-        let mut other = Mob::new(2, kind(), Vec3::ZERO, 0.0);
-        super::super::living::teleports::snap_to(&mut other, at);
-        assert_eq!(other.core.position, at);
+        let mut other = TestMob::new(2, kind(), Vec3::ZERO, 0.0);
+        super::super::living::teleports::snap_to(&mut other.mob, &mut other.base, at);
+        assert_eq!(other.base.position(), at);
     }
 
     #[test]
     fn dismount_into_another_block_resets_peek_and_syncs() {
         let mut m = shulker();
-        m.age = 1;
-        m.core.position = Vec3::new(62.5, 146.0, -60.5);
+        m.base.tick_count = 1;
+        m.set_position(Vec3::new(62.5, 146.0, -60.5));
         m.extra.counter = 30;
         m.extra.passenger = false;
-        super::super::living::teleports::snap_to(&mut m, Vec3::new(63.5, 146.875, -60.5));
+        let sync = super::super::living::teleports::snap_to(
+            &mut m.mob,
+            &mut m.base,
+            Vec3::new(63.5, 146.875, -60.5),
+        );
         assert_eq!(m.extra.counter, 0);
-        assert!(m.needs_sync);
+        assert!(sync.contains(SyncBits::NEEDS));
     }
 
     /// `Mth.clamp` saturates when the target is below the floor: a negative
@@ -1305,15 +1376,15 @@ mod tests {
         };
         let mut m = shulker();
         let mut events = Vec::new();
-        set_peek(&mut m, 30, &mut events, &catalog());
+        set_peek(&mut m.mob, &m.base, 30, &mut events, &catalog());
         assert_eq!(posted(&events), ["minecraft:container_open"]);
         let mut events = Vec::new();
-        set_peek(&mut m, 0, &mut events, &catalog());
+        set_peek(&mut m.mob, &m.base, 0, &mut events, &catalog());
         assert_eq!(posted(&events), ["minecraft:container_close"]);
     }
 
     /// A shulker fixed to a block face.
-    pub(super) fn shulker() -> Mob {
+    pub(super) fn shulker() -> TestMob {
         let mut kind = kind();
         let k = Arc::make_mut(&mut kind);
         k.id = "minecraft:shulker".into();
@@ -1331,7 +1402,7 @@ mod tests {
         k.width = 1.0;
         k.height = 1.0;
         k.eye_height = 0.5;
-        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        let mut m = TestMob::new(1, kind, Vec3::ZERO, 0.0);
         m.extra.variant3 = 2;
         m
     }
@@ -1344,10 +1415,10 @@ mod tests {
     fn box_reach_reaches_an_open_lid_on_every_face() {
         for face in 0..6u8 {
             let mut m = shulker();
-            m.core.position = Vec3::new(0.5, 4.0, 0.5);
+            m.set_position(Vec3::new(0.5, 4.0, 0.5));
             m.extra.variant3 = face;
             m.anim.v[PEEK] = 1.0;
-            let reach = crate::mobs::BoxReach::of(std::slice::from_ref(&m));
+            let reach = crate::mobs::BoxReach::of([(&m.mob, &m.base)]);
             // A small box near the lid's far end, 1.4 out from the shell's
             // centre, where only the open lid reaches.
             let s = face_step(opposite(face)).map(f64::from);
@@ -1361,7 +1432,7 @@ mod tests {
                 "face {face}: the lid reaches {tip:?}"
             );
             assert!(
-                reach.may_meet(&m, area),
+                reach.may_meet(&m.base, area),
                 "face {face}: the reach misses the lid"
             );
         }
@@ -1370,7 +1441,7 @@ mod tests {
     /// `Shulker.hurtServer` returns false for an `AbstractArrow` while
     /// `isClosed` (raw peek 0). An open shell takes the same arrow.
     #[test]
-    fn a_closed_shell_refuses_an_arrow() {
+    fn a_shut_shulker_refuses_an_arrow() {
         let mut fixture = crate::health::TestLevel::new(0);
         let attack = crate::health::Attack {
             projectile: Some(2),
@@ -1381,16 +1452,32 @@ mod tests {
         let source = Damage::of(super::super::DamageKind::Arrow);
         let mut closed = shulker();
         closed.extra.counter = 0;
-        let health = closed.health;
+        let health = closed.synced.health();
         assert!(
-            !closed.damage_projectile(&mut level, 2.0, source, None, [0.0, 1.0]),
+            !closed.mob.damage_projectile(
+                &mut closed.base,
+                &mut closed.synced,
+                &mut level,
+                2.0,
+                source,
+                None,
+                [0.0, 1.0]
+            ),
             "a closed shell rejects the arrow"
         );
-        assert_eq!(closed.health, health);
+        assert_eq!(closed.synced.health(), health);
         let mut open = shulker();
         open.extra.counter = 30;
-        assert!(open.damage_projectile(&mut level, 2.0, source, None, [0.0, 1.0]));
-        assert!(open.health < health);
+        assert!(open.mob.damage_projectile(
+            &mut open.base,
+            &mut open.synced,
+            &mut level,
+            2.0,
+            source,
+            None,
+            [0.0, 1.0]
+        ));
+        assert!(open.synced.health() < health);
     }
 
     #[test]
@@ -1399,14 +1486,16 @@ mod tests {
         // position is setPos. The slide is armed there, from the block before
         // the packet, and client_tick only counts it down.
         let mut m = shulker();
-        m.age = 10;
-        m.core.position = Vec3::new(0.5, 0.0, 0.5);
-        m.previous = m.core.position;
-        client_set_pos(&mut m, 3.2, 1.0, 0.4);
-        assert_eq!(m.core.position, Vec3::new(3.5, 1.0, 0.5));
-        assert_eq!(m.previous, m.core.position);
+        m.base.tick_count = 10;
+        m.set_position(Vec3::new(0.5, 0.0, 0.5));
+        m.previous = m.base.position();
+        assert!(client_set_pos(&mut m.mob, &mut m.base, 3.2, 1.0, 0.4));
+        assert_eq!(m.base.position(), Vec3::new(3.5, 1.0, 0.5));
         assert_eq!(m.extra.scratch[0], 6);
-        assert_eq!(render_offset(&m, 0.0), glam::DVec3::new(-3.0, -1.0, 0.0));
+        assert_eq!(
+            render_offset(&m.mob, &m.base, 0.0),
+            glam::DVec3::new(-3.0, -1.0, 0.0)
+        );
         client_tick(&mut m);
         assert_eq!(m.extra.scratch[0], 5);
         // A tick with no new packet does not look at previous and re-arm.
@@ -1420,15 +1509,15 @@ mod tests {
         // Shulker.setPos on a passenger: the exact position, the peek set to
         // 0 on a block change, and no clientSideTeleportInterpolation.
         let mut m = shulker();
-        m.age = 10;
+        m.base.tick_count = 10;
         m.extra.passenger = true;
         m.extra.counter = 30;
-        m.core.position = Vec3::new(0.5, 0.0, 0.5);
-        client_set_pos(&mut m, 2.25, 0.4, 0.5);
-        assert_eq!(m.core.position, Vec3::new(2.25, 0.4, 0.5));
+        m.set_position(Vec3::new(0.5, 0.0, 0.5));
+        assert!(!client_set_pos(&mut m.mob, &mut m.base, 2.25, 0.4, 0.5));
+        assert_eq!(m.base.position(), Vec3::new(2.25, 0.4, 0.5));
         assert_eq!(m.extra.counter, 0);
         assert_eq!(m.extra.scratch[0], 0);
-        assert_eq!(render_offset(&m, 0.0), glam::DVec3::ZERO);
+        assert_eq!(render_offset(&m.mob, &m.base, 0.0), glam::DVec3::ZERO);
     }
 
     #[test]
@@ -1438,21 +1527,23 @@ mod tests {
         // shulker's body never turns: it stays square to the block it is
         // fixed to and only its head turns (#1661).
         let mut m = shulker();
-        m.yaw = 90.0;
+        m.base.yaw = 90.0;
         m.head_yaw = 90.0;
         // It moved, so a body that follows the mob would turn with it.
         m.previous = Vec3::new(1.0, 0.0, 0.0);
-        m.body_rotation_tick();
+        let old = m.server_old();
+        assert!(m.mob.body_rotation_tick(&m.base, old));
         assert_eq!(
             m.body_yaw, 0.0,
             "the shulker's body stays square to the block"
         );
         assert_eq!(m.previous_body_yaw, 0.0);
         // A mob that moves turns its body to where it goes.
-        let mut other = Mob::new(2, kind(), Vec3::ZERO, 0.0);
-        other.yaw = 90.0;
+        let mut other = TestMob::new(2, kind(), Vec3::ZERO, 0.0);
+        other.base.yaw = 90.0;
         other.previous = Vec3::new(1.0, 0.0, 0.0);
-        other.body_rotation_tick();
+        let old = other.server_old();
+        assert!(!other.mob.body_rotation_tick(&other.base, old));
         assert_eq!(other.body_yaw, 90.0);
     }
 
@@ -1465,7 +1556,7 @@ mod tests {
         for _ in 0..20 {
             // A goal keeps the look up to date every tick.
             m.ai.look.set_look_at([5.0, 0.0, 0.0], 10.0, 10.0);
-            m.look_control_tick();
+            m.mob.look_control_tick(&mut m.base);
         }
         assert!(
             m.head_yaw.abs() > 45.0,
@@ -1569,16 +1660,16 @@ mod saved_bytes_tests {
         std::array::from_fn(|i| u32::from_str_radix(items[i].as_str().unwrap(), 16).unwrap())
     }
 
-    fn mob_motion_bits(m: &Mob) -> [u64; 3] {
+    fn mob_motion_bits(base: &EntityBase) -> [u64; 3] {
         [
-            m.core.velocity.x.to_bits(),
-            m.core.velocity.y.to_bits(),
-            m.core.velocity.z.to_bits(),
+            base.velocity.x.to_bits(),
+            base.velocity.y.to_bits(),
+            base.velocity.z.to_bits(),
         ]
     }
 
-    fn mob_rotation_bits(m: &Mob) -> [u32; 2] {
-        [m.yaw.to_bits(), m.head_pitch.to_bits()]
+    fn mob_rotation_bits(base: &EntityBase) -> [u32; 2] {
+        [base.yaw.to_bits(), base.pitch.to_bits()]
     }
 
     /// Vanilla 26.3 witness recorded by `tools/test_shulker_motion_parity.py`: a loaded shulker matches vanilla 26.3 motion and rotation bits.
@@ -1594,15 +1685,22 @@ mod saved_bytes_tests {
             let name = case["name"].as_str().unwrap();
             let snbt = case["nbt"].as_str().unwrap();
             let tag = sunrise_core::nbt::parse_snbt(snbt).unwrap().0;
-            let m = mob_from_nbt(&tag, &types, 1, None).unwrap();
+            let (loaded, m, _) = mob_from_nbt(&tag, &types, 1, None).unwrap();
+            let base = EntityBase::new(
+                mod_api::EntityId::new(1).unwrap(),
+                m.kind.type_key,
+                [0; 4],
+                Vec3::ZERO,
+                crate::store::base::DEFAULT_MAX_AIR,
+            );
             let after_load = &case["after_load"];
             assert_eq!(
-                mob_motion_bits(&m),
+                mob_motion_bits(&base),
                 hex_u64_vec3(&after_load["motion_bits"]),
                 "26.3 loaded motion mismatch for {name}"
             );
             assert_eq!(
-                mob_rotation_bits(&m),
+                mob_rotation_bits(&loaded),
                 hex_u32_vec2(&after_load["rotation_bits"]),
                 "26.3 loaded rotation mismatch for {name}"
             );
@@ -1664,11 +1762,12 @@ mod saved_bytes_tests {
             |w, types| {
                 let kind = Arc::new(types.types["minecraft:shulker"].clone());
                 let pos = Vec3::new(f64::from(2 + shulker_index) + 0.5, 64.0, 4.5);
-                let mut m = Mob::new(1, kind, pos, f32::from_bits(input_rotation[0]));
-                m.head_pitch = f32::from_bits(input_rotation[1]);
-                m.no_ai = case["no_ai"].as_bool().unwrap();
+                let mut m =
+                    crate::mobs::TestMob::new(1, kind, pos, f32::from_bits(input_rotation[0]));
+                m.base.pitch = f32::from_bits(input_rotation[1]);
+                m.synced.set_no_ai(case["no_ai"].as_bool().unwrap());
                 m.persistent = true;
-                m.core.velocity = Vec3::new(
+                m.base.velocity = Vec3::new(
                     f64::from_bits(input_motion[0]),
                     f64::from_bits(input_motion[1]),
                     f64::from_bits(input_motion[2]),
@@ -1681,20 +1780,27 @@ mod saved_bytes_tests {
                 let (mut level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
                 for row in &ticks[1..] {
                     let tick = row["tick"].as_u64().unwrap();
+                    let old_pos = m.server_old().pos;
                     assert!(super::super::ai::tick(
-                        &mut m,
+                        &mut m.turn(),
+                        old_pos,
                         w,
                         &mut level.level(),
                         &mut events
                     ));
-                    assert!(m.fluids.in_water, "tick {tick}: shulker must be in water");
+                    assert!(
+                        m.base
+                            .flags
+                            .contains(crate::store::base::BaseFlags::IN_WATER),
+                        "tick {tick}: shulker must be in water"
+                    );
                     assert_eq!(
-                        mob_motion_bits(&m),
+                        mob_motion_bits(&m.base),
                         hex_u64_vec3(&row["motion_bits"]),
                         "26.3 water motion mismatch at tick {tick}"
                     );
                     assert_eq!(
-                        mob_rotation_bits(&m),
+                        mob_rotation_bits(&m.base),
                         hex_u32_vec2(&row["rotation_bits"]),
                         "26.3 water rotation mismatch at tick {tick}"
                     );
@@ -1731,7 +1837,7 @@ mod saved_bytes_tests {
             ("Peek", Tag::Byte(-1)),
             ("Color", Tag::Byte(-1)),
         ]);
-        let m = mob_from_nbt(&tag, &types, 1, None).unwrap();
+        let (_, m, _) = mob_from_nbt(&tag, &types, 1, None).unwrap();
         assert_eq!(m.extra.variant3, 1, "abs(7 % 6) is up");
         assert_eq!(m.extra.counter, -1, "the peek byte is kept");
         assert_eq!(m.extra.color, 255, "the color byte is kept");

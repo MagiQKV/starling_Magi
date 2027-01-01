@@ -31,10 +31,11 @@ impl<'r> ClimbingRegistry<'r> {
     /// Rebuild this immutable snapshot when either resolved block tag reloads.
     pub fn new(
         registry: &'r BlockRegistry,
-        trapdoors: &BTreeSet<String>,
-        climbable: &BTreeSet<String>,
-        glide_through: &BTreeSet<String>,
+        trapdoors: &BTreeSet<String>,     // LOOKUP
+        climbable: &BTreeSet<String>,     // LOOKUP
+        glide_through: &BTreeSet<String>, // LOOKUP
     ) -> io::Result<Self> {
+        // ORDER-FREE: any() with a constant error
         for names in [trapdoors, climbable, glide_through] {
             if names.iter().any(|n| registry.default_state(n).is_none()) {
                 return Err(invalid("unknown climbing block member"));

@@ -1,8 +1,10 @@
 //! Role-neutral mount helpers shared by server riding, client HUD/guide, and remote vehicles.
+use mod_api::EntityTypeKey;
 use sunrise_core::geometry::Vec3;
 use sunrise_sim::{
     mobs::{Species, equine},
     sprint::Keys,
+    store::riding_authority::is_jumpable_mount_kind,
 };
 
 pub fn steering_item(species: Species, main: Option<&str>, offhand: Option<&str>) -> bool {
@@ -28,108 +30,65 @@ impl MountState {
         self.jump_scale = 0.0;
     }
 }
-/// `EntityAttachments.transformPoint`: `Vec3.yRot(-yRot * (float) (Math.PI / 180.0))`,
-/// an attachment point turned with the vehicle.
+
+/// `EntityAttachments.transformPoint`: an attachment point turned with the vehicle (`Vec3.yRot(-yRot * (float) (Math.PI / 180.0))`).
 pub(in crate::game) fn turned(a: [f64; 3], yaw: f32) -> Vec3 {
     Vec3::new(a[0], a[1], a[2]).rotate_y(-yaw * (std::f64::consts::PI / 180.0) as f32)
 }
 
-/// `Entity.getPassengerRidingPosition` for a player on `m`: the vehicle's
-/// attachment point, turned with it, less the player's own vehicle attachment
-/// (`Avatar.DEFAULT_VEHICLE_ATTACHMENT`, a `Vec3(0.0, 0.6, 0.0)` of doubles).
-pub(in crate::game) fn seat_of(m: &sunrise_sim::mobs::Mob, attachment: [f64; 3]) -> Vec3 {
-    let at = turned(attachment, m.yaw);
+/// `Entity.getPassengerRidingPosition` less the rider's own vehicle attachment (`Avatar.DEFAULT_VEHICLE_ATTACHMENT` is `rider_offset` high).
+pub fn seat_position_from(
+    vehicle_pos: Vec3,
+    vehicle_yaw: f32,
+    attachment: [f64; 3],
+    rider_offset: f64,
+) -> Vec3 {
+    let at = turned(attachment, vehicle_yaw);
     Vec3::new(
-        m.core.position.x + at.x,
-        m.core.position.y + at.y - 0.6,
-        m.core.position.z + at.z,
+        vehicle_pos.x + at.x,
+        vehicle_pos.y + at.y - rider_offset,
+        vehicle_pos.z + at.z,
     )
 }
 
-impl crate::game::CommonGame<'_> {
-    pub fn mount_index(&self) -> Option<usize> {
-        let id = self.riding?;
-        self.entities.mobs.iter().position(|m| m.core.id == id)
-    }
+/// `PlayerRideableJumping` by species: horses, camels and nautili (the dash).
+pub fn jumps(species: Species) -> bool {
+    equine::is_equine(species) || sunrise_sim::mobs::nautilus::is_nautilus(species)
+}
 
-    /// `PlayerRideableJumping`: horses, camels and nautili (the dash).
-    pub fn jumps(species: Species) -> bool {
-        equine::is_equine(species) || sunrise_sim::mobs::nautilus::is_nautilus(species)
-    }
+/// `PlayerRideableJumping` by entity kind: the vehicle kinds whose jump bar the client drives.
+pub const fn jumps_kind(kind: EntityTypeKey) -> bool {
+    is_jumpable_mount_kind(kind)
+}
 
-    pub fn charge_mount_jump(&mut self, i: usize, keys: Keys) -> f32 {
-        let saddled =
-            self.entities.mobs[i].extra.saddled() && Self::jumps(self.entities.mobs[i].species());
-        let mut jump = 0.0;
-        if saddled {
-            let st = &mut self.mount;
-            if st.jump_ticks < 0 {
-                st.jump_ticks += 1;
-                if st.jump_ticks == 0 {
-                    st.jump_scale = 0.0;
-                }
-            }
-            if st.was_jumping && !keys.jump {
-                st.jump_ticks = -10;
-                let amount = (st.jump_scale * 100.0).floor() as i32;
-                jump = equine::jump_pending_scale(amount);
-            } else if !st.was_jumping && keys.jump {
-                st.jump_ticks = 0;
+/// `LocalPlayer.aiStep`'s jump bar: charges while jump is held and returns the pending scale on release.
+pub fn charge_mount_jump_state(st: &mut MountState, saddled_jumpable: bool, keys: Keys) -> f32 {
+    let mut jump = 0.0;
+    if saddled_jumpable {
+        if st.jump_ticks < 0 {
+            st.jump_ticks += 1;
+            if st.jump_ticks == 0 {
                 st.jump_scale = 0.0;
-            } else if st.was_jumping {
-                st.jump_ticks += 1;
-                st.jump_scale = if st.jump_ticks < 10 {
-                    st.jump_ticks as f32 * 0.1
-                } else {
-                    0.8 + 2.0 / (st.jump_ticks - 9) as f32 * 0.1
-                };
             }
-            st.was_jumping = keys.jump;
         }
-        jump
+        if st.was_jumping && !keys.jump {
+            st.jump_ticks = -10;
+            let amount = (st.jump_scale * 100.0).floor() as i32;
+            jump = equine::jump_pending_scale(amount);
+        } else if !st.was_jumping && keys.jump {
+            st.jump_ticks = 0;
+            st.jump_scale = 0.0;
+        } else if st.was_jumping {
+            st.jump_ticks += 1;
+            st.jump_scale = if st.jump_ticks < 10 {
+                st.jump_ticks as f32 * 0.1
+            } else {
+                0.8 + 2.0 / (st.jump_ticks - 9) as f32 * 0.1
+            };
+        }
+        st.was_jumping = keys.jump;
+    } else {
+        st.jump_scale = 0.0;
     }
+    jump
 }
-
-pub trait MountsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
-    /// `positionRider`: the player sits on the mount after it moves.
-    fn position_rider(&mut self) {
-        let Some(i) = self.mount_index() else {
-            return;
-        };
-        let (mob_id, is_happy_ghast) = {
-            let m = &self.entities.mobs[i];
-            (m.core.id, m.species() == Species::HappyGhast)
-        };
-        let seat_index = if is_happy_ghast {
-            self.side_own_passenger_index(mob_id)
-        } else {
-            0
-        };
-        let m = &self.entities.mobs[i];
-        let mut at = if sunrise_sim::mobs::camel::is_camel(m.species()) {
-            seat_of(m, sunrise_sim::mobs::camel::passenger_attachment(m))
-        } else {
-            seat_of(m, sunrise_sim::mobs::riders::type_attachment(m))
-        };
-        if is_happy_ghast {
-            at = seat_of(
-                m,
-                sunrise_sim::mobs::riders::passenger_attachment_at(m, seat_index),
-            );
-        }
-        let rear = turned(equine::rear_offset(m), m.yaw);
-        at = Vec3::new(at.x + rear.x, at.y + rear.y, at.z + rear.z);
-        let common = self.common_mut();
-        let first = common.posed_rider != common.riding;
-        common.posed_rider = common.riding;
-        if let Some(p) = common.player.as_mut() {
-            common.previous_position = if first { at } else { p.position };
-            p.position = at;
-            p.velocity = Vec3::ZERO;
-            p.fall_distance = 0.0;
-        }
-    }
-}
-impl<'__sg, G: crate::game::SideGame<'__sg>> MountsCommonGameExt1<'__sg> for G {}
-
-use crate::game::side_ops::mobs_rest::MobsRestSideGameExt as _;

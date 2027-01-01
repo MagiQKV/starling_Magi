@@ -296,18 +296,18 @@ pub fn decode_operation(bytes: &[u8], states: &dyn StateValidator) -> Result<Ope
         let Tag::Compound(cell_map) = cell_tag else {
             return Err(OpError::Malformed("cell is not a compound"));
         };
-        let world = match cell_map.get(&"world".into()) {
+        let world = match cell_map.get_str("world") {
             Some(Tag::IntArray(values)) if values.len() == 3 => [values[0], values[1], values[2]],
             _ => return Err(OpError::Malformed(leak_key("world"))),
         };
-        let local = match cell_map.get(&"local".into()) {
+        let local = match cell_map.get_str("local") {
             Some(Tag::ByteArray(values)) if values.len() == 3 => {
                 [values[0] as i8, values[1] as i8, values[2] as i8]
             }
             _ => return Err(OpError::Malformed(leak_key("local"))),
         };
-        let before = decode_image(cell_map.get(&"before".into()), states, &mut entity_bytes)?;
-        let after = decode_image(cell_map.get(&"after".into()), states, &mut entity_bytes)?;
+        let before = decode_image(cell_map.get_str("before"), states, &mut entity_bytes)?;
+        let after = decode_image(cell_map.get_str("after"), states, &mut entity_bytes)?;
         cells.push(OperationCell {
             world,
             local,
@@ -339,14 +339,14 @@ fn decode_image(
     let Tag::Compound(map) = tag.ok_or(OpError::Malformed(leak_key("image")))? else {
         return Err(OpError::Malformed("image is not a compound"));
     };
-    let name = match map.get(&"state".into()) {
+    let name = match map.get_str("state") {
         Some(Tag::String(value)) => value
             .to_string()
             .map_err(|_| OpError::Malformed("state name is not valid UTF-16"))?,
         _ => return Err(OpError::Malformed(leak_key("state"))),
     };
     let mut properties = Vec::new();
-    if let Some(properties_map) = map.get(&"properties".into()) {
+    if let Some(properties_map) = map.get_str("properties") {
         let Tag::Compound(properties_map) = properties_map else {
             return Err(OpError::Malformed(leak_key("properties")));
         };
@@ -368,7 +368,7 @@ fn decode_image(
     if !states.known(&name, &properties) {
         return Err(OpError::UnknownState);
     }
-    let entity = match map.get(&"entity".into()) {
+    let entity = match map.get_str("entity") {
         Some(entity) => {
             let size = nbt::write_named(
                 &NamedTag {

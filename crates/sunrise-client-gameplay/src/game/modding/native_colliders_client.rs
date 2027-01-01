@@ -1,11 +1,12 @@
 use crate::game::ClientGame;
-use mod_api::EntityRef;
+use mod_api::EntityId;
 use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::native_collider_state::{
     Placement, PlacementKey, origin_bits, stack_in_graph,
 };
 use sunrise_protocol::collider_sync::{self, Message};
 use sunrise_sim::colliders::ColliderState;
+use sunrise_sim::store::occupant::ClientOccupant;
 
 impl ClientGame<'_> {
     /// A client forgets the collider of an entity the server stopped showing it.
@@ -38,16 +39,25 @@ impl ClientGame<'_> {
 
     /// Where the collider entity `id` stands in the client's view.
     pub fn client_collider_origin(&self, id: u32) -> Option<Vec3> {
-        let epoch = self.common.native_lifecycle.epoch()?;
-        let at = self.native_client_tracked(EntityRef::new(epoch, id))?.1;
+        let at = self
+            .native_client_tracked(self.client_entity_ref_by_wire(id)?)?
+            .1;
         Some(Vec3::new(at[0], at[1], at[2]))
     }
 
     pub(in crate::game::client_side) fn client_vehicle_stack(&self, id: u32) -> Vec<u32> {
-        let Some(remote) = &self.client.remote else {
+        let Some(key) = EntityId::new(id).and_then(|wire| self.client.replicas.key_by_wire(wire))
+        else {
             return vec![id];
         };
-        stack_in_graph(&remote.passenger_vehicles, id)
+        stack_in_graph(
+            self.client.replica_store.view().riding(),
+            ClientOccupant(key),
+        )
+        .into_iter()
+        .filter_map(|member| self.client.replicas.wire_of_key(member.key()))
+        .map(EntityId::get)
+        .collect()
     }
 
     /// The frame the collider of entity `id` has now on the client.
@@ -74,10 +84,13 @@ impl ClientGame<'_> {
     }
 
     pub(in crate::game::client_side) fn client_is_alone(&self, id: u32) -> bool {
-        self.client
-            .remote
-            .as_ref()
-            .is_none_or(|r| r.passenger_vehicle(id).is_none() && !r.has_passengers(id))
+        let Some(key) = EntityId::new(id).and_then(|wire| self.client.replicas.key_by_wire(wire))
+        else {
+            return true;
+        };
+        let riding = self.client.replica_store.view().riding();
+        let key = ClientOccupant(key);
+        riding.vehicle_of(key).is_none() && !riding.has_passengers(key)
     }
 
     pub(in crate::game::client_side) fn client_stack_is(&self, id: u32, kept: &[u32]) -> bool {
@@ -93,9 +106,12 @@ impl ClientGame<'_> {
     }
 
     /// The colliders of the client's current level, where they stand now.
-    pub fn client_placed_moving_colliders(&mut self) -> sunrise_world::moving_colliders::Prepared {
+    pub fn client_placed_moving_colliders(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> sunrise_world::moving_colliders::Prepared {
         use sunrise_world::moving_colliders::{Placed, Prepared};
-        let level = self.common.dim;
+        let level = lp.common.lv.dim();
         let mut any = false;
         self.client_each_collider(|_, _| {
             any = true;
@@ -162,19 +178,20 @@ impl ClientGame<'_> {
     /// Runs `f` with the client's moving colliders and collision parts scoped (no history).
     pub(in crate::game) fn client_in_this_levels_colliders<R>(
         &mut self,
-        f: impl FnOnce(&mut Self) -> R,
+        lp: &mut crate::game::ClientTurn,
+        f: impl FnOnce(&mut Self, &mut crate::game::ClientTurn) -> R,
     ) -> R {
         use sunrise_world::moving_colliders::{HistoryScope, Scope};
 
         let level = self.client_collider_level();
         if level.is_some_and(Scope::covers) {
-            return f(self);
+            return f(self, lp);
         }
-        let placed = self.client_placed_moving_colliders();
-        let _parts = self.common.collision_parts();
+        let placed = self.client_placed_moving_colliders(lp);
+        let _parts = self.common.collision_parts(&lp.common);
         let _history = HistoryScope::replace(None);
         let _scope = Scope::enter_level(level, placed);
-        f(self)
+        f(self, lp)
     }
 }
 

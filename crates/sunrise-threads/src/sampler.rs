@@ -305,6 +305,8 @@ struct ThreadState {
     )]
     rings: Mutex<Vec<Box<Ring>>>,
     armed: AtomicBool,
+    // A stopping session keeps its claim until it has drained the ring.
+    claimed: AtomicBool,
     /// Bytes of stack each sample copies; 0 means the handler walks frame pointers instead.
     copy_bytes: AtomicUsize,
     busy: AtomicBool,
@@ -346,14 +348,77 @@ impl ThreadState {
     }
 }
 
-static REGISTRY: Mutex<Vec<Arc<ThreadState>>> = Mutex::new(Vec::new());
+type Selector = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
+struct ActiveSession {
+    id: u64,
+    config: Config,
+    copy_bytes: usize,
+    ring_bytes: usize,
+    rttime_wall_only: bool,
+    select: Selector,
+    /// Late-registered threads armed for this session; keeps rings alive across thread exit until drain/stop.
+    enrolled: Vec<Arc<ThreadState>>,
+    /// First arming error seen during late registration for this session.
+    error: Option<io::Error>,
+}
+
+struct Registry {
+    next_id: u64,
+    threads: Vec<Arc<ThreadState>>,
+    active: Vec<ActiveSession>,
+}
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    next_id: 1,
+    threads: Vec::new(),
+    active: Vec::new(),
+});
+
+#[cfg(test)]
+pub(crate) static TEST_SESSIONS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn arm_thread(
+    state: &ThreadState,
+    config: Config,
+    copy_bytes: usize,
+    ring_bytes: usize,
+    rttime_wall_only: bool,
+) -> io::Result<()> {
+    state.ring_of(ring_bytes)?.clear();
+    state.seen.store(0, Relaxed);
+    for counter in [&state.samples, &state.timed, &state.timed_ns] {
+        counter.store(0, Relaxed);
+    }
+    state.copy_bytes.store(copy_bytes, Relaxed);
+    if !rttime_wall_only {
+        *state.timer.lock().unwrap() = Some(os::arm(&state.target, config.hz)?);
+    }
+    if config.wall || rttime_wall_only {
+        let period = 1_000_000_000 / u64::from(config.hz.max(1));
+        state.wall_period_ns.store(period, Relaxed);
+        state.wall_cpu_ns.store(0, Relaxed);
+        match os::arm_wall(&state.target, config.hz) {
+            Ok(timer) => *state.wall_timer.lock().unwrap() = Some(timer),
+            Err(error) => {
+                state.disarm();
+                return Err(error);
+            }
+        }
+    }
+    state.claimed.store(true, Relaxed);
+    state.armed.store(true, Release);
+    Ok(())
+}
 
 struct Registered(Arc<ThreadState>);
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        let mut registry = REGISTRY.lock().unwrap();
-        registry.retain(|s| !Arc::ptr_eq(s, &self.0));
+        {
+            let mut registry = REGISTRY.lock().unwrap();
+            registry.threads.retain(|s| !Arc::ptr_eq(s, &self.0));
+        }
         self.0.disarm();
         LOCAL.with(|l| l.set(std::ptr::null()));
     }
@@ -375,9 +440,32 @@ pub fn sampled_thread(name: &'static str) -> bool {
             bounds,
             ..Default::default()
         });
-        REGISTRY.lock().unwrap().push(state.clone());
         LOCAL.with(|l| l.set(Arc::as_ptr(&state)));
-        *g = Some(Registered(state));
+        *g = Some(Registered(state.clone()));
+        drop(g);
+        let mut registry = REGISTRY.lock().unwrap();
+        registry.threads.push(state.clone());
+        for active in &mut registry.active {
+            if (active.select)(name) && !state.claimed.load(Acquire) {
+                match arm_thread(
+                    &state,
+                    active.config,
+                    active.copy_bytes,
+                    active.ring_bytes,
+                    active.rttime_wall_only,
+                ) {
+                    Ok(()) => {
+                        active.enrolled.push(state.clone());
+                        break;
+                    }
+                    Err(err) => {
+                        if active.error.is_none() {
+                            active.error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
         true
     })
 }
@@ -510,17 +598,45 @@ pub struct Stats {
 /// Threads being sampled; dropping it (or `stop`) cancels their timers.
 pub struct Session {
     rttime_wall_only: bool,
+    active_id: Option<u64>,
+    enrollment_error: Option<io::Error>,
     threads: Vec<Arc<ThreadState>>,
     unwinder: Option<eh::StackUnwinder>,
     unwound: u64,
     unwind_ns: u64,
 }
 
+enum Select<'a> {
+    Once(&'a dyn Fn(&str) -> bool),
+    Follow(Selector),
+}
+
+impl Select<'_> {
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Once(select) => select(name),
+            Self::Follow(select) => select(name),
+        }
+    }
+}
+
 /// Starts sampling every registered thread `select` accepts and that no other session samples.
 pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Session> {
+    start_inner(config, Select::Once(&select))
+}
+
+/// Like [`start`], and also arms matching threads registered while the session is active.
+pub(crate) fn start_following(
+    config: Config,
+    select: impl Fn(&str) -> bool + Send + Sync + 'static,
+) -> io::Result<Session> {
+    start_inner(config, Select::Follow(Box::new(select)))
+}
+
+fn start_inner(config: Config, select: Select<'_>) -> io::Result<Session> {
     let rttime_wall_only = !os::cpu_timers_allowed()?;
     os::install_handler()?;
-    let copy = match config.unwind {
+    let copy_bytes = match config.unwind {
         Unwind::FramePointer => 0,
         Unwind::Auto if unwind::frame_pointers_present() => 0,
         _ => config.stack_copy_kib.max(1) * 1024,
@@ -529,36 +645,24 @@ pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Sessio
         0 => 2 * config.hz as usize,
         n => n,
     } * (1 + usize::from(config.wall && !rttime_wall_only));
-    let ring_bytes = samples.max(2) * align8(HDR + copy.max(MAX_FRAMES * 8));
-    let registry = REGISTRY.lock().unwrap();
+    let ring_bytes = samples.max(2) * align8(HDR + copy_bytes.max(MAX_FRAMES * 8));
     let mut session = Session {
         rttime_wall_only,
+        active_id: None,
+        enrollment_error: None,
         threads: Vec::new(),
         unwinder: None,
         unwound: 0,
         unwind_ns: 0,
     };
+    let mut registry = REGISTRY.lock().unwrap();
     for state in registry
+        .threads
         .iter()
-        .filter(|s| select(s.name) && !s.armed.load(Acquire))
+        .filter(|s| select.matches(s.name) && !s.claimed.load(Acquire))
     {
-        state.ring_of(ring_bytes)?.clear();
-        state.seen.store(0, Relaxed);
-        for counter in [&state.samples, &state.timed, &state.timed_ns] {
-            counter.store(0, Relaxed);
-        }
-        state.copy_bytes.store(copy, Relaxed);
-        state.armed.store(true, Release);
+        arm_thread(state, config, copy_bytes, ring_bytes, rttime_wall_only)?;
         session.threads.push(state.clone());
-        if !rttime_wall_only {
-            *state.timer.lock().unwrap() = Some(os::arm(&state.target, config.hz)?);
-        }
-        if config.wall || rttime_wall_only {
-            let period = 1_000_000_000 / u64::from(config.hz.max(1));
-            state.wall_period_ns.store(period, Relaxed);
-            state.wall_cpu_ns.store(0, Relaxed);
-            *state.wall_timer.lock().unwrap() = Some(os::arm_wall(&state.target, config.hz)?);
-        }
     }
     if session.threads.is_empty() {
         return Err(io::Error::new(
@@ -566,10 +670,56 @@ pub fn start(config: Config, select: impl Fn(&str) -> bool) -> io::Result<Sessio
             "no sampled thread matches",
         ));
     }
+    if let Select::Follow(select) = select {
+        let id = registry.next_id;
+        registry.next_id += 1;
+        registry.active.push(ActiveSession {
+            id,
+            config,
+            copy_bytes,
+            ring_bytes,
+            rttime_wall_only,
+            select,
+            enrolled: Vec::new(),
+            error: None,
+        });
+        session.active_id = Some(id);
+    }
     Ok(session)
 }
 
 impl Session {
+    fn sync_enrolled(&mut self) {
+        let Some(id) = self.active_id else {
+            return;
+        };
+        let mut registry = REGISTRY.lock().unwrap();
+        if let Some(active) = registry.active.iter_mut().find(|a| a.id == id) {
+            self.threads.append(&mut active.enrolled);
+            if self.enrollment_error.is_none() {
+                self.enrollment_error = active.error.take();
+            }
+        }
+    }
+
+    pub(crate) fn detach_enrollment(&mut self) -> Option<io::Error> {
+        if let Some(id) = self.active_id.take() {
+            let mut registry = REGISTRY.lock().unwrap();
+            if let Some(pos) = registry.active.iter().position(|a| a.id == id) {
+                let mut active = registry.active.swap_remove(pos);
+                self.threads.append(&mut active.enrolled);
+                if self.enrollment_error.is_none() {
+                    self.enrollment_error = active.error.take();
+                }
+            }
+        }
+        self.enrollment_error.take()
+    }
+
+    pub(crate) fn take_enrollment_error(&mut self) -> Option<io::Error> {
+        self.enrollment_error.take()
+    }
+
     /// Whether a zero RTTIME limit switched the session to monotonic-clock timers only.
     pub fn rttime_wall_only(&self) -> bool {
         self.rttime_wall_only
@@ -577,6 +727,7 @@ impl Session {
 
     /// Hands every record written so far, thread by thread, to `f`; stack copies are unwound here, on the calling thread.
     pub fn drain(&mut self, mut f: impl FnMut(&str, &Record)) {
+        self.sync_enrolled();
         let mut refreshed = false;
         for state in &self.threads {
             state.ring().unwrap().drain(|header, payload| {
@@ -636,15 +787,24 @@ impl Session {
 
     /// Cancels the timers, then drains what is left.
     pub fn stop(mut self, f: impl FnMut(&str, &Record)) -> Stats {
+        let _ = self.detach_enrollment();
         self.threads.iter().for_each(|s| s.disarm());
         self.drain(f);
-        self.stats()
+        let stats = self.stats();
+        for state in self.threads.drain(..) {
+            state.claimed.store(false, Release);
+        }
+        stats
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.threads.iter().for_each(|s| s.disarm());
+        let _ = self.detach_enrollment();
+        for state in &self.threads {
+            state.disarm();
+            state.claimed.store(false, Release);
+        }
     }
 }
 

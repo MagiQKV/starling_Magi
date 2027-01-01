@@ -54,8 +54,10 @@ fn an_unknown_loot_function_refuses_world_open() {
         "loot_table/refused_test:bad",
         UNKNOWN_FUNCTION,
         |game, _| {
-            let scratch = tempfile::tempdir().unwrap();
-            assert!(game.load_world(request(scratch.path())).is_err());
+            game.with_turn(|game, lp| {
+                let scratch = tempfile::tempdir().unwrap();
+                assert!(game.load_world(lp, request(scratch.path())).is_err());
+            });
         },
     );
 }
@@ -68,15 +70,17 @@ fn an_unknown_loot_function_fails_reload_and_keeps_the_old_tables() {
         "loot_table/refused_test:bad",
         UNKNOWN_FUNCTION,
         |game, enabled| {
-            let scratch = tempfile::tempdir().unwrap();
-            game.load_world(request(scratch.path())).unwrap();
-            let old = game.server.world_tables.0.as_ref().map(std::ptr::from_ref);
-            enabled.store(true, Ordering::SeqCst);
-            assert!(!game.run_command("reload"));
-            assert_eq!(
-                old,
-                game.server.world_tables.0.as_ref().map(std::ptr::from_ref)
-            );
+            game.with_turn(|game, lp| {
+                let scratch = tempfile::tempdir().unwrap();
+                game.load_world(lp, request(scratch.path())).unwrap();
+                let old = game.server.world_tables.0.as_ref().map(std::ptr::from_ref);
+                enabled.store(true, Ordering::SeqCst);
+                assert!(!game.run_command(lp, "reload"));
+                assert_eq!(
+                    old,
+                    game.server.world_tables.0.as_ref().map(std::ptr::from_ref)
+                );
+            });
         },
     );
 }
@@ -89,10 +93,12 @@ fn an_advancement_requiring_a_missing_criterion_refuses_the_load() {
         "advancement/refused_test:ghost",
         MISSING_CRITERION,
         |game, enabled| {
-            let scratch = tempfile::tempdir().unwrap();
-            game.load_world(request(scratch.path())).unwrap();
-            enabled.store(true, Ordering::SeqCst);
-            assert!(!game.run_command("reload"));
+            game.with_turn(|game, lp| {
+                let scratch = tempfile::tempdir().unwrap();
+                game.load_world(lp, request(scratch.path())).unwrap();
+                enabled.store(true, Ordering::SeqCst);
+                assert!(!game.run_command(lp, "reload"));
+            });
         },
     );
 }
@@ -105,8 +111,10 @@ fn a_recipe_with_an_unknown_result_item_refuses_world_open() {
         "recipe/refused_test:bad",
         UNKNOWN_RESULT,
         |game, _| {
-            let scratch = tempfile::tempdir().unwrap();
-            assert!(game.load_world(request(scratch.path())).is_err());
+            game.with_turn(|game, lp| {
+                let scratch = tempfile::tempdir().unwrap();
+                assert!(game.load_world(lp, request(scratch.path())).is_err());
+            });
         },
     );
 }
@@ -119,15 +127,17 @@ fn a_recipe_with_an_unknown_result_item_fails_reload_and_keeps_the_old_recipes()
         "recipe/refused_test:bad",
         UNKNOWN_RESULT,
         |game, enabled| {
-            let scratch = tempfile::tempdir().unwrap();
-            game.load_world(request(scratch.path())).unwrap();
-            let old = game.server.world_tables.0.as_ref().map(std::ptr::from_ref);
-            enabled.store(true, Ordering::SeqCst);
-            assert!(!game.run_command("reload"));
-            assert_eq!(
-                old,
-                game.server.world_tables.0.as_ref().map(std::ptr::from_ref)
-            );
+            game.with_turn(|game, lp| {
+                let scratch = tempfile::tempdir().unwrap();
+                game.load_world(lp, request(scratch.path())).unwrap();
+                let old = game.server.world_tables.0.as_ref().map(std::ptr::from_ref);
+                enabled.store(true, Ordering::SeqCst);
+                assert!(!game.run_command(lp, "reload"));
+                assert_eq!(
+                    old,
+                    game.server.world_tables.0.as_ref().map(std::ptr::from_ref)
+                );
+            });
         },
     );
 }

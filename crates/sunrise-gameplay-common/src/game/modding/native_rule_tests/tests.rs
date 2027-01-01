@@ -301,9 +301,9 @@ fn three_block_template(resources: &StructureResources) -> StructureTemplate {
     let nbt = sunrise_core::json_nbt::json_to_tag(&serde_json::json!({
         "size": [3, 1, 1],
         "palette": [
-            {"Name": "minecraft:stone"},
-            {"Name": "minecraft:oak_stairs", "Properties": {"facing": "north"}},
-            {"Name": "minecraft:oak_stairs", "Properties": {"facing": "east"}}
+            {"id": "minecraft:stone"},
+            {"id": "minecraft:oak_stairs", "properties": {"facing": "north"}},
+            {"id": "minecraft:oak_stairs", "properties": {"facing": "east"}}
         ],
         "blocks": [
             {"pos": [0, 0, 0], "state": 0},

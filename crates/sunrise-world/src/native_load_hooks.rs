@@ -1,7 +1,10 @@
 //! Callbacks into the executable for data-loading native trait mods.
-use crate::{loot::LootTags, native_load_context::LoadContext};
+use crate::{
+    loot::{LootTags, bind::LootRegistry},
+    native_load_context::LoadContext,
+};
 use serde_json::{Map, Value};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Data-loading hooks, installed before any data loads. Earlier loads see no mods.
 pub struct NativeLoadHooks {
@@ -9,6 +12,8 @@ pub struct NativeLoadHooks {
     pub loot_ability: fn(&dyn crate::loot::LootAbilityTool, &str, &dyn LootTags, &mut bool),
     pub loot_table_load: fn(&LoadContext, &str, &mut Value),
     pub modify_default_components: fn(&LoadContext, &str, &mut Map<String, Value>),
+    /// The mods' loot condition and function codecs, read when a load binds loot rules; `None` without mods.
+    pub loot_registry: fn() -> Option<Arc<dyn LootRegistry>>,
 }
 
 static HOOKS: OnceLock<NativeLoadHooks> = OnceLock::new();
@@ -43,6 +48,11 @@ pub(crate) fn loot_ability(
     if let Some(hooks) = HOOKS.get() {
         (hooks.loot_ability)(tool, ability, tags, holds);
     }
+}
+
+/// The mods' loot codec table, for a load that binds loot rules without a generation of its own.
+pub fn loot_registry() -> Option<Arc<dyn LootRegistry>> {
+    HOOKS.get().and_then(|hooks| (hooks.loot_registry)())
 }
 
 /// Item-layer defaults supplied by the executable, without a dependency from world to items.

@@ -9,10 +9,11 @@ impl crate::game::ServerGame<'_> {
     #[inline(never)]
     pub(in crate::game) fn native_makes_piglins_neutral(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         stack: &ItemStack,
         wearer: LivingRef,
         neutral: &mut bool,
     ) {
-        self.fire_makes_piglins_neutral(stack, wearer, neutral);
+        self.fire_makes_piglins_neutral(lp, stack, wearer, neutral);
     }
 }

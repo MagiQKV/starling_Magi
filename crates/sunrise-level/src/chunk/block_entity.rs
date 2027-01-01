@@ -465,8 +465,8 @@ pub struct TrialSpawner {
     pub ominous: ConfigSlot,
     pub target_cooldown_length: i32,
     pub required_player_range: i32,
-    pub detected_players: JavaHashSet<JavaUuid>,
-    pub current_mobs: JavaHashSet<JavaUuid>,
+    pub detected_players: JavaHashSet<JavaUuid>, // ORDER: TrialSpawnerStateData.detectedPlayers
+    pub current_mobs: JavaHashSet<JavaUuid>,     // ORDER: TrialSpawnerStateData.currentMobs
     pub cooldown_ends_at: i64,
     pub next_mob_spawns_at: i64,
     pub total_mobs_spawned: i32,

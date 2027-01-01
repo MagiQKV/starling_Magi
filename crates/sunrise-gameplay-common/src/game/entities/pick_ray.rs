@@ -1,6 +1,7 @@
 //! Shared raycast pick core and role-dispatched crosshair targeting wrappers.
 use super::{Hit, SideGame};
 use sunrise_core::geometry::{Aabb, Vec3};
+use sunrise_sim::store::key::EntityKey;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PickCandidate {
@@ -38,6 +39,7 @@ impl PickAccumulator {
 
     pub fn consider_candidate<'g, G: SideGame<'g>>(
         &mut self,
+        lp: &crate::game::Turn<G::TurnSide>,
         game: &G,
         candidate: PickCandidate,
     ) -> bool {
@@ -47,23 +49,24 @@ impl PickAccumulator {
         }
         self.accept(
             candidate,
-            game.side_pick_shares_vehicle(candidate.id),
+            game.side_pick_shares_vehicle(lp, candidate.id),
             false,
         )
     }
 
     pub fn consider_box<'g, G: SideGame<'g>>(
         &mut self,
+        lp: &crate::game::Turn<G::TurnSide>,
         game: &G,
         id: u32,
         from: Vec3,
         to: Vec3,
         bb: Aabb,
     ) -> bool {
-        let Some(candidate) = game.test_pick_box(id, from, to, bb) else {
+        let Some(candidate) = game.test_pick_box(lp, id, from, to, bb) else {
             return false;
         };
-        self.consider_candidate(game, candidate)
+        self.consider_candidate(lp, game, candidate)
     }
 
     pub fn accept(&mut self, candidate: PickCandidate, same_vehicle: bool, allowed: bool) -> bool {
@@ -88,26 +91,33 @@ impl PickAccumulator {
     }
 }
 
-impl crate::game::CommonGame<'_> {
-    /// `Entity.canBePickedFromInside`, false only for a sulfur cube holding a body item.
-    pub(in crate::game) fn pickable_from_inside(&self, id: u32) -> bool {
-        !self.entities.mobs.iter().any(|m| {
-            m.core.id == id
-                && m.species() == sunrise_sim::mobs::Species::SulfurCube
-                && sunrise_sim::mobs::sulfur_cube::has_body(m)
-        })
-    }
-}
-
 pub trait PickRayGameExt1<'__sg>: crate::game::SideGame<'__sg> {
+    /// `Entity.canBePickedFromInside`, false only for a sulfur cube holding a body item.
+    fn pickable_from_inside(&self, lp: &crate::game::Turn<Self::TurnSide>, id: u32) -> bool {
+        !self
+            .side_entity_key_of_wire(lp, id)
+            .and_then(|key| lp.common.lv.bodies.mobs.get(key))
+            .is_some_and(|m| {
+                m.species() == sunrise_sim::mobs::Species::SulfurCube
+                    && sunrise_sim::mobs::sulfur_cube::has_body(m)
+            })
+    }
+
     /// Vanilla `ProjectileUtil.getEntityHitResult` per-box test (`AABB.contains` and `AABB.clip`).
-    fn test_pick_box(&self, id: u32, from: Vec3, to: Vec3, bb: Aabb) -> Option<PickCandidate> {
-        if self.side_is_pick_camera(id) {
+    fn test_pick_box(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        id: u32,
+        from: Vec3,
+        to: Vec3,
+        bb: Aabb,
+    ) -> Option<PickCandidate> {
+        if self.side_is_pick_camera(lp, id) {
             return None;
         }
         let clip_point = bb.clip(from, to);
         if bb.contains(from) {
-            if !self.pickable_from_inside(id) {
+            if !self.pickable_from_inside(lp, id) {
                 return None;
             }
             let at = clip_point.unwrap_or(from);
@@ -128,52 +138,58 @@ pub trait PickRayGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         }
     }
 
-    fn aim(&self) -> Option<([f64; 3], [f64; 3])> {
-        self.side_aim()
+    fn aim(&self, lp: &crate::game::Turn<Self::TurnSide>) -> Option<([f64; 3], [f64; 3])> {
+        self.side_aim(lp)
     }
 
-    fn pick(&self) -> Option<Hit> {
-        self.side_pick()
+    fn pick(&self, lp: &mut crate::game::Turn<Self::TurnSide>) -> Option<Hit> {
+        self.side_pick(lp)
     }
 
-    fn pick_unfiltered(&self) -> Option<Hit> {
-        self.side_pick_unfiltered()
+    fn pick_unfiltered(&self, lp: &crate::game::Turn<Self::TurnSide>) -> Option<Hit> {
+        self.side_pick_unfiltered(lp)
     }
 
-    fn mob_hit(&self) -> Option<(usize, f64, [f64; 3])> {
-        self.side_mob_hit()
+    fn mob_hit(
+        &self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+    ) -> Option<(EntityKey, f64, [f64; 3])> {
+        self.side_mob_hit(lp)
     }
 
     /// Nearer than the targeted block?
-    fn before_block(&self, distance: f64) -> bool {
-        self.side_block_distance()
+    fn before_block(&self, lp: &mut crate::game::Turn<Self::TurnSide>, distance: f64) -> bool {
+        self.side_block_distance(lp)
             .is_none_or(|block| block > distance)
     }
 
     /// The frame under the crosshair within reach and its distance.
-    fn frame_hit(&self) -> Option<(usize, f64)> {
-        self.side_frame_hit()
+    fn frame_hit(&self, lp: &mut crate::game::Turn<Self::TurnSide>) -> Option<(EntityKey, f64)> {
+        self.side_frame_hit(lp)
     }
 
-    fn boat_hit(&self) -> Option<(usize, f64)> {
-        self.side_boat_hit()
+    fn boat_hit(&self, lp: &mut crate::game::Turn<Self::TurnSide>) -> Option<(EntityKey, f64)> {
+        self.side_boat_hit(lp)
     }
 
-    fn cart_hit(&self) -> Option<(usize, f64)> {
-        self.side_cart_hit()
+    fn cart_hit(&self, lp: &mut crate::game::Turn<Self::TurnSide>) -> Option<(EntityKey, f64)> {
+        self.side_cart_hit(lp)
     }
 
     /// The armor stand under the crosshair, its distance and the hit point.
-    fn armor_stand_hit(&self) -> Option<(usize, f64, [f64; 3])> {
-        self.side_armor_stand_hit()
+    fn armor_stand_hit(
+        &self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+    ) -> Option<(EntityKey, f64, [f64; 3])> {
+        self.side_armor_stand_hit(lp)
     }
 
-    fn painting_hit(&self) -> Option<(usize, f64)> {
-        self.side_painting_hit()
+    fn painting_hit(&self, lp: &mut crate::game::Turn<Self::TurnSide>) -> Option<(EntityKey, f64)> {
+        self.side_painting_hit(lp)
     }
 
-    fn dragon_hit(&self) -> Option<(u32, f64)> {
-        self.side_dragon_hit()
+    fn dragon_hit(&self, lp: &mut crate::game::Turn<Self::TurnSide>) -> Option<(u32, f64)> {
+        self.side_dragon_hit(lp)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -182,6 +198,8 @@ pub trait PickRayGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> PickRayGameExt1<'__sg> for G {}
+
+use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;
 
 use crate::game::side_ops::player::PlayerSideGameExt as _;
 

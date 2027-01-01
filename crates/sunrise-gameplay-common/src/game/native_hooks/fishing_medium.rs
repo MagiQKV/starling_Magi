@@ -10,6 +10,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// the bobber; only called when a mod listens.
     fn native_fishing_medium(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         level: LevelRef,
         bobber: EntityRef,
         position: [f64; 3],
@@ -19,6 +20,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_fishing_medium(
             self,
+            lp,
             level,
             bobber,
             position,

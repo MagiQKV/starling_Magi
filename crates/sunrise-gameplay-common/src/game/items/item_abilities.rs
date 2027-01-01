@@ -71,25 +71,42 @@ pub trait ItemAbilitiesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// `ItemStack.canPerformAction(ability)`, once vanilla answered `vanilla`. A stack whose
     /// item has no part for it keeps `vanilla` at the cost of one table lookup, and the stack
     /// is not looked at.
-    fn stack_can_perform(&self, stack: &ItemStack, ability: &str, vanilla: bool) -> bool {
+    fn stack_can_perform(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        stack: &ItemStack,
+        ability: &str,
+        vanilla: bool,
+    ) -> bool {
         let mut can_perform = vanilla;
         if mod_api::__private::item_listens(mod_api::HookId::CanPerformAction, &stack.item) {
-            self.native_can_perform_action(stack, ability, &mut can_perform);
+            self.native_can_perform_action(lp, stack, ability, &mut can_perform);
         }
         can_perform
     }
 
     /// Whether `stack` shears as shears do (`ability`), vanilla's answer being that the item
     /// is the shears.
-    fn stack_shears(&self, stack: &ItemStack, ability: &str) -> bool {
-        self.stack_can_perform(stack, ability, &*stack.item == "minecraft:shears")
+    fn stack_shears(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        stack: &ItemStack,
+        ability: &str,
+    ) -> bool {
+        self.stack_can_perform(lp, stack, ability, &*stack.item == "minecraft:shears")
     }
 
     /// Whether `stack` carries the `blocks_attacks` component (its own, or its item's unless
     /// removed) as `getUseDuration` and the use animation read it, once the stack's item parts
     /// answered `shield_block`.
-    fn stack_carries_blocks_attacks(&self, stack: &ItemStack, info: Option<&ItemInfo>) -> bool {
+    fn stack_carries_blocks_attacks(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        stack: &ItemStack,
+        info: Option<&ItemInfo>,
+    ) -> bool {
         self.stack_can_perform(
+            lp,
             stack,
             ability::SHIELD_BLOCK,
             stack.carries_component(info, "minecraft:blocks_attacks"),

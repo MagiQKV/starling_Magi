@@ -20,7 +20,9 @@ pub fn read_creation_packs(request: CreationPackRead<'_>) -> Result<()> {
                         None,
                         request.profile_resolver,
                     )?;
-                    server.validate_creation_packs(request.pack_dir, request.selected)
+                    server.with_turn(|server, lp| {
+                        server.validate_creation_packs(lp, request.pack_dir, request.selected)
+                    })
                 };
                 load().map_err(|error| error.to_string())
             })?
@@ -33,6 +35,7 @@ pub fn read_creation_packs(request: CreationPackRead<'_>) -> Result<()> {
 impl ServerGame<'_> {
     pub(in crate::game) fn validate_creation_packs(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pack_dir: Option<&std::path::Path>,
         selected: &[String],
     ) -> Result<()> {
@@ -46,7 +49,7 @@ impl ServerGame<'_> {
             selected,
             &pack.additional_data,
         );
-        let candidate = self.stage_world_tables(&stack, false, &resources)?;
+        let candidate = self.stage_world_tables(lp, &stack, false, &resources)?;
         if let Some(tables) = candidate.tables {
             tables
                 .biomes

@@ -696,7 +696,7 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Deletes what the player agreed to delete, and tidies the pages that listed it.
-    fn catalog_remove(&mut self, project: Project) {
+    fn catalog_remove(&mut self, lp: &mut crate::game::ClientTurn, project: Project) {
         let busy = self
             .client
             .catalog
@@ -714,7 +714,7 @@ impl crate::game::ClientGame<'_> {
         self.client.catalog.notice = Some(
             match starling_catalog::remove(&Self::game_dir(), &project) {
                 Ok(entry) => {
-                    self.after_removal(&entry);
+                    self.after_removal(lp, &entry);
                     (format!("{title} was removed."), false)
                 }
                 Err(e) => (remove_failed(&title, &e), true),
@@ -725,11 +725,11 @@ impl crate::game::ClientGame<'_> {
 
     /// The page that listed a removed file lists what is left. A shader pack that was on goes off
     /// the way the Shader Packs page turns its pack off.
-    fn after_removal(&mut self, entry: &Entry) {
+    fn after_removal(&mut self, lp: &mut crate::game::ClientTurn, entry: &Entry) {
         match entry.kind {
             Kind::Shader => self.after_shader_pack_removed(&entry.file),
             Kind::ResourcePack => {
-                let infos = self.resource_pack_infos();
+                let infos = self.resource_pack_infos(lp);
                 self.client.chat_ui.options.update_pack_infos(infos);
             }
             _ => {
@@ -872,7 +872,7 @@ impl crate::game::ClientGame<'_> {
 
     /// What came since the last frame: a pause in the typing, the keyboard put away, an install
     /// that ended (it goes on with the screen closed).
-    pub(super) fn poll_catalog(&mut self) {
+    pub(super) fn poll_catalog(&mut self, lp: &mut crate::game::ClientTurn) {
         if self.client.catalog.typing && self.keyboard_put_away("catalog") {
             self.client.catalog.typing = false;
         }
@@ -914,7 +914,7 @@ impl crate::game::ClientGame<'_> {
                     // folder watcher only sees what changes with the page open. A selection
                     // made on the page and not yet applied stays.
                     Done::ResourcePack => {
-                        let infos = self.resource_pack_infos();
+                        let infos = self.resource_pack_infos(lp);
                         self.client.chat_ui.options.update_pack_infos(infos);
                     }
                     // The Mods page lists what was found when the game started.
@@ -1080,7 +1080,11 @@ impl crate::game::ClientGame<'_> {
 
     /// While the screen is open it takes every touch. A finger that moves scrolls the list; one
     /// that lifts where it came down acts on the button there.
-    pub(super) fn catalog_touch(&mut self, touch: &Touch) -> bool {
+    pub(super) fn catalog_touch(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        touch: &Touch,
+    ) -> bool {
         if !self.client.catalog.shown {
             return false;
         }
@@ -1169,7 +1173,7 @@ impl crate::game::ClientGame<'_> {
             Act::Remove(index) => self.catalog_ask_remove(index),
             Act::ConfirmRemove => {
                 if let Some(project) = card.removing.take() {
-                    self.catalog_remove(project);
+                    self.catalog_remove(lp, project);
                 }
             }
             Act::CancelRemove => card.removing = None,

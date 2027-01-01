@@ -29,7 +29,7 @@ pub struct RootSystemFeature {
     level_test_distance: i32,
     max_level_deviation: i32,
     root_radius: i32,
-    root_replaceable: Arc<BTreeSet<BlockStateId>>,
+    root_replaceable: Arc<BTreeSet<BlockStateId>>, // LOOKUP
     root_provider: BlockStateProvider,
     root_attempts: i32,
     root_column_max_height: i32,

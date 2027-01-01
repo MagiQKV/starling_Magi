@@ -1,3 +1,5 @@
 # ItemResource::modify_knockback (#4983): prepared resources, each in its own process.
 sunrise-client cut_layout::game::native_components::combat_query_tests::modify_knockback_draws_from_both_streams_on_copies_and_refuses_other_levels lib daily child-process # Uses prepared resources in an isolated process.
 sunrise-client cut_layout::game::native_components::combat_query_tests::modify_knockback_follows_the_damage_source_and_motion lib daily child-process # Uses prepared resources in an isolated process.
+sunrise-client cut_layout::game::native_components::combat_query_tests::modify_knockback_gates_on_the_level_stream_and_applies_on_the_victims_own_random lib daily child-process # Uses prepared resources in an isolated process.
+sunrise-client cut_layout::game::native_components::combat_query_tests::modify_knockback_refuses_a_parked_source_rather_than_dropping_it lib daily child-process # Uses prepared resources in an isolated process.

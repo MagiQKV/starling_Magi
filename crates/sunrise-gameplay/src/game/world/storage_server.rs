@@ -3,30 +3,39 @@ use sunrise_core::random::RandomSource;
 use sunrise_game_data::text::Text;
 use sunrise_gameplay_common::chests::facing_step;
 use sunrise_gameplay_common::chests::is_shulker_box;
+use sunrise_gameplay_common::game::LevelEntities;
 use sunrise_level::containers::{BlockEntity, is_chest_block};
 
+/// `close_ender_chest` for a player's own box, which a turn closes while another player's boxes are in place.
+pub(in crate::game) fn close_ender_chest_of(
+    _world: &mut sunrise_level::world::World,
+    player: &mut crate::game::server_side::ServerPlayer,
+) {
+    player.ender_open = None;
+}
+
 impl ServerGame<'_> {
-    /// Closing it copies the items back and keeps the block entity, as vanilla's
-    /// `EnderChestBlockEntity` persists across open/close (`close_ender_chest`
-    /// must not remove it, or `/data get block` loses it after a use).
-    pub fn close_ender_chest(&mut self) {
-        let Some(key) = self.server.ender_open.take() else {
-            return;
-        };
-        // The items go back to the player: an `EnderChestBlockEntity` holds none, so
-        // nothing of theirs stays in the chunk or in `/data get block`.
-        if let Some(BlockEntity::Chest(items)) = self.common.world.block_entities.get_mut(&key) {
-            self.server.ender_items = std::mem::replace(items, vec![None; 27]);
-        }
+    /// Closing it keeps the block entity, as vanilla's `EnderChestBlockEntity` persists across
+    /// open/close; the items never leave the player's record.
+    pub fn close_ender_chest(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        close_ender_chest_of(&mut lp.common.lv.world, &mut lp.pl);
     }
-    /// Opening an ender chest shows the player's ender inventory in its place.
-    pub fn open_ender_chest(&mut self, key: (i32, i32, i32)) {
-        self.common
-            .world
-            .block_entities
-            .insert(key, BlockEntity::Chest(self.server.ender_items.clone()));
-        self.common.container = Some(key);
-        self.server.ender_open = Some(key);
+    /// Opening an ender chest shows the player's ender inventory in its place; the open is pinned before any open hook runs.
+    pub fn open_ender_chest(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+    ) {
+        let blocks = &mut lp.common.lv.world.block_entities;
+        if blocks.get(&key).is_none() {
+            blocks.insert(key, BlockEntity::Chest(vec![None; 27]));
+        }
+        lp.pl.ender_open =
+            crate::game::server_side::lan_actions_server::ender_open::PendingEnderOpen::capture(
+                &lp.common.lv,
+                key,
+            );
+        lp.common.pl.container = Some(key);
     }
     /// `ServerPlayerGameMode.useItemOn` for a spectator: the block's menu
     /// (`BlockState.getMenuProvider`) opens, and nothing else happens. The
@@ -37,8 +46,12 @@ impl ServerGame<'_> {
     /// Only the block containers whose clicks the server takes back from a
     /// spectator (`handleContainerClick`) open here: storage, the furnaces,
     /// the brewing stand and the crafter.
-    pub fn spectator_open_menu(&mut self, pos: [i32; 3]) {
-        if self.fake_blocks(mod_api::FakeEffect::Menu) {
+    pub fn spectator_open_menu(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) {
+        if self.fake_blocks(lp, mod_api::FakeEffect::Menu) {
             return;
         }
         let key = (pos[0], pos[1], pos[2]);
@@ -46,7 +59,7 @@ impl ServerGame<'_> {
             .common
             .res
             .facts()
-            .get(self.common.world.block(pos[0], pos[1], pos[2]))
+            .get(lp.common.lv.world.block(pos[0], pos[1], pos[2]))
             .name
             .clone();
         let container = is_shulker_box(&name)
@@ -65,14 +78,15 @@ impl ServerGame<'_> {
                     | "crafter"
             );
         // ChestBlock.getMenuProvider: none while either half is blocked.
-        if !container || self.chest_menu_blocked(key, &name) {
+        if !container || self.chest_menu_blocked(lp, key, &name) {
             return;
         }
         // BaseContainerBlockEntity.canOpen: a spectator opens no container that still
         // has a loot table to unpack (it clears while it rolls, on first open).
         // ServerPlayer.openMenu sends the refused spectator a red action bar.
-        if self
+        if lp
             .common
+            .lv
             .world
             .chunks
             .get(&(key.0 >> 4, key.2 >> 4))
@@ -80,6 +94,7 @@ impl ServerGame<'_> {
             .is_some_and(|s| s.pending_loot.contains_key(&key))
         {
             self.server_send_overlay_message(
+                lp,
                 Text::translate("container.spectatorCantOpen", &[])
                     .with_color(sunrise_game_data::text::RED),
             );
@@ -88,26 +103,28 @@ impl ServerGame<'_> {
         let Some(entity) = BlockEntity::for_block(&name) else {
             return;
         };
-        self.common
+        lp.common
+            .lv
             .world
             .block_entities
             .get_or_insert_with(key, || entity);
-        self.common.container = Some(key);
-        self.server.open_container_slots = Some((key, self.common.open_container_size()));
-        self.server_set_acting_use(false);
+        lp.common.pl.container = Some(key);
+        self.server.open_container_slots = Some((key, self.common.open_container_size(&lp.common)));
+        self.server_set_acting_use(lp, false);
     }
     /// `Container.stillValidBlockEntity`: the open block container closes once
     /// the player's eyes are out of reach of any of its blocks (a 4-block buffer).
-    pub fn tick_container_reach(&mut self) {
+    pub fn tick_container_reach(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         // A server's menu ends when the server closes it.
         if !self.common.is_logical_server() {
             return;
         }
-        let Some(eye) = self.common.eye_position() else {
+        let Some(eye) = self.common.eye_position(&lp.common) else {
             return;
         };
-        if self
+        if lp
             .common
+            .pl
             .container
             .is_none_or(|k| k.1 == super::minecarts::CART_KEY_Y)
         {
@@ -121,25 +138,32 @@ impl ServerGame<'_> {
             .server
             .open_container_slots
             .is_some_and(|(open, slots)| {
-                self.common.container == Some(open) && self.common.open_container_size() < slots
+                lp.common.pl.container == Some(open)
+                    && self.common.open_container_size(&lp.common) < slots
             })
         {
-            self.close_container_server();
+            self.close_container_server(lp);
             return;
         }
         // `Player.blockInteractionRange()` is read live: a mid-tick attribute
         // edit must reach the host's container check, not wait for the tick's
         // cached `block_reach` refresh (#6828).
-        let range = self
+        let range = self.common.interaction_range(
+            &mut lp.common,
+            "minecraft:block_interaction_range",
+            4.5,
+            5.0,
+        ) + 4.0;
+        let near = self
             .common
-            .interaction_range("minecraft:block_interaction_range", 4.5, 5.0)
-            + 4.0;
-        let near = self.common.container_parts().iter().all(|&((x, y, z), _)| {
-            let within = sunrise_sim::lan::guest::within_block_range(eye, range, [x, y, z]);
-            self.host_within_interaction_range([x, y, z], within)
-        });
+            .container_parts(&lp.common)
+            .iter()
+            .all(|&((x, y, z), _)| {
+                let within = sunrise_sim::lan::guest::within_block_range(eye, range, [x, y, z]);
+                self.host_within_interaction_range([x, y, z], within)
+            });
         if !near {
-            self.close_container_server();
+            self.close_container_server(lp);
         }
     }
 
@@ -182,25 +206,47 @@ impl ServerGame<'_> {
     /// `CraftingMenu.stillValid`: the open crafting table closes once its
     /// block is no longer a crafting table or the player's eyes are out of
     /// reach (a 4-block buffer).
-    pub(in crate::game) fn tick_craft_table(&mut self) {
+    pub(in crate::game) fn tick_craft_table(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         // A server's menu ends when the server closes it.
-        if !self.common.is_logical_server() || self.common.craft_size != 3 {
+        if !self.common.is_logical_server() || lp.common.pl.craft_size != 3 {
             return;
         }
-        let (Some(pos), Some(eye)) = (self.server.craft_table, self.common.eye_position()) else {
+        let (Some(pos), Some(eye)) = (lp.pl.craft_table, self.common.eye_position(&lp.common))
+        else {
             return;
         };
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let table = &*self.common.res.facts().get(state).name == "minecraft:crafting_table";
         // `CraftingMenu.stillValid` asks the live block interaction range too (#6828).
-        let range = self
-            .common
-            .interaction_range("minecraft:block_interaction_range", 4.5, 5.0)
-            + 4.0;
+        let range = self.common.interaction_range(
+            &mut lp.common,
+            "minecraft:block_interaction_range",
+            4.5,
+            5.0,
+        ) + 4.0;
         let within = sunrise_sim::lan::guest::within_block_range(eye, range, pos);
         if !(table && self.host_within_interaction_range(pos, within)) {
-            self.close_container_server();
+            self.close_container_server(lp);
         }
+    }
+
+    /// A carrier transfer fence holds this container's cell, or its double
+    /// chest partner's: the block entity's container does not open while the
+    /// operation runs, with no notice and no statistic.
+    pub fn container_fenced(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+    ) -> bool {
+        let fences = &lp.common.lv.world.carrier_fences;
+        fences.locks_cell(&[key.0, key.1, key.2])
+            || self
+                .common
+                .chest_partner(&lp.common, key)
+                .is_some_and(|(other, _)| fences.locks_cell(&[other.0, other.1, other.2]))
     }
 
     /// `BaseContainerBlockEntity.createMenu` (and `ChestBlock`'s provider for
@@ -208,26 +254,24 @@ impl ServerGame<'_> {
     /// cannot unlock refuses the menu with `sendChestLockedNotifications` -
     /// the action bar names the container and one chest-locked sound plays.
     /// True when the open is refused.
-    pub fn refuse_locked_container(&mut self, key: (i32, i32, i32), name: &str) -> bool {
-        // A carrier transfer fence holds this cell: its block entity's
-        // container does not open while the operation runs.
-        if self
-            .common
-            .world
-            .carrier_fences
-            .locks_cell(&[key.0, key.1, key.2])
-        {
-            return true;
-        }
+    pub fn refuse_locked_container(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+        name: &str,
+    ) -> bool {
         let Some(default_key) = sunrise_level::containers::default_name_key(name) else {
             return false;
         };
         // `LockCode.canUnlock` reads `Player.getMainHandItem`, whichever
         // hand the click came from.
-        let hand = self.common.stack_in(self.common.selected).cloned();
-        let spectator = self.common.spectator();
+        let hand = self
+            .common
+            .stack_in(&lp.common, lp.common.pl.selected)
+            .cloned();
+        let spectator = self.common.spectator(&lp.common);
         // The halves in `DoubleBlockCombiner` order: the right half first.
-        let halves = match self.common.chest_partner(key) {
+        let halves = match self.common.chest_partner(&lp.common, key) {
             Some((other, true)) => [Some(key), Some(other)],
             Some((other, false)) => [Some(other), Some(key)],
             None => [Some(key), None],
@@ -235,23 +279,23 @@ impl ServerGame<'_> {
         if !halves
             .iter()
             .flatten()
-            .any(|&half| self.container_locked_for(half, spectator, hand.as_ref()))
+            .any(|&half| self.container_locked_for(lp, half, spectator, hand.as_ref()))
         {
             return false;
         }
         let title = match (halves[0], halves[1]) {
             (Some(first), Some(second)) => sunrise_level::containers::double_chest_name(
-                self.common.block_name_plain(first).as_deref(),
-                self.common.block_name_plain(second).as_deref(),
+                self.common.block_name_plain(&lp.common, first).as_deref(),
+                self.common.block_name_plain(&lp.common, second).as_deref(),
             ),
             (Some(one), None) => sunrise_level::containers::display_name(
-                self.common.block_name_plain(one).as_deref(),
+                self.common.block_name_plain(&lp.common, one).as_deref(),
                 default_key,
             ),
             _ => sunrise_level::containers::display_name(None, default_key),
         };
         let title = sunrise_game_data::component::name_text(&title);
-        self.server_send_overlay_message(Text::translate("container.isLocked", &[title]));
+        self.server_send_overlay_message(lp, Text::translate("container.isLocked", &[title]));
         let at = match (halves[0], halves[1]) {
             (Some(first), Some(second)) => [
                 f64::from(first.0 + second.0) / 2.0 + 0.5,
@@ -270,8 +314,12 @@ impl ServerGame<'_> {
     }
 
     /// The block above `key` is a redstone conductor.
-    pub(in crate::game::server_side) fn conductor_above(&self, key: (i32, i32, i32)) -> bool {
-        let above = self.common.world.block(key.0, key.1 + 1, key.2);
+    pub(in crate::game::server_side) fn conductor_above(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+    ) -> bool {
+        let above = lp.common.lv.world.block(key.0, key.1 + 1, key.2);
         self.common.res.behaviours().facts(above).flags
             & sunrise_world::level::data::state_flags::CONDUCTOR
             != 0
@@ -279,24 +327,37 @@ impl ServerGame<'_> {
 
     /// `ChestBlock.isChestBlockedAt`: a redstone conductor above the chest or
     /// a cat sitting on it.
-    pub(in crate::game::server_side) fn chest_blocked_at(&self, key: (i32, i32, i32)) -> bool {
-        self.conductor_above(key)
-            || super::machines::cat_sitting_above(&self.common.entities.mobs, key)
+    pub(in crate::game::server_side) fn chest_blocked_at(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+    ) -> bool {
+        self.conductor_above(lp, key)
+            || super::machines::cat_sitting_above(
+                LevelEntities::Server(&lp.common.lv.store),
+                &lp.common.lv.bodies,
+                key,
+            )
     }
 
     /// `ChestBlock.getMenuProvider` (`combine(.., false)`) and
     /// `EnderChestBlock.useWithoutItem`: a blocked chest, or a double chest
     /// with either half blocked, opens no menu.
-    pub fn chest_menu_blocked(&self, key: (i32, i32, i32), name: &str) -> bool {
+    pub fn chest_menu_blocked(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+        name: &str,
+    ) -> bool {
         match name {
             n if is_chest_block(n) => {
-                self.chest_blocked_at(key)
+                self.chest_blocked_at(lp, key)
                     || self
                         .common
-                        .chest_partner(key)
-                        .is_some_and(|(other, _)| self.chest_blocked_at(other))
+                        .chest_partner(&lp.common, key)
+                        .is_some_and(|(other, _)| self.chest_blocked_at(lp, other))
             }
-            "minecraft:ender_chest" => self.conductor_above(key),
+            "minecraft:ender_chest" => self.conductor_above(lp, key),
             _ => false,
         }
     }
@@ -304,6 +365,7 @@ impl ServerGame<'_> {
     /// `ChestBlockEntity.playSound`: resolve the sound for the first or last opener.
     pub(in crate::game) fn resolve_container_sound(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         key: (i32, i32, i32),
         name: &str,
         open: bool,
@@ -337,7 +399,7 @@ impl ServerGame<'_> {
             f64::from(key.1) + 0.5,
             f64::from(key.2) + 0.5,
         ];
-        if chest && let Some((other, _)) = self.common.chest_partner(key) {
+        if chest && let Some((other, _)) = self.common.chest_partner(&lp.common, key) {
             at[0] = f64::from(key.0 + other.0) / 2.0 + 0.5;
             at[2] = f64::from(key.2 + other.2) / 2.0 + 0.5;
         } else if name == "minecraft:barrel"
@@ -346,7 +408,7 @@ impl ServerGame<'_> {
                 .pack
                 .assets
                 .registry
-                .state(self.common.world.block(key.0, key.1, key.2))
+                .state(lp.common.lv.world.block(key.0, key.1, key.2))
             && let Some(facing) = state.properties.get("facing")
         {
             let (dx, dy, dz) = match facing.as_str() {
@@ -362,18 +424,28 @@ impl ServerGame<'_> {
         Some((sound, at))
     }
 
-    pub(in crate::game) fn play_container_sound(&mut self, sound: &str, at: [f64; 3]) {
-        let pitch = self.common.world.random.next_float() * 0.1 + 0.9;
+    pub(in crate::game) fn play_container_sound(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        sound: &str,
+        at: [f64; 3],
+    ) {
+        let pitch = lp.common.lv.world.random.get_mut().next_float() * 0.1 + 0.9;
         self.server_play_sound(sound, at, 0.5, pitch);
     }
 
     /// Play the current block's sound when its opener count crosses zero
     /// (`ContainerOpenersCounter.onOpen` / `onClose`).
-    pub fn container_edge_sound(&mut self, key: (i32, i32, i32), open: bool) {
-        let state = self.common.world.block(key.0, key.1, key.2);
+    pub fn container_edge_sound(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+        open: bool,
+    ) {
+        let state = lp.common.lv.world.block(key.0, key.1, key.2);
         let name = &self.common.res.facts().get(state).name;
-        if let Some((sound, at)) = self.resolve_container_sound(key, name, open) {
-            self.play_container_sound(sound, at);
+        if let Some((sound, at)) = self.resolve_container_sound(lp, key, name, open) {
+            self.play_container_sound(lp, sound, at);
         }
     }
 }

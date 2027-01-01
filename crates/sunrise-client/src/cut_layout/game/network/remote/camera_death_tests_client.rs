@@ -17,8 +17,9 @@ pub(in crate::game) fn run_a_spectated_dying_living_entity_squeezes_the_fov_26_3
         )
     });
     with_client_game(|game| {
+        game.with_here(|game, lp| {
         let (client, _server) = Pipe::pair();
-        game.connect_local(client, "CameraDeathTest").unwrap();
+        game.connect_local(lp, client, "CameraDeathTest").unwrap();
         let spawn = SpawnInfo {
             dimension_type: 0,
             dimension: "minecraft:overworld".into(),
@@ -31,11 +32,11 @@ pub(in crate::game) fn run_a_spectated_dying_living_entity_squeezes_the_fov_26_3
             portal_cooldown: 0,
             sea_level: 63,
         };
-        game.enter_remote_dimension(&spawn, RemoteDimensionEntry::Login, Reason::Other);
+        game.enter_remote_dimension(lp, &spawn, RemoteDimensionEntry::Login, Reason::Other);
         let remote = game.client.remote.as_mut().unwrap();
         remote.logged_in = true;
         remote.entity_id = 7;
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
+        lp.common.pl.player.set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
         let creeper = game
             .client
             .remote
@@ -46,7 +47,7 @@ pub(in crate::game) fn run_a_spectated_dying_living_entity_squeezes_the_fov_26_3
             .unwrap()
             .id("minecraft:creeper")
             .unwrap();
-        game.handle_packet(C::AddEntity(play::AddEntity {
+        game.handle_packet(lp, C::AddEntity(play::AddEntity {
             id: 31,
             uuid: 9,
             kind: creeper,
@@ -58,7 +59,7 @@ pub(in crate::game) fn run_a_spectated_dying_living_entity_squeezes_the_fov_26_3
             data: 0,
         }))
         .unwrap();
-        game.remote_set_camera(31);
+        game.remote_set_camera(lp, 31);
         assert!(!game.controls_camera());
         game.client.settings.fov = 70.0;
         let mut wrong = Vec::new();
@@ -67,25 +68,41 @@ pub(in crate::game) fn run_a_spectated_dying_living_entity_squeezes_the_fov_26_3
                 panic!("bad witness row {row}");
             };
             let bits = |s: &str| u32::from_str_radix(s, 16).unwrap();
-            let mob = game
-                .entities
-                .mobs
-                .iter_mut()
-                .find(|m| m.core.id == 31)
-                .unwrap();
-            (mob.health, mob.death_time) = match dead {
+            let key = game.client.replicas.key_by_wire_i32(31).unwrap();
+            let (health, death_time) = match dead {
                 "none" => (20.0, 0),
                 n => (0.0, n.parse().unwrap()),
             };
+            lp.common.lv.bodies.mobs.get_mut(key).unwrap().death_time = death_time;
+            {
+                let store = &game.client.replica_store;
+                let mut work = sunrise_sim::mobs::MobSyncedWork::lend(
+                    store.base(key).unwrap(),
+                    store.cold(key).unwrap(),
+                    store.body(key).unwrap(),
+                )
+                .unwrap();
+                work.set_health(health);
+                let base = *game.client.replica_store.base(key).unwrap();
+                let mut edit = game.client.replica_store.edit();
+                let mut synced = edit
+                    .synced(sunrise_sim::store::occupant::ClientOccupant(key))
+                    .unwrap();
+                work.write_back(
+                    lp.common.lv.bodies.mobs.get(key).unwrap(),
+                    &base,
+                    &mut synced,
+                );
+            }
             game.client.view = Default::default();
             for _ in 0..8 {
-                game.tick_fov();
+                game.tick_fov(lp);
             }
             let partial = f32::from_bits(bits(partial));
             let camera = [0.5, 65.62, 0.5];
             let got = (
-                game.fov_degrees(partial, camera).to_bits(),
-                game.hud_fov_degrees(partial, camera).to_bits(),
+                game.fov_degrees(lp, partial, camera).to_bits(),
+                game.hud_fov_degrees(lp, partial, camera).to_bits(),
             );
             if got != (bits(fov), bits(hud)) {
                 wrong.push(format!(
@@ -95,5 +112,6 @@ pub(in crate::game) fn run_a_spectated_dying_living_entity_squeezes_the_fov_26_3
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
     });
 }

@@ -121,7 +121,9 @@ pub mod tests {
     impl EnergyHandler for EntityBattery {
         fn amount(&self, host: &mut dyn ServerHost) -> u32 {
             self.1
-                .get_existing(host, Holder::Entity(self.0.id()), |value| value.copied())
+                .get_existing(host, Holder::Entity(self.0.id().get()), |value| {
+                    value.copied()
+                })
                 .unwrap()
                 .unwrap_or(0)
         }
@@ -138,7 +140,7 @@ pub mod tests {
             let held = self.amount(host);
             let moved = amount.min(1000 - held);
             self.1
-                .set(host, Holder::Entity(self.0.id()), held + moved)
+                .set(host, Holder::Entity(self.0.id().get()), held + moved)
                 .unwrap();
             Ok(moved)
         }
@@ -152,7 +154,7 @@ pub mod tests {
             let held = self.amount(host);
             let moved = amount.min(held);
             self.1
-                .set(host, Holder::Entity(self.0.id()), held - moved)
+                .set(host, Holder::Entity(self.0.id().get()), held - moved)
                 .unwrap();
             Ok(moved)
         }
@@ -173,7 +175,9 @@ pub mod tests {
         }
         fn amount(&self, host: &mut dyn ServerHost, _: usize) -> u32 {
             self.1
-                .get_existing(host, Holder::Entity(self.0.id()), |value| value.copied())
+                .get_existing(host, Holder::Entity(self.0.id().get()), |value| {
+                    value.copied()
+                })
                 .unwrap()
                 .unwrap_or(0)
         }
@@ -212,7 +216,7 @@ pub mod tests {
                     .saturating_sub(held),
             );
             self.1
-                .set(host, Holder::Entity(self.0.id()), held + moved)
+                .set(host, Holder::Entity(self.0.id().get()), held + moved)
                 .unwrap();
             Ok(moved)
         }
@@ -232,7 +236,7 @@ pub mod tests {
                 0
             };
             self.1
-                .set(host, Holder::Entity(self.0.id()), held - moved)
+                .set(host, Holder::Entity(self.0.id().get()), held - moved)
                 .unwrap();
             Ok(moved)
         }

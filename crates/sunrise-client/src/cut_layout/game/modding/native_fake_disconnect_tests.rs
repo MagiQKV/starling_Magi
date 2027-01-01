@@ -70,7 +70,7 @@ fn leave_lines(rx: &Receiver<Out>) -> Vec<String> {
             let Tag::Compound(component) = &chat.content else {
                 return None;
             };
-            let Some(Tag::String(key)) = component.get(&"translate".into()) else {
+            let Some(Tag::String(key)) = component.get_str("translate") else {
                 return None;
             };
             (key.to_string_lossy() == "multiplayer.player.left")
@@ -91,101 +91,118 @@ fn fake_kicks_leave_once_with_the_first_reason() {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_guests(|game| {
-                let level = game.level("minecraft:overworld").unwrap();
-                let fake = game.fake_player(level, 100, "robot").unwrap();
-                *notices.player.lock().unwrap() = Some(fake);
-                let conn = game
-                    .server
-                    .lan
-                    .as_ref()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .iter()
-                    .find(|guest| guest.uuid == 100)
-                    .unwrap()
-                    .conn;
-                let observers = [listen(game, 12), listen(game, 13)];
-                match path {
-                    "mod" => assert!(
-                        fake.disconnect(game, Text::literal("First reason"))
+                game.with_turn(|game, lp| {
+                    let level = game.level(lp, "minecraft:overworld").unwrap();
+                    let fake = game.fake_player(lp, level, 100, "robot").unwrap();
+                    *notices.player.lock().unwrap() = Some(fake);
+                    let conn = game
+                        .server
+                        .lan
+                        .as_ref()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .iter()
+                        .find(|guest| guest.uuid == 100)
+                        .unwrap()
+                        .conn;
+                    let observers = [listen(game, 12), listen(game, 13)];
+                    match path {
+                        "mod" => assert!(
+                            fake.disconnect(
+                                &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                                Text::literal("First reason")
+                            )
                             .unwrap()
-                    ),
-                    "acting" => assert!(
-                        game.as_guest(conn, |game| {
-                            fake.disconnect(game, Text::literal("First reason"))
+                        ),
+                        "acting" => assert!(
+                            game.as_player(lp, conn, |game, lp| {
+                                fake.disconnect(
+                                    &mut sunrise_gameplay::game::server_side::ServerAt {
+                                        g: game,
+                                        lp,
+                                    },
+                                    Text::literal("First reason"),
+                                )
                                 .unwrap()
-                        })
-                        .unwrap()
-                    ),
-                    "name" => assert!(game.native_run_command("kick robot First reason")),
-                    "selector" => assert!(game.native_run_command("kick @a First reason")),
-                    _ => unreachable!(),
-                }
-                assert!(
-                    !fake
-                        .disconnect(game, Text::literal("Second reason"))
-                        .unwrap()
-                );
-                let guest = game.server.lan.as_ref().unwrap().hub.guest(conn).unwrap();
-                assert!(guest.disconnect_pending);
-                assert_eq!(guest.left_reason, "First reason");
-                assert_eq!(game.player_is_fake(fake), Some(true));
-                assert!(notices.kicked.lock().unwrap().is_empty());
-                assert!(notices.logged_out.lock().unwrap().is_empty());
-                for observer in &observers {
-                    assert!(leave_lines(observer).is_empty());
-                }
+                            })
+                            .unwrap()
+                        ),
+                        "name" => assert!(game.native_run_command(lp, "kick robot First reason")),
+                        "selector" => assert!(game.native_run_command(lp, "kick @a First reason")),
+                        _ => unreachable!(),
+                    }
+                    assert!(
+                        !fake
+                            .disconnect(
+                                &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                                Text::literal("Second reason")
+                            )
+                            .unwrap()
+                    );
+                    let guest = game.server.lan.as_ref().unwrap().hub.guest(conn).unwrap();
+                    assert!(guest.disconnect_pending);
+                    assert_eq!(guest.left_reason, "First reason");
+                    assert_eq!(game.player_is_fake(lp, fake), Some(true));
+                    assert!(notices.kicked.lock().unwrap().is_empty());
+                    assert!(notices.logged_out.lock().unwrap().is_empty());
+                    for observer in &observers {
+                        assert!(leave_lines(observer).is_empty());
+                    }
 
-                game.server.level_pass = Default::default();
-                game.tick_lan_packets();
-                // Packet draining holds sends until the full tick's flush boundary.
-                sunrise_sim::lan::flush_all(
-                    game.server
-                        .lan
-                        .as_ref()
-                        .unwrap()
-                        .hub
-                        .guests
-                        .iter()
-                        .map(|g| &g.sender),
-                );
-                let host = game.server.lan.as_ref().unwrap();
-                assert!(host.hub.guest(conn).is_none());
-                assert!(host.hub.guests.iter().all(|guest| guest.uuid != 100));
-                assert!(!host.play.contains_key(&conn));
-                assert_eq!(game.player_is_fake(fake), None);
-                assert_eq!(*notices.kicked.lock().unwrap(), ["First reason"]);
-                assert_eq!(*notices.logged_out.lock().unwrap(), [100]);
-                for observer in &observers {
-                    let lines = leave_lines(observer);
-                    assert_eq!(lines.len(), 1, "{path}: {lines:?}");
-                    assert_eq!(lines[0], "robot left the game");
-                }
+                    game.server.level_pass = Default::default();
+                    game.tick_lan_ingress(lp);
+                    // Packet draining holds sends until the full tick's flush boundary.
+                    sunrise_sim::lan::flush_all(
+                        game.server
+                            .lan
+                            .as_ref()
+                            .unwrap()
+                            .hub
+                            .guests
+                            .iter()
+                            .map(|g| &g.sender),
+                    );
+                    let host = game.server.lan.as_ref().unwrap();
+                    assert!(host.hub.guest(conn).is_none());
+                    assert!(host.hub.guests.iter().all(|guest| guest.uuid != 100));
+                    assert!(!game.server.players.contains_conn(host, conn));
+                    assert_eq!(game.player_is_fake(lp, fake), None);
+                    assert_eq!(*notices.kicked.lock().unwrap(), ["First reason"]);
+                    assert_eq!(*notices.logged_out.lock().unwrap(), [100]);
+                    for observer in &observers {
+                        let lines = leave_lines(observer);
+                        assert_eq!(lines.len(), 1, "{path}: {lines:?}");
+                        assert_eq!(lines[0], "robot left the game");
+                    }
 
-                assert!(
-                    !fake
-                        .disconnect(game, Text::literal("After removal"))
-                        .unwrap()
-                );
-                game.server.level_pass = Default::default();
-                game.tick_lan_packets();
-                // Packet draining holds sends until the full tick's flush boundary.
-                sunrise_sim::lan::flush_all(
-                    game.server
-                        .lan
-                        .as_ref()
-                        .unwrap()
-                        .hub
-                        .guests
-                        .iter()
-                        .map(|g| &g.sender),
-                );
-                assert_eq!(*notices.kicked.lock().unwrap(), ["First reason"]);
-                assert_eq!(*notices.logged_out.lock().unwrap(), [100]);
-                for observer in &observers {
-                    assert!(leave_lines(observer).is_empty());
-                }
+                    assert!(
+                        !fake
+                            .disconnect(
+                                &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                                Text::literal("After removal")
+                            )
+                            .unwrap()
+                    );
+                    game.server.level_pass = Default::default();
+                    game.tick_lan_ingress(lp);
+                    // Packet draining holds sends until the full tick's flush boundary.
+                    sunrise_sim::lan::flush_all(
+                        game.server
+                            .lan
+                            .as_ref()
+                            .unwrap()
+                            .hub
+                            .guests
+                            .iter()
+                            .map(|g| &g.sender),
+                    );
+                    assert_eq!(*notices.kicked.lock().unwrap(), ["First reason"]);
+                    assert_eq!(*notices.logged_out.lock().unwrap(), [100]);
+                    for observer in &observers {
+                        assert!(leave_lines(observer).is_empty());
+                    }
+                })
             });
         });
     }

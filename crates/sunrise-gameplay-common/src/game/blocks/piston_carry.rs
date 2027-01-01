@@ -108,7 +108,7 @@ impl GameLevel<'_> {
         ) == "minecraft:hopper";
         let cooldown = if is_hopper {
             cached.or_else(|| {
-                data.get(&"Source".into())
+                data.get_str("Source")
                     .and_then(|t| t.get("TransferCooldown"))
                     .and_then(|t| match t {
                         Tag::Int(n) => Some(*n),
@@ -147,7 +147,7 @@ impl GameLevel<'_> {
             return false;
         }
         land_position_data(self.world, key, &data);
-        let cooldown = match data.get(&"HopperCooldown".into()) {
+        let cooldown = match data.get_str("HopperCooldown") {
             Some(Tag::Int(n)) => Some(*n),
             _ => None,
         };
@@ -175,6 +175,7 @@ impl crate::game::CommonGame<'_> {
     /// block entity the piston carries under [`CARRIED_KEY`].
     pub fn saved_moving_piston(
         &self,
+        lp: &crate::game::CommonTurn,
         pos: BlockPos,
         piston: &MovingPiston,
         encode_context: sunrise_mod_runtime::attachments::CodecContext<'_>,
@@ -184,7 +185,7 @@ impl crate::game::CommonGame<'_> {
             entity,
             attachments,
             position_data,
-        }) = self.world.block_entities.carried(&(pos.x, pos.y, pos.z))
+        }) = lp.lv.world.block_entities.carried(&(pos.x, pos.y, pos.z))
             && let Tag::Compound(map) = &mut tag
         {
             let block = &self.res.facts().get(piston.moved_state).name;
@@ -226,11 +227,12 @@ impl crate::game::CommonGame<'_> {
     /// block lands without it.
     pub fn restore_moving_piston(
         &mut self,
+        lp: &mut crate::game::CommonTurn,
         pos: BlockPos,
         piston: MovingPiston,
         saved: Option<&ChunkExtras>,
     ) {
-        self.block_ticks.load_moving_piston(pos, piston);
+        lp.lv.block_ticks.load_moving_piston(pos, piston);
         let Some(tag) = saved
             .into_iter()
             .flat_map(|s| &s.block_entities)
@@ -255,7 +257,7 @@ impl crate::game::CommonGame<'_> {
                         None
                     }
                 };
-                self.world.block_entities.hold_carried(
+                lp.lv.world.block_entities.hold_carried(
                     (pos.x, pos.y, pos.z),
                     Carried {
                         entity,

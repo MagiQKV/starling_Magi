@@ -5,8 +5,9 @@ impl crate::game::ClientGame<'_> {
     /// level it plays, if anywhere. Client-side.
     pub(in crate::game) fn native_viewed_level_sound(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         call: mod_api::__private::ViewedLevelSoundCall<'_>,
     ) {
-        self.fire_viewed_level_sound(call);
+        self.fire_viewed_level_sound(lp, call);
     }
 }

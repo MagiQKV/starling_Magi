@@ -29,6 +29,7 @@ mod mod_api {
 }
 struct StackView { count: i32, bundle_selected: i32 }
 struct ItemStack { count: u32 }
+mod game { pub struct ClientTurn; }
 impl ItemStack { fn count(&self) -> u32 { self.count } }
 impl StackView {
     fn try_into_api(&self) -> Result<ItemStack, ()> {
@@ -40,20 +41,21 @@ impl StackView {
 }
 struct Game { calls: Cell<usize> }
 impl Game {
-    fn native_item_model_property(&self, property: &str, stack: &ItemStack, bundle_selected: i32, value: &mut bool) {
+    fn native_item_model_property(&self, _lp: &game::ClientTurn, property: &str, stack: &ItemStack, bundle_selected: i32, value: &mut bool) {
         assert_eq!(stack.count(), 2);
         assert_eq!(bundle_selected, 3);
         self.calls.set(self.calls.get() + 1);
         if property == "example:charged" { *value = stack.count() > 1; }
     }
 }
-struct Env<'a> { game: &'a Game }
+struct Env<'a> { game: &'a Game, lp: &'a game::ClientTurn }
 impl Env<'_> { METHOD }
 #[test]
 fn bridge() {
     let stack = StackView { count: 2, bundle_selected: 3 };
     let game = Game { calls: Cell::new(0) };
-    let env = Env { game: &game };
+    let lp = game::ClientTurn;
+    let env = Env { game: &game, lp: &lp };
     assert!(!env.item_model_property("example:charged", &stack));
     assert_eq!(game.calls.get(), 0);
     assert_eq!(SNAPSHOTS.load(Ordering::Relaxed), 0);

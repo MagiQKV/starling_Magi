@@ -115,8 +115,9 @@ impl LoadConditions {
 
     /// `IContext.enabledFeatures`: the world's enabled feature flag ids, which
     /// `neoforge:feature_flags_enabled` reads. Empty is vanilla's default set.
-    pub fn with_features<'a>(mut self, flags: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut flags: BTreeSet<String> = flags.into_iter().map(qualified).collect();
+    pub fn with_features<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        // LOOKUP
+        let mut flags: BTreeSet<String> = names.into_iter().map(qualified).collect();
         if flags.is_empty() {
             flags.insert("minecraft:vanilla".to_owned());
         }
@@ -401,7 +402,7 @@ impl LoadConditions {
         if let Some(state) = self.diagnostics.0.as_ref() {
             let state = state.lock().unwrap();
             if !state.errors.is_empty() {
-                return Err(state.errors.iter().cloned().collect::<Vec<_>>().join("; "));
+                return Err(state.errors.iter().cloned().collect::<Vec<_>>().join("; ")); // ORDER-FREE: sorted keys
             }
         }
         Ok(())
@@ -427,10 +428,10 @@ type CachedVerdict = Arc<std::sync::OnceLock<Verdict>>;
 
 #[derive(Debug, Default)]
 struct CandidateDiagnostics {
-    cache: BTreeMap<(String, String, u64), CachedVerdict>,
-    errors: BTreeSet<String>,
+    cache: BTreeMap<(String, String, u64), CachedVerdict>, // LOOKUP
+    errors: BTreeSet<String>,                              // LOOKUP
     /// Fabric keys that did not decode and were logged, once per candidate load.
-    logged: BTreeSet<String>,
+    logged: BTreeSet<String>, // LOOKUP
 }
 // Diagnostics do not contribute to a resource generation's cache identity.
 #[derive(Clone, Debug)]
@@ -460,7 +461,7 @@ impl std::hash::Hash for Diagnostics {
 /// condition unsupported: the file is omitted with one error, never answered stale.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Context {
-    features: Option<Arc<BTreeSet<String>>>,
+    features: Option<Arc<BTreeSet<String>>>, // LOOKUP
     feature_fingerprint: Option<u64>,
     registries: Option<Arc<Names>>,
     /// The bound tags holding an entry.
@@ -488,7 +489,7 @@ impl Context {
 /// so cache identity never rehashes every entry.
 #[derive(Debug)]
 struct Names {
-    by_registry: BTreeMap<String, BTreeSet<String>>,
+    by_registry: BTreeMap<String, BTreeSet<String>>, // LOOKUP
     fingerprint: u64,
 }
 impl Names {
@@ -497,7 +498,7 @@ impl Names {
         I: IntoIterator<Item = &'a str>,
     {
         use std::hash::{Hash, Hasher};
-        let mut by_registry: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut by_registry: BTreeMap<String, BTreeSet<String>> = BTreeMap::new(); // LOOKUP
         for (registry, ids) in registries {
             by_registry
                 .entry(qualified(registry))
@@ -544,7 +545,7 @@ fn qualified(id: &str) -> String {
 type ConditionHandler = dyn Fn(&Value) -> Result<bool, String> + Send + Sync;
 type Handlers = BTreeMap<String, Box<ConditionHandler>>;
 struct LookupState {
-    inventories: std::sync::Mutex<BTreeMap<Vec<String>, Diagnostics>>,
+    inventories: std::sync::Mutex<BTreeMap<Vec<String>, Diagnostics>>, // LOOKUP
     handlers: Handlers,
 }
 #[derive(Clone)]
@@ -807,8 +808,8 @@ enum Condition<'a> {
 
 #[derive(Default)]
 struct DecodeErrors<'a> {
-    unknown: BTreeSet<&'a str>,
-    invalid: BTreeSet<String>,
+    unknown: BTreeSet<&'a str>, // LOOKUP
+    invalid: BTreeSet<String>,  // LOOKUP
 }
 
 impl<'a> Condition<'a> {
@@ -828,12 +829,12 @@ impl<'a> Condition<'a> {
         if !errors.unknown.is_empty() {
             errors.invalid.insert(format!(
                 "unknown load conditions [{}]",
-                errors.unknown.into_iter().collect::<Vec<_>>().join(", ")
+                errors.unknown.into_iter().collect::<Vec<_>>().join(", ") // ORDER-FREE: sorted keys
             ));
         }
         if !errors.invalid.is_empty() {
             return Err(ConditionError::Invalid(
-                errors.invalid.into_iter().collect::<Vec<_>>().join("; "),
+                errors.invalid.into_iter().collect::<Vec<_>>().join("; "), // ORDER-FREE: sorted keys
             ));
         }
         Ok(conditions)
@@ -1112,7 +1113,7 @@ impl<'a> Condition<'a> {
                         "neoforge:feature_flags_enabled: no feature flags in this load",
                     );
                 };
-                flags.iter().all(|flag| enabled.contains(flag))
+                flags.iter().all(|flag| enabled.contains(flag)) // ORDER-FREE: all() is order-free
             }
             Self::Registered { registry, value } => {
                 let Some(registries) = &context.registries else {

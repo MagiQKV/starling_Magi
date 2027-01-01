@@ -1,4 +1,4 @@
-BellBlockEntity.serverTick	port	crates/sunrise-gameplay/src/game/blocks/block_entity_anims.rs::Game::tick_bell_servers	world-owned ringing bells tick without a renderer; clients animate their separate copy
+BellBlockEntity.serverTick	port	crates/sunrise-gameplay/src/game/blocks/block_entity_anims.rs::server_tick_bell	world-owned ringing bells tick without a renderer; clients animate their separate copy
 BellBlockEntity.areRaidersNearby	inline	crates/sunrise-level/src/block_entity_ticks.rs::Bell::tick	resonation start check (raider within 32 blocks) folded into Bell::tick
 BellBlockEntity.makeRaidersGlow	port	crates/sunrise-gameplay/src/game/blocks/block_entity_anims.rs::Game::server_tick_bell	GLOWING 60 applied to the raiders Bell::tick returns
 BellBlockEntity.showBellParticles	port	crates/sunrise-level/src/block_entity_ticks.rs::Bell::tick	particle positions and colours computed here; emitted in Game::tick_bell
@@ -113,7 +113,7 @@ ShelfBlockEntity.setChanged	inline	crates/sunrise-gameplay/src/game/blocks/machi
 ShelfBlockEntity.applyImplicitComponents	port	crates/sunrise-sim/src/block_entity_item.rs::place	Items as container component
 ShelfBlockEntity.collectImplicitComponents	port	crates/sunrise-sim/src/block_entity_item.rs::collect	Items as container component
 ShulkerBoxBlockEntity.updateAnimation	port	crates/sunrise-level/src/shulker_box.rs::Shulker::tick	lid progress
-ShulkerBoxBlockEntity.moveCollidedEntities	inline	crates/sunrise-gameplay/src/game/blocks/piston_push_server.rs::Game::push_shulker_entities	the sweeping lid box moves every body it meets out along the facing by the box's size plus 0.01 (`Entity.move(MoverType.SHULKER_BOX, …)`), through the piston push machinery
+ShulkerBoxBlockEntity.moveCollidedEntities	inline	crates/sunrise-gameplay/src/game/blocks/piston_push_server.rs::push_shulker_box_inline	the sweeping lid box moves every body it meets out along the facing by the box's size plus 0.01 (`Entity.move(MoverType.SHULKER_BOX, …)`), through the piston push machinery
 ShulkerBoxBlockEntity.doNeighborUpdates	port	crates/sunrise-world/src/level/mod.rs::Behaviours::shulker_neighbor_updates	the four points of `ShulkerBoxBlockEntity.tick` where a lid starts or finishes moving: `state.updateNeighbourShapes(level, pos, 3)` then `level.updateNeighborsAt(pos, block)`, once per `ShulkerTick.neighbor_updates`
 ShulkerBoxBlockEntity.saveAdditional	port	crates/sunrise-sim/src/save/block_entity_encode.rs::encode	shulker box uses the chest arm (27 slots)
 ShulkerBoxBlockEntity.loadFromTag	port	crates/sunrise-sim/src/block_entity_item.rs::place	contents from the item's data

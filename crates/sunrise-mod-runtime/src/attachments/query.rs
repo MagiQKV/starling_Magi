@@ -388,7 +388,7 @@ mod tests {
             encode: |_, _| unreachable!(),
             decode: |saved, _| {
                 DECODES.fetch_add(1, Ordering::Relaxed);
-                match saved.get(&"n".into()) {
+                match saved.get_str("n") {
                     Some(Tag::Int(n)) => Ok(*n as u32),
                     _ => Err(AttachmentError::Decode),
                 }

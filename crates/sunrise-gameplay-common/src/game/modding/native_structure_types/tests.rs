@@ -105,19 +105,16 @@ fn a_saved_piece_loads_back_the_same() {
     let pieces = legacy(pieces);
     let tag = pieces[0].save().unwrap();
     assert!(matches!(
-        tag.get(&"id".into()),
+        tag.get_str("id"),
         Some(Tag::String(s)) if s.to_string_lossy() == "testmod:boxes"
     ));
-    assert_eq!(tag.get(&"Min".into()), Some(&Tag::IntArray(vec![0, 64, 0])));
+    assert_eq!(tag.get_str("Min"), Some(&Tag::IntArray(vec![0, 64, 0])));
     let loaded = adapter.load_piece(resources.registry, &tag).unwrap();
     assert_eq!(loaded.bounding_box(), pieces[0].bounding_box());
     assert_eq!(loaded.type_name(), "testmod:boxes");
     // And what came back is the saved one, not a fresh generation.
     let again = loaded.save().unwrap();
-    assert_eq!(
-        again.get(&"Min".into()).unwrap(),
-        tag.get(&"Min".into()).unwrap()
-    );
+    assert_eq!(again.get_str("Min").unwrap(), tag.get_str("Min").unwrap());
 }
 
 /// The engine's once-per-chunk `afterPlace`, which it runs over the first
@@ -943,14 +940,14 @@ fn structure_config_is_converted_at_load_and_shared_by_starts() {
     let Tag::Compound(config) = kind.config.as_ref() else {
         panic!("compound config");
     };
-    assert_eq!(config.get(&"size".into()), Some(&Tag::Int(32768)));
-    assert_eq!(config.get(&"wide".into()), Some(&Tag::Long(2147483648)));
+    assert_eq!(config.get_str("size"), Some(&Tag::Int(32768)));
+    assert_eq!(config.get_str("wide"), Some(&Tag::Long(2147483648)));
     assert_eq!(
-        config.get(&"list".into()),
+        config.get_str("list"),
         Some(&Tag::List(vec![Tag::Byte(1), Tag::Short(128)]))
     );
     assert_eq!(
-        config.get(&"nested".into()),
+        config.get_str("nested"),
         Some(&Tag::compound([("enabled", Tag::Byte(1))]))
     );
     // Discard the source text: starts must use the retained prepared value, not a config map.
@@ -1171,7 +1168,7 @@ fn piece_beardifier_shapes_terrain_and_is_resolved_once() {
             _: &dyn BlockMetadata,
             tag: &Compound,
         ) -> Result<Arc<dyn StructurePiece>, StructureError> {
-            let Some(Tag::Int(mode)) = tag.get(&"Mode".into()) else {
+            let Some(Tag::Int(mode)) = tag.get_str("Mode") else {
                 return Err(StructureError::new(std::io::Error::other(
                     "missing fixture mode",
                 )));

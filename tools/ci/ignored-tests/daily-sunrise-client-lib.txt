@@ -47,7 +47,7 @@ sunrise-sim entities::honey_slide_tests::a_resting_item_skips_move_three_of_four
 sunrise-sim entities::honey_slide_tests::an_item_at_the_top_of_a_bubble_column_is_at_its_surface lib daily resources
 sunrise-sim entities::orb_lava_tests::a_burning_server_orb_is_hurt_every_twenty_ticks_and_burns_out lib daily resources
 sunrise-sim entities::orb_lava_tests::a_server_orb_takes_lava_damage_after_moving_and_discards_at_zero lib daily resources
-sunrise-sim entities::orb_lava_tests::an_invulnerable_orb_keeps_its_health_but_still_emits_lava_sound lib daily resources
+sunrise-sim entities::orb_lava_tests::an_invulnerable_orb_keeps_its_health_and_plays_no_lava_sound lib daily resources
 sunrise-sim entities::orb_lava_tests::boundary_case_surviving_and_discarding_and_multi_contact_in_one_tick lib daily resources
 sunrise-sim entities::orb_lava_tests::legacy_orb_in_air_or_water_or_non_lava_does_not_play_sound_or_consume_random lib daily resources
 sunrise-sim entities::orb_lava_tests::negative_case_non_contact_or_client_orb_does_not_play_burn_sound lib daily resources
@@ -56,9 +56,7 @@ sunrise-sim entities::slime_bounce_tests::a_slime_bounce_marks_the_item_for_imme
 sunrise-sim entities::world_border_tests::a_dropped_item_on_soul_sand_or_honey_is_slowed_by_the_move lib daily resources
 sunrise-sim entities::world_border_tests::the_world_border_stops_items_and_experience_orbs lib daily resources
 sunrise-client-lib item_render::special_parts_tests::a_parts_tint_reaches_the_vertices_as_a_vanilla_tint_does lib daily resources
-sunrise-sim join_seq::visibility::tests::unbound_passes_block_until_restore_consumption_and_unwind lib daily child-process
 sunrise-sim lan::conn::tests::profession_mod_missing_refused_before_pairing lib daily child-process
-sunrise-sim lan::entity::tests::send_on_threads_matches_send_in_order lib daily slow
 sunrise-sim lan::hub::tests::collision_exclusion_tests::the_server_checks_a_guests_moves_through_the_same_exclusions_as_its_client lib daily resources
 sunrise-sim lan::hub::tests::entity_move_check_tests::a_happy_ghast_is_solid_to_a_reported_move_only_while_held_still lib daily resources
 sunrise-sim lan::hub::tests::entity_move_check_tests::a_report_ending_inside_a_new_solid_entity_is_refused_however_small_or_creative lib daily resources
@@ -146,6 +144,8 @@ sunrise-sim mobs::aquatic::pufferfish_sting_tests::a_spectator_does_not_puff_a_p
 sunrise-sim mobs::aquatic::pufferfish_sting_tests::mob_tick_dispatches_puffed_contacts_with_or_without_ai lib daily resources
 sunrise-sim mobs::aquatic::pufferfish_sting_tests::pufferfish_sting_parity_scenarios lib daily resources
 sunrise-sim mobs::aquatic::squid_tests::noai_squid_on_land_sets_sinking_velocity lib daily resources
+sunrise-sim mobs::aquatic::tadpole_flop_tests::a_noai_fish_on_land_still_flops lib daily resources
+sunrise-sim mobs::aquatic::tadpole_flop_tests::a_reloaded_tadpole_flops_before_travel_with_the_motion_it_had lib daily resources
 sunrise-sim mobs::armadillo::armadillo_scute_time_tests::an_armadillo_loaded_without_scute_time_keeps_the_constructors_draw lib daily resources
 sunrise-sim mobs::armadillo::tests::a_baby_armadillo_follows_an_adult lib daily resources
 sunrise-sim mobs::armadillo::tests::a_baby_follows_only_adults_its_sensor_box_meets lib daily resources

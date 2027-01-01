@@ -513,7 +513,7 @@ fn block_aliases_keep_the_original_item_in_placement_context() {
     use sunrise_core::{
         geometry::{Direction, Vec3},
         position::BlockPos,
-        random::LegacyRandom,
+        random::{LegacyRandom, LevelRandom},
     };
     use sunrise_mod_package::content::{Block, Item};
     use sunrise_world::{
@@ -569,7 +569,7 @@ fn block_aliases_keep_the_original_item_in_placement_context() {
     struct Level {
         air: BlockStateId,
         blocks: HashMap<BlockPos, BlockStateId>,
-        random: LegacyRandom,
+        random: LevelRandom,
         asked: RefCell<Vec<String>>,
         client: bool,
     }
@@ -584,7 +584,7 @@ fn block_aliases_keep_the_original_item_in_placement_context() {
         fn is_loaded(&self, _: BlockPos) -> bool {
             true
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             &mut self.random
         }
         fn game_time(&self) -> i64 {
@@ -610,7 +610,7 @@ fn block_aliases_keep_the_original_item_in_placement_context() {
         let mut level = Level {
             air: facts.air,
             blocks: HashMap::new(),
-            random: LegacyRandom::new(1),
+            random: LevelRandom::for_level(LegacyRandom::new(1)),
             asked: RefCell::default(),
             client,
         };
@@ -792,6 +792,7 @@ fn creative_tabs_keep_vanilla_items_missing_from_search() {
     let plan = Plan {
         blocks: Vec::new(),
         items: Vec::new(),
+        item_registration_order: Vec::new(),
         vanilla_items: tab.items.iter().cloned().collect(),
         effects: Vec::new(),
         fluids: Vec::new(),
@@ -1582,7 +1583,7 @@ fn content_root_is_reused_until_a_mod_changes() {
 #[test]
 fn additions_append_by_priority_then_order_and_skip_unknown_targets() {
     let pools = "worldgen/template_pools.json";
-    let mut additions: Vec<Addition> = [
+    let additions: Vec<Addition> = [
         r#"{"sunrise:add_to": ["mod:pool", "mod:missing"], "elements": ["a"]}"#,
         r#"{"sunrise:add_to": "mod:pool", "sunrise:priority": 5, "elements": ["b"]}"#,
         r#"{"sunrise:add_to": "mod:pool", "elements": ["c"]}"#,
@@ -1590,13 +1591,13 @@ fn additions_append_by_priority_then_order_and_skip_unknown_targets() {
         r#"{"sunrise:add_to": "mod:pool", "sunrise:priority": 1000, "elements": ["e"]}"#,
     ]
     .iter()
-    .map(|text| Addition::read(pools, text).unwrap().unwrap())
+    .map(|text| addition(pools, text).unwrap().unwrap())
     .collect();
     let mut doc: J = serde_json::from_str(
         &serde_json::json!({"mod:pool": r#"{"elements": ["own"]}"#}).to_string(),
     )
     .unwrap();
-    apply_additions(&mut doc, &mut additions).unwrap();
+    apply_additions(&mut doc, &additions).unwrap();
     let Some(J::Str(text)) = doc.get("mod:pool") else {
         panic!("the pool is kept");
     };
@@ -1608,7 +1609,7 @@ fn additions_append_by_priority_then_order_and_skip_unknown_targets() {
     assert!(doc.get("mod:missing").is_none());
     let feature = r#"{"sunrise:add_to": "mod:pool", "elements": ["a"]}"#;
     assert!(
-        Addition::read("worldgen/features.json", feature)
+        addition("worldgen/features.json", feature)
             .unwrap()
             .is_none()
     );
@@ -2107,16 +2108,11 @@ fn a_superflat_structure_override_naming_no_set_lets_every_set_generate() {
     );
 }
 
-#[test]
-fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes() {
-    use crate::crafting::Recipes;
-    use crate::items::ItemStack;
+/// Vanilla items, two stew flowers and a Food & Drinks tab with two vanilla stew rows.
+fn stew_base(name: &str) -> PathBuf {
     use serde_json::json;
-    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
-    use sunrise_world::loot::PackOverlay;
 
-    let (base, _) = block_base("stew-effects", &[]);
-    let scratch = base.parent().unwrap();
+    let (base, _) = block_base(name, &[]);
     fs::create_dir_all(base.join("assets/minecraft/blockstates")).unwrap();
     fs::write(base.join("assets/minecraft/blockstates/test.json"), "{}").unwrap();
     let write = |name, value: serde_json::Value| {
@@ -2189,6 +2185,18 @@ fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes()
             ]
         }),
     );
+    base
+}
+
+#[test]
+fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes() {
+    use crate::crafting::Recipes;
+    use crate::items::ItemStack;
+    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
+    use sunrise_world::loot::PackOverlay;
+
+    let base = stew_base("stew-effects");
+    let scratch = base.parent().unwrap();
     let recipe = r##"{"type":"minecraft:crafting_shapeless",
         "ingredients":["testmod:amber", "minecraft:bowl", "#minecraft:mushrooms", "#minecraft:mushrooms"],
         "result":{"id":"minecraft:suspicious_stew", "components":{"minecraft:suspicious_stew_effects":[
@@ -2300,6 +2308,126 @@ fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes()
             check_stew(&stack, &expected_a);
         }
     }
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+/// A block whose stew is luck for `duration`, which tells the flowers apart.
+fn stew_flower(id: &str, duration: i32) -> sunrise_mod_package::content::Block {
+    sunrise_mod_package::content::Block {
+        id: id.into(),
+        template: "minecraft:test".into(),
+        item: true,
+        suspicious_stew_effects: Some(vec![sunrise_mod_package::content::StewEffect {
+            id: "minecraft:luck".into(),
+            duration,
+        }]),
+        ..Default::default()
+    }
+}
+
+/// Each Food & Drinks stew's first effect with `mods` loaded in this order.
+fn food_stews(base: &Path, mods: &[ContentMod]) -> Vec<(String, i32)> {
+    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
+    use sunrise_world::loot::PackOverlay;
+
+    let scratch = base.parent().unwrap();
+    let root = scratch.join("out");
+    build_fixture(base, Path::new(""), mods, &root).unwrap();
+    let resources = resolved_server_resources(
+        base,
+        root.clone(),
+        Path::new(""),
+        mods,
+        scratch.join("cache"),
+    )
+    .unwrap();
+    let files = content_files(&resources);
+    let overlay = PackOverlay::new(&files);
+    let defaults = sunrise_world::item_defaults::read(&root).unwrap();
+    let items = Items::catalog(&root, &overlay, &defaults).unwrap();
+    let catalog = Catalog::parse(
+        &serde_json::from_slice(&fs::read(root.join("creative-inventory.json")).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let params = Parameters {
+        features: &[],
+        operator: false,
+        holders: &Holders::default(),
+        items: &items,
+    };
+    let lists = catalog.build(params, None, |_, _, _| {});
+    lists[0]
+        .display
+        .iter()
+        .filter(|stack| &*stack.item == "minecraft:suspicious_stew")
+        .map(|stack| {
+            let (id, ticks) = &stack.data().unwrap().stew_effects[0];
+            (id.to_string(), *ticks)
+        })
+        .collect()
+}
+
+/// The two vanilla stews, then luck stews of these durations.
+fn stews_after_vanilla(durations: [i32; 2]) -> Vec<(String, i32)> {
+    [("night_vision", 100), ("blindness", 220)]
+        .into_iter()
+        .chain(durations.map(|duration| ("luck", duration)))
+        .map(|(id, ticks)| (format!("minecraft:{id}"), ticks))
+        .collect()
+}
+
+#[test]
+fn mod_flower_stews_follow_the_mods_registration_order() {
+    let base = stew_base("stew-order");
+    let scratch = base.parent().unwrap();
+    let mut m = folder_mod(
+        &scratch.join("good"),
+        &[("sunrise-mod.toml", &manifest("testmod", ""))],
+    );
+    m.content
+        .declare(
+            &[
+                stew_flower("testmod:z_flower", 11),
+                stew_flower("testmod:a_flower", 22),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(food_stews(&base, &[m]), stews_after_vanilla([11, 22]));
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn mod_flower_stews_follow_mod_load_order() {
+    use sunrise_mod_package::dependencies::{Overrides, resolve_manifests};
+    use sunrise_mod_package::manifest::Side;
+
+    let base = stew_base("stew-load-order");
+    let scratch = base.parent().unwrap();
+    let mut mods = Vec::new();
+    let mut manifests = Vec::new();
+    for (id, dependencies, duration) in [
+        ("aaddon", "[dependencies]\nzbase = \"*\"\n", 22),
+        ("zbase", "", 11),
+    ] {
+        let dir = scratch.join(id);
+        let text = manifest(id, "") + dependencies;
+        let mut m = folder_mod(&dir, &[("sunrise-mod.toml", &text)]);
+        m.content
+            .declare(&[stew_flower(&format!("{id}:flower"), duration)], &[])
+            .unwrap();
+        mods.push(Some(m));
+        manifests.push(sunrise_mod_package::Package::read(&dir).unwrap().manifest);
+    }
+    let order = resolve_manifests(
+        &manifests.iter().collect::<Vec<_>>(),
+        Side::Both,
+        &Overrides::default(),
+    )
+    .unwrap()
+    .order;
+    let mods: Vec<ContentMod> = order.into_iter().filter_map(|i| mods[i].take()).collect();
+    assert_eq!(food_stews(&base, &mods), stews_after_vanilla([11, 22]));
     fs::remove_dir_all(scratch).unwrap();
 }
 
@@ -3082,7 +3210,7 @@ fn shapes_reject_unknown_or_missing_template_values() {
 fn connecting_blocks_and_vanilla_fences_use_content_tags() {
     use std::collections::HashMap;
     use sunrise_core::position::BlockPos;
-    use sunrise_core::random::LegacyRandom;
+    use sunrise_core::random::{LegacyRandom, LevelRandom};
     use sunrise_world::level::{Behaviours, LevelAccess, Ticks};
 
     let Some(base) = prepared() else {
@@ -3154,7 +3282,7 @@ fn connecting_blocks_and_vanilla_fences_use_content_tags() {
     struct Level {
         blocks: HashMap<BlockPos, BlockStateId>,
         air: BlockStateId,
-        random: LegacyRandom,
+        random: LevelRandom,
     }
     impl sunrise_world::level::BlockEntityNeighbors for Level {}
     impl LevelAccess for Level {
@@ -3167,7 +3295,7 @@ fn connecting_blocks_and_vanilla_fences_use_content_tags() {
         fn is_loaded(&self, _pos: BlockPos) -> bool {
             true
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             &mut self.random
         }
         fn game_time(&self) -> i64 {
@@ -3178,7 +3306,7 @@ fn connecting_blocks_and_vanilla_fences_use_content_tags() {
     let mut level = Level {
         blocks: HashMap::new(),
         air,
-        random: LegacyRandom::new(1),
+        random: LevelRandom::for_level(LegacyRandom::new(1)),
     };
     let mut ticks = Ticks::new(0);
     ticks
@@ -3318,7 +3446,7 @@ fn an_old_chunks_saved_village_comes_back_with_its_pieces() {
     let Some(Tag::Compound(saved)) = original.save() else {
         panic!("the village saves");
     };
-    let Some(Tag::List(children)) = saved.get(&"Children".into()).cloned() else {
+    let Some(Tag::List(children)) = saved.get_str("Children").cloned() else {
         panic!("Children");
     };
     let bounds = original
@@ -7237,18 +7365,22 @@ fn declared_solid_reaches_the_behaviour_table() {
     fs::remove_dir_all(base.parent().unwrap()).unwrap();
 }
 
-/// The conductor bit follows the declared collision shape alone (#7154): set for the full cube,
-/// however it is built, and cleared for anything less or more; the other bits stay.
+/// Conductor bit precedence: explicit `redstone_conductor`, else full-cube collision shape, else template flags.
 #[test]
 fn a_declared_shape_decides_the_conductor_bit() {
     let boxed = |min: Vec3, max: Vec3| VoxelShape::from_box(Aabb::new(min, max)).unwrap();
     let flags = 64 | 1;
     assert_eq!(
-        with_conductor_bit(flags, &VoxelShape::block()).unwrap(),
+        with_conductor_bit(flags, None, Some(&VoxelShape::block())).unwrap(),
         flags | 4
     );
     assert_eq!(
-        with_conductor_bit(flags, &boxed(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0))).unwrap(),
+        with_conductor_bit(
+            flags,
+            None,
+            Some(&boxed(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)))
+        )
+        .unwrap(),
         flags | 4
     );
     // Two slabs that make up a cube conduct.
@@ -7258,17 +7390,46 @@ fn a_declared_shape_decides_the_conductor_bit() {
             ShapeOp::OR,
         )
         .unwrap();
-    assert_eq!(with_conductor_bit(flags, &halves).unwrap(), flags | 4);
+    assert_eq!(
+        with_conductor_bit(flags, None, Some(&halves)).unwrap(),
+        flags | 4
+    );
     // A pipe, a slab, an empty shape and a box a block and a half tall do not.
     let pipe = boxed(Vec3::new(0.25, 0.0, 0.25), Vec3::new(0.75, 1.0, 0.75));
     for shape in [
-        pipe,
+        pipe.clone(),
         boxed(Vec3::ZERO, Vec3::new(1.0, 0.5, 1.0)),
         VoxelShape::empty(),
         boxed(Vec3::ZERO, Vec3::new(1.0, 1.5, 1.0)),
     ] {
-        assert_eq!(with_conductor_bit(flags | 4, &shape).unwrap(), flags);
+        assert_eq!(
+            with_conductor_bit(flags | 4, None, Some(&shape)).unwrap(),
+            flags
+        );
     }
+    // A block's answer wins over the shape it declares, and a state with neither keeps its bit.
+    let full = VoxelShape::block();
+    assert_eq!(
+        with_conductor_bit(flags | 4, Some(false), Some(&full)).unwrap(),
+        flags
+    );
+    assert_eq!(
+        with_conductor_bit(flags, Some(true), Some(&pipe)).unwrap(),
+        flags | 4
+    );
+    assert_eq!(
+        with_conductor_bit(flags | 4 | (1 << 20), Some(false), None).unwrap(),
+        flags
+    );
+    assert_eq!(
+        with_conductor_bit(flags | (1 << 20), Some(true), None).unwrap(),
+        flags | 4
+    );
+    assert_eq!(with_conductor_bit(flags, None, None).unwrap(), flags);
+    assert_eq!(
+        with_conductor_bit(flags | 4 | (1 << 20), None, None).unwrap(),
+        flags | 4 | (1 << 20)
+    );
 }
 
 #[test]
@@ -7431,6 +7592,360 @@ fn declared_offsets_resolve_modes_and_publish_only_declared_shape_channels() {
             assert_eq!(offsets[0].get("channels"), Some(&Tag::Byte(9)));
         } else {
             assert!(tag.get("shape_offsets").is_none());
+        }
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+}
+
+/// `force_solid` (`forceSolidOn` / `forceSolidOff`) reaches the behaviour bit, the spawn tables' bit and the
+/// block definition flags, over the template's forcing and the declared shape.
+#[test]
+fn force_solid_reaches_every_table_that_reads_solidity() {
+    let full = r#"{"default":[[0,0,0,1,1,1]]}"#;
+    let thin = r#"{"default":[[0,0,0,1,0.1,1]]}"#;
+    // (label, properties, shapes, behaviour flags, expected, mob flags, expected, definition flags, expected).
+    // Behaviour bit 0 is solid, bit 2 conductor; the marker bit 64 stays; mob bit 512 is solid.
+    let cases: [(&str, &str, &str, i64, i64, u64, u64, i8, i8); 5] = [
+        (
+            "on-bare",
+            r#""force_solid":"on""#,
+            "null",
+            64,
+            64 | 1,
+            0,
+            512,
+            0,
+            1,
+        ),
+        (
+            "off-bare",
+            r#""force_solid":"off""#,
+            "null",
+            64 | 1,
+            64,
+            512 | 1,
+            1,
+            1 | 4,
+            2 | 4,
+        ),
+        (
+            "on-thin",
+            r#""force_solid":"on""#,
+            thin,
+            64,
+            64 | 1,
+            0,
+            512,
+            0,
+            1,
+        ),
+        (
+            "off-full",
+            r#""force_solid":"off""#,
+            full,
+            64 | 1,
+            64 | 4,
+            512,
+            0,
+            0,
+            2,
+        ),
+        (
+            "unset",
+            r#""light":1"#,
+            "null",
+            64 | 1,
+            64 | 1,
+            512,
+            512,
+            1 | 4,
+            1 | 4,
+        ),
+    ];
+    for (label, properties, shapes, behaviour, solid, mob, mob_solid, definition, forced) in cases {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{{properties}}},"shapes":{shapes}}}"#
+        );
+        let (base, mods) = block_base(&format!("force-solid-{label}"), &[&declaration]);
+        let plan = Plan::new(&base, &mods).unwrap();
+        let mut table: J = serde_json::from_str(&format!(
+            r#"{{"blocks":[{{"name":"minecraft:test","class":["Block"],"interfaces":[],"fields":{{}}}}],"items":{{}},"states":[["minecraft:test",{behaviour},0,0,false,{{"id":"minecraft:test"}}],["minecraft:test",{behaviour},0,0,false,{{"id":"minecraft:test"}}]]}}"#
+        ))
+        .unwrap();
+        plan.json("block-behaviours.json", &mut table).unwrap();
+        let mut mobs: J = serde_json::from_str(&format!(
+            r#"{{"states":[["OPEN",{mob},1.0],["OPEN",{mob},1.0]]}}"#
+        ))
+        .unwrap();
+        plan.json("mob-data.json", &mut mobs).unwrap();
+        let table = serde_json::to_value(table).unwrap();
+        let mobs = serde_json::to_value(mobs).unwrap();
+        for state in [2, 3] {
+            assert_eq!(
+                table["states"][state][1].as_i64().unwrap(),
+                solid,
+                "{label} behaviours"
+            );
+            assert_eq!(
+                mobs["states"][state][1].as_u64().unwrap(),
+                mob_solid,
+                "{label} mob data"
+            );
+        }
+        let mut properties = Tag::Compound(Compound::from([(
+            "blocks".into(),
+            Tag::Compound(Compound::from([(
+                "minecraft:test".into(),
+                Tag::Byte(definition),
+            )])),
+        )]));
+        plan.nbt(&mut properties);
+        assert_eq!(
+            properties.get("blocks").unwrap().get("testmod:test"),
+            Some(&Tag::Byte(forced)),
+            "{label} block definition"
+        );
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+}
+
+/// A declared `force_solid` replaces what the template forces; an undeclared one keeps it.
+#[test]
+fn declared_force_solid_wins_over_the_templates() {
+    for (label, properties, expected) in [
+        ("keeps", "", Some(true)),
+        ("off", r#""force_solid":"off""#, Some(false)),
+        ("on", r#""force_solid":"on""#, Some(true)),
+    ] {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{{properties}}}}}"#
+        );
+        let (base, mods) = block_base(&format!("force-solid-template-{label}"), &[&declaration]);
+        fs::create_dir_all(base.join("worldgen/blocks")).unwrap();
+        fs::write(
+            base.join("worldgen/blocks/block-properties.nbt"),
+            nbt::write_named(
+                &nbt::NamedTag {
+                    name: JavaString::from(""),
+                    tag: Tag::Compound(Compound::from([(
+                        JavaString::from("blocks"),
+                        Tag::Compound(Compound::from([(
+                            JavaString::from("minecraft:test"),
+                            Tag::Byte(1),
+                        )])),
+                    )])),
+                },
+                Limits::tables(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let plan = Plan::new(&base, &mods).unwrap();
+        assert_eq!(plan.blocks[0].force_solid, expected, "{label}");
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+}
+
+/// `outline_offset: false` keeps the outline still under an `offset` while the model offset and the
+/// collision channel remain; `true` follows it only where there is an offset.
+#[test]
+fn outline_offset_decides_whether_the_outline_follows_the_offset() {
+    let shapes = r#","shapes":{"default":[[0,0,0,0.5,1,0.5]]}"#;
+    // (label, properties, shapes, expected outline_offset row).
+    let cases = [
+        (
+            "shaped-still",
+            r#""offset":"XZ","outline_offset":false"#,
+            shapes,
+            false,
+        ),
+        (
+            "shaped-follows",
+            r#""offset":"XZ","outline_offset":true"#,
+            shapes,
+            true,
+        ),
+        ("shaped-default", r#""offset":"XZ""#, shapes, true),
+        (
+            "bare-still",
+            r#""offset":"XZ","outline_offset":false"#,
+            "",
+            false,
+        ),
+        ("bare-default", r#""offset":"XZ""#, "", true),
+        (
+            "bare-inherited-still",
+            r#""outline_offset":false"#,
+            "",
+            false,
+        ),
+        (
+            "no-offset",
+            r#""offset":"NONE","outline_offset":true"#,
+            "",
+            false,
+        ),
+    ];
+    for (label, properties, shapes, expected) in cases {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{{properties}}}{shapes}}}"#
+        );
+        let (base, mods) = block_base(&format!("outline-offset-{label}"), &[&declaration]);
+        let row = r#"{"offset":true,"outline_offset":true}"#;
+        fs::write(
+            base.join("gameplay-facts.json"),
+            format!(r#"{{"states":[{row},{row}]}}"#),
+        )
+        .unwrap();
+        let plan = Plan::new(&base, &mods).unwrap();
+        let mut gameplay: J =
+            serde_json::from_str(&format!(r#"{{"states":[{row},{row}]}}"#)).unwrap();
+        plan.json("gameplay-facts.json", &mut gameplay).unwrap();
+        let Some(J::Arr(rows)) = gameplay.get("states") else {
+            panic!("states")
+        };
+        for row in &rows[2..] {
+            assert_eq!(
+                row.get("outline_offset"),
+                Some(&J::Bool(expected)),
+                "{label}"
+            );
+            // The model offset itself does not change with the outline.
+            assert_eq!(
+                row.get("offset"),
+                Some(&J::Bool(!label.starts_with("no-offset"))),
+                "{label}"
+            );
+        }
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+    // The collision channel (1) keeps moving; the context outline channel (4) stays still.
+    for (outline_offset, channels) in [("", 1 | 4), (r#","outline_offset":false"#, 1)] {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{"offset":"XZ"{outline_offset}}},
+          "collision_shapes":{{"default":[[0,0,0,1,1,1]]}},
+          "outline_context_shapes":{{"living":{{"default":[[0.25,0,0.25,0.75,1,0.75]]}}}}}}"#
+        );
+        let (base, mods) = block_base("outline-offset-channels", &[&declaration]);
+        let plan = Plan::new(&base, &mods).unwrap();
+        let mut tag = Tag::compound([
+            (
+                "states",
+                Tag::List(vec![test_state_row("x"), test_state_row("y")]),
+            ),
+            ("shapes", Tag::List(vec![])),
+            ("cached_shapes", Tag::IntArray(vec![-1, -1])),
+        ]);
+        plan.nbt(&mut tag);
+        plan.declared_shapes(&mut tag, true).unwrap();
+        let Some(Tag::List(offsets)) = tag.get("shape_offsets") else {
+            panic!("offsets")
+        };
+        assert_eq!(offsets[0].get("channels"), Some(&Tag::Byte(channels)));
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+}
+
+/// A still outline is not moved for occlusion either, so a full cube under an XZ offset stays solid.
+#[test]
+fn a_still_full_cube_outline_occludes_unmoved() {
+    for (label, outline, still) in [
+        ("follows", "", false),
+        ("still", r#","outline_offset":false"#, true),
+    ] {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{"offset":"XZ"{outline}}},"shapes":{{"default":[[0,0,0,1,1,1]]}}}}"#
+        );
+        let (base, mods) = block_base(&format!("still-full-cube-{label}"), &[&declaration]);
+        let row = r#"{"offset":true,"can_occlude":true,"shape_occlusion":false}"#;
+        fs::write(
+            base.join("gameplay-facts.json"),
+            format!(r#"{{"states":[{row},{row}]}}"#),
+        )
+        .unwrap();
+        let plan = Plan::new(&base, &mods).unwrap();
+        let mut gameplay: J =
+            serde_json::from_str(&format!(r#"{{"states":[{row},{row}]}}"#)).unwrap();
+        plan.json("gameplay-facts.json", &mut gameplay).unwrap();
+        let Some(J::Arr(rows)) = gameplay.get("states") else {
+            panic!("states")
+        };
+        for row in &rows[2..] {
+            assert_eq!(row.get("solid_render"), Some(&J::Bool(still)), "{label}");
+            assert_eq!(
+                row.get("shape_occlusion"),
+                Some(&J::Bool(!still)),
+                "{label}"
+            );
+            assert_eq!(
+                row.get("dampening"),
+                Some(&J::Num((if still { 15 } else { 0 }).into())),
+                "{label}"
+            );
+        }
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+}
+
+/// `shape_for_light` (`useShapeForLightOcclusion`) decides the gameplay row's `shape_occlusion` flag, which
+/// the light tables read with `can_occlude`, over a partial outline's default and the template's.
+#[test]
+fn shape_for_light_decides_directional_light_occlusion() {
+    let partial = r#","shapes":{"default":[[0,0,0,1,0.5,1]]}"#;
+    // (label, properties, shapes, template row, expected shape_occlusion).
+    let blank = r#"{"can_occlude":false,"solid_render":false,"dampening":1,"skylight_down":false}"#;
+    let occluding = r#"{"can_occlude":true,"shape_occlusion":true}"#;
+    let plain = r#"{"can_occlude":true,"shape_occlusion":false}"#;
+    let cases = [
+        (
+            "partial-default",
+            r#""occludes":true"#,
+            partial,
+            blank,
+            true,
+        ),
+        (
+            "partial-off",
+            r#""occludes":true,"shape_for_light":false"#,
+            partial,
+            blank,
+            false,
+        ),
+        ("bare-default", r#""light":1"#, "", occluding, true),
+        (
+            "bare-off",
+            r#""shape_for_light":false"#,
+            "",
+            occluding,
+            false,
+        ),
+        ("bare-on", r#""shape_for_light":true"#, "", plain, true),
+        (
+            "no-occlusion",
+            r#""occludes":false,"shape_for_light":true"#,
+            "",
+            occluding,
+            false,
+        ),
+    ];
+    for (label, properties, shapes, row, expected) in cases {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{{properties}}}{shapes}}}"#
+        );
+        let (base, mods) = block_base(&format!("shape-for-light-{label}"), &[&declaration]);
+        let plan = Plan::new(&base, &mods).unwrap();
+        let mut gameplay: J =
+            serde_json::from_str(&format!(r#"{{"states":[{row},{row}]}}"#)).unwrap();
+        plan.json("gameplay-facts.json", &mut gameplay).unwrap();
+        let Some(J::Arr(rows)) = gameplay.get("states") else {
+            panic!("states")
+        };
+        for row in &rows[2..] {
+            assert_eq!(
+                row.get("shape_occlusion"),
+                Some(&J::Bool(expected)),
+                "{label}"
+            );
         }
         fs::remove_dir_all(base.parent().unwrap()).unwrap();
     }
@@ -7805,9 +8320,9 @@ fn spawn_rule_sets_the_valid_spawn_flags_of_every_declared_state() {
     }
 }
 
-/// Mod items leave creative search `lines` empty so the active asset stack names them.
+/// Search takes mod items from the creative tabs, so the plan writes them no search rows.
 #[test]
-fn creative_search_leaves_mod_item_names_to_the_language_consumer() {
+fn creative_search_gets_no_rows_of_its_own_for_mod_items() {
     let (base, _) = block_base("plan-search-lines", &[]);
     let m = folder_mod(
         &base.parent().unwrap().join("example"),
@@ -7831,13 +8346,99 @@ fn creative_search_leaves_mod_item_names_to_the_language_consumer() {
     .unwrap();
     plan.creative_tabs(&mut doc).unwrap();
     let doc = serde_json::to_value(doc).unwrap();
-    assert_eq!(
-        doc["tabs"][0]["search_metadata"],
-        serde_json::json!([{
-            "stack": r#"{count:1,id:"example:ruby"}"#,
-            "lines": [],
-            "ungrouped": true,
-        }])
-    );
+    assert_eq!(doc["tabs"][0]["search_metadata"], serde_json::json!([]));
     fs::remove_dir_all(base.parent().unwrap()).unwrap();
+}
+
+/// `redstone_conductor` rewrites both state tables, clears `CONDUCTOR_ERROR`, and marks the block row for overrides.
+#[test]
+fn redstone_conductor_reaches_the_bits_of_every_declared_state() {
+    use crate::mobs::data::REDSTONE_CONDUCTOR;
+    // (properties, shapes, behaviour template, behaviour flags, mob template, mob flags, declared block override).
+    let cases = [
+        (
+            r#""redstone_conductor":false"#,
+            "null",
+            4 | 1 | (1 << 20),
+            1,
+            64 | 1,
+            1,
+            Some(false),
+        ),
+        (
+            r#""redstone_conductor":true"#,
+            "null",
+            1 << 20,
+            4,
+            0,
+            64,
+            Some(true),
+        ),
+        // A declared full cube would answer yes on its own; the declared answer wins.
+        (
+            r#""redstone_conductor":false"#,
+            r#"{"default":[[0,0,0,1,1,1]]}"#,
+            4,
+            1,
+            64,
+            0,
+            Some(false),
+        ),
+        (
+            r#""light":15"#,
+            "null",
+            4 | 1 | (1 << 20),
+            4 | 1 | (1 << 20),
+            64 | 1,
+            REDSTONE_CONDUCTOR as u32 | 1,
+            None,
+        ),
+    ];
+    for (
+        i,
+        (properties, shapes, behaviour_template, behaviour, mob_template, mob, block_override),
+    ) in cases.iter().enumerate()
+    {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{{properties}}},"shapes":{shapes}}}"#
+        );
+        let (base, mods) = block_base(&format!("redstone-conductor-{i}"), &[&declaration]);
+        let plan = Plan::new(&base, &mods).unwrap();
+        for (table, row, expected) in [
+            (
+                "block-behaviours.json",
+                format!(
+                    r#"["minecraft:test",{behaviour_template},0,0,false,{{"id":"minecraft:test"}}]"#
+                ),
+                behaviour,
+            ),
+            (
+                "mob-data.json",
+                format!(r#"["OPEN",{mob_template},1.0]"#),
+                mob,
+            ),
+        ] {
+            let mut doc: J = serde_json::from_str(&format!(
+                r#"{{"blocks":[{{"name":"minecraft:test","class":["ShulkerBoxBlock","Block"],"interfaces":[],"fields":{{}}}}],"items":{{}},"states":[{row},{row}]}}"#
+            ))
+            .unwrap();
+            plan.json(table, &mut doc).unwrap();
+            let doc = serde_json::to_value(doc).unwrap();
+            for state in [2, 3] {
+                assert_eq!(
+                    doc["states"][state][1].as_u64().unwrap() as u32,
+                    *expected,
+                    "{table} {properties}"
+                );
+            }
+            if table == "block-behaviours.json" {
+                assert_eq!(
+                    doc["blocks"][1]["declared_redstone_conductor"].as_bool(),
+                    *block_override,
+                    "{properties}"
+                );
+            }
+        }
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
 }

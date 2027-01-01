@@ -8,19 +8,23 @@ pub trait NativeLivingBlockingGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// that blocks attacks, from either hand, and has used it for the component's block delay.
     /// False while it uses nothing or another item. None for armor stands, the dragon and a
     /// stale handle.
-    fn living_is_blocking(&self, living: LivingRef) -> Option<bool> {
-        let ticks = self.side_living_use_ticks(living)?;
+    fn living_is_blocking(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        living: LivingRef,
+    ) -> Option<bool> {
+        let ticks = self.side_living_use_ticks(lp, living)?;
         let blocking = ticks.is_some_and(|ticks| {
-            self.side_living_used_item_hand(living)
+            self.side_living_used_item_hand(lp, living)
                 .and_then(|hand| {
                     let slot = match hand {
                         Hand::Main => EquipmentSlot::MainHand,
                         Hand::Off => EquipmentSlot::OffHand,
                     };
-                    self.living_equipment_stack(living, slot)
+                    self.living_equipment_stack(lp, living, slot)
                 })
                 .is_some_and(|stack| {
-                    self.blocks_attacks(&stack.project())
+                    self.blocks_attacks(lp, &stack.project())
                         .is_some_and(|component| block_delay_passed(&component, ticks))
                 })
         });

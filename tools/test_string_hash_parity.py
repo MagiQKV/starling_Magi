@@ -93,9 +93,9 @@ def main():
     classes = build / "classes"
     classes.mkdir(exist_ok=True)
     subprocess.run(["javac", "--release", "25", "-d", classes, ORACLE], check=True)
-    subprocess.run(["cargo", "build", "--release", "--quiet", "-p", "sunrise-core", "--bin",
+    subprocess.run(["cargo", "build", "--profile", "fast", "--quiet", "-p", "sunrise-core", "--bin",
                     "sunrise-string-hash-parity"], check=True, cwd=lab.ROOT)
-    probe = lab.binary(lab.cargo_target() / "release", "sunrise-string-hash-parity")
+    probe = lab.binary(lab.cargo_target() / "fast", "sunrise-string-hash-parity")
     java = ["java", "-Xmx1G", "-cp", classes, "dev.sunriselab.parity.VanillaStringHashOracle"]
     threads = args.threads
 

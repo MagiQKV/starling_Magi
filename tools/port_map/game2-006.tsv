@@ -1,8 +1,8 @@
 FireworkRocketEntity.<init>	port	crates/sunrise-gameplay/src/game/entities/fireworks_server.rs::Game::new_rocket	launch velocity triangle and lifetime 10*(1+flight)+randoms; the owner and attached target are set by the callers
 FireworkRocketEntity.defineSynchedData	skip:java		SynchedEntityData definitions; Sunrise keeps the rocket fields on the Rocket struct
 FireworkRocketEntity.shouldRender	port	crates/sunrise-client-gameplay/src/game/entities/fireworks_client.rs::Game::rocket_geometry	attached rockets are not drawn; camera range is the caller's check
-FireworkRocketEntity.onHitEntity	port	crates/sunrise-gameplay/src/game/entities/fireworks_server.rs::Game::tick_rockets	a rocket fired from a crossbow or dispenser tests entity hits in flight and bursts on what it strikes
-FireworkRocketEntity.onHitBlock	inline	crates/sunrise-gameplay/src/game/entities/fireworks_server.rs::Game::tick_rockets	a block hit ends the angled rocket early and explodes it; vanilla explodes only when it has explosions and skips the block entityInside effect
+FireworkRocketEntity.onHitEntity	port	crates/sunrise-gameplay/src/game/entities/fireworks_server.rs::tick_rocket_body	a rocket fired from a crossbow or dispenser tests entity hits in flight and bursts on what it strikes
+FireworkRocketEntity.onHitBlock	inline	crates/sunrise-gameplay/src/game/entities/fireworks_server.rs::tick_rocket_body	a block hit ends the angled rocket early and explodes it; vanilla explodes only when it has explosions and skips the block entityInside effect
 FireworkRocketEntity.dealExplosionDamage	port	crates/sunrise-gameplay/src/game/entities/fireworks_server.rs::Game::explode_rocket	damage 5+2 per explosion; attached target takes the full blast, others within 5 blocks with line of sight
 FireworkRocketEntity.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/projectiles.rs::firework_rocket_to_nbt	Life, LifeTime, FireworksItem, ShotAtAngle and HasBeenShot, over `Projectile`'s Owner (only when it is the player) and LeftOwner
 FireworkRocketEntity.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/projectiles.rs::firework_rocket_from_nbt	Life, LifeTime (0 when absent), FireworksItem and ShotAtAngle, with Owner and LeftOwner
@@ -10,15 +10,15 @@ FireworkRocketEntity.getExplosions	port	crates/sunrise-gameplay-common/src/game/
 FireworkRocketEntity.calculateHorizontalHurtKnockbackDirection	inline	crates/sunrise-gameplay/src/game/entities/fireworks_server.rs::Game::explode_rocket	knockback direction is the blast point to the target, which the mob damage gets as its from point
 FishingHook.<init>	port	crates/sunrise-gameplay/src/game/items/fishing.rs::Game::use_fishing_rod	the player cast: start point, velocity with the 0.0103365 triangle, luck and lure from the rod
 FishingHook.defineSynchedData	skip:java		synced hooked id and biting flag; Sunrise keeps them on the Hook struct and sends them in Hook::track
-FishingHook.canHitEntity	port	crates/sunrise-gameplay/src/game/items/fishing.rs::Game::tick_fishing	hook catches living mobs, other players (not the owner) and dropped items it touches
-FishingHook.onHitEntity	port	crates/sunrise-gameplay/src/game/items/fishing.rs::Game::tick_fishing	sets the Hooked state on the first target the bobber touches
-FishingHook.onHitBlock	port	crates/sunrise-gameplay/src/game/items/fishing.rs::Game::tick_fishing	the bobber stops where its movement hits a block (scene resolve)
-FishingHook.setHookedEntity	port	crates/sunrise-gameplay/src/game/items/fishing.rs::Game::tick_fishing	Hooked(id) state; the id goes out as meta 8 in Hook::track
+FishingHook.canHitEntity	port	crates/sunrise-gameplay/src/game/items/fishing.rs::tick_hook_body	hook catches living mobs, other players (not the owner) and dropped items it touches
+FishingHook.onHitEntity	port	crates/sunrise-gameplay/src/game/items/fishing.rs::hit_entity	a first target the bobber touches hooks it; a deflecting one turns it back
+FishingHook.onHitBlock	port	crates/sunrise-gameplay/src/game/items/fishing.rs::tick_hook_body	the bobber stops where its movement hits a block (scene resolve)
+FishingHook.setHookedEntity	port	crates/sunrise-gameplay/src/game/items/fishing.rs::fishing_hook_sync_hooked_entity	the hooked id is a synced slot the hook reads back into its Hooked state
 FishingHook.getOpenWaterTypeForArea	inline	crates/sunrise-gameplay/src/game/items/fishing.rs::Game::calculate_open_water	the area is walked layer by layer and folded into the layer check
 FishingHook.getOpenWaterTypeForBlock	port	crates/sunrise-gameplay/src/game/items/fishing.rs::Game::open_water_type	air or lily pad above water, still water source inside, anything else invalid
 FishingHook.handleEntityEvent	inline	crates/sunrise-gameplay/src/game/items/fishing.rs::Game::retrieve_hook	event 31 pull: retrieve_hook pulls the hooked mob, item or player when the rod is reeled in
 FishingHook.getPlayerOwner	skip:other		owner is implicit: the host's hook is self.hook and a guest's is in that guest's play state
-FishingHook.getAddEntityPacket	port	crates/sunrise-gameplay/src/game/items/fishing.rs::Hook::track	add-entity payload: the owner entity id is the bobber's data field
+FishingHook.getAddEntityPacket	port	crates/sunrise-gameplay/src/game/items/fishing.rs::write_hook_data	the owner entity id is the bobber's data field
 LlamaSpit.onHitEntity	port	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::projectile_hit	spit hit: 1.0 damage with the spit source to a player (mob_hits_player) or a mob
 Projectile.applyImplicitComponent	missing		an implicit component is applied only to a mob coming out of a bucket (`entity_nbt::bucket_components`, `game/mobs/creatures/mod.rs:5058`), so a projectile spawned from an item with a `can_break` component keeps no break predicate
 Projectile.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/projectiles.rs::put_projectile	Owner and LeftOwner only when set, HasBeenShot once it has ticked (a save before the first tick keeps what it loaded); the arrow command getter supplies its retained owner_uuid before the existing player fallback
@@ -74,7 +74,7 @@ Arrow.updateColor	port	crates/sunrise-sim/src/projectiles.rs::Projectile::arrow_
 Arrow.makeParticle	port	crates/sunrise-client-gameplay/src/game/network/remote_projectiles.rs::Game::arrow_makeparticle	ticked in #3514; `Arrow.makeParticle` is cited at crates/sunrise-client/src/game/network/remote_projectiles.rs:218
 Arrow.handleEntityEvent	port	crates/sunrise-client-gameplay/src/game/network/remote_projectiles.rs::Game::remote_arrow_puff	ticked in #3514; `Arrow.handleEntityEvent` is cited at crates/sunrise-client/src/game/network/remote_projectiles.rs:242
 ThrownTrident.defineSynchedData	skip:java		loyalty and foil synced fields; Sunrise keeps loyalty on the trident struct
-ThrownTrident.isAcceptibleReturnOwner	port	crates/sunrise-gameplay/src/game/items/trident.rs::Game::tick_tridents	the loyalty return needs the owner's eye position; gap: minor: no separate alive or spectator check
+ThrownTrident.isAcceptibleReturnOwner	port	crates/sunrise-gameplay/src/game/items/trident.rs::advance_trident	the loyalty return needs the owner in the level; a dead or spectating owner drops it as an item
 ThrownTrident.findHitEntities	port	crates/sunrise-sim/src/entities/arrows/flight.rs::Ticker::step_move_and_hit	one entity hit per trident, none once it has dealt damage
 ThrownTrident.hitBlockEnchantmentEffects	port	crates/sunrise-gameplay/src/game/items/trident.rs::ServerGame::trident_block_effects	gap: minor: only Channeling's hit_block effect (lightning on a rod in a storm) is modelled
 ThrownTrident.tryPickup	port	crates/sunrise-gameplay/src/game/items/trident.rs::Game::trident_taken	all three pickup modes and the no-physics owner's return; gap: inventory overflow drops instead of refusing pickup

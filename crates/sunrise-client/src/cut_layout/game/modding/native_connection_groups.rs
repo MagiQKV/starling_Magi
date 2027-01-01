@@ -41,8 +41,12 @@ mod tests {
         sunrise_gameplay_common::game::Dim,
     };
 
-    fn state(game: &sunrise_gameplay::game::ServerGame<'_>, name: &str) -> mod_api::BlockState {
-        let host: &dyn Host = game;
+    fn state(
+        game: &sunrise_gameplay::game::ServerGame<'_>,
+        lp: &sunrise_gameplay::game::server_side::ServerTurn,
+        name: &str,
+    ) -> mod_api::BlockState {
+        let host: &dyn Host = &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp };
         host.block_state_id(name).unwrap()
     }
 
@@ -50,236 +54,488 @@ mod tests {
     #[ignore = "daily"]
     fn connection_group_api_errors_state_preservation_and_block_replacement() {
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.native_lifecycle.world_open_ready().unwrap();
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.world.connection_group_log = Some(Default::default());
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.native_lifecycle.world_open_ready().unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                lp.common.lv.world.connection_group_log = Some(Default::default());
 
-            let level = game.level("minecraft:overworld").unwrap();
-            let log_y = state(game, "minecraft:oak_log[axis=y]");
-            let log_x = state(game, "minecraft:oak_log[axis=x]");
-            let stone = state(game, "minecraft:stone");
-            let glass = state(game, "minecraft:glass");
-            let copper_chest = state(game, "minecraft:copper_chest");
-            let exposed_copper_chest = state(game, "minecraft:exposed_copper_chest");
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let log_y = state(game, lp, "minecraft:oak_log[axis=y]");
+                let log_x = state(game, lp, "minecraft:oak_log[axis=x]");
+                let stone = state(game, lp, "minecraft:stone");
+                let glass = state(game, lp, "minecraft:glass");
+                let copper_chest = state(game, lp, "minecraft:copper_chest");
+                let exposed_copper_chest = state(game, lp, "minecraft:exposed_copper_chest");
 
-            assert_eq!(
-                level.set_block(game, [2, 64, 3], log_y, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.connection_group(game, [2, 64, 3]), Ok(None));
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        log_y,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [2, 64, 3]
+                    ),
+                    Ok(None)
+                );
 
-            // Group 0 is a valid value; repeating it reports Ok(false) without extra log entries.
-            assert_eq!(
-                level.set_connection_group(game, [2, 64, 3], Some(0)),
-                Ok(true)
-            );
-            assert_eq!(level.connection_group(game, [2, 64, 3]), Ok(Some(0)));
-            assert_eq!(
-                level.set_connection_group(game, [2, 64, 3], Some(0)),
-                Ok(false)
-            );
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(2, 64, 3)].into_iter().collect()
-            );
+                // Group 0 is a valid value; repeating it reports Ok(false) without extra log entries.
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        Some(0)
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [2, 64, 3]
+                    ),
+                    Ok(Some(0))
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        Some(0)
+                    ),
+                    Ok(false)
+                );
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(2, 64, 3)].into_iter().collect()
+                );
 
-            // Unloaded chunk, out-of-height, and carrier-fenced positions return Ok(false).
-            assert_eq!(
-                level.set_connection_group(game, [32, 64, 0], Some(1)),
-                Ok(false)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [2, 9999, 3], Some(1)),
-                Ok(false)
-            );
-            game.world.carrier_fences.lock_cell([2, 64, 3]);
-            assert_eq!(
-                level.set_connection_group(game, [2, 64, 3], Some(9)),
-                Ok(false)
-            );
-            assert_eq!(level.connection_group(game, [2, 64, 3]), Ok(Some(0)));
-            game.world.carrier_fences.unlock_cell([2, 64, 3]);
-            assert_eq!(level.connection_group(game, [32, 64, 0]), Ok(None));
-            assert_eq!(level.connection_group(game, [2, 9999, 3]), Ok(None));
+                // Unloaded chunk, out-of-height, and carrier-fenced positions return Ok(false).
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [32, 64, 0],
+                        Some(1)
+                    ),
+                    Ok(false)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 9999, 3],
+                        Some(1)
+                    ),
+                    Ok(false)
+                );
+                lp.common.lv.world.carrier_fences.lock_cell([2, 64, 3]);
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        Some(9)
+                    ),
+                    Ok(false)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [2, 64, 3]
+                    ),
+                    Ok(Some(0))
+                );
+                lp.common.lv.world.carrier_fences.unlock_cell([2, 64, 3]);
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [32, 64, 0]
+                    ),
+                    Ok(None)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [2, 9999, 3]
+                    ),
+                    Ok(None)
+                );
 
-            // Stale handle refuses on both read and write.
-            let stale = LevelRef::new(WorldEpoch::new(0), level.dimension());
-            assert_eq!(
-                stale.connection_group(game, [2, 64, 3]),
-                Err(LevelReadError::Stale)
-            );
-            assert_eq!(
-                stale.set_connection_group(game, [2, 64, 3], Some(1)),
-                Err(LevelWriteError::Stale)
-            );
+                // Stale handle refuses on both read and write.
+                let stale = LevelRef::new(WorldEpoch::new(0), level.dimension());
+                assert_eq!(
+                    stale.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [2, 64, 3]
+                    ),
+                    Err(LevelReadError::Stale)
+                );
+                assert_eq!(
+                    stale.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        Some(1)
+                    ),
+                    Err(LevelWriteError::Stale)
+                );
 
-            // Same-block state change preserves the connection group.
-            game.world.connection_group_log.as_mut().unwrap().clear();
-            assert_eq!(
-                level.set_block(game, [2, 64, 3], log_x, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.connection_group(game, [2, 64, 3]), Ok(Some(0)));
-            assert!(game.world.connection_group_log.as_ref().unwrap().is_empty());
+                // Same-block state change preserves the connection group.
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        log_x,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [2, 64, 3]
+                    ),
+                    Ok(Some(0))
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .connection_group_log
+                        .as_ref()
+                        .unwrap()
+                        .is_empty()
+                );
 
-            // Replacing with a different block also publishes the automatic clear.
-            assert_eq!(
-                level.set_block(game, [2, 64, 3], stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.connection_group(game, [2, 64, 3]), Ok(None));
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(2, 64, 3)].into_iter().collect()
-            );
+                // Replacing with a different block also publishes the automatic clear.
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [2, 64, 3]
+                    ),
+                    Ok(None)
+                );
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(2, 64, 3)].into_iter().collect()
+                );
 
-            // Weathering a copper chest preserves the connection group (same rule as block entities).
-            assert_eq!(
-                level.set_block(game, [2, 64, 3], copper_chest, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [2, 64, 3], Some(7)),
-                Ok(true)
-            );
-            game.world.connection_group_log.as_mut().unwrap().clear();
-            assert_eq!(
-                level.set_block(
-                    game,
-                    [2, 64, 3],
-                    exposed_copper_chest,
-                    BlockUpdateFlags::NONE
-                ),
-                Ok(true)
-            );
-            assert_eq!(level.connection_group(game, [2, 64, 3]), Ok(Some(7)));
-            assert!(game.world.connection_group_log.as_ref().unwrap().is_empty());
+                // Weathering a copper chest preserves the connection group (same rule as block entities).
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        copper_chest,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        Some(7)
+                    ),
+                    Ok(true)
+                );
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        exposed_copper_chest,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [2, 64, 3]
+                    ),
+                    Ok(Some(7))
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .connection_group_log
+                        .as_ref()
+                        .unwrap()
+                        .is_empty()
+                );
 
-            // Bulk block edits follow the same block-entity lifetime rule: same-block state
-            // changes and copper-chest weathering preserve groups; replacing with another block
-            // clears them.
-            assert_eq!(
-                level.set_block(game, [5, 64, 5], log_y, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [5, 64, 5], Some(1)),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_block(game, [6, 64, 5], copper_chest, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [6, 64, 5], Some(2)),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_block(game, [7, 64, 5], stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [7, 64, 5], Some(3)),
-                Ok(true)
-            );
-            let edit = BlockEdit {
-                palette: vec![log_x, exposed_copper_chest, glass],
-                filters: Vec::new(),
-                runs: vec![
-                    BlockRun {
-                        x: 5,
-                        z: 5,
-                        y: 64,
-                        height: 1,
-                        surface: None,
-                        block: 0,
-                        only: None,
-                    },
-                    BlockRun {
-                        x: 6,
-                        z: 5,
-                        y: 64,
-                        height: 1,
-                        surface: None,
-                        block: 1,
-                        only: None,
-                    },
-                    BlockRun {
-                        x: 7,
-                        z: 5,
-                        y: 64,
-                        height: 1,
-                        surface: None,
-                        block: 2,
-                        only: None,
-                    },
-                ],
-            };
-            assert_eq!(game.apply_block_edit(&edit), Ok(3));
-            assert_eq!(level.connection_group(game, [5, 64, 5]), Ok(Some(1)));
-            assert_eq!(level.connection_group(game, [6, 64, 5]), Ok(Some(2)));
-            assert_eq!(level.connection_group(game, [7, 64, 5]), Ok(None));
+                // Bulk block edits follow the same block-entity lifetime rule: same-block state
+                // changes and copper-chest weathering preserve groups; replacing with another block
+                // clears them.
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [5, 64, 5],
+                        log_y,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [5, 64, 5],
+                        Some(1)
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [6, 64, 5],
+                        copper_chest,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [6, 64, 5],
+                        Some(2)
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [7, 64, 5],
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [7, 64, 5],
+                        Some(3)
+                    ),
+                    Ok(true)
+                );
+                let edit = BlockEdit {
+                    palette: vec![log_x, exposed_copper_chest, glass],
+                    filters: Vec::new(),
+                    runs: vec![
+                        BlockRun {
+                            x: 5,
+                            z: 5,
+                            y: 64,
+                            height: 1,
+                            surface: None,
+                            block: 0,
+                            only: None,
+                        },
+                        BlockRun {
+                            x: 6,
+                            z: 5,
+                            y: 64,
+                            height: 1,
+                            surface: None,
+                            block: 1,
+                            only: None,
+                        },
+                        BlockRun {
+                            x: 7,
+                            z: 5,
+                            y: 64,
+                            height: 1,
+                            surface: None,
+                            block: 2,
+                            only: None,
+                        },
+                    ],
+                };
+                assert_eq!(game.apply_block_edit(lp, &edit), Ok(3));
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [5, 64, 5]
+                    ),
+                    Ok(Some(1))
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [6, 64, 5]
+                    ),
+                    Ok(Some(2))
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [7, 64, 5]
+                    ),
+                    Ok(None)
+                );
 
-            // AnvilMenu's last wear step writes directly to World rather than calling
-            // the simulation's block setter.
-            let anvil = [8, 64, 5];
-            let damaged = state(game, "minecraft:damaged_anvil");
-            assert_eq!(
-                level.set_block(game, anvil, damaged, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.set_connection_group(game, anvil, Some(30)), Ok(true));
-            use sunrise_core::random::{LegacyRandom, LevelRandom};
-            game.world.random = LevelRandom::for_level(LegacyRandom::new(4096));
-            assert!(game.anvil_used(anvil, false));
-            assert_eq!(game.world.block(8, 64, 5), game.world.air);
-            assert_eq!(level.connection_group(game, anvil), Ok(None));
+                // AnvilMenu's last wear step writes directly to World rather than calling
+                // the simulation's block setter.
+                let anvil = [8, 64, 5];
+                let damaged = state(game, lp, "minecraft:damaged_anvil");
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        anvil,
+                        damaged,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        anvil,
+                        Some(30)
+                    ),
+                    Ok(true)
+                );
+                use sunrise_core::random::{LegacyRandom, LevelRandom};
+                *lp.common.lv.world.random.get_mut() =
+                    LevelRandom::for_level(LegacyRandom::new(4096));
+                assert!(game.anvil_used(lp, anvil, false));
+                assert_eq!(lp.common.lv.world.block(8, 64, 5), lp.common.lv.world.air);
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        anvil
+                    ),
+                    Ok(None)
+                );
 
-            // Live features' section writer uses set_raw on the installed world.
-            let raw = [9, 64, 5];
-            assert_eq!(
-                level.set_block(game, raw, log_y, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.set_connection_group(game, raw, Some(31)), Ok(true));
-            let at = sunrise_core::position::BlockPos::new(raw[0], raw[1], raw[2]);
-            let air = game.world.air;
-            game.with_level(|_, level, _| {
-                assert!(sunrise_world::level::LevelAccess::set_raw(level, at, air).is_some());
+                // Live features' section writer uses set_raw on the installed world.
+                let raw = [9, 64, 5];
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        raw,
+                        log_y,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        raw,
+                        Some(31)
+                    ),
+                    Ok(true)
+                );
+                let at = sunrise_core::position::BlockPos::new(raw[0], raw[1], raw[2]);
+                let air = lp.common.lv.world.air;
+                game.with_level(lp, |_, level, _| {
+                    assert!(sunrise_world::level::LevelAccess::set_raw(level, at, air).is_some());
+                });
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        raw
+                    ),
+                    Ok(None)
+                );
+
+                // Clone's destination contains the same block state, but not the same entity.
+                game.build_registries();
+                game.set_allow_commands(true);
+                assert!(game.run_command(lp, "setblock 10 64 5 chest"));
+                assert!(game.run_command(lp, "setblock 11 64 5 chest"));
+                let destination = [11, 64, 5];
+                let old_entity = game.block_entity(lp, level, destination).unwrap();
+                let old_state = level.block_state(
+                    &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                    destination,
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        destination,
+                        Some(32)
+                    ),
+                    Ok(true)
+                );
+                assert!(game.run_command(lp, "clone 10 64 5 10 64 5 11 64 5"));
+                assert_eq!(
+                    level.block_state(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        destination
+                    ),
+                    old_state
+                );
+                assert_ne!(game.block_entity(lp, level, destination), Some(old_entity));
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        destination
+                    ),
+                    Ok(None)
+                );
+
+                // Parked level refuses writes with Unavailable while reads still succeed.
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        Some(19)
+                    ),
+                    Ok(true)
+                );
+                assert!(
+                    (lp.common.lv.dim() != Dim::Nether
+                        && !game.common.options.execution_role.is_client())
+                    .then_some(lp.common.lv.dim())
+                    .filter(|_| game.set_root_dim(lp, Dim::Nether).is_ok())
+                    .is_some()
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [2, 64, 3]
+                    ),
+                    Ok(Some(19))
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 64, 3],
+                        Some(20)
+                    ),
+                    Err(LevelWriteError::Unavailable)
+                );
             });
-            assert_eq!(level.connection_group(game, raw), Ok(None));
-
-            // Clone's destination contains the same block state, but not the same entity.
-            game.build_registries();
-            game.set_allow_commands(true);
-            assert!(game.run_command("setblock 10 64 5 chest"));
-            assert!(game.run_command("setblock 11 64 5 chest"));
-            let destination = [11, 64, 5];
-            let old_entity = game.block_entity(level, destination).unwrap();
-            let old_state = level.block_state(game, destination);
-            assert_eq!(
-                level.set_connection_group(game, destination, Some(32)),
-                Ok(true)
-            );
-            assert!(game.run_command("clone 10 64 5 10 64 5 11 64 5"));
-            assert_eq!(level.block_state(game, destination), old_state);
-            assert_ne!(game.block_entity(level, destination), Some(old_entity));
-            assert_eq!(level.connection_group(game, destination), Ok(None));
-
-            // Parked level refuses writes with Unavailable while reads still succeed.
-            assert_eq!(
-                level.set_connection_group(game, [2, 64, 3], Some(19)),
-                Ok(true)
-            );
-            assert!(game.enter_command_level(Dim::Nether).is_some());
-            assert_eq!(level.connection_group(game, [2, 64, 3]), Ok(Some(19)));
-            assert_eq!(
-                level.set_connection_group(game, [2, 64, 3], Some(20)),
-                Err(LevelWriteError::Unavailable)
-            );
         });
     }
 
@@ -295,545 +551,1146 @@ mod tests {
             return;
         }
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.native_lifecycle.world_open_ready().unwrap();
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.world.block_log = Some(Vec::new());
-            game.world.connection_group_log = Some(Default::default());
-            let non_ticking = Sources {
-                viewed: vec![ViewedTicket {
-                    center: (0, 0),
-                    radius: 0,
-                    ticking: false,
-                }],
-                ..Sources::default()
-            };
-            game.test_update_tickets(Some(non_ticking.clone()));
-            assert!(!game.test_block_ticking(0, 0));
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.native_lifecycle.world_open_ready().unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                lp.common.lv.world.block_log = Some(Vec::new());
+                lp.common.lv.world.connection_group_log = Some(Default::default());
+                let non_ticking = Sources {
+                    viewed: vec![ViewedTicket {
+                        center: (0, 0),
+                        radius: 0,
+                        ticking: false,
+                    }],
+                    ..Sources::default()
+                };
+                game.test_update_tickets(lp, Some(non_ticking.clone()));
+                assert!(!game.test_block_ticking(lp, 0, 0));
 
-            let level = game.level("minecraft:overworld").unwrap();
-            let stone = state(game, "minecraft:stone");
-            let glass = state(game, "minecraft:glass");
-            let log_y = state(game, "minecraft:oak_log[axis=y]");
-            let log_x = state(game, "minecraft:oak_log[axis=x]");
-            let torch = state(game, "minecraft:torch");
-            let air = state(game, "minecraft:air");
-            assert_eq!(
-                level.set_block(game, [4, 64, 4], stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [4, 64, 4], Some(11)),
-                Ok(true)
-            );
-            game.world.dirty_sections.clear();
-            game.world.block_log.as_mut().unwrap().clear();
-            game.world.connection_group_log.as_mut().unwrap().clear();
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let stone = state(game, lp, "minecraft:stone");
+                let glass = state(game, lp, "minecraft:glass");
+                let log_y = state(game, lp, "minecraft:oak_log[axis=y]");
+                let log_x = state(game, lp, "minecraft:oak_log[axis=x]");
+                let torch = state(game, lp, "minecraft:torch");
+                let air = state(game, lp, "minecraft:air");
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [4, 64, 4],
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [4, 64, 4],
+                        Some(11)
+                    ),
+                    Ok(true)
+                );
+                lp.common.lv.world.dirty_sections.clear();
+                lp.common.lv.world.block_log.as_mut().unwrap().clear();
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
 
-            // Aborted transaction sees tentative write inside, restores silently on abort.
-            game.storage_scope(|game, _| {
+                // Aborted transaction sees tentative write inside, restores silently on abort.
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [4, 64, 4],
+                            Some(22)
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            [4, 64, 4]
+                        ),
+                        Ok(Some(22))
+                    );
+                    ((), false)
+                });
                 assert_eq!(
-                    level.set_connection_group(game, [4, 64, 4], Some(22)),
-                    Ok(true)
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [4, 64, 4]
+                    ),
+                    Ok(Some(11))
                 );
-                assert_eq!(level.connection_group(game, [4, 64, 4]), Ok(Some(22)));
-                ((), false)
-            });
-            assert_eq!(level.connection_group(game, [4, 64, 4]), Ok(Some(11)));
-            assert!(game.world.dirty_sections.is_empty());
-            assert!(game.world.connection_group_log.as_ref().unwrap().is_empty());
+                assert!(lp.common.lv.world.dirty_sections.is_empty());
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .connection_group_log
+                        .as_ref()
+                        .unwrap()
+                        .is_empty()
+                );
 
-            // Aborted transaction replacing a block restores the cleared group silently.
-            game.storage_scope(|game, _| {
+                // Aborted transaction replacing a block restores the cleared group silently.
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [4, 64, 4],
+                            glass,
+                            BlockUpdateFlags::NONE
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            [4, 64, 4]
+                        ),
+                        Ok(None)
+                    );
+                    ((), false)
+                });
                 assert_eq!(
-                    level.set_block(game, [4, 64, 4], glass, BlockUpdateFlags::NONE),
-                    Ok(true)
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [4, 64, 4]
+                    ),
+                    Ok(Some(11))
                 );
-                assert_eq!(level.connection_group(game, [4, 64, 4]), Ok(None));
-                ((), false)
-            });
-            assert_eq!(level.connection_group(game, [4, 64, 4]), Ok(Some(11)));
-            assert!(game.world.dirty_sections.is_empty());
-            assert!(game.world.connection_group_log.as_ref().unwrap().is_empty());
+                assert!(lp.common.lv.world.dirty_sections.is_empty());
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .connection_group_log
+                        .as_ref()
+                        .unwrap()
+                        .is_empty()
+                );
 
-            // A committed replacement with no vanilla notification still publishes its clear.
-            game.storage_scope(|game, _| {
+                // A committed replacement with no vanilla notification still publishes its clear.
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [4, 64, 4],
+                            glass,
+                            BlockUpdateFlags::NONE
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            [4, 64, 4]
+                        ),
+                        Ok(None)
+                    );
+                    ((), true)
+                });
                 assert_eq!(
-                    level.set_block(game, [4, 64, 4], glass, BlockUpdateFlags::NONE),
-                    Ok(true)
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [4, 64, 4]
+                    ),
+                    Ok(None)
                 );
-                assert_eq!(level.connection_group(game, [4, 64, 4]), Ok(None));
-                ((), true)
-            });
-            assert_eq!(level.connection_group(game, [4, 64, 4]), Ok(None));
-            assert!(game.world.block_log.as_ref().unwrap().is_empty());
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(4, 64, 4)].into_iter().collect()
-            );
+                assert!(lp.common.lv.world.block_log.as_ref().unwrap().is_empty());
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(4, 64, 4)].into_iter().collect()
+                );
 
-            // Committed transaction replacing a block and setting a new group keeps the new group
-            // and logs only the explicit write.
-            assert_eq!(
-                level.set_connection_group(game, [4, 64, 4], Some(11)),
-                Ok(true)
-            );
-            game.world.dirty_sections.clear();
-            game.world.block_log.as_mut().unwrap().clear();
-            game.world.connection_group_log.as_mut().unwrap().clear();
-            game.storage_scope(|game, _| {
+                // Committed transaction replacing a block and setting a new group keeps the new group
+                // and logs only the explicit write.
                 assert_eq!(
-                    level.set_block(game, [4, 64, 4], stone, BlockUpdateFlags::NONE),
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [4, 64, 4],
+                        Some(11)
+                    ),
                     Ok(true)
                 );
-                assert_eq!(level.connection_group(game, [4, 64, 4]), Ok(None));
+                lp.common.lv.world.dirty_sections.clear();
+                lp.common.lv.world.block_log.as_mut().unwrap().clear();
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [4, 64, 4],
+                            stone,
+                            BlockUpdateFlags::NONE
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            [4, 64, 4]
+                        ),
+                        Ok(None)
+                    );
+                    assert_eq!(
+                        level.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [4, 64, 4],
+                            Some(33)
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            [4, 64, 4]
+                        ),
+                        Ok(Some(33))
+                    );
+                    ((), true)
+                });
+                let sy = (64 - MIN_Y) >> 4;
                 assert_eq!(
-                    level.set_connection_group(game, [4, 64, 4], Some(33)),
-                    Ok(true)
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [4, 64, 4]
+                    ),
+                    Ok(Some(33))
                 );
-                assert_eq!(level.connection_group(game, [4, 64, 4]), Ok(Some(33)));
-                ((), true)
-            });
-            let sy = (64 - MIN_Y) >> 4;
-            assert_eq!(level.connection_group(game, [4, 64, 4]), Ok(Some(33)));
-            assert!(game.world.dirty_sections.contains(&(0, sy, 0)));
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(4, 64, 4)].into_iter().collect()
-            );
+                assert!(lp.common.lv.world.dirty_sections.contains(&(0, sy, 0)));
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(4, 64, 4)].into_iter().collect()
+                );
 
-            // Held non-ticking column round-trip (`oak_log[y] -> stone -> oak_log[x]`):
-            // there is no vanilla send, but the group lifetime ended.
-            assert_eq!(
-                level.set_block(game, [5, 64, 5], log_y, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [5, 64, 5], Some(7)),
-                Ok(true)
-            );
-            game.world.block_log.as_mut().unwrap().clear();
-            game.world.connection_group_log.as_mut().unwrap().clear();
-            game.storage_scope(|game, _| {
+                // Held non-ticking column round-trip (`oak_log[y] -> stone -> oak_log[x]`):
+                // there is no vanilla send, but the group lifetime ended.
                 assert_eq!(
-                    level.set_block(game, [5, 64, 5], stone, BlockUpdateFlags::CLIENTS),
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [5, 64, 5],
+                        log_y,
+                        BlockUpdateFlags::NONE
+                    ),
                     Ok(true)
                 );
-                assert_eq!(level.connection_group(game, [5, 64, 5]), Ok(None));
                 assert_eq!(
-                    level.set_block(game, [5, 64, 5], log_x, BlockUpdateFlags::CLIENTS),
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [5, 64, 5],
+                        Some(7)
+                    ),
                     Ok(true)
                 );
-                ((), true)
-            });
-            assert_eq!(level.connection_group(game, [5, 64, 5]), Ok(None));
-            assert!(game.world.block_log.as_ref().unwrap().is_empty());
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(5, 64, 5)].into_iter().collect()
-            );
+                lp.common.lv.world.block_log.as_mut().unwrap().clear();
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [5, 64, 5],
+                            stone,
+                            BlockUpdateFlags::CLIENTS
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            [5, 64, 5]
+                        ),
+                        Ok(None)
+                    );
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [5, 64, 5],
+                            log_x,
+                            BlockUpdateFlags::CLIENTS
+                        ),
+                        Ok(true)
+                    );
+                    ((), true)
+                });
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [5, 64, 5]
+                    ),
+                    Ok(None)
+                );
+                assert!(lp.common.lv.world.block_log.as_ref().unwrap().is_empty());
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(5, 64, 5)].into_iter().collect()
+                );
 
-            // Held non-ticking column with explicit write sandwiched between two replacing writes
-            // (`oak_log[y] -> stone -> set_connection_group(99) -> oak_log[x]`): second replace
-            // clears the group and only its final value is published.
-            assert_eq!(
-                level.set_block(game, [7, 64, 7], log_y, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [7, 64, 7], Some(7)),
-                Ok(true)
-            );
-            game.world.block_log.as_mut().unwrap().clear();
-            game.world.connection_group_log.as_mut().unwrap().clear();
-            game.storage_scope(|game, _| {
+                // Held non-ticking column with explicit write sandwiched between two replacing writes
+                // (`oak_log[y] -> stone -> set_connection_group(99) -> oak_log[x]`): second replace
+                // clears the group and only its final value is published.
                 assert_eq!(
-                    level.set_block(game, [7, 64, 7], stone, BlockUpdateFlags::CLIENTS),
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [7, 64, 7],
+                        log_y,
+                        BlockUpdateFlags::NONE
+                    ),
                     Ok(true)
                 );
                 assert_eq!(
-                    level.set_connection_group(game, [7, 64, 7], Some(99)),
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [7, 64, 7],
+                        Some(7)
+                    ),
                     Ok(true)
                 );
+                lp.common.lv.world.block_log.as_mut().unwrap().clear();
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [7, 64, 7],
+                            stone,
+                            BlockUpdateFlags::CLIENTS
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [7, 64, 7],
+                            Some(99)
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [7, 64, 7],
+                            log_x,
+                            BlockUpdateFlags::CLIENTS
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            [7, 64, 7]
+                        ),
+                        Ok(None)
+                    );
+                    ((), true)
+                });
                 assert_eq!(
-                    level.set_block(game, [7, 64, 7], log_x, BlockUpdateFlags::CLIENTS),
-                    Ok(true)
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [7, 64, 7]
+                    ),
+                    Ok(None)
                 );
-                assert_eq!(level.connection_group(game, [7, 64, 7]), Ok(None));
-                ((), true)
-            });
-            assert_eq!(level.connection_group(game, [7, 64, 7]), Ok(None));
-            assert!(game.world.block_log.as_ref().unwrap().is_empty());
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(7, 64, 7)].into_iter().collect()
-            );
+                assert!(lp.common.lv.world.block_log.as_ref().unwrap().is_empty());
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(7, 64, 7)].into_iter().collect()
+                );
 
-            // Returning to the same block state does not extend a cleared group's lifetime.
-            assert_eq!(
-                level.set_block(game, [7, 65, 7], log_y, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [7, 65, 7], Some(13)),
-                Ok(true)
-            );
-            game.world.block_log.as_mut().unwrap().clear();
-            game.world.connection_group_log.as_mut().unwrap().clear();
-            game.storage_scope(|game, _| {
+                // Returning to the same block state does not extend a cleared group's lifetime.
                 assert_eq!(
-                    level.set_block(game, [7, 65, 7], stone, BlockUpdateFlags::CLIENTS),
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [7, 65, 7],
+                        log_y,
+                        BlockUpdateFlags::NONE
+                    ),
                     Ok(true)
                 );
                 assert_eq!(
-                    level.set_block(game, [7, 65, 7], log_y, BlockUpdateFlags::CLIENTS),
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [7, 65, 7],
+                        Some(13)
+                    ),
                     Ok(true)
                 );
-                ((), true)
-            });
-            assert_eq!(level.connection_group(game, [7, 65, 7]), Ok(None));
-            assert!(game.world.block_log.as_ref().unwrap().is_empty());
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(7, 65, 7)].into_iter().collect()
-            );
+                lp.common.lv.world.block_log.as_mut().unwrap().clear();
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [7, 65, 7],
+                            stone,
+                            BlockUpdateFlags::CLIENTS
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [7, 65, 7],
+                            log_y,
+                            BlockUpdateFlags::CLIENTS
+                        ),
+                        Ok(true)
+                    );
+                    ((), true)
+                });
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [7, 65, 7]
+                    ),
+                    Ok(None)
+                );
+                assert!(lp.common.lv.world.block_log.as_ref().unwrap().is_empty());
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(7, 65, 7)].into_iter().collect()
+                );
 
-            // A same-state transaction can also publish a new group without adding vanilla traffic.
-            game.test_update_tickets(Some(Sources {
-                forced: vec![(0, 0)],
-                ..Sources::default()
-            }));
-            assert!(game.test_block_ticking(0, 0));
-            assert_eq!(level.connection_group(game, [7, 65, 7]), Ok(None));
-            game.world.connection_group_log.as_mut().unwrap().clear();
-            game.storage_scope(|game, _| {
-                assert_eq!(
-                    level.set_block(game, [7, 65, 7], stone, BlockUpdateFlags::CLIENTS),
-                    Ok(true)
+                // A same-state transaction can also publish a new group without adding vanilla traffic.
+                game.test_update_tickets(
+                    lp,
+                    Some(Sources {
+                        forced: vec![(0, 0)],
+                        ..Sources::default()
+                    }),
                 );
+                assert!(game.test_block_ticking(lp, 0, 0));
                 assert_eq!(
-                    level.set_block(game, [7, 65, 7], log_y, BlockUpdateFlags::CLIENTS),
-                    Ok(true)
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [7, 65, 7]
+                    ),
+                    Ok(None)
                 );
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [7, 65, 7],
+                            stone,
+                            BlockUpdateFlags::CLIENTS
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [7, 65, 7],
+                            log_y,
+                            BlockUpdateFlags::CLIENTS
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [7, 65, 7],
+                            Some(15)
+                        ),
+                        Ok(true)
+                    );
+                    ((), true)
+                });
                 assert_eq!(
-                    level.set_connection_group(game, [7, 65, 7], Some(15)),
-                    Ok(true)
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [7, 65, 7]
+                    ),
+                    Ok(Some(15))
                 );
-                ((), true)
-            });
-            assert_eq!(level.connection_group(game, [7, 65, 7]), Ok(Some(15)));
-            assert!(game.world.block_log.as_ref().unwrap().is_empty());
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(7, 65, 7)].into_iter().collect()
-            );
-            game.test_update_tickets(Some(non_ticking));
+                assert!(lp.common.lv.world.block_log.as_ref().unwrap().is_empty());
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(7, 65, 7)].into_iter().collect()
+                );
+                game.test_update_tickets(lp, Some(non_ticking));
 
-            // Cross-position cascade on held non-ticking column: `set_connection_group(torch)`
-            // followed by breaking its support pops the torch, clears its group, and drops the
-            // superseded explicit log entry.
-            assert_eq!(
-                level.set_block(game, [6, 64, 6], stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_block(game, [6, 65, 6], torch, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            game.world.block_log.as_mut().unwrap().clear();
-            game.world.connection_group_log.as_mut().unwrap().clear();
-            game.storage_scope(|game, _| {
+                // Cross-position cascade on held non-ticking column: `set_connection_group(torch)`
+                // followed by breaking its support pops the torch, clears its group, and drops the
+                // superseded explicit log entry.
                 assert_eq!(
-                    level.set_connection_group(game, [6, 65, 6], Some(42)),
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [6, 64, 6],
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
                     Ok(true)
                 );
                 assert_eq!(
                     level.set_block(
-                        game,
-                        [6, 64, 6],
-                        air,
-                        BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [6, 65, 6],
+                        torch,
+                        BlockUpdateFlags::NONE
                     ),
                     Ok(true)
                 );
-                ((), true)
-            });
-            assert_eq!(game.world.block(6, 65, 6), game.world.air);
-            assert_eq!(level.connection_group(game, [6, 65, 6]), Ok(None));
-            assert!(game.world.block_log.as_ref().unwrap().is_empty());
-            assert!(game.world.connection_group_log.as_ref().unwrap().is_empty());
-
-            // Strict replacements clear the tentative group at the call. On commit they replay
-            // in order with explicit group writes; on abort, both block and group come back.
-            let single_replace = |pos: [i32; 3], to: mod_api::BlockState| BlockEdit {
-                palette: vec![to],
-                filters: Vec::new(),
-                runs: vec![BlockRun {
-                    x: pos[0],
-                    z: pos[2],
-                    y: pos[1],
-                    height: 1,
-                    surface: None,
-                    block: 0,
-                    only: None,
-                }],
-            };
-
-            let reset_group_publication = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
-                game.world.dirty_sections.clear();
-                game.world.connection_group_log.as_mut().unwrap().clear();
-            };
-            let assert_quiet = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                assert!(game.world.dirty_sections.is_empty());
-                assert!(game.world.connection_group_log.as_ref().unwrap().is_empty());
-            };
-
-            // Commit after set_connection_group + bulk replace.
-            assert_eq!(
-                level.set_block(game, [8, 64, 8], stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [8, 64, 8], Some(1)),
-                Ok(true)
-            );
-            reset_group_publication(game);
-            let edit_commit = single_replace([8, 64, 8], glass);
-            {
-                let host: &mut dyn ServerHost = game;
-                let res: Result<(), mod_api::TransactionError<()>> =
-                    host.transaction(|host, _tx| {
-                        assert_eq!(
-                            level.set_connection_group(host, [8, 64, 8], Some(2)),
-                            Ok(true)
-                        );
-                        assert_eq!(level.edit_blocks(host, &edit_commit), Ok(1));
-                        assert_eq!(level.connection_group(host, [8, 64, 8]), Ok(None));
-                        Ok(())
-                    });
-                assert_eq!(res, Ok(()));
-            }
-            assert_eq!(level.block_state(game, [8, 64, 8]), Some(glass));
-            assert_eq!(level.connection_group(game, [8, 64, 8]), Ok(None));
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(8, 64, 8)].into_iter().collect()
-            );
-
-            // Abort after set_connection_group(Some) + bulk replace.
-            assert_eq!(
-                level.set_block(game, [9, 64, 9], stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [9, 64, 9], Some(1)),
-                Ok(true)
-            );
-            reset_group_publication(game);
-            let edit_abort = single_replace([9, 64, 9], glass);
-            {
-                let host: &mut dyn ServerHost = game;
-                let res: Result<(), mod_api::TransactionError<()>> =
-                    host.transaction(|host, _tx| {
-                        assert_eq!(
-                            level.set_connection_group(host, [9, 64, 9], Some(2)),
-                            Ok(true)
-                        );
-                        assert_eq!(level.edit_blocks(host, &edit_abort), Ok(1));
-                        Err(())
-                    });
-                assert_eq!(res, Err(mod_api::TransactionError::Aborted(())));
-            }
-            assert_eq!(level.block_state(game, [9, 64, 9]), Some(stone));
-            assert_eq!(level.connection_group(game, [9, 64, 9]), Ok(Some(1)));
-            assert_quiet(game);
-
-            // Abort after tentative set_connection_group(None) + bulk replace.
-            assert_eq!(
-                level.set_block(game, [10, 64, 10], stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [10, 64, 10], Some(1)),
-                Ok(true)
-            );
-            reset_group_publication(game);
-            let edit_tentative_none = single_replace([10, 64, 10], glass);
-            {
-                let host: &mut dyn ServerHost = game;
-                let res: Result<(), mod_api::TransactionError<()>> =
-                    host.transaction(|host, _tx| {
-                        assert_eq!(
-                            level.set_connection_group(host, [10, 64, 10], None),
-                            Ok(true)
-                        );
-                        assert_eq!(level.edit_blocks(host, &edit_tentative_none), Ok(1));
-                        Err(())
-                    });
-                assert_eq!(res, Err(mod_api::TransactionError::Aborted(())));
-            }
-            assert_eq!(level.block_state(game, [10, 64, 10]), Some(stone));
-            assert_eq!(level.connection_group(game, [10, 64, 10]), Ok(Some(1)));
-            assert_quiet(game);
-
-            // A fresh group written after the bulk replacement commits with it, or aborts with
-            // it back to the group the transaction started from.
-            assert_eq!(
-                level.set_block(game, [11, 64, 11], stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [11, 64, 11], Some(1)),
-                Ok(true)
-            );
-            reset_group_publication(game);
-            let edit_after_commit = single_replace([11, 64, 11], glass);
-            {
-                let host: &mut dyn ServerHost = game;
-                let res: Result<(), mod_api::TransactionError<()>> =
-                    host.transaction(|host, _tx| {
-                        assert_eq!(
-                            level.set_connection_group(host, [11, 64, 11], Some(2)),
-                            Ok(true)
-                        );
-                        assert_eq!(level.edit_blocks(host, &edit_after_commit), Ok(1));
-                        assert_eq!(
-                            level.set_connection_group(host, [11, 64, 11], Some(3)),
-                            Ok(true)
-                        );
-                        Ok(())
-                    });
-                assert_eq!(res, Ok(()));
-            }
-            assert_eq!(level.block_state(game, [11, 64, 11]), Some(glass));
-            assert_eq!(level.connection_group(game, [11, 64, 11]), Ok(Some(3)));
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(11, 64, 11)].into_iter().collect()
-            );
-
-            assert_eq!(
-                level.set_block(game, [12, 64, 12], stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(
-                level.set_connection_group(game, [12, 64, 12], Some(1)),
-                Ok(true)
-            );
-            reset_group_publication(game);
-            let edit_after_abort = single_replace([12, 64, 12], glass);
-            {
-                let host: &mut dyn ServerHost = game;
-                let res: Result<(), mod_api::TransactionError<()>> =
-                    host.transaction(|host, _tx| {
-                        assert_eq!(
-                            level.set_connection_group(host, [12, 64, 12], Some(2)),
-                            Ok(true)
-                        );
-                        assert_eq!(level.edit_blocks(host, &edit_after_abort), Ok(1));
-                        assert_eq!(
-                            level.set_connection_group(host, [12, 64, 12], Some(3)),
-                            Ok(true)
-                        );
-                        Err(())
-                    });
-                assert_eq!(res, Err(mod_api::TransactionError::Aborted(())));
-            }
-            assert_eq!(level.block_state(game, [12, 64, 12]), Some(stone));
-            assert_eq!(level.connection_group(game, [12, 64, 12]), Ok(Some(1)));
-            assert_quiet(game);
-
-            // A nested bulk round-trip replaces the block twice. Each abort restores the group
-            // its own transaction started from.
-            let pos = [13, 64, 13];
-            assert_eq!(
-                level.set_block(game, pos, stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.set_connection_group(game, pos, Some(1)), Ok(true));
-            let mut round_trip = single_replace(pos, glass);
-            round_trip.palette.push(stone);
-            round_trip.runs.push(BlockRun {
-                block: 1,
-                ..round_trip.runs[0]
-            });
-            reset_group_publication(game);
-            game.storage_scope(|game, _| {
-                assert_eq!(level.set_connection_group(game, pos, Some(2)), Ok(true));
-                game.storage_scope(|game, _| {
-                    let host: &mut dyn ServerHost = game;
-                    assert_eq!(level.edit_blocks(host, &round_trip), Ok(2));
-                    assert_eq!(level.connection_group(game, pos), Ok(None));
-                    ((), false)
-                });
-                assert_eq!(level.connection_group(game, pos), Ok(Some(2)));
-                assert_quiet(game);
-                ((), false)
-            });
-            assert_eq!(level.block_state(game, pos), Some(stone));
-            assert_eq!(level.connection_group(game, pos), Ok(Some(1)));
-            assert_quiet(game);
-
-            // Aborting the first ever tentative write must not opt the column into group sync.
-            let untouched = [17, 64, 1];
-            game.world
-                .chunks
-                .insert((1, 0), Arc::new(Chunk::empty(1, 0)));
-            game.storage_scope(|game, _| {
-                assert_eq!(
-                    level.set_connection_group(game, untouched, Some(3)),
-                    Ok(true)
-                );
-                ((), false)
-            });
-            assert_eq!(level.connection_group(game, untouched), Ok(None));
-            assert!(game.world.chunks[&(1, 0)].connection_groups.is_empty());
-
-            // A command can temporarily put another dimension in place while a transaction
-            // stays open. The same coordinates there must not rewrite the parked baseline.
-            let pos = [14, 64, 14];
-            assert_eq!(
-                level.set_block(game, pos, stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.set_connection_group(game, pos, Some(10)), Ok(true));
-            let nether = game.storage_scope(|game, _| {
-                assert_eq!(level.set_connection_group(game, pos, Some(11)), Ok(true));
-                assert_eq!(game.enter_command_level(Dim::Nether), Some(Dim::Overworld));
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let nether = game.level("minecraft:the_nether").unwrap();
-                assert_eq!(nether.set_connection_group(game, pos, Some(20)), Ok(true));
-                let host: &mut dyn ServerHost = game;
-                assert_eq!(nether.edit_blocks(host, &single_replace(pos, glass)), Ok(1));
-                assert_eq!(nether.connection_group(game, pos), Ok(None));
-                assert_eq!(nether.set_connection_group(game, pos, Some(21)), Ok(true));
-                assert_eq!(game.enter_command_level(Dim::Overworld), Some(Dim::Nether));
-                (nether, false)
-            });
-            assert_eq!(level.connection_group(game, pos), Ok(Some(10)));
-            assert_eq!(nether.connection_group(game, pos), Ok(Some(21)));
-
-            // A transaction opened in the other level owns its clear too. Its commit becomes
-            // final there, even though the enclosing Overworld transaction later aborts.
-            game.storage_scope(|game, _| {
-                assert_eq!(level.set_connection_group(game, pos, Some(11)), Ok(true));
-                assert_eq!(game.enter_command_level(Dim::Nether), Some(Dim::Overworld));
-                game.storage_scope(|game, _| {
-                    let host: &mut dyn ServerHost = game;
-                    assert_eq!(nether.edit_blocks(host, &single_replace(pos, stone)), Ok(1));
+                lp.common.lv.world.block_log.as_mut().unwrap().clear();
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [6, 65, 6],
+                            Some(42)
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            [6, 64, 6],
+                            air,
+                            BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+                        ),
+                        Ok(true)
+                    );
                     ((), true)
                 });
-                assert_eq!(nether.block_state(game, pos), Some(stone));
-                assert_eq!(nether.connection_group(game, pos), Ok(None));
-                assert_eq!(game.enter_command_level(Dim::Overworld), Some(Dim::Nether));
-                ((), false)
+                assert_eq!(lp.common.lv.world.block(6, 65, 6), lp.common.lv.world.air);
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [6, 65, 6]
+                    ),
+                    Ok(None)
+                );
+                assert!(lp.common.lv.world.block_log.as_ref().unwrap().is_empty());
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .connection_group_log
+                        .as_ref()
+                        .unwrap()
+                        .is_empty()
+                );
+
+                // Strict replacements clear the tentative group at the call. On commit they replay
+                // in order with explicit group writes; on abort, both block and group come back.
+                let single_replace = |pos: [i32; 3], to: mod_api::BlockState| BlockEdit {
+                    palette: vec![to],
+                    filters: Vec::new(),
+                    runs: vec![BlockRun {
+                        x: pos[0],
+                        z: pos[2],
+                        y: pos[1],
+                        height: 1,
+                        surface: None,
+                        block: 0,
+                        only: None,
+                    }],
+                };
+
+                let reset_group_publication =
+                    |_game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                        lp.common.lv.world.dirty_sections.clear();
+                        lp.common
+                            .lv
+                            .world
+                            .connection_group_log
+                            .as_mut()
+                            .unwrap()
+                            .clear();
+                    };
+                let assert_quiet =
+                    |_game: &sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                        assert!(lp.common.lv.world.dirty_sections.is_empty());
+                        assert!(
+                            lp.common
+                                .lv
+                                .world
+                                .connection_group_log
+                                .as_ref()
+                                .unwrap()
+                                .is_empty()
+                        );
+                    };
+
+                // Commit after set_connection_group + bulk replace.
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [8, 64, 8],
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [8, 64, 8],
+                        Some(1)
+                    ),
+                    Ok(true)
+                );
+                reset_group_publication(game, lp);
+                let edit_commit = single_replace([8, 64, 8], glass);
+                {
+                    let host: &mut dyn ServerHost =
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                    let res: Result<(), mod_api::TransactionError<()>> =
+                        host.transaction(|host, _tx| {
+                            assert_eq!(
+                                level.set_connection_group(host, [8, 64, 8], Some(2)),
+                                Ok(true)
+                            );
+                            assert_eq!(level.edit_blocks(host, &edit_commit), Ok(1));
+                            assert_eq!(level.connection_group(host, [8, 64, 8]), Ok(None));
+                            Ok(())
+                        });
+                    assert_eq!(res, Ok(()));
+                }
+                assert_eq!(
+                    level.block_state(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [8, 64, 8]
+                    ),
+                    Some(glass)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [8, 64, 8]
+                    ),
+                    Ok(None)
+                );
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(8, 64, 8)].into_iter().collect()
+                );
+
+                // Abort after set_connection_group(Some) + bulk replace.
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [9, 64, 9],
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [9, 64, 9],
+                        Some(1)
+                    ),
+                    Ok(true)
+                );
+                reset_group_publication(game, lp);
+                let edit_abort = single_replace([9, 64, 9], glass);
+                {
+                    let host: &mut dyn ServerHost =
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                    let res: Result<(), mod_api::TransactionError<()>> =
+                        host.transaction(|host, _tx| {
+                            assert_eq!(
+                                level.set_connection_group(host, [9, 64, 9], Some(2)),
+                                Ok(true)
+                            );
+                            assert_eq!(level.edit_blocks(host, &edit_abort), Ok(1));
+                            Err(())
+                        });
+                    assert_eq!(res, Err(mod_api::TransactionError::Aborted(())));
+                }
+                assert_eq!(
+                    level.block_state(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [9, 64, 9]
+                    ),
+                    Some(stone)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [9, 64, 9]
+                    ),
+                    Ok(Some(1))
+                );
+                assert_quiet(game, lp);
+
+                // Abort after tentative set_connection_group(None) + bulk replace.
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [10, 64, 10],
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [10, 64, 10],
+                        Some(1)
+                    ),
+                    Ok(true)
+                );
+                reset_group_publication(game, lp);
+                let edit_tentative_none = single_replace([10, 64, 10], glass);
+                {
+                    let host: &mut dyn ServerHost =
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                    let res: Result<(), mod_api::TransactionError<()>> =
+                        host.transaction(|host, _tx| {
+                            assert_eq!(
+                                level.set_connection_group(host, [10, 64, 10], None),
+                                Ok(true)
+                            );
+                            assert_eq!(level.edit_blocks(host, &edit_tentative_none), Ok(1));
+                            Err(())
+                        });
+                    assert_eq!(res, Err(mod_api::TransactionError::Aborted(())));
+                }
+                assert_eq!(
+                    level.block_state(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [10, 64, 10]
+                    ),
+                    Some(stone)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [10, 64, 10]
+                    ),
+                    Ok(Some(1))
+                );
+                assert_quiet(game, lp);
+
+                // A fresh group written after the bulk replacement commits with it, or aborts with
+                // it back to the group the transaction started from.
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [11, 64, 11],
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [11, 64, 11],
+                        Some(1)
+                    ),
+                    Ok(true)
+                );
+                reset_group_publication(game, lp);
+                let edit_after_commit = single_replace([11, 64, 11], glass);
+                {
+                    let host: &mut dyn ServerHost =
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                    let res: Result<(), mod_api::TransactionError<()>> =
+                        host.transaction(|host, _tx| {
+                            assert_eq!(
+                                level.set_connection_group(host, [11, 64, 11], Some(2)),
+                                Ok(true)
+                            );
+                            assert_eq!(level.edit_blocks(host, &edit_after_commit), Ok(1));
+                            assert_eq!(
+                                level.set_connection_group(host, [11, 64, 11], Some(3)),
+                                Ok(true)
+                            );
+                            Ok(())
+                        });
+                    assert_eq!(res, Ok(()));
+                }
+                assert_eq!(
+                    level.block_state(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [11, 64, 11]
+                    ),
+                    Some(glass)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [11, 64, 11]
+                    ),
+                    Ok(Some(3))
+                );
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(11, 64, 11)].into_iter().collect()
+                );
+
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [12, 64, 12],
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [12, 64, 12],
+                        Some(1)
+                    ),
+                    Ok(true)
+                );
+                reset_group_publication(game, lp);
+                let edit_after_abort = single_replace([12, 64, 12], glass);
+                {
+                    let host: &mut dyn ServerHost =
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                    let res: Result<(), mod_api::TransactionError<()>> =
+                        host.transaction(|host, _tx| {
+                            assert_eq!(
+                                level.set_connection_group(host, [12, 64, 12], Some(2)),
+                                Ok(true)
+                            );
+                            assert_eq!(level.edit_blocks(host, &edit_after_abort), Ok(1));
+                            assert_eq!(
+                                level.set_connection_group(host, [12, 64, 12], Some(3)),
+                                Ok(true)
+                            );
+                            Err(())
+                        });
+                    assert_eq!(res, Err(mod_api::TransactionError::Aborted(())));
+                }
+                assert_eq!(
+                    level.block_state(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [12, 64, 12]
+                    ),
+                    Some(stone)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [12, 64, 12]
+                    ),
+                    Ok(Some(1))
+                );
+                assert_quiet(game, lp);
+
+                // A nested bulk round-trip replaces the block twice. Each abort restores the group
+                // its own transaction started from.
+                let pos = [13, 64, 13];
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        Some(1)
+                    ),
+                    Ok(true)
+                );
+                let mut round_trip = single_replace(pos, glass);
+                round_trip.palette.push(stone);
+                round_trip.runs.push(BlockRun {
+                    block: 1,
+                    ..round_trip.runs[0]
+                });
+                reset_group_publication(game, lp);
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            Some(2)
+                        ),
+                        Ok(true)
+                    );
+                    game.storage_scope(lp, |game, lp, _| {
+                        let host: &mut dyn ServerHost =
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                        assert_eq!(level.edit_blocks(host, &round_trip), Ok(2));
+                        assert_eq!(
+                            level.connection_group(
+                                &sunrise_gameplay::game::server_side::ServerAtRef {
+                                    g: game,
+                                    lp: &*lp
+                                },
+                                pos
+                            ),
+                            Ok(None)
+                        );
+                        ((), false)
+                    });
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            pos
+                        ),
+                        Ok(Some(2))
+                    );
+                    assert_quiet(game, lp);
+                    ((), false)
+                });
+                assert_eq!(
+                    level.block_state(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Some(stone)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(1))
+                );
+                assert_quiet(game, lp);
+
+                // Aborting the first ever tentative write must not opt the column into group sync.
+                let untouched = [17, 64, 1];
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((1, 0), Arc::new(Chunk::empty(1, 0)));
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            untouched,
+                            Some(3)
+                        ),
+                        Ok(true)
+                    );
+                    ((), false)
+                });
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        untouched
+                    ),
+                    Ok(None)
+                );
+                assert!(
+                    lp.common.lv.world.chunks[&(1, 0)]
+                        .connection_groups
+                        .is_empty()
+                );
+
+                // A command can temporarily put another dimension in place while a transaction
+                // stays open. The same coordinates there must not rewrite the parked baseline.
+                let pos = [14, 64, 14];
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        Some(10)
+                    ),
+                    Ok(true)
+                );
+                let nether = game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            Some(11)
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        (lp.common.lv.dim() != Dim::Nether
+                            && !game.common.options.execution_role.is_client())
+                        .then_some(lp.common.lv.dim())
+                        .filter(|_| game.set_root_dim(lp, Dim::Nether).is_ok()),
+                        Some(Dim::Overworld)
+                    );
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    let nether = game.level(lp, "minecraft:the_nether").unwrap();
+                    assert_eq!(
+                        nether.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            Some(20)
+                        ),
+                        Ok(true)
+                    );
+                    let host: &mut dyn ServerHost =
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                    assert_eq!(nether.edit_blocks(host, &single_replace(pos, glass)), Ok(1));
+                    assert_eq!(
+                        nether.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            pos
+                        ),
+                        Ok(None)
+                    );
+                    assert_eq!(
+                        nether.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            Some(21)
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        (lp.common.lv.dim() != Dim::Overworld
+                            && !game.common.options.execution_role.is_client())
+                        .then_some(lp.common.lv.dim())
+                        .filter(|_| game.set_root_dim(lp, Dim::Overworld).is_ok()),
+                        Some(Dim::Nether)
+                    );
+                    (nether, false)
+                });
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(10))
+                );
+                assert_eq!(
+                    nether.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(21))
+                );
+
+                // A transaction opened in the other level owns its clear too. Its commit becomes
+                // final there, even though the enclosing Overworld transaction later aborts.
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            Some(11)
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        (lp.common.lv.dim() != Dim::Nether
+                            && !game.common.options.execution_role.is_client())
+                        .then_some(lp.common.lv.dim())
+                        .filter(|_| game.set_root_dim(lp, Dim::Nether).is_ok()),
+                        Some(Dim::Overworld)
+                    );
+                    game.storage_scope(lp, |game, lp, _| {
+                        let host: &mut dyn ServerHost =
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                        assert_eq!(nether.edit_blocks(host, &single_replace(pos, stone)), Ok(1));
+                        ((), true)
+                    });
+                    assert_eq!(
+                        nether.block_state(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            pos
+                        ),
+                        Some(stone)
+                    );
+                    assert_eq!(
+                        nether.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            pos
+                        ),
+                        Ok(None)
+                    );
+                    assert_eq!(
+                        (lp.common.lv.dim() != Dim::Overworld
+                            && !game.common.options.execution_role.is_client())
+                        .then_some(lp.common.lv.dim())
+                        .filter(|_| game.set_root_dim(lp, Dim::Overworld).is_ok()),
+                        Some(Dim::Nether)
+                    );
+                    ((), false)
+                });
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(10))
+                );
+                assert_eq!(
+                    nether.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(None)
+                );
             });
-            assert_eq!(level.connection_group(game, pos), Ok(Some(10)));
-            assert_eq!(nether.connection_group(game, pos), Ok(None));
         });
     }
 
@@ -877,66 +1734,92 @@ mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                game.options.dedicated = Some(Vec::new());
-                game.native_lifecycle.world_open_ready().unwrap();
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                game.world.connection_group_log = Some(Default::default());
-                let level = game.level("minecraft:overworld").unwrap();
-                let stone = state(game, "minecraft:stone");
-                let glass = state(game, "minecraft:glass");
-                let ordinary = [2, 64, 2];
-                assert_eq!(
-                    level.set_block(game, BULK_CELL, stone, BlockUpdateFlags::NONE),
-                    Ok(true)
-                );
-                assert_eq!(
-                    level.set_connection_group(game, BULK_CELL, Some(5)),
-                    Ok(true)
-                );
-                let edit = BlockEdit {
-                    palette: vec![glass],
-                    filters: Vec::new(),
-                    runs: vec![BlockRun {
-                        x: BULK_CELL[0],
-                        z: BULK_CELL[2],
-                        y: BULK_CELL[1],
-                        height: 1,
-                        surface: None,
-                        block: 0,
-                        only: None,
-                    }],
-                };
-                seen.lock().unwrap().clear();
-                {
-                    let host: &mut dyn ServerHost = game;
-                    let res: Result<(), mod_api::TransactionError<()>> =
-                        host.transaction(|host, _tx| {
-                            assert_eq!(
-                                level.set_block(
-                                    host,
-                                    ordinary,
-                                    stone,
-                                    BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
-                                ),
-                                Ok(true)
-                            );
-                            assert_eq!(level.edit_blocks(host, &edit), Ok(1));
-                            Ok(())
-                        });
-                    assert_eq!(res, Ok(()));
-                }
-                let heard: Vec<_> = seen
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(pos, _)| *pos == ordinary)
-                    .map(|&(_, bulk)| bulk)
-                    .collect();
-                assert_eq!(heard, [Some(stone)]);
-                assert_eq!(level.block_state(game, BULK_CELL), Some(glass));
-                assert_eq!(level.connection_group(game, BULK_CELL), Ok(None));
+                game.with_turn(|game, lp| {
+                    game.options.dedicated = Some(Vec::new());
+                    game.native_lifecycle.world_open_ready().unwrap();
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    lp.common.lv.world.connection_group_log = Some(Default::default());
+                    let level = game.level(lp, "minecraft:overworld").unwrap();
+                    let stone = state(game, lp, "minecraft:stone");
+                    let glass = state(game, lp, "minecraft:glass");
+                    let ordinary = [2, 64, 2];
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            BULK_CELL,
+                            stone,
+                            BlockUpdateFlags::NONE
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.set_connection_group(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            BULK_CELL,
+                            Some(5)
+                        ),
+                        Ok(true)
+                    );
+                    let edit = BlockEdit {
+                        palette: vec![glass],
+                        filters: Vec::new(),
+                        runs: vec![BlockRun {
+                            x: BULK_CELL[0],
+                            z: BULK_CELL[2],
+                            y: BULK_CELL[1],
+                            height: 1,
+                            surface: None,
+                            block: 0,
+                            only: None,
+                        }],
+                    };
+                    seen.lock().unwrap().clear();
+                    {
+                        let host: &mut dyn ServerHost =
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                        let res: Result<(), mod_api::TransactionError<()>> =
+                            host.transaction(|host, _tx| {
+                                assert_eq!(
+                                    level.set_block(
+                                        host,
+                                        ordinary,
+                                        stone,
+                                        BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+                                    ),
+                                    Ok(true)
+                                );
+                                assert_eq!(level.edit_blocks(host, &edit), Ok(1));
+                                Ok(())
+                            });
+                        assert_eq!(res, Ok(()));
+                    }
+                    let heard: Vec<_> = seen
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(pos, _)| *pos == ordinary)
+                        .map(|&(_, bulk)| bulk)
+                        .collect();
+                    assert_eq!(heard, [Some(stone)]);
+                    assert_eq!(
+                        level.block_state(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            BULK_CELL
+                        ),
+                        Some(glass)
+                    );
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            BULK_CELL
+                        ),
+                        Ok(None)
+                    );
+                });
             });
         });
     }
@@ -952,87 +1835,252 @@ mod tests {
             return;
         }
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.native_lifecycle.world_open_ready().unwrap();
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.world.connection_group_log = Some(Default::default());
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.native_lifecycle.world_open_ready().unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                lp.common.lv.world.connection_group_log = Some(Default::default());
 
-            let level = game.level("minecraft:overworld").unwrap();
-            let log_y = state(game, "minecraft:oak_log[axis=y]");
-            let log_x = state(game, "minecraft:oak_log[axis=x]");
-            let stone = state(game, "minecraft:stone");
-            let pos = [2, 64, 3];
-            let presented = mod_api::Appearance {
-                state: stone,
-                faces: 0b00_0100,
-            };
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let log_y = state(game, lp, "minecraft:oak_log[axis=y]");
+                let log_x = state(game, lp, "minecraft:oak_log[axis=x]");
+                let stone = state(game, lp, "minecraft:stone");
+                let pos = [2, 64, 3];
+                let presented = mod_api::Appearance {
+                    state: stone,
+                    faces: 0b00_0100,
+                };
 
-            assert_eq!(
-                level.set_block(game, pos, log_y, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.appearance(game, pos), Ok(None));
-            assert_eq!(level.set_appearance(game, pos, Some(presented)), Ok(true));
-            assert_eq!(level.appearance(game, pos), Ok(Some(presented)));
-            assert_eq!(level.set_appearance(game, pos, Some(presented)), Ok(false));
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(2, 64, 3)].into_iter().collect()
-            );
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        log_y,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(None)
+                );
+                assert_eq!(
+                    level.set_appearance(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        Some(presented)
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(presented))
+                );
+                assert_eq!(
+                    level.set_appearance(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        Some(presented)
+                    ),
+                    Ok(false)
+                );
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(2, 64, 3)].into_iter().collect()
+                );
 
-            // The group lives in the same cell: neither write disturbs the other, and the
-            // per-client budget counts one cell.
-            assert_eq!(level.set_connection_group(game, pos, Some(4)), Ok(true));
-            assert_eq!(level.appearance(game, pos), Ok(Some(presented)));
-            assert_eq!(game.world.chunks[&(0, 0)].connection_groups.len(), 1);
-            assert_eq!(level.set_connection_group(game, pos, None), Ok(true));
-            assert_eq!(level.appearance(game, pos), Ok(Some(presented)));
-            assert_eq!(level.set_connection_group(game, pos, Some(4)), Ok(true));
+                // The group lives in the same cell: neither write disturbs the other, and the
+                // per-client budget counts one cell.
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        Some(4)
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(presented))
+                );
+                assert_eq!(
+                    lp.common.lv.world.chunks[&(0, 0)].connection_groups.len(),
+                    1
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        None
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(presented))
+                );
+                assert_eq!(
+                    level.set_connection_group(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        Some(4)
+                    ),
+                    Ok(true)
+                );
 
-            // Unloaded and out-of-height positions refuse as groups do; a stale handle errors.
-            assert_eq!(
-                level.set_appearance(game, [32, 64, 0], Some(presented)),
-                Ok(false)
-            );
-            assert_eq!(
-                level.set_appearance(game, [2, 9999, 3], Some(presented)),
-                Ok(false)
-            );
-            assert_eq!(level.appearance(game, [32, 64, 0]), Ok(None));
-            let stale = LevelRef::new(WorldEpoch::new(0), level.dimension());
-            assert_eq!(stale.appearance(game, pos), Err(LevelReadError::Stale));
-            assert_eq!(
-                stale.set_appearance(game, pos, Some(presented)),
-                Err(LevelWriteError::Stale)
-            );
+                // Unloaded and out-of-height positions refuse as groups do; a stale handle errors.
+                assert_eq!(
+                    level.set_appearance(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [32, 64, 0],
+                        Some(presented)
+                    ),
+                    Ok(false)
+                );
+                assert_eq!(
+                    level.set_appearance(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [2, 9999, 3],
+                        Some(presented)
+                    ),
+                    Ok(false)
+                );
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        [32, 64, 0]
+                    ),
+                    Ok(None)
+                );
+                let stale = LevelRef::new(WorldEpoch::new(0), level.dimension());
+                assert_eq!(
+                    stale.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Err(LevelReadError::Stale)
+                );
+                assert_eq!(
+                    stale.set_appearance(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        Some(presented)
+                    ),
+                    Err(LevelWriteError::Stale)
+                );
 
-            // A same-block state change keeps the cell; another block clears all of it.
-            game.world.connection_group_log.as_mut().unwrap().clear();
-            assert_eq!(
-                level.set_block(game, pos, log_x, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.appearance(game, pos), Ok(Some(presented)));
-            assert_eq!(level.connection_group(game, pos), Ok(Some(4)));
-            assert!(game.world.connection_group_log.as_ref().unwrap().is_empty());
-            assert_eq!(
-                level.set_block(game, pos, stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.appearance(game, pos), Ok(None));
-            assert_eq!(level.connection_group(game, pos), Ok(None));
-            assert!(game.world.chunks[&(0, 0)].connection_groups.is_empty());
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(2, 64, 3)].into_iter().collect()
-            );
+                // A same-block state change keeps the cell; another block clears all of it.
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        log_x,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(presented))
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(4))
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .connection_group_log
+                        .as_ref()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(None)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(None)
+                );
+                assert!(
+                    lp.common.lv.world.chunks[&(0, 0)]
+                        .connection_groups
+                        .is_empty()
+                );
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(2, 64, 3)].into_iter().collect()
+                );
 
-            // Clearing an appearance with `None` empties a cell that had only it.
-            assert_eq!(level.set_appearance(game, pos, Some(presented)), Ok(true));
-            assert_eq!(level.set_appearance(game, pos, None), Ok(true));
-            assert!(game.world.chunks[&(0, 0)].connection_groups.is_empty());
+                // Clearing an appearance with `None` empties a cell that had only it.
+                assert_eq!(
+                    level.set_appearance(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        Some(presented)
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    level.set_appearance(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        None
+                    ),
+                    Ok(true)
+                );
+                assert!(
+                    lp.common.lv.world.chunks[&(0, 0)]
+                        .connection_groups
+                        .is_empty()
+                );
+            });
         });
     }
 
@@ -1048,88 +2096,210 @@ mod tests {
             return;
         }
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.native_lifecycle.world_open_ready().unwrap();
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.world.connection_group_log = Some(Default::default());
-            let level = game.level("minecraft:overworld").unwrap();
-            let stone = state(game, "minecraft:stone");
-            let glass = state(game, "minecraft:glass");
-            let pos = [4, 64, 4];
-            let first = mod_api::Appearance {
-                state: glass,
-                faces: 0b11_1111,
-            };
-            let second = mod_api::Appearance {
-                state: stone,
-                faces: 0b00_0001,
-            };
-            assert_eq!(
-                level.set_block(game, pos, stone, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(level.set_appearance(game, pos, Some(first)), Ok(true));
-            game.world.dirty_sections.clear();
-            game.world.connection_group_log.as_mut().unwrap().clear();
-
-            // An aborted write is visible inside and restored silently.
-            game.storage_scope(|game, _| {
-                assert_eq!(level.set_appearance(game, pos, Some(second)), Ok(true));
-                assert_eq!(level.appearance(game, pos), Ok(Some(second)));
-                ((), false)
-            });
-            assert_eq!(level.appearance(game, pos), Ok(Some(first)));
-            assert!(game.world.dirty_sections.is_empty());
-            assert!(game.world.connection_group_log.as_ref().unwrap().is_empty());
-
-            // An aborted replacement restores the cleared cell silently.
-            game.storage_scope(|game, _| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.native_lifecycle.world_open_ready().unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                lp.common.lv.world.connection_group_log = Some(Default::default());
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let stone = state(game, lp, "minecraft:stone");
+                let glass = state(game, lp, "minecraft:glass");
+                let pos = [4, 64, 4];
+                let first = mod_api::Appearance {
+                    state: glass,
+                    faces: 0b11_1111,
+                };
+                let second = mod_api::Appearance {
+                    state: stone,
+                    faces: 0b00_0001,
+                };
                 assert_eq!(
-                    level.set_block(game, pos, glass, BlockUpdateFlags::NONE),
+                    level.set_block(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        stone,
+                        BlockUpdateFlags::NONE
+                    ),
                     Ok(true)
                 );
-                assert_eq!(level.appearance(game, pos), Ok(None));
-                ((), false)
-            });
-            assert_eq!(level.appearance(game, pos), Ok(Some(first)));
-            assert!(game.world.dirty_sections.is_empty());
-            assert!(game.world.connection_group_log.as_ref().unwrap().is_empty());
-
-            // A committed write syncs and remeshes the cell's section.
-            game.storage_scope(|game, _| {
-                assert_eq!(level.set_appearance(game, pos, Some(second)), Ok(true));
-                ((), true)
-            });
-            let sy = (64 - MIN_Y) >> 4;
-            assert_eq!(level.appearance(game, pos), Ok(Some(second)));
-            assert!(game.world.dirty_sections.contains(&(0, sy, 0)));
-            assert_eq!(
-                game.world.connection_group_log.as_ref().unwrap(),
-                &[(4, 64, 4)].into_iter().collect()
-            );
-
-            // A committed replacement followed by a new appearance keeps only the new one.
-            game.storage_scope(|game, _| {
                 assert_eq!(
-                    level.set_block(game, pos, glass, BlockUpdateFlags::NONE),
+                    level.set_appearance(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        pos,
+                        Some(first)
+                    ),
                     Ok(true)
                 );
-                assert_eq!(level.appearance(game, pos), Ok(None));
-                assert_eq!(level.set_appearance(game, pos, Some(first)), Ok(true));
-                ((), true)
-            });
-            assert_eq!(level.appearance(game, pos), Ok(Some(first)));
-            // A committed replacement alone clears it.
-            game.storage_scope(|game, _| {
+                lp.common.lv.world.dirty_sections.clear();
+                lp.common
+                    .lv
+                    .world
+                    .connection_group_log
+                    .as_mut()
+                    .unwrap()
+                    .clear();
+
+                // An aborted write is visible inside and restored silently.
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_appearance(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            Some(second)
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.appearance(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            pos
+                        ),
+                        Ok(Some(second))
+                    );
+                    ((), false)
+                });
                 assert_eq!(
-                    level.set_block(game, pos, stone, BlockUpdateFlags::NONE),
-                    Ok(true)
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(first))
                 );
-                ((), true)
+                assert!(lp.common.lv.world.dirty_sections.is_empty());
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .connection_group_log
+                        .as_ref()
+                        .unwrap()
+                        .is_empty()
+                );
+
+                // An aborted replacement restores the cleared cell silently.
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            glass,
+                            BlockUpdateFlags::NONE
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.appearance(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            pos
+                        ),
+                        Ok(None)
+                    );
+                    ((), false)
+                });
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(first))
+                );
+                assert!(lp.common.lv.world.dirty_sections.is_empty());
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .connection_group_log
+                        .as_ref()
+                        .unwrap()
+                        .is_empty()
+                );
+
+                // A committed write syncs and remeshes the cell's section.
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_appearance(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            Some(second)
+                        ),
+                        Ok(true)
+                    );
+                    ((), true)
+                });
+                let sy = (64 - MIN_Y) >> 4;
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(second))
+                );
+                assert!(lp.common.lv.world.dirty_sections.contains(&(0, sy, 0)));
+                assert_eq!(
+                    lp.common.lv.world.connection_group_log.as_ref().unwrap(),
+                    &[(4, 64, 4)].into_iter().collect()
+                );
+
+                // A committed replacement followed by a new appearance keeps only the new one.
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            glass,
+                            BlockUpdateFlags::NONE
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(
+                        level.appearance(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                            pos
+                        ),
+                        Ok(None)
+                    );
+                    assert_eq!(
+                        level.set_appearance(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            Some(first)
+                        ),
+                        Ok(true)
+                    );
+                    ((), true)
+                });
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(Some(first))
+                );
+                // A committed replacement alone clears it.
+                game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(
+                        level.set_block(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            pos,
+                            stone,
+                            BlockUpdateFlags::NONE
+                        ),
+                        Ok(true)
+                    );
+                    ((), true)
+                });
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        pos
+                    ),
+                    Ok(None)
+                );
             });
-            assert_eq!(level.appearance(game, pos), Ok(None));
         });
     }
 
@@ -1144,54 +2314,100 @@ mod tests {
             return;
         }
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            let (client, _server) = Pipe::pair();
-            game.connect_local(client, "AppearanceClient").unwrap();
-            game.client.remote.as_mut().unwrap().logged_in = true;
-            game.native_lifecycle.world_open_ready().unwrap();
-            negotiate(game, true);
-            let level = game.level("minecraft:overworld").unwrap();
-            let id = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap()
-                .0;
-            let presented = mod_api::Appearance::new(
-                <dyn mod_api::Host>::block_state_id(game, "minecraft:stone").unwrap(),
-                0b10_0010,
-            );
-            let pos = [1, 64, 2];
-            let packet = connection_cell_packet(
-                pos,
-                Some(9),
-                Some(connection_groups::Appearance {
-                    state: id,
-                    faces: presented.faces,
-                }),
-            );
-            let sy = (64 - MIN_Y) >> 4;
-            game.world.dirty_sections.clear();
-            deliver_group_bundle(game, vec![viewed_column(0, 0), packet]);
-            assert_eq!(level.appearance(game, pos), Ok(Some(presented)));
-            assert_eq!(level.connection_group(game, pos), Ok(Some(9)));
-            assert!(game.world.dirty_sections.contains(&(0, sy, 0)));
-
-            // A block update clears the cell with an empty entry.
-            let clear = group_packet(pos, None);
-            let block = game.world.block(1, 64, 2);
-            deliver_group_bundle(
-                game,
-                vec![
-                    C::BlockUpdate(play::BlockUpdate {
-                        pos: [1, 64, 2],
-                        state: block.0 as i32,
+            game.with_here(|game, lp| {
+                let (client, _server) = Pipe::pair();
+                game.connect_local(lp, client, "AppearanceClient").unwrap();
+                game.client.remote.as_mut().unwrap().logged_in = true;
+                game.native_lifecycle.world_open_ready().unwrap();
+                negotiate(game, true);
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let id = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap()
+                    .0;
+                let presented = mod_api::Appearance::new(
+                    <dyn mod_api::Host>::block_state_id(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp,
+                        },
+                        "minecraft:stone",
+                    )
+                    .unwrap(),
+                    0b10_0010,
+                );
+                let pos = [1, 64, 2];
+                let packet = connection_cell_packet(
+                    pos,
+                    Some(9),
+                    Some(connection_groups::Appearance {
+                        state: id,
+                        faces: presented.faces,
                     }),
-                    clear,
-                ],
-            );
-            assert_eq!(level.appearance(game, [1, 64, 2]), Ok(None));
-            assert_eq!(level.connection_group(game, [1, 64, 2]), Ok(None));
+                );
+                let sy = (64 - MIN_Y) >> 4;
+                lp.common.lv.world.dirty_sections.clear();
+                deliver_group_bundle(game, lp, vec![viewed_column(0, 0), packet]);
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    Ok(Some(presented))
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    Ok(Some(9))
+                );
+                assert!(lp.common.lv.world.dirty_sections.contains(&(0, sy, 0)));
+
+                // A block update clears the cell with an empty entry.
+                let clear = group_packet(pos, None);
+                let block = lp.common.lv.world.block(1, 64, 2);
+                deliver_group_bundle(
+                    game,
+                    lp,
+                    vec![
+                        C::BlockUpdate(play::BlockUpdate {
+                            pos: [1, 64, 2],
+                            state: block.0 as i32,
+                        }),
+                        clear,
+                    ],
+                );
+                assert_eq!(
+                    level.appearance(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        [1, 64, 2]
+                    ),
+                    Ok(None)
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        [1, 64, 2]
+                    ),
+                    Ok(None)
+                );
+            });
         });
     }
 
@@ -1221,6 +2437,7 @@ mod tests {
 
     fn deliver_group_bundle(
         game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+        lp: &mut sunrise_client_gameplay::game::ClientTurn,
         packets: Vec<C>,
     ) {
         let epoch = game
@@ -1238,7 +2455,7 @@ mod tests {
                     .engine_receives(Phase::Play, connection_groups::CHANNEL)
         });
         assert!(
-            game.route_connection_group_bundle(&packets, negotiated)
+            game.route_connection_group_bundle(lp, &packets, negotiated)
                 .unwrap()
         );
     }
@@ -1270,57 +2487,103 @@ mod tests {
     #[ignore = "daily"]
     fn client_applies_connection_group_payloads_and_refuses_client_writes() {
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            let (client, _server) = Pipe::pair();
-            game.connect_local(client, "ConnGroupsClient").unwrap();
-            game.client.remote.as_mut().unwrap().logged_in = true;
-            game.native_lifecycle.world_open_ready().unwrap();
-            negotiate(game, true);
-            let level = game.level("minecraft:overworld").unwrap();
-            // Client writes are now refused at compile time (`ClientGame` is not a `ServerHost`).
-            let sy = (64 - MIN_Y) >> 4;
-            game.handle_packet(viewed_column(1, 0)).unwrap();
-            game.world.dirty_sections.clear();
-            let border = group_packet([15, 64, 2], Some(55));
-            let interior = group_packet([1, 80, 2], Some(66));
-            deliver_group_bundle(
-                game,
-                vec![viewed_column(0, 0), border.clone(), interior.clone()],
-            );
-            assert_eq!(level.connection_group(game, [15, 64, 2]), Ok(Some(55)));
-            assert_eq!(level.connection_group(game, [1, 80, 2]), Ok(Some(66)));
-
-            // A resend compares one complete map. Reordering its sections does
-            // not invalidate the mesh of either side of an unchanged border.
-            game.world.dirty_sections.clear();
-            deliver_group_bundle(game, vec![viewed_column(0, 0), interior, border]);
-            assert!(!game.world.dirty_sections.contains(&(0, sy, 0)));
-            assert!(!game.world.dirty_sections.contains(&(1, sy, 0)));
-
-            let pos = [15, 64, 2];
-            let at = sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
-            let stone = game.world.block(pos[0], pos[1], pos[2]);
-            let air = game.world.air;
-            for (sequence, server, shown, id) in [(1, stone, air, 88), (2, air, air, 99)] {
-                game.predict_blocks(&[(at, shown)], sequence);
-                let group_before = level.connection_group(game, pos);
+            game.with_here(|game, lp| {
+                let (client, _server) = Pipe::pair();
+                game.connect_local(lp, client, "ConnGroupsClient").unwrap();
+                game.client.remote.as_mut().unwrap().logged_in = true;
+                game.native_lifecycle.world_open_ready().unwrap();
+                negotiate(game, true);
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                // Client writes are now refused at compile time (`ClientGame` is not a `ServerHost`).
+                let sy = (64 - MIN_Y) >> 4;
+                game.handle_packet(lp, viewed_column(1, 0)).unwrap();
+                lp.common.lv.world.dirty_sections.clear();
+                let border = group_packet([15, 64, 2], Some(55));
+                let interior = group_packet([1, 80, 2], Some(66));
                 deliver_group_bundle(
                     game,
-                    vec![
-                        C::BlockUpdate(play::BlockUpdate {
-                            pos,
-                            state: server.0 as i32,
-                        }),
-                        group_packet(pos, Some(id)),
-                    ],
+                    lp,
+                    vec![viewed_column(0, 0), border.clone(), interior.clone()],
                 );
-                assert_eq!(game.world.block(pos[0], pos[1], pos[2]), shown);
-                assert_eq!(level.connection_group(game, pos), group_before);
-                game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence }))
-                    .unwrap();
-                assert_eq!(game.world.block(pos[0], pos[1], pos[2]), server);
-                assert_eq!(level.connection_group(game, pos), Ok(Some(id)));
-                assert!(game.world.dirty_sections.contains(&(1, sy, 0)));
-            }
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        [15, 64, 2]
+                    ),
+                    Ok(Some(55))
+                );
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        [1, 80, 2]
+                    ),
+                    Ok(Some(66))
+                );
+
+                // A resend compares one complete map. Reordering its sections does
+                // not invalidate the mesh of either side of an unchanged border.
+                lp.common.lv.world.dirty_sections.clear();
+                deliver_group_bundle(game, lp, vec![viewed_column(0, 0), interior, border]);
+                assert!(!lp.common.lv.world.dirty_sections.contains(&(0, sy, 0)));
+                assert!(!lp.common.lv.world.dirty_sections.contains(&(1, sy, 0)));
+
+                let pos = [15, 64, 2];
+                let at = sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+                let stone = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
+                let air = lp.common.lv.world.air;
+                for (sequence, server, shown, id) in [(1, stone, air, 88), (2, air, air, 99)] {
+                    game.predict_blocks(lp, &[(at, shown)], sequence);
+                    let group_before = level.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp,
+                        },
+                        pos,
+                    );
+                    deliver_group_bundle(
+                        game,
+                        lp,
+                        vec![
+                            C::BlockUpdate(play::BlockUpdate {
+                                pos,
+                                state: server.0 as i32,
+                            }),
+                            group_packet(pos, Some(id)),
+                        ],
+                    );
+                    assert_eq!(lp.common.lv.world.block(pos[0], pos[1], pos[2]), shown);
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            pos
+                        ),
+                        group_before
+                    );
+                    game.handle_packet(lp, C::BlockChangedAck(play::BlockChangedAck { sequence }))
+                        .unwrap();
+                    assert_eq!(lp.common.lv.world.block(pos[0], pos[1], pos[2]), server);
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            pos
+                        ),
+                        Ok(Some(id))
+                    );
+                    assert!(lp.common.lv.world.dirty_sections.contains(&(1, sy, 0)));
+                }
+            })
         });
     }
 
@@ -1329,78 +2592,119 @@ mod tests {
     fn a_column_snapshot_supersedes_only_older_deferred_group_corrections() {
         let mut resources = None;
         let (mut game, _server) = client_with_pipe(&mut resources);
-        negotiate(&game, true);
-        let pos = [3, 64, 5];
-        let [x, y, z] = pos;
-        let at = sunrise_core::position::BlockPos::new(x, y, z);
-        let column = viewed_column(0, 0);
-        game.handle_packet(column.clone()).unwrap();
-        let state = game.world.block(x, y, z);
-        let old_state = game.world.air;
-        let later_state = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:dirt")
-            .unwrap();
-        assert_ne!(old_state, state);
-        assert_ne!(later_state, state);
-        let level = game.level("minecraft:overworld").unwrap();
-        for (sequence, snapshot, later_group) in [
-            (1, Some(27), None),
-            (2, None, None),
-            (3, Some(27), Some(41)),
-        ] {
-            game.predict_blocks(&[(at, state)], sequence);
-            let before = level.connection_group(&game, pos);
-            deliver_group_bundle(
-                &mut game,
-                vec![
-                    C::BlockUpdate(play::BlockUpdate {
-                        pos,
-                        state: old_state.0 as i32,
-                    }),
-                    group_packet(pos, Some(19)),
-                ],
-            );
-            assert_eq!(level.connection_group(&game, pos), before);
-            if let Some(group) = snapshot {
-                deliver_group_bundle(
-                    &mut game,
-                    vec![column.clone(), group_packet(pos, Some(group))],
+        game.with_here(|game, lp| {
+            negotiate(game, true);
+            let pos = [3, 64, 5];
+            let [x, y, z] = pos;
+            let at = sunrise_core::position::BlockPos::new(x, y, z);
+            let column = viewed_column(0, 0);
+            game.handle_packet(lp, column.clone()).unwrap();
+            let state = lp.common.lv.world.block(x, y, z);
+            let old_state = lp.common.lv.world.air;
+            let later_state = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:dirt")
+                .unwrap();
+            assert_ne!(old_state, state);
+            assert_ne!(later_state, state);
+            let level = game.level(lp, "minecraft:overworld").unwrap();
+            for (sequence, snapshot, later_group) in [
+                (1, Some(27), None),
+                (2, None, None),
+                (3, Some(27), Some(41)),
+            ] {
+                game.predict_blocks(lp, &[(at, state)], sequence);
+                let before = level.connection_group(
+                    &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp },
+                    pos,
                 );
-            } else {
-                game.handle_packet(column.clone()).unwrap();
-            }
-            assert_eq!(game.world.block(x, y, z), state);
-            assert_eq!(level.connection_group(&game, pos), Ok(snapshot));
-            if let Some(group) = later_group {
                 deliver_group_bundle(
-                    &mut game,
+                    game,
+                    lp,
                     vec![
                         C::BlockUpdate(play::BlockUpdate {
                             pos,
-                            state: later_state.0 as i32,
+                            state: old_state.0 as i32,
                         }),
-                        group_packet(pos, Some(group)),
+                        group_packet(pos, Some(19)),
                     ],
                 );
-                assert_eq!(game.world.block(x, y, z), state);
-                assert_eq!(level.connection_group(&game, pos), Ok(snapshot));
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    before
+                );
+                if let Some(group) = snapshot {
+                    deliver_group_bundle(
+                        game,
+                        lp,
+                        vec![column.clone(), group_packet(pos, Some(group))],
+                    );
+                } else {
+                    game.handle_packet(lp, column.clone()).unwrap();
+                }
+                assert_eq!(lp.common.lv.world.block(x, y, z), state);
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    Ok(snapshot)
+                );
+                if let Some(group) = later_group {
+                    deliver_group_bundle(
+                        game,
+                        lp,
+                        vec![
+                            C::BlockUpdate(play::BlockUpdate {
+                                pos,
+                                state: later_state.0 as i32,
+                            }),
+                            group_packet(pos, Some(group)),
+                        ],
+                    );
+                    assert_eq!(lp.common.lv.world.block(x, y, z), state);
+                    assert_eq!(
+                        level.connection_group(
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp
+                            },
+                            pos
+                        ),
+                        Ok(snapshot)
+                    );
+                }
+                game.handle_packet(lp, C::BlockChangedAck(play::BlockChangedAck { sequence }))
+                    .unwrap();
+                let expected_state = if later_group.is_some() {
+                    later_state
+                } else {
+                    state
+                };
+                assert_eq!(lp.common.lv.world.block(x, y, z), expected_state);
+                assert_eq!(
+                    level.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    Ok(later_group.or(snapshot))
+                );
             }
-            game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence }))
-                .unwrap();
-            let expected_state = if later_group.is_some() {
-                later_state
-            } else {
-                state
-            };
-            assert_eq!(game.world.block(x, y, z), expected_state);
-            assert_eq!(
-                level.connection_group(&game, pos),
-                Ok(later_group.or(snapshot))
-            );
-        }
+        })
     }
 
     fn with_border_mesher(
@@ -1482,13 +2786,14 @@ mod tests {
     const BORDER_SECTION: i32 = (79 - MIN_Y) >> 4;
 
     fn border_top_layer(
-        game: &ClientGame<'_>,
+        _game: &ClientGame<'_>,
+        lp: &sunrise_client_gameplay::game::ClientTurn,
         mesher: &mut Mesher<'_>,
         scratch: &mut MeshScratch,
     ) -> u16 {
         let mut region = [[None; 3]; 3];
-        region[1][1] = game.world.chunks.get(&(0, 0)).map(Arc::as_ref);
-        region[1][2] = game.world.chunks.get(&(1, 0)).map(Arc::as_ref);
+        region[1][1] = lp.common.lv.world.chunks.get(&(0, 0)).map(Arc::as_ref);
+        region[1][2] = lp.common.lv.world.chunks.get(&(1, 0)).map(Arc::as_ref);
         let mesh = mesher.mesh_reusing(&region, BORDER_SECTION, SectionMesh::default(), scratch);
         mesh.solid
             .as_chunks::<4>()
@@ -1507,25 +2812,40 @@ mod tests {
     #[ignore = "daily"]
     fn received_groups_join_and_unjoin_a_real_mesh_across_the_column_border() {
         with_border_mesher(true, |game, mesher, scratch| {
-            let send_column = |game: &mut ClientGame<'_>, cx, local_x| {
-                deliver_group_bundle(
-                    game,
-                    vec![
-                        layered(cx, 0, 9),
-                        group_packet([(cx << 4) + local_x, 79, 2], Some(7)),
-                    ],
-                );
-            };
-            send_column(game, 0, 15);
-            let alone = border_top_layer(game, mesher, scratch);
-            send_column(game, 1, 0);
-            let joined = border_top_layer(game, mesher, scratch);
-            assert_ne!(alone, joined);
-            game.world.dirty_sections.clear();
-            game.handle_packet(C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [1, 0] }))
+            game.with_here(|game, lp| {
+                let send_column = |game: &mut ClientGame<'_>,
+                                   lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                                   cx,
+                                   local_x| {
+                    deliver_group_bundle(
+                        game,
+                        lp,
+                        vec![
+                            layered(cx, 0, 9),
+                            group_packet([(cx << 4) + local_x, 79, 2], Some(7)),
+                        ],
+                    );
+                };
+                send_column(game, lp, 0, 15);
+                let alone = border_top_layer(game, lp, mesher, scratch);
+                send_column(game, lp, 1, 0);
+                let joined = border_top_layer(game, lp, mesher, scratch);
+                assert_ne!(alone, joined);
+                lp.common.lv.world.dirty_sections.clear();
+                game.handle_packet(
+                    lp,
+                    C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [1, 0] }),
+                )
                 .unwrap();
-            assert!(game.world.dirty_sections.contains(&(0, BORDER_SECTION, 0)));
-            assert_eq!(border_top_layer(game, mesher, scratch), alone);
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .dirty_sections
+                        .contains(&(0, BORDER_SECTION, 0))
+                );
+                assert_eq!(border_top_layer(game, lp, mesher, scratch), alone);
+            });
         });
     }
 
@@ -1542,55 +2862,60 @@ mod tests {
         use mod_api::Direction;
 
         with_border_mesher(false, |game, mesher, scratch| {
-            game.handle_packet(layered(0, 0, 9)).unwrap();
-            game.handle_packet(layered(1, 0, 9)).unwrap();
-            let stone = game.world.block(15, 79, 2);
-            let registry = game.pack.assets.registry;
-            let dirt = registry.default_state("minecraft:dirt").unwrap();
-            assert_ne!(dirt, stone);
-            let pos = [16, 79, 2];
-            let [x, y, z] = pos;
-            let update = || {
-                C::BlockUpdate(play::BlockUpdate {
-                    pos,
-                    state: dirt.0 as i32,
-                })
-            };
-            game.handle_packet(update()).unwrap();
-            assert_eq!(game.world.block(x, y, z), dirt);
-            let unjoined = border_top_layer(game, mesher, scratch);
+            game.with_here(|game, lp| {
+                game.handle_packet(lp, layered(0, 0, 9)).unwrap();
+                game.handle_packet(lp, layered(1, 0, 9)).unwrap();
+                let stone = lp.common.lv.world.block(15, 79, 2);
+                let registry = game.pack.assets.registry;
+                let dirt = registry.default_state("minecraft:dirt").unwrap();
+                assert_ne!(dirt, stone);
+                let pos = [16, 79, 2];
+                let [x, y, z] = pos;
+                let update = || {
+                    C::BlockUpdate(play::BlockUpdate {
+                        pos,
+                        state: dirt.0 as i32,
+                    })
+                };
+                game.handle_packet(lp, update()).unwrap();
+                assert_eq!(lp.common.lv.world.block(x, y, z), dirt);
+                let unjoined = border_top_layer(game, lp, mesher, scratch);
 
-            let present = |game: &mut ClientGame<'_>, side: Direction| {
-                deliver_group_bundle(
-                    game,
-                    vec![
-                        update(),
-                        connection_cell_packet(
-                            pos,
-                            None,
-                            Some(connection_groups::Appearance {
-                                state: stone.0,
-                                faces: 1 << side as u8,
-                            }),
-                        ),
-                    ],
+                let present = |game: &mut ClientGame<'_>,
+                               lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                               side: Direction| {
+                    deliver_group_bundle(
+                        game,
+                        lp,
+                        vec![
+                            update(),
+                            connection_cell_packet(
+                                pos,
+                                None,
+                                Some(connection_groups::Appearance {
+                                    state: stone.0,
+                                    faces: 1 << side as u8,
+                                }),
+                            ),
+                        ],
+                    );
+                    assert_eq!(lp.common.lv.world.block(x, y, z), dirt);
+                    assert_eq!(lp.common.lv.world.connection_group(x, y, z), None);
+                };
+                // Dirt is east of the drawn stone, so only dirt's west side faces it.
+                present(game, lp, Direction::West);
+                assert_ne!(
+                    border_top_layer(game, lp, mesher, scratch),
+                    unjoined,
+                    "the west-facing appearance joins the stone across the border"
                 );
-                assert_eq!(game.world.block(x, y, z), dirt);
-                assert_eq!(game.world.connection_group(x, y, z), None);
-            };
-            // Dirt is east of the drawn stone, so only dirt's west side faces it.
-            present(game, Direction::West);
-            assert_ne!(
-                border_top_layer(game, mesher, scratch),
-                unjoined,
-                "the west-facing appearance joins the stone across the border"
-            );
-            present(game, Direction::East);
-            assert_eq!(
-                border_top_layer(game, mesher, scratch),
-                unjoined,
-                "the east-facing appearance does not face the stone"
-            );
+                present(game, lp, Direction::East);
+                assert_eq!(
+                    border_top_layer(game, lp, mesher, scratch),
+                    unjoined,
+                    "the east-facing appearance does not face the stone"
+                );
+            });
         });
     }
 
@@ -1600,9 +2925,13 @@ mod tests {
         let mut resources = None;
         let pos = [15, 64, 2];
         let packet = |pos| C::BlockUpdate(play::BlockUpdate { pos, state: 1 });
-        let send = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, pos, group| {
+        let send = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                    pos,
+                    group| {
             deliver_group_bundle(
                 game,
+                lp,
                 vec![
                     viewed_run(1, &[packet(pos)]),
                     viewed_run(1, &[group_packet(pos, group)]),
@@ -1612,43 +2941,109 @@ mod tests {
         for reject in [None, Some(false), Some(true)] {
             let (mut game, _server) = client_with_pipe(&mut resources);
             // Vanilla server adoption, before any mod negotiation, is unchanged.
-            game.handle_packet(viewed_column(0, 0)).unwrap();
-            let own = game.level("minecraft:overworld").unwrap();
-            assert!(own.block_state(&game, pos).is_some());
-            assert_eq!(own.connection_group(&game, pos), Ok(None));
-            negotiate(&game, reject.unwrap_or(true));
-            game.handle_packet(viewed_open(1, "minecraft:the_nether"))
-                .unwrap();
-            if let Some(with_groups) = reject {
-                game.handle_packet(viewed_run(1, &[viewed_column(0, 0)]))
-                    .unwrap();
-                let target = if with_groups { [32, 64, 0] } else { pos };
-                send(&mut game, target, Some(70));
+            game.with_here(|game, lp| {
+                game.handle_packet(lp, viewed_column(0, 0)).unwrap();
+                let own = game.level(lp, "minecraft:overworld").unwrap();
                 assert!(
-                    game.client.remote.is_none(),
-                    "unnegotiated or unloaded group target must disconnect"
+                    own.block_state(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    )
+                    .is_some()
                 );
-                continue;
-            }
-            deliver_group_bundle(
-                &mut game,
-                vec![
-                    viewed_run(1, &[viewed_column(0, 0)]),
-                    viewed_run(1, &[group_packet(pos, Some(50))]),
-                ],
-            );
-            let viewed = game.level("minecraft:the_nether").unwrap();
-            let count = game.client.remote.as_ref().unwrap().group_count.clone();
-            assert!(!count.allows_replacement(0, 1, 1));
-            assert_eq!(viewed.connection_group(&game, pos), Ok(Some(50)));
-            assert_eq!(own.connection_group(&game, pos), Ok(None));
-            send(&mut game, pos, Some(60));
-            assert_eq!(viewed.connection_group(&game, pos), Ok(Some(60)));
-            send(&mut game, pos, None);
-            assert_eq!(viewed.connection_group(&game, pos), Ok(None));
-            assert!(count.allows_replacement(0, 1, 1));
-            game.handle_packet(viewed_close(1)).unwrap();
-            assert_eq!(own.connection_group(&game, pos), Ok(None));
+                assert_eq!(
+                    own.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    Ok(None)
+                );
+                negotiate(game, reject.unwrap_or(true));
+                game.handle_packet(lp, viewed_open(1, "minecraft:the_nether"))
+                    .unwrap();
+                if let Some(with_groups) = reject {
+                    game.handle_packet(lp, viewed_run(1, &[viewed_column(0, 0)]))
+                        .unwrap();
+                    let target = if with_groups { [32, 64, 0] } else { pos };
+                    send(game, lp, target, Some(70));
+                    assert!(
+                        game.client.remote.is_none(),
+                        "unnegotiated or unloaded group target must disconnect"
+                    );
+                    return;
+                }
+                deliver_group_bundle(
+                    game,
+                    lp,
+                    vec![
+                        viewed_run(1, &[viewed_column(0, 0)]),
+                        viewed_run(1, &[group_packet(pos, Some(50))]),
+                    ],
+                );
+                let viewed = game.level(lp, "minecraft:the_nether").unwrap();
+                let count = game.client.remote.as_ref().unwrap().group_count.clone();
+                assert!(!count.allows_replacement(0, 1, 1));
+                assert_eq!(
+                    viewed.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    Ok(Some(50))
+                );
+                assert_eq!(
+                    own.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    Ok(None)
+                );
+                send(game, lp, pos, Some(60));
+                assert_eq!(
+                    viewed.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    Ok(Some(60))
+                );
+                send(game, lp, pos, None);
+                assert_eq!(
+                    viewed.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    Ok(None)
+                );
+                assert!(count.allows_replacement(0, 1, 1));
+                game.handle_packet(lp, viewed_close(1)).unwrap();
+                assert_eq!(
+                    own.connection_group(
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp
+                        },
+                        pos
+                    ),
+                    Ok(None)
+                );
+            });
         }
     }
 }

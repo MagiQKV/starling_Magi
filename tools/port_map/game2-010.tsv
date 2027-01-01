@@ -1,5 +1,5 @@
-Enchantment.getSlotItems	inline	crates/sunrise-world/src/loot.rs::LootData::enchantment_level	slot filter and item lookup folded into the best-level loop
-Enchantment.matchingSlot	inline	crates/sunrise-world/src/loot.rs::LootData::enchantment_level	slot_in_group test; location and attribute code test slots inline
+Enchantment.getSlotItems	inline	crates/sunrise-items/src/loot_caps.rs::enchantment_level	slot filter and item lookup folded into the best-level loop
+Enchantment.matchingSlot	inline	crates/sunrise-items/src/loot_caps.rs::enchantment_level	slot_in_group test; location and attribute code test slots inline
 Enchantment.isImmuneToDamage	inline	crates/sunrise-items/src/enchant.rs::Enchantments::is_damage_immune	conditional damage immunity reads the level's source tags
 Enchantment.modifyDamageProtection	port	crates/sunrise-items/src/enchant.rs::Enchantments::modify_value_with	armor protection is summed per damage type in apply_effect_status (potions.rs)
 Enchantment.doPostPiercingAttack	port	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::Game::post_piercing_attack	gap: minor: the effect's own requirements are not read; Lunge's checks are hard-coded
@@ -16,10 +16,10 @@ Enchantment.applyEffects	inline	crates/sunrise-items/src/enchant.rs::Enchantment
 Enchantment.stopLocationBasedEffects	inline	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::ServerGame::update_soul_speed_location	gap: minor: only Soul Speed; the boots-changed branch removes its modifiers
 Enchantment.FloatAction.asGeneric	skip:java		lambda adapter for float effects
 Enchantment.Builder	skip:data		datagen builder; Sunrise reads enchantment JSON
-LevelBasedValue.Exponent.calculate	port	crates/sunrise-items/src/enchant.rs::level_value	minecraft:exponent: base to the power
-LevelBasedValue.Fraction.calculate	port	crates/sunrise-items/src/enchant.rs::level_value	minecraft:fraction; zero denominator gives 0
-LevelBasedValue.Linear.calculate	port	crates/sunrise-items/src/enchant.rs::level_value	minecraft:linear
-LevelBasedValue.Lookup.calculate	port	crates/sunrise-items/src/enchant.rs::level_value	minecraft:lookup with fallback
+LevelBasedValue.Exponent.calculate	port	crates/sunrise-world/src/loot/providers.rs::level_calc	minecraft:exponent: base to the power
+LevelBasedValue.Fraction.calculate	port	crates/sunrise-world/src/loot/providers.rs::level_calc	minecraft:fraction; zero denominator gives 0
+LevelBasedValue.Linear.calculate	port	crates/sunrise-world/src/loot/providers.rs::level_calc	minecraft:linear
+LevelBasedValue.Lookup.calculate	port	crates/sunrise-world/src/loot/providers.rs::level_calc	minecraft:lookup with fallback
 ChangeItemDamage.apply	port	crates/sunrise-gameplay/src/game/items/item_durability.rs::ServerGame::damage_held	gap: minor: the held item only; Soul Speed's boots use wear_boots and Thorns its own path
 EnchantmentAttributeEffect.getModifier	port	crates/sunrise-items/src/enchant.rs::Enchantments::attributes	slot suffix on the id is added in apply_enchantment_attributes
 EnchantmentAttributeEffect.onChangedBlock	inline	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::ServerGame::update_soul_speed_location	modifiers switch on there (Soul Speed only)

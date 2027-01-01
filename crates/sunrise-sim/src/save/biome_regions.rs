@@ -57,8 +57,8 @@ fn path(world: &Path) -> PathBuf {
 /// existing biome source.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BiomeRegions {
-    dimensions: BTreeMap<String, Arc<RegionLayout>>,
-    reported: BTreeSet<String>,
+    dimensions: BTreeMap<String, Arc<RegionLayout>>, // LOOKUP
+    reported: BTreeSet<String>,                      // LOOKUP
 }
 
 /// How a world's record differs from the mods installed now.
@@ -78,7 +78,7 @@ impl BiomeRegions {
     /// A new world's record: each declared region in its dimension at its declared weight,
     /// under the current selector. Only dimensions with a region are named.
     fn from_declarations(declarations: &[BiomeRegionDeclaration]) -> Self {
-        let mut dimensions = BTreeMap::<String, RegionLayout>::new();
+        let mut dimensions = BTreeMap::<String, RegionLayout>::new(); // LOOKUP
         for declaration in declarations {
             dimensions
                 .entry(declaration.region.dimension.clone())
@@ -126,6 +126,7 @@ impl BiomeRegions {
     /// Writes the record into `world`, synced to the disk before any chunk generates with it.
     fn write(&self, world: &Path) -> Result<()> {
         count(self.dimensions.len(), MAX_DIMENSIONS, "record dimensions")?;
+        // ORDER-FREE: sorted keys
         for layout in self.dimensions.values() {
             count(layout.regions.len(), MAX_REGIONS, "layout regions")?;
             for region in &layout.regions {
@@ -143,10 +144,11 @@ impl BiomeRegions {
 
     fn differences(
         &self,
-        installed: &BTreeSet<&str>,
+        installed: &BTreeSet<&str>, // LOOKUP
         declarations: &[BiomeRegionDeclaration],
     ) -> Differences {
         let mut differences = Differences::default();
+        // ORDER-FREE: sorted keys
         for (dimension, layout) in &self.dimensions {
             for region in &layout.regions {
                 match (
@@ -185,6 +187,7 @@ impl BiomeRegions {
     /// Records "vanilla's biomes" for each region whose mod is not installed: the region keeps
     /// its slot and weight, so the other regions' borders do not move.
     fn choose_vanilla(&mut self, installed: &BTreeSet<&str>) {
+        // ORDER-FREE: sorted keys
         for layout in self.dimensions.values_mut() {
             for region in &mut Arc::make_mut(layout).regions {
                 if !installed.contains(region.owner.as_str()) {
@@ -200,6 +203,7 @@ impl BiomeRegions {
     fn adopted(&self, declarations: &[BiomeRegionDeclaration]) -> Self {
         let mut adopted = Self::from_declarations(declarations);
         adopted.reported = self.reported.clone();
+        // ORDER-FREE: sorted keys
         for (dimension, layout) in &mut adopted.dimensions {
             let Some(saved) = self.dimensions.get(dimension) else {
                 continue;
@@ -226,7 +230,7 @@ impl BiomeRegions {
             ("dimensions", Tag::Compound(dimensions)),
             (
                 "reported",
-                Tag::List(self.reported.iter().map(|id| string(id)).collect()),
+                Tag::List(self.reported.iter().map(|id| string(id)).collect()), // ORDER-FREE: sorted keys
             ),
         ])
     }
@@ -290,7 +294,7 @@ pub fn open(world: &Path) -> Result<Option<BiomeRegions>> {
 
 fn open_with(
     world: &Path,
-    installed: &BTreeSet<&str>,
+    installed: &BTreeSet<&str>, // LOOKUP
     declarations: &[BiomeRegionDeclaration],
 ) -> Decoded<Option<BiomeRegions>> {
     let Some(mut record) = BiomeRegions::read(world)? else {
@@ -384,7 +388,7 @@ pub fn choose(world: &Path, vanilla_for_missing: bool, adopt_installed: bool) ->
 
 fn choose_with(
     world: &Path,
-    installed: &BTreeSet<&str>,
+    installed: &BTreeSet<&str>, // LOOKUP
     declarations: &[BiomeRegionDeclaration],
     vanilla_for_missing: bool,
     adopt_installed: bool,
@@ -575,7 +579,7 @@ fn decode_layout(tag: &Tag, dimension: &str) -> Decoded<RegionLayout> {
             "{dimension}: regions are not in mod, then id, order, or one repeats"
         ));
     }
-    let ids: BTreeSet<&str> = regions.iter().map(|r| r.id.as_str()).collect();
+    let ids: BTreeSet<&str> = regions.iter().map(|r| r.id.as_str()).collect(); // LOOKUP
     if ids.len() != regions.len() {
         return Err(format!("{dimension}: a region id repeats"));
     }

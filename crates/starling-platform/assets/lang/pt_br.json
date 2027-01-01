@@ -100,6 +100,7 @@
   "starling.calibrate.running": "Calibrando %s/%s · faltam uns %s · não toque na tela · Voltar interrompe",
   "starling.native_builds.arm64_only": "O serviço de compilação de mods nativos oferece suporte apenas a ARM64 no momento. A arquitetura deste aplicativo não pode usar essas compilações.",
   "starling.native_builds.wrong_architecture": "Essa compilação nativa é para outra arquitetura.",
+  "starling.skin.customize": "Personalizar...",
   "starling.skin.default": "Padrão",
   "starling.wardrobe.import_skin": "Importar skin...",
   "starling.wardrobe.empty": "Nenhuma skin salva. Importe um PNG de 64×64 ou 64×32.",

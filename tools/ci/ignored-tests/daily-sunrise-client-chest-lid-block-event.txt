@@ -1,0 +1,2 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-client cut_layout::game::remote::block_event_tests::a_chest_lid_opens_for_a_block_event_that_names_another_block lib daily resources

@@ -5,6 +5,7 @@ impl ServerGame<'_> {
     /// `ServerLevel.levelEvent` or `globalLevelEvent` (`global`) is about to send event `id`.
     pub(in crate::game) fn native_server_level_event(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         dimension: &str,
         id: i32,
         pos: [i32; 3],
@@ -12,12 +13,13 @@ impl ServerGame<'_> {
         global: bool,
         canceled: &mut bool,
     ) {
-        self.fire_server_level_event(dimension, id, pos, data, global, canceled);
+        self.fire_server_level_event(lp, dimension, id, pos, data, global, canceled);
     }
 
     /// Whether a mod's `server_level_event` cancels this event. False, asking nobody, off the.
     pub(in crate::game) fn server_level_event_canceled(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: i32,
         pos: [i32; 3],
         data: i32,
@@ -29,8 +31,8 @@ impl ServerGame<'_> {
             return false;
         }
         let mut canceled = false;
-        let dimension = self.dim.id();
-        self.native_server_level_event(dimension, id, pos, data, global, &mut canceled);
+        let dimension = lp.common.lv.dim().id();
+        self.native_server_level_event(lp, dimension, id, pos, data, global, &mut canceled);
         canceled
     }
 }

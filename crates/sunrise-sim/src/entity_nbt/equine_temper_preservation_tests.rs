@@ -1,5 +1,5 @@
 use super::*;
-use crate::mobs::Species;
+use crate::mobs::{MobSyncedWork, Species};
 
 #[test]
 fn temper_preservation_decodes_and_saves_without_raw_input() {
@@ -23,13 +23,21 @@ fn temper_preservation_decodes_and_saves_without_raw_input() {
                 ("Strength", Tag::Int(3)),
                 ("ChestedHorse", Tag::Byte(1)),
             ]);
-            let m = mob_from_nbt(&raw, &types, 7, None).unwrap();
+            let (mut base, m, synced) = mob_from_nbt(&raw, &types, 7, None).unwrap();
+            base.uuid = [93, 0, 0, 1];
             assert_eq!(m.species(), species);
-            assert!(m.extra.tame && m.no_ai);
+            assert!(m.extra.tame && synced.no_ai());
             let stale = Tag::compound([("Temper", Tag::Int(17)), ("audit:unrelated", Tag::Int(9))]);
-            for base in [None, Some(&raw), Some(&stale)] {
-                let saved =
-                    mob_to_nbt(&m, [93, 0, 0, 1], base, None, |_| None, &Default::default());
+            for source in [None, Some(&raw), Some(&stale)] {
+                let saved = mob_to_nbt(
+                    &m,
+                    &base,
+                    synced.read(),
+                    source,
+                    None,
+                    |_| None,
+                    &Default::default(),
+                );
                 assert_eq!(
                     saved.get("Temper"),
                     Some(&Tag::Int(value)),
@@ -40,15 +48,19 @@ fn temper_preservation_decodes_and_saves_without_raw_input() {
                     assert_eq!(saved.get("Strength"), Some(&Tag::Int(3)));
                     assert_eq!(saved.get("ChestedHorse"), Some(&Tag::Byte(1)));
                 }
-                if base == Some(&stale) {
+                if source == Some(&stale) {
                     assert_eq!(saved.get("audit:unrelated"), Some(&Tag::Int(9)));
                 }
             }
         }
-        let fresh = Mob::new(7, kind, Vec3::ZERO, 0.0);
+        let fresh = Mob::new(kind, 0.0);
+        let fresh_synced = MobSyncedWork::for_mob(&fresh, None);
+        let mut fresh_base = crate::mobs::living::test_base(&fresh, 7, Vec3::ZERO);
+        fresh_base.uuid = [93, 0, 0, 1];
         let saved = mob_to_nbt(
             &fresh,
-            [93, 0, 0, 1],
+            &fresh_base,
+            fresh_synced.read(),
             None,
             None,
             |_| None,
@@ -59,9 +71,19 @@ fn temper_preservation_decodes_and_saves_without_raw_input() {
             ("id", string(&format!("minecraft:{name}"))),
             ("Pos", doubles(&[1.5, 200.0, 1.5])),
         ]);
-        let decoded = mob_from_nbt(&absent, &types, 7, None).unwrap();
+        let (decoded_base, decoded, decoded_synced) =
+            mob_from_nbt(&absent, &types, 7, None).unwrap();
         assert_eq!(
-            mob_to_nbt(&decoded, [0; 4], None, None, |_| None, &Default::default()).get("Temper"),
+            mob_to_nbt(
+                &decoded,
+                &decoded_base,
+                decoded_synced.read(),
+                None,
+                None,
+                |_| None,
+                &Default::default()
+            )
+            .get("Temper"),
             Some(&Tag::Int(0))
         );
     }
@@ -72,7 +94,7 @@ fn equine_and_ravager_attributes_parity() {
     let mut kind = crate::mobs::sensor_scan_tests::kind();
     Arc::make_mut(&mut kind).species = Species::Donkey;
     let types = [("minecraft:donkey".into(), kind.clone())].into();
-    let donkey = mob_from_nbt(
+    let (donkey_base, donkey, donkey_synced) = mob_from_nbt(
         &Tag::compound([
             ("id", string("minecraft:donkey")),
             ("Pos", doubles(&[0.0, 0.0, 0.0])),
@@ -84,7 +106,16 @@ fn equine_and_ravager_attributes_parity() {
     .unwrap();
     assert_eq!(donkey.extra.vector[0], 0.5);
     assert_eq!(
-        mob_to_nbt(&donkey, [0; 4], None, None, |_| None, &Default::default()).get("attributes"),
+        mob_to_nbt(
+            &donkey,
+            &donkey_base,
+            donkey_synced.read(),
+            None,
+            None,
+            |_| None,
+            &Default::default()
+        )
+        .get("attributes"),
         Some(&Tag::List(vec![]))
     );
     Arc::make_mut(&mut kind).species = Species::Ravager;
@@ -101,8 +132,16 @@ fn equine_and_ravager_attributes_parity() {
     ] {
         let pos = ("Pos", doubles(&[0.0, 0.0, 0.0]));
         let tag = Tag::compound([("id", string("minecraft:ravager")), pos, (key, value)]);
-        let ravager = mob_from_nbt(&tag, &types, 2, None).unwrap();
-        let nbt = mob_to_nbt(&ravager, [0; 4], None, None, |_| None, &Default::default());
+        let (ravager_base, ravager, ravager_synced) = mob_from_nbt(&tag, &types, 2, None).unwrap();
+        let nbt = mob_to_nbt(
+            &ravager,
+            &ravager_base,
+            ravager_synced.read(),
+            None,
+            None,
+            |_| None,
+            &Default::default(),
+        );
         assert_eq!(nbt.get("attributes"), Some(&saved));
     }
 }

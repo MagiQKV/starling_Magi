@@ -12,14 +12,14 @@ fn compass_criterion_sees_two_compasses_before_the_block_takes_one() {
     .into();
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
-        with_interaction_server_game(|game| {
-            install_criteria(game, &[1, 2], "minecraft:compass");
-            Arc::make_mut(game.world.chunks.get_mut(&(0, 0)).unwrap()).lit = true;
+        with_interaction_server_game(|game, lp| {
+            install_criteria(game, lp, &[1, 2], "minecraft:compass");
+            Arc::make_mut(lp.common.lv.world.chunks.get_mut(&(0, 0)).unwrap()).lit = true;
             let registry = game.pack.assets.registry;
             let stone = registry.default_state("minecraft:lodestone").unwrap();
-            game.world.set(0, 64, 0, stone).unwrap();
+            lp.common.lv.world.set(0, 64, 0, stone).unwrap();
             game.set_test_forced_hit(Some(hit()));
-            game.common.inventory[game.common.selected] =
+            lp.common.pl.inventory[lp.common.pl.selected] =
                 Some(ItemStack::new("minecraft:compass", 2));
             *observer.0.lock().unwrap() = Controls {
                 block_answer: Some(Answer::Pass),
@@ -27,11 +27,11 @@ fn compass_criterion_sees_two_compasses_before_the_block_takes_one() {
 
                 ..Controls::default()
             };
-            assert!(use_block(game));
+            assert!(use_block(game, lp));
 
-            assert_eq!(game.held().map(|stack| stack.count), Some(1));
-            assert!(game.adv.progress.has("test:sticks2", "seen"));
-            assert!(!game.adv.progress.has("test:sticks1", "seen"));
+            assert_eq!(game.held(&lp.common).map(|stack| stack.count), Some(1));
+            assert!(lp.common.pl.adv_progress.has("test:sticks2", "seen"));
+            assert!(!lp.common.pl.adv_progress.has("test:sticks1", "seen"));
         });
     });
 }
@@ -47,14 +47,14 @@ fn the_item_phase_criterion_sees_the_stack_from_before_the_block_phase() {
     .into();
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
-        with_interaction_server_game(|game| {
-            Arc::make_mut(game.world.chunks.get_mut(&(0, 0)).unwrap()).lit = true;
-            install_criteria(game, &[1, 2], "minecraft:stick");
+        with_interaction_server_game(|game, lp| {
+            Arc::make_mut(lp.common.lv.world.chunks.get_mut(&(0, 0)).unwrap()).lit = true;
+            install_criteria(game, lp, &[1, 2], "minecraft:stick");
             let registry = game.pack.assets.registry;
             let stone = registry.default_state("minecraft:stone").unwrap();
-            game.world.set(0, 64, 0, stone).unwrap();
+            lp.common.lv.world.set(0, 64, 0, stone).unwrap();
             game.set_test_forced_hit(Some(hit()));
-            game.common.inventory[game.common.selected] =
+            lp.common.pl.inventory[lp.common.pl.selected] =
                 Some(ItemStack::new("minecraft:stick", 2));
             // The block's turn takes a stick from the hand and passes; the
             // item's turn then consumes the click.
@@ -64,7 +64,7 @@ fn the_item_phase_criterion_sees_the_stack_from_before_the_block_phase() {
                 item_on_answer: Some(Answer::Consume),
                 ..Controls::default()
             };
-            assert!(use_block(game));
+            assert!(use_block(game, lp));
             assert_eq!(
                 observer.0.lock().unwrap().steps,
                 [
@@ -72,9 +72,9 @@ fn the_item_phase_criterion_sees_the_stack_from_before_the_block_phase() {
                     Step::Phase(UsePhase::ItemAfterBlock, LogicalSide::Server),
                 ]
             );
-            assert_eq!(game.held().map(|stack| stack.count), Some(1));
-            assert!(game.adv.progress.has("test:sticks2", "seen"));
-            assert!(!game.adv.progress.has("test:sticks1", "seen"));
+            assert_eq!(game.held(&lp.common).map(|stack| stack.count), Some(1));
+            assert!(lp.common.pl.adv_progress.has("test:sticks2", "seen"));
+            assert!(!lp.common.pl.adv_progress.has("test:sticks1", "seen"));
         });
     });
 }
@@ -93,25 +93,28 @@ fn tnt_reads_the_hand_the_block_phase_listener_left() {
     .into();
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
-        with_interaction_server_game(|game| {
+        with_interaction_server_game(|game, lp| {
             let tnt = game
                 .pack
                 .assets
                 .registry
                 .default_state("minecraft:tnt")
                 .unwrap();
-            game.world.set(0, 64, 0, tnt).unwrap();
+            lp.common.lv.world.set(0, 64, 0, tnt).unwrap();
             game.set_test_forced_hit(Some(hit()));
-            game.common.inventory[game.common.selected] =
+            lp.common.pl.inventory[lp.common.pl.selected] =
                 Some(ItemStack::new("minecraft:fire_charge", 1));
             *observer.0.lock().unwrap() = Controls {
                 take_in_block: true,
                 ..Controls::default()
             };
-            use_block(game);
-            assert!(game.held().is_none(), "the listener took the fire charge");
-            assert!(game.entities.tnts.is_empty(), "nothing primed");
-            assert_eq!(game.world.block(0, 64, 0), tnt);
+            use_block(game, lp);
+            assert!(
+                game.held(&lp.common).is_none(),
+                "the listener took the fire charge"
+            );
+            assert!(lp.common.lv.bodies.tnts.iter().len() == 0, "nothing primed");
+            assert_eq!(lp.common.lv.world.block(0, 64, 0), tnt);
         });
     });
 }

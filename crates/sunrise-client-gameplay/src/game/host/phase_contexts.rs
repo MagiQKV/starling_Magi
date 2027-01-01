@@ -1,15 +1,14 @@
-#[cfg(feature = "client")]
-use super::ClientGame;
 use mod_api::prelude;
 use mod_api::{
     CameraType, ClientModifiers, HudMode, MappingError, ModKeyMappingRef, ModKeyRefusal, ScreenId,
     Text, *,
 };
 #[cfg(feature = "client")]
-impl_shared_phase_contexts!(ClientGame<'_>);
+impl_shared_phase_contexts!(crate::game::client_side::ClientAt<'_, '_>);
+impl_shared_phase_contexts!(crate::game::client_side::ClientAtRef<'_, '_>);
 
 #[cfg(feature = "client")]
-impl ClientReloadHost for ClientGame<'_> {
+impl ClientReloadHost for crate::game::client_side::ClientAt<'_, '_> {
     fn render_assets(&self) -> &dyn RenderAssets {
         <Self as prelude::ServicesClientHost>::render_assets(self)
     }
@@ -33,8 +32,14 @@ impl ClientReloadHost for ClientGame<'_> {
     fn texture_sprites(&self, textures: &[&str]) -> Vec<Option<SpriteRef>> {
         <Self as prelude::ClientRenderClientHost>::texture_sprites(self, textures)
     }
+    fn item_sprites(&self, items: &[ItemKey]) -> Vec<Option<mod_api::ItemSprites>> {
+        <Self as prelude::ClientRenderClientHost>::item_sprites(self, items)
+    }
     fn gui_sprite(&self, sprite: &Identifier) -> Option<AtlasRegion> {
         <Self as prelude::ClientRenderClientHost>::gui_sprite(self, sprite)
+    }
+    fn fluid_look(&self, fluid: &FluidStack) -> Option<FluidLook> {
+        <Self as prelude::ClientRenderClientHost>::fluid_look(self, fluid)
     }
     fn block_sprites_version(&self) -> u64 {
         <Self as prelude::ClientRenderClientHost>::block_sprites_version(self)
@@ -42,7 +47,7 @@ impl ClientReloadHost for ClientGame<'_> {
 }
 
 #[cfg(feature = "client")]
-impl ClientReloadListenerContext for ClientGame<'_> {
+impl ClientReloadListenerContext for crate::game::client_side::ClientAt<'_, '_> {
     fn dist(&self) -> Dist {
         <Self as prelude::ConfigHost>::dist(self)
     }
@@ -65,7 +70,7 @@ impl ClientReloadListenerContext for ClientGame<'_> {
         <Self as prelude::LevelsHost>::is_loaded(self, id)
     }
     fn setting(&self, key: SettingKey) -> Result<SettingValue, SettingAccessError> {
-        self.common.setting(key)
+        self.g.common.setting(key)
     }
     fn math_profile(&self) -> MathProfile {
         <Self as prelude::MathHost>::math_profile(self)
@@ -79,7 +84,7 @@ impl ClientReloadListenerContext for ClientGame<'_> {
 }
 
 #[cfg(feature = "client")]
-impl ClientSetupContext for ClientGame<'_> {
+impl ClientSetupContext for crate::game::client_side::ClientAt<'_, '_> {
     fn config_dir(&self) -> &std::path::Path {
         <Self as prelude::ConfigHost>::config_dir(self)
     }

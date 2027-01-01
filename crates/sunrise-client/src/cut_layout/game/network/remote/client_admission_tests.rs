@@ -33,9 +33,10 @@ pub(in crate::game) fn roundtrip(packet: C) -> C {
 
 pub(in crate::game) fn deliver(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     packet: C,
 ) {
-    game.handle_packet(roundtrip(packet)).unwrap();
+    game.handle_packet(lp, roundtrip(packet)).unwrap();
 }
 
 pub(in crate::game) fn add_entity(

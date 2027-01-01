@@ -11,7 +11,11 @@ impl ServerGame<'_> {
     /// Build `dim`'s custom spawner list once per open logical-server level, firing
     /// `modify_custom_spawners` when the level opens (or lazily if ticked without
     /// `native_level_opened`). Does nothing on a logical client.
-    pub fn init_custom_spawners(&mut self, dim: Dim) {
+    pub fn init_custom_spawners(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) {
         if !self.common.is_logical_server() {
             return;
         }
@@ -26,7 +30,7 @@ impl ServerGame<'_> {
         if mod_api::__private::listened(mod_api::HookId::ModifyCustomSpawners) {
             let level = self.level_ref(self.lend_epoch(), dim.key());
             let mut editor = mod_api::CustomSpawnersEditor::new(&list);
-            self.native_modify_custom_spawners(level, &mut editor);
+            self.native_modify_custom_spawners(lp, level, &mut editor);
             editor.commit(&mut list);
         }
         self.common.creatures.custom_spawners.insert(dim, list);
@@ -37,7 +41,7 @@ impl ServerGame<'_> {
     /// (`ServerChunkCache.tickChunks`), and ticks where `spawn_mobs` is disabled. Passes
     /// the chunk source's stored `spawn_enemies` setting to Phantom and each registered
     /// `CustomSpawner`, which runs directly under its registering mod in a transaction.
-    pub fn tick_custom_spawners(&mut self) {
+    pub fn tick_custom_spawners(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         if !self.common.is_logical_server()
             || self.server.world_debug
             || !self
@@ -48,9 +52,9 @@ impl ServerGame<'_> {
         {
             return;
         }
-        let dim = self.common.dim;
-        self.init_custom_spawners(dim);
-        let spawn_enemies = self.server.chunk_spawn_enemies;
+        let dim = lp.common.lv.dim();
+        self.init_custom_spawners(lp, dim);
+        let spawn_enemies = lp.lv.chunk_spawn_enemies;
         let level = self.level_ref(self.lend_epoch(), dim.key());
         let mut at = 0;
         loop {
@@ -65,23 +69,31 @@ impl ServerGame<'_> {
             };
             match step {
                 mod_api::__private::CustomSpawnerStep::Builtin(SpawnerKind::WanderingTrader) => {
-                    self.tick_wandering_trader();
+                    self.tick_wandering_trader(lp);
                 }
                 mod_api::__private::CustomSpawnerStep::Builtin(SpawnerKind::Patrol) => {
-                    self.tick_patrol_spawner();
+                    self.tick_patrol_spawner(lp);
                 }
                 mod_api::__private::CustomSpawnerStep::Builtin(SpawnerKind::Cat) => {
-                    self.tick_cat_spawner();
+                    self.tick_cat_spawner(lp);
                 }
                 mod_api::__private::CustomSpawnerStep::Builtin(SpawnerKind::VillageSiege) => {
-                    self.tick_village_siege();
+                    self.tick_village_siege(lp);
                 }
                 mod_api::__private::CustomSpawnerStep::Builtin(SpawnerKind::Phantom) => {
-                    self.tick_phantom_spawner(spawn_enemies);
+                    self.tick_phantom_spawner(lp, spawn_enemies);
                 }
                 mod_api::__private::CustomSpawnerStep::Mod(mut spawner) => {
-                    let _ = self
-                        .storage_transaction(|game, _| spawner.tick(game, level, spawn_enemies));
+                    let _ = self.storage_transaction(lp, |game, lp, _| {
+                        spawner.tick(
+                            &mut crate::game::server_side::ServerAt {
+                                g: &mut *game,
+                                lp: &mut *lp,
+                            },
+                            level,
+                            spawn_enemies,
+                        )
+                    });
                     if let Some(list) = self.common.creatures.custom_spawners.get_mut(&dim) {
                         list.put_back(at, spawner);
                     }

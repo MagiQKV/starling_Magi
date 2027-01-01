@@ -935,6 +935,16 @@ fn is_mob_effect_sprite(sprite: &str) -> bool {
             .is_some_and(|(_, path)| path.starts_with("mob_effect/"))
 }
 
+/// The per-draw blend of a GUI sprite: the inverting crosshair pipeline, else alpha, on each draw's own page.
+pub(crate) fn gui_blend(
+    blend: Blend,
+) -> fn(crate::ui::DrawRole, crate::ui::AtlasPage) -> crate::hud::Blend {
+    match blend {
+        Blend::Crosshair => crate::ui::invert_blend,
+        _ => crate::ui::alpha_blend,
+    }
+}
+
 impl ResolvedGuiQuad {
     /// Paint a packed atlas sprite without GUI sprite modifiers or a special blend.
     pub fn paint(self, batch: &mut HudBatch) {
@@ -942,65 +952,35 @@ impl ResolvedGuiQuad {
         batch.rect_uv(x, y, w, h, self.rect, abgr(self.color));
     }
 
-    /// Paint a GUI sprite, optionally cut to a region `[sprite_w, sprite_h, u, v]`, then apply
-    /// Polytone sprite modifiers, `gui.scaling` for whole non-effect sprites
-    /// (`GuiGraphicsExtractor.blitSprite`), and the GUI sprite's blend to the resulting draws.
+    /// Paint a GUI sprite, optionally cropped to `region = [sprite_w, sprite_h, u, v]`, through [`crate::ui::emit_sprite`].
     pub fn paint_sprite(
-        mut self,
+        self,
         batch: &mut HudBatch,
         atlas: &HudAtlas,
         sprite: &str,
         region: Option<[i32; 4]>,
         blend: Blend,
     ) {
-        if let Some([sw, sh, u, v]) = region {
-            let r = &mut self.rect;
-            let [_, _, w, h] = self.dst;
-            let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
-            let u0 = r.u0 + du * u as f32 / sw as f32;
-            let v0 = r.v0 + dv * v as f32 / sh as f32;
-            r.u1 = u0 + du * w / sw as f32;
-            r.v1 = v0 + dv * h / sh as f32;
-            r.u0 = u0;
-            r.v0 = v0;
-        }
-        let whole_scaling = region.is_none() && !is_mob_effect_sprite(sprite);
-        // A whole GUI sprite draws as its `gui.scaling` says (`GuiGraphicsExtractor.blitSprite`).
-        let draw = |batch: &mut HudBatch, key: &str, rect: Rect, at: [f32; 4], color: u32| {
-            let start = batch.vertices.len();
-            if whole_scaling {
-                crate::ui::draw_whole_sprite(batch, atlas, key, rect, at, color);
-            } else {
-                batch.rect_uv(at[0], at[1], at[2], at[3], rect, color);
-            }
-            if blend == Blend::Crosshair {
-                if let Some(page) = atlas.gui_atlas_page(key) {
-                    batch.blend_since(
-                        start,
-                        crate::hud::Blend::AtlasPage(page, crate::hud::AtlasBlend::Invert),
-                    );
-                } else {
-                    batch.invert_since(start);
-                }
-            } else {
-                batch.bind_gui_atlas(start, atlas, key);
-            }
+        let [x, y, w, h] = self.dst;
+        let region = match region {
+            Some([sw, sh, u, v]) => crate::ui::SpriteRegion::Sub {
+                size: [sw as f32, sh as f32],
+                sub: [u as f32, v as f32, w, h],
+                at: [x, y],
+            },
+            None => crate::ui::SpriteRegion::Whole(self.dst),
         };
-        match crate::hud::sprite_modifiers::draws(
-            atlas,
-            sprite,
-            self.rect,
-            self.dst,
-            abgr(self.color),
-        ) {
-            // A Polytone screen sprite modifier: the sprite changed, then its overlays.
-            Some(draws) => {
-                for d in draws {
-                    draw(batch, &d.key, d.rect, d.at, d.color);
-                }
-            }
-            None => draw(batch, sprite, self.rect, self.dst, abgr(self.color)),
-        }
+        let blend = gui_blend(blend);
+        let emit = crate::ui::SpriteEmit {
+            sprite: crate::ui::ResolvedSprite {
+                name: sprite,
+                rect: self.rect,
+                scales: !is_mob_effect_sprite(sprite),
+            },
+            region,
+            blend: &blend,
+        };
+        crate::ui::emit_sprite(batch, atlas, emit, abgr(self.color));
     }
 
     /// Paint a raw texture cut at `uv` with source size `src` in the texture's `tex` units.

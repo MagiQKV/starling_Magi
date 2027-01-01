@@ -10,14 +10,18 @@ use sunrise_level::chunk::Chunk;
 
 pub(crate) fn with_game(test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>)) {
     sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        assert!(game.run_command("forceload add 0 0"));
-        // A zombie cannot be summoned in peaceful.
-        assert!(game.run_command("difficulty normal"));
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            assert!(game.run_command(lp, "forceload add 0 0"));
+            // A zombie cannot be summoned in peaceful.
+            assert!(game.run_command(lp, "difficulty normal"));
+        });
         test(game);
     });
 }
@@ -29,21 +33,22 @@ pub(crate) use crate::game::server_side::commands_server::world_cmds::effect_att
 #[ignore = "daily"]
 fn attribute_reads_the_modifier_a_given_effect_stored_and_none_for_a_loaded_one() {
     with_game(|game| {
+        game.with_turn(|game, lp| {
         assert!(game.run_command(
-            r#"summon minecraft:zombie 2.5 64 2.5 {NoAI:1b,Tags:["given"],UUID:[I;1988,0,0,1]}"#
+            lp, r#"summon minecraft:zombie 2.5 64 2.5 {NoAI:1b,Tags:["given"],UUID:[I;1988,0,0,1]}"#
         ));
         assert!(game.run_command(
-            r#"summon minecraft:zombie 4.5 64 2.5 {NoAI:1b,Tags:["loaded"],AbsorptionAmount:8f,UUID:[I;1988,0,0,2],attributes:[{id:"minecraft:waypoint_transmit_range",base:100d}],active_effects:[{id:"minecraft:jump_boost",amplifier:1b,duration:-1},{id:"minecraft:absorption",amplifier:1b,duration:-1},{id:"minecraft:invisibility",amplifier:0b,duration:-1}]}"#
+            lp, r#"summon minecraft:zombie 4.5 64 2.5 {NoAI:1b,Tags:["loaded"],AbsorptionAmount:8f,UUID:[I;1988,0,0,2],attributes:[{id:"minecraft:waypoint_transmit_range",base:100d}],active_effects:[{id:"minecraft:jump_boost",amplifier:1b,duration:-1},{id:"minecraft:absorption",amplifier:1b,duration:-1},{id:"minecraft:invisibility",amplifier:0b,duration:-1}]}"#
         ));
         assert!(game.run_command(
-            "attribute @e[tag=given,limit=1] minecraft:waypoint_transmit_range base set 100"
+            lp, "attribute @e[tag=given,limit=1] minecraft:waypoint_transmit_range base set 100"
         ));
         for effect in [
             "jump_boost infinite 1",
             "absorption infinite 1",
             "invisibility infinite 0",
         ] {
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 "effect give @e[tag=given,limit=1] minecraft:{effect}"
             )));
         }
@@ -67,22 +72,23 @@ fn attribute_reads_the_modifier_a_given_effect_stored_and_none_for_a_loaded_one(
                 )
             };
             assert_eq!(
-                read(game, &get("given")).as_deref(),
+                read(game, lp, &get("given")).as_deref(),
                 Some(given),
                 "{attribute}"
             );
             assert_eq!(
-                read(game, &value("given")).as_deref(),
+                read(game, lp, &value("given")).as_deref(),
                 Some(amount),
                 "{attribute}"
             );
             assert_eq!(
-                read(game, &get("loaded")).as_deref(),
+                read(game, lp, &get("loaded")).as_deref(),
                 Some(loaded),
                 "{attribute}"
             );
-            assert_eq!(read(game, &value("loaded")), None, "{attribute}");
+            assert_eq!(read(game, lp, &value("loaded")), None, "{attribute}");
         }
+    })
     });
 }
 
@@ -95,27 +101,31 @@ fn attribute_reads_the_modifier_a_given_effect_stored_and_none_for_a_loaded_one(
 fn modifier_value_get_finds_a_mods_transient_modifier() {
     use sunrise_sim::mobs::finalize::{self, Attr, Op};
     with_game(|game| {
+        game.with_turn(|game, lp| {
         assert!(game.run_command(
-            r#"summon minecraft:zombie 2.5 64 2.5 {NoAI:1b,Tags:["t"],UUID:[I;1988,0,0,5]}"#
+            lp, r#"summon minecraft:zombie 2.5 64 2.5 {NoAI:1b,Tags:["t"],UUID:[I;1988,0,0,5]}"#
         ));
-        let m = game
-            .entities
+        let zombie = lp.common.lv
+            .bodies
             .mobs
-            .iter_mut()
-            .find(|m| m.kind.id == "minecraft:zombie")
+            .iter()
+            .find(|(_, m)| m.kind.id == "minecraft:zombie")
+            .map(|(key, _)| key)
             .expect("the summoned zombie");
+        let m = lp.common.lv.bodies.mobs.get_mut(zombie).unwrap();
         finalize::add_transient_modifier(m, Attr::SafeFallDistance, "test:mod", 1.5, Op::AddValue);
         let value =
             "attribute @e[tag=t,limit=1] minecraft:safe_fall_distance modifier value get test:mod";
-        assert_eq!(read(game, value).as_deref(), Some("1.5"));
+        assert_eq!(read(game, lp, value).as_deref(), Some("1.5"));
         assert_eq!(
             read(
                 game,
-                "attribute @e[tag=t,limit=1] minecraft:safe_fall_distance get"
+                lp, "attribute @e[tag=t,limit=1] minecraft:safe_fall_distance get"
             )
             .as_deref(),
             Some("4.5")
         );
+    });
     });
 }
 
@@ -128,29 +138,33 @@ fn modifier_value_get_finds_a_mods_transient_modifier() {
 #[ignore = "daily"]
 fn attribute_reports_and_removes_a_reloaded_mobs_saved_effect_modifier() {
     with_game(|game| {
+        game.with_turn(|game, lp| {
         assert!(game.run_command(
-            r#"summon minecraft:zombie 2.5 64 2.5 {NoAI:1b,Tags:["r"],UUID:[I;4473,0,0,1],attributes:[{id:"minecraft:scale",base:1d,modifiers:[{id:"testfx:effect/stun_scale",amount:0.5d,operation:"add_multiplied_base"}]}]}"#
+            lp, r#"summon minecraft:zombie 2.5 64 2.5 {NoAI:1b,Tags:["r"],UUID:[I;4473,0,0,1],attributes:[{id:"minecraft:scale",base:1d,modifiers:[{id:"testfx:effect/stun_scale",amount:0.5d,operation:"add_multiplied_base"}]}]}"#
         ));
-        let scale = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-            game.entities
+        let scale = |_game: &sunrise_gameplay::game::ServerGame<'_>, lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+            lp.common.lv
+                .bodies
                 .mobs
                 .iter()
-                .find(|m| m.kind.id == "minecraft:zombie")
+                .find(|(_, m)| m.kind.id == "minecraft:zombie")
                 .expect("the summoned zombie")
+                .1
                 .extra
                 .model_scale
         };
-        assert_eq!(scale(game), 1.5);
+        assert_eq!(scale(game, lp), 1.5);
         let value = "attribute @e[tag=r,limit=1] minecraft:scale modifier value get testfx:effect/stun_scale";
         let get = "attribute @e[tag=r,limit=1] minecraft:scale get";
-        assert_eq!(read(game, value).as_deref(), Some("0.5"));
-        assert_eq!(read(game, get).as_deref(), Some("1.5"));
+        assert_eq!(read(game, lp, value).as_deref(), Some("0.5"));
+        assert_eq!(read(game, lp, get).as_deref(), Some("1.5"));
         assert!(game.run_command(
-            "attribute @e[tag=r,limit=1] minecraft:scale modifier remove testfx:effect/stun_scale"
+            lp, "attribute @e[tag=r,limit=1] minecraft:scale modifier remove testfx:effect/stun_scale"
         ));
-        assert_eq!(read(game, value), None);
-        assert_eq!(read(game, get).as_deref(), Some("1.0"));
-        assert_eq!(scale(game), 1.0);
+        assert_eq!(read(game, lp, value), None);
+        assert_eq!(read(game, lp, get).as_deref(), Some("1.0"));
+        assert_eq!(scale(game, lp), 1.0);
+    });
     });
 }
 

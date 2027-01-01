@@ -1,6 +1,6 @@
 //! Connection epochs and main-executor barriers, independent of gameplay ownership.
 mod payload_queue;
-pub(crate) use payload_queue::PayloadTurn;
+pub use payload_queue::PayloadTurn;
 #[cfg(test)]
 pub(crate) mod test_hooks;
 #[cfg(test)]
@@ -256,13 +256,24 @@ impl Connection {
     /// Keeps the last negotiated peer kind until a new negotiation finishes, matching NeoForge's
     /// `ICommonPacketListener.getConnectionType()`.
     pub fn begin_configuration(&self) {
-        let old = self.current.lock().unwrap().epoch.take();
+        let mut current = self.current.lock().unwrap();
+        let old = current.epoch.take();
+        // The client clears its player with the level; only the next login makes another.
+        let player = (self.side == Side::Client).then(|| current.player.take());
+        drop(current);
         if let Some(old) = old {
             old.invalidate();
         }
         self.clear_payloads();
         if let Some(queue) = &self.droppable {
             queue.clear();
+            if let Some(player) = player.flatten() {
+                self.local
+                    .roster
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&player);
+            }
         }
     }
     #[cfg(test)]

@@ -94,13 +94,13 @@ const REG_CODEC: AttachmentCodec<RegData> = AttachmentCodec {
         ])))
     },
     decode: |tag, ctx| {
-        let Some(Tag::String(block)) = tag.get(&"block".into()) else {
+        let Some(Tag::String(block)) = tag.get_str("block") else {
             return Err(AttachmentError::Decode);
         };
-        let Some(Tag::String(item)) = tag.get(&"item".into()) else {
+        let Some(Tag::String(item)) = tag.get_str("item") else {
             return Err(AttachmentError::Decode);
         };
-        let Some(Tag::String(biome)) = tag.get(&"biome".into()) else {
+        let Some(Tag::String(biome)) = tag.get_str("biome") else {
             return Err(AttachmentError::Decode);
         };
         let block = ctx
@@ -154,7 +154,7 @@ const OPTIONAL_DISK_CODEC: AttachmentCodec<i32> = AttachmentCodec {
             Ok(Some(Compound::from([("n".into(), Tag::Int(*n))])))
         }
     },
-    decode: |tag, _| match tag.get(&"n".into()) {
+    decode: |tag, _| match tag.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(AttachmentError::Decode),
     },
@@ -180,7 +180,7 @@ const OPTIONAL_SYNC_CODEC: AttachmentSyncCodec<i32> = AttachmentSyncCodec {
             ("init".into(), Tag::Byte(i8::from(initial))),
         ])))
     },
-    decode: |tag, _| match tag.get(&"n".into()) {
+    decode: |tag, _| match tag.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(AttachmentError::Decode),
     },
@@ -193,7 +193,7 @@ const FAILING_CODEC: AttachmentCodec<i32> = AttachmentCodec {
         }
         Ok(Some(Compound::from([("n".into(), Tag::Int(*n))])))
     },
-    decode: |tag, _| match tag.get(&"n".into()) {
+    decode: |tag, _| match tag.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(AttachmentError::Decode),
     },
@@ -201,7 +201,7 @@ const FAILING_CODEC: AttachmentCodec<i32> = AttachmentCodec {
 
 const SIBLING_CODEC: AttachmentCodec<i32> = AttachmentCodec {
     encode: |n, _| Ok(Some(Compound::from([("n".into(), Tag::Int(*n))]))),
-    decode: |tag, _| match tag.get(&"n".into()) {
+    decode: |tag, _| match tag.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(AttachmentError::Decode),
     },
@@ -271,271 +271,370 @@ fn save_time_attachment_codecs_encode_on_server_thread_with_registry_context_and
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let keys = keys_slot.lock().unwrap().clone().expect("mod registered");
-            game.options.dedicated = Some(Vec::new());
-            game.native_level_opened(Dim::Overworld);
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.world.modified.clear();
+            game.with_turn(|game, lp| {
+                let keys = keys_slot.lock().unwrap().clone().expect("mod registered");
+                game.options.dedicated = Some(Vec::new());
+                game.native_level_opened(lp, Dim::Overworld);
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                lp.common.lv.world.modified.clear();
 
-            assert!(CodecContext::empty().block_state_id("stone").is_none());
-            let (stairs, stone, diamond) = {
-                let host: &dyn Host = game;
-                (
-                    host.block_state_id(STAIRS_STATE).expect("oak stairs"),
-                    host.block_state_id("minecraft:stone").expect("stone"),
-                    host.item_key(&Identifier::parse(DIAMOND_ID).unwrap())
-                        .expect("diamond"),
-                )
-            };
-            let expected = RegData {
-                block: Some(stairs),
-                item: Some(diamond),
-                biome_ok: true,
-            };
+                assert!(CodecContext::empty().block_state_id("stone").is_none());
+                let (stairs, stone, diamond) = {
+                    let host: &dyn Host =
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
+                    (
+                        host.block_state_id(STAIRS_STATE).expect("oak stairs"),
+                        host.block_state_id("minecraft:stone").expect("stone"),
+                        host.item_key(&Identifier::parse(DIAMOND_ID).unwrap())
+                            .expect("diamond"),
+                    )
+                };
+                let expected = RegData {
+                    block: Some(stairs),
+                    item: Some(diamond),
+                    biome_ok: true,
+                };
 
-            // 1. `set` marks the chunk dirty without invoking `encode`.
-            ENCODE_CALLS.store(0, Ordering::SeqCst);
-            ENCODE_THREADS.lock().unwrap().clear();
-            keys.reg
-                .set(game, Holder::Chunk([0, 0]), expected.clone())
-                .unwrap();
-            assert_eq!(
-                ENCODE_CALLS.load(Ordering::SeqCst),
-                0,
-                "set must not encode"
-            );
-            assert!(
-                game.world.modified.contains(&(0, 0)),
-                "set must mark chunk holder dirty"
-            );
-
-            // 2. Rolled-back transaction never invokes `encode` and restores prior value.
-            let aborted: Result<(), mod_api::TransactionError<()>> =
-                (game as &mut dyn mod_api::ServerHost).transaction(|host, _| {
-                    keys.reg
-                        .set(
-                            host,
-                            Holder::Chunk([0, 0]),
-                            RegData {
-                                block: Some(stone),
-                                item: Some(diamond),
-                                biome_ok: false,
-                            },
-                        )
-                        .unwrap();
-                    Err(())
-                });
-            assert_eq!(aborted, Err(mod_api::TransactionError::Aborted(())));
-            assert_eq!(
-                ENCODE_CALLS.load(Ordering::SeqCst),
-                0,
-                "rolled-back transaction must not encode"
-            );
-            assert_eq!(
+                // 1. `set` marks the chunk dirty without invoking `encode`.
+                ENCODE_CALLS.store(0, Ordering::SeqCst);
+                ENCODE_THREADS.lock().unwrap().clear();
                 keys.reg
-                    .get_existing(game, Holder::Chunk([0, 0]), |v| v.cloned()),
-                Ok(Some(expected.clone()))
-            );
+                    .set(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        expected.clone(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    ENCODE_CALLS.load(Ordering::SeqCst),
+                    0,
+                    "set must not encode"
+                );
+                assert!(
+                    lp.common.lv.world.modified.contains(&(0, 0)),
+                    "set must mark chunk holder dirty"
+                );
 
-            // 3. Save runs `encode` on the server thread (never sunrise-region-writer) and reloads cleanly.
-            keys.optional.set(game, Holder::Chunk([0, 0]), 5).unwrap();
-            keys.failing.set(game, Holder::Chunk([0, 0]), 11).unwrap();
-            keys.sibling.set(game, Holder::Chunk([0, 0]), 22).unwrap();
-            let server_thread = std::thread::current().id();
-            game.save_level(true).unwrap();
-            assert_eq!(ENCODE_CALLS.load(Ordering::SeqCst), 1);
-            assert_eq!(*ENCODE_THREADS.lock().unwrap(), vec![server_thread]);
+                // 2. Rolled-back transaction never invokes `encode` and restores prior value.
+                let aborted: Result<(), mod_api::TransactionError<()>> =
+                    (&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
+                        as &mut dyn mod_api::ServerHost)
+                        .transaction(|host, _| {
+                            keys.reg
+                                .set(
+                                    host,
+                                    Holder::Chunk([0, 0]),
+                                    RegData {
+                                        block: Some(stone),
+                                        item: Some(diamond),
+                                        biome_ok: false,
+                                    },
+                                )
+                                .unwrap();
+                            Err(())
+                        });
+                assert_eq!(aborted, Err(mod_api::TransactionError::Aborted(())));
+                assert_eq!(
+                    ENCODE_CALLS.load(Ordering::SeqCst),
+                    0,
+                    "rolled-back transaction must not encode"
+                );
+                assert_eq!(
+                    keys.reg.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        |v| v.cloned()
+                    ),
+                    Ok(Some(expected.clone()))
+                );
 
-            game.world.chunks.remove(&(0, 0));
-            let reloaded = game
-                .server
-                .save
-                .0
-                .load(0, 0, game.pack.assets.registry, world_biomes!(game))
-                .expect("reloaded chunk (0, 0)");
-            game.world.chunks.insert((0, 0), Arc::new(reloaded));
-            assert_eq!(
-                keys.reg
-                    .get_existing(game, Holder::Chunk([0, 0]), |v| v.cloned()),
-                Ok(Some(expected.clone())),
-                "registry-backed attachment round-trips across save and reload"
-            );
-            assert_eq!(
+                // 3. Save runs `encode` on the server thread (never sunrise-region-writer) and reloads cleanly.
                 keys.optional
-                    .get_existing(game, Holder::Chunk([0, 0]), |v| v.copied()),
-                Ok(Some(5))
-            );
-            assert_eq!(
+                    .set(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        5,
+                    )
+                    .unwrap();
                 keys.failing
-                    .get_existing(game, Holder::Chunk([0, 0]), |v| v.copied()),
-                Ok(Some(11))
-            );
-            assert_eq!(
+                    .set(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        11,
+                    )
+                    .unwrap();
                 keys.sibling
-                    .get_existing(game, Holder::Chunk([0, 0]), |v| v.copied()),
-                Ok(Some(22))
-            );
+                    .set(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        22,
+                    )
+                    .unwrap();
+                let server_thread = std::thread::current().id();
+                game.save_level(lp, true).unwrap();
+                assert_eq!(ENCODE_CALLS.load(Ordering::SeqCst), 1);
+                assert_eq!(*ENCODE_THREADS.lock().unwrap(), vec![server_thread]);
 
-            // 4. `Ok(None)` omits and prunes the previously saved key at save time.
-            keys.optional.set(game, Holder::Chunk([0, 0]), 0).unwrap();
-            game.save_level(true).unwrap();
-            game.world.chunks.remove(&(0, 0));
-            let pruned = game
-                .server
-                .save
-                .0
-                .load(0, 0, game.pack.assets.registry, world_biomes!(game))
-                .expect("reloaded pruned chunk");
-            game.world.chunks.insert((0, 0), Arc::new(pruned));
-            assert_eq!(
+                lp.common.lv.world.chunks.remove(&(0, 0));
+                let reloaded = lp
+                    .lv
+                    .save
+                    .0
+                    .load(0, 0, game.pack.assets.registry, world_biomes!(game))
+                    .expect("reloaded chunk (0, 0)");
+                lp.common.lv.world.chunks.insert((0, 0), Arc::new(reloaded));
+                assert_eq!(
+                    keys.reg.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        |v| v.cloned()
+                    ),
+                    Ok(Some(expected.clone())),
+                    "registry-backed attachment round-trips across save and reload"
+                );
+                assert_eq!(
+                    keys.optional.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        |v| v.copied()
+                    ),
+                    Ok(Some(5))
+                );
+                assert_eq!(
+                    keys.failing.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        |v| v.copied()
+                    ),
+                    Ok(Some(11))
+                );
+                assert_eq!(
+                    keys.sibling.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        |v| v.copied()
+                    ),
+                    Ok(Some(22))
+                );
+
+                // 4. `Ok(None)` omits and prunes the previously saved key at save time.
                 keys.optional
-                    .get_existing(game, Holder::Chunk([0, 0]), |v| v.copied()),
-                Ok(None),
-                "Ok(None) must remove previously saved attachment key"
-            );
+                    .set(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        0,
+                    )
+                    .unwrap();
+                game.save_level(lp, true).unwrap();
+                lp.common.lv.world.chunks.remove(&(0, 0));
+                let pruned = lp
+                    .lv
+                    .save
+                    .0
+                    .load(0, 0, game.pack.assets.registry, world_biomes!(game))
+                    .expect("reloaded pruned chunk");
+                lp.common.lv.world.chunks.insert((0, 0), Arc::new(pruned));
+                assert_eq!(
+                    keys.optional.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        |v| v.copied()
+                    ),
+                    Ok(None),
+                    "Ok(None) must remove previously saved attachment key"
+                );
 
-            // 5. Save-time failure logs at error level naming real mod owner, attachment, and
-            // holder; skips only that key (no last-good fallback); keeps siblings and chunk.
-            FAIL_ENCODE.store(true, Ordering::SeqCst);
-            keys.sibling.set(game, Holder::Chunk([0, 0]), 33).unwrap();
-            // Touch `failing` so it is decoded in memory (save-time codec runs).
-            assert_eq!(
-                keys.failing
-                    .get_existing(game, Holder::Chunk([0, 0]), |v| v.copied()),
-                Ok(Some(11))
-            );
-            CAPTURED_LOGS.lock().unwrap().clear();
-            game.save_level(true).unwrap();
-            let logs = CAPTURED_LOGS.lock().unwrap().clone();
-            assert!(
-                logs.iter().any(|(level, msg)| {
-                    *level == log::Level::Error
-                        && msg.contains("codec_e2e")
-                        && msg.contains("failing")
-                        && msg.contains("Chunk([0, 0])")
-                }),
-                "missing error log naming mod, attachment, and holder: {logs:?}"
-            );
-            game.world.chunks.remove(&(0, 0));
-            let after_fail = game
-                .server
-                .save
-                .0
-                .load(0, 0, game.pack.assets.registry, world_biomes!(game))
-                .expect("reloaded chunk after encode failure");
-            game.world.chunks.insert((0, 0), Arc::new(after_fail));
-            assert_eq!(
-                keys.failing
-                    .get_existing(game, Holder::Chunk([0, 0]), |v| v.copied()),
-                Ok(None),
-                "failing key skipped without last-good fallback"
-            );
-            assert_eq!(
+                // 5. Save-time failure logs at error level naming real mod owner, attachment, and
+                // holder; skips only that key (no last-good fallback); keeps siblings and chunk.
+                FAIL_ENCODE.store(true, Ordering::SeqCst);
                 keys.sibling
-                    .get_existing(game, Holder::Chunk([0, 0]), |v| v.copied()),
-                Ok(Some(33)),
-                "sibling key still saved"
-            );
-            assert_eq!(
-                keys.reg
-                    .get_existing(game, Holder::Chunk([0, 0]), |v| v.cloned()),
-                Ok(Some(expected.clone())),
-                "other attachment on same chunk still saved"
-            );
+                    .set(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        33,
+                    )
+                    .unwrap();
+                // Touch `failing` so it is decoded in memory (save-time codec runs).
+                assert_eq!(
+                    keys.failing.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        |v| v.copied()
+                    ),
+                    Ok(Some(11))
+                );
+                CAPTURED_LOGS.lock().unwrap().clear();
+                game.save_level(lp, true).unwrap();
+                let logs = CAPTURED_LOGS.lock().unwrap().clone();
+                assert!(
+                    logs.iter().any(|(level, msg)| {
+                        *level == log::Level::Error
+                            && msg.contains("codec_e2e")
+                            && msg.contains("failing")
+                            && msg.contains("Chunk([0, 0])")
+                    }),
+                    "missing error log naming mod, attachment, and holder: {logs:?}"
+                );
+                lp.common.lv.world.chunks.remove(&(0, 0));
+                let after_fail = lp
+                    .lv
+                    .save
+                    .0
+                    .load(0, 0, game.pack.assets.registry, world_biomes!(game))
+                    .expect("reloaded chunk after encode failure");
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(after_fail));
+                assert_eq!(
+                    keys.failing.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        |v| v.copied()
+                    ),
+                    Ok(None),
+                    "failing key skipped without last-good fallback"
+                );
+                assert_eq!(
+                    keys.sibling.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        |v| v.copied()
+                    ),
+                    Ok(Some(33)),
+                    "sibling key still saved"
+                );
+                assert_eq!(
+                    keys.reg.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([0, 0]),
+                        |v| v.cloned()
+                    ),
+                    Ok(Some(expected.clone())),
+                    "other attachment on same chunk still saved"
+                );
 
-            // 6. `AttachmentSyncCodec` receives registry context and `initial` (true on initial
-            // snapshot, false on incremental update & `sync_data`), and `Ok(None)` skips sending.
-            SYNC_EVENTS.lock().unwrap().clear();
-            keys.optional.set(game, Holder::Level, 0).unwrap();
-            let snapshot = game.attachment_snapshot(Holder::Level);
-            assert_eq!(snapshot.len(), 1);
-            assert_eq!(
-                snapshot[0].changes[0]
-                    .value
-                    .as_ref()
-                    .and_then(|c| c.get(&"init".into())),
-                Some(&Tag::Byte(1))
-            );
-            assert_eq!(*SYNC_EVENTS.lock().unwrap(), vec![(true, true, true, true)]);
+                // 6. `AttachmentSyncCodec` receives registry context and `initial` (true on initial
+                // snapshot, false on incremental update & `sync_data`), and `Ok(None)` skips sending.
+                SYNC_EVENTS.lock().unwrap().clear();
+                keys.optional
+                    .set(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Level,
+                        0,
+                    )
+                    .unwrap();
+                let snapshot = game.attachment_snapshot(lp, Holder::Level);
+                assert_eq!(snapshot.len(), 1);
+                assert_eq!(
+                    snapshot[0].changes[0]
+                        .value
+                        .as_ref()
+                        .and_then(|c| c.get_str("init")),
+                    Some(&Tag::Byte(1))
+                );
+                assert_eq!(*SYNC_EVENTS.lock().unwrap(), vec![(true, true, true, true)]);
 
-            // `attachment_snapshot` reads `entries` without draining `ordered`; discard the
-            // earlier `set(0)` incremental update so the next sub-case tests `sync_data` alone.
-            game.attachment_map_quiet(Holder::Level, AttachmentAccess::Existing)
-                .unwrap()
-                .discard_sync_changes();
-            SYNC_EVENTS.lock().unwrap().clear();
-            keys.optional.sync_data(game, Holder::Level).unwrap();
-            let codec_ctx = game.side_attachment_codec_context();
-            let skipped = game
-                .attachment_map_quiet(Holder::Level, AttachmentAccess::Existing)
-                .unwrap()
-                .take_sync_changes(sunrise_sim::lan::entity::project_attachment_sync(
-                    Holder::Level,
-                    codec_ctx.clone(),
-                    false,
-                ));
-            assert!(
-                skipped.is_empty(),
-                "Ok(None) on incremental sync must skip sending"
-            );
-            assert_eq!(
-                *SYNC_EVENTS.lock().unwrap(),
-                vec![(false, true, true, true)]
-            );
+                // `attachment_snapshot` reads `entries` without draining `ordered`; discard the
+                // earlier `set(0)` incremental update so the next sub-case tests `sync_data` alone.
+                game.attachment_map_quiet(lp, Holder::Level, AttachmentAccess::Existing)
+                    .unwrap()
+                    .discard_sync_changes();
+                SYNC_EVENTS.lock().unwrap().clear();
+                keys.optional
+                    .sync_data(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Level,
+                    )
+                    .unwrap();
+                let codec_ctx = game.side_attachment_codec_context(lp);
+                let skipped = game
+                    .attachment_map_quiet(lp, Holder::Level, AttachmentAccess::Existing)
+                    .unwrap()
+                    .take_sync_changes(sunrise_sim::lan::entity::project_attachment_sync(
+                        Holder::Level,
+                        codec_ctx.clone(),
+                        false,
+                    ));
+                assert!(
+                    skipped.is_empty(),
+                    "Ok(None) on incremental sync must skip sending"
+                );
+                assert_eq!(
+                    *SYNC_EVENTS.lock().unwrap(),
+                    vec![(false, true, true, true)]
+                );
 
-            SYNC_EVENTS.lock().unwrap().clear();
-            keys.optional.set(game, Holder::Level, 7).unwrap();
-            let delta = game
-                .attachment_map_quiet(Holder::Level, AttachmentAccess::Existing)
-                .unwrap()
-                .take_sync_changes(sunrise_sim::lan::entity::project_attachment_sync(
-                    Holder::Level,
-                    codec_ctx,
-                    false,
-                ));
-            assert_eq!(delta.len(), 1);
-            assert_eq!(
-                delta[0].value.as_ref().and_then(|c| c.get(&"n".into())),
-                Some(&Tag::Int(7))
-            );
-            assert_eq!(
-                delta[0].value.as_ref().and_then(|c| c.get(&"init".into())),
-                Some(&Tag::Byte(0))
-            );
-            assert_eq!(
-                *SYNC_EVENTS.lock().unwrap(),
-                vec![(false, true, true, true)]
-            );
+                SYNC_EVENTS.lock().unwrap().clear();
+                keys.optional
+                    .set(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Level,
+                        7,
+                    )
+                    .unwrap();
+                let delta = game
+                    .attachment_map_quiet(lp, Holder::Level, AttachmentAccess::Existing)
+                    .unwrap()
+                    .take_sync_changes(sunrise_sim::lan::entity::project_attachment_sync(
+                        Holder::Level,
+                        codec_ctx,
+                        false,
+                    ));
+                assert_eq!(delta.len(), 1);
+                assert_eq!(
+                    delta[0].value.as_ref().and_then(|c| c.get_str("n")),
+                    Some(&Tag::Int(7))
+                );
+                assert_eq!(
+                    delta[0].value.as_ref().and_then(|c| c.get_str("init")),
+                    Some(&Tag::Byte(0))
+                );
+                assert_eq!(
+                    *SYNC_EVENTS.lock().unwrap(),
+                    vec![(false, true, true, true)]
+                );
 
-            // 7. Literal pre-#5085 on-disk attachment envelope decodes via `CodecContext`.
-            let pre_5085_nbt = Compound::from([(
-                "codec_e2e".into(),
-                Tag::Compound(Compound::from([(
-                    "reg_data".into(),
+                // 7. Literal pre-#5085 on-disk attachment envelope decodes via `CodecContext`.
+                let pre_5085_nbt = Compound::from([(
+                    "codec_e2e".into(),
                     Tag::Compound(Compound::from([(
-                        "value".into(),
-                        Tag::Compound(Compound::from([
-                            ("block".into(), Tag::String(STAIRS_STATE.into())),
-                            ("item".into(), Tag::String(DIAMOND_ID.into())),
-                            ("biome".into(), Tag::String(PLAINS_ID.into())),
-                        ])),
+                        "reg_data".into(),
+                        Tag::Compound(Compound::from([(
+                            "value".into(),
+                            Tag::Compound(Compound::from([
+                                ("block".into(), Tag::String(STAIRS_STATE.into())),
+                                ("item".into(), Tag::String(DIAMOND_ID.into())),
+                                ("biome".into(), Tag::String(PLAINS_ID.into())),
+                            ])),
+                        )])),
                     )])),
-                )])),
-            )]);
-            let mut legacy_chunk = Chunk::empty(1, 0);
-            legacy_chunk.saved = Some(Arc::new(ChunkExtras {
-                attachments: Attachments::from_nbt(pre_5085_nbt),
-                ..Default::default()
-            }));
-            game.world.chunks.insert((1, 0), Arc::new(legacy_chunk));
-            assert_eq!(
-                keys.reg
-                    .get_existing(game, Holder::Chunk([1, 0]), |v| v.cloned()),
-                Ok(Some(expected)),
-                "pre-#5085 on-disk compound loads unchanged through CodecContext"
-            );
+                )]);
+                let mut legacy_chunk = Chunk::empty(1, 0);
+                legacy_chunk.saved = Some(Arc::new(ChunkExtras {
+                    attachments: Attachments::from_nbt(pre_5085_nbt),
+                    ..Default::default()
+                }));
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((1, 0), Arc::new(legacy_chunk));
+                assert_eq!(
+                    keys.reg.get_existing(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        Holder::Chunk([1, 0]),
+                        |v| v.cloned()
+                    ),
+                    Ok(Some(expected)),
+                    "pre-#5085 on-disk compound loads unchanged through CodecContext"
+                );
+            });
         });
     });
 }
@@ -590,101 +689,119 @@ mod client_decode_tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                let key = key_slot
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .expect("ClientCodecMod registered");
-                let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-                game.connect_local(pipe, "CodecClient").unwrap();
-                let spawn = sunrise_protocol::packets::play::SpawnInfo {
-                    dimension_type: 0,
-                    dimension: "minecraft:overworld".into(),
-                    seed: 0,
-                    game_type: 1,
-                    previous_game_type: None,
-                    debug: false,
-                    flat: true,
-                    last_death: None,
-                    portal_cooldown: 0,
-                    sea_level: 63,
-                };
-                game.enter_remote_dimension(
-                    &spawn,
-                    RemoteDimensionEntry::Login,
-                    sunrise_client_render::level_loading::Reason::Other,
-                );
-                {
-                    let remote = game.client.remote.as_mut().unwrap();
-                    remote.logged_in = true;
-                    Arc::make_mut(&mut remote.registries).add(RegistryData {
-                        registry: BIOME_REG.into(),
-                        entries: vec![RegistryEntry {
-                            id: PLAINS_ID.into(),
-                            data: None,
-                        }],
-                    });
-                }
-
-                game.remote_attachment_sync(Message {
-                    holder: Holder::Level,
-                    replace: true,
-                    changes: vec![AttachmentSync {
-                        namespace: "codec_client".into(),
-                        name: "synced".into(),
-                        value: Some(Compound::from([
-                            ("block".into(), Tag::String(STAIRS_STATE.into())),
-                            ("item".into(), Tag::String(DIAMOND_ID.into())),
-                            ("biome".into(), Tag::String(PLAINS_ID.into())),
-                        ])),
-                    }],
-                });
-
-                let expected = {
-                    let host: &dyn Host = game;
-                    RegData {
-                        block: Some(host.block_state_id(STAIRS_STATE).expect("oak stairs")),
-                        item: Some(
-                            host.item_key(&Identifier::parse(DIAMOND_ID).unwrap())
-                                .expect("diamond"),
-                        ),
-                        biome_ok: true,
+                game.with_here(|game, lp| {
+                    let key = key_slot
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("ClientCodecMod registered");
+                    let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
+                    game.connect_local(lp, pipe, "CodecClient").unwrap();
+                    let spawn = sunrise_protocol::packets::play::SpawnInfo {
+                        dimension_type: 0,
+                        dimension: "minecraft:overworld".into(),
+                        seed: 0,
+                        game_type: 1,
+                        previous_game_type: None,
+                        debug: false,
+                        flat: true,
+                        last_death: None,
+                        portal_cooldown: 0,
+                        sea_level: 63,
+                    };
+                    game.enter_remote_dimension(
+                        lp,
+                        &spawn,
+                        RemoteDimensionEntry::Login,
+                        sunrise_client_render::level_loading::Reason::Other,
+                    );
+                    {
+                        let remote = game.client.remote.as_mut().unwrap();
+                        remote.logged_in = true;
+                        Arc::make_mut(&mut remote.registries).add(RegistryData {
+                            registry: BIOME_REG.into(),
+                            entries: vec![RegistryEntry {
+                                id: PLAINS_ID.into(),
+                                data: None,
+                            }],
+                        });
                     }
-                };
 
-                // 1. Direct query capture decodes with the client's `CodecContext`.
-                {
-                    let host: &dyn Host = game;
-                    let batch = AttachmentQueries::capture(host, &key).unwrap();
-                    let query = batch.query(&key).unwrap();
-                    let scope = host.attachment_read_scope().unwrap();
-                    let mut iter = query.iter();
-                    let rows: Vec<RegData> = std::iter::from_fn(|| iter.try_next().unwrap())
-                        .map(|row| row.with_value(scope, Clone::clone).unwrap())
-                        .collect();
-                    assert_eq!(rows, vec![expected.clone()]);
-                }
+                    game.remote_attachment_sync(
+                        lp,
+                        Message {
+                            holder: Holder::Level,
+                            replace: true,
+                            changes: vec![AttachmentSync {
+                                namespace: "codec_client".into(),
+                                name: "synced".into(),
+                                value: Some(Compound::from([
+                                    ("block".into(), Tag::String(STAIRS_STATE.into())),
+                                    ("item".into(), Tag::String(DIAMOND_ID.into())),
+                                    ("biome".into(), Tag::String(PLAINS_ID.into())),
+                                ])),
+                            }],
+                        },
+                    );
 
-                // 2. Deliver a fresh raw replica and prove direct `AttachmentKey::get_existing`
-                // on `ClientGame` also decodes using the client's `CodecContext`.
-                game.remote_attachment_sync(Message {
-                    holder: Holder::Level,
-                    replace: true,
-                    changes: vec![AttachmentSync {
-                        namespace: "codec_client".into(),
-                        name: "synced".into(),
-                        value: Some(Compound::from([
-                            ("block".into(), Tag::String(STAIRS_STATE.into())),
-                            ("item".into(), Tag::String(DIAMOND_ID.into())),
-                            ("biome".into(), Tag::String(PLAINS_ID.into())),
-                        ])),
-                    }],
+                    let expected = {
+                        let host: &dyn Host =
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp,
+                            };
+                        RegData {
+                            block: Some(host.block_state_id(STAIRS_STATE).expect("oak stairs")),
+                            item: Some(
+                                host.item_key(&Identifier::parse(DIAMOND_ID).unwrap())
+                                    .expect("diamond"),
+                            ),
+                            biome_ok: true,
+                        }
+                    };
+
+                    // 1. Direct query capture decodes with the client's `CodecContext`.
+                    {
+                        let host: &dyn Host =
+                            &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                g: game,
+                                lp: &*lp,
+                            };
+                        let batch = AttachmentQueries::capture(host, &key).unwrap();
+                        let query = batch.query(&key).unwrap();
+                        let scope = host.attachment_read_scope().unwrap();
+                        let mut iter = query.iter();
+                        let rows: Vec<RegData> = std::iter::from_fn(|| iter.try_next().unwrap())
+                            .map(|row| row.with_value(scope, Clone::clone).unwrap())
+                            .collect();
+                        assert_eq!(rows, vec![expected.clone()]);
+                    }
+
+                    // 2. Deliver a fresh raw replica and prove direct `AttachmentKey::get_existing`
+                    // on `ClientGame` also decodes using the client's `CodecContext`.
+                    game.remote_attachment_sync(
+                        lp,
+                        Message {
+                            holder: Holder::Level,
+                            replace: true,
+                            changes: vec![AttachmentSync {
+                                namespace: "codec_client".into(),
+                                name: "synced".into(),
+                                value: Some(Compound::from([
+                                    ("block".into(), Tag::String(STAIRS_STATE.into())),
+                                    ("item".into(), Tag::String(DIAMOND_ID.into())),
+                                    ("biome".into(), Tag::String(PLAINS_ID.into())),
+                                ])),
+                            }],
+                        },
+                    );
+                    let host: &mut dyn Host =
+                        &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp };
+                    assert_eq!(
+                        key.get_existing(host, Holder::Level, |v| v.cloned()),
+                        Ok(Some(expected))
+                    );
                 });
-                let host: &mut dyn Host = game;
-                assert_eq!(
-                    key.get_existing(host, Holder::Level, |v| v.cloned()),
-                    Ok(Some(expected))
-                );
             });
         });
     }

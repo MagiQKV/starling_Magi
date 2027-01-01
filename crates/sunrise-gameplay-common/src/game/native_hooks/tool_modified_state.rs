@@ -9,6 +9,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     #[inline(always)]
     fn native_tool_modified_state(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         state: BlockStateId,
         stack: &ItemStack,
         tool: &ToolUse,
@@ -18,6 +19,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_tool_modified_state(
             self,
+            lp,
             state,
             stack,
             tool,

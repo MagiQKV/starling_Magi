@@ -15,7 +15,10 @@ impl ServerGame<'_> {
     /// Mod features answer `FeatureContext::biome` with the keys `biome_key` gives: publish the
     /// installed snapshot to every level's generation workers and to the live level's
     /// placements, as each data load installs it.
-    pub(in crate::game::server_side) fn share_biome_keys(&self) {
+    pub(in crate::game::server_side) fn share_biome_keys(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) {
         if !self.common.options.execution_role.is_logical_server() {
             return;
         }
@@ -25,13 +28,13 @@ impl ServerGame<'_> {
             .behaviours()
             .mod_biome_keys()
             .publish(keys.clone());
-        for terrain in self
-            .common
-            .end
-            .locator()
-            .iter()
-            .chain(self.server.levels.0.parked_terrains())
-        {
+        for terrain in lp.common.lv.end.locator().into_iter().chain(
+            self.server
+                .levels
+                .0
+                .iter_home()
+                .filter_map(|(_, l)| l.common.end.locator()),
+        ) {
             terrain.set_biome_keys(&keys);
         }
     }

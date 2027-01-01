@@ -1,9 +1,11 @@
 //! Dropped-item environmental damage, without a game or a server.
+use mod_api::EntityId;
 use std::{fs, path::Path, sync::Arc};
 use sunrise_client::{
     assets::Assets, blocks::BlockFacts, chunk::Chunk, entities::ItemEntity, world::World,
 };
 use sunrise_core::geometry::Vec3;
+use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
 pub fn main() -> sunrise_client::Result<()> {
     let args: Vec<_> = crate::args().collect();
@@ -64,42 +66,33 @@ pub fn main() -> sunrise_client::Result<()> {
                 .default_state(block)
                 .ok_or("missing cauldron")?,
         )?;
-        let mut item = ItemEntity {
-            size_answer: None,
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            random: sunrise_core::random::LegacyRandom::new(0),
-            rotation: [0.0; 2],
-            health: 5,
-            fire_ticks: 0,
-            stack: sunrise_client::item_data::parse_stack(f[1])?.ok_or("empty fixture stack")?,
-            thrower: None,
-            target: None,
-            core: sunrise_sim::entity_core::EntityCore::new(1, position, Vec3::ZERO),
-            previous: position,
-            ground: Default::default(),
-            age: 0,
-            synced_fire: false,
-            stack_revision: 0,
-            lifespan: ItemEntity::LIFETIME,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            no_gravity: true,
-            vertical_collision: false,
-        };
+        let stack = sunrise_client::item_data::parse_stack(f[1])?.ok_or("empty fixture stack")?;
+        let mut item = ItemEntity::new(stack, position, 0.0);
+        item.no_gravity = true;
+        let mut base = EntityBase::new(
+            EntityId::new(1).expect("a fixture item's id is not zero"),
+            mod_api::__private::entity_types::ITEM,
+            [0; 4],
+            position,
+            DEFAULT_MAX_AIR,
+        );
         output.push_str(f[0]);
         for _ in 0..2 {
             if item.health > 0 {
-                item.environment_tick(&world, &facts, &items, assets.registry, &can_hurt);
+                item.environment_tick(
+                    base.position(),
+                    &mut base.fire_ticks,
+                    &world,
+                    &facts,
+                    &items,
+                    assets.registry,
+                    &can_hurt,
+                );
             }
             output.push_str(&format!(
                 "\t{},{},{}",
                 item.health,
-                item.fire_ticks,
+                base.fire_ticks,
                 item.health <= 0
             ));
         }

@@ -7,18 +7,24 @@ use sunrise_sim::ticket_levels::ViewedTicket;
 
 impl ServerGame<'_> {
     /// The squares the areas in the level in place keep loaded and generated.
-    pub(in crate::game::server_side) fn viewed_extra(&self) -> Vec<((i32, i32), i32)> {
+    pub(in crate::game::server_side) fn viewed_extra(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Vec<((i32, i32), i32)> {
         self.server
             .lan
             .as_ref()
-            .map_or_else(Vec::new, |h| h.hub.viewed_extra(self.common.dim.id()))
+            .map_or_else(Vec::new, |h| h.hub.viewed_extra(lp.common.lv.dim().id()))
     }
 
     /// The areas' tickets in the level in place.
-    pub(in crate::game::server_side) fn viewed_tickets(&self) -> Vec<ViewedTicket> {
+    pub(in crate::game::server_side) fn viewed_tickets(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Vec<ViewedTicket> {
         self.server
             .lan
             .as_ref()
-            .map_or_else(Vec::new, |h| h.hub.viewed_tickets(self.common.dim.id()))
+            .map_or_else(Vec::new, |h| h.hub.viewed_tickets(lp.common.lv.dim().id()))
     }
 }

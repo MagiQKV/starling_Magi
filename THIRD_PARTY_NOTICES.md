@@ -561,9 +561,8 @@ is preserved.
 
 ## Intel's libm
 
-`crates/sunrise-core/src/jmath/intel_trig.rs` is a Rust translation of Intel's libm: `s_sin.S`, `s_cos.S` and
-`s_tan.S` from [bionic's `libm/x86_64`](https://android.googlesource.com/platform/bionic/+/refs/tags/android-9.0.0_r1/libm/x86_64/)
-(tag android-9.0.0_r1), the algorithms HotSpot runs for `Math.sin`, `Math.cos` and `Math.tan` on x86-64. Changes:
+`crates/sunrise-core/src/jmath/intel_trig.rs`, `crates/sunrise-core/src/jmath/hotspot_pow.rs`, and `crates/sunrise-core/src/jmath/hotspot_cbrt.rs` are Rust translations of Intel's libm: `s_sin.S`, `s_cos.S`, `s_tan.S`, `e_pow.S`, and `s_cbrt.S` from [bionic's `libm/x86_64`](https://android.googlesource.com/platform/bionic/+/refs/tags/android-9.0.0_r1/libm/x86_64/)
+(tag android-9.0.0_r1), the algorithms HotSpot runs for `Math.sin`, `Math.cos`, `Math.tan`, `Math.pow`, and `Math.cbrt` on x86-64. Changes:
 translated from x86-64 assembly to Rust, with the same floating-point operations in the same order (the packed SSE2
 ones through the `safe_arch` crate) and the tables as typed Rust arrays. The copyright line and license notice also
 head the file.

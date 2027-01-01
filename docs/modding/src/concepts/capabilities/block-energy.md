@@ -2,9 +2,11 @@
 
 Use `level.capability(host, &ENERGY, pos, side)` to look up a block's
 `EnergyHandler`. Transfer energy inside a transaction with
-`move_energy(host, &from, &to, max, tx)`. It returns `Result<u32, TransactionError<Overanswered>>`: the amount moved, an
-[overanswer](../capabilities.md#capability-answer-limits), or a refused savepoint. A partially accepted move is rolled back and
-retried with the accepted amount.
+`move_energy(host, from, to, max, tx)` using `EnergyEndpoint` (`&Capability<dyn EnergyHandler>`
+for provider attribution or a bare `&dyn EnergyHandler` whose writes are journaled under `tx`).
+It returns `Result<u32, TransactionError<Overanswered>>`: the amount moved, an
+[overanswer](../capabilities.md#capability-answer-limits), or a refused savepoint. A partially
+accepted move is rolled back and retried with the accepted amount.
 
 `ENERGY` corresponds to NeoForge's `Capabilities.Energy.BLOCK`. An `EnergyHandler`
 reports an amount and a capacity, without a resource identity. Its `insert` and

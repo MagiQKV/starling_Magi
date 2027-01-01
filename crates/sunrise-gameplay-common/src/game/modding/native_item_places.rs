@@ -22,6 +22,7 @@ pub mod tests {
     pub fn guest(conn: u32) -> Guest {
         let (tx, _rx) = mpsc::channel();
         let mut guest = Guest::new(
+            sunrise_sim::lan::TestSlab::new().alloc(),
             Joined {
                 conn,
                 uuid: u128::from(conn) + 122,

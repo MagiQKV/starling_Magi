@@ -190,6 +190,10 @@ pub trait Tags {
     fn key(&self, _id: &Identifier) -> Option<TagKey> {
         unimplemented!("Tags::key")
     }
+    #[doc = "The canonical identifier of `tag` (`TagKey.location()`). Remains valid across reloads and can be read without a tag snapshot, even when no tag is currently bound under it. Returns `None` if `tag` has no name."]
+    fn name(&self, tag: TagKey) -> Option<Identifier> {
+        with_tag_name(tag, |name| name.and_then(|id| Identifier::parse(id).ok()))
+    }
     /// Whether `item` is in the current item tag. An unknown tag is false;
     /// unavailable authoritative tags or item mappings answer None.
     fn is_in_tag(&self, _item: ItemKey, _tag: TagKey<ItemKey>) -> Option<bool> {
@@ -229,10 +233,18 @@ pub trait Tags {
     fn block_in_tag(&self, _block: BlockKey, _tag: TagKey<BlockKey>) -> Option<bool> {
         unimplemented!("Tags::block_in_tag")
     }
-    /// Whether `fluid` is in the current fluid tag (`FluidState.is(TagKey)`). An unknown tag
+    #[doc = "The names of the bound block tags that currently contain `block`, each once, in no specified order (`Holder.tags()` / NeoForge `DeferredHolder.tags()`). Reserved engine-generated `sunrise:class/*` tags are excluded (direct membership checks via `block_in_tag` still support them). `None` means the block key cannot be resolved, authoritative block tags are unavailable, or a complete result cannot be returned. A resolved block in no tag returns an empty list. This does not allocate tag keys; read it again on `tags_updated` instead of per tick."]
+    fn block_tags(&self, _block: BlockKey) -> Option<Vec<Identifier>> {
+        None
+    }
+    /// Whether `fluid` is in the current fluid tag (`FluidState::is(TagKey)`). An unknown tag
     /// is false; unavailable authoritative tags or fluid mappings answer None.
     fn fluid_in_tag(&self, _fluid: FluidKey, _tag: TagKey<FluidKey>) -> Option<bool> {
         unimplemented!("Tags::fluid_in_tag")
+    }
+    #[doc = "The names of the bound fluid tags that currently contain `fluid`, each once, in no specified order (`Holder.tags()` / NeoForge `DeferredHolder.tags()`). `None` means the fluid key cannot be resolved, authoritative fluid tags are unavailable, or a complete result cannot be returned. A resolved fluid in no tag returns an empty list. This does not allocate tag keys; read it again on `tags_updated` instead of per tick."]
+    fn fluid_tags(&self, _fluid: FluidKey) -> Option<Vec<Identifier>> {
+        None
     }
     /// Read the current item tag in vanilla's order, including unrequested vanilla items.
     fn items(&self, _tag: TagKey<ItemKey>) -> TagMembers<ItemKey> {
@@ -396,5 +408,28 @@ mod tests {
 
         let untyped = static_key.untyped();
         assert_eq!(untyped, tag_key(&id).unwrap());
+    }
+
+    #[test]
+    fn tags_name_reads_static_and_dynamic_keys_without_snapshot_and_returns_none_for_unknown_slot()
+    {
+        struct NoSnapshotTags;
+        impl Tags for NoSnapshotTags {
+            fn key(&self, id: &Identifier) -> Option<TagKey> {
+                tag_key(id)
+            }
+        }
+
+        let tags: &dyn Tags = &NoSnapshotTags;
+        assert_eq!(
+            tags.name(crate::tags::c::items::INGOTS.untyped()),
+            Some(Identifier::parse("c:ingots").unwrap())
+        );
+
+        let unbound_id = Identifier::parse("test:unbound_tag_name_read").unwrap();
+        let dynamic = tags.key(&unbound_id).unwrap();
+        assert_eq!(tags.name(dynamic), Some(unbound_id));
+
+        assert_eq!(tags.name(TagKey::slot_unchecked(u32::MAX)), None);
     }
 }

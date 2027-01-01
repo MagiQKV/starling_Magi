@@ -59,14 +59,26 @@ impl GameLevel<'_> {
             BlockDropEntity::None | BlockDropEntity::Saved(_) => None,
         };
         let breaker = if breaker.is_some() {
-            self.api_level
-                .zip(self.native_player_entity)
-                .map(|(level, id)| mod_api::EntityRef::new(level.epoch(), id as u32))
+            self.acting_player_ref()
         } else {
             self.drop_entity
                 .filter(|_| self.drop_breaker_at == Some(pos))
         };
         (block_entity, breaker)
+    }
+
+    /// The acting player's exact current body, none unless level, entity id and incarnation are all known.
+    fn acting_player_ref(&self) -> Option<mod_api::EntityRef> {
+        let (level, id, incarnation) = (
+            self.api_level?,
+            self.native_player_entity?,
+            self.native_player_incarnation?,
+        );
+        Some(mod_api::EntityRef::new(
+            level.epoch(),
+            mod_api::EntityId::from_wire(id)?,
+            incarnation,
+        ))
     }
 }
 

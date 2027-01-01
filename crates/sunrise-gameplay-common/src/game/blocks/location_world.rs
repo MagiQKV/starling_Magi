@@ -3,7 +3,7 @@
 //! `/execute if predicate` evaluate against, built from the level's own
 //! field borrows (the behaviour holds the game's world mutably, so the
 //! game's view cannot be used).
-use crate::game::{advancements_common::TagSources, end_state::EndState};
+use crate::game::{advancements_common::TagSources, end_state::EndLevelState};
 use std::collections::{BTreeMap, HashMap};
 use sunrise_core::nbt::Tag;
 use sunrise_gameplay_common::{
@@ -22,22 +22,24 @@ use sunrise_world::{block_collision::BlockCollisionRegistry, registry::BlockRegi
 #[derive(Clone, Copy)]
 pub struct LocationRefs<'w> {
     pub dimension: &'static str,
-    pub end: &'w EndState,
+    pub end: &'w EndLevelState,
     pub tags: TagSources<'w>,
 }
 
 /// One block behaviour's level, read for a location predicate.
-pub(in crate::game) struct LevelLocation<'a> {
-    pub(in crate::game) world: &'a sunrise_level::world::World,
-    pub(in crate::game) registry: &'a BlockRegistry,
-    pub(in crate::game) facts: &'a BlockFacts,
-    pub(in crate::game) biomes: &'a Biomes,
-    pub(in crate::game) items: &'a Items,
-    pub(in crate::game) collision: &'a BlockCollisionRegistry<'a>,
-    pub(in crate::game) hoppers: &'a HashMap<Pos, HopperState>,
-    pub(in crate::game) raining: bool,
-    pub(in crate::game) thundering: bool,
-    pub(in crate::game) refs: LocationRefs<'a>,
+pub struct LevelLocation<'a> {
+    pub world: &'a sunrise_level::world::World,
+    pub registry: &'a BlockRegistry,
+    pub facts: &'a BlockFacts,
+    pub biomes: &'a Biomes,
+    /// `BiomeManager`'s zoom of this level, for `LevelReader.getBiome`.
+    pub biome_zoom: sunrise_core::biome::BiomeZoom,
+    pub items: &'a Items,
+    pub collision: &'a BlockCollisionRegistry<'a>,
+    pub hoppers: &'a HashMap<Pos, HopperState>,
+    pub raining: bool,
+    pub thundering: bool,
+    pub refs: LocationRefs<'a>,
 }
 
 impl sunrise_sim::beehive::SmokeLevel for LevelLocation<'_> {
@@ -66,6 +68,11 @@ impl sunrise_sim::beehive::SmokeLevel for LevelLocation<'_> {
 }
 
 impl World for LevelLocation<'_> {
+    fn block_entity_components(&self, pos: [i32; 3], saved: &Tag) -> sunrise_core::nbt::Compound {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        let collected = super::block_items::mod_collected(saved, state);
+        sunrise_sim::block_entity_item::collected_components_with_hooks(saved, collected.as_ref())
+    }
     fn is_loaded(&self, [x, y, z]: [i32; 3]) -> bool {
         self.world.is_loaded_at(x, y, z)
     }
@@ -77,9 +84,8 @@ impl World for LevelLocation<'_> {
     }
     fn biome(&self, p: [i32; 3]) -> String {
         self.world
-            .chunks
-            .get(&(p[0] >> 4, p[2] >> 4))
-            .map(|c| self.biomes.get(c.biome(p[0], p[1], p[2])).name.clone())
+            .biome_name_at_loaded_or(self.biome_zoom, self.biomes, p[0], p[1], p[2], false)
+            .map(str::to_owned)
             .unwrap_or_default()
     }
     fn structures(&self, p: [i32; 3]) -> Vec<String> {
@@ -159,23 +165,5 @@ impl World for LevelLocation<'_> {
     }
     fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
         self.refs.tags.contains(registry, tag, id)
-    }
-}
-
-impl crate::game::GameLevel<'_> {
-    /// This level as its location predicates and loot rolls read it.
-    pub(in crate::game) fn location_view(&self) -> LevelLocation<'_> {
-        LevelLocation {
-            world: &*self.world,
-            registry: self.registry,
-            facts: self.facts,
-            biomes: self.biomes,
-            items: self.items,
-            collision: self.collision,
-            hoppers: &*self.positions.hoppers,
-            raining: self.raining,
-            thundering: self.thundering,
-            refs: self.location,
-        }
     }
 }

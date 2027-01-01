@@ -11,14 +11,14 @@ use sunrise_core::geometry::Vec3;
 
 /// A fully ticking mob of that type, hovering so the empty test world's floor
 /// (there is none) cannot matter.
-fn mob(types: &crate::mobs::MobTypes, name: &str) -> Mob {
-    let mut m = Mob::new(
+fn mob(types: &crate::mobs::MobTypes, name: &str) -> crate::mobs::TestMob {
+    let mut m = crate::mobs::TestMob::new(
         1,
         Arc::new(types.types[name].clone()),
         Vec3::new(0.5, 64.0, 0.5),
         0.0,
     );
-    m.no_gravity = true;
+    m.synced.set_no_gravity(true);
     m
 }
 
@@ -30,8 +30,15 @@ fn no_action_times(types: &crate::mobs::MobTypes, w: &MobWorld<'_>, name: &str) 
     let mut events = Vec::new();
     let mut seen = Vec::with_capacity(201);
     for _ in 0..201 {
+        let old_pos = m.server_old().pos;
         assert!(
-            tick(&mut m, w, &mut test_level.level(), &mut events),
+            tick(
+                &mut m.turn(),
+                old_pos,
+                w,
+                &mut test_level.level(),
+                &mut events
+            ),
             "{name} went away"
         );
         seen.push(m.ai.no_action_time);
@@ -50,6 +57,11 @@ fn a_blaze_and_a_vex_keep_their_extra_no_action_time_in_the_dark() {
             side: crate::motion::dry_side(),
             variant_tables: None,
             daylight: false,
+            env: crate::mobs::world::MobEnv {
+                sky_darken: 11,
+                bees_stay_in_hive: false,
+                inputs: None,
+            },
             nearest_player: Some(Vec3::new(40.5, 64.0, 0.5)),
             ..w.clone()
         };
@@ -57,6 +69,11 @@ fn a_blaze_and_a_vex_keep_their_extra_no_action_time_in_the_dark() {
             side: crate::motion::dry_side(),
             variant_tables: None,
             daylight: true,
+            env: crate::mobs::world::MobEnv {
+                sky_darken: 0,
+                bees_stay_in_hive: false,
+                inputs: None,
+            },
             ..dark.clone()
         };
         assert!(dark.brightness(0, 65, 0) < 0.5, "the fixture is dark");

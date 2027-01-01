@@ -61,9 +61,9 @@ pub struct SculkPatchFeature {
     sensor: BlockStateId,
     water: BlockStateId,
     air: BlockStateId,
-    replaceable_world_gen: Arc<BTreeSet<BlockStateId>>,
-    replaceable: Arc<BTreeSet<BlockStateId>>,
-    inhibitors: Arc<BTreeSet<BlockStateId>>,
+    replaceable_world_gen: Arc<BTreeSet<BlockStateId>>, // LOOKUP
+    replaceable: Arc<BTreeSet<BlockStateId>>,           // LOOKUP
+    inhibitors: Arc<BTreeSet<BlockStateId>>,            // LOOKUP
     blocks: Arc<TreeBlocks>,
 }
 impl SculkPatchFeature {

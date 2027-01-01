@@ -7,14 +7,51 @@ use std::{
     sync::{Arc, Once},
 };
 use sunrise_client::{advancements::Tree, crafting::Recipes};
+use sunrise_core::identifier::Identifier;
 use sunrise_items::{
     item_data, item_nbt,
     items::{ItemStack, Items},
 };
 use sunrise_world::{
-    loot::{LootData, PackOverlay},
+    loot::{
+        LootData, PackOverlay,
+        bind::{GenerationSources, LootRegistry},
+        default_generation,
+        kinds::RegistryKind,
+    },
     native_load_context::{DataLoadOrigin, LoadContext, LoadInputs},
+    rows::{RegistryRows, RowRegistry},
 };
+
+struct NoSources;
+impl RegistryRows for NoSources {
+    fn row(&self, _: RowRegistry, _: &Identifier) -> Option<u32> {
+        None
+    }
+    fn has_tag(&self, _: RowRegistry, _: &Identifier, _: u32) -> bool {
+        false
+    }
+}
+impl GenerationSources for NoSources {
+    fn rows(&self) -> &dyn RegistryRows {
+        self
+    }
+    fn has_entry(&self, kind: RegistryKind, _: &Identifier) -> bool {
+        matches!(kind, RegistryKind::DataComponentType)
+    }
+    fn has_tag(&self, _: RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+    fn has_row_tag(&self, _: RowRegistry, _: &Identifier) -> bool {
+        false
+    }
+    fn has_param_set(&self, _: &Identifier) -> bool {
+        false
+    }
+    fn registered(&self) -> Option<&dyn LootRegistry> {
+        None
+    }
+}
 
 thread_local! { static MESSAGES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
 struct Capture;
@@ -197,7 +234,13 @@ fn loot_value_removal_and_exact_predicate_refuse_the_load_and_list_each() {
     std::fs::write(root.path().join("items.json"), "{}").unwrap();
     let defaults = sunrise_world::item_defaults::read(root.path()).unwrap();
     // RegistryDataLoader.logErrors: the load fails and lists every refused table.
-    let Err(error) = LootData::load(root.path(), &PackOverlay::NONE, &defaults) else {
+    let Err(error) = LootData::load(
+        root.path(),
+        &PackOverlay::NONE,
+        &defaults,
+        |_| {},
+        &NoSources,
+    ) else {
         panic!("a refused loot table loaded")
     };
     let error = error.to_string();
@@ -220,7 +263,14 @@ fn loot_value_removal_and_exact_predicate_refuse_the_load_and_list_each() {
         )
         .unwrap();
     }
-    let loot = LootData::load(root.path(), &PackOverlay::NONE, &defaults).unwrap();
+    let loot = LootData::load(
+        root.path(),
+        &PackOverlay::NONE,
+        &defaults,
+        |_| {},
+        &NoSources,
+    )
+    .unwrap();
     assert_eq!(loot.tables().len(), 1);
     assert!(loot.has_table("minecraft:z_good"));
 }
@@ -257,7 +307,7 @@ fn advancement_exact_values_fail_but_any_value_component_types_load() {
         &json!({"criteria":{"custom":{"trigger":"example:custom",
         "conditions":{"item":{"components":{"minecraft:creative_slot_lock":{}}}}}}}),
     );
-    let tree = Tree::load(&root.path().join("data"));
+    let tree = Tree::load(&root.path().join("data"), default_generation(), &NoSources);
     assert_eq!(tree.list.len(), 2);
     assert!(tree.by_id.contains_key("minecraft:z_good"));
     assert!(tree.by_id.contains_key("minecraft:zz_native"));
@@ -395,7 +445,15 @@ fn persistent_nbt_and_component_syntax_refuse_transients_without_rejecting_runti
 #[test]
 fn named_modifier_and_predicate_files_refuse_the_load_before_loot_execution() {
     let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("items.json"), "{}").unwrap();
+    std::fs::write(
+        root.path().join("items.json"),
+        json!({
+            "minecraft:stick": {"minecraft:max_stack_size": 64},
+            "minecraft:stone": {"minecraft:max_stack_size": 64}
+        })
+        .to_string(),
+    )
+    .unwrap();
     write(
         root.path(),
         "item_modifier",
@@ -439,7 +497,13 @@ fn named_modifier_and_predicate_files_refuse_the_load_before_loot_execution() {
         "pools":[{"rolls":1,"condition":"minecraft:good_predicate","entries":[{"type":"minecraft:item","name":"minecraft:stone"}]}]}),
     );
     let defaults = sunrise_world::item_defaults::read(root.path()).unwrap();
-    let Err(error) = LootData::load(root.path(), &PackOverlay::NONE, &defaults) else {
+    let Err(error) = LootData::load(
+        root.path(),
+        &PackOverlay::NONE,
+        &defaults,
+        |_| {},
+        &NoSources,
+    ) else {
         panic!("refused modifiers and predicates loaded")
     };
     let error = error.to_string();
@@ -474,9 +538,93 @@ fn named_modifier_and_predicate_files_refuse_the_load_before_loot_execution() {
         )
         .unwrap();
     }
-    let loot = LootData::load(root.path(), &PackOverlay::NONE, &defaults).unwrap();
+    use sunrise_game_data::tags::{RegistrySource, TagGeneration, TagSources};
+    use sunrise_items::loot_caps::{ItemCaps, ItemRegistries};
+    use sunrise_world::{
+        loot::{
+            access::{ClockLayout, ClockValues, LootFacts, LootOps, LootStreams, ParamSet},
+            eval,
+        },
+        proof::k_p1::{ProofEffects, ProofReads},
+    };
+    struct StoneRows(TagGeneration);
+    impl GenerationSources for StoneRows {
+        fn rows(&self) -> &dyn RegistryRows {
+            &self.0
+        }
+        fn has_entry(&self, _: RegistryKind, _: &Identifier) -> bool {
+            false
+        }
+        fn has_tag(&self, _: RegistryKind, _: &Identifier) -> bool {
+            false
+        }
+        fn has_row_tag(&self, _: RowRegistry, _: &Identifier) -> bool {
+            false
+        }
+        fn has_param_set(&self, _: &Identifier) -> bool {
+            false
+        }
+        fn registered(&self) -> Option<&dyn LootRegistry> {
+            None
+        }
+    }
+    let sources = TagSources {
+        item: RegistrySource {
+            ids: vec![Identifier::parse("minecraft:stone").unwrap()],
+            tags: Vec::new(),
+        },
+        ..Default::default()
+    };
+    let rows = StoneRows(TagGeneration::bind_with_rows(
+        [(RowRegistry::ITEM, "minecraft:stone", 0)],
+        &sources,
+    ));
+    let loot = LootData::load(root.path(), &PackOverlay::NONE, &defaults, |_| {}, &rows).unwrap();
+    let table = loot
+        .table_id(&Identifier::parse("minecraft:modifier_good").unwrap())
+        .unwrap();
+    let catalog_root = tempfile::tempdir().unwrap();
+    let catalog = Items::catalog(catalog_root.path(), &PackOverlay::NONE, &defaults).unwrap();
+    let registries = ItemRegistries::bind(&rows.0);
+    let caps = ItemCaps::new(&catalog, &registries);
+    let layout = ClockLayout::builtin();
+    let totals: Arc<[i64]> = layout.ids().map(|_| 0).collect();
+    let reads = ProofReads::new(ClockValues::new(layout, totals).unwrap());
+    let facts = LootFacts {
+        set: ParamSet::default(),
+        origin: None,
+        this: None,
+        interacting: None,
+        target: None,
+        attacker: None,
+        direct_attacker: None,
+        last_damage_player: None,
+        damage: None,
+        tool: None,
+        tool_extra: None,
+        explosion_radius: None,
+        block: None,
+        enchantment_level: None,
+        enchantment_active: None,
+        container: None,
+        luck: 0.0,
+    };
+    let mut effects = ProofEffects::default();
     let mut random = sunrise_core::random::LegacyRandom::new(0);
-    let good_modifier = loot.roll_split("minecraft:modifier_good", &mut random);
+    let good_modifier = eval::roll_root(
+        loot.generation(),
+        table,
+        LootStreams::Given(&mut random),
+        LootOps {
+            facts: &facts,
+            reads: &reads,
+            items: &caps,
+            dynamic: None,
+            effects: &mut effects,
+        },
+    )
+    .unwrap()
+    .stacks;
     assert_eq!(good_modifier.len(), 1);
     assert_eq!(good_modifier[0].count, 3);
 }
@@ -560,7 +708,7 @@ fn command_datastore_filters_winning_files_without_lower_pack_fallback() {
     let store = DataStore::load(&DataPacks::new(&[&low, &high]));
     let files: Vec<_> = store.files.into_iter().collect();
     let overlay = sunrise_world::loot::PackOverlay::new(&files);
-    let err = match sunrise_world::loot::LootData::load(&empty_root, &overlay, &defaults) {
+    let err = match LootData::load(&empty_root, &overlay, &defaults, |_| {}, &NoSources) {
         Ok(_) => panic!("expected refused transient components to fail LootData::load"),
         Err(err) => err.to_string(),
     };
@@ -645,7 +793,13 @@ fn an_unknown_loot_function_type_refuses_the_load_naming_the_file() {
         &json!({"modifier":{"type":"minecraft:no_such_function"},"pools":[]}),
     );
     let defaults = sunrise_world::item_defaults::read(root.path()).unwrap();
-    let Err(error) = LootData::load(root.path(), &PackOverlay::NONE, &defaults) else {
+    let Err(error) = LootData::load(
+        root.path(),
+        &PackOverlay::NONE,
+        &defaults,
+        |_| {},
+        &NoSources,
+    ) else {
         panic!("an unknown loot function type loaded")
     };
     assert!(error.to_string().contains("minecraft:bad"), "{error}");
@@ -659,7 +813,7 @@ fn an_advancement_requiring_a_missing_criterion_is_refused() {
         "ghost",
         &json!({"criteria":{"a":{"trigger":"minecraft:tick"}},"requirements":[["ghost"]]}),
     );
-    let tree = Tree::load(&root.path().join("data"));
+    let tree = Tree::load(&root.path().join("data"), default_generation(), &NoSources);
     assert!(tree.list.is_empty());
     assert_eq!(tree.refused.len(), 1, "{:?}", tree.refused);
     assert!(tree.refused[0].contains("minecraft:ghost"));

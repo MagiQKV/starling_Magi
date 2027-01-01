@@ -1,6 +1,9 @@
 //! Shared Java Identifier dependency order for tag loading.
-use std::collections::{HashMap, HashSet};
-use sunrise_core::{identifier::Identifier, java_hash_map::JavaHashMap};
+use sunrise_core::{
+    fast_hash::{FxHashMap, FxHashSet},
+    identifier::Identifier,
+    java_hash_map::JavaHashMap,
+};
 
 /// Admit all required edges first, then optional edges, in the order of the
 /// dependency map. A dropped edge is not removed from the actual tag entries.
@@ -8,22 +11,20 @@ pub(crate) fn dependency_order<'a, D: Iterator<Item = (&'a str, bool)>>(
     names: impl IntoIterator<Item = &'a str>,
     dependencies: impl Fn(&str) -> D,
 ) -> Vec<&'a str> {
-    // The resource loader builds one map with computeIfAbsent. The sorter
-    // inserts its entries, in their iteration order, into a fresh map with put.
-    let mut builders = JavaHashMap::default();
+    let mut builders = JavaHashMap::default(); // ORDER: TagLoader.load builders
     for name in names {
         if let Ok(id) = Identifier::parse(name) {
             builders.compute_if_absent(id, || name);
         }
     }
-    let mut contents = JavaHashMap::default();
+    let mut contents = JavaHashMap::default(); // ORDER: DependencySorter.contents
     for (id, name) in builders {
         contents.put(id, name);
     }
     // The HashMultimap uses a HashSet sized for two values for each parent.
-    let mut edges: HashMap<&str, JavaHashMap<Identifier, &str>> = HashMap::new();
+    let mut edges: FxHashMap<&str, JavaHashMap<Identifier, &str>> = FxHashMap::default(); // ORDER: DependencySorter.directDependencies
     let mut pending = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default(); // LOOKUP
     for mandatory in [true, false] {
         for (_, &name) in contents.entries() {
             for (id, required) in dependencies(name) {
@@ -64,7 +65,7 @@ pub(crate) fn dependency_order<'a, D: Iterator<Item = (&'a str, bool)>>(
         }
     }
 
-    let mut visited = HashSet::new();
+    let mut visited = FxHashSet::default(); // LOOKUP
     let mut sorted = Vec::new();
     let mut stack = Vec::new();
     for (_, &name) in contents.entries() {

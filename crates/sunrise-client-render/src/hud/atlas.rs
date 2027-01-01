@@ -114,6 +114,19 @@ pub struct HudAtlas {
     pub material_maps: std::sync::Arc<[Option<crate::paged_maps::PagedMap>; 2]>,
     /// The white texel flat fills sample (also `hud_kit::shapes`).
     pub(crate) white: Rect,
+    /// The world fluids' camera looks this load read, their overlays packed here
+    /// (`fluid_models::overlay_sprite`): published with the atlas, so a frame never reads a
+    /// look whose overlay another atlas holds.
+    pub fluid_cameras: Arc<crate::fluid_models::FluidCameras>,
+    /// The camera looks this atlas was built from, as its load passed them in: a rebuild of
+    /// the same load (`UiResources::stitch_for_device`) passes these again, never the looks a
+    /// later load has read since.
+    pub fluid_camera_looks: Arc<
+        [(
+            sunrise_world::fluid::ModFluid,
+            crate::fluid_models::FluidCamera,
+        )],
+    >,
 }
 /// The CPU image and animations of one registered atlas, kept across renderer rebuilds.
 #[derive(Clone)]
@@ -324,6 +337,11 @@ pub(crate) fn write_dump_png(
 }
 
 impl HudAtlas {
+    /// The UV coordinate of the atlas's white pixel sampled by solid quads (`HudBatch::fill`).
+    pub fn white_uv(&self) -> [f32; 2] {
+        let w = self.white;
+        [(w.u0 + w.u1) / 2.0, (w.v0 + w.v1) / 2.0]
+    }
     /// Builds the `HudRenderer::sprite_animations` entries from packed animations and placements.
     pub fn renderer_animations(
         &self,
@@ -447,6 +465,8 @@ impl HudAtlas {
             blinks: self.blinks.clone(),
             material_maps: self.material_maps.clone(),
             white: self.white,
+            fluid_cameras: self.fluid_cameras.clone(),
+            fluid_camera_looks: self.fluid_camera_looks.clone(),
         }
     }
     /// The sprite of the GUI id `id` (`minecraft:` dropped) that is there, with its scaling: the GUI list's own (a removed or failed entry ends the search); else, where
@@ -588,25 +608,38 @@ impl HudAtlas {
     }
     /// [`Self::build`] bounded by the GPU's `max_texture_dimension_2d` limit.
     pub fn build_with_limit(root: &ResourceSource, max_atlas_size: u32) -> Result<Self> {
-        Self::build_over_and_limit(root, root, root, max_atlas_size)
+        Self::build_over_and_limit(root, root, root, max_atlas_size, &[])
     }
     /// The atlas of a resource root that layers packs over `defaults` (the
     /// game's own resources), whose textures give the sprites' GUI sizes.
     pub fn build_over(root: &ResourceSource, defaults: &ResourceSource) -> Result<Self> {
-        Self::build_over_and_limit(root, defaults, defaults, MAX_ATLAS_SIZE)
+        Self::build_over_and_limit(root, defaults, defaults, MAX_ATLAS_SIZE, &[])
     }
     /// [`Self::build_over`] bounded by the renderer device's actual
     /// `max_texture_dimension_2d` limit (`TextureAtlas.maxSupportedTextureSize` in vanilla 26.3).
     /// `game` is the game's own resources, without the packs: a
     /// pack's core shader (text, block outline, sky, stars, lightmap) is one that differs from
-    /// the game's, so a `root` given as its own `game` loads none.
+    /// the game's, so a `root` given as its own `game` loads none. `fluid_cameras` are the
+    /// world fluids' camera looks of the same load (`fluid_models::camera_looks`): their
+    /// overlays pack here, and the atlas publishes them resolved ([`Self::fluid_cameras`]).
     pub fn build_over_and_limit(
         root: &ResourceSource,
         defaults: &ResourceSource,
         game: &ResourceSource,
         max_atlas_size: u32,
+        fluid_cameras: &[(
+            sunrise_world::fluid::ModFluid,
+            crate::fluid_models::FluidCamera,
+        )],
     ) -> Result<Self> {
-        let mut atlas = Self::pack(root, defaults, WALKED_TEXTURE_FOLDERS, true, max_atlas_size)?;
+        let mut atlas = Self::pack(
+            root,
+            defaults,
+            WALKED_TEXTURE_FOLDERS,
+            true,
+            max_atlas_size,
+            fluid_cameras,
+        )?;
         pack_text::load_shaders(&mut atlas, root, game)?;
         atlas.sprite_modifiers = std::sync::Arc::new(sprite_modifiers::SpriteModifiers::read(
             root,
@@ -705,6 +738,8 @@ impl HudAtlas {
             emissive: Arc::default(),
             blinks: Default::default(),
             white,
+            fluid_cameras: Default::default(),
+            fluid_camera_looks: Arc::new([]),
         })
     }
     /// The boot screen's atlas, before any pack loads: the theme's run-time
@@ -789,6 +824,8 @@ impl HudAtlas {
             glint: (vec![0; 4], 1, 1),
             glint_armor: (vec![0; 4], 1, 1),
             white,
+            fluid_cameras: Default::default(),
+            fluid_camera_looks: Arc::new([]),
             text_shaders: Default::default(),
             lines_shader: None,
             lines_expressions: Vec::new(),

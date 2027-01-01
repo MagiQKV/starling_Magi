@@ -98,7 +98,7 @@ pub fn load_resources_for_role(
     )?;
     pack.additional_data = additional_data.into();
     drop(pack_step);
-    log::info!("load pack tables: {:.2}s", started.elapsed().as_secs_f32());
+    log::info!("load pack tables: {:.2}s", started.elapsed().as_secs_f32()); // java-string: log line
     progress.set(4);
     sunrise_game_data::lang::set(sunrise_game_data::lang::Language::load_default(
         &vanilla_root.to_path_buf(),

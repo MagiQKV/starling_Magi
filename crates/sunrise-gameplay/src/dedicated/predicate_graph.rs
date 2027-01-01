@@ -112,7 +112,7 @@ fn references(condition: &Value, out: &mut Vec<String>, tags: &mut Vec<String>) 
 
 /// Follows `condition`'s holders from `path`; `stack` holds the predicates being validated.
 fn walk<'v>(
-    predicates: &'v BTreeMap<String, Value>,
+    predicates: &'v BTreeMap<String, Value>, // LOOKUP
     condition: &'v Value,
     path: &str,
     stack: &mut Vec<&'v str>,
@@ -150,26 +150,28 @@ fn walk<'v>(
 /// predicate tag: missing references first, then missing tags, as the registry freezes before
 /// anything is validated, then recursive references.
 pub fn check(
-    predicates: &BTreeMap<String, Value>,
+    predicates: &BTreeMap<String, Value>, // LOOKUP
     has_tag: impl Fn(&str) -> bool,
 ) -> Result<(), GraphError> {
     let mut referenced = Vec::new();
     let mut tags = Vec::new();
+    // ORDER-FREE: sorted keys
     for condition in predicates.values() {
         references(condition, &mut referenced, &mut tags);
     }
-    let unbound: BTreeSet<String> = referenced
+    let unbound: BTreeSet<String> = referenced // LOOKUP
         .into_iter()
         .filter(|id| !predicates.contains_key(id))
         .collect();
     if !unbound.is_empty() {
         return Err(GraphError::Unbound(unbound));
     }
-    let unbound: BTreeSet<String> = tags.into_iter().filter(|id| !has_tag(id)).collect();
+    let unbound: BTreeSet<String> = tags.into_iter().filter(|id| !has_tag(id)).collect(); // LOOKUP
     if !unbound.is_empty() {
         return Err(GraphError::UnboundTags(unbound));
     }
     let mut found = Vec::new();
+    // ORDER-FREE: sorted keys
     for (id, condition) in predicates {
         let mut stack = vec![id.as_str()];
         walk(

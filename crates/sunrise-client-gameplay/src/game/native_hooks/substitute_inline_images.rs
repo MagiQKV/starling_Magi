@@ -22,7 +22,7 @@ pub fn substitute(
         if !span.text.is_empty() && span.style.inline_object.is_none() {
             ask(&span.text, &mut images);
         }
-        let mut accepted: BTreeMap<usize, (usize, String, Found)> = BTreeMap::new();
+        let mut accepted: BTreeMap<usize, (usize, String, Found)> = BTreeMap::new(); // LOOKUP
         for entry in images.drain(..) {
             let answer = entry.answer;
             let (start, end) = (answer.start as usize, answer.end as usize);
@@ -54,6 +54,7 @@ pub fn substitute(
         }
         let spans = replacement.get_or_insert_with(|| text.spans[..i].to_vec());
         let mut from = 0;
+        // ORDER-FREE: sorted keys
         for (start, (end, sprite, found)) in accepted {
             if from < start {
                 spans.push(span.with_text(&span.text[from..start]));
@@ -86,13 +87,18 @@ pub fn substitute(
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
     /// Chat, screens and signs all name a dynamic texture or an atlas sprite by the same rule.
-    pub(in crate::game) fn substitute_inline_images(&self, text: &Text) -> Option<Text> {
+    pub(in crate::game) fn substitute_inline_images(
+        &self,
+        lp: &crate::game::ClientTurn,
+        text: &Text,
+    ) -> Option<Text> {
         substitute(
             &self.client.gui.atlas,
             &self.client.dynamic_textures,
             text,
             |run, images| {
                 self.native_substitute_inline_images(
+                    lp,
                     mod_api::__private::SubstituteInlineImagesCall { run, images },
                 );
             },
@@ -102,9 +108,10 @@ impl crate::game::ClientGame<'_> {
     /// Ask client mods for replacement atlas images before laying out this text run.
     pub(in crate::game) fn native_substitute_inline_images(
         &self,
+        lp: &crate::game::ClientTurn,
         call: mod_api::__private::SubstituteInlineImagesCall<'_>,
     ) {
-        self.fire_substitute_inline_images(call);
+        self.fire_substitute_inline_images(lp, call);
     }
 }
 
@@ -220,7 +227,9 @@ pub(in crate::game) mod tests {
         let mut dynamic = DynamicTextures::default();
         dynamic.bind(1, 128);
         let id = Identifier::parse("demo:star").unwrap();
-        dynamic.create("demo", &id, [2, 2], 1, &[0; 16]).unwrap();
+        dynamic
+            .create("demo", &id, [2, 2], 1, &[0; 16], |_| Ok(()))
+            .unwrap();
         let (handle, size) = dynamic.get(&id).unwrap();
         let source = Text::literal("é:ok: !");
         let mods = vec![ModEntry::new(

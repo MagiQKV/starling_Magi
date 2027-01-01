@@ -1,0 +1,2 @@
+# Remote client wolf and cat collar-dye prediction (#6908).
+sunrise-client cut_layout::game::remote_mob_use_tests::remote_wolf_and_cat_collar_prediction_passes_to_offhand lib daily resources

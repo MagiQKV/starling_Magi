@@ -17,44 +17,69 @@ fn a_guest_crafting_take_teaches_the_recipe_and_counts_what_it_asked_for() {
     let mut resources = None;
     let mut fixture = crate::game::game_tests::tests::server_game(&mut resources);
     let game = fixture.game_mut();
-    let _rx = crate::game::server_side::lan::world_spawn_sync_tests::host_for(game);
-    let host = game.server.lan.as_mut().expect("a LAN host");
-    let conn = host.hub.guests[0].conn;
-    assert!(
-        !host.hub.guests[0].recipe_book.knows(PLANKS),
-        "the book starts without planks"
-    );
-    host.hub.guests.update(0, |g| {
-        g.craft_grid[0] = Some(ItemStack::new("minecraft:oak_log", 1));
+    game.with_turn(|game, lp| {
+        let _rx = crate::game::server_side::lan::world_spawn_sync_tests::host_for(game, lp);
+        let host = game.server.lan.as_mut().expect("a LAN host");
+        let conn = host.hub.guests[0].conn;
+        assert!(
+            !game
+                .server
+                .players
+                .get(host.hub.guests[0].player)
+                .unwrap()
+                .server
+                .data
+                .recipe_book
+                .knows(PLANKS),
+            "the book starts without planks"
+        );
+        let key = host.hub.guests[0].player;
+        game.server.players.get_mut(key).unwrap().server.craft2[0] =
+            Some(ItemStack::new("minecraft:oak_log", 1));
+        game.lan_guest_packet(
+            lp,
+            conn,
+            Serverbound::ContainerClick(ContainerClick {
+                container: 0,
+                state: 0,
+                slot: 0,
+                button: 1,
+                input: input::PICKUP,
+                changed: Vec::new(),
+                carried: None,
+            }),
+        );
+        let host = game.server.lan.as_ref().expect("the host back");
+        let record = game.server.players.get(key).unwrap();
+        assert_eq!(
+            record.common.carried,
+            Some(ItemStack::new(PLANKS, 4)),
+            "the whole result"
+        );
+        assert!(
+            record.server.data.recipe_book.knows(PLANKS),
+            "the recipe is learned"
+        );
+        assert!(
+            record
+                .server
+                .data
+                .recipe_book
+                .to_be_displayed
+                .contains(PLANKS),
+            "the new recipe is highlighted"
+        );
+        assert!(
+            record.server.adv_unlocked.iter().any(|r| r == PLANKS),
+            "the client hears of it (the toast)"
+        );
+        let stats = &game
+            .server
+            .players
+            .by_conn(host, conn)
+            .expect("the guest")
+            .common
+            .stats;
+        assert_eq!(stats.get("crafted", PLANKS), 2, "removeCount: half of four");
     });
-    game.lan_guest_packet(
-        conn,
-        Serverbound::ContainerClick(ContainerClick {
-            container: 0,
-            state: 0,
-            slot: 0,
-            button: 1,
-            input: input::PICKUP,
-            changed: Vec::new(),
-            carried: None,
-        }),
-    );
-    let host = game.server.lan.as_ref().expect("the host back");
-    let guest = &host.hub.guests[0];
-    assert_eq!(
-        guest.carried,
-        Some(ItemStack::new(PLANKS, 4)),
-        "the whole result"
-    );
-    assert!(guest.recipe_book.knows(PLANKS), "the recipe is learned");
-    assert!(
-        guest.recipe_book.to_be_displayed.contains(PLANKS),
-        "the new recipe is highlighted"
-    );
-    assert!(
-        guest.recipes_unlocked.iter().any(|r| r == PLANKS),
-        "the client hears of it (the toast)"
-    );
-    let stats = &host.play.get(&conn).expect("the guest").stats;
-    assert_eq!(stats.get("crafted", PLANKS), 2, "removeCount: half of four");
 }

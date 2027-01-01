@@ -31,7 +31,7 @@ pub fn mb_signed(bytes: i64) -> f64 {
 /// Counts each section once however many columns (or worlds) share it.
 pub fn census(chunks: &[Arc<Chunk>]) -> (ColumnCensus, FxHashSet<*const Section>) {
     let mut census = ColumnCensus::default();
-    let mut seen = FxHashSet::default();
+    let mut seen = FxHashSet::default(); // LOOKUP
     for chunk in chunks {
         chunk.census(&mut census, &mut seen);
     }
@@ -79,7 +79,7 @@ impl Columns {
 /// Sections shared with `others` by address, and the heap bytes of one copy.
 pub fn shared<'a>(
     entries: impl IntoIterator<Item = &'a Arc<Section>>,
-    mut others: FxHashSet<*const Section>,
+    mut others: FxHashSet<*const Section>, // LOOKUP
 ) -> SharedSections {
     let (mut sections, mut bytes) = (0, 0);
     for section in entries {
@@ -437,13 +437,13 @@ pub struct PendingMemory {
 }
 
 pub trait MemoryCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
-    fn memory_report(&self) -> MemoryReport {
-        self.side_memory_report()
+    fn memory_report(&self, lp: &crate::game::Turn<Self::TurnSide>) -> MemoryReport {
+        self.side_memory_report(lp)
     }
 
     /// The report as JSON, for a manual control-socket request or a dedicated capture.
-    fn memory_value(&self) -> Value {
-        serde_json::to_value(self.memory_report()).unwrap_or(Value::Null)
+    fn memory_value(&self, lp: &crate::game::Turn<Self::TurnSide>) -> Value {
+        serde_json::to_value(self.memory_report(lp)).unwrap_or(Value::Null)
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> MemoryCommonGameExt1<'__sg> for G {}

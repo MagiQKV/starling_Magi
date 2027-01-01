@@ -83,39 +83,48 @@ where
 
 pub trait WeatherGameExt<'__sg>: crate::game::SideGame<'__sg> {
     /// The joined `ClientLevel`'s sea level, or the server level's generator setting.
-    fn weather_sea_level(&self) -> i32 {
+    fn weather_sea_level(&self, lp: &crate::game::Turn<Self::TurnSide>) -> i32 {
         self.side_state()
             .side_remote_sea_level()
-            .unwrap_or_else(|| self.dim.sea_level())
+            .unwrap_or_else(|| lp.common.lv.dim().sea_level())
     }
 
     /// `Level.isDarkOutside`.
-    fn dark_outside(&self) -> bool {
-        !self.dimension_type().has_fixed_time && self.sky_darken() >= 4
+    fn dark_outside(&self, lp: &crate::game::Turn<Self::TurnSide>) -> bool {
+        !self.dimension_type(lp).has_fixed_time && self.sky_darken(lp) >= 4
     }
 
-    fn can_have_weather(&self) -> bool {
-        self.world.shape.can_have_weather(self.dim == Dim::End)
+    fn can_have_weather(&self, lp: &crate::game::Turn<Self::TurnSide>) -> bool {
+        lp.common
+            .lv
+            .world
+            .shape
+            .can_have_weather(lp.common.lv.dim() == Dim::End)
     }
 
     /// The rain and thunder levels (`Level.getRainLevel`, `getThunderLevel`):
     /// the world's, where the level can have weather, else none.
-    fn weather_levels(&self, partial: f32) -> (f32, f32) {
-        if self.can_have_weather() {
-            self.world.weather.levels(partial)
+    fn weather_levels(&self, lp: &crate::game::Turn<Self::TurnSide>, partial: f32) -> (f32, f32) {
+        if self.can_have_weather(lp) {
+            lp.common.lv.world.weather.levels(partial)
         } else {
             (0.0, 0.0)
         }
     }
 
     /// `Level.getSkyDarken`: the same dimension, time and weather calculation used by gameplay.
-    fn sky_darken_in(&self, world: &World, dimension: Dim) -> i32 {
+    fn sky_darken_in(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        world: &World,
+        dimension: Dim,
+    ) -> i32 {
         // A client of a server has the environment its server's type made for the level it is
         // in; a parked level keeps the client's own for its dimension.
         let environment = match self
             .side_state()
             .side_remote_environment()
-            .filter(|_| dimension == self.dim)
+            .filter(|_| dimension == lp.common.lv.dim())
         {
             Some(own) => own,
             None => {
@@ -130,42 +139,42 @@ pub trait WeatherGameExt<'__sg>: crate::game::SideGame<'__sg> {
         let (rain, thunder) = crate::game::mod_api_host_common::weather_for_level(
             world.shape,
             dimension == Dim::End,
-            self.world.weather.levels(1.0),
+            lp.common.lv.world.weather.levels(1.0),
         );
         let clock = |name: &str| {
-            if dimension == self.dim
+            if dimension == lp.common.lv.dim()
                 && let Some(time) = self.side_state().side_remote_named_clock_time(name)
             {
                 time
             } else {
-                self.command_clock_time(name)
+                self.ui.clocks.total_by_name(name).unwrap_or(0)
             }
         };
         sunrise_level::environment::sky_darken_with_clock(environment, rain, thunder, &clock)
     }
 
-    fn sky_darken(&self) -> i32 {
-        if self.dim == Dim::Nether {
+    fn sky_darken(&self, lp: &crate::game::Turn<Self::TurnSide>) -> i32 {
+        if lp.common.lv.dim() == Dim::Nether {
             return 11;
         }
-        if self.dim == Dim::End {
+        if lp.common.lv.dim() == Dim::End {
             let clock = |name: &str| {
                 self.side_state()
                     .side_remote_named_clock_time(name)
-                    .unwrap_or_else(|| self.command_clock_time(name))
+                    .unwrap_or_else(|| self.ui.clocks.total_by_name(name).unwrap_or(0))
             };
             return sunrise_level::environment::sky_darken_with_clock(
-                self.dim_environment(),
+                self.dim_environment(lp),
                 0.0,
                 0.0,
                 &clock,
             );
         }
-        let (rain, thunder) = self.weather_levels(1.0);
+        let (rain, thunder) = self.weather_levels(lp, 1.0);
         // Sampled once per (dimension, time, weather): every mob asks each tick.
         let key = (
-            self.dim,
-            self.world.day_time,
+            lp.common.lv.dim(),
+            self.day_time(&lp.common.lv),
             rain.to_bits(),
             thunder.to_bits(),
         );
@@ -174,21 +183,21 @@ pub trait WeatherGameExt<'__sg>: crate::game::SideGame<'__sg> {
         {
             return darken;
         }
-        let darken = self.sky_darken_in(&self.world, self.dim);
+        let darken = self.sky_darken_in(lp, &lp.common.lv.world, lp.common.lv.dim());
         self.sky_darken_memo.set(Some((key, darken)));
         darken
     }
 
     /// `Level.isRainingAt`: `Level.precipitationAt`
     /// (`sunrise_world::level::weather::precipitation_at`) is rain.
-    fn raining_at(&self, p: BlockPos) -> bool {
+    fn raining_at(&self, lp: &crate::game::Turn<Self::TurnSide>, p: BlockPos) -> bool {
         let reads = GamePrecipitation {
-            world: &self.world,
+            world: &lp.common.lv.world,
             properties: &self.pack.assets.properties,
             biomes: || world_biomes!(self).as_ref(),
-            biome_zoom: || self.side_state().streaming_state().biome_zoom,
-            sea_level: || self.weather_sea_level(),
-            rain: || weather_flags(self.weather_levels(1.0)).0,
+            biome_zoom: || self.side_state().streaming_state(lp).biome_zoom,
+            sea_level: || self.weather_sea_level(lp),
+            rain: || weather_flags(self.weather_levels(lp, 1.0)).0,
         };
         sunrise_world::level::weather::precipitation_at(&reads, p)
             == sunrise_world::level::PrecipitationKind::Rain
@@ -196,9 +205,9 @@ pub trait WeatherGameExt<'__sg>: crate::game::SideGame<'__sg> {
 
     /// `getHeight(Heightmap.Types.MOTION_BLOCKING, x, z)`: one above the
     /// highest block in `blocks_motion_in_heightmap` or holding a fluid.
-    fn rain_height(&self, x: i32, z: i32) -> i32 {
+    fn rain_height(&self, lp: &crate::game::Turn<Self::TurnSide>, x: i32, z: i32) -> i32 {
         crate::game::weather_height::motion_blocking_height(
-            &self.world,
+            &lp.common.lv.world,
             &self.pack.assets.properties,
             x,
             z,

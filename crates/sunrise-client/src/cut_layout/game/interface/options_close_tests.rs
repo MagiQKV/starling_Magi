@@ -11,15 +11,17 @@ use sunrise_gameplay_common::game::Screen;
 #[ignore = "daily"]
 fn closing_options_opened_from_the_title_leaves_the_pointer_free() {
     crate::game::native_entity_refs::tests::with_client_game(|game| {
-        let saves = tempfile::tempdir().unwrap();
-        game.client.title.0 = Some(game.new_title(saves.path().to_path_buf()));
-        game.client.focused = true;
-        game.open_options(true);
-        game.client.agent_pointer = true;
-        game.leave_options();
-        assert_eq!(game.client.screen, Screen::Playing);
-        assert!(game.client.title.0.is_some());
-        assert!(game.client.agent_pointer, "the title is shown: no grab");
+        game.with_here(|game, lp| {
+            let saves = tempfile::tempdir().unwrap();
+            game.client.title.0 = Some(game.new_title(saves.path().to_path_buf()));
+            game.client.focused = true;
+            game.open_options(lp, true);
+            game.client.agent_pointer = true;
+            game.leave_options(lp);
+            assert_eq!(game.client.screen, Screen::Playing);
+            assert!(game.client.title.0.is_some());
+            assert!(game.client.agent_pointer, "the title is shown: no grab");
+        });
     });
 }
 
@@ -29,16 +31,18 @@ fn closing_options_opened_from_the_title_leaves_the_pointer_free() {
 #[ignore = "daily"]
 fn closing_title_options_into_a_world_entered_behind_them_grabs() {
     crate::game::native_entity_refs::tests::with_client_game(|game| {
-        game.client.title.0 = None;
-        game.client.focused = true;
-        game.open_options(true);
-        game.client.agent_pointer = true;
-        game.leave_options();
-        assert_eq!(game.client.screen, Screen::Playing);
-        assert!(
-            !game.client.agent_pointer,
-            "a world is shown: the pointer is grabbed"
-        );
+        game.with_here(|game, lp| {
+            game.client.title.0 = None;
+            game.client.focused = true;
+            game.open_options(lp, true);
+            game.client.agent_pointer = true;
+            game.leave_options(lp);
+            assert_eq!(game.client.screen, Screen::Playing);
+            assert!(
+                !game.client.agent_pointer,
+                "a world is shown: the pointer is grabbed"
+            );
+        });
     });
 }
 
@@ -48,15 +52,17 @@ fn closing_title_options_into_a_world_entered_behind_them_grabs() {
 #[ignore = "daily"]
 fn closing_pause_menu_options_leaves_the_pointer_free() {
     crate::game::native_entity_refs::tests::with_client_game(|game| {
-        game.client.title.0 = None;
-        game.client.focused = true;
-        game.open_options(false);
-        game.client.agent_pointer = true;
-        game.leave_options();
-        assert_eq!(game.client.screen, Screen::Paused);
-        assert!(
-            game.client.agent_pointer,
-            "the pause menu keeps the pointer free"
-        );
+        game.with_here(|game, lp| {
+            game.client.title.0 = None;
+            game.client.focused = true;
+            game.open_options(lp, false);
+            game.client.agent_pointer = true;
+            game.leave_options(lp);
+            assert_eq!(game.client.screen, Screen::Paused);
+            assert!(
+                game.client.agent_pointer,
+                "the pause menu keeps the pointer free"
+            );
+        });
     });
 }

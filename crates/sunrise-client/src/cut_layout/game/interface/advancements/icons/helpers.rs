@@ -44,19 +44,19 @@ pub fn assert_icon(batch: &HudBatch, x: f32, y: f32, foil: bool, damaged: bool) 
         let min_x = vertices
             .iter()
             .map(|v| v.pos[0])
-            .fold(f32::INFINITY, f32::min);
+            .fold(f32::INFINITY, f32::min); // java-math: test geometry
         let max_x = vertices
             .iter()
             .map(|v| v.pos[0])
-            .fold(f32::NEG_INFINITY, f32::max);
+            .fold(f32::NEG_INFINITY, f32::max); // java-math: test geometry
         let min_y = vertices
             .iter()
             .map(|v| v.pos[1])
-            .fold(f32::INFINITY, f32::min);
+            .fold(f32::INFINITY, f32::min); // java-math: test geometry
         let max_y = vertices
             .iter()
             .map(|v| v.pos[1])
-            .fold(f32::NEG_INFINITY, f32::max);
+            .fold(f32::NEG_INFINITY, f32::max); // java-math: test geometry
         [min_x, min_y, max_x, max_y] == [x + 2.0, y + 13.0, x + 13.0, y + 14.0]
     });
     assert_eq!(bar, damaged, "damage decoration at ({x}, {y})");

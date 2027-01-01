@@ -12,6 +12,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// The first answer replaces the shared player swim predicate at this call site.
     fn native_can_start_swimming(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         player: PlayerRef,
         side: LogicalSide,
         check: mod_api::SwimmingCheck,
@@ -19,6 +20,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_can_start_swimming(
             self,
+            lp,
             player,
             side,
             check,
@@ -26,9 +28,13 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
         );
     }
 
-    fn ask_swim_entry(&self, step: Option<SwimEntry>) -> Option<(SwimEntry, bool)> {
+    fn ask_swim_entry(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        step: Option<SwimEntry>,
+    ) -> Option<(SwimEntry, bool)> {
         let step = step?;
-        self.side_ask_swim_eligibility(SwimmingCheck::Entry)
+        self.side_ask_swim_eligibility(lp, SwimmingCheck::Entry)
             .map(|answer| (step, answer))
     }
 }
@@ -41,11 +47,12 @@ pub trait SprintGameExt<'g>: crate::game::SideGame<'g> {
     /// its earlier checks pass. A sprint setter can precede a second query.
     fn player_sprint_tick(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         keys: sprint::Keys,
         window: i32,
         vehicle_sprint: Option<(bool, bool)>,
     ) -> sunrise_game_data::Result<()> {
-        let Some(player) = self.player.as_mut() else {
+        let Some(player) = lp.common.pl.player.as_mut() else {
             return Ok(());
         };
         if !mod_api::__private::listened(mod_api::HookId::CanStartSwimming) {
@@ -63,6 +70,7 @@ pub trait SprintGameExt<'g>: crate::game::SideGame<'g> {
             conditions.vehicle_can_sprint = can_sprint;
             conditions.vehicle_local = local;
         }
+        let turn = std::cell::RefCell::new(&mut *lp);
         let result = state.tick_with_context(
             keys,
             conditions,
@@ -71,21 +79,30 @@ pub trait SprintGameExt<'g>: crate::game::SideGame<'g> {
             |game, vanilla| {
                 // Only water has a swimmable fluid type in the current fluid table.
                 vanilla
-                    || (game
+                    || (turn
+                        .borrow()
+                        .common
+                        .pl
                         .player
                         .as_ref()
                         .is_some_and(|p| p.fluid_height(sunrise_sim::motion::WATER) > 0.0)
-                        && game.side_ask_swim_eligibility(SwimmingCheck::ShallowWater)
+                        && game
+                            .side_ask_swim_eligibility(*turn.borrow(), SwimmingCheck::ShallowWater)
                             == Some(false))
             },
-            |game, value| {
-                game.player
+            |_game, value| {
+                turn.borrow_mut()
+                    .common
+                    .pl
+                    .player
                     .as_mut()
                     .expect("sprint owns the player")
                     .set_sprinting(value)
             },
         );
-        self.player
+        lp.common
+            .pl
+            .player
             .as_mut()
             .expect("sprint owns the player")
             .sprint_input = state;

@@ -2,6 +2,7 @@
 //! content build puts in the root's `worldgen/biomes.json`) joins the biome table after the
 //! built-in ones and reaches a joining client with its data.
 use std::path::PathBuf;
+use sunrise_core::identifier::Identifier;
 use sunrise_level::{biome::Biomes, chunk::LevelShapes};
 use sunrise_sim::lan::data::{BIOME_REGISTRY, SyncData, client_biomes};
 
@@ -88,8 +89,43 @@ fn sync_of(root: &std::path::Path) -> SyncData {
             &server_load(),
         )
         .unwrap(),
+        items.loot_generation_arc(),
+        &NoSources,
     )
     .unwrap()
+}
+
+/// Sources with no rows or entries: a test pack that names no mod registry.
+struct NoSources;
+
+impl sunrise_world::rows::RegistryRows for NoSources {
+    fn row(&self, _: sunrise_world::rows::RowRegistry, _: &Identifier) -> Option<u32> {
+        None
+    }
+    fn has_tag(&self, _: sunrise_world::rows::RowRegistry, _: &Identifier, _: u32) -> bool {
+        false
+    }
+}
+
+impl sunrise_world::loot::bind::GenerationSources for NoSources {
+    fn rows(&self) -> &dyn sunrise_world::rows::RegistryRows {
+        self
+    }
+    fn has_entry(&self, _: sunrise_world::loot::kinds::RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+    fn has_tag(&self, _: sunrise_world::loot::kinds::RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+    fn has_row_tag(&self, _: sunrise_world::rows::RowRegistry, _: &Identifier) -> bool {
+        false
+    }
+    fn has_param_set(&self, _: &Identifier) -> bool {
+        false
+    }
+    fn registered(&self) -> Option<&dyn sunrise_world::loot::bind::LootRegistry> {
+        None
+    }
 }
 
 #[test]

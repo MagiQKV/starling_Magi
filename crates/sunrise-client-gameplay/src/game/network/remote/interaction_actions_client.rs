@@ -6,8 +6,13 @@ use sunrise_gameplay_common::game::remote::dry_level::DryLevelGameExt1 as _;
 impl crate::game::ClientGame<'_> {
     /// `Entity.isColliding(pos, state)` for the local player: the state's own
     /// collision shape, at the player's pose, against the player's box.
-    pub(in crate::game) fn block_meets_player(&self, pos: [i32; 3], state: BlockStateId) -> bool {
-        let Some(player) = self.common.player.as_ref() else {
+    pub(in crate::game) fn block_meets_player(
+        &self,
+        lp: &crate::game::ClientTurn,
+        pos: [i32; 3],
+        state: BlockStateId,
+    ) -> bool {
+        let Some(player) = lp.common.pl.player.as_ref() else {
             return false;
         };
         let entity = player.bounds();
@@ -22,7 +27,7 @@ impl crate::game::ClientGame<'_> {
             false,
         );
         let mut scene = sunrise_level::collisions::SceneCollisions {
-            world: &self.common.world,
+            world: &lp.common.lv.world,
             binding: self.common.collision,
             subject: None,
         };
@@ -41,19 +46,25 @@ impl crate::game::ClientGame<'_> {
     /// guide's look, as `block_takes_click`.
     pub fn block_swallows_click(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         hit: &super::super::Hit,
         held: Option<&ItemStack>,
     ) -> bool {
         matches!(
-            self.remote_block_reacts(hit, held, false).0,
+            self.remote_block_reacts(lp, hit, held, false).0,
             InteractionResult::Consume
         )
     }
     /// Whether a main-hand right click with `held` would end on the block hit, for the gameplay
     /// guide: what `remote_block_reacts` answers on its dry level, by the templates' rules alone,
     /// so looking asks no mod's placement or survival hook.
-    pub fn block_takes_click(&mut self, hit: &super::super::Hit, held: Option<&ItemStack>) -> bool {
-        self.remote_block_reacts(hit, held, false)
+    pub fn block_takes_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        hit: &super::super::Hit,
+        held: Option<&ItemStack>,
+    ) -> bool {
+        self.remote_block_reacts(lp, hit, held, false)
             .0
             .consumes_action()
     }
@@ -74,19 +85,20 @@ impl crate::game::ClientGame<'_> {
     ///   lets the golem out).
     pub(in crate::game::client_side) fn client_block_answer(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         hit: &sunrise_gameplay_common::game::Hit,
         held: Option<&ItemStack>,
     ) -> Option<InteractionResult> {
-        if self.vault_takes_click(hit.pos, held) {
+        if self.vault_takes_click(lp, hit.pos, held) {
             return Some(InteractionResult::Consume);
         }
-        let name = self.block_name(hit.pos);
+        let name = self.block_name(lp, hit.pos);
         match &*name {
             "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => {
                 // A client level only spawns the particles: the ore is not lit here,
                 // so the gate reads the level as it is.
                 let passes =
-                    self.redstone_ore_passes_to_placement(hit, held, self.remote_shift_down());
+                    self.redstone_ore_passes_to_placement(lp, hit, held, self.remote_shift_down());
                 Some(if passes {
                     InteractionResult::Pass
                 } else {
@@ -94,7 +106,7 @@ impl crate::game::ClientGame<'_> {
                 })
             }
             "minecraft:pumpkin" => held
-                .is_some_and(|s| self.stack_shears(s, ability::SHEARS_CARVE))
+                .is_some_and(|s| self.stack_shears(lp, s, ability::SHEARS_CARVE))
                 .then_some(InteractionResult::Success),
             "minecraft:copper_golem_statue" => held
                 .is_some_and(|s| self.item_in_tag("minecraft:axes", &s.item))
@@ -106,8 +118,12 @@ impl crate::game::ClientGame<'_> {
     /// crossbows, tridents, spyglasses, shields, eyes of ender, whose
     /// `getUseDuration` 0 never counts down to the end) or the server ends
     /// it (a mod's item): its use only counts ticks here.
-    pub(in crate::game::client_side) fn held_until_released(&self, stack: &ItemStack) -> bool {
-        if self.mod_use(stack) {
+    pub(in crate::game::client_side) fn held_until_released(
+        &self,
+        lp: &crate::game::ClientTurn,
+        stack: &ItemStack,
+    ) -> bool {
+        if self.mod_use(lp, stack) {
             return true;
         }
         matches!(
@@ -118,7 +134,7 @@ impl crate::game::ClientGame<'_> {
                 | "minecraft:spyglass"
                 | "minecraft:ender_eye"
         ) || sunrise_sim::spear_sim::Kinetic::of(&stack.item).is_some()
-            || self.blocks_attacks(stack).is_some()
+            || self.blocks_attacks(lp, stack).is_some()
             || self.patched_held_use(stack)
     }
     /// `Hud.onDisconnected`, from `Minecraft.disconnect` and `clearClientLevel`
@@ -138,32 +154,49 @@ impl crate::game::ClientGame<'_> {
     /// this window's copy trails the server's by the stepped interpolation and
     /// would rise into the rider's feet, which lets the rider fall through.
     /// Put the copy under the landing spot.
-    pub(in crate::game::client_side) fn place_ghast_under(&mut self, id: u32, spot: Vec3) {
-        let Some(m) = self
+    #[allow(dead_code)]
+    pub(in crate::game::client_side) fn place_ghast_under(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: u32,
+        spot: Vec3,
+    ) {
+        let Some(key) = self.client.replicas.key_by_wire_i32(id as i32) else {
+            return;
+        };
+        let Some(copy) = self
+            .client
+            .replica_store
+            .view()
+            .base(key)
+            .map(|base| base.position())
+        else {
+            return;
+        };
+        let Some(m) = lp
             .common
-            .entities
+            .lv
+            .bodies
             .mobs
-            .iter_mut()
-            .find(|m| m.core.id == id && m.species() == sunrise_sim::mobs::Species::HappyGhast)
+            .get_mut(key)
+            .filter(|m| m.species() == sunrise_sim::mobs::Species::HappyGhast)
         else {
             return;
         };
         let at = Vec3::new(spot.x, spot.y - f64::from(m.height()), spot.z);
         // Only a teleport that is that dismount: right above the ghast.
-        if (at.x - m.core.position.x).powi(2) + (at.z - m.core.position.z).powi(2) > 25.0
-            || (at.y - m.core.position.y).abs() > 5.0
-        {
+        if (at.x - copy.x).powi(2) + (at.z - copy.z).powi(2) > 25.0 || (at.y - copy.y).abs() > 5.0 {
             return;
         }
-        m.core.position = at;
-        m.previous = at;
-        if let Some(handler) = self
-            .client
-            .remote
-            .as_mut()
-            .and_then(|r| r.stepped.get_mut(&(id as i32)))
-        {
-            handler.cancel();
+        self.client
+            .replica_store
+            .edit()
+            .set_position(sunrise_sim::store::occupant::ClientOccupant(key), at);
+        if let Some(pose) = self.client.replicas.live_pose_mut(key) {
+            pose.old_pos = at;
+            if let Some(handler) = pose.stepped.as_mut() {
+                handler.cancel();
+            }
         }
     }
     /// MultiPlayerGameMode.useItemOn inside startPrediction, for a block item:
@@ -172,7 +205,13 @@ impl crate::game::ClientGame<'_> {
     /// than past them (the server would refuse it). Its place sound is the
     /// placer's own (`playSound(player, ...)`: the server sends it to the
     /// others only).
-    pub fn predict_place(&mut self, placed: &DryPlace, stack: &ItemStack, seq: i32) {
+    pub fn predict_place(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        placed: &DryPlace,
+        stack: &ItemStack,
+        seq: i32,
+    ) {
         let pos = placed.pos;
         let at = [pos.x, pos.y, pos.z];
         // The dry simulation puts the stack state in the primary write. The
@@ -180,42 +219,50 @@ impl crate::game::ClientGame<'_> {
         let Some((primary, rest)) = placed.changes.split_first() else {
             return;
         };
-        self.predict_blocks(std::slice::from_ref(primary), seq);
+        self.predict_blocks(lp, std::slice::from_ref(primary), seq);
         if placed.matches_candidate {
-            self.apply_predicted_item(at, stack);
+            self.apply_predicted_item(lp, at, stack);
         }
-        self.predict_blocks(rest, seq);
+        self.predict_blocks(lp, rest, seq);
         let state = placed.sound_state;
         if !self.common.res.facts().is_air(state) {
             let sound = self
-                .own_block_sound(at, state, mod_api::BlockSoundCause::Place)
+                .own_block_sound(lp, at, state, mod_api::BlockSoundCause::Place)
                 .for_placement(&stack.item);
-            self.play_client_local_sound(LevelSound {
-                name: sound.event.as_str(),
-                at: at.map(|n| f64::from(n) + 0.5),
-                volume: sound.volume,
-                pitch: sound.pitch,
-                source: mod_api::SoundSource::Blocks,
-                emitter: None,
-            });
+            self.play_client_local_sound(
+                lp,
+                LevelSound {
+                    name: sound.event.as_str(),
+                    at: at.map(|n| f64::from(n) + 0.5),
+                    volume: sound.volume,
+                    pitch: sound.pitch,
+                    source: mod_api::SoundSource::Blocks,
+                    emitter: None,
+                },
+            );
         }
     }
     /// `handleAnimate`: a player wakes up, or an entity gets the critical
     /// hit (`CRIT`) or magic critical hit (`ENCHANTED_HIT`) emitter.
-    pub(in crate::game::client_side) fn remote_animate(&mut self, id: i32, action: u8) {
+    pub(in crate::game::client_side) fn remote_animate(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: i32,
+        action: u8,
+    ) {
         use sunrise_level::particle_options::{ParticleOptions, ParticleType};
         let particle = match action {
             // Player.stopSleepInBed.
             0 => {
-                if self.common.player.is_some()
+                if lp.common.pl.player.is_some()
                     && self
                         .client
                         .remote
                         .as_ref()
                         .is_some_and(|remote| remote.entity_id == id)
                 {
-                    self.common.sleeping = None;
-                    self.common.sleep_timer = 100;
+                    lp.common.pl.sleeping = None;
+                    lp.common.pl.sleep_timer = 100;
                 }
                 return;
             }
@@ -223,7 +270,7 @@ impl crate::game::ClientGame<'_> {
             2 => ParticleType::EnchantedHit,
             _ => return,
         };
-        let Some((target, body)) = self.remote_tracking_body(id) else {
+        let Some((target, body)) = self.remote_tracking_body(lp, id) else {
             return;
         };
         self.client.particles.0.tracking_emitter(
@@ -240,32 +287,37 @@ impl crate::game::ClientGame<'_> {
     /// when the used stack's `can_place_on` names the clicked block.
     pub fn remote_can_place(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         hit: &super::super::Hit,
         stack: &ItemStack,
     ) -> Option<DryPlace> {
-        self.remote_place_preview(hit, stack, true)
+        self.remote_place_preview(lp, hit, stack, true)
     }
-    pub(in crate::game) fn remote_continue_attack_inner(&mut self, down: bool) {
+    pub(in crate::game) fn remote_continue_attack_inner(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        down: bool,
+    ) {
         if !down {
             self.client.clicks.miss_time = 0;
         }
         // A piercing weapon neither breaks blocks nor swings on its own.
         if self.client.clicks.miss_time > 0
-            || self.common.using.is_some()
+            || lp.common.pl.using.is_some()
             || self.client.client_item_use.0.is_some()
             || self
                 .common
-                .held()
+                .held(&lp.common)
                 .is_some_and(|s| sunrise_sim::spear_sim::Kinetic::of(&s.item).is_some())
         {
             return;
         }
-        let entity = self.entity_targeted();
+        let entity = self.entity_targeted(lp);
         if down
             && !entity
-            && let Some(hit) = self.pick()
+            && let Some(hit) = self.pick(lp)
         {
-            let state = self.common.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+            let state = lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
             let air = self.common.res.facts().is_air(state);
             // InputEvent.InteractionKeyMappingTriggered, before the dig goes on:
             // a cancel digs nothing and swings unless the mod said not to.
@@ -273,6 +325,7 @@ impl crate::game::ClientGame<'_> {
                 None
             } else {
                 self.native_interaction(
+                    lp,
                     InteractionKey::Attack,
                     Hand::Main,
                     mod_api::InteractionAttempt::Held,
@@ -281,48 +334,49 @@ impl crate::game::ClientGame<'_> {
             };
             if canceled.is_none() && !air {
                 // MultiPlayerGameMode.continueDestroyBlock starts with ensureHasSentCarriedItem.
-                self.remote_send_carried();
+                self.remote_send_carried(lp);
             }
             if let Some(swing) = canceled {
                 if swing {
-                    self.remote_swing_packet();
+                    self.remote_swing_packet(lp);
                 }
-            } else if self.remote_break_restricted(hit.pos) {
+            } else if self.remote_break_restricted(lp, hit.pos) {
                 // continueDestroyBlock returned false: no swing.
             } else if !air {
-                if self.remote_mining(false) {
-                    self.remote_swing_packet();
+                if self.remote_mining(lp, false) {
+                    self.remote_swing_packet(lp);
                 }
             } else {
                 if let Some(r) = self.client.remote.as_mut() {
                     r.destroying = None;
                     r.is_destroying = false;
                 }
-                self.set_client_mining(None);
+                self.set_client_mining(lp, None);
             }
         } else {
             // `stopDestroyBlock` returns at once for a break that is not running: a pick that
             // missed once a break stopped ends nothing, so the dig's accumulated progress stays
             // and goes on growing on the jumps that follow (#4124).
-            if self.stop_remote_mining() {
-                self.set_client_mining(None);
+            if self.stop_remote_mining(lp) {
+                self.set_client_mining(lp, None);
             }
         }
     }
     #[sunrise_mod_api_macros::replaceable]
-    pub fn remote_handle_input(&mut self) {
+    pub fn remote_handle_input(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.abandon_dropped_uses(lp);
         let Some(r) = self.client.remote.as_mut() else {
             return;
         };
         let stop = std::mem::take(&mut r.stop_mining);
         let ready =
-            r.loaded_sent && self.common.sleeping.is_none() && !self.mod_mappings_screen_open();
-        self.side_refresh_client_pick(1.0);
+            r.loaded_sent && lp.common.pl.sleeping.is_none() && !self.mod_mappings_screen_open();
+        self.side_refresh_client_pick(lp, 1.0);
         if stop || !ready {
-            self.stop_remote_mining();
+            self.stop_remote_mining(lp);
         }
         if ready {
-            sunrise_client::interaction_input::tick(&mut RemoteInputWorld(self));
+            sunrise_client::interaction_input::tick(&mut RemoteInputWorld(self, &mut *lp));
         }
         self.finish_agent_attack_input(ready);
         if ready && self.client.clicks.miss_time > 0 {
@@ -352,10 +406,14 @@ impl crate::game::ClientGame<'_> {
     /// `ClientPacketListener.handleLookAt`: `Entity.lookAt` from this
     /// player's feet or eyes, towards the packet's entity (its feet or eyes)
     /// when this client tracks it, else towards the packet's point.
-    pub(in crate::game) fn remote_look_at(&mut self, p: &play::PlayerLookAt) {
+    pub(in crate::game) fn remote_look_at(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: &play::PlayerLookAt,
+    ) {
         // `EntityAnchorArgument.Anchor`: 0 feet, 1 eyes.
         const EYES: i32 = 1;
-        let Some(player) = self.common.player.as_ref() else {
+        let Some(player) = lp.common.pl.player.as_ref() else {
             return;
         };
         let mut from = [player.position.x, player.position.y, player.position.z];
@@ -366,45 +424,48 @@ impl crate::game::ClientGame<'_> {
             .entity
             .as_ref()
             .and_then(|e| {
-                let m = self
-                    .common
-                    .entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.core.id == e.id as u32)?;
+                let key = self.client.replicas.key_by_wire_i32(e.id)?;
+                let m = lp.common.lv.bodies.mobs.get(key)?;
+                let base = self.client.replica_store.view().base(key)?;
+                let at = base.position();
                 let y = if e.anchor == EYES {
-                    m.eye_y()
+                    m.eye_y(base)
                 } else {
-                    m.core.position.y
+                    at.y
                 };
-                Some([m.core.position.x, y, m.core.position.z])
+                Some([at.x, y, at.z])
             })
             .unwrap_or(p.target);
-        (self.common.yaw, self.common.pitch) = look_at_rotation(from, to);
+        (lp.common.pl.yaw, lp.common.pl.pitch) = look_at_rotation(from, to);
     }
-    pub(in crate::game) fn remote_start_attack_inner(&mut self) -> bool {
+    pub(in crate::game) fn remote_start_attack_inner(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         if self.client.clicks.miss_time > 0 || self.hands_busy() {
             return false;
         }
-        if self.common.spectator() {
+        if self.common.spectator(&lp.common) {
             // Minecraft.startAttack: a spectator's click on an entity asks
             // to watch through it (MultiPlayerGameMode.spectate); a click on
             // nothing still tells the server (spectatorNoAction).
-            let target = self.spectator_click_target();
-            self.send(S::SpectatorAction(play::SpectatorAction { target }));
+            let target = self.spectator_click_target(lp);
+            self.send(lp, S::SpectatorAction(play::SpectatorAction { target }));
             return true;
         }
         let spear = self
             .common
-            .held()
+            .held(&lp.common)
             .and_then(|s| sunrise_sim::spear_sim::Kinetic::of(&s.item));
-        if spear.is_some() && self.cannot_attack_with_item(self.client.hand_strength.ticker, 0) {
+        if spear.is_some() && self.cannot_attack_with_item(lp, self.client.hand_strength.ticker, 0)
+        {
             return false;
         }
         // InputEvent.InteractionKeyMappingTriggered, after the checks that stop
         // an attack: a cancel ends it there, swinging unless the mod said not to.
         if let Some(swing) = self
             .native_interaction(
+                lp,
                 InteractionKey::Attack,
                 Hand::Main,
                 mod_api::InteractionAttempt::Press,
@@ -413,7 +474,7 @@ impl crate::game::ClientGame<'_> {
         {
             if swing {
                 let animation = spear.map_or(SwingAnimation::DEFAULT, |k| k.attack_animation());
-                self.swing_hand(Hand::Main, animation);
+                self.swing_hand(lp, Hand::Main, animation);
             }
             return false;
         }
@@ -422,28 +483,31 @@ impl crate::game::ClientGame<'_> {
         // this client swings, plays the sound and starts its charge again.
         if let Some(kinetic) = spear {
             // ServerboundPlayerActionPacket.Action.STAB.
-            self.send(S::PlayerAction(play::PlayerAction {
-                action: 8,
-                pos: [0; 3],
-                direction: 0,
-                sequence: 0,
-            }));
+            self.send(
+                lp,
+                S::PlayerAction(play::PlayerAction {
+                    action: 8,
+                    pos: [0; 3],
+                    direction: 0,
+                    sequence: 0,
+                }),
+            );
             self.client.hand_strength.reset_attack();
-            self.swing_hand(Hand::Main, kinetic.attack_animation());
-            self.client_play_at_feet(kinetic.attack_sound);
+            self.swing_hand(lp, Hand::Main, kinetic.attack_animation());
+            self.client_play_at_feet(lp, kinetic.attack_sound);
             return true;
         }
-        if self.mod_attack_targets() {
-            self.remote_swing_packet();
+        if self.mod_attack_targets(lp) {
+            self.remote_swing_packet(lp);
             return false;
         }
         let mut instant = false;
-        if let Some(hit) = self.crosshair_entity_hit() {
+        if let Some(hit) = self.crosshair_entity_hit(lp) {
             // A range rejection is still an entity hit: skip the attack, but swing below.
-            if let Some(distance) = self.common.attack_hit_distance(hit.point) {
-                self.remote_attack_entity(hit.id, distance);
+            if let Some(distance) = self.common.attack_hit_distance(&lp.common, hit.point) {
+                self.remote_attack_entity(lp, hit.id, distance);
             }
-        } else if let Some(hit) = self.pick() {
+        } else if let Some(hit) = self.pick(lp) {
             // A block hit on air falls through to MISS. `instant` below reads the
             // block again after the dig, which may have broken it.
             if mod_api::__private::listened(mod_api::HookId::LeftClickEmpty)
@@ -451,32 +515,36 @@ impl crate::game::ClientGame<'_> {
                     .common
                     .res
                     .facts()
-                    .is_air(self.common.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
+                    .is_air(lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
             {
-                self.native_left_click_empty();
+                self.native_left_click_empty(lp);
             }
-            if !self.remote_mining(true) {
+            if !self.remote_mining(lp, true) {
                 return false;
             }
             instant = self
                 .common
                 .res
                 .facts()
-                .is_air(self.common.world.block(hit.pos[0], hit.pos[1], hit.pos[2]));
+                .is_air(lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]));
         } else {
             if mod_api::__private::listened(mod_api::HookId::LeftClickEmpty) {
-                self.native_left_click_empty();
+                self.native_left_click_empty(lp);
             }
-            if self.common.has_miss_time() {
+            if self.common.has_miss_time(&lp.common) {
                 self.client.clicks.miss_time = 10;
             }
-            self.reset_attack_strength();
+            self.reset_attack_strength(lp);
         }
-        self.remote_swing_packet();
+        self.remote_swing_packet(lp);
         instant
     }
     /// Minecraft.startUseItem: use one crosshair target, then the item itself.
-    pub(in crate::game) fn remote_use_inner(&mut self, attempt: mod_api::InteractionAttempt) {
+    pub(in crate::game) fn remote_use_inner(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        attempt: mod_api::InteractionAttempt,
+    ) {
         // Another queued press in the same input drain cannot restart a capture.
         if self.client.client_item_use.0.is_some() {
             return;
@@ -486,7 +554,7 @@ impl crate::game::ClientGame<'_> {
         if self.client.remote.as_ref().is_some_and(|r| r.is_destroying) {
             return;
         }
-        self.common.use_delay = 4;
+        lp.common.pl.use_delay = 4;
         // Minecraft.startUseItem: nothing is used while the hands paddle a boat.
         if self.hands_busy() {
             return;
@@ -494,53 +562,62 @@ impl crate::game::ClientGame<'_> {
         // InputEvent.InteractionKeyMappingTriggered for the main hand: a cancel
         // ends the whole click, the off hand gets no turn.
         if let Some(swing) = self
-            .native_interaction(InteractionKey::Use, Hand::Main, attempt)
+            .native_interaction(lp, InteractionKey::Use, Hand::Main, attempt)
             .canceled_swing()
         {
             if swing {
-                self.swing_hand(Hand::Main, SwingAnimation::DEFAULT);
+                self.swing_hand(lp, Hand::Main, SwingAnimation::DEFAULT);
             }
             return;
         }
         // A registered client item behavior consumes the click before target handling.
-        if self.start_client_item_use() {
+        if self.start_client_item_use(lp) {
             return;
         }
         // Resolve the crosshair once. A passing entity interaction keeps
         // that target and may only fall back to using the item itself.
-        let entity = self.remote_use_targets_entity();
+        let entity = self.remote_use_targets_entity(lp);
         sunrise_client::interaction_input::use_on_target(
-            &mut RemoteUseWorld(self, attempt),
+            &mut RemoteUseWorld(self, attempt, &mut *lp),
             entity,
         );
     }
     /// Whether a click would place `stack` (the controller guide's look): as
     /// `remote_can_place`, by the templates' rules alone, so looking asks no
     /// mod's placement or survival hook.
-    pub fn remote_would_place(&mut self, hit: &super::super::Hit, stack: &ItemStack) -> bool {
-        self.remote_place_preview(hit, stack, false).is_some()
+    pub fn remote_would_place(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        hit: &super::super::Hit,
+        stack: &ItemStack,
+    ) -> bool {
+        self.remote_place_preview(lp, hit, stack, false).is_some()
     }
     /// Whether `held`'s `Item.use` needs a target this client sees none of
     /// (not SUCCESS): BucketItem.use (a fluid source or powder snow to pick
     /// up through `ClipContext.Fluid.SOURCE_ONLY`, a block to empty a full
     /// one against, `mayUseItemAt`), BottleItem.use (water to fill from) and
     /// BoatItem.use (a block or fluid surface with room for the boat).
-    pub(in crate::game::client_side) fn use_finds_no_target(&self, held: &ItemStack) -> bool {
+    pub(in crate::game::client_side) fn use_finds_no_target(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        held: &ItemStack,
+    ) -> bool {
         let id = &*held.item;
-        let facts = |pos: [i32; 3]| {
+        let facts = |lp: &crate::game::ClientTurn, pos: [i32; 3]| {
             self.common
                 .res
                 .facts()
-                .get(self.common.world.block(pos[0], pos[1], pos[2]))
+                .get(lp.common.lv.world.block(pos[0], pos[1], pos[2]))
         };
-        let source = |want: Option<Fluid>| {
-            let fluid_hit = self.pick_fluid();
+        let source = |lp: &mut crate::game::ClientTurn, want: Option<Fluid>| {
+            let fluid_hit = self.pick_fluid(lp);
             // pick_fluid steps through waterlogged blocks, but their water is
             // a source the SOURCE_ONLY ray stops at (and a BucketPickup).
-            if let Some(hit) = self.pick()
-                && facts(hit.pos).waterlogged
+            if let Some(hit) = self.pick(lp)
+                && facts(lp, hit.pos).waterlogged
             {
-                let eye = self.aim().map_or(hit.point, |(eye, _)| eye);
+                let eye = self.aim(lp).map_or(hit.point, |(eye, _)| eye);
                 let d = |p: [f64; 3]| (0..3).map(|a| (p[a] - eye[a]).powi(2)).sum::<f64>();
                 if fluid_hit
                     .as_ref()
@@ -550,11 +627,11 @@ impl crate::game::ClientGame<'_> {
                 }
             }
             fluid_hit.is_some_and(|hit| {
-                let f = facts(hit.pos);
+                let f = facts(lp, hit.pos);
                 let fluid = f.fluid != Fluid::None && f.fluid_level == 8 && !f.fluid_falling;
                 match want {
                     Some(want) => fluid && f.fluid == want,
-                    None => fluid || self.common.is_powder_snow(hit.pos),
+                    None => fluid || self.common.is_powder_snow(&lp.common, hit.pos),
                 }
             })
         };
@@ -563,19 +640,19 @@ impl crate::game::ClientGame<'_> {
             return true;
         }
         if id == "minecraft:bucket" {
-            return !self.may_build() || !source(None);
+            return !self.may_build(lp) || !source(lp, None);
         }
         if sunrise_items::items::bucket_contents(id).is_some() {
-            return !self.may_build() || self.pick().is_none();
+            return !self.may_build(lp) || self.pick(lp).is_none();
         }
         if id == "minecraft:glass_bottle" {
             // A dragon's breath cloud never counts here: its owner is not
             // synced, so this client's BottleItem.use finds none and PASSes;
             // the packet still goes and the server fills the bottle.
-            return !source(Some(Fluid::Water));
+            return !source(lp, Some(Fluid::Water));
         }
         if sunrise_gameplay_common::game::boats_common::any_boat_wood(id).is_some() {
-            return self.boat_to_place(held).is_none();
+            return self.boat_to_place(lp, held).is_none();
         }
         false
     }
@@ -597,48 +674,53 @@ impl crate::game::ClientGame<'_> {
     }
 
     #[sunrise_mod_api_macros::replaceable]
-    pub fn remote_use(&mut self, attempt: mod_api::InteractionAttempt) {
-        self.with_interaction_swing_scope(|game| game.remote_use_inner(attempt));
+    pub fn remote_use(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        attempt: mod_api::InteractionAttempt,
+    ) {
+        self.with_interaction_swing_scope(|game| game.remote_use_inner(lp, attempt));
     }
     #[sunrise_mod_api_macros::replaceable]
-    pub fn remote_start_attack(&mut self) -> bool {
+    pub fn remote_start_attack(&mut self, lp: &mut crate::game::ClientTurn) -> bool {
         // An agent's `attack ID` checks its entity against the pick its click is taken with,
         // and its click on another target is dropped before it acts.
-        if self.agent_attack_click_refused() {
+        if self.agent_attack_click_refused(lp) {
             return false;
         }
-        self.with_interaction_swing_scope(|game| game.remote_start_attack_inner())
+        self.with_interaction_swing_scope(|game| game.remote_start_attack_inner(lp))
     }
     #[sunrise_mod_api_macros::replaceable]
-    pub fn remote_continue_attack(&mut self, down: bool) {
-        self.with_interaction_swing_scope(|game| game.remote_continue_attack_inner(down));
+    pub fn remote_continue_attack(&mut self, lp: &mut crate::game::ClientTurn, down: bool) {
+        self.with_interaction_swing_scope(|game| game.remote_continue_attack_inner(lp, down));
     }
     /// `MultiPlayerGameMode.releaseUsingItem`: sends `RELEASE_USE_ITEM` and
     /// runs the client half of `Item.releaseUsing` (a Riptide launch moves the
     /// player itself). Vanilla reaches it both when the use key is let go and,
     /// in the same tick, when a keybind opens a screen.
-    pub fn release_remote_use(&mut self) {
-        self.send_action(6);
+    pub fn release_remote_use(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.send_action(lp, 6);
         // a mod's Stop may skip the item's release; a mod's release, then on_stop_using, follow.
-        let hand = self.common.used_hand();
-        if let Some((slot, ticks)) = self.common.using.take()
+        let hand = self.common.used_hand(&lp.common);
+        if let Some((slot, ticks)) = lp.common.pl.using.take()
             && let Some(hand) = hand
-            && let Some(stack) = self.common.stack_in(slot).cloned()
+            && let Some(stack) = self.common.stack_in(&lp.common, slot).cloned()
         {
-            self.with_hand(hand, |g| {
-                if g.use_item_stopped(&stack, ticks) {
+            self.with_hand(lp, hand, |g, lp| {
+                if g.use_item_stopped(lp, &stack, ticks) {
                     if &*stack.item == "minecraft:trident" {
-                        let held_ticks = g.ticks_held(&stack, ticks);
-                        g.client_release_trident(held_ticks);
+                        let held_ticks = g.ticks_held(lp, &stack, ticks);
+                        g.client_release_trident(lp, held_ticks);
                     }
-                    g.mod_release_using(&stack, ticks);
+                    g.mod_release_using(lp, &stack, ticks);
                 }
                 g.stopped_using(
+                    lp,
                     &stack,
-                    Some(g.own_entity_id()),
+                    Some(g.own_entity_id(lp)),
                     hand,
                     sunrise_gameplay_common::game::item_use_common::ticks_left(
-                        g.common.use_duration,
+                        lp.common.pl.use_duration,
                         ticks,
                     ),
                 );

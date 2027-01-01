@@ -73,7 +73,11 @@ impl crate::game::ClientGame<'_> {
     /// event loop, which a screen's key needs, so they wait for the touch frame. Sending them only
     /// to the mods (`socket_key_input`, as the second Sunrise sync left it) reached no screen: the
     /// chat bar's keys, the close button's Escape and the key buttons did nothing (29/11).
-    pub(in crate::game) fn touch_keys_flush(&mut self, event_loop: &dyn EventLoopCtl) {
+    pub(in crate::game) fn touch_keys_flush(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+    ) {
         if self.client.touch.pending_keys.is_empty() {
             return;
         }
@@ -83,7 +87,7 @@ impl crate::game::ClientGame<'_> {
                 continue;
             };
             if let Err(error) =
-                self.control_command(&format!("key {name} {action}"), &reply, event_loop)
+                self.control_command(lp, &format!("key {name} {action}"), &reply, event_loop)
             {
                 log::debug!("Starling: the touch key {name} {action}: {error}");
             }

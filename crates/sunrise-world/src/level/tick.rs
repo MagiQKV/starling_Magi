@@ -441,7 +441,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     }
                 }
                 Class::PitcherCrop => {
-                    let speed = self.crop_growth_speed(block, pos);
+                    let speed = self.crop_growth_speed(state, pos);
                     if self.rand_int((25.0 / speed) as i32 + 1) == 0 {
                         self.pitcher_grow(state, pos, 1);
                     }
@@ -861,18 +861,25 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     // ---- crops and plants ----
 
-    /// `CropBlock.getGrowthSpeed`.
-    pub(crate) fn crop_growth_speed(&self, block: super::states::BlockId, pos: BlockPos) -> f32 {
+    /// `CropBlock.getGrowthSpeed` for the crop `crop` at `pos`.
+    pub(crate) fn crop_growth_speed(&self, crop: BlockStateId, pos: BlockPos) -> f32 {
         let b = self.b;
+        let block = b.block(crop);
         let mut speed = 1.0f32;
         let under = below(pos);
         let asks = self.level.asks_is_fertile();
+        let asks_soil = self.soil_listens();
         for xx in -1..=1 {
             for zz in -1..=1 {
                 let mut block_speed = 0.0f32;
                 let at = under.offset(xx, 0, zz);
                 let state = self.state(at);
-                if b.in_set(state, &b.tags.grows_crops) {
+                // NeoForge asks the soil whether it holds the crop before the tag.
+                let sustains = asks_soil
+                    .then(|| self.soil_answer(crop, pos, state, at, Direction::Up))
+                    .flatten()
+                    .unwrap_or_else(|| b.in_set(state, &b.tags.grows_crops));
+                if sustains {
                     block_speed = 1.0;
                     // IBlockExtension.isFertile: vanilla's moisture, as a part leaves it.
                     let mut fertile = b.table.int(state, b.props.moisture) > 0;
@@ -915,7 +922,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let age = b.table.int(state, b.props.age);
         let max = self.crop_max_age(state);
         if age < max {
-            let speed = self.crop_growth_speed(b.block(state), pos);
+            let speed = self.crop_growth_speed(state, pos);
             let roll = self.rand_int((25.0 / speed) as i32 + 1) == 0;
             if self.level.crop_grow_pre(pos, state, roll) {
                 let next = self.crop_state_for_age(state, age + 1);
@@ -925,11 +932,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
     }
     fn stem_random_tick(&mut self, state: BlockStateId, pos: BlockPos) {
-        let b = self.b;
         if self.raw_brightness(pos, 0) < 9 {
             return;
         }
-        let speed = self.crop_growth_speed(b.block(state), pos);
+        let speed = self.crop_growth_speed(state, pos);
         let roll = self.rand_int((25.0 / speed) as i32 + 1) == 0;
         if !self.level.crop_grow_pre(pos, state, roll) {
             return;
@@ -1504,16 +1510,21 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let mut grow_up = false;
         let mut pillar_on_support = false;
         let below_state = self.below_state(pos);
-        if b.in_set(below_state, &b.tags.supports_chorus_flower) {
+        // NeoForge asks the soil first, under the flower and under its stalk.
+        if let Some(sustains) = self.soil_answer(state, pos, below_state, below(pos), Direction::Up)
+        {
+            grow_up = sustains;
+        } else if b.in_set(below_state, &b.tags.supports_chorus_flower) {
             grow_up = true;
         } else if b.is_block(below_state, plant) {
             let mut height = 1;
             for _ in 0..4 {
-                let test = self.state(pos.offset(0, -(height + 1), 0));
+                let test_pos = pos.offset(0, -(height + 1), 0);
+                let test = self.state(test_pos);
                 if !b.is_block(test, plant) {
-                    if b.in_set(test, &b.tags.supports_chorus_flower) {
-                        pillar_on_support = true;
-                    }
+                    pillar_on_support = self
+                        .soil_answer(state, pos, test, test_pos, Direction::Up)
+                        .unwrap_or_else(|| b.in_set(test, &b.tags.supports_chorus_flower));
                     break;
                 }
                 height += 1;

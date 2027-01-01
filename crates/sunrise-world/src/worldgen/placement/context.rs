@@ -399,6 +399,13 @@ pub trait PlacementContext {
     ) -> Result<(), PlacementQueryError> {
         Ok(())
     }
+    /// Ensure an NBT-free template-placed block gets its default block entity on live levels.
+    fn ensure_template_block_entity(
+        &mut self,
+        _position: [i32; 3],
+    ) -> Result<(), PlacementQueryError> {
+        Ok(())
+    }
     fn generation(&self) -> WorldGenerationContext;
     /// Recreate the generation bounds for a block-predicate invocation. World
     /// adapters may perform fallible level/generator queries here; ordinary

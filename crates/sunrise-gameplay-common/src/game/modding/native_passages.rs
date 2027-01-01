@@ -30,17 +30,17 @@ pub(in crate::game) const VERTICAL_LIMIT: f64 = 2.0e7;
 #[derive(Default)]
 pub struct Passages {
     /// The server's passages, by level, then by chunk ([`Passage::chunk`]).
-    pub levels: FxHashMap<DimensionKey, LevelPassages>,
+    pub levels: FxHashMap<DimensionKey, LevelPassages>, // LOOKUP
     /// Where each of the server's passages is.
-    pub index: FxHashMap<PassageId, (DimensionKey, [i32; 2])>,
+    pub index: FxHashMap<PassageId, (DimensionKey, [i32; 2])>, // LOOKUP
     /// The last number given; numbers start at 1 and are never reused.
     pub last: u64,
     /// The passages whose change the clients have not all been told, one entry each: a
     /// live passage not told to every client yet, or a removed one some were told of. So it
     /// holds at most the live passages and those told before their removal.
-    pub dirty: FxHashMap<PassageId, Dirty>,
+    pub dirty: FxHashMap<PassageId, Dirty>, // LOOKUP
     /// A client's copy: what its server told it of, kept with the chunk.
-    pub held: FxHashMap<PassageId, Passage>,
+    pub held: FxHashMap<PassageId, Passage>, // LOOKUP
     /// A client's crossing that waits for the server's position packet
     /// (`native_passage_cross.rs`).
     pub crossing: Option<PassageId>,
@@ -51,7 +51,7 @@ pub struct Passages {
 #[derive(Default)]
 pub struct LevelPassages {
     pub count: u32,
-    pub chunks: FxHashMap<[i32; 2], Vec<(PassageId, Passage)>>,
+    pub chunks: FxHashMap<[i32; 2], Vec<(PassageId, Passage)>>, // LOOKUP
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,9 +80,10 @@ impl Passages {
         if self.levels.remove(&key).is_none() && self.dirty.is_empty() {
             return;
         }
-        self.index.retain(|_, (level, _)| *level != key);
+        self.index.retain(|_, (level, _)| *level != key); // ORDER-FREE: retain only drops entries
         let index = &self.index;
         self.dirty.retain(|id, dirty| match dirty {
+            // ORDER-FREE: retain only drops entries
             Dirty::Added { .. } => index.contains_key(id),
             Dirty::Removed(level, _) => *level != key,
         });

@@ -86,10 +86,11 @@ pub fn full_id(id: &str) -> Cow<'_, str> {
 }
 
 pub(crate) fn intern_full_id(id: &str) -> &'static str {
-    use std::{collections::HashSet, sync::Mutex};
-    static IDS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    use crate::fast_hash::FxHashSet;
+    use std::sync::Mutex;
+    static IDS: Mutex<Option<FxHashSet<&'static str>>> = Mutex::new(None); // LOOKUP
     let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
-    let ids = ids.get_or_insert_with(HashSet::new);
+    let ids = ids.get_or_insert_with(FxHashSet::default); // LOOKUP
     if let Some(id) = ids.get(id) {
         return id;
     }
@@ -98,15 +99,25 @@ pub(crate) fn intern_full_id(id: &str) -> &'static str {
     id
 }
 
-pub fn ambient(m: &mut super::Mob, w: &super::MobWorld, events: &mut Vec<super::MobEvent>) {
+pub fn ambient(
+    m: &mut super::Mob,
+    base: &super::EntityBase,
+    synced: super::MobSyncedRef<'_>,
+    w: &super::MobWorld,
+    events: &mut Vec<super::MobEvent>,
+) {
     match m.kind.sound_overrides.ambient {
-        Selection::Inherit => super::ai::play_ambient(m, w, events),
-        Selection::Id(id) => m.voice(id, events),
+        Selection::Inherit => super::ai::play_ambient(m, base, synced, w, events),
+        Selection::Id(id) => m.voice(base, synced, id, events),
         Selection::Mute => {}
     }
 }
-pub fn voices(m: &super::Mob) -> [&'static str; 3] {
-    let inherited = super::ai::inherited_voice_sounds(m);
+pub fn voices(
+    m: &super::Mob,
+    base: &super::EntityBase,
+    synced: super::MobSyncedRef<'_>,
+) -> [&'static str; 3] {
+    let inherited = super::ai::inherited_voice_sounds(m, base, synced);
     let slots = &m.kind.sound_overrides;
     [
         slots.ambient.select(inherited[0]),
@@ -116,12 +127,14 @@ pub fn voices(m: &super::Mob) -> [&'static str; 3] {
 }
 pub fn step(
     m: &super::Mob,
+    base: &super::EntityBase,
+    synced: super::MobSyncedRef<'_>,
     w: &super::MobWorld,
     pos: [i32; 3],
     state: sunrise_world::registry::BlockStateId,
 ) -> Option<(Cow<'static, str>, f32, f32)> {
     declared_step(&m.kind.sound_overrides)
-        .unwrap_or_else(|| super::ai::inherited_step_sound(m, w, pos, state))
+        .unwrap_or_else(|| super::ai::inherited_step_sound(m, base, synced, w, pos, state))
 }
 /// The step a content type declares (`playSound(step, volume, pitch)`, or
 /// silence), or `None` when the slot inherits the template's.

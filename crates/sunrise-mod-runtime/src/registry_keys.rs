@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, RwLock};
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Requests {
     pub game_rules: Names,
     pub blocks: Names,
@@ -15,6 +15,26 @@ pub struct Requests {
     pub block_entity_types: Names,
     pub entity_types: Names,
     pub game_events: Names,
+}
+
+impl Default for Requests {
+    fn default() -> Self {
+        static VANILLA_ENTITY_TYPES: LazyLock<Names> =
+            LazyLock::new(|| Names::with_prefix(&crate::vanilla_entity_types::NAMES));
+        Self {
+            game_rules: Names::default(),
+            blocks: Names::default(),
+            fluids: Names::default(),
+            declared_fluids: HashMap::new(),
+            items: Names::default(),
+            effects: Names::default(),
+            damage_types: Names::default(),
+            particles: Names::default(),
+            block_entity_types: Names::default(),
+            entity_types: VANILLA_ENTITY_TYPES.clone(),
+            game_events: Names::default(),
+        }
+    }
 }
 
 /// The slots and identities of one registry's keys. Cloning shares the tables until one side
@@ -83,6 +103,19 @@ impl Names {
         id: String,
         identifier: sunrise_core::identifier::Identifier,
     ) -> Result<u32, String> {
+        let slot = self.intern(id, identifier)?;
+        let mods = &mut self.entries[slot as usize].mods;
+        if !mods.contains(&mod_id) {
+            mods.push(mod_id);
+        }
+        Ok(slot)
+    }
+
+    fn intern(
+        &mut self,
+        id: String,
+        identifier: sunrise_core::identifier::Identifier,
+    ) -> Result<u32, String> {
         let slot = if let Some(slot) = self.slots.get(&id) {
             *slot
         } else {
@@ -96,11 +129,21 @@ impl Names {
             slot
         };
         self.identifiers.insert(identifier, slot);
-        let mods = &mut self.entries[slot as usize].mods;
-        if !mods.contains(&mod_id) {
-            mods.push(mod_id);
-        }
         Ok(slot)
+    }
+
+    /// A table whose first slots are `ids` in order with no requester; other ids are numbered after them.
+    pub fn with_prefix(ids: &[&str]) -> Self {
+        let mut names = Self::default();
+        for (index, &id) in ids.iter().enumerate() {
+            let identifier = sunrise_core::identifier::Identifier::parse_namespaced(id)
+                .expect("prefix ids are namespaced registry ids");
+            let slot = names
+                .intern(id.to_owned(), identifier)
+                .expect("prefix fits the slot space");
+            assert_eq!(slot as usize, index, "prefix id {id} is listed twice");
+        }
+        names
     }
 
     /// Take back `mod_id`'s request for `id`, as when its only use was dropped. The slot keeps
@@ -490,5 +533,57 @@ mod item_tag_tests {
         assert_eq!(tag_slot(&first), Some(slot));
         assert!(with_tag_name(slot, |name| name == Some("test:retained_tag_name")));
         assert!(with_tag_name(u32::MAX, |name| name.is_none()));
+    }
+}
+
+#[cfg(test)]
+mod entity_slot_tests {
+    use super::*;
+    use crate::vanilla_entity_types::NAMES;
+
+    #[test]
+    fn vanilla_entity_slots_are_fixed_whatever_mods_request() {
+        let mut requests = Requests::default();
+        let probe = requests.entity_types.request("test", "test:probe").unwrap();
+        let player = requests
+            .entity_types
+            .request("test", "minecraft:player")
+            .unwrap();
+        let zombie = requests.entity_types.request("test", "zombie").unwrap();
+        let first = NAMES.len() as u32;
+        assert_eq!(probe, first);
+        assert_eq!(NAMES[player as usize], "minecraft:player");
+        assert_eq!(NAMES[zombie as usize], "minecraft:zombie");
+        let names = requests
+            .entity_types
+            .complete(
+                NAMES.iter().copied().chain(["test:zeta", "test:probe"]),
+                |_, id| id.to_owned(),
+            )
+            .unwrap();
+        for (slot, id) in NAMES.iter().enumerate() {
+            assert_eq!(names.slots.get(*id), Some(&(slot as u32)));
+        }
+        assert!(names.order[..NAMES.len()].iter().copied().eq(0..first));
+        assert_eq!(names.slots.get("test:probe"), Some(&first));
+        assert_eq!(names.slots.get("test:zeta"), Some(&(first + 1)));
+        assert_eq!(names.entries[zombie as usize].mods, ["test", "sunrise"]);
+        assert_eq!(names.entries[0].mods, ["sunrise"]);
+    }
+
+    #[test]
+    fn a_partial_list_refuses_only_requested_vanilla_ids() {
+        let mut requests = Requests::default();
+        requests
+            .entity_types
+            .request("test", "minecraft:zombie")
+            .unwrap();
+        let Err(errors) = requests
+            .entity_types
+            .complete(["minecraft:pig"], |owner, id| format!("{owner}: {id}"))
+        else {
+            panic!("expected refusal for missing requested vanilla entity");
+        };
+        assert_eq!(errors, ["test: minecraft:zombie"]);
     }
 }

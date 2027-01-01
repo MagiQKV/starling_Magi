@@ -12,6 +12,7 @@ impl crate::game::ServerGame<'_> {
     /// servers only; a single-player world has no operator list. Server-side.
     pub(in crate::game) fn native_permissions_changed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         player_entity_id: Option<i32>,
         name: &str,
@@ -19,6 +20,6 @@ impl crate::game::ServerGame<'_> {
         new: PermissionLevel,
         cancel: &mut bool,
     ) {
-        self.fire_permissions_changed(player, player_entity_id, name, old, new, cancel);
+        self.fire_permissions_changed(lp, player, player_entity_id, name, old, new, cancel);
     }
 }

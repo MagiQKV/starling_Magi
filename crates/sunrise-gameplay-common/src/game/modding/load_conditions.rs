@@ -107,6 +107,7 @@ impl crate::game::CommonGame<'_> {
         let mut decoder = super::native_datapack_values::VanillaValueTableBuilder::new(
             self.pack.assets.registry,
             self.res.behaviours(),
+            &self.ui.registries,
             &inputs.items.block_tags,
             &inputs.items.fluid_tags,
             &biome_names,
@@ -129,9 +130,9 @@ pub struct VanillaValueInputs<'a, 'b> {
 
 #[derive(Default)]
 pub struct RegistryView {
-    pub ids: BTreeMap<String, BTreeSet<String>>,
+    pub ids: BTreeMap<String, BTreeSet<String>>, // LOOKUP
     /// Each registry's bound tags, each with whether it holds an entry.
-    pub tags: BTreeMap<String, BTreeMap<String, bool>>,
+    pub tags: BTreeMap<String, BTreeMap<String, bool>>, // LOOKUP
 }
 
 impl RegistryView {
@@ -140,12 +141,13 @@ impl RegistryView {
             .with_registries(
                 self.ids
                     .iter()
-                    .map(|(key, ids)| (key.as_str(), ids.iter().map(String::as_str))),
+                    .map(|(key, ids)| (key.as_str(), ids.iter().map(String::as_str))), // ORDER-FREE: sorted keys
             )
+            // ORDER-FREE: sorted keys
             .with_tags(self.tags.iter().map(|(key, tags)| {
                 (
                     key.as_str(),
-                    tags.iter().map(|(tag, held)| (tag.as_str(), *held)),
+                    tags.iter().map(|(tag, held)| (tag.as_str(), *held)), // ORDER-FREE: sorted keys
                 )
             }))
     }
@@ -210,7 +212,7 @@ fn admit_datapack_registries(
                 .ok_or_else(|| format!("invalid datapack registry key {}", declaration.key))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let producers: BTreeMap<_, _> = declarations
+    let producers: BTreeMap<_, _> = declarations // LOOKUP
         .iter()
         .enumerate()
         .map(|(index, declaration)| {
@@ -247,10 +249,10 @@ fn admit_datapack_registries(
     let mut unbound = vec![true; declarations.len()];
     let mut groups: Vec<_> = (0..declarations.len()).collect();
     let mut cyclic = vec![false; declarations.len()];
-    let mut entries = vec![BTreeMap::new(); declarations.len()];
+    let mut entries = vec![BTreeMap::new(); declarations.len()]; // LOOKUP
     while unbound.contains(&true) {
         let context = view.conditions(base);
-        let mut dependencies = vec![BTreeSet::new(); declarations.len()];
+        let mut dependencies = vec![BTreeSet::new(); declarations.len()]; // LOOKUP
         for (index, declaration) in declarations.iter().enumerate() {
             let group = groups[index];
             pending[index].retain_mut(|(entry, file, pack, text, evaluation)| {
@@ -298,10 +300,10 @@ fn admit_datapack_registries(
                 BTreeMap::new()
             });
             view.ids
-                .insert(declaration.key.clone(), entries.keys().cloned().collect());
+                .insert(declaration.key.clone(), entries.keys().cloned().collect()); // ORDER-FREE: sorted keys
             view.tags.insert(
                 declaration.key.clone(),
-                tags.iter()
+                tags.iter() // ORDER-FREE: sorted keys
                     .map(|(tag, members)| (tag.clone(), !members.is_empty()))
                     .collect(),
             );
@@ -342,7 +344,7 @@ pub fn worldgen_load_conditions(
     resources: &std::path::Path,
     packs: &[&sunrise_level::datapack::DataPack],
 ) -> sunrise_game_data::Result<sunrise_world::conditions::LoadConditions> {
-    let mut pack_tag_files: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut pack_tag_files: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new(); // LOOKUP
     for pack in packs {
         if pack.id == "vanilla" {
             continue;
@@ -368,7 +370,7 @@ pub fn worldgen_load_conditions(
             }
         }
     }
-    let files: Vec<(String, Vec<Vec<u8>>)> = pack_tag_files.into_iter().collect();
+    let files: Vec<(String, Vec<Vec<u8>>)> = pack_tag_files.into_iter().collect(); // ORDER-FREE: sorted keys
     let tag_overlay = sunrise_world::loot::PackOverlay {
         conditions: &sunrise_world::conditions::LoadConditions::vanilla(),
         files: &files,

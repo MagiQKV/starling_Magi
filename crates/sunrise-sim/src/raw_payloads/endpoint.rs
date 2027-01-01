@@ -158,33 +158,9 @@ pub struct ValidatedBundle<'a> {
 }
 
 impl<'a> ValidatedBundle<'a> {
-    /// Validate `bundle`'s entry count, `Droppable` channel refusal, and all typed tokens once
-    /// against the installed payload table.
+    /// Validate `bundle`'s entry count, `Droppable` refusal and typed tokens via the shared validator.
     pub fn validate(bundle: &'a mod_api::PayloadBundle) -> Result<Self, PayloadSendError> {
-        let raw_entries = mod_api::__private::game::bundled_payloads(bundle);
-        if raw_entries.len() > mod_api::PAYLOAD_BUNDLE_LIMIT {
-            return Err(PayloadSendError::BundleTooLarge {
-                count: raw_entries.len() as u64,
-                limit: mod_api::PAYLOAD_BUNDLE_LIMIT as u64,
-            });
-        }
-        let installed = mod_api::__private::game::installed_payloads();
-        let mut entries = Vec::with_capacity(raw_entries.len());
-        for (id, bytes, token) in raw_entries {
-            if let Some(token) = token {
-                match installed.as_ref() {
-                    Some(table) => table.check_token(token)?,
-                    None => return Err(PayloadSendError::StaleToken(token.id.clone())),
-                }
-            }
-            if installed
-                .as_ref()
-                .is_some_and(|table| table.drop_counters(&id.0).is_some())
-            {
-                return Err(PayloadSendError::DroppableInBundle(id.clone()));
-            }
-            entries.push((id, bytes));
-        }
+        let entries = mod_api::__private::game::validate_payload_bundle(bundle)?;
         Ok(Self { entries })
     }
 

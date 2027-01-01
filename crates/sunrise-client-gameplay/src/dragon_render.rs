@@ -21,7 +21,7 @@ pub fn dragon_rays(
     let outer = 0x00FF_00FF;
     let mut random = LegacyRandom::new(432);
     let mut m = base;
-    let count = ((t + t * t) / 2.0 * 60.0).floor() as i32;
+    let count = dragon_ray_count(t);
     let half_sqrt3 = 3f32.sqrt() / 2.0;
     let tau = std::f32::consts::TAU;
     for _ in 0..count {
@@ -56,6 +56,11 @@ pub fn dragon_rays(
             }
         }
     }
+}
+
+/// How many rays `submitRays` draws at `t` into dying (`deathTime / 200`), three quads each.
+pub fn dragon_ray_count(t: f32) -> usize {
+    ((t + t * t) / 2.0 * 60.0).floor().max(0.0) as usize
 }
 
 /// The dying model's colour, `ARGB.white(1 - deathTime / 200)`: `Mth.floor` of the alpha

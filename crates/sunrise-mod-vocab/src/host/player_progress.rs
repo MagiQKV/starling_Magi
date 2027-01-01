@@ -26,7 +26,7 @@ pub trait PlayerProgressBackend {
     /// unobtained (`obtained_at: None`), `completed_requirements == 0`, and `done == false`.
     /// Reads live state rather than the save file, including inside
     /// `player_advancement_progress` and `player_advancement_done` (after the criterion
-    /// change) and when a nested player turn has displaced the player.
+    /// change) and when a nested player turn has suspended the player.
     ///
     /// Returns `None` for an unknown advancement id, a stale, offline or unavailable
     /// player, or a client host, and until the engine has loaded the player's
@@ -63,7 +63,7 @@ pub trait PlayerProgressBackendMut {
     /// Returns `Ok(true)` when progress changed (or would change inside a transaction) and
     /// `Ok(false)` when nothing changed (such as an already-obtained criterion or an
     /// already-done advancement with `None`). Refuses clients (`NotServer`), stale, offline,
-    /// dead, displaced or unreachable players (`PlayerUnavailable`), unknown advancements
+    /// dead, suspended or unreachable players (`PlayerUnavailable`), unknown advancements
     /// (`UnknownAdvancement`), and unknown criterion names (`UnknownCriterion`).
     fn player_award_advancement(
         &mut self,
@@ -88,7 +88,7 @@ pub trait PlayerProgressBackendMut {
     ///
     /// Returns `Ok(true)` when progress changed (or would change inside a transaction) and
     /// `Ok(false)` when nothing was obtained. Refuses clients (`NotServer`), stale, offline,
-    /// dead, displaced or unreachable players (`PlayerUnavailable`), unknown advancements
+    /// dead, suspended or unreachable players (`PlayerUnavailable`), unknown advancements
     /// (`UnknownAdvancement`), and unknown criterion names (`UnknownCriterion`).
     fn player_revoke_advancement(
         &mut self,
@@ -106,7 +106,7 @@ pub trait PlayerProgressBackendMut {
     /// chat line and rewards, as the game's own triggers award.
     ///
     /// The acting player is reached inside their hook; another live player
-    /// is reached in their own level. An outer player displaced by a nested turn or a player
+    /// is reached in their own level. A player suspended by a nested turn or a player
     /// whose level could not be entered is unavailable. `Ok(())` means the player was reached,
     /// whether or not anything was granted. A malformed
     /// id is refused, as is an exact built-in trigger key (which uses its own event matcher).
@@ -185,7 +185,7 @@ pub trait PlayerProgressBackendMut {
     /// `ServerStatsCounter.parse` does. An absent `stats` map means empty; decode errors
     /// are logged and recoverable registered entries are retained. Returns `false`
     /// without changing the player if the document is malformed, no map can be decoded,
-    /// or the player is stale or unavailable for writes (including dead or displaced).
+    /// or the player is stale or unavailable for writes (including dead or suspended).
     ///
     /// Omitted counters read as zero. Changed statistic scores follow the replacement,
     /// and changed counts, including zero for removals, go out on the next statistics

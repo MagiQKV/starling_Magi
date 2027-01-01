@@ -1,5 +1,7 @@
 use super::{HashMap, HashSet, PackOverlay, Path, Result};
 use std::sync::Arc;
+use sunrise_core::identifier::Identifier;
+use sunrise_game_data::tags::{EntityTypeTag, RegistrySource};
 
 /// One generation of bound entity type tags. The ordered view is sent to
 /// clients; the membership and type bits answer gameplay queries.
@@ -13,90 +15,90 @@ pub struct EntityTypeTags {
 
 /// The fixed vanilla tags gameplay asks about, each resolved to one bit per
 /// entity type whenever the membership is bound or reloaded.
-const FLAGS: [(&str, u32); 22] = [
+const FLAGS: [(EntityTypeTag, u32); 22] = [
     (
-        "minecraft:burn_in_daylight",
+        EntityTypeTag::BurnInDaylight,
         EntityTypeTags::BURN_IN_DAYLIGHT,
     ),
     (
-        "minecraft:powder_snow_walkable_mobs",
+        EntityTypeTag::PowderSnowWalkableMobs,
         EntityTypeTags::POWDER_SNOW_WALKABLE,
     ),
     (
-        "minecraft:can_breathe_under_water",
+        EntityTypeTag::CanBreatheUnderWater,
         EntityTypeTags::CAN_BREATHE_UNDER_WATER,
     ),
     (
-        "minecraft:dismounts_underwater",
+        EntityTypeTag::DismountsUnderwater,
         EntityTypeTags::DISMOUNTS_UNDERWATER,
     ),
     (
-        "minecraft:non_controlling_rider",
+        EntityTypeTag::NonControllingRider,
         EntityTypeTags::NON_CONTROLLING_RIDER,
     ),
     (
-        "minecraft:cannot_be_age_locked",
+        EntityTypeTag::CannotBeAgeLocked,
         EntityTypeTags::CANNOT_BE_AGE_LOCKED,
     ),
     (
-        "minecraft:beehive_inhabitors",
+        EntityTypeTag::BeehiveInhabitors,
         EntityTypeTags::BEEHIVE_INHABITORS,
     ),
     (
-        "minecraft:cannot_be_pushed_onto_boats",
+        EntityTypeTag::CannotBePushedOntoBoats,
         EntityTypeTags::CANNOT_BE_PUSHED_ONTO_BOATS,
     ),
     (
-        "minecraft:can_turn_in_boats",
+        EntityTypeTag::CanTurnInBoats,
         EntityTypeTags::CAN_TURN_IN_BOATS,
     ),
     (
-        "minecraft:inverted_healing_and_harm",
+        EntityTypeTag::InvertedHealingAndHarm,
         EntityTypeTags::INVERTED_HEALING_AND_HARM,
     ),
     (
-        "minecraft:can_float_while_ridden",
+        EntityTypeTag::CanFloatWhileRidden,
         EntityTypeTags::CAN_FLOAT_WHILE_RIDDEN,
     ),
     (
-        "minecraft:axolotl_always_hostiles",
+        EntityTypeTag::AxolotlAlwaysHostiles,
         EntityTypeTags::AXOLOTL_ALWAYS_HOSTILES,
     ),
     (
-        "minecraft:axolotl_hunt_targets",
+        EntityTypeTag::AxolotlHuntTargets,
         EntityTypeTags::AXOLOTL_HUNT_TARGETS,
     ),
     (
-        "minecraft:freeze_immune_entity_types",
+        EntityTypeTag::FreezeImmuneEntityTypes,
         EntityTypeTags::FREEZE_IMMUNE,
     ),
     (
-        "minecraft:fall_damage_immune",
+        EntityTypeTag::FallDamageImmune,
         EntityTypeTags::FALL_DAMAGE_IMMUNE,
     ),
     (
-        "minecraft:immune_to_infested",
+        EntityTypeTag::ImmuneToInfested,
         EntityTypeTags::IMMUNE_TO_INFESTED,
     ),
     (
-        "minecraft:immune_to_oozing",
+        EntityTypeTag::ImmuneToOozing,
         EntityTypeTags::IMMUNE_TO_OOZING,
     ),
     (
-        "minecraft:ignores_poison_and_regen",
+        EntityTypeTag::IgnoresPoisonAndRegen,
         EntityTypeTags::IGNORES_POISON_AND_REGEN,
     ),
     (
-        "minecraft:cannot_be_dismounted_by_item_usage",
+        EntityTypeTag::CannotBeDismountedByItemUsage,
         EntityTypeTags::CANNOT_BE_DISMOUNTED_BY_ITEM_USAGE,
     ),
-    ("minecraft:raiders", EntityTypeTags::RAIDERS),
+    (EntityTypeTag::Raiders, EntityTypeTags::RAIDERS),
     (
-        "minecraft:not_affected_by_geysers",
+        EntityTypeTag::NotAffectedByGeysers,
         EntityTypeTags::NOT_AFFECTED_BY_GEYSERS,
     ),
     (
-        "minecraft:redirectable_projectile",
+        EntityTypeTag::RedirectableProjectile,
         EntityTypeTags::REDIRECTABLE_PROJECTILE,
     ),
 ];
@@ -156,7 +158,7 @@ impl EntityTypeTags {
             .iter()
             .map(|(tag, values)| (tag.clone(), values.iter().cloned().collect()))
             .collect();
-        let flags = FLAGS.map(|(tag, bit)| (members.get(tag), bit));
+        let flags = FLAGS.map(|(tag, bit)| (members.get(tag.id()), bit));
         let bits = ids
             .iter()
             .map(|id| {
@@ -170,6 +172,18 @@ impl EntityTypeTags {
             ordered,
             members: Arc::new(members),
             bits,
+        }
+    }
+
+    /// The bound ids and flattened membership, as `TagGeneration::bind` reads them.
+    pub fn registry_source(&self) -> RegistrySource {
+        let parse = |id: &String| Identifier::parse(id).ok();
+        let tags = self.ordered.iter().filter_map(|(tag, values)| {
+            Some((parse(tag)?, values.iter().filter_map(parse).collect()))
+        });
+        RegistrySource {
+            ids: self.ids.iter().filter_map(parse).collect(),
+            tags: tags.collect(),
         }
     }
 
@@ -222,13 +236,14 @@ mod tests {
             EntityTypeTags::from_ordered(
                 FLAGS
                     .iter()
-                    .map(|(tag, _)| ((*tag).to_owned(), vec![member.to_owned()]))
+                    .map(|(tag, _)| (tag.id().to_owned(), vec![member.to_owned()]))
                     .collect(),
                 ids.clone(),
             )
         };
         let (first, reloaded) = (bind("test:a"), bind("test:b"));
         for (tag, bit) in FLAGS {
+            let tag = tag.id();
             assert!(first.has_flag("test:a", bit), "{tag}");
             assert!(!first.has_flag("test:b", bit), "{tag}");
             assert!(!reloaded.has_flag("test:a", bit), "{tag}");

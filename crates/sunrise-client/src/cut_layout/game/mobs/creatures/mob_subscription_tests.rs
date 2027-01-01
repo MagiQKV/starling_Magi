@@ -8,20 +8,31 @@ fn empty_mod_never_defers_taming_or_block_destruction() {
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new("empty", Box::new(Empty))].into();
     mod_platform::testing::with_mods(mods, || {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            let world = game.mob_world_base(&[]);
-            assert!(!world.asks_animal_tame && !world.asks_living_destroy_block);
-            let mut cancel = false;
-            game.native_animal_tame(1, 1, 2, "minecraft:horse", &mut cancel);
-            game.native_living_destroy_block(
-                2,
-                "minecraft:ravager",
-                [0; 3],
-                game.world.air,
-                &mut cancel,
-            );
-            let world = game.mob_world_base(&[]);
-            assert!(!world.asks_animal_tame && !world.asks_living_destroy_block);
-            assert!(!cancel);
+            game.with_turn(|game, lp| {
+                let at = sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: &*game,
+                    lp: &*lp,
+                };
+                let world = at.mob_world_base(&[]);
+                assert!(!world.asks_animal_tame && !world.asks_living_destroy_block);
+                let mut cancel = false;
+                game.native_animal_tame(lp, 1, 1, 2, "minecraft:horse", &mut cancel);
+                game.native_living_destroy_block(
+                    lp,
+                    2,
+                    "minecraft:ravager",
+                    [0; 3],
+                    lp.common.lv.world.air,
+                    &mut cancel,
+                );
+                let at = sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: &*game,
+                    lp: &*lp,
+                };
+                let world = at.mob_world_base(&[]);
+                assert!(!world.asks_animal_tame && !world.asks_living_destroy_block);
+                assert!(!cancel);
+            });
         });
     });
 }

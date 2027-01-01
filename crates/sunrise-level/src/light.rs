@@ -110,6 +110,7 @@ impl LightTables {
         let mut status = SectionStatus::default();
         chunk.light_support = SectionMask::EMPTY;
         chunk.light_sky = shape.sky_light;
+        // ORDER-FREE: chunk.sections is a Vec
         for s in 0..chunk.sections.len() {
             if shape.has_section(first + s as i32)
                 && chunk.sections[s]
@@ -154,7 +155,7 @@ impl LightTables {
     /// used by `light_chunk`'s flood fill.
     fn rebuild_cache(&mut self) {
         let empty: (bool, [u16; 6]) = (false, [EMPTY; 6]);
-        let mut by_config: HashMap<(bool, [u16; 6]), u16> = HashMap::new();
+        let mut by_config: FxHashMap<(bool, [u16; 6]), u16> = FxHashMap::default(); // LOOKUP
         by_config.insert(empty, 0);
         let mut configs: Vec<(bool, [u16; 6])> = vec![empty];
         let mut info = vec![0u32; self.cells.len()];
@@ -210,8 +211,8 @@ impl LightTables {
         let mut tables = Self::new(facts);
         let block = VoxelShape::block();
         let mut shapes: Vec<VoxelShape> = vec![VoxelShape::empty(), block.clone()];
-        let mut by_geometry: HashMap<Vec<u64>, u16> = HashMap::new();
-        let mut by_shape: HashMap<*const VoxelShape, [u16; 6]> = HashMap::new();
+        let mut by_geometry: FxHashMap<Vec<u64>, u16> = FxHashMap::default(); // LOOKUP
+        let mut by_shape: FxHashMap<*const VoxelShape, [u16; 6]> = FxHashMap::default(); // LOOKUP
         for (id, cell) in tables.cells.iter_mut().enumerate() {
             let state = &facts.states[id];
             // LightEngine.isEmptyShape: !canOcclude || !useShapeForLightOcclusion.
@@ -357,7 +358,7 @@ impl LightTables {
     /// Whether the chunk may hold a `dynamic_light` state, whose cells the game asks before the
     /// light engine reads the chunk (`Chunk::dynamic_pending`).
     pub fn holds_dynamic(&self, chunk: &Chunk) -> bool {
-        self.dynamic && chunk.sections.iter().any(|s| self.section_holds_dynamic(s))
+        self.dynamic && chunk.sections.iter().any(|s| self.section_holds_dynamic(s)) // ORDER-FREE: chunk.sections is a Vec
     }
     /// The cells of `chunk`'s sections that `wanted` takes (by section index) holding a
     /// `dynamic_light` state, with their [`Chunk::dynamic_emission`] key and world position:
@@ -368,6 +369,7 @@ impl LightTables {
         wanted: impl Fn(usize) -> bool,
     ) -> Vec<(u32, [i32; 3], u32)> {
         let mut cells = Vec::new();
+        // ORDER-FREE: chunk.sections is a Vec
         for (s, section) in chunk.sections.iter().enumerate() {
             if !wanted(s) || !self.section_holds_dynamic(section) {
                 continue;
@@ -510,7 +512,7 @@ struct RelightScratch {
     decrease: VecDeque<(Pos, u8)>,
     cleared: Vec<Pos>,
     increase: VecDeque<Pos>,
-    sources: FxHashMap<(i32, i32), i32>,
+    sources: FxHashMap<(i32, i32), i32>, // LOOKUP
 }
 
 impl RelightScratch {
@@ -550,7 +552,7 @@ struct At<'a> {
     x: usize,
     y: usize,
     z: usize,
-    dynamic: &'a FxHashMap<u32, u8>,
+    dynamic: &'a FxHashMap<u32, u8>, // LOOKUP
 }
 impl At<'_> {
     /// The region index of the section's row `row` (`ly << 4 | lz`), the
@@ -682,6 +684,7 @@ fn light_chunk_with_scratch(
     // Highest occupied section in the region bounds the work.
     let mut top_section = 0;
     for chunk in region.iter().flatten().flatten() {
+        // ORDER-FREE: chunk.sections is a Vec
         for (i, s) in chunk.sections.iter().enumerate().rev() {
             if !s.is_uniform(0) {
                 top_section = top_section.max(i + 1);
@@ -714,6 +717,7 @@ fn light_chunk_with_scratch(
         for (dx, chunk) in row.iter().enumerate() {
             let Some(chunk) = chunk else { continue };
             let x_base = dx * 16;
+            // ORDER-FREE: chunk.sections is a Vec
             for (si, section) in chunk.sections.iter().enumerate().take(top_section) {
                 if section.is_uniform(0) {
                     continue;
@@ -905,6 +909,7 @@ fn pack_lighting(
 /// Move a worker's light into current sections, preserving later block/biome
 /// edits and immutable snapshots retained by other workers.
 pub fn apply_lighting(chunk: &mut Chunk, lights: Vec<Light>) {
+    // ORDER-FREE: chunk.sections is a Vec
     for (s, light) in lights.into_iter().take(chunk.sections.len()).enumerate() {
         // A shared section already lit so stays as it is.
         if let (Light::Uniform(a), Light::Uniform(b)) = (&chunk.sections[s].light, &light)
@@ -921,6 +926,7 @@ pub fn apply_lighting(chunk: &mut Chunk, lights: Vec<Light>) {
 /// light changed and adds the cells that changed to `changed`.
 pub fn apply_relighting(chunk: &mut Chunk, lights: Vec<Light>, changed: &mut LightChanges) {
     changed.keyed(chunk.layout());
+    // ORDER-FREE: chunk.sections is a Vec
     for (sy, light) in lights.into_iter().take(chunk.sections.len()).enumerate() {
         let classes = light_diff_classes(&chunk.sections[sy].light, &light);
         if classes != 0 {
@@ -1221,6 +1227,7 @@ fn hydrate_light<L: AsRef<[u8]>>(
     let sections = chunk.sections.len();
     let mut above = [15 * u8::from(sky_light); 256];
     let mut stored = [SectionMask::EMPTY; 2];
+    // ORDER-FREE: a count, not a map
     for b in (0..sections + 2).rev() {
         let (sky, block) = layers.get(b).map_or((None, None), |(sky, block)| {
             (
@@ -1345,6 +1352,7 @@ fn edit_light_layers<L: AsRef<[u8]>>(
     let mut changed = SectionMask::EMPTY;
     let mut unchanged_source = None;
     let mut refresh = false;
+    // ORDER-FREE: a count, not a map
     for b in (0..sections + 2).rev() {
         let drop = removed.contains(b);
         if drop {
@@ -1509,7 +1517,7 @@ struct Region<'w> {
     layout: ColumnLayout,
     slots: Vec<Slot>,
     /// Section key (cx, s, cz) to slot, `NONE` where the chunk isn't lit.
-    index: FxHashMap<Pos, u32>,
+    index: FxHashMap<Pos, u32>, // LOOKUP
     last: (Pos, u32),
     prev: (Pos, u32),
 }
@@ -1675,7 +1683,7 @@ type Pos = (i32, i32, i32);
 /// class says which neighbouring sections a change dirties too.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LightChanges {
-    sections: FxHashMap<Pos, u32>,
+    sections: FxHashMap<Pos, u32>, // LOOKUP
     /// The column the section indexes count in.
     layout: ColumnLayout,
 }
@@ -1841,6 +1849,7 @@ impl LightChanges {
             reach
         };
         let sections = self.layout.sections() as i32;
+        // ORDER-FREE: production callers insert into sets
         for (&(x, sy, z), &classes) in &self.sections {
             let mut offsets = 0;
             let mut rest = classes;
@@ -1931,6 +1940,7 @@ pub fn beside_unlit(changed: &LightChanges, unlit: impl Fn(i32, i32) -> bool) ->
     let mut columns: Vec<(i32, i32)> = changed.sections().map(|(x, _, z)| (x, z)).collect();
     columns.sort_unstable();
     columns.dedup();
+    // ORDER-FREE: Vec, sorted and deduped above
     columns.retain(|&(x, z)| {
         (-1..=1).any(|dz| (-1..=1).any(|dx| (dx, dz) != (0, 0) && unlit(x + dx, z + dz)))
     });
@@ -1950,7 +1960,7 @@ fn relight_region(
     if sky_light {
         let (min_y, max_y) = (world.layout.min_y(), world.layout.max_y());
         let mut seeds = positions.to_vec();
-        let mut columns: FxHashMap<(i32, i32), i32> = FxHashMap::default();
+        let mut columns: FxHashMap<(i32, i32), i32> = FxHashMap::default(); // LOOKUP
         crate::spans::time("lt_columns", || {
             for &(x, _, z) in positions {
                 if columns.contains_key(&(x, z)) {
@@ -2227,14 +2237,14 @@ pub mod tests {
             3,
         )
     }
-    pub fn world(edit: impl Fn(&mut Chunk)) -> HashMap<(i32, i32), Arc<Chunk>> {
+    pub fn world(edit: impl Fn(&mut Chunk)) -> FxHashMap<(i32, i32), Arc<Chunk>> {
         world_of(crate::chunk::ColumnLayout::VANILLA, edit)
     }
     /// Lit chunks around (0, 0) of `layout`, stone up to y 0.
     fn world_of(
         layout: crate::chunk::ColumnLayout,
         edit: impl Fn(&mut Chunk),
-    ) -> HashMap<(i32, i32), Arc<Chunk>> {
+    ) -> FxHashMap<(i32, i32), Arc<Chunk>> {
         lit_world(layout, &tables(), edit)
     }
     /// `world_of`, lit with `tables`.
@@ -2242,8 +2252,8 @@ pub mod tests {
         layout: crate::chunk::ColumnLayout,
         tables: &LightTables,
         edit: impl Fn(&mut Chunk),
-    ) -> HashMap<(i32, i32), Arc<Chunk>> {
-        let mut chunks = HashMap::new();
+    ) -> FxHashMap<(i32, i32), Arc<Chunk>> {
+        let mut chunks = FxHashMap::default(); // LOOKUP
         for z in -1..=1 {
             for x in -1..=1 {
                 let mut c = Chunk::with_layout(x, z, layout);
@@ -2272,10 +2282,10 @@ pub mod tests {
             .collect();
         lit.into_iter().collect()
     }
-    fn sky(world: &HashMap<(i32, i32), Arc<Chunk>>, x: i32, y: i32, z: i32) -> u8 {
+    fn sky(world: &FxHashMap<(i32, i32), Arc<Chunk>>, x: i32, y: i32, z: i32) -> u8 {
         world[&(x >> 4, z >> 4)].light(x & 15, y, z & 15) >> 4
     }
-    fn block(world: &HashMap<(i32, i32), Arc<Chunk>>, x: i32, y: i32, z: i32) -> u8 {
+    fn block(world: &FxHashMap<(i32, i32), Arc<Chunk>>, x: i32, y: i32, z: i32) -> u8 {
         world[&(x >> 4, z >> 4)].light(x & 15, y, z & 15) & 15
     }
 
@@ -2295,7 +2305,7 @@ pub mod tests {
         LightTables::from_parts(cells, occludes, 3)
     }
     /// A lamp at (8, 0, 8) lit by its chunk's light job, with a part's answer stored for it.
-    fn lamp_world(tables: &LightTables, answer: Option<u8>) -> HashMap<(i32, i32), Arc<Chunk>> {
+    fn lamp_world(tables: &LightTables, answer: Option<u8>) -> FxHashMap<(i32, i32), Arc<Chunk>> {
         lit_world(crate::chunk::ColumnLayout::VANILLA, tables, |c| {
             c.set(8, 0, 8, LAMP);
             if let Some(answer) = answer {
@@ -2305,7 +2315,7 @@ pub mod tests {
         })
     }
     /// Sets a block of the centre chunk and relights it, as an edit is.
-    fn edit(w: &mut HashMap<(i32, i32), Arc<Chunk>>, tables: &LightTables, p: Pos, state: u32) {
+    fn edit(w: &mut FxHashMap<(i32, i32), Arc<Chunk>>, tables: &LightTables, p: Pos, state: u32) {
         Arc::make_mut(w.get_mut(&(0, 0)).unwrap()).set(p.0, p.1, p.2, state);
         let mut changed = LightChanges::default();
         relight(w, tables, true, &[p], false, &mut changed);
@@ -2438,7 +2448,7 @@ pub mod tests {
     #[test]
     fn an_edit_beside_a_column_not_lit_yet_lights_the_column_again() {
         let tables = tables();
-        let mut w: HashMap<(i32, i32), Arc<Chunk>> = HashMap::new();
+        let mut w: FxHashMap<(i32, i32), Arc<Chunk>> = FxHashMap::default();
         for z in -1..=1 {
             for x in -1..=1 {
                 let mut c = Chunk::empty(x, z);
@@ -2455,7 +2465,7 @@ pub mod tests {
                 w.insert((x, z), Arc::new(c));
             }
         }
-        let light = |w: &HashMap<(i32, i32), Arc<Chunk>>, (x, z): (i32, i32)| {
+        let light = |w: &FxHashMap<(i32, i32), Arc<Chunk>>, (x, z): (i32, i32)| {
             let region: [[Option<&Chunk>; 3]; 3] = std::array::from_fn(|dz| {
                 std::array::from_fn(|dx| {
                     w.get(&(x + dx as i32 - 1, z + dz as i32 - 1)).map(|c| &**c)
@@ -2498,7 +2508,7 @@ pub mod tests {
         let mut w = world(|_| {});
         Arc::make_mut(w.get_mut(&(1, 0)).unwrap()).lit = false;
         let before = w.clone();
-        let same = |w: &HashMap<(i32, i32), Arc<Chunk>>, key| {
+        let same = |w: &FxHashMap<(i32, i32), Arc<Chunk>>, key| {
             w[&key]
                 .sections
                 .iter()
@@ -2537,7 +2547,7 @@ pub mod tests {
         let mut w = world(|c| {
             c.set(8, 0, 8, TORCH);
         });
-        let block = |w: &HashMap<(i32, i32), Arc<Chunk>>, p: Pos| {
+        let block = |w: &FxHashMap<(i32, i32), Arc<Chunk>>, p: Pos| {
             w[&(p.0 >> 4, p.2 >> 4)].light(p.0 & 15, p.1, p.2 & 15) & 15
         };
         for (x, y, z) in [(9, 0, 8), (10, 0, 8), (10, 1, 8), (11, 1, 9), (8, 0, 9)] {
@@ -3095,6 +3105,7 @@ pub mod tests {
     ) -> Vec<Arc<crate::chunk::Section>> {
         let at = |x: usize, y: usize, z: usize| (y * W + z) * W + x;
         let mut sections = Vec::with_capacity(SECTIONS);
+        // ORDER-FREE: chunk.sections is a Vec
         for (si, section) in center.sections.iter().enumerate() {
             let mut out = (**section).clone();
             if si * 16 >= h {
@@ -3124,6 +3135,7 @@ pub mod tests {
         sections
     }
     fn baseline_apply(chunk: &mut Chunk, sections: Vec<Arc<crate::chunk::Section>>) {
+        // ORDER-FREE: chunk.sections is a Vec
         for (target, lit) in chunk.sections.iter_mut().zip(sections) {
             let mut section = (**target).clone();
             section.light = lit.light.clone();
@@ -3360,6 +3372,7 @@ pub mod tests {
         let sections = region[1][1].expect("centre chunk").sections.len();
         let mut top_section = 0;
         for chunk in region.iter().flatten().flatten() {
+            // ORDER-FREE: chunk.sections is a Vec
             for (i, s) in chunk.sections.iter().enumerate().rev() {
                 if !s.is_uniform(0) {
                     top_section = top_section.max(i + 1);
@@ -3378,6 +3391,7 @@ pub mod tests {
         for (dz, row) in region.iter().enumerate() {
             for (dx, chunk) in row.iter().enumerate() {
                 let Some(chunk) = chunk else { continue };
+                // ORDER-FREE: chunk.sections is a Vec
                 for (si, section) in chunk.sections.iter().enumerate().take(top_section) {
                     if section.is_uniform(0) {
                         continue;

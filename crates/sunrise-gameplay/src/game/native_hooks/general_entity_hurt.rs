@@ -20,18 +20,20 @@ impl ServerGame<'_> {
     /// is refused.
     pub(in crate::game) fn hurt_general_row_scoped(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         kind: &str,
         subject: EntityRef,
         source: &HurtSource<'_>,
         amount: f32,
     ) -> GeneralHurtAnswer {
         let mut answer = GeneralHurtAnswer::default();
-        let mut access = GeneralTickAccess {
-            game: self,
+        let mut access = GeneralTickAccess::new(
+            lp,
+            self,
             subject,
             kind,
-            kind_key: mod_api::__private::resolved_entity_type_key(kind),
-        };
+            mod_api::__private::resolved_entity_type_key(kind),
+        );
         native_general_entity_hurt(mod_api::__private::GeneralEntityHurtCall {
             kind,
             subject: EntityServerScope::new(&mut access),

@@ -1,0 +1,3 @@
+ids = ["method:LevelWriteHost::visit_entities_in", "method:LevelWriteHost::entity_teleport_to", "method:LevelWriteHost::entity_teleport_to_level"]
+why = "Block hooks can find entities in their level and teleport them through the server's existing entity services; teleports are queued, running when the batch of block updates the hook ran in finishes, or at the open transaction's outermost commit, and an abort drops them."
+migrate = "Call visit_entities_in from the block hook, then use entity_teleport_to or entity_teleport_to_level on the collected handles after the visit returns."

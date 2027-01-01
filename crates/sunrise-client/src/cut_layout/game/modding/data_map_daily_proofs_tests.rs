@@ -17,15 +17,19 @@ use mod_api::{
     DatapackFieldKind, DatapackRegistrySync, Hooks, Identifier, ItemKey, ModEntry, Registrar,
     RegistrationContext, ReloadContext, Tag,
 };
-use sunrise_client_gameplay::game::{ClientGame, client_side::integrated_client::Integrated};
+use sunrise_client_gameplay::game::{
+    ClientGame, ClientTurn, client_side::integrated_client::Integrated,
+};
 use sunrise_gameplay::game::{
     ServerGame,
     native_guest_turn_tests::open_fixture_hub,
     server_side::{
+        ServerTurn,
         integrated::{Serving, run_test_owner_tasks},
         lan::Owner,
     },
 };
+use sunrise_gameplay_common::game::SideGame as _;
 use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_gameplay_common::game::test_fixtures::fixture_resident_column;
 use sunrise_protocol::crypto::offline_uuid;
@@ -167,21 +171,28 @@ fn item(host: &dyn mod_api::Host, id: &str) -> ItemKey {
     host.item_key(&Identifier::parse(id).unwrap()).unwrap()
 }
 
-fn pump_once(server: &mut ServerGame<'_>, client: &mut ClientGame<'_>) {
-    run_test_owner_tasks(server, &mut |_| panic!("unexpected client handoff"));
-    server.tick_server(true).unwrap();
-    client.poll_remote().unwrap();
+fn pump_once(
+    server: &mut ServerGame<'_>,
+    slp: &mut ServerTurn,
+    client: &mut ClientGame<'_>,
+    clp: &mut ClientTurn,
+) {
+    run_test_owner_tasks(server, slp, &mut |_, _| panic!("unexpected client handoff"));
+    server.tick_server(slp, true).unwrap();
+    client.poll_remote(clp).unwrap();
 }
 
 fn pump_until(
     server: &mut ServerGame<'_>,
+    slp: &mut ServerTurn,
     client: &mut ClientGame<'_>,
-    mut done: impl FnMut(&ClientGame<'_>) -> bool,
+    clp: &mut ClientTurn,
+    mut done: impl FnMut(&ClientGame<'_>, &ClientTurn) -> bool,
 ) {
     let deadline = Instant::now() + TIMEOUT;
-    while !done(client) {
+    while !done(client, clp) {
         assert!(Instant::now() < deadline, "timed out waiting for client");
-        pump_once(server, client);
+        pump_once(server, slp, client, clp);
         std::thread::yield_now();
     }
 }
@@ -191,7 +202,9 @@ fn with_joined_data_map_pair(
     test: impl FnOnce(
         &Path,
         &mut ServerGame<'_>,
+        &mut ServerTurn,
         &mut ClientGame<'_>,
+        &mut ClientTurn,
         &Arc<Mutex<Vec<ClientSyncSnapshot>>>,
     ),
 ) {
@@ -229,53 +242,58 @@ fn with_joined_data_map_pair(
             vec![ModEntry::new("proof", Box::new(probe))].into(),
             || {
                 with_client_game(|client| {
-                    with_game(|server| {
-                        server.load_world(request(scratch.path())).unwrap();
-                        for z in -PLAYER_SPAWN_RADIUS..=PLAYER_SPAWN_RADIUS {
-                            for x in -PLAYER_SPAWN_RADIUS..=PLAYER_SPAWN_RADIUS {
-                                let key = (x, z);
-                                fixture_resident_column(&mut server.world, key);
-                                Arc::make_mut(server.world.chunks.get_mut(&key).unwrap()).lit =
-                                    true;
-                            }
-                        }
-                        let mut saved = server.level.clone();
-                        saved.position = Some([0.5, 64.0, 0.5]);
-                        saved.dimension = server.dim.id().to_owned();
-                        saved.player_extra = Some(saved.player_tag(server.res.items()));
-                        server
-                            .server
-                            .chunk_ticking
-                            .tickets
-                            .add_spawn((0, 0), SpawnTicketKind::Player);
-                        open_fixture_hub(server);
-                        let owner = offline_uuid(PLAYER);
-                        let (tasks, receiver) = mpsc::channel();
-                        let mut integrated = Integrated::stopped_for_test();
-                        integrated.tasks = tasks;
-                        let mut serving = Serving::fixture(0);
-                        serving.flags = integrated.flags.clone();
-                        serving.tasks = receiver;
-                        serving.owner = owner;
-                        server.server.serving = Some(serving);
-                        let host = server.server.lan.as_mut().unwrap();
-                        host.hub.singleplayer_owner = Some(owner);
-                        host.owner = Some(Owner {
-                            uuid: owner,
-                            saved: Some(Box::new(saved)),
-                        });
-                        let pipe = host.hub.lan.connect_local().unwrap();
-                        client.join_world_rest().unwrap();
-                        client.connect_local(pipe, PLAYER).unwrap();
-                        client.client.integrated = Some(integrated);
+                    client.with_here(|client, clp| {
+                        with_game(|server| {
+                            server.with_turn(|server, slp| {
+                                server.load_world(slp, request(scratch.path())).unwrap();
+                                for z in -PLAYER_SPAWN_RADIUS..=PLAYER_SPAWN_RADIUS {
+                                    for x in -PLAYER_SPAWN_RADIUS..=PLAYER_SPAWN_RADIUS {
+                                        let key = (x, z);
+                                        fixture_resident_column(&mut slp.common.lv.world, key);
+                                        Arc::make_mut(
+                                            slp.common.lv.world.chunks.get_mut(&key).unwrap(),
+                                        )
+                                        .lit = true;
+                                    }
+                                }
+                                let mut saved = server.level.clone();
+                                saved.position = Some([0.5, 64.0, 0.5]);
+                                saved.dimension = slp.common.lv.dim().id().to_owned();
+                                saved.player_extra = Some(saved.player_tag(server.res.items()));
+                                slp.lv
+                                    .chunk_ticking
+                                    .tickets
+                                    .add_spawn((0, 0), SpawnTicketKind::Player);
+                                open_fixture_hub(server, slp);
+                                let owner = offline_uuid(PLAYER);
+                                let (tasks, receiver) = mpsc::channel();
+                                let mut integrated = Integrated::stopped_for_test();
+                                integrated.tasks = tasks;
+                                let mut serving = Serving::fixture(0);
+                                serving.flags = integrated.flags.clone();
+                                serving.tasks = receiver;
+                                serving.owner = owner;
+                                server.server.serving = Some(serving);
+                                let host = server.server.lan.as_mut().unwrap();
+                                host.hub.singleplayer_owner = Some(owner);
+                                host.owner = Some(Owner {
+                                    uuid: owner,
+                                    saved: Some(Box::new(saved)),
+                                });
+                                let pipe = host.hub.lan.connect_local().unwrap();
+                                client.join_world_rest().unwrap();
+                                client.connect_local(clp, pipe, PLAYER).unwrap();
+                                client.client.integrated = Some(integrated);
 
-                        pump_until(server, client, |client| {
-                            client.client.remote.as_ref().is_some_and(|remote| {
-                                remote.logged_in && remote.client_data_maps_received
-                            }) && client.player.is_some()
-                        });
+                                pump_until(server, slp, client, clp, |client, clp| {
+                                    client.client.remote.as_ref().is_some_and(|remote| {
+                                        remote.logged_in && remote.client_data_maps_received
+                                    }) && clp.common.pl.player.is_some()
+                                });
 
-                        test(&pack, server, client, &client_syncs);
+                                test(&pack, server, slp, client, clp, &client_syncs);
+                            });
+                        });
                     });
                 });
             },
@@ -288,14 +306,15 @@ fn with_joined_data_map_pair(
 fn client_join_reads_synced_data_map_through_typed_api_and_fires_client_sync() {
     with_joined_data_map_pair(
         "cut_layout::game::data_map_daily_proofs_tests::client_join_reads_synced_data_map_through_typed_api_and_fires_client_sync",
-        |_pack, _server, client, client_syncs| {
-            let coal = item(client, "minecraft:coal");
-            let stick = item(client, "minecraft:stick");
-            let stone = item(client, "minecraft:stone");
+        |_pack, _server, _slp, client, clp, client_syncs| {
+            let at = client.at_ref(clp);
+            let coal = item(&at, "minecraft:coal");
+            let stick = item(&at, "minecraft:stick");
+            let stone = item(&at, "minecraft:stone");
 
-            assert_eq!(coal.data(client, &FuelMap), Ok(Some(10)));
-            assert_eq!(stick.data(client, &FuelMap), Ok(Some(5)));
-            assert_eq!(stone.data(client, &FuelMap), Ok(None));
+            assert_eq!(coal.data(&at, &FuelMap), Ok(Some(10)));
+            assert_eq!(stick.data(&at, &FuelMap), Ok(Some(5)));
+            assert_eq!(stone.data(&at, &FuelMap), Ok(None));
 
             let syncs = client_syncs.lock().unwrap();
             assert_eq!(
@@ -312,22 +331,24 @@ fn client_join_reads_synced_data_map_through_typed_api_and_fires_client_sync() {
 fn server_only_data_map_is_absent_on_joined_client() {
     with_joined_data_map_pair(
         "cut_layout::game::data_map_daily_proofs_tests::server_only_data_map_is_absent_on_joined_client",
-        |_pack, server, client, _client_syncs| {
-            let server_coal = item(server, "minecraft:coal");
-            let client_coal = item(client, "minecraft:coal");
+        |_pack, server, slp, client, clp, _client_syncs| {
+            let server_at = server.at_ref(slp);
+            let client_at = client.at_ref(clp);
+            let server_coal = item(&server_at, "minecraft:coal");
+            let client_coal = item(&client_at, "minecraft:coal");
 
             assert_eq!(
-                server_coal.data(server, &SecretMap),
+                server_coal.data(&server_at, &SecretMap),
                 Ok(Some(999)),
                 "server must still hold its ServerOnly map"
             );
             assert_eq!(
-                client_coal.data(client, &SecretMap),
+                client_coal.data(&client_at, &SecretMap),
                 Err(DataMapError::UnknownType),
                 "ServerOnly map must not be present on the client"
             );
             assert_eq!(
-                mod_api::data_map_entries(client, "minecraft:item", "proof:secret"),
+                mod_api::data_map_entries(&client_at, "minecraft:item", "proof:secret"),
                 Err(DataMapError::UnknownType),
                 "ServerOnly map entries must not be exposed on the client"
             );
@@ -340,32 +361,37 @@ fn server_only_data_map_is_absent_on_joined_client() {
 fn real_reload_updates_client_data_map_and_fires_client_sync_again() {
     with_joined_data_map_pair(
         "cut_layout::game::data_map_daily_proofs_tests::real_reload_updates_client_data_map_and_fires_client_sync_again",
-        |pack, server, client, client_syncs| {
-            let coal = item(client, "minecraft:coal");
-            let stick = item(client, "minecraft:stick");
-            let diamond = item(client, "minecraft:diamond");
-            assert_eq!(coal.data(client, &FuelMap), Ok(Some(10)));
-            assert_eq!(stick.data(client, &FuelMap), Ok(Some(5)));
+        |pack, server, slp, client, clp, client_syncs| {
+            let at = client.at_ref(clp);
+            let coal = item(&at, "minecraft:coal");
+            let stick = item(&at, "minecraft:stick");
+            let diamond = item(&at, "minecraft:diamond");
+            assert_eq!(coal.data(&at, &FuelMap), Ok(Some(10)));
+            assert_eq!(stick.data(&at, &FuelMap), Ok(Some(5)));
             assert_eq!(client_syncs.lock().unwrap().len(), 1);
 
             write(
                 &pack.join("data/proof/data_maps/item/fuel.json"),
                 r#"{"values":{"minecraft:coal":42,"minecraft:diamond":7}}"#,
             );
-            assert!(server.run_command("reload"));
+            assert!(server.run_command(slp, "reload"));
 
-            pump_until(server, client, |_| client_syncs.lock().unwrap().len() >= 2);
+            pump_until(server, slp, client, clp, |_, _| {
+                client_syncs.lock().unwrap().len() >= 2
+            });
 
-            let server_coal = item(server, "minecraft:coal");
-            let server_stick = item(server, "minecraft:stick");
-            let server_diamond = item(server, "minecraft:diamond");
-            assert_eq!(server_coal.data(server, &FuelMap), Ok(Some(42)));
-            assert_eq!(server_diamond.data(server, &FuelMap), Ok(Some(7)));
-            assert_eq!(server_stick.data(server, &FuelMap), Ok(None));
+            let server_at = server.at_ref(slp);
+            let server_coal = item(&server_at, "minecraft:coal");
+            let server_stick = item(&server_at, "minecraft:stick");
+            let server_diamond = item(&server_at, "minecraft:diamond");
+            assert_eq!(server_coal.data(&server_at, &FuelMap), Ok(Some(42)));
+            assert_eq!(server_diamond.data(&server_at, &FuelMap), Ok(Some(7)));
+            assert_eq!(server_stick.data(&server_at, &FuelMap), Ok(None));
 
-            assert_eq!(coal.data(client, &FuelMap), Ok(Some(42)));
-            assert_eq!(diamond.data(client, &FuelMap), Ok(Some(7)));
-            assert_eq!(stick.data(client, &FuelMap), Ok(None));
+            let at = client.at_ref(clp);
+            assert_eq!(coal.data(&at, &FuelMap), Ok(Some(42)));
+            assert_eq!(diamond.data(&at, &FuelMap), Ok(Some(7)));
+            assert_eq!(stick.data(&at, &FuelMap), Ok(None));
 
             let syncs = client_syncs.lock().unwrap();
             assert_eq!(
@@ -385,12 +411,14 @@ fn real_reload_updates_client_data_map_and_fires_client_sync_again() {
 fn failed_reload_leaves_server_and_client_data_maps_unchanged() {
     with_joined_data_map_pair(
         "cut_layout::game::data_map_daily_proofs_tests::failed_reload_leaves_server_and_client_data_maps_unchanged",
-        |pack, server, client, client_syncs| {
-            let server_coal = item(server, "minecraft:coal");
-            let server_stick = item(server, "minecraft:stick");
-            let client_coal = item(client, "minecraft:coal");
-            let client_stick = item(client, "minecraft:stick");
-            assert_eq!(client_coal.data(client, &FuelMap), Ok(Some(10)));
+        |pack, server, slp, client, clp, client_syncs| {
+            let server_at = server.at_ref(slp);
+            let client_at = client.at_ref(clp);
+            let server_coal = item(&server_at, "minecraft:coal");
+            let server_stick = item(&server_at, "minecraft:stick");
+            let client_coal = item(&client_at, "minecraft:coal");
+            let client_stick = item(&client_at, "minecraft:stick");
+            assert_eq!(client_coal.data(&client_at, &FuelMap), Ok(Some(10)));
             assert_eq!(client_syncs.lock().unwrap().len(), 1);
 
             write(
@@ -401,25 +429,27 @@ fn failed_reload_leaves_server_and_client_data_maps_unchanged() {
                 &pack.join("data/proof/proof/proof_spell/spark.json"),
                 "{bad json",
             );
-            assert!(!server.run_command("reload"));
+            assert!(!server.run_command(slp, "reload"));
 
             for _ in 0..10 {
-                pump_once(server, client);
+                pump_once(server, slp, client, clp);
                 std::thread::sleep(Duration::from_millis(5));
             }
 
+            let server_at = server.at_ref(slp);
+            let client_at = client.at_ref(clp);
             assert_eq!(
-                server_coal.data(server, &FuelMap),
+                server_coal.data(&server_at, &FuelMap),
                 Ok(Some(10)),
                 "failed reload must keep the server's published rows"
             );
-            assert_eq!(server_stick.data(server, &FuelMap), Ok(Some(5)));
+            assert_eq!(server_stick.data(&server_at, &FuelMap), Ok(Some(5)));
             assert_eq!(
-                client_coal.data(client, &FuelMap),
+                client_coal.data(&client_at, &FuelMap),
                 Ok(Some(10)),
                 "failed reload must keep the client's published rows"
             );
-            assert_eq!(client_stick.data(client, &FuelMap), Ok(Some(5)));
+            assert_eq!(client_stick.data(&client_at, &FuelMap), Ok(Some(5)));
             assert_eq!(
                 client_syncs.lock().unwrap().len(),
                 1,
@@ -434,7 +464,7 @@ fn failed_reload_leaves_server_and_client_data_maps_unchanged() {
 fn large_snapshot_above_one_mib_syncs_and_replaces_on_joined_client() {
     with_joined_data_map_pair(
         "cut_layout::game::data_map_daily_proofs_tests::large_snapshot_above_one_mib_syncs_and_replaces_on_joined_client",
-        |pack, server, client, client_syncs| {
+        |pack, server, slp, client, clp, client_syncs| {
             // Build a >1 MiB synced snapshot (~200 items x 6 KiB = ~1.2 MiB) and deliver it
             // through real `/reload` -> TCP -> joined client receive path -> typed mod API.
             let mut item_ids: Vec<String> = server
@@ -464,16 +494,18 @@ fn large_snapshot_above_one_mib_syncs_and_replaces_on_joined_client() {
                 &pack.join("data/proof/data_maps/item/blob.json"),
                 &payload_json,
             );
-            assert!(server.run_command("reload"));
+            assert!(server.run_command(slp, "reload"));
 
-            pump_until(server, client, |_| client_syncs.lock().unwrap().len() >= 2);
+            pump_until(server, slp, client, clp, |_, _| {
+                client_syncs.lock().unwrap().len() >= 2
+            });
 
-            let first = item(client, &item_ids[0]);
-            let last = item(client, &item_ids[199]);
-            assert_eq!(first.data(client, &BlobMap), Ok(Some(big_value.clone())));
-            assert_eq!(last.data(client, &BlobMap), Ok(Some(big_value)));
-            let entries =
-                mod_api::data_map_entries(client, "minecraft:item", "proof:blob").unwrap();
+            let at = client.at_ref(clp);
+            let first = item(&at, &item_ids[0]);
+            let last = item(&at, &item_ids[199]);
+            assert_eq!(first.data(&at, &BlobMap), Ok(Some(big_value.clone())));
+            assert_eq!(last.data(&at, &BlobMap), Ok(Some(big_value)));
+            let entries = mod_api::data_map_entries(&at, "minecraft:item", "proof:blob").unwrap();
             assert_eq!(entries.len(), 200);
 
             // Second `/reload` replaces the >1 MiB snapshot with a single small row.
@@ -481,17 +513,20 @@ fn large_snapshot_above_one_mib_syncs_and_replaces_on_joined_client() {
                 &pack.join("data/proof/data_maps/item/blob.json"),
                 r#"{"values":{"minecraft:coal":"replaced"}}"#,
             );
-            assert!(server.run_command("reload"));
+            assert!(server.run_command(slp, "reload"));
 
-            pump_until(server, client, |_| client_syncs.lock().unwrap().len() >= 3);
+            pump_until(server, slp, client, clp, |_, _| {
+                client_syncs.lock().unwrap().len() >= 3
+            });
 
-            let coal = item(client, "minecraft:coal");
-            assert_eq!(coal.data(client, &BlobMap), Ok(Some("replaced".to_owned())));
+            let at = client.at_ref(clp);
+            let coal = item(&at, "minecraft:coal");
+            assert_eq!(coal.data(&at, &BlobMap), Ok(Some("replaced".to_owned())));
             let entries_after =
-                mod_api::data_map_entries(client, "minecraft:item", "proof:blob").unwrap();
+                mod_api::data_map_entries(&at, "minecraft:item", "proof:blob").unwrap();
             assert_eq!(entries_after.len(), 1);
             if item_ids[199] != "minecraft:coal" {
-                assert_eq!(last.data(client, &BlobMap), Ok(None));
+                assert_eq!(last.data(&at, &BlobMap), Ok(None));
             }
         },
     );

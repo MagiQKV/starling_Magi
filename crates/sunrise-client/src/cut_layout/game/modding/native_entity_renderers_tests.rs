@@ -90,12 +90,14 @@ static TYPES: [ThrownType; 2] = [
         item: "minecraft:snowball",
         damage: 0.0,
         slot: 0,
+        key: mod_api::__private::entity_types::MARKER,
     },
     ThrownType {
         id: "ruby:dart",
         item: "minecraft:snowball",
         damage: 0.0,
         slot: 1,
+        key: mod_api::__private::entity_types::MARKER,
     },
 ];
 
@@ -170,18 +172,22 @@ fn feet() -> sunrise_core::geometry::Vec3 {
 /// The vertices one frame of mobs and projectiles draws with these thrown types in flight.
 fn thrown_frame(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     kinds: &[&str],
 ) -> Vec<Vertex> {
     use sunrise_sim::projectiles::{Projectile, ProjectileKind, thrown_type};
-    game.entities.projectiles.clear();
+    lp.common.lv.bodies.projectiles = Default::default();
     for (i, kind) in kinds.iter().enumerate() {
         let t = thrown_type(kind).unwrap();
-        let mut p = Projectile::new(ProjectileKind::Thrown(t), feet(), None);
-        p.core.id = 90 + i as u32;
-        game.entities.projectiles.push(p);
+        let type_key = t.key;
+        let projectile = Projectile::new(ProjectileKind::Thrown(t), feet(), None);
+        let bounds = projectile.bounds_at(feet());
+        let key =
+            game.admit_object_replica(lp, 90 + i as u32, type_key, feet(), [0.0, 0.0], bounds);
+        lp.common.lv.bodies.projectiles.insert(key, projectile);
     }
     let mut out = Vec::new();
-    game.mob_geometry(CAMERA, 1.0, &mut out);
+    game.mob_geometry(lp, CAMERA, 1.0, &mut out);
     out
 }
 
@@ -212,6 +218,10 @@ fn in_scene(
         ("ruby:dart".into(), "minecraft:snowball".into(), 0.0),
         ("ruby:spike".into(), "minecraft:snowball".into(), 0.0),
     ]));
+    sunrise_sim::projectiles::bind_thrown_type_keys(|_| {
+        Some(mod_api::__private::entity_types::MARKER)
+    })
+    .unwrap();
     let scene = Scene {
         first: Raised::new(100.0),
         second: Raised::new(200.0),
@@ -248,7 +258,9 @@ fn in_scene(
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
         );
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            game.resolve_entity_renderers();
+            game.with_here(|game, lp| {
+                game.resolve_entity_renderers(lp);
+            });
             check(game, &scene);
         });
     });
@@ -260,11 +272,13 @@ fn a_registered_thrown_type_draws_the_later_renderer_and_no_item() {
     in_scene(
         "a_registered_thrown_type_draws_the_later_renderer_and_no_item",
         |game, scene| {
-            let bolt = thrown_frame(game, &["ruby:bolt"]);
-            assert_eq!(bolt.len(), 4, "one quad and no item: {bolt:?}");
-            assert!(bolt.iter().all(|v| (200.0..=201.0).contains(&above(v))));
-            assert!(scene.second.drew());
-            assert!(!scene.first.drew(), "the replaced registration never draws");
+            game.with_here(|game, lp| {
+                let bolt = thrown_frame(game, lp, &["ruby:bolt"]);
+                assert_eq!(bolt.len(), 4, "one quad and no item: {bolt:?}");
+                assert!(bolt.iter().all(|v| (200.0..=201.0).contains(&above(v))));
+                assert!(scene.second.drew());
+                assert!(!scene.first.drew(), "the replaced registration never draws");
+            });
         },
     );
 }
@@ -275,14 +289,16 @@ fn an_unregistered_thrown_type_still_draws_its_item() {
     in_scene(
         "an_unregistered_thrown_type_still_draws_its_item",
         |game, _| {
-            let dart = thrown_frame(game, &["ruby:dart"]);
-            assert!(!dart.is_empty(), "its snowball item");
-            assert!(
-                dart.iter().all(|v| above(v) < 2.0),
-                "near the entity: {dart:?}"
-            );
-            let both = thrown_frame(game, &["ruby:bolt", "ruby:dart"]);
-            assert_eq!(both.len(), 4 + dart.len());
+            game.with_here(|game, lp| {
+                let dart = thrown_frame(game, lp, &["ruby:dart"]);
+                assert!(!dart.is_empty(), "its snowball item");
+                assert!(
+                    dart.iter().all(|v| above(v) < 2.0),
+                    "near the entity: {dart:?}"
+                );
+                let both = thrown_frame(game, lp, &["ruby:bolt", "ruby:dart"]);
+                assert_eq!(both.len(), 4 + dart.len());
+            });
         },
     );
 }
@@ -293,25 +309,33 @@ fn a_vanilla_boat_is_unchanged_by_a_registration_for_its_type() {
     in_scene(
         "a_vanilla_boat_is_unchanged_by_a_registration_for_its_type",
         |game, scene| {
-            game.entities
-                .boats
-                .push(sunrise_gameplay_common::game::boats_common::Boat::new(
-                    100,
+            game.with_here(|game, lp| {
+                let vessel = sunrise_gameplay_common::game::boats_common::Boat::new(
                     "oak".into(),
                     feet(),
                     0.0,
-                ));
-            let mut boat = Vec::new();
-            game.boat_geometry(CAMERA, 1.0, &mut boat, 0..game.entities.boats.len());
-            assert!(!boat.is_empty(), "its vanilla model");
-            assert!(
-                boat.iter().all(|v| above(v) < 2.0),
-                "near the boat: {boat:?}"
-            );
-            assert!(
-                !scene.boat.drew(),
-                "the boat route does not read the table yet"
-            );
+                );
+                let key = game.admit_object_replica(
+                    lp,
+                    100,
+                    vessel.kind(),
+                    feet(),
+                    [0.0, 0.0],
+                    vessel.bounds_at(feet()),
+                );
+                lp.common.lv.bodies.boats.insert(key, vessel);
+                let mut boat = Vec::new();
+                game.boat_geometry(lp, CAMERA, 1.0, &mut boat, &[key]);
+                assert!(!boat.is_empty(), "its vanilla model");
+                assert!(
+                    boat.iter().all(|v| above(v) < 2.0),
+                    "near the boat: {boat:?}"
+                );
+                assert!(
+                    !scene.boat.drew(),
+                    "the boat route does not read the table yet"
+                );
+            });
         },
     );
 }
@@ -324,29 +348,33 @@ fn a_failed_renderer_falls_back_for_that_frame_and_recovers_on_the_next() {
     in_scene(
         "a_failed_renderer_falls_back_for_that_frame_and_recovers_on_the_next",
         |game, scene| {
-            let _ = mod_api::__private::take_hook_panics();
-            let spike = thrown_frame(game, &["ruby:spike"]);
-            assert!(!spike.is_empty(), "the failing frame: its snowball item");
-            assert!(
-                spike.iter().all(|v| above(v) < 2.0),
-                "the failing frame: no quad kept: {spike:?}"
-            );
-            assert_eq!(scene.spike.calls(), 1);
-            assert!(
-                mod_api::__private::take_hook_panics().is_empty(),
-                "an Err return never queues a panic notice"
-            );
+            game.with_here(|game, lp| {
+                let _ = mod_api::__private::take_hook_panics();
+                let spike = thrown_frame(game, lp, &["ruby:spike"]);
+                assert!(!spike.is_empty(), "the failing frame: its snowball item");
+                assert!(
+                    spike.iter().all(|v| above(v) < 2.0),
+                    "the failing frame: no quad kept: {spike:?}"
+                );
+                assert_eq!(scene.spike.calls(), 1);
+                assert!(
+                    mod_api::__private::take_hook_panics().is_empty(),
+                    "an Err return never queues a panic notice"
+                );
 
-            let spike = thrown_frame(game, &["ruby:spike"]);
-            assert_eq!(scene.spike.calls(), 2, "asked again on the next frame");
-            assert_eq!(spike.len(), 4, "one quad and no item: {spike:?}");
-            assert!(spike.iter().all(|v| (400.0..=401.0).contains(&above(v))));
+                let spike = thrown_frame(game, lp, &["ruby:spike"]);
+                assert_eq!(scene.spike.calls(), 2, "asked again on the next frame");
+                assert_eq!(spike.len(), 4, "one quad and no item: {spike:?}");
+                assert!(spike.iter().all(|v| (400.0..=401.0).contains(&above(v))));
 
-            sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(game);
-            let spike = thrown_frame(game, &["ruby:spike"]);
-            assert_eq!(scene.spike.calls(), 3, "the reload resolved it again");
-            assert_eq!(spike.len(), 4, "one quad and no item: {spike:?}");
-            assert!(spike.iter().all(|v| (400.0..=401.0).contains(&above(v))));
+                sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(
+                    game, lp,
+                );
+                let spike = thrown_frame(game, lp, &["ruby:spike"]);
+                assert_eq!(scene.spike.calls(), 3, "the reload resolved it again");
+                assert_eq!(spike.len(), 4, "one quad and no item: {spike:?}");
+                assert!(spike.iter().all(|v| (400.0..=401.0).contains(&above(v))));
+            });
         },
     );
 }

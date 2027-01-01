@@ -133,117 +133,143 @@ fn reload_conditions_read_candidate_registries_and_bound_tags() {
         .into(),
         || {
             sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
-                    "conditions",
-                    Some("test"),
-                    Some(1),
-                    true,
-                    None,
-                    std::sync::Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
-                )
-                .unwrap();
-                request.save_root = root.to_owned();
-                game.load_world(request).unwrap();
-                let item_tags = |game: &sunrise_gameplay::game::ServerGame<'_>,
-                                 tag: mod_api::TagKey| {
-                    mod_api::Tags::items(game, tag.typed())
-                };
-                let key = |path: &str| {
-                    mod_api::__private::tag_key(
-                        &mod_api::Identifier::parse(&format!("reload_conditions:{path}")).unwrap(),
-                    )
-                    .unwrap()
-                };
-                for (path, _, is_bound) in
-                    sunrise_gameplay_common::game::native_tags::PACK_BINDING_CASES
-                {
-                    let tag = mod_api::__private::tag_key(
-                        &mod_api::Identifier::parse(&format!("binding:{path}")).unwrap(),
+                game.with_turn(|game, lp| {
+                    let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
+                        "conditions",
+                        Some("test"),
+                        Some(1),
+                        true,
+                        None,
+                        std::sync::Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
                     )
                     .unwrap();
-                    assert_eq!(
-                        item_tags(game, tag),
-                        if is_bound {
-                            mod_api::TagMembers::Members(vec![])
-                        } else {
-                            mod_api::TagMembers::Missing
-                        }
-                    );
-                }
-                let empty = key("empty");
-                let flag = key("flag");
-                assert_eq!(item_tags(game, empty), mod_api::TagMembers::Members(vec![]));
-                let flag_members = mod_api::TagMembers::Members(vec![
-                    mod_api::__private::item_key("minecraft:stick").unwrap(),
-                    mod_api::__private::item_key("minecraft:flint").unwrap(),
-                ]);
-                let answers = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                    ["registered", "empty", "absent"].map(|name| {
-                        game.recipes()
-                            .recipe(&format!("reload_conditions:{name}"))
-                            .is_some()
-                    })
-                };
-                let check_stages = |game: &sunrise_gameplay::game::ServerGame<'_>,
-                                    admitted: bool| {
-                    let level = game.level(game.dim.id()).unwrap();
-                    for (registry, entry, power) in STAGES {
-                        let registry = format!("reload_conditions:{registry}");
-                        let entry = format!("reload_conditions:{entry}");
-                        let mut ids = Vec::new();
+                    request.save_root = root.to_owned();
+                    game.load_world(lp, request).unwrap();
+                    let item_tags = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                                     lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                                     tag: mod_api::TagKey| {
+                        mod_api::Tags::items(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp },
+                            tag.typed(),
+                        )
+                    };
+                    let key = |path: &str| {
+                        mod_api::__private::tag_key(
+                            &mod_api::Identifier::parse(&format!("reload_conditions:{path}"))
+                                .unwrap(),
+                        )
+                        .unwrap()
+                    };
+                    for (path, _, is_bound) in
+                        sunrise_gameplay_common::game::native_tags::PACK_BINDING_CASES
+                    {
+                        let tag = mod_api::__private::tag_key(
+                            &mod_api::Identifier::parse(&format!("binding:{path}")).unwrap(),
+                        )
+                        .unwrap();
                         assert_eq!(
-                            level.visit_datapack_entries(game, &registry, &mut |id| {
-                                ids.push(id.to_owned());
-                                std::ops::ControlFlow::Continue(())
-                            }),
-                            Ok(std::ops::ControlFlow::Continue(()))
-                        );
-                        assert_eq!(
-                            ids,
-                            if admitted {
-                                vec![entry.clone()]
+                            item_tags(game, lp, tag),
+                            if is_bound {
+                                mod_api::TagMembers::Members(vec![])
                             } else {
-                                Vec::new()
+                                mod_api::TagMembers::Missing
                             }
                         );
-                        let mut value = None;
-                        let read = level.datapack_read(game, &registry, &entry, &mut |decoded| {
-                            value = decoded.get("power").cloned();
-                        });
-                        if admitted {
-                            assert_eq!(read, Ok(()));
-                            assert_eq!(value, Some(mod_api::DatapackValue::Int(power)));
-                        } else {
-                            assert_eq!(read, Err(mod_api::DatapackReadError::MissingEntry));
-                            assert_eq!(value, None);
-                        }
                     }
-                };
-                assert_eq!(item_tags(game, flag), flag_members);
-                check_stages(game, false);
-                assert_eq!(answers(game), [false, false, true]);
+                    let empty = key("empty");
+                    let flag = key("flag");
+                    assert_eq!(
+                        item_tags(game, lp, empty),
+                        mod_api::TagMembers::Members(vec![])
+                    );
+                    let flag_members = mod_api::TagMembers::Members(vec![
+                        mod_api::__private::item_key("minecraft:stick").unwrap(),
+                        mod_api::__private::item_key("minecraft:flint").unwrap(),
+                    ]);
+                    let answers = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+                        ["registered", "empty", "absent"].map(|name| {
+                            game.recipes()
+                                .recipe(&format!("reload_conditions:{name}"))
+                                .is_some()
+                        })
+                    };
+                    let check_stages = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                                        lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                                        admitted: bool| {
+                        let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                        for (registry, entry, power) in STAGES {
+                            let registry = format!("reload_conditions:{registry}");
+                            let entry = format!("reload_conditions:{entry}");
+                            let mut ids = Vec::new();
+                            assert_eq!(
+                                level.visit_datapack_entries(
+                                    &sunrise_gameplay::game::server_side::ServerAtRef {
+                                        g: game,
+                                        lp
+                                    },
+                                    &registry,
+                                    &mut |id| {
+                                        ids.push(id.to_owned());
+                                        std::ops::ControlFlow::Continue(())
+                                    }
+                                ),
+                                Ok(std::ops::ControlFlow::Continue(()))
+                            );
+                            assert_eq!(
+                                ids,
+                                if admitted {
+                                    vec![entry.clone()]
+                                } else {
+                                    Vec::new()
+                                }
+                            );
+                            let mut value = None;
+                            let read = level.datapack_read(
+                                &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp },
+                                &registry,
+                                &entry,
+                                &mut |decoded| {
+                                    value = decoded.get("power").cloned();
+                                },
+                            );
+                            if admitted {
+                                assert_eq!(read, Ok(()));
+                                assert_eq!(value, Some(mod_api::DatapackValue::Int(power)));
+                            } else {
+                                assert_eq!(read, Err(mod_api::DatapackReadError::MissingEntry));
+                                assert_eq!(value, None);
+                            }
+                        }
+                    };
+                    assert_eq!(item_tags(game, lp, flag), flag_members);
+                    check_stages(game, lp, false);
+                    assert_eq!(answers(game), [false, false, true]);
 
-                write(&flag_tag, br#"{"values":[]}"#);
-                assert!(game.run_command("reload"));
-                assert_eq!(item_tags(game, flag), mod_api::TagMembers::Members(vec![]));
-                check_stages(game, true);
-                assert_eq!(answers(game), [true, true, true]);
+                    write(&flag_tag, br#"{"values":[]}"#);
+                    assert!(game.run_command(lp, "reload"));
+                    assert_eq!(
+                        item_tags(game, lp, flag),
+                        mod_api::TagMembers::Members(vec![])
+                    );
+                    check_stages(game, lp, true);
+                    assert_eq!(answers(game), [true, true, true]);
 
-                std::fs::remove_file(empty_tag).unwrap();
-                write(&flag_tag, nonempty_flag);
-                assert!(game.run_command("reload"));
-                assert_eq!(item_tags(game, flag), flag_members);
-                check_stages(game, false);
-                assert_eq!(answers(game), [false, false, true]);
-                assert_eq!(item_tags(game, empty), mod_api::TagMembers::Missing);
-                assert_eq!(
-                    game.mods
-                        .load_condition_candidate
-                        .as_ref()
-                        .unwrap()
-                        .check_errors(),
-                    Ok(())
-                );
+                    std::fs::remove_file(empty_tag).unwrap();
+                    write(&flag_tag, nonempty_flag);
+                    assert!(game.run_command(lp, "reload"));
+                    assert_eq!(item_tags(game, lp, flag), flag_members);
+                    check_stages(game, lp, false);
+                    assert_eq!(answers(game), [false, false, true]);
+                    assert_eq!(item_tags(game, lp, empty), mod_api::TagMembers::Missing);
+                    assert_eq!(
+                        game.mods
+                            .load_condition_candidate
+                            .as_ref()
+                            .unwrap()
+                            .check_errors(),
+                        Ok(())
+                    );
+                });
             });
         },
     );

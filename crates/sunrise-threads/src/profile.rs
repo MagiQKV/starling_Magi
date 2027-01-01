@@ -52,6 +52,10 @@ pub struct Config {
     pub names: Names,
     #[cfg(test)]
     pub test_clock: Option<Arc<TestClock>>,
+    #[cfg(test)]
+    pub drain_every: Option<Duration>,
+    #[cfg(test)]
+    pub test_enrollment_error: Option<Arc<std::sync::Mutex<Option<io::Error>>>>,
 }
 
 impl Default for Config {
@@ -64,6 +68,10 @@ impl Default for Config {
             names: Names::default(),
             #[cfg(test)]
             test_clock: None,
+            #[cfg(test)]
+            drain_every: None,
+            #[cfg(test)]
+            test_enrollment_error: None,
         }
     }
 }
@@ -97,12 +105,23 @@ pub struct Profile {
     pub started: SystemTime,
     /// CPU time the writer thread used (unwinding and aggregating), whole session.
     pub writer_cpu_ns: u64,
+    pub enrollment_error: Option<String>,
 }
 
 struct Finished {
     agg: Aggregate,
     stats: sampler::Stats,
     writer_cpu_ns: u64,
+    enrollment_error: Option<String>,
+}
+
+fn record_enrollment_error(slot: &mut Option<String>, error: Option<io::Error>) {
+    if slot.is_none()
+        && let Some(error) = error
+    {
+        eprintln!("Sunrise: could not sample a newly registered thread: {error}");
+        *slot = Some(error.to_string());
+    }
 }
 
 pub struct Session {
@@ -117,10 +136,13 @@ pub struct Session {
 
 /// Starts sampling the opted-in threads `config` selects, with a writer thread draining them.
 pub fn start(config: Config) -> io::Result<Session> {
-    let wanted = config.threads.clone();
-    let mut session = sampler::start(config.sampler, |name| {
-        wanted.is_empty() || wanted.iter().any(|w| w == name)
-    })?;
+    let mut session = if config.threads.is_empty() {
+        sampler::start_following(config.sampler, |_| true)?
+    } else {
+        sampler::start(config.sampler, |name| {
+            config.threads.iter().any(|w| w == name)
+        })?
+    };
     let rttime_wall_only = session.rttime_wall_only();
     let shared = Arc::new(Shared::default());
     let slow_ns = (config.ticks_over_ms.max(0.0) * 1e6) as u64;
@@ -130,6 +152,12 @@ pub fn start(config: Config) -> io::Result<Session> {
     let publish = shared.clone();
     #[cfg(test)]
     let test_clock = config.test_clock.clone();
+    #[cfg(test)]
+    let drain_every = config.drain_every.unwrap_or(DRAIN_EVERY);
+    #[cfg(test)]
+    let test_enrollment_error = config.test_enrollment_error.clone();
+    #[cfg(not(test))]
+    let drain_every = DRAIN_EVERY;
     let writer = thread::Builder::new()
         .name("sunrise-profile".into())
         .spawn(move || {
@@ -144,9 +172,18 @@ pub fn start(config: Config) -> io::Result<Session> {
                     .map_or(elapsed, |clock| clock(begun, agg));
                 agg.set_time_block((elapsed.as_secs_f64() / block.as_secs_f64()) as usize)
             };
-            while stopped.recv_timeout(DRAIN_EVERY) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let mut enrollment_error: Option<String> = None;
+            while stopped.recv_timeout(drain_every) == Err(mpsc::RecvTimeoutError::Timeout) {
                 in_block(&mut agg);
                 session.drain(|name, record| agg.add(name, record));
+                let error = session.take_enrollment_error();
+                #[cfg(test)]
+                let error = error.or_else(|| {
+                    test_enrollment_error
+                        .as_ref()
+                        .and_then(|slot| slot.lock().unwrap().take())
+                });
+                record_enrollment_error(&mut enrollment_error, error);
                 publish.cpu_samples.store(agg.cpu_samples, Relaxed);
                 publish.wall_samples.store(agg.wall_samples, Relaxed);
                 publish.ticks.store(agg.tick_markers, Relaxed);
@@ -154,12 +191,21 @@ pub fn start(config: Config) -> io::Result<Session> {
                 publish.nodes.store(agg.nodes() as u64, Relaxed);
             }
             in_block(&mut agg);
+            let error = session.detach_enrollment();
+            #[cfg(test)]
+            let error = error.or_else(|| {
+                test_enrollment_error
+                    .as_ref()
+                    .and_then(|slot| slot.lock().unwrap().take())
+            });
+            record_enrollment_error(&mut enrollment_error, error);
             let stats = session.stop(|name, record| agg.add(name, record));
             agg.finish();
             Finished {
                 agg,
                 stats,
                 writer_cpu_ns: sampler::thread_cpu_ns().saturating_sub(cpu0),
+                enrollment_error,
             }
         })?;
     Ok(Session {
@@ -206,6 +252,7 @@ impl Session {
             elapsed,
             started: self.started_at,
             writer_cpu_ns: done.writer_cpu_ns,
+            enrollment_error: done.enrollment_error,
         })
     }
 }

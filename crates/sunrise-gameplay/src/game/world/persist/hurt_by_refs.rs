@@ -3,7 +3,13 @@
 //! back resolves, and the same for the player in `lastHurtByPlayer`.
 use crate::game::ServerGame;
 use sunrise_core::nbt::{JavaString, Tag};
-use sunrise_sim::mobs::{Mob, Who};
+use sunrise_sim::{
+    mobs::{Mob, Who},
+    store::{
+        base::{EntityBase, uuid_to_u128},
+        key::EntityKey,
+    },
+};
 
 impl ServerGame<'_> {
     /// `LivingEntity.addAdditionalSaveData`'s `last_hurt_by_mob` and
@@ -16,7 +22,13 @@ impl ServerGame<'_> {
     /// is not written. A reference read back that names nothing in the level
     /// yet (`ai.last_hurt_by_ref`) is written as it is. This is not
     /// `baseTick`'s cleanup itself, the AI's record, or `#no_anger`.
-    pub fn put_last_hurt_by_mob(&self, m: &Mob, tag: &mut Tag) {
+    pub fn put_last_hurt_by_mob(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        m: &Mob,
+        base: &EntityBase,
+        tag: &mut Tag,
+    ) {
         let Tag::Compound(c) = tag else { return };
         // A reference read back and not resolved yet (its attacker is not in
         // the level) is kept as it is, for ever: `baseTick` cannot resolve it,
@@ -25,13 +37,13 @@ impl ServerGame<'_> {
             c.insert("last_hurt_by_mob".into(), Tag::IntArray(uuid.to_vec()));
             c.insert(
                 "ticks_since_last_hurt_by_mob".into(),
-                Tag::Int((m.age as i32).wrapping_sub(m.ai.last_hurt_by_time)),
+                Tag::Int((base.tick_count as i32).wrapping_sub(m.ai.last_hurt_by_time)),
             );
             return;
         }
-        let since = (m.age as i32).wrapping_sub(m.ai.last_hurt_by_time);
+        let since = (base.tick_count as i32).wrapping_sub(m.ai.last_hurt_by_time);
         let reference = match m.ai.last_hurt_by {
-            Some(Who::Mob(attacker)) if since <= 100 => self.credited_mob_uuid(attacker),
+            Some(Who::Mob(attacker)) if since <= 100 => self.credited_mob_uuid(lp, attacker),
             _ => None,
         };
         match reference {
@@ -48,28 +60,27 @@ impl ServerGame<'_> {
     /// The UUID of the living mob a kill credit recorded as `attacker` names
     /// now: that mob in the level, or in another loaded level, where the
     /// dimension changes since took it (`Levels::travelled`).
-    fn credited_mob_uuid(&self, attacker: u32) -> Option<[i32; 4]> {
+    fn credited_mob_uuid(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        attacker: u32,
+    ) -> Option<[i32; 4]> {
         let mut id = attacker;
         loop {
-            if self
-                .common
-                .entities
-                .mobs
-                .iter()
-                .any(|a| a.core.id == id && a.alive())
+            let entity = mod_api::EntityId::new(id)?;
+            let store = &lp.common.lv.store;
+            if let Some(key) = store.by_id(entity).and_then(|o| o.entity_key())
+                && sunrise_sim::mobs::mob_read(&lp.common.lv.bodies.mobs, store, key)
+                    .is_some_and(|m| m.synced.alive())
             {
-                return self.common.persist.uuid_of(id);
+                return store.base(key).map(|base| base.uuid);
             }
-            if let Some((_, mob)) = self.mob_in_other_level(id) {
-                if !mob.alive() {
-                    return None;
-                }
-                return self
-                    .common
-                    .resident_entities
-                    .table
-                    .borrow_mut()
-                    .resident_uuid(id);
+            if self.mob_in_other_level(lp, id).is_some() {
+                return self.server.levels.0.parked_stores().find_map(|store| {
+                    let key = store.by_id(entity)?.entity_key()?;
+                    let synced = sunrise_sim::mobs::mob_synced_ref(store, key)?;
+                    synced.alive().then_some(store.base(key)?.uuid)
+                });
             }
             id = self.server.levels.0.travelled(id)?;
         }
@@ -81,47 +92,40 @@ impl ServerGame<'_> {
     /// One naming nothing loaded stays a bare UUID, still saved. A reference to
     /// the mob itself resolves like any other (`getEntity` looks up the UUID
     /// and does not exclude the holder).
-    pub fn resolve_last_hurt_by_refs(&mut self) {
-        let resolved: Vec<(usize, Who)> = self
+    pub fn resolve_last_hurt_by_refs(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        let resolved: Vec<(EntityKey, Who)> = lp
             .common
-            .entities
+            .lv
+            .bodies
             .mobs
             .iter()
-            .enumerate()
-            .filter_map(|(i, m)| {
+            .filter_map(|(key, m)| {
                 let uuid = m.ai.last_hurt_by_ref?;
                 let who = self
-                    .who_by_uuid(uuid)
-                    .or_else(|| self.mob_by_uuid_elsewhere(uuid).map(Who::Mob))?;
-                Some((i, who))
+                    .resolve_who_by_uuid(lp, uuid)
+                    .or_else(|| self.mob_by_uuid_elsewhere(lp, uuid).map(Who::Mob))?;
+                Some((key, who))
             })
             .collect();
-        for (i, who) in resolved {
-            let ai = &mut self.common.entities.mobs[i].ai;
-            ai.last_hurt_by = Some(who);
-            ai.last_hurt_by_ref = None;
+        for (key, who) in resolved {
+            if let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) {
+                mob.ai.last_hurt_by = Some(who);
+                mob.ai.last_hurt_by_ref = None;
+            }
         }
     }
     /// The mob resident under `uuid` in a loaded level other than the one in
     /// place, through each level's UUID index.
-    fn mob_by_uuid_elsewhere(&self, uuid: [i32; 4]) -> Option<u32> {
-        for dim in self.server.levels.0.parked.keys() {
-            let mut after = None;
-            loop {
-                let next = self
-                    .common
-                    .resident_entities
-                    .table
-                    .borrow_mut()
-                    .level_uuid_candidate(dim.key(), uuid, after);
-                let Some(candidate) = next else { break };
-                if self.mob_in_other_level(candidate.get()).is_some() {
-                    return Some(candidate.get());
-                }
-                after = Some(candidate);
-            }
-        }
-        None
+    fn mob_by_uuid_elsewhere(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        uuid: [i32; 4],
+    ) -> Option<u32> {
+        self.server.levels.0.parked_stores().find_map(|store| {
+            let key = store.by_uuid(uuid_to_u128(uuid))?.entity_key()?;
+            let id = store.base(key)?.id.get();
+            self.mob_in_other_level(lp, id).is_some().then_some(id)
+        })
     }
 }
 

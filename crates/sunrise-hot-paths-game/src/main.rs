@@ -75,7 +75,7 @@ impl BlockEntityPart for Progress {
         let handle = std::hint::black_box(hot_paths_next_block_entity());
         if self.handle {
             let host = event.subject.host();
-            let level = handle.level(host).unwrap();
+            let level = handle.level();
             let pos = handle.position(host).unwrap();
             let state = level.block_state(host, pos).unwrap();
             let value = next_progress(state, handle.data_slots(host).unwrap()[0]);

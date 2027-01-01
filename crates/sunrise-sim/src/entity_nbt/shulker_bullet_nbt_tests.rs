@@ -1,13 +1,9 @@
 use super::*;
 
-/// The level's side of a bullet's `Target`: the id -> UUID map
-/// (`EntityMemory.uuids`), the mobs it currently holds, and the player.
-/// `save_who_uuid` and `bullet_target` are the game layer's two helpers,
-/// kept here as the same two calls so both halves of the bridge are what the
-/// round trips below go through.
+/// The level's side of a bullet's `Target`: the id -> UUID map, the mob ids it holds, and the player.
 struct Level {
     uuids: HashMap<u32, [i32; 4]>,
-    mobs: Vec<Mob>,
+    mobs: Vec<u32>,
     player: Option<[i32; 4]>,
 }
 impl Level {
@@ -15,20 +11,23 @@ impl Level {
     fn save_who_uuid(&self, who: Who) -> Option<[i32; 4]> {
         who_uuid(who, &mut |id| self.uuids.get(&id).copied())
     }
-    /// `Game::bullet_target`: the `Who` a saved `Target` names, while that
+    /// `ServerGame::resolve_who_by_uuid`: the `Who` a saved `Target` names, while that
     /// entity is in the level.
     fn bullet_target(&self, tag: &Tag) -> Option<Who> {
-        who_by_uuid(&self.uuids, &self.mobs, self.player, bullet_target(tag)?)
+        let uuid = bullet_target(tag)?;
+        if self.player == Some(uuid) {
+            return Some(Who::Player);
+        }
+        self.mobs
+            .iter()
+            .copied()
+            .find(|id| self.uuids.get(id) == Some(&uuid))
+            .map(Who::Mob)
     }
     /// A shulker in the level: its id and the UUID it is saved with.
     fn with_mob(mut self, id: u32, uuid: [i32; 4]) -> Self {
         self.uuids.insert(id, uuid);
-        self.mobs.push(Mob::new(
-            id,
-            crate::mobs::sensor_scan_tests::kind(),
-            Vec3::ZERO,
-            0.0,
-        ));
+        self.mobs.push(id);
         self
     }
 }
@@ -47,10 +46,19 @@ fn homing(target: Option<Who>) -> Projectile {
             dir: Some(5),
             steps: 23,
             delta: [0.15, -0.15, 0.075],
-            seed: 7,
         },
         Vec3::new(4.5, 80.0, 10.5),
         Some(Who::Player),
+    )
+}
+/// The body a bullet saves from: its UUID `[1; 4]` at its position.
+fn bullet_base(p: &Projectile) -> EntityBase {
+    EntityBase::new(
+        mod_api::EntityId::new(1).unwrap(),
+        p.kind.type_key(),
+        [1; 4],
+        p.previous,
+        crate::store::base::DEFAULT_MAX_AIR,
     )
 }
 fn bullet_kind(p: &Projectile) -> (Option<Who>, Option<u8>, i32, [f64; 3]) {
@@ -85,7 +93,7 @@ fn a_homing_bullet_round_trips_its_target_step_and_deltas() {
     // `Game::save_who_uuid` answers for the target.
     let target = level.save_who_uuid(Who::Mob(31));
     assert_eq!(target, Some(shulker));
-    let tag = spit_or_bullet_to_nbt(&p, [1; 4], None, target, None).unwrap();
+    let tag = spit_or_bullet_to_nbt(&p, &bullet_base(&p), None, target, None).unwrap();
     assert_eq!(kind(&tag).as_deref(), Some("minecraft:shulker_bullet"));
     assert_eq!(
         bullet_target(&tag),
@@ -149,7 +157,7 @@ fn a_bullet_without_a_target_writes_no_target_key() {
         (None, None, 0, [0.0; 3]),
         "a bare summon has no target and no step"
     );
-    let saved = spit_or_bullet_to_nbt(&p, [1; 4], None, None, None).unwrap();
+    let saved = spit_or_bullet_to_nbt(&p, &bullet_base(&p), None, None, None).unwrap();
     assert!(saved.get("Target").is_none(), "no `Target`");
     assert!(saved.get("Dir").is_none(), "no `Dir` before a step");
     assert_eq!(number(saved.get("Steps")), Some(0));
@@ -160,7 +168,7 @@ fn a_bullet_without_a_target_writes_no_target_key() {
     let p = homing(Some(Who::Mob(31)));
     let nowhere = no_entities();
     assert_eq!(nowhere.save_who_uuid(Who::Mob(31)), None);
-    let saved = spit_or_bullet_to_nbt(&p, [1; 4], None, None, None).unwrap();
+    let saved = spit_or_bullet_to_nbt(&p, &bullet_base(&p), None, None, None).unwrap();
     assert!(saved.get("Target").is_none());
     assert_eq!(nowhere.bullet_target(&saved), None);
 }
@@ -175,15 +183,10 @@ fn a_bullet_without_a_target_writes_no_target_key() {
 fn a_target_that_is_not_loaded_comes_back_with_none() {
     let shulker = [9, 8, 7, 6];
     let p = homing(Some(Who::Mob(31)));
-    let tag = spit_or_bullet_to_nbt(&p, [1; 4], None, Some(shulker), None).unwrap();
+    let tag = spit_or_bullet_to_nbt(&p, &bullet_base(&p), None, Some(shulker), None).unwrap();
     // id 31 is a projectile now, and 32 is the only mob left.
     let mut uuids = HashMap::from([(31, shulker), (32, [1, 1, 1, 1])]);
-    let mut mobs = vec![Mob::new(
-        32,
-        crate::mobs::sensor_scan_tests::kind(),
-        Vec3::ZERO,
-        0.0,
-    )];
+    let mut mobs = vec![32];
     let gone = Level {
         uuids: uuids.clone(),
         mobs: mobs.clone(),
@@ -201,12 +204,7 @@ fn a_target_that_is_not_loaded_comes_back_with_none() {
     // The mob that is here still resolves, so the `None` above is the mob
     // being gone and not the read half refusing every mob.
     uuids.insert(33, [2, 2, 2, 2]);
-    mobs.push(Mob::new(
-        33,
-        crate::mobs::sensor_scan_tests::kind(),
-        Vec3::ZERO,
-        0.0,
-    ));
+    mobs.push(33);
     let here = Level {
         uuids,
         mobs,
@@ -231,7 +229,7 @@ fn a_target_naming_the_player_comes_back_as_the_player() {
     let p = homing(Some(Who::Player));
     let target = level.save_who_uuid(Who::Player);
     assert_eq!(target, Some(player));
-    let tag = spit_or_bullet_to_nbt(&p, [1; 4], None, target, None).unwrap();
+    let tag = spit_or_bullet_to_nbt(&p, &bullet_base(&p), None, target, None).unwrap();
     assert_eq!(level.bullet_target(&tag), Some(Who::Player));
     // With no player in the level the UUID names nobody.
     let empty = Level {

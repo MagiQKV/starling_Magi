@@ -23,9 +23,13 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn server_hook_resolves_uuid_only_while_the_entity_is_in_its_active_level() {
-        use mod_api::EntityUuid;
+        use mod_api::{EntityId, EntityUuid};
         use sunrise_core::geometry::Vec3;
         use sunrise_sim::mobs::Mob;
+        use sunrise_sim::store::{
+            base::{DEFAULT_MAX_AIR, EntityBase},
+            cold::ColdBase,
+        };
         use {
             sunrise_gameplay::game::native_entity_refs::tests::with_resident_game,
             sunrise_gameplay_common::game::Dim,
@@ -47,7 +51,7 @@ mod tests {
                 assert_eq!(level.entity_by_uuid(host, EntityUuid(u128::MAX)), None);
                 let hit = level
                     .entity_by_uuid(host, UUID)
-                    .map(|entity| (entity.id(), entity.position(host).unwrap()));
+                    .map(|entity| (entity.id().get(), entity.position(host).unwrap()));
                 self.0.lock().unwrap().push(hit);
             }
         }
@@ -60,49 +64,68 @@ mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_resident_game(|game| {
-                let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-                game.entities
-                    .mobs
-                    .push(Mob::new(91, kind.clone(), Vec3::new(3.5, 70.0, 5.5), 0.0));
-                game.entities.mobs.push(Mob::new(92, kind, Vec3::ZERO, 0.0));
-                game.persist
-                    .uuids
-                    .insert(91, [0x0123_4567, 0x89ab_cdefu32 as i32, 0x1020_3040, -1]);
-                let home = game.level("minecraft:overworld").unwrap();
+                game.with_turn(|game, lp| {
+                    let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                    for (id, uuid, pos) in [
+                        (
+                            91,
+                            [0x0123_4567, 0x89ab_cdefu32 as i32, 0x1020_3040, -1],
+                            Vec3::new(3.5, 70.0, 5.5),
+                        ),
+                        (92, [0, 0, 0, 92], Vec3::ZERO),
+                    ] {
+                        let mob = Mob::new(kind.clone(), 0.0);
+                        let base = EntityBase::new(
+                            EntityId::new(id).unwrap(),
+                            mob.kind.type_key,
+                            uuid,
+                            pos,
+                            DEFAULT_MAX_AIR,
+                        );
+                        game.admit_new_mob(lp, base, ColdBase::new(), mob);
+                    }
+                    let home = game.level(lp, "minecraft:overworld").unwrap();
 
-                let uuids_before = game.persist.uuids.clone();
-                game.native_level_tick_pre(home);
-                assert_eq!(*game.persist.uuids, uuids_before);
+                    let live_before = lp.common.lv.store.live_count();
+                    game.native_level_tick_pre(lp, home);
+                    assert_eq!(lp.common.lv.store.live_count(), live_before);
 
-                game.enter_level(Dim::Nether).unwrap();
-                let nether = game.level("minecraft:the_nether").unwrap();
-                let uuids_before = game.persist.uuids.clone();
-                game.native_level_tick_pre(nether);
-                assert_eq!(game.dim, Dim::Nether);
-                assert_eq!(*game.persist.uuids, uuids_before);
+                    game.set_root_dim(lp, Dim::Nether).unwrap();
+                    let nether = game.level(lp, "minecraft:the_nether").unwrap();
+                    let live_before = lp.common.lv.store.live_count();
+                    game.native_level_tick_pre(lp, nether);
+                    assert_eq!(lp.common.lv.dim(), Dim::Nether);
+                    assert_eq!(lp.common.lv.store.live_count(), live_before);
 
-                game.enter_level(Dim::Overworld).unwrap();
-                use sunrise_sim::join_seq::Joined;
-                let join = game.entities.mobs[0].join_seq();
-                let taken = game.entities.mobs.extract(join).unwrap();
-                game.native_level_tick_pre(home);
-                game.entities.mobs.put_back(0, taken);
-                game.native_level_tick_pre(home);
-                game.entities.mobs.retain(|mob| mob.core.id != 91);
-                let uuids_before = game.persist.uuids.clone();
-                game.native_level_tick_pre(home);
-                assert_eq!(*game.persist.uuids, uuids_before);
+                    game.set_root_dim(lp, Dim::Overworld).unwrap();
+                    let key = lp
+                        .common
+                        .lv
+                        .store
+                        .by_id(EntityId::new(91).unwrap())
+                        .unwrap()
+                        .entity_key()
+                        .unwrap();
+                    let taken = lp.common.lv.bodies.mobs.remove(key).unwrap();
+                    game.native_level_tick_pre(lp, home);
+                    lp.common.lv.bodies.mobs.insert(key, taken);
+                    game.native_level_tick_pre(lp, home);
+                    lp.common.lv.bodies.mobs.remove(key);
+                    let live_before = lp.common.lv.store.live_count();
+                    game.native_level_tick_pre(lp, home);
+                    assert_eq!(lp.common.lv.store.live_count(), live_before);
 
-                assert_eq!(
-                    *heard.lock().unwrap(),
-                    [
-                        Some((91, [3.5, 70.0, 5.5])),
-                        None,
-                        None,
-                        Some((91, [3.5, 70.0, 5.5])),
-                        None,
-                    ]
-                );
+                    assert_eq!(
+                        *heard.lock().unwrap(),
+                        [
+                            Some((91, [3.5, 70.0, 5.5])),
+                            None,
+                            None,
+                            Some((91, [3.5, 70.0, 5.5])),
+                            None,
+                        ]
+                    );
+                });
             });
         });
     }
@@ -138,67 +161,80 @@ mod tests {
         let mods = vec![ModEntry::new("moments", Box::new(Moments(heard.clone())))].into();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                game.native_lifecycle = NativeLifecycle::default();
-                let (client, _server) = Pipe::pair();
-                game.connect_local(client, "LevelTickTest").unwrap();
-                game.tick_remote_level().unwrap();
-                assert!(heard.lock().unwrap().is_empty(), "no level means no event");
-                let spawn = SpawnInfo {
-                    dimension_type: 0,
-                    dimension: "minecraft:overworld".into(),
-                    seed: 0,
-                    game_type: 1,
-                    previous_game_type: None,
-                    debug: false,
-                    flat: true,
-                    last_death: None,
-                    portal_cooldown: 0,
-                    sea_level: 63,
-                };
-                game.enter_remote_dimension(&spawn, RemoteDimensionEntry::Login, Reason::Other);
-                game.client.remote.as_mut().unwrap().logged_in = true;
-                let level = game.level("minecraft:overworld").unwrap();
+                game.with_here(|game, lp| {
+                    game.native_lifecycle = NativeLifecycle::default();
+                    let (client, _server) = Pipe::pair();
+                    game.connect_local(lp, client, "LevelTickTest").unwrap();
+                    game.tick_remote_level(lp).unwrap();
+                    assert!(heard.lock().unwrap().is_empty(), "no level means no event");
+                    let spawn = SpawnInfo {
+                        dimension_type: 0,
+                        dimension: "minecraft:overworld".into(),
+                        seed: 0,
+                        game_type: 1,
+                        previous_game_type: None,
+                        debug: false,
+                        flat: true,
+                        last_death: None,
+                        portal_cooldown: 0,
+                        sea_level: 63,
+                    };
+                    game.enter_remote_dimension(
+                        lp,
+                        &spawn,
+                        RemoteDimensionEntry::Login,
+                        Reason::Other,
+                    );
+                    game.client.remote.as_mut().unwrap().logged_in = true;
+                    let level = game.level(lp, "minecraft:overworld").unwrap();
 
-                // Login alone is no tick, and neither is a level with no tick.
-                assert!(heard.lock().unwrap().is_empty());
+                    // Login alone is no tick, and neither is a level with no tick.
+                    assert!(heard.lock().unwrap().is_empty());
 
-                let before = game.world.game_time;
-                game.tick_remote_level().unwrap();
-                let after = game.world.game_time;
-                assert_eq!(after, before + 1, "the tick advanced the world's time");
-                assert_eq!(
-                    *heard.lock().unwrap(),
-                    [("pre", level, Some(before)), ("post", level, Some(after))],
-                    "the level's own work ran between them"
-                );
+                    let before = game.level_data.game_time;
+                    game.tick_remote_level(lp).unwrap();
+                    let after = game.level_data.game_time;
+                    assert_eq!(after, before + 1, "the tick advanced the world's time");
+                    assert_eq!(
+                        *heard.lock().unwrap(),
+                        [("pre", level, Some(before)), ("post", level, Some(after))],
+                        "the level's own work ran between them"
+                    );
 
-                heard.lock().unwrap().clear();
-                game.tick_remote_level().unwrap();
-                assert_eq!(
-                    *heard.lock().unwrap(),
-                    [
-                        ("pre", level, Some(after)),
-                        ("post", level, Some(after + 1))
-                    ]
-                );
-                heard.lock().unwrap().clear();
-                let failed = game.tick_remote_level_with(|_| Err("failed tick body".into()));
-                assert!(failed.is_err());
-                assert_eq!(
-                    *heard.lock().unwrap(),
-                    [("pre", level, Some(after + 1))],
-                    "failed ticks have no post event"
-                );
-                heard.lock().unwrap().clear();
-                let mut second = spawn.clone();
-                second.dimension = "minecraft:the_nether".into();
-                game.enter_remote_dimension(&second, RemoteDimensionEntry::Login, Reason::Other);
-                let other = game.level("minecraft:the_nether").unwrap();
-                assert_ne!(level, other);
-                game.tick_remote_level().unwrap();
-                let moments = heard.lock().unwrap();
-                assert_eq!(moments.len(), 2);
-                assert_eq!((moments[0].1, moments[1].1), (other, other));
+                    heard.lock().unwrap().clear();
+                    game.tick_remote_level(lp).unwrap();
+                    assert_eq!(
+                        *heard.lock().unwrap(),
+                        [
+                            ("pre", level, Some(after)),
+                            ("post", level, Some(after + 1))
+                        ]
+                    );
+                    heard.lock().unwrap().clear();
+                    let failed =
+                        game.tick_remote_level_with(lp, |_, _lp| Err("failed tick body".into()));
+                    assert!(failed.is_err());
+                    assert_eq!(
+                        *heard.lock().unwrap(),
+                        [("pre", level, Some(after + 1))],
+                        "failed ticks have no post event"
+                    );
+                    heard.lock().unwrap().clear();
+                    let mut second = spawn.clone();
+                    second.dimension = "minecraft:the_nether".into();
+                    game.enter_remote_dimension(
+                        lp,
+                        &second,
+                        RemoteDimensionEntry::Login,
+                        Reason::Other,
+                    );
+                    let other = game.level(lp, "minecraft:the_nether").unwrap();
+                    assert_ne!(level, other);
+                    game.tick_remote_level(lp).unwrap();
+                    let moments = heard.lock().unwrap();
+                    assert_eq!(moments.len(), 2);
+                    assert_eq!((moments[0].1, moments[1].1), (other, other));
+                });
             });
         });
     }

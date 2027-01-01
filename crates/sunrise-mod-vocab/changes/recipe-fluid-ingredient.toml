@@ -1,0 +1,3 @@
+ids = ["method:prelude::RecipesHost::recipe_fluid_ingredient"]
+why = "#7567: mods can parse SizedFluidIngredient JSON after data load (in tags_updated, recipes_received, or anywhere with a Host or ReloadContext) against the current authoritative fluid tags and fluid registry, sharing the WalkedIngredient shape walk with FluidIngredient::from_json."
+migrate = "Nothing to change: additive."

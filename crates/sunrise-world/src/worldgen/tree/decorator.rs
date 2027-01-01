@@ -307,7 +307,7 @@ impl TreeDecorator {
                 required_empty,
                 directions,
             } => {
-                let mut blacklist = BTreeSet::new();
+                let mut blacklist = BTreeSet::new(); // LOOKUP
                 let mut leaves = lists.leaves.clone();
                 tb::shuffle(&mut leaves, d.run.random)?;
                 for leaf in leaves {

@@ -27,25 +27,30 @@ impl crate::game::ClientGame<'_> {
     /// A slot a bundle can be selected in: the player's inventory and off hand in any
     /// menu (#4436: a crafting table's, an enchanting table's...), and a container's own
     /// slots. A server only knows those in chest-like menus.
-    fn bundle_slot(&mut self, slot: usize) -> bool {
+    fn bundle_slot(&mut self, lp: &mut crate::game::ClientTurn, slot: usize) -> bool {
         slot < 36
             || slot == 504
             || (sunrise_gameplay_common::game::inventory_slots::container_slot_index(slot)
                 .is_some()
                 && self.remote_storage_open()
-                && self.slots().contains(&slot))
+                && self.slots(lp).contains(&slot))
     }
 
     /// `BundleMouseActions.onMouseScrolled`: the wheel over a bundle moves the selection
     /// through the items its tooltip shows. True when the bundle took the wheel.
-    pub(in crate::game::client_side) fn bundle_scroll(&mut self, x: f64, y: f64) -> bool {
-        let Some(slot) = self.inventory_target().0 else {
+    pub(in crate::game::client_side) fn bundle_scroll(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        let Some(slot) = self.inventory_target(lp).0 else {
             return false;
         };
-        if !self.bundle_slot(slot) {
+        if !self.bundle_slot(lp, slot) {
             return false;
         }
-        let stack = self.slot_mut(slot).clone();
+        let stack = self.slot_mut(lp, slot).clone();
         let items = self.items();
         let Some(bundle) = stack.filter(|s| items.get(&s.item).is_some_and(|i| i.bundle)) else {
             return false;
@@ -60,56 +65,66 @@ impl crate::game::ClientGame<'_> {
             let selected = bundle.data().map_or(-1, |d| d.bundle_selected.0);
             let next = ScrollWheelHandler::next_selection(f64::from(wheel), selected, shown as i32);
             if next != selected {
-                self.select_bundle(slot, next);
+                self.select_bundle(lp, slot, next);
             }
         }
         true
     }
 
     /// `BundleMouseActions.toggleSelectedBundleItem`: the stack here and, on a server, there.
-    fn select_bundle(&mut self, slot: usize, index: i32) {
+    fn select_bundle(&mut self, lp: &mut crate::game::ClientTurn, slot: usize, index: i32) {
         let res = self.res.clone();
-        if let Some(stack) = self.slot_mut(slot) {
+        if let Some(stack) = self.slot_mut(lp, slot) {
             toggle_selected(res.items(), stack, index);
         }
         if self.client.remote.is_some() {
             let (_, menu) = self.remote_menu();
             if let Some(menu_slot) = Self::menu_slot_index(&menu, slot) {
-                self.send(S::SelectBundleItem(play::SelectBundleItem {
-                    slot: menu_slot as i32,
-                    index,
-                }));
+                self.send(
+                    lp,
+                    S::SelectBundleItem(play::SelectBundleItem {
+                        slot: menu_slot as i32,
+                        index,
+                    }),
+                );
             }
         }
     }
 
     /// `BundleMouseActions.unselectedBundleItem` for the bundle in `slot`, if it has a selection.
-    pub(in crate::game::client_side) fn unselect_bundle(&mut self, slot: usize) {
-        if !self.bundle_slot(slot) {
+    pub(in crate::game::client_side) fn unselect_bundle(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        slot: usize,
+    ) {
+        if !self.bundle_slot(lp, slot) {
             return;
         }
         let selected = self
-            .slot_mut(slot)
+            .slot_mut(lp, slot)
             .as_ref()
             .and_then(|s| s.data())
             .is_some_and(|d| d.bundle_selected.0 >= 0);
         if selected {
-            self.select_bundle(slot, -1);
+            self.select_bundle(lp, slot, -1);
         }
     }
 
     /// `AbstractContainerScreen.onStopHovering` (and `onClose`): leaving a slot, or the
     /// screen, clears the bundle's selection.
-    pub(in crate::game::client_side) fn tick_bundle_hover(&mut self) {
+    pub(in crate::game::client_side) fn tick_bundle_hover(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let now = if takes_bundle_wheel(self.client.screen) {
-            self.inventory_target().0
+            self.inventory_target(lp).0
         } else {
             None
         };
         if let Some(left) = std::mem::replace(&mut self.client.bundle_mouse.hovered, now)
             && Some(left) != now
         {
-            self.unselect_bundle(left);
+            self.unselect_bundle(lp, left);
         }
     }
 }

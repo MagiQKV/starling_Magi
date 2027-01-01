@@ -14,7 +14,7 @@ pub trait Notes {
   `DrawContext::text_width(text)` measures what `native_text` draws, in GUI pixels, to lay text out before drawing
   it (`Font.width`). A sprite's own size is `gui_sprite(&id)`'s `size`, read once in `texture_atlas_stitched`.
   Diverges from upstream: there `native_text` takes an opaque `0xRRGGBB`.
-  Slot clicks keep their `SlotClicked` numbering: inputs, then results.
+  Slot clicks keep their `SlotClicked` numbering: inputs, then results, then `extra_inputs`, then `extra_outputs`.
 
 - `GameLevel::native_send_particles` on authoritative servers. It sends supported
   vanilla particles to nearby players. Block particles require a valid block state; item particles
@@ -61,7 +61,8 @@ pub trait Notes {
 - `ItemPart::use_on` and `use_item` run on both sides (`HostSide`), version 2, with
   `Option<InteractionResult>` answers. `None` defers; `Some` replaces the template.
   Consuming answers end the client's hand loop: `Success` swings client-side, `SuccessServer`
-  server-side, `Consume` never. Client hosts permit reads/effects, not authoritative writes.
+  server-side, `Consume` never. Client hosts permit reads/effects and, in a block use's `use_on`,
+  the `predict_*` writes; never authoritative writes.
 
 - A block's own item-use behaviour on both sides: attach a `BlockPart` and implement
   `use_item_on(host: HostSide, event) -> Option<InteractionResult>`. `event.state` keys the per-state
@@ -104,7 +105,7 @@ pub trait Notes {
   fourth event phase. The Part sees the captured state's key and the hand's optional stack.
   `Some` replaces the template; `None` lets it run. Consuming results trigger DEFAULT_BLOCK_USE
   on the server. `Pass`, `Fail` and `TryWithEmptyHand` continue to the item without retrying.
-  A client Part has reads and local effects, and cannot suppress the ordinary server request.
+  A client Part has reads, local effects and `predict_*` writes, and cannot suppress the ordinary server request.
   Prediction keeps the ordinary path for a refused payload and discards a stale result.
 
 - Breaking and placing a block, on the server for every player: `break_block` hears a player break a
@@ -156,7 +157,7 @@ pub trait Notes {
   is. `host.players().acting_player()` returns the acting player handle;
   `host.commands().run_command` runs a command as the server's console (level 4, no output), so `execute in <dimension> run tp
   <player> <x> <y> <z>` moves a player across levels; `PlayerRef::action_bar` tells a player why, even inside their own
-  hook; and the handles `host.players().server_players()` lists expose health through `player.entity().living(host)`.
+  hook; and the handles `host.players().server_players()` lists expose health through `player.body(host)?.entity().living(host)`.
 
 - What a server mod needs to keep the world itself out of guarded land. `block_spread` hears a
   fluid flow or fire spread into a block, `native_piston_pre` a piston's push or pull, `explosion_detonate` the
@@ -171,6 +172,11 @@ pub trait Notes {
 - `native_set_block`, a server-side `Game` helper that replaces a state in the current dimension through
   `Level.setBlock`. It accepts vanilla's neighbour and shape flags and returns whether a block changed; a block with a
   block entity gets one. `UPDATE_CLIENTS` sends the update; `UPDATE_INVISIBLE` suppresses notification only on the client, as in `Level.setBlock`. Hooks holding only `GameLevel` cannot call it yet.
+
+- `LevelWriteHost::game_event` emits `Level.gameEvent(event, at, context)` in the level's dimension from a block
+  hook, with the position, source entity and affected-state checks of `LevelRef::game_event`. The event posts once the
+  write that runs the hook is done (at the commit of an open transaction), and the source must be live then. A
+  malformed or unknown event key, a position outside the world and a client are refused.
 
 - `LevelWriteHost::play_sound` queues a sound for nearby players in the level's dimension, including during a
   guest's turn. Pass a valid namespaced event key, a `SOUND_SOURCES` index, position, volume and pitch.
@@ -272,7 +278,10 @@ pub trait Notes {
   position and state, before the block handles it. The hook may change the block with
   `LevelWriteHost::set_block_property` and the flags the block's own tick would write with (an observer's tick
   uses `BlockUpdateFlags::CLIENTS`) and set `handled` to skip the block's own tick. Without `handled`, the block then takes
-  its own tick as it is now, if it is still the tick's block.
+  its own tick as it is now, if it is still the tick's block. The level view reads the game time
+  (`LevelHost::game_time`) and lends the block's block entity with `LevelHost::block_entity(pos)`, whose
+  `BlockEntityRef::level` addresses the container at `pos` through `LevelHost::container_size` and
+  `LevelHost::with_container_stack`.
 
 - The commands a mod owns on the client, as NeoForge's `RegisterClientCommandsEvent`: push a `ClientCommandRegistration` made by `Command::new("x <mode:word>").executes_client(...)`. The chat display combines the two trees, while client and server execute in separate dispatchers. Only an unknown client command or argument is sent to the server. The client refuses nonzero operator levels, server-only argument kinds and custom argument types with a server suggestion provider. Asked at connect and when the server sends its tree, never per frame.
 - The keys a mod registers on Options > Controls, as NeoForge's `RegisterKeyMappingsEvent`: call
@@ -291,7 +300,7 @@ pub trait Notes {
   belongs to a replaced client or registration roster: resolve again there. Binding edits alone do not
   invalidate the ref. Persist names, not refs.
 
-- Recipes of any type (`RecipeManager.getAllRecipesFor`), vanilla's (`minecraft:smelting`, `minecraft:campfire_cooking`) and a mod's own (`mymod:crusher`, for a machine or an altar) through one read: `host.recipes_of_type("minecraft:smelting")` gives each recipe in force, in file order, as a `Recipe`: its `id`, `kind`, `group`, typed `ingredients` and `results` (for shaped, shapeless and cooking recipes, as the game parsed them; a recipe the game cannot parse is not in force and not listed), `cooking_time` and `experience` for the cooking types, and its file's `json`, which is all a mod's own type has. The recipes are those of `data/<namespace>/recipe/` in vanilla, content mods (`.smod`) and the world's data packs, with data packs merged and load conditions held, so a pack's override or removal shows; a type nobody uses gives nothing. `Host::recipe_ingredient` and `Host::recipe_result` read the usual fields as JSON text, tags included (a bare id is read as `minecraft:`; items the game does not know are left out, and the helper returns `Ok(None)` if none is left). Invalid JSON returns `RecipeJsonError::InvalidJson` rather than panicking. The recipes are the server's table: on the server thread, a dedicated server or a LAN host; a client, the single-player window included, sees vanilla's and the content mods' recipes, not the world's data packs', unless a mod had the server send it the type (`native_datapack_sync`). All three give nothing outside a world. The game crafts the recipes of its own types itself, and shows none of a mod's own in the recipe book; `/reload` reads a data pack's again, so look them up again when you need them. The lookup borrows the table, with no copy.
+- Recipes of any type (`RecipeManager.getAllRecipesFor`), vanilla's (`minecraft:smelting`, `minecraft:campfire_cooking`) and a mod's own (`mymod:crusher`, for a machine or an altar) through one read: `host.recipes_of_type("minecraft:smelting")` gives each recipe in force, in file order, as a `Recipe`: its `id`, `kind`, `group`, typed `ingredients` and `results` (for shaped, shapeless and cooking recipes, as the game parsed them; a recipe the game cannot parse is not in force and not listed), `cooking_time` and `experience` for the cooking types, and its file's `json`, which is all a mod's own type has. The recipes are those of `data/<namespace>/recipe/` in vanilla, content mods (`.smod`) and the world's data packs, with data packs merged and load conditions held, so a pack's override or removal shows; a type nobody uses gives nothing. `Host::recipe_ingredient`, `Host::recipe_fluid_ingredient` and `Host::recipe_result` read the usual fields as JSON text, tags included (a bare id is read as `minecraft:`; for items, unknown ids are left out and the helper returns `Ok(None)` if none is left; for fluids, the supported NeoForge subset covers fluid ids including the `minecraft:empty` sentinel, `#tag`, lists, and `neoforge:compound`/`intersection`/`difference` with positive `u32` millibucket amounts defaulting to 1000 and no `neoforge:components` or custom kinds — an unknown id, missing tag, or unsupported shape returns `Ok(None)`, while an existing-empty tag returns an empty ingredient that tests false). Invalid JSON returns `RecipeJsonError::InvalidJson` rather than panicking. The recipes are the server's table: on the server thread, a dedicated server or a LAN host; a client, the single-player window included, sees vanilla's and the content mods' recipes, not the world's data packs', unless a mod had the server send it the type (`native_datapack_sync`). All three give nothing outside a world, and `Host::recipe_fluid_ingredient` also returns `Ok(None)` before fluid tags are published or on partial hosts without a recipe backend. The game crafts the recipes of its own types itself, and shows none of a mod's own in the recipe book; `/reload` reads a data pack's again, so look them up again when you need them. The lookup borrows the table, with no copy.
 
 - [mobs](#mobs) for server mods: spawn one, read the mobs of a level in place, and move, hurt or remove one by its id.
 
@@ -304,7 +313,7 @@ pub trait Notes {
   (`DiodeBlock.updateNeighborsInFront`). Both act on the level in place and are refused elsewhere.
 
 - Item behaviour, on the server for every player: `hurt_enemy` hears a player's hit land on a mob with the
-  held stack, `inventory_tick` runs each tick, on the `ItemPart`s of every stack a player carries (armour and off hand included), and
+  held stack (a hit on an Ender Dragon part as a hit on the dragon), `inventory_tick` runs each tick, on the `ItemPart`s of every stack a player carries (armour and off hand included), and
   the stack is the place `ItemPlace::PlayerSlot { player, slot }`, read and written as any item place, and
   `living_equipment_change` hears an equipment slot take a different stack.
 

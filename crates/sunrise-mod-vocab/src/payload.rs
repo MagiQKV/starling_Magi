@@ -1,7 +1,8 @@
 //! Registered raw custom-payload vocabulary.
 #[path = "payload/bundle.rs"]
 mod bundle;
-pub use bundle::{PAYLOAD_BUNDLE_LIMIT, PayloadBundle, bundled_payloads};
+pub(crate) use bundle::bundled_payloads;
+pub use bundle::{PAYLOAD_BUNDLE_LIMIT, PayloadBundle};
 #[path = "payload/codec.rs"]
 mod codec;
 pub use codec::{

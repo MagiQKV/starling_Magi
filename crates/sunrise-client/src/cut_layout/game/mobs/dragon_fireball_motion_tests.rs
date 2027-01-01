@@ -47,22 +47,32 @@ fn game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.block_ticks
-        .add_empty_chunk(ChunkPos::new(0, 0))
-        .unwrap();
-    game.load_ticking_neighbourhood(0, 0);
-    assert!(game.run_command("fill 0 99 0 15 99 15 stone"));
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        lp.common.load_ticking_neighbourhood(0, 0);
+        assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
+    });
     game
 }
 
-fn pos(game: &mut sunrise_gameplay::game::ServerGame<'_>, uuid: &str) -> String {
+fn pos(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    uuid: &str,
+) -> String {
     game.server.chat_capture = Some(Vec::new());
-    assert!(game.run_command(&format!("data get entity {uuid} Pos")));
+    assert!(game.run_command(lp, &format!("data get entity {uuid} Pos")));
     let said = game.server.chat_capture.take().unwrap_or_default();
     said.iter()
         .map(sunrise_game_data::text::Text::plain)
@@ -77,25 +87,25 @@ const FIREBALL: &str = "0000d127-0000-0000-0000-000000000002";
 fn a_summoned_dragon_fireball_moves_like_a_fireball() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    for command in [
+    game.with_turn(|game, lp| {for command in [
         "forceload add 0 0",
         "tick freeze",
         "summon dragon_fireball 4.5 120 4.5 {Motion:[0.1d,0d,0d],acceleration_power:0.1d,UUID:[I;53543,0,0,1]}",
         "summon fireball 4.5 120 10.5 {Motion:[0.1d,0d,0d],acceleration_power:0.1d,UUID:[I;53543,0,0,2]}",
     ] {
-        assert!(game.run_command(command), "{command}");
+        assert!(game.run_command(lp, command), "{command}");
     }
-    let (dragon, fireball) = (pos(&mut game, DRAGON), pos(&mut game, FIREBALL));
-    assert!(game.run_command("tick step 1"));
-    game.tick_server(false).unwrap();
-    let fireball_moved = pos(&mut game, FIREBALL);
+    let (dragon, fireball) = (pos(game, lp, DRAGON), pos(game, lp, FIREBALL));
+    assert!(game.run_command(lp, "tick step 1"));
+    game.tick_server(lp, false).unwrap();
+    let fireball_moved = pos(game, lp, FIREBALL);
     assert_ne!(fireball_moved, fireball, "the control fireball flies");
     assert!(
         fireball_moved.contains("4.689999997615814d"),
         "{fireball_moved}"
     );
-    let dragon_moved = pos(&mut game, DRAGON);
-    assert_ne!(dragon_moved, dragon, "the dragon fireball flies too");
+    let dragon_moved = pos(game, lp, DRAGON);
+    assert_ne!(dragon_moved, dragon, "the dragon fireball flies too");});
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

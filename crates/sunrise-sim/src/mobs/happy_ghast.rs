@@ -3,22 +3,40 @@
 //! ghastling follows players and adults, a harnessed adult can be ridden and
 //! flown, healing is slow (fast in the rain) and `HappyGhastModel`.
 use super::{
-    Mob, MobEvent, MobWorld,
+    Mob, MobEvent, MobSyncedWork, MobWorld,
     anim::{Poses, State},
     control::{LookKind, MoveKind, Operation},
     goals::{Cx, Float, Goal, LOOK, MOVE, goal_clone},
     nav::NavKind,
 };
+use crate::store::{
+    base::{BaseFlags, EntityBase},
+    entity_store::SyncBits,
+};
 use sunrise_core::{
-    geometry::{Aabb, Vec3},
+    geometry::{
+        Aabb, Vec3,
+        trig::{DEG_TO_RAD, Mth},
+    },
     random::RandomSource,
 };
+
+const HARNESSES: &str = "minecraft:harnesses";
 
 // Happy ghast state: `head` the harness, `scratch[0]` 1 once set up as a
 // baby, 2 as an adult and 3 awaiting the grown-up brain callback,
 // `ai.home` the restriction, `counter`
 // the end tick of the follow-an-adult range pick.
 // `scratch[1]` is `leashHolderTime` on the server and `IS_LEASH_HOLDER` (1 or 0) on a client.
+
+/// The pose the position-sync packet's `of(this)` reads at a positive still-timeout edge, kept in `extra.still_edge` until the trackers get it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StillEdgePose {
+    pub position: [f64; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+}
 /// `HappyGhast.notifyLeashHolder` for a leashed mob that supports a quad lead.
 pub fn notify_leash_holder(m: &mut Mob) {
     if m.species() == super::Species::HappyGhast {
@@ -53,8 +71,13 @@ pub fn register(m: &mut Mob) {
 /// `adultGhastSetup` and `babyGhastSetup`: the ghastling flies with a
 /// `FlyingMoveControl` and has no goals (its brain drives it); the adult
 /// floats with `GhastMoveControl` and three goals, its brain stopped.
-fn setup(m: &mut Mob, baby: bool, w: Option<&MobWorld<'_>>) {
+fn setup(
+    m: &mut Mob,
+    baby: bool,
+    world: Option<(&mut EntityBase, super::MobSyncedRef<'_>, &MobWorld<'_>)>,
+) {
     let was = m.extra.scratch[0];
+    let w = world.as_ref().map(|(_, _, w)| *w);
     // Feeding crosses the age boundary without a world. Clear vanilla state
     // immediately, but leave setup pending until behavior stop callbacks can run.
     let pending = matches!(was, 1 | 3) && !baby && w.is_none();
@@ -97,9 +120,9 @@ fn setup(m: &mut Mob, baby: bool, w: Option<&MobWorld<'_>>) {
         return;
     }
     if matches!(was, 1 | 3)
-        && let Some(w) = w
+        && let Some((base, synced, w)) = world
     {
-        super::animal_brain::grown_up(m, w);
+        super::animal_brain::grown_up(m, base, synced, w);
     }
     m.ai.mov.kind = MoveKind::Custom;
     m.ai.nav.kind = NavKind::Ground;
@@ -147,21 +170,21 @@ pub fn on_still_timeout(m: &Mob) -> bool {
     !m.is_baby() && m.extra.counter > 0
 }
 /// `Mob.stopInPlace`.
-fn stop_in_place(m: &mut Mob) {
+fn stop_in_place(m: &mut Mob, base: &mut EntityBase) {
     m.ai.nav.stop();
     m.ai.xxa = 0.0;
     m.ai.yya = 0.0;
     m.ai.zza = 0.0;
     m.ai.speed = 0.0;
-    m.core.velocity = Vec3::ZERO;
+    base.velocity = Vec3::ZERO;
 }
 /// `Ghast.GhastMoveControl(careful)`: held still on a still timeout, else
 /// a push toward the wanted point every 2 to 6 ticks while the way there
 /// is clear.
-pub fn move_control(m: &mut Mob, w: &MobWorld) {
+pub fn move_control(m: &mut Mob, base: &mut EntityBase, w: &MobWorld) {
     if on_still_timeout(m) {
         m.ai.mov.operation = Operation::Wait;
-        stop_in_place(m);
+        stop_in_place(m, base);
     }
     if m.ai.mov.operation != Operation::MoveTo {
         return;
@@ -174,12 +197,9 @@ pub fn move_control(m: &mut Mob, w: &MobWorld) {
     }
     m.extra.counter2 += m.random.next_int_bound(5).unwrap_or(0) + 2;
     let [wx, wy, wz] = m.ai.mov.wanted;
-    let travel = Vec3::new(
-        wx - m.core.position.x,
-        wy - m.core.position.y,
-        wz - m.core.position.z,
-    );
-    if can_reach(m, w, travel) {
+    let at = base.position();
+    let travel = Vec3::new(wx - at.x, wy - at.y, wz - at.z);
+    if can_reach(m, base, w, travel) {
         // travel.normalize().scale(getAttributeValue(FLYING_SPEED) * 5 / 3)
         let len = (travel.x * travel.x + travel.y * travel.y + travel.z * travel.z).sqrt();
         let unit = if len < f64::from(1.0e-5_f32) {
@@ -188,9 +208,8 @@ pub fn move_control(m: &mut Mob, w: &MobWorld) {
             Vec3::new(travel.x / len, travel.y / len, travel.z / len)
         };
         let speed = flying_speed(m) * 5.0 / 3.0;
-        m.core.velocity =
-            m.core
-                .velocity
+        base.velocity =
+            base.velocity
                 .add_vector(Vec3::new(unit.x * speed, unit.y * speed, unit.z * speed));
     } else {
         m.ai.mov.operation = Operation::Wait;
@@ -207,8 +226,8 @@ fn bounds_at(m: &Mob, p: Vec3) -> Aabb {
 }
 /// `GhastMoveControl.canReach`: every block around the destination box can
 /// be crossed, and so can every block the box sweeps through on the way.
-fn can_reach(m: &Mob, w: &MobWorld, travel: Vec3) -> bool {
-    let aabb = m.bounds();
+fn can_reach(m: &Mob, base: &EntityBase, w: &MobWorld, travel: Vec3) -> bool {
+    let aabb = m.bounds(base);
     let dest = aabb.move_by(travel);
     let around = dest.inflate(Vec3::new(1.0, 1.0, 1.0));
     let (lo, hi) = (around.min_position(), around.max_position());
@@ -221,8 +240,11 @@ fn can_reach(m: &Mob, w: &MobWorld, travel: Vec3) -> bool {
             }
         }
     }
-    let (water, lava) = (m.fluids.in_water, m.fluids.in_lava);
-    let start = m.core.position;
+    let (water, lava) = (
+        base.flags.contains(BaseFlags::IN_WATER),
+        base.flags.contains(BaseFlags::IN_LAVA),
+    );
+    let start = base.position();
     let end = start.add_vector(travel);
     sunrise_core::geometry::sweep_intersected_blocks(start, end, dest, 1 << 22, |p, _| {
         let at = [p.x, p.y, p.z];
@@ -293,56 +315,80 @@ fn traversal_possible(
 /// `HappyGhast.HappyGhastLookControl`: square to the world on a still
 /// timeout, face what it looks at, else face its motion
 /// (`Ghast.faceMovementDirection`).
-pub fn look_control(m: &mut Mob) {
+pub fn look_control(m: &mut Mob, base: &mut EntityBase) {
     use sunrise_core::geometry::trig;
     let to_deg = 180.0_f32 / std::f32::consts::PI;
     if on_still_timeout(m) {
         // Mth.wrapDegrees90
-        let mut close = m.yaw % 90.0;
+        let mut close = base.yaw % 90.0;
         if close >= 45.0 {
             close -= 90.0;
         }
         if close < -45.0 {
             close += 90.0;
         }
-        m.yaw -= close;
-        m.head_yaw = m.yaw;
+        base.yaw -= close;
+        m.head_yaw = base.yaw;
     } else if m.ai.look.cooldown > 0 {
         m.ai.look.cooldown -= 1;
         let [wx, _, wz] = m.ai.look.wanted;
-        m.yaw = -(trig::atan2(wx - m.core.position.x, wz - m.core.position.z) as f32) * to_deg;
-        m.body_yaw = m.yaw;
+        let at = base.position();
+        base.yaw = -(trig::atan2(wx - at.x, wz - at.z) as f32) * to_deg;
+        m.body_yaw = base.yaw;
         m.head_yaw = m.body_yaw;
     } else if m.ai.target.is_none() {
-        let v = m.core.velocity;
-        m.yaw = -(trig::atan2(v.x, v.z) as f32) * to_deg;
-        m.body_yaw = m.yaw;
+        let v = base.velocity;
+        base.yaw = -(trig::atan2(v.x, v.z) as f32) * to_deg;
+        m.body_yaw = base.yaw;
     }
+}
+/// `HappyGhast.setServerStillTimeout`, the one writer of the still timeout: its positive edge captures `base`'s pose for [`take_still_edge`] before the timeout changes.
+pub fn set_still_timeout(m: &mut Mob, base: &EntityBase, synced: &mut MobSyncedWork, timeout: i32) {
+    let was_still = on_still_timeout(m);
+    if m.extra.counter <= 0 && timeout > 0 {
+        m.extra.still_edge = Some(Box::new(StillEdgePose {
+            position: base.position().components(),
+            yaw: base.yaw,
+            pitch: base.pitch,
+            on_ground: base.flags.contains(BaseFlags::ON_GROUND),
+        }));
+    }
+    m.extra.counter = timeout;
+    if on_still_timeout(m) != was_still {
+        synced.request_sync(SyncBits::NEEDS);
+    }
+}
+/// Takes the pose a positive still-timeout edge captured: its `ClientboundEntityPositionSyncPacket` is still owed to the trackers.
+pub fn take_still_edge(m: &mut Mob) -> Option<StillEdgePose> {
+    if m.species() != super::Species::HappyGhast {
+        return None;
+    }
+    m.extra.still_edge.take().map(|pose| *pose)
 }
 /// `HappyGhast.tick`'s still timeout: it runs out (after the first three
 /// seconds) unless a player stands on top (`scanPlayerAboveGhast`).
-pub fn still_tick(m: &mut Mob, w: &MobWorld) {
+pub fn still_tick(m: &mut Mob, base: &EntityBase, synced: &mut MobSyncedWork, w: &MobWorld) {
     if m.is_baby() {
-        m.extra.counter = 0;
+        set_still_timeout(m, base, synced, 0);
         return;
     }
-    if m.extra.counter > 0 && m.age > 60 {
-        m.extra.counter -= 1;
+    if m.extra.counter > 0 && base.tick_count > 60 {
+        set_still_timeout(m, base, synced, m.extra.counter - 1);
     }
-    if player_above(m, w) {
-        m.extra.counter = 10;
+    if player_above(m, base, w) {
+        set_still_timeout(m, base, synced, 10);
     }
 }
 /// `scanPlayerAboveGhast`: a player (not one riding a happy ghast) within
 /// a block around the top, up to half the ghast's height above it.
-pub fn player_above(m: &Mob, w: &MobWorld) -> bool {
+pub fn player_above(m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
     let Some(p) = w.selected_player().filter(|p| !p.spectator) else {
         return false;
     };
     if m.rider.is_some() {
         return false;
     }
-    let b = m.bounds();
+    let b = m.bounds(base);
     let (lo, hi) = (b.min_position(), b.max_position());
     let area = Aabb::new(
         Vec3::new(lo.x - 1.0, hi.y - f64::from(1.0e-5_f32), lo.z - 1.0),
@@ -389,9 +435,16 @@ struct GhastTempt {
     calm_down: i32,
 }
 impl GhastTempt {
-    fn wants(m: &Mob, item: &Option<std::sync::Arc<str>>) -> bool {
+    fn wants(m: &Mob, w: &MobWorld, item: &Option<std::sync::Arc<str>>) -> bool {
         let Some(i) = item else { return false };
-        let harness = !wearing_harness(m) && !m.is_baby() && i.ends_with("_harness");
+        let harness = !wearing_harness(m)
+            && !m.is_baby()
+            && w.items.is_some_and(|items| {
+                items
+                    .item_tags
+                    .get(HARNESSES)
+                    .is_some_and(|t| t.contains(&**i))
+            });
         harness || m.kind.food.iter().any(|f| f.as_str() == &**i)
     }
 }
@@ -418,14 +471,16 @@ impl Goal for GhastTempt {
         // .ignoreLineOfSight().range(TEMPT_RANGE 16)): creative players too.
         // The selector (the held items) comes before the range in
         // `TargetingConditions.test`, and the range asks the visibility.
-        if !p.alive || p.spectator || !(Self::wants(m, &p.main_hand) || Self::wants(m, &p.off_hand))
+        if !p.alive
+            || p.spectator
+            || !(Self::wants(m, cx.w, &p.main_hand) || Self::wants(m, cx.w, &p.off_hand))
         {
             return false;
         }
         let visibility =
-            cx.w.player_visibility(p, m.core.id, p.visibility_percent(m.species()));
+            cx.w.player_visibility(p, cx.base.id.get(), p.visibility_percent(m.species()));
         let range = (16.0_f64 * visibility).max(2.0);
-        m.distance_sqr(p.position) <= range * range
+        m.distance_sqr(cx.base, p.position) <= range * range
     }
     #[inline]
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
@@ -440,14 +495,15 @@ impl Goal for GhastTempt {
         };
         m.look_at(p.eye);
         // stopDistance 7.
-        if m.distance_sqr(p.position) < 49.0 {
+        if m.distance_sqr(cx.base, p.position) < 49.0 {
             m.ai.mov.operation = Operation::Wait;
         } else {
             let f = m.random.next_double();
+            let c = cx.base.position();
             let at = [
-                (p.eye[0] - m.core.position.x) * f + m.core.position.x,
-                (p.eye[1] - m.core.position.y) * f + m.core.position.y,
-                (p.eye[2] - m.core.position.z) * f + m.core.position.z,
+                (p.eye[0] - c.x) * f + c.x,
+                (p.eye[1] - c.y) * f + c.y,
+                (p.eye[2] - c.z) * f + c.z,
             ];
             m.ai.mov.set_wanted(at[0], at[1], at[2], 1.0);
         }
@@ -500,14 +556,13 @@ impl Goal for FloatAround {
         MOVE
     }
     #[inline]
-    fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         if !m.ai.mov.has_wanted() {
             return true;
         }
         let [x, y, z] = m.ai.mov.wanted;
-        let d = (x - m.core.position.x).powi(2)
-            + (y - m.core.position.y).powi(2)
-            + (z - m.core.position.z).powi(2);
+        let at = cx.base.position();
+        let d = (x - at.x).powi(2) + (y - at.y).powi(2) + (z - at.z).powi(2);
         !(1.0..=3600.0).contains(&d)
     }
     #[inline]
@@ -519,7 +574,7 @@ impl Goal for FloatAround {
     /// below the motion-blocking surface.
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let c = m.core.position;
+        let c = cx.base.position();
         let choose = |m: &mut Mob| {
             let r = &mut m.random;
             Vec3::new(
@@ -543,25 +598,25 @@ impl Goal for FloatAround {
         let top =
             cx.w.motion_blocking_height(t.x.floor() as i32, t.z.floor() as i32);
         if top < t.y.floor() as i32 && top > cx.w.world.bottom_y() {
-            t.y = m.core.position.y - (m.core.position.y - t.y).abs();
+            t.y = cx.base.position().y - (cx.base.position().y - t.y).abs();
         }
         m.ai.mov.set_wanted(t.x, t.y, t.z, 1.0);
     }
 }
 /// What a rider asks (`getRiddenInput`, `tickRidden`).
-pub fn ridden(m: &mut Mob) {
+pub fn ridden(m: &mut Mob, base: &mut EntityBase) {
     let Some(r) = m.rider else { return };
     // tickRidden: turn 8% of the way toward the rider's yaw; pitch half of theirs.
-    let diff = super::living::wrap(r.yaw - m.yaw);
-    m.yaw += diff * 0.08;
-    m.head_pitch = r.pitch * 0.5;
-    m.body_yaw = m.yaw;
-    m.head_yaw = m.yaw;
+    let diff = super::living::wrap(r.yaw - base.yaw);
+    base.yaw += diff * 0.08;
+    base.pitch = r.pitch * 0.5;
+    m.body_yaw = base.yaw;
+    m.head_yaw = base.yaw;
     m.ai.nav.stop();
     let (mut forward, mut up) = (0.0, 0.0);
     if r.forward != 0.0 {
-        let mut f = r.pitch.to_radians().cos();
-        let mut u = -r.pitch.to_radians().sin();
+        let mut f = (r.pitch * DEG_TO_RAD).mcos();
+        let mut u = -(r.pitch * DEG_TO_RAD).msin();
         if r.forward < 0.0 {
             f *= -0.5;
             u *= -0.5;
@@ -579,16 +634,21 @@ pub fn ridden(m: &mut Mob) {
     m.ai.mov.operation = Operation::Wait;
 }
 /// The adult or ghastling setup for its age (`ageBoundaryReached`).
-pub fn ensure_setup(m: &mut Mob, w: Option<&MobWorld<'_>>) {
+pub fn ensure_setup(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: super::MobSyncedRef<'_>,
+    w: Option<&MobWorld<'_>>,
+) {
     let baby = m.is_baby();
     if m.extra.scratch[0] != if baby { 1 } else { 2 } {
-        setup(m, baby, w);
+        setup(m, baby, w.map(|w| (base, synced, w)));
     }
 }
 /// `HappyGhast.aiStep`, `tick` and `checkRestriction`: the adult/baby
 /// setup at the age boundary, the home, face-the-motion and slow healing.
-pub fn ai_step(m: &mut Mob, w: &MobWorld) {
-    ensure_setup(m, Some(w));
+pub fn ai_step(m: &mut Mob, base: &mut EntityBase, synced: &mut MobSyncedWork, w: &MobWorld) {
+    ensure_setup(m, base, synced.read(), Some(w));
     // HappyGhast.tick: `leashHolderTime` runs down (the synced flag follows it).
     if m.extra.scratch[1] > 0 {
         m.extra.scratch[1] -= 1;
@@ -597,9 +657,9 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld) {
     if m.extra.leash.is_none() && m.rider.is_none() {
         let radius = restriction_radius(m);
         let here = [
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32,
-            m.core.position.z.floor() as i32,
+            base.position().x.floor() as i32,
+            base.position().y.floor() as i32,
+            base.position().z.floor() as i32,
         ];
         // !hasHome || !home.closerThan(blockPosition, radius + 16) || radius changed
         let stale = match m.ai.home {
@@ -616,20 +676,20 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld) {
     }
     // continuousHeal: a point every 30 seconds, every second in the clouds
     // (`isInClouds`) or in rain or snow (`Level.precipitationAt`).
-    if m.alive() && m.death_time == 0 && m.health < m.attrs.max_health {
+    if synced.alive() && m.death_time == 0 && synced.health() < m.attrs.max_health {
         let (x, y, z) = (
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32,
-            m.core.position.z.floor() as i32,
+            base.position().x.floor() as i32,
+            base.position().y.floor() as i32,
+            base.position().z.floor() as i32,
         );
-        let wet = w.in_clouds(m.core.position.y, f64::from(m.height()))
+        let wet = w.in_clouds(base.position().y, f64::from(m.height()))
             || w.precipitation_at(x, y, z).is_some();
         let interval = if wet { 20 } else { 600 };
-        if m.age.is_multiple_of(interval) {
-            m.heal(w.loop_context, &|| w.side.hit_reads(), 1.0);
+        if base.tick_count.is_multiple_of(interval) {
+            m.heal(base, synced, w.loop_context, &|| w.side.hit_reads(), 1.0);
         }
     }
-    still_tick(m, w);
+    still_tick(m, base, synced, w);
 }
 /// Sounds: the ghastling has its own.
 pub fn sounds(m: &Mob) -> [&'static str; 3] {
@@ -674,21 +734,15 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     }
     super::nether::ghast_anim(s, p);
 }
-/// Texture of the harness layer for the worn item.
-pub fn harness_texture(item: &str) -> Option<String> {
-    let name = item.strip_prefix("minecraft:")?;
-    name.ends_with("_harness")
-        .then(|| format!("entity/equipment/happy_ghast_body/{name}"))
-}
 /// Events for the player getting on or off.
-pub fn goggles(down: bool, m: &Mob) -> MobEvent {
+pub fn goggles(down: bool, m: &Mob, base: &EntityBase) -> MobEvent {
     MobEvent::Sound(
         if down {
             "entity.happy_ghast.harness_goggles_down"
         } else {
             "entity.happy_ghast.harness_goggles_up"
         },
-        m.center(),
+        m.center(base).components(),
         1.0,
         1.0,
     )
@@ -697,14 +751,6 @@ pub fn goggles(down: bool, m: &Mob) -> MobEvent {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_harness_names_its_texture() {
-        assert_eq!(
-            harness_texture("minecraft:red_harness").as_deref(),
-            Some("entity/equipment/happy_ghast_body/red_harness")
-        );
-        assert_eq!(harness_texture("minecraft:saddle"), None);
-    }
     #[test]
     fn travel_speed_is_five_thirds_of_the_flying_speed() {
         assert!((f64::from(AIR_SPEED) - FLYING_SPEED * 5.0 / 3.0).abs() < 1e-7);
@@ -724,7 +770,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let mut m = Mob::new(
+        let mut m = crate::mobs::TestMob::new(
             1,
             std::sync::Arc::new(t),
             sunrise_core::geometry::Vec3::ZERO,
@@ -735,14 +781,14 @@ mod tests {
             ..Default::default()
         });
 
-        ridden(&mut m);
+        ridden(&mut m.mob, &mut m.base);
         assert_eq!(m.ai.zza, 3.9 * 0.05_f32);
         assert_eq!(travel_speed(&m), 0.05_f32 * 5.0 / 3.0);
         assert_eq!(travel_speed(&m), AIR_SPEED);
 
         finalize::set_base(&mut m, finalize::Attr::FlyingSpeed, 0.17);
 
-        ridden(&mut m);
+        ridden(&mut m.mob, &mut m.base);
         assert_eq!(m.ai.zza, 3.9 * 0.17_f32);
         assert_eq!(travel_speed(&m), 0.17_f32 * 5.0 / 3.0);
         assert_eq!(flying_speed(&m), 0.17);
@@ -759,7 +805,7 @@ mod tests {
         use crate::mobs::Species;
         let mut t = (*crate::mobs::sensor_scan_tests::kind()).clone();
         t.species = Species::HappyGhast;
-        let mut m = Mob::new(
+        let mut m = crate::mobs::TestMob::new(
             1,
             std::sync::Arc::new(t),
             sunrise_core::geometry::Vec3::ZERO,
@@ -770,7 +816,7 @@ mod tests {
         assert_eq!(m.extra.scratch[0], 2, "an adult's setup at construction");
         assert!(m.ai.goals.has("HappyGhastFloatGoal"));
 
-        crate::mobs::finalize::set_age(&mut m, -24000, None);
+        crate::mobs::finalize::set_age(&mut m.mob, &mut m.base, &mut m.synced, -24000, None);
 
         assert!(m.is_baby());
         assert_eq!(m.extra.scratch[0], 1, "babyGhastSetup ran");
@@ -790,7 +836,7 @@ mod tests {
                 .walk_target
                 .present()
         );
-        crate::mobs::ai::age_up(&mut m, 1200, true);
+        crate::mobs::ai::age_up(&mut m.mob, &mut m.base, &mut m.synced, 1200, true);
         assert!(!m.is_baby());
         assert!(
             !crate::mobs::animal_brain::mem_ref(&m)
@@ -815,7 +861,7 @@ mod still_float_tests {
     fn a_happy_ghast_on_a_still_timeout_stops_floating() {
         let mut t = (*crate::mobs::sensor_scan_tests::kind()).clone();
         t.species = Species::HappyGhast;
-        let mut m = Mob::new(
+        let mut m = crate::mobs::TestMob::new(
             1,
             std::sync::Arc::new(t),
             sunrise_core::geometry::Vec3::ZERO,
@@ -826,22 +872,27 @@ mod still_float_tests {
         let ran = with_test_world(&[], |w, _| {
             let mut fixture = crate::health::TestLevel::new(0);
             let mut events = Vec::new();
+            let crate::mobs::TestMob {
+                mob, base, synced, ..
+            } = &mut m;
             let mut cx = Cx {
+                base,
+                synced,
                 w,
                 level: &mut fixture.level(),
                 events: &mut events,
             };
-            let mut goals = std::mem::take(&mut m.ai.goals);
-            goals.tick(&mut m, &mut cx);
+            let mut goals = std::mem::take(&mut mob.ai.goals);
+            goals.tick(mob, &mut cx);
             assert!(
                 goals.is_running("HappyGhastFloatGoal"),
                 "an unburdened happy ghast in deep water floats"
             );
             // `isOnStillTimeout`: an adult with serverStillTimeout > 0.
-            m.extra.counter = 1;
-            goals.tick(&mut m, &mut cx);
+            mob.extra.counter = 1;
+            goals.tick(mob, &mut cx);
             stopped = Some(!goals.is_running("HappyGhastFloatGoal"));
-            m.ai.goals = goals;
+            mob.ai.goals = goals;
         });
         if !ran {
             return;
@@ -862,18 +913,18 @@ mod cloud_heal_tests {
 
     /// `HappyGhast.continuousHeal`'s subject: the data's adult happy ghast (a
     /// four-block box, 20 health) hurt down to 4, standing at `y`.
-    fn hurt_ghast(types: &crate::mobs::MobTypes, y: f64) -> Mob {
+    fn hurt_ghast(types: &crate::mobs::MobTypes, y: f64) -> crate::mobs::TestMob {
         let kind = std::sync::Arc::new(types.types["minecraft:happy_ghast"].clone());
-        let mut m = Mob::new(1, kind, Vec3::new(0.5, y, 0.5), 0.0);
-        m.health = 4.0;
+        let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, y, 0.5), 0.0);
+        m.synced.set_health(4.0);
         m
     }
 
     /// The health after one `aiStep` on tick `tick`.
-    fn health_after(m: &mut Mob, w: &MobWorld, tick: u32) -> f32 {
-        m.age = tick;
-        ai_step(m, w);
-        m.health
+    fn health_after(m: &mut crate::mobs::TestMob, w: &MobWorld, tick: u32) -> f32 {
+        m.base.tick_count = tick;
+        ai_step(&mut m.mob, &mut m.base, &mut m.synced, w);
+        m.synced.health()
     }
 
     /// The overworld with its clouds at 120, their colour as opaque as `alpha`
@@ -1004,5 +1055,69 @@ mod cloud_heal_tests {
             return;
         }
         assert_eq!(seen, Some(5.0), "rain over a wet biome: the fast heal");
+    }
+}
+
+#[cfg(test)]
+mod still_edge_tests {
+    use super::*;
+    use crate::mobs::{Species, TestMob};
+
+    fn adult() -> TestMob {
+        let mut t = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        t.species = Species::HappyGhast;
+        TestMob::new(1, std::sync::Arc::new(t), Vec3::new(1.5, 70.0, -2.5), 90.0)
+    }
+
+    fn set(g: &mut TestMob, timeout: i32) {
+        set_still_timeout(&mut g.mob, &g.base, &mut g.synced, timeout);
+    }
+
+    /// `setServerStillTimeout` owes the trackers an exact pose only on its `<= 0` to `> 0` edge, once.
+    #[test]
+    fn only_the_positive_still_timeout_edge_owes_a_position_sync() {
+        let mut g = adult();
+        set(&mut g, 10);
+        assert!(take_still_edge(&mut g.mob).is_some());
+        assert!(take_still_edge(&mut g.mob).is_none(), "taken once");
+        set(&mut g, 9);
+        set(&mut g, 10);
+        assert!(
+            take_still_edge(&mut g.mob).is_none(),
+            "a refresh while still is no edge"
+        );
+        set(&mut g, 0);
+        assert!(
+            take_still_edge(&mut g.mob).is_none(),
+            "running out is no edge"
+        );
+        set(&mut g, 10);
+        assert!(
+            take_still_edge(&mut g.mob).is_some(),
+            "the dismount's 0 -> 10 is an edge again"
+        );
+    }
+
+    /// `setServerStillTimeout` builds the packet at the edge, so a later move in the same tick leaves it at the edge's pose.
+    #[test]
+    fn the_edge_keeps_the_pose_it_was_taken_at_when_the_ghast_moves_on() {
+        let mut g = adult();
+        g.base.yaw = 123.0;
+        g.base.pitch = -7.5;
+        g.base.flags.insert(BaseFlags::ON_GROUND);
+        set(&mut g, 10);
+        g.base = g.base.with_position(Vec3::new(9.0, 80.0, 9.0));
+        g.base.yaw = 200.0;
+        g.base.pitch = 30.0;
+        g.base.flags.remove(BaseFlags::ON_GROUND);
+        assert_eq!(
+            take_still_edge(&mut g.mob),
+            Some(StillEdgePose {
+                position: [1.5, 70.0, -2.5],
+                yaw: 123.0,
+                pitch: -7.5,
+                on_ground: true,
+            })
+        );
     }
 }

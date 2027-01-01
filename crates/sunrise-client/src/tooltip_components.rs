@@ -2,18 +2,19 @@
 //! NeoForge's `ClientTooltipComponentManager`): maps custom [`mod_api::TooltipComponentData`] types
 //! to [`PreparedTooltipComponent`]s once at client startup.
 
+use crate::fast_hash::FxHashMap;
 use mod_api::{
     ClientTooltipComponentFactoriesRegistrar, PreparedTooltipComponent, TooltipComponent,
     TooltipComponentFactory,
 };
 #[cfg(any(test, feature = "test-tooltip-factories"))]
 use std::cell::RefCell;
-use std::{any::TypeId, collections::HashMap, sync::OnceLock};
+use std::{any::TypeId, sync::OnceLock};
 
 /// Client startup registrar collecting custom tooltip component factories before freeze.
 #[derive(Default)]
 pub struct TooltipComponentFactories {
-    factories: HashMap<TypeId, TooltipComponentFactory>,
+    factories: FxHashMap<TypeId, TooltipComponentFactory>, // LOOKUP
 }
 
 impl ClientTooltipComponentFactoriesRegistrar for TooltipComponentFactories {
@@ -43,7 +44,7 @@ impl TooltipComponentFactories {
 
 /// Frozen lookup table of client tooltip component factories published at client startup.
 pub struct FrozenTooltipComponentFactories {
-    factories: HashMap<TypeId, TooltipComponentFactory>,
+    factories: FxHashMap<TypeId, TooltipComponentFactory>, // LOOKUP
 }
 
 static FACTORIES: OnceLock<FrozenTooltipComponentFactories> = OnceLock::new();

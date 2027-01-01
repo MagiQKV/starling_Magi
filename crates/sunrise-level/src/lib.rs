@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(any(test, feature = "test-support"))]
+pub mod proof;
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_log;
 
 pub use sunrise_assets::resource_source;
@@ -38,11 +40,13 @@ pub mod bidi;
 pub mod biome;
 pub mod block_edit;
 pub mod block_entities;
+pub mod block_entity_tickers;
 pub mod block_entity_ticks;
 pub mod brewing;
 pub mod camera_math;
 pub mod carrier_fences;
 pub mod chunk;
+pub mod chunk_cursor;
 pub mod chunk_map;
 pub mod chunk_streamer;
 pub mod collisions;
@@ -62,6 +66,7 @@ pub mod light;
 pub mod light_border;
 pub mod lod_data;
 pub mod logging;
+pub mod loot_caps;
 pub mod mod_chunk_tickets;
 pub mod options_file;
 pub mod options_fixes;

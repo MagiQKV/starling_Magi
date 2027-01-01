@@ -1,4 +1,6 @@
 pub use block::block_entity_type::{
-    BlockEntityAt, BlockEntityPartError, BlockEntityTransform, BlockEntityTypeBuilder,
+    ApplyImplicitComponents, ApplyImplicitComponentsEvent, BlockEntityAt, BlockEntityPartError,
+    BlockEntityTransform, BlockEntityTypeBuilder, CollectImplicitComponents,
+    CollectImplicitComponentsEvent, ImplicitComponentInput, ImplicitComponentOutput,
     StructureTransform, TransformRefusal,
 };

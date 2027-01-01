@@ -1,0 +1,29 @@
+ids = [
+    "trait:DataMapContext",
+    "method:DataMapContext::registry",
+    "method:DataMapContext::contains_entry",
+    "method:DataMapContext::tag_members",
+    "method:DataMapContext::holder_set",
+    "method:DataMap::merge",
+    "method:DataMap::remove_partial",
+    "handle:RawDataMap::merge",
+    "handle:RawDataMap::remove_partial",
+]
+why = "A data map's merge and partial-removal callbacks are now lent a read-only `DataMapContext` (#7679). Before, neither was given the load snapshot, so a map whose value is a holder set could not expand a `#tag` or validate entry IDs against the value's registry: it could only concatenate or keep the tag for someone else to resolve, which no one does. NeoForge's `DataMapValueMerger<R, HolderSet<T>>` and `DataMapValueRemover` receive `HolderSet`s that answer `isImmediatelyResolvable()` and iterate against the loaded registries, including when a map's keys live in one registry and its values reference another (such as Mekanism's `supported_modules` keying `minecraft:item` with `HolderSet<ModuleData>`). The context exposes the candidate snapshot already used to bind keys: `registry()` names the map's own entry registry, `contains_entry(registry, entry)` checks entry admission, `tag_members(registry, tag)` returns `Some(vec![])` for a bound empty tag and `None` for an unbound tag, and `holder_set(registry, value)` expands `#tag`, admitted direct IDs, and lists in `registry`. It holds no write path and no chunk load, and does not outlive the call. This widens the existing layer-merge moment rather than adding a parallel callback; merging runs while a pack layer loads, never in a tick."
+migrate = """
+- `DataMap::merge` and `DataMap::remove_partial` take `context: &dyn DataMapContext` as their first parameter after `&self`:
+
+  ```rust
+  fn merge(
+      &self,
+      context: &dyn DataMapContext,
+      entry: &Identifier,
+      existing: &Tag,
+      incoming: &Tag,
+  ) -> Result<Tag, String>
+  ```
+
+  The defaults (last-wins, and refusing partial removers) are unchanged, so a map that overrides neither needs no change.
+- A closure passed to `RawDataMap::merge` or `RawDataMap::remove_partial` takes the context first: `|context, entry, existing, incoming|`.
+- Pass the value's target registry to `context.holder_set(registry, value)` or `context.tag_members(registry, tag)` (`context.registry()` for the map's own entry registry, or another registry's `Identifier` for cross-registry holder-set values). Bound empty tags return `Some(vec![])`; missing tags and unknown direct IDs return `None` (NeoForge's non-immediately-resolvable `HolderSet`).
+"""

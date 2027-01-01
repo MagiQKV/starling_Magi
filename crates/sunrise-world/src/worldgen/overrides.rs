@@ -6,9 +6,10 @@
 //! file for a tag adds its entries, and `replace` drops what came before.
 //! The prepared bundles are the built-in pack, so the packs above it are
 //! entries that replace or join a bundle's (`GeneratorData::load_with`).
+use super::additions::{self, Addition};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     hash::{Hash, Hasher},
     sync::OnceLock,
 };
@@ -149,6 +150,10 @@ pub fn template_id(file: &str) -> Option<String> {
     Some(format!("{ns}:{path}"))
 }
 
+/// The pack layer holding what native mods contribute (`data_pack_files`): the only one whose
+/// `sunrise:add_to` files are read as additions, since the mods' own are in the prepared bundles.
+pub const CONTRIBUTED_PACK: &str = "mod_files";
+
 /// What `add_file` made of a pack file.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PackFile {
@@ -158,6 +163,8 @@ pub enum PackFile {
     NotRead(String),
     /// A generator file whose text could not be read.
     Unreadable,
+    /// A contributed `sunrise:add_to` file that is no valid addition (the reason): left out.
+    Malformed(String),
     /// Not worldgen.
     Other,
 }
@@ -239,31 +246,38 @@ impl LevelHeight {
 /// Replacement and added bundle entries, and tag files, from data packs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorldgenOverrides {
-    templates: BTreeMap<String, sunrise_assets::resource_source::Resource>,
+    templates: BTreeMap<String, sunrise_assets::resource_source::Resource>, // LOOKUP
     /// Bundle name → id → the highest pack's JSON text for it (except `DIMENSIONS`).
-    entries: BTreeMap<String, BTreeMap<String, String>>,
+    entries: BTreeMap<String, BTreeMap<String, String>>, // LOOKUP
     /// The winning file failed a world registry condition, including replaced base entries.
-    omitted_biomes: std::collections::BTreeSet<String>,
+    omitted_biomes: std::collections::BTreeSet<String>, // LOOKUP
     pub(super) admitted_biome_generation: Option<super::biome::AdmittedBiomeGeneration>,
-    /// Winning stems, with `None` for an implicit built-in. `MappedRegistry.entrySet`
-    /// traverses hash buckets, not registration or filename order.
-    level_stems: HashMap<String, Option<String>>,
+    /// Winning stems, with `None` for an implicit built-in; vanilla's identity-hash order varies per run, so one fixed order stands in.
+    level_stems: BTreeMap<String, Option<String>>, // LOOKUP
     /// Winning pack id for each `(bundle, entry_id)` added by [`Self::add_file`], so
     /// condition diagnostics can name pack, file and condition ID.
-    sources: HashMap<(String, String), String>,
+    sources: sunrise_core::fast_hash::FxHashMap<(String, String), String>, // LOOKUP
     /// Tag bundle name → (tag id, pack id, tag file text), lowest pack first.
-    tags: BTreeMap<String, Vec<(String, String, String)>>,
+    tags: BTreeMap<String, Vec<(String, String, String)>>, // LOOKUP
+    /// Bundle name → what contributed `sunrise:add_to` files append to its entries, in file order.
+    additions: BTreeMap<String, Vec<ContributedAddition>>, // LOOKUP
+}
+/// A contributed addition file's additions, with what its conditions need.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ContributedAddition {
+    id: String,
+    pack: String,
+    /// The file's text, kept only when it has conditions to evaluate.
+    conditions: Option<String>,
+    addition: Addition,
 }
 impl Hash for WorldgenOverrides {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.templates.hash(state);
         self.entries.hash(state);
         self.tags.hash(state);
-        // Equal overrides hash alike regardless of the registry's traversal.
-        self.level_stems
-            .iter()
-            .collect::<BTreeMap<_, _>>()
-            .hash(state);
+        self.level_stems.hash(state);
+        self.additions.hash(state);
     }
 }
 impl WorldgenOverrides {
@@ -283,6 +297,7 @@ impl WorldgenOverrides {
         self.entries.is_empty()
             && self.level_stems.is_empty()
             && self.tags.is_empty()
+            && self.additions.is_empty()
             && self.templates.is_empty()
             && self.omitted_biomes.is_empty()
     }
@@ -290,8 +305,8 @@ impl WorldgenOverrides {
     /// winning file must also remove any lower file in the prepared bundle.
     pub fn set_biome_winners(
         &mut self,
-        files: BTreeMap<String, String>,
-        omitted: std::collections::BTreeSet<String>,
+        files: BTreeMap<String, String>,             // LOOKUP
+        omitted: std::collections::BTreeSet<String>, // LOOKUP
     ) {
         self.entries.remove("biomes");
         if !files.is_empty() {
@@ -327,12 +342,23 @@ impl WorldgenOverrides {
         };
         for (kind, bundle) in KINDS.iter().filter(|(kind, _)| *kind != "worldgen/biome") {
             if *bundle == DIMENSIONS {
+                // ORDER-FREE: sorted keys; each entry is decided alone
                 self.level_stems.retain(|id, stem| match stem {
                     Some(json) => admit(bundle, kind, id, json),
                     None => true,
                 });
             } else if let Some(entries) = self.entries.get_mut(*bundle) {
+                // ORDER-FREE: sorted keys; each entry is decided alone
                 entries.retain(|id, json| admit(bundle, kind, id, json));
+            }
+            if let Some(files) = self.additions.get_mut(*bundle) {
+                files.retain(|file| {
+                    let doc = file
+                        .conditions
+                        .as_deref()
+                        .and_then(|c| serde_json::from_str(c).ok());
+                    doc.is_none_or(|doc| allows(&doc, Some(file.pack.as_str()), kind, &file.id))
+                });
             }
         }
     }
@@ -398,6 +424,29 @@ impl WorldgenOverrides {
             let Some(json) = read() else {
                 return PackFile::Unreadable;
             };
+            if pack == CONTRIBUTED_PACK
+                && let Some(list) = additions::list_of(bundle)
+            {
+                match Addition::read(list, &json) {
+                    Ok(Some(addition)) => {
+                        let conditions = serde_json::from_str::<Value>(&json)
+                            .is_ok_and(|v| crate::conditions::has_conditions(&v))
+                            .then_some(json);
+                        self.additions
+                            .entry((*bundle).to_owned())
+                            .or_default()
+                            .push(ContributedAddition {
+                                id,
+                                pack: pack.to_owned(),
+                                conditions,
+                                addition,
+                            });
+                        return PackFile::Read;
+                    }
+                    Ok(None) => {}
+                    Err(error) => return PackFile::Malformed(error),
+                }
+            }
             self.set(bundle, &id, json);
             self.sources
                 .insert(((*bundle).to_owned(), id), pack.to_owned());
@@ -444,6 +493,7 @@ impl WorldgenOverrides {
             };
             left_out.contains(&id)
         };
+        // ORDER-FREE: each tag file is edited alone
         for (_, _, json) in self.tags.get_mut("biome_tags").into_iter().flatten() {
             if let Ok(mut v) = serde_json::from_str::<Value>(json)
                 && let Some(values) = v["values"].as_array_mut()
@@ -455,6 +505,7 @@ impl WorldgenOverrides {
                 }
             }
         }
+        // ORDER-FREE: each stem is edited alone
         for (id, stem) in &mut self.level_stems {
             let Some(json) = stem else {
                 continue;
@@ -485,7 +536,7 @@ impl WorldgenOverrides {
     /// type over the vanilla one. `None` when the packs give it a range the
     /// codec refuses.
     pub fn level_height(&self, level: &str) -> Option<LevelHeight> {
-        let none = BTreeMap::new();
+        let none = BTreeMap::new(); // LOOKUP
         let types = self.entries.get(DIMENSION_TYPES).unwrap_or(&none);
         let ty = match self.level_stem(level) {
             Some(stem) => serde_json::from_str::<Value>(stem).ok()?["type"].clone(),
@@ -496,7 +547,7 @@ impl WorldgenOverrides {
     /// The id and JSON of the dimension type a mod or a pack gave `level`, resolved as `level_height`
     /// does: None when the level takes a vanilla type no pack changed.
     pub fn level_type_json(&self, level: &str) -> Option<(String, Value)> {
-        let none = BTreeMap::new();
+        let none = BTreeMap::new(); // LOOKUP
         let types = self.entries.get(DIMENSION_TYPES).unwrap_or(&none);
         let ty = match self.level_stem(level) {
             Some(stem) => serde_json::from_str::<Value>(stem).ok()?["type"].clone(),
@@ -571,10 +622,17 @@ impl WorldgenOverrides {
         }
     }
 
-    /// Traverse the effective `LEVEL_STEM` registry, including any implicit built-ins.
+    /// Traverse the effective `LEVEL_STEM` registry, including any implicit built-ins: the Overworld first, then by key.
     pub fn level_stems(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
-        self.level_stems
+        const OVERWORLD: &str = "minecraft:overworld";
+        let overworld = self.level_stems.get_key_value(OVERWORLD);
+        let rest = self
+            .level_stems
             .iter()
+            .filter(|(id, _)| id.as_str() != OVERWORLD);
+        overworld
+            .into_iter()
+            .chain(rest)
             .map(|(id, json)| (id.as_str(), json.as_deref()))
     }
 
@@ -643,6 +701,7 @@ impl WorldgenOverrides {
     pub fn retain(&mut self, bundle: &str, mut keep: impl FnMut(&str) -> bool) -> Vec<String> {
         if bundle == DIMENSIONS {
             let mut dropped = Vec::new();
+            // ORDER-FREE: sorted keys; each stem is kept or dropped alone
             self.level_stems.retain(|id, stem| {
                 if stem.is_none() || keep(id) {
                     true
@@ -656,6 +715,7 @@ impl WorldgenOverrides {
         let Some(entries) = self.entries.get_mut(bundle) else {
             return Vec::new();
         };
+        // ORDER-FREE: sorted keys; each id is kept or dropped alone
         let dropped: Vec<String> = entries.keys().filter(|id| !keep(id)).cloned().collect();
         for id in &dropped {
             entries.remove(id);
@@ -665,16 +725,35 @@ impl WorldgenOverrides {
         }
         dropped
     }
-    /// `bundle` with the packs' entries over it.
+    /// `bundle` with the packs' entries over it, then the contributed additions appended by
+    /// priority (equal priorities in file order), after the mods' own, which `base` holds.
     pub fn apply(
         &self,
         bundle: &str,
-        mut base: BTreeMap<String, String>,
+        mut base: BTreeMap<String, String>, // LOOKUP
     ) -> BTreeMap<String, String> {
+        // ORDER-FREE: keyed inserts into a sorted map
         for (id, json) in self.entries(bundle) {
             base.insert(id.to_owned(), json.to_owned());
         }
+        if let Some(files) = self.additions.get(bundle) {
+            for addition in additions::sort_by_priority(files.iter().map(|f| &f.addition)) {
+                for target in addition.targets() {
+                    let Some(text) = base.get(target) else {
+                        continue;
+                    };
+                    match addition.append_to(target, text) {
+                        Ok(Some(text)) => {
+                            base.insert(target.clone(), text);
+                        }
+                        Ok(None) => {}
+                        Err(error) => log::warn!("{bundle}: {error}: left without its additions"),
+                    }
+                }
+            }
+        }
         if bundle == "biomes" {
+            // ORDER-FREE: each id is kept or dropped alone
             base.retain(|id, _| !self.omitted_biomes.contains(id));
         }
         base
@@ -854,6 +933,79 @@ mod tests {
         assert_eq!(get(PARAMETER_LISTS), [("p:mine", "11")]);
         assert_eq!(get("structures"), []);
         assert_eq!(o.tags("biome_tags").count(), 1);
+    }
+
+    #[test]
+    fn contributed_additions_append_to_the_base_by_priority_and_keep_what_it_holds() {
+        let mut o = WorldgenOverrides::default();
+        let mut add = |pack: &str, file: &str, json: &str| {
+            o.add_file(pack, &format!("data/p/worldgen/{file}.json"), || {
+                Some(json.to_owned())
+            })
+        };
+        let late = r#"{"sunrise:add_to": ["m:pool", "m:missing"], "elements": ["late"]}"#;
+        let early = r#"{"sunrise:add_to": "m:pool", "sunrise:priority": 5, "elements": ["early"]}"#;
+        let off = r#"{"neoforge:conditions": [], "sunrise:add_to": "m:pool", "elements": ["off"]}"#;
+        let more = r#"{"sunrise:add_to": "m:list", "processors": ["more"]}"#;
+        let set = r#"{"sunrise:add_to": "m:set", "structures": ["more"]}"#;
+        let bad = r#"{"sunrise:add_to": 5, "elements": []}"#;
+        let no_list = r#"{"sunrise:add_to": "m:pool"}"#;
+        let contributed = CONTRIBUTED_PACK;
+        assert_eq!(add(contributed, "template_pool/late", late), PackFile::Read);
+        assert_eq!(
+            add(contributed, "template_pool/early", early),
+            PackFile::Read
+        );
+        assert_eq!(add(contributed, "template_pool/off", off), PackFile::Read);
+        assert_eq!(
+            add(contributed, "processor_list/more", more),
+            PackFile::Read
+        );
+        assert_eq!(add(contributed, "structure_set/more", set), PackFile::Read);
+        assert!(matches!(
+            add(contributed, "template_pool/bad", bad),
+            PackFile::Malformed(_)
+        ));
+        assert!(matches!(
+            add(contributed, "template_pool/none", no_list),
+            PackFile::Malformed(_)
+        ));
+        // Only the contributions' files are additions; elsewhere the key is no more than a field.
+        assert_eq!(add("file/p", "template_pool/pack", late), PackFile::Read);
+        assert_eq!(add(contributed, "noise/own", late), PackFile::Read);
+        o.admit_conditions(|_, _, _, id| id != "p:off");
+        assert!(!o.is_empty());
+        let merged = o.apply(
+            "template_pools",
+            BTreeMap::from([("m:pool".to_owned(), r#"{"elements": ["own"]}"#.to_owned())]),
+        );
+        let pool: Value = serde_json::from_str(&merged["m:pool"]).unwrap();
+        assert_eq!(
+            pool["elements"],
+            serde_json::json!(["own", "early", "late"])
+        );
+        assert!(!merged.contains_key("m:missing"));
+        let lists = BTreeMap::from([("m:list".to_owned(), r#"{"processors": []}"#.to_owned())]);
+        assert_eq!(
+            o.apply("processor_lists", lists)["m:list"],
+            r#"{"processors":["more"]}"#
+        );
+        let sets = BTreeMap::from([("m:set".to_owned(), r#"{"structures": []}"#.to_owned())]);
+        assert_eq!(
+            o.apply("structure_sets", sets)["m:set"],
+            r#"{"structures":["more"]}"#
+        );
+        let ids = |bundle| o.entries(bundle).map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids("template_pools"), ["p:pack"]);
+        assert_eq!(ids("noises"), ["p:own"]);
+        let hash = |o: &WorldgenOverrides| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            o.hash(&mut hasher);
+            hasher.finish()
+        };
+        let mut without = o.clone();
+        without.additions.clear();
+        assert_ne!(hash(&o), hash(&without));
     }
 
     #[test]

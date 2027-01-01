@@ -164,6 +164,6 @@ fn with_fixture_game(
 
     // A game that opened its world resolves its parts; the harness stops
     // short of the open, so do it here for the by-state part table.
-    resolve_parts(&game).unwrap();
+    game.with_here(|game, lp| resolve_parts(game, lp).unwrap());
     test(&mut game);
 }

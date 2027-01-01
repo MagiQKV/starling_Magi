@@ -4,6 +4,7 @@ mod starling;
 #[allow(unused_imports)]
 pub use self::starling::*;
 use std::ops::Range;
+use sunrise_client_input::window::{GuiFrame, GuiSize};
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -103,6 +104,9 @@ pub struct HudBatch {
     pub height: f32,
     /// Physical viewport; GUI width and height round up at non-integer ratios.
     viewport: [u32; 2],
+    origin: [f32; 2],
+    content_clip: Option<[u32; 4]>,
+    full_target: Vec<Range<u32>>,
     /// Glyph pixels to upload into the atlas before drawing.
     pub patches: Vec<crate::font::Patch>,
     /// Map tiles to upload into their own pages (`HudAtlas::separate_maps`), by map slot.
@@ -172,17 +176,12 @@ impl HudPaintCheckpoint {
     pub fn discard(self, batch: &mut HudBatch) {
         if self.start < batch.vertices.len() {
             let start = self.start as u32;
-            batch.vertices.truncate(self.start);
+            batch.truncate_vertices(self.start);
             let first = batch.blends.partition_point(|(run, _)| run.end <= start);
             for (run, _) in &mut batch.blends[first..] {
                 run.end = run.end.min(start);
             }
             batch.blends.retain(|(run, _)| run.start < run.end);
-            let first = batch.scissors.partition_point(|(run, _)| run.end <= start);
-            for (run, _) in &mut batch.scissors[first..] {
-                run.end = run.end.min(start);
-            }
-            batch.scissors.retain(|(run, _)| run.start < run.end);
         }
         // Glyph atlas uploads are reusable by other painters.
         batch.pictures.truncate(self.pictures);
@@ -206,6 +205,8 @@ pub enum Blend {
     Additive,
     /// Alpha blending with an isolated depth buffer and a pixel scissor.
     Depth([u32; 4]),
+    /// Depth-tested alpha-blended geometry without depth writes; `true` starts a fresh cleared pass.
+    DepthTranslucent([u32; 4], bool),
     /// The glint over the `Depth` run before it with the same scissor, in its
     /// pass: `RenderPipelines.GLINT`'s additive blend, depth tested against the
     /// model and never written.
@@ -226,11 +227,16 @@ pub enum Blend {
 impl Blend {
     pub(super) fn scissor(self) -> Option<[u32; 4]> {
         match self {
-            Self::Depth(clip) | Self::DepthGlint(clip) => Some(clip),
+            Self::Depth(clip) | Self::DepthTranslucent(clip, _) | Self::DepthGlint(clip) => {
+                Some(clip)
+            }
             _ => None,
         }
     }
 }
+
+/// Sentinel scissor for depth passes whose clipping is supplied via `HudBatch::clip_since`.
+pub const UNCLIPPED_DEPTH_SCISSOR: [u32; 4] = [0, 0, u32::MAX, u32::MAX];
 
 /// The 2D sampling pipelines that can draw a registered atlas's sprite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,11 +249,12 @@ pub enum AtlasBlend {
     Tiled,
 }
 
-/// What a `Blend::EndPortal` fill samples: the atlas rects (u0, v0, width,
-/// height) of `end_sky.png` and `end_portal.png`, and the `GameTime` uniform.
+/// `Blend::EndPortal` atlas rects, per-texture `.mcmeta` sampler flags, and `GameTime` uniform.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EndPortalFill {
     pub sprites: [[f32; 4]; 2],
+    pub blur: [bool; 2],
+    pub clamp: [bool; 2],
     pub game_time: f32,
 }
 pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
@@ -261,8 +268,20 @@ impl HudBatch {
             (inputs.requested & 0x7fff_ffff) | (u32::from(inputs.unicode) << 31),
             std::sync::atomic::Ordering::Relaxed,
         );
-        let gui =
-            sunrise_client_input::window::GuiSize::new(window, inputs.requested, inputs.unicode);
+        Self::with_gui_size(
+            window,
+            GuiSize::new(window, inputs.requested, inputs.unicode),
+        )
+    }
+
+    pub fn for_frame(frame: &GuiFrame) -> Self {
+        let mut batch = Self::with_gui_size(frame.target, frame.gui);
+        batch.origin = frame.origin().map(|axis| axis as f32);
+        batch.content_clip = frame.clip();
+        batch
+    }
+
+    fn with_gui_size(window: [u32; 2], gui: GuiSize) -> Self {
         Self {
             pictures: Vec::new(),
             vertices: Vec::new(),
@@ -270,6 +289,9 @@ impl HudBatch {
             width: gui.size[0] as f32,
             height: gui.size[1] as f32,
             viewport: window,
+            origin: [0.0; 2],
+            content_clip: None,
+            full_target: Vec::new(),
             patches: Vec::new(),
             map_tiles: Vec::new(),
             dynamic_commands: Vec::new(),
@@ -282,6 +304,36 @@ impl HudBatch {
             inline_profiles: Vec::new(),
         }
     }
+    /// [`Self::for_frame`] in place, keeping this batch's buffer capacity.
+    pub fn reset_for_frame(&mut self, frame: &GuiFrame) {
+        self.reset_to(Self::for_frame(frame));
+    }
+
+    /// [`Self::new`] in place, keeping this batch's buffer capacity.
+    pub fn reset_new(&mut self, window: [u32; 2], inputs: GuiScale) {
+        self.reset_to(Self::new(window, inputs));
+    }
+
+    fn reset_to(&mut self, fresh: Self) {
+        let mut old = std::mem::replace(self, fresh);
+        old.pictures.clear();
+        old.vertices.clear();
+        old.full_target.clear();
+        old.patches.clear();
+        old.dynamic_commands.clear();
+        old.blends.clear();
+        old.scissors.clear();
+        old.inline_profiles.clear();
+        self.pictures = old.pictures;
+        self.vertices = old.vertices;
+        self.full_target = old.full_target;
+        self.patches = old.patches;
+        self.dynamic_commands = old.dynamic_commands;
+        self.blends = old.blends;
+        self.scissors = old.scissors;
+        self.inline_profiles = old.inline_profiles;
+    }
+
     /// An offscreen or test batch, independent of the active view's settings.
     pub fn scratch(window: [u32; 2]) -> Self {
         Self::new(
@@ -419,11 +471,86 @@ impl HudBatch {
     }
     /// `AbstractContainerScreen.init`: center in integer GUI coordinates.
     pub fn centered_origin(&self, width: f32, height: f32) -> (f32, f32) {
-        (
-            ((self.width - width) / 2.0).trunc(),
-            ((self.height - height) / 2.0).trunc(),
-        )
+        sunrise_client_input::window::centered_gui_origin(self.size(), width, height)
     }
+
+    pub fn size(&self) -> (f32, f32) {
+        (self.width, self.height)
+    }
+
+    pub fn gui_origin(&self) -> [f32; 2] {
+        self.origin
+    }
+
+    pub fn content_clip(&self) -> Option<[u32; 4]> {
+        self.content_clip
+    }
+
+    pub fn target_rect(&self) -> [f32; 4] {
+        self.content_clip
+            .map_or([0.0, 0.0, self.width, self.height], |_| {
+                [
+                    -self.origin[0],
+                    -self.origin[1],
+                    self.viewport[0] as f32 / self.scale,
+                    self.viewport[1] as f32 / self.scale,
+                ]
+            })
+    }
+
+    pub fn fill_target(&mut self, atlas: &HudAtlas, color: u32) {
+        let [x, y, w, h] = self.target_rect();
+        let start = self.vertices.len();
+        self.fill(atlas, x, y, w, h, color);
+        self.full_target_since(start);
+    }
+
+    pub fn fill_gradient_target(&mut self, atlas: &HudAtlas, top: u32, bottom: u32) {
+        let [x, y, w, h] = self.target_rect();
+        let start = self.vertices.len();
+        self.fill_gradient(atlas, (x, y, w, h), top, bottom);
+        self.full_target_since(start);
+    }
+
+    pub fn shift_to_target_since(&mut self, start: usize, offset: [f32; 2]) {
+        if self.content_clip.is_some() {
+            for vertex in &mut self.vertices[start..] {
+                for ((value, origin), offset) in vertex.pos.iter_mut().zip(self.origin).zip(offset)
+                {
+                    *value += offset - origin;
+                }
+            }
+            self.full_target_since(start);
+        }
+    }
+
+    pub fn full_target_since(&mut self, start: usize) {
+        let end = self.vertices.len() as u32;
+        if self.content_clip.is_some() && (start as u32) < end {
+            let start = start as u32;
+            let first = self.full_target.partition_point(|r| r.end < start);
+            let start = self
+                .full_target
+                .get(first)
+                .map_or(start, |r| r.start.min(start));
+            self.full_target.truncate(first);
+            self.full_target.push(start..end);
+        }
+    }
+
+    pub fn local_content_rect(&self) -> Option<[f32; 4]> {
+        self.content_clip
+            .map(|clip| std::array::from_fn(|i| clip[i] as f32 / self.scale - self.origin[i % 2]))
+    }
+
+    fn device_point(&self, point: [f32; 2], scale: f32) -> [f32; 2] {
+        if self.origin == [0.0; 2] {
+            point.map(|value| value * scale)
+        } else {
+            std::array::from_fn(|axis| (point[axis] + self.origin[axis]) * scale)
+        }
+    }
+
     pub fn quad(&mut self, p: [[f32; 2]; 4], uv: [[f32; 2]; 4], color: u32) {
         self.quad_lit(p, uv, color, 0);
     }
@@ -541,7 +668,13 @@ impl HudBatch {
     /// ([`Self::quad_3d_glint`]) follow its own from `glint`: both share the
     /// depth buffer, and the glint is drawn over the model in the same pass.
     pub fn depth_glint_since(&mut self, start: usize, glint: usize, clip: [f32; 4]) {
-        let [x0, y0, x1, y1] = clip.map(|v| (v * self.scale).max(0.0) as u32);
+        let [l, t, r, b] = clip;
+        let [x0, y0] = self
+            .device_point([l, t], self.scale)
+            .map(|v| v.max(0.0) as u32);
+        let [x1, y1] = self
+            .device_point([r, b], self.scale)
+            .map(|v| v.max(0.0) as u32);
         self.depth_pass_since(
             start,
             glint,
@@ -552,8 +685,12 @@ impl HudBatch {
     /// GUI pixels): the scissor takes every device pixel the bounds touch, so the min edges round
     /// down and the max edges up.
     pub fn depth_glint_over(&mut self, start: usize, glint: usize, lo: [f32; 2], hi: [f32; 2]) {
-        let [x0, y0] = lo.map(|v| (v * self.scale).max(0.0).floor() as u32);
-        let [x1, y1] = hi.map(|v| (v * self.scale).max(0.0).ceil() as u32);
+        let [x0, y0] = self
+            .device_point(lo, self.scale)
+            .map(|v| v.max(0.0).floor() as u32);
+        let [x1, y1] = self
+            .device_point(hi, self.scale)
+            .map(|v| v.max(0.0).ceil() as u32);
         self.depth_pass_since(
             start,
             glint,
@@ -565,6 +702,27 @@ impl HudBatch {
     pub fn depth_over(&mut self, start: usize, lo: [f32; 2], hi: [f32; 2]) {
         self.depth_glint_over(start, self.vertices.len(), lo, hi);
     }
+    /// Isolated scene depth pass: opaque `start..translucent` writes depth, then `translucent..` tests without writing; clip via `clip_since`.
+    pub fn depth_scene_since(&mut self, start: usize, translucent: usize) {
+        let translucent = translucent.clamp(start, self.vertices.len());
+        let vertices = &mut self.vertices[start..];
+        if vertices.is_empty() {
+            return;
+        }
+        normalize_depth(vertices);
+        let clip = UNCLIPPED_DEPTH_SCISSOR;
+        if translucent > start {
+            self.blends
+                .push((start as u32..translucent as u32, Blend::Depth(clip)));
+        }
+        let end = self.vertices.len();
+        if end > translucent {
+            self.blends.push((
+                translucent as u32..end as u32,
+                Blend::DepthTranslucent(clip, translucent == start),
+            ));
+        }
+    }
     /// The depth runs of `start..` with the scissor `clip` in device pixels (`[x, y, w, h]`).
     fn depth_pass_since(&mut self, start: usize, glint: usize, clip: [u32; 4]) {
         let glint = glint.clamp(start, self.vertices.len());
@@ -572,17 +730,7 @@ impl HudBatch {
         if vertices.is_empty() {
             return;
         }
-        let min = vertices
-            .iter()
-            .map(|v| v.depth)
-            .fold(f32::INFINITY, f32::min);
-        let max = vertices
-            .iter()
-            .map(|v| v.depth)
-            .fold(f32::NEG_INFINITY, f32::max);
-        for v in vertices {
-            v.depth = (max - v.depth) / (max - min).max(f32::EPSILON);
-        }
+        normalize_depth(vertices);
         // Separate previews clear depth independently, even if their scissors match.
         if glint > start {
             self.blends
@@ -601,13 +749,6 @@ impl HudBatch {
             color,
         );
     }
-    pub fn sprite(&mut self, atlas: &HudAtlas, name: &str, x: f32, y: f32) {
-        if let Some(r) = atlas.gui_draw_rect(name).copied() {
-            let start = self.vertices.len();
-            self.rect_uv(x, y, r.w as f32, r.h as f32, r, u32::MAX);
-            self.bind_gui_atlas(start, atlas, name);
-        }
-    }
     pub fn sprite_scaled(
         &mut self,
         atlas: &HudAtlas,
@@ -624,15 +765,16 @@ impl HudBatch {
             self.bind_gui_atlas(start, atlas, name);
         }
     }
-    /// Draw part of a sprite, `fraction` of its width from the left.
-    pub fn sprite_part(&mut self, atlas: &HudAtlas, name: &str, x: f32, y: f32, fraction: f32) {
-        if let Some(mut r) = atlas.gui_draw_rect(name).copied() {
-            let w = r.w as f32 * fraction;
-            r.u1 = r.u0 + (r.u1 - r.u0) * fraction;
-            let start = self.vertices.len();
-            self.rect_uv(x, y, w, r.h as f32, r, u32::MAX);
-            self.bind_gui_atlas(start, atlas, name);
-        }
+    /// Sub-rectangle `[u, v, w, h]` of a GUI sprite with logical size `[tw, th]`, drawn at `[x, y]`.
+    pub fn sprite_sub(
+        &mut self,
+        atlas: &HudAtlas,
+        name: &str,
+        size: [f32; 2],
+        sub: [f32; 4],
+        at: [f32; 2],
+    ) {
+        crate::ui::sprite_sub(self, atlas, name, size, sub, at, u32::MAX);
     }
     /// Scale the vertices pushed since `start` about `(cx, cy)` (a GUI pose
     /// matrix of translate, scale, translate back).
@@ -782,7 +924,7 @@ impl HudBatch {
     }
 
     /// The nonempty draws within one blend run, with their physical `[x, y, w, h]` scissors.
-    pub(super) fn scissored_intervals(
+    pub fn scissored_intervals(
         &self,
         vertices: Range<u32>,
         blend: Blend,
@@ -790,6 +932,9 @@ impl HudBatch {
         zoom: f32,
     ) -> impl Iterator<Item = (Range<u32>, [u32; 4])> + '_ {
         let [x0, y0, x1, y1] = blend.scissor().map_or([0, 0, size[0], size[1]], |clip| {
+            if clip == UNCLIPPED_DEPTH_SCISSOR {
+                return [0, 0, size[0], size[1]];
+            }
             let [x, y, w, h] = clip.map(|v| (v as f32 * zoom) as u32);
             [
                 x.min(size[0]),
@@ -799,14 +944,45 @@ impl HudBatch {
             ]
         });
         let scale = self.scale * zoom;
-        self.scissors_in(vertices).filter_map(move |(range, clip)| {
-            let [l, t, r, b] = clip.map_or([x0, y0, x1, y1], |rect| {
-                // Fractional clips select pixels by their centres; integer GUI edges
-                // at vanilla's integer scale already fall on device pixel boundaries.
-                let [l, t, r, b] = rect.map(|v| (v * scale - 0.5).ceil() as u32);
+        let content = self
+            .content_clip
+            .map(|clip| clip.map(|v| (v as f32 * zoom - 0.5).ceil() as u32));
+        self.scissors_in(vertices).flat_map(move |(range, clip)| {
+            let bounds = clip.map_or([x0, y0, x1, y1], |[l, t, r, b]| {
+                let cut = |p| self.device_point(p, scale).map(|v| (v - 0.5).ceil() as u32);
+                let [l, t] = cut([l, t]);
+                let [r, b] = cut([r, b]);
                 [l.max(x0), t.max(y0), r.min(x1), b.min(y1)]
             });
-            (l < r && t < b).then(|| (range, [l, t, r - l, b - t]))
+            let mut cursor = range.start;
+            let mut index = self.full_target.partition_point(|r| r.end <= cursor);
+            std::iter::from_fn(move || {
+                while cursor < range.end {
+                    let (end, bleed) = match self.full_target.get(index) {
+                        Some(full) if full.start <= cursor => {
+                            index += 1;
+                            (full.end.min(range.end), true)
+                        }
+                        Some(full) => (full.start.min(range.end), false),
+                        None => (range.end, false),
+                    };
+                    let part = cursor..end;
+                    cursor = end;
+                    let [l, t, r, b] = match content.filter(|_| !bleed) {
+                        Some([l, t, r, b]) => [
+                            l.max(bounds[0]),
+                            t.max(bounds[1]),
+                            r.min(bounds[2]),
+                            b.min(bounds[3]),
+                        ],
+                        None => bounds,
+                    };
+                    if l < r && t < b {
+                        return Some((part, [l, t, r - l, b - t]));
+                    }
+                }
+                None
+            })
         })
     }
 
@@ -835,22 +1011,41 @@ impl HudBatch {
 
     /// The part of each quad's box its scissor lets through, `None` where it hides the quad.
     pub fn visible_quads(&self) -> impl Iterator<Item = Option<[f32; 4]>> + '_ {
-        self.quad_scissors().map(|(bounds, clip)| {
-            let [l, t, r, b] = clip.unwrap_or(bounds);
-            let cut = [
-                bounds[0].max(l),
-                bounds[1].max(t),
-                bounds[2].min(r),
-                bounds[3].min(b),
-            ];
-            (cut[0] < cut[2] && cut[1] < cut[3]).then_some(cut)
-        })
+        self.quad_scissors()
+            .enumerate()
+            .map(|(index, (bounds, clip))| {
+                let first = (index * 6) as u32;
+                let run = self.full_target.partition_point(|r| r.end <= first);
+                let full = self
+                    .full_target
+                    .get(run)
+                    .is_some_and(|r| r.contains(&first));
+                let [mut l, mut t, mut r, mut b] = clip.unwrap_or(bounds);
+                if !full && let Some([left, top, right, bottom]) = self.local_content_rect() {
+                    l = l.max(left);
+                    t = t.max(top);
+                    r = r.min(right);
+                    b = b.min(bottom);
+                }
+                let cut = [
+                    bounds[0].max(l),
+                    bounds[1].max(t),
+                    bounds[2].min(r),
+                    bounds[3].min(b),
+                ];
+                (cut[0] < cut[2] && cut[1] < cut[3]).then_some(cut)
+            })
     }
 
     /// Discard appended vertices and their scissor state.
     pub fn truncate_vertices(&mut self, len: usize) {
         self.vertices.truncate(len);
         let len = len as u32;
+        self.full_target
+            .truncate(self.full_target.partition_point(|r| r.start < len));
+        if let Some(last) = self.full_target.last_mut() {
+            last.end = last.end.min(len);
+        }
         let first = self
             .scissors
             .partition_point(|(range, _)| range.start < len);
@@ -864,13 +1059,28 @@ impl HudBatch {
         &mut self,
         atlas: &HudAtlas,
         name: &str,
+        rect: [f32; 4],
+        tw: f32,
+        th: f32,
+    ) {
+        self.sprite_region_uv(atlas, name, rect, [0.0, 0.0], tw, th);
+    }
+    /// `blit` of `[u, v, w, h]` in a `tw x th` texture drawn at `[x, y, w, h]`.
+    pub fn sprite_region_uv(
+        &mut self,
+        atlas: &HudAtlas,
+        name: &str,
         [x, y, w, h]: [f32; 4],
+        [u, v]: [f32; 2],
         tw: f32,
         th: f32,
     ) {
         if let Some(mut r) = atlas.sprites.get(name).copied() {
-            r.u1 = r.u0 + (r.u1 - r.u0) * w / tw;
-            r.v1 = r.v0 + (r.v1 - r.v0) * h / th;
+            let (du, dv) = ((r.u1 - r.u0) / tw, (r.v1 - r.v0) / th);
+            r.u0 += u * du;
+            r.v0 += v * dv;
+            r.u1 = r.u0 + w * du;
+            r.v1 = r.v0 + h * dv;
             self.rect_uv(x, y, w, h, r, u32::MAX);
         }
     }
@@ -1044,6 +1254,8 @@ impl HudBatch {
             .flat_map(|(range, blend)| self.scissored_intervals(range, blend, self.viewport, 1.0));
         for (range, [x, y, w, h]) in intervals {
             let [x0, y0, x1, y1] = [x, y, x + w, y + h].map(|v| v as f32 / self.scale);
+            let [ox, oy] = self.origin;
+            let (x0, y0, x1, y1) = (x0 - ox, y0 - oy, x1 - ox, y1 - oy);
             let vertices = &self.vertices[range.start as usize..range.end as usize];
             for triangle in vertices.as_chunks::<3>().0 {
                 if triangle.iter().flat_map(|v| v.pos).any(|v| !v.is_finite())
@@ -1081,6 +1293,30 @@ impl HudBatch {
     }
 }
 
+/// Normalize per-vertex depth into `[0.0, 1.0]` using `f64` spans so extreme finite `f32` ranges never overflow to `NaN`.
+fn normalize_depth(vertices: &mut [HudVertex]) {
+    let (min, max) = vertices
+        .iter()
+        .map(|v| v.depth)
+        .filter(|d| d.is_finite())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), d| {
+            let d = f64::from(d);
+            (lo.min(d), hi.max(d))
+        });
+    let span = if min <= max {
+        (max - min).max(f64::from(f32::EPSILON))
+    } else {
+        1.0
+    };
+    for v in vertices {
+        v.depth = if min <= max && v.depth.is_finite() {
+            (((max - f64::from(v.depth)) / span) as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+}
+
 fn inline_profile_name(profile: &serde_json::Value) -> Option<&str> {
     profile
         .as_str()
@@ -1091,25 +1327,149 @@ fn inline_profile_name(profile: &serde_json::Value) -> Option<&str> {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct HudUniform {
     size: [f32; 4],
+    origin: [f32; 4],
     /// `EndPortalFill`: the two sprites, then the game time in x.
     end_portal: [[f32; 4]; 3],
 }
 impl HudUniform {
     pub(super) fn new(size: [f32; 4], fill: EndPortalFill) -> Self {
+        let pack_flags = |i: usize| ((fill.blur[i] as u8) | ((fill.clamp[i] as u8) << 1)) as f32;
         Self {
             size,
+            origin: [0.0; 4],
             end_portal: [
                 fill.sprites[0],
                 fill.sprites[1],
-                [fill.game_time, 0.0, 0.0, 0.0],
+                [fill.game_time, pack_flags(0), pack_flags(1), 0.0],
             ],
         }
+    }
+
+    pub(super) fn with_origin(mut self, [x, y]: [f32; 2]) -> Self {
+        self.origin = [x, y, 0.0, 0.0];
+        self
     }
 }
 
 #[cfg(test)]
 mod bounds_tests {
     use super::*;
+
+    #[test]
+    fn a_full_target_run_reaches_the_edges_before_a_content_run() {
+        let frame = GuiFrame::from_insets([853, 481], 2, true, Some([15, 9, 7, 3]));
+        let mut batch = HudBatch::for_frame(&frame);
+        let [x, y, w, h] = batch.target_rect();
+        let quad = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
+        batch.full_target_since(0);
+        batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
+        assert_eq!(
+            batch
+                .scissored_intervals(0..12, Blend::Alpha, frame.target, 1.0)
+                .collect::<Vec<_>>(),
+            [(0..6, [0, 0, 853, 481]), (6..12, [16, 10, 829, 467])]
+        );
+    }
+
+    #[test]
+    fn discarding_paint_removes_full_target_ranges_before_reusing_vertex_indices() {
+        let frame = GuiFrame::from_insets([853, 481], 2, true, Some([15, 9, 7, 3]));
+        let mut batch = HudBatch::for_frame(&frame);
+        let quad = [[0.0, 0.0], [15.0, 0.0], [15.0, 15.0], [0.0, 15.0]];
+        batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
+        batch.full_target_since(0);
+        let checkpoint = batch.paint_checkpoint();
+        batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
+        batch.full_target_since(6);
+        batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
+        checkpoint.discard(&mut batch);
+        batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
+        assert_eq!(
+            batch
+                .scissored_intervals(0..12, Blend::Alpha, frame.target, 1.0)
+                .collect::<Vec<_>>(),
+            [(0..6, [0, 0, 853, 481]), (6..12, [16, 10, 829, 467])]
+        );
+    }
+
+    #[test]
+    fn safe_area_scissors_clip_local_geometry_at_window_and_capture_scale() {
+        let frame = GuiFrame::from_insets([853, 481], 2, true, Some([15, 9, 7, 3]));
+        let mut batch = HudBatch::for_frame(&frame);
+        batch.quad(
+            [[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]],
+            [[0.0; 2]; 4],
+            u32::MAX,
+        );
+        batch.clip_since(0, -5.0, -5.0, 20.0, 20.0);
+        batch.clip_since(0, 2.0, 3.0, 15.0, 14.0);
+        assert_eq!(batch.visible_vertex_bounds(0), Some([2.0, 3.0, 13.0, 11.0]));
+        assert_eq!(
+            batch
+                .scissored_intervals(0..6, Blend::Alpha, [1706, 962], 2.0)
+                .next(),
+            Some((0..6, [40, 32, 52, 44]))
+        );
+        batch.clip_since(0, 40.0, 40.0, 41.0, 41.0);
+        assert_eq!(batch.visible_vertex_bounds(0), None);
+    }
+
+    #[test]
+    fn depth_clip_and_glint_offset_before_rounding_and_scale_with_the_capture() {
+        let frame = GuiFrame::from_insets([853, 481], 2, true, Some([15, 9, 7, 3]));
+        for covering in [false, true] {
+            let mut batch = HudBatch::for_frame(&frame);
+            let quad = [[0.0, 0.0], [5.0, 0.0], [5.0, 6.0], [0.0, 6.0]];
+            batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
+            batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
+            let (device, visible) = if covering {
+                batch.depth_glint_over(0, 6, [-1.25, -0.75], [5.25, 6.75]);
+                ([13, 8, 14, 16], [16, 10, 11, 14])
+            } else {
+                batch.depth_glint_since(0, 6, [-1.25, -0.75, 5.25, 6.75]);
+                ([13, 8, 13, 15], [16, 10, 10, 13])
+            };
+            assert_eq!(
+                batch.blends,
+                [
+                    (0..6, Blend::Depth(device)),
+                    (6..12, Blend::DepthGlint(device))
+                ]
+            );
+            for (range, blend) in &batch.blends {
+                assert_eq!(
+                    batch
+                        .scissored_intervals(range.clone(), *blend, frame.target, 1.0)
+                        .next(),
+                    Some((range.clone(), visible))
+                );
+                assert_eq!(
+                    batch
+                        .scissored_intervals(range.clone(), *blend, [1706, 962], 2.0)
+                        .next(),
+                    Some((range.clone(), visible.map(|edge| edge * 2)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn target_gradient_covers_every_edge_and_keeps_its_colors() {
+        let frame = GuiFrame::from_insets([853, 481], 2, true, Some([15, 9, 7, 3]));
+        let mut batch = HudBatch::for_frame(&frame);
+        batch.fill_gradient_target(&HudAtlas::boot(), 0x8010_1010, 0xD010_1010);
+        assert_eq!(batch.vertices.first().unwrap().color, 0x8010_1010);
+        assert_eq!(batch.vertices.last().unwrap().color, 0xD010_1010);
+        let (bounds, _) = batch.quad_scissors().next().unwrap();
+        assert_eq!(bounds, [-8.0, -5.0, 418.5, 235.5]);
+        assert_eq!(
+            batch
+                .scissored_intervals(0..6, Blend::Alpha, frame.target, 1.0)
+                .next(),
+            Some((0..6, [0, 0, 853, 481]))
+        );
+    }
 
     #[test]
     fn crop_since_cuts_geometry_to_the_box_and_keeps_its_run() {
@@ -1234,6 +1594,127 @@ mod bounds_tests {
         assert_eq!(
             batch.visible_vertex_bounds(ordinary),
             Some([319.0, 1.0, 1.5, 2.0])
+        );
+    }
+
+    #[test]
+    fn depth_pass_normalizes_extreme_finite_depths_without_nan() {
+        let face = |z: f32| [[0.0, 0.0, z], [4.0, 0.0, z], [4.0, 4.0, z], [0.0, 4.0, z]];
+        let uv = [[0.0; 2]; 4];
+        for (near, mid, far) in [(2e38_f32, 0.0_f32, -2e38_f32), (f32::MAX, 0.0, f32::MIN)] {
+            let mut batch = HudBatch::scratch([320, 240]);
+            batch.quad_3d(face(near), uv, u32::MAX);
+            batch.quad_3d(face(mid), uv, u32::MAX);
+            batch.quad_3d(face(far), uv, u32::MAX);
+            batch.depth_since(0, [0.0, 0.0, 320.0, 240.0]);
+            assert!(
+                batch
+                    .vertices
+                    .iter()
+                    .all(|v| v.depth.is_finite() && (0.0..=1.0).contains(&v.depth))
+            );
+            assert!(batch.vertices[0].depth < batch.vertices[6].depth);
+            assert!(batch.vertices[6].depth < batch.vertices[12].depth);
+
+            let mut scene = HudBatch::scratch([320, 240]);
+            scene.quad_3d(face(near), uv, u32::MAX);
+            let translucent = scene.vertices.len();
+            scene.quad_3d(face(mid), uv, rgba(255, 255, 255, 128));
+            scene.quad_3d(face(far), uv, rgba(255, 255, 255, 128));
+            scene.depth_scene_since(0, translucent);
+            assert!(
+                scene
+                    .vertices
+                    .iter()
+                    .all(|v| v.depth.is_finite() && (0.0..=1.0).contains(&v.depth))
+            );
+            assert!(scene.vertices[0].depth < scene.vertices[6].depth);
+            assert!(scene.vertices[6].depth < scene.vertices[12].depth);
+        }
+    }
+
+    #[test]
+    fn scene_depth_and_overlay_runs_share_the_exact_fractional_scissor() {
+        let quad = [
+            [0.0, 0.0, 1.0],
+            [40.0, 0.0, 1.0],
+            [40.0, 40.0, 1.0],
+            [0.0, 40.0, 1.0],
+        ];
+        let uv = [[0.0; 2]; 4];
+        let rect = [10.4, 10.6, 20.4, 20.6];
+        for (window, requested, zoom) in [
+            ([320, 240], 1, 1.0),
+            ([640, 480], 2, 1.0),
+            ([640, 480], 2, 1.5),
+            ([640, 480], 2, 2.0),
+        ] {
+            let mut batch = HudBatch::new(
+                window,
+                GuiScale {
+                    requested,
+                    unicode: false,
+                },
+            );
+            let start = batch.vertices.len();
+            batch.quad_3d(quad, uv, u32::MAX);
+            let translucent = batch.vertices.len();
+            batch.quad_3d(quad, uv, rgba(0, 255, 0, 128));
+            batch.depth_scene_since(start, translucent);
+            batch.quad_3d(quad.map(|[x, y, _]| [x, y, 0.0]), uv, u32::MAX);
+            batch.clip_since(start, rect[0], rect[1], rect[2], rect[3]);
+
+            let target = [
+                (window[0] as f32 * zoom) as u32,
+                (window[1] as f32 * zoom) as u32,
+            ];
+            let scissors: Vec<[u32; 4]> = batch
+                .runs()
+                .into_iter()
+                .flat_map(|(range, blend)| {
+                    batch
+                        .scissored_intervals(range, blend, target, zoom)
+                        .map(|(_, scissor)| scissor)
+                })
+                .collect();
+            assert_eq!(scissors.len(), 3, "opaque, translucent, and overlay runs");
+            assert_eq!(scissors[0], scissors[1]);
+            assert_eq!(scissors[0], scissors[2]);
+        }
+    }
+
+    #[test]
+    fn depth_scene_since_isolates_a_following_translucent_only_scene() {
+        let quad = [
+            [0.0, 0.0, 1.0],
+            [4.0, 0.0, 1.0],
+            [4.0, 4.0, 1.0],
+            [0.0, 4.0, 1.0],
+        ];
+        let uv = [[0.0; 2]; 4];
+        let mut batch = HudBatch::scratch([320, 240]);
+        batch.quad_3d(quad, uv, u32::MAX);
+        let tr1 = batch.vertices.len();
+        batch.quad_3d(quad, uv, rgba(0, 255, 0, 128));
+        batch.depth_scene_since(0, tr1);
+
+        let scene2 = batch.vertices.len();
+        batch.quad_3d(quad, uv, rgba(0, 0, 255, 128));
+        batch.depth_scene_since(scene2, scene2);
+
+        assert_eq!(
+            batch.runs(),
+            vec![
+                (0..6, Blend::Depth(UNCLIPPED_DEPTH_SCISSOR)),
+                (
+                    6..12,
+                    Blend::DepthTranslucent(UNCLIPPED_DEPTH_SCISSOR, false)
+                ),
+                (
+                    12..18,
+                    Blend::DepthTranslucent(UNCLIPPED_DEPTH_SCISSOR, true)
+                ),
+            ]
         );
     }
 }

@@ -10,9 +10,8 @@
 use crate::item_data::{BundleSelected, StackData};
 use crate::items::{ItemStack, Items};
 use crate::properties::ItemBar;
-use std::collections::HashSet;
 use std::sync::OnceLock;
-use sunrise_core::nbt::Tag;
+use sunrise_core::{fast_hash::FxHashSet, nbt::Tag};
 use sunrise_world::bundle_weight::{ExcessiveWeight, Fraction};
 
 /// `DataComponents.BUNDLE_CONTENTS`.
@@ -344,7 +343,7 @@ fn contents_weight<'a>(
 ) -> Result<Fraction, CustomBundleError> {
     // The containers around `current`, outermost first.
     let root_key = (!inside.is_empty()).then_some(inside.as_ptr());
-    let mut active: Option<HashSet<*const ItemStack>> = None;
+    let mut active: Option<FxHashSet<*const ItemStack>> = None; // LOOKUP
     let mut around: Vec<Frame<'a>> = Vec::new();
     let mut current = Frame {
         stacks: Held::Borrowed(inside),
@@ -401,7 +400,7 @@ fn contents_weight<'a>(
             Some((stacks, active_key)) => {
                 if let Some(key) = active_key
                     && (root_key == Some(key)
-                        || !active.get_or_insert_with(HashSet::new).insert(key))
+                        || !active.get_or_insert_with(FxHashSet::default).insert(key))
                 {
                     return Err(CustomBundleError::Weight(ExcessiveWeight));
                 }

@@ -26,24 +26,24 @@ pub fn sound_type(
     Some(sound)
 }
 
-pub trait NativeBlockSoundsGameExt1<'__sg>:
-    crate::game::SideGame<'__sg> + sunrise_sim::motion::SideLevel
-{
+pub trait NativeBlockSoundsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// The sound of `state` at `pos` for `cause`, using the block's contextual sound type.
     /// `entity` is the entity stepping, landing, placing or digging, or None for a break or a
     /// placement by no entity.
     fn selected_block_sound(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        side: &dyn sunrise_sim::motion::SideLevel,
         [x, y, z]: [i32; 3],
         state: BlockStateId,
         entity: Option<(u32, &str)>,
         cause: BlockSoundCause,
     ) -> BlockSound {
         let level = FrictionLevel {
-            world: &self.world,
+            world: &lp.common.lv.world,
             registry: self.pack.assets.registry,
             context: &self.loop_context,
-            side: self,
+            side,
             coefficient: &|_| None,
         };
         let sound = sunrise_sim::block_sounds::sound_type(
@@ -57,7 +57,4 @@ pub trait NativeBlockSoundsGameExt1<'__sg>:
         BlockSound::from_type(&sound, cause)
     }
 }
-impl<'__sg, G: crate::game::SideGame<'__sg> + sunrise_sim::motion::SideLevel>
-    NativeBlockSoundsGameExt1<'__sg> for G
-{
-}
+impl<'__sg, G: crate::game::SideGame<'__sg>> NativeBlockSoundsGameExt1<'__sg> for G {}

@@ -12,9 +12,10 @@ impl crate::game::ClientGame<'_> {
     /// Answer from the stack alone, and fast.
     pub(in crate::game) fn native_contained_fluid(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: &mod_api::ItemStack,
         fluid: &mut Option<mod_api::FluidKey>,
     ) {
-        self.fire_contained_fluid(stack, fluid);
+        self.fire_contained_fluid(lp, stack, fluid);
     }
 }

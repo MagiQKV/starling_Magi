@@ -114,7 +114,7 @@ impl ItemUseStack<'_> {
 #[derive(Debug)]
 pub struct ItemUseCatalog {
     items: Vec<ItemDefinition>,
-    names: BTreeMap<String, ItemId>,
+    names: BTreeMap<String, ItemId>, // LOOKUP
 }
 fn string<'a>(v: &'a Value, key: &str) -> io::Result<&'a str> {
     v[key]
@@ -151,7 +151,7 @@ impl ItemUseCatalog {
             .as_object()
             .ok_or_else(|| invalid("missing item instruments"))?;
         let mut items = Vec::with_capacity(rows.len());
-        let mut names = BTreeMap::new();
+        let mut names = BTreeMap::new(); // LOOKUP
         for (index, row) in rows.iter().enumerate() {
             let raw = u32::try_from(index).map_err(|_| invalid("item catalog too large"))?;
             if row["id"].as_u64() != Some(u64::from(raw)) {

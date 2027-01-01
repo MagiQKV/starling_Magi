@@ -2,23 +2,32 @@
 //! item carrying the `death_protection` component, whatever item it is, and
 //! entity event 35 on the client).
 use crate::game::ClientGame;
+use mod_api::__private::entity_types as vt;
 use sunrise_assets::item_model::DisplayContext;
 use sunrise_client::{
     block_entity_render::vertex_light,
     mesher::Vertex,
     particles::{TrackingBody, TrackingTarget},
 };
+use sunrise_game_data::sound_source;
+use sunrise_gameplay_common::game::creatures::hostile_species;
 use sunrise_gameplay_common::game::totem_common::TOTEM;
 use sunrise_items::items::ItemStack;
 use sunrise_level::particle_options::{ParticleOptions, ParticleType};
+use sunrise_sim::mobs::{Species, rabbit};
 
 #[cfg(feature = "client")]
 impl ClientGame<'_> {
     /// Entity event 35 from a server, for this client's own player or an
     /// entity it draws.
-    pub(in crate::game::client_side) fn remote_totem(&mut self, id: i32) {
-        if let Some((target, bounds)) = self.remote_tracking_body(id) {
+    pub(in crate::game::client_side) fn remote_totem(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: i32,
+    ) {
+        if let Some((target, bounds)) = self.remote_tracking_body(lp, id) {
             self.totem_event(
+                lp,
                 target,
                 Body {
                     bounds,
@@ -30,7 +39,12 @@ impl ClientGame<'_> {
     /// `ClientPacketListener.handleEntityEvent` 35: the totem particles (a
     /// 30-tick emitter) and its sound, heard here only (`playLocalSound`),
     /// and the player's own rumble.
-    pub(in crate::game::client_side) fn totem_event(&mut self, target: TrackingTarget, body: Body) {
+    pub(in crate::game::client_side) fn totem_event(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        target: TrackingTarget,
+        body: Body,
+    ) {
         self.client.particles.0.tracking_emitter_for(
             ParticleOptions::simple(ParticleType::TotemOfUndying),
             target,
@@ -38,14 +52,22 @@ impl ClientGame<'_> {
             30,
             None,
         );
-        self.play_audio_unshared("minecraft:item.totem.use", Some(body.bounds.feet), 1.0, 1.0);
+        let source = self.totem_sound_source(lp, target);
+        self.play_audio_unshared_on(
+            lp,
+            source,
+            "minecraft:item.totem.use",
+            Some(body.bounds.feet),
+            1.0,
+            1.0,
+        );
         if target == TrackingTarget::LocalPlayer {
             // findTotem, then LocalPlayer.displayItemActivation. The offsets
             // come from the player's own random in vanilla, not the level's:
             // the client-only particle random stands in for it. The server
             // half hands over the stack it used up; only an event from a
             // remote server, whose item is still in the hand, looks one up.
-            let totem = body.protector.unwrap_or_else(|| self.find_totem());
+            let totem = body.protector.unwrap_or_else(|| self.find_totem(lp));
             self.client
                 .item_activation
                 .activate(totem, self.client.particles.0.random());
@@ -53,11 +75,43 @@ impl ClientGame<'_> {
             self.pad_feedback(sunrise_client::input_source::Feedback::Totem);
         }
     }
+    /// `Entity.getSoundSource` of the entity the totem event is for.
+    fn totem_sound_source(&self, lp: &crate::game::ClientTurn, target: TrackingTarget) -> usize {
+        let TrackingTarget::Entity(id) = target else {
+            return sound_source::PLAYERS;
+        };
+        let Some(key) = self.client.replicas.key_by_wire_i32(id) else {
+            return sound_source::NEUTRAL;
+        };
+        let bodies = &lp.common.lv.bodies;
+        let player = self
+            .client
+            .replica_store
+            .base(key)
+            .is_some_and(|b| b.kind == vt::PLAYER);
+        if player {
+            sound_source::PLAYERS
+        } else if bodies.dragons.contains(key)
+            || bodies.mobs.get(key).is_some_and(|m| {
+                let killer_rabbit =
+                    m.species() == Species::Rabbit && m.extra.variant == rabbit::EVIL;
+                killer_rabbit || hostile_species(m.species())
+            })
+        {
+            const HOSTILE_SOUND_SOURCE: usize = 5;
+            HOSTILE_SOUND_SOURCE
+        } else {
+            sound_source::NEUTRAL
+        }
+    }
     /// `ClientPacketListener.findTotem`: the first hand's item with
     /// `death_protection`, else a new totem (a used single totem is gone by
     /// the time the event arrives).
-    pub(in crate::game::client_side) fn find_totem(&self) -> ItemStack {
-        [self.common.held(), self.common.offhand.as_ref()]
+    pub(in crate::game::client_side) fn find_totem(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> ItemStack {
+        [self.common.held(&lp.common), lp.common.pl.offhand.as_ref()]
             .into_iter()
             .flatten()
             .find(|s| self.common.has_death_protection(s))
@@ -65,8 +119,11 @@ impl ClientGame<'_> {
             .unwrap_or_else(|| ItemStack::new(TOTEM, 1))
     }
     /// `GameRenderer.tick`: the activated item counts down.
-    pub(in crate::game::client_side) fn tick_item_activation(&mut self) {
-        if self.common.player.is_some() {
+    pub(in crate::game::client_side) fn tick_item_activation(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        if lp.common.pl.player.is_some() {
             self.client.item_activation.tick();
         }
     }
@@ -77,6 +134,7 @@ impl ClientGame<'_> {
     /// brightness and `Lighting.Entry.ITEMS_3D`. Only F1 hides it.
     pub(in crate::game::client_side) fn item_activation_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         partial: f32,
         view: glam::Mat4,
         aspect: f32,
@@ -91,7 +149,7 @@ impl ClientGame<'_> {
         ) else {
             return;
         };
-        let state = self.resolve_item(stack, DisplayContext::Fixed, None, 0);
+        let state = self.resolve_item(lp, stack, DisplayContext::Fixed, None, 0);
         let to_world = view.inverse();
         let (a, b) = sunrise_client::item_render::gui::items_3d_lights();
         let lights = (

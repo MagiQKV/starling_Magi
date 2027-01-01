@@ -5,12 +5,13 @@
 //! renderer extracts, as plain structs so the differential harness can set
 //! them directly; `from_mob` adapters fill them from what a `Mob` tracks.
 use super::{
-    Mob, Species,
-    anim::{Poses, State, quadruped},
+    Mob, MobSyncedRef, Species,
+    anim::{Poses, State, quadruped, rot_lerp_rad},
     keyframes::{Animation, AnimationState},
 };
+use crate::store::base::{BaseFlags, EntityBase};
 use std::{collections::HashMap, f64::consts::PI};
-use sunrise_core::geometry::trig::Mth;
+use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
 
 pub type Animations = HashMap<String, Animation>;
 const FPI: f32 = PI as f32;
@@ -21,20 +22,9 @@ fn rad(v: f64) -> f32 {
 fn lerp(a: f32, p: f32, q: f32) -> f32 {
     p + a * (q - p)
 }
-/// `Mth.rotLerpRad`.
-fn rot_lerp_rad(a: f32, from: f32, to: f32) -> f32 {
-    let mut diff = to - from;
-    while diff < -FPI {
-        diff += rad(PI * 2.0);
-    }
-    while diff >= FPI {
-        diff -= rad(PI * 2.0);
-    }
-    from + a * diff
-}
 fn head_look(p: &mut Poses, s: &State) {
-    p.xrot("head", s.x_rot.to_radians());
-    p.yrot("head", s.y_rot.to_radians());
+    p.xrot("head", s.x_rot * DEG_TO_RAD);
+    p.yrot("head", s.y_rot * DEG_TO_RAD);
 }
 /// `KeyframeAnimation.apply(AnimationState, ageInTicks)`.
 fn run(animations: &Animations, name: &str, state: &AnimationState, s: &State, p: &mut Poses) {
@@ -59,10 +49,14 @@ pub struct Goat {
     pub ramming_x_head_rot: f32,
 }
 impl Goat {
-    pub fn from_mob(m: &Mob) -> Self {
+    pub fn from_mob(m: &Mob, synced: MobSyncedRef<'_>) -> Self {
+        let [left_horn, right_horn] = synced
+            .species()
+            .and_then(|s| s.horns())
+            .unwrap_or([true, true]);
         Self {
-            left_horn: !m.extra.lost_horns[0],
-            right_horn: !m.extra.lost_horns[1],
+            left_horn,
+            right_horn,
             ramming_x_head_rot: super::goat::ramming_x_head_rot(m),
         }
     }
@@ -264,8 +258,8 @@ pub fn strider(p: &mut Poses, s: &State, ridden: bool) {
     let pos = s.pos;
     let speed = s.speed.min(0.25);
     if !ridden {
-        p.xrot("body", s.x_rot.to_radians());
-        p.yrot("body", s.y_rot.to_radians());
+        p.xrot("body", s.x_rot * DEG_TO_RAD);
+        p.yrot("body", s.y_rot * DEG_TO_RAD);
     } else {
         p.xrot("body", 0.0);
         p.yrot("body", 0.0);
@@ -955,20 +949,29 @@ pub fn fox(p: &mut Poses, s: &State, f: &Fox, a: &Animations) {
 
 // ---- adapters ---------------------------------------------------------------
 /// Dispatch for the species ported here; `false` when `m` is not one of them.
-pub fn anim(m: &Mob, s: &State, p: &mut Poses, a: &Animations) -> bool {
+pub fn anim(
+    m: &Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    s: &State,
+    p: &mut Poses,
+    a: &Animations,
+) -> bool {
     let st = &m.anim.states;
     match m.species() {
-        Species::Goat => goat(p, s, &Goat::from_mob(m)),
+        Species::Goat => goat(p, s, &Goat::from_mob(m, synced)),
         Species::PolarBear => polar_bear(p, s, super::polar_bear::standing_scale(m, s.partial)),
         Species::Panda => panda(p, s, &super::panda::pose(m, s.partial)),
         Species::Llama | Species::TraderLlama => {
-            llama(p, s, m.extra.chested && !s.baby);
+            let chested = synced.species().and_then(|v| v.chested()).unwrap_or(false);
+            llama(p, s, chested && !s.baby);
         }
         Species::Turtle => turtle(
             p,
             s,
             &Turtle {
-                on_land: !m.fluids.in_water && m.ground.on_ground,
+                on_land: !base.flags.contains(BaseFlags::IN_WATER)
+                    && base.flags.contains(BaseFlags::ON_GROUND),
                 laying_egg: m.extra.flag2,
                 has_egg: m.extra.flag,
             },
@@ -985,7 +988,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, a: &Animations) -> bool {
                 ParrotPose::Party
             } else if m.extra.sitting_pose {
                 ParrotPose::Sitting
-            } else if !m.ground.on_ground {
+            } else if !base.flags.contains(BaseFlags::ON_GROUND) {
                 ParrotPose::Flying
             } else {
                 ParrotPose::Standing
@@ -997,7 +1000,8 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, a: &Animations) -> bool {
             s,
             &Bee {
                 has_stinger: !super::bee::has_stung(m),
-                on_ground: m.ground.on_ground && m.core.velocity.length_squared() < 1.0e-7,
+                on_ground: base.flags.contains(BaseFlags::ON_GROUND)
+                    && base.velocity.length_squared() < 1.0e-7,
                 // The anger end time is cleared the tick after it passes.
                 angry: super::bee::get(m).is_some_and(|b| b.anger_end > 0),
                 // Bee.getRollAmount(partialTick).
@@ -1022,7 +1026,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, a: &Animations) -> bool {
             p,
             s,
             &Frog {
-                swimming: m.fluids.in_water,
+                swimming: base.flags.contains(BaseFlags::IN_WATER),
                 jump: st[0],
                 croak: st[1],
                 tongue: st[2],
@@ -1031,7 +1035,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, a: &Animations) -> bool {
             a,
         ),
         Species::Rabbit => rabbit(p, s, &st[0], &st[1], a),
-        Species::Fox => fox(p, s, &super::fox::pose(m, s.partial), a),
+        Species::Fox => fox(p, s, &super::fox::pose(m, base, s.partial), a),
         _ => return false,
     }
     true

@@ -8,6 +8,7 @@ use sunrise_sim::projectiles::{Projectile, ProjectileKind};
 impl crate::game::ServerGame<'_> {
     pub fn spawn_projectile_from_rotation(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         owner: LivingRef,
         entity_type: &Identifier,
         stack: &ItemStack,
@@ -23,10 +24,10 @@ impl crate::game::ServerGame<'_> {
         {
             return None;
         }
-        let target = self.native_living_target(owner)?;
+        let target = self.native_living_target(lp, owner)?;
         if self
-            .native_target_guest(target)
-            .is_some_and(|guest| guest.dimension != self.common.dim.id())
+            .native_target_guest(lp, target)
+            .is_some_and(|guest| guest.dimension != lp.common.lv.dim().id())
         {
             return None;
         }
@@ -40,11 +41,12 @@ impl crate::game::ServerGame<'_> {
         carried.count = 1;
         let kind = thrown_projectile_kind(&entity_type.to_string(), &carried)?;
         let entity = owner.entity();
-        let [x, y, z] = self.entity_eye_position(entity)?;
-        let [yaw, pitch] = self.entity_rotation(entity)?;
-        let motion = self.native_entity_known_speed(entity)?;
-        let on_ground = self.entity_on_ground(entity)?;
-        let ((who, uuid, guest), vehicle) = self.native_projectile_owner_fields(Some(entity))?;
+        let [x, y, z] = self.entity_eye_position(lp, entity)?;
+        let [yaw, pitch] = self.entity_rotation(lp, entity)?;
+        let motion = self.native_entity_known_speed(lp, entity)?;
+        let on_ground = self.entity_on_ground(lp, entity)?;
+        let ((who, uuid, guest), vehicle) =
+            self.native_projectile_owner_fields(lp, Some(entity))?;
         // WindChargeItem's factory uses eye height directly; the other
         // supported factories use ThrowableItemProjectile's widened 0.1F offset.
         let start_y = if matches!(&kind, ProjectileKind::WindCharge) {
@@ -53,11 +55,26 @@ impl crate::game::ServerGame<'_> {
             y - f64::from(0.1_f32)
         };
         let mut shot = Projectile::new(kind, Vec3::new(x, start_y, z), who);
-        (shot.owner_uuid, shot.guest, shot.owner_vehicle) = (uuid, guest, vehicle);
-        shot.shoot_from_rotation(pitch, yaw, offset, power, inaccuracy, motion, on_ground);
+        (shot.owner_ref, shot.guest, shot.owner_vehicle) = (uuid, guest, vehicle);
+        let mut velocity = Vec3::ZERO;
+        let mut own = sunrise_sim::save::Constructed::fresh();
+        shot.shoot_from_rotation(
+            &mut velocity,
+            &mut own.random,
+            pitch,
+            yaw,
+            offset,
+            power,
+            inaccuracy,
+            motion,
+            on_ground,
+        );
+        if shot.kind.is_throwable_item() {
+            shot.set_thrown_item(Some(carried.clone()));
+        }
         shot.item = Some(carried);
-        let id = self.spawn_owned_projectile(Some(target), shot, stack)?;
-        self.projectile(self.entity(id)?)
+        let id = self.spawn_owned_projectile(lp, Some(target), shot, velocity, own, stack)?;
+        self.projectile(lp, self.entity(lp, id)?)
     }
 
     /// `Projectile.spawnProjectile` for a shot whose owner is `owner`. A player
@@ -65,15 +82,20 @@ impl crate::game::ServerGame<'_> {
     /// so join listeners see its real owner in the right level.
     pub(in crate::game::server_side) fn spawn_owned_projectile(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         owner: Option<Target>,
         shot: Projectile,
+        velocity: Vec3,
+        own: sunrise_sim::save::Constructed,
         stack: &ItemStack,
     ) -> Option<u32> {
         match owner {
             Some(t @ (Target::Player | Target::Guest(_))) => {
-                self.for_player(t, |game| game.spawn_projectile(shot, stack))?
+                self.for_player(lp, t, |game, lp| {
+                    game.spawn_projectile(lp, shot, velocity, own, stack)
+                })?
             }
-            _ => self.spawn_projectile(shot, stack),
+            _ => self.spawn_projectile(lp, shot, velocity, own, stack),
         }
     }
 }

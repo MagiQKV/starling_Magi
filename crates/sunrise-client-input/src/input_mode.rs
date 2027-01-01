@@ -96,9 +96,31 @@ pub fn free_mouse_motion(
     before.map_or((0.0, 0.0), |(x, y)| (at.0 - x, at.1 - y))
 }
 
+/// `MotionEvent.BUTTON_SECONDARY`, a mouse's right button.
+pub const RIGHT_BUTTON: u32 = 2;
+
+/// The mouse buttons held: those its last motion event said (`reported`), and the right one while
+/// its Back key is down (`back`), as some phones send it (#994). Those phones' motion events don't
+/// say the button, so taken alone the first move after the press let it go: eating, a shield and a
+/// bow stopped as soon as the mouse moved (#1513, #1458).
+pub fn mouse_buttons(reported: u32, back: bool) -> u32 {
+    reported | if back { RIGHT_BUTTON } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_right_button_sent_as_back_stays_held_while_the_mouse_moves() {
+        // The key alone says it: moves that report no button, or the left one, keep it.
+        assert_eq!(mouse_buttons(0, true), RIGHT_BUTTON);
+        assert_eq!(mouse_buttons(1, true), RIGHT_BUTTON | 1);
+        assert_eq!(mouse_buttons(0, false), 0);
+        // A phone that says it both ways lets go once both do.
+        assert_eq!(mouse_buttons(RIGHT_BUTTON, true), RIGHT_BUTTON);
+        assert_eq!(mouse_buttons(RIGHT_BUTTON, false), RIGHT_BUTTON);
+    }
 
     #[test]
     fn a_free_mouse_moves_by_its_relative_axes_or_else_by_its_pointer() {

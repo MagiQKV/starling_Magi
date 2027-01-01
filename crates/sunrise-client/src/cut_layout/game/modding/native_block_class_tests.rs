@@ -101,36 +101,46 @@ fn is_fire_reads_the_fire_tag_and_rejects_a_bad_state() {
         "cut_layout::game::native_block_class_tests::is_fire_reads_the_fire_tag_and_rejects_a_bad_state",
         || {
             crate::cut_layout::game::native_item_places_test_support::with_client_game(|game| {
-                assert!(game.native_tag_items().is_none());
-                let fire = BlockStatesHost::block_state_id(game, "minecraft:fire").unwrap();
-                let soul = BlockStatesHost::block_state_id(game, "minecraft:soul_fire").unwrap();
-                let stone = BlockStatesHost::block_state_id(game, "minecraft:stone").unwrap();
-                let invalid = mod_api::__private::block_state_from_ordinal(fire.block(), u16::MAX);
-                let facts = game.block_states();
-                assert_eq!(facts.is_fire(fire), None);
-                assert_eq!(facts.is_fire(soul), None);
-                assert_eq!(facts.is_fire(stone), None);
-                assert_eq!(facts.is_fire(invalid), None);
+                game.with_here(|game, lp| {
+                    assert!(game.native_tag_items().is_none());
+                    let at = sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp };
+                    let fire = BlockStatesHost::block_state_id(&at, "minecraft:fire").unwrap();
+                    let soul = BlockStatesHost::block_state_id(&at, "minecraft:soul_fire").unwrap();
+                    let stone = BlockStatesHost::block_state_id(&at, "minecraft:stone").unwrap();
+                    let invalid =
+                        mod_api::__private::block_state_from_ordinal(fire.block(), u16::MAX);
+                    let facts = at.block_states();
+                    assert_eq!(facts.is_fire(fire), None);
+                    assert_eq!(facts.is_fire(soul), None);
+                    assert_eq!(facts.is_fire(stone), None);
+                    assert_eq!(facts.is_fire(invalid), None);
+                });
             });
             crate::cut_layout::game::native_item_places_test_support::with_game(|game| {
-                let dir = std::env::temp_dir().join(format!(
-                    "sunrise-block-state-is-fire-{}",
-                    std::process::id()
-                ));
-                game.server.session_lock.0 =
-                    Some(sunrise_sim::save::SessionLock::acquire(&dir).unwrap());
-                assert!(game.native_tag_items().is_some());
-                let facts = game.block_states();
-                let fire = BlockStatesHost::block_state_id(game, "minecraft:fire").unwrap();
-                let soul = BlockStatesHost::block_state_id(game, "minecraft:soul_fire").unwrap();
-                let stone = BlockStatesHost::block_state_id(game, "minecraft:stone").unwrap();
-                assert_eq!(facts.is_fire(fire), Some(true));
-                assert_eq!(facts.is_fire(soul), Some(true));
-                assert_eq!(facts.is_fire(stone), Some(false));
-                let invalid = mod_api::__private::block_state_from_ordinal(fire.block(), u16::MAX);
-                assert_eq!(facts.is_fire(invalid), None);
-                game.server.session_lock.0 = None;
-                let _ = std::fs::remove_dir_all(dir);
+                game.with_turn(|game, lp| {
+                    let dir = std::env::temp_dir().join(format!(
+                        "sunrise-block-state-is-fire-{}",
+                        std::process::id()
+                    ));
+                    game.server
+                        .session
+                        .0
+                        .set_lock(sunrise_sim::save::SessionLock::acquire(&dir).unwrap());
+                    assert!(game.native_tag_items().is_some());
+                    let at = sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                    let fire = BlockStatesHost::block_state_id(&at, "minecraft:fire").unwrap();
+                    let soul = BlockStatesHost::block_state_id(&at, "minecraft:soul_fire").unwrap();
+                    let stone = BlockStatesHost::block_state_id(&at, "minecraft:stone").unwrap();
+                    let facts = at.block_states();
+                    assert_eq!(facts.is_fire(fire), Some(true));
+                    assert_eq!(facts.is_fire(soul), Some(true));
+                    assert_eq!(facts.is_fire(stone), Some(false));
+                    let invalid =
+                        mod_api::__private::block_state_from_ordinal(fire.block(), u16::MAX);
+                    assert_eq!(facts.is_fire(invalid), None);
+                    game.server.session.0.clear_lock();
+                    let _ = std::fs::remove_dir_all(dir);
+                });
             });
         },
     );

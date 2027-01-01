@@ -15,13 +15,14 @@ impl crate::game::ClientGame<'_> {
     /// what the mods drew stays. Client-side.
     pub(in crate::game) fn native_render_arm(
         &self,
+        lp: &crate::game::ClientTurn,
         player: u128,
         player_entity_id: i32,
         left: bool,
         draw: &mut BlockEntityDraw,
         canceled: &mut bool,
     ) {
-        self.fire_render_arm(player, player_entity_id, left, draw, canceled);
+        self.fire_render_arm(lp, player, player_entity_id, left, draw, canceled);
     }
 }
 

@@ -45,12 +45,12 @@ pub const ENTITY_ITEMS: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
         name: "sunrise:entity_items",
         default: Some(|host, entity, ()| {
             if !builtin_player_inventory_type(entity.kind(host)?.id(host)?.as_str()) {
-                if let Some(size) = backend_of(host)?.entity_container_size(entity.id()) {
+                if let Some(size) = backend_of(host)?.entity_container_size(entity.id().get()) {
                     return Some(Box::new(ContainerItems { entity, size }));
                 }
                 // A living entity without a container: its equipment (a mob's
                 // or an armor stand's).
-                let size = backend_of(host)?.entity_equipment_size(entity.id())?;
+                let size = backend_of(host)?.entity_equipment_size(entity.id().get())?;
                 return Some(Box::new(LivingEquipment { entity, size }));
             }
             let player = entity.uuid(host)?;
@@ -70,7 +70,7 @@ pub const ENTITY_AUTOMATION: EntityCapabilityKey<
 > = EntityCapabilityKey {
     name: "sunrise:entity_automation",
     default: Some(|host, entity, _| {
-        let size = backend_of(host)?.entity_automation_size(entity.id())?;
+        let size = backend_of(host)?.entity_automation_size(entity.id().get())?;
         Some(Box::new(ContainerItems { entity, size }))
     }),
     handler: PhantomData,
@@ -89,27 +89,25 @@ pub const ENTITY_FLUIDS: EntityCapabilityKey<
     Option<Direction>,
 > = EntityCapabilityKey::new("sunrise:entity_fluids");
 
+/// Every living entity type (`LivingEntity`): family id for `Registrar::entity_capability` covering mobs, players, and armor stands.
+pub const LIVING_ENTITY_FAMILY: &str = "minecraft:living_entity";
+/// Every entity type, living or not: family id for `Registrar::entity_capability` and `Registrar::entity_capability_all`.
+pub const ALL_ENTITY_FAMILY: &str = "minecraft:entity";
+
 /// The player inventory default's type domain, shared with registration-time coverage.
 pub(crate) fn builtin_player_inventory_type(kind: &str) -> bool {
     kind == "minecraft:player"
 }
 
 impl EntityRef {
-    /// `key`'s handler for this entity (`Entity.getCapability`), its providers given `context`
-    /// (`()` for [`ENTITY_ITEMS`], the side asked about for [`ENTITY_AUTOMATION`],
-    /// [`ENTITY_ENERGY`] and [`ENTITY_FLUIDS`]): the first provider to answer, of those mods registered for its type
-    /// `before_game`, the game's own, and the mods' others, each in registration order. None for
-    /// a stale handle and for an entity outside the level in place: no provider is asked for one.
-    /// Disabled mods' providers are skipped until their mod is re-enabled.
+    /// `key`'s handler for this entity (`Entity.getCapability`): runs `before_game`, game default, then ordinary providers (exact -> living -> all per tier); `None` if stale, answering in any open level, parked or not.
     pub fn capability<T: ?Sized + 'static, C: Copy + 'static>(
         self,
         host: &mut dyn ServerHost,
         key: &EntityCapabilityKey<T, C>,
         context: C,
     ) -> Option<Capability<T>> {
-        if !self.level(host)?.in_place(host) {
-            return None;
-        }
+        self.level(host)?;
         let Some(providers) = crate::entity_providers(key, host, self, context) else {
             return key.default.and_then(|default| {
                 default(host, self, context).map(|handler| Capability {
@@ -129,10 +127,10 @@ impl EntityRef {
     }
 }
 
-/// Whether `entity` is still there, in the level in place: a handler kept past the entity's
+/// Whether `entity` is still there, in an open level: a handler kept past the entity's
 /// removal or its world's close reaches nothing, as a new lookup would answer none.
 fn live(host: &dyn Host, entity: EntityRef) -> bool {
-    entity.level(host).is_some_and(|level| level.in_place(host))
+    entity.level(host).is_some()
 }
 
 /// The game's own [`ENTITY_ITEMS`] for a container entity: its `size` slots, each an
@@ -146,7 +144,7 @@ impl ContainerItems {
     /// Index `index` as the entity's slot, while the entity is there.
     fn place(&self, host: &dyn Host, index: usize) -> Option<ItemPlace> {
         (index < self.size && live(host, self.entity)).then_some(ItemPlace::EntitySlot {
-            entity: self.entity.id(),
+            entity: self.entity.id().get(),
             slot: index,
         })
     }
@@ -221,7 +219,7 @@ impl LivingEquipment {
     /// Index `index` as the entity's equipment slot, while the entity is there.
     fn place(&self, host: &dyn Host, index: usize) -> Option<ItemPlace> {
         Some(ItemPlace::Equipment {
-            entity: self.entity.id(),
+            entity: self.entity.id().get(),
             slot: self.slot(host, index)?,
         })
     }

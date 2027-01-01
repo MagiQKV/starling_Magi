@@ -99,6 +99,13 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         self.sim.level.load_block_entity(pos(position), nbt);
         Ok(())
     }
+    fn ensure_template_block_entity(
+        &mut self,
+        position: [i32; 3],
+    ) -> Result<(), PlacementQueryError> {
+        self.sim.level.ensure_default_block_entity(pos(position));
+        Ok(())
+    }
     fn add_entity(&mut self, nbt: sunrise_core::nbt::Compound) -> Result<(), PlacementQueryError> {
         self.entities.push(nbt);
         Ok(())
@@ -439,9 +446,9 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
 #[cfg(test)]
 mod dungeon_spawner_default_tests {
     use super::*;
-    use sunrise_core::random::LegacyRandom;
+    use sunrise_core::random::{LegacyRandom, LevelRandom};
     struct Unbound {
-        random: LegacyRandom,
+        random: LevelRandom,
         loads: usize,
     }
     impl crate::level::BlockEntityNeighbors for Unbound {}
@@ -455,7 +462,7 @@ mod dungeon_spawner_default_tests {
         fn is_loaded(&self, _: BlockPos) -> bool {
             true
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             &mut self.random
         }
         fn game_time(&self) -> i64 {
@@ -468,7 +475,7 @@ mod dungeon_spawner_default_tests {
     #[test]
     fn unbound_level_keeps_the_optional_creation_callback_noop() {
         let mut level = Unbound {
-            random: LegacyRandom::new(173),
+            random: LevelRandom::for_level(LegacyRandom::new(173)),
             loads: 0,
         };
         let before = level.random.clone().next_long();
@@ -486,11 +493,11 @@ mod container_loot_table_tests {
     use crate::registry::BlockRegistry;
     use sunrise_core::{
         nbt::Tag,
-        random::{LegacyRandom, RandomSource},
+        random::{LegacyRandom, LevelRandom, RandomSource},
     };
 
     struct Recording {
-        random: LegacyRandom,
+        random: LevelRandom,
         loads: Vec<(BlockPos, sunrise_core::nbt::Compound)>,
     }
 
@@ -506,7 +513,7 @@ mod container_loot_table_tests {
         fn is_loaded(&self, _: BlockPos) -> bool {
             true
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             &mut self.random
         }
         fn game_time(&self) -> i64 {
@@ -541,7 +548,7 @@ mod container_loot_table_tests {
         let registry = registry();
         let at = BlockPos::new(1, 2, 3);
         let mut level = Recording {
-            random: LegacyRandom::new(9),
+            random: LevelRandom::for_level(LegacyRandom::new(9)),
             loads: Vec::new(),
         };
         let mut random = LegacyRandom::new(9);
@@ -558,16 +565,16 @@ mod container_loot_table_tests {
         assert_eq!(level.loads[0].0, at);
         let nbt = &level.loads[0].1;
         assert_eq!(
-            nbt.get(&"id".into()),
+            nbt.get_str("id"),
             Some(&Tag::String("minecraft:chest".into()))
         );
         assert_eq!(
-            nbt.get(&"LootTable".into()),
+            nbt.get_str("LootTable"),
             Some(&Tag::String("minecraft:chests/simple_dungeon".into()))
         );
         let mut expected = LegacyRandom::new(9);
         assert_eq!(
-            nbt.get(&"LootTableSeed".into()),
+            nbt.get_str("LootTableSeed"),
             Some(&Tag::Long(expected.next_long()))
         );
         let mut advanced = LegacyRandom::new(9);
@@ -580,7 +587,7 @@ mod container_loot_table_tests {
         let registry = registry();
         for name in ["minecraft:furnace", "minecraft:air"] {
             let mut level = Recording {
-                random: LegacyRandom::new(9),
+                random: LevelRandom::for_level(LegacyRandom::new(9)),
                 loads: Vec::new(),
             };
             let mut random = LegacyRandom::new(9);

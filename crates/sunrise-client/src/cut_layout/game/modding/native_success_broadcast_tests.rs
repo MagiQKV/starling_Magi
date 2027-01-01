@@ -76,75 +76,111 @@ fn with_operators(
         vec![mod_api::ModEntry::new("announce", Box::new(Announce))].into(),
         || {
             super::native_guest_turn_tests::with_guests(|game| {
-                let mut receivers = Vec::new();
-                // A dedicated server: its players' commands run at their ops.json level.
-                game.set_allow_commands(true);
-                let host = game.server.lan.as_mut().unwrap();
-                host.settings.guest_commands = true;
-                let hub = &mut host.hub;
-                hub.config.integrated = false;
-                for (conn, name) in PLAYERS {
-                    let (tx, rx) = mpsc::channel();
-                    let mut guest = Guest::new(
-                        Joined {
-                            conn,
-                            uuid: u128::from(conn),
-                            name: name.into(),
-                            properties: Vec::new(),
-                            info: ClientInformation::new(8),
-                            brand: String::new(),
-                            sender: PlayerSender::new(tx, Arc::new(AtomicUsize::new(0))),
-                            latency: Arc::new(AtomicI32::new(0)),
-                            address: "127.0.0.1:1".parse().unwrap(),
-                            expected: false,
-                        },
-                        conn as i32,
-                        [3.0, 64.0, 5.0],
-                        10,
-                    );
-                    guest.placed = true;
-                    // ops.json: two level-4 operators and one listed at level 0.
-                    let level = match conn {
-                        SOURCE | TARGET => Some(4),
-                        LEVEL_0_OP => Some(0),
-                        _ => None,
-                    };
-                    guest.permission = level.unwrap_or(0);
-                    if let Some(level) = level {
-                        hub.ops.insert(u128::from(conn), level);
+                let receivers = game.with_turn(|game, lp| {
+                    let mut receivers = Vec::new();
+                    // A dedicated server: its players' commands run at their ops.json level.
+                    game.set_allow_commands(true);
+                    let host = game.server.lan.as_mut().unwrap();
+                    host.settings.guest_commands = true;
+                    let hub = &mut host.hub;
+                    hub.config.integrated = false;
+                    for (conn, name) in PLAYERS {
+                        let (tx, rx) = mpsc::channel();
+                        let key = sunrise_sim::lan::PlayerSlab::allocate(
+                            &mut game.server.players,
+                            sunrise_sim::lan::ActorIdentity {
+                                conn,
+                                uuid: u128::from(conn),
+                                entity_id: conn as i32,
+                                fake: false,
+                                name: name.into(),
+                            },
+                        )
+                        .unwrap();
+                        game.server
+                            .players
+                            .get_mut(key)
+                            .unwrap()
+                            .body_parts()
+                            .seed([3.0, 64.0, 5.0]);
+                        let mut guest = Guest::new(
+                            key,
+                            Joined {
+                                conn,
+                                uuid: u128::from(conn),
+                                name: name.into(),
+                                properties: Vec::new(),
+                                info: ClientInformation::new(8),
+                                brand: String::new(),
+                                sender: PlayerSender::new(tx, Arc::new(AtomicUsize::new(0))),
+                                latency: Arc::new(AtomicI32::new(0)),
+                                address: "127.0.0.1:1".parse().unwrap(),
+                                expected: false,
+                            },
+                            conn as i32,
+                            [3.0, 64.0, 5.0],
+                            10,
+                        );
+                        guest.placed = true;
+                        // ops.json: two level-4 operators and one listed at level 0.
+                        let level = match conn {
+                            SOURCE | TARGET => Some(4),
+                            LEVEL_0_OP => Some(0),
+                            _ => None,
+                        };
+                        let key = guest.player;
+                        game.server.players.get_mut(key).unwrap().server.permission =
+                            level.unwrap_or(0);
+                        if let Some(level) = level {
+                            hub.ops.insert(u128::from(conn), level);
+                        }
+                        hub.guests.push(guest, &mut game.server.players);
+                        receivers.push((conn, rx));
                     }
-                    hub.guests.push(guest);
-                    receivers.push((conn, rx));
-                }
-                game.server.next_entity = game.server.next_entity.max(NON_OP);
-                game.ensure_datapacks();
-                game.build_registries();
-                // A dedicated server's command tree (`save-off`), as `run_dedicated` selects it
-                // (process-wide: each test runs in its own process).
-                sunrise_command::vanilla::set_dedicated_commands(true);
-                game.register_native_commands();
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-                let back = game.enter_command_level(sunrise_gameplay_common::game::Dim::Nether);
-                assert_eq!(
-                    game.dim,
-                    sunrise_gameplay_common::game::Dim::Nether,
-                    "the fixture has a Nether"
-                );
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-                if let Some(back) = back {
-                    game.enter_command_level(back);
-                }
-                // A dedicated server's log (`dedicated::log`), which the tests read.
-                game.options.execution_role =
+                    game.server.next_entity = game.server.next_entity.max(NON_OP);
+                    game.ensure_datapacks(lp);
+                    game.build_registries();
+                    // A dedicated server's command tree (`save-off`), as `run_dedicated` selects it
+                    // (process-wide: each test runs in its own process).
+                    sunrise_command::vanilla::set_dedicated_commands(true);
+                    game.register_native_commands(lp);
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                    let back = (lp.common.lv.dim() != sunrise_gameplay_common::game::Dim::Nether
+                        && !game.common.options.execution_role.is_client())
+                    .then_some(lp.common.lv.dim())
+                    .filter(|_| {
+                        game.set_root_dim(lp, sunrise_gameplay_common::game::Dim::Nether)
+                            .is_ok()
+                    });
+                    assert_eq!(
+                        lp.common.lv.dim(),
+                        sunrise_gameplay_common::game::Dim::Nether,
+                        "the fixture has a Nether"
+                    );
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                    if let Some(back) = back {
+                        let _ = (lp.common.lv.dim() != back
+                            && !game.common.options.execution_role.is_client())
+                        .then_some(lp.common.lv.dim())
+                        .filter(|_| game.set_root_dim(lp, back).is_ok());
+                    }
+                    // A dedicated server's log (`dedicated::log`), which the tests read.
+                    game.options.execution_role =
                     sunrise_gameplay_common::game::execution_role::ExecutionRole::DedicatedServer;
-                assert!(
-                    game.native_run_command("announce"),
-                    "the mod's command is registered"
-                );
+                    assert!(
+                        game.native_run_command(lp, "announce"),
+                        "the mod's command is registered"
+                    );
+                    receivers
+                });
                 test(game, &receivers);
             });
         },
@@ -252,26 +288,63 @@ fn feedback_tells_the_other_operators_and_the_log_under_their_rules() {
         "cut_layout::game::server_side::native_success_broadcast_tests::feedback_tells_the_other_operators_and_the_log_under_their_rules",
         || {
             with_operators(|game, receivers| {
-                chats(game, receivers);
-                for (feedback, log) in [(true, true), (true, false), (false, true), (false, false)]
-                {
-                    set_rules(game, feedback, log);
-                    let logged = admin_log(|| {
-                        game.guest_command(SOURCE, "execute as Bea run announce", None);
-                        game.run_guest_commands();
-                    });
-                    let told = |admin_line: bool| {
-                        if admin_line && feedback {
-                            vec![admin("Bea")]
+                game.with_turn(|game, lp| {
+                    chats(game, receivers);
+                    for (feedback, log) in
+                        [(true, true), (true, false), (false, true), (false, false)]
+                    {
+                        set_rules(game, feedback, log);
+                        let logged = admin_log(|| {
+                            game.guest_command(lp, SOURCE, "execute as Bea run announce", None);
+                            game.run_guest_commands(lp);
+                        });
+                        let told = |admin_line: bool| {
+                            if admin_line && feedback {
+                                vec![admin("Bea")]
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        let own = if feedback {
+                            vec![json!({"text": "Disbanded team"})]
                         } else {
                             Vec::new()
-                        }
-                    };
-                    let own = if feedback {
-                        vec![json!({"text": "Disbanded team"})]
-                    } else {
-                        Vec::new()
-                    };
+                        };
+                        let sent: Vec<(u32, Vec<Value>)> = chats(game, receivers)
+                            .into_iter()
+                            .map(|(conn, lines)| (conn, lines.iter().map(shape).collect()))
+                            .collect();
+                        assert_eq!(
+                            sent,
+                            vec![
+                                (SOURCE, own),
+                                (TARGET, told(true)),
+                                (LEVEL_0_OP, told(true)),
+                                (NON_OP, told(false)),
+                            ],
+                            "sendCommandFeedback {feedback}, logAdminCommands {log}"
+                        );
+                        let expected_log = if log {
+                            vec!["System chat: [Bea: Disbanded team]".to_owned()]
+                        } else {
+                            Vec::new()
+                        };
+                        assert_eq!(
+                            logged, expected_log,
+                            "sendCommandFeedback {feedback}, logAdminCommands {log}"
+                        );
+                    }
+
+                    // The player's own command: `[Alex: ...]`, never back to Alex.
+                    set_rules(game, true, true);
+                    let logged = admin_log(|| {
+                        game.guest_command(lp, SOURCE, "announce", None);
+                        game.run_guest_commands(lp);
+                    });
+                    assert_eq!(
+                        logged,
+                        vec!["System chat: [Alex: Disbanded team]".to_owned()]
+                    );
                     let sent: Vec<(u32, Vec<Value>)> = chats(game, receivers)
                         .into_iter()
                         .map(|(conn, lines)| (conn, lines.iter().map(shape).collect()))
@@ -279,76 +352,55 @@ fn feedback_tells_the_other_operators_and_the_log_under_their_rules() {
                     assert_eq!(
                         sent,
                         vec![
-                            (SOURCE, own),
-                            (TARGET, told(true)),
-                            (LEVEL_0_OP, told(true)),
-                            (NON_OP, told(false)),
-                        ],
-                        "sendCommandFeedback {feedback}, logAdminCommands {log}"
+                            (SOURCE, vec![json!({"text": "Disbanded team"})]),
+                            (TARGET, vec![admin("Alex")]),
+                            (LEVEL_0_OP, vec![admin("Alex")]),
+                            (NON_OP, Vec::new()),
+                        ]
                     );
-                    let expected_log = if log {
-                        vec!["System chat: [Bea: Disbanded team]".to_owned()]
-                    } else {
-                        Vec::new()
-                    };
+
+                    // `broadcast_to_admins` false: the source alone, nothing logged.
+                    let logged = admin_log(|| {
+                        game.guest_command(lp, SOURCE, "announce_quietly", None);
+                        game.run_guest_commands(lp);
+                    });
+                    assert_eq!(logged, Vec::<String>::new());
                     assert_eq!(
-                        logged, expected_log,
-                        "sendCommandFeedback {feedback}, logAdminCommands {log}"
+                        chats(game, receivers),
+                        vec![
+                            (SOURCE, vec![json!({"text": "Disbanded team"})]),
+                            (TARGET, Vec::new()),
+                            (LEVEL_0_OP, Vec::new()),
+                            (NON_OP, Vec::new()),
+                        ]
                     );
-                }
 
-                // The player's own command: `[Alex: ...]`, never back to Alex.
-                set_rules(game, true, true);
-                let logged = admin_log(|| {
-                    game.guest_command(SOURCE, "announce", None);
-                    game.run_guest_commands();
+                    // A silent source (`withSuppressedOutput`) sends neither part.
+                    let alex = game
+                        .player(lp, u128::from(SOURCE))
+                        .unwrap()
+                        .body(&sunrise_gameplay::game::server_side::ServerAtRef {
+                            g: game,
+                            lp: &*lp,
+                        })
+                        .unwrap()
+                        .entity();
+                    let logged = admin_log(|| {
+                        assert!(alex.run_command(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            "announce",
+                            PermissionLevel::Owners,
+                            true
+                        ));
+                    });
+                    assert_eq!(logged, Vec::<String>::new());
+                    assert!(
+                        chats(game, receivers)
+                            .iter()
+                            .all(|(_, lines)| lines.is_empty()),
+                        "a silent source told someone"
+                    );
                 });
-                assert_eq!(
-                    logged,
-                    vec!["System chat: [Alex: Disbanded team]".to_owned()]
-                );
-                let sent: Vec<(u32, Vec<Value>)> = chats(game, receivers)
-                    .into_iter()
-                    .map(|(conn, lines)| (conn, lines.iter().map(shape).collect()))
-                    .collect();
-                assert_eq!(
-                    sent,
-                    vec![
-                        (SOURCE, vec![json!({"text": "Disbanded team"})]),
-                        (TARGET, vec![admin("Alex")]),
-                        (LEVEL_0_OP, vec![admin("Alex")]),
-                        (NON_OP, Vec::new()),
-                    ]
-                );
-
-                // `broadcast_to_admins` false: the source alone, nothing logged.
-                let logged = admin_log(|| {
-                    game.guest_command(SOURCE, "announce_quietly", None);
-                    game.run_guest_commands();
-                });
-                assert_eq!(logged, Vec::<String>::new());
-                assert_eq!(
-                    chats(game, receivers),
-                    vec![
-                        (SOURCE, vec![json!({"text": "Disbanded team"})]),
-                        (TARGET, Vec::new()),
-                        (LEVEL_0_OP, Vec::new()),
-                        (NON_OP, Vec::new()),
-                    ]
-                );
-
-                // A silent source (`withSuppressedOutput`) sends neither part.
-                let alex = game.player(u128::from(SOURCE)).unwrap().entity();
-                let logged = admin_log(|| {
-                    assert!(alex.run_command(game, "announce", PermissionLevel::Owners, true));
-                });
-                assert_eq!(logged, Vec::<String>::new());
-                assert!(
-                    chats(game, receivers)
-                        .iter()
-                        .all(|(_, lines)| lines.is_empty()),
-                    "a silent source told someone"
-                );
             });
         },
     );
@@ -366,95 +418,102 @@ fn a_tracking_command_block_is_logged_while_feedback_is_off() {
             use sunrise_core::position::BlockPos;
             use sunrise_level::{chunk::block_entity::BlockEntity, command_block::CommandBlock};
             with_operators(|game, receivers| {
-                let state = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:command_block")
-                    .unwrap();
-                game.world.set(1, 64, 1, state).unwrap();
-                let last_output = |game: &sunrise_gameplay::game::ServerGame<'_>| match game
-                    .world
-                    .block_entities
-                    .get(&(1, 64, 1))
-                {
-                    Some(BlockEntity::CommandBlock(block)) => {
-                        block.last_output.as_ref().map(|line| line.plain())
-                    }
-                    _ => panic!("the command block is gone"),
-                };
-                let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, command: &str| {
-                    game.world.block_entities.insert(
-                        (1, 64, 1),
-                        BlockEntity::CommandBlock(Box::new(CommandBlock {
-                            command: command.into(),
-                            condition_met: true,
-                            track_output: true,
-                            ..Default::default()
-                        })),
+                game.with_turn(|game, lp| {
+                    let state = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:command_block")
+                        .unwrap();
+                    lp.common.lv.world.set(1, 64, 1, state).unwrap();
+                    let last_output = |_: &sunrise_gameplay::game::ServerGame<'_>,
+                                       lp: &sunrise_gameplay::game::server_side::ServerTurn| match lp
+                        .common
+                        .lv
+                        .world
+                        .block_entities
+                        .get(&(1, 64, 1))
+                    {
+                        Some(BlockEntity::CommandBlock(block)) => {
+                            block.last_output.as_ref().map(|line| line.plain())
+                        }
+                        _ => panic!("the command block is gone"),
+                    };
+                    let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                               lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                               command: &str| {
+                        lp.common.lv.world.block_entities.insert(
+                            (1, 64, 1),
+                            BlockEntity::CommandBlock(Box::new(CommandBlock {
+                                command: command.into(),
+                                condition_met: true,
+                                track_output: true,
+                                ..Default::default()
+                            })),
+                        );
+                        admin_log(|| game.command_block_tick(lp, BlockPos::new(1, 64, 1)))
+                    };
+                    chats(game, receivers);
+
+                    set_rules(game, false, true);
+                    assert!(game.ui.rules.set("command_block_output", Rule::Bool(true)));
+                    assert_eq!(
+                        run(game, lp, "announce"),
+                        vec!["System chat: [@: Disbanded team]".to_owned()]
                     );
-                    admin_log(|| game.command_block_tick(BlockPos::new(1, 64, 1)))
-                };
-                chats(game, receivers);
+                    // `execute in` another level: the block, read in its own level, still informs
+                    // the operators (`BaseCommandBlock.shouldInformAdmins`).
+                    assert_eq!(
+                        run(game, lp, "execute in minecraft:the_nether run announce"),
+                        vec!["System chat: [@: Disbanded team]".to_owned()]
+                    );
+                    assert_eq!(last_output(game, lp), None);
+                    game.send_admin_feedback();
+                    assert!(
+                        chats(game, receivers)
+                            .iter()
+                            .all(|(_, lines)| lines.is_empty()),
+                        "an operator heard the block with sendCommandFeedback off"
+                    );
 
-                set_rules(game, false, true);
-                assert!(game.ui.rules.set("command_block_output", Rule::Bool(true)));
-                assert_eq!(
-                    run(game, "announce"),
-                    vec!["System chat: [@: Disbanded team]".to_owned()]
-                );
-                // `execute in` another level: the block, read in its own level, still informs
-                // the operators (`BaseCommandBlock.shouldInformAdmins`).
-                assert_eq!(
-                    run(game, "execute in minecraft:the_nether run announce"),
-                    vec!["System chat: [@: Disbanded team]".to_owned()]
-                );
-                assert_eq!(last_output(game), None);
-                game.send_admin_feedback();
-                assert!(
-                    chats(game, receivers)
-                        .iter()
-                        .all(|(_, lines)| lines.is_empty()),
-                    "an operator heard the block with sendCommandFeedback off"
-                );
+                    // A block's line still queued when an operator's command drains the queue:
+                    // it keeps the block as its source, so that operator hears it too.
+                    set_rules(game, true, true);
+                    assert!(game.ui.rules.set("command_block_output", Rule::Bool(true)));
+                    chats(game, receivers);
+                    run(game, lp, "announce");
+                    game.guest_command(lp, SOURCE, "announce_quietly", None);
+                    game.run_guest_commands(lp);
+                    let sent: Vec<(u32, Vec<Value>)> = chats(game, receivers)
+                        .into_iter()
+                        .map(|(conn, lines)| (conn, lines.iter().map(shape).collect()))
+                        .collect();
+                    assert_eq!(
+                        sent,
+                        vec![
+                            (SOURCE, vec![json!({"text": "Disbanded team"}), admin("@")]),
+                            (TARGET, vec![admin("@")]),
+                            (LEVEL_0_OP, vec![admin("@")]),
+                            (NON_OP, Vec::new()),
+                        ]
+                    );
 
-                // A block's line still queued when an operator's command drains the queue:
-                // it keeps the block as its source, so that operator hears it too.
-                set_rules(game, true, true);
-                assert!(game.ui.rules.set("command_block_output", Rule::Bool(true)));
-                chats(game, receivers);
-                run(game, "announce");
-                game.guest_command(SOURCE, "announce_quietly", None);
-                game.run_guest_commands();
-                let sent: Vec<(u32, Vec<Value>)> = chats(game, receivers)
-                    .into_iter()
-                    .map(|(conn, lines)| (conn, lines.iter().map(shape).collect()))
-                    .collect();
-                assert_eq!(
-                    sent,
-                    vec![
-                        (SOURCE, vec![json!({"text": "Disbanded team"}), admin("@")]),
-                        (TARGET, vec![admin("@")]),
-                        (LEVEL_0_OP, vec![admin("@")]),
-                        (NON_OP, Vec::new()),
-                    ]
-                );
-
-                // The block does not inform the operators: its own output only.
-                set_rules(game, true, true);
-                assert!(game.ui.rules.set("command_block_output", Rule::Bool(false)));
-                assert_eq!(run(game, "announce"), Vec::<String>::new());
-                assert!(
-                    last_output(game).is_some_and(|line| line.ends_with("Disbanded team")),
-                    "{:?}",
-                    last_output(game)
-                );
-                game.send_admin_feedback();
-                assert!(
-                    chats(game, receivers)
-                        .iter()
-                        .all(|(_, lines)| lines.is_empty())
-                );
+                    // The block does not inform the operators: its own output only.
+                    set_rules(game, true, true);
+                    assert!(game.ui.rules.set("command_block_output", Rule::Bool(false)));
+                    assert_eq!(run(game, lp, "announce"), Vec::<String>::new());
+                    assert!(
+                        last_output(game, lp).is_some_and(|line| line.ends_with("Disbanded team")),
+                        "{:?}",
+                        last_output(game, lp)
+                    );
+                    game.send_admin_feedback();
+                    assert!(
+                        chats(game, receivers)
+                            .iter()
+                            .all(|(_, lines)| lines.is_empty())
+                    );
+                });
             });
         },
     );
@@ -482,18 +541,19 @@ fn an_entity_in_another_level_names_the_admin_line() {
         "cut_layout::game::server_side::native_success_broadcast_tests::an_entity_in_another_level_names_the_admin_line",
         || {
             with_operators(|game, receivers| {
+                game.with_turn(|game, lp| {
                 assert!(game.native_run_command(
-                    "execute in minecraft:the_nether run summon minecraft:pig 0.5 64 0.5 {CustomName:\"Porky\",NoAI:1b,NoGravity:1b}"
+                    lp, "execute in minecraft:the_nether run summon minecraft:pig 0.5 64 0.5 {CustomName:\"Porky\",NoAI:1b,NoGravity:1b}"
                 ));
                 chats(game, receivers);
                 set_rules(game, true, true);
                 let logged = admin_log(|| {
                     game.guest_command(
-                        SOURCE,
+                        lp, SOURCE,
                         "execute in minecraft:the_nether as @e[type=minecraft:pig,limit=1] run announce",
                         None,
                     );
-                    game.run_guest_commands();
+                    game.run_guest_commands(lp);
                 });
                 assert_eq!(
                     logged,
@@ -508,6 +568,7 @@ fn an_entity_in_another_level_names_the_admin_line() {
                         (NON_OP, Vec::new()),
                     ]
                 );
+            });
             });
         },
     );
@@ -525,115 +586,123 @@ fn console_output_is_logged_and_broadcast_once() {
         || {
             use sunrise_server_files::user_lists::{BanList, IpBanList, OpList, WhiteList};
             with_operators(|game, receivers| {
-                chats(game, receivers);
-                set_rules(game, true, true);
-                let console =
-                    |game: &mut sunrise_gameplay::game::ServerGame<'_>, rcon: bool, line: &str| {
+                game.with_turn(|game, lp2| {
+                    chats(game, receivers);
+                    set_rules(game, true, true);
+                    let console = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                                   lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                                   rcon: bool,
+                                   line: &str| {
                         game.server.console_broadcast = Some(true);
                         game.server.rcon_source = rcon;
                         let logged = sunrise_gameplay::game::dedicated::capture_log(|| {
-                            game.console_dispatch(line)
+                            game.console_dispatch(lp, line)
                         });
                         game.server.console_broadcast = None;
                         game.server.rcon_source = false;
                         logged
                     };
-                let nobody = vec![
-                    (SOURCE, Vec::new()),
-                    (TARGET, Vec::new()),
-                    (LEVEL_0_OP, Vec::new()),
-                    (NON_OP, Vec::new()),
-                ];
-                let every_op = |line: Value| {
-                    vec![
-                        (SOURCE, vec![line.clone()]),
-                        (TARGET, vec![line.clone()]),
-                        (LEVEL_0_OP, vec![line]),
+                    let nobody = vec![
+                        (SOURCE, Vec::new()),
+                        (TARGET, Vec::new()),
+                        (LEVEL_0_OP, Vec::new()),
                         (NON_OP, Vec::new()),
-                    ]
-                };
+                    ];
+                    let every_op = |line: Value| {
+                        vec![
+                            (SOURCE, vec![line.clone()]),
+                            (TARGET, vec![line.clone()]),
+                            (LEVEL_0_OP, vec![line]),
+                            (NON_OP, Vec::new()),
+                        ]
+                    };
 
-                // `broadcast_to_admins` false: the console's own line, no operator, from the
-                // console and from RCON (whose reply is that one line).
-                for rcon in [false, true] {
-                    assert_eq!(
-                        console(game, rcon, "announce_quietly"),
-                        vec!["System chat: Disbanded team".to_owned()],
-                        "rcon {rcon}"
-                    );
-                    assert_eq!(admin_lines(game, receivers), nobody, "rcon {rcon}");
-                }
-
-                // Broadcast: each operator once.
-                assert_eq!(
-                    console(game, false, "announce"),
-                    vec!["System chat: Disbanded team".to_owned()]
-                );
-                assert_eq!(admin_lines(game, receivers), every_op(admin("Server")));
-
-                // A vanilla reply the console broadcasts, through the dispatcher: once. `save-off`
-                // reads the dedicated server's lists.
-                let home = tempfile::tempdir().unwrap();
-                game.server.server_lists.0 = Some(Arc::new(std::sync::Mutex::new(
-                    sunrise_gameplay::game::dedicated::Lists {
-                        ops: OpList::new(home.path().join("ops.json")),
-                        white: WhiteList::new(home.path().join("whitelist.json")),
-                        bans: BanList::new(home.path().join("banned-players.json")),
-                        ip_bans: IpBanList::new(home.path().join("banned-ips.json")),
-                        use_whitelist: false,
-                        enforce_whitelist: false,
-                        op_level: 4,
-                        player_idle_timeout: 0,
-                        stop: false,
-                        autosave: true,
-                    },
-                )));
-                let logged = console(game, false, "execute run save-off");
-                assert_eq!(logged.len(), 1, "{logged:?}");
-                let sent = admin_lines(game, receivers);
-                for (conn, lines) in &sent {
-                    let expected = usize::from(*conn != NON_OP);
-                    assert_eq!(lines.len(), expected, "{conn}: {sent:?}");
-                    if let Some(line) = lines.first() {
+                    // `broadcast_to_admins` false: the console's own line, no operator, from the
+                    // console and from RCON (whose reply is that one line).
+                    for rcon in [false, true] {
                         assert_eq!(
-                            line["message"]["translate"], "commands.save.disabled",
-                            "{line}"
+                            console(game, lp2, rcon, "announce_quietly"),
+                            vec!["System chat: Disbanded team".to_owned()],
+                            "rcon {rcon}"
                         );
-                        assert_eq!(line["name"], "Server", "{line}");
+                        assert_eq!(admin_lines(game, receivers), nobody, "rcon {rcon}");
                     }
-                }
-                assert_eq!(console(game, false, "execute run save-on").len(), 1);
-                let sent = admin_lines(game, receivers);
-                let told: usize = sent.iter().map(|(_, lines)| lines.len()).sum();
-                assert_eq!(
-                    told, 3,
-                    "one line for each of the three operators: {sent:?}"
-                );
 
-                // A mod's translated line with a key the console's own commands broadcast:
-                // false tells no operator, true tells each once, from the console and RCON.
-                for rcon in [false, true] {
+                    // Broadcast: each operator once.
                     assert_eq!(
-                        console(game, rcon, "reload_lists_quietly").len(),
-                        1,
-                        "rcon {rcon}"
+                        console(game, lp2, false, "announce"),
+                        vec!["System chat: Disbanded team".to_owned()]
                     );
-                    assert_eq!(admin_lines(game, receivers), nobody, "rcon {rcon}");
-                    assert_eq!(console(game, rcon, "reload_lists").len(), 1, "rcon {rcon}");
+                    assert_eq!(admin_lines(game, receivers), every_op(admin("Server")));
+
+                    // A vanilla reply the console broadcasts, through the dispatcher: once. `save-off`
+                    // reads the dedicated server's lists.
+                    let home = tempfile::tempdir().unwrap();
+                    game.server.server_lists.0 = Some(Arc::new(std::sync::Mutex::new(
+                        sunrise_gameplay::game::dedicated::Lists {
+                            ops: OpList::new(home.path().join("ops.json")),
+                            white: WhiteList::new(home.path().join("whitelist.json")),
+                            bans: BanList::new(home.path().join("banned-players.json")),
+                            ip_bans: IpBanList::new(home.path().join("banned-ips.json")),
+                            use_whitelist: false,
+                            enforce_whitelist: false,
+                            op_level: 4,
+                            player_idle_timeout: 0,
+                            stop: false,
+                            autosave: true,
+                        },
+                    )));
+                    let logged = console(game, lp2, false, "execute run save-off");
+                    assert_eq!(logged.len(), 1, "{logged:?}");
                     let sent = admin_lines(game, receivers);
-                    let name = if rcon { "Rcon" } else { "Server" };
                     for (conn, lines) in &sent {
-                        assert_eq!(
-                            lines.len(),
-                            usize::from(*conn != NON_OP),
-                            "{conn}: {sent:?}"
-                        );
+                        let expected = usize::from(*conn != NON_OP);
+                        assert_eq!(lines.len(), expected, "{conn}: {sent:?}");
                         if let Some(line) = lines.first() {
-                            assert_eq!(line["message"]["translate"], RELOADED, "{line}");
-                            assert_eq!(line["name"], name, "{line}");
+                            assert_eq!(
+                                line["message"]["translate"], "commands.save.disabled",
+                                "{line}"
+                            );
+                            assert_eq!(line["name"], "Server", "{line}");
                         }
                     }
-                }
+                    assert_eq!(console(game, lp2, false, "execute run save-on").len(), 1);
+                    let sent = admin_lines(game, receivers);
+                    let told: usize = sent.iter().map(|(_, lines)| lines.len()).sum();
+                    assert_eq!(
+                        told, 3,
+                        "one line for each of the three operators: {sent:?}"
+                    );
+
+                    // A mod's translated line with a key the console's own commands broadcast:
+                    // false tells no operator, true tells each once, from the console and RCON.
+                    for rcon in [false, true] {
+                        assert_eq!(
+                            console(game, lp2, rcon, "reload_lists_quietly").len(),
+                            1,
+                            "rcon {rcon}"
+                        );
+                        assert_eq!(admin_lines(game, receivers), nobody, "rcon {rcon}");
+                        assert_eq!(
+                            console(game, lp2, rcon, "reload_lists").len(),
+                            1,
+                            "rcon {rcon}"
+                        );
+                        let sent = admin_lines(game, receivers);
+                        let name = if rcon { "Rcon" } else { "Server" };
+                        for (conn, lines) in &sent {
+                            assert_eq!(
+                                lines.len(),
+                                usize::from(*conn != NON_OP),
+                                "{conn}: {sent:?}"
+                            );
+                            if let Some(line) = lines.first() {
+                                assert_eq!(line["message"]["translate"], RELOADED, "{line}");
+                                assert_eq!(line["name"], name, "{line}");
+                            }
+                        }
+                    }
+                })
             });
         },
     );

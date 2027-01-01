@@ -8,8 +8,12 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// each live slot check. `context` gives the player, the menu's block position and a scoped
     /// read of its container slots.
     #[inline(never)]
-    fn native_menu_slot_rules(&self, call: mod_api::__private::MenuSlotRulesCall<'_>) {
-        crate::game::native_hooks::fire::FireHooks::fire_menu_slot_rules(self, call);
+    fn native_menu_slot_rules(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        call: mod_api::__private::MenuSlotRulesCall<'_>,
+    ) {
+        crate::game::native_hooks::fire::FireHooks::fire_menu_slot_rules(self, lp, call);
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> GameHooks<'__sg> for G {}

@@ -11,11 +11,12 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     #[inline(never)]
     fn native_item_stacked_on_other(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         click: &mut mod_api::item::menu::StackedOnOther<'_>,
         canceled: &mut bool,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_item_stacked_on_other(
-            self, click, canceled,
+            self, lp, click, canceled,
         );
     }
 }
@@ -29,12 +30,13 @@ pub trait ItemStackedPartGameExt<'g>: crate::game::SideGame<'g> {
     #[inline(never)]
     fn item_stacked_on_other_part(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         item: &str,
         click: &mut mod_api::item::menu::StackedOnOther<'_>,
         canceled: &mut bool,
     ) {
         mod_api::dispatch_item_stacked_on_other_part(
-            execution_role::host_side(self),
+            crate::game::SideAt::host_side(&mut self.at(lp)),
             item,
             click,
             canceled,

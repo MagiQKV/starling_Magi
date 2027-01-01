@@ -15,20 +15,24 @@ fn game_loading<'a>(
     order: &[(i32, i32)],
 ) -> sunrise_gameplay::game::game_tests::tests::TestServerGame<'a> {
     let mut fixture = server_game(resources);
-    let game = fixture.game_mut();
-    game.server.settings.simulation_distance = 5;
-    game.server.settings.render_distance = 8;
-    game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-        game.motion,
-        Vec3::new(8.5, 65.0, 8.5),
-    ));
-    game.world.chunks.clear();
-    for &(x, z) in order {
-        let mut chunk = Chunk::empty(x, z);
-        chunk.lit = true;
-        game.world.chunks.insert((x, z), Arc::new(chunk));
-    }
-    game.update_chunk_tickets();
+    fixture.game_mut().with_turn(|game, lp| {
+        game.server.settings.simulation_distance = 5;
+        game.server.settings.render_distance = 8;
+        lp.common
+            .pl
+            .player
+            .set_live(sunrise_sim::motion::PlayerMotion::new(
+                game.motion,
+                Vec3::new(8.5, 65.0, 8.5),
+            ));
+        lp.common.lv.world.chunks.clear();
+        for &(x, z) in order {
+            let mut chunk = Chunk::empty(x, z);
+            chunk.lit = true;
+            lp.common.lv.world.chunks.insert((x, z), Arc::new(chunk));
+        }
+        game.update_chunk_tickets(lp);
+    });
     fixture
 }
 
@@ -39,18 +43,20 @@ fn chunks_random_tick_in_the_same_order_however_they_loaded() {
         .flat_map(|x| (-8..=8).map(move |z| (x, z)))
         .collect();
     let mut first_resources = None;
-    let first_fixture = game_loading(&mut first_resources, &loaded);
-    let first = first_fixture.game();
+    let mut first_fixture = game_loading(&mut first_resources, &loaded);
     // The streaming workers finish in another order on another run.
     loaded.reverse();
     loaded.rotate_left(97);
     let mut second_resources = None;
-    let second_fixture = game_loading(&mut second_resources, &loaded);
-    let second = second_fixture.game();
+    let mut second_fixture = game_loading(&mut second_resources, &loaded);
 
     let (mut a, mut b) = (Vec::new(), Vec::new());
-    first.random_tick_chunks(&mut a);
-    second.random_tick_chunks(&mut b);
+    first_fixture
+        .game_mut()
+        .with_turn(|game, lp| game.random_tick_chunks(lp, &mut a));
+    second_fixture
+        .game_mut()
+        .with_turn(|game, lp| game.random_tick_chunks(lp, &mut b));
     assert!(
         a.contains(&(0, 0)) && a.contains(&(4, -4)),
         "the simulation distance's chunks random tick: {a:?}"

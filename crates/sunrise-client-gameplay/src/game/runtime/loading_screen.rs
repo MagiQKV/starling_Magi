@@ -46,29 +46,34 @@ pub fn run_event_loop(mut game: crate::game::ClientGame<'_>) -> Result<()> {
             .save(&sunrise_gameplay_common::game::options_path());
     }
     if game.options.headless {
-        // No display to open winit's loop on: the game's own loop.
-        game.run_headless();
-        // narrator::start ran for it too (options.txt's narrator setting).
-        narrator::stop();
-        let result = write_report(&game).and_then(|()| game.error.take().map_or(Ok(()), Err));
-        if is_client_start(&game.options) {
-            game.native_client_stopped();
-            game.native_game_shutting_down();
-        }
-        return result;
+        return game.with_here(|game, lp| {
+            // No display to open winit's loop on: the game's own loop.
+            game.run_headless(lp);
+            // narrator::start ran for it too (options.txt's narrator setting).
+            narrator::stop();
+            let result =
+                write_report(lp, game).and_then(|()| game.error.take().map_or(Ok(()), Err));
+            if is_client_start(&game.options) {
+                game.native_client_stopped(lp);
+                game.native_game_shutting_down(lp);
+            }
+            result
+        });
     }
     let result = event_loop()?.run_app(&mut game);
     narrator::stop();
     leave_fullscreen_after(&result, &mut game.client.settings);
-    let result = result
-        .map_err(Into::into)
-        .and_then(|()| write_report(&game))
-        .and_then(|()| game.error.take().map_or(Ok(()), Err));
-    if is_client_start(&game.options) {
-        game.native_client_stopped();
-        game.native_game_shutting_down();
-    }
-    result
+    game.with_here(|game, lp| {
+        let result = result
+            .map_err(Into::into)
+            .and_then(|()| write_report(lp, game))
+            .and_then(|()| game.error.take().map_or(Ok(()), Err));
+        if is_client_start(&game.options) {
+            game.native_client_stopped(lp);
+            game.native_game_shutting_down(lp);
+        }
+        result
+    })
 }
 
 /// The loading screen's state while the worker loads the resources.
@@ -103,7 +108,7 @@ pub struct Loading {
     pub panorama_rotation: sunrise_client::gfx::panorama::Rotation,
     pub progress: Progress,
     /// The bar as drawn, easing toward `progress` (`LoadingOverlay.currentProgress`).
-    pub bar: f32,
+    pub bar: sunrise_client::level_loading::OverlayBar,
     pub receiver: Receiver<LoaderMsg>,
     pub loaded: Option<std::result::Result<Loaded, super::resource_loader::LoaderFailure>>,
     /// The loader's `Done` arrived: its channel closing afterwards is expected.
@@ -427,7 +432,7 @@ impl Loading {
         });
         self.menu.set_root(
             root,
-            gui.source.clone(),
+            source,
             &self.settings,
             additional.into(),
             &gui.splashes,
@@ -592,12 +597,13 @@ impl Loading {
         else {
             return;
         };
-        let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
+        let gui_frame = self.begin_menu_gui_frame(size);
+        let mut batch = HudBatch::for_frame(&gui_frame);
         if onboarding || (console && self.setup.onboarding_pending()) {
             self.draw_setup(&mut batch, "");
         } else if self.failure.is_some() && self.menu.options_open {
             // The setup's settings: the menu's own screens, in the skin it put on.
-            self.draw_menu(&mut batch);
+            self.draw_menu_in(gui_frame, &mut batch);
         } else if let Some(failure) = &self.failure {
             if sunrise_client::platform::registered() {
                 self.draw_setup(&mut batch, failure);
@@ -872,14 +878,11 @@ impl Loading {
             }
         };
         drop(audio_step);
-        // The menu read its language from the prepared root alone (`set_root`) and
-        // `load_resources` skips it on this path: read it again with the mods' layers, in the
-        // language picked in the menu.
         startup::time("handoff.language", || {
-            sunrise_game_data::lang::set(sunrise_game_data::lang::Language::load(
-                &[&loaded.pack.source],
-                &sunrise_game_data::lang::code(),
-            ));
+            // `load_resources` skips the language on this path: publish the menu's pick again with the mods' layers.
+            if let Some(code) = self.menu.publish_language_from(&loaded.pack.source) {
+                self.settings.language = code.to_string();
+            }
         });
         let pack_error = loaded.pack_error.or_else(|| self.pack_error.take());
         // The game borrows its shared resources for the process's lifetime,
@@ -904,6 +907,7 @@ impl Loading {
             std::mem::take(&mut loaded.client_applies),
             loaded.entity_models,
             Some((window, renderer)),
+            None,
             self.serve_integrated,
             self.run_component_harness,
             self.session_verifier.clone(),
@@ -917,11 +921,13 @@ impl Loading {
         game.client.fullscreen = self.fullscreen;
         game.client.panorama_rotation = self.panorama_rotation;
         *game.client.native_shaders.pick_hdr.get_mut() = pick_hdr;
-        self.menu.handoff(&mut game);
-        game.apply_settings();
-        if let Err(error) = required {
-            game.selection_reload_failed(&error);
-        }
+        game.with_here(|game, lp| {
+            self.menu.handoff(lp, game);
+            game.apply_settings(lp);
+            if let Err(error) = required {
+                game.selection_reload_failed(lp, &error);
+            }
+        });
         game.client.previous = Instant::now();
         // Minecraft.onGameLoadFinished: a start that made it this far is clean.
         game.client.settings.file.set(

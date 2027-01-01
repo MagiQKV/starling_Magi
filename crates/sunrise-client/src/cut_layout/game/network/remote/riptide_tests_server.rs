@@ -13,11 +13,13 @@ use sunrise_sim::lan::guest::InboxItem;
 /// connection drain. The test drives ticks without scheduling two game loops.
 #[cfg(feature = "client")]
 pub(crate) fn client_tick_to_server(
-    client: &sunrise_client_gameplay::game::ClientGame<'_>,
-    peer: &mut ConnReader,
     server: &mut sunrise_gameplay::game::ServerGame<'_>,
+    slp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    client: &sunrise_client_gameplay::game::ClientGame<'_>,
+    clp: &sunrise_client_gameplay::game::ClientTurn,
+    peer: &mut ConnReader,
 ) -> Vec<S> {
-    client.send(S::ClientTickEnd(Empty));
+    client.send(clp, S::ClientTickEnd(Empty));
     let mut packets = Vec::new();
     loop {
         let (id, bytes) = peer.recv().unwrap();
@@ -35,7 +37,7 @@ pub(crate) fn client_tick_to_server(
     })
     .unwrap();
     server.server.level_pass = Default::default();
-    server.tick_lan_packets();
+    server.tick_lan_ingress(slp);
     let hub = &mut server.server.lan.as_mut().unwrap().hub;
     hub.end_tick();
     hub.guest(OWNER).unwrap().sender.flush();

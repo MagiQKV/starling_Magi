@@ -22,8 +22,9 @@ fn push(hub: &mut Hub, packets: Vec<S>) {
     });
 }
 
-fn look(hub: &Hub) -> [f32; 2] {
-    [hub.guests[0].yaw, hub.guests[0].pitch]
+fn look(hub: &Standing) -> [f32; 2] {
+    let body = view_of(&hub.hub, &hub.slab, 0);
+    [body.yaw, body.pitch]
 }
 
 #[test]
@@ -31,10 +32,14 @@ fn the_first_tick_after_a_join_is_not_heard_and_the_second_is() {
     let mut hub = standing(true, vec![]);
     hub.guests.update(0, |g| g.placed = false);
     let conn = hub.guests[0].conn;
-    with_input_context(|ctx| {
-        if let Some(i) = hub.begin_player_join(conn, ctx) {
-            hub.send_commands(i, hub.commands_packet(hub.guests[i].permission));
-            hub.finish_player_join(i, ctx);
+    with_input_context_in(overworld(&hub.hub), |ctx| {
+        if let Some(i) = hub.hub.begin_player_join(conn, ctx, &mut hub.slab) {
+            hub.hub.send_commands(
+                i,
+                hub.hub
+                    .commands_packet(mode_of(&hub.hub, &hub.slab, i).permission),
+            );
+            hub.hub.finish_player_join(i, ctx, &mut hub.slab);
         }
     });
     assert_eq!(
@@ -72,10 +77,17 @@ fn a_report_later_in_the_level_after_a_join_is_heard_like_any_other() {
 fn the_first_tick_after_a_level_change_is_not_heard_and_the_second_is() {
     let mut hub = standing(true, vec![]);
     let conn = hub.guests[0].conn;
-    with_input_context(|ctx| {
-        let change = hub.begin_level_change(0, [0.0, 64.0, 0.0], 0.0, None, 0, ctx);
-        hub.send_commands(0, hub.commands_packet(hub.guests[0].permission));
-        hub.finish_level_change(0, change, false, ctx);
+    with_input_context_in(overworld(&hub.hub), |ctx| {
+        let change =
+            hub.hub
+                .begin_level_change(0, [0.0, 64.0, 0.0], 0.0, None, 0, ctx, &mut hub.slab);
+        hub.hub.send_commands(
+            0,
+            hub.hub
+                .commands_packet(mode_of(&hub.hub, &hub.slab, 0).permission),
+        );
+        hub.hub
+            .finish_level_change(0, change, false, ctx, &mut hub.slab);
     });
     assert_eq!(hub.guests[0].level_entered, 10);
     hub.ticks = 11;
@@ -101,7 +113,8 @@ fn the_first_tick_after_a_level_change_is_not_heard_and_the_second_is() {
 fn a_teleport_in_the_level_is_not_a_first_tick_and_the_first_report_after_it_is_heard() {
     let mut hub = standing(true, vec![]);
     let conn = hub.guests[0].conn;
-    hub.teleport_command(0, [10.5, 70.0, 10.5], [false; 3]);
+    hub.hub
+        .teleport_command(0, [10.5, 70.0, 10.5], [false; 3], &mut hub.slab);
     assert_eq!(hub.guests[0].level_entered, 0, "the same level");
     hub.ticks = 11;
     let confirmation = confirm(&hub, 0.0);
@@ -127,11 +140,22 @@ fn a_teleport_in_the_level_is_not_a_first_tick_and_the_first_report_after_it_is_
 fn a_respawn_is_a_teleport_not_a_first_tick_and_the_first_report_after_it_is_heard() {
     let mut hub = standing(true, vec![]);
     let conn = hub.guests[0].conn;
-    hub.remove_player_for_respawn(0);
-    with_input_context(|ctx| {
-        hub.begin_respawn(0, [0.5, 64.0, 0.5], Some([0.0; 2]), false, ctx);
-        hub.send_commands(0, hub.commands_packet(hub.guests[0].permission));
-        hub.finish_respawn(0);
+    hub.hub.remove_player_for_respawn(0, &mut hub.slab);
+    with_input_context_in(overworld(&hub.hub), |ctx| {
+        hub.hub.begin_respawn(
+            0,
+            [0.5, 64.0, 0.5],
+            Some([0.0; 2]),
+            false,
+            ctx,
+            &mut hub.slab,
+        );
+        hub.hub.send_commands(
+            0,
+            hub.hub
+                .commands_packet(mode_of(&hub.hub, &hub.slab, 0).permission),
+        );
+        hub.hub.finish_respawn(0, &mut hub.slab);
     });
     assert_eq!(hub.guests[0].level_entered, 0, "the same level");
     hub.guests.update(0, |g| g.load_timeout = 0);
@@ -151,7 +175,8 @@ fn a_respawn_is_a_teleport_not_a_first_tick_and_the_first_report_after_it_is_hea
 #[test]
 fn a_confirmation_with_a_changed_rotation_is_validated_and_committed_but_not_heard() {
     let mut hub = standing(true, vec![]);
-    hub.teleport_command(0, [10.5, 70.0, 10.5], [false; 3]);
+    hub.hub
+        .teleport_command(0, [10.5, 70.0, 10.5], [false; 3], &mut hub.slab);
     hub.ticks = 11;
     let confirmation = confirm(&hub, 90.0);
     push(&mut hub, vec![confirmation]);
@@ -163,7 +188,7 @@ fn a_confirmation_with_a_changed_rotation_is_validated_and_committed_but_not_hea
     assert!(g.awaiting_teleport.is_none(), "it confirmed");
     assert!(g.pending_move.is_none());
     assert_eq!(
-        (g.position, g.yaw),
+        (hub.position(), view_of(&hub.hub, &hub.slab, 0).yaw),
         ([10.5, 70.0, 10.5], 90.0),
         "and committed in place"
     );
@@ -172,7 +197,8 @@ fn a_confirmation_with_a_changed_rotation_is_validated_and_committed_but_not_hea
 #[test]
 fn a_confirmation_with_a_changed_position_is_not_heard() {
     let mut hub = standing(true, vec![]);
-    hub.teleport_command(0, [10.5, 70.0, 10.5], [false; 3]);
+    hub.hub
+        .teleport_command(0, [10.5, 70.0, 10.5], [false; 3], &mut hub.slab);
     hub.ticks = 11;
     let (id, _) = hub.guests[0].awaiting_teleport.unwrap();
     // `handleAcceptTeleportPacket` snaps to the teleport's target, then handles the packet's own
@@ -189,7 +215,7 @@ fn a_confirmation_with_a_changed_position_is_not_heard() {
     assert!(moves(&drain(&mut hub)).is_empty());
     assert!(hub.guests[0].pending_move.is_none());
     assert_eq!(
-        hub.guests[0].position,
+        hub.position(),
         [10.75, 70.0, 10.5],
         "the client's landing, not the teleport's target"
     );
@@ -198,7 +224,8 @@ fn a_confirmation_with_a_changed_position_is_not_heard() {
 #[test]
 fn a_confirmation_from_too_far_is_corrected_to_the_teleports_target() {
     let mut hub = standing(true, vec![]);
-    hub.teleport_command(0, [10.5, 70.0, 10.5], [false; 3]);
+    hub.hub
+        .teleport_command(0, [10.5, 70.0, 10.5], [false; 3], &mut hub.slab);
     hub.ticks = 11;
     let (id, _) = hub.guests[0].awaiting_teleport.unwrap();
     // The speed test holds the packet's own position to the same limit as any report.
@@ -212,7 +239,7 @@ fn a_confirmation_from_too_far_is_corrected_to_the_teleports_target() {
     });
     push(&mut hub, vec![far]);
     drain(&mut hub);
-    assert_eq!(hub.guests[0].position, [10.5, 70.0, 10.5]);
+    assert_eq!(hub.position(), [10.5, 70.0, 10.5]);
     assert!(
         hub.guests[0].awaiting_teleport.is_some(),
         "the client is sent back to the target"
@@ -240,7 +267,7 @@ fn a_confirmation_lands_where_the_client_says_even_after_a_veto_corrected_it() {
     assert!(moves(&drain(&mut hub)).is_empty());
     assert!(hub.guests[0].awaiting_teleport.is_none(), "it confirmed");
     assert_eq!(
-        hub.guests[0].position,
+        hub.position(),
         [0.5, 64.0, 0.0],
         "the position the confirmation reports"
     );
@@ -275,25 +302,45 @@ fn baseline(hub: &Hub) -> ([f64; 3], [f32; 2]) {
 #[test]
 fn the_baseline_is_the_destination_of_every_server_side_teleport() {
     let mut hub = standing(true, vec![]);
-    hub.teleport_command(0, [10.5, 70.0, 10.5], [false; 3]);
+    hub.hub
+        .teleport_command(0, [10.5, 70.0, 10.5], [false; 3], &mut hub.slab);
     assert_eq!(
         baseline(&hub),
         ([10.5, 70.0, 10.5], [0.0, 0.0]),
         "a teleport"
     );
-    hub.resend_teleport(0, Some([11.5, 71.0, 11.5]));
+    hub.hub
+        .resend_teleport(0, Some([11.5, 71.0, 11.5]), &mut hub.slab);
     assert_eq!(baseline(&hub), ([11.5, 71.0, 11.5], [0.0, 0.0]), "a resend");
-    hub.remove_player_for_respawn(0);
-    with_input_context(|ctx| {
-        hub.begin_respawn(0, [0.5, 64.0, 0.5], Some([30.0, 5.0]), false, ctx);
-        hub.send_commands(0, hub.commands_packet(hub.guests[0].permission));
-        hub.finish_respawn(0);
+    hub.hub.remove_player_for_respawn(0, &mut hub.slab);
+    with_input_context_in(overworld(&hub.hub), |ctx| {
+        hub.hub.begin_respawn(
+            0,
+            [0.5, 64.0, 0.5],
+            Some([30.0, 5.0]),
+            false,
+            ctx,
+            &mut hub.slab,
+        );
+        hub.hub.send_commands(
+            0,
+            hub.hub
+                .commands_packet(mode_of(&hub.hub, &hub.slab, 0).permission),
+        );
+        hub.hub.finish_respawn(0, &mut hub.slab);
     });
     assert_eq!(baseline(&hub), ([0.5, 64.0, 0.5], [30.0, 5.0]), "a respawn");
-    with_input_context(|ctx| {
-        let change = hub.begin_level_change(0, [100.5, 49.0, 0.5], 90.0, None, 0, ctx);
-        hub.send_commands(0, hub.commands_packet(hub.guests[0].permission));
-        hub.finish_level_change(0, change, false, ctx);
+    with_input_context_in(overworld(&hub.hub), |ctx| {
+        let change =
+            hub.hub
+                .begin_level_change(0, [100.5, 49.0, 0.5], 90.0, None, 0, ctx, &mut hub.slab);
+        hub.hub.send_commands(
+            0,
+            hub.hub
+                .commands_packet(mode_of(&hub.hub, &hub.slab, 0).permission),
+        );
+        hub.hub
+            .finish_level_change(0, change, false, ctx, &mut hub.slab);
     });
     assert_eq!(
         baseline(&hub),
@@ -310,14 +357,21 @@ fn the_baseline_is_where_the_player_joined() {
         g.last_reported = ([9.0; 3], [9.0; 2]);
     });
     let conn = hub.guests[0].conn;
-    with_input_context(|ctx| {
-        if let Some(i) = hub.begin_player_join(conn, ctx) {
-            hub.send_commands(i, hub.commands_packet(hub.guests[i].permission));
-            hub.finish_player_join(i, ctx);
+    with_input_context_in(overworld(&hub.hub), |ctx| {
+        if let Some(i) = hub.hub.begin_player_join(conn, ctx, &mut hub.slab) {
+            hub.hub.send_commands(
+                i,
+                hub.hub
+                    .commands_packet(mode_of(&hub.hub, &hub.slab, i).permission),
+            );
+            hub.hub.finish_player_join(i, ctx, &mut hub.slab);
         }
     });
-    let g = &hub.guests[0];
-    assert_eq!(g.last_reported, (g.position, [g.yaw, g.pitch]));
+    let body = view_of(&hub.hub, &hub.slab, 0);
+    assert_eq!(
+        hub.guests[0].last_reported,
+        (body.body.position(), [body.yaw, body.pitch])
+    );
 }
 
 #[test]
@@ -331,7 +385,7 @@ fn a_report_is_the_baseline_before_the_listener_runs_and_a_veto_puts_it_back() {
         "the position given to the listener"
     );
     assert_eq!(
-        hub.guests[0].position,
+        hub.position(),
         [0.0, 64.0, 0.0],
         "the accepted one has not moved"
     );
@@ -347,7 +401,8 @@ fn a_report_is_the_baseline_before_the_listener_runs_and_a_veto_puts_it_back() {
 fn a_report_equal_to_the_baseline_fires_nothing_though_the_accepted_look_differs() {
     // A confirmation with yaw 90 is committed, and the baseline stays the teleport's destination.
     let mut hub = standing(true, vec![]);
-    hub.teleport_command(0, [10.5, 70.0, 10.5], [false; 3]);
+    hub.hub
+        .teleport_command(0, [10.5, 70.0, 10.5], [false; 3], &mut hub.slab);
     hub.ticks = 11;
     let confirmation = confirm(&hub, 90.0);
     push(&mut hub, vec![confirmation]);
@@ -365,7 +420,8 @@ fn a_report_equal_to_the_baseline_fires_nothing_though_the_accepted_look_differs
 fn a_report_that_differs_from_the_baseline_is_heard_from_the_baseline_not_the_accepted_look() {
     let mut hub = standing(true, vec![]);
     let conn = hub.guests[0].conn;
-    hub.teleport_command(0, [10.5, 70.0, 10.5], [false; 3]);
+    hub.hub
+        .teleport_command(0, [10.5, 70.0, 10.5], [false; 3], &mut hub.slab);
     hub.ticks = 11;
     let confirmation = confirm(&hub, 90.0);
     push(&mut hub, vec![confirmation]);
@@ -385,16 +441,13 @@ fn a_report_that_differs_from_the_baseline_is_heard_from_the_baseline_not_the_ac
 fn a_report_while_a_teleport_is_unconfirmed_is_not_heard_and_the_baseline_stays() {
     let mut hub = standing(true, vec![]);
     let conn = hub.guests[0].conn;
-    hub.teleport_command(0, [10.5, 70.0, 10.5], [false; 3]);
+    hub.hub
+        .teleport_command(0, [10.5, 70.0, 10.5], [false; 3], &mut hub.slab);
     hub.ticks = 11;
     push(&mut hub, vec![at(20.0), turned(45.0)]);
     assert!(moves(&drain(&mut hub)).is_empty());
     assert_eq!(baseline(&hub), ([10.5, 70.0, 10.5], [0.0, 0.0]));
-    assert_eq!(
-        hub.guests[0].position,
-        [10.5, 70.0, 10.5],
-        "nothing applied"
-    );
+    assert_eq!(hub.position(), [10.5, 70.0, 10.5], "nothing applied");
     // Confirmed: the first report after it is heard from the destination.
     hub.ticks = 12;
     let confirmation = confirm(&hub, 0.0);

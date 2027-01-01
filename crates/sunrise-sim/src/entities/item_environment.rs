@@ -3,6 +3,8 @@ use super::*;
 impl ItemEntity {
     pub fn environment_tick(
         &mut self,
+        pos: Vec3,
+        fire_ticks: &mut i32,
         mut world: &World,
         facts: &BlockFacts,
         items: &Items,
@@ -10,6 +12,8 @@ impl ItemEntity {
         can_be_hurt_by: &dyn Fn(&ItemStack, &str) -> bool,
     ) -> ItemEnvironmentTick {
         self.environment_tick_inner(
+            pos,
+            fire_ticks,
             &mut world,
             facts,
             items,
@@ -22,6 +26,8 @@ impl ItemEntity {
     /// As `environment_tick`, allowing the caller to decide each actual damage attempt.
     pub fn environment_tick_with_hook(
         &mut self,
+        pos: Vec3,
+        fire_ticks: &mut i32,
         mut world: &mut World,
         facts: &BlockFacts,
         items: &Items,
@@ -30,6 +36,8 @@ impl ItemEntity {
         mut invulnerable: impl FnMut(&mut World, &str) -> bool,
     ) -> ItemEnvironmentTick {
         self.environment_tick_inner(
+            pos,
+            fire_ticks,
             &mut world,
             facts,
             items,
@@ -39,12 +47,11 @@ impl ItemEntity {
             false,
         )
     }
-    /// As `environment_tick_with_hook`, but leaves `self.stack`'s built-in container
-    /// components intact when the item dies so the server can fire `ItemPart::item_destroyed`
-    /// with the original stack before spilling and discarding it (`ItemEntity.hurtServer` ->
-    /// `ItemStack.onDestroyed` -> `discard()`).
+    /// As `environment_tick_with_hook`, but keeps the stack's built-in container components when the item dies so the server can fire `ItemPart::item_destroyed` first.
     pub fn environment_tick_with_hook_deferring_spill(
         &mut self,
+        pos: Vec3,
+        fire_ticks: &mut i32,
         mut world: &mut World,
         facts: &BlockFacts,
         items: &Items,
@@ -53,6 +60,8 @@ impl ItemEntity {
         mut invulnerable: impl FnMut(&mut World, &str) -> bool,
     ) -> ItemEnvironmentTick {
         self.environment_tick_inner(
+            pos,
+            fire_ticks,
             &mut world,
             facts,
             items,
@@ -64,6 +73,8 @@ impl ItemEntity {
     }
     fn environment_tick_inner<W: std::ops::Deref<Target = World>>(
         &mut self,
+        pos: Vec3,
+        fire_ticks: &mut i32,
         world: &mut W,
         facts: &BlockFacts,
         items: &Items,
@@ -73,9 +84,9 @@ impl ItemEntity {
         defer_spill: bool,
     ) -> ItemEnvironmentTick {
         let at = world.block(
-            self.core.position.x.floor() as i32,
-            (self.core.position.y + 0.1).floor() as i32,
-            self.core.position.z.floor() as i32,
+            pos.x.floor() as i32,
+            (pos.y + 0.1).floor() as i32,
+            pos.z.floor() as i32,
         );
         let fluid = facts.get(at).fluid;
         let fire_immune = !can_be_hurt_by(&self.stack, "minecraft:in_fire");
@@ -103,29 +114,27 @@ impl ItemEntity {
             };
         }
         if fluid == Fluid::Water || fire_immune {
-            self.fire_ticks = 0;
+            *fire_ticks = 0;
         }
-        if self.fire_ticks > 0 {
-            if self.fire_ticks % 20 == 0
+        if *fire_ticks > 0 {
+            if *fire_ticks % 20 == 0
                 && fluid != Fluid::Lava
                 && can_be_hurt_by(&self.stack, "minecraft:on_fire")
                 && !invulnerable(world, "minecraft:on_fire")
             {
                 apply_damage(self, 1, "minecraft:on_fire");
             }
-            self.fire_ticks -= 1;
+            *fire_ticks -= 1;
         }
         let mut lava_hurt = false;
-        // LavaCauldronBlock.entityInside applies LAVA_IGNITE and then lavaHurt.
-        // A cauldron is not a lava fluid, and removed items get no block effects.
+        // LavaCauldronBlock.entityInside applies LAVA_IGNITE and then lavaHurt; removed items get no block effects.
         if self.health > 0 && !fire_immune {
             let contacts = usize::from(fluid == Fluid::Lava)
-                + lava_cauldron_contacts(world, registry, self.bounds());
+                + lava_cauldron_contacts(world, registry, self.bounds_at(pos));
             if contacts > 0 {
-                self.fire_ticks = self.fire_ticks.max(300);
+                *fire_ticks = (*fire_ticks).max(300);
             }
-            // StepBasedCollector coalesces ignition, but keeps each block's
-            // runAfter(lavaHurt) callback. Stop once an item is destroyed.
+            // StepBasedCollector coalesces ignition but keeps each block's lavaHurt; stop once destroyed.
             for _ in 0..contacts {
                 if self.health <= 0 {
                     break;
@@ -138,21 +147,19 @@ impl ItemEntity {
                 }
             }
         }
-        let fire_damage = crate::motion::environment::fire_contact(world, registry, self.bounds());
+        let fire_damage =
+            crate::motion::environment::fire_contact(world, registry, self.bounds_at(pos));
         if self.health > 0 && fire_damage > 0.0 && !fire_immune {
-            self.fire_ticks = self.fire_ticks.max(160);
+            *fire_ticks = (*fire_ticks).max(160);
             if can_be_hurt_by(&self.stack, "minecraft:in_fire")
                 && !invulnerable(world, "minecraft:in_fire")
             {
                 apply_damage(self, fire_damage as i32, "minecraft:in_fire");
             }
         }
-        // CactusBlock.entityInside: `entity.hurt(cactus, 1.0)`. An item has no
-        // hurt cooldown, so it loses 1 health every tick it touches a cactus
-        // (5 health: gone in 5 ticks). Fire resistance does not help;
-        // `ItemStack.canBeHurtBy` only skips it for a damage_resistant stack.
+        // CactusBlock.entityInside: an item has no hurt cooldown, so it loses 1 health every tick it touches a cactus.
         if self.health > 0
-            && crate::motion::environment::cactus_contact(world, registry, self.bounds())
+            && crate::motion::environment::cactus_contact(world, registry, self.bounds_at(pos))
             && can_be_hurt_by(&self.stack, "minecraft:cactus")
             && !invulnerable(world, "minecraft:cactus")
         {

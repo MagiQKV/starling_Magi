@@ -85,12 +85,21 @@ fires no `block_drops` event; `destroy_block` with `collect` does all of that. T
 from the table's random sequence or the level random, as vanilla's does, so it takes a
 `ServerHost` and moves later draws.
 
-`LevelRef::roll_loot(host, table, origin, tool, entity)` is `LootTable.getRandomItems`: one roll
+`LevelRef::roll_loot(host, table, origin, tool, entity, luck)` is `LootTable.getRandomItems`: one roll
 of any loot table, the world's data packs merged, handed back instead of dropped, for a sieve or a
 machine that turns an input into a table's roll. The context is the one `/loot … fish <table>
 <pos> <tool>` gives: `origin`, `tool` for `match_tool` and enchantment bonuses, and `entity` as
 `this`. The stacks come split to their stack sizes. It draws as `block_drops` does and fires no
 `loot_drops` event. None for a table that isn't there.
+
+`luck` is `LootParams.Builder.withLuck`, read by the table as `LootContext.getLuck`, as a fishing
+catch carries it (the rod's Luck of the Sea plus the angler's luck attribute). A pool rolls
+`rolls + floor(bonus_rolls * luck)` times, and an entry weighs `max(floor(weight + quality *
+luck), 0)`; an entry that weighs 0 is out of the pick, and one that is left alone is taken
+without a draw. `luck` may be negative, and `0.0` is a roll with no luck. NaN reads as `0.0`,
+any other value is held to -1024 through 1024 (the `minecraft:luck` attribute's range), and luck
+adds at most 4096 rolls to a pool. A mod that wants the player's luck reads the `minecraft:luck`
+attribute and passes it.
 
 `fluid_shape(host, pos)` is `FluidState.getShape`: no box for no fluid, else one block-local box
 up to the fluid's height, a full block under the same fluid. `has_collisions(host, aabb)` asks

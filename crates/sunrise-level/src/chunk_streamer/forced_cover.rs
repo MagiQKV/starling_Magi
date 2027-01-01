@@ -1,17 +1,16 @@
 //! The chunks a `/forceload` or a native mod's ticket holds, as `Ranges` reads them, and their
 //! distance map.
 use super::{FORCED_FEATURES_RING, FORCED_FULL_RING, FORCED_TERRAIN_RING, Ranges};
-use crate::fast_hash::FxHashMap;
-use std::collections::HashSet;
+use crate::fast_hash::{FxHashMap, FxHashSet};
 
 /// The combined `ChunkState::forced` set as the Chebyshev distance from each column within
 /// `REACH` of one to the nearest: `Ranges::in_main_range` answers by one lookup instead of going
 /// through every forced chunk (it is asked for every column, several times a tick). Past `MOST`
 /// forced chunks, and for a reach past `REACH`, their tiles answer.
 pub(super) struct ForcedCover {
-    forced: HashSet<(i32, i32)>,
+    forced: FxHashSet<(i32, i32)>, // LOOKUP
     /// None past `MOST`.
-    near: Option<FxHashMap<(i32, i32), u8>>,
+    near: Option<FxHashMap<(i32, i32), u8>>, // LOOKUP
     tiles: Tiles,
 }
 impl ForcedCover {
@@ -21,15 +20,16 @@ impl ForcedCover {
     /// `(2 * REACH + 1)^2` entries a forced chunk): the tiles answer.
     const MOST: usize = 4096;
     /// Whether this cover already reflects `forced`.
-    pub(super) fn matches(&self, forced: &HashSet<(i32, i32)>) -> bool {
+    pub(super) fn matches(&self, forced: &FxHashSet<(i32, i32)>) -> bool {
         self.forced == *forced
     }
-    pub(super) fn refresh(cover: &mut Option<Self>, forced: &HashSet<(i32, i32)>) {
+    pub(super) fn refresh(cover: &mut Option<Self>, forced: &FxHashSet<(i32, i32)>) {
         if cover.as_ref().is_some_and(|c| c.forced == *forced) {
             return;
         }
         let near = (forced.len() <= Self::MOST).then(|| {
-            let mut near = FxHashMap::default();
+            let mut near = FxHashMap::default(); // LOOKUP
+            // ORDER-FREE: each entry keeps the minimum distance, whatever the order
             for &(fx, fz) in forced.iter() {
                 for dx in -Self::REACH..=Self::REACH {
                     for dz in -Self::REACH..=Self::REACH {
@@ -45,7 +45,7 @@ impl ForcedCover {
         *cover = Some(Self {
             forced: forced.clone(),
             near,
-            tiles: Tiles::new(forced.iter()),
+            tiles: Tiles::new(forced.iter()), // ORDER-FREE: bit-or per chunk, order-independent
         });
     }
     /// Whether a forced chunk lies within `reach` of `(x, z)` (Chebyshev).
@@ -66,7 +66,7 @@ impl ForcedCover {
 struct Tiles(FxHashMap<(i32, i32), u64>);
 impl Tiles {
     fn new<'a>(chunks: impl Iterator<Item = &'a (i32, i32)>) -> Self {
-        let mut tiles = FxHashMap::default();
+        let mut tiles = FxHashMap::default(); // LOOKUP
         for &(x, z) in chunks {
             *tiles.entry((x >> 3, z >> 3)).or_insert(0) |= 1u64 << ((z & 7) * 8 + (x & 7));
         }
@@ -145,7 +145,7 @@ impl Ranges<'_> {
 mod tests {
     use super::*;
 
-    fn chunks(seed: &mut u64, n: usize, spread: i32) -> HashSet<(i32, i32)> {
+    fn chunks(seed: &mut u64, n: usize, spread: i32) -> FxHashSet<(i32, i32)> {
         let mut next = |m: i32| {
             *seed ^= *seed << 13;
             *seed ^= *seed >> 7;
@@ -206,9 +206,10 @@ mod tests {
     /// Too many forced chunks for a map: none is made, and the tiles answer.
     #[test]
     fn past_the_most_no_map_is_made() {
-        let forced: HashSet<(i32, i32)> = (0..=ForcedCover::MOST as i32).map(|x| (x, 0)).collect();
+        let forced: FxHashSet<(i32, i32)> =
+            (0..=ForcedCover::MOST as i32).map(|x| (x, 0)).collect();
         let mut cover = None;
-        ForcedCover::refresh(&mut cover, &HashSet::from([(0, 0)]));
+        ForcedCover::refresh(&mut cover, &[(0, 0)].into_iter().collect::<FxHashSet<_>>());
         assert!(cover.as_ref().is_some_and(|c| c.near.is_some()));
         ForcedCover::refresh(&mut cover, &forced);
         let made = cover
@@ -219,14 +220,14 @@ mod tests {
     }
 
     /// Forced chunks in a disc, in clusters and scattered: `n` of them (the clusters a few more).
-    fn sets(seed: &mut u64, n: usize) -> [HashSet<(i32, i32)>; 3] {
+    fn sets(seed: &mut u64, n: usize) -> [FxHashSet<(i32, i32)>; 3] {
         let r = (n as f64 / std::f64::consts::PI).sqrt().ceil() as i32;
-        let disc: HashSet<_> = (-r..=r)
+        let disc: FxHashSet<_> = (-r..=r)
             .flat_map(|z| (-r..=r).map(move |x| (x, z)))
             .filter(|&(x, z)| x * x + z * z <= r * r)
             .take(n)
             .collect();
-        let mut clusters = HashSet::new();
+        let mut clusters = FxHashSet::default(); // LOOKUP
         while clusters.len() < n {
             let (cx, cz) = chunks(seed, 1, 400).into_iter().next().unwrap();
             clusters.extend(
@@ -236,7 +237,7 @@ mod tests {
             );
         }
         let spread = (n as f64).sqrt() as i32 * 6;
-        let mut scattered = HashSet::new();
+        let mut scattered = FxHashSet::default();
         while scattered.len() < n {
             scattered.extend(chunks(seed, n - scattered.len(), spread));
         }
@@ -283,7 +284,7 @@ mod tests {
                         .iter()
                         .min_by_key(|&&(fx, fz)| (x - fx).abs().max((z - fz).abs()))
                         .unwrap();
-                    let nearest = HashSet::from([nearest]);
+                    let nearest = [nearest].into_iter().collect::<FxHashSet<_>>();
                     let scan = Ranges {
                         forced: &nearest,
                         ..ranges(None)

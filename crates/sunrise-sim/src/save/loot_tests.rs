@@ -585,7 +585,7 @@ fn a_loot_table_that_is_not_an_identifier_is_dropped_with_its_seed() {
     let Tag::Compound(root) = &mut encoded.tag else {
         panic!("chunk root");
     };
-    let Some(Tag::List(entities)) = root.get_mut(&"block_entities".into()) else {
+    let Some(Tag::List(entities)) = root.get_str_mut("block_entities") else {
         panic!("no block entities");
     };
     let Tag::Compound(chest) = &mut entities[0] else {

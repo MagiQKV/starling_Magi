@@ -122,54 +122,58 @@ fn panicking_config_hooks_keep_live_writes_and_do_not_stop_later_listeners() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let _ = take_hook_panics();
-            let config_dir = game.config_root.clone();
-            let reload = mod_api::__private::setting_key_by_name("fault", "reload").unwrap();
-            let unload = mod_api::__private::setting_key_by_name("fault", "unload").unwrap();
-            for (text, expected) in [("first", true), ("second", false)] {
-                assert_eq!(
-                    game.set_setting(reload, SettingValue::Toggle(false)),
-                    Ok(!expected)
-                );
-                assert_eq!(
-                    game.set_setting(unload, SettingValue::Toggle(false)),
-                    Ok(!expected)
-                );
-                game.native_configs_server_start(Path::new("test-world"), false);
-                fs::write(config_dir.join("fault-reload.toml"), text).unwrap();
-                fs::write(config_dir.join("later-server.toml"), text).unwrap();
-                game.native_configs.reset_poll_deadline_for_test();
-                game.native_configs_poll();
-                game.native_configs_server_stop();
-                for (name, key) in [("reload", reload), ("unload", unload)] {
-                    assert_eq!(game.setting(key), Ok(SettingValue::Toggle(expected)));
+            game.with_turn(|game, lp| {
+                let _ = take_hook_panics();
+                let config_dir = game.config_root.clone();
+                let reload = mod_api::__private::setting_key_by_name("fault", "reload").unwrap();
+                let unload = mod_api::__private::setting_key_by_name("fault", "unload").unwrap();
+                for (text, expected) in [("first", true), ("second", false)] {
                     assert_eq!(
-                        fs::read_to_string(game.native_settings_root().join("fault").join(name))
-                            .unwrap(),
-                        expected.to_string()
+                        game.set_setting(lp, reload, SettingValue::Toggle(false)),
+                        Ok(!expected)
                     );
+                    assert_eq!(
+                        game.set_setting(lp, unload, SettingValue::Toggle(false)),
+                        Ok(!expected)
+                    );
+                    game.native_configs_server_start(lp, Path::new("test-world"), false);
+                    fs::write(config_dir.join("fault-reload.toml"), text).unwrap();
+                    fs::write(config_dir.join("later-server.toml"), text).unwrap();
+                    game.native_configs.reset_poll_deadline_for_test();
+                    game.native_configs_poll(lp);
+                    game.native_configs_server_stop(lp);
+                    for (name, key) in [("reload", reload), ("unload", unload)] {
+                        assert_eq!(game.setting(key), Ok(SettingValue::Toggle(expected)));
+                        assert_eq!(
+                            fs::read_to_string(
+                                game.native_settings_root().join("fault").join(name)
+                            )
+                            .unwrap(),
+                            expected.to_string()
+                        );
+                    }
                 }
-            }
-            assert_eq!(
-                *observed.lock().unwrap(),
-                ["reload", "unload", "reload", "unload"]
-            );
-            assert_eq!(
-                changed.lock().unwrap().as_slice(),
-                [
-                    ("reload".to_owned(), SettingValue::Toggle(true)),
-                    ("unload".to_owned(), SettingValue::Toggle(true)),
-                    ("reload".to_owned(), SettingValue::Toggle(false)),
-                    ("unload".to_owned(), SettingValue::Toggle(false)),
-                ]
-            );
-            let notices = take_hook_panics();
-            assert_eq!(notices.len(), 2);
-            assert!(notices.iter().all(|notice| notice.mod_id == "fault"));
-            assert_eq!(
-                notices.iter().map(|notice| notice.hook).collect::<Vec<_>>(),
-                ["config_reloading", "config_unloading"]
-            );
+                assert_eq!(
+                    *observed.lock().unwrap(),
+                    ["reload", "unload", "reload", "unload"]
+                );
+                assert_eq!(
+                    changed.lock().unwrap().as_slice(),
+                    [
+                        ("reload".to_owned(), SettingValue::Toggle(true)),
+                        ("unload".to_owned(), SettingValue::Toggle(true)),
+                        ("reload".to_owned(), SettingValue::Toggle(false)),
+                        ("unload".to_owned(), SettingValue::Toggle(false)),
+                    ]
+                );
+                let notices = take_hook_panics();
+                assert_eq!(notices.len(), 2);
+                assert!(notices.iter().all(|notice| notice.mod_id == "fault"));
+                assert_eq!(
+                    notices.iter().map(|notice| notice.hook).collect::<Vec<_>>(),
+                    ["config_reloading", "config_unloading"]
+                );
+            });
         });
     });
 }
@@ -319,161 +323,163 @@ fn owner_bound_config_lifecycle_isolates_owners_refusals_and_panics() {
     mod_platform::testing::with_mods(mods, || {
         let _ = mod_api::__private::take_hook_panics();
         with_game(|game| {
-            game.config_root = config_dir.clone().into();
+            game.with_turn(|game, lp| {
+                game.config_root = config_dir.clone().into();
 
-            // World 1: loads in declaration order; world override wins without writing a base file.
-            game.native_configs_server_start(&world_one.0, false);
-            assert!(!alpha_second_base.exists());
-            assert_eq!(
-                std::mem::take(&mut *trace.lock().unwrap()),
-                [
-                    (
-                        "alpha-first",
-                        Moment::Loading,
-                        alpha_first_path.clone(),
-                        "alpha = 1\n".into(),
-                    ),
-                    (
-                        "alpha-second",
-                        Moment::Loading,
-                        override_path.clone(),
-                        "second = override\n".into(),
-                    ),
-                    (
-                        "beta",
-                        Moment::Loading,
-                        beta_path.clone(),
-                        "beta = 1\n".into(),
-                    ),
-                ]
-            );
+                // World 1: loads in declaration order; world override wins without writing a base file.
+                game.native_configs_server_start(lp, &world_one.0, false);
+                assert!(!alpha_second_base.exists());
+                assert_eq!(
+                    std::mem::take(&mut *trace.lock().unwrap()),
+                    [
+                        (
+                            "alpha-first",
+                            Moment::Loading,
+                            alpha_first_path.clone(),
+                            "alpha = 1\n".into(),
+                        ),
+                        (
+                            "alpha-second",
+                            Moment::Loading,
+                            override_path.clone(),
+                            "second = override\n".into(),
+                        ),
+                        (
+                            "beta",
+                            Moment::Loading,
+                            beta_path.clone(),
+                            "beta = 1\n".into(),
+                        ),
+                    ]
+                );
 
-            // Consecutive edits whose listener returns Err must keep delivering only to that owner.
-            for text in ["alpha = 2\n", "alpha = 3\n"] {
-                fs::write(&alpha_first_path, text).unwrap();
+                // Consecutive edits whose listener returns Err must keep delivering only to that owner.
+                for text in ["alpha = 2\n", "alpha = 3\n"] {
+                    fs::write(&alpha_first_path, text).unwrap();
+                    game.native_configs.reset_poll_deadline_for_test();
+                    game.native_configs_poll(lp);
+                    assert_eq!(
+                        std::mem::take(&mut *trace.lock().unwrap()),
+                        [(
+                            "alpha-first",
+                            Moment::Reloading,
+                            alpha_first_path.clone(),
+                            text.into(),
+                        )]
+                    );
+                }
+                assert!(mod_api::__private::take_hook_panics().is_empty());
+
+                // Editing the world override notifies only its owning registration with the override path.
+                fs::write(&override_path, "second = override2\n").unwrap();
                 game.native_configs.reset_poll_deadline_for_test();
-                game.native_configs_poll();
+                game.native_configs_poll(lp);
+                assert_eq!(
+                    std::mem::take(&mut *trace.lock().unwrap()),
+                    [(
+                        "alpha-second",
+                        Moment::Reloading,
+                        override_path.clone(),
+                        "second = override2\n".into(),
+                    )]
+                );
+
+                // A real panic records a notice naming that mod and disables only that registration.
+                fs::write(&beta_path, "beta = 2\n").unwrap();
+                game.native_configs.reset_poll_deadline_for_test();
+                game.native_configs_poll(lp);
+                assert_eq!(
+                    std::mem::take(&mut *trace.lock().unwrap()),
+                    [(
+                        "beta",
+                        Moment::Reloading,
+                        beta_path.clone(),
+                        "beta = 2\n".into(),
+                    )]
+                );
+                let notices = mod_api::__private::take_hook_panics();
+                assert!(
+                    notices.iter().any(|notice| {
+                        notice.mod_id == "beta" && notice.hook == "config_reloading"
+                    }),
+                    "missing panic notice for beta: {notices:?}"
+                );
+
+                // Further edits still reach alpha-first while poisoned beta stays silent.
+                fs::write(&beta_path, "beta = 3\n").unwrap();
+                fs::write(&alpha_first_path, "alpha = 4\n").unwrap();
+                game.native_configs.reset_poll_deadline_for_test();
+                game.native_configs_poll(lp);
                 assert_eq!(
                     std::mem::take(&mut *trace.lock().unwrap()),
                     [(
                         "alpha-first",
                         Moment::Reloading,
                         alpha_first_path.clone(),
-                        text.into(),
+                        "alpha = 4\n".into(),
                     )]
                 );
-            }
-            assert!(mod_api::__private::take_hook_panics().is_empty());
+                assert!(mod_api::__private::take_hook_panics().is_empty());
 
-            // Editing the world override notifies only its owning registration with the override path.
-            fs::write(&override_path, "second = override2\n").unwrap();
-            game.native_configs.reset_poll_deadline_for_test();
-            game.native_configs_poll();
-            assert_eq!(
-                std::mem::take(&mut *trace.lock().unwrap()),
-                [(
-                    "alpha-second",
-                    Moment::Reloading,
-                    override_path.clone(),
-                    "second = override2\n".into(),
-                )]
-            );
+                // Unload reaches only live registrations in order.
+                game.native_configs_server_stop(lp);
+                assert_eq!(
+                    std::mem::take(&mut *trace.lock().unwrap()),
+                    [
+                        (
+                            "alpha-first",
+                            Moment::Unloading,
+                            alpha_first_path.clone(),
+                            "alpha = 4\n".into(),
+                        ),
+                        (
+                            "alpha-second",
+                            Moment::Unloading,
+                            override_path.clone(),
+                            "second = override2\n".into(),
+                        ),
+                    ]
+                );
 
-            // A real panic records a notice naming that mod and disables only that registration.
-            fs::write(&beta_path, "beta = 2\n").unwrap();
-            game.native_configs.reset_poll_deadline_for_test();
-            game.native_configs_poll();
-            assert_eq!(
-                std::mem::take(&mut *trace.lock().unwrap()),
-                [(
-                    "beta",
-                    Moment::Reloading,
-                    beta_path.clone(),
-                    "beta = 2\n".into(),
-                )]
-            );
-            let notices = mod_api::__private::take_hook_panics();
-            assert!(
-                notices
-                    .iter()
-                    .any(|notice| { notice.mod_id == "beta" && notice.hook == "config_reloading" }),
-                "missing panic notice for beta: {notices:?}"
-            );
-
-            // Further edits still reach alpha-first while poisoned beta stays silent.
-            fs::write(&beta_path, "beta = 3\n").unwrap();
-            fs::write(&alpha_first_path, "alpha = 4\n").unwrap();
-            game.native_configs.reset_poll_deadline_for_test();
-            game.native_configs_poll();
-            assert_eq!(
-                std::mem::take(&mut *trace.lock().unwrap()),
-                [(
-                    "alpha-first",
-                    Moment::Reloading,
-                    alpha_first_path.clone(),
-                    "alpha = 4\n".into(),
-                )]
-            );
-            assert!(mod_api::__private::take_hook_panics().is_empty());
-
-            // Unload reaches only live registrations in order.
-            game.native_configs_server_stop();
-            assert_eq!(
-                std::mem::take(&mut *trace.lock().unwrap()),
-                [
-                    (
-                        "alpha-first",
-                        Moment::Unloading,
-                        alpha_first_path.clone(),
-                        "alpha = 4\n".into(),
-                    ),
-                    (
-                        "alpha-second",
-                        Moment::Unloading,
-                        override_path.clone(),
-                        "second = override2\n".into(),
-                    ),
-                ]
-            );
-
-            // World 2 has no override: alpha-second creates its base default, while poisoned beta
-            // remains disabled across worlds.
-            game.native_configs_server_start(&world_two.0, false);
-            assert_eq!(
-                std::mem::take(&mut *trace.lock().unwrap()),
-                [
-                    (
-                        "alpha-first",
-                        Moment::Loading,
-                        alpha_first_path.clone(),
-                        "alpha = 4\n".into(),
-                    ),
-                    (
-                        "alpha-second",
-                        Moment::Loading,
-                        alpha_second_base.clone(),
-                        "second = 1\n".into(),
-                    ),
-                ]
-            );
-            game.native_configs_server_stop();
-            assert_eq!(
-                std::mem::take(&mut *trace.lock().unwrap()),
-                [
-                    (
-                        "alpha-first",
-                        Moment::Unloading,
-                        alpha_first_path.clone(),
-                        "alpha = 4\n".into(),
-                    ),
-                    (
-                        "alpha-second",
-                        Moment::Unloading,
-                        alpha_second_base.clone(),
-                        "second = 1\n".into(),
-                    ),
-                ]
-            );
+                // World 2 has no override: alpha-second creates its base default, while poisoned beta
+                // remains disabled across worlds.
+                game.native_configs_server_start(lp, &world_two.0, false);
+                assert_eq!(
+                    std::mem::take(&mut *trace.lock().unwrap()),
+                    [
+                        (
+                            "alpha-first",
+                            Moment::Loading,
+                            alpha_first_path.clone(),
+                            "alpha = 4\n".into(),
+                        ),
+                        (
+                            "alpha-second",
+                            Moment::Loading,
+                            alpha_second_base.clone(),
+                            "second = 1\n".into(),
+                        ),
+                    ]
+                );
+                game.native_configs_server_stop(lp);
+                assert_eq!(
+                    std::mem::take(&mut *trace.lock().unwrap()),
+                    [
+                        (
+                            "alpha-first",
+                            Moment::Unloading,
+                            alpha_first_path.clone(),
+                            "alpha = 4\n".into(),
+                        ),
+                        (
+                            "alpha-second",
+                            Moment::Unloading,
+                            alpha_second_base.clone(),
+                            "second = 1\n".into(),
+                        ),
+                    ]
+                );
+            });
         });
     });
 }

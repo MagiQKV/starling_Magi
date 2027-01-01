@@ -13,57 +13,59 @@ use sunrise_world::particle_type::ParticleType as PersistentType;
 #[ignore = "daily"]
 fn an_ambient_block_or_item_particle_needs_a_name_of_the_level() {
     with_client_game(|game| {
-        let item = |id: &str| {
-            ParticleOptions::Item(Tag::compound([
-                ("id", Tag::String(id.into())),
-                ("count", Tag::Int(1)),
-            ]))
-        };
-        let block = |name: &str| {
-            ParticleOptions::Block(
-                PersistentType::Block,
-                BlockState {
-                    name: name.to_owned(),
-                    properties: Default::default(),
-                },
-            )
-        };
-        // At the camera, at `ParticleStatus.ALL`: the minimal setting admits none here.
-        let at = game.client.particles.0.camera;
-        game.client.settings.particles = 0;
-        game.client.particles.0.particle_level = 0;
-        game.client.particles.0.requested = Some(Vec::new());
-        game.emit_model_ambient(&item("minecraft:apple"), at);
-        game.emit_model_ambient(&block("minecraft:stone"), at);
-        let drawn: Vec<_> = game
-            .client
-            .particles
-            .0
-            .requested
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|(options, ..)| options.ty)
-            .collect();
-        assert_eq!(drawn, [ParticleType::Item, ParticleType::Block]);
-        game.client.particles.0.requested = Some(Vec::new());
-        for unknown in [
-            item("test:no_such_item"),
-            item("minecraft:air"),
-            block("test:no_such_block"),
-        ] {
-            game.emit_model_ambient(&unknown, at);
-        }
-        assert!(
-            game.client
+        game.with_here(|game, lp| {
+            let item = |id: &str| {
+                ParticleOptions::Item(Tag::compound([
+                    ("id", Tag::String(id.into())),
+                    ("count", Tag::Int(1)),
+                ]))
+            };
+            let block = |name: &str| {
+                ParticleOptions::Block(
+                    PersistentType::Block,
+                    BlockState {
+                        name: name.to_owned(),
+                        properties: Default::default(),
+                    },
+                )
+            };
+            // At the camera, at `ParticleStatus.ALL`: the minimal setting admits none here.
+            let at = game.client.particles.0.camera;
+            game.client.settings.particles = 0;
+            game.client.particles.0.particle_level = 0;
+            game.client.particles.0.requested = Some(Vec::new());
+            game.emit_model_ambient(lp, &item("minecraft:apple"), at);
+            game.emit_model_ambient(lp, &block("minecraft:stone"), at);
+            let drawn: Vec<_> = game
+                .client
                 .particles
                 .0
                 .requested
                 .as_ref()
                 .unwrap()
-                .is_empty(),
-            "an unknown block or item draws nothing: {:?}",
-            game.client.particles.0.requested.as_ref().unwrap(),
-        );
+                .iter()
+                .map(|(options, ..)| options.ty)
+                .collect();
+            assert_eq!(drawn, [ParticleType::Item, ParticleType::Block]);
+            game.client.particles.0.requested = Some(Vec::new());
+            for unknown in [
+                item("test:no_such_item"),
+                item("minecraft:air"),
+                block("test:no_such_block"),
+            ] {
+                game.emit_model_ambient(lp, &unknown, at);
+            }
+            assert!(
+                game.client
+                    .particles
+                    .0
+                    .requested
+                    .as_ref()
+                    .unwrap()
+                    .is_empty(),
+                "an unknown block or item draws nothing: {:?}",
+                game.client.particles.0.requested.as_ref().unwrap(),
+            );
+        });
     });
 }

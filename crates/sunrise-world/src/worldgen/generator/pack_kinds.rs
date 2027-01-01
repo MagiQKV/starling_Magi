@@ -68,7 +68,7 @@ fn placed(
         biome: "minecraft:plains".into(),
     });
     let decoration = Decoration::new(data, &plains).unwrap().expect("decoration");
-    let mut world = PieceWorld(BTreeMap::new());
+    let mut world = PieceWorld(BTreeMap::new()); // LOOKUP
     let mut random = LegacyRandom::new(5);
     let done = decoration
         .place_piece_feature(&mut world, &mut random, feature, [3, 70, 4])

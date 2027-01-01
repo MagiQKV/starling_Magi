@@ -1,5 +1,5 @@
-//! `/time` addresses the clock the End runs on: the one `World.end_clock`
-//! ticks and `world_clocks.dat` saves (`ServerClockManager.getInstance`).
+//! `/time` addresses the clock the End runs on: the one `WorldClocks` ticks
+//! and `world_clocks.dat` saves (`ServerClockManager.getInstance`).
 use crate::game::load_resources;
 use crate::settings::Settings;
 use {
@@ -41,10 +41,12 @@ pub(crate) fn game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    game.set_allow_commands(true);
-    // The player stands in the End, so `/time` without `of` names its clock.
-    game.dim = Dim::End;
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        // The player stands in the End, so `/time` without `of` names its clock.
+        game.adopt_level_dim(lp, Dim::End).unwrap();
+    });
     game
 }
 

@@ -1,9 +1,47 @@
 use serde_json::{Map, Value, json};
+use sunrise_core::identifier::Identifier;
 use sunrise_world::{
     item_defaults, loot,
+    loot::{
+        bind::{GenerationSources, LootRegistry},
+        kinds::RegistryKind,
+    },
     native_load_context::{DataLoadOrigin, LoadContext, LoadInputs},
     native_load_hooks::{self, NativeLoadHooks},
+    rows::{RegistryRows, RowRegistry},
 };
+
+struct NoSources;
+
+impl RegistryRows for NoSources {
+    fn row(&self, _: RowRegistry, _: &Identifier) -> Option<u32> {
+        None
+    }
+    fn has_tag(&self, _: RowRegistry, _: &Identifier, _: u32) -> bool {
+        false
+    }
+}
+
+impl GenerationSources for NoSources {
+    fn rows(&self) -> &dyn RegistryRows {
+        self
+    }
+    fn has_entry(&self, _: RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+    fn has_tag(&self, _: RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+    fn has_row_tag(&self, _: RowRegistry, _: &Identifier) -> bool {
+        false
+    }
+    fn has_param_set(&self, _: &Identifier) -> bool {
+        false
+    }
+    fn registered(&self) -> Option<&dyn LootRegistry> {
+        None
+    }
+}
 
 #[test]
 fn load_hooks_are_noops_before_install_and_use_first_callbacks_after() {
@@ -41,6 +79,7 @@ fn load_hooks_are_noops_before_install_and_use_first_callbacks_after() {
             assert_eq!(context.origin(), DataLoadOrigin::ClientPreload);
             components.insert("item".into(), Value::String(item.into()));
         },
+        loot_registry: || None,
     };
     assert!(native_load_hooks::install(hooks()).is_ok());
     assert!(
@@ -49,6 +88,7 @@ fn load_hooks_are_noops_before_install_and_use_first_callbacks_after() {
             loot_ability: |_, _, _, _| {},
             loot_table_load: |_, _, table| *table = json!("second"),
             modify_default_components: |_, _, components| components.clear(),
+            loot_registry: || None,
         })
         .is_err()
     );
@@ -73,13 +113,22 @@ fn load_hooks_are_noops_before_install_and_use_first_callbacks_after() {
     assert_eq!(raw["minecraft:test"], json!({"markers":[]}));
     let damage = sunrise_world::damage_source::Catalog::default();
     let load_server = || {
-        loot::LootData::load_with_damage(
+        loot::LootData::load_candidate_with_damage(
             &root,
             &loot::PackOverlay::NONE,
             item_data.defaults(),
             &damage,
             &[],
-            Some(&server_context),
+        )
+        .and_then(|candidate| candidate.prepare(Some(&server_context), |_| {}, &NoSources))
+    };
+    let load_plain = || {
+        loot::LootData::load(
+            &root,
+            &loot::PackOverlay::NONE,
+            item_data.defaults(),
+            |_| {},
+            &NoSources,
         )
     };
     for _ in 0..2 {
@@ -93,13 +142,12 @@ fn load_hooks_are_noops_before_install_and_use_first_callbacks_after() {
     // A malformed native replacement refuses the whole candidate, not just
     // the bad field, and leaves the previously usable table snapshot intact.
     std::fs::write(dir.join("malformed.json"), r#"{"markers":["original"]}"#).unwrap();
-    let server =
-        loot::LootData::load(&root, &loot::PackOverlay::NONE, item_data.defaults()).unwrap();
+    let server = load_plain().unwrap();
     let error = load_server().err().unwrap().to_string();
     assert!(
-        error.contains("native loot_table minecraft:malformed")
-            && error.contains("pools[0].entries[0].items")
-            && error.contains("no values"),
+        error.contains(
+            "loot table minecraft:malformed.pools[0].entries[0].items: expected a holder set (id, #tag or list of ids), found an object"
+        ),
         "{error}"
     );
     assert_eq!(
@@ -110,14 +158,12 @@ fn load_hooks_are_noops_before_install_and_use_first_callbacks_after() {
     assert_eq!(raw["minecraft:test"], json!({"markers":[]}));
     std::fs::remove_file(dir.join("malformed.json")).unwrap();
     std::fs::write(dir.join("bad_codec.json"), r#"{"markers":[]}"#).unwrap();
-    let server =
-        loot::LootData::load(&root, &loot::PackOverlay::NONE, item_data.defaults()).unwrap();
+    let server = load_plain().unwrap();
     let error = load_server().err().unwrap().to_string();
     assert!(
-        error.contains("loot_table minecraft:bad_codec")
-            && error.contains("[data/minecraft/loot_table/bad_codec.json]")
-            && error.contains("$.modifier")
-            && error.contains("missing:codec"),
+        error.contains(
+            "loot table minecraft:bad_codec.modifier.type: unknown loot function type `missing:codec`"
+        ),
         "{error}"
     );
     assert_eq!(

@@ -29,8 +29,12 @@ impl mod_api::Hooks for BookMod {
         });
     }
 }
-pub fn receive(game: &mut crate::game::ClientGame<'_>, message: Message) {
-    game.remote_book_settings(&settings_codec::encode(&message).unwrap());
+pub fn receive(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+    message: Message,
+) {
+    game.remote_book_settings(lp, &settings_codec::encode(&message).unwrap());
 }
 pub type BoundLayoutEdit = fn(&mut mod_api::MenuScreenLayout);
 

@@ -14,8 +14,8 @@ pub type Tracked = ((i32, i32, i32), u32, u32);
 impl crate::game::CommonGame<'_> {
     /// One above the highest block of column (x, z) that counts on heightmap `h`, or the bottom of
     /// the column (also where it is not loaded).
-    pub fn edit_height(&self, h: Heightmap, x: i32, z: i32) -> i32 {
-        self.world_column_height(&self.world, h, x, z)
+    pub fn edit_height(&self, lp: &crate::game::CommonTurn, h: Heightmap, x: i32, z: i32) -> i32 {
+        self.world_column_height(&lp.lv.world, h, x, z)
     }
 
     /// One above the highest block of column (x, z) in `world` that counts on heightmap `h`, or

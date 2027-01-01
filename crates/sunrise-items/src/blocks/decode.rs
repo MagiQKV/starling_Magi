@@ -7,12 +7,13 @@ use serde::{
 };
 use serde_json::{Value, value::RawValue};
 use std::{
-    collections::{HashMap, hash_map::Entry as MapEntry},
+    collections::hash_map::Entry as MapEntry,
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
     sync::Arc,
 };
+use sunrise_core::fast_hash::FxHashMap;
 
 // RawValue skips numeric range and depth checks. A non-allocating validation pass
 // keeps the original Value loader's JSON errors, even in overwritten/unused fields.
@@ -264,8 +265,8 @@ impl Hash for ShapeKey {
 }
 #[derive(Default)]
 pub(super) struct Shapes<'a> {
-    raw: HashMap<&'a str, usize>,
-    canonical: HashMap<ShapeKey, usize>,
+    raw: FxHashMap<&'a str, usize>,        // LOOKUP
+    canonical: FxHashMap<ShapeKey, usize>, // LOOKUP
     values: Vec<Arc<[[f64; 6]]>>,
 }
 impl<'a> Shapes<'a> {

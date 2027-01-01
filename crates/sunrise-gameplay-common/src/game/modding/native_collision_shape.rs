@@ -76,8 +76,8 @@ impl crate::game::CommonGame<'_> {
 
     /// The parts that answer this tick's collision queries, until the guard drops: none when no
     /// mod has a part that answers them, so the tick pays nothing.
-    pub fn collision_parts(&self) -> Option<InParts> {
-        enter_parts(&self.loop_context, self.dim.id())
+    pub fn collision_parts(&self, lp: &crate::game::CommonTurn) -> Option<InParts> {
+        enter_parts(&self.loop_context, lp.lv.dim().id())
     }
 }
 

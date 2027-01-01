@@ -60,20 +60,18 @@ impl PaintingVariants {
 fn overlaps(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
     (0..3).all(|i| a.0[i] < b.1[i] && b.0[i] < a.1[i])
 }
-/// `HangingEntity.canCoexist(true)` for an item frame.
+/// `HangingEntity.canCoexist(true)` for an item frame; `frames` and `paintings` are the other hanging entities.
 pub fn frame_coexists(f: &ItemFrame, frames: &[ItemFrame], paintings: &[Painting]) -> bool {
     !frames
         .iter()
-        .any(|o| o.id != f.id && o.facing == f.facing && overlaps(o.bounds(), f.bounds()))
+        .any(|o| o.facing == f.facing && overlaps(o.bounds(), f.bounds()))
         && !paintings
             .iter()
             .any(|o| o.step() == f.step() && overlaps(o.bounds(), f.bounds()))
 }
-/// `HangingEntity.canCoexist(false)` for a painting.
+/// `HangingEntity.canCoexist(false)` for a painting; `paintings` and `frames` are the other hanging entities.
 pub fn painting_coexists(p: &Painting, paintings: &[Painting], frames: &[ItemFrame]) -> bool {
-    !paintings
-        .iter()
-        .any(|o| o.id != p.id && overlaps(o.bounds(), p.bounds()))
+    !paintings.iter().any(|o| overlaps(o.bounds(), p.bounds()))
         && !frames
             .iter()
             .any(|o| o.step() == p.step() && overlaps(o.bounds(), p.bounds()))

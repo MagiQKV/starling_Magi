@@ -51,7 +51,7 @@ pub struct TreeBlocks {
     /// Block identity (index of the block name) per state.
     block: Vec<u32>,
     pub(crate) properties: Arc<StateProperties>,
-    defaults: BTreeMap<String, BlockStateId>,
+    defaults: BTreeMap<String, BlockStateId>, // LOOKUP
 }
 impl std::fmt::Debug for TreeBlocks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -221,7 +221,7 @@ impl TreeBlocks {
                 }
             }
         }
-        let mut names = BTreeMap::new();
+        let mut names = BTreeMap::new(); // LOOKUP
         let block = (0..registry.len())
             .map(|i| {
                 let name = &registry.state(BlockStateId(i as u32)).unwrap().name;

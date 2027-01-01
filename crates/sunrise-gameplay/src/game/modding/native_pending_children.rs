@@ -5,14 +5,18 @@
 
 use super::native_unspawned_mob;
 use mod_api::{
-    AttributeModifier, BabyEntitySpawnSlot, EquipmentSlot, Identifier, ItemStack,
+    AttributeModifier, BabyEntitySpawnSlot, EntityId, EquipmentSlot, Identifier, ItemStack,
     MobSplitChildList, PendingChildEditor, PendingChildWrite, PendingMobSpec, ServerHost,
     UnspawnedMob, UnspawnedMobError, UnspawnedMobRead, UnspawnedMobView, UnspawnedMobWrite,
 };
 use std::sync::Arc;
 use sunrise_core::geometry::Vec3;
 use sunrise_mod_runtime::attachments::Attachments;
-use sunrise_sim::mobs::{Mob, Species, finalize};
+use sunrise_sim::mobs::{Mob, MobSyncedWork, Species, finalize};
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase},
+    cold::ColdBase,
+};
 use sunrise_world::attributes::entity::Catalog;
 
 /// Offspring constraint enforced at construction and attachment boundaries.
@@ -41,6 +45,9 @@ impl ChildConstraint {
 /// residency commit under an entity ID belonging to the destination world.
 pub struct PendingMob {
     pub mob: Mob,
+    pub base: EntityBase,
+    pub cold: ColdBase,
+    pub synced: MobSyncedWork,
     /// The mob's UUID, kept off-table until publication at residency commit.
     pub uuid: Option<[i32; 4]>,
     /// All unpublished attachments (including populated constructor attachments, unbound).
@@ -62,7 +69,8 @@ impl UnspawnedMobRead for PendingMob {
 
     #[inline]
     fn position(&self) -> Result<[f64; 3], UnspawnedMobError> {
-        native_unspawned_mob::read_mob_position(&self.mob)
+        let p = self.base.position();
+        Ok([p.x, p.y, p.z])
     }
 
     #[inline]
@@ -87,7 +95,7 @@ impl UnspawnedMobRead for PendingMob {
 
     #[inline]
     fn custom_name(&self) -> Result<Option<mod_api::Text>, UnspawnedMobError> {
-        native_unspawned_mob::read_mob_custom_name(&self.mob)
+        native_unspawned_mob::read_mob_custom_name(self.synced.read())
     }
 }
 
@@ -115,6 +123,7 @@ impl UnspawnedMobWrite for PendingMob {
     ) -> Result<(), UnspawnedMobError> {
         native_unspawned_mob::write_mob_attribute_base(
             &mut self.mob,
+            &mut self.synced,
             self.resources.items(),
             &self.attributes,
             attribute,
@@ -130,6 +139,7 @@ impl UnspawnedMobWrite for PendingMob {
     ) -> Result<(), UnspawnedMobError> {
         native_unspawned_mob::write_mob_add_attribute_modifier(
             &mut self.mob,
+            &mut self.synced,
             self.resources.items(),
             &self.attributes,
             attribute,
@@ -145,6 +155,7 @@ impl UnspawnedMobWrite for PendingMob {
     ) -> Result<bool, UnspawnedMobError> {
         native_unspawned_mob::write_mob_remove_attribute_modifier(
             &mut self.mob,
+            &mut self.synced,
             self.resources.items(),
             &self.attributes,
             attribute,
@@ -164,39 +175,44 @@ impl UnspawnedMobWrite for PendingMob {
 
     #[inline]
     fn set_custom_name(&mut self, name: Option<mod_api::Text>) -> Result<(), UnspawnedMobError> {
-        native_unspawned_mob::write_mob_set_custom_name(&mut self.mob, name)
+        native_unspawned_mob::write_mob_set_custom_name(&mut self.synced, name)
     }
 
     #[inline]
     fn set_no_ai(&mut self, on: bool) -> Result<(), UnspawnedMobError> {
-        native_unspawned_mob::write_mob_set_no_ai(&mut self.mob, on)
+        native_unspawned_mob::write_mob_set_no_ai(&mut self.synced, on)
     }
 
     #[inline]
     fn set_invulnerable(&mut self, invulnerable: bool) -> Result<(), UnspawnedMobError> {
-        native_unspawned_mob::write_mob_set_invulnerable(&mut self.mob, invulnerable)
+        native_unspawned_mob::write_mob_set_invulnerable(&mut self.base, invulnerable)
     }
 
     #[inline]
     fn set_silent(&mut self, on: bool) -> Result<(), UnspawnedMobError> {
-        native_unspawned_mob::write_mob_set_silent(&mut self.mob, on)
+        native_unspawned_mob::write_mob_set_silent(&mut self.synced, on)
     }
 
     /// A pending child refuses a baby state its species cannot take with `Invalid`; an adult
     /// state is accepted for any species.
     #[inline]
     fn set_baby(&mut self, baby: bool) -> Result<(), UnspawnedMobError> {
-        native_unspawned_mob::write_mob_set_baby(&mut self.mob, baby, UnspawnedMobError::Invalid)
+        native_unspawned_mob::write_mob_set_baby(
+            &mut self.mob,
+            &mut self.synced,
+            baby,
+            UnspawnedMobError::Invalid,
+        )
     }
 
     #[inline]
     fn set_health(&mut self, health: f32) -> Result<(), UnspawnedMobError> {
-        native_unspawned_mob::write_mob_set_health(&mut self.mob, health)
+        native_unspawned_mob::write_mob_set_health(&self.mob, &mut self.synced, health)
     }
 
     #[inline]
     fn set_fire_ticks(&mut self, ticks: i32) -> Result<(), UnspawnedMobError> {
-        native_unspawned_mob::write_mob_set_fire_ticks(&mut self.mob, ticks)
+        native_unspawned_mob::write_mob_set_fire_ticks(&mut self.base, ticks)
     }
 }
 
@@ -206,8 +222,9 @@ impl PendingChildWrite for PendingMob {
         if !super::native_mobs::spawnable(position) {
             return Err(UnspawnedMobError::Invalid);
         }
-        self.mob.core.position = Vec3::new(position[0], position[1], position[2]);
-        self.mob.previous = self.mob.core.position;
+        let at = Vec3::new(position[0], position[1], position[2]);
+        self.base.set_unpublished_position(at);
+        self.mob.set_server_old_pos(at);
         Ok(())
     }
 
@@ -216,12 +233,14 @@ impl PendingChildWrite for PendingMob {
         if !yaw.is_finite() {
             return Err(UnspawnedMobError::Invalid);
         }
-        self.mob.yaw = yaw;
-        self.mob.previous_yaw = yaw;
+        self.base.yaw = yaw;
         self.mob.body_yaw = yaw;
-        self.mob.previous_body_yaw = yaw;
         self.mob.head_yaw = yaw;
-        self.mob.previous_head_yaw = yaw;
+        let mut old = self.mob.server_old();
+        old.yaw = yaw;
+        old.body_yaw = yaw;
+        old.head_yaw = yaw;
+        self.mob.set_server_old(old);
         Ok(())
     }
 
@@ -230,7 +249,7 @@ impl PendingChildWrite for PendingMob {
         if !size_ok(self.mob.species(), Some(size)) {
             return Err(UnspawnedMobError::Invalid);
         }
-        apply_size(&mut self.mob, size);
+        apply_size(&mut self.mob, &mut self.synced, size);
         Ok(())
     }
 
@@ -269,19 +288,28 @@ fn construct_pending_mob(
     }
     // The UUID and complete constructor RNG are retained without publishing persist data.
     let (random, uuid) = sunrise_sim::mobs::living_random();
-    let mut mob = Mob::with_random(
-        0,
-        kind,
-        Vec3::new(spec.position[0], spec.position[1], spec.position[2]),
-        spec.yaw,
-        random,
+    let position = Vec3::new(spec.position[0], spec.position[1], spec.position[2]);
+    // Provisional id; issue_pending_child assigns the real one.
+    let mut base = EntityBase::new(
+        EntityId::new(1).expect("a provisional id is nonzero"),
+        kind.type_key,
+        uuid,
+        position,
+        DEFAULT_MAX_AIR,
     );
-    finalize::set_baby(&mut mob, spec.baby);
+    base.yaw = spec.yaw;
+    let mut mob = Mob::with_random(kind, spec.yaw, random);
+    mob.set_server_old_pos(position);
+    let mut synced = MobSyncedWork::for_mob(&mob, Some(resources.variants()));
+    finalize::set_baby(&mut mob, &mut base, &mut synced, spec.baby);
     if let Some(size) = spec.size {
-        apply_size(&mut mob, size);
+        apply_size(&mut mob, &mut synced, size);
     }
     Ok(PendingMob {
         mob,
+        base,
+        cold: ColdBase::new(),
+        synced,
         uuid: Some(uuid),
         attachments: Attachments::default(),
         initialized: false,
@@ -485,20 +513,18 @@ fn valid_child(
 ) -> bool {
     let mob = &child.mob;
     let species = mob.species();
+    let position = child.base.position();
+    let old = mob.server_old();
     child.dimension == dimension
         && resources.mob_types().contains_key(&mob.kind.id)
-        && super::native_mobs::spawnable([
-            mob.core.position.x,
-            mob.core.position.y,
-            mob.core.position.z,
-        ])
+        && super::native_mobs::spawnable([position.x, position.y, position.z])
         && [
-            mob.yaw,
-            mob.previous_yaw,
+            child.base.yaw,
+            old.yaw,
             mob.body_yaw,
-            mob.previous_body_yaw,
+            old.body_yaw,
             mob.head_yaw,
-            mob.previous_head_yaw,
+            old.head_yaw,
         ]
         .into_iter()
         .all(f32::is_finite)
@@ -528,10 +554,14 @@ fn size_ok(species: Species, size: Option<u32>) -> bool {
     }
 }
 
-fn apply_size(mob: &mut Mob, size: u32) {
+fn apply_size(mob: &mut Mob, synced: &mut MobSyncedWork, size: u32) {
     match mob.species() {
-        Species::Slime | Species::MagmaCube => sunrise_sim::mobs::cube::set_size(mob, size as i32),
-        Species::SulfurCube => sunrise_sim::mobs::sulfur_cube::set_size(mob, size as i32, true),
+        Species::Slime | Species::MagmaCube => {
+            sunrise_sim::mobs::cube::set_size(mob, synced, size as i32)
+        }
+        Species::SulfurCube => {
+            sunrise_sim::mobs::sulfur_cube::set_size(mob, synced, size as i32, true)
+        }
         Species::Phantom => sunrise_sim::mobs::phantom::set_size(mob, size as i32),
         _ => unreachable!("species size checked before mutation"),
     }

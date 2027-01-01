@@ -9,6 +9,7 @@ pub trait GameHooks<'g>: crate::game::SideGame<'g> {
     /// answered `Some(true)`. Both sides.
     fn native_on_sheared(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         entity: EntityRef,
         player: Option<PlayerRef>,
         shears: mod_api::ItemStackView<'_>,
@@ -17,7 +18,7 @@ pub trait GameHooks<'g>: crate::game::SideGame<'g> {
         entity_kind: &str,
     ) -> Result<(), ShearDispatchRefused> {
         mod_api::dispatch_on_sheared(
-            crate::game::execution_role::host_side(self),
+            crate::game::SideAt::host_side(&mut self.at(lp)),
             entity,
             player,
             shears,

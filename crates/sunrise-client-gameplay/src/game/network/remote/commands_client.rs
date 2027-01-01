@@ -93,7 +93,10 @@ mod tests {
                 );
             }
             let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(client, "cmd-suggestions-lang").unwrap();
+            game.with_here(|game, lp| {
+                game.connect_local(lp, client, "cmd-suggestions-lang")
+                    .unwrap()
+            });
             game.common.ui.registries.permission = 4;
 
             let tree = &mut game.client.remote.as_mut().unwrap().chat_tree;

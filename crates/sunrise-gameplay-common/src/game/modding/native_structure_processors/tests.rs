@@ -222,8 +222,8 @@ fn mod_structure_processor_runs_beside_vanilla_and_finalizes() {
     let template_tag = sunrise_core::json_nbt::json_to_tag(&serde_json::json!({
         "size": [2, 1, 1],
         "palette": [
-            {"Name": "minecraft:stone"},
-            {"Name": "minecraft:dirt"}
+            {"id": "minecraft:stone"},
+            {"id": "minecraft:dirt"}
         ],
         "blocks": [
             {"pos": [0, 0, 0], "state": 0},

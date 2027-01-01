@@ -20,22 +20,17 @@ fn a_refused_arrow_reverses_without_a_hit_sound() {
         Vec3::new(0.0, 1.0, 0.0),
         Some(Who::Player),
     );
-    arrow.random.0 = LegacyRandom::new(7);
-    arrow.core.velocity = Vec3::new(3.0, -1.0, 2.0);
+    let mut random = LegacyRandom::new(7);
+    let mut velocity = Vec3::new(3.0, -1.0, 2.0);
     arrow.yaw = 15.0;
     let mut oracle = LegacyRandom::new(7);
     let expect_yaw = 15.0 + 170.0 + oracle.next_float() * 20.0;
     let mut state = arrow.arrow.take().expect("an arrow");
-    deflect_reverse(
-        &mut arrow.core.velocity,
-        &mut arrow.yaw,
-        &mut state,
-        &mut arrow.random.0,
-    );
+    deflect_reverse(&mut velocity, &mut arrow.yaw, &mut state, &mut random);
     // power 0.2, and REVERSE multiplies by -power * 0.5.
-    assert!((arrow.core.velocity.x - -0.3).abs() < 1e-6);
-    assert!((arrow.core.velocity.y - 0.1).abs() < 1e-6);
-    assert!((arrow.core.velocity.z - -0.2).abs() < 1e-6);
+    assert!((velocity.x - -0.3).abs() < 1e-6);
+    assert!((velocity.y - 0.1).abs() < 1e-6);
+    assert!((velocity.z - -0.2).abs() < 1e-6);
     assert!((arrow.yaw - expect_yaw).abs() < 1e-4);
     assert!(!state.removed, "the reversed arrow stays in the world");
     assert!(
@@ -45,25 +40,4 @@ fn a_refused_arrow_reverses_without_a_hit_sound() {
             .all(|e| !matches!(e, ArrowEvent::Sound { .. })),
         "the deflect branch plays no hit sound"
     );
-}
-
-/// A bounced arrow goes back where its tick had it, not by join number: a
-/// spawn restored ahead of the survivors leaves the live rows `[3, 1]` out of
-/// join order, and the arrow (2) that ticked before projectile 1 goes back
-/// between them, never ahead of the newer 3 or after 1.
-#[test]
-fn a_bounced_arrow_keeps_its_place_in_a_mixed_batch() {
-    let row = |id| {
-        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::new(0.0, 1.0, 0.0), None);
-        p.core.id = id;
-        p
-    };
-    let live = [row(3), row(1)];
-    // It ticked before 1.
-    assert_eq!(bounced_place(&live, &[1]), 1);
-    // Its first follower left the batch: the next one still listed.
-    assert_eq!(bounced_place(&live, &[9, 1]), 1);
-    // Nothing that stayed ticked after it: last.
-    assert_eq!(bounced_place(&live, &[]), 2);
-    assert_eq!(bounced_place(&live, &[9]), 2);
 }

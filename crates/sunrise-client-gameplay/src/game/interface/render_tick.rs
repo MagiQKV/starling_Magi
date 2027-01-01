@@ -16,18 +16,15 @@ use sunrise_client::{
 use sunrise_client::{
     hud_overlays,
     screen_effects::{
-        CameraQuads, ScreenInputs, ScreenQuad, lightmap_brightness, nausea_has_effect,
+        CameraQuads, ScreenInputs, ScreenQuad, WaterOverlay, lightmap_brightness, nausea_has_effect,
     },
 };
-use sunrise_core::{
-    position::BlockPos,
-    random::{LegacyRandom, RandomSource},
-};
+use sunrise_core::{jmath, position::BlockPos, random::RandomSource};
 use sunrise_gameplay_common::game::api_values::TryIntoApi;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_gameplay_common::game::native_hooks::is_valid_book_shelf::GameHooks as _;
 use sunrise_gameplay_common::game::weather_height::motion_blocking_height;
-use sunrise_items::blocks::{BlockFacts, Fluid};
+use sunrise_items::blocks::Fluid;
 use sunrise_level::assets::Properties;
 use sunrise_level::particle_options::{ParticleOptions, ParticleType};
 use sunrise_level::world::World;
@@ -38,8 +35,10 @@ use sunrise_sim::{
 use sunrise_world::dimension_type::{CardinalLight, Skybox};
 use sunrise_world::{
     environment_attributes::{AMBIENT_PARTICLES, Value as AttributeValue, attribute},
+    heightmap::HeightmapType,
     particle_options::{ParticleOptions as PersistentOptions, block_state_id},
     registry::BlockStateId,
+    worldgen::terrain::TerrainBlockStates as _,
 };
 
 /// `ScreenEffectRenderer.submit`'s block overlays in the order it draws them, which
@@ -53,6 +52,9 @@ const BLOCK_OVERLAYS: [BlockScreenEffect; 3] = [
 struct BlockScreenEffects {
     /// The view-blocking block the camera is inside, drawn with its particle texture.
     block: Option<BlockStateId>,
+    /// The first-person view of a player who is no spectator: the only one with the eye's
+    /// overlays, water's and a mod fluid's alike.
+    first_person: bool,
     /// Draw the vanilla underwater overlay.
     water: bool,
     /// The player burns, seen in first person. Extraction cancellation does not change this.
@@ -76,14 +78,14 @@ pub(in crate::game) fn player_tracking_body(player: &PlayerMotion) -> TrackingBo
     }
 }
 
-pub(in crate::game) fn mob_tracking_body(mob: &Mob) -> TrackingBody {
+pub(in crate::game) fn mob_tracking_body(
+    mob: &Mob,
+    base: &sunrise_sim::store::base::EntityBase,
+) -> TrackingBody {
     let (width, height, _) = mob.dims();
+    let p = base.position();
     TrackingBody {
-        feet: [
-            mob.core.position.x,
-            mob.core.position.y,
-            mob.core.position.z,
-        ],
+        feet: [p.x, p.y, p.z],
         width,
         height,
     }
@@ -104,42 +106,25 @@ fn splash_height(world: &World, properties: &Properties, x: i32, y: i32, z: i32)
     let lo = y.wrapping_sub(10);
     (top > world.bottom_y() && top <= hi && top >= lo).then_some(top)
 }
-/// The first block at or below `from` that blocks motion (leaves only when
-/// `leaves`, as MOTION_BLOCKING_NO_LEAVES skips them) or holds a fluid, plus one.
-fn motion_blocking_leaves(
-    world: &World,
-    facts: &BlockFacts,
-    x: i32,
-    z: i32,
-    from: i32,
-    leaves: bool,
-) -> i32 {
-    let mut y = from.min(world.top_y() - 1);
-    while y > world.bottom_y() {
-        let f = facts.get(world.block(x, y, z));
-        // #minecraft:leaves block motion, but MOTION_BLOCKING_NO_LEAVES skips them
-        // (their water still counts).
-        let blocks = if f.name.ends_with("_leaves") {
-            leaves
-        } else {
-            f.full_collision
-        };
-        if blocks || f.fluid != Fluid::None {
-            return y + 1;
-        }
-        y -= 1;
-    }
-    world.bottom_y()
+/// `getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z)`, from the heightmap's own block rule.
+fn motion_blocking_no_leaves(world: &World, properties: &Properties, x: i32, z: i32) -> i32 {
+    (world.bottom_y() + 1..world.top_y())
+        .rev()
+        .find(|&y| {
+            HeightmapType::MotionBlockingNoLeaves
+                .is_opaque(properties.heightmap_state(world.block(x, y, z)))
+        })
+        .map_or(world.bottom_y(), |y| y + 1)
 }
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
     /// Polytone GPU particles, before the frame's quads are built: any pending clear, the
     /// renderer's verdict on each shader and on the quads drawn here, then the heightmap for the readers that draw (a custom shader's `Sampler1`,
     /// and the surface rain drawn as quads dies under), every half second.
-    pub fn polytone_gpu_decide(&mut self, camera: glam::DVec3) {
+    pub fn polytone_gpu_decide(&mut self, lp: &mut crate::game::ClientTurn, camera: glam::DVec3) {
         // A mod's clear asked since the last frame goes first: cleared records read nothing.
         self.apply_mod_particle_clear();
-        let (world, properties) = (&self.common.world, &self.common.pack.assets.properties);
+        let (world, properties) = (&lp.common.lv.world, &self.common.pack.assets.properties);
         let top = |x, z| motion_blocking_height(world, properties, x, z);
         let source = sunrise_client::particles::polytone_gpu::HeightmapSource {
             size: sunrise_client::gfx::POLYTONE_HEIGHTMAP_SIZE,
@@ -157,10 +142,11 @@ impl crate::game::ClientGame<'_> {
     /// the renderer draws with their own shader go to it.
     pub(in crate::game::client_side) fn polytone_gpu_particles(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         camera: glam::DVec3,
         alpha: f64,
     ) {
-        let world = &self.common.world;
+        let world = &lp.common.lv.world;
         let renderer = self.client.renderer.0.as_deref_mut().map(|r| r as _);
         self.client
             .particles
@@ -171,16 +157,16 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `GameRenderer`'s cardinal light: the level's type uses the Nether's diffuse lights.
-    pub(in crate::game) fn nether_lighting(&self) -> bool {
-        self.dimension_type().cardinal_light == CardinalLight::Nether
+    pub(in crate::game) fn nether_lighting(&self, lp: &crate::game::ClientTurn) -> bool {
+        self.dimension_type(lp).cardinal_light == CardinalLight::Nether
     }
     /// `SkyRenderer`'s overworld skybox: sun, moon and stars.
-    pub fn overworld_skybox(&self) -> bool {
-        self.dimension_type().skybox == Skybox::Overworld
+    pub fn overworld_skybox(&self, lp: &crate::game::ClientTurn) -> bool {
+        self.dimension_type(lp).skybox == Skybox::Overworld
     }
     /// `SkyRenderer`'s End skybox and its flashes.
-    pub fn end_skybox(&self) -> bool {
-        self.dimension_type().skybox == Skybox::End
+    pub fn end_skybox(&self, lp: &crate::game::ClientTurn) -> bool {
+        self.dimension_type(lp).skybox == Skybox::End
     }
     /// `LevelRenderer.prepareTranslucents`: prepare the clouds the frame draws.
     pub fn frame_cloud_uv(
@@ -194,15 +180,15 @@ impl crate::game::ClientGame<'_> {
         let white = self.client.gui.atlas.sprites.get("sunrise/white")?;
         Some([(white.u0 + white.u1) / 2.0, (white.v0 + white.v1) / 2.0])
     }
-    pub(in crate::game::client_side) fn forward(&self) -> [f64; 3] {
+    pub(in crate::game::client_side) fn forward(&self, lp: &crate::game::ClientTurn) -> [f64; 3] {
         let (yaw, pitch) = (
-            f64::from(self.common.yaw).to_radians(),
-            f64::from(self.common.pitch).to_radians(),
+            jmath::to_radians(f64::from(lp.common.pl.yaw)),
+            jmath::to_radians(f64::from(lp.common.pl.pitch)),
         );
         [
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
+            -jmath::sin(yaw) * jmath::cos(pitch),
+            -jmath::sin(pitch),
+            jmath::cos(yaw) * jmath::cos(pitch),
         ]
     }
     /// `Camera.getNearPlane` at the FOV option, as `getFluidInCamera` asks for it.
@@ -219,25 +205,34 @@ impl crate::game::ClientGame<'_> {
             height.max(1) as f32,
         )
     }
-    /// `FogRenderer.setupFog` for the frame's camera, and Sunrise's Fog option.
+    /// `FogRenderer.setupFog` for the frame's camera, and Sunrise's Fog option. A camera below
+    /// the surface of a mod fluid with a camera look ([`Self::camera_mod_fluid`]) then takes
+    /// the look (`IClientFluidTypeExtensions.modifyFogColor` and `modifyFogRender`): its colour
+    /// at alpha 1, as NeoForge's `ClientHooks.getFogColor` sets the colour before asking, and
+    /// its environmental distances. The bodies of `ClientHooks.getFogColor` and `onSetupFog`
+    /// test no fog type or spectator, and ask before posting `ViewportEvent.ComputeFogColor`
+    /// and `RenderFog`, so the global `compute_fog_color` and `render_fog` hooks see the result.
+    /// After Sunrise's Fog option, which clears only the air's fog.
     #[sunrise_mod_api_macros::replaceable]
     pub fn frame_fog(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: glam::DVec3,
         sky: &sunrise_level::environment::Sky,
         biome: u16,
         water_fog_color: [f32; 3],
     ) -> FogData {
-        let cam = self.camera_subject();
+        let cam = self.camera_subject(lp);
         let is_local = cam.as_ref().is_none_or(|c| c.is_local_player);
         let forward = if self.client.view.forwards == [0.0; 3] {
-            self.forward().map(|c| c as f32)
+            self.forward(lp).map(|c| c as f32)
         } else {
             self.client.view.forwards
         };
         let at = [camera.x, camera.y, camera.z];
-        let fog_type = self.camera_fog_type(at);
-        let (rain, thunder) = self.weather_levels(self.common.clock.fraction() as f32);
+        let sample = self.camera_block_sample(at);
+        let fog_type = self.camera_fog_type_sampled(lp, at, sample.as_ref());
+        let (rain, thunder) = self.weather_levels(lp, self.common.clock.fraction() as f32);
         let title_fog = sunrise_client::fog::FogTables::default();
         let tables = if self.client.title.0.is_some() {
             &title_fog
@@ -247,17 +242,17 @@ impl crate::game::ClientGame<'_> {
         let partial = self.common.clock.fraction() as f32;
         let fog_effects = cam.as_ref().map(|c| c.fog_effects);
         let blindness = fog_effects.map(|e| e.blindness).unwrap_or_else(|| {
-            self.common
-                .potions
-                .effects
+            lp.common
+                .pl
+                .potion_effects
                 .get("blindness")
                 .map(|effect| (effect.duration, effect.duration == -1))
         });
         let darkness = fog_effects
             .map(|e| e.darkness_at(partial))
-            .unwrap_or_else(|| self.darkness_fog());
+            .unwrap_or_else(|| self.darkness_fog(lp));
         let fire_resistance = fog_effects.map_or_else(
-            || self.common.potions.effects.get("fire_resistance").is_some(),
+            || lp.common.pl.potion_effects.get("fire_resistance").is_some(),
             |e| e.fire_resistance,
         );
         let night_vision = fog_effects
@@ -268,17 +263,17 @@ impl crate::game::ClientGame<'_> {
                     night_vision_scale(e.night_vision, partial)
                 }
             })
-            .unwrap_or_else(|| self.fog_night_vision());
+            .unwrap_or_else(|| self.fog_night_vision(lp));
         let input = FogInputs {
             fog_type,
             sky,
             water_fog_color,
             biome,
             render_distance_chunks: self.terrain_distance(),
-            distant_terrain: self.client.lod.0.is_some() && self.overworld_skybox(),
+            distant_terrain: self.client.lod.0.is_some() && self.overworld_skybox(lp),
             cloud_range_chunks: self.client.settings.cloud_range,
             camera_y: camera.y,
-            min_y: self.level_min_y(),
+            min_y: self.level_min_y(lp),
             flat: self.level_flat(),
             forward,
             rain,
@@ -289,7 +284,7 @@ impl crate::game::ClientGame<'_> {
             boss_world_fog: self.client.boss_overlay.should_create_world_fog(),
             spectator: cam
                 .as_ref()
-                .map_or_else(|| self.own_player_is_spectator(), |c| c.is_spectator),
+                .map_or_else(|| self.own_player_is_spectator(lp), |c| c.is_spectator),
             fire_resistance,
             full_water_vision: !is_local,
             night_vision,
@@ -300,26 +295,95 @@ impl crate::game::ClientGame<'_> {
         if !self.client.settings.sunrise.fog {
             sunrise_client::fog::clear_distance_fog(&mut fog, &input);
         }
+        if let Some(sample) = &sample
+            && let Some(look) = self
+                .camera_mod_fluid(lp, at, sample)
+                .and_then(|fluid| self.client.gui.atlas.fluid_cameras.get(fluid))
+        {
+            look.apply_fog(&mut fog);
+        }
         if self.client.title.0.is_none() {
             fog.color = self.native_fog_color_now(
+                lp,
                 self.common.clock.fraction() as f32,
                 at,
                 fog_type,
                 fog.color,
             );
-            fog = self.native_fog_now(self.common.clock.fraction() as f32, at, fog_type, fog);
+            fog = self.native_fog_now(lp, self.common.clock.fraction() as f32, at, fog_type, fog);
         }
         fog
     }
+    /// The sample of the camera's block a frame's fog keeps for the mod fluid test: only while
+    /// a look changes the fog, outside the title screen. No look, or overlays alone, ask for no
+    /// fluid, so the frame reads nothing more.
+    #[inline(always)]
+    pub(in crate::game) fn camera_block_sample(
+        &self,
+        at: [f64; 3],
+    ) -> Option<sunrise_client::fog::CameraBlockSample> {
+        (self.client.title.0.is_none() && self.client.gui.atlas.fluid_cameras.has_fog())
+            .then(|| sunrise_client::fog::CameraBlockSample::new(at))
+    }
+    /// The mod fluid whose surface the camera at `camera` is below, as NeoForge's
+    /// `ClientHooks.getFogColor` and `onSetupFog` read it
+    /// ([`sunrise_client::fog::camera_mod_fluid`]), from the camera block's raw state in
+    /// `sample`: water and lava read no other block.
+    #[inline(always)]
+    fn camera_mod_fluid(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: [f64; 3],
+        sample: &sunrise_client::fog::CameraBlockSample,
+    ) -> Option<sunrise_world::fluid::ModFluid> {
+        let (world, behaviours) = (&lp.common.lv.world, self.common.res.behaviours());
+        sunrise_client::fog::camera_mod_fluid(
+            camera,
+            sample,
+            |[x, y, z]| world.block(x, y, z),
+            |state| behaviours.fluid(state),
+        )
+    }
+    /// The GUI atlas name of the overlay of the mod fluid the eye is in, from the player's
+    /// tick-sampled eye fluid (`EntityFluidInteraction.update`'s eye test, which water's overlay
+    /// reads too), drawn as water's overlay is (NeoForge's default
+    /// `IClientFluidTypeExtensions.extractOverlay`). Only under `effects`' first-person gate,
+    /// the one water's overlay has, and while the camera entity is awake.
+    #[inline(always)]
+    fn eye_fluid_overlay(
+        &self,
+        lp: &crate::game::ClientTurn,
+        p: &PlayerMotion,
+        effects: &BlockScreenEffects,
+    ) -> Option<&str> {
+        let cameras = &self.client.gui.atlas.fluid_cameras;
+        if cameras.is_empty() || !effects.first_person {
+            return None;
+        }
+        let fluid = p
+            .fluids
+            .interaction
+            .trackers()
+            .iter()
+            .find_map(|t| t.fluid.mod_fluid().filter(|_| t.eyes_inside))?;
+        let overlay = cameras.get(fluid)?.overlay.as_deref()?;
+        // `LevelExtractor.extractPlayerState` and `ScreenEffectRenderer.submit` skip a sleeping
+        // camera entity, whose tick sample may still hold the fluid it lay down from.
+        let sleeping = self
+            .camera_subject(lp)
+            .map_or(lp.common.pl.sleeping.is_some(), |c| c.is_sleeping);
+        (!sleeping).then_some(overlay)
+    }
     fn native_fog_color_now(
         &self,
+        lp: &crate::game::ClientTurn,
         partial: f32,
         camera: [f64; 3],
         fog_type: FogType,
         color: [f32; 4],
     ) -> [f32; 4] {
         let mut rgb = [color[0], color[1], color[2]];
-        self.native_compute_fog_color(partial, camera, fog_type, &mut rgb);
+        self.native_compute_fog_color(lp, partial, camera, fog_type, &mut rgb);
         if rgb.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
             [rgb[0], rgb[1], rgb[2], color[3]]
         } else {
@@ -328,13 +392,14 @@ impl crate::game::ClientGame<'_> {
     }
     fn native_fog_now(
         &self,
+        lp: &crate::game::ClientTurn,
         partial: f32,
         camera: [f64; 3],
         fog_type: FogType,
         original: FogData,
     ) -> FogData {
         let mut fog = original;
-        self.native_render_fog(partial, camera, fog_type, &mut fog);
+        self.native_render_fog(lp, partial, camera, fog_type, &mut fog);
         let distances = [
             fog.environmental_start,
             fog.environmental_end,
@@ -360,15 +425,15 @@ impl crate::game::ClientGame<'_> {
     }
     /// `FogRenderer.computeFogColor`'s night vision brightenFactor:
     /// `GameRenderer.nightVisionScale`, but not while Darkness is on.
-    fn fog_night_vision(&self) -> f32 {
+    fn fog_night_vision(&self, lp: &crate::game::ClientTurn) -> f32 {
         let partial = self.common.clock.fraction() as f32;
-        if self.common.potions.effects.get("darkness").is_some() {
+        if lp.common.pl.potion_effects.get("darkness").is_some() {
             return 0.0;
         }
         night_vision_scale(
-            self.common
-                .potions
-                .effects
+            lp.common
+                .pl
+                .potion_effects
                 .get("night_vision")
                 .map(|e| e.duration),
             partial,
@@ -379,36 +444,37 @@ impl crate::game::ClientGame<'_> {
         self.client.remote.as_ref().is_some_and(|r| r.flat)
     }
     /// Client arm of `level_min_y` (`side_level_min_y`).
-    pub(in crate::game) fn client_level_min_y(&self) -> i32 {
+    pub(in crate::game) fn client_level_min_y(&self, lp: &crate::game::ClientTurn) -> i32 {
         self.client
             .remote
             .as_ref()
-            .map_or(self.common.world.shape.min_y, |r| r.dimension.min_y)
+            .map_or(lp.common.lv.world.shape.min_y, |r| r.dimension.min_y)
     }
     /// `SkyRenderer.shouldRenderDarkDisc`: uses `minecraft.player` eye and water state, not camera.
-    pub fn dark_disc(&self, _camera: glam::DVec3) -> bool {
-        let Some(p) = self.common.player.as_ref() else {
+    pub fn dark_disc(&self, lp: &crate::game::ClientTurn, _camera: glam::DVec3) -> bool {
+        let Some(p) = lp.common.pl.player.as_ref() else {
             return false;
         };
         let sunrise = if self.level_flat() {
-            f64::from(self.level_min_y())
+            f64::from(self.level_min_y(lp))
         } else {
             f64::from(self.client.client_pack.polytone_colors.env.horizon_height)
         };
         let eye_y = p.position.y + f64::from(p.dimensions.eye_height);
-        self.overworld_skybox() && eye_y < sunrise && !p.is_under_water()
+        self.overworld_skybox(lp) && eye_y < sunrise && !p.is_under_water()
     }
     /// `ScreenEffectRenderer` + `Hud` camera overlays for this frame.
     /// `scale` is the player's `LivingEntity.getScale`.
     /// `hand_projection` is the frame's `camera::hand_projection`, which mods draw under.
     pub fn screen_quads(
         &self,
+        lp: &mut crate::game::ClientTurn,
         partial: f32,
         size: [u32; 2],
         scale: f32,
         hand_projection: [f32; 16],
     ) -> Vec<ScreenQuad> {
-        let Some(p) = self.common.player.as_ref() else {
+        let Some(p) = lp.common.pl.player.as_ref() else {
             return Vec::new();
         };
         let eye = [
@@ -416,33 +482,44 @@ impl crate::game::ClientGame<'_> {
             p.position.y + f64::from(p.dimensions.eye_height),
             p.position.z,
         ];
-        let mut effects = self.block_screen_effects(p, eye, partial, size, scale);
-        let custom = self.custom_screen_effects(&mut effects, partial, hand_projection);
+        let mut effects = self.block_screen_effects(lp, p, eye, partial, size, scale);
+        let custom = self.custom_screen_effects(lp, &mut effects, partial, hand_projection);
         // ScreenEffectRenderer: the block's particle material.
         let block_overlay = effects
             .block
             .and_then(|state| Self::block_particle_sprite(&self.client.client_pack, state));
-        let water = effects
-            .water
-            .then(|| (self.eye_brightness(eye), self.common.yaw, self.common.pitch));
+        // The eye in a mod fluid draws its look's overlay in water's place.
+        let fluid_overlay = if effects.water {
+            None
+        } else {
+            self.eye_fluid_overlay(lp, p, &effects)
+        };
+        let water = (effects.water || fluid_overlay.is_some()).then(|| {
+            WaterOverlay::new(
+                self.eye_brightness(lp, eye),
+                lp.common.pl.yaw,
+                lp.common.pl.pitch,
+            )
+        });
         // Hud.extractCameraOverlays; the spyglass scope (and its easing) is
         // drawn on the HUD by draw_spyglass.
         let fx = &self.client.screen_fx;
         let border_pos =
-            self.camera_entity_position()
+            self.camera_entity_position(lp)
                 .unwrap_or([p.position.x, p.position.y, p.position.z]);
         let overlays = hud_overlays::CameraOverlays {
             vignette: self.vignette_shown().then_some((
                 fx.vignette_brightness,
-                self.common
+                lp.common
+                    .lv
                     .border
                     .warning_strength(border_pos[0], border_pos[2]),
             )),
             first_person: self.client.camera_type.is_first_person(),
-            scoping: self.scoping(),
+            scoping: self.scoping(lp),
             game_time_delta: 0.0,
             // `EquipmentSlot.values()` order across all 8 player equipment slots (including body and saddle).
-            equipment: acting_equipment!(self)
+            equipment: acting_equipment!(lp.common.pl)
                 .into_iter()
                 .zip(sunrise_items::equipment::SLOT_NAMES)
                 .filter_map(|(stack, slot)| {
@@ -462,7 +539,7 @@ impl crate::game::ClientGame<'_> {
             percent_frozen: p.percent_frozen(),
             partial,
             portal: [fx.o_portal, fx.portal],
-            nausea: self.nausea_blend(partial),
+            nausea: self.nausea_blend(lp, partial),
             screen_effect_scale: self.screen_effect_scale(),
         };
         let mut scope = self.client.scope_scale;
@@ -478,6 +555,7 @@ impl crate::game::ClientGame<'_> {
             partial,
             block_overlay,
             water,
+            overlay_texture: fluid_overlay,
             on_fire: effects.on_fire && !effects.fire_suppressed,
             gui_overlays: &gui_overlays,
             custom: [&custom[0], &custom[1], &custom[2]],
@@ -487,6 +565,7 @@ impl crate::game::ClientGame<'_> {
     /// goes immediately before its own vanilla overlay, if that overlay is still shown.
     fn custom_screen_effects(
         &self,
+        lp: &crate::game::ClientTurn,
         effects: &mut BlockScreenEffects,
         partial: f32,
         hand_projection: [f32; 16],
@@ -502,7 +581,7 @@ impl crate::game::ClientGame<'_> {
             };
             let mut quads = CameraQuads::new(hand_projection);
             let Some(replace) = custom.renderer.submit(
-                self,
+                &crate::game::client_side::ClientAtRef { g: self, lp },
                 block_screen_effect_render(
                     effect,
                     custom.state,
@@ -530,6 +609,7 @@ impl crate::game::ClientGame<'_> {
     /// renderers selected for them. Fire eligibility is separate from renderer selection.
     fn block_screen_effects(
         &self,
+        lp: &crate::game::ClientTurn,
         p: &PlayerMotion,
         eye: [f64; 3],
         partial: f32,
@@ -544,12 +624,12 @@ impl crate::game::ClientGame<'_> {
         if !p.spectator {
             // Frustum.getNearPlaneBounds from culling projection (max(fov, option_fov), camera rot).
             let cull_fov = self
-                .fov_degrees(partial, eye)
+                .fov_degrees(lp, partial, eye)
                 .max((self.client.settings.fov as i32) as f32);
             let (near_yaw, near_pitch, _) =
                 self.client
                     .posed_rotation
-                    .unwrap_or((self.common.yaw, self.common.pitch, 0.0));
+                    .unwrap_or((lp.common.pl.yaw, lp.common.pl.pitch, 0.0));
             let (near_min, near_max) = sunrise_client::camera::near_plane_bounds(
                 cull_fov,
                 size[0] as f32,
@@ -590,15 +670,16 @@ impl crate::game::ClientGame<'_> {
                     t[1].floor() as i32,
                     t[2].floor() as i32,
                 ];
-                let state = self.common.world.block(pos[0], pos[1], pos[2]);
+                let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
                 if self.common.res.facts().get(state).render_shape
                     != sunrise_items::blocks::RenderShape::Invisible
-                    && self.state_view_blocking(state, pos, near_plane)
+                    && self.state_view_blocking(lp, state, pos, near_plane)
                 {
                     block = Some(state);
                     if modded
                         && let Ok(state) = state.try_into_api()
                         && !self.screen_effect_kept(
+                            lp,
                             BlockScreenEffect::Block,
                             state,
                             pos,
@@ -614,7 +695,7 @@ impl crate::game::ClientGame<'_> {
             }
         }
         let first_person =
-            self.client.camera_type.is_first_person() && !self.own_player_is_spectator();
+            self.client.camera_type.is_first_person() && !self.own_player_is_spectator(lp);
         let water = first_person && {
             // LevelExtractor uses the player's tick-sampled eye state, not camera fog geometry.
             // Keep the existing mod override explicit, applied to that answer at the eye.
@@ -623,10 +704,11 @@ impl crate::game::ClientGame<'_> {
             } else {
                 FogType::Atmospheric
             };
-            self.native_camera_submersion(eye, &mut submersion);
+            self.native_camera_submersion(lp, eye, &mut submersion);
             submersion == FogType::Water
                 && (!modded
                     || self.screen_effect_kept(
+                        lp,
                         BlockScreenEffect::Water,
                         self.client.client_pack.water_overlay_state,
                         eye.map(|c| c.floor() as i32),
@@ -650,6 +732,7 @@ impl crate::game::ClientGame<'_> {
                 .is_some_and(|fire| {
                     let feet = [p.position.x, p.position.y, p.position.z].map(|c| c.floor() as i32);
                     !self.screen_effect_kept(
+                        lp,
                         BlockScreenEffect::Fire,
                         fire,
                         feet,
@@ -660,6 +743,7 @@ impl crate::game::ClientGame<'_> {
                 });
         BlockScreenEffects {
             block,
+            first_person,
             water,
             on_fire,
             fire_suppressed,
@@ -669,6 +753,7 @@ impl crate::game::ClientGame<'_> {
     /// Extract one overlay's renderer independently of whether vanilla's quads are kept.
     fn screen_effect_kept(
         &self,
+        lp: &crate::game::ClientTurn,
         effect: BlockScreenEffect,
         state: mod_api::BlockState,
         pos: [i32; 3],
@@ -679,6 +764,7 @@ impl crate::game::ClientGame<'_> {
         let pos = BlockPos::new(pos[0], pos[1], pos[2]);
         let (mut canceled, mut renderer) = (false, None);
         self.native_extract_block_screen_effect(
+            lp,
             effect,
             state,
             pos,
@@ -695,17 +781,17 @@ impl crate::game::ClientGame<'_> {
         !canceled
     }
     /// `Lightmap.getBrightness(getMaxLocalRawBrightness(eye))`.
-    fn eye_brightness(&self, eye: [f64; 3]) -> f32 {
+    fn eye_brightness(&self, lp: &crate::game::ClientTurn, eye: [f64; 3]) -> f32 {
         let b = [
             eye[0].floor() as i32,
             eye[1].floor() as i32,
             eye[2].floor() as i32,
         ];
-        let packed = self.common.world.light(b[0], b[1], b[2]);
-        let sky = i32::from(packed >> 4) - self.sky_darken();
+        let packed = lp.common.lv.world.light(b[0], b[1], b[2]);
+        let sky = i32::from(packed >> 4) - self.sky_darken(lp);
         let raw = sky.max(i32::from(packed & 15)).clamp(0, 15) as u8;
         lightmap_brightness(
-            if self.common.dim == Dim::Nether {
+            if lp.common.lv.dim() == Dim::Nether {
                 0.1
             } else {
                 0.0
@@ -726,32 +812,37 @@ impl crate::game::ClientGame<'_> {
     }
     /// What `AtmosphericFogEnvironment.updateRainFogState` reads at the eye: the rain, the sky
     /// light and whether the biome has precipitation.
-    fn rain_fog_inputs(&self, eye: [f64; 3]) -> (f32, u8, bool) {
+    fn rain_fog_inputs(&self, lp: &crate::game::ClientTurn, eye: [f64; 3]) -> (f32, u8, bool) {
         let b = [
             eye[0].floor() as i32,
             eye[1].floor() as i32,
             eye[2].floor() as i32,
         ];
-        let rain = self.weather_levels(1.0).0;
-        let biome = self
+        let rain = self.weather_levels(lp, 1.0).0;
+        let biome = lp
             .common
+            .lv
             .world
             .chunks
             .get(&(b[0] >> 4, b[2] >> 4))
             .map_or(0, |c| c.biome(b[0], b[1], b[2]));
         let rains = world_biomes!(self).get(biome).precipitation;
-        (rain, self.common.world.light(b[0], b[1], b[2]) >> 4, rains)
+        (rain, lp.common.lv.world.light(b[0], b[1], b[2]) >> 4, rains)
     }
     /// Under `SUNRISE_STILL` a frozen client's rain fog sits at its level, as the rain does: it
     /// eases only in `tick_particles`, which waits for the world.
-    pub(in crate::game::client_side) fn settle_rain_fog(&mut self) {
-        if let Some(e) = self.camera_eye_position() {
-            let (rain, sky_light, rains) = self.rain_fog_inputs(e);
+    pub(in crate::game::client_side) fn settle_rain_fog(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        if let Some(e) = self.camera_eye_position(lp) {
+            let (rain, sky_light, rains) = self.rain_fog_inputs(lp, e);
             settle_rain_fog(&mut self.client.fog, rain, sky_light, rains);
         }
     }
     pub(in crate::game::client_side) fn remote_tracking_body(
         &self,
+        lp: &crate::game::ClientTurn,
         id: i32,
     ) -> Option<(TrackingTarget, TrackingBody)> {
         if self
@@ -760,19 +851,19 @@ impl crate::game::ClientGame<'_> {
             .as_ref()
             .is_some_and(|r| r.entity_id == id)
         {
-            let player = self.common.player.as_ref()?;
+            let player = lp.common.pl.player.as_ref()?;
             return Some((TrackingTarget::LocalPlayer, player_tracking_body(player)));
         }
         Some((
             TrackingTarget::Entity(id),
-            self.remote_entity_tracking_body(id)?,
+            self.remote_entity_tracking_body(lp, id)?,
         ))
     }
 
     /// `Hud.updateVignetteBrightness` from the camera entity's eye, running even while frozen.
-    pub fn tick_vignette(&mut self) {
-        if let Some(e) = self.camera_eye_position() {
-            let brightness = self.eye_brightness(e);
+    pub fn tick_vignette(&mut self, lp: &mut crate::game::ClientTurn) {
+        if let Some(e) = self.camera_eye_position(lp) {
+            let brightness = self.eye_brightness(lp, e);
             self.client.screen_fx.tick_vignette(brightness);
         }
     }
@@ -780,33 +871,36 @@ impl crate::game::ClientGame<'_> {
     /// Advance particle effects without advancing the client level.
     #[allow(dead_code)]
     #[sunrise_mod_api_macros::replaceable]
-    pub fn tick_particles(&mut self) {
-        self.prepare_particle_sources();
-        tick_client_weather_effects(self);
-        self.tick_particle_sources();
-        self.tick_particle_engine();
+    pub fn tick_particles(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.prepare_particle_sources(lp);
+        tick_client_weather_effects(lp, self);
+        self.tick_particle_sources(lp);
+        self.tick_particle_engine(lp);
     }
 
     #[inline(always)]
-    pub(in crate::game::client_side) fn prepare_particle_sources(&mut self) {
+    pub(in crate::game::client_side) fn prepare_particle_sources(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         self.apply_mod_particle_clear();
         let mut laps = sunrise_level::spans::laps();
         let cam_pos = self.client.view.position;
-        if self.common.eye_position().is_some() {
-            let inside_portal = self.client_portal_effect();
+        if self.common.eye_position(&lp.common).is_some() {
+            let inside_portal = self.client_portal_effect(lp);
             self.client.screen_fx.tick_portal(inside_portal);
             // LocalPlayer.aiStep: processPortalCooldown after the transition effect.
-            if self.client.remote.is_some() && self.common.portal_player.cooldown > 0 {
-                self.common.portal_player.cooldown -= 1;
+            if self.client.remote.is_some() && lp.common.pl.portal_player.cooldown > 0 {
+                lp.common.pl.portal_player.cooldown -= 1;
             }
-            let nausea = self
+            let nausea = lp
                 .common
-                .potions
-                .effects
+                .pl
+                .potion_effects
                 .get("nausea")
                 .map(nausea_has_effect);
             self.client.screen_fx.tick_spinning(nausea);
-            let (rain, sky_light, rains) = self.rain_fog_inputs(cam_pos);
+            let (rain, sky_light, rains) = self.rain_fog_inputs(lp, cam_pos);
             update_rain_fog(&mut self.client.fog, rain, sky_light, rains, 1.0);
         }
         laps.lap("tp_fx");
@@ -815,31 +909,37 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// ClientLevel.animateTick, after the level's own tick and before ParticleEngine.tick.
-    pub(in crate::game::client_side) fn tick_particle_sources(&mut self) {
-        self.update_animation_inputs();
+    pub(in crate::game::client_side) fn tick_particle_sources(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        self.update_animation_inputs(lp);
         let mut laps = sunrise_level::spans::laps();
-        let (rain, thunder) = self.weather_levels(1.0);
+        let (rain, thunder) = self.weather_levels(lp, 1.0);
         let ambient_attribute = attribute(AMBIENT_PARTICLES).expect("registered ambient particles");
-        let marker =
-            marker_particle_target(self.common.mode, self.common.stack_in(self.common.selected));
+        let marker = marker_particle_target(
+            lp.common.pl.mode,
+            self.common.stack_in(&lp.common, lp.common.pl.selected),
+        );
         // The day timeline: firefly bush sounds from 12600 to 23400.
-        let firefly_bush_sounds = self.dimension_type().has_timeline("minecraft:day")
-            && (12600..23401).contains(&self.common.world.day_time.rem_euclid(24000));
+        let firefly_bush_sounds = self.dimension_type(lp).has_timeline("minecraft:day")
+            && (12600..23401).contains(&self.common.day_time(&lp.common.lv).rem_euclid(24000));
         // EnvironmentAttributes.CREAKING_ACTIVE: the same overworld night.
-        let creaking_active = self.dimension_type().has_timeline("minecraft:day")
-            && (12600..23401).contains(&self.common.world.day_time.rem_euclid(24000));
+        let creaking_active = self.dimension_type(lp).has_timeline("minecraft:day")
+            && (12600..23401).contains(&self.common.day_time(&lp.common.lv).rem_euclid(24000));
         // Level.isThundering: a thunder level above 0.9 where the sky is open.
-        let thundering = self.can_have_weather() && self.common.world.weather.levels(1.0).1 > 0.9;
-        let sky_darken = self.sky_darken();
-        let ultrawarm = self.dimension_type().water_evaporates;
+        let thundering =
+            self.can_have_weather(lp) && lp.common.lv.world.weather.levels(1.0).1 > 0.9;
+        let sky_darken = self.sky_darken(lp);
+        let ultrawarm = self.dimension_type(lp).water_evaporates;
         // Whether the picks ask for the mod block parts' `animate_tick`.
         let parts = self.mod_animate_parts();
         let block = self
             .common
-            .eye_position()
+            .eye_position(&lp.common)
             .map(|e| e.map(|v| v.floor() as i32));
         let mut sampling = block.map(AnimateSampling::new);
-        let sea_level = self.weather_sea_level();
+        let sea_level = self.weather_sea_level(lp);
         let biome_zoom = self.client.streaming.biome_zoom;
         loop {
             let client_pack = &self.client.client_pack;
@@ -852,7 +952,7 @@ impl crate::game::ClientGame<'_> {
                     0xFFFFFF,
                 ))
             };
-            let world = &self.common.world;
+            let world = &lp.common.lv.world;
             let facts = self.common.res.facts();
             let biomes = world_biomes!(self.common);
             let environment = Self::level_environment(
@@ -861,8 +961,8 @@ impl crate::game::ClientGame<'_> {
                     .as_ref()
                     .and_then(|r| r.level_environment.as_deref()),
                 &self.common.res,
-                self.common.dim.id(),
-                &self.dimension_type().id,
+                lp.common.lv.dim().id(),
+                &self.dimension_type(lp).id,
             );
             let ui = &self.common.ui;
             let remote = self.client.remote.as_ref();
@@ -870,26 +970,16 @@ impl crate::game::ClientGame<'_> {
                 if let Some(remote) = remote {
                     return remote.named_clock_time(name);
                 }
-                let active = if ui.active_clock.is_empty() {
-                    "minecraft:overworld"
-                } else {
-                    &ui.active_clock
-                };
-                if name == active {
-                    world.day_time
-                } else if name == "minecraft:the_end" {
-                    world.end_clock
-                } else {
-                    ui.command_clocks.get(name).map_or(0, |c| c.0)
-                }
+                ui.clocks.total_by_name(name).unwrap_or(0)
             };
+            let day_time = self.common.day_time(&lp.common.lv);
             let ambient_particles = |[x, y, z]: [i32; 3]| {
                 // AMBIENT_PARTICLES isn't spatially interpolated and reads the noise biome.
                 let biome = world
                     .noise_biome(x, y, z)
                     .map(|id| &biomes.get(id).attributes);
                 let sample = sunrise_level::environment::Sample {
-                    day_time: world.day_time,
+                    day_time,
                     rain,
                     thunder,
                     biome,
@@ -916,7 +1006,7 @@ impl crate::game::ClientGame<'_> {
                     ) == Some(false)
             };
             let height_no_leaves =
-                |p: [i32; 3]| motion_blocking_leaves(world, facts, p[0], p[2], i32::MAX, false);
+                |p: [i32; 3]| motion_blocking_no_leaves(world, properties, p[0], p[2]);
             let tables = &self.client.client_pack.context.mesh.tables;
             let model_offset = |state, x, z| tables.offset(state, x, z);
             let client_res =
@@ -945,6 +1035,7 @@ impl crate::game::ClientGame<'_> {
                 gateway_particles: &gateway_particles,
                 thundering,
                 ultrawarm,
+                game_time: self.level_data.game_time,
                 block_parts: parts
                     .then_some(&Self::animate_part_listens as &dyn Fn(BlockStateId) -> bool),
             };
@@ -963,8 +1054,10 @@ impl crate::game::ClientGame<'_> {
                     sampling.run(client_res.animate(), &mut self.client.particles.0, &ctx)
                 {
                     match step {
-                        AnimateStep::BlockPart(state, pos) => self.mod_animate_tick(state, pos),
-                        AnimateStep::Ambient(options, at) => self.emit_model_ambient(&options, at),
+                        AnimateStep::BlockPart(state, pos) => self.mod_animate_tick(lp, state, pos),
+                        AnimateStep::Ambient(options, at) => {
+                            self.emit_model_ambient(lp, &options, at)
+                        }
                         AnimateStep::BookShelf {
                             table,
                             offset,
@@ -974,6 +1067,7 @@ impl crate::game::ClientGame<'_> {
                                 let [x, y, z] = table;
                                 let [ox, oy, oz] = offset;
                                 self.native_is_valid_book_shelf(
+                                    lp,
                                     level,
                                     BlockPos::new(x, y, z),
                                     BlockPos::new(ox, oy, oz),
@@ -992,7 +1086,12 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// The ambient options whose providers need the game's model or overlay state.
-    pub fn emit_model_ambient(&mut self, particle: &PersistentOptions, at: [f64; 3]) {
+    pub fn emit_model_ambient(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        particle: &PersistentOptions,
+        at: [f64; 3],
+    ) {
         let override_limiter = match particle {
             PersistentOptions::Block(ty, _) => ty.override_limiter(),
             PersistentOptions::Item(_) => ParticleType::Item.override_limiter(),
@@ -1010,12 +1109,12 @@ impl crate::game::ClientGame<'_> {
         let options = match particle {
             PersistentOptions::Block(ty, state) => {
                 block_state_id(self.common.pack.assets.registry, state).and_then(|state| {
-                    self.block_provider_options(*ty, state, at.map(|x| x.floor() as i32))
+                    self.block_provider_options(lp, *ty, state, at.map(|x| x.floor() as i32))
                 })
             }
             PersistentOptions::Item(tag) => sunrise_items::item_nbt::item_from_nbt(tag)
                 .filter(|stack| self.items().get(&stack.item).is_some())
-                .map(|stack| self.item_particle(&stack)),
+                .map(|stack| self.item_particle(lp, &stack)),
             PersistentOptions::ElderGuardian => {
                 self.client.particles.0.elder_guardian();
                 return;
@@ -1024,7 +1123,7 @@ impl crate::game::ClientGame<'_> {
         };
         if let Some(options) = options {
             let level = sunrise_client::particles::ParticleLevel::new(
-                &self.common.world,
+                &lp.common.lv.world,
                 self.common.res.facts(),
                 self.common.collision,
             );
@@ -1040,17 +1139,18 @@ impl crate::game::ClientGame<'_> {
 
     /// `ParticleEngine.tick` (and the pickups and sounds it raises): in `Minecraft.tick` after
     /// `Level.tickBlockEntities`, so a particle a block entity just added ages with the rest.
-    pub fn tick_particle_engine(&mut self) {
+    pub fn tick_particle_engine(&mut self, lp: &mut crate::game::ClientTurn) {
         let mut laps = sunrise_level::spans::laps();
-        let world = &self.common.world;
+        let world = &lp.common.lv.world;
         let facts = self.common.res.facts();
         // SpellParticle.isCloseToScopingPlayer: the eye of a local player looking
         // through a spyglass in first person.
-        let scope_eye = self
+        let scope_eye = lp
             .common
+            .pl
             .player
             .as_ref()
-            .filter(|_| self.client.camera_type.is_first_person() && self.scoping())
+            .filter(|_| self.client.camera_type.is_first_person() && self.scoping(lp))
             .map(|p| {
                 [
                     p.position.x,
@@ -1063,8 +1163,9 @@ impl crate::game::ClientGame<'_> {
             world,
             facts,
             collision: self.common.collision,
-            player: self
+            player: lp
                 .common
+                .pl
                 .player
                 .as_ref()
                 .map(|p| ([p.position.x, p.position.y, p.position.z], p.velocity.y)),
@@ -1073,7 +1174,7 @@ impl crate::game::ClientGame<'_> {
         laps.lap("tp_level");
         // Resource packs' Polytone entity emitters on the player (#11486): fog, dust and
         // weather around them; nothing without such a pack.
-        if let Some(p) = &self.common.player {
+        if let Some(p) = lp.common.pl.player.as_ref() {
             let feet = [p.position.x, p.position.y, p.position.z];
             self.client
                 .particles
@@ -1086,30 +1187,38 @@ impl crate::game::ClientGame<'_> {
             .0
             .sample_tracking_bodies(|target| match target {
                 TrackingTarget::LocalPlayer => {
-                    self.common.player.as_ref().map(player_tracking_body)
+                    lp.common.pl.player.as_ref().map(player_tracking_body)
                 }
                 TrackingTarget::Entity(id) => {
                     if self.client.remote.is_some() {
-                        return self.remote_entity_tracking_body(id);
+                        return self.remote_entity_tracking_body(lp, id);
                     }
-                    self.common
-                        .mob_index
-                        .find_ref(&self.common.entities.mobs, id as u32)
-                        .map(|i| mob_tracking_body(&self.common.entities.mobs[i]))
+                    let key = self.client.replicas.key_by_wire_i32(id)?;
+                    let mob = lp.common.lv.bodies.mobs.get(key)?;
+                    Some(mob_tracking_body(mob, self.client.replica_store.base(key)?))
                 }
             });
         self.client.particles.0.tick_tracking(&level, bodies);
         laps.lap("tp_engine");
-        self.tick_pickups();
+        self.tick_pickups(lp);
         laps.lap("tp_pickups");
         let camera = self.client.particles.0.camera;
-        for (name, at, volume, pitch, delayed) in
+        for (name, at, volume, pitch, delayed, source) in
             std::mem::take(&mut self.client.particles.0.sounds)
         {
-            if delayed {
-                self.play_audio_distance_delayed(name, at, volume, pitch, camera);
-            } else {
-                self.play_audio(name, Some(at), volume, pitch);
+            match (delayed, source) {
+                (true, Some(source)) => {
+                    self.play_audio_distance_delayed_on(
+                        lp, source, name, at, volume, pitch, camera,
+                    );
+                }
+                (true, None) => {
+                    self.play_audio_distance_delayed(lp, name, at, volume, pitch, camera);
+                }
+                (false, Some(source)) => {
+                    self.play_audio_on(lp, source, name, Some(at), volume, pitch);
+                }
+                (false, None) => self.play_audio(lp, name, Some(at), volume, pitch),
             }
         }
     }
@@ -1117,9 +1226,9 @@ impl crate::game::ClientGame<'_> {
     /// The ticks the frame shows (animated textures, the HUD, a shader pack's clock): the
     /// client's, or under `SUNRISE_STILL` (`FixedStep::still`) the world's game time, which
     /// moves only while the world runs.
-    pub(in crate::game) fn visual_ticks(&self) -> u64 {
+    pub(in crate::game) fn visual_ticks(&self, _lp: &crate::game::ClientTurn) -> u64 {
         if self.common.clock.still() {
-            self.common.world.game_time.max(0) as u64
+            self.level_data.game_time.max(0) as u64
         } else {
             self.common.ticks
         }
@@ -1127,9 +1236,9 @@ impl crate::game::ClientGame<'_> {
 
     /// The clock of the animated textures: `Minecraft.runTick` ticks the `TextureManager`
     /// only while the level runs normally. Under `SUNRISE_STILL` it is the world's ticks.
-    pub(in crate::game::client_side) fn texture_clock(&self) -> u64 {
+    pub(in crate::game::client_side) fn texture_clock(&self, lp: &crate::game::ClientTurn) -> u64 {
         if self.common.clock.still() {
-            self.visual_ticks()
+            self.visual_ticks(lp)
         } else {
             self.client.texture_ticks
         }
@@ -1137,9 +1246,9 @@ impl crate::game::ClientGame<'_> {
 
     /// `Util.getMillis` for what the frame shows (the world border's scroll, the hearts' blink,
     /// the glint's under the switch): under `SUNRISE_STILL`, the world's ticks in milliseconds.
-    pub(in crate::game::client_side) fn visual_millis(&self) -> i64 {
+    pub(in crate::game::client_side) fn visual_millis(&self, lp: &crate::game::ClientTurn) -> i64 {
         if self.common.clock.still() {
-            self.visual_ticks() as i64 * 50
+            self.visual_ticks(lp) as i64 * 50
         } else {
             self.client.started.elapsed().as_millis() as i64
         }
@@ -1150,9 +1259,9 @@ impl crate::game::ClientGame<'_> {
     /// What the packs' Polytone animation modes read this tick (wiki "Variant Textures"): the
     /// time of day, the weather, and for expressions the packs' Polytone frame, or the time and
     /// weather alone when no Polytone pack makes one.
-    fn update_animation_inputs(&mut self) {
-        let (rain, thunder) = self.weather_levels(0.0);
-        let day_time = self.common.world.day_time;
+    fn update_animation_inputs(&mut self, lp: &mut crate::game::ClientTurn) {
+        let (rain, thunder) = self.weather_levels(lp, 0.0);
+        let day_time = self.common.day_time(&lp.common.lv);
         let frame = self
             .client
             .client_pack
@@ -1162,7 +1271,7 @@ impl crate::game::ClientGame<'_> {
             .unwrap_or_else(|| sunrise_level::environment::Frame {
                 rain,
                 thunder,
-                game_time: self.common.world.game_time,
+                game_time: self.level_data.game_time,
                 day_time,
                 ..Default::default()
             });
@@ -1182,17 +1291,19 @@ impl crate::game::ClientGame<'_> {
 /// ClientLevel.tickWeatherEffects uses the game time already advanced by tickTime.
 #[cfg(feature = "client")]
 pub(in crate::game::client_side) fn tick_client_weather_effects(
+    lp: &mut crate::game::ClientTurn,
     game: &mut crate::game::ClientGame<'_>,
 ) {
     let mut laps = sunrise_level::spans::laps();
     let cam_pos = game.client.view.position;
-    let rain = game.weather_levels(1.0).0;
+    let rain = game.weather_levels(lp, 1.0).0;
     // A mod's `tick_weather_effects` may take this tick's weather effects over.
     let weather_canceled = mod_api::__private::listened(mod_api::HookId::TickWeatherEffects) && {
         let mut canceled = false;
         game.native_tick_weather_effects(
-            game.common.dim.id(),
-            game.common.world.game_time,
+            lp,
+            lp.common.lv.dim().id(),
+            game.level_data.game_time,
             cam_pos,
             rain,
             &mut canceled,
@@ -1202,19 +1313,21 @@ pub(in crate::game::client_side) fn tick_client_weather_effects(
     if weather_canceled
         || rain <= 0.0
         || !game.client.settings.sunrise.weather
-        || game.common.eye_position().is_none()
+        || game.common.eye_position(&lp.common).is_none()
     {
         return;
     }
-    let world = &game.common.world;
+    let world = &lp.common.lv.world;
     let properties = &game.common.pack.assets.properties;
     let facts = game.common.res.facts();
     let biomes = world_biomes!(game.common);
-    let sea_level = game.weather_sea_level();
+    let sea_level = game.weather_sea_level(lp);
     let biome_zoom = game.client.streaming.biome_zoom;
     let weather_block = cam_pos.map(|v| v.floor() as i32);
     // ClientLevel.tickWeatherEffects: rain splashes around the camera, and the rain sound.
-    let mut random = LegacyRandom::new(game.common.world.game_time.wrapping_mul(312_987_231));
+    let mut random = sunrise_level::random_source::seeded_client(
+        game.level_data.game_time.wrapping_mul(312_987_231),
+    );
     let radius = game.client.settings.weather_radius;
     let diameter = 2 * radius + 1;
     let count = (0.225 * (diameter * diameter) as f32 * rain * rain) as i32
@@ -1304,7 +1417,7 @@ pub(in crate::game::client_side) fn tick_client_weather_effects(
             let p = at.map(|c| f64::from(c) + 0.5);
             // playLocalSound: guests make their own rain, so a host
             // must not capture it for them.
-            game.play_audio_unshared(name, Some(p), volume, pitch);
+            game.play_audio_unshared(lp, name, Some(p), volume, pitch);
         }
     }
     laps.lap("tp_rain");
@@ -1316,24 +1429,31 @@ impl crate::game::ClientGame<'_> {
     /// Whether an installed pack core shader reads expression uniforms this frame. A frame
     /// where no world runs excludes the text ([`Self::world_runs`]). The frame's expression
     /// context is made only when needed.
-    pub(in crate::game::client_side) fn reads_pack_expressions(&mut self) -> bool {
-        let world = self.world_runs();
+    pub(in crate::game::client_side) fn reads_pack_expressions(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
+        let world = self.world_runs(lp);
         (self.client.renderer.0.as_mut()).is_some_and(|r| r.reads_pack_expressions(world))
     }
 
     /// Whether an installed pack core shader reads Polytone's `PolyGlobals` this frame (the
     /// text's only where a world runs).
-    pub(in crate::game::client_side) fn reads_poly_globals(&mut self) -> bool {
-        let world = self.world_runs();
+    pub(in crate::game::client_side) fn reads_poly_globals(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
+        let world = self.world_runs(lp);
         (self.client.renderer.0.as_mut()).is_some_and(|r| r.reads_poly_globals(world))
     }
 
     /// The frame's `PolyGlobals` for the pack core shaders that read them; none leaves them 0.
     pub(in crate::game::client_side) fn give_poly_globals(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         globals: Option<&sunrise_client::polytone_post::PolyGlobals>,
     ) {
-        let world = self.world_runs();
+        let world = self.world_runs(lp);
         if let Some(renderer) = self.client.renderer.0.as_mut() {
             renderer.set_poly_globals(globals.map(|g| g.bytes()).as_ref(), world);
         }
@@ -1344,9 +1464,10 @@ impl crate::game::ClientGame<'_> {
     /// pipeline prepares its draw.
     pub(in crate::game::client_side) fn evaluate_pack_expressions(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         frame: Option<&sunrise_level::environment::Frame>,
     ) {
-        let world = self.world_runs();
+        let world = self.world_runs(lp);
         if let (Some(frame), Some(renderer)) = (frame, self.client.renderer.0.as_mut()) {
             renderer.evaluate_pack_expressions(frame, world);
         }
@@ -1355,8 +1476,8 @@ impl crate::game::ClientGame<'_> {
     /// Whether the text's Polytone blocks are given this frame: only where a world runs. On a
     /// title frame (the title screen and its menus) the renderer writes them as 0, as it does on
     /// the loading, file fixer and saving screens' frames.
-    fn world_runs(&self) -> bool {
-        !self.shows_panorama()
+    fn world_runs(&self, lp: &crate::game::ClientTurn) -> bool {
+        !self.shows_panorama(lp)
     }
 }
 
@@ -1457,52 +1578,56 @@ mod tests {
             }
         }
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let registry = &game.pack.assets.registry;
-            let state = |name: &str| registry.default_state(name).unwrap();
-            let (air, stone, dirt, fire) = (
-                state("minecraft:air"),
-                state("minecraft:stone"),
-                state("minecraft:dirt"),
-                state("minecraft:fire"),
-            );
-            game.common.world.chunks.insert(
-                (0, 0),
-                Arc::new(Chunk::with_layout(0, 0, game.common.world.layout())),
-            );
-            // The eye is at y 65.62, so all eight test points are in block (0, 65, 0).
-            let mut player = sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::ZERO);
-            player.position = Vec3::new(0.5, 64.0, 0.5);
-            player.fire_ticks = 100;
-            game.player = Some(player);
-            let effects = |game: &mut crate::game::ClientGame<'_>, block| {
-                game.world.set(0, 65, 0, block).unwrap();
-                let p = game.player.as_ref().unwrap();
-                let eye = [0.5, 64.0 + f64::from(p.dimensions.eye_height), 0.5];
-                let effects = game.block_screen_effects(p, eye, 0.0, [854, 480], 1.0);
-                assert!(effects.custom.iter().all(Option::is_none));
-                (effects.block, effects.water, effects.on_fire)
-            };
-            let open = effects(game, air);
-            let in_dirt = effects(game, dirt);
-            assert_eq!(effects(game, stone), (Some(stone), false, true));
-            let mods: Mods = vec![ModEntry::new("screen-effect", Box::new(Mod(stone)))].into();
-            mod_platform::testing::with_mods(mods, || {
-                assert_eq!(effects(game, stone), open);
-                assert_eq!(effects(game, dirt), in_dirt);
-            });
-            assert_eq!(in_dirt, (Some(dirt), false, true));
-            assert_eq!(open, (None, false, true));
-            let seen = SEEN.lock().unwrap();
-            let feet = BlockPos::new(0, 64, 0);
-            assert_eq!(
-                seen[..],
-                [
-                    (BlockScreenEffect::Block, stone, BlockPos::new(0, 65, 0)),
-                    (BlockScreenEffect::Fire, fire, feet),
-                    (BlockScreenEffect::Block, dirt, BlockPos::new(0, 65, 0)),
-                    (BlockScreenEffect::Fire, fire, feet),
-                ]
-            );
+            game.with_here(|game, lp| {
+                let registry = &game.pack.assets.registry;
+                let state = |name: &str| registry.default_state(name).unwrap();
+                let (air, stone, dirt, fire) = (
+                    state("minecraft:air"),
+                    state("minecraft:stone"),
+                    state("minecraft:dirt"),
+                    state("minecraft:fire"),
+                );
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    Arc::new(Chunk::with_layout(0, 0, lp.common.lv.world.layout())),
+                );
+                // The eye is at y 65.62, so all eight test points are in block (0, 65, 0).
+                let mut player = sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::ZERO);
+                player.position = Vec3::new(0.5, 64.0, 0.5);
+                player.fire_ticks = 100;
+                lp.common.pl.player.set_live(player);
+                let effects = |game: &mut crate::game::ClientGame<'_>,
+                               lp: &mut crate::game::ClientTurn,
+                               block| {
+                    lp.common.lv.world.set(0, 65, 0, block).unwrap();
+                    let p = lp.common.pl.player.as_ref().unwrap();
+                    let eye = [0.5, 64.0 + f64::from(p.dimensions.eye_height), 0.5];
+                    let effects = game.block_screen_effects(lp, p, eye, 0.0, [854, 480], 1.0);
+                    assert!(effects.custom.iter().all(Option::is_none));
+                    (effects.block, effects.water, effects.on_fire)
+                };
+                let open = effects(game, lp, air);
+                let in_dirt = effects(game, lp, dirt);
+                assert_eq!(effects(game, lp, stone), (Some(stone), false, true));
+                let mods: Mods = vec![ModEntry::new("screen-effect", Box::new(Mod(stone)))].into();
+                mod_platform::testing::with_mods(mods, || {
+                    assert_eq!(effects(game, lp, stone), open);
+                    assert_eq!(effects(game, lp, dirt), in_dirt);
+                });
+                assert_eq!(in_dirt, (Some(dirt), false, true));
+                assert_eq!(open, (None, false, true));
+                let seen = SEEN.lock().unwrap();
+                let feet = BlockPos::new(0, 64, 0);
+                assert_eq!(
+                    seen[..],
+                    [
+                        (BlockScreenEffect::Block, stone, BlockPos::new(0, 65, 0)),
+                        (BlockScreenEffect::Fire, fire, feet),
+                        (BlockScreenEffect::Block, dirt, BlockPos::new(0, 65, 0)),
+                        (BlockScreenEffect::Fire, fire, feet),
+                    ]
+                );
+            })
         });
     }
 }

@@ -57,58 +57,63 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_level_numbers_its_passages_and_refuses_past_its_caps() {
         with_game(|game| {
-            let level = game.level(game.dim.id()).unwrap();
-            let in_chunk = |cx: i32, i: u32| Passage {
-                origin: Vec3::new(f64::from(cx * 16) + 0.5, 65.5, f64::from(i) + 0.5),
-                ..doorway()
-            };
-            for i in 0..8 {
-                let id = game.level_register_passage(level, in_chunk(0, i)).unwrap();
-                assert_eq!(id, PassageId::from_raw(u64::from(i) + 1));
-            }
-            assert_eq!(
-                game.level_register_passage(level, in_chunk(0, 8)),
-                Err(Refused::ChunkFull { limit: 8 })
-            );
-            for cx in 1..32 {
+            game.with_turn(|game, lp| {
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let in_chunk = |cx: i32, i: u32| Passage {
+                    origin: Vec3::new(f64::from(cx * 16) + 0.5, 65.5, f64::from(i) + 0.5),
+                    ..doorway()
+                };
                 for i in 0..8 {
-                    game.level_register_passage(level, in_chunk(cx, i)).unwrap();
+                    let id = game
+                        .level_register_passage(lp, level, in_chunk(0, i))
+                        .unwrap();
+                    assert_eq!(id, PassageId::from_raw(u64::from(i) + 1));
                 }
-            }
-            assert_eq!(
-                game.level_register_passage(level, in_chunk(40, 0)),
-                Err(Refused::LevelFull { limit: 256 })
-            );
-            assert!(game.level_remove_passage(level, PassageId::from_raw(3)));
-            assert!(!game.level_remove_passage(level, PassageId::from_raw(3)));
-            assert!(!game.level_remove_passage(level, PassageId::from_raw(999)));
-            assert_eq!(
-                game.level_register_passage(level, in_chunk(0, 8)),
-                Ok(PassageId::from_raw(257)),
-                "the freed place, under a new number"
-            );
-            assert_eq!(
-                game.level_register_passage(level, in_chunk(40, 0)),
-                Err(Refused::LevelFull { limit: 256 })
-            );
-            let stale = LevelRef::new(WorldEpoch::new(0), game.dim.key());
-            assert_eq!(
-                game.level_register_passage(stale, doorway()),
-                Err(Refused::Stale)
-            );
-            assert!(!game.level_remove_passage(stale, PassageId::from_raw(1)));
-            // The last id is given once; then registration is refused, nothing given twice.
-            game.passages.last = u64::MAX - 1;
-            assert!(game.level_remove_passage(level, PassageId::from_raw(4)));
-            assert_eq!(
-                game.level_register_passage(level, in_chunk(0, 9)),
-                Ok(PassageId::from_raw(u64::MAX))
-            );
-            assert!(game.level_remove_passage(level, PassageId::from_raw(5)));
-            assert_eq!(
-                game.level_register_passage(level, in_chunk(0, 10)),
-                Err(Refused::NoIdsLeft)
-            );
+                assert_eq!(
+                    game.level_register_passage(lp, level, in_chunk(0, 8)),
+                    Err(Refused::ChunkFull { limit: 8 })
+                );
+                for cx in 1..32 {
+                    for i in 0..8 {
+                        game.level_register_passage(lp, level, in_chunk(cx, i))
+                            .unwrap();
+                    }
+                }
+                assert_eq!(
+                    game.level_register_passage(lp, level, in_chunk(40, 0)),
+                    Err(Refused::LevelFull { limit: 256 })
+                );
+                assert!(game.level_remove_passage(lp, level, PassageId::from_raw(3)));
+                assert!(!game.level_remove_passage(lp, level, PassageId::from_raw(3)));
+                assert!(!game.level_remove_passage(lp, level, PassageId::from_raw(999)));
+                assert_eq!(
+                    game.level_register_passage(lp, level, in_chunk(0, 8)),
+                    Ok(PassageId::from_raw(257)),
+                    "the freed place, under a new number"
+                );
+                assert_eq!(
+                    game.level_register_passage(lp, level, in_chunk(40, 0)),
+                    Err(Refused::LevelFull { limit: 256 })
+                );
+                let stale = LevelRef::new(WorldEpoch::new(0), lp.common.lv.dim().key());
+                assert_eq!(
+                    game.level_register_passage(lp, stale, doorway()),
+                    Err(Refused::Stale)
+                );
+                assert!(!game.level_remove_passage(lp, stale, PassageId::from_raw(1)));
+                // The last id is given once; then registration is refused, nothing given twice.
+                game.passages.last = u64::MAX - 1;
+                assert!(game.level_remove_passage(lp, level, PassageId::from_raw(4)));
+                assert_eq!(
+                    game.level_register_passage(lp, level, in_chunk(0, 9)),
+                    Ok(PassageId::from_raw(u64::MAX))
+                );
+                assert!(game.level_remove_passage(lp, level, PassageId::from_raw(5)));
+                assert_eq!(
+                    game.level_register_passage(lp, level, in_chunk(0, 10)),
+                    Err(Refused::NoIdsLeft)
+                );
+            });
         });
         // Client refusal is enforced at compile time (`ClientGame` lacks server passage writes).
     }
@@ -120,23 +125,25 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn passages_go_with_their_level_and_world() {
         with_game(|game| {
-            let level = game.level(game.dim.id()).unwrap();
-            assert_eq!(
-                game.level_register_passage(level, doorway()),
-                Ok(PassageId::from_raw(1))
-            );
-            game.close_loaded_levels_for_stop();
-            assert!(game.passages.index.is_empty() && game.passages.dirty.is_empty());
-            assert!(!game.level_remove_passage(level, PassageId::from_raw(1)));
-            game.native_level_opened(game.dim);
-            for i in 0..8 {
-                let id = game.level_register_passage(level, doorway()).unwrap();
-                assert_eq!(id, PassageId::from_raw(i + 2));
-            }
-            game.passages.held.insert(PassageId::from_raw(1), doorway());
-            game.native_lifecycle_world_closed();
-            assert!(game.passages.levels.is_empty() && game.passages.index.is_empty());
-            assert!(game.passages.dirty.is_empty() && game.passages.held.is_empty());
+            game.with_turn(|game, lp| {
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                assert_eq!(
+                    game.level_register_passage(lp, level, doorway()),
+                    Ok(PassageId::from_raw(1))
+                );
+                game.close_loaded_levels_for_stop(lp);
+                assert!(game.passages.index.is_empty() && game.passages.dirty.is_empty());
+                assert!(!game.level_remove_passage(lp, level, PassageId::from_raw(1)));
+                game.native_level_opened(lp, lp.common.lv.dim());
+                for i in 0..8 {
+                    let id = game.level_register_passage(lp, level, doorway()).unwrap();
+                    assert_eq!(id, PassageId::from_raw(i + 2));
+                }
+                game.passages.held.insert(PassageId::from_raw(1), doorway());
+                game.native_lifecycle_world_closed(lp);
+                assert!(game.passages.levels.is_empty() && game.passages.index.is_empty());
+                assert!(game.passages.dirty.is_empty() && game.passages.held.is_empty());
+            });
         });
     }
     /// A destination in another level is registered only while that level is open: one that
@@ -147,27 +154,29 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_destination_level_must_be_open_and_another_level() {
         with_game(|game| {
-            let level = game.level(game.dim.id()).unwrap();
-            let to = |key| Passage {
-                destination_level: Some(key),
-                ..doorway()
-            };
-            assert_eq!(
-                game.level_register_passage(level, to(DimensionKey::NETHER)),
-                Err(Refused::UnknownLevel),
-                "not open"
-            );
-            assert_eq!(
-                game.level_register_passage(level, to(level.dimension())),
-                Err(Refused::UnknownLevel),
-                "its own level"
-            );
-            assert!(game.passages.index.is_empty());
-            game.enter_level(Dim::Nether).unwrap();
-            assert_eq!(
-                game.level_register_passage(level, to(DimensionKey::NETHER)),
-                Ok(PassageId::from_raw(1))
-            );
+            game.with_turn(|game, lp| {
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let to = |key| Passage {
+                    destination_level: Some(key),
+                    ..doorway()
+                };
+                assert_eq!(
+                    game.level_register_passage(lp, level, to(DimensionKey::NETHER)),
+                    Err(Refused::UnknownLevel),
+                    "not open"
+                );
+                assert_eq!(
+                    game.level_register_passage(lp, level, to(level.dimension())),
+                    Err(Refused::UnknownLevel),
+                    "its own level"
+                );
+                assert!(game.passages.index.is_empty());
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                assert_eq!(
+                    game.level_register_passage(lp, level, to(DimensionKey::NETHER)),
+                    Ok(PassageId::from_raw(1))
+                );
+            });
         });
     }
     /// A passage into another level is registered but not sent: neither at the tick's end
@@ -176,42 +185,44 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_passage_into_another_level_is_not_sent_to_the_clients() {
         with_guests(|game| {
-            game.enter_level(Dim::Nether).unwrap();
-            game.enter_level(Dim::Overworld).unwrap();
-            game.native_lifecycle.world_open_ready().unwrap();
-            let receivers = listen(game, ["sunrise", "vanilla"]);
-            let level = game.level(game.dim.id()).unwrap();
-            let far = Passage {
-                destination_level: Some(DimensionKey::NETHER),
-                ..doorway()
-            };
-            assert_eq!(
-                game.level_register_passage(level, far),
-                Ok(PassageId::from_raw(1))
-            );
-            assert_eq!(
-                game.level_register_passage(level, doorway()),
-                Ok(PassageId::from_raw(2))
-            );
-            for cz in -1..=1 {
-                for cx in -1..=1 {
-                    let mut chunk = Chunk::empty(cx, cz);
-                    chunk.lit = true;
-                    game.world.chunks.insert((cx, cz), Arc::new(chunk));
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                game.native_lifecycle.world_open_ready().unwrap();
+                let receivers = listen(game, ["sunrise", "vanilla"]);
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let far = Passage {
+                    destination_level: Some(DimensionKey::NETHER),
+                    ..doorway()
+                };
+                assert_eq!(
+                    game.level_register_passage(lp, level, far),
+                    Ok(PassageId::from_raw(1))
+                );
+                assert_eq!(
+                    game.level_register_passage(lp, level, doorway()),
+                    Ok(PassageId::from_raw(2))
+                );
+                for cz in -1..=1 {
+                    for cx in -1..=1 {
+                        let mut chunk = Chunk::empty(cx, cz);
+                        chunk.lit = true;
+                        lp.common.lv.world.chunks.insert((cx, cz), Arc::new(chunk));
+                    }
                 }
-            }
-            let hub = &mut game.server.lan.as_mut().unwrap().hub;
-            hub.ticks = 10;
-            hub.guests.update_all(|g| g.max_unacknowledged = 64);
-            let mut sent = Vec::new();
-            for _ in 0..5 {
-                game.tick_lan(false);
-                sent.extend(packets(&receivers[0]));
-            }
-            assert_eq!(
-                passage_messages(&sent),
-                [Message::Add(vec![doorway_form(2)])]
-            );
+                let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                hub.ticks = 10;
+                hub.guests.update_all(|g| g.max_unacknowledged = 64);
+                let mut sent = Vec::new();
+                for _ in 0..5 {
+                    game.tick_lan(lp, false);
+                    sent.extend(packets(&receivers[0]));
+                }
+                assert_eq!(
+                    passage_messages(&sent),
+                    [Message::Add(vec![doorway_form(2)])]
+                );
+            });
         });
     }
     /// In the real order of a server tick: a registration with no client holding the
@@ -221,10 +232,11 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_passage_follows_its_chunk_to_the_sunrise_clients() {
         with_guests(|game| {
+            game.with_turn(|game, lp| {
             game.native_lifecycle.world_open_ready().unwrap();
             let receivers = listen(game, ["sunrise", "vanilla"]);
-            let level = game.level(game.dim.id()).unwrap();
-            let id = game.level_register_passage(level, doorway()).unwrap();
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            let id = game.level_register_passage(lp, level, doorway()).unwrap();
             game.flush_passages();
             assert!(
                 receivers
@@ -235,7 +247,7 @@ pub(crate) mod tests {
                 for cx in -1..=1 {
                     let mut chunk = Chunk::empty(cx, cz);
                     chunk.lit = true;
-                    game.world.chunks.insert((cx, cz), Arc::new(chunk));
+                    lp.common.lv.world.chunks.insert((cx, cz), Arc::new(chunk));
                 }
             }
             let hub = &mut game.server.lan.as_mut().unwrap().hub;
@@ -243,7 +255,7 @@ pub(crate) mod tests {
             hub.guests.update_all(|g| g.max_unacknowledged = 64);
             let mut sent: Vec<Vec<Clientbound>> = vec![Vec::new(), Vec::new()];
             for _ in 0..5 {
-                game.tick_lan(false);
+                game.tick_lan(lp, false);
                 for (rx, sent) in receivers.iter().zip(&mut sent) {
                     sent.extend(packets(rx));
                 }
@@ -270,12 +282,13 @@ pub(crate) mod tests {
                 "never to a vanilla client"
             );
 
-            assert!(game.level_remove_passage(level, id));
-            game.tick_lan(false);
+            assert!(game.level_remove_passage(lp, level, id));
+            game.tick_lan(lp, false);
             assert_eq!(
                 passage_messages(&packets(&receivers[0])),
                 [Message::Remove(vec![1])]
             );
+        });
         });
     }
     /// A passage registered and removed before the tick's end is never told and leaves no
@@ -285,44 +298,46 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn churn_before_the_tick_end_keeps_and_sends_nothing() {
         with_guests(|game| {
-            game.native_lifecycle.world_open_ready().unwrap();
-            let receivers = listen(game, ["sunrise", "sunrise"]);
-            let hub = &mut game.server.lan.as_mut().unwrap().hub;
-            hub.guests.update_all(|g| {
-                g.center = Some((0, 0));
-                g.sent_chunks.insert((0, 0));
-            });
-            let level = game.level(game.dim.id()).unwrap();
-            for _ in 0..1000 {
-                let id = game.level_register_passage(level, doorway()).unwrap();
-                assert!(game.level_remove_passage(level, id));
-            }
-            assert!(game.passages.dirty.is_empty() && game.passages.index.is_empty());
-            game.flush_passages();
-            assert!(
-                receivers
-                    .iter()
-                    .all(|rx| passage_messages(&packets(rx)).is_empty())
-            );
-
-            let kept = game.level_register_passage(level, doorway()).unwrap();
-            game.flush_passages();
-            for _ in 0..1000 {
-                let id = game.level_register_passage(level, doorway()).unwrap();
-                assert!(game.level_remove_passage(level, id));
-            }
-            assert!(game.level_remove_passage(level, kept));
-            assert_eq!(game.passages.dirty.len(), 1, "only the told one's removal");
-            game.flush_passages();
-            for rx in &receivers {
-                assert_eq!(
-                    passage_messages(&packets(rx)),
-                    [
-                        Message::Add(vec![doorway_form(1001)]),
-                        Message::Remove(vec![1001])
-                    ]
+            game.with_turn(|game, lp| {
+                game.native_lifecycle.world_open_ready().unwrap();
+                let receivers = listen(game, ["sunrise", "sunrise"]);
+                let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                hub.guests.update_all(|g| {
+                    g.center = Some((0, 0));
+                    g.sent_chunks.insert((0, 0));
+                });
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                for _ in 0..1000 {
+                    let id = game.level_register_passage(lp, level, doorway()).unwrap();
+                    assert!(game.level_remove_passage(lp, level, id));
+                }
+                assert!(game.passages.dirty.is_empty() && game.passages.index.is_empty());
+                game.flush_passages();
+                assert!(
+                    receivers
+                        .iter()
+                        .all(|rx| passage_messages(&packets(rx)).is_empty())
                 );
-            }
+
+                let kept = game.level_register_passage(lp, level, doorway()).unwrap();
+                game.flush_passages();
+                for _ in 0..1000 {
+                    let id = game.level_register_passage(lp, level, doorway()).unwrap();
+                    assert!(game.level_remove_passage(lp, level, id));
+                }
+                assert!(game.level_remove_passage(lp, level, kept));
+                assert_eq!(game.passages.dirty.len(), 1, "only the told one's removal");
+                game.flush_passages();
+                for rx in &receivers {
+                    assert_eq!(
+                        passage_messages(&packets(rx)),
+                        [
+                            Message::Add(vec![doorway_form(1001)]),
+                            Message::Remove(vec![1001])
+                        ]
+                    );
+                }
+            })
         });
     }
     /// The LAN closes and opens again with a passage live: the new hub records the chunks
@@ -335,11 +350,12 @@ pub(crate) mod tests {
         use sunrise_protocol::packets::configuration::ClientInformation;
         use sunrise_sim::lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig};
         with_guests(|game| {
+            game.with_turn(|game, lp| {
             game.native_lifecycle.world_open_ready().unwrap();
-            let level = game.level(game.dim.id()).unwrap();
-            game.level_register_passage(level, doorway()).unwrap();
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            game.level_register_passage(lp, level, doorway()).unwrap();
             game.flush_passages();
-            game.lan_disconnect(false);
+            game.lan_disconnect(lp, false);
             let settings = LanSettings {
                 port: 0,
                 guest_commands: false,
@@ -358,7 +374,6 @@ pub(crate) mod tests {
                 hardcore: false,
                 view_distance: 2,
                 simulation_distance: 2,
-                dimension: game.dim.id().to_owned(),
                 allow_flight: true,
                 seed: 0,
                 max_players: 2,
@@ -366,7 +381,7 @@ pub(crate) mod tests {
                 levels: game.server.level_shapes.clone(),
                 level_seeds: game.server.levels.0.runtime.seeds(),
             };
-            game.lan_host(settings, net, config).unwrap();
+            game.lan_host(lp, settings, net, config).unwrap();
             assert!(
                 game.server
                     .lan
@@ -380,11 +395,28 @@ pub(crate) mod tests {
                 for cx in -1..=1 {
                     let mut chunk = Chunk::empty(cx, cz);
                     chunk.lit = true;
-                    game.world.chunks.insert((cx, cz), Arc::new(chunk));
+                    lp.common.lv.world.chunks.insert((cx, cz), Arc::new(chunk));
                 }
             }
             let (tx, rx) = mpsc::channel();
+            let key = sunrise_sim::lan::PlayerSlab::allocate(
+                &mut game.server.players,
+                sunrise_sim::lan::ActorIdentity {
+                    conn: 14,
+                    uuid: 14,
+                    entity_id: 14,
+                    fake: false,
+                    name: "late".into(),
+                },
+            ).unwrap();
+            game.server
+                .players
+                .get_mut(key)
+                .unwrap()
+                .body_parts()
+                .seed([3.0, 64.0, 5.0]);
             let mut guest = Guest::new(
+                key,
                 Joined {
                     conn: 14,
                     uuid: 14,
@@ -405,9 +437,9 @@ pub(crate) mod tests {
             guest.max_unacknowledged = 64;
             let hub = &mut game.server.lan.as_mut().unwrap().hub;
             hub.ticks = 10;
-            hub.guests.push(guest);
+            hub.guests.push(guest, &mut game.server.players);
             // One tick: its level pass sends the chunks, its end flushes the passages.
-            game.tick_lan(false);
+            game.tick_lan(lp, false);
             let sent = packets(&rx);
             let chunk = sent
                 .iter()
@@ -425,6 +457,7 @@ pub(crate) mod tests {
                 [Message::Add(vec![doorway_form(1)])]
             );
         });
+        });
     }
     /// A Sunrise arrival held for a hand-over is sent its chunks, so it is told their
     /// passages too; a held vanilla client is not.
@@ -432,23 +465,25 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_held_arrival_is_told_its_chunks_passages() {
         with_guests(|game| {
-            game.native_lifecycle.world_open_ready().unwrap();
-            let receivers = listen(game, ["sunrise", "vanilla"]);
-            let hub = &mut game.server.lan.as_mut().unwrap().hub;
-            hub.guests.update_all(|g| {
-                g.placed = false;
-                g.held = true;
-                g.center = Some((0, 0));
-                g.sent_chunks.insert((0, 0));
+            game.with_turn(|game, lp| {
+                game.native_lifecycle.world_open_ready().unwrap();
+                let receivers = listen(game, ["sunrise", "vanilla"]);
+                let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                hub.guests.update_all(|g| {
+                    g.placed = false;
+                    g.held = true;
+                    g.center = Some((0, 0));
+                    g.sent_chunks.insert((0, 0));
+                });
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                game.level_register_passage(lp, level, doorway()).unwrap();
+                game.flush_passages();
+                assert_eq!(
+                    passage_messages(&packets(&receivers[0])),
+                    [Message::Add(vec![doorway_form(1)])]
+                );
+                assert!(passage_messages(&packets(&receivers[1])).is_empty());
             });
-            let level = game.level(game.dim.id()).unwrap();
-            game.level_register_passage(level, doorway()).unwrap();
-            game.flush_passages();
-            assert_eq!(
-                passage_messages(&packets(&receivers[0])),
-                [Message::Add(vec![doorway_form(1)])]
-            );
-            assert!(passage_messages(&packets(&receivers[1])).is_empty());
         });
     }
     /// Two chunk sends in one tick: the first gives a new passage to guest 12 with its
@@ -472,59 +507,66 @@ pub(crate) mod tests {
         mod_platform::testing::with_mods(mods.into(), || {
             let mut twelve = Vec::new();
             with_guests(|game| {
-                game.native_lifecycle.world_open_ready().unwrap();
-                let receivers = listen(game, ["sunrise", "sunrise"]);
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let dimension = game.dim.id().to_owned();
-                let hub = &mut game.server.lan.as_mut().unwrap().hub;
-                hub.guests.update_all(|g| {
-                    g.center = Some((0, 0));
-                    g.sent_chunks.insert((0, 0));
+                game.with_turn(|game, lp| {
+                    game.native_lifecycle.world_open_ready().unwrap();
+                    let receivers = listen(game, ["sunrise", "sunrise"]);
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    let dimension = lp.common.lv.dim().id().to_owned();
+                    let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                    hub.guests.update_all(|g| {
+                        g.center = Some((0, 0));
+                        g.sent_chunks.insert((0, 0));
+                    });
+                    let sent = |uuid: u128| ChunkWatch {
+                        kind: ChunkWatchKind::Sent,
+                        uuid,
+                        entity_id: uuid as i32,
+                        chunk: [0, 0],
+                    };
+                    hub.chunk_watches = ChunkWatchLog::new(vec![LevelWatches {
+                        dimension,
+                        watches: vec![sent(12), sent(13)],
+                    }]);
+                    let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                    let id = game.level_register_passage(lp, level, doorway()).unwrap();
+                    assert_eq!(id, PassageId::from_raw(1));
+                    game.run_chunk_watches(lp);
+                    game.flush_passages();
+                    twelve = packets(&receivers[0]);
+                    assert_eq!(
+                        passage_messages(&twelve),
+                        [
+                            Message::Add(vec![doorway_form(1)]),
+                            Message::Remove(vec![1])
+                        ]
+                    );
+                    assert_eq!(
+                        passage_messages(&packets(&receivers[1])),
+                        [Message::Remove(vec![1])]
+                    );
                 });
-                let sent = |uuid: u128| ChunkWatch {
-                    kind: ChunkWatchKind::Sent,
-                    uuid,
-                    entity_id: uuid as i32,
-                    chunk: [0, 0],
-                };
-                hub.chunk_watches = ChunkWatchLog::new(vec![LevelWatches {
-                    dimension,
-                    watches: vec![sent(12), sent(13)],
-                }]);
-                let level = game.level(game.dim.id()).unwrap();
-                let id = game.level_register_passage(level, doorway()).unwrap();
-                assert_eq!(id, PassageId::from_raw(1));
-                game.run_chunk_watches();
-                game.flush_passages();
-                twelve = packets(&receivers[0]);
-                assert_eq!(
-                    passage_messages(&twelve),
-                    [
-                        Message::Add(vec![doorway_form(1)]),
-                        Message::Remove(vec![1])
-                    ]
-                );
-                assert_eq!(
-                    passage_messages(&packets(&receivers[1])),
-                    [Message::Remove(vec![1])]
-                );
             });
             // Guest 12's client, given what it was sent, holds nothing.
             with_client_game(|client| {
-                client
-                    .world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                for p in &twelve {
-                    if let Clientbound::CustomPayload(p) = p
-                        && p.channel == "sunrise:passage_sync"
-                    {
-                        assert!(client.remote_passage_sync(&p.data).is_empty());
+                client.with_here(|client, lp| {
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    for p in &twelve {
+                        if let Clientbound::CustomPayload(p) = p
+                            && p.channel == "sunrise:passage_sync"
+                        {
+                            assert!(client.remote_passage_sync(lp, &p.data).is_empty());
+                        }
                     }
-                }
-                assert!(client.passages.held.is_empty());
+                    assert!(client.passages.held.is_empty());
+                });
             });
         });
     }
@@ -537,57 +579,67 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn the_window_keeps_only_passages_it_can_hold() {
         with_client_game(|game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let send = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
-                        message: Message| {
-                game.remote_passage_sync(&encode(&message).unwrap())
-            };
-            let bad = PassageForm {
-                width: f64::NAN,
-                ..doorway_form(2)
-            };
-            let skewed = PassageForm {
-                axis_h: [1.0, 0.0, 0.0],
-                ..doorway_form(3)
-            };
-            let elsewhere = PassageForm {
-                origin: [80.5, 65.5, 8.5],
-                ..doorway_form(4)
-            };
-            let refused = send(
-                game,
-                Message::Add(vec![doorway_form(1), bad, skewed, elsewhere]),
-            );
-            assert_eq!(
-                refused,
-                [
-                    (2, HeldRefusal::Bad(Refused::NotFinite)),
-                    (3, HeldRefusal::Bad(Refused::BadAxes)),
-                    (4, HeldRefusal::ChunkNotHeld),
-                ]
-            );
-            assert_eq!(
-                game.passages.held.get(&PassageId::from_raw(1)),
-                Some(&doorway())
-            );
+            game.with_here(|game, lp| {
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let send = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                            lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                            message: Message| {
+                    game.remote_passage_sync(lp, &encode(&message).unwrap())
+                };
+                let bad = PassageForm {
+                    width: f64::NAN,
+                    ..doorway_form(2)
+                };
+                let skewed = PassageForm {
+                    axis_h: [1.0, 0.0, 0.0],
+                    ..doorway_form(3)
+                };
+                let elsewhere = PassageForm {
+                    origin: [80.5, 65.5, 8.5],
+                    ..doorway_form(4)
+                };
+                let refused = send(
+                    game,
+                    lp,
+                    Message::Add(vec![doorway_form(1), bad, skewed, elsewhere]),
+                );
+                assert_eq!(
+                    refused,
+                    [
+                        (2, HeldRefusal::Bad(Refused::NotFinite)),
+                        (3, HeldRefusal::Bad(Refused::BadAxes)),
+                        (4, HeldRefusal::ChunkNotHeld),
+                    ]
+                );
+                assert_eq!(
+                    game.passages.held.get(&PassageId::from_raw(1)),
+                    Some(&doorway())
+                );
 
-            let many = |ids: std::ops::Range<u64>| Message::Add(ids.map(doorway_form).collect());
-            assert!(send(game, many(10..210)).is_empty());
-            let refused = send(game, many(210..270));
-            assert_eq!(game.passages.held.len(), 256);
-            assert_eq!(refused.len(), 5);
-            assert!(refused.iter().all(|(_, why)| *why == HeldRefusal::Full));
-            assert_eq!(refused[0].0, 265);
-            assert!(send(game, many(10..11)).is_empty(), "a number sent again");
+                let many =
+                    |ids: std::ops::Range<u64>| Message::Add(ids.map(doorway_form).collect());
+                assert!(send(game, lp, many(10..210)).is_empty());
+                let refused = send(game, lp, many(210..270));
+                assert_eq!(game.passages.held.len(), 256);
+                assert_eq!(refused.len(), 5);
+                assert!(refused.iter().all(|(_, why)| *why == HeldRefusal::Full));
+                assert_eq!(refused[0].0, 265);
+                assert!(
+                    send(game, lp, many(10..11)).is_empty(),
+                    "a number sent again"
+                );
 
-            send(game, Message::Remove(vec![1]));
-            assert_eq!(game.passages.held.len(), 255);
-            game.client_chunk_unload(1, 0, true);
-            assert_eq!(game.passages.held.len(), 255);
-            game.client_chunk_unload(0, 0, true);
-            assert!(game.passages.held.is_empty());
+                send(game, lp, Message::Remove(vec![1]));
+                assert_eq!(game.passages.held.len(), 255);
+                game.client_chunk_unload(lp, 1, 0, true);
+                assert_eq!(game.passages.held.len(), 255);
+                game.client_chunk_unload(lp, 0, 0, true);
+                assert!(game.passages.held.is_empty());
+            });
         });
     }
 }
@@ -624,6 +676,7 @@ mod cross_tests {
     /// tracking them; 12 stands loaded at `at`. The doorway is passage 1.
     fn scene(
         game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
         at: [f64; 3],
     ) -> mpsc::Receiver<sunrise_sim::lan::Out> {
         game.native_lifecycle.world_open_ready().unwrap();
@@ -641,9 +694,9 @@ mod cross_tests {
                     chunk.set(x, 64, z, stone);
                 }
             }
-            game.world.chunks.insert((cx, 0), Arc::new(chunk));
+            lp.common.lv.world.chunks.insert((cx, 0), Arc::new(chunk));
         }
-        let dimension = game.dim.id().to_owned();
+        let dimension = lp.common.lv.dim().id().to_owned();
         let mut receivers = listen(game, ["sunrise", "sunrise"]);
         game.server
             .lan
@@ -657,15 +710,29 @@ mod cross_tests {
                 g.load_timeout = 0;
                 g.center = Some((0, 0));
                 g.sent_chunks.extend([(0, 0), (1, 0)]);
-                g.position = at;
-                g.previous_position = at;
                 g.first_good = at;
-                g.on_ground = true;
             });
-        let level = game.level(game.dim.id()).unwrap();
-        let id = game.level_register_passage(level, near_doorway()).unwrap();
+        let keys: Vec<_> = game
+            .server
+            .lan
+            .as_ref()
+            .unwrap()
+            .hub
+            .guests
+            .iter()
+            .map(|g| g.player)
+            .collect();
+        for key in keys {
+            let mut body = game.server.players.get_mut(key).unwrap().body_parts();
+            body.seed(at);
+            body.body.set_on_ground(true);
+        }
+        let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+        let id = game
+            .level_register_passage(lp, level, near_doorway())
+            .unwrap();
         assert_eq!(id, PassageId::from_raw(1));
-        game.tick_lan(false);
+        game.tick_lan(lp, false);
         receivers.truncate(1);
         let rx = receivers.pop().unwrap();
         packets(&rx);
@@ -673,12 +740,16 @@ mod cross_tests {
     }
 
     /// Guest 12's next tick: `inbox`, then the rest of the server's tick.
-    fn tick(game: &mut sunrise_gameplay::game::ServerGame<'_>, inbox: Vec<S>) {
+    fn tick(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+        inbox: Vec<S>,
+    ) {
         game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
             g.inbox
                 .extend(inbox.into_iter().map(|p| InboxItem::Packet(p, None)));
         });
-        game.tick_lan(false);
+        game.tick_lan(lp, false);
     }
 
     fn cross(id: u64, from: [f64; 3]) -> S {
@@ -711,6 +782,16 @@ mod cross_tests {
         &game.server.lan.as_ref().unwrap().hub.guests[0]
     }
 
+    fn body<'a>(
+        game: &'a sunrise_gameplay::game::ServerGame<'_>,
+    ) -> sunrise_sim::lan::BodyPartsRef<'a> {
+        game.server
+            .players
+            .get(guest(game).player)
+            .unwrap()
+            .body_view()
+    }
+
     const ALL: i32 = relative::X
         | relative::Y
         | relative::Z
@@ -731,73 +812,77 @@ mod cross_tests {
     fn the_server_follows_a_crossing_without_a_snap() {
         for (destination_y, steps) in [(65.5, [65.0, 65.0]), (75.5, [74.9216, 74.6862])] {
             with_guests(|game| {
-                let rx = scene(game, [0.5, 65.0, 8.25]);
-                if destination_y != 65.5 {
-                    let level = game.level(game.dim.id()).unwrap();
-                    assert!(game.level_remove_passage(level, PassageId::from_raw(1)));
-                    let high = Passage {
-                        destination: Vec3::new(24.5, destination_y, 8.5),
-                        ..near_doorway()
-                    };
+                game.with_turn(|game, lp| {
+                    let rx = scene(game, lp, [0.5, 65.0, 8.25]);
+                    if destination_y != 65.5 {
+                        let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                        assert!(game.level_remove_passage(lp, level, PassageId::from_raw(1)));
+                        let high = Passage {
+                            destination: Vec3::new(24.5, destination_y, 8.5),
+                            ..near_doorway()
+                        };
+                        assert_eq!(
+                            game.level_register_passage(lp, level, high),
+                            Ok(PassageId::from_raw(2))
+                        );
+                    }
+                    let id = if destination_y == 65.5 { 1 } else { 2 };
+                    tick(game, lp, vec![cross(id, [0.5, 65.0, 8.25])]);
+                    let to = [24.75, destination_y - 0.5, 8.5];
+                    let g = guest(game);
+                    assert_eq!(body(game).body.position(), to);
+                    assert_eq!(body(game).yaw, 90.0);
+                    let (teleport, awaited) = g.awaiting_teleport.expect("the acceptance waits");
+                    assert_eq!(awaited, to);
+                    let sent = packets(&rx);
                     assert_eq!(
-                        game.level_register_passage(level, high),
-                        Ok(PassageId::from_raw(2))
-                    );
-                }
-                let id = if destination_y == 65.5 { 1 } else { 2 };
-                tick(game, vec![cross(id, [0.5, 65.0, 8.25])]);
-                let to = [24.75, destination_y - 0.5, 8.5];
-                let g = guest(game);
-                assert_eq!(g.position, to);
-                assert_eq!(g.yaw, 90.0);
-                let (teleport, awaited) = g.awaiting_teleport.expect("the acceptance waits");
-                assert_eq!(awaited, to);
-                let sent = packets(&rx);
-                assert_eq!(
-                    position_packets(&sent),
-                    [play::PlayerPosition {
-                        teleport,
-                        position: [0.0; 3],
-                        delta: [0.0; 3],
-                        yaw: 0.0,
-                        pitch: 0.0,
-                        relatives: ALL,
-                    }]
-                );
-                assert!(refusals(&sent).is_empty(), "no refusal");
-
-                let on_floor = u8::from(destination_y == 65.5);
-                tick(
-                    game,
-                    vec![
-                        S::AcceptTeleportation(play::AcceptTeleportation {
-                            id: teleport,
-                            x: 24.5,
-                            y: steps[0],
-                            z: 8.5,
-                            yaw: 90.0,
+                        position_packets(&sent),
+                        [play::PlayerPosition {
+                            teleport,
+                            position: [0.0; 3],
+                            delta: [0.0; 3],
+                            yaw: 0.0,
                             pitch: 0.0,
-                        }),
-                        S::ClientTickEnd(sunrise_protocol::packets::Empty),
-                    ],
-                );
-                tick(
-                    game,
-                    vec![
-                        S::MovePlayerPos(play::MovePlayerPos {
-                            x: 24.25,
-                            y: steps[1],
-                            z: 8.5,
-                            flags: on_floor,
-                        }),
-                        S::ClientTickEnd(sunrise_protocol::packets::Empty),
-                    ],
-                );
-                let g = guest(game);
-                assert_eq!(g.awaiting_teleport, None);
-                assert_eq!(g.position, [24.25, steps[1], 8.5]);
-                assert!(!g.client_is_floating);
-                assert!(position_packets(&packets(&rx)).is_empty(), "no correction");
+                            relatives: ALL,
+                        }]
+                    );
+                    assert!(refusals(&sent).is_empty(), "no refusal");
+
+                    let on_floor = u8::from(destination_y == 65.5);
+                    tick(
+                        game,
+                        lp,
+                        vec![
+                            S::AcceptTeleportation(play::AcceptTeleportation {
+                                id: teleport,
+                                x: 24.5,
+                                y: steps[0],
+                                z: 8.5,
+                                yaw: 90.0,
+                                pitch: 0.0,
+                            }),
+                            S::ClientTickEnd(sunrise_protocol::packets::Empty),
+                        ],
+                    );
+                    tick(
+                        game,
+                        lp,
+                        vec![
+                            S::MovePlayerPos(play::MovePlayerPos {
+                                x: 24.25,
+                                y: steps[1],
+                                z: 8.5,
+                                flags: on_floor,
+                            }),
+                            S::ClientTickEnd(sunrise_protocol::packets::Empty),
+                        ],
+                    );
+                    let g = guest(game);
+                    assert_eq!(g.awaiting_teleport, None);
+                    assert_eq!(body(game).body.position(), [24.25, steps[1], 8.5]);
+                    assert!(!g.client_is_floating);
+                    assert!(position_packets(&packets(&rx)).is_empty(), "no correction");
+                });
             });
         }
     }
@@ -809,33 +894,36 @@ mod cross_tests {
     #[ignore = "daily"]
     fn two_crossings_in_a_row_are_decided_each_from_its_own_source() {
         with_guests(|game| {
-            let rx = scene(game, [0.5, 65.0, 8.25]);
-            tick(
-                game,
-                vec![cross(1, [0.5, 65.0, 8.25]), cross(1, [0.5, 65.0, 8.0])],
-            );
-            let g = guest(game);
-            assert_eq!(g.position, [24.75, 65.0, 8.5]);
-            let (teleport, awaited) = g.awaiting_teleport.expect("the first is followed");
-            assert_eq!(awaited, [24.75, 65.0, 8.5]);
-            let sent = packets(&rx);
-            assert!(refusals(&sent).is_empty());
-            let accepted = position_packets(&sent);
-            assert_eq!(accepted.len(), 1);
-            assert_eq!(
-                (accepted[0].teleport, accepted[0].relatives),
-                (teleport, ALL)
-            );
-            tick(game, Vec::new());
-            let sent = packets(&rx);
-            let reason = refusal_code(Refusal::Pending);
-            assert_eq!(refusals(&sent), [Message::Refused { id: 1, reason }]);
-            let back = position_packets(&sent);
-            assert_eq!(back.len(), 1);
-            assert_eq!(
-                (back[0].position, back[0].relatives),
-                ([24.75, 65.0, 8.5], 0)
-            );
+            game.with_turn(|game, lp| {
+                let rx = scene(game, lp, [0.5, 65.0, 8.25]);
+                tick(
+                    game,
+                    lp,
+                    vec![cross(1, [0.5, 65.0, 8.25]), cross(1, [0.5, 65.0, 8.0])],
+                );
+                let g = guest(game);
+                assert_eq!(body(game).body.position(), [24.75, 65.0, 8.5]);
+                let (teleport, awaited) = g.awaiting_teleport.expect("the first is followed");
+                assert_eq!(awaited, [24.75, 65.0, 8.5]);
+                let sent = packets(&rx);
+                assert!(refusals(&sent).is_empty());
+                let accepted = position_packets(&sent);
+                assert_eq!(accepted.len(), 1);
+                assert_eq!(
+                    (accepted[0].teleport, accepted[0].relatives),
+                    (teleport, ALL)
+                );
+                tick(game, lp, Vec::new());
+                let sent = packets(&rx);
+                let reason = refusal_code(Refusal::Pending);
+                assert_eq!(refusals(&sent), [Message::Refused { id: 1, reason }]);
+                let back = position_packets(&sent);
+                assert_eq!(back.len(), 1);
+                assert_eq!(
+                    (back[0].position, back[0].relatives),
+                    ([24.75, 65.0, 8.5], 0)
+                );
+            });
         });
     }
 
@@ -847,63 +935,74 @@ mod cross_tests {
     #[ignore = "daily"]
     fn a_crossing_the_server_cannot_follow_is_refused_by_name() {
         with_guests(|game| {
-            let rx = scene(game, [0.5, 65.0, 8.25]);
-            let level = game.level(game.dim.id()).unwrap();
-            let away = Passage {
-                destination: Vec3::new(100.5, 65.5, 8.5),
-                ..doorway()
-            };
-            assert_eq!(
-                game.level_register_passage(level, away),
-                Ok(PassageId::from_raw(2))
-            );
-            let refused = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
-                           id: u64,
-                           why: Refusal,
-                           at: [f64; 3]| {
-                let sent = packets(&rx);
-                let reason = refusal_code(why);
+            game.with_turn(|game, lp| {
+                let rx = scene(game, lp, [0.5, 65.0, 8.25]);
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let away = Passage {
+                    destination: Vec3::new(100.5, 65.5, 8.5),
+                    ..doorway()
+                };
                 assert_eq!(
-                    refusals(&sent),
-                    [Message::Refused { id, reason }],
-                    "{why:?}"
+                    game.level_register_passage(lp, level, away),
+                    Ok(PassageId::from_raw(2))
                 );
-                let back = position_packets(&sent);
-                assert_eq!(back.len(), 1, "{why:?}");
-                assert_eq!((back[0].position, back[0].relatives), (at, 0), "{why:?}");
-                assert_eq!(guest(game).position, at, "{why:?}");
-                back[0].teleport
-            };
-            let here = [0.5, 65.0, 8.25];
-            tick(game, vec![cross(9, here)]);
-            refused(game, 9, Refusal::UnknownPassage, here);
-            tick(game, vec![cross(1, here)]);
-            refused(game, 1, Refusal::Pending, here);
-            let accept = |id| {
-                S::AcceptTeleportation(play::AcceptTeleportation {
-                    id,
-                    x: here[0],
-                    y: here[1],
-                    z: here[2],
-                    yaw: 0.0,
-                    pitch: 0.0,
-                })
-            };
-            let latest = guest(game).awaiting_teleport.unwrap().0;
-            tick(game, vec![accept(latest), cross(2, here)]);
-            let teleport = refused(game, 2, Refusal::FarEndNotTracked, here);
-            tick(game, vec![accept(teleport), cross(1, [0.5, 65.0, 40.0])]);
-            refused(game, 1, Refusal::MoveRefused, here);
+                let refused = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                               id: u64,
+                               why: Refusal,
+                               at: [f64; 3]| {
+                    let sent = packets(&rx);
+                    let reason = refusal_code(why);
+                    assert_eq!(
+                        refusals(&sent),
+                        [Message::Refused { id, reason }],
+                        "{why:?}"
+                    );
+                    let back = position_packets(&sent);
+                    assert_eq!(back.len(), 1, "{why:?}");
+                    assert_eq!((back[0].position, back[0].relatives), (at, 0), "{why:?}");
+                    assert_eq!(body(game).body.position(), at, "{why:?}");
+                    back[0].teleport
+                };
+                let here = [0.5, 65.0, 8.25];
+                tick(game, lp, vec![cross(9, here)]);
+                refused(game, 9, Refusal::UnknownPassage, here);
+                tick(game, lp, vec![cross(1, here)]);
+                refused(game, 1, Refusal::Pending, here);
+                let accept = |id| {
+                    S::AcceptTeleportation(play::AcceptTeleportation {
+                        id,
+                        x: here[0],
+                        y: here[1],
+                        z: here[2],
+                        yaw: 0.0,
+                        pitch: 0.0,
+                    })
+                };
+                let latest = guest(game).awaiting_teleport.unwrap().0;
+                tick(game, lp, vec![accept(latest), cross(2, here)]);
+                let teleport = refused(game, 2, Refusal::FarEndNotTracked, here);
+                tick(
+                    game,
+                    lp,
+                    vec![accept(teleport), cross(1, [0.5, 65.0, 40.0])],
+                );
+                refused(game, 1, Refusal::MoveRefused, here);
 
-            let far = [0.5, 65.0, 29.0];
-            game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                g.awaiting_teleport = None;
-                g.position = far;
-                g.previous_position = far;
-                g.first_good = far;
+                let far = [0.5, 65.0, 29.0];
+                let key = game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                    g.awaiting_teleport = None;
+                    g.first_good = far;
+                    g.player
+                });
+                game.server
+                    .players
+                    .get_mut(key)
+                    .unwrap()
+                    .body_parts()
+                    .seed(far);
+                tick(game, lp, vec![cross(1, far)]);
+                refused(game, 1, Refusal::TooFar { limit: 20 }, far);
             });
-            tick(game, vec![cross(1, far)]);
-            refused(game, 1, Refusal::TooFar { limit: 20 }, far);
         });
     }
 
@@ -916,73 +1015,80 @@ mod cross_tests {
     fn a_far_end_an_own_level_area_sends_is_tracked() {
         use sunrise_sim::lan::viewed_levels::areas::{ChunkArea, ChunkAreaMode};
         with_guests(|game| {
-            let rx = scene(game, [0.5, 65.0, 8.25]);
-            let level = game.level(game.dim.id()).unwrap();
-            let portal = Passage {
-                destination: Vec3::new(4800.5, 65.5, 8.5),
-                ..near_doorway()
-            };
-            assert_eq!(
-                game.level_register_passage(level, portal),
-                Ok(PassageId::from_raw(2))
-            );
-            let area = ChunkArea {
-                level: game.dim.id().to_owned(),
-                center: (300, 0),
-                radius: 0,
-                mode: ChunkAreaMode::Loaded,
-            };
-            let uuid = guest(game).uuid;
-            let hub = &mut game.server.lan.as_mut().unwrap().hub;
-            hub.set_viewed_areas(uuid, "test:portal", vec![area])
-                .unwrap();
-            for cx in 299..=301 {
-                for cz in -1..=1 {
-                    let mut chunk = Chunk::empty(cx, cz);
-                    chunk.lit = true;
-                    game.common.world.chunks.insert((cx, cz), Arc::new(chunk));
-                }
-            }
-            let here = [0.5, 65.0, 8.25];
-            let send_far = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
-                for _ in 0..10 {
-                    game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                        g.unacknowledged = 0;
-                    });
-                    tick(game, Vec::new());
-                }
-                guest(game).sent_chunks.contains(&(300, 0))
-            };
-            assert!(!send_far(game), "nothing past the view of an older client");
-            packets(&rx);
-            tick(game, vec![cross(2, here)]);
-            let sent = packets(&rx);
-            let reason = refusal_code(Refusal::FarEndNotTracked);
-            assert_eq!(refusals(&sent), [Message::Refused { id: 2, reason }]);
-            let teleport = position_packets(&sent)[0].teleport;
-            let accepted = S::AcceptTeleportation(play::AcceptTeleportation {
-                id: teleport,
-                x: here[0],
-                y: here[1],
-                z: here[2],
-                yaw: 0.0,
-                pitch: 0.0,
-            });
-            tick(game, vec![accepted]);
-
-            game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                g.sender.viewed_levels = sunrise_protocol::viewed_levels::Answer {
-                    revision: sunrise_protocol::viewed_levels::REVISION_5,
-                    max_levels: 2,
+            game.with_turn(|game, lp| {
+                let rx = scene(game, lp, [0.5, 65.0, 8.25]);
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let portal = Passage {
+                    destination: Vec3::new(4800.5, 65.5, 8.5),
+                    ..near_doorway()
                 };
+                assert_eq!(
+                    game.level_register_passage(lp, level, portal),
+                    Ok(PassageId::from_raw(2))
+                );
+                let area = ChunkArea {
+                    level: lp.common.lv.dim().id().to_owned(),
+                    center: (300, 0),
+                    radius: 0,
+                    mode: ChunkAreaMode::Loaded,
+                };
+                let uuid = guest(game).uuid;
+                let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                hub.set_viewed_areas(uuid, "test:portal", vec![area])
+                    .unwrap();
+                for cx in 299..=301 {
+                    for cz in -1..=1 {
+                        let mut chunk = Chunk::empty(cx, cz);
+                        chunk.lit = true;
+                        lp.common.lv.world.chunks.insert((cx, cz), Arc::new(chunk));
+                    }
+                }
+                let here = [0.5, 65.0, 8.25];
+                let send_far =
+                    |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                        for _ in 0..10 {
+                            game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                                g.unacknowledged = 0;
+                            });
+                            tick(game, lp, Vec::new());
+                        }
+                        guest(game).sent_chunks.contains(&(300, 0))
+                    };
+                assert!(
+                    !send_far(game, lp),
+                    "nothing past the view of an older client"
+                );
+                packets(&rx);
+                tick(game, lp, vec![cross(2, here)]);
+                let sent = packets(&rx);
+                let reason = refusal_code(Refusal::FarEndNotTracked);
+                assert_eq!(refusals(&sent), [Message::Refused { id: 2, reason }]);
+                let teleport = position_packets(&sent)[0].teleport;
+                let accepted = S::AcceptTeleportation(play::AcceptTeleportation {
+                    id: teleport,
+                    x: here[0],
+                    y: here[1],
+                    z: here[2],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                });
+                tick(game, lp, vec![accepted]);
+
+                game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                    g.sender.viewed_levels = sunrise_protocol::viewed_levels::Answer {
+                        revision: sunrise_protocol::viewed_levels::REVISION_5,
+                        max_levels: 2,
+                    };
+                });
+                assert!(send_far(game, lp), "the area's chunk past the view");
+                packets(&rx);
+                tick(game, lp, vec![cross(2, here)]);
+                let sent = packets(&rx);
+                assert!(refusals(&sent).is_empty(), "{:?}", refusals(&sent));
+                assert_eq!(body(game).body.position(), [4800.75, 65.0, 8.5]);
+                assert_eq!(position_packets(&sent)[0].relatives, ALL);
             });
-            assert!(send_far(game), "the area's chunk past the view");
-            packets(&rx);
-            tick(game, vec![cross(2, here)]);
-            let sent = packets(&rx);
-            assert!(refusals(&sent).is_empty(), "{:?}", refusals(&sent));
-            assert_eq!(guest(game).position, [4800.75, 65.0, 8.5]);
-            assert_eq!(position_packets(&sent)[0].relatives, ALL);
         });
     }
 
@@ -1009,24 +1115,26 @@ mod cross_tests {
     #[ignore = "daily"]
     fn a_crossing_into_another_level_is_refused_far_level() {
         with_guests(|game| {
-            game.enter_level(Dim::Nether).unwrap();
-            game.enter_level(Dim::Overworld).unwrap();
-            let rx = scene(game, [0.5, 65.0, 8.25]);
-            let level = game.level(game.dim.id()).unwrap();
-            let far = Passage {
-                destination_level: Some(DimensionKey::NETHER),
-                ..near_doorway()
-            };
-            assert_eq!(
-                game.level_register_passage(level, far),
-                Ok(PassageId::from_raw(2))
-            );
-            tick(game, vec![cross(2, [0.5, 65.0, 8.25])]);
-            let sent = packets(&rx);
-            let reason = refusal_code(Refusal::FarLevel);
-            assert_eq!(refusals(&sent), [Message::Refused { id: 2, reason }]);
-            assert_eq!(position_packets(&sent)[0].relatives, 0);
-            assert_eq!(guest(game).position, [0.5, 65.0, 8.25]);
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                let rx = scene(game, lp, [0.5, 65.0, 8.25]);
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let far = Passage {
+                    destination_level: Some(DimensionKey::NETHER),
+                    ..near_doorway()
+                };
+                assert_eq!(
+                    game.level_register_passage(lp, level, far),
+                    Ok(PassageId::from_raw(2))
+                );
+                tick(game, lp, vec![cross(2, [0.5, 65.0, 8.25])]);
+                let sent = packets(&rx);
+                let reason = refusal_code(Refusal::FarLevel);
+                assert_eq!(refusals(&sent), [Message::Refused { id: 2, reason }]);
+                assert_eq!(position_packets(&sent)[0].relatives, 0);
+                assert_eq!(body(game).body.position(), [0.5, 65.0, 8.25]);
+            });
         });
     }
 
@@ -1038,13 +1146,15 @@ mod cross_tests {
         let mods = vec![mod_api::ModEntry::new("veto", Box::new(Veto))];
         mod_platform::testing::with_mods(mods.into(), || {
             with_guests(|game| {
-                let rx = scene(game, [0.5, 65.0, 8.25]);
-                tick(game, vec![cross(1, [0.5, 65.0, 8.25])]);
-                let sent = packets(&rx);
-                let reason = refusal_code(Refusal::Vetoed);
-                assert_eq!(refusals(&sent), [Message::Refused { id: 1, reason }]);
-                assert_eq!(position_packets(&sent)[0].relatives, 0);
-                assert_eq!(guest(game).position, [0.5, 65.0, 8.25]);
+                game.with_turn(|game, lp| {
+                    let rx = scene(game, lp, [0.5, 65.0, 8.25]);
+                    tick(game, lp, vec![cross(1, [0.5, 65.0, 8.25])]);
+                    let sent = packets(&rx);
+                    let reason = refusal_code(Refusal::Vetoed);
+                    assert_eq!(refusals(&sent), [Message::Refused { id: 1, reason }]);
+                    assert_eq!(position_packets(&sent)[0].relatives, 0);
+                    assert_eq!(body(game).body.position(), [0.5, 65.0, 8.25]);
+                });
             });
         });
         assert_eq!(

@@ -153,7 +153,7 @@ fn registered_world_preset_editor_commits_only_on_done_and_saves_its_dimensions(
             }
             assert!(!draft.set_dimensions(Default::default()));
             let mut edited = draft.dimensions().clone();
-            if let Some(Tag::Compound(overworld)) = edited.get_mut(&"minecraft:overworld".into()) {
+            if let Some(Tag::Compound(overworld)) = edited.get_str_mut("minecraft:overworld") {
                 overworld.insert(
                     "type".into(),
                     Tag::String("minecraft:overworld_caves".into()),
@@ -296,7 +296,7 @@ fn registered_world_preset_editor_commits_only_on_done_and_saves_its_dimensions(
         let Tag::Compound(stems) = &mut edited else {
             unreachable!()
         };
-        let Tag::Compound(overworld) = stems.get_mut(&"minecraft:overworld".into()).unwrap() else {
+        let Tag::Compound(overworld) = stems.get_str_mut("minecraft:overworld").unwrap() else {
             unreachable!()
         };
         overworld.insert(
@@ -488,7 +488,7 @@ fn preset_editor_factory_refusal_does_not_latch_and_panics_disable_callbacks() {
         ) -> bool {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let mut edited = draft.dimensions().clone();
-            if let Some(Tag::Compound(overworld)) = edited.get_mut(&"minecraft:overworld".into()) {
+            if let Some(Tag::Compound(overworld)) = edited.get_str_mut("minecraft:overworld") {
                 overworld.insert(
                     "type".into(),
                     Tag::String("minecraft:overworld_caves".into()),

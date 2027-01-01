@@ -9,8 +9,8 @@ impl Goal for Float {
         JUMP
     }
     #[inline]
-    fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        m.floats()
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        m.floats(cx.base)
     }
     #[inline]
     fn every_tick(&self) -> bool {
@@ -37,7 +37,7 @@ impl Goal for ClimbOnTopOfPowderSnow {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         // wasInPowderSnow || isInPowderSnow: the freeze tick has read the
         // powder snow the mob's box touches before the goals run.
-        if !super::ai::in_powder_snow(m, cx.w)
+        if !super::ai::in_powder_snow(m, cx.base, cx.w)
             || !cx
                 .w
                 .entity_tag_bit(&m.kind, crate::items::EntityTypeTags::POWDER_SNOW_WALKABLE)
@@ -45,11 +45,8 @@ impl Goal for ClimbOnTopOfPowderSnow {
             return false;
         }
         // Mob.blockPosition().above()
-        let above = [
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32 + 1,
-            m.core.position.z.floor() as i32,
-        ];
+        let [x, y, z] = block_of(cx.base);
+        let above = [x, y + 1, z];
         cx.w.block_name(above[0], above[1], above[2]) == "minecraft:powder_snow"
             || cx.w.collision_bounds(above).is_none()
     }
@@ -94,10 +91,10 @@ impl Panic {
         self
     }
 }
-pub fn should_panic(m: &Mob) -> bool {
-    m.last_damage
-        .is_some_and(|(d, t)| d.causes_panic() && i64::from(m.age) - t <= 40)
-        || m.is_on_fire()
+pub fn should_panic(m: &Mob, base: &EntityBase, tags: &TagGeneration) -> bool {
+    m.last_damage.is_some_and(|(d, t)| {
+        d.has(DamageTypeTag::PanicCauses, tags) && i64::from(base.tick_count) - t <= 40
+    }) || m.is_on_fire(base)
 }
 impl Goal for Panic {
     goal_clone!();
@@ -107,23 +104,20 @@ impl Goal for Panic {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        let tags = cx.level.damage_tags();
         let wanted = if self.environmental {
             m.last_damage.is_some_and(|(d, t)| {
-                super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40
-            }) || m.is_on_fire()
+                super::armadillo::environmental(&d, tags) && i64::from(cx.base.tick_count) - t <= 40
+            }) || m.is_on_fire(cx.base)
         } else {
-            should_panic(m)
+            should_panic(m, cx.base, tags)
         };
         if !wanted {
             return false;
         }
-        let range = self.water_range.or((m.fire_ticks > 0).then_some(5));
+        let range = self.water_range.or((cx.base.fire_ticks > 0).then_some(5));
         if let Some(range) = range {
-            let (bx, by, bz) = (
-                m.core.position.x.floor() as i32,
-                m.core.position.y.floor() as i32,
-                m.core.position.z.floor() as i32,
-            );
+            let [bx, by, bz] = block_of(cx.base);
             // lookForWater: only when `getCollisionShape(level, pos).isEmpty()`. A state that
             // takes its shapes from its block entity asks for the published one (#1710): a
             // box ending at the block's bottom is not empty though its top is 0. Vanilla's
@@ -157,7 +151,7 @@ impl Goal for Panic {
                 }
             }
         }
-        match m.default_random_pos(cx.w, 5, 4) {
+        match m.default_random_pos(cx.base, cx.w, 5, 4) {
             Some(p) => {
                 self.pos = p;
                 true
@@ -171,7 +165,7 @@ impl Goal for Panic {
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.nav_move_to(cx.w, self.pos, self.speed);
+        m.nav_move_to(cx.base, cx.synced.read(), cx.w, self.pos, self.speed);
         m.ai.panicking = true;
     }
     #[inline]
@@ -199,7 +193,7 @@ pub struct Stroll {
     /// (`GolemRandomStrollInVillageGoal`, `MoveBackToVillageGoal`).
     position: Option<fn(&mut Mob, &mut Cx) -> Option<[f64; 3]>>,
     /// A subclass's own `canUse` test, run before the interval's draw.
-    gate: Option<fn(&Mob, &MobWorld) -> bool>,
+    gate: Option<fn(&Mob, &EntityBase, &MobWorld) -> bool>,
     label: Option<&'static str>,
 }
 impl Stroll {
@@ -226,7 +220,7 @@ impl Stroll {
         self
     }
     /// The stroll may only start while `f` holds (an overridden `canUse`).
-    pub fn gate(mut self, f: fn(&Mob, &MobWorld) -> bool) -> Self {
+    pub fn gate(mut self, f: fn(&Mob, &EntityBase, &MobWorld) -> bool) -> Self {
         self.gate = Some(f);
         self
     }
@@ -291,10 +285,10 @@ impl Goal for Stroll {
     /// RandomStrollGoal.canUse.
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if super::riders::mob_controlled(m, cx.w) {
+        if super::riders::mob_controlled(cx.base.id.get(), cx.synced.read(), cx.w) {
             return false;
         }
-        if self.gate.is_some_and(|gate| !gate(m, cx.w)) {
+        if self.gate.is_some_and(|gate| !gate(m, cx.base, cx.w)) {
             return false;
         }
         if !self.force {
@@ -307,19 +301,19 @@ impl Goal for Stroll {
         }
         let pos = match self.water_avoiding {
             _ if self.position.is_some() => self.position.and_then(|pick| pick(m, cx)),
-            Some(_) if self.parrot => super::parrot::wander_pos(m, cx.w),
+            Some(_) if self.parrot => super::parrot::wander_pos(m, cx.base, cx.w),
             Some(prob) => {
-                if m.fluids.in_water {
-                    m.land_random_pos(cx.w, 15, 7)
-                        .or_else(|| m.default_random_pos(cx.w, 10, 7))
+                if cx.base.flags.contains(BaseFlags::IN_WATER) {
+                    m.land_random_pos(cx.base, cx.w, 15, 7)
+                        .or_else(|| m.default_random_pos(cx.base, cx.w, 10, 7))
                 } else if m.random.next_float() >= prob {
-                    m.land_random_pos(cx.w, 10, 7)
+                    m.land_random_pos(cx.base, cx.w, 10, 7)
                 } else {
-                    m.default_random_pos(cx.w, 10, 7)
+                    m.default_random_pos(cx.base, cx.w, 10, 7)
                 }
             }
             None if self.swim => {
-                let mut p = m.default_random_pos(cx.w, 10, 7);
+                let mut p = m.default_random_pos(cx.base, cx.w, 10, 7);
                 let mut count = 0;
                 while let Some(q) = p {
                     let s = cx.w.world.block(
@@ -336,12 +330,12 @@ impl Goal for Stroll {
                         break;
                     }
                     count += 1;
-                    p = m.default_random_pos(cx.w, 10, 7);
+                    p = m.default_random_pos(cx.base, cx.w, 10, 7);
                 }
                 p
             }
-            None if self.flying => m.flying_stroll_pos(cx.w),
-            None => m.default_random_pos(cx.w, 10, 7),
+            None if self.flying => m.flying_stroll_pos(cx.base, cx.w),
+            None => m.default_random_pos(cx.base, cx.w, 10, 7),
         };
         let Some(p) = pos else { return false };
         self.wanted = p;
@@ -351,11 +345,12 @@ impl Goal for Stroll {
     /// RandomStrollGoal.canContinueToUse.
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        !m.ai.nav.is_done() && !super::riders::mob_controlled(m, cx.w)
+        !m.ai.nav.is_done()
+            && !super::riders::mob_controlled(cx.base.id.get(), cx.synced.read(), cx.w)
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.nav_move_to(cx.w, self.wanted, self.speed);
+        m.nav_move_to(cx.base, cx.synced.read(), cx.w, self.wanted, self.speed);
     }
     #[inline]
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
@@ -452,15 +447,15 @@ impl Goal for LookAtPlayer {
         let range = f64::from(self.range);
         if !self.mobs {
             // level.getNearestPlayer(forNonCombat().range(lookDistance)).
-            if m.can_see_player(cx.w, range) {
+            if m.can_see_player(cx.base, cx.w, range) {
                 self.look_at = Some(Who::Player);
             }
             return self.look_at.is_some();
         }
         // level.getNearestEntity(mobs in the box inflated by (range, 3, range)).
-        let area = m.bounds().inflate(Vec3::new(range, 3.0, range));
-        let (id, only) = (m.core.id, self.only);
-        let at = Vec3::new(m.core.position.x, m.eye_y(), m.core.position.z);
+        let area = m.bounds(cx.base).inflate(Vec3::new(range, 3.0, range));
+        let (id, only) = (cx.base.id.get(), self.only);
+        let at = Vec3::new(cx.base.position().x, m.eye_y(cx.base), cx.base.position().z);
         let candidates: Vec<(u32, Vec3)> =
             cx.w.others_near(area)
                 .filter(|s| s.id != id && s.alive && s.bounds.intersects(area))
@@ -470,7 +465,8 @@ impl Goal for LookAtPlayer {
         let mut best: Option<(u32, f64)> = None;
         for (cid, pos) in candidates {
             let reach = range.max(2.0);
-            if m.distance_sqr(pos) > reach * reach || !m.sees(cx.w, Who::Mob(cid)) {
+            if m.distance_sqr(cx.base, pos) > reach * reach || !m.sees(cx.base, cx.w, Who::Mob(cid))
+            {
                 continue;
             }
             let d = pos.distance_squared(at);
@@ -486,7 +482,7 @@ impl Goal for LookAtPlayer {
         let Some((pos, _)) = self.look_target(cx.w) else {
             return false;
         };
-        m.distance_sqr(pos) <= f64::from(self.range * self.range) && self.look_time > 0
+        m.distance_sqr(cx.base, pos) <= f64::from(self.range * self.range) && self.look_time > 0
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
@@ -499,7 +495,11 @@ impl Goal for LookAtPlayer {
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some((pos, eye)) = self.look_target(cx.w) {
-            let y = if self.only_horizontal { m.eye_y() } else { eye };
+            let y = if self.only_horizontal {
+                m.eye_y(cx.base)
+            } else {
+                eye
+            };
             m.look_at([pos.x, y, pos.z]);
             self.look_time -= 1;
         }
@@ -536,13 +536,10 @@ impl Goal for RandomLookAround {
         true
     }
     #[inline]
-    fn tick(&mut self, m: &mut Mob, _: &mut Cx) {
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.time -= 1;
-        let at = [
-            m.core.position.x + self.rel[0],
-            m.eye_y(),
-            m.core.position.z + self.rel[1],
-        ];
+        let from = cx.base.position();
+        let at = [from.x + self.rel[0], m.eye_y(cx.base), from.z + self.rel[1]];
         m.look_at(at);
     }
 }

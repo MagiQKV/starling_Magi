@@ -26,19 +26,24 @@ fn a_silent_local_player_hears_no_block_fall_sound() {
 fn a_loaded_client_falls_where_no_chunk_has_come() {
     mod_platform::testing::with_mods(Vec::new().into(), || {
         with_client_game(|game| {
-            let _server = logged_client(game);
-            game.client.remote.as_mut().unwrap().loaded_sent = true;
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(1.5, 64.0, 1.5)));
-            game.tick_remote().unwrap();
-            let player = game.player.as_ref().unwrap();
-            assert_eq!(player.position.y, 64.0);
-            assert!(
-                (player.velocity.y - -0.0784).abs() < 1e-6,
-                "{}",
-                player.velocity.y
-            );
-            game.tick_remote().unwrap();
-            assert!(game.player.as_ref().unwrap().position.y < 64.0);
+            game.with_here(|game, lp| {
+                let _server = logged_client(game, lp);
+                game.client.remote.as_mut().unwrap().loaded_sent = true;
+                lp.common
+                    .pl
+                    .player
+                    .set_live(PlayerMotion::new(game.motion, Vec3::new(1.5, 64.0, 1.5)));
+                game.tick_remote(lp).unwrap();
+                let player = lp.common.pl.player.as_ref().unwrap();
+                assert_eq!(player.position.y, 64.0);
+                assert!(
+                    (player.velocity.y - -0.0784).abs() < 1e-6,
+                    "{}",
+                    player.velocity.y
+                );
+                game.tick_remote(lp).unwrap();
+                assert!(lp.common.pl.player.as_ref().unwrap().position.y < 64.0);
+            });
         })
     });
 }

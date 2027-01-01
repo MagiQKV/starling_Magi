@@ -65,7 +65,9 @@ pub(crate) fn with_remote_game<R>(
     )
     .unwrap();
     let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-    game.connect_local(pipe, "Steve").unwrap();
-    game.client.audio.0.capture = Some(Vec::new());
+    game.with_here(|game, lp| {
+        game.connect_local(lp, pipe, "Steve").unwrap();
+        game.client.audio.0.capture = Some(Vec::new());
+    });
     f(&mut game)
 }

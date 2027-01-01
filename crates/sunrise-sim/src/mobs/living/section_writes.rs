@@ -4,7 +4,7 @@
 //! write-side record separate from `Mob`; the game drains it as soon as the current mob's tick
 //! is complete, preserving every teleport before the ordinary movement write.
 
-use crate::join_seq::JoinSeq;
+use crate::store::key::EntityKey;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use sunrise_core::geometry::Vec3;
@@ -12,7 +12,7 @@ use sunrise_core::geometry::Vec3;
 #[derive(Clone, Copy, Debug)]
 pub struct PositionWrite {
     pub id: u32,
-    pub join: JoinSeq,
+    pub key: EntityKey,
     pub from: Option<Vec3>,
     pub to: Vec3,
     /// The write was filed and delivered at the write boundary.  It remains in the
@@ -22,22 +22,22 @@ pub struct PositionWrite {
 }
 
 impl PositionWrite {
-    pub const fn new(id: u32, join: JoinSeq, from: Option<Vec3>, to: Vec3) -> Self {
+    pub const fn new(id: u32, key: EntityKey, from: Option<Vec3>, to: Vec3) -> Self {
         Self {
             id,
-            join,
+            key,
             from,
             to,
             delivered: false,
         }
     }
 
-    pub const fn captured(id: u32, join: JoinSeq, from: Vec3, to: Vec3) -> Self {
-        Self::new(id, join, Some(from), to)
+    pub const fn captured(id: u32, key: EntityKey, from: Vec3, to: Vec3) -> Self {
+        Self::new(id, key, Some(from), to)
     }
 
-    pub const fn baseline(id: u32, join: JoinSeq, to: Vec3) -> Self {
-        Self::new(id, join, None, to)
+    pub const fn baseline(id: u32, key: EntityKey, to: Vec3) -> Self {
+        Self::new(id, key, None, to)
     }
 }
 
@@ -77,21 +77,21 @@ pub fn set_enabled(enabled: bool) {
 }
 
 /// Capture a committed teleport while the current mob is being ticked.
-pub fn record(id: u32, join: JoinSeq, from: Vec3, to: Vec3) {
-    record_with(id, join, from, to, None);
+pub fn record(id: u32, key: EntityKey, from: Vec3, to: Vec3) {
+    record_with(id, key, from, to, None);
 }
 
 /// Capture a write and, when a live observer is present, deliver it before the
 /// mob continues its tick.  The record is retained as a delivered marker so
 /// the end-of-tick fallback does not replay it.
-pub fn record_with(id: u32, join: JoinSeq, from: Vec3, to: Vec3, observer: Option<Observer>) {
+pub fn record_with(id: u32, key: EntityKey, from: Vec3, to: Vec3, observer: Option<Observer>) {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         if state.enabled {
             if let Some(observer) = observer.as_ref() {
                 observer.borrow_mut().position_written(id, from, to);
             }
-            let mut write = PositionWrite::captured(id, join, from, to);
+            let mut write = PositionWrite::captured(id, key, from, to);
             write.delivered = observer.is_some();
             state.writes.push_back(write);
         }
@@ -129,20 +129,25 @@ mod tests {
     #[test]
     fn keeps_multiple_writes_for_one_mob_in_order() {
         begin(true);
-        let join = JoinSeq::next();
+        let key = EntityKey::from_parts(1, 0);
         record(
             7,
-            join,
+            key,
             Vec3::new(15.5, 64.0, 0.5),
             Vec3::new(16.5, 64.0, 0.5),
         );
         record(
             7,
-            join,
+            key,
             Vec3::new(16.5, 64.0, 0.5),
             Vec3::new(32.5, 64.0, 0.5),
         );
-        record(8, JoinSeq::next(), Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        record(
+            8,
+            EntityKey::from_parts(2, 0),
+            Vec3::ZERO,
+            Vec3::new(1.0, 1.0, 1.0),
+        );
         let mut out = Vec::new();
         drain_for(7, &mut out);
         assert_eq!(out.len(), 2);
@@ -155,7 +160,12 @@ mod tests {
     #[test]
     fn disabled_capture_does_not_record() {
         begin(false);
-        record(7, JoinSeq::next(), Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        record(
+            7,
+            EntityKey::from_parts(2, 0),
+            Vec3::ZERO,
+            Vec3::new(1.0, 1.0, 1.0),
+        );
         let mut out = Vec::new();
         drain_for(7, &mut out);
         assert!(out.is_empty());

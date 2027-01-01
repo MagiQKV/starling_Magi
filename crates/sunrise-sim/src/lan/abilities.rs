@@ -30,6 +30,13 @@ impl Default for PlayerAbilities {
 }
 
 impl PlayerAbilities {
+    /// The defaults with the flags of game mode id `mode` applied.
+    pub fn for_mode(mode: i32) -> Self {
+        let mut abilities = Self::default();
+        abilities.update_for_mode(mode);
+        abilities
+    }
+
     /// `GameType.updatePlayerAbilities`: the flags of `mode` (0 survival, 1
     /// creative, 2 adventure, 3 spectator). Creative keeps `flying`; the
     /// speeds are not touched.

@@ -1,0 +1,2 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-client entry::startup_role_tests::a_dedicated_launch_reads_its_settings_once lib daily child-process

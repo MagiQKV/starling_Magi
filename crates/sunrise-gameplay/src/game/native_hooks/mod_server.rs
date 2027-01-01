@@ -1,5 +1,5 @@
 use self::block_entity_tick::ResidentBlockEntityAccess;
-use crate::game::ServerGame;
+use crate::game::server_side::acting_state::{entity_key_of, mob_key_of};
 #[cfg(test)]
 use crate::game::server_side::server_lifecycle::interrupted_turn_tests::landing_probe;
 use mod_api::BlockPlacement;
@@ -7,13 +7,14 @@ pub use sunrise_gameplay_common::game::native_hooks::mob_kind;
 pub use sunrise_gameplay_common::game::native_hooks::*;
 use sunrise_level::containers::ModBlockEntity as EngineBlockEntity;
 use sunrise_sim::block_contact::Pending;
+use sunrise_sim::store::key::EntityKey;
 use sunrise_world::level::PlaceContext;
 use {
     sunrise_level::containers::ModContainer, sunrise_level::containers::ModEnergyBuffer,
     sunrise_level::containers::ModFluidTanks, sunrise_sim::merchant::MerchantOffer,
 };
 
-impl mod_api::PackDiscoveryContext for ServerGame<'_> {
+impl mod_api::PackDiscoveryContext for crate::game::server_side::ServerAt<'_, '_> {
     fn live_host(&mut self) -> Option<mod_api::HostSide<'_>> {
         Some(mod_api::HostSide::Server(self))
     }
@@ -99,22 +100,26 @@ pub mod world_helpers;
 
 /// The hook points. Each does nothing in Sunrise.
 impl crate::game::ServerGame<'_> {
-    /// `AnimalTameEvent` for the mob at `index`, whose taming roll by the
+    /// `AnimalTameEvent` for the mob `key` names, whose taming roll by the
     /// player `tamer` (`tamer_entity_id`) succeeded: true when a mod cancels
     /// it, and the taming fails.
     pub(in crate::game) fn animal_tame_cancelled(
         &mut self,
-        index: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         tamer: u128,
         tamer_entity_id: i32,
     ) -> bool {
         if !mod_api::__private::listened(mod_api::HookId::AnimalTame) {
             return false;
         }
-        let m = &self.common.entities.mobs[index];
-        let (entity, kind) = (m.core.id, mob_kind(m));
+        let lv = &lp.common.lv;
+        let (Some(m), Some(base)) = (lv.bodies.mobs.get(key), lv.store.base(key)) else {
+            return false;
+        };
+        let (entity, kind) = (base.id.get(), mob_kind(m));
         let mut cancel = false;
-        self.native_animal_tame(tamer, tamer_entity_id, entity, &kind, &mut cancel);
+        self.native_animal_tame(lp, tamer, tamer_entity_id, entity, &kind, &mut cancel);
         cancel
     }
     /// The [`Attack`] of `attacker` (an entity id, 0 for none) for the level a hit lands in
@@ -123,7 +128,7 @@ impl crate::game::ServerGame<'_> {
     /// `minecraft:armor_effectiveness`, which the hit reads as its weapon. Capture before
     /// the level borrows the game so nested damage can't substitute a different attacker's
     /// hands.
-    pub fn attack_of(&self, attacker: i32) -> Attack {
+    pub fn attack_of(&self, lp: &crate::game::server_side::ServerTurn, attacker: i32) -> Attack {
         let listens = [
             mod_api::HookId::LivingIncomingDamage,
             mod_api::HookId::LivingKnockback,
@@ -140,22 +145,20 @@ impl crate::game::ServerGame<'_> {
                 })
                 .cloned()
         };
-        let held = if self
+        let held = if lp
             .common
+            .pl
             .player
             .as_ref()
             .is_some_and(|p| p.entity_id == attacker)
         {
             [
-                main(self.common.stack_in(self.common.selected)),
-                listens.then(|| self.common.offhand.clone()).flatten(),
+                main(self.common.stack_in(&lp.common, lp.common.pl.selected)),
+                listens.then(|| lp.common.pl.offhand.clone()).flatten(),
             ]
-        } else if let Some(index) = self
-            .common
-            .mob_index
-            .find_ref(&self.common.entities.mobs, attacker as u32)
+        } else if let Some(mob) =
+            mob_key_of(lp, attacker as u32).and_then(|key| lp.common.lv.bodies.mobs.get(key))
         {
-            let mob = &self.common.entities.mobs[index];
             [main(mob.extra.main_hand_stack()), None]
         } else if let Some(guest) = self
             .server
@@ -163,20 +166,28 @@ impl crate::game::ServerGame<'_> {
             .as_ref()
             .and_then(|host| host.hub.guests.iter().find(|g| g.entity_id == attacker))
         {
+            let player = self.guest_player_view(lp, guest);
             [
-                main(guest.inventory.get(guest.selected).and_then(Option::as_ref)),
-                listens.then(|| guest.offhand.clone()).flatten(),
+                main(
+                    player
+                        .items
+                        .inventory
+                        .get(player.selected)
+                        .and_then(Option::as_ref),
+                ),
+                listens.then(|| player.items.offhand.clone()).flatten(),
             ]
         } else {
             [None, None]
         };
-        let player_uuid = if self
+        let player_uuid = if lp
             .common
+            .pl
             .player
             .as_ref()
             .is_some_and(|p| p.entity_id == attacker)
         {
-            self.player_uuid_of(self.server.lan_acting)
+            self.player_uuid_of(lp, self.server.players.actor_conn())
         } else {
             self.server
                 .lan
@@ -196,112 +207,135 @@ impl crate::game::ServerGame<'_> {
             position: None,
             projectile_weapon: None,
             attacker_uuid: (player_uuid.is_none() && attacker != 0)
-                .then(|| self.known_attacker_uuid(attacker as u32))
+                .then(|| self.known_attacker_uuid(lp, attacker as u32))
                 .flatten(),
             player_uuid,
-            enchantment_attacker: self.enchantment_actor(attacker),
+            enchantment_attacker: self.enchantment_actor(lp, attacker),
             enchantment_direct: None,
         }
     }
     /// Finish a lethal or totem-protected hit only once the owning level has settled it.
     pub(crate) fn finish_damage_post(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         entity: i32,
         kind: &str,
         post: std::sync::Arc<sunrise_sim::health::DamagePost>,
     ) {
-        use sunrise_gameplay_common::game::transactions::entities::EntityRemovalGameExt as _;
         use sunrise_sim::health::{HitLend, LivingBody, PlayerBody, PlayerHealthRead};
         let (source, state, original_lend) = post.view();
         // Check removal before borrowing the victim and the lent attacker.
-        let dragon_victim = self
-            .common
-            .entities
-            .dragon
-            .as_ref()
-            .filter(|d| d.id as i32 == entity)
-            .is_some_and(|d| !self.target_removed(&crate::game::commands::Target::Dragon(d.id)));
-        let victim_mob = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .position(|m| m.core.id as i32 == entity);
+        let dragon_victim = u32::try_from(entity)
+            .ok()
+            .and_then(|id| entity_key_of(lp, id))
+            .filter(|&key| {
+                lp.common.lv.bodies.dragons.contains(key)
+                    && lp
+                        .common
+                        .lv
+                        .store
+                        .base(key)
+                        .is_some_and(|base| !base.is_removed())
+            });
+        let victim_mob = u32::try_from(entity).ok().and_then(|id| mob_key_of(lp, id));
         // The Post record exists only for a Post subscriber, and names an attacker only if the hit
         // lent one: it carries the setup's decision.
+        let hit_dim = lp.common.lv.dim();
         let lend_mob = original_lend
-            .and_then(|id| {
-                self.common
-                    .entities
-                    .mobs
-                    .iter()
-                    .position(|m| m.core.id as i32 == id)
-            })
-            .filter(|&index| Some(index) != victim_mob);
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|id| mob_key_of(lp, id))
+            .filter(|&key| Some(key) != victim_mob);
         // A parked guest the hit lent, lent again if its reads still answer from its record.
         let parked = original_lend
             .filter(|_| lend_mob.is_none())
-            .and_then(|id| self.native_parked_causer(id));
+            .and_then(|id| self.native_parked_causer(lp, id));
+        let lend_key = lend_mob;
+        let mut lend_base = lend_mob.and_then(|key| lp.common.lv.store.base(key).copied());
+        let victim_base = victim_mob.and_then(|key| lp.common.lv.store.base(key));
+        let lend_synced =
+            lend_key.and_then(|key| sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key));
+        let victim_synced =
+            victim_mob.and_then(|key| sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key));
         let (victim_mob, lend_mob) = match (victim_mob, lend_mob) {
             (Some(v), Some(l)) => {
-                let [v, l] = self
+                let (v, l) = lp
                     .common
-                    .entities
+                    .lv
+                    .bodies
                     .mobs
-                    .get_disjoint_mut([v, l])
+                    .get_pair_mut(v, l)
                     .expect("two different mobs");
                 (Some(&*v), Some(l))
             }
-            (None, Some(l)) => (None, Some(&mut self.common.entities.mobs[l])),
-            (Some(v), None) => (Some(&self.common.entities.mobs[v]), None),
+            (None, Some(l)) => (None, lp.common.lv.bodies.mobs.get_mut(l)),
+            (Some(v), None) => (lp.common.lv.bodies.mobs.get(v), None),
             (None, None) => (None, None),
         };
-        let player_victim = self
+        let player_victim = lp
             .common
+            .pl
             .player
             .as_ref()
             .is_some_and(|p| p.entity_id == entity);
         let hub = self.server.lan.as_ref().map(|lan| &lan.hub);
-        let parked = move || HitLend::parked_guest(hub, parked?);
+        let players = &self.server.players;
+        let parked = move || HitLend::parked_guest(hub, parked?, players);
         let (victim, lend) = if player_victim {
-            let p = self.common.player.as_ref().expect("the player victim");
+            let incarnation = lp
+                .common
+                .pl
+                .player
+                .current_guard()
+                .and_then(|guard| mod_api::Incarnation::new(guard.get()));
+            let p = lp.common.pl.player.as_ref().expect("the player victim");
             let body = LivingBody::Player(PlayerBody {
                 id: p.entity_id,
                 uuid: None,
+                incarnation,
                 health: PlayerHealthRead::Synced(&p.health.data, p.health.ids),
                 attributes: Some(&p.attributes),
-                effects: Some(&self.common.potions.effects),
-                equipment: acting_equipment!(self.common),
+                effects: Some(&lp.common.pl.potion_effects),
+                equipment: acting_equipment!(lp.common.pl),
                 attachments: None,
             });
-            (Some(body), lend_mob.and_then(HitLend::mob).or_else(parked))
+            (
+                Some(body),
+                lend_mob
+                    .zip(lend_base.as_mut())
+                    .zip(lend_synced)
+                    .and_then(|((mob, base), synced)| HitLend::mob(mob, base, synced))
+                    .or_else(parked),
+            )
         } else {
-            let lend = match lend_mob {
-                Some(mob) => HitLend::mob(mob),
+            let lend = match lend_mob.zip(lend_base.as_mut()).zip(lend_synced) {
+                Some(((mob, base), synced)) => HitLend::mob(mob, base, synced),
                 None => original_lend
                     .and_then(|id| {
                         HitLend::attacking_player(
-                            self.common.player.as_mut(),
+                            lp.common.pl.player.as_deref_mut(),
                             id,
-                            &self.common.potions.effects,
-                            acting_equipment!(self.common),
+                            &lp.common.pl.potion_effects,
+                            acting_equipment!(lp.common.pl),
                         )
                     })
                     .or_else(parked),
             };
-            let victim = victim_mob.map(LivingBody::Mob).or_else(|| {
-                dragon_victim
-                    .then(|| self.common.entities.dragon.as_ref())
-                    .flatten()
-                    .map(sunrise_gameplay_common::game::native_living_body::dragon_body)
-            });
+            let victim = victim_mob
+                .zip(victim_base)
+                .zip(victim_synced)
+                .map(|((mob, base), synced)| LivingBody::Mob(mob, base, synced))
+                .or_else(|| {
+                    dragon_victim
+                        .and_then(|key| lp.common.lv.bodies.dragons.get(key))
+                        .map(sunrise_gameplay_common::game::native_living_body::dragon_body)
+                });
             (victim, lend)
         };
-        let level = crate::game::server_side::entity_server::damage_level_of!(
+        crate::game::server_side::entity_server::damage_level_at!(hit_dim; lp;
             self,
             &sunrise_sim::health::NO_ATTACK,
             no_push,
-            lend
+            lend => level
         );
         let level = match victim {
             Some(victim) => level.reborrow().with_victim(victim),
@@ -314,36 +348,36 @@ impl crate::game::ServerGame<'_> {
             &source,
             mod_api::DamageContainerView::new(&live),
         );
+        if let (Some(key), Some(base)) = (lend_key, lend_base) {
+            self.commit_base(lp, key, &base);
+        }
     }
     /// `MobEvent::PlaceBlock`: a mob sets `state` at `pos` unless a mod
     /// cancels `entity_place`. Enderman attempts use `enderman_place_block`.
     pub(in crate::game) fn mob_place_block(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         mob: u32,
         pos: [i32; 3],
         state: BlockStateId,
     ) -> sunrise_game_data::Result<()> {
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
-        let against = self.common.world.block(pos[0], pos[1] - 1, pos[2]);
-        let kind = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == mob)
+        let against = lp.common.lv.world.block(pos[0], pos[1] - 1, pos[2]);
+        let kind = mob_key_of(lp, mob)
+            .and_then(|key| lp.common.lv.bodies.mobs.get(key))
             .map(|m| m.kind.id.clone());
-        if self.place_canceled(mob, at, state, against, None) {
+        if self.place_canceled(lp, mob, at, state, against, None) {
             return Ok(());
         }
         let facts = self.common.res.facts();
         let from = facts
-            .get(self.common.world.block(pos[0], pos[1], pos[2]))
+            .get(lp.common.lv.world.block(pos[0], pos[1], pos[2]))
             .name
             .clone();
         let to = facts.get(state).name.clone();
-        self.level_set(pos, state)?;
+        self.level_set(lp, pos, state)?;
         if let Some(kind) = kind {
-            self.native_entity_change_block(mob, &kind, pos, &from, &to);
+            self.native_entity_change_block(lp, mob, &kind, pos, &from, &to);
         }
         Ok(())
     }
@@ -354,6 +388,7 @@ impl crate::game::ServerGame<'_> {
     /// `transaction(...)` usable.
     pub fn mod_menu_button(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         menu: &str,
         context: mod_api::item::menu::MenuButtonContext,
         block: Option<&str>,
@@ -367,12 +402,15 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let original_api = api_cursor.clone();
-        let target_pos = backing.filter(|&pos| self.common.mod_menu_at(pos) == Some(menu));
-        let target = target_pos.and_then(|pos| self.resident_block_entity_target(pos));
+        let target_pos =
+            backing.filter(|&pos| self.common.mod_menu_at(&lp.common, pos) == Some(menu));
+        let target = target_pos.and_then(|pos| self.resident_block_entity_target(lp, pos));
         let items_changed = {
             let mut access = match target {
-                Some((handle, state)) => ResidentBlockEntityAccess::for_handle(self, handle, state),
-                None => ResidentBlockEntityAccess::blockless(self),
+                Some((handle, state)) => {
+                    ResidentBlockEntityAccess::for_handle(lp, self, handle, state)
+                }
+                None => ResidentBlockEntityAccess::blockless(lp, self),
             };
             sunrise_gameplay_common::game::native_hooks::native_menu_button(
                 menu,
@@ -385,81 +423,102 @@ impl crate::game::ServerGame<'_> {
         };
         if items_changed
             && let Some((handle, _)) = target
-            && let Some(pos) = self.native_block_entity_write_key(handle)
+            && let Some(pos) = self.native_block_entity_write_key(lp, handle)
         {
-            self.after_commit(sunrise_gameplay_common::game::transactions::After::Changed(
-                pos,
-            ));
+            self.after_commit(
+                lp,
+                sunrise_gameplay_common::game::transactions::After::Changed(pos),
+            );
         }
         apply_menu_button_cursor(self.items(), &original_api, &api_cursor, carried);
     }
     /// The slot a player's carried stack is in, by `native_inventory_tick`'s
     /// numbers: none for another number.
-    pub(in crate::game) fn native_carried_slot(
+    pub(in crate::game) fn native_carried_slot<'a>(
         &mut self,
+        lp: &'a mut crate::game::server_side::ServerTurn,
         slot: i32,
-    ) -> Option<&mut Option<ItemStack>> {
+    ) -> Option<&'a mut Option<ItemStack>> {
         match slot {
-            0.. if (slot as usize) < self.common.inventory.len() => {
-                self.common.inventory.get_mut(slot as usize)
+            0.. if (slot as usize) < lp.common.pl.inventory.len() => {
+                lp.common.pl.inventory.get_mut(slot as usize)
             }
-            100..=103 => self.common.armor.get_mut(103 - slot as usize),
-            -106 => Some(&mut self.common.offhand),
+            100..=103 => lp.common.pl.armor.get_mut(103 - slot as usize),
+            -106 => Some(&mut lp.common.pl.offhand),
             _ => None,
         }
     }
-    pub(in crate::game) fn server_acting_id(&mut self) -> u128 {
-        sunrise_sim::lan::playerdata::ints_uuid(self.acting_player_uuid())
+    pub(in crate::game) fn server_acting_id(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> u128 {
+        sunrise_sim::lan::playerdata::ints_uuid(self.acting_player_uuid(lp))
     }
-    pub(in crate::game) fn server_clicker(&mut self) -> (u128, i32) {
+    pub(in crate::game) fn server_clicker(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> (u128, i32) {
         let entity = self
             .server
-            .lan_acting_entity
-            .map_or_else(|| self.own_entity_id(), |id| id as i32);
-        (self.server_acting_id(), entity)
+            .players
+            .actor_entity()
+            .map_or_else(|| self.own_entity_id(lp), |id| id as i32);
+        (self.server_acting_id(lp), entity)
     }
-    pub(in crate::game) fn server_acting_or_local_player(&self) -> Option<PlayerRef> {
-        self.native_acting_player()
+    pub(in crate::game) fn server_acting_or_local_player(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Option<PlayerRef> {
+        self.native_acting_player(lp)
     }
-    pub(in crate::game) fn server_chunks_loaded(&mut self) {
-        self.fire_pending_block_entity_data_loads();
-        let loaded = std::mem::take(&mut self.common.world.loaded_chunks);
-        let dimension = self.common.dim.id();
+    pub(in crate::game) fn server_chunks_loaded(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        self.fire_pending_block_entity_data_loads(lp);
+        let loaded = std::mem::take(&mut lp.common.lv.world.loaded_chunks);
+        let dimension = lp.common.lv.dim().id();
         for (x, z, new) in loaded {
-            self.native_chunk_load(dimension, [x, z], new);
+            self.native_chunk_load(lp, dimension, [x, z], new);
         }
     }
     pub(in crate::game) fn server_chunks_unloaded(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         unloaded: &[std::sync::Arc<sunrise_level::chunk::Chunk>],
     ) {
-        let dimension = self.common.dim.id();
+        let dimension = lp.common.lv.dim().id();
         for chunk in unloaded {
-            self.native_chunk_and_block_entities_unload(dimension, [chunk.x, chunk.z]);
+            self.native_chunk_and_block_entities_unload(lp, dimension, [chunk.x, chunk.z]);
         }
     }
-    pub(in crate::game) fn server_apply_after_use_components(&mut self, stack: &ItemStack) {
-        self.apply_after_use_components(stack);
+    pub(in crate::game) fn server_apply_after_use_components(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        stack: &ItemStack,
+    ) {
+        self.apply_after_use_components(lp, stack);
     }
     /// Apply one already-validated engine write, at the block the entity landed on.
     /// The original-state guard runs once before the ordered batch, not between writes.
     pub(in crate::game) fn apply_landing_write(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         level: mod_api::LevelRef,
         pos: BlockPos,
         write: sunrise_world::level::LandingWrite,
     ) {
         #[cfg(test)]
-        landing_probe(self, pos);
+        landing_probe(self, lp, pos);
         let at = [pos.x, pos.y, pos.z];
         match write {
             // `Level.setBlockAndUpdate`: flag 3, the neighbours and the clients.
             sunrise_world::level::LandingWrite::SetBlock(state) => {
                 let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
-                let _ = self.level_set_block(level, at, state, flags);
+                let _ = self.level_set_block(lp, level, at, state, flags);
             }
             sunrise_world::level::LandingWrite::DestroyBlock { drop } => {
-                self.level_destroy_block(level, at, drop, None, None, false);
+                self.level_destroy_block(lp, level, at, drop, None, None, false);
             }
             // A write a later API adds that this game does not know is not applied.
             _ => {}
@@ -467,64 +526,67 @@ impl crate::game::ServerGame<'_> {
     }
     /// [`Self::attack_of`] for the attacker a damage source names: the player, a mob, or (none)
     /// the attack the enclosing [`Self::with_attack`] lends.
-    pub fn attack_of_who(&self, attacker: Option<Who>) -> Attack {
+    pub fn attack_of_who(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        attacker: Option<Who>,
+    ) -> Attack {
         match attacker {
             Some(Who::Player) => {
-                self.attack_of(self.common.player.as_ref().map_or(0, |p| p.entity_id))
+                self.attack_of(lp, lp.common.pl.player.as_ref().map_or(0, |p| p.entity_id))
             }
-            Some(Who::Mob(id)) => self.attack_of(id as i32),
-            None => self.current_attack(),
+            Some(Who::Mob(id)) => self.attack_of(lp, id as i32),
+            None => self.current_attack(lp),
         }
     }
     /// Deliver what the batch just ticked recorded, in order: `minecart_pass`
     /// to the parts, and the writes a landing (`Block.fallOn`) or step (`Block.stepOn`)
     /// asked for to the level. A write is skipped when the block at its position is no
     /// longer the state it touched, as vanilla never sees a stale one.
-    pub fn drain_entity_inside(&mut self) {
+    pub fn drain_entity_inside(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         for contact in sunrise_sim::block_contact::take_pending() {
             let (state, pos) = match &contact {
                 Pending::Landed(landed) => (landed.state, landed.position),
                 Pending::MinecartPass(pass) => (pass.state, pass.position),
             };
-            let Some(level) = self.level(self.common.dim.id()) else {
+            let Some(level) = self.level(lp, lp.common.lv.dim().id()) else {
                 continue;
             };
-            if self.level_block_state(level, [pos.x, pos.y, pos.z]) != Some(state) {
+            if self.level_block_state(lp, level, [pos.x, pos.y, pos.z]) != Some(state) {
                 continue;
             }
             match contact {
                 Pending::MinecartPass(pass) => {
                     if let Some(entity) = u32::try_from(pass.entity)
                         .ok()
-                        .and_then(|id| self.entity(id))
+                        .and_then(|id| self.entity(lp, id))
                     {
-                        self.native_minecart_pass(state, pos, entity);
+                        self.native_minecart_pass(lp, state, pos, entity);
                     }
                 }
                 Pending::Landed(landed) => {
                     for write in landed.writes {
-                        self.apply_landing_write(level, pos, write);
+                        self.apply_landing_write(lp, level, pos, write);
                     }
                 }
             }
         }
     }
-    /// The mobs from index `from` on are new in the world.
-    pub fn admit_new_mobs(&mut self, from: usize) {
-        // Preserve saved or constructed UUIDs. Insertion paths without an
-        // identity still need one before their join listeners run.
-        for mob in self.common.entities.mobs.iter().skip(from) {
-            self.common
-                .persist
-                .uuids
-                .get_or_insert_with(mob.core.id, sunrise_sim::save::random_uuid);
+    /// The mob `key` names is new in the world.
+    pub fn admit_new_mob_parts(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        if let Some(id) = lp.common.lv.store.base(key).map(|base| base.id.get()) {
+            self.flush_resident_mob_parts(lp, id);
         }
-        self.flush_pending_mob_parts();
-        self.join_spawn_tags(from);
-        self.native_joins_flush(false, 0);
+        self.join_spawn_tags(lp, key);
+        self.native_joins_flush(lp, false, 0);
     }
     pub(in crate::game) fn placement_canceled(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         placer: Option<EntityRef>,
         pos: BlockPos,
         state: BlockStateId,
@@ -546,13 +608,22 @@ impl crate::game::ServerGame<'_> {
             Placement::Single
         };
         let mut canceled = false;
-        self.native_entity_place(placer, pos, state, placed_against, placement, &mut canceled);
+        self.native_entity_place(
+            lp,
+            placer,
+            pos,
+            state,
+            placed_against,
+            placement,
+            &mut canceled,
+        );
         canceled
     }
     /// Let `entity_place` veto exactly the decision the world will apply. If the
     /// callback changed the inputs, do not choose another target behind its back.
     pub(in crate::game) fn place_item_block(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         ctx: &PlaceContext,
         by_player: bool,
         stack: &ItemStack,
@@ -570,9 +641,9 @@ impl crate::game::ServerGame<'_> {
         let has_part =
             mod_api::__private::item_listens(mod_api::HookId::PlacementContext, &stack.item);
         let placer = (has_part && by_player)
-            .then(|| self.placement_placer())
+            .then(|| self.placement_placer(lp))
             .flatten();
-        let Some((decision, preview)) = self.with_level(|b, level, ticks| {
+        let Some((decision, preview)) = self.with_level(lp, |b, level, ticks| {
             b.decide_placement(level, ticks, ctx, stack_state, |level, context| {
                 has_part
                     .then(|| level.rewrite_placement_context(stack, context, placer))
@@ -581,14 +652,33 @@ impl crate::game::ServerGame<'_> {
         }) else {
             return Ok(None);
         };
+        if by_player && self.server.guest_use.is_some() {
+            // A guest's placement never writes into an unloaded column, or an unlit one while streaming is live.
+            let streaming_active = !lp.lv.streaming.paused;
+            let ready = |at: BlockPos| {
+                let column = (at.x >> 4, at.z >> 4);
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .get(&column)
+                    .is_some_and(|c| !streaming_active || c.lit)
+            };
+            if !(ready(preview.pos)
+                && preview.pre_clear.as_ref().is_none_or(|(at, _)| ready(*at))
+                && preview.companion.as_ref().is_none_or(|(at, _)| ready(*at)))
+            {
+                return Ok(None);
+            }
+        }
         let veto = mod_api::__private::listened(mod_api::HookId::EntityPlace);
         if veto {
             let against_pos = decision.placed_against_pos();
-            let block = |game: &crate::game::ServerGame<'_>, pos: BlockPos| {
-                game.world.block(pos.x, pos.y, pos.z)
+            let block = |lp: &crate::game::server_side::ServerTurn, pos: BlockPos| {
+                lp.common.lv.world.block(pos.x, pos.y, pos.z)
             };
-            let against = block(self, against_pos);
-            let target_before = block(self, preview.pos);
+            let against = block(lp, against_pos);
+            let target_before = block(lp, preview.pos);
             // One proposed state per affected cell. A companion at the pre-clear
             // position supersedes the intermediate air or water write.
             let extra = preview.companion.into_iter().chain(
@@ -597,59 +687,64 @@ impl crate::game::ServerGame<'_> {
                     .filter(|(pos, _)| preview.companion.is_none_or(|(at, _)| at != *pos)),
             );
             let hand = if by_player {
-                self.common.held().cloned()
+                self.common.held(&lp.common).cloned()
             } else {
                 None
             };
             let placer = by_player
-                .then(|| self.native_clicker().1.cast_unsigned())
-                .and_then(|entity| self.entity(entity));
+                .then(|| self.native_clicker(lp).1.cast_unsigned())
+                .and_then(|entity| self.entity(lp, entity));
             // The block revision and journal epoch cover supporting blocks and
             // block-entity shapes without tracing ordinary reads.
             let level = (
-                self.common.dim,
-                self.common.world.revision,
+                lp.common.lv.dim(),
+                lp.common.lv.world.revision,
                 self.common.transactions.writes(),
             );
-            if self.placement_canceled(placer, preview.pos, preview.state, against, extra)
+            if self.placement_canceled(lp, placer, preview.pos, preview.state, against, extra)
                 || level
                     != (
-                        self.common.dim,
-                        self.common.world.revision,
+                        lp.common.lv.dim(),
+                        lp.common.lv.world.revision,
                         self.common.transactions.writes(),
                     )
-                || block(self, preview.pos) != target_before
-                || block(self, against_pos) != against
-                || (by_player && self.common.held() != hand.as_ref())
+                || block(lp, preview.pos) != target_before
+                || block(lp, against_pos) != against
+                || (by_player && self.common.held(&lp.common) != hand.as_ref())
             {
                 return Ok(None);
             }
         }
-        let Some(placed) = self
-            .with_level(|b, level, ticks| b.apply_placement(level, ticks, decision, stack_state))
-        else {
+        let Some(placed) = self.with_level(lp, |b, level, ticks| {
+            b.apply_placement(level, ticks, decision, stack_state)
+        }) else {
             return Ok(None);
         };
         if placed.matches_candidate {
             let pos = placed.context.pos;
             let target = [pos.x, pos.y, pos.z];
-            self.apply_block_item_data(target, placed.state, stack, game_master);
-            self.with_level(|b, level, ticks| b.placement_set_placed_by(level, ticks, &placed));
-            let placer = by_player.then(|| self.native_acting_player()).flatten();
-            self.set_placed_by(target, placer, Some(stack))?;
-            self.block_item_placed(stack, placer, &placed.context);
+            self.apply_block_item_data(lp, target, placed.initial_state, stack, game_master);
+            self.with_level(lp, |b, level, ticks| {
+                b.placement_set_placed_by(level, ticks, &placed)
+            });
+            let placer = by_player.then(|| self.native_acting_player(lp)).flatten();
+            self.set_placed_by(lp, target, placer, Some(stack))?;
+            self.block_item_placed(lp, stack, placer, &placed.context);
             if by_player {
-                self.trigger_block("minecraft:placed_block", target, stack);
+                self.trigger_block(lp, "minecraft:placed_block", target, stack);
             }
         }
-        let placer = by_player.then(|| self.native_clicker().1.cast_unsigned());
-        self.with_level(|b, level, ticks| b.report_placement(level, ticks, &placed, placer));
+        let placer = by_player.then(|| self.native_clicker(lp).1.cast_unsigned());
+        self.with_level(lp, |b, level, ticks| {
+            b.report_placement(level, ticks, &placed, placer)
+        });
         Ok(Some(placed))
     }
     /// `GameRuleChangedEvent` once the server set the rule `name` to `value`
     /// (`GameRules.set` with a server).
     pub(in crate::game) fn game_rule_changed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         name: &str,
         value: GameRuleValue,
         actor: Option<PlayerRef>,
@@ -657,15 +752,18 @@ impl crate::game::ServerGame<'_> {
         // MinecraftServer.onGameRuleChanged refreshes the chunk source for this
         // rule, but not when spawn_mobs itself changes.
         if name == "minecraft:spawn_monsters" {
-            self.update_mob_spawning_flags();
+            self.update_mob_spawning_flags(lp);
+        }
+        if name == "minecraft:advance_time" {
+            self.clocks_rule_changed(lp);
         }
         if mod_api::__private::listened(mod_api::HookId::GameRuleChanged) {
-            self.native_game_rule_changed(name, value, actor);
+            self.native_game_rule_changed(lp, name, value, actor);
         }
     }
     /// The players still here leave with the server (`PlayerList.removeAll`):
     /// the mods hear it once, whichever path closes it.
-    pub fn native_players_leaving(&mut self) {
+    pub fn native_players_leaving(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
@@ -680,15 +778,15 @@ impl crate::game::ServerGame<'_> {
             .map(|g| (g.uuid, g.name.clone()))
             .collect();
         for (player, name) in players {
-            self.native_player_logged_out(player, &name);
+            self.native_player_logged_out(lp, player, &name);
         }
     }
     /// The containers of the mod blocks' block entities, by block state
     /// (`native_block_entity_container`).
     pub fn native_containers(&self) -> FxHashMap<u32, Arc<ModContainer>> {
         let registry = self.common.pack.assets.registry;
-        let mut by_block: FxHashMap<String, Option<Arc<ModContainer>>> = FxHashMap::default();
-        let mut out = FxHashMap::default();
+        let mut by_block: FxHashMap<String, Option<Arc<ModContainer>>> = FxHashMap::default(); // LOOKUP
+        let mut out = FxHashMap::default(); // LOOKUP
         for i in 0..registry.len() as u32 {
             let Some(state) = registry.state(sunrise_world::registry::BlockStateId(i)) else {
                 continue;
@@ -717,8 +815,8 @@ impl crate::game::ServerGame<'_> {
     /// (`native_block_entity_energy`).
     pub fn native_energy_tables(&self) -> FxHashMap<u32, Arc<ModEnergyBuffer>> {
         let registry = self.common.pack.assets.registry;
-        let mut by_block: FxHashMap<String, Option<Arc<ModEnergyBuffer>>> = FxHashMap::default();
-        let mut out = FxHashMap::default();
+        let mut by_block: FxHashMap<String, Option<Arc<ModEnergyBuffer>>> = FxHashMap::default(); // LOOKUP
+        let mut out = FxHashMap::default(); // LOOKUP
         for i in 0..registry.len() as u32 {
             let Some(state) = registry.state(sunrise_world::registry::BlockStateId(i)) else {
                 continue;
@@ -741,8 +839,8 @@ impl crate::game::ServerGame<'_> {
     /// (`native_block_entity_fluids`).
     pub fn native_fluid_tables(&self) -> FxHashMap<u32, Arc<ModFluidTanks>> {
         let registry = self.common.pack.assets.registry;
-        let mut by_block: FxHashMap<String, Option<Arc<ModFluidTanks>>> = FxHashMap::default();
-        let mut out = FxHashMap::default();
+        let mut by_block: FxHashMap<String, Option<Arc<ModFluidTanks>>> = FxHashMap::default(); // LOOKUP
+        let mut out = FxHashMap::default(); // LOOKUP
         for i in 0..registry.len() as u32 {
             let Some(state) = registry.state(sunrise_world::registry::BlockStateId(i)) else {
                 continue;
@@ -761,40 +859,59 @@ impl crate::game::ServerGame<'_> {
         }
         out
     }
-    /// The acting player's hit landed on mob `index`, holding `stack`.
-    pub(in crate::game) fn native_hurt_enemy_event(&mut self, stack: &ItemStack, index: usize) {
+    /// The acting player's hit landed on the mob or Ender Dragon `key` names, holding `stack`.
+    pub(in crate::game) fn native_hurt_enemy_event(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        stack: &ItemStack,
+        key: EntityKey,
+    ) {
         if !mod_api::__private::item_listens(mod_api::HookId::HurtEnemy, &stack.item) {
             return;
         }
-        let mob = &self.common.entities.mobs[index];
-        let entity = mob.core.id;
+        let lv = &lp.common.lv;
+        let Some(base) = lv.store.base(key) else {
+            return;
+        };
+        let entity = base.id.get();
         // MobTypes retains the canonical registry id for vanilla and content types alike.
-        let kind = mob.kind.clone();
+        let kind = if let Some(mob) = lv.bodies.mobs.get(key) {
+            mob.kind.id.clone()
+        } else if lv.bodies.dragons.contains(key) {
+            "minecraft:ender_dragon".into()
+        } else {
+            return;
+        };
         sunrise_gameplay_common::game::api_values::with_stack_view(Some(stack), |view| {
             if let Some(view) = view {
-                self.native_hurt_enemy(view, entity, &kind.id);
+                self.native_hurt_enemy(lp, view, entity, &kind);
             }
         });
     }
     /// `Inventory.tick` for the acting player: each carried stack goes through
     /// `native_inventory_tick`.
-    pub fn native_inventory_ticks(&mut self) {
-        if self.common.player.is_none()
+    pub fn native_inventory_ticks(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        if lp.common.pl.player.is_none()
             || !mod_api::__private::has_part_hook(mod_api::HookId::InventoryTick)
         {
             return;
         }
-        for i in 0..self.common.inventory.len() {
-            self.native_slot_tick(i as i32, i == self.common.selected);
+        for i in 0..lp.common.pl.inventory.len() {
+            self.native_slot_tick(lp, i as i32, i == lp.common.pl.selected);
         }
         // Head first here; `Inventory` saves feet as 100 and head as 103.
-        for i in 0..self.common.armor.len() {
-            self.native_slot_tick(103 - i as i32, false);
+        for i in 0..lp.common.pl.armor.len() {
+            self.native_slot_tick(lp, 103 - i as i32, false);
         }
-        self.native_slot_tick(-106, false);
+        self.native_slot_tick(lp, -106, false);
     }
-    pub(in crate::game) fn native_slot_tick(&mut self, slot: i32, selected: bool) {
-        let Some(stack) = self.native_carried_slot(slot).and_then(|s| s.as_ref()) else {
+    pub(in crate::game) fn native_slot_tick(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        slot: i32,
+        selected: bool,
+    ) {
+        let Some(stack) = self.native_carried_slot(lp, slot).and_then(|s| s.as_ref()) else {
             return;
         };
         if stack.count > 0
@@ -802,29 +919,37 @@ impl crate::game::ServerGame<'_> {
             && let Some(item) = mod_api::__private::item_key(&stack.item)
         {
             let place = mod_api::ItemPlace::PlayerSlot {
-                player: self.native_acting_id(),
+                player: self.native_acting_id(lp),
                 slot,
             };
-            self.native_inventory_tick(item, &place, slot, selected);
+            self.native_inventory_tick(lp, item, &place, slot, selected);
         }
-        if let Some(stack) = self.native_carried_slot(slot)
+        if let Some(stack) = self.native_carried_slot(lp, slot)
             && stack.as_ref().is_some_and(|s| s.count == 0)
         {
             *stack = None;
         }
     }
-    /// `entity_tame` for the pet at `index`, just tamed by its owner.
-    pub(in crate::game) fn pet_tamed(&mut self, index: usize) {
-        let m = &self.common.entities.mobs[index];
-        let (entity, kind) = (m.core.id, mob_kind(m));
+    /// `entity_tame` for the pet `key` names, just tamed by its owner.
+    pub(in crate::game) fn pet_tamed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        let lv = &lp.common.lv;
+        let (Some(m), Some(base)) = (lv.bodies.mobs.get(key), lv.store.base(key)) else {
+            return;
+        };
+        let (entity, kind) = (base.id.get(), mob_kind(m));
         let owner = m.extra.owner.map(sunrise_sim::lan::playerdata::ints_uuid);
-        self.native_entity_tame(entity, &kind, owner);
+        self.native_entity_tame(lp, entity, &kind, owner);
     }
     /// Whether a mod canceled `placer` writing `state` at `pos` (`entity_place`):
     /// `placer` is an entity id, `placed_against` the block it goes against and
     /// `companion` the second half of a bed, door or tall plant.
     pub fn place_canceled(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         placer: u32,
         pos: BlockPos,
         state: BlockStateId,
@@ -834,14 +959,24 @@ impl crate::game::ServerGame<'_> {
         if !mod_api::__private::listened(mod_api::HookId::EntityPlace) {
             return false;
         }
-        self.placement_canceled(self.entity(placer), pos, state, placed_against, companion)
+        self.placement_canceled(
+            lp,
+            self.entity(lp, placer),
+            pos,
+            state,
+            placed_against,
+            companion,
+        )
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl crate::game::ServerGame<'_> {
-    pub fn test_save(&self) -> &std::sync::Arc<sunrise_sim::save::SaveDir> {
-        &self.server.save.0
+    pub fn test_save<'a>(
+        &self,
+        lp: &'a crate::game::server_side::ServerTurn,
+    ) -> &'a std::sync::Arc<sunrise_sim::save::SaveDir> {
+        &lp.lv.save.0
     }
 }
 

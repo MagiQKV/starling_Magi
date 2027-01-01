@@ -42,9 +42,12 @@ pub fn native_living_fall(
 }
 
 pub fn load(root: &Path, properties: &MovementProperties<'_>) -> Result<BlockLandingRegistry> {
+    // LOOKUP
     let raw: BTreeMap<String, serde_json::Value> =
         serde_json::from_slice(&fs::read(root.join("landing-definitions.json"))?)?;
+    // LOOKUP
     let mut definitions = BTreeMap::new();
+    // ORDER-FREE: each definition is keyed by block name, so file order never shows.
     for (name, d) in raw {
         let float = |key: &str| -> Result<f32> {
             Ok(f32::from_bits(u32::from_str_radix(
@@ -303,10 +306,13 @@ impl MotionWorld<'_, '_, '_> {
         crate::block_contact::fall(
             &mut crate::health::DamageLevel::of(
                 &mut *self.scene,
+                self.game_time,
                 self.assets.registry,
                 self.tag_items,
                 self.block_registries,
                 self.damage_hooks,
+                self.damage_tags,
+                &crate::mobs::EmptyRides,
             ),
             crate::block_contact::Contact {
                 entity: self.player.entity_id,
@@ -613,10 +619,10 @@ impl BlockLandingWorld for MotionWorld<'_, '_, '_> {
         Ok(self.player.client_side)
     }
     fn random_float(&mut self) -> Result<f32> {
-        Ok(self.scene.random.next_float())
+        Ok(self.player.random.next_float())
     }
     fn random_int(&mut self, bound: i32) -> Result<i32> {
-        Ok(self.scene.random.next_int_bound(bound)?)
+        Ok(self.player.random.next_int_bound(bound)?)
     }
     fn under_spawn_protection(&mut self, _: BlockPos) -> Result<bool> {
         Ok(false)
@@ -802,14 +808,17 @@ impl LivingFallWorld for FallCall<'_, '_, '_, '_> {
             amount,
         });
         let resources = self.world.health;
-        let rules = self.world.scene.health_rules;
+        let rules = self.world.health_rules;
         self.world.player.hurt(
             &mut crate::health::DamageLevel::of(
                 self.world.scene,
+                self.world.game_time,
                 self.world.assets.registry,
                 self.world.tag_items,
                 self.world.block_registries,
                 self.world.damage_hooks,
+                self.world.damage_tags,
+                &crate::mobs::EmptyRides,
             )
             .with_player_equipment(self.world.side.player_equipment())
             .with_reads(self.world.side.hit_reads()),

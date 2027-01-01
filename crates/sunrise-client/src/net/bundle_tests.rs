@@ -222,7 +222,7 @@ fn a_pairing_bundle_accepts_a_wire_valid_high_expansion_attachment() {
     };
     assert_eq!(change.namespace, JavaString::from("a"));
     assert_eq!(change.name, JavaString::from("b"));
-    let Some(Tag::List(items)) = change.value.as_ref().and_then(|map| map.get(&"l".into())) else {
+    let Some(Tag::List(items)) = change.value.as_ref().and_then(|map| map.get_str("l")) else {
         panic!("expected the staged attachment list");
     };
     let key = "v".into();

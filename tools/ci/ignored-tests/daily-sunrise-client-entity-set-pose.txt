@@ -1,0 +1,2 @@
+sunrise-client cut_layout::game::client_side::native_small_reads_tests::set_pose_lays_a_mob_down_and_the_clients_are_sent_it lib daily resources
+sunrise-client cut_layout::game::client_side::native_small_reads_tests::set_pose_sets_a_players_pose_and_box_and_hold_survives_a_turn lib daily resources

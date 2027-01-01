@@ -9,26 +9,29 @@ impl crate::game::ClientGame<'_> {
     /// drawn (nor its Background or Foreground phase).
     pub(in crate::game) fn native_screen_render_pre(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut HudBatch,
         screen: &ScreenView<'_>,
         canceled: &mut bool,
     ) {
-        self.fire_screen_render_pre(draw, screen, canceled);
+        self.fire_screen_render_pre(lp, draw, screen, canceled);
     }
     /// After the panel, before contents (`ScreenEvent.Render.Background`).
     pub(in crate::game) fn native_screen_render_background(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut HudBatch,
         screen: &ScreenView<'_>,
     ) {
-        self.fire_screen_render_background(draw, screen);
+        self.fire_screen_render_background(lp, draw, screen);
     }
     /// After contents, before tooltips/carried stack (`ScreenEvent.Render.Foreground`).
     pub(in crate::game) fn native_screen_render_foreground(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut HudBatch,
         screen: &ScreenView<'_>,
     ) {
-        self.fire_screen_render_foreground(draw, screen);
+        self.fire_screen_render_foreground(lp, draw, screen);
     }
 }

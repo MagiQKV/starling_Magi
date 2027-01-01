@@ -1,7 +1,9 @@
-Required Notice: Copyright The Sunrise contributors (https://github.com/sunrise-org/sunrise)
-Licensor Line of Business: Sunrise, a Minecraft-compatible game client, server and launcher (https://github.com/sunrise-org/sunrise)
+Required Notice: Copyright The Starling contributors (https://github.com/starling-client/starling)
+Licensor Line of Business: Starling, a Minecraft-compatible game client and launcher for Android (https://github.com/starling-client/starling)
 
-# Sunrise Additional Terms 1.0
+# Starling Additional Terms 1.0
+
+Adapted from the Sunrise Additional Terms 1.0 (https://github.com/sunrise-org/sunrise).
 
 These terms apply together with the PolyForm Shield License 1.0.0 below ("Shield"). Each contributor is the
 licensor of their own contribution and offers it under Shield with these terms. These terms add permissions
@@ -11,14 +13,14 @@ to Shield and take nothing away from it.
 
 "The software" means everything in this repository except:
 
-a. what was already in it at commit de8b4e2526df9d7f611515b78123a26a3914176f, the last code taken from
-   Horizon and ari's fork. That stays under the licences it had there: the MIT licence in
+a. what was already in it at commit 97dd36553a67cbd7af3038603464f7725b9efaa0, the last code published under the MIT
+   licence, Horizon's included. That stays under the licences it had there: the MIT licence in
    LICENSES/MIT-Horizon.txt, or for third-party parts the licence THIRD_PARTY_NOTICES.md names. Only later
    changes to it are the software.
 b. code taken later from other projects, which LICENSES/IMPORTS lists with its source and licence.
 
-"The Project" means Sunrise as developed at https://github.com/sunrise-org/sunrise, or at the place its
-GOVERNANCE.md names as its successor.
+"The Project" means Starling as developed at https://github.com/starling-client/starling, or at the place
+its README names as its successor.
 
 "Your group" means you, your affiliates, and anyone who can publish or sign releases of a fork, or of a
 product the fork is shipped in or started from, or who shares with you in money made from either.
@@ -71,8 +73,8 @@ d. Whole product. 3b and 3c also apply to everything your group ships the fork i
    is named or branded after the fork, or is published from the same account, organization or signing key, or
    from a domain your group controls. A server that the fork contains, starts or needs for single-player play is
    part of the fork.
-e. Own identity. The fork states that it is based on Sunrise and links to
-   https://github.com/sunrise-org/sunrise. If its name contains "Sunrise", it also states that it is
+e. Own identity. The fork states that it is based on Starling and links to
+   https://github.com/starling-client/starling. If its name contains "Starling", it also states that it is
    unofficial, and the word "unofficial" (or its translation) appears beside the name on its download page
    or store listing and on its title or about screen. It does not use the Project's logo or icon as its own, and it does not use the Project's sign-in,
    update, telemetry or signing services unless the Project's published policy allows it.
@@ -88,8 +90,8 @@ licence does not change this.
 
 ## 5. Later versions
 
-The Project may publish later versions of these terms only by the decision its GOVERNANCE.md requires for a
-licence change. A later version may make the wording clearer or add permissions. It may never allow a competing
+The Project's maintainers may publish later versions of these terms. A later version may make the wording
+clearer or add permissions. It may never allow a competing
 product that fails 3a, 3b or 3d, never allow dedicated server software to be sold, and never add rights that not
 everyone gets. You may use the software under the version it came with or any later one.
 

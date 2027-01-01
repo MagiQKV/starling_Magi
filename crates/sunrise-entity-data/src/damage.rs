@@ -4,88 +4,30 @@
 //! them here, below both the damage rules and the mob simulation, so neither names the
 //! other for them.
 
+use crate::damage_source::damage_type_id;
+use sunrise_game_data::tags::{DamageTypeTag, TagGeneration};
 use sunrise_game_data::who::Who;
 
-/// A damage type's registry name and the tags consumed by mob combat.
-///
-/// `NamedDamage::registered` builds both from a registry entry, interning
-/// its name. Code constructing a source directly supplies a static name and
-/// flags matching its registry entry. Unset tags are false.
+/// A registered damage type's name; its tags are the level's bound generation's, never carried here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NamedDamage {
     pub name: &'static str,
-    pub tags: u32,
 }
 impl NamedDamage {
-    pub const IS_FIRE: u32 = 1 << 0;
-    pub const BYPASSES_ARMOR: u32 = 1 << 1;
-    pub const NO_KNOCKBACK: u32 = 1 << 2;
-    pub const BYPASSES_INVULNERABILITY: u32 = 1 << 3;
-    pub const BYPASSES_EFFECTS: u32 = 1 << 4;
-    pub const BYPASSES_RESISTANCE: u32 = 1 << 5;
-    pub const PANIC_CAUSES: u32 = 1 << 6;
-    pub const IS_PROJECTILE: u32 = 1 << 7;
-    pub const IS_EXPLOSION: u32 = 1 << 8;
-    pub const IS_FALL: u32 = 1 << 9;
-    pub const BYPASSES_ENCHANTMENTS: u32 = 1 << 10;
-    pub const BYPASSES_COOLDOWN: u32 = 1 << 11;
-    pub const DAMAGES_HELMET: u32 = 1 << 12;
-    pub const IS_FREEZING: u32 = 1 << 13;
-    pub const WITCH_RESISTANT_TO: u32 = 1 << 14;
-    pub const NO_ANGER: u32 = 1 << 15;
-    pub const BYPASSES_WOLF_ARMOR: u32 = 1 << 16;
-    pub const SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO: u32 = 1 << 17;
-    pub const PANIC_ENVIRONMENTAL_CAUSES: u32 = 1 << 18;
-
-    /// Each flag with the damage tag it stands for.
-    const TAG_FLAGS: [(u32, &'static str); 19] = [
-        (Self::IS_FIRE, "minecraft:is_fire"),
-        (Self::BYPASSES_ARMOR, "minecraft:bypasses_armor"),
-        (Self::NO_KNOCKBACK, "minecraft:no_knockback"),
-        (
-            Self::BYPASSES_INVULNERABILITY,
-            "minecraft:bypasses_invulnerability",
-        ),
-        (Self::BYPASSES_EFFECTS, "minecraft:bypasses_effects"),
-        (Self::BYPASSES_RESISTANCE, "minecraft:bypasses_resistance"),
-        (Self::PANIC_CAUSES, "minecraft:panic_causes"),
-        (
-            Self::PANIC_ENVIRONMENTAL_CAUSES,
-            "minecraft:panic_environmental_causes",
-        ),
-        (Self::IS_PROJECTILE, "minecraft:is_projectile"),
-        (Self::IS_EXPLOSION, "minecraft:is_explosion"),
-        (Self::IS_FALL, "minecraft:is_fall"),
-        (
-            Self::BYPASSES_ENCHANTMENTS,
-            "minecraft:bypasses_enchantments",
-        ),
-        (Self::BYPASSES_COOLDOWN, "minecraft:bypasses_cooldown"),
-        (Self::DAMAGES_HELMET, "minecraft:damages_helmet"),
-        (Self::IS_FREEZING, "minecraft:is_freezing"),
-        (Self::WITCH_RESISTANT_TO, "minecraft:witch_resistant_to"),
-        (Self::NO_ANGER, "minecraft:no_anger"),
-        (Self::BYPASSES_WOLF_ARMOR, "minecraft:bypasses_wolf_armor"),
-        (
-            Self::SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO,
-            "minecraft:sulfur_cube_with_block_immune_to",
-        ),
-    ];
-
-    pub const fn new(name: &'static str, tags: u32) -> Self {
-        Self { name, tags }
+    pub const fn new(name: &'static str) -> Self {
+        Self { name }
     }
 
-    /// The registered damage type `name` with the tags `catalog` gives it,
-    /// or None when the registry has no such type. The name is interned: the
-    /// registries hold a handful of ids, so one copy of each is kept for the
-    /// rest of the run.
+    /// The registered damage type `name`, or None when the registry has no such type; its name is interned.
     pub fn registered(catalog: &sunrise_world::damage_source::Catalog, name: &str) -> Option<Self> {
-        use std::{collections::HashSet, sync::Mutex};
-        static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-        let id = catalog.id(name)?;
+        use std::sync::Mutex;
+        use sunrise_core::fast_hash::FxHashSet;
+        // LOOKUP
+        static NAMES: Mutex<Option<FxHashSet<&'static str>>> = Mutex::new(None);
+        catalog.id(name)?;
         let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-        let names = names.get_or_insert_with(HashSet::new);
+        // LOOKUP
+        let names = names.get_or_insert_with(FxHashSet::default);
         let name = match names.get(name) {
             Some(&found) => found,
             None => {
@@ -94,7 +36,7 @@ impl NamedDamage {
                 leaked
             }
         };
-        Some(Self::with_catalog_tags(catalog, id, name))
+        Some(Self::new(name))
     }
 
     /// Contact keys already own the names for the installation's lifetime.
@@ -103,23 +45,8 @@ impl NamedDamage {
         key: mod_api::DamageTypeKey,
     ) -> Option<Self> {
         let name = mod_api::__private::parts_installation::damage_type_name(key)?;
-        Some(Self::with_catalog_tags(catalog, catalog.id(name)?, name))
-    }
-
-    fn with_catalog_tags(
-        catalog: &sunrise_world::damage_source::Catalog,
-        id: sunrise_world::damage_source::DamageTypeId,
-        name: &'static str,
-    ) -> Self {
-        let tags = Self::TAG_FLAGS
-            .iter()
-            .filter(|(_, tag)| catalog.in_tag(id, tag))
-            .fold(0, |tags, (flag, _)| tags | flag);
-        Self { name, tags }
-    }
-
-    pub const fn has(self, tag: u32) -> bool {
-        self.tags & tag != 0
+        catalog.id(name)?;
+        Some(Self::new(name))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,91 +124,25 @@ pub enum DamageKind {
     WitherSkull,
 }
 impl DamageKind {
-    /// `DamageSource.is(DamageTypes.X)`: the registered damage type's identity,
-    /// whatever variant carries it, so a contact `minecraft:thorns` reacts as
-    /// `DamageKind::Thorns` does. Tags stay the level's (`has`).
+    /// `DamageSource.is(DamageTypes.X)`: the registered type's identity, whatever variant carries it.
     pub fn is(self, registry_id: &str) -> bool {
-        damage_type(self, false) == registry_id
+        // A bare kind names no entities, and a fireball stays a fireball.
+        damage_type_id(self, false, self == Self::Fireball) == registry_id
     }
 
-    /// DamageTypeTags.IS_EXPLOSION.
-    pub fn is_explosion(self) -> bool {
-        match self {
-            Self::Named(named) => named.has(NamedDamage::IS_EXPLOSION),
-            Self::Explosion | Self::Fireworks => true,
-            _ => false,
-        }
-    }
-
-    /// DamageTypeTags.BYPASSES_INVULNERABILITY
-    pub fn bypasses_invulnerability(self) -> bool {
-        if let Self::Named(named) = self {
-            return named.has(NamedDamage::BYPASSES_INVULNERABILITY);
-        }
-        matches!(self, DamageKind::OutOfWorld | DamageKind::GenericKill)
-    }
-    /// DamageTypeTags.BYPASSES_EFFECTS
-    pub fn bypasses_effects(self) -> bool {
-        if let Self::Named(named) = self {
-            return named.has(NamedDamage::BYPASSES_EFFECTS);
-        }
-        matches!(self, DamageKind::Starve)
-    }
-    /// DamageTypeTags.BYPASSES_RESISTANCE
-    pub fn bypasses_resistance(self) -> bool {
-        if let Self::Named(named) = self {
-            return named.has(NamedDamage::BYPASSES_RESISTANCE);
-        }
-        matches!(self, DamageKind::OutOfWorld | DamageKind::GenericKill)
-    }
-    /// DamageTypeTags.BYPASSES_ENCHANTMENTS: `sonic_boom` alone in vanilla.
-    pub fn bypasses_enchantments(self) -> bool {
-        if let Self::Named(named) = self {
-            return named.has(NamedDamage::BYPASSES_ENCHANTMENTS);
-        }
-        matches!(self, DamageKind::SonicBoom)
-    }
-    /// DamageTypeTags.BYPASSES_COOLDOWN: empty in vanilla.
-    pub fn bypasses_cooldown(self) -> bool {
-        matches!(self, Self::Named(named) if named.has(NamedDamage::BYPASSES_COOLDOWN))
-    }
-    /// DamageTypeTags.DAMAGES_HELMET: falling anvils, blocks and stalactites.
-    pub fn damages_helmet(self) -> bool {
-        if let Self::Named(named) = self {
-            return named.has(NamedDamage::DAMAGES_HELMET);
-        }
-        matches!(
-            self,
-            DamageKind::FallingBlock | DamageKind::FallingAnvil | DamageKind::FallingStalactite
+    /// `DamageSource.is(tag)` for a bare kind that names no entities, over the level's bound generation.
+    pub fn has(self, tag: DamageTypeTag, tags: &TagGeneration) -> bool {
+        has_tag(
+            damage_type_id(self, false, self == Self::Fireball),
+            tag,
+            tags,
         )
     }
-    /// DamageTypeTags.IS_FREEZING: `freeze` alone in vanilla.
-    pub fn is_freezing(self) -> bool {
-        if let Self::Named(named) = self {
-            return named.has(NamedDamage::IS_FREEZING);
-        }
-        self == DamageKind::Freeze
-    }
-    /// DamageTypeTags.WITCH_RESISTANT_TO: magic, indirect magic, sonic boom and thorns.
-    pub fn witch_resistant_to(self) -> bool {
-        if let Self::Named(named) = self {
-            return named.has(NamedDamage::WITCH_RESISTANT_TO);
-        }
-        matches!(
-            self,
-            DamageKind::Magic
-                | DamageKind::IndirectMagic
-                | DamageKind::SonicBoom
-                | DamageKind::Thorns
-        )
-    }
-    /// DamageTypeTags.NO_ANGER: `mob_attack_no_aggro` alone in vanilla, a goat's ram.
-    pub fn no_anger(self) -> bool {
-        if let Self::Named(named) = self {
-            return named.has(NamedDamage::NO_ANGER);
-        }
-        self == DamageKind::MobAttackNoAggro
-    }
+}
+/// Whether the damage type `id` is in `tag`; a type the generation lacks is in none.
+fn has_tag(id: &str, tag: DamageTypeTag, tags: &TagGeneration) -> bool {
+    tags.damage_row_of(id)
+        .is_some_and(|row| tags.damage_has(tag, row))
 }
 /// A damage source: its type, the attacking entity and where it came from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -396,175 +257,281 @@ impl Damage {
         self.direct = Some(kind);
         self
     }
-    /// DamageTypeTags.PANIC_CAUSES
-    pub fn causes_panic(&self) -> bool {
-        if let DamageKind::Named(named) = self.kind {
-            return named.has(NamedDamage::PANIC_CAUSES);
-        }
-        !matches!(
-            self.kind,
-            DamageKind::Fall
-                | DamageKind::FlyIntoWall
-                | DamageKind::Drown
-                | DamageKind::DryOut
-                | DamageKind::Generic
-                | DamageKind::InWall
-                | DamageKind::SweetBerryBush
-                | DamageKind::OutOfWorld
-                | DamageKind::FallingBlock
-                | DamageKind::FallingAnvil
-                | DamageKind::Cramming
-                | DamageKind::GenericKill
-                | DamageKind::OutsideBorder
-                | DamageKind::Spit
-                | DamageKind::Stalagmite
-                | DamageKind::Starve
-                | DamageKind::Campfire
-                // `mob_attack` panics; its no-aggro twin is not in the tag.
-                | DamageKind::MobAttackNoAggro
-        )
-    }
-    /// DamageTypeTags.BYPASSES_ARMOR
-    pub fn bypasses_armor(&self) -> bool {
-        if let DamageKind::Named(named) = self.kind {
-            return named.has(NamedDamage::BYPASSES_ARMOR);
-        }
-        matches!(
-            self.kind,
-            DamageKind::Fall
-                | DamageKind::FlyIntoWall
-                | DamageKind::OnFire
-                | DamageKind::Drown
-                | DamageKind::Magic
-                | DamageKind::IndirectMagic
-                | DamageKind::InWall
-                | DamageKind::Generic
-                | DamageKind::SonicBoom
-                | DamageKind::Freeze
-                | DamageKind::OutOfWorld
-                | DamageKind::Cramming
-                | DamageKind::GenericKill
-                | DamageKind::OutsideBorder
-                | DamageKind::Stalagmite
-                | DamageKind::Starve
-                | DamageKind::Wither
-        )
-    }
-    pub fn is_fire(&self) -> bool {
-        if let DamageKind::Named(named) = self.kind {
-            return named.has(NamedDamage::IS_FIRE);
-        }
-        matches!(
-            self.kind,
-            DamageKind::OnFire
-                | DamageKind::InFire
-                | DamageKind::Campfire
-                | DamageKind::HotFloor
-                | DamageKind::Lava
-                | DamageKind::Fireball
-                | DamageKind::SulfurCubeHot
-        )
-    }
-    /// DamageTypeTags.NO_KNOCKBACK
-    pub fn no_knockback(&self) -> bool {
-        if let DamageKind::Named(named) = self.kind {
-            return named.has(NamedDamage::NO_KNOCKBACK);
-        }
-        matches!(
-            self.kind,
-            DamageKind::Explosion
-                | DamageKind::Fall
-                | DamageKind::FlyIntoWall
-                | DamageKind::OnFire
-                | DamageKind::InFire
-                | DamageKind::Campfire
-                | DamageKind::HotFloor
-                | DamageKind::Lava
-                | DamageKind::Drown
-                | DamageKind::DryOut
-                | DamageKind::Magic
-                | DamageKind::Cactus
-                | DamageKind::SweetBerryBush
-                | DamageKind::Generic
-                | DamageKind::InWall
-                | DamageKind::Freeze
-                | DamageKind::OutOfWorld
-                | DamageKind::LightningBolt
-                | DamageKind::Cramming
-                | DamageKind::GenericKill
-                | DamageKind::OutsideBorder
-                | DamageKind::Stalagmite
-                | DamageKind::Starve
-                | DamageKind::SulfurCubeHot
-                | DamageKind::Wither
-                | DamageKind::Spear
-        )
-    }
-    pub fn is_projectile(&self) -> bool {
-        if let DamageKind::Named(named) = self.kind {
-            return named.has(NamedDamage::IS_PROJECTILE);
-        }
-        matches!(
-            self.kind,
-            DamageKind::Arrow
-                | DamageKind::Thrown
-                | DamageKind::Fireball
-                | DamageKind::WindCharge
-                | DamageKind::WitherSkull
-        )
+    /// `DamageSource.is(tag)` for the type vanilla's constructors pick from the entities this hit names.
+    pub fn has(&self, tag: DamageTypeTag, tags: &TagGeneration) -> bool {
+        let causing = self.attacker.is_some();
+        let id = damage_type_id(self.kind, causing || self.direct.is_some(), causing);
+        has_tag(id, tag, tags)
     }
 }
 
-/// The damage type id of a Sunrise damage kind. `caused`: the source has a
-/// causing entity (only a blast asks).
+/// The one-flag id (`caused`: a blast has a causing entity); `damage_type_id` and `DamageSources::resolve` replace it.
 pub fn damage_type(kind: DamageKind, caused: bool) -> &'static str {
+    damage_type_id(kind, caused, caused || kind == DamageKind::Fireball)
+}
+
+/// A generation with every built-in damage type, the combat tags' vanilla members, and `extra` types with their tags.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_generation(extra: &[(&'static str, &[DamageTypeTag])]) -> TagGeneration {
     use DamageKind as K;
-    match kind {
-        K::Named(named) => named.name,
-        K::PlayerAttack => "minecraft:player_attack",
-        K::MaceSmash => "minecraft:mace_smash",
-        K::Spear => "minecraft:spear",
-        K::MobAttack => "minecraft:mob_attack",
-        K::MobAttackNoAggro => "minecraft:mob_attack_no_aggro",
-        K::Arrow => "minecraft:arrow",
-        K::Thrown => "minecraft:thrown",
-        K::Fireball => "minecraft:fireball",
-        K::Explosion if caused => "minecraft:player_explosion",
-        K::Explosion => "minecraft:explosion",
-        K::Fall => "minecraft:fall",
-        K::FlyIntoWall => "minecraft:fly_into_wall",
-        K::FallingBlock => "minecraft:falling_block",
-        K::FallingStalactite => "minecraft:falling_stalactite",
-        K::OnFire => "minecraft:on_fire",
-        K::InFire => "minecraft:in_fire",
-        K::Campfire => "minecraft:campfire",
-        K::Lava => "minecraft:lava",
-        K::Drown => "minecraft:drown",
-        K::DryOut => "minecraft:dry_out",
-        K::Magic => "minecraft:magic",
-        K::IndirectMagic => "minecraft:indirect_magic",
-        K::Sting => "minecraft:sting",
-        K::Cactus => "minecraft:cactus",
-        K::SweetBerryBush => "minecraft:sweet_berry_bush",
-        K::Generic => "minecraft:generic",
-        K::InWall => "minecraft:in_wall",
-        K::Thorns => "minecraft:thorns",
-        K::SonicBoom => "minecraft:sonic_boom",
-        K::Freeze => "minecraft:freeze",
-        K::OutOfWorld => "minecraft:out_of_world",
-        K::Cramming => "minecraft:cramming",
-        K::FallingAnvil => "minecraft:falling_anvil",
-        K::Fireworks => "minecraft:fireworks",
-        K::GenericKill => "minecraft:generic_kill",
-        K::LightningBolt => "minecraft:lightning_bolt",
-        K::OutsideBorder => "minecraft:outside_border",
-        K::Spit => "minecraft:spit",
-        K::Stalagmite => "minecraft:stalagmite",
-        K::Starve => "minecraft:starve",
-        K::HotFloor => "minecraft:hot_floor",
-        K::SulfurCubeHot => "minecraft:sulfur_cube_hot",
-        K::WindCharge => "minecraft:wind_charge",
-        K::Wither => "minecraft:wither",
-        K::WitherSkull => "minecraft:wither_skull",
+    use DamageTypeTag as T;
+    use sunrise_core::identifier::Identifier;
+    use sunrise_game_data::tags::{RegistrySource, TagSources};
+    use sunrise_world::rows::RowRegistry;
+
+    fn kinds(list: &[DamageKind]) -> Vec<DamageKind> {
+        list.to_vec()
+    }
+    let not_panic = [
+        K::Fall,
+        K::FlyIntoWall,
+        K::Drown,
+        K::DryOut,
+        K::Generic,
+        K::InWall,
+        K::SweetBerryBush,
+        K::OutOfWorld,
+        K::FallingBlock,
+        K::FallingAnvil,
+        K::Cramming,
+        K::GenericKill,
+        K::OutsideBorder,
+        K::Spit,
+        K::Stalagmite,
+        K::Starve,
+        K::Campfire,
+        K::MobAttackNoAggro,
+    ];
+    let members: Vec<(DamageTypeTag, Vec<DamageKind>)> = vec![
+        (T::IsExplosion, kinds(&[K::Explosion, K::Fireworks])),
+        (
+            T::BypassesInvulnerability,
+            kinds(&[K::OutOfWorld, K::GenericKill]),
+        ),
+        (T::BypassesEffects, kinds(&[K::Starve])),
+        (
+            T::BypassesResistance,
+            kinds(&[K::OutOfWorld, K::GenericKill]),
+        ),
+        (T::BypassesEnchantments, kinds(&[K::SonicBoom])),
+        (
+            T::DamagesHelmet,
+            kinds(&[K::FallingBlock, K::FallingAnvil, K::FallingStalactite]),
+        ),
+        (T::IsFreezing, kinds(&[K::Freeze])),
+        (
+            T::WitchResistantTo,
+            kinds(&[K::Magic, K::IndirectMagic, K::SonicBoom, K::Thorns]),
+        ),
+        (T::NoAnger, kinds(&[K::MobAttackNoAggro])),
+        (T::IsFall, kinds(&[K::Fall, K::Stalagmite])),
+        (
+            T::BypassesWolfArmor,
+            kinds(&[
+                K::Drown,
+                K::DryOut,
+                K::Freeze,
+                K::InWall,
+                K::IndirectMagic,
+                K::Magic,
+                K::OutOfWorld,
+                K::Cramming,
+                K::GenericKill,
+                K::OutsideBorder,
+                K::Starve,
+                K::Thorns,
+                K::Wither,
+            ]),
+        ),
+        (
+            T::PanicCauses,
+            DamageKind::BUILT_IN
+                .into_iter()
+                .filter(|kind| !not_panic.contains(kind))
+                .collect(),
+        ),
+        (
+            T::IsFire,
+            kinds(&[
+                K::OnFire,
+                K::InFire,
+                K::Campfire,
+                K::HotFloor,
+                K::Lava,
+                K::Fireball,
+                K::SulfurCubeHot,
+            ]),
+        ),
+        (
+            T::BypassesArmor,
+            kinds(&[
+                K::Fall,
+                K::FlyIntoWall,
+                K::OnFire,
+                K::Drown,
+                K::Magic,
+                K::IndirectMagic,
+                K::InWall,
+                K::Generic,
+                K::SonicBoom,
+                K::Freeze,
+                K::OutOfWorld,
+                K::Cramming,
+                K::GenericKill,
+                K::OutsideBorder,
+                K::Stalagmite,
+                K::Starve,
+                K::Wither,
+            ]),
+        ),
+        (
+            T::NoKnockback,
+            kinds(&[
+                K::Explosion,
+                K::Fall,
+                K::FlyIntoWall,
+                K::OnFire,
+                K::InFire,
+                K::Campfire,
+                K::HotFloor,
+                K::Lava,
+                K::Drown,
+                K::DryOut,
+                K::Magic,
+                K::Cactus,
+                K::SweetBerryBush,
+                K::Generic,
+                K::InWall,
+                K::Freeze,
+                K::OutOfWorld,
+                K::LightningBolt,
+                K::Cramming,
+                K::GenericKill,
+                K::OutsideBorder,
+                K::Stalagmite,
+                K::Starve,
+                K::SulfurCubeHot,
+                K::Wither,
+                K::Spear,
+            ]),
+        ),
+        (
+            T::IsProjectile,
+            kinds(&[
+                K::Arrow,
+                K::Thrown,
+                K::Fireball,
+                K::WindCharge,
+                K::WitherSkull,
+            ]),
+        ),
+        (
+            T::PanicEnvironmentalCauses,
+            kinds(&[
+                K::Cactus,
+                K::OnFire,
+                K::InFire,
+                K::Lava,
+                K::LightningBolt,
+                K::HotFloor,
+                K::Freeze,
+                K::SulfurCubeHot,
+            ]),
+        ),
+        (
+            T::SulfurCubeWithBlockImmuneTo,
+            kinds(&[
+                K::PlayerAttack,
+                K::MaceSmash,
+                K::Spear,
+                K::MobAttack,
+                K::MobAttackNoAggro,
+                K::Arrow,
+                K::Thrown,
+                K::Explosion,
+                K::Fireworks,
+                K::Fall,
+                K::Sting,
+                K::Cactus,
+                K::Freeze,
+                K::SweetBerryBush,
+                K::HotFloor,
+                K::FallingAnvil,
+                K::FallingBlock,
+                K::FallingStalactite,
+                K::DryOut,
+                K::Spit,
+                K::Stalagmite,
+                K::SulfurCubeHot,
+                K::WindCharge,
+            ]),
+        ),
+    ];
+    let mut ids = DamageKind::built_in_type_ids();
+    ids.extend(extra.iter().map(|(id, _)| *id));
+    let id = |text: &str| Identifier::parse(text).unwrap();
+    let mut tags: Vec<(Identifier, Vec<Identifier>)> = Vec::new();
+    let mut add = |tag: DamageTypeTag, type_ids: Vec<&str>| {
+        tags.push((id(tag.id()), type_ids.into_iter().map(id).collect()));
+    };
+    for (tag, kinds) in &members {
+        let mut type_ids: Vec<&str> = Vec::new();
+        for kind in kinds {
+            for (direct, causing) in [(false, false), (true, false), (false, true), (true, true)] {
+                let name = damage_type_id(*kind, direct, causing);
+                if !type_ids.contains(&name) {
+                    type_ids.push(name);
+                }
+            }
+        }
+        type_ids.extend(
+            extra
+                .iter()
+                .filter(|(_, own)| own.contains(tag))
+                .map(|(name, _)| *name),
+        );
+        add(*tag, type_ids);
+    }
+    for tag in DamageTypeTag::ALL
+        .into_iter()
+        .filter(|tag| !members.iter().any(|(own, _)| own == tag))
+    {
+        let type_ids = extra
+            .iter()
+            .filter(|(_, own)| own.contains(&tag))
+            .map(|(name, _)| *name)
+            .collect();
+        add(tag, type_ids);
+    }
+    let sources = TagSources {
+        damage_type: RegistrySource {
+            ids: ids.iter().map(|text| id(text)).collect(),
+            tags,
+        },
+        ..TagSources::default()
+    };
+    let rows = ids.iter().enumerate();
+    TagGeneration::bind_with_rows(
+        rows.map(|(row, name)| (RowRegistry::DAMAGE_TYPE, *name, row as u32)),
+        &sources,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_follow_the_bound_generation_for_built_in_and_named_kinds() {
+        let wolf = DamageTypeTag::BypassesWolfArmor;
+        let panic = DamageTypeTag::PanicCauses;
+        let bound = test_generation(&[("example:hit", &[panic])]);
+        assert!(DamageKind::Freeze.has(wolf, &bound) && DamageKind::DryOut.has(wolf, &bound));
+        assert!(!DamageKind::Generic.has(wolf, &bound));
+        assert!(Damage::of(DamageKind::Thorns).has(panic, &bound));
+        let hit = Damage::of(DamageKind::Named(NamedDamage::new("example:hit")));
+        assert!(hit.has(panic, &bound) && !hit.has(wolf, &bound));
+        let reloaded = test_generation(&[("example:hit", &[])]);
+        assert!(!hit.has(panic, &reloaded));
     }
 }

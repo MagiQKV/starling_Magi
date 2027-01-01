@@ -40,15 +40,20 @@ fn a_block_part_decides_whether_lava_lights_it() {
             let ignites = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
                            state: BlockStateId,
                            face: Direction| {
-                game.with_level(|_, level, _| {
-                    let mut ignites = None;
-                    level.before_ignited_by_lava(
-                        state,
-                        BlockPos::new(0, 64, 0),
-                        face,
-                        &mut ignites,
-                    );
-                    ignites
+                game.with_turn(|game, lp| {
+                    game.with_level(
+                        lp,
+                        |_, level: &mut sunrise_gameplay_common::game::GameLevel<'_>, _| {
+                            let mut ignites = None;
+                            level.before_ignited_by_lava(
+                                state,
+                                BlockPos::new(0, 64, 0),
+                                face,
+                                &mut ignites,
+                            );
+                            ignites
+                        },
+                    )
                 })
             };
             assert_eq!(ignites(game, stone, Direction::Up), Some(true));

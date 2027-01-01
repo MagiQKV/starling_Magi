@@ -158,8 +158,8 @@ impl FlatSettings {
     /// as vanilla falls back to the preset's own settings.
     pub fn parse(
         text: &str,
-        blocks: &BTreeSet<String>,
-        biomes: &BTreeSet<String>,
+        blocks: &BTreeSet<String>, // LOOKUP
+        biomes: &BTreeSet<String>, // LOOKUP
         base: &Self,
     ) -> Option<Self> {
         let (layer_text, biome_text) = text.split_once(';').unwrap_or((text, ""));
@@ -224,6 +224,8 @@ pub struct WorldOptions {
     /// Available enabled data-pack presets, refreshed when the pack selection changes.
     #[serde(skip)]
     pub presets: std::collections::BTreeMap<String, sunrise_core::nbt::Tag>,
+
+    // LOOKUP
     /// The enabled `minecraft:normal` world-preset tag's selection order.
     pub preset_order: Vec<String>,
     /// The open tab: Game, World or More.

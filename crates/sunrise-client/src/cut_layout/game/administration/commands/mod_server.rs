@@ -13,47 +13,73 @@ pub(crate) mod peaceful_tests {
     use sunrise_gameplay_common::game::execution_role::ExecutionRole;
     use sunrise_gameplay_common::game::server_side::commands::peaceful_tests::TRADER;
 
+    fn entity_key(
+        lp: &sunrise_gameplay::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<sunrise_sim::store::key::EntityKey> {
+        lp.common
+            .lv
+            .store
+            .by_id(mod_api::EntityId::new(id)?)?
+            .entity_key()
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_persisted_mod_type_despawns_when_difficulty_switches_to_peaceful() {
         with_types(ExecutionRole::IntegratedServer, |game| {
-            // Restoring a saved entity still works in Peaceful. Its own
-            // despawn check, not the save loader, enforces the type's rule.
-            let saved = Tag::compound([
-                ("id", Tag::String(TRADER.into())),
-                (
-                    "Pos",
-                    Tag::List(
-                        [4.5_f64, 64.0, 4.5]
-                            .map(|v| Tag::Double(v.to_bits()))
-                            .to_vec(),
+            game.with_turn(|game, lp| {
+                // Restoring a saved entity still works in Peaceful. Its own
+                // despawn check, not the save loader, enforces the type's rule.
+                let saved = Tag::compound([
+                    ("id", Tag::String(TRADER.into())),
+                    (
+                        "Pos",
+                        Tag::List(
+                            [4.5_f64, 64.0, 4.5]
+                                .map(|v| Tag::Double(v.to_bits()))
+                                .to_vec(),
+                        ),
                     ),
-                ),
-                ("PersistenceRequired", Tag::Byte(1)),
-                ("NoAI", Tag::Byte(1)),
-            ]);
-            let id = game.load_mob(saved, None).unwrap();
-            let trader = game
-                .entities
-                .mobs
-                .iter()
-                .find(|mob| mob.core.id == id)
-                .unwrap();
-            assert!(trader.persistent && trader.no_ai);
-            game.server
-                .chunk_ticking
-                .tickets
-                .update(Some(sunrise_sim::ticket_levels::Sources {
-                    forced: vec![(0, 0)],
-                    ..Default::default()
-                }));
+                    ("PersistenceRequired", Tag::Byte(1)),
+                    ("NoAI", Tag::Byte(1)),
+                ]);
+                let id = game.load_mob(lp, saved, None).unwrap();
+                let trader = lp
+                    .common
+                    .lv
+                    .bodies
+                    .mobs
+                    .get(entity_key(lp, id).unwrap())
+                    .unwrap();
+                assert!(
+                    trader.persistent
+                        && sunrise_sim::mobs::mob_synced_ref(
+                            &lp.common.lv.store,
+                            entity_key(lp, id).unwrap()
+                        )
+                        .unwrap()
+                        .no_ai()
+                );
+                lp.lv
+                    .chunk_ticking
+                    .tickets
+                    .update(Some(sunrise_sim::ticket_levels::Sources {
+                        forced: vec![(0, 0)],
+                        ..Default::default()
+                    }));
 
-            game.set_difficulty_forced(2);
-            game.tick_creature_entities().unwrap();
-            assert!(game.entities.mobs.iter().any(|mob| mob.core.id == id));
-            game.set_difficulty_forced(0);
-            game.tick_creature_entities().unwrap();
-            assert!(!game.entities.mobs.iter().any(|mob| mob.core.id == id));
+                game.set_difficulty_forced(lp, 2);
+                game.tick_creature_entities(lp).unwrap();
+                assert!(
+                    entity_key(lp, id).is_some_and(|key| lp.common.lv.bodies.mobs.contains(key))
+                );
+                game.set_difficulty_forced(lp, 0);
+                game.tick_creature_entities(lp).unwrap();
+                assert!(
+                    !entity_key(lp, id).is_some_and(|key| lp.common.lv.bodies.mobs.contains(key))
+                );
+            });
         });
     }
 }
@@ -72,45 +98,55 @@ pub(crate) mod query_feedback_tests {
 
         let _publication = sunrise_sim::datapack_net::isolate_server_publication();
         with_game(|game| {
-            game.server.world_root = game.options.game_dir.clone().unwrap();
-            game.open_world_datapacks(&[], None).unwrap();
-            game.set_allow_commands(true);
-            assert!(game.run_command("time set 1234"));
-            assert!(game.run_command("scoreboard objectives add q dummy"));
-            let queries = [
-                "time query time",
-                "time query day",
-                "time query day repetition",
-                "time query gametime",
-                "seed",
-                "gamerule keep_inventory",
-                "difficulty",
-                "list",
-                "help seed",
-            ];
-            // A function's source (silent, like `run_command_quietly`) is told nothing.
-            for command in queries {
-                game.server.chat_capture = Some(Vec::new());
-                assert!(game.run_command_quietly(command), "{command}");
-                let lines = game.server.chat_capture.take().unwrap();
-                assert!(lines.is_empty(), "{command}: {:?}", lines[0].plain());
-            }
-            // The player's own source still sees each result.
-            for command in queries {
-                game.server.chat_capture = Some(Vec::new());
-                assert!(game.run_command(command), "{command}");
-                assert_eq!(
-                    game.server.chat_capture.take().unwrap().len(),
-                    1,
-                    "{command}"
+            game.with_turn(|game, lp| {
+                {
+                    let _fixture_root = game.options.game_dir.clone().unwrap();
+                    game.server.session.install_fixture_root(_fixture_root);
+                }
+                game.open_world_datapacks(lp, &[], None).unwrap();
+                game.set_allow_commands(true);
+                assert!(game.run_command(lp, "time set 1234"));
+                assert!(game.run_command(lp, "scoreboard objectives add q dummy"));
+                let queries = [
+                    "time query time",
+                    "time query day",
+                    "time query day repetition",
+                    "time query gametime",
+                    "seed",
+                    "gamerule keep_inventory",
+                    "difficulty",
+                    "list",
+                    "help seed",
+                ];
+                // A function's source (silent, like `run_command_quietly`) is told nothing.
+                for command in queries {
+                    game.server.chat_capture = Some(Vec::new());
+                    assert!(game.run_command_quietly(lp, command), "{command}");
+                    let lines = game.server.chat_capture.take().unwrap();
+                    assert!(lines.is_empty(), "{command}: {:?}", lines[0].plain());
+                }
+                // The player's own source still sees each result.
+                for command in queries {
+                    game.server.chat_capture = Some(Vec::new());
+                    assert!(game.run_command(lp, command), "{command}");
+                    assert_eq!(
+                        game.server.chat_capture.take().unwrap().len(),
+                        1,
+                        "{command}"
+                    );
+                }
+                // The result still reaches `execute store`.
+                assert!(
+                    game.run_command_quietly(
+                        lp,
+                        "execute store result score #t q run time query day"
+                    )
                 );
-            }
-            // The result still reaches `execute store`.
-            assert!(game.run_command_quietly("execute store result score #t q run time query day"));
-            game.server.chat_capture = Some(Vec::new());
-            assert!(game.run_command("scoreboard players get #t q"));
-            let lines = game.server.chat_capture.take().unwrap();
-            assert!(lines[0].plain().contains("1234"), "{:?}", lines[0].plain());
+                game.server.chat_capture = Some(Vec::new());
+                assert!(game.run_command(lp, "scoreboard players get #t q"));
+                let lines = game.server.chat_capture.take().unwrap();
+                assert!(lines[0].plain().contains("1234"), "{:?}", lines[0].plain());
+            });
         });
     }
 
@@ -123,71 +159,73 @@ pub(crate) mod query_feedback_tests {
         use sunrise_gameplay::game::native_entity_refs::tests::with_game;
         use {sunrise_command::Arg, sunrise_command::Context};
         with_game(|game| {
-            let registry = RuleRegistry::with_mod_rules(
-                &["test:feedback".into()],
-                &[Rule {
-                    name: "test:spawn_monsters".into(),
-                    category: "test:feedback".into(),
-                    default: Value::Bool(true),
-                    min: 0,
-                    max: 0,
-                }],
-            )
-            .unwrap();
-            game.ui.rules = GameRules::with_registry(Arc::new(registry), &[]);
-            for (input, display, stored) in [
-                (
-                    "spawn_monsters",
-                    "spawn_monsters",
-                    "minecraft:spawn_monsters",
-                ),
-                (
-                    "minecraft:spawn_monsters",
-                    "spawn_monsters",
-                    "minecraft:spawn_monsters",
-                ),
-                (
-                    "test:spawn_monsters",
-                    "test:spawn_monsters",
-                    "test:spawn_monsters",
-                ),
-            ] {
-                game.ui.rules.set(stored, Value::Bool(true));
-                let mut context = Context {
-                    root: 0,
-                    nodes: Vec::new(),
-                    args: Vec::new(),
-                    command: None,
-                    executor: None,
-                    range: (0, 0),
-                    child: None,
-                    literals: vec!["gamerule".into(), input.into()],
-                };
-                game.server.chat_capture = Some(Vec::new());
-                assert_eq!(game.cmd_gamerule(&context).unwrap(), 1);
-                let lines = game.server.chat_capture.take().unwrap();
-                assert_eq!(lines.len(), 1);
-                let component = lines[0].component();
-                assert_eq!(component["translate"], "commands.gamerule.query");
-                assert_eq!(component["with"][0]["text"], display);
-                context.args.push(ParsedArg {
-                    name: "value".into(),
-                    value: Arg::Bool(false),
-                    range: (0, 0),
-                });
-                game.server.chat_capture = Some(Vec::new());
-                assert_eq!(game.cmd_gamerule(&context).unwrap(), 0);
-                let lines = game.server.chat_capture.take().unwrap();
-                assert_eq!(lines.len(), 1);
-                let component = lines[0].component();
-                assert_eq!(component["translate"], "commands.gamerule.set");
-                assert_eq!(component["with"][0]["text"], display);
-                let error = game.cmd_gamerule(&context).unwrap_err();
-                assert_eq!(error.key, "commands.gamerule.not_set");
-                assert_eq!(error.message.component()["with"][0]["text"], display);
-                assert_eq!(game.ui.rules.get(stored), Some(Value::Bool(false)));
-                assert_eq!(game.ui.rules.rule(input).unwrap().name, stored);
-            }
+            game.with_turn(|game, lp| {
+                let registry = RuleRegistry::with_mod_rules(
+                    &["test:feedback".into()],
+                    &[Rule {
+                        name: "test:spawn_monsters".into(),
+                        category: "test:feedback".into(),
+                        default: Value::Bool(true),
+                        min: 0,
+                        max: 0,
+                    }],
+                )
+                .unwrap();
+                game.ui.rules = GameRules::with_registry(Arc::new(registry), &[]);
+                for (input, display, stored) in [
+                    (
+                        "spawn_monsters",
+                        "spawn_monsters",
+                        "minecraft:spawn_monsters",
+                    ),
+                    (
+                        "minecraft:spawn_monsters",
+                        "spawn_monsters",
+                        "minecraft:spawn_monsters",
+                    ),
+                    (
+                        "test:spawn_monsters",
+                        "test:spawn_monsters",
+                        "test:spawn_monsters",
+                    ),
+                ] {
+                    game.ui.rules.set(stored, Value::Bool(true));
+                    let mut context = Context {
+                        root: 0,
+                        nodes: Vec::new(),
+                        args: Vec::new(),
+                        command: None,
+                        executor: None,
+                        range: (0, 0),
+                        child: None,
+                        literals: vec!["gamerule".into(), input.into()],
+                    };
+                    game.server.chat_capture = Some(Vec::new());
+                    assert_eq!(game.cmd_gamerule(lp, &context).unwrap(), 1);
+                    let lines = game.server.chat_capture.take().unwrap();
+                    assert_eq!(lines.len(), 1);
+                    let component = lines[0].component();
+                    assert_eq!(component["translate"], "commands.gamerule.query");
+                    assert_eq!(component["with"][0]["text"], display);
+                    context.args.push(ParsedArg {
+                        name: "value".into(),
+                        value: Arg::Bool(false),
+                        range: (0, 0),
+                    });
+                    game.server.chat_capture = Some(Vec::new());
+                    assert_eq!(game.cmd_gamerule(lp, &context).unwrap(), 0);
+                    let lines = game.server.chat_capture.take().unwrap();
+                    assert_eq!(lines.len(), 1);
+                    let component = lines[0].component();
+                    assert_eq!(component["translate"], "commands.gamerule.set");
+                    assert_eq!(component["with"][0]["text"], display);
+                    let error = game.cmd_gamerule(lp, &context).unwrap_err();
+                    assert_eq!(error.key, "commands.gamerule.not_set");
+                    assert_eq!(error.message.component()["with"][0]["text"], display);
+                    assert_eq!(game.ui.rules.get(stored), Some(Value::Bool(false)));
+                    assert_eq!(game.ui.rules.rule(input).unwrap().name, stored);
+                }
+            })
         });
     }
 }

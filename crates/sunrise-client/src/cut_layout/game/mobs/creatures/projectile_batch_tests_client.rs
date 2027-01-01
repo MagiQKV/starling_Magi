@@ -25,38 +25,41 @@ fn an_arrow_does_not_stick_when_the_impact_listener_clears_its_block() {
         Action::Allow
     };
     with_probe(action, true, |game, observed| {
-        game.start_audio_capture();
-        shoot_arrow_at_wall(game, 2, 0.5);
-        let hits = observed.hits.lock().unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].at, [2.0, 64.5, 0.5]);
-        assert_eq!(hits[0].projectile_pos, hits[0].at);
-        let p = &game.entities.projectiles[0];
-        let arrow = p.arrow.as_ref().unwrap();
-        if clear {
+        game.with_turn(|game, lp| {
+            game.start_audio_capture();
+            shoot_arrow_at_wall(game, lp, 2, 0.5);
+            let hits = observed.hits.lock().unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].at, [2.0, 64.5, 0.5]);
+            assert_eq!(hits[0].projectile_pos, hits[0].at);
+            let (arrow_key, p) = lp.common.lv.bodies.projectiles.iter().next().unwrap();
+            let arrow_base = lp.common.lv.store.base(arrow_key).unwrap();
+            let arrow = p.arrow.as_ref().unwrap();
+            if clear {
+                assert_eq!(
+                    arrow_base.position().components(),
+                    hits[0].at,
+                    "refusal must not replay the flight"
+                );
+                assert_eq!(
+                    arrow_base.velocity,
+                    Vec3::new(3.0 * f64::from(0.99_f32), -0.05, 0.0)
+                );
+                assert_eq!(arrow.shake, 0);
+            } else {
+                assert_eq!(arrow_base.position().x, 2.0 - f64::from(0.05_f32));
+                assert_eq!(arrow_base.velocity, Vec3::ZERO);
+                assert_eq!(arrow.shake, 7);
+            }
+            assert_eq!(arrow.in_ground, !clear);
+            assert_eq!(observed.lands.load(Ordering::Relaxed), usize::from(!clear));
             assert_eq!(
-                p.core.position.components(),
-                hits[0].at,
-                "refusal must not replay the flight"
+                game.server
+                    .pending_sounds
+                    .iter()
+                    .any(|sound| { sound.event == "minecraft:entity.arrow.hit" }),
+                !clear
             );
-            assert_eq!(
-                p.core.velocity,
-                Vec3::new(3.0 * f64::from(0.99_f32), -0.05, 0.0)
-            );
-            assert_eq!(arrow.shake, 0);
-        } else {
-            assert_eq!(p.core.position.x, 2.0 - f64::from(0.05_f32));
-            assert_eq!(p.core.velocity, Vec3::ZERO);
-            assert_eq!(arrow.shake, 7);
-        }
-        assert_eq!(arrow.in_ground, !clear);
-        assert_eq!(observed.lands.load(Ordering::Relaxed), usize::from(!clear));
-        assert_eq!(
-            game.server
-                .pending_sounds
-                .iter()
-                .any(|sound| { sound.event == "minecraft:entity.arrow.hit" }),
-            !clear
-        );
+        });
     });
 }

@@ -89,16 +89,17 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.reset_entity_residency();
-        game.install_root_registry_snapshots();
-        game.native_lifecycle
-            .begin_open(Some(mod_api::Authority::IntegratedServer));
-        // Match the server fixture this replaces: commands can force this
-        // resident column without starting terrain generation.
-        game.world.chunks.insert(
-            (0, 0),
-            std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-        );
+        game.with_turn(|game, lp| {
+            game.install_root_registry_snapshots();
+            game.native_lifecycle
+                .begin_open(Some(mod_api::Authority::IntegratedServer));
+            // Match the server fixture this replaces: commands can force this
+            // resident column without starting terrain generation.
+            lp.common.lv.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+            );
+        });
         game
     }
 
@@ -228,40 +229,48 @@ mod completed_test_coordinate_feedback_tests {
         let mut resources = None;
         let mut fixture = tests::server_game(&mut resources);
         let game = fixture.game_mut();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
         game.set_allow_commands(true);
         game.level.player_uuid = Some([0, 0, 0, 77]);
         game.level.health = 20.0;
-        let uuid = game.acting_player_uuid();
+        let uuid = game.acting_player_uuid(lp);
         assert_eq!(uuid, [0, 0, 0, 77]);
         assert_eq!(game.level.health, 20.0);
         for dimension in [Dim::Overworld, Dim::Nether] {
-            game.enter_command_level(dimension);
-            game.world
+            let _ = (lp.common.lv.dim() != dimension
+                && !game.common.options.execution_role.is_client())
+            .then_some(lp.common.lv.dim())
+            .filter(|_| game.set_root_dim(lp, dimension).is_ok());
+            lp.common.lv
+                .world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.block_ticks
+            lp.common.lv
+                .block_ticks
                 .add_empty_chunk(sunrise_core::position::BlockPos::new(0, 0, 0).chunk())
                 .unwrap();
-            assert!(game.run_command("forceload add 0 0"));
-            assert!(game.run_command("fill 0 199 0 15 199 15 stone"));
+            assert!(game.run_command(lp, "forceload add 0 0"));
+            assert!(game.run_command(lp, "fill 0 199 0 15 199 15 stone"));
             assert_eq!(
-                &*game.res.facts().get(game.world.block(8, 199, 8)).name,
+                &*game.res.facts().get(lp.common.lv.world.block(8, 199, 8)).name,
                 "minecraft:stone"
             );
         }
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 200.0, 8.5)));
-        assert_eq!(game.dim, Dim::Nether);
+        lp.common.pl.player.set_live(PlayerMotion::new(
+            game.motion,
+            Vec3::new(8.5, 200.0, 8.5),
+        ));
+        assert_eq!(lp.common.lv.dim(), Dim::Nether);
         let definition = game.test_def("minecraft:always_pass").unwrap();
         assert_eq!(definition.dimension, "minecraft:overworld");
         assert!(!definition.block_based);
         game.server.chat_capture = Some(Vec::new());
-        assert!(game.run_command("scoreboard objectives add coords dummy"));
-        assert!(game.run_command("scoreboard players set result coords 99"));
-        assert!(game.run_command("scoreboard players set success coords 99"));
-        assert!(game.run_command("execute store result score result coords store success score success coords run test run minecraft:always_pass"));
-        assert!(game.run_command("execute if score result coords matches 1"));
-        assert!(game.run_command("execute if score success coords matches 1"));
+        assert!(game.run_command(lp, "scoreboard objectives add coords dummy"));
+        assert!(game.run_command(lp, "scoreboard players set result coords 99"));
+        assert!(game.run_command(lp, "scoreboard players set success coords 99"));
+        assert!(game.run_command(lp, "execute store result score result coords store success score success coords run test run minecraft:always_pass"));
+        assert!(game.run_command(lp, "execute if score result coords matches 1"));
+        assert!(game.run_command(lp, "execute if score success coords matches 1"));
         assert!(
             game.server
                 .game_tests
@@ -273,14 +282,20 @@ mod completed_test_coordinate_feedback_tests {
         let mut messages = Vec::new();
         // Real registered run, actual test ticker and completion; no injected finish.
         for _ in 0..8 {
-            game.enter_command_level(Dim::Overworld);
-            game.tick_game_tests();
+            let _ = (lp.common.lv.dim() != Dim::Overworld
+                && !game.common.options.execution_role.is_client())
+            .then_some(lp.common.lv.dim())
+            .filter(|_| game.set_root_dim(lp, Dim::Overworld).is_ok());
+            game.tick_game_tests(lp);
             for out in &game.server.game_tests.0.outbox {
                 if let Out::Console { text, .. } = out {
                     messages.push(text.component());
                 }
             }
-            game.enter_command_level(Dim::Nether);
+            let _ = (lp.common.lv.dim() != Dim::Nether
+                && !game.common.options.execution_role.is_client())
+            .then_some(lp.common.lv.dim())
+            .filter(|_| game.set_root_dim(lp, Dim::Nether).is_ok());
         }
         let runner = game.server.game_tests.0.runner.as_ref().unwrap();
         assert_eq!(runner.tracked.len(), 1);
@@ -304,17 +319,17 @@ mod completed_test_coordinate_feedback_tests {
                 .any(|m| m.contains("commands.test.summary.all_required_passed")),
             "actual success prerequisite: {debug:?}"
         );
-        assert_eq!(game.acting_player_uuid(), uuid);
+        assert_eq!(game.acting_player_uuid(lp), uuid);
         assert_eq!(
-            game.player.as_ref().unwrap().position,
+            lp.common.pl.player.as_ref().unwrap().position,
             Vec3::new(8.5, 200.0, 8.5)
         );
-        assert_eq!(game.dim, Dim::Nether);
+        assert_eq!(lp.common.lv.dim(), Dim::Nether);
         assert!(
             debug.iter().any(|m| m.contains("test.player.coordinates"))
                 && debug.iter().any(|m| m.contains("test.run.coordinates")),
             "completed real test must retain its player's coordinate feedback: {debug:?}"
-        );
+        );});
     }
 }
 
@@ -403,122 +418,126 @@ mod registered_game_test_tests {
     #[ignore = "daily"]
     fn registered_game_tests_report_pass_failure_and_unknown_in_real_level() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            let mut functions = mod_api::GameTestFunctions::default();
-            game.native_register_game_tests(&mut functions);
-            assert!(functions.resolve("example:pass").is_none());
-            let hooks = Box::new(TestMod(
-                sunrise_gameplay_common::game::api_values::TryIntoApi::try_into_api(&stone)
-                    .unwrap(),
-            ));
-            let mods = vec![mod_api::ModEntry::new("example", hooks)];
-            mod_platform::testing::with_mods(mods.into(), || {
-                game.native_register_game_tests(&mut functions);
-                game.reload_datapacks(false, &[]).unwrap();
-                let registered = game.test_def("example:passing").unwrap();
-                assert!(registered.callback.is_some());
-                assert_eq!(registered.max_ticks, 100);
-            });
-            assert!(functions.register("example:pass", Arc::new(Fail)).is_err());
-            assert!(
-                functions
-                    .register("minecraft:always_pass", Arc::new(Fail))
-                    .is_err()
-            );
-            game.server.game_tests.0.runner = Some(Runner {
-                batches: Vec::new(),
-                current: 0,
-                batch_pending: 5,
-                tracked: (1..=5)
-                    .map(|id| Tracked {
-                        id,
-                        required: true,
-                        done: false,
-                        failed: false,
-                    })
-                    .collect(),
-                halt_on_error: false,
-                batch_size: 50,
-                clear_between_batches: false,
-                grid_for_existing: false,
-                last_batch: Vec::new(),
-                grid: None,
-                reports: Vec::new(),
-                scheduled: Vec::new(),
-                stopped: false,
-                summary_source: None,
-                summary_dimensions: Vec::new(),
-            });
-            let mut outcomes = Vec::new();
-            for (index, id) in [
-                "example:panic",
-                "example:pass",
-                "example:fail",
-                "example:missing",
-                "minecraft:always_pass",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let mut def = TestDef::sample(false, 10, 0);
-                def.function = Some(id.into());
-                def.callback = functions.resolve(id);
-                let mut info = Info::new(
-                    index as u32 + 1,
-                    id.into(),
-                    def,
-                    Some((0, 64, 0)),
-                    Dim::Overworld,
-                    Rotation::None,
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                let mut functions = mod_api::GameTestFunctions::default();
+                game.native_register_game_tests(lp, &mut functions);
+                assert!(functions.resolve("example:pass").is_none());
+                let hooks = Box::new(TestMod(
+                    sunrise_gameplay_common::game::api_values::TryIntoApi::try_into_api(&stone)
+                        .unwrap(),
+                ));
+                let mods = vec![mod_api::ModEntry::new("example", hooks)];
+                mod_platform::testing::with_mods(mods.into(), || {
+                    game.native_register_game_tests(lp, &mut functions);
+                    game.reload_datapacks(lp, false, &[]).unwrap();
+                    let registered = game.test_def("example:passing").unwrap();
+                    assert!(registered.callback.is_some());
+                    assert_eq!(registered.max_ticks, 100);
+                });
+                assert!(functions.register("example:pass", Arc::new(Fail)).is_err());
+                assert!(
+                    functions
+                        .register("minecraft:always_pass", Arc::new(Fail))
+                        .is_err()
                 );
-                game.start_test(&mut info);
-                if info.error.is_some() {
-                    info.finish();
-                }
-                if id == "example:panic" {
-                    let Some(TestError::Unknown(message)) = &info.error else {
-                        panic!("expected panic to become an unknown test failure");
-                    };
-                    assert!(
-                        message.contains("registered panic in attempt 1"),
-                        "{message}"
-                    );
-                }
-                if id == "example:fail" {
-                    let Some(TestError::Assert { message, .. }) = &info.error else {
-                        panic!("expected assertion");
-                    };
-                    assert_eq!(message.plain(), "registered failure");
-                }
-                game.test_finished(&info);
-                outcomes.push((info.done, info.error.is_none()));
-            }
-            let runner = game.server.game_tests.0.runner.as_ref().unwrap();
-            assert_eq!(runner.tracked.iter().filter(|t| t.done).count(), 5);
-            assert_eq!(runner.tracked.iter().filter(|t| t.failed).count(), 3);
-            assert_eq!(
-                game.server.game_tests.0.failed,
-                ["example:panic", "example:fail", "example:missing"]
-            );
-            assert_eq!(
-                outcomes,
-                [
-                    (true, false),
-                    (true, true),
-                    (true, false),
-                    (true, false),
-                    (true, true)
+                game.server.game_tests.0.runner = Some(Runner {
+                    batches: Vec::new(),
+                    current: 0,
+                    batch_pending: 5,
+                    tracked: (1..=5)
+                        .map(|id| Tracked {
+                            id,
+                            required: true,
+                            done: false,
+                            failed: false,
+                        })
+                        .collect(),
+                    halt_on_error: false,
+                    batch_size: 50,
+                    clear_between_batches: false,
+                    grid_for_existing: false,
+                    last_batch: Vec::new(),
+                    grid: None,
+                    reports: Vec::new(),
+                    scheduled: Vec::new(),
+                    stopped: false,
+                    summary_source: None,
+                    summary_dimensions: Vec::new(),
+                });
+                let mut outcomes = Vec::new();
+                for (index, id) in [
+                    "example:panic",
+                    "example:pass",
+                    "example:fail",
+                    "example:missing",
+                    "minecraft:always_pass",
                 ]
-            );
+                .into_iter()
+                .enumerate()
+                {
+                    let mut def = TestDef::sample(false, 10, 0);
+                    def.function = Some(id.into());
+                    def.callback = functions.resolve(id);
+                    let mut info = Info::new(
+                        index as u32 + 1,
+                        id.into(),
+                        def,
+                        Some((0, 64, 0)),
+                        Dim::Overworld,
+                        Rotation::None,
+                    );
+                    game.start_test(lp, &mut info);
+                    if info.error.is_some() {
+                        info.finish();
+                    }
+                    if id == "example:panic" {
+                        let Some(TestError::Unknown(message)) = &info.error else {
+                            panic!("expected panic to become an unknown test failure");
+                        };
+                        assert!(
+                            message.contains("registered panic in attempt 1"),
+                            "{message}"
+                        );
+                    }
+                    if id == "example:fail" {
+                        let Some(TestError::Assert { message, .. }) = &info.error else {
+                            panic!("expected assertion");
+                        };
+                        assert_eq!(message.plain(), "registered failure");
+                    }
+                    game.test_finished(lp, &info);
+                    outcomes.push((info.done, info.error.is_none()));
+                }
+                let runner = game.server.game_tests.0.runner.as_ref().unwrap();
+                assert_eq!(runner.tracked.iter().filter(|t| t.done).count(), 5);
+                assert_eq!(runner.tracked.iter().filter(|t| t.failed).count(), 3);
+                assert_eq!(
+                    game.server.game_tests.0.failed,
+                    ["example:panic", "example:fail", "example:missing"]
+                );
+                assert_eq!(
+                    outcomes,
+                    [
+                        (true, false),
+                        (true, true),
+                        (true, false),
+                        (true, false),
+                        (true, true)
+                    ]
+                );
+            });
         });
     }
 }

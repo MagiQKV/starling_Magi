@@ -72,6 +72,8 @@ pub trait EntitiesBackend {
     /// id, or a handle of another world open). On a client, in place for an entity the
     /// client has in the level it shows.
     fn entity_residency(&self, entity: EntityRef) -> EntityResidency;
+    /// Side: both. The exact current body handle of `player`, or `None` when it is stale or bodyless.
+    fn player_body(&self, player: PlayerRef) -> Option<PlayerBodyRef>;
 }
 /// The handles' writes of the `entities` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait

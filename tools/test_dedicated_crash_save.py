@@ -343,7 +343,7 @@ def crash_saves_bystander(build, refuse=False):
         assert server.process.poll() not in (None, 0), 'the server did not exit with an error after the panic'
         client.join(timeout=10)
     # `playerdata::save`'s warning when the file cannot be written.
-    refused = rf'{offline_uuid(BYSTANDER)}\.dat is not saved' if refuse else None
+    refused = rf'{BYSTANDER} is not saved: .*{offline_uuid(BYSTANDER)}\.dat' if refuse else None
     at = ride_then_crash(server, directory, port, crash, refused)
     log = '\n'.join(server.lines)
     assert f"The panic interrupted a player's turn ({PLAYER})" in log, 'the panic did not interrupt the player'
@@ -410,7 +410,7 @@ def vanilla_crash_saves_bystander(build, refuse=False):
 
 
 def main():
-    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '-p', 'sunrise-client-lib', '--bin', 'sunrise-client', '--bin', 'sunrise-ctl'], cwd=lab.ROOT, check=True)
+    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '-p', 'sunrise-client-lib', '--bin', 'sunrise-client', '--bin', 'sunrise-ctl', *lab.VANILLA_GAME], cwd=lab.ROOT, check=True)
     build = lab.LOCAL / 'dedicated-crash-save'
     shutil.rmtree(build, ignore_errors=True)
     build.mkdir(parents=True)

@@ -65,8 +65,8 @@ struct Pack { polytone_colors: Colors }
 struct ClientState { renderer: (Option<Renderer>,), settings: Settings, gui: Gui, client_pack: Pack }
 struct ClientGame { dim: Dim, client: ClientState }
 impl ClientGame {
-    fn overworld_skybox(&self) -> bool { self.dim == Dim::Overworld }
-    fn selected_blob(&self) -> Option<usize> { __GUARD__ shadow_sprite }
+    fn overworld_skybox(&self, _lp: ()) -> bool { self.dim == Dim::Overworld }
+    fn selected_blob(&self) -> Option<usize> { let lp = (); __GUARD__ shadow_sprite }
 }
 fn scene(kind: &str, dim: Dim, enabled: bool, sprite: bool) -> ClientGame {
     let casters = |entities: bool, only_player: bool, blocks: bool, targets: bool| {

@@ -516,6 +516,15 @@ impl ConnReader {
         }
     }
 
+    /// A socket handle for observing readiness while this reader keeps its framing.
+    pub fn clone_socket(&self) -> Result<Socket> {
+        match self.stream.try_clone()? {
+            Stream::Tcp(socket) => Ok(Socket::Tcp(socket)),
+            Stream::Memory(pipe) => Ok(Socket::Memory(pipe)),
+            Stream::Detached => Err(detached().into()),
+        }
+    }
+
     /// A [`Closer`] for this connection.
     pub fn closer(&self) -> Result<Closer> {
         Ok(Closer(self.stream.try_clone()?))

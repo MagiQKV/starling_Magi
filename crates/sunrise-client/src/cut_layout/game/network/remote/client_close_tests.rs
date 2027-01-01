@@ -9,12 +9,16 @@ pub(in crate::game) fn isolated(name: &str, body: impl FnOnce()) {
 
 pub(in crate::game) fn deliver(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     packet: C,
 ) {
     let bytes = packet.encode();
     let mut reader = sunrise_protocol::buf::Reader::new(&bytes);
-    game.handle_packet(C::decode(reader.varint().unwrap(), reader.rest()).unwrap())
-        .unwrap();
+    game.handle_packet(
+        lp,
+        C::decode(reader.varint().unwrap(), reader.rest()).unwrap(),
+    )
+    .unwrap();
 }
 
 pub(in crate::game) fn chest(game: &sunrise_client_gameplay::game::ClientGame<'_>) -> C {
@@ -34,9 +38,13 @@ pub(in crate::game) fn chest(game: &sunrise_client_gameplay::game::ClientGame<'_
     })
 }
 
-pub(in crate::game) fn close(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
+pub(in crate::game) fn close(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) {
     deliver(
         game,
+        lp,
         C::ContainerClose(play::ContainerClose { container: 37 }),
     );
 }

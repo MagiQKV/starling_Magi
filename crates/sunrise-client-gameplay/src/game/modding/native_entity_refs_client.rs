@@ -1,12 +1,10 @@
 use super::{
-    entity::Entity,
-    pick_entity::pick_sections::PickMember,
+    pick_entity::pick_sections::{PickMember, SectionSearch},
     pick_entity_common::{PickKind, aabb_extents},
 };
 use core::ops::ControlFlow;
-use mod_api::{EntityRef, LevelReadError, LevelRef};
+use mod_api::{EntityId, EntityRef, LevelReadError, LevelRef};
 use sunrise_core::geometry::{Aabb, Vec3};
-use sunrise_sim::join_seq::residency::table::SectionSearch;
 
 #[path = "native_entity_nbt_client.rs"]
 mod nbt;
@@ -15,6 +13,7 @@ impl crate::game::ClientGame<'_> {
     /// `LevelRenderer.destroyBlockProgress` for this client's own view only.
     pub(in crate::game) fn level_set_client_break_progress(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         level: LevelRef,
         breaker: i32,
         pos: [i32; 3],
@@ -23,7 +22,7 @@ impl crate::game::ClientGame<'_> {
         if self.native_client_level() != Some(level) {
             return false;
         }
-        self.destroy_block_progress(breaker, pos, progress);
+        self.destroy_block_progress(lp, breaker, pos, progress);
         true
     }
 
@@ -32,21 +31,27 @@ impl crate::game::ClientGame<'_> {
     /// (`ask_edited_light_emission`) and relights locally; nothing goes to the server.
     /// False for a stale or foreign level, before login, or for a position that isn't loaded or
     /// is outside build height.
-    pub fn level_check_light(&mut self, level: LevelRef, pos: [i32; 3]) -> bool {
+    pub fn level_check_light(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> bool {
         if self.native_client_level() != Some(level)
-            || self.common.world.carrier_fences.locks_cell(&pos)
-            || !self.common.world.loaded(pos[0], pos[2])
-            || !self.common.world.shape.contains_y(pos[1])
+            || lp.common.lv.world.carrier_fences.locks_cell(&pos)
+            || !lp.common.lv.world.loaded(pos[0], pos[2])
+            || !lp.common.lv.world.shape.contains_y(pos[1])
         {
             return false;
         }
-        self.common.queue_light_check(pos);
+        self.common.queue_light_check(&mut lp.common, pos);
         true
     }
 
     /// Client-side `Entity.getType`: `minecraft:zombie`.
     pub(in crate::game) fn client_entity_kind(
         &self,
+        lp: &crate::game::ClientTurn,
         entity: EntityRef,
     ) -> Option<mod_api::EntityTypeKey> {
         if let Some((constructing, kind)) = self.client.constructing_size_kind
@@ -54,8 +59,8 @@ impl crate::game::ClientGame<'_> {
         {
             return kind;
         }
-        match self.native_entity_read_target(entity) {
-            Some(target) => self.native_entity_kind_key(target),
+        match self.native_entity_read_target(lp, entity) {
+            Some(target) => self.native_entity_kind_key(lp, target),
             None => {
                 mod_api::__private::resolved_entity_type_key(self.native_client_tracked(entity)?.0)
             }
@@ -63,10 +68,14 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// The level the entity is in on the client (`Entity.level`).
-    pub(in crate::game) fn client_entity_level(&self, entity: EntityRef) -> Option<LevelRef> {
-        (self.native_client_entity_target(entity).is_some()
+    pub(in crate::game) fn client_entity_level(
+        &self,
+        lp: &crate::game::ClientTurn,
+        entity: EntityRef,
+    ) -> Option<LevelRef> {
+        (self.native_client_entity_target(lp, entity).is_some()
             || self.native_client_tracked(entity).is_some())
-        .then(|| LevelRef::new(entity.epoch(), self.native_level_key()))
+        .then(|| LevelRef::new(entity.epoch(), self.native_level_key(lp)))
     }
 
     pub(in crate::game) fn client_item_entity(
@@ -79,6 +88,7 @@ impl crate::game::ClientGame<'_> {
     /// Visit intersecting, readable entities in `ClientLevel.getEntities` query order.
     pub(in crate::game) fn client_level_visit_entities_in(
         &self,
+        lp: &crate::game::ClientTurn,
         level: LevelRef,
         min: [f64; 3],
         max: [f64; 3],
@@ -97,29 +107,36 @@ impl crate::game::ClientGame<'_> {
             Vec3::new(max[0], max[1], max[2]),
         );
         let search = SectionSearch::new(bounds);
-        for member in self.client_section_candidates(search) {
-            let entity = EntityRef::new(level.epoch(), member.id);
+        for member in self.client_section_candidates(lp, search) {
+            let Some(entity) = self.client_entity_ref_by_wire(member.id) else {
+                continue;
+            };
             if self
-                .client_query_body(entity, member)
+                .client_query_body(lp, entity, member)
                 .is_some_and(|body| bounds.intersects(body))
                 && visit(entity).is_break()
             {
                 return Ok(ControlFlow::Break(()));
             }
         }
-        if let Some(dragon) = self.common.entities.dragon.as_ref().filter(|d| d.id != 0) {
-            let mut cursor = None;
-            while let Some(id) = self.common.entities.dragon.next_part(&mut cursor) {
-                if let Some(part) =
-                    sunrise_gameplay_common::game::dragon_common::dragon_part_index(dragon.id, id)
-                    && bounds.intersects(dragon.part_geometry(part).1)
+        if let Some((dragon_key, dragon)) = lp.common.lv.bodies.dragons.iter().next()
+            && let Some(dragon_id) = self.client.replicas.wire_of_key(dragon_key)
+        {
+            for part in 0..dragon.parts.len() {
+                if !bounds.intersects(dragon.part_geometry(part).1) {
+                    continue;
+                }
+                let id = sunrise_gameplay_common::game::dragon_common::dragon_part_id(
+                    dragon_id.get(),
+                    part,
+                );
+                let Some(entity) = self.client_entity_ref_by_wire(id) else {
+                    continue;
+                };
+                if self.native_client_entity_target(lp, entity).is_some()
+                    && visit(entity).is_break()
                 {
-                    let entity = EntityRef::new(level.epoch(), id);
-                    if self.native_client_entity_target(entity).is_some()
-                        && visit(entity).is_break()
-                    {
-                        return Ok(ControlFlow::Break(()));
-                    }
+                    return Ok(ControlFlow::Break(()));
                 }
             }
         }
@@ -129,6 +146,7 @@ impl crate::game::ClientGame<'_> {
     /// Resolve a client section member's box without consulting server residency.
     pub(in crate::game::client_side) fn client_query_body(
         &self,
+        lp: &crate::game::ClientTurn,
         entity: EntityRef,
         member: PickMember,
     ) -> Option<Aabb> {
@@ -145,41 +163,27 @@ impl crate::game::ClientGame<'_> {
             | PickKind::RemoteKnot
             | PickKind::LocalKnot
             | PickKind::Crystal => None,
-            PickKind::LocalPlayer if self.common.mode_id() != 3 => {
-                self.common.player.as_ref().map(|p| p.bounds())
+            PickKind::LocalPlayer if self.common.mode_id(&lp.common) != 3 => {
+                lp.common.pl.player.as_ref().map(|p| p.bounds())
             }
             PickKind::LocalPlayer => None,
             _ => {
-                let remote = self.client.remote.as_ref()?;
-                remote.tracked(member.id as i32)?;
-                let id = member.id;
-                if let Some(dragon) = self.common.entities.dragon.as_ref().filter(|d| d.id == id) {
+                self.client.remote.as_ref()?;
+                self.client.tracked(member.id as i32)?;
+                let key = self
+                    .client
+                    .replicas
+                    .key_by_wire(EntityId::new(member.id)?)?;
+                if let Some(dragon) = lp.common.lv.bodies.dragons.get(key) {
                     return Some(dragon.body_bounds());
                 }
-                if let Some(frame) = self.common.entities.item_frames.iter().find(|f| f.id == id) {
+                if let Some(frame) = lp.common.lv.bodies.item_frames.get(key) {
                     return Some(aabb_extents(frame.bounds()));
                 }
-                if let Some(painting) = self.common.entities.paintings.iter().find(|p| p.id == id) {
+                if let Some(painting) = lp.common.lv.bodies.paintings.get(key) {
                     return Some(aabb_extents(painting.bounds()));
                 }
-                fn list_bounds<T: Entity>(items: &[T], id: u32) -> Option<Aabb> {
-                    items
-                        .iter()
-                        .find(|e| e.id() == id && !e.is_removed())
-                        .map(Entity::bounds)
-                }
-                list_bounds(&self.common.entities.mobs, id)
-                    .or_else(|| list_bounds(&self.common.entities.dropped, id))
-                    .or_else(|| list_bounds(&self.common.entities.orbs, id))
-                    .or_else(|| list_bounds(&self.common.entities.boats, id))
-                    .or_else(|| list_bounds(&self.common.entities.carts, id))
-                    .or_else(|| list_bounds(&self.common.entities.armor_stands, id))
-                    .or_else(|| list_bounds(&self.common.entities.tnts, id))
-                    .or_else(|| list_bounds(&self.common.entities.falling, id))
-                    .or_else(|| list_bounds(&self.common.entities.projectiles, id))
-                    .or_else(|| list_bounds(&self.common.entities.rockets, id))
-                    .or_else(|| list_bounds(&self.common.entities.tridents, id))
-                    .or_else(|| list_bounds(&self.common.entities.general.rows, id))
+                self.client.replica_store.bounds(key)
             }
         }
     }

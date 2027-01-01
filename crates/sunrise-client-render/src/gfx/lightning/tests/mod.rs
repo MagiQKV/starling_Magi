@@ -383,7 +383,13 @@ fn retained_gpu_draw_matches_transient_additive_draw() {
                         binding: 4,
                         resource: wgpu::BindingResource::Sampler(&sampler),
                     },
-                ],
+                ]
+                .into_iter()
+                // The entity shader's map pages (map_pages.rs).
+                .chain(crate::gfx::map_pages::bindings(
+                    [&white; crate::hud::MAP_PAGE_COUNT],
+                ))
+                .collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -670,7 +676,13 @@ fn bolt_through_the_atlas_white_sprite_is_fully_drawn() {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&sampler),
                 },
-            ],
+            ]
+            .into_iter()
+            // The entity shader's map pages (map_pages.rs).
+            .chain(crate::gfx::map_pages::bindings(
+                [&white; crate::hud::MAP_PAGE_COUNT],
+            ))
+            .collect::<Vec<_>>(),
         });
         let bolts = [Bolt {
             seed: 123,

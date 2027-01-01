@@ -6,8 +6,7 @@ use super::{
     update::rel,
 };
 use crate::registry::BlockStateId;
-use std::collections::HashMap;
-use sunrise_core::{geometry::Direction, position::BlockPos};
+use sunrise_core::{fast_hash::FxHashMap, geometry::Direction, position::BlockPos};
 
 /// `SideChainPart`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,7 +71,7 @@ impl Part {
 struct Neighbors {
     facing: Direction,
     center: BlockPos,
-    cache: HashMap<BlockPos, Option<Part>>,
+    cache: FxHashMap<BlockPos, Option<Part>>, // LOOKUP
 }
 
 const MAX_CHAIN_LENGTH: usize = 3;
@@ -131,7 +130,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let mut n = Neighbors {
             facing: self.b.facing(state),
             center: pos,
-            cache: HashMap::new(),
+            cache: FxHashMap::default(),
         };
         let mut size = 1;
         for (left, end) in [(true, Part::Left), (false, Part::Right)] {
@@ -152,7 +151,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let mut n = Neighbors {
             facing: self.b.facing(state),
             center: pos,
-            cache: HashMap::new(),
+            cache: FxHashMap::default(),
         };
         if let (at, Some(part)) = self.chain_neighbor(&mut n, true, 1) {
             self.shelf_set_part(at, part.disconnected_from_the_right());
@@ -174,7 +173,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let mut n = Neighbors {
             facing: self.b.facing(state),
             center: pos,
-            cache: HashMap::new(),
+            cache: FxHashMap::default(),
         };
         let (left_pos, left) = self.chain_neighbor(&mut n, true, 1);
         let (right_pos, right) = self.chain_neighbor(&mut n, false, 1);

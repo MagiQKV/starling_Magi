@@ -129,12 +129,6 @@ pub fn start(
     // OptiFine's and Polytone's pack formats (platform, docs/layers.md), before any pack loads.
     #[cfg(feature = "client")]
     sunrise_client::pack_formats::install();
-    // sunrise-extras (docs/forking.md): without the feature, no Sunrise Settings or Mods page.
-    #[cfg(feature = "client")]
-    if !cfg!(feature = "sunrise-extras") {
-        sunrise_client::options_ui::SUNRISE_EXTRAS
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
     #[cfg(feature = "client")]
     sunrise_client::telemetry::mark_start();
     // Opt-in telemetry keeps each crash report (docs/telemetry.md), whatever the mode.
@@ -209,7 +203,6 @@ pub fn start(
     {
         after_log();
     }
-    let _ = sunrise_world::loot::types::install(crate::game::loot_types::capture);
     if sunrise_world::native_load_hooks::install(
         sunrise_world::native_load_hooks::NativeLoadHooks {
             item_ability_default: sunrise_items::item_abilities::vanilla_can_perform,
@@ -234,6 +227,7 @@ pub fn start(
                 let context = reader.context();
                 mod_api::dispatch_modify_default_components(&context, item, components);
             },
+            loot_registry: sunrise_gameplay_common::game::loot_types::optional_registry,
         },
     )
     .is_err()
@@ -252,6 +246,13 @@ pub fn start(
     .is_err()
     {
         log::warn!("Native worldgen hooks already installed; keeping the first callbacks");
+    }
+    if sunrise_world::native_survival_hooks::install(
+        sunrise_gameplay_common::game::native_worldgen_survive::HOOKS,
+    )
+    .is_err()
+    {
+        log::warn!("Native survival hooks already installed; keeping the first callbacks");
     }
     if sunrise_items::native_enchantment_hooks::install(
         sunrise_sim::enchantment_levels::get_enchantment_level,
@@ -354,6 +355,9 @@ fn raise_open_file_limit() {
         }
     }
 }
+
+#[cfg(all(test, feature = "client"))]
+mod startup_role_tests;
 
 #[cfg(test)]
 mod installation_tests {

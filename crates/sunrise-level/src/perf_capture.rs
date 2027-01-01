@@ -1,5 +1,5 @@
 //! A stopped sampler session as the capture's `samples` message (docs/perf-platform.md §3.5).
-use std::collections::HashMap;
+use crate::fast_hash::FxHashMap;
 
 use sunrise_perf_format::Interner;
 use sunrise_perf_format::v1::{
@@ -42,7 +42,7 @@ fn crate_of(name: &str) -> &str {
 #[derive(Default)]
 struct FunctionTable {
     rows: Functions,
-    index: HashMap<(u32, u32), u32>,
+    index: FxHashMap<(u32, u32), u32>, // LOOKUP
     allocator: Vec<bool>,
 }
 
@@ -105,7 +105,7 @@ fn live_nodes(agg: &Aggregate) -> Vec<bool> {
 #[derive(Default)]
 struct NodeTable {
     rows: Nodes,
-    index: HashMap<(Option<u32>, u32, u16), u32>,
+    index: FxHashMap<(Option<u32>, u32, u16), u32>, // LOOKUP
 }
 
 impl NodeTable {
@@ -282,9 +282,9 @@ pub fn sample_profile(
     };
 
     let mut contexts = Contexts::default();
-    let mut context_ids: HashMap<[u32; 6], u32> = HashMap::new();
+    let mut context_ids: FxHashMap<[u32; 6], u32> = FxHashMap::default(); // LOOKUP
     let mut weights = Weights::default();
-    let mut unknown_roots: HashMap<u16, u32> = HashMap::new();
+    let mut unknown_roots: FxHashMap<u16, u32> = FxHashMap::default(); // LOOKUP
     for (agg, (thread_of, last)) in &trees {
         let mut counted: Vec<_> = agg.counts.iter().collect();
         counted.sort_by_key(|(k, _)| {

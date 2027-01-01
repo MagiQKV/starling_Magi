@@ -298,14 +298,19 @@ fn live_pack_rediscovery_can_read_a_registered_client_setting() {
         .into(),
         || {
             with_client_game(|game| {
-                game.mods = fixture.sources();
-                let ty = PackType::ClientResources;
-                assert!(game.discover_mod_packs(ty).is_empty());
-                let key = mod_api::__private::setting_key_by_name("packmod", "offer").unwrap();
-                assert_eq!(game.set_setting(key, SettingValue::Toggle(true)), Ok(true));
-                let packs = game.discover_mod_packs(ty);
-                assert_eq!(packs.len(), 1);
-                assert_eq!(packs[0].meta.id, fixture.asset_id());
+                game.with_here(|game, lp| {
+                    game.mods = fixture.sources();
+                    let ty = PackType::ClientResources;
+                    assert!(game.discover_mod_packs(lp, ty).is_empty());
+                    let key = mod_api::__private::setting_key_by_name("packmod", "offer").unwrap();
+                    assert_eq!(
+                        game.set_setting(lp, key, SettingValue::Toggle(true)),
+                        Ok(true)
+                    );
+                    let packs = game.discover_mod_packs(lp, ty);
+                    assert_eq!(packs.len(), 1);
+                    assert_eq!(packs[0].meta.id, fixture.asset_id());
+                });
             });
         },
     );
@@ -604,57 +609,59 @@ fn registered_data_commands_respect_flags_required_packs_and_default_priority() 
         }
         with_finder_config(feature, required, || {
             sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                ran += 1;
-                let world = fixture.root.join("world");
-                let user = world.join("datapacks/user");
-                fs::create_dir_all(user.join("data/packmod/function")).unwrap();
-                fs::write(
-                    user.join("pack.mcmeta"),
-                    br#"{"pack":{"description":"User override fixture"}}"#,
-                )
-                .unwrap();
-                fs::write(
-                    user.join("data/packmod/function/probe.mcfunction"),
-                    b"say from-user\n",
-                )
-                .unwrap();
-                game.server.world_root = world;
-                game.mods = fixture.sources();
-                game.set_allow_commands(true);
-                game.reload_datapacks(false, &[]).unwrap();
-                assert!(game.run_command("datapack list"));
-                let enable = format!("datapack enable \"{}\"", fixture.data_id());
-                let disable = format!("datapack disable \"{}\"", fixture.data_id());
-                if feature {
-                    assert!(!game.run_command(&enable));
-                    assert!(!game.server.fns.0.enabled().contains(&fixture.data_id()));
-                    let flags = vec![
-                        "minecraft:vanilla".into(),
-                        "minecraft:trade_rebalance".into(),
-                    ];
-                    game.level.enabled_features = flags.clone().into();
-                    game.reload_datapacks(false, &flags).unwrap();
-                    assert!(game.server.fns.0.enabled().contains(&fixture.data_id()));
-                    assert!(!game.run_command(&disable));
-                    assert!(game.server.fns.0.enabled().contains(&fixture.data_id()));
-                } else if required {
-                    assert!(game.server.fns.0.enabled().contains(&fixture.data_id()));
-                    assert!(!game.run_command(&disable));
-                    assert!(game.server.fns.0.enabled().contains(&fixture.data_id()));
-                } else {
-                    assert!(!game.server.fns.0.enabled().contains(&fixture.data_id()));
-                    assert!(game.run_command(&enable));
-                    assert_eq!(
-                        game.server.fns.0.store.functions["packmod:probe"].lines,
-                        [FunctionLine::Command("say from-user".into())]
-                    );
-                    assert!(game.run_command(&disable));
-                    assert!(game.run_command(&format!("{enable} last")));
-                    assert_eq!(
-                        game.server.fns.0.store.functions["packmod:probe"].lines,
-                        [FunctionLine::Command("say from-optional".into())]
-                    );
-                }
+                game.with_turn(|game, lp| {
+                    ran += 1;
+                    let world = fixture.root.join("world");
+                    let user = world.join("datapacks/user");
+                    fs::create_dir_all(user.join("data/packmod/function")).unwrap();
+                    fs::write(
+                        user.join("pack.mcmeta"),
+                        br#"{"pack":{"description":"User override fixture"}}"#,
+                    )
+                    .unwrap();
+                    fs::write(
+                        user.join("data/packmod/function/probe.mcfunction"),
+                        b"say from-user\n",
+                    )
+                    .unwrap();
+                    game.server.session.install_fixture_root(world);
+                    game.mods = fixture.sources();
+                    game.set_allow_commands(true);
+                    game.reload_datapacks(lp, false, &[]).unwrap();
+                    assert!(game.run_command(lp, "datapack list"));
+                    let enable = format!("datapack enable \"{}\"", fixture.data_id());
+                    let disable = format!("datapack disable \"{}\"", fixture.data_id());
+                    if feature {
+                        assert!(!game.run_command(lp, &enable));
+                        assert!(!game.server.fns.0.enabled().contains(&fixture.data_id()));
+                        let flags = vec![
+                            "minecraft:vanilla".into(),
+                            "minecraft:trade_rebalance".into(),
+                        ];
+                        game.level.enabled_features = flags.clone().into();
+                        game.reload_datapacks(lp, false, &flags).unwrap();
+                        assert!(game.server.fns.0.enabled().contains(&fixture.data_id()));
+                        assert!(!game.run_command(lp, &disable));
+                        assert!(game.server.fns.0.enabled().contains(&fixture.data_id()));
+                    } else if required {
+                        assert!(game.server.fns.0.enabled().contains(&fixture.data_id()));
+                        assert!(!game.run_command(lp, &disable));
+                        assert!(game.server.fns.0.enabled().contains(&fixture.data_id()));
+                    } else {
+                        assert!(!game.server.fns.0.enabled().contains(&fixture.data_id()));
+                        assert!(game.run_command(lp, &enable));
+                        assert_eq!(
+                            game.server.fns.0.store.functions["packmod:probe"].lines,
+                            [FunctionLine::Command("say from-user".into())]
+                        );
+                        assert!(game.run_command(lp, &disable));
+                        assert!(game.run_command(lp, &format!("{enable} last")));
+                        assert_eq!(
+                            game.server.fns.0.store.functions["packmod:probe"].lines,
+                            [FunctionLine::Command("say from-optional".into())]
+                        );
+                    }
+                })
             });
         });
     }
@@ -674,55 +681,18 @@ fn a_mods_pack_is_on_the_screen_and_applies_through_client_reload() {
     let mut ran = false;
     with_finder(|| {
         crate::game::server_side::native_entity_refs::tests::with_uncached_client_game(|game| {
-            ran = true;
-            game.mods = fixture.sources();
-            let staged = sunrise_client_gameplay::game::client_side::packs::stage_pack(
-                &game.vanilla_root(),
-                &[],
-                &[],
-                &game.mods,
-                game.register_client_reload_listeners(
-                    &game
-                        .capture_candidate_settings(&game.options.resources)
-                        .unwrap(),
-                ),
-                &[],
-                &game.pack.assets,
-                &game.res,
-                game.client_res(),
-                &game.client.client_pack.context,
-                false,
-                false,
-                &sunrise_gameplay_common::game::Progress::new(),
-            )
-            .unwrap();
-            game.apply_staged_pack(staged).unwrap();
-            assert_eq!(
-                sunrise_game_data::lang::get("packmod.optional.title"),
-                "Optional example"
-            );
-            assert_eq!(
-                sunrise_game_data::lang::get("packmod.optional"),
-                "packmod.optional"
-            );
-            game.refresh_pack_lists();
-            assert!(
-                game.chat_ui_for_test()
-                    .options
-                    .pack_infos
-                    .iter()
-                    .any(|info| info.id == fixture.asset_id())
-            );
-            game.client.settings.resource_packs = vec![fixture.asset_id()];
-            for expected in ["first", "second"] {
+            game.with_here(|game, lp| {
+                ran = true;
+                game.mods = fixture.sources();
                 let listeners = game.register_client_reload_listeners(
+                    lp,
                     &game
                         .capture_candidate_settings(&game.options.resources)
                         .unwrap(),
                 );
                 let staged = sunrise_client_gameplay::game::client_side::packs::stage_pack(
                     &game.vanilla_root(),
-                    &game.client.settings.resource_packs,
+                    &[],
                     &[],
                     &game.mods,
                     listeners,
@@ -736,20 +706,62 @@ fn a_mods_pack_is_on_the_screen_and_applies_through_client_reload() {
                     &sunrise_gameplay_common::game::Progress::new(),
                 )
                 .unwrap();
-                assert_eq!(staged.language.get("packmod.optional"), Some(expected));
-                game.apply_staged_pack(staged).unwrap();
-                assert_eq!(sunrise_game_data::lang::get("packmod.optional"), expected);
-                assert!(
-                    !game
-                        .options
-                        .resources
-                        .join(format!("{ASSET_PACK}/{ASSET}"))
-                        .exists()
+                game.apply_staged_pack(lp, staged).unwrap();
+                assert_eq!(
+                    sunrise_game_data::lang::get("packmod.optional.title"),
+                    "Optional example"
                 );
-                if expected == "first" {
-                    fixture.replace_asset();
+                assert_eq!(
+                    sunrise_game_data::lang::get("packmod.optional"),
+                    "packmod.optional"
+                );
+                game.refresh_pack_lists(lp);
+                assert!(
+                    game.chat_ui_for_test()
+                        .options
+                        .pack_infos
+                        .iter()
+                        .any(|info| info.id == fixture.asset_id())
+                );
+                game.client.settings.resource_packs = vec![fixture.asset_id()];
+                for expected in ["first", "second"] {
+                    let listeners = game.register_client_reload_listeners(
+                        lp,
+                        &game
+                            .capture_candidate_settings(&game.options.resources)
+                            .unwrap(),
+                    );
+                    let staged = sunrise_client_gameplay::game::client_side::packs::stage_pack(
+                        &game.vanilla_root(),
+                        &game.client.settings.resource_packs,
+                        &[],
+                        &game.mods,
+                        listeners,
+                        &[],
+                        &game.pack.assets,
+                        &game.res,
+                        game.client_res(),
+                        &game.client.client_pack.context,
+                        false,
+                        false,
+                        &sunrise_gameplay_common::game::Progress::new(),
+                    )
+                    .unwrap();
+                    assert_eq!(staged.language.get("packmod.optional"), Some(expected));
+                    game.apply_staged_pack(lp, staged).unwrap();
+                    assert_eq!(sunrise_game_data::lang::get("packmod.optional"), expected);
+                    assert!(
+                        !game
+                            .options
+                            .resources
+                            .join(format!("{ASSET_PACK}/{ASSET}"))
+                            .exists()
+                    );
+                    if expected == "first" {
+                        fixture.replace_asset();
+                    }
                 }
-            }
+            })
         });
     });
     assert!(ran, "the prepared-resource fixture must run this case");

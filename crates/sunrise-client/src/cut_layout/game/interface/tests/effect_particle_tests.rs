@@ -107,7 +107,18 @@ fn with_game(test: impl FnOnce(&mut sunrise_client_gameplay::game::ClientGame<'_
         crate::game::profile_resolver,
     )
     .unwrap();
-    g.world = World::new(g.res.facts().air, 1);
+    g.with_here(|g, lp| {
+        let (dim, clock) = (lp.common.lv.dim(), lp.common.lv.clock());
+        drop(
+            sunrise_gameplay_common::game::CommonLevel::replace_lifetime(
+                &mut lp.common.lv,
+                dim,
+                clock,
+                World::new(g.res.facts().air, 1),
+                &g.common.transactions,
+            ),
+        );
+    });
     test(&mut g);
 }
 
@@ -119,31 +130,82 @@ fn with_game(test: impl FnOnce(&mut sunrise_client_gameplay::game::ClientGame<'_
 #[ignore = "daily"]
 fn an_oozing_player_swirls_slime_ball_crumbs() {
     with_game(|g| {
-        let oozing = sunrise_level::brewing::effect("oozing").unwrap().id;
-        g.potions.effects.add(EffectInstance::new(oozing, 400, 0));
-        g.player = Some(PlayerMotion::new(g.motion, Vec3::new(0.5, 64.0, 0.5)));
-        // `ParticleEngine.add` records what the level is asked for instead of
-        // drawing it, so the swirls are read exactly.
-        g.client.particles.0.requested = Some(Vec::new());
-        // One tick in four swirls one particle.
-        for _ in 0..64 {
-            g.effect_swirls();
-        }
-        let asked = g.client.particles.0.requested.take().unwrap();
-        assert!(
-            asked
-                .iter()
-                .any(|(options, ..)| options.ty == ParticleType::ItemSlime),
-            "no slime ball crumb: {:?}",
-            asked.iter().map(|(o, ..)| o.ty).collect::<Vec<_>>()
-        );
-        // The crumb draws the slime ball's model, not the missing sprite.
-        let sprites = g
-            .client
-            .particles
-            .0
-            .item_sprites
-            .get(&ParticleType::ItemSlime);
-        assert!(sprites.is_some_and(|s| !s.is_empty()), "{sprites:?}");
+        g.with_here(|g, lp| {
+            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+            g.connect_local(lp, client, "OozingSwirlTest").unwrap();
+            crate::game::remote::tests::spawn_menu_test(g, lp);
+            let oozing = sunrise_level::brewing::effect("oozing").unwrap().id;
+            lp.common
+                .pl
+                .potion_effects
+                .add(EffectInstance::new(oozing, 400, 0));
+            lp.common
+                .pl
+                .player
+                .set_live(PlayerMotion::new(g.motion, Vec3::new(0.5, 64.0, 0.5)));
+            // `LivingEntity.tickEffects` reads the synced slots 10 and 11 the server sends for the effect.
+            let slime = g
+                .client
+                .remote
+                .as_ref()
+                .unwrap()
+                .builtin
+                .get("minecraft:particle_type")
+                .unwrap()
+                .id("minecraft:item_slime")
+                .unwrap();
+            let own = g.client.remote.as_ref().unwrap().entity_id;
+            g.handle_packet(
+                lp,
+                sunrise_protocol::packets::play::Clientbound::SetEntityData(
+                    sunrise_protocol::packets::play::SetEntityData {
+                        id: own,
+                        values: vec![
+                            (
+                                10,
+                                sunrise_protocol::entity_data::serializer::PARTICLES,
+                                sunrise_protocol::entity_data::Value::Particles(
+                                    vec![sunrise_protocol::entity_data::Particle {
+                                        id: slime,
+                                        data: None,
+                                    }]
+                                    .into(),
+                                ),
+                            ),
+                            (
+                                11,
+                                sunrise_protocol::entity_data::serializer::BOOLEAN,
+                                sunrise_protocol::entity_data::Value::Bool(false),
+                            ),
+                        ],
+                    },
+                ),
+            )
+            .unwrap();
+            assert!(g.client.replicas.local().is_some(), "no local replica");
+            // `ParticleEngine.add` records what the level is asked for instead of
+            // drawing it, so the swirls are read exactly.
+            g.client.particles.0.requested = Some(Vec::new());
+            // One tick in four swirls one particle.
+            for _ in 0..64 {
+                g.effect_swirls(lp);
+            }
+            let asked = g.client.particles.0.requested.take().unwrap();
+            assert!(
+                asked
+                    .iter()
+                    .any(|(options, ..)| options.ty == ParticleType::ItemSlime),
+                "no slime ball crumb: {:?}",
+                asked.iter().map(|(o, ..)| o.ty).collect::<Vec<_>>()
+            );
+            // The crumb draws the slime ball's model, not the missing sprite.
+            let sprites = g
+                .client
+                .particles
+                .0
+                .item_sprites
+                .get(&ParticleType::ItemSlime);
+            assert!(sprites.is_some_and(|s| !s.is_empty()), "{sprites:?}");
+        });
     });
 }

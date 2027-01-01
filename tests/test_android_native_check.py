@@ -81,5 +81,17 @@ class EntryAllowed(unittest.TestCase):
             self.assertEqual(sdk.entry_allowed(root), root)
 
 
+
+class TestModules(unittest.TestCase):
+    def test_the_games_test_modules_are_left_out_of_a_patch_crate(self):
+        for path in ("sunrise_client::game::native_hooks::level_tick_tests", "sunrise_gameplay::incoming_tests"):
+            self.assertTrue(sdk.TEST_MODULE.fullmatch(f"    pub use ::{path};\n"), path)
+
+    def test_the_game_test_framework_stays(self):
+        for path in ("sunrise_gameplay::game::server_side::game_tests",
+                     "sunrise_gameplay::game::native_hooks::register_game_tests"):
+            self.assertIsNone(sdk.TEST_MODULE.fullmatch(f"    pub use ::{path};\n"), path)
+
+
 if __name__ == "__main__":
     unittest.main()

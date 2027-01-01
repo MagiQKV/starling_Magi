@@ -474,7 +474,7 @@ fn cluster_query(min: [f64; 3], max: [f64; 3]) -> Option<([i32; 3], [f64; 3], [f
     let center = array::from_fn(|axis| min[axis] + (max[axis] - min[axis]) * 0.5);
     let radius = (0..3)
         .map(|axis| (max[axis] - min[axis]) * 0.5)
-        .fold(0.0_f64, f64::max);
+        .fold(0.0_f64, sunrise_core::jmath::max_f64);
     if !radius.is_finite() || radius > MAX_CLUSTER_OCCLUSION_RADIUS {
         return None;
     }

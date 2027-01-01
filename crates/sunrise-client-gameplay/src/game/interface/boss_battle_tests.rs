@@ -39,43 +39,52 @@ fn boss_battle_follows_the_servers_boss_bars() {
             std::fs::write(shaders.join("final.vsh"), VERTEX).unwrap();
             std::fs::write(shaders.join("final.fsh"), FRAGMENT).unwrap();
             with_client_game(|game| {
-                let (client, _server) = Pipe::pair();
-                game.connect_local(client, "BossBattleTest").unwrap();
-                game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
-                let sky = sunrise_level::environment::Sky::default();
-                let camera = glam::DVec3::new(0.5, 65.5, 0.5);
-                // The first frame turns the resource packs' material maps on and reloads them.
-                game.shader_pack_inputs(camera, camera, 0.0, &sky);
-                let read = |game: &mut crate::game::ClientGame<'_>,
-                            packet: Option<(u128, BossAction)>| {
-                    if let Some((id, action)) = packet {
-                        game.handle_packet(Clientbound::BossEvent(BossEvent { id, action }))
+                game.with_here(|game, lp| {
+                    let (client, _server) = Pipe::pair();
+                    game.connect_local(lp, client, "BossBattleTest").unwrap();
+                    game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
+                    let sky = sunrise_level::environment::Sky::default();
+                    let camera = glam::DVec3::new(0.5, 65.5, 0.5);
+                    // The first frame turns the resource packs' material maps on and reloads them.
+                    game.shader_pack_inputs(lp, camera, camera, 0.0, &sky);
+                    let read = |game: &mut crate::game::ClientGame<'_>,
+                                lp: &mut crate::game::ClientTurn,
+                                packet: Option<(u128, BossAction)>| {
+                        if let Some((id, action)) = packet {
+                            game.handle_packet(
+                                lp,
+                                Clientbound::BossEvent(BossEvent { id, action }),
+                            )
                             .unwrap();
-                    }
-                    game.shader_pack_inputs(camera, camera, 0.0, &sky)
-                        .boss_battle
-                };
-                assert_eq!(read(game, None), 0, "no bar");
-                assert_eq!(
-                    read(game, Some((1, add("Demo", 6, false, false, false)))),
-                    1
-                );
-                assert_eq!(
-                    read(game, Some((2, add("Wither", 5, true, false, false)))),
-                    3
-                );
-                assert_eq!(read(game, Some((3, add("Bob", 0, false, true, true)))), 3);
-                assert_eq!(
-                    read(game, Some((2, BossAction::Remove))),
-                    2,
-                    "the dragon after the wither"
-                );
-                assert_eq!(
-                    read(game, Some((3, BossAction::Remove))),
-                    1,
-                    "the custom bar is left"
-                );
-                assert_eq!(read(game, Some((1, BossAction::Remove))), 0);
+                        }
+                        game.shader_pack_inputs(lp, camera, camera, 0.0, &sky)
+                            .boss_battle
+                    };
+                    assert_eq!(read(game, lp, None), 0, "no bar");
+                    assert_eq!(
+                        read(game, lp, Some((1, add("Demo", 6, false, false, false)))),
+                        1
+                    );
+                    assert_eq!(
+                        read(game, lp, Some((2, add("Wither", 5, true, false, false)))),
+                        3
+                    );
+                    assert_eq!(
+                        read(game, lp, Some((3, add("Bob", 0, false, true, true)))),
+                        3
+                    );
+                    assert_eq!(
+                        read(game, lp, Some((2, BossAction::Remove))),
+                        2,
+                        "the dragon after the wither"
+                    );
+                    assert_eq!(
+                        read(game, lp, Some((3, BossAction::Remove))),
+                        1,
+                        "the custom bar is left"
+                    );
+                    assert_eq!(read(game, lp, Some((1, BossAction::Remove))), 0);
+                })
             });
         },
     );

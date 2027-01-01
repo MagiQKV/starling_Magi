@@ -4,18 +4,20 @@ use sunrise_client::hud::HudBatch;
 use sunrise_client::hud_layout::{GuiItems, HotbarInputs, hotbar, paint_items};
 use sunrise_items::equipment::OFFHAND;
 use sunrise_items::items::ItemStack;
+use sunrise_sim::store::key::EntityKey;
 
 /// Whose hotbar the slots come from: the local player, a live remote player, or a detached camera player.
 #[derive(Clone, Copy)]
 pub(crate) enum HotbarSource {
     Own,
-    Mob(usize),
+    Mob(EntityKey),
     DetachedCamera,
 }
 
 impl ClientGame<'_> {
     pub(in crate::game) fn draw_item_hotbar(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         [w, h]: [i32; 2],
         inputs: &HotbarInputs,
@@ -26,7 +28,11 @@ impl ClientGame<'_> {
             batch,
             &self.client.gui.atlas,
             &draws,
-            &mut HotbarItems { game: self, source },
+            &mut HotbarItems {
+                game: self,
+                source,
+                lp,
+            },
         );
     }
 }
@@ -35,14 +41,19 @@ impl ClientGame<'_> {
 struct HotbarItems<'a, 'g> {
     game: &'a ClientGame<'g>,
     source: HotbarSource,
+    pub lp: &'a crate::game::ClientTurn,
 }
 impl HotbarItems<'_, '_> {
-    fn stack(&self, slot: u32) -> Option<&ItemStack> {
+    fn stack<'a>(&'a self, lp: &'a crate::game::ClientTurn, slot: u32) -> Option<&'a ItemStack> {
         match (self.source, slot) {
-            (HotbarSource::Own, 40) => self.game.offhand.as_ref(),
-            (HotbarSource::Own, 0..=8) => self.game.inventory.get(slot as usize)?.as_ref(),
-            (HotbarSource::Mob(i), 40) => self.game.entities.mobs[i].extra.slot_stack(OFFHAND),
-            (HotbarSource::Mob(i), 0) => self.game.entities.mobs[i].extra.main_hand_stack(),
+            (HotbarSource::Own, 40) => lp.common.pl.offhand.as_ref(),
+            (HotbarSource::Own, 0..=8) => lp.common.pl.inventory.get(slot as usize)?.as_ref(),
+            (HotbarSource::Mob(key), 40) => {
+                lp.common.lv.bodies.mobs.get(key)?.extra.slot_stack(OFFHAND)
+            }
+            (HotbarSource::Mob(key), 0) => {
+                lp.common.lv.bodies.mobs.get(key)?.extra.main_hand_stack()
+            }
             (HotbarSource::DetachedCamera, 40) => self
                 .game
                 .detached_camera_hud()
@@ -57,15 +68,15 @@ impl HotbarItems<'_, '_> {
 }
 impl GuiItems for HotbarItems<'_, '_> {
     fn item(&mut self, batch: &mut HudBatch, slot: u32, x: i32, y: i32, seed: i32) {
-        if let Some(stack) = self.stack(slot) {
+        if let Some(stack) = self.stack(self.lp, slot) {
             self.game
-                .draw_item_model(batch, stack, x as f32, y as f32, seed);
+                .draw_item_model(self.lp, batch, stack, x as f32, y as f32, seed);
         }
     }
     fn decorations(&mut self, batch: &mut HudBatch, slot: u32, x: i32, y: i32) {
-        if let Some(stack) = self.stack(slot) {
+        if let Some(stack) = self.stack(self.lp, slot) {
             self.game
-                .draw_item_decorations(batch, stack, x as f32, y as f32, None);
+                .draw_item_decorations(self.lp, batch, stack, x as f32, y as f32, None);
         }
     }
 }

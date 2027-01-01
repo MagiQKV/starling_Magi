@@ -6,17 +6,17 @@
 //! vanilla's own answer.
 use super::Behaviours;
 use crate::registry::BlockStateId;
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 
 /// The three maps by block id (`minecraft:stone`), values decoded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockMaps {
-    flammable: HashMap<String, (i32, i32)>,
-    oxidizes_to: HashMap<String, (String, bool)>,
-    scrapes_to: HashMap<String, String>,
-    waxes_to: HashMap<String, (String, bool)>,
-    unwaxes_to: HashMap<String, String>,
+    flammable: FxHashMap<String, (i32, i32)>,       // LOOKUP
+    oxidizes_to: FxHashMap<String, (String, bool)>, // LOOKUP
+    scrapes_to: FxHashMap<String, String>,          // LOOKUP
+    waxes_to: FxHashMap<String, (String, bool)>,    // LOOKUP
+    unwaxes_to: FxHashMap<String, String>,          // LOOKUP
     /// Generated axe scrape rules `(oxidized, previous)` in block-id order for rows with
     /// `generate_block_transform = true` (`DataMapHooks.onDataMapsUpdated`).
     oxidizable_transforms: Vec<(String, String)>,
@@ -45,7 +45,13 @@ pub enum BlockMapValue {
 
 /// Record that `from` comes back to `to` in an inverse map, keeping the lowest
 /// `rank` where several blocks share `from`.
-fn inverse(map: &mut HashMap<String, String>, from: String, to: &str, rank: &impl Fn(&str) -> u32) {
+fn inverse(
+    map: &mut FxHashMap<String, String>, // LOOKUP
+    from: String,
+    to: &str,
+    rank: &impl Fn(&str) -> u32,
+) {
+    // LOOKUP
     match map.get(&from) {
         Some(kept) if (rank(kept), kept.as_str()) <= (rank(to), to) => {}
         _ => {
@@ -56,10 +62,11 @@ fn inverse(map: &mut HashMap<String, String>, from: String, to: &str, rank: &imp
 
 /// The loops of a map from each block to one other, each listed once in walk
 /// order, sorted for a stable error.
-fn cycles(map: &HashMap<String, String>) -> Vec<Vec<String>> {
-    let mut starts: Vec<&String> = map.keys().collect();
+fn cycles(map: &FxHashMap<String, String>) -> Vec<Vec<String>> {
+    // LOOKUP
+    let mut starts: Vec<&String> = map.keys().collect(); // ORDER-FREE: sorted keys
     starts.sort();
-    let mut done = std::collections::HashSet::new();
+    let mut done = FxHashSet::default(); // LOOKUP
     let mut found = Vec::new();
     for start in starts {
         let mut path: Vec<&String> = Vec::new();
@@ -119,6 +126,7 @@ impl BlockMaps {
                 }
             }
         }
+        // ORDER-FREE: cycles() walks sorted keys
         for cycle in cycles(&maps.scrapes_to) {
             log::error!(
                 "Sunrise: neoforge:oxidizables: the oxidation chain loops through {}; scraping is left out for those blocks",
@@ -418,7 +426,11 @@ mod tests {
         assert_eq!(maps.next_oxidation("test:c"), Some("test:a"));
         assert_eq!(maps.next_oxidation("test:self"), Some("test:self"));
         let (a, b) = ("test:a".to_owned(), "test:b".to_owned());
-        let loops = cycles(&HashMap::from([(a.clone(), b.clone()), (b, a)]));
+        let loops = cycles(
+            &[(a.clone(), b.clone()), (b, a)]
+                .into_iter()
+                .collect::<FxHashMap<_, _>>(),
+        );
         assert_eq!(loops, [["test:a", "test:b"]]);
     }
 }

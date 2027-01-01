@@ -95,6 +95,19 @@ class HotPathsScheduleTests(unittest.TestCase):
                 self.assert_skips({workflow_runs("dyna-ci.yml", status): page(
                     "workflow_runs", [run(status=status, event=event, branch=branch)])}, f"run 7 ({status})")
 
+    def test_dynamic_heavy_push_branches(self):
+        heavy = ("main", "dev/26.3", "dev/26.4", "dev/26.4.1", "release/26.3", "release/26.4",
+                 "release/26.4.1", "nightly/26.3", "nightly/26.4")
+        non_heavy = ("topic", "release/26.3/extra", "release/026.3", "dev/26.4.1.2", "dev/bad", "Release/26.3")
+        for branch in heavy:
+            with self.subTest(heavy=branch):
+                self.assertTrue(hot_paths_schedule.is_heavy_push_branch(branch))
+                self.assertEqual(hot_paths_schedule.gate_blocker(run(event="push", branch=branch), 7), "heavy gate")
+        for branch in non_heavy:
+            with self.subTest(non_heavy=branch):
+                self.assertFalse(hot_paths_schedule.is_heavy_push_branch(branch))
+                self.assertIsNone(hot_paths_schedule.gate_blocker(run(event="push", branch=branch), 7))
+
     def test_daily_and_both_release_entrypoints_block(self):
         for workflow, status, branch in (("daily.yml", "queued", "main"), ("release.yml", "in_progress", "main"),
                                          ("nightly-build.yml", "waiting", "release/26.3")):

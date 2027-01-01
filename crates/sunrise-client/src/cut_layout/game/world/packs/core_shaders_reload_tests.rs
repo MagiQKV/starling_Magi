@@ -81,14 +81,17 @@ fn a_pack_whose_core_shader_a_required_pipeline_refuses_fails_the_load() {
     if case == "control" {
         // The same pack where no pipeline keeps the broken line: both packs' shaders load.
         with_client_game(|game| {
-            game.client.settings.resource_packs = vec!["file/inner".into(), "file/broken".into()];
-            reload(game);
-            assert_eq!(
-                game.client.settings.resource_packs,
-                ["file/inner", "file/broken"]
-            );
-            assert!(game.client.gui.atlas.sky_shader.is_some());
-            assert!(game.client.gui.atlas.text_shaders.gui.is_some());
+            game.with_here(|game, lp| {
+                game.client.settings.resource_packs =
+                    vec!["file/inner".into(), "file/broken".into()];
+                reload(game, lp);
+                assert_eq!(
+                    game.client.settings.resource_packs,
+                    ["file/inner", "file/broken"]
+                );
+                assert!(game.client.gui.atlas.sky_shader.is_some());
+                assert!(game.client.gui.atlas.text_shaders.gui.is_some());
+            });
         });
     } else {
         a_reload_fails_and_drops_the_selection("file/broken");
@@ -119,27 +122,28 @@ fn the_device_refusing_a_drawn_pipeline_fails_the_reload() {
         )],
     );
     with_client_game(|game| {
-        let _event_loop = window(game);
-        let atlas = |game: &ClientGame<'_>| game.client.gui.atlas.sky_shader.is_some();
-        game.client.settings.resource_packs = vec!["file/inner".into(), "file/taken".into()];
-        reload(game);
-        assert_eq!(
-            game.client.settings.resource_packs,
-            ["file/inner", "file/taken"]
-        );
-        assert!(atlas(game));
-        game.client.settings.resource_packs = vec!["file/inner".into(), "file/vec3".into()];
-        reload(game);
-        assert_eq!(
-            game.client.settings.resource_packs,
-            ["file/inner", "file/vec3"]
-        );
-        assert!(atlas(game), "the atlas keeps the pack's sky program");
-        game.client.settings.resource_packs = vec!["file/inner".into(), "file/refused".into()];
-        reload(game);
-        assert!(game.client.settings.resource_packs.is_empty());
-        assert!(!atlas(game), "the working pack's sky went too");
-        assert!(
+        game.with_here(|game, lp| {
+            let _event_loop = window(game);
+            let atlas = |game: &ClientGame<'_>| game.client.gui.atlas.sky_shader.is_some();
+            game.client.settings.resource_packs = vec!["file/inner".into(), "file/taken".into()];
+            reload(game, lp);
+            assert_eq!(
+                game.client.settings.resource_packs,
+                ["file/inner", "file/taken"]
+            );
+            assert!(atlas(game));
+            game.client.settings.resource_packs = vec!["file/inner".into(), "file/vec3".into()];
+            reload(game, lp);
+            assert_eq!(
+                game.client.settings.resource_packs,
+                ["file/inner", "file/vec3"]
+            );
+            assert!(atlas(game), "the atlas keeps the pack's sky program");
+            game.client.settings.resource_packs = vec!["file/inner".into(), "file/refused".into()];
+            reload(game, lp);
+            assert!(game.client.settings.resource_packs.is_empty());
+            assert!(!atlas(game), "the working pack's sky went too");
+            assert!(
             game.client
                 .toast_manager
                 .system_mut(
@@ -148,7 +152,8 @@ fn the_device_refusing_a_drawn_pipeline_fails_the_reload() {
                 .is_some(),
             "resourcePack.load_fail"
         );
-        assert!(game.test_renderer().is_some(), "the game's own renderer");
+            assert!(game.test_renderer().is_some(), "the game's own renderer");
+        });
     });
 }
 

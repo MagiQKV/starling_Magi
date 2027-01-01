@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub struct SnowAndFreezeFeature {
     ice: BlockStateId,
     snow: BlockStateId,
-    snowy: Arc<BTreeMap<BlockStateId, BlockStateId>>,
+    snowy: Arc<BTreeMap<BlockStateId, BlockStateId>>, // LOOKUP
 }
 #[derive(Debug)]
 pub enum SnowAndFreezeError<E> {
@@ -36,7 +36,7 @@ impl SnowAndFreezeFeature {
                 .ok_or_else(|| DecodeError::Registry(format!("unknown freezing block {name}")))
         };
         // These are the pinned registry's blocks with SnowyBlock.SNOWY.
-        let mut snowy = BTreeMap::new();
+        let mut snowy = BTreeMap::new(); // LOOKUP
         for name in [
             "minecraft:grass_block",
             "minecraft:podzol",

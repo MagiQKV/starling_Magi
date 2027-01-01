@@ -1,0 +1,5 @@
+sunrise-gameplay game::server_side::commands_server::terrain_cmds::loot_give_tests::give_still_drops_what_does_not_fit lib daily resources
+sunrise-gameplay game::server_side::commands_server::terrain_cmds::loot_give_tests::loot_give_discards_what_a_full_inventory_cannot_hold lib daily resources
+sunrise-gameplay game::server_side::commands_server::terrain_cmds::loot_give_tests::loot_give_keeps_what_fits_and_discards_the_rest lib daily resources
+sunrise-gameplay game::server_side::commands_server::terrain_cmds::loot_give_tests::loot_give_offers_every_player_a_copy_and_drops_nothing lib daily resources
+sunrise-gameplay game::server_side::commands_server::terrain_cmds::loot_give_tests::loot_give_resolves_its_players_even_with_no_drops lib daily resources

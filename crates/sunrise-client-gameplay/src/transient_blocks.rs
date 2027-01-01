@@ -3,9 +3,10 @@
 //! that holds it has been rebuilt (a landed falling block would otherwise
 //! leave a gap between the entity going and the mesh catching up).
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     time::{Duration, Instant},
 };
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_world::registry::BlockStateId;
 
 /// `TransientBlock.DEFAULT_TIME_TO_LIVE`, in seconds.
@@ -33,7 +34,7 @@ pub struct Shown {
 pub struct TransientBlocks {
     queue: VecDeque<Queued>,
     /// By block position, so a second one at the same place replaces it.
-    pub shown: HashMap<[i32; 3], Shown>,
+    pub shown: FxHashMap<[i32; 3], Shown>, // LOOKUP
 }
 
 impl TransientBlocks {

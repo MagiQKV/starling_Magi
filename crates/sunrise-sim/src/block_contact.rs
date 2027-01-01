@@ -281,7 +281,7 @@ pub fn queue_block_effects(
     }
 }
 
-/// `LavaFluid.entityInside` and `WaterFluid.entityInside` at the fluid's
+/// `LavaFluid.entityInside` and `WaterFluid::entityInside` at the fluid's
 /// position in the walk. Lava shares its slots with a filled lava cauldron.
 pub fn queue_fluid_effects(
     effects: &mut mod_api::InsideEffects,
@@ -303,7 +303,7 @@ pub fn queue_fluid_effects(
 /// The collector a walk queues its per-step effects into. `advanceStep` is the only
 /// call the shared walk makes on it; the kind's own moments queue the effects.
 pub trait StepCollector {
-    /// `InsideBlockEffectApplier.StepBasedCollector.advanceStep`.
+    /// `InsideBlockEffectApplier.StepBasedCollector::advanceStep`.
     fn advance_step(&mut self, step: i32);
 }
 
@@ -422,7 +422,7 @@ pub fn sweep_inside_blocks<W: InsideWalk>(
     walk: &mut W,
     from: sunrise_core::geometry::Vec3,
     to: sunrise_core::geometry::Vec3,
-    visited: &mut crate::fast_hash::FxHashSet<i64>,
+    visited: &mut crate::fast_hash::FxHashSet<i64>, // LOOKUP
     effects: &mut W::Effects,
     max_iterations: i32,
 ) -> Result<i32, W::Error> {
@@ -463,7 +463,7 @@ impl SweepSegment {
     fn run<W: InsideWalk>(
         &mut self,
         walk: &mut W,
-        visited: &mut crate::fast_hash::FxHashSet<i64>,
+        visited: &mut crate::fast_hash::FxHashSet<i64>, // LOOKUP
         effects: &mut W::Effects,
         halt: impl Fn(&W) -> bool,
     ) -> Result<bool, W::Error> {
@@ -529,7 +529,7 @@ pub fn visit_box_cells<W: InsideWalk>(
     walk: &mut W,
     area: sunrise_core::geometry::Aabb,
     at: sunrise_core::geometry::Vec3,
-    visited: &mut crate::fast_hash::FxHashSet<i64>,
+    visited: &mut crate::fast_hash::FxHashSet<i64>, // LOOKUP
     effects: &mut W::Effects,
 ) -> Result<(), W::Error> {
     BoxCellSweep::new(area, at).run(walk, visited, effects, |_| false)?;
@@ -558,7 +558,7 @@ impl BoxCellSweep {
     pub(crate) fn run<W: InsideWalk>(
         &mut self,
         walk: &mut W,
-        visited: &mut crate::fast_hash::FxHashSet<i64>,
+        visited: &mut crate::fast_hash::FxHashSet<i64>, // LOOKUP
         effects: &mut W::Effects,
         halt: impl Fn(&W) -> bool,
     ) -> Result<bool, W::Error> {
@@ -601,7 +601,7 @@ impl BoxCellSweep {
 pub fn sweep_movements<W: InsideWalk>(
     walk: &mut W,
     movements: &[sunrise_world::entity_move::MovementRecord],
-    visited: &mut crate::fast_hash::FxHashSet<i64>,
+    visited: &mut crate::fast_hash::FxHashSet<i64>, // LOOKUP
     effects: &mut W::Effects,
 ) -> Result<(), W::Error> {
     MovementSweep::default().run(walk, movements, visited, effects, |_| false)?;
@@ -623,7 +623,7 @@ impl MovementSweep {
         &mut self,
         walk: &mut W,
         movements: &[sunrise_world::entity_move::MovementRecord],
-        visited: &mut crate::fast_hash::FxHashSet<i64>,
+        visited: &mut crate::fast_hash::FxHashSet<i64>, // LOOKUP
         effects: &mut W::Effects,
         halt: impl Fn(&W) -> bool,
     ) -> Result<bool, W::Error> {
@@ -652,7 +652,7 @@ impl MovementSweep {
             let delta = movement.to.subtract(movement.from);
             let to = match movement.original {
                 Some(original) if delta.length_squared() > 0.0 => {
-                    let axes = Axis::step_order(original);
+                    let axes = original.step_order();
                     let mut to = None;
                     while let Some(&axis) = axes.get(self.axis) {
                         self.axis += 1;

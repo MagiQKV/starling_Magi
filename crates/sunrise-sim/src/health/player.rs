@@ -225,7 +225,8 @@ pub struct PlayerHealth {
     pub dead: bool,
     /// A lethal or protected hit suspended for its acting body's synchronous game continuation.
     pub damage_completion: Option<DamageCompletion>,
-    pub sync_velocity: bool,
+    pub sync: crate::store::entity_store::SyncBits,
+    pub stab: Option<(i64, usize)>,
     pub game_time: i64,
     pub tick_count: i32,
     /// The living target and this player’s tick count at `setLastHurtMob`. Not saved.
@@ -262,7 +263,8 @@ impl PlayerHealth {
             indicated_dir: None,
             dead: false,
             damage_completion: None,
-            sync_velocity: false,
+            sync: crate::store::entity_store::SyncBits::EMPTY,
+            stab: None,
             game_time: 0,
             tick_count: 0,
             last_hurt_mob: None,
@@ -353,6 +355,40 @@ impl PlayerHealth {
             self.animate_hurt();
         }
     }
+    pub fn sync_bits(&self) -> crate::store::entity_store::SyncBits {
+        self.sync
+    }
+    pub fn request_sync(&mut self, bits: crate::store::entity_store::SyncBits) {
+        self.sync.insert(bits);
+    }
+    pub fn ack_sync(&mut self, consumed: crate::store::entity_store::SyncBits) {
+        self.sync.remove(consumed);
+    }
+    pub fn take_sync(&mut self) -> crate::store::entity_store::SyncBits {
+        std::mem::replace(&mut self.sync, crate::store::entity_store::SyncBits::EMPTY)
+    }
+    pub fn sync_velocity_pending(&self) -> bool {
+        self.sync
+            .contains(crate::store::entity_store::SyncBits::VELOCITY)
+    }
+    pub fn take_sync_velocity(&mut self) -> bool {
+        let was = self
+            .sync
+            .contains(crate::store::entity_store::SyncBits::VELOCITY);
+        self.sync
+            .remove(crate::store::entity_store::SyncBits::VELOCITY);
+        was
+    }
+    pub fn record_stab_contact(&mut self, game_time: i64, contact: usize) -> bool {
+        if let Some((at, seen)) = self.stab
+            && at == game_time
+            && contact < seen
+        {
+            return false;
+        }
+        self.stab = Some((game_time, contact));
+        true
+    }
 }
 pub(crate) struct Environment<'a> {
     pub(crate) invulnerability_checked: Option<bool>,
@@ -391,7 +427,7 @@ pub(crate) struct Environment<'a> {
     pub(crate) events: &'a mut dyn HealthEventSink,
     pub(crate) dead: &'a mut bool,
     pub(crate) damage_completion: &'a mut Option<DamageCompletion>,
-    pub(crate) sync_velocity: &'a mut bool,
+    pub(crate) sync: &'a mut crate::store::entity_store::SyncBits,
     pub(crate) game_time: i64,
     /// Resistance, fire resistance and armor protection (effects.rs).
     pub(crate) status: crate::effects::StatusFlags,

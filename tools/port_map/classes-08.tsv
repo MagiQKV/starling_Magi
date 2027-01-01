@@ -62,10 +62,10 @@ ContainerComponentManipulator.ComponentSlotCollection	skip:java		record wrapper 
 FloatRangePredicate.Line.createPredicate	missing		minor: float range with number-provider bounds; Sunrise does not evaluate these bounds
 FloatRangePredicate.Line.test	missing		minor: float range check with number-provider bounds
 FloatRangePredicate.Line.validate	skip:data		validation at datapack load
-IntLimit.createLimiter	port	crates/sunrise-world/src/loot.rs::Context::run	gap: minor: limit_count arm reads literal min and max only
+IntLimit.createLimiter	port	crates/sunrise-world/src/loot/functions/count.rs::apply	gap: minor: limit_count arm reads literal min and max only
 IntLimit.validate	skip:data		validation at datapack load
-IntRangePredicate.Line.createPredicate	inline	crates/sunrise-world/src/loot.rs::int_bounds	gap: minor: literal bounds only; number-provider bounds are not evaluated
-IntRangePredicate.Line.test	port	crates/sunrise-world/src/loot.rs::int_bounds	gap: minor: literal bounds only
+IntRangePredicate.Line.createPredicate	inline	crates/sunrise-world/src/loot_item_predicates.rs::int_bounds	gap: minor: literal bounds only; number-provider bounds are not evaluated
+IntRangePredicate.Line.test	port	crates/sunrise-world/src/loot_item_predicates.rs::int_bounds	gap: minor: literal bounds only
 IntRangePredicate.Line.validate	skip:data		validation at datapack load
 LootContextArg.ArgCodecBuilder	skip:java		codec builders for context arguments
 LootContextArg.Getter.get	skip:java		codec getter for a context argument
@@ -76,30 +76,30 @@ Validatable	skip:data		validation at datapack load
 ValidationContext	skip:data		validation at datapack load
 ValidationContextSource	skip:data		validation at datapack load
 AlternativesEntry.alternatives	skip:java		builder
-AlternativesEntry.compose	port	crates/sunrise-world/src/loot.rs::Context::expand	alternatives arm
+AlternativesEntry.compose	port	crates/sunrise-world/src/loot/pool.rs::expand_body	alternatives arm
 AlternativesEntry.validate	skip:data		validation at datapack load
 ComposableEntryContainer	skip:java		container combinators; Sunrise expands entries in Context::expand
 CompositeEntryBase.createCodec	skip:java		codec
 CompositeEntryBase.validate	skip:data		validation at datapack load
 DynamicLoot.dynamicEntry	skip:java		builder
-EntryGroup.compose	port	crates/sunrise-world/src/loot.rs::Context::expand	group arm
-ExpandableContainerBase.expandRaw	inline	crates/sunrise-world/src/loot.rs::Context::expand	expansion of raw entries
+EntryGroup.compose	port	crates/sunrise-world/src/loot/pool.rs::expand_body	group arm
+ExpandableContainerBase.expandRaw	inline	crates/sunrise-world/src/loot/pool.rs::expand_body	expansion of raw entries
 ExpandableContainerBase.expandableFields	skip:java		codec fields
-NestedLootTable.addExpandedEntries	inline	crates/sunrise-world/src/loot.rs::Context::expand	loot_table arm
+NestedLootTable.addExpandedEntries	inline	crates/sunrise-world/src/loot/pool.rs::expand_body	loot_table arm
 NestedLootTable.lootTableReference	skip:java		codec factory
-SequentialEntry.compose	port	crates/sunrise-world/src/loot.rs::Context::expand	sequence arm
+SequentialEntry.compose	port	crates/sunrise-world/src/loot/pool.rs::expand_body	sequence arm
 SlotLoot.createItemStack	missing		minor: slot entries (copies of container slot items); no vanilla loot table uses one
 UniformContainerBase.uniformFields	skip:java		codec fields
 UniformContainerBase.DummyBuilder.build	skip:java		builder
-UniformContainerBase.EntryBase.getWeight	inline	crates/sunrise-world/src/loot.rs::Context::add_random_item	weight with luck, in add_random_item
+UniformContainerBase.EntryBase.getWeight	inline	crates/sunrise-world/src/loot/luck.rs::entry_weight	floor(weight + quality * luck) in f32, floored at zero
 ApplyBonusCount.addBonusBinomialDistributionCount	skip:java		builder
 ApplyBonusCount.addUniformBonusCount	skip:java		builder
-ApplyBonusCount.run	port	crates/sunrise-items/src/items.rs::LootContext::modifiers	apply_bonus arm
-ApplyBonusCount.BinomialWithBonusCount.calculateNewCount	inline	crates/sunrise-items/src/items.rs::LootContext::modifiers	binomial_with_bonus_count formula
-ApplyBonusCount.OreDrops.calculateNewCount	inline	crates/sunrise-items/src/items.rs::LootContext::modifiers	ore_drops formula
-ApplyBonusCount.UniformBonusCount.calculateNewCount	inline	crates/sunrise-items/src/items.rs::LootContext::modifiers	uniform_bonus_count formula
-ApplyExplosionDecay.run	port	crates/sunrise-items/src/items.rs::LootContext::modifiers	explosion_decay arm
-CopyBlockState.run	port	crates/sunrise-items/src/items.rs::LootContext::modifiers	copy_state arm; copies the listed properties
+ApplyBonusCount.run	port	crates/sunrise-world/src/loot/functions/count.rs::apply	apply_bonus arm
+ApplyBonusCount.BinomialWithBonusCount.calculateNewCount	inline	crates/sunrise-world/src/loot/functions/count.rs::bonus_count	binomial_with_bonus_count formula
+ApplyBonusCount.OreDrops.calculateNewCount	inline	crates/sunrise-world/src/loot/functions/count.rs::bonus_count	ore_drops formula
+ApplyBonusCount.UniformBonusCount.calculateNewCount	inline	crates/sunrise-world/src/loot/functions/count.rs::bonus_count	uniform_bonus_count formula
+ApplyExplosionDecay.run	port	crates/sunrise-world/src/loot/functions/count.rs::apply	explosion_decay arm
+CopyBlockState.run	port	crates/sunrise-world/src/loot/functions/components.rs::apply	copy_state arm; copies the listed properties
 CopyBlockState.Builder	skip:java		builder (build, copy)
 CopyComponentsFunction.run	port	crates/sunrise-world/src/loot_copy.rs::copy_components	shared include/exclude evaluation for collected block, tool and available entity components
 CopyComponentsFunction.Builder	skip:java		builder (build, exclude, include)
@@ -108,47 +108,47 @@ CopyCustomDataFunction.copyData	skip:java		builder factory
 CopyCustomDataFunction.Builder.copy	skip:java		builder
 CopyCustomDataFunction.CopyOperation.apply	port	crates/sunrise-world/src/loot_copy/custom_data.rs::copy_custom_data	ordered replace-last, list append and recursive compound merge through shared NBT paths
 CopyNameFunction.run	missing		minor: no vanilla loot table uses copy_name
-EnchantedCountIncreaseFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	enchanted_count_increase arm
+EnchantedCountIncreaseFunction.run	port	crates/sunrise-world/src/loot/functions/count.rs::apply	enchanted_count_increase arm
 EnchantedCountIncreaseFunction.Builder.build	skip:java		builder
 FillPlayerHead.run	missing		minor: no vanilla loot table uses fill_player_head
-FilteredFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	filtered arm
+FilteredFunction.run	port	crates/sunrise-world/src/loot/functions.rs::route	filtered arm
 FilteredFunction.Builder.build	skip:java		builder
 FunctionUserBuilder	skip:java		builder interface (apply, buildFunction)
-LimitCount.run	port	crates/sunrise-world/src/loot.rs::Context::run	gap: minor: limit_count arm reads literal min and max only
-LootItemConditionalFunction.apply	port	crates/sunrise-world/src/loot.rs::Context::modify	condition check, then run
+LimitCount.run	port	crates/sunrise-world/src/loot/functions/count.rs::apply	gap: minor: limit_count arm reads literal min and max only
+LootItemConditionalFunction.apply	port	crates/sunrise-world/src/loot/eval.rs::run_function	condition check, then run
 LootItemConditionalFunction.commonFields	skip:java		codec fields
-LootItemFunction.decorate	port	crates/sunrise-world/src/loot.rs::Context::modify	function applied to a drop
+LootItemFunction.decorate	port	crates/sunrise-world/src/loot/eval.rs::apply_function	function applied to a drop
 ModifyContainerContents.run	missing		minor: no vanilla loot table uses modify_contents
-SequenceFunction.compose	port	crates/sunrise-world/src/loot.rs::Context::run	sequence arm
+SequenceFunction.compose	port	crates/sunrise-world/src/loot/functions.rs::route	sequence arm
 SetAttributesFunction	missing		minor: set_attributes is not ported; no vanilla loot table uses it
 SetAttributesFunction.ModifierBuilder.build	skip:java		builder
-SetBannerPatternFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	the set_banner_pattern arm: the table's layers replace the component's list, or with append follow it; `crates/sunrise-items/src/item_data.rs::StackData::set_loot_component` dresses the banner from the component
+SetBannerPatternFunction.run	port	crates/sunrise-world/src/loot/functions/books.rs::apply	the set_banner_pattern arm: the table's layers replace the component's list, or with append follow it; `crates/sunrise-items/src/item_data.rs::StackData::set_loot_component` dresses the banner from the component
 SetBannerPatternFunction.Builder	skip:java		builder
-SetBookCoverFunction.apply	port	crates/sunrise-world/src/loot.rs::Context::run	the written book's title (raw text, filtered kept), author and generation, over the component the stack already has, pages kept; `crates/sunrise-items/src/item_data.rs::StackData::set_loot_component` then reads it into the book's fields
-SetComponentsFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	loot tables apply set_components when the stack becomes an item (trial chamber trims included), not only /item modify
+SetBookCoverFunction.apply	port	crates/sunrise-world/src/loot/functions/books.rs::apply	the written book's title (raw text, filtered kept), author and generation, over the component the stack already has, pages kept; `crates/sunrise-items/src/item_data.rs::StackData::set_loot_component` then reads it into the book's fields
+SetComponentsFunction.run	port	crates/sunrise-world/src/loot/functions/components.rs::apply	loot tables apply set_components when the stack becomes an item (trial chamber trims included), not only /item modify
 SetComponentsFunction.setComponent	skip:java		builder factory
 SetContainerContents.run	missing		minor: no vanilla loot table uses set_contents
 SetContainerContents.Builder	skip:java		builder
 SetContainerLootTable	missing		minor: no vanilla loot table uses set_loot_table
-SetCustomDataFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	set_custom_data arm: the tag merges into the minecraft:custom_data component as CompoundTag.merge does; the item layer reads the component from other
-SetCustomModelDataFunction.apply	port	crates/sunrise-world/src/loot.rs::list_operation	the four lists' replace_all, replace_section, insert and append, over the component the stack already carries
-SetCustomModelDataFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	the set_custom_model_data arm: floats and colors drawn from their number providers, flags and strings as written
+SetCustomDataFunction.run	port	crates/sunrise-world/src/loot/functions/components.rs::apply	set_custom_data arm: the tag merges into the minecraft:custom_data component as CompoundTag.merge does; the item layer reads the component from other
+SetCustomModelDataFunction.apply	port	crates/sunrise-world/src/loot/functions/components.rs::list_op	the four lists' replace_all, replace_section, insert and append, over the component the stack already carries
+SetCustomModelDataFunction.run	port	crates/sunrise-world/src/loot/functions/components.rs::apply	the set_custom_model_data arm: floats and colors drawn from their number providers, flags and strings as written
 SetCustomModelDataFunction.validate	skip:data		validation at datapack load
-SetEnchantmentsFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	set_enchantments arm
+SetEnchantmentsFunction.run	port	crates/sunrise-world/src/loot/functions/enchant.rs::apply	set_enchantments arm
 SetEnchantmentsFunction.validate	skip:data		validation at datapack load
 SetEnchantmentsFunction.Builder	skip:java		builder
 SetFireworkExplosionFunction.apply	missing		minor: no vanilla loot table uses set_firework_explosion
 SetFireworksFunction.apply	missing		minor: no vanilla loot table uses set_fireworks
-SetInstrumentFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	the random option becomes the item's minecraft:instrument component
-SetItemCountFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	set_count arm
+SetInstrumentFunction.run	port	crates/sunrise-world/src/loot/functions/components.rs::apply	the random option becomes the item's minecraft:instrument component
+SetItemCountFunction.run	port	crates/sunrise-world/src/loot/functions/count.rs::apply	set_count arm
 SetItemCountFunction.setCount	skip:java		builder factory
-SetItemDamageFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	set_damage arm
+SetItemDamageFunction.run	port	crates/sunrise-world/src/loot/functions/item.rs::apply	set_damage arm
 SetItemDamageFunction.setDamage	skip:java		builder factory
-SetLoreFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	set_lore arm: the lines go through the function's list operation over the minecraft:lore component; the item layer reads the component from other for the tooltip
-SetLoreFunction.updateLore	inline	crates/sunrise-world/src/loot.rs::list_operation	the set_lore arm builds the lore list through the shared list operation
+SetLoreFunction.run	port	crates/sunrise-world/src/loot/functions/display.rs::apply	set_lore arm: the lines go through the function's list operation over the minecraft:lore component; the item layer reads the component from other for the tooltip
+SetLoreFunction.updateLore	inline	crates/sunrise-world/src/loot/functions/components.rs::list_op	the set_lore arm builds the lore list through the shared list operation
 SetLoreFunction.getReferencedContextParams	skip:data		validation of referenced context params
 SetLoreFunction.Builder	skip:java		builder
-SetOminousBottleAmplifierFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	set_ominous_bottle_amplifier arm
+SetOminousBottleAmplifierFunction.run	port	crates/sunrise-world/src/loot/functions/item.rs::apply	set_ominous_bottle_amplifier arm
 SetRandomDyesFunction.run	port	crates/sunrise-sim/src/merchant.rs::Trades::apply_modifier	set_random_dyes arm
 SetRandomPotionFunction.run	port	crates/sunrise-sim/src/merchant.rs::Trades::apply_modifier	set_random_potion arm
-SetStewEffectFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	set_stew_effect arm
+SetStewEffectFunction.run	port	crates/sunrise-world/src/loot/functions/item.rs::apply	set_stew_effect arm

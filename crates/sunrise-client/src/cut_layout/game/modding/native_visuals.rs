@@ -24,35 +24,41 @@ mod tests {
         let mods: mod_api::Mods = vec![ModEntry::new("visual", Box::new(Mod))].into();
         with_mods(mods, || {
             crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-                chunk.lit = true;
-                game.world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
-                game.world.set(1, 64, 1, stone).unwrap();
-                let mut player = sunrise_sim::motion::PlayerMotion::new(
-                    game.motion,
-                    sunrise_core::geometry::Vec3::ZERO,
-                );
-                player.position = sunrise_core::geometry::Vec3::new(0.5, 65.0, 0.5);
-                game.player = Some(player);
+                game.with_here(|game, lp| {
+                    let stone = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:stone")
+                        .unwrap();
+                    let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                    chunk.lit = true;
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), std::sync::Arc::new(chunk));
+                    lp.common.lv.world.set(1, 64, 1, stone).unwrap();
+                    let mut player = sunrise_sim::motion::PlayerMotion::new(
+                        game.motion,
+                        sunrise_core::geometry::Vec3::ZERO,
+                    );
+                    player.position = sunrise_core::geometry::Vec3::new(0.5, 65.0, 0.5);
+                    lp.common.pl.player.set_live(player);
 
-                let mut lines = Vec::new();
-                let camera = glam::DVec3::new(0.5, 66.0, 0.5);
-                let lights = game
-                    .native_frame_visuals(0.0, &mut lines)
-                    .finish(game, camera);
-                assert_eq!(lines.len(), 12, "a full block's twelve edges");
-                assert!(
-                    lines
-                        .iter()
-                        .all(|l| l.color == 0xFF00_FF00 && l.width == 2.0)
-                );
-                assert_eq!(lights, [[[1.0, -0.5, 1.0, 4.0], [1.0, 0.0, 0.0, 0.5]]]);
+                    let mut lines = Vec::new();
+                    let camera = glam::DVec3::new(0.5, 66.0, 0.5);
+                    let lights = game
+                        .native_frame_visuals(lp, 0.0, &mut lines)
+                        .finish(game, camera);
+                    assert_eq!(lines.len(), 12, "a full block's twelve edges");
+                    assert!(
+                        lines
+                            .iter()
+                            .all(|l| l.color == 0xFF00_FF00 && l.width == 2.0)
+                    );
+                    assert_eq!(lights, [[[1.0, -0.5, 1.0, 4.0], [1.0, 0.0, 0.0, 0.5]]]);
+                });
             });
         });
     }

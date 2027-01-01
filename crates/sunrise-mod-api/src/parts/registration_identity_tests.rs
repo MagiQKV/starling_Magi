@@ -182,11 +182,10 @@ mod ordered_key_tests {
     #[test]
     fn built_in_registry_order_lists_vanilla_first_and_mods_after_them() {
         crate::__private::part_tests::install_parts_fixture(&[]).unwrap();
-        super::resolve_entity_types(["minecraft:pig", "minecraft:zombie", "test:probe"], |_| {
-            None
-        })
-        .unwrap();
-        // The registry's own order, not sorted: `pig` registers before `zombie`.
+        let vanilla = mod_vocab::__private::entity_types::VANILLA_NAMES;
+        let requested: Vec<&str> = vanilla.iter().copied().chain(["test:probe"]).collect();
+        super::resolve_entity_types(requested.iter().copied(), |_| None).unwrap();
+        // The registry's own order, not sorted: vanilla's types first, then the mod's.
         let ordered: Vec<_> = super::entity_type_keys()
             .into_iter()
             .map(|key| super::entity_type_key_id(key).unwrap())
@@ -195,7 +194,7 @@ mod ordered_key_tests {
             .iter()
             .map(mod_vocab::RegistryName::as_str)
             .collect();
-        assert_eq!(names, ["minecraft:pig", "minecraft:zombie", "test:probe"]);
+        assert_eq!(names, requested);
         let first = super::entity_type_keys()[0];
         assert_eq!(
             mod_vocab::__private::parts_installation::validate_entity_type_key(
@@ -207,14 +206,11 @@ mod ordered_key_tests {
             mod_vocab::__private::parts_installation::validate_entity_type_key(u32::MAX).is_err()
         );
         // A second load of the same registry keeps every key and the order.
-        super::resolve_entity_types(["minecraft:pig", "minecraft:zombie", "test:probe"], |_| {
-            None
-        })
-        .unwrap();
+        super::resolve_entity_types(requested.iter().copied(), |_| None).unwrap();
         assert_eq!(super::entity_type_keys(), super::entity_type_keys());
         assert_eq!(
             super::entity_type_key_id(first).as_deref(),
-            Some("minecraft:pig")
+            Some(vanilla[0])
         );
     }
 

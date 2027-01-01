@@ -10,8 +10,8 @@ use std::{
 use sunrise_client::{
     Result,
     arrows::{
-        self, ArrowEvent, ArrowParticle, ArrowScene, ArrowSound, BlockReaction, EntityHit, Pickup,
-        Touch,
+        self, ArrowBody, ArrowEvent, ArrowParticle, ArrowScene, ArrowSound, BlockReaction,
+        EntityHit, Pickup, Touch,
     },
     assets::Assets,
     blocks::BlockFacts,
@@ -23,7 +23,7 @@ use sunrise_client::{
 };
 use sunrise_core::{
     geometry::{Aabb, Vec3},
-    random::{LegacyRandom, RandomSource},
+    random::{EntityRandom, LegacyRandom, RandomSource},
 };
 fn number(v: &Value) -> f64 {
     f64::from_bits(u64::from_str_radix(v.as_str().unwrap(), 16).unwrap())
@@ -84,9 +84,11 @@ pub fn main() -> Result<()> {
             critical: f["crit"].as_bool().unwrap(),
             effect: None,
         };
-        let mut arrow = Projectile::new(kind, vector(&f["position"]), None)
-            .with_entity_random(LegacyRandom::new(seed(&f["seed"])));
-        arrow.core.velocity = vector(&f["velocity"]);
+        let start = vector(&f["position"]);
+        let mut arrow = Projectile::new(kind, start, None);
+        let mut pos = start;
+        let mut vel = vector(&f["velocity"]);
+        let mut random = EntityRandom::own(LegacyRandom::new(seed(&f["seed"])));
         arrow.arrow.as_mut().unwrap().no_physics = f["no_physics"].as_bool().unwrap();
         // ProjectileWeaponItem.useAmmo's stack, intangible when no ammo was used.
         arrow.arrow.as_mut().unwrap().set_item(&arrows::drawn_ammo(
@@ -119,9 +121,15 @@ pub fn main() -> Result<()> {
                             owners: &(),
                         };
                         let targets: Vec<_> = target.iter().map(|t| (Who::Mob(2), t.0)).collect();
-                        let (_, hit) = arrows::tick(&mut arrow, &view, &targets);
+                        let body = ArrowBody {
+                            id: 1,
+                            pos: &mut pos,
+                            vel: &mut vel,
+                            random: &mut random,
+                        };
+                        let (_, hit) = arrows::tick(&mut arrow, body, &view, &targets);
                         if let (Hit::Entity { .. }, Some((_, takes))) = (hit, target) {
-                            let damage = arrow.arrow_damage();
+                            let damage = arrow.arrow_damage(vel, &mut random);
                             let events = arrow.arrow.as_ref().unwrap().events.len();
                             hurt = Some((events, damage));
                             let outcome = if takes {
@@ -129,11 +137,17 @@ pub fn main() -> Result<()> {
                             } else {
                                 EntityHit::Refused
                             };
-                            arrows::finish_entity_hit(&mut arrow, &view, outcome);
+                            let body = ArrowBody {
+                                id: 1,
+                                pos: &mut pos,
+                                vel: &mut vel,
+                                random: &mut random,
+                            };
+                            arrows::finish_entity_hit(&mut arrow, body, &view, outcome);
                         }
                     }
                     let a = arrow.arrow.as_mut().unwrap();
-                    let (drop_at, dropped) = (arrow.core.position, a.pickup_item.count);
+                    let (drop_at, dropped) = (pos, a.pickup_item.count);
                     let raised = std::mem::take(&mut a.events);
                     let count = raised.len();
                     for (i, event) in raised.into_iter().map(Some).chain([None]).enumerate() {
@@ -281,7 +295,7 @@ pub fn main() -> Result<()> {
                         state,
                     )?;
                 }
-                "velocity" => arrow.core.velocity = vector(&op["value"]),
+                "velocity" => vel = vector(&op["value"]),
                 "ignite" => arrow
                     .arrow
                     .as_mut()
@@ -325,8 +339,8 @@ pub fn main() -> Result<()> {
             writeln!(
                 out,
                 "arrow {} {} {:08x} {:08x} {} {} {} {} {} {} {} {} {} {:016x} {:016x} {} {} {:016x} {}",
-                bits(arrow.core.position),
-                bits(arrow.core.velocity),
+                bits(pos),
+                bits(vel),
                 arrow.pitch.to_bits(),
                 arrow.yaw.to_bits(),
                 a.in_ground,

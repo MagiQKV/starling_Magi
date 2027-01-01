@@ -2,7 +2,7 @@
 //! blocks and bring them to their player (or a liked note block), dance to
 //! jukeboxes and duplicate when given an amethyst shard mid-dance.
 use super::{
-    Mob, MobEvent, MobWorld,
+    Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld,
     anim::{Poses, State as AnimState},
     control::MoveKind,
     goals::{Cx, Goal, LookAtPlayer, MOVE, Panic, RandomLookAround, Stroll, goal_clone},
@@ -11,9 +11,11 @@ use super::{
 use crate::health::DamageLevel;
 use crate::items::ItemStack;
 use crate::sculk::{self, Context, Info};
+use crate::store::base::EntityBase;
 use std::ops::ControlFlow;
-use sunrise_core::geometry::trig::Mth;
+use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
 use sunrise_core::geometry::{Aabb, Vec3};
+use sunrise_game_data::tags::TagGeneration;
 use sunrise_protocol::entity_data::PositionSource;
 
 #[cfg(test)]
@@ -100,11 +102,11 @@ const JUKEBOX_LISTENER_RADIUS: i64 = 10;
 /// `JukeboxListener`: its source is the allay's eye (`EntityPositionSource`
 /// with `getEyeHeight`), and the event is heard when the blocks of the eye and
 /// of the event are at most 10 apart (`BlockPos.distSqr`).
-pub fn hears_jukebox(m: &Mob, pos: [f64; 3]) -> bool {
+pub fn hears_jukebox(m: &Mob, base: &EntityBase, pos: [f64; 3]) -> bool {
     let block = |p: [f64; 3]| p.map(|v| i64::from(v.floor() as i32));
     let (source, listener) = (
         block(pos),
-        block([m.core.position.x, m.eye_y(), m.core.position.z]),
+        block([base.position().x, m.eye_y(base), base.position().z]),
     );
     let d = [0, 1, 2].map(|i| source[i] - listener[i]);
     d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= JUKEBOX_LISTENER_RADIUS * JUKEBOX_LISTENER_RADIUS
@@ -112,8 +114,14 @@ pub fn hears_jukebox(m: &Mob, pos: [f64; 3]) -> bool {
 
 /// `Allay.setDancing`: only under `isEffectiveAi()` (so `NoAI` never changes
 /// it), and a panicking allay does not start.
-fn set_dancing(m: &mut Mob, dancing: bool) {
-    if m.no_ai || dancing && super::goals::should_panic(m) {
+fn set_dancing(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    dancing: bool,
+    tags: &TagGeneration,
+) {
+    if synced.no_ai() || dancing && super::goals::should_panic(m, base, tags) {
         return;
     }
     m.extra.flag = dancing;
@@ -123,18 +131,25 @@ fn set_dancing(m: &mut Mob, dancing: bool) {
 /// `jukebox_stop_play` at `jukebox`): a play starts a dance and keeps that
 /// jukebox while the allay is not dancing yet; a stop ends it only from the
 /// kept jukebox, or with none kept.
-pub fn set_jukebox_playing(m: &mut Mob, jukebox: [i32; 3], playing: bool) {
+pub fn set_jukebox_playing(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    jukebox: [i32; 3],
+    playing: bool,
+    tags: &TagGeneration,
+) {
     let Some(kept) = m.extra.allay.as_ref().map(|st| st.jukebox) else {
         return;
     };
     if playing {
         if !m.extra.flag {
             set_jukebox(m, Some(jukebox));
-            set_dancing(m, true);
+            set_dancing(m, base, synced, true, tags);
         }
     } else if kept.is_none() || kept == Some(jukebox) {
         set_jukebox(m, None);
-        set_dancing(m, false);
+        set_dancing(m, base, synced, false, tags);
     }
 }
 
@@ -147,18 +162,24 @@ fn set_jukebox(m: &mut Mob, jukebox: Option<[i32; 3]>) {
 /// `Allay.aiStep`'s `isDancing() && shouldStopDancing() && tickCount % 20 == 0`:
 /// the dance ends when no jukebox is kept, it is not within 10 blocks of the
 /// allay (`closerToCenterThan` its centre) or is no jukebox any more.
-fn stop_dancing_away(m: &mut Mob, w: &MobWorld) {
-    if !m.extra.flag || !m.age.is_multiple_of(20) {
+fn stop_dancing_away(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &MobWorld,
+    tags: &TagGeneration,
+) {
+    if !m.extra.flag || !base.tick_count.is_multiple_of(20) {
         return;
     }
     let kept = m.extra.allay.as_ref().and_then(|st| st.jukebox);
     let stays = kept.is_some_and(|[x, y, z]| {
         let centre = Vec3::new(f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5);
-        centre.distance_squared(m.core.position) < f64::from(JUKEBOX_LISTENER_RADIUS as i32).powi(2)
+        centre.distance_squared(base.position()) < f64::from(JUKEBOX_LISTENER_RADIUS as i32).powi(2)
             && &*w.facts.get(w.world.block(x, y, z)).name == "minecraft:jukebox"
     });
     if !stays {
-        set_dancing(m, false);
+        set_dancing(m, base, synced, false, tags);
         set_jukebox(m, None);
     }
 }
@@ -251,24 +272,27 @@ pub fn register(m: &mut Mob) {
     g.add(6, RandomLookAround::default());
 }
 /// `Entity.blockPosition`.
-fn block_pos(m: &Mob) -> [i32; 3] {
-    [
-        m.core.position.x.floor() as i32,
-        m.core.position.y.floor() as i32,
-        m.core.position.z.floor() as i32,
-    ]
+fn block_pos(base: &EntityBase) -> [i32; 3] {
+    let p = base.position();
+    [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
 }
 /// `Allay.VibrationUser.canReceiveVibration`: not without AI; with no liked
 /// note block any note will do, with one only that block's, while the allay
 /// is within 1024 blocks of it in its dimension (`liked_noteblock_position`).
-pub fn can_receive_vibration(m: &Mob, dimension: &str, pos: [i32; 3]) -> bool {
-    if m.no_ai {
+pub fn can_receive_vibration(
+    m: &Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    dimension: &str,
+    pos: [i32; 3],
+) -> bool {
+    if synced.no_ai() {
         return false;
     }
     let Some(liked_noteblock_position) = m.extra.allay.as_ref().and_then(|st| st.noteblock) else {
         return true;
     };
-    liked_noteblock_position.is_close_enough(dimension, block_pos(m), MAX_NOTEBLOCK_DISTANCE)
+    liked_noteblock_position.is_close_enough(dimension, block_pos(base), MAX_NOTEBLOCK_DISTANCE)
         && liked_noteblock_position.pos == pos
 }
 /// `AllayAi.hearNoteblock`: an allay without a liked note block likes the
@@ -303,11 +327,12 @@ fn receive_vibration(m: &mut Mob, dimension: &'static str, info: Info) {
 /// is the target.
 pub fn noteblock_deposit(
     m: &mut Mob,
+    base: &EntityBase,
     dimension: &str,
     is_note_block: impl Fn([i32; 3]) -> bool,
 ) -> Option<[f64; 3]> {
     let liked = m.extra.allay.as_ref()?.noteblock?;
-    if liked.is_close_enough(dimension, block_pos(m), MAX_NOTEBLOCK_DISTANCE)
+    if liked.is_close_enough(dimension, block_pos(base), MAX_NOTEBLOCK_DISTANCE)
         && is_note_block(liked.pos)
         && m.extra.ints[2] > 0
     {
@@ -325,7 +350,7 @@ pub fn noteblock_deposit(
 /// (`getLikedPlayerPositionTracker`).
 fn deposit(m: &mut Mob, cx: &Cx) -> Option<[f64; 3]> {
     let dimension = dimension(cx.w);
-    if let Some(p) = noteblock_deposit(m, dimension, |p| {
+    if let Some(p) = noteblock_deposit(m, cx.base, dimension, |p| {
         cx.w.block_name(p[0], p[1], p[2]) == "minecraft:note_block"
     }) {
         return Some(p);
@@ -334,7 +359,7 @@ fn deposit(m: &mut Mob, cx: &Cx) -> Option<[f64; 3]> {
         return None;
     }
     let p = cx.w.selected_player().filter(|p| p.alive && !p.spectator)?;
-    (p.position.distance_squared(m.core.position) <= 64.0 * 64.0).then_some([
+    (p.position.distance_squared(cx.base.position()) <= 64.0 * 64.0).then_some([
         p.position.x,
         p.position.y,
         p.position.z,
@@ -356,9 +381,9 @@ impl Goal for Fetch {
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(p) = m.extra.point
-            && (m.ai.nav.is_done() || m.age.is_multiple_of(10))
+            && (m.ai.nav.is_done() || cx.base.tick_count.is_multiple_of(10))
         {
-            m.nav_move_to(cx.w, p, 1.75);
+            m.nav_move_to(cx.base, cx.synced.read(), cx.w, p, 1.75);
         }
     }
 }
@@ -378,9 +403,9 @@ impl Goal for Deliver {
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(p) = deposit(m, cx)
-            && (m.ai.nav.is_done() || m.age.is_multiple_of(10))
+            && (m.ai.nav.is_done() || cx.base.tick_count.is_multiple_of(10))
         {
-            m.nav_move_to(cx.w, p, 2.25);
+            m.nav_move_to(cx.base, cx.synced.read(), cx.w, p, 2.25);
         }
     }
 }
@@ -398,9 +423,8 @@ impl Goal for StayClose {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         m.extra.point.is_none()
             && deposit(m, cx).is_some_and(|p| {
-                let d = (p[0] - m.core.position.x).powi(2)
-                    + (p[1] - m.core.position.y).powi(2)
-                    + (p[2] - m.core.position.z).powi(2);
+                let at = cx.base.position();
+                let d = (p[0] - at.x).powi(2) + (p[1] - at.y).powi(2) + (p[2] - at.z).powi(2);
                 d >= 256.0
             })
     }
@@ -410,7 +434,7 @@ impl Goal for StayClose {
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         m.extra.point.is_none()
             && deposit(m, cx).is_some_and(|p| {
-                let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+                let at = cx.base.position().components();
                 (0..3)
                     .map(|i| (p[i].floor() as i32 - at[i].floor() as i32).abs())
                     .sum::<i32>()
@@ -420,9 +444,9 @@ impl Goal for StayClose {
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(p) = deposit(m, cx)
-            && (m.ai.nav.is_done() || m.age.is_multiple_of(10))
+            && (m.ai.nav.is_done() || cx.base.tick_count.is_multiple_of(10))
         {
-            m.nav_move_to(cx.w, p, 2.25);
+            m.nav_move_to(cx.base, cx.synced.read(), cx.w, p, 2.25);
         }
     }
 }
@@ -432,6 +456,8 @@ impl Goal for StayClose {
 /// `VibrationSystem.Listener.isOccluded`.
 pub fn listen(
     m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
     now: i64,
     event: &'static str,
     pos: [f64; 3],
@@ -440,7 +466,7 @@ pub fn listen(
     dimension: &str,
     occluded: impl Fn([f64; 3], [f64; 3]) -> bool,
 ) {
-    let eye = [m.core.position.x, m.eye_y(), m.core.position.z];
+    let eye = [base.position().x, m.eye_y(base), base.position().z];
     let Some(st) = m.extra.allay.as_ref() else {
         return;
     };
@@ -454,7 +480,7 @@ pub fn listen(
         return;
     }
     if !sculk::valid_vibration(tags, sculk::allay_can_listen(tags, event), event, ctx)
-        || !can_receive_vibration(m, dimension, block(pos).map(|v| v as i32))
+        || !can_receive_vibration(m, base, synced, dimension, block(pos).map(|v| v as i32))
         || occluded(pos, eye)
     {
         return;
@@ -480,7 +506,14 @@ pub fn listen(
 /// the server branch of its `tick` override does: it chooses a vibration, lets
 /// it travel to the eyes at a block a tick (the particle starts there) and
 /// hands it over on arrival.
-pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+pub fn tick(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &MobWorld,
+    tags: &TagGeneration,
+    events: &mut Vec<MobEvent>,
+) {
     let tick = m
         .extra
         .allay
@@ -493,13 +526,13 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if let Some((info, travel)) = tick.started {
         events.push(MobEvent::Vibration {
             from: info.pos,
-            to: [m.core.position.x, m.eye_y(), m.core.position.z],
+            to: [base.position().x, m.eye_y(base), base.position().z],
             ticks: travel,
             // `Allay.VibrationUser`: `new EntityPositionSource(allay,
             // allay.getEyeHeight())`.
             source: PositionSource::Entity {
-                id: m.core.id as i32,
-                y_offset: (m.eye_y() - m.core.position.y) as f32,
+                id: base.id.get() as i32,
+                y_offset: (m.eye_y(base) - base.position().y) as f32,
             },
         });
     }
@@ -507,8 +540,8 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         receive_vibration(m, dimension(w), info);
     }
     // Allay.tick, after the vibration ticker.
-    if super::goals::should_panic(m) {
-        set_dancing(m, false);
+    if super::goals::should_panic(m, base, tags) {
+        set_dancing(m, base, synced, false, tags);
     }
 }
 /// `Allay.travel`: `travelFlying(input, getSpeed())` — the airborne speed is
@@ -516,6 +549,8 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 /// allay never falls under its own travel.
 pub(super) fn travel(
     m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     input: Vec3,
@@ -523,10 +558,18 @@ pub(super) fn travel(
     pause: bool,
 ) -> ControlFlow<super::living::TravelPause> {
     let speed = m.ai.speed;
-    m.travel_flying_speeds(w, level, input, events, 0.02, 0.02, speed, pause)
+    m.travel_flying_speeds(
+        base, synced, w, level, input, events, 0.02, 0.02, speed, pause,
+    )
 }
 /// `Allay.aiStep` / `tick`: pause the Brain's memory clocks, not passive work.
-pub fn ai_step(m: &mut Mob, w: &MobWorld) {
+pub fn ai_step(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    tags: &TagGeneration,
+) {
     if !m.ai.ai_paused {
         tick_liked_player(m);
         // `AllayAi.initCoreActivity`: both cooldowns are Brain behaviours.
@@ -537,8 +580,8 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld) {
         // value reaches zero for one tick before that stop.
         set_pickup_cooldown(m, pickup_cooldown(m).filter(|t| *t > 0).map(|t| t - 1));
     }
-    passive_heal(m, w.loop_context, w.side);
-    stop_dancing_away(m, w);
+    passive_heal(m, base, synced, w.loop_context, w.side);
+    stop_dancing_away(m, base, synced.read(), w, tags);
     update_duplication_cooldown(m);
     animate(m);
 }
@@ -581,11 +624,13 @@ pub fn forget_liked_player(m: &mut Mob) {
 /// `Allay.aiStep`: server-side healing runs independently of the AI gate.
 pub fn passive_heal(
     m: &mut Mob,
+    base: &EntityBase,
+    synced: &mut MobSyncedWork,
     context: &sunrise_world::native_load_context::LoopContext,
     side: &dyn crate::motion::SideLevel,
 ) {
-    if m.alive() && m.age.is_multiple_of(10) {
-        m.heal(context, &|| side.hit_reads(), 1.0);
+    if synced.alive() && base.tick_count.is_multiple_of(10) {
+        m.heal(base, synced, context, &|| side.hit_reads(), 1.0);
     }
 }
 /// `Allay.updateDuplicationCooldown`: the server decrements positive counters,
@@ -615,26 +660,26 @@ pub fn animate(m: &mut Mob) {
 pub fn anim(m: &Mob, s: &AnimState, p: &mut Poses) {
     use std::f32::consts::PI;
     let (speed, pos) = (s.speed, s.pos);
-    let flap_speed = (s.age * 20.0).to_radians() + pos;
+    let flap_speed = s.age * 20.0 * DEG_TO_RAD + pos;
     let flap = flap_speed.mcos() * PI * 0.15 + speed;
-    let idle_bob = (s.age * 9.0).to_radians();
+    let idle_bob = s.age * 9.0 * DEG_TO_RAD;
     let flying = (speed / 0.3).min(1.0);
     let idle = 1.0 - flying;
     let hold = m.anim.lerp(HOLD, s.partial) / 5.0;
     if m.extra.flag {
-        let dance = (s.age * 8.0).to_radians() + speed;
-        let freq = dance.mcos() * 16f32.to_radians();
+        let dance = s.age * 8.0 * DEG_TO_RAD + speed;
+        let freq = dance.mcos() * (16f32 * DEG_TO_RAD);
         let spin = m.anim.lerp(SPIN, s.partial) / 15.0;
         let spinning = (m.extra.ints[4] as f32 % 55.0) < 15.0;
         if spinning {
             p.yrot("root", PI * 4.0 * spin);
         }
         p.zrot("root", freq * (1.0 - spin));
-        p.yrot("head", dance.mcos() * 30f32.to_radians() * (1.0 - spin));
-        p.zrot("head", dance.mcos() * 14f32.to_radians() * (1.0 - spin));
+        p.yrot("head", dance.mcos() * (30f32 * DEG_TO_RAD) * (1.0 - spin));
+        p.zrot("head", dance.mcos() * (14f32 * DEG_TO_RAD) * (1.0 - spin));
     } else {
-        p.xrot("head", s.x_rot.to_radians());
-        p.yrot("head", s.y_rot.to_radians());
+        p.xrot("head", s.x_rot * DEG_TO_RAD);
+        p.yrot("head", s.y_rot * DEG_TO_RAD);
     }
     p.xrot("right_wing", 0.436_332_32 * (1.0 - flying));
     p.yrot("right_wing", -PI / 4.0 + flap);
@@ -643,7 +688,7 @@ pub fn anim(m: &Mob, s: &AnimState, p: &mut Poses) {
     p.xrot("body", flying * PI / 4.0);
     let arm_x = hold * (-PI / 3.0 + (-1.134_464 + PI / 3.0) * flying);
     // `(float) Math.cos`: the exact function, not `Mth.cos`.
-    p.get("root")[1] += (f64::from(idle_bob).cos() as f32) * 0.25 * idle;
+    p.get("root")[1] += (sunrise_core::jmath::cos(f64::from(idle_bob)) as f32) * 0.25 * idle;
     p.xrot("right_arm", arm_x);
     p.xrot("left_arm", arm_x);
     let arm_bob = idle * (1.0 - hold);
@@ -663,7 +708,7 @@ mod allay_parity_tests {
 
     #[test]
     fn pocket_merges_and_splits_full_stacks_without_changing_the_filter() {
-        let mut m = Mob::new(1, super::super::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+        let mut m = Mob::new(super::super::sensor_scan_tests::kind(), 0.0);
         register(&mut m);
         let filter = potion("minecraft:healing");
         m.extra.set_main_hand_stack(Some(filter.clone()));
@@ -729,55 +774,113 @@ mod allay_parity_tests {
 
     #[test]
     fn a_no_ai_allay_does_not_dance_to_a_playing_jukebox() {
+        let tags = sunrise_entity_data::damage::test_generation(&[]);
         let mut mob = test_allay();
-        mob.no_ai = true;
-        set_jukebox_playing(&mut mob, [0, 64, 0], true);
+        mob.synced.set_no_ai(true);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [0, 64, 0],
+            true,
+            &tags,
+        );
         assert!(!mob.extra.flag, "NoAI");
-        mob.no_ai = false;
-        set_jukebox_playing(&mut mob, [0, 64, 0], true);
+        mob.synced.set_no_ai(false);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [0, 64, 0],
+            true,
+            &tags,
+        );
         assert!(mob.extra.flag, "AI");
         // A burning allay panics: it does not start dancing.
         let mut burning = test_allay();
-        burning.fire_ticks = 20;
-        set_jukebox_playing(&mut burning, [0, 64, 0], true);
+        burning.base.fire_ticks = 20;
+        set_jukebox_playing(
+            &mut burning.mob,
+            &burning.base,
+            burning.synced.read(),
+            [0, 64, 0],
+            true,
+            &tags,
+        );
         assert!(!burning.extra.flag);
     }
 
-    fn test_allay() -> Mob {
+    fn test_allay() -> crate::mobs::TestMob {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
         let kind_mut = std::sync::Arc::make_mut(&mut kind);
         kind_mut.species = crate::mobs::Species::Allay;
         kind_mut.id = "minecraft:allay".into();
-        Mob::new(37, kind, Vec3::new(0.5, 64.0, 0.5), 0.0)
+        crate::mobs::TestMob::new(37, kind, Vec3::new(0.5, 64.0, 0.5), 0.0)
     }
 
     // Added after the baseline: the kept jukebox and the listener's reach.
     #[test]
     fn only_the_kept_jukebox_stops_the_dance() {
+        let tags = sunrise_entity_data::damage::test_generation(&[]);
         let mut mob = test_allay();
-        set_jukebox_playing(&mut mob, [3, 64, 0], true);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [3, 64, 0],
+            true,
+            &tags,
+        );
         // Another jukebox plays: the first one stays the dance's.
-        set_jukebox_playing(&mut mob, [-4, 64, 0], true);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [-4, 64, 0],
+            true,
+            &tags,
+        );
         assert_eq!(mob.extra.allay.as_ref().unwrap().jukebox, Some([3, 64, 0]));
-        set_jukebox_playing(&mut mob, [-4, 64, 0], false);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [-4, 64, 0],
+            false,
+            &tags,
+        );
         assert!(mob.extra.flag, "a stop elsewhere does not end it");
-        set_jukebox_playing(&mut mob, [3, 64, 0], false);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [3, 64, 0],
+            false,
+            &tags,
+        );
         assert!(!mob.extra.flag);
         assert_eq!(mob.extra.allay.as_ref().unwrap().jukebox, None);
         // With none kept, any stop ends a dance.
         mob.extra.flag = true;
-        set_jukebox_playing(&mut mob, [9, 64, 9], false);
+        set_jukebox_playing(
+            &mut mob.mob,
+            &mob.base,
+            mob.synced.read(),
+            [9, 64, 9],
+            false,
+            &tags,
+        );
         assert!(!mob.extra.flag);
     }
 
     #[test]
     fn the_jukebox_listener_hears_ten_blocks_from_the_eye_block() {
         let mob = test_allay();
-        let eye = mob.eye_y().floor();
+        let eye = mob.eye_y(&mob.base).floor();
         // Block distance squared from the eye's block: 100 is heard, 101 not.
-        assert!(hears_jukebox(&mob, [10.5, eye, 0.5]));
-        assert!(!hears_jukebox(&mob, [10.5, eye + 1.0, 0.5]));
-        assert!(hears_jukebox(&mob, [6.5, eye + 8.0, 0.5]));
+        assert!(hears_jukebox(&mob, &mob.base, [10.5, eye, 0.5]));
+        assert!(!hears_jukebox(&mob, &mob.base, [10.5, eye + 1.0, 0.5]));
+        assert!(hears_jukebox(&mob, &mob.base, [6.5, eye + 8.0, 0.5]));
     }
 
     #[test]

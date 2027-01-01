@@ -34,7 +34,7 @@ impl Drop for Fixture {
 #[test]
 fn matching_shapeless_default_priority_and_replace_empty() {
     let root = Fixture::new("shapeless");
-    let items = Items::for_tests(HashMap::new());
+    let items = Items::for_tests(std::collections::HashMap::new());
     let mut files = vec![];
     for (id, output) in [("a", "minecraft:stick"), ("b", "minecraft:diamond")] {
         files.push((

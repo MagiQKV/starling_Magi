@@ -248,6 +248,36 @@ impl OreFeature {
         &self,
         world: &mut W,
         random: &mut impl RandomSource,
+        ends: [f64; 4],
+        ys: [f64; 2],
+        start: [i32; 3],
+        size_xz: i32,
+        size_y: i32,
+    ) -> Result<bool, FeatureExecutionError<W::Error>> {
+        let mut scratch = world.take_ore_scratch().unwrap_or_default();
+        let placed = self.place_blob(
+            world,
+            random,
+            &mut scratch,
+            ends,
+            ys,
+            start,
+            size_xz,
+            size_y,
+        );
+        world.put_ore_scratch(scratch);
+        placed
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn place_blob<W: FeatureWorld + PlacementContext>(
+        &self,
+        world: &mut W,
+        random: &mut impl RandomSource,
+        OreScratch {
+            data,
+            tested,
+            squares,
+        }: &mut OreScratch,
         [x0, x1, z0, z1]: [f64; 4],
         [y0, y1]: [f64; 2],
         [x_start, y_start, z_start]: [i32; 3],
@@ -255,7 +285,8 @@ impl OreFeature {
         size_y: i32,
     ) -> Result<bool, FeatureExecutionError<W::Error>> {
         let size = self.size as usize;
-        let mut data = vec![[0f64; 4]; size];
+        data.clear();
+        data.resize(size, [0f64; 4]);
         for (i, entry) in data.iter_mut().enumerate() {
             let step = i as f32 / self.size as f32;
             let step64 = f64::from(step);
@@ -289,11 +320,11 @@ impl OreFeature {
             }
         }
         let tested_len = (size_xz as usize) * (size_y as usize) * (size_xz as usize);
-        let mut tested = vec![0u64; tested_len.div_ceil(64)];
+        tested.clear();
+        tested.resize(tested_len.div_ceil(64), 0);
         let mut placed = 0;
         let mut matches = TargetMemo::default();
-        let mut squares = SphereSquares::default();
-        for sphere in data {
+        for &sphere in data.iter() {
             if sphere[3] < 0.0 {
                 continue;
             }
@@ -389,6 +420,27 @@ impl OreFeature {
             })?;
         }
         Ok(placed > 0)
+    }
+}
+/// The buffers `OreFeature` placement refills on every use, kept by a [`FeatureWorld`] between placements.
+#[derive(Default)]
+pub struct OreScratch {
+    data: Vec<[f64; 4]>,
+    tested: Vec<u64>,
+    squares: SphereSquares,
+}
+impl OreScratch {
+    /// Empties the buffers, keeping their capacity.
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.tested.clear();
+        for axis in &mut self.squares.axes {
+            axis.clear();
+        }
+    }
+    /// Frees the buffers' memory.
+    pub fn release(&mut self) {
+        *self = Self::default();
     }
 }
 /// The cells OreFeature.doPlace tests for one sphere `[x, y, z, r]` of a
@@ -504,7 +556,148 @@ fn skip_air_check(random: &mut impl RandomSource, discard: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::SphereSquares;
+    use super::*;
+    use crate::{registry::BlockRegistry, worldgen::anchor::WorldGenerationContext};
+    use std::collections::{BTreeMap, BTreeSet};
+    use sunrise_core::{nbt::Tag, random::LegacyRandom};
+
+    /// Stone up to y 20 with scattered cave air, air above; logs every section write in order.
+    struct OreWorld {
+        written: BTreeMap<[i32; 3], BlockStateId>,
+        log: Vec<([i32; 3], BlockStateId)>,
+        scratch: Option<OreScratch>,
+    }
+    impl OreWorld {
+        fn state(&self, [x, y, z]: [i32; 3]) -> BlockStateId {
+            if let Some(&state) = self.written.get(&[x, y, z]) {
+                return state;
+            }
+            let hole = (x.wrapping_mul(73) ^ y.wrapping_mul(19) ^ z.wrapping_mul(41)).rem_euclid(9);
+            BlockStateId(u32::from(y <= 20 && hole != 0))
+        }
+    }
+    impl FeatureWorld for OreWorld {
+        type Error = ();
+        fn block(&mut self, p: [i32; 3]) -> Result<BlockStateId, ()> {
+            Ok(self.state(p))
+        }
+        fn set_block(&mut self, p: [i32; 3], state: BlockStateId, _: i32) -> Result<bool, ()> {
+            self.written.insert(p, state);
+            Ok(true)
+        }
+        fn take_ore_scratch(&mut self) -> Option<OreScratch> {
+            self.scratch.take()
+        }
+        fn put_ore_scratch(&mut self, scratch: OreScratch) {
+            assert!(self.scratch.is_none());
+            self.scratch = Some(scratch);
+        }
+    }
+    impl PlacementContext for OreWorld {
+        fn generation(&self) -> WorldGenerationContext {
+            WorldGenerationContext::new(-64, 384, 63)
+        }
+        fn min_y(&mut self) -> Result<i32, PlacementQueryError> {
+            Ok(-64)
+        }
+        fn max_y(&mut self) -> Result<i32, PlacementQueryError> {
+            Ok(319)
+        }
+        fn height(&mut self, _: HeightmapType, _: i32, _: i32) -> Result<i32, PlacementQueryError> {
+            Ok(64)
+        }
+        fn block_state(&mut self, p: [i32; 3]) -> Result<BlockStateId, PlacementQueryError> {
+            Ok(self.state(p))
+        }
+        fn set_section_block(
+            &mut self,
+            p: [i32; 3],
+            state: BlockStateId,
+        ) -> Result<(), PlacementQueryError> {
+            self.written.insert(p, state);
+            self.log.push((p, state));
+            Ok(())
+        }
+    }
+
+    /// Placements through one reused scratch, first filled with junk, write what fresh buffers write.
+    #[test]
+    fn reused_ore_scratch_places_as_fresh_buffers_do() {
+        let state = |id: &str| Tag::compound([("id", Tag::String(id.into()))]);
+        let names = [
+            "minecraft:air",
+            "minecraft:stone",
+            "minecraft:dirt",
+            "minecraft:cave_air",
+            "minecraft:void_air",
+        ];
+        let registry = BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(crate::DATA_VERSION)),
+            (
+                "states",
+                Tag::List(names.iter().map(|&n| state(n)).collect()),
+            ),
+            (
+                "defaults",
+                Tag::compound(
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (*n, Tag::Int(i as i32))),
+                ),
+            ),
+        ]))
+        .unwrap();
+        let bindings = FeatureBlockBindings::new(&registry, BTreeSet::new()).unwrap();
+        let ores: Vec<OreFeature> = [(4, "0.0"), (20, "0.5"), (64, "1.0"), (9, "0.25")]
+            .into_iter()
+            .map(|(size, discard)| {
+                let json = format!(
+                    r#"{{"type":"minecraft:ore","size":{size},"discard_chance_on_air_exposure":{discard},"targets":[{{"target":{{"predicate_type":"minecraft:random_block_match","block":"minecraft:stone","probability":0.8}},"state":{{"id":"minecraft:dirt"}}}}]}}"#
+                );
+                OreFeature::from_json(&json, &bindings).unwrap()
+            })
+            .collect();
+        let junk = OreScratch {
+            data: vec![[9.0; 4]; 300],
+            tested: vec![u64::MAX; 5000],
+            squares: SphereSquares {
+                axes: [vec![0.0; 7], vec![0.25; 3], vec![-1.0; 11]],
+            },
+        };
+        let world = |scratch| OreWorld {
+            written: BTreeMap::new(),
+            log: Vec::new(),
+            scratch,
+        };
+        let mut reused = world(Some(junk));
+        let mut fresh = world(None);
+        let (mut a, mut b) = (LegacyRandom::new(42), LegacyRandom::new(42));
+        let mut placed = 0;
+        for i in 0..400 {
+            let ore = &ores[i % ores.len()];
+            let origin = [
+                i as i32 * 5 % 97 - 48,
+                i as i32 * 7 % 80 - 60,
+                i as i32 * 3 % 61 - 30,
+            ];
+            let got = ore.place(&mut reused, &mut a, origin).unwrap();
+            assert_eq!(got, ore.place(&mut fresh, &mut b, origin).unwrap(), "{i}");
+            assert!(reused.scratch.is_some());
+            // Dropping what the fresh world got back makes its next placement start from empty buffers.
+            fresh.scratch = None;
+            placed += usize::from(got);
+        }
+        assert!(placed > 50, "only {placed} placements wrote");
+        assert_eq!(reused.log, fresh.log);
+        assert_eq!(a.next_long(), b.next_long());
+        let mut scratch = reused.scratch.take().unwrap();
+        scratch.clear();
+        assert!(scratch.data.is_empty() && scratch.tested.is_empty());
+        assert!(scratch.data.capacity() > 0);
+        scratch.release();
+        assert_eq!(scratch.tested.capacity(), 0);
+    }
 
     /// OreFeature.doPlace's loops over one sphere's whole box, as vanilla
     /// writes them: the cells it goes on to test.

@@ -17,11 +17,12 @@ impl ClientGame<'_> {
 
     pub(in crate::game) fn player_request_recipe_book_settings(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         player: PlayerRef,
         book: &RecipeBookTypeKey,
         settings: RecipeBookSettings,
     ) -> bool {
         self.native_local_status(player).is_some()
-            && self.request_custom_book_settings(book, settings)
+            && self.request_custom_book_settings(lp, book, settings)
     }
 }

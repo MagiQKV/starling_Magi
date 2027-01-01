@@ -29,29 +29,31 @@ impl LevelBorderMut<'_> {
 }
 
 impl ServerGame<'_> {
-    pub(in crate::game) fn border_mut(
-        &mut self,
+    pub(in crate::game) fn border_mut<'a>(
+        &'a mut self,
+        lp: &'a mut crate::game::server_side::ServerTurn,
         target: BorderTarget,
-    ) -> Result<LevelBorderMut<'_>> {
+    ) -> Result<LevelBorderMut<'a>> {
         let (dimension, border) = match target {
-            BorderTarget::InPlace => (self.common.dim.id(), &mut self.common.border),
+            BorderTarget::InPlace => (lp.common.lv.dim().id(), &mut lp.common.lv.border),
             BorderTarget::Handle(level) => {
                 if !self.is_logical_server() {
                     return Err("not on the logical server".into());
                 }
-                if !self.server_level_handle_current(level) {
+                if !self.server_level_handle_current(lp, level) {
                     return Err("stale level handle".into());
                 }
                 let dimension = level.dimension_id();
-                let border = if dimension == self.common.dim.id() {
-                    &mut self.common.border
+                let border = if dimension == lp.common.lv.dim().id() {
+                    &mut lp.common.lv.border
                 } else {
                     &mut self
                         .server
                         .levels
                         .0
-                        .parked_mut_of(dimension)
+                        .home_mut_of(dimension)
                         .ok_or("level is not resident")?
+                        .common
                         .border
                 };
                 (dimension, border)
@@ -64,14 +66,18 @@ impl ServerGame<'_> {
         })
     }
 
-    fn border_level_ref(&self, target: BorderTarget) -> Option<LevelRef> {
+    fn border_level_ref(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        target: BorderTarget,
+    ) -> Option<LevelRef> {
         match target {
             BorderTarget::Handle(level) => Some(level),
             BorderTarget::InPlace if self.is_logical_server() => self
                 .common
                 .native_lifecycle
                 .epoch()
-                .map(|epoch| self.level_ref(epoch, self.common.dim.key())),
+                .map(|epoch| self.level_ref(epoch, lp.common.lv.dim().key())),
             BorderTarget::InPlace => None,
         }
     }
@@ -79,15 +85,16 @@ impl ServerGame<'_> {
     /// `WorldBorder.setCenter`: notify even if the centre did not move.
     pub(in crate::game) fn set_border_center(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         target: BorderTarget,
         center: [f64; 2],
     ) -> Result<()> {
-        let border = self.border_mut(target)?;
+        let border = self.border_mut(lp, target)?;
         border.border.set_center(center)?;
         let [x, z] = border.border.center();
         border.broadcast(&C::SetBorderCenter(play::SetBorderCenter { x, z }));
-        if let Some(level) = self.border_level_ref(target) {
-            self.native_world_border_center_changed(level);
+        if let Some(level) = self.border_level_ref(lp, target) {
+            self.native_world_border_center_changed(lp, level);
         }
         Ok(())
     }
@@ -95,11 +102,12 @@ impl ServerGame<'_> {
     /// `WorldBorder.setSize` / `lerpSizeBetween`: read the packet back from the new extent.
     pub(in crate::game) fn set_border_size(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         target: BorderTarget,
         size: f64,
         ticks: i64,
     ) -> Result<()> {
-        let border = self.border_mut(target)?;
+        let border = self.border_mut(lp, target)?;
         let lerp_ticks = if ticks > 0 {
             border
                 .border
@@ -117,8 +125,8 @@ impl ServerGame<'_> {
             }));
             None
         };
-        if let Some(level) = self.border_level_ref(target) {
-            self.native_world_border_bounds_changed(level, lerp_ticks);
+        if let Some(level) = self.border_level_ref(lp, target) {
+            self.native_world_border_bounds_changed(lp, level, lerp_ticks);
         }
         Ok(())
     }
@@ -153,11 +161,15 @@ impl ServerGame<'_> {
     }
 
     /// Notify listeners when a moving border reaches its target.
-    pub(in crate::game) fn tick_worldborder(&mut self, dim: Dim) {
-        let border = if dim == self.common.dim {
-            &mut self.common.border
-        } else if let Some(parked) = self.server.levels.0.parked_mut(dim) {
-            &mut parked.border
+    pub(in crate::game) fn tick_worldborder(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) {
+        let border = if dim == lp.common.lv.dim() {
+            &mut lp.common.lv.border
+        } else if let Some(home) = self.server.levels.0.home_mut(dim) {
+            &mut home.common.border
         } else {
             return;
         };
@@ -170,12 +182,12 @@ impl ServerGame<'_> {
             && let Some(epoch) = self.common.native_lifecycle.epoch()
         {
             let level = self.level_ref(epoch, dim.key());
-            self.native_world_border_bounds_change_finish(level);
+            self.native_world_border_bounds_change_finish(lp, level);
         }
     }
     /// Apply border damage to the active player body.
-    pub(in crate::game) fn border_damage(&mut self) {
-        let Some((px, pz, half)) = self.common.player.as_ref().map(|p| {
+    pub(in crate::game) fn border_damage(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        let Some((px, pz, half)) = lp.common.pl.player.as_ref().map(|p| {
             (
                 p.position.x,
                 p.position.z,
@@ -184,20 +196,20 @@ impl ServerGame<'_> {
         }) else {
             return;
         };
-        let inside = self.common.border.contains(px - half, pz - half)
-            && self.common.border.contains(px + half, pz + half);
+        let inside = lp.common.lv.border.contains(px - half, pz - half)
+            && lp.common.lv.border.contains(px + half, pz + half);
         if inside {
             return;
         }
-        let dist = self.common.border.distance(px, pz) + self.common.border.safe_zone;
+        let dist = lp.common.lv.border.distance(px, pz) + lp.common.lv.border.safe_zone;
         if dist < 0.0
-            && self.common.border.damage_per_block > 0.0
+            && lp.common.lv.border.damage_per_block > 0.0
             && self.common.ticks.is_multiple_of(10)
         {
-            let amount = (-dist * self.common.border.damage_per_block)
+            let amount = (-dist * lp.common.lv.border.damage_per_block)
                 .floor()
                 .max(1.0) as f32;
-            self.hurt_player_by("minecraft:outside_border", amount);
+            self.hurt_player_by(lp, "minecraft:outside_border", amount);
         }
     }
 }

@@ -31,54 +31,71 @@ fn a_pour_is_heard_by_bucket_empty_alone_and_a_pickup_by_fill_bucket_alone() {
     let mods: Mods = vec![ModEntry::new("heard", Box::new(heard.clone()))].into();
     mod_platform::testing::with_mods(mods, || {
         crate::game::native_entity_refs::tests::with_game(|game| {
-            crate::game::native_item_places::tests::open_to_lan(game);
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
-            let state = |name: &str| registry.default_state(name).unwrap();
-            let (stone, water) = (state("minecraft:stone"), state("minecraft:water"));
-            game.world.set(6, 63, 5, stone).unwrap();
-            game.server.lan.as_mut().unwrap().hub.guests.push(guest(1));
-            game.as_guest(1, |game| {
-                game.creative = false;
-                // A water bucket on the stone's top pours into the air above it.
-                let full = ItemStack::new("minecraft:water_bucket", 1);
-                *game.held_mut() = Some(full.clone());
-                game.server.forced_hit = Some(Hit {
-                    pos: [6, 63, 5],
-                    face: [0, 1, 0],
-                    point: [6.5, 64.0, 5.5],
-                    inside: false,
-                });
-                let poured = game.use_tool(&full, true).unwrap();
-                assert!(matches!(
-                    poured,
-                    sunrise_sim::first_person_sim::UseResult::Success { .. }
-                ));
-                assert_eq!(game.world.block(6, 64, 5), water);
-                assert_eq!(*heard.0.lock().unwrap(), ["bucket_empty"]);
-                heard.0.lock().unwrap().clear();
+            game.with_turn(|game, lp| {
+                crate::game::native_item_places::tests::open_to_lan(game, lp);
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                let state = |name: &str| registry.default_state(name).unwrap();
+                let (stone, water) = (state("minecraft:stone"), state("minecraft:water"));
+                lp.common.lv.world.set(6, 63, 5, stone).unwrap();
+                let mut guest = guest(1);
+                guest.player = sunrise_sim::lan::PlayerSlab::allocate(
+                    &mut game.server.players,
+                    sunrise_sim::lan::ActorIdentity {
+                        conn: guest.conn,
+                        uuid: guest.uuid,
+                        entity_id: guest.entity_id,
+                        fake: guest.is_fake(),
+                        name: guest.name.as_str().into(),
+                    },
+                )
+                .unwrap();
+                let lan = game.server.lan.as_mut().unwrap();
+                lan.hub.guests.push(guest, &mut game.server.players);
+                game.as_player(lp, 1, |game, lp| {
+                    lp.common.pl.creative = false;
+                    // A water bucket on the stone's top pours into the air above it.
+                    let full = ItemStack::new("minecraft:water_bucket", 1);
+                    *game.held_mut(&mut lp.common) = Some(full.clone());
+                    game.server.forced_hit = Some(Hit {
+                        pos: [6, 63, 5],
+                        face: [0, 1, 0],
+                        point: [6.5, 64.0, 5.5],
+                        inside: false,
+                    });
+                    let poured = game.use_tool(lp, &full, true).unwrap();
+                    assert!(matches!(
+                        poured,
+                        sunrise_sim::first_person_sim::UseResult::Success { .. }
+                    ));
+                    assert_eq!(lp.common.lv.world.block(6, 64, 5), water);
+                    assert_eq!(*heard.0.lock().unwrap(), ["bucket_empty"]);
+                    heard.0.lock().unwrap().clear();
 
-                // The empty bucket it leaves picks the source back up.
-                let empty = ItemStack::new("minecraft:bucket", 1);
-                assert_eq!(game.held(), Some(&empty));
-                game.server.forced_hit = Some(Hit {
-                    pos: [6, 64, 5],
-                    face: [0, 1, 0],
-                    point: [6.5, 65.0, 5.5],
-                    inside: false,
-                });
-                let picked = game.use_tool(&empty, true).unwrap();
-                game.server.forced_hit = None;
-                assert!(matches!(
-                    picked,
-                    sunrise_sim::first_person_sim::UseResult::Success { .. }
-                ));
-                assert_eq!(game.world.block(6, 64, 5), state("minecraft:air"));
-                assert_eq!(*heard.0.lock().unwrap(), ["fill_bucket"]);
-            })
-            .unwrap();
+                    // The empty bucket it leaves picks the source back up.
+                    let empty = ItemStack::new("minecraft:bucket", 1);
+                    assert_eq!(game.held(&lp.common), Some(&empty));
+                    game.server.forced_hit = Some(Hit {
+                        pos: [6, 64, 5],
+                        face: [0, 1, 0],
+                        point: [6.5, 65.0, 5.5],
+                        inside: false,
+                    });
+                    let picked = game.use_tool(lp, &empty, true).unwrap();
+                    game.server.forced_hit = None;
+                    assert!(matches!(
+                        picked,
+                        sunrise_sim::first_person_sim::UseResult::Success { .. }
+                    ));
+                    assert_eq!(lp.common.lv.world.block(6, 64, 5), state("minecraft:air"));
+                    assert_eq!(*heard.0.lock().unwrap(), ["fill_bucket"]);
+                })
+                .unwrap();
+            });
         });
     });
 }

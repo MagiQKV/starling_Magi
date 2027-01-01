@@ -88,7 +88,10 @@ mod tests {
     /// The bucket's sound and game event at the centre of the tank, the player its event's source.
     fn assert_effects(host: &FakeHost, sound: &str, event: &str) {
         let at = [0.5, 64.5, 0.5];
-        let source = host.player(PLAYER).map(|player| player.entity());
+        let source = host
+            .player(PLAYER)
+            .and_then(|player| crate::prelude::EntitiesBackend::player_body(host, player))
+            .map(|body| body.entity());
         assert_eq!(host.sounds.len(), 1);
         let heard = &host.sounds[0];
         assert_eq!(heard.sound, sound);

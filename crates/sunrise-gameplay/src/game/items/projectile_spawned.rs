@@ -3,12 +3,10 @@
 //! made from, then of an arrow's weapon, run on it
 //! (`EnchantmentHelper.onProjectileSpawned`). One path for every spawn site:
 //! bows, crossbows, thrown items, dispensers, mobs and the mod host.
-use super::enchant_effects::{EntityEffectUse, look_impulse};
+use super::enchant_effects::EntityEffectUse;
 use serde_json::Value;
-use sunrise_items::{
-    enchant::{EffectContext, level_value},
-    items::ItemStack,
-};
+use sunrise_core::geometry::Vec3;
+use sunrise_items::{enchant::EffectContext, items::ItemStack};
 use sunrise_sim::{mobs::Who, projectiles::Projectile};
 use sunrise_world::worldgen::value_provider::FloatProvider;
 
@@ -82,9 +80,16 @@ impl crate::game::ServerGame<'_> {
     /// to the level, then runs `applyOnProjectileSpawned` with `stack`, the
     /// item it was made from (the held or dispensed stack, an arrow's ammo).
     /// The projectile's id.
-    pub fn spawn_projectile(&mut self, projectile: Projectile, stack: &ItemStack) -> Option<u32> {
-        let id = self.add_fresh_projectile(projectile)?;
-        self.apply_on_projectile_spawned(id, stack);
+    pub fn spawn_projectile(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        projectile: Projectile,
+        velocity: Vec3,
+        own: sunrise_sim::save::Constructed,
+        stack: &ItemStack,
+    ) -> Option<u32> {
+        let id = self.add_fresh_projectile(lp, projectile, velocity, own)?;
+        self.apply_on_projectile_spawned(lp, id, stack);
         Some(id)
     }
 
@@ -92,11 +97,17 @@ impl crate::game::ServerGame<'_> {
     /// ammo, the mobs' other projectiles from fresh stacks with no
     /// enchantments. `Projectile.tick` posts on the first tick, through the
     /// shared arrow-state continuation for ordinary arrows and tridents.
-    pub fn spawn_mob_projectile(&mut self, projectile: Projectile) {
+    pub fn spawn_mob_projectile(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        projectile: Projectile,
+        velocity: Vec3,
+        own: sunrise_sim::save::Constructed,
+    ) {
         let ammo = projectile.arrow.as_ref().map(|a| a.pickup_item.clone());
-        let id = self.add_fresh_projectile(projectile);
+        let id = self.add_fresh_projectile(lp, projectile, velocity, own);
         if let (Some(id), Some(ammo)) = (id, ammo) {
-            self.apply_on_projectile_spawned(id, &ammo);
+            self.apply_on_projectile_spawned(lp, id, &ammo);
         }
     }
 
@@ -106,18 +117,19 @@ impl crate::game::ServerGame<'_> {
     /// that is another item than `stack`.
     pub(in crate::game::server_side) fn apply_on_projectile_spawned(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         stack: &ItemStack,
     ) {
-        self.on_projectile_spawned(id, stack);
+        self.on_projectile_spawned(lp, id, stack);
         let weapon = self
-            .spawned_projectile(id)
+            .spawned_projectile(lp, id)
             .and_then(|p| p.arrow.as_ref())
             .and_then(|a| a.fired_from_weapon.as_ref())
             .filter(|w| w.count > 0 && &*w.item != "minecraft:air" && w.item != stack.item)
             .cloned();
         if let Some(weapon) = weapon {
-            self.on_projectile_spawned(id, &weapon);
+            self.on_projectile_spawned(lp, id, &weapon);
         }
     }
 
@@ -163,6 +175,7 @@ impl crate::game::ServerGame<'_> {
     /// effect draws from the projectile's own random.
     pub(in crate::game::server_side) fn on_projectile_spawned(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         stack: &ItemStack,
     ) {
@@ -189,27 +202,40 @@ impl crate::game::ServerGame<'_> {
                     );
                     continue;
                 }
-                let Some(projectile) = self.spawned_projectile(id) else {
+                let Some(projectile) = self.spawned_projectile(lp, id) else {
                     return;
                 };
                 let kind = projectile.entity_type();
-                let position = projectile.core.position.components();
+                let Some(position) = self
+                    .projectile_key_by_id(lp, id)
+                    .and_then(|key| lp.common.lv.store.base(key))
+                    .map(|base| base.position().components())
+                else {
+                    return;
+                };
                 let holder = match projectile.owner {
                     Some(Who::Mob(id)) => Some(id),
                     Some(Who::Player) => self
-                        .player_entity_id_by_connection(projectile.guest)
+                        .player_entity_id_by_connection(lp, projectile.guest)
                         .map(|id| id as u32),
                     None => None,
                 };
+                let clocks = self.common.ui.clocks.loot_values();
                 let ctx = EffectContext {
                     this: Some(kind),
                     items: Some(server_world_items!(self)),
+                    clocks: Some(&clocks),
                     ..Default::default()
                 };
-                if conditional
-                    .get("requirements")
-                    .is_none_or(|r| table.condition(r, level, &ctx, &mut self.common.world.random))
-                {
+                if conditional.get("requirements").is_none_or(|r| {
+                    match table.condition(r, level, &ctx, lp.common.lv.world.random.get_mut()) {
+                        Ok(held) => held,
+                        Err(error) => {
+                            log::warn!("projectile enchantment condition refused: {error}");
+                            false
+                        }
+                    }
+                }) {
                     if let Some(bound) = bound {
                         let invocation = EntityEffectUse {
                             stack,
@@ -220,29 +246,36 @@ impl crate::game::ServerGame<'_> {
                             position: Some(position),
                             attack: None,
                         };
-                        self.apply_bound_entity_effect(bound, &invocation, &mut |game, effect| {
-                            game.apply_spawned_effect(id, effect, level)
-                        });
+                        self.apply_bound_entity_effect(
+                            lp,
+                            bound,
+                            &invocation,
+                            &mut |game, lp, effect| {
+                                game.apply_spawned_effect(lp, id, effect, level)
+                            },
+                        );
                     } else {
-                        self.apply_spawned_effect(id, &conditional["effect"], level);
+                        self.apply_spawned_effect(lp, id, &conditional["effect"], level);
                     }
                 }
             }
         }
     }
 
-    pub(in crate::game::server_side) fn spawned_projectile(&self, id: u32) -> Option<&Projectile> {
-        self.common
-            .entities
-            .projectiles
-            .iter()
-            .find(|p| p.core.id == id)
+    pub(in crate::game::server_side) fn spawned_projectile<'a>(
+        &self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<&'a Projectile> {
+        let key = self.projectile_key_by_id(lp, id)?;
+        lp.common.lv.bodies.projectiles.get(key)
     }
 
     /// `EnchantmentEntityEffect.apply` on the new projectile `id`, at its
     /// position.
     pub(in crate::game::server_side) fn apply_spawned_effect(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         effect: &Value,
         level: u32,
@@ -252,55 +285,71 @@ impl crate::game::ServerGame<'_> {
         };
         if let SpawnedEffect::AllOf = kind {
             for e in effect["effects"].as_array().into_iter().flatten() {
-                self.apply_spawned_effect(id, e, level);
+                self.apply_spawned_effect(lp, id, e, level);
             }
             return;
         }
-        let Some(index) = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .position(|p| p.core.id == id)
-        else {
+        let Some(key) = self.projectile_key_by_id(lp, id) else {
             return;
         };
-        let sound = self
-            .common
-            .entities
-            .projectiles
-            .update(index, |p| match kind {
-                SpawnedEffect::Ignite => {
-                    p.ignite_for_seconds(level_value(&effect["duration"], level));
-                    None
+        let sound = match kind {
+            SpawnedEffect::Ignite => {
+                let duration = self.eval_enchant_level_value(&effect["duration"], level);
+                if let Some(p) = lp.common.lv.bodies.projectiles.get_mut(key) {
+                    p.ignite_for_seconds(duration);
                 }
-                // Entity.addDeltaMovement skips a non-finite impulse; the motion
-                // is sent either way (syncVelocity).
-                SpawnedEffect::Impulse => {
-                    let impulse = look_impulse(effect, level, p.yaw, p.pitch);
-                    if impulse.is_finite() {
-                        p.core.velocity = p.core.velocity.add_vector(impulse);
-                    }
-                    p.needs_sync = true;
-                    None
+                None
+            }
+            // Entity.addDeltaMovement skips a non-finite impulse; the motion is synced either way.
+            SpawnedEffect::Impulse => {
+                let Some((yaw, pitch)) = lp
+                    .common
+                    .lv
+                    .bodies
+                    .projectiles
+                    .get(key)
+                    .map(|p| (p.yaw, p.pitch))
+                else {
+                    return;
+                };
+                let impulse = self.enchant_look_impulse(effect, level, yaw, pitch);
+                if let Some(p) = lp.common.lv.bodies.projectiles.get_mut(key) {
+                    p.request_sync(sunrise_sim::store::entity_store::SyncBits::NEEDS);
                 }
-                // A new projectile is never silent: the volume, then the pitch,
-                // from its random, at its position.
-                SpawnedEffect::Sound => {
-                    let sound = level_sound(effect, level)?;
-                    let volume = float_provider(&effect["volume"])?;
-                    let pitch = float_provider(&effect["pitch"])?;
-                    let volume = volume.sample(&mut p.random.0);
-                    let pitch = pitch.sample(&mut p.random.0);
-                    Some((
-                        sound,
-                        [p.core.position.x, p.core.position.y, p.core.position.z],
-                        volume,
-                        pitch,
-                    ))
+                let mut edit = self.edit_server(lp);
+                edit.request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
+                if impulse.is_finite()
+                    && let Some((mut actor, _)) = edit.turn_view(key)
+                {
+                    let velocity = actor.velocity_mut();
+                    *velocity = velocity.add_vector(impulse);
                 }
-                SpawnedEffect::AllOf | SpawnedEffect::Inert => None,
-            });
+                None
+            }
+            // A new projectile is never silent: volume then pitch from its random, at its position.
+            SpawnedEffect::Sound => 'sound: {
+                let Some(sound) = level_sound(effect, level) else {
+                    break 'sound None;
+                };
+                let (Some(volume), Some(pitch)) = (
+                    float_provider(&effect["volume"]),
+                    float_provider(&effect["pitch"]),
+                ) else {
+                    break 'sound None;
+                };
+                let store = &mut lp.common.lv.store;
+                let Some(at) = store.base(key).map(|b| b.position().components()) else {
+                    break 'sound None;
+                };
+                let Some(random) = store.random_mut(key) else {
+                    break 'sound None;
+                };
+                let volume = volume.sample(random);
+                let pitch = pitch.sample(random);
+                Some((sound, at, volume, pitch))
+            }
+            SpawnedEffect::AllOf | SpawnedEffect::Inert => None,
+        };
         if let Some((sound, at, volume, pitch)) = sound {
             self.server_play_sound_on(
                 mod_api::SoundSource::Neutral as usize,

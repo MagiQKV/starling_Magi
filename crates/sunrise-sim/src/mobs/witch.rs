@@ -1,7 +1,7 @@
 //! Witches (potion drinking and splash potion attacks) and the shared
 //! `RangedAttackGoal` (also used by snow golems).
 use super::{
-    Mob, MobEvent, Species, Who,
+    Mob, MobEvent, MobSyncedRef, Species, Who,
     anim::{Poses, State},
     goals::{
         Cx, Float, Goal, HurtByTarget, LOOK, LookAtPlayer, MOVE, NearestTarget, RandomLookAround,
@@ -9,8 +9,10 @@ use super::{
     },
 };
 use crate::projectiles::{Projectile, ProjectileKind};
-use sunrise_core::geometry::trig::Mth;
+use crate::store::base::EntityBase;
+use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
 use sunrise_core::{geometry::Vec3, random::RandomSource};
+use sunrise_game_data::tags::{DamageTypeTag, TagGeneration};
 
 pub fn register(m: &mut Mob) {
     let g = &mut m.ai.goals;
@@ -28,7 +30,7 @@ pub fn register(m: &mut Mob) {
         3,
         NearestTarget::player(true)
             .interval(10)
-            .gate(|m, _| m.extra.counter2 <= 0)
+            .gate(|m, _, _| m.extra.counter2 <= 0)
             .named("NearestAttackableWitchTargetGoal"),
     );
 }
@@ -139,8 +141,8 @@ impl Goal for RangedAttack {
         let Some(t) = cx.w.target_info(who) else {
             return;
         };
-        let d2 = m.distance_sqr(t.position);
-        let sees = m.sees(cx.w, who);
+        let d2 = m.distance_sqr(cx.base, t.position);
+        let sees = m.sees(cx.base, cx.w, who);
         if sees {
             self.see_time += 1;
         } else {
@@ -150,6 +152,8 @@ impl Goal for RangedAttack {
             m.nav_stop();
         } else {
             m.nav_move_to_entity(
+                cx.base,
+                cx.synced.read(),
                 cx.w,
                 [t.position.x, t.position.y, t.position.z],
                 1,
@@ -191,9 +195,10 @@ fn witch_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
         Who::Player => cx.w.selected_player().map_or(Vec3::ZERO, |p| p.velocity),
         Who::Mob(id) => cx.w.seen(id).map_or(Vec3::ZERO, |s| s.velocity),
     };
-    let xd = t.position.x + motion.x - m.core.position.x;
-    let yd = t.eye_y - f64::from(1.1_f32) - m.core.position.y;
-    let zd = t.position.z + motion.z - m.core.position.z;
+    let p = cx.base.position();
+    let xd = t.position.x + motion.x - p.x;
+    let yd = t.eye_y - f64::from(1.1_f32) - p.y;
+    let zd = t.position.z + motion.z - p.z;
     let dist = (xd * xd + zd * zd).sqrt();
     let health = if t.is_player {
         20.0
@@ -221,7 +226,7 @@ fn witch_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     // The potion it throws: `PotionContents.createItemStack(Items.SPLASH_POTION,
     // potion)` for the one `Witch.performRangedAttack` picks.
     let potion = if heals {
-        m.set_ai_target(cx.w, None);
+        m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
         if health <= 4.0 {
             "minecraft:healing"
         } else {
@@ -236,24 +241,38 @@ fn witch_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     } else {
         "minecraft:harming"
     };
-    let start = Vec3::new(m.core.position.x, m.eye_y() - 0.1, m.core.position.z);
-    let mut p = Projectile::new(
+    let start = Vec3::new(p.x, m.eye_y(cx.base) - 0.1, p.z);
+    let mut proj = Projectile::new(
         ProjectileKind::potion(
             crate::items::ItemStack::new("minecraft:splash_potion", 1).with_potion(potion),
         ),
         start,
-        Some(Who::Mob(m.core.id)),
+        Some(Who::Mob(cx.base.id.get())),
     );
     // Splash potions throw with gravity 0.05.
-    p.shoot_own(
+    let mut velocity = Vec3::ZERO;
+    let mut own = crate::save::Constructed::fresh();
+    proj.shoot(
+        &mut velocity,
+        &mut own.random,
         [xd, yd + dist * 0.2, zd],
         if dist <= 2.0 { 0.45 } else { 0.75 },
         8.0,
     );
-    cx.events.push(MobEvent::Projectile(p));
+    cx.events.push(MobEvent::Projectile {
+        projectile: Box::new(proj),
+        velocity,
+        own,
+    });
     // Witch.performRangedAttack: the throw sound, and its pitch draw, only
     // when the witch is not silent.
-    witch_sound(m, cx.events, "entity.witch.throw");
+    witch_sound(
+        m,
+        cx.base,
+        cx.synced.read(),
+        cx.events,
+        "entity.witch.throw",
+    );
 }
 /// A drinking witch's `SPEED_MODIFIER_DRINKING` (-0.25, `ADD_VALUE`): it
 /// stands still for the 32 ticks. It adds before an effect's
@@ -266,36 +285,43 @@ pub fn drinking_modifier(m: &Mob) -> Option<(f64, super::finalize::Op)> {
 /// water breathing, fire resistance, healing or swiftness.
 pub(super) fn ai_step_until_drink(
     m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
     events: &mut Vec<MobEvent>,
     target_far: bool,
+    tags: &TagGeneration,
 ) -> Option<crate::items::ItemStack> {
-    if !m.alive() {
+    if !synced.alive() {
         return None;
     }
     // healRaidersGoal.decrementCooldown (the attack goal's canAttack reads it).
     m.extra.counter2 -= 1;
-    let drink = drink(m, events, target_far);
+    let drink = drink(m, base, synced, events, target_far, tags);
     if drink.is_none() {
-        after_drink(m, events);
+        after_drink(m, base, events);
     }
     drink
 }
 
-pub(super) fn after_drink(m: &mut Mob, events: &mut Vec<MobEvent>) {
+pub(super) fn after_drink(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
     // `broadcastEntityEvent(this, 15)`: the magic puffs over its hat on every client.
     if m.random.next_float() < 7.5E-4 {
+        let p = base.position();
         events.push(MobEvent::EntityEvent {
-            mob: m.core.id,
+            mob: base.id.get(),
             event: 15,
-            at: [m.core.position.x, m.core.position.y, m.core.position.z],
+            at: [p.x, p.y, p.z],
         });
     }
 }
 
 fn drink(
     m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
     events: &mut Vec<MobEvent>,
     target_far: bool,
+    tags: &TagGeneration,
 ) -> Option<crate::items::ItemStack> {
     if m.extra.flag {
         // `usingTime-- <= 0`
@@ -313,11 +339,13 @@ fn drink(
     {
         Some("minecraft:water_breathing")
     } else if m.random.next_float() < 0.15
-        && (m.fire_ticks > 0 || m.last_damage.is_some_and(|(d, _)| d.is_fire()))
+        && (base.fire_ticks > 0
+            || m.last_damage
+                .is_some_and(|(d, _)| d.has(DamageTypeTag::IsFire, tags)))
         && !m.has_effect("minecraft:fire_resistance")
     {
         Some("minecraft:fire_resistance")
-    } else if m.random.next_float() < 0.05 && m.health < m.attrs.max_health {
+    } else if m.random.next_float() < 0.05 && synced.health() < m.attrs.max_health {
         Some("minecraft:healing")
     } else if m.random.next_float() < 0.5
         && m.ai.target.is_some()
@@ -337,18 +365,25 @@ fn drink(
         m.extra.flag = true;
         // Witch.aiStep: the drink sound, and its pitch draw, only when the
         // witch is not silent.
-        witch_sound(m, events, "entity.witch.drink");
+        witch_sound(m, base, synced, events, "entity.witch.drink");
     }
     None
 }
 /// `Witch` drink and throw sounds: volume 1, pitch `0.8 + nextFloat * 0.4`,
 /// skipped entirely (including the pitch draw) when `isSilent()`.
-fn witch_sound(m: &mut Mob, events: &mut Vec<MobEvent>, name: &'static str) {
-    if m.silent {
+fn witch_sound(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    events: &mut Vec<MobEvent>,
+    name: &'static str,
+) {
+    if synced.silent() {
         return;
     }
     let pitch = 0.8 + m.random.next_float() * 0.4;
-    events.push(MobEvent::Sound(name, m.center(), 1.0, pitch));
+    let c = m.center(base);
+    events.push(MobEvent::Sound(name, [c.x, c.y, c.z], 1.0, pitch));
 }
 /// `WitchRenderer.extractRenderState`'s `isHoldingPotion`: the main hand holds
 /// a potion, either a drunk one (kept by the potion's name, `drink`) or a
@@ -364,18 +399,17 @@ pub fn holds_potion(item: &str) -> bool {
     )
 }
 /// WitchModel.setupAnim (VillagerModel base with a wobbling nose).
-pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
-    p.yrot("head", s.y_rot.to_radians());
-    p.xrot("head", s.x_rot.to_radians());
+pub fn anim(m: &Mob, base: &EntityBase, s: &State, p: &mut Poses) {
+    p.yrot("head", s.y_rot * DEG_TO_RAD);
+    p.xrot("head", s.x_rot * DEG_TO_RAD);
     p.xrot("right_leg", (s.pos * 0.6662).mcos() * 1.4 * s.speed * 0.5);
     p.xrot(
         "left_leg",
         (s.pos * 0.6662 + std::f32::consts::PI).mcos() * 1.4 * s.speed * 0.5,
     );
-    let speed = 0.01 * (m.core.id % 10) as f32;
-    let deg = sunrise_core::geometry::trig::DEG_TO_RAD;
-    p.xrot("nose", (s.age * speed).msin() * 4.5 * deg);
-    p.zrot("nose", (s.age * speed).mcos() * 2.5 * deg);
+    let speed = 0.01 * (base.id.get() % 10) as f32;
+    p.xrot("nose", (s.age * speed).msin() * 4.5 * DEG_TO_RAD);
+    p.zrot("nose", (s.age * speed).mcos() * 2.5 * DEG_TO_RAD);
     if m.extra.main_hand_id().is_some() {
         let n = p.get("nose");
         n[0] = 0.0;
@@ -389,6 +423,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::TestMob;
 
     /// `Witch.registerGoals` passes `Raider.class` to `HurtByTargetGoal`, so a
     /// raider that hits a witch is not taken as its target. The list is the
@@ -411,29 +446,37 @@ mod tests {
         assert!(!goal.ignore.contains(&Species::Zombie));
     }
 
-    fn witch() -> Mob {
+    fn witch() -> TestMob {
         use std::sync::Arc;
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:witch".into();
         kind.species = Species::Witch;
         kind.max_health = 26.0;
-        Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0)
+        TestMob::new(1, Arc::new(kind), Vec3::ZERO, 0.0)
     }
 
     /// How many drink sounds forty attempts produce. Vanilla plays
     /// `entity.witch.drink` at volume 1, and skips it when the witch is silent.
     fn drink_sounds(silent: bool) -> usize {
         let mut m = witch();
-        m.silent = silent;
+        m.synced.set_silent(silent);
         m.random.set_seed(1);
         m.fluids.eye_in_water = true;
-        m.fire_ticks = 20;
-        m.health = 1.0;
+        m.base.fire_ticks = 20;
+        m.synced.set_health(1.0);
         m.ai.target = Some(Who::Player);
+        let tags = sunrise_entity_data::damage::test_generation(&[]);
         let mut events = Vec::new();
         for _ in 0..40 {
             m.extra.flag = false;
-            drink(&mut m, &mut events, true);
+            drink(
+                &mut m.mob,
+                &m.base,
+                m.synced.read(),
+                &mut events,
+                true,
+                &tags,
+            );
         }
         events
             .iter()
@@ -454,13 +497,19 @@ mod tests {
         let mut loud = witch();
         loud.random.set_seed(11);
         let mut quiet = witch();
-        quiet.silent = true;
+        quiet.synced.set_silent(true);
         quiet.random.set_seed(11);
         let mut oracle = LegacyRandom::new(11);
         // Vanilla: 0.8F + nextFloat() * 0.4F, volume 1.
         let pitch = 0.8 + oracle.next_float() * 0.4;
         let mut events = Vec::new();
-        witch_sound(&mut loud, &mut events, "entity.witch.throw");
+        witch_sound(
+            &mut loud.mob,
+            &loud.base,
+            loud.synced.read(),
+            &mut events,
+            "entity.witch.throw",
+        );
         match &events[0] {
             MobEvent::Sound(name, _, volume, got) => {
                 assert_eq!(*name, "entity.witch.throw");
@@ -470,7 +519,13 @@ mod tests {
             other => panic!("throw sound, got {other:?}"),
         }
         events.clear();
-        witch_sound(&mut quiet, &mut events, "entity.witch.throw");
+        witch_sound(
+            &mut quiet.mob,
+            &quiet.base,
+            quiet.synced.read(),
+            &mut events,
+            "entity.witch.throw",
+        );
         assert!(events.is_empty());
         let mut untouched = LegacyRandom::new(11);
         assert_eq!(quiet.random.next_float(), untouched.next_float());

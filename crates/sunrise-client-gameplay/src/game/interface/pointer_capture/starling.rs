@@ -10,7 +10,12 @@ impl crate::game::ClientGame<'_> {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     /// The mouse's raw motion (`DeviceEvent::MouseMotion`, or Android's from the input hook):
     /// MouseHandler.onMove with the pointer grabbed, applied once per frame.
-    pub(in crate::game) fn grabbed_mouse_motion(&mut self, x: f64, y: f64) {
+    pub(in crate::game) fn grabbed_mouse_motion(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        x: f64,
+        y: f64,
+    ) {
         // A composited view renders offscreen but its keyboard/mouse owner still
         // controls a visible native window. A headless offscreen run never does.
         if self.client.pending_save.0.is_none()
@@ -20,7 +25,7 @@ impl crate::game::ClientGame<'_> {
             && (self.client.screen == Screen::Playing || self.mod_screen_grabs_pointer())
         {
             // Sunrise's: the camera's turn, or a grabbing mod screen's motion.
-            self.grabbed_pointer_motion([x, y]);
+            self.grabbed_pointer_motion(lp, [x, y]);
         }
     }
 }

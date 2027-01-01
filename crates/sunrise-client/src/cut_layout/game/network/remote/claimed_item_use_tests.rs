@@ -131,86 +131,90 @@ pub(crate) fn with_owner(test: impl FnOnce(&Calls)) {
 fn interception_does_not_send_item_use_or_release_packets() {
     with_owner(|calls| {
         with_client_game(|game| {
-            let mut reader = logged_in(game);
-            game.client.screen = Screen::Playing;
-            game.client.remote.as_mut().unwrap().loaded_sent = true;
+            game.with_here(|game, lp| {
+                let mut reader = logged_in(game, lp);
+                game.client.screen = Screen::Playing;
+                game.client.remote.as_mut().unwrap().loaded_sent = true;
 
-            // An owner for the off-hand kind does not suppress normal off-hand use or release.
-            game.offhand = Some(ItemStack::new(SHIELD, 1));
-            game.set_mapping_held("key.use", true);
-            game.queue_mapping_click(Button::Use.mapping());
-            game.remote_handle_input();
-            assert!(game.using.is_some());
-            assert!(
-                sent(&mut reader)
-                    .iter()
-                    .any(|packet| matches!(packet, S::UseItem(play::UseItem { hand: 1, .. })))
-            );
-            game.set_mapping_held("key.use", false);
-            game.remote_handle_input();
-            assert!(game.using.is_none());
-            assert!(sent(&mut reader).iter().any(|packet| matches!(
-                packet,
-                S::PlayerAction(play::PlayerAction { action: 6, .. })
-            )));
-            assert!(calls.take().is_empty());
-
-            // Now target a block with the registered kind in the main hand. Two presses in one
-            // input drain both reach start-use handling, but only the first can capture it.
-            let previous_use = game.use_start.item.clone();
-            game.common.inventory[game.common.selected] = game.offhand.take();
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.world.set(0, 64, 0, stone).unwrap();
-            game.set_test_forced_hit(Some(Hit {
-                pos: [0, 64, 0],
-                face: [0, 1, 0],
-                point: [0.5, 65.0, 0.5],
-                inside: false,
-            }));
-            game.set_mapping_held("key.use", true);
-            game.queue_mapping_click(Button::Use.mapping());
-            game.queue_mapping_click(Button::Use.mapping());
-            game.remote_handle_input();
-            assert!(game.test_has_client_item_use());
-            assert!(game.using.is_none());
-
-            game.use_delay = 0;
-            game.remote_handle_input();
-            game.remote_tick_using();
-            assert!(game.using.is_none());
-            assert_eq!(game.use_start.item, previous_use);
-
-            game.set_mapping_held("key.use", false);
-            game.remote_handle_input();
-            assert!(!game.test_has_client_item_use());
-            assert!(game.using.is_none());
-            assert_eq!(
-                calls
-                    .take()
-                    .into_iter()
-                    .map(|call| call.phase)
-                    .collect::<Vec<_>>(),
-                [Phase::Start, Phase::Release(1), Phase::Stop(1)]
-            );
-            let packets = sent(&mut reader);
-            assert!(
-                !packets.iter().any(|packet| matches!(
+                // An owner for the off-hand kind does not suppress normal off-hand use or release.
+                lp.common.pl.offhand = Some(ItemStack::new(SHIELD, 1));
+                game.set_mapping_held("key.use", true);
+                game.queue_mapping_click(Button::Use.mapping());
+                game.remote_handle_input(lp);
+                assert!(lp.common.pl.using.is_some());
+                assert!(
+                    sent(&mut reader)
+                        .iter()
+                        .any(|packet| matches!(packet, S::UseItem(play::UseItem { hand: 1, .. })))
+                );
+                game.set_mapping_held("key.use", false);
+                game.remote_handle_input(lp);
+                assert!(lp.common.pl.using.is_none());
+                assert!(sent(&mut reader).iter().any(|packet| matches!(
                     packet,
-                    S::UseItem(_)
-                        | S::UseItemOn(_)
-                        | S::Interact(_)
-                        | S::PlayerAction(play::PlayerAction { action: 6, .. })
-                )),
-                "interception must never send use or release packets: {packets:?}"
-            );
+                    S::PlayerAction(play::PlayerAction { action: 6, .. })
+                )));
+                assert!(calls.take().is_empty());
+
+                // Now target a block with the registered kind in the main hand. Two presses in one
+                // input drain both reach start-use handling, but only the first can capture it.
+                let previous_use = lp.common.pl.use_start.item.clone();
+                lp.common.pl.inventory[lp.common.pl.selected] = lp.common.pl.offhand.take();
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                lp.common.lv.world.set(0, 64, 0, stone).unwrap();
+                game.set_test_forced_hit(Some(Hit {
+                    pos: [0, 64, 0],
+                    face: [0, 1, 0],
+                    point: [0.5, 65.0, 0.5],
+                    inside: false,
+                }));
+                game.set_mapping_held("key.use", true);
+                game.queue_mapping_click(Button::Use.mapping());
+                game.queue_mapping_click(Button::Use.mapping());
+                game.remote_handle_input(lp);
+                assert!(game.test_has_client_item_use());
+                assert!(lp.common.pl.using.is_none());
+
+                lp.common.pl.use_delay = 0;
+                game.remote_handle_input(lp);
+                game.remote_tick_using(lp);
+                assert!(lp.common.pl.using.is_none());
+                assert_eq!(lp.common.pl.use_start.item, previous_use);
+
+                game.set_mapping_held("key.use", false);
+                game.remote_handle_input(lp);
+                assert!(!game.test_has_client_item_use());
+                assert!(lp.common.pl.using.is_none());
+                assert_eq!(
+                    calls
+                        .take()
+                        .into_iter()
+                        .map(|call| call.phase)
+                        .collect::<Vec<_>>(),
+                    [Phase::Start, Phase::Release(1), Phase::Stop(1)]
+                );
+                let packets = sent(&mut reader);
+                assert!(
+                    !packets.iter().any(|packet| matches!(
+                        packet,
+                        S::UseItem(_)
+                            | S::UseItemOn(_)
+                            | S::Interact(_)
+                            | S::PlayerAction(play::PlayerAction { action: 6, .. })
+                    )),
+                    "interception must never send use or release packets: {packets:?}"
+                );
+            });
         });
     });
 }

@@ -40,4 +40,21 @@ pub trait LevelSignalsBackend {
     /// Whether any neighbour powers the block at `pos` (`SignalGetter.hasNeighborSignal`),
     /// asking no side past the first that does. False where `signal` is None.
     fn level_has_neighbor_signal(&self, level: LevelRef, pos: [i32; 3]) -> bool;
+    /// Side: server.
+    /// Whether `target` would be powered (`SignalGetter.hasNeighborSignal`, either half of a
+    /// door as `DoorBlock` reads it) once the button or lever at `switch` is used
+    /// ([`LevelRef::press_button`], [`LevelRef::pull_lever`]); nothing is changed. Covers
+    /// the switch's own output, direct or conducted through the block it is mounted on, and
+    /// power the target already has; wire, repeaters and other components that update only
+    /// after a real use are not simulated. A lever that is on would be off after use.
+    /// Signal Parts of other blocks are asked as in a real update but read the live level,
+    /// not the used switch, so a Part that looks at the switch itself sees it unused.
+    /// `Ok(false)` when `switch` holds neither. `Err(Stale)` for a stale handle,
+    /// `Err(Unavailable)` on a client and for an unloaded or out-of-height position.
+    fn level_switch_would_power(
+        &self,
+        level: LevelRef,
+        switch: [i32; 3],
+        target: [i32; 3],
+    ) -> Result<bool, LevelReadError>;
 }

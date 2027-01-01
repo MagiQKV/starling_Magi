@@ -1,0 +1,6 @@
+# A client mod's title (ClientViewClientHost::set_title, #8313): through the client host on a client game.
+sunrise-client cut_layout::game::client_side::titles::tests::a_mods_title_replaces_the_title_and_restarts_its_timer lib daily child-process
+sunrise-client cut_layout::game::client_side::titles::tests::a_mods_subtitle_does_not_restart_the_title_timer lib daily child-process
+sunrise-client cut_layout::game::client_side::titles::tests::a_mods_title_times_apply_to_the_showing_and_next_titles lib daily child-process
+sunrise-client cut_layout::game::client_side::titles::tests::clear_titles_removes_the_title_and_subtitle_at_once lib daily child-process
+sunrise-client cut_layout::game::client_side::titles::tests::refused_title_text_keeps_the_previous_title_and_subtitle lib daily child-process

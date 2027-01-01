@@ -8,34 +8,38 @@ impl crate::game::ClientGame<'_> {
         ProjectionFrame(PROJECT_VIEW.replace(self as *const Self as usize))
     }
     /// `Minecraft.setCameraEntity`: follows the local player or a tracked mob, else false.
-    pub(in crate::game) fn set_camera_entity(&mut self, entity: EntityRef) -> bool {
+    pub(in crate::game) fn set_camera_entity(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        entity: EntityRef,
+    ) -> bool {
         use sunrise_gameplay_common::game::commands_common::Target;
-        let id = match self.native_client_entity_target(entity) {
-            Some(Target::Player | Target::Mob(_)) => entity.id() as i32,
+        let id = match self.native_client_entity_target(lp, entity) {
+            Some(Target::Player | Target::Mob(_)) => entity.id().get() as i32,
             _ => return false,
         };
-        self.remote_set_camera(id);
+        self.remote_set_camera(lp, id);
         true
     }
     /// The most recently extracted world frame's camera, if one exists.
     /// During GUI rendering this is the current frame, including bob/spin and FOV.
     /// None when no level is loaded: a loading or title frame after leaving a world extracts
     /// no camera, so it never shows the last world's (#6731).
-    pub(in crate::game) fn camera(&self) -> Option<mod_api::Camera> {
-        self.common.player.as_ref()?;
+    pub(in crate::game) fn camera(&self, lp: &crate::game::ClientTurn) -> Option<mod_api::Camera> {
+        lp.common.pl.player.as_ref()?;
         self.client.native_camera_frame.clone()
     }
     /// The entity the view follows (`Minecraft.getCameraEntity`): the entity a server attached
     /// the camera to, else the local player. None outside a client world.
-    pub(in crate::game) fn camera_entity(&self) -> Option<EntityRef> {
+    pub(in crate::game) fn camera_entity(&self, lp: &crate::game::ClientTurn) -> Option<EntityRef> {
         if !self.common.native_window() || self.client.title.0.is_some() {
             return None;
         }
-        self.common.player.as_ref()?;
+        lp.common.pl.player.as_ref()?;
         let id = self
             .remote_camera_id()
-            .unwrap_or_else(|| self.own_entity_id() as u32);
-        Some(EntityRef::new(self.common.native_lifecycle.epoch()?, id))
+            .unwrap_or_else(|| self.own_entity_id(lp) as u32);
+        self.client_entity_ref_by_wire(id)
     }
     /// `GameRenderer.projectPointToScreen` against this frame's camera; None behind the camera,
     /// for a non-finite point, outside a world and before the first frame.

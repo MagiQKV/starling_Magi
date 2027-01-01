@@ -23,6 +23,27 @@ pub struct Variant {
 pub enum VariantSet {
     Single(Variant),
     Weighted(Vec<(Variant, i32)>),
+    /// A choice by a client-side model property a mod registered ([`SELECT_KEY`]).
+    Select(ModelSelect),
+}
+/// The key of a variant object that picks its models by a client-side model property a mod
+/// registered (`RegisterBlockStateModelsEvent::register_model_property`) instead of naming one.
+pub const SELECT_KEY: &str = "sunrise:select";
+/// A [`SELECT_KEY`] object: the first case whose `when` holds the property's current value draws
+/// its models, else the `fallback`. The arms are single or weighted variants, never selects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSelect {
+    /// The registered property, `<namespace>:<path>`.
+    pub property: String,
+    pub cases: Vec<SelectCase>,
+    /// Drawn when no case holds the value or the property answers nothing.
+    pub fallback: Box<VariantSet>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectCase {
+    /// The values this case draws for; each value is in one case only.
+    pub when: Vec<String>,
+    pub apply: VariantSet,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Term {
@@ -167,11 +188,10 @@ impl Variant {
             uv_lock,
         })
     }
-    fn decode(raw: &RawValue) -> Result<Self> {
-        let fields = object(raw)?;
+    fn decode_fields(fields: &Object<'_>) -> Result<Self> {
         let mut rotations = [0; 3];
         for (target, name) in rotations.iter_mut().zip(["x", "y", "z"]) {
-            let angle = optional(&fields, name)
+            let angle = optional(fields, name)
                 .map(integer)
                 .transpose()?
                 .unwrap_or(0)
@@ -182,9 +202,9 @@ impl Variant {
             *target = (angle / 90) as u8;
         }
         Ok(Self {
-            model: identifier(&string(required(&fields, "model")?)?)?,
+            model: identifier(&string(required(fields, "model")?)?)?,
             rotations,
-            uv_lock: optional(&fields, "uvlock")
+            uv_lock: optional(fields, "uvlock")
                 .map(|v| serde_json::from_str(v.get()))
                 .transpose()?
                 .unwrap_or(false),
@@ -192,9 +212,80 @@ impl Variant {
     }
 }
 impl VariantSet {
+    /// Every variant this set can draw, whatever a select's property answers.
+    pub fn each_variant<'a>(&'a self, f: &mut impl FnMut(&'a Variant)) {
+        match self {
+            Self::Single(variant) => f(variant),
+            Self::Weighted(entries) => entries.iter().for_each(|(variant, _)| f(variant)),
+            Self::Select(select) => {
+                for case in &select.cases {
+                    case.apply.each_variant(f);
+                }
+                select.fallback.each_variant(f);
+            }
+        }
+    }
+    /// The model properties this set's selects read.
+    fn each_property<'a>(&'a self, f: &mut impl FnMut(&'a str)) {
+        if let Self::Select(select) = self {
+            f(&select.property);
+        }
+    }
+    /// An arm of a select: a single or weighted variant, never another select.
+    fn decode_arm(raw: &RawValue) -> Result<Self> {
+        match Self::decode(raw)? {
+            Self::Select(_) => Err(error("a select's case or fallback can't be a select")),
+            arm => Ok(arm),
+        }
+    }
+    fn decode_select(fields: &Object<'_>) -> Result<Self> {
+        let select = object(required(fields, SELECT_KEY)?)?;
+        let property = identifier(&string(required(&select, "property")?)?)?;
+        let cases = array(required(&select, "cases")?)?;
+        if cases.is_empty() {
+            return Err(error("empty select cases"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let cases = cases
+            .into_iter()
+            .map(|raw| {
+                let fields = object(raw)?;
+                let when = required(&fields, "when")?;
+                let when = if when.get().starts_with('[') {
+                    array(when)?
+                        .into_iter()
+                        .map(string)
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    vec![string(when)?]
+                };
+                if when.is_empty() {
+                    return Err(error("empty select when"));
+                }
+                for value in &when {
+                    if !seen.insert(value.clone()) {
+                        return Err(error("duplicate select case value"));
+                    }
+                }
+                Ok(SelectCase {
+                    when,
+                    apply: Self::decode_arm(required(&fields, "apply")?)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::Select(ModelSelect {
+            property,
+            cases,
+            fallback: Box::new(Self::decode_arm(required(&select, "fallback")?)?),
+        }))
+    }
     fn decode(raw: &RawValue) -> Result<Self> {
         if !raw.get().starts_with('[') {
-            return Ok(Self::Single(Variant::decode(raw)?));
+            let fields = object(raw)?;
+            if fields.contains_key(SELECT_KEY) {
+                return Self::decode_select(&fields);
+            }
+            return Ok(Self::Single(Variant::decode_fields(&fields)?));
         }
         let values = array(raw)?;
         if values.is_empty() {
@@ -215,10 +306,26 @@ impl VariantSet {
                 total = total
                     .checked_add(weight)
                     .ok_or_else(|| error("variant weight overflow"))?;
-                Ok((Variant::decode(v)?, weight))
+                Ok((Variant::decode_fields(&fields)?, weight))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self::Weighted(entries))
+    }
+}
+impl BlockStateDefinition {
+    /// The model properties this definition's selects read, one entry per select.
+    pub fn select_properties(&self) -> Vec<&str> {
+        let mut found = Vec::new();
+        for set in self
+            .variants
+            .iter()
+            .flatten()
+            .map(|(_, set)| set)
+            .chain(self.multipart.iter().flatten().map(|part| &part.variant))
+        {
+            set.each_property(&mut |name| found.push(name));
+        }
+        found
     }
 }
 impl Condition {

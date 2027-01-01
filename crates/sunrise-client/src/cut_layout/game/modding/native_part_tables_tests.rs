@@ -45,7 +45,9 @@ impl Hooks for SealedMod {
 #[ignore = "daily"]
 fn without_a_part_there_are_no_tables() {
     with_client_game(|game| {
-        assert_eq!(game.resolve_part_tables(), PartTables::NONE);
+        game.with_here(|game, lp| {
+            assert_eq!(game.resolve_part_tables(lp), PartTables::NONE);
+        });
     });
 }
 
@@ -56,24 +58,26 @@ fn a_fluid_face_part_answers_per_state_fluid_and_direction() {
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_client_game(|game| {
-            let registry = game.pack.assets.registry;
-            let glass = registry.default_state("minecraft:glass").unwrap().0;
-            let stone = registry.default_state("minecraft:stone").unwrap().0;
-            let tables = game.resolve_part_tables();
-            assert!(tables.hides_fluid_face(glass, FluidKind::Water, Direction::Up));
-            for direction in Direction::ALL {
-                assert!(!tables.hides_fluid_face(stone, FluidKind::Water, direction));
-                if direction != Direction::Up {
-                    assert!(!tables.hides_fluid_face(glass, FluidKind::Water, direction));
+            game.with_here(|game, lp| {
+                let registry = game.pack.assets.registry;
+                let glass = registry.default_state("minecraft:glass").unwrap().0;
+                let stone = registry.default_state("minecraft:stone").unwrap().0;
+                let tables = game.resolve_part_tables(lp);
+                assert!(tables.hides_fluid_face(glass, FluidKind::Water, Direction::Up));
+                for direction in Direction::ALL {
+                    assert!(!tables.hides_fluid_face(stone, FluidKind::Water, direction));
+                    if direction != Direction::Up {
+                        assert!(!tables.hides_fluid_face(glass, FluidKind::Water, direction));
+                    }
                 }
-            }
-            // Flowing water is a fluid of its own, and lava is not water.
-            assert!(!tables.hides_fluid_face(glass, FluidKind::FlowingWater, Direction::Up));
-            assert!(!tables.hides_fluid_face(glass, FluidKind::Lava, Direction::Up));
-            // The overlay starts with vanilla's test: glass is half transparent, stone is not.
-            assert!(tables.fluid_overlay(glass, FluidKind::Water, false));
-            assert!(!tables.fluid_overlay(glass, FluidKind::FlowingLava, true));
-            assert!(!tables.fluid_overlay(stone, FluidKind::FlowingLava, true));
+                // Flowing water is a fluid of its own, and lava is not water.
+                assert!(!tables.hides_fluid_face(glass, FluidKind::FlowingWater, Direction::Up));
+                assert!(!tables.hides_fluid_face(glass, FluidKind::Lava, Direction::Up));
+                // The overlay starts with vanilla's test: glass is half transparent, stone is not.
+                assert!(tables.fluid_overlay(glass, FluidKind::Water, false));
+                assert!(!tables.fluid_overlay(glass, FluidKind::FlowingLava, true));
+                assert!(!tables.fluid_overlay(stone, FluidKind::FlowingLava, true));
+            });
         });
     });
 }

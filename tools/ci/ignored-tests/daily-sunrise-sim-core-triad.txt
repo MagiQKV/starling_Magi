@@ -1,0 +1,25 @@
+# The daily tests of sunrise-sim: each is #[ignore = "daily"] in its source and runs once a day in the daily run,
+# where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted; tools/ci/move_to_daily.py writes them.
+sunrise-sim lan::hub::tests::desired_pose_tests::update_player_pose_takes_the_desired_pose lib daily resources
+sunrise-sim mobs::ai::client_old_tests::a_bush_prick_is_decided_from_the_pose_the_walk_began_at lib daily resources
+sunrise-sim mobs::ai::client_old_tests::a_correction_across_a_cobweb_does_not_slow_a_move_that_starts_beyond_it lib daily resources
+sunrise-sim mobs::ai::client_old_tests::a_predicted_move_ignores_a_cobweb_only_the_server_mirror_was_in lib daily resources
+sunrise-sim mobs::ai::client_old_tests::a_predicted_move_through_a_cobweb_is_slowed lib daily resources
+sunrise-sim mobs::ai::client_old_tests::a_predicted_tick_reads_its_own_pose_and_leaves_the_server_mirror lib daily resources
+sunrise-sim mobs::ai::client_old_tests::the_first_walk_after_a_dimension_change_sweeps_no_queued_move lib daily resources
+sunrise-sim mobs::ai::client_old_tests::the_first_walk_after_a_teleport_sweeps_no_queued_move lib daily resources
+sunrise-sim mobs::ai::feed_tests::a_turtle_carrying_an_egg_refuses_its_food lib daily resources
+sunrise-sim mobs::ai::feed_tests::food_grows_a_tamed_baby_cat_or_wolf lib daily resources
+sunrise-sim mobs::ai::frog_tests::a_frog_walks_at_the_vanilla_speed lib daily resources
+sunrise-sim mobs::ai::poison_effect_tests::a_totem_fired_by_effect_damage_keeps_its_effects lib daily resources
+sunrise-sim mobs::ai::poison_effect_tests::a_zero_duration_effect_is_dropped_not_made_infinite lib daily resources
+sunrise-sim mobs::ai::poison_effect_tests::absorption_refills_on_every_accepted_add lib daily resources
+sunrise-sim mobs::ai::poison_effect_tests::effect_refresh_every_600_ticks_resets_manual_visibility lib daily resources
+sunrise-sim mobs::ai::poison_effect_tests::effect_ticks_find_the_other_effects lib daily resources
+sunrise-sim mobs::ai::poison_effect_tests::instant_effects_shift_like_java_on_mobs lib daily resources
+sunrise-sim mobs::ai::poison_effect_tests::invisibility_flag_updates_only_when_effects_change lib daily resources
+sunrise-sim mobs::ai::poison_effect_tests::mob_effects_heal_harm_resist_absorb_and_slow_the_fall lib daily resources
+sunrise-sim mobs::ai::poison_effect_tests::poison_effect_damages_living_mobs_but_not_undead lib daily resources
+sunrise-sim mobs::ai::poison_effect_tests::the_wither_effect_hurts_with_wither lib daily resources
+sunrise-sim mobs::warden::warden_target_tests::empty_teams_view_matches_a_fresh_empty_view lib daily resources
+sunrise-sim mobs::wither::upstream_sync_tests::wither_hunts_what_the_bound_wither_friends_tag_leaves_out lib daily resources

@@ -77,7 +77,7 @@ impl BiomeSourceDefinition {
     /// Only a mod's registered source reads the world's `seed`.
     pub fn resolve(
         &self,
-        presets: &BTreeMap<String, String>,
+        presets: &BTreeMap<String, String>, // LOOKUP
         seed: i64,
     ) -> Result<ResolvedBiomeSource, BiomeSourceError> {
         Ok(match self {
@@ -180,6 +180,14 @@ pub enum BiomeSourceResolver<'a> {
     Registered(&'a LevelBiomeSource<String>),
 }
 impl<'a> BiomeSourceResolver<'a> {
+    /// Clears the previous-leaf tie cache so the next lookup matches a fresh resolver.
+    pub fn reset(&mut self) {
+        match self {
+            Self::MultiNoise(source) => source.reset(),
+            Self::Regions(source) => source.reset(),
+            Self::Fixed(_) | Self::Checkerboard(_) | Self::End(..) | Self::Registered(_) => {}
+        }
+    }
     pub fn sample(
         &mut self,
         context: &mut SamplerContext,

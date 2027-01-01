@@ -23,14 +23,21 @@ const POS: [i32; 3] = [2, 64, 2];
 const BLOCK: &str = "fixture:machine";
 const ENTITY: &str = "fixture:machine_entity";
 
-fn entity<'a>(game: &'a sunrise_gameplay::game::ServerGame<'_>) -> &'a ModBlockEntity {
-    let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get(&KEY) else {
+fn entity<'a>(
+    _game: &'a sunrise_gameplay::game::ServerGame<'_>,
+    lp: &'a sunrise_gameplay::game::server_side::ServerTurn,
+) -> &'a ModBlockEntity {
+    let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&KEY) else {
         panic!("fixture mod block entity missing");
     };
     entity
 }
-fn changed(game: &sunrise_gameplay::game::ServerGame<'_>, before: ModRevision) {
-    let entity = entity(game);
+fn changed(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    before: ModRevision,
+) {
+    let entity = entity(game, lp);
     assert_ne!(
         entity.revision(),
         before,
@@ -41,17 +48,30 @@ fn changed(game: &sunrise_gameplay::game::ServerGame<'_>, before: ModRevision) {
         [71, -3, 907],
         "runtime menu data survives loading"
     );
-    assert!(game.world.modified.contains(&(0, 0)), "chunk must be dirty");
     assert!(
-        game.world.block_log.as_ref().unwrap().contains(&KEY),
+        lp.common.lv.world.modified.contains(&(0, 0)),
+        "chunk must be dirty"
+    );
+    assert!(
+        lp.common
+            .lv
+            .world
+            .block_log
+            .as_ref()
+            .unwrap()
+            .contains(&KEY),
         "normal update must be queued"
     );
 }
-fn run(game: &mut sunrise_gameplay::game::ServerGame<'_>, command: &str) -> ModRevision {
-    let before = entity(game).revision();
-    game.world.modified.clear();
-    game.world.block_log.as_mut().unwrap().clear();
-    assert!(game.run_command(command), "{command}");
+fn run(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    command: &str,
+) -> ModRevision {
+    let before = entity(game, lp).revision();
+    lp.common.lv.world.modified.clear();
+    lp.common.lv.world.block_log.as_mut().unwrap().clear();
+    assert!(game.run_command(lp, command), "{command}");
     before
 }
 
@@ -158,39 +178,40 @@ fn actual_data_commands_preserve_same_mod_entity_runtime_state() {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.world = World::new(game.res.facts().air, 1);
+        game.with_turn(|game, lp| {game.replace_world_for_test(lp, World::new(game.res.facts().air, 1));
         let containers = game.native_containers();
-        game.world.block_entities.set_mod_containers(containers);
-        game.world
+        lp.common.lv.world.block_entities.set_mod_containers(containers);
+        lp.common.lv
+            .world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
         let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
-        game.world.set(POS[0], POS[1], POS[2], state).unwrap();
+        lp.common.lv.world.set(POS[0], POS[1], POS[2], state).unwrap();
         let initial = parse_snbt(
         r#"{id:"fixture:machine_entity",x:2,y:64,z:2,fuel:4,Opaque:{typed:[L;7L,-9L]},Items:[{Slot:0b,id:"minecraft:coal",count:2}]}"#,
     ).unwrap().0;
         let (_, initial) = save::decode_block_entity(&initial).unwrap();
-        game.world.block_entities.insert(KEY, initial);
-        let Some(BlockEntity::Mod(initial)) = game.world.block_entities.get_mut(&KEY) else {
+        lp.common.lv.world.block_entities.insert(KEY, initial);
+        let Some(BlockEntity::Mod(initial)) = lp.common.lv.world.block_entities.get_mut(&KEY) else {
             panic!()
         };
         initial.data = vec![71, -3, 907];
         let transient_allocation = initial.data.as_ptr();
-        game.world.block_log = Some(Vec::new());
+        lp.common.lv.world.block_log = Some(Vec::new());
         game.build_registries();
         game.set_allow_commands(true);
 
         let before = run(
-            &mut game,
-            r#"data merge block 2 64 2 {fuel:41,Opaque:{added:9s},Items:[{Slot:1b,id:"minecraft:diamond",count:3,components:{"minecraft:custom_data":{stamp:8b}}},{Slot:3b,raw:"keep"}]}"#,
+            game,
+            lp, r#"data merge block 2 64 2 {fuel:41,Opaque:{added:9s},Items:[{Slot:1b,id:"minecraft:diamond",count:3,components:{"minecraft:custom_data":{stamp:8b}}},{Slot:3b,raw:"keep"}]}"#,
         );
-        changed(&game, before);
-        let loaded = entity(&game);
+        changed(game, lp, before);
+        let loaded = entity(game, lp);
         assert_eq!(loaded.id(), ENTITY);
         assert_eq!(loaded.data.as_ptr(), transient_allocation);
-        assert_eq!(loaded.nbt.get(&"fuel".into()), Some(&Tag::Int(41)));
+        assert_eq!(loaded.nbt.get_str("fuel"), Some(&Tag::Int(41)));
         assert_eq!(
-            loaded.nbt.get(&"Opaque".into()),
+            loaded.nbt.get_str("Opaque"),
             Some(&Tag::compound([
                 ("typed", Tag::LongArray(vec![7, -9])),
                 ("added", Tag::Short(9)),
@@ -212,90 +233,93 @@ fn actual_data_commands_preserve_same_mod_entity_runtime_state() {
             Some(&Tag::compound([("stamp", Tag::Byte(8))]))
         );
 
-        let before = run(&mut game, "data remove block 2 64 2 Opaque.typed");
-        changed(&game, before);
+        let before = run(game, lp, "data remove block 2 64 2 Opaque.typed");
+        changed(game, lp, before);
         assert_eq!(
-            entity(&game).nbt.get(&"Opaque".into()),
+            entity(game, lp).nbt.get_str("Opaque"),
             Some(&Tag::compound([("added", Tag::Short(9))]))
         );
-        assert_eq!(entity(&game).items[1].as_ref().unwrap().count, 3);
-        let projected = game.data_of(&DataRef::Block(POS)).unwrap();
+        assert_eq!(entity(game, lp).items[1].as_ref().unwrap().count, 3);
+        let projected = game.data_of(lp, &DataRef::Block(POS)).unwrap();
         let expected = parse_snbt(r#"[{Slot:1b,id:"minecraft:diamond",count:3,components:{"minecraft:custom_data":{stamp:8b}}},{Slot:3b,raw:"keep"}]"#).unwrap().0;
         assert_eq!(projected.get("Items"), Some(&expected));
-        let before = run(&mut game, "data remove block 2 64 2 Items");
-        changed(&game, before);
-        assert!(entity(&game).items.iter().all(Option::is_none));
-        assert!(!entity(&game).nbt.contains_key(&"Items".into()));
+        let before = run(game, lp, "data remove block 2 64 2 Items");
+        changed(game, lp, before);
+        assert!(entity(game, lp).items.iter().all(Option::is_none));
+        assert!(!entity(game, lp).nbt.contains_key(&"Items".into()));
         assert_eq!(
-            game.data_of(&DataRef::Block(POS)).unwrap().get("Items"),
-            None
+            game.data_of(lp, &DataRef::Block(POS)).unwrap().get("Items"),
+            Some(&Tag::List(Vec::new()))
         );
         assert_eq!(
-            game.slots_named(&Owner::Block(POS), "container.*"),
+            game.slots_named(lp, &Owner::Block(POS), "container.*"),
             [0, 1, 2, 3].map(|index| Slot::Block(POS, index))
         );
         run(
-            &mut game,
-            "item replace block 2 64 2 container.3 with minecraft:diamond",
+            game,
+            lp, "item replace block 2 64 2 container.3 with minecraft:diamond",
         );
-        let stack = entity(&game).items[3].as_ref().unwrap();
+        let stack = entity(game, lp).items[3].as_ref().unwrap();
         assert_eq!(stack.item.as_ref(), "minecraft:diamond");
         assert_eq!(stack.count, 1);
-        let before = run(&mut game, "data remove block 2 64 2 Items");
-        changed(&game, before);
-        assert!(entity(&game).items.iter().all(Option::is_none));
+        let before = run(game, lp, "data remove block 2 64 2 Items");
+        changed(game, lp, before);
+        assert!(entity(game, lp).items.iter().all(Option::is_none));
 
-        let before = run(&mut game, "data remove block 2 64 2 Opaque");
-        changed(&game, before);
-        assert!(!entity(&game).nbt.contains_key(&"Opaque".into()));
+        let before = run(game, lp, "data remove block 2 64 2 Opaque");
+        changed(game, lp, before);
+        assert!(!entity(game, lp).nbt.contains_key(&"Opaque".into()));
 
         // Unknown, non-inventory Items belongs to the mod's opaque saved data.
-        let before = run(&mut game, "data merge block 2 64 2 {Items:{opaque:5b}}");
-        changed(&game, before);
-        assert!(entity(&game).items.iter().all(Option::is_none));
+        let before = run(game, lp, "data merge block 2 64 2 {Items:{opaque:5b}}");
+        changed(game, lp, before);
+        assert!(entity(game, lp).items.iter().all(Option::is_none));
         assert_eq!(
-            entity(&game).nbt.get(&"Items".into()),
+            entity(game, lp).nbt.get_str("Items"),
             Some(&Tag::compound([("opaque", Tag::Byte(5))]))
         );
-        let before = run(&mut game, "data remove block 2 64 2 Items");
-        changed(&game, before);
-        assert!(!entity(&game).nbt.contains_key(&"Items".into()));
+        let before = run(game, lp, "data remove block 2 64 2 Items");
+        changed(game, lp, before);
+        assert!(!entity(game, lp).nbt.contains_key(&"Items".into()));
 
         // A registered additional valid type can replace the current entity;
         // the replacement has fresh runtime state and identity.
         let before = run(
-            &mut game,
-            r#"data merge block 2 64 2 {id:"fixture:replacement",fuel:12}"#,
+            game,
+            lp, r#"data merge block 2 64 2 {id:"fixture:replacement",fuel:12}"#,
         );
-        assert_ne!(entity(&game).revision(), before);
-        assert!(entity(&game).data.is_empty());
-        assert_eq!(entity(&game).id(), "fixture:replacement");
-        assert_eq!(entity(&game).nbt.get(&"fuel".into()), Some(&Tag::Int(12)));
-        assert_eq!(game.world.block(POS[0], POS[1], POS[2]), state);
+        assert_ne!(entity(game, lp).revision(), before);
+        assert!(entity(game, lp).data.is_empty());
+        assert_eq!(entity(game, lp).id(), "fixture:replacement");
+        assert_eq!(entity(game, lp).nbt.get_str("fuel"), Some(&Tag::Int(12)));
+        assert_eq!(lp.common.lv.world.block(POS[0], POS[1], POS[2]), state);
 
         // Persistence/chunk loading still constructs a fresh live entity; neither
         // the identity nor runtime menu data is encoded in the normal saved tag.
-        let saved = game.data_of(&DataRef::Block(POS)).unwrap();
-        let before = entity(&game).revision();
+        let saved = game.data_of(lp, &DataRef::Block(POS)).unwrap();
+        let before = entity(game, lp).revision();
         let (_, decoded) = save::decode_block_entity(&saved).unwrap();
-        game.world.block_entities.load_chunk(vec![(KEY, decoded)]);
-        assert_ne!(entity(&game).revision(), before);
-        assert!(entity(&game).data.is_empty());
-        assert_eq!(game.data_of(&DataRef::Block(POS)).unwrap(), saved);
+        lp.common.lv
+            .world
+            .block_entities
+            .load_chunk(vec![(KEY, decoded)]);
+        assert_ne!(entity(game, lp).revision(), before);
+        assert!(entity(game, lp).data.is_empty());
+        assert_eq!(game.data_of(lp, &DataRef::Block(POS)).unwrap(), saved);
 
         game.native_lifecycle
             .begin_open(Some(mod_api::Authority::IntegratedServer));
         game.options.dedicated = Some(Vec::new());
-        let level = game.level("minecraft:overworld").unwrap();
-        let handle = game.block_entity(level, POS).unwrap();
+        let level = game.level(lp, "minecraft:overworld").unwrap();
+        let handle = game.block_entity(lp, level, POS).unwrap();
         assert_eq!(
-            handle.merge_data(&mut game, [("count".into(), Tag::Int(3))].into()),
+            handle.merge_data(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, [("count".into(), Tag::Int(3))].into()),
             Ok(true)
         );
         assert_eq!(
-            handle.data(&game).unwrap().get(&"count".into()),
+            handle.data(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }).unwrap().get_str("count"),
             Some(&mod_api::Tag::Int(3))
-        );
+        );});
     });
 }
 

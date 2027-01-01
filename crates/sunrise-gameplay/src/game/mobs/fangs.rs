@@ -1,236 +1,290 @@
 //! Evoker fangs (`EvokerFangs`): rising out of the floor after a delay,
 //! biting what stands on them for 6 damage, sinking back after 22 ticks.
 use crate::game::ServerGame;
-use crate::game::server_side::lan_entities::advance_entity_id_counter;
-use sunrise_core::geometry::Vec3;
+use crate::game::server_side::creatures_server::borrowed_tick::{lend_mob_synced, mob_read};
+use crate::game::server_side::{ServerAtRef, acting_state::mob_key_of};
+use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_gameplay_common::game::fangs_common::{Fangs, fang_attack_pitch};
 use sunrise_sim::mobs::Species;
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase, RemovalReason},
+    cold::ColdBase,
+    key::EntityKey,
+};
+
+/// `EvokerFangs`' 0.5 x 0.8 box at `at`.
+fn fangs_bounds(at: Vec3) -> Aabb {
+    Aabb::new(
+        Vec3::new(at.x - 0.25, at.y, at.z - 0.25),
+        Vec3::new(at.x + 0.25, at.y + f64::from(0.8_f32), at.z + 0.25),
+    )
+}
 
 impl ServerGame<'_> {
-    pub fn add_fangs(&mut self, at: [f64; 3], yaw: f32, delay: i32, owner: u32) {
-        advance_entity_id_counter(&mut self.server.next_entity);
-        self.common
-            .insert_fangs(self.server.next_entity, at, yaw, delay, owner);
+    pub fn add_fangs(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        at: [f64; 3],
+        yaw: f32,
+        delay: i32,
+        owner: u32,
+    ) {
+        let id = self.take_entity_id();
+        let uuid = sunrise_sim::save::insecure_uuid(&mut sunrise_level::random_source::entity());
+        if let Some(key) = self.spawn_fangs(lp, (id, uuid), (at, yaw), Fangs::new(delay, owner)) {
+            self.lan_add_joined(lp, key);
+        }
     }
 
-    pub fn fangs_to_nbt(&self, f: &Fangs, uuid: [i32; 4]) -> sunrise_core::nbt::Tag {
-        sunrise_sim::entity_nbt::evoker_fangs_to_nbt(
-            Vec3::new(f.pos[0], f.pos[1], f.pos[2]),
-            f.motion,
-            f.fire_ticks,
-            f.yaw,
-            f.warmup,
-            self.common.persist.uuids.get(&f.owner).copied(),
+    /// Files `body` in the store and the fangs column as entity `id` at `at` facing `yaw`.
+    pub(in crate::game) fn spawn_fangs(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        (id, uuid): (u32, [i32; 4]),
+        (at, yaw): ([f64; 3], f32),
+        body: Fangs,
+    ) -> Option<EntityKey> {
+        let entity_id = mod_api::EntityId::new(id)?;
+        let position = Vec3::new(at[0], at[1], at[2]);
+        let mut base = EntityBase::new(
+            entity_id,
+            mod_api::__private::entity_types::EVOKER_FANGS,
             uuid,
-            self.common.persist.raw.get(&f.id),
-        )
+            position,
+            DEFAULT_MAX_AIR,
+        );
+        base.yaw = yaw;
+        let mut edit = self.edit_server_tx(lp);
+        let key = edit
+            .spawn(base, ColdBase::new(), fangs_bounds(position), true)
+            .ok()?;
+        edit.commit()?;
+        lp.common.lv.bodies.fangs.insert(key, body);
+        self.native_joins_flush(lp, false, 0);
+        Some(key)
+    }
+
+    pub fn fangs_to_nbt(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        uuid: [i32; 4],
+    ) -> Option<sunrise_core::nbt::Tag> {
+        let (base, f) = (
+            lp.common.lv.store.base(key)?,
+            lp.common.lv.bodies.fangs.get(key)?,
+        );
+        let owner = mod_api::EntityId::new(f.owner)
+            .and_then(|owner_id| self.entity_uuid_in_level(lp, owner_id.get()));
+        Some(sunrise_sim::entity_nbt::evoker_fangs_to_nbt(
+            base.position(),
+            base.velocity,
+            base.fire_ticks,
+            base.yaw,
+            f.warmup,
+            owner,
+            uuid,
+            lp.common.lv.store.raw(key),
+        ))
     }
     pub(in crate::game::server_side) fn loaded_fangs_owner(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         tag: &sunrise_core::nbt::Tag,
     ) -> u32 {
         match tag.get("Owner") {
             Some(sunrise_core::nbt::Tag::IntArray(v)) => v.as_slice().try_into().ok(),
             _ => None,
         }
-        .and_then(|u| self.mob_by_uuid(u))
+        .and_then(|u| self.mob_by_uuid(lp, u))
         .unwrap_or(0)
     }
 
-    #[inline(always)]
-    fn with_lifted_fangs<R>(
-        &mut self,
-        order: sunrise_sim::join_seq::RestoreOrder,
-        work: impl FnOnce(&mut Self, &mut sunrise_sim::join_seq::ResidentList<Fangs>) -> R,
-    ) -> R {
-        let mut list = self.common.entities.fangs.list.lift();
-        let result = work(self, &mut list);
-        self.common.entities.fangs.list.restore(list, order);
-        result
+    /// `Entity.discard` of the fangs `key`: out of the store and its column, scoreboard and tables told.
+    fn remove_fangs_key(&mut self, lp: &mut crate::game::server_side::ServerTurn, key: EntityKey) {
+        let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
+            return;
+        };
+        let (id, uuid) = (base.id.get(), base.uuid);
+        crate::game::record_departure!(
+            lp.common.lv.dim(),
+            id,
+            "minecraft:evoker_fangs",
+            Some("discarded")
+        );
+        self.edit_server(lp).remove(key, RemovalReason::Discarded);
+        lp.common.lv.bodies.fangs.remove(key);
+        self.common
+            .score
+            .board
+            .entity_removed(&sunrise_sim::save::uuid_text(uuid));
+        self.forget_entity(lp, id);
+        self.native_entity_left(lp, id);
     }
 
-    /// `EvokerFangs.tick`.
-    pub fn tick_fangs(&mut self) {
-        sunrise_threads::work::clear_work();
-        // ServerLevel.tick: only entities in entity-ticking chunks that joined before the pass tick.
-        let ticking = self.entity_ticking_area();
-        let through = self.server.ticked_entities_through;
-        self.with_lifted_fangs(
-            sunrise_sim::join_seq::RestoreOrder::SurvivorsFirst,
-            |game, list| {
-                #[cfg(any(test, feature = "test-support"))]
-                crate::game::server_side::entity_server::taken_pass_tests::after_take(game);
-                #[cfg(feature = "state-digest")]
-                let dim = game.common.dim;
-                list.retain_mut(|f| {
-                    if f.id > through || !ticking(f.pos[0].floor() as i32, f.pos[2].floor() as i32)
-                    {
-                        return true;
-                    }
-                    crate::game::record_turn!(dim, f.id, "minecraft:evoker_fangs", None);
-                    game.fangs_fluid_step(f);
-                    // Entity.baseTick: the fangs burn down; their hurt does nothing.
-                    if f.fire_ticks > 0 {
-                        f.fire_ticks -= 1;
-                    }
-                    f.synced_fire = f.fire_ticks > 0 || f.has_visual_fire;
-                    f.warmup = f.warmup.wrapping_sub(1);
-                    if f.warmup >= 0 {
-                        return true;
-                    }
-                    if f.warmup == -8 {
-                        game.fangs_bite(f);
-                    }
-                    if !f.started {
-                        f.started = true;
-                        game.lan_entity_event(f.id as i32, 4, f.pos);
-                        let _pitch = fang_attack_pitch(&mut f.random);
-                    }
-                    f.life -= 1;
-                    let keep = f.life >= 0;
-                    if !keep {
-                        crate::game::record_departure!(
-                            dim,
-                            f.id,
-                            "minecraft:evoker_fangs",
-                            Some("discarded")
-                        );
-                    }
-                    keep
-                });
-            },
-        );
+    /// `EvokerFangs.tick` for the fangs `key`: `baseTick`'s fire, then the warmup, the bite and the 22 ticks of life.
+    pub fn tick_fangs_body(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) -> sunrise_game_data::Result<()> {
+        self.burn_down_inert(lp, key);
+        let Some(base) = lp.common.lv.store.base(key).filter(|b| !b.is_removed()) else {
+            return Ok(());
+        };
+        let (id, p) = (base.id.get(), base.position());
+        let Some(f) = lp.common.lv.bodies.fangs.get_mut(key) else {
+            return Ok(());
+        };
+        f.warmup = f.warmup.wrapping_sub(1);
+        if f.warmup >= 0 {
+            return Ok(());
+        }
+        if f.warmup == -8 {
+            self.fangs_bite(lp, key);
+        }
+        let Some(f) = lp.common.lv.bodies.fangs.get_mut(key) else {
+            return Ok(());
+        };
+        let first = !std::mem::replace(&mut f.started, true);
+        f.life -= 1;
+        let keep = f.life >= 0;
+        if first {
+            self.lan_entity_event(lp, id as i32, 4, [p.x, p.y, p.z]);
+            if let Some(random) = lp.common.lv.store.random_mut(key) {
+                let _pitch = fang_attack_pitch(random);
+            }
+        }
+        if !keep {
+            self.remove_fangs_key(lp, key);
+        }
+        Ok(())
     }
-    /// `Entity.baseTick`'s `updateFluidInteraction` for fangs (0.5F x 0.8F): the
-    /// currents of the water and lava the box touches add to the motion.
-    pub(in crate::game::server_side) fn fangs_fluid_step(&self, f: &mut Fangs) {
-        let at = Vec3::new(f.pos[0], f.pos[1], f.pos[2]);
-        let bounds = sunrise_core::geometry::Aabb::new(
-            Vec3::new(at.x - 0.25, at.y, at.z - 0.25),
-            Vec3::new(at.x + 0.25, at.y + f64::from(0.8_f32), at.z + 0.25),
-        );
-        // EntityDimensions.scalable: the eye at 0.85 of the height.
-        let eye = at.y + f64::from(0.8_f32 * 0.85);
-        sunrise_sim::entities::update_entity_fluids(
-            bounds,
-            at,
-            eye,
-            &mut f.motion,
-            &self.common.world,
-            &self.common.res.motion().fluids,
-            &self.common.loop_context,
-        );
-    }
-    /// `dealDamageTo` everything alive in the fangs' box (0.5 x 0.8,
-    /// inflated 0.2 sideways) but the evoker's allies.
-    pub(in crate::game::server_side) fn fangs_bite(&mut self, f: &Fangs) {
+    /// `dealDamageTo` everything alive in the fangs' box (0.5 x 0.8, inflated 0.2 sideways) but the evoker's allies.
+    pub(in crate::game::server_side) fn fangs_bite(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        let (Some(base), Some(fangs_owner)) = (
+            lp.common.lv.store.base(key),
+            lp.common.lv.bodies.fangs.get(key).map(|f| f.owner),
+        ) else {
+            return;
+        };
+        let (fangs_id, at) = (base.id.get(), base.position());
+        let pos = [at.x, at.y, at.z];
         let half = 0.25 + 0.2;
-        let lo = Vec3::new(f.pos[0] - half, f.pos[1], f.pos[2] - half);
-        let hi = Vec3::new(f.pos[0] + half, f.pos[1] + 0.8, f.pos[2] + half);
-        let b = sunrise_core::geometry::Aabb::new(lo, hi);
-        // Every player in the box, the server's players too.
-        let pos = f.pos;
-        // `EvokerFangs.dealDamageTo`: indirectMagic(fangs, owner) while the
-        // owner lives, plain magic (nobody to name) once it is gone.
-        let owner = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .any(|m| m.core.id == f.owner && m.alive())
-            .then_some(f.owner);
-        let bite = move |g: &mut Self| {
-            if let Some(p) = g.player_view()
+        let lo = Vec3::new(at.x - half, at.y, at.z - half);
+        let hi = Vec3::new(at.x + half, at.y + 0.8, at.z + half);
+        let area = Aabb::new(lo, hi);
+        // `EvokerFangs.dealDamageTo`: indirectMagic(fangs, owner) while the owner lives, plain magic once it is gone.
+        let owner = mob_key_of(lp, fangs_owner)
+            .and_then(|k| mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, k))
+            .is_some_and(|r| r.synced.alive())
+            .then_some(fangs_owner);
+        let bite = move |g: &mut Self, lp: &mut crate::game::server_side::ServerTurn| {
+            if let Some(p) = g.player_view(lp)
                 && p.alive
-                && p.bounds.intersects(b)
+                && p.bounds.intersects(area)
             {
                 let kind = match owner {
                     Some(_) => "minecraft:indirect_magic",
                     None => "minecraft:magic",
                 };
-                g.mob_hits_player_caused(6.0, pos, kind, owner);
+                g.mob_hits_player_caused(lp, 6.0, pos, kind, owner);
             }
         };
-        bite(self);
-        self.each_guest_hit(bite);
-        // `Entity.isAlliedTo`: the owner's or the target's
-        // `considersEntityAsAlly`, teams included.
-        let teams = self.mob_teams();
-        let illagers: Vec<u32> = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .filter(|m| is_illager(m.species()))
-            .map(|m| m.core.id)
-            .collect();
-        // A missing owner hurts everyone (`currentOwner == null`).
-        let owner_known = illagers.contains(&f.owner);
-        let team_of = |id: u32| teams.of(sunrise_sim::mobs::Who::Mob(id));
-        let allies: Vec<u32> = if owner_known {
-            self.common
-                .entities
-                .mobs
-                .iter()
-                .filter(|m| {
-                    let other = Party {
-                        illager: is_illager(m.species()),
-                        team: team_of(m.core.id),
-                    };
-                    let root = (m.species() == Species::Vex)
-                        .then_some(m.extra.counter2 as u32)
-                        .filter(|r| illagers.contains(r))
-                        .map(|r| {
-                            (
-                                r == f.owner,
-                                Party {
-                                    illager: true,
-                                    team: team_of(r),
-                                },
-                            )
-                        });
-                    let owner = Party {
-                        illager: true,
-                        team: team_of(f.owner),
-                    };
-                    fangs_allied(owner, other, root)
+        bite(self, lp);
+        self.each_guest_hit(lp, bite);
+        // `Entity.isAlliedTo`: the owner's or the target's `considersEntityAsAlly`, teams included.
+        let victims: Vec<(EntityKey, u32)> = {
+            let store = &lp.common.lv.store;
+            let mobs = &lp.common.lv.bodies.mobs;
+            let live = move || {
+                mobs.iter().filter_map(move |(k, m)| {
+                    Some((k, m, store.base(k).filter(|b| !b.is_removed())?))
                 })
-                .map(|m| m.core.id)
+            };
+            let illagers: Vec<u32> = live()
+                .filter(|(_, m, _)| is_illager(m.species()))
+                .map(|(_, _, b)| b.id.get())
+                .collect();
+            // A missing owner hurts everyone (`currentOwner == null`).
+            let owner_known = illagers.contains(&fangs_owner);
+            let at_ref = ServerAtRef { g: self, lp: &*lp };
+            let teams = at_ref.teams_view();
+            let team_of = |id: u32| teams.of(sunrise_sim::mobs::Who::Mob(id));
+            let allies: Vec<u32> = if owner_known {
+                live()
+                    .filter(|(_, m, b)| {
+                        let id = b.id.get();
+                        let other = Party {
+                            illager: is_illager(m.species()),
+                            team: team_of(id),
+                        };
+                        let root = (m.species() == Species::Vex)
+                            .then_some(m.extra.counter2 as u32)
+                            .filter(|r| illagers.contains(r))
+                            .map(|r| {
+                                (
+                                    r == fangs_owner,
+                                    Party {
+                                        illager: true,
+                                        team: team_of(r),
+                                    },
+                                )
+                            });
+                        let owner = Party {
+                            illager: true,
+                            team: team_of(fangs_owner),
+                        };
+                        fangs_allied(owner, other, root)
+                    })
+                    .map(|(_, _, b)| b.id.get())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // A hurt can run server hooks that change the mobs: keep the victims by identity.
+            live()
+                .filter(|(_, m, b)| {
+                    b.id.get() != fangs_owner
+                        && !allies.contains(&b.id.get())
+                        && m.bounds(b).intersects(area)
+                })
+                .map(|(k, _, b)| (k, b.id.get()))
                 .collect()
-        } else {
-            Vec::new()
         };
         let attacker = owner.map(sunrise_sim::mobs::Who::Mob);
-        // A hurt can run server hooks that change the mob list. Keep the selected
-        // victims by identity, as `EvokerFangs.tick` does before `dealDamageTo`.
-        let victims: Vec<_> = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .filter(|m| {
-                m.core.id != f.owner && !allies.contains(&m.core.id) && m.bounds().intersects(b)
-            })
-            .map(|m| m.core.id)
-            .collect();
-        for id in victims {
-            let Some(index) = self.common.mob_index.find(&self.common.entities.mobs, id) else {
+        for (victim_key, id) in victims {
+            let Some(mut base) = lp.common.lv.store.base(victim_key).copied() else {
                 continue;
             };
-            if !self.common.entities.mobs[index].alive() {
+            if base.is_removed()
+                || !mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, victim_key)
+                    .is_some_and(|r| r.synced.alive())
+            {
                 continue;
             }
+            let Some(mut synced) = lend_mob_synced(&lp.common.lv.store, victim_key) else {
+                continue;
+            };
             // So `living_knockback` sees who the fangs' owner is and what they hold.
-            let attack = self.attack_of_who(attacker);
-            let plan = self.prepare_knockback_credit(id as i32, attacker, &attack);
+            let attack = self.attack_of_who(lp, attacker);
+            let plan = self.prepare_knockback_credit(lp, id as i32, attacker, &attack);
             // The hit's causing entity, lent to its listeners beside the victim.
-            let causing = self.causer_id(attacker);
-            let decision = crate::game::entity_server::causer_decision!(self, causing);
-            let mut credit = plan.lend(&mut self.server.last_hurt_by_player);
-            let (victim, lend) =
-                crate::game::entity_server::victim_and_causer!(self, index, causing, decision);
+            let causing = self.causer_id(lp, attacker);
+            let decision = crate::game::entity_server::causer_decision!(lp; self, causing);
+            let hit_dim = lp.common.lv.dim();
+            let mut credit = plan.lend(victim_key, &mut lp.common.lv.bodies.living);
+            crate::game::entity_server::victim_and_causer!(lp;
+                self, victim_key, causing, decision => victim, lend
+            );
             let hurt = victim.damage(
-                crate::game::entity_server::damage_level_of!(self, &attack, &mut credit, lend),
+                &mut base,
+                &mut synced,
+                crate::game::entity_server::damage_level_at!(hit_dim; lp; self, &attack, &mut credit, lend),
                 6.0,
                 sunrise_sim::mobs::Damage {
                     kind: if owner.is_some() {
@@ -239,23 +293,25 @@ impl ServerGame<'_> {
                         sunrise_sim::mobs::DamageKind::Magic
                     },
                     attacker,
-                    from: Some(f.pos),
+                    from: Some(pos),
                     // `indirectMagic(this, owner)`; `magic()` names no entity.
                     direct: owner.is_some().then_some("minecraft:evoker_fangs"),
                     direct_on_fire: false,
                     attacker_species: None,
                 },
             );
-            let Some((index, hurt)) = self.complete_mob_hurt(index, hurt) else {
+            self.settle_mob_row(lp, victim_key, Some(&base), Some(&synced));
+            let Some((victim_key, hurt)) = self.complete_mob_hurt(lp, victim_key, hurt) else {
                 continue;
             };
-            self.finish_mob_damage_at(index);
-            self.settle_mob_hurt(id);
+            self.finish_mob_damage_at(lp, victim_key);
+            self.settle_mob_hurt(lp, id);
             if hurt && owner.is_some() {
                 self.mob_post_attack(
+                    lp,
                     id,
                     attacker,
-                    Some((f.id, "minecraft:evoker_fangs")),
+                    Some((fangs_id, "minecraft:evoker_fangs")),
                     Some("minecraft:indirect_magic"),
                 );
             }
@@ -264,6 +320,7 @@ impl ServerGame<'_> {
 }
 /// `EntityTypeTags.ILLAGER` members, the types of `ILLAGER_FRIENDS`.
 pub(in crate::game::server_side) fn is_illager(s: Species) -> bool {
+    // tag: minecraft:illager
     matches!(
         s,
         Species::Evoker | Species::Illusioner | Species::Pillager | Species::Vindicator

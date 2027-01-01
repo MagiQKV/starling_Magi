@@ -2,8 +2,11 @@
 //! bound once at start so a resource load invokes each type's provider directly when reading a
 //! blockstate file naming it (`neoforge:definition_type`).
 use mod_api::{
-    __private::game::{BlockStateDefinitionRegistration, CallbackOwner, CallbackValue},
-    Answered, BlockStateDefinitionFn, BlockStateDefinitionInput, BlockStateModelPick, Identifier,
+    __private::game::{
+        BlockStateDefinitionRegistration, BlockStateProvider, CallbackOwner, CallbackValue,
+    },
+    Answered, BlockModelPropertyFn, BlockStateDefinitionFn, BlockStateDefinitionInput,
+    BlockStateModelPick, ClientHost, Identifier,
 };
 use serde_json::Value;
 use std::{
@@ -16,53 +19,93 @@ struct BoundBlockStateModel {
     instantiate: CallbackValue<Arc<BlockStateDefinitionFn>>,
 }
 
-pub(crate) struct BlockStateModelTable(BTreeMap<String, BoundBlockStateModel>);
+struct BoundModelProperty {
+    value: CallbackValue<Arc<BlockModelPropertyFn>>,
+}
+
+#[derive(Default)]
+pub(crate) struct BlockStateModelTable {
+    types: BTreeMap<String, BoundBlockStateModel>,
+    properties: BTreeMap<String, BoundModelProperty>,
+}
 
 static DEFINITIONS: OnceLock<BlockStateModelTable> = OnceLock::new();
 
 fn freeze(
     definitions: Vec<Answered<BlockStateDefinitionRegistration>>,
 ) -> (BlockStateModelTable, Vec<String>) {
-    let mut bound = BTreeMap::new();
+    let mut table = BlockStateModelTable::default();
     let mut kept = Vec::new();
     for Answered { answer, mod_id, .. } in definitions {
         let id = answer.id;
-        let Some(owner) = CallbackOwner::new(mod_id) else {
-            log::warn!("Block state definition type {id} has no installed owner {mod_id}");
-            CallbackOwner::for_mod(mod_id).dispose(
-                "block state definition",
-                "drop_provider",
-                answer.instantiate,
-            );
-            continue;
-        };
         let key = id.to_string();
-        if let Some(earlier) = bound.insert(
-            key.clone(),
-            BoundBlockStateModel {
-                instantiate: CallbackValue::new(
-                    owner,
-                    "block state definition",
-                    "drop_provider",
-                    answer.instantiate,
-                ),
-            },
-        ) {
-            log::warn!(
-                "Sunrise: block state definition type {key} registered by {} is replaced by {mod_id}'s registration",
-                earlier.instantiate.owner().id()
-            );
-        } else {
-            kept.push(key);
+        let owner = CallbackOwner::new(mod_id);
+        match answer.provider {
+            BlockStateProvider::Definition(instantiate) => {
+                let Some(owner) = owner else {
+                    log::warn!("Block state definition type {id} has no installed owner {mod_id}");
+                    CallbackOwner::for_mod(mod_id).dispose(
+                        "block state definition",
+                        "drop_provider",
+                        instantiate,
+                    );
+                    continue;
+                };
+                let bound = BoundBlockStateModel {
+                    instantiate: CallbackValue::new(
+                        owner,
+                        "block state definition",
+                        "drop_provider",
+                        instantiate,
+                    ),
+                };
+                if let Some(earlier) = table.types.insert(key.clone(), bound) {
+                    log::warn!(
+                        "Sunrise: block state definition type {key} registered by {} is replaced by {mod_id}'s registration",
+                        earlier.instantiate.owner().id()
+                    );
+                } else {
+                    kept.push(key);
+                }
+            }
+            BlockStateProvider::ModelProperty(value) => {
+                let Some(owner) = owner else {
+                    log::warn!("Block model property {id} has no installed owner {mod_id}");
+                    CallbackOwner::for_mod(mod_id).dispose(
+                        "block model property",
+                        "drop_property",
+                        value,
+                    );
+                    continue;
+                };
+                let bound = BoundModelProperty {
+                    value: CallbackValue::new(
+                        owner,
+                        "block model property",
+                        "drop_property",
+                        value,
+                    ),
+                };
+                if let Some(earlier) = table.properties.insert(key.clone(), bound) {
+                    log::warn!(
+                        "Sunrise: block model property {key} registered by {} is replaced by {mod_id}'s registration",
+                        earlier.value.owner().id()
+                    );
+                } else {
+                    kept.push(key);
+                }
+            }
+            _ => {}
         }
     }
-    (BlockStateModelTable(bound), kept)
+    (table, kept)
 }
 
-/// Binds the block-state definition providers native mods registered once at start, before
-/// resources load. Any valid `Identifier` (including `minecraft:` and empty-path ids) is accepted;
-/// a later registration for the same id replaces the earlier one (last-writer-wins) with a warning
-/// naming both mods. Returns the unique ids kept, in first-registration order.
+/// Binds the block-state definition providers and block model properties native mods registered
+/// once at start, before resources load. Any valid `Identifier` (including `minecraft:` and
+/// empty-path ids) is accepted; a later registration for the same id replaces the earlier one
+/// (last-writer-wins) with a warning naming both mods. Returns the unique ids kept, in
+/// first-registration order.
 pub fn register(definitions: Vec<Answered<BlockStateDefinitionRegistration>>) -> Vec<String> {
     let (bound, kept) = freeze(definitions);
     if DEFINITIONS.set(bound).is_err() {
@@ -76,6 +119,37 @@ pub(crate) fn installed_definitions() -> Option<&'static BlockStateModelTable> {
     DEFINITIONS.get()
 }
 
+impl BlockStateModelTable {
+    /// Whether a mod registered block model property `id`.
+    pub(crate) fn has_property(&self, id: &str) -> bool {
+        self.properties.contains_key(id)
+    }
+
+    /// The registered block model properties' current values from `host`, by id. A property that
+    /// answers nothing, or whose mod is disabled or panics, is left out, so its selects draw
+    /// their fallbacks.
+    pub(crate) fn property_values(&self, host: &dyn ClientHost) -> BTreeMap<String, String> {
+        self.properties
+            .iter()
+            .filter_map(|(id, property)| {
+                let owner = property.value.owner();
+                let value = owner
+                    .call("block model property", "block_model_property", || {
+                        (property.value.value())(host)
+                    })
+                    .ok()
+                    .flatten()?;
+                Some((id.clone(), value))
+            })
+            .collect()
+    }
+}
+
+/// The registered block model properties' current values from `host` (none registered: none).
+pub fn model_property_values(host: &dyn ClientHost) -> BTreeMap<String, String> {
+    installed_definitions().map_or_else(BTreeMap::new, |table| table.property_values(host))
+}
+
 /// Each state's variant, by index into `states`, as the bound provider for definition type `kind`
 /// picks them for `block` from the file's JSON `config`. It runs on the resource loader, as a
 /// registration. An error says why the file is refused; the caller names the file.
@@ -86,7 +160,7 @@ pub(crate) fn instantiate(
     config: &Value,
     states: &[Properties],
 ) -> Result<Vec<Option<Variant>>, String> {
-    let Some(entry) = definitions.and_then(|table| table.0.get(kind)) else {
+    let Some(entry) = definitions.and_then(|table| table.types.get(kind)) else {
         return Err(format!("unknown block state definition type {kind}"));
     };
     let block = Identifier::parse(block).map_err(|e| format!("block {block}: {e}"))?;

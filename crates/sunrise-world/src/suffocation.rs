@@ -5,7 +5,7 @@ use crate::{
     registry::BlockStateId,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     io,
     sync::Arc,
 };
@@ -39,8 +39,8 @@ impl<'r> SuffocationRegistry<'r> {
     /// members are canonical block identifiers from the same pinned registry.
     pub fn new(
         collisions: Arc<BlockCollisionRegistry<'r>>,
-        definitions: &BTreeMap<String, SuffocationDefinition>,
-        causes_suffocation: &BTreeSet<String>,
+        definitions: &BTreeMap<String, SuffocationDefinition>, // LOOKUP
+        causes_suffocation: &BTreeSet<String>,                 // LOOKUP
     ) -> io::Result<Self> {
         let registry = collisions.registry();
         if definitions
@@ -50,7 +50,7 @@ impl<'r> SuffocationRegistry<'r> {
         {
             return Err(invalid("unknown suffocation definition or tag member"));
         }
-        let mut full_shapes = HashMap::new();
+        let mut full_shapes = sunrise_core::fast_hash::FxHashMap::default(); // LOOKUP
         let mut rules = Vec::with_capacity(registry.len());
         for index in 0..registry.len() {
             let id = BlockStateId(index as u32);

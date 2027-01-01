@@ -17,13 +17,15 @@ pub(crate) mod camera_type_tests {
     #[ignore = "daily"]
     fn a_client_mod_picks_the_camera_type_f5_cycles_to() {
         with_client_game(|game| {
-            let mut seen = Vec::new();
-            for _ in 0..3 {
-                game.cycle_camera();
-                seen.push(game.camera_type());
-            }
-            use CameraType::*;
-            assert_eq!(seen, [ThirdPersonBack, ThirdPersonFront, FirstPerson]);
+            game.with_here(|game, lp| {
+                let mut seen = Vec::new();
+                for _ in 0..3 {
+                    game.cycle_camera(lp);
+                    seen.push(game.camera_type());
+                }
+                use CameraType::*;
+                assert_eq!(seen, [ThirdPersonBack, ThirdPersonFront, FirstPerson]);
+            });
         });
         let heard = Arc::new(Mutex::new(Vec::new()));
         let mods: mod_api::Mods = vec![ModEntry::new(
@@ -33,23 +35,25 @@ pub(crate) mod camera_type_tests {
         .into();
         with_mods(mods, || {
             with_client_game(|game| {
-                use CameraType::*;
-                game.cycle_camera();
-                assert_eq!(game.camera_type(), ThirdPersonBack);
-                game.cycle_camera();
-                assert_eq!(game.camera_type(), FirstPerson, "the front view is skipped");
-                game.set_camera_type(ThirdPersonFront);
-                assert_eq!(game.camera_type(), ThirdPersonFront);
-                assert_eq!(
-                    game.client.camera_type, FirstPerson,
-                    "the request is pending"
-                );
-                assert_eq!(heard.lock().unwrap().len(), 2, "setting is not a cycle");
-                game.cycle_camera();
-                assert_eq!(
-                    game.client.camera_type, FirstPerson,
-                    "F5's final choice wins"
-                );
+                game.with_here(|game, lp| {
+                    use CameraType::*;
+                    game.cycle_camera(lp);
+                    assert_eq!(game.camera_type(), ThirdPersonBack);
+                    game.cycle_camera(lp);
+                    assert_eq!(game.camera_type(), FirstPerson, "the front view is skipped");
+                    game.set_camera_type(ThirdPersonFront);
+                    assert_eq!(game.camera_type(), ThirdPersonFront);
+                    assert_eq!(
+                        game.client.camera_type, FirstPerson,
+                        "the request is pending"
+                    );
+                    assert_eq!(heard.lock().unwrap().len(), 2, "setting is not a cycle");
+                    game.cycle_camera(lp);
+                    assert_eq!(
+                        game.client.camera_type, FirstPerson,
+                        "F5's final choice wins"
+                    );
+                });
             });
         });
         use CameraType::*;
@@ -124,21 +128,26 @@ pub(crate) mod camera_type_tests {
         .into();
         with_mods(mods, || {
             with_client_game(|game| {
-                game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-                game.client.title.0 = None;
-                game.client.spectated_post_effect = Some("minecraft:creeper");
-                let posed = game.test_frame_camera(1.0).unwrap();
-                assert_eq!(game.client.camera_type, CameraType::ThirdPersonBack);
-                assert_eq!(game.camera_type(), CameraType::ThirdPersonBack);
-                assert_eq!(game.client.spectated_post_effect, None);
-                // The overridden yaw faces north, backing off 4 blocks south along +Z.
-                assert_eq!([posed.0.x, posed.0.z], [0.0, 4.0]);
-                assert_eq!((posed.1, posed.2, posed.3), (180.0, 0.0, 180.0));
-                assert_eq!(
-                    game.client.view.eye_rotation,
-                    [0.0, 0.0],
-                    "entity look is unchanged"
-                );
+                game.with_here(|game, lp| {
+                    lp.common
+                        .pl
+                        .player
+                        .set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
+                    game.client.title.0 = None;
+                    game.client.spectated_post_effect = Some("minecraft:creeper");
+                    let posed = game.test_frame_camera(lp, 1.0).unwrap();
+                    assert_eq!(game.client.camera_type, CameraType::ThirdPersonBack);
+                    assert_eq!(game.camera_type(), CameraType::ThirdPersonBack);
+                    assert_eq!(game.client.spectated_post_effect, None);
+                    // The overridden yaw faces north, backing off 4 blocks south along +Z.
+                    assert_eq!([posed.0.x, posed.0.z], [0.0, 4.0]);
+                    assert_eq!((posed.1, posed.2, posed.3), (180.0, 0.0, 180.0));
+                    assert_eq!(
+                        game.client.view.eye_rotation,
+                        [0.0, 0.0],
+                        "entity look is unchanged"
+                    );
+                });
             });
         });
         assert_eq!(calls.angles.load(Ordering::Relaxed), 1);
@@ -174,31 +183,36 @@ pub(crate) mod camera_type_tests {
             vec![ModEntry::new("edit-x", Box::new(EditX))].into(),
             || {
                 with_client_game(|game| {
-                    game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-                    game.previous_position = Vec3::ZERO;
-                    game.client.title.0 = None;
-                    game.yaw = 180.0;
-                    game.client.view.eye_height = 1.0;
-                    game.client.view.eye_height_old = 1.0;
-                    game.client.camera_type = CameraType::ThirdPersonBack;
-                    let behind = game.camera_view(1.0).unwrap().0;
-                    assert_eq!(
-                        behind.z, 4.0,
-                        "third person looked north, backing off south"
-                    );
-                    let (position, _, _, _) = game.test_frame_camera(1.0).unwrap();
-                    assert_eq!(game.client.camera_type, CameraType::FirstPerson);
-                    assert_eq!(
-                        position.to_array(),
-                        [12.0, 1.0, 4.0],
-                        "an explicit Z equal to the detached placement stays pinned"
-                    );
+                    game.with_here(|game, lp| {
+                        lp.common
+                            .pl
+                            .player
+                            .set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
+                        game.previous_position = Vec3::ZERO;
+                        game.client.title.0 = None;
+                        lp.common.pl.yaw = 180.0;
+                        game.client.view.eye_height = 1.0;
+                        game.client.view.eye_height_old = 1.0;
+                        game.client.camera_type = CameraType::ThirdPersonBack;
+                        let behind = game.camera_view(lp, 1.0).unwrap().0;
+                        assert_eq!(
+                            behind.z, 4.0,
+                            "third person looked north, backing off south"
+                        );
+                        let (position, _, _, _) = game.test_frame_camera(lp, 1.0).unwrap();
+                        assert_eq!(game.client.camera_type, CameraType::FirstPerson);
+                        assert_eq!(
+                            position.to_array(),
+                            [12.0, 1.0, 4.0],
+                            "an explicit Z equal to the detached placement stays pinned"
+                        );
 
-                    // Streaming and readiness still use the placed camera.
-                    let placed = game.test_visual_camera_position().unwrap();
-                    assert_ne!(placed[0], 12.0);
-                    assert_eq!(placed[2], 0.0);
-                    assert_eq!(game.player.as_ref().unwrap().position, Vec3::ZERO);
+                        // Streaming and readiness still use the placed camera.
+                        let placed = game.test_visual_camera_position(lp).unwrap();
+                        assert_ne!(placed[0], 12.0);
+                        assert_eq!(placed[2], 0.0);
+                        assert_eq!(lp.common.pl.player.as_ref().unwrap().position, Vec3::ZERO);
+                    });
                 });
             },
         );
@@ -232,22 +246,24 @@ pub(crate) mod camera_type_tests {
             vec![ModEntry::new("pin-xz", Box::new(PinXz))].into(),
             || {
                 with_client_game(|game| {
+                    game.with_here(|game, lp| {
                     let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-                    game.connect_local(client, "CameraPinProbe").unwrap();
+                    game.connect_local(lp, client, "CameraPinProbe").unwrap();
                     game.client.remote.as_mut().unwrap().logged_in = true;
-                    game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
+                    lp.common.pl.player.set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
                     game.client.title.0 = None;
-                    let (rendered, _, _, _) = game.test_frame_camera(1.0).unwrap();
+                    let (rendered, _, _, _) = game.test_frame_camera(lp, 1.0).unwrap();
                     assert_eq!([rendered.x, rendered.z], [1000.0, 1000.0]);
-                    let placed = game.test_visual_camera_position().unwrap();
+                    let placed = game.test_visual_camera_position(lp).unwrap();
                     assert!(
                         placed[0].abs() < 2.0 && placed[2].abs() < 2.0,
                         "streaming follows the player, not the pinned render position: {placed:?}"
                     );
                     // The streaming centre is the player's section, not the pinned one's.
                     game.client.streaming.center = (500, 500);
-                    game.client_update_world();
+                    game.client_update_world(lp);
                     assert_eq!(game.client.streaming.center, (0, 0));
+                });
                 });
             },
         );
@@ -300,14 +316,19 @@ pub(crate) mod camera_type_tests {
         ];
         with_mods(mods.into(), || {
             with_client_game(|game| {
-                game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-                game.client.title.0 = None;
-                // The failed edit rolls back and the listener stays disabled on the next frame.
-                for _ in 0..2 {
-                    let (_, yaw, pitch, roll) = game.test_frame_camera(1.0).unwrap();
-                    assert_eq!((yaw, pitch, roll), (27.0, 2.0, 10.0));
-                }
-                assert_eq!(executions.load(Ordering::Relaxed), 1);
+                game.with_here(|game, lp| {
+                    lp.common
+                        .pl
+                        .player
+                        .set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
+                    game.client.title.0 = None;
+                    // The failed edit rolls back and the listener stays disabled on the next frame.
+                    for _ in 0..2 {
+                        let (_, yaw, pitch, roll) = game.test_frame_camera(lp, 1.0).unwrap();
+                        assert_eq!((yaw, pitch, roll), (27.0, 2.0, 10.0));
+                    }
+                    assert_eq!(executions.load(Ordering::Relaxed), 1);
+                });
             });
             let notices = mod_api::__private::take_hook_panics();
             assert_eq!(notices.len(), 1);

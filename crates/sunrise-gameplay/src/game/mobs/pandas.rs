@@ -6,6 +6,7 @@ use crate::game::ServerGame;
 use sunrise_core::geometry::Vec3;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::mobs::{Species, panda};
+use sunrise_sim::store::key::EntityKey;
 
 impl ServerGame<'_> {
     /// `Panda.canPickUpAndEat`'s tag.
@@ -19,114 +20,135 @@ impl ServerGame<'_> {
     }
     /// A panda takes what lies at its feet when its mouth is free, and
     /// looks for food within 6 and 8 blocks for `PandaSitGoal`.
-    pub(in crate::game) fn tick_pandas(&mut self) {
+    pub(in crate::game) fn tick_pandas(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         let griefing = self
             .common
             .ui
             .rules
             .bool_at(sunrise_game_data::gamerules::vanilla::MOB_GRIEFING);
-        for i in 0..self.common.entities.mobs.len() {
-            let m = &self.common.entities.mobs[i];
+        let keys: Vec<EntityKey> = lp.common.lv.bodies.mobs.species_keys(Species::Panda);
+        for key in keys {
+            let lv = &lp.common.lv;
+            let (Some(m), Some(base), Some(synced)) = (
+                lv.bodies.mobs.get(key),
+                lv.store.base(key),
+                sunrise_sim::mobs::mob_synced_ref(&lv.store, key),
+            ) else {
+                continue;
+            };
             if m.species() != Species::Panda
-                || !m.alive()
-                || !self.common.creatures.ticked.contains(&m.core.id)
+                || !synced.alive()
+                || !lp.lv.was_ticked(&lv.bodies, key)
             {
                 continue;
             }
-            let id = m.core.id;
+            let id = base.id.get();
             let wants = |g: &Self, e: &sunrise_sim::entities::ItemEntity| {
                 e.pickup_delay == 0 && g.panda_eats_from_ground(&e.stack.item)
             };
             // Mob.aiStep: the items within the box grown by (1, 0, 1).
             if m.can_pick_up_loot()
-                && self.entity_grief(m.core.id, griefing)
+                && self.entity_grief(lp, id, griefing)
                 && m.extra.main_hand_id().is_none()
             {
-                let reach = m.bounds().inflate(Vec3::new(1.0, 0.0, 1.0));
-                let taken = self
-                    .common
-                    .entities
-                    .dropped
-                    .iter()
-                    .position(|e| wants(self, e) && reach.intersects(e.bounds()));
-                if let Some(j) = taken {
-                    let before = self.common.entities.dropped[j].clone();
-                    // `Panda.pickUpItem`'s `onItemPickup` comes first: the
-                    // advancement of whoever threw it.
-                    self.mob_item_pickup_trigger(i, &before);
-                    let e = self.remove_dropped(j);
-                    self.server_mob_take_item(&e, id);
-                    panda::hold(
-                        &mut self.common.entities.mobs[i],
-                        &e.stack.item,
-                        e.stack.count,
-                        true,
-                    );
+                let reach = m.bounds(base).inflate(Vec3::new(1.0, 0.0, 1.0));
+                let taken = crate::mob_level::dropped_in(&lv.store, &lv.bodies.items, reach)
+                    .into_iter()
+                    .find(|&k| lv.bodies.items.get(k).is_some_and(|e| wants(self, e)));
+                if let Some(item_key) = taken
+                    && let Some(before) = lv.bodies.items.get(item_key).cloned()
+                {
+                    // `Panda.pickUpItem`'s `onItemPickup` comes first: the thrower's advancement.
+                    self.mob_item_pickup_trigger(lp, key, &before);
+                    self.server_mob_take_item(lp, item_key, &before, id);
+                    if let Some(e) = self.remove_dropped(lp, item_key)
+                        && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
+                    {
+                        panda::hold(m, &e.stack.item, e.stack.count, true);
+                    }
                 }
             }
-            let m = &self.common.entities.mobs[i];
-            let area = |r: f64| m.bounds().inflate(Vec3::new(r, r, r));
+            let lv = &lp.common.lv;
+            let (Some(m), Some(base)) = (lv.bodies.mobs.get(key), lv.store.base(key)) else {
+                continue;
+            };
+            let bounds = m.bounds(base);
+            let area = |r: f64| bounds.inflate(Vec3::new(r, r, r));
             let (near, wide) = (area(6.0), area(8.0));
-            let food_near = self
-                .common
-                .entities
-                .dropped
-                .iter()
-                .any(|e| wants(self, e) && near.intersects(e.bounds()));
-            let food_at = self
-                .common
-                .entities
-                .dropped
-                .iter()
-                .find(|e| wants(self, e) && wide.intersects(e.bounds()))
-                .map(|e| [e.core.position.x, e.core.position.y, e.core.position.z]);
-            panda::set_food(&mut self.common.entities.mobs[i], food_near, food_at);
+            let mut food_near = false;
+            let mut food_at = None;
+            for k in crate::mob_level::dropped_in(&lv.store, &lv.bodies.items, wide) {
+                let (Some(e), Some(item_base)) = (lv.bodies.items.get(k), lv.store.base(k)) else {
+                    continue;
+                };
+                if !wants(self, e) {
+                    continue;
+                }
+                let at = item_base.position();
+                food_at.get_or_insert(at.components());
+                food_near |= near.intersects(e.bounds_at(at));
+            }
+            if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
+                panda::set_food(m, food_near, food_at);
+            }
         }
     }
     /// `Panda.mobInteract` for a click with `item`; whether the click is taken.
     pub(in crate::game::server_side) fn interact_panda(
         &mut self,
-        index: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         item: &str,
     ) -> bool {
-        let creative = self.common.creative;
-        let m = &mut self.common.entities.mobs[index];
+        let creative = lp.common.pl.creative;
+        let Some(base) = lp.common.lv.store.base(key).copied() else {
+            return false;
+        };
+        let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
+            return false;
+        };
+        let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key) else {
+            return false;
+        };
         if panda::scared(m) {
             return false;
         }
         if panda::get_up(m) {
             return true;
         }
-        // A baby holding a golden_dandelion goes on to `AgeableMob.mobInteract`,
-        // which `interact_mob` answered before this; anything else that is not
-        // bamboo passes.
+        // Anything that is not bamboo passes; `interact_mob` answered a baby's dandelion already.
         if !m.kind.food.iter().any(|f| f == item) {
             return false;
         }
         if m.ai.target.is_some() {
             panda::got_bamboo(m);
         }
-        let at = [m.core.position.x, m.core.position.y, m.core.position.z];
-        let id = m.core.id;
+        let at = base.position().components();
+        let id = base.id.get();
         let mut dropped = None;
         let mut loved = false;
+        let mut age_seconds = None;
         if m.is_baby() {
             // Panda.mobInteract: a baby an age lock holds back passes.
-            if !sunrise_sim::mobs::ai::can_age_up(m) {
+            if !sunrise_sim::mobs::ai::can_age_up(m, synced) {
                 return false;
             }
             // ageUp((int) (-getAge() / 20 * 0.1F), true).
             let seconds = ((-m.extra.age / 20) as f32 * 0.1) as i32;
-            sunrise_sim::mobs::ai::age_up(m, seconds, true);
+            age_seconds = Some(seconds);
         } else if m.extra.age == 0 && m.extra.in_love <= 0 {
             m.extra.in_love = 600;
             m.extra.love_player = true;
             loved = true;
         } else {
-            if panda::is_sitting(m) || m.fluids.in_water {
+            if panda::is_sitting(m)
+                || base
+                    .flags
+                    .contains(sunrise_sim::store::base::BaseFlags::IN_WATER)
+            {
                 return false;
             }
-            panda::try_to_sit(m);
+            panda::try_to_sit(m, &base);
             panda::start_eating(m);
             // What it held falls, unless the player has infinite materials.
             if let Some(held) = m.extra.main_hand_id().map(str::to_owned)
@@ -136,62 +158,74 @@ impl ServerGame<'_> {
             }
             panda::hold(m, item, 1, false);
         }
+        if let Some(seconds) = age_seconds {
+            self.with_mob_turn(lp, key, |t| {
+                sunrise_sim::mobs::ai::age_up(t.mob, t.base, t.synced, seconds, true)
+            });
+        }
         if loved {
-            self.server.love_cause.insert(id, self.server.lan_acting);
-            let kind = self
+            self.set_living_love(lp, key, Some(self.server.players.actor_conn()));
+            let kind = lp
                 .common
-                .entities
+                .lv
+                .bodies
                 .mobs
-                .iter()
-                .find(|m| m.core.id == id)
+                .get(key)
                 .map(sunrise_gameplay_common::game::native_hooks::mob_kind)
                 .unwrap_or_default();
-            self.native_entity_enter_love_mode(id, &kind, self.server.lan_acting_uuid);
+            self.native_entity_enter_love_mode(lp, id, &kind, self.server.players.actor_uuid());
             // Animal.setInLove: entity event 18, the love hearts.
-            self.mob_event_particles(id, 18);
+            self.mob_event_particles(lp, id, 18);
         }
-        self.consume_held();
+        self.consume_held(lp);
         if let Some(stack) = dropped {
-            self.spawn_item(stack, at, [0.0, 0.2, 0.0], 10);
+            self.spawn_item(lp, stack, at, [0.0, 0.2, 0.0], 10);
         }
         true
     }
     /// `Panda.afterSneeze`: the grown pandas within 10 blocks of a cub jump.
-    pub fn panda_sneezed(&mut self, id: u32) {
-        let Some(area) = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == id)
-            .map(|m| m.bounds().inflate(Vec3::new(10.0, 10.0, 10.0)))
-        else {
+    pub fn panda_sneezed(&mut self, lp: &mut crate::game::server_side::ServerTurn, id: u32) {
+        let Some((_, m, base)) = self.mob_and_base(lp, id) else {
             return;
         };
-        self.with_lifted_mobs(
-            sunrise_sim::join_seq::RestoreOrder::SurvivorsFirst,
-            |game, mobs| {
-                #[cfg(any(test, feature = "test-support"))]
-                crate::game::server_side::entity_server::taken_pass_tests::after_take(game);
-                let w = game.mob_world_base(&[]);
-                for m in mobs.iter_mut() {
-                    if m.species() == Species::Panda
+        let area = m.bounds(base).inflate(Vec3::new(10.0, 10.0, 10.0));
+        let jumps: Vec<(EntityKey, f64)> = {
+            let mob_at = crate::game::server_side::ServerAtRef {
+                g: &*self,
+                lp: &*lp,
+            };
+            let w = mob_at.mob_world_base(&[]);
+            let lv = &lp.common.lv;
+            lv.bodies
+                .mobs
+                .iter()
+                .filter_map(|(key, m)| {
+                    let base = lv.store.base(key)?;
+                    let synced = sunrise_sim::mobs::mob_synced_ref(&lv.store, key)?;
+                    (m.species() == Species::Panda
                         && !m.is_baby()
-                        && m.ground.on_ground
-                        && !m.fluids.in_water
+                        && base
+                            .flags
+                            .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND)
+                        && !base
+                            .flags
+                            .contains(sunrise_sim::store::base::BaseFlags::IN_WATER)
                         && panda::can_perform_action(m, panda::scared(m))
-                        && area.intersects(m.bounds())
-                    {
-                        // LivingEntity.jumpFromGround.
-                        m.needs_sync = true;
-                        let power = f64::from(m.jump_power(&w));
-                        if power > 1.0e-5 {
-                            m.core.velocity.y = power.max(m.core.velocity.y);
-                        }
-                    }
-                }
-            },
-        );
+                        && area.intersects(m.bounds(base)))
+                    .then(|| (key, f64::from(m.jump_power(base, synced, &w))))
+                })
+                .collect()
+        };
+        for (key, power) in jumps {
+            // LivingEntity.jumpFromGround.
+            if lp.common.lv.bodies.mobs.contains(key) {
+                self.edit_server(lp)
+                    .request_sync(key, sunrise_sim::store::entity_store::SyncBits::NEEDS);
+            }
+            if power > 1.0e-5 {
+                self.edit_mob_velocity(lp, key, |v| Vec3::new(v.x, power.max(v.y), v.z));
+            }
+        }
     }
 }
 

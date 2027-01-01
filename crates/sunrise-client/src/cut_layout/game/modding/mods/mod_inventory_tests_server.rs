@@ -27,6 +27,7 @@ fn code_only_reload_publishes_one_new_inventory_after_prepare_and_preserves_old_
         .into(),
         || {
             sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
+                game.with_turn(|game, lp| {
                 let original = game.options.resources.clone();
                 let initial = content_overlay(&original, &sources, &fixture.0.join("jars"))
                     .unwrap()
@@ -35,8 +36,8 @@ fn code_only_reload_publishes_one_new_inventory_after_prepare_and_preserves_old_
                 game.pack.data_source = initial.data().clone();
                 game.pack.data_changes = initial.data_changes().clone();
                 game.mods = sources.clone();
-                game.server.world_root = fixture.0.join("world");
-                let pack = game.server.world_root.join("datapacks/inventory");
+                game.server.session.install_fixture_root(fixture.0.join("world"));
+                let pack = game.server.session.fixture_root_path().join("datapacks/inventory");
                 let recipes = pack.join("data/inventorytest/recipe");
                 std::fs::create_dir_all(&recipes).unwrap();
                 std::fs::write(pack.join("pack.mcmeta"), serde_json::to_vec(&serde_json::json!({
@@ -88,7 +89,7 @@ fn code_only_reload_publishes_one_new_inventory_after_prepare_and_preserves_old_
                     sunrise_gameplay_common::game::chat_common::command_export(&original, false)
                         .expect("prepared command registries");
                 game.ui.registries.fill_from_exported(&registries);
-                game.reload_datapacks(true, &[]).unwrap();
+                game.reload_datapacks(lp, true, &[]).unwrap();
                 let loaded = |game: &sunrise_gameplay::game::ServerGame<'_>, id: &str| {
                     let items = game.items();
                     (
@@ -134,7 +135,7 @@ fn code_only_reload_publishes_one_new_inventory_after_prepare_and_preserves_old_
                 let old_data = game.pack.data_source.clone();
                 assert!(mod_api::__private::set_mod_enabled("machine_sample", false));
                 reject.store(true, Ordering::Relaxed);
-                assert!(game.reload_datapacks(true, &[]).is_err());
+                assert!(game.reload_datapacks(lp, true, &[]).is_err());
                 assert_eq!(game.options.resources, old_root);
                 assert!(game.pack.data_source.same_generation(&old_data));
                 assert!(
@@ -152,7 +153,7 @@ fn code_only_reload_publishes_one_new_inventory_after_prepare_and_preserves_old_
                     ["machine_sample"]
                 );
                 reject.store(false, Ordering::Relaxed);
-                game.reload_datapacks(true, &[]).unwrap();
+                game.reload_datapacks(lp, true, &[]).unwrap();
                 assert_eq!(game.options.resources, original);
                 assert!(!has_recipe(&read(game)));
                 // RegistryDataLoader.WORLD_REGISTRIES includes songs, instruments and enchantments.
@@ -168,7 +169,7 @@ fn code_only_reload_publishes_one_new_inventory_after_prepare_and_preserves_old_
                 assert!(old_tags["inventorytest:requires_code"].contains("minecraft:diamond"));
                 assert!(has_recipe(&old));
                 assert!(mod_api::__private::set_mod_enabled("machine_sample", true));
-                game.reload_datapacks(true, &[]).unwrap();
+                game.reload_datapacks(lp, true, &[]).unwrap();
                 assert!(has_recipe(&read(game)));
                 assert_eq!(
                     loaded(game, "inventorytest:requires_code"),
@@ -178,6 +179,7 @@ fn code_only_reload_publishes_one_new_inventory_after_prepare_and_preserves_old_
                     read_tags(game)["inventorytest:requires_code"].contains("minecraft:diamond")
                 );
                 assert_eq!(game.options.resources, old_root);
+            });
             });
         },
     );

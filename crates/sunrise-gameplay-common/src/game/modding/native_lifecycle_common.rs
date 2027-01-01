@@ -6,35 +6,37 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub trait NativeLifecycleCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     fn finish_world_closed_common(
         &mut self,
-        close_server_chunk_state: impl FnOnce(&mut Self),
-        clear_composter_randoms: impl FnOnce(&mut Self),
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        close_server_chunk_state: impl FnOnce(&mut Self, &mut crate::game::Turn<Self::TurnSide>),
     ) {
-        self.world.water_tickets.clear();
+        lp.common.lv.world.water_tickets.clear();
         self.native_lifecycle.retire();
         self.creatures.custom_spawners.clear();
         self.attachment_indexes.clear();
         self.passages.retire_world();
-        close_server_chunk_state(self);
-        self.resident_entities.table.get_mut().reset();
+        close_server_chunk_state(self, lp);
         crate::game::cauldron_interactions::clear();
-        clear_composter_randoms(self);
         self.clear_world_parts();
     }
 
-    fn native_lifecycle_open_started(&mut self) {
-        self.native_lifecycle_open_at(fresh_epoch());
+    fn native_lifecycle_open_started(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        self.native_lifecycle_open_at(lp, fresh_epoch());
     }
 
-    fn native_lifecycle_open_at(&mut self, epoch: WorldEpoch) {
-        self.side_lifecycle_open_at(epoch);
+    fn native_lifecycle_open_at(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        epoch: WorldEpoch,
+    ) {
+        self.side_lifecycle_open_at(lp, epoch);
     }
 
-    fn native_lifecycle_world_ready(&mut self) {
-        self.side_lifecycle_world_ready();
+    fn native_lifecycle_world_ready(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        self.side_lifecycle_world_ready(lp);
     }
 
-    fn native_lifecycle_world_closed(&mut self) {
-        self.side_lifecycle_world_closed();
+    fn native_lifecycle_world_closed(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        self.side_lifecycle_world_closed(lp);
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> NativeLifecycleCommonGameExt1<'__sg> for G {}

@@ -1,10 +1,21 @@
 //! `Enderman.hurtServer` teleports inside the hurt the game layer deals.
+use mod_api::EntityId;
 use std::sync::Arc;
-use sunrise_core::{geometry::Vec3, position::ChunkPos, random::RandomSource};
+use sunrise_core::{
+    geometry::Vec3,
+    position::ChunkPos,
+    random::{EntityRandom, LegacyRandom, RandomSource},
+};
 use sunrise_level::chunk::Chunk;
-use sunrise_sim::mobs::{Mob, MobEvent};
+use sunrise_sim::mobs::{Mob, MobEvent, MobSyncedWork};
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase},
+    cold::ColdBase,
+    key::EntityKey,
+};
 use {
     crate::game::load_resources, crate::settings::Settings,
+    sunrise_gameplay::game::server_side::ServerTurn,
     sunrise_gameplay::game::server_side::explosion::BlockInteraction,
     sunrise_gameplay_common::game::Options, sunrise_gameplay_common::game::Progress,
 };
@@ -43,41 +54,103 @@ fn floored_game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    for cx in -2..=2 {
-        for cz in -2..=2 {
-            game.world
-                .chunks
-                .insert((cx, cz), Arc::new(Chunk::empty(cx, cz)));
-            game.block_ticks
-                .add_empty_chunk(ChunkPos::new(cx, cz))
-                .unwrap();
+    game.with_turn(|game, lp| {
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((cx, cz), Arc::new(Chunk::empty(cx, cz)));
+                lp.common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(ChunkPos::new(cx, cz))
+                    .unwrap();
+            }
         }
-    }
-    let stone = game
-        .pack
-        .assets
-        .registry
-        .default_state("minecraft:stone")
-        .unwrap();
-    for x in -32..48 {
-        for z in -32..48 {
-            game.world.set(x, 3, z, stone).unwrap();
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        for x in -32..48 {
+            for z in -32..48 {
+                lp.common.lv.world.set(x, 3, z, stone).unwrap();
+            }
         }
-    }
+    });
     game
 }
 
-fn enderman(game: &sunrise_gameplay::game::ServerGame<'_>, id: u32, at: Vec3, seed: i64) -> Mob {
+fn entity_key(lp: &ServerTurn, id: u32) -> Option<EntityKey> {
+    lp.common.lv.store.by_id(EntityId::new(id)?)?.entity_key()
+}
+
+fn mount_id(lp: &ServerTurn, id: u32) -> Option<u32> {
+    use sunrise_sim::store::occupant::ServerOccupant;
+    let store = &lp.common.lv.store;
+    let vehicle = store
+        .riding()
+        .vehicle_of(ServerOccupant::Entity(entity_key(lp, id)?))?;
+    store.base(vehicle.entity_key()?).map(|base| base.id.get())
+}
+
+fn rider_id(lp: &ServerTurn, id: u32) -> Option<u32> {
+    use sunrise_sim::store::occupant::ServerOccupant;
+    let store = &lp.common.lv.store;
+    let rider = store
+        .riding()
+        .first_passenger(ServerOccupant::Entity(entity_key(lp, id)?))?;
+    store.base(rider.entity_key()?).map(|base| base.id.get())
+}
+
+fn position_of(lp: &ServerTurn, id: u32) -> Vec3 {
+    let key = entity_key(lp, id).unwrap();
+    lp.common.lv.store.base(key).unwrap().position()
+}
+
+fn mob_positions(lp: &ServerTurn) -> Vec<Vec3> {
+    lp.common
+        .lv
+        .bodies
+        .mobs
+        .iter()
+        .filter_map(|(key, _)| lp.common.lv.store.base(key))
+        .map(|base| base.position())
+        .collect()
+}
+
+fn enderman(game: &sunrise_gameplay::game::ServerGame<'_>, seed: i64) -> Mob {
     let kind = game
         .res
         .mob_types()
         .get("minecraft:enderman")
         .unwrap()
         .clone();
-    let mut mob = Mob::new(id, kind, at, 0.0);
+    let mut mob = Mob::new(kind, 0.0);
     mob.random.set_seed(seed);
     mob.persistent = true;
     mob
+}
+
+/// Admits `mob` as entity `id` standing at `at`; `admit_new_mob` is `pub(in crate::game)`.
+fn admit_mob(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut ServerTurn,
+    id: u32,
+    at: Vec3,
+    mob: Mob,
+) -> EntityKey {
+    let base = EntityBase::new(
+        EntityId::new(id).unwrap(),
+        mob.kind.type_key,
+        [0, 0, 0, id as i32],
+        at,
+        DEFAULT_MAX_AIR,
+    );
+    game.admit_new_mob(lp, base, ColdBase::new(), mob)
 }
 
 /// `ServerExplosion.hurtEntities` -> `Enderman.hurtServer`: an enderman the
@@ -89,43 +162,47 @@ fn an_explosion_teleports_endermen_before_it_returns() {
     let mut resources = None;
     let mut game = floored_game(&mut resources, &root);
     let center = Vec3::new(8.5, 4.0, 8.5);
-    for k in 0..12 {
-        let angle = f64::from(k) * std::f64::consts::TAU / 12.0;
-        let at = Vec3::new(
-            center.x + 2.5 * angle.cos(),
-            center.y,
-            center.z + 2.5 * angle.sin(),
+    game.with_turn(|game, lp| {
+        for k in 0..12 {
+            let angle = f64::from(k) * std::f64::consts::TAU / 12.0;
+            let at = Vec3::new(
+                center.x + 2.5 * angle.cos(),
+                center.y,
+                center.z + 2.5 * angle.sin(),
+            );
+            let mob = enderman(game, 900 + i64::from(k));
+            admit_mob(game, lp, 500 + k as u32, at, mob);
+        }
+        let before = mob_positions(lp);
+        game.server_explode(
+            lp,
+            [center.x, center.y, center.z],
+            4.0,
+            BlockInteraction::Keep,
+            false,
+        )
+        .unwrap();
+        let pending: Vec<u32> = lp
+            .common
+            .lv
+            .bodies
+            .mobs
+            .iter()
+            .filter(|(_, m)| m.extra.counter2 > 0)
+            .filter_map(|(key, _)| lp.common.lv.store.base(key))
+            .map(|base| base.id.get())
+            .collect();
+        assert!(
+            pending.is_empty(),
+            "teleports left for the AI step: {pending:?}"
         );
-        let mob = enderman(&game, 500 + k as u32, at, 900 + i64::from(k));
-        game.entities.mobs.push(mob);
-    }
-    let before: Vec<Vec3> = game.entities.mobs.iter().map(|m| m.core.position).collect();
-    game.server_explode(
-        [center.x, center.y, center.z],
-        4.0,
-        BlockInteraction::Keep,
-        false,
-    )
-    .unwrap();
-    let pending: Vec<u32> = game
-        .entities
-        .mobs
-        .iter()
-        .filter(|m| m.extra.counter2 > 0)
-        .map(|m| m.core.id)
-        .collect();
-    assert!(
-        pending.is_empty(),
-        "teleports left for the AI step: {pending:?}"
-    );
-    let moved = game
-        .entities
-        .mobs
-        .iter()
-        .zip(&before)
-        .filter(|(m, b)| m.core.position.distance(**b) > 3.0)
-        .count();
-    assert!(moved > 0, "no enderman teleported");
+        let moved = mob_positions(lp)
+            .iter()
+            .zip(&before)
+            .filter(|(p, b)| p.distance(**b) > 3.0)
+            .count();
+        assert!(moved > 0, "no enderman teleported");
+    });
 }
 
 /// `LivingEntity.hurtServer` runs `InfestedMobEffect.onMobHurt` before
@@ -141,59 +218,75 @@ fn an_infested_endermans_silverfish_come_out_where_it_was_hurt() {
     // A hurt with nothing living behind it, from a seed whose draws after the
     // hurt sound pass the effect's 1-in-10 chance and then `nextInt(10) != 0`:
     // `Mob::damage` leaves the silverfish and one `teleport()`.
-    let hurt = |seed| {
-        let mut mob = enderman(&game, 600, at, seed);
-        mob.add_effect("minecraft:infested", 200, 0);
-        let mut level = sunrise_sim::health::TestLevel::new(0);
-        mob.damage(
-            &mut level.level(),
-            1.0,
-            sunrise_sim::mobs::Damage::of(sunrise_sim::mobs::DamageKind::Generic),
+    game.with_turn(|game, lp| {
+        let hurt = |seed| {
+            let mut mob = enderman(game, seed);
+            let mut synced = MobSyncedWork::for_mob(&mob, None);
+            mob.add_effect(&mut synced, "minecraft:infested", 200, 0);
+            let mut level = sunrise_sim::health::TestLevel::new(0);
+            let mut base = EntityBase::new(
+                EntityId::new(1).unwrap(),
+                mob.kind.type_key,
+                [0, 0, 0, 1],
+                at,
+                DEFAULT_MAX_AIR,
+            );
+            mob.damage(
+                &mut base,
+                &mut synced,
+                &mut level.level(),
+                1.0,
+                sunrise_sim::mobs::Damage::of(sunrise_sim::mobs::DamageKind::Generic),
+            );
+            (mob, synced)
+        };
+        let (mob, synced) = (0..10_000)
+            .map(hurt)
+            .find(|(m, _)| {
+                m.extra.counter2 == 1
+                    && m.outbox
+                        .iter()
+                        .any(|e| matches!(e, MobEvent::Infested { .. }))
+            })
+            .expect("no seed spawns silverfish and teleports");
+        let base = EntityBase::new(
+            EntityId::new(600).unwrap(),
+            mob.kind.type_key,
+            [0, 0, 0, 600],
+            at,
+            DEFAULT_MAX_AIR,
         );
-        mob
-    };
-    let mob = (0..10_000)
-        .map(hurt)
-        .find(|m| {
-            m.extra.counter2 == 1
-                && m.outbox
-                    .iter()
-                    .any(|e| matches!(e, MobEvent::Infested { .. }))
-        })
-        .expect("no seed spawns silverfish and teleports");
-    game.entities.mobs.push(mob);
-    game.settle_hurt_teleports().unwrap();
-    let ender = game
-        .entities
-        .mobs
-        .iter()
-        .find(|m| m.core.id == 600)
-        .unwrap();
-    assert!(
-        ender.core.position.distance(at) > 3.0,
-        "the enderman did not teleport"
-    );
-    let silverfish: Vec<Vec3> = game
-        .entities
-        .mobs
-        .iter()
-        .filter(|m| m.kind.id == "minecraft:silverfish")
-        .map(|m| m.core.position)
-        .collect();
-    assert!(!silverfish.is_empty(), "no silverfish");
-    for p in silverfish {
-        assert!(p.distance(at) < 3.0, "silverfish at {p:?}, hurt at {at:?}");
-    }
+        game.admit_new_mob_with_synced(lp, base, ColdBase::new(), mob, &synced);
+        game.settle_hurt_teleports(lp).unwrap();
+        assert!(
+            position_of(lp, 600).distance(at) > 3.0,
+            "the enderman did not teleport"
+        );
+        let silverfish: Vec<Vec3> = lp
+            .common
+            .lv
+            .bodies
+            .mobs
+            .iter()
+            .filter(|(_, m)| m.kind.id == "minecraft:silverfish")
+            .filter_map(|(key, _)| lp.common.lv.store.base(key))
+            .map(|base| base.position())
+            .collect();
+        assert!(!silverfish.is_empty(), "no silverfish");
+        for p in silverfish {
+            assert!(p.distance(at) < 3.0, "silverfish at {p:?}, hurt at {at:?}");
+        }
+    })
 }
 
-fn shulker(game: &sunrise_gameplay::game::ServerGame<'_>, id: u32, at: Vec3, seed: i64) -> Mob {
+fn shulker(game: &sunrise_gameplay::game::ServerGame<'_>, seed: i64) -> Mob {
     let kind = game
         .res
         .mob_types()
         .get("minecraft:shulker")
         .unwrap()
         .clone();
-    let mut mob = Mob::new(id, kind, at, 0.0);
+    let mut mob = Mob::new(kind, 0.0);
     mob.random.set_seed(seed);
     mob.persistent = true;
     mob
@@ -212,46 +305,68 @@ fn a_shulker_bullets_hit_teleports_an_open_shulker_before_it_returns() {
     let at = Vec3::new(8.5, 4.0, 8.5);
     let mut moved = 0;
     // On a flat floor one try in 17 finds a block to cling to: some seeds teleport.
-    for seed in 0..40 {
-        let id = 700 + seed as u32;
-        let mut mob = shulker(&game, id, at, seed);
-        // Open: hitByShulkerBullet is for an open shell only.
-        mob.extra.counter = 100;
-        game.entities.mobs.push(mob);
-        let bullet = Projectile::new(
-            ProjectileKind::ShulkerBullet {
-                target: None,
-                dir: None,
-                steps: 0,
-                delta: [0.0, 0.0, 0.0],
-                seed: 0,
-            },
-            Vec3::new(at.x, at.y + 0.5, at.z - 1.0),
-            None,
-        );
-        game.projectile_hit(
-            &bullet,
-            Hit::Entity {
-                who: sunrise_sim::mobs::Who::Mob(id),
-                at: Vec3::new(at.x, at.y + 0.5, at.z),
-            },
-        )
-        .unwrap();
-        let m = game.entities.mobs.iter().find(|m| m.core.id == id).unwrap();
-        assert!(
-            !m.extra.flag && !m.extra.flag2,
-            "seed {seed}: a teleport left for the AI step"
-        );
-        assert!(
-            m.has_effect("minecraft:levitation"),
-            "seed {seed}: no levitation"
-        );
-        if m.core.position.distance(at) > 0.5 {
-            moved += 1;
+    game.with_turn(|game, lp| {
+        for seed in 0..40 {
+            let id = 700 + seed as u32;
+            let mut mob = shulker(game, seed);
+            // Open: hitByShulkerBullet is for an open shell only.
+            mob.extra.counter = 100;
+            admit_mob(game, lp, id, at, mob);
+            let bullet = Projectile::new(
+                ProjectileKind::ShulkerBullet {
+                    target: None,
+                    dir: None,
+                    steps: 0,
+                    delta: [0.0, 0.0, 0.0],
+                },
+                Vec3::new(at.x, at.y + 0.5, at.z - 1.0),
+                None,
+            );
+            let (bullet_key, _) = game
+                .add_projectile(
+                    lp,
+                    bullet,
+                    Vec3::ZERO,
+                    sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                        LegacyRandom::new(0),
+                    )),
+                )
+                .unwrap();
+            let bullet = lp
+                .common
+                .lv
+                .bodies
+                .projectiles
+                .get(bullet_key)
+                .unwrap()
+                .clone();
+            game.projectile_hit(
+                lp,
+                bullet_key,
+                &bullet,
+                Hit::Entity {
+                    who: sunrise_sim::mobs::Who::Mob(id),
+                    at: Vec3::new(at.x, at.y + 0.5, at.z),
+                },
+            )
+            .unwrap();
+            let key = entity_key(lp, id).unwrap();
+            let m = lp.common.lv.bodies.mobs.get(key).unwrap();
+            assert!(
+                !m.extra.flag && !m.extra.flag2,
+                "seed {seed}: a teleport left for the AI step"
+            );
+            assert!(
+                m.has_effect("minecraft:levitation"),
+                "seed {seed}: no levitation"
+            );
+            if position_of(lp, id).distance(at) > 0.5 {
+                moved += 1;
+            }
+            discard_mobs(game, lp);
         }
-        game.entities.mobs.clear();
-    }
-    assert!(moved > 0, "no shulker teleported");
+        assert!(moved > 0, "no shulker teleported");
+    });
 }
 
 /// `Shulker.teleportSomewhere` -> `Entity.unRide`: a mob riding the shulker
@@ -265,48 +380,46 @@ fn a_teleporting_shulker_leaves_its_rider_behind() {
     let mut game = floored_game(&mut resources, &root);
     let at = Vec3::new(8.5, 4.0, 8.5);
     let mut teleported = 0;
-    for seed in 0..40 {
-        let (id, rider) = (800 + 2 * seed as u32, 801 + 2 * seed as u32);
-        let mut mob = shulker(&game, id, at, seed);
-        // What `after_hurt` leaves after a low-health roll.
-        mob.extra.flag = true;
-        game.entities.mobs.push(mob);
-        let mut zombie = enderman(&game, rider, at, 0);
-        zombie.kind = game
-            .res
-            .mob_types()
-            .get("minecraft:zombie")
-            .unwrap()
-            .clone();
-        game.entities.mobs.push(zombie);
-        sunrise_sim::mobs::riders::link(&mut game.entities.mobs, rider, id);
-        game.settle_hurt_teleports().unwrap();
-        let s = game.entities.mobs.iter().find(|m| m.core.id == id).unwrap();
-        let z = game
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == rider)
-            .unwrap();
-        if s.core.position.distance(at) > 0.5 {
-            teleported += 1;
-            assert_eq!(z.extra.mount, None, "seed {seed}: still riding");
-            assert_eq!(s.extra.rider, None, "seed {seed}: still carrying");
+    game.with_turn(|game, lp| {
+        for seed in 0..40 {
+            let (id, rider) = (800 + 2 * seed as u32, 801 + 2 * seed as u32);
+            let mut mob = shulker(game, seed);
+            // What `after_hurt` leaves after a low-health roll.
+            mob.extra.flag = true;
+            admit_mob(game, lp, id, at, mob);
+            let mut zombie = enderman(game, 0);
+            zombie.kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            admit_mob(game, lp, rider, at, zombie);
             assert!(
-                z.core.position.distance(at) < 2.0,
-                "seed {seed}: rider at {:?}, shulker left {at:?}",
-                z.core.position
+                game.try_mount_mob(lp, rider, id),
+                "seed {seed}: not mounted"
             );
-        } else {
-            assert_eq!(
-                z.extra.mount,
-                Some(id),
-                "seed {seed}: thrown off without a teleport"
-            );
+            game.settle_hurt_teleports(lp).unwrap();
+            let (s_pos, z_pos) = (position_of(lp, id), position_of(lp, rider));
+            if s_pos.distance(at) > 0.5 {
+                teleported += 1;
+                assert_eq!(mount_id(lp, rider), None, "seed {seed}: still riding");
+                assert_eq!(rider_id(lp, id), None, "seed {seed}: still carrying");
+                assert!(
+                    z_pos.distance(at) < 2.0,
+                    "seed {seed}: rider at {z_pos:?}, shulker left {at:?}"
+                );
+            } else {
+                assert_eq!(
+                    mount_id(lp, rider),
+                    Some(id),
+                    "seed {seed}: thrown off without a teleport"
+                );
+            }
+            discard_mobs(game, lp);
         }
-        game.entities.mobs.clear();
-    }
-    assert!(teleported > 0, "no shulker teleported");
+        assert!(teleported > 0, "no shulker teleported");
+    });
 }
 
 /// `Shulker.teleportSomewhere`: the teleport posts `GameEvent.TELEPORT` at
@@ -318,12 +431,12 @@ fn a_teleporting_shulker_posts_teleport_where_it_stood() {
     let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
     let mut resources = None;
     let mut game = floored_game(&mut resources, &root);
-    game.build_registries();
+    game.with_turn(|game, lp| {game.build_registries();
     game.set_allow_commands(true);
     // A sensor just above the shulker hears the vibration where it stands.
-    game.sculk_prepare();
-    assert!(game.run_command("setblock 8 5 8 sculk_sensor"));
-    game.sculk_sync_index();
+    game.sculk_prepare(lp);
+    assert!(game.run_command(lp, "setblock 8 5 8 sculk_sensor"));
+    game.sculk_sync_index(lp);
     let at = Vec3::new(8.5, 4.0, 8.5);
     let old = [at.x, at.y, at.z];
     // `LevelAccessor.gameEvent(Holder, BlockPos, ..)` centers the block.
@@ -331,28 +444,56 @@ fn a_teleporting_shulker_posts_teleport_where_it_stood() {
     let mut teleported = false;
     for seed in 0..40 {
         let id = 900 + seed as u32;
-        let mut mob = shulker(&game, id, at, seed);
+        let mut mob = shulker(game, seed);
         // What `after_hurt` leaves for a low-health teleport.
         mob.extra.flag = true;
+        let mut synced = MobSyncedWork::for_mob(&mob, None);
         let uuid = game.level.player_uuid;
-        let others: Vec<_> = game
-            .entities
+        let rides = sunrise_gameplay::game::server_side::ServerAtRef {
+            g: &*game,
+            lp: &*lp,
+        };
+        let others: Vec<_> = lp
+            .common
+            .lv
+            .bodies
             .mobs
             .iter()
-            .map(|m| sunrise_gameplay_common::game::creatures::seen(m, uuid, game.items()))
+            .filter_map(|(key, m)| {
+                let base = lp.common.lv.store.base(key)?;
+                let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)?;
+                Some(sunrise_gameplay_common::game::creatures::seen(
+                    m,
+                    base,
+                    synced,
+                    &rides,
+                    uuid,
+                    game.items(),
+                ))
+            })
             .collect();
-        let mut level_random = game.world.random.clone();
+        let mut level_random = lp.common.lv.world.random.get().clone();
         let mut events = Vec::new();
+        let mut base = EntityBase::new(
+            EntityId::new(id).unwrap(),
+            mob.kind.type_key,
+            [0, 0, 0, id as i32],
+            at,
+            DEFAULT_MAX_AIR,
+        );
         {
-            let world = game.mob_world_base(&others);
+            let world_at = sunrise_gameplay::game::server_side::ServerAtRef { g: &*game, lp: &*lp };
+            let world = world_at.mob_world_base(&others);
             sunrise_sim::mobs::shulker::run_pending_teleports(
                 &mut mob,
+                &mut base,
+                &mut synced,
                 &world,
                 &mut level_random,
                 &mut events,
             );
         }
-        if mob.core.position.distance(at) <= 0.5 {
+        if base.position().distance(at) <= 0.5 {
             continue;
         }
         teleported = true;
@@ -385,10 +526,10 @@ fn a_teleporting_shulker_posts_teleport_where_it_stood() {
             sound < teleport && teleport < level,
             "seed {seed}: the game event is not between the sound and level event: {events:?}"
         );
-        game.entities.mobs.push(mob);
+        game.admit_new_mob_with_synced(lp, base, ColdBase::new(), mob, &synced);
         sunrise_gameplay_common::game::side_ops::events::TEST_POSTED_EVENTS
             .with(|events| *events.borrow_mut() = Some(Vec::new()));
-        game.handle_mob_events(events).unwrap();
+        game.handle_mob_events(lp, events).unwrap();
         let posted: Vec<_> = sunrise_gameplay_common::game::side_ops::events::TEST_POSTED_EVENTS
             .with(|events| {
                 events
@@ -407,7 +548,7 @@ fn a_teleporting_shulker_posts_teleport_where_it_stood() {
         );
         // The sensor above the old block holds that vibration.
         game.server.chat_capture = Some(Vec::new());
-        assert!(game.run_command("data get block 8 5 8 listener.selector.event"));
+        assert!(game.run_command(lp, "data get block 8 5 8 listener.selector.event"));
         let said = game.server.chat_capture.take().unwrap_or_default();
         let said: String = said
             .iter()
@@ -419,7 +560,7 @@ fn a_teleporting_shulker_posts_teleport_where_it_stood() {
         );
         break;
     }
-    assert!(teleported, "no shulker teleported");
+    assert!(teleported, "no shulker teleported");});
 }
 
 use sunrise_gameplay_common::game::tables::GameItems as _;
@@ -427,3 +568,20 @@ use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::creatures::ModGameExt1 as _;
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+
+fn discard_mobs(game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut ServerTurn) {
+    let ids: Vec<u32> = lp
+        .common
+        .lv
+        .bodies
+        .mobs
+        .iter()
+        .map(|(key, _)| lp.common.lv.store.base(key).unwrap().id.get())
+        .collect();
+    for id in ids {
+        let entity = game.entity(lp, id).unwrap();
+        assert!(game.entity_discard(lp, entity));
+    }
+    game.native_removals_flush(lp);
+}

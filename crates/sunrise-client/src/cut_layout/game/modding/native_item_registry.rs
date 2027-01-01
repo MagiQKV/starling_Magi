@@ -53,24 +53,35 @@ mod tests {
                 root.prepared().to_owned(),
                 ExecutionRole::Client,
                 |game| {
-                    for (id, expected) in [
-                        (
-                            "minecraft:stone",
-                            u32::try_from(vanilla.id("minecraft:stone").unwrap()).unwrap(),
-                        ),
-                        ("numbers:a_item", first_mod_id),
-                        ("numbers:z_item", first_mod_id + 1),
-                    ] {
-                        let key = game.item_key(&Identifier::parse(id).unwrap()).unwrap();
-                        assert_eq!(key.registry_id(game), Some(expected), "{id}: API");
-                        assert_eq!(game.item_number(id), Some(expected), "{id}: scatter");
-                    }
-                    let missing = "numbers:missing";
-                    assert!(
-                        game.item_key(&Identifier::parse(missing).unwrap())
-                            .is_none()
-                    );
-                    assert_eq!(game.item_number(missing), None);
+                    game.with_here(|game, lp| {
+                        for (id, expected) in [
+                            (
+                                "minecraft:stone",
+                                u32::try_from(vanilla.id("minecraft:stone").unwrap()).unwrap(),
+                            ),
+                            ("numbers:a_item", first_mod_id),
+                            ("numbers:z_item", first_mod_id + 1),
+                        ] {
+                            let key = game.item_key(&Identifier::parse(id).unwrap()).unwrap();
+                            assert_eq!(
+                                key.registry_id(
+                                    &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                                        g: game,
+                                        lp: &*lp
+                                    }
+                                ),
+                                Some(expected),
+                                "{id}: API"
+                            );
+                            assert_eq!(game.item_number(id), Some(expected), "{id}: scatter");
+                        }
+                        let missing = "numbers:missing";
+                        assert!(
+                            game.item_key(&Identifier::parse(missing).unwrap())
+                                .is_none()
+                        );
+                        assert_eq!(game.item_number(missing), None);
+                    });
                 },
             );
         });

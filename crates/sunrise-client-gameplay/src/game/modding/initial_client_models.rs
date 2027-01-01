@@ -21,6 +21,7 @@ impl crate::game::ClientGame<'_> {
     /// admitting the new model store or its GPU buffers.
     pub(in crate::game::client_side) fn publish_client_atlases(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         atlas: &Arc<super::RenderAssets>,
         gui: UiResources,
         renderer: Option<Box<Renderer>>,
@@ -34,10 +35,10 @@ impl crate::game::ClientGame<'_> {
             self.set_renderer(renderer);
         }
         self.client.stitching_block_atlas.0 = Some(atlas.clone());
-        self.native_texture_atlas_stitched(mod_api::TextureAtlas::Blocks);
+        self.native_texture_atlas_stitched(lp, mod_api::TextureAtlas::Blocks);
         self.client.gui = gui;
         sunrise_client::ui_theme::reset_atlas();
-        self.native_texture_atlas_stitched(mod_api::TextureAtlas::Gui);
+        self.native_texture_atlas_stitched(lp, mod_api::TextureAtlas::Gui);
         prepared
     }
 
@@ -53,6 +54,7 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game::client_side) fn apply_initial_model_generation(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         models: InitialModelGeneration,
         client_applies: Vec<client_reload::PreparedClientReload>,
         renderer: Option<Box<Renderer>>,
@@ -75,21 +77,23 @@ impl crate::game::ClientGame<'_> {
         );
         // The atlas listener applies before the model manager. Both use the same
         // prepared atlas/model bundle, but each publishes only its own store.
-        let upload = self.publish_client_atlases(&client_pack.render, gui, renderer);
+        let upload = self.publish_client_atlases(lp, &client_pack.render, gui, renderer);
         self.apply_client_reload(client_applies, |game| {
             game.pack = pack;
             game.client.client_pack = client_pack;
             game.client.standalone_geometry = geometry;
+            // The catalog's block model properties, before the sections mesh with it.
+            game.sync_block_model_properties(lp);
             let context = game.worker_context();
             game.client
                 .streaming
-                .reload_resources(&mut game.common.world, context);
+                .reload_resources(&mut lp.common.lv.world, context);
             game.install_model_upload(upload);
             game.client.armor_stand_assets.0.extensions = item_extensions;
-            game.resolve_entity_renderers();
-            game.native_model_baking_completed();
+            game.resolve_entity_renderers(lp);
+            game.native_model_baking_completed(lp);
         });
-        self.native_client_setup();
+        self.native_client_setup(lp);
         Ok(())
     }
 
@@ -97,6 +101,7 @@ impl crate::game::ClientGame<'_> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn publish_initial_client_models(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         client_applies: Vec<client_reload::PreparedClientReload>,
     ) -> sunrise_game_data::Result<()> {
         let pack = self.common.pack.clone();
@@ -104,6 +109,7 @@ impl crate::game::ClientGame<'_> {
         let metrics = UiResources::fonts_only(&pack.source)?;
         let gui = std::mem::replace(&mut self.client.gui, metrics);
         self.apply_initial_model_generation(
+            lp,
             InitialModelGeneration {
                 pack,
                 client_pack,

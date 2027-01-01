@@ -9,6 +9,7 @@
 /// Generated dispatch entry points, not hand-written hook implementations.
 pub mod fire;
 use self::bonemeal::GameHooks as _;
+use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;
 #[allow(unused_imports)]
 pub use block_entity_read::ResidentReadBlockEntity;
 #[allow(unused_imports)]
@@ -115,18 +116,19 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Shared click metadata borrows the already-converted API snapshot for this call.
     fn block_click<'a>(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         hit: &super::Hit,
         hand: mod_api::Hand,
         stack: Option<&'a mod_api::ItemStack>,
     ) -> mod_api::BlockClick<'a> {
-        let (player, player_entity_id) = self.native_clicker();
+        let (player, player_entity_id) = self.native_clicker(lp);
         mod_api::BlockClick::from(mod_api::__private::built::BlockClick {
             side: if self.is_logical_server() {
                 LogicalSide::Server
             } else {
                 LogicalSide::Client
             },
-            dimension: self.dim.level(),
+            dimension: lp.common.lv.dim().level(),
             pos: hit.pos,
             hit: hit.native(),
             hand,
@@ -138,20 +140,29 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// The living entity an effect decision names: `Some(id)` a mob's
     /// `Entity.getId`, `None` the acting player. `None` when no native
     /// world runs, and the decision falls back to vanilla's.
-    fn effect_living_ref(&self, entity: Option<i32>) -> Option<LivingRef> {
-        let epoch = self.native_lifecycle.epoch()?;
+    fn effect_living_ref(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        entity: Option<i32>,
+    ) -> Option<LivingRef> {
         let id = match entity {
             Some(id) => id as u32,
-            None => self.own_entity_id() as u32,
+            None => self.own_entity_id(lp) as u32,
         };
-        Some(LivingRef::new(EntityRef::new(epoch, id)))
+        Some(LivingRef::new(self.side_mint_entity(lp, id)?))
     }
     /// `BonemealEvent` for bone meal from `stack` on `pos`, used by the
     /// acting player (`by_player`) or by a dispenser or a villager:
     /// `Some(successful)` when a mod canceled it, the answer `growCrop`
     /// gives in vanilla's place. The caller keeps what the mods did to
     /// `stack`.
-    fn bonemeal(&mut self, pos: BlockPos, by_player: bool, stack: &mut ItemStack) -> BonemealAsk {
+    fn bonemeal(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        pos: BlockPos,
+        by_player: bool,
+        stack: &mut ItemStack,
+    ) -> BonemealAsk {
         if !mod_api::__private::listened(mod_api::HookId::Bonemeal) {
             return BonemealAsk {
                 crop: None,
@@ -159,29 +170,34 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             };
         }
         let client = self.side_has_remote();
-        let check = self.with_level(|b, level, _| b.is_valid_bonemeal_target(level, pos, client));
+        let check = self.with_level(lp, |b, level, _| {
+            b.is_valid_bonemeal_target(level, pos, client)
+        });
         let valid = check.is_valid();
-        let state = self.world.block(pos.x, pos.y, pos.z);
+        let state = lp.common.lv.world.block(pos.x, pos.y, pos.z);
         let (player, player_entity_id) = if by_player {
-            let (uuid, entity) = self.native_clicker();
+            let (uuid, entity) = self.native_clicker(lp);
             (Some(uuid), Some(entity))
         } else {
             (None, None)
         };
         let (mut successful, mut canceled) = (false, false);
         let mut snapshot = Some(stack.clone());
-        self.native_bonemeal(crate::game::native_hooks::fire::BonemealCall {
-            dimension: self.dim.level(),
-            player,
-            player_entity_id,
-            pos,
-            state,
-            source: BonemealSource::Interaction,
-            stack: &mut snapshot,
-            valid_bonemeal_target: valid,
-            successful: &mut successful,
-            canceled: &mut canceled,
-        });
+        self.native_bonemeal(
+            lp,
+            crate::game::native_hooks::fire::BonemealCall {
+                dimension: lp.common.lv.dim().level(),
+                player,
+                player_entity_id,
+                pos,
+                state,
+                source: BonemealSource::Interaction,
+                stack: &mut snapshot,
+                valid_bonemeal_target: valid,
+                successful: &mut successful,
+                canceled: &mut canceled,
+            },
+        );
         match snapshot {
             Some(next) => *stack = next,
             None => stack.count = 0,
@@ -193,19 +209,20 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
     /// The acting player as the hook points name one: the guest whose turn
     /// it is, else the host.
-    fn native_acting_id(&mut self) -> u128 {
-        self.side_acting_id()
+    fn native_acting_id(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) -> u128 {
+        self.side_acting_id(lp)
     }
     /// The player clicking, as the block-use hooks name them: the acting
     /// player's UUID and entity id on a server, this client's own player on
     /// a client.
-    fn native_clicker(&mut self) -> (u128, i32) {
-        self.side_clicker()
+    fn native_clicker(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) -> (u128, i32) {
+        self.side_clicker(lp)
     }
     /// `PlayerInteractEvent.RightClickBlock` for a click on `hit` with
     /// `hand` holding `stack`: what the mods let it use.
     fn right_click_block(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         hit: &super::Hit,
         hand: Hand,
         stack: Option<&ItemStack>,
@@ -223,9 +240,10 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 use_item,
             };
         };
-        let click = self.block_click(hit, hand, snapshot.as_ref());
+        let click = self.block_click(lp, hit, hand, snapshot.as_ref());
         let (mut result, mut canceled) = (mod_api::InteractionResult::Pass, false);
         self.native_right_click_block(
+            &mut *lp,
             &click,
             &mut use_block,
             &mut use_item,
@@ -277,6 +295,7 @@ pub mod block_tool_modification;
 pub mod block_use_item_on;
 pub mod block_use_without_item;
 pub mod bonemeal;
+mod bonemeal_guard;
 pub mod bounce_restitution;
 pub mod break_progress_positions;
 pub mod build_creative_mode_tab_contents;

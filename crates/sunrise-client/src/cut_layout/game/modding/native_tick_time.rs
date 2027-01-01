@@ -75,30 +75,34 @@ mod tests {
         let mods = vec![ModEntry::new("spare", Box::new(Spare(heard.clone())))].into();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                let context =
-                    mod_api::LifecycleContext::from(mod_api::__private::built::LifecycleContext {
-                        authority: mod_api::Authority::DedicatedServer,
-                        epoch: mod_api::WorldEpoch::new(5),
-                        tick: mod_api::TickId::new(1),
-                    });
-                let level = game.level("minecraft:overworld").unwrap();
-                for (deadline, spare) in [
-                    (Instant::now() + Duration::from_secs(60), true),
-                    (Instant::now() - Duration::from_millis(1), false),
-                ] {
-                    game.server.server_tick_deadline = Some(deadline);
-                    game.native_server_tick(
-                        &context,
-                        ServerTickPhase::ServerTickStart {
-                            world_running: true,
+                game.with_turn(|game, lp| {
+                    let context = mod_api::LifecycleContext::from(
+                        mod_api::__private::built::LifecycleContext {
+                            authority: mod_api::Authority::DedicatedServer,
+                            epoch: mod_api::WorldEpoch::new(5),
+                            tick: mod_api::TickId::new(1),
                         },
                     );
-                    game.native_level_tick_pre(level);
-                    assert_eq!(
-                        std::mem::take(&mut *heard.lock().unwrap()),
-                        [("server_tick", spare), ("level_tick_pre", spare)]
-                    );
-                }
+                    let level = game.level(lp, "minecraft:overworld").unwrap();
+                    for (deadline, spare) in [
+                        (Instant::now() + Duration::from_secs(60), true),
+                        (Instant::now() - Duration::from_millis(1), false),
+                    ] {
+                        game.server.server_tick_deadline = Some(deadline);
+                        game.native_server_tick(
+                            lp,
+                            &context,
+                            ServerTickPhase::ServerTickStart {
+                                world_running: true,
+                            },
+                        );
+                        game.native_level_tick_pre(lp, level);
+                        assert_eq!(
+                            std::mem::take(&mut *heard.lock().unwrap()),
+                            [("server_tick", spare), ("level_tick_pre", spare)]
+                        );
+                    }
+                })
             });
         });
     }

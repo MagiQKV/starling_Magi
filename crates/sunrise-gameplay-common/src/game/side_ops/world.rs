@@ -10,14 +10,23 @@ use sunrise_level::{
 };
 use sunrise_sim::crafting::Recipes;
 use sunrise_sim::{
-    join_seq::{JoinSeq, residency::table::EntityLookup},
     mobs::Mob,
+    store::{key::EntityKey, level_lifetime::LevelInstance, occupant::ServerOccupant},
 };
 use sunrise_world::dimension_type::DimensionFacts;
 use sunrise_world::{
     level::{Behaviours, Ticks},
     registry::BlockStateId,
 };
+
+/// An entity id resolved to the level instance holding it, the occupant and its command target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerResident {
+    pub level: LevelInstance,
+    pub dim: Dim,
+    pub occupant: ServerOccupant,
+    pub target: Target,
+}
 
 pub trait WorldSideGameExt<'__sg>: crate::game::SideGame<'__sg> {
     #[inline(always)]
@@ -31,83 +40,100 @@ pub trait WorldSideGameExt<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     #[inline(always)]
-    fn side_server_resident_entity(&self, id: u32) -> EntityLookup<Target> {
-        <Self::State as SideOps>::side_server_resident_entity(self, id)
+    fn side_server_resident_entity(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        id: u32,
+    ) -> Option<ServerResident> {
+        <Self::State as SideOps>::side_server_resident_entity(lp, self, id)
     }
 
     #[inline(always)]
     fn side_with_level_access<R>(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         placement_preview: bool,
         f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
     ) -> R {
-        <Self::State as SideOps>::side_with_level_access(self, placement_preview, f)
+        <Self::State as SideOps>::side_with_level_access(lp, self, placement_preview, f)
     }
 
     #[inline(always)]
-    fn side_after_with_level(&mut self) {
-        <Self::State as SideOps>::side_after_with_level(self)
+    fn side_after_with_level(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        <Self::State as SideOps>::side_after_with_level(lp, self)
     }
 
     #[inline(always)]
     fn side_set_block_live(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         pos: [i32; 3],
         state: BlockStateId,
         flags: i32,
         create_entity: bool,
     ) -> bool {
-        <Self::State as SideOps>::side_set_block_live(self, pos, state, flags, create_entity)
+        <Self::State as SideOps>::side_set_block_live(lp, self, pos, state, flags, create_entity)
     }
 
     #[inline(always)]
-    fn side_update_chunk_tickets(&mut self) {
-        <Self::State as SideOps>::side_update_chunk_tickets(self)
+    fn side_update_chunk_tickets(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        <Self::State as SideOps>::side_update_chunk_tickets(lp, self)
     }
 
     #[inline(always)]
-    fn side_section_mesh_pending_in(&self, section: (i32, i32, i32)) -> bool {
-        <Self::State as SideOps>::side_section_mesh_pending_in(self, section)
+    fn side_section_mesh_pending_in(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        section: (i32, i32, i32),
+    ) -> bool {
+        <Self::State as SideOps>::side_section_mesh_pending_in(lp, self, section)
     }
 
     #[inline(always)]
     fn side_landing_change_cancelled(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         player: Option<u128>,
         position: BlockPos,
         from: BlockStateId,
         to: BlockStateId,
     ) -> bool {
-        <Self::State as SideOps>::side_landing_change_cancelled(self, player, position, from, to)
+        <Self::State as SideOps>::side_landing_change_cancelled(
+            lp, self, player, position, from, to,
+        )
     }
 
     #[inline(always)]
-    fn side_tick(&mut self) -> Result<()> {
-        <Self::State as SideOps>::side_tick(self)
+    fn side_tick(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) -> Result<()> {
+        <Self::State as SideOps>::side_tick(lp, self)
     }
 
     #[inline(always)]
     fn side_drop_stack_from_eyes(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         stack: ItemStack,
         thrown_from_hand: bool,
     ) -> Option<u32> {
-        <Self::State as SideOps>::side_drop_stack_from_eyes(self, stack, thrown_from_hand)
+        <Self::State as SideOps>::side_drop_stack_from_eyes(lp, self, stack, thrown_from_hand)
     }
 
     #[inline(always)]
-    fn side_give_experience_points(&mut self, points: i32) {
-        <Self::State as SideOps>::side_give_experience_points(self, points)
+    fn side_give_experience_points(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        points: i32,
+    ) {
+        <Self::State as SideOps>::side_give_experience_points(lp, self, points)
     }
 
     #[inline(always)]
-    fn side_journal_entity(&mut self, id: u32) {
-        <Self::State as SideOps>::side_journal_entity(self, id)
-    }
-
-    #[inline(always)]
-    fn side_active_level_ref(&self, epoch: mod_api::WorldEpoch) -> Option<mod_api::LevelRef> {
-        <Self::State as SideOps>::side_active_level_ref(self, epoch)
+    fn side_active_level_ref(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        epoch: mod_api::WorldEpoch,
+    ) -> Option<mod_api::LevelRef> {
+        <Self::State as SideOps>::side_active_level_ref(lp, self, epoch)
     }
 
     #[inline(always)]
@@ -116,20 +142,18 @@ pub trait WorldSideGameExt<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     #[inline(always)]
-    #[allow(dead_code)]
-    fn side_reset_entity_residency(&mut self) {
-        <Self::State as SideOps>::side_reset_entity_residency(self)
-    }
-
-    #[inline(always)]
-    fn side_game_side_meta(&self) -> (Option<u128>, Option<mod_api::LevelRef>, bool) {
-        <Self::State as SideOps>::side_game_side_meta(self)
+    fn side_game_side_meta<'a>(
+        &'a self,
+        common: &crate::game::CommonTurn,
+        pl: &'a <Self::TurnSide as crate::game::TurnSide>::Pl,
+    ) -> crate::game::native_surface::SideMeta<'a> {
+        <Self::State as SideOps>::side_game_side_meta(common, pl, self)
     }
 }
 impl<'__sg, T: crate::game::SideGame<'__sg>> WorldSideGameExt<'__sg> for T {}
 
 // Generated by Shape G codemod from side_* role dispatchers.
-pub trait SideOps: Sized {
+pub trait SideOps: Sized + crate::game::HasTurn {
     type Game<'g>;
 
     fn side_remote_named_clock_time(&self, _name: &str) -> Option<i64> {
@@ -156,65 +180,111 @@ pub trait SideOps: Sized {
     ) -> Option<Option<&DimensionFacts>> {
         None
     }
-    fn side_parked_world(&self, dimension: &str) -> Option<&World>;
+    fn side_level_world_result<'a>(
+        _lp: &'a crate::game::Turn<Self::TurnSide>,
+        _game: &'a Self::Game<'_>,
+        _level: mod_api::LevelRef,
+    ) -> std::result::Result<&'a World, mod_api::LevelReadError> {
+        Err(mod_api::LevelReadError::Unavailable)
+    }
     fn side_parked_chunk_state(&self, dimension: &str) -> Option<&ChunkState>;
     fn side_parked_block_shapes(
         &self,
         dimension: mod_api::DimensionKey,
     ) -> Option<(&World, &FxHashMap<[i32; 3], Shulker>)>;
-    fn side_parked_mob(
-        &self,
-        dimension: mod_api::DimensionKey,
-        join: JoinSeq,
-    ) -> Option<(Dim, &Mob)>;
+    fn side_parked_mob<'a>(
+        _game: &'a Self::Game<'_>,
+        _level: LevelInstance,
+        _key: EntityKey,
+    ) -> Option<(Dim, &'a Mob)> {
+        None
+    }
+    /// The collision facts of a resident body of a parked level, read from that level's own bodies.
+    fn side_parked_collision<R>(
+        _game: &Self::Game<'_>,
+        _resident: &ServerResident,
+        _tags: &sunrise_items::items::EntityTypeTags,
+        _f: impl FnOnce(
+            sunrise_world::collision_context::CollisionContext<'_>,
+            Option<sunrise_level::collisions::PowderSnowSubject<'_>>,
+        ) -> R,
+    ) -> Option<R> {
+        None
+    }
     fn side_parked_target_visible(&self, dim: Dim, target: &Target) -> Option<bool>;
-    fn side_resident_target_id(_game: &Self::Game<'_>, target: Target) -> Option<u32> {
+    fn side_resident_target_id(
+        _lp: &crate::game::Turn<Self::TurnSide>,
+        _game: &Self::Game<'_>,
+        target: Target,
+    ) -> Option<u32> {
         crate::game::commands_common::target_id(target)
     }
-    fn side_server_resident_entity(game: &Self::Game<'_>, id: u32) -> EntityLookup<Target>;
+    fn side_server_resident_entity(
+        lp: &crate::game::Turn<Self::TurnSide>,
+        game: &Self::Game<'_>,
+        id: u32,
+    ) -> Option<ServerResident>;
     fn side_remote_sea_level(&self) -> Option<i32>;
     fn side_remote_environment(&self) -> Option<&Environment>;
     fn side_remote_dimension_context(&self) -> Option<(&str, Option<&DimensionFacts>)>;
     fn side_client_has_integrated(&self) -> bool;
 
     fn side_with_level_access<R>(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         game: &mut Self::Game<'_>,
         placement_preview: bool,
         f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
     ) -> R;
-    fn side_after_with_level(game: &mut Self::Game<'_>);
+    fn side_after_with_level(lp: &mut crate::game::Turn<Self::TurnSide>, game: &mut Self::Game<'_>);
     fn side_set_block_live(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         game: &mut Self::Game<'_>,
         pos: [i32; 3],
         state: BlockStateId,
         flags: i32,
         create_entity: bool,
     ) -> bool;
-    fn side_update_chunk_tickets(game: &mut Self::Game<'_>);
-    fn side_section_mesh_pending_in(game: &Self::Game<'_>, section: (i32, i32, i32)) -> bool;
+    fn side_update_chunk_tickets(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        game: &mut Self::Game<'_>,
+    );
+    fn side_section_mesh_pending_in(
+        lp: &crate::game::Turn<Self::TurnSide>,
+        game: &Self::Game<'_>,
+        section: (i32, i32, i32),
+    ) -> bool;
     fn side_landing_change_cancelled(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         game: &mut Self::Game<'_>,
         player: Option<u128>,
         position: BlockPos,
         from: BlockStateId,
         to: BlockStateId,
     ) -> bool;
-    fn side_tick(game: &mut Self::Game<'_>) -> Result<()>;
+    fn side_tick(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        game: &mut Self::Game<'_>,
+    ) -> Result<()>;
     fn side_drop_stack_from_eyes(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         game: &mut Self::Game<'_>,
         stack: ItemStack,
         thrown_from_hand: bool,
     ) -> Option<u32>;
-    fn side_give_experience_points(game: &mut Self::Game<'_>, points: i32);
-    fn side_journal_entity(game: &mut Self::Game<'_>, id: u32);
+    fn side_give_experience_points(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        game: &mut Self::Game<'_>,
+        points: i32,
+    );
     fn side_active_level_ref(
+        lp: &crate::game::Turn<Self::TurnSide>,
         game: &Self::Game<'_>,
         epoch: mod_api::WorldEpoch,
     ) -> Option<mod_api::LevelRef>;
     fn side_recipes<'__side_g>(game: &'__side_g Self::Game<'_>) -> &'__side_g Recipes;
-    #[allow(dead_code)]
-    fn side_reset_entity_residency(game: &mut Self::Game<'_>);
-    fn side_game_side_meta(
-        game: &Self::Game<'_>,
-    ) -> (Option<u128>, Option<mod_api::LevelRef>, bool);
+    fn side_game_side_meta<'a>(
+        common: &crate::game::CommonTurn,
+        pl: &'a <Self::TurnSide as crate::game::TurnSide>::Pl,
+        game: &'a Self::Game<'_>,
+    ) -> crate::game::native_surface::SideMeta<'a>;
 }

@@ -140,6 +140,42 @@ pub struct PartScope {
     pub kind: PartKind,
     /// The hook argument naming the thing whose Parts are called.
     pub key: String,
+    /// What a `&str` key names when the hook declares it; a typed key carries its meaning in its type.
+    pub key_id: Option<ScopeKey>,
+}
+
+impl PartScope {
+    /// What a `&str` key names: the hook's declaration, else the natural id of its kind.
+    pub fn str_key(&self) -> Option<ScopeKey> {
+        self.key_id.or_else(|| ScopeKey::natural(self.kind))
+    }
+}
+
+/// What a `&str` scope key names, which fixes how its Parts are found and how a listener is guarded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeKey {
+    Block,
+    BlockEntityType,
+    Item,
+}
+
+impl ScopeKey {
+    /// What a bare `&str` key names under `kind`, if that kind has an id route.
+    fn natural(kind: PartKind) -> Option<Self> {
+        match kind {
+            PartKind::BlockEntity => Some(Self::Block),
+            PartKind::Item => Some(Self::Item),
+            _ => None,
+        }
+    }
+
+    fn fits(self, kind: PartKind) -> bool {
+        match self {
+            Self::Block | Self::BlockEntityType => kind == PartKind::BlockEntity,
+            Self::Item => kind == PartKind::Item,
+        }
+    }
 }
 
 /// The names a hook has in other mod APIs, for the rustdoc and for finding gaps.
@@ -270,6 +306,7 @@ pub enum CatalogError {
     AnsweredNeedsGlobalOutput(String),
     OwnerNeedsGlobalListener(String),
     ScopeNeedsKey(String),
+    ScopeKeyMismatch(String),
     NoHooks,
 }
 
@@ -299,6 +336,9 @@ impl fmt::Display for CatalogError {
                 write!(f, "{name}: owner needs a global listener")
             }
             Self::ScopeNeedsKey(name) => write!(f, "{name} needs both scope and key, or neither"),
+            Self::ScopeKeyMismatch(name) => {
+                write!(f, "{name}: key_id needs a scope whose kind it names")
+            }
             Self::NoHooks => f.write_str("no native hooks"),
         }
     }
@@ -382,6 +422,7 @@ struct ModApiEntry {
     out: Option<String>,
     scope: Option<PartKind>,
     key: Option<String>,
+    key_id: Option<ScopeKey>,
     part: Option<PartKind>,
     answered_by: Option<AnsweredBy>,
     owner: Option<String>,
@@ -414,8 +455,18 @@ impl Hook {
             .ok_or_else(|| CatalogError::MissingDoc(name.clone()))?;
         let api = entry.mod_api;
         let scope = match (api.scope, api.key) {
-            (None, None) => None,
-            (Some(kind), Some(key)) => Some(PartScope { kind, key }),
+            (None, None) if api.key_id.is_none() => None,
+            (None, None) => return Err(CatalogError::ScopeKeyMismatch(name)),
+            (Some(kind), Some(key)) => {
+                if api.key_id.is_some_and(|key_id| !key_id.fits(kind)) {
+                    return Err(CatalogError::ScopeKeyMismatch(name));
+                }
+                Some(PartScope {
+                    kind,
+                    key,
+                    key_id: api.key_id,
+                })
+            }
             _ => return Err(CatalogError::ScopeNeedsKey(name)),
         };
         if let Some(part_kind) = api.part {
@@ -930,6 +981,7 @@ impl Declared {
                             "out",
                             "scope",
                             "key",
+                            "key_id",
                             "part",
                             "answered_by",
                             "owner",

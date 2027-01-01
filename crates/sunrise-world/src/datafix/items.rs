@@ -682,6 +682,7 @@ fn fix_block_state_tag(v: Tag) -> Tag {
         return v;
     };
     let mut out = sunrise_core::nbt::Compound::new();
+    // ORDER-FREE: inserts each key into another compound by name
     for (k, value) in map {
         let name = k.to_string_lossy();
         if BOOLEAN_BLOCK_STATE_PROPERTIES.contains(&name.as_str())
@@ -880,7 +881,10 @@ fn fix_block_predicate(text: &str) -> Tag {
     if let Some(n) = start_nbt {
         end = end.min(n);
     }
-    let mut predicate = Tag::compound([("blocks", string(text[..end].trim()))]);
+    let mut predicate = Tag::compound([(
+        "blocks",
+        string(sunrise_core::java_string::java_trim(&text[..end])),
+    )]);
     let end_props = text.find(']');
     if let (Some(start), Some(stop)) = (start_props, end_props) {
         let mut props = empty_map();
@@ -890,8 +894,8 @@ fn fix_block_predicate(text: &str) -> Tag {
                 if let Some(eq) = property.find('=') {
                     set(
                         &mut props,
-                        property[..eq].trim(),
-                        string(property[eq + 1..].trim()),
+                        sunrise_core::java_string::java_trim(&property[..eq]),
+                        string(sunrise_core::java_string::java_trim(&property[eq + 1..])),
                     );
                 }
             }
@@ -1112,8 +1116,7 @@ fn fix_profile_properties(v: Option<&Tag>) -> Option<Tag> {
     if map.is_empty() {
         return None;
     }
-    // asMap collects into a HashMap: keep the original UTF-16 property names
-    // for both Java key identity and the resulting profile's property list.
+    // ORDER-FREE: asMap's HashMap order is re-derived from the UTF-16 names by java_hash_order
     let entries = java_hash_order(map.iter().collect(), |(name, _)| (*name).clone());
     let out = entries
         .into_iter()
@@ -1137,6 +1140,7 @@ fn fix_profile_properties(v: Option<&Tag>) -> Option<Tag> {
 /// Iteration order of a `java.util.HashMap`/`HashSet` built by inserting the
 /// items in order with the default capacity. Later values replace earlier ones.
 pub(super) fn java_hash_order<T, K: JavaKey>(items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+    // ORDER: java.util.HashMap
     let mut map = JavaHashMap::default();
     let mut items: Vec<_> = items.into_iter().map(Some).collect();
     for (i, item) in items.iter().enumerate() {
@@ -1357,7 +1361,9 @@ impl Reader {
         }
     }
     fn skip_ws(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
+        while self.peek().is_some_and(|c| {
+            u16::try_from(u32::from(c)).is_ok_and(sunrise_core::java_character::is_whitespace)
+        }) {
             self.pos += 1;
         }
     }

@@ -26,15 +26,16 @@ use mod_api::resource_util::move_resources;
 
 // Each tick, inside a transaction `tx`, with `own` your own handler.
 if let Some(items) = west.get(host) {
-    move_resources(host, items, own, |_| true, 8, Some(tx))?;
+    move_resources(host, items, own, |_, _| true, 8, Some(tx))?;
 }
 ```
 
 `get` gives the kept handler while all of these hold, compared in constant time with what
 they were at the lookup:
 
-- **The level is as in place as it was** (`LevelRef::in_place`). A parked level lends nothing, as a
-  fresh lookup there finds nothing, and once its dimension is ticking again the cache asks again.
+- **No transaction that refreshed it has aborted since.** A lookup made while a transaction is
+  open may have read tentative state, so it expires with that transaction unless the whole tree
+  commits. A lookup made outside every transaction read settled state and is unaffected.
 - **The block entity at the position is the same one.** Its handle carries a generation, so a block
   entity that was removed, replaced or unloaded with its chunk compares unequal.
 - **The block state there is the same.** A chest that was turned is asked again.
@@ -49,7 +50,8 @@ successful poll allocates nothing and asks no provider.
 ## When a level isn't there
 
 A level that closed leaves its handles stale: `get` finds nothing for it, and a new world gives you
-new `LevelRef`s to build new caches with. A parked level finds nothing until it is in place again.
+new `LevelRef`s to build new caches with. A parked level is an open level: its caches answer, and a
+write to it asks again like a write to any other.
 
 ## When a provider's answer changes
 
@@ -63,11 +65,10 @@ level.invalidate_capabilities(host, pos);
 
 This is NeoForge's `ILevelExtension.invalidateCapabilities(pos)`. It moves the capability
 generation at `pos` on, and each cache there looks up again at its next `get`, whichever mod keeps
-it. Inside a transaction the generation moves at the root commit; an aborted transaction leaves it
-as it was, so a cache never looks again for a change that didn't happen. A mod can only move a
-generation on: it can't set or read-and-change the number, and only a change of it means
-anything. It returns `false` and changes nothing off the level in place, for a stale handle, on a client and for a position
-that isn't loaded.
+it. The generation moves at once, inside a transaction too, and an abort needs nothing more: a cache
+refreshed inside the aborted transaction expires with it. A mod can only move a generation on: it
+can't set or read-and-change the number, and only a change of it means anything. It returns
+`false` and changes nothing for a stale handle, on a client and for a position that isn't loaded.
 
 The level keeps a generation only for a position a provider invalidated, and drops it with its
 chunk; a level that closes takes them all. A position never reads a number it read before while

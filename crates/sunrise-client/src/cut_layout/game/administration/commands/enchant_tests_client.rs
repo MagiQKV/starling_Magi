@@ -18,7 +18,6 @@ use {
     crate::game::client_side::native_hotbar_slot::hotbar_slot_tests::logged_in,
     crate::game::client_side::native_hotbar_slot::hotbar_slot_tests::sent,
     crate::game::server_side::native_entity_refs::tests::with_client_game,
-    sunrise_gameplay::game::lan::LanHost,
     sunrise_gameplay::game::native_entity_refs::tests::fixture_root,
     sunrise_gameplay::game::native_entity_refs::tests::run_fresh_cases,
     sunrise_gameplay::game::native_entity_refs::tests::with_game,
@@ -45,21 +44,32 @@ fn integrated_enchant_updates_the_clients_selected_slot() {
     sync.dynamic
         .registries
         .insert("minecraft:enchantment".into(), vec![(RIPTIDE.into(), None)]);
+    sync.dynamic.registries.insert(
+        "minecraft:dimension_type".into(),
+        [
+            "minecraft:overworld",
+            "minecraft:the_nether",
+            "minecraft:the_end",
+        ]
+        .map(|name| (name.to_owned(), None))
+        .to_vec(),
+    );
     let sync = Arc::new(sync);
     let selected: usize = 3;
     let command = format!("enchant {target} {RIPTIDE} 3");
     with_client_game(|client| {
-        let mut wire = logged_in(client);
+        client.with_here(|client, lp| {
+        let mut wire = logged_in(client, lp);
         client
-            .set_registries(Arc::new(sync.dynamic.clone()))
+            .set_registries(lp, Arc::new(sync.dynamic.clone()))
             .unwrap();
         client
-            .handle_packet(C::GameEvent(GameEvent {
+            .handle_packet(lp, C::GameEvent(GameEvent {
                 event: 3, // CHANGE_GAME_MODE
                 param: 1.0,
             }))
             .unwrap();
-        client.set_screen(Screen::Creative);
+        client.set_screen(lp, Screen::Creative);
         // Supply the category's displayed stack, not a predicted or server slot.
         let category = client
             .client
@@ -76,25 +86,25 @@ fn integrated_enchant_updates_the_clients_selected_slot() {
         sent(&mut wire);
         match target {
             "@s" => {
-                client.creative_display_click(display, 0, Input::Pickup);
-                assert!(client.menu_ops(&[(Some(selected), 0, Input::Pickup)]));
+                client.creative_display_click(lp, display, 0, Input::Pickup);
+                assert!(client.menu_ops(lp, &[(Some(selected), 0, Input::Pickup)]));
             }
             "@a[name=NearPlayer]" => {
-                client.creative_display_click(display, 0, Input::Pickup);
-                assert!(client.menu_ops(&[
+                client.creative_display_click(lp, display, 0, Input::Pickup);
+                assert!(client.menu_ops(lp, &[
                     (None, 0, Input::QuickCraft),
                     (Some(selected), 1, Input::QuickCraft),
                     (None, 2, Input::QuickCraft),
                 ]));
             }
-            _ => client.creative_display_click(display, selected as i32, Input::Swap),
+            _ => client.creative_display_click(lp, display, selected as i32, Input::Swap),
         }
-        assert_eq!(riptide(client.inventory[selected].as_ref()), 0);
-        client.select_hotbar_slot(selected as u8).unwrap();
-        client.set_screen(Screen::Playing);
-        client.remote_send_carried();
+        assert_eq!(riptide(lp.common.pl.inventory[selected].as_ref()), 0);
+        client.select_hotbar_slot(lp, selected as u8).unwrap();
+        client.set_screen(lp, Screen::Playing);
+        client.remote_send_carried(lp);
         if !console {
-            client.send_command(&command).unwrap();
+            client.send_command(lp, &command).unwrap();
         }
         let outgoing = sent(&mut wire);
         let hotbar_slot = 36 + selected as i16;
@@ -115,32 +125,50 @@ fn integrated_enchant_updates_the_clients_selected_slot() {
         let (mut hub, rx, _other) = test_hub("Enchant", Vec::new(), Some(sync));
         hub.config.integrated = true;
         let index = hub.guests.connection_index(1).unwrap();
-        hub.guests.update(index, |g| {
-            g.permission = 4;
-            g.game_mode = 1;
-        });
         let mut slot = None;
-        with_game(|game| {
-            game.player = None;
+        with_game(|game| { game.with_turn(|game, lp2| {
+            lp2.common.pl.player.clear();
             game.build_registries();
-            game.server.lan = Some(LanHost::for_test(hub));
-            for packet in outgoing {
-                game.lan_guest_packet(1, packet);
+            for at in 0..hub.guests.len() {
+                let (conn, uuid, entity_id, name) = {
+                    let g = &hub.guests[at];
+                    (g.conn, g.uuid, g.entity_id, g.name.as_str().into())
+                };
+                let key = sunrise_sim::lan::PlayerSlab::allocate(
+                    &mut game.server.players,
+                    sunrise_sim::lan::ActorIdentity { conn, uuid, entity_id, fake: false, name },
+                )
+                .unwrap();
+                sunrise_sim::lan::PlayerSlab::set_link(
+                    &mut game.server.players,
+                    key,
+                    sunrise_sim::lan::GuestLink::Listed,
+                );
+                hub.guests.update(at, |g| g.player = key);
             }
-            let player = &game.server.lan.as_ref().unwrap().hub.guests[index];
-            assert_eq!(player.selected, selected);
-            assert_eq!(riptide(player.inventory[selected].as_ref()), 0);
+            let key = hub.guests[index].player;
+            let record = game.server.players.get_mut(key).unwrap();
+            record.server.permission = 4;
+            record.mode_parts().set_mode(sunrise_core::game_mode::GameMode::Creative);
+            game.install_test_hub(lp2, hub);
+            for packet in outgoing {
+                game.lan_guest_packet(lp2, 1, packet);
+            }
+            let record = game.server.players.get(key).unwrap();
+            assert_eq!(record.common.selected, selected);
+            assert_eq!(riptide(record.common.inventory[selected].as_ref()), 0);
             if console {
-                let (ok, result) = game.recording_command_outcome(|game| {
-                    game.as_console(|game| game.run_command(&command))
+                let (ok, result) = game.recording_command_outcome(lp2, |game, lp2| {
+                    game.as_console(lp2, |game, lp2| game.run_command(lp2, &command))
                 });
                 assert!(ok, "{command}: server source");
                 assert_eq!(result, Some((true, 1)));
             } else {
-                game.run_guest_commands();
+                game.run_guest_commands(lp2);
             }
             let hub = &mut game.server.lan.as_mut().unwrap().hub;
-            hub.sync_guest_after_tick(1);
+            let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+            hub.sync_guest_after_tick(level, 1, &mut game.server.players);
             let mut feedback = Vec::new();
             for out in rx.try_iter() {
                 let bodies = match out {
@@ -170,14 +198,18 @@ fn integrated_enchant_updates_the_clients_selected_slot() {
                     "{target}: {feedback:?}"
                 );
             }
-            assert_eq!(riptide(hub.guests[index].inventory[selected].as_ref()), 3);
-        });
+            assert_eq!(
+                riptide(game.server.players.get(key).unwrap().common.inventory[selected].as_ref()),
+                3
+            );
+        });});
         client
-            .handle_packet(C::ContainerSetSlot(
+            .handle_packet(lp, C::ContainerSetSlot(
                 slot.expect("the client must get its hotbar update"),
             ))
             .unwrap();
-        assert_eq!(riptide(client.inventory[selected].as_ref()), 3);
+        assert_eq!(riptide(lp.common.pl.inventory[selected].as_ref()), 3);
+    });
     });
 }
 

@@ -1,0 +1,101 @@
+manifest:
+Manifest {
+    id: "entity_type_arrow",
+    name: "Entity type arrow",
+    version: Version {
+        major: 1,
+        minor: 2,
+        patch: 3,
+    },
+    description: "",
+    authors: [],
+    license: "",
+    license_url: None,
+    credits: "",
+    homepage: None,
+    issues: None,
+    api: "0.2",
+    game: None,
+    side: Client,
+    capabilities: [
+        Registries,
+    ],
+    namespaces: [],
+    served_by: None,
+    dependencies: {},
+    incompatible: {},
+    discouraged: {},
+    load_before: [],
+    jar: [],
+    native: None,
+    builtin: false,
+    library: false,
+    default_enabled: true,
+    legacy_enabled_from: [],
+    runtime: None,
+    internals: [],
+    properties: {},
+}
+
+icon:
+None
+
+content:
+Content {
+    source: Dir(
+        "tests/content-corpus/entity_type_arrow",
+    ),
+    files: [
+        "data/entity_type_arrow/sunrise/entity_type/shaft.json",
+        "data/entity_type_arrow/sunrise/item/shaft_tip.json",
+    ],
+    blocks: [],
+    items: [
+        Item {
+            id: "entity_type_arrow:shaft_tip",
+            template: "minecraft:stick",
+            max_stack_size: None,
+            rarity: None,
+            components: {},
+            crafting_remainder: None,
+            block: None,
+            arm_pose: None,
+        },
+    ],
+    effects: [],
+    creative_tabs: [],
+    fluids: [],
+    fluid_interactions: [],
+    entity_types: [
+        EntityType {
+            id: "entity_type_arrow:shaft",
+            template: "minecraft:arrow",
+            allowed_in_peaceful: None,
+            shadow_radius: None,
+            shadow_strength: None,
+            item: Some(
+                "entity_type_arrow:shaft_tip",
+            ),
+            damage: 0.0,
+            base_damage: Some(
+                3.5,
+            ),
+            attributes: {},
+            passenger_attachments: [],
+            sounds: EntitySounds {
+                ambient: None,
+                hurt: None,
+                death: None,
+                step: None,
+                volume: None,
+                voice_pitch: None,
+                ambient_interval: None,
+            },
+        },
+    ],
+    block_entity_types: [],
+    menu_types: [],
+    namespaces: [
+        "entity_type_arrow",
+    ],
+}

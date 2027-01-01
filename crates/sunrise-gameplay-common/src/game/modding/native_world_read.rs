@@ -100,11 +100,12 @@ struct FluidColumn<'a, 'g, S: crate::game::SideGame<'g>> {
     game: &'a S,
     level: LevelRef,
     pub resource_lifetime: std::marker::PhantomData<fn(&'g ()) -> &'g ()>,
+    pub lp: &'a crate::game::Turn<S::TurnSide>,
 }
 impl<'__carrier, S: crate::game::SideGame<'__carrier>> FluidColumn<'_, '__carrier, S> {
-    fn fluid_at(&self, pos: [i32; 3]) -> EngineFluidState {
+    fn fluid_at(&self, lp: &crate::game::Turn<S::TurnSide>, pos: [i32; 3]) -> EngineFluidState {
         self.game
-            .level_block_state(self.level, pos)
+            .level_block_state(lp, self.level, pos)
             .map_or(EngineFluidState::EMPTY, |state| {
                 self.game.res.behaviours().fluid(state)
             })
@@ -115,12 +116,12 @@ impl<'__carrier, S: crate::game::SideGame<'__carrier>> FluidHeightWorld
 {
     type Error = std::convert::Infallible;
     fn fluid(&mut self, pos: [i32; 3]) -> Result<EngineFluidState, Self::Error> {
-        Ok(self.fluid_at(pos))
+        Ok(self.fluid_at(self.lp, pos))
     }
     fn sturdy_down(&mut self, pos: [i32; 3]) -> Result<bool, Self::Error> {
         Ok(self
             .game
-            .level_block_state(self.level, pos)
+            .level_block_state(self.lp, self.level, pos)
             .is_some_and(|state| {
                 self.game
                     .res
@@ -135,38 +136,55 @@ pub trait NativeWorldReadGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// the floor to `FluidState.getHeight`, a full block under the same fluid and the fluid's
     /// own height otherwise. None as for `level_block_state`; an unloaded block above is no
     /// fluid.
-    fn level_fluid_shape(&self, level: LevelRef, pos: [i32; 3]) -> Option<Vec<[f64; 6]>> {
+    fn level_fluid_shape(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Option<Vec<[f64; 6]>> {
         let behaviours = self.res.behaviours();
-        let fluid = behaviours.fluid(self.level_block_state(level, pos)?);
+        let fluid = behaviours.fluid(self.level_block_state(lp, level, pos)?);
         let above = self
-            .level_block_state(level, [pos[0], pos[1] + 1, pos[2]])
+            .level_block_state(lp, level, [pos[0], pos[1] + 1, pos[2]])
             .map(|state| behaviours.fluid(state));
         Some(fluid_shape(fluid, above).into_iter().collect())
     }
 
     /// `FluidState.getHeight(level, pos)` of the fluid at `pos`. None for a stale handle or a
     /// position that isn't loaded, as `level_block_state`.
-    fn level_fluid_height(&self, level: LevelRef, pos: [i32; 3]) -> Option<f32> {
+    fn level_fluid_height(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Option<f32> {
         let mut column = FluidColumn {
             game: self,
             level,
             resource_lifetime: std::marker::PhantomData,
+            lp,
         };
-        self.level_block_state(level, pos)?;
-        let Ok(height) = column.fluid_at(pos).height_at(&mut column, pos);
+        self.level_block_state(lp, level, pos)?;
+        let Ok(height) = column.fluid_at(lp, pos).height_at(&mut column, pos);
         Some(height)
     }
 
     /// The surface height the camera's immersion test reads at `pos`
     /// (`FluidState::camera_height_at`). None as for `level_fluid_height`.
-    fn level_fluid_height_for_camera(&self, level: LevelRef, pos: [i32; 3]) -> Option<f32> {
+    fn level_fluid_height_for_camera(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Option<f32> {
         let mut column = FluidColumn {
             game: self,
             level,
             resource_lifetime: std::marker::PhantomData,
+            lp,
         };
-        self.level_block_state(level, pos)?;
-        let Ok(height) = column.fluid_at(pos).camera_height_at(&mut column, pos);
+        self.level_block_state(lp, level, pos)?;
+        let Ok(height) = column.fluid_at(lp, pos).camera_height_at(&mut column, pos);
         Some(height)
     }
 
@@ -174,6 +192,7 @@ pub trait NativeWorldReadGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// for a `fluid` with no world form; None as for `level_fluid_height`.
     fn level_fluid_can_be_replaced_with(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         level: LevelRef,
         pos: [i32; 3],
         fluid: FluidKey,
@@ -183,9 +202,10 @@ pub trait NativeWorldReadGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             game: self,
             level,
             resource_lifetime: std::marker::PhantomData,
+            lp,
         };
-        self.level_block_state(level, pos)?;
-        let here = column.fluid_at(pos);
+        self.level_block_state(lp, level, pos)?;
+        let here = column.fluid_at(lp, pos);
         let Some(other) = engine_fluid_kind(fluid) else {
             return Some(false);
         };

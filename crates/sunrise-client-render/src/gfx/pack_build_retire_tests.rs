@@ -35,7 +35,7 @@ fn thread() -> (PackBuild, mpsc::Sender<()>) {
                 reason: "test build".into(),
                 notes: Vec::new(),
             }),
-            Vec::new(),
+            std::sync::Arc::<[i32]>::from([]),
             None,
         ))
     });

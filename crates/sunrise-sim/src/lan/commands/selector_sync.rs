@@ -1,5 +1,5 @@
 //! Sunrise's selector-token metadata, sent beside the server command tree.
-use std::collections::HashSet;
+use crate::fast_hash::FxHashSet;
 use sunrise_core::vanilla_bytes::Writer;
 use sunrise_game_data::registries::SelectorToken;
 use sunrise_protocol::{Error, Result, buf::Reader};
@@ -90,7 +90,7 @@ pub fn decode(data: &[u8]) -> Result<Snapshot> {
         return Err(Error::new("selector tokens: invalid count"));
     }
     let mut tokens = Vec::new();
-    let mut names = HashSet::new();
+    let mut names = FxHashSet::default(); // LOOKUP
     for _ in 0..count {
         let name = r.string(MAX_STRING_UTF16)?;
         if name.is_empty()

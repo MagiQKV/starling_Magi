@@ -9,7 +9,7 @@ use sunrise_world::registry::BlockStateId;
 impl MobWorld<'_> {
     /// FluidState.getHeight: a full block under the same fluid, else amount / 9.
     pub fn fluid_height(&self, x: i32, y: i32, z: i32) -> (Fluid, f64) {
-        self.fluid_height_with(|x, y, z| self.world.block(x, y, z), x, y, z)
+        self.fluid_height_with(|x, y, z| self.block_at(x, y, z), x, y, z)
     }
     /// [`Self::fluid_height`] reading blocks through `block_at`, so a caller that holds the
     /// one chunk its box is in need not look the chunk up for every cell.
@@ -62,7 +62,7 @@ impl MobWorld<'_> {
         let (cx0, cx1) = (x0.min(ex) >> 4, x1.max(ex) >> 4);
         let (cz0, cz1) = (z0.min(ez) >> 4, z1.max(ez) >> 4);
         let single_chunk = if cx0 == cx1 && cz0 == cz1 {
-            let chunk = self.world.chunk_at(cx0, cz0);
+            let chunk = self.chunk_at(cx0, cz0);
             let Some(chunk) = chunk else {
                 return out;
             };
@@ -92,17 +92,14 @@ impl MobWorld<'_> {
         } else {
             // Most boxes are in sections without a fluid: no cell to read.
             let cells = ([x0.min(ex), y0, z0.min(ez)], [x1.max(ex), y1, z1.max(ez)]);
-            if !self
-                .world
-                .may_hold(cells.0, cells.1, |s| self.facts.get(s).fluid != Fluid::None)
-            {
+            if !self.may_hold(cells.0, cells.1, |s| self.facts.get(s).fluid != Fluid::None) {
                 return out;
             }
             None
         };
         let block_at = |x: i32, y: i32, z: i32| match single_chunk {
             Some(chunk) => chunk.block(x & 15, y, z & 15),
-            None => self.world.block(x, y, z),
+            None => self.block_at(x, y, z),
         };
         let fluid_height_at = |x: i32, y: i32, z: i32| self.fluid_height_with(block_at, x, y, z);
         for x in x0..=x1 {
@@ -172,7 +169,6 @@ impl MobWorld<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::Mob;
     use std::sync::Arc;
     use sunrise_core::geometry::{Aabb, Vec3};
 
@@ -205,7 +201,9 @@ mod tests {
         let mut seen = None;
         let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
             let kind = Arc::new(types.types["minecraft:zombie"].clone());
-            let mob = |x: f64, y: f64| Mob::new(1, kind.clone(), Vec3::new(x, y, 2.5), 0.0);
+            let mob = |x: f64, y: f64| {
+                crate::mobs::TestMob::new(1, kind.clone(), Vec3::new(x, y, 2.5), 0.0)
+            };
             let at = |x: f64, y: f64| {
                 let m = mob(x, y);
                 w.fluids(m.bounds(), y + m.eye_height())
@@ -290,7 +288,7 @@ mod tests {
             |w, types| {
                 let kind = Arc::new(types.types["minecraft:zombie"].clone());
                 let at = |x: f64| {
-                    let m = Mob::new(1, kind.clone(), Vec3::new(x, 1.0, 2.5), 0.0);
+                    let m = crate::mobs::TestMob::new(1, kind.clone(), Vec3::new(x, 1.0, 2.5), 0.0);
                     w.fluids(m.bounds(), 1.0 + m.eye_height())
                 };
                 seen = Some([at(16.0), at(32.0), at(31.9)]);

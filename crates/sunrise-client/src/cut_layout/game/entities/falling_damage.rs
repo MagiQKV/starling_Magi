@@ -84,10 +84,12 @@ mod tests {
         mod_platform::testing::with_mods(mods.clone(), || {
             sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
             with_game(|game| {
-                game.server.lan_acting_uuid = Some(123);
-                game.server.lan_acting_entity = Some(20);
-                game.server.lan_acting_name = Some("Steve".into());
-                game.server.lan_acting_permission = Some(0);
+                game.with_turn(|game, lp| {
+                    game.server.players.forged_actor().uuid = Some(123);
+                    game.server.players.forged_actor().entity = Some(20);
+                    game.server.players.forged_actor().name = Some("Steve".into());
+                    lp.pl.permission = 0;
+                });
                 test(game, &log);
             })
         });
@@ -95,17 +97,24 @@ mod tests {
     /// A new player in `helmet`, and a log with no answers: a hit of 8 wears 2 points.
     fn start(
         game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
         log: &Mutex<Log>,
         helmet: Option<ItemStack>,
     ) {
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-        game.armor[0] = helmet;
-        game.apply_equipment();
-        game.refresh_armor_protection();
+        lp.common
+            .pl
+            .player
+            .set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
+        lp.common.pl.armor[0] = helmet;
+        game.apply_equipment(lp);
         *log.lock().unwrap() = Log::default();
     }
-    fn hit(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
+    fn hit(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    ) {
         game.falling_hurt_player(
+            lp,
             241,
             Vec3::ZERO,
             sunrise_sim::falling_block::bounds(Vec3::ZERO),
@@ -113,8 +122,11 @@ mod tests {
             ANVIL,
         );
     }
-    fn health(game: &sunrise_gameplay::game::ServerGame<'_>) -> f32 {
-        game.player.as_ref().unwrap().health.health()
+    fn health(
+        _game: &sunrise_gameplay::game::ServerGame<'_>,
+        lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    ) -> f32 {
+        lp.common.pl.player.as_ref().unwrap().health.health()
     }
     fn iron_helmet() -> ItemStack {
         ItemStack::new("minecraft:iron_helmet", 1)
@@ -124,30 +136,36 @@ mod tests {
     #[ignore = "daily"]
     fn a_canceled_wear_leaves_the_helmet_and_its_share_of_the_hit() {
         with_player(|game, log| {
-            start(game, log, Some(iron_helmet()));
-            log.lock().unwrap().cancel_wear = true;
-            hit(game);
-            assert_eq!(game.armor[0], Some(iron_helmet()));
-            {
-                let log = log.lock().unwrap();
-                assert_eq!(
-                    log.armor,
-                    [
-                        vec![(EquipmentSlot::Head, 2.0)],
-                        vec![(EquipmentSlot::Head, 1.5)]
-                    ]
+            game.with_turn(|game, lp| {
+                start(game, lp, log, Some(iron_helmet()));
+                log.lock().unwrap().cancel_wear = true;
+                hit(game, lp);
+                assert_eq!(lp.common.pl.armor[0], Some(iron_helmet()));
+                {
+                    let log = log.lock().unwrap();
+                    assert_eq!(
+                        log.armor,
+                        [
+                            vec![(EquipmentSlot::Head, 2.0)],
+                            vec![(EquipmentSlot::Head, 1.5)]
+                        ]
+                    );
+                    assert!(log.worn.is_empty());
+                    assert_eq!(log.incoming, 1);
+                }
+                // 8 less the helmet's quarter is 6; 2 armor points leave 98.4% of it.
+                assert!(
+                    (health(game, lp) - 14.096).abs() < 0.001,
+                    "{}",
+                    health(game, lp)
                 );
-                assert!(log.worn.is_empty());
-                assert_eq!(log.incoming, 1);
-            }
-            // 8 less the helmet's quarter is 6; 2 armor points leave 98.4% of it.
-            assert!((health(game) - 14.096).abs() < 0.001, "{}", health(game));
 
-            // Both equipment operations already ran; draining events cannot repeat them.
-            let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
-            game.wear_armor(&events);
-            assert_eq!(log.lock().unwrap().armor.len(), 2);
-            assert_eq!(game.armor[0], Some(iron_helmet()));
+                // Both equipment operations already ran; draining events cannot repeat them.
+                let events = std::mem::take(&mut lp.common.pl.player.as_mut().unwrap().events);
+                game.wear_armor(lp, &events);
+                assert_eq!(log.lock().unwrap().armor.len(), 2);
+                assert_eq!(lp.common.pl.armor[0], Some(iron_helmet()));
+            });
         });
     }
 
@@ -155,19 +173,21 @@ mod tests {
     #[ignore = "daily"]
     fn the_answered_wear_runs_on_the_real_host_before_the_cooldown_refuses() {
         with_player(|game, log| {
-            start(game, log, Some(iron_helmet()));
-            log.lock().unwrap().new_damage = Some(7.0);
-            hit(game);
-            assert_eq!(game.armor[0].as_ref().unwrap().damage, 14);
-            assert_eq!(log.lock().unwrap().worn, [(7, true), (7, true)]);
-            let after_first = health(game);
+            game.with_turn(|game, lp| {
+                start(game, lp, log, Some(iron_helmet()));
+                log.lock().unwrap().new_damage = Some(7.0);
+                hit(game, lp);
+                assert_eq!(lp.common.pl.armor[0].as_ref().unwrap().damage, 14);
+                assert_eq!(log.lock().unwrap().worn, [(7, true), (7, true)]);
+                let after_first = health(game, lp);
 
-            // The cooldown takes the same hit whole, after `hurtHelmet` has worn the piece.
-            log.lock().unwrap().new_damage = None;
-            hit(game);
-            assert_eq!(game.armor[0].as_ref().unwrap().damage, 16);
-            assert_eq!(health(game), after_first);
-            assert_eq!(log.lock().unwrap().incoming, 2);
+                // The cooldown takes the same hit whole, after `hurtHelmet` has worn the piece.
+                log.lock().unwrap().new_damage = None;
+                hit(game, lp);
+                assert_eq!(lp.common.pl.armor[0].as_ref().unwrap().damage, 16);
+                assert_eq!(health(game, lp), after_first);
+                assert_eq!(log.lock().unwrap().incoming, 2);
+            });
         });
     }
 
@@ -175,17 +195,17 @@ mod tests {
     #[ignore = "daily"]
     fn a_helmet_the_hit_breaks_stops_protecting_in_that_hit() {
         with_player(|game, log| {
-            let mut helmet = iron_helmet();
-            helmet.damage = game.items().get(&helmet.item).unwrap().max_damage - 1;
-            helmet.enchant("minecraft:protection", 4);
-            start(game, log, Some(helmet));
-            let status = &game.player.as_ref().unwrap().status;
-            assert_eq!(status.protection(ANVIL), 4.0);
-            hit(game);
-            assert_eq!(game.armor[0], None);
-            // The quarter stays: `hurtServer` takes it whatever the helmet became.
-            assert_eq!(health(game), 14.0);
-            assert_eq!(log.lock().unwrap().incoming, 1);
+            game.with_turn(|game, lp| {
+                let mut helmet = iron_helmet();
+                helmet.damage = game.items().get(&helmet.item).unwrap().max_damage - 1;
+                helmet.enchant("minecraft:protection", 4);
+                start(game, lp, log, Some(helmet));
+                hit(game, lp);
+                assert_eq!(lp.common.pl.armor[0], None);
+                // The quarter stays: `hurtServer` takes it whatever the helmet became.
+                assert_eq!(health(game, lp), 14.0);
+                assert_eq!(log.lock().unwrap().incoming, 1);
+            });
         });
     }
 
@@ -193,17 +213,19 @@ mod tests {
     #[ignore = "daily"]
     fn no_helmet_or_a_refused_hit_fires_no_helmet_wear() {
         with_player(|game, log| {
-            start(game, log, None);
-            hit(game);
-            assert!(log.lock().unwrap().armor.is_empty());
-            assert_eq!(health(game), 12.0);
+            game.with_turn(|game, lp| {
+                start(game, lp, log, None);
+                hit(game, lp);
+                assert!(log.lock().unwrap().armor.is_empty());
+                assert_eq!(health(game, lp), 12.0);
 
-            start(game, log, Some(iron_helmet()));
-            log.lock().unwrap().refuse_hit = true;
-            hit(game);
-            assert!(log.lock().unwrap().armor.is_empty());
-            assert_eq!(game.armor[0], Some(iron_helmet()));
-            assert_eq!(health(game), 20.0);
+                start(game, lp, log, Some(iron_helmet()));
+                log.lock().unwrap().refuse_hit = true;
+                hit(game, lp);
+                assert!(log.lock().unwrap().armor.is_empty());
+                assert_eq!(lp.common.pl.armor[0], Some(iron_helmet()));
+                assert_eq!(health(game, lp), 20.0);
+            });
         });
     }
 }

@@ -47,7 +47,7 @@ mod tests {
             level.capability(host, &FLUIDS, [x, 64, 0], None).unwrap()
         };
         let (from, into, lava) = (tank(server, 0), tank(server, 1), tank(server, 2));
-        let any = |_: &FluidResource| true;
+        let any = |_: &dyn crate::Host, _: &FluidResource| true;
         let aborted = server.transaction(|host, tx| {
             let moved = move_resources(host, &from, &into, any, 1000, Some(tx));
             Err::<(), _>(moved)

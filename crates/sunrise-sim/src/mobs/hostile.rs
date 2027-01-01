@@ -1,12 +1,13 @@
 //! Creepers (swelling, explosions) and spiders (wall climbing, daylight
 //! neutrality, leaping).
 use super::{
-    Damage, DamageKind, Mob, MobEvent, MobWorld, Species, Who,
+    Damage, DamageKind, Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld, Species, Who,
     goals::{
         Avoid, AvoidEntity, ClimbOnTopOfPowderSnow, Cx, Float, Goal, HurtByTarget, LeapAtTarget,
         LookAtPlayer, MOVE, MeleeAttack, NearestTarget, RandomLookAround, Stroll, goal_clone,
     },
 };
+use crate::store::base::{BaseFlags, EntityBase, RemovalReason};
 use sunrise_core::random::RandomSource;
 
 #[cfg(test)]
@@ -131,10 +132,11 @@ impl Goal for SilverfishWakeUpFriends {
         if m.extra.counter > 0 {
             return;
         }
+        let position = cx.base.position();
         let base = [
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32,
-            m.core.position.z.floor() as i32,
+            position.x.floor() as i32,
+            position.y.floor() as i32,
+            position.z.floor() as i32,
         ];
         // The loops' offsets go 0, 1, -1, 2, -2 and so on.
         let offsets = |limit: i32| std::iter::once(0).chain((1..=limit).flat_map(|i| [i, -i]));
@@ -149,11 +151,11 @@ impl Goal for SilverfishWakeUpFriends {
                     {
                         continue;
                     }
-                    if cx.w.can_grief(m.core.id) {
+                    if cx.w.can_grief(cx.base.id.get()) {
                         cx.events.push(MobEvent::BreakBlock {
                             pos,
                             drop: true,
-                            by: Some(m.core.id),
+                            by: Some(cx.base.id.get()),
                             breaker: None,
                         });
                     } else {
@@ -201,7 +203,7 @@ impl Goal for SilverfishMergeWithStone {
         if m.ai.target.is_some() || !m.ai.nav.is_done() {
             return false;
         }
-        if cx.w.can_grief(m.core.id)
+        if cx.w.can_grief(cx.base.id.get())
             && m.random
                 .next_int_bound(super::goals::reduced(10))
                 .unwrap_or(1)
@@ -217,10 +219,11 @@ impl Goal for SilverfishMergeWithStone {
                 [1, 0, 0],
             ];
             let d = DIRECTIONS[m.random.next_int_bound(6).unwrap_or(0) as usize];
+            let position = cx.base.position();
             let pos = [
-                m.core.position.x.floor() as i32 + d[0],
-                (m.core.position.y + 0.5).floor() as i32 + d[1],
-                m.core.position.z.floor() as i32 + d[2],
+                position.x.floor() as i32 + d[0],
+                (position.y + 0.5).floor() as i32 + d[1],
+                position.z.floor() as i32 + d[2],
             ];
             if super::spawn_selection::infested_host(cx.w.block_name(pos[0], pos[1], pos[2])) {
                 self.merge = Some(pos);
@@ -243,9 +246,9 @@ impl Goal for SilverfishMergeWithStone {
             cx.events.push(MobEvent::Infest {
                 pos,
                 infested: true,
-                poof: Some(m.core.id),
+                poof: Some(cx.base.id.get()),
             });
-            m.removed = true;
+            cx.synced.mark_removed(RemovalReason::Discarded);
         }
     }
     #[inline]
@@ -254,24 +257,25 @@ impl Goal for SilverfishMergeWithStone {
     }
 }
 /// Entity.getLightLevelDependentMagicValue at the eye.
-pub fn mob_brightness(m: &Mob, w: &MobWorld) -> f32 {
+pub fn mob_brightness(m: &Mob, base: &EntityBase, w: &MobWorld) -> f32 {
+    let position = base.position();
     w.brightness(
-        m.core.position.x.floor() as i32,
-        m.eye_y().floor() as i32,
-        m.core.position.z.floor() as i32,
+        position.x.floor() as i32,
+        m.eye_y(base).floor() as i32,
+        position.z.floor() as i32,
     )
 }
 /// The same with the override a mob can give it: `Blaze` and `Vex` report a
 /// constant 1.0 whatever the light.
-pub fn magic_value(m: &Mob, w: &MobWorld) -> f32 {
+pub fn magic_value(m: &Mob, base: &EntityBase, w: &MobWorld) -> f32 {
     if matches!(m.species(), Species::Blaze | Species::Vex) {
         1.0
     } else {
-        mob_brightness(m, w)
+        mob_brightness(m, base, w)
     }
 }
-fn dark_enough(m: &Mob, w: &MobWorld) -> bool {
-    mob_brightness(m, w) < 0.5
+fn dark_enough(m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
+    mob_brightness(m, base, w) < 0.5
 }
 /// Spider.SpiderAttackGoal: gives up in bright light 1 in 100 ticks.
 #[derive(Clone, Debug)]
@@ -286,12 +290,15 @@ impl Goal for SpiderAttack {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         // SpiderAttackGoal.canUse: not while it is a vehicle (`isVehicle`:
         // a player or a mob on its back).
-        self.0.can_use(m, cx) && m.rider.is_none() && m.extra.rider.is_none()
+        self.0.can_use(m, cx)
+            && m.rider.is_none()
+            && cx.w.rides.first_passenger(cx.base.id.get()).is_none()
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if mob_brightness(m, cx.w) >= 0.5 && m.random.next_int_bound(100).unwrap_or(1) == 0 {
-            m.set_ai_target(cx.w, None);
+        if mob_brightness(m, cx.base, cx.w) >= 0.5 && m.random.next_int_bound(100).unwrap_or(1) == 0
+        {
+            m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
             return false;
         }
         self.0.can_continue(m, cx)
@@ -328,7 +335,7 @@ impl Goal for Swell {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         let close = m
             .target_info(cx.w)
-            .is_some_and(|t| t.alive && m.distance_sqr(t.position) < 9.0);
+            .is_some_and(|t| t.alive && m.distance_sqr(cx.base, t.position) < 9.0);
         m.extra.counter > 0 || close
     }
     #[inline]
@@ -351,7 +358,7 @@ impl Goal for Swell {
             .and_then(|t| cx.w.target_info(t).map(|i| (t, i)))
         {
             Some((who, t)) if t.alive => {
-                if m.distance_sqr(t.position) > 49.0 || !m.sees(cx.w, who) {
+                if m.distance_sqr(cx.base, t.position) > 49.0 || !m.sees(cx.base, cx.w, who) {
                     -1
                 } else {
                     1
@@ -365,8 +372,8 @@ impl Goal for Swell {
 /// Creeper.tick on a client of a server: the synced fuse direction
 /// (DATA_SWELL_DIR, DATA_IS_IGNITED) swells the creeper the renderer draws;
 /// the server explodes it.
-pub fn creeper_client_tick(m: &mut Mob) {
-    if !m.alive() {
+pub fn creeper_client_tick(m: &mut Mob, synced: MobSyncedRef<'_>) {
+    if !synced.alive() {
         return;
     }
     m.previous_swell = m.swell;
@@ -376,8 +383,13 @@ pub fn creeper_client_tick(m: &mut Mob) {
     m.swell = (m.swell + m.extra.counter).max(0).min(m.max_swell);
 }
 /// Creeper.tick: advance the fuse and explode at maxSwell.
-pub fn creeper_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    if !m.alive() {
+pub fn creeper_tick(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: &mut MobSyncedWork,
+    events: &mut Vec<MobEvent>,
+) {
+    if !synced.alive() {
         return;
     }
     if m.extra.flag {
@@ -385,18 +397,19 @@ pub fn creeper_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
         m.extra.counter = 1;
     }
     let dir = m.extra.counter;
+    let at = base.position().components();
     if dir > 0 && m.swell == 0 {
         events.push(MobEvent::Sound(
             "entity.creeper.primed",
-            m.center(),
+            m.center(base).components(),
             1.0,
             0.5,
         ));
         // Creeper.tick: `gameEvent(GameEvent.PRIME_FUSE)` with the sound.
         events.push(MobEvent::GameEvent {
             event: "minecraft:prime_fuse",
-            at: [m.core.position.x, m.core.position.y, m.core.position.z],
-            source: m.core.id,
+            at,
+            source: base.id.get(),
             state: sunrise_world::registry::BlockStateId(0),
         });
     }
@@ -405,30 +418,28 @@ pub fn creeper_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
         m.swell = m.max_swell;
         // explodeCreeper: `explosionRadius * (isPowered() ? 2.0F : 1.0F)`.
         let radius = f32::from(m.extra.explosion_radius) * if m.extra.charged { 2.0 } else { 1.0 };
-        let name = match &m.custom_name {
-            Some(name) => crate::text::Text::literal(name.clone()),
+        let name = match synced
+            .custom_name()
+            .and_then(crate::entity_nbt::decode_custom_name_text)
+        {
+            Some(text) => crate::text::Text::literal(text.plain()),
             None => crate::text::Text::translate(
                 &format!("entity.{}", m.kind.id.replace(':', ".")),
                 &[],
             ),
         };
         events.push(MobEvent::ExplosionSource {
-            mob: m.core.id,
+            mob: base.id.get(),
             charged: m.extra.charged,
             name,
-            in_water: m.fluids.in_water,
+            in_water: base.flags.contains(BaseFlags::IN_WATER),
             kind: m.kind.id.clone(),
         });
-        events.push(MobEvent::Explode(
-            [m.core.position.x, m.core.position.y, m.core.position.z],
-            radius,
-            m.species(),
-            m.silent,
-        ));
+        events.push(MobEvent::Explode(at, radius, m.species(), synced.silent()));
         // Creeper.spawnLingeringCloud: copy the active instances, not their weaker chains.
         if !m.extra.effects.is_empty() {
             events.push(MobEvent::LingeringCloud {
-                at: [m.core.position.x, m.core.position.y, m.core.position.z],
+                at,
                 effects: m
                     .extra
                     .effects
@@ -437,18 +448,18 @@ pub fn creeper_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
                     .collect(),
             });
         }
-        m.removed = true;
+        synced.mark_removed(RemovalReason::Discarded);
     }
 }
 
 /// Endermite.aiStep: `counter` is the life; an endermite not required to
 /// persist is discarded at 2400.
-pub(super) fn endermite_lifetime(m: &mut Mob) {
+pub(super) fn endermite_lifetime(m: &mut Mob, synced: &mut MobSyncedWork) {
     if !m.persistent {
         m.extra.counter += 1;
     }
     if m.extra.counter >= 2400 {
-        m.removed = true;
+        synced.mark_removed(RemovalReason::Discarded);
     }
 }
 
@@ -471,23 +482,26 @@ mod spider_vehicle_tests {
             for rider in [false, true] {
                 let mut world = w.clone();
                 world.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
-                let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.ai.target = Some(Who::Player);
+                let mut t =
+                    crate::mobs::TestMob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                t.ai.target = Some(Who::Player);
                 if rider {
-                    m.rider = Some(super::super::equine::Rider::default());
+                    t.rider = Some(super::super::equine::Rider::default());
                 }
-                m.ai.goals.add(4, SpiderAttack(MeleeAttack::new(1.0, true)));
+                t.ai.goals.add(4, SpiderAttack(MeleeAttack::new(1.0, true)));
                 let mut lr = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
                 let mut cx = Cx {
+                    base: &mut t.base,
+                    synced: &mut t.synced,
                     w: &world,
                     level: &mut lr.level(),
                     events: &mut events,
                 };
-                let mut goals = std::mem::take(&mut m.ai.goals);
-                goals.tick(&mut m, &mut cx);
+                let mut goals = std::mem::take(&mut t.mob.ai.goals);
+                goals.tick(&mut t.mob, &mut cx);
                 truth.push(goals.is_running("SpiderAttack"));
-                m.ai.goals = goals;
+                t.mob.ai.goals = goals;
             }
             outcomes = Some(truth);
         }) {

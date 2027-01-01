@@ -1,7 +1,7 @@
 //! VillagerProfessionLayer's cached texture metadata and type-layer head visibility.
 #[cfg(test)]
 use super::anim::Poses;
-use std::collections::HashMap;
+use crate::fast_hash::FxHashMap;
 use sunrise_assets::resource_source::ResourceSource;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -13,11 +13,11 @@ pub(crate) enum Hat {
 }
 
 #[derive(Default)]
-pub struct VillagerHats(HashMap<String, Hat>);
+pub struct VillagerHats(FxHashMap<String, Hat>); // LOOKUP
 
 impl VillagerHats {
     pub fn load(root: &ResourceSource) -> Self {
-        let mut hats = HashMap::new();
+        let mut hats = FxHashMap::default(); // LOOKUP
         for texture in crate::atlas_sources::list_textures(root) {
             let (namespace, path) = texture.split_once(':').expect("qualified texture");
             if ![

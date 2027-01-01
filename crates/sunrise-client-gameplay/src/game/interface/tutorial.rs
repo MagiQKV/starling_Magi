@@ -46,13 +46,14 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game::client_side) fn tutorial_get_item(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         stack: Option<&sunrise_items::items::ItemStack>,
     ) {
         // The server thread's settings are a stale copy of the window's: a
         // guest's tutorial is their own client's to record.
         if self.common.options.dedicated.is_some()
             || self.client.title.0.is_some()
-            || self.common.player.is_none()
+            || lp.common.pl.player.is_none()
         {
             return;
         }
@@ -68,6 +69,7 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game) fn tutorial_destroy(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         state: sunrise_world::registry::BlockStateId,
         progress: f32,
     ) {
@@ -75,7 +77,7 @@ impl crate::game::ClientGame<'_> {
         // guest's tutorial is their own client's to record.
         if self.common.options.dedicated.is_some()
             || self.client.title.0.is_some()
-            || self.common.player.is_none()
+            || lp.common.pl.player.is_none()
         {
             return;
         }
@@ -87,11 +89,11 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Tick the current step and queue `Gui.addSocialInteractionsToast` on the first server.
-    pub(in crate::game::client_side) fn tick_tutorial(&mut self) {
+    pub(in crate::game::client_side) fn tick_tutorial(&mut self, lp: &mut crate::game::ClientTurn) {
         use sunrise_client::actions::Action;
         if self.client.title.0.is_some()
             || self.client.remote.is_none()
-            || self.common.player.is_none()
+            || lp.common.pl.player.is_none()
             || self.common.options.dedicated.is_some()
         {
             return;
@@ -101,7 +103,7 @@ impl crate::game::ClientGame<'_> {
         if !self.client.settings.file.bool("joinedFirstServer")
             && (!self.has_singleplayer_server() || self.is_published())
         {
-            if let Some(toast) = self.tutorial_toast(Hint::SocialInteractions, Some(0.0)) {
+            if let Some(toast) = self.tutorial_toast(lp, Hint::SocialInteractions, Some(0.0)) {
                 self.client.toast_manager.post(
                     ToastClock::of(self.common.clock.still()),
                     Toast::Tutorial(toast),
@@ -135,19 +137,20 @@ impl crate::game::ClientGame<'_> {
         if self.client.tutorial.waiting == 0
             && !matches!(self.client.tutorial.step, Step::Movement | Step::None)
         {
-            for stack in self
+            for stack in lp
                 .common
+                .pl
                 .inventory
                 .iter()
-                .chain(self.common.armor.iter())
+                .chain(lp.common.pl.armor.iter())
                 .flatten()
-                .chain(self.common.offhand.iter())
+                .chain(lp.common.pl.offhand.iter())
             {
                 previous.tree_item |= in_tag("minecraft:completes_find_tree_tutorial", &stack.item);
                 previous.log |= in_tag("minecraft:logs", &stack.item);
                 previous.plank |= in_tag("minecraft:planks", &stack.item);
             }
-            if let Some(mined) = self.common.stats.values.get("minecraft:mined")
+            if let Some(mined) = lp.common.pl.stats.values.get("minecraft:mined")
                 && let Some(tree) = items
                     .block_tags
                     .get("minecraft:completes_find_tree_tutorial")
@@ -156,7 +159,7 @@ impl crate::game::ClientGame<'_> {
                     .iter()
                     .any(|(id, count)| *count > 0 && tree.contains(id));
             }
-            if let Some(crafted) = self.common.stats.values.get("minecraft:crafted")
+            if let Some(crafted) = lp.common.pl.stats.values.get("minecraft:crafted")
                 && let Some(planks) = items.item_tags.get("minecraft:planks")
             {
                 previous.crafted_plank = crafted
@@ -164,19 +167,19 @@ impl crate::game::ClientGame<'_> {
                     .any(|(id, count)| *count > 0 && planks.contains(id));
             }
         }
-        let survival = self.common.mode == sunrise_command::args::GameMode::Survival;
+        let survival = lp.common.pl.mode == sunrise_command::args::GameMode::Survival;
         if self.client.tutorial.tick(survival, &previous) {
             self.persist_tutorial_step();
         }
         if self.client.tutorial.step == Step::FindTree
-            && self.pick_entity_hit().is_none()
-            && let Some(hit) = self.pick()
+            && self.pick_entity_hit(lp).is_none()
+            && let Some(hit) = self.pick(lp)
         {
             let name = &self
                 .common
                 .res
                 .facts()
-                .get(self.common.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
+                .get(lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
                 .name;
             if self.tutorial_tagged(false, "minecraft:completes_find_tree_tutorial", name)
                 && self.client.tutorial.look_at_tree()
@@ -210,7 +213,12 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `Tutorial.key`: bold belongs to the bound key, not the translation using it.
-    pub fn tutorial_toast(&self, hint: Hint, progress: Option<f32>) -> Option<HintToast> {
+    pub fn tutorial_toast(
+        &self,
+        lp: &crate::game::ClientTurn,
+        hint: Hint,
+        progress: Option<f32>,
+    ) -> Option<HintToast> {
         use sunrise_client::keybinds;
         use sunrise_game_data::text::Text;
         let key =
@@ -284,7 +292,12 @@ impl crate::game::ClientGame<'_> {
             description,
             &desc_args,
         ));
-        if !self.admit_toast(mod_api::ToastKind::Tutorial, &mut title, &mut description) {
+        if !self.admit_toast(
+            lp,
+            mod_api::ToastKind::Tutorial,
+            &mut title,
+            &mut description,
+        ) {
             return None;
         }
         let font = &self.client.gui.atlas.font;
@@ -308,7 +321,10 @@ impl crate::game::ClientGame<'_> {
         })
     }
 
-    pub(in crate::game::client_side) fn update_tutorial_toasts(&mut self) {
+    pub(in crate::game::client_side) fn update_tutorial_toasts(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if self.common.clock.still() {
             return;
         }
@@ -332,7 +348,7 @@ impl crate::game::ClientGame<'_> {
             && self.client.tutorial.cancelled_hint() != Some(hint)
             && !has_current_hint
         {
-            if let Some(toast) = self.tutorial_toast(hint, progress) {
+            if let Some(toast) = self.tutorial_toast(lp, hint, progress) {
                 self.client
                     .toast_manager
                     .post(ToastClock::Real, Toast::Tutorial(toast));

@@ -6,21 +6,22 @@
 //! `ClientPacketListener.handleBundlePacket`, matching NeoForge `AttachmentSync`). Render
 //! extraction retains the published generation, not the live synced holder. The row's behaviour
 //! is the server's.
-use super::{Lerp, Remote};
+use super::Remote;
+#[cfg(feature = "client")]
+use crate::game::client_side::replicas::ReplicaColumn;
 use indexmap::IndexMap;
-use std::collections::HashMap;
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_game_data::text::Text;
 use sunrise_gameplay_common::game::general::general_type_catalog;
+use sunrise_gameplay_common::game::side_ops::mobs_rest::MobsRestSideGameExt as _;
 use sunrise_mod_runtime::attachments::{Attachments, Holder};
 use sunrise_protocol::general_entity::{self, Message};
-use sunrise_sim::join_seq::JoinSeq;
+use sunrise_sim::store::occupant::ClientOccupant;
+use sunrise_world::stepped_interpolation::PosRot;
 
 /// One general row the server shows the window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteGeneral {
-    /// Admission to the level, even if the first attachment snapshot has yet to arrive.
-    pub join: JoinSeq,
     /// The client's frozen catalog slot for the row's type.
     pub type_slot: usize,
     pub uuid: u128,
@@ -60,7 +61,7 @@ pub struct RemoteGenerals {
     /// Client entity lookup order: inserts append; removing one keeps the others in order.
     pub rows: IndexMap<i32, RemoteGeneral>,
     /// Type keys this client's catalog does not hold, each warned about once.
-    pub(in crate::game) unknown: std::collections::HashSet<String>,
+    pub(in crate::game) unknown: sunrise_core::fast_hash::FxHashSet<String>, // LOOKUP
     /// Whether a spawn for an id already held was refused before, warned about once.
     pub(in crate::game) duplicate: bool,
     // Reuse the parent-before-child placement order while the window ticks.
@@ -74,40 +75,84 @@ impl Remote {
     }
 }
 
-/// One client tick of the rows: `setOldPosAndRot`, then a step of the non-living
-/// `InterpolationHandler` (`Entity.moveOrInterpolateTo`, 3 steps) toward the server's last move.
-pub(in crate::game) fn tick_remote_general(
+/// One client tick of the rows: `setOldPosAndRot`, then a step of `InterpolationHandler`.
+pub(in crate::game) fn tick_remote_general_in_store(
     rows: &mut IndexMap<i32, RemoteGeneral>,
-    lerps: &mut HashMap<i32, Lerp>,
+    replicas: &mut crate::game::client_side::replicas::ReplicaRegistry,
+    mut replica_store: Option<&mut sunrise_sim::store::entity_store::EntityStore<ClientOccupant>>,
+    mut moved: impl FnMut(u32, [f64; 3]),
 ) {
-    for (id, row) in rows.iter_mut() {
+    for (&id, row) in rows.iter_mut() {
         row.previous = row.position;
         row.previous_rotation = row.rotation;
         row.age = row.age.wrapping_add(1);
-        let Some(l) = lerps.get_mut(id).filter(|l| l.steps > 0) else {
+        let Some(key) = replicas.key_by_wire_i32(id) else {
             continue;
         };
-        let n = f64::from(l.steps);
-        for k in 0..3 {
-            row.position[k] += (l.target[k] - row.position[k]) / n;
+        let Some(linear) = replicas
+            .live_pose_mut(key)
+            .and_then(|pose| pose.linear.as_mut())
+        else {
+            continue;
+        };
+        let entity = PosRot {
+            position: row.position,
+            yaw: row.rotation[0],
+            pitch: row.rotation[1],
+        };
+        if let Some(at) = linear.step(entity, |_| true) {
+            let yaw = at.yaw % 360.0;
+            let pitch = super::motion::clamp_pitch(at.pitch);
+            row.position = at.position;
+            row.rotation = [yaw, pitch];
+            moved(id as u32, at.position);
+            if let Some(store) = replica_store.as_deref_mut() {
+                let mut edit = store.edit();
+                edit.set_position(
+                    ClientOccupant(key),
+                    Vec3::new(at.position[0], at.position[1], at.position[2]),
+                );
+                if let Some((mut live, _)) = edit.turn_view(key) {
+                    live.set_rotation(yaw, pitch);
+                }
+            }
         }
-        if let Some((yaw, pitch)) = l.rotation {
-            row.rotation[0] =
-                crate::game::remote_objects::lerp_yaw_step(row.rotation[0], yaw, l.steps);
-            row.rotation[1] += (pitch - row.rotation[1]) / l.steps as f32;
-        }
-        l.steps -= 1;
     }
+}
+
+#[cfg(test)]
+pub(in crate::game) fn tick_remote_general(
+    rows: &mut IndexMap<i32, RemoteGeneral>,
+    replicas: &mut crate::game::client_side::replicas::ReplicaRegistry,
+) {
+    tick_remote_general_in_store(rows, replicas, None, |_, _| {});
 }
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
+    /// One client tick of a mod's general rows; a row that moved is refiled in its pick section.
+    pub(in crate::game) fn tick_remote_general_rows(&mut self) {
+        let Some(r) = self.client.remote.as_mut() else {
+            return;
+        };
+        let sections = &self.client.client_pick.sections;
+        tick_remote_general_in_store(
+            &mut r.general.rows,
+            &mut self.client.replicas,
+            Some(&mut self.client.replica_store),
+            |id, to| sections.borrow_mut().move_id(id, to),
+        );
+    }
     /// The server removed general row `id` from the window.
     pub(in crate::game::client_side) fn forget_remote_general(r: &mut Remote, id: i32) {
         r.general.rows.shift_remove(&id);
     }
     /// A `sunrise:general_entity` payload the server sent the window.
-    pub(in crate::game) fn remote_general_entity(&mut self, data: &[u8]) {
+    pub(in crate::game) fn remote_general_entity(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        data: &[u8],
+    ) {
         let message = match general_entity::decode(data) {
             Ok(message) => message,
             Err(e) => return log::debug!("Sunrise: a bad general entity spawn: {e}"),
@@ -134,7 +179,7 @@ impl crate::game::ClientGame<'_> {
         };
         let codec_context =
             sunrise_gameplay_common::game::side_ops::modapi::ModapiSideGameExt::side_attachment_codec_context(
-                self,
+                self, lp,
             );
         let Some(r) = self.client.remote.as_mut() else {
             return;
@@ -161,60 +206,93 @@ impl crate::game::ClientGame<'_> {
             ),
         };
         let row = RemoteGeneral::new(type_slot, uuid, position, rotation, render_attachments);
-        self.common
-            .persist
-            .uuids
-            .insert(id as u32, sunrise_sim::lan::playerdata::uuid_ints(uuid));
         // Tracked: the id-keyed move, position sync, teleport and removal handlers apply.
         // Snapshot any old emitter body before publishing this new row.
-        self.spawn_entity(
+        let key = self.spawn_entity_with_uuid(
+            lp,
             id,
+            sunrise_sim::lan::playerdata::uuid_ints(uuid),
             &type_key,
             position,
             [rotation[0], rotation[1], rotation[0]],
         );
         if let Some(r) = self.client.remote.as_mut() {
-            r.general.rows.insert(id, row);
-            r.lerps.remove(&id);
+            if let Some(key) = key {
+                if let Err(err) = self
+                    .client
+                    .replicas
+                    .finish_placement(key, ReplicaColumn::General)
+                {
+                    log::warn!(
+                        "Sunrise: failed to finish placement for general entity {id} ({type_key}): {err}"
+                    );
+                    return;
+                }
+                r.general.rows.insert(id, row);
+                if let Some(pose) = self.client.replicas.live_pose_mut(key) {
+                    pose.linear = None;
+                }
+            } else {
+                r.general.rows.insert(id, row);
+            }
         }
-        self.pick_section_sync_id(id as u32);
+        self.pick_section_sync_id(lp, id as u32);
     }
 
-    /// `ClientLevel.tickPassenger` for the general rows in an applied passenger
-    /// list. Seat a nested general vehicle before its own general passengers.
+    /// `ClientLevel.tickPassenger` for general rows, seating a nested general vehicle before its passengers.
     pub(in crate::game) fn position_remote_general_passengers(
         &mut self,
-        mob_index: &HashMap<u32, usize>,
+        lp: &mut crate::game::ClientTurn,
         mob_backed: bool,
     ) {
         let Some(remote) = self.client.remote.as_mut() else {
             return;
         };
-        if remote.general.rows.is_empty() || remote.passenger_vehicles.is_empty() {
+        if remote.general.rows.is_empty() {
             return;
         }
         let mut riders = std::mem::take(&mut remote.general.riders);
         riders.clear();
-        riders.extend(remote.passenger_vehicles.iter().filter_map(|(&id, seat)| {
-            let id = id as i32;
-            if !remote.general.rows.contains_key(&id) {
-                return None;
-            }
-            let (depth, has_mob_ancestor) =
-                std::iter::successors(Some(seat.vehicle), |&v| remote.passenger_vehicle(v))
-                    .take(remote.passenger_vehicles.len() + 1)
-                    .fold((0, false), |(depth, has_mob), ancestor| {
-                        (depth + 1, has_mob || mob_index.contains_key(&ancestor))
-                    });
-            (has_mob_ancestor == mob_backed).then_some((depth, id, seat.vehicle, seat.index))
-        }));
+        let client = &self.client;
+        let graph = client.replica_store.view().riding();
+        let mobs = &lp.common.lv.bodies.mobs;
+        if let Some(remote) = client.remote.as_ref() {
+            riders.extend(remote.general.rows.keys().filter_map(|&id| {
+                let entity = client.replicas.key_by_wire_i32(id)?;
+                if client.local_chain_seated.contains(&entity) {
+                    return None;
+                }
+                let key = ClientOccupant(entity);
+                let vehicle = graph.vehicle_of(key)?;
+                let vehicle_wire = client.replicas.wire_of_key(vehicle.key())?.get();
+                let seat = graph.seat_of(key)?;
+                let (depth, has_mob_ancestor) =
+                    std::iter::successors(Some(vehicle), |&v| graph.vehicle_of(v)).fold(
+                        (0usize, false),
+                        |(depth, has_mob), ancestor| {
+                            (depth + 1, has_mob || mobs.contains(ancestor.key()))
+                        },
+                    );
+                (has_mob_ancestor == mob_backed).then_some((
+                    depth,
+                    id,
+                    vehicle_wire,
+                    usize::from(seat),
+                ))
+            }));
+        }
         riders.sort_unstable();
         for &(_, id, vehicle, _) in &riders {
-            if let Some(at) = self.general_passenger_position(vehicle, id as u32)
+            if let Some(at) = self.side_general_passenger_position(lp, vehicle, id as u32)
                 && let Some(remote) = self.client.remote.as_mut()
                 && let Some(row) = remote.general.rows.get_mut(&id)
             {
                 row.position = [at.x, at.y, at.z];
+                if let Some(key) = self.client.replicas.key_by_wire_i32(id) {
+                    let mut edit = self.client.replica_store.edit();
+                    edit.set_position(ClientOccupant(key), at);
+                    edit.commit();
+                }
             }
         }
         if let Some(remote) = self.client.remote.as_mut() {
@@ -232,7 +310,6 @@ impl RemoteGeneral {
         render_attachments: mod_api::EntityRenderAttachments,
     ) -> Self {
         Self {
-            join: JoinSeq::next(),
             type_slot,
             uuid,
             position,
@@ -276,5 +353,3 @@ impl RemoteGenerals {
         self.rows.clear();
     }
 }
-
-use sunrise_gameplay_common::game::passengers_common::PassengersCommonGameExt1 as _;

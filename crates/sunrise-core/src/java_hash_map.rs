@@ -145,7 +145,7 @@ unsafe impl<K: Sync, V: Sync> Sync for JavaHashMap<K, V> {}
 
 /// Borrowed Java bucket/list traversal, without a cursor or allocation.
 pub struct Iter<'a, K, V> {
-    map: &'a JavaHashMap<K, V>,
+    map: &'a JavaHashMap<K, V>, // ORDER: java.util.HashMap
     bucket: usize,
     next: u32,
     remaining: usize,
@@ -177,6 +177,7 @@ impl<'a, K: JavaKey, V> Iterator for Iter<'a, K, V> {
             i = map.meta(i).next;
         }
         for &head in &map.table()[self.bucket..] {
+            // ORDER: java.util.HashMap bucket order
             let mut i = head;
             while i != END {
                 acc = f(acc, (map.key(i), map.value(i)));
@@ -194,7 +195,7 @@ impl<K: JavaKey, V> std::iter::FusedIterator for Iter<'_, K, V> {}
 
 /// Consuming traversal moves keys and values out of the existing slab.
 pub struct IntoIter<K, V> {
-    map: JavaHashMap<K, V>,
+    map: JavaHashMap<K, V>, // ORDER: java.util.HashMap
     bucket: usize,
 }
 impl<K: JavaKey, V> Iterator for IntoIter<K, V> {
@@ -222,7 +223,7 @@ impl<K: JavaKey, V> ExactSizeIterator for IntoIter<K, V> {}
 impl<K: JavaKey, V> std::iter::FusedIterator for IntoIter<K, V> {}
 
 pub struct Entry<'a, K, V> {
-    map: &'a mut JavaHashMap<K, V>,
+    map: &'a mut JavaHashMap<K, V>, // ORDER: java.util.HashMap
     key: K,
     hash: i32,
     index: Option<u32>,
@@ -601,6 +602,10 @@ impl<K, V> JavaHashMap<K, V> {
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+    /// Java's `table.length`: zero until the first insertion allocates the table.
+    pub fn bucket_count(&self) -> usize {
+        if self.mask == 0 { 0 } else { self.mask + 1 }
     }
     /// Requested heap storage, excluding the keys' and values' own allocations.
     pub fn storage_bytes(&self) -> usize {
@@ -1206,7 +1211,7 @@ impl<K: JavaKey, V> JavaHashMap<K, V> {
         }
         // If a user comparison unwinds, the whole bin goes back to a plain list with no tree links.
         struct PlainOnUnwind<'m, K, V> {
-            map: &'m mut JavaHashMap<K, V>,
+            map: &'m mut JavaHashMap<K, V>, // ORDER: java.util.HashMap
             b: usize,
             armed: bool,
         }

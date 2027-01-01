@@ -19,20 +19,24 @@ pub(crate) mod text_tests {
     fn text_takes_argb_and_skips_transparent_text() {
         use mod_api::DrawContext;
         sunrise_client_gameplay::game::native_entity_refs::tests::with_client_game(|game| {
-            let drawn = |argb: u32| {
-                let mut batch = HudBatch::scratch([640, 480]);
-                sunrise_client_gameplay::game::host::draw::GameDrawContext::new(game, &mut batch)
+            game.with_here(|game, lp| {
+                let drawn = |argb: u32| {
+                    let mut batch = HudBatch::scratch([640, 480]);
+                    sunrise_client_gameplay::game::host::draw::GameDrawContext::new(
+                        lp, game, &mut batch,
+                    )
                     .text("Hi", [4.0, 4.0], argb, false);
-                batch.vertices
-            };
-            let opaque = drawn(0xFFFF_FFFF);
-            let half = drawn(0x80FF_FFFF);
-            assert!(!opaque.is_empty());
-            assert_eq!(opaque.len(), half.len());
-            assert!(opaque.iter().all(|v| v.color >> 24 == 0xFF));
-            assert!(half.iter().all(|v| v.color >> 24 == 0x80));
-            // RGB alone, as the API took before, is fully transparent now.
-            assert!(drawn(0x00FF_FFFF).is_empty());
+                    batch.vertices
+                };
+                let opaque = drawn(0xFFFF_FFFF);
+                let half = drawn(0x80FF_FFFF);
+                assert!(!opaque.is_empty());
+                assert_eq!(opaque.len(), half.len());
+                assert!(opaque.iter().all(|v| v.color >> 24 == 0xFF));
+                assert!(half.iter().all(|v| v.color >> 24 == 0x80));
+                // RGB alone, as the API took before, is fully transparent now.
+                assert!(drawn(0x00FF_FFFF).is_empty());
+            });
         });
     }
 }

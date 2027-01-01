@@ -16,9 +16,12 @@ impl Hooks for Levee {
 }
 
 /// Tick two sources on a solid floor and report whether each flows to its horizontal neighbors.
-fn spread_beside_both_sources(game: &mut crate::game::ServerGame<'_>) -> [bool; 2] {
+fn spread_beside_both_sources(
+    game: &mut crate::game::ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+) -> [bool; 2] {
     game.options.dedicated = Some(Vec::new());
-    game.world.chunks.insert(
+    lp.common.lv.world.chunks.insert(
         (0, 0),
         std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
     );
@@ -28,38 +31,45 @@ fn spread_beside_both_sources(game: &mut crate::game::ServerGame<'_>) -> [bool; 
     let air = registry.default_state("minecraft:air").unwrap();
     for x in 0..=15 {
         for z in 0..=15 {
-            game.world.set(x, 63, z, stone).unwrap();
+            lp.common.lv.world.set(x, 63, z, stone).unwrap();
         }
     }
     for x in [5, 10] {
-        game.world.set(x, 64, 5, source).unwrap();
+        lp.common.lv.world.set(x, 64, 5, source).unwrap();
     }
-    game.with_level(|behaviours, level, ticks| {
+    game.with_level(lp, |behaviours, level, ticks| {
         for x in [5, 10] {
             behaviours.scheduled_fluid_tick(level, ticks, BlockPos::new(x, 64, 5));
         }
     });
-    [5, 10].map(|x| game.world.block(x + 1, 64, 5) != air && game.world.block(x - 1, 64, 5) != air)
+    [5, 10].map(|x| {
+        lp.common.lv.world.block(x + 1, 64, 5) != air
+            && lp.common.lv.world.block(x - 1, 64, 5) != air
+    })
 }
 
 #[test]
 #[ignore = "daily"]
 fn a_mod_closes_a_side_to_flowing_water() {
     crate::game::native_guest_turn_tests::with_guests(|game| {
-        assert_eq!(
-            spread_beside_both_sources(game),
-            [true, true],
-            "no listener: water flows as before"
-        );
+        game.with_turn(|game, lp| {
+            assert_eq!(
+                spread_beside_both_sources(game, lp),
+                [true, true],
+                "no listener: water flows as before"
+            );
+        })
     });
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new("levee", Box::new(Levee))].into();
     mod_platform::testing::with_mods(mods, || {
         crate::game::native_guest_turn_tests::with_guests(|game| {
-            assert_eq!(
-                spread_beside_both_sources(game),
-                [false, true],
-                "water leaves the open source and not the closed one"
-            );
+            game.with_turn(|game, lp| {
+                assert_eq!(
+                    spread_beside_both_sources(game, lp),
+                    [false, true],
+                    "water leaves the open source and not the closed one"
+                );
+            })
         });
     });
 }

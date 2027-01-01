@@ -84,16 +84,11 @@ impl GameLevel<'_> {
         self.native_smoke_source(self.dimension, state, smoke);
     }
 
-    /// The `INCREASED_FIRE_BURNOUT` environment attribute of the biome at `pos`.
+    /// The `INCREASED_FIRE_BURNOUT` environment attribute (raw quart per vanilla 26.3).
     pub(in crate::game) fn biome_burns_out_fire(&self, pos: BlockPos) -> bool {
         self.world
-            .chunks
-            .get(&(pos.x >> 4, pos.z >> 4))
-            .is_some_and(|chunk| {
-                self.biomes
-                    .get(chunk.biome(pos.x, pos.y, pos.z))
-                    .increased_fire_burnout
-            })
+            .noise_biome(pos.x, pos.y, pos.z)
+            .is_some_and(|biome| self.biomes.get(biome).increased_fire_burnout)
     }
 }
 

@@ -11,6 +11,9 @@ pub trait Hooks {
     /// before dispatch, including for any enabled Parts attached to the block.
     /// Once re-enabled, the held occurrence is dispatched once with its original
     /// deadline, priority and order.
+
+    /// The level view provides `LevelHost::game_time` and `LevelHost::block_entity(pos)` (whose `BlockEntityRef::level` addresses its container).
+    #[notes = "`tick_block`'s level view reads the game time (`LevelHost::game_time`) and lends the block's block entity with `LevelHost::block_entity(pos)`, whose `BlockEntityRef::level` addresses the container at `pos` through `LevelHost::container_size` and `LevelHost::with_container_stack`."]
     #[hook(
         dispatch = "flat",
         side = "server",

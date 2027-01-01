@@ -1,3 +1,7 @@
 # The daily tests of sunrise-client-gameplay: each is #[ignore = "daily"] in its source and runs once a day in the daily run,
 # where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted; tools/ci/move_to_daily.py writes them.
 sunrise-client-gameplay game::client_side::fov::camera_tests::spyglass_mouse_sensitivity_only_applies_in_first_person lib daily child-process
+sunrise-client-gameplay game::client_side::remote_client::tick::previous_tests::a_mounted_mob_advances_its_previous_position_every_tick lib daily resources
+sunrise-client-gameplay game::client_side::remote_client::tick::previous_tests::a_remote_mob_and_player_advance_their_previous_position_every_tick lib daily resources
+sunrise-client-gameplay game::server_side::trident::tests::remote_critical_trident_emits_crit_trail_while_flying_and_on_impact_tick lib daily resources
+sunrise-client-gameplay game::server_side::trident::tests::remote_trident_waits_for_a_non_self_move_to_leave_its_block lib daily resources

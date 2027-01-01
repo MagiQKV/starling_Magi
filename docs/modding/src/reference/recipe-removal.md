@@ -23,10 +23,13 @@ one `RecipeAction`.
 | `RecipeSelector` | the criteria every match must hold | id, type, namespace, input, output |
 | `RecipeAction` | what a match does | `Remove`, `ReplaceInput`, `ReplaceOutput` |
 
-A reference is validated where it is read: ids, types, items and tags need a `namespace:path`, namespaces
-need a valid namespace, and `1steel:steel-ingot` is as valid as `examplemod:steel-ingot`. A `*` may stand for
-any run of characters on either side of the colon, but the literal part around it still follows the resource
-rules, so `minecraft:*_planks` is accepted and `MyMod:*` is refused. A pattern that is only `*` matches every
+A reference is validated where it is read: literal ids and types need a `namespace:path` (patterns with `*` may omit the colon), namespaces need a valid
+namespace, and `1steel:steel-ingot` is as valid as `examplemod:steel-ingot`. An item or tag without a colon is
+`minecraft`'s (`stick` is `minecraft:stick`, `#logs` is `#minecraft:logs`); an empty namespace (`:stick`) is
+refused. A `*` may stand for any run of characters on either side of the colon, but the literal part around it
+still follows the resource rules, so `minecraft:*_planks` is accepted and `MyMod:*` is refused. A pattern with a
+`*` and no colon (`*_planks`) is matched against the whole id; one with neither is refused, as it could never
+match a namespaced id. A pattern that is only `*` matches every
 id or type, as the file format always allowed. An empty selector matches every recipe.
 
 {{#include ../../examples/src/recipe_filter.rs:filters}}

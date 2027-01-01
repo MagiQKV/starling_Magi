@@ -64,7 +64,7 @@ pub struct MineshaftPiece {
     frame: PieceFrame,
     depth: i32,
     wood: Wood,
-    blocking: Arc<BTreeSet<BiomeId>>,
+    blocking: Arc<BTreeSet<BiomeId>>, // LOOKUP
 }
 
 fn int(r: &mut impl RandomSource, bound: i32) -> i32 {
@@ -337,7 +337,7 @@ pub fn generate(
     r: &mut impl RandomSource,
     chunk: [i32; 2],
     mesa: bool,
-    blocking: Arc<BTreeSet<BiomeId>>,
+    blocking: Arc<BTreeSet<BiomeId>>, // LOOKUP
     sea_level: i32,
     min_y: i32,
     surface: &mut dyn FnMut(i32, i32) -> i32,
@@ -740,7 +740,7 @@ impl MineshaftPiece {
         tag: &Tag,
         frame: PieceFrame,
         depth: i32,
-        blocking: Arc<BTreeSet<BiomeId>>,
+        blocking: Arc<BTreeSet<BiomeId>>, // LOOKUP
     ) -> Option<Self> {
         // MineshaftStructure.Type.byId: everything but MESA (1) is NORMAL.
         let wood = if super::saved_legacy::int(tag, "MST") == 1 {

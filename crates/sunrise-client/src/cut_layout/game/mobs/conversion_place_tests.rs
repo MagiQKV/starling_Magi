@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use sunrise_core::geometry::Vec3;
 use sunrise_core::position::ChunkPos;
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_sim::mobs::Species;
 use {
     sunrise_gameplay::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood,
@@ -24,53 +25,75 @@ fn converted_place(
     let mut outcome = None;
     mod_platform::testing::with_mods(Vec::new().into(), || {
         with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.build_registries();
-            game.set_allow_commands(true);
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            game.block_ticks
-                .add_empty_chunk(ChunkPos::new(0, 0))
-                .unwrap();
-            prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
-            for command in [
-                "tick freeze",
-                "forceload add -32 -32 31 31",
-                "fill -31 99 -31 31 99 31 stone",
-                "fill -8 100 -8 8 102 8 water",
-                summon,
-            ] {
-                assert!(game.run_command(command), "{command}");
-            }
-            game.creative = false;
-            let m = game
-                .entities
-                .mobs
-                .iter_mut()
-                .find(|m| m.species() != into)
-                .expect("the mob was summoned");
-            let id = m.core.id;
-            m.core.velocity = Vec3::new(0.3, 0.0, 0.0);
-            setup(m);
-            let at = m.core.position;
-            assert!(game.run_command("tick step 1"));
-            game.tick_server(false).unwrap();
-            assert!(
-                !game
-                    .entities
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.build_registries();
+                game.set_allow_commands(true);
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                lp.common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(ChunkPos::new(0, 0))
+                    .unwrap();
+                prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
+                for command in [
+                    "tick freeze",
+                    "forceload add -32 -32 31 31",
+                    "fill -31 99 -31 31 99 31 stone",
+                    "fill -8 100 -8 8 102 8 water",
+                    summon,
+                ] {
+                    assert!(game.run_command(lp, command), "{command}");
+                }
+                lp.common.pl.creative = false;
+                let key = lp
+                    .common
+                    .lv
+                    .bodies
                     .mobs
                     .iter()
-                    .any(|m| m.core.id == id && !m.removed),
-                "the mob converted"
-            );
-            let new = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.species() == into)
-                .expect("the new mob joined");
-            outcome = Some((at, new.core.position));
+                    .find(|(_, m)| m.species() != into)
+                    .map(|(key, _)| key)
+                    .expect("the mob was summoned");
+                let id = lp.common.lv.store.base(key).unwrap().id;
+                game.entity(lp, id.get())
+                    .unwrap()
+                    .set_delta_movement(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [0.3, 0.0, 0.0],
+                    )
+                    .unwrap();
+                let m = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
+                setup(m);
+                let at = lp.common.lv.store.base(key).unwrap().position();
+                assert!(game.run_command(lp, "tick step 1"));
+                game.tick_server(lp, false).unwrap();
+                assert!(
+                    !lp.common.lv.bodies.mobs.iter().any(|(key, _)| {
+                        lp.common
+                            .lv
+                            .store
+                            .base(key)
+                            .is_some_and(|b| b.id == id && !b.is_removed())
+                    }),
+                    "the mob converted"
+                );
+                let new = lp
+                    .common
+                    .lv
+                    .bodies
+                    .mobs
+                    .iter()
+                    .find(|(_, m)| m.species() == into)
+                    .map(|(key, _)| key)
+                    .expect("the new mob joined");
+                let new_at = lp.common.lv.store.base(new).unwrap().position();
+                outcome = Some((at, new_at));
+            });
         })
     });
     outcome.unwrap()

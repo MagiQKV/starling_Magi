@@ -4,7 +4,7 @@
 //! ridden swim with its dash, charging at pufferfish and at whoever hurt
 //! them, the zombie's temperate and coral variants, and `NautilusModel`.
 use super::{
-    Mob, MobEvent, MobWorld, Species, Who,
+    Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld, Species, Who,
     anim::{Poses, State},
     control::{LookKind, MoveKind, Operation},
     goals::{Breed, Cx, Goal, LOOK, MOVE, Panic, Stroll, Tempt, goal_clone},
@@ -13,6 +13,7 @@ use super::{
 };
 use crate::blocks::Fluid;
 use crate::health::DamageLevel;
+use crate::store::base::{BaseFlags, EntityBase};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use sunrise_core::geometry::Vec3;
@@ -153,12 +154,15 @@ pub fn saddle_sound(m: &Mob) -> &'static str {
         "item.nautilus_saddle_equip"
     }
 }
-fn sound(m: &Mob, name: &'static str, events: &mut Vec<MobEvent>) {
-    events.push(MobEvent::Sound(name, m.center(), 1.0, 1.0));
+fn sound(m: &Mob, base: &EntityBase, name: &'static str, events: &mut Vec<MobEvent>) {
+    let c = m.center(base);
+    events.push(MobEvent::Sound(name, [c.x, c.y, c.z], 1.0, 1.0));
 }
 /// `AbstractNautilus.travelInWater`: its own speed, no fluid drag but 0.9.
 pub(super) fn travel(
     m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     input: Vec3,
@@ -166,37 +170,36 @@ pub(super) fn travel(
     pause: bool,
 ) -> ControlFlow<super::living::TravelPause> {
     let speed = m.ai.speed;
-    m.move_relative(speed, input);
+    m.move_relative(base, speed, input);
     m.travel_move(
+        base,
+        synced,
         w,
         level,
         events,
         pause,
         sunrise_world::travel::TravelMode::Water,
-        |m, _, _, _| {
-            m.set_velocity(Vec3::new(
-                m.core.velocity.x * 0.9,
-                m.core.velocity.y * 0.9,
-                m.core.velocity.z * 0.9,
-            ));
+        |m, base, _, _, _, _| {
+            let v = base.velocity;
+            m.set_velocity(base, Vec3::new(v.x * 0.9, v.y * 0.9, v.z * 0.9));
         },
     )
 }
 /// `tickRidden` and `getRiddenInput`: turn half way to the rider, swim along
 /// their look, faster in water (`getRiddenSpeed`), and dash on the jump.
-pub fn ridden(m: &mut Mob) {
+pub fn ridden(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>) {
     let Some(r) = m.rider else { return };
-    let diff = super::living::wrap(r.yaw - m.yaw);
-    m.yaw += diff * 0.5;
-    m.head_pitch = r.pitch * 0.5;
-    m.body_yaw = m.yaw;
-    m.head_yaw = m.yaw;
+    let diff = super::living::wrap(r.yaw - base.yaw);
+    base.yaw += diff * 0.5;
+    base.pitch = r.pitch * 0.5;
+    m.body_yaw = base.yaw;
+    m.head_yaw = base.yaw;
     m.ai.nav.stop();
     m.ai.mov.operation = Operation::Wait;
     let (mut forward, mut up) = (0.0, 0.0);
     if r.forward != 0.0 {
-        let mut f = r.pitch.to_radians().cos();
-        let mut u = -r.pitch.to_radians().sin();
+        let mut f = (r.pitch * sunrise_core::geometry::trig::DEG_TO_RAD).cos();
+        let mut u = -(r.pitch * sunrise_core::geometry::trig::DEG_TO_RAD).sin();
         if r.forward < 0.0 {
             f *= -0.5;
             u *= -0.5;
@@ -204,14 +207,18 @@ pub fn ridden(m: &mut Mob) {
         forward = f;
         up = u;
     }
-    let factor = if m.fluids.in_water { 0.0325 } else { 0.02 };
-    m.ai.speed = factor * m.movement_speed() as f32;
+    let factor = if base.flags.contains(BaseFlags::IN_WATER) {
+        0.0325
+    } else {
+        0.02
+    };
+    m.ai.speed = factor * m.movement_speed(synced) as f32;
     m.ai.xxa = r.strafe;
     m.ai.yya = up;
     m.ai.zza = forward;
     if r.jump > 0.0 {
         if m.extra.anim_ticks <= 0 && !m.extra.flag2 {
-            dash(m, r.jump);
+            dash(m, base, synced, r.jump);
         }
         if let Some(rider) = m.rider.as_mut() {
             rider.jump = 0.0;
@@ -235,20 +242,27 @@ pub fn on_player_jump(m: &mut Mob, data: i32) -> bool {
 }
 /// `executeRidersJump` (with `handleStartJump`'s sound): along the rider's
 /// look, 1.2 in water and 0.5 on land.
-fn dash(m: &mut Mob, amount: f32) {
+fn dash(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>, amount: f32) {
     let Some(r) = m.rider else { return };
-    let (yaw, pitch) = (r.yaw.to_radians(), r.pitch.to_radians());
+    let (yaw, pitch) = (
+        r.yaw * sunrise_core::geometry::trig::DEG_TO_RAD,
+        r.pitch * sunrise_core::geometry::trig::DEG_TO_RAD,
+    );
     let look = Vec3::new(
         f64::from(-yaw.sin() * pitch.cos()),
         f64::from(-pitch.sin()),
         f64::from(yaw.cos() * pitch.cos()),
     );
-    let power = if m.fluids.in_water { 1.2 } else { 0.5 };
-    let k = f64::from(power * amount) * m.movement_speed();
-    m.core.velocity = Vec3::new(
-        m.core.velocity.x + look.x * k,
-        m.core.velocity.y + look.y * k,
-        m.core.velocity.z + look.z * k,
+    let power = if base.flags.contains(BaseFlags::IN_WATER) {
+        1.2
+    } else {
+        0.5
+    };
+    let k = f64::from(power * amount) * m.movement_speed(synced);
+    base.velocity = Vec3::new(
+        base.velocity.x + look.x * k,
+        base.velocity.y + look.y * k,
+        base.velocity.z + look.z * k,
     );
     m.extra.anim_ticks = DASH_COOLDOWN;
     m.extra.flag2 = true;
@@ -266,16 +280,13 @@ fn restriction_radius(m: &Mob) -> i32 {
 }
 /// `AbstractNautilus.checkRestriction`: a tame nautilus that is neither
 /// leashed nor ridden keeps its home where it is, within its radius.
-fn check_restriction(m: &mut Mob) {
+fn check_restriction(m: &mut Mob, base: &EntityBase) {
     if m.extra.leash.is_some() || m.rider.is_some() || !m.extra.tame {
         return;
     }
     let radius = restriction_radius(m);
-    let at = [
-        m.core.position.x.floor() as i32,
-        m.core.position.y.floor() as i32,
-        m.core.position.z.floor() as i32,
-    ];
+    let p = base.position();
+    let at = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
     let kept = m.ai.home.is_some_and(|(c, r)| {
         let d = [c[0] - at[0], c[1] - at[1], c[2] - at[2]];
         let sq = f64::from(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
@@ -290,22 +301,24 @@ fn check_restriction(m: &mut Mob) {
 /// (`NautilusAi.findNearestValidAttackTarget`).
 pub fn ai_step(
     m: &mut Mob,
+    base: &mut EntityBase,
+    synced: MobSyncedRef<'_>,
     w: &MobWorld,
-    level_random: &mut sunrise_core::random::LegacyRandom,
+    level_random: &mut impl RandomSource,
     events: &mut Vec<MobEvent>,
 ) {
     // customServerAiStep: the home is kept before the rest of the step.
-    check_restriction(m);
+    check_restriction(m, base);
     if m.extra.scratch[1] != 0 {
         m.extra.scratch[1] = 0;
-        sound(m, dash_sound(m), events);
+        sound(m, base, dash_sound(m), events);
     }
     // applyEffects: the rider breathes under water.
     if m.rider.is_some() {
         if m.extra.ints[1] == 0 || w.game_time % 40 == 0 {
             m.extra.ints[1] = 1;
             events.push(w.route_rider_event(
-                m.core.id,
+                base.id.get(),
                 MobEvent::EffectPlayer {
                     effect: "minecraft:breath_of_the_nautilus",
                     ticks: 60,
@@ -324,11 +337,11 @@ pub fn ai_step(
     if m.extra.anim_ticks > 0 {
         m.extra.anim_ticks -= 1;
         if m.extra.anim_ticks == 0 {
-            sound(m, dash_ready_sound(m), events);
+            sound(m, base, dash_ready_sound(m), events);
         }
     }
-    if m.fluids.in_water {
-        bubbles(m, events);
+    if base.flags.contains(BaseFlags::IN_WATER) {
+        bubbles(m, base, events);
     }
     // Brain's saved slot lifetime is independent of the existing attack counter.
     tick_attack_memory(m);
@@ -350,10 +363,10 @@ pub fn ai_step(
         m.extra.anger -= 1;
     }
     if m.ai.target.is_none()
-        && m.alive()
-        && !m.no_ai
-        && let Some(target) = find_target(m, w, level_random)
-        && let super::TargetChange::Set(next) = w.change_target(m, true, Some(target))
+        && synced.alive()
+        && !synced.no_ai()
+        && let Some(target) = find_target(m, base, w, level_random)
+        && let super::TargetChange::Set(next) = w.change_target(m, base, synced, true, Some(target))
     {
         m.ai.target = next;
     }
@@ -369,16 +382,17 @@ fn tick_attack_memory(m: &mut Mob) {
     }
 }
 /// `spawnBubbles`: more as it swims faster, from behind its mouth.
-fn bubbles(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    let v = m.core.velocity;
+fn bubbles(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
+    let v = base.velocity;
+    let p = base.position();
     let speed = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
     let chance = (speed * 2.0).clamp(f64::from(0.15f32), 1.0);
     if f64::from(m.random.next_float()) >= chance {
         return;
     }
     let (yaw, pitch) = (
-        m.yaw.to_radians(),
-        m.head_pitch.clamp(-10.0, 10.0).to_radians(),
+        base.yaw * sunrise_core::geometry::trig::DEG_TO_RAD,
+        base.pitch.clamp(-10.0, 10.0) * sunrise_core::geometry::trig::DEG_TO_RAD,
     );
     let dir = [
         f64::from(-yaw.sin() * pitch.cos()),
@@ -393,19 +407,15 @@ fn bubbles(m: &mut Mob, events: &mut Vec<MobEvent>) {
     ];
     events.push(MobEvent::ParticleAt {
         kind: "bubble",
-        at: [
-            m.core.position.x - dir[0] * 1.1,
-            m.core.position.y - dir[1] + 0.25,
-            m.core.position.z - dir[2] * 1.1,
-        ],
+        at: [p.x - dir[0] * 1.1, p.y - dir[1] + 0.25, p.z - dir[2] * 1.1],
         velocity,
     });
 }
 /// `AbstractNautilus.tick` on a client of a server: the bubbles of a nautilus
 /// in the water, from the motion the server sent.
-pub fn client_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    if m.fluids.in_water {
-        bubbles(m, events);
+pub fn client_tick(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
+    if base.flags.contains(BaseFlags::IN_WATER) {
+        bubbles(m, base, events);
     }
 }
 fn in_water_at(w: &MobWorld, p: Vec3) -> bool {
@@ -421,10 +431,15 @@ pub fn aggravated(m: &Mob) -> bool {
 /// now and then (a coin flip every 2400 to 3600 ticks) the nearest pufferfish.
 fn find_target(
     m: &mut Mob,
+    base: &EntityBase,
     w: &MobWorld,
-    level_random: &mut sunrise_core::random::LegacyRandom,
+    level_random: &mut impl RandomSource,
 ) -> Option<Who> {
-    if m.extra.in_love > 0 || !m.fluids.in_water || m.is_baby() || m.extra.tame {
+    if m.extra.in_love > 0
+        || !base.flags.contains(BaseFlags::IN_WATER)
+        || m.is_baby()
+        || m.extra.tame
+    {
         return None;
     }
     if m.extra.anger > 0
@@ -448,18 +463,19 @@ fn find_target(
     // NEAREST_VISIBLE_LIVING_ENTITIES.findClosest(isHostileTarget): the
     // nearest #nautilus_hostiles in water that the nautilus can see
     // (`Sensor.isEntityTargetable`: line of sight).
+    let here = base.position();
     let mut near: Vec<(f64, u32)> = w
-        .nearby(m.core.position, 16.0, |s| {
+        .nearby(here, 16.0, |s| {
             s.species == Species::Pufferfish && in_water_at(w, s.position)
         })
-        .map(|s| (s.position.distance_squared(m.core.position), s.id))
+        .map(|s| (s.position.distance_squared(here), s.id))
         // TargetingConditions.range(16): feet to feet.
         .filter(|&(d, _)| d <= 16.0 * 16.0)
         .collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
     near.into_iter()
         .map(|(_, id)| Who::Mob(id))
-        .find(|&who| m.sees(w, who))
+        .find(|&who| m.sees(base, w, who))
 }
 /// `hurtServer`: `NautilusAi.setAngerTarget` for 400 ticks.
 pub fn after_hurt(m: &mut Mob, source: &super::Damage) {
@@ -483,20 +499,21 @@ impl Charge {
             velocity: Vec3::ZERO,
         }
     }
-    fn still_ok(&self, m: &Mob, cx: &Cx) -> bool {
-        let Some(t) = m.ai.target.and_then(|who| cx.w.target_info(who)) else {
+    fn still_ok(&self, m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
+        let Some(t) = m.ai.target.and_then(|who| w.target_info(who)) else {
             return false;
         };
         if !t.alive || t.is_player && t.creative || m.extra.tame || m.extra.counter2 > 0 {
             return false;
         }
-        if m.core.position.distance_squared(self.start) >= 12.0 * 12.0
-            || t.position.distance_squared(m.core.position) >= 11.0 * 11.0
+        let p = base.position();
+        if p.distance_squared(self.start) >= 12.0 * 12.0
+            || t.position.distance_squared(p) >= 11.0 * 11.0
         {
             return false;
         }
-        cx.w.line_of_sight(
-            Vec3::new(m.core.position.x, m.eye_y(), m.core.position.z),
+        w.line_of_sight(
+            Vec3::new(p.x, m.eye_y(base), p.z),
             Vec3::new(t.position.x, t.eye_y, t.position.z),
         )
     }
@@ -513,7 +530,7 @@ impl Goal for Charge {
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        self.still_ok(m, cx)
+        self.still_ok(m, cx.base, cx.w)
     }
     #[inline]
     fn every_tick(&self) -> bool {
@@ -521,15 +538,12 @@ impl Goal for Charge {
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        self.start = m.core.position;
+        let p = cx.base.position();
+        self.start = p;
         let Some(t) = m.ai.target.and_then(|who| cx.w.target_info(who)) else {
             return;
         };
-        let d = Vec3::new(
-            t.position.x - m.core.position.x,
-            t.position.y - m.core.position.y,
-            t.position.z - m.core.position.z,
-        );
+        let d = Vec3::new(t.position.x - p.x, t.position.y - p.y, t.position.z - p.z);
         let len = d.length();
         self.velocity = if len < 1.0e-4 {
             Vec3::ZERO
@@ -540,19 +554,21 @@ impl Goal for Charge {
                 d.z / len * self.speed,
             )
         };
-        if self.still_ok(m, cx) {
+        if self.still_ok(m, cx.base, cx.w) {
             let name = if zombie(m) {
                 "entity.zombie_nautilus.dash"
             } else {
                 "entity.nautilus.dash"
             };
-            sound(m, name, cx.events);
+            sound(m, cx.base, name, cx.events);
         }
     }
     #[inline]
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         m.extra.counter2 = TIME_BETWEEN_ATTACKS;
-        if let super::TargetChange::Set(target) = cx.w.change_target(m, true, None) {
+        if let super::TargetChange::Set(target) =
+            cx.w.change_target(m, cx.base, cx.synced.read(), true, None)
+        {
             m.ai.target = target;
         }
     }
@@ -562,13 +578,14 @@ impl Goal for Charge {
         let Some(t) = cx.w.target_info(who) else {
             return;
         };
-        m.turn_to([t.position.x, t.eye_y, t.position.z], 360.0, 360.0);
-        m.core.velocity = self.velocity;
-        if !m.bounds().intersects(t.bounds) {
+        m.turn_to(cx.base, [t.position.x, t.eye_y, t.position.z], 360.0, 360.0);
+        cx.base.velocity = self.velocity;
+        if !m.bounds(cx.base).intersects(t.bounds) {
             return;
         }
         // dealDamageToTarget and dealKnockBack (causeExtraKnockback along its facing).
-        let from = [m.core.position.x, m.core.position.y, m.core.position.z];
+        let p = cx.base.position();
+        let from = [p.x, p.y, p.z];
         let amount = m.attrs.attack_damage;
         cx.events.push(match who {
             Who::Player => {
@@ -577,7 +594,7 @@ impl Goal for Charge {
             Who::Mob(id) => MobEvent::AttackMob {
                 target: id,
                 amount,
-                source: super::Damage::mob(m.core.id, from),
+                source: super::Damage::mob(cx.base.id.get(), from),
                 remember_target: false,
             },
         });
@@ -589,19 +606,20 @@ impl Goal for Charge {
                 .map_or(0, |x| x.amplifier + 1)
         };
         let boost = 0.25 * (level("minecraft:speed") - level("minecraft:slowness")) as f32;
-        let factor = (self.speed as f32 * m.movement_speed() as f32).clamp(0.2, 2.0) + boost;
+        let factor =
+            (self.speed as f32 * m.movement_speed(cx.synced.read()) as f32).clamp(0.2, 2.0) + boost;
         let power = f64::from(factor * 2.0);
         if power > 0.0 {
             // `causeExtraKnockback`: `LivingEntity.knockback` on the target, away
             // from (sin(yaw), -cos(yaw)): its resistance, the halving of its own
             // motion, the lift on the ground and the knockback hook all apply.
-            let yaw = f64::from(m.yaw * (std::f32::consts::PI / 180.0));
+            let yaw = f64::from(cx.base.yaw * (std::f32::consts::PI / 180.0));
             let event = MobEvent::Knockback {
                 target: who,
                 power,
                 x: f64::from(sunrise_core::geometry::trig::sin(yaw)),
                 z: -f64::from(sunrise_core::geometry::trig::cos(yaw)),
-                source: super::Damage::mob(m.core.id, from),
+                source: super::Damage::mob(cx.base.id.get(), from),
                 apply_blocking: None,
             };
             cx.events.push(if who == Who::Player {
@@ -609,13 +627,12 @@ impl Goal for Charge {
             } else {
                 event
             });
-            m.core.velocity = Vec3::new(
-                m.core.velocity.x * 0.6,
-                m.core.velocity.y,
-                m.core.velocity.z * 0.6,
-            );
+            let v = cx.base.velocity;
+            cx.base.velocity = Vec3::new(v.x * 0.6, v.y, v.z * 0.6);
         }
-        if let super::TargetChange::Set(target) = cx.w.change_target(m, true, None) {
+        if let super::TargetChange::Set(target) =
+            cx.w.change_target(m, cx.base, cx.synced.read(), true, None)
+        {
             m.ai.target = target;
         }
     }
@@ -624,12 +641,16 @@ impl Goal for Charge {
 /// synced `minecraft:zombie_nautilus_variant` table (`ZombieNautilusRenderer.getTextureLocation`).
 /// An absent entry yields an empty key so the renderer draws the missing texture
 /// rather than a built-in fallback.
-pub fn texture(m: &Mob, variants: Option<&super::variants::VariantTables>) -> String {
+pub fn texture(
+    m: &Mob,
+    synced: MobSyncedRef<'_>,
+    variants: Option<&super::variants::VariantTables>,
+) -> String {
     if zombie(m) {
         let Some(variants) = variants else {
             return String::new();
         };
-        let Some(r) = m.zombie_nautilus_variant(&variants.zombie_nautilus) else {
+        let Some(r) = synced.species().and_then(|s| s.zombie_nautilus_variant()) else {
             return String::new();
         };
         let Some(entry) = variants.zombie_nautilus.get(r) else {
@@ -651,13 +672,16 @@ pub fn texture(m: &Mob, variants: Option<&super::variants::VariantTables>) -> St
 /// missing texture, as the other registry-backed families do.
 pub fn model(
     m: &Mob,
+    synced: MobSyncedRef<'_>,
     variants: Option<&super::variants::VariantTables>,
     has_baby_layer: bool,
 ) -> &'static str {
     if zombie(m) {
         return variants
             .and_then(|v| {
-                m.zombie_nautilus_variant(&v.zombie_nautilus)
+                synced
+                    .species()
+                    .and_then(|s| s.zombie_nautilus_variant())
                     .and_then(|r| v.zombie_nautilus.get(r))
             })
             .map_or("zombie_nautilus#main", |entry| entry.model_key());
@@ -687,6 +711,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Anim
 /// the saddle, the zombie's variant and the brain's attack cooldown.
 pub fn to_nbt(
     m: &Mob,
+    synced: MobSyncedRef<'_>,
     map: &mut crate::entity_nbt::EntityTagWriter,
     variants: Option<&super::variants::VariantTables>,
 ) {
@@ -694,12 +719,12 @@ pub fn to_nbt(
     if let Some(owner) = m.extra.owner {
         map.insert("Owner".into(), Tag::IntArray(owner.to_vec()));
     } else {
-        map.remove(&"Owner".into());
+        map.remove_str("Owner");
     }
     map.insert("Sitting".into(), Tag::Byte(i8::from(m.extra.sitting)));
     if zombie(m)
         && let Some(variants) = variants
-        && let Some(r) = m.zombie_nautilus_variant(&variants.zombie_nautilus)
+        && let Some(r) = synced.species().and_then(|s| s.zombie_nautilus_variant())
         && let Some(id) = variants.zombie_nautilus.id(r)
     {
         map.insert("variant".into(), Tag::String(id.into()));
@@ -739,6 +764,7 @@ pub fn from_nbt(m: &mut Mob, tag: &sunrise_core::nbt::Tag) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::TestMob;
     use crate::mobs::world::with_test_world;
     use std::sync::Arc;
 
@@ -752,7 +778,7 @@ mod tests {
             let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
             kind.id = id.into();
             kind.species = species;
-            let mut m = Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0);
+            let mut m = TestMob::new(1, Arc::new(kind), Vec3::ZERO, 0.0);
             for owner in [None, Some([1, 2, 3, 4])] {
                 for sitting in [None, Some(false), Some(true)] {
                     let mut entries = Vec::new();
@@ -771,7 +797,8 @@ mod tests {
                     // No raw compound: this must come from the modeled flag.
                     let saved = crate::entity_nbt::mob_to_nbt(
                         &m,
-                        [5, 6, 7, 8],
+                        &m.base,
+                        m.synced.read(),
                         None,
                         None,
                         |_| None,
@@ -782,7 +809,8 @@ mod tests {
                     m.extra.sitting = !expected;
                     let saved = crate::entity_nbt::mob_to_nbt(
                         &m,
-                        [5, 6, 7, 8],
+                        &m.base,
+                        m.synced.read(),
                         Some(&raw),
                         None,
                         |_| None,
@@ -806,7 +834,7 @@ mod tests {
             let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
             kind.id = id.into();
             kind.species = species;
-            let mut m = Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0);
+            let mut m = TestMob::new(1, Arc::new(kind), Vec3::ZERO, 0.0);
             register(&mut m);
             // The stroll is there, so the list is the brain's own.
             assert!(m.ai.goals.has("RandomSwimming"), "{id} strolls");
@@ -824,22 +852,25 @@ mod tests {
             let mut w = w.clone();
             let at = Vec3::new(0.5, 64.0, 0.5);
             w.player = Some(crate::mobs::world::test_player(at));
-            let mut m = Mob::new(
+            let mut t = TestMob::new(
                 1,
                 Arc::new(types.types["minecraft:nautilus"].clone()),
                 Vec3::new(0.5, 64.0, 0.2),
                 0.0,
             );
-            m.ai.target = Some(Who::Player);
+            t.ai.target = Some(Who::Player);
             let mut goal = Charge::new(0.5);
             let mut test_level = crate::health::TestLevel::new(1);
             let level = &mut test_level.level();
+            let TestMob { mob, base, synced } = &mut t;
             let mut cx = Cx {
+                base,
+                synced,
                 w: &w,
                 level,
                 events: &mut events,
             };
-            goal.tick(&mut m, &mut cx);
+            goal.tick(mob, &mut cx);
         });
         if !ran {
             return;
@@ -864,14 +895,14 @@ mod tests {
 
     /// A saddled nautilus with a rider looking south (`+z`), from the trip's
     /// own `MobType`, so no prepared resources are needed.
-    fn ridden() -> Mob {
+    fn ridden() -> TestMob {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
         let k = Arc::make_mut(&mut kind);
         k.id = "minecraft:nautilus".into();
         k.species = Species::Nautilus;
         k.width = 0.9;
         k.height = 0.9;
-        let mut m = Mob::new(7, kind, Vec3::new(1.5, 40.0, -2.5), 0.0);
+        let mut m = TestMob::new(7, kind, Vec3::new(1.5, 40.0, -2.5), 0.0);
         m.set_saddle(Some(crate::items::ItemStack::new("minecraft:saddle", 1)));
         m.rider = Some(super::super::equine::Rider {
             yaw: 0.0,
@@ -890,7 +921,12 @@ mod tests {
         let mut m = ridden();
         assert!(on_player_jump(&mut m, 100));
         assert_eq!(m.rider.expect("the rider stays on").jump, 1.0);
-        super::super::equine::ridden_step(&mut m, crate::test_resources::server_loop_context());
+        super::super::equine::ridden_step(
+            &mut m.mob,
+            &mut m.base,
+            m.synced.read(),
+            crate::test_resources::server_loop_context(),
+        );
         assert_eq!(
             m.rider.expect("the rider stays on").jump,
             0.0,
@@ -899,11 +935,11 @@ mod tests {
         assert_eq!(m.extra.anim_ticks, DASH_COOLDOWN);
         assert!(m.extra.flag2, "DASH");
         assert_eq!(m.extra.scratch[1], 1, "the dash sound plays next tick");
-        let k = 0.5 * m.movement_speed();
+        let k = 0.5 * m.movement_speed(m.synced.read());
         assert!(
-            (m.core.velocity.z - k).abs() < 1.0e-9 && m.core.velocity.x.abs() < 1.0e-9,
+            (m.base.velocity.z - k).abs() < 1.0e-9 && m.base.velocity.x.abs() < 1.0e-9,
             "a dash along +z: {:?} against {k}",
-            m.core.velocity
+            m.base.velocity
         );
         // A dash still in its cooldown takes nothing (`dashCooldown > 0`), and
         // neither does an unsaddled nautilus.
@@ -918,6 +954,7 @@ mod tests {
 #[cfg(test)]
 mod hostile_target_tests {
     use super::*;
+    use crate::mobs::TestMob;
     use std::sync::Arc;
 
     /// A pool from x -8 to 8, with a stone wall at x = 3 when `wall`.
@@ -957,8 +994,11 @@ mod hostile_target_tests {
             |_, _| {},
             |_, types| {
                 let kind = Arc::new(types.types["minecraft:pufferfish"].clone());
-                fish =
-                    Some(Mob::new(2, kind, fish_at, 0.0).seen(None, &crate::items::Items::empty()));
+                fish = Some(TestMob::new(2, kind, fish_at, 0.0).seen(
+                    &crate::mobs::EmptyRides,
+                    None,
+                    &crate::items::Items::empty(),
+                ));
             },
         );
         let fish = fish?;
@@ -966,10 +1006,10 @@ mod hostile_target_tests {
             let kind = Arc::new(types.types["minecraft:nautilus"].clone());
             let picks = (0..16)
                 .map(|seed| {
-                    let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 62.0, 0.5), 270.0);
-                    m.fluids.in_water = true;
+                    let mut t = TestMob::new(1, kind.clone(), Vec3::new(0.5, 62.0, 0.5), 270.0);
+                    t.base.flags.insert(BaseFlags::IN_WATER);
                     let mut level = sunrise_core::random::LegacyRandom::new(seed);
-                    find_target(&mut m, w, &mut level)
+                    find_target(&mut t.mob, &t.base, w, &mut level)
                 })
                 .collect();
             out = Some(picks);
@@ -1046,15 +1086,8 @@ mod cooldown_memory_tests {
             Tag::compound(entries)
         })
     }
-    fn saved(m: &Mob, stale: Option<&Tag>) -> Tag {
-        crate::entity_nbt::mob_to_nbt(
-            m,
-            [140, 1, 0, 7],
-            stale,
-            None,
-            |_| None,
-            &Default::default(),
-        )
+    fn saved(m: &Mob, base: &EntityBase, synced: MobSyncedRef<'_>, stale: Option<&Tag>) -> Tag {
+        crate::entity_nbt::mob_to_nbt(m, base, synced, stale, None, |_| None, &Default::default())
     }
     #[test]
     fn decoded_cooldown_presence_ttl_and_model_mutation_save_without_raw() {
@@ -1075,14 +1108,14 @@ mod cooldown_memory_tests {
                 Some((37, Some(i64::MAX))),
             ] {
                 let tag = raw(id, state, true);
-                let mut m = crate::entity_nbt::mob_from_nbt(&tag, &types, 7, None)
+                let (base, mut m, synced) = crate::entity_nbt::mob_from_nbt(&tag, &types, 7, None)
                     .expect("actual class decode");
                 assert_eq!(m.species(), species);
-                assert!(m.no_ai && m.no_gravity && m.alive());
-                assert_eq!(m.health, 10.0);
+                assert!(synced.no_ai() && synced.no_gravity() && synced.alive());
+                assert_eq!(synced.health(), 10.0);
                 assert_eq!(m.extra.counter, state.map_or(0, |s| s.0));
                 for source in [None, Some(&tag)] {
-                    let out = saved(&m, source);
+                    let out = saved(&m, &base, synced.read(), source);
                     if memory(&out).cloned() != expected(state) {
                         failures.push(format!(
                             "{id} {state:?} raw={} saved={:?}",
@@ -1091,19 +1124,23 @@ mod cooldown_memory_tests {
                         ));
                     }
                 }
-                if memory(&saved(&m.clone(), None)).cloned() != expected(state) {
+                if memory(&saved(&m.clone(), &base, synced.read(), None)).cloned()
+                    != expected(state)
+                {
                     failures.push(format!("{id} cloned model lost memory presence/lifetime"));
                 }
                 if state.is_some() {
                     m.extra.counter = 41; // The live value changes; the raw compound still holds the old value.
                     let want = state.map(|(_, ttl)| (41, ttl));
-                    if memory(&saved(&m, Some(&tag))).cloned() != expected(want) {
+                    if memory(&saved(&m, &base, synced.read(), Some(&tag))).cloned()
+                        != expected(want)
+                    {
                         failures.push(format!("{id} stale raw value/TTL replaced modeled state"));
                     }
                 }
                 // A later valid empty memory map clears the class memory, not merely its value.
                 from_nbt(&mut m, &raw(id, None, true));
-                if memory(&saved(&m, Some(&tag))).is_some() {
+                if memory(&saved(&m, &base, synced.read(), Some(&tag))).is_some() {
                     failures.push(format!("{id} valid empty map retained stale memory"));
                 }
             }
@@ -1159,7 +1196,10 @@ mod cooldown_memory_tests {
                         (false, Some((37, Some(0)))),
                     ] {
                         let tag = raw(id, state, no_ai);
-                        let mut m = crate::entity_nbt::mob_from_nbt(&tag, &types, 7, None).unwrap();
+                        let (_, mut m, mut synced) =
+                            crate::entity_nbt::mob_from_nbt(&tag, &types, 7, None).unwrap();
+                        let mut base =
+                            crate::mobs::living::test_base(&m, 7, Vec3::new(4.5, 3.0, 4.5));
                         m.attrs.speed = 0.0;
                         let mut test_level = crate::health::TestLevel::new(140);
                         let mut events = Vec::new();
@@ -1167,8 +1207,17 @@ mod cooldown_memory_tests {
                             if elapsed > 0 {
                                 let mut w = world.clone();
                                 w.game_time += elapsed;
-                                assert!(m.tick(&w, &mut test_level.level(), &mut events));
-                                assert!(m.fluids.in_water && m.fluids.eye_in_water);
+                                assert!(m.tick(
+                                    &mut base,
+                                    &mut synced,
+                                    &w,
+                                    &mut test_level.level(),
+                                    &mut events
+                                ));
+                                assert!(
+                                    base.flags.contains(BaseFlags::IN_WATER)
+                                        && m.fluids.eye_in_water
+                                );
                                 assert!(m.ai.target.is_none(), "safe no-attack control");
                                 assert!(
                                     !events.iter().any(|e| matches!(
@@ -1178,9 +1227,9 @@ mod cooldown_memory_tests {
                                     "no attack fixture"
                                 );
                             }
-                            assert_eq!(m.health, 10.0);
-                            assert_eq!(m.no_ai, no_ai);
-                            assert!(m.no_gravity);
+                            assert_eq!(synced.health(), 10.0);
+                            assert_eq!(synced.no_ai(), no_ai);
+                            assert!(synced.no_gravity());
                             let want = if no_ai || elapsed == 0 {
                                 state
                             } else if state.unwrap().1 == Some(0) {
@@ -1188,10 +1237,12 @@ mod cooldown_memory_tests {
                             } else {
                                 Some((37 - elapsed as i32, None))
                             };
-                            if memory(&saved(&m, None)).cloned() != expected(want) {
+                            if memory(&saved(&m, &base, synced.read(), None)).cloned()
+                                != expected(want)
+                            {
                                 failures.push(format!(
                                     "{id} NoAI={no_ai} {state:?} tick={elapsed}: {:?}",
-                                    memory(&saved(&m, None))
+                                    memory(&saved(&m, &base, synced.read(), None))
                                 ));
                             }
                         }

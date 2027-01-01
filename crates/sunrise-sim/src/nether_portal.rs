@@ -1,5 +1,6 @@
 //! `PortalProcessor` and an entity's portal cooldown
 //! (`Entity.setAsInsidePortal` / `handlePortal`) for nether portals.
+use crate::fast_hash::FxHashMap;
 use sunrise_core::position::BlockPos;
 
 /// `Entity.getDimensionChangingDelay`: the portal cooldown of an entity that
@@ -44,7 +45,7 @@ pub struct PortalState {
 /// The `PortalCooldown` an entity saves: the countdown the portal state ticks
 /// down, `Entity.processPortalCooldown` doing it every tick. An entity the
 /// portal state does not know is not on a cooldown, and saves 0.
-pub fn portal_cooldown(entities: &std::collections::HashMap<u32, PortalState>, id: u32) -> i32 {
+pub fn portal_cooldown(entities: &FxHashMap<u32, PortalState>, id: u32) -> i32 {
     entities.get(&id).map_or(0, |state| state.cooldown)
 }
 
@@ -123,11 +124,10 @@ impl PortalState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     #[test]
     fn an_entity_on_a_cooldown_saves_the_countdown_it_is_on() {
-        let mut entities = HashMap::new();
+        let mut entities = FxHashMap::default();
         entities.insert(
             7,
             PortalState {
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn an_entity_the_portal_state_does_not_know_saves_no_cooldown() {
-        let mut entities = HashMap::new();
+        let mut entities = FxHashMap::default();
         entities.insert(
             7,
             PortalState {
@@ -149,12 +149,12 @@ mod tests {
             },
         );
         assert_eq!(portal_cooldown(&entities, 8), 0);
-        assert_eq!(portal_cooldown(&HashMap::new(), 7), 0);
+        assert_eq!(portal_cooldown(&FxHashMap::default(), 7), 0);
     }
 
     #[test]
     fn the_countdown_saved_is_the_one_the_portal_state_ticks_down() {
-        let mut entities = HashMap::new();
+        let mut entities = FxHashMap::default();
         entities.insert(
             7,
             PortalState {

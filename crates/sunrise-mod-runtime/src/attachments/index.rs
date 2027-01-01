@@ -456,7 +456,7 @@ mod tests {
         default: || 0,
         codec: Some(AttachmentCodec {
             encode: |n, _| Ok(Some([("value".into(), Tag::Int(*n))].into())),
-            decode: |form, _| match form.get(&"value".into()) {
+            decode: |form, _| match form.get_str("value") {
                 Some(Tag::Int(n)) => Ok(*n),
                 _ => Err(AttachmentError::Decode),
             },

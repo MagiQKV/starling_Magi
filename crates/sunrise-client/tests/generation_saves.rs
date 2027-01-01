@@ -447,7 +447,7 @@ fn saved_proto_chunks_restore_exactly() {
             .as_ref()
             .unwrap()
             .root
-            .get(&"example:unknown".into()),
+            .get_str("example:unknown"),
         Some(&sunrise_core::nbt::Tag::Int(42))
     );
     assert_eq!(
@@ -471,7 +471,7 @@ fn saved_proto_chunks_restore_exactly() {
             let loaded = save.load(x, z, assets.registry, &generator.biomes).unwrap();
             let extras = loaded.saved.unwrap();
             assert_eq!(
-                extras.root.get(&"example:unknown".into()),
+                extras.root.get_str("example:unknown"),
                 Some(&sunrise_core::nbt::Tag::Int(42))
             );
             assert_eq!(

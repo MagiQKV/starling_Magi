@@ -173,6 +173,8 @@ pub struct CartSound {
     pub speed: f64,
     pub new_behavior: bool,
     pub on_rails: bool,
+    /// `isSilent`.
+    pub silent: bool,
 }
 impl CartSound {
     fn can_roll(&self) -> bool {
@@ -807,7 +809,7 @@ impl SoundInstance {
             }
             Ticking::Minecart { cart } => {
                 let id = *cart;
-                let Some(cart) = ctx.carts.iter().find(|c| c.id == id) else {
+                let Some(cart) = ctx.carts.iter().find(|c| c.id == id && !c.silent) else {
                     self.stop();
                     return;
                 };
@@ -2282,6 +2284,7 @@ mod tests {
             speed: 0.0,
             new_behavior: false,
             on_rails: false,
+            silent: false,
         };
         let mut s = SoundInstance::minecart(&cart, crate::random_source::create());
         assert!(s.can_start_silent);
@@ -2311,6 +2314,12 @@ mod tests {
         assert_eq!(s.volume, 0.0);
         ctx.frozen = false;
 
+        // A silent cart stops the instance.
+        ctx.carts[0].silent = true;
+        s.tick(&ctx);
+        assert!(s.stopped);
+        s.stopped = false;
+
         // Removing cart stops the instance.
         ctx.carts.clear();
         s.tick(&ctx);
@@ -2324,6 +2333,7 @@ mod tests {
             speed: 0.4,
             new_behavior: false,
             on_rails: false,
+            silent: false,
         };
         let mut surface =
             SoundInstance::riding_minecart(&cart, false, crate::random_source::create());

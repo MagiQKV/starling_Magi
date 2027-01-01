@@ -82,7 +82,7 @@ pub struct StartupAdmission {
     pub(in crate::game) selected: Arc<[SelectedPackage]>,
     pub(in crate::game) native: Arc<sunrise_mod_package::runtime::Runtime>,
     pub(in crate::game) refused: Vec<MissingJar>,
-    pub(in crate::game) packages: BTreeMap<String, Arc<PackageContent>>,
+    pub(in crate::game) packages: BTreeMap<String, Arc<PackageContent>>, // LOOKUP
 }
 
 impl StartupAdmission {
@@ -115,7 +115,7 @@ impl StartupAdmission {
                 .admit(manifest)
                 .map_err(OpenError::Namespace)
         });
-        let mut indexed = BTreeMap::new();
+        let mut indexed = BTreeMap::new(); // LOOKUP
         for ((manifest, path, built_native), opened) in packages.into_iter().zip(opened) {
             if let Err(OpenError::Namespace(detail)) = &opened
                 && manifest.served_by.is_some()

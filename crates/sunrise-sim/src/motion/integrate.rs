@@ -98,7 +98,7 @@ impl MotionWorld<'_, '_, '_> {
         self.player.peaceful_regeneration(
             self.loop_context,
             &|| side.hit_reads(),
-            self.scene.health_rules,
+            self.health_rules,
         )?;
         // LocalPlayer.aiStep: double-tap jump toggles creative flight.
         let was_jumping = std::mem::replace(&mut self.player.was_jumping, jumping);
@@ -241,15 +241,18 @@ impl MotionWorld<'_, '_, '_> {
         // The resident scene accepts the resolved local movement directly.
         // Vanilla dispatches this separately from travel, on packet acceptance.
         self.check_movement_statistics(previous.vector_to(self.player.position))?;
-        let rules = self.scene.health_rules;
+        let rules = self.health_rules;
         self.player.food_tick(
             self.loop_context,
             &mut crate::health::DamageLevel::of(
                 self.scene,
+                self.game_time,
                 self.assets.registry,
                 self.tag_items,
                 self.block_registries,
                 self.damage_hooks,
+                self.damage_tags,
+                &crate::mobs::EmptyRides,
             )
             .with_player_equipment(self.side.player_equipment())
             .with_reads(self.side.hit_reads()),
@@ -481,14 +484,17 @@ impl MotionWorld<'_, '_, '_> {
         self.player.events.push(MotionEvent::Health(
             crate::health::HealthEvent::FreezeDamage(1.0),
         ));
-        let rules = self.scene.health_rules;
+        let rules = self.health_rules;
         self.player.hurt(
             &mut crate::health::DamageLevel::of(
                 self.scene,
+                self.game_time,
                 self.assets.registry,
                 self.tag_items,
                 self.block_registries,
                 self.damage_hooks,
+                self.damage_tags,
+                &crate::mobs::EmptyRides,
             )
             .with_player_equipment(self.side.player_equipment())
             .with_reads(self.side.hit_reads()),
@@ -738,10 +744,13 @@ impl MotionWorld<'_, '_, '_> {
         // and absorbs it only on normal return.
         let mut level = crate::health::DamageLevel::of(
             &mut *self.scene,
+            self.game_time,
             self.assets.registry,
             self.tag_items,
             self.block_registries,
             self.damage_hooks,
+            self.damage_tags,
+            &crate::mobs::EmptyRides,
         )
         .with_reads(self.side.hit_reads());
         if let Some(hooks) = crate::block_contact::HOOKS.get() {
@@ -788,14 +797,14 @@ impl MotionWorld<'_, '_, '_> {
         }
         self.player.fall_distance = 0.0;
         // maybeDoSlideEffects: the sound, then the server's event 53.
-        let random = &mut self.scene.random;
+        let random = &mut self.player.random;
         let sound = random.next_int_bound(5).map_err(|e| format!("{e:?}"))? == 0;
         // Only the server broadcasts event 53 (`!level.isClientSide()`).
         let particles = !self.player.client_side
             && random.next_int_bound(5).map_err(|e| format!("{e:?}"))? == 0;
         // The server also checks the slide criterion every 20 game ticks,
         // including ticks without a sound or a particle event.
-        let criterion = !self.player.client_side && self.scene.game_time % 20 == 0;
+        let criterion = !self.player.client_side && self.game_time % 20 == 0;
         if sound || particles || criterion {
             self.player.events.push(MotionEvent::HoneySlide {
                 pos,
@@ -909,14 +918,17 @@ impl MotionWorld<'_, '_, '_> {
             self.player.events.push(MotionEvent::Health(
                 crate::health::HealthEvent::SweetBerryBushDamage(1.0),
             ));
-            let rules = self.scene.health_rules;
+            let rules = self.health_rules;
             self.player.hurt(
                 &mut crate::health::DamageLevel::of(
                     self.scene,
+                    self.game_time,
                     self.assets.registry,
                     self.tag_items,
                     self.block_registries,
                     self.damage_hooks,
+                    self.damage_tags,
+                    &crate::mobs::EmptyRides,
                 )
                 .with_player_equipment(self.side.player_equipment())
                 .with_reads(self.side.hit_reads()),
@@ -949,7 +961,7 @@ impl MotionWorld<'_, '_, '_> {
         }
         // ServerPlayer.getKnownMovement: this tick's movement.
         let known = self.player.position.subtract(self.player.old_position);
-        let random = &mut self.scene.random;
+        let random = &mut self.player.random;
         if (known.x != 0.0 || known.z != 0.0) && random.next_boolean() {
             // Mth.randomBetween(random, -1, 1) * (1 / 12)
             let xa = (random.next_float() * 2.0 - 1.0) * 0.083_333_336_f32;
@@ -1204,7 +1216,7 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     /// as it was, as native does.
     #[inline]
     fn limit_piston_movement(&mut self, movement: Vec3) -> Result<Vec3> {
-        let time = self.scene.game_time;
+        let time = self.game_time;
         self.player
             .piston
             .limit(movement, || Ok::<i64, Box<dyn std::error::Error>>(time))

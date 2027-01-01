@@ -11,7 +11,7 @@ use sunrise_world::fluid::{FluidKind, FluidState, mod_fluids};
 impl crate::game::ClientGame<'_> {
     /// Every table, built for the states and fluids of this game; a table that changes nothing
     /// is left empty. The overlay answer starts with vanilla's test, the mesher's `Info::overlay`.
-    pub fn resolve_part_tables(&self) -> PartTables {
+    pub fn resolve_part_tables(&self, lp: &crate::game::ClientTurn) -> PartTables {
         let states = self.common.pack.assets.registry.len();
         let fluids = asked_fluids();
         let hidden_fluid_faces = Self::resolve_per_state_fluid(
@@ -27,6 +27,7 @@ impl crate::game::ClientGame<'_> {
                     .filter(|&direction| {
                         let mut hidden = false;
                         self.native_should_hide_adjacent_fluid_face(
+                            lp,
                             state,
                             direction,
                             fluid,
@@ -50,7 +51,7 @@ impl crate::game::ClientGame<'_> {
             |state, fluid| {
                 let mut overlay = vanilla(state);
                 if let Some(fluid) = fluids[fluid] {
-                    self.native_should_display_fluid_overlay(state, fluid, &mut overlay);
+                    self.native_should_display_fluid_overlay(lp, state, fluid, &mut overlay);
                 }
                 overlay
             },

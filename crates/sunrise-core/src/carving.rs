@@ -55,6 +55,21 @@ impl CarvingMask {
             used_words: 0,
         })
     }
+    /// Re-targets this mask to new bounds, keeping its word capacity; it then equals `new(min_y, max_y)`.
+    pub fn reset(&mut self, min_y: i32, max_y: i32) -> Result<(), CarvingMaskError> {
+        let height = i64::from(max_y) - i64::from(min_y) + 1;
+        if !(1..=4064).contains(&height) {
+            return Err(CarvingMaskError::InvalidBounds);
+        }
+        // Words past `used_words` were never set, so clearing up to it zeroes every word.
+        self.words[..self.used_words].fill(0);
+        self.words.resize((height as usize * 256).div_ceil(64), 0);
+        self.min_y = min_y;
+        self.max_y = max_y;
+        self.height = height as i32;
+        self.used_words = 0;
+        Ok(())
+    }
     pub fn min_y(&self) -> i32 {
         self.min_y
     }
@@ -160,5 +175,49 @@ impl Cursor {
             min_y: mask.min_y.wrapping_add(start.saturating_sub(base) as i32),
             max_y: mask.min_y.wrapping_add((end - base).min(height - 1) as i32),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn carve_all(mask: &mut CarvingMask, cells: &[[i32; 3]]) {
+        for &[x, y, z] in cells {
+            mask.carve(x, y, z).unwrap();
+        }
+    }
+
+    /// A reset mask, after carving out of range aliases that grew its words, is the fresh mask.
+    #[test]
+    fn reset_equals_a_fresh_mask() {
+        let first = [
+            [0, -63, 0],
+            [3, 10, 7],
+            [15, 250, 15],
+            [20, 0, 3],
+            [40, -60, 0],
+        ];
+        let second = [[1, 0, 1], [15, 190, 15], [17, 5, 2], [2, 2, 2]];
+        let mut reused = CarvingMask::new(-63, 312).unwrap();
+        carve_all(&mut reused, &first);
+        assert!(reused.words.len() > (376 * 256usize).div_ceil(64));
+        for (min_y, max_y) in [(-63, 312), (0, 200), (-2031, 2032)] {
+            reused.reset(min_y, max_y).unwrap();
+            let mut fresh = CarvingMask::new(min_y, max_y).unwrap();
+            assert_eq!(reused.words, fresh.words);
+            assert_eq!(
+                (reused.min_y, reused.max_y, reused.height, reused.used_words),
+                (fresh.min_y, fresh.max_y, fresh.height, fresh.used_words)
+            );
+            assert!(reused.is_empty() && reused.columns().next().is_none());
+            carve_all(&mut reused, &second);
+            carve_all(&mut fresh, &second);
+            assert!(reused.columns().eq(fresh.columns()));
+            assert_eq!(reused.words, fresh.words);
+        }
+        let before = reused.words.clone();
+        assert_eq!(reused.reset(10, 9), Err(CarvingMaskError::InvalidBounds));
+        assert_eq!(reused.words, before);
     }
 }

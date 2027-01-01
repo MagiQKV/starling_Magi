@@ -33,6 +33,307 @@ use sunrise_world::registry::BlockStateId;
 // The native block-entity draw helper submits the outline and fill as one material.
 const TEXT_OVER_OUTLINE: f32 = 0.05;
 
+pub(in crate::game) use sunrise_client::gfx::ADDITIVE_PASS;
+
+thread_local! {
+    /// The quads draws on this thread tagged [`ADDITIVE_PASS`] since the world frame last moved
+    /// them: the frame's entity batch holds each twice until then (its place in the entities
+    /// and its copy in the additive stream), so later draws reserve them
+    /// ([`Game::entity_batch_reserved_quads`]).
+    static ADDITIVE_QUADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Entities left out whole for want of room on this thread; a draw it grew in is not kept.
+    static LEFT_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The world frame's entity pass is running on this thread ([`AdditivePassRouted`]) and its
+    /// geometry stays in the frame's entities, whose [`ADDITIVE_PASS`] quads it moves.
+    static ADDITIVE_ROUTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The world frame's entity pass is running on this thread, routed or not
+    /// ([`AdditivePassRouted::off`] leaves it set): world entity draws record their ranges.
+    static ENTITY_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The vertex ranges of the frame's entities that outermost world entity draws
+    /// (`BlockEntityDrawContext::entity`) drew in this entity pass, in order: a glowing entity's
+    /// outline leaves out the entities it nests, which take their own outline (none). A range
+    /// is dropped when the vertices it names are (`forget_nested_draws_from`), and the list
+    /// keeps its capacity across frames.
+    static NESTED_DRAWN: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The world frame's entity pass (`Game::entity_geometry`) while this lives: the draws it runs
+/// may tag [`ADDITIVE_PASS`] quads, which it moves to its additive stream when it ends.
+pub(in crate::game) struct AdditivePassRouted {
+    routed: bool,
+    pass: bool,
+}
+
+impl AdditivePassRouted {
+    /// Once a frame: out of line, so the entity pass's own code stays as small as before.
+    #[inline(never)]
+    pub(in crate::game) fn enter() -> Self {
+        let pass = ENTITY_PASS.replace(true);
+        if !pass {
+            NESTED_DRAWN.with_borrow_mut(Vec::clear);
+        }
+        Self {
+            routed: ADDITIVE_ROUTED.replace(true),
+            pass,
+        }
+    }
+    /// A stretch of the entity pass whose geometry leaves the frame's entities before the pass
+    /// moves their additive quads (the first-person body out of the camera's view): draws in
+    /// it tag none. Nested draws are still recorded for its outline.
+    pub(in crate::game) fn off() -> Self {
+        Self {
+            routed: ADDITIVE_ROUTED.replace(false),
+            pass: ENTITY_PASS.get(),
+        }
+    }
+}
+
+impl Drop for AdditivePassRouted {
+    fn drop(&mut self) {
+        ADDITIVE_ROUTED.set(self.routed);
+        ENTITY_PASS.set(self.pass);
+    }
+}
+
+/// Whether the draws running now reach a frame stream whose [`ADDITIVE_PASS`] quads are moved
+/// to the additive pass: the world frame's entity pass, not a hand, a screen or a scene.
+pub(in crate::game) fn additive_pass_routed() -> bool {
+    ADDITIVE_ROUTED.get()
+}
+
+/// Moves the quads a draw tagged [`ADDITIVE_PASS`] from the frame's `entities` to its
+/// `additive` stream, untagged. Each moved quad keeps its place in `entities` as a quad of no
+/// area, so the spans and prepared copies that count vertices up to it stay right; the draw
+/// that tagged it reserved room for both. Nothing is read unless a draw tagged a quad.
+#[inline(always)]
+pub(in crate::game) fn route_additive_pass(entities: &mut [Vertex], additive: &mut Vec<Vertex>) {
+    if ADDITIVE_QUADS.replace(0) > 0 {
+        move_additive_pass(entities, additive);
+    }
+}
+
+/// Records `start..end` of the frame's entities as drawn by a world entity draw, in the world
+/// frame's entity pass, dropping the ranges recorded since `mark` (the draws nested in it, which
+/// lie inside it): only outermost draws are kept.
+pub(in crate::game) fn record_nested_draw(mark: usize, start: usize, end: usize) {
+    if ENTITY_PASS.get() {
+        NESTED_DRAWN.with_borrow_mut(|drawn| {
+            drawn.truncate(mark);
+            if start < end {
+                drawn.push((start, end));
+            }
+        });
+    }
+}
+
+/// Where the nested draws recorded from now on start: an entity's draw takes it before it draws.
+pub(in crate::game) fn nested_draws_mark() -> usize {
+    NESTED_DRAWN.with_borrow(Vec::len)
+}
+
+/// Runs `with` on the ranges world entity draws recorded since `mark`, sorted, then forgets
+/// them, in place.
+pub(in crate::game) fn with_nested_draws_since<R>(
+    mark: usize,
+    with: impl FnOnce(&[(usize, usize)]) -> R,
+) -> R {
+    NESTED_DRAWN.with_borrow_mut(|drawn| {
+        let from = mark.min(drawn.len());
+        let since = &mut drawn[from..];
+        since.sort_unstable();
+        let result = with(since);
+        drawn.truncate(mark);
+        result
+    })
+}
+
+/// Forgets the recorded ranges past `len`, the length a draw's vertices were cut back to before
+/// it draws on (a renderer's failed draw rolled back for the model, a budget trim before a
+/// layer), so the vertices drawn there next are not taken for nested ones. An entity cut back
+/// and done (culled, outline only) needs none: a later entity reads only ranges past its own
+/// mark.
+pub(in crate::game) fn forget_nested_draws_from(len: usize) {
+    NESTED_DRAWN.with_borrow_mut(|drawn| {
+        drawn.retain_mut(|(start, end)| {
+            *end = (*end).min(len);
+            *start < *end
+        });
+    });
+}
+
+/// Notes a draw on this thread that left an entity out whole though the batch may have room left.
+pub(in crate::game) fn note_left_out() {
+    LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
+}
+
+/// One moved or hidden [`ADDITIVE_PASS`] quad's place among the frame's entities: a quad of no
+/// area at its first corner, untagged.
+fn collapse_tagged(quad: &mut [Vertex; 4]) {
+    let at = quad[0].pos;
+    for v in quad.iter_mut() {
+        v.pos = at;
+        v.layer &= !ADDITIVE_PASS;
+    }
+}
+
+/// Clears the [`ADDITIVE_PASS`] quads of `vertices`, a span hidden from the camera (an
+/// occlusion-culled entity, kept for a pack's shadow pass or dropped, and a shadow-only block
+/// entity), so the frame moves none of them into the camera's additive pass: each is left as a
+/// quad of no area, untagged, and its reservation is given back.
+#[inline]
+pub(in crate::game) fn hide_additive(vertices: &mut [Vertex]) {
+    if ADDITIVE_QUADS.get() != 0 {
+        hide_tagged_quads(vertices);
+    }
+}
+
+/// [`hide_additive`] once a draw tagged a quad this frame: out of line, so the stock entity
+/// path that reaches it (every culled entity) keeps its own code as small as before.
+#[cold]
+#[inline(never)]
+fn hide_tagged_quads(vertices: &mut [Vertex]) {
+    let mut hidden = 0;
+    for quad in vertices.as_chunks_mut::<4>().0 {
+        if quad[0].layer & ADDITIVE_PASS != 0 {
+            collapse_tagged(quad);
+            hidden += 1;
+        }
+    }
+    release_additive(hidden);
+}
+
+/// The [`ADDITIVE_PASS`] quads among `vertices`, read whatever the frame's count.
+pub(in crate::game) fn count_tagged_quads(vertices: &[Vertex]) -> usize {
+    vertices
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|q| q[0].layer & ADDITIVE_PASS != 0)
+        .count()
+}
+
+/// The [`ADDITIVE_PASS`] quads among `vertices`: none read while no draw tagged one.
+fn tagged_quads(vertices: &[Vertex]) -> usize {
+    if ADDITIVE_QUADS.get() == 0 {
+        0
+    } else {
+        count_tagged_quads(vertices)
+    }
+}
+
+/// Gives back the reservation of `quads` [`ADDITIVE_PASS`] quads that were dropped before the
+/// frame moved them (a draw left out whole, an entity culled or drawn only as its outline).
+pub(in crate::game) fn release_additive(quads: usize) {
+    ADDITIVE_QUADS.set(ADDITIVE_QUADS.get().saturating_sub(quads));
+}
+
+/// Runs `edit` on `out`, which may drop vertices from `start` on (an outline-only entity), and
+/// gives back the reservation of the [`ADDITIVE_PASS`] quads it dropped. Nothing is read while
+/// no draw tagged a quad this frame. The nested-draw ranges past what is left are not read
+/// again: only the entity that took a mark before them reads them, and it already has.
+#[inline]
+pub(in crate::game) fn dropping_additive(
+    out: &mut Vec<Vertex>,
+    start: usize,
+    edit: impl FnOnce(&mut Vec<Vertex>),
+) {
+    if ADDITIVE_QUADS.get() == 0 {
+        edit(out);
+    } else {
+        dropping_tagged_quads(out, start, edit);
+    }
+}
+
+/// [`dropping_additive`] once a draw tagged a quad this frame, out of line.
+#[cold]
+#[inline(never)]
+fn dropping_tagged_quads(out: &mut Vec<Vertex>, start: usize, edit: impl FnOnce(&mut Vec<Vertex>)) {
+    let before = count_tagged_quads(&out[start.min(out.len())..]);
+    let waiting = ADDITIVE_QUADS.get();
+    edit(out);
+    let after = tagged_quads(&out[start.min(out.len())..]);
+    // What `edit` gave back itself (a span it hid, `hide_additive`) is not given back twice.
+    let given = waiting.saturating_sub(ADDITIVE_QUADS.get());
+    release_additive(before.saturating_sub(after).saturating_sub(given));
+}
+
+/// Runs `draw` and says how many [`ADDITIVE_PASS`] quads the draws inside it tagged: a draw that
+/// nests others (an entity drawn in a block, whose renderer draws the dragon) holds them too.
+pub(in crate::game) fn additive_quads_during<R>(draw: impl FnOnce() -> R) -> (R, usize) {
+    let before = ADDITIVE_QUADS.get();
+    let drawn = draw();
+    (drawn, ADDITIVE_QUADS.get().saturating_sub(before))
+}
+
+#[cold]
+#[inline(never)]
+fn move_additive_pass(entities: &mut [Vertex], additive: &mut Vec<Vertex>) {
+    for quad in entities.as_chunks_mut::<4>().0 {
+        if quad[0].layer & ADDITIVE_PASS == 0 {
+            continue;
+        }
+        additive.extend(quad.iter().map(|v| Vertex {
+            layer: v.layer & !ADDITIVE_PASS,
+            ..*v
+        }));
+        collapse_tagged(quad);
+    }
+}
+
+/// The rules a draw submits by that the draws nested in it keep: the combined entity batch's
+/// capacity and the quads other sources reserved in it (with the vertices the draw already holds,
+/// its budget), and whether it is a first-person hand or arm draw, which refuses dynamic-texture
+/// quads ([`BlockEntityDraw::textured_quad`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game) struct SubmitRules {
+    quad_capacity: sunrise_client::gfx::EntityQuadCapacity,
+    reserved_quads: usize,
+    /// The frame's [`ADDITIVE_PASS`] reservations when these rules were taken: what draws
+    /// nested under them reserve after that is added to `reserved_quads` ([`Self::now`]).
+    additive_at: usize,
+    first_person: bool,
+}
+
+impl SubmitRules {
+    /// A first-person hand or arm draw's rules.
+    pub(in crate::game) fn first_person(self) -> bool {
+        self.first_person
+    }
+
+    /// These rules with the [`ADDITIVE_PASS`] reservations made since they were taken: a dragon
+    /// an earlier callback nested (`begin_additive_pass`) holds its copies in the batch, so a
+    /// later sibling's room leaves them out; one rolled back (`release_additive`) gives them back.
+    fn now(self) -> Self {
+        Self {
+            reserved_quads: (self.reserved_quads + ADDITIVE_QUADS.get())
+                .saturating_sub(self.additive_at),
+            ..self
+        }
+    }
+}
+
+thread_local! {
+    /// The rules of the world entity draw (`BlockEntityDrawContext::entity`) running on this
+    /// thread, if one is: the renderers and layers it dispatches draw by them, into its vertices.
+    static ENCLOSING_RULES: std::cell::Cell<Option<SubmitRules>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `draw` with the renderers and layers it dispatches submitting by `rules`
+/// ([`Game::entity_draw_rules`]), the enclosing ones coming back after it, even if it panics.
+pub(in crate::game) fn under_rules<R>(rules: SubmitRules, draw: impl FnOnce() -> R) -> R {
+    /// Puts the enclosing rules back.
+    struct Restore(Option<SubmitRules>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ENCLOSING_RULES.set(self.0);
+        }
+    }
+    let _restore = Restore(ENCLOSING_RULES.replace(Some(rules)));
+    draw()
+}
+
 /// How [`Game::world_text_quads`] colours a line, in the HUD batch's colours.
 #[derive(Clone, Copy)]
 pub(in crate::game) struct TextLook {
@@ -78,7 +379,7 @@ impl WorldTextLayout {
             } else {
                 0.0
             };
-            let corners = sunrise_client::text_display::CORNERS.map(|c| quad[c]);
+            let corners = sunrise_client::display_render::CORNERS.map(|c| quad[c]);
             let submitted = corners.map(|v| Vertex {
                 pos: pose
                     .transform_point3(Vec3::new(v.pos[0], v.pos[1], v.depth + lift))
@@ -113,9 +414,9 @@ pub(in crate::game) struct StandaloneGeometry {
     grass_color: u32,
     translucent: Vec<bool>,
     bounds: Vec<[[f32; 3]; 2]>,
-    /// What each fluid draws as in a `fluid_box`, by fluid slot, resolved on its first box of
-    /// this generation (the table is rebuilt with the resources, so a reload resolves anew).
-    fluid_looks: std::cell::RefCell<Vec<Option<Option<super::native_fluid_render::FluidBoxLook>>>>,
+    /// Cached `fluid_box` and `ClientRenderClientHost::fluid_look` entries by fluid slot, populated lazily once per resource generation.
+    fluid_looks:
+        std::cell::RefCell<Vec<Option<Option<super::native_fluid_render::ResolvedFluidLook>>>>,
     /// The first slot past the baked store's: block state `n` is slot `states_from + n`.
     states_from: u32,
     /// Flat pool of selected catalog model slots for every block state at `BLOCK_MODEL_SEED`.
@@ -425,6 +726,7 @@ impl StandaloneGeometry {
                 crate::game::client_side::minecarts_client::with_default_scene(
                     gui,
                     world,
+                    0,
                     false,
                     |scene| {
                         renderer.render_state(scene, id.0, Mat4::IDENTITY, 0, &mut special_scratch);
@@ -520,18 +822,20 @@ impl StandaloneGeometry {
         self.slots.get(slot as usize)?.as_deref()
     }
 
-    /// The `fluid_box` look of fluid `slot`, from `resolve` the first time.
-    pub(in crate::game::client_side) fn fluid_look(
+    /// Borrows fluid `slot`'s cached look for `read` (allocates only on cold cache miss/resize; zero-allocation on warm hits).
+    pub(in crate::game::client_side) fn with_fluid_look<R>(
         &self,
         slot: u32,
-        resolve: impl FnOnce() -> Option<super::native_fluid_render::FluidBoxLook>,
-    ) -> Option<super::native_fluid_render::FluidBoxLook> {
+        resolve: impl FnOnce() -> Option<super::native_fluid_render::ResolvedFluidLook>,
+        read: impl FnOnce(Option<&super::native_fluid_render::ResolvedFluidLook>) -> R,
+    ) -> R {
         let mut looks = self.fluid_looks.borrow_mut();
         let at = slot as usize;
         if looks.len() <= at {
-            looks.resize(at + 1, None);
+            looks.resize_with(at + 1, || None);
         }
-        *looks[at].get_or_insert_with(resolve)
+        let entry = looks[at].get_or_insert_with(resolve);
+        read(entry.as_ref())
     }
 
     pub(in crate::game::client_side) fn generation(&self) -> u64 {
@@ -547,7 +851,7 @@ const VIEW_DISTANCE: f64 = 64.0;
 /// once per load; states with no custom distance keep [`VIEW_DISTANCE`]. `furthest` is how far
 /// block entities are gathered.
 pub(in crate::game) struct ViewDistances {
-    by_state: FxHashMap<u32, f64>,
+    by_state: FxHashMap<u32, f64>, // LOOKUP
     rendered: Box<[bool]>,
     has_renderers: bool,
     furthest: f64,
@@ -562,9 +866,9 @@ impl ViewDistances {
         mut has_renderer: impl FnMut(&str) -> bool,
         mut ask: impl FnMut(&str) -> f64,
     ) -> Self {
-        let mut by_block: FxHashMap<&str, f64> = FxHashMap::default();
-        let mut renders_by_block: FxHashMap<&str, bool> = FxHashMap::default();
-        let mut by_state = FxHashMap::default();
+        let mut by_block: FxHashMap<&str, f64> = FxHashMap::default(); // LOOKUP
+        let mut renders_by_block: FxHashMap<&str, bool> = FxHashMap::default(); // LOOKUP
+        let mut by_state = FxHashMap::default(); // LOOKUP
         let mut rendered = Vec::new();
         let mut has_renderers = false;
         for (state, block) in states {
@@ -594,7 +898,11 @@ impl ViewDistances {
                 by_state.insert(state, distance);
             }
         }
-        let furthest = by_state.values().copied().fold(VIEW_DISTANCE, f64::max);
+        // ORDER-FREE: max of finite distances
+        let furthest = by_state
+            .values()
+            .copied()
+            .fold(VIEW_DISTANCE, sunrise_core::jmath::max_f64);
         Self {
             by_state,
             rendered: rendered.into_boxed_slice(),
@@ -682,7 +990,7 @@ pub struct BlockEntityDraw<'v> {
     /// The block drawn, for `native_draw_item`'s owner.
     block: [i32; 3],
     pose: Mat4,
-    /// First-person arm normals follow the listener's pose operations separately.
+    /// Normal pose tracked across `scale`, `rotate_about`, and model parts so sticky trust matches vanilla.
     normal_pose: Option<ModelNormals>,
     /// World entity draws track the local translation separately from their camera-relative
     /// render pose. The affine pose's basis is the same in both spaces.
@@ -728,6 +1036,9 @@ pub struct BlockEntityDraw<'v> {
     /// which are drawn from the shared atlas by a pass of their own, so `textured_quad` is
     /// refused.
     first_person: bool,
+    /// Quads of the additive pass were drawn ([`Self::begin_additive_pass`]): the world frame
+    /// moves them each frame, so this block's draw is not kept.
+    additive: bool,
 }
 
 /// One element (`block`, `model`, `terrain_model`, `cube` or `quad`) drawn under
@@ -928,7 +1239,7 @@ impl Spin {
         Mat4::from_translation(self.pivot)
             * Mat4::from_quat(Quat::from_axis_angle(
                 self.axis,
-                (degrees as f32).to_radians(),
+                (degrees as f32) * sunrise_core::geometry::trig::DEG_TO_RAD,
             ))
             * Mat4::from_translation(-self.pivot)
     }
@@ -1042,6 +1353,7 @@ impl<'v> BlockEntityDraw<'v> {
             reserved_quads: 0,
             nested: false,
             first_person: false,
+            additive: false,
         }
     }
 
@@ -1062,6 +1374,24 @@ impl<'v> BlockEntityDraw<'v> {
         self
     }
 
+    /// The rules a draw nested in this one keeps ([`SubmitRules`]).
+    pub(in crate::game) fn submit_rules(&self) -> SubmitRules {
+        SubmitRules {
+            quad_capacity: self.quad_capacity,
+            reserved_quads: self.reserved_quads,
+            additive_at: ADDITIVE_QUADS.get(),
+            first_person: self.first_person,
+        }
+    }
+
+    /// This draw submitting by `rules`, the rules of the draw it is nested in.
+    pub(in crate::game) fn with_submit_rules(mut self, rules: SubmitRules) -> Self {
+        self.quad_capacity = rules.quad_capacity;
+        self.reserved_quads = rules.reserved_quads;
+        self.first_person = rules.first_person;
+        self
+    }
+
     /// Opens the renderer-owned scoped quad submission sink for this draw.
     pub(in crate::game) fn quad_scope(&mut self) -> sunrise_client::gfx::EntityQuadScope<'_> {
         sunrise_client::gfx::EntityQuadScope::new(
@@ -1074,6 +1404,21 @@ impl<'v> BlockEntityDraw<'v> {
     /// Number of vertices currently recorded in this draw.
     pub(in crate::game) fn vertices_len(&self) -> usize {
         self.vertices.len()
+    }
+
+    /// This draw added `quads` quads tagged [`ADDITIVE_PASS`]: the world frame moves them to its
+    /// additive pass after the entities, as `RenderTypes.eyes` and `dragonRays` draw. The batch
+    /// holds each twice until then, so this draw and every later one reserve them, and this
+    /// draw is not kept.
+    pub(in crate::game) fn begin_additive_pass(&mut self, quads: usize) {
+        ADDITIVE_QUADS.set(ADDITIVE_QUADS.get().saturating_add(quads));
+        self.hold_additive(quads);
+    }
+
+    /// This draw holds `quads` [`ADDITIVE_PASS`] quads: it reserves their copies and is not kept.
+    fn hold_additive(&mut self, quads: usize) {
+        self.additive = true;
+        self.reserved_quads = self.reserved_quads.saturating_add(quads);
     }
 
     /// This frame on the client's animation clock (`Game::animation_time`),
@@ -1233,7 +1578,12 @@ impl<'v> BlockEntityDraw<'v> {
 
     fn finish_light(&mut self, level: Option<&LevelLight<'_>>) {
         let first = self.first_vertex;
+        let drawn = self.vertices.len();
         self.quad_scope().truncate_to_budget_since(first);
+        if self.vertices.len() < drawn {
+            // Nested entity draws past the trim name vertices that are gone.
+            forget_nested_draws_from(self.vertices.len());
+        }
         for e in &self.lit {
             let end = e.end.min(self.vertices.len());
             if e.start >= end {
@@ -1302,19 +1652,27 @@ impl<'v> BlockEntityDraw<'v> {
     fn rotate_about(&mut self, axis: [f32; 3], degrees: f32, pivot: [f32; 3]) {
         let axis = Vec3::from_array(axis).normalize_or(Vec3::Y);
         let pivot = Vec3::from_array(pivot);
-        let rotation = Mat4::from_quat(Quat::from_axis_angle(axis, degrees.to_radians()));
+        let rotation = Mat4::from_quat(Quat::from_axis_angle(
+            axis,
+            degrees * sunrise_core::geometry::trig::DEG_TO_RAD,
+        ));
+        let mut normals = self.tracked_normals();
         self.apply(Mat4::from_translation(pivot) * rotation * Mat4::from_translation(-pivot));
-        if let Some(normal) = &mut self.normal_pose {
-            normal.rotate(glam::Mat3::from_mat4(rotation));
-        }
+        normals.rotate(glam::Mat3::from_mat4(rotation));
+        self.normal_pose = Some(normals);
     }
     /// Scales what is drawn next by `by` about the pose's origin.
     fn scale(&mut self, by: [f32; 3]) {
         let scale = Vec3::from_array(by);
+        let mut normals = self.tracked_normals();
         self.apply(Mat4::from_scale(scale));
-        if let Some(normal) = &mut self.normal_pose {
-            normal.scale(scale);
-        }
+        normals.scale(scale);
+        self.normal_pose = Some(normals);
+    }
+    /// The normal pose to track from: the one tracked so far, else the one the pose gives.
+    fn tracked_normals(&self) -> ModelNormals {
+        self.normal_pose
+            .unwrap_or_else(|| ModelNormals::new(self.pose))
     }
     /// Keeps what this call drew: the block is drawn the same again, with
     /// neither `native_block_entity_submit` nor
@@ -1554,25 +1912,45 @@ impl<'v> BlockEntityDraw<'v> {
         tint: u32,
         light: u32,
     ) {
+        self.emit_quad_facing(corners, uv, sprite, tint, light, None);
+    }
+
+    /// [`Self::emit_quad`] using an explicit posed polygon normal (packed as `BufferBuilder.normalIntValue`) when given.
+    fn emit_quad_facing(
+        &mut self,
+        corners: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        sprite: Rect,
+        tint: u32,
+        light: u32,
+        facing: Option<Vec3>,
+    ) {
         let pose = self.pose();
         let at = corners.map(|c| pose.transform_point3(Vec3::from_array(c)));
-        let normal = (at[1] - at[0]).cross(at[2] - at[0]).normalize_or_zero();
-        let normal = if normal == Vec3::ZERO {
-            (at[2] - at[1]).cross(at[3] - at[1]).normalize_or(Vec3::Y)
-        } else {
-            normal
-        };
-        // A turning part is shaded where it turns to (`place_geometry` turns the
-        // normal, the shader shades it, as `draw_block`'s faces are); a part
-        // standing still keeps its shading in its colour. Its light is fixed
-        // unless `level_light` is on.
         let (color, normal) = if self.unlit {
             (shaded(tint, 1.0), [0; 4])
-        } else if self.spinning() {
-            let n = (normal * 127.0).round();
-            (shaded(tint, 1.0), [n.x as i8, n.y as i8, n.z as i8, 127])
+        } else if let Some(raw) = facing {
+            // Match `BufferBuilder.normalIntValue`: clamp to [-1, 1], scale by 127, truncate (NaN -> 0).
+            let packed = raw.to_array().map(|v| (v.clamp(-1.0, 1.0) * 127.0) as i8);
+            if self.spinning() {
+                (shaded(tint, 1.0), [packed[0], packed[1], packed[2], 127])
+            } else {
+                let decoded = Vec3::from_array(packed.map(|b| f32::from(b) / 127.0));
+                (shaded(tint, diffuse(decoded, self.lights)), [0; 4])
+            }
         } else {
-            (shaded(tint, diffuse(normal, self.lights)), [0; 4])
+            let normal = (at[1] - at[0]).cross(at[2] - at[0]).normalize_or_zero();
+            let normal = if normal == Vec3::ZERO {
+                (at[2] - at[1]).cross(at[3] - at[1]).normalize_or(Vec3::Y)
+            } else {
+                normal
+            };
+            if self.spinning() {
+                let n = (normal * 127.0).round();
+                (shaded(tint, 1.0), [n.x as i8, n.y as i8, n.z as i8, 127])
+            } else {
+                (shaded(tint, diffuse(normal, self.lights)), [0; 4])
+            }
         };
         let light = if self.unlit {
             sunrise_client::mobs::render::FULL_BRIGHT
@@ -1659,7 +2037,7 @@ fn shaded(tint: u32, brightness: f32) -> u32 {
 }
 
 /// Game ticks kept geometry stays after it was last drawn, as signs' text.
-const KEPT_FOR: i64 = 100;
+pub(in crate::game) const KEPT_FOR: i64 = 100;
 
 /// What kept geometry was drawn with besides its block entity: drawn again
 /// when any of it changes.
@@ -1702,7 +2080,7 @@ struct KeptEntry {
 /// moved to the camera each frame.
 #[derive(Default)]
 pub(in crate::game) struct KeptGeometry {
-    entries: FxHashMap<[i32; 3], KeptEntry>,
+    entries: FxHashMap<[i32; 3], KeptEntry>, // LOOKUP
     /// Game time of the last sweep of what is out of view.
     swept: i64,
 }
@@ -1884,9 +2262,11 @@ impl KeptGeometry {
         }
         draw.block = target.pos;
         draw.pose = Mat4::IDENTITY;
+        draw.normal_pose = None;
         draw.parent_poses.clear();
         draw.light = target.key.light;
         draw.kept = false;
+        draw.additive = false;
         draw.spins.clear();
         draw.level_lit = false;
         draw.unlit = false;
@@ -1896,6 +2276,8 @@ impl KeptGeometry {
         draw.lit.clear();
         draw.records.clear();
         draw.items.clear();
+        // An entity left out whole leaves room behind, which `has_room` alone does not show.
+        let left_out = LEFT_OUT.get();
         submit(draw);
         let vertices_end = draw.vertices.len();
         // Offsets in the shared scratch draw become local to this block's vertices.
@@ -1927,9 +2309,9 @@ impl KeptGeometry {
         // The scope drops quads only once it is full, so a draw that leaves room dropped none:
         // only a complete extraction is retained. A full one may have been cut short, and a
         // later frame with more room must extract it again.
-        let complete = cpu_complete && items_complete;
+        let complete = cpu_complete && items_complete && LEFT_OUT.get() == left_out;
         let vertices = &mut draw.vertices[start..vertices_end];
-        let (spins, lit, crumbled, cached) = if draw.kept && complete {
+        let (spins, lit, crumbled, cached) = if draw.kept && complete && !draw.additive {
             // Keep the intrinsic floors, not the sampled light written into the frame.
             let entry = self.keep(
                 target.pos,
@@ -1986,6 +2368,7 @@ impl KeptGeometry {
 impl crate::game::ClientGame<'_> {
     pub(in crate::game) fn api_block_entity_render_bounding_box(
         &self,
+        lp: &crate::game::ClientTurn,
         pos: [i32; 3],
         block: &str,
         state: sunrise_world::registry::BlockStateId,
@@ -1998,6 +2381,7 @@ impl crate::game::ClientGame<'_> {
         let data =
             sunrise_gameplay_common::game::native_hooks::ResidentReadBlockEntity::stored(entity);
         self.native_block_entity_render_bounding_box(
+            lp,
             pos,
             block,
             state,
@@ -2013,17 +2397,20 @@ impl crate::game::ClientGame<'_> {
 
     /// The camera entity's interpolated eye position for the current world view, or `None`
     /// when there is no camera entity (title screen, scenes, or no player/spectated entity).
-    pub(in crate::game) fn world_camera_entity_eye(&self) -> Option<[f64; 3]> {
-        if self.shows_panorama() {
+    pub(in crate::game) fn world_camera_entity_eye(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<[f64; 3]> {
+        if self.shows_panorama(lp) {
             return None;
         }
         if let Some(eye) = self.client.native_camera_entity_eye {
             return Some(eye);
         }
         if self.client.view.initialized {
-            self.camera_subject().map(|_| self.client.view.eye)
+            self.camera_subject(lp).map(|_| self.client.view.eye)
         } else {
-            self.camera_eye_position()
+            self.camera_eye_position(lp)
         }
     }
 
@@ -2031,6 +2418,7 @@ impl crate::game::ClientGame<'_> {
     /// `Game::render` or for a secondary view whose position differs from `native_camera_frame`.
     pub(in crate::game) fn fallback_camera(
         &self,
+        lp: &crate::game::ClientTurn,
         position: DVec3,
         partial: f32,
     ) -> mod_api::Camera {
@@ -2060,7 +2448,7 @@ impl crate::game::ClientGame<'_> {
             ),
             view: view.to_cols_array(),
             projection: glam::Mat4::IDENTITY.to_cols_array(),
-            dimension: self.common.dim.id().to_owned(),
+            dimension: lp.common.lv.dim().id().to_owned(),
         }
     }
 
@@ -2069,6 +2457,7 @@ impl crate::game::ClientGame<'_> {
     /// current frame's cached camera snapshot with zero allocation.
     pub(in crate::game) fn with_world_view<R>(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: DVec3,
         partial: f32,
         explicit: Option<&mod_api::WorldRenderView<'_>>,
@@ -2077,7 +2466,7 @@ impl crate::game::ClientGame<'_> {
         if let Some(&view) = explicit {
             return f(view);
         }
-        let eye = self.world_camera_entity_eye();
+        let eye = self.world_camera_entity_eye(lp);
         let anim = self.animation_time();
         let oit = self.client.settings.improved_transparency;
         if let Some(frame_cam) = self
@@ -2090,18 +2479,18 @@ impl crate::game::ClientGame<'_> {
                 frame_cam,
                 eye,
                 partial,
-                self.common.world.game_time,
+                self.level_data.game_time,
                 anim,
                 oit,
                 &[],
             ));
         }
-        let owned = self.fallback_camera(camera, partial);
+        let owned = self.fallback_camera(lp, camera, partial);
         f(mod_api::WorldRenderView::new(
             &owned,
             eye,
             partial,
-            self.common.world.game_time,
+            self.level_data.game_time,
             anim,
             oit,
             &[],
@@ -2114,17 +2503,19 @@ impl crate::game::ClientGame<'_> {
     /// `BlockEntities::mods_near`, not a scan of every block entity.
     pub(in crate::game::client_side) fn untemplated_mod_block_entities(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: DVec3,
     ) -> Vec<([i32; 3], u32)> {
-        if !self.has_mod_block_entity_renderers() {
+        if !self.has_mod_block_entity_renderers(lp) {
             return Vec::new();
         }
-        let distances = self.view_distances();
-        self.common
+        let distances = self.view_distances(lp);
+        lp.common
+            .lv
             .world
             .block_entities
             .mods_near(camera.x, camera.z, distances.furthest)
-            .map(|p| ([p.0, p.1, p.2], self.common.world.block(p.0, p.1, p.2).0))
+            .map(|p| ([p.0, p.1, p.2], lp.common.lv.world.block(p.0, p.1, p.2).0))
             .filter(|&(_, state)| {
                 distances.renders(state)
                     && !self
@@ -2137,13 +2528,19 @@ impl crate::game::ClientGame<'_> {
             .collect()
     }
     /// Whether any registered block state has a `block_entity_submit` renderer.
-    pub(in crate::game::client_side) fn has_mod_block_entity_renderers(&self) -> bool {
+    pub(in crate::game::client_side) fn has_mod_block_entity_renderers(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> bool {
         mod_api::__private::has_part_hook(mod_api::HookId::BlockEntitySubmit)
-            && self.view_distances().has_renderers()
+            && self.view_distances(lp).has_renderers()
     }
     /// The mod block entities' view distances and renderer presence: the parts are asked once
     /// per block the first time they're needed, and kept.
-    pub(in crate::game::client_side) fn view_distances(&self) -> &ViewDistances {
+    pub(in crate::game::client_side) fn view_distances(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> &ViewDistances {
         self.client.mod_view_distances.get_or_init(|| {
             let registry = self.common.pack.assets.registry;
             let states = (0..registry.len() as u32).filter_map(|i| {
@@ -2161,11 +2558,43 @@ impl crate::game::ClientGame<'_> {
                 },
                 |block| {
                     let mut distance = VIEW_DISTANCE;
-                    self.native_block_entity_view_distance(block, &mut distance);
+                    self.native_block_entity_view_distance(lp, block, &mut distance);
                     distance
                 },
             )
         })
+    }
+
+    /// The rules a mod's entity renderer or layer draws by: those of the world entity draw
+    /// (`BlockEntityDrawContext::entity`) that dispatched it ([`under_rules`]), with what the
+    /// callbacks before it reserved for the additive pass since ([`SubmitRules::now`]), else the
+    /// frame's combined entity batch, not a hand's.
+    #[inline(always)]
+    pub(in crate::game) fn entity_draw_rules(&self) -> SubmitRules {
+        ENCLOSING_RULES.get().map_or_else(
+            || SubmitRules {
+                quad_capacity: self.entity_quad_capacity(),
+                reserved_quads: self.entity_batch_reserved_quads(),
+                additive_at: ADDITIVE_QUADS.get(),
+                first_person: false,
+            },
+            SubmitRules::now,
+        )
+    }
+
+    /// Appends a layer's redrawn stock geometry as far as the budget its own quads drew by holds.
+    pub(in crate::game) fn admit_stock_redraw(&self, out: &mut Vec<Vertex>, redrawn: &[Vertex]) {
+        let rules = self.entity_draw_rules();
+        let start = out.len();
+        out.extend_from_slice(redrawn);
+        dropping_additive(out, start, |out| {
+            sunrise_client::gfx::EntityQuadScope::new(
+                out,
+                rules.quad_capacity,
+                rules.reserved_quads,
+            )
+            .truncate_to_budget_since(start);
+        });
     }
 
     /// Device-derived combined entity quad capacity for this frame's renderer.
@@ -2192,6 +2621,8 @@ impl crate::game::ClientGame<'_> {
         self.client
             .frame_batch_reserved_quads
             .get()
+            // The additive copies of quads still waiting in the entities (`ADDITIVE_PASS`).
+            .saturating_add(ADDITIVE_QUADS.get())
             .saturating_add(posed)
             .saturating_add(outlined)
             .saturating_add(see_through)
@@ -2207,40 +2638,42 @@ impl crate::game::ClientGame<'_> {
     /// when nothing is being mined.
     pub(in crate::game::client_side) fn mod_block_entity_geometry<'a>(
         &self,
+        lp: &crate::game::ClientTurn,
         blocks: impl Iterator<Item = (&'a ([i32; 3], u32), bool)>,
         camera: DVec3,
         partial: f32,
         out: &mut Vec<Vertex>,
     ) -> Vec<Vertex> {
-        self.mod_block_entity_geometry_with_view(blocks, camera, partial, None, out)
+        self.mod_block_entity_geometry_with_view(lp, blocks, camera, partial, None, out)
     }
 
     /// [`Self::mod_block_entity_geometry`] with an explicit [`mod_api::WorldRenderView`] for
     /// multi-view rendering.
     pub(in crate::game::client_side) fn mod_block_entity_geometry_with_view<'a>(
         &self,
+        lp: &crate::game::ClientTurn,
         blocks: impl Iterator<Item = (&'a ([i32; 3], u32), bool)>,
         camera: DVec3,
         partial: f32,
         explicit_view: Option<&mod_api::WorldRenderView<'_>>,
         out: &mut Vec<Vertex>,
     ) -> Vec<Vertex> {
-        if !self.has_mod_block_entity_renderers() {
+        if !self.has_mod_block_entity_renderers(lp) {
             return Vec::new();
         }
-        let distances = self.view_distances();
+        let distances = self.view_distances(lp);
         let mut blocks = blocks
             .filter(|&(&(_, state), _)| distances.renders(state))
             .peekable();
         if blocks.peek().is_none() {
             let mut kept = self.client.kept_block_entities.borrow_mut();
             if !kept.entries.is_empty() {
-                let now = explicit_view.map_or(self.common.world.game_time, |view| view.game_time);
+                let now = explicit_view.map_or(self.level_data.game_time, |view| view.game_time);
                 kept.sweep(now);
             }
             return Vec::new();
         }
-        self.with_world_view(camera, partial, explicit_view, |view| {
+        self.with_world_view(lp, camera, partial, explicit_view, |view| {
             let mut draw = BlockEntityDraw {
                 view,
                 light: 0,
@@ -2249,7 +2682,7 @@ impl crate::game::ClientGame<'_> {
                 normal_pose: None,
                 local_light_translation: None,
                 parent_poses: Vec::new(),
-                lights: diffuse_lights(self.nether_lighting()),
+                lights: diffuse_lights(self.nether_lighting(lp)),
                 first_vertex: out.len(),
                 vertices: std::mem::take(out),
                 kept: false,
@@ -2273,6 +2706,7 @@ impl crate::game::ClientGame<'_> {
                 reserved_quads: self.entity_batch_reserved_quads(),
                 nested: false,
                 first_person: false,
+                additive: false,
             };
             let now = view.game_time;
             let mut kept = self.client.kept_block_entities.borrow_mut();
@@ -2280,8 +2714,8 @@ impl crate::game::ClientGame<'_> {
             // The stage stored at each cracked position: empty, and never looked in, with no crack.
             let cracks = self.crack_stage_map();
             let mut overlay = Vec::new();
-            let distances = self.view_distances();
-            let light_at = |b: [i32; 3]| self.common.world.light(b[0], b[1], b[2]);
+            let distances = self.view_distances(lp);
+            let light_at = |b: [i32; 3]| lp.common.lv.world.light(b[0], b[1], b[2]);
             for (&(pos, state), eye_visible) in blocks {
                 let corner = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
                 // Vec3.closerThan: strictly closer.
@@ -2289,8 +2723,9 @@ impl crate::game::ClientGame<'_> {
                 if (corner + 0.5).distance_squared(camera) >= distance * distance {
                     continue;
                 }
-                let Some(BlockEntity::Mod(entity)) = self
+                let Some(BlockEntity::Mod(entity)) = lp
                     .common
+                    .lv
                     .world
                     .block_entities
                     .get(&(pos[0], pos[1], pos[2]))
@@ -2298,9 +2733,9 @@ impl crate::game::ClientGame<'_> {
                     continue;
                 };
                 let origin = (corner - camera).as_vec3();
-                let light = vertex_light(self.common.world.light(pos[0], pos[1], pos[2]));
+                let light = vertex_light(lp.common.lv.world.light(pos[0], pos[1], pos[2]));
                 let key = KeptKey {
-                    dim: self.common.dim,
+                    dim: lp.common.lv.dim(),
                     state,
                     light,
                     glyphs: self.client.gui.atlas.font.epoch(),
@@ -2328,6 +2763,7 @@ impl crate::game::ClientGame<'_> {
                     || {
                         let mut bounds = DEFAULT_BOUNDS;
                         self.api_block_entity_render_bounding_box(
+                            lp,
                             pos,
                             block(),
                             id,
@@ -2350,13 +2786,13 @@ impl crate::game::ClientGame<'_> {
                         true
                     },
                     |draw| {
-                        self.api_block_entity_submit(pos, block(), id, entity, draw);
+                        self.api_block_entity_submit(lp, pos, block(), id, entity, draw);
                         self.finish_prepared_draw(draw, corner, camera);
                     },
                     DeferredReplay::new(
                         |draw, start, items, records| {
                             if !items.is_empty() {
-                                self.replay_kept_items(draw, origin, items);
+                                self.replay_kept_items(lp, draw, origin, items);
                             }
                             if !records.is_empty() {
                                 self.replay_kept_records(
@@ -2364,7 +2800,7 @@ impl crate::game::ClientGame<'_> {
                                 );
                             }
                         },
-                        |draw, items| self.replay_kept_items(draw, origin, items),
+                        |draw, items| self.replay_kept_items(lp, draw, origin, items),
                     ),
                 );
             }
@@ -2441,6 +2877,7 @@ impl crate::game::ClientGame<'_> {
     /// combined entity quad budget.
     fn replay_kept_items(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut BlockEntityDraw<'_>,
         origin: Vec3,
         items: &[KeptItem],
@@ -2469,7 +2906,13 @@ impl crate::game::ClientGame<'_> {
                     if item.unlit {
                         self.submit_item_unlit(&item.state, pose, full, &mut draw.vertices);
                     } else {
-                        self.submit_item_world(&item.state, pose, item.light, &mut draw.vertices);
+                        self.submit_item_world(
+                            lp,
+                            &item.state,
+                            pose,
+                            item.light,
+                            &mut draw.vertices,
+                        );
                     }
                     draw.quad_scope().retain_valid_since(start);
                 }
@@ -2483,7 +2926,7 @@ impl crate::game::ClientGame<'_> {
             if item.unlit {
                 self.submit_item_unlit(&item.state, pose, full, &mut draw.vertices);
             } else {
-                self.submit_item_world(&item.state, pose, item.light, &mut draw.vertices);
+                self.submit_item_world(lp, &item.state, pose, item.light, &mut draw.vertices);
             }
             draw.quad_scope().retain_valid_since(start);
             if !draw.quad_scope().has_room() {
@@ -2951,6 +3394,7 @@ impl crate::game::ClientGame<'_> {
     /// as its data. A state with neither draws nothing.
     pub(in crate::game) fn native_draw_block_entity(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut BlockEntityDraw<'_>,
         state: Option<BlockStateId>,
         entity: &mod_api::SceneBlockEntity,
@@ -2964,6 +3408,7 @@ impl crate::game::ClientGame<'_> {
         if !renderer.renders(state.0) {
             draw.one_level(|draw| {
                 self.native_block_entity_submit(
+                    lp,
                     draw.block,
                     block,
                     state,
@@ -3012,13 +3457,13 @@ impl crate::game::ClientGame<'_> {
             texts: None,
             partial: draw.view.partial_tick,
             game_time: draw.view.game_time,
-            max_y: self.common.world.shape.max_y() - 1,
-            world: &self.common.world,
+            max_y: lp.common.lv.world.shape.max_y() - 1,
+            world: &lp.common.lv.world,
             sprites: &gui.atlas.sprites,
             emissive: &gui.atlas.emissive,
             translucent_sprites: &gui.atlas.translucent,
             atlas_revision: gui.atlas.revision,
-            nether: self.nether_lighting(),
+            nether: self.nether_lighting(lp),
             lid: &|_| 0.0,
             sign: &|_| match &decoded {
                 Some(BlockEntity::Sign(sign)) => Some(sign),
@@ -3074,6 +3519,7 @@ impl crate::game::ClientGame<'_> {
     /// quads are skipped individually and the contribution stays within `scope`'s budget.
     pub(in crate::game) fn special_model_part(
         &self,
+        lp: &crate::game::ClientTurn,
         state: BlockStateId,
         pose: Mat4,
         light: u32,
@@ -3086,6 +3532,7 @@ impl crate::game::ClientGame<'_> {
         }
         let start = scope.vertices_mut().len();
         self.special_block_model(
+            lp,
             state,
             pose,
             crate::game::client_side::minecarts_client::special_light(light),
@@ -3216,6 +3663,7 @@ impl crate::game::ClientGame<'_> {
     /// (`entity_skin`) when `allow_skinned && draw.skinned_items`, otherwise emits CPU vertices.
     pub(in crate::game) fn submit_draw_item(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut BlockEntityDraw<'_>,
         item: &sunrise_client::item_render::ItemRenderState,
         allow_skinned: bool,
@@ -3239,12 +3687,13 @@ impl crate::game::ClientGame<'_> {
             let full = sunrise_client::mobs::render::FULL_BRIGHT;
             self.submit_item_unlit(item, pose, full, &mut draw.vertices);
         } else {
-            self.submit_item_world(item, pose, draw.light, &mut draw.vertices);
+            self.submit_item_world(lp, item, pose, draw.light, &mut draw.vertices);
         }
     }
 
     fn native_draw_item_inner(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut BlockEntityDraw,
         stack: &ItemStack,
         display: DisplayContext,
@@ -3260,11 +3709,11 @@ impl crate::game::ClientGame<'_> {
                 "",
             )
         });
-        let item = self.resolve_item(stack, display, owner.as_ref(), seed);
+        let item = self.resolve_item(lp, stack, display, owner.as_ref(), seed);
         if item.is_empty() {
             return false;
         }
-        self.submit_draw_item(draw, &item, allow_skinned);
+        self.submit_draw_item(lp, draw, &item, allow_skinned);
         true
     }
 
@@ -3283,13 +3732,14 @@ impl crate::game::ClientGame<'_> {
     /// `native_block_entity_update_tag` and read them from `entity.nbt`.
     pub(in crate::game) fn native_draw_item(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut BlockEntityDraw,
         stack: &ItemStack,
         display: DisplayContext,
         owner_yaw: Option<f32>,
         seed: i32,
     ) -> bool {
-        self.native_draw_item_inner(draw, stack, display, owner_yaw, seed, true)
+        self.native_draw_item_inner(lp, draw, stack, display, owner_yaw, seed, true)
     }
 
     /// [`Self::native_draw_item`] with every vertex it draws multiplied by the straight-alpha
@@ -3302,6 +3752,7 @@ impl crate::game::ClientGame<'_> {
     #[inline(always)]
     pub(in crate::game) fn native_draw_item_tinted(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut BlockEntityDraw,
         stack: &ItemStack,
         display: DisplayContext,
@@ -3313,7 +3764,8 @@ impl crate::game::ClientGame<'_> {
             return false;
         }
         let start = draw.vertices.len();
-        if !self.native_draw_item_inner(draw, stack, display, owner_yaw, seed, argb == u32::MAX) {
+        if !self.native_draw_item_inner(lp, draw, stack, display, owner_yaw, seed, argb == u32::MAX)
+        {
             return false;
         }
         if argb == u32::MAX {
@@ -3413,12 +3865,27 @@ fn draw_model_part(draw: &mut BlockEntityDraw, part: &ModelPart, sprite: Rect, t
         return;
     }
     draw.push();
+    // Apply `ModelPart.translateAndRotate` to the normal stack with JOML turn rounding.
+    let normals = draw.tracked_normals().part([
+        0.0,
+        0.0,
+        0.0,
+        part.x_rot,
+        part.y_rot,
+        part.z_rot,
+        part.x_scale,
+        part.y_scale,
+        part.z_scale,
+    ]);
     draw.apply(part_transform(part));
+    draw.normal_pose = Some(normals);
     if !part.skip_draw {
+        // `ModelPart.compile`'s normal pose, once for the part.
         for polygon in &part.polygons {
             let corners = polygon.vertices.map(|v| v.pos.map(|c| c / 16.0));
             let uv = polygon.vertices.map(|v| [v.u, v.v]);
-            draw.emit_quad(corners, uv, sprite, tint, draw.light);
+            let normal = normals.turn(polygon.normal);
+            draw.emit_quad_facing(corners, uv, sprite, tint, draw.light, Some(normal));
         }
     }
     for (_, child) in part.children() {
@@ -3427,17 +3894,16 @@ fn draw_model_part(draw: &mut BlockEntityDraw, part: &ModelPart, sprite: Rect, t
     draw.pop();
 }
 
-/// `ModelPart.translateAndRotate`: to the part's place in blocks, turned
-/// about z, then y, then x (`rotationZYX`), then scaled.
+/// The part's own turn (`ModelPart.translateAndRotate`: z, then y, then x).
+fn part_rotation(part: &ModelPart) -> Quat {
+    Quat::from_euler(glam::EulerRot::ZYX, part.z_rot, part.y_rot, part.x_rot)
+}
+
+/// `ModelPart.translateAndRotate`: translate in blocks, rotate ZYX, then scale.
 fn part_transform(part: &ModelPart) -> Mat4 {
     let mut m = Mat4::from_translation(Vec3::new(part.x, part.y, part.z) / 16.0);
     if part.x_rot != 0.0 || part.y_rot != 0.0 || part.z_rot != 0.0 {
-        m *= Mat4::from_quat(Quat::from_euler(
-            glam::EulerRot::ZYX,
-            part.z_rot,
-            part.y_rot,
-            part.x_rot,
-        ));
+        m *= Mat4::from_quat(part_rotation(part));
     }
     if part.x_scale != 1.0 || part.y_scale != 1.0 || part.z_scale != 1.0 {
         m *= Mat4::from_scale(Vec3::new(part.x_scale, part.y_scale, part.z_scale));
@@ -3448,6 +3914,7 @@ fn part_transform(part: &ModelPart) -> Mat4 {
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
+
     use sunrise_level::containers::ModBlockEntity;
     #[cfg(test)]
     use sunrise_level::containers::ModBlockEntityFields;
@@ -3517,6 +3984,134 @@ pub mod tests {
             diffuse_lights(false),
             Vec::new(),
         )
+    }
+
+    /// A quad of `layer` at height `y`, one block wide.
+    #[cfg(test)]
+    fn tagged_quad(layer: u32, y: f32) -> [Vertex; 4] {
+        std::array::from_fn(|i| Vertex {
+            pos: [i as f32 % 2.0, y + (i / 2) as f32, 0.0],
+            uv: [0.0; 2],
+            layer,
+            color: 0xFFFF_FFFF,
+            light: 0,
+            normal: [0; 4],
+            glint_uv: [0.0; 2],
+        })
+    }
+
+    #[cfg(test)]
+    /// The world frame's entity pass turns the additive route on, a stretch whose geometry
+    /// leaves the frame's entities (`AdditivePassRouted::off`) turns it off inside, and each
+    /// comes back to what it was when it ends.
+    #[test]
+    fn the_additive_route_is_on_in_the_entity_pass_and_off_where_geometry_leaves_it() {
+        assert!(!additive_pass_routed());
+        let pass = AdditivePassRouted::enter();
+        assert!(additive_pass_routed());
+        {
+            let _off = AdditivePassRouted::off();
+            assert!(!additive_pass_routed());
+        }
+        assert!(additive_pass_routed());
+        drop(pass);
+        assert!(!additive_pass_routed());
+    }
+
+    #[cfg(test)]
+    /// An entity whose tagged quads are dropped (culled, outline only) gives back their
+    /// reservation, once, even when what dropped them hid them first; a span hidden from the
+    /// camera keeps its quads in place, untagged and of no area, so the route moves none of them.
+    #[test]
+    fn dropped_and_hidden_additive_quads_give_back_their_reservation() {
+        route_additive_pass(&mut [], &mut Vec::new());
+        let body = tagged_quad(0, 0.0);
+        let eye = tagged_quad(2 | ADDITIVE_PASS, 1.0);
+        let mut out: Vec<Vertex> = body.iter().chain(&eye).copied().collect();
+        let mut draw = draw();
+        draw.begin_additive_pass(1);
+        assert_eq!(ADDITIVE_QUADS.get(), 1);
+        dropping_additive(&mut out, 0, Vec::clear);
+        assert_eq!(ADDITIVE_QUADS.get(), 0, "a dropped quad reserves nothing");
+
+        // Another draw's quad stays reserved: the hidden one is given back once, not twice.
+        let mut out: Vec<Vertex> = body.iter().chain(&eye).copied().collect();
+        draw.begin_additive_pass(2);
+        dropping_additive(&mut out, 0, |out| hide_additive(&mut out[4..]));
+        assert_eq!(ADDITIVE_QUADS.get(), 1, "given back once");
+        release_additive(1);
+        assert_eq!(out.len(), 8);
+        assert!(out[4..].iter().all(|v| v.pos == eye[0].pos && v.layer == 2));
+        let mut additive = Vec::new();
+        route_additive_pass(&mut out, &mut additive);
+        assert!(
+            additive.is_empty(),
+            "a hidden span adds nothing to the camera's pass"
+        );
+        assert!(
+            out[..4]
+                .iter()
+                .zip(&body)
+                .all(|(a, b)| a.pos == b.pos && a.layer == b.layer)
+        );
+    }
+
+    #[cfg(test)]
+    /// Only outermost world entity draws are recorded, after their own trims, and only in the
+    /// entity pass (routed or not); they come back once from the mark an entity took.
+    #[test]
+    fn nested_draws_are_recorded_in_the_entity_pass_from_a_mark() {
+        let base = nested_draws_mark();
+        record_nested_draw(base, 0, 4);
+        assert_eq!(
+            nested_draws_mark(),
+            base,
+            "outside the pass nothing is recorded"
+        );
+        let _pass = AdditivePassRouted::enter();
+        assert_eq!(nested_draws_mark(), 0, "the pass starts with none");
+        record_nested_draw(0, 0, 4);
+        let mark = nested_draws_mark();
+        // A draw from 4 to 20 whose own nested draw recorded 8..16 keeps one range.
+        let inner = nested_draws_mark();
+        record_nested_draw(inner, 8, 16);
+        record_nested_draw(inner, 4, 20);
+        {
+            // The first-person body out of view: unrouted, still recorded.
+            let _off = AdditivePassRouted::off();
+            let at = nested_draws_mark();
+            record_nested_draw(at, 24, 28);
+            record_nested_draw(nested_draws_mark(), 28, 28);
+        }
+        let seen = with_nested_draws_since(mark, <[(usize, usize)]>::to_vec);
+        assert_eq!(seen, [(4, 20), (24, 28)]);
+        assert!(with_nested_draws_since(mark, <[(usize, usize)]>::is_empty));
+        assert_eq!(nested_draws_mark(), 1);
+    }
+
+    #[cfg(test)]
+    /// Ranges past a cut-back length are forgotten, so what is drawn at those vertices next is
+    /// not taken for a nested draw: a draw's trim to its batch budget cuts a recorded range.
+    #[test]
+    fn a_trim_forgets_the_nested_draws_it_cuts() {
+        let _pass = AdditivePassRouted::enter();
+        let most = sunrise_client::gfx::EntityQuadCapacity::default_device().max_quads();
+        let mut tight = draw().with_quad_budget(
+            sunrise_client::gfx::EntityQuadCapacity::default_device(),
+            most - 1,
+        );
+        tight
+            .vertices_mut()
+            .extend(tagged_quad(0, 0.0).into_iter().chain(tagged_quad(0, 1.0)));
+        // Two sibling draws, one quad each: the trim keeps the first and drops the second.
+        record_nested_draw(0, 0, 4);
+        record_nested_draw(1, 4, 8);
+        assert_eq!(tight.into_vertices().len(), 4, "one quad's room");
+        let seen = with_nested_draws_since(0, <[(usize, usize)]>::to_vec);
+        assert_eq!(seen, [(0, 4)], "what is left of them");
+        record_nested_draw(0, 4, 8);
+        forget_nested_draws_from(4);
+        assert_eq!(nested_draws_mark(), 0, "a range past the cut is gone");
     }
 
     #[cfg(test)]
@@ -3783,76 +4378,80 @@ pub mod tests {
     #[ignore = "daily"]
     fn prepared_model_entity_pixels() {
         use mod_api::__private::game::Fields;
+        use sunrise_gameplay_common::game::SideGame as _;
         let _fixture =
             sunrise_client::models::standalone_fixture(vec!["minecraft:block/grass_block".into()]);
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let model = game
-                .render_assets()
-                .model(&Identifier::parse("minecraft:block/grass_block").unwrap())
-                .unwrap();
-            let prepared = game.client.standalone_geometry.slots[model.fields().slot as usize]
-                .as_ref()
-                .unwrap();
-            let face_index = prepared
-                .iter()
-                .position(|face| face.facing == Direction::South && face.tint_index >= 0)
-                .unwrap();
-            let mut surface = draw();
-            surface.pose = Mat4::from_rotation_z(0.25);
-            surface.light = 0x7030;
-            game.native_draw_model(&mut surface, model, 0xFF80_C040)
-                .unwrap();
-            let vertices = &surface.vertices[face_index * 4..face_index * 4 + 4];
-            assert!(vertices.iter().all(|v| v.light == 0x7030));
-            let atlas = &game.client.gui.atlas;
-            let mut pixels = vec![255; (atlas.width * atlas.height * 4) as usize];
-            // Prepared indices exclude baked faces without an atlas sprite.
-            let source = game.client.client_pack.render.resolve_model(model).unwrap();
-            let sprite = source
-                .faces
-                .iter()
-                .filter_map(|face| {
-                    game.client
-                        .client_pack
-                        .layer_names
-                        .get(&face.layer)
-                        .and_then(|name| atlas.sprites.get(name))
-                        .copied()
-                })
-                .nth(face_index)
-                .unwrap();
-            let x0 = (sprite.u0 * atlas.width as f32).round() as u32;
-            let x1 = (sprite.u1 * atlas.width as f32).round() as u32;
-            let y0 = (sprite.v0 * atlas.height as f32).round() as u32;
-            let y1 = (sprite.v1 * atlas.height as f32).round() as u32;
-            for y in y0..y1 {
-                for x in x0..(x0 + x1) / 2 {
-                    pixels[((y * atlas.width + x) * 4 + 3) as usize] = 0;
+            game.with_here(|game, lp| {
+                let model = game
+                    .at_ref(lp)
+                    .render_assets()
+                    .model(&Identifier::parse("minecraft:block/grass_block").unwrap())
+                    .unwrap();
+                let prepared = game.client.standalone_geometry.slots[model.fields().slot as usize]
+                    .as_ref()
+                    .unwrap();
+                let face_index = prepared
+                    .iter()
+                    .position(|face| face.facing == Direction::South && face.tint_index >= 0)
+                    .unwrap();
+                let mut surface = draw();
+                surface.pose = Mat4::from_rotation_z(0.25);
+                surface.light = 0x7030;
+                game.native_draw_model(&mut surface, model, 0xFF80_C040)
+                    .unwrap();
+                let vertices = &surface.vertices[face_index * 4..face_index * 4 + 4];
+                assert!(vertices.iter().all(|v| v.light == 0x7030));
+                let atlas = &game.client.gui.atlas;
+                let mut pixels = vec![255; (atlas.width * atlas.height * 4) as usize];
+                // Prepared indices exclude baked faces without an atlas sprite.
+                let source = game.client.client_pack.render.resolve_model(model).unwrap();
+                let sprite = source
+                    .faces
+                    .iter()
+                    .filter_map(|face| {
+                        game.client
+                            .client_pack
+                            .layer_names
+                            .get(&face.layer)
+                            .and_then(|name| atlas.sprites.get(name))
+                            .copied()
+                    })
+                    .nth(face_index)
+                    .unwrap();
+                let x0 = (sprite.u0 * atlas.width as f32).round() as u32;
+                let x1 = (sprite.u1 * atlas.width as f32).round() as u32;
+                let y0 = (sprite.v0 * atlas.height as f32).round() as u32;
+                let y1 = (sprite.v1 * atlas.height as f32).round() as u32;
+                for y in y0..y1 {
+                    for x in x0..(x0 + x1) / 2 {
+                        pixels[((y * atlas.width + x) * 4 + 3) as usize] = 0;
+                    }
                 }
-            }
-            let view = Mat4::from_scale_rotation_translation(
-                Vec3::new(1.4, 1.4, 0.2),
-                Quat::IDENTITY,
-                Vec3::new(-0.55, -0.85, 0.5),
-            );
-            let rendered = sunrise_client::gfx::entity_pixel_test::render(
-                vertices,
-                [atlas.width, atlas.height],
-                &pixels,
-                view,
-                false,
-            )
-            .expect("software Vulkan entity pixels");
-            let coverage = rendered
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
-                .count();
-            let pixel = |x: usize, y: usize| &rendered[(y * 64 + x) * 4..(y * 64 + x + 1) * 4];
-            assert_eq!(pixel(32, 32), [48, 107, 47, 255]);
-            assert_eq!(pixel(0, 0), [0, 0, 0, 255]);
-            assert!((950..1050).contains(&coverage), "coverage was {coverage}");
+                let view = Mat4::from_scale_rotation_translation(
+                    Vec3::new(1.4, 1.4, 0.2),
+                    Quat::IDENTITY,
+                    Vec3::new(-0.55, -0.85, 0.5),
+                );
+                let rendered = sunrise_client::gfx::entity_pixel_test::render(
+                    vertices,
+                    [atlas.width, atlas.height],
+                    &pixels,
+                    view,
+                    false,
+                )
+                .expect("software Vulkan entity pixels");
+                let coverage = rendered
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+                    .count();
+                let pixel = |x: usize, y: usize| &rendered[(y * 64 + x) * 4..(y * 64 + x + 1) * 4];
+                assert_eq!(pixel(32, 32), [48, 107, 47, 255]);
+                assert_eq!(pixel(0, 0), [0, 0, 0, 255]);
+                assert!((950..1050).contains(&coverage), "coverage was {coverage}");
+            })
         });
     }
 
@@ -3977,136 +4576,143 @@ pub mod tests {
         use glam::DVec3;
         use mod_api::__private::game::Fields;
         use sunrise_client::gfx::fail_next_prepared_upload;
+        use sunrise_gameplay_common::game::SideGame as _;
         let _fixture =
             sunrise_client::models::standalone_fixture(vec!["minecraft:block/grass_block".into()]);
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let model = game
-                .render_assets()
-                .model(&Identifier::parse("minecraft:block/grass_block").unwrap())
-                .unwrap();
-            let slot = model.fields().slot;
-            let local = Mat4::from_scale_rotation_translation(
-                Vec3::new(1.2, 0.5, 1.7),
-                Quat::from_rotation_z(0.25),
-                Vec3::ZERO,
-            );
-            let origin = DVec3::new(8_000_000.5, 70.0, -4_000_000.25);
-            let camera = DVec3::new(8_000_000.0, 70.2, -4_000_000.0);
-            let pose = sunrise_client::gfx::camera_matrix(local, origin, camera);
-            let mut surface = draw();
-            surface.pose = pose;
-            surface.light = 0xF030;
-            game.native_draw_model(&mut surface, model, 0xFF80_C040)
-                .unwrap();
-            let instance = super::prepared_instance(local, origin, camera, 0xFF80_C040, 0xF030);
-            assert_eq!(instance.matrix(), pose);
-            let (vertices, ranges) =
-                StandaloneGeometry::prepared_upload_for(&game.client.client_pack, &game.client.gui);
-            let atlas = &game.client.gui.atlas;
-            let mut pixels = atlas.pixels().to_vec();
-            let face_index = game.client.standalone_geometry.slots[slot as usize]
-                .as_ref()
-                .unwrap()
-                .iter()
-                .position(|face| face.facing == Direction::South && face.tint_index >= 0)
-                .unwrap();
-            let sprite = game
-                .client
-                .client_pack
-                .render
-                .resolve_model(model)
-                .unwrap()
-                .faces
-                .iter()
-                .filter_map(|face| {
-                    game.client
-                        .client_pack
-                        .layer_names
-                        .get(&face.layer)
-                        .and_then(|name| atlas.sprites.get(name))
-                        .copied()
-                })
-                .nth(face_index)
-                .unwrap();
-            let x0 = (sprite.u0 * atlas.width as f32).round() as u32;
-            let x1 = (sprite.u1 * atlas.width as f32).round() as u32;
-            let y0 = (sprite.v0 * atlas.height as f32).round() as u32;
-            let y1 = (sprite.v1 * atlas.height as f32).round() as u32;
-            for y in y0..y1 {
-                for x in x0..(x0 + x1) / 2 {
-                    pixels[((y * atlas.width + x) * 4 + 3) as usize] = 0;
-                }
-            }
-            let view = Mat4::from_scale_rotation_translation(
-                Vec3::new(1.4, 1.4, 0.2),
-                Quat::IDENTITY,
-                Vec3::new(-0.55, -0.85, 0.5),
-            );
-            let cpu = sunrise_client::gfx::entity_pixel_test::render(
-                &surface.vertices,
-                [atlas.width, atlas.height],
-                &pixels,
-                view,
-                true,
-            )
-            .expect("software Vulkan entity pixels");
-            let uploaded = game.client.standalone_geometry.generation();
-            let instance_pixels = |ranges, requested| {
-                sunrise_client::gfx::entity_pixel_test::render_instance(
-                    sunrise_client::gfx::entity_pixel_test::PreparedInstanceDraw {
-                        vertices: &vertices,
-                        ranges,
-                        uploaded,
-                        requested,
-                        slot,
-                        instances: std::slice::from_ref(&instance),
-                        per_copy: false,
-                        hdr: true,
-                        atlas_size: [atlas.width, atlas.height],
-                        atlas: &pixels,
-                        view_proj: view,
-                    },
-                )
-            };
-            let gpu = instance_pixels(ranges, uploaded).expect("software Vulkan prepared instance");
-            let mut worst = 0u8;
-            for (cpu, gpu) in cpu.iter().zip(gpu.iter()) {
-                worst = worst.max(cpu.abs_diff(*gpu));
-            }
-            assert!(worst <= 2, "cpu and instance pixels differed by {worst}");
-            // The HDR mark uses bias 0 on both routes, so it does not land on the
-            // colour pass's biased depth. Coverage is the colour, not a mid alpha.
-            assert!(
-                cpu.as_chunks::<4>()
-                    .0
+            game.with_here(|game, lp| {
+                let model = game
+                    .at_ref(lp)
+                    .render_assets()
+                    .model(&Identifier::parse("minecraft:block/grass_block").unwrap())
+                    .unwrap();
+                let slot = model.fields().slot;
+                let local = Mat4::from_scale_rotation_translation(
+                    Vec3::new(1.2, 0.5, 1.7),
+                    Quat::from_rotation_z(0.25),
+                    Vec3::ZERO,
+                );
+                let origin = DVec3::new(8_000_000.5, 70.0, -4_000_000.25);
+                let camera = DVec3::new(8_000_000.0, 70.2, -4_000_000.0);
+                let pose = sunrise_client::gfx::camera_matrix(local, origin, camera);
+                let mut surface = draw();
+                surface.pose = pose;
+                surface.light = 0xF030;
+                game.native_draw_model(&mut surface, model, 0xFF80_C040)
+                    .unwrap();
+                let instance = super::prepared_instance(local, origin, camera, 0xFF80_C040, 0xF030);
+                assert_eq!(instance.matrix(), pose);
+                let (vertices, ranges) = StandaloneGeometry::prepared_upload_for(
+                    &game.client.client_pack,
+                    &game.client.gui,
+                );
+                let atlas = &game.client.gui.atlas;
+                let mut pixels = atlas.pixels().to_vec();
+                let face_index = game.client.standalone_geometry.slots[slot as usize]
+                    .as_ref()
+                    .unwrap()
                     .iter()
-                    .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0)
-            );
-            fail_next_prepared_upload();
-            assert!(
-                instance_pixels(
-                    StandaloneGeometry::prepared_upload_for(
-                        &game.client.client_pack,
-                        &game.client.gui,
-                    )
-                    .1,
-                    uploaded
+                    .position(|face| face.facing == Direction::South && face.tint_index >= 0)
+                    .unwrap();
+                let sprite = game
+                    .client
+                    .client_pack
+                    .render
+                    .resolve_model(model)
+                    .unwrap()
+                    .faces
+                    .iter()
+                    .filter_map(|face| {
+                        game.client
+                            .client_pack
+                            .layer_names
+                            .get(&face.layer)
+                            .and_then(|name| atlas.sprites.get(name))
+                            .copied()
+                    })
+                    .nth(face_index)
+                    .unwrap();
+                let x0 = (sprite.u0 * atlas.width as f32).round() as u32;
+                let x1 = (sprite.u1 * atlas.width as f32).round() as u32;
+                let y0 = (sprite.v0 * atlas.height as f32).round() as u32;
+                let y1 = (sprite.v1 * atlas.height as f32).round() as u32;
+                for y in y0..y1 {
+                    for x in x0..(x0 + x1) / 2 {
+                        pixels[((y * atlas.width + x) * 4 + 3) as usize] = 0;
+                    }
+                }
+                let view = Mat4::from_scale_rotation_translation(
+                    Vec3::new(1.4, 1.4, 0.2),
+                    Quat::IDENTITY,
+                    Vec3::new(-0.55, -0.85, 0.5),
+                );
+                let cpu = sunrise_client::gfx::entity_pixel_test::render(
+                    &surface.vertices,
+                    [atlas.width, atlas.height],
+                    &pixels,
+                    view,
+                    true,
                 )
-                .is_err(),
-                "a forced upload failure must not draw"
-            );
-            assert!(
-                instance_pixels(
-                    StandaloneGeometry::prepared_upload_for(
-                        &game.client.client_pack,
-                        &game.client.gui,
+                .expect("software Vulkan entity pixels");
+                let uploaded = game.client.standalone_geometry.generation();
+                let instance_pixels = |ranges, requested| {
+                    sunrise_client::gfx::entity_pixel_test::render_instance(
+                        sunrise_client::gfx::entity_pixel_test::PreparedInstanceDraw {
+                            vertices: &vertices,
+                            ranges,
+                            uploaded,
+                            requested,
+                            slot,
+                            instances: std::slice::from_ref(&instance),
+                            per_copy: false,
+                            hdr: true,
+                            atlas_size: [atlas.width, atlas.height],
+                            atlas: &pixels,
+                            view_proj: view,
+                        },
                     )
-                    .1,
-                    uploaded.wrapping_add(1),
-                )
-                .is_err(),
-                "a stale generation must not draw"
-            );
+                };
+                let gpu =
+                    instance_pixels(ranges, uploaded).expect("software Vulkan prepared instance");
+                let mut worst = 0u8;
+                for (cpu, gpu) in cpu.iter().zip(gpu.iter()) {
+                    worst = worst.max(cpu.abs_diff(*gpu));
+                }
+                assert!(worst <= 2, "cpu and instance pixels differed by {worst}");
+                // The HDR mark uses bias 0 on both routes, so it does not land on the
+                // colour pass's biased depth. Coverage is the colour, not a mid alpha.
+                assert!(
+                    cpu.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0)
+                );
+                fail_next_prepared_upload();
+                assert!(
+                    instance_pixels(
+                        StandaloneGeometry::prepared_upload_for(
+                            &game.client.client_pack,
+                            &game.client.gui,
+                        )
+                        .1,
+                        uploaded
+                    )
+                    .is_err(),
+                    "a forced upload failure must not draw"
+                );
+                assert!(
+                    instance_pixels(
+                        StandaloneGeometry::prepared_upload_for(
+                            &game.client.client_pack,
+                            &game.client.gui,
+                        )
+                        .1,
+                        uploaded.wrapping_add(1),
+                    )
+                    .is_err(),
+                    "a stale generation must not draw"
+                );
+            })
         });
     }
 
@@ -4120,157 +4726,223 @@ pub mod tests {
         let _fixture =
             sunrise_client::models::standalone_fixture(vec!["minecraft:block/grass_block".into()]);
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let id = Identifier::parse("minecraft:block/grass_block").unwrap();
-            let model = game.render_assets().model(&id).unwrap();
-            assert_eq!(game.render_assets().model(&id), Ok(model));
-            assert_eq!(
-                game.render_assets()
-                    .model(&Identifier::parse("mymod:block/absent").unwrap()),
-                Err(ModelError::UnknownModel)
-            );
-            let mut surface = draw();
-            surface.pose = Mat4::from_scale_rotation_translation(
-                Vec3::new(2.0, 0.5, 1.5),
-                Quat::from_rotation_y(0.7) * Quat::from_rotation_x(0.3),
-                Vec3::new(8.0, -4.0, 3.0),
-            );
-            surface.light = 0x7030;
-            // Compare the consumer with the existing shared emitter, under the same pose,
-            // tint, atlas and light: handle resolution must not change any vertex bytes.
-            let mut expected = Vec::new();
-            game.baked_model_vertices(
-                [game
-                    .client
-                    .client_pack
-                    .render
-                    .model_catalog
-                    .standalone("minecraft:block/grass_block")
-                    .unwrap()],
-                surface.pose(),
-                |_| surface.light,
-                true,
-                |index| (index >= 0).then_some(0xFF12_3456),
-                &mut expected,
-            );
-            assert!(!expected.is_empty());
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
-            assert_eq!(drawn.model(model, 0xFF12_3456), Ok(()));
-            let bytes = |vertices: &[Vertex]| bytemuck::cast_slice::<_, u8>(vertices).to_vec();
-            assert_eq!(bytes(&surface.vertices), bytes(&expected));
-            assert!(surface.vertices.iter().all(|v| v.light == 0x7030));
-            // An explicitly emissive tinted face and its untinted twin exercise both
-            // branches independently of the vanilla grass model's current contents.
-            let source = game.client.client_pack.render.resolve_model(model).unwrap();
-            let face = &source.faces[0];
-            let sprite = game
-                .client
-                .client_pack
-                .layer_names
-                .get(&face.layer)
-                .and_then(|name| game.client.gui.atlas.sprites.get(name))
-                .copied()
+            game.with_here(|game, lp| {
+                let id = Identifier::parse("minecraft:block/grass_block").unwrap();
+                let model = mod_api::prelude::ServicesClientHost::render_assets(
+                    &crate::game::client_side::ClientAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    },
+                )
+                .model(&id)
                 .unwrap();
-            let mut tinted = face.quad.clone();
-            tinted.tint_index = 0;
-            tinted.light_emission = 12;
-            let mut plain = tinted.clone();
-            plain.tint_index = -1;
-            let mut emitted = Vec::new();
-            crate::game::client_side::minecarts_client::emit_model_faces(
-                [
-                    (
-                        crate::game::client_side::minecarts_client::PreparedModelFace::new(
-                            &tinted, sprite,
-                        ),
-                        0x2030,
-                    ),
-                    (
-                        crate::game::client_side::minecarts_client::PreparedModelFace::new(
-                            &plain, sprite,
-                        ),
-                        0x2030,
-                    ),
-                ],
-                Mat4::IDENTITY,
-                true,
-                |index| (index >= 0).then_some(0x123456),
-                &mut emitted,
-            );
-            assert_eq!(emitted.len(), 8);
-            assert!(emitted.iter().all(|v| v.light == 0xC030));
-            assert!(emitted[..4].iter().all(|v| v.color == 0xFF563412));
-            assert!(emitted[4..].iter().all(|v| v.color == u32::MAX));
-
-            // Same content and emitter on each side; this times CPU work only.
-            let mut scratch = Vec::with_capacity(expected.len());
-            let rounds = 20_000;
-            let start = std::time::Instant::now();
-            for _ in 0..rounds {
-                scratch.clear();
+                assert_eq!(
+                    mod_api::prelude::ServicesClientHost::render_assets(
+                        &crate::game::client_side::ClientAtRef {
+                            g: &*game,
+                            lp: &*lp
+                        }
+                    )
+                    .model(&id),
+                    Ok(model)
+                );
+                assert_eq!(
+                    mod_api::prelude::ServicesClientHost::render_assets(
+                        &crate::game::client_side::ClientAtRef {
+                            g: &*game,
+                            lp: &*lp
+                        }
+                    )
+                    .model(&Identifier::parse("mymod:block/absent").unwrap()),
+                    Err(ModelError::UnknownModel)
+                );
+                let mut surface = draw();
+                surface.pose = Mat4::from_scale_rotation_translation(
+                    Vec3::new(2.0, 0.5, 1.5),
+                    Quat::from_rotation_y(0.7) * Quat::from_rotation_x(0.3),
+                    Vec3::new(8.0, -4.0, 3.0),
+                );
+                surface.light = 0x7030;
+                // Compare the consumer with the existing shared emitter, under the same pose,
+                // tint, atlas and light: handle resolution must not change any vertex bytes.
+                let mut expected = Vec::new();
                 game.baked_model_vertices(
-                    [source],
+                    [game
+                        .client
+                        .client_pack
+                        .render
+                        .model_catalog
+                        .standalone("minecraft:block/grass_block")
+                        .unwrap()],
                     surface.pose(),
                     |_| surface.light,
                     true,
-                    |index| (index >= 0).then_some(0x123456),
-                    &mut scratch,
+                    |index| (index >= 0).then_some(0xFF12_3456),
+                    &mut expected,
                 );
-                std::hint::black_box(&scratch);
-            }
-            let before_time = start.elapsed();
-            let start = std::time::Instant::now();
-            for _ in 0..rounds {
-                surface.vertices.clear();
-                game.native_draw_model(&mut surface, model, 0xFF12_3456)
+                assert!(!expected.is_empty());
+                let mut drawn = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut surface,
+                    lp,
+                };
+                assert_eq!(drawn.model(model, 0xFF12_3456), Ok(()));
+                let bytes = |vertices: &[Vertex]| bytemuck::cast_slice::<_, u8>(vertices).to_vec();
+                assert_eq!(bytes(&surface.vertices), bytes(&expected));
+                assert!(surface.vertices.iter().all(|v| v.light == 0x7030));
+                // An explicitly emissive tinted face and its untinted twin exercise both
+                // branches independently of the vanilla grass model's current contents.
+                let source = game.client.client_pack.render.resolve_model(model).unwrap();
+                let face = &source.faces[0];
+                let sprite = game
+                    .client
+                    .client_pack
+                    .layer_names
+                    .get(&face.layer)
+                    .and_then(|name| game.client.gui.atlas.sprites.get(name))
+                    .copied()
                     .unwrap();
-                std::hint::black_box(&surface.vertices);
-            }
-            eprintln!(
-                "CPU model {rounds} draws: lookup {before_time:?}, prepared {:?}",
-                start.elapsed()
-            );
-            let before = bytes(&surface.vertices);
-            let invalid = mod_api::__private::built::model_ref(
-                game.client.client_pack.render.generation,
-                u32::MAX,
-            );
-            assert_eq!(
-                game.native_draw_model(&mut surface, invalid, 0xFFFF_FFFF),
-                Err(ModelError::UnknownModel)
-            );
-            assert_eq!(bytes(&surface.vertices), before);
+                let mut tinted = face.quad.clone();
+                tinted.tint_index = 0;
+                tinted.light_emission = 12;
+                let mut plain = tinted.clone();
+                plain.tint_index = -1;
+                let mut emitted = Vec::new();
+                crate::game::client_side::minecarts_client::emit_model_faces(
+                    [
+                        (
+                            crate::game::client_side::minecarts_client::PreparedModelFace::new(
+                                &tinted, sprite,
+                            ),
+                            0x2030,
+                        ),
+                        (
+                            crate::game::client_side::minecarts_client::PreparedModelFace::new(
+                                &plain, sprite,
+                            ),
+                            0x2030,
+                        ),
+                    ],
+                    Mat4::IDENTITY,
+                    true,
+                    |index| (index >= 0).then_some(0x123456),
+                    &mut emitted,
+                );
+                assert_eq!(emitted.len(), 8);
+                assert!(emitted.iter().all(|v| v.light == 0xC030));
+                assert!(emitted[..4].iter().all(|v| v.color == 0xFF563412));
+                assert!(emitted[4..].iter().all(|v| v.color == u32::MAX));
 
-            // Even a nested model decode failure must leave the live generations intact.
-            let active_layers = [
-                "minecraft:leash_knot#main",
-                "minecraft:standing_banner#main",
-                "minecraft:standing_banner#flag",
-                "minecraft:chest#main",
-            ]
-            .map(|name| (name, game.bake_layer(name).unwrap()));
-            let bad_root = tempfile::tempdir().unwrap();
-            let path = bad_root.path().join("entity-models.json");
-            for (document, reason) in [
-                ("[]", "top-level JSON object"),
-                ("{}", "no entity model definitions"),
-                (
-                    r#"{"minecraft:chest#main": {"children": {"lid": {
+                // Same content and emitter on each side; this times CPU work only.
+                let mut scratch = Vec::with_capacity(expected.len());
+                let rounds = 20_000;
+                let start = std::time::Instant::now();
+                for _ in 0..rounds {
+                    scratch.clear();
+                    game.baked_model_vertices(
+                        [source],
+                        surface.pose(),
+                        |_| surface.light,
+                        true,
+                        |index| (index >= 0).then_some(0x123456),
+                        &mut scratch,
+                    );
+                    std::hint::black_box(&scratch);
+                }
+                let before_time = start.elapsed();
+                let start = std::time::Instant::now();
+                for _ in 0..rounds {
+                    surface.vertices.clear();
+                    game.native_draw_model(&mut surface, model, 0xFF12_3456)
+                        .unwrap();
+                    std::hint::black_box(&surface.vertices);
+                }
+                eprintln!(
+                    "CPU model {rounds} draws: lookup {before_time:?}, prepared {:?}",
+                    start.elapsed()
+                );
+                let before = bytes(&surface.vertices);
+                let invalid = mod_api::__private::built::model_ref(
+                    game.client.client_pack.render.generation,
+                    u32::MAX,
+                );
+                assert_eq!(
+                    game.native_draw_model(&mut surface, invalid, 0xFFFF_FFFF),
+                    Err(ModelError::UnknownModel)
+                );
+                assert_eq!(bytes(&surface.vertices), before);
+
+                // Even a nested model decode failure must leave the live generations intact.
+                let active_layers = [
+                    "minecraft:leash_knot#main",
+                    "minecraft:standing_banner#main",
+                    "minecraft:standing_banner#flag",
+                    "minecraft:chest#main",
+                ]
+                .map(|name| (name, game.bake_layer(name).unwrap()));
+                let bad_root = tempfile::tempdir().unwrap();
+                let path = bad_root.path().join("entity-models.json");
+                for (document, reason) in [
+                    ("[]", "top-level JSON object"),
+                    ("{}", "no entity model definitions"),
+                    (
+                        r#"{"minecraft:chest#main": {"children": {"lid": {
                         "polygons": [[[0,0,0,0], [1,0,0,1,0], [1,1,0,1,1], [0,1,0,0,1]]]
                     }}}}"#,
-                    "layer minecraft:chest#main: child lid: polygons",
-                ),
-            ] {
-                std::fs::write(&path, document).unwrap();
+                        "layer minecraft:chest#main: child lid: polygons",
+                    ),
+                ] {
+                    std::fs::write(&path, document).unwrap();
+                    let listeners = game.register_client_reload_listeners(
+                        lp,
+                        &game
+                            .capture_candidate_settings(&game.options.resources)
+                            .unwrap(),
+                    );
+                    let error = super::super::packs::stage_pack(
+                        bad_root.path(),
+                        &[],
+                        &[],
+                        &game.mods,
+                        listeners,
+                        &[],
+                        &game.pack.assets,
+                        &game.res,
+                        game.client_res(),
+                        &game.client.client_pack.context,
+                        false,
+                        false,
+                        &super::super::Progress::new(),
+                    )
+                    .err()
+                    .expect("a malformed definition set must fail staging");
+                    let error = error.to_string();
+                    assert!(
+                        error.contains("loading vanilla entity model definitions"),
+                        "{error}"
+                    );
+                    assert!(error.contains(reason), "{error}");
+                    for (name, layer) in &active_layers {
+                        assert_eq!(game.bake_layer(name).as_ref(), Some(layer), "{name}");
+                    }
+                    assert!(game.client.entity_models.leash_knot.is_some());
+                    assert!(game.client.entity_models.banner.is_some());
+                }
+                assert_eq!(
+                    game.native_draw_model(&mut surface, model, 0xFF12_3456),
+                    Ok(())
+                );
+                let before = bytes(&surface.vertices);
+                // Identical texture bytes still produce a new model generation.
+                let old_generation = game.client.client_pack.render.generation;
                 let listeners = game.register_client_reload_listeners(
+                    lp,
                     &game
                         .capture_candidate_settings(&game.options.resources)
                         .unwrap(),
                 );
-                let error = super::super::packs::stage_pack(
-                    bad_root.path(),
+                let staged = super::super::packs::stage_pack(
+                    &game.options.resources,
                     &[],
                     &[],
                     &game.mods,
@@ -4284,61 +4956,28 @@ pub mod tests {
                     false,
                     &super::super::Progress::new(),
                 )
-                .err()
-                .expect("a malformed definition set must fail staging");
-                let error = error.to_string();
-                assert!(
-                    error.contains("loading vanilla entity model definitions"),
-                    "{error}"
+                .unwrap();
+                game.apply_staged_pack(lp, staged).unwrap();
+                assert_ne!(game.client.client_pack.render.generation, old_generation);
+                assert_eq!(
+                    game.native_draw_model(&mut surface, model, 0xFF12_3456),
+                    Err(ModelError::StaleModel)
                 );
-                assert!(error.contains(reason), "{error}");
-                for (name, layer) in &active_layers {
-                    assert_eq!(game.bake_layer(name).as_ref(), Some(layer), "{name}");
-                }
-                assert!(game.client.entity_models.leash_knot.is_some());
-                assert!(game.client.entity_models.banner.is_some());
-            }
-            assert_eq!(
-                game.native_draw_model(&mut surface, model, 0xFF12_3456),
-                Ok(())
-            );
-            let before = bytes(&surface.vertices);
-            // Identical texture bytes still produce a new model generation.
-            let old_generation = game.client.client_pack.render.generation;
-            let listeners = game.register_client_reload_listeners(
-                &game
-                    .capture_candidate_settings(&game.options.resources)
-                    .unwrap(),
-            );
-            let staged = super::super::packs::stage_pack(
-                &game.options.resources,
-                &[],
-                &[],
-                &game.mods,
-                listeners,
-                &[],
-                &game.pack.assets,
-                &game.res,
-                game.client_res(),
-                &game.client.client_pack.context,
-                false,
-                false,
-                &super::super::Progress::new(),
-            )
-            .unwrap();
-            game.apply_staged_pack(staged).unwrap();
-            assert_ne!(game.client.client_pack.render.generation, old_generation);
-            assert_eq!(
-                game.native_draw_model(&mut surface, model, 0xFF12_3456),
-                Err(ModelError::StaleModel)
-            );
-            assert_eq!(bytes(&surface.vertices), before);
-            let fresh = game.render_assets().model(&id).unwrap();
-            assert_ne!(fresh, model);
-            assert_eq!(
-                game.native_draw_model(&mut surface, fresh, 0xFF12_3456),
-                Ok(())
-            );
+                assert_eq!(bytes(&surface.vertices), before);
+                let fresh = mod_api::prelude::ServicesClientHost::render_assets(
+                    &crate::game::client_side::ClientAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    },
+                )
+                .model(&id)
+                .unwrap();
+                assert_ne!(fresh, model);
+                assert_eq!(
+                    game.native_draw_model(&mut surface, fresh, 0xFF12_3456),
+                    Ok(())
+                );
+            })
         });
     }
 
@@ -4362,176 +5001,192 @@ pub mod tests {
         let _fixture =
             sunrise_client::models::standalone_fixture(vec!["minecraft:block/grass_block".into()]);
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let _restore = Restore;
-            let id = Identifier::parse("minecraft:block/grass_block").unwrap();
-            let model = game.render_assets().model(&id).unwrap();
-            let generation = mod_api::__private::game::Fields::fields(&model).generation;
-            sunrise_client::gfx::set_test_prepared_generation(Some(generation));
-            sunrise_client::gfx::cap_prepared_instance_slots(8);
-            let local = Mat4::from_scale_rotation_translation(
-                Vec3::new(0.85, 1.15, 0.7),
-                Quat::from_rotation_y(0.6),
-                Vec3::new(0.12, -0.05, 0.08),
-            );
-            let origin = DVec3::new(8_000_000.5, 70.0, -4_000_000.25);
-            let camera = DVec3::new(8_000_000.0, 70.2, -4_000_000.0);
-            let tint = 0x40FF_3040;
-            let mut cpu_draw = draw();
-            cpu_draw.prepared = false;
-            cpu_draw.light = 0xF0F0;
-            cpu_draw.pose = local;
-            {
-                let mut ctx = GameBlockEntityDrawContext {
-                    game,
-                    surface: &mut cpu_draw,
+            game.with_here(|game, lp| {
+                let _restore = Restore;
+                let id = Identifier::parse("minecraft:block/grass_block").unwrap();
+                let model = mod_api::prelude::ServicesClientHost::render_assets(
+                    &crate::game::client_side::ClientAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    },
+                )
+                .model(&id)
+                .unwrap();
+                let generation = mod_api::__private::game::Fields::fields(&model).generation;
+                sunrise_client::gfx::set_test_prepared_generation(Some(generation));
+                sunrise_client::gfx::cap_prepared_instance_slots(8);
+                let local = Mat4::from_scale_rotation_translation(
+                    Vec3::new(0.85, 1.15, 0.7),
+                    Quat::from_rotation_y(0.6),
+                    Vec3::new(0.12, -0.05, 0.08),
+                );
+                let origin = DVec3::new(8_000_000.5, 70.0, -4_000_000.25);
+                let camera = DVec3::new(8_000_000.0, 70.2, -4_000_000.0);
+                let tint = 0x40FF_3040;
+                let mut cpu_draw = draw();
+                cpu_draw.prepared = false;
+                cpu_draw.light = 0xF0F0;
+                cpu_draw.pose = local;
+                {
+                    let mut ctx = GameBlockEntityDrawContext {
+                        game,
+                        surface: &mut cpu_draw,
+                        lp,
+                    };
+                    ctx.model(model, tint).unwrap();
+                }
+                let mut spun = draw();
+                spun.prepared = true;
+                spun.light = 0xF0F0;
+                spun.pose = local;
+                spun.spin([0.0, 1.0, 0.0], [0.5; 3], 0.0, 0.0);
+                {
+                    let mut ctx = GameBlockEntityDrawContext {
+                        game,
+                        surface: &mut spun,
+                        lp,
+                    };
+                    ctx.model(model, tint).unwrap();
+                }
+                game.client.prepared_model_draws.borrow_mut().clear();
+                game.finish_prepared_draw(&mut spun, origin, camera);
+                let spun_instance = game.client.prepared_model_draws.borrow()[0].instance;
+                assert!(
+                    spun.vertices.is_empty(),
+                    "a spun prepared model stages an instance instead of baking CPU vertices"
+                );
+                let mut kept = draw();
+                kept.prepared = true;
+                kept.light = 0xF0F0;
+                kept.pose = local;
+                {
+                    let mut ctx = GameBlockEntityDrawContext {
+                        game,
+                        surface: &mut kept,
+                        lp,
+                    };
+                    ctx.model(model, tint).unwrap();
+                    ctx.keep();
+                }
+                game.client.prepared_model_draws.borrow_mut().clear();
+                game.finish_prepared_draw(&mut kept, origin, camera);
+                let kept_instance = game.client.prepared_model_draws.borrow()[0].instance;
+                assert!(
+                    kept.vertices.is_empty(),
+                    "a kept prepared model stages an instance instead of baking CPU vertices"
+                );
+                assert_eq!(kept.records.len(), 1, "kept draw retains its record");
+                assert_eq!(
+                    bytemuck::bytes_of(&spun_instance),
+                    bytemuck::bytes_of(&kept_instance),
+                    "zero-angle spin and keep produce the same instance"
+                );
+                let slot = mod_api::__private::game::Fields::fields(&model).slot;
+                let faces = game.client.standalone_geometry.faces(slot).unwrap();
+                let (quads, _) = cpu_draw.vertices.as_chunks::<4>();
+                assert!(
+                    quads
+                        .iter()
+                        .zip(faces)
+                        .any(|(quad, face)| face.tint_index < 0 && quad[0].color >> 24 == 255),
+                    "an untinted face stays opaque"
+                );
+                assert!(
+                    quads
+                        .iter()
+                        .zip(faces)
+                        .any(|(quad, face)| face.tint_index >= 0 && quad[0].color >> 24 == 0x40),
+                    "a tinted face takes the tint alpha"
+                );
+                let shift = (origin - camera).as_vec3();
+                for vertex in &mut cpu_draw.vertices {
+                    vertex.pos = (Vec3::from(vertex.pos) + shift).to_array();
+                }
+                let mut deferred = draw();
+                deferred.prepared = true;
+                deferred.light = 0xF0F0;
+                deferred.pose = local;
+                {
+                    let mut ctx = GameBlockEntityDrawContext {
+                        game,
+                        surface: &mut deferred,
+                        lp,
+                    };
+                    ctx.model(model, tint).unwrap();
+                }
+                game.client.prepared_model_draws.borrow_mut().clear();
+                game.finish_prepared_draw(&mut deferred, origin, camera);
+                let deferred_instance = game.client.prepared_model_draws.borrow()[0].instance;
+                game.client.prepared_model_draws.borrow_mut().clear();
+                let mut batch = crate::world_geometry::WorldGeometry::default();
+                batch.reset(camera.to_array(), Mat4::IDENTITY, [0.0, 0.0]);
+                let copy = ModelInstance::new(
+                    origin.to_array(),
+                    rows(local),
+                    tint,
+                    LightCoords::FULL_BRIGHT,
+                    Overlay::NONE,
+                );
+                {
+                    let mut ctx = GameWorldDrawContext {
+                        game,
+                        surface: &mut batch,
+                        lp,
+                    };
+                    ctx.draw_model_instances(model, &[copy]).unwrap();
+                }
+                let mut entities = Vec::new();
+                game.commit_model_instances(lp, &mut batch, camera, &mut entities);
+                let batch_instance = game.client.prepared_model_draws.borrow()[0].instance;
+                let alpha = 0x40 as f32 / 255.0;
+                assert!((deferred_instance.tint[3] - alpha).abs() < 1e-6);
+                assert!((batch_instance.tint[3] - alpha).abs() < 1e-6);
+                let atlas = &game.client.gui.atlas;
+                let pixels = atlas.pixels();
+                let uploaded = game.client.standalone_geometry.generation();
+                let (vertices, ranges) = StandaloneGeometry::prepared_upload_for(
+                    &game.client.client_pack,
+                    &game.client.gui,
+                );
+                let view = Mat4::from_scale_rotation_translation(
+                    Vec3::new(1.4, 1.4, 0.2),
+                    Quat::IDENTITY,
+                    Vec3::new(-0.55, -0.85, 0.5),
+                );
+                let cpu = entity_pixel_test::render(
+                    &cpu_draw.vertices,
+                    [atlas.width, atlas.height],
+                    &pixels,
+                    view,
+                    true,
+                )
+                .expect("cpu pixels");
+                let gpu = |instance: &sunrise_client::gfx::PreparedModelInstance| {
+                    entity_pixel_test::render_instance(PreparedInstanceDraw {
+                        vertices: &vertices,
+                        ranges: ranges.clone(),
+                        uploaded,
+                        requested: uploaded,
+                        slot,
+                        instances: std::slice::from_ref(instance),
+                        per_copy: false,
+                        hdr: true,
+                        atlas_size: [atlas.width, atlas.height],
+                        atlas: &pixels,
+                        view_proj: view,
+                    })
+                    .expect("instance pixels")
                 };
-                ctx.model(model, tint).unwrap();
-            }
-            let mut spun = draw();
-            spun.prepared = true;
-            spun.light = 0xF0F0;
-            spun.pose = local;
-            spun.spin([0.0, 1.0, 0.0], [0.5; 3], 0.0, 0.0);
-            {
-                let mut ctx = GameBlockEntityDrawContext {
-                    game,
-                    surface: &mut spun,
+                let deferred_pixels = gpu(&deferred_instance);
+                let batch_pixels = gpu(&batch_instance);
+                let worst = |a: &[u8], b: &[u8]| {
+                    a.iter()
+                        .zip(b)
+                        .fold(0u8, |worst, (p, q)| worst.max(p.abs_diff(*q)))
                 };
-                ctx.model(model, tint).unwrap();
-            }
-            game.client.prepared_model_draws.borrow_mut().clear();
-            game.finish_prepared_draw(&mut spun, origin, camera);
-            let spun_instance = game.client.prepared_model_draws.borrow()[0].instance;
-            assert!(
-                spun.vertices.is_empty(),
-                "a spun prepared model stages an instance instead of baking CPU vertices"
-            );
-            let mut kept = draw();
-            kept.prepared = true;
-            kept.light = 0xF0F0;
-            kept.pose = local;
-            {
-                let mut ctx = GameBlockEntityDrawContext {
-                    game,
-                    surface: &mut kept,
-                };
-                ctx.model(model, tint).unwrap();
-                ctx.keep();
-            }
-            game.client.prepared_model_draws.borrow_mut().clear();
-            game.finish_prepared_draw(&mut kept, origin, camera);
-            let kept_instance = game.client.prepared_model_draws.borrow()[0].instance;
-            assert!(
-                kept.vertices.is_empty(),
-                "a kept prepared model stages an instance instead of baking CPU vertices"
-            );
-            assert_eq!(kept.records.len(), 1, "kept draw retains its record");
-            assert_eq!(
-                bytemuck::bytes_of(&spun_instance),
-                bytemuck::bytes_of(&kept_instance),
-                "zero-angle spin and keep produce the same instance"
-            );
-            let slot = mod_api::__private::game::Fields::fields(&model).slot;
-            let faces = game.client.standalone_geometry.faces(slot).unwrap();
-            let (quads, _) = cpu_draw.vertices.as_chunks::<4>();
-            assert!(
-                quads
-                    .iter()
-                    .zip(faces)
-                    .any(|(quad, face)| face.tint_index < 0 && quad[0].color >> 24 == 255),
-                "an untinted face stays opaque"
-            );
-            assert!(
-                quads
-                    .iter()
-                    .zip(faces)
-                    .any(|(quad, face)| face.tint_index >= 0 && quad[0].color >> 24 == 0x40),
-                "a tinted face takes the tint alpha"
-            );
-            let shift = (origin - camera).as_vec3();
-            for vertex in &mut cpu_draw.vertices {
-                vertex.pos = (Vec3::from(vertex.pos) + shift).to_array();
-            }
-            let mut deferred = draw();
-            deferred.prepared = true;
-            deferred.light = 0xF0F0;
-            deferred.pose = local;
-            {
-                let mut ctx = GameBlockEntityDrawContext {
-                    game,
-                    surface: &mut deferred,
-                };
-                ctx.model(model, tint).unwrap();
-            }
-            game.client.prepared_model_draws.borrow_mut().clear();
-            game.finish_prepared_draw(&mut deferred, origin, camera);
-            let deferred_instance = game.client.prepared_model_draws.borrow()[0].instance;
-            game.client.prepared_model_draws.borrow_mut().clear();
-            let mut batch = crate::world_geometry::WorldGeometry::default();
-            batch.reset(camera.to_array(), Mat4::IDENTITY, [0.0, 0.0]);
-            let copy = ModelInstance::new(
-                origin.to_array(),
-                rows(local),
-                tint,
-                LightCoords::FULL_BRIGHT,
-                Overlay::NONE,
-            );
-            {
-                let mut ctx = GameWorldDrawContext {
-                    game,
-                    surface: &mut batch,
-                };
-                ctx.draw_model_instances(model, &[copy]).unwrap();
-            }
-            let mut entities = Vec::new();
-            game.commit_model_instances(&mut batch, camera, &mut entities);
-            let batch_instance = game.client.prepared_model_draws.borrow()[0].instance;
-            let alpha = 0x40 as f32 / 255.0;
-            assert!((deferred_instance.tint[3] - alpha).abs() < 1e-6);
-            assert!((batch_instance.tint[3] - alpha).abs() < 1e-6);
-            let atlas = &game.client.gui.atlas;
-            let pixels = atlas.pixels();
-            let uploaded = game.client.standalone_geometry.generation();
-            let (vertices, ranges) =
-                StandaloneGeometry::prepared_upload_for(&game.client.client_pack, &game.client.gui);
-            let view = Mat4::from_scale_rotation_translation(
-                Vec3::new(1.4, 1.4, 0.2),
-                Quat::IDENTITY,
-                Vec3::new(-0.55, -0.85, 0.5),
-            );
-            let cpu = entity_pixel_test::render(
-                &cpu_draw.vertices,
-                [atlas.width, atlas.height],
-                &pixels,
-                view,
-                true,
-            )
-            .expect("cpu pixels");
-            let gpu = |instance: &sunrise_client::gfx::PreparedModelInstance| {
-                entity_pixel_test::render_instance(PreparedInstanceDraw {
-                    vertices: &vertices,
-                    ranges: ranges.clone(),
-                    uploaded,
-                    requested: uploaded,
-                    slot,
-                    instances: std::slice::from_ref(instance),
-                    per_copy: false,
-                    hdr: true,
-                    atlas_size: [atlas.width, atlas.height],
-                    atlas: &pixels,
-                    view_proj: view,
-                })
-                .expect("instance pixels")
-            };
-            let deferred_pixels = gpu(&deferred_instance);
-            let batch_pixels = gpu(&batch_instance);
-            let worst = |a: &[u8], b: &[u8]| {
-                a.iter()
-                    .zip(b)
-                    .fold(0u8, |worst, (p, q)| worst.max(p.abs_diff(*q)))
-            };
-            assert_eq!(worst(&cpu, &deferred_pixels), 0, "keep and deferred differ");
-            assert_eq!(worst(&cpu, &batch_pixels), 0, "keep and batch differ");
+                assert_eq!(worst(&cpu, &deferred_pixels), 0, "keep and deferred differ");
+                assert_eq!(worst(&cpu, &batch_pixels), 0, "keep and batch differ");
+            })
         });
     }
 
@@ -4549,119 +5204,137 @@ pub mod tests {
         let _fixture =
             sunrise_client::models::standalone_fixture(vec!["minecraft:block/grass_block".into()]);
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let id = Identifier::parse("minecraft:block/grass_block").unwrap();
-            let model = game.render_assets().model(&id).unwrap();
-            let local = Mat4::from_scale_rotation_translation(
-                Vec3::new(0.85, 1.15, 0.7),
-                Quat::from_rotation_y(0.6),
-                Vec3::new(0.12, -0.05, 0.08),
-            );
-            let corner = DVec3::new(8_000_000.0, 70.0, -4_000_001.0);
-            let camera = DVec3::new(8_000_000.3, 70.4, -4_000_003.0);
-            let tint = 0xFF80_C040;
-            let light = LightCoords::new(3, 15).unwrap();
-            let take_spans = |game: &crate::game::ClientGame<'_>| {
-                std::mem::take(&mut *game.client.entity_spans.borrow_mut())
-            };
-            let batch = |game: &mut crate::game::ClientGame<'_>| {
-                let mut draw = crate::world_geometry::WorldGeometry::default();
-                draw.reset(camera.to_array(), Mat4::IDENTITY, [0.0, 0.0]);
-                let copy =
-                    ModelInstance::new(corner.to_array(), rows(local), tint, light, Overlay::NONE);
-                GameWorldDrawContext {
-                    game,
-                    surface: &mut draw,
-                }
-                .draw_model_instances(model, &[copy])
+            game.with_here(|game, lp| {
+                let id = Identifier::parse("minecraft:block/grass_block").unwrap();
+                let model = mod_api::prelude::ServicesClientHost::render_assets(
+                    &crate::game::client_side::ClientAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    },
+                )
+                .model(&id)
                 .unwrap();
-                let mut entities = Vec::new();
-                game.commit_model_instances(&mut draw, camera, &mut entities);
-                (entities, take_spans(game))
-            };
-            take_spans(game);
-            let (plain, plain_spans) = batch(game);
-            assert!(
-                !plain.is_empty() && plain_spans.is_empty(),
-                "no pack, no run"
-            );
-
-            game.client.pack_ids = Some(Default::default());
-            // What `mod_block_entity_geometry` does around a mod's `model()` call.
-            let mut per_copy = draw();
-            per_copy.pose = local;
-            per_copy.light = 0x30F0;
-            game.mark_block_entity(0, 1);
-            GameBlockEntityDrawContext {
-                game,
-                surface: &mut per_copy,
-            }
-            .model(model, tint)
-            .unwrap();
-            game.finish_prepared_draw(&mut per_copy, corner, camera);
-            let shift = (corner - camera).as_vec3();
-            for vertex in &mut per_copy.vertices {
-                vertex.pos = (Vec3::from(vertex.pos) + shift).to_array();
-            }
-            let per_copy_spans = take_spans(game);
-            let (copies, copy_spans) = batch(game);
-            // Independent run-boundary expectations for equal and alternating overlays.
-            for (overlays, expected) in [
-                (vec![], vec![]),
-                (vec![Overlay::NONE; 3], vec![0]),
-                (
-                    vec![Overlay::NONE, Overlay::new(0, true).unwrap(), Overlay::NONE],
-                    vec![0, 1, 2],
-                ),
-            ] {
-                let mut surface = crate::world_geometry::WorldGeometry::default();
-                surface.reset(camera.to_array(), Mat4::IDENTITY, [0.0, 0.0]);
-                let instances: Vec<_> = overlays
-                    .into_iter()
-                    .map(|overlay| {
-                        ModelInstance::new(corner.to_array(), rows(local), tint, light, overlay)
-                    })
-                    .collect();
-                GameWorldDrawContext {
-                    game,
-                    surface: &mut surface,
-                }
-                .draw_model_instances(model, &instances)
-                .unwrap();
-                let mut vertices = Vec::new();
-                game.commit_model_instances(&mut surface, camera, &mut vertices);
-                let spans = take_spans(game);
-                assert_eq!(
-                    spans.iter().map(|s| s.start as usize).collect::<Vec<_>>(),
-                    expected
-                        .into_iter()
-                        .map(|i| i * copies.len())
-                        .collect::<Vec<_>>()
+                let local = Mat4::from_scale_rotation_translation(
+                    Vec3::new(0.85, 1.15, 0.7),
+                    Quat::from_rotation_y(0.6),
+                    Vec3::new(0.12, -0.05, 0.08),
                 );
-                assert!(spans.iter().all(
-                    |s| s.id == 0 && s.stage == sunrise_shaders::render_stage("BLOCK_ENTITIES")
-                ));
-            }
-            game.client.pack_ids = None;
-            let bytes = |v: &[Vertex]| bytemuck::cast_slice::<Vertex, u8>(v).to_vec();
-            assert_eq!(bytes(&copies), bytes(&per_copy.vertices), "route vertices");
-            assert_eq!(bytes(&copies), bytes(&plain), "the pack changed the bake");
-            let pixels = |vertices: &[Vertex], spans: &[_]| {
-                entity_pixel_test::render_pack(vertices, spans).expect("software Vulkan pack")
-            };
-            let reference = pixels(&per_copy.vertices, &per_copy_spans);
-            let painted: Vec<_> = reference.iter().filter(|p| p[..3] != [0; 3]).collect();
-            assert!(
-                painted.len() > 20,
-                "the probe pack drew {} pixels",
-                painted.len()
-            );
-            assert!(
-                painted.iter().all(|p| **p == PACK_COLOURS[1]),
-                "gbuffers_block"
-            );
-            let batch = pixels(&copies, &copy_spans);
-            let differing = batch.iter().zip(&reference).filter(|(a, b)| a != b).count();
-            assert_eq!(differing, 0, "batch pixels differ from per-copy ones");
+                let corner = DVec3::new(8_000_000.0, 70.0, -4_000_001.0);
+                let camera = DVec3::new(8_000_000.3, 70.4, -4_000_003.0);
+                let tint = 0xFF80_C040;
+                let light = LightCoords::new(3, 15).unwrap();
+                let take_spans = |game: &crate::game::ClientGame<'_>| {
+                    std::mem::take(&mut *game.client.entity_spans.borrow_mut())
+                };
+                let batch = |game: &mut crate::game::ClientGame<'_>| {
+                    let mut draw = crate::world_geometry::WorldGeometry::default();
+                    draw.reset(camera.to_array(), Mat4::IDENTITY, [0.0, 0.0]);
+                    let copy = ModelInstance::new(
+                        corner.to_array(),
+                        rows(local),
+                        tint,
+                        light,
+                        Overlay::NONE,
+                    );
+                    GameWorldDrawContext {
+                        game,
+                        surface: &mut draw,
+                        lp,
+                    }
+                    .draw_model_instances(model, &[copy])
+                    .unwrap();
+                    let mut entities = Vec::new();
+                    game.commit_model_instances(lp, &mut draw, camera, &mut entities);
+                    (entities, take_spans(game))
+                };
+                take_spans(game);
+                let (plain, plain_spans) = batch(game);
+                assert!(
+                    !plain.is_empty() && plain_spans.is_empty(),
+                    "no pack, no run"
+                );
+
+                game.client.pack_ids = Some(Default::default());
+                // What `mod_block_entity_geometry` does around a mod's `model()` call.
+                let mut per_copy = draw();
+                per_copy.pose = local;
+                per_copy.light = 0x30F0;
+                game.mark_block_entity(0, 1);
+                GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut per_copy,
+                    lp,
+                }
+                .model(model, tint)
+                .unwrap();
+                game.finish_prepared_draw(&mut per_copy, corner, camera);
+                let shift = (corner - camera).as_vec3();
+                for vertex in &mut per_copy.vertices {
+                    vertex.pos = (Vec3::from(vertex.pos) + shift).to_array();
+                }
+                let per_copy_spans = take_spans(game);
+                let (copies, copy_spans) = batch(game);
+                // Independent run-boundary expectations for equal and alternating overlays.
+                for (overlays, expected) in [
+                    (vec![], vec![]),
+                    (vec![Overlay::NONE; 3], vec![0]),
+                    (
+                        vec![Overlay::NONE, Overlay::new(0, true).unwrap(), Overlay::NONE],
+                        vec![0, 1, 2],
+                    ),
+                ] {
+                    let mut surface = crate::world_geometry::WorldGeometry::default();
+                    surface.reset(camera.to_array(), Mat4::IDENTITY, [0.0, 0.0]);
+                    let instances: Vec<_> = overlays
+                        .into_iter()
+                        .map(|overlay| {
+                            ModelInstance::new(corner.to_array(), rows(local), tint, light, overlay)
+                        })
+                        .collect();
+                    GameWorldDrawContext {
+                        game,
+                        surface: &mut surface,
+                        lp,
+                    }
+                    .draw_model_instances(model, &instances)
+                    .unwrap();
+                    let mut vertices = Vec::new();
+                    game.commit_model_instances(lp, &mut surface, camera, &mut vertices);
+                    let spans = take_spans(game);
+                    assert_eq!(
+                        spans.iter().map(|s| s.start as usize).collect::<Vec<_>>(),
+                        expected
+                            .into_iter()
+                            .map(|i| i * copies.len())
+                            .collect::<Vec<_>>()
+                    );
+                    assert!(
+                        spans.iter().all(|s| s.id == 0
+                            && s.stage == sunrise_shaders::render_stage("BLOCK_ENTITIES"))
+                    );
+                }
+                game.client.pack_ids = None;
+                let bytes = |v: &[Vertex]| bytemuck::cast_slice::<Vertex, u8>(v).to_vec();
+                assert_eq!(bytes(&copies), bytes(&per_copy.vertices), "route vertices");
+                assert_eq!(bytes(&copies), bytes(&plain), "the pack changed the bake");
+                let pixels = |vertices: &[Vertex], spans: &[_]| {
+                    entity_pixel_test::render_pack(vertices, spans).expect("software Vulkan pack")
+                };
+                let reference = pixels(&per_copy.vertices, &per_copy_spans);
+                let painted: Vec<_> = reference.iter().filter(|p| p[..3] != [0; 3]).collect();
+                assert!(
+                    painted.len() > 20,
+                    "the probe pack drew {} pixels",
+                    painted.len()
+                );
+                assert!(
+                    painted.iter().all(|p| **p == PACK_COLOURS[1]),
+                    "gbuffers_block"
+                );
+                let batch = pixels(&copies, &copy_spans);
+                let differing = batch.iter().zip(&reference).filter(|(a, b)| a != b).count();
+                assert_eq!(differing, 0, "batch pixels differ from per-copy ones");
+            })
         });
     }
 
@@ -4739,123 +5412,137 @@ pub mod tests {
         use sunrise_gameplay_common::game::api_values::TryIntoEngine as _;
 
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let mut surface = draw();
-            assert!(!game.native_draw_block(&mut surface, BlockStateId(u32::MAX)));
-            assert!(surface.vertices.is_empty());
-
-            let log_key = game.block_key("minecraft:oak_log").expect("oak_log key");
-            let states = game.block_states();
-            let log_x = BlockState::of(&states, log_key, &[StateConstraint::new("axis", "x")])
-                .expect("oak_log[axis=x]");
-            let log_y = BlockState::of(&states, log_key, &[StateConstraint::new("axis", "y")])
-                .expect("oak_log[axis=y]");
-            let log_x_id = log_x.try_into_engine(&()).expect("engine id for axis=x");
-            let log_y_id = log_y.try_into_engine(&()).expect("engine id for axis=y");
-
-            let invalid_ordinal = mod_api::__private::block_state_from_ordinal(log_key, u16::MAX);
-            let unknown_block = mod_api::__private::block_state_from_ordinal(
-                mod_api::__private::parts_installation::block_key(u32::MAX),
-                0,
-            );
-            {
-                let mut drawn = GameBlockEntityDrawContext {
-                    game,
-                    surface: &mut surface,
-                };
-                assert!(!drawn.block(invalid_ordinal));
-                assert!(!drawn.block(unknown_block));
-            }
-            assert!(surface.vertices.is_empty());
-
-            let bytes = |vertices: &[Vertex]| bytemuck::cast_slice::<_, u8>(vertices).to_vec();
-            let top_sprite = game.client.gui.atlas.sprites["block/oak_log_top"];
-            let side_sprite = game.client.gui.atlas.sprites["block/oak_log"];
-            let face_in_sprite = |quad: &[Vertex], rect: Rect| {
-                quad.iter().all(|v| {
-                    (rect.u0..=rect.u1).contains(&v.uv[0]) && (rect.v0..=rect.v1).contains(&v.uv[1])
-                })
-            };
-
-            let render = |game: &crate::game::ClientGame<'_>, state: BlockState| {
+            game.with_here(|game, lp| {
                 let mut surface = draw();
-                surface.light = 0x7030;
+                assert!(!game.native_draw_block(&mut surface, BlockStateId(u32::MAX)));
+                assert!(surface.vertices.is_empty());
+
+                let log_key = game.block_key("minecraft:oak_log").expect("oak_log key");
+                let view = &crate::game::client_side::ClientAtRef {
+                    g: &*game,
+                    lp: &*lp,
+                };
+                let states = view.block_states();
+                let log_x = BlockState::of(&states, log_key, &[StateConstraint::new("axis", "x")])
+                    .expect("oak_log[axis=x]");
+                let log_y = BlockState::of(&states, log_key, &[StateConstraint::new("axis", "y")])
+                    .expect("oak_log[axis=y]");
+                let log_x_id = log_x.try_into_engine(&()).expect("engine id for axis=x");
+                let log_y_id = log_y.try_into_engine(&()).expect("engine id for axis=y");
+
+                let invalid_ordinal =
+                    mod_api::__private::block_state_from_ordinal(log_key, u16::MAX);
+                let unknown_block = mod_api::__private::block_state_from_ordinal(
+                    mod_api::__private::parts_installation::block_key(u32::MAX),
+                    0,
+                );
                 {
                     let mut drawn = GameBlockEntityDrawContext {
                         game,
                         surface: &mut surface,
+                        lp,
                     };
-                    assert!(drawn.block(state));
+                    assert!(!drawn.block(invalid_ordinal));
+                    assert!(!drawn.block(unknown_block));
                 }
-                surface
-            };
+                assert!(surface.vertices.is_empty());
 
-            // Sprites were bound when the generation was built, not on the first block draw.
-            game.client.gui.atlas.sprites.remove("block/oak_log_top");
-            let drawn_y = render(game, log_y);
-            game.client
-                .gui
-                .atlas
-                .sprites
-                .insert("block/oak_log_top".into(), top_sprite);
-            let drawn_x = render(game, log_x);
+                let bytes = |vertices: &[Vertex]| bytemuck::cast_slice::<_, u8>(vertices).to_vec();
+                let top_sprite = game.client.gui.atlas.sprites["block/oak_log_top"];
+                let side_sprite = game.client.gui.atlas.sprites["block/oak_log"];
+                let face_in_sprite = |quad: &[Vertex], rect: Rect| {
+                    quad.iter().all(|v| {
+                        (rect.u0..=rect.u1).contains(&v.uv[0])
+                            && (rect.v0..=rect.v1).contains(&v.uv[1])
+                    })
+                };
 
-            let air_key = game.block_key("minecraft:air").unwrap();
-            let air = BlockState::of(&game.block_states(), air_key, &[]).unwrap();
-            assert!(
-                render(game, air).vertices.is_empty(),
-                "valid empty states draw nothing"
-            );
-            assert_eq!(drawn_y.vertices.len(), 24, "upright oak_log has 6 faces");
-            assert_eq!(drawn_x.vertices.len(), 24, "horizontal oak_log has 6 faces");
-            assert!(drawn_y.vertices.iter().all(|v| v.light == 0x7030));
-            assert!(drawn_x.vertices.iter().all(|v| v.light == 0x7030));
+                let render = |game: &crate::game::ClientGame<'_>, state: BlockState| {
+                    let mut surface = draw();
+                    surface.light = 0x7030;
+                    {
+                        let mut drawn = GameBlockEntityDrawContext {
+                            game,
+                            surface: &mut surface,
+                            lp,
+                        };
+                        assert!(drawn.block(state));
+                    }
+                    surface
+                };
 
-            let y_top = drawn_y
-                .vertices
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .find(|q| q.iter().all(|v| v.pos[1] == 1.0))
-                .expect("top face on axis=y");
-            let y_east = drawn_y
-                .vertices
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .find(|q| q.iter().all(|v| v.pos[0] == 11.0))
-                .expect("east face on axis=y");
-            assert!(face_in_sprite(y_top, top_sprite));
-            assert!(face_in_sprite(y_east, side_sprite));
+                // Sprites were bound when the generation was built, not on the first block draw.
+                game.client.gui.atlas.sprites.remove("block/oak_log_top");
+                let drawn_y = render(game, log_y);
+                game.client
+                    .gui
+                    .atlas
+                    .sprites
+                    .insert("block/oak_log_top".into(), top_sprite);
+                let drawn_x = render(game, log_x);
 
-            let x_top = drawn_x
-                .vertices
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .find(|q| q.iter().all(|v| v.pos[1] == 1.0))
-                .expect("top face on axis=x");
-            let x_east = drawn_x
-                .vertices
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .find(|q| q.iter().all(|v| v.pos[0] == 11.0))
-                .expect("east face on axis=x");
-            assert!(face_in_sprite(x_top, side_sprite));
-            assert!(face_in_sprite(x_east, top_sprite));
-
-            for (state_id, drawn) in [(log_y_id, &drawn_y), (log_x_id, &drawn_x)] {
-                let mut expected = Vec::new();
-                game.block_model_vertices(
-                    state_id,
-                    sunrise_gameplay_common::game::CommonGame::BLOCK_MODEL_SEED,
-                    drawn.pose(),
-                    drawn.element_ambient(),
-                    true,
-                    &mut expected,
+                let air_key = game.block_key("minecraft:air").unwrap();
+                let view = &crate::game::client_side::ClientAtRef {
+                    g: &*game,
+                    lp: &*lp,
+                };
+                let air = BlockState::of(&view.block_states(), air_key, &[]).unwrap();
+                assert!(
+                    render(game, air).vertices.is_empty(),
+                    "valid empty states draw nothing"
                 );
-                assert_eq!(bytes(&drawn.vertices), bytes(&expected));
-            }
+                assert_eq!(drawn_y.vertices.len(), 24, "upright oak_log has 6 faces");
+                assert_eq!(drawn_x.vertices.len(), 24, "horizontal oak_log has 6 faces");
+                assert!(drawn_y.vertices.iter().all(|v| v.light == 0x7030));
+                assert!(drawn_x.vertices.iter().all(|v| v.light == 0x7030));
+
+                let y_top = drawn_y
+                    .vertices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .find(|q| q.iter().all(|v| v.pos[1] == 1.0))
+                    .expect("top face on axis=y");
+                let y_east = drawn_y
+                    .vertices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .find(|q| q.iter().all(|v| v.pos[0] == 11.0))
+                    .expect("east face on axis=y");
+                assert!(face_in_sprite(y_top, top_sprite));
+                assert!(face_in_sprite(y_east, side_sprite));
+
+                let x_top = drawn_x
+                    .vertices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .find(|q| q.iter().all(|v| v.pos[1] == 1.0))
+                    .expect("top face on axis=x");
+                let x_east = drawn_x
+                    .vertices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .find(|q| q.iter().all(|v| v.pos[0] == 11.0))
+                    .expect("east face on axis=x");
+                assert!(face_in_sprite(x_top, side_sprite));
+                assert!(face_in_sprite(x_east, top_sprite));
+
+                for (state_id, drawn) in [(log_y_id, &drawn_y), (log_x_id, &drawn_x)] {
+                    let mut expected = Vec::new();
+                    game.block_model_vertices(
+                        state_id,
+                        sunrise_gameplay_common::game::CommonGame::BLOCK_MODEL_SEED,
+                        drawn.pose(),
+                        drawn.element_ambient(),
+                        true,
+                        &mut expected,
+                    );
+                    assert_eq!(bytes(&drawn.vertices), bytes(&expected));
+                }
+            })
         });
     }
 
@@ -4871,108 +5558,114 @@ pub mod tests {
         use mod_api::BlockEntityDrawContext;
 
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            // The server fixture only measures fonts; this test needs drawable glyphs.
-            game.client.gui.atlas = sunrise_client::hud::HudAtlas::build(
-                &sunrise_assets::resource_source::ResourceSource::directory(
-                    game.options.resources.to_path_buf(),
-                ),
-            )
-            .unwrap();
-            let plain = mod_api::Text::literal("AÁ");
-            let mut style = mod_api::text::TextStyle::default();
-            style.bold = Some(true);
-            let bold = mod_api::Text::literal("A").with_style(style);
-            let mut surface = draw();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
-            assert_eq!(drawn.text_width(&mod_api::Text::literal("A")), 6.0);
-            assert_eq!(drawn.text_width(&plain), 12.0);
-            // Font.width: bold adds a pixel a glyph.
-            assert_eq!(drawn.text_width(&bold), 7.0);
-            let mut deep = mod_api::Text::literal("A");
-            for _ in 0..mod_api::text::MAX_TEXT_DEPTH {
-                deep = mod_api::Text::literal("").append(deep);
-            }
-            assert_eq!(drawn.text_width(&deep), 6.0);
-            assert_eq!(
-                drawn.text(&plain, [0.0, 0.0], 0xFF0000, false, None),
-                Ok(12.0)
-            );
-            assert_eq!(surface.vertices.len(), 8, "a quad per glyph");
-            // Vanilla's bitmap providers: A is 8x8 with ascent 7; Á is 9x12 with ascent 10.
-            // GlyphBitmap places the top at 7 - ascent; BakedSheetGlyph adds the pen's position.
-            let mut at: Vec<[f32; 3]> = surface.vertices.iter().map(|v| v.pos).collect();
-            at.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            assert_eq!(
-                at,
-                [
-                    [10.0, 0.0, 0.0],
-                    [10.0, 8.0, 0.0],
-                    [16.0, -3.0, 0.0],
-                    [16.0, 9.0, 0.0],
-                    [18.0, 0.0, 0.0],
-                    [18.0, 8.0, 0.0],
-                    [25.0, -3.0, 0.0],
-                    [25.0, 9.0, 0.0],
-                ]
-            );
-            // Red, as a vertex colour stores it (ABGR), opaque.
-            assert!(surface.vertices.iter().all(|v| v.color == 0xFF00_00FF));
-            assert!(surface.vertices.iter().all(|v| v.light == 0xF0F0));
-
-            // Bold: each glyph again a pixel to the right (Font's bold offset).
-            surface.vertices.clear();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
-            assert_eq!(drawn.text(&bold, [0.0, 0.0], 0xFFFFFF, true, None), Ok(7.0));
-            assert_eq!(surface.vertices.len(), 8, "the glyph twice");
-            assert!(surface.vertices.iter().all(|v| v.light == 240 | 240 << 8));
-
-            // Deep component trees (> 512 nodes) match vanilla Font.width / Font.drawInBatch.
-            surface.vertices.clear();
-            let mut deep = mod_api::Text::literal("A");
-            for _ in 0..600 {
-                deep = mod_api::Text::literal("").append(deep);
-            }
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
-            assert_eq!(drawn.text_width(&deep), 6.0);
-            assert_eq!(drawn.text(&deep, [0.0, 0.0], 0xFFFFFF, true, None), Ok(6.0));
-            assert_eq!(surface.vertices.len(), 4);
-
-            // A black outline: eight rings behind, then the text a hair in front of them.
-            surface.vertices.clear();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
-            drawn
-                .text(
-                    &mod_api::Text::literal("A"),
-                    [0.0, 0.0],
-                    0xFFFFFF,
-                    true,
-                    Some(0),
+            game.with_here(|game, lp| {
+                // The server fixture only measures fonts; this test needs drawable glyphs.
+                game.client.gui.atlas = sunrise_client::hud::HudAtlas::build(
+                    &sunrise_assets::resource_source::ResourceSource::directory(
+                        game.options.resources.to_path_buf(),
+                    ),
                 )
                 .unwrap();
-            assert_eq!(surface.vertices.len(), 9 * 4);
-            let (rings, front) = surface.vertices.split_at(8 * 4);
-            assert!(
-                rings
-                    .iter()
-                    .all(|v| v.color == 0xFF00_0000 && v.pos[2] == 0.0)
-            );
-            assert!(
-                front
-                    .iter()
-                    .all(|v| v.color == u32::MAX && v.pos[2] == TEXT_OVER_OUTLINE)
-            );
+                let plain = mod_api::Text::literal("AÁ");
+                let mut style = mod_api::text::TextStyle::default();
+                style.bold = Some(true);
+                let bold = mod_api::Text::literal("A").with_style(style);
+                let mut surface = draw();
+                let mut drawn = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut surface,
+                    lp,
+                };
+                assert_eq!(drawn.text_width(&mod_api::Text::literal("A")), 6.0);
+                assert_eq!(drawn.text_width(&plain), 12.0);
+                // Font.width: bold adds a pixel a glyph.
+                assert_eq!(drawn.text_width(&bold), 7.0);
+                let mut deep = mod_api::Text::literal("A");
+                for _ in 0..mod_api::text::MAX_TEXT_DEPTH {
+                    deep = mod_api::Text::literal("").append(deep);
+                }
+                assert_eq!(drawn.text_width(&deep), 6.0);
+                assert_eq!(
+                    drawn.text(&plain, [0.0, 0.0], 0xFF0000, false, None),
+                    Ok(12.0)
+                );
+                assert_eq!(surface.vertices.len(), 8, "a quad per glyph");
+                // Vanilla's bitmap providers: A is 8x8 with ascent 7; Á is 9x12 with ascent 10.
+                // GlyphBitmap places the top at 7 - ascent; BakedSheetGlyph adds the pen's position.
+                let mut at: Vec<[f32; 3]> = surface.vertices.iter().map(|v| v.pos).collect();
+                at.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                assert_eq!(
+                    at,
+                    [
+                        [10.0, 0.0, 0.0],
+                        [10.0, 8.0, 0.0],
+                        [16.0, -3.0, 0.0],
+                        [16.0, 9.0, 0.0],
+                        [18.0, 0.0, 0.0],
+                        [18.0, 8.0, 0.0],
+                        [25.0, -3.0, 0.0],
+                        [25.0, 9.0, 0.0],
+                    ]
+                );
+                // Red, as a vertex colour stores it (ABGR), opaque.
+                assert!(surface.vertices.iter().all(|v| v.color == 0xFF00_00FF));
+                assert!(surface.vertices.iter().all(|v| v.light == 0xF0F0));
+
+                // Bold: each glyph again a pixel to the right (Font's bold offset).
+                surface.vertices.clear();
+                let mut drawn = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut surface,
+                    lp,
+                };
+                assert_eq!(drawn.text(&bold, [0.0, 0.0], 0xFFFFFF, true, None), Ok(7.0));
+                assert_eq!(surface.vertices.len(), 8, "the glyph twice");
+                assert!(surface.vertices.iter().all(|v| v.light == 240 | 240 << 8));
+
+                // Deep component trees (> 512 nodes) match vanilla Font.width / Font.drawInBatch.
+                surface.vertices.clear();
+                let mut deep = mod_api::Text::literal("A");
+                for _ in 0..600 {
+                    deep = mod_api::Text::literal("").append(deep);
+                }
+                let mut drawn = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut surface,
+                    lp,
+                };
+                assert_eq!(drawn.text_width(&deep), 6.0);
+                assert_eq!(drawn.text(&deep, [0.0, 0.0], 0xFFFFFF, true, None), Ok(6.0));
+                assert_eq!(surface.vertices.len(), 4);
+
+                // A black outline: eight rings behind, then the text a hair in front of them.
+                surface.vertices.clear();
+                let mut drawn = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut surface,
+                    lp,
+                };
+                drawn
+                    .text(
+                        &mod_api::Text::literal("A"),
+                        [0.0, 0.0],
+                        0xFFFFFF,
+                        true,
+                        Some(0),
+                    )
+                    .unwrap();
+                assert_eq!(surface.vertices.len(), 9 * 4);
+                let (rings, front) = surface.vertices.split_at(8 * 4);
+                assert!(
+                    rings
+                        .iter()
+                        .all(|v| v.color == 0xFF00_0000 && v.pos[2] == 0.0)
+                );
+                assert!(
+                    front
+                        .iter()
+                        .all(|v| v.color == u32::MAX && v.pos[2] == TEXT_OVER_OUTLINE)
+                );
+            })
         });
     }
 
@@ -4984,25 +5677,28 @@ pub mod tests {
         use mod_api::BlockEntityDrawContext;
         use sunrise_assets::resource_source::{Resource, ResourceSource};
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let source = ResourceSource::indexed(std::collections::BTreeMap::from([(
-                "assets/minecraft/font/default.json".into(),
-                Resource::bytes(
-                    br#"{"providers":[{"type":"space","advances":{"X":2.25}}]}"#.to_vec(),
-                ),
-            )]));
-            game.client.gui.atlas.font = sunrise_client::font::Font::metrics(&source);
-            let mut surface = draw();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
-            let text = mod_api::Text::literal("XX");
-            assert_eq!(drawn.text_width(&text), 5.0);
-            assert_eq!(drawn.text(&text, [0.0; 2], 0xFFFFFF, false, None), Ok(5.0));
-            assert_eq!(
-                drawn.text(&text, [0.0; 2], 0xFFFFFF, true, Some(0)),
-                Ok(5.0)
-            );
+            game.with_here(|game, lp| {
+                let source = ResourceSource::indexed(std::collections::BTreeMap::from([(
+                    "assets/minecraft/font/default.json".into(),
+                    Resource::bytes(
+                        br#"{"providers":[{"type":"space","advances":{"X":2.25}}]}"#.to_vec(),
+                    ),
+                )]));
+                game.client.gui.atlas.font = sunrise_client::font::Font::metrics(&source);
+                let mut surface = draw();
+                let mut drawn = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut surface,
+                    lp,
+                };
+                let text = mod_api::Text::literal("XX");
+                assert_eq!(drawn.text_width(&text), 5.0);
+                assert_eq!(drawn.text(&text, [0.0; 2], 0xFFFFFF, false, None), Ok(5.0));
+                assert_eq!(
+                    drawn.text(&text, [0.0; 2], 0xFFFFFF, true, Some(0)),
+                    Ok(5.0)
+                );
+            })
         });
     }
 
@@ -5013,48 +5709,57 @@ pub mod tests {
         use std::time::Duration;
         use sunrise_protocol::packets::play;
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            game.clock = sunrise_sim::clock::FixedStep::client();
-            game.client.texture_ticks = 0;
-            // Run just the fixture's visual work, then the real frame's phase sampling.
-            let frame = |game: &mut crate::game::ClientGame<'_>, ms, target, pause| {
-                let steps = game.clock.advance(Duration::from_millis(ms), target);
-                if !game.clock.paused() {
-                    for _ in 0..steps {
-                        let running = game.clock.world_runs();
-                        game.tick_frame_visuals(running);
+            game.with_here(|game, lp| {
+                game.clock = sunrise_sim::clock::FixedStep::client();
+                game.client.texture_ticks = 0;
+                // Run just the fixture's visual work, then the real frame's phase sampling.
+                let frame = |game: &mut crate::game::ClientGame<'_>,
+                             lp: &mut crate::game::ClientTurn,
+                             ms,
+                             target,
+                             pause| {
+                    let steps = game.clock.advance(Duration::from_millis(ms), target);
+                    if !game.clock.paused() {
+                        for _ in 0..steps {
+                            let running = game.clock.world_runs();
+                            game.tick_frame_visuals(running);
+                        }
                     }
-                }
-                game.client_tick_steps(0, None).unwrap();
-                game.clock.end_frame(pause);
-            };
-            frame(game, 75, 50.0, true);
-            assert_eq!(game.animation_time(), 1.5);
-            frame(game, 25, 50.0, false);
-            assert_eq!(game.animation_time(), 1.5);
-            game.clock.set_frozen(true);
-            frame(game, 25, 50.0, false);
-            assert_eq!(game.animation_time(), 1.5);
-            game.world.game_time = 40;
-            game.handle_packet(play::Clientbound::SetTime(play::SetTime {
-                game_time: 0,
-                clocks: vec![],
-            }))
-            .unwrap();
-            assert_eq!(game.world.game_time, 0);
-            assert_eq!(game.animation_time(), 1.5);
+                    game.client_tick_steps(lp, 0, None).unwrap();
+                    game.clock.end_frame(pause);
+                };
+                frame(game, lp, 75, 50.0, true);
+                assert_eq!(game.animation_time(), 1.5);
+                frame(game, lp, 25, 50.0, false);
+                assert_eq!(game.animation_time(), 1.5);
+                game.clock.set_frozen(true);
+                frame(game, lp, 25, 50.0, false);
+                assert_eq!(game.animation_time(), 1.5);
+                game.level_data.game_time = 40;
+                game.handle_packet(
+                    lp,
+                    play::Clientbound::SetTime(play::SetTime {
+                        game_time: 0,
+                        clocks: vec![],
+                    }),
+                )
+                .unwrap();
+                assert_eq!(game.level_data.game_time, 0);
+                assert_eq!(game.animation_time(), 1.5);
 
-            assert!(game.clock.start_step(1));
-            frame(game, 50, 50.0, false);
-            assert_eq!(game.animation_time(), 2.5);
+                assert!(game.clock.start_step(1));
+                frame(game, lp, 50, 50.0, false);
+                assert_eq!(game.animation_time(), 2.5);
 
-            game.clock.set_frozen(false);
-            frame(game, 50, 50.0, false);
-            assert_eq!(game.client.texture_ticks, 3);
-            assert_eq!(game.animation_time(), 2.5);
-            frame(game, 25, 100.0, false);
-            assert_eq!(game.animation_time(), 2.75);
-            frame(game, 75, 100.0, false);
-            assert_eq!(game.animation_time(), 3.5);
+                game.clock.set_frozen(false);
+                frame(game, lp, 50, 50.0, false);
+                assert_eq!(game.client.texture_ticks, 3);
+                assert_eq!(game.animation_time(), 2.5);
+                frame(game, lp, 25, 100.0, false);
+                assert_eq!(game.animation_time(), 2.75);
+                frame(game, lp, 75, 100.0, false);
+                assert_eq!(game.animation_time(), 3.5);
+            })
         });
     }
 
@@ -5089,39 +5794,44 @@ pub mod tests {
         use mod_api::BlockEntityDrawContext;
 
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            // A server-side game holds only the font, so the sprite is given its place.
-            game.client
-                .gui
-                .atlas
-                .sprites
-                .insert("mymod:block/casing".into(), sprite());
-            let casing = sprite();
-            let mut surface = draw();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
-            let mut faces = [None; 6];
-            // Up, the casing's top-left quarter.
-            faces[1] =
-                Some(mod_api::CubeFace::new("mymod:block/casing").with_uv([0.0, 0.0, 8.0, 8.0]));
-            assert!(drawn.cube([0.0; 3], [16.0; 3], faces, 0xFFFFFF));
-            assert_eq!(surface.vertices.len(), 4, "one face");
-            let (mid_u, mid_v) = ((casing.u0 + casing.u1) / 2.0, (casing.v0 + casing.v1) / 2.0);
-            for v in &surface.vertices {
-                assert_eq!(v.pos[1], 1.0, "a 16-texel box's top, in blocks");
-                assert!((casing.u0..=mid_u).contains(&v.uv[0]), "{:?}", v.uv);
-                assert!((casing.v0..=mid_v).contains(&v.uv[1]), "{:?}", v.uv);
-            }
+            game.with_here(|game, lp| {
+                // A server-side game holds only the font, so the sprite is given its place.
+                game.client
+                    .gui
+                    .atlas
+                    .sprites
+                    .insert("mymod:block/casing".into(), sprite());
+                let casing = sprite();
+                let mut surface = draw();
+                let mut drawn = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut surface,
+                    lp,
+                };
+                let mut faces = [None; 6];
+                // Up, the casing's top-left quarter.
+                faces[1] = Some(
+                    mod_api::CubeFace::new("mymod:block/casing").with_uv([0.0, 0.0, 8.0, 8.0]),
+                );
+                assert!(drawn.cube([0.0; 3], [16.0; 3], faces, 0xFFFFFF));
+                assert_eq!(surface.vertices.len(), 4, "one face");
+                let (mid_u, mid_v) = ((casing.u0 + casing.u1) / 2.0, (casing.v0 + casing.v1) / 2.0);
+                for v in &surface.vertices {
+                    assert_eq!(v.pos[1], 1.0, "a 16-texel box's top, in blocks");
+                    assert!((casing.u0..=mid_u).contains(&v.uv[0]), "{:?}", v.uv);
+                    assert!((casing.v0..=mid_v).contains(&v.uv[1]), "{:?}", v.uv);
+                }
 
-            let mut surface = draw();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
-            faces[0] = Some(mod_api::CubeFace::new("mymod:block/missing"));
-            assert!(!drawn.cube([0.0; 3], [16.0; 3], faces, 0xFFFFFF));
-            assert_eq!(surface.vertices.len(), 4, "the casing face alone");
+                let mut surface = draw();
+                let mut drawn = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut surface,
+                    lp,
+                };
+                faces[0] = Some(mod_api::CubeFace::new("mymod:block/missing"));
+                assert!(!drawn.cube([0.0; 3], [16.0; 3], faces, 0xFFFFFF));
+                assert_eq!(surface.vertices.len(), 4, "the casing face alone");
+            })
         });
     }
 
@@ -5143,6 +5853,180 @@ pub mod tests {
         d.scale([2.0, 2.0, 2.0]);
         let p = d.pose().transform_point3(Vec3::ONE);
         assert_eq!(p, Vec3::new(12.0, 4.0, 2.0));
+    }
+
+    #[cfg(test)]
+    /// #6414: `draw_model_part` shades by its posed polygon normal rather than winding.
+    #[test]
+    fn a_model_part_shades_by_its_polygons_normal() {
+        use mod_api::{CubeListBuilder, LayerDefinition, MeshDefinition, PartPose};
+        use sunrise_core::geometry::Direction as Face;
+        let tint = 0xFF_FFFF;
+        let model = |x_rot: f32, normal: Option<[f32; 3]>| {
+            let mut mesh = MeshDefinition::new();
+            let root = mesh.root();
+            mesh.add_or_replace_child(
+                root,
+                "lid",
+                CubeListBuilder::create().add_box_faces([0.0; 3], [16.0; 3], &[Face::Up]),
+                PartPose::offset_and_rotation(0.0, 0.0, 0.0, x_rot, 0.0, 0.0),
+            );
+            let mut model = LayerDefinition::create(mesh, 64, 64).bake_root();
+            if let Some(normal) = normal {
+                let lid = model.children_mut().next().unwrap().1;
+                for polygon in &mut lid.polygons {
+                    polygon.normal = normal;
+                }
+            }
+            model
+        };
+        let color = |model: &ModelPart| {
+            let mut d = draw();
+            draw_model_part(&mut d, model, sprite(), tint);
+            let out = d.into_vertices();
+            assert_eq!(out.len(), 4);
+            assert!(out.iter().all(|v| v.color == out[0].color));
+            out[0].color
+        };
+        // The face's own up normal: the full brightness of an up face.
+        assert_eq!(color(&model(0.0, None)), 0xFFFF_FFFF);
+        // The same face with a normal pointing down shades as a bottom face, not as its winding.
+        assert_eq!(color(&model(0.0, Some([0.0, -1.0, 0.0]))), 0xFF66_6666);
+        // Turned half about x, the downward normal points up again.
+        assert_eq!(
+            color(&model(std::f32::consts::PI, Some([0.0, -1.0, 0.0]))),
+            0xFFFF_FFFF
+        );
+        // A trusted pose keeps length, packed via `BufferBuilder.normalIntValue` (`31 / 127`).
+        assert_eq!(color(&model(0.0, Some([0.0, 0.25, 0.0]))), 0xFFA2_A2A2);
+    }
+
+    #[cfg(test)]
+    /// #6414: cancelling nonuniform scales leave the normal pose untrusted so it normalizes.
+    #[test]
+    fn cancelled_nonuniform_scales_leave_the_normal_pose_untrusted() {
+        use mod_api::{CubeListBuilder, LayerDefinition, MeshDefinition, PartPose};
+        use sunrise_core::geometry::Direction as Face;
+        let tint = 0xFF_FFFF;
+        let quarter_up = |outer_scale: f32| {
+            let mut mesh = MeshDefinition::new();
+            let root = mesh.root();
+            let outer =
+                mesh.add_or_replace_child(root, "outer", CubeListBuilder::create(), PartPose::ZERO);
+            mesh.add_or_replace_child(
+                outer,
+                "lid",
+                CubeListBuilder::create().add_box_faces([0.0; 3], [16.0; 3], &[Face::Up]),
+                PartPose::ZERO,
+            );
+            let mut model = LayerDefinition::create(mesh, 64, 64).bake_root();
+            let outer = model.get_child_mut("outer").unwrap();
+            outer.x_scale = outer_scale;
+            let lid = outer.get_child_mut("lid").unwrap();
+            lid.x_scale = 0.5;
+            for polygon in &mut lid.polygons {
+                polygon.normal = [0.0, 0.25, 0.0];
+            }
+            model
+        };
+        let color = |d: &mut BlockEntityDraw, model: &ModelPart| {
+            draw_model_part(d, model, sprite(), tint);
+            let out = std::mem::take(&mut d.vertices);
+            assert_eq!(out.len(), 4);
+            out[0].color
+        };
+        // The part stack's own scales: [2, 1, 1], then [0.5, 1, 1].
+        let mut d = draw();
+        assert_eq!(color(&mut d, &quarter_up(2.0)), 0xFFFF_FFFF);
+        // The draw's scale, then the part's.
+        let mut d = draw();
+        d.scale([2.0, 1.0, 1.0]);
+        assert_eq!(color(&mut d, &quarter_up(1.0)), 0xFFFF_FFFF);
+        // Without either scale the pose stays rigid and keeps the quarter length.
+        let mut d = draw();
+        let rigid = {
+            let mut model = quarter_up(1.0);
+            let outer = model.get_child_mut("outer").unwrap();
+            outer.get_child_mut("lid").unwrap().x_scale = 1.0;
+            model
+        };
+        assert_eq!(color(&mut d, &rigid), 0xFFA2_A2A2);
+    }
+
+    #[cfg(test)]
+    /// #6414: explicit polygon normals pack via `BufferBuilder.normalIntValue` for both stationary and spinning draws.
+    #[test]
+    fn draw_model_part_packs_polygon_normals_as_vanilla() {
+        use mod_api::{CubeListBuilder, LayerDefinition, MeshDefinition, PartPose};
+        use sunrise_core::geometry::Direction as Face;
+        let tint = 0xFF_FFFF;
+        let part_with_normal = |normal: [f32; 3]| {
+            let mut mesh = MeshDefinition::new();
+            let root = mesh.root();
+            mesh.add_or_replace_child(
+                root,
+                "lid",
+                CubeListBuilder::create().add_box_faces([0.0; 3], [16.0; 3], &[Face::Up]),
+                PartPose::ZERO,
+            );
+            let mut model = LayerDefinition::create(mesh, 64, 64).bake_root();
+            let lid = model.children_mut().next().unwrap().1;
+            for polygon in &mut lid.polygons {
+                polygon.normal = normal;
+            }
+            model
+        };
+        // Rigid normal `[2, 0, 0]` clamps to `[1, 0, 0]` on stationary draw just like vanilla packing.
+        let mut d_over = draw();
+        draw_model_part(
+            &mut d_over,
+            &part_with_normal([2.0, 0.0, 0.0]),
+            sprite(),
+            tint,
+        );
+        let mut d_unit = draw();
+        draw_model_part(
+            &mut d_unit,
+            &part_with_normal([1.0, 0.0, 0.0]),
+            sprite(),
+            tint,
+        );
+        assert_eq!(
+            d_over.into_vertices()[0].color,
+            d_unit.into_vertices()[0].color
+        );
+
+        // Untrusted zero normal normalizes to NaN in `ModelNormals::turn` and packs to zero at render.
+        let mut d_nan = draw();
+        d_nan.scale([2.0, 1.0, 1.0]);
+        draw_model_part(
+            &mut d_nan,
+            &part_with_normal([0.0, 0.0, 0.0]),
+            sprite(),
+            tint,
+        );
+        let mut d_zero = draw();
+        draw_model_part(
+            &mut d_zero,
+            &part_with_normal([0.0, 0.0, 0.0]),
+            sprite(),
+            tint,
+        );
+        assert_eq!(
+            d_nan.into_vertices()[0].color,
+            d_zero.into_vertices()[0].color
+        );
+
+        // Spinning quarter-length up normal truncates `0.25 * 127.0` to 31 (not 32).
+        let mut d_spin = draw();
+        d_spin.spin([0.0, 1.0, 0.0], [0.5; 3], 90.0, 0.0);
+        draw_model_part(
+            &mut d_spin,
+            &part_with_normal([0.0, 0.25, 0.0]),
+            sprite(),
+            tint,
+        );
+        assert_eq!(d_spin.into_vertices()[0].normal, [0, 31, 0, 127]);
     }
 
     #[cfg(test)]
@@ -5289,6 +6173,10 @@ pub mod tests {
         uv[3][0] = f32::INFINITY;
         assert!(!d.textured_quad(CORNERS, uv, SOLID, 7, 0xFFFFFF));
         assert!(d.vertices.is_empty());
+        // A tracked normal pose alone (an ordinary draw after a scale) still takes it.
+        d.normal_pose = Some(ModelNormals::from_rotation(Mat4::IDENTITY));
+        assert!(d.textured_quad(CORNERS, UNIT_UV, SOLID, 7, 0xFFFFFF));
+        d.vertices.clear();
         d.first_person = true;
         assert!(!d.textured_quad(CORNERS, UNIT_UV, SOLID, 7, 0xFFFFFF));
         assert!(d.vertices.is_empty());
@@ -5482,38 +6370,47 @@ pub mod tests {
     #[ignore = "daily"]
     fn an_unlit_item_draws_the_same_in_the_dark_as_at_full_light() {
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            game.client
-                .gui
-                .atlas
-                .sprites
-                .insert("misc/missingno".into(), sprite());
-            let stack = ItemStack::new("minecraft:stick", 1);
-            let item = |game: &crate::game::ClientGame<'_>, light: u32, unlit: bool| {
-                let mut d = draw();
-                d.set_light(light);
-                d.unlit(unlit);
-                assert!(game.native_draw_item(&mut d, &stack, DisplayContext::Fixed, None, 0));
-                d.vertices
-                    .iter()
-                    .map(|v| (v.color, v.light, v.normal))
-                    .collect::<Vec<_>>()
-            };
-            let dark = item(game, 0, true);
-            assert!(!dark.is_empty());
-            assert_eq!(dark, item(game, 0xF0F0, true));
-            let full = sunrise_client::mobs::render::FULL_BRIGHT;
-            // An untinted stick unshaded: every face its plain white (its normal is only
-            // the back-face marker, `CULL_BACK`).
-            assert!(
-                dark.iter().all(|&(c, l, _)| (c, l) == (u32::MAX, full)),
-                "{dark:?}"
-            );
-            let lit = item(game, 0xF0F0, false);
-            assert!(
-                lit.iter().any(|&(color, ..)| color != u32::MAX),
-                "lit faces are shaded"
-            );
-            assert!(item(game, 0, false).iter().all(|&(_, light, _)| light == 0));
+            game.with_here(|game, lp| {
+                game.client
+                    .gui
+                    .atlas
+                    .sprites
+                    .insert("misc/missingno".into(), sprite());
+                let stack = ItemStack::new("minecraft:stick", 1);
+                let item = |game: &crate::game::ClientGame<'_>, light: u32, unlit: bool| {
+                    let mut d = draw();
+                    d.set_light(light);
+                    d.unlit(unlit);
+                    assert!(game.native_draw_item(
+                        lp,
+                        &mut d,
+                        &stack,
+                        DisplayContext::Fixed,
+                        None,
+                        0
+                    ));
+                    d.vertices
+                        .iter()
+                        .map(|v| (v.color, v.light, v.normal))
+                        .collect::<Vec<_>>()
+                };
+                let dark = item(game, 0, true);
+                assert!(!dark.is_empty());
+                assert_eq!(dark, item(game, 0xF0F0, true));
+                let full = sunrise_client::mobs::render::FULL_BRIGHT;
+                // An untinted stick unshaded: every face its plain white (its normal is only
+                // the back-face marker, `CULL_BACK`).
+                assert!(
+                    dark.iter().all(|&(c, l, _)| (c, l) == (u32::MAX, full)),
+                    "{dark:?}"
+                );
+                let lit = item(game, 0xF0F0, false);
+                assert!(
+                    lit.iter().any(|&(color, ..)| color != u32::MAX),
+                    "lit faces are shaded"
+                );
+                assert!(item(game, 0, false).iter().all(|&(_, light, _)| light == 0));
+            })
         });
     }
 
@@ -5540,99 +6437,108 @@ pub mod tests {
             "game::client_side::native_block_entity_draw::tests::a_tinted_item_fades_in_the_entity_pass_with_its_glint_drawn_after_it",
             || {
                 super::super::native_entity_refs::tests::with_client_game(|game| {
-                    use crate::game::host::draw::GameBlockEntityDrawContext;
-                    use mod_api::{BlockEntityDrawContext as _, ItemDisplayContext};
-                    use sunrise_client::gfx::{BANNER_PATTERN_OVERLAY, GLINT_ONLY_OVERLAY};
-                    use sunrise_gameplay_common::game::api_values::{ApiStack, JavaString, Tag};
-                    game.client
-                        .gui
-                        .atlas
-                        .sprites
-                        .insert("misc/missingno".into(), sprite());
-                    // The glint options a frame captures (full strength), as a frame drawing
-                    // items has.
-                    game.client.glint_frame = sunrise_client::item_render::GlintFrame {
-                        millis: 0,
-                        speed: 1.0,
-                        alpha: 1.0,
-                        sprite: game
-                            .client
+                    game.with_here(|game, lp| {
+                        use crate::game::host::draw::GameBlockEntityDrawContext;
+                        use mod_api::{BlockEntityDrawContext as _, ItemDisplayContext};
+                        use sunrise_client::gfx::{BANNER_PATTERN_OVERLAY, GLINT_ONLY_OVERLAY};
+                        use sunrise_gameplay_common::game::api_values::{
+                            ApiStack, JavaString, Tag,
+                        };
+                        game.client
                             .gui
                             .atlas
                             .sprites
-                            .contains_key("misc/enchanted_glint_item"),
-                    };
-                    assert!(
-                        game.client.glint_frame.sprite,
-                        "the glint's sprite is in the atlas"
-                    );
-                    let stack = |item: &str, base_color: Option<&str>| {
-                        let mut stack = ApiStack::of(mod_api::__private::item_key(item).unwrap());
-                        let glint = JavaString::from("minecraft:enchantment_glint_override");
-                        let mut patch = vec![(glint, Tag::Byte(1))];
-                        if let Some(colour) = base_color {
-                            let key = JavaString::from("minecraft:base_color");
-                            patch.push((key, Tag::String(JavaString::from(colour))));
-                        }
-                        stack.set_components(patch.into_iter().collect()).unwrap();
-                        stack
-                    };
-                    let item = |game: &crate::game::ClientGame<'_>,
-                                stack: &ApiStack,
-                                argb: Option<u32>| {
-                        let mut world = draw();
-                        let drawn = {
-                            let mut context = GameBlockEntityDrawContext::new(game, &mut world);
-                            context.unlit(true);
-                            let display = ItemDisplayContext::Fixed;
-                            match argb {
-                                Some(argb) => context.item_tinted(stack, display, None, 0, argb),
-                                None => context.item(stack, display, None, 0),
-                            }
+                            .insert("misc/missingno".into(), sprite());
+                        // The glint options a frame captures (full strength), as a frame drawing
+                        // items has.
+                        game.client.glint_frame = sunrise_client::item_render::GlintFrame {
+                            millis: 0,
+                            speed: 1.0,
+                            alpha: 1.0,
+                            sprite: game
+                                .client
+                                .gui
+                                .atlas
+                                .sprites
+                                .contains_key("misc/enchanted_glint_item"),
                         };
-                        let vertices = world
-                            .into_vertices()
-                            .iter()
-                            .map(|v| (v.color, v.layer & 0xFFFF))
-                            .collect::<Vec<_>>();
-                        (drawn, vertices)
-                    };
-                    let faded = 0x80_FF_80_40;
-                    // ABGR in the vertex: alpha 0x80, blue 0x40, green 0x80, red 0xFF.
-                    let faded_white = 0x80_40_80_FF;
+                        assert!(
+                            game.client.glint_frame.sprite,
+                            "the glint's sprite is in the atlas"
+                        );
+                        let stack = |item: &str, base_color: Option<&str>| {
+                            let mut stack =
+                                ApiStack::of(mod_api::__private::item_key(item).unwrap());
+                            let glint = JavaString::from("minecraft:enchantment_glint_override");
+                            let mut patch = vec![(glint, Tag::Byte(1))];
+                            if let Some(colour) = base_color {
+                                let key = JavaString::from("minecraft:base_color");
+                                patch.push((key, Tag::String(JavaString::from(colour))));
+                            }
+                            stack.set_components(patch.into_iter().collect()).unwrap();
+                            stack
+                        };
+                        let item = |game: &crate::game::ClientGame<'_>,
+                                    stack: &ApiStack,
+                                    argb: Option<u32>| {
+                            let mut world = draw();
+                            let drawn = {
+                                let mut context =
+                                    GameBlockEntityDrawContext::new(lp, game, &mut world);
+                                context.unlit(true);
+                                let display = ItemDisplayContext::Fixed;
+                                match argb {
+                                    Some(argb) => {
+                                        context.item_tinted(stack, display, None, 0, argb)
+                                    }
+                                    None => context.item(stack, display, None, 0),
+                                }
+                            };
+                            let vertices = world
+                                .into_vertices()
+                                .iter()
+                                .map(|v| (v.color, v.layer & 0xFFFF))
+                                .collect::<Vec<_>>();
+                            (drawn, vertices)
+                        };
+                        let faded = 0x80_FF_80_40;
+                        // ABGR in the vertex: alpha 0x80, blue 0x40, green 0x80, red 0xFF.
+                        let faded_white = 0x80_40_80_FF;
 
-                    let stick = stack("minecraft:stick", None);
-                    let (drawn, plain) = item(game, &stick, None);
-                    assert!(drawn && !plain.is_empty());
-                    assert!(plain.iter().all(|&(_, overlay)| overlay == 7), "{plain:?}");
-                    assert_eq!(item(game, &stick, Some(u32::MAX)), (true, plain.clone()));
-                    let (drawn, tinted) = item(game, &stick, Some(faded));
-                    assert!(drawn);
-                    let (base, glint) = tinted.split_at(plain.len());
-                    assert!(base.iter().all(|&v| v == (faded_white, 0)), "{base:?}");
-                    assert_eq!(glint.len(), plain.len(), "one glint copy per foil quad");
-                    assert!(
-                        glint.iter().all(|&v| v == (u32::MAX, GLINT_ONLY_OVERLAY)),
-                        "{glint:?}"
-                    );
-                    assert_eq!(item(game, &stick, Some(0x00_FF_FF_FF)), (false, Vec::new()));
+                        let stick = stack("minecraft:stick", None);
+                        let (drawn, plain) = item(game, &stick, None);
+                        assert!(drawn && !plain.is_empty());
+                        assert!(plain.iter().all(|&(_, overlay)| overlay == 7), "{plain:?}");
+                        assert_eq!(item(game, &stick, Some(u32::MAX)), (true, plain.clone()));
+                        let (drawn, tinted) = item(game, &stick, Some(faded));
+                        assert!(drawn);
+                        let (base, glint) = tinted.split_at(plain.len());
+                        assert!(base.iter().all(|&v| v == (faded_white, 0)), "{base:?}");
+                        assert_eq!(glint.len(), plain.len(), "one glint copy per foil quad");
+                        assert!(
+                            glint.iter().all(|&v| v == (u32::MAX, GLINT_ONLY_OVERLAY)),
+                            "{glint:?}"
+                        );
+                        assert_eq!(item(game, &stick, Some(0x00_FF_FF_FF)), (false, Vec::new()));
 
-                    let shield = stack("minecraft:shield", Some("red"));
-                    let (drawn, plain) = item(game, &shield, None);
-                    assert!(drawn);
-                    for overlay in [0, BANNER_PATTERN_OVERLAY, GLINT_ONLY_OVERLAY] {
-                        assert!(plain.iter().any(|&(_, o)| o == overlay), "{plain:?}");
-                    }
-                    let (_, tinted) = item(game, &shield, Some(faded));
-                    let overlays = |v: &[(u32, u32)]| v.iter().map(|&(_, o)| o).collect::<Vec<_>>();
-                    assert_eq!(overlays(&tinted), overlays(&plain));
-                    for (&(colour, overlay), &(before, _)) in tinted.iter().zip(&plain) {
-                        if overlay == GLINT_ONLY_OVERLAY {
-                            assert_eq!(colour, before);
-                        } else {
-                            assert_eq!(colour >> 24, (before >> 24) * 0x80 / 255);
+                        let shield = stack("minecraft:shield", Some("red"));
+                        let (drawn, plain) = item(game, &shield, None);
+                        assert!(drawn);
+                        for overlay in [0, BANNER_PATTERN_OVERLAY, GLINT_ONLY_OVERLAY] {
+                            assert!(plain.iter().any(|&(_, o)| o == overlay), "{plain:?}");
                         }
-                    }
+                        let (_, tinted) = item(game, &shield, Some(faded));
+                        let overlays =
+                            |v: &[(u32, u32)]| v.iter().map(|&(_, o)| o).collect::<Vec<_>>();
+                        assert_eq!(overlays(&tinted), overlays(&plain));
+                        for (&(colour, overlay), &(before, _)) in tinted.iter().zip(&plain) {
+                            if overlay == GLINT_ONLY_OVERLAY {
+                                assert_eq!(colour, before);
+                            } else {
+                                assert_eq!(colour >> 24, (before >> 24) * 0x80 / 255);
+                            }
+                        }
+                    })
                 });
             },
         );
@@ -6463,191 +7369,65 @@ pub mod tests {
     fn block_state_bindings_cover_weighted_multipart_tinted_special_and_empty_states() {
         use mod_api::__private::game::Fields;
         crate::game::client_side::native_entity_refs::tests::with_client_game(|game| {
-            let registry = &game.common.pack.assets.registry;
-            let catalog = &game.client.client_pack.render.model_catalog;
-            let parse = |text| sunrise_client::block_sprites::parse_state(registry, text).unwrap();
+            game.with_here(|game, lp| {
+                let registry = &game.common.pack.assets.registry;
+                let catalog = &game.client.client_pack.render.model_catalog;
+                let parse =
+                    |text| sunrise_client::block_sprites::parse_state(registry, text).unwrap();
 
-            // 1. Weighted state (`minecraft:stone` has 4 rotated variants): selects the exact
-            // seed-42 slot from the catalog, borrows its faces in order, and bounds match it.
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let stone_ref = game.native_block_state_model(stone).unwrap();
-            let stone_slot = stone_ref.fields().slot;
-            let mut expected_slots = Vec::new();
-            catalog
-                .slots_seeded(
-                    stone,
-                    sunrise_gameplay_common::game::CommonGame::BLOCK_MODEL_SEED,
-                    &mut expected_slots,
-                )
-                .unwrap();
-            assert_eq!(expected_slots.len(), 1);
-            assert_eq!(
-                game.client.standalone_geometry.state_slots(stone),
-                Some(expected_slots.as_slice())
-            );
-            let stone_faces = game.model_faces(stone_slot).unwrap();
-            let catalog_stone = catalog.model_by_slot(expected_slots[0]).unwrap();
-            assert_eq!(stone_faces.iter().count(), catalog_stone.faces.len());
-            for (got, want) in stone_faces.iter().zip(&catalog_stone.faces) {
-                assert!(std::ptr::eq(got, want), "borrows catalog face directly");
-            }
-            let stone_inst = game
-                .client
-                .standalone_geometry
-                .instance_slot(stone_slot)
-                .unwrap();
-            assert_eq!(
-                stone_inst.bounds,
-                face_bounds(catalog_stone.faces.iter().flat_map(|f| f.quad.positions))
-            );
-
-            // 2. Multipart state (`oak_fence[north=true,east=true]`): selects multiple catalog
-            // parts in order; `model_faces` and `native_draw_block` both draw all parts.
-            let fence = parse("oak_fence[north=true,east=true,south=false,west=false]");
-            let fence_ref = game.native_block_state_model(fence).unwrap();
-            let fence_slot = fence_ref.fields().slot;
-            catalog
-                .slots_seeded(
-                    fence,
-                    sunrise_gameplay_common::game::CommonGame::BLOCK_MODEL_SEED,
-                    &mut expected_slots,
-                )
-                .unwrap();
-            assert!(expected_slots.len() >= 3, "post + north + east parts");
-            let fence_faces = game.model_faces(fence_slot).unwrap();
-            let expected_face_count: usize = expected_slots
-                .iter()
-                .map(|&s| catalog.model_by_slot(s).unwrap().faces.len())
-                .sum();
-            assert_eq!(fence_faces.iter().count(), expected_face_count);
-            let mut draw = BlockEntityDraw::posed(
-                0.0,
-                0,
-                0xF0F0,
-                [0; 3],
-                Mat4::IDENTITY,
-                diffuse_lights(false),
-                Vec::new(),
-            );
-            assert!(game.native_draw_block(&mut draw, fence));
-            assert_eq!(draw.vertices.len(), expected_face_count * 4);
-
-            // 3. Tinted state (`grass_block`): applies default tint on demand without mutating
-            // the shared catalog face's `quad.color`.
-            let grass = registry.default_state("minecraft:grass_block").unwrap();
-            let grass_ref = game.native_block_state_model(grass).unwrap();
-            let grass_faces = game.model_faces(grass_ref.fields().slot).unwrap();
-            let mut saw_tinted = false;
-            for face in grass_faces.iter() {
-                if face.quad.tint_index >= 0 {
-                    saw_tinted = true;
-                    assert!(
-                        face.quad.color.is_none(),
-                        "shared catalog face stays untinted"
-                    );
-                    assert_eq!(
-                        grass_faces.default_tint(face.quad.tint_index),
-                        Some(0x7C_BD6B),
-                        "default grass tint applied on demand"
-                    );
+                // 1. Weighted state (`minecraft:stone` has 4 rotated variants): selects the exact
+                // seed-42 slot from the catalog, borrows its faces in order, and bounds match it.
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let stone_ref = game.native_block_state_model(stone).unwrap();
+                let stone_slot = stone_ref.fields().slot;
+                let mut expected_slots = Vec::new();
+                catalog
+                    .slots_seeded(
+                        stone,
+                        sunrise_gameplay_common::game::CommonGame::BLOCK_MODEL_SEED,
+                        &mut expected_slots,
+                    )
+                    .unwrap();
+                assert_eq!(expected_slots.len(), 1);
+                assert_eq!(
+                    game.client.standalone_geometry.state_slots(stone),
+                    Some(expected_slots.as_slice())
+                );
+                let stone_faces = game.model_faces(stone_slot).unwrap();
+                let catalog_stone = catalog.model_by_slot(expected_slots[0]).unwrap();
+                assert_eq!(stone_faces.iter().count(), catalog_stone.faces.len());
+                for (got, want) in stone_faces.iter().zip(&catalog_stone.faces) {
+                    assert!(std::ptr::eq(got, want), "borrows catalog face directly");
                 }
-            }
-            assert!(saw_tinted);
+                let stone_inst = game
+                    .client
+                    .standalone_geometry
+                    .instance_slot(stone_slot)
+                    .unwrap();
+                assert_eq!(
+                    stone_inst.bounds,
+                    face_bounds(catalog_stone.faces.iter().flat_map(|f| f.quad.positions))
+                );
 
-            // 4. Special-only state (`chest`): `block_state_model` succeeds, `instance_slot`
-            // records `special` and encloses the special geometry, `model_faces` is empty,
-            // `terrain_model` draws the special part, and `draw.block` emits 0 vertices (no
-            // special pass added to `draw.block`).
-            let chest = registry.default_state("minecraft:chest").unwrap();
-            let chest_ref = game.native_block_state_model(chest).unwrap();
-            let chest_slot = chest_ref.fields().slot;
-            let chest_inst = game
-                .client
-                .standalone_geometry
-                .instance_slot(chest_slot)
-                .unwrap();
-            assert_eq!(chest_inst.special, Some(chest));
-            assert!(chest_inst.bounds[1][1] > 0.8);
-            assert!(
-                game.model_faces(chest_slot)
-                    .unwrap()
+                // 2. Multipart state (`oak_fence[north=true,east=true]`): selects multiple catalog
+                // parts in order; `model_faces` and `native_draw_block` both draw all parts.
+                let fence = parse("oak_fence[north=true,east=true,south=false,west=false]");
+                let fence_ref = game.native_block_state_model(fence).unwrap();
+                let fence_slot = fence_ref.fields().slot;
+                catalog
+                    .slots_seeded(
+                        fence,
+                        sunrise_gameplay_common::game::CommonGame::BLOCK_MODEL_SEED,
+                        &mut expected_slots,
+                    )
+                    .unwrap();
+                assert!(expected_slots.len() >= 3, "post + north + east parts");
+                let fence_faces = game.model_faces(fence_slot).unwrap();
+                let expected_face_count: usize = expected_slots
                     .iter()
-                    .next()
-                    .is_none()
-            );
-            let mut terrain_draw = BlockEntityDraw::posed(
-                0.0,
-                0,
-                0xF0F0,
-                [0; 3],
-                Mat4::IDENTITY,
-                diffuse_lights(false),
-                Vec::new(),
-            );
-            game.native_draw_terrain_model(
-                &mut terrain_draw,
-                chest_ref,
-                mod_api::TerrainModelOptions::default(),
-            )
-            .unwrap();
-            assert!(!terrain_draw.vertices.is_empty());
-            let mut block_draw = BlockEntityDraw::posed(
-                0.0,
-                0,
-                0xF0F0,
-                [0; 3],
-                Mat4::IDENTITY,
-                diffuse_lights(false),
-                Vec::new(),
-            );
-            assert!(game.native_draw_block(&mut block_draw, chest));
-            assert!(block_draw.vertices.is_empty());
-
-            // 5. Empty and invalid states: both return `UnknownModel` from `block_state_model`;
-            // `draw.block` returns `true` with 0 vertices for valid empty `air` and `false` for
-            // an invalid out-of-range state.
-            let air = game.common.world.air;
-            assert_eq!(
-                game.native_block_state_model(air),
-                Err(ModelError::UnknownModel)
-            );
-            assert_eq!(
-                game.native_block_state_model(BlockStateId(u32::MAX)),
-                Err(ModelError::UnknownModel)
-            );
-            let mut empty_draw = BlockEntityDraw::posed(
-                0.0,
-                0,
-                0xF0F0,
-                [0; 3],
-                Mat4::IDENTITY,
-                diffuse_lights(false),
-                Vec::new(),
-            );
-            assert!(game.native_draw_block(&mut empty_draw, air));
-            assert!(empty_draw.vertices.is_empty());
-            assert!(!game.native_draw_block(&mut empty_draw, BlockStateId(u32::MAX)));
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn block_state_handles_handle_reload_stale_and_restitch() {
-        crate::game::client_side::native_entity_refs::tests::with_client_game(|game| {
-            let stone = game
-                .common
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            let old_gen = game.client.standalone_geometry.generation();
-            let handle = game.native_block_state_model(stone).unwrap();
-
-            // Same-generation GUI restitch: shift stone's sprite rect and rebuild
-            // `StandaloneGeometry` as `recover_device` does. The existing handle stays valid
-            // and `native_draw_block` immediately emits the new atlas UVs.
-            let draw_uvs = |game: &crate::game::ClientGame<'_>| {
+                    .map(|&s| catalog.model_by_slot(s).unwrap().faces.len())
+                    .sum();
+                assert_eq!(fence_faces.iter().count(), expected_face_count);
                 let mut draw = BlockEntityDraw::posed(
                     0.0,
                     0,
@@ -6657,129 +7437,265 @@ pub mod tests {
                     diffuse_lights(false),
                     Vec::new(),
                 );
-                assert!(game.native_draw_block(&mut draw, stone));
-                draw.vertices.iter().map(|v| v.uv).collect::<Vec<_>>()
-            };
-            let uvs_before = draw_uvs(game);
-            assert!(!uvs_before.is_empty());
-            let stone_rect = game
-                .client
-                .gui
-                .atlas
-                .sprites
-                .get_mut("block/stone")
-                .expect("block/stone sprite");
-            stone_rect.u0 = (stone_rect.u0 + 0.125).min(0.875);
-            stone_rect.u1 = (stone_rect.u0 + 0.0625).min(1.0);
-            game.client.standalone_geometry = StandaloneGeometry::new(
-                &game.common.pack,
-                &game.client.client_pack,
-                &game.client.gui,
-                Some(game.client_res().block_entity_render()),
-            );
-            assert_eq!(game.client.standalone_geometry.generation(), old_gen);
-            assert_eq!(game.native_block_state_model(stone), Ok(handle));
-            let uvs_after_restitch = draw_uvs(game);
-            assert_ne!(uvs_before, uvs_after_restitch, "restitch updates UVs");
+                assert!(game.native_draw_block(&mut draw, fence));
+                assert_eq!(draw.vertices.len(), expected_face_count * 4);
 
-            // A face whose sprite is absent from the GUI atlas is skipped cleanly by
-            // `native_draw_block` (0 vertices, no panic), while `native_draw_terrain_model`
-            // draws from the terrain texture array (`sprite_layers`) and still emits it.
-            let saved_stone = game
-                .client
-                .gui
-                .atlas
-                .sprites
-                .remove("block/stone")
-                .expect("block/stone sprite");
-            game.client.standalone_geometry = StandaloneGeometry::new(
-                &game.common.pack,
-                &game.client.client_pack,
-                &game.client.gui,
-                Some(game.client_res().block_entity_render()),
-            );
-            assert!(
-                draw_uvs(game).is_empty(),
-                "native_draw_block skips faces whose layer has no GUI atlas sprite"
-            );
-            let mut terrain_missing_gui = BlockEntityDraw::posed(
-                0.0,
-                0,
-                0xF0F0,
-                [0; 3],
-                Mat4::IDENTITY,
-                diffuse_lights(false),
-                Vec::new(),
-            );
-            game.native_draw_terrain_model(
-                &mut terrain_missing_gui,
-                handle,
-                mod_api::TerrainModelOptions::default(),
-            )
-            .unwrap();
-            assert_eq!(
-                terrain_missing_gui.vertices.len(),
-                24,
-                "terrain_model draws from sprite_layers independently of the GUI atlas"
-            );
-            game.client
-                .gui
-                .atlas
-                .sprites
-                .insert("block/stone".into(), saved_stone);
+                // 3. Tinted state (`grass_block`): applies default tint on demand without mutating
+                // the shared catalog face's `quad.color`.
+                let grass = registry.default_state("minecraft:grass_block").unwrap();
+                let grass_ref = game.native_block_state_model(grass).unwrap();
+                let grass_faces = game.model_faces(grass_ref.fields().slot).unwrap();
+                let mut saw_tinted = false;
+                for face in grass_faces.iter() {
+                    if face.quad.tint_index >= 0 {
+                        saw_tinted = true;
+                        assert!(
+                            face.quad.color.is_none(),
+                            "shared catalog face stays untinted"
+                        );
+                        assert_eq!(
+                            grass_faces.default_tint(face.quad.tint_index),
+                            Some(0x7C_BD6B),
+                            "default grass tint applied on demand"
+                        );
+                    }
+                }
+                assert!(saw_tinted);
 
-            // Resource reload advances the generation: the old handle reports `StaleModel`,
-            // while a freshly resolved handle draws cleanly.
-            let listeners = game.register_client_reload_listeners(
-                &game
-                    .capture_candidate_settings(&game.options.resources)
-                    .unwrap(),
-            );
-            let staged = super::super::packs::stage_pack(
-                &game.options.resources,
-                &[],
-                &[],
-                &game.mods,
-                listeners,
-                &[],
-                &game.pack.assets,
-                &game.res,
-                game.client_res(),
-                &game.client.client_pack.context,
-                false,
-                false,
-                &super::super::Progress::new(),
-            )
-            .unwrap();
-            game.apply_staged_pack(staged).unwrap();
-            assert_ne!(game.client.standalone_geometry.generation(), old_gen);
-
-            let mut draw = BlockEntityDraw::posed(
-                0.0,
-                0,
-                0xF0F0,
-                [0; 3],
-                Mat4::IDENTITY,
-                diffuse_lights(false),
-                Vec::new(),
-            );
-            assert_eq!(
+                // 4. Special-only state (`chest`): `block_state_model` succeeds, `instance_slot`
+                // records `special` and encloses the special geometry, `model_faces` is empty,
+                // `terrain_model` draws the special part, and `draw.block` emits 0 vertices (no
+                // special pass added to `draw.block`).
+                let chest = registry.default_state("minecraft:chest").unwrap();
+                let chest_ref = game.native_block_state_model(chest).unwrap();
+                let chest_slot = chest_ref.fields().slot;
+                let chest_inst = game
+                    .client
+                    .standalone_geometry
+                    .instance_slot(chest_slot)
+                    .unwrap();
+                assert_eq!(chest_inst.special, Some(chest));
+                assert!(chest_inst.bounds[1][1] > 0.8);
+                assert!(
+                    game.model_faces(chest_slot)
+                        .unwrap()
+                        .iter()
+                        .next()
+                        .is_none()
+                );
+                let mut terrain_draw = BlockEntityDraw::posed(
+                    0.0,
+                    0,
+                    0xF0F0,
+                    [0; 3],
+                    Mat4::IDENTITY,
+                    diffuse_lights(false),
+                    Vec::new(),
+                );
                 game.native_draw_terrain_model(
-                    &mut draw,
+                    lp,
+                    &mut terrain_draw,
+                    chest_ref,
+                    mod_api::TerrainModelOptions::default(),
+                )
+                .unwrap();
+                assert!(!terrain_draw.vertices.is_empty());
+                let mut block_draw = BlockEntityDraw::posed(
+                    0.0,
+                    0,
+                    0xF0F0,
+                    [0; 3],
+                    Mat4::IDENTITY,
+                    diffuse_lights(false),
+                    Vec::new(),
+                );
+                assert!(game.native_draw_block(&mut block_draw, chest));
+                assert!(block_draw.vertices.is_empty());
+
+                // 5. Empty and invalid states: both return `UnknownModel` from `block_state_model`;
+                // `draw.block` returns `true` with 0 vertices for valid empty `air` and `false` for
+                // an invalid out-of-range state.
+                let air = lp.common.lv.world.air;
+                assert_eq!(
+                    game.native_block_state_model(air),
+                    Err(ModelError::UnknownModel)
+                );
+                assert_eq!(
+                    game.native_block_state_model(BlockStateId(u32::MAX)),
+                    Err(ModelError::UnknownModel)
+                );
+                let mut empty_draw = BlockEntityDraw::posed(
+                    0.0,
+                    0,
+                    0xF0F0,
+                    [0; 3],
+                    Mat4::IDENTITY,
+                    diffuse_lights(false),
+                    Vec::new(),
+                );
+                assert!(game.native_draw_block(&mut empty_draw, air));
+                assert!(empty_draw.vertices.is_empty());
+                assert!(!game.native_draw_block(&mut empty_draw, BlockStateId(u32::MAX)));
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn block_state_handles_handle_reload_stale_and_restitch() {
+        crate::game::client_side::native_entity_refs::tests::with_client_game(|game| {
+            game.with_here(|game, lp| {
+                let stone = game
+                    .common
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                let old_gen = game.client.standalone_geometry.generation();
+                let handle = game.native_block_state_model(stone).unwrap();
+
+                // Same-generation GUI restitch: shift stone's sprite rect and rebuild
+                // `StandaloneGeometry` as `recover_device` does. The existing handle stays valid
+                // and `native_draw_block` immediately emits the new atlas UVs.
+                let draw_uvs = |game: &crate::game::ClientGame<'_>| {
+                    let mut draw = BlockEntityDraw::posed(
+                        0.0,
+                        0,
+                        0xF0F0,
+                        [0; 3],
+                        Mat4::IDENTITY,
+                        diffuse_lights(false),
+                        Vec::new(),
+                    );
+                    assert!(game.native_draw_block(&mut draw, stone));
+                    draw.vertices.iter().map(|v| v.uv).collect::<Vec<_>>()
+                };
+                let uvs_before = draw_uvs(game);
+                assert!(!uvs_before.is_empty());
+                let stone_rect = game
+                    .client
+                    .gui
+                    .atlas
+                    .sprites
+                    .get_mut("block/stone")
+                    .expect("block/stone sprite");
+                stone_rect.u0 = (stone_rect.u0 + 0.125).min(0.875);
+                stone_rect.u1 = (stone_rect.u0 + 0.0625).min(1.0);
+                game.client.standalone_geometry = StandaloneGeometry::new(
+                    &game.common.pack,
+                    &game.client.client_pack,
+                    &game.client.gui,
+                    Some(game.client_res().block_entity_render()),
+                );
+                assert_eq!(game.client.standalone_geometry.generation(), old_gen);
+                assert_eq!(game.native_block_state_model(stone), Ok(handle));
+                let uvs_after_restitch = draw_uvs(game);
+                assert_ne!(uvs_before, uvs_after_restitch, "restitch updates UVs");
+
+                // A face whose sprite is absent from the GUI atlas is skipped cleanly by
+                // `native_draw_block` (0 vertices, no panic), while `native_draw_terrain_model`
+                // draws from the terrain texture array (`sprite_layers`) and still emits it.
+                let saved_stone = game
+                    .client
+                    .gui
+                    .atlas
+                    .sprites
+                    .remove("block/stone")
+                    .expect("block/stone sprite");
+                game.client.standalone_geometry = StandaloneGeometry::new(
+                    &game.common.pack,
+                    &game.client.client_pack,
+                    &game.client.gui,
+                    Some(game.client_res().block_entity_render()),
+                );
+                assert!(
+                    draw_uvs(game).is_empty(),
+                    "native_draw_block skips faces whose layer has no GUI atlas sprite"
+                );
+                let mut terrain_missing_gui = BlockEntityDraw::posed(
+                    0.0,
+                    0,
+                    0xF0F0,
+                    [0; 3],
+                    Mat4::IDENTITY,
+                    diffuse_lights(false),
+                    Vec::new(),
+                );
+                game.native_draw_terrain_model(
+                    lp,
+                    &mut terrain_missing_gui,
                     handle,
                     mod_api::TerrainModelOptions::default(),
-                ),
-                Err(ModelError::StaleModel)
-            );
-            let fresh = game.native_block_state_model(stone).unwrap();
-            assert_ne!(fresh, handle);
-            game.native_draw_terrain_model(
-                &mut draw,
-                fresh,
-                mod_api::TerrainModelOptions::default(),
-            )
-            .unwrap();
-            assert!(!draw.vertices.is_empty());
+                )
+                .unwrap();
+                assert_eq!(
+                    terrain_missing_gui.vertices.len(),
+                    24,
+                    "terrain_model draws from sprite_layers independently of the GUI atlas"
+                );
+                game.client
+                    .gui
+                    .atlas
+                    .sprites
+                    .insert("block/stone".into(), saved_stone);
+
+                // Resource reload advances the generation: the old handle reports `StaleModel`,
+                // while a freshly resolved handle draws cleanly.
+                let listeners = game.register_client_reload_listeners(
+                    lp,
+                    &game
+                        .capture_candidate_settings(&game.options.resources)
+                        .unwrap(),
+                );
+                let staged = super::super::packs::stage_pack(
+                    &game.options.resources,
+                    &[],
+                    &[],
+                    &game.mods,
+                    listeners,
+                    &[],
+                    &game.pack.assets,
+                    &game.res,
+                    game.client_res(),
+                    &game.client.client_pack.context,
+                    false,
+                    false,
+                    &super::super::Progress::new(),
+                )
+                .unwrap();
+                game.apply_staged_pack(lp, staged).unwrap();
+                assert_ne!(game.client.standalone_geometry.generation(), old_gen);
+
+                let mut draw = BlockEntityDraw::posed(
+                    0.0,
+                    0,
+                    0xF0F0,
+                    [0; 3],
+                    Mat4::IDENTITY,
+                    diffuse_lights(false),
+                    Vec::new(),
+                );
+                assert_eq!(
+                    game.native_draw_terrain_model(
+                        lp,
+                        &mut draw,
+                        handle,
+                        mod_api::TerrainModelOptions::default(),
+                    ),
+                    Err(ModelError::StaleModel)
+                );
+                let fresh = game.native_block_state_model(stone).unwrap();
+                assert_ne!(fresh, handle);
+                game.native_draw_terrain_model(
+                    lp,
+                    &mut draw,
+                    fresh,
+                    mod_api::TerrainModelOptions::default(),
+                )
+                .unwrap();
+                assert!(!draw.vertices.is_empty());
+            })
         });
     }
     #[cfg(test)]
@@ -7134,6 +8050,10 @@ impl BlockEntityDraw<'_> {
     pub fn test_vertices(&self) -> &[Vertex] {
         &self.vertices
     }
+    /// Whether this draw holds additive-pass quads (`begin_additive_pass`, `hold_additive`).
+    pub fn test_additive(&self) -> bool {
+        self.additive
+    }
     pub fn test_set_pose_light(&mut self, pose: Mat4, light: u32) {
         self.pose = pose;
         self.light = light;
@@ -7147,12 +8067,14 @@ impl BlockEntityDraw<'_> {
 impl crate::game::ClientGame<'_> {
     pub fn test_with_draw_context<R>(
         &self,
+        lp: &crate::game::ClientTurn,
         surface: &mut BlockEntityDraw<'_>,
         f: impl FnOnce(&mut dyn mod_api::BlockEntityDrawContext) -> R,
     ) -> R {
         let mut drawn = crate::game::host::draw::GameBlockEntityDrawContext {
             game: self,
             surface,
+            lp,
         };
         f(&mut drawn)
     }

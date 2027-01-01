@@ -112,12 +112,25 @@ data slots. If a neighbor write must commit with the subject edit, use
 inputs fails. A read-only or no-op loan does not copy or journal storage. A type
 with no subscriber skips the tick entirely; pending load notices still come first.
 
+`entity.set_ticking(host, false)` stops the resident ticker and
+`entity.set_ticking(host, true)` starts it again, as vanilla's
+`LevelChunk.removeBlockEntityTicker` and `updateBlockEntityTicker` do; the block
+entity and its block stay as they are. Nothing is saved and no packet is sent, so
+a stopped ticker runs again with its chunk's next load. A state change that keeps
+a ticker (`Yes -> Yes`) leaves the stop in place, while one from a state without a
+ticker (`No -> Yes`, `Idle -> Yes`) adds one; while its block state keeps a ticker,
+only `set_ticking(host, true)` wakes a machine stopped this way. The stop belongs to
+the block entity instance, so the same instance put back by a transaction (an abort,
+or the commit of one placed inside it) stays stopped. Only tickers on the shared list
+can be stopped: for a shulker box's lid, or an idle state, both calls return
+`Ok(false)`.
+
 ### Combining subject and world writes in one transaction
 
 To make a dropped-item edit and a resident block-entity write atomic, run both inside
 `tick.transaction` and return `Err` if either write or the subject reacquisition is refused:
 
-```rust
+```rust,ignore
 {{#include ../../../examples/src/block_entity_transaction.rs:block_entity_transaction}}
 ```
 
@@ -484,6 +497,7 @@ fn register_machine(r: &mut dyn Registrar) -> Result<(), String> {
         outputs: vec![1],
         insert_rules: vec![],
         menu: Some(MENU.into()),
+        items_path: vec![],
     });
     r.register_menu_screen(MENU, Arc::new(
         |_: &dyn ClientHost, open: MenuScreenOpen<'_>| {

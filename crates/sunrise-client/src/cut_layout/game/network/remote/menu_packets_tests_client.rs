@@ -2,7 +2,7 @@ use super::{connect_menu_test, spawn_menu_test};
 use crate::game::remote::tests::menu_packets_tests::packets_through_pong;
 use std::time::{Duration, Instant};
 use sunrise_client::hud::HudBatch;
-use sunrise_core::{geometry::Vec3, nbt::Tag};
+use sunrise_core::nbt::Tag;
 use sunrise_items::items::ItemStack;
 use sunrise_protocol::{
     item::Stack,
@@ -11,7 +11,7 @@ use sunrise_protocol::{
         Serverbound as S,
     },
 };
-use sunrise_sim::{menu::Input, mobs::Mob};
+use sunrise_sim::menu::Input;
 use {
     crate::game::server_side::native_entity_refs::tests::with_client_game,
     sunrise_gameplay_common::game::Screen, sunrise_gameplay_common::game::in_own_process,
@@ -34,28 +34,32 @@ fn a_mount_chest_beyond_the_slot_range_ends_the_connection() {
                 (None, i32::MAX),
             ] {
                 with_client_game(|game| {
-                    let (_reader, _writer) = connect_menu_test(game);
-                    spawn_menu_test(game);
-                    if let Some(species) = species {
-                        let kind = game.res.mob_types().get(species).unwrap().clone();
-                        game.entities.mobs.push(Mob::new(41, kind, Vec3::ZERO, 0.0));
-                    }
-                    game.handle_packet(C::MountScreenOpen(MountScreenOpen {
-                        container: 8,
-                        columns,
-                        entity: 41,
-                    }))
-                    .unwrap();
-                    assert!(game.client.mount_menu.opened_mob().is_none());
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while game.client.remote.is_some() && Instant::now() < deadline {
-                        game.poll_remote().unwrap();
-                        std::thread::yield_now();
-                    }
-                    assert!(
-                        game.client.remote.is_none(),
-                        "a mount chest of {columns} columns for {species:?} must disconnect"
-                    );
+                    game.with_here(|game, lp| {
+                        let (_reader, _writer) = connect_menu_test(game, lp);
+                        spawn_menu_test(game, lp);
+                        if let Some(species) = species {
+                            game.spawn_entity(lp, 41, species, [0.0; 3], [0.0; 3]);
+                        }
+                        game.handle_packet(
+                            lp,
+                            C::MountScreenOpen(MountScreenOpen {
+                                container: 8,
+                                columns,
+                                entity: 41,
+                            }),
+                        )
+                        .unwrap();
+                        assert!(game.client.mount_menu.opened_mob().is_none());
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while game.client.remote.is_some() && Instant::now() < deadline {
+                            game.poll_remote(lp).unwrap();
+                            std::thread::yield_now();
+                        }
+                        assert!(
+                            game.client.remote.is_none(),
+                            "a mount chest of {columns} columns for {species:?} must disconnect"
+                        );
+                    });
                 });
             }
         },
@@ -69,28 +73,35 @@ fn rejected_menu_packets_retire_the_previous_client_menu() {
         "cut_layout::game::client_side::remote_client::tests::menu_packets_tests::rejected_menu_packets_retire_the_previous_client_menu",
         || {
             with_client_game(|game| {
-                let (mut reader, _writer) = connect_menu_test(game);
-                let remote = game.client.remote.as_mut().unwrap();
-                remote.menu.set(Some((7, "minecraft:generic_9x3".into())));
-                let generation = remote.menu.generation;
-                game.set_screen(Screen::Inventory);
-                game.carried = Some(ItemStack::new("minecraft:stone", 1));
-                game.handle_packet(C::OpenScreen(OpenScreen {
-                    container: 7,
-                    menu: -1,
-                    title: Tag::String("unsupported".into()),
-                }))
-                .unwrap();
-                let remote = game.client.remote.as_ref().unwrap();
-                assert!(remote.menu.as_ref().is_none());
-                assert_ne!(remote.menu.generation, generation);
-                assert!(game.carried.is_none());
-                assert_eq!(game.client.screen, Screen::Playing);
-                assert!(
-                    packets_through_pong(game, &mut reader)
-                        .into_iter()
-                        .any(|p| { matches!(p, S::ContainerClose(close) if close.container == 7) })
-                );
+                game.with_here(|game, lp| {
+                    let (mut reader, _writer) = connect_menu_test(game, lp);
+                    let remote = game.client.remote.as_mut().unwrap();
+                    remote.menu.set(Some((7, "minecraft:generic_9x3".into())));
+                    let generation = remote.menu.generation;
+                    game.set_screen(lp, Screen::Inventory);
+                    lp.common.pl.carried = Some(ItemStack::new("minecraft:stone", 1));
+                    game.handle_packet(
+                        lp,
+                        C::OpenScreen(OpenScreen {
+                            container: 7,
+                            menu: -1,
+                            title: Tag::String("unsupported".into()),
+                        }),
+                    )
+                    .unwrap();
+                    let remote = game.client.remote.as_ref().unwrap();
+                    assert!(remote.menu.as_ref().is_none());
+                    assert_ne!(remote.menu.generation, generation);
+                    assert!(lp.common.pl.carried.is_none());
+                    assert_eq!(game.client.screen, Screen::Playing);
+                    assert!(
+                        packets_through_pong(game, lp, &mut reader)
+                            .into_iter()
+                            .any(|p| {
+                                matches!(p, S::ContainerClose(close) if close.container == 7)
+                            })
+                    );
+                });
             });
         },
     );
@@ -103,42 +114,39 @@ fn rejected_mounts_preserve_the_previous_client_menu_without_sending_close() {
         "cut_layout::game::client_side::remote_client::tests::menu_packets_tests::rejected_mounts_preserve_the_previous_client_menu_without_sending_close",
         || {
             with_client_game(|game| {
-                let (mut reader, _writer) = connect_menu_test(game);
-                spawn_menu_test(game);
-                let zombie = game
-                    .res
-                    .mob_types()
-                    .get("minecraft:zombie")
-                    .unwrap()
-                    .clone();
-                game.entities
-                    .mobs
-                    .push(Mob::new(41, zombie, Vec3::ZERO, 0.0));
-                let previous = (7, "minecraft:generic_9x3".to_owned());
-                let remote = game.client.remote.as_mut().unwrap();
-                remote.menu.set(Some(previous.clone()));
-                let generation = remote.menu.generation;
-                game.set_screen(Screen::Inventory);
-                let carried = ItemStack::new("minecraft:stone", 3);
-                game.carried = Some(carried.clone());
-                for entity in [i32::MAX, 41] {
-                    game.handle_packet(C::MountScreenOpen(MountScreenOpen {
-                        container: 8,
-                        columns: 6,
-                        entity,
-                    }))
-                    .unwrap();
-                    let remote = game.client.remote.as_ref().unwrap();
-                    assert_eq!(remote.menu.as_ref(), Some(&previous));
-                    assert_eq!(remote.menu.generation, generation);
-                    assert_eq!(game.carried.as_ref(), Some(&carried));
-                    assert_eq!(game.client.screen, Screen::Inventory);
-                    assert!(
-                        !packets_through_pong(game, &mut reader)
-                            .into_iter()
-                            .any(|p| matches!(p, S::ContainerClose(_)))
-                    );
-                }
+                game.with_here(|game, lp| {
+                    let (mut reader, _writer) = connect_menu_test(game, lp);
+                    spawn_menu_test(game, lp);
+                    game.spawn_entity(lp, 41, "minecraft:zombie", [0.0; 3], [0.0; 3]);
+                    let previous = (7, "minecraft:generic_9x3".to_owned());
+                    let remote = game.client.remote.as_mut().unwrap();
+                    remote.menu.set(Some(previous.clone()));
+                    let generation = remote.menu.generation;
+                    game.set_screen(lp, Screen::Inventory);
+                    let carried = ItemStack::new("minecraft:stone", 3);
+                    lp.common.pl.carried = Some(carried.clone());
+                    for entity in [i32::MAX, 41] {
+                        game.handle_packet(
+                            lp,
+                            C::MountScreenOpen(MountScreenOpen {
+                                container: 8,
+                                columns: 6,
+                                entity,
+                            }),
+                        )
+                        .unwrap();
+                        let remote = game.client.remote.as_ref().unwrap();
+                        assert_eq!(remote.menu.as_ref(), Some(&previous));
+                        assert_eq!(remote.menu.generation, generation);
+                        assert_eq!(lp.common.pl.carried.as_ref(), Some(&carried));
+                        assert_eq!(game.client.screen, Screen::Inventory);
+                        assert!(
+                            !packets_through_pong(game, lp, &mut reader)
+                                .into_iter()
+                                .any(|p| matches!(p, S::ContainerClose(_)))
+                        );
+                    }
+                })
             });
         },
     );
@@ -176,9 +184,10 @@ fn remote_mount_is_installed_before_screen_init_and_keeps_all_columns() {
             .into();
             mod_platform::testing::with_mods(mods, || {
                 with_client_game(|game| {
-                    let (mut reader, _writer) = connect_menu_test(game);
-                    spawn_menu_test(game);
-                    game.handle_packet(C::PlayerPosition(PlayerPosition {
+                    game.with_here(|game, lp| {
+                    let (mut reader, _writer) = connect_menu_test(game, lp);
+                    spawn_menu_test(game, lp);
+                    game.handle_packet(lp, C::PlayerPosition(PlayerPosition {
                         teleport: 1,
                         position: [0.5, 65.0, 0.5],
                         delta: [0.0; 3],
@@ -188,16 +197,13 @@ fn remote_mount_is_installed_before_screen_init_and_keeps_all_columns() {
                     }))
                     .unwrap();
                     game.client.remote.as_mut().unwrap().level_load.finish();
-                    let open = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                    let open = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn,
                                 container,
                                 entity,
                                 species,
                                 columns| {
-                        let ty = game.res.mob_types().get(species).unwrap().clone();
-                        game.entities
-                            .mobs
-                            .push(Mob::new(entity as u32, ty, Vec3::ZERO, 0.0));
-                        game.handle_packet(C::MountScreenOpen(MountScreenOpen {
+                        game.spawn_entity(lp, entity, species, [0.0; 3], [0.0; 3]);
+                        game.handle_packet(lp, C::MountScreenOpen(MountScreenOpen {
                             container,
                             columns,
                             entity,
@@ -206,54 +212,55 @@ fn remote_mount_is_installed_before_screen_init_and_keeps_all_columns() {
                         assert_eq!(game.client.screen, Screen::Inventory);
                         assert_eq!(game.client.mount_menu.opened_mob(), Some(entity as u32));
                     };
-                    open(game, 8, 41, "minecraft:horse", 6);
+                    open(game, lp, 8, 41, "minecraft:horse", 6);
                     assert_eq!(
                         *observed.lock().unwrap(),
                         [Some("sunrise:mount6".to_owned())]
                     );
                     assert_eq!(game.mount_menu_columns(), Some(6));
-                    assert_eq!(game.slot_count(), 56);
+                    assert_eq!(game.slot_count(lp), 56);
                     let last = CHEST + 17;
                     assert_eq!(game.mount_slot_position(last), Some((170.0, 54.0)));
                     let batch = HudBatch::scratch([854, 480]);
-                    let (ox, oy) = game.inventory_origin(&batch);
-                    let hovered = game.slot_at(&batch, ox + 171.0, oy + 55.0);
+                    let (ox, oy) = game.inventory_origin(lp, &batch);
+                    let hovered = game.slot_at(lp, &batch, ox + 171.0, oy + 55.0);
                     assert_eq!(hovered, Some(last));
-                    game.handle_packet(C::ContainerSetSlot(ContainerSetSlot {
+                    game.handle_packet(lp, C::ContainerSetSlot(ContainerSetSlot {
                         container: 8,
                         slot: 19,
                         state: 5,
                         item: Some(Stack::new(game.item_id("minecraft:stone"), 3)),
                     }))
                     .unwrap();
-                    assert_eq!(game.slot_view(last).unwrap().count, 3);
-                    assert!(game.remote_menu_ops(&[(hovered, 0, Input::Pickup)]));
-                    assert!(game.slot_view(last).is_none());
-                    assert_eq!(game.carried.as_ref().unwrap().count, 3);
-                    let packets = packets_through_pong(game, &mut reader);
+                    assert_eq!(game.slot_view(lp, last).unwrap().count, 3);
+                    assert!(game.remote_menu_ops(lp, &[(hovered, 0, Input::Pickup)]));
+                    assert!(game.slot_view(lp, last).is_none());
+                    assert_eq!(lp.common.pl.carried.as_ref().unwrap().count, 3);
+                    let packets = packets_through_pong(game, lp, &mut reader);
                     assert!(packets.into_iter().any(|p| matches!(p,
                     S::ContainerClick(click) if (click.container, click.state, click.slot) == (8, 5, 19))));
 
-                    game.set_screen(Screen::Playing);
+                    game.set_screen(lp, Screen::Playing);
                     // `HorseInventoryMenu` adds its chest slots only `if (inventoryColumns > 0)`:
                     // a count whose size wraps positive (`-1431655764 * 3` is 4 as Java's `int`) lays out none.
-                    open(game, 10, 43, "minecraft:horse", -1431655764);
+                    open(game, lp, 10, 43, "minecraft:horse", -1431655764);
                     assert_eq!(game.mount_menu_columns(), Some(0));
-                    assert_eq!(game.slot_count(), 38);
+                    assert_eq!(game.slot_count(lp), 38);
                     assert_eq!(game.mount_slot_position(CHEST), None);
-                    game.set_screen(Screen::Playing);
-                    open(game, 9, 42, "minecraft:zombie_nautilus", 6);
+                    game.set_screen(lp, Screen::Playing);
+                    open(game, lp, 9, 42, "minecraft:zombie_nautilus", 6);
                     assert_eq!(game.mount_menu_columns(), Some(0));
-                    assert_eq!(game.slot_count(), 38);
+                    assert_eq!(game.slot_count(lp), 38);
                     assert_eq!(game.mount_slot_position(CHEST), None);
-                    game.handle_packet(C::ContainerSetSlot(ContainerSetSlot {
+                    game.handle_packet(lp, C::ContainerSetSlot(ContainerSetSlot {
                         container: 9,
                         slot: 2,
                         state: 1,
                         item: Some(Stack::new(game.item_id("minecraft:stone"), 1)),
                     }))
                     .unwrap();
-                    assert_eq!(game.slot_view(9).unwrap().count, 1);
+                    assert_eq!(game.slot_view(lp, 9).unwrap().count, 1);
+                });
                 });
             });
         },

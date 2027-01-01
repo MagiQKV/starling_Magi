@@ -141,7 +141,7 @@ impl<'a> Registrar<'a> {
         }
         let mut table = Table::default();
         let mut blocks = table.blocks();
-        let mut extra = BTreeSet::new();
+        let mut extra = BTreeSet::new(); // LOOKUP
         for edit in &edits {
             if let Edit::Item { block, .. } | Edit::Tag { block, .. } = edit
                 && !table.contains_block(block)
@@ -149,7 +149,7 @@ impl<'a> Registrar<'a> {
                 extra.insert(block.clone());
             }
         }
-        blocks.extend(extra);
+        blocks.extend(extra); // ORDER-FREE: sorted keys
         for edit in edits {
             match edit {
                 Edit::Item {

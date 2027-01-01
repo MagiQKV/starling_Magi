@@ -98,8 +98,9 @@ fn normal_stream_grows_and_moves_with_its_pages() {
         "an opened page has a stream"
     );
     assert_eq!(arena.bytes(), 5 * GRAIN * (24 + 16));
-    // The opened page holds no range: trimmed, its vertices and its stream go back together.
-    assert_eq!(arena.trim().len(), 2, "the empty page's buffer and stream");
+    // The opened page holds no range: trimmed, its stream goes back; its buffer is kept as
+    // the spare (Starling, `keep_spare`).
+    assert_eq!(arena.trim().len(), 1, "the empty page's stream");
     // Two pages left, each a buffer and a stream.
     assert_eq!(arena.clear().len(), 4);
     assert_eq!(arena.bytes(), 0);

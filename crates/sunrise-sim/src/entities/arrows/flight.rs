@@ -1,4 +1,5 @@
 // Included in arrows.rs to retain its private scope.
+
 /// Reusable scratch buffer for `AbstractArrow.findHitEntities` sorting.
 pub type ArrowHitScratch = Vec<(Who, Vec3, f64, TargetOrder)>;
 
@@ -34,18 +35,28 @@ impl ArrowTargets for SliceTargets<'_> {
     }
 }
 
-/// One arrow tick: whether to keep it and what it hit. An arrow that hit an
-/// entity stops there and is not kept: the game hands it to
-/// `finish_entity_hit` once it has hurt the entity.
-pub fn tick(p: &mut Projectile, scene: &ArrowScene, targets: &[(Who, Aabb)]) -> (bool, Hit) {
-    tick_to_block_contact(p, scene, targets, false)
+/// The base row an arrow's tick reads and writes: its id, position, motion and entity random.
+pub struct ArrowBody<'b> {
+    pub id: u32,
+    pub pos: &'b mut Vec3,
+    pub vel: &'b mut Vec3,
+    pub random: &'b mut sunrise_core::random::EntityRandom,
 }
 
-/// With block impact listeners, stop after moving to the captured contact and
-/// applying the flight's block effects. The caller applies the hit response, if
-/// accepted, then runs the remainder of the tick.
+/// One arrow tick: whether to keep it and what it hit. An arrow that hit an entity stops there and is not kept: the game hands it to `finish_entity_hit` once it has hurt the entity.
+pub fn tick(
+    p: &mut Projectile,
+    body: ArrowBody<'_>,
+    scene: &ArrowScene,
+    targets: &[(Who, Aabb)],
+) -> (bool, Hit) {
+    tick_to_block_contact(p, body, scene, targets, false)
+}
+
+/// With block impact listeners, stop after moving to the captured contact and applying the flight's block effects. The caller applies the hit response, if accepted, then runs the remainder of the tick.
 pub fn tick_to_block_contact(
     p: &mut Projectile,
+    body: ArrowBody<'_>,
     scene: &ArrowScene,
     targets: &[(Who, Aabb)],
     defer_block_hit: bool,
@@ -53,6 +64,7 @@ pub fn tick_to_block_contact(
     let mut scratch = ArrowHitScratch::new();
     tick_with(
         p,
+        body,
         scene,
         &SliceTargets(targets),
         true,
@@ -65,21 +77,37 @@ pub fn tick_to_block_contact(
 /// Zero-allocation live-target entry for `AbstractArrow.tick`.
 pub fn tick_to_block_contact_live(
     p: &mut Projectile,
+    body: ArrowBody<'_>,
     scene: &ArrowScene,
     targets: &impl ArrowTargets,
     defer_block_hit: bool,
     scratch: &mut ArrowHitScratch,
 ) -> (bool, Hit) {
-    tick_with(p, scene, targets, true, false, defer_block_hit, scratch)
+    tick_with(
+        p,
+        body,
+        scene,
+        targets,
+        true,
+        false,
+        defer_block_hit,
+        scratch,
+    )
 }
 
 /// `AbstractArrow.onHitBlock` for an accepted block contact.
-pub fn apply_block_contact(p: &mut Projectile, scene: &ArrowScene, block: BlockPos) {
+pub fn apply_block_contact(
+    p: &mut Projectile,
+    body: ArrowBody<'_>,
+    scene: &ArrowScene,
+    block: BlockPos,
+) {
     let Some(mut st) = p.arrow.take() else {
         return;
     };
     Ticker {
         p,
+        body,
         st: &mut st,
         scene,
         client: false,
@@ -89,15 +117,14 @@ pub fn apply_block_contact(p: &mut Projectile, scene: &ArrowScene, block: BlockP
     p.arrow = Some(st);
 }
 
-/// Run drag, gravity and the projectile base tick after a block contact. Returns
-/// false if the arrow expired. The caller publishes `PROJECTILE_LAND` first
-/// when the contact was accepted.
-pub fn finish_block_contact(p: &mut Projectile, scene: &ArrowScene) -> bool {
+/// Run drag, gravity and the projectile base tick after a block contact. Returns false if the arrow expired. The caller publishes `PROJECTILE_LAND` first when the contact was accepted.
+pub fn finish_block_contact(p: &mut Projectile, body: ArrowBody<'_>, scene: &ArrowScene) -> bool {
     let Some(mut st) = p.arrow.take() else {
         return false;
     };
     Ticker {
         p,
+        body,
         st: &mut st,
         scene,
         client: false,
@@ -109,16 +136,17 @@ pub fn finish_block_contact(p: &mut Projectile, scene: &ArrowScene) -> bool {
     keep
 }
 
-/// One arrow tick whose hit is canceled (`ProjectileImpactEvent`): the arrow
-/// flies through its full movement: not stuck, nothing hurt, no hit.
+/// One arrow tick whose hit is canceled (`ProjectileImpactEvent`): the arrow flies through its full movement: not stuck, nothing hurt, no hit.
 pub fn tick_through(
     p: &mut Projectile,
+    body: ArrowBody<'_>,
     scene: &ArrowScene,
     targets: &[(Who, Aabb)],
 ) -> (bool, Hit) {
     let mut scratch = ArrowHitScratch::new();
     tick_with(
         p,
+        body,
         scene,
         &SliceTargets(targets),
         false,
@@ -130,18 +158,19 @@ pub fn tick_through(
 /// Live-target variant of [`tick_through`].
 pub fn tick_through_live(
     p: &mut Projectile,
+    body: ArrowBody<'_>,
     scene: &ArrowScene,
     targets: &impl ArrowTargets,
     scratch: &mut ArrowHitScratch,
 ) -> (bool, Hit) {
-    tick_with(p, scene, targets, false, false, false, scratch)
+    tick_with(p, body, scene, targets, false, false, false, scratch)
 }
-/// Simulate a remote arrow without server-only despawn or block reactions.
-/// Entity hits remain authoritative on the server.
-pub fn tick_client(p: &mut Projectile, scene: &ArrowScene) -> (bool, Hit) {
+/// Simulate a remote arrow without server-only despawn or block reactions. Entity hits remain authoritative on the server.
+pub fn tick_client(p: &mut Projectile, body: ArrowBody<'_>, scene: &ArrowScene) -> (bool, Hit) {
     let mut scratch = ArrowHitScratch::new();
     let out = tick_with(
         p,
+        body,
         scene,
         &SliceTargets(&[]),
         true,
@@ -149,9 +178,7 @@ pub fn tick_client(p: &mut Projectile, scene: &ArrowScene) -> (bool, Hit) {
         false,
         &mut scratch,
     );
-    // `Entity.playSound` passes no player to `Level.playSound`, and
-    // `ClientLevel.playSeededSound` plays only for its own player: the server's
-    // sound packets carry the hit and splash. The sounds' draws still happened.
+    // `Entity.playSound` passes no player to `Level.playSound`, and `ClientLevel.playSeededSound` plays only for its own player: the server's sound packets carry the hit and splash. The sounds' draws still happened.
     if let Some(a) = p.arrow.as_mut() {
         a.events.retain(|e| !matches!(e, ArrowEvent::Sound { .. }));
     }
@@ -159,6 +186,7 @@ pub fn tick_client(p: &mut Projectile, scene: &ArrowScene) -> (bool, Hit) {
 }
 fn tick_with(
     p: &mut Projectile,
+    body: ArrowBody<'_>,
     scene: &ArrowScene,
     targets: &impl ArrowTargets,
     impact: bool,
@@ -169,12 +197,12 @@ fn tick_with(
     let Some(mut st) = p.arrow.take() else {
         return (false, Hit::None);
     };
-    // Entity.setOldPosAndRot: the renderer interpolates from here, in flight
-    // and stuck alike; ServerLevel.tickNonPassenger counts the tick.
-    p.set_old_pos_and_rot();
+    // Entity.setOldPosAndRot: the renderer interpolates from here, in flight and stuck alike; ServerLevel.tickNonPassenger counts the tick.
+    p.set_old_pos_and_rot(*body.pos);
     p.age += 1;
     let hit = Ticker {
         p,
+        body,
         st: &mut st,
         scene,
         client,
@@ -194,15 +222,10 @@ pub enum EntityHit {
     Refused,
     /// The entity turned it first (`Entity.deflection`: breezes).
     Deflected,
-    /// The target teleported away from it (`EnderMan.hurtServer` returns true,
-    /// `onHitEntity` returns before the hit sound and the discard): the arrow
-    /// flies on and falls to the ground.
+    /// The target teleported away from it (`EnderMan.hurtServer` returns true, `onHitEntity` returns before the hit sound and the discard): the arrow flies on and falls to the ground.
     Dodged,
 }
-/// `ProjectileDeflection.REVERSE` with power `0.2`: each axis of the movement
-/// is multiplied by `-0.2 * 0.5` (`-0.1`), and the yaw turns `170 + nextFloat * 20`
-/// degrees. No hit sound. One left almost still (`lengthSqr < 1e-7`) drops its
-/// pickup when that is ALLOWED, then is discarded.
+/// `ProjectileDeflection.REVERSE` with power `0.2`: each axis of the movement is multiplied by `-0.2 * 0.5` (`-0.1`), and the yaw turns `170 + nextFloat * 20` degrees. No hit sound. One left almost still (`lengthSqr < 1e-7`) drops its pickup when that is ALLOWED, then is discarded.
 pub fn deflect_reverse(
     velocity: &mut Vec3,
     yaw: &mut f32,
@@ -223,19 +246,23 @@ pub fn deflect_reverse(
     }
 }
 /// The rest of the tick of an arrow that hit an entity: whether to keep it.
-pub fn finish_entity_hit(p: &mut Projectile, scene: &ArrowScene, outcome: EntityHit) -> bool {
+pub fn finish_entity_hit(
+    p: &mut Projectile,
+    body: ArrowBody<'_>,
+    scene: &ArrowScene,
+    outcome: EntityHit,
+) -> bool {
     let Some(mut st) = p.arrow.take() else {
         return false;
     };
-    let trident = matches!(p.kind, ProjectileKind::Trident);
     let mut ticker = Ticker {
         p,
+        body,
         st: &mut st,
         scene,
         client: false,
     };
     match outcome {
-        EntityHit::Hurt | EntityHit::Refused if trident => ticker.trident_bounce(),
         EntityHit::Hurt => {
             ticker.hit_sound();
             // A piercing arrow flies on (`getPierceLevel() <= 0` discards).
@@ -244,12 +271,7 @@ pub fn finish_entity_hit(p: &mut Projectile, scene: &ArrowScene, outcome: Entity
             }
         }
         EntityHit::Refused => ticker.turn_back(),
-        EntityHit::Dodged => {
-            if trident {
-                ticker.st.dealt_damage = true;
-            }
-        }
-        EntityHit::Deflected => {}
+        EntityHit::Dodged | EntityHit::Deflected => {}
     }
     ticker.finish();
     p.stuck = st.in_ground;
@@ -275,16 +297,14 @@ pub fn record_pierce_hit(p: &mut Projectile, who: Who) -> bool {
 }
 
 /// Apply one entity hit's side effects inside `AbstractArrow.hitTargetsOrDeflectSelf`.
-pub fn apply_pierce_hit(p: &mut Projectile, outcome: EntityHit) {
+pub fn apply_pierce_hit(p: &mut Projectile, body: ArrowBody<'_>, outcome: EntityHit) {
     let Some(mut st) = p.arrow.take() else {
         return;
     };
     match outcome {
         EntityHit::Hurt => {
-            let pitch = 1.2 / (p.entity_random().next_float() * 0.2 + 0.9);
-            let sound = if matches!(p.kind, ProjectileKind::Trident) {
-                ArrowSound::TridentHitGround
-            } else if st.crossbow_hit_sound {
+            let pitch = 1.2 / (body.random.next_float() * 0.2 + 0.9);
+            let sound = if st.crossbow_hit_sound {
                 ArrowSound::CrossbowHit
             } else {
                 ArrowSound::HitGround
@@ -299,7 +319,7 @@ pub fn apply_pierce_hit(p: &mut Projectile, outcome: EntityHit) {
             }
         }
         EntityHit::Refused => {
-            deflect_reverse(&mut p.core.velocity, &mut p.yaw, &mut st, &mut p.random.0);
+            deflect_reverse(body.vel, &mut p.yaw, &mut st, body.random);
         }
         EntityHit::Dodged | EntityHit::Deflected => {}
     }
@@ -309,6 +329,7 @@ pub fn apply_pierce_hit(p: &mut Projectile, outcome: EntityHit) {
 /// Next iteration of `AbstractArrow.stepMoveAndHit` for a piercing arrow.
 pub fn step_pierce_next(
     p: &mut Projectile,
+    body: ArrowBody<'_>,
     scene: &ArrowScene,
     targets: &[(Who, Aabb)],
     end: Vec3,
@@ -317,6 +338,7 @@ pub fn step_pierce_next(
     let mut scratch = ArrowHitScratch::new();
     step_pierce_next_live(
         p,
+        body,
         scene,
         &SliceTargets(targets),
         end,
@@ -329,6 +351,7 @@ pub fn step_pierce_next(
 /// Live-target continuation sweep of `AbstractArrow.stepMoveAndHit`.
 pub fn step_pierce_next_live(
     p: &mut Projectile,
+    body: ArrowBody<'_>,
     scene: &ArrowScene,
     targets: &impl ArrowTargets,
     end: Vec3,
@@ -342,6 +365,7 @@ pub fn step_pierce_next_live(
     let out = {
         let mut ticker = Ticker {
             p,
+            body,
             st: &mut st,
             scene,
             client: false,
@@ -355,13 +379,14 @@ pub fn step_pierce_next_live(
 }
 
 /// Run drag, gravity, fluids, fire, and shoot event once after a piercing arrow's `stepMoveAndHit`.
-pub fn finish_pierce_tick(p: &mut Projectile, scene: &ArrowScene) -> bool {
+pub fn finish_pierce_tick(p: &mut Projectile, body: ArrowBody<'_>, scene: &ArrowScene) -> bool {
     let Some(mut st) = p.arrow.take() else {
         return false;
     };
     {
         let mut ticker = Ticker {
             p,
+            body,
             st: &mut st,
             scene,
             client: false,
@@ -375,25 +400,21 @@ pub fn finish_pierce_tick(p: &mut Projectile, scene: &ArrowScene) -> bool {
 }
 struct Ticker<'p, 's, 'a, 'r> {
     p: &'p mut Projectile,
+    body: ArrowBody<'p>,
     st: &'s mut ArrowState,
     scene: &'s ArrowScene<'a, 'r>,
     client: bool,
 }
 impl Ticker<'_, '_, '_, '_> {
     fn position(&self) -> Vec3 {
-        self.p.core.position
+        *self.body.pos
     }
     fn block_position(&self) -> BlockPos {
-        BlockPos::containing(self.p.core.position)
+        BlockPos::containing(*self.body.pos)
     }
     /// `Entity.isInRain`: at the block position or the top of the box.
     fn in_rain(&self) -> bool {
-        self.scene.in_rain(self.p.core.position)
-    }
-    /// Whether this is a `ThrownTrident` (`AbstractArrow` with its own water
-    /// inertia, sounds and hit).
-    fn trident(&self) -> bool {
-        matches!(self.p.kind, ProjectileKind::Trident)
+        self.scene.in_rain(*self.body.pos)
     }
     fn tick(
         &mut self,
@@ -402,12 +423,8 @@ impl Ticker<'_, '_, '_, '_> {
         defer_block_hit: bool,
         scratch: &mut ArrowHitScratch,
     ) -> Hit {
-        // ThrownTrident.tick.
-        if self.trident() && self.st.in_ground_time > 4 {
-            self.st.dealt_damage = true;
-        }
         let physics = !self.st.no_physics;
-        let movement = self.p.core.velocity;
+        let movement = *self.body.vel;
         let block_pos = self.block_position();
         let state = self.scene.block(block_pos);
         if !self.scene.is_air(state) && physics {
@@ -423,7 +440,7 @@ impl Ticker<'_, '_, '_, '_> {
                 .iter()
                 .any(|b| b.move_by(origin).contains(at));
             if inside && !self.st.canceled_impact_inside {
-                self.p.core.velocity = Vec3::ZERO;
+                *self.body.vel = Vec3::ZERO;
                 self.st.in_ground = true;
             }
             self.st.canceled_impact_inside &= inside;
@@ -453,16 +470,13 @@ impl Ticker<'_, '_, '_, '_> {
                 let at = self.position();
                 self.apply_effects_from_blocks(at, at);
             }
-            // Arrow.tick on the server: a tipped arrow stuck for 600 ticks sends
-            // entity event 0 (the clients' burst of particles in its colour,
-            // `handleEntityEvent`) and turns into a plain arrow. The flight
-            // and ground particles are the clients' own (`Level.isClientSide`).
+            // Arrow.tick on the server: a tipped arrow stuck for 600 ticks sends entity event 0 (the clients' burst of particles in its colour, `handleEntityEvent`) and turns into a plain arrow. The flight and ground particles are the clients' own (`Level.isClientSide`).
             if !self.client
                 && self.st.in_ground_time >= 600
                 && let Some(color) = self.st.potion_color()
             {
                 self.st.events.push(ArrowEvent::PotionPuff {
-                    id: self.p.core.id,
+                    id: self.body.id,
                     color,
                 });
                 self.st.pickup_item = crate::items::ItemStack::new("minecraft:arrow", 1);
@@ -472,10 +486,9 @@ impl Ticker<'_, '_, '_, '_> {
         self.st.in_ground_time = 0;
         let original = self.position();
         if self.st.was_touching_water {
-            // getWaterInertia (0.99 for a trident), then the bubbles behind it.
-            let inertia = if self.trident() { 0.99f32 } else { 0.6f32 };
-            self.p.core.velocity = self.p.core.velocity.scale(f64::from(inertia));
-            let v = self.p.core.velocity;
+            // getWaterInertia (0.6F), then the bubbles behind it.
+            *self.body.vel = self.body.vel.scale(f64::from(0.6f32));
+            let v = *self.body.vel;
             for _ in 0..4 {
                 self.st.events.push(ArrowEvent::Particle {
                     kind: ArrowParticle::Bubble,
@@ -525,7 +538,7 @@ impl Ticker<'_, '_, '_, '_> {
                 return hit;
             }
         } else {
-            self.p.core.position = end;
+            *self.body.pos = end;
             self.apply_effects_from_blocks(original, end);
             if physics {
                 self.st.canceled_impact_inside = true;
@@ -534,13 +547,12 @@ impl Ticker<'_, '_, '_, '_> {
         self.finish();
         hit
     }
-    /// The end of a tick in flight: drag and gravity, then `Projectile.tick`
-    /// and `Entity.baseTick`'s fluid and fire phases.
+    /// The end of a tick in flight: drag and gravity, then `Projectile.tick` and `Entity.baseTick`'s fluid and fire phases.
     fn finish(&mut self) {
         self.st.pierce_step = None;
         let physics = !self.st.no_physics;
         if !self.st.was_touching_water {
-            self.p.core.velocity = self.p.core.velocity.scale(f64::from(0.99f32));
+            *self.body.vel = self.body.vel.scale(f64::from(0.99f32));
         }
         let gravity = self.p.get_gravity();
         if physics && !self.st.in_ground && gravity != 0.0 {
@@ -571,20 +583,18 @@ impl Ticker<'_, '_, '_, '_> {
         }
         self.st.first_tick = false;
     }
-    /// `getDeltaMovement().add(0, y, 0)`: the zeros added to x and z also
-    /// turn a negative zero positive.
+    /// `getDeltaMovement().add(0, y, 0)`: the zeros added to x and z also turn a negative zero positive.
     fn add_velocity(&mut self, y: f64) {
-        let v = self.p.core.velocity;
-        self.p.core.velocity = Vec3::new(v.x + 0.0, v.y + y, v.z + 0.0);
+        let v = *self.body.vel;
+        *self.body.vel = Vec3::new(v.x + 0.0, v.y + y, v.z + 0.0);
     }
-    /// `Projectile.checkLeftOwner`: out of the owner's vehicle tree once the arrow's
-    /// box, swept by its motion and grown by 1, no longer touches any pickable member.
+    /// `Projectile.checkLeftOwner`: out of the owner's vehicle tree once the arrow's box, swept by its motion and grown by 1, no longer touches any pickable member.
     fn check_left_owner(&mut self, targets: &impl ArrowTargets) {
         if self.p.left_owner {
             return;
         }
-        let swept = bounds(self.p.core.position)
-            .expand_towards(self.p.core.velocity)
+        let swept = bounds(*self.body.pos)
+            .expand_towards(*self.body.vel)
             .inflate(Vec3::new(1.0, 1.0, 1.0));
         self.p.left_owner = self
             .p
@@ -602,15 +612,14 @@ impl Ticker<'_, '_, '_, '_> {
     /// `AbstractArrow.startFalling`.
     fn start_falling(&mut self) {
         self.st.in_ground = false;
-        let v = self.p.core.velocity;
-        let x = f64::from(self.p.entity_random().next_float() * 0.2);
-        let y = f64::from(self.p.entity_random().next_float() * 0.2);
-        let z = f64::from(self.p.entity_random().next_float() * 0.2);
-        self.p.core.velocity = Vec3::new(v.x * x, v.y * y, v.z * z);
+        let v = *self.body.vel;
+        let x = f64::from(self.body.random.next_float() * 0.2);
+        let y = f64::from(self.body.random.next_float() * 0.2);
+        let z = f64::from(self.body.random.next_float() * 0.2);
+        *self.body.vel = Vec3::new(v.x * x, v.y * y, v.z * z);
         self.st.life = 0;
     }
-    /// `AbstractArrow.findHitEntities` (or `ThrownTrident.findHitEntity` singleton sweep)
-    /// into reusable `scratch`, sorted by distance squared to actual entity position.
+    /// `AbstractArrow.findHitEntities` into reusable `scratch`, sorted by distance squared to actual entity position.
     fn find_hit_entities(
         &self,
         from: Vec3,
@@ -619,33 +628,12 @@ impl Ticker<'_, '_, '_, '_> {
         scratch: &mut ArrowHitScratch,
     ) {
         scratch.clear();
-        // ThrownTrident.findHitEntity: none once it has dealt damage.
-        if self.st.dealt_damage {
-            return;
-        }
         let margin = compute_margin(self.p.age as i32);
         let area = bounds(from)
-            .expand_towards(self.p.core.velocity)
+            .expand_towards(*self.body.vel)
             .inflate(Vec3::new(1.0, 1.0, 1.0));
         let owner = self.p.collision_owner();
         let left_owner = self.p.left_owner;
-        // ThrownTrident.findHitEntities wraps the singleton ProjectileUtil.getEntityHitResult.
-        if self.trident() {
-            let mut nearest = NearestHit::new();
-            targets.visit(|c| {
-                if !left_owner && owner.is_some_and(|o| targets.owner_tree_contains(o, c.who)) {
-                    return;
-                }
-                if self.st.pierced.contains(&c.who) {
-                    return;
-                }
-                nearest.consider(c, area, from, end, margin);
-            });
-            if let Some((who, at)) = nearest.finish() {
-                scratch.push((who, at, 0.0, TargetOrder::dragon_part(0)));
-            }
-            return;
-        }
         targets.visit(|c| {
             if !c.bounds.intersects(area) || self.st.pierced.contains(&c.who) {
                 return;
@@ -673,7 +661,7 @@ impl Ticker<'_, '_, '_, '_> {
     ) -> (Hit, Vec<(Who, Vec3)>) {
         self.find_hit_entities(from, end, targets, scratch);
         let next = scratch.first().map_or(end, |h| h.1);
-        self.p.core.position = next;
+        *self.body.pos = next;
         self.apply_effects_from_blocks(from, next);
         if let Some(&(who, at, _, _)) = scratch.first() {
             let rest = if scratch.len() > 1 {
@@ -723,7 +711,7 @@ impl Ticker<'_, '_, '_, '_> {
         let end = block.map_or(to, |b| b.0);
         let (hit, rest) = self.step_once(from, end, block, targets, defer_block_hit, scratch);
         // Keep the hit batch even at pierce 0: a refused hit (e.g. FallingBlock) continues the batch.
-        if matches!(hit, Hit::Entity { .. }) && !self.trident() {
+        if matches!(hit, Hit::Entity { .. }) {
             self.st.pierce_step = Some(PierceStep {
                 end,
                 block,
@@ -732,9 +720,7 @@ impl Ticker<'_, '_, '_, '_> {
         }
         hit
     }
-    /// `ProjectileUtil.getManyEntityHitResult` for one entity box: where the
-    /// path enters it, else where it enters the box grown by `margin`, if a
-    /// line from there towards the centre (stopped by blocks) reaches the box.
+    /// `ProjectileUtil.getManyEntityHitResult` for one entity box: where the path enters it, else where it enters the box grown by `margin`, if a line from there towards the centre (stopped by blocks) reaches the box.
     fn entity_hit(&self, b: &Aabb, from: Vec3, to: Vec3, margin: f64) -> Option<Vec3> {
         if let Some(at) = b.clip(from, to) {
             return Some(at);
@@ -754,12 +740,10 @@ impl Ticker<'_, '_, '_, '_> {
     }
     /// `playSound(soundEvent, 1, 1.2 / (random * 0.2 + 0.9))`.
     fn hit_sound(&mut self) {
-        let pitch = 1.2 / (self.p.entity_random().next_float() * 0.2 + 0.9);
+        let pitch = 1.2 / (self.body.random.next_float() * 0.2 + 0.9);
         // CrossbowItem.createProjectile: its arrows hit with the crossbow's sound.
         let crossbow = self.st.crossbow_hit_sound;
-        let sound = if self.trident() {
-            ArrowSound::TridentHitGround
-        } else if crossbow {
+        let sound = if crossbow {
             ArrowSound::CrossbowHit
         } else {
             ArrowSound::HitGround
@@ -770,39 +754,20 @@ impl Ticker<'_, '_, '_, '_> {
             pitch,
         });
     }
-    /// `ThrownTrident.onHitEntity` after the hurt, whether it landed or not:
-    /// the hit sound, then `deflect(REVERSE, ..., (0.02, 0.2, 0.02))`. The
-    /// trident keeps flying (it has dealt its damage) and falls.
-    fn trident_bounce(&mut self) {
-        self.st.dealt_damage = true;
-        self.st.events.push(ArrowEvent::Sound {
-            sound: ArrowSound::TridentHit,
-            volume: 1.0,
-            pitch: 1.0,
-        });
-        // ProjectileDeflection.REVERSE.
-        let rotation = 170.0 + self.p.entity_random().next_float() * 20.0;
-        let v = self.p.core.velocity;
-        self.p.core.velocity = Vec3::new(v.x * (-0.02 * 0.5), v.y * (-0.2 * 0.5), v.z * (-0.02 * 0.5));
-        self.p.yaw += rotation;
-    }
-    /// `onHitEntity` when the entity took no damage: `deflect(REVERSE, 0.2)`,
-    /// a half turn give or take ten degrees at a tenth of the speed; one
-    /// left almost still drops its pickup (ALLOWED) and is discarded.
+    /// `onHitEntity` when the entity took no damage: `deflect(REVERSE, 0.2)`, a half turn give or take ten degrees at a tenth of the speed; one left almost still drops its pickup (ALLOWED) and is discarded.
     fn turn_back(&mut self) {
         deflect_reverse(
-            &mut self.p.core.velocity,
+            &mut *self.body.vel,
             &mut self.p.yaw,
             self.st,
-            &mut self.p.random.0,
+            self.body.random,
         );
     }
-    /// `AbstractArrow.onHitBlock`: back off the face by 0.05 along each axis
-    /// it moved on, stop, and stick.
+    /// `AbstractArrow.onHitBlock`: back off the face by 0.05 along each axis it moved on, stop, and stick.
     fn on_hit_block(&mut self, pos: BlockPos, state: BlockStateId) {
         self.st.last_state = Some(state);
         // BlockState.onProjectileHit still sees the deltaMovement it hit at.
-        self.st.hit_speed = self.p.core.velocity.length();
+        self.st.hit_speed = self.body.vel.length();
         // Projectile.onHitBlock: BlockState.onProjectileHit.
         if !self.client
             && self.st.on_fire()
@@ -814,14 +779,14 @@ impl Ticker<'_, '_, '_, '_> {
                 owner: self.p.owner,
             });
         }
-        let v = self.p.core.velocity;
+        let v = *self.body.vel;
         let offset = f64::from(0.05f32);
-        self.p.core.position = Vec3::new(
-            self.p.core.position.x - signum(v.x) * offset,
-            self.p.core.position.y - signum(v.y) * offset,
-            self.p.core.position.z - signum(v.z) * offset,
+        *self.body.pos = Vec3::new(
+            self.body.pos.x - signum(v.x) * offset,
+            self.body.pos.y - signum(v.y) * offset,
+            self.body.pos.z - signum(v.z) * offset,
         );
-        self.p.core.velocity = Vec3::ZERO;
+        *self.body.vel = Vec3::ZERO;
         self.hit_sound();
         self.st.in_ground = true;
         self.st.shake = 7;
@@ -833,8 +798,7 @@ impl Ticker<'_, '_, '_, '_> {
         self.st.pierced_killed.clear();
         self.st.pierce_step = None;
     }
-    /// `Projectile.mayInteract`: a mob's arrows need `mob_griefing`, or a
-    /// mod's yes for the owner (NeoForge's `canEntityGrief(level, owner)`).
+    /// `Projectile.mayInteract`: a mob's arrows need `mob_griefing`, or a mod's yes for the owner (NeoForge's `canEntityGrief(level, owner)`).
     fn may_interact(&self) -> bool {
         match self.p.owner {
             Some(Who::Mob(owner)) => match self.scene.mob_hooks {
@@ -844,7 +808,8 @@ impl Ticker<'_, '_, '_, '_> {
             None => {
                 !self
                     .p
-                    .owner_uuid
+                    .owner_ref
+                    .map(|o| crate::store::base::u128_to_uuid(o.uuid()))
                     .is_some_and(|u| self.scene.owners.non_player_entity(u))
                     || self.scene.mob_griefing
             }
@@ -877,11 +842,7 @@ impl Ticker<'_, '_, '_, '_> {
             _ => None,
         }
     }
-    /// `Entity.applyEffectsFromBlocks`: the sweep keeps the arrow's
-    /// bubble-column pushes and applies the fire effects; the part's contact
-    /// fires at the batch that ticks it (Game::sweep_projectile_inside), on
-    /// the shared walk, as items' and the other projectiles' do — this own
-    /// walk no longer records it for the drain.
+    /// `Entity.applyEffectsFromBlocks`: the sweep keeps the arrow's bubble-column pushes and applies the fire effects; the part's contact fires at the batch that ticks it (Game::sweep_projectile_inside), on the shared walk, as items' and the other projectiles' do — this own walk no longer records it for the drain.
     fn apply_effects_from_blocks(&mut self, from: Vec3, to: Vec3) {
         if self.st.removed || self.st.no_physics {
             return;
@@ -897,8 +858,7 @@ impl Ticker<'_, '_, '_, '_> {
         self.st.fire_ticks = fire_ticks;
         if extinguished {
             // Entity.playEntityOnFireExtinguishedSound: keep the entity RNG order.
-            let pitch = 1.6
-                + (self.p.entity_random().next_float() - self.p.entity_random().next_float()) * 0.4;
+            let pitch = 1.6 + (self.body.random.next_float() - self.body.random.next_float()) * 0.4;
             self.st.events.push(ArrowEvent::Sound {
                 sound: ArrowSound::Extinguish,
                 volume: 0.7,
@@ -938,8 +898,7 @@ impl ArrowScene<'_, '_> {
                 p.z,
             ))
     }
-    /// The water membership used by `AbstractArrow.tick` on the next tick.
-    /// Only query the fluid; callers keep their own movement and splash logic.
+    /// The water membership used by `AbstractArrow.tick` on the next tick. Only query the fluid; callers keep their own movement and splash logic.
     pub fn in_water(&self, at: Vec3) -> bool {
         let b = bounds(at).deflate(Vec3::new(0.001, 0.001, 0.001));
         let lo = b.min_position();
@@ -974,10 +933,7 @@ impl ArrowScene<'_, '_> {
         }
         false
     }
-    /// `Entity.applyEffectsFromBlocks` for arrows and player-thrown tridents.
-    /// The caller handles `isAffectedByBlocks`, initial water/rain clearing and
-    /// `baseTick`. `visit` preserves arrow contact hooks and bubble pushes.
-    /// Returns the fire timer and whether to play the extinguishing sound.
+    /// `Entity.applyEffectsFromBlocks` for arrows. The caller handles `isAffectedByBlocks`, initial water/rain clearing and `baseTick`. `visit` preserves arrow contact hooks and bubble pushes. Returns the fire timer and whether to play the extinguishing sound.
     pub fn apply_block_effects(
         &self,
         from: Vec3,
@@ -986,14 +942,13 @@ impl ArrowScene<'_, '_> {
         mut visit: impl FnMut(BlockStateId, BlockPos, bool),
     ) -> (i32, bool) {
         let previous_fire = fire_ticks;
-        let mut visited = crate::fast_hash::FxHashSet::default();
+        let mut visited = crate::fast_hash::FxHashSet::default(); // LOOKUP
         let mut effects = Collector::default();
         let mut walk = ArrowInside {
             scene: self,
             visit: &mut visit,
         };
-        // The shared walk: one movement with no original, its 16-iteration
-        // budget, then the target alone when the budget ran out.
+        // The shared walk: one movement with no original, its 16-iteration budget, then the target alone when the budget ran out.
         let _ = crate::block_contact::sweep_movements(
             &mut walk,
             &[sunrise_world::entity_move::MovementRecord {
@@ -1051,9 +1006,7 @@ impl ArrowScene<'_, '_> {
         bounds(from).collided_along_vector(to.subtract(from), &[b])
     }
 }
-/// An arrow's view of the shared inside walk: the scene's blocks, every block
-/// the whole block, the bubble column and contact hooks through `visit`, the
-/// fire's and the fluid's own effects queued into the arrow's collector.
+/// An arrow's view of the shared inside walk: the scene's blocks, every block the whole block, the bubble column and contact hooks through `visit`, the fire's and the fluid's own effects queued into the arrow's collector.
 struct ArrowInside<'s, 'a, 'b, F> {
     scene: &'s ArrowScene<'a, 'b>,
     visit: &'s mut F,
@@ -1135,8 +1088,7 @@ impl FluidHeightWorld for &ArrowScene<'_, '_> {
         Ok(self.fluids.sturdy(state, Direction::Down))
     }
 }
-/// `InsideBlockEffectType`s an arrow meets, in their apply order (FREEZE
-/// needs powder snow, which an arrow's collision context passes through).
+/// `InsideBlockEffectType`s an arrow meets, in their apply order (FREEZE needs powder snow, which an arrow's collision context passes through).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Effect {
     ClearFreeze,
@@ -1150,8 +1102,7 @@ const EFFECT_ORDER: [Effect; 4] = [
     Effect::LavaIgnite,
     Effect::Extinguish,
 ];
-/// `InsideBlockEffectApplier.StepBasedCollector`: each step's effects once,
-/// in type order, steps in the order they were reached.
+/// `InsideBlockEffectApplier.StepBasedCollector`: each step's effects once, in type order, steps in the order they were reached.
 struct Collector {
     last_step: i32,
     step: [bool; 4],
@@ -1212,13 +1163,13 @@ impl CurrentTarget for Ticker<'_, '_, '_, '_> {
         false
     }
     fn velocity(&mut self) -> Result<Vec3, Error> {
-        Ok(self.p.core.velocity)
+        Ok(*self.body.vel)
     }
     fn add_delta_movement(&mut self, delta: Vec3) -> Result<(), Error> {
-        let v = self.p.core.velocity;
+        let v = *self.body.vel;
         let sum = Vec3::new(v.x + delta.x, v.y + delta.y, v.z + delta.z);
         if delta.is_finite() && sum.is_finite() {
-            self.p.core.velocity = sum;
+            *self.body.vel = sum;
         }
         Ok(())
     }
@@ -1228,7 +1179,7 @@ impl FluidInteractionWorld for Ticker<'_, '_, '_, '_> {
     type Chunk = ();
     fn interaction_box(&mut self) -> Result<Option<Aabb>, Error> {
         Ok(Some(
-            bounds(self.p.core.position).deflate(Vec3::new(0.001, 0.001, 0.001)),
+            bounds(*self.body.pos).deflate(Vec3::new(0.001, 0.001, 0.001)),
         ))
     }
     fn loaded_chunk(&mut self, x: i32, z: i32) -> Result<Option<()>, Error> {
@@ -1242,16 +1193,16 @@ impl FluidInteractionWorld for Ticker<'_, '_, '_, '_> {
         })
     }
     fn bounding_box_min_y(&self) -> f64 {
-        self.p.core.position.y
+        self.body.pos.y
     }
     fn block_x(&self) -> i32 {
-        self.p.core.position.x.floor() as i32
+        self.body.pos.x.floor() as i32
     }
     fn eye_y(&mut self) -> Result<f64, Error> {
-        Ok(self.p.core.position.y + f64::from(EYE_HEIGHT))
+        Ok(self.body.pos.y + f64::from(EYE_HEIGHT))
     }
     fn block_z(&self) -> i32 {
-        self.p.core.position.z.floor() as i32
+        self.body.pos.z.floor() as i32
     }
     fn fluid_state(&mut self, p: BlockPos) -> Result<FluidState, Error> {
         Ok(self.scene.fluids.fluid(self.scene.block(p)))
@@ -1339,16 +1290,16 @@ impl WaterSplashWorld for Ticker<'_, '_, '_, '_> {
         Ok(None)
     }
     fn velocity(&mut self, _: ()) -> Result<Vec3, Error> {
-        Ok(self.p.core.velocity)
+        Ok(*self.body.vel)
     }
     fn splash_sound(&mut self, _: bool) -> Result<(), Error> {
         Ok(())
     }
     fn random_float(&mut self) -> Result<f32, Error> {
-        Ok(self.p.entity_random().next_float())
+        Ok(self.body.random.next_float())
     }
     fn random_double(&mut self) -> Result<f64, Error> {
-        Ok(self.p.entity_random().next_double())
+        Ok(self.body.random.next_double())
     }
     fn play_sound(&mut self, _: (), volume: f32, pitch: f32) -> Result<(), Error> {
         self.st.events.push(ArrowEvent::Sound {
@@ -1359,7 +1310,7 @@ impl WaterSplashWorld for Ticker<'_, '_, '_, '_> {
         Ok(())
     }
     fn position(&self) -> Vec3 {
-        self.p.core.position
+        *self.body.pos
     }
     fn width(&self) -> f32 {
         WIDTH

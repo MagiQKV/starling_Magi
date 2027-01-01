@@ -6,8 +6,8 @@
 //! where each start's bundle and each stop's removal ends in it (`TrackEvent::at`). The game
 //! sends it up to each of those packets, tells the mods, and goes on (`send_tracking_out`); the
 //! players' own state follows the pass as before (`finish_tracking_pass`).
-use super::Hub;
-use crate::lan::Body;
+use super::{Hub, HubLevelId};
+use crate::lan::{Body, PlayerProgress};
 
 /// Whether a native mod hears tracking: only then does a pass keep its output for the game.
 pub(super) fn tracking_listened() -> bool {
@@ -35,7 +35,7 @@ impl Hub {
     /// After the game told the mods of the level's pass, or where nothing tells them (a client's
     /// hub, a caller of `tick`): what is still kept goes out, then the players' own state, which
     /// follows the pass.
-    pub fn finish_tracking_pass(&mut self) {
+    pub fn finish_tracking_pass(&mut self, level: HubLevelId, players: &mut impl PlayerProgress) {
         let kept: Vec<(u32, Vec<Body>)> = self
             .native_tracking
             .iter_mut()
@@ -51,7 +51,7 @@ impl Hub {
             let _ = self.send_tracking_out(conn, bodies);
         }
         if std::mem::take(&mut self.players_after_tracking) {
-            self.sync_players();
+            self.sync_players(level, players);
         }
     }
 }

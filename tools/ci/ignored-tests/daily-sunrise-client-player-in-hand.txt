@@ -1,0 +1,3 @@
+# Daily row for the acting player's boxes across nested guest turns (needs prepared resources).
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-client cut_layout::game::server_side::native_guest_turn_tests::nested_guest_turns_keep_the_player_boxes_and_restore_the_outer_values lib daily resources

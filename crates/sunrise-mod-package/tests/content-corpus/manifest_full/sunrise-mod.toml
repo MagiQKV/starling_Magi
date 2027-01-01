@@ -9,6 +9,7 @@ credits = "Thanks to the makers of the test fixtures."
 homepage = "https://example.test/manifest-full"
 issues = "http://example.test/manifest-full/issues"
 api = "0.2"
+game = "26.3"
 side = "both"
 capabilities = ["registries"]
 namespaces = ["mineral-lab", "lab.notes"]

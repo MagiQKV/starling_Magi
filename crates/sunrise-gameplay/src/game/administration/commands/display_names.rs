@@ -4,41 +4,48 @@
 //! `Nameable.getPlainTextName` for the selector's `name=`.
 use super::Target;
 use crate::game::ServerGame;
+use crate::game::server_side::acting_state::mob_key_of;
 use sunrise_game_data::text::Text;
 
 impl ServerGame<'_> {
     /// `Nameable.getPlainTextName`: `getName().getString()`, the name without
     /// the team's prefix and suffix that `getDisplayName` adds.
-    pub(in crate::game) fn target_plain_name(&self, t: Target) -> String {
+    pub(in crate::game) fn target_plain_name(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        t: Target,
+    ) -> String {
         match t {
-            Target::Player => self.acting_player_name().to_owned(),
+            Target::Player => self.acting_player_name(lp).to_owned(),
             Target::Guest(conn) => self
                 .command_guest(conn)
                 .map_or_else(String::new, |g| g.name.clone()),
-            Target::Mob(id) => self
-                .common
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == id)
-                .map_or_else(String::new, |m| m.command_name().plain()),
-            other => self.target_base_name(other).plain(),
+            Target::Mob(id) => mob_key_of(lp, id)
+                .and_then(|key| {
+                    sunrise_sim::mobs::mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key)
+                })
+                .map_or_else(String::new, |r| r.mob.command_name(r.synced).plain()),
+            other => self.target_base_name(lp, other).plain(),
         }
     }
     /// Capture enough of `t` before `/kill` removes its storage to build
     /// `Entity.getDisplayName` afterwards (`KillCommand` calls `getDisplayName`
     /// after `entity.kill`, when `Scoreboard.entityRemoved` has already left
     /// any team for removed non-player entities).
-    pub(in crate::game) fn capture_kill_display(&self, t: Target) -> KillDisplay {
+    pub(in crate::game) fn capture_kill_display(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        t: Target,
+    ) -> KillDisplay {
         match t {
             Target::Player | Target::Guest(_) | Target::Mob(_) => {
-                KillDisplay::Ready(self.target_name(t))
+                KillDisplay::Ready(self.target_name(lp, t))
             }
             other => KillDisplay::Entity {
-                kind: self.target_type(other),
+                kind: self.target_type(lp, other),
                 uuid: sunrise_gameplay_common::game::commands_common::target_id(other)
-                    .and_then(|id| self.common.persist.uuid_of(id)),
-                name: self.target_base_name(other),
+                    .and_then(|id| self.entity_uuid_in_level(lp, id)),
+                name: self.target_base_name(lp, other),
             },
         }
     }

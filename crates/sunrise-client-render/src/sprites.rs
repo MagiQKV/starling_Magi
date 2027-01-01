@@ -133,6 +133,7 @@ impl SpriteAnimation {
         }
         Ok(out)
     }
+    /// Square RGBA bytes of `frame`; its edge may differ from the finished atlas edge `Sprites::size`.
     pub fn pixels(&self, frame: usize) -> &[u8] {
         &self.frames[frame]
     }
@@ -180,7 +181,7 @@ pub struct Sprites {
     pub(crate) oversized: std::collections::BTreeMap<u32, (u32, Vec<u8>)>,
     /// Each layer's LabPBR maps (`_n` normals, `_s` specular) beside its texture: their
     /// frames at their own resolution (square).
-    pbr: Vec<[Option<(u32, Vec<Vec<u8>>)>; 2]>,
+    pbr: Vec<[Option<(u32, Arc<Vec<Vec<u8>>>)>; 2]>,
     /// The layers' normal and specular maps at `pbr_size`, layer after layer, set by
     /// [`Sprites::finish`]: empty when no texture has either.
     pub normals: Vec<u8>,
@@ -272,18 +273,45 @@ fn side_within(start: u32, layers: u64, bytes: u64) -> u32 {
     size
 }
 /// Reduce data maps by selecting whole texels: material IDs and sentinel bytes cannot be averaged.
-fn shrink_map(frame: Vec<u8>, side: u32, max: u32) -> (u32, Vec<u8>) {
-    if side <= max || !side.is_power_of_two() || !max.is_power_of_two() {
-        return (side, frame);
+/// Nearest-resample a square RGBA frame directly into `out`.
+pub(crate) fn resample_into(frame: &[u8], from: u32, to: u32, out: &mut Vec<u8>) {
+    if from == 0 || to == 0 {
+        return;
     }
-    (max, resample(&frame, side, max))
-}
-/// Nearest-resample a square RGBA frame to another square size.
-pub(crate) fn resample(frame: &[u8], from: u32, to: u32) -> Vec<u8> {
     if from == to {
-        return frame.to_vec();
+        out.extend_from_slice(frame);
+        return;
     }
-    let mut out = Vec::with_capacity((to * to * 4) as usize);
+    let from_usize = from as usize;
+    let to_usize = to as usize;
+    out.reserve(to_usize * to_usize * 4);
+    if to > from && to.is_multiple_of(from) {
+        let scale = to_usize / from_usize;
+        let row_bytes = to_usize * 4;
+        for src_row in frame.chunks_exact(from_usize * 4) {
+            let row_start = out.len();
+            for pixel in src_row.as_chunks::<4>().0 {
+                for _ in 0..scale {
+                    out.extend_from_slice(pixel);
+                }
+            }
+            for _ in 1..scale {
+                out.extend_from_within(row_start..row_start + row_bytes);
+            }
+        }
+        return;
+    }
+    if from > to && from.is_multiple_of(to) {
+        let step = from_usize / to_usize;
+        for row in 0..to_usize {
+            let src_row = row * step * from_usize;
+            for column in 0..to_usize {
+                let offset = (src_row + column * step) * 4;
+                out.extend_from_slice(&frame[offset..offset + 4]);
+            }
+        }
+        return;
+    }
     for row in 0..to {
         let source_row = row * from / to;
         for column in 0..to {
@@ -291,6 +319,11 @@ pub(crate) fn resample(frame: &[u8], from: u32, to: u32) -> Vec<u8> {
             out.extend_from_slice(&frame[offset..offset + 4]);
         }
     }
+}
+/// Nearest-resample a square RGBA frame to another square size.
+pub(crate) fn resample(frame: &[u8], from: u32, to: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((to * to * 4) as usize);
+    resample_into(frame, from, to, &mut out);
     out
 }
 impl Sprites {
@@ -383,22 +416,26 @@ impl Sprites {
             "Sunrise: block sprites: {layers} layers at {size} px (largest {largest} px, budget {} MiB)",
             budget >> 20
         );
-        let mut resized = Vec::with_capacity(self.native.len());
         self.pixels.clear();
+        self.pixels
+            .reserve(self.native.len() * (size * size * 4) as usize);
         self.oversized = oversized_frames(&self.native, size);
         for (from, frames, initial) in &self.native {
-            // Native frames already match the atlas size: share the immutable
-            // buffers with animations rather than copying every frame again.
-            let frames: Arc<Vec<Vec<u8>>> = if *from == size {
-                Arc::clone(frames)
-            } else {
-                Arc::new(frames.iter().map(|f| resample(f, *from, size)).collect())
-            };
-            self.pixels.extend_from_slice(&frames[*initial]);
-            resized.push(frames);
+            resample_into(&frames[*initial], *from, size, &mut self.pixels);
         }
+        // Share native frames at or below `size`; downsample budget-clamped oversized frames once here.
         for animation in &mut self.animations {
-            animation.frames = resized[animation.layer as usize].clone();
+            let (from, frames, _) = &self.native[animation.layer as usize];
+            animation.frames = if *from > size {
+                Arc::new(
+                    frames
+                        .iter()
+                        .map(|frame| resample(frame, *from, size))
+                        .collect(),
+                )
+            } else {
+                Arc::clone(frames)
+            };
         }
         self.size = size;
         self.normals.clear();
@@ -413,12 +450,21 @@ impl Sprites {
             for animation in &mut self.animations {
                 animation.materials = self.pbr[animation.layer as usize].each_ref().map(|map| {
                     map.as_ref().map(|(from, frames)| {
-                        Arc::new(
-                            frames
-                                .iter()
-                                .map(|frame| resample(frame, *from, pbr_size))
-                                .collect(),
-                        )
+                        if *from != pbr_size
+                            && (*from > pbr_size
+                                || !from.is_power_of_two()
+                                || !pbr_size.is_power_of_two())
+                        {
+                            // Pre-scale oversized or non-power-of-two companions once at load to avoid retaining oversized frames or per-tick resampling.
+                            Arc::new(
+                                frames
+                                    .iter()
+                                    .map(|frame| resample(frame, *from, pbr_size))
+                                    .collect(),
+                            )
+                        } else {
+                            Arc::clone(frames)
+                        }
                     })
                 });
             }
@@ -430,9 +476,7 @@ impl Sprites {
                     match map {
                         Some((from, frames)) => {
                             let initial = self.native[layer].2 % frames.len();
-                            let (from, pixels) =
-                                shrink_map(frames[initial].clone(), from, pbr_size);
-                            out.extend(resample(&pixels, from, pbr_size));
+                            resample_into(&frames[initial], from, pbr_size, out);
                         }
                         None => out.extend(none.repeat((pbr_size * pbr_size) as usize)),
                     }
@@ -959,11 +1003,15 @@ impl Sprites {
         let pbr = match name.split_once(':') {
             Some(_) if labpbr_maps() => {
                 let path = crate::atlas_sources::texture_resource(name, "textures");
-                ["_n", "_s"]
-                    .map(|suffix| pbr_map(&self.source, &path, suffix, count, animation.as_ref()))
+                ["_n", "_s"].map(|suffix| {
+                    pbr_map(&self.source, &path, suffix, count, animation.as_ref())
+                        .map(|(side, frames)| (side, Arc::new(frames)))
+                })
             }
-            None if labpbr_maps() && !name.starts_with("fusion/") => ["_n", "_s"]
-                .map(|suffix| pbr_map(&self.source, name, suffix, count, animation.as_ref())),
+            None if labpbr_maps() && !name.starts_with("fusion/") => ["_n", "_s"].map(|suffix| {
+                pbr_map(&self.source, name, suffix, count, animation.as_ref())
+                    .map(|(side, frames)| (side, Arc::new(frames)))
+            }),
             _ => [None, None],
         };
         let settings = crate::mipmap::Settings {
@@ -1356,20 +1404,32 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn native_frames_at_atlas_size_are_shared_without_resampling() {
+    fn decoded_animation_and_companion_frames_stay_shared_while_atlas_expands_initial_frame() {
         let pixels = vec![
             [10, 20, 30, 255].repeat((SPRITE_SIZE * SPRITE_SIZE) as usize),
             [40, 50, 60, 255].repeat((SPRITE_SIZE * SPRITE_SIZE) as usize),
         ];
         let native = Arc::new(pixels.clone());
         let smaller = Arc::new(vec![vec![12; 8 * 8 * 4], vec![34; 8 * 8 * 4]]);
+        let smaller_spec = Arc::new(vec![
+            [11, 22, 33, 255].repeat(8 * 8),
+            [44, 55, 66, 255].repeat(8 * 8),
+        ]);
+        let oversized_side = SPRITE_SIZE * 2;
+        let oversized_norm = Arc::new(vec![
+            [70, 80, 90, 255].repeat((oversized_side * oversized_side) as usize),
+            [100, 110, 120, 255].repeat((oversized_side * oversized_side) as usize),
+        ]);
         let metadata = r#"{"frametime":2}"#;
         let mut sprites = Sprites {
             native: vec![
                 (SPRITE_SIZE, Arc::clone(&native), 1),
                 (8, Arc::clone(&smaller), 0),
             ],
-            pbr: vec![[None, None], [None, None]],
+            pbr: vec![
+                [Some((oversized_side, Arc::clone(&oversized_norm))), None],
+                [None, Some((8, Arc::clone(&smaller_spec)))],
+            ],
             animations: vec![
                 test_frames(0, pixels.clone(), metadata),
                 test_frames(1, smaller.as_ref().clone(), metadata),
@@ -1378,11 +1438,88 @@ mod tests {
         };
         sprites.finish();
         assert!(Arc::ptr_eq(&sprites.animations[0].frames, &native));
-        assert!(!Arc::ptr_eq(&sprites.animations[1].frames, &smaller));
+        assert!(Arc::ptr_eq(&sprites.animations[1].frames, &smaller));
+        assert!(Arc::ptr_eq(
+            sprites.animations[1].materials[1].as_ref().unwrap(),
+            &smaller_spec,
+        ));
+        let shrunk_norm = sprites.animations[0].materials[0].as_ref().unwrap();
+        assert_eq!(
+            shrunk_norm[0],
+            resample(&oversized_norm[0], oversized_side, sprites.pbr_size)
+        );
+        assert_eq!(
+            shrunk_norm[1],
+            resample(&oversized_norm[1], oversized_side, sprites.pbr_size)
+        );
         assert_eq!(sprites.animations[0].pixels(1), pixels[1].as_slice());
+        assert_eq!(sprites.animations[1].pixels(0), smaller[0].as_slice());
         let resized = resample(&smaller[0], 8, SPRITE_SIZE);
-        assert_eq!(sprites.animations[1].pixels(0), resized.as_slice());
+        assert_eq!(
+            sprites.animations[1]
+                .resized_pixels(0, SPRITE_SIZE, SPRITE_SIZE)
+                .unwrap(),
+            resized
+        );
         assert_eq!(&sprites.pixels[..pixels[1].len()], pixels[1].as_slice());
+        assert_eq!(&sprites.pixels[pixels[1].len()..], resized.as_slice());
+        let spec_layer = (sprites.pbr_size * sprites.pbr_size * 4) as usize;
+        assert_eq!(
+            &sprites.specular[spec_layer..],
+            resample(&smaller_spec[0], 8, sprites.pbr_size).as_slice()
+        );
+    }
+    #[test]
+    fn budget_clamped_color_and_non_pot_companion_animations_prescale_at_load() {
+        let oversized_color = Arc::new(vec![
+            [1, 2, 3, 255].repeat(512 * 512),
+            [4, 5, 6, 255].repeat(512 * 512),
+        ]);
+        let non_pot_norm = Arc::new(vec![
+            [10, 20, 30, 255].repeat(48 * 48),
+            [40, 50, 60, 255].repeat(48 * 48),
+        ]);
+        let filler = Arc::new(vec![vec![0; 16 * 16 * 4]]);
+        let mut native = Vec::with_capacity(1300);
+        let mut pbr = Vec::with_capacity(1300);
+        native.push((512, Arc::clone(&oversized_color), 1));
+        pbr.push([Some((48, Arc::clone(&non_pot_norm))), None]);
+        for _ in 1..1300 {
+            native.push((16, Arc::clone(&filler), 0));
+            pbr.push([None, None]);
+        }
+        let mut sprites = Sprites {
+            native,
+            pbr,
+            animations: vec![test_frames(
+                0,
+                vec![vec![0; 16 * 16 * 4], vec![0; 16 * 16 * 4]],
+                r#"{"frametime":2}"#,
+            )],
+            ..Default::default()
+        };
+        sprites.finish();
+        assert_eq!(sprites.size, 128);
+        assert_eq!(sprites.pbr_size, 64);
+        assert!(!Arc::ptr_eq(
+            &sprites.animations[0].frames,
+            &oversized_color
+        ));
+        assert_eq!(sprites.animations[0].pixels(0).len(), 128 * 128 * 4);
+        assert_eq!(
+            sprites.animations[0].pixels(1),
+            resample(&oversized_color[1], 512, 128).as_slice()
+        );
+        assert_eq!(
+            sprites
+                .oversized
+                .get(&0)
+                .map(|(side, px)| (*side, px.as_slice())),
+            Some((512, oversized_color[1].as_slice()))
+        );
+        let prescaled_norm = sprites.animations[0].materials[0].as_ref().unwrap();
+        assert_eq!(prescaled_norm[0].len(), 64 * 64 * 4);
+        assert_eq!(prescaled_norm[0], resample(&non_pot_norm[0], 48, 64));
     }
     #[test]
     fn the_texture_budget_picks_the_largest_side_that_fits() {
@@ -1414,14 +1551,17 @@ mod tests {
             [0, 0, 0, 0],
         ]
         .concat();
-        assert_eq!(shrink_map(frame, 2, 1), (1, vec![200, 100, 0, 255]));
+        assert_eq!(resample(&frame, 2, 1), vec![200, 100, 0, 255]);
         let mut sprites = Sprites {
             native: vec![
                 (SPRITE_SIZE, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0),
                 (SPRITE_SIZE, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0),
             ],
             pbr: vec![
-                [Some((16, vec![[9, 8, 7, 6].repeat(16 * 16)])), None],
+                [
+                    Some((16, Arc::new(vec![[9, 8, 7, 6].repeat(16 * 16)]))),
+                    None,
+                ],
                 [None, None],
             ],
             ..Default::default()

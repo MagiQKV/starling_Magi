@@ -40,11 +40,11 @@ struct StoredPart {
 /// else holds any more are dropped by `begin`.
 #[derive(Default)]
 pub struct SkinModels {
-    stored: FxHashMap<usize, (Arc<Part>, Placed)>,
+    stored: FxHashMap<usize, (Arc<Part>, Placed)>, // LOOKUP
     rotations: Rotations,
     rotation_cache_disabled: bool,
     /// Item models, the same way (`item_render::ItemRenderState::submit_skinned`).
-    items: FxHashMap<usize, (Arc<BakedItemModel>, Option<StoredItem>)>,
+    items: FxHashMap<usize, (Arc<BakedItemModel>, Option<StoredItem>)>, // LOOKUP
     vertices: u32,
     /// Whether the layers improved transparency would draw in its stages are
     /// posed here too (`gfx::Renderer::skins_tagged`; set each frame): the eyes
@@ -746,8 +746,10 @@ impl CachedWalk<'_> {
 mod tests {
     use super::*;
     use crate::gfx::entity_skin::expand;
-    use crate::mobs::{Mob, MobTypes, render};
+    use crate::mobs::{Mob, MobSyncedWork, MobTypes, render};
     use crate::mobs_render::{ClientMobData, ClientMobModels, ClientMobRender};
+    use sunrise_sim::mobs::OldLiving;
+    use sunrise_sim::store::base::EntityBase;
 
     #[test]
     fn rotation_cache_can_be_bypassed_between_frames() {
@@ -968,9 +970,23 @@ mod tests {
                 let kind = Arc::new(types.types[id].clone());
                 for (age, yaw) in [(0u32, 0.0f32), (37, 123.0), (412, -71.5)] {
                     let at = sunrise_core::geometry::Vec3::new(1.5 + n as f64 % 5.0, 64.0, 3.25);
-                    let mut m = Mob::new(n as u32 + 1, kind.clone(), at, yaw);
-                    m.previous = sunrise_core::geometry::Vec3::new(at.x - 0.1, at.y, at.z + 0.05);
-                    m.age = age;
+                    let mut m = Mob::new(kind.clone(), yaw);
+                    let mut base = EntityBase::new(
+                        mod_api::EntityId::new(n as u32 + 1).expect("a test mob's id is not zero"),
+                        kind.type_key,
+                        [0; 4],
+                        at,
+                        sunrise_sim::store::base::DEFAULT_MAX_AIR,
+                    );
+                    base.yaw = yaw;
+                    let old = OldLiving {
+                        pos: sunrise_core::geometry::Vec3::new(at.x - 0.1, at.y, at.z + 0.05),
+                        yaw,
+                        pitch: 0.0,
+                        head_yaw: yaw,
+                        body_yaw: yaw,
+                    };
+                    base.tick_count = age;
                     m.limb_speed = 0.6;
                     m.limb_position = age as f32 * 0.37;
                     // A farmer: its type, profession and level layers repeat
@@ -986,9 +1002,13 @@ mod tests {
                     if id == "minecraft:horse" {
                         m.extra.variant2 = 2;
                     }
+                    let synced = MobSyncedWork::for_mob(&m, None);
                     let mut cpu = Vec::new();
                     render::render_with(
                         &m,
+                        &base,
+                        old,
+                        synced.read(),
                         0.4,
                         camera,
                         &atlas,
@@ -1003,6 +1023,9 @@ mod tests {
                     let mut skin = Skin::new(&mut models, &mut frame);
                     render::render_skinned(
                         &m,
+                        &base,
+                        old,
+                        synced.read(),
                         0.4,
                         camera,
                         &atlas,

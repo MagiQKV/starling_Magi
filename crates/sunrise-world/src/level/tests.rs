@@ -8,7 +8,7 @@ use std::{
     sync::OnceLock,
 };
 use sunrise_core::geometry::VoxelShape;
-use sunrise_core::random::RandomSource;
+use sunrise_core::random::{LegacyRandom, RandomSource};
 pub(super) struct Fixture {
     pub(super) registry: BlockRegistry,
     pub(super) behaviours: Behaviours,
@@ -39,7 +39,7 @@ pub(super) fn fixture() -> &'static Fixture {
 pub(crate) struct TestLevel {
     blocks: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     pub time: i64,
     pub day_time: i64,
     pub events: Vec<LevelEvent>,
@@ -116,7 +116,7 @@ impl TestLevel {
         Self {
             blocks: HashMap::new(),
             air: b.air(),
-            random: LegacyRandom::new(42),
+            random: LevelRandom::for_level(LegacyRandom::new(42)),
             signals: HashMap::new(),
             weak_power: HashMap::new(),
             weak_power_directions: std::cell::RefCell::new(Vec::new()),
@@ -281,7 +281,7 @@ impl LevelAccess for TestLevel {
     fn is_loaded(&self, _pos: BlockPos) -> bool {
         true
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -530,7 +530,7 @@ fn block_observation_follows_successful_commits_only() {
         fn is_loaded(&self, _pos: BlockPos) -> bool {
             self.loaded
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -639,7 +639,7 @@ fn neighbor_observation_follows_dispatch_order() {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.inner.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -705,7 +705,7 @@ impl LevelAccess for Asker {
     fn is_loaded(&self, pos: BlockPos) -> bool {
         self.inner.is_loaded(pos)
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         self.inner.random()
     }
     fn game_time(&self) -> i64 {
@@ -825,7 +825,7 @@ fn block_update_notifications_follow_client_and_invisible_flags() {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.inner.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -915,7 +915,7 @@ fn random_tick_hook_can_change_the_block_and_skip_its_own_tick() {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.inner.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -1047,7 +1047,7 @@ fn tick_block_hook_can_change_the_block_and_skip_its_own_tick() {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.inner.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -1690,7 +1690,7 @@ fn a_dropped_wire_notifies_its_neighbours_from_its_removed_state() {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.inner.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -4157,7 +4157,7 @@ fn update_shape_hook_can_answer_for_the_block() {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.inner.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -4487,7 +4487,7 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
         fn max_y(&self) -> i32 {
             self.max_y
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -4902,7 +4902,7 @@ fn survive_hooks_answer_for_the_block() {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.inner.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {
@@ -5448,6 +5448,7 @@ mod removal {
     include!("tests/removal.rs");
 }
 mod fluid_tick;
+mod iconic_quirks;
 mod interact;
 mod pistons;
 mod portals;
@@ -5477,7 +5478,7 @@ fn a_shulker_lid_updates_the_shapes_and_redstone_of_its_neighbours() {
         fn is_loaded(&self, _pos: BlockPos) -> bool {
             true
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {

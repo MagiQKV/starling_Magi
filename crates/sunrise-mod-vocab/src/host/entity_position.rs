@@ -175,8 +175,10 @@ pub trait EntityPositionBackendMut {
     /// the call is still true. Nothing builds ground at the destination. An entity of a parked
     /// level (one [`LevelRef::visit_entities_in_parked`] or [`LevelRef::entity_by_uuid`] found)
     /// moves from that level, put in place for the move as `/execute in` does, into the level
-    /// in place or another one, with its data and UUID (`Entity.teleportCrossDimension`); the
-    /// call is false for it inside a Host transaction.
+    /// in place or another one, with its data and UUID (`Entity.teleportCrossDimension`).
+    /// A Host transaction admits the call for a level in place and a parked one alike, and the
+    /// move is written at once: an abort does not move the entity back, and one that changed
+    /// level stays in the level it arrived in.
     fn entity_teleport_to_level(
         &mut self,
         entity: EntityRef,

@@ -2,9 +2,10 @@
 //! `EntityRenderersEvent.CreateSkullModels`): each kind's head model, baked once at start, and its
 //! default texture (`SkullBlockRenderer.SKIN_BY_TYPE`). A `minecraft:head` item model names a kind.
 
+use crate::fast_hash::FxHashMap;
 use crate::{block_entity_render::ModelPart, mobs};
 use mod_api::SkullModel;
-use std::{collections::HashMap, path::Path, sync::OnceLock};
+use std::{path::Path, sync::OnceLock};
 
 /// A registered kind's baked head and its default texture.
 struct Skull {
@@ -12,7 +13,7 @@ struct Skull {
     texture: String,
 }
 
-static REGISTERED: OnceLock<HashMap<String, Skull>> = OnceLock::new();
+static REGISTERED: OnceLock<FxHashMap<String, Skull>> = OnceLock::new(); // LOOKUP
 
 /// Keeps the skull types native mods registered, once at start, after the model layers. Any valid
 /// canonical `<namespace>:<path>` identifier (including `minecraft:` for non-vanilla paths) is
@@ -57,7 +58,7 @@ pub fn register(models: Vec<SkullModel>, vanilla_root: &Path) -> Vec<String> {
         baked.iter().map(|(kind, ..)| kind.clone()).collect(),
     );
     // A kind registered twice keeps its first entry, as `register_skull_kinds` does.
-    let mut table = HashMap::new();
+    let mut table = FxHashMap::default(); // LOOKUP
     for (kind, part, texture) in baked {
         if kept.contains(&kind) {
             table.entry(kind).or_insert(Skull { part, texture });
@@ -87,7 +88,7 @@ pub(crate) fn all() -> impl Iterator<Item = (&'static str, &'static ModelPart, &
     REGISTERED
         .get()
         .into_iter()
-        .flatten()
+        .flatten() // ORDER-FREE: consumers insert into maps, order unused
         .map(|(kind, skull)| (kind.as_str(), &skull.part, skull.texture.as_str()))
 }
 

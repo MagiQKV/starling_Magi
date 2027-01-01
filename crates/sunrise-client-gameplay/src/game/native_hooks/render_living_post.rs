@@ -10,10 +10,11 @@ impl crate::game::ClientGame<'_> {
     /// its render state, the final body model if available, and a draw posed at its feet.
     pub(in crate::game) fn native_render_living_post(
         &self,
+        lp: &crate::game::ClientTurn,
         entity: &MobRender<'_>,
         model: Option<&dyn FrameModel>,
         draw: &mut BlockEntityDraw,
     ) {
-        self.fire_render_living_post(entity, model, draw);
+        self.fire_render_living_post(lp, entity, model, draw);
     }
 }

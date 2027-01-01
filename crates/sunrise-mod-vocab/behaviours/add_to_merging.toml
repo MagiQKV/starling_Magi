@@ -5,8 +5,12 @@ adds entries to other sets, pools or lists and is not one of its own. Only struc
 template pools (their `elements`) and processor lists (their `processors`) take additions. The entries are appended \
 to the list of each target the file names, after the target's own entries and every mod's own files, ordered by \
 `sunrise:priority` (an integer, lower first, 1000 when the file has none), and files of equal priority in mod order, \
-then file order. A target nobody defines is skipped."""
+then file order. A target nobody defines is skipped. A native mod's `data_pack_files` pool, processor list or set \
+file that holds the key adds the same way to the world's worldgen after every mod's own additions, ordered by priority \
+among the contributions and then by path; a malformed one is skipped with a warning."""
 tests = [
   "crates/sunrise-sim/src/mod_content_tests.rs::additions_append_by_priority_then_order_and_skip_unknown_targets",
+  "crates/sunrise-world/src/worldgen/overrides.rs::contributed_additions_append_to_the_base_by_priority_and_keep_what_it_holds",
+  "crates/sunrise-gameplay/src/game/administration/functions.rs::contributed_template_pools_and_processor_lists_reach_the_worldgen_overrides",
   "crates/sunrise-sim/src/mod_content_tests.rs::content_root_carries_a_structure_mod",
 ]

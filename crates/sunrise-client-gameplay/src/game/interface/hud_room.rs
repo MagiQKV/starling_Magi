@@ -66,11 +66,14 @@ impl ClientGame<'_> {
 
     /// The hands drawn in first person this frame: none while an overlay holds the view, as the
     /// radial menu's tiles sit where they are.
-    pub(in crate::game::client_side) fn hands_shown(&self) -> [bool; 2] {
+    pub(in crate::game::client_side) fn hands_shown(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> [bool; 2] {
         if self.overlay_holds_view() {
             [false; 2]
         } else {
-            self.hands_to_render()
+            self.hands_to_render(lp)
         }
     }
 }

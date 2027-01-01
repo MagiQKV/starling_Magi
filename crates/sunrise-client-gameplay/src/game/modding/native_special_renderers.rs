@@ -8,6 +8,7 @@ use sunrise_gameplay_common::game::api_values::{engine_display_context, stack_va
 use sunrise_sim::item_models::stack_view;
 
 pub(in crate::game::client_side) fn draw_input<'a>(
+    host: &'a dyn mod_api::ClientHost,
     game: &'a crate::game::ClientGame<'_>,
     stack: &StackView,
     context: &Context<'_>,
@@ -23,15 +24,10 @@ pub(in crate::game::client_side) fn draw_input<'a>(
         context
             .owner
             .and_then(|owner| owner.entity_id)
-            .and_then(|id| {
-                game.common
-                    .native_lifecycle
-                    .epoch()
-                    .map(|epoch| mod_api::EntityRef::new(epoch, id))
-            })
+            .and_then(|id| game.client_entity_ref_by_wire(id))
     };
     Some(SpecialModelInput {
-        host: game,
+        host,
         item,
         count,
         context: SpecialModelContext::new(

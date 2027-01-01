@@ -131,7 +131,7 @@ pub(crate) struct WireNode {
 /// — not the call — is the unit the cache lives for.
 #[derive(Default)]
 pub(crate) struct WireGraph {
-    nodes: FxHashMap<BlockPos, WireNode>,
+    nodes: FxHashMap<BlockPos, WireNode>, // LOOKUP
     /// Set between [`Self::begin`] and [`Self::end`]. A `wire_update_power`
     /// outside a run (placement asks for one directly) walks the level as
     /// before rather than reading a cache nobody owns.

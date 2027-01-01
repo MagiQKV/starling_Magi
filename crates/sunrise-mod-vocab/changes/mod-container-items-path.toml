@@ -1,0 +1,3 @@
+ids = ["type:ModContainer"]
+why = "Adds items_path to ModContainer: where the saved Items list lives in a mod block entity's compound (for example Inventory.Items, as Java 26.3 mods using ItemStackHandler save it)."
+migrate = "Additive: an empty items_path keeps the top-level Items, so existing declarations are unchanged. Build declarations with ..Default::default()."

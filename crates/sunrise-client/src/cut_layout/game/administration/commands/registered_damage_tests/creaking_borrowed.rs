@@ -1,17 +1,17 @@
 use super::setup_live_damage_world;
 use mod_api::{
-    ActiveEffect, ApplyEffectTickEvent, BlockState, BlockUpdateFlags, Flow, Hooks, Host,
+    ActiveEffect, ApplyEffectTickEvent, BlockState, BlockUpdateFlags, EntityId, Flow, Hooks, Host,
     HostBlockStates, MobEffectExpiredEvent, MobEffectPart, Registrar, RegistrationContext,
     ServerHost, ShouldApplyEffectTickThisTickEvent, VanillaGameEventEvent,
 };
 use std::sync::{Arc, Mutex};
-use sunrise_core::{
-    geometry::Vec3,
-    random::{LegacyRandom, RandomSource},
-};
+use sunrise_core::random::{LegacyRandom, RandomSource};
 use sunrise_gameplay_common::game::GameGameExt1;
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_level::{brewing, containers::BlockEntity};
-use sunrise_sim::mobs::{Who, creaking};
+use sunrise_sim::mobs::{MobSyncedRef, Who, creaking, mob_synced_ref};
+use sunrise_sim::store::base::EntityBase;
+use sunrise_sim::store::key::EntityKey;
 use {
     sunrise_gameplay::game::native_entity_refs::tests::run_fresh_cases,
     sunrise_gameplay::game::native_entity_refs::tests::with_game,
@@ -22,6 +22,22 @@ use {
 const HOME: [i32; 3] = [8, 64, 8];
 const FISH_AFTER_HURT: [f64; 3] = [12.5, 64.0, 4.5];
 const FINAL_HURT: &str = "watch:final_hurt";
+
+fn base_of(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> Option<&EntityBase> {
+    let key = lp.common.lv.store.by_id(EntityId::new(id)?)?.entity_key()?;
+    lp.common.lv.store.base(key)
+}
+
+fn key_of(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    lp.common.lv.store.by_id(EntityId::new(id)?)?.entity_key()
+}
+
+fn synced_of(
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<MobSyncedRef<'_>> {
+    mob_synced_ref(&lp.common.lv.store, key_of(lp, id)?)
+}
 
 #[derive(Clone, Copy)]
 struct Reaction {
@@ -79,7 +95,7 @@ impl Hooks for Watch {
 
     fn mob_effect_expired(&self, host: &dyn Host, event: &mut MobEffectExpiredEvent) -> Flow {
         let mut heard = self.heard.lock().unwrap();
-        if event.entity.entity().id() == heard.mob
+        if event.entity.entity().id().get() == heard.mob
             && host.effect_key(FINAL_HURT) == Some(event.effect)
         {
             assert_eq!(heard.reactions.len(), 1, "expiry follows the accepted hurt");
@@ -220,21 +236,17 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
             )]));
         }
         with_game(|game| {
+            game.with_turn(|game, lp| {
             if case == "sting" {
                 crate::game::server_side::native_living_flags::tests::guest_server(
-                    game, true, false,
+                    game, lp, true, false,
                 );
             }
-            setup_live_damage_world(game);
+            setup_live_damage_world(game, lp);
             if case == "sting" {
-                assert!(game.run_command("summon pufferfish 4.5 64 4.5 {UUID:[I;86,0,0,2],PuffState:2,NoAI:1b,NoGravity:1b}"));
-                let fish = game
-                    .entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.kind.id == "minecraft:pufferfish")
-                    .unwrap();
-                heard.lock().unwrap().sting_fish = Some(fish.core.id);
+                assert!(game.run_command(lp, "summon pufferfish 4.5 64 4.5 {UUID:[I;86,0,0,2],PuffState:2,NoAI:1b,NoGravity:1b}"));
+                let fish = game.mob_by_uuid(lp, [86, 0, 0, 2]).unwrap();
+                heard.lock().unwrap().sting_fish = Some(fish);
             }
             for command in [
                 "forceload add 0 0",
@@ -244,31 +256,23 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                 "setblock 8 64 8 minecraft:creaking_heart[axis=y,creaking_heart_state=awake]{creaking:[I;86,0,0,1]}",
                 "setblock 8 65 8 minecraft:pale_oak_log[axis=y]",
             ] {
-                assert!(game.run_command(command), "{command}");
+                assert!(game.run_command(lp, command), "{command}");
             }
-            game.load_ticking_neighbourhood(0, 0);
-            game.update_chunk_tickets();
-            assert!(game.entity_ticking_area()(4, 4));
-            let creaking = game
-                .entities
-                .mobs
-                .iter_mut()
-                .find(|m| creaking::is_creaking(m))
-                .unwrap();
-            let mob = creaking.core.id;
-            creaking::set_transient(creaking, HOME);
-            creaking.ai.last_hurt_by_player = 1;
+            lp.common.load_ticking_neighbourhood(0, 0);
+            game.update_chunk_tickets(lp);
+            assert!(game.entity_ticking_area(lp)(4, 4));
+            let mob = game.mob_by_uuid(lp, [86, 0, 0, 1]).unwrap();
+            creaking::set_transient(game.mob_object_mut(lp, mob).unwrap(), HOME);
+            game.mob_object_mut(lp, mob).unwrap().ai.last_hurt_by_player = 1;
             heard.lock().unwrap().mob = mob;
-            game.remember_mob_player_credit(mob);
-            assert!(game.server.last_hurt_by_player.contains_key(&mob));
+            game.remember_mob_player_credit(lp, mob);
+            assert!(super::has_credit(lp, mob));
             if case == "offline" {
-                game.server
-                    .last_hurt_by_player
-                    .insert(mob, PlayerCredit(0x23));
+                super::set_credit(lp, mob, Some(PlayerCredit(0x23)));
             }
             if case == "mismatched_protector" {
                 let Some(BlockEntity::CreakingHeart(heart)) =
-                    game.world.block_entities.get_mut(&(8, 64, 8))
+                    lp.common.lv.world.block_entities.get_mut(&(8, 64, 8))
                 else {
                     panic!("missing heart");
                 };
@@ -277,26 +281,32 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
             if case == "expiry" {
                 // Vanilla keeps the reference when the clock goes 1 -> 0. The
                 // following tick's in-wall check is still before reference expiry.
-                game.tick_creature_entities().unwrap();
-                assert_eq!(game.mob_object(mob).unwrap().ai.last_hurt_by_player, 0);
-                assert!(game.server.last_hurt_by_player.contains_key(&mob));
+                game.tick_creature_entities(lp).unwrap();
+                assert_eq!(game.mob_object(lp,mob).unwrap().ai.last_hurt_by_player, 0);
+                assert!(super::has_credit(lp, mob));
             }
             let peer = if case == "cramming" {
-                game.set_difficulty_forced(2);
-                assert!(game.run_command("gamerule minecraft:max_entity_cramming 1"));
-                assert_eq!(game.mob_world_base(&[]).max_entity_cramming, 1);
+                game.set_difficulty_forced(lp, 2);
+                assert!(game.run_command(lp, "gamerule minecraft:max_entity_cramming 1"));
+                assert_eq!(sunrise_gameplay::game::server_side::ServerAtRef { g: &*game, lp: &*lp }.mob_world_base(&[]).max_entity_cramming, 1);
                 let peer = game
-                    .spawn_mob_raw("minecraft:pig", [5.65, 64.0, 4.5], true)
+                    .spawn_mob_raw(lp, "minecraft:pig", [5.65, 64.0, 4.5], true)
                     .unwrap();
-                let pig = game.mob_object_mut(peer).unwrap();
-                pig.no_ai = true;
-                pig.no_gravity = true;
-                let pig_bounds = pig.bounds();
+                let peer_key = key_of(lp, peer).unwrap();
+                game.with_mob_synced(lp, peer_key, |w| {
+                    w.set_no_ai(true);
+                    w.set_no_gravity(true);
+                })
+                .unwrap();
+                let pig_bounds = game
+                    .mob_object(lp, peer)
+                    .unwrap()
+                    .bounds(base_of(lp, peer).unwrap());
                 assert!(
                     !game
-                        .mob_object(mob)
+                        .mob_object(lp,mob)
                         .unwrap()
-                        .bounds()
+                        .bounds(base_of(lp, mob).unwrap())
                         .intersects(pig_bounds)
                 );
                 heard.lock().unwrap().peer = Some(peer);
@@ -308,23 +318,32 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                         rng.next_int_bound(4) == Ok(0)
                     })
                     .unwrap();
-                let creaking = game.mob_object_mut(mob).unwrap();
+                let creaking = game.mob_object_mut(lp, mob).unwrap();
                 creaking.random = LegacyRandom::new(seed);
-                // Keep authoritative travel but skip brain/navigation draws so
-                // the ambient and cramming rolls are the only mob RNG work.
-                creaking.no_ai = false;
+                // Keep authoritative travel but skip brain/navigation draws so the cramming rolls are the only RNG work.
                 creaking.ai.ai_paused = true;
-                creaking.core.velocity = Vec3::new(0.8, 0.0, 0.0);
+                let creaking_key = key_of(lp, mob).unwrap();
+                game.with_mob_synced(lp, creaking_key, |w| w.set_no_ai(false)).unwrap();
+                game.entity(lp, mob)
+                    .unwrap()
+                    .set_delta_movement(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        [0.8, 0.0, 0.0],
+                    )
+                    .unwrap();
                 Some(peer)
             } else if let Some(edit) = effect_edit {
-                let creaking = game.mob_object_mut(mob).unwrap();
-                creaking.add_effect("minecraft:speed", 40, 0);
-                if matches!(edit, EffectEdit::ReplaceRegistered) {
-                    creaking.add_effect(FINAL_HURT, 1, 3);
-                } else {
-                    creaking.add_effect("minecraft:instant_damage", 1, 0);
-                }
-                creaking.add_effect("minecraft:fire_resistance", 40, 0);
+                let creaking_key = key_of(lp, mob).unwrap();
+                game.with_mob_turn(lp, creaking_key, |t| {
+                    t.mob.add_effect(t.synced, "minecraft:speed", 40, 0);
+                    if matches!(edit, EffectEdit::ReplaceRegistered) {
+                        t.mob.add_effect(t.synced, FINAL_HURT, 1, 3);
+                    } else {
+                        t.mob.add_effect(t.synced, "minecraft:instant_damage", 1, 0);
+                    }
+                    t.mob.add_effect(t.synced, "minecraft:fire_resistance", 40, 0);
+                })
+                .unwrap();
                 None
             } else if case == "sting" {
                 for command in [
@@ -334,22 +353,25 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                     "team modify sting friendlyFire false",
                     "team join sting 00000056-0000-0000-0000-000000000002",
                 ] {
-                    assert!(game.run_command(command), "{command}");
+                    assert!(game.run_command(lp, command), "{command}");
                 }
                 None
             } else {
-                let y = game.mob_object(mob).unwrap().eye_y().floor() as i32;
-                assert!(game.run_command(&format!("setblock 4 {y} 4 minecraft:stone")));
+                let eye = game
+                    .mob_object(lp, mob)
+                    .unwrap()
+                    .eye_y(base_of(lp, mob).unwrap());
+                let y = eye.floor() as i32;
+                assert!(game.run_command(lp, &format!("setblock 4 {y} 4 minecraft:stone")));
                 None
             };
 
-            game.server.lan_queues.entity_events.clear();
+            lp.lv.lan_queues.entity_events.clear();
             game.start_audio_capture();
             TEST_POSTED_EVENT_ORDER.with(|order| *order.borrow_mut() = Some(Vec::new()));
-            let live_reaction = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+            let live_reaction = |game: &sunrise_gameplay::game::ServerGame<'_>, lp: &sunrise_gameplay::game::server_side::ServerTurn| {
                 let flap = (mob as i32, 66);
-                let flashes = game
-                    .server
+                let flashes = lp.lv
                     .lan_queues
                     .entity_events
                     .iter()
@@ -366,8 +388,8 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
             let parity_output = (case == "expiry")
                 .then(|| std::env::var_os("SUNRISE_CREAKING_BORROWED_OUTPUT"))
                 .flatten();
-            let snapshot = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                let (flashes, _) = live_reaction(game);
+            let snapshot = |game: &sunrise_gameplay::game::ServerGame<'_>, lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                let (flashes, _) = live_reaction(game, lp);
                 let action = TEST_POSTED_EVENT_ORDER.with(|order| {
                     order
                         .borrow()
@@ -380,9 +402,9 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                         })
                         .collect::<Vec<_>>()
                 });
-                let creaking = game.mob_object(mob).unwrap();
+                let creaking = game.mob_object(lp,mob).unwrap();
                 let Some(BlockEntity::CreakingHeart(heart)) =
-                    game.world.block_entities.get(&(8, 64, 8))
+                    lp.common.lv.world.block_entities.get(&(8, 64, 8))
                 else {
                     panic!("missing heart");
                 };
@@ -396,28 +418,28 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                     .collect::<Vec<_>>();
                 serde_json::json!({
                     "action": action, "flashes": flashes, "sounds": sounds, "emitter": heart.emitter,
-                    "animation": creaking.extra.ints[0], "remembered": game.server.last_hurt_by_player.contains_key(&mob),
+                    "animation": creaking.extra.ints[0], "remembered": super::has_credit(lp, mob),
                     "clock": creaking.ai.last_hurt_by_player,
                 })
             };
-            let start = parity_output.as_ref().map(|_| snapshot(game));
-            game.tick_creature_entities().unwrap();
-            let after_hurt = parity_output.as_ref().map(|_| snapshot(game));
+            let start = parity_output.as_ref().map(|_| snapshot(game, lp));
+            game.tick_creature_entities(lp).unwrap();
+            let after_hurt = parity_output.as_ref().map(|_| snapshot(game, lp));
             let reacted = usize::from(!matches!(case.as_str(), "offline" | "mismatched_protector"));
             let swayed = if case == "protector" { 0 } else { reacted };
-            let reaction = live_reaction(game);
-            let creaking = game.mob_object(mob).unwrap_or_else(|| {
-                let residents: Vec<_> = game.entities.mobs.iter().map(|m| (m.core.id, &m.kind.id, m.core.position)).collect();
+            let reaction = live_reaction(game, lp);
+            let creaking = game.mob_object(lp,mob).unwrap_or_else(|| {
+                let residents: Vec<_> = lp.common.lv.bodies.mobs.iter().map(|(key, m)| { let base = lp.common.lv.store.base(key).unwrap(); (base.id.get(), &m.kind.id, base.position()) }).collect();
                 panic!("{case}: Creaking {mob} left the level, reaction {reaction:?}, resident mobs {residents:?}");
             });
             assert_eq!(
                 reaction,
                 (reacted, swayed),
                 "{case}: at {:?}, velocity {:?}",
-                creaking.core.position,
-                creaking.core.velocity
+                base_of(lp, mob).unwrap().position(),
+                base_of(lp, mob).unwrap().velocity
             );
-            assert_eq!(creaking.alive(), case != "mismatched_protector");
+            assert_eq!(synced_of(lp, mob).unwrap().alive(), case != "mismatched_protector");
             if let Some(edit) = effect_edit {
                 let duration = |id| {
                     creaking
@@ -466,13 +488,16 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                     "the first accepted hit keeps its own puff state"
                 );
                 let pig = |uuid| {
-                    game.mob_object(game.mob_by_uuid([86, 0, 0, uuid]).unwrap())
+                    game.mob_object(lp,game.mob_by_uuid(lp, [86, 0, 0, uuid]).unwrap())
                         .unwrap()
                 };
-                assert_eq!(pig(3).health, 10.0, "the newly allied pig is not stung");
+                let pig_synced = |uuid| {
+                    synced_of(lp, game.mob_by_uuid(lp, [86, 0, 0, uuid]).unwrap()).unwrap()
+                };
+                assert_eq!(pig_synced(3).health(), 10.0, "the newly allied pig is not stung");
                 assert_eq!(poison(pig(3)), None);
                 assert_eq!(
-                    pig(4).health,
+                    pig_synced(4).health(),
                     8.0,
                     "the later touch reads the new puff state"
                 );
@@ -502,13 +527,13 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                     "pushes happen after the hurt"
                 );
                 assert!(
-                    game.mob_object(peer).unwrap().core.velocity.x < 0.0,
+                    base_of(lp, peer).unwrap().velocity.x < 0.0,
                     "resume pushes the selected peer using its new position"
                 );
             }
-            let heart = game.world.block_entities.get(&(8, 64, 8));
+            let heart = lp.common.lv.world.block_entities.get(&(8, 64, 8));
             if case == "protector" {
-                let state = game.world.block(8, 64, 8);
+                let state = lp.common.lv.world.block(8, 64, 8);
                 assert_eq!(
                     game.pack.assets.registry.state(state).unwrap().name,
                     "minecraft:air"
@@ -540,22 +565,23 @@ pub(crate) fn run_borrowed_creaking_hurt_finishes_before_the_tick_continues() {
                 }
             });
             if case == "expiry" {
-                assert!(!game.server.last_hurt_by_player.contains_key(&mob));
+                assert!(!super::has_credit(lp, mob));
                 // Remove cooldown, but leave the wall in place. With no reference
                 // there is neither a replay nor another environmental reaction.
-                game.mob_object_mut(mob).unwrap().extra.ints[0] = 0;
+                game.mob_object_mut(lp, mob).unwrap().extra.ints[0] = 0;
             }
-            game.tick_creature_entities().unwrap();
-            assert_eq!(live_reaction(game), (reacted, swayed));
+            game.tick_creature_entities(lp).unwrap();
+            assert_eq!(live_reaction(game, lp), (reacted, swayed));
             assert_eq!(heard.lock().unwrap().reactions.len(), reacted);
             if matches!(effect_edit, Some(EffectEdit::ReplaceRegistered)) {
                 assert_eq!(heard.lock().unwrap().expired_amplifiers, [3]);
             }
             if let Some(path) = parity_output {
-                let trace = [start.unwrap(), after_hurt.unwrap(), snapshot(game)];
+                let trace = [start.unwrap(), after_hurt.unwrap(), snapshot(game, lp)];
                 std::fs::write(path, serde_json::to_vec(&trace).unwrap()).unwrap();
             }
             TEST_POSTED_EVENT_ORDER.with(|order| *order.borrow_mut() = None);
+        });
         })
     });
 }

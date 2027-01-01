@@ -60,7 +60,10 @@ fn env_flag(name: &str, default: bool) -> bool {
 #[cfg(feature = "client")]
 impl ClientGame<'_> {
     /// Start sharing the open world.
-    pub(in crate::game::client_side) fn friends_start(&mut self) -> Result<()> {
+    pub(in crate::game::client_side) fn friends_start(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Result<()> {
         if self.client.friends.is_some() {
             return Ok(());
         }
@@ -74,11 +77,14 @@ impl ClientGame<'_> {
         let opened_lan = self.lan_port().is_none();
         if opened_lan {
             // ShareToLanScreen's defaults, as the world options screen offers them.
-            self.client_lan_open(LanSettings {
-                port: sunrise_sim::lan::available_port(),
-                guest_commands: false,
-                force_game_mode: true,
-            })?;
+            self.client_lan_open(
+                lp,
+                LanSettings {
+                    port: sunrise_sim::lan::available_port(),
+                    guest_commands: false,
+                    force_game_mode: true,
+                },
+            )?;
         }
         let port = self.lan_port().ok_or("the world isn't open to LAN")?;
         let host = match Host::start(HostConfig {
@@ -102,7 +108,7 @@ impl ClientGame<'_> {
             Ok(h) => h,
             Err(e) => {
                 if opened_lan {
-                    self.client_lan_close(true);
+                    self.client_lan_close(lp, true);
                 }
                 return Err(e.into());
             }
@@ -122,18 +128,21 @@ impl ClientGame<'_> {
 
     /// Stop sharing: the code ends (direct port closed, router mapping
     /// deleted); the world closes to LAN again if sharing opened it.
-    pub(in crate::game::client_side) fn friends_stop(&mut self) {
+    pub(in crate::game::client_side) fn friends_stop(&mut self, lp: &mut crate::game::ClientTurn) {
         let Some(mut sharing) = self.client.friends.take() else {
             return;
         };
         sharing.host.stop();
         if sharing.opened_lan {
-            self.client_lan_close(true);
+            self.client_lan_close(lp, true);
         } else {
-            self.client_system_message(Text::literal(lang::get_or(
-                "sunrise.friends.stopped",
-                "Stopped sharing the invite code.",
-            )));
+            self.client_system_message(
+                lp,
+                Text::literal(lang::get_or(
+                    "sunrise.friends.stopped",
+                    "Stopped sharing the invite code.",
+                )),
+            );
         }
     }
 
@@ -145,7 +154,7 @@ impl ClientGame<'_> {
     }
 
     /// New codes and sessions, once a client tick (including while paused in singleplayer).
-    pub(in crate::game) fn tick_friends(&mut self) {
+    pub(in crate::game) fn tick_friends(&mut self, lp: &mut crate::game::ClientTurn) {
         // Retire stale sharing if LAN closed or rebound to a different port.
         if let Some(port) = self.client.friends.as_ref().map(|s| s.port)
             && self.lan_port() != Some(port)
@@ -192,10 +201,10 @@ impl ClientGame<'_> {
             }
         }
         if let Some(text) = stopped {
-            self.client_system_message(Text::literal(text));
+            self.client_system_message(lp, Text::literal(text));
         }
         if announce {
-            self.client_system_message(Text::literal(lang::get_or(
+            self.client_system_message(lp, Text::literal(lang::get_or(
                 "sunrise.friends.code_ready",
                 "Your invite code is ready: Game Menu, Play with Friends. Copy it and send it to your friends.",
             )));
@@ -214,7 +223,11 @@ impl ClientGame<'_> {
     }
 
     /// Play with Friends. `tick_friends` runs on every client tick (paused or not).
-    pub(in crate::game::client_side) fn draw_friends_screen(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game::client_side) fn draw_friends_screen(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let view = self.friends_view();
         sunrise_client::widgets::begin_screen(|| {
             sunrise_client::widgets::ScreenInfo::new("friends", friends_screen::TITLE)
@@ -225,10 +238,14 @@ impl ClientGame<'_> {
             self.client.cursor,
             &view,
             true,
-            &mut |phase, batch| self.draw_screen_phase(batch, phase),
+            &mut |phase, batch| self.draw_screen_phase(lp, batch, phase),
         );
     }
-    pub(in crate::game) fn friends_screen_press_child(&mut self, tag: u64) -> bool {
+    pub(in crate::game) fn friends_screen_press_child(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        tag: u64,
+    ) -> bool {
         let Some(action) = Action::from_tag(tag) else {
             return false;
         };
@@ -241,11 +258,14 @@ impl ClientGame<'_> {
         ) {
             return false;
         }
-        self.friends_execute_action(action, &view);
+        self.friends_execute_action(lp, action, &view);
         true
     }
 
-    pub(in crate::game::client_side) fn friends_screen_click(&mut self) -> bool {
+    pub(in crate::game::client_side) fn friends_screen_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         let view = self.friends_view();
         let Some(action) = friends_screen::click(
             &self.client.gui.atlas,
@@ -255,33 +275,41 @@ impl ClientGame<'_> {
         ) else {
             return false;
         };
-        self.friends_execute_action(action, &view);
+        self.friends_execute_action(lp, action, &view);
         true
     }
 
-    fn friends_execute_action(&mut self, action: Action, view: &FriendsView) {
-        self.play_audio_button_click();
+    fn friends_execute_action(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        action: Action,
+        view: &FriendsView,
+    ) {
+        self.play_audio_button_click(lp);
         match action {
             Action::Share => {
-                if let Err(e) = self.friends_start() {
-                    self.client_system_message(Text::literal(
-                        lang::get_or(
-                            "sunrise.friends.share_failed",
-                            "Couldn't share the world: %s",
-                        )
-                        .replacen("%s", &e.to_string(), 1),
-                    ));
+                if let Err(e) = self.friends_start(lp) {
+                    self.client_system_message(
+                        lp,
+                        Text::literal(
+                            lang::get_or(
+                                "sunrise.friends.share_failed",
+                                "Couldn't share the world: %s",
+                            )
+                            .replacen("%s", &e.to_string(), 1),
+                        ),
+                    );
                 }
             }
             Action::Copy => self.friends_copy(),
-            Action::Stop => self.friends_stop(),
+            Action::Stop => self.friends_stop(lp),
             // The system browser, as the folder buttons open their folders.
             Action::Help => {
                 if let Some(url) = &view.help {
                     super::packs::open_uri(url);
                 }
             }
-            Action::Done => self.set_screen(super::Screen::Paused),
+            Action::Done => self.set_screen(lp, super::Screen::Paused),
         }
     }
 
@@ -344,6 +372,7 @@ impl ClientGame<'_> {
     /// `sunrise-ctl friends ...`.
     pub(in crate::game::client_side) fn friends_control(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         words: &[&str],
     ) -> Result<Option<serde_json::Value>> {
         use serde_json::json;
@@ -352,15 +381,15 @@ impl ClientGame<'_> {
         }
         match words.get(1).copied() {
             Some("host") => {
-                self.friends_start()?;
+                self.friends_start(lp)?;
                 Ok(Some(json!({ "ok": true, "lan_port": self.lan_port() })))
             }
             Some("stop") => {
-                self.friends_stop();
+                self.friends_stop(lp);
                 Ok(Some(json!({ "ok": true })))
             }
             Some("status") => {
-                self.tick_friends();
+                self.tick_friends(lp);
                 let view = self.friends_view();
                 let state = self.client.friends.as_ref().map(|s| s.host.state());
                 Ok(Some(json!({

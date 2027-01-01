@@ -649,7 +649,7 @@ Per jar, without decompiling:
 - **Census of classes:** the superclass names in the class files (constant pool only): how
   many block entities, menus, screens, entities, renderers, recipe serializers, payload types.
 - **Known mods:** a reviewed table in the repo (id → class, tier, Sunrise equivalent: "sodium:
-  performance, built in", "jei: client-ui, recipe viewer built in") wins over heuristics. It
+  performance, built in", "jei: client-ui, recipe viewer as a native mod") wins over heuristics. It
   starts with ATM10's 495 rows.
 
 Class rules, in order: the known-mods table; client-only side → client-ui; server-only side →

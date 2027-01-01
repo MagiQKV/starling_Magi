@@ -4,12 +4,16 @@ use sunrise_sim::sprint::Keys;
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
     /// Local player input, after sampling and before auto-jump and sprint decisions.
-    fn native_movement_input_update(&self, call: mod_api::__private::MovementInputUpdateCall<'_>) {
-        self.fire_movement_input_update(call);
+    fn native_movement_input_update(
+        &self,
+        lp: &crate::game::ClientTurn,
+        call: mod_api::__private::MovementInputUpdateCall<'_>,
+    ) {
+        self.fire_movement_input_update(lp, call);
     }
 
     /// Lend both parts of the sampled input together, without deriving either from edits to the other.
-    pub fn update_movement_input(&self, keys: Keys) -> Keys {
+    pub fn update_movement_input(&self, lp: &crate::game::ClientTurn, keys: Keys) -> Keys {
         if !mod_api::__private::enabled_listened(mod_api::HookId::MovementInputUpdate) {
             return keys;
         }
@@ -25,9 +29,10 @@ impl crate::game::ClientGame<'_> {
                 sprint: keys.sprint,
             },
         };
-        self.native_movement_input_update(mod_api::__private::MovementInputUpdateCall {
-            input: &mut input,
-        });
+        self.native_movement_input_update(
+            lp,
+            mod_api::__private::MovementInputUpdateCall { input: &mut input },
+        );
         Keys {
             forward: input.key_presses.forward,
             backward: input.key_presses.backward,
@@ -41,16 +46,19 @@ impl crate::game::ClientGame<'_> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn movement_dispatch_fixture(&self, fire: bool) -> f32 {
+    pub fn movement_dispatch_fixture(&self, lp: &crate::game::ClientTurn, fire: bool) -> f32 {
         let mut input = MovementInput {
             move_vector: [0.0, 1.0],
             ..MovementInput::default()
         };
         let call = mod_api::__private::MovementInputUpdateCall { input: &mut input };
         if fire {
-            self.native_movement_input_update(call);
+            self.native_movement_input_update(lp, call);
         } else {
-            mod_api::dispatch_movement_input_update(self, call);
+            mod_api::dispatch_movement_input_update(
+                &crate::game::client_side::ClientAtRef { g: self, lp },
+                call,
+            );
         }
         input.move_vector[1]
     }

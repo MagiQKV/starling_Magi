@@ -7,8 +7,8 @@ use mod_api::{
     StructureKey, TagMembers, TagsUpdatedEvent, WorldClockKey,
 };
 use std::sync::{Arc, Mutex};
-use sunrise_gameplay_common::game::GameGameExt1 as _;
 use sunrise_gameplay_common::game::tables::GameItems as _;
+use sunrise_gameplay_common::game::{GameGameExt1 as _, SideGame as _};
 use sunrise_items::items::ItemStack;
 use sunrise_world::tag_layers::convention;
 
@@ -184,140 +184,146 @@ fn two_mods_interoperate_through_c_convention_tags_and_all_ten_registries() {
             )
             .unwrap();
             request.save_root = save.path().to_owned();
-            game.load_world(request).unwrap();
+            game.with_turn(|game, lp| {
+                game.load_world(lp, request).unwrap();
 
-            // 1. mod_b observed mod_a's bronze_ingot and vanilla iron_ingot via c::items::INGOTS.
-            let observed = seen
-                .lock()
-                .unwrap()
-                .take()
-                .expect("mod_b tags_updated fired");
-            assert!(observed.ingots_contains_iron);
-            assert!(observed.ingots_contains_bronze);
-            assert!(observed.bronze_exact_match);
+                // 1. mod_b observed mod_a's bronze_ingot and vanilla iron_ingot via c::items::INGOTS.
+                let observed = seen
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("mod_b tags_updated fired");
+                assert!(observed.ingots_contains_iron);
+                assert!(observed.ingots_contains_bronze);
+                assert!(observed.bronze_exact_match);
 
-            // 2. mod_b's recipe using #c:ingots/bronze matches mod_a:bronze_ingot.
-            let crafted = game
-                .recipes()
-                .craft(
-                    &game.loop_context,
-                    &[Some(ItemStack::new("mod_a:bronze_ingot", 1))],
-                    1,
-                )
-                .expect("recipe referencing #c:ingots/bronze must craft with mod_a:bronze_ingot");
-            assert_eq!(&*crafted.item, "minecraft:gold_nugget");
+                // 2. mod_b's recipe using #c:ingots/bronze matches mod_a:bronze_ingot.
+                let crafted = game
+                    .recipes()
+                    .craft(
+                        &game.loop_context,
+                        &[Some(ItemStack::new("mod_a:bronze_ingot", 1))],
+                        1,
+                    )
+                    .expect(
+                        "recipe referencing #c:ingots/bronze must craft with mod_a:bronze_ingot",
+                    );
+                assert_eq!(&*crafted.item, "minecraft:gold_nugget");
 
-            // 3. All ten typed Tags queries resolve with mod_api::tags::c::* constants.
-            let host: &dyn Host = game;
-            let tags = host.tags();
+                // 3. All ten typed Tags queries resolve with mod_api::tags::c::* constants.
+                let at = game.at_ref(lp);
+                let host: &dyn Host = &at;
+                let tags = host.tags();
 
-            let TagMembers::Members(ores) = tags.blocks(c::blocks::ORES) else {
-                panic!("c:ores block tag must bind");
-            };
-            assert!(ores.contains(&host.block_key("minecraft:iron_ore").unwrap()));
+                let TagMembers::Members(ores) = tags.blocks(c::blocks::ORES) else {
+                    panic!("c:ores block tag must bind");
+                };
+                assert!(ores.contains(&host.block_key("minecraft:iron_ore").unwrap()));
 
-            let TagMembers::Members(ingots) = tags.items(c::items::INGOTS) else {
-                panic!("c:ingots item tag must bind");
-            };
-            assert!(
-                ingots.contains(
-                    &host
-                        .item_key(&Identifier::parse("minecraft:iron_ingot").unwrap())
-                        .unwrap()
-                )
-            );
-            assert!(
-                ingots.contains(
-                    &host
-                        .item_key(&Identifier::parse("mod_a:bronze_ingot").unwrap())
-                        .unwrap()
-                )
-            );
+                let TagMembers::Members(ingots) = tags.items(c::items::INGOTS) else {
+                    panic!("c:ingots item tag must bind");
+                };
+                assert!(
+                    ingots.contains(
+                        &host
+                            .item_key(&Identifier::parse("minecraft:iron_ingot").unwrap())
+                            .unwrap()
+                    )
+                );
+                assert!(
+                    ingots.contains(
+                        &host
+                            .item_key(&Identifier::parse("mod_a:bronze_ingot").unwrap())
+                            .unwrap()
+                    )
+                );
 
-            let TagMembers::Members(water) = tags.fluids(c::fluids::WATER) else {
-                panic!("c:water fluid tag must bind");
-            };
-            assert!(water.contains(&host.fluid_key("minecraft:water").unwrap()));
+                let TagMembers::Members(water) = tags.fluids(c::fluids::WATER) else {
+                    panic!("c:water fluid tag must bind");
+                };
+                assert!(water.contains(&host.fluid_key("minecraft:water").unwrap()));
 
-            let TagMembers::Members(bosses) = tags.entity_types(c::entity_types::BOSSES) else {
-                panic!("c:bosses entity_type tag must bind");
-            };
-            let boss_names: Vec<_> = bosses.iter().filter_map(|key| key.id(host)).collect();
-            assert!(
-                boss_names
+                let TagMembers::Members(bosses) = tags.entity_types(c::entity_types::BOSSES) else {
+                    panic!("c:bosses entity_type tag must bind");
+                };
+                let boss_names: Vec<_> = bosses.iter().filter_map(|key| key.id(host)).collect();
+                assert!(
+                    boss_names
+                        .iter()
+                        .any(|name| name.as_str() == "minecraft:ender_dragon")
+                );
+                assert!(
+                    boss_names
+                        .iter()
+                        .any(|name| name.as_str() == "minecraft:wither")
+                );
+
+                let TagMembers::Members(forests) = tags.biomes(c::biomes::IS_FOREST) else {
+                    panic!("c:is_forest biome tag must bind");
+                };
+                let forest_names: Vec<_> = forests
                     .iter()
-                    .any(|name| name.as_str() == "minecraft:ender_dragon")
-            );
-            assert!(
-                boss_names
+                    .filter_map(|key| key.view(host).ok().map(|view| view.id()))
+                    .collect();
+                assert!(forest_names.contains(&"minecraft:forest"));
+
+                let TagMembers::Members(weapon_enchants) =
+                    tags.enchantments(c::enchantments::WEAPON_DAMAGE_ENHANCEMENTS)
+                else {
+                    panic!("c:weapon_damage_enhancements enchantment tag must bind");
+                };
+                let enchant_names: Vec<_> = weapon_enchants
                     .iter()
-                    .any(|name| name.as_str() == "minecraft:wither")
-            );
+                    .filter_map(|key| key.id(host))
+                    .collect();
+                assert!(
+                    enchant_names
+                        .iter()
+                        .any(|name| name.as_str() == "minecraft:sharpness")
+                );
 
-            let TagMembers::Members(forests) = tags.biomes(c::biomes::IS_FOREST) else {
-                panic!("c:is_forest biome tag must bind");
-            };
-            let forest_names: Vec<_> = forests
-                .iter()
-                .filter_map(|key| key.view(host).ok().map(|view| view.id()))
-                .collect();
-            assert!(forest_names.contains(&"minecraft:forest"));
+                assert!(matches!(
+                    tags.structures(c::structures::HIDDEN_FROM_DISPLAYERS),
+                    TagMembers::Members(_)
+                ));
+                let village_tag = tags
+                    .key(&Identifier::parse("minecraft:village").unwrap())
+                    .unwrap()
+                    .typed::<StructureKey>();
+                let TagMembers::Members(villages) = tags.structures(village_tag) else {
+                    panic!("minecraft:village structure tag must bind");
+                };
+                assert!(villages.contains(&StructureKey(
+                    Identifier::parse("minecraft:village_plains").unwrap()
+                )));
 
-            let TagMembers::Members(weapon_enchants) =
-                tags.enchantments(c::enchantments::WEAPON_DAMAGE_ENHANCEMENTS)
-            else {
-                panic!("c:weapon_damage_enhancements enchantment tag must bind");
-            };
-            let enchant_names: Vec<_> = weapon_enchants
-                .iter()
-                .filter_map(|key| key.id(host))
-                .collect();
-            assert!(
-                enchant_names
-                    .iter()
-                    .any(|name| name.as_str() == "minecraft:sharpness")
-            );
+                assert!(matches!(
+                    tags.potions(c::potions::HIDDEN_FROM_RECIPE_VIEWERS),
+                    TagMembers::Members(_)
+                ));
 
-            assert!(matches!(
-                tags.structures(c::structures::HIDDEN_FROM_DISPLAYERS),
-                TagMembers::Members(_)
-            ));
-            let village_tag = tags
-                .key(&Identifier::parse("minecraft:village").unwrap())
-                .unwrap()
-                .typed::<StructureKey>();
-            let TagMembers::Members(villages) = tags.structures(village_tag) else {
-                panic!("minecraft:village structure tag must bind");
-            };
-            assert!(villages.contains(&StructureKey(
-                Identifier::parse("minecraft:village_plains").unwrap()
-            )));
+                let TagMembers::Members(magic_damage) =
+                    tags.damage_types(c::damage_types::IS_MAGIC)
+                else {
+                    panic!("neoforge:is_magic damage_type tag must bind");
+                };
+                assert!(magic_damage.contains(&Identifier::parse("minecraft:magic").unwrap()));
+                assert_eq!(
+                    tags.damage_type_in_tag("minecraft:magic", c::damage_types::IS_MAGIC),
+                    Some(true)
+                );
 
-            assert!(matches!(
-                tags.potions(c::potions::HIDDEN_FROM_RECIPE_VIEWERS),
-                TagMembers::Members(_)
-            ));
-
-            let TagMembers::Members(magic_damage) = tags.damage_types(c::damage_types::IS_MAGIC)
-            else {
-                panic!("neoforge:is_magic damage_type tag must bind");
-            };
-            assert!(magic_damage.contains(&Identifier::parse("minecraft:magic").unwrap()));
-            assert_eq!(
-                tags.damage_type_in_tag("minecraft:magic", c::damage_types::IS_MAGIC),
-                Some(true)
-            );
-
-            let clock_tag = tags
-                .key(&Identifier::parse("mod_a:primary").unwrap())
-                .unwrap()
-                .typed::<WorldClockKey>();
-            let TagMembers::Members(primary_clocks) = tags.world_clocks(clock_tag) else {
-                panic!("mod_a:primary world_clock tag must bind");
-            };
-            assert!(primary_clocks.contains(&WorldClockKey(
-                Identifier::parse("minecraft:overworld").unwrap()
-            )));
+                let clock_tag = tags
+                    .key(&Identifier::parse("mod_a:primary").unwrap())
+                    .unwrap()
+                    .typed::<WorldClockKey>();
+                let TagMembers::Members(primary_clocks) = tags.world_clocks(clock_tag) else {
+                    panic!("mod_a:primary world_clock tag must bind");
+                };
+                assert!(primary_clocks.contains(&WorldClockKey(
+                    Identifier::parse("minecraft:overworld").unwrap()
+                )));
+            });
         });
     });
 }
@@ -348,9 +354,11 @@ fn all_builtin_convention_tags_bind_cleanly_against_26_3() {
         )
         .unwrap();
         request.save_root = save.path().to_owned();
-        game.load_world(request).unwrap();
+        game.with_turn(|game, lp| {
+        game.load_world(lp, request).unwrap();
 
-        let host: &dyn Host = game;
+        let at = game.at_ref(lp);
+        let host: &dyn Host = &at;
         let tags = host.tags();
         let all = convention::all();
         assert_eq!(all.len(), 9, "expected all 9 convention tag registries");
@@ -458,10 +466,11 @@ fn all_builtin_convention_tags_bind_cleanly_against_26_3() {
 
         // `GameLevel` exposes biome tags through the same bound BiomeKeys snapshot.
         let level_forest_biomes =
-            game.with_level(|_, level, _| mod_api::Tags::biomes(level, c::biomes::IS_FOREST));
+            game.with_level(lp, |_, level, _| mod_api::Tags::biomes(level, c::biomes::IS_FOREST));
         assert!(
             matches!(level_forest_biomes, TagMembers::Members(ref m) if !m.is_empty()),
             "expected GameLevel::biomes(c::biomes::IS_FOREST) to return Members, got {level_forest_biomes:?}"
         );
+        });
     });
 }

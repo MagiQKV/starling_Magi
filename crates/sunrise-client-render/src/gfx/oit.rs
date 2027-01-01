@@ -259,6 +259,7 @@ pub struct Oit {
     flat: Option<[wgpu::RenderPipeline; 3]>,
     features: Features,
     clouds: [wgpu::RenderPipeline; 3],
+    clouds_gpu: Option<[wgpu::RenderPipeline; 3]>,
     cull: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     targets: Option<Targets>,
@@ -272,12 +273,14 @@ impl Oit {
     /// and world border layouts,
     /// `clouds` the cloud pipeline's two, `sprites` the terrain's override
     /// constants, `format` the world target's.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         terrain: &wgpu::BindGroupLayout,
         flat: Option<&wgpu::BindGroupLayout>,
         features: [&wgpu::BindGroupLayout; 3],
         clouds: [&wgpu::BindGroupLayout; 2],
+        clouds_gpu_layout: Option<&wgpu::BindGroupLayout>,
         sprites: [f64; 2],
         format: wgpu::TextureFormat,
     ) -> Self {
@@ -604,6 +607,74 @@ impl Oit {
                 Stage::Accumulate,
             ),
         ];
+        let clouds_gpu = clouds_gpu_layout.map(|gpu_layout| {
+            let gpu_cloud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Sunrise improved transparency GPU clouds"),
+                source: wgpu::ShaderSource::Wgsl(
+                    (super::entity_shader()
+                        + include_str!("../oit.wgsl")
+                        + include_str!("../oit_clouds.wgsl")
+                        + include_str!("../clouds_gpu_draw.wgsl"))
+                    .into(),
+                ),
+            });
+            let gpu_cloud_pipeline = |label, fragment, stage: Stage| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(
+                        &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("Improved transparency GPU clouds"),
+                            bind_group_layouts: &[
+                                Some(clouds[0]),
+                                Some(gpu_layout),
+                                Some(&layouts[stage as usize]),
+                            ],
+                            ..Default::default()
+                        }),
+                    ),
+                    vertex: wgpu::VertexState {
+                        module: &gpu_cloud_shader,
+                        entry_point: Some("vs_cloud_gpu_oit"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode: Some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                    depth_stencil: depth(stage == Stage::DepthBounds),
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &gpu_cloud_shader,
+                        entry_point: Some(fragment),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &constants[2..],
+                            ..Default::default()
+                        },
+                        targets: &stage_targets(stage),
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            [
+                gpu_cloud_pipeline(
+                    "OIT GPU cloud depth bounds",
+                    "fs_oit_cloud_bounds",
+                    Stage::DepthBounds,
+                ),
+                gpu_cloud_pipeline(
+                    "OIT GPU cloud transmittance",
+                    "fs_oit_cloud_transmittance",
+                    Stage::Transmittance,
+                ),
+                gpu_cloud_pipeline(
+                    "OIT GPU cloud accumulate",
+                    "fs_oit_cloud_accumulate",
+                    Stage::Accumulate,
+                ),
+            ]
+        });
         let features = Features::new(
             device,
             &layouts,
@@ -619,6 +690,7 @@ impl Oit {
             flat: flat_pipelines,
             features,
             clouds: cloud_pipelines,
+            clouds_gpu,
             cull,
             composite,
             targets: None,
@@ -644,6 +716,11 @@ impl Oit {
     /// The native clouds' pipeline in `stage`.
     pub fn clouds(&self, stage: Stage) -> &wgpu::RenderPipeline {
         &self.clouds[stage as usize]
+    }
+
+    /// The GPU-procedural clouds' pipeline in `stage`, when supported.
+    pub fn clouds_gpu(&self, stage: Stage) -> Option<&wgpu::RenderPipeline> {
+        self.clouds_gpu.as_ref().map(|p| &p[stage as usize])
     }
 
     /// What the clouds' stages sample, once [`Oit::prepare`] made the targets.
@@ -1105,6 +1182,36 @@ mod tests {
                 + include_str!("../oit.wgsl")
                 + include_str!("../oit_clouds.wgsl")),
             &[
+                "fs_oit_cloud_bounds",
+                "fs_oit_cloud_transmittance",
+                "fs_oit_cloud_accumulate",
+            ],
+        );
+        validate(
+            include_str!("../clouds_gpu.wgsl"),
+            &[
+                "cloud_count",
+                "cloud_scan",
+                "cloud_emit",
+                "cloud_expand_pack",
+            ],
+        );
+        validate(
+            &(super::super::entity_shader() + include_str!("../clouds_gpu_draw.wgsl")),
+            &[
+                "vs_cloud_gpu_plain",
+                "vs_cloud_gpu_oit",
+                "fs_cloud_plain",
+                "fs_hdr_cloud_mark_plain",
+            ],
+        );
+        validate(
+            &(super::super::entity_shader()
+                + include_str!("../oit.wgsl")
+                + include_str!("../oit_clouds.wgsl")
+                + include_str!("../clouds_gpu_draw.wgsl")),
+            &[
+                "vs_cloud_gpu_oit",
                 "fs_oit_cloud_bounds",
                 "fs_oit_cloud_transmittance",
                 "fs_oit_cloud_accumulate",

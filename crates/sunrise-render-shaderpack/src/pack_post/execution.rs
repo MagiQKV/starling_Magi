@@ -344,9 +344,14 @@ impl PackPost {
         self.hides_clouds
     }
 
+    /// Whether the pack runs a `gbuffers_clouds` pass that consumes cloud vertex geometry.
+    pub fn needs_cloud_geometry(&self) -> bool {
+        self.clouds.is_some()
+    }
+
     /// The clouds to draw this frame (`None`: none).
     pub fn set_clouds(&mut self, clouds: Option<Clouds>) {
-        self.cloud_draw = clouds.filter(|c| c.quads > 0);
+        self.cloud_draw = clouds.filter(|c| c.quads > 0 || c.indirect.is_some());
     }
 
     /// Whether the pack draws rain and snow itself.
@@ -2375,7 +2380,11 @@ impl PackPost {
             }
             rp.set_vertex_buffer(0, clouds.vertices.slice(..));
             rp.set_index_buffer(clouds.indices.slice(..), wgpu::IndexFormat::Uint32);
-            rp.draw_indexed(0..clouds.quads * 6, 0, 0..1);
+            if let Some((indirect, offset)) = &clouds.indirect {
+                rp.draw_indexed_indirect(indirect, *offset);
+            } else {
+                rp.draw_indexed(0..clouds.quads * 6, 0, 0..1);
+            }
         }
         self.mips_valid &= !pass.written;
         self.clouds = Some(pass);

@@ -27,8 +27,14 @@ impl ClientGame<'_> {
         // `EntityRenderState.ageInTicks`: the tick count plus the partial tick.
         let age = p.age as f32 + partial;
         let mut poses = sunrise_sim::mobs::anim::Poses::new(model);
-        poses.yrot("wind_charge", -age * 16.0_f32.to_radians());
-        poses.yrot("wind", age * 16.0_f32.to_radians());
+        poses.yrot(
+            "wind_charge",
+            -age * 16.0 * sunrise_core::geometry::trig::DEG_TO_RAD,
+        );
+        poses.yrot(
+            "wind",
+            age * 16.0 * sunrise_core::geometry::trig::DEG_TO_RAD,
+        );
         let base = glam::Mat4::from_translation(at)
             * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
         let start = out.len();

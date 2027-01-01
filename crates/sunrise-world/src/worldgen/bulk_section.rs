@@ -13,7 +13,7 @@ pub struct TerrainBulkAccess<'a, 'r, B: TerrainBlockStates> {
     min_section: i32,
     section_count: i32,
     air: BlockStateId,
-    acquired: BTreeMap<i64, SectionPos>,
+    acquired: BTreeMap<i64, SectionPos>, // LOOKUP
     last: Option<(i64, SectionPos)>,
 }
 impl<'a, 'r, B: TerrainBlockStates> TerrainBulkAccess<'a, 'r, B> {

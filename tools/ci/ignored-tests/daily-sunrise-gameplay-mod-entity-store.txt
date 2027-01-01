@@ -1,0 +1,3 @@
+sunrise-gameplay game::server_side::lan::join_admission_tests::a_template_mod_mob_and_a_mod_thrown_projectile_are_paired_under_their_own_types lib daily child-process
+sunrise-gameplay game::server_side::lan_entities::tests::a_mod_mob_and_a_mod_thrown_projectile_track_under_their_own_type_ids lib daily child-process
+sunrise-gameplay game::server_side::native_entities::mod_mob_join_tests::a_template_declared_mod_mob_summons_and_joins lib daily child-process

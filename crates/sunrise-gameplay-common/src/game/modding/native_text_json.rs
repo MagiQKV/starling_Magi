@@ -25,9 +25,11 @@ impl crate::game::api_values::TryIntoApi for Read {
     }
 }
 
-/// One JSON or SNBT component (`ComponentSerialization.CODEC`'s string, list or object
-/// forms), with nothing but whitespace after it.
-fn component_from_json(json: &str, registries: &Registries) -> Result<Option<Text>, TextFormError> {
+/// One JSON or SNBT component (`ComponentSerialization.CODEC`), shared with datapack `TextComponent` fields.
+pub(super) fn component_from_json(
+    json: &str,
+    registries: &Registries,
+) -> Result<Option<Text>, TextFormError> {
     // JSON first: it decodes escapes and has a real `null`. SNBT is the fallback (and takes
     // the nesting beyond serde_json's own limit to the parser's 512).
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
@@ -66,7 +68,7 @@ fn component_from_snbt(tag: &Tag, registries: &Registries) -> Result<Option<Text
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures {
     /// Objects and lists that are not one component are refused whole, however deep.
-    pub const NOT_COMPONENTS: [&str; 46] = [
+    pub const NOT_COMPONENTS: [&str; 52] = [
         "{}",
         r#"{"color":"red"}"#,
         r#"{"unrelated":"x","extra":[]}"#,
@@ -109,6 +111,12 @@ pub mod fixtures {
         r#"{"text":"a","hover_event":{"action":"show_item","id":"minecraft:bad item"}}"#,
         r#"{"text":"a","hover_event":{"action":"show_item","id":"air"}}"#,
         r#"{"text":"a","hover_event":{"action":"show_item","id":"minecraft:stone","components":{"!minecraft:lore":[]}}}"#,
+        r#"{"text":"a","hover_event":{"action":"show_item","id":"minecraft:stone","components":{"minecraft:custom_name":{}}}}"#,
+        r#"{"text":"a","hover_event":{"action":"show_item","id":"minecraft:stone","components":{"minecraft:damage":"x"}}}"#,
+        r#"{"text":"a","hover_event":{"action":"show_item","id":"minecraft:stone","components":{"minecraft:damage":-1}}}"#,
+        r#"{"text":"a","hover_event":{"action":"show_item","id":"minecraft:stone","components":{"minecraft:nothing":1}}}"#,
+        r#"{"text":"a","hover_event":{"action":"show_item","id":"minecraft:stone","components":{"damage":1,"minecraft:damage":2}}}"#,
+        r#"{"text":"a","hover_event":{"action":"show_item","id":"minecraft:stone","components":{"minecraft:creative_slot_lock":{}}}}"#,
         // The partial result is never used: a good entry before a bad one.
         r#"["a",{"text":"b","extra":["ok",{"bad":1}]}]"#,
         r#"{"text":"a","bold":true,"extra":["ok",{"text":"b","italic":"no"}]}"#,
@@ -363,6 +371,7 @@ mod tests {
             r#"{"text":"a","shadow_color":[1,0,0.5,1],"font":"alt","insertion":"i"}"#,
             r##"{"text":"a","color":"#FF00FF","bold":true,"click_event":{"action":"open_url","url":"https://example.com"}}"##,
             r#"{"text":"a","hover_event":{"action":"show_text","value":["tip",{"text":"x"}]}}"#,
+            r#"{"text":"a","hover_event":{"action":"show_item","id":"minecraft:stone","components":{"minecraft:custom_name":"Blade","minecraft:damage":2,"!minecraft:unbreakable":{}}}}"#,
             r#"{"translate":"k","fallback":5}"#,
             r#"{"nbt":"a","entity":"@s","interpret":"x","plain":5,"separator":5}"#,
             r#"{"translate":"k"}"#,

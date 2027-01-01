@@ -1,13 +1,13 @@
 use super::*;
 use std::sync::Arc;
 
-fn villager(id: u32, x: f64, z: f64, invisible: bool) -> Mob {
+fn villager(id: u32, x: f64, z: f64, invisible: bool) -> crate::mobs::TestMob {
     let mut kind = super::super::sensor_scan_tests::kind();
     let k = Arc::make_mut(&mut kind);
     k.id = "minecraft:villager".into();
     k.species = Species::Villager;
-    let mut m = Mob::new(id, kind, Vec3::new(x, 1.0, z), 0.0);
-    m.invisible = invisible;
+    let mut m = crate::mobs::TestMob::new(id, kind, Vec3::new(x, 1.0, z), 0.0);
+    m.synced.set_invisible(invisible);
     m
 }
 #[test]
@@ -57,7 +57,13 @@ fn witnesses_use_sensor_candidates_radius_invisibility_and_cached_results() {
     victim.attrs.follow_range = 16.0;
     let seen: Vec<_> = candidates
         .iter()
-        .map(|m| m.seen(None, &crate::items::Items::empty()))
+        .map(|m| {
+            m.seen(
+                &crate::mobs::EmptyRides,
+                None,
+                &crate::items::Items::empty(),
+            )
+        })
         .collect();
     assert!(super::super::world::with_resource_test_world(
         std::path::Path::new(&root),
@@ -66,19 +72,28 @@ fn witnesses_use_sensor_candidates_radius_invisibility_and_cached_results() {
         true,
         |_, _| {},
         |w, _| {
-            assert!(murder_witnesses(&mut victim, w).is_empty());
+            assert!(murder_witnesses(&mut victim.mob, &victim.base, w).is_empty());
             mem(&mut victim).visible_mobs.set(Visible {
                 list: list(),
                 cache: Vec::new(),
             });
-            assert_eq!(murder_witnesses(&mut victim, w), expected[0]);
+            assert_eq!(
+                murder_witnesses(&mut victim.mob, &victim.base, w),
+                expected[0]
+            );
         },
     ));
-    candidates[0].invisible = true;
-    candidates[1].invisible = false;
+    candidates[0].synced.set_invisible(true);
+    candidates[1].synced.set_invisible(false);
     let seen: Vec<_> = candidates
         .iter()
-        .map(|m| m.seen(None, &crate::items::Items::empty()))
+        .map(|m| {
+            m.seen(
+                &crate::mobs::EmptyRides,
+                None,
+                &crate::items::Items::empty(),
+            )
+        })
         .collect();
     assert!(super::super::world::with_resource_test_world(
         std::path::Path::new(&root),
@@ -87,14 +102,20 @@ fn witnesses_use_sensor_candidates_radius_invisibility_and_cached_results() {
         true,
         |_, _| {},
         |w, _| {
-            assert_eq!(murder_witnesses(&mut victim, w), expected[1]);
+            assert_eq!(
+                murder_witnesses(&mut victim.mob, &victim.base, w),
+                expected[1]
+            );
             mem(&mut victim).visible_mobs.set(Visible {
                 list: list(),
                 cache: Vec::new(),
             });
-            assert_eq!(murder_witnesses(&mut victim, w), expected[2]);
+            assert_eq!(
+                murder_witnesses(&mut victim.mob, &victim.base, w),
+                expected[2]
+            );
             // New candidates remain excluded until the next scan, even in range.
-            assert!(!murder_witnesses(&mut victim, w).contains(&5));
+            assert!(!murder_witnesses(&mut victim.mob, &victim.base, w).contains(&5));
         },
     ));
 }

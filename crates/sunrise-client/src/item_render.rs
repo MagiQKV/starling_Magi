@@ -505,6 +505,7 @@ impl ItemRenderState {
         for &pose in poses {
             for layer in &self.layers {
                 let transform = pose * layer.matrix;
+                // ORDER-FREE: min/max over finite points; any non-finite point returns None before folding
                 for &point in layer.extents.iter() {
                     let point = transform.transform_point3(point);
                     if !point.is_finite() {
@@ -818,7 +819,8 @@ impl FaceNormals {
             faces: [None; 6],
         }
     }
-    fn transform(&self, n: Vec3) -> Vec3 {
+    /// `PoseStack.Pose.transformNormal` of `n`: the normal matrix, renormalized.
+    pub fn transform(&self, n: Vec3) -> Vec3 {
         (self.normal * n).normalize_or_zero()
     }
     /// The pose's normal of a face pointing `d`.
@@ -1377,10 +1379,10 @@ fn submit_quads_with(
 struct FileSprites {
     root: ResourceSource,
     materials: crate::atlas_sources::Materials,
-    cache: Mutex<HashMap<String, Option<SpriteMask>>>,
+    cache: Mutex<sunrise_core::fast_hash::FxHashMap<String, Option<SpriteMask>>>, // LOOKUP
     /// Sprites with a pixel that is neither fully transparent nor opaque
     /// (`Transparency.hasTranslucent`), filled in as sprites load.
-    translucent: Mutex<HashMap<String, bool>>,
+    translucent: Mutex<sunrise_core::fast_hash::FxHashMap<String, bool>>, // LOOKUP
 }
 /// `Identifier.parse` default namespace without allocating when already qualified.
 fn qualified_sprite(sprite: &str) -> std::borrow::Cow<'_, str> {
@@ -1494,8 +1496,8 @@ pub struct ItemRenderer {
     pub models: Arc<ItemModels>,
     library: Arc<ModelLibrary>,
     sprites: FileSprites,
-    baked: Mutex<HashMap<String, Arc<BakedItemModel>>>,
-    extents: Mutex<HashMap<String, Arc<Vec<Vec3>>>>,
+    baked: Mutex<sunrise_core::fast_hash::FxHashMap<String, Arc<BakedItemModel>>>, // LOOKUP
+    extents: Mutex<sunrise_core::fast_hash::FxHashMap<String, Arc<Vec<Vec3>>>>,    // LOOKUP
     special_generation: Arc<()>,
     /// GUI items already drawn: the HUD vertices of a static item at a GUI position
     /// (`gui::draw`), which are the same every frame it stays there.
@@ -1503,6 +1505,8 @@ pub struct ItemRenderer {
         Mutex<sunrise_core::fast_hash::FxHashMap<gui::DrawnKey, Arc<[crate::hud::HudVertex]>>>,
     /// Vanilla 26.3's `GuiItemAtlas` / `DynamicAtlasAllocator` physical slot assignment.
     pub(crate) gui_item_atlas: Mutex<gui::GuiItemAtlasSlots>,
+    /// Resolved states of static world-drawn stacks ([`Self::cached_world_resolved_state`]).
+    world_resolved: Mutex<WorldResolved>,
     max_texture_size: AtomicU32,
     /// Entity model layers of the special renderers, with the head of each skull type a native
     /// mod registered, under its kind.
@@ -1521,13 +1525,54 @@ pub struct ItemRenderer {
     shield_glint_atlas: Mutex<glint_atlas::GlintAtlas>,
 }
 
+/// Names a world-drawn item's resolved state: a static model tree reads no owner, level or seed.
+#[derive(Clone, Copy)]
+pub struct WorldResolveKey<'a> {
+    pub stack: &'a sunrise_items::items::ItemStack,
+    pub display: DisplayContext,
+    pub hdr_on: bool,
+}
+impl WorldResolveKey<'_> {
+    fn hash_value(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = sunrise_core::fast_hash::FxHasher::default();
+        let bundle_selected = gui::bundle_selected_index(self.stack);
+        (self.stack, bundle_selected, self.display, self.hdr_on).hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+/// Static world-drawn stacks' states by key hash; a reload's new [`ItemRenderer`] starts empty.
+#[derive(Default)]
+struct WorldResolved {
+    buckets: sunrise_core::fast_hash::FxHashMap<u64, Vec<WorldResolvedEntry>>, // LOOKUP
+    len: usize,
+}
+struct WorldResolvedEntry {
+    stack: sunrise_items::items::ItemStack,
+    bundle_selected: i32,
+    display: DisplayContext,
+    hdr_on: bool,
+    state: Arc<ItemRenderState>,
+}
+impl WorldResolvedEntry {
+    fn matches(&self, key: &WorldResolveKey<'_>) -> bool {
+        self.display == key.display
+            && self.hdr_on == key.hdr_on
+            && self.bundle_selected == gui::bundle_selected_index(key.stack)
+            && self.stack == *key.stack
+    }
+}
+/// The most entries [`WorldResolved`] keeps before it starts over.
+const WORLD_RESOLVED_LIMIT: usize = 4096;
+
 /// Every winning `items/**/*.json` client item definition, by identifier. An error or panic
 /// while decoding or baking omits the definition rather than looking in a lower pack.
 fn load_definitions(
     root: &ResourceSource,
     decode: impl Fn(&str) -> Result<ClientItem, sunrise_assets::DecodeError>,
 ) -> BTreeMap<String, ClientItem> {
-    let mut out = BTreeMap::new();
+    let mut out = BTreeMap::new(); // LOOKUP
     for namespace in root.namespaces("assets") {
         let prefix = format!("assets/{namespace}/items/");
         for name in root.list(&prefix) {
@@ -1600,6 +1645,7 @@ impl ItemRenderer {
             special_generation: Arc::new(()),
             gui_drawn: Mutex::default(),
             gui_item_atlas: Mutex::default(),
+            world_resolved: Mutex::default(),
             max_texture_size: AtomicU32::new(self.max_texture_size.load(Ordering::Relaxed)),
             parts: self.parts.clone(),
             skull_textures: self.skull_textures.clone(),
@@ -1794,6 +1840,7 @@ impl ItemRenderer {
             special_generation: Arc::new(()),
             gui_drawn: Mutex::default(),
             gui_item_atlas: Mutex::default(),
+            world_resolved: Mutex::default(),
             max_texture_size: AtomicU32::new(16384),
             parts,
             skull_textures,
@@ -1938,6 +1985,55 @@ impl ItemRenderer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_resolved_state(key, is_static_model, state, max_tex)
+    }
+
+    /// The state kept for `key`, without light, overlay, outline or held tint (the draw adds them).
+    pub fn cached_world_resolved_state(
+        &self,
+        key: WorldResolveKey<'_>,
+    ) -> Option<Arc<ItemRenderState>> {
+        let hash = key.hash_value();
+        let memo = self
+            .world_resolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = memo.buckets.get(&hash)?.iter().find(|e| e.matches(&key))?;
+        Some(Arc::clone(&entry.state))
+    }
+
+    /// Keeps an untinted, unoutlined, CIT-free `state` whose model tree and layers are static.
+    pub fn record_world_resolved_state(&self, key: WorldResolveKey<'_>, state: &ItemRenderState) {
+        if self.cit.is_some()
+            || state.held_tint.is_some()
+            || state.outline_pass
+            || !self.is_static_stack(key.stack)
+            || !gui::is_cacheable_static_state(state)
+        {
+            return;
+        }
+        let hash = key.hash_value();
+        let mut memo = self
+            .world_resolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if memo.len >= WORLD_RESOLVED_LIMIT {
+            memo.buckets.clear();
+            memo.len = 0;
+        }
+        let bucket = memo.buckets.entry(hash).or_default();
+        if bucket.iter().any(|e| e.matches(&key)) {
+            return;
+        }
+        let mut state = state.clone();
+        state.layers.shrink_to_fit();
+        bucket.push(WorldResolvedEntry {
+            stack: key.stack.clone(),
+            bundle_selected: gui::bundle_selected_index(key.stack),
+            display: key.display,
+            hdr_on: key.hdr_on,
+            state: Arc::new(state),
+        });
+        memo.len += 1;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2429,6 +2525,38 @@ pub fn cluster_poses(state: &ItemRenderState, pose: Mat4, amount: u32, seed: i64
     cluster_poses_with_depth(pose, amount, seed, depth)
 }
 
+/// The most copies a dropped stack draws ([`rendered_amount`]).
+const MAX_DROPPED_COPIES: usize = 5;
+
+/// The poses of a dropped stack's copies, held inline: a stack draws at most five.
+#[derive(Clone, Copy, Debug)]
+pub struct DroppedCopyPoses {
+    poses: [Mat4; MAX_DROPPED_COPIES],
+    len: u8,
+}
+impl DroppedCopyPoses {
+    fn push(&mut self, pose: Mat4) {
+        self.poses[usize::from(self.len)] = pose;
+        self.len += 1;
+    }
+    pub fn as_slice(&self) -> &[Mat4] {
+        &self.poses[..usize::from(self.len)]
+    }
+}
+impl std::ops::Deref for DroppedCopyPoses {
+    type Target = [Mat4];
+    fn deref(&self) -> &[Mat4] {
+        self.as_slice()
+    }
+}
+impl<'a> IntoIterator for &'a DroppedCopyPoses {
+    type Item = &'a Mat4;
+    type IntoIter = std::slice::Iter<'a, Mat4>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 /// The poses of a dropped stack's copies: spread apart as [`cluster_poses_with_depth`]
 /// places them, or one pose for the whole stack when its item's copies do not spread
 /// (NeoForge's `shouldSpreadAsEntity`).
@@ -2438,25 +2566,37 @@ pub fn dropped_copy_poses(
     seed: i64,
     depth: f32,
     spreads: bool,
-) -> Vec<Mat4> {
+) -> DroppedCopyPoses {
+    let mut out = DroppedCopyPoses {
+        poses: [Mat4::IDENTITY; MAX_DROPPED_COPIES],
+        len: 0,
+    };
     if amount == 0 {
-        Vec::new()
-    } else if spreads {
-        cluster_poses_with_depth(pose, amount, seed, depth)
-    } else {
-        vec![pose]
+        return out;
     }
+    if spreads {
+        each_cluster_pose(pose, amount, seed, depth, |copy| out.push(copy));
+    } else {
+        out.push(pose);
+    }
+    out
 }
 
 /// [`cluster_poses`] with the depth of the resolved model's bounding box
 /// already computed for this draw (also used to place the stack's bob). Each
 /// copy's `PoseStack.translate` is JOML's.
 pub fn cluster_poses_with_depth(pose: Mat4, amount: u32, seed: i64, depth: f32) -> Vec<Mat4> {
+    let mut out = Vec::new();
+    each_cluster_pose(pose, amount, seed, depth, |copy| out.push(copy));
+    out
+}
+
+/// [`cluster_poses_with_depth`]'s poses in order, handed to `out` without collecting them.
+fn each_cluster_pose(pose: Mat4, amount: u32, seed: i64, depth: f32, mut out: impl FnMut(Mat4)) {
     use crate::camera::joml;
     use sunrise_core::random::{LegacyRandom, RandomSource};
-    let mut out = Vec::new();
     if amount == 0 {
-        return out;
+        return;
     }
     let pose = joml::Mat4::affine(pose);
     let translated = |p: joml::Mat4, x: f32, y: f32, z: f32| {
@@ -2467,23 +2607,22 @@ pub fn cluster_poses_with_depth(pose: Mat4, amount: u32, seed: i64, depth: f32) 
     let mut random = LegacyRandom::new(seed);
     let mut next = || random.next_float() * 2.0 - 1.0;
     if depth > 0.0625 {
-        out.push(pose.to_glam());
+        out(pose.to_glam());
         for _ in 1..amount {
             let (x, y, z) = (next() * 0.15, next() * 0.15, next() * 0.15);
-            out.push(translated(pose, x, y, z).to_glam());
+            out(translated(pose, x, y, z).to_glam());
         }
     } else {
         let offset = depth * 1.5;
         let mut p = translated(pose, 0.0, 0.0, -(offset * (amount - 1) as f32 / 2.0));
-        out.push(p.to_glam());
+        out(p.to_glam());
         p.translate(0.0, 0.0, offset);
         for _ in 1..amount {
             let (x, y) = (next() * 0.15 * 0.5, next() * 0.15 * 0.5);
-            out.push(translated(p, x, y, 0.0).to_glam());
+            out(translated(p, x, y, 0.0).to_glam());
             p.translate(0.0, 0.0, offset);
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -3078,10 +3217,13 @@ mod tests {
             Mat4::from_translation(glam::Vec3::new(1.0, 2.0, 3.0)) * Mat4::from_rotation_y(0.7);
         let amount = rendered_amount(8);
         for depth in [0.0625, 0.5] {
-            assert_eq!(dropped_copy_poses(pose, amount, 42, depth, false), [pose]);
+            assert_eq!(
+                dropped_copy_poses(pose, amount, 42, depth, false).as_slice(),
+                [pose]
+            );
             assert!(dropped_copy_poses(pose, 0, 42, depth, false).is_empty());
             assert_eq!(
-                dropped_copy_poses(pose, amount, 42, depth, true),
+                dropped_copy_poses(pose, amount, 42, depth, true).as_slice(),
                 cluster_poses_with_depth(pose, amount, 42, depth)
             );
         }

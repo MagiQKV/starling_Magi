@@ -83,64 +83,69 @@ fn item_loop_parts_start_from_vanilla_and_decide_the_menus_answers() {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            game.resolve_parts().unwrap();
-            let context = &*game.loop_context;
-            let take = || std::mem::take(&mut *asked.lock().unwrap());
-            // The grindstone: iron swords (250) at damage 200 and 100 would give one at 38;
-            // the part's `false` takes the other branch, which gives nothing for a sword.
-            let enchantments = &game.stations().enchantments;
-            let (a, b) = (
-                worn(game, "minecraft:iron_sword", 200),
-                worn(game, "minecraft:iron_sword", 100),
-            );
-            let result = sunrise_sim::stations::grindstone_result(
-                context,
-                enchantments,
-                game.items(),
-                Some(&a),
-                Some(&b),
-            );
-            assert!(result.is_none());
-            assert_eq!(take(), [("minecraft:iron_sword", "grindstone", true)]);
-            // A diamond sword has no part: it repairs as in vanilla, and nobody is asked.
-            let (a, b) = (
-                worn(game, "minecraft:diamond_sword", 1000),
-                worn(game, "minecraft:diamond_sword", 1000),
-            );
-            let result = sunrise_sim::stations::grindstone_result(
-                context,
-                enchantments,
-                game.items(),
-                Some(&a),
-                Some(&b),
-            );
-            assert!(result.is_some());
-            assert!(take().is_empty());
-            // The crafting grid's combine: the callback hands the stick's `true` back, from
-            // vanilla's `false` (the grid then refuses it: a stick has no durability).
-            let stick = ItemStack::new("minecraft:stick", 1);
-            let mut repairable = false;
-            sunrise_gameplay_common::game::native_item_menu_parts::is_combine_repairable(
-                context,
-                &stick,
-                &mut repairable,
-            );
-            assert!(repairable);
-            assert_eq!(take(), [("minecraft:stick", "combine", false)]);
-            // Container items: the diamond is kept out, a shulker box is let in.
-            let fits = |item: &str| {
-                sunrise_sim::menu::fits_inside_container_items(context, &ItemStack::new(item, 1))
-            };
-            assert!(!fits("minecraft:diamond"));
-            assert!(fits("minecraft:shulker_box"));
-            assert!(fits("minecraft:emerald"));
-            assert_eq!(
-                take(),
-                [
-                    ("minecraft:diamond", "fits", true),
-                    ("minecraft:shulker_box", "fits", false),
-                ]
-            );
+            game.with_turn(|game, lp| {
+                game.resolve_parts(lp).unwrap();
+                let context = &*game.loop_context;
+                let take = || std::mem::take(&mut *asked.lock().unwrap());
+                // The grindstone: iron swords (250) at damage 200 and 100 would give one at 38;
+                // the part's `false` takes the other branch, which gives nothing for a sword.
+                let enchantments = &game.stations().enchantments;
+                let (a, b) = (
+                    worn(game, "minecraft:iron_sword", 200),
+                    worn(game, "minecraft:iron_sword", 100),
+                );
+                let result = sunrise_sim::stations::grindstone_result(
+                    context,
+                    enchantments,
+                    game.items(),
+                    Some(&a),
+                    Some(&b),
+                );
+                assert!(result.is_none());
+                assert_eq!(take(), [("minecraft:iron_sword", "grindstone", true)]);
+                // A diamond sword has no part: it repairs as in vanilla, and nobody is asked.
+                let (a, b) = (
+                    worn(game, "minecraft:diamond_sword", 1000),
+                    worn(game, "minecraft:diamond_sword", 1000),
+                );
+                let result = sunrise_sim::stations::grindstone_result(
+                    context,
+                    enchantments,
+                    game.items(),
+                    Some(&a),
+                    Some(&b),
+                );
+                assert!(result.is_some());
+                assert!(take().is_empty());
+                // The crafting grid's combine: the callback hands the stick's `true` back, from
+                // vanilla's `false` (the grid then refuses it: a stick has no durability).
+                let stick = ItemStack::new("minecraft:stick", 1);
+                let mut repairable = false;
+                sunrise_gameplay_common::game::native_item_menu_parts::is_combine_repairable(
+                    context,
+                    &stick,
+                    &mut repairable,
+                );
+                assert!(repairable);
+                assert_eq!(take(), [("minecraft:stick", "combine", false)]);
+                // Container items: the diamond is kept out, a shulker box is let in.
+                let fits = |item: &str| {
+                    sunrise_sim::menu::fits_inside_container_items(
+                        context,
+                        &ItemStack::new(item, 1),
+                    )
+                };
+                assert!(!fits("minecraft:diamond"));
+                assert!(fits("minecraft:shulker_box"));
+                assert!(fits("minecraft:emerald"));
+                assert_eq!(
+                    take(),
+                    [
+                        ("minecraft:diamond", "fits", true),
+                        ("minecraft:shulker_box", "fits", false),
+                    ]
+                );
+            });
         });
     });
 }

@@ -10,7 +10,7 @@ use crate::{
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 use sunrise_client_render::gfx::pack_timing::{Counters, DetailSupport, PartsMode, PassCounters};
-use sunrise_core::java_number;
+use sunrise_core::{java_number, jmath, mth};
 
 /// `extractLines`'s background: ARGB 0x90505050.
 const BACKGROUND: u32 = 0x9050_5050;
@@ -35,11 +35,16 @@ pub struct PaintCache {
     painted: Option<(Instant, PaintLayout)>,
 }
 
-/// What the painted vertices depend on besides the lines: the framebuffer size, the GUI scale's
-/// bits, `Font::epoch` (glyphs move in the atlas when it changes), and whether the lightmap
-/// chart had a current sample to paint (`Renderer::lightmap_sample`), so a sample that stops
-/// being current is not painted again from the cache.
-pub type PaintLayout = ([u32; 2], u32, u64, bool);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaintLayout {
+    pub framebuffer: [u32; 2],
+    pub gui_size: [u32; 2],
+    pub scale: u32,
+    pub origin: [u32; 2],
+    pub clip: Option<[u32; 4]>,
+    pub font_epoch: u64,
+    pub lightmap: bool,
+}
 
 impl PaintCache {
     /// The vertices, while they are recent and painted for this `layout`.
@@ -227,18 +232,6 @@ pub fn pass_detail_lines(
     lines
 }
 
-/// `Mth.wrapDegrees`.
-fn wrap_degrees(angle: f32) -> f32 {
-    let wrapped = angle % 360.0;
-    if wrapped >= 180.0 {
-        wrapped - 360.0
-    } else if wrapped < -180.0 {
-        wrapped + 360.0
-    } else {
-        wrapped
-    }
-}
-
 /// `DebugEntryPosition` and `DebugEntrySectionPosition` for a camera at
 /// `pos` looking `yaw`/`pitch` in `dimension` with `forced` force-loaded chunks.
 pub fn position(
@@ -251,7 +244,7 @@ pub fn position(
     let block = pos.map(|v| v.floor() as i32);
     let (cx, sy, cz) = (block[0] >> 4, block[1] >> 4, block[2] >> 4);
     // Direction.fromYRot: floor(yRot / 90 + 0.5) & 3 as a 2D data value.
-    let (direction, towards) = match ((f64::from(yaw) / 90.0 + 0.5).floor() as i32) & 3 {
+    let (direction, towards) = match mth::floor(f64::from(yaw) / 90.0 + 0.5) & 3 {
         0 => ("south", "Towards positive Z"),
         1 => ("west", "Towards negative X"),
         2 => ("north", "Towards negative Z"),
@@ -274,8 +267,8 @@ pub fn position(
         ),
         format!(
             "Facing: {direction} ({towards}) ({} / {})",
-            java_number::format_fixed(wrap_degrees(yaw) as f64, 1),
-            java_number::format_fixed(wrap_degrees(pitch) as f64, 1),
+            java_number::format_fixed(mth::wrap_degrees_f32(yaw) as f64, 1),
+            java_number::format_fixed(mth::wrap_degrees_f32(pitch) as f64, 1),
         ),
         format!("{dimension} FC: {forced}"),
         format!(
@@ -409,8 +402,8 @@ pub fn state_lines<'a>(
 
 /// `DebugEntryLookingAt.addTagEntries`: `#` and each tag holding `id`.
 /// Vanilla walks a hash set; these are sorted, so the order holds still.
-pub fn tag_lines<'a>(
-    tags: impl IntoIterator<Item = (&'a String, &'a std::collections::HashSet<String>)>,
+pub fn tag_lines<'a, S: std::hash::BuildHasher + 'a>(
+    tags: impl IntoIterator<Item = (&'a String, &'a std::collections::HashSet<String, S>)>, // LOOKUP
     id: &str,
 ) -> Vec<String> {
     let mut out: Vec<String> = tags
@@ -496,7 +489,7 @@ pub fn gpu_line(utilization: f64) -> String {
     if utilization > 100.0 {
         format!("GPU: {RED}100%")
     } else {
-        format!("GPU: {}%", utilization.round() as i64)
+        format!("GPU: {}%", jmath::round_f64(utilization))
     }
 }
 
@@ -508,7 +501,7 @@ pub fn sound_mood_line(used: [usize; 2], max: [usize; 2], mood: f32) -> String {
         max[0],
         used[1],
         max[1],
-        (mood * 100.0).round() as i32
+        jmath::round_f32(mood * 100.0)
     )
 }
 
@@ -559,6 +552,7 @@ impl ProcessMemory {
     fn parse(status: &str, meminfo: &str) -> Option<Self> {
         let kib = |text: &str, key: &str| -> Option<u64> {
             let line = text.lines().find(|l| l.starts_with(key))?;
+            // java-string: /proc/self/status parsing, not vanilla text
             Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
         };
         Some(Self {
@@ -588,7 +582,7 @@ impl MemoryMeter {
                     && memory.used >= before.used
                 {
                     let seconds = now.duration_since(at).as_secs_f64();
-                    self.rate = ((memory.used - before.used) as f64 / seconds).round() as i64;
+                    self.rate = jmath::round_f64((memory.used - before.used) as f64 / seconds);
                 }
                 self.last = Some((now, memory));
                 memory
@@ -637,7 +631,15 @@ mod tests {
             light: 0,
             text: 1,
         };
-        let layout = ([1920, 1080], 2.0f32.to_bits(), 5, true);
+        let layout = PaintLayout {
+            framebuffer: [1920, 1080],
+            gui_size: [960, 540],
+            scale: 2.0f32.to_bits(),
+            origin: [0; 2],
+            clip: None,
+            font_epoch: 5,
+            lightmap: true,
+        };
         let start = Instant::now();
         let mut cache = PaintCache::default();
         assert!(cache.fresh(start, layout).is_none());
@@ -649,10 +651,34 @@ mod tests {
         // Another window size, GUI scale or glyph layout, or the lightmap chart's sample no
         // longer current, repaints at once.
         for other in [
-            ([1280, 720], layout.1, layout.2, layout.3),
-            (layout.0, 3.0f32.to_bits(), layout.2, layout.3),
-            (layout.0, layout.1, 6, layout.3),
-            (layout.0, layout.1, layout.2, false),
+            PaintLayout {
+                framebuffer: [1280, 720],
+                ..layout
+            },
+            PaintLayout {
+                scale: 3.0f32.to_bits(),
+                ..layout
+            },
+            PaintLayout {
+                font_epoch: 6,
+                ..layout
+            },
+            PaintLayout {
+                lightmap: false,
+                ..layout
+            },
+            PaintLayout {
+                gui_size: [940, 520],
+                ..layout
+            },
+            PaintLayout {
+                origin: [6, 7],
+                ..layout
+            },
+            PaintLayout {
+                clip: Some([12, 14, 1880, 1020]),
+                ..layout
+            },
         ] {
             assert!(cache.fresh(just_before, other).is_none());
         }
@@ -760,7 +786,10 @@ mod tests {
                 "waterlogged: §cfalse",
             ])
         );
-        let tags: std::collections::HashMap<String, std::collections::HashSet<String>> = [
+        let tags: sunrise_core::fast_hash::FxHashMap<
+            String,
+            sunrise_core::fast_hash::FxHashSet<String>,
+        > = [
             ("minecraft:logs", vec!["minecraft:oak_log"]),
             ("minecraft:dirt", vec!["minecraft:dirt"]),
             ("minecraft:burnable", vec!["minecraft:oak_log"]),

@@ -16,7 +16,7 @@ AbstractHorse.isWoodSoundType	port	crates/sunrise-sim/src/mobs/equine.rs::is_woo
 AbstractHorse.fedFood	port	crates/sunrise-gameplay/src/game/mobs/mounts.rs::Game::feed_mount	handleEating and consuming one item; llamas use llamas.rs feed_llama
 AbstractHorse.doPlayerRide	inline	crates/sunrise-gameplay/src/game/mobs/mounts.rs::Game::interact_mount	clears eating and standing, turns the player to the mount and mounts; the block at the end of interact_mount
 AbstractHorse.isImmobile	port	crates/sunrise-sim/src/mobs/equine.rs::immobile
-AbstractHorse.dropEquipment	inline	crates/sunrise-sim/src/mobs/drops.rs::die	the equine branch drops the inventory items and a donkey's or mule's chest
+AbstractHorse.dropEquipment	inline	crates/sunrise-sim/src/mobs/drops.rs::finish_death	the equine branch drops the inventory items and a donkey's or mule's chest
 AbstractHorse.followMommy	inline	crates/sunrise-sim/src/mobs/equine.rs::ai_step	follow_mommy: a bred foal that is not eating keeps a path to the nearest bred AbstractHorse within 16 blocks and more than 2 away (createPath(entity, 0), which leaves the speed modifier alone); Bred is NBT-only in 26.3, so only a save or a summon gives it
 AbstractHorse.openMouth	inline	crates/sunrise-gameplay/src/game/mobs/mounts.rs::Game::feed_mount	gap: minor: sets the mouth animation to 1 once, it closes after 3 ticks; the mouth flag is not synced to a remote client
 AbstractHorse.setStanding	inline	crates/sunrise-sim/src/mobs/equine.rs::make_mad	the 20 tick rear; RandomStand::start and the jump in tick_mount_riding set the same counter
@@ -29,7 +29,7 @@ AbstractHorse.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_
 AbstractHorse.setOffspringAttribute	port	crates/sunrise-sim/src/mobs/equine.rs::Offspring::draw	max health, jump strength and speed from both parents
 AbstractHorse.onPlayerJump	inline	crates/sunrise-gameplay/src/game/mobs/mounts.rs::Game::tick_mount_riding	gap: minor: the rear and the jump sound; donkeys and mules play the horse jump sound
 AbstractHorse.handleEntityEvent	port	crates/sunrise-level/src/particle_options.rs::entity_event_burst	events 7 and 6: hearts and smoke around the mount
-AbstractHorse.positionRider	port	crates/sunrise-gameplay-common/src/game/mobs/mounts_common.rs::Game::position_rider	gap: minor: the player's own body yaw is not copied (its model is drawn by solveBodyRot); mob riders take it in riders::takes_vehicle_body
+AbstractHorse.positionRider	port	crates/sunrise-gameplay-common/src/game/mobs/mounts_common.rs::seat_position_from	gap: minor: the player's own body yaw is not copied (its model is drawn by solveBodyRot); mob riders take it in riders::takes_vehicle_body
 AbstractHorse.generateMaxHealth	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::horse_health
 AbstractHorse.generateJumpStrength	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::horse_jump
 AbstractHorse.generateSpeed	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::horse_speed
@@ -37,7 +37,7 @@ AbstractHorse.getSlot	missing		minor: /item cannot reach the mount slots horse.0
 AbstractHorse.getControllingPassenger	port	crates/sunrise-sim/src/mobs/equine.rs::controlled	a horse is controlled only while saddled, a tamed skeleton horse included (SkeletonHorse does not override isSaddled)
 AbstractHorse.getDismountLocationInDirection	inline	crates/sunrise-gameplay/src/game/mobs/mounts.rs::Game::dismount_mount	gap: minor: no climb up to 0.75 above the mount and no pose boxes, only block checks beside the mount
 AbstractHorse.getDismountLocationForPassenger	port	crates/sunrise-gameplay/src/game/mobs/mounts.rs::Game::dismount_mount	gap: minor: tries both sides by the mount's yaw then on top, not by the rider's main arm
-AbstractHorse.getPassengerAttachmentPoint	inline	crates/sunrise-gameplay-common/src/game/mobs/mounts_common.rs::Game::position_rider	gap: player: the rider does not slide back and up when the horse rears; the seat is a fixed point per species
+AbstractHorse.getPassengerAttachmentPoint	inline	crates/sunrise-gameplay-common/src/game/entities/passengers_common.rs::mob_passenger_attachment	gap: player: the rider does not slide back and up when the horse rears; the seat is a fixed point per species
 Donkey.canMate	inline	crates/sunrise-sim/src/mobs/goals.rs::Breed::can_use	a mule never mates; horse, donkey and llama keep the tame, full health and not-ridden rules
 Donkey.getBreedOffspring	inline	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::breed	donkey with horse gives a mule, donkey with donkey a donkey; attributes from both parents
 Horse.randomizeAttributes	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::horse	health, speed and jump strength
@@ -55,7 +55,7 @@ Llama.setRandomStrength	inline	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::fin
 Llama.addAdditionalSaveData	port	crates/sunrise-sim/src/mobs/llama.rs::to_nbt	Variant and Strength
 Llama.readAdditionalSaveData	port	crates/sunrise-sim/src/mobs/llama.rs::from_nbt
 Llama.registerGoals	port	crates/sunrise-sim/src/mobs/llama.rs::register	goals and targets as vanilla, path length 40
-Llama.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	strength and variant entries
+Llama.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, LlamaC)
 Llama.get	port	crates/sunrise-sim/src/mobs/finalize.rs::species_variant_component	llama/variant component, a trader llama too
 Llama.applyImplicitComponent	port	crates/sunrise-sim/src/entity_nbt.rs::apply_item_components	the `minecraft:llama/variant` name sets the variant; a trader llama inherits the llama's arm
 Llama.playChestEquipsSound	inline	crates/sunrise-gameplay/src/game/mobs/llamas.rs::Game::interact_llama	entity.llama.chest when a chest is added
@@ -86,16 +86,16 @@ ZombieHorse.generateZombieHorseSpeed	inline	crates/sunrise-sim/src/mobs/finalize
 ZombieHorse.addBehaviourGoals	inline	crates/sunrise-sim/src/mobs/equine.rs::register	float and tempt with the zombie horse food, no mount panic
 ZombieHorse.mobInteract	inline	crates/sunrise-gameplay/src/game/mobs/mounts.rs::Game::interact_mount	gap: player: an untamed zombie horse with a non-food item in hand is mounted instead of rearing angrily, and food that is not eaten still mounts it
 Cat.getSoundSet	port	crates/sunrise-sim/src/mobs/variants.rs::CatSoundVariant::sound
-Cat.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	gap: minor: variant, lying, relax and collar are sent, the sound variant entry is not
+Cat.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, CatC)
 Cat.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	variant, sound_variant and CollarColor
 Cat.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt
-Cat.getAmbientSound	inline	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	gap: minor: purr when in love and the stray sound are used; a tame cat never plays the purreow variant
+Cat.getAmbientSound	inline	crates/sunrise-sim/src/mobs/ai/social.rs::play_ambient	gap: minor: purr when in love and the stray sound are used; a tame cat never plays the purreow variant
 Cat.createAttributes	skip:data		attributes come from entity-types.json
 Cat.handleLieDown	inline	crates/sunrise-sim/src/mobs/tame.rs::cat_ai_step	gap: minor: purring and the amounts are ported; lying on top of a sleeping player (a 0.15 shift of the pose) is not tracked
 Cat.updateLieDownAmount	port	crates/sunrise-sim/src/mobs/tame.rs::cat_amounts
 Cat.updateRelaxStateOneAmount	port	crates/sunrise-sim/src/mobs/tame.rs::cat_amounts
 Cat.canMate	inline	crates/sunrise-sim/src/mobs/goals.rs::Breed::can_use	both tamed; the seeker's sitting pose does not matter, and only a wolf's partner is refused while it sits
-Cat.removeWhenFarAway	port	crates/sunrise-sim/src/mobs/ai.rs::feline_removed_when_far	`!isTame() && tickCount > 2400`, read by check_despawn's removable flag
+Cat.removeWhenFarAway	port	crates/sunrise-sim/src/mobs/ai/social.rs::feline_removed_when_far	`!isTame() && tickCount > 2400`, read by check_despawn's removable flag
 Cat.reassessTameGoals	inline	crates/sunrise-sim/src/mobs/tame.rs::register_cat	the player avoidance goal is conditioned on being untamed instead of added and removed
 Cat.tryToTame	inline	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::interact_mob	one chance in three, then tame, sitting, event 7 or 6 and the advancement trigger
 Cat.CatAvoidEntityGoal.canContinueToUse	port	crates/sunrise-sim/src/mobs/tame.rs::CatAvoid::can_continue	the untamed check is repeated on continue
@@ -105,7 +105,7 @@ Cat.CatTemptGoal.canScare	port	crates/sunrise-sim/src/mobs/tame.rs::CatTempt::ca
 CatVariants.bootstrap	skip:data		variant registry bootstrap; Sunrise reads cat variants from data
 Ocelot.registerGoals	port	crates/sunrise-sim/src/mobs/tame.rs::register_ocelot
 Ocelot.customServerAiStep	port	crates/sunrise-sim/src/mobs/tame.rs::cat_anim	crouch and sprint pose from the move speed, shared with cats; nothing sets those speeds for an ocelot yet
-Ocelot.removeWhenFarAway	port	crates/sunrise-sim/src/mobs/ai.rs::feline_removed_when_far	`!isTrusting() && tickCount > 2400`, the same rule as the cat's
+Ocelot.removeWhenFarAway	port	crates/sunrise-sim/src/mobs/ai/social.rs::feline_removed_when_far	`!isTrusting() && tickCount > 2400`, the same rule as the cat's
 Ocelot.createAttributes	skip:data		attributes come from entity-types.json
 Ocelot.mobInteract	inline	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::interact_mob
 Ocelot.handleEntityEvent	port	crates/sunrise-level/src/particle_options.rs::entity_event_burst	events 41 and 40: hearts and smoke; nothing sends them without the trust roll
@@ -131,14 +131,14 @@ Pufferfish.playerTouch	port	crates/sunrise-gameplay/src/game/mobs/creatures/puff
 Pufferfish.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	`getIntOr("PuffState", 0)` at most 2; mob_to_nbt writes it, and a reload test covers it
 Pufferfish.registerGoals	port	crates/sunrise-sim/src/mobs/aquatic.rs::register	the puff goal at priority 1
 Pufferfish.touch	inline	crates/sunrise-sim/src/mobs/aquatic.rs::ai_step	sting_touching_mobs: alive mobs outside #not_scary_for_pufferfish whose box meets the fish's inflated by 0.3, when teams allow damage, take a mobAttack hit for puff state + 1, then, once it lands, POISON for 60 * puff state and the sting sound (game/mobs/creatures/mod.rs PufferfishSting)
-Salmon.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	size entry, small 0 to large 2
+Salmon.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, SalmonC)
 Salmon.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt.rs::read_variant	the type tag, medium by default
 Salmon.get	inline	crates/sunrise-sim/src/entity_nbt.rs::bucket_components	the size component goes onto the bucket
 Salmon.applyImplicitComponent	port	crates/sunrise-sim/src/entity_nbt.rs::apply_item_components	size from the bucket, the salmon/size component
 Salmon.finalizeSpawn	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::finalize	weighted size: small 30, medium 50, large 15
 Salmon.getDefaultDimensions	port	crates/sunrise-sim/src/mobs/living.rs::Mob::dims_in_pose	the variant's bounding box scale (small 0.5, medium 1.0, large 1.5) over the whole box, through aquatic::salmon_scale
 TropicalFish.packVariant	inline	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	packed pattern, base colour and pattern colour; lan.rs::mob_meta packs it for sync
-TropicalFish.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	packed variant entry
+TropicalFish.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, TropicalFishC)
 TropicalFish.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt.rs::read_variant	an unknown pattern is a kob; full color bytes use DyeColor.byId zero fallback
 TropicalFish.setPattern	inline	crates/sunrise-sim/src/entity_nbt.rs::apply_item_components	only reached from the bucket's pattern component
 TropicalFish.setBaseColor	inline	crates/sunrise-sim/src/entity_nbt.rs::apply_item_components	only reached from the bucket's base colour component

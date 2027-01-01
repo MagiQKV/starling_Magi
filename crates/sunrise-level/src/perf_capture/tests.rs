@@ -55,6 +55,7 @@ fn profile_of(agg: Aggregate, config: Config) -> Profile {
         elapsed: Duration::from_secs(10),
         started: SystemTime::now(),
         writer_cpu_ns: 0,
+        enrollment_error: None,
     }
 }
 

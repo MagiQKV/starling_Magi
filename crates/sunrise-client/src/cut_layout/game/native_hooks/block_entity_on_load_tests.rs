@@ -38,13 +38,13 @@ mod tests {
         fn block_entity_on_load(&self, event: &mut BlockEntityOnLoadEvent<'_>) {
             let (pos, count) = match &mut event.subject {
                 BlockEntitySideScope::Server(scope) => scope.with_view(|view| {
-                    let Some(mod_api::Tag::Int(count)) = view.nbt().get(&"count".into()) else {
+                    let Some(mod_api::Tag::Int(count)) = view.nbt().get_str("count") else {
                         panic!("saved count missing")
                     };
                     (view.position(), *count)
                 }),
                 BlockEntitySideScope::Client(scope) => scope.with_view(|view| {
-                    let Some(mod_api::Tag::Int(count)) = view.nbt().get(&"count".into()) else {
+                    let Some(mod_api::Tag::Int(count)) = view.nbt().get_str("count") else {
                         panic!("saved count missing")
                     };
                     (view.position(), *count)
@@ -107,59 +107,75 @@ mod tests {
             )
             .unwrap();
             with_game_at(root.prepared().to_path_buf(), |game| {
-                game.options.dedicated = Some(Vec::new());
-                let registry = game.pack.assets.registry;
-                let block = registry.default_state("test:holder_block").unwrap();
-                let mut chunk = Chunk::empty(0, 0);
-                for (x, count) in [(1, 7), (2, 9)] {
-                    chunk.set(x, 64, 1, block.0);
-                    chunk.block_entities.push(((x, 64, 1), holder(count)));
-                }
-                game.test_save()
-                    .save(&[Arc::new(chunk)], registry, world_biomes!(game))
-                    .unwrap();
+                game.with_turn(|game, lp| {
+                    game.options.dedicated = Some(Vec::new());
+                    let registry = game.pack.assets.registry;
+                    let block = registry.default_state("test:holder_block").unwrap();
+                    let mut chunk = Chunk::empty(0, 0);
+                    for (x, count) in [(1, 7), (2, 9)] {
+                        chunk.set(x, 64, 1, block.0);
+                        chunk.block_entities.push(((x, 64, 1), holder(count)));
+                    }
+                    game.test_save(lp)
+                        .save(&[Arc::new(chunk)], registry, world_biomes!(game))
+                        .unwrap();
 
-                // The first resident instances come from a saved region, not from placement.
-                let mut chunk = game
-                    .test_save()
-                    .load(0, 0, registry, world_biomes!(game))
-                    .unwrap();
-                game.world.install_chunk_block_entities(&mut chunk);
-                game.world.chunks.insert((0, 0), Arc::new(chunk));
-                assert!(game.server.streaming.set_forced(0, 0, true));
-                game.update_chunk_tickets();
-                game.tick_block_entities().unwrap();
-                assert_eq!(*log.lock().unwrap(), [(2, 9), (1, 7), (2, -1), (1, -1)]);
-                log.lock().unwrap().clear();
-                game.fire_pending_block_entity_loads();
-                game.world.block_entities.insert((1, 64, 1), holder(11));
-                game.fire_pending_block_entity_loads();
-                assert!(log.lock().unwrap().is_empty());
-                game.world.set(3, 64, 1, block).unwrap();
-                game.world.block_entities.insert((3, 64, 1), holder(0));
-                game.fire_pending_block_entity_loads();
-                game.fire_pending_block_entity_loads();
-                assert_eq!(*log.lock().unwrap(), [(3, 0)]);
-                game.tick_mod_block_entity((3, 64, 1));
-                game.fire_pending_block_entity_loads();
-                game.tick_mod_block_entity((3, 64, 1));
-                assert_eq!(*log.lock().unwrap(), [(3, 0), (3, -1), (3, -1)]);
-                game.world.block_entities.remove(&(3, 64, 1));
-                game.world.block_entities.insert((3, 64, 1), holder(12));
-                // No pass-level drain: tick this new identity immediately.
-                game.tick_mod_block_entity((3, 64, 1));
-                assert_eq!(
-                    *log.lock().unwrap(),
-                    [(3, 0), (3, -1), (3, -1), (3, 12), (3, -1)]
-                );
-                game.world
-                    .block_entities
-                    .load_chunk(vec![((1, 64, 1), holder(7))]);
-                game.fire_pending_block_entity_loads();
-                assert_eq!(
-                    *log.lock().unwrap(),
-                    [(3, 0), (3, -1), (3, -1), (3, 12), (3, -1), (1, 7)]
-                );
+                    // The first resident instances come from a saved region, not from placement.
+                    let mut chunk = game
+                        .test_save(lp)
+                        .load(0, 0, registry, world_biomes!(game))
+                        .unwrap();
+                    lp.common.lv.world.install_chunk_block_entities(&mut chunk);
+                    lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+                    assert!(lp.lv.streaming.set_forced(0, 0, true));
+                    game.update_chunk_tickets(lp);
+                    game.tick_block_entities(lp).unwrap();
+                    assert_eq!(*log.lock().unwrap(), [(2, 9), (1, 7), (2, -1), (1, -1)]);
+                    log.lock().unwrap().clear();
+                    game.fire_pending_block_entity_loads(lp);
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .insert((1, 64, 1), holder(11));
+                    game.fire_pending_block_entity_loads(lp);
+                    assert!(log.lock().unwrap().is_empty());
+                    lp.common.lv.world.set(3, 64, 1, block).unwrap();
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .insert((3, 64, 1), holder(0));
+                    game.fire_pending_block_entity_loads(lp);
+                    game.fire_pending_block_entity_loads(lp);
+                    assert_eq!(*log.lock().unwrap(), [(3, 0)]);
+                    game.tick_mod_block_entity(lp, (3, 64, 1));
+                    game.fire_pending_block_entity_loads(lp);
+                    game.tick_mod_block_entity(lp, (3, 64, 1));
+                    assert_eq!(*log.lock().unwrap(), [(3, 0), (3, -1), (3, -1)]);
+                    lp.common.lv.world.block_entities.remove(&(3, 64, 1));
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .insert((3, 64, 1), holder(12));
+                    // No pass-level drain: tick this new identity immediately.
+                    game.tick_mod_block_entity(lp, (3, 64, 1));
+                    assert_eq!(
+                        *log.lock().unwrap(),
+                        [(3, 0), (3, -1), (3, -1), (3, 12), (3, -1)]
+                    );
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .load_chunk(vec![((1, 64, 1), holder(7))]);
+                    game.fire_pending_block_entity_loads(lp);
+                    assert_eq!(
+                        *log.lock().unwrap(),
+                        [(3, 0), (3, -1), (3, -1), (3, 12), (3, -1), (1, 7)]
+                    );
+                });
             });
         });
     }
@@ -176,12 +192,13 @@ mod tests {
             vec![ModEntry::new("test", Box::new(User(log.clone(), &[])))].into(),
             || {
                 with_client_game(|game| {
+                    game.with_here(|game, lp| {
                     mod_api::__private::resolve_block_entity_types(["test:holder"], |_| Some(()))
                         .unwrap();
                     game.native_lifecycle =
                         sunrise_gameplay_common::game::native_lifecycle_common::NativeLifecycle::default();
                     let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-                    game.connect_local(client, "OnLoadTest").unwrap();
+                    game.connect_local(lp, client, "OnLoadTest").unwrap();
                     let spawn = SpawnInfo {
                         dimension_type: 0,
                         dimension: "minecraft:overworld".into(),
@@ -194,14 +211,15 @@ mod tests {
                         portal_cooldown: 0,
                         sea_level: 63,
                     };
-                    game.enter_remote_dimension(&spawn, RemoteDimensionEntry::Login, Reason::Other);
+                    game.enter_remote_dimension(lp, &spawn, RemoteDimensionEntry::Login, Reason::Other);
                     game.client.remote.as_mut().unwrap().logged_in = true;
-                    game.world
+                    lp.common.lv
+                        .world
                         .chunks
                         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                    game.world.block_entities.insert((1, 64, 1), holder(0));
+                    lp.common.lv.world.block_entities.insert((1, 64, 1), holder(0));
                     let Some(BlockEntity::Mod(entity)) =
-                        game.world.block_entities.get_mut(&(1, 64, 1))
+                        lp.common.lv.world.block_entities.get_mut(&(1, 64, 1))
                     else {
                         panic!()
                     };
@@ -209,14 +227,15 @@ mod tests {
                         "count".into(),
                         sunrise_core::nbt::Tag::Int(7),
                     )]));
-                    game.tick_remote_level_with(|game| {
-                        game.fire_pending_block_entity_loads();
+                    game.tick_remote_level_with(lp, |game, lp| {
+                        game.fire_pending_block_entity_loads(lp);
                         Ok(())
                     })
                     .unwrap();
                     assert_eq!(*log.lock().unwrap(), [(1, 7)]);
-                    game.fire_pending_block_entity_loads();
+                    game.fire_pending_block_entity_loads(lp);
                     assert_eq!(*log.lock().unwrap(), [(1, 7)]);
+                });
                 });
             },
         );
@@ -227,23 +246,30 @@ mod tests {
     fn block_entity_on_load_without_listener_preserves_data_and_never_queues() {
         mod_platform::testing::with_mods(vec![].into(), || {
             with_game(|game| {
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                game.world
-                    .block_entities
-                    .load_chunk(vec![((1, 64, 1), holder(7)), ((2, 64, 1), holder(9))]);
-                assert_eq!(game.world.block_entities.pending_on_load_len(), 0);
-                game.fire_pending_block_entity_loads();
-                assert_eq!(game.world.block_entities.next_on_load(), None);
-                let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get(&(1, 64, 1))
-                else {
-                    panic!()
-                };
-                assert_eq!(
-                    entity.nbt.get(&"count".into()),
-                    Some(&sunrise_core::nbt::Tag::Int(7))
-                );
+                game.with_turn(|game, lp| {
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .load_chunk(vec![((1, 64, 1), holder(7)), ((2, 64, 1), holder(9))]);
+                    assert_eq!(lp.common.lv.world.block_entities.pending_on_load_len(), 0);
+                    game.fire_pending_block_entity_loads(lp);
+                    assert_eq!(lp.common.lv.world.block_entities.next_on_load(), None);
+                    let Some(BlockEntity::Mod(entity)) =
+                        lp.common.lv.world.block_entities.get(&(1, 64, 1))
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(
+                        entity.nbt.get_str("count"),
+                        Some(&sunrise_core::nbt::Tag::Int(7))
+                    );
+                });
             })
         });
     }

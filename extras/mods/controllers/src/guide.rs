@@ -205,8 +205,9 @@ impl GuideState {
         let Some(player) = host.local_player() else {
             return;
         };
-        if host
-            .living(player.entity())
+        if player
+            .body(host)
+            .and_then(|b| host.living(b.entity()))
             .and_then(|l| l.is_sleeping(host))
             .unwrap_or(false)
         {
@@ -477,7 +478,10 @@ fn compute_gameplay_facts(host: &dyn ClientHost, settings: &PadSettings) -> Fact
     let Some(player) = host.local_player() else {
         return Facts::default();
     };
-    let entity = player.entity();
+    let Some(body) = player.body(host) else {
+        return Facts::default();
+    };
+    let entity = body.entity();
     let living = host.living(entity);
     let spectator = player.is_spectator(host).unwrap_or(false);
     let creative = player.is_creative(host).unwrap_or(false);

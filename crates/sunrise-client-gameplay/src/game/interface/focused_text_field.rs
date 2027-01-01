@@ -43,9 +43,13 @@ fn visit_box(field: &mut EditBox, edited: Option<&TextEdit>) -> TextEdit {
 impl crate::game::ClientGame<'_> {
     /// The box a typed character goes to (`type_chars_into_screen`'s choice), as it stands
     /// after `edited` when there is one, whose responders then run.
-    fn focused_text_edit(&mut self, edited: Option<&TextEdit>) -> Option<TextEdit> {
+    fn focused_text_edit(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        edited: Option<&TextEdit>,
+    ) -> Option<TextEdit> {
         if self.client.screen_state.0.widgets.has_focus() {
-            return self.mounted_focused_text_edit(edited);
+            return self.mounted_focused_text_edit(lp, edited);
         }
         if self.screen_over_playing() {
             return None;
@@ -98,18 +102,18 @@ impl crate::game::ClientGame<'_> {
             Screen::Inventory | Screen::Creative if self.mod_browser_typing() => {
                 let state = visit_box(self.client.panel.search.as_mut()?, edited);
                 if edited.is_some() {
-                    self.mod_browser_text(None, false);
+                    self.mod_browser_text(lp, None, false);
                 }
                 Some(state)
             }
-            Screen::Inventory if self.recipe_search_focused() => {
+            Screen::Inventory if self.recipe_search_focused(lp) => {
                 Some(visit_box(self.client.recipe_ui.0.search.as_mut()?, edited))
             }
-            Screen::Inventory if self.station_typing() => {
-                let (_, ui) = self.station_and_ui_mut()?;
+            Screen::Inventory if self.station_typing(lp) => {
+                let (_, ui) = self.station_and_ui_mut(lp)?;
                 let state = visit_box(&mut ui.rename, edited);
                 if edited.is_some() {
-                    self.station_text(None, false);
+                    self.station_text(lp, None, false);
                 }
                 Some(state)
             }
@@ -129,16 +133,17 @@ impl crate::game::ClientGame<'_> {
     /// the copy goes back to the box. `hear`'s answer is handed back.
     pub fn with_focused_text_edit(
         &mut self,
-        hear: impl FnOnce(&mut Self, &mut Option<TextEdit>) -> bool,
+        lp: &mut crate::game::ClientTurn,
+        hear: impl FnOnce(&mut Self, &mut crate::game::ClientTurn, &mut Option<TextEdit>) -> bool,
     ) -> bool {
-        let before = self.focused_text_edit(None);
+        let before = self.focused_text_edit(lp, None);
         let mut field = before.clone();
-        let answer = hear(self, &mut field);
+        let answer = hear(self, lp, &mut field);
         if before.is_some()
             && field != before
             && let Some(edited) = &field
         {
-            self.focused_text_edit(Some(edited));
+            self.focused_text_edit(lp, Some(edited));
         }
         answer
     }
@@ -218,99 +223,101 @@ mod tests {
             vec![ModEntry::new("editor", Box::new(Editor(seen.clone())))].into();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                let _event_loop = frame_scene(game);
-                let social = |game: &crate::game::ClientGame<'_>| {
-                    let search = &game.client.social.search;
-                    (search.value.clone(), search.cursor, search.highlight)
-                };
+                game.with_here(|game, lp| {
+                    let _event_loop = frame_scene(game, lp);
+                    let social = |game: &crate::game::ClientGame<'_>| {
+                        let search = &game.client.social.search;
+                        (search.value.clone(), search.cursor, search.highlight)
+                    };
 
-                // An input method's commit, over a selected emoji.
-                game.client.screen = Screen::Social;
-                game.client.social.search.set_value("a\u{1f600}b");
-                game.client.social.search.set_cursor(2, false);
-                game.client.social.search.set_cursor(1, true);
-                game.ime_commit("x?!");
-                assert_eq!(taken(), ["x:a\u{1f600}b:1:2", "?:axb:2:2", "!:axb:2:2",]);
-                assert_eq!(social(game), ("a\u{1f600}b".to_owned(), 2, 2));
-                assert_eq!(game.client.social.search.max_length, 16);
+                    // An input method's commit, over a selected emoji.
+                    game.client.screen = Screen::Social;
+                    game.client.social.search.set_value("a\u{1f600}b");
+                    game.client.social.search.set_cursor(2, false);
+                    game.client.social.search.set_cursor(1, true);
+                    game.ime_commit(lp, "x?!");
+                    assert_eq!(taken(), ["x:a\u{1f600}b:1:2", "?:axb:2:2", "!:axb:2:2",]);
+                    assert_eq!(social(game), ("a\u{1f600}b".to_owned(), 2, 2));
+                    assert_eq!(game.client.social.search.max_length, 16);
 
-                // A key's characters: the box's own filter and limit cut a replacement.
-                game.screen_chars_typed(Some("#"));
-                assert_eq!(game.client.social.search.value, "abcdefghijklmnop");
-                taken();
+                    // A key's characters: the box's own filter and limit cut a replacement.
+                    game.screen_chars_typed(lp, Some("#"));
+                    assert_eq!(game.client.social.search.value, "abcdefghijklmnop");
+                    taken();
 
-                // An edit that lets the character through: it lands at the edited caret.
-                game.client.social.search.set_value("");
-                game.screen_chars_typed(Some("^"));
-                assert_eq!(taken(), ["^::0:0"]);
-                assert_eq!(game.client.social.search.value, "^z");
+                    // An edit that lets the character through: it lands at the edited caret.
+                    game.client.social.search.set_value("");
+                    game.screen_chars_typed(lp, Some("^"));
+                    assert_eq!(taken(), ["^::0:0"]);
+                    assert_eq!(game.client.social.search.value, "^z");
 
-                // Clearing `field` is no edit of the box.
-                game.screen_chars_typed(Some("~"));
-                assert_eq!(game.client.social.search.value, "^z");
-                taken();
+                    // Clearing `field` is no edit of the box.
+                    game.screen_chars_typed(lp, Some("~"));
+                    assert_eq!(game.client.social.search.value, "^z");
+                    taken();
 
-                // The chat box: its completions follow the replaced text.
-                game.client.screen = Screen::Chat;
-                game.ui.registries.players = vec!["Steve".into(), "Steven".into()];
-                game.client.chat_ui.chat_screen = Some(ChatScreen::new(
-                    &Measure(&game.client.gui.atlas.font),
-                    &Commands {
-                        dispatcher: super::super::chat::chat_tree(&game.client.remote),
-                        registries: &game.ui.registries,
-                    },
-                    "",
-                    false,
-                    0,
-                    640,
-                    360,
-                    ChatAbilities::new(ChatVisibility::Full),
-                ));
-                game.screen_chars_typed(Some("@"));
-                assert_eq!(taken(), ["@::0:0"]);
-                game.chat_key_code(KeyCode::Tab, None);
-                game.chat_key_code(KeyCode::Tab, None);
-                assert_eq!(
-                    game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
-                    "\u{1f600} hi Steve"
-                );
+                    // The chat box: its completions follow the replaced text.
+                    game.client.screen = Screen::Chat;
+                    game.ui.registries.players = vec!["Steve".into(), "Steven".into()];
+                    game.client.chat_ui.chat_screen = Some(ChatScreen::new(
+                        &Measure(&game.client.gui.atlas.font),
+                        &Commands {
+                            dispatcher: super::super::chat::chat_tree(&game.client.remote),
+                            registries: &game.ui.registries,
+                        },
+                        "",
+                        false,
+                        0,
+                        640,
+                        360,
+                        ChatAbilities::new(ChatVisibility::Full),
+                    ));
+                    game.screen_chars_typed(lp, Some("@"));
+                    assert_eq!(taken(), ["@::0:0"]);
+                    game.chat_key_code(lp, KeyCode::Tab, None);
+                    game.chat_key_code(lp, KeyCode::Tab, None);
+                    assert_eq!(
+                        game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
+                        "\u{1f600} hi Steve"
+                    );
 
-                // No box to offer: the mod's `Some` goes nowhere.
-                game.client.screen = Screen::Inventory;
-                game.client.chat_ui.chat_screen = None;
-                game.screen_chars_typed(Some("q"));
-                assert_eq!(taken(), ["q"]);
+                    // No box to offer: the mod's `Some` goes nowhere.
+                    game.client.screen = Screen::Inventory;
+                    game.client.chat_ui.chat_screen = None;
+                    game.screen_chars_typed(lp, Some("q"));
+                    assert_eq!(taken(), ["q"]);
 
-                // A prompt over the screen keeps the underlying screen's box away.
-                game.client.screen = Screen::Social;
-                game.client.link_prompt = Some("https://example.com".into());
-                game.ime_commit("w");
-                assert_eq!(taken(), ["w"]);
-                assert_eq!(social(game), ("^z".to_owned(), 1, 1));
-                game.client.link_prompt = None;
+                    // A prompt over the screen keeps the underlying screen's box away.
+                    game.client.screen = Screen::Social;
+                    game.client.link_prompt = Some("https://example.com".into());
+                    game.ime_commit(lp, "w");
+                    assert_eq!(taken(), ["w"]);
+                    assert_eq!(social(game), ("^z".to_owned(), 1, 1));
+                    game.client.link_prompt = None;
 
-                // The title's own field.
-                game.client.screen = Screen::Playing;
-                let mut menu = title::Title::new(
-                    std::path::PathBuf::from("/nonexistent-field-fixture/saves"),
-                    std::path::Path::new("/nonexistent-field-fixture"),
-                    "",
-                );
-                menu.mode = title::Mode::Multiplayer(multiplayer::Screen::Direct {
-                    address: "\u{1f600}".into(),
-                });
-                game.client.title.0 = Some(menu);
-                game.screen_chars_typed(Some("y?"));
-                assert_eq!(taken(), ["y:\u{1f600}:1:1", "?:\u{1f600}y:2:2"]);
-                let (_, value, _) = game
-                    .client
-                    .title
-                    .0
-                    .as_mut()
-                    .unwrap()
-                    .focused_field()
-                    .unwrap();
-                assert_eq!(value, "\u{1f600}y");
+                    // The title's own field.
+                    game.client.screen = Screen::Playing;
+                    let mut menu = title::Title::new(
+                        std::path::PathBuf::from("/nonexistent-field-fixture/saves"),
+                        std::path::Path::new("/nonexistent-field-fixture"),
+                        "",
+                    );
+                    menu.mode = title::Mode::Multiplayer(multiplayer::Screen::Direct {
+                        address: "\u{1f600}".into(),
+                    });
+                    game.client.title.0 = Some(menu);
+                    game.screen_chars_typed(lp, Some("y?"));
+                    assert_eq!(taken(), ["y:\u{1f600}:1:1", "?:\u{1f600}y:2:2"]);
+                    let (_, value, _) = game
+                        .client
+                        .title
+                        .0
+                        .as_mut()
+                        .unwrap()
+                        .focused_field()
+                        .unwrap();
+                    assert_eq!(value, "\u{1f600}y");
+                })
             });
         });
     }

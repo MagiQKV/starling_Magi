@@ -69,7 +69,7 @@ fn main() {
                 headless,
                 server: ServerState { audio_capture_active: serving, ..Default::default() },
             };
-            game.cushion_break_particles(&cushion);
+            game.cushion_break_particles(&cushion, cushion.position);
             assert_eq!(game.server.lan_cushion_breaks.len(), usize::from(serving));
             if serving {
                 let (state, at) = game.server.lan_cushion_breaks[0];

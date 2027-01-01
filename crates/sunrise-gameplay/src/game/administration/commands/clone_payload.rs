@@ -11,40 +11,46 @@ pub(in crate::game) struct CloneBlockPayload {
 impl crate::game::ServerGame<'_> {
     pub(in crate::game::server_side) fn clone_block_payload(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         key: (i32, i32, i32),
     ) -> CloneBlockPayload {
         CloneBlockPayload {
-            entity: self.common.world.block_entities.get(&key).cloned(),
-            name: self.common.world.block_names.get(&key).cloned(),
-            pending: self.common.world.block_entity_extras(key).pending_loot,
+            entity: lp.common.lv.world.block_entities.get(&key).cloned(),
+            name: lp.common.lv.world.block_names.get(&key).cloned(),
+            pending: lp.common.lv.world.block_entity_extras(key).pending_loot,
         }
     }
     /// Replacements discard the previous marker before removal can access it.
-    pub(in crate::game::server_side) fn discard_clone_loot(&mut self, pos: [i32; 3]) {
+    pub(in crate::game::server_side) fn discard_clone_loot(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) {
         sunrise_gameplay_common::game::container_loot_level::take_block_pending(
-            &mut self.common.world,
+            &mut lp.common.lv.world,
             (pos[0], pos[1], pos[2]),
         );
     }
     pub(in crate::game::server_side) fn apply_clone_payload(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         payload: CloneBlockPayload,
     ) {
         let key = (pos[0], pos[1], pos[2]);
         if let Some(entity) = payload.entity {
-            self.common.world.replace_block_entity(key, entity);
+            lp.common.lv.world.replace_block_entity(key, entity);
             match payload.name {
-                Some(name) => self.common.world.block_names.insert(key, name),
-                None => self.common.world.block_names.remove(&key),
+                Some(name) => lp.common.lv.world.block_names.insert(key, name),
+                None => lp.common.lv.world.block_names.remove(&key),
             };
-            self.common.world.with_chunk_extras(key, |extras| {
+            lp.common.lv.world.with_chunk_extras(key, |extras| {
                 extras.pending_loot.remove(&key);
                 extras
                     .pending_loot
                     .extend(payload.pending.map(|pending| (key, pending)));
             });
-            self.notify_block_entity_load_additional(key);
+            self.notify_block_entity_load_additional(lp, key);
         }
     }
 }

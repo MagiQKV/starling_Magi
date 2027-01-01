@@ -4,8 +4,8 @@ impl crate::game::ServerGame<'_> {
     /// A server opened a world: its saved code and content mods against the loaded ones.
     /// The mods hear the differences once (before the open, when a mod was missing and the
     /// open asked first: `ask_missing_mods`), and each one nobody resolved is a warning.
-    pub fn check_mod_mismatch(&mut self) {
-        let (mismatches, resolved) = match level_mods::take_answer(&self.server.save.0.root) {
+    pub fn check_mod_mismatch(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        let (mismatches, resolved) = match level_mods::take_answer(&lp.lv.save.0.root) {
             Some(answer) => answer,
             None => {
                 if self.common.level.saved_mods.is_none() {
@@ -16,7 +16,7 @@ impl crate::game::ServerGame<'_> {
                     .level
                     .mod_mismatches(&level_mods::Loaded::now().mods());
                 let mut resolved = Vec::new();
-                self.native_mod_mismatch(&mismatches, &mut resolved);
+                self.native_mod_mismatch(lp, &mismatches, &mut resolved);
                 (mismatches, resolved)
             }
         };

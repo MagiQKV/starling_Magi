@@ -153,34 +153,36 @@ mod tests {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                let registry = game.pack.assets.registry;
-                let transforms = game.state_transforms().unwrap();
-                // A server resolves its parts against its tags and publishes them.
-                game.options.dedicated = Some(Vec::new());
-                game.resolve_parts().unwrap();
-                let index = native_worldgen_parts::index().unwrap();
-                *OTHER.lock().unwrap_or_else(PoisonError::into_inner) = index
-                    .to_api(registry.default_state("minecraft:stone").unwrap())
-                    .ok();
-                let root = std::env::temp_dir().join("sunrise-rotate-no-settings");
-                let load = LoadContext::new(
-                    DataLoadOrigin::ServerDataLoad,
-                    Arc::new(LoadInputs::new(BTreeMap::new(), root)),
-                    [],
-                );
-                sunrise_world::native_worldgen_hooks::publish_context(Arc::new(
-                    load.worldgen_context([]),
-                ));
-                let place = |name: &str| {
-                    let mirrored =
-                        transforms.mirror(facing(registry, name, "north"), Mirror::LeftRight);
-                    let table = transforms.rotate(mirrored, Rotation::Clockwise90);
-                    (
-                        rotate(mirrored, [4, 64, 2], Rotation::Clockwise90, table),
-                        table,
-                    )
-                };
-                test(registry, &index, &place);
+                game.with_turn(|game, lp| {
+                    let registry = game.pack.assets.registry;
+                    let transforms = game.state_transforms().unwrap();
+                    // A server resolves its parts against its tags and publishes them.
+                    game.options.dedicated = Some(Vec::new());
+                    game.resolve_parts(lp).unwrap();
+                    let index = native_worldgen_parts::index().unwrap();
+                    *OTHER.lock().unwrap_or_else(PoisonError::into_inner) = index
+                        .to_api(registry.default_state("minecraft:stone").unwrap())
+                        .ok();
+                    let root = std::env::temp_dir().join("sunrise-rotate-no-settings");
+                    let load = LoadContext::new(
+                        DataLoadOrigin::ServerDataLoad,
+                        Arc::new(LoadInputs::new(BTreeMap::new(), root)),
+                        [],
+                    );
+                    sunrise_world::native_worldgen_hooks::publish_context(Arc::new(
+                        load.worldgen_context([]),
+                    ));
+                    let place = |name: &str| {
+                        let mirrored =
+                            transforms.mirror(facing(registry, name, "north"), Mirror::LeftRight);
+                        let table = transforms.rotate(mirrored, Rotation::Clockwise90);
+                        (
+                            rotate(mirrored, [4, 64, 2], Rotation::Clockwise90, table),
+                            table,
+                        )
+                    };
+                    test(registry, &index, &place);
+                });
             });
         });
     }

@@ -41,7 +41,7 @@ fn interaction_key_literal_matrix_preserves_actions_and_swing_independently() {
             )]
             .into();
             mod_platform::testing::with_mods(mods, || {
-                with_interaction_client_game(|game| {
+                with_interaction_client_game(|game, lp| {
                     let stone = game
                         .pack
                         .assets
@@ -54,26 +54,26 @@ fn interaction_key_literal_matrix_preserves_actions_and_swing_independently() {
                         .registry
                         .default_state("minecraft:lever")
                         .unwrap();
-                    game.world.set(0, 63, 0, stone).unwrap();
-                    game.world.set(0, 64, 0, lever).unwrap();
+                    lp.common.lv.world.set(0, 63, 0, stone).unwrap();
+                    lp.common.lv.world.set(0, 64, 0, lever).unwrap();
                     game.set_test_forced_hit(Some(hit()));
                     let before = game.client.remote.as_ref().unwrap().sequence;
-                    let before_swings = game.swings_started;
+                    let before_swings = lp.common.pl.swings_started;
                     if key == InteractionKey::Attack && attempt == InteractionAttempt::Press {
-                        game.remote_start_attack();
+                        game.remote_start_attack(lp);
                     } else if key == InteractionKey::Attack {
-                        game.remote_continue_attack(true);
+                        game.remote_continue_attack(lp, true);
                     } else if hand == Hand::Main {
-                        game.remote_use(attempt);
+                        game.remote_use(lp, attempt);
                         if cancel {
                             assert_eq!(*calls.lock().unwrap(), [Hand::Main]);
                         }
                     } else {
                         // Enter the off-hand turn after the main-hand item has passed.
-                        game.common.inventory[game.common.selected] = None;
-                        game.offhand = Some(ItemStack::new("minecraft:stone", 1));
-                        game.world.set(0, 64, 0, stone).unwrap();
-                        game.remote_use(attempt);
+                        lp.common.pl.inventory[lp.common.pl.selected] = None;
+                        lp.common.pl.offhand = Some(ItemStack::new("minecraft:stone", 1));
+                        lp.common.lv.world.set(0, 64, 0, stone).unwrap();
+                        game.remote_use(lp, attempt);
                     }
                     assert_eq!(
                         game.client.remote.as_ref().unwrap().sequence - before,
@@ -100,7 +100,7 @@ fn interaction_key_literal_matrix_preserves_actions_and_swing_independently() {
                     }
                     drop(sent);
                     assert_eq!(
-                        game.swings_started - before_swings,
+                        lp.common.pl.swings_started - before_swings,
                         swings,
                         "{key:?} {hand:?} {attempt:?} cancel={cancel} swing={swing}"
                     );
@@ -116,31 +116,31 @@ fn interaction_key_literal_matrix_preserves_actions_and_swing_independently() {
 fn no_interaction_listener_attack_mining_offhand_and_pick() {
     for path in 0..4 {
         mod_platform::testing::with_mods(Vec::new().into(), || {
-            with_interaction_client_game(|game| {
+            with_interaction_client_game(|game, lp| {
                 let stone = game
                     .pack
                     .assets
                     .registry
                     .default_state("minecraft:stone")
                     .unwrap();
-                game.world.set(0, 63, 0, stone).unwrap();
-                game.world.set(0, 64, 0, stone).unwrap();
+                lp.common.lv.world.set(0, 63, 0, stone).unwrap();
+                lp.common.lv.world.set(0, 64, 0, stone).unwrap();
                 game.set_test_forced_hit(Some(hit()));
                 let sequence = game.client.remote.as_ref().unwrap().sequence;
-                let swings = game.swings_started;
+                let swings = lp.common.pl.swings_started;
                 match path {
                     0 => {
-                        game.remote_start_attack();
+                        game.remote_start_attack(lp);
                     }
-                    1 => game.remote_continue_attack(true),
+                    1 => game.remote_continue_attack(lp, true),
                     2 => {
-                        game.common.inventory[game.common.selected] = None;
-                        game.offhand = Some(ItemStack::new("minecraft:stone", 1));
-                        game.remote_use(InteractionAttempt::Press);
+                        lp.common.pl.inventory[lp.common.pl.selected] = None;
+                        lp.common.pl.offhand = Some(ItemStack::new("minecraft:stone", 1));
+                        game.remote_use(lp, InteractionAttempt::Press);
                     }
                     _ => {
                         use sunrise_client::interaction_input::InteractionWorld;
-                        sunrise_client_gameplay::game::client_side::remote_client::RemoteInputWorld(game).pick();
+                        sunrise_client_gameplay::game::client_side::remote_client::RemoteInputWorld(game, lp).pick();
                     }
                 }
                 assert_eq!(
@@ -155,7 +155,7 @@ fn no_interaction_listener_attack_mining_offhand_and_pick() {
                     "path {path}"
                 );
                 assert_eq!(
-                    game.swings_started - swings,
+                    lp.common.pl.swings_started - swings,
                     if path == 3 { 0 } else { 1 },
                     "path {path}"
                 );
@@ -173,7 +173,7 @@ fn no_interaction_listener_attack_mining_offhand_and_pick() {
 #[ignore = "daily"]
 fn no_listener_preserves_natural_swing_and_unsuccessful_use_stays_quiet() {
     mod_platform::testing::with_mods(Vec::new().into(), || {
-        with_interaction_client_game(|game| {
+        with_interaction_client_game(|game, lp| {
             let stone = game
                 .pack
                 .assets
@@ -186,13 +186,13 @@ fn no_listener_preserves_natural_swing_and_unsuccessful_use_stays_quiet() {
                 .registry
                 .default_state("minecraft:lever")
                 .unwrap();
-            game.world.set(0, 63, 0, stone).unwrap();
-            game.world.set(0, 64, 0, lever).unwrap();
+            lp.common.lv.world.set(0, 63, 0, stone).unwrap();
+            lp.common.lv.world.set(0, 64, 0, lever).unwrap();
             game.set_test_forced_hit(Some(hit()));
             let sequence = game.client.remote.as_ref().unwrap().sequence;
-            game.remote_use(InteractionAttempt::Press);
+            game.remote_use(lp, InteractionAttempt::Press);
             assert_eq!(game.client.remote.as_ref().unwrap().sequence - sequence, 1);
-            assert_eq!(game.swings_started, 1);
+            assert_eq!(lp.common.pl.swings_started, 1);
             assert_eq!(
                 game.client.remote.as_ref().unwrap().interaction_swing,
                 [true, true]
@@ -211,12 +211,12 @@ fn no_listener_preserves_natural_swing_and_unsuccessful_use_stays_quiet() {
     )]
     .into();
     mod_platform::testing::with_mods(mods, || {
-        with_interaction_client_game(|game| {
-            game.common.inventory[game.common.selected] = None;
-            game.offhand = None;
+        with_interaction_client_game(|game, lp| {
+            lp.common.pl.inventory[lp.common.pl.selected] = None;
+            lp.common.pl.offhand = None;
             game.set_test_forced_hit(None);
-            game.remote_use(InteractionAttempt::Press);
-            assert_eq!(game.swings_started, 0);
+            game.remote_use(lp, InteractionAttempt::Press);
+            assert_eq!(lp.common.pl.swings_started, 0);
         })
     });
 }
@@ -239,18 +239,20 @@ fn pick_keeps_packet_veto_and_never_swings() {
         )]
         .into();
         mod_platform::testing::with_mods(mods, || {
-            with_interaction_client_game(|game| {
+            with_interaction_client_game(|game, lp| {
                 let stone = game
                     .pack
                     .assets
                     .registry
                     .default_state("minecraft:stone")
                     .unwrap();
-                game.world.set(0, 64, 0, stone).unwrap();
+                lp.common.lv.world.set(0, 64, 0, stone).unwrap();
                 game.set_test_forced_hit(Some(hit()));
                 use sunrise_client::interaction_input::InteractionWorld;
-                sunrise_client_gameplay::game::client_side::remote_client::RemoteInputWorld(game)
-                    .pick();
+                sunrise_client_gameplay::game::client_side::remote_client::RemoteInputWorld(
+                    game, lp,
+                )
+                .pick();
                 assert_eq!(
                     packets
                         .lock()
@@ -260,7 +262,7 @@ fn pick_keeps_packet_veto_and_never_swings() {
                         .count(),
                     usize::from(!cancel)
                 );
-                assert_eq!(game.swings_started, 0);
+                assert_eq!(lp.common.pl.swings_started, 0);
             })
         });
     }
@@ -276,7 +278,7 @@ fn silent_policy_does_not_leak_into_next_ordinary_use() {
     )]
     .into();
     mod_platform::testing::with_mods(mods, || {
-        with_interaction_client_game(|game| {
+        with_interaction_client_game(|game, lp| {
             let stone = game
                 .pack
                 .assets
@@ -289,17 +291,17 @@ fn silent_policy_does_not_leak_into_next_ordinary_use() {
                 .registry
                 .default_state("minecraft:lever")
                 .unwrap();
-            game.world.set(0, 63, 0, stone).unwrap();
-            game.world.set(0, 64, 0, lever).unwrap();
+            lp.common.lv.world.set(0, 63, 0, stone).unwrap();
+            lp.common.lv.world.set(0, 64, 0, lever).unwrap();
             game.set_test_forced_hit(Some(hit()));
-            game.remote_use(InteractionAttempt::Press);
-            assert_eq!(game.swings_started, 0);
+            game.remote_use(lp, InteractionAttempt::Press);
+            assert_eq!(lp.common.pl.swings_started, 0);
             assert_eq!(
                 game.client.remote.as_ref().unwrap().interaction_swing,
                 [true, true]
             );
-            game.remote_use(InteractionAttempt::Press);
-            assert_eq!(game.swings_started, 1);
+            game.remote_use(lp, InteractionAttempt::Press);
+            assert_eq!(lp.common.pl.swings_started, 1);
             assert_eq!(
                 game.client.remote.as_ref().unwrap().interaction_swing,
                 [true, true]

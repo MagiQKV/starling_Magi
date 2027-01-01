@@ -25,7 +25,7 @@ impl mod_api::RuntimeFileSource for PackageRuntime {
 /// mod's were checked when the game validated its package at startup (a mismatch ends the
 /// start there, as any compiled mod's package failing to read does: `mod-host/src/loading.rs`).
 pub fn sources(mods: &ModsState) -> BTreeMap<String, Arc<dyn mod_api::RuntimeFileSource>> {
-    let mut sources: BTreeMap<String, Arc<dyn mod_api::RuntimeFileSource>> = BTreeMap::new();
+    let mut sources: BTreeMap<String, Arc<dyn mod_api::RuntimeFileSource>> = BTreeMap::new(); // LOOKUP
     for package in mods.native.packages() {
         if let Some(runtime) = &package.runtime {
             sources.insert(

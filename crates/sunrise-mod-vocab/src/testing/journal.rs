@@ -10,7 +10,7 @@ use crate::{ServerHost, TransactionContext, TransactionScopeError, TransactionUn
 /// A test host's transaction journal, as the game's keeps its storages: the state each open
 /// transaction began with, put back when it aborts, and every close in order.
 ///
-/// [`FakeHost`](super::FakeHost) keeps one over its players, level, and attachments. A test
+/// [`FakeHost`](super::FakeHost) keeps one over its players, level, menus, payload sends, and attachments. A test
 /// host of its own keeps one over its state and delegates
 /// [`ServerHost::with_transaction_scope`] and [`ServerHost::transaction_matches`] to
 /// [`FakeJournal::with_scope`] and [`FakeJournal::matches`].

@@ -309,7 +309,11 @@ fn dialog_body_tag(value: &Tag) -> Result<(), String> {
             sunrise_core::nbt::with_tree_stack(|| dialog_body_tag(value))?;
         }
     } else if kind_is(value, "item") {
-        super::validate_stack_tag(field(value, "item"))?;
+        let item = field(value, "item");
+        super::validate_stack_tag(item)?;
+        if !matches!(item, Tag::End) {
+            crate::component_value::source::validate_template_tag_with_deferred_native(item)?;
+        }
         plain_message_tag(field(value, "description"))?;
     } else if kind_is(value, "plain_message") {
         validate_text_tag(field(value, "contents"))?;
@@ -772,5 +776,32 @@ pub fn strip_transient_component_tag(id: &str, value: &mut Tag) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Tag {
+        sunrise_core::nbt::parse_snbt(s).unwrap().0
+    }
+
+    #[test]
+    fn dialog_item_body_tag_defers_native_components_and_checks_builtins() {
+        for accepted in [
+            r#"{type:"minecraft:notice",title:"x",body:{type:"minecraft:item",item:{id:"minecraft:stick",components:{"sample:charge":{charge:42}}}}}"#,
+            r#"{type:"minecraft:notice",title:"x",body:{type:"minecraft:item",item:{id:"minecraft:stick",components:{"!sample:charge":{}}}}}"#,
+            r#"{type:"minecraft:notice",title:"x",body:{type:"minecraft:item",item:{id:"minecraft:bundle",components:{"minecraft:bundle_contents":[{id:"minecraft:stick",components:{"sample:charge":{charge:7}}}]}}}}"#,
+        ] {
+            assert_eq!(validate_dialog_tag(&parse(accepted)), Ok(()), "{accepted}");
+        }
+        for rejected in [
+            r#"{type:"minecraft:notice",title:"x",body:{type:"minecraft:item",item:{id:"minecraft:stick",components:{"minecraft:max_stack_size":0}}}}"#,
+            r#"{type:"minecraft:notice",title:"x",body:{type:"minecraft:item",item:{id:"minecraft:stick",components:{"minecraft:not_a_component":{}}}}}"#,
+            r#"{type:"minecraft:notice",title:"x",body:{type:"minecraft:item",item:{id:"minecraft:bundle",components:{"minecraft:bundle_contents":[{id:"minecraft:stick",components:{"minecraft:max_stack_size":0}}]}}}}"#,
+        ] {
+            assert!(validate_dialog_tag(&parse(rejected)).is_err(), "{rejected}");
+        }
     }
 }

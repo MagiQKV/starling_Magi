@@ -12,8 +12,10 @@
 # launchers require, while SHA256SUMS.sig stays signed for the channel for launchers from before (docs/security.md).
 #   tools/ci/sign_release.sh v2026.10.19 dist/sunrise-linux-x86_64.tar.gz dist/sunrise-windows-x64.zip ...
 #   ALSO_FOR=nightly-2026-10-28-0c02067 tools/ci/sign_release.sh nightly dist/...
+#   ALSO_FOR=nightly-26.4-2026-12-20-0c02067 tools/ci/sign_release.sh nightly-26.4 dist/...
 #   ALSO_FOR=26.3-0.1.0 tools/ci/sign_release.sh 26.3-0.1.0 dist/...   # a stable release: both files for its tag
 #   ALSO_FOR=dev-2026-11-13-0c02067 tools/ci/sign_release.sh dev dist/...
+#   ALSO_FOR=dev-26.4.1-2026-12-20-0c02067 tools/ci/sign_release.sh dev-26.4.1 dist/...
 set -euo pipefail
 tag=$1; shift
 dir=$(dirname "$1")
@@ -29,10 +31,20 @@ for file in "$@"; do
   names+=("$(basename "$file")")
 done
 also=${ALSO_FOR:-}
-# A build's version is <channel>-<date>-<commit> for the channel signed above it (nightly or dev), so a
-# Dev build's version is never signed beside the nightly channel, nor the reverse. A stable tag's is the tag itself.
-stable='^[0-9]+\.[0-9]+(\.[0-9]+)?-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-if [[ -n "$also" && ! ( "$tag" =~ ^(nightly|dev)$ && "$also" =~ ^$tag-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{7,40}$ ) \
+# Escape dots before regex matching so nightly-26.4 never matches nightly-26x4.
+mc='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?'
+semver='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+stable="^${mc}-${semver}$"
+channel_tag="^(nightly|dev)(-${mc})?$"
+build_tag="^(nightly|dev)(-${mc})?-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{7,40}$"
+sdk_tag='^sdk-[0-9a-f]{40}$'
+non_game_tag="^(mod-tool|(launcher|verifier)@${semver}|v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.-]+)?)$"
+if [[ ! ( "$tag" =~ $stable || "$tag" =~ $channel_tag || "$tag" =~ $build_tag \
+      || "$tag" =~ $sdk_tag || "$tag" =~ $non_game_tag ) ]]; then
+  echo "$tag: not a valid Sunrise release tag" >&2; exit 1
+fi
+tag_re=${tag//./\\.}
+if [[ -n "$also" && ! ( "$tag" =~ $channel_tag && "$also" =~ ^${tag_re}-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{7,40}$ ) \
       && ! ( "$tag" =~ $stable && "$also" == "$tag" ) ]]; then
   echo "ALSO_FOR=$also: not a $tag-<date>-<commit> build of the nightly or dev channel, nor a stable tag's own" >&2; exit 1
 fi

@@ -390,16 +390,16 @@ pub const ITEM_STACKS: AttachmentCodec<StackList<ItemResource>> = AttachmentCode
     },
     decode: |saved, ctx| {
         decode_stacks(saved, |entry| {
-            let Some(Tag::String(id)) = entry.get(&"id".into()) else {
+            let Some(Tag::String(id)) = entry.get_str("id") else {
                 return None;
             };
             let item = ctx.item_key(&Identifier::parse(&id.to_string_lossy()).ok()?)?;
-            let Some(&Tag::Int(count)) = entry.get(&"count".into()) else {
+            let Some(&Tag::Int(count)) = entry.get_str("count") else {
                 return None;
             };
             let count = u32::try_from(count).ok()?;
             let mut stack = ItemStack::new(item, 1)?;
-            if let Some(Tag::Compound(patch)) = entry.get(&"components".into()) {
+            if let Some(Tag::Compound(patch)) = entry.get_str("components") {
                 stack.set_components(patch.clone()).ok()?;
             }
             Some((ItemResource::of(&stack), count))
@@ -435,13 +435,13 @@ pub const FLUID_STACKS: AttachmentCodec<StackList<FluidResource>> = AttachmentCo
     },
     decode: |saved, ctx| {
         decode_stacks(saved, |entry| {
-            let Some(Tag::String(id)) = entry.get(&"id".into()) else {
+            let Some(Tag::String(id)) = entry.get_str("id") else {
                 return None;
             };
-            let Some(&Tag::Int(amount)) = entry.get(&"amount".into()) else {
+            let Some(&Tag::Int(amount)) = entry.get_str("amount") else {
                 return None;
             };
-            let components = match entry.get(&"components".into()) {
+            let components = match entry.get_str("components") {
                 Some(Tag::Compound(patch)) => Some(Box::new(Components::from(patch.clone()))),
                 _ => None,
             };
@@ -486,7 +486,7 @@ fn decode_stacks<R>(
         let Tag::Compound(stack) = stack else {
             return Err(AttachmentError::Decode);
         };
-        let Some(&Tag::Int(slot)) = stack.get(&"Slot".into()) else {
+        let Some(&Tag::Int(slot)) = stack.get_str("Slot") else {
             return Err(AttachmentError::Decode);
         };
         let slot = usize::try_from(slot).map_err(|_| AttachmentError::Decode)?;

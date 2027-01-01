@@ -56,14 +56,14 @@ pub(in crate::gfx) fn quad_indices(device: &wgpu::Device, quads: u32) -> wgpu::B
 /// Whether the player asked for ray tracing (the device needs the feature from its creation):
 /// `SUNRISE_RAY_TRACING`, or Starling's Ray Tracing switch (experimental, #470), which shader
 /// packs with `[ray_tracing]` trace against (`gfx/rt.rs`).
-fn requested() -> bool {
+pub(in crate::gfx) fn requested() -> bool {
     sunrise_scene() || crate::graphics::ray_tracing_wanted()
 }
 
 /// Whether Sunrise's own scene (`ray_scene`) is built: only on `SUNRISE_RAY_TRACING`. Starling's
 /// switch builds #470's structures (`gfx/rt.rs`) instead, and two would cost twice.
 pub(in crate::gfx) fn sunrise_scene() -> bool {
-    asked(std::env::var("SUNRISE_RAY_TRACING").ok().as_deref())
+    asked(crate::options_ui::extras_env("SUNRISE_RAY_TRACING").as_deref())
 }
 
 /// The Ray Tracing switch's offer (#470): greyed out where the adapter has no ray queries,

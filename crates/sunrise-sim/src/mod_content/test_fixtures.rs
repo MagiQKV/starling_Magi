@@ -131,7 +131,7 @@ pub fn biome_base(tag: &str) -> PathBuf {
     let worldgen = base.join("worldgen");
     fs::create_dir_all(&worldgen).unwrap();
     let bundle = |entries: &[(&str, &str)]| -> String {
-        let map: BTreeMap<&str, &str> = entries.iter().copied().collect();
+        let map: BTreeMap<&str, &str> = entries.iter().copied().collect(); // LOOKUP
         serde_json::to_string(&map).unwrap()
     };
     let files = [

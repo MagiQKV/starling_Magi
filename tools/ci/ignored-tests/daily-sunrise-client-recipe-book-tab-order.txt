@@ -1,0 +1,2 @@
+# PACKAGE TEST TARGET daily REASON
+sunrise-client cut_layout::game::server_side::native_book_apply::tests::remote_catalogue_keeps_declared_tab_order lib daily resources

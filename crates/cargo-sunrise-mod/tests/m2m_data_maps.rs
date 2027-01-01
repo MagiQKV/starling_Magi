@@ -38,8 +38,9 @@ use own_sdk::{passed, run_game, server_profile, write_file};
 
 const CHEMLIB_SOURCE: &str = r#"
 use mod_api::{
-    ConditionError, CustomRegistryEntry, DataMap, DataMapSync, EntryKey, Hooks, Identifier,
-    ItemKey, LoadCondition, Registrar, RegistrationContext, RegistryKey, RegistryOptions, Tag,
+    ConditionError, CustomRegistryEntry, DataMap, DataMapContext, DataMapSync, EntryKey, Hooks,
+    Identifier, ItemKey, LoadCondition, Registrar, RegistrationContext, RegistryKey,
+    RegistryOptions, Tag,
 };
 use std::sync::OnceLock;
 
@@ -88,7 +89,13 @@ impl DataMap for FuelMap {
         DataMapSync::Required
     }
 
-    fn merge(&self, _entry: &Identifier, existing: &Tag, incoming: &Tag) -> Result<Tag, String> {
+    fn merge(
+        &self,
+        _context: &dyn DataMapContext,
+        _entry: &Identifier,
+        existing: &Tag,
+        incoming: &Tag,
+    ) -> Result<Tag, String> {
         match (existing, incoming) {
             (Tag::List(a), Tag::List(b)) => {
                 let mut merged = a.clone();
@@ -101,6 +108,7 @@ impl DataMap for FuelMap {
 
     fn remove_partial(
         &self,
+        _context: &dyn DataMapContext,
         _entry: &Identifier,
         existing: &Tag,
         remover: &Tag,

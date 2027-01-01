@@ -108,7 +108,6 @@ pub mod sweep_tests {
 
     /// An arrow for the sweep tests: an arrow state, its move recorded.
     pub fn arrow_shot(
-        id: u32,
         from: (f64, f64, f64),
         to: (f64, f64, f64),
     ) -> sunrise_sim::projectiles::Projectile {
@@ -121,7 +120,6 @@ pub mod sweep_tests {
             sunrise_core::geometry::Vec3::new(to.0, to.1, to.2),
             None,
         );
-        shot.core.id = id;
         shot.previous = sunrise_core::geometry::Vec3::new(from.0, from.1, from.2);
         shot
     }

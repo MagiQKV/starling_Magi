@@ -47,13 +47,21 @@ impl PlayerResolver<'_> {
 /// game's narrow per-hit context; it does not expose the game through a level host.
 pub trait KnockbackCredit {
     /// Commit accepted-hit player responsibility before the default push.
-    fn accepted_mob_hit(&mut self, mob: &mut crate::mobs::Mob);
+    fn accepted_mob_hit(
+        &mut self,
+        mob: &mut crate::mobs::Mob,
+        base: &crate::store::base::EntityBase,
+    );
     /// The canonical UUID of the living entity `source` names for villager gossip.
     fn hurt_by_uuid(&self, source: &Damage) -> Option<[i32; 4]>;
     /// `LivingEntity.resolvePlayerResponsibleForDamage`: commit this hit's
     /// player/tamed-wolf responsibility (if any) and report whether a live
     /// player is responsible while the 100-tick memory timer is active.
-    fn resolve_player_responsible(&mut self, mob: &mut crate::mobs::Mob) -> bool;
+    fn resolve_player_responsible(
+        &mut self,
+        mob: &mut crate::mobs::Mob,
+        base: &crate::store::base::EntityBase,
+    ) -> bool;
     /// The credit entity and its main hand. Zero means a genuinely unresolved credit.
     fn snapshot<'a>(
         &'a self,
@@ -89,10 +97,10 @@ pub(super) fn from_memory<'a>(
     pushed: &Hurting<'_>,
     attack: &'a Attack,
 ) -> (i32, Option<&'a ItemStack>) {
-    let Hurting::Mob(mob, _) = pushed else {
+    let Hurting::Mob(mob, base, _, _) = pushed else {
         return (0, None);
     };
-    let credited = match mob.recent_hurt_by() {
+    let credited = match mob.recent_hurt_by(base) {
         Some(Who::Player) => attack.player_uuid.is_some(),
         Some(Who::Mob(id)) => mob.ai.last_hurt_by_player <= 0 && id as i32 == attack.attacker,
         None => false,

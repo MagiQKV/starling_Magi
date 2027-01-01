@@ -6,34 +6,36 @@ use sunrise_world::registry::BlockStateId;
 impl ClientGame<'_> {
     pub(in crate::game) fn client_player_destroy_progress(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         player: PlayerRef,
         level: LevelRef,
         pos: [i32; 3],
         state: BlockStateId,
     ) -> Option<f32> {
-        if self.client_level_view_world(level).is_none()
-            || level.dimension() != self.common.dim.key()
+        if self.client_level_view_world(lp, level).is_none()
+            || level.dimension() != lp.common.lv.dim().key()
             || self.local_player() != Some(player)
         {
             return None;
         }
-        Some(self.destroy_progress_for(pos, state))
+        Some(self.destroy_progress_for(lp, pos, state))
     }
 
     pub(in crate::game) fn client_player_has_correct_tool_for_drops(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         player: PlayerRef,
         level: LevelRef,
         pos: [i32; 3],
         state: BlockStateId,
     ) -> Option<bool> {
-        if self.client_level_view_world(level).is_none()
-            || level.dimension() != self.common.dim.key()
+        if self.client_level_view_world(lp, level).is_none()
+            || level.dimension() != lp.common.lv.dim().key()
             || self.local_player() != Some(player)
         {
             return None;
         }
-        Some(self.acting_can_harvest(pos, state))
+        Some(self.acting_can_harvest(lp, pos, state))
     }
 }
 

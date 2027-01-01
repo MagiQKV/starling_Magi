@@ -277,9 +277,20 @@ fn api(tag: &str) -> String {
 /// stable release of the same Minecraft version and Sunrise major (`26.3-0.x`), never a Nightly,
 /// whose mod API may differ (docs/release-flow.md "Release branches"). Any other server follows
 /// the Nightly ([`release`]).
+fn nightly_channel_tag(current: &str) -> Option<String> {
+    let game = sunrise_release_sign::parse_build(sunrise_release_sign::Channel::Nightly, current)
+        .and_then(|build| build.game)
+        .or_else(|| sunrise_release_sign::parse_nightly_tag(current).and_then(|tag| tag.game))?;
+    Some(sunrise_release_sign::channel_tag_for(
+        sunrise_release_sign::Channel::Nightly,
+        Some(game),
+    ))
+}
+
 pub fn newest(current: &str) -> Result<Release, String> {
     if stable(current).is_none() {
-        return release(None);
+        let channel = nightly_channel_tag(current);
+        return release(channel.as_deref());
     }
     newest_on_line(
         current,
@@ -335,21 +346,37 @@ fn newest_on_line(
 /// API, with the SHA-256 its signed checksums give for this computer's archive. With no Nightly
 /// published, GitHub's latest release.
 pub fn release(tag: Option<&str>) -> Result<Release, String> {
-    let text = match tag {
-        Some(tag) => fetch(&api(tag)),
+    release_from(tag, fetch, &sunrise_release_sign::trusted_keys_for(REPO))
+}
+
+fn release_from(
+    tag: Option<&str>,
+    fetch: impl Fn(&str) -> Result<Vec<u8>, String>,
+    keys: &[sunrise_release_sign::PublicKey],
+) -> Result<Release, String> {
+    let (text, expected_tag) = match tag {
+        Some(tag) => (fetch(&api(tag)), Some(tag)),
         None => match fetch(&api(sunrise_release_sign::NIGHTLY)) {
-            Err(e) if e == "404" => fetch(&format!(
-                "https://api.github.com/repos/{REPO}/releases/latest"
-            )),
-            found => found,
+            Err(e) if e == "404" => (
+                fetch(&format!(
+                    "https://api.github.com/repos/{REPO}/releases/latest"
+                )),
+                None,
+            ),
+            found => (found, Some(sunrise_release_sign::NIGHTLY)),
         },
-    }
-    .map_err(|e| match e.as_str() {
+    };
+    let text = text.map_err(|e| match e.as_str() {
         "404" => format!("no release {} on GitHub", tag.unwrap_or("")),
         _ => e,
     })?;
-    let json = serde_json::from_slice(&text).map_err(|e| format!("GitHub's answer: {e}"))?;
-    pick(&json, fetch, &sunrise_release_sign::trusted_keys_for(REPO))
+    let json: Value = serde_json::from_slice(&text).map_err(|e| format!("GitHub's answer: {e}"))?;
+    if let Some(expected) = expected_tag
+        && json["tag_name"].as_str() != Some(expected)
+    {
+        return Err(format!("GitHub's release {expected} names another tag"));
+    }
+    pick(&json, fetch, keys)
 }
 
 /// The archive for this computer in a release's JSON, with the SHA-256 the release's SHA256SUMS
@@ -409,11 +436,36 @@ fn pick_for_assets(
     // A Nightly installs under its date and commit, which its title names (strictly: nothing signs
     // GitHub's publication time), and its SHA256SUMS.v2.sig must sign the checksums for exactly that
     // version, so an older Nightly can't be served as a newer one.
-    let (tag, sha256) = if sunrise_release_sign::is_nightly(tag) {
+    let (resolved_tag, sha256, require_release_file) = if sunrise_release_sign::is_nightly(tag) {
+        let Some(nightly_tag) = sunrise_release_sign::parse_nightly_tag(tag) else {
+            return Err(format!(
+                "{tag:?} is not a Nightly release tag, so it can't be checked"
+            ));
+        };
         let title = release["name"].as_str().unwrap_or_default();
         let version = sunrise_release_sign::build_title_version(sunrise_release_sign::Channel::Nightly, title).ok_or_else(|| {
             format!("the Nightly's title {title:?} doesn't name its date and commit, so it can't be checked")
         })?;
+        let parsed_build =
+            sunrise_release_sign::parse_build(sunrise_release_sign::Channel::Nightly, &version)
+                .ok_or_else(|| {
+                    format!("the Nightly's title {title:?} doesn't name its date and commit, so it can't be checked")
+                })?;
+        if parsed_build.game != nightly_tag.game {
+            let expected = nightly_tag.game.unwrap_or("legacy unversioned");
+            let actual = parsed_build.game.unwrap_or("legacy unversioned");
+            return Err(format!(
+                "{tag} expects a {expected} Nightly build, not {actual} ({version}): it was not installed."
+            ));
+        }
+        if let Some(tag_date) = nightly_tag.date
+            && parsed_build.date != tag_date
+        {
+            return Err(format!(
+                "{tag} names date {tag_date}, not {}: it was not installed.",
+                parsed_build.date
+            ));
+        }
         let signature = attached(sunrise_release_sign::SIGNATURE_V2)?.map(text);
         let sha256 = sunrise_release_sign::build_digest(
             sunrise_release_sign::Channel::Nightly,
@@ -423,7 +475,7 @@ fn pick_for_assets(
             signature.as_deref(),
             keys,
         )?;
-        (version, sha256)
+        (version, sha256, nightly_tag.game.is_some())
     } else {
         let signature = attached(sunrise_release_sign::SIGNATURE)?.map(text);
         let sha256 = sunrise_release_sign::signed_digest(
@@ -433,10 +485,67 @@ fn pick_for_assets(
             signature.as_deref(),
             keys,
         )?;
-        (tag.to_owned(), sha256)
+        let require_release_file = stable(tag).is_some()
+            && sunrise_release_sign::tag_game_line(tag)
+                != Some(sunrise_release_sign::LEGACY_GAME_LINE);
+        (tag.to_owned(), sha256, require_release_file)
     };
+    let listed = sunrise_release_sign::parse_sums(&String::from_utf8_lossy(
+        sums.as_deref().unwrap_or_default(),
+    ))?;
+    match listed
+        .iter()
+        .find(|(file, _)| file == sunrise_release_sign::RELEASE_FILE)
+    {
+        None if require_release_file => {
+            return Err(format!(
+                "{resolved_tag} has no {} in its signed checksums, so its Minecraft version can't be checked",
+                sunrise_release_sign::RELEASE_FILE
+            ));
+        }
+        Some((_, expected_hash)) => {
+            let bytes = attached(sunrise_release_sign::RELEASE_FILE)?.ok_or_else(|| {
+                format!(
+                    "{resolved_tag} lists {} in its signed checksums, but the asset is missing",
+                    sunrise_release_sign::RELEASE_FILE
+                )
+            })?;
+            sunrise_release_sign::check(
+                sunrise_release_sign::RELEASE_FILE,
+                expected_hash,
+                &sunrise_release_sign::sha256_hex(&bytes),
+            )?;
+            let meta: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                format!(
+                    "{} of {resolved_tag} isn't valid JSON: {e}",
+                    sunrise_release_sign::RELEASE_FILE
+                )
+            })?;
+            let version_id = meta
+                .get("version_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    format!(
+                        "{} of {resolved_tag} has no string version_id",
+                        sunrise_release_sign::RELEASE_FILE
+                    )
+                })?;
+            if let Some(expected_mc) = sunrise_release_sign::tag_game_line(&resolved_tag) {
+                sunrise_release_sign::check_game_version(&resolved_tag, expected_mc, version_id)?;
+            }
+            if let Some(build_field) = meta.get("build").and_then(Value::as_str)
+                && build_field != resolved_tag
+            {
+                return Err(format!(
+                    "{} of {resolved_tag} names build {build_field}, not {resolved_tag}: it was not installed.",
+                    sunrise_release_sign::RELEASE_FILE
+                ));
+            }
+        }
+        None => {}
+    }
     Ok(Release {
-        tag,
+        tag: resolved_tag,
         asset: name.to_owned(),
         url: asset["browser_download_url"]
             .as_str()
@@ -458,7 +567,11 @@ enum TagOrder {
     Dated(Vec<u64>),
     Semver([u64; 3], Prerelease),
     Stable(Vec<u64>, [u64; 3]),
-    Nightly(String),
+    Nightly(Vec<u64>, String),
+}
+
+fn parse_game_nums(game: &str) -> Option<Vec<u64>> {
+    game.split('.').map(|n| n.parse().ok()).collect()
 }
 
 /// A stable release's tag, `<Minecraft version>-<semver>` (`26.3-0.1.0`), as
@@ -467,6 +580,9 @@ enum TagOrder {
 fn stable(tag: &str) -> Option<(Vec<u64>, [u64; 3])> {
     let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     let (target, version) = tag.split_once('-')?;
+    if !sunrise_release_sign::is_game_version(target) {
+        return None;
+    }
     let game = target
         .split('.')
         .map(|n| digits(n).then(|| n.parse().ok()).flatten())
@@ -500,8 +616,15 @@ enum Identifier {
 const FIRST_YEAR: u64 = 1000;
 
 fn tag_order(tag: &str) -> Option<TagOrder> {
-    if let Some(date) = sunrise_release_sign::nightly_date(tag) {
-        return Some(TagOrder::Nightly(date.to_owned()));
+    if let Some((game, date)) =
+        sunrise_release_sign::parse_build(sunrise_release_sign::Channel::Nightly, tag)
+            .map(|build| (build.game_line(), build.date))
+            .or_else(|| {
+                sunrise_release_sign::parse_nightly_tag(tag)
+                    .and_then(|nightly| nightly.date.map(|date| (nightly.game_line(), date)))
+            })
+    {
+        return Some(TagOrder::Nightly(parse_game_nums(game)?, date.to_owned()));
     }
     if let Some((game, version)) = stable(tag) {
         return Some(TagOrder::Stable(game, version));
@@ -1209,6 +1332,8 @@ mod tests {
         for tag in [
             "26.3-0.1",
             "26.3-01.1.0",
+            "026.3-0.1.0",
+            "26.04-0.1.0",
             "26-0.1.0",
             "26.3-0.1.0-rc.1",
             "26.3.1.2-0.1.0",
@@ -1561,5 +1686,545 @@ mod tests {
         assert!(!install.release("v3").exists());
         std::fs::remove_dir_all(&install.root).unwrap();
         std::fs::remove_dir_all(&source).unwrap();
+    }
+
+    #[test]
+    fn nightly_channel_tag_routes_versioned_and_legacy_builds() {
+        assert_eq!(
+            nightly_channel_tag("nightly-26.3-2026-12-20-0c02067").as_deref(),
+            Some("nightly-26.3")
+        );
+        assert_eq!(
+            nightly_channel_tag("nightly-26.4-2026-12-20-0c02067").as_deref(),
+            Some("nightly-26.4")
+        );
+        assert_eq!(
+            nightly_channel_tag("nightly-26.4.1-2026-12-20-0c02067").as_deref(),
+            Some("nightly-26.4.1")
+        );
+        assert_eq!(
+            nightly_channel_tag("nightly-26.4").as_deref(),
+            Some("nightly-26.4")
+        );
+        assert_eq!(
+            nightly_channel_tag("nightly-26.4.1-2026-12-20").as_deref(),
+            Some("nightly-26.4.1")
+        );
+        assert_eq!(nightly_channel_tag("nightly-2026-10-28-0c02067"), None);
+        assert_eq!(nightly_channel_tag("nightly-2026-10-28"), None);
+        assert_eq!(nightly_channel_tag("nightly"), None);
+        assert_eq!(nightly_channel_tag("v0.2.95"), None);
+        assert_eq!(nightly_channel_tag("local"), None);
+        assert_eq!(nightly_channel_tag("dev-26.4-2026-12-20-0c02067"), None);
+    }
+
+    #[test]
+    fn versioned_nightlies_and_release_metadata_are_verified() {
+        use sunrise_release_sign::{RELEASE_FILE, SigningKey, sha256_hex, sums_file};
+        let Some(first) = ASSETS.first() else { return };
+        let asset = |name: &str| {
+            json!({
+                "name": name,
+                "browser_download_url": format!("https://example.invalid/{name}")
+            })
+        };
+        let (key, _) = SigningKey::generate().unwrap();
+        let make_release = |tag: &str, title: &str, include_meta: bool| {
+            let mut assets = vec![
+                asset(first),
+                asset("SHA256SUMS"),
+                asset("SHA256SUMS.sig"),
+                asset("SHA256SUMS.v2.sig"),
+            ];
+            if include_meta {
+                assets.push(asset(RELEASE_FILE));
+            }
+            json!({
+                "tag_name": tag,
+                "name": title,
+                "published_at": "2026-12-20T12:00:00Z",
+                "assets": assets,
+            })
+        };
+        let serve = |channel: &str,
+                     v2: &str,
+                     meta_in_sums: Option<Vec<u8>>,
+                     served_meta: Option<Vec<u8>>| {
+            let mut entries = vec![(first.to_string(), sha256_hex(b"server"))];
+            if let Some(bytes) = &meta_in_sums {
+                entries.push((RELEASE_FILE.to_string(), sha256_hex(bytes)));
+            }
+            let sums = sums_file(&entries);
+            let sig = key.sign(channel, sums.as_bytes());
+            let sig_v2 = key.sign(v2, sums.as_bytes());
+            move |url: &str| -> Result<Vec<u8>, String> {
+                match url.rsplit('/').next() {
+                    Some("SHA256SUMS") => Ok(sums.clone().into_bytes()),
+                    Some("SHA256SUMS.sig") => Ok(sig.clone().into_bytes()),
+                    Some("SHA256SUMS.v2.sig") => Ok(sig_v2.clone().into_bytes()),
+                    Some(RELEASE_FILE) => served_meta.clone().ok_or_else(|| "404".into()),
+                    _ => Err("404".into()),
+                }
+            }
+        };
+
+        for (tag, title, version, mc) in [
+            (
+                "nightly-26.3",
+                "Nightly 26.3 2026-12-20 · 0c02067",
+                "nightly-26.3-2026-12-20-0c02067",
+                "26.3",
+            ),
+            (
+                "nightly-26.4",
+                "Nightly 26.4 2026-12-20 · 0c02067",
+                "nightly-26.4-2026-12-20-0c02067",
+                "26.4",
+            ),
+            (
+                "nightly-26.4-2026-12-20",
+                "Nightly 26.4 2026-12-20 · 0c02067",
+                "nightly-26.4-2026-12-20-0c02067",
+                "26.4",
+            ),
+            (
+                "nightly-26.4.1",
+                "Nightly 26.4.1 2026-12-20 · 0c02067",
+                "nightly-26.4.1-2026-12-20-0c02067",
+                "26.4.1",
+            ),
+            (
+                "nightly-26.4.1-2026-12-20",
+                "Nightly 26.4.1 2026-12-20 · 0c02067",
+                "nightly-26.4.1-2026-12-20-0c02067",
+                "26.4.1",
+            ),
+        ] {
+            let meta = json!({ "version_id": mc, "build": version })
+                .to_string()
+                .into_bytes();
+            let rel = make_release(tag, title, true);
+            let picked = pick(
+                &rel,
+                serve("nightly", version, Some(meta.clone()), Some(meta)),
+                &[key.public()],
+            )
+            .unwrap();
+            assert_eq!(picked.tag, version);
+            assert_eq!(picked.sha256, sha256_hex(b"server"));
+        }
+
+        let v264 = "nightly-26.4-2026-12-20-0c02067";
+        let meta264 = json!({ "version_id": "26.4", "build": v264 })
+            .to_string()
+            .into_bytes();
+        let rel264 = make_release("nightly-26.4", "Nightly 26.4 2026-12-20 · 0c02067", true);
+
+        let err = pick(
+            &make_release("nightly-26.4", "Nightly 26.4 2026-12-20 · 0c02067", false),
+            serve("nightly", v264, None, None),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains(RELEASE_FILE), "{err}");
+
+        let err = pick(
+            &make_release("nightly-26.4", "Nightly 26.4 2026-12-20 · 0c02067", false),
+            serve("nightly", v264, Some(meta264.clone()), None),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+
+        let wrong_mc = json!({ "version_id": "26.3", "build": v264 })
+            .to_string()
+            .into_bytes();
+        let err = pick(
+            &rel264,
+            serve("nightly", v264, Some(wrong_mc.clone()), Some(wrong_mc)),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("26.3") && err.contains("26.4"), "{err}");
+
+        let wrong_build = json!({
+            "version_id": "26.4",
+            "build": "nightly-26.4-2026-12-19-aaaaaaa"
+        })
+        .to_string()
+        .into_bytes();
+        let err = pick(
+            &rel264,
+            serve(
+                "nightly",
+                v264,
+                Some(wrong_build.clone()),
+                Some(wrong_build),
+            ),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("names build"), "{err}");
+
+        let tampered = json!({ "version_id": "26.3", "build": v264 })
+            .to_string()
+            .into_bytes();
+        let err = pick(
+            &rel264,
+            serve("nightly", v264, Some(meta264.clone()), Some(tampered)),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("checksum"), "{err}");
+
+        let bad_json = b"{not json".to_vec();
+        let err = pick(
+            &rel264,
+            serve("nightly", v264, Some(bad_json.clone()), Some(bad_json)),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("JSON"), "{err}");
+
+        let no_version = json!({ "build": v264 }).to_string().into_bytes();
+        let err = pick(
+            &rel264,
+            serve("nightly", v264, Some(no_version.clone()), Some(no_version)),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("version_id"), "{err}");
+
+        let legacy_v = "nightly-2026-12-20-0c02067";
+        let legacy_meta = json!({ "version_id": "26.3", "build": legacy_v })
+            .to_string()
+            .into_bytes();
+        let err = pick(
+            &make_release("nightly-26.4", "Nightly 2026-12-20 · 0c02067", true),
+            serve(
+                "nightly",
+                legacy_v,
+                Some(legacy_meta.clone()),
+                Some(legacy_meta),
+            ),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("legacy unversioned"), "{err}");
+
+        let v263 = "nightly-26.3-2026-12-20-0c02067";
+        let meta263 = json!({ "version_id": "26.3", "build": v263 })
+            .to_string()
+            .into_bytes();
+        let err = pick(
+            &make_release("nightly-26.4", "Nightly 26.3 2026-12-20 · 0c02067", true),
+            serve("nightly", v263, Some(meta263.clone()), Some(meta263)),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("26.4") && err.contains("26.3"), "{err}");
+
+        let err = pick(
+            &make_release("nightly", "Nightly 26.4 2026-12-20 · 0c02067", true),
+            serve(
+                "nightly",
+                v264,
+                Some(meta264.clone()),
+                Some(meta264.clone()),
+            ),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("legacy unversioned"), "{err}");
+
+        let err = pick(
+            &make_release(
+                "nightly-26.4-2026-12-20",
+                "Nightly 26.4 2026-12-19 · 0c02067",
+                true,
+            ),
+            serve(
+                "nightly",
+                "nightly-26.4-2026-12-19-0c02067",
+                Some(meta264.clone()),
+                Some(meta264.clone()),
+            ),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("2026-12-20") && err.contains("2026-12-19"),
+            "{err}"
+        );
+
+        let err = pick(
+            &make_release(v264, "Nightly 26.4 2026-12-20 · 0c02067", true),
+            serve("nightly", v264, Some(meta264.clone()), Some(meta264)),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("not a Nightly release tag"), "{err}");
+
+        let dev_v = "dev-26.4-2026-12-20-0c02067";
+        let dev_meta = json!({ "version_id": "26.4", "build": dev_v })
+            .to_string()
+            .into_bytes();
+        let err = pick(
+            &make_release(dev_v, "Dev 26.4 2026-12-20 · 0c02067", true),
+            serve("dev", dev_v, Some(dev_meta.clone()), Some(dev_meta)),
+            &[key.public()],
+        )
+        .unwrap_err();
+        assert!(err.contains("Dev build"), "{err}");
+    }
+
+    #[test]
+    fn stable_lines_verify_signed_release_metadata() {
+        use sunrise_release_sign::{RELEASE_FILE, SigningKey, sha256_hex, sums_file};
+        let Some(first) = ASSETS.first() else { return };
+        let (key, _) = SigningKey::generate().unwrap();
+        let asset = |name: &str| {
+            json!({
+                "name": name,
+                "browser_download_url": format!("https://example.invalid/{name}")
+            })
+        };
+
+        for (current, target, mc) in [
+            ("26.4-0.1.0", "26.4-0.2.0", "26.4"),
+            ("26.4.1-0.1.0", "26.4.1-0.2.0", "26.4.1"),
+        ] {
+            let line = format!("{mc}-0.");
+            let refs = json!([
+                {"ref": format!("refs/tags/{current}")},
+                {"ref": format!("refs/tags/{target}")},
+            ]);
+            let meta = json!({ "version_id": mc, "build": target })
+                .to_string()
+                .into_bytes();
+            let sums = sums_file(&[
+                (first.to_string(), sha256_hex(b"server")),
+                (RELEASE_FILE.to_string(), sha256_hex(&meta)),
+            ]);
+            let sig = key.sign(target, sums.as_bytes());
+            let fetch = |url: &str| -> Result<Vec<u8>, String> {
+                if url.ends_with(&format!("/git/matching-refs/tags/{line}")) {
+                    return Ok(refs.to_string().into_bytes());
+                }
+                match url {
+                    u if u == api(target) => Ok(json!({
+                        "tag_name": target, "prerelease": false, "draft": false,
+                        "assets": [
+                            asset(first),
+                            asset("SHA256SUMS"),
+                            asset("SHA256SUMS.sig"),
+                            asset(RELEASE_FILE),
+                        ],
+                    })
+                    .to_string()
+                    .into_bytes()),
+                    "https://example.invalid/SHA256SUMS" => Ok(sums.clone().into_bytes()),
+                    "https://example.invalid/SHA256SUMS.sig" => Ok(sig.clone().into_bytes()),
+                    u if u.ends_with(RELEASE_FILE) => Ok(meta.clone()),
+                    other => panic!("asked for {other}"),
+                }
+            };
+            let picked = newest_on_line(current, fetch, &[key.public()]).unwrap();
+            assert_eq!(picked.tag, target);
+            assert_eq!(picked.sha256, sha256_hex(b"server"));
+
+            let wrong_meta = json!({ "version_id": "26.3", "build": target })
+                .to_string()
+                .into_bytes();
+            let wrong_sums = sums_file(&[
+                (first.to_string(), sha256_hex(b"server")),
+                (RELEASE_FILE.to_string(), sha256_hex(&wrong_meta)),
+            ]);
+            let wrong_sig = key.sign(target, wrong_sums.as_bytes());
+            let wrong_fetch = |url: &str| -> Result<Vec<u8>, String> {
+                match url {
+                    "https://example.invalid/SHA256SUMS" => Ok(wrong_sums.clone().into_bytes()),
+                    "https://example.invalid/SHA256SUMS.sig" => Ok(wrong_sig.clone().into_bytes()),
+                    u if u.ends_with(RELEASE_FILE) => Ok(wrong_meta.clone()),
+                    other => fetch(other),
+                }
+            };
+            let err = newest_on_line(current, wrong_fetch, &[key.public()]).unwrap_err();
+            assert!(err.contains("26.3") && err.contains(mc), "{err}");
+        }
+    }
+
+    #[test]
+    fn nightly_tag_order_compares_game_line_then_date() {
+        let legacy = "nightly-2026-10-28-0c02067";
+        let v263 = "nightly-26.3-2026-10-28-0c02067";
+        let v263_next = "nightly-26.3-2026-10-29-1a2b3c4";
+        let v264 = "nightly-26.4-2026-12-20-0c02067";
+        let v2641 = "nightly-26.4.1-2026-12-20-0c02067";
+
+        assert_eq!(
+            tag_order(legacy),
+            Some(TagOrder::Nightly(vec![26, 3], "2026-10-28".into()))
+        );
+        assert_eq!(
+            tag_order(v263),
+            Some(TagOrder::Nightly(vec![26, 3], "2026-10-28".into()))
+        );
+        assert_eq!(
+            tag_order(v264),
+            Some(TagOrder::Nightly(vec![26, 4], "2026-12-20".into()))
+        );
+        assert_eq!(
+            tag_order(v2641),
+            Some(TagOrder::Nightly(vec![26, 4, 1], "2026-12-20".into()))
+        );
+        assert_eq!(
+            tag_order("nightly-26.4-2026-12-20"),
+            Some(TagOrder::Nightly(vec![26, 4], "2026-12-20".into()))
+        );
+        assert_eq!(tag_order("nightly-26.4"), None);
+        assert_eq!(tag_order("nightly"), None);
+
+        assert!(!newer(v263, legacy) && !newer(legacy, v263));
+        assert!(update_available(v263, legacy));
+        assert!(newer(v263_next, legacy));
+        assert!(newer(v264, v263_next));
+        assert!(newer(v2641, v264));
+        assert!(update_available(v264, v263_next));
+        assert!(update_available(v2641, v264));
+        assert!(!update_available(v264, v2641));
+        assert!(newer(v264, "26.4.1-9.9.9"));
+    }
+
+    #[test]
+    fn release_from_verifies_requested_tag_and_allows_latest_fallback() {
+        use sunrise_release_sign::{SigningKey, sha256_hex, sums_file};
+        let Some(first) = ASSETS.first() else { return };
+        let (key, _) = SigningKey::generate().unwrap();
+        let asset = |name: &str| {
+            json!({
+                "name": name,
+                "browser_download_url": format!("https://example.invalid/{name}")
+            })
+        };
+
+        for (requested, returned, expected_err) in [
+            (
+                Some("nightly-26.4"),
+                "nightly-26.3",
+                "GitHub's release nightly-26.4 names another tag",
+            ),
+            (
+                Some("nightly-26.4-2026-12-20"),
+                "nightly-26.4-2026-12-19",
+                "GitHub's release nightly-26.4-2026-12-20 names another tag",
+            ),
+            (
+                Some("26.4-0.1.0"),
+                "26.3-0.2.0",
+                "GitHub's release 26.4-0.1.0 names another tag",
+            ),
+            (
+                None,
+                "nightly-26.4",
+                "GitHub's release nightly names another tag",
+            ),
+        ] {
+            let expected_url = api(requested.unwrap_or(sunrise_release_sign::NIGHTLY));
+            let fetch = |url: &str| -> Result<Vec<u8>, String> {
+                if url == expected_url {
+                    Ok(json!({ "tag_name": returned, "assets": [] })
+                        .to_string()
+                        .into_bytes())
+                } else {
+                    panic!("unexpected fetch: {url}");
+                }
+            };
+            let err = release_from(requested, fetch, &[key.public()]).unwrap_err();
+            assert_eq!(err, expected_err);
+        }
+
+        let sums = sums_file(&[(first.to_string(), sha256_hex(b"server"))]);
+        let sig = key.sign("v0.2.95", sums.as_bytes());
+        let latest_url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+        let fetch_fallback = |url: &str| -> Result<Vec<u8>, String> {
+            match url {
+                u if u == api(sunrise_release_sign::NIGHTLY) => Err("404".into()),
+                u if u == latest_url => Ok(json!({
+                    "tag_name": "v0.2.95",
+                    "assets": [asset(first), asset("SHA256SUMS"), asset("SHA256SUMS.sig")],
+                })
+                .to_string()
+                .into_bytes()),
+                "https://example.invalid/SHA256SUMS" => Ok(sums.clone().into_bytes()),
+                "https://example.invalid/SHA256SUMS.sig" => Ok(sig.clone().into_bytes()),
+                other => panic!("unexpected fetch: {other}"),
+            }
+        };
+        let picked = release_from(None, fetch_fallback, &[key.public()]).unwrap();
+        assert_eq!(picked.tag, "v0.2.95");
+        assert_eq!(picked.sha256, sha256_hex(b"server"));
+    }
+
+    #[test]
+    fn new_stable_releases_require_signed_release_metadata() {
+        use sunrise_release_sign::{RELEASE_FILE, SigningKey, sha256_hex, sums_file};
+        let Some(first) = ASSETS.first() else { return };
+        let (key, _) = SigningKey::generate().unwrap();
+        let asset = |name: &str| {
+            json!({
+                "name": name,
+                "browser_download_url": format!("https://example.invalid/{name}")
+            })
+        };
+        let serve = |tag: &str, meta: Option<Vec<u8>>| {
+            let mut entries = vec![(first.to_string(), sha256_hex(b"server"))];
+            if let Some(bytes) = &meta {
+                entries.push((RELEASE_FILE.to_string(), sha256_hex(bytes)));
+            }
+            let sums = sums_file(&entries);
+            let sig = key.sign(tag, sums.as_bytes());
+            move |url: &str| -> Result<Vec<u8>, String> {
+                match url.rsplit('/').next() {
+                    Some("SHA256SUMS") => Ok(sums.clone().into_bytes()),
+                    Some("SHA256SUMS.sig") => Ok(sig.clone().into_bytes()),
+                    Some(RELEASE_FILE) => meta.clone().ok_or_else(|| "404".into()),
+                    _ => Err("404".into()),
+                }
+            }
+        };
+
+        for (tag, mc) in [("26.4-0.1.0", "26.4"), ("26.4.1-0.1.0", "26.4.1")] {
+            let without_meta = json!({
+                "tag_name": tag,
+                "assets": [asset(first), asset("SHA256SUMS"), asset("SHA256SUMS.sig")],
+            });
+            let err = pick(&without_meta, serve(tag, None), &[key.public()]).unwrap_err();
+            assert!(err.contains(RELEASE_FILE), "{tag}: {err}");
+
+            let meta = json!({ "version_id": mc, "build": tag })
+                .to_string()
+                .into_bytes();
+            let with_meta = json!({
+                "tag_name": tag,
+                "assets": [
+                    asset(first),
+                    asset("SHA256SUMS"),
+                    asset("SHA256SUMS.sig"),
+                    asset(RELEASE_FILE),
+                ],
+            });
+            let picked = pick(&with_meta, serve(tag, Some(meta)), &[key.public()]).unwrap();
+            assert_eq!(picked.tag, tag);
+            assert_eq!(picked.sha256, sha256_hex(b"server"));
+        }
+
+        let legacy = json!({
+            "tag_name": "26.3-0.2.0",
+            "assets": [asset(first), asset("SHA256SUMS"), asset("SHA256SUMS.sig")],
+        });
+        let picked = pick(&legacy, serve("26.3-0.2.0", None), &[key.public()]).unwrap();
+        assert_eq!(picked.tag, "26.3-0.2.0");
+        assert_eq!(picked.sha256, sha256_hex(b"server"));
     }
 }

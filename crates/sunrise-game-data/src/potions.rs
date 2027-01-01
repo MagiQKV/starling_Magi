@@ -1,10 +1,8 @@
 //! The `MobEffects` and `Potions` registries (code in vanilla, ported as
 //! tables): each effect's colour and category, each potion's effects, and the
 //! potion colour mix. sunrise-client re-exports them from `brewing`.
-use std::{
-    collections::HashMap,
-    sync::{OnceLock, RwLock},
-};
+use std::sync::{OnceLock, RwLock};
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_world::attributes::Operation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +35,7 @@ pub struct EffectDef {
     pub modifiers: &'static [EffectModifier],
 }
 /// The colours resource packs give effects (Polytone's `effect.<id>`), by the table's id.
-static PACK_COLORS: RwLock<Option<HashMap<String, u32>>> = RwLock::new(None);
+static PACK_COLORS: RwLock<Option<FxHashMap<String, u32>>> = RwLock::new(None); // LOOKUP
 /// Takes the packs' effect colours (none: vanilla's).
 pub fn set_pack_colors(colors: Vec<(String, u32)>) {
     let colors = (!colors.is_empty()).then(|| colors.into_iter().collect());
@@ -362,7 +360,7 @@ pub fn push_sprite(out: &mut String, id: &str) {
 }
 /// Namespaced effect ids for mob effect storage; a mod's id already is.
 pub fn namespaced(id: &'static str) -> &'static str {
-    static IDS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    static IDS: OnceLock<FxHashMap<&'static str, &'static str>> = OnceLock::new(); // LOOKUP
     let key = id.strip_prefix("minecraft:").unwrap_or(id);
     IDS.get_or_init(|| {
         EFFECTS

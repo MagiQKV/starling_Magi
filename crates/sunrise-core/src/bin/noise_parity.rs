@@ -207,7 +207,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut samplers = Vec::new();
     for line in stdin.lock().lines() {
         let line = line?;
-        let mut args = line.split_whitespace();
+        let mut args = line.split_whitespace(); // java-string: parity harness stdin, not vanilla text
         match args.next().ok_or("missing operation")? {
             "normal" => {
                 let kind = args.next().ok_or("missing RNG kind")?;

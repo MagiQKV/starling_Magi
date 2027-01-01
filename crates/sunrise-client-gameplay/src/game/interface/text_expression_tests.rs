@@ -6,8 +6,15 @@
 //! its own game resources).
 use super::lightmap_expression_tests::{corner_of as corner, frame};
 use super::native_entity_refs::tests::{run_fresh_cases, with_client_game};
+use crate::game::client_side::replicas::ReplicaReceiveTarget;
 use crate::game::native_hooks::particle_count_tests::frame_scene;
+use mod_api::__private::entity_types as vt;
 use sunrise_assets::resource_source::{Resource, ResourceSource};
+use sunrise_core::geometry::{Aabb, Vec3};
+use sunrise_protocol::entity_data::{Value, serializer};
+use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+use sunrise_sim::store::cold::ColdBase;
+use sunrise_sim::store::synced::receive::{ReceiveCallbacks, WireSyncedEntry, apply_entity_data};
 
 const NAME: &str =
     "game::client_side::text_expression_tests::a_packs_text_draws_its_expression_uniforms";
@@ -53,6 +60,57 @@ fn pack() -> ResourceSource {
     )
 }
 
+/// Spawns the text display `wire` as a replica at the test's spot, as the tracker admits one.
+fn spawn_display(game: &mut crate::game::ClientGame<'_>, wire: u32) {
+    let id = mod_api::EntityId::new(wire).unwrap();
+    let at = Vec3::new(0.5, 65.5, 3.5);
+    let base = EntityBase::new(id, vt::TEXT_DISPLAY, [0; 4], at, DEFAULT_MAX_AIR);
+    let key = game
+        .client
+        .replica_store
+        .edit()
+        .spawn(base, ColdBase::new(), Aabb::new(at, at), true)
+        .expect("a free display replica");
+    let _ = game
+        .client
+        .replicas
+        .attach(&mut game.client.replica_serials, id, key);
+    game.client.replicas.set_live_pose(
+        key,
+        crate::game::client_side::replicas::LivePose::new(at, 0.0, 0.0),
+    );
+    game.admit_display(key, crate::game::text_displays::Shows::Text);
+}
+
+/// Writes `values` into display `wire`'s replica, as `SynchedEntityData.assignValues` does.
+fn write_display(game: &mut crate::game::ClientGame<'_>, wire: i32, values: &[(u8, i32, Value)]) {
+    struct Assigned;
+    impl ReceiveCallbacks<ReplicaReceiveTarget<'_>> for Assigned {
+        fn on_assign(&mut self, _: &mut ReplicaReceiveTarget<'_>, _: u8) {}
+        fn on_batch_end(&mut self, _: &mut ReplicaReceiveTarget<'_>) {}
+    }
+    let key = game.client.replicas.key_by_wire_i32(wire).unwrap();
+    let entries = values
+        .iter()
+        .map(|(index, serializer, value)| WireSyncedEntry {
+            index: *index,
+            serializer: *serializer,
+            value: value.clone(),
+        });
+    let mut target =
+        ReplicaReceiveTarget::new(&mut game.client.replica_store, key, vt::TEXT_DISPLAY);
+    assert!(
+        apply_entity_data(&mut target, entries, &mut Assigned).is_ok(),
+        "display data is accepted"
+    );
+    // The render latch the display's on-assign effect raises (`display_latch_render_state`).
+    game.client
+        .replicas
+        .ensure_presentation_mut(key)
+        .latches
+        .update_render_state = true;
+}
+
 #[test]
 #[ignore = "daily"]
 fn a_packs_text_draws_its_expression_uniforms() {
@@ -62,73 +120,80 @@ fn a_packs_text_draws_its_expression_uniforms() {
     let case = std::env::var(CASE).unwrap();
     let loading = case == "loading";
     with_client_game(|game| {
-        game.client.gui =
-            crate::game::UiResources::load(&pack(), std::path::Path::new("")).unwrap();
-        let frame_context = sunrise_level::environment::Frame::default();
-        let text = &game.client.gui.atlas.text_shaders;
-        for (expressions, value) in [
-            (&text.expressions.gui, 0.2),
-            (&text.expressions.world, 0.6),
-            (&text.expressions.see_through, 1.0),
-        ] {
-            let values: Vec<f32> = expressions
-                .iter()
-                .map(|e| e.evaluate(&frame_context))
-                .collect();
-            assert_eq!(values, [value]);
-        }
-        let _event_loop = frame_scene(game);
-        assert!(game.reads_pack_expressions() && game.reads_poly_globals());
-        if loading {
-            return the_loading_screen_draws_zeros(game);
-        }
-        // A text display in front of the camera, as a server's would arrive.
-        let sy = game.world.shape.column().section_index(65).unwrap() as i32;
-        game.client.settings.chunk_fade = 0.0;
-        game.client
-            .renderer
-            .0
-            .as_mut()
-            .unwrap()
-            .upload((0, sy, 0), &sunrise_client::mesher::SectionMesh::default());
-        let mut display = super::text_displays::RemoteTextDisplay::new(
-            super::text_displays::Shows::Text,
-            [0.5, 65.5, 3.5],
-            0.0,
-        );
-        display.metadata(&[(
-            23,
-            0,
-            sunrise_protocol::entity_data::Value::Text(sunrise_core::nbt::Tag::String("W".into())),
-        )]);
-        game.client.text_displays.0.insert(1, display);
-        game.tick_text_displays(game.clock.runs_normally());
-        // The world text over the frame with the GUI hidden (F1), then the GUI's (F3's text)
-        // over it.
-        game.client.chat_ui.hide_gui = true;
-        assert_eq!(corner(game, frame), [153, 192, 255]);
-        game.client.chat_ui.hide_gui = false;
-        game.client.debug = true;
-        assert_eq!(corner(game, frame), [51, 192, 0]);
-        // The title screen: no world runs, the GUI text's value and `PolyGlobals` are 0.
-        game.client.title.0 = Some(game.new_title(std::path::PathBuf::from("saves")));
-        assert!(!game.reads_pack_expressions(), "none to evaluate");
-        assert!(!game.reads_poly_globals(), "none to give");
-        assert_eq!(corner(game, frame), [0, 128, 0]);
+        game.with_here(|game, lp| {
+            game.client.gui =
+                crate::game::UiResources::load(&pack(), std::path::Path::new("")).unwrap();
+            let frame_context = sunrise_level::environment::Frame::default();
+            let text = &game.client.gui.atlas.text_shaders;
+            for (expressions, value) in [
+                (&text.expressions.gui, 0.2),
+                (&text.expressions.world, 0.6),
+                (&text.expressions.see_through, 1.0),
+            ] {
+                let values: Vec<f32> = expressions
+                    .iter()
+                    .map(|e| e.evaluate(&frame_context))
+                    .collect();
+                assert_eq!(values, [value]);
+            }
+            let _event_loop = frame_scene(game, lp);
+            assert!(game.reads_pack_expressions(lp) && game.reads_poly_globals(lp));
+            if loading {
+                return the_loading_screen_draws_zeros(game, lp);
+            }
+            // A text display in front of the camera, as a server's would arrive.
+            let sy = lp.common.lv.world.shape.column().section_index(65).unwrap() as i32;
+            game.client.settings.chunk_fade = 0.0;
+            game.client
+                .renderer
+                .0
+                .as_mut()
+                .unwrap()
+                .upload((0, sy, 0), &sunrise_client::mesher::SectionMesh::default());
+            spawn_display(game, 1);
+            write_display(
+                game,
+                1,
+                &[(
+                    23,
+                    serializer::COMPONENT,
+                    sunrise_protocol::entity_data::Value::Text(sunrise_core::nbt::Tag::String(
+                        "W".into(),
+                    )),
+                )],
+            );
+            game.consume_display_latches();
+            game.tick_displays(lp, game.clock.runs_normally());
+            // The world text over the frame with the GUI hidden (F1), then the GUI's (F3's text)
+            // over it.
+            game.client.chat_ui.hide_gui = true;
+            assert_eq!(corner(game, lp, frame), [153, 192, 255]);
+            game.client.chat_ui.hide_gui = false;
+            game.client.debug = true;
+            assert_eq!(corner(game, lp, frame), [51, 192, 0]);
+            // The title screen: no world runs, the GUI text's value and `PolyGlobals` are 0.
+            game.client.title.0 = Some(game.new_title(std::path::PathBuf::from("saves")));
+            assert!(!game.reads_pack_expressions(lp), "none to evaluate");
+            assert!(!game.reads_poly_globals(lp), "none to give");
+            assert_eq!(corner(game, lp, frame), [0, 128, 0]);
+        });
     });
 }
 
 /// A loading screen's frame (`loading_frame`, as the level loading and file fixer screens draw)
 /// after a world frame evaluated the GUI text's value and gave its `PolyGlobals`: its text draws
 /// 0 for both.
-fn the_loading_screen_draws_zeros(game: &mut crate::game::ClientGame<'_>) {
+fn the_loading_screen_draws_zeros(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+) {
     game.client.debug = true;
-    assert_eq!(corner(game, frame), [51, 192, 0]);
+    assert_eq!(corner(game, lp, frame), [51, 192, 0]);
     let renderer = game.client.renderer.0.as_ref().unwrap();
     let size = [renderer.config.width, renderer.config.height];
     let mut hud = sunrise_client::hud::HudBatch::new(size, game.client.settings.gui_scale_inputs());
     sunrise_client::level_loading::draw_progress(&mut hud, &game.client.gui.atlas, "Loading", 0.5);
-    let loading = |game: &mut crate::game::ClientGame<'_>| {
+    let loading = |game: &mut crate::game::ClientGame<'_>, _: &mut crate::game::ClientTurn| {
         let frame = super::loading_frame(&hud);
         game.client
             .renderer
@@ -137,5 +202,5 @@ fn the_loading_screen_draws_zeros(game: &mut crate::game::ClientGame<'_>) {
             .unwrap()
             .render(&frame, None)
     };
-    assert_eq!(corner(game, loading), [0, 128, 0]);
+    assert_eq!(corner(game, lp, loading), [0, 128, 0]);
 }

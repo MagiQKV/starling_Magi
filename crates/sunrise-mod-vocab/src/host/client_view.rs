@@ -46,6 +46,20 @@ pub trait ClientViewClientHost {
     /// line stays.
     fn set_overlay_message(&mut self, line: Text, animate_color: bool)
     -> Result<(), TextFormError>;
+    /// Shows `title` in this window's HUD title slot without chat, narration, or packets; refused text keeps the old title. Side: client.
+    fn set_title(&mut self, title: Text) -> Result<(), TextFormError> {
+        Err(TextFormError::Unavailable)
+    }
+    /// Shows `subtitle` under this window's title without restarting the timer, chat, narration, or packets; refused text keeps the old one. Side: client.
+    fn set_subtitle(&mut self, subtitle: Text) -> Result<(), TextFormError> {
+        Err(TextFormError::Unavailable)
+    }
+    /// Sets title fade-in, stay, and fade-out ticks (`Hud.setTimes`, defaults 10/70/20); negatives keep the current value. Side: client.
+    #[decline_unavailable]
+    fn set_title_times(&mut self, fade_in: i32, stay: i32, fade_out: i32);
+    /// Clears this window's title and subtitle at once without chat, narration, or packets. Side: client.
+    #[decline_unavailable]
+    fn clear_titles(&mut self);
     /// Side: client.
     /// The window's camera type (`Options.getCameraType`), including its latest pending request.
     fn camera_type(&self) -> CameraType;

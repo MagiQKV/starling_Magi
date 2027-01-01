@@ -10,12 +10,13 @@ impl crate::game::ServerGame<'_> {
     /// `native_entity_teleport` and `native_player_teleported` hear it after.
     pub(in crate::game) fn native_teleport_command(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         dimension: &str,
         entity: u32,
         from: [f64; 3],
         to: &mut [f64; 3],
         cancel: &mut bool,
     ) {
-        self.fire_teleport_command(dimension, entity, from, to, cancel);
+        self.fire_teleport_command(lp, dimension, entity, from, to, cancel);
     }
 }

@@ -39,92 +39,94 @@ fn datapack_sync_selects_once_per_join_and_reload_for_each_recipient() {
         .into(),
         || {
             with_guests(|game| {
-                game.native_lifecycle.world_open_ready().unwrap();
-                let mut receivers = Vec::new();
-                for conn in [12, 13] {
-                    let (tx, rx) = std::sync::mpsc::channel();
+                game.with_turn(|game, lp| {
+                    game.native_lifecycle.world_open_ready().unwrap();
+                    let mut receivers = Vec::new();
+                    for conn in [12, 13] {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        game.server
+                            .lan
+                            .as_mut()
+                            .unwrap()
+                            .hub
+                            .update_guest(conn, |g| {
+                                g.sender = sunrise_sim::lan::PlayerSender::new(tx, Arc::default());
+                            });
+                        receivers.push(rx);
+                    }
+                    let host = game.server.lan.as_mut().unwrap();
+                    host.hub.guests.update_all(|g| g.brand = "sunrise".into());
+                    game.prepare_recipe_join(lp, 12);
+                    game.prepare_recipe_join(lp, 13);
+                    assert_eq!(*calls.lock().unwrap(), [12, 13]);
+                    let host = game.server.lan.as_ref().unwrap();
+                    let a = &host.hub.guest(12).unwrap().recipe_sync;
+                    assert_eq!(a.types, ["recipe_sync_data:grinding"]);
+                    let last = ContentPart::decode(a.payloads.last().unwrap()).unwrap();
+                    assert_eq!(last.last, Some(vec!["recipe_sync_data:grinding".into()]));
+                    assert!(host.hub.guest(13).unwrap().recipe_sync.payloads.is_empty());
+                    for conn in [12, 13] {
+                        sunrise_sim::lan::recipes::send_content(
+                            game.server.lan.as_ref().unwrap().hub.guest(conn).unwrap(),
+                        );
+                    }
+                    assert_eq!(
+                        received(&receivers[0]),
+                        [vec!["recipe_sync_data:grinding".to_owned()]]
+                    );
+                    assert!(received(&receivers[1]).is_empty());
+                    game.sync_recipe_content(lp);
+                    assert_eq!(*calls.lock().unwrap(), [12, 13, 12, 13]);
+                    for conn in [12, 13] {
+                        sunrise_sim::lan::recipes::send_content(
+                            game.server.lan.as_ref().unwrap().hub.guest(conn).unwrap(),
+                        );
+                    }
+                    assert_eq!(
+                        received(&receivers[0]),
+                        [vec!["recipe_sync_data:grinding".to_owned()]]
+                    );
+                    assert!(received(&receivers[1]).is_empty());
+                    let host = game.server.lan.as_ref().unwrap();
+                    assert_eq!(
+                        host.hub.guest(12).unwrap().recipe_sync.types,
+                        ["recipe_sync_data:grinding"]
+                    );
+                    assert!(host.hub.guest(13).unwrap().recipe_sync.payloads.is_empty());
                     game.server
                         .lan
                         .as_mut()
                         .unwrap()
                         .hub
-                        .update_guest(conn, |g| {
-                            g.sender = sunrise_sim::lan::PlayerSender::new(tx, Arc::default());
-                        });
-                    receivers.push(rx);
-                }
-                let host = game.server.lan.as_mut().unwrap();
-                host.hub.guests.update_all(|g| g.brand = "sunrise".into());
-                game.prepare_recipe_join(12);
-                game.prepare_recipe_join(13);
-                assert_eq!(*calls.lock().unwrap(), [12, 13]);
-                let host = game.server.lan.as_ref().unwrap();
-                let a = &host.hub.guest(12).unwrap().recipe_sync;
-                assert_eq!(a.types, ["recipe_sync_data:grinding"]);
-                let last = ContentPart::decode(a.payloads.last().unwrap()).unwrap();
-                assert_eq!(last.last, Some(vec!["recipe_sync_data:grinding".into()]));
-                assert!(host.hub.guest(13).unwrap().recipe_sync.payloads.is_empty());
-                for conn in [12, 13] {
-                    sunrise_sim::lan::recipes::send_content(
-                        game.server.lan.as_ref().unwrap().hub.guest(conn).unwrap(),
+                        .update_guest(12, |g| g.brand = "vanilla".into());
+                    game.prepare_recipe_join(lp, 12);
+                    assert!(
+                        game.server
+                            .lan
+                            .as_ref()
+                            .unwrap()
+                            .hub
+                            .guest(12)
+                            .unwrap()
+                            .recipe_sync
+                            .payloads
+                            .is_empty()
                     );
-                }
-                assert_eq!(
-                    received(&receivers[0]),
-                    [vec!["recipe_sync_data:grinding".to_owned()]]
-                );
-                assert!(received(&receivers[1]).is_empty());
-                game.sync_recipe_content();
-                assert_eq!(*calls.lock().unwrap(), [12, 13, 12, 13]);
-                for conn in [12, 13] {
-                    sunrise_sim::lan::recipes::send_content(
-                        game.server.lan.as_ref().unwrap().hub.guest(conn).unwrap(),
+                    game.sync_recipe_content(lp);
+                    assert_eq!(*calls.lock().unwrap(), [12, 13, 12, 13, 12, 12, 13]);
+                    assert!(
+                        game.server
+                            .lan
+                            .as_ref()
+                            .unwrap()
+                            .hub
+                            .guest(12)
+                            .unwrap()
+                            .recipe_sync
+                            .payloads
+                            .is_empty()
                     );
-                }
-                assert_eq!(
-                    received(&receivers[0]),
-                    [vec!["recipe_sync_data:grinding".to_owned()]]
-                );
-                assert!(received(&receivers[1]).is_empty());
-                let host = game.server.lan.as_ref().unwrap();
-                assert_eq!(
-                    host.hub.guest(12).unwrap().recipe_sync.types,
-                    ["recipe_sync_data:grinding"]
-                );
-                assert!(host.hub.guest(13).unwrap().recipe_sync.payloads.is_empty());
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(12, |g| g.brand = "vanilla".into());
-                game.prepare_recipe_join(12);
-                assert!(
-                    game.server
-                        .lan
-                        .as_ref()
-                        .unwrap()
-                        .hub
-                        .guest(12)
-                        .unwrap()
-                        .recipe_sync
-                        .payloads
-                        .is_empty()
-                );
-                game.sync_recipe_content();
-                assert_eq!(*calls.lock().unwrap(), [12, 13, 12, 13, 12, 12, 13]);
-                assert!(
-                    game.server
-                        .lan
-                        .as_ref()
-                        .unwrap()
-                        .hub
-                        .guest(12)
-                        .unwrap()
-                        .recipe_sync
-                        .payloads
-                        .is_empty()
-                );
+                });
             });
         },
     );
@@ -190,61 +192,63 @@ fn datapack_sync_decision_precedes_join_recipe_packets() {
         .into(),
         || {
             with_guests(|game| {
-                let scratch = tempfile::tempdir().unwrap();
-                game.server.world_root = scratch.path().to_path_buf();
-                game.native_lifecycle.world_open_ready().unwrap();
-                let mut receivers = Vec::new();
-                for conn in [12, 13] {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let sender = sunrise_sim::lan::PlayerSender::new(tx, Arc::default());
-                    senders
-                        .lock()
-                        .unwrap()
-                        .insert(u128::from(conn), sender.clone());
-                    game.server
-                        .lan
-                        .as_mut()
-                        .unwrap()
-                        .hub
-                        .update_guest(conn, |g| {
-                            g.sender = sender;
-                            g.brand = "sunrise".into();
-                            g.placed = false;
-                        });
-                    receivers.push(rx);
-                }
-                // Drive the production join path through Hub::place_new_player,
-                // rather than calling the selection and send helpers separately.
-                for conn in [12, 13] {
-                    game.lan_guest_joined(conn, &[], [3.0, 64.0, 5.0], None);
-                }
-                assert_eq!(*decided.lock().unwrap(), [12, 13]);
-                for (index, rx) in receivers.iter().enumerate() {
-                    let mut order = Vec::new();
-                    for packet in captured_packets(rx) {
-                        use sunrise_protocol::packets::play::Clientbound as C;
-                        match packet {
-                            C::CustomPayload(p) if p.channel == "testmod:selection_decided" => {
-                                order.push("decision")
+                game.with_turn(|game, lp| {
+                    let scratch = tempfile::tempdir().unwrap();
+                    game.server.session.install_fixture_root(scratch.path());
+                    game.native_lifecycle.world_open_ready().unwrap();
+                    let mut receivers = Vec::new();
+                    for conn in [12, 13] {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let sender = sunrise_sim::lan::PlayerSender::new(tx, Arc::default());
+                        senders
+                            .lock()
+                            .unwrap()
+                            .insert(u128::from(conn), sender.clone());
+                        game.server
+                            .lan
+                            .as_mut()
+                            .unwrap()
+                            .hub
+                            .update_guest(conn, |g| {
+                                g.sender = sender;
+                                g.brand = "sunrise".into();
+                                g.placed = false;
+                            });
+                        receivers.push(rx);
+                    }
+                    // Drive the production join path through Hub::place_new_player,
+                    // rather than calling the selection and send helpers separately.
+                    for conn in [12, 13] {
+                        game.lan_guest_joined(lp, conn, [3.0, 64.0, 5.0], None);
+                    }
+                    assert_eq!(*decided.lock().unwrap(), [12, 13]);
+                    for (index, rx) in receivers.iter().enumerate() {
+                        let mut order = Vec::new();
+                        for packet in captured_packets(rx) {
+                            use sunrise_protocol::packets::play::Clientbound as C;
+                            match packet {
+                                C::CustomPayload(p) if p.channel == "testmod:selection_decided" => {
+                                    order.push("decision")
+                                }
+                                C::UpdateRecipes(_) => order.push("recipes"),
+                                C::CustomPayload(p) if p.channel == "sunrise:recipe_content" => {
+                                    let content = ContentPart::decode(&p.data).unwrap();
+                                    assert_eq!(
+                                        content.last,
+                                        Some(vec!["recipe_sync_data:grinding".into()])
+                                    );
+                                    order.push("selected recipes");
+                                }
+                                _ => {}
                             }
-                            C::UpdateRecipes(_) => order.push("recipes"),
-                            C::CustomPayload(p) if p.channel == "sunrise:recipe_content" => {
-                                let content = ContentPart::decode(&p.data).unwrap();
-                                assert_eq!(
-                                    content.last,
-                                    Some(vec!["recipe_sync_data:grinding".into()])
-                                );
-                                order.push("selected recipes");
-                            }
-                            _ => {}
+                        }
+                        if index == 0 {
+                            assert_eq!(order, ["decision", "recipes", "selected recipes"]);
+                        } else {
+                            assert_eq!(order, ["decision", "recipes"]);
                         }
                     }
-                    if index == 0 {
-                        assert_eq!(order, ["decision", "recipes", "selected recipes"]);
-                    } else {
-                        assert_eq!(order, ["decision", "recipes"]);
-                    }
-                }
+                })
             })
         },
     );
@@ -262,27 +266,38 @@ fn datapack_sync_disconnect_before_ask_sends_nothing_and_empty_reload_asks_nobod
         .into(),
         || {
             with_guests(|game| {
-                game.native_lifecycle.world_open_ready().unwrap();
-                let (tx, rx) = std::sync::mpsc::channel();
-                game.server.lan.as_mut().unwrap().hub.update_guest(12, |g| {
-                    g.sender = sunrise_sim::lan::PlayerSender::new(tx, Arc::default());
-                    g.brand = "sunrise".into();
-                    g.placed = false;
+                game.with_turn(|game, lp| {
+                    game.native_lifecycle.world_open_ready().unwrap();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    game.server.lan.as_mut().unwrap().hub.update_guest(12, |g| {
+                        g.sender = sunrise_sim::lan::PlayerSender::new(tx, Arc::default());
+                        g.brand = "sunrise".into();
+                        g.placed = false;
+                    });
+                    // Deterministically force the gap: remove the admitted guest just
+                    // before the join helper resolves the recipient for ask_for.
+                    let guests = &mut game.server.lan.as_mut().unwrap().hub.guests;
+                    let index = guests.iter().position(|g| g.conn == 12).unwrap();
+                    drop(guests.remove(index, &mut game.server.players));
+                    game.prepare_recipe_join(lp, 12);
+                    assert!(calls.lock().unwrap().is_empty());
+                    assert!(rx.try_iter().next().is_none());
+                    game.sync_recipe_content(lp);
+                    assert_eq!(*calls.lock().unwrap(), [13]);
+                    let server = &mut game.server;
+                    drop(
+                        server
+                            .lan
+                            .as_mut()
+                            .unwrap()
+                            .hub
+                            .guests
+                            .remove(0, &mut server.players),
+                    );
+                    game.sync_recipe_content(lp);
+                    assert_eq!(*calls.lock().unwrap(), [13], "empty reload never asks");
+                    assert!(rx.try_iter().next().is_none());
                 });
-                // Deterministically force the gap: remove the admitted guest just
-                // before the join helper resolves the recipient for ask_for.
-                let guests = &mut game.server.lan.as_mut().unwrap().hub.guests;
-                let index = guests.iter().position(|g| g.conn == 12).unwrap();
-                drop(guests.remove(index));
-                game.prepare_recipe_join(12);
-                assert!(calls.lock().unwrap().is_empty());
-                assert!(rx.try_iter().next().is_none());
-                game.sync_recipe_content();
-                assert_eq!(*calls.lock().unwrap(), [13]);
-                drop(game.server.lan.as_mut().unwrap().hub.guests.remove(0));
-                game.sync_recipe_content();
-                assert_eq!(*calls.lock().unwrap(), [13], "empty reload never asks");
-                assert!(rx.try_iter().next().is_none());
             })
         },
     );

@@ -1,5 +1,6 @@
 //! Android's in-game character customizer.
 use super::{Page, Worn};
+use crate::game::client_side::perspective::PreviewBody;
 use crate::ha_launcher::{
     account::{Provider, session},
     documents,
@@ -42,7 +43,11 @@ pub(super) struct Wardrobe {
 }
 
 impl crate::game::ClientGame<'_> {
-    pub(in crate::game) fn draw_wardrobe_preview(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game) fn draw_wardrobe_preview(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let Some([left, top, right, bottom]) = self
             .client
             .chat_ui
@@ -77,7 +82,7 @@ impl crate::game::ClientGame<'_> {
             mob.slim = slim;
         }
         self.dress_wardrobe_preview(&mut mob);
-        if mob.extra.hidden_model_parts & 1 == 0 {
+        if !self.cape_hidden() {
             match self.client.chat_ui.options.pending_account_cape() {
                 Some(Some(cape)) => {
                     let url = cape.url.clone();
@@ -95,20 +100,24 @@ impl crate::game::ClientGame<'_> {
         let cx = (left + right) * 0.5;
         let cy = (top + bottom) * 0.5;
         let size = ((right - left) * 0.68).min((bottom - top) * 0.43);
+        let mut synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
+        synced.set_hidden_model_parts(!self.client.settings.file.model_customisation() & 0x7F);
+        let body = PreviewBody::standing(&mob, synced.read());
         self.mob_preview(
+            lp,
             &mob,
-            &data,
+            body,
+            Some(&data),
             batch,
             [left + 2.0, top + 2.0, right - 2.0, bottom - 2.0],
             size,
             0.0625,
             (cx, cy),
             self.client.chat_ui.options.wardrobe_rotation(),
-            false,
         );
     }
 
-    pub(super) fn show_wardrobe(&mut self) {
+    pub(super) fn show_wardrobe(&mut self, lp: &mut crate::game::ClientTurn) {
         let open = self.client.chat_ui.options.page() == Page::Skin;
         if open {
             let changed = self.ensure_wardrobe_profile();
@@ -132,7 +141,7 @@ impl crate::game::ClientGame<'_> {
             };
             if let Some(result) = result {
                 self.client.own_skin.wardrobe.saving_skin = false;
-                self.finish_wardrobe_save(result);
+                self.finish_wardrobe_save(lp, result);
                 return;
             }
         }
@@ -182,9 +191,9 @@ impl crate::game::ClientGame<'_> {
                         self.choose_own_cape(CapeChoice::Account);
                         self.client.chat_ui.options.wardrobe_cape_saved();
                         if let Some(choice) = self.client.own_skin.wardrobe.pending_upload.take() {
-                            self.start_wardrobe_skin_save(choice);
+                            self.start_wardrobe_skin_save(lp, choice);
                         } else {
-                            self.finish_wardrobe_save(Ok(()));
+                            self.finish_wardrobe_save(lp, Ok(()));
                         }
                     }
                 }
@@ -192,7 +201,7 @@ impl crate::game::ClientGame<'_> {
                     log::warn!("Wardrobe: {err}");
                     if self.client.chat_ui.options.wardrobe_saving() {
                         self.client.own_skin.wardrobe.pending_upload = None;
-                        self.finish_wardrobe_save(Err(err));
+                        self.finish_wardrobe_save(lp, Err(err));
                     } else {
                         self.client.own_skin.wardrobe.account_error = Some(err);
                     }
@@ -203,33 +212,38 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game) fn save_wardrobe(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         cape: Option<Option<String>>,
         skin: Option<SkinChoice>,
     ) {
         if cape.is_some() {
             match self.account_capes(cape) {
                 Ok(()) => self.client.own_skin.wardrobe.pending_upload = skin,
-                Err(error) => self.finish_wardrobe_save(Err(error)),
+                Err(error) => self.finish_wardrobe_save(lp, Err(error)),
             }
         } else if let Some(choice) = skin {
-            self.start_wardrobe_skin_save(choice);
+            self.start_wardrobe_skin_save(lp, choice);
         }
     }
 
-    fn start_wardrobe_skin_save(&mut self, choice: SkinChoice) {
+    fn start_wardrobe_skin_save(&mut self, lp: &mut crate::game::ClientTurn, choice: SkinChoice) {
         match self.upload_own_skin(choice) {
             Ok(()) => self.client.own_skin.wardrobe.saving_skin = true,
-            Err(error) => self.finish_wardrobe_save(Err(error)),
+            Err(error) => self.finish_wardrobe_save(lp, Err(error)),
         }
     }
 
-    fn finish_wardrobe_save(&mut self, result: Result<(), String>) {
+    fn finish_wardrobe_save(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        result: Result<(), String>,
+    ) {
         let events = self
             .client
             .chat_ui
             .options
             .finish_wardrobe_save(&mut self.client.settings, result);
-        if let Err(error) = self.handle_option_events(events) {
+        if let Err(error) = self.handle_option_events(lp, events) {
             log::warn!("Wardrobe: {error}");
         }
     }
@@ -441,13 +455,17 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
+    /// Whether Skin Customization has the cape off (the first of `PlayerModelPart`'s bits).
+    fn cape_hidden(&self) -> bool {
+        self.client.settings.file.model_customisation() & 1 == 0
+    }
+
     pub(super) fn dress_wardrobe_preview(&mut self, mob: &mut sunrise_client::mobs::Mob) {
-        mob.extra.hidden_model_parts = !self.client.settings.file.model_customisation() & 0x7F;
         let server_cape = mob
             .cape
             .take()
             .filter(|cape| cape != LOCAL_CAPE && cape != ACCOUNT_CAPE);
-        if mob.extra.hidden_model_parts & 1 == 0 {
+        if !self.cape_hidden() {
             mob.cape = self.wardrobe_cape(server_cape);
         }
     }

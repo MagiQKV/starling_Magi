@@ -1,10 +1,11 @@
 //! Identity of the ordered block-state registry used by chunk packets, and of
 //! the item, mob effect, fluid, entity type, menu and custom statistic registries
 //! once mods add to them. Their packets carry numeric network IDs.
+use crate::fast_hash::FxHashMap;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt, io,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -67,7 +68,7 @@ struct StateRow(IgnoredAny, IgnoredAny, IgnoredAny, IgnoredAny, State);
 struct State {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    properties: Option<BTreeMap<String, String>>,
+    properties: Option<BTreeMap<String, String>>, // LOOKUP
 }
 
 struct CachedIdentity {
@@ -97,7 +98,7 @@ pub fn identity(
     item_defaults: &sunrise_world::item_defaults::ItemDefaults,
 ) -> Result<[u8; 32], IdentityError> {
     // Keep each resource root stable and avoid reparsing its large facts file for every join.
-    static IDENTITIES: OnceLock<Mutex<HashMap<PathBuf, CachedIdentity>>> = OnceLock::new();
+    static IDENTITIES: OnceLock<Mutex<FxHashMap<PathBuf, CachedIdentity>>> = OnceLock::new(); // LOOKUP
     let mut identities = IDENTITIES.get_or_init(Default::default).lock().unwrap();
     if let Some(cached) = identities.get(root)
         && cached.generation == item_defaults.generation()

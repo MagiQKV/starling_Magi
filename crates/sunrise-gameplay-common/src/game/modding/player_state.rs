@@ -19,7 +19,6 @@ pub enum CloneScope {
 /// Per-player attachment state and active replacement player UUIDs during clone hooks.
 #[derive(Default)]
 pub struct PlayerState {
-    pub attachments: sunrise_mod_runtime::attachments::ResidentAttachments,
     pub cloning_players: Vec<ScopedPlayer>,
 }
 

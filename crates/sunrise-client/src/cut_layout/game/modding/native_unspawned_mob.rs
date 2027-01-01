@@ -45,7 +45,23 @@ pub(crate) mod tests {
 
     use std::sync::{Arc, Mutex};
 
+    use mod_api::EntityId;
+    use sunrise_gameplay::game::server_side::ServerTurn;
     use sunrise_sim::mobs::finalize::{self, Attr};
+    use sunrise_sim::store::key::EntityKey;
+
+    fn entity_key(lp: &ServerTurn, id: u32) -> Option<EntityKey> {
+        lp.common.lv.store.by_id(EntityId::new(id)?)?.entity_key()
+    }
+
+    fn mob_body(lp: &ServerTurn, id: u32) -> &Mob {
+        lp.common
+            .lv
+            .bodies
+            .mobs
+            .get(entity_key(lp, id).unwrap())
+            .unwrap()
+    }
 
     /// What a listener edits through the editor is on the mob that joins the
     /// level, and the handle reads the edits back inside the call.
@@ -89,21 +105,26 @@ pub(crate) mod tests {
             },
             || {
                 with_game(|game| {
-                    let spawned = spawn_pig(game).unwrap();
-                    let m = game
-                        .entities
-                        .mobs
-                        .iter()
-                        .find(|m| m.core.id == spawned)
+                    game.with_turn(|game, lp| {
+                        let spawned = spawn_pig(game, lp).unwrap();
+                        let m = mob_body(lp, spawned);
+                        let head = &m.equipment_stacks()[EquipmentSlot::Head as usize];
+                        assert_eq!(
+                            head.as_ref().map(|s| &*s.item),
+                            Some("minecraft:carved_pumpkin")
+                        );
+                        assert_eq!(finalize::base_value(m, Attr::MaxHealth), 20.0);
+                        let synced = sunrise_sim::mobs::mob_synced_ref(
+                            &lp.common.lv.store,
+                            entity_key(lp, spawned).unwrap(),
+                        )
                         .unwrap();
-                    let head = &m.equipment_stacks()[EquipmentSlot::Head as usize];
-                    assert_eq!(
-                        head.as_ref().map(|s| &*s.item),
-                        Some("minecraft:carved_pumpkin")
-                    );
-                    assert_eq!(finalize::base_value(m, Attr::MaxHealth), 20.0);
-                    assert_eq!(m.custom_name.as_deref(), Some("Bacon"));
-                    assert_eq!(game.tags_of(Target::Mob(spawned)), ["test:tagged"]);
+                        assert_eq!(
+                            synced.custom_name(),
+                            Some(&sunrise_protocol::text::literal("Bacon"))
+                        );
+                        assert_eq!(game.tags_of(lp, Target::Mob(spawned)), ["test:tagged"]);
+                    });
                 });
                 // Item keys resolve with the game inside this scope, so the stack is read here.
                 let (kind, base, head) = seen.lock().unwrap().take().expect("the hook ran");
@@ -131,23 +152,28 @@ pub(crate) mod tests {
             },
             || {
                 with_game(|game| {
-                    let spawned = spawn_pig(game).unwrap();
-                    let m = game
-                        .entities
-                        .mobs
-                        .iter()
-                        .find(|m| m.core.id == spawned)
-                        .unwrap();
-                    assert!(m.no_ai, "NoAI");
-                    assert!(m.invulnerable_flag, "Invulnerable");
-                    assert!(m.silent, "Silent");
-                    assert!(m.is_baby(), "a baby");
-                    assert_eq!(m.health, 4.0);
-                    assert!(
-                        (1..=100).contains(&m.fire_ticks),
-                        "burning: {}",
-                        m.fire_ticks
-                    );
+                    game.with_turn(|game, lp| {
+                        let spawned = spawn_pig(game, lp).unwrap();
+                        let key = entity_key(lp, spawned).unwrap();
+                        let m = mob_body(lp, spawned);
+                        let base = lp.common.lv.store.base(key).unwrap();
+                        let synced =
+                            sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap();
+                        assert!(synced.no_ai(), "NoAI");
+                        assert!(
+                            base.flags
+                                .contains(sunrise_sim::store::base::BaseFlags::INVULNERABLE),
+                            "Invulnerable"
+                        );
+                        assert!(synced.silent(), "Silent");
+                        assert!(m.is_baby(), "a baby");
+                        assert_eq!(synced.health(), 4.0);
+                        assert!(
+                            (1..=100).contains(&base.fire_ticks),
+                            "burning: {}",
+                            base.fire_ticks
+                        );
+                    });
                 });
             },
         );
@@ -186,14 +212,11 @@ pub(crate) mod tests {
             },
             || {
                 with_game(|game| {
-                    let spawned = spawn_pig(game).unwrap();
-                    let m = game
-                        .entities
-                        .mobs
-                        .iter()
-                        .find(|m| m.core.id == spawned)
-                        .unwrap();
-                    assert_eq!(finalize::base_value(m, Attr::MaxHealth), 1024.0);
+                    game.with_turn(|game, lp| {
+                        let spawned = spawn_pig(game, lp).unwrap();
+                        let m = mob_body(lp, spawned);
+                        assert_eq!(finalize::base_value(m, Attr::MaxHealth), 1024.0);
+                    });
                 });
                 assert_eq!(seen.lock().unwrap().take(), Some(Ok(1024.0)));
             },
@@ -212,22 +235,20 @@ pub(crate) mod tests {
             },
             || {
                 with_game(|game| {
-                    let spawned = spawn_pig(game).expect("a skipped finalization still spawns");
-                    let m = game
-                        .entities
-                        .mobs
-                        .iter()
-                        .find(|m| m.core.id == spawned)
-                        .unwrap();
-                    assert_eq!(finalize::base_value(m, Attr::MaxHealth), 20.0);
-                    assert!(
-                        !finalize::has_modifier(
-                            m,
-                            Attr::FollowRange,
-                            "minecraft:random_spawn_bonus"
-                        ),
-                        "no finalizeSpawn ran"
-                    );
+                    game.with_turn(|game, lp| {
+                        let spawned =
+                            spawn_pig(game, lp).expect("a skipped finalization still spawns");
+                        let m = mob_body(lp, spawned);
+                        assert_eq!(finalize::base_value(m, Attr::MaxHealth), 20.0);
+                        assert!(
+                            !finalize::has_modifier(
+                                m,
+                                Attr::FollowRange,
+                                "minecraft:random_spawn_bonus"
+                            ),
+                            "no finalizeSpawn ran"
+                        );
+                    });
                 });
             },
         );
@@ -239,13 +260,15 @@ pub(crate) mod tests {
             },
             || {
                 with_game(|game| {
-                    let before = game.entities.mobs.len();
-                    assert_eq!(spawn_pig(game), None);
-                    assert_eq!(
-                        game.entities.mobs.len(),
-                        before,
-                        "a stopped spawn adds no mob"
-                    );
+                    game.with_turn(|game, lp| {
+                        let before = lp.common.lv.bodies.mobs.iter().len();
+                        assert_eq!(spawn_pig(game, lp), None);
+                        assert_eq!(
+                            lp.common.lv.bodies.mobs.iter().len(),
+                            before,
+                            "a stopped spawn adds no mob"
+                        );
+                    });
                 });
             },
         );
@@ -257,14 +280,11 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn the_group_a_listener_leaves_is_what_finalization_reads() {
         with_game(|game| {
-            let alone = spawn_pig(game).unwrap();
-            let m = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == alone)
-                .unwrap();
-            assert!(!m.is_baby(), "a pack's first member is never a baby");
+            game.with_turn(|game, lp| {
+                let alone = spawn_pig(game, lp).unwrap();
+                let m = mob_body(lp, alone);
+                assert!(!m.is_baby(), "a pack's first member is never a baby");
+            });
         });
         let given = Arc::new(Mutex::new(Vec::new()));
         let heard = given.clone();
@@ -278,14 +298,11 @@ pub(crate) mod tests {
             },
             || {
                 with_game(|game| {
-                    let spawned = spawn_pig(game).unwrap();
-                    let m = game
-                        .entities
-                        .mobs
-                        .iter()
-                        .find(|m| m.core.id == spawned)
-                        .unwrap();
-                    assert!(m.is_baby());
+                    game.with_turn(|game, lp| {
+                        let spawned = spawn_pig(game, lp).unwrap();
+                        let m = mob_body(lp, spawned);
+                        assert!(m.is_baby());
+                    });
                 });
             },
         );
@@ -301,41 +318,58 @@ pub(crate) mod tests {
         mod_platform::testing::with_mods(installed().into(), || {
             sunrise_gameplay_common::game::api_values::install_parts(&installed()).unwrap();
             with_game(|game| {
-                let kind = game
-                    .res
-                    .mob_types()
-                    .get("minecraft:zombie")
-                    .unwrap()
-                    .clone();
-                let mut zombie = Mob::new(70, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
-                game.flush_unjoined_mob_parts(&mut zombie);
-                zombie.custom_name = Some("Lent".to_owned());
-                let goals = |m: &Mob| -> Vec<&'static str> {
-                    m.ai.goals.entries().map(|(_, name, _)| name).collect()
-                };
-                assert!(
-                    goals(&zombie).contains(&"Kept"),
-                    "the part attached its goal"
-                );
-                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut borrowed =
-                        game.borrowed_unspawned_mob_mut("minecraft:zombie", AT, Some(&mut zombie));
-                    let editor = mod_api::UnspawnedMobEditor::new(&mut borrowed);
-                    assert_eq!(editor.kind(), Ok(id("minecraft:zombie")));
-                    std::panic::resume_unwind(Box::new("unspawned mob fixture fault"));
-                }));
-                assert_eq!(
-                    panicked.unwrap_err().downcast_ref::<&str>(),
-                    Some(&"unspawned mob fixture fault")
-                );
-                assert_eq!(zombie.core.id, 70);
-                assert_eq!(zombie.custom_name.as_deref(), Some("Lent"));
-                let back = goals(&zombie);
-                assert!(
-                    back.contains(&"Kept"),
-                    "the mod goal keeps its goal: {back:?}"
-                );
-                assert!(!back.contains(&"ModGoal"), "no copied mod goal: {back:?}");
+                game.with_turn(|game, lp| {
+                    let kind = game
+                        .res
+                        .mob_types()
+                        .get("minecraft:zombie")
+                        .unwrap()
+                        .clone();
+                    let mut zombie = Mob::new(kind, 0.0);
+                    let mut synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&zombie, None);
+                    let mut base = sunrise_sim::store::base::EntityBase::new(
+                        mod_api::EntityId::new(70).unwrap(),
+                        zombie.kind.type_key,
+                        [0, 0, 0, 70],
+                        sunrise_core::geometry::Vec3::ZERO,
+                        sunrise_sim::store::base::DEFAULT_MAX_AIR,
+                    );
+                    game.flush_unjoined_mob_parts(lp, 70, &mut zombie);
+                    synced.set_custom_name(Some(sunrise_sim::store::synced::types::SlotComponent(
+                        sunrise_protocol::text::literal("Lent"),
+                    )));
+                    let goals = |m: &Mob| -> Vec<&'static str> {
+                        m.ai.goals.entries().map(|(_, name, _)| name).collect()
+                    };
+                    assert!(
+                        goals(&zombie).contains(&"Kept"),
+                        "the part attached its goal"
+                    );
+                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut borrowed = game.borrowed_unspawned_mob_mut(
+                            "minecraft:zombie",
+                            AT,
+                            Some((&mut zombie, &mut base, &mut synced)),
+                        );
+                        let editor = mod_api::UnspawnedMobEditor::new(&mut borrowed);
+                        assert_eq!(editor.kind(), Ok(id("minecraft:zombie")));
+                        std::panic::resume_unwind(Box::new("unspawned mob fixture fault"));
+                    }));
+                    assert_eq!(
+                        panicked.unwrap_err().downcast_ref::<&str>(),
+                        Some(&"unspawned mob fixture fault")
+                    );
+                    assert_eq!(
+                        synced.custom_name(),
+                        Some(&sunrise_protocol::text::literal("Lent"))
+                    );
+                    let back = goals(&zombie);
+                    assert!(
+                        back.contains(&"Kept"),
+                        "the mod goal keeps its goal: {back:?}"
+                    );
+                    assert!(!back.contains(&"ModGoal"), "no copied mod goal: {back:?}");
+                });
             });
             sunrise_gameplay_common::game::api_values::install_parts(&[]).unwrap();
         });
@@ -346,8 +380,10 @@ pub(crate) mod tests {
             },
             || {
                 with_game(|game| {
-                    let spawned = spawn_pig(game).unwrap();
-                    assert_eq!(game.tags_of(Target::Mob(spawned)), ["test:after_panic"]);
+                    game.with_turn(|game, lp| {
+                        let spawned = spawn_pig(game, lp).unwrap();
+                        assert_eq!(game.tags_of(lp, Target::Mob(spawned)), ["test:after_panic"]);
+                    });
                 });
             },
         );

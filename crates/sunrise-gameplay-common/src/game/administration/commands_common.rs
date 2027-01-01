@@ -3,6 +3,7 @@ pub use super::chat_common::PLAYER_NAME;
 pub use sunrise_command::CommandError;
 pub use sunrise_core::{
     geometry::Vec3,
+    mth::wrap_degrees_f32 as wrap_degrees,
     nbt::Tag,
     version::{BUILD_TIME, DATA_VERSION, STABLE, VANILLA_VERSION, VERSION_ID},
 };
@@ -10,9 +11,46 @@ pub use sunrise_game_data::text::{self, Style, Text};
 pub use sunrise_items::items::ItemStack;
 
 pub use sunrise_level::containers::BlockEntity;
+use sunrise_sim::store::family::Family;
 pub use sunrise_sim::{lan::guest::Guest, save};
 
 pub type R<T> = Result<T, CommandError>;
+
+type LevelStore =
+    sunrise_sim::store::entity_store::EntityStore<sunrise_sim::store::occupant::ServerOccupant>;
+
+/// The store key of the live entity wire id `id` names in `store`.
+pub fn entity_key_of(store: &LevelStore, id: u32) -> Option<sunrise_sim::store::key::EntityKey> {
+    store.by_id(mod_api::EntityId::new(id)?)?.entity_key()
+}
+
+/// The UUID of the live entity wire id `id` names in `store`.
+pub fn entity_uuid_of(store: &LevelStore, id: u32) -> Option<[i32; 4]> {
+    store.base(entity_key_of(store, id)?).map(|base| base.uuid)
+}
+
+/// The wire id of the live entity `key` names in `store`.
+pub fn entity_id_of(store: &LevelStore, key: sunrise_sim::store::key::EntityKey) -> Option<u32> {
+    store.base(key).map(|base| base.id.get())
+}
+
+/// The body wire id `id` holds in `column`; none when it is another family or not live.
+pub fn body_by_id<'a, T>(
+    store: &LevelStore,
+    column: &'a sunrise_sim::store::column::SlotColumn<T>,
+    id: u32,
+) -> Option<&'a T> {
+    column.get(entity_key_of(store, id)?)
+}
+
+/// Mutable form of [`body_by_id`].
+pub fn body_by_id_mut<'a, T>(
+    store: &LevelStore,
+    column: &'a mut sunrise_sim::store::column::SlotColumn<T>,
+    id: u32,
+) -> Option<&'a mut T> {
+    column.get_mut(entity_key_of(store, id)?)
+}
 
 /// An entity a selector found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -64,6 +102,8 @@ pub enum Target {
     Hook(u32),
     /// The fence knot a lead tie made, by entity id.
     Knot(u32),
+    /// A thrown, summoned or loaded eye of ender (`minecraft:eye_of_ender`), by entity id.
+    Eye(u32),
 }
 
 impl Target {
@@ -78,36 +118,51 @@ impl Target {
     }
 }
 
+macro_rules! target_family {
+    (
+        ()
+        $($field:ident: $body:ty => $family:ident, $target:ident, $name:literal, $flags:tt,)*
+    ) => {
+        impl Target {
+            /// The target of the entity `id` held in `family`'s column.
+            pub const fn from_family(family: Family, id: u32) -> Self {
+                match family {
+                    $(Family::$family => Self::$target(id),)*
+                }
+            }
+
+            /// The family a target's body lives in; none for a player, a guest or a dragon part.
+            pub const fn family(self) -> Option<Family> {
+                match self {
+                    $(Self::$target(_) => Some(Family::$family),)*
+                    Self::Player | Self::Guest(_) | Self::DragonPart(_) => None,
+                }
+            }
+
+            /// The entity id a target names; none for a player or a guest.
+            pub const fn entity_id(self) -> Option<u32> {
+                match self {
+                    $(Self::$target(id) => Some(id),)*
+                    Self::DragonPart(id) => Some(id),
+                    Self::Player | Self::Guest(_) => None,
+                }
+            }
+        }
+    };
+}
+
+crate::level_family_table!({ target_family }());
+
+impl Target {
+    /// The network id of a target that is no player: its entity id, none past what the wire carries.
+    pub fn non_player_entity_id(self) -> Option<i32> {
+        i32::try_from(self.entity_id()?).ok()
+    }
+}
+
 /// The entity id a summoned stack's root is known by.
 pub fn target_id(t: Target) -> Option<u32> {
-    match t {
-        Target::Mob(id)
-        | Target::Item(id)
-        | Target::Orb(id)
-        | Target::Projectile(id)
-        | Target::Stand(id)
-        | Target::Frame(id)
-        | Target::Painting(id)
-        | Target::Boat(id)
-        | Target::Cart(id)
-        | Target::Other(id)
-        | Target::Fangs(id)
-        | Target::Crystal(id)
-        | Target::Dragon(id)
-        | Target::DragonPart(id)
-        | Target::Tnt(id)
-        | Target::Cushion(id)
-        | Target::Falling(id)
-        | Target::Rocket(id)
-        | Target::Trident(id)
-        | Target::Spawner(id)
-        | Target::Cloud(id)
-        | Target::Bolt(id)
-        | Target::Hook(id)
-        | Target::Knot(id)
-        | Target::General(id) => Some(id),
-        Target::Player | Target::Guest(_) => None,
-    }
+    t.entity_id()
 }
 
 /// `Entity.setXRot`: wrap before clamping the pitch.
@@ -133,24 +188,19 @@ pub fn teleport_velocity(velocity: Vec3, relative: [bool; 3], fall_flying: bool)
 pub struct OtherEntity {
     /// Entity-owned registration metadata; content clones are detached.
     pub attachment_lifetime: sunrise_mod_runtime::attachments::AttachmentLifetime,
-    pub join: sunrise_sim::join_seq::JoinSeq,
     pub id: u32,
     pub kind: String,
     pub position: Vec3,
     pub yaw: f32,
     pub pitch: f32,
-    pub display: Option<std::sync::Arc<sunrise_sim::text_display_data::resident::DisplayState>>,
     /// A `minecraft:interaction` saved settings; None for every other kind.
     pub interaction: Option<super::interactions_common::InteractionState>,
     /// Only explicitly loaded leash knots own this BlockAttachedEntity check counter.
     pub knot_check: Option<u8>,
-    /// A summoned or loaded `minecraft:eye_of_ender`'s flight; None for every other kind.
-    pub eye: Option<super::end_state::SummonedEye>,
     /// What `entity_size` answered at its last size refresh (`EntityEvent.Size`).
     pub size_answer: Option<sunrise_sim::pose::SizeAnswer>,
 }
 
-sunrise_sim::impl_joined!(OtherEntity);
 sunrise_mod_runtime::impl_attachment_lifetime!(OtherEntity);
 
 impl OtherEntity {
@@ -182,8 +232,7 @@ impl OtherEntity {
     /// `Entity.getDimensions(pose)` of a display, a marker or an interaction this list holds,
     /// the kinds whose box follows their size here: an interaction's
     /// `EntityDimensions.scalable(width, height)`, none for a display or a marker. None for
-    /// every other kind the list keeps without simulating it (a leash knot, an eye of ender),
-    /// which isn't asked.
+    /// every other kind the list keeps without simulating it (a leash knot), which isn't asked.
     pub fn vanilla_dimensions(&self) -> Option<[f32; 3]> {
         if !matches!(
             self.kind.as_str(),
@@ -296,18 +345,6 @@ pub fn rotation_in((lo, hi): (Option<f64>, Option<f64>), angle: f32) -> bool {
     }
 }
 
-/// `Mth.wrapDegrees`.
-pub fn wrap_degrees(angle: f32) -> f32 {
-    let wrapped = angle % 360.0;
-    if wrapped >= 180.0 {
-        wrapped - 360.0
-    } else if wrapped < -180.0 {
-        wrapped + 360.0
-    } else {
-        wrapped
-    }
-}
-
 /// Format the clickable context line under a syntax error, if the error has one.
 pub fn format_syntax_failure_context(e: &CommandError, command: &str) -> Option<Text> {
     let window = e.context_window()?;
@@ -342,7 +379,8 @@ pub fn num(n: impl std::fmt::Display) -> Text {
 impl crate::game::CommonGame<'_> {
     /// `EntityType.getDimensions().eyeHeight()` from `entity-types.json`, cached once.
     pub fn type_eye_height(&self, ty: &str) -> f64 {
-        static EYE_HEIGHTS: std::sync::OnceLock<std::collections::HashMap<String, f64>> =
+        // LOOKUP
+        static EYE_HEIGHTS: std::sync::OnceLock<sunrise_core::fast_hash::FxHashMap<String, f64>> =
             std::sync::OnceLock::new();
         EYE_HEIGHTS
             .get_or_init(|| {
@@ -431,14 +469,14 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// The player's movement collides with the border as it is now (`CollisionGetter.borderCollision`).
-    pub fn player_border(&mut self) {
-        if let Some(p) = self.player.as_mut() {
-            p.border = Some(self.border.geometry().clone());
+    pub fn player_border(&mut self, lp: &mut crate::game::CommonTurn) {
+        if let Some(p) = lp.pl.player.as_mut() {
+            p.border = Some(lp.lv.border.geometry().clone());
         }
     }
 
-    pub fn data_block_name(&self, p: [i32; 3]) -> String {
-        let state = self.world.block(p[0], p[1], p[2]);
+    pub fn data_block_name(&self, lp: &crate::game::CommonTurn, p: [i32; 3]) -> String {
+        let state = lp.lv.world.block(p[0], p[1], p[2]);
         self.pack
             .assets
             .registry
@@ -714,24 +752,10 @@ impl crate::game::CommonGame<'_> {
 
     /// Decoded `CustomName` with `Entity.removeAction` applied, or `None` when
     /// absent or invalid under vanilla's `ComponentSerialization.CODEC`.
-    fn custom_name_of(&self, id: u32) -> Option<Text> {
-        let raw = self.persist_raw(id)?.get("CustomName")?;
+    fn custom_name_of(&self, lp: &crate::game::CommonTurn, id: u32) -> Option<Text> {
+        let raw = self.persist_raw(lp, id)?.get("CustomName")?;
         let decoded = sunrise_sim::entity_nbt::decode_custom_name_text(raw)?;
         Some(sunrise_game_data::scoreboard::remove_click_events(&decoded))
-    }
-
-    pub(in crate::game) fn bolt_plain_name(&self, id: u32) -> Text {
-        if let Some(name) = self
-            .entities
-            .bolts
-            .iter()
-            .find(|b| b.id == id)
-            .and_then(|b| b.custom_name.as_ref())
-            .and_then(sunrise_sim::entity_nbt::decode_custom_name_text)
-        {
-            return sunrise_game_data::scoreboard::remove_click_events(&name);
-        }
-        Text::translate("entity.minecraft.lightning_bolt", &[])
     }
 
     /// Shared `Entity.getDisplayName` decoration: `PlayerTeam.formatNameForTeam`
@@ -739,12 +763,18 @@ impl crate::game::CommonGame<'_> {
     /// of the type, UUID and name) and `withInsertion(getStringUUID())`.
     fn decorate_entity_display_name(
         &self,
+        lp: &crate::game::CommonTurn,
         id: u32,
         kind: &str,
         team: Option<&sunrise_game_data::scoreboard::Team>,
         name: Text,
     ) -> Text {
-        Self::decorate_entity_display_name_with_uuid(kind, self.persist.uuid_of(id), team, name)
+        Self::decorate_entity_display_name_with_uuid(
+            kind,
+            entity_uuid_of(&lp.lv.store, id),
+            team,
+            name,
+        )
     }
 }
 
@@ -757,57 +787,81 @@ pub trait CommandsCommonGameExt2<'__sg>: crate::game::SideGame<'__sg> {
         crate::game::side_ops::player::SideOps::side_command_guest(self.side_state(), conn)
     }
 
+    /// The guest `conn`'s row with its record's items and body.
+    fn command_guest_read<'l>(
+        &'l self,
+        lp: &'l crate::game::Turn<Self::TurnSide>,
+        conn: u32,
+    ) -> Option<sunrise_sim::lan::GuestRead<'l>>
+    where
+        '__sg: 'l,
+    {
+        crate::game::side_ops::player::SideOps::side_command_guest_view(self.side_state(), lp, conn)
+    }
+
+    /// `LightningBolt.getName`: its decoded `CustomName` without click actions, else the type name.
+    fn bolt_plain_name(&self, lp: &crate::game::Turn<Self::TurnSide>, id: u32) -> Text {
+        if let Some(name) = self
+            .side_entity_key_of_wire(lp, id)
+            .filter(|&key| lp.common.lv.bodies.bolts.contains(key))
+            .and_then(|key| self.side_entity_cold(lp, key))
+            .and_then(|cold| cold.custom_name())
+            .and_then(sunrise_sim::entity_nbt::decode_custom_name_text)
+        {
+            return sunrise_game_data::scoreboard::remove_click_events(&name);
+        }
+        Text::translate("entity.minecraft.lightning_bolt", &[])
+    }
+
     /// `Entity.getYRot` and `getXRot`: the entity's angles, not the direction its model faces.
-    fn target_rotation(&self, t: Target) -> [f32; 2] {
-        use crate::game::entity::{EntityProjection, with_common_entity_projection};
+    fn target_rotation(&self, lp: &crate::game::Turn<Self::TurnSide>, t: Target) -> [f32; 2] {
+        use crate::game::entity::{EntityProjection, ProjectedBody};
         use sunrise_sim::entity_nbt::loaded_rotation;
-        let saved_rotation = |id| self.persist.raw.get(&id).map_or([0.0; 2], loaded_rotation);
+        let bodies = &lp.common.lv.bodies;
+        let key = |id| self.side_entity_key_of_wire(lp, id);
+        let saved_rotation = |id| {
+            entity_key_of(&lp.common.lv.store, id)
+                .and_then(|key| lp.common.lv.store.raw(key))
+                .map_or([0.0; 2], loaded_rotation)
+        };
         match t {
-            Target::Player => [self.yaw, self.pitch],
+            Target::Player => [lp.common.pl.yaw, lp.common.pl.pitch],
             Target::Guest(conn) => self
-                .command_guest(conn)
-                .and_then(EntityProjection::projected_rotation)
+                .command_guest_read(lp, conn)
+                .and_then(|guest| guest.projected_rotation())
                 .unwrap_or([0.0; 2]),
-            Target::Painting(id) => self
-                .entities
-                .paintings
-                .iter()
-                .find(|a| a.id == id)
+            Target::Painting(id) => key(id)
+                .and_then(|key| bodies.paintings.get(key))
                 .map_or([0.0; 2], |a| {
                     [f32::from(a.facing) * 90.0, saved_rotation(id)[1]]
                 }),
-            Target::Fangs(id) => self
-                .entities
-                .fangs
-                .list
-                .iter()
-                .find(|f| f.id == id)
-                .map_or([0.0; 2], |f| [f.yaw, saved_rotation(id)[1]]),
+            Target::Fangs(id) => key(id)
+                .filter(|&key| bodies.fangs.contains(key))
+                .and_then(|key| self.side_entity_base(lp, key))
+                .map_or([0.0; 2], |base| [base.yaw, saved_rotation(id)[1]]),
             Target::Cloud(id) => saved_rotation(id),
-            Target::Cushion(id) => self
-                .entities
-                .cushions
-                .iter()
-                .find(|a| a.id == id)
+            Target::Cushion(id) => key(id)
+                .and_then(|key| bodies.cushions.get(key))
                 .map_or([0.0; 2], |a| [a.yaw, saved_rotation(id)[1]]),
             Target::Hook(id) => {
                 <Self::State as crate::game::side_ops::items::SideOps>::side_command_hook_rotation(
-                    self, id,
+                    lp, self, id,
                 )
                 .unwrap_or([0.0; 2])
             }
             Target::Other(id) => {
                 crate::game::side_ops::player::SideOps::side_other_entity_rotation(
                     self.side_state(),
+                    lp,
                     id,
                 )
                 .unwrap_or([0.0; 2])
             }
-            Target::General(id) => self
-                .entities
-                .general
-                .row(id)
-                .and_then(EntityProjection::projected_rotation)
+            Target::General(id) => key(id)
+                .and_then(|key| {
+                    let body = bodies.general.get(key)?;
+                    ProjectedBody::new(body, self.side_entity_base(lp, key)?).projected_rotation()
+                })
                 .or_else(|| {
                     crate::game::side_ops::mobs_rest::SideOps::side_remote_general_rotation(
                         self.side_state(),
@@ -817,54 +871,50 @@ pub trait CommandsCommonGameExt2<'__sg>: crate::game::SideGame<'__sg> {
                 .unwrap_or([0.0; 2]),
             // Dragon parts aren't admitted by UUID. Natural fence knots never turn.
             Target::DragonPart(_) | Target::Knot(_) => [0.0; 2],
-            other => with_common_entity_projection(self.common(), other, |entity| {
-                entity.projected_rotation()
-            })
-            .flatten()
-            .unwrap_or([0.0; 2]),
+            other => self
+                .side_entity_projection(lp, other, |entity| entity.projected_rotation())
+                .flatten()
+                .unwrap_or([0.0; 2]),
         }
     }
 
-    /// `ServerLevel.getEntity(UUID)`: any entity of the level in place, not
-    /// only mobs (displays, armor stands, items...). The map is keyed by id,
-    /// so a killed entity and a later summon of the same UUID can both be
-    /// in it; the one the level still holds is the entity.
-    fn target_with_uuid(&self, uuid: [i32; 4]) -> Option<Target> {
+    /// `ServerLevel.getEntity(UUID)`: any entity the level in place holds, not
+    /// only mobs (displays, armor stands, items...).
+    fn target_with_uuid(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        uuid: [i32; 4],
+    ) -> Option<Target> {
         if is_player_in_place(
             uuid,
-            crate::game::Side::lan_acting_uuid(self.side_state()),
+            crate::game::Side::actor_uuid(self.side_state()),
             self.level.player_uuid,
         ) {
             if crate::game::Side::native_command_filter(self.side_state()) {
-                return <Self::State as crate::game::side_ops::player::SideOps>::side_filtered_command_player_target(self, uuid);
+                return <Self::State as crate::game::side_ops::player::SideOps>::side_filtered_command_player_target(lp, self, uuid);
             }
             return Some(Target::Player);
         }
-        self.persist.uuids.iter().find_map(|(&id, found)| {
-            if *found != uuid {
-                return None;
-            }
-            self.level_entity(i32::try_from(id).ok()?)
-        })
+        let key = self.side_entity_key_by_uuid(lp, sunrise_sim::store::base::uuid_to_u128(uuid))?;
+        let id = self.side_entity_base(lp, key)?.id.get();
+        self.level_entity(lp, i32::try_from(id).ok()?)
     }
 
     /// `Level.getEntity`: the entity of the level in place with a network
     /// id, players aside.
-    fn level_entity(&self, id: i32) -> Option<Target> {
+    fn level_entity(&self, lp: &crate::game::Turn<Self::TurnSide>, id: i32) -> Option<Target> {
         let id = id as u32;
         match <Self::State as crate::game::side_ops::world::SideOps>::side_server_resident_entity(
-            self, id,
+            lp, self, id,
         ) {
-            sunrise_sim::join_seq::residency::table::EntityLookup::Found { location, value }
-                if location.owner.dimension == self.dim.key()
+            Some(resident)
+                if resident.dim == lp.common.lv.dim()
                     && !matches!(
-                        location.owner.kind,
-                        sunrise_sim::join_seq::residency::Kind::Player
-                            | sunrise_sim::join_seq::residency::Kind::Hook
-                            | sunrise_sim::join_seq::residency::Kind::DragonPart
+                        resident.target,
+                        Target::Player | Target::Guest(_) | Target::Hook(_) | Target::DragonPart(_)
                     ) =>
             {
-                Some(value)
+                Some(resident.target)
             }
             // A client's own copy of a row its server shows it.
             _ => crate::game::side_ops::mobs_rest::SideOps::side_remote_general_type_slot(
@@ -882,19 +932,22 @@ pub trait CommandsCommonGameExt2<'__sg>: crate::game::SideGame<'__sg> {
 
     /// The name of the player the game acts for: a guest's own while their
     /// command or action runs (`Player.getName`).
-    fn acting_player_name<'__loan>(&'__loan self) -> &'__loan str
+    fn acting_player_name<'__loan>(
+        &'__loan self,
+        _lp: &'__loan crate::game::Turn<Self::TurnSide>,
+    ) -> &'__loan str
     where
         '__sg: '__loan,
     {
-        crate::game::Side::lan_acting_name(self.side_state()).unwrap_or(PLAYER_NAME)
+        crate::game::Side::actor_name(self.side_state()).unwrap_or(PLAYER_NAME)
     }
 
     /// Entity.getDisplayName.
-    fn target_name(&self, t: Target) -> Text {
+    fn target_name(&self, lp: &crate::game::Turn<Self::TurnSide>, t: Target) -> Text {
         match t {
             Target::Player => {
-                let name = self.acting_player_name();
-                if let Some(uuid) = crate::game::Side::lan_acting_uuid(self.side_state()) {
+                let name = self.acting_player_name(lp);
+                if let Some(uuid) = crate::game::Side::actor_uuid(self.side_state()) {
                     return self.player_text(name, uuid);
                 }
                 match self.score.board.players_team(name) {
@@ -907,33 +960,40 @@ pub trait CommandsCommonGameExt2<'__sg>: crate::game::SideGame<'__sg> {
                 Some(g) => self.player_text(&g.name, g.uuid),
                 None => Text::empty(),
             },
-            Target::Mob(id) => self.mob_command_name(id),
-            other => self.entity_display_name(other),
+            Target::Mob(id) => self.mob_command_name(lp, id),
+            other => self.entity_display_name(lp, other),
         }
     }
 
     /// `PlayerList.getPlayers` but the player in place: the guests who
     /// joined the world.
-    fn command_players<'__loan>(&'__loan self) -> impl Iterator<Item = &'__loan Guest>
+    fn command_players<'__loan>(
+        &'__loan self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+    ) -> impl Iterator<Item = &'__loan Guest>
     where
         '__sg: '__loan,
     {
-        let acting = crate::game::Side::lan_acting(self.side_state());
+        let acting = crate::game::Side::actor_conn(self.side_state());
         crate::game::side_ops::lan::SideOps::side_command_players(self.side_state())
-            .filter(move |g| Some(g.conn) != acting && self.native_command_player_available(g))
+            .filter(move |g| Some(g.conn) != acting && self.native_command_player_available(lp, g))
     }
 
     /// Native console calls cannot reach an outer turn's displaced player.
     /// Ordinary command resolution is unchanged, including nested turns.
-    fn native_command_player_available(&self, guest: &Guest) -> bool {
+    fn native_command_player_available(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        guest: &Guest,
+    ) -> bool {
         !crate::game::Side::native_command_filter(self.side_state())
-            || self.entity(guest.entity_id as u32).is_some()
+            || self.entity(lp, guest.entity_id as u32).is_some()
     }
 
     /// `EntitySelector.findEntities` with a UUID: the player with it, else
     /// the entity.
-    fn target_by_uuid(&self, uuid: u128) -> Option<Target> {
-        let own = crate::game::Side::lan_acting_uuid(self.side_state()).or_else(|| {
+    fn target_by_uuid(&self, lp: &crate::game::Turn<Self::TurnSide>, uuid: u128) -> Option<Target> {
+        let own = crate::game::Side::actor_uuid(self.side_state()).or_else(|| {
             self.level.player_uuid.map(|[a, b, c, d]| {
                 (u128::from(a as u32) << 96)
                     | (u128::from(b as u32) << 64)
@@ -941,46 +1001,39 @@ pub trait CommandsCommonGameExt2<'__sg>: crate::game::SideGame<'__sg> {
                     | u128::from(d as u32)
             })
         });
-        if self.player.is_some() && own == Some(uuid) {
-            return (!crate::game::Side::lan_acting_fake(self.side_state()))
-                .then_some(Target::Player);
+        if lp.common.pl.player.is_some() && own == Some(uuid) {
+            return (!crate::game::Side::actor_fake(self.side_state())).then_some(Target::Player);
         }
-        if let Some(g) = self.command_players().find(|g| g.uuid == uuid) {
+        if let Some(g) = self.command_players(lp).find(|g| g.uuid == uuid) {
             return Some(Target::Guest(g.conn));
         }
         let words = [96, 64, 32, 0].map(|shift| (uuid >> shift) as u32 as i32);
-        self.target_with_uuid(words)
+        self.target_with_uuid(lp, words)
     }
 
-    fn target_type(&self, t: Target) -> String {
+    fn target_type(&self, lp: &crate::game::Turn<Self::TurnSide>, t: Target) -> String {
+        let bodies = &lp.common.lv.bodies;
+        let key = |id| self.side_entity_key_of_wire(lp, id);
         match t {
             Target::Player | Target::Guest(_) => "minecraft:player".into(),
-            Target::Mob(id) => self
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == id)
+            Target::Mob(id) => key(id)
+                .and_then(|key| bodies.mobs.get(key))
                 .map_or_else(String::new, |m| {
                     sunrise_command::args::normalize(&m.kind.id)
                 }),
             Target::Item(_) => "minecraft:item".into(),
             Target::Orb(_) => "minecraft:experience_orb".into(),
-            Target::Projectile(id) => self
-                .entities
-                .projectiles
-                .iter()
-                .find(|p| p.core.id == id)
+            Target::Projectile(id) => key(id)
+                .and_then(|key| bodies.projectiles.get(key))
                 .map_or_else(String::new, |p| p.entity_type().into()),
             Target::Stand(_) => "minecraft:armor_stand".into(),
             Target::General(id) => self
-                .general_kind(id)
+                .general_kind(lp, id)
                 .map_or_else(String::new, str::to_owned),
             Target::Frame(id) => {
-                if self
-                    .entities
-                    .item_frames
-                    .iter()
-                    .any(|f| f.id == id && f.glow)
+                if key(id)
+                    .and_then(|key| bodies.item_frames.get(key))
+                    .is_some_and(|f| f.glow)
                 {
                     "minecraft:glow_item_frame".into()
                 } else {
@@ -988,20 +1041,15 @@ pub trait CommandsCommonGameExt2<'__sg>: crate::game::SideGame<'__sg> {
                 }
             }
             Target::Painting(_) => "minecraft:painting".into(),
-            Target::Boat(id) => self
-                .entities
-                .boats
-                .iter()
-                .find(|b| b.core.id == id)
+            Target::Boat(id) => key(id)
+                .and_then(|key| bodies.boats.get(key))
                 .map_or_else(|| "minecraft:oak_boat".into(), |b| b.entity_type()),
-            Target::Cart(id) => self
-                .entities
-                .carts
-                .iter()
-                .find(|c| c.core.id == id)
+            Target::Cart(id) => key(id)
+                .and_then(|key| bodies.carts.get(key))
                 .map_or_else(|| "minecraft:minecart".into(), |c| c.kind.id().into()),
             Target::Other(id) => crate::game::side_ops::player::SideOps::side_other_entity_kind(
                 self.side_state(),
+                lp,
                 id,
             )
             .map_or_else(String::new, str::to_owned),
@@ -1019,30 +1067,33 @@ pub trait CommandsCommonGameExt2<'__sg>: crate::game::SideGame<'__sg> {
             Target::Bolt(_) => "minecraft:lightning_bolt".into(),
             Target::Hook(_) => "minecraft:fishing_bobber".into(),
             Target::Knot(_) => "minecraft:leash_knot".into(),
+            Target::Eye(_) => "minecraft:eye_of_ender".into(),
         }
     }
 
     /// `Entity.getName`: the decoded `CustomName` with click actions removed,
     /// else the entity's type name, free of team formatting, hover or insertion.
-    fn target_base_name(&self, t: Target) -> Text {
+    fn target_base_name(&self, lp: &crate::game::Turn<Self::TurnSide>, t: Target) -> Text {
+        let bodies = &lp.common.lv.bodies;
+        let key = |id| self.side_entity_key_of_wire(lp, id);
         match t {
-            Target::Player => Text::literal(self.acting_player_name()),
+            Target::Player => Text::literal(self.acting_player_name(lp)),
             Target::Guest(conn) => self
                 .command_guest(conn)
                 .map_or_else(Text::empty, |g| Text::literal(&g.name)),
-            Target::Mob(id) => self
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == id)
-                .map_or_else(|| Text::translate("entity.", &[]), |m| m.command_name()),
+            Target::Mob(id) => key(id)
+                .and_then(|key| Some((bodies.mobs.get(key)?, self.side_mob_synced(lp, key)?)))
+                .map_or_else(
+                    || Text::translate("entity.", &[]),
+                    |(m, synced)| m.command_name(synced),
+                ),
             // ItemEntity.getName: its CustomName, else the stack's item name
             // (`getItemName`: a mod item's Part, else the item's own `getName`).
             Target::Item(id) => {
-                if let Some(name) = self.custom_name_of(id) {
+                if let Some(name) = self.custom_name_of(&lp.common, id) {
                     return name;
                 }
-                match self.entities.dropped.iter().find(|i| i.core.id == id) {
+                match key(id).and_then(|key| bodies.items.get(key)) {
                     Some(item) => self.stack_item_name_text(&item.stack),
                     None => Text::literal(self.pack.names.display_item("")),
                 }
@@ -1050,73 +1101,79 @@ pub trait CommandsCommonGameExt2<'__sg>: crate::game::SideGame<'__sg> {
             // FallingBlockEntity.getTypeName: `entity.minecraft.falling_block_type`
             // with the block's name.
             Target::Falling(id) => {
-                let custom = self
-                    .entities
-                    .falling
-                    .iter()
-                    .find(|f| f.core.id == id)
+                let falling = key(id).and_then(|key| bodies.falling.get(key));
+                let custom = falling
                     .and_then(|f| f.saved.as_ref())
                     .and_then(|saved| saved.1.get("CustomName"))
-                    .or_else(|| self.persist_raw(id).and_then(|r| r.get("CustomName")))
+                    .or_else(|| {
+                        self.persist_raw(&lp.common, id)
+                            .and_then(|r| r.get("CustomName"))
+                    })
                     .and_then(sunrise_sim::entity_nbt::decode_custom_name_text)
                     .map(|text| sunrise_game_data::scoreboard::remove_click_events(&text));
                 if let Some(name) = custom {
                     return name;
                 }
-                let block = self
-                    .entities
-                    .falling
-                    .iter()
-                    .find(|f| f.core.id == id)
+                let block = falling
                     .map(|f| self.res.facts().get(f.state).name.replace(':', "."))
                     .unwrap_or_default();
                 let block = Text::translate(&format!("block.{block}"), &[]);
                 Text::translate("entity.minecraft.falling_block_type", &[block])
             }
-            Target::Bolt(id) => self.bolt_plain_name(id),
+            Target::Bolt(id) => self.bolt_plain_name(lp, id),
             // A general row keeps its name on the row, not in a saved compound.
             Target::General(id) => {
-                match self
-                    .entities
-                    .general
-                    .row(id)
+                match key(id)
+                    .and_then(|key| bodies.general.get(key))
                     .and_then(|row| row.custom_name.as_ref())
                 {
                     Some(name) => sunrise_game_data::scoreboard::remove_click_events(name),
                     None => Text::translate(
-                        &format!("entity.{}", self.target_type(t).replace(':', ".")),
+                        &format!("entity.{}", self.target_type(lp, t).replace(':', ".")),
                         &[],
                     ),
                 }
             }
             other => {
                 if let Some(name) = crate::game::commands_common::target_id(other)
-                    .and_then(|id| self.custom_name_of(id))
+                    .and_then(|id| self.custom_name_of(&lp.common, id))
                 {
                     return name;
                 }
-                let ty = self.target_type(other);
+                let ty = self.target_type(lp, other);
                 Text::translate(&format!("entity.{}", ty.replace(':', ".")), &[])
             }
         }
     }
 
     /// `Entity.getDisplayName` for the mob `id`.
-    fn mob_command_name(&self, id: u32) -> Text {
-        let Some(m) = self.entities.mobs.iter().find(|m| m.core.id == id) else {
+    fn mob_command_name(&self, lp: &crate::game::Turn<Self::TurnSide>, id: u32) -> Text {
+        let Some((m, base, synced)) = self.side_entity_key_of_wire(lp, id).and_then(|key| {
+            Some((
+                lp.common.lv.bodies.mobs.get(key)?,
+                self.side_entity_base(lp, key)?,
+                self.side_mob_synced(lp, key)?,
+            ))
+        }) else {
             return Text::translate("entity.", &[]);
         };
-        self.decorate_entity_display_name(id, &m.kind.id, self.mob_team_of(m), m.command_name())
+        self.decorate_entity_display_name(
+            &lp.common,
+            id,
+            &m.kind.id,
+            self.mob_team_of(lp, m, base),
+            m.command_name(synced),
+        )
     }
 
     /// `Entity.getDisplayName` for any non-player, non-mob target.
-    fn entity_display_name(&self, t: Target) -> Text {
-        let name = self.target_base_name(t);
+    fn entity_display_name(&self, lp: &crate::game::Turn<Self::TurnSide>, t: Target) -> Text {
+        let name = self.target_base_name(lp, t);
         let Some(id) = crate::game::commands_common::target_id(t) else {
             return name;
         };
-        let kind = self.target_type(t);
-        self.decorate_entity_display_name(id, &kind, self.entity_team(id), name)
+        let kind = self.target_type(lp, t);
+        self.decorate_entity_display_name(&lp.common, id, &kind, self.entity_team(lp, id), name)
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> CommandsCommonGameExt2<'__sg> for G {}
@@ -1130,3 +1187,74 @@ use crate::game::remote::general::GeneralGameExt1 as _;
 use crate::game::scoreboard_common::CommonGameExt1 as _;
 
 use crate::game::stack_names::StackNamesGameExt1 as _;
+
+use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;
+
+#[cfg(test)]
+mod target_family_tests {
+    use super::*;
+
+    const PAIRS: [(Family, Target); 25] = [
+        (Family::Mob, Target::Mob(7)),
+        (Family::Item, Target::Item(7)),
+        (Family::Orb, Target::Orb(7)),
+        (Family::Projectile, Target::Projectile(7)),
+        (Family::Trident, Target::Trident(7)),
+        (Family::Rocket, Target::Rocket(7)),
+        (Family::Tnt, Target::Tnt(7)),
+        (Family::Falling, Target::Falling(7)),
+        (Family::Boat, Target::Boat(7)),
+        (Family::Cart, Target::Cart(7)),
+        (Family::ArmorStand, Target::Stand(7)),
+        (Family::ItemFrame, Target::Frame(7)),
+        (Family::Painting, Target::Painting(7)),
+        (Family::Cushion, Target::Cushion(7)),
+        (Family::Knot, Target::Knot(7)),
+        (Family::EyeOfEnder, Target::Eye(7)),
+        (Family::Hook, Target::Hook(7)),
+        (Family::Bolt, Target::Bolt(7)),
+        (Family::Crystal, Target::Crystal(7)),
+        (Family::Fangs, Target::Fangs(7)),
+        (Family::OminousSpawner, Target::Spawner(7)),
+        (Family::Cloud, Target::Cloud(7)),
+        (Family::Dragon, Target::Dragon(7)),
+        (Family::Other, Target::Other(7)),
+        (Family::General, Target::General(7)),
+    ];
+
+    #[test]
+    fn every_family_maps_to_its_target_and_back() {
+        for (family, target) in PAIRS {
+            assert_eq!(Target::from_family(family, 7), target, "{family:?}");
+            assert_eq!(target.family(), Some(family), "{target:?}");
+            assert_eq!(target.entity_id(), Some(7), "{target:?}");
+            assert_eq!(target_id(target), Some(7), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn players_and_dragon_parts_have_no_family() {
+        assert_eq!(Target::Player.family(), None);
+        assert_eq!(Target::Guest(3).family(), None);
+        assert_eq!(Target::DragonPart(7).family(), None);
+    }
+
+    #[test]
+    fn non_player_entity_id_names_entities_the_wire_can_carry() {
+        for (_, target) in PAIRS {
+            assert_eq!(target.non_player_entity_id(), Some(7), "{target:?}");
+        }
+        assert_eq!(Target::DragonPart(7).non_player_entity_id(), Some(7));
+        assert_eq!(Target::Player.non_player_entity_id(), None);
+        assert_eq!(Target::Guest(3).non_player_entity_id(), None);
+        assert_eq!(Target::Mob(u32::MAX - 4096).non_player_entity_id(), None);
+        assert_eq!(
+            Target::Mob(i32::MAX as u32).non_player_entity_id(),
+            Some(i32::MAX)
+        );
+        assert_eq!(
+            Target::Mob(i32::MAX as u32 + 1).non_player_entity_id(),
+            None
+        );
+    }
+}

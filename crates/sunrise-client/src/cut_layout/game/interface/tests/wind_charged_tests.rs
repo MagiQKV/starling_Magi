@@ -51,16 +51,20 @@ pub(crate) fn with_game<R>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.options.dedicated = Some(Vec::new());
-    game.server.audio_capture_active = true;
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.world.health_rules.difficulty = Difficulty::Normal;
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.server.streaming.forced.insert((0, 0));
-    assert!(game.run_command("fill 0 63 0 15 63 15 stone"));
+    game.with_turn(|game, lp| {
+        game.options.dedicated = Some(Vec::new());
+        game.server.audio_capture_active = true;
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.level_data.health_rules.difficulty = Difficulty::Normal;
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        lp.lv.streaming.forced.insert((0, 0));
+        assert!(game.run_command(lp, "fill 0 63 0 15 63 15 stone"));
+    });
     Some(f(&mut game))
 }
 
@@ -74,9 +78,12 @@ pub(crate) fn heard(game: &sunrise_gameplay::game::ServerGame<'_>, sound: &str) 
 }
 
 /// An oak boat two blocks east of the burst's centre.
-pub(crate) fn boat(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> u32 {
+pub(crate) fn boat(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) -> u32 {
     match game
-        .summon_with_nbt("minecraft:oak_boat", [6.5, 64.0, 4.5], "{}")
+        .summon_with_nbt(lp, "minecraft:oak_boat", [6.5, 64.0, 4.5], "{}")
         .unwrap()
     {
         Some(Target::Boat(id)) => id,
@@ -84,15 +91,21 @@ pub(crate) fn boat(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> u32 {
     }
 }
 
-pub(crate) fn boat_speed(game: &sunrise_gameplay::game::ServerGame<'_>, id: u32) -> f64 {
-    let v = game
-        .entities
+pub(crate) fn boat_speed(
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) -> f64 {
+    let key = lp
+        .common
+        .lv
+        .bodies
         .boats
         .iter()
-        .find(|b| b.core.id == id)
-        .unwrap()
-        .core
-        .velocity;
+        .map(|(k, _)| k)
+        .find(|key| lp.common.lv.store.base(*key).unwrap().id.get() == id)
+        .unwrap();
+    let v = lp.common.lv.store.base(key).unwrap().velocity;
     (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
 }
 
@@ -101,21 +114,23 @@ pub(crate) fn boat_speed(game: &sunrise_gameplay::game::ServerGame<'_>, id: u32)
 /// after `LivingEntity.tickDeath`'s twenty ticks.
 pub(crate) fn a_wind_charged_zombie_dies(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     silent: bool,
 ) {
     let nbt = if silent { "{Silent:1b}" } else { "{}" };
-    game.summon_with_nbt("minecraft:zombie", [4.5, 64.0, 4.5], nbt)
+    game.summon_with_nbt(lp, "minecraft:zombie", [4.5, 64.0, 4.5], nbt)
         .unwrap()
         .expect("summoned zombie");
     assert!(
         game.run_command(
+            lp,
             "effect give @e[type=minecraft:zombie,limit=1] minecraft:wind_charged 600"
         ),
         "the effect went on the zombie"
     );
-    assert!(game.run_command("kill @e[type=minecraft:zombie,limit=1]"));
+    assert!(game.run_command(lp, "kill @e[type=minecraft:zombie,limit=1]"));
     for _ in 0..25 {
-        game.tick_creatures().unwrap();
+        game.tick_creatures(lp).unwrap();
     }
 }
 
@@ -128,7 +143,8 @@ pub(crate) fn a_wind_charged_zombie_dies(
 #[ignore = "daily"]
 fn a_mobs_burst_leaves_vehicles_alone_with_mob_griefing_off() {
     let Some(()) = with_game(|game| {
-        assert!(game.run_command("gamerule mob_griefing false"));
+        game.with_turn(|game, lp| {
+        assert!(game.run_command(lp, "gamerule mob_griefing false"));
         assert!(
             !game
                 .ui
@@ -137,22 +153,23 @@ fn a_mobs_burst_leaves_vehicles_alone_with_mob_griefing_off() {
         );
         // The rule change re-derives the difficulty from the game's
         // (`Game::sync_rules`), which no level.dat set here.
-        game.world.health_rules.difficulty = Difficulty::Normal;
+        game.level_data.health_rules.difficulty = Difficulty::Normal;
         // The block the burst's centre sits in is always one of the exploded
         // positions, so this door is one the blast reaches.
         assert!(game.run_command(
-            "setblock 4 64 4 oak_door[half=lower,facing=north,hinge=left,open=false,powered=false]"
+            lp, "setblock 4 64 4 oak_door[half=lower,facing=north,hinge=left,open=false,powered=false]"
         ));
-        let door = game.world.block(4, 64, 4);
-        let boat = boat(game);
-        a_wind_charged_zombie_dies(game, false);
-        assert_eq!(boat_speed(game, boat), 0.0, "the boat was left alone");
+        let door = lp.common.lv.world.block(4, 64, 4);
+        let boat = boat(game, lp);
+        a_wind_charged_zombie_dies(game, lp, false);
+        assert_eq!(boat_speed(game, lp, boat), 0.0, "the boat was left alone");
         assert_ne!(
-            game.world.block(4, 64, 4),
+            lp.common.lv.world.block(4, 64, 4),
             door,
             "a mob's burst still opens doors with mob griefing off"
         );
         assert_eq!(heard(game, BREEZE_BURST), 1);
+    });
     }) else {
         return;
     };

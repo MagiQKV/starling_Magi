@@ -15,6 +15,7 @@ impl crate::game::ClientGame<'_> {
     /// frame the tooltip shows, never for one the stack hides. Client-side.
     pub(in crate::game) fn native_render_tooltip_gather_components(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: &mod_api::ItemStack,
         screen_width: i32,
         screen_height: i32,
@@ -23,6 +24,7 @@ impl crate::game::ClientGame<'_> {
         cancel: &mut bool,
     ) {
         self.fire_render_tooltip_gather_components(
+            lp,
             stack,
             screen_width,
             screen_height,

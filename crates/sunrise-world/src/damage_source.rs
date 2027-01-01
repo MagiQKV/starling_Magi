@@ -39,8 +39,8 @@ pub struct Definition {
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     definitions: Vec<Definition>,
-    ids: BTreeMap<String, DamageTypeId>,
-    tags: BTreeMap<String, Vec<DamageTypeId>>,
+    ids: BTreeMap<String, DamageTypeId>,       // LOOKUP
+    tags: BTreeMap<String, Vec<DamageTypeId>>, // LOOKUP
 }
 fn string(v: &Value) -> io::Result<&str> {
     v.as_str()
@@ -54,7 +54,7 @@ impl Catalog {
             return Err(invalid("damage catalog data version mismatch"));
         }
         let mut definitions = Vec::new();
-        let mut ids = BTreeMap::new();
+        let mut ids = BTreeMap::new(); // LOOKUP
         for d in v["types"]
             .as_array()
             .ok_or_else(|| invalid("missing damage definitions"))?
@@ -133,7 +133,7 @@ impl Catalog {
         })
     }
     pub fn tags(&self) -> impl Iterator<Item = &str> {
-        self.tags.keys().map(String::as_str)
+        self.tags.keys().map(String::as_str) // ORDER-FREE: sorted keys
     }
     pub fn in_tag(&self, id: DamageTypeId, tag: &str) -> bool {
         self.tags.get(tag).is_some_and(|v| v.contains(&id))

@@ -7,6 +7,9 @@ pub struct PowerSampler {
     pub exponent: Arc<dyn DensitySampler>,
 }
 impl DensitySampler for PowerSampler {
+    fn vertical_slice_inputs(&self) -> Option<(i32, Vec<&Arc<dyn DensitySampler>>)> {
+        Some((1, vec![&self.base, &self.exponent]))
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,

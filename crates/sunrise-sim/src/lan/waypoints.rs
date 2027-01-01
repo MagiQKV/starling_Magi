@@ -58,8 +58,12 @@ pub struct Icon {
 impl Icon {
     /// `WaypointStyleAssets.DEFAULT`.
     pub fn default_style() -> sunrise_core::identifier::Identifier {
-        sunrise_core::identifier::Identifier::parse("minecraft:default")
-            .expect("a valid identifier literal")
+        static DEFAULT: std::sync::LazyLock<sunrise_core::identifier::Identifier> =
+            std::sync::LazyLock::new(|| {
+                sunrise_core::identifier::Identifier::parse("minecraft:default")
+                    .expect("a valid identifier literal")
+            });
+        DEFAULT.clone()
     }
 }
 
@@ -98,6 +102,27 @@ pub struct Player {
 }
 
 impl Player {
+    /// Copies fields from `source`, reusing any allocated team-name buffer.
+    pub fn copy_from(&mut self, source: &Player) {
+        self.uuid = source.uuid;
+        self.conn = source.conn;
+        self.position = source.position;
+        self.spectator = source.spectator;
+        self.transmit_range = source.transmit_range;
+        self.transmitting = source.transmitting;
+        self.receive_range = source.receive_range;
+        self.first_tick = source.first_tick;
+        self.view_distance = source.view_distance;
+        match (&mut self.team, &source.team) {
+            (Some((dst_name, dst_color)), Some((src_name, src_color))) => {
+                dst_name.clone_from(src_name);
+                *dst_color = *src_color;
+            }
+            (dst, src) => dst.clone_from(src),
+        }
+        self.icon.style = source.icon.style.clone();
+        self.icon.color = source.icon.color;
+    }
     fn block(&self) -> [i32; 3] {
         self.position.map(|v| v.floor() as i32)
     }
@@ -196,9 +221,18 @@ pub struct Waypoints {
     enabled: Option<bool>,
 }
 
+/// Reusable lookup maps and buffers for [`Waypoints::tick_level_into`].
+#[derive(Default)]
+pub struct TickScratch {
+    players: HashMap<u128, usize>,
+    view: HashMap<u128, ([i32; 2], i32)>,
+    gone: Vec<u128>,
+}
+
 /// What every row reads this tick: the players, read only.
 struct Shared<'a> {
-    players: HashMap<u128, &'a Player>,
+    players: &'a [Player],
+    player_index: &'a HashMap<u128, usize>,
     /// The connections of the players in other levels: one who just left this level is
     /// still told of the waypoints it loses (`removePlayer` disconnects them).
     away: &'a [(u128, u32)],
@@ -215,7 +249,10 @@ struct Receiving<'r> {
     out: &'r mut Vec<(u32, C)>,
 }
 
-impl Shared<'_> {
+impl<'a> Shared<'a> {
+    fn player(&self, uuid: u128) -> Option<&'a Player> {
+        self.player_index.get(&uuid).map(|&i| &self.players[i])
+    }
     fn send(
         &self,
         out: &mut Vec<(u32, C)>,
@@ -225,17 +262,12 @@ impl Shared<'_> {
         icon: &Icon,
         target: WaypointTarget,
     ) {
-        let Some(conn) = self
-            .players
-            .get(&receiver)
-            .and_then(|p| p.conn)
-            .or_else(|| {
-                self.away
-                    .iter()
-                    .find(|(uuid, _)| *uuid == receiver)
-                    .map(|&(_, conn)| conn)
-            })
-        else {
+        let Some(conn) = self.player(receiver).and_then(|p| p.conn).or_else(|| {
+            self.away
+                .iter()
+                .find(|(uuid, _)| *uuid == receiver)
+                .map(|&(_, conn)| conn)
+        }) else {
             return;
         };
         out.push((conn, waypoint(source, operation, icon, target)));
@@ -297,7 +329,7 @@ impl Shared<'_> {
     }
     /// The source and the receiver, if both are in the level this tick.
     fn pair(&self, source: u128, receiver: u128) -> Option<(&Player, &Player)> {
-        Some((*self.players.get(&source)?, *self.players.get(&receiver)?))
+        Some((self.player(source)?, self.player(receiver)?))
     }
     /// `LivingEntity.makeWaypointConnectionWith`.
     fn make(&self, view: View, (s, r): (&Player, &Player)) -> Option<Connection> {
@@ -438,13 +470,13 @@ fn waypoint(source: u128, operation: i32, icon: &Icon, target: WaypointTarget) -
 /// One tick's players, the receivers' views, and the packets for their connections.
 struct Tick<'a> {
     s: Shared<'a>,
-    view: HashMap<u128, ([i32; 2], i32)>,
-    out: Vec<(u32, C)>,
+    view: &'a mut HashMap<u128, ([i32; 2], i32)>,
+    out: &'a mut Vec<(u32, C)>,
 }
 
 impl Tick<'_> {
     fn disconnect(&mut self, receiver: u128, source: u128) {
-        self.s.disconnect(&mut self.out, receiver, source);
+        self.s.disconnect(self.out, receiver, source);
     }
 }
 
@@ -471,7 +503,7 @@ impl Waypoints {
             receiver,
             view: t.view.get(&receiver).copied(),
             row: self.connections.entry(receiver).or_default(),
-            out: &mut t.out,
+            out: t.out,
         };
         f(&t.s, &mut to);
     }
@@ -490,7 +522,8 @@ impl Waypoints {
         if !self.waypoints.contains(&source) {
             self.waypoints.push(source);
         }
-        for receiver in self.players.clone() {
+        for k in 0..self.players.len() {
+            let receiver = self.players[k];
             self.create_connection(t, receiver, source);
         }
     }
@@ -506,7 +539,8 @@ impl Waypoints {
     }
     /// `untrackWaypoint`.
     fn untrack(&mut self, t: &mut Tick, source: u128) {
-        for receiver in self.players.clone() {
+        for k in 0..self.players.len() {
+            let receiver = self.players[k];
             if self.take(receiver, source).is_some() {
                 t.disconnect(receiver, source);
             }
@@ -518,7 +552,8 @@ impl Waypoints {
         if !self.players.contains(&player) {
             self.players.push(player);
         }
-        for source in self.waypoints.clone() {
+        for k in 0..self.waypoints.len() {
+            let source = self.waypoints[k];
             self.create_connection(t, player, source);
         }
         if transmitting {
@@ -547,7 +582,8 @@ impl Waypoints {
     }
     /// `breakAllConnections`.
     fn break_all(&mut self, t: &mut Tick) {
-        for receiver in self.players.clone() {
+        for k in 0..self.players.len() {
+            let receiver = self.players[k];
             for source in self
                 .connections
                 .remove(&receiver)
@@ -574,28 +610,34 @@ impl Waypoints {
             return Vec::new();
         };
         memo.transmitting = transmitting;
+        let mut player_index = HashMap::default();
+        for (i, p) in players.iter().enumerate() {
+            player_index.insert(p.uuid, i);
+        }
+        let mut view = HashMap::default();
+        for p in players {
+            if let Some(memo) = self.memo.get(&p.uuid) {
+                view.insert(p.uuid, (memo.view_center, p.view_distance));
+            }
+        }
+        let mut out = Vec::new();
         let mut t = Tick {
             s: Shared {
-                players: players.iter().map(|p| (p.uuid, p)).collect(),
+                players,
+                player_index: &player_index,
                 away: &[],
                 fresh: &[],
                 enabled: locator_bar,
             },
-            view: players
-                .iter()
-                .filter_map(|p| {
-                    let memo = self.memo.get(&p.uuid)?;
-                    Some((p.uuid, (memo.view_center, p.view_distance)))
-                })
-                .collect(),
-            out: Vec::new(),
+            view: &mut view,
+            out: &mut out,
         };
         if transmitting {
             self.track(&mut t, source);
         } else {
             self.untrack(&mut t, source);
         }
-        t.out
+        out
     }
 
     /// One tick: players who left, joined, moved, hid or changed team, and the
@@ -624,10 +666,42 @@ impl Waypoints {
         respawned: &[u128],
         locator_bar: bool,
     ) -> Vec<(u32, C)> {
-        self.tick_with(players, away, respawned, locator_bar, MOVES_BY_RECEIVER)
+        let mut scratch = TickScratch::default();
+        let mut out = Vec::new();
+        self.tick_level_into(
+            players,
+            away,
+            respawned,
+            locator_bar,
+            &mut scratch,
+            &mut out,
+        );
+        out
+    }
+
+    /// [`Self::tick_level`] reusing `scratch` and appending packets to `out`.
+    pub fn tick_level_into(
+        &mut self,
+        players: &[Player],
+        away: &[(u128, u32)],
+        respawned: &[u128],
+        locator_bar: bool,
+        scratch: &mut TickScratch,
+        out: &mut Vec<(u32, C)>,
+    ) {
+        self.tick_with_into(
+            players,
+            away,
+            respawned,
+            locator_bar,
+            MOVES_BY_RECEIVER,
+            scratch,
+            out,
+        );
     }
 
     /// [`Self::tick_level`], the moves worked out by receiver from `by_receiver` players on.
+    #[cfg(test)]
     fn tick_with(
         &mut self,
         players: &[Player],
@@ -636,32 +710,64 @@ impl Waypoints {
         locator_bar: bool,
         by_receiver: usize,
     ) -> Vec<(u32, C)> {
+        let mut scratch = TickScratch::default();
+        let mut out = Vec::new();
+        self.tick_with_into(
+            players,
+            away,
+            respawned,
+            locator_bar,
+            by_receiver,
+            &mut scratch,
+            &mut out,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tick_with_into(
+        &mut self,
+        players: &[Player],
+        away: &[(u128, u32)],
+        respawned: &[u128],
+        locator_bar: bool,
+        by_receiver: usize,
+        scratch: &mut TickScratch,
+        out: &mut Vec<(u32, C)>,
+    ) {
+        scratch.players.clear();
+        for (i, p) in players.iter().enumerate() {
+            scratch.players.insert(p.uuid, i);
+        }
+        scratch.view.clear();
+        scratch.gone.clear();
         let mut t = Tick {
             s: Shared {
-                players: players.iter().map(|p| (p.uuid, p)).collect(),
+                players,
+                player_index: &scratch.players,
                 away,
                 fresh: respawned,
                 enabled: locator_bar,
             },
-            view: HashMap::default(),
-            out: Vec::new(),
+            view: &mut scratch.view,
+            out,
         };
         // Vanilla reads the rule when it connects; changing it breaks or remakes
         // every connection (MinecraftServer.onGameRuleChanged).
         let was = self.enabled.replace(locator_bar);
         for (uuid, memo) in &self.memo {
-            if let Some(p) = t.s.players.get(uuid) {
+            if let Some(p) = t.s.player(*uuid) {
                 t.view.insert(*uuid, (memo.view_center, p.view_distance));
             }
         }
         // Players who left, and the ServerPlayer a respawn replaced.
-        let gone: Vec<u128> = self
-            .players
-            .iter()
-            .copied()
-            .filter(|uuid| !t.s.players.contains_key(uuid) || respawned.contains(uuid))
-            .collect();
-        for uuid in gone {
+        scratch.gone.extend(
+            self.players
+                .iter()
+                .copied()
+                .filter(|uuid| !t.s.player_index.contains_key(uuid) || respawned.contains(uuid)),
+        );
+        for &uuid in &scratch.gone {
             self.remove_player(&mut t, uuid);
             self.memo.remove(&uuid);
         }
@@ -693,7 +799,8 @@ impl Waypoints {
             }
         }
         if was == Some(false) && locator_bar {
-            for player in self.players.clone() {
+            for k in 0..self.players.len() {
+                let player = self.players[k];
                 self.update_player(&mut t, player);
             }
         }
@@ -705,7 +812,7 @@ impl Waypoints {
             })
         {
             self.moves_by_receiver(&mut t, players);
-            return t.out;
+            return;
         }
         for p in players {
             let memo = &self.memo[&p.uuid];
@@ -743,7 +850,8 @@ impl Waypoints {
             // ServerScoreboard: a team joined, left or recoloured remakes the connections.
             if p.team != self.memo[&p.uuid].team {
                 self.memo.get_mut(&p.uuid).unwrap().team = p.team.clone();
-                for receiver in self.players.clone() {
+                for k in 0..self.players.len() {
+                    let receiver = self.players[k];
                     self.create_connection(&mut t, receiver, p.uuid);
                 }
             }
@@ -755,10 +863,9 @@ impl Waypoints {
                 self.track(&mut t, p.uuid);
             }
         }
-        t.out
     }
 
-    /// The moves loop of [`Self::tick_with`] when nobody hid, showed or changed team, row by
+    /// The moves loop of [`Self::tick_with_into`] when nobody hid, showed or changed team, row by
     /// row: a move changes the connections to the player who moved (in every receiver's row)
     /// and that player's own row, and a row reads only itself, its receiver's view and the
     /// players. So each receiver meets the moves in the loop's order on its own, on several
@@ -1142,5 +1249,208 @@ mod tests {
         assert_eq!(team_rgb("red"), Some(0xFF5555));
         assert_eq!(team_rgb("black"), Some(0xFF30_3030_u32 as i32));
         assert_eq!(team_rgb("reset"), None);
+    }
+
+    fn encode_stream(out: &[(u32, C)]) -> Vec<(u32, Vec<u8>)> {
+        out.iter().map(|(c, p)| (*c, p.encode())).collect()
+    }
+
+    fn expected_packet(
+        conn: u32,
+        source: u128,
+        operation: i32,
+        target: WaypointTarget,
+    ) -> (u32, Vec<u8>) {
+        (
+            conn,
+            C::TrackedWaypoint(TrackedWaypoint {
+                operation,
+                id: WaypointId::Uuid(source),
+                style: sunrise_core::identifier::Identifier::parse("minecraft:default").unwrap(),
+                color: None,
+                target,
+            })
+            .encode(),
+        )
+    }
+
+    #[test]
+    fn tick_level_into_matches_tick_level_and_allocates_nothing_steady_state() {
+        let mut reused = Waypoints::default();
+        let mut scratch = TickScratch::default();
+        let mut out = Vec::with_capacity(16);
+
+        let a = player(1, 10, [0.5, 64.0, 0.5]);
+        let mut b = player(2, 20, [4.5, 64.0, 0.5]);
+        let mut c = player(3, 30, [10.5, 64.0, 0.5]);
+
+        // Join A and B: B receives A, then A receives B.
+        out.clear();
+        reused.tick_level_into(
+            &[a.clone(), b.clone()],
+            &[],
+            &[],
+            true,
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(
+            encode_stream(&out),
+            vec![
+                expected_packet(
+                    20,
+                    1,
+                    waypoint_operation::TRACK,
+                    WaypointTarget::Block([0, 64, 0])
+                ),
+                expected_packet(
+                    10,
+                    2,
+                    waypoint_operation::TRACK,
+                    WaypointTarget::Block([4, 64, 0])
+                ),
+            ]
+        );
+
+        // Join C: C receives A and B in order, then A and B receive C.
+        out.clear();
+        reused.tick_level_into(
+            &[a.clone(), b.clone(), c.clone()],
+            &[],
+            &[],
+            true,
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(
+            encode_stream(&out),
+            vec![
+                expected_packet(
+                    30,
+                    1,
+                    waypoint_operation::TRACK,
+                    WaypointTarget::Block([0, 64, 0])
+                ),
+                expected_packet(
+                    30,
+                    2,
+                    waypoint_operation::TRACK,
+                    WaypointTarget::Block([4, 64, 0])
+                ),
+                expected_packet(
+                    10,
+                    3,
+                    waypoint_operation::TRACK,
+                    WaypointTarget::Block([10, 64, 0])
+                ),
+                expected_packet(
+                    20,
+                    3,
+                    waypoint_operation::TRACK,
+                    WaypointTarget::Block([10, 64, 0])
+                ),
+            ]
+        );
+
+        // Duplicate UUID preserves last-entry-wins semantics (first entry would break and emit TRACK [9,64,0]).
+        let mut b_first = b.clone();
+        b_first.position = [9.5, 64.0, 0.5];
+        let mut b_last = b.clone();
+        b_last.position = [5.5, 64.0, 0.5];
+        let dup_slice = [a.clone(), b_first, b_last.clone(), c.clone()];
+        out.clear();
+        reused.tick_level_into(&dup_slice, &[], &[], true, &mut scratch, &mut out);
+        assert_eq!(
+            encode_stream(&out),
+            vec![
+                expected_packet(
+                    10,
+                    2,
+                    waypoint_operation::UPDATE,
+                    WaypointTarget::Block([5, 64, 0])
+                ),
+                expected_packet(
+                    30,
+                    2,
+                    waypoint_operation::UPDATE,
+                    WaypointTarget::Block([5, 64, 0])
+                ),
+            ]
+        );
+        b = b_last;
+
+        // Warmed steady-state move tick emits exact UPDATE packets with zero allocations.
+        b.position = [6.5, 64.0, 0.5];
+        let steady_warm = [a.clone(), b.clone(), c.clone()];
+        out.clear();
+        reused.tick_level_into(&steady_warm, &[], &[], true, &mut scratch, &mut out);
+        assert_eq!(
+            encode_stream(&out),
+            vec![
+                expected_packet(
+                    10,
+                    2,
+                    waypoint_operation::UPDATE,
+                    WaypointTarget::Block([6, 64, 0])
+                ),
+                expected_packet(
+                    30,
+                    2,
+                    waypoint_operation::UPDATE,
+                    WaypointTarget::Block([6, 64, 0])
+                ),
+            ]
+        );
+
+        b.position = [7.5, 64.0, 0.5];
+        let steady = [a.clone(), b.clone(), c.clone()];
+        out.clear();
+        let ((), counts) = sunrise_threads::allocation_probe::measure(|| {
+            reused.tick_level_into(&steady, &[], &[], true, &mut scratch, &mut out);
+        });
+        assert_eq!(
+            encode_stream(&out),
+            vec![
+                expected_packet(
+                    10,
+                    2,
+                    waypoint_operation::UPDATE,
+                    WaypointTarget::Block([7, 64, 0])
+                ),
+                expected_packet(
+                    30,
+                    2,
+                    waypoint_operation::UPDATE,
+                    WaypointTarget::Block([7, 64, 0])
+                ),
+            ]
+        );
+        assert_eq!(
+            counts.calls, 0,
+            "steady-state tick_level_into allocated: {counts:?}"
+        );
+
+        // Leave with away connection for B and respawn for C emit exact untracks then C tracking A.
+        c.position = [11.5, 64.0, 0.5];
+        let after_leave = [a.clone(), c.clone()];
+        out.clear();
+        reused.tick_level_into(&after_leave, &[(2, 20)], &[3], true, &mut scratch, &mut out);
+        assert_eq!(
+            encode_stream(&out),
+            vec![
+                expected_packet(20, 1, waypoint_operation::UNTRACK, WaypointTarget::Empty),
+                expected_packet(20, 3, waypoint_operation::UNTRACK, WaypointTarget::Empty),
+                expected_packet(10, 2, waypoint_operation::UNTRACK, WaypointTarget::Empty),
+                expected_packet(30, 2, waypoint_operation::UNTRACK, WaypointTarget::Empty),
+                expected_packet(30, 1, waypoint_operation::UNTRACK, WaypointTarget::Empty),
+                expected_packet(10, 3, waypoint_operation::UNTRACK, WaypointTarget::Empty),
+                expected_packet(
+                    30,
+                    1,
+                    waypoint_operation::TRACK,
+                    WaypointTarget::Block([0, 64, 0])
+                ),
+            ]
+        );
     }
 }

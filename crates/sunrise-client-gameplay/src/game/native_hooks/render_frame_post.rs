@@ -5,10 +5,11 @@ impl crate::game::ClientGame<'_> {
     /// (`RenderFrameEvent.Post`).
     pub(in crate::game) fn native_render_frame_post(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         elapsed: Duration,
         world_partial_tick: f32,
         partial_tick: f32,
     ) {
-        self.fire_render_frame_post(elapsed, world_partial_tick, partial_tick);
+        self.fire_render_frame_post(lp, elapsed, world_partial_tick, partial_tick);
     }
 }

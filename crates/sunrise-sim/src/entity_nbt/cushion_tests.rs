@@ -1,6 +1,16 @@
 use super::*;
 use crate::entities::Cushion;
 
+fn entity(position: Vec3) -> EntityBase {
+    EntityBase::new(
+        mod_api::EntityId::new(1).unwrap(),
+        mod_api::__private::entity_types::PIG,
+        [1, 2, 3, 4],
+        position,
+        crate::store::base::DEFAULT_MAX_AIR,
+    )
+}
+
 #[test]
 fn flags_take_any_number_and_fall_back_when_absent() {
     let tag = Tag::compound([
@@ -21,11 +31,9 @@ fn flags_take_any_number_and_fall_back_when_absent() {
 
 #[test]
 fn cushion_save_preserves_color_anchor_rotation_and_unknown_data() {
+    let at = Vec3::new(-1.5, 64.5, 3.5);
     let cushion = Cushion {
         attachment_lifetime: Default::default(),
-        join: Default::default(),
-        id: 7,
-        position: Vec3::new(-1.5, 64.5, 3.5),
         pos: [-2, 64, 3],
         yaw: 270.0,
         color: 14,
@@ -33,16 +41,15 @@ fn cushion_save_preserves_color_anchor_rotation_and_unknown_data() {
         custom_name: None,
     };
     let raw = Tag::compound([("CustomName", string("Seat"))]);
-    let tag = cushion_to_nbt(&cushion, [1, 2, 3, 4], Some(&raw));
+    let tag = cushion_to_nbt(&cushion, &entity(at), Some(&raw));
     assert_eq!(text(tag.get("CustomName")).as_deref(), Some("Seat"));
-    let loaded = cushion_from_nbt(&tag, 8).unwrap();
-    assert_eq!(loaded.id, 8);
-    assert_eq!(loaded.position, cushion.position);
+    let loaded = cushion_from_nbt(&tag).unwrap();
+    assert_eq!(position(&tag), Some(at));
     assert_eq!(loaded.pos, cushion.pos);
     assert_eq!(loaded.yaw, cushion.yaw);
     assert_eq!(loaded.color_name(), "red");
     assert_eq!(loaded.check_interval, 0);
-    assert_eq!(loaded.bounds(), cushion.bounds());
+    assert_eq!(loaded.bounds_at(at), cushion.bounds_at(at));
 }
 
 #[test]
@@ -66,20 +73,18 @@ fn cushion_saves_the_motion_and_pitch_it_was_loaded_with() {
     ]);
     let cushion = Cushion {
         attachment_lifetime: Default::default(),
-        join: Default::default(),
-        id: 7,
-        position: Vec3::new(0.5, 64.0, 0.5),
         pos: [0, 64, 0],
         yaw: 45.0,
         color: 0,
         check_interval: 0,
         custom_name: None,
     };
-    let saved = cushion_to_nbt(&cushion, [1, 2, 3, 4], Some(&raw));
+    let base = entity(Vec3::new(0.5, 64.0, 0.5));
+    let saved = cushion_to_nbt(&cushion, &base, Some(&raw));
     assert_eq!(motion(&saved), Vec3::new(0.5, 0.0, -0.25));
     assert_eq!(rotation(&saved), [45.0, 10.0]);
     // A cushion placed in play has no loaded data: zeros.
-    let placed = cushion_to_nbt(&cushion, [1, 2, 3, 4], None);
+    let placed = cushion_to_nbt(&cushion, &base, None);
     assert_eq!(motion(&placed), Vec3::ZERO);
     assert_eq!(rotation(&placed), [45.0, 0.0]);
 }

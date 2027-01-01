@@ -41,28 +41,43 @@ impl ConsoleOutput {
 impl ServerGame<'_> {
     /// `console_line` for each line logged since the last server tick, while
     /// an enabled mod listens; the lines its listeners log are not kept.
-    pub(in crate::game::server_side) fn native_console_lines(&mut self) {
+    pub(in crate::game::server_side) fn native_console_lines(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         let listened = mod_api::__private::enabled_listened(mod_api::HookId::ConsoleLine);
-        self.dispatch_console_lines(logging::take_tapped(listened));
+        self.dispatch_console_lines(lp, logging::take_tapped(listened));
     }
 
-    pub fn dispatch_console_lines(&mut self, lines: Vec<logging::TappedLine>) {
+    pub fn dispatch_console_lines(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        lines: Vec<logging::TappedLine>,
+    ) {
         for line in lines {
             let level = line.level.as_str();
             logging::untapped(|| {
-                self.native_console_line(level, &line.thread, &line.message, line.dropped);
+                self.native_console_line(lp, level, &line.thread, &line.message, line.dropped);
             });
         }
     }
 
     /// `Commands::run_command`: run as the console with no source output.
-    pub fn native_run_command(&mut self, line: &str) -> bool {
-        self.run_console_command(line, None).success
+    pub fn native_run_command(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        line: &str,
+    ) -> bool {
+        self.run_console_command(lp, line, None).success
     }
 
     /// `Commands::run_command_with_output`: collect the console source's output as plain text.
-    pub fn native_run_command_with_output(&mut self, line: &str) -> CommandResult {
-        self.run_console_command(line, Some(Output::Plain))
+    pub fn native_run_command_with_output(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        line: &str,
+    ) -> CommandResult {
+        self.run_console_command(lp, line, Some(Output::Plain))
     }
 
     /// Run at owner permission from the world spawn level (`MinecraftServer.createCommandSourceStack`).
@@ -70,6 +85,7 @@ impl ServerGame<'_> {
     /// result callbacks and output untouched.
     pub(in crate::game) fn run_console_command(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         line: &str,
         output: Option<Output>,
     ) -> CommandResult {
@@ -77,8 +93,9 @@ impl ServerGame<'_> {
             return CommandResult::default();
         }
         let line = if output.is_some() {
-            let line = line.trim();
+            let line = line.trim(); // java-string: Sunrise console command line, not vanilla text
             let line = line.strip_prefix('/').unwrap_or(line);
+            // java-string: Sunrise console command line, not vanilla text
             if line.trim().is_empty() {
                 return CommandResult::default();
             }
@@ -100,15 +117,24 @@ impl ServerGame<'_> {
         let outer_exec = std::mem::take(&mut self.server.exec.0);
         let outer_results = self.server.cmds.0.results.take();
         let outer_chat = self.server.chat_capture.take();
-        let success = self.as_console_in_spawn_level(|g| {
-            let source = Source {
-                silent,
-                native_output: Some(sink),
-                ..g.server_source()
-            };
-            g.server.command_source = Some(source);
-            g.run_command(line)
-        });
+        let success = self
+            .as_console_in_spawn_level(lp, |g, lp| {
+                let base = g
+                    .server
+                    .command_source
+                    .clone()
+                    .unwrap_or_else(|| g.server_source_in(lp, lp.common.lv.dim()));
+                let source = Source {
+                    silent,
+                    native_output: Some(sink),
+                    ..base
+                };
+                g.with_command_source(source, |g| g.run_command(lp, line))
+            })
+            .unwrap_or_else(|why| {
+                log::warn!("console line refused: {why}");
+                false
+            });
         self.server.chat_capture = outer_chat;
         self.server.exec.0 = outer_exec;
         self.server.cmds.0.results = outer_results;
@@ -129,6 +155,7 @@ impl ServerGame<'_> {
     /// Deliver to the command source rather than the ambient player chat capture or log.
     pub(in crate::game) fn send_command_output(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         kind: fn(mod_api::Text) -> CommandFeedback,
         text: Text,
     ) {
@@ -141,6 +168,6 @@ impl ServerGame<'_> {
             output.send(kind, &text);
             return;
         }
-        self.server_system_message(text);
+        self.server_system_message(lp, text);
     }
 }

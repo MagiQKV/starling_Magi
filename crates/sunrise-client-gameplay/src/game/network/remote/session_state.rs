@@ -6,6 +6,7 @@ use std::{
 };
 use sunrise_client_lib::net::Session;
 use sunrise_core::geometry::Vec3;
+use sunrise_gameplay_common::game::side_ops::modapi_hooks::UsePrediction;
 use sunrise_items::items::ItemStack;
 use sunrise_level::{
     chunk::Chunk,
@@ -21,17 +22,14 @@ use sunrise_protocol::{
     text::Language,
 };
 use sunrise_server_files::profiles::ServicesKeySet;
-use sunrise_sim::{first_person_sim::Hand, join_seq::JoinSeq, mobs::MobType};
-use sunrise_world::stepped_interpolation::SteppedInterpolation;
+use sunrise_sim::{first_person_sim::Hand, mobs::MobType};
 use {
     crate::game::client_side::raw_backlog::Received,
     crate::game::client_side::remote_chunks::ChunkDecoder,
     crate::game::client_side::remote_chunks::ChunkFormat,
     crate::game::client_side::remote_chunks::RemoteLight, sunrise_gameplay_common::game::Dim,
-    sunrise_gameplay_common::game::Hit, sunrise_gameplay_common::game::remote::Lerp,
+    sunrise_gameplay_common::game::Hit,
     sunrise_gameplay_common::game::remote::chat_received::QueuedChat,
-    sunrise_gameplay_common::game::remote::minecarts::CartLerp,
-    sunrise_gameplay_common::game::remote::passengers::PassengerSeat,
 };
 
 /// Streaming needs a generator; a server world never generates.
@@ -47,88 +45,6 @@ impl ChunkGenerator for NoTerrain {
     }
 }
 
-/// A server entity the client tracks (position as last sent).
-pub struct Tracked {
-    pub kind: String,
-    pub position: [f64; 3],
-    pub previous: [f64; 3],
-    pub yaw: f32,
-    pub pitch: f32,
-    pub previous_yaw: f32,
-    pub previous_pitch: f32,
-    /// `Entity.getPositionCodec`'s base: the position the server last
-    /// reported (AddEntity, MoveEntity, EntityPositionSync), which a move
-    /// packet's delta counts from. A TeleportEntity moves the entity but not
-    /// this base, so the server's next delta still lands where it means.
-    pub codec_base: [f64; 3],
-    /// Shared flag 0, not the saved remaining fire ticks.
-    pub on_fire: bool,
-    pub mod_fire_immune: bool,
-    pub silent: bool,
-    /// Retained for an item before its stack arrives and creates its body.
-    pub no_gravity: bool,
-    /// Inherited saved fields, including for bodies that don't model them themselves.
-    pub air_supply: Option<i32>,
-    pub custom_name: Option<sunrise_core::nbt::Tag>,
-    pub custom_name_visible: bool,
-    pub ticks_frozen: i32,
-    /// `Entity.vehicle`: the entity it rides (`SetPassengers`), whatever either one's type.
-    pub vehicle: Option<u32>,
-    /// `Entity.tickCount` of this client's copy: the ticks the client level gave it since the
-    /// server added it (`Entity.commonTick`), counted in `tick_remote_entities`.
-    pub tick_count: i32,
-    /// What `entity_size` answered at this copy's last size refresh, with the synced pose it
-    /// was asked for, unless the copy is a mob, which keeps its own (`Mob::size_answer`).
-    pub size_answer: Option<sunrise_sim::pose::SizeAnswer>,
-}
-
-impl Tracked {
-    pub fn new(kind: String, position: [f64; 3], yaw: f32, pitch: f32) -> Self {
-        Self {
-            kind,
-            position,
-            previous: position,
-            yaw,
-            pitch,
-            previous_yaw: yaw,
-            previous_pitch: pitch,
-            codec_base: position,
-            on_fire: false,
-            mod_fire_immune: false,
-            silent: false,
-            no_gravity: false,
-            air_supply: None,
-            custom_name: None,
-            custom_name_visible: false,
-            ticks_frozen: 0,
-            vehicle: None,
-            tick_count: 0,
-            size_answer: None,
-        }
-    }
-}
-
-/// An item has joined the client level, but has no stack to draw yet.
-pub(in crate::game) struct PendingItem {
-    pub(in crate::game) join: JoinSeq,
-    pub(in crate::game) position: [f64; 3],
-    pub(in crate::game) velocity: Vec3,
-}
-
-/// `Entity.startRiding` / `removePassenger` for a `SetPassengers` packet: the
-/// listed entities ride `vehicle`, the ones that rode it and are no longer
-/// listed got off. Every tracked entity counts, whatever its type, so a
-/// server's item display or marker on a player hides that player's name tag
-/// as vanilla's `isVehicle` does (#5666).
-pub fn seat_passengers(entities: &mut HashMap<i32, Tracked>, vehicle: u32, passengers: &[i32]) {
-    for (id, t) in entities.iter_mut() {
-        if passengers.contains(id) {
-            t.vehicle = Some(vehicle);
-        } else if t.vehicle == Some(vehicle) {
-            t.vehicle = None;
-        }
-    }
-}
 /// `Minecraft.services()` trust keys, fetched once per connection off the game thread.
 pub enum ServicesKeys {
     Pending,
@@ -199,6 +115,23 @@ pub enum RemoteDimensionEntry {
     DeathRespawn,
 }
 
+impl Remote {
+    /// The client level's tag generation, rebound on each tag sync; `None` until one passes its damage row check.
+    pub fn tag_generation(&self) -> Option<&Arc<sunrise_game_data::tags::TagGeneration>> {
+        self.tag_generation.as_ref()
+    }
+
+    /// Swaps the synced registries and the state resolved from them together; returns the registries it replaced.
+    pub(in crate::game) fn replace_synced_registries(
+        &mut self,
+        registries: Arc<Dynamic>,
+    ) -> Arc<Dynamic> {
+        let previous = std::mem::replace(&mut self.registries, registries);
+        self.refresh_fire_damage();
+        previous
+    }
+}
+
 pub struct ConstructingClientLevel {
     pub handle: mod_api::LevelRef,
     pub world: sunrise_level::world::World,
@@ -242,6 +175,10 @@ pub struct Remote {
     /// The block, item and fluid tags of `registries` by name, as native mods read them
     /// (`install_remote_tags`).
     pub tags: Option<sunrise_items::items::Items>,
+    /// The tag generation bound from the synced registries and tags, mods or none; replaced only by a candidate that passed its damage row check.
+    pub(in crate::game) tag_generation: Option<Arc<sunrise_game_data::tags::TagGeneration>>,
+    /// True once configuration published registries, tag generation and mod tables atomically.
+    pub(in crate::game) configured_tags_published: bool,
     /// The game's enchantments and the server's that it lacks (a data
     /// pack's), from their synced data; `None` when the server has none.
     pub enchantments: Option<Arc<sunrise_items::enchant::Enchantments>>,
@@ -333,8 +270,6 @@ pub struct Remote {
     pub(in crate::game) was_shared_flags: u8,
     pub(in crate::game) was_living_flags: u8,
     pub(in crate::game) last_recorded_pose: Option<sunrise_sim::pose::Pose>,
-    /// Live `LocalPlayer.abilities`, mutated in arrival order by `CHANGE_GAME_MODE` and `PlayerAbilities`.
-    pub(in crate::game) abilities: sunrise_sim::lan::abilities::PlayerAbilities,
     /// The old player's motion, from a Respawn with KEEP_ENTITY_DATA
     /// (`handleRespawn`: `newPlayer.setDeltaMovement(oldPlayer.getDeltaMovement())`),
     /// for the player made at the next teleport: a portal's teleport adds to it.
@@ -376,6 +311,10 @@ pub struct Remote {
     /// sequence its block updates only replace the remembered state; then the block
     /// takes it.
     pub(in crate::game) predictions: HashMap<[i32; 3], Prediction>,
+    /// The use this client is predicting now, if one is open.
+    pub(in crate::game) use_prediction: Option<UsePrediction>,
+    /// The uses whose held request a mod dropped; the next input turn settles them.
+    pub(in crate::game) abandoned_uses: Vec<i32>,
     /// The entities the level held when its `LocalPlayer` was added
     /// (`ClientLevel.addEntity` on login or respawn): `ClientLevel.tickEntities`
     /// ticks in the order entities were added, so these tick before the
@@ -405,7 +344,6 @@ pub struct Remote {
     /// A mod menu's extra data, kept for the `OpenScreen` of its window that
     /// follows (`sunrise:menu_extra`).
     pub(in crate::game) menu_extra: Option<sunrise_protocol::menu_extra::Message>,
-    pub entities: HashMap<i32, Tracked>,
     /// Synced entity attributes keyed by entity id and attribute id.
     pub(in crate::game) synced_attributes:
         HashMap<i32, HashMap<sunrise_world::attributes::entity::AttributeId, f64>>,
@@ -414,31 +352,11 @@ pub struct Remote {
     pub(in crate::game) tick_rain: Vec<bool>,
     pub(in crate::game) tick_standings: Vec<Option<String>>,
     pub(in crate::game) tick_water_fx: Vec<sunrise_sim::mobs::MobEvent>,
-    /// Complete network riding graph, including invisible plugin seat entities.
-    pub passenger_vehicles: HashMap<u32, PassengerSeat>,
-    pub(in crate::game) lerps: HashMap<i32, Lerp>,
     /// A native mod's general rows the server shows the window (`general.rs`).
     pub general: general::RemoteGenerals,
-    /// The minecarts the server moves with `ClientboundMoveMinecartPacket`
-    /// (`NewMinecartBehavior`), which have no interpolation handler.
-    pub(in crate::game) cart_lerps: HashMap<i32, CartLerp>,
-    /// Living entities' `SteppedInterpolationHandler`s.
-    pub(in crate::game) stepped: HashMap<i32, SteppedInterpolation>,
-    /// `LivingEntity.lerpHeadTo`: the head yaw and the ticks left to reach it.
-    pub(in crate::game) head_lerps: HashMap<i32, (f32, u32)>,
-    /// The happy ghast the player just got off, until the server's teleport
-    /// puts the player on top of it (`place_ghast_under`).
-    pub ghast_dismount: Option<u32>,
-    /// Whether the player is the first passenger of its vehicle, the one
-    /// `getControllingPassenger` names.
-    pub first_passenger: bool,
     /// `Entity.tickCount` of the local player: its ticks in the client level since the player
     /// was made (Login or Respawn, then the server's first teleport).
     pub(in crate::game) own_tick_count: i32,
-    /// The player's place in its vehicle's `getPassengers`.
-    pub(in crate::game) passenger_index: usize,
-    /// Item entities waiting for their item data: where they are and their motion.
-    pub(in crate::game) pending_items: HashMap<i32, PendingItem>,
     pub health: (f32, i32, f32),
     /// `LocalPlayer.flashOnSetHealth`: set by the first health the server
     /// sends; from then on a drop starts the hurt animation.
@@ -449,9 +367,6 @@ pub struct Remote {
     pub chat_received: u64,
     /// Starling's own state of the connection (remote/starling.rs).
     pub(in crate::game) starling: super::starling::State,
-    /// Starling: Entity.DATA_CUSTOM_NAME and DATA_CUSTOM_NAME_VISIBLE as the server set them, by
-    /// entity (holograms are armor stands with a visible name).
-    pub(in crate::game) names: HashMap<i32, (Option<sunrise_client::text::Text>, bool)>,
     /// `ChatListener.delayedMessageQueue`: player chat held back by Chat
     /// Delay, with the signature a deletion names it by and what the
     /// narrator says once it shows.
@@ -780,34 +695,35 @@ impl crate::game::ClientGame<'_> {
     /// server id `id` that an attack reaches `Player.attack`'s sweep check on,
     /// and whether it is living. A painting or item frame is not: on this
     /// client `skipAttackInteraction` hurts it and stops the attack there.
-    pub fn remote_attacked_object(&self, id: i32) -> Option<(String, bool)> {
-        let id = id as u32;
-        if let Some(b) = self.common.entities.boats.iter().find(|b| b.core.id == id) {
+    pub fn remote_attacked_object(
+        &self,
+        lp: &crate::game::ClientTurn,
+        id: i32,
+    ) -> Option<(String, bool)> {
+        let key = self.client.replicas.key_by_wire_i32(id)?;
+        let bodies = &lp.common.lv.bodies;
+        if let Some(b) = bodies.boats.get(key) {
             return Some((b.entity_type(), false));
         }
-        if let Some(c) = self.common.entities.carts.iter().find(|c| c.core.id == id) {
+        if let Some(c) = bodies.carts.get(key) {
             return Some((c.kind.id().to_owned(), false));
         }
-        if self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .any(|a| a.core.id == id)
-        {
+        if bodies.armor_stands.contains(key) {
             return Some(("minecraft:armor_stand".to_owned(), true));
         }
-        self.common
-            .entities
+        bodies
             .crystals
-            .iter()
-            .any(|c| c.id == id)
+            .contains(key)
             .then(|| ("minecraft:end_crystal".to_owned(), false))
     }
 
     /// An attribute's value on this client's player, if its map has the attribute.
-    pub(in crate::game) fn own_attribute(&mut self, id: &str) -> Option<f64> {
-        let p = self.common.player.as_mut()?;
+    pub(in crate::game) fn own_attribute(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: &str,
+    ) -> Option<f64> {
+        let p = lp.common.pl.player.as_mut()?;
         let key = p.attributes.key(id)?;
         p.attributes.lookup(Some(&key))?;
         p.attributes
@@ -817,25 +733,21 @@ impl crate::game::ClientGame<'_> {
 
     /// Connected or connecting with no player yet: `ConnectScreen`, then
     /// `LevelLoadingScreen`, over the panorama with its blur.
-    pub fn remote_loading(&self) -> bool {
+    pub fn remote_loading(&self, lp: &crate::game::ClientTurn) -> bool {
         use sunrise_client_render::level_loading::Reason;
         self.client.remote.as_ref().is_some_and(|r| {
             if r.level_load.is_active() {
                 // The portal screens have no panorama, so no blur.
                 r.level_load.reason == Reason::Other
             } else {
-                self.common.player.is_none()
+                lp.common.pl.player.is_none()
             }
         })
     }
 
     /// Shared flag 0 (`Entity.isOnFire`), separate from any local fire countdown.
     pub fn tracked_entity_on_fire(&self, id: u32) -> bool {
-        self.client
-            .remote
-            .as_ref()
-            .and_then(|remote| remote.entity_on_fire(id as i32))
-            .unwrap_or(false)
+        self.client.remote.is_some() && self.client.entity_on_fire(id as i32).unwrap_or(false)
     }
 
     /// Shared flag 6 of an entity on a server's client (`None` without a server).

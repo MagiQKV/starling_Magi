@@ -1,0 +1,2 @@
+ids = ["handle:BlockEntityRef::set_ticking"]
+why = "A machine that goes idle needs vanilla's LevelChunk.removeBlockEntityTicker and updateBlockEntityTicker to stop and restart its block entity's ticker at runtime, without changing the block entity, saving anything or sending a packet (#7555)."

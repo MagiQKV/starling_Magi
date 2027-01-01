@@ -40,11 +40,15 @@ pub(crate) fn with_game(test: impl FnOnce(&mut sunrise_gameplay::game::ServerGam
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    });
     test(&mut game);
 }
 
@@ -55,18 +59,21 @@ pub(crate) fn with_game(test: impl FnOnce(&mut sunrise_gameplay::game::ServerGam
 #[ignore = "daily"]
 fn a_summoned_orb_keeps_the_position_it_was_asked_for() {
     with_game(|game| {
-        assert!(game.run_command("setblock 4 100 4 stone"));
-        // Its box (0.5 tall) reaches into the stone's top 0.2, which is what
-        // makes the constructor's unstuck search move it in the first place.
-        let prev = game.server.chat_capture.replace(Vec::new());
-        let ok = game.run_command("summon minecraft:experience_orb 4.5 100.8 4.5");
-        let lines = std::mem::replace(&mut game.server.chat_capture, prev).unwrap_or_default();
-        assert!(ok, "{lines:?}");
-        let orb = game.entities.orbs.last().expect("an orb");
-        assert_eq!(orb.core.position, Vec3::new(4.5, 100.8, 4.5));
-        assert_eq!(orb.core.velocity, Vec3::ZERO);
-        assert_eq!(orb.points(), 0);
-        assert_eq!(orb.count, 1);
+        game.with_turn(|game, lp| {
+            assert!(game.run_command(lp, "setblock 4 100 4 stone"));
+            // Its box (0.5 tall) reaches into the stone's top 0.2, which is what
+            // makes the constructor's unstuck search move it in the first place.
+            let prev = game.server.chat_capture.replace(Vec::new());
+            let ok = game.run_command(lp, "summon minecraft:experience_orb 4.5 100.8 4.5");
+            let lines = std::mem::replace(&mut game.server.chat_capture, prev).unwrap_or_default();
+            assert!(ok, "{lines:?}");
+            let (orb_key, orb) = lp.common.lv.bodies.orbs.iter().last().expect("an orb");
+            let base = lp.common.lv.store.base(orb_key).expect("an orb base");
+            assert_eq!(base.position(), Vec3::new(4.5, 100.8, 4.5));
+            assert_eq!(base.velocity, Vec3::ZERO);
+            assert_eq!(orb.points(), 0);
+            assert_eq!(orb.count, 1);
+        });
     });
 }
 

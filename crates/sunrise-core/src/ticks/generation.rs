@@ -8,7 +8,7 @@ use crate::position::BlockPos;
 #[derive(Clone, Debug, Default)]
 pub struct ProtoChunkTicks {
     ticks: Vec<SavedTick>,
-    positions: FxHashSet<(TickTypeId, BlockPos)>,
+    positions: FxHashSet<(TickTypeId, BlockPos)>, // LOOKUP
 }
 impl ProtoChunkTicks {
     pub fn from_saved(ticks: impl IntoIterator<Item = SavedTick>) -> Self {

@@ -1,8 +1,8 @@
 // Included in villager_brain.rs to retain its private sensor scope.
 /// `VillagerHostilesSensor.ACCEPTABLE_DISTANCE_FROM_HOSTILES`.
 /// `VillagerHostilesSensor`, its distances from `neoforge:acceptable_villager_distances`.
-fn sense_hostiles(m: &mut Mob, w: &MobWorld) {
-    let hostile = find_closest(m, w, |m, who| {
+fn sense_hostiles(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
+    let hostile = find_closest(m, base, w, |m, who| {
         let (entity_type, position) = match who {
             Who::Mob(id) => {
                 let Some(seen) = w.seen(id) else { return false };
@@ -17,7 +17,9 @@ fn sense_hostiles(m: &mut Mob, w: &MobWorld) {
         };
         w.mob_maps
             .villager_distance(entity_type)
-            .is_some_and(|distance| m.distance_sqr(position) <= f64::from(distance * distance))
+            .is_some_and(|distance| {
+                m.distance_sqr(base, position) <= f64::from(distance * distance)
+            })
     });
     mem(m).nearest_hostile.set_opt(hostile);
 }
@@ -35,7 +37,8 @@ mod mob_map_tests {
         let mut villager_kind = crate::mobs::sensor_scan_tests::kind();
         Arc::make_mut(&mut villager_kind).id = "minecraft:villager".into();
         Arc::make_mut(&mut villager_kind).species = Species::Villager;
-        let mut observer = Mob::new(1, villager_kind, Vec3::new(0.0, 1.0, 0.0), 0.0);
+        let mut observer =
+            crate::mobs::TestMob::new(1, villager_kind, Vec3::new(0.0, 1.0, 0.0), 0.0);
         let mut zombie_kind = crate::mobs::sensor_scan_tests::kind();
         Arc::make_mut(&mut zombie_kind).id = "minecraft:zombie".into();
         Arc::make_mut(&mut zombie_kind).species = Species::Zombie;
@@ -43,8 +46,16 @@ mod mob_map_tests {
         Arc::make_mut(&mut custom_kind).id = "test:wraith".into();
         let items = crate::items::Items::empty();
         let seen = [
-            Mob::new(2, custom_kind, Vec3::new(12.0, 1.0, 0.0), 0.0).seen(None, &items),
-            Mob::new(3, zombie_kind, Vec3::new(4.0, 1.0, 0.0), 0.0).seen(None, &items),
+            crate::mobs::TestMob::new(2, custom_kind, Vec3::new(12.0, 1.0, 0.0), 0.0).seen(
+                &crate::mobs::EmptyRides,
+                None,
+                &items,
+            ),
+            crate::mobs::TestMob::new(3, zombie_kind, Vec3::new(4.0, 1.0, 0.0), 0.0).seen(
+                &crate::mobs::EmptyRides,
+                None,
+                &items,
+            ),
         ];
         let mut first = NeoForgeMobMaps::default();
         first.set_distances(BTreeMap::from([("test:wraith".into(), 20.0)]));
@@ -76,16 +87,22 @@ mod mob_map_tests {
                         list: vec![Who::Mob(3), Who::Mob(2)],
                         cache: vec![(Who::Mob(3), true), (Who::Mob(2), true)],
                     });
-                    sense_hostiles(&mut observer, &view);
+                    sense_hostiles(&mut observer.mob, &observer.base, &view);
                     assert_eq!(mem(&mut observer).nearest_hostile.get().copied(), expected);
                 }
             },
         ));
         for (distance, bounded_expected) in [(7.0, Some(Who::Mob(2))), (9.0, None)] {
             let candidates = [
-                Mob::new(2, seen[0].kind.clone(), Vec3::new(distance, 1.0, 0.0), 0.0)
-                    .seen(None, &items),
-                Mob::new(3, seen[1].kind.clone(), Vec3::new(9.0, 1.0, 0.0), 0.0).seen(None, &items),
+                crate::mobs::TestMob::new(
+                    2,
+                    seen[0].kind.clone(),
+                    Vec3::new(distance, 1.0, 0.0),
+                    0.0,
+                )
+                .seen(&crate::mobs::EmptyRides, None, &items),
+                crate::mobs::TestMob::new(3, seen[1].kind.clone(), Vec3::new(9.0, 1.0, 0.0), 0.0)
+                    .seen(&crate::mobs::EmptyRides, None, &items),
             ];
             assert!(crate::mobs::world::with_resource_test_world(
                 std::path::Path::new(&root),
@@ -106,7 +123,7 @@ mod mob_map_tests {
                             list: vec![Who::Mob(3), Who::Mob(2)],
                             cache: vec![(Who::Mob(3), true), (Who::Mob(2), true)],
                         });
-                        sense_hostiles(&mut observer, &view);
+                        sense_hostiles(&mut observer.mob, &observer.base, &view);
                         assert_eq!(
                             mem(&mut observer).nearest_hostile.get().copied(),
                             expected,

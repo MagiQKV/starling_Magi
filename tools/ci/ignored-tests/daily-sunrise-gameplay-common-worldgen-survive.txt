@@ -1,0 +1,2 @@
+sunrise-gameplay-common game::native_worldgen_survive::tests::reload::every_feature_of_a_decoration_reads_one_generation_while_the_server_reloads lib daily resources
+sunrise-gameplay-common game::native_worldgen_survive::tests::reload::unbound_and_retired_sessions_trigger_no_survival_parts lib daily resources

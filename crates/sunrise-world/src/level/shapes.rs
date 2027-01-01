@@ -351,9 +351,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     self.schedule_tick(pos, block, 1);
                     sup!()
                 } else {
-                    let connect = b.is_block(nstate, block)
+                    let mut connect = b.is_block(nstate, block)
                         || b.is_block(nstate, n.chorus_flower)
                         || (dir == Direction::Down && b.in_set(nstate, &t.supports_chorus_plant));
+                    // NeoForge passes the neighbour's state with the block below it as the soil.
+                    if dir == Direction::Down
+                        && let Some(sustains) =
+                            self.soil_answer(state, pos, nstate, below(npos), Direction::Up)
+                    {
+                        connect = sustains;
+                    }
                     table.set_bool(state, self.direction_prop(dir), connect)
                 }
             }

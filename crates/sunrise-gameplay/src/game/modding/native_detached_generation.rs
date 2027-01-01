@@ -8,8 +8,8 @@
 use crate::game::ServerGame;
 use mod_api::__private::DetachedGeneratorBackend;
 use mod_api::{
-    ChunkSnapshot, DetachedChunkGenerator, DimensionKey, GenerationError, GenerationStage,
-    LevelRef, TerrainColumn,
+    ChunkSnapshot, DetachedChunkGenerator, GenerationError, GenerationStage, LevelRef,
+    TerrainColumn,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -21,6 +21,7 @@ use sunrise_level::assets::Properties;
 use sunrise_level::biome::Biomes;
 use sunrise_level::chunk::LevelShape;
 use sunrise_level::chunk_streamer::chunk_pos_is_valid;
+use sunrise_level::fast_hash::FxHashMap;
 use sunrise_level::light::LightTables;
 use sunrise_sim::vanillagen::VanillaTerrain;
 use sunrise_world::worldgen::generator::GeneratorWorker;
@@ -31,15 +32,6 @@ fn max_pooled_workers() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(1).clamp(1, 255))
         .unwrap_or(1)
-}
-
-fn dim_of(key: DimensionKey) -> Dim {
-    match key {
-        DimensionKey::OVERWORLD => Dim::Overworld,
-        DimensionKey::NETHER => Dim::Nether,
-        DimensionKey::END => Dim::End,
-        other => Dim::Extra(other),
-    }
 }
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -56,7 +48,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// Dropping `ServerGame` closes every remaining entry and releases its pooled `GeneratorWorker`s.
 #[derive(Default)]
 pub(in crate::game) struct DetachedGenerators(
-    std::cell::RefCell<std::collections::HashMap<Dim, Arc<DetachedGeneratorState>>>,
+    std::cell::RefCell<FxHashMap<Dim, Arc<DetachedGeneratorState>>>, // LOOKUP
 );
 
 impl DetachedGenerators {
@@ -76,6 +68,7 @@ impl DetachedGenerators {
 
     fn close_all(&self) {
         for (_, state) in self.0.borrow_mut().drain() {
+            // ORDER-FREE: each state closes independently
             state.close();
         }
     }
@@ -226,9 +219,10 @@ impl DetachedGeneratorBackend for EngineDetachedGenerator {
         }
         let mut worker = self.state.checkout(&terrain);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut out = Vec::with_capacity(columns.len());
-            for &(x, z) in columns {
-                let sample = match terrain.detached_surface(&mut worker, x, z) {
+            let surfaces = terrain.detached_surfaces(&mut worker, columns);
+            let mut out = Vec::with_capacity(surfaces.len());
+            for surface in surfaces {
+                let sample = match surface {
                     None => None,
                     Some(surface) => {
                         let state = self.states.to_api(surface.state).map_err(|error| {
@@ -273,17 +267,22 @@ impl ServerGame<'_> {
     /// Server-side backend for `LevelRef::detached_generator`.
     pub(in crate::game) fn level_detached_generator(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         level: LevelRef,
     ) -> Option<DetachedChunkGenerator> {
         if !self.common.is_logical_server() {
             return None;
         }
-        let world = self.native_level_world(level)?;
-        let dim = dim_of(level.dimension());
-        let terrain = if dim == self.common.dim {
-            self.common.end.locator()
+        let world = self.native_level_world(lp, level)?;
+        let dim = Dim::from_key(level.dimension());
+        let terrain = if dim == lp.common.lv.dim() {
+            lp.common.lv.end.locator()
         } else {
-            self.server.levels.0.parked_locator_of(level.dimension_id())
+            self.server
+                .levels
+                .0
+                .home_of(level.dimension_id())
+                .and_then(|l| l.common.end.locator())
         }?;
         let states = api_values::block_state::current().ok()?;
         let biomes = world_biomes!(self).clone();
@@ -316,9 +315,9 @@ impl ServerGame<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::game::ServerGame;
+pub(in crate::game) mod tests {
     use crate::game::native_entity_refs::tests::with_game;
+    use crate::game::{ServerGame, server_side::ServerAtRef};
     use mod_api::{GenerationError, GenerationStage};
     use std::sync::Arc;
     use sunrise_core::position::ChunkPos;
@@ -328,7 +327,7 @@ mod tests {
     use sunrise_sim::vanillagen::{TerrainResources, VanillaTerrain};
     use sunrise_world::worldgen::generator::FlatSettings;
 
-    fn make_flat_terrain(game: &ServerGame<'_>) -> Arc<VanillaTerrain> {
+    pub(in crate::game) fn make_flat_terrain(game: &ServerGame<'_>) -> Arc<VanillaTerrain> {
         let directory = game.common.options.resources.join("worldgen");
         Arc::new(
             VanillaTerrain::for_flat(
@@ -362,112 +361,118 @@ mod tests {
     #[ignore = "daily"]
     fn detached_generator_stages_lighting_surface_columns_and_close_cleanup() {
         with_game(|game| {
-            let level = game.level("minecraft:overworld").unwrap();
-            // No generator installed yet -> returns None.
-            game.common.end.set_locator(None);
-            assert!(level.detached_generator(game).is_none());
+            game.with_turn(|game, lp| {
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                // No generator installed yet -> returns None.
+                lp.common.lv.end.set_locator(None);
+                assert!(
+                    level
+                        .detached_generator(&ServerAtRef {
+                            g: &*game,
+                            lp: &*lp
+                        })
+                        .is_none()
+                );
 
-            let terrain = make_flat_terrain(game);
-            game.common.end.set_locator(Some(terrain.clone()));
-            let generator = level
-                .detached_generator(game)
-                .expect("detached generator available");
+                let terrain = make_flat_terrain(game);
+                lp.common.lv.end.set_locator(Some(terrain.clone()));
+                let generator = level
+                    .detached_generator(&ServerAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    })
+                    .expect("detached generator available");
 
-            let before = (
-                game.common.world.chunks.len(),
-                game.server.streaming.pending(),
-            );
-            let bedrock_key = mod_api::__private::block_key("minecraft:bedrock").unwrap();
-            let dirt_key = mod_api::__private::block_key("minecraft:dirt").unwrap();
-            let grass_key = mod_api::__private::block_key("minecraft:grass_block").unwrap();
+                let before = (lp.common.lv.world.chunks.len(), lp.lv.streaming.pending());
+                let bedrock_key = mod_api::__private::block_key("minecraft:bedrock").unwrap();
+                let dirt_key = mod_api::__private::block_key("minecraft:dirt").unwrap();
+                let grass_key = mod_api::__private::block_key("minecraft:grass_block").unwrap();
 
-            // Run stages off-thread across worker threads.
-            let worker_gen = generator.clone();
-            let handle = std::thread::spawn(move || {
-                // 1. Biomes stage: biomes populated, blocks empty (all air), unlit.
-                let biomes_snap = worker_gen
-                    .generate_chunk([4, -3], GenerationStage::Biomes)
-                    .expect("biomes stage");
-                assert!(!biomes_snap.has_light());
-                let plains = mod_api::BiomeKey::parse("minecraft:plains").unwrap();
-                assert_eq!(biomes_snap.biome(0, 0, 0), Some(&plains));
-                assert!(biomes_snap.section(0).unwrap().is_empty());
+                // Run stages off-thread across worker threads.
+                let worker_gen = generator.clone();
+                let handle = std::thread::spawn(move || {
+                    // 1. Biomes stage: biomes populated, blocks empty (all air), unlit.
+                    let biomes_snap = worker_gen
+                        .generate_chunk([4, -3], GenerationStage::Biomes)
+                        .expect("biomes stage");
+                    assert!(!biomes_snap.has_light());
+                    let plains = mod_api::BiomeKey::parse("minecraft:plains").unwrap();
+                    assert_eq!(biomes_snap.biome(0, 0, 0), Some(&plains));
+                    assert!(biomes_snap.section(0).unwrap().is_empty());
 
-                // 2. Noise/Surface/Carvers/Features stages: layers present, unlit (no fake light).
-                for stage in [
-                    GenerationStage::Noise,
-                    GenerationStage::Surface,
-                    GenerationStage::Carvers,
-                    GenerationStage::Features,
-                ] {
-                    let snap = worker_gen.generate_chunk([4, -3], stage).expect("stage ok");
-                    assert!(!snap.has_light(), "{stage:?} must not fabricate light");
-                    assert_eq!(snap.block_state(0, -64, 0).unwrap().block(), bedrock_key);
-                    assert_eq!(snap.block_state(0, -63, 0).unwrap().block(), dirt_key);
-                    assert_eq!(snap.block_state(0, -61, 0).unwrap().block(), grass_key);
-                    assert_eq!(snap.biome(0, 0, 0), Some(&plains));
-                }
+                    // 2. Noise/Surface/Carvers/Features stages: layers present, unlit (no fake light).
+                    for stage in [
+                        GenerationStage::Noise,
+                        GenerationStage::Surface,
+                        GenerationStage::Carvers,
+                        GenerationStage::Features,
+                    ] {
+                        let snap = worker_gen.generate_chunk([4, -3], stage).expect("stage ok");
+                        assert!(!snap.has_light(), "{stage:?} must not fabricate light");
+                        assert_eq!(snap.block_state(0, -64, 0).unwrap().block(), bedrock_key);
+                        assert_eq!(snap.block_state(0, -63, 0).unwrap().block(), dirt_key);
+                        assert_eq!(snap.block_state(0, -61, 0).unwrap().block(), grass_key);
+                        assert_eq!(snap.biome(0, 0, 0), Some(&plains));
+                    }
 
-                // 3. Light stage: runs Sunrise's real light engine -> has_light() == true and
-                // open sky above grass_block has full skylight 15.
-                let lit_snap = worker_gen
-                    .generate_chunk([4, -3], GenerationStage::Light)
-                    .expect("light stage");
-                assert!(lit_snap.has_light());
-                assert_eq!(lit_snap.light(0, -60, 0), Some((15, 0)));
-                assert_eq!(lit_snap.light(0, -64, 0), Some((0, 0)));
+                    // 3. Light stage: runs Sunrise's real light engine -> has_light() == true and
+                    // open sky above grass_block has full skylight 15.
+                    let lit_snap = worker_gen
+                        .generate_chunk([4, -3], GenerationStage::Light)
+                        .expect("light stage");
+                    assert!(lit_snap.has_light());
+                    assert_eq!(lit_snap.light(0, -60, 0), Some((15, 0)));
+                    assert_eq!(lit_snap.light(0, -64, 0), Some((0, 0)));
 
-                // 4. sample_surface_columns off-thread.
-                let columns = [(100000, -100000), (0, 0), (-1, 31)];
-                let surfaces = worker_gen
-                    .sample_surface_columns(&columns)
-                    .expect("surface sample ok");
-                assert_eq!(surfaces.len(), columns.len());
-                for col in surfaces {
-                    let col = col.unwrap();
-                    assert_eq!(col.height, -60);
-                    assert_eq!(col.block, grass_key);
-                    assert_eq!(col.water, None);
-                    assert_eq!(col.biome, "minecraft:plains");
-                }
-                assert!(worker_gen.sample_surface_columns(&[]).unwrap().is_empty());
+                    // 4. sample_surface_columns off-thread.
+                    let columns = [(100000, -100000), (0, 0), (-1, 31)];
+                    let surfaces = worker_gen
+                        .sample_surface_columns(&columns)
+                        .expect("surface sample ok");
+                    assert_eq!(surfaces.len(), columns.len());
+                    for col in surfaces {
+                        let col = col.unwrap();
+                        assert_eq!(col.height, -60);
+                        assert_eq!(col.block, grass_key);
+                        assert_eq!(col.water, None);
+                        assert_eq!(col.biome, "minecraft:plains");
+                    }
+                    assert!(worker_gen.sample_surface_columns(&[]).unwrap().is_empty());
 
-                // 5. Out-of-bounds coordinates return InvalidPos without panicking.
+                    // 5. Out-of-bounds coordinates return InvalidPos without panicking.
+                    assert_eq!(
+                        worker_gen
+                            .generate_chunk([i32::MAX, 0], GenerationStage::Carvers)
+                            .err(),
+                        Some(GenerationError::InvalidPos)
+                    );
+                    assert_eq!(
+                        worker_gen.sample_surface_columns(&[(i32::MAX, 0)]),
+                        Err(GenerationError::InvalidPos)
+                    );
+                });
+                handle.join().expect("detached worker succeeded");
+
+                // Purely in-memory: live World and Streaming were untouched.
                 assert_eq!(
-                    worker_gen
-                        .generate_chunk([i32::MAX, 0], GenerationStage::Carvers)
+                    before,
+                    (lp.common.lv.world.chunks.len(), lp.lv.streaming.pending())
+                );
+
+                // Closing the level immediately invalidates handles and drops all pooled workers.
+                let dim = lp.common.lv.dim();
+                game.close_detached_generators_for_dim(dim);
+                assert_eq!(
+                    generator
+                        .generate_chunk([4, -3], GenerationStage::Biomes)
                         .err(),
-                    Some(GenerationError::InvalidPos)
+                    Some(GenerationError::Unavailable)
                 );
                 assert_eq!(
-                    worker_gen.sample_surface_columns(&[(i32::MAX, 0)]),
-                    Err(GenerationError::InvalidPos)
+                    generator.sample_surface_columns(&[(0, 0)]),
+                    Err(GenerationError::Unavailable)
                 );
             });
-            handle.join().expect("detached worker succeeded");
-
-            // Purely in-memory: live World and Streaming were untouched.
-            assert_eq!(
-                before,
-                (
-                    game.common.world.chunks.len(),
-                    game.server.streaming.pending()
-                )
-            );
-
-            // Closing the level immediately invalidates handles and drops all pooled workers.
-            let dim = game.common.dim;
-            game.close_detached_generators_for_dim(dim);
-            assert_eq!(
-                generator
-                    .generate_chunk([4, -3], GenerationStage::Biomes)
-                    .err(),
-                Some(GenerationError::Unavailable)
-            );
-            assert_eq!(
-                generator.sample_surface_columns(&[(0, 0)]),
-                Err(GenerationError::Unavailable)
-            );
         });
     }
 
@@ -475,50 +480,58 @@ mod tests {
     #[ignore = "daily"]
     fn detached_carvers_matches_live_worldgen_bit_for_bit() {
         with_game(|game| {
-            let directory = game.common.options.resources.join("worldgen");
-            let terrain = Arc::new(
-                VanillaTerrain::for_world(
-                    TerrainResources {
-                        data: Some(&game.common.pack.data_changes),
-                        dir: &directory,
-                        registry: game.common.pack.assets.registry,
-                        biomes: world_biomes!(game),
-                        item_data: &game.common.res.core.item_data,
-                    },
-                    424242,
-                    "minecraft:normal",
-                    "minecraft:overworld",
-                    false,
-                )
-                .expect("overworld terrain"),
-            );
-            game.common.end.set_locator(Some(terrain.clone()));
-            let level = game.level("minecraft:overworld").unwrap();
-            let generator = level.detached_generator(game).unwrap();
+            game.with_turn(|game, lp| {
+                let directory = game.common.options.resources.join("worldgen");
+                let terrain = Arc::new(
+                    VanillaTerrain::for_world(
+                        TerrainResources {
+                            data: Some(&game.common.pack.data_changes),
+                            dir: &directory,
+                            registry: game.common.pack.assets.registry,
+                            biomes: world_biomes!(game),
+                            item_data: &game.common.res.core.item_data,
+                        },
+                        424242,
+                        "minecraft:normal",
+                        "minecraft:overworld",
+                        false,
+                    )
+                    .expect("overworld terrain"),
+                );
+                lp.common.lv.end.set_locator(Some(terrain.clone()));
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let generator = level
+                    .detached_generator(&ServerAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    })
+                    .unwrap();
 
-            // Compare detached Carvers snapshot against live GeneratorWorker::generate_proto
-            // on the exact same seed & chunk coordinate.
-            let pos = [3, -5];
-            let detached = generator
-                .generate_chunk(pos, GenerationStage::Carvers)
-                .expect("detached carvers");
-            assert!(!detached.has_light());
+                // Compare detached Carvers snapshot against live GeneratorWorker::generate_proto
+                // on the exact same seed & chunk coordinate.
+                let pos = [3, -5];
+                let detached = generator
+                    .generate_chunk(pos, GenerationStage::Carvers)
+                    .expect("detached carvers");
+                assert!(!detached.has_light());
 
-            let mut live_worker = terrain.new_worker();
-            let live_proto = live_worker
-                .generate_proto(ChunkPos::new(pos[0], pos[1]))
-                .expect("live proto");
-            let states = api_values::block_state::current().unwrap();
-            let (bx, bz) = (pos[0] * 16, pos[1] * 16);
-            for y in detached.min_y()..(detached.min_y() + detached.height()) {
-                for z in 0..16 {
-                    for x in 0..16 {
-                        let expected = states.to_api(live_proto.block(bx + x, y, bz + z)).unwrap();
-                        let actual = detached.block_state(x as u8, y, z as u8).unwrap();
-                        assert_eq!(actual, expected, "block mismatch at local ({x}, {y}, {z})");
+                let mut live_worker = terrain.new_worker();
+                let live_proto = live_worker
+                    .generate_proto(ChunkPos::new(pos[0], pos[1]))
+                    .expect("live proto");
+                let states = api_values::block_state::current().unwrap();
+                let (bx, bz) = (pos[0] * 16, pos[1] * 16);
+                for y in detached.min_y()..(detached.min_y() + detached.height()) {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            let expected =
+                                states.to_api(live_proto.block(bx + x, y, bz + z)).unwrap();
+                            let actual = detached.block_state(x as u8, y, z as u8).unwrap();
+                            assert_eq!(actual, expected, "block mismatch at local ({x}, {y}, {z})");
+                        }
                     }
                 }
-            }
+            });
         });
     }
 
@@ -526,166 +539,210 @@ mod tests {
     #[ignore = "daily"]
     fn detached_generator_covers_overworld_noise_surface_features_light_nether_and_parked_level() {
         with_game(|game| {
-            let directory = game.common.options.resources.join("worldgen");
-            let overworld_terrain = Arc::new(
-                VanillaTerrain::for_world(
-                    TerrainResources {
-                        data: Some(&game.common.pack.data_changes),
-                        dir: &directory,
-                        registry: game.common.pack.assets.registry,
-                        biomes: world_biomes!(game),
-                        item_data: &game.common.res.core.item_data,
-                    },
-                    424242,
-                    "minecraft:normal",
-                    "minecraft:overworld",
-                    false,
-                )
-                .expect("overworld terrain"),
-            );
-            game.common.end.set_locator(Some(overworld_terrain.clone()));
-            let overworld = game.level("minecraft:overworld").unwrap();
-            let generator = overworld
-                .detached_generator(game)
-                .expect("overworld detached generator");
+            game.with_turn(|game, lp| {
+                let directory = game.common.options.resources.join("worldgen");
+                let overworld_terrain = Arc::new(
+                    VanillaTerrain::for_world(
+                        TerrainResources {
+                            data: Some(&game.common.pack.data_changes),
+                            dir: &directory,
+                            registry: game.common.pack.assets.registry,
+                            biomes: world_biomes!(game),
+                            item_data: &game.common.res.core.item_data,
+                        },
+                        424242,
+                        "minecraft:normal",
+                        "minecraft:overworld",
+                        false,
+                    )
+                    .expect("overworld terrain"),
+                );
+                lp.common
+                    .lv
+                    .end
+                    .set_locator(Some(overworld_terrain.clone()));
+                let overworld = game.level(lp, "minecraft:overworld").unwrap();
+                let generator = overworld
+                    .detached_generator(&ServerAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    })
+                    .expect("overworld detached generator");
 
-            let pos = [3, -5];
-            let stone_key = mod_api::__private::block_key("minecraft:stone").unwrap();
-            let deepslate_key = mod_api::__private::block_key("minecraft:deepslate").unwrap();
-            let bedrock_key = mod_api::__private::block_key("minecraft:bedrock").unwrap();
-            let air_key = mod_api::__private::block_key("minecraft:air").unwrap();
+                let pos = [3, -5];
+                let stone_key = mod_api::__private::block_key("minecraft:stone").unwrap();
+                let deepslate_key = mod_api::__private::block_key("minecraft:deepslate").unwrap();
+                let bedrock_key = mod_api::__private::block_key("minecraft:bedrock").unwrap();
+                let air_key = mod_api::__private::block_key("minecraft:air").unwrap();
 
-            // 1. Non-superflat Overworld Biomes: all air, biomes present, unlit.
-            let biomes_snap = generator
-                .generate_chunk(pos, GenerationStage::Biomes)
-                .expect("overworld biomes");
-            assert!(!biomes_snap.has_light());
-            assert_eq!(biomes_snap.min_y(), -64);
-            assert_eq!(biomes_snap.section_count(), 24);
-            assert!(biomes_snap.biome(0, 64, 0).is_some());
-            assert_eq!(biomes_snap.block_state(0, -64, 0).unwrap().block(), air_key);
+                // 1. Non-superflat Overworld Biomes: all air, biomes present, unlit.
+                let biomes_snap = generator
+                    .generate_chunk(pos, GenerationStage::Biomes)
+                    .expect("overworld biomes");
+                assert!(!biomes_snap.has_light());
+                assert_eq!(biomes_snap.min_y(), -64);
+                assert_eq!(biomes_snap.section_count(), 24);
+                assert!(biomes_snap.biome(0, 64, 0).is_some());
+                assert_eq!(biomes_snap.block_state(0, -64, 0).unwrap().block(), air_key);
 
-            // 2. Non-superflat Overworld Noise: stone/water/air generated, NO bedrock/surface yet
-            // (bedrock is placed by surface rules, not noise).
-            let noise_snap = generator
-                .generate_chunk(pos, GenerationStage::Noise)
-                .expect("overworld noise");
-            assert!(!noise_snap.has_light());
-            let bottom_noise = noise_snap.block_state(0, -64, 0).unwrap().block();
-            assert_eq!(
-                bottom_noise, stone_key,
-                "Noise stage stops before surface rules paint bedrock/deepslate"
-            );
+                // 2. Non-superflat Overworld Noise: stone/water/air generated, NO bedrock/surface yet
+                // (bedrock is placed by surface rules, not noise).
+                let noise_snap = generator
+                    .generate_chunk(pos, GenerationStage::Noise)
+                    .expect("overworld noise");
+                assert!(!noise_snap.has_light());
+                let bottom_noise = noise_snap.block_state(0, -64, 0).unwrap().block();
+                assert_eq!(
+                    bottom_noise, stone_key,
+                    "Noise stage stops before surface rules paint bedrock/deepslate"
+                );
 
-            // 3. Non-superflat Overworld Surface: applies surface rules (bedrock at y=-64,
-            // deepslate below y=0), and restores `worker.surface_rule` so a second Surface call
-            // on the same pooled worker produces bit-identical output.
-            let surface_1 = generator
-                .generate_chunk(pos, GenerationStage::Surface)
-                .expect("overworld surface #1");
-            let surface_2 = generator
-                .generate_chunk(pos, GenerationStage::Surface)
-                .expect("overworld surface #2 (reused worker)");
-            assert!(!surface_1.has_light());
-            assert_eq!(
-                surface_1.block_state(0, -64, 0).unwrap().block(),
-                bedrock_key,
-                "Surface stage paints bedrock at y=-64"
-            );
-            assert!(
-                (0..16).any(|x| (0..16).any(|z| {
-                    surface_1.block_state(x, -32, z).unwrap().block() == deepslate_key
-                })),
-                "Surface stage paints deepslate underground"
-            );
-            for y in -64..320 {
-                for z in 0..16u8 {
-                    for x in 0..16u8 {
-                        assert_eq!(
-                            surface_1.block_state(x, y, z),
-                            surface_2.block_state(x, y, z),
-                            "reused worker surface_rule restoration mismatch at ({x}, {y}, {z})"
-                        );
+                // 3. Non-superflat Overworld Surface: applies surface rules (bedrock at y=-64,
+                // deepslate below y=0), and restores `worker.surface_rule` so a second Surface call
+                // on the same pooled worker produces bit-identical output.
+                let surface_1 = generator
+                    .generate_chunk(pos, GenerationStage::Surface)
+                    .expect("overworld surface #1");
+                let surface_2 = generator
+                    .generate_chunk(pos, GenerationStage::Surface)
+                    .expect("overworld surface #2 (reused worker)");
+                assert!(!surface_1.has_light());
+                assert_eq!(
+                    surface_1.block_state(0, -64, 0).unwrap().block(),
+                    bedrock_key,
+                    "Surface stage paints bedrock at y=-64"
+                );
+                assert!(
+                    (0..16).any(|x| (0..16).any(|z| {
+                        surface_1.block_state(x, -32, z).unwrap().block() == deepslate_key
+                    })),
+                    "Surface stage paints deepslate underground"
+                );
+                for y in -64..320 {
+                    for z in 0..16u8 {
+                        for x in 0..16u8 {
+                            assert_eq!(
+                                surface_1.block_state(x, y, z),
+                                surface_2.block_state(x, y, z),
+                                "reused worker surface_rule restoration mismatch at ({x}, {y}, {z})"
+                            );
+                        }
                     }
                 }
-            }
 
-            // 4. Non-superflat Overworld Features and Light stages.
-            let features_snap = generator
-                .generate_chunk(pos, GenerationStage::Features)
-                .expect("overworld features");
-            assert!(!features_snap.has_light());
-            assert_eq!(
-                features_snap.block_state(0, -64, 0).unwrap().block(),
-                bedrock_key
-            );
+                // 4. Non-superflat Overworld Features and Light stages.
+                let features_snap = generator
+                    .generate_chunk(pos, GenerationStage::Features)
+                    .expect("overworld features");
+                assert!(!features_snap.has_light());
+                assert_eq!(
+                    features_snap.block_state(0, -64, 0).unwrap().block(),
+                    bedrock_key
+                );
 
-            let light_snap = generator
-                .generate_chunk(pos, GenerationStage::Light)
-                .expect("overworld light");
-            assert!(light_snap.has_light());
-            assert_eq!(
-                light_snap.light(8, 318, 8).map(|(sky, _)| sky),
-                Some(15),
-                "open sky at top of Overworld has skylight 15"
-            );
-            assert_eq!(
-                light_snap.light(8, -60, 8).map(|(sky, _)| sky),
-                Some(0),
-                "deep underground has skylight 0"
-            );
+                let light_snap = generator
+                    .generate_chunk(pos, GenerationStage::Light)
+                    .expect("overworld light");
+                assert!(light_snap.has_light());
+                assert_eq!(
+                    light_snap.light(8, 318, 8).map(|(sky, _)| sky),
+                    Some(15),
+                    "open sky at top of Overworld has skylight 15"
+                );
+                assert_eq!(
+                    light_snap.light(8, -60, 8).map(|(sky, _)| sky),
+                    Some(0),
+                    "deep underground has skylight 0"
+                );
 
-            // 5. Nether parked level (`sky_light == false`, `LevelShape::NETHER` 0..256):
-            // open Nether, attach its VanillaTerrain, park it behind Overworld, and obtain its
-            // `DetachedChunkGenerator` via `levels.parked_locator_of`.
-            let nether_terrain = Arc::new(
-                VanillaTerrain::for_world(
-                    TerrainResources {
-                        data: Some(&game.common.pack.data_changes),
-                        dir: &directory,
-                        registry: game.common.pack.assets.registry,
-                        biomes: world_biomes!(game),
-                        item_data: &game.common.res.core.item_data,
-                    },
-                    424242,
-                    "minecraft:normal",
-                    "minecraft:the_nether",
-                    false,
-                )
-                .expect("nether terrain"),
-            );
-            let back = game.common.dim;
-            game.enter_level(Dim::Nether).unwrap();
-            game.common.end.set_locator(Some(nether_terrain));
-            game.enter_level(back).unwrap();
-            assert_eq!(game.common.dim, Dim::Overworld);
+                // 4b. Overworld batched `sample_surface_columns` matches scalar `detached_surface` across dense, negative, and repeated columns.
+                let mut surface_cols = Vec::with_capacity(68);
+                for z in -4..4 {
+                    for x in -4..4 {
+                        surface_cols.push((x, z));
+                    }
+                }
+                surface_cols.extend([(48, -80), (-4, -4), (48, -80), (1024, -1024)]);
+                let batched_surfaces = generator
+                    .sample_surface_columns(&surface_cols)
+                    .expect("overworld surface batch");
+                assert_eq!(batched_surfaces.len(), surface_cols.len());
+                let states = api_values::block_state::current().unwrap();
+                let biomes = world_biomes!(game);
+                let mut scalar_worker = overworld_terrain.new_worker();
+                for (&(x, z), got) in surface_cols.iter().zip(&batched_surfaces) {
+                    let want = overworld_terrain
+                        .detached_surface(&mut scalar_worker, x, z)
+                        .map(|s| {
+                            let block = states.to_api(s.state).unwrap().block();
+                            (
+                                s.height,
+                                block,
+                                s.water.map(|(h, _)| h),
+                                biomes.name(s.biome),
+                            )
+                        });
+                    let actual = got
+                        .as_ref()
+                        .map(|c| (c.height, c.block, c.water, c.biome.as_str()));
+                    assert_eq!(actual, want, "detached surface mismatch at ({x}, {z})");
+                }
 
-            let nether = game.level("minecraft:the_nether").unwrap();
-            let nether_gen = nether
-                .detached_generator(game)
-                .expect("parked Nether detached generator available");
-            let nether_light = nether_gen
-                .generate_chunk([1, 1], GenerationStage::Light)
-                .expect("nether light stage");
-            assert!(nether_light.has_light());
-            assert_eq!(nether_light.min_y(), 0);
-            assert_eq!(nether_light.height(), 256);
-            assert_eq!(nether_light.section_count(), 16);
-            assert_eq!(
-                nether_light.block_state(0, 0, 0).unwrap().block(),
-                bedrock_key,
-                "Nether floor bedrock at y=0"
-            );
-            assert_eq!(
-                nether_light.block_state(0, 127, 0).unwrap().block(),
-                bedrock_key,
-                "Nether roof bedrock at y=127"
-            );
-            // Nether has no sky light (`sky_light == false`), so even above the roof skylight is 0.
-            assert_eq!(nether_light.light(8, 200, 8).map(|(sky, _)| sky), Some(0));
+                // 5. Nether parked level (`sky_light == false`, `LevelShape::NETHER` 0..256):
+                // open Nether, attach its VanillaTerrain, park it behind Overworld, and obtain its
+                // `DetachedChunkGenerator` via `levels.home_of(..)` and its locator.
+                let nether_terrain = Arc::new(
+                    VanillaTerrain::for_world(
+                        TerrainResources {
+                            data: Some(&game.common.pack.data_changes),
+                            dir: &directory,
+                            registry: game.common.pack.assets.registry,
+                            biomes: world_biomes!(game),
+                            item_data: &game.common.res.core.item_data,
+                        },
+                        424242,
+                        "minecraft:normal",
+                        "minecraft:the_nether",
+                        false,
+                    )
+                    .expect("nether terrain"),
+                );
+                let back = lp.common.lv.dim();
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                lp.common.lv.end.set_locator(Some(nether_terrain));
+                game.set_root_dim(lp, back).unwrap();
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
 
-            game.close_detached_generators_for_dim(Dim::Nether);
-            game.close_detached_generators_for_dim(Dim::Overworld);
+                let nether = game.level(lp, "minecraft:the_nether").unwrap();
+                let nether_gen = nether
+                    .detached_generator(&ServerAtRef {
+                        g: &*game,
+                        lp: &*lp,
+                    })
+                    .expect("parked Nether detached generator available");
+                let nether_light = nether_gen
+                    .generate_chunk([1, 1], GenerationStage::Light)
+                    .expect("nether light stage");
+                assert!(nether_light.has_light());
+                assert_eq!(nether_light.min_y(), 0);
+                assert_eq!(nether_light.height(), 256);
+                assert_eq!(nether_light.section_count(), 16);
+                assert_eq!(
+                    nether_light.block_state(0, 0, 0).unwrap().block(),
+                    bedrock_key,
+                    "Nether floor bedrock at y=0"
+                );
+                assert_eq!(
+                    nether_light.block_state(0, 127, 0).unwrap().block(),
+                    bedrock_key,
+                    "Nether roof bedrock at y=127"
+                );
+                // Nether has no sky light (`sky_light == false`), so even above the roof skylight is 0.
+                assert_eq!(nether_light.light(8, 200, 8).map(|(sky, _)| sky), Some(0));
+
+                game.close_detached_generators_for_dim(Dim::Nether);
+                game.close_detached_generators_for_dim(Dim::Overworld);
+            });
         });
     }
 }

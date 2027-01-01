@@ -6,7 +6,7 @@ use serde::Deserialize as _;
 use serde_json::Value;
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, hash_map::Entry},
     path::Path,
 };
 use sunrise_core::identifier::Identifier;
@@ -21,11 +21,11 @@ struct Layer {
     #[serde(default)]
     replace: bool,
     #[serde(default)]
-    entries: BTreeMap<String, i32>,
+    entries: BTreeMap<String, i32>, // LOOKUP
 }
 
 #[derive(Default)]
-struct Priorities(HashMap<String, i32>);
+struct Priorities(crate::fast_hash::FxHashMap<String, i32>); // LOOKUP
 
 impl Priorities {
     /// Apply one layer, or refuse it as a whole naming `source`: a root that is not an object,
@@ -63,7 +63,12 @@ impl Priorities {
             return Ok(());
         }
         let layer = Layer::deserialize(&file).map_err(|e| refused(e.to_string()))?;
-        let mut entries = HashMap::with_capacity(layer.entries.len());
+        // LOOKUP
+        let mut entries = crate::fast_hash::FxHashMap::with_capacity_and_hasher(
+            layer.entries.len(),
+            Default::default(),
+        );
+        // ORDER-FREE: sorted keys
         for (name, priority) in layer.entries {
             let id = Identifier::parse(&name)
                 .map_err(|error| refused(format!("invalid recipe ID {name:?}: {error}")))?;

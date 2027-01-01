@@ -132,7 +132,7 @@ pub fn decode(data: &[u8]) -> Option<Message> {
             if n > r.remaining() / min {
                 return None;
             }
-            let mut seen = BTreeSet::new();
+            let mut seen = BTreeSet::new(); // LOOKUP
             let mut entries = Vec::new();
             for _ in 0..n {
                 let id = key(&mut r)?;

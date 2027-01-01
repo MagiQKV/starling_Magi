@@ -81,6 +81,7 @@ mod mipmap_probe;
 mod mob_ai_probe;
 mod mob_attribute_nbt_fixture;
 mod mob_attributes_fixture;
+mod model_part_normal_fixture;
 mod music_fixture;
 mod natural_spawn_fixture;
 mod options_probe;
@@ -162,6 +163,7 @@ probes! {
     chest_pair_fixture,
     chest_load_fixture,
     cloud_fixture,
+    model_part_normal_fixture,
     command_parse_fixture,
     container_screen_probe,
     container_title_fixture,

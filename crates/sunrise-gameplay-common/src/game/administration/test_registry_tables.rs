@@ -7,7 +7,8 @@ pub fn build_game_test_tables(
     std::sync::Arc<std::collections::HashMap<String, crate::test_environments::Environment>>,
     std::sync::Arc<std::collections::HashMap<String, TestDef>>,
 ) {
-    let env_jsons: std::collections::HashMap<String, serde_json::Value> = packed
+    // LOOKUP
+    let env_jsons: sunrise_core::fast_hash::FxHashMap<String, serde_json::Value> = packed
         .validated("minecraft:test_environment")
         .into_iter()
         .map(|(id, value)| (id, value.clone()))
@@ -21,6 +22,7 @@ pub fn build_game_test_tables(
         }
     };
     let mut test_environments = std::collections::HashMap::with_capacity(env_jsons.len());
+    // ORDER-FREE: inserted into a keyed map
     for (id, json) in &env_jsons {
         if let Some(env) = crate::test_environments::parse(json, &load_env, 0, &rules) {
             test_environments.insert(id.clone(), env);

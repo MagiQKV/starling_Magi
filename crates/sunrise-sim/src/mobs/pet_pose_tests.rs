@@ -4,18 +4,19 @@
 //! ground) and a cat's chest/bed goals write, and which the models and the
 //! metadata read.
 use super::*;
+use crate::mobs::TestMob;
 use crate::mobs::sensor_scan_tests::kind;
 use std::sync::Arc;
 use sunrise_core::geometry::Vec3;
 
-fn pet(id: &str, species: Species, at: Vec3) -> Mob {
+fn pet(id: &str, species: Species, at: Vec3) -> TestMob {
     let mut kind = kind();
     let k = Arc::make_mut(&mut kind);
     k.id = id.into();
     k.species = species;
-    let mut m = Mob::new(1, kind, at, 0.0);
-    m.extra.tame = true;
-    m
+    let mut t = TestMob::new(1, kind, at, 0.0);
+    t.extra.tame = true;
+    t
 }
 
 /// `SitWhenOrderedToGoal.canUse`: ordered to sit is not enough while the pet
@@ -27,38 +28,58 @@ fn ordering_a_pet_to_sit_in_water_leaves_the_pose_alone() {
     let ran = crate::mobs::world::with_test_world(&[], |w, _| {
         let mut lr = crate::health::TestLevel::new(0);
         let mut events = Vec::new();
-        let mut cx = Cx {
-            w,
-            level: &mut lr.level(),
-            events: &mut events,
-        };
         for (id, species) in [
             ("minecraft:wolf", Species::Wolf),
             ("minecraft:cat", Species::Cat),
             ("minecraft:parrot", Species::Parrot),
         ] {
-            let mut m = pet(id, species, Vec3::new(0.5, 64.0, 0.5));
+            let TestMob {
+                mut mob,
+                mut base,
+                mut synced,
+            } = pet(id, species, Vec3::new(0.5, 64.0, 0.5));
+            let mut cx = Cx {
+                base: &mut base,
+                synced: &mut synced,
+                w,
+                level: &mut lr.level(),
+                events: &mut events,
+            };
             // The interaction's flip: the order, no pose.
-            m.extra.sitting = true;
-            m.fluids.in_water = true;
+            mob.extra.sitting = true;
+            cx.base
+                .flags
+                .insert(crate::store::base::BaseFlags::IN_WATER);
             let mut goal = SitWhenOrdered;
-            assert!(!goal.can_use(&mut m, &mut cx), "{id}: sits while swimming");
-            assert!(!m.extra.sitting_pose, "{id}: still standing in the water");
+            assert!(
+                !goal.can_use(&mut mob, &mut cx),
+                "{id}: sits while swimming"
+            );
+            assert!(!mob.extra.sitting_pose, "{id}: still standing in the water");
             // In the air (falling, jumping) it does not sit either.
-            m.fluids.in_water = false;
-            m.ground.on_ground = false;
-            assert!(!goal.can_use(&mut m, &mut cx), "{id}: sits in the air");
-            assert!(!m.extra.sitting_pose, "{id}: still standing in the air");
+            cx.base
+                .flags
+                .remove(crate::store::base::BaseFlags::IN_WATER);
+            cx.base
+                .flags
+                .remove(crate::store::base::BaseFlags::ON_GROUND);
+            assert!(!goal.can_use(&mut mob, &mut cx), "{id}: sits in the air");
+            assert!(!mob.extra.sitting_pose, "{id}: still standing in the air");
             // On dry ground it sits, and standing up ends the pose but not
             // the order.
-            m.ground.on_ground = true;
-            assert!(goal.can_use(&mut m, &mut cx), "{id}: does not sit on land");
-            goal.start(&mut m, &mut cx);
-            assert!(m.extra.sitting_pose, "{id}: not sitting on land");
-            assert!(m.extra.sitting, "{id}: the order is the goal's to keep");
-            goal.stop(&mut m, &mut cx);
-            assert!(!m.extra.sitting_pose, "{id}: stood up but still posed");
-            assert!(m.extra.sitting, "{id}: standing up dropped the order");
+            cx.base
+                .flags
+                .insert(crate::store::base::BaseFlags::ON_GROUND);
+            assert!(
+                goal.can_use(&mut mob, &mut cx),
+                "{id}: does not sit on land"
+            );
+            goal.start(&mut mob, &mut cx);
+            assert!(mob.extra.sitting_pose, "{id}: not sitting on land");
+            assert!(mob.extra.sitting, "{id}: the order is the goal's to keep");
+            goal.stop(&mut mob, &mut cx);
+            assert!(!mob.extra.sitting_pose, "{id}: stood up but still posed");
+            assert!(mob.extra.sitting, "{id}: standing up dropped the order");
         }
     });
     if !ran {
@@ -94,22 +115,28 @@ fn a_cat_on_a_chest_is_in_the_sitting_pose() {
         |w, _| {
             let mut lr = crate::health::TestLevel::new(0);
             let mut events = Vec::new();
+            let TestMob {
+                mut mob,
+                mut base,
+                mut synced,
+            } = pet("minecraft:cat", Species::Cat, Vec3::new(0.5, 65.0, 0.5));
+            base.flags.insert(crate::store::base::BaseFlags::ON_GROUND);
             let mut cx = Cx {
+                base: &mut base,
+                synced: &mut synced,
                 w,
                 level: &mut lr.level(),
                 events: &mut events,
             };
-            let mut m = pet("minecraft:cat", Species::Cat, Vec3::new(0.5, 65.0, 0.5));
-            m.ground.on_ground = true;
             let mut goal = CatSitOnBlock(super::super::goals::MoveToBlock::new(0.8, 8, 1));
-            let found = goal.can_use(&mut m, &mut cx);
-            goal.start(&mut m, &mut cx);
-            let at_start = cat_sitting(&m);
+            let found = goal.can_use(&mut mob, &mut cx);
+            goal.start(&mut mob, &mut cx);
+            let at_start = cat_sitting(&mob);
             // Standing on the chest: the goal has reached its target.
-            goal.tick(&mut m, &mut cx);
-            let reached = cat_sitting(&m);
-            goal.stop(&mut m, &mut cx);
-            let after = cat_sitting(&m);
+            goal.tick(&mut mob, &mut cx);
+            let reached = cat_sitting(&mob);
+            goal.stop(&mut mob, &mut cx);
+            let after = cat_sitting(&mob);
             seen = Some((found, at_start, reached, after));
         },
     ) {

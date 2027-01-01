@@ -36,26 +36,28 @@ fn title_ticks_join_world_resources_without_the_desktop_model_publication() {
     )]
     .into();
     with_loading_client(|game| {
-        mod_platform::testing::with_mods(mods, || {
-            // The scoped mod fixture has its own key table, independent of startup's.
-            mod_api::__private::resolve_items(["minecraft:stone"]).unwrap();
-            // Alternate window frontends need not have run publish_initial_client_models.
-            let saves = tempfile::tempdir().unwrap();
-            game.test_open_title(saves.path().to_path_buf());
-            assert!(game.rest_loader.is_some());
-            game.client_tick_steps(0, None).unwrap();
-            assert!(game.rest_loader.is_some(), "an empty frame need not wait");
-            game.client_tick_steps(1, None).unwrap();
-            assert!(game.rest_loader.is_none(), "the tick joined the loader");
-            assert!(
-                game.res.rest.get().is_some(),
-                "menu hooks have their tables"
-            );
-            assert_eq!(
-                reads.load(Ordering::Relaxed),
-                1,
-                "the menu listener ran successfully, not skipped or quarantined"
-            );
+        game.with_here(|game, lp| {
+            mod_platform::testing::with_mods(mods, || {
+                // The scoped mod fixture has its own key table, independent of startup's.
+                mod_api::__private::resolve_items(["minecraft:stone"]).unwrap();
+                // Alternate window frontends need not have run publish_initial_client_models.
+                let saves = tempfile::tempdir().unwrap();
+                game.test_open_title(saves.path().to_path_buf());
+                assert!(game.rest_loader.is_some());
+                game.client_tick_steps(lp, 0, None).unwrap();
+                assert!(game.rest_loader.is_some(), "an empty frame need not wait");
+                game.client_tick_steps(lp, 1, None).unwrap();
+                assert!(game.rest_loader.is_none(), "the tick joined the loader");
+                assert!(
+                    game.res.rest.get().is_some(),
+                    "menu hooks have their tables"
+                );
+                assert_eq!(
+                    reads.load(Ordering::Relaxed),
+                    1,
+                    "the menu listener ran successfully, not skipped or quarantined"
+                );
+            });
         });
     });
 }

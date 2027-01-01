@@ -61,6 +61,10 @@ fn installed_lower_bends_and_routes_a_client_model() {
     let mixins = sunrise_mod_package::mixins_tool::REV;
     let mut content = fs::read_to_string(&manifest)
         .unwrap()
+        .replace(
+            "game = \"GAME\"",
+            &format!("game = \"{}\"", sunrise_mod_package::sdk::GAME),
+        )
         .replace("sunrise = \"HEAD\"", &format!("sunrise = \"{commit}\""))
         .replace("mixins = \"MIXINS\"", &format!("mixins = \"{mixins}\""));
     // Keep the dedicated fixture unchanged. This extra row starts the client-only draw after

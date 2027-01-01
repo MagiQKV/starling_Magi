@@ -93,7 +93,7 @@ impl Decimal {
             bytes: [0; 24],
             len: 0,
         };
-        write!(nearest, "{value:.1e}").expect("two-digit scientific text fits");
+        write!(nearest, "{value:.1e}").expect("two-digit scientific text fits"); // java-string: digits, not text
         Self::from_text(std::str::from_utf8(&nearest.bytes[..nearest.len]).expect("ASCII digits"))
     }
 
@@ -423,12 +423,12 @@ pub fn format_decimal(value: f64, pattern: DecimalPattern) -> String {
 /// at a power of two. Unlike Double.toString, an endpoint that parses back to
 /// the input is not enough (e.g. 1e23). Compare exact decimal integer distances.
 fn decimal_format_large_integer(value: f64, binary_exponent: i32) -> String {
-    let exact = format!("{value:.0}");
+    let exact = format!("{value:.0}"); // java-string: digits, not text
     let bytes = exact.as_bytes();
     let power_of_two = value.to_bits() & ((1 << 52) - 1) == 0;
     let half =
         f64::from_bits(((binary_exponent - 53 - i32::from(power_of_two) + 1023) as u64) << 52);
-    let limit = format!("{half:.0}");
+    let limit = format!("{half:.0}"); // java-string: digits, not text
     let limit = limit.as_bytes();
     let mut distance = [0; 309];
     // In the legacy signed-integer digit loop, the numerator and margin are

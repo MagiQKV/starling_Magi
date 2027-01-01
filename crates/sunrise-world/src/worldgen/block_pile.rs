@@ -19,7 +19,7 @@ use sunrise_core::{
 pub struct BlockPileFeature {
     provider: BlockStateProvider,
     air: [BlockStateId; 3],
-    paths: Arc<BTreeSet<BlockStateId>>,
+    paths: Arc<BTreeSet<BlockStateId>>, // LOOKUP
 }
 #[derive(Debug)]
 pub enum BlockPileError<E> {

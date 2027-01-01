@@ -49,11 +49,13 @@ pub(crate) use crate::game::client_side::native_hooks_client::base::screen_widge
 
 pub(crate) fn move_mouse(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     id: winit::window::WindowId,
     x: f64,
     y: f64,
 ) {
     game.handle_window_event(
+        lp,
         &NoLoop,
         id,
         WindowEvent::CursorMoved {
@@ -66,11 +68,13 @@ pub(crate) fn move_mouse(
 
 pub(crate) fn send_mouse_button(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     id: winit::window::WindowId,
     button: MouseButton,
     pressed: bool,
 ) {
     game.handle_window_event(
+        lp,
         &NoLoop,
         id,
         WindowEvent::MouseInput {
@@ -88,11 +92,13 @@ pub(crate) fn send_mouse_button(
 
 pub(crate) fn send_scroll(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     id: winit::window::WindowId,
     x: f32,
     y: f32,
 ) {
     game.handle_window_event(
+        lp,
         &NoLoop,
         id,
         WindowEvent::MouseWheel {
@@ -106,9 +112,10 @@ pub(crate) fn send_scroll(
 
 pub(crate) fn send_key_control(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     line: &str,
 ) {
-    game.replay_line(line, &NoLoop);
+    game.replay_line(lp, line, &NoLoop);
 }
 
 pub(crate) fn take_log(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {

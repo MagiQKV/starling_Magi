@@ -1,8 +1,8 @@
 //! Adapter to actual game-owned menu values. No synthetic slot translation and
 //! no rules, recipe lookup or callbacks during validation or frozen write-back.
 //!
-//! The owners live in `LanHost::menus` (`lan_menus.rs`), outside the `GuestPlay` that
-//! `as_guest` lifts, so they stay reachable during a guest's turn. This adapter is not
+//! The owners live in `LanHost::menus` (`lan_menus.rs`), outside the `PlayerRecord` that
+//! `as_player` lifts, so they stay reachable during a guest's turn. This adapter is not
 //! yet a complete LAN read set: guest/backing-storage and registry versions still need
 //! to be bound before any subscribed production route may use it.
 use super::MenuId;

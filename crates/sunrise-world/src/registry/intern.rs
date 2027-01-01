@@ -1,9 +1,7 @@
 //! Retain numeric snapshots without retaining another copy of equal imported data.
 use super::{BlockRegistry, data::Data};
-use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
-};
+use std::sync::{Arc, LazyLock, Mutex};
+use sunrise_core::fast_hash::FxHashMap;
 
 /// Worker resources built for one payload, keyed by what the owner derived them from.
 pub(super) type SharedWorkers = Arc<Mutex<Vec<(usize, WorkerResource)>>>;
@@ -12,13 +10,13 @@ type WorkerResource = Arc<dyn std::any::Any + Send + Sync>;
 struct Snapshot {
     data: Arc<Data>,
     workers: SharedWorkers,
-    installations: HashMap<usize, &'static BlockRegistry>,
+    installations: sunrise_core::fast_hash::FxHashMap<usize, &'static BlockRegistry>, // LOOKUP
 }
 
 // Mod-list identities are never recycled: the owning installation is process-lived.
 // Separate mod lists never share a payload, even when their numeric rows happen to match.
-static SNAPSHOTS: LazyLock<Mutex<HashMap<usize, Vec<Snapshot>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SNAPSHOTS: LazyLock<Mutex<FxHashMap<usize, Vec<Snapshot>>>> = // LOOKUP
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
 impl BlockRegistry {
     /// The worker resource already shared under `owner`, else retain `resource` as it.
@@ -67,7 +65,7 @@ impl BlockRegistry {
             snapshots.push(Snapshot {
                 data: self.data.clone(),
                 workers: SharedWorkers::default(),
-                installations: HashMap::new(),
+                installations: sunrise_core::fast_hash::FxHashMap::default(),
             });
             snapshots
                 .last_mut()
@@ -98,6 +96,7 @@ impl BlockRegistry {
             data: self.data.clone(),
             shared_workers: self.shared_workers.clone(),
             saved_states: std::sync::RwLock::new(sunrise_core::fast_hash::FxHashMap::default()),
+            integer_properties: std::sync::OnceLock::new(),
         }))
     }
 }

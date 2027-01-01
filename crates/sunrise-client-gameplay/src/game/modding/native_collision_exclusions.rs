@@ -7,10 +7,12 @@ impl crate::game::ClientGame<'_> {
     /// Refused with no player of its own, and for boxes the set refuses; the set there was stays.
     pub fn set_collision_exclusions(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         boxes: &[[f64; 6]],
     ) -> Result<(), CollisionExclusionsError> {
-        let body = self
+        let body = lp
             .common
+            .pl
             .player
             .as_mut()
             .ok_or(CollisionExclusionsError::Stale)?;

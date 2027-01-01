@@ -7,6 +7,11 @@ use serde_json::Value;
 use std::borrow::Cow;
 use sunrise_core::identifier::Identifier;
 
+use crate::Text;
+use crate::wire::limits::{Budget, PAYLOAD_DECODE_BUDGET};
+use crate::wire::{MAX_DEPTH, Reader, Wire, WireError, WireSchema, Writer};
+use crate::world::custom_registries::{FrozenCustomRegistries, RegistryKey};
+
 /// How a registry's entries reach joining clients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -96,16 +101,12 @@ pub enum DatapackFieldKind {
         /// What the field holds when it is present.
         of: Box<DatapackFieldKind>,
     },
-    /// A JSON object whose `key` field names one of `variants`, with that variant's fields beside
-    /// it (vanilla's `Codec.dispatch`, `KeyDispatchCodec`). The id reads as `byNameCodec` reads
-    /// one (`growing` is `minecraft:growing`); an id no variant declares, or an absent key, fails
-    /// the entry. The variants are the declaring mod's alone: a dispatch other mods extend is a
-    /// custom registry of variant types, as vanilla's `BLOCK_PREDICATE_TYPE` is.
+    /// A JSON object whose `key` field selects a variant from [`DatapackVariants`] (declared list or custom variant registry).
     Dispatch {
         /// The key naming the variant (`type`).
         key: String,
-        /// The variants, each an id and the fields that follow it.
-        variants: Vec<DatapackVariant>,
+        /// Where the variants come from, each an id and the fields that follow it.
+        variants: DatapackVariants,
     },
     /// A vanilla `IntProvider` (`IntProviders.codec(min, max)`): an integer constant or a typed
     /// provider (`constant`, `uniform`, `biased_to_bottom`, `very_biased_to_bottom`, `clamped`,
@@ -144,6 +145,8 @@ pub enum DatapackFieldKind {
         /// The registry whose entries the holder set names (`minecraft:block`).
         registry: String,
     },
+    /// A text component (`ComponentSerialization.CODEC`) decoded into [`DatapackVanillaValue::TextComponent`], read with [`DatapackValue::as_text_component`].
+    TextComponent,
 }
 
 /// Why reading or evaluating a decoded vanilla datapack value handle failed.
@@ -342,6 +345,8 @@ pub trait VanillaValueDecoder {
     fn decode_block_predicate(&mut self, json: &str) -> Result<BlockPredicateValue, String>;
     /// Decode `RegistryCodecs.homogeneousList(registry)` (`minecraft:block`).
     fn decode_holder_set(&mut self, registry: &str, json: &str) -> Result<HolderSetValue, String>;
+    /// Decode `ComponentSerialization.CODEC`'s canonical JSON into the API's [`Text`].
+    fn decode_text_component(&mut self, json: &str) -> Result<Text, String>;
 }
 
 /// A decoder for schemas with no vanilla value kind: every decode is refused.
@@ -358,6 +363,9 @@ impl VanillaValueDecoder for NoVanillaValueDecoder {
         Err("vanilla value kinds require an engine decoder".into())
     }
     fn decode_holder_set(&mut self, _: &str, _: &str) -> Result<HolderSetValue, String> {
+        Err("vanilla value kinds require an engine decoder".into())
+    }
+    fn decode_text_component(&mut self, _: &str) -> Result<Text, String> {
         Err("vanilla value kinds require an engine decoder".into())
     }
 }
@@ -383,6 +391,72 @@ impl DatapackVariant {
             id: id.to_owned(),
             fields,
         }
+    }
+}
+
+/// Source of a [`DatapackFieldKind::Dispatch`]'s variants; registry sets resolve into [`Self::Declared`] when custom registries freeze.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum DatapackVariants {
+    /// The declaring mod's own list, fixed in the schema.
+    Declared(Vec<DatapackVariant>),
+    /// Custom registry of [`DatapackVariantSchema`] entries resolved at registration (no default; use [`DatapackField::optional`] if omittable).
+    Registry(RegistryKey<DatapackVariantSchema>),
+}
+
+impl DatapackVariants {
+    /// Returns inline variants if already declared, or empty while a registry set awaits startup resolution.
+    fn declared(&self) -> &[DatapackVariant] {
+        match self {
+            Self::Declared(variants) => variants,
+            Self::Registry(_) => &[],
+        }
+    }
+}
+
+// The wire form is the resolved list; registration turns registry sets into `Declared` first.
+impl Wire for DatapackVariants {
+    const MIN: usize = <Vec<DatapackVariant> as Wire>::MIN;
+
+    fn describe(schema: &mut WireSchema) -> u64
+    where
+        Self: 'static,
+    {
+        schema.named::<Self>(|schema| {
+            WireSchema::mix(
+                WireSchema::leaf("datapack-variants:declared-v1"),
+                <Vec<DatapackVariant> as Wire>::describe(schema),
+            )
+        })
+    }
+
+    fn put(&self, out: &mut Writer) {
+        match self {
+            Self::Declared(variants) => out.put(variants),
+            Self::Registry(_) => out.fail(WireError::Invalid(
+                "a dispatch over a variant registry is resolved at startup",
+            )),
+        }
+    }
+
+    fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
+        Ok(Self::Declared(input.take::<Vec<DatapackVariant>>()?))
+    }
+}
+
+/// Fields for one [`DatapackVariants::Registry`] entry; the variant id comes from the custom registry entry id.
+#[derive(Clone, Debug, PartialEq)]
+// exhaustive: a variant schema is its fields; a mod builds it directly
+// no wire: a custom registry entry's value stays in the process that registered it
+pub struct DatapackVariantSchema {
+    /// The fields beside the dispatch's key, in the order the decoded variant lists them.
+    pub fields: Vec<DatapackField>,
+}
+
+impl DatapackVariantSchema {
+    /// The variant schema `fields`.
+    pub fn new(fields: Vec<DatapackField>) -> Self {
+        Self { fields }
     }
 }
 
@@ -443,15 +517,11 @@ pub enum DatapackValue {
         /// The variant's fields.
         fields: Vec<(String, DatapackValue)>,
     },
-    /// A vanilla codec value ([`DatapackFieldKind::IntProvider`],
-    /// [`DatapackFieldKind::BlockStateProvider`], [`DatapackFieldKind::BlockPredicate`] or
-    /// [`DatapackFieldKind::HolderSet`]), boxed so recursive `DatapackValue` trees keep a small
-    /// stack frame.
+    /// A boxed vanilla codec value (`IntProvider`, `BlockStateProvider`, `BlockPredicate`, `HolderSet` or `TextComponent`).
     Vanilla(Box<DatapackVanillaValue>),
 }
 
-/// Payload of [`DatapackValue::Vanilla`]: the value's canonical JSON text (synced over snapshots
-/// and re-decoded on clients) paired with its per-load handle.
+/// Payload of [`DatapackValue::Vanilla`]: engine objects carry canonical JSON beside a per-load handle; text components carry the boxed decoded [`Text`].
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[derive(sunrise_mod_api_macros::Wire)]
@@ -485,6 +555,11 @@ pub enum DatapackVanillaValue {
         json: String,
         /// The handle into this load's decoded table.
         value: HolderSetValue,
+    },
+    /// A [`DatapackFieldKind::TextComponent`], boxed so the other variants keep a compact enum layout.
+    TextComponent {
+        /// The decoded component.
+        text: Box<Text>,
     },
 }
 
@@ -526,6 +601,13 @@ impl DatapackValue {
         }))
     }
 
+    /// A [`DatapackFieldKind::TextComponent`] value, for schema defaults or comparing read entries.
+    pub fn text_component(text: Text) -> Self {
+        Self::Vanilla(Box::new(DatapackVanillaValue::TextComponent {
+            text: Box::new(text),
+        }))
+    }
+
     /// The handle of a [`DatapackFieldKind::IntProvider`].
     pub fn as_int_provider(&self) -> Option<IntProviderValue> {
         match self {
@@ -564,6 +646,17 @@ impl DatapackValue {
         match self {
             Self::Vanilla(vanilla) => match vanilla.as_ref() {
                 DatapackVanillaValue::HolderSet { value, .. } => Some(*value),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The component of a [`DatapackFieldKind::TextComponent`].
+    pub fn as_text_component(&self) -> Option<&Text> {
+        match self {
+            Self::Vanilla(vanilla) => match vanilla.as_ref() {
+                DatapackVanillaValue::TextComponent { text } => Some(text),
                 _ => None,
             },
             _ => None,
@@ -705,17 +798,101 @@ pub enum DatapackRegistrationError {
     /// A field name is empty or repeated, or a dispatch variant's field is named like the
     /// dispatch's key.
     InvalidFieldName,
-    /// A field's kind is unusable: bounds that are not finite or `min > max`,
-    /// a scalar text field's `max_len` of 0, a list's `min_len` over its `max_len`, an
-    /// optional kind nested in another, a reference to a malformed registry key, a dispatch
-    /// with an empty key, no variants, or a variant id that is malformed or repeated, or a
-    /// holder set for a registry other than `minecraft:block`, at any depth.
+    /// A field's kind is unusable (invalid bounds, nested optional, malformed reference/dispatch, empty variant registry, or non-block holder set).
     InvalidFieldKind,
     /// A default is not a value of its field's kind, or is out of its bounds.
     InvalidDefault,
     /// A default's map has two keys naming the same key once ids are normalised.
     DuplicateKey,
 }
+
+/// Why resolving registry-backed dispatch variants failed at startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+// no wire: startup-only resolver failure formatted into installation refusals
+#[non_exhaustive]
+pub enum DispatchVariantResolveError {
+    /// A dispatch names a registry not declared as [`DatapackVariantSchema`] entries in this startup.
+    UnknownVariantRegistry {
+        /// The referenced custom registry key.
+        registry: String,
+        /// Enclosing variant registries on the active resolution path, outermost first.
+        chain: Vec<String>,
+    },
+    /// Expanding nested variant registries reached a registry already on the active path.
+    CyclicVariantRegistry {
+        /// The repeated custom registry key that closed the cycle.
+        registry: String,
+        /// The active registry chain ending with the repeated key.
+        chain: Vec<String>,
+    },
+    /// The resolved schema nests deeper than [`crate::wire::MAX_DEPTH`].
+    SchemaTooDeep {
+        /// The maximum allowed Wire nesting depth.
+        max_depth: usize,
+        /// The active variant registry chain where the limit was exceeded.
+        chain: Vec<String>,
+    },
+    /// Materializing the resolved schema would exceed [`crate::wire::limits::PAYLOAD_DECODE_BUDGET`].
+    SchemaTooLarge {
+        /// The byte budget for a materialized schema.
+        budget: usize,
+        /// The active variant registry chain where the budget was exceeded.
+        chain: Vec<String>,
+    },
+    /// An unresolved variant schema or the resolved schema failed schema validation.
+    InvalidSchema {
+        /// The schema validation failure.
+        error: DatapackRegistrationError,
+        /// Enclosing variant registries on the active resolution path, outermost first.
+        chain: Vec<String>,
+    },
+}
+
+fn format_registry_chain(chain: &[String]) -> String {
+    chain.join(" -> ")
+}
+
+impl std::fmt::Display for DispatchVariantResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownVariantRegistry { registry, chain } if chain.is_empty() => {
+                write!(f, "unknown variant registry {registry:?}")
+            }
+            Self::UnknownVariantRegistry { registry, chain } => write!(
+                f,
+                "unknown variant registry {registry:?} (via {})",
+                format_registry_chain(chain)
+            ),
+            Self::CyclicVariantRegistry { registry, chain } => write!(
+                f,
+                "cyclic variant registry {registry:?} ({})",
+                format_registry_chain(chain)
+            ),
+            Self::SchemaTooDeep { max_depth, chain } if chain.is_empty() => {
+                write!(f, "schema exceeds depth limit {max_depth}")
+            }
+            Self::SchemaTooDeep { max_depth, chain } => write!(
+                f,
+                "schema exceeds depth limit {max_depth} (via {})",
+                format_registry_chain(chain)
+            ),
+            Self::SchemaTooLarge { budget, chain } if chain.is_empty() => {
+                write!(f, "schema exceeds size budget of {budget} bytes")
+            }
+            Self::SchemaTooLarge { budget, chain } => write!(
+                f,
+                "schema exceeds size budget of {budget} bytes (via {})",
+                format_registry_chain(chain)
+            ),
+            Self::InvalidSchema { error, chain } if chain.is_empty() => write!(f, "{error:?}"),
+            Self::InvalidSchema { error, chain } => {
+                write!(f, "{error:?} (via {})", format_registry_chain(chain))
+            }
+        }
+    }
+}
+
+impl std::error::Error for DispatchVariantResolveError {}
 
 /// A registry the mod declared, as the game reads it.
 #[derive(Clone, Debug, PartialEq)]
@@ -796,8 +973,7 @@ pub enum DatapackDecodeError {
         /// The id it names, normalised.
         id: String,
     },
-    /// A vanilla value kind (`IntProvider`, `BlockStateProvider`, `BlockPredicate` or
-    /// `HolderSet`) whose JSON the engine's vanilla codec refused.
+    /// A vanilla value kind (`IntProvider`, `BlockStateProvider`, `BlockPredicate`, `HolderSet` or `TextComponent`) whose JSON the engine codec refused.
     InvalidVanillaValue {
         /// The offending value's path (`behavior.blocks_to_grow`).
         field: String,
@@ -891,21 +1067,10 @@ impl DatapackFieldKind {
                 true
             }
             Self::Dispatch { key, variants } => {
-                for (index, variant) in variants.iter().enumerate() {
-                    if !canonical_id(&variant.id)
-                        || variants[..index].iter().any(|seen| seen.id == variant.id)
-                    {
-                        return Err(DatapackRegistrationError::InvalidFieldKind);
-                    }
-                    if variant.fields.iter().any(|field| field.name == *key) {
-                        return Err(DatapackRegistrationError::InvalidFieldName);
-                    }
-                    check_schema(&variant.fields)?;
-                }
-                !key.is_empty() && !variants.is_empty()
+                !key.is_empty() && check_dispatch_variants(key, variants)?
             }
             Self::IntProvider { min, max } => min <= max,
-            Self::BlockStateProvider | Self::BlockPredicate => true,
+            Self::BlockStateProvider | Self::BlockPredicate | Self::TextComponent => true,
             Self::HolderSet { registry } => registry == "minecraft:block",
         };
         if ok {
@@ -958,6 +1123,7 @@ impl DatapackFieldKind {
             (Self::Optional { .. }, DatapackValue::Absent) => true,
             (Self::Optional { of }, value) => of.accepts(value),
             (Self::Dispatch { variants, .. }, DatapackValue::Variant { id, fields }) => variants
+                .declared()
                 .iter()
                 .find(|variant| variant.id == *id)
                 .is_some_and(|variant| record_accepts(&variant.fields, fields)),
@@ -984,6 +1150,10 @@ impl DatapackFieldKind {
                     ..
                 } if value_registry == registry && serde_json::from_str::<Value>(json).is_ok()
             ),
+            (Self::TextComponent, DatapackValue::Vanilla(vanilla)) => matches!(
+                vanilla.as_ref(),
+                DatapackVanillaValue::TextComponent { text } if text.validate().is_ok()
+            ),
             _ => false,
         }
     }
@@ -1002,7 +1172,33 @@ impl DatapackFieldKind {
             Self::BlockStateProvider => "block state or block state provider",
             Self::BlockPredicate => "block predicate object",
             Self::HolderSet { .. } => "block id, tag, or list",
+            Self::TextComponent => "text component",
         }
+    }
+}
+
+/// Validates a dispatch's declared variants or variant-registry id at registration, returning whether it can match entries.
+fn check_dispatch_variants(
+    key: &str,
+    variants: &DatapackVariants,
+) -> Result<bool, DatapackRegistrationError> {
+    match variants {
+        DatapackVariants::Declared(variants) => {
+            for (index, variant) in variants.iter().enumerate() {
+                if !canonical_id(&variant.id)
+                    || variants[..index].iter().any(|seen| seen.id == variant.id)
+                {
+                    return Err(DatapackRegistrationError::InvalidFieldKind);
+                }
+                if variant.fields.iter().any(|field| field.name == key) {
+                    return Err(DatapackRegistrationError::InvalidFieldName);
+                }
+                check_schema(&variant.fields)?;
+            }
+            Ok(!variants.is_empty())
+        }
+        // The registry's entries are checked when they are read, after they freeze.
+        DatapackVariants::Registry(registry) => Ok(valid_namespaced(registry.id())),
     }
 }
 
@@ -1048,7 +1244,7 @@ pub(super) fn references<'v>(
             }
         }
         (DatapackFieldKind::Dispatch { variants, .. }, DatapackValue::Variant { id, fields }) => {
-            let Some(variant) = variants.iter().find(|variant| variant.id == *id) else {
+            let Some(variant) = variants.declared().iter().find(|variant| variant.id == *id) else {
                 return;
             };
             for (field, (_, v)) in variant.fields.iter().zip(fields) {
@@ -1082,6 +1278,398 @@ pub(crate) fn check_schema(fields: &[DatapackField]) -> Result<(), DatapackRegis
         }
     }
     Ok(())
+}
+
+/// Resolves every [`DatapackVariants::Registry`] in `fields` into inline variants under [`MAX_DEPTH`] and [`PAYLOAD_DECODE_BUDGET`], checking cycles and schemas.
+pub fn resolve_dispatch_variants(
+    fields: &mut [DatapackField],
+    registries: &FrozenCustomRegistries,
+) -> Result<(), DispatchVariantResolveError> {
+    let max_depth = usize::from(MAX_DEPTH);
+    let mut budget = Budget::payload();
+    let mut active = Vec::new();
+    preflight_fields(fields, 0, max_depth, &mut budget, &active)?;
+    check_schema(fields).map_err(|error| DispatchVariantResolveError::InvalidSchema {
+        error,
+        chain: Vec::new(),
+    })?;
+    resolve_dispatches(fields, registries, 0, max_depth, &mut active, &mut budget)?;
+    check_schema(fields).map_err(|error| DispatchVariantResolveError::InvalidSchema {
+        error,
+        chain: Vec::new(),
+    })
+}
+
+fn resolve_dispatches(
+    fields: &mut [DatapackField],
+    registries: &FrozenCustomRegistries,
+    depth: usize,
+    max_depth: usize,
+    active: &mut Vec<String>,
+    budget: &mut Budget,
+) -> Result<(), DispatchVariantResolveError> {
+    for field in fields {
+        let kind_depth = depth + 2;
+        if kind_depth > max_depth {
+            return Err(DispatchVariantResolveError::SchemaTooDeep {
+                max_depth,
+                chain: active.clone(),
+            });
+        }
+        resolve_dispatch_kind(
+            &mut field.kind,
+            registries,
+            kind_depth,
+            max_depth,
+            active,
+            budget,
+        )?;
+    }
+    Ok(())
+}
+
+fn resolve_dispatch_kind(
+    kind: &mut DatapackFieldKind,
+    registries: &FrozenCustomRegistries,
+    depth: usize,
+    max_depth: usize,
+    active: &mut Vec<String>,
+    budget: &mut Budget,
+) -> Result<(), DispatchVariantResolveError> {
+    match kind {
+        DatapackFieldKind::List { of, .. } | DatapackFieldKind::Optional { of } => {
+            let inner_depth = depth + 2;
+            if inner_depth > max_depth {
+                return Err(DispatchVariantResolveError::SchemaTooDeep {
+                    max_depth,
+                    chain: active.clone(),
+                });
+            }
+            resolve_dispatch_kind(of, registries, inner_depth, max_depth, active, budget)
+        }
+        DatapackFieldKind::Map { value, .. } => {
+            let inner_depth = depth + 2;
+            if inner_depth > max_depth {
+                return Err(DispatchVariantResolveError::SchemaTooDeep {
+                    max_depth,
+                    chain: active.clone(),
+                });
+            }
+            resolve_dispatch_kind(value, registries, inner_depth, max_depth, active, budget)
+        }
+        DatapackFieldKind::Record { fields } => {
+            resolve_dispatches(fields, registries, depth, max_depth, active, budget)
+        }
+        DatapackFieldKind::Dispatch { key, variants } => match variants {
+            DatapackVariants::Registry(registry_key) => {
+                let reg_id = registry_key.id();
+                if active.iter().any(|seen| seen == reg_id) {
+                    let mut chain = active.clone();
+                    chain.push(reg_id.to_owned());
+                    return Err(DispatchVariantResolveError::CyclicVariantRegistry {
+                        registry: reg_id.to_owned(),
+                        chain,
+                    });
+                }
+                let registry =
+                    registries
+                        .get::<DatapackVariantSchema>(reg_id)
+                        .ok_or_else(|| DispatchVariantResolveError::UnknownVariantRegistry {
+                            registry: reg_id.to_owned(),
+                            chain: active.clone(),
+                        })?;
+                active.push(reg_id.to_owned());
+                let result = (|| {
+                    if registry.is_empty() {
+                        return Err(DispatchVariantResolveError::InvalidSchema {
+                            error: DatapackRegistrationError::InvalidFieldKind,
+                            chain: active.clone(),
+                        });
+                    }
+                    let variant_depth = depth + 1;
+                    if variant_depth > max_depth {
+                        return Err(DispatchVariantResolveError::SchemaTooDeep {
+                            max_depth,
+                            chain: active.clone(),
+                        });
+                    }
+                    budget
+                        .charge::<DatapackVariant>(registry.len())
+                        .map_err(|_| DispatchVariantResolveError::SchemaTooLarge {
+                            budget: PAYLOAD_DECODE_BUDGET,
+                            chain: active.clone(),
+                        })?;
+                    let mut resolved = Vec::with_capacity(registry.len());
+                    for (_, id, schema) in registry.iter() {
+                        if schema.fields.iter().any(|field| field.name == *key) {
+                            return Err(DispatchVariantResolveError::InvalidSchema {
+                                error: DatapackRegistrationError::InvalidFieldName,
+                                chain: active.clone(),
+                            });
+                        }
+                        budget.bytes(id.as_str().len() as u64).map_err(|_| {
+                            DispatchVariantResolveError::SchemaTooLarge {
+                                budget: PAYLOAD_DECODE_BUDGET,
+                                chain: active.clone(),
+                            }
+                        })?;
+                        preflight_fields(&schema.fields, variant_depth, max_depth, budget, active)?;
+                        let mut variant_fields = schema.fields.clone();
+                        normalize_defaults(&mut variant_fields).map_err(|error| {
+                            DispatchVariantResolveError::InvalidSchema {
+                                error,
+                                chain: active.clone(),
+                            }
+                        })?;
+                        // Validate unresolved variant fields before nested registry expansion.
+                        check_schema(&variant_fields).map_err(|error| {
+                            DispatchVariantResolveError::InvalidSchema {
+                                error,
+                                chain: active.clone(),
+                            }
+                        })?;
+                        resolved.push(DatapackVariant {
+                            id: id.to_string(),
+                            fields: variant_fields,
+                        });
+                    }
+                    // A variant's own fields can hold a dispatch of their own.
+                    for variant in &mut resolved {
+                        resolve_dispatches(
+                            &mut variant.fields,
+                            registries,
+                            variant_depth,
+                            max_depth,
+                            active,
+                            budget,
+                        )?;
+                    }
+                    Ok(resolved)
+                })();
+                active.pop();
+                *variants = DatapackVariants::Declared(result?);
+                Ok(())
+            }
+            DatapackVariants::Declared(variants) => {
+                let variant_depth = depth + 1;
+                if !variants.is_empty() && variant_depth > max_depth {
+                    return Err(DispatchVariantResolveError::SchemaTooDeep {
+                        max_depth,
+                        chain: active.clone(),
+                    });
+                }
+                for variant in variants {
+                    resolve_dispatches(
+                        &mut variant.fields,
+                        registries,
+                        variant_depth,
+                        max_depth,
+                        active,
+                        budget,
+                    )?;
+                }
+                Ok(())
+            }
+        },
+        _ => Ok(()),
+    }
+}
+
+fn preflight_fields(
+    fields: &[DatapackField],
+    depth: usize,
+    max_depth: usize,
+    budget: &mut Budget,
+    chain: &[String],
+) -> Result<(), DispatchVariantResolveError> {
+    let too_large = |_| DispatchVariantResolveError::SchemaTooLarge {
+        budget: PAYLOAD_DECODE_BUDGET,
+        chain: chain.to_vec(),
+    };
+    budget
+        .charge::<DatapackField>(fields.len())
+        .map_err(too_large)?;
+    for field in fields {
+        let field_depth = depth + 1;
+        let kind_depth = field_depth + 1;
+        if kind_depth > max_depth {
+            return Err(DispatchVariantResolveError::SchemaTooDeep {
+                max_depth,
+                chain: chain.to_vec(),
+            });
+        }
+        budget.bytes(field.name.len() as u64).map_err(too_large)?;
+        if let Some(default) = &field.default {
+            preflight_value(default, field_depth, max_depth, budget, chain)?;
+        }
+        preflight_kind(&field.kind, kind_depth, max_depth, budget, chain)?;
+    }
+    Ok(())
+}
+
+fn preflight_kind(
+    kind: &DatapackFieldKind,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut Budget,
+    chain: &[String],
+) -> Result<(), DispatchVariantResolveError> {
+    let too_large = |_| DispatchVariantResolveError::SchemaTooLarge {
+        budget: PAYLOAD_DECODE_BUDGET,
+        chain: chain.to_vec(),
+    };
+    match kind {
+        DatapackFieldKind::Reference { registry } | DatapackFieldKind::HolderSet { registry } => {
+            budget.bytes(registry.len() as u64).map_err(too_large)
+        }
+        DatapackFieldKind::List { of, .. } | DatapackFieldKind::Optional { of } => {
+            let inner_depth = depth + 2;
+            if inner_depth > max_depth {
+                return Err(DispatchVariantResolveError::SchemaTooDeep {
+                    max_depth,
+                    chain: chain.to_vec(),
+                });
+            }
+            budget.charge::<DatapackFieldKind>(1).map_err(too_large)?;
+            preflight_kind(of, inner_depth, max_depth, budget, chain)
+        }
+        DatapackFieldKind::Map { key, value } => {
+            if let DatapackKeyKind::Reference { registry } = key {
+                budget.bytes(registry.len() as u64).map_err(too_large)?;
+            }
+            let inner_depth = depth + 2;
+            if inner_depth > max_depth {
+                return Err(DispatchVariantResolveError::SchemaTooDeep {
+                    max_depth,
+                    chain: chain.to_vec(),
+                });
+            }
+            budget.charge::<DatapackFieldKind>(1).map_err(too_large)?;
+            preflight_kind(value, inner_depth, max_depth, budget, chain)
+        }
+        DatapackFieldKind::Record { fields } => {
+            preflight_fields(fields, depth, max_depth, budget, chain)
+        }
+        DatapackFieldKind::Dispatch { key, variants } => {
+            budget.bytes(key.len() as u64).map_err(too_large)?;
+            if let DatapackVariants::Declared(variants) = variants {
+                let variant_depth = depth + 1;
+                if !variants.is_empty() && variant_depth > max_depth {
+                    return Err(DispatchVariantResolveError::SchemaTooDeep {
+                        max_depth,
+                        chain: chain.to_vec(),
+                    });
+                }
+                budget
+                    .charge::<DatapackVariant>(variants.len())
+                    .map_err(too_large)?;
+                for variant in variants {
+                    budget.bytes(variant.id.len() as u64).map_err(too_large)?;
+                    preflight_fields(&variant.fields, variant_depth, max_depth, budget, chain)?;
+                }
+            }
+            Ok(())
+        }
+        DatapackFieldKind::Bool
+        | DatapackFieldKind::Int { .. }
+        | DatapackFieldKind::Float { .. }
+        | DatapackFieldKind::Text { .. }
+        | DatapackFieldKind::Identifier
+        | DatapackFieldKind::IntProvider { .. }
+        | DatapackFieldKind::BlockStateProvider
+        | DatapackFieldKind::BlockPredicate
+        | DatapackFieldKind::TextComponent => Ok(()),
+    }
+}
+
+fn preflight_value(
+    value: &DatapackValue,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut Budget,
+    chain: &[String],
+) -> Result<(), DispatchVariantResolveError> {
+    let next_depth = depth + 1;
+    if next_depth > max_depth {
+        return Err(DispatchVariantResolveError::SchemaTooDeep {
+            max_depth,
+            chain: chain.to_vec(),
+        });
+    }
+    let too_large = |_| DispatchVariantResolveError::SchemaTooLarge {
+        budget: PAYLOAD_DECODE_BUDGET,
+        chain: chain.to_vec(),
+    };
+    match value {
+        DatapackValue::Text(text) => budget.bytes(text.len() as u64).map_err(too_large),
+        DatapackValue::List(items) => {
+            budget
+                .charge::<DatapackValue>(items.len())
+                .map_err(too_large)?;
+            for item in items {
+                preflight_value(item, next_depth, max_depth, budget, chain)?;
+            }
+            Ok(())
+        }
+        DatapackValue::Map(pairs) | DatapackValue::Record(pairs) => {
+            budget
+                .charge::<(String, DatapackValue)>(pairs.len())
+                .map_err(too_large)?;
+            for (key, value) in pairs {
+                budget.bytes(key.len() as u64).map_err(too_large)?;
+                preflight_value(value, next_depth, max_depth, budget, chain)?;
+            }
+            Ok(())
+        }
+        DatapackValue::Variant { id, fields } => {
+            budget.bytes(id.len() as u64).map_err(too_large)?;
+            budget
+                .charge::<(String, DatapackValue)>(fields.len())
+                .map_err(too_large)?;
+            for (key, value) in fields {
+                budget.bytes(key.len() as u64).map_err(too_large)?;
+                preflight_value(value, next_depth, max_depth, budget, chain)?;
+            }
+            Ok(())
+        }
+        DatapackValue::Vanilla(vanilla) => {
+            budget
+                .charge::<DatapackVanillaValue>(1)
+                .map_err(too_large)?;
+            // `Box<DatapackVanillaValue>` and the enum each take one Wire envelope.
+            if next_depth + 2 > max_depth {
+                return Err(DispatchVariantResolveError::SchemaTooDeep {
+                    max_depth,
+                    chain: chain.to_vec(),
+                });
+            }
+            match vanilla.as_ref() {
+                DatapackVanillaValue::IntProvider { json, .. }
+                | DatapackVanillaValue::BlockStateProvider { json, .. }
+                | DatapackVanillaValue::BlockPredicate { json, .. } => {
+                    budget.bytes(json.len() as u64).map_err(too_large)
+                }
+                DatapackVanillaValue::HolderSet { registry, json, .. } => budget
+                    .bytes(registry.len().saturating_add(json.len()) as u64)
+                    .map_err(too_large),
+                DatapackVanillaValue::TextComponent { text } => {
+                    // `Box<Text>` takes one more Wire envelope on top of `Box<DatapackVanillaValue>` and the enum.
+                    if next_depth + 3 > max_depth {
+                        return Err(DispatchVariantResolveError::SchemaTooDeep {
+                            max_depth,
+                            chain: chain.to_vec(),
+                        });
+                    }
+                    budget.charge::<Text>(1).map_err(too_large)?;
+                    budget.bytes(text.heap_bytes() as u64).map_err(too_large)
+                }
+            }
+        }
+        DatapackValue::Bool(_)
+        | DatapackValue::Int(_)
+        | DatapackValue::Float(_)
+        | DatapackValue::Absent => Ok(()),
+    }
 }
 
 /// Whether a map anywhere in `value` has a key twice.
@@ -1125,9 +1713,15 @@ fn normalize_kind(kind: &mut DatapackFieldKind) -> Result<(), DatapackRegistrati
         }
         DatapackFieldKind::Map { value, .. } => normalize_kind(value),
         DatapackFieldKind::Record { fields } => normalize_defaults(fields),
-        DatapackFieldKind::Dispatch { variants, .. } => variants
-            .iter_mut()
-            .try_for_each(|variant| normalize_defaults(&mut variant.fields)),
+        DatapackFieldKind::Dispatch { variants, .. } => {
+            if let DatapackVariants::Declared(variants) = variants {
+                for variant in variants {
+                    normalize_defaults(&mut variant.fields)?;
+                }
+            }
+            // A registry set's variants are normalised when registration resolves it.
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1167,7 +1761,7 @@ fn normalize_value(
         (DatapackFieldKind::Optional { of }, value) => normalize_value(of, value),
         (DatapackFieldKind::Dispatch { variants, .. }, DatapackValue::Variant { id, fields }) => {
             normalize_id(id)?;
-            let Some(variant) = variants.iter().find(|variant| variant.id == *id) else {
+            let Some(variant) = variants.declared().iter().find(|variant| variant.id == *id) else {
                 return Ok(());
             };
             variant
@@ -1225,13 +1819,15 @@ fn kind_has_vanilla(kind: &DatapackFieldKind) -> bool {
         DatapackFieldKind::IntProvider { .. }
         | DatapackFieldKind::BlockStateProvider
         | DatapackFieldKind::BlockPredicate
-        | DatapackFieldKind::HolderSet { .. } => true,
+        | DatapackFieldKind::HolderSet { .. }
+        | DatapackFieldKind::TextComponent => true,
         DatapackFieldKind::List { of, .. } | DatapackFieldKind::Optional { of } => {
             kind_has_vanilla(of)
         }
         DatapackFieldKind::Map { value, .. } => kind_has_vanilla(value),
         DatapackFieldKind::Record { fields } => schema_has_vanilla_kind(fields),
         DatapackFieldKind::Dispatch { variants, .. } => variants
+            .declared()
             .iter()
             .any(|variant| schema_has_vanilla_kind(&variant.fields)),
         _ => false,
@@ -1310,7 +1906,7 @@ pub(super) fn bind_vanilla_values(
                 bind_vanilla_values(&field.kind, v, &joined(path, &field.name), decoder)
             }),
         (DatapackFieldKind::Dispatch { variants, .. }, DatapackValue::Variant { id, fields }) => {
-            let Some(variant) = variants.iter().find(|variant| variant.id == *id) else {
+            let Some(variant) = variants.declared().iter().find(|variant| variant.id == *id) else {
                 return Ok(());
             };
             variant
@@ -1338,6 +1934,8 @@ pub(super) fn unbind_vanilla_values(value: &mut DatapackValue) {
                 *value = BlockPredicateValue::UNBOUND;
             }
             DatapackVanillaValue::HolderSet { value, .. } => *value = HolderSetValue::UNBOUND,
+            // A component arrives decoded and holds no load-bound handle.
+            DatapackVanillaValue::TextComponent { .. } => {}
         },
         DatapackValue::List(items) => items.iter_mut().for_each(unbind_vanilla_values),
         DatapackValue::Map(pairs)
@@ -1792,7 +2390,7 @@ fn decode_value(
             let id = Identifier::parse(named)
                 .map_err(|_| DatapackDecodeError::InvalidIdentifier { field: at.clone() })?
                 .to_string();
-            let Some(variant) = variants.iter().find(|variant| variant.id == id) else {
+            let Some(variant) = variants.declared().iter().find(|variant| variant.id == id) else {
                 return Err(DatapackDecodeError::UnknownVariant { field: at, id });
             };
             let fields = decode_fields(
@@ -1853,6 +2451,19 @@ fn decode_value(
                     registry: registry.clone(),
                     json: text,
                     value,
+                },
+            )))
+        }
+        DatapackFieldKind::TextComponent => {
+            let text = decoder
+                .decode_text_component(&json.to_canonical_json())
+                .map_err(|reason| DatapackDecodeError::InvalidVanillaValue {
+                    field: name(),
+                    reason,
+                })?;
+            Ok(DatapackValue::Vanilla(Box::new(
+                DatapackVanillaValue::TextComponent {
+                    text: Box::new(text),
                 },
             )))
         }
@@ -2650,7 +3261,7 @@ pub(crate) mod tests {
                 "behavior",
                 DatapackFieldKind::Dispatch {
                     key: "type".into(),
-                    variants: vec![
+                    variants: DatapackVariants::Declared(vec![
                         DatapackVariant::new(
                             "example:growing_plant",
                             vec![
@@ -2674,7 +3285,7 @@ pub(crate) mod tests {
                                 DatapackValue::Int(1),
                             )],
                         ),
-                    ],
+                    ]),
                 },
             )],
             ..spell()
@@ -2775,7 +3386,7 @@ pub(crate) mod tests {
                 "a",
                 DatapackFieldKind::Dispatch {
                     key: key.into(),
-                    variants,
+                    variants: DatapackVariants::Declared(variants),
                 },
             )]
         };
@@ -2836,7 +3447,10 @@ pub(crate) mod tests {
                 "a",
                 DatapackFieldKind::Dispatch {
                     key: "type".into(),
-                    variants: vec![DatapackVariant::new("example:a", bool_field())],
+                    variants: DatapackVariants::Declared(vec![DatapackVariant::new(
+                        "example:a",
+                        bool_field(),
+                    )]),
                 },
                 default,
             )]
@@ -2854,6 +3468,563 @@ pub(crate) mod tests {
                 fields: vec![("x".into(), DatapackValue::Bool(true))],
             })),
             Err(E::InvalidDefault)
+        );
+    }
+
+    /// The variant registry a dispatch can read: `example:serializers`, one entry per variant type.
+    const SERIALIZERS: RegistryKey<DatapackVariantSchema> = RegistryKey::new("example:serializers");
+
+    /// Frozen variant registries holding `(registry id, [(entry id, fields)])`.
+    fn variant_registries(
+        groups: Vec<(&str, Vec<(&str, Vec<DatapackField>)>)>,
+    ) -> FrozenCustomRegistries {
+        let directories = groups
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (registry_id, entries))| {
+                let entries = entries
+                    .into_iter()
+                    .map(|(id, fields)| {
+                        (
+                            Identifier::parse(id).unwrap(),
+                            Box::new(DatapackVariantSchema::new(fields))
+                                as Box<dyn std::any::Any + Send + Sync>,
+                        )
+                    })
+                    .collect();
+                crate::world::custom_registries::CustomRegistryFreezer::of::<DatapackVariantSchema>(
+                )
+                .freeze(
+                    slot as u32,
+                    Identifier::parse(registry_id).unwrap(),
+                    false,
+                    None,
+                    entries,
+                )
+            })
+            .collect();
+        FrozenCustomRegistries::from_directories(directories)
+    }
+
+    /// A frozen `example:serializers` holding `(entry id, fields)` in that order.
+    fn serializers(entries: Vec<(&str, Vec<DatapackField>)>) -> FrozenCustomRegistries {
+        variant_registries(vec![("example:serializers", entries)])
+    }
+
+    fn dispatch_over(registry: RegistryKey<DatapackVariantSchema>) -> Vec<DatapackField> {
+        vec![DatapackField::required(
+            "behavior",
+            DatapackFieldKind::Dispatch {
+                key: "type".into(),
+                variants: DatapackVariants::Registry(registry),
+            },
+        )]
+    }
+
+    /// `example:behavior`, its `behavior` field dispatched over [`SERIALIZERS`].
+    fn registry_dispatch() -> Vec<DatapackField> {
+        dispatch_over(SERIALIZERS)
+    }
+
+    /// `#7677`: a registry-backed dispatch resolves to its custom registry entries once frozen.
+    #[test]
+    fn a_dispatch_over_a_variant_registry_resolves_to_its_entries() {
+        let mut fields = registry_dispatch();
+        // A registry set validates before startup and accepts no default.
+        assert_eq!(check_schema(&fields), Ok(()));
+        assert_eq!(
+            check_schema(&[DatapackField::with_default(
+                "behavior",
+                fields[0].kind.clone(),
+                DatapackValue::Variant {
+                    id: "example:growing_plant".into(),
+                    fields: vec![("max_height".into(), DatapackValue::Int(8))],
+                },
+            )]),
+            Err(DatapackRegistrationError::InvalidDefault)
+        );
+        resolve_dispatch_variants(
+            &mut fields,
+            &serializers(vec![
+                (
+                    "example:growing_plant",
+                    vec![DatapackField::required(
+                        "max_height",
+                        DatapackFieldKind::Int { min: 1, max: 64 },
+                    )],
+                ),
+                (
+                    "addon:slurry",
+                    vec![DatapackField::required(
+                        "blocks",
+                        DatapackFieldKind::Int { min: 1, max: 8 },
+                    )],
+                ),
+            ]),
+        )
+        .unwrap();
+        let DatapackFieldKind::Dispatch { variants, .. } = &fields[0].kind else {
+            panic!("the field is a dispatch");
+        };
+        let DatapackVariants::Declared(variants) = variants else {
+            panic!("registration resolves a registry set into its entries");
+        };
+        assert_eq!(
+            variants
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>(),
+            ["example:growing_plant", "addon:slurry"],
+            "the registry's entries in registration order"
+        );
+        let declaration = DatapackRegistryDeclaration {
+            mod_id: "example".into(),
+            key: "example:behavior".into(),
+            fields: fields.clone(),
+            sync: DatapackRegistrySync::ServerOnly,
+        };
+        // The dependent mod's variant decodes beside its key, as the declaring mod's does.
+        let entry = declaration
+            .decode_entry(r#"{"behavior":{"type":"addon:slurry","blocks":3}}"#)
+            .unwrap();
+        let behavior = entry.get("behavior").unwrap();
+        assert_eq!(behavior.variant_id(), Some("addon:slurry"));
+        assert_eq!(behavior.get("blocks"), Some(&DatapackValue::Int(3)));
+        // The resolved variant's own bounds apply.
+        assert_eq!(
+            declaration
+                .decode_entry(r#"{"behavior":{"type":"addon:slurry","blocks":9}}"#)
+                .unwrap_err(),
+            DatapackDecodeError::OutOfRange {
+                field: "behavior.blocks".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_dispatch_registry_that_is_missing_empty_or_another_type_refuses() {
+        use DatapackRegistrationError as RegErr;
+        use DispatchVariantResolveError as E;
+        const MISSING: RegistryKey<DatapackVariantSchema> = RegistryKey::new("example:missing");
+        let resolves = |registries: &FrozenCustomRegistries| {
+            let mut fields = registry_dispatch();
+            resolve_dispatch_variants(&mut fields, registries)
+        };
+        // No mod declared the registry in this startup.
+        let missing = resolves(&FrozenCustomRegistries::default()).unwrap_err();
+        assert_eq!(
+            missing,
+            E::UnknownVariantRegistry {
+                registry: "example:serializers".into(),
+                chain: Vec::new(),
+            }
+        );
+        assert!(missing.to_string().contains("example:serializers"));
+        // The same id declared with another entry type.
+        let wrong_type = FrozenCustomRegistries::from_directories(vec![
+            crate::world::custom_registries::CustomRegistryFreezer::of::<u32>().freeze(
+                0,
+                Identifier::parse("example:serializers").unwrap(),
+                false,
+                None,
+                vec![(Identifier::parse("example:x").unwrap(), Box::new(1u32))],
+            ),
+        ]);
+        assert_eq!(
+            resolves(&wrong_type),
+            Err(E::UnknownVariantRegistry {
+                registry: "example:serializers".into(),
+                chain: Vec::new(),
+            })
+        );
+        // A nested missing registry names both the missing key and the enclosing registry chain.
+        let nested_missing = resolves(&serializers(vec![(
+            "example:outer",
+            vec![DatapackField::required(
+                "inner",
+                DatapackFieldKind::Dispatch {
+                    key: "type".into(),
+                    variants: DatapackVariants::Registry(MISSING),
+                },
+            )],
+        )]))
+        .unwrap_err();
+        assert_eq!(
+            nested_missing,
+            E::UnknownVariantRegistry {
+                registry: "example:missing".into(),
+                chain: vec!["example:serializers".into()],
+            }
+        );
+        let nested_text = nested_missing.to_string();
+        assert!(nested_text.contains("example:missing"));
+        assert!(nested_text.contains("example:serializers"));
+        // A dispatch over nothing cannot name a variant.
+        assert_eq!(
+            resolves(&serializers(Vec::new())),
+            Err(E::InvalidSchema {
+                error: RegErr::InvalidFieldKind,
+                chain: vec!["example:serializers".into()],
+            })
+        );
+        // A variant field named like the dispatch's key could never be read.
+        assert_eq!(
+            resolves(&serializers(vec![(
+                "example:a",
+                vec![DatapackField::required("type", DatapackFieldKind::Bool)],
+            )])),
+            Err(E::InvalidSchema {
+                error: RegErr::InvalidFieldName,
+                chain: vec!["example:serializers".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn a_dispatch_registry_cycle_refuses_with_chain() {
+        use DispatchVariantResolveError as E;
+        const ALPHA: RegistryKey<DatapackVariantSchema> = RegistryKey::new("example:alpha");
+        const BETA: RegistryKey<DatapackVariantSchema> = RegistryKey::new("example:beta");
+
+        // Self-cycle: `example:serializers` -> `example:serializers`.
+        let mut self_fields = registry_dispatch();
+        let self_err = resolve_dispatch_variants(
+            &mut self_fields,
+            &serializers(vec![(
+                "example:loop",
+                vec![DatapackField::required(
+                    "next",
+                    DatapackFieldKind::Dispatch {
+                        key: "type".into(),
+                        variants: DatapackVariants::Registry(SERIALIZERS),
+                    },
+                )],
+            )]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            self_err,
+            E::CyclicVariantRegistry {
+                registry: "example:serializers".into(),
+                chain: vec!["example:serializers".into(), "example:serializers".into()],
+            }
+        );
+        assert!(
+            self_err
+                .to_string()
+                .contains("example:serializers -> example:serializers")
+        );
+
+        // Mutual cycle: `example:alpha` -> `example:beta` -> `example:alpha`.
+        let mut mutual_fields = dispatch_over(ALPHA);
+        let mutual_err = resolve_dispatch_variants(
+            &mut mutual_fields,
+            &variant_registries(vec![
+                (
+                    "example:alpha",
+                    vec![(
+                        "example:to_beta",
+                        vec![DatapackField::required(
+                            "next",
+                            DatapackFieldKind::Dispatch {
+                                key: "type".into(),
+                                variants: DatapackVariants::Registry(BETA),
+                            },
+                        )],
+                    )],
+                ),
+                (
+                    "example:beta",
+                    vec![(
+                        "example:to_alpha",
+                        vec![DatapackField::required(
+                            "back",
+                            DatapackFieldKind::Dispatch {
+                                key: "type".into(),
+                                variants: DatapackVariants::Registry(ALPHA),
+                            },
+                        )],
+                    )],
+                ),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            mutual_err,
+            E::CyclicVariantRegistry {
+                registry: "example:alpha".into(),
+                chain: vec![
+                    "example:alpha".into(),
+                    "example:beta".into(),
+                    "example:alpha".into(),
+                ],
+            }
+        );
+        assert!(
+            mutual_err
+                .to_string()
+                .contains("example:alpha -> example:beta -> example:alpha")
+        );
+    }
+
+    #[test]
+    fn a_dispatch_registry_dag_allows_bounded_reuse_and_enforces_depth_and_size_bounds() {
+        use DispatchVariantResolveError as E;
+        const LEAF: RegistryKey<DatapackVariantSchema> = RegistryKey::new("example:leaf");
+        const DEPTH_KEYS: [RegistryKey<DatapackVariantSchema>; 11] = [
+            RegistryKey::new("example:d0"),
+            RegistryKey::new("example:d1"),
+            RegistryKey::new("example:d2"),
+            RegistryKey::new("example:d3"),
+            RegistryKey::new("example:d4"),
+            RegistryKey::new("example:d5"),
+            RegistryKey::new("example:d6"),
+            RegistryKey::new("example:d7"),
+            RegistryKey::new("example:d8"),
+            RegistryKey::new("example:d9"),
+            RegistryKey::new("example:d10"),
+        ];
+
+        // Acyclic sibling reuse (diamond DAG) resolves cleanly and decodes both branches.
+        let mut diamond = registry_dispatch();
+        resolve_dispatch_variants(
+            &mut diamond,
+            &variant_registries(vec![
+                (
+                    "example:serializers",
+                    vec![
+                        (
+                            "example:left",
+                            vec![DatapackField::required(
+                                "child",
+                                DatapackFieldKind::Dispatch {
+                                    key: "type".into(),
+                                    variants: DatapackVariants::Registry(LEAF),
+                                },
+                            )],
+                        ),
+                        (
+                            "example:right",
+                            vec![DatapackField::required(
+                                "child",
+                                DatapackFieldKind::Dispatch {
+                                    key: "type".into(),
+                                    variants: DatapackVariants::Registry(LEAF),
+                                },
+                            )],
+                        ),
+                    ],
+                ),
+                (
+                    "example:leaf",
+                    vec![(
+                        "example:flag",
+                        vec![DatapackField::required("on", DatapackFieldKind::Bool)],
+                    )],
+                ),
+            ]),
+        )
+        .unwrap();
+        let decl = DatapackRegistryDeclaration {
+            mod_id: "example".into(),
+            key: "example:diamond".into(),
+            fields: diamond,
+            sync: DatapackRegistrySync::ServerOnly,
+        };
+        let entry = decl
+            .decode_entry(r#"{"behavior":{"type":"example:right","child":{"type":"example:flag","on":true}}}"#)
+            .unwrap();
+        assert_eq!(
+            entry
+                .get("behavior")
+                .and_then(|v| v.get("child"))
+                .and_then(|v| v.get("on")),
+            Some(&DatapackValue::Bool(true))
+        );
+
+        // Ten nested dispatches plus leaf fit `MAX_DEPTH` (32) and cross the Wire.
+        let mut at_limit_groups = Vec::new();
+        for i in 0..9 {
+            at_limit_groups.push((
+                DEPTH_KEYS[i].id(),
+                vec![(
+                    "example:step",
+                    vec![DatapackField::required(
+                        "next",
+                        DatapackFieldKind::Dispatch {
+                            key: "type".into(),
+                            variants: DatapackVariants::Registry(DEPTH_KEYS[i + 1]),
+                        },
+                    )],
+                )],
+            ));
+        }
+        at_limit_groups.push((
+            DEPTH_KEYS[9].id(),
+            vec![(
+                "example:end",
+                vec![DatapackField::required("ok", DatapackFieldKind::Bool)],
+            )],
+        ));
+        let mut at_limit = dispatch_over(DEPTH_KEYS[0]);
+        resolve_dispatch_variants(&mut at_limit, &variant_registries(at_limit_groups)).unwrap();
+        let mut wire = Writer::new();
+        wire.put(&at_limit);
+        assert_eq!(wire.error(), None);
+
+        // Eleven nested dispatches exceed `MAX_DEPTH` and report the active registry chain.
+        let mut too_deep_groups = Vec::new();
+        for i in 0..10 {
+            too_deep_groups.push((
+                DEPTH_KEYS[i].id(),
+                vec![(
+                    "example:step",
+                    vec![DatapackField::required(
+                        "next",
+                        DatapackFieldKind::Dispatch {
+                            key: "type".into(),
+                            variants: DatapackVariants::Registry(DEPTH_KEYS[i + 1]),
+                        },
+                    )],
+                )],
+            ));
+        }
+        too_deep_groups.push((
+            DEPTH_KEYS[10].id(),
+            vec![(
+                "example:end",
+                vec![DatapackField::required("ok", DatapackFieldKind::Bool)],
+            )],
+        ));
+        let mut too_deep = dispatch_over(DEPTH_KEYS[0]);
+        let deep_err =
+            resolve_dispatch_variants(&mut too_deep, &variant_registries(too_deep_groups))
+                .unwrap_err();
+        assert_eq!(
+            deep_err,
+            E::SchemaTooDeep {
+                max_depth: usize::from(MAX_DEPTH),
+                chain: DEPTH_KEYS.iter().map(|k| k.id().to_owned()).collect(),
+            }
+        );
+
+        // An acyclic exponential DAG within `MAX_DEPTH` stops at `PAYLOAD_DECODE_BUDGET`.
+        let mut dag_groups = Vec::new();
+        for i in 0..7 {
+            let variants: Vec<(&str, Vec<DatapackField>)> = [
+                "example:v0",
+                "example:v1",
+                "example:v2",
+                "example:v3",
+                "example:v4",
+                "example:v5",
+                "example:v6",
+                "example:v7",
+            ]
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    vec![DatapackField::required(
+                        "next",
+                        DatapackFieldKind::Dispatch {
+                            key: "type".into(),
+                            variants: DatapackVariants::Registry(DEPTH_KEYS[i + 1]),
+                        },
+                    )],
+                )
+            })
+            .collect();
+            dag_groups.push((DEPTH_KEYS[i].id(), variants));
+        }
+        dag_groups.push((
+            DEPTH_KEYS[7].id(),
+            vec![(
+                "example:end",
+                vec![DatapackField::required("ok", DatapackFieldKind::Bool)],
+            )],
+        ));
+        let mut exponential = dispatch_over(DEPTH_KEYS[0]);
+        let size_err = resolve_dispatch_variants(&mut exponential, &variant_registries(dag_groups))
+            .unwrap_err();
+        assert!(
+            matches!(
+                &size_err,
+                E::SchemaTooLarge { budget, chain }
+                    if *budget == PAYLOAD_DECODE_BUDGET && !chain.is_empty()
+            ),
+            "{size_err:?}"
+        );
+    }
+
+    #[test]
+    fn a_nested_variant_schema_refuses_defaults_on_registry_dispatches() {
+        const INNER: RegistryKey<DatapackVariantSchema> = RegistryKey::new("example:inner");
+        let registries = variant_registries(vec![
+            (
+                "example:serializers",
+                vec![(
+                    "example:outer",
+                    vec![DatapackField::with_default(
+                        "inner",
+                        DatapackFieldKind::Dispatch {
+                            key: "type".into(),
+                            variants: DatapackVariants::Registry(INNER),
+                        },
+                        DatapackValue::Variant {
+                            id: "example:leaf".into(),
+                            fields: vec![],
+                        },
+                    )],
+                )],
+            ),
+            ("example:inner", vec![("example:leaf", vec![])]),
+        ]);
+        let mut fields = registry_dispatch();
+        assert_eq!(
+            resolve_dispatch_variants(&mut fields, &registries),
+            Err(DispatchVariantResolveError::InvalidSchema {
+                error: DatapackRegistrationError::InvalidDefault,
+                chain: vec!["example:serializers".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn datapack_registration_error_wire_tags_stay_stable() {
+        use DatapackRegistrationError as E;
+        for (error, tag) in [
+            (E::WrongSide, 0u32),
+            (E::InvalidKey, 1),
+            (E::Duplicate, 2),
+            (E::InvalidFieldName, 3),
+            (E::InvalidFieldKind, 4),
+            (E::InvalidDefault, 5),
+            (E::DuplicateKey, 6),
+        ] {
+            let mut out = Writer::new();
+            out.put(&error);
+            assert_eq!(out.bytes(), tag.to_le_bytes());
+            assert_eq!(
+                Reader::decode::<DatapackRegistrationError>(out.bytes()).unwrap(),
+                error
+            );
+        }
+    }
+
+    /// An unresolved registry set fails wire encoding; peers receive only the resolved declared list.
+    #[test]
+    fn a_variant_registry_set_does_not_cross_the_wire() {
+        let mut out = Writer::new();
+        out.put(&DatapackVariants::Registry(SERIALIZERS));
+        assert!(out.error().is_some());
+        let declared =
+            DatapackVariants::Declared(vec![DatapackVariant::new("example:a", Vec::new())]);
+        let mut out = Writer::new();
+        out.put(&declared);
+        assert_eq!(
+            Reader::decode::<DatapackVariants>(out.bytes()).unwrap(),
+            declared
         );
     }
 
@@ -3026,6 +4197,10 @@ pub(crate) mod tests {
                 self.take_index(json)?,
             ))
         }
+        fn decode_text_component(&mut self, json: &str) -> Result<Text, String> {
+            self.take_index(json)?;
+            Ok(Text::literal(json))
+        }
     }
 
     fn ubm_schema() -> DatapackRegistryDeclaration {
@@ -3037,7 +4212,7 @@ pub(crate) mod tests {
                     "behavior",
                     DatapackFieldKind::Dispatch {
                         key: "type".into(),
-                        variants: vec![
+                        variants: DatapackVariants::Declared(vec![
                             DatapackVariant::new(
                                 "universalbonemeal:growing_plant",
                                 vec![
@@ -3067,7 +4242,7 @@ pub(crate) mod tests {
                                     },
                                 )],
                             ),
-                        ],
+                        ]),
                     },
                 ),
                 DatapackField::optional("predicate", DatapackFieldKind::BlockPredicate),
@@ -3197,6 +4372,127 @@ pub(crate) mod tests {
                 field: "behavior.spread_sources".into(),
                 reason: "refused #bad:tag".into(),
             }
+        );
+    }
+
+    /// Mekanism's upgrade registry (#7676): a `TextComponent` field decodes through the engine walker, carries the decoded `Text` over Wire, and refuses bad values at their path.
+    #[test]
+    fn a_text_component_field_carries_the_decoded_component() {
+        use crate::wire::{Reader, Wire, Writer};
+        let schema = DatapackRegistryDeclaration {
+            mod_id: "example".into(),
+            key: "example:upgrade".into(),
+            fields: vec![
+                DatapackField::required("name", DatapackFieldKind::TextComponent),
+                DatapackField::with_default(
+                    "description",
+                    DatapackFieldKind::TextComponent,
+                    DatapackValue::text_component(Text::translate(
+                        "upgrade.example.description",
+                        Vec::new(),
+                    )),
+                ),
+            ],
+            sync: DatapackRegistrySync::Required,
+        };
+        assert_eq!(check_schema(&schema.fields), Ok(()));
+        let entry = decode_datapack_entry(
+            &schema,
+            r#"{"name": {"translate": "upgrade.example.energy"}}"#,
+            &mut StubDecoder::new(7),
+        )
+        .unwrap();
+        // The stub walker answers with canonical JSON; the absent description takes its schema default.
+        assert_eq!(
+            entry.get("name").and_then(DatapackValue::as_text_component),
+            Some(&Text::literal(r#"{"translate":"upgrade.example.energy"}"#))
+        );
+        assert_eq!(
+            entry
+                .get("description")
+                .and_then(DatapackValue::as_text_component),
+            Some(&Text::translate("upgrade.example.description", Vec::new()))
+        );
+        // The decoded value is one its kind accepts, and crosses the Wire as itself.
+        let name = entry.get("name").unwrap();
+        assert!(schema.fields[0].kind.accepts(name));
+        let mut out = Writer::new();
+        name.put(&mut out);
+        assert_eq!(out.error(), None);
+        assert_eq!(Reader::decode::<DatapackValue>(out.bytes()).unwrap(), *name);
+        assert_eq!(
+            decode_datapack_entry(
+                &schema,
+                r#"{"name": "not a component"}"#,
+                &mut StubDecoder::rejecting("not a component"),
+            )
+            .unwrap_err(),
+            DatapackDecodeError::InvalidVanillaValue {
+                field: "name".into(),
+                reason: "refused not a component".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_text_component_defaults_are_refused_at_schema_registration() {
+        use super::super::datapack_snapshot::DatapackSnapshot;
+        use crate::text::{TextContent, TextObject, TextProfile};
+
+        let mut bad_meta = Text::literal("bad");
+        bad_meta.metadata = crate::Tag::Int(0);
+        let mut bad_style_meta = Text::literal("bad");
+        bad_style_meta.style.metadata = crate::Tag::Byte(1);
+        let bad_profile = Text::new(TextContent::Object(TextObject::Player {
+            profile: TextProfile {
+                name: Some("seventeen-chars!!!".into()),
+                ..Default::default()
+            },
+            hat: true,
+            fallback: None,
+        }));
+
+        for invalid in [bad_meta, bad_style_meta, bad_profile] {
+            let fields = vec![DatapackField::with_default(
+                "name",
+                DatapackFieldKind::TextComponent,
+                DatapackValue::text_component(invalid.clone()),
+            )];
+            assert_eq!(
+                check_schema(&fields),
+                Err(DatapackRegistrationError::InvalidDefault)
+            );
+            let nested = vec![DatapackField::with_default(
+                "lines",
+                DatapackFieldKind::List {
+                    of: Box::new(DatapackFieldKind::TextComponent),
+                    min_len: 0,
+                    max_len: None,
+                },
+                DatapackValue::List(vec![DatapackValue::text_component(invalid)]),
+            )];
+            assert_eq!(
+                check_schema(&nested),
+                Err(DatapackRegistrationError::InvalidDefault)
+            );
+        }
+
+        let valid = DatapackRegistryDeclaration {
+            mod_id: "example".into(),
+            key: "example:upgrade".into(),
+            fields: vec![DatapackField::with_default(
+                "name",
+                DatapackFieldKind::TextComponent,
+                DatapackValue::text_component(Text::translate("upgrade.example.name", Vec::new())),
+            )],
+            sync: DatapackRegistrySync::Required,
+        };
+        assert_eq!(check_schema(&valid.fields), Ok(()));
+        let encoded = DatapackSnapshot::encode_offer(std::slice::from_ref(&valid))
+            .expect("valid text default encodes in offer");
+        assert_eq!(
+            DatapackSnapshot::decode_offer(&encoded).unwrap(),
+            vec![valid]
         );
     }
 

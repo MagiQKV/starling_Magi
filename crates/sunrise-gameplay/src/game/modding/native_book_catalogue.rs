@@ -114,6 +114,7 @@ impl crate::game::ServerGame<'_> {
     /// Whether `conn` still has the exact open, valid mod menu identified by `(window, instance, menu)`.
     pub(in crate::game::server_side) fn mod_book_opening_matches(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         conn: u32,
         window: i32,
         instance: u64,
@@ -122,13 +123,18 @@ impl crate::game::ServerGame<'_> {
         let Some(host) = self.server.lan.as_ref() else {
             return false;
         };
-        let Some(guest) = host.hub.guest(conn) else {
+        let players = crate::game::server_side::players::ServerPlayersRef::new(
+            &self.server.players,
+            &lp.common.pl,
+            &lp.pl,
+        );
+        let Some(guest) = host.hub.guest_read(conn, &players) else {
             return false;
         };
-        if !host.hub.here(guest)
+        if !host.hub.here(lp.lv.hub_level(), &guest)
             || guest.spectator()
-            || guest.dead
-            || !self.guest_menu_still_valid(conn)
+            || guest.body.death.dead
+            || !self.guest_menu_still_valid(lp, conn)
         {
             return false;
         }
@@ -142,6 +148,7 @@ impl crate::game::ServerGame<'_> {
     }
     pub(in crate::game::server_side) fn server_mod_book_catalogue(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         frame: sync::Frame,
     ) -> Result<(sync::Frame, Vec<u8>), sync::Refusal> {
@@ -177,11 +184,19 @@ impl crate::game::ServerGame<'_> {
         }
         let (instance, known) = {
             let host = self.server.lan.as_ref().ok_or(Refusal::Unavailable)?;
-            let guest = host.hub.guest(conn).ok_or(Refusal::Unavailable)?;
-            if !host.hub.here(guest)
+            let players = crate::game::server_side::players::ServerPlayersRef::new(
+                &self.server.players,
+                &lp.common.pl,
+                &lp.pl,
+            );
+            let guest = host
+                .hub
+                .guest_read(conn, &players)
+                .ok_or(Refusal::Unavailable)?;
+            if !host.hub.here(lp.lv.hub_level(), &guest)
                 || guest.spectator()
-                || guest.dead
-                || !self.guest_menu_still_valid(conn)
+                || guest.body.death.dead
+                || !self.guest_menu_still_valid(lp, conn)
             {
                 return Err(Refusal::Unavailable);
             }
@@ -192,9 +207,12 @@ impl crate::game::ServerGame<'_> {
             if open.mod_type.is_none_or(|kind| kind.id != menu.as_str()) {
                 return Err(Refusal::Unavailable);
             }
-            (guest.menu_generation, guest.recipe_book.recipes.clone())
+            (
+                guest.menu_generation,
+                guest.progress.data.recipe_book.recipes.clone(),
+            )
         };
-        self.ensure_mod_book_displays();
+        self.ensure_mod_book_displays(lp);
         let index = self
             .common
             .recipe_tables
@@ -209,9 +227,11 @@ impl crate::game::ServerGame<'_> {
             .clone();
         let generation = index.generation();
         let mut declarations = Vec::new();
-        for category in index.categories().filter(|category| {
-            category.target_menu == menu.as_str() && category.book.as_str() == book.as_str()
-        }) {
+        for category in index
+            .panel(menu.as_str(), &bound_book)
+            .iter()
+            .flat_map(|panel| panel.categories())
+        {
             let mut entries = Vec::new();
             for entry in &category.displays {
                 if !known.contains(&entry.recipe) {
@@ -240,7 +260,8 @@ impl crate::game::ServerGame<'_> {
             .get(&conn)
             .and_then(|connection| connection.authority.as_ref())
             .is_some_and(|authority| authority.epoch == epoch && authority.contains(book.as_str()));
-        if !same_authority || !self.mod_book_opening_matches(conn, window, instance, menu.as_str())
+        if !same_authority
+            || !self.mod_book_opening_matches(lp, conn, window, instance, menu.as_str())
         {
             return Err(Refusal::Changed);
         }

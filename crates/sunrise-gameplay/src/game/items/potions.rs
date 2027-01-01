@@ -13,6 +13,7 @@ pub(crate) mod tests {
     use sunrise_sim::{
         health::source_damage_type,
         mobs::{Damage, NamedDamage},
+        store::{column::SlotColumn, key::EntityKey},
     };
 
     use sunrise_gameplay_common::game::dragon_common::Breath;
@@ -91,7 +92,7 @@ pub(crate) mod tests {
             ) {
                 let effect = event.new_effect;
                 self.0.lock().unwrap().push((
-                    event.entity.entity().id(),
+                    event.entity.entity().id().get(),
                     effect.id.id(host).map(str::to_owned),
                     effect.duration,
                     effect.visible,
@@ -103,6 +104,7 @@ pub(crate) mod tests {
 
         let root = crate::prepared_test_root::prepared_root(&[WORLDGEN_INPUTS, SERVER_INPUTS]);
         with_game_at(root, |game| {
+            game.with_turn(|game, lp| {
             let particle = Tag::compound([("type", Tag::String("minecraft:flame".into()))]);
             for (uuid, x, input, contents, scale) in [
                 (
@@ -147,15 +149,15 @@ pub(crate) mod tests {
                     r#"{{UUID:[I;{a},{b},{c},{d}],custom_particle:{{type:"minecraft:flame"}},{input}}}"#
                 );
                 let target = game
-                    .summon_with_nbt("minecraft:area_effect_cloud", [x, 200.0, 4.5], &nbt)
+                    .summon_with_nbt(lp, "minecraft:area_effect_cloud", [x, 200.0, 4.5], &nbt)
                     .unwrap()
                     .expect("the cloud is live");
                 assert!(matches!(target, Target::Cloud(_)));
-                let read = game.data_of(&DataRef::Entity(target)).unwrap();
+                let read = game.data_of(lp, &DataRef::Entity(target)).unwrap();
 
                 let chunk = (x as i32 / 16, 0);
                 let (chunks, failed) =
-                    game.snapshot_entity_chunks(&HashSet::from([chunk]), EntitySnapshot::Save);
+                    game.snapshot_entity_chunks(lp, &HashSet::from([chunk]), EntitySnapshot::Save);
                 assert!(failed.is_empty());
                 let saved = chunks
                     .iter()
@@ -182,36 +184,44 @@ pub(crate) mod tests {
             }
 
             let at = Vec3::new(4.5, 200.0, 4.5);
-            game.common.player = Some(PlayerMotion::new(game.motion, at));
-            let player = game.take_entity_id();
-            bind_local_player(game, player, 42);
-            let Some(Target::Mob(cow)) = game
-                .summon_with_nbt("minecraft:cow", at.components(), "{}")
-                .unwrap()
-            else {
-                panic!("the cow is live");
-            };
-            let doses = Arc::new(Mutex::new(Vec::new()));
-            let mods = [mod_api::ModEntry::new(
-                "cloud-doses",
-                Box::new(ObserveDoses(doses.clone())),
-            )];
-            mod_platform::testing::with_mods(Arc::from(mods), || game.tick_potion_clouds());
-            let expected: Vec<Dose> = [player, cow]
-                .into_iter()
-                .flat_map(|id| {
-                    [
-                        (id, Some("minecraft:poison".into()), 225, true, false, true),
-                        (id, Some("minecraft:poison".into()), 30, false, true, false),
-                    ]
-                })
-                .collect();
-            assert_eq!(*doses.lock().unwrap(), expected);
+            let console_body = Box::new(PlayerMotion::new(game.motion, at));
+            game.with_console_body(lp, console_body, |game, lp| {
+                let player = game.take_entity_id();
+                bind_local_player(game, lp, player, 42);
+                let Some(Target::Mob(cow)) = game
+                    .summon_with_nbt(lp, "minecraft:cow", at.components(), "{}")
+                    .unwrap()
+                else {
+                    panic!("the cow is live");
+                };
+                let doses = Arc::new(Mutex::new(Vec::new()));
+                let mods = [mod_api::ModEntry::new(
+                    "cloud-doses",
+                    Box::new(ObserveDoses(doses.clone())),
+                )];
+                let keys: Vec<_> = lp.common.lv.bodies.clouds.iter().map(|(key, _)| key).collect();
+                mod_platform::testing::with_mods(Arc::from(mods), || {
+                    for key in keys {
+                        game.tick_potion_cloud_body(lp, key).unwrap();
+                    }
+                });
+                let expected: Vec<Dose> = [player, cow]
+                    .into_iter()
+                    .flat_map(|id| {
+                        [
+                            (id, Some("minecraft:poison".into()), 225, true, false, true),
+                            (id, Some("minecraft:poison".into()), 30, false, true, false),
+                        ]
+                    })
+                    .collect();
+                assert_eq!(*doses.lock().unwrap(), expected);
 
-            let active = game.common.potions.effects.get("poison").unwrap();
-            let previous = active.hidden.as_ref().unwrap();
-            assert_eq!((active.duration, active.visible), (30, false));
-            assert_eq!((previous.duration, previous.visible), (225, true));
+                let active = lp.common.pl.potion_effects.get("poison").unwrap();
+                let previous = active.hidden.as_ref().unwrap();
+                assert_eq!((active.duration, active.visible), (30, false));
+                assert_eq!((previous.duration, previous.visible), (225, true));
+            })
+        })
         });
     }
 
@@ -219,8 +229,6 @@ pub(crate) mod tests {
     fn cloud_without_a_potion_saves_vanilla_defaults() {
         let cloud = Breath {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 0,
             at: [0.0, 64.0, 0.0],
             motion: [-0.0, 0.0, 0.0],
             fall_distance: -0.0,
@@ -253,8 +261,8 @@ pub(crate) mod tests {
         let saved = area_effect_cloud_to_nbt(&cloud, uuid, Some(&raw));
         assert_eq!(saved.get("custom_particle"), Some(&particle));
     }
-    /// A mod effect's damage type keeps its registry id and tags whether it is
-    /// vanilla's or a datapack's, and one the registry lacks is refused.
+    /// A mod effect's damage type keeps its registry id whether it is vanilla's
+    /// or a datapack's, and one the registry lacks is refused.
     #[test]
     fn effect_damage_sources_retain_their_ids() {
         let type_json = |id: &str| {
@@ -274,15 +282,9 @@ pub(crate) mod tests {
             }),
         )
         .unwrap();
-        for (id, tags) in [
-            ("minecraft:magic", NamedDamage::BYPASSES_ARMOR),
-            (
-                "demo:scorch",
-                NamedDamage::IS_FIRE | NamedDamage::BYPASSES_ARMOR,
-            ),
-        ] {
+        for id in ["minecraft:magic", "demo:scorch"] {
             let named = NamedDamage::registered(&catalog, id).unwrap();
-            assert_eq!((named.name, named.tags), (id, tags));
+            assert_eq!(named.name, id);
             let kind = crate::game::ServerGame::damage_kind(&catalog, id);
             assert_eq!(source_damage_type(Damage::of(kind)), id);
         }
@@ -296,8 +298,6 @@ pub(crate) mod tests {
     fn a_lingering_cloud_survives_a_save() {
         let cloud = Breath {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 7,
             at: [1.5, 64.0, -2.5],
             motion: [0.6, 0.0, 0.0],
             fall_distance: 0.0,
@@ -419,7 +419,7 @@ pub(crate) mod tests {
             self.asked
                 .lock()
                 .unwrap()
-                .push((event.entity.entity().id(), id.map(str::to_owned)));
+                .push((event.entity.entity().id().get(), id.map(str::to_owned)));
             denied.then_some(mod_api::EffectApplicable::Deny)
         }
     }
@@ -427,8 +427,6 @@ pub(crate) mod tests {
     fn cloud_ready_to_use(at: [f64; 3], effects: Vec<EffectInstance>) -> Breath {
         Breath {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 0,
             at,
             motion: [0.0; 3],
             fall_distance: 0.0,
@@ -455,14 +453,28 @@ pub(crate) mod tests {
             )),
         }
     }
-    /// Runs one `AreaEffectCloud.serverTick` with the level's live non-spectator players.
-    fn tick_cloud(game: &mut crate::game::ServerGame<'_>, cloud: &mut Breath) -> bool {
-        let players: Vec<_> = game
-            .fight_players()
-            .into_iter()
-            .filter(|p| p.alive && !p.spectator)
-            .collect();
-        game.tick_potion_cloud(cloud, &players)
+    /// A one-cloud column under a fixed key.
+    fn column(cloud: Breath) -> SlotColumn<Breath> {
+        let mut column = SlotColumn::new();
+        column.insert(EntityKey::from_parts(0, 0), cloud);
+        column
+    }
+    /// The radius of the column's only cloud.
+    fn radius(column: &SlotColumn<Breath>) -> f32 {
+        column.iter().next().map(|(_, cloud)| cloud.radius).unwrap()
+    }
+    /// Runs one `AreaEffectCloud.serverTick` under a store row spawned at the cloud's position.
+    fn tick_cloud(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        cloud: &mut Breath,
+    ) -> bool {
+        let stand_in = cloud_ready_to_use(cloud.at, Vec::new());
+        let (_, key) = game
+            .spawn_cloud_body(lp, stand_in)
+            .expect("the cloud row spawns");
+        lp.common.lv.bodies.clouds.remove(key);
+        game.tick_potion_cloud(lp, key, cloud)
     }
     /// A player denied every cloud effect is skipped without recording a victim or spending cloud use (#6852).
     #[test]
@@ -482,29 +494,31 @@ pub(crate) mod tests {
         mod_platform::testing::with_mods(Arc::from(mods), || {
             let root = crate::prepared_test_root::prepared_root(&[]);
             with_guests_at(root, |game| {
-                place_host(game);
-                let mut cloud = cloud_ready_to_use(
-                    [0.0, 64.0, 0.0],
-                    vec![
-                        EffectInstance::new("poison", 100, 0),
-                        EffectInstance::new("speed", 100, 0),
-                    ],
-                );
-                assert!(tick_cloud(game, &mut cloud));
+                game.with_turn(|game, lp| {
+                    place_host(game, lp);
+                    let mut cloud = cloud_ready_to_use(
+                        [0.0, 64.0, 0.0],
+                        vec![
+                            EffectInstance::new("poison", 100, 0),
+                            EffectInstance::new("speed", 100, 0),
+                        ],
+                    );
+                    assert!(tick_cloud(game, lp, &mut cloud));
 
-                let potion = cloud.potion.as_ref().unwrap();
-                assert!(potion.victims.is_empty());
-                assert_eq!((cloud.radius, cloud.duration), (3.0, 200));
-                assert!(game.common.potions.effects.get("poison").is_none());
-                assert!(game.common.potions.effects.get("speed").is_none());
-                // Only the pre-check ran; no second ask before effect application occurred.
-                assert_eq!(
-                    *asked.lock().unwrap(),
-                    vec![
-                        (99, Some("minecraft:poison".into())),
-                        (99, Some("minecraft:speed".into())),
-                    ]
-                );
+                    let potion = cloud.potion.as_ref().unwrap();
+                    assert!(potion.victims.is_empty());
+                    assert_eq!((cloud.radius, cloud.duration), (3.0, 200));
+                    assert!(lp.common.pl.potion_effects.get("poison").is_none());
+                    assert!(lp.common.pl.potion_effects.get("speed").is_none());
+                    // Only the pre-check ran; no second ask before effect application occurred.
+                    assert_eq!(
+                        *asked.lock().unwrap(),
+                        vec![
+                            (99, Some("minecraft:poison".into())),
+                            (99, Some("minecraft:speed".into())),
+                        ]
+                    );
+                });
             });
         });
     }
@@ -528,34 +542,36 @@ pub(crate) mod tests {
         mod_platform::testing::with_mods(Arc::from(mods), || {
             let root = crate::prepared_test_root::prepared_root(&[]);
             with_guests_at(root, |game| {
-                place_host(game);
-                let mut cloud = cloud_ready_to_use(
-                    [0.0, 64.0, 0.0],
-                    vec![
-                        EffectInstance::new("poison", 100, 0),
-                        EffectInstance::new("speed", 100, 0),
-                    ],
-                );
-                assert!(tick_cloud(game, &mut cloud));
+                game.with_turn(|game, lp| {
+                    place_host(game, lp);
+                    let mut cloud = cloud_ready_to_use(
+                        [0.0, 64.0, 0.0],
+                        vec![
+                            EffectInstance::new("poison", 100, 0),
+                            EffectInstance::new("speed", 100, 0),
+                        ],
+                    );
+                    assert!(tick_cloud(game, lp, &mut cloud));
 
-                let potion = cloud.potion.as_ref().unwrap();
-                assert!(potion.victims == [(Victim::Player(FightWho::Host), 15 + 20)]);
-                assert_eq!((cloud.radius, cloud.duration), (2.5, 195));
-                assert!(game.common.potions.effects.get("poison").is_none());
-                assert_eq!(
-                    game.common.potions.effects.get("speed").unwrap().duration,
-                    100
-                );
-                // Gate asks both effects, then application re-asks each as vanilla `addEffect` does.
-                assert_eq!(
-                    *asked.lock().unwrap(),
-                    vec![
-                        (99, Some("minecraft:poison".into())),
-                        (99, Some("minecraft:speed".into())),
-                        (99, Some("minecraft:poison".into())),
-                        (99, Some("minecraft:speed".into())),
-                    ]
-                );
+                    let potion = cloud.potion.as_ref().unwrap();
+                    assert!(potion.victims == [(Victim::Player(FightWho::Host), 15 + 20)]);
+                    assert_eq!((cloud.radius, cloud.duration), (2.5, 195));
+                    assert!(lp.common.pl.potion_effects.get("poison").is_none());
+                    assert_eq!(
+                        lp.common.pl.potion_effects.get("speed").unwrap().duration,
+                        100
+                    );
+                    // Gate asks both effects, then application re-asks each as vanilla `addEffect` does.
+                    assert_eq!(
+                        *asked.lock().unwrap(),
+                        vec![
+                            (99, Some("minecraft:poison".into())),
+                            (99, Some("minecraft:speed".into())),
+                            (99, Some("minecraft:poison".into())),
+                            (99, Some("minecraft:speed".into())),
+                        ]
+                    );
+                });
             });
         });
     }
@@ -579,41 +595,50 @@ pub(crate) mod tests {
         mod_platform::testing::with_mods(Arc::from(mods), || {
             let root = crate::prepared_test_root::prepared_root(&[]);
             with_guests_at(root, |game| {
-                place_host(game);
-                // Only guest 12 is loaded; the second guest is still loading and not in the level.
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(12, |g| g.loaded = true)
-                    .unwrap();
+                game.with_turn(|game, lp| {
+                    place_host(game, lp);
+                    // Only guest 12 is loaded; the second guest is still loading and not in the level.
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .update_guest(12, |g| g.loaded = true)
+                        .unwrap();
 
-                // The cloud sits on the guests, not on the host at the origin.
-                let mut cloud = cloud_ready_to_use(
-                    [3.0, 64.0, 5.0],
-                    vec![
-                        EffectInstance::new("poison", 100, 0),
-                        EffectInstance::new("speed", 100, 0),
-                    ],
-                );
-                assert!(tick_cloud(game, &mut cloud));
+                    // The cloud sits on the guests, not on the host at the origin.
+                    let mut cloud = cloud_ready_to_use(
+                        [3.0, 64.0, 5.0],
+                        vec![
+                            EffectInstance::new("poison", 100, 0),
+                            EffectInstance::new("speed", 100, 0),
+                        ],
+                    );
+                    assert!(tick_cloud(game, lp, &mut cloud));
 
-                let potion = cloud.potion.as_ref().unwrap();
-                assert!(potion.victims == [(Victim::Player(FightWho::Guest(12)), 15 + 20)]);
-                assert_eq!((cloud.radius, cloud.duration), (2.5, 195));
-                let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
-                assert!(guest.effects.get("poison").is_none());
-                assert_eq!(guest.effects.get("speed").unwrap().duration, 100);
-                assert_eq!(
-                    *asked.lock().unwrap(),
-                    vec![
-                        (12, Some("minecraft:poison".into())),
-                        (12, Some("minecraft:speed".into())),
-                        (12, Some("minecraft:poison".into())),
-                        (12, Some("minecraft:speed".into())),
-                    ]
-                );
+                    let potion = cloud.potion.as_ref().unwrap();
+                    assert!(potion.victims == [(Victim::Player(FightWho::Guest(12)), 15 + 20)]);
+                    assert_eq!((cloud.radius, cloud.duration), (2.5, 195));
+                    let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                    let effects = &game
+                        .server
+                        .players
+                        .get(guest.player)
+                        .unwrap()
+                        .common
+                        .potion_effects;
+                    assert!(effects.get("poison").is_none());
+                    assert_eq!(effects.get("speed").unwrap().duration, 100);
+                    assert_eq!(
+                        *asked.lock().unwrap(),
+                        vec![
+                            (12, Some("minecraft:poison".into())),
+                            (12, Some("minecraft:speed".into())),
+                            (12, Some("minecraft:poison".into())),
+                            (12, Some("minecraft:speed".into())),
+                        ]
+                    );
+                });
             });
         });
     }
@@ -621,10 +646,8 @@ pub(crate) mod tests {
     #[test]
     fn glass_bottle_collects_dragon_breath_from_dragon_cloud() {
         let player_box = Aabb::new(Vec3::new(-0.3, 64.0, -0.3), Vec3::new(0.3, 65.8, 0.3));
-        let mut clouds = [Breath {
+        let mut clouds = column(Breath {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 1,
             at: [1.0, 64.0, 0.0],
             motion: [0.0; 3],
             fall_distance: 0.0,
@@ -636,13 +659,11 @@ pub(crate) mod tests {
             from_dragon: true,
             victims: Vec::new(),
             potion: None,
-        }]
-        .into_iter()
-        .collect();
+        });
         assert!(collect_dragon_breath(player_box, &mut clouds).is_some());
-        assert_eq!(clouds[0].radius, 4.5);
+        assert_eq!(radius(&clouds), 4.5);
         assert!(collect_dragon_breath(player_box, &mut clouds).is_some());
-        assert_eq!(clouds[0].radius, 4.0);
+        assert_eq!(radius(&clouds), 4.0);
     }
     /// `BottleItem.use`: clouds that are expired, non-dragon, lingering potions,
     /// or out of reach cannot be bottled (#8054).
@@ -650,10 +671,8 @@ pub(crate) mod tests {
     fn glass_bottle_ignores_non_dragon_or_expired_or_out_of_range_clouds() {
         let player_box = Aabb::new(Vec3::new(-0.3, 64.0, -0.3), Vec3::new(0.3, 65.8, 0.3));
         // Non-dragon cloud (`from_dragon: false`).
-        let mut non_dragon = [Breath {
+        let mut non_dragon = column(Breath {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 1,
             at: [0.0, 64.0, 0.0],
             motion: [0.0; 3],
             fall_distance: 0.0,
@@ -665,17 +684,13 @@ pub(crate) mod tests {
             from_dragon: false,
             victims: Vec::new(),
             potion: None,
-        }]
-        .into_iter()
-        .collect();
+        });
         assert!(collect_dragon_breath(player_box, &mut non_dragon).is_none());
-        assert_eq!(non_dragon[0].radius, 3.0);
+        assert_eq!(radius(&non_dragon), 3.0);
 
         // Lingering potion cloud (`potion: Some(...)`).
-        let mut lingering = [Breath {
+        let mut lingering = column(Breath {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 2,
             at: [0.0, 64.0, 0.0],
             motion: [0.0; 3],
             fall_distance: 0.0,
@@ -691,18 +706,14 @@ pub(crate) mod tests {
                 CloudSettings::lingering(),
                 -3.0 / 600.0,
             )),
-        }]
-        .into_iter()
-        .collect();
+        });
         assert!(collect_dragon_breath(player_box, &mut lingering).is_none());
-        assert_eq!(lingering[0].radius, 3.0);
+        assert_eq!(radius(&lingering), 3.0);
 
         // Its last tick before the wait-shifted end still holds breath
         // (`tickCount - waitTime < duration`).
-        let mut last = [Breath {
+        let mut last = column(Breath {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 3,
             at: [0.0, 64.0, 0.0],
             motion: [0.0; 3],
             fall_distance: 0.0,
@@ -714,17 +725,13 @@ pub(crate) mod tests {
             from_dragon: true,
             victims: Vec::new(),
             potion: None,
-        }]
-        .into_iter()
-        .collect();
+        });
         assert!(collect_dragon_breath(player_box, &mut last).is_some());
-        assert_eq!(last[0].radius, 4.5);
+        assert_eq!(radius(&last), 4.5);
 
         // Expired cloud (`tickCount - waitTime >= duration`).
-        let mut expired = [Breath {
+        let mut expired = column(Breath {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 3,
             at: [0.0, 64.0, 0.0],
             motion: [0.0; 3],
             fall_distance: 0.0,
@@ -736,18 +743,14 @@ pub(crate) mod tests {
             from_dragon: true,
             victims: Vec::new(),
             potion: None,
-        }]
-        .into_iter()
-        .collect();
+        });
         assert!(collect_dragon_breath(player_box, &mut expired).is_none());
-        assert_eq!(expired[0].radius, 5.0);
+        assert_eq!(radius(&expired), 5.0);
 
         // Out of horizontal reach: cloud at 10 blocks away with radius 1:
         // cloud X range [9.0, 11.0], player inflated X range [-2.3, 2.3] -> no overlap.
-        let mut far = [Breath {
+        let mut far = column(Breath {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 4,
             at: [10.0, 64.0, 0.0],
             motion: [0.0; 3],
             fall_distance: 0.0,
@@ -759,19 +762,15 @@ pub(crate) mod tests {
             from_dragon: true,
             victims: Vec::new(),
             potion: None,
-        }]
-        .into_iter()
-        .collect();
+        });
         assert!(collect_dragon_breath(player_box, &mut far).is_none());
-        assert_eq!(far[0].radius, 1.0);
+        assert_eq!(radius(&far), 1.0);
 
         // Out of vertical reach: cloud at Y=64.0 (Y bounds [64.0, 64.5]),
         // player at Y=67.0 (inflated Y bounds [65.0, 70.8] does not reach 64.5).
         let high_player = Aabb::new(Vec3::new(-0.3, 67.0, -0.3), Vec3::new(0.3, 68.8, 0.3));
-        let mut ground_cloud = [Breath {
+        let mut ground_cloud = column(Breath {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 5,
             at: [0.0, 64.0, 0.0],
             motion: [0.0; 3],
             fall_distance: 0.0,
@@ -783,10 +782,101 @@ pub(crate) mod tests {
             from_dragon: true,
             victims: Vec::new(),
             potion: None,
-        }]
-        .into_iter()
-        .collect();
+        });
         assert!(collect_dragon_breath(high_player, &mut ground_cloud).is_none());
-        assert_eq!(ground_cloud[0].radius, 1.0);
+        assert_eq!(radius(&ground_cloud), 1.0);
+    }
+    /// Lingering potion clouds tick through `ordered_tick` / `tick_cloud_body`, shrink, apply effects, and expire.
+    #[test]
+    #[ignore = "daily"]
+    fn lingering_potion_cloud_ticks_shrinks_applies_and_expires_via_ordered_tick() {
+        use crate::game::server_side::native_guest_turn_tests::{place_host, with_guests_at};
+        use sunrise_gameplay_common::game::GameGameExt1 as _;
+
+        let root = crate::prepared_test_root::prepared_root(&[]);
+        with_guests_at(root, |game| {
+            game.with_turn(|game, lp| {
+                place_host(game, lp);
+                lp.common.load_ticking_neighbourhood(0, 0);
+                game.update_chunk_tickets(lp);
+                assert!(
+                    game.entity_ticking_area(lp)(0, 0),
+                    "the cloud's chunk ticks entities"
+                );
+
+                let cloud = Breath {
+                    attachment_lifetime: Default::default(),
+                    at: [0.0, 64.0, 0.0],
+                    motion: [0.0; 3],
+                    fall_distance: 0.0,
+                    fire_ticks: 0,
+                    first_tick: true,
+                    radius: 3.0,
+                    age: 0,
+                    duration: 6,
+                    from_dragon: false,
+                    victims: Vec::new(),
+                    potion: Some(PotionCloud::new(
+                        PotionContents {
+                            custom_effects: vec![EffectInstance::new("speed", 100, 0)],
+                            ..Default::default()
+                        },
+                        CloudSettings {
+                            wait_time: 2,
+                            reapplication_delay: 20,
+                            radius_on_use: 0.0,
+                            duration_on_use: 0,
+                            duration_scale: 1.0,
+                        },
+                        -0.1,
+                    )),
+                };
+                let (id, key) = game
+                    .spawn_cloud_body(lp, cloud)
+                    .expect("the lingering cloud spawns");
+
+                // Admission gate blocks clouds with id > ticked_entities_through.
+                game.server.ticked_entities_through = id - 1;
+                game.tick_cloud_body(lp, key).unwrap();
+                assert_eq!(lp.common.lv.bodies.clouds.get(key).unwrap().age, 0);
+                game.server.ticked_entities_through = u32::MAX;
+
+                // Tick 1 (wait_time = 2): ages without shrinking or applying.
+                game.tick_entities_walk(lp, true).unwrap();
+                let c = lp.common.lv.bodies.clouds.get(key).unwrap();
+                assert_eq!(c.age, 1);
+                assert_eq!(c.radius, 3.0);
+                assert!(lp.common.pl.potion_effects.get("speed").is_none());
+
+                // Tick 2: wait ends, radius shrinks by radius_per_tick.
+                game.tick_entities_walk(lp, true).unwrap();
+                let c = lp.common.lv.bodies.clouds.get(key).unwrap();
+                assert_eq!(c.age, 2);
+                assert!((c.radius - 2.9).abs() < 1e-5, "radius={}", c.radius);
+                assert!(lp.common.pl.potion_effects.get("speed").is_none());
+
+                // Ticks 3..=5: direct tick_cloud_body and ordered walk both advance and apply on age % 5 == 0.
+                game.tick_cloud_body(lp, key).unwrap();
+                game.tick_entities_walk(lp, true).unwrap();
+                game.tick_entities_walk(lp, true).unwrap();
+                let c = lp.common.lv.bodies.clouds.get(key).unwrap();
+                assert_eq!(c.age, 5);
+                assert!((c.radius - 2.6).abs() < 1e-5, "radius={}", c.radius);
+                assert_eq!(
+                    lp.common.pl.potion_effects.get("speed").unwrap().duration,
+                    100
+                );
+
+                // Ticks 6..=7: still live until age == duration + wait_time (8).
+                game.tick_entities_walk(lp, true).unwrap();
+                game.tick_entities_walk(lp, true).unwrap();
+                assert_eq!(lp.common.lv.bodies.clouds.get(key).unwrap().age, 7);
+
+                // Tick 8: expires and is removed from both bodies.clouds and store.
+                game.tick_entities_walk(lp, true).unwrap();
+                assert!(!lp.common.lv.bodies.clouds.contains(key));
+                assert!(lp.common.lv.store.base(key).is_none_or(|b| b.is_removed()));
+            });
+        });
     }
 }

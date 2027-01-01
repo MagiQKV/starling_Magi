@@ -31,6 +31,10 @@ pub enum TargetFacts {
 
 /// What goals may read and emit during a tick.
 pub struct Cx<'a, 'w, 'l> {
+    /// The running mob's base: its position, motion and id.
+    pub base: &'a mut crate::store::base::EntityBase,
+    /// The running mob's lent synced class slots.
+    pub synced: &'a mut crate::mobs::MobSyncedWork,
     pub w: &'a MobWorld<'w>,
     /// The level: its random (`level.getRandom()`), for the draws vanilla's
     /// behaviours make from it rather than from the mob's own, and the damage hooks.
@@ -356,13 +360,16 @@ impl GoalSelector {
         paused: GoalMovementPause,
         breed: bool,
     ) -> Option<GoalPause> {
-        if let ControlFlow::Break(movement) = paused.movement.resume(m, cx.w, cx.level, cx.events) {
+        if let ControlFlow::Break(movement) = paused
+            .movement
+            .resume(m, cx.base, cx.synced, cx.w, cx.level, cx.events)
+        {
             return Some(GoalPause::Movement(GoalMovementPause {
                 movement,
                 ..paused
             }));
         }
-        if m.removed {
+        if cx.base.is_removed() || cx.synced.pending_removal().is_some() {
             return None;
         }
         // An owning-host listener can remove or shift the running goal. Only

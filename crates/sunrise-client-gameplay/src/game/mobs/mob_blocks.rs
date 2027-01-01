@@ -1,12 +1,18 @@
 //! Blocks mobs carry: block items in a hand (`ItemInHandLayer`) and the
 //! block state an enderman holds (`CarriedBlockLayer`). Also the block
 //! models mobs wear (`SnowGolemHeadLayer`, `MushroomCowMushroomLayer`).
+use crate::game::client_side::replicas::OwnedPose;
 use crate::game::{ClientGame, stock_layer_mask::StockLayerMask};
 use mod_api::{Hand, StockLayer};
-use sunrise_client::{mesher::Vertex, mobs::render, particles::ELDER_GUARDIAN_LIFETIME};
+use std::borrow::Cow;
+use sunrise_client::{
+    item_render::ItemRenderState, mesher::Vertex, mobs::render, particles::ELDER_GUARDIAN_LIFETIME,
+};
+use sunrise_core::geometry::trig::Mth as _;
 use sunrise_gameplay_common::game::item_abilities::{ItemAbilitiesGameExt1 as _, ability};
 use sunrise_items::items::ItemStack;
-use sunrise_sim::mobs::{Mob, Species};
+use sunrise_sim::mobs::{Mob, MobRides as _, MobSyncedRef, OldLiving, Species};
+use sunrise_sim::store::base::EntityBase;
 
 #[derive(Clone, Copy)]
 pub(in crate::game) struct MobView {
@@ -39,6 +45,22 @@ fn block_transform(base: glam::Mat4, baby: bool) -> glam::Mat4 {
     base * glam::Mat4::from_scale(glam::Vec3::new(1.0, -1.0, -1.0))
         * glam::Mat4::from_scale(glam::Vec3::splat(if baby { 0.5 } else { 1.0 }))
         * glam::Mat4::from_translation(glam::Vec3::new(-0.5, -0.518, -0.5))
+}
+
+/// The swallowed block's overlay: the fuse's white flash, else the hurt red. A display copy
+/// (`no_overlay`, read only once there is a flash) takes `NO_OVERLAY`.
+fn swallowed_block_overlay(
+    fuse_ticks: i32,
+    alpha: f32,
+    hurt: bool,
+    no_overlay: impl FnOnce() -> bool,
+) -> u32 {
+    let overlay = block_overlay(fuse_ticks, alpha, hurt);
+    if overlay != 0 && no_overlay() {
+        0
+    } else {
+        overlay
+    }
 }
 
 fn block_overlay(fuse_ticks: i32, alpha: f32, hurt: bool) -> u32 {
@@ -81,18 +103,22 @@ fn cull_back_quads(out: &mut Vec<Vertex>, first: usize) {
 /// in-world illusioner (matching `IllusionerRenderer.submit`), otherwise the single entity pose.
 fn layer_origins(
     mob: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
+    offset: glam::DVec3,
     in_world: bool,
 ) -> ([glam::Mat4; sunrise_sim::mobs::illusioner::COPIES], usize) {
-    if in_world && mob.species() == Species::Illusioner && mob.is_invisible() {
+    if in_world && mob.species() == Species::Illusioner && synced.invisible() {
         (
-            render::illusioner_mirror_origins(mob, alpha, camera),
+            render::illusioner_mirror_origins(mob, base, old, alpha, camera, offset),
             sunrise_sim::mobs::illusioner::COPIES,
         )
     } else {
         let mut origins = [glam::Mat4::IDENTITY; sunrise_sim::mobs::illusioner::COPIES];
-        origins[0] = render::origin_transform(mob, alpha, camera);
+        origins[0] = render::origin_transform(base, old, alpha, camera, offset);
         (origins, 1)
     }
 }
@@ -130,13 +156,24 @@ fn antenna_block_matrix(head: glam::Mat4, flowerbed_shift: bool) -> glam::Mat4 {
 impl ClientGame<'_> {
     /// `ElderGuardianParticleGroup`: the ghostly elder guardian that swings
     /// up in front of the camera while the curse is laid, fading in and out.
-    pub(in crate::game) fn elder_apparition_geometry(&self, alpha: f64, out: &mut Vec<Vertex>) {
+    pub(in crate::game) fn elder_apparition_geometry(
+        &self,
+        lp: &crate::game::ClientTurn,
+        alpha: f64,
+        out: &mut Vec<Vertex>,
+    ) {
         for &left in self.client.particles.0.elder_guardians() {
-            self.elder_guardian_geometry(left, alpha, out);
+            self.elder_guardian_geometry(lp, left, alpha, out);
         }
     }
 
-    fn elder_guardian_geometry(&self, left: i32, alpha: f64, out: &mut Vec<Vertex>) {
+    fn elder_guardian_geometry(
+        &self,
+        lp: &crate::game::ClientTurn,
+        left: i32,
+        alpha: f64,
+        out: &mut Vec<Vertex>,
+    ) {
         let Some(model) = self
             .client_res()
             .client_mob_models()
@@ -158,7 +195,10 @@ impl ClientGame<'_> {
         let t = age / ELDER_GUARDIAN_LIFETIME as f32;
         let fade = 0.05 + 0.5 * (t * std::f32::consts::PI).sin();
         let color = (((fade * 255.0) as u32) << 24) | 0x00FF_FFFF;
-        let (yaw, pitch) = (self.common.yaw.to_radians(), self.common.pitch.to_radians());
+        let (yaw, pitch) = (
+            lp.common.pl.yaw.to_radians(),
+            lp.common.pl.pitch.to_radians(),
+        );
         let forward = glam::Vec3::new(
             -yaw.sin() * pitch.cos(),
             -pitch.sin(),
@@ -195,7 +235,11 @@ impl ClientGame<'_> {
     /// with its eight pattern layers (`CustomHeadLayer`).
     pub(super) fn captain_banner_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
+        wire: u32,
         mob: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
         camera: glam::DVec3,
         alpha: f64,
         light: u32,
@@ -208,13 +252,21 @@ impl ClientGame<'_> {
         let Some((pole, flag)) = &self.client.entity_models.banner else {
             return;
         };
-        let (origins, origin_count) = layer_origins(mob, alpha as f32, camera, true);
+        let Some(old) = self.client.replicas.old_living(base.key()) else {
+            return;
+        };
+        let offset = self.mob_render_offset(mob, base, alpha as f32);
+        let (origins, origin_count) =
+            layer_origins(mob, base, old, synced, alpha as f32, camera, offset, true);
         let mut heads = [glam::Mat4::IDENTITY; sunrise_sim::mobs::illusioner::COPIES];
         let head_count = render::part_transforms_at(
             mob,
+            base,
+            old,
+            synced,
             alpha as f32,
             &origins[..origin_count],
-            self,
+            &crate::game::client_side::ClientAtRef { g: self, lp },
             "head",
             &mut heads,
         );
@@ -224,13 +276,13 @@ impl ClientGame<'_> {
         let atlas = &self.client.gui.atlas;
         let uv = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         // BannerRenderer: the flag sways with a per-banner phase.
-        let phase = (((u64::from(mob.core.id) * 7 + u64::from(mob.age)) % 100) as f32
+        let phase = (((u64::from(wire) * 7 + u64::from(base.tick_count)) % 100) as f32
             + alpha as f32)
             / 100.0;
         let mut flag_poses = Poses::new(flag);
         flag_poses.xrot(
             "flag",
-            (-0.0125 + 0.01 * (2.0 * std::f32::consts::PI * phase).cos()) * std::f32::consts::PI,
+            (-0.0125 + 0.01 * (2.0 * std::f32::consts::PI * phase).mcos()) * std::f32::consts::PI,
         );
         let still = Poses::new(pole);
         let white = 0xFFFF_FFFF;
@@ -278,10 +330,61 @@ impl ClientGame<'_> {
         self.block_model_vertices(state, seed, t, light, true, out);
         cull_back_quads(out, first);
     }
+    /// Whether `mob` (replica `wire`) is the local player's avatar.
+    fn is_local_avatar(&self, wire: u32, mob: &Mob) -> bool {
+        self.client
+            .player_model
+            .as_ref()
+            .is_some_and(|p| p.kind.id == mob.kind.id)
+            && self
+                .client
+                .replicas
+                .local_id()
+                .is_some_and(|id| id.wire.get() == wire)
+    }
     /// The blocks one mob holds or carries.
     pub(in crate::game::client_side) fn mob_block_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
+        wire: u32,
+        pose: &OwnedPose,
         mob: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        view: MobView,
+        hidden_layers: StockLayerMask,
+        skin: Option<&mut super::creatures::Skinned>,
+        out: &mut Vec<Vertex>,
+    ) {
+        let Some(old) = self.client.replicas.old_living(base.key()) else {
+            return;
+        };
+        let offset = self.mob_render_offset(mob, base, view.alpha as f32);
+        self.mob_block_geometry_at(
+            lp,
+            wire,
+            pose,
+            mob,
+            base,
+            synced,
+            old,
+            offset,
+            view,
+            hidden_layers,
+            skin,
+            out,
+        );
+    }
+    pub(in crate::game::client_side) fn mob_block_geometry_at(
+        &self,
+        lp: &crate::game::ClientTurn,
+        wire: u32,
+        pose: &OwnedPose,
+        mob: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        old: OldLiving,
+        offset: glam::DVec3,
         view: MobView,
         hidden_layers: StockLayerMask,
         skin: Option<&mut super::creatures::Skinned>,
@@ -294,22 +397,64 @@ impl ClientGame<'_> {
         } = view;
         let draw_head = !hidden_layers.contains(StockLayer::CustomHead);
         if draw_head {
-            self.captain_banner_geometry(mob, camera, alpha, light, out);
+            self.captain_banner_geometry(lp, wire, mob, base, synced, camera, alpha, light, out);
         }
-        self.held_item_geometry(mob, view, true, hidden_layers, skin, out);
-        self.worn_block_geometry(mob, camera, alpha, light, hidden_layers, out);
+        self.held_item_geometry(
+            lp,
+            wire,
+            pose,
+            mob,
+            base,
+            old,
+            synced,
+            view,
+            offset,
+            true,
+            hidden_layers,
+            skin,
+            out,
+        );
+        self.worn_block_geometry(
+            lp,
+            mob,
+            base,
+            synced,
+            old,
+            offset,
+            camera,
+            alpha,
+            light,
+            hidden_layers,
+            out,
+        );
         if draw_head {
-            self.head_item_geometry(mob, camera, alpha, light, true, out);
+            self.head_item_geometry(
+                lp, wire, pose, mob, base, old, synced, camera, offset, alpha, light, true, out,
+            );
         }
-        self.golem_flower_geometry(mob, camera, alpha, light, out);
-        self.antenna_block_geometry(mob, camera, alpha, light, out);
+        self.golem_flower_geometry(lp, mob, base, synced, old, camera, alpha, light, out);
+        self.antenna_block_geometry(lp, mob, base, synced, old, camera, alpha, light, out);
         if mob.species() == Species::Enderman
-            && let Some(state) = mob.extra.carried
+            && let Some(state) = synced
+                .species()
+                .and_then(|s| s.carried())
+                .flatten()
+                .map(|s| sunrise_world::registry::BlockStateId(s.0 as u32))
         {
             // CarriedBlockLayer: OverlayTexture.NO_OVERLAY, never the hurt tint;
             // the block's baked model (seed 42) on the unit cube, not centred.
-            let base = render::base_transform(mob, alpha as f32, camera);
-            let t = carried_block_matrix(base);
+            let riding = self.mob_riding(base.id.get());
+            let root = render::base_transform(
+                mob,
+                base,
+                old,
+                synced,
+                riding,
+                alpha as f32,
+                camera,
+                offset,
+            );
+            let t = carried_block_matrix(root);
             // Preserve cross models (flowers, fungi) and state properties (facing).
             self.block_layer_vertices(state, 42, t, light, out);
         }
@@ -321,13 +466,17 @@ impl ClientGame<'_> {
     /// applied (`BlockItemStateProperties.apply`).
     fn antenna_block_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        old: OldLiving,
         camera: glam::DVec3,
         alpha: f64,
         light: u32,
         out: &mut Vec<Vertex>,
     ) {
-        if mob.species() != Species::CopperGolem || mob.is_invisible() {
+        if mob.species() != Species::CopperGolem || synced.invisible() {
             return;
         }
         let Some(stack) = mob.saddle_item() else {
@@ -359,7 +508,16 @@ impl ClientGame<'_> {
                 }
             }
         }
-        let Some(head) = render::part_transform(mob, alpha as f32, camera, self, "head") else {
+        let Some(head) = render::part_transform(
+            mob,
+            base,
+            old,
+            synced,
+            alpha as f32,
+            camera,
+            &crate::game::client_side::ClientAtRef { g: self, lp },
+            "head",
+        ) else {
             return;
         };
         // Only wildflowers and pink petals carry the flowerbed display shift.
@@ -374,6 +532,7 @@ impl ClientGame<'_> {
     pub(in crate::game) fn sulfur_cube_body_geometry(
         &self,
         mob: &Mob,
+        _synced: MobSyncedRef<'_>,
         alpha: f32,
         base: glam::Mat4,
         light: u32,
@@ -402,10 +561,11 @@ impl ClientGame<'_> {
             true,
             out,
         );
-        let overlay = block_overlay(
+        let overlay = swallowed_block_overlay(
             sunrise_sim::mobs::sulfur_cube::fuse(mob),
             alpha,
-            mob.hurt_time > 0 || mob.death_time > 0,
+            render::red_overlay(mob),
+            || mob.extra.no_overlay,
         );
         if overlay != 0 {
             for vertex in &mut out[start..] {
@@ -417,14 +577,18 @@ impl ClientGame<'_> {
     /// offers it (`getOfferFlowerTick() > 0`), drawn with `NO_OVERLAY`.
     fn golem_flower_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        old: OldLiving,
         camera: glam::DVec3,
         alpha: f64,
         light: u32,
         out: &mut Vec<Vertex>,
     ) {
         use glam::{Mat4, Vec3};
-        if mob.species() != Species::IronGolem || mob.extra.counter <= 0 || mob.is_invisible() {
+        if mob.species() != Species::IronGolem || mob.extra.counter <= 0 || synced.invisible() {
             return;
         }
         let Some(state) = self
@@ -436,7 +600,16 @@ impl ClientGame<'_> {
         else {
             return;
         };
-        let Some(arm) = render::part_transform(mob, alpha as f32, camera, self, "right_arm") else {
+        let Some(arm) = render::part_transform(
+            mob,
+            base,
+            old,
+            synced,
+            alpha as f32,
+            camera,
+            &crate::game::client_side::ClientAtRef { g: self, lp },
+            "right_arm",
+        ) else {
             return;
         };
         let t = arm
@@ -451,14 +624,21 @@ impl ClientGame<'_> {
     /// `SnowGolemHeadLayer`: the carved pumpkin on a snow golem's head, as a baked block model.
     pub(super) fn snow_golem_head_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        old: OldLiving,
         camera: glam::DVec3,
         alpha: f64,
         light: u32,
         out: &mut Vec<Vertex>,
     ) {
         use glam::{Mat4, Vec3};
-        if mob.species() != Species::SnowGolem || mob.extra.sheared || mob.is_invisible() {
+        if mob.species() != Species::SnowGolem
+            || synced.species().and_then(|s| s.sheared()).unwrap_or(false)
+            || synced.invisible()
+        {
             return;
         }
         let Some(state) = self
@@ -469,7 +649,16 @@ impl ClientGame<'_> {
         else {
             return;
         };
-        let Some(head) = render::part_transform(mob, alpha as f32, camera, self, "head") else {
+        let Some(head) = render::part_transform(
+            mob,
+            base,
+            old,
+            synced,
+            alpha as f32,
+            camera,
+            &crate::game::client_side::ClientAtRef { g: self, lp },
+            "head",
+        ) else {
             return;
         };
         let t = head
@@ -477,8 +666,8 @@ impl ClientGame<'_> {
             * Mat4::from_rotation_y(180.0f32.to_radians())
             * Mat4::from_scale(Vec3::new(0.625, -0.625, -0.625))
             * Mat4::from_translation(Vec3::splat(-0.5));
-        // The hurt tint reaches these blocks as it does the body.
-        let overlay = sunrise_client::overlay::living(0.0, mob.hurt_time > 0 || mob.death_time > 0);
+        // The hurt tint reaches these blocks as it does the body (`hasRedOverlay`).
+        let overlay = sunrise_client::overlay::living(0.0, render::red_overlay(mob));
         let start = out.len();
         self.block_layer_vertices(state, 0, t, light, out);
         for vertex in &mut out[start..] {
@@ -490,7 +679,12 @@ impl ClientGame<'_> {
     /// and head, as baked block models.
     fn worn_block_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        old: OldLiving,
+        offset: glam::DVec3,
         camera: glam::DVec3,
         alpha: f64,
         light: u32,
@@ -501,11 +695,13 @@ impl ClientGame<'_> {
         match mob.species() {
             Species::SnowGolem => {
                 if !hidden_layers.contains(StockLayer::SnowGolemHead) {
-                    self.snow_golem_head_geometry(mob, camera, alpha, light, out);
+                    self.snow_golem_head_geometry(
+                        lp, mob, base, synced, old, camera, alpha, light, out,
+                    );
                 }
                 return;
             }
-            Species::Mooshroom if !mob.is_baby() && !mob.is_invisible() => {}
+            Species::Mooshroom if !mob.is_baby() && !synced.invisible() => {}
             _ => return,
         }
         let registry = &self.common.pack.assets.registry;
@@ -518,17 +714,27 @@ impl ClientGame<'_> {
             return;
         };
         let alpha = alpha as f32;
-        let Some(head) = render::part_transform(mob, alpha, camera, self, "head") else {
+        let Some(head) = render::part_transform(
+            mob,
+            base,
+            old,
+            synced,
+            alpha,
+            camera,
+            &crate::game::client_side::ClientAtRef { g: self, lp },
+            "head",
+        ) else {
             return;
         };
         let unit = Mat4::from_translation(Vec3::splat(-0.5));
         let flip = Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0));
         let at = |x: f32, y: f32, z: f32| Mat4::from_translation(Vec3::new(x, y, z));
         let spin = |degrees: f32| Mat4::from_rotation_y(degrees.to_radians());
-        let base = render::base_transform(mob, alpha, camera);
+        let riding = self.mob_riding(base.id.get());
+        let root = render::base_transform(mob, base, old, synced, riding, alpha, camera, offset);
         let transforms = [
-            base * at(0.2, -0.35, 0.5) * spin(-48.0) * flip * unit,
-            base * at(0.2, -0.35, 0.5)
+            root * at(0.2, -0.35, 0.5) * spin(-48.0) * flip * unit,
+            root * at(0.2, -0.35, 0.5)
                 * spin(42.0)
                 * at(0.1, 0.0, -0.6)
                 * spin(-48.0)
@@ -536,8 +742,8 @@ impl ClientGame<'_> {
                 * unit,
             head * at(0.0, -0.7, -0.2) * spin(-78.0) * flip * unit,
         ];
-        // The hurt tint reaches these blocks as it does the body.
-        let overlay = sunrise_client::overlay::living(0.0, mob.hurt_time > 0 || mob.death_time > 0);
+        // The hurt tint reaches these blocks as it does the body (`hasRedOverlay`).
+        let overlay = sunrise_client::overlay::living(0.0, render::red_overlay(mob));
         for t in transforms {
             let start = out.len();
             self.block_layer_vertices(state, 0, t, light, out);
@@ -551,8 +757,15 @@ impl ClientGame<'_> {
     /// when supported. GUI previews light the projected quads themselves.
     pub(in crate::game::client_side) fn held_item_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
+        wire: u32,
+        pose: &OwnedPose,
         mob: &Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
         view: MobView,
+        offset: glam::DVec3,
         in_world: bool,
         hidden_layers: StockLayerMask,
         mut skin: Option<&mut super::creatures::Skinned>,
@@ -563,7 +776,18 @@ impl ClientGame<'_> {
             alpha,
             light,
         } = view;
-        let (origins, origin_count) = layer_origins(mob, alpha as f32, camera, in_world);
+        let rides = self.mob_rides();
+        let (origins, origin_count) = layer_origins(
+            mob,
+            base,
+            old,
+            synced,
+            alpha as f32,
+            camera,
+            offset,
+            in_world,
+        );
+        let mut body_poses = sunrise_sim::mobs::anim::Poses::pooled();
         // ItemInHandLayer submits with OverlayTexture.NO_OVERLAY: no hurt tint.
         for (slot, off_hand) in [
             (sunrise_items::equipment::MAINHAND, false),
@@ -577,19 +801,37 @@ impl ClientGame<'_> {
                 continue;
             };
             let item = &stack.item;
-            let left = off_hand != mob.main_arm_left();
+            let left = off_hand != synced.main_arm_left();
             // PlayerItemInHandLayer.submitArmWithItem (avatars only): a spyglass
             // in use, with no swing in progress, is held to the eye (`heldOnHead`).
             let spyglass_to_eye = (&*mob.kind.id == "minecraft:player"
                 || mob.species() == Species::Mannequin)
-                && off_hand == mob.extra.using_off_hand
+                && off_hand == synced.using_off_hand()
                 && mob.extra.using_item > 0
-                && sunrise_sim::mobs::anim::state(mob, alpha as f32).swing < 1.0e-5
-                && self.stack_scopes(stack);
+                && sunrise_sim::mobs::anim::state(
+                    mob,
+                    base,
+                    synced,
+                    rides.vehicle(wire),
+                    rides.passenger_count(wire) > 0,
+                    alpha as f32,
+                    old,
+                )
+                .swing
+                    < 1.0e-5
+                && self.stack_scopes(lp, stack);
             let mut poses = [glam::Mat4::IDENTITY; sunrise_sim::mobs::illusioner::COPIES];
             let pose_count = if spyglass_to_eye {
-                let Some(t) = render::held_to_eye_matrix(mob, alpha as f32, camera, self, left)
-                else {
+                let Some(t) = render::held_to_eye_matrix(
+                    mob,
+                    base,
+                    old,
+                    synced,
+                    alpha as f32,
+                    camera,
+                    &crate::game::client_side::ClientAtRef { g: self, lp },
+                    left,
+                ) else {
                     continue;
                 };
                 poses[0] = t;
@@ -597,10 +839,14 @@ impl ClientGame<'_> {
             } else {
                 let n = render::held_item_transforms_at(
                     mob,
+                    base,
+                    old,
+                    synced,
                     alpha as f32,
                     &origins[..origin_count],
-                    self,
+                    &crate::game::client_side::ClientAtRef { g: self, lp },
                     left,
+                    &mut body_poses,
                     &mut poses,
                 );
                 if n == 0 {
@@ -613,26 +859,25 @@ impl ClientGame<'_> {
             } else {
                 sunrise_sim::mobs::gear::MAIN
             };
-            let local_player = self
-                .client
-                .player_model
-                .as_ref()
-                .is_some_and(|p| p.core.id == mob.core.id && p.kind.id == mob.kind.id);
-            let mut stack = if local_player {
-                let Some(stack) = self.common.stack_in(if off_hand {
-                    sunrise_gameplay_common::game::held_items::OFFHAND_SLOT
-                } else {
-                    self.common.selected
-                }) else {
+            let local_player = self.is_local_avatar(wire, mob);
+            let mut stack: Cow<'_, ItemStack> = if local_player {
+                let Some(stack) = self.common.stack_in(
+                    &lp.common,
+                    if off_hand {
+                        sunrise_gameplay_common::game::held_items::OFFHAND_SLOT
+                    } else {
+                        lp.common.pl.selected
+                    },
+                ) else {
                     continue;
                 };
-                stack.clone()
+                Cow::Borrowed(stack)
             } else if mob.species() == Species::Witch
                 && sunrise_sim::mobs::witch::holds_potion(item)
                 && &**item != "minecraft:potion"
             {
                 // A drinking witch's main hand holds the potion's type, drawn as a potion item.
-                ItemStack::new("minecraft:potion", 1).with_potion(item)
+                Cow::Owned(ItemStack::new("minecraft:potion", 1).with_potion(item))
             } else {
                 // The stack the equipment packet (or the mob's own AI) left:
                 // its components are what the item model reads, a loaded
@@ -640,52 +885,14 @@ impl ClientGame<'_> {
                 let Some(stack) = render::held_item_stack(&mob.extra, off_hand) else {
                     continue;
                 };
-                stack
+                Cow::Borrowed(stack)
             };
             if !local_player && sunrise_sim::mobs::gear::enchanted(mob, slot) {
                 // The gear's enchantments are not tracked, only that it has some.
-                stack.enchant("minecraft:unbreaking", 1);
+                stack.to_mut().enchant("minecraft:unbreaking", 1);
             }
             if &**item == "minecraft:crossbow" && mob.extra.flag2 {
-                stack.data_mut().charged = vec![ItemStack::new("minecraft:arrow", 1)];
-            }
-            let mut owner = super::item_draw::owner_at(
-                [
-                    mob.core.position.x,
-                    mob.core.position.y,
-                    mob.core.position.z,
-                ],
-                mob.body_yaw,
-                &mob.kind.id,
-            );
-            owner.entity_id = if local_player {
-                u32::try_from(self.own_entity_id()).ok()
-            } else {
-                Some(mob.core.id)
-            };
-            owner.fishing_cast_with_this_item = if local_player {
-                self.cast_rod().is_some() && self.main_hand_rod() != off_hand
-            } else {
-                let active = self.client.remote_hooks.iter().filter(|h| h.owner_fishing);
-                fishing_cast_item(
-                    mob.core.id,
-                    active.map(|hook| hook.owner),
-                    mob.extra.main_hand_stack().is_some_and(|s| {
-                        self.stack_can_perform(
-                            s,
-                            ability::FISHING_ROD_CAST,
-                            &*s.item == "minecraft:fishing_rod",
-                        )
-                    }),
-                    off_hand,
-                )
-            };
-            owner.main_arm_left = mob.main_arm_left();
-            if off_hand == mob.extra.using_off_hand && mob.extra.using_item > 0 {
-                owner.using_this_item = true;
-                owner.use_duration = 72_000;
-                owner.use_item_remaining_ticks = 72_000 - mob.extra.using_item;
-                owner.crossbow_charge_duration = 25;
+                stack.to_mut().data_mut().charged = vec![ItemStack::new("minecraft:arrow", 1)];
             }
             use sunrise_assets::item_model::DisplayContext as Context;
             // PandaHoldsItemLayer, FoxHeldItemLayer and DolphinCarryingItemLayer
@@ -699,44 +906,137 @@ impl ClientGame<'_> {
                 (_, true) => (Context::ThirdPersonLeftHand, 1),
                 (_, false) => (Context::ThirdPersonRightHand, 2),
             };
-            // `updateForLiving`: seeded by the entity id plus the context ordinal.
-            let seed = mob.core.id as i32 + ordinal;
-            let hand = if off_hand {
-                sunrise_client::cit::Hand::Off
-            } else {
-                sunrise_client::cit::Hand::Main
+            let in_use = off_hand == synced.using_off_hand() && mob.extra.using_item > 0;
+            // A static stack's state is memoized by context; one in use resolves as the GUI's does.
+            let memo_key = (!in_use)
+                .then(|| self.world_item_key(&stack, context))
+                .flatten();
+            let cached = self.cached_world_item(memo_key);
+            let mut state: Cow<'_, ItemRenderState> = match &cached {
+                Some(cached) => Cow::Borrowed(&**cached),
+                None => {
+                    let state = self.resolve_held_item(
+                        lp,
+                        wire,
+                        pose,
+                        mob,
+                        synced,
+                        &stack,
+                        off_hand,
+                        local_player,
+                        in_use,
+                        context,
+                        ordinal,
+                    );
+                    self.record_world_item(memo_key, &state);
+                    Cow::Owned(state)
+                }
             };
-            let mut state = self.resolve_item_in_hand(&stack, context, Some(&owner), seed, hand);
             if in_world {
                 let entity_id = if local_player {
-                    self.own_entity_id() as u32
+                    self.own_entity_id(lp) as u32
                 } else {
-                    mob.core.id
+                    wire
                 };
                 let hand = if off_hand {
                     mod_api::Hand::Off
                 } else {
                     mod_api::Hand::Main
                 };
-                self.tint_held_item(&mut state, &stack, entity_id, hand, alpha as f32);
+                if let Some(rgb) =
+                    self.held_item_tint(lp, &state, &stack, entity_id, hand, alpha as f32)
+                {
+                    state.to_mut().set_held_tint(rgb);
+                }
                 if let Some(skinned) = skin.as_deref_mut()
-                    && self.skin_item_into(&state, &poses[..pose_count], light, skinned)
+                    && self.skin_item_into(lp, &state, &poses[..pose_count], light, skinned)
                 {
                     continue;
                 }
-                self.submit_item_world_poses(&state, &poses[..pose_count], light, out);
+                self.submit_item_world_poses(lp, &state, &poses[..pose_count], light, out);
             } else {
                 self.submit_item_unlit_poses(&state, &poses[..pose_count], light, out);
             }
         }
+    }
+    /// `ItemInHandLayer`'s model for one hand of `mob` with its `ItemOwner` and level (memo miss).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_held_item(
+        &self,
+        lp: &crate::game::ClientTurn,
+        wire: u32,
+        pose: &OwnedPose,
+        mob: &Mob,
+        synced: MobSyncedRef<'_>,
+        stack: &ItemStack,
+        off_hand: bool,
+        local_player: bool,
+        in_use: bool,
+        context: sunrise_assets::item_model::DisplayContext,
+        ordinal: i32,
+    ) -> ItemRenderState {
+        let mut owner = super::item_draw::owner_at(
+            [pose.pos.x, pose.pos.y, pose.pos.z],
+            mob.body_yaw,
+            &mob.kind.id,
+        );
+        owner.entity_id = if local_player {
+            u32::try_from(self.own_entity_id(lp)).ok()
+        } else {
+            Some(wire)
+        };
+        owner.fishing_cast_with_this_item = if local_player {
+            self.cast_rod(lp).is_some() && self.main_hand_rod(lp) != off_hand
+        } else {
+            let active = self
+                .client
+                .replicas
+                .iter_hook_owners()
+                .filter(|(_, m)| m.owner_fishing);
+            fishing_cast_item(
+                wire,
+                active.map(|(_, m)| m.owner),
+                mob.extra.main_hand_stack().is_some_and(|s| {
+                    self.stack_can_perform(
+                        lp,
+                        s,
+                        ability::FISHING_ROD_CAST,
+                        &*s.item == "minecraft:fishing_rod",
+                    )
+                }),
+                off_hand,
+            )
+        };
+        owner.main_arm_left = synced.main_arm_left();
+        if in_use {
+            owner.using_this_item = true;
+            owner.use_duration = 72_000;
+            owner.use_item_remaining_ticks = 72_000 - mob.extra.using_item;
+            owner.crossbow_charge_duration = 25;
+        }
+        // `updateForLiving`: seeded by the entity id plus the context ordinal.
+        let seed = wire as i32 + ordinal;
+        let hand = if off_hand {
+            sunrise_client::cit::Hand::Off
+        } else {
+            sunrise_client::cit::Hand::Main
+        };
+        self.resolve_item_in_hand(lp, stack, context, Some(&owner), seed, hand)
     }
     /// `CustomHeadLayer`: non-armour items worn in the head slot (carved
     /// pumpkins, mob skulls and player heads, or custom blocks) on players
     /// and mobs.
     pub(in crate::game::client_side) fn head_item_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
+        wire: u32,
+        pose: &OwnedPose,
         mob: &Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
         camera: glam::DVec3,
+        offset: glam::DVec3,
         alpha: f64,
         light: u32,
         lit: bool,
@@ -751,13 +1051,10 @@ impl ClientGame<'_> {
         {
             return;
         }
-        let local_player = self
-            .client
-            .player_model
-            .as_ref()
-            .is_some_and(|p| p.core.id == mob.core.id && p.kind.id == mob.kind.id);
+        let rides = self.mob_rides();
+        let local_player = self.is_local_avatar(wire, mob);
         let mut stack = if local_player {
-            let Some(stack) = &self.common.armor[0] else {
+            let Some(stack) = &lp.common.pl.armor[0] else {
                 return;
             };
             stack.clone()
@@ -776,13 +1073,17 @@ impl ClientGame<'_> {
         if !local_player && sunrise_sim::mobs::gear::enchanted(mob, sunrise_sim::mobs::gear::HEAD) {
             stack.enchant("minecraft:unbreaking", 1);
         }
-        let (origins, origin_count) = layer_origins(mob, alpha as f32, camera, lit);
+        let (origins, origin_count) =
+            layer_origins(mob, base, old, synced, alpha as f32, camera, offset, lit);
         let mut heads = [glam::Mat4::IDENTITY; sunrise_sim::mobs::illusioner::COPIES];
         let head_count = render::part_transforms_at(
             mob,
+            base,
+            old,
+            synced,
             alpha as f32,
             &origins[..origin_count],
-            self,
+            &crate::game::client_side::ClientAtRef { g: self, lp },
             "head",
             &mut heads,
         );
@@ -836,6 +1137,10 @@ impl ClientGame<'_> {
                     * glam::Mat4::from_translation(glam::Vec3::new(0.0, y_offset, 0.0))
                     * glam::Mat4::from_scale(glam::Vec3::splat(1.1875));
             }
+            let mount = rides
+                .vehicle(wire)
+                .and_then(|id| self.client.replicas.key_by_wire_i32(id as i32))
+                .and_then(|key| lp.common.lv.bodies.mobs.get(key));
             let special = sunrise_assets::item_model::SpecialModel {
                 kind: if kind == "player" {
                     sunrise_assets::item_model::SpecialKind::PlayerHead
@@ -845,14 +1150,13 @@ impl ClientGame<'_> {
                         texture: None,
                         animation: worn_head_animation(
                             mob,
-                            // The local player's synthetic mob carries no `mount`.
-                            mob.extra.mount.or(if local_player {
-                                self.common.riding
-                            } else {
-                                None
-                            }),
-                            &self.common.entities.mobs,
+                            base,
+                            synced,
+                            rides.vehicle(wire),
+                            rides.passenger_count(wire) > 0,
+                            mount,
                             alpha as f32,
+                            old,
                         ),
                     }
                 },
@@ -862,7 +1166,7 @@ impl ClientGame<'_> {
                 light,
                 lights: if lit {
                     Some(sunrise_client::block_entity_render::diffuse_lights(
-                        self.nether_lighting(),
+                        self.nether_lighting(lp),
                     ))
                 } else {
                     None
@@ -895,21 +1199,17 @@ impl ClientGame<'_> {
         }
         use sunrise_assets::item_model::DisplayContext;
         let mut owner = super::item_draw::owner_at(
-            [
-                mob.core.position.x,
-                mob.core.position.y,
-                mob.core.position.z,
-            ],
+            [pose.pos.x, pose.pos.y, pose.pos.z],
             mob.body_yaw,
             &mob.kind.id,
         );
-        owner.entity_id = if mob.core.id == 0 {
-            u32::try_from(self.own_entity_id()).ok()
+        owner.entity_id = if local_player {
+            u32::try_from(self.own_entity_id(lp)).ok()
         } else {
-            Some(mob.core.id)
+            Some(wire)
         };
-        let seed = mob.core.id as i32 + 5;
-        let state = self.resolve_item(&stack, DisplayContext::Head, Some(&owner), seed);
+        let seed = wire as i32 + 5;
+        let state = self.resolve_item(lp, &stack, DisplayContext::Head, Some(&owner), seed);
         let mut poses = [glam::Mat4::IDENTITY; sunrise_sim::mobs::illusioner::COPIES];
         for (&head, dst) in heads[..head_count].iter().zip(&mut poses) {
             *dst = head
@@ -918,7 +1218,7 @@ impl ClientGame<'_> {
                 * glam::Mat4::from_scale(glam::Vec3::new(0.625, -0.625, -0.625));
         }
         if lit {
-            self.submit_item_world_poses(&state, &poses[..head_count], light, out);
+            self.submit_item_world_poses(lp, &state, &poses[..head_count], light, out);
         } else {
             self.submit_item_unlit_poses(&state, &poses[..head_count], light, out);
         }
@@ -928,13 +1228,23 @@ impl ClientGame<'_> {
 /// `LivingEntityRenderer.extractRenderState`'s `wornHeadAnimationPos`: the
 /// walk position of the living mob `mount` carries the wearer on (a boat or
 /// minecart is no mob, so it is not found), else the wearer's own.
-fn worn_head_animation(wearer: &Mob, mount: Option<u32>, mobs: &[Mob], alpha: f32) -> f32 {
-    mount
-        .and_then(|id| mobs.iter().find(|m| m.core.id == id))
-        .map_or_else(
-            || sunrise_sim::mobs::anim::state(wearer, alpha).pos,
-            |v| sunrise_sim::mobs::anim::walk_position(v, alpha),
-        )
+fn worn_head_animation(
+    wearer: &Mob,
+    wearer_base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    vehicle: Option<u32>,
+    ridden: bool,
+    mount: Option<&Mob>,
+    alpha: f32,
+    old: OldLiving,
+) -> f32 {
+    mount.map_or_else(
+        || {
+            sunrise_sim::mobs::anim::state(wearer, wearer_base, synced, vehicle, ridden, alpha, old)
+                .pos
+        },
+        |v| sunrise_sim::mobs::anim::walk_position(v, alpha),
+    )
 }
 
 use sunrise_gameplay_common::game::tables::GameItems as _;
@@ -949,18 +1259,13 @@ mod tests {
     use glam::{Mat4, Vec3};
 
     /// A mob of the prepared resources' type `kind` (None without them).
-    fn mob(id: u32, kind: &str) -> Option<sunrise_sim::mobs::Mob> {
+    fn mob(kind: &str) -> Option<sunrise_sim::mobs::Mob> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/sunrise-client")
             .join(sunrise_core::VANILLA_VERSION);
         let types = sunrise_sim::mobs::MobTypes::load(&root).ok()?;
         let t = std::sync::Arc::new(types.types.get(kind)?.clone());
-        Some(sunrise_sim::mobs::Mob::new(
-            id,
-            t,
-            sunrise_core::geometry::Vec3::new(0.0, 0.0, 0.0),
-            0.0,
-        ))
+        Some(sunrise_sim::mobs::Mob::new(t, 0.0))
     }
 
     #[test]
@@ -976,27 +1281,68 @@ mod tests {
 
     #[test]
     fn a_worn_head_follows_the_living_vehicle() {
-        let (Some(mut wearer), Some(mut horse)) =
-            (mob(1, "minecraft:zombie"), mob(2, "minecraft:horse"))
+        let (Some(mut wearer), Some(mut horse)) = (mob("minecraft:zombie"), mob("minecraft:horse"))
         else {
             return;
         };
+        let mut synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&wearer, None);
+        let base = EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            wearer.kind.type_key,
+            [0, 0, 0, 1],
+            sunrise_core::geometry::Vec3::ZERO,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        );
         wearer.limb_position = 1.0;
         wearer.limb_speed = 0.5;
+        let old = OldLiving {
+            pos: base.position(),
+            yaw: base.yaw,
+            pitch: base.pitch,
+            head_yaw: wearer.head_yaw,
+            body_yaw: wearer.body_yaw,
+        };
         horse.limb_position = 4.0;
         horse.limb_speed = 1.0;
-        let mobs = [horse];
         // Walking on its own: its own position (1 - 0.5 * 0.5).
-        assert_eq!(worn_head_animation(&wearer, None, &mobs, 0.5), 0.75);
-        // A mount that is no mob (boat, minecart) or unknown: still its own.
-        assert_eq!(worn_head_animation(&wearer, Some(99), &mobs, 0.5), 0.75);
+        assert_eq!(
+            worn_head_animation(&wearer, &base, synced.read(), None, false, None, 0.5, old),
+            0.75
+        );
         // Riding the horse (a passenger's own position is 0): the horse's.
         wearer.extra.passenger = true;
-        assert_eq!(worn_head_animation(&wearer, None, &mobs, 0.5), 0.0);
-        assert_eq!(worn_head_animation(&wearer, Some(2), &mobs, 0.5), 3.5);
+        assert_eq!(
+            worn_head_animation(&wearer, &base, synced.read(), None, false, None, 0.5, old),
+            0.0
+        );
+        assert_eq!(
+            worn_head_animation(
+                &wearer,
+                &base,
+                synced.read(),
+                Some(7),
+                false,
+                Some(&horse),
+                0.5,
+                old
+            ),
+            3.5
+        );
         // Dead wearer, living vehicle: the vehicle's.
-        wearer.health = 0.0;
-        assert_eq!(worn_head_animation(&wearer, Some(2), &mobs, 0.5), 3.5);
+        synced.set_health(0.0);
+        assert_eq!(
+            worn_head_animation(
+                &wearer,
+                &base,
+                synced.read(),
+                Some(7),
+                false,
+                Some(&horse),
+                0.5,
+                old
+            ),
+            3.5
+        );
     }
 
     /// One plane of a cross model, turned 45 degrees about Y, as its two baked faces. Face
@@ -1133,6 +1479,18 @@ mod tests {
         assert_eq!(block_overlay(9, 0.5, false), 0);
         assert_eq!(block_overlay(9, 0.5, true), 1);
         assert_eq!(block_overlay(0, 0.5, false), white);
+    }
+
+    /// A display copy's swallowed block flashes neither white nor red.
+    #[test]
+    fn a_swallowed_block_drawn_with_no_overlay_flashes_neither_white_nor_red() {
+        assert_eq!(swallowed_block_overlay(0, 0.5, false, || true), 0);
+        assert_eq!(swallowed_block_overlay(-1, 0.0, true, || true), 0);
+        assert_eq!(
+            swallowed_block_overlay(0, 0.5, false, || false),
+            sunrise_client::overlay::WHITE + 15
+        );
+        assert_eq!(swallowed_block_overlay(-1, 0.0, true, || false), 1);
     }
 
     #[test]

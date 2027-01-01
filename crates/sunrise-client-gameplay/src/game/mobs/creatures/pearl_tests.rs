@@ -62,15 +62,17 @@ fn a_pearl_feels_the_water_its_box_touches() {
     let lid_openers = std::collections::HashMap::new();
     let w = MobWorld {
         side: sunrise_sim::motion::dry_side(),
+        rides: &sunrise_sim::mobs::EmptyRides,
         variant_tables: None,
         mob_maps: sunrise_sim::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
         goal_host: None,
         live_mobs: None,
-        teams: Default::default(),
+        teams: sunrise_sim::mobs::teams::TeamsView::empty(),
         professions: sunrise_sim::mobs::villager::profession_table(),
         loop_context: &sunrise_gameplay_common::game::test_server_load()
             .loop_context(sunrise_world::native_load_context::LoopSide::Server, []),
         world: &world,
+        chunk_cursor: None,
         registry,
         facts: &facts,
         fluid_tables: &motion.fluids,
@@ -86,7 +88,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         nearest_player: None,
         others: &[],
         dragon: None,
-        armor_stands: &[],
+        armor_stands: None,
         leash_boats: &[],
         who_lookup: None,
         others_grid: None,
@@ -96,6 +98,11 @@ fn a_pearl_feels_the_water_its_box_touches() {
         others_solid: None,
         daylight: true,
         monsters_burn: false,
+        env: sunrise_sim::mobs::world::MobEnv {
+            sky_darken: 0,
+            bees_stay_in_hive: false,
+            inputs: None,
+        },
         game_time: 1000,
         day_time: 1000,
         raining: false,
@@ -124,6 +131,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         border: None,
         section_writer: None,
         trading_players: None,
+        tags: None,
     };
     let pw = ProjWorld {
         w: &w,
@@ -131,45 +139,49 @@ fn a_pearl_feels_the_water_its_box_touches() {
         border: None,
     };
     let pearl = |x: f64, y: f64, velocity: Vec3| {
-        let mut p = Projectile::new(ProjectileKind::EnderPearl, Vec3::new(x, y, 1.5), None);
-        p.core.velocity = velocity;
-        p
+        let at = Vec3::new(x, y, 1.5);
+        (
+            Projectile::new(ProjectileKind::EnderPearl, at, None),
+            at,
+            velocity,
+        )
     };
+    let mut random = sunrise_core::random::LegacyRandom::new(0);
     // Skimming the pool: its feet are in the water block, its box above
     // the surface. ThrowableProjectile.applyInertia keeps the air drag.
-    let mut p = pearl(25.5, 4.95, Vec3::new(0.3, 0.0, 0.0));
-    p.tick(&pw);
-    assert!(p.core.position.y > 4.9, "the pearl dipped: {p:?}");
-    p.tick(&pw);
+    let (mut p, mut pos, mut vel) = pearl(25.5, 4.95, Vec3::new(0.3, 0.0, 0.0));
+    p.tick(&pw, &mut pos, &mut vel, &mut random);
+    assert!(pos.y > 4.9, "the pearl dipped: {pos:?}");
+    p.tick(&pw, &mut pos, &mut vel, &mut random);
     assert!(
-        (p.core.velocity.x - 0.3 * air * air).abs() < 1e-9,
-        "a pearl above the surface slowed as in water: {p:?}"
+        (vel.x - 0.3 * air * air).abs() < 1e-9,
+        "a pearl above the surface slowed as in water: {vel:?}"
     );
     // At the pool's edge: its feet over the dry block at x = 19, a side
     // of its box in the water at x = 20. The water drag after the first
     // tick, which still reads `wasTouchingWater` as false.
-    let mut p = pearl(19.95, 4.3, Vec3::ZERO);
-    p.tick(&pw);
+    let (mut p, mut pos, mut vel) = pearl(19.95, 4.3, Vec3::ZERO);
+    p.tick(&pw, &mut pos, &mut vel, &mut random);
     assert!(
-        (p.core.velocity.y - (-0.03 * air)).abs() < 1e-9,
-        "the first tick has the air drag: {p:?}"
+        (vel.y - (-0.03 * air)).abs() < 1e-9,
+        "the first tick has the air drag: {vel:?}"
     );
-    p.tick(&pw);
+    p.tick(&pw, &mut pos, &mut vel, &mut random);
     assert!(
-        (p.core.velocity.y - (-0.03 * air - 0.03) * 0.8).abs() < 1e-9,
-        "a pearl whose box is in the water kept the air drag: {p:?}"
+        (vel.y - (-0.03 * air - 0.03) * 0.8).abs() < 1e-9,
+        "a pearl whose box is in the water kept the air drag: {vel:?}"
     );
     // Thrown under water, a pearl moves with the air drag on its first
     // tick and the water drag after it.
-    let mut p = pearl(30.5, 4.2, Vec3::ZERO);
-    p.tick(&pw);
+    let (mut p, mut pos, mut vel) = pearl(30.5, 4.2, Vec3::ZERO);
+    p.tick(&pw, &mut pos, &mut vel, &mut random);
     assert!(
-        (p.core.velocity.y - (-0.03 * air)).abs() < 1e-9,
-        "the first tick under water has the air drag: {p:?}"
+        (vel.y - (-0.03 * air)).abs() < 1e-9,
+        "the first tick under water has the air drag: {vel:?}"
     );
-    p.tick(&pw);
+    p.tick(&pw, &mut pos, &mut vel, &mut random);
     assert!(
-        (p.core.velocity.y - (-0.03 * air - 0.03) * 0.8).abs() < 1e-9,
-        "the second tick under water has the water drag: {p:?}"
+        (vel.y - (-0.03 * air - 0.03) * 0.8).abs() < 1e-9,
+        "the second tick under water has the water drag: {vel:?}"
     );
 }

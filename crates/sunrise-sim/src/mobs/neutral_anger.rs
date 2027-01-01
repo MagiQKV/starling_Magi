@@ -1,7 +1,8 @@
 //! `NeutralMob`'s persistent anger: the absolute end time vanilla saves
 //! (`anger_end_time`) beside Sunrise's per-tick countdown (`Extra::anger`).
 
-use super::{Mob, Species};
+use super::{Mob, MobSyncedRef, MobTurn, Species};
+use crate::store::base::EntityBase;
 
 /// `NeutralMob.readPersistentAngerSaveData`: the anger runs until its end
 /// time, so a mob that is loaded again is angry for what is left of it.
@@ -26,19 +27,19 @@ pub fn persistent_anger(s: Species) -> bool {
 }
 /// `NeutralMob.readPersistentAngerSaveData`: the gameplay countdown restarts
 /// from the end time just read, and the pair is remembered as untouched.
-pub fn adopt_anger_end(m: &mut Mob, game_time: i64) {
+pub fn adopt_anger_end(m: &mut Mob, base: &EntityBase, game_time: i64) {
     m.extra.anger = anger_left(m.extra.anger_end, game_time);
-    m.extra.anger_stamp = Some((m.extra.anger, m.age));
+    m.extra.anger_stamp = Some((m.extra.anger, base.tick_count));
 }
 /// Before a `NeutralMob`'s tick: a countdown nothing changed since the end
 /// time was last settled runs from that end time, so ticks the mob missed (its
 /// chunk out of the entity-ticking area) still count, as they do for vanilla's
 /// `isAngry`. The countdown is what is left after the previous tick, so in
 /// a mob ticked every tick nothing changes.
-pub fn resume_anger(m: &mut Mob, game_time: i64) {
-    if m.extra.anger_stamp == Some((m.extra.anger, m.age)) {
+pub fn resume_anger(m: &mut Mob, base: &EntityBase, game_time: i64) {
+    if m.extra.anger_stamp == Some((m.extra.anger, base.tick_count)) {
         m.extra.anger = anger_left(m.extra.anger_end, game_time - 1);
-        m.extra.anger_stamp = Some((m.extra.anger, m.age));
+        m.extra.anger_stamp = Some((m.extra.anger, base.tick_count));
     }
 }
 /// `NeutralMob.getPersistentAngerEndTime` at `game_time`, from Sunrise's
@@ -51,10 +52,16 @@ pub fn resume_anger(m: &mut Mob, game_time: i64) {
 /// ticked, or does not count its anger down: NoAI, an enderman). Only a
 /// countdown the gameplay set otherwise moves the end to `game_time` plus it,
 /// or to -1 for anger the gameplay stopped.
-pub fn settle_anger_end(m: &mut Mob, game_time: i64) -> i64 {
+pub fn settle_anger_end(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    game_time: i64,
+) -> i64 {
     let anger = m.extra.anger;
     let untouched = m.extra.anger_stamp.is_some_and(|(stamped, age)| {
-        stamped == anger && (age == m.age || m.no_ai || m.species() == Species::Enderman)
+        stamped == anger
+            && (age == base.tick_count || synced.no_ai() || m.species() == Species::Enderman)
     });
     if anger != anger_left(m.extra.anger_end, game_time) && !untouched {
         m.extra.anger_end = if anger > 0 {
@@ -63,7 +70,7 @@ pub fn settle_anger_end(m: &mut Mob, game_time: i64) -> i64 {
             -1
         };
     }
-    m.extra.anger_stamp = Some((anger, m.age));
+    m.extra.anger_stamp = Some((anger, base.tick_count));
     m.extra.anger_end
 }
 /// `Wolf.defineSynchedData`: DATA_ANGER_END_TIME starts at -1 (the other
@@ -80,75 +87,85 @@ pub fn stop(m: &mut Mob) {
 }
 /// One tick of a mob: a `NeutralMob`'s countdown resumes from its end time
 /// before, and the end time is settled after.
-pub fn around_tick(m: &mut Mob, game_time: i64, tick: impl FnOnce(&mut Mob) -> bool) -> bool {
-    before_tick(m, game_time);
-    let kept = tick(m);
-    after_tick(m, game_time);
+pub fn around_tick(
+    t: &mut MobTurn<'_>,
+    game_time: i64,
+    tick: impl FnOnce(&mut MobTurn<'_>) -> bool,
+) -> bool {
+    before_tick(t.mob, t.base, game_time);
+    let kept = tick(t);
+    after_tick(t.mob, t.base, t.synced.read(), game_time);
     kept
 }
 
 /// The pausable counterpart of `around_tick`: do not settle at a consumption
 /// pause; the resumed segment completes the same tick.
 pub(super) fn tick_until_consumption(
-    m: &mut Mob,
+    t: &mut MobTurn<'_>,
     w: &super::MobWorld,
     level: &mut super::DamageLevel<'_>,
     events: &mut Vec<super::MobEvent>,
     movement: &mut Option<super::ai::MobMovement>,
 ) -> super::ai::TickProgress {
-    before_tick(m, w.game_time);
-    let progress = super::ai::tick_until_consumption(m, w, level, events, movement);
+    before_tick(t.mob, t.base, w.game_time);
+    let old_pos = t.mob.server_old().pos;
+    let progress = super::ai::tick_until_consumption(t, old_pos, w, level, events, movement);
     if matches!(progress, super::ai::TickProgress::Complete(_)) {
-        after_tick(m, w.game_time);
+        after_tick(t.mob, t.base, t.synced.read(), w.game_time);
     }
     progress
 }
 
 /// Start either a complete tick or the first segment of a pausable tick.
-pub(super) fn before_tick(m: &mut Mob, game_time: i64) {
+pub(super) fn before_tick(m: &mut Mob, base: &EntityBase, game_time: i64) {
     if persistent_anger(m.species()) {
-        resume_anger(m, game_time);
+        resume_anger(m, base, game_time);
     }
 }
 
 /// Settle only after the complete AI tick, including any resumed segment.
-pub(super) fn after_tick(m: &mut Mob, game_time: i64) {
+pub(super) fn after_tick(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>, game_time: i64) {
     if persistent_anger(m.species()) {
-        settle_anger_end(m, game_time);
+        settle_anger_end(m, base, synced, game_time);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mobs::sensor_scan_tests;
+    use crate::mobs::{MobSyncedWork, sensor_scan_tests};
     use std::sync::Arc;
-    use sunrise_core::geometry::Vec3;
 
     /// A `NeutralMob` of `species`; no resources are needed, only the species
     /// decides how its anger is kept.
-    fn neutral(species: Species, id: &str) -> Mob {
+    fn neutral(species: Species, id: &str) -> (Mob, EntityBase) {
         let mut kind = (*sensor_scan_tests::kind()).clone();
         kind.id = id.into();
         kind.species = species;
-        Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0)
+        let m = Mob::new(Arc::new(kind), 0.0);
+        let base = crate::mobs::living::test_base(&m, 1, sunrise_core::geometry::Vec3::ZERO);
+        (m, base)
     }
     /// The mob as `readPersistentAngerSaveData` leaves it at `game_time`.
-    fn loaded(species: Species, id: &str, end: i64, game_time: i64) -> Mob {
-        let mut m = neutral(species, id);
+    fn loaded(species: Species, id: &str, end: i64, game_time: i64) -> (Mob, EntityBase) {
+        let (mut m, base) = neutral(species, id);
         m.extra.anger_end = end;
-        adopt_anger_end(&mut m, game_time);
-        m
+        adopt_anger_end(&mut m, &base, game_time);
+        (m, base)
+    }
+    /// The mob's synced slots as its turn lends them.
+    fn slots(m: &Mob) -> MobSyncedWork {
+        MobSyncedWork::for_mob(m, None)
     }
     /// One tick at `game_time` of the mob's own countdown (`age` goes on with
     /// it), bracketed as `Mob::tick` does.
-    fn tick(m: &mut Mob, game_time: i64) {
-        resume_anger(m, game_time);
-        m.age += 1;
+    fn tick(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>, game_time: i64) {
+        resume_anger(m, base, game_time);
+        base.tick_count += 1;
         if m.extra.anger > 0 {
             m.extra.anger -= 1;
         }
-        settle_anger_end(m, game_time);
+        settle_anger_end(m, base, synced, game_time);
     }
 
     /// #13076: vanilla writes the end time as it was read, whatever it is,
@@ -156,11 +173,24 @@ mod tests {
     #[test]
     fn a_loaded_end_time_is_written_back_unchanged() {
         for end in [1, 0, -1, -5, 99, 999_999] {
-            let mut m = loaded(Species::Wolf, "minecraft:wolf", end, 100);
-            assert_eq!(settle_anger_end(&mut m, 100), end, "read at once: {end}");
-            assert_eq!(settle_anger_end(&mut m, 100), end, "read again: {end}");
-            tick(&mut m, 101);
-            assert_eq!(settle_anger_end(&mut m, 101), end, "one tick on: {end}");
+            let (mut m, mut base) = loaded(Species::Wolf, "minecraft:wolf", end, 100);
+            let ms = slots(&m);
+            assert_eq!(
+                settle_anger_end(&mut m, &base, ms.read(), 100),
+                end,
+                "read at once: {end}"
+            );
+            assert_eq!(
+                settle_anger_end(&mut m, &base, ms.read(), 100),
+                end,
+                "read again: {end}"
+            );
+            tick(&mut m, &mut base, ms.read(), 101);
+            assert_eq!(
+                settle_anger_end(&mut m, &base, ms.read(), 101),
+                end,
+                "one tick on: {end}"
+            );
         }
     }
     /// #13076: the end time is absolute, so an iron golem that stops ticking
@@ -168,78 +198,94 @@ mod tests {
     /// 999999, not 999999 plus the ticks it missed.
     #[test]
     fn a_mob_that_misses_ticks_keeps_its_end_time() {
-        let mut m = loaded(Species::IronGolem, "minecraft:iron_golem", 999_999, 100);
-        assert_eq!(settle_anger_end(&mut m, 100), 999_999);
-        assert_eq!(settle_anger_end(&mut m, 105), 999_999);
+        let (mut m, mut base) = loaded(Species::IronGolem, "minecraft:iron_golem", 999_999, 100);
+        let ms = slots(&m);
+        assert_eq!(settle_anger_end(&mut m, &base, ms.read(), 100), 999_999);
+        assert_eq!(settle_anger_end(&mut m, &base, ms.read(), 105), 999_999);
         // Ticking again, the countdown counts the missed ticks.
-        tick(&mut m, 106);
+        tick(&mut m, &mut base, ms.read(), 106);
         assert_eq!(m.extra.anger, 999_999 - 106);
-        assert_eq!(settle_anger_end(&mut m, 106), 999_999);
+        assert_eq!(settle_anger_end(&mut m, &base, ms.read(), 106), 999_999);
         // Also when nothing read the end time while it missed them.
-        let mut g = loaded(Species::IronGolem, "minecraft:iron_golem", 2_000, 100);
-        tick(&mut g, 101);
-        tick(&mut g, 150);
+        let (mut g, mut g_base) = loaded(Species::IronGolem, "minecraft:iron_golem", 2_000, 100);
+        let gs = slots(&g);
+        tick(&mut g, &mut g_base, gs.read(), 101);
+        tick(&mut g, &mut g_base, gs.read(), 150);
         assert_eq!(g.extra.anger, 2_000 - 150);
-        assert_eq!(settle_anger_end(&mut g, 150), 2_000);
+        assert_eq!(settle_anger_end(&mut g, &g_base, gs.read(), 150), 2_000);
     }
     /// A mob whose AI is off (or an enderman, which has no countdown of its
     /// own) ages without counting down: its end time stays.
     #[test]
     fn a_mob_that_does_not_count_down_keeps_its_end_time() {
-        let mut m = loaded(Species::Wolf, "minecraft:wolf", 999_999, 100);
-        m.no_ai = true;
-        m.age += 3;
-        assert_eq!(settle_anger_end(&mut m, 103), 999_999);
-        let mut e = loaded(Species::Enderman, "minecraft:enderman", 5_000, 100);
-        e.age += 3;
-        assert_eq!(settle_anger_end(&mut e, 103), 5_000);
+        let (mut m, mut base) = loaded(Species::Wolf, "minecraft:wolf", 999_999, 100);
+        let mut ms = slots(&m);
+        ms.set_no_ai(true);
+        base.tick_count += 3;
+        assert_eq!(settle_anger_end(&mut m, &base, ms.read(), 103), 999_999);
+        let (mut e, mut e_base) = loaded(Species::Enderman, "minecraft:enderman", 5_000, 100);
+        let es = slots(&e);
+        e_base.tick_count += 3;
+        assert_eq!(settle_anger_end(&mut e, &e_base, es.read(), 103), 5_000);
     }
     /// `startPersistentAngerTimer` at 150 with 400 ticks ends at 550, and the
     /// countdown going on from there keeps that end.
     #[test]
     fn restarted_anger_ends_from_the_clock() {
-        let mut m = loaded(Species::Wolf, "minecraft:wolf", -1, 100);
-        m.age += 50;
+        let (mut m, mut base) = loaded(Species::Wolf, "minecraft:wolf", -1, 100);
+        let ms = slots(&m);
+        base.tick_count += 50;
         m.extra.anger = 400;
-        assert_eq!(settle_anger_end(&mut m, 150), 550);
+        assert_eq!(settle_anger_end(&mut m, &base, ms.read(), 150), 550);
         for t in 151..=160 {
-            tick(&mut m, t);
-            assert_eq!(settle_anger_end(&mut m, t), 550, "tick {t}");
+            tick(&mut m, &mut base, ms.read(), t);
+            assert_eq!(
+                settle_anger_end(&mut m, &base, ms.read(), t),
+                550,
+                "tick {t}"
+            );
         }
         // Set within its own tick: the same end.
-        let mut w = loaded(Species::Wolf, "minecraft:wolf", -1, 100);
-        resume_anger(&mut w, 150);
-        w.age += 1;
+        let (mut w, mut w_base) = loaded(Species::Wolf, "minecraft:wolf", -1, 100);
+        let ws = slots(&w);
+        resume_anger(&mut w, &w_base, 150);
+        w_base.tick_count += 1;
         w.extra.anger = 400;
-        settle_anger_end(&mut w, 150);
+        settle_anger_end(&mut w, &w_base, ws.read(), 150);
         assert_eq!(w.extra.anger_end, 550);
         // A NoAI mob the gameplay angers once (nothing counts it down after).
-        let mut n = loaded(Species::Wolf, "minecraft:wolf", -1, 100);
-        n.no_ai = true;
+        let (mut n, n_base) = loaded(Species::Wolf, "minecraft:wolf", -1, 100);
+        let mut ns = slots(&n);
+        ns.set_no_ai(true);
         n.extra.anger = 50;
-        assert_eq!(settle_anger_end(&mut n, 100), 150);
-        assert_eq!(settle_anger_end(&mut n, 101), 150);
+        assert_eq!(settle_anger_end(&mut n, &n_base, ns.read(), 100), 150);
+        assert_eq!(settle_anger_end(&mut n, &n_base, ns.read(), 101), 150);
     }
     /// Anger the gameplay ends early (`stopBeingAngry`) writes -1.
     #[test]
     fn stopped_anger_writes_minus_one() {
-        let mut m = loaded(
+        let (mut m, mut base) = loaded(
             Species::ZombifiedPiglin,
             "minecraft:zombified_piglin",
             900,
             100,
         );
-        tick(&mut m, 101);
+        let ms = slots(&m);
+        tick(&mut m, &mut base, ms.read(), 101);
         m.extra.anger = 0;
-        assert_eq!(settle_anger_end(&mut m, 101), -1);
+        assert_eq!(settle_anger_end(&mut m, &base, ms.read(), 101), -1);
     }
     /// The constructors: a wolf's synched data starts at -1, the plain long
     /// field of the other `NeutralMob`s at 0.
     #[test]
     fn a_new_mob_starts_at_its_classes_default() {
-        assert_eq!(neutral(Species::Wolf, "minecraft:wolf").extra.anger_end, -1);
+        assert_eq!(
+            neutral(Species::Wolf, "minecraft:wolf").0.extra.anger_end,
+            -1
+        );
         assert_eq!(
             neutral(Species::IronGolem, "minecraft:iron_golem")
+                .0
                 .extra
                 .anger_end,
             0

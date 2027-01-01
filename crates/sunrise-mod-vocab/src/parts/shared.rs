@@ -114,6 +114,12 @@ pub struct Parts {
     /// Entity capability providers by capability name, then by entity type, in registration
     /// order.
     pub(crate) entity_capabilities: Capabilities<NativeCapabilityProvider>,
+    /// Entity capability providers for every living entity type, by capability name.
+    pub(crate) entity_living_capabilities:
+        HashMap<&'static str, Vec<CapabilityPart<NativeCapabilityProvider>>>,
+    /// Entity capability providers for every entity type, by capability name.
+    pub(crate) entity_all_capabilities:
+        HashMap<&'static str, Vec<CapabilityPart<NativeCapabilityProvider>>>,
     /// The mods' own item places (`ItemPlace::Mod`), by provider name.
     pub(crate) place_providers: HashMap<&'static str, PlaceProviderPart>,
     /// The tooltip appenders, in registration order.
@@ -205,11 +211,13 @@ pub(crate) struct GamePartsLookup {
     pub(super) parts: Option<Rc<Parts>>,
     pub(super) game_thread: bool,
     pre_world: bool,
+    /// Whether this thread asks a level hook for the world generation, from the published table.
+    worldgen: bool,
 }
 thread_local! {
     /// The per-game table and the context that determines which fallback is valid.
     pub(crate) static GAME_PARTS: RefCell<GamePartsLookup> = const { RefCell::new(GamePartsLookup {
-        parts: None, game_thread: false, pre_world: false,
+        parts: None, game_thread: false, pre_world: false, worldgen: false,
     }) };
 }
 
@@ -273,12 +281,12 @@ thread_local! {
 /// `/reload`, for the Part methods asked while a feature generates: the worldgen workers and the
 /// server thread read it from their next feature on. Only a server publishes, so a client window's
 /// table never reaches the workers.
-pub fn publish_worldgen_parts(parts: Option<Parts>) {
+pub fn publish_worldgen_parts(parts: Option<Arc<Parts>>) {
     let mut published = WORLDGEN_PARTS
         .write()
         .unwrap_or_else(PoisonError::into_inner);
     let generation = published.0 + 1;
-    *published = (generation, parts.map(Arc::new));
+    *published = (generation, parts);
     WORLDGEN_GENERATION.store(generation, Ordering::Release);
 }
 
@@ -326,6 +334,39 @@ pub fn worldgen_feature<T>(feature: impl FnOnce() -> T) -> T {
         WORLDGEN_TABLE.with_borrow_mut(refresh_worldgen_table);
     }
     feature()
+}
+
+/// Run one feature against `parts` directly without reading `WORLDGEN_PARTS`.
+pub fn worldgen_feature_with<T>(parts: Option<Arc<Parts>>, feature: impl FnOnce() -> T) -> T {
+    struct Leave {
+        in_feature: bool,
+        table: Option<(u64, Option<Arc<Parts>>)>,
+    }
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            IN_FEATURE.set(self.in_feature);
+            let replaced =
+                WORLDGEN_TABLE.with_borrow_mut(|slot| std::mem::replace(slot, self.table.take()));
+            drop(replaced);
+        }
+    }
+    let in_feature = IN_FEATURE.replace(true);
+    let table = WORLDGEN_TABLE.with_borrow_mut(|slot| slot.replace((0, parts)));
+    let _leave = Leave { in_feature, table };
+    feature()
+}
+
+/// Run `dispatch`, a level hook's (`can_survive`), for a generating region: its Parts come from the server's published table.
+pub fn with_worldgen_parts<T>(dispatch: impl FnOnce() -> T) -> T {
+    struct Leave(bool);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            GAME_PARTS.with_borrow_mut(|lookup| lookup.worldgen = self.0);
+        }
+    }
+    let _leave =
+        Leave(GAME_PARTS.with_borrow_mut(|lookup| std::mem::replace(&mut lookup.worldgen, true)));
+    dispatch()
 }
 
 /// The mods whose parts on `state`'s block answer the worldgen hook `hook`, for a refused answer
@@ -377,8 +418,11 @@ pub(crate) fn try_parts(
     let Some(installed) = installed() else {
         return Ok(PartsRef::Shared(&NO_PARTS));
     };
-    let (game_parts, pre_world) =
-        GAME_PARTS.with_borrow(|lookup| (lookup.parts.clone(), lookup.pre_world));
+    let (game_parts, pre_world, worldgen) =
+        GAME_PARTS.with_borrow(|lookup| (lookup.parts.clone(), lookup.pre_world, lookup.worldgen));
+    if worldgen {
+        return Ok(worldgen_parts());
+    }
     if let Some(parts) = game_parts {
         return Ok(PartsRef::Game(parts));
     }

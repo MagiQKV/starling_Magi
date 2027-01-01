@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 import unittest
 
 from tests.test_ci_concurrency import yaml
@@ -25,6 +26,24 @@ class ShardMatrix(unittest.TestCase):
             legs = ignored_shards.LEGS.get(package, 1)
             owned = [entry for entry in entries if entry.split("#")[0] == package]
             self.assertEqual(len(owned), legs)
+
+    def test_a_shard_builds_the_released_games_extras_when_its_package_has_them(self):
+        members = ignored_shards.workspace_members()
+        for package in ignored_shards.SHARDS:
+            features = tomllib.loads((ROOT / members[package][0] / "Cargo.toml").read_text()).get("features", {})
+            off_by_default = "sunrise-extras" in features and "sunrise-extras" not in features.get("default", [])
+            self.assertEqual("sunrise-extras" in ignored_shards.FEATURES.get(package, []), off_by_default, package)
+
+    def test_the_extras_off_leg_reruns_daily_rows_its_package_shard_runs(self):
+        from tools.ci import ignored_tests
+        rows = {(row.package, row.reference, row.test) for row in ignored_tests.listed_entries() if row.mark == "daily"}
+        self.assertIn(ignored_shards.NO_EXTRAS_LEG, ignored_shards.full_matrix())
+        for package, (features, by_target) in ignored_shards.NO_EXTRAS.items():
+            self.assertNotIn("sunrise-extras", features, package)
+            for target, tests in by_target.items():
+                self.assertTrue(ignored_tests.shard_runs(package, target), (package, target))
+                for test in tests:
+                    self.assertTrue((package, target, test) in rows, (package, target, test))
 
     def test_a_package_without_legs_keeps_its_plain_name(self):
         self.assertEqual(ignored_shards.expand(["sunrise-items"]), ["sunrise-items"])

@@ -7,7 +7,38 @@ use super::*;
 // The device's Starling checks live in gfx/device/starling.rs since the move out of Sunrise's files.
 use crate::gfx::device::{compute_blackens_sprites, renders_depth, rogue_vulkan_crashes};
 
-/// PowerVR's OpenGL ES turned the terrain black at the first animated sprite (#1382).
+/// PowerVR's old OpenGL ES drivers take the solid terrain's vertices as attributes, not from
+/// storage (#1382); the newer ones, PowerVR's Vulkan and the other GPUs keep their flat draws.
+#[test]
+fn old_powervr_opengl_reads_no_vertices_from_storage() {
+    use wgpu::Backend::{Gl, Vulkan};
+    let old = |name: &str, backend, driver_info: &str| {
+        crate::gfx::flat::is_old_powervr_gl(&wgpu::AdapterInfo {
+            name: name.into(),
+            vendor: 0x1010,
+            device: 0,
+            device_type: wgpu::DeviceType::Other,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: driver_info.into(),
+            backend,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        })
+    };
+    let ge8320 = "PowerVR Rogue GE8320";
+    assert!(old(ge8320, Gl, "OpenGL ES 3.2 build 1.9@4971894"));
+    assert!(old(ge8320, Gl, "OpenGL ES 3.2 build 1.10@5130912"));
+    assert!(old("PowerVR Rogue GE8300", Gl, ""));
+    assert!(!old(ge8320, Gl, "OpenGL ES 3.2 build 1.13@5776728"));
+    assert!(!old(ge8320, Gl, "OpenGL ES 3.2 build 24.2@6643903"));
+    assert!(!old(ge8320, Vulkan, "1.10@5130912"));
+    assert!(!old("Adreno (TM) 610", Gl, "OpenGL ES 3.2 V@0502.0"));
+}
+
+/// PowerVR's OpenGL ES animates its block sprites on the CPU.
 #[test]
 fn powervr_opengl_animates_its_sprites_on_the_cpu() {
     use wgpu::Backend;

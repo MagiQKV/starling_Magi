@@ -37,7 +37,7 @@ impl BlockEntityTickSlot for Throttle {
         if tick.kind != TickedKind::Hopper {
             return LoopFlow::Continue;
         }
-        match tick.game.server.hoppers.get_mut(&tick.pos) {
+        match tick.game.server.lv.hoppers.get_mut(&tick.pos) {
             Some(state) if state.cooldown > 1 => {
                 state.cooldown -= 1;
                 self.skipped += 1;
@@ -91,7 +91,7 @@ after `before`, just before invoking its ticker. The cursor `tick` has:
 
 | Member | What it is |
 | --- | --- |
-| `game` | `&mut ServerGame`: the server game state, including its level (through `common`) and its `server.hoppers`. |
+| `game` | `&mut ServerGame`: the server game state, including its level (through `common`) and its `server.lv.hoppers`. |
 | `pos` | The block entity's position. |
 | `kind` | A `TickedKind`: `Hopper`, `Crafter`, `Jukebox`, `Beacon`, `CreakingHeart`, `Spawner`, `TrialSpawner`, `Vault`, `Beehive`, `Furnace`, `BrewingStand`, `DaylightDetector`, `EndGateway`, `Campfire`, `PotentSulfur`, or `Mod` for any mod's block entity. |
 | `block_entity()` | The block entity itself, `Option<&mut BlockEntity>`; `None` if it is gone from the level. |
@@ -158,7 +158,7 @@ Its saved data is `entity.nbt`, its item slots `entity.items` and its menu data 
   continued, a later slot's `before` sees the `kind` and type from before that edit (the loop then
   rechecks and skips the replaced entity, so it doesn't tick as the old one).
 - Your slot value is made with `Default` on the loop's first run and kept. There is one per `ServerGame`, the
-  game state of one running server, which ticks every dimension in turn: read `tick.game.common.dim` (or `tick.game.dim`) to tell them apart.
+  game state of one running server, which ticks every dimension in turn: read `tick.game.common.lv.dim` (or `tick.game.lv.dim`) to tell them apart.
 - A slot may add, remove or replace block entities. If it removes the visited one, replaces it with another
   `kind` or a mod block entity of another type, or leaves a mod block entity on an incompatible block,
   its tick and all `after` calls for that visit are skipped. One removed later in the list is passed over.

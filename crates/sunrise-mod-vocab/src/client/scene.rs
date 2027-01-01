@@ -182,6 +182,90 @@ impl SceneParticle {
     }
 }
 
+/// A 3D scene-coordinate annotation line extruded `width` GUI pixels wide, depth-tested against the scene or drawn over it with `always_on_top`; degenerate screen-space lines draw nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+// no wire: local in-process DrawContext::draw_scene annotation input.
+pub struct SceneLine {
+    /// One end, in the scene's blocks (a block at `[0, 0, 0]` spans 0 to 1).
+    pub from: [f32; 3],
+    /// The other end, in the same coordinates.
+    pub to: [f32; 3],
+    /// Colour in `0xAARRGGBB` as [`DrawContext::fill`](crate::DrawContext::fill) takes it; alpha < 255 blends over opaque scene depth.
+    pub argb: u32,
+    /// Width in GUI pixels; a nonpositive or nonfinite width refuses the whole scene with [`SceneError::BadLine`].
+    pub width: f32,
+    /// Draw it over the scene rather than depth-tested against it.
+    pub always_on_top: bool,
+}
+
+impl SceneLine {
+    /// A line `from` to `to` `width` GUI pixels across in `argb`, depth-tested unless [`always_on_top`](Self::always_on_top) is enabled.
+    pub fn new(from: [f32; 3], to: [f32; 3], argb: u32, width: f32) -> Self {
+        Self {
+            from,
+            to,
+            argb,
+            width,
+            always_on_top: false,
+        }
+    }
+    /// The same line drawn over the scene (an X-ray highlight) when `on`.
+    pub fn always_on_top(mut self, on: bool) -> Self {
+        self.always_on_top = on;
+        self
+    }
+}
+
+/// A 3D scene-coordinate annotation box (`min <= max` per axis) drawn as six flat faces or twelve `width`-pixel edges, depth-tested or `always_on_top`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+// no wire: local in-process DrawContext::draw_scene annotation input.
+pub struct SceneBox {
+    /// One corner, in the scene's blocks (a block at `[0, 0, 0]` spans 0 to 1).
+    pub min: [f32; 3],
+    /// The opposite corner, at or beyond `min` on every axis.
+    pub max: [f32; 3],
+    /// Colour in `0xAARRGGBB` as [`DrawContext::fill`](crate::DrawContext::fill) takes it; alpha < 255 blends over opaque scene depth.
+    pub argb: u32,
+    /// Whether the box is a wireframe of twelve edges rather than six filled faces.
+    pub outline: bool,
+    /// Edge width in GUI pixels when `outline`; still validated as finite and positive on filled boxes (`SceneBox::filled` sets `1.0`), else [`SceneError::BadBox`].
+    pub width: f32,
+    /// Draw the box over the scene rather than depth-tested against it.
+    pub always_on_top: bool,
+}
+
+impl SceneBox {
+    /// A filled box `min` to `max` in `argb`, depth-tested unless [`always_on_top`](Self::always_on_top) is enabled.
+    pub fn filled(min: [f32; 3], max: [f32; 3], argb: u32) -> Self {
+        Self {
+            min,
+            max,
+            argb,
+            outline: false,
+            width: 1.0,
+            always_on_top: false,
+        }
+    }
+    /// The same box as a wireframe of twelve edges `width` GUI pixels across.
+    pub fn outline(min: [f32; 3], max: [f32; 3], argb: u32, width: f32) -> Self {
+        Self {
+            min,
+            max,
+            argb,
+            outline: true,
+            width,
+            always_on_top: false,
+        }
+    }
+    /// The same box drawn over the scene (an X-ray highlight) when `on`.
+    pub fn always_on_top(mut self, on: bool) -> Self {
+        self.always_on_top = on;
+        self
+    }
+}
+
 /// A scene's own clock. The scene keeps its live particles from one draw to the next
 /// under `id` and the calling mod (one id per scene a mod's screens show; two mods'
 /// id 1 are two scenes). When `tick` is ahead of the tick the scene last ran, it runs
@@ -234,6 +318,10 @@ pub const SCENE_ANIMATE_PICKS: u32 = 64;
 pub const SCENE_MAX_BLOCKS: usize = 4096;
 /// The most entities one scene takes ([`SceneError::TooManyEntities`]).
 pub const SCENE_MAX_ENTITIES: usize = 16;
+/// The most lines one scene takes ([`SceneError::TooManyLines`]).
+pub const SCENE_MAX_LINES: usize = 4096;
+/// The most boxes one scene takes ([`SceneError::TooManyBoxes`]).
+pub const SCENE_MAX_BOXES: usize = 4096;
 /// The most live particles one scene holds, the blocks' own emissions and the mod's
 /// together: past it no new particle is added, and more than this many to add at once
 /// is [`SceneError::TooManyParticles`].
@@ -242,16 +330,17 @@ pub const SCENE_MAX_PARTICLES: usize = 512;
 /// ([`SceneError::TooManyScenes`]).
 pub const SCENE_MAX_ANIMATING: usize = 4;
 
-/// A scene `DrawContext::draw_scene` draws: its blocks, and optionally the entities
-/// standing in it, the particles the mod adds and the clock that ticks them. A scene of
-/// blocks alone (no entities, no particles, and no clock or one with `animate_blocks`
-/// off) keeps no state and reads no clock. Keep one and change its clock each frame.
+/// A scene for `DrawContext::draw_scene`: blocks, lines, boxes, and optionally living entities, particles, and a clock; blocks, lines, and boxes alone keep no state.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 // no wire: scene-local requests can contain erased particle options.
 pub struct Scene {
     /// The blocks.
     pub blocks: Vec<SceneBlock>,
+    /// Lines drawn in the scene's coordinates, depth-tested against it.
+    pub lines: Vec<SceneLine>,
+    /// Boxes drawn in the scene's coordinates, depth-tested against it.
+    pub boxes: Vec<SceneBox>,
     /// Entities standing in the scene; they need a clock.
     pub entities: Vec<SceneEntity>,
     /// Particles to add at the clock's next tick; they need a clock.
@@ -261,10 +350,12 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// A scene of `blocks` alone: no entities, particles or clock.
+    /// A scene of `blocks` alone: no lines, boxes, entities, particles or clock.
     pub fn new(blocks: Vec<SceneBlock>) -> Self {
         Self {
             blocks,
+            lines: Vec::new(),
+            boxes: Vec::new(),
             entities: Vec::new(),
             particles: Vec::new(),
             clock: None,
@@ -273,6 +364,16 @@ impl Scene {
     /// The same scene on `clock`.
     pub fn with_clock(mut self, clock: SceneClock) -> Self {
         self.clock = Some(clock);
+        self
+    }
+    /// The same scene with `lines` drawn in it.
+    pub fn with_lines(mut self, lines: Vec<SceneLine>) -> Self {
+        self.lines = lines;
+        self
+    }
+    /// The same scene with `boxes` drawn in it.
+    pub fn with_boxes(mut self, boxes: Vec<SceneBox>) -> Self {
+        self.boxes = boxes;
         self
     }
     /// The same scene with `entities` standing in it.
@@ -344,4 +445,56 @@ pub enum SceneError {
     BadClock,
     /// Entities or particles without a clock.
     NoClock,
+    /// More than [`SCENE_MAX_LINES`] lines.
+    TooManyLines,
+    /// More than [`SCENE_MAX_BOXES`] boxes.
+    TooManyBoxes,
+    /// A line's endpoints or width aren't finite, or its width isn't positive.
+    BadLine {
+        /// The line's index in `lines`.
+        index: u32,
+    },
+    /// A box's corners or width aren't finite, its width isn't positive, or `min > max` on an axis.
+    BadBox {
+        /// The box's index in `boxes`.
+        index: u32,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SceneError;
+    use crate::wire::{Reader, Wire, Writer};
+
+    #[test]
+    fn scene_error_wire_ordinals_stay_stable() {
+        let cases: &[(u8, SceneError)] = &[
+            (0, SceneError::Unavailable),
+            (1, SceneError::BadView),
+            (2, SceneError::TooManyBlocks),
+            (3, SceneError::TooManyEntities),
+            (4, SceneError::TooManyParticles),
+            (5, SceneError::TooManyScenes),
+            (6, SceneError::BadBlock { index: 1 }),
+            (7, SceneError::UnknownType { index: 2 }),
+            (8, SceneError::BadData { index: 3 }),
+            (9, SceneError::NoEntity { index: 4 }),
+            (10, SceneError::BadEntity { index: 5 }),
+            (11, SceneError::BadParticle { index: 6 }),
+            (12, SceneError::BadClock),
+            (13, SceneError::NoClock),
+            (14, SceneError::TooManyLines),
+            (15, SceneError::TooManyBoxes),
+            (16, SceneError::BadLine { index: 7 }),
+            (17, SceneError::BadBox { index: 8 }),
+        ];
+        for &(ordinal, error) in cases {
+            let mut out = Writer::new();
+            error.put(&mut out);
+            let bytes = out.into_bytes();
+            assert_eq!(bytes[0], ordinal, "{error:?} ordinal");
+            let decoded: SceneError = Reader::decode(&bytes).unwrap();
+            assert_eq!(decoded, error, "{error:?} round-trip");
+        }
+    }
 }

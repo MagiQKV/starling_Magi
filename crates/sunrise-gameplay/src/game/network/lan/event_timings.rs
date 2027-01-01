@@ -44,7 +44,7 @@ pub(in crate::game) fn describe_burst(
     if let Some(((conn, name), count, ms)) = &burst.top
         && let Some(who) = who(host, *conn, name.clone())
     {
-        line.push_str(&format!("; most from {who}: {count} of them, {ms:.1} ms"));
+        line.push_str(&format!("; most from {who}: {count} of them, {ms:.1} ms")); // java-string: slow-step log note
     }
     line
 }

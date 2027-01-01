@@ -3,7 +3,7 @@
 #[cfg(feature = "rng-count")]
 pub use sunrise_core::random::draw_count::{
     Consumer, Phase, PhaseGuard, enter as guard, enter_consumer as guard_consumer, in_consumer,
-    in_phase, placeholder_level, untracked_copy,
+    in_phase, untracked_copy,
 };
 
 #[cfg(not(feature = "rng-count"))]
@@ -78,17 +78,9 @@ pub fn in_consumer<T>(_consumer: Consumer, f: impl FnOnce() -> T) -> T {
 #[cfg(not(feature = "rng-count"))]
 #[inline(always)]
 pub fn untracked_copy(
-    random: &sunrise_core::random::LegacyRandom,
+    random: &sunrise_core::random::LevelRandom,
 ) -> sunrise_core::random::LegacyRandom {
-    random.clone()
-}
-
-#[cfg(not(feature = "rng-count"))]
-#[inline(always)]
-pub const fn placeholder_level(
-    random: sunrise_core::random::LegacyRandom,
-) -> sunrise_core::random::LevelRandom {
-    sunrise_core::random::LevelRandom::for_level(random)
+    sunrise_core::random::LegacyRandom::from((random.state(), random.cached_gaussian()))
 }
 
 #[cfg(feature = "rng-count")]
@@ -167,7 +159,7 @@ impl TickScope {
 mod tests {
     use super::*;
     use sunrise_core::random::{EntityRandom, LegacyRandom, RandomSource};
-    use sunrise_level::world::World;
+    use sunrise_level::world::{World, loan::RandomLoan};
     use sunrise_perf_format::{CounterReporter, Interner, counter_registry, v1::Side};
     use sunrise_sim::health::{DamageHooks, DamageLevel, LentLevel};
     use sunrise_world::registry::{BlockRegistry, BlockStateId};
@@ -201,57 +193,67 @@ mod tests {
         let mut entity_rng = EntityRandom::own(LegacyRandom::new(7));
 
         // Pre-tick draw must not bleed into the next tick scope.
-        let _ = world.random.next_long();
+        let _ = world.random.get_mut().next_long();
 
         let tick = begin_tick();
         in_consumer(Consumer::WeatherCycle, || {
-            let _ = world.random.next_int();
+            let _ = world.random.get_mut().next_int();
         });
         in_consumer(Consumer::RandomBlockTicks, || {
-            let _ = world.random.next_float();
-            let _ = world.random.next_boolean();
+            let _ = world.random.get_mut().next_float();
+            let _ = world.random.get_mut().next_boolean();
             let _ = entity_rng.next_int();
         });
         in_consumer(Consumer::MobBatch, || {
-            let mut lent = LentLevel::take(&mut world);
+            let mut lent = LentLevel::take(&mut world).expect("the level random is not lent");
+            assert!(world.random.is_lent());
             {
-                let mut damage_level =
-                    DamageLevel::lent(&world, &blocks, &mut lent, None, None, &DamageHooks::NONE);
-                let _ = damage_level.random().next_int();
-                let _ = damage_level.random().next_double();
+                let damage_tags = sunrise_entity_data::damage::test_generation(&[]);
+                let mut damage_level = DamageLevel::lent(
+                    &world,
+                    0,
+                    &blocks,
+                    &mut lent,
+                    None,
+                    None,
+                    &DamageHooks::NONE,
+                    &damage_tags,
+                    &sunrise_sim::mobs::EmptyRides,
+                );
+                let random = damage_level
+                    .random()
+                    .expect("a lent level holds its random");
+                let _ = random.next_int();
+                let _ = random.next_double();
             }
-            // Placeholder installed in `world.random` while lent is not the level source.
-            let _ = world.random.next_long();
-            lent.give_back(&mut world);
+            assert!(lent.give_back(&mut world).is_ok());
         });
         in_consumer(Consumer::NaturalSpawning, || {
-            let mut taken =
-                std::mem::replace(&mut world.random, placeholder_level(LegacyRandom::new(0)));
-            // Temporary whole-wrapper placeholder does not count.
-            let _ = world.random.next_long();
-            let _ = taken.next_int();
-            world.random = taken;
+            let mut loan =
+                RandomLoan::lend_from(&mut world.random).expect("the level random is not lent");
+            let _ = loan.random.next_int();
+            assert!(loan.settle_into(&mut world.random).is_ok());
         });
         in_consumer(Consumer::PlayerEffects, || {
-            let mut live_clone = world.random.clone();
+            let mut live_clone = world.random.get().clone();
             let mut fallback = untracked_copy(&live_clone);
             let _ = live_clone.next_int();
             let _ = fallback.next_long();
-            world.random = live_clone;
+            *world.random.get_mut() = live_clone;
         });
         in_consumer(Consumer::ConduitHurtTeleports, || {
-            let _ = world.random.next_float();
+            let _ = world.random.get_mut().next_float();
         });
         // An unwound inner tick must neither publish nor contaminate the enclosing tick.
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _aborted = begin_tick();
             in_consumer(Consumer::Raids, || {
-                let _ = world.random.next_long();
+                let _ = world.random.get_mut().next_long();
                 panic!("aborted tick");
             });
         }));
         assert!(unwound.is_err());
-        let _ = world.random.next_float();
+        let _ = world.random.get_mut().next_float();
 
         tick.publish();
 

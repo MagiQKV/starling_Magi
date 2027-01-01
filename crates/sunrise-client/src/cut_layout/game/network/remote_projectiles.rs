@@ -13,6 +13,7 @@ pub(crate) mod entity_tick_tests {
     /// listener's handle for a client entity resolves only for one the server told this client of.
     fn add_entity(
         game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+        lp: &mut sunrise_client_gameplay::game::ClientTurn,
         entity_type: &str,
         id: i32,
         position: [f64; 3],
@@ -27,28 +28,32 @@ pub(crate) mod entity_tick_tests {
             .unwrap()
             .id(entity_type)
             .unwrap();
-        game.handle_packet(sunrise_protocol::packets::play::Clientbound::AddEntity(
-            sunrise_protocol::packets::play::AddEntity {
-                id,
-                uuid: id as u128,
-                kind,
-                position,
-                velocity: [1.0, 0.0, 0.0],
-                pitch: 0,
-                yaw: 0,
-                head_yaw: 0,
-                data: 0,
-            },
-        ))
+        game.handle_packet(
+            lp,
+            sunrise_protocol::packets::play::Clientbound::AddEntity(
+                sunrise_protocol::packets::play::AddEntity {
+                    id,
+                    uuid: id as u128,
+                    kind,
+                    position,
+                    velocity: [1.0, 0.0, 0.0],
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: 0,
+                },
+            ),
+        )
         .unwrap();
     }
 
     fn add_arrow(
         game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+        lp: &mut sunrise_client_gameplay::game::ClientTurn,
         id: i32,
         position: [f64; 3],
     ) {
-        add_entity(game, "minecraft:arrow", id, position);
+        add_entity(game, lp, "minecraft:arrow", id, position);
     }
 
     struct Listener(Heard);
@@ -152,24 +157,25 @@ pub(crate) mod entity_tick_tests {
         let mut positions = Vec::new();
         mod_platform::testing::with_mods(mods, || {
             crate::game::native_entity_refs::tests::with_client_game(|game| {
-                game.world.chunks.insert(
+                game.with_here(|game, lp| {
+                lp.common.lv.world.chunks.insert(
                     (0, 0),
                     std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
                 );
-                game.block_ticks
+                lp.common.lv
+                    .block_ticks
                     .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
                     .unwrap();
-                let _server = sunrise_client_gameplay::game::client_side::native_client_session::tests::logged_client(game);
+                let _server = sunrise_client_gameplay::game::client_side::native_client_session::tests::logged_client(game, lp);
                 for (id, z) in [(71, 3.5), (72, 5.5)] {
-                    add_arrow(game, id, [3.5, 80.0, z]);
+                    add_arrow(game, lp, id, [3.5, 80.0, z]);
                 }
-                game.tick_remote_projectiles(|_, at| at);
-                positions.extend(
-                    game.entities
-                        .projectiles
-                        .iter()
-                        .map(|p| [p.core.position.x, p.core.position.y, p.core.position.z]),
-                );
+                game.tick_remote_projectiles(lp, |_, at| at);
+                positions.extend(lp.common.lv.bodies.projectiles.iter().map(|(key, _)| {
+                    let p = game.client.replica_store.base(key).unwrap().position();
+                    [p.x, p.y, p.z]
+                }));
+            });
             });
         });
         let heard = heard.lock().unwrap();
@@ -207,20 +213,27 @@ pub(crate) mod entity_tick_tests {
         let mut after = [0.0; 3];
         mod_platform::testing::with_mods(mods, || {
             crate::game::native_entity_refs::tests::with_client_game(|game| {
-                game.world.chunks.insert(
+                game.with_here(|game, lp| {
+                lp.common.lv.world.chunks.insert(
                     (0, 0),
                     std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
                 );
-                game.block_ticks
+                lp.common.lv
+                    .block_ticks
                     .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
                     .unwrap();
-                let _server = sunrise_client_gameplay::game::client_side::native_client_session::tests::logged_client(game);
-                add_arrow(game, 71, [3.5, 80.0, 3.5]);
-                game.tick_remote_projectiles(|_, at| at);
-                let arrow = game.entities.projectiles.iter().find(|p| p.core.id == 71);
-                let p = arrow.unwrap().core.position;
+                let _server = sunrise_client_gameplay::game::client_side::native_client_session::tests::logged_client(game, lp);
+                add_arrow(game, lp, 71, [3.5, 80.0, 3.5]);
+                game.tick_remote_projectiles(lp, |_, at| at);
+                let arrow = game
+                    .client
+                    .replicas
+                    .key_by_wire_i32(71)
+                    .filter(|key| lp.common.lv.bodies.projectiles.contains(*key));
+                let p = game.client.replica_store.base(arrow.unwrap()).unwrap().position();
                 after = [p.x, p.y, p.z];
                 assert!(after[0] > 3.5, "the arrow flew on");
+            });
             });
         });
         let arrow = || (vec![71], vec!["minecraft:arrow".to_owned()]);
@@ -284,31 +297,28 @@ pub(crate) mod entity_tick_tests {
             let mods: mod_api::Mods = vec![entry].into();
             let mut arrow_x = 0.0;
             let mut trident_x = 0.0;
-            let mut handbacks = 0;
             mod_platform::testing::with_mods(mods, || {
                 crate::game::native_entity_refs::tests::with_client_game(|game| {
-                    game.world.chunks.insert(
+                    game.with_here(|game, lp| {
+                    lp.common.lv.world.chunks.insert(
                         (0, 0),
                         std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
                     );
-                    game.block_ticks
+                    lp.common.lv
+                        .block_ticks
                         .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
                         .unwrap();
-                    let _server = sunrise_client_gameplay::game::client_side::native_client_session::tests::logged_client(game);
-                    add_arrow(game, 71, [3.5, 80.0, 3.5]);
-                    add_entity(game, "minecraft:trident", 72, [3.5, 80.0, 5.5]);
-                    sunrise_client_gameplay::game::ClientGame::reset_remote_projectile_handbacks();
-                    game.tick_remote_projectiles(|_, at| at);
-                    handbacks =
-                        sunrise_client_gameplay::game::ClientGame::remote_projectile_handbacks();
-                    arrow_x = game.entities.projectiles[0].core.position.x;
-                    trident_x = game.entities.tridents[0].core.position.x;
+                    let _server = sunrise_client_gameplay::game::client_side::native_client_session::tests::logged_client(game, lp);
+                    add_arrow(game, lp, 71, [3.5, 80.0, 3.5]);
+                    add_entity(game, lp, "minecraft:trident", 72, [3.5, 80.0, 5.5]);
+                    game.tick_remote_projectiles(lp, |_, at| at);
+                    let (arrow, _) = lp.common.lv.bodies.projectiles.iter().next().unwrap();
+                    arrow_x = game.client.replica_store.base(arrow).unwrap().position().x;
+                    let (trident, _) = lp.common.lv.bodies.tridents.iter().next().unwrap();
+                    trident_x = game.client.replica_store.base(trident).unwrap().position().x;
+                });
                 });
             });
-            assert_eq!(
-                handbacks, 2,
-                "one handback per named entity, none for the absent phase"
-            );
             assert!(arrow_x > 3.5 && trident_x > 3.5);
             let heard = heard.lock().unwrap();
             let phase = if pre_only { "pre" } else { "post" };

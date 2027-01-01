@@ -8,18 +8,50 @@ use super::{
 };
 use sunrise_client_render::particles::ParticleLevel;
 use sunrise_core::{geometry::Vec3, position::BlockPos, random::RandomSource};
-use sunrise_gameplay_common::game::native_ticks::{TickRound, places_of, slot_place};
-use sunrise_items::items::ItemStack;
+use sunrise_gameplay_common::game::native_ticks::TickRound;
 use sunrise_level::particle_options::{ParticleOptions, ParticleType};
 use sunrise_protocol::entity_data::Value;
-use sunrise_sim::join_seq::{JoinList, RestoreOrder};
-use sunrise_sim::projectiles::{Projectile, ProjectileKind};
+use sunrise_sim::projectiles::{Projectile, ProjectileKind, ProjectileWorld};
+use sunrise_sim::thrown_trident::ThrownTrident;
 use sunrise_world::registry::BlockStateId;
 
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    static HANDBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
+#[cfg(feature = "client")]
+use super::remote_objects::{Placement, Slot};
+#[cfg(feature = "client")]
+use super::replicas::{ClientRetire, LivePose, ReplicaColumn, ReplicaId};
+#[cfg(feature = "client")]
+use mod_api::{__private::entity_types as vt, EntityId};
+#[cfg(feature = "client")]
+use sunrise_core::{geometry::Aabb, random::EntityRandom};
+#[cfg(feature = "client")]
+use sunrise_gameplay_common::game::collision_source::{CollisionSourceGameExt1 as _, Mover};
+#[cfg(feature = "client")]
+use sunrise_gameplay_common::game::end_state::EyeOfEnder;
+#[cfg(feature = "client")]
+use sunrise_gameplay_common::game::fangs_common::Fangs;
+#[cfg(feature = "client")]
+use sunrise_gameplay_common::game::resident_state::LevelBodies;
+#[cfg(feature = "client")]
+use sunrise_items::equipment::{MAINHAND, OFFHAND};
+#[cfg(feature = "client")]
+use sunrise_items::items::ItemStack;
+#[cfg(feature = "client")]
+use sunrise_sim::entities::arrows::ArrowBody;
+#[cfg(feature = "client")]
+use sunrise_sim::mobs::Who;
+#[cfg(feature = "client")]
+use sunrise_sim::store::{
+    classes_generated::{
+        AbstractArrowC, AreaEffectCloudC, ArrowC, EndCrystalC, EntityC, EyeOfEnderC,
+        FallingBlockEntityC, FireballC, FireworkRocketEntityC, PrimedTntC,
+        ThrowableItemProjectileC, ThrownTridentC, WitherSkullC, kind_spec,
+    },
+    column::SlotColumn,
+    family::Family,
+    key::EntityKey,
+    occupant::ClientOccupant,
+    sim_caps::{Retire, RetireReason},
+};
 
 #[allow(unused_imports)]
 pub(in crate::game) use sunrise_client_gameplay::remote::projectiles::{
@@ -32,6 +64,73 @@ pub(in crate::game) use sunrise_client_gameplay::remote::projectiles::{
 pub(in crate::game) use sunrise_client_gameplay::remote::projectiles::{
     remote_bullet_tick, remote_projectile_tick,
 };
+
+#[cfg(feature = "client")]
+const SMALL_FAMILIES: &[Family] = &[
+    Family::Projectile,
+    Family::Trident,
+    Family::Rocket,
+    Family::Fangs,
+    Family::EyeOfEnder,
+];
+#[cfg(feature = "client")]
+const HEAVY_FAMILIES: &[Family] = &[Family::Tnt, Family::Falling, Family::Crystal];
+
+/// A replica's pose at the start of its tick.
+#[cfg(feature = "client")]
+#[derive(Clone, Copy)]
+struct Pose {
+    id: u32,
+    at: Vec3,
+    vel: Vec3,
+}
+
+/// Where a replica ended its tick, committed to the store once the world views drop.
+#[cfg(feature = "client")]
+struct Flight {
+    key: EntityKey,
+    id: u32,
+    at: Vec3,
+    vel: Vec3,
+    rotation: Option<[f32; 2]>,
+    live: Option<LivePose>,
+    fire_ticks: Option<i32>,
+}
+
+#[cfg(feature = "client")]
+fn column_keys<T>(column: &SlotColumn<T>) -> Vec<EntityKey> {
+    column.iter().map(|(key, _)| key).collect()
+}
+
+/// `EntityType.TRIDENT` is 0.5 x 0.5.
+#[cfg(feature = "client")]
+fn trident_bounds(at: Vec3) -> Aabb {
+    Aabb::new(
+        Vec3::new(at.x - 0.25, at.y, at.z - 0.25),
+        Vec3::new(at.x + 0.25, at.y + 0.5, at.z + 0.25),
+    )
+}
+
+/// `EvokerFangs`' 0.5 x 0.8 box at `at`.
+#[cfg(feature = "client")]
+fn fangs_bounds(at: Vec3) -> Aabb {
+    Aabb::new(
+        Vec3::new(at.x - 0.25, at.y, at.z - 0.25),
+        Vec3::new(at.x + 0.25, at.y + f64::from(0.8_f32), at.z + 0.25),
+    )
+}
+
+/// `ThrownSplashPotion`, `ThrownLingeringPotion` and `ThrownExperienceBottle`: the projectile a server's thrown item is.
+#[cfg(feature = "client")]
+fn thrown_item_kind(kind: &str) -> Option<ProjectileKind> {
+    match kind {
+        "minecraft:experience_bottle" => Some(ProjectileKind::ExperienceBottle),
+        "minecraft:splash_potion" | "minecraft:lingering_potion" => {
+            Some(ProjectileKind::potion(ItemStack::new(kind, 1)))
+        }
+        _ => None,
+    }
+}
 
 /// Maps a validated `PrimedTnt.DATA_BLOCK_STATE_ID` value to `PrimedTnt.block_state`,
 /// storing `None` for the default `minecraft:tnt` state.
@@ -56,74 +155,262 @@ pub(in crate::game) fn has_smoke_trail(kind: &ProjectileKind) -> bool {
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    /// `Arrow.handleEntityEvent(0)`: a tipped arrow stuck for 600 ticks bursts
-    /// into twenty particles in its colour. The server turns it into a plain
-    /// arrow and does not send the colour again, so it stops here.
-    pub(in crate::game::client_side) fn remote_arrow_puff(&mut self, id: u32) {
-        let Some(i) = self
-            .common
-            .entities
+    fn projectile_key(&self, id: u32) -> Option<EntityKey> {
+        self.client.replicas.key_by_wire_i32(id as i32)
+    }
+
+    fn replica_at(&self, key: EntityKey) -> Option<Vec3> {
+        self.client
+            .replica_store
+            .view()
+            .base(key)
+            .map(|base| base.position())
+    }
+    /// Makes the store's pose the previous tick's and returns it.
+    fn begin_replica_tick(&mut self, key: EntityKey) -> Option<Pose> {
+        let id = self.client.replicas.wire_of_key(key).map(EntityId::get)?;
+        let (at, vel, yaw, pitch) = {
+            let view = self.client.replica_store.view();
+            let base = view.base(key)?;
+            (base.position(), base.velocity, base.yaw, base.pitch)
+        };
+        let pose = self.client.replicas.live_pose_mut(key)?;
+        (pose.old_pos, pose.old_yaw, pose.old_pitch) = (at, yaw, pitch);
+        Some(Pose { id, at, vel })
+    }
+
+    fn begin_ticks(&mut self, keys: Vec<EntityKey>) -> Vec<(EntityKey, Pose)> {
+        keys.into_iter()
+            .filter_map(|key| self.begin_replica_tick(key).map(|pose| (key, pose)))
+            .collect()
+    }
+
+    /// A copy of the replica's own random, drawn from while the world views borrow the game and stored back after.
+    fn replica_random(&mut self, key: EntityKey) -> Option<EntityRandom> {
+        self.client.replica_store.random_mut(key).map(|r| r.clone())
+    }
+
+    fn store_replica_random(&mut self, key: EntityKey, random: EntityRandom) {
+        if let Some(slot) = self.client.replica_store.random_mut(key) {
+            *slot = random;
+        }
+    }
+
+    fn commit_flights(&mut self, flights: impl IntoIterator<Item = Flight>) {
+        let mut edit = self.client.replica_store.edit();
+        for flight in flights {
+            if let Some(live) = flight.live {
+                self.client.replicas.set_live_pose(flight.key, live);
+            }
+            let _ = edit.set_position(ClientOccupant(flight.key), flight.at);
+            if let Some((mut actor, _)) = edit.turn_view(flight.key) {
+                actor.set_velocity(flight.vel);
+                if let Some([yaw, pitch]) = flight.rotation {
+                    actor.set_rotation(yaw, pitch);
+                }
+                if let Some(fire) = flight.fire_ticks {
+                    actor.set_fire_ticks(fire);
+                }
+            }
+        }
+    }
+
+    fn set_replica_velocity(&mut self, key: EntityKey, velocity: Vec3) {
+        let mut edit = self.client.replica_store.edit();
+        if let Some((mut actor, _)) = edit.turn_view(key) {
+            actor.set_velocity(velocity);
+        }
+    }
+
+    fn set_replica_rotation(&mut self, key: EntityKey, yaw: f32, pitch: f32) {
+        let mut edit = self.client.replica_store.edit();
+        if let Some((mut actor, _)) = edit.turn_view(key) {
+            actor.set_rotation(yaw, pitch);
+        }
+    }
+
+    /// Runs `work` with one family's column taken out of the level, then puts it back with whatever spawned meanwhile.
+    fn with_column_taken<T, R>(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        column: fn(&mut LevelBodies) -> &mut SlotColumn<T>,
+        work: impl FnOnce(&mut Self, &mut crate::game::ClientTurn, &mut SlotColumn<T>) -> R,
+    ) -> R {
+        let mut taken = std::mem::take(column(&mut lp.common.lv.bodies));
+        let out = work(self, lp, &mut taken);
+        let mut spawned = std::mem::replace(column(&mut lp.common.lv.bodies), taken);
+        for key in column_keys(&spawned) {
+            if let Some(body) = spawned.remove(key) {
+                column(&mut lp.common.lv.bodies).insert(key, body);
+            }
+        }
+        out
+    }
+
+    /// Retires the previous occupant of `id` when its body lives in one of `families`, a mod thrown projectile by its projectile body.
+    fn retire_replica_in(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: u32,
+        families: &[Family],
+    ) -> bool {
+        let Some(key) = self.projectile_key(id) else {
+            return false;
+        };
+        let held = self
+            .client
+            .replica_store
+            .view()
+            .base(key)
+            .and_then(|base| kind_spec(base.kind))
+            .is_some_and(|spec| families.contains(&spec.family))
+            || (families.contains(&Family::Projectile)
+                && lp.common.lv.bodies.projectiles.contains(key));
+        held && self.retire_replica(lp, id as i32)
+    }
+
+    fn projectile_positions<'a>(
+        &'a self,
+        lp: &'a crate::game::ClientTurn,
+    ) -> impl Iterator<Item = (&'a Projectile, Vec3)> + 'a {
+        lp.common
+            .lv
+            .bodies
             .projectiles
             .iter()
-            .position(|p| p.core.id == id)
+            .filter_map(move |(key, p)| Some((p, self.replica_at(key)?)))
+    }
+
+    /// `ProjectileUtil.getHitResultOnMoveVector`'s candidates on a client: the replica mobs and the local player.
+    fn projectile_targets(&self, lp: &crate::game::ClientTurn) -> Vec<(Who, Aabb)> {
+        let view = self.client.replica_store.view();
+        let mut targets: Vec<(Who, Aabb)> = lp
+            .common
+            .lv
+            .bodies
+            .mobs
+            .iter()
+            .filter(|(key, _)| {
+                sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, *key)
+                    .is_some_and(|synced| synced.alive())
+            })
+            .filter_map(|(key, m)| {
+                let id = self.client.replicas.wire_of_key(key).map(EntityId::get)?;
+                Some((Who::Mob(id), m.bounds_at(view.base(key)?.position())))
+            })
+            .collect();
+        if let Some(p) = lp
+            .common
+            .pl
+            .player
+            .as_ref()
+            .filter(|p| !p.health.dead_or_dying() && !self.common.spectator(&lp.common))
+        {
+            let half = f64::from(p.dimensions.width) / 2.0;
+            targets.push((
+                Who::Player,
+                Aabb::new(
+                    Vec3::new(p.position.x - half, p.position.y, p.position.z - half),
+                    Vec3::new(
+                        p.position.x + half,
+                        p.position.y + f64::from(p.dimensions.height),
+                        p.position.z + half,
+                    ),
+                ),
+            ));
+        }
+        targets
+    }
+
+    /// `FireworkRocketEntity.tick` for a rocket attached to another player: a glide's boost of that player's replica velocity, and the rocket at the hand with that motion.
+    fn follow_other_player(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+        target: u32,
+    ) -> Option<(Vec3, Vec3)> {
+        let key = self.projectile_key(target)?;
+        let m = lp.common.lv.bodies.mobs.get(key)?;
+        let synced = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)?;
+        let (at, velocity, yaw, pitch) = {
+            let base = self.client.replica_store.view().base(key)?;
+            (base.position(), base.velocity, base.yaw, base.pitch)
+        };
+        if !synced.fall_flying() {
+            return Some((at, velocity));
+        }
+        let look = sunrise_world::view_direction::view_vector(pitch, yaw);
+        let boosted = Vec3::new(
+            velocity.x + look.x * 0.1 + (look.x * 1.5 - velocity.x) * 0.5,
+            velocity.y + look.y * 0.1 + (look.y * 1.5 - velocity.y) * 0.5,
+            velocity.z + look.z * 0.1 + (look.z * 1.5 - velocity.z) * 0.5,
+        );
+        let is_rocket = |slot| {
+            m.extra
+                .slot_stack(slot)
+                .is_some_and(|s| &*s.item == "minecraft:firework_rocket")
+        };
+        let offhand_only = is_rocket(OFFHAND) && !is_rocket(MAINHAND);
+        let arm = if offhand_only == synced.main_hand_left() {
+            80.0
+        } else {
+            -80.0
+        };
+        let side = sunrise_world::view_direction::view_vector(0.0, m.head_yaw + arm);
+        self.set_replica_velocity(key, boosted);
+        Some((
+            at.add_vector(Vec3::new(side.x * 0.5, side.y * 0.5, side.z * 0.5)),
+            boosted,
+        ))
+    }
+
+    /// `Arrow.handleEntityEvent(0)`: a tipped arrow stuck for 600 ticks bursts into twenty particles in its colour.
+    pub(in crate::game::client_side) fn remote_arrow_puff(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: u32,
+    ) {
+        let Some((key, at)) = self
+            .projectile_key(id)
+            .and_then(|key| Some((key, self.replica_at(key)?)))
         else {
             return;
         };
-        let Some((at, color)) = self.common.entities.projectiles.update(i, |p| {
-            let a = p.arrow.as_mut()?;
-            Some((p.core.position, std::mem::replace(&mut a.effect_color, -1)))
-        }) else {
+        let color = lp
+            .common
+            .lv
+            .bodies
+            .projectiles
+            .get_mut(key)
+            .and_then(|p| p.arrow.as_mut())
+            .map(|a| std::mem::replace(&mut a.effect_color, -1));
+        let Some(color) = color else {
             return;
         };
         self.arrow_makeparticle(at, color, 20);
     }
 
-    /// `handleAddEntity` for these types; false when `kind` isn't one.
+    /// Clears any prior projectile under `packet.id` and spawns the new remote projectile.
     pub fn spawn_remote_projectile(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         kind: &str,
         packet: &sunrise_protocol::packets::play::AddEntity,
         rotation: (f32, f32),
     ) -> bool {
-        let id = packet.id;
-        self.remove_remote_projectile(id as u32);
-        self.spawn_remote_projectile_inner(kind, packet, rotation)
-    }
-
-    /// Whether the client tracks `id` already: asked by `AddEntity` before it tracks the new one.
-    pub(in crate::game::client_side) fn tracks_remote_entity(&self, id: i32) -> bool {
-        self.client
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.tracked_entity(id).is_some())
-    }
-
-    /// `AddEntity`'s `spawn_remote_projectile`. Only an id the client already tracked (`replace`)
-    /// can still be in `falling` or `tnts`, so a new id skips those passes; the crystals and the
-    /// small lists are filtered every time, since the client adds to some of those itself.
-    pub(in crate::game::client_side) fn spawn_added_projectile(
-        &mut self,
-        p: &sunrise_protocol::packets::play::AddEntity,
-        kind: &str,
-        rotation: (f32, f32),
-        replace: bool,
-    ) {
-        if replace {
-            self.spawn_remote_projectile(kind, p, rotation);
-        } else {
-            self.common
-                .entities
-                .crystals
-                .retain(|c| c.id != p.id as u32);
-            self.remove_remote_small_projectiles(p.id as u32);
-            self.spawn_remote_projectile_inner(kind, p, rotation);
-        }
+        self.remove_remote_projectile(lp, packet.id as u32);
+        let placed = self.place_remote_projectile(lp, Slot::Fresh, kind, packet, rotation);
+        placed != Placement::NotFamily
     }
 
     /// `handleSetEntityData` for these types: what changes how they look.
-    pub fn remote_projectile_data(&mut self, id: i32, values: &[(u8, i32, Value)]) {
+    pub fn remote_projectile_data(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: i32,
+        values: &[(u8, i32, Value)],
+    ) {
         let id = id as u32;
-        self.remote_hook_data(id, values);
+        self.remote_hook_data(lp, id, values);
         if let Some(at) = self
             .client
             .remote_clouds
@@ -133,17 +420,23 @@ impl crate::game::ClientGame<'_> {
         {
             // AreaEffectCloud.DATA_RADIUS, DATA_WAITING and DATA_PARTICLE.
             for (index, _, value) in values {
-                let particle = match (index, value) {
-                    (10, Value::Particle(p)) => self.received_particle(p, at),
+                let particle = match value {
+                    Value::Particle(p) if *index == AreaEffectCloudC::DATA_PARTICLE.index() => {
+                        self.received_particle(lp, p, at)
+                    }
                     _ => None,
                 };
                 let Some(c) = self.client.remote_clouds.iter_mut().find(|c| c.id == id) else {
                     return;
                 };
-                match (index, value) {
-                    (8, Value::Float(r)) => c.radius = *r,
-                    (9, Value::Bool(w)) => c.waiting = *w,
-                    (10, Value::Particle(_)) => {
+                match value {
+                    Value::Float(r) if *index == AreaEffectCloudC::DATA_RADIUS.index() => {
+                        c.radius = *r;
+                    }
+                    Value::Bool(w) if *index == AreaEffectCloudC::DATA_WAITING.index() => {
+                        c.waiting = *w;
+                    }
+                    Value::Particle(_) if *index == AreaEffectCloudC::DATA_PARTICLE.index() => {
                         if let Some(particle) = particle {
                             c.particle = particle;
                         }
@@ -153,105 +446,81 @@ impl crate::game::ClientGame<'_> {
             }
             return;
         }
-        if self.common.entities.rockets.iter().any(|r| r.core.id == id) {
+        let key = self.projectile_key(id);
+        if let Some(key) = key.filter(|&key| lp.common.lv.bodies.rockets.contains(key)) {
             for (index, _, value) in values {
-                match (index, value) {
+                let Some(r) = lp.common.lv.bodies.rockets.get_mut(key) else {
+                    break;
+                };
+                match value {
                     // Entity.DATA_SILENT: suppresses client burst blast and twinkle sounds.
-                    (4, Value::Bool(silent)) => {
-                        if let Some(r) = self
-                            .common
-                            .entities
-                            .rockets
-                            .iter_mut()
-                            .find(|r| r.core.id == id)
-                        {
-                            r.silent = *silent;
-                        }
+                    Value::Bool(silent) if *index == EntityC::DATA_SILENT.index() => {
+                        r.silent = *silent;
                     }
-                    // FireworkRocketEntity.DATA_ID_FIREWORKS_ITEM: its
-                    // explosions for `createFireworks`.
-                    (8, Value::Item(stack)) => {
-                        if let Some(stack) = self.to_stack(stack)
-                            && let Some(r) = self
-                                .common
-                                .entities
-                                .rockets
-                                .iter_mut()
-                                .find(|r| r.core.id == id)
-                        {
+                    // FireworkRocketEntity.DATA_ID_FIREWORKS_ITEM: its explosions for `createFireworks`.
+                    Value::Item(stack)
+                        if *index == FireworkRocketEntityC::DATA_ID_FIREWORKS_ITEM.index() =>
+                    {
+                        if let Some(stack) = self.to_stack(stack) {
                             let (_, explosions) = fireworks_of(&stack);
                             r.explosions = explosions.into();
                             r.item = stack.into();
                         }
                     }
                     // DATA_ATTACHED_TO_TARGET (OptionalInt: the id plus 1).
-                    (9, Value::Id(v)) => {
-                        let v = (*v != 0).then(|| v.wrapping_sub(1) as u32);
-                        if let Some(r) = self
-                            .common
-                            .entities
-                            .rockets
-                            .iter_mut()
-                            .find(|r| r.core.id == id)
-                        {
-                            r.attached_to = v;
-                        }
+                    Value::Id(v)
+                        if *index == FireworkRocketEntityC::DATA_ATTACHED_TO_TARGET.index() =>
+                    {
+                        r.attached_to = (*v != 0).then(|| v.wrapping_sub(1) as u32);
                     }
                     // DATA_SHOT_AT_ANGLE.
-                    (10, Value::Bool(a)) => {
-                        if let Some(r) = self
-                            .common
-                            .entities
-                            .rockets
-                            .iter_mut()
-                            .find(|r| r.core.id == id)
-                        {
-                            r.angled = *a;
-                        }
+                    Value::Bool(a)
+                        if *index == FireworkRocketEntityC::DATA_SHOT_AT_ANGLE.index() =>
+                    {
+                        r.angled = *a;
                     }
                     _ => {}
                 }
             }
         }
-        if self.common.potions.has_thrown(id) {
-            // ThrowableItemProjectile.DATA_ITEM_STACK: the potion it is.
-            for (index, _, value) in values {
-                if let (8, Value::Item(stack)) = (index, value)
-                    && let Some(stack) = self.to_stack(stack)
-                {
-                    crate::game::client_side::potions::remote_thrown_item(
-                        &mut self.common.potions,
-                        id,
-                        stack,
-                    );
-                }
-            }
+        let Some(key) = key else {
             return;
-        }
-        // Fireball.DATA_ITEM_STACK: the item a fireball is drawn as.
-        if let Some(stack) = values
-            .iter()
-            .find_map(|(index, _, value)| match (index, value) {
-                (8, Value::Item(stack)) => Some(stack),
-                _ => None,
-            })
-            && let Some(stack) = self.to_stack(stack)
-        {
-            remote_projectile_item(&mut self.common.entities.projectiles, id, stack);
+        };
+        // Fireball / ThrowableItemProjectile DATA_ITEM_STACK; wire None is an explicit empty stack.
+        if let Some(wire) = values.iter().find_map(|(index, _, value)| match value {
+            Value::Item(stack)
+                if *index == ThrowableItemProjectileC::DATA_ITEM_STACK.index()
+                    || *index == FireballC::DATA_ITEM_STACK.index() =>
+            {
+                Some(stack)
+            }
+            _ => None,
+        }) && let Some(stack) = match wire {
+            None => Some(ItemStack::new("minecraft:air", 0)),
+            Some(_) => self.to_stack(wire),
+        } {
+            let projectiles = &mut lp.common.lv.bodies.projectiles;
+            if let Some(p) = projectiles
+                .get_mut(key)
+                .filter(|p| matches!(p.kind, ProjectileKind::Potion(..)))
+            {
+                p.set_thrown_item(Some(stack));
+            } else {
+                remote_projectile_item(projectiles, key, stack);
+            }
         }
         for (index, _, value) in values {
-            if let Some(t) = self
-                .common
-                .entities
-                .tnts
-                .iter_mut()
-                .find(|t| t.core.id == id)
-            {
+            let bodies = &mut lp.common.lv.bodies;
+            if let Some(t) = bodies.tnts.get_mut(key) {
                 // PrimedTnt.DATA_FUSE_ID and DATA_BLOCK_STATE_ID.
-                match (index, value) {
-                    (5, Value::Bool(no_gravity)) => t.no_gravity = *no_gravity,
-                    (8, Value::Int(fuse)) => t.fuse = *fuse,
-                    (9, Value::Id(raw)) => {
+                match value {
+                    Value::Bool(no_gravity) if *index == EntityC::DATA_NO_GRAVITY.index() => {
+                        t.no_gravity = *no_gravity;
+                    }
+                    Value::Int(fuse) if *index == PrimedTntC::DATA_FUSE_ID.index() => {
+                        t.fuse = *fuse;
+                    }
+                    Value::Id(raw) if *index == PrimedTntC::DATA_BLOCK_STATE_ID.index() => {
                         t.block_state = tnt_block_state(
                             BlockStateId(*raw as u32),
                             self.common.pack.assets.registry,
@@ -259,111 +528,118 @@ impl crate::game::ClientGame<'_> {
                     }
                     _ => {}
                 }
-            } else if let Some(i) = self
-                .common
-                .entities
-                .falling
-                .iter()
-                .position(|f| f.core.id == id)
-            {
+            } else if let Some(f) = bodies.falling.get_mut(key) {
                 // FallingBlockEntity.DATA_START_POS (the model's seed).
-                match (index, value) {
-                    (5, Value::Bool(no_gravity)) => self.common.entities.falling.update(i, |f| {
+                match value {
+                    Value::Bool(no_gravity) if *index == EntityC::DATA_NO_GRAVITY.index() => {
                         f.no_gravity = *no_gravity;
-                    }),
-                    (8, Value::Pos(p)) => self.common.entities.falling.update(i, |f| {
-                        f.start_pos = BlockPos::new(p[0], p[1], p[2]);
-                    }),
-                    _ => {}
-                };
-            } else if let Some(c) = self
-                .common
-                .entities
-                .crystals
-                .iter_mut()
-                .find(|c| c.id == id)
-            {
-                // EndCrystal.DATA_BEAM_TARGET and DATA_SHOW_BOTTOM.
-                match (index, value) {
-                    (8, Value::OptPos(beam)) => c.beam = *beam,
-                    (9, Value::Bool(show)) => c.show_bottom = *show,
-                    _ => {}
-                }
-            } else if let Some(t) = self
-                .common
-                .entities
-                .tridents
-                .iter_mut()
-                .find(|t| t.core.id == id)
-            {
-                // AbstractArrow.ID_FLAGS (no physics) and IN_GROUND, and
-                // ThrownTrident.ID_LOYALTY.
-                match (index, value) {
-                    (5, Value::Bool(no_gravity)) => t.no_gravity = *no_gravity,
-                    (8, Value::Byte(flags)) => t.no_physics = flags & 2 != 0,
-                    (10, Value::Bool(in_ground)) => t.in_ground = *in_ground,
-                    (11, Value::Byte(loyalty)) => t.loyalty = u32::from(*loyalty as u8),
-                    _ => {}
-                }
-            } else if let Some(i) = self
-                .common
-                .entities
-                .projectiles
-                .iter()
-                .position(|p| p.core.id == id)
-            {
-                self.common.entities.projectiles.update(i, |p| {
-                    match (&mut p.kind, index, value) {
-                        // Entity.DATA_SHARED_FLAGS_ID's FLAG_ONFIRE: Entity.isOnFire on
-                        // a client, which draws the flames. A client doesn't count the
-                        // fire down: the flag goes off when the server's fire is out.
-                        (_, 0, Value::Byte(flags)) => {
-                            if let Some(a) = p.arrow.as_mut() {
-                                a.synced_fire = flags & 1 != 0;
-                            } else {
-                                p.synced_fire = flags & 1 != 0;
-                            }
-                        }
-                        (_, 1, Value::Int(air_supply)) => p.air_supply = *air_supply,
-                        // AbstractArrow.ID_FLAGS (critical) and IN_GROUND.
-                        (ProjectileKind::Arrow { critical, .. }, 8, Value::Byte(flags)) => {
-                            *critical = flags & 1 != 0;
-                            if let Some(a) = p.arrow.as_mut() {
-                                a.no_physics = flags & 2 != 0;
-                            }
-                        }
-                        (_, 5, Value::Bool(no_gravity)) => {
-                            p.no_gravity = *no_gravity;
-                        }
-                        (ProjectileKind::Arrow { .. }, 10, Value::Bool(in_ground)) => {
-                            // AbstractArrow.onSyncedDataUpdated: IN_GROUND turning true after
-                            // the first tick starts the shake.
-                            if *in_ground
-                                && !p.stuck
-                                && p.age > 0
-                                && let Some(a) = p.arrow.as_mut()
-                                && a.shake <= 0
-                            {
-                                a.shake = 7;
-                            }
-                            p.stuck = *in_ground;
-                            if let Some(a) = p.arrow.as_mut() {
-                                a.in_ground = *in_ground;
-                            }
-                        }
-                        // Arrow.ID_EFFECT_COLOR.
-                        (ProjectileKind::Arrow { .. }, 11, Value::Int(color)) => {
-                            if let Some(a) = p.arrow.as_mut() {
-                                a.effect_color = *color;
-                            }
-                        }
-                        // WitherSkull.DATA_DANGEROUS.
-                        (ProjectileKind::WitherSkull { dangerous }, 8, Value::Bool(d)) => {
-                            *dangerous = *d;
-                        }
-                        _ => {}
                     }
-                });
+                    Value::Pos(p) if *index == FallingBlockEntityC::DATA_START_POS.index() => {
+                        f.start_pos = BlockPos::new(p[0], p[1], p[2]);
+                    }
+                    _ => {}
+                }
+            } else if let Some(c) = bodies.crystals.get_mut(key) {
+                // EndCrystal.DATA_BEAM_TARGET and DATA_SHOW_BOTTOM.
+                match value {
+                    Value::OptPos(beam) if *index == EndCrystalC::DATA_BEAM_TARGET.index() => {
+                        c.beam = *beam;
+                    }
+                    Value::Bool(show) if *index == EndCrystalC::DATA_SHOW_BOTTOM.index() => {
+                        c.show_bottom = *show;
+                    }
+                    _ => {}
+                }
+            } else if let Some(t) = bodies.tridents.get_mut(key) {
+                // AbstractArrow.ID_FLAGS, IN_GROUND, and ThrownTrident.ID_LOYALTY.
+                match value {
+                    Value::Bool(no_gravity) if *index == EntityC::DATA_NO_GRAVITY.index() => {
+                        t.no_gravity = *no_gravity;
+                    }
+                    Value::Byte(flags) if *index == AbstractArrowC::ID_FLAGS.index() => {
+                        t.critical = flags & 1 != 0;
+                        t.no_physics = flags & 2 != 0;
+                    }
+                    Value::Bool(in_ground) if *index == AbstractArrowC::IN_GROUND.index() => {
+                        t.in_ground = *in_ground;
+                    }
+                    Value::Byte(loyalty) if *index == ThrownTridentC::ID_LOYALTY.index() => {
+                        t.loyalty = u32::from(*loyalty as u8);
+                    }
+                    _ => {}
+                }
+            } else if let Some(e) = bodies.eyes.get_mut(key) {
+                // EyeOfEnder.DATA_ITEM_STACK: the item it is drawn as.
+                if let Value::Item(stack) = value
+                    && *index == EyeOfEnderC::DATA_ITEM_STACK.index()
+                    && let Some(stack) = self.to_stack(stack)
+                {
+                    e.item = stack.into();
+                }
+            } else if let Some(p) = bodies.projectiles.get_mut(key) {
+                match (&mut p.kind, value) {
+                    // Entity.DATA_SHARED_FLAGS_ID's FLAG_ONFIRE: the flag goes off when the server's fire is out.
+                    (_, Value::Byte(flags)) if *index == EntityC::DATA_SHARED_FLAGS_ID.index() => {
+                        if let Some(a) = p.arrow.as_mut() {
+                            a.synced_fire = flags & 1 != 0;
+                        } else {
+                            p.synced_fire = flags & 1 != 0;
+                        }
+                    }
+                    (_, Value::Int(air_supply))
+                        if *index == EntityC::DATA_AIR_SUPPLY_ID.index() =>
+                    {
+                        p.air_supply = *air_supply;
+                    }
+                    // AbstractArrow.ID_FLAGS (critical) and IN_GROUND.
+                    (
+                        ProjectileKind::Arrow { critical, .. }
+                        | ProjectileKind::SpectralArrow { critical, .. },
+                        Value::Byte(flags),
+                    ) if *index == AbstractArrowC::ID_FLAGS.index() => {
+                        *critical = flags & 1 != 0;
+                        if let Some(a) = p.arrow.as_mut() {
+                            a.no_physics = flags & 2 != 0;
+                        }
+                    }
+                    (_, Value::Bool(no_gravity)) if *index == EntityC::DATA_NO_GRAVITY.index() => {
+                        p.no_gravity = *no_gravity;
+                    }
+                    (
+                        ProjectileKind::Arrow { .. } | ProjectileKind::SpectralArrow { .. },
+                        Value::Bool(in_ground),
+                    ) if *index == AbstractArrowC::IN_GROUND.index() => {
+                        // AbstractArrow.onSyncedDataUpdated: IN_GROUND turning true after the first tick starts the shake.
+                        if *in_ground
+                            && !p.stuck
+                            && p.age > 0
+                            && let Some(a) = p.arrow.as_mut()
+                            && a.shake <= 0
+                        {
+                            a.shake = 7;
+                        }
+                        p.stuck = *in_ground;
+                        if let Some(a) = p.arrow.as_mut() {
+                            a.in_ground = *in_ground;
+                        }
+                    }
+                    // Arrow.ID_EFFECT_COLOR.
+                    (
+                        ProjectileKind::Arrow { .. } | ProjectileKind::SpectralArrow { .. },
+                        Value::Int(color),
+                    ) if *index == ArrowC::ID_EFFECT_COLOR.index() => {
+                        if let Some(a) = p.arrow.as_mut() {
+                            a.effect_color = *color;
+                        }
+                    }
+                    // WitherSkull.DATA_DANGEROUS.
+                    (ProjectileKind::WitherSkull { dangerous }, Value::Bool(d))
+                        if *index == WitherSkullC::DATA_DANGEROUS.index() =>
+                    {
+                        *dangerous = *d;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -371,48 +647,54 @@ impl crate::game::ClientGame<'_> {
     /// A move's rotation for a projectile or trident.
     pub(in crate::game) fn turn_remote_projectile(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         id: i32,
         rotation: Option<(f32, f32)>,
     ) {
         let (id, Some((yaw, pitch))) = (id as u32, rotation) else {
             return;
         };
-        if let Some(i) = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .position(|p| p.core.id == id)
-        {
-            self.common.entities.projectiles.update(i, |p| {
-                p.yaw = yaw;
-                p.pitch = pitch;
-            });
-        } else if let Some(t) = self
-            .common
-            .entities
-            .tridents
-            .iter_mut()
-            .find(|t| t.core.id == id)
-        {
-            t.yaw = yaw;
-            t.pitch = pitch;
+        let Some(key) = self.projectile_key(id) else {
+            return;
+        };
+        let bodies = &mut lp.common.lv.bodies;
+        if let Some(p) = bodies.projectiles.get_mut(key) {
+            (p.yaw, p.pitch) = (yaw, pitch);
+        } else if let Some(t) = bodies.tridents.get_mut(key) {
+            (t.yaw, t.pitch) = (yaw, pitch);
+        } else {
+            return;
         }
+        self.set_replica_rotation(key, yaw, pitch);
     }
 
-    /// `Entity.getEyePosition` of a projectile's owner: this game's player or
-    /// another player the server sent.
-    pub(in crate::game::client_side) fn remote_eye(&self, id: u32) -> Option<Vec3> {
+    /// What a Loyalty trident reads off its owner: this game's player or a mob the server sent.
+    pub(in crate::game::client_side) fn remote_return_owner(
+        &self,
+        lp: &crate::game::ClientTurn,
+        id: u32,
+    ) -> Option<crate::game::client_side::trident_client::ReturnOwner> {
+        use crate::game::client_side::trident_client::ReturnOwner;
         if self.remote_player_id() == Some(id) {
-            let eye = self.common.eye_position()?;
-            return Some(Vec3::new(eye[0], eye[1], eye[2]));
+            let player = lp.common.pl.player.as_ref()?;
+            let eye = self.common.eye_position(&lp.common)?;
+            return Some(ReturnOwner {
+                eye: Vec3::new(eye[0], eye[1], eye[2]),
+                alive: player.health.health() > 0.0,
+                is_player: true,
+                width: player.dimensions.width,
+            });
         }
-        let m = self.common.entities.mobs.iter().find(|m| m.core.id == id)?;
-        Some(Vec3::new(
-            m.core.position.x,
-            m.core.position.y + m.eye_height(),
-            m.core.position.z,
-        ))
+        let key = self.projectile_key(id)?;
+        let m = lp.common.lv.bodies.mobs.get(key)?;
+        let synced = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)?;
+        let at = self.replica_at(key)?;
+        Some(ReturnOwner {
+            eye: Vec3::new(at.x, at.y + m.eye_height(), at.z),
+            alive: synced.alive(),
+            is_player: false,
+            width: m.width(),
+        })
     }
 
     /// This client's own player's entity id on the server.
@@ -420,85 +702,162 @@ impl crate::game::ClientGame<'_> {
         self.client.remote.as_ref().map(|r| r.entity_id as u32)
     }
 
-    /// `FireworkRocketEntity.tick` for the rockets attached to this client's
-    /// own player, once the player has moved (it ticks before them in
-    /// `ClientLevel.tickEntities`), each with its spark.
-    pub(in crate::game) fn tick_own_rockets(&mut self) {
+    /// `FireworkRocketEntity.tick` for the rockets attached to this client's own player, once the player has moved.
+    pub(in crate::game) fn tick_own_rockets(&mut self, lp: &mut crate::game::ClientTurn) {
         let Some(me) = self.remote_player_id() else {
             return;
         };
-        if !self.common.clock.runs_normally()
-            || self.common.player.is_none()
-            || !self
-                .common
-                .entities
-                .rockets
-                .iter()
-                .any(|r| r.attached_to == Some(me))
-        {
+        if !self.common.clock.runs_normally() || lp.common.pl.player.is_none() {
             return;
         }
-        self.with_lifted_rockets(|game, rockets| {
-            #[cfg(test)]
-            nested_spawn_tests::after_lift(game, nested_spawn_tests::Point::OwnRocket);
-            for r in rockets.iter_mut().filter(|r| r.attached_to == Some(me)) {
-                game.follow_own_player(r);
-                game.pick_section_move(r.core.id, r.core.position.components());
-                game.rocket_spark(r);
-            }
-        });
+        let attached: Vec<EntityKey> = lp
+            .common
+            .lv
+            .bodies
+            .rockets
+            .iter()
+            .filter(|(_, r)| r.attached_to == Some(me))
+            .map(|(key, _)| key)
+            .collect();
+        if attached.is_empty() {
+            return;
+        }
+        for (key, pose) in self.begin_ticks(attached) {
+            let (mut at, mut vel) = (pose.at, pose.vel);
+            self.follow_own_player(lp, &mut at, &mut vel);
+            self.pick_section_move(pose.id, at.components());
+            self.commit_flights([Flight {
+                key,
+                id: pose.id,
+                at,
+                vel,
+                rotation: None,
+                live: None,
+                fire_ticks: None,
+            }]);
+            self.rocket_spark(lp, key);
+        }
     }
 
     /// One tick of interpolation, as `tick_remote_objects`.
-    pub fn tick_remote_projectiles(&mut self, mut step: impl FnMut(u32, Vec3) -> Vec3) {
-        self.tick_remote_fangs();
-        // PrimedTnt.tick runs on a client too: it falls, bounces and burns its
-        // fuse down (the swell and flash follow it) between the server's
-        // updates (every 10 ticks), and a client discards it when the fuse
-        // runs out; only the server explodes it.
-        let (world, collision, assets, facts, fluids, border, blocks) = (
-            &self.common.world,
-            self.common.collision,
-            &self.common.pack.assets,
-            self.common.res.facts(),
-            &self.common.res.motion().fluids,
-            Some(self.common.border.geometry()),
-            Some(&self.common.res.motion().blocks),
+    pub fn tick_remote_projectiles(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mut step: impl FnMut(u32, Vec3) -> Vec3,
+    ) {
+        self.tick_remote_fangs(lp);
+        self.tick_remote_tnts(lp);
+        self.tick_remote_falling(lp);
+        let mut round = self.native_tick_round(lp);
+        let bubbles = self.projectile_bubbles(lp);
+        let mut arrow_events = Vec::new();
+        if round.told_listening() {
+            self.tick_remote_projectiles_told(lp, &mut round, &mut arrow_events);
+        } else {
+            self.tick_remote_projectiles_fast(lp, &mut arrow_events);
+        }
+        for (at, event) in arrow_events {
+            self.client_arrow_event(lp, at, event);
+        }
+        self.arrow_effect_particles(lp);
+        let trails: Vec<Vec3> = self
+            .projectile_positions(lp)
+            .filter(|(p, _)| has_smoke_trail(&p.kind))
+            .map(|(_, at)| at)
+            .collect();
+        self.smoke_trails(trails);
+        self.dragon_breath_trails(lp);
+        self.shulker_bullet_trails(lp);
+        self.throwable_bubbles(bubbles);
+        self.tick_remote_rockets(lp);
+        self.tick_remote_crystals(lp, &mut step);
+        self.tick_remote_hooks(lp);
+        self.tick_remote_eyes(lp);
+        self.tick_remote_clouds(lp);
+    }
+
+    /// `PrimedTnt.tick` on a client: it falls, bounces and burns its fuse down, and a client discards it at zero; only the server explodes it.
+    fn tick_remote_tnts(&mut self, lp: &mut crate::game::ClientTurn) {
+        let keys = column_keys(&lp.common.lv.bodies.tnts);
+        let poses = self.begin_ticks(keys);
+        let mut flights = Vec::with_capacity(poses.len());
+        let mut expired: Vec<(EntityKey, u32)> = Vec::new();
+        self.with_column_taken(
+            lp,
+            |bodies| &mut bodies.tnts,
+            |game, lp, tnts| {
+                let entities = game.entity_collisions(lp, Mover::Passive);
+                let (world, collision, assets, facts, fluids, border, blocks) = (
+                    &lp.common.lv.world,
+                    game.common.collision,
+                    &game.common.pack.assets,
+                    game.common.res.facts(),
+                    &game.common.res.motion().fluids,
+                    Some(lp.common.lv.border.geometry()),
+                    Some(&game.common.res.motion().blocks),
+                );
+                let side_server = game.client_side_meta(&lp.common, &lp.pl);
+                let side = client_game_side!(lp; game, side_server);
+                for (key, pose) in poses {
+                    let Some(t) = tnts.get_mut(key) else {
+                        continue;
+                    };
+                    let (mut at, mut vel) = (pose.at, pose.vel);
+                    let area = t
+                        .bounds_at(at)
+                        .expand_towards(vel)
+                        .inflate(Vec3::new(1.0, 1.0, 1.0));
+                    let near: Vec<Aabb> = entities
+                        .iter()
+                        .copied()
+                        .filter(|solid| solid.intersects(area))
+                        .collect();
+                    let _ = t.tick_among(
+                        (pose.id, &mut at, &mut vel),
+                        world,
+                        collision,
+                        assets,
+                        facts,
+                        fluids,
+                        &game.common.loop_context,
+                        border,
+                        blocks,
+                        Some(&side),
+                        &near,
+                    );
+                    let mut retire = ClientRetire::default();
+                    if t.fuse <= 0 {
+                        retire.retire(RetireReason::Discarded);
+                    }
+                    if retire.is_retired() {
+                        expired.push((key, pose.id));
+                    }
+                    flights.push(Flight {
+                        key,
+                        id: pose.id,
+                        at,
+                        vel,
+                        rotation: None,
+                        live: None,
+                        fire_ticks: None,
+                    });
+                }
+            },
         );
-        let side_server = self.game_side_client();
-        let side = client_game_side!(self, side_server);
-        let sections = self.client.client_pick.sections.get_mut();
-        self.common.entities.tnts.retain_mut(|t| {
-            // A fluid lookup that fails leaves it where its move put it.
-            let _ = t.tick_among(
-                world,
-                collision,
-                assets,
-                facts,
-                fluids,
-                &self.common.loop_context,
-                border,
-                blocks,
-                Some(&side),
-                &[],
-            );
-            let kept = t.fuse > 0;
-            if kept {
-                sections.move_id(t.core.id, t.core.position.components());
-            } else {
-                sections.remove(t.core.id);
+        for flight in &flights {
+            if !expired.iter().any(|&(key, _)| key == flight.key) {
+                self.pick_section_move(flight.id, flight.at.components());
             }
-            kept
-        });
-        // PrimedTnt.tick: while the fuse is still lit, a client adds one SMOKE
-        // particle at (x, y + 0.5, z). The server's Level.addParticle never
-        // reaches this window.
-        let smoking: Vec<Vec3> = self
-            .common
-            .entities
-            .tnts
-            .iter()
-            .map(|t| t.core.position)
+        }
+        self.commit_flights(flights);
+        for (_, id) in expired {
+            self.retire_replica(lp, id as i32);
+            self.client.client_pick.sections.get_mut().remove(id);
+        }
+        // PrimedTnt.tick: while the fuse is lit, a client adds one SMOKE particle at (x, y + 0.5, z).
+        let smoking: Vec<Vec3> = column_keys(&lp.common.lv.bodies.tnts)
+            .into_iter()
+            .filter_map(|key| self.replica_at(key))
             .collect();
         let smoke = ParticleOptions::simple(ParticleType::Smoke);
         for p in smoking {
@@ -507,431 +866,514 @@ impl crate::game::ClientGame<'_> {
                 .0
                 .add(&smoke, [p.x, p.y + 0.5, p.z], [0.0; 3]);
         }
-        // Clients simulate motion and drag; only the server places/removes the landing block.
-        self.with_lifted_falling(|game, falling| {
-            #[cfg(test)]
-            nested_spawn_tests::after_lift(game, nested_spawn_tests::Point::Falling);
-            falling.for_each_mut(|f| {
-                let _ = game.client_fall_step(f);
-                game.pick_section_move(f.core.id, f.core.position.components());
-            });
-        });
-        // Projectiles tick on the client too and fly on between the tracker's
-        // updates (10 to 20 ticks apart); a block stops them there, and only
-        // the server decides what they hit. EntityTickEvent.Pre and .Post bracket each remote
-        // projectile and trident individually when subscribed; when unsubscribed, the fast loop
-        // runs with zero hand-backs.
-        let mut round = self.native_tick_round();
-        let told = round.told_listening();
-        let mut bubbles = Vec::new();
-        let mut arrow_events = Vec::new();
-        self.with_lifted_remote_projectiles(
-            |_game, projectiles| {
-                #[cfg(test)]
-                nested_spawn_tests::after_lift(_game, nested_spawn_tests::Point::Projectile);
-                bubbles = projectiles
-                    .iter()
-                    .filter_map(Projectile::water_bubbles)
-                    .collect();
-            },
-            |game, mut projectiles, mut tridents| {
-                #[cfg(test)]
-                nested_spawn_tests::after_lift(game, nested_spawn_tests::Point::Trident);
-                if told {
-                    (projectiles, tridents) = game.tick_remote_projectiles_told(
-                        projectiles,
-                        tridents,
-                        &mut round,
-                        &mut arrow_events,
-                    );
-                } else {
-                    // Their visits, counted once the loop hands the game back: no hook runs between.
-                    let mut visited = Vec::new();
+    }
+
+    /// Clients simulate motion and drag; only the server places/removes the landing block.
+    fn tick_remote_falling(&mut self, lp: &mut crate::game::ClientTurn) {
+        let keys = column_keys(&lp.common.lv.bodies.falling);
+        let poses = self.begin_ticks(keys);
+        self.with_column_taken(
+            lp,
+            |bodies| &mut bodies.falling,
+            |game, lp, falling| {
+                for (key, pose) in poses {
+                    let Some(f) = falling.get_mut(key) else {
+                        continue;
+                    };
+                    game.commit_flights([Flight {
+                        key,
+                        id: pose.id,
+                        at: pose.at,
+                        vel: pose.vel,
+                        rotation: None,
+                        live: None,
+                        fire_ticks: None,
+                    }]);
+                    if game
+                        .client_fall_step(lp, key, f)
+                        .is_ok_and(|retired| retired)
                     {
-                        let rain = game.arrow_rain();
-                        let arrow_scene = game.client_arrow_scene(&rain);
-                        let side = game.client_mob_side();
-                        let w = game.client_mob_world_base(&[], &side);
-                        let world = super::creatures::ProjWorld {
-                            w: &w,
-                            targets: &[],
-                            border: Some(game.common.border.bounds()),
-                        };
-                        projectiles.for_each_mut(|p| {
-                            visited.push(p.core.id);
-                            remote_projectile_step(p, &arrow_scene, &world, &mut arrow_events);
-                            game.pick_section_move(p.core.id, p.core.position.components());
-                        });
-                        for t in &mut tridents {
-                            visited.push(t.core.id);
-                            crate::game::client_side::trident_client::remote_tick(
-                                t,
-                                &world,
-                                game.remote_eye(t.owner),
-                            );
-                            game.pick_section_move(t.core.id, t.core.position.components());
-                        }
-                    }
-                    for id in visited {
-                        game.count_client_tick(id);
-                    }
-                }
-                (projectiles, tridents)
-            },
-        );
-        for (at, event) in arrow_events {
-            self.client_arrow_event(at, event);
-        }
-        self.arrow_effect_particles();
-        let trails: Vec<Vec3> = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .filter(|p| has_smoke_trail(&p.kind))
-            .map(|p| p.core.position)
-            .collect();
-        self.smoke_trails(trails);
-        self.dragon_breath_trails();
-        self.shulker_bullet_trails();
-        self.throwable_bubbles(bubbles);
-        // FireworkRocketEntity.tick: a rocket attached to another entity
-        // follows it, and every rocket leaves its spark trail on a client. One
-        // boosting this client's own player ticks after it (`tick_own_rockets`).
-        let me = self.remote_player_id();
-        self.with_lifted_rockets(|game, rockets| {
-            #[cfg(test)]
-            nested_spawn_tests::after_lift(game, nested_spawn_tests::Point::RemoteRocket);
-            for r in rockets.iter_mut() {
-                let side_server = game.game_side_client();
-                r.remote_step(
-                    game.common
-                        .body_motion(&client_game_side!(game, side_server)),
-                );
-                if let Some(target) = r.attached_to {
-                    if me == Some(target) {
-                        game.pick_section_move(r.core.id, r.core.position.components());
+                        falling.remove(key);
                         continue;
                     }
-                    if let Some(m) = game
-                        .common
-                        .entities
-                        .mobs
-                        .iter()
-                        .find(|m| m.core.id == target)
-                    {
-                        // Another player's motion is not known here: its step.
-                        r.core.velocity = Vec3::new(
-                            m.core.position.x - r.previous.x,
-                            m.core.position.y - r.previous.y,
-                            m.core.position.z - r.previous.z,
-                        );
-                        r.core.position = m.core.position;
+                    if let Some(at) = game.replica_at(key) {
+                        game.pick_section_move(pose.id, at.components());
                     }
                 }
-                game.pick_section_move(r.core.id, r.core.position.components());
-                game.rocket_spark(r);
-            }
-        });
-        for c in &mut self.common.entities.crystals {
-            // ClientLevel.tickNonPassenger's setOldPosAndRot, then the interpolation step.
-            c.previous = c.position;
-            c.time += 1;
-            c.position = step(c.id, c.position);
+            },
+        );
+    }
+
+    fn projectile_bubbles(&self, lp: &crate::game::ClientTurn) -> Vec<([f64; 3], [f64; 3])> {
+        let view = self.client.replica_store.view();
+        lp.common
+            .lv
+            .bodies
+            .projectiles
+            .iter()
+            .filter_map(|(key, p)| {
+                let base = view.base(key)?;
+                p.water_bubbles(base.position(), base.velocity)
+            })
+            .collect()
+    }
+
+    fn fly_projectile(
+        &self,
+        key: EntityKey,
+        pose: Pose,
+        p: &mut Projectile,
+        random: &mut EntityRandom,
+        arrow_scene: &sunrise_sim::entities::arrows::ArrowScene<'_, '_>,
+        world: &impl ProjectileWorld,
+        arrow_events: &mut Vec<(Vec3, sunrise_sim::entities::arrows::ArrowEvent)>,
+    ) -> (Flight, bool) {
+        let (mut at, mut vel) = (pose.at, pose.vel);
+        let body = ArrowBody {
+            id: pose.id,
+            pos: &mut at,
+            vel: &mut vel,
+            random,
+        };
+        let discarded = remote_projectile_step(p, body, arrow_scene, world, arrow_events);
+        self.pick_section_move(pose.id, at.components());
+        let flight = Flight {
+            key,
+            id: pose.id,
+            at,
+            vel,
+            rotation: Some([p.yaw, p.pitch]),
+            live: None,
+            fire_ticks: None,
+        };
+        (flight, discarded)
+    }
+
+    fn fly_trident(
+        &self,
+        lp: &crate::game::ClientTurn,
+        key: EntityKey,
+        pose: Pose,
+        t: &mut ThrownTrident,
+        scene: &sunrise_sim::entities::arrows::ArrowScene<'_, '_>,
+        world: &impl ProjectileWorld,
+        events: &mut Vec<(Vec3, sunrise_sim::entities::arrows::ArrowEvent)>,
+    ) -> Option<(Flight, bool)> {
+        let (mut at, mut vel) = (pose.at, pose.vel);
+        let mut live = self.client.replicas.live_pose(key)?.clone();
+        if let Some(base) = self.client.replica_store.view().base(key) {
+            t.fire_ticks = base.fire_ticks;
         }
-        self.step_remote_thrown();
-        self.tick_remote_hooks();
-        self.common.end.step_remote_eyes();
-        self.tick_remote_clouds();
+        let owner = self.remote_return_owner(lp, t.owner);
+        let discarded = crate::game::client_side::trident_client::remote_tick(
+            t,
+            &mut live,
+            (&mut at, &mut vel),
+            scene,
+            world,
+            owner,
+            events,
+        );
+        self.pick_section_move(pose.id, at.components());
+        let flight = Flight {
+            key,
+            id: pose.id,
+            at,
+            vel,
+            rotation: Some([t.yaw, t.pitch]),
+            live: Some(live),
+            fire_ticks: Some(t.fire_ticks),
+        };
+        Some((flight, discarded))
     }
 
-    pub fn remove_remote_projectile(&mut self, id: u32) {
-        self.common.entities.tnts.retain(|t| t.core.id != id);
-        self.common.entities.falling.retain(|f| f.core.id != id);
-        self.common.entities.crystals.retain(|c| c.id != id);
-        self.remove_remote_small_projectiles(id);
+    /// Projectiles tick on the client too and fly on between the tracker's updates; no hook is told.
+    fn tick_remote_projectiles_fast(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        arrow_events: &mut Vec<(Vec3, sunrise_sim::entities::arrows::ArrowEvent)>,
+    ) {
+        let keys = column_keys(&lp.common.lv.bodies.projectiles);
+        let projectile_poses = self.begin_ticks(keys);
+        let mut drawn: Vec<(EntityKey, Pose, EntityRandom)> = projectile_poses
+            .into_iter()
+            .filter_map(|(key, pose)| Some((key, pose, self.replica_random(key)?)))
+            .collect();
+        let keys = column_keys(&lp.common.lv.bodies.tridents);
+        let trident_poses = self.begin_ticks(keys);
+        let mut flights = Vec::with_capacity(drawn.len() + trident_poses.len());
+        let mut randoms = Vec::with_capacity(drawn.len());
+        let mut discarded = Vec::new();
+        let targets = self.projectile_targets(lp);
+        self.with_column_taken(
+            lp,
+            |bodies| &mut bodies.projectiles,
+            |game, lp, projectiles| {
+                game.with_column_taken(
+                    lp,
+                    |bodies| &mut bodies.tridents,
+                    |game, lp, tridents| {
+                        let rain = game.arrow_rain(lp);
+                        let arrow_scene = game.client_arrow_scene(lp, &rain);
+                        let side = game.client_mob_side(lp);
+                        let actors = crate::game::client_side::scoreboard_client::ClientActors::new(
+                            &game.client,
+                            &lp.common.lv,
+                        );
+                        let w = game.client_mob_world_base(lp, &[], &side, &actors);
+                        let world = super::creatures::ProjWorld {
+                            w: &w,
+                            targets: &targets,
+                            border: Some(lp.common.lv.border.bounds()),
+                        };
+                        for (key, pose, mut random) in drawn.drain(..) {
+                            if let Some(p) = projectiles.get_mut(key) {
+                                let (flight, gone) = game.fly_projectile(
+                                    key,
+                                    pose,
+                                    p,
+                                    &mut random,
+                                    &arrow_scene,
+                                    &world,
+                                    arrow_events,
+                                );
+                                flights.push(flight);
+                                if gone {
+                                    discarded.push(pose.id);
+                                }
+                            }
+                            randoms.push((key, random));
+                        }
+                        for (key, pose) in trident_poses {
+                            if let Some(t) = tridents.get_mut(key)
+                                && let Some((flight, gone)) = game.fly_trident(
+                                    lp,
+                                    key,
+                                    pose,
+                                    t,
+                                    &arrow_scene,
+                                    &world,
+                                    arrow_events,
+                                )
+                            {
+                                flights.push(flight);
+                                if gone {
+                                    discarded.push(pose.id);
+                                }
+                            }
+                        }
+                    },
+                );
+            },
+        );
+        let visited: Vec<u32> = flights.iter().map(|flight| flight.id).collect();
+        self.commit_flights(flights);
+        for (key, random) in randoms {
+            self.store_replica_random(key, random);
+        }
+        for id in visited {
+            self.count_client_tick(id);
+        }
+        for id in discarded {
+            self.retire_replica(lp, id as i32);
+            self.client.client_pick.sections.get_mut().remove(id);
+        }
     }
 
-    pub(in crate::game::client_side) fn remove_remote_small_projectiles(&mut self, id: u32) {
-        self.common.entities.fangs.list.retain(|f| f.id != id);
-        self.common.entities.projectiles.retain(|p| p.core.id != id);
-        self.common.entities.tridents.retain(|t| t.core.id != id);
-        self.common.entities.rockets.retain(|r| r.core.id != id);
-        crate::game::client_side::potions::remove_remote_thrown(&mut self.common.potions, id);
+    pub fn remove_remote_projectile(&mut self, lp: &mut crate::game::ClientTurn, id: u32) {
+        self.retire_replica_in(lp, id, HEAVY_FAMILIES);
+        self.remove_remote_small_projectiles(lp, id);
+    }
+
+    pub(in crate::game::client_side) fn remove_remote_small_projectiles(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: u32,
+    ) {
+        self.retire_replica_in(lp, id, SMALL_FAMILIES);
         self.client.remote_clouds.retain(|c| c.id != id);
-        self.common.end.remove_remote_eye(id);
-        self.remove_remote_hook(id);
+        self.remove_remote_hook(lp, id);
     }
 
     /// Every one a server sent (a new connection, level or dimension).
-    pub fn clear_remote_projectiles(&mut self) {
-        self.common.entities.fangs.list.clear();
-        self.common.entities.tnts.clear();
-        self.common.entities.falling.clear();
-        self.common.entities.projectiles.clear();
-        self.common.entities.tridents.clear();
-        self.common.entities.rockets.clear();
-        self.common.entities.crystals.clear();
-        // The dragon a server sent goes with its crystals.
-        self.common.entities.dragon.discard();
-        self.common.potions.clear_thrown();
+    pub fn clear_remote_projectiles(&mut self, lp: &mut crate::game::ClientTurn) {
+        let bodies = &lp.common.lv.bodies;
+        let held: Vec<(Family, EntityKey)> = [
+            (Family::Fangs, column_keys(&bodies.fangs)),
+            (Family::Tnt, column_keys(&bodies.tnts)),
+            (Family::Falling, column_keys(&bodies.falling)),
+            (Family::Projectile, column_keys(&bodies.projectiles)),
+            (Family::Trident, column_keys(&bodies.tridents)),
+            (Family::Rocket, column_keys(&bodies.rockets)),
+            (Family::EyeOfEnder, column_keys(&bodies.eyes)),
+            (Family::Crystal, column_keys(&bodies.crystals)),
+            (Family::Dragon, column_keys(&bodies.dragons)),
+        ]
+        .into_iter()
+        .flat_map(|(family, keys)| keys.into_iter().map(move |key| (family, key)))
+        .collect();
+        for (family, key) in held {
+            match self.client.replicas.wire_of_key(key) {
+                Some(wire) => {
+                    self.retire_replica(lp, wire.get() as i32);
+                }
+                None => {
+                    lp.common.lv.bodies.remove(family, key);
+                }
+            }
+        }
         self.client.remote_clouds.clear();
-        self.common.end.clear_remote_eyes();
-        self.clear_remote_hooks();
+        self.clear_remote_hooks(lp);
     }
 
     /// Their kind and place, for client `status` (including remote fishing hooks).
-    pub(in crate::game) fn client_projectiles_status(&self) -> Vec<serde_json::Value> {
-        let mut out = self.common.projectiles_status();
-        out.extend(self.hooks_status());
+    pub(in crate::game) fn client_projectiles_status(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Vec<serde_json::Value> {
+        let mut out = self.projectiles_status(lp);
+        out.extend(self.hooks_status(lp));
         out
     }
 
-    /// Subscribed path for remote projectiles and tridents: each entity is bracketed
-    /// individually right before and right after its own tick, with both lists handed back so
-    /// hook handles read the live rows. A canceled one keeps its state.
+    /// Subscribed path: each projectile and trident is bracketed by its own Pre and Post hooks, which run with every column in place.
     pub(in crate::game::client_side) fn tick_remote_projectiles_told(
         &mut self,
-        mut projectiles: JoinList<Projectile, false>,
-        mut tridents: JoinList<sunrise_sim::thrown_trident::ThrownTrident>,
+        lp: &mut crate::game::ClientTurn,
         round: &mut TickRound,
         arrow_events: &mut Vec<(Vec3, sunrise_sim::entities::arrows::ArrowEvent)>,
-    ) -> (
-        JoinList<Projectile, false>,
-        JoinList<sunrise_sim::thrown_trident::ThrownTrident>,
     ) {
-        let slots: Vec<u32> = projectiles.iter().map(|p| p.core.id).collect();
-        let mut places = None;
-        for slot in 0..slots.len() {
-            let Some(mut i) = slot_place(&places, &slots, slot) else {
+        for key in column_keys(&lp.common.lv.bodies.projectiles) {
+            let Some(kind) = lp
+                .common
+                .lv
+                .bodies
+                .projectiles
+                .get(key)
+                .map(Projectile::entity_type)
+            else {
                 continue;
             };
-            let (id, kind) = (projectiles[i].core.id, projectiles[i].entity_type());
+            let Some(id) = self.client.replicas.wire_of_key(key).map(EntityId::get) else {
+                continue;
+            };
             if round.pre() {
                 let mut ticks = true;
-                let changed;
-                (projectiles, tridents, changed) =
-                    self.remote_projectiles_told(projectiles, tridents, |game| {
-                        told_visit(game, id, |game| {
-                            ticks = game.native_tick_pre_one(round, id, kind);
-                            ticks
-                        });
-                    });
-                if changed.0 {
-                    places = Some(places_of(projectiles.iter().map(|p| p.core.id)));
-                }
-                let Some(at) = slot_place(&places, &slots, slot).filter(|_| ticks) else {
-                    continue;
-                };
-                i = at;
-            } else {
-                // Only Post is subscribed: no Pre can cancel its tick, so its visit counts here.
-                self.count_client_tick(id);
-            }
-            {
-                let rain = self.arrow_rain();
-                let scene = self.client_arrow_scene(&rain);
-                let side = self.client_mob_side();
-                let w = self.client_mob_world_base(&[], &side);
-                let world = super::creatures::ProjWorld {
-                    w: &w,
-                    targets: &[],
-                    border: Some(self.common.border.bounds()),
-                };
-                projectiles.update(i, |p| {
-                    remote_projectile_step(p, &scene, &world, arrow_events);
-                    self.pick_section_move(p.core.id, p.core.position.components());
+                told_visit(self, lp, id, |game, lp| {
+                    ticks = game.native_tick_pre_one(lp, round, id, kind);
+                    ticks
                 });
+                if !ticks || !lp.common.lv.bodies.projectiles.contains(key) {
+                    continue;
+                }
+            } else {
+                self.count_client_tick(id);
+            }
+            let mut discarded = false;
+            if let Some((flight, gone)) = self.step_told_projectile(lp, key, arrow_events) {
+                self.commit_flights([flight]);
+                discarded = gone;
             }
             if round.post() {
-                let changed;
-                (projectiles, tridents, changed) =
-                    self.remote_projectiles_told(projectiles, tridents, |game| {
-                        game.native_tick_post_one(round, id, kind);
-                    });
-                if changed.0 {
-                    places = Some(places_of(projectiles.iter().map(|p| p.core.id)));
-                }
+                self.native_tick_post_one(lp, round, id, kind);
+            }
+            if discarded {
+                self.retire_replica(lp, id as i32);
+                self.client.client_pick.sections.get_mut().remove(id);
             }
         }
-        let slots: Vec<u32> = tridents.iter().map(|t| t.core.id).collect();
-        let mut places = None;
-        for slot in 0..slots.len() {
-            let id = slots[slot];
-            let Some(mut i) = slot_place(&places, &slots, slot) else {
+        for key in column_keys(&lp.common.lv.bodies.tridents) {
+            if !lp.common.lv.bodies.tridents.contains(key) {
+                continue;
+            }
+            let Some(id) = self.client.replicas.wire_of_key(key).map(EntityId::get) else {
                 continue;
             };
             if round.pre() {
                 let mut ticks = true;
-                let changed;
-                (projectiles, tridents, changed) =
-                    self.remote_projectiles_told(projectiles, tridents, |game| {
-                        told_visit(game, id, |game| {
-                            ticks = game.native_tick_pre_one(round, id, TRIDENT);
-                            ticks
-                        });
-                    });
-                if changed.1 {
-                    places = Some(places_of(tridents.iter().map(|t| t.core.id)));
-                }
-                let Some(at) = slot_place(&places, &slots, slot).filter(|_| ticks) else {
+                told_visit(self, lp, id, |game, lp| {
+                    ticks = game.native_tick_pre_one(lp, round, id, TRIDENT);
+                    ticks
+                });
+                if !ticks || !lp.common.lv.bodies.tridents.contains(key) {
                     continue;
-                };
-                i = at;
+                }
             } else {
-                // Only Post is subscribed: no Pre can cancel its tick, so its visit counts here.
                 self.count_client_tick(id);
             }
-            {
-                let side = self.client_mob_side();
-                let w = self.client_mob_world_base(&[], &side);
+            let mut discarded = false;
+            if let Some((flight, gone)) = self.step_told_trident(lp, key, arrow_events) {
+                self.commit_flights([flight]);
+                discarded = gone;
+            }
+            if round.post() {
+                self.native_tick_post_one(lp, round, id, TRIDENT);
+            }
+            if discarded {
+                self.retire_replica(lp, id as i32);
+                self.client.client_pick.sections.get_mut().remove(id);
+            }
+        }
+    }
+
+    fn step_told_projectile(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: EntityKey,
+        arrow_events: &mut Vec<(Vec3, sunrise_sim::entities::arrows::ArrowEvent)>,
+    ) -> Option<(Flight, bool)> {
+        let pose = self.begin_replica_tick(key)?;
+        let mut random = self.replica_random(key)?;
+        let flight = self.with_column_taken(
+            lp,
+            |bodies| &mut bodies.projectiles,
+            |game, lp, projectiles| {
+                let p = projectiles.get_mut(key)?;
+                let rain = game.arrow_rain(lp);
+                let scene = game.client_arrow_scene(lp, &rain);
+                let side = game.client_mob_side(lp);
+                let actors = crate::game::client_side::scoreboard_client::ClientActors::new(
+                    &game.client,
+                    &lp.common.lv,
+                );
+                let targets = game.projectile_targets(lp);
+                let w = game.client_mob_world_base(lp, &[], &side, &actors);
+                let world = super::creatures::ProjWorld {
+                    w: &w,
+                    targets: &targets,
+                    border: Some(lp.common.lv.border.bounds()),
+                };
+                Some(game.fly_projectile(key, pose, p, &mut random, &scene, &world, arrow_events))
+            },
+        );
+        self.store_replica_random(key, random);
+        flight
+    }
+
+    fn step_told_trident(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: EntityKey,
+        arrow_events: &mut Vec<(Vec3, sunrise_sim::entities::arrows::ArrowEvent)>,
+    ) -> Option<(Flight, bool)> {
+        let pose = self.begin_replica_tick(key)?;
+        self.with_column_taken(
+            lp,
+            |bodies| &mut bodies.tridents,
+            |game, lp, tridents| {
+                let t = tridents.get_mut(key)?;
+                let rain = game.arrow_rain(lp);
+                let scene = game.client_arrow_scene(lp, &rain);
+                let side = game.client_mob_side(lp);
+                let actors = crate::game::client_side::scoreboard_client::ClientActors::new(
+                    &game.client,
+                    &lp.common.lv,
+                );
+                let w = game.client_mob_world_base(lp, &[], &side, &actors);
                 let world = super::creatures::ProjWorld {
                     w: &w,
                     targets: &[],
-                    border: Some(self.common.border.bounds()),
+                    border: Some(lp.common.lv.border.bounds()),
                 };
-                let eye = self.remote_eye(tridents[i].owner);
-                let t = &mut tridents[i];
-                crate::game::client_side::trident_client::remote_tick(t, &world, eye);
-                self.pick_section_move(t.core.id, t.core.position.components());
-            }
-            if round.post() {
-                let changed;
-                (projectiles, tridents, changed) =
-                    self.remote_projectiles_told(projectiles, tridents, |game| {
-                        game.native_tick_post_one(round, id, TRIDENT);
-                    });
-                if changed.1 {
-                    places = Some(places_of(tridents.iter().map(|t| t.core.id)));
-                }
-            }
-        }
-        (projectiles, tridents)
-    }
-
-    /// Reset the per-thread remote projectile handback counter (test support).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn reset_remote_projectile_handbacks() {
-        HANDBACKS.with(|count| count.set(0));
-    }
-
-    /// Read the per-thread remote projectile handback counter (test support).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn remote_projectile_handbacks() -> usize {
-        HANDBACKS.with(std::cell::Cell::get)
-    }
-
-    /// Hands the client's lifted projectiles and tridents back for a hook told
-    /// about one of them, and takes them again. Whether each list came back
-    /// written (its write stamp): its rows may then have moved. What spawns
-    /// meanwhile goes after them, as at the end of the family's tick.
-    pub(in crate::game::client_side) fn remote_projectiles_told(
-        &mut self,
-        projectiles: JoinList<Projectile, false>,
-        tridents: JoinList<sunrise_sim::thrown_trident::ThrownTrident>,
-        tell: impl FnOnce(&mut Self),
-    ) -> (
-        JoinList<Projectile, false>,
-        JoinList<sunrise_sim::thrown_trident::ThrownTrident>,
-        (bool, bool),
-    ) {
-        #[cfg(any(test, feature = "test-support"))]
-        HANDBACKS.with(|count| count.set(count.get() + 1));
-        self.common
-            .entities
-            .projectiles
-            .restore(projectiles, RestoreOrder::SurvivorsFirst);
-        self.common
-            .entities
-            .tridents
-            .restore(tridents, RestoreOrder::SurvivorsFirst);
-        let stamps = (
-            self.common.entities.projectiles.stamp(),
-            self.common.entities.tridents.stamp(),
-        );
-        tell(self);
-        let changed = (
-            self.common.entities.projectiles.stamp() != stamps.0,
-            self.common.entities.tridents.stamp() != stamps.1,
-        );
-        (
-            self.common.entities.projectiles.lift(),
-            self.common.entities.tridents.lift(),
-            changed,
+                game.fly_trident(lp, key, pose, t, &scene, &world, arrow_events)
+            },
         )
     }
 
-    #[inline(always)]
-    fn with_lifted_falling(
-        &mut self,
-        work: impl FnOnce(&mut Self, &mut JoinList<FallingBlock, false>),
-    ) {
-        let mut falling = self.common.entities.falling.lift();
-        work(self, &mut falling);
-        self.common
-            .entities
-            .falling
-            .restore(falling, RestoreOrder::SurvivorsFirst);
+    /// `FireworkRocketEntity.tick`: a rocket attached to another entity follows it, and every rocket leaves its spark trail on a client.
+    fn tick_remote_rockets(&mut self, lp: &mut crate::game::ClientTurn) {
+        let me = self.remote_player_id();
+        let keys = column_keys(&lp.common.lv.bodies.rockets);
+        let poses = self.begin_ticks(keys);
+        self.with_column_taken(
+            lp,
+            |bodies| &mut bodies.rockets,
+            |game, lp, rockets| {
+                for (key, pose) in poses {
+                    let Some(r) = rockets.get_mut(key) else {
+                        continue;
+                    };
+                    let (mut at, mut vel) = (pose.at, pose.vel);
+                    let side_server = game.client_side_meta(&lp.common, &lp.pl);
+                    r.remote_step(
+                        pose.id,
+                        &mut at,
+                        &mut vel,
+                        game.common
+                            .body_motion(&lp.common, &client_game_side!(lp; game, side_server)),
+                    );
+                    let mut sparks = true;
+                    if let Some(target) = r.attached_to {
+                        if me == Some(target) {
+                            sparks = false;
+                        } else if let Some((to, motion)) = game.follow_other_player(lp, target) {
+                            (at, vel) = (to, motion);
+                        }
+                    }
+                    game.pick_section_move(pose.id, at.components());
+                    game.commit_flights([Flight {
+                        key,
+                        id: pose.id,
+                        at,
+                        vel,
+                        rotation: None,
+                        live: None,
+                        fire_ticks: None,
+                    }]);
+                    if sparks {
+                        game.rocket_spark(lp, key);
+                    }
+                }
+            },
+        );
     }
 
-    #[inline(always)]
-    fn with_lifted_rockets(&mut self, work: impl FnOnce(&mut Self, &mut JoinList<Rocket>)) {
-        let mut rockets = self.common.entities.rockets.lift();
-        work(self, &mut rockets);
-        self.common
-            .entities
-            .rockets
-            .restore(rockets, RestoreOrder::SurvivorsFirst);
-    }
-
-    #[inline(always)]
-    fn with_lifted_remote_projectiles(
+    /// `ClientLevel.tickNonPassenger`'s `setOldPosAndRot`, then the interpolation step.
+    fn tick_remote_crystals(
         &mut self,
-        between_lifts: impl FnOnce(&mut Self, &JoinList<Projectile, false>),
-        work: impl FnOnce(
-            &mut Self,
-            JoinList<Projectile, false>,
-            JoinList<sunrise_sim::thrown_trident::ThrownTrident>,
-        ) -> (
-            JoinList<Projectile, false>,
-            JoinList<sunrise_sim::thrown_trident::ThrownTrident>,
-        ),
+        lp: &mut crate::game::ClientTurn,
+        step: &mut impl FnMut(u32, Vec3) -> Vec3,
     ) {
-        let projectiles = self.common.entities.projectiles.lift();
-        between_lifts(self, &projectiles);
-        let tridents = self.common.entities.tridents.lift();
-        let (projectiles, tridents) = work(self, projectiles, tridents);
-        self.common
-            .entities
-            .projectiles
-            .restore(projectiles, RestoreOrder::SurvivorsFirst);
-        self.common
-            .entities
-            .tridents
-            .restore(tridents, RestoreOrder::SurvivorsFirst);
+        for key in column_keys(&lp.common.lv.bodies.crystals) {
+            let Some(pose) = self.begin_replica_tick(key) else {
+                continue;
+            };
+            let Some(c) = lp.common.lv.bodies.crystals.get_mut(key) else {
+                continue;
+            };
+            c.previous = pose.at;
+            c.time += 1;
+            let to = step(c.id, pose.at);
+            c.position = to;
+            self.commit_flights([Flight {
+                key,
+                id: pose.id,
+                at: to,
+                vel: pose.vel,
+                rotation: None,
+                live: None,
+                fire_ticks: None,
+            }]);
+        }
     }
 }
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    /// `Arrow.tick` and `SpectralArrow.tick` on a client: a tipped arrow
-    /// sheds two entity-effect swirls in its colour while flying, one every
-    /// fifth tick in a block; a spectral arrow an effect sparkle at its
-    /// position while flying.
-    pub(in crate::game::client_side) fn arrow_effect_particles(&mut self) {
+    /// `Arrow.tick` and `SpectralArrow.tick` on a client: tipped arrows shed entity-effect swirls, spectral ones sparkle.
+    pub(in crate::game::client_side) fn arrow_effect_particles(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        let mut sparkles: Vec<Vec3> = Vec::new();
         let mut puffs: Vec<(Vec3, i32, u32)> = Vec::new();
-        for p in &self.common.entities.projectiles {
+        for (p, at) in self.projectile_positions(lp) {
             let Some(a) = p.arrow.as_ref().filter(|_| p.is_arrow()) else {
                 continue;
             };
-            let at = p.core.position;
             if p.is_spectral_arrow() {
                 if !p.stuck {
-                    let options = ParticleOptions::simple(ParticleType::Effect);
-                    self.client
-                        .particles
-                        .0
-                        .add(&options, [at.x, at.y, at.z], [0.0; 3]);
+                    sparkles.push(at);
                 }
                 continue;
             }
@@ -942,12 +1384,18 @@ impl crate::game::ClientGame<'_> {
             };
             puffs.push((at, a.effect_color, count));
         }
+        let options = ParticleOptions::simple(ParticleType::Effect);
+        for at in sparkles {
+            self.client
+                .particles
+                .0
+                .add(&options, [at.x, at.y, at.z], [0.0; 3]);
+        }
         for (at, color, count) in puffs {
             self.arrow_makeparticle(at, color, count);
         }
     }
-    /// `Arrow.makeParticle`: `count` entity-effect swirls in `color` (an ARGB
-    /// int, -1 for none) inside the arrow's 0.5 x 0.5 box.
+    /// `Arrow.makeParticle`: `count` entity-effect swirls in `color` (ARGB, -1 for none) inside the arrow's 0.5 box.
     pub(in crate::game::client_side) fn arrow_makeparticle(
         &mut self,
         at: Vec3,
@@ -974,17 +1422,13 @@ impl crate::game::ClientGame<'_> {
             self.client.particles.0.add(&options, [x, y, z], [0.0; 3]);
         }
     }
-    /// `DragonFireball.getTrailParticle`: dragon breath, where
-    /// `createParticleTrail` puts every hurting projectile's trail.
-    pub(in crate::game) fn dragon_breath_trails(&mut self) {
+    /// `DragonFireball.getTrailParticle`: dragon breath at each fireball.
+    pub(in crate::game) fn dragon_breath_trails(&mut self, lp: &mut crate::game::ClientTurn) {
         let trail = ParticleOptions::simple(ParticleType::DragonBreath);
         let at: Vec<Vec3> = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .filter(|p| p.kind == ProjectileKind::DragonFireball)
-            .map(|p| p.core.position)
+            .projectile_positions(lp)
+            .filter(|(p, _)| p.kind == ProjectileKind::DragonFireball)
+            .map(|(_, at)| at)
             .collect();
         for p in at {
             self.client
@@ -993,16 +1437,15 @@ impl crate::game::ClientGame<'_> {
                 .add(&trail, [p.x, p.y + 0.5, p.z], [0.0; 3]);
         }
     }
-    /// `ShulkerBullet.tick` on a client: two `END_ROD` particles in its
-    /// 0.3125 box (`getRandomX(0.5)`, `getRandomY`, `getRandomZ(0.5)`).
-    pub(in crate::game::client_side) fn shulker_bullet_trails(&mut self) {
+    /// `ShulkerBullet.tick` on a client: two `END_ROD` particles in its 0.3125 box.
+    pub(in crate::game::client_side) fn shulker_bullet_trails(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let bullets: Vec<Vec3> = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .filter(|p| matches!(p.kind, ProjectileKind::ShulkerBullet { .. }))
-            .map(|p| p.core.position)
+            .projectile_positions(lp)
+            .filter(|(p, _)| matches!(p.kind, ProjectileKind::ShulkerBullet { .. }))
+            .map(|(_, at)| at)
             .collect();
         let options = ParticleOptions::simple(ParticleType::EndRod);
         for at in bullets {
@@ -1012,8 +1455,7 @@ impl crate::game::ClientGame<'_> {
             }
         }
     }
-    /// `AbstractHurtingProjectile.createParticleTrail`: one smoke puff half a
-    /// block above each position.
+    /// `AbstractHurtingProjectile.createParticleTrail`: one smoke puff half a block above each position.
     pub(in crate::game) fn smoke_trails(&mut self, at: impl IntoIterator<Item = Vec3>) {
         let smoke = ParticleOptions::simple(ParticleType::Smoke);
         for p in at {
@@ -1023,14 +1465,29 @@ impl crate::game::ClientGame<'_> {
                 .add(&smoke, [p.x, p.y + 0.5, p.z], [0.0; 3]);
         }
     }
-    /// `spawn_remote_projectile` without first removing an entity under the same id: for
-    /// `AddEntity` of an id the client does not track yet, which no list holds.
-    pub(in crate::game::client_side) fn spawn_remote_projectile_inner(
+    fn finish_projectile_placement(
         &mut self,
+        replica: ReplicaId,
+        key: EntityKey,
+        col: ReplicaColumn,
+    ) -> bool {
+        match self.client.replicas.finish_placement_for(replica, key, col) {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("Sunrise: remote projectile placement failed for {col:?}: {err}");
+                false
+            }
+        }
+    }
+    /// `recreateFromPacket` for these types on `slot`'s replica; `NotFamily` when `kind` isn't one of them.
+    pub(in crate::game::client_side) fn place_remote_projectile(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        slot: Slot,
         kind: &str,
         packet: &sunrise_protocol::packets::play::AddEntity,
         rotation: (f32, f32),
-    ) -> bool {
+    ) -> Placement {
         let id = packet.id as u32;
         let position = packet.position;
         let velocity = packet.velocity;
@@ -1039,13 +1496,33 @@ impl crate::game::ClientGame<'_> {
         let velocity = Vec3::new(velocity[0], velocity[1], velocity[2]);
         let (yaw, pitch) = rotation;
         match kind {
-            "minecraft:evoker_fangs" => self.common.insert_fangs(id, position, yaw, 0, 0),
-            "minecraft:tnt" => self.common.entities.tnts.push(
-                sunrise_gameplay_common::game::tnt_common::PrimedTnt {
+            "minecraft:evoker_fangs" => {
+                let Some((replica, key)) = self.slot_replica(
+                    lp,
+                    slot,
+                    id,
+                    vt::EVOKER_FANGS,
+                    at,
+                    [yaw, 0.0],
+                    fangs_bounds(at),
+                ) else {
+                    return Placement::Refused;
+                };
+                lp.common.lv.bodies.fangs.insert(key, Fangs::new(0, 0));
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Fangs),
+                ) {
+                    lp.common.lv.bodies.fangs.remove(key);
+                    return Placement::Refused;
+                }
+            }
+            "minecraft:tnt" => {
+                let tnt = sunrise_gameplay_common::game::tnt_common::PrimedTnt {
                     size_answer: None,
                     attachment_lifetime: Default::default(),
                     rotation: [0.0, 0.0],
-                    core: sunrise_sim::entity_core::EntityCore::new(id, at, velocity),
                     no_gravity: false,
                     previous: at,
                     fuse: 80,
@@ -1059,80 +1536,169 @@ impl crate::game::ClientGame<'_> {
                     power: 4.0,
                     used_portal: false,
                     block_state: None,
-                },
-            ),
+                };
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, vt::TNT, at, [yaw, pitch], tnt.bounds_at(at))
+                else {
+                    return Placement::Refused;
+                };
+                lp.common.lv.bodies.tnts.insert(key, tnt);
+                if !self.finish_projectile_placement(replica, key, ReplicaColumn::Body(Family::Tnt))
+                {
+                    lp.common.lv.bodies.tnts.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
+            }
             // FallingBlockEntity.recreateFromPacket: the block state is the data.
-            "minecraft:falling_block" => self.common.entities.falling.push(FallingBlock {
-                size_answer: None,
-                attachment_lifetime: Default::default(),
-                rotation: [0.0, 0.0],
-                core: sunrise_sim::entity_core::EntityCore::new(id, at, velocity),
-                state: BlockStateId(data.max(0) as u32),
-                blocks_building: true,
-                start_pos: BlockPos::default(),
-                previous: at,
-                age: 0,
-                no_gravity: false,
-                portal: Default::default(),
-                drop_item: true,
-                fall_distance: 0.0,
-                ground: Default::default(),
-                fire_ticks: 0,
-                sync_velocity: false,
-                stuck: Vec3::ZERO,
-                damage: Default::default(),
-                saved: None,
-            }),
+            "minecraft:falling_block" => {
+                let falling = FallingBlock {
+                    size_answer: None,
+                    attachment_lifetime: Default::default(),
+                    rotation: [0.0, 0.0],
+                    state: BlockStateId(data.max(0) as u32),
+                    blocks_building: true,
+                    start_pos: BlockPos::containing(at),
+                    previous: at,
+                    age: 0,
+                    no_gravity: false,
+                    portal: Default::default(),
+                    drop_item: true,
+                    fall_distance: 0.0,
+                    ground: Default::default(),
+                    fire_ticks: 0,
+                    sync_delta: Default::default(),
+                    stuck: Vec3::ZERO,
+                    damage: Default::default(),
+                    saved: None,
+                };
+                let bounds = sunrise_sim::falling_block::bounds(at);
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, vt::FALLING_BLOCK, at, [0.0; 2], bounds)
+                else {
+                    return Placement::Refused;
+                };
+                lp.common.lv.bodies.falling.insert(key, falling);
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Falling),
+                ) {
+                    lp.common.lv.bodies.falling.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
+            }
             "minecraft:trident" => {
-                let mut t = sunrise_sim::thrown_trident::ThrownTrident::remote(id, at, yaw, pitch);
-                t.core.velocity = velocity;
+                let mut t = ThrownTrident::remote(at, yaw, pitch);
                 // Projectile.getAddEntityPacket: the owner's id is the data.
                 t.owner = data as u32;
-                self.common.entities.tridents.push(t);
+                let Some((replica, key)) = self.slot_replica(
+                    lp,
+                    slot,
+                    id,
+                    vt::TRIDENT,
+                    at,
+                    [yaw, pitch],
+                    trident_bounds(at),
+                ) else {
+                    return Placement::Refused;
+                };
+                lp.common.lv.bodies.tridents.insert(key, t);
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Trident),
+                ) {
+                    lp.common.lv.bodies.tridents.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
             }
             "minecraft:firework_rocket" => {
-                self.common
-                    .entities
-                    .rockets
-                    .push(super::fireworks::Rocket::remote(id, at, velocity));
+                let rocket = Rocket::remote(at);
+                let bounds = Rocket::bounds_at(at);
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, vt::FIREWORK_ROCKET, at, [0.0; 2], bounds)
+                else {
+                    return Placement::Refused;
+                };
+                lp.common.lv.bodies.rockets.insert(key, rocket);
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Rocket),
+                ) {
+                    lp.common.lv.bodies.rockets.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
             }
-            "minecraft:splash_potion"
-            | "minecraft:lingering_potion"
-            | "minecraft:experience_bottle" => {
-                crate::game::client_side::potions::add_remote_thrown(
-                    &mut self.common.potions,
+            "minecraft:area_effect_cloud" => {
+                let uuid = sunrise_sim::lan::playerdata::uuid_ints(packet.uuid);
+                let Some((replica, key)) = self.constructing_slot_replica(
+                    lp,
+                    slot,
                     id,
-                    kind,
+                    uuid,
+                    vt::AREA_EFFECT_CLOUD,
                     at,
-                    velocity,
-                );
+                    [yaw, pitch],
+                ) else {
+                    return Placement::Refused;
+                };
+                self.client.remote_clouds.push(RemoteCloud {
+                    id,
+                    at: position,
+                    radius: 3.0,
+                    waiting: false,
+                    particle: default_cloud_particle(),
+                    random: sunrise_level::random_source::entity(),
+                });
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Cloud),
+                ) {
+                    self.client.remote_clouds.pop();
+                    return Placement::Refused;
+                }
             }
-            "minecraft:area_effect_cloud" => self.client.remote_clouds.push(RemoteCloud {
-                id,
-                at: position,
-                radius: 3.0,
-                waiting: false,
-                particle: default_cloud_particle(),
-                random: sunrise_level::random_source::entity(),
-            }),
+            // EyeOfEnder's item stays the default ender eye until its DATA_ITEM_STACK arrives.
             "minecraft:eye_of_ender" => {
-                self.common
-                    .end
-                    .add_remote_eye(id, position, [velocity.x, velocity.y, velocity.z])
+                let bounds = crate::game::client_side::end_client::eye_bounds(at);
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, vt::EYE_OF_ENDER, at, [yaw, pitch], bounds)
+                else {
+                    return Placement::Refused;
+                };
+                lp.common.lv.bodies.eyes.insert(
+                    key,
+                    EyeOfEnder {
+                        attachment_lifetime: Default::default(),
+                        target: None,
+                        life: 0,
+                        survive: false,
+                        item: ItemStack::new("minecraft:ender_eye", 1).into(),
+                    },
+                );
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::EyeOfEnder),
+                ) {
+                    lp.common.lv.bodies.eyes.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
             }
             // FishingHook.recreateFromPacket: the owner's id is the data.
-            "minecraft:fishing_bobber" => self.spawn_remote_hook(
-                id,
-                sunrise_sim::lan::playerdata::uuid_ints(packet.uuid),
-                at,
-                velocity,
-                data,
-            ),
+            "minecraft:fishing_bobber" => {
+                let uuid = sunrise_sim::lan::playerdata::uuid_ints(packet.uuid);
+                return self.place_remote_hook(lp, slot, id, uuid, at, velocity, data);
+            }
             "minecraft:end_crystal" => {
-                // EndCrystal's constructor starts `time` from the crystal's own
-                // random, so each placed crystal spins from its own phase. The id is the
-                // server's, given in the order its chunks load, so under `SUNRISE_STILL` the
-                // position alone seeds it.
+                // EndCrystal's constructor starts `time` from its own random: under `SUNRISE_STILL` the position seeds it.
                 let drawn = sunrise_sim::mobs::entity_random(id, at)
                     .next_int_bound(100_000)
                     .unwrap_or(0);
@@ -1141,42 +1707,87 @@ impl crate::game::ClientGame<'_> {
                     drawn,
                     self.common.clock.still(),
                 );
-                self.common.entities.crystals.push(
-                    sunrise_gameplay_common::game::dragon_common::Crystal::new(id, at, true, time),
-                );
+                let crystal =
+                    sunrise_gameplay_common::game::dragon_common::Crystal::new(id, at, true, time);
+                let bounds = crystal.bounds();
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, vt::END_CRYSTAL, at, [0.0; 2], bounds)
+                else {
+                    return Placement::Refused;
+                };
+                lp.common.lv.bodies.crystals.insert(key, crystal);
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Crystal),
+                ) {
+                    lp.common.lv.bodies.crystals.remove(key);
+                    return Placement::Refused;
+                }
             }
             _ => {
-                let Some(k) = projectile_kind(kind) else {
-                    return false;
+                let custom_arrow = sunrise_sim::projectiles::arrow_type(kind);
+                let Some(k) = thrown_item_kind(kind)
+                    .or_else(|| projectile_kind(kind))
+                    .or_else(|| {
+                        custom_arrow.map(|arrow| ProjectileKind::Arrow {
+                            base_damage: arrow.base_damage,
+                            critical: false,
+                            effect: None,
+                        })
+                    })
+                else {
+                    return Placement::NotFamily;
                 };
-                if k == ProjectileKind::LlamaSpit {
-                    self.client
-                        .particles
-                        .0
-                        .llama_spit_burst(position, [velocity.x, velocity.y, velocity.z]);
-                }
-                let mut p = Projectile::new(k, at, None);
-                // SpectralArrow: its own type; its pickup item says so.
-                if kind == "minecraft:spectral_arrow"
-                    && let Some(a) = p.arrow.as_mut()
-                {
-                    a.pickup_item = ItemStack::new("minecraft:spectral_arrow", 1);
-                }
-                p.core.id = id;
-                p.core.velocity = velocity;
+                let is_llama_spit = k == ProjectileKind::LlamaSpit;
+                // Projectile.getAddEntityPacket: the owner's id is the data; an arrow's own scene keeps none.
+                let arrow = matches!(
+                    k,
+                    ProjectileKind::Arrow { .. } | ProjectileKind::SpectralArrow { .. }
+                );
+                let owner = (data > 0 && !arrow).then(|| {
+                    if self.remote_player_id() == Some(data as u32) {
+                        Who::Player
+                    } else {
+                        Who::Mob(data as u32)
+                    }
+                });
+                let mut p = Projectile::new(k, at, owner);
+                p.arrow_type = custom_arrow;
                 p.yaw = yaw;
                 p.pitch = pitch;
                 if let Some(a) = p.arrow.as_mut()
                     && !p.stuck
                 {
-                    a.spawn_pos = Some(p.core.position);
-                    a.spawn_velocity = Some(p.core.velocity);
+                    a.spawn_pos = Some(at);
+                    a.spawn_velocity = Some(velocity);
                     a.spawn_rot = Some((p.pitch, p.yaw));
                 }
-                self.common.entities.projectiles.push(p);
+                let bounds = p.bounds_at(at);
+                let Some((replica, key)) =
+                    self.slot_replica(lp, slot, id, p.type_key(), at, [yaw, pitch], bounds)
+                else {
+                    return Placement::Refused;
+                };
+                lp.common.lv.bodies.projectiles.insert(key, p);
+                if !self.finish_projectile_placement(
+                    replica,
+                    key,
+                    ReplicaColumn::Body(Family::Projectile),
+                ) {
+                    lp.common.lv.bodies.projectiles.remove(key);
+                    return Placement::Refused;
+                }
+                self.set_replica_velocity(key, velocity);
+                if is_llama_spit {
+                    self.client
+                        .particles
+                        .0
+                        .llama_spit_burst(position, [velocity.x, velocity.y, velocity.z]);
+                }
             }
         }
-        true
+        Placement::Placed
     }
     pub(in crate::game::client_side) fn throwable_bubbles(
         &mut self,
@@ -1190,9 +1801,12 @@ impl crate::game::ClientGame<'_> {
         }
     }
     /// `AreaEffectCloud.clientTick` for each cloud a server tracks.
-    pub(in crate::game::client_side) fn tick_remote_clouds(&mut self) {
+    pub(in crate::game::client_side) fn tick_remote_clouds(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let level = ParticleLevel::new(
-            &self.common.world,
+            &lp.common.lv.world,
             self.common.res.facts(),
             self.common.collision,
         );
@@ -1214,12 +1828,10 @@ impl crate::game::ClientGame<'_> {
 #[cfg(test)]
 pub(in crate::game) mod tests {
     use super::*;
-    use sunrise_core::geometry::Aabb;
+    use sunrise_items::items::ItemStack;
     use sunrise_sim::mobs::Who;
-    use sunrise_sim::projectiles::ProjectileWorld;
 
-    /// A world with nothing in it: the client tick of a projectile only
-    /// needs the blocks around it.
+    /// A world with nothing in it: the client tick of a projectile only needs the blocks around it.
     struct Empty;
     impl ProjectileWorld for Empty {
         fn clip(&self, _: Vec3, _: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
@@ -1250,43 +1862,59 @@ pub(in crate::game) mod tests {
         }
     }
 
-    /// `ShulkerBullet.tick` applies the blocks' effects on the client too
-    /// (`applyEffectsFromBlocks` after its move), so a bullet in a bubble
-    /// column gets `Projectile.onInsideBubbleColumn`'s 0.06 up and its fall
-    /// reset there, between the server's updates.
+    /// `ShulkerBullet.tick` applies block effects on the client too: a bullet in a bubble column gets 0.06 up and its fall reset.
     #[test]
     fn a_client_shulker_bullet_in_a_bubble_column_is_pushed_up() {
+        let mut pos = Vec3::new(0.5, 100.1, 0.5);
+        let mut vel = Vec3::ZERO;
         let mut p = Projectile::new(
             ProjectileKind::ShulkerBullet {
                 target: Some(Who::Player),
                 dir: None,
                 steps: 0,
                 delta: [0.0; 3],
-                seed: 0,
             },
-            Vec3::new(0.5, 100.1, 0.5),
+            pos,
             None,
         );
         p.fall_distance = 5.0;
-        remote_bullet_tick(&mut p, &Column);
-        assert_eq!(p.core.velocity, Vec3::new(0.0, 0.06, 0.0));
+        remote_bullet_tick(&mut p, &mut pos, &mut vel, &Column);
+        assert_eq!(vel, Vec3::new(0.0, 0.06, 0.0));
         assert_eq!(p.fall_distance, 0.0);
         assert!(p.bubble_surfaces.is_empty());
     }
 
-    /// A thrown item, as a server's client tracks it: the spawn position and
-    /// the motion the server gave it.
-    fn thrown(kind: ProjectileKind) -> Projectile {
-        let mut p = Projectile::new(kind, Vec3::new(0.0, 100.0, 0.0), None);
-        p.core.velocity = Vec3::new(1.5, 0.0, 0.0);
-        p
+    fn tick_remote(
+        p: &mut Projectile,
+        pos: &mut Vec3,
+        vel: &mut Vec3,
+        w: &impl ProjectileWorld,
+    ) -> bool {
+        let mut random = sunrise_core::random::LegacyRandom::new(1);
+        remote_projectile_tick(p, pos, vel, w, &mut random)
     }
 
-    /// The same, under the id a server tracks it by.
-    fn tracked(kind: ProjectileKind, id: u32) -> Projectile {
-        let mut p = thrown(kind);
-        p.core.id = id;
-        p
+    /// A thrown item as a server's client tracks it: the spawn position and the motion the server gave it.
+    fn thrown(kind: ProjectileKind) -> (Projectile, Vec3, Vec3) {
+        let at = Vec3::new(0.0, 100.0, 0.0);
+        (
+            Projectile::new(kind, at, None),
+            at,
+            Vec3::new(1.5, 0.0, 0.0),
+        )
+    }
+
+    fn key(slot: u32) -> EntityKey {
+        EntityKey::from_parts(slot, 1)
+    }
+
+    /// The projectiles a server tracks, each under the key of its slot.
+    fn tracked(rows: impl IntoIterator<Item = (u32, ProjectileKind)>) -> SlotColumn<Projectile> {
+        let mut column = SlotColumn::new();
+        for (slot, kind) in rows {
+            column.insert(key(slot), thrown(kind).0);
+        }
+        column
     }
 
     #[test]
@@ -1301,135 +1929,144 @@ pub(in crate::game) mod tests {
         }
     }
 
-    /// `Entity.setOldPosAndRot`: what the renderer interpolates a projectile's
-    /// rotation from is the rotation the last tick ended with. An arrow shot
-    /// straight up at the lowest power a bow fires turns over within a few
-    /// ticks, so every tick has to carry the value of the one before it.
+    /// A thrown egg, an ender pearl and a wind charge (#1762) fly on between the server's updates, as vanilla's no-op interpolation does.
     #[test]
     fn a_thrown_item_flies_on_between_the_server_updates() {
-        // A thrown egg, an ender pearl and a wind charge (#1762): the server
-        // sends their position every 10 ticks, and the client ticks them
-        // itself in between, as vanilla's no-op interpolation handler does.
         for kind in [
             ProjectileKind::Egg,
             ProjectileKind::EnderPearl,
             ProjectileKind::WindCharge,
         ] {
-            let mut p = thrown(kind);
-            remote_projectile_tick(&mut p, &Empty);
-            assert!(
-                p.core.position.x > 1.0,
-                "the projectile did not fly on: {p:?}"
-            );
+            let (mut p, mut pos, mut vel) = thrown(kind);
+            tick_remote(&mut p, &mut pos, &mut vel, &Empty);
+            assert!(pos.x > 1.0, "the projectile did not fly on: {p:?}");
             // A second tick moves it further: it keeps flying, not a hop.
-            let first = p.core.position.x;
-            remote_projectile_tick(&mut p, &Empty);
-            assert!(p.core.position.x > first, "the projectile stopped: {p:?}");
+            let first = pos.x;
+            tick_remote(&mut p, &mut pos, &mut vel, &Empty);
+            assert!(pos.x > first, "the projectile stopped: {p:?}");
         }
     }
 
     #[test]
     fn a_thrown_item_falls_and_drags_like_a_throwable_projectile() {
-        // ThrowableProjectile.tick: gravity 0.03, then the air drag 0.99F
-        // (`getAirDrag`, a float widened to the double it scales by).
+        // ThrowableProjectile.tick: gravity 0.03, then the air drag 0.99F widened to a double.
         let drag = f64::from(0.99_f32);
-        let mut p = thrown(ProjectileKind::Egg);
-        remote_projectile_tick(&mut p, &Empty);
-        assert!((p.core.velocity.x - 1.5 * drag).abs() < 1e-9, "{p:?}");
-        assert!((p.core.velocity.y - (-0.03 * drag)).abs() < 1e-9, "{p:?}");
-        // A wind charge keeps its speed: no gravity and no drag
-        // (AbstractWindCharge: acceleration 0, inertia 1).
-        let mut p = thrown(ProjectileKind::WindCharge);
-        remote_projectile_tick(&mut p, &Empty);
-        assert!((p.core.velocity.x - 1.5).abs() < 1e-9, "{p:?}");
-        assert!((p.core.velocity.y - 0.0).abs() < 1e-9, "{p:?}");
+        let (mut p, mut pos, mut vel) = thrown(ProjectileKind::Egg);
+        tick_remote(&mut p, &mut pos, &mut vel, &Empty);
+        assert!((vel.x - 1.5 * drag).abs() < 1e-9, "{p:?}");
+        assert!((vel.y - (-0.03 * drag)).abs() < 1e-9, "{p:?}");
+        // A wind charge keeps its speed (AbstractWindCharge: acceleration 0, inertia 1).
+        let (mut p, mut pos, mut vel) = thrown(ProjectileKind::WindCharge);
+        tick_remote(&mut p, &mut pos, &mut vel, &Empty);
+        assert!((vel.x - 1.5).abs() < 1e-9, "{p:?}");
+        assert!((vel.y - 0.0).abs() < 1e-9, "{p:?}");
     }
 
     #[test]
     fn a_power_packet_gives_a_fireball_the_power_its_next_tick_uses() {
-        // ClientPacketListener.handleProjectilePowerPacket: the fireball with
-        // id 12 gets the power the server sends bundled with its motion.
-        let mut list: sunrise_sim::join_seq::JoinList<Projectile, false> =
-            [tracked(ProjectileKind::LargeFireball { power: 1 }, 12)]
-                .into_iter()
-                .collect();
-        remote_projectile_power(&mut list, 12, 0.5);
-        assert_eq!(list[0].acceleration, 0.5);
+        // ClientPacketListener.handleProjectilePowerPacket: the fireball in slot 12 gets the power the server sends.
+        let mut column = tracked([(12, ProjectileKind::LargeFireball { power: 1 })]);
+        remote_projectile_power(&mut column, key(12), 0.5);
+        assert_eq!(column.get(key(12)).unwrap().acceleration, 0.5);
         // AbstractHurtingProjectile.applyInertia: (1.5 + 0.5) * (double) 0.95f.
-        list.update(0, |p| remote_projectile_tick(p, &Empty));
-        assert_eq!(list[0].core.velocity.x, 1.899_999_976_158_142);
+        let (_, mut pos, mut vel) = thrown(ProjectileKind::LargeFireball { power: 1 });
+        tick_remote(column.get_mut(key(12)).unwrap(), &mut pos, &mut vel, &Empty);
+        assert_eq!(vel.x, 1.899_999_976_158_142);
     }
 
     #[test]
     fn a_power_packet_ignores_an_arrow_an_unknown_id_and_a_thrown_item() {
-        // Vanilla's instanceof AbstractHurtingProjectile: an arrow and a
-        // thrown egg are none, and no entity is id 99.
-        let mut list: sunrise_sim::join_seq::JoinList<Projectile, false> = [
-            tracked(
+        // Vanilla's instanceof AbstractHurtingProjectile: an arrow and a thrown egg are none, and nothing is in slot 99.
+        let mut column = tracked([
+            (
+                3,
                 ProjectileKind::Arrow {
                     base_damage: 2.0,
                     critical: false,
                     effect: None,
                 },
-                3,
             ),
-            tracked(ProjectileKind::Egg, 4),
-            tracked(ProjectileKind::LargeFireball { power: 1 }, 12),
-        ]
-        .into_iter()
-        .collect();
-        remote_projectile_power(&mut list, 3, 0.5);
-        remote_projectile_power(&mut list, 4, 0.5);
-        remote_projectile_power(&mut list, 99, 0.5);
+            (4, ProjectileKind::Egg),
+            (12, ProjectileKind::LargeFireball { power: 1 }),
+        ]);
+        remote_projectile_power(&mut column, key(3), 0.5);
+        remote_projectile_power(&mut column, key(4), 0.5);
+        remote_projectile_power(&mut column, key(99), 0.5);
         assert_eq!(
-            list.iter().map(|p| p.acceleration).collect::<Vec<_>>(),
+            column
+                .iter()
+                .map(|(_, p)| p.acceleration)
+                .collect::<Vec<_>>(),
             [0.1; 3]
         );
     }
 
     #[test]
     fn a_guest_draws_a_fireball_as_the_item_the_server_sends() {
-        // `ClientPacketListener.handleSetEntityData` of
-        // Fireball.DATA_ITEM_STACK: the item `Fireball.getItem` returns, which
-        // is the fire charge the default was until the server says otherwise.
-        let mut list: sunrise_sim::join_seq::JoinList<Projectile, false> = [
-            tracked(ProjectileKind::LargeFireball { power: 1 }, 12),
-            tracked(ProjectileKind::SmallFireball, 13),
-            tracked(ProjectileKind::Snowball, 14),
-        ]
-        .into_iter()
-        .collect();
-        remote_projectile_item(&mut list, 12, ItemStack::new("minecraft:diamond", 4));
+        // handleSetEntityData of Fireball.DATA_ITEM_STACK: the fire charge it defaults to until the server says otherwise.
+        let mut column = tracked([
+            (12, ProjectileKind::LargeFireball { power: 1 }),
+            (13, ProjectileKind::SmallFireball),
+            (14, ProjectileKind::Snowball),
+        ]);
+        remote_projectile_item(&mut column, key(12), ItemStack::new("minecraft:diamond", 4));
         assert_eq!(
-            list[0].item.as_ref().map(|i| (&*i.item, i.count)),
+            column
+                .get(key(12))
+                .unwrap()
+                .item
+                .as_ref()
+                .map(|i| (&*i.item, i.count)),
             Some(("minecraft:diamond", 1)),
             "one of it, as `setItem` keeps"
         );
-        // The default fire charge goes back when the server sends an empty
-        // stack, and a snowball is no `Fireball`: it has no item to set.
-        remote_projectile_item(&mut list, 13, ItemStack::new("minecraft:air", 1));
+        // The default fire charge goes back when the server sends an empty stack.
+        remote_projectile_item(&mut column, key(13), ItemStack::new("minecraft:air", 1));
         assert_eq!(
-            list[1].item.as_ref().map(|i| (&*i.item, i.count)),
+            column
+                .get(key(13))
+                .unwrap()
+                .item
+                .as_ref()
+                .map(|i| (&*i.item, i.count)),
             Some(("minecraft:fire_charge", 1))
         );
-        remote_projectile_item(&mut list, 14, ItemStack::new("minecraft:diamond", 1));
-        assert_eq!(list[2].item, None);
+        // A snowball is no `Fireball`, but a `ThrowableItemProjectile` with its own item (#6916).
+        remote_projectile_item(&mut column, key(14), ItemStack::new("minecraft:diamond", 4));
+        assert_eq!(column.get(key(14)).unwrap().item, None);
+        assert_eq!(
+            column.get(key(14)).unwrap().drawn_item(),
+            Some(ItemStack::new("minecraft:diamond", 1))
+        );
+        remote_projectile_item(&mut column, key(14), ItemStack::new("minecraft:air", 0));
+        assert_eq!(column.get(key(14)).unwrap().drawn_item(), None);
+        assert_eq!(column.get(key(14)).unwrap().item_sprite(), None);
+        remote_projectile_item(
+            &mut column,
+            key(14),
+            ItemStack::new("minecraft:snowball", 1),
+        );
+        assert_eq!(column.get(key(14)).unwrap().drawn_item(), None);
+        assert_eq!(
+            column.get(key(14)).unwrap().item_sprite(),
+            Some("item/snowball")
+        );
     }
 }
 
-/// The visit of one entity told alone: a passenger counts before its Pre (`tickPassenger`), a
-/// root once `pre` let it through (`tickNonPassenger`).
+/// The visit of one entity told alone: a passenger counts before its Pre, a root once `pre` let it through.
 #[cfg(feature = "client")]
 pub(in crate::game::client_side) fn told_visit(
     game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
     id: u32,
-    pre: impl FnOnce(&mut crate::game::ClientGame<'_>) -> bool,
+    pre: impl FnOnce(&mut crate::game::ClientGame<'_>, &mut crate::game::ClientTurn) -> bool,
 ) {
     let passenger = game.client_passenger(id);
     if passenger {
         game.count_client_tick(id);
     }
-    if pre(game) && !passenger {
+    if pre(game, lp) && !passenger {
         game.count_client_tick(id);
     }
 }
@@ -1440,44 +2077,28 @@ use sunrise_gameplay_common::game::fireworks::FireworksGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_ticks::NativeTicksGameExt1 as _;
 
+use sunrise_gameplay_common::game::remote::RemoteStatusGameExt1 as _;
+
 #[cfg(feature = "client")]
 #[cfg(test)]
 pub(in crate::game) mod nested_spawn_tests {
     use super::*;
-    use std::cell::Cell;
-    const ID: u32 = 1_900_000_001;
-    const AT: Vec3 = Vec3::new(3.5, 80.0, 3.5);
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(in crate::game) enum Point {
-        Falling,
-        Projectile,
-        Trident,
-        RemoteRocket,
-        OwnRocket,
-    }
-    type Spawn = fn(&mut crate::game::ClientGame<'_>, u32);
-    thread_local! { static PENDING: Cell<Option<(Point, Spawn)>> = const { Cell::new(None) }; }
-    pub(super) fn after_lift(game: &mut crate::game::ClientGame<'_>, point: Point) {
-        if let Some((expected, spawn)) = PENDING.get()
-            && point == expected
-        {
-            PENDING.set(None);
-            spawn(game, ID);
-        }
-    }
-    fn with_spawn(point: Point, spawn: Spawn, action: impl FnOnce()) {
-        assert!(PENDING.replace(Some((point, spawn))).is_none());
-        action();
-        assert!(PENDING.take().is_none(), "requested lift was not exercised");
-    }
-    fn spawn(game: &mut crate::game::ClientGame<'_>, kind: &str, data: i32, id: u32) {
+
+    fn spawn(
+        game: &mut crate::game::ClientGame<'_>,
+        lp: &mut crate::game::ClientTurn,
+        kind: &str,
+        data: i32,
+        id: u32,
+    ) {
         assert!(game.spawn_remote_projectile(
+            lp,
             kind,
             &sunrise_protocol::packets::play::AddEntity {
                 id: id as i32,
                 uuid: u128::from(id),
                 kind: 0,
-                position: [AT.x, AT.y, AT.z],
+                position: [3.5, 80.0, 3.5],
                 velocity: [1.0, 0.0, 0.0],
                 pitch: 0,
                 yaw: 0,
@@ -1487,291 +2108,57 @@ pub(in crate::game) mod nested_spawn_tests {
             (0.0, 0.0),
         ));
     }
-    fn falling(game: &mut crate::game::ClientGame<'_>, id: u32) {
+    fn falling(game: &mut crate::game::ClientGame<'_>, lp: &mut crate::game::ClientTurn, id: u32) {
         let sand = game
             .pack
             .assets
             .registry
             .default_state("minecraft:sand")
             .unwrap();
-        spawn(game, "minecraft:falling_block", sand.0 as i32, id);
+        spawn(game, lp, "minecraft:falling_block", sand.0 as i32, id);
     }
     #[test]
     #[ignore = "daily"]
     fn client_falling_block_keeps_collision_bounce_through_drag() {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            use std::sync::Arc;
-            let slime = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:slime_block")
-                .unwrap();
-            game.common
-                .world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            game.world.set(4, 63, 4, slime).unwrap();
-            falling(game, 48);
-            game.entities.falling.update(0, |f| {
-                f.core.position = Vec3::new(4.5, 64.25, 4.5);
-                f.core.velocity = Vec3::new(0.0, -0.96, 0.0);
-            });
-            game.tick_remote_projectiles(|_, p| p);
-            let f = &game.entities.falling[0];
-            assert_eq!(f.core.position.y.to_bits(), 64.0_f64.to_bits());
-            assert_eq!(
-                f.core.velocity.y.to_bits(),
-                0.7878808308504466_f64.to_bits()
-            );
-            assert!(f.ground.on_ground);
-        });
-    }
-    fn projectile(game: &mut crate::game::ClientGame<'_>, id: u32) {
-        spawn(game, "minecraft:shulker_bullet", 0, id);
-    }
-    fn trident(game: &mut crate::game::ClientGame<'_>, id: u32) {
-        spawn(game, "minecraft:trident", 0, id);
-    }
-    fn rocket(game: &mut crate::game::ClientGame<'_>, id: u32) {
-        spawn(game, "minecraft:firework_rocket", 0, id);
-    }
-    fn own_rocket(game: &mut crate::game::ClientGame<'_>, id: u32) {
-        rocket(game, id);
-        let me = game.client.remote.as_ref().unwrap().entity_id as u32;
-        game.entities.rockets.for_each_mut(|r| {
-            if r.core.id == id {
-                r.attached_to = Some(me);
-            }
-        });
-    }
-    fn identities(
-        game: &mut crate::game::ClientGame<'_>,
-        point: Point,
-        remove: bool,
-    ) -> Vec<(u32, sunrise_sim::join_seq::JoinSeq)> {
-        macro_rules! rows {
-            ($list:expr) => {{
-                if remove {
-                    let _ = $list.remove(1);
+            game.with_here(|game, lp| {
+                use std::sync::Arc;
+                let slime = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:slime_block")
+                    .unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                lp.common.lv.world.set(4, 63, 4, slime).unwrap();
+                falling(game, lp, 48);
+                let key = game.client.replicas.key_by_wire_i32(48).unwrap();
+                {
+                    let mut edit = game.client.replica_store.edit();
+                    let _ = edit.set_position(ClientOccupant(key), Vec3::new(4.5, 64.25, 4.5));
+                    let (mut actor, _) = edit.turn_view(key).unwrap();
+                    actor.set_velocity(Vec3::new(0.0, -0.96, 0.0));
                 }
-                $list.iter().map(|e| (e.core.id, e.core.join)).collect()
-            }};
-        }
-        match point {
-            Point::Falling => rows!(game.entities.falling),
-            Point::Projectile => rows!(game.entities.projectiles),
-            Point::Trident => rows!(game.entities.tridents),
-            Point::RemoteRocket | Point::OwnRocket => rows!(game.entities.rockets),
-        }
-    }
-    struct Case {
-        point: Point,
-        spawn: Spawn,
-        position: fn(&crate::game::ClientGame<'_>) -> Vec3,
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn remote_lift_restores_each_nested_spawn_without_ticking_it_early() {
-        crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.common.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-            );
-            game.block_ticks
-                .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
-                .unwrap();
-            for case in [
-                Case {
-                    point: Point::Falling,
-                    spawn: falling,
-                    position: |g| {
-                        g.entities
-                            .falling
-                            .iter()
-                            .find(|e| e.core.id == ID)
-                            .unwrap()
-                            .core
-                            .position
-                    },
-                },
-                Case {
-                    point: Point::Projectile,
-                    spawn: projectile,
-                    position: |g| {
-                        g.entities
-                            .projectiles
-                            .iter()
-                            .find(|e| e.core.id == ID)
-                            .unwrap()
-                            .core
-                            .position
-                    },
-                },
-                Case {
-                    point: Point::Trident,
-                    spawn: trident,
-                    position: |g| {
-                        g.entities
-                            .tridents
-                            .iter()
-                            .find(|e| e.core.id == ID)
-                            .unwrap()
-                            .core
-                            .position
-                    },
-                },
-                Case {
-                    point: Point::RemoteRocket,
-                    spawn: rocket,
-                    position: |g| {
-                        g.entities
-                            .rockets
-                            .iter()
-                            .find(|e| e.core.id == ID)
-                            .unwrap()
-                            .core
-                            .position
-                    },
-                },
-            ] {
-                game.clear_remote_projectiles();
-                for id in [71, 72, 73] {
-                    (case.spawn)(game, id);
-                }
-                let mut expected = identities(game, case.point, true);
-                with_spawn(case.point, case.spawn, || {
-                    game.tick_remote_projectiles(|_, at| at)
-                });
-                assert_eq!(
-                    (case.position)(game),
-                    AT,
-                    "{:?} ticked during its spawn pass",
-                    case.point
-                );
-                let actual = identities(game, case.point, false);
-                expected.push(*actual.iter().find(|e| e.0 == ID).unwrap());
-                assert_eq!(
-                    actual, expected,
-                    "{:?} whole-list identity/order",
-                    case.point
-                );
-                game.tick_remote_projectiles(|_, at| at);
+                game.tick_remote_projectiles(lp, |_, p| p);
+                let view = game.client.replica_store.view();
+                let base = view.base(key).unwrap();
+                assert_eq!(base.position().y.to_bits(), 64.0_f64.to_bits());
+                assert_eq!(base.velocity.y.to_bits(), 0.7878808308504466_f64.to_bits());
                 assert!(
-                    (case.position)(game).x > AT.x,
-                    "{:?} missed the next pass",
-                    case.point
+                    lp.common
+                        .lv
+                        .bodies
+                        .falling
+                        .get(key)
+                        .unwrap()
+                        .ground
+                        .on_ground
                 );
-            }
-        });
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn own_rocket_lift_keeps_a_new_attachment_until_the_next_pass() {
-        crate::game::native_entity_refs::tests::with_client_game(|game| {
-            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(client, "NestedRocket").unwrap();
-            game.client.remote.as_mut().unwrap().entity_id = 99;
-            game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-                game.motion,
-                Vec3::new(20.0, 80.0, 20.0),
-            ));
-            game.common.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-            );
-            game.block_ticks
-                .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
-                .unwrap();
-            for id in [7, 8, 9] {
-                own_rocket(game, id);
-            }
-            let mut expected = identities(game, Point::OwnRocket, true);
-            with_spawn(Point::OwnRocket, own_rocket, || game.tick_own_rockets());
-            assert_eq!(
-                game.entities
-                    .rockets
-                    .iter()
-                    .find(|r| r.core.id == ID)
-                    .unwrap()
-                    .core
-                    .position,
-                AT
-            );
-            let actual = identities(game, Point::OwnRocket, false);
-            expected.push(*actual.iter().find(|e| e.0 == ID).unwrap());
-            assert_eq!(actual, expected);
-            game.tick_own_rockets();
-            assert_ne!(
-                game.entities
-                    .rockets
-                    .iter()
-                    .find(|r| r.core.id == ID)
-                    .unwrap()
-                    .core
-                    .position,
-                AT
-            );
-        });
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn remote_projectiles_told_restores_fifo_and_tracks_write_stamps() {
-        use sunrise_sim::join_seq::residency::{Change, Kind};
-        crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.clear_remote_projectiles();
-            game.client_reset_entity_residency();
-            projectile(game, 71);
-            trident(game, 72);
-            let journal = game.common.resident_entities.table.borrow().producer();
-            let mut events = Vec::new();
-            journal.drain_into(&mut events);
-            events.clear();
-            let mut read_only = None;
-            let mut trident_write = None;
-            game.with_lifted_remote_projectiles(
-                |_, _| {},
-                |game, projectiles, tridents| {
-                    let (projectiles, tridents, first) =
-                        game.remote_projectiles_told(projectiles, tridents, |g| {
-                            let _ = (
-                                g.common.entities.projectiles.len(),
-                                g.common.entities.tridents.len(),
-                            );
-                        });
-                    read_only = Some(first);
-                    let (projectiles, tridents, second) =
-                        game.remote_projectiles_told(projectiles, tridents, |g| {
-                            g.common.entities.tridents.for_each_mut(|_| {});
-                        });
-                    trident_write = Some(second);
-                    (projectiles, tridents)
-                },
-            );
-            assert_eq!(read_only, Some((false, false)));
-            assert_eq!(trident_write, Some((false, true)));
-            journal.drain_into(&mut events);
-            let markers: Vec<_> = events
-                .into_iter()
-                .map(|event| (event.owner.kind, event.change))
-                .collect();
-            assert_eq!(
-                markers,
-                [
-                    (Kind::Projectile, Change::Lifted),
-                    (Kind::Trident, Change::Lifted),
-                    (Kind::Projectile, Change::Restored),
-                    (Kind::Trident, Change::Restored),
-                    (Kind::Projectile, Change::Lifted),
-                    (Kind::Trident, Change::Lifted),
-                    (Kind::Projectile, Change::Restored),
-                    (Kind::Trident, Change::Restored),
-                    (Kind::Projectile, Change::Lifted),
-                    (Kind::Trident, Change::Lifted),
-                    (Kind::Projectile, Change::Restored),
-                    (Kind::Trident, Change::Restored),
-                ]
-            );
+            })
         });
     }
 }
@@ -1785,21 +2172,21 @@ mod firework_attach_high_bit_tests {
     const ME: u32 = 0x8000_0002;
     const ROCKET: u32 = 7;
 
-    fn set_attachment(game: &mut crate::game::ClientGame<'_>, value: i32) {
+    fn set_attachment(
+        game: &mut crate::game::ClientGame<'_>,
+        lp: &mut crate::game::ClientTurn,
+        value: i32,
+    ) {
         game.remote_projectile_data(
+            lp,
             ROCKET as i32,
             &[(9, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(value))],
         );
     }
 
-    fn attached(game: &crate::game::ClientGame<'_>) -> Option<u32> {
-        game.common
-            .entities
-            .rockets
-            .iter()
-            .find(|rocket| rocket.core.id == ROCKET)
-            .unwrap()
-            .attached_to
+    fn attached(game: &crate::game::ClientGame<'_>, lp: &crate::game::ClientTurn) -> Option<u32> {
+        let key = game.client.replicas.key_by_wire_i32(ROCKET as i32).unwrap();
+        lp.common.lv.bodies.rockets.get(key).unwrap().attached_to
     }
 
     /// `handleSetEntityData`'s `DATA_ATTACHED_TO_TARGET` (the stored id plus one, 0 for
@@ -1812,30 +2199,39 @@ mod firework_attach_high_bit_tests {
         // the target tree (and `--exact` runs) needs it explicitly, as `install` is idempotent.
         mod_platform::__private::test_platform::install();
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(client, "HighBitRocket").unwrap();
-            game.client.remote.as_mut().unwrap().entity_id = ME as i32;
-            game.common.entities.rockets.push(
-                sunrise_gameplay_common::game::fireworks::Rocket::remote(
+            game.with_here(|game, lp| {
+                let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, client, "HighBitRocket").unwrap();
+                game.client.remote.as_mut().unwrap().entity_id = ME as i32;
+                let rocket = sunrise_gameplay_common::game::fireworks::Rocket::remote(Vec3::ZERO);
+                let key = game.admit_object_replica(
+                    lp,
                     ROCKET,
+                    mod_api::__private::entity_types::FIREWORK_ROCKET,
                     Vec3::ZERO,
-                    Vec3::ZERO,
-                ),
-            );
+                    [0.0; 2],
+                    sunrise_gameplay_common::game::fireworks::Rocket::bounds_at(Vec3::ZERO),
+                );
+                lp.common.lv.bodies.rockets.insert(key, rocket);
+                game.client
+                    .replicas
+                    .finish_placement(key, ReplicaColumn::Body(Family::Rocket))
+                    .unwrap();
 
-            set_attachment(game, 0);
-            assert_eq!(attached(game), None, "0 clears the attachment");
+                set_attachment(game, lp, 0);
+                assert_eq!(attached(game, lp), None, "0 clears the attachment");
 
-            set_attachment(game, i32::MIN);
-            assert_eq!(attached(game), Some(0x7fff_ffff));
+                set_attachment(game, lp, i32::MIN);
+                assert_eq!(attached(game, lp), Some(0x7fff_ffff));
 
-            set_attachment(game, ME.wrapping_add(1) as i32);
-            assert_eq!(attached(game), Some(ME));
-            assert_eq!(
-                attached(game),
-                Some(game.client.remote.as_ref().unwrap().entity_id as u32),
-                "the rocket attached to 0x8000_0002 is the local player's"
-            );
+                set_attachment(game, lp, ME.wrapping_add(1) as i32);
+                assert_eq!(attached(game, lp), Some(ME));
+                assert_eq!(
+                    attached(game, lp),
+                    Some(game.client.remote.as_ref().unwrap().entity_id as u32),
+                    "the rocket attached to 0x8000_0002 is the local player's"
+                );
+            })
         });
     }
 }
@@ -1922,6 +2318,7 @@ mod tnt_block_state_sync_tests {
             root,
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
             |game| {
+                game.with_here(|game, lp| {
                 use std::time::{Duration, Instant};
                 use sunrise_client_lib::{multiplayer::Screen, title::Mode};
                 use sunrise_protocol::{
@@ -1929,9 +2326,9 @@ mod tnt_block_state_sync_tests {
                     packets::{Empty, configuration as cfg, play::Serverbound as S},
                 };
 
-                let connect = |game: &mut ClientGame<'_>| {
+                let connect = |game: &mut ClientGame<'_>, lp: &mut crate::game::ClientTurn| {
                     let mut server = Connection::local(
-                        crate::game::client_side::native_client_session::tests::logged_client(game),
+                        crate::game::client_side::native_client_session::tests::logged_client(game, lp),
                     );
                     server
                         .reader
@@ -1939,6 +2336,7 @@ mod tnt_block_state_sync_tests {
                         .unwrap();
                     crate::game::client_side::native_client_session::tests::finish_login(
                         game,
+                        lp,
                         &mut server,
                     );
                     server
@@ -1947,13 +2345,13 @@ mod tnt_block_state_sync_tests {
                         .unwrap();
                     server
                 };
-                let sync_ping = |game: &mut ClientGame<'_>, server: &mut Connection, ping: i32| {
+                let sync_ping = |game: &mut ClientGame<'_>, lp: &mut crate::game::ClientTurn, server: &mut Connection, ping: i32| {
                     server
                         .send(&C::Ping(cfg::Ping { id: ping }).encode())
                         .unwrap();
                     let deadline = Instant::now() + Duration::from_secs(5);
                     while Instant::now() < deadline {
-                        game.poll_remote().unwrap();
+                        game.poll_remote(lp).unwrap();
                         while let Ok((id, body)) = server.recv() {
                             if matches!(S::decode(id, &body), Ok(S::Pong(p)) if p.id == ping) {
                                 return;
@@ -1965,12 +2363,13 @@ mod tnt_block_state_sync_tests {
                 };
                 let assert_decoder_disconnect =
                     |game: &mut ClientGame<'_>,
+                     lp: &mut crate::game::ClientTurn,
                      server: &mut Connection,
                      forbidden_pong: Option<i32>| {
                         let mut saw_forbidden_pong = false;
                         let deadline = Instant::now() + Duration::from_secs(5);
                         while game.client.remote.is_some() && Instant::now() < deadline {
-                            game.poll_remote().unwrap();
+                            game.poll_remote(lp).unwrap();
                             while let Ok((id, body)) = server.recv() {
                                 if let Some(ping) = forbidden_pong
                                     && matches!(S::decode(id, &body), Ok(S::Pong(p)) if p.id == ping)
@@ -2007,7 +2406,7 @@ mod tnt_block_state_sync_tests {
                         );
                     };
 
-                let mut server = connect(game);
+                let mut server = connect(game, lp);
                 let tnt_kind = game
                     .client
                     .remote
@@ -2035,7 +2434,7 @@ mod tnt_block_state_sync_tests {
                         .encode(),
                     )
                     .unwrap();
-                sync_ping(game, &mut server, 1);
+                sync_ping(game, lp, &mut server, 1);
 
                 let registry = game.common.pack.assets.registry;
                 let default_tnt = registry.default_state("minecraft:tnt").unwrap();
@@ -2051,19 +2450,21 @@ mod tnt_block_state_sync_tests {
                 assert_ne!(unstable_tnt, default_tnt);
 
                 fn tnt<'a>(
-                    game: &'a ClientGame<'_>,
+                    game: &ClientGame<'_>,
+                    lp: &'a crate::game::ClientTurn,
                     id: i32,
                 ) -> &'a sunrise_gameplay_common::game::tnt_common::PrimedTnt {
-                    game.common
-                        .entities
+                    let key = game.client.replicas.key_by_wire_i32(id).unwrap();
+                    lp.common
+                        .lv
+                        .bodies
                         .tnts
-                        .iter()
-                        .find(|t| t.core.id == id as u32)
+                        .get(key)
                         .expect("client replica primed TNT")
                 }
-                assert_eq!(tnt(game, id).block_state, None);
+                assert_eq!(tnt(game, lp, id).block_state, None);
                 assert_eq!(
-                    tnt(game, id).block_state_nbt(registry),
+                    tnt(game, lp, id).block_state_nbt(registry),
                     Tag::String("minecraft:tnt".into())
                 );
 
@@ -2079,11 +2480,11 @@ mod tnt_block_state_sync_tests {
                         .encode(),
                     )
                     .unwrap();
-                sync_ping(game, &mut server, 2);
-                assert_eq!(tnt(game, id).fuse, 35);
-                assert_eq!(tnt(game, id).block_state, Some(stone));
+                sync_ping(game, lp, &mut server, 2);
+                assert_eq!(tnt(game, lp, id).fuse, 35);
+                assert_eq!(tnt(game, lp, id).block_state, Some(stone));
                 assert_eq!(
-                    tnt(game, id).block_state_nbt(registry),
+                    tnt(game, lp, id).block_state_nbt(registry),
                     Tag::String("minecraft:stone".into())
                 );
 
@@ -2101,8 +2502,8 @@ mod tnt_block_state_sync_tests {
                         .encode(),
                     )
                     .unwrap();
-                sync_ping(game, &mut server, 3);
-                assert_eq!(tnt(game, id).block_state, Some(unstable_tnt));
+                sync_ping(game, lp, &mut server, 3);
+                assert_eq!(tnt(game, lp, id).block_state, Some(unstable_tnt));
 
                 // Air (`0`) is an explicit non-default block state, distinct from `minecraft:tnt`.
                 server
@@ -2114,10 +2515,10 @@ mod tnt_block_state_sync_tests {
                         .encode(),
                     )
                     .unwrap();
-                sync_ping(game, &mut server, 4);
-                assert_eq!(tnt(game, id).block_state, Some(air));
+                sync_ping(game, lp, &mut server, 4);
+                assert_eq!(tnt(game, lp, id).block_state, Some(air));
                 assert_eq!(
-                    tnt(game, id).block_state_nbt(registry),
+                    tnt(game, lp, id).block_state_nbt(registry),
                     Tag::String("minecraft:air".into())
                 );
 
@@ -2135,10 +2536,10 @@ mod tnt_block_state_sync_tests {
                         .encode(),
                     )
                     .unwrap();
-                sync_ping(game, &mut server, 5);
-                assert_eq!(tnt(game, id).block_state, None);
+                sync_ping(game, lp, &mut server, 5);
+                assert_eq!(tnt(game, lp, id).block_state, None);
                 assert_eq!(
-                    tnt(game, id).block_state_nbt(registry),
+                    tnt(game, lp, id).block_state_nbt(registry),
                     Tag::String("minecraft:tnt".into())
                 );
 
@@ -2175,7 +2576,7 @@ mod tnt_block_state_sync_tests {
                         sea_level: 63,
                     },
                 ));
-                game.route_viewed_levels(&open_viewed).unwrap();
+                game.route_viewed_levels(lp, &open_viewed).unwrap();
                 let mut valid_viewed_run = sunrise_protocol::viewed_levels::Run::new(
                     viewed_level,
                     &C::AddEntity(play::AddEntity {
@@ -2201,7 +2602,7 @@ mod tnt_block_state_sync_tests {
                         .encode(),
                     )
                     .unwrap();
-                game.route_viewed_levels(&viewed_payload(&valid_viewed_run.finish()))
+                game.route_viewed_levels(lp, &viewed_payload(&valid_viewed_run.finish()))
                     .unwrap();
                 assert_eq!(
                     game.client
@@ -2228,7 +2629,7 @@ mod tnt_block_state_sync_tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    game.route_viewed_levels(&viewed_payload(&bad_viewed_run.finish())),
+                    game.route_viewed_levels(lp, &viewed_payload(&bad_viewed_run.finish())),
                     Err(
                         crate::game::client_side::viewed_worlds::routing::RouteError::Codec(
                             sunrise_protocol::viewed_levels::ViewedLevelsError::MalformedPacket(
@@ -2274,12 +2675,12 @@ mod tnt_block_state_sync_tests {
                     server.writer.frame_into(&contents, &mut wire);
                 }
                 server.writer.write_raw(&wire).unwrap();
-                assert_decoder_disconnect(game, &mut server, Some(99));
+                assert_decoder_disconnect(game, lp, &mut server, Some(99));
 
                 // Invalid BLOCK_STATE ids addressed to an absent entity also fail wire decoding
                 // before entity lookup.
                 for invalid in [-5_i32, out_of_range] {
-                    let mut server = connect(game);
+                    let mut server = connect(game, lp);
                     server
                         .send(
                             &C::SetEntityData(play::SetEntityData {
@@ -2289,8 +2690,225 @@ mod tnt_block_state_sync_tests {
                             .encode(),
                         )
                         .unwrap();
-                    assert_decoder_disconnect(game, &mut server, None);
+                    assert_decoder_disconnect(game, lp, &mut server, None);
                 }
+            })
+            },
+        );
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod mod_thrown_replica_tests {
+    use super::*;
+    use sunrise_protocol::{entity_data::serializer, packets::play};
+    use sunrise_sim::store::entity_store::FamilyBody;
+
+    const ID: i32 = 612;
+
+    /// A mod thrown projectile is admitted once with its projectile body, takes its item slot, and leaves no body behind.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_thrown_projectile_keeps_its_projectile_body_from_add_entity_to_removal() {
+        if crate::game::native_entity_refs::tests::run_fresh_cases(
+            concat!(
+                module_path!(),
+                "::a_mod_thrown_projectile_keeps_its_projectile_body_from_add_entity_to_removal"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            "SUNRISE_MOD_THROWN_REPLICA_CHILD",
+            &["bolt"],
+        ) {
+            return;
+        }
+        mod_platform::__private::test_platform::install();
+        mod_api::__private::resolve_entity_types(
+            vt::VANILLA_NAMES.iter().copied().chain(["ruby:bolt"]),
+            |_| None,
+        )
+        .unwrap();
+        assert!(sunrise_sim::projectiles::register_thrown_types([(
+            "ruby:bolt".into(),
+            "minecraft:snowball".into(),
+            0.0,
+        )]));
+        sunrise_sim::projectiles::bind_thrown_type_keys(
+            mod_api::__private::resolved_entity_type_key,
+        )
+        .unwrap();
+        let bolt = mod_api::__private::resolved_entity_type_key("ruby:bolt").unwrap();
+        assert!(kind_spec(bolt).is_none());
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.with_here(|game, lp| {
+                let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, client, "ModThrown").unwrap();
+                game.client.remote.as_mut().unwrap().logged_in = true;
+
+                let packet = play::AddEntity {
+                    id: ID,
+                    uuid: 0x6120,
+                    kind: 0,
+                    position: [2.5, 64.0, 2.5],
+                    velocity: [0.0; 3],
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: 0,
+                };
+                game.add_entity_of_kind(lp, packet, "ruby:bolt");
+                let key = game
+                    .client
+                    .replicas
+                    .key_by_wire_i32(ID)
+                    .expect("the bolt's replica");
+                assert_eq!(game.client.replica_store.base(key).unwrap().kind, bolt);
+                assert!(matches!(
+                    game.client.replica_store.body(key),
+                    Some(FamilyBody::Projectile(_))
+                ));
+                assert!(lp.common.lv.bodies.projectiles.contains(key));
+
+                let admitted = game
+                    .client
+                    .replicas
+                    .mint_by_wire(EntityId::from_wire(ID).unwrap())
+                    .unwrap()
+                    .serial;
+                assert_eq!(
+                    admitted.next(),
+                    Some(game.client.replica_serials.mint()),
+                    "AddEntity admitted the replica more than once"
+                );
+
+                game.apply_set_entity_data_packet(
+                    lp,
+                    play::SetEntityData {
+                        id: ID,
+                        values: vec![(8, serializer::ITEM_STACK, Value::Item(None))],
+                    },
+                )
+                .expect("a mod thrown projectile has the item slot");
+
+                game.apply_remove_entities_packet(lp, play::RemoveEntities { ids: vec![ID] });
+                assert!(game.client.replicas.key_by_wire_i32(ID).is_none());
+                assert!(!lp.common.lv.bodies.projectiles.contains(key));
+            });
+        });
+    }
+    /// A content arrow is placed on the client as the arrow it is: the mod's own type on its replica and its body, with its item and damage.
+    #[test]
+    #[ignore = "daily"]
+    fn a_content_arrow_is_placed_as_its_own_type_with_its_damage() {
+        if crate::game::native_entity_refs::tests::run_fresh_cases(
+            concat!(
+                module_path!(),
+                "::a_content_arrow_is_placed_as_its_own_type_with_its_damage"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            "SUNRISE_MOD_ARROW_REPLICA_CHILD",
+            &["dart"],
+        ) {
+            return;
+        }
+        mod_platform::__private::test_platform::install();
+        let mod_home = tempfile::tempdir().unwrap();
+        let mod_root = mod_home.path().join("ruby");
+        std::fs::create_dir_all(mod_root.join("data/ruby/sunrise/item")).unwrap();
+        std::fs::create_dir_all(mod_root.join("data/ruby/sunrise/entity_type")).unwrap();
+        std::fs::write(
+            mod_root.join("sunrise-mod.toml"),
+            "id = \"ruby\"\nname = \"Ruby\"\nversion = \"1.0.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mod_root.join("data/ruby/sunrise/item/shaft.json"),
+            r#"{"template":"minecraft:stick"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mod_root.join("data/ruby/sunrise/entity_type/dart.json"),
+            r#"{"template":"minecraft:arrow","item":"ruby:shaft","base_damage":3.5}"#,
+        )
+        .unwrap();
+        let mut sources = sunrise_gameplay_common::game::mods::ModsState {
+            dev: vec![mod_root],
+            ..Default::default()
+        };
+        sources.select(mod_home.path(), &Default::default());
+        let base = crate::game::native_entity_refs::tests::fixture_root();
+        let root = sunrise_gameplay_common::game::mods::content_root(&base, &sources).unwrap();
+        assert!(sunrise_sim::lan::track::templates().contains(&("ruby:dart", "minecraft:arrow")));
+        assert!(sunrise_sim::projectiles::is_declared_arrow_id("ruby:dart"));
+        crate::game::native_entity_refs::tests::with_game_role_client(
+            root.prepared().to_owned(),
+            sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
+            |game| {
+                let dart = mod_api::__private::resolved_entity_type_key("ruby:dart").unwrap();
+                game.with_here(|game, lp| {
+                    let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                    game.connect_local(lp, client, "ModArrow").unwrap();
+                    game.client.remote.as_mut().unwrap().logged_in = true;
+
+                    let packet = play::AddEntity {
+                        id: ID,
+                        uuid: 0x6121,
+                        kind: 0,
+                        position: [2.5, 64.0, 2.5],
+                        velocity: [0.0; 3],
+                        pitch: 0,
+                        yaw: 0,
+                        head_yaw: 0,
+                        data: 0,
+                    };
+                    game.add_entity_of_kind(lp, packet, "ruby:dart");
+                    let key = game
+                        .client
+                        .replicas
+                        .key_by_wire_i32(ID)
+                        .expect("the dart's replica");
+                    assert_eq!(game.client.replica_store.base(key).unwrap().kind, dart);
+                    assert!(matches!(
+                        game.client.replica_store.body(key),
+                        Some(FamilyBody::Arrow(_))
+                    ));
+                    let arrow = lp.common.lv.bodies.projectiles.get(key).unwrap();
+                    assert!(arrow.is_arrow());
+                    assert_eq!((arrow.entity_type(), arrow.type_key()), ("ruby:dart", dart));
+                    assert!(matches!(
+                        arrow.kind,
+                        ProjectileKind::Arrow {
+                            base_damage: 3.5,
+                            ..
+                        }
+                    ));
+                    assert_eq!(
+                        arrow.arrow_texture(),
+                        sunrise_sim::projectiles::ArrowTexture::Custom(
+                            "ruby:entity/projectiles/dart"
+                        )
+                    );
+                    assert!(
+                        !game
+                            .client
+                            .gui
+                            .atlas
+                            .sprites
+                            .contains_key("ruby:entity/projectiles/dart")
+                    );
+                    let missing =
+                        game.client.gui.atlas.sprites[sunrise_client::hud::MISSING_SPRITE];
+                    assert_eq!(
+                        crate::game::client_side::creatures_client::resolve_arrow_sprite(
+                            &game.client.gui.atlas,
+                            arrow.arrow_texture(),
+                        ),
+                        Some(missing)
+                    );
+                });
             },
         );
     }

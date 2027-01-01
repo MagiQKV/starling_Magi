@@ -1,0 +1,3 @@
+# The fluid camera overlays' atlas fallback witness (#5433): three GUI atlas builds at 4096, over two seconds.
+# Rows: PACKAGE TEST TARGET daily slow, sorted.
+sunrise-client-render hud::tests::atlas::fluid_overlays_that_overflow_the_atlas_together_are_left_out lib daily slow

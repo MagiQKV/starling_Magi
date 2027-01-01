@@ -113,7 +113,7 @@ impl Default for ExplosionBlockParticle {
 #[non_exhaustive]
 #[derive(sunrise_mod_api_macros::Wire)]
 pub enum ExplodeError {
-    /// A client, a parked level or a stale handle, or a `source` that is stale,
+    /// A client or a stale handle, or a `source` that is stale,
     /// names no entity or is in another level.
     Unavailable,
     /// The centre, the radius or the knockback multiplier is not finite.
@@ -129,6 +129,8 @@ pub enum ExplodeError {
     InvalidParticle,
     /// The sound is not a valid namespaced sound event key.
     UnknownSound,
+    /// An open transaction holds state the blast could touch; nothing exploded.
+    Unsettled,
 }
 
 impl crate::NoBackend for ExplodeError {

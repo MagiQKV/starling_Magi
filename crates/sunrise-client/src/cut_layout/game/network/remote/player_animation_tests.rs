@@ -33,26 +33,38 @@ fn remote_player_use_animation_dispatches_once() {
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         sunrise_client_gameplay::game::native_entity_refs::tests::with_client_game(|game| {
-            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(client, "animation-client").unwrap();
-            let remote = game.client.remote.as_mut().unwrap();
-            remote.entity_id = 42;
-            remote.level_players.insert(66, 789);
-            let kind = remote.player_type.as_ref().unwrap().clone();
-            let mut mob =
-                sunrise_sim::mobs::Mob::new(66, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
-            mob.extra.using_item = 1;
-            mob.extra.set_slot_stack(
-                sunrise_items::equipment::MAINHAND,
-                Some(sunrise_items::items::ItemStack::new("minecraft:bow", 1)),
-            );
-            game.entities.mobs.push(mob);
-            game.tick_remote_entities(false);
-            assert_eq!(
-                game.entities.mobs[0].extra.use_animation,
-                mod_api::UseAnimation::Drink
-            );
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            game.with_here(|game, lp| {
+                let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, client, "animation-client").unwrap();
+                let remote = game.client.remote.as_mut().unwrap();
+                remote.entity_id = 42;
+                remote.level_players.insert(66, 789);
+                let kind = remote.player_type.as_ref().unwrap().clone();
+                let mut mob = sunrise_sim::mobs::Mob::new(kind.clone(), 0.0);
+                mob.extra.using_item = 1;
+                mob.extra.set_slot_stack(
+                    sunrise_items::equipment::MAINHAND,
+                    Some(sunrise_items::items::ItemStack::new("minecraft:bow", 1)),
+                );
+                let at = sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5);
+                let bounds = mob.bounds_at(at);
+                let mob_key =
+                    game.admit_object_replica(lp, 43, kind.type_key, at, [0.0, 0.0], bounds);
+                lp.common.lv.bodies.mobs.insert(mob_key, mob);
+                game.tick_remote_entities(lp, false);
+                assert_eq!(
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get(mob_key)
+                        .unwrap()
+                        .extra
+                        .use_animation,
+                    mod_api::UseAnimation::Drink
+                );
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+            });
         });
     });
 }

@@ -53,11 +53,14 @@ impl<'a> ArmorWorld for Environment<'a> {
         let source = attack.player_source(&self.source.definition().name, self.causing);
         let mut ctx = attack.enchantment_context(source, "minecraft:player");
         ctx.this_motion = Some(self.victim_motion);
+        let Ok(level_random) = self.level.random() else {
+            return Ok(value);
+        };
         Ok(weapon.enchantments.modify_entity_value(
             &weapon.stack.all_enchantments(),
             "minecraft:armor_effectiveness",
             &ctx,
-            self.level.random(),
+            level_random,
             self.random,
             value,
         ))
@@ -114,7 +117,7 @@ impl ServerDamageEnvironment<Attributes> for Environment<'_> {
     #[inline]
     fn damage_protection(&mut self, _: ()) -> io::Result<f32> {
         let Some(items) = self.level.tags() else {
-            return Ok(self.status.protection(&self.source.definition().name));
+            return Err(io::Error::other("no item tags to read protection from"));
         };
         let attack = self.level.attack();
         let source = attack.player_source(&self.source.definition().name, self.causing);
@@ -128,11 +131,14 @@ impl ServerDamageEnvironment<Attributes> for Environment<'_> {
             .zip(sunrise_items::equipment::SLOT_NAMES)
         {
             let Some(stack) = stack else { continue };
+            let Ok(level_random) = self.level.random() else {
+                break;
+            };
             protection = items.enchantments.equipment_protection(
                 stack,
                 slot,
                 &ctx,
-                self.level.random(),
+                level_random,
                 self.random,
                 protection,
             );
@@ -346,10 +352,13 @@ impl ImmunityWorld for Environment<'_> {
             .level
             .attack()
             .enchantment_context(source, "minecraft:player");
+        let Ok(level_random) = self.level.random() else {
+            return Ok(false);
+        };
         Ok(items.enchantments.is_damage_immune(
             items.enchantments.damage_immunities(equipment),
             &context,
-            self.level.random(),
+            level_random,
         ))
     }
     #[inline]
@@ -527,7 +536,8 @@ impl HurtWorld for Environment<'_> {
     }
     #[inline]
     fn mark_hurt(&mut self, _: &mut State) -> io::Result<()> {
-        *self.sync_velocity = true;
+        self.sync
+            .insert(crate::store::entity_store::SyncBits::VELOCITY);
         Ok(())
     }
     /// The caller applies it: these sources carry no entity or position.

@@ -13,12 +13,13 @@ impl crate::game::ServerGame<'_> {
     /// pressing the key, a menu click).
     pub(in crate::game) fn native_player_swap_hands(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         name: &str,
         to_main_hand: &mut Option<ItemStack>,
         to_off_hand: &mut Option<ItemStack>,
         cancel: &mut bool,
     ) {
-        self.fire_player_swap_hands(player, name, to_main_hand, to_off_hand, cancel);
+        self.fire_player_swap_hands(lp, player, name, to_main_hand, to_off_hand, cancel);
     }
 }

@@ -1,0 +1,2 @@
+# A mod's registered loot condition and function types reach the server's loot loaders and drive a block table's drops.
+sunrise-gameplay game::server_side::spill::loot_context_tests::mod_loot_types::a_mods_loot_condition_and_function_types_load_and_drive_block_drops lib daily child-process

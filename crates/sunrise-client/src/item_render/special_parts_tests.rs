@@ -259,7 +259,14 @@ impl ItemDrawEnv for PanEnv {
                 context
                     .owner
                     .and_then(|owner| owner.entity_id)
-                    .map(|id| mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), id)),
+                    .and_then(mod_api::EntityId::new)
+                    .map(|id| {
+                        mod_api::EntityRef::new(
+                            mod_api::WorldEpoch::new(1),
+                            id,
+                            mod_api::Incarnation::ENTITY,
+                        )
+                    }),
             ),
         })
     }
@@ -1641,9 +1648,9 @@ fn special_model_extract_argument_receives_context_and_optional_holder() {
     let recorded = seen.lock().unwrap().clone();
     assert_eq!(recorded.len(), 3);
     assert_eq!(recorded[0].0, ItemDisplayContext::ThirdPersonRightHand);
-    assert_eq!(recorded[0].1.map(EntityRef::id), Some(77));
+    assert_eq!(recorded[0].1.map(|e| e.id().get()), Some(77));
     assert_eq!(recorded[1].0, ItemDisplayContext::Fixed);
-    assert_eq!(recorded[1].1.map(EntityRef::id), Some(88));
+    assert_eq!(recorded[1].1.map(|e| e.id().get()), Some(88));
     assert_eq!(recorded[2].0, ItemDisplayContext::Gui);
     assert_eq!(recorded[2].1, None);
 }

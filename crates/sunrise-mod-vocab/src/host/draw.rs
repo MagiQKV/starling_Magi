@@ -152,6 +152,8 @@ pub trait DrawContext {
     /// the order drawn. Draw it from a client screen callback such as
     /// one installed with [`crate::MenuScreen::with_draw`].
     ///
+    /// `scene.lines` and `scene.boxes` draw in scene coordinates (depth-tested against blocks/entities/particles, or over the scene with `always_on_top`), clipped to `rect`.
+    ///
     /// The scene may live too: entities standing in it (`scene.entities`, the
     /// descriptions [`entity`](Self::entity) takes, prepared and drawn by the same
     /// path, sorted with the blocks) and particles (the blocks' own animate ticks,
@@ -666,8 +668,12 @@ pub trait BlockEntityDrawContext {
     /// children. A mob's model is built in the model's own frame (+y down,
     /// its front towards -z, its feet 24 texels down): in `render_living_pre`,
     /// `draw.scale([1.0, -1.0, -1.0])` then `draw.translate([0.0, -1.501,
-    /// 0.0])` first, as `LivingEntityRenderer` does. False for an unknown
-    /// sprite. API @API:model_layers@.
+    /// 0.0])` first, as `LivingEntityRenderer` does. Each face shades by its
+    /// polygon's `normal` turned by the pose (`ModelPart::compile`,
+    /// `PoseStack.Pose::transformNormal`), not by its winding: a pose that has only
+    /// seen rigid turns or uniform scales keeps the normal's length, whereas any
+    /// nonuniform scale marks the normal pose untrusted and normalizes even if later
+    /// scales cancel. False for an unknown sprite. API @API:model_layers@.
     fn model_part(&mut self, part: &ModelPart, sprite: &str, tint: u32) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_model_part")
     }
@@ -731,6 +737,67 @@ pub trait BlockEntityDrawContext {
     fn block_entity(&mut self, entity: &SceneBlockEntity) -> Result<(), BlockEntityDrawRefusal> {
         unimplemented!("BlockEntityDrawContext::block_entity")
     }
+    /// Draws living entity `entity` through its type's renderer under `draw`'s current pose, as
+    /// vanilla's `SpawnerRenderer.submitEntityInSpawner` submits the spawner's display entity
+    /// through `EntityRenderDispatcher` after its own transforms: a mob shown inside a block, in
+    /// a jar or a cage, carried in a player's arms.
+    /// The entity's feet are at the pose's origin and it faces `+z`, a block to a block unless
+    /// the pose scales it. It is lit by [`Self::light`], the fixed light setting
+    /// ([`Self::set_light`]; [`Self::level_light`] and [`Self::unlit`] do not cover it), at
+    /// the frame's [`Self::partial`] tick, with no overlay (`OverlayTexture.NO_OVERLAY`): no red
+    /// for a hurt or dying entity and no white flash for a swelling creeper, while its death turn
+    /// and swell still pose it.
+    ///
+    /// - [`GuiEntity::Kind`] makes the entity as [`DrawContext::entity`] does: never added to a
+    ///   level, loaded from `data`, and kept by `kind` and `data` for reuse. Up to 256 are kept
+    ///   on the render thread; one not drawn for 5 seconds of real time (the clock runs while
+    ///   the game is paused or its ticks are frozen) is dropped at the next sweep, at most 5
+    ///   seconds later; when a 257th would be kept, all are dropped and made again as they are
+    ///   drawn; and all are dropped when the client's level unloads.
+    /// - [`GuiEntity::Existing`] draws a copy of a client-level entity as it is this frame (its
+    ///   equipment, its walk, its hurt, death and swell, with no overlay), with its position and
+    ///   rotations taken as zero, as the spawner's display entity and a carried entity are.
+    ///
+    /// It is drawn as in the world, by a mod's `register_entity_renderers` renderer for its type
+    /// in place of its model, else its vanilla model and layers (the blocks it wears, holds or
+    /// carries too), then the `register_entity_layers` layers. Its name tag, score text, leash,
+    /// shadow and flames are not drawn, and no `render_living_pre` or `render_living_post` hook
+    /// is called for it. What it draws joins this draw's, by this draw's room in the frame's
+    /// entity batch: a renderer's and a layer's quads are refused as they submit once it is
+    /// full, and the vanilla model, built whole, is trimmed to it. In a first-person hand
+    /// ([`HandDrawContext`]) the hand's rules hold, so a renderer's or layer's
+    /// [`Self::textured_quad`] returns false there. With no room left at the call, it returns
+    /// `Ok` and draws nothing before anything is looked up, so no refusal below is reported.
+    /// Drawn inside a glowing entity's draw, it is not outlined with it: it takes its own
+    /// outline colour, none, as `LivingEntityRenderer.submit` submits each model with its own
+    /// render state's `outlineColor` (which `EntityRenderDispatcher.submit` passes on).
+    ///
+    /// The ender dragon draws through its own renderer, as `EnderDragonRenderer.submit` does: with
+    /// `yRot` 0, so its head points to `-z` (its model faces the other way from a living one's),
+    /// its body under this light (dissolving while it dies), its eyes (`RenderTypes.eyes`) and,
+    /// while it dies, its death rays (`RenderTypes.dragonRays`) in the frame's additive pass, and
+    /// an `Existing` dragon's healing beam to its nearest crystal. `data` may give its
+    /// `DragonPhase` (sitting or flying neck) and `DragonDeathTime` (dying, at that tick, taken as
+    /// at most 200, the tick at which the server's `EnderDragon.tickDeath` removes the dragon); an
+    /// `Existing` dragon is drawn as it is this frame, at its own death time, past 200 too while
+    /// the client waits for its removal. A block entity draw that draws a dragon is not kept
+    /// ([`Self::keep`]); with no room in the batch for its body and its eyes and rays twice (in
+    /// the entities until the frame moves them, and in the additive pass) the dragon is left
+    /// out whole, before any of it is made. Room an earlier renderer or layer of the same draw
+    /// reserved for a dragon's additive quads is not given to a later one. Only the world frame
+    /// has the additive pass: in a first-person hand, a screen or a screen's scene the dragon is
+    /// refused with [`GuiEntityError::Unavailable`] rather than drawn with the wrong blending.
+    ///
+    /// Returns [`GuiEntityError::UnknownType`] for a type that is unknown or not living,
+    /// [`GuiEntityError::BadData`] for `data` naming another type or not loading as this one,
+    /// [`GuiEntityError::NoEntity`] for a stale or non-living handle (a dragon's part too),
+    /// [`GuiEntityError::Unavailable`] for the dragon where no additive pass follows, and
+    /// [`GuiEntityError::Nested`] for an entity of a type (by id) already being drawn by this
+    /// call on this thread: one its renderer or a layer asks for, directly or through other
+    /// entities' draws. Entities of other types nest freely, so there is at most one level per
+    /// living type below the first entity, whatever data a mod makes. A refused call draws
+    /// nothing. A client's call: nothing is made or drawn unless a mod calls it.
+    fn entity(&mut self, entity: &GuiEntity) -> Result<(), GuiEntityError>;
 }
 /// What a [`BlockScreenEffectRenderer`](crate::BlockScreenEffectRenderer) draws with: quads in
 /// camera space, in blocks, with `+x` right, `+y` up and the camera at the origin looking down `-z`. It is the

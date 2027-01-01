@@ -46,12 +46,10 @@ pub struct Delivery {
     pub incoming: Incoming,
 }
 mod transport;
+use crate::fast_hash::FxHashMap;
 use mod_api::__private::game::{PayloadReceiver, Payloads, installed_payloads};
 use mod_api::{PayloadDirection, PayloadId, PayloadProtocol, PayloadSendError};
-use std::{
-    collections::HashMap,
-    sync::{Arc, OnceLock},
-};
+use std::sync::{Arc, OnceLock};
 use sunrise_protocol::{
     packets::custom_payload::{PayloadCodecs, PayloadFlow, PayloadProtocol as CodecProtocol},
     payload_negotiation::{self as negotiation, Flow, Manifest, Phase, RegistrationPhase},
@@ -86,17 +84,18 @@ pub struct Local {
     pub manifest: Manifest,
     pub codecs: PayloadCodecs,
     registry: Option<Arc<Payloads>>,
-    declarations: [HashMap<String, Flow>; 2],
+    declarations: [FxHashMap<String, Flow>; 2], // LOOKUP
     /// Raw play channels (server side only), frozen at capture: each id's
     /// receiving mods in load order, empty for a send-only declaration.
-    raw: HashMap<String, Vec<PayloadReceiver>>,
+    raw: FxHashMap<String, Vec<PayloadReceiver>>, // LOOKUP
     // Shared by a server installation's connections: abandoned epochs must not
     // accumulate uncharged tables while the main executor is stalled.
     /// The `Droppable` channels, with their drop counters; empty when no mod declared one.
-    droppable: HashMap<String, Arc<mod_api::__private::game::DropCounters>>,
+    droppable: FxHashMap<String, Arc<mod_api::__private::game::DropCounters>>, // LOOKUP
     budgets: droppable::Budgets,
     /// Server side: each bound player's connection, for a group send from a network thread.
-    roster: std::sync::RwLock<HashMap<mod_api::PlayerRef, std::sync::Weak<connection::Connection>>>,
+    roster:
+        std::sync::RwLock<FxHashMap<mod_api::PlayerRef, std::sync::Weak<connection::Connection>>>, // LOOKUP
     snapshot_budget: Option<(
         sunrise_mod_runtime::byte_channel::Sender<()>,
         sunrise_mod_runtime::byte_channel::Receiver<()>,
@@ -116,6 +115,7 @@ impl Local {
                 .map_err(|errors| errors.join("; "))?;
         }
         let mut manifest = Manifest::builder();
+        // ORDER-FREE: registry method, not the LOOKUP field
         for declaration in registry.iter().flat_map(|registry| registry.declarations()) {
             if sunrise_protocol::packets::custom_payload::is_reserved_channel(&declaration.id.0) {
                 return Err(format!(
@@ -145,13 +145,13 @@ impl Local {
         }
         engine::register(&mut manifest).map_err(|error| error.to_string())?;
         let manifest = manifest.finish().map_err(|error| error.to_string())?;
-        // Raw channels are a server's plugin-channel policy: a client sends none.
-        let raw: HashMap<_, _> = match (side, &registry) {
+        // LOOKUP: raw channels are a server's plugin-channel policy; a client sends none.
+        let raw: FxHashMap<_, _> = match (side, &registry) {
             (Side::Server, Some(registry)) => registry
                 .raw_channels()
                 .map(|id| (id.to_owned(), registry.raw_receivers(id)))
                 .collect(),
-            _ => HashMap::new(),
+            _ => FxHashMap::default(),
         };
         let mut local = Self::new(manifest, registry);
         local.raw = raw;
@@ -189,7 +189,7 @@ impl Local {
                 PayloadFlow::ToServer,
             ),
         ];
-        let mut declarations = [HashMap::new(), HashMap::new()];
+        let mut declarations = [FxHashMap::default(), FxHashMap::default()]; // LOOKUP
         for entry in manifest.entries() {
             let protocol = match entry.phase() {
                 Phase::Configuration => CodecProtocol::Configuration,
@@ -217,8 +217,8 @@ impl Local {
             codecs: PayloadCodecs::from_channels(channels),
             registry,
             declarations,
-            raw: HashMap::new(),
-            droppable: HashMap::new(),
+            raw: FxHashMap::default(),
+            droppable: FxHashMap::default(),
             budgets: droppable::Budgets {
                 clientbound: droppable::CLIENTBOUND_BUDGET,
                 serverbound: droppable::SERVERBOUND_BUDGET,
@@ -316,6 +316,7 @@ impl Local {
     }
     /// Whether a channel belongs to this transport, including wrong-phase declarations.
     pub fn owns(&self, id: &str) -> bool {
+        // ORDER-FREE: any() boolean
         id == negotiation::CHANNEL || self.declarations.iter().any(|phase| phase.contains_key(id))
     }
     /// Freeze sole-owner callbacks once, outside packet dispatch.
@@ -333,7 +334,7 @@ impl Local {
         side: Side,
         connection_type: mod_api::ConnectionType,
     ) -> Result<Peer, String> {
-        let mut phases = [HashMap::new(), HashMap::new()];
+        let mut phases = [FxHashMap::default(), FxHashMap::default()]; // LOOKUP
         for entry in accepted {
             let receives = entry.flow() == Flow::Bidirectional
                 || matches!(
@@ -380,7 +381,7 @@ pub struct Peer {
     pub local: Arc<Local>,
     side: Side,
     connection_type: mod_api::ConnectionType,
-    phases: [HashMap<String, Option<PayloadReceiver>>; 2],
+    phases: [FxHashMap<String, Option<PayloadReceiver>>; 2], // LOOKUP
     // Declared last so owned table storage is released before its credits.
     credit: Option<(
         connection::IngressLease,
@@ -397,6 +398,7 @@ impl Peer {
         // erasure/tombstones. Reuse the audited conservative fresh table model.
         // Callback objects and Local are shared installation state, not owned here.
         let mut bytes = std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>();
+        // ORDER-FREE: byte sum
         for map in &self.phases {
             bytes = bytes.saturating_add(sunrise_protocol::retained::fresh_hash_table_bytes::<(
                 String,

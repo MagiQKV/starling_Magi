@@ -1,0 +1,2 @@
+# A block-model select without any select in the catalog asks no mod and queues no section (#8281); loads a Game in a child process.
+sunrise-client-gameplay game::client_side::native_block_model_properties::tests::refresh_with_no_select_queues_nothing lib daily child-process

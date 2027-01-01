@@ -8,6 +8,7 @@ use sunrise_gameplay_common::game::mods::ModsReload;
 impl ServerGame<'_> {
     pub(in crate::game) fn begin_condition_reload(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &sunrise_gameplay_common::game::function_pack_stack::PackStack,
         resources: &std::path::Path,
     ) -> Result<
@@ -25,18 +26,19 @@ impl ServerGame<'_> {
                 ),
             );
         }
-        self.prepare_server_reload(stack)
+        self.prepare_server_reload(lp, stack)
     }
 
     pub fn prepare_pack_condition_reload(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &sunrise_gameplay_common::game::function_pack_stack::PackStack,
     ) -> Result<
         crate::game::server_side::server_reload::PreparedServerReload,
         mod_api::__private::reload::ReloadStageError,
     > {
         self.common.mods.load_condition_candidate = None;
-        self.begin_condition_reload(stack, &self.common.options.resources.clone())
+        self.begin_condition_reload(lp, stack, &self.common.options.resources.clone())
     }
 
     pub(in crate::game) fn server_set_audio_loop_context(
@@ -48,12 +50,16 @@ impl ServerGame<'_> {
 
     pub(in crate::game) fn server_retire_disabled_instance_groups(
         &self,
-        _effective: &std::collections::BTreeSet<String>,
+        _effective: &std::collections::BTreeSet<String>, // LOOKUP
     ) {
     }
 
     /// The server's side of a live switch: the data packs reload from the new root.
-    pub(in crate::game) fn apply_mods_reload(&mut self, reload: ModsReload) {
+    pub(in crate::game) fn apply_mods_reload(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        reload: ModsReload,
+    ) {
         let at = std::time::Instant::now();
         self.common.options.resources = reload.root;
         self.common.pack.data_source = reload.data_source;
@@ -64,10 +70,11 @@ impl ServerGame<'_> {
         self.common.mods.selected = reload.selected;
         self.common.mods.refused = reload.refused;
         self.common.mods.data_switched = true;
-        if self.server.world_root.as_os_str().is_empty() {
+        if self.server.session.0.root().is_err() {
             return;
         }
-        if let Err(error) = self.reload_datapacks(true, &self.common.level.enabled_features.clone())
+        if let Err(error) =
+            self.reload_datapacks(lp, true, &self.common.level.enabled_features.clone())
         {
             log::warn!(
                 "Sunrise: content mods data reload failed: {}",
@@ -84,35 +91,50 @@ impl ServerGame<'_> {
 
 #[cfg(any(test, feature = "test-support"))]
 impl crate::game::ServerGame<'_> {
-    pub fn test_save_root(&self) -> std::path::PathBuf {
-        self.server.save.0.root.clone()
+    pub fn test_save_root(&self, lp: &crate::game::server_side::ServerTurn) -> std::path::PathBuf {
+        lp.lv.save.0.root.clone()
     }
 
     pub fn test_acquire_session_lock(&mut self, root: &std::path::Path) {
-        self.server.session_lock.0 = Some(sunrise_sim::save::SessionLock::acquire(root).unwrap());
+        self.server
+            .session
+            .0
+            .set_lock(sunrise_sim::save::SessionLock::acquire(root).unwrap());
     }
 
     pub fn test_clear_session_lock(&mut self) {
-        self.server.session_lock.0 = None;
+        self.server.session.0.clear_lock();
     }
 
     pub fn test_set_world_recipes(&mut self, recipes: sunrise_sim::crafting::Recipes) {
         self.server.world_tables.0.as_mut().unwrap().recipes = recipes;
     }
 
-    pub fn test_update_tickets(&mut self, sources: Option<sunrise_sim::ticket_levels::Sources>) {
-        self.server.chunk_ticking.tickets.update(sources);
+    pub fn test_update_tickets(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        sources: Option<sunrise_sim::ticket_levels::Sources>,
+    ) {
+        lp.lv.chunk_ticking.tickets.update(sources);
     }
 
-    pub fn test_block_ticking(&self, cx: i32, cz: i32) -> bool {
-        self.server
-            .chunk_ticking
-            .tickets
-            .levels()
-            .block_ticking(cx, cz)
+    pub fn test_block_ticking(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        cx: i32,
+        cz: i32,
+    ) -> bool {
+        lp.lv.chunk_ticking.tickets.levels().block_ticking(cx, cz)
     }
 
-    pub fn test_last_other_id(&self) -> u32 {
-        self.server.others.0.last().unwrap().id
+    pub fn test_last_other_id(&self, lp: &crate::game::server_side::ServerTurn) -> u32 {
+        lp.common
+            .lv
+            .bodies
+            .others
+            .iter()
+            .last()
+            .map(|(_, other)| other.id)
+            .unwrap()
     }
 }

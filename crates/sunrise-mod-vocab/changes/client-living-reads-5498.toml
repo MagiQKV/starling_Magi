@@ -1,0 +1,2 @@
+ids = ["behaviour:client_living_reads"]
+why = "Client mods can resolve tracked living entities and read the client's health, effective attributes, effects, age, and equipment. LivingRef::alive and LivingRef::is_tamed now also answer on the client using its replica state (#5498)."

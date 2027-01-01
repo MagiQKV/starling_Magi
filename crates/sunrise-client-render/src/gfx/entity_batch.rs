@@ -336,6 +336,15 @@ pub const OIT_ENTITY: u32 = 1 << 24;
 /// so classic upload sorting never mixes quads across feature or render-type boundaries.
 /// Stripped when writing `EntityBatch::combined`.
 pub const TRANSLUCENT_DRAW_FLIP: u32 = 1 << 25;
+/// A bit of `Vertex::layer`, above `TRANSLUCENT_DRAW_FLIP`: the quad belongs to the frame's
+/// additive pass (an entity's `RenderTypes.eyes` and `dragonRays`, which `EnderDragonRenderer`
+/// submits beside its body) though a draw submitted it with the entities. A draw's vertices are
+/// one list, placed and turned after it submits, so the world frame's entity pass moves the
+/// tagged quads to the additive stream and clears the bit before any batch reads them. Draws
+/// that reach no such pass (a hand, a screen, a scene, the first-person body the shadow pass
+/// alone draws) are refused the dragon and tag none; a glowing entity's outline copy leaves
+/// them out, as `RenderTypes.eyes` sets no outline.
+pub const ADDITIVE_PASS: u32 = 1 << 26;
 /// `RenderPipelines.DRAGON_RAYS`: untextured colour, additive with depth writes.
 pub const DRAGON_RAYS_OVERLAY: u32 = 37;
 /// `RenderPipelines.ENTITY_CUTOUT_DISSOLVE` (the dying dragon): a pixel is dropped where the

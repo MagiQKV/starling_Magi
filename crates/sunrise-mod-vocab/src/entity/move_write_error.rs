@@ -306,7 +306,11 @@ fn movement_writes_dispatch_to_active_side_and_report_unavailable_without_backen
         }
     }
 
-    let entity = EntityRef::new(WorldEpoch::new(1), 7);
+    let entity = EntityRef::new(
+        WorldEpoch::new(1),
+        crate::EntityId::new(7).unwrap(),
+        crate::Incarnation::ENTITY,
+    );
     let stub = &mut Stub {
         pos: [0.0; 3],
         vel: [0.0; 3],

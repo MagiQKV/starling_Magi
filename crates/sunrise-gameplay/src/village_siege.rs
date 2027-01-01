@@ -1,12 +1,15 @@
 //! `VillageSiege`: one night in ten, zombies spawn near a village a player stands in.
 use crate::custom_spawner::{CustomSpawnerLevel, section, sections_to_village};
+use mod_api::EntityId;
 use std::collections::HashSet;
-use sunrise_core::{geometry::Vec3, random::RandomSource};
+use sunrise_core::{geometry::Vec3, mth, random::RandomSource};
 use sunrise_game_data::gamerules::vanilla::{SPAWN_MOBS, SPAWN_MONSTERS};
 use sunrise_sim::mobs::raider;
 
 /// What `VillageSiege` calls on `ServerLevel` besides the custom spawner services.
 pub trait SiegeLevel: CustomSpawnerLevel {
+    /// `Level.getDayTime`: the level's clock total.
+    fn day_time(&self) -> i64;
     /// `ServerLevel.getSkyDarken`.
     fn sky_darken(&self) -> i32;
     /// `Heightmap.Types.WORLD_SURFACE` at a column.
@@ -53,9 +56,10 @@ impl VillageSiege {
             return;
         }
         // ClockTimeMarkers.ROLL_VILLAGE_SIEGE: tick 18000 of the 24000 tick day.
+        let day_time = l.day_time();
         let world = l.parts().world;
-        if world.day_time.rem_euclid(24000) == 18000 {
-            self.tonight = world.random.next_int_bound(10).unwrap_or(1) == 0;
+        if day_time.rem_euclid(24000) == 18000 {
+            self.tonight = world.random.get_mut().next_int_bound(10).unwrap_or(1) == 0;
         }
         if !self.tonight {
             return;
@@ -95,11 +99,11 @@ impl VillageSiege {
                 continue;
             }
             for _ in 0..10 {
-                let angle = l.parts().world.random.next_float() * std::f32::consts::TAU;
+                let angle = l.parts().world.random.get_mut().next_float() * std::f32::consts::TAU;
                 let spot = [
-                    center[0] + (angle.cos() * 32.0).floor() as i32,
+                    center[0] + mth::floor_f32(mth::cos(f64::from(angle)) * 32.0),
                     center[1],
-                    center[2] + (angle.sin() * 32.0).floor() as i32,
+                    center[2] + mth::floor_f32(mth::sin(f64::from(angle)) * 32.0),
                 ];
                 if let Some(attempted_pos) = Self::find_siege_spawn_pos(l, &centers, spot) {
                     if l.village_siege_cancelled(player.uuid, attempted_pos) {
@@ -127,11 +131,18 @@ impl VillageSiege {
             return;
         };
         let parts = l.parts();
-        let yaw = parts.world.random.next_float() * 360.0;
-        if let Some(m) = parts.mobs.iter_mut().find(|m| m.core.id == id) {
-            (m.yaw, m.previous_yaw, m.body_yaw, m.previous_body_yaw) = (yaw, yaw, yaw, yaw);
-            (m.head_yaw, m.previous_head_yaw) = (yaw, yaw);
+        let yaw = parts.world.random.get_mut().next_float() * 360.0;
+        if let Some(key) = EntityId::new(id)
+            .and_then(|eid| parts.store.by_id(eid))
+            .and_then(|o| o.entity_key())
+            && let Some(m) = parts.mobs.get_mut(key)
+        {
+            (m.body_yaw, m.head_yaw) = (yaw, yaw);
+            let mut old = m.server_old();
+            (old.yaw, old.body_yaw, old.head_yaw) = (yaw, yaw, yaw);
+            m.set_server_old(old);
         }
+        l.set_event_mob_yaw(id, yaw);
     }
 
     /// `VillageSiege.findRandomSpawnPos`: ten tries within 8 blocks of the
@@ -143,8 +154,8 @@ impl VillageSiege {
     ) -> Option<[f64; 3]> {
         for _ in 0..10 {
             let world = &mut *l.parts().world;
-            let x = spot[0] + world.random.next_int_bound(16).unwrap_or(0) - 8;
-            let z = spot[2] + world.random.next_int_bound(16).unwrap_or(0) - 8;
+            let x = spot[0] + world.random.get_mut().next_int_bound(16).unwrap_or(0) - 8;
+            let z = spot[2] + world.random.get_mut().next_int_bound(16).unwrap_or(0) - 8;
             if !world.chunks.contains_key(&(x >> 4, z >> 4)) {
                 continue;
             }
@@ -160,21 +171,29 @@ impl VillageSiege {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::custom_spawner::{SpawnerParts, SpawnerPlayer};
+    use crate::custom_spawner::{CreatedMob, SpawnerParts, SpawnerPlayer};
     use std::sync::Arc;
+    use sunrise_core::LevelKey;
     use sunrise_core::random::{LegacyRandom, LevelRandom};
     use sunrise_game_data::gamerules::RuleIndex;
     use sunrise_items::blocks::BlockFacts;
     use sunrise_level::{chunk::Chunk, world::World};
     use sunrise_sim::{
-        join_seq::JoinList,
         mobs::{Mob, Species, spawn_rules},
+        store::{
+            column::SlotColumn,
+            entity_store::EntityStore,
+            level_lifetime::{LevelInstance, LevelLifetime},
+            occupant::ServerOccupant,
+        },
     };
     use sunrise_world::registry::BlockStateId;
 
     struct Fake {
         world: World,
-        mobs: JoinList<Mob>,
+        day_time: i64,
+        store: EntityStore<ServerOccupant>,
+        mobs: SlotColumn<Mob>,
         facts: BlockFacts,
         spawned: usize,
         checks: usize,
@@ -190,11 +209,15 @@ mod tests {
                         .insert((cx, cz), Arc::new(Chunk::empty(cx, cz)));
                 }
             }
-            world.day_time = day_time;
-            world.random = LevelRandom::for_level(LegacyRandom::new(seed));
+            *world.random.get_mut() = LevelRandom::for_level(LegacyRandom::new(seed));
             Self {
                 world,
-                mobs: JoinList::default(),
+                day_time,
+                store: EntityStore::new(LevelLifetime {
+                    key: LevelKey::from_interned_id("minecraft:overworld"),
+                    instance: LevelInstance::FIRST,
+                }),
+                mobs: SlotColumn::default(),
                 facts: BlockFacts {
                     states: vec![],
                     air: BlockStateId(0),
@@ -211,6 +234,7 @@ mod tests {
         fn parts(&mut self) -> SpawnerParts<'_> {
             SpawnerParts {
                 world: &mut self.world,
+                store: &self.store,
                 mobs: &mut self.mobs,
                 facts: &self.facts,
             }
@@ -237,16 +261,17 @@ mod tests {
         fn is_spawn_position_ok(&self, _: &str, _: Species, _: [i32; 3]) -> bool {
             true
         }
-        fn spawn_mob(
+        fn create_mob(
             &mut self,
             _: &str,
             _: [f64; 3],
             _: bool,
             _: spawn_rules::Reason,
             _: Option<f32>,
-        ) -> Option<u32> {
+        ) -> Option<CreatedMob> {
             None
         }
+        fn add_fresh_entity_with_passengers(&mut self, _: CreatedMob) {}
         fn spawn_event_mob(
             &mut self,
             _: &str,
@@ -257,6 +282,7 @@ mod tests {
             self.spawned += 1;
             Some(self.spawned as u32)
         }
+        fn set_event_mob_yaw(&mut self, _: u32, _: f32) {}
         fn structure_tag(&self, _: &str) -> Vec<String> {
             vec![]
         }
@@ -266,6 +292,9 @@ mod tests {
     }
 
     impl SiegeLevel for Fake {
+        fn day_time(&self) -> i64 {
+            self.day_time
+        }
         fn sky_darken(&self) -> i32 {
             15
         }
@@ -277,7 +306,7 @@ mod tests {
         }
         fn check_zombie_spawn_rules(&mut self, _: [i32; 3]) -> bool {
             self.checks += 1;
-            self.world.random.next_int_bound(4).unwrap_or(0) != 0
+            self.world.random.get_mut().next_int_bound(4).unwrap_or(0) != 0
         }
         fn village_siege_cancelled(&mut self, _: u128, _: [f64; 3]) -> bool {
             false
@@ -296,7 +325,10 @@ mod tests {
         let (siege, mut level) = night(1, 17999);
         assert!(!siege.tonight);
         let mut fresh = Fake::new(1, 0);
-        assert_eq!(level.world.random.next_int(), fresh.world.random.next_int());
+        assert_eq!(
+            level.world.random.get_mut().next_int(),
+            fresh.world.random.get_mut().next_int()
+        );
         let hits = (0..200).filter(|&s| night(s, 18000).0.tonight).count();
         assert!((5..=40).contains(&hits), "{hits} sieges in 200 seeds");
     }
@@ -307,7 +339,7 @@ mod tests {
         let (mut siege, mut level) = night(seed, 18000);
         let mut ticks = 1;
         while siege.tonight && ticks < 200 {
-            level.world.day_time = 18001;
+            level.day_time = 18001;
             siege.tick(&mut level);
             ticks += 1;
         }

@@ -5,8 +5,8 @@ use sunrise_gameplay_common::game::native_book_displays::Resources;
 use sunrise_sim::recipe_book::{DisplayResources, ModBookIndex, placement_sync as sync};
 struct RemoteResources<'a, 'w> {
     inner: Resources<'a, 'w, crate::game::ClientGame<'w>>,
-    recipes: BTreeMap<String, String>,
-    types: BTreeSet<String>,
+    recipes: BTreeMap<String, String>, // LOOKUP
+    types: BTreeSet<String>,           // LOOKUP
 }
 impl DisplayResources for RemoteResources<'_, '_> {
     fn book(&self, key: &mod_api::RecipeBookTypeKey) -> bool {
@@ -49,7 +49,7 @@ impl crate::game::ClientGame<'_> {
         data: &sync::CatalogBytes,
     ) -> Result<ModBookIndex, sync::Refusal> {
         let declarations = sync::decode_catalogue(&data.bytes)?;
-        let mut recipes = BTreeMap::new();
+        let mut recipes = BTreeMap::new(); // LOOKUP
         for category in &declarations {
             if category.target_menu != data.identity.menu.as_str()
                 || category.book.as_str() != data.identity.book.as_str()
@@ -83,11 +83,15 @@ impl crate::game::ClientGame<'_> {
         })?;
         Ok(index)
     }
-    pub fn remote_mod_book_placement(&mut self, frame: sync::Frame) {
+    pub fn remote_mod_book_placement(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        frame: sync::Frame,
+    ) {
         match frame {
             sync::Frame::Ready { epoch, schema } => {
                 if self.common.native_net.placement.client.ready(epoch, schema) {
-                    self.ensure_mod_book_catalog();
+                    self.ensure_mod_book_catalog(lp);
                 } else {
                     log::warn!(
                         "[recipe book] ignored mismatched placement ready for epoch {epoch}"
@@ -100,7 +104,7 @@ impl crate::game::ClientGame<'_> {
                 storage,
                 total,
             } => {
-                if self.native_book_placement_window().as_ref()
+                if self.native_book_placement_window(lp).as_ref()
                     != self.common.native_net.placement.client.window()
                 {
                     log::warn!(
@@ -148,7 +152,7 @@ impl crate::game::ClientGame<'_> {
                 offset,
                 bytes,
             } => {
-                if self.native_book_placement_window().as_ref()
+                if self.native_book_placement_window(lp).as_ref()
                     != self.common.native_net.placement.client.window()
                 {
                     log::warn!(
@@ -187,7 +191,7 @@ impl crate::game::ClientGame<'_> {
                                     index,
                                 });
                             self.reset_mod_book_placement_ui();
-                            self.build_screen();
+                            self.build_screen(lp);
                         }
                     }
                     Err(reason) => {
@@ -206,7 +210,7 @@ impl crate::game::ClientGame<'_> {
                 recipe,
                 display,
             } => {
-                if self.native_book_placement_window().as_ref()
+                if self.native_book_placement_window(lp).as_ref()
                     != self.common.native_net.placement.client.window()
                     || !self
                         .common
@@ -222,7 +226,7 @@ impl crate::game::ClientGame<'_> {
                     );
                     return;
                 }
-                self.install_mod_book_ghost(&catalog, &recipe, &display);
+                self.install_mod_book_ghost(lp, &catalog, &recipe, &display);
             }
             sync::Frame::Refused {
                 epoch,
@@ -250,7 +254,7 @@ impl crate::game::ClientGame<'_> {
             sync::Frame::Invalidate { epoch } => {
                 if self.common.native_net.placement.client.invalidate(epoch) {
                     self.clear_mod_book_placement_screen();
-                    self.ensure_mod_book_catalog();
+                    self.ensure_mod_book_catalog(lp);
                 } else {
                     log::warn!(
                         "[recipe book] ignored stale placement invalidation for epoch {epoch}"

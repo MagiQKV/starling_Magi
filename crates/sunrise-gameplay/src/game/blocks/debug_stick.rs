@@ -41,51 +41,61 @@ impl ServerGame<'_> {
     /// `Some` is the vanilla result (`SUCCESS`/`FAIL`), `None` another item.
     pub(in crate::game::server_side) fn debug_stick_use_on(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
     ) -> Result<Option<bool>> {
-        if !self.common.held().is_some_and(is_debug_stick) {
+        if !self.common.held(&lp.common).is_some_and(is_debug_stick) {
             return Ok(None);
         }
-        Ok(Some(self.debug_stick_interact(pos, true)?))
+        Ok(Some(self.debug_stick_interact(lp, pos, true)?))
     }
 
     /// `DebugStickItem.canDestroyBlock`: a left click selects the next
     /// property and never destroys the block.
-    pub(in crate::game) fn debug_stick_can_destroy(&mut self, pos: [i32; 3]) -> Result<bool> {
-        if !self.common.held().is_some_and(is_debug_stick) {
+    pub(in crate::game) fn debug_stick_can_destroy(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) -> Result<bool> {
+        if !self.common.held(&lp.common).is_some_and(is_debug_stick) {
             return Ok(true);
         }
-        let _ = self.debug_stick_interact(pos, false)?;
+        let _ = self.debug_stick_interact(lp, pos, false)?;
         Ok(false)
     }
 
     /// `DebugStickItem.handleInteraction`: whether the interaction succeeded.
-    fn debug_stick_interact(&mut self, pos: [i32; 3], cycle: bool) -> Result<bool> {
+    fn debug_stick_interact(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+        cycle: bool,
+    ) -> Result<bool> {
         // `Player.canUseGameMasterBlocks`: creative with game-master commands.
-        if !self.common.can_use_game_master_blocks() {
+        if !self.common.can_use_game_master_blocks(&lp.common) {
             return Ok(false);
         }
-        let state_id = self.common.world.block(pos[0], pos[1], pos[2]);
+        let state_id = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let Some(state) = self.common.pack.assets.registry.state(state_id).cloned() else {
             return Ok(false);
         };
         if state.properties.is_empty() {
-            self.server_send_overlay_message(text(
-                "item.minecraft.debug_stick.empty",
-                &[state.name.as_str()],
-            ));
+            self.server_send_overlay_message(
+                lp,
+                text("item.minecraft.debug_stick.empty", &[state.name.as_str()]),
+            );
             return Ok(false);
         }
 
         let selected = self
             .common
-            .held()
+            .held(&lp.common)
             .and_then(ItemStack::data)
             .and_then(|data| data.debug_stick_property(&state.name));
         // `Player.isSecondaryUseActive` / `isShiftKeyDown`: the acting
         // player's sneak input. `keys` holds the host's, toggled sneak
         // included; the entry of `guest_turn` fills it from the guest's sneak state.
-        let backward = self.server_acting_sneak();
+        let backward = self.server_acting_sneak(lp);
 
         if cycle {
             // `cycleState`: a property selected on another block falls back to
@@ -115,7 +125,7 @@ impl ServerGame<'_> {
             let at = BlockPos::new(pos[0], pos[1], pos[2]);
             // `Level.setBlock(pos, newState, 18)`: clients and the known shape,
             // without neighbour updates.
-            self.with_level(|b, level, ticks| {
+            self.with_level(lp, |b, level, ticks| {
                 b.set_block(
                     level,
                     ticks,
@@ -124,11 +134,14 @@ impl ServerGame<'_> {
                     flags::UPDATE_CLIENTS | flags::UPDATE_KNOWN_SHAPE,
                 );
             });
-            self.server_process_level_events()?;
-            self.server_send_overlay_message(text(
-                "item.minecraft.debug_stick.update",
-                &[property.as_str(), value.as_str()],
-            ));
+            self.server_process_level_events(lp)?;
+            self.server_send_overlay_message(
+                lp,
+                text(
+                    "item.minecraft.debug_stick.update",
+                    &[property.as_str(), value.as_str()],
+                ),
+            );
         } else {
             // `getRelative(properties, property, backward)`; the property list
             // is sorted, so its key order is vanilla's.
@@ -138,18 +151,26 @@ impl ServerGame<'_> {
                 .and_then(|selected| keys.iter().position(|key| key.as_str() == selected));
             let property = keys[relative_index(keys.len(), current, backward)].clone();
             let value = state.properties.get(&property).cloned().unwrap_or_default();
-            self.set_debug_stick_property(&state.name, &property);
-            self.server_send_overlay_message(text(
-                "item.minecraft.debug_stick.select",
-                &[property.as_str(), value.as_str()],
-            ));
+            self.set_debug_stick_property(lp, &state.name, &property);
+            self.server_send_overlay_message(
+                lp,
+                text(
+                    "item.minecraft.debug_stick.select",
+                    &[property.as_str(), value.as_str()],
+                ),
+            );
         }
         Ok(true)
     }
 
     /// `DebugStickState.withProperty(block, property)` on the acting hand.
-    fn set_debug_stick_property(&mut self, block: &str, property: &str) {
-        self.edit_block_use_stack(|slot| {
+    fn set_debug_stick_property(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        block: &str,
+        property: &str,
+    ) {
+        self.edit_block_use_stack(lp, |slot| {
             if let Some(stack) = slot.as_mut() {
                 stack.data_mut().set_debug_stick_property(block, property);
                 stack.tidy();

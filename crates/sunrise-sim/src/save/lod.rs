@@ -1,4 +1,5 @@
 use super::*;
+use sunrise_level::world::EntityReadGen;
 
 #[derive(Default)]
 pub(super) struct LodDecoded {
@@ -456,7 +457,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         for s in &mut chunk.sections {
             Arc::make_mut(s).compact();
         }
-        chunk.disk_entities = self.save.load_entities(x, z).unwrap_or_default();
+        self.load_disk_entities(&mut chunk);
         Some(chunk)
     }
     fn accept_loaded_chunk(&self, chunk: &mut Chunk) {
@@ -575,6 +576,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         let key = (chunk.x, chunk.z);
         let entities = std::mem::take(&mut chunk.entities);
         chunk.disk_entities.clear();
+        chunk.disk_entities_gen = EntityReadGen::NonDisk;
         // This chunk did not enter the level. Add only the new generation
         // records; its separate entity region may predate the terrain.
         let saved = self
@@ -638,10 +640,17 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         let mut chunk = self.inner.finish(proto);
         // EntityStorage is independent of terrain: a newly generated column
         // can already have a saved entity section.
-        chunk.disk_entities = self
-            .save
-            .load_entities(chunk.x, chunk.z)
-            .unwrap_or_default();
+        self.load_disk_entities(&mut chunk);
         chunk
+    }
+}
+
+impl<G> Persistent<G> {
+    /// The column's saved entity roots and the generation they were read at; a failed read leaves none.
+    fn load_disk_entities(&self, chunk: &mut Chunk) {
+        (chunk.disk_entities_gen, chunk.disk_entities) = self
+            .save
+            .load_entities_with_gen(chunk.x, chunk.z)
+            .unwrap_or_else(|_| (EntityReadGen::NonDisk, Vec::new()));
     }
 }

@@ -119,7 +119,7 @@ fn factory_probe<P: PositionalRandom>(
 }
 
 fn probe(line: &str, out: &mut impl Write) -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = line.split_whitespace();
+    let mut args = line.split_whitespace(); // java-string: parity harness stdin, not vanilla text
     match args.next().ok_or("missing operation")? {
         "helpers" => {
             let kind = args.next().ok_or("missing RNG kind")?;

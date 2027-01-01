@@ -317,6 +317,16 @@ These read the local player as the client sees it. They take no mod-controlled n
   (0 to 1, as drawn). The HUD draws only those that fit within `guiHeight / 3`.
   It is `Ok(None)` outside a world; a text conversion error is returned
   for the failing read, never plain words.
+- `ClientHost::client_session().client_dialog_view()` is the server dialog open now:
+  `ClientDialogView { title, body, inputs, buttons }`, in sent order. Body entries are
+  `ClientDialogBody::Message` text or `ClientDialogBody::Item` with its optional description
+  text; each input carries its `key`, `label` and `kind` (`Text { multiline }`, `Boolean`,
+  `SingleOption` or `NumberRange`), never its current value, so a password field's contents
+  stay unreadable; `buttons` are the button labels in dialog order. It is `Ok(None)` when no
+  dialog is open, and unlike the other session reads it has no logged-in gate: a dialog can
+  open during the configuration phase, before login completes, and the read answers then too.
+  A text conversion error is returned for the failing read, never plain words. It sends
+  nothing, and fills, presses and closes nothing.
 - `ClientHost::local_item_use()` reports ordinary item use: `ItemUse { hand, ticks_used, ticks_remaining }`
   (`isUsingItem`, `getUsedItemHand`, `getTicksUsingItem`, `getUseItemRemainingTicks`).
   `ticks_used + ticks_remaining` is the use duration. It is `None` when no item is in use or no world

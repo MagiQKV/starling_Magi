@@ -5,22 +5,24 @@ use sunrise_gameplay_common::game::Dim;
 impl crate::game::ServerGame<'_> {
     pub(in crate::game::server_side) fn resume_raw_inbox(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         hub: &mut Hub,
-        entities: &[sunrise_sim::lan::entity::EntityState],
         spawn: [f64; 3],
     ) -> Vec<HostEvent> {
         // Raw transactions finished above. Reborrow current world state only
-        // now; no callback captures a TickCtx or an as_guest world swap.
+        // now; no callback captures a TickCtx or an as_player world swap.
         let clock_rate = self.network_clock_rate();
         let mut ctx = TickCtx {
-            sea_level: self
+            level: lp.lv.hub_level(),
+            sea_level: lp
                 .common
+                .lv
                 .end
                 .locator()
                 .map_or(63, |terrain| terrain.sea_level()),
-            world: &mut self.common.world,
-            entities,
+            world: &mut lp.common.lv.world,
             next_entity: &mut self.server.next_entity,
+            game_time: self.common.level_data.game_time,
             spawn,
             spawn_angle: self.common.level.world_spawn_angle,
             spawn_dimension: sunrise_gameplay_common::game::Dim::of_world_spawn(&self.common.level)
@@ -32,81 +34,125 @@ impl crate::game::ServerGame<'_> {
             tick_frozen: self.common.clock.frozen(),
             tick_steps: self.common.clock.step_state(),
             collision: Some(self.common.collision),
-            border: &self.common.border,
-            streaming: Some(&self.server.streaming),
-            ticking: Some(self.server.chunk_ticking.tickets.levels()),
+            border: &lp.common.lv.border,
+            streaming: Some(&lp.lv.streaming),
+            ticking: Some(lp.lv.chunk_ticking.tickets.levels()),
         };
-        hub.drain_packets(&mut ctx)
+        hub.drain_packets(
+            &mut ctx,
+            &mut self.server.players,
+            lp.common.lv.store.riding(),
+        )
     }
 }
 
 impl crate::game::ServerGame<'_> {
+    /// Runs raw turns until the hub pauses; the turn is at the level it started in when this returns.
     pub(in crate::game::server_side) fn drain_raw_turns(
         &mut self,
-        mut host: LanHost,
-        mut events: Vec<HostEvent>,
-        entities: &[sunrise_sim::lan::entity::EntityState],
+        lp: &mut crate::game::server_side::ServerTurn,
+        host: LanHost,
+        events: Vec<HostEvent>,
         spawn: [f64; 3],
     ) -> Option<LanHost> {
-        let source = self.common.dim;
-        let mut other_entities = States::default();
-        let mut active_spawn = spawn;
+        let source = lp.common.lv.dim();
+        let (mut back, mut moved) = self.raw_turns_in_level(lp, host, Some(events), spawn, source);
         loop {
-            let active_entities = if self.common.dim == source {
-                entities
-            } else {
-                other_entities.as_slice()
+            let host = back?;
+            let Some(next) = moved else {
+                return Some(host);
             };
-            let back = sunrise_level::spans::time("lan_events", || {
-                self.lan_process_events(host, events, active_entities, active_spawn)
-            });
-            let Some(back) = back else {
-                if self.common.dim != source
-                    && let Err(error) = self.enter_level(source)
-                {
-                    log::error!("could not reopen {}: {error}", source.id());
-                }
+            if next == source {
+                (back, moved) = self.raw_turns_in_level(lp, host, None, spawn, source);
+                continue;
+            }
+            // The teleport has already opened its destination.
+            let Some(id) = crate::game::server_side::levels::LevelId::loaded(lp, self, next) else {
+                log::error!("could not reopen {}", next.id());
+                self.server.lan = Some(host);
                 return None;
             };
-            host = back;
-
-            let next = host
-                .hub
-                .packet_resume_dimension()
-                .map_or(source, Dim::from_id);
-            if next != self.common.dim {
-                if self.common.dim != source {
-                    host.states = std::mem::take(&mut other_entities);
+            // The hub waits in `server.lan` so a refused entry keeps it.
+            self.server.lan = Some(host);
+            let scoped = self.run_in_level(lp, id, |g, lp| {
+                let host = g
+                    .server
+                    .lan
+                    .take()
+                    .expect("the hub was placed for the scope");
+                let other_spawn = g.world_spawn_position();
+                let (host, moved) = g.raw_turns_in_level(lp, host, None, other_spawn, source);
+                g.server.lan = host;
+                moved
+            });
+            match scoped {
+                Ok(next_move) => {
+                    back = self.server.lan.take();
+                    moved = next_move;
                 }
-                // The teleport has already opened its destination. Resume only the
-                // travelling connection there, with that level's world and solids.
-                self.server.lan = Some(host);
-                if let Err(error) = self.enter_level(next) {
+                Err(error) => {
                     log::error!("could not reopen {}: {error}", next.id());
                     return None;
                 }
-                host = self.server.lan.take()?;
-                active_spawn = if next == source {
-                    spawn
-                } else {
-                    other_entities = std::mem::take(&mut host.states);
-                    self.world_spawn_position()
-                };
-                let mut solids = std::mem::take(&mut host.hub.move_solids);
-                self.fill_move_solids(&mut solids, !host.hub.guests.is_empty());
-                host.hub.move_solids = solids;
             }
-            if !host.hub.packets_paused() {
-                return Some(host);
-            }
-            let active_entities = if self.common.dim == source {
-                entities
-            } else {
-                other_entities.as_slice()
+        }
+    }
+
+    /// One level's raw turns: the hub back, and the level to resume in when the packets moved it.
+    fn raw_turns_in_level(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        mut host: LanHost,
+        mut events: Option<Vec<HostEvent>>,
+        spawn: [f64; 3],
+        source: Dim,
+    ) -> (Option<LanHost>, Option<Dim>) {
+        if events.is_none() {
+            let mut solids = std::mem::take(&mut host.hub.move_solids);
+            self.fill_move_solids(lp, &mut solids, !host.hub.guests.is_empty());
+            host.hub.move_solids = solids;
+        }
+        loop {
+            let events = match events.take() {
+                Some(events) => events,
+                None => {
+                    if !host.hub.packets_paused() {
+                        return (Some(host), None);
+                    }
+                    sunrise_level::spans::time("lan_drain", || {
+                        self.resume_raw_inbox(lp, &mut host.hub, spawn)
+                    })
+                }
             };
-            events = sunrise_level::spans::time("lan_drain", || {
-                self.resume_raw_inbox(&mut host.hub, active_entities, active_spawn)
+            let back = sunrise_level::spans::time("lan_events", || {
+                self.lan_process_events(lp, host, events, spawn)
             });
+            let Some(back) = back else {
+                return (None, None);
+            };
+            host = back;
+            // Nothing a turn queued in this level may be flushed in another's scope.
+            if self.has_pending_guest_effects() {
+                self.server.lan = Some(host);
+                self.flush_guest_connection_effects(lp);
+                let Some(back) = self.server.lan.take() else {
+                    return (None, None);
+                };
+                host = back;
+            }
+            let next = match host.hub.packet_resume_dimension() {
+                None => source,
+                Some(id) => match Dim::try_from_id(id) {
+                    Some(next) => next,
+                    None => {
+                        log::error!("a packet resumes in {id}, which is not a level of this world");
+                        return (Some(host), None);
+                    }
+                },
+            };
+            if next != lp.common.lv.dim() {
+                return (Some(host), Some(next));
+            }
         }
     }
 }

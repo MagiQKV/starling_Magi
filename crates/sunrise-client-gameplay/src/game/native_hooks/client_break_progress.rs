@@ -7,6 +7,7 @@ impl crate::game::ClientGame<'_> {
     /// Client-side.
     pub(in crate::game) fn native_client_break_progress(
         &self,
+        lp: &crate::game::ClientTurn,
         breaker: i32,
         pos: [i32; 3],
         progress: i32,
@@ -23,6 +24,7 @@ impl crate::game::ClientGame<'_> {
             return;
         };
         self.fire_client_break_progress(
+            lp,
             dimension,
             breaker,
             BlockPos::new(pos[0], pos[1], pos[2]),
@@ -32,12 +34,17 @@ impl crate::game::ClientGame<'_> {
 
     /// The local player's dig told mods as `MultiPlayerGameMode` tells its level: the dig's
     /// stage (`getDestroyStage`), -1 before it has any progress.
-    pub(in crate::game) fn native_local_break_progress(&self, pos: [i32; 3], progress: f32) {
+    pub(in crate::game) fn native_local_break_progress(
+        &self,
+        lp: &crate::game::ClientTurn,
+        pos: [i32; 3],
+        progress: f32,
+    ) {
         let stage = if progress > 0.0 {
             (progress * 10.0) as i32
         } else {
             -1
         };
-        self.native_client_break_progress(self.client_own_entity_id(), pos, stage);
+        self.native_client_break_progress(lp, self.client_own_entity_id(lp), pos, stage);
     }
 }

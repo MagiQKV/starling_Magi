@@ -143,7 +143,7 @@ fn check(current: Vec3, cells: &[([i32; 3], u32)], target: [i32; 3], face: u8) -
         world.set(p[0], p[1], p[2], BlockStateId(state)).unwrap();
     }
     let mut mob = super::tests::shulker();
-    mob.core.position = current;
+    mob.set_position(current);
     BlockSpace {
         world: &world,
         registry: &registry,
@@ -151,7 +151,7 @@ fn check(current: Vec3, cells: &[([i32; 3], u32)], target: [i32; 3], face: u8) -
         binding: &binding,
         powder_walkable: false,
     }
-    .can_stay_at(&mob, target, face)
+    .can_stay_at(&mob.mob, &mob.base, target, face)
 }
 
 #[test]

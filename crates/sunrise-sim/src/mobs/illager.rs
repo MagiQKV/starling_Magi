@@ -1,7 +1,7 @@
 //! Illagers outside raids: pillagers (crossbow charging and volleys) and
 //! vindicators (axes, Johnny), with `IllagerModel`'s arm poses.
 use super::{
-    Mob, MobEvent, Species, Who,
+    Mob, MobEvent, MobSyncedRef, Species, Who,
     anim::{Poses, State},
     goals::{
         Cx, Float, Goal, HurtByTarget, LOOK, LookAtPlayer, MOVE, MeleeAttack, NearestTarget, Prey,
@@ -10,8 +10,9 @@ use super::{
 };
 use crate::items::ItemStack;
 use crate::projectiles::{Projectile, ProjectileKind};
+use crate::store::base::EntityBase;
 use std::f32::consts::PI;
-use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
+use sunrise_core::geometry::trig::{self, DEG_TO_RAD, Mth, RAD_TO_DEG};
 use sunrise_core::{geometry::Vec3, random::RandomSource};
 
 /// The target selector of `Pillager.registerGoals`,
@@ -87,16 +88,20 @@ pub fn register_vindicator(m: &mut Mob) {
         4,
         NearestTarget::new(Prey::Filter(|_| true), true)
             .interval(0)
-            .when(|m, _| m.extra.johnny),
+            .when(|m, _, _| m.extra.johnny),
     );
 }
 /// `Vindicator.customServerAiStep`: its navigation opens doors while a raid
 /// is at its position.
-pub fn vindicator_server_ai_step(m: &mut Mob) {
+pub fn vindicator_server_ai_step(m: &mut Mob, synced: MobSyncedRef<'_>) {
     // `Vindicator.setCustomName`'s latch, taken from the live name: a name that
     // became `Johnny` sets it, and nothing clears it (`addAdditionalSaveData`
     // saves it for the next load).
-    if m.custom_name.as_deref() == Some("Johnny") {
+    if synced
+        .custom_name()
+        .and_then(crate::entity_nbt::decode_custom_name_text)
+        .is_some_and(|name| name.plain() == "Johnny")
+    {
         m.extra.johnny = true;
     }
     if super::doors::can_navigate_ground(m) {
@@ -144,16 +149,16 @@ fn spell_color(id: u8) -> [f32; 3] {
 /// The client half of `SpellcasterIllager.tick`: while the casting-spell data
 /// is above 0, two `entity_effect` particles in the spell's colour, one at each
 /// hand, which swing with the body and a wobble of the age.
-pub fn cast_particles(m: &Mob, events: &mut Vec<MobEvent>) {
+pub fn cast_particles(m: &Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
     if m.extra.variant2 == 0 {
         return;
     }
     let [r, g, b] = spell_color(m.extra.variant2);
-    let angle = m.body_yaw * DEG_TO_RAD + (m.age as f32 * 0.6662).mcos() * 0.25;
+    let angle = m.body_yaw * DEG_TO_RAD + (base.tick_count as f32 * 0.6662).mcos() * 0.25;
     let (cos, sin) = (f64::from(angle.mcos()), f64::from(angle.msin()));
     let scale = super::riders::scale(m);
     let (reach, height) = (0.6 * scale, 1.8 * scale);
-    let p = m.core.position;
+    let p = base.position();
     for side in [1.0, -1.0] {
         events.push(MobEvent::ParticleColored {
             at: [
@@ -237,18 +242,18 @@ impl Goal for UseSpell {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let age = i64::from(m.age);
+        let age = i64::from(cx.base.tick_count);
         if self.spell == Spell::Wololo {
             // EvokerWololoSpellGoal.canUse: a blue sheep within the box
             // (16 sideways, 4 up or down) and `range(16)`, no target, griefing on.
             if m.ai.target.is_some()
                 || m.extra.counter > 0
                 || age < self.next
-                || !cx.w.can_grief(m.core.id)
+                || !cx.w.can_grief(cx.base.id.get())
             {
                 return false;
             }
-            let p = m.core.position;
+            let p = cx.base.position();
             let sheep: Vec<u32> =
                 cx.w.others
                     .iter()
@@ -264,7 +269,7 @@ impl Goal for UseSpell {
                                 // `getVisibilityPercent` scales the range, with a
                                 // floor of 2. The sheep's `isInvisible` is the
                                 // flag (or the effect, which sets it).
-                                let range = cx.w.reach_sqr(s.id, m, 16.0).sqrt();
+                                let range = cx.w.reach_sqr(s.id, m, cx.base, 16.0).sqrt();
                                 s.position.distance_squared(p) <= range * range
                             }
                     })
@@ -283,7 +288,7 @@ impl Goal for UseSpell {
         if self.spell == Spell::Vexes {
             // EvokerSummonSpellGoal: fewer vexes within `range(16)` than a
             // roll of 1..8.
-            let p = m.core.position;
+            let p = cx.base.position();
             let vexes =
                 cx.w.others
                     .iter()
@@ -309,13 +314,10 @@ impl Goal for UseSpell {
         let (warmup, casting, interval, sound) = self.timing();
         self.warmup = reduced(warmup);
         m.extra.counter = casting;
-        self.next = i64::from(m.age) + interval;
-        cx.events.push(MobEvent::Sound(
-            sound,
-            [m.core.position.x, m.core.position.y, m.core.position.z],
-            1.0,
-            1.0,
-        ));
+        self.next = i64::from(cx.base.tick_count) + interval;
+        let p = cx.base.position();
+        cx.events
+            .push(MobEvent::Sound(sound, [p.x, p.y, p.z], 1.0, 1.0));
         m.extra.variant2 = self.spell as u8;
     }
     #[inline]
@@ -340,9 +342,10 @@ impl Goal for UseSpell {
                 }
             }
         }
+        let p = cx.base.position();
         cx.events.push(MobEvent::Sound(
             "entity.evoker.cast_spell",
-            [m.core.position.x, m.core.position.y, m.core.position.z],
+            [p.x, p.y, p.z],
             1.0,
             1.0,
         ));
@@ -351,11 +354,8 @@ impl Goal for UseSpell {
 /// `EvokerSummonSpellGoal.performSpellCasting`: three vexes nearby for 30
 /// to 120 seconds.
 fn summon_vexes(m: &mut Mob, cx: &mut Cx) {
-    let base = [
-        m.core.position.x.floor() as i32,
-        m.core.position.y.floor() as i32,
-        m.core.position.z.floor() as i32,
-    ];
+    let p = cx.base.position();
+    let base = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
     for _ in 0..3 {
         let r = &mut m.random;
         let p = [
@@ -368,7 +368,7 @@ fn summon_vexes(m: &mut Mob, cx: &mut Cx) {
             kind: "minecraft:vex".into(),
             at: [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])],
             setup: super::SpawnSetup {
-                owner_mob: Some(m.core.id),
+                owner_mob: Some(cx.base.id.get()),
                 home: Some(p),
                 life: Some(life),
                 ..Default::default()
@@ -382,7 +382,7 @@ fn summon_vexes(m: &mut Mob, cx: &mut Cx) {
                 f64::from(p[1]) + 0.5,
                 f64::from(p[2]) + 0.5,
             ],
-            source: m.core.id,
+            source: cx.base.id.get(),
             state: sunrise_world::registry::BlockStateId(0),
         });
     }
@@ -393,21 +393,23 @@ fn cast_fangs(m: &mut Mob, cx: &mut Cx) {
     let Some(t) = m.target_info(cx.w) else {
         return;
     };
-    let min_y = t.position.y.min(m.core.position.y);
-    let max_y = t.position.y.max(m.core.position.y) + 1.0;
-    let angle = (t.position.z - m.core.position.z).atan2(t.position.x - m.core.position.x) as f32;
+    let at = cx.base.position();
+    let owner = cx.base.id.get();
+    let min_y = t.position.y.min(at.y);
+    let max_y = t.position.y.max(at.y) + 1.0;
+    let angle = trig::atan2(t.position.z - at.z, t.position.x - at.x) as f32;
     let mut place = |x: f64, z: f64, a: f32, delay: i32| {
         if let Some(y) = fang_floor(cx.w, x, z, min_y, max_y) {
             cx.events.push(MobEvent::Fangs {
                 at: [x, y, z],
-                yaw: a.to_degrees(),
+                yaw: a * RAD_TO_DEG,
                 delay,
-                owner: m.core.id,
+                owner,
             });
         }
     };
-    let (x, z) = (m.core.position.x, m.core.position.z);
-    if m.distance_sqr(t.position) < 9.0 {
+    let (x, z) = (at.x, at.z);
+    if m.distance_sqr(cx.base, t.position) < 9.0 {
         for i in 0..5 {
             let a = angle + i as f32 * PI * 0.4;
             place(
@@ -554,8 +556,8 @@ impl Goal for CrossbowAttack {
     }
     #[inline]
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.ai.aggressive = false;
-        m.set_ai_target(cx.w, None);
+        cx.synced.set_aggressive(false);
+        m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
         self.see_time = 0;
         m.extra.flag = false;
         m.extra.using_item = 0;
@@ -563,8 +565,8 @@ impl Goal for CrossbowAttack {
         set_crossbow_charged(m, false);
     }
     #[inline]
-    fn start(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.ai.aggressive = true;
+    fn start(&mut self, _m: &mut Mob, cx: &mut Cx) {
+        cx.synced.set_aggressive(true);
     }
     #[inline]
     fn every_tick(&self) -> bool {
@@ -578,12 +580,12 @@ impl Goal for CrossbowAttack {
         let Some(t) = cx.w.target_info(who) else {
             return;
         };
-        let sees = m.sees(cx.w, who);
+        let sees = m.sees(cx.base, cx.w, who);
         if sees != (self.see_time > 0) {
             self.see_time = 0;
         }
         self.see_time += if sees { 1 } else { -1 };
-        let d2 = m.distance_sqr(t.position);
+        let d2 = m.distance_sqr(cx.base, t.position);
         let needs_to_move = (d2 > self.radius_sqr || self.see_time < 5) && self.attack_delay == 0;
         if needs_to_move {
             self.path_delay -= 1;
@@ -593,7 +595,14 @@ impl Goal for CrossbowAttack {
                 } else {
                     self.speed * 0.5
                 };
-                m.nav_move_to_entity(cx.w, [t.position.x, t.position.y, t.position.z], 0, speed);
+                m.nav_move_to_entity(
+                    cx.base,
+                    cx.synced.read(),
+                    cx.w,
+                    [t.position.x, t.position.y, t.position.z],
+                    0,
+                    speed,
+                );
                 self.path_delay = 20 + m.random.next_int_bound(21).unwrap_or(0);
             }
         } else {
@@ -610,7 +619,7 @@ impl Goal for CrossbowAttack {
                     let pitch = (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0;
                     cx.events.push(MobEvent::Sound(
                         "item.crossbow.loading_start",
-                        m.center(),
+                        m.center(cx.base).components(),
                         1.0,
                         pitch,
                     ));
@@ -633,8 +642,8 @@ impl Goal for CrossbowAttack {
                     self.attack_delay = 20 + m.random.next_int_bound(20).unwrap_or(0);
                     let pitch = 1.0 / (m.random.next_float() * 0.5 + 1.0) + 0.2;
                     cx.events.push(MobEvent::CrossbowLoad {
-                        mob: m.core.id,
-                        at: m.center(),
+                        mob: cx.base.id.get(),
+                        at: m.center(cx.base).components(),
                         pitch,
                         weapon,
                     });
@@ -676,9 +685,10 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
     else {
         return;
     };
-    let start = Vec3::new(m.core.position.x, m.eye_y() - 0.1, m.core.position.z);
-    let dx = t.position.x - m.core.position.x;
-    let dz = t.position.z - m.core.position.z;
+    let at = cx.base.position();
+    let start = Vec3::new(at.x, m.eye_y(cx.base) - 0.1, at.z);
+    let dx = t.position.x - at.x;
+    let dz = t.position.z - at.z;
     let dist = (dx * dx + dz * dz).sqrt();
     let third =
         t.bounds.min_position().y + (t.bounds.max_position().y - t.bounds.min_position().y) / 3.0;
@@ -690,11 +700,11 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
             effect: None,
         },
         start,
-        Some(Who::Mob(m.core.id)),
+        Some(Who::Mob(cx.base.id.get())),
     );
     p.set_bonus(super::gear::arrow_bonus(m));
     if let Some(state) = p.arrow.as_mut() {
-        state.fired_from_weapon = if m.extra.using_off_hand {
+        state.fired_from_weapon = if cx.synced.using_off_hand() {
             m.extra
                 .slot_stack(sunrise_items::equipment::OFFHAND)
                 .cloned()
@@ -706,16 +716,25 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
         }
     }
     // rangedAttackUncertainty: 14 - 4 * difficulty.
-    p.shoot_own(
+    let mut velocity = Vec3::ZERO;
+    let mut own = crate::save::Constructed::fresh();
+    p.shoot(
+        &mut velocity,
+        &mut own.random,
         [dx, dy, dz],
         1.6,
         (14 - i32::from(cx.w.difficulty.id) * 4) as f32,
     );
-    cx.events.push(MobEvent::CrossbowShot { ammo, arrow: p });
+    cx.events.push(MobEvent::CrossbowShot {
+        ammo,
+        arrow: Box::new(p),
+        velocity,
+        own,
+    });
     let pitch = 1.0 / (m.random.next_float() * 0.5 + 1.8) + 0.53;
     cx.events.push(MobEvent::Sound(
         "item.crossbow.shoot",
-        m.center(),
+        m.center(cx.base).components(),
         1.0,
         pitch,
     ));
@@ -734,27 +753,27 @@ pub enum ArmPose {
     Bow,
 }
 /// `Pillager` / `Vindicator.getArmPose`.
-fn arm_pose(m: &Mob) -> ArmPose {
+fn arm_pose(m: &Mob, synced: MobSyncedRef<'_>) -> ArmPose {
     match m.species() {
         Species::Pillager => {
             if m.extra.flag {
                 ArmPose::CrossbowCharge
             } else if holding_crossbow(m) {
                 ArmPose::CrossbowHold
-            } else if m.ai.aggressive {
+            } else if synced.aggressive() {
                 ArmPose::Attacking
             } else {
                 ArmPose::Neutral
             }
         }
         Species::Illusioner if m.extra.variant2 != 0 => ArmPose::Spellcasting,
-        Species::Illusioner if m.ai.aggressive => ArmPose::Bow,
+        Species::Illusioner if synced.aggressive() => ArmPose::Bow,
         Species::Illusioner => ArmPose::Crossed,
         Species::Evoker if m.extra.variant2 != 0 => ArmPose::Spellcasting,
         Species::Evoker if celebrating(m) => ArmPose::Celebrating,
         Species::Evoker => ArmPose::Crossed,
         _ => {
-            if m.ai.aggressive {
+            if synced.aggressive() {
                 ArmPose::Attacking
             } else if celebrating(m) {
                 ArmPose::Celebrating
@@ -768,10 +787,10 @@ fn celebrating(m: &Mob) -> bool {
     super::raider::state(m).is_some_and(|s| s.celebrating)
 }
 /// Whether the held item shows (vindicators only draw their axe when angry).
-pub fn shows_item(m: &Mob) -> bool {
+pub fn shows_item(m: &Mob, synced: MobSyncedRef<'_>) -> bool {
     match m.species() {
-        Species::Vindicator => m.ai.aggressive,
-        Species::Illusioner => m.extra.variant2 != 0 || m.ai.aggressive,
+        Species::Vindicator => synced.aggressive(),
+        Species::Illusioner => m.extra.variant2 != 0 || synced.aggressive(),
         _ => true,
     }
 }
@@ -779,16 +798,16 @@ fn hide(p: &mut Poses, part: &str) {
     p.visible(part, false);
 }
 /// `IllagerModel.setupAnim`.
-pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
-    anim_pose(m, s, p, arm_pose(m));
+pub fn anim(m: &Mob, synced: MobSyncedRef<'_>, s: &State, p: &mut Poses) {
+    anim_pose(m, synced, s, p, arm_pose(m, synced));
 }
 /// `IllagerModel.setupAnim` for a given arm pose.
-pub fn anim_pose(m: &Mob, s: &State, p: &mut Poses, pose: ArmPose) {
+pub fn anim_pose(m: &Mob, synced: MobSyncedRef<'_>, s: &State, p: &mut Poses, pose: ArmPose) {
     // IllagerModel hides the hat; the illusioner's renderer shows it.
     if m.species() != Species::Illusioner {
         hide(p, "hat");
     }
-    let (hy, hx) = (s.y_rot.to_radians(), s.x_rot.to_radians());
+    let (hy, hx) = (s.y_rot * DEG_TO_RAD, s.x_rot * DEG_TO_RAD);
     p.yrot("head", hy);
     p.xrot("head", hx);
     let (pos, sp) = (s.pos, s.speed);
@@ -834,7 +853,7 @@ pub fn anim_pose(m: &Mob, s: &State, p: &mut Poses, pose: ArmPose) {
                 p.xrot("left_arm", x + a * 1.2 - b * 0.4);
             } else {
                 // swingWeaponDown: the main arm swings down.
-                let (main, off) = if m.main_arm_left() {
+                let (main, off) = if synced.main_arm_left() {
                     ("left_arm", "right_arm")
                 } else {
                     ("right_arm", "left_arm")
@@ -932,17 +951,18 @@ mod tests {
     use super::*;
     use crate::mobs::Species;
     use crate::mobs::sensor_scan_tests::kind;
+    use crate::store::synced::types::SlotComponent;
     use std::sync::Arc;
 
-    fn evoker(spell: u8) -> Mob {
+    fn evoker(spell: u8) -> crate::mobs::TestMob {
         let mut kind = kind();
         let k = Arc::make_mut(&mut kind);
         k.id = "minecraft:evoker".into();
         k.species = Species::Evoker;
-        let mut m = Mob::new(1, kind, Vec3::new(10.0, 64.0, -5.0), 0.0);
+        let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(10.0, 64.0, -5.0), 0.0);
         m.extra.variant2 = spell;
         m.body_yaw = 90.0;
-        m.age = 7;
+        m.base.tick_count = 7;
         m
     }
 
@@ -951,7 +971,8 @@ mod tests {
     #[test]
     fn a_casting_evoker_has_a_particle_in_each_hand() {
         let mut events = Vec::new();
-        cast_particles(&evoker(0), &mut events);
+        let idle = evoker(0);
+        cast_particles(&idle.mob, &idle.base, &mut events);
         assert!(events.is_empty());
         for (id, want) in [
             (1, [0.7, 0.7, 0.8]),
@@ -961,7 +982,8 @@ mod tests {
             (5, [0.1, 0.1, 0.2]),
         ] {
             events.clear();
-            cast_particles(&evoker(id), &mut events);
+            let casting = evoker(id);
+            cast_particles(&casting.mob, &casting.base, &mut events);
             assert_eq!(events.len(), 2);
             let hands: Vec<([f64; 3], [f32; 3])> = events
                 .iter()
@@ -994,18 +1016,21 @@ mod tests {
                 "minecraft:pillager",
             ] {
                 let kind = Arc::new(types.types[name].clone());
-                let mut mob = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let mut t = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let crate::mobs::TestMob { mob, base, synced } = &mut t;
                 let mut goals = std::mem::take(&mut mob.ai.targets);
                 let mut events = Vec::new();
                 let mut test_level = crate::health::TestLevel::new(0);
                 let mut cx = Cx {
+                    base,
+                    synced,
                     w: &w,
                     level: &mut test_level.level(),
                     events: &mut events,
                 };
                 for _ in 0..100 {
                     mob.ai.seen_cache.clear();
-                    goals.tick(&mut mob, &mut cx);
+                    goals.tick(mob, &mut cx);
                     if mob.ai.target.is_some() {
                         break;
                     }
@@ -1018,11 +1043,11 @@ mod tests {
                 };
                 for _ in 0..limit {
                     mob.ai.seen_cache = vec![(Who::Player, false)];
-                    goals.tick(&mut mob, &mut cx);
+                    goals.tick(mob, &mut cx);
                     assert_eq!(mob.ai.target, Some(Who::Player), "{name} lost player early");
                 }
                 mob.ai.seen_cache = vec![(Who::Player, false)];
-                goals.tick(&mut mob, &mut cx);
+                goals.tick(mob, &mut cx);
                 assert_eq!(mob.ai.target, None, "{name} should forget player");
             }
         });
@@ -1031,12 +1056,12 @@ mod tests {
         assert!(ran, "vanilla data is missing");
     }
 
-    fn pillager() -> Mob {
+    fn pillager() -> crate::mobs::TestMob {
         let mut kind = kind();
         let k = Arc::make_mut(&mut kind);
         k.id = "minecraft:pillager".into();
         k.species = Species::Pillager;
-        Mob::new(1, kind, Vec3::ZERO, 0.0)
+        crate::mobs::TestMob::new(1, kind, Vec3::ZERO, 0.0)
     }
 
     /// `CrossbowItem.setCharged`: the arrow lives in the stack's components,
@@ -1075,18 +1100,20 @@ mod tests {
             let mut world = w.clone();
             world.player = Some(test_player(Vec3::new(0.5, 64.0, 6.5)));
             let kind = Arc::new(types.types["minecraft:pillager"].clone());
-            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let mut m = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
             m.extra
                 .set_main_hand_stack(Some(ItemStack::new("minecraft:crossbow", 1)));
             set_crossbow_charged(&mut m, true);
             let mut fixture = crate::health::TestLevel::new(0);
             let mut events = Vec::new();
             let mut cx = Cx {
+                base: &mut m.base,
+                synced: &mut m.synced,
                 w: &world,
                 level: &mut fixture.level(),
                 events: &mut events,
             };
-            shoot_crossbow(&mut m, Who::Player, &mut cx);
+            shoot_crossbow(&mut m.mob, Who::Player, &mut cx);
             let shot = events
                 .iter()
                 .any(|e| matches!(e, MobEvent::CrossbowShot { .. }));
@@ -1158,7 +1185,7 @@ mod tests {
     #[test]
     fn a_vindicator_that_was_named_johnny_stays_johnny() {
         use sunrise_core::nbt::Tag;
-        let mut m = Mob::new(
+        let mut m = crate::mobs::TestMob::new(
             1,
             {
                 let mut kind = kind();
@@ -1170,16 +1197,20 @@ mod tests {
             Vec3::new(0.5, 64.0, 0.5),
             0.0,
         );
+        let name = |m: &mut crate::mobs::TestMob, name: &str| {
+            let component = SlotComponent(sunrise_protocol::text::literal(name));
+            m.synced.set_custom_name(Some(component));
+        };
         assert_eq!(i8::from(m.extra.johnny), 0, "a vindicator with no name");
-        m.custom_name = Some("Bob".into());
-        vindicator_server_ai_step(&mut m);
+        name(&mut m, "Bob");
+        vindicator_server_ai_step(&mut m.mob, m.synced.read());
         assert_eq!(i8::from(m.extra.johnny), 0, "another name is no Johnny");
-        m.custom_name = Some("Johnny".into());
-        vindicator_server_ai_step(&mut m);
+        name(&mut m, "Johnny");
+        vindicator_server_ai_step(&mut m.mob, m.synced.read());
         assert_eq!(i8::from(m.extra.johnny), 1, "the name sets the latch");
         // Renamed, it stays Johnny: `setCustomName` only ever sets the flag.
-        m.custom_name = Some("Bob".into());
-        vindicator_server_ai_step(&mut m);
+        name(&mut m, "Bob");
+        vindicator_server_ai_step(&mut m.mob, m.synced.read());
         assert_eq!(
             i8::from(m.extra.johnny),
             1,
@@ -1187,10 +1218,17 @@ mod tests {
         );
         // `Vindicator.addAdditionalSaveData` writes the flag, false or true.
         let types = [("minecraft:vindicator".into(), m.kind.clone())].into();
-        let saved =
-            crate::entity_nbt::mob_to_nbt(&m, [0; 4], None, None, |_| None, &Default::default());
+        let saved = crate::entity_nbt::mob_to_nbt(
+            &m.mob,
+            &m.base,
+            m.synced.read(),
+            None,
+            None,
+            |_| None,
+            &Default::default(),
+        );
         assert_eq!(saved.get("Johnny"), Some(&Tag::Byte(1)));
-        let back = crate::entity_nbt::mob_from_nbt(&saved, &types, 2, None).unwrap();
+        let (_, back, _) = crate::entity_nbt::mob_from_nbt(&saved, &types, 2, None).unwrap();
         assert_eq!(i8::from(back.extra.johnny), 1, "the reloaded flag");
         // `readAdditionalSaveData`: `Johnny` absent is false, whatever the name
         // in the compound is.
@@ -1206,7 +1244,8 @@ mod tests {
             ),
             ("CustomName", Tag::String("Johnny".into())),
         ]);
-        let loaded = crate::entity_nbt::mob_from_nbt(&silent, &types, 3, None).unwrap();
+        let (loaded_base, loaded, loaded_synced) =
+            crate::entity_nbt::mob_from_nbt(&silent, &types, 3, None).unwrap();
         assert_eq!(i8::from(loaded.extra.johnny), 0, "a save without the flag");
         // `addAdditionalSaveData` writes nothing for a vindicator that is not
         // Johnny, even over a compound that still carries `Johnny: 0b`.
@@ -1215,7 +1254,8 @@ mod tests {
         }
         let saved = crate::entity_nbt::mob_to_nbt(
             &loaded,
-            [0; 4],
+            &loaded_base,
+            loaded_synced.read(),
             Some(&silent),
             None,
             |_| None,
@@ -1237,12 +1277,21 @@ mod tests {
                 world.mob_griefing = true;
                 let mut sheep_kind = (*kind()).clone();
                 sheep_kind.species = Species::Sheep;
-                let mut sheep = Mob::new(2, Arc::new(sheep_kind), Vec3::new(5.5, 64.0, 0.5), 0.0);
+                let mut sheep = crate::mobs::TestMob::new(
+                    2,
+                    Arc::new(sheep_kind),
+                    Vec3::new(5.5, 64.0, 0.5),
+                    0.0,
+                );
                 sheep.extra.color = 11;
                 if invisible {
                     sheep.add_effect("minecraft:invisibility", 200, 0);
                 }
-                let seen = [sheep.seen(None, &crate::items::Items::empty())];
+                let seen = [sheep.seen(
+                    &crate::mobs::EmptyRides,
+                    None,
+                    &crate::items::Items::empty(),
+                )];
                 let world = crate::mobs::MobWorld {
                     side: crate::motion::dry_side(),
                     variant_tables: None,
@@ -1250,17 +1299,19 @@ mod tests {
                     ..world
                 };
                 let mut m = evoker(0);
-                m.core.position = Vec3::new(0.5, 64.0, 0.5);
+                crate::mobs::set_base_position(&mut m.base, Vec3::new(0.5, 64.0, 0.5));
                 m.ai.goals.add(6, UseSpell::new(Spell::Wololo));
                 let mut lr = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
+                let mut goals = std::mem::take(&mut m.ai.goals);
                 let mut cx = Cx {
+                    base: &mut m.base,
+                    synced: &mut m.synced,
                     w: &world,
                     level: &mut lr.level(),
                     events: &mut events,
                 };
-                let mut goals = std::mem::take(&mut m.ai.goals);
-                goals.tick(&mut m, &mut cx);
+                goals.tick(&mut m.mob, &mut cx);
                 outcomes.push(goals.is_running("UseSpell"));
                 m.ai.goals = goals;
             }
@@ -1288,10 +1339,19 @@ mod tests {
                 world.mob_griefing = true;
                 let mut sheep_kind = (*kind()).clone();
                 sheep_kind.species = Species::Sheep;
-                let mut sheep = Mob::new(2, Arc::new(sheep_kind), Vec3::new(14.5, 64.0, 0.5), 0.0);
+                let mut sheep = crate::mobs::TestMob::new(
+                    2,
+                    Arc::new(sheep_kind),
+                    Vec3::new(14.5, 64.0, 0.5),
+                    0.0,
+                );
                 sheep.extra.color = 11;
-                sheep.invisible = invisible;
-                let seen = [sheep.seen(None, &crate::items::Items::empty())];
+                sheep.synced.set_invisible(invisible);
+                let seen = [sheep.seen(
+                    &crate::mobs::EmptyRides,
+                    None,
+                    &crate::items::Items::empty(),
+                )];
                 let world = crate::mobs::MobWorld {
                     side: crate::motion::dry_side(),
                     variant_tables: None,
@@ -1299,17 +1359,19 @@ mod tests {
                     ..world
                 };
                 let mut m = evoker(0);
-                m.core.position = Vec3::new(0.5, 64.0, 0.5);
+                crate::mobs::set_base_position(&mut m.base, Vec3::new(0.5, 64.0, 0.5));
                 m.ai.goals.add(6, UseSpell::new(Spell::Wololo));
                 let mut test_level = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
+                let mut goals = std::mem::take(&mut m.ai.goals);
                 let mut cx = Cx {
+                    base: &mut m.base,
+                    synced: &mut m.synced,
                     w: &world,
                     level: &mut test_level.level(),
                     events: &mut events,
                 };
-                let mut goals = std::mem::take(&mut m.ai.goals);
-                goals.tick(&mut m, &mut cx);
+                goals.tick(&mut m.mob, &mut cx);
                 outcomes.push(goals.is_running("UseSpell"));
                 m.ai.goals = goals;
             }

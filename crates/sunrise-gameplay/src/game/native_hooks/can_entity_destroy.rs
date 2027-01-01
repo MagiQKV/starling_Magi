@@ -8,11 +8,12 @@ impl crate::game::ServerGame<'_> {
     #[inline(always)]
     pub(in crate::game) fn native_can_entity_destroy(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         pos: BlockPos,
         state: BlockStateId,
         entity: EntityRef,
         may_destroy: &mut Option<bool>,
     ) {
-        self.fire_can_entity_destroy(pos, state, entity, may_destroy);
+        self.fire_can_entity_destroy(lp, pos, state, entity, may_destroy);
     }
 }

@@ -59,6 +59,7 @@ impl HotPathsMods {
 impl crate::game::ServerGame<'_> {
     pub(super) fn hot_hook_fanout(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         recorder: &mut Recorder,
         listeners: NonZeroU16,
     ) -> Result<()> {
@@ -68,31 +69,47 @@ impl crate::game::ServerGame<'_> {
         let entity_tick = format!("mod.hook.fanout.entity_tick.{listeners}");
         let server_started = format!("mod.hook.fanout.server_started.{listeners}");
         if recorder.wants(&entity_tick) {
-            self.hot_level(5, 2)?;
-            self.hot_mobs(128, 2)?;
-            let dimension = self.common.dim.id().to_owned();
-            let entities: Vec<_> = self
+            self.hot_level(lp, 5, 2)?;
+            self.hot_mobs(lp, 128, 2)?;
+            let dimension = lp.common.lv.dim().id().to_owned();
+            let entities: Vec<_> = lp
                 .common
-                .entities
+                .lv
+                .bodies
                 .mobs
                 .iter()
-                .map(|mob| (mob.core.id, mob.kind.id.clone()))
+                .map(|(key, mob)| {
+                    let id = lp
+                        .common
+                        .lv
+                        .store
+                        .base(key)
+                        .expect("a mob body has a base")
+                        .id;
+                    (id.get(), mob.kind.id.clone())
+                })
                 .collect();
             measure(recorder, &entity_tick, || {
                 for call in 0..CALLS as usize {
                     let (entity, kind) = &entities[call % entities.len()];
                     let mut canceled = false;
-                    self.native_entity_tick_pre(&dimension, *entity, kind.as_str(), &mut canceled);
+                    self.native_entity_tick_pre(
+                        lp,
+                        &dimension,
+                        *entity,
+                        kind.as_str(),
+                        &mut canceled,
+                    );
                 }
             })?;
         }
         if recorder.wants(&server_started) {
-            self.hot_level(5, 2)?;
+            self.hot_level(lp, 5, 2)?;
             // One notification per successful server start in play. Repeat just the
             // notification to measure dispatch, not the cost of opening a world.
             measure(recorder, &server_started, || {
                 for _ in 0..CALLS {
-                    self.native_server_started(true);
+                    self.native_server_started(lp, true);
                 }
             })?;
         }

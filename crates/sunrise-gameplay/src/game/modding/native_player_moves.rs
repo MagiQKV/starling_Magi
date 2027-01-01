@@ -1,5 +1,6 @@
 //! `player_move`: the game's half of a movement report the hub holds for the mods.
 use crate::game::ServerGame;
+use crate::game::server_side::players::ServerPlayers;
 use sunrise_sim::lan::hub::Hub;
 
 impl ServerGame<'_> {
@@ -13,7 +14,7 @@ impl ServerGame<'_> {
     /// swapped in and nothing of the hub borrowed, then the hub commits it or drops it and
     /// corrects the client. A report the hub no longer holds (the player left or was teleported
     /// first) is not heard.
-    pub fn lan_player_move(&mut self, conn: u32) {
+    pub fn lan_player_move(&mut self, lp: &mut crate::game::server_side::ServerTurn, conn: u32) {
         let Some(report) = self
             .server
             .lan
@@ -23,8 +24,9 @@ impl ServerGame<'_> {
             return;
         };
         let mut cancel = false;
-        self.as_guest(conn, |game| {
+        self.as_player(lp, conn, |game, lp| {
             game.native_player_move(
+                lp,
                 report.player,
                 report.from,
                 report.from_rotation,
@@ -33,13 +35,15 @@ impl ServerGame<'_> {
                 &mut cancel,
             );
         });
+        let mut players =
+            ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
         if let Some(movement) = self
             .server
             .lan
             .as_mut()
-            .and_then(|host| host.hub.resolve_move(conn, !cancel))
+            .and_then(|host| host.hub.resolve_move(conn, !cancel, &mut players))
         {
-            self.guest_accepted_move(conn, movement);
+            self.guest_accepted_move(lp, conn, movement);
         }
     }
 }

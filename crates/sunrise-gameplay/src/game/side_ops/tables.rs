@@ -7,7 +7,7 @@ impl SideOps for crate::game::server_side::ServerState {
     }
 
     fn side_game_tag_items<'a>(&'a self, res: &'a Resources) -> Option<&'a Items> {
-        self.session_lock.0.is_some().then(|| res.items())
+        self.session.0.locked().then(|| res.items())
     }
     fn side_level_features<'a>(&'a self, enabled: &'a Arc<[String]>) -> &'a Arc<[String]> {
         enabled
@@ -28,6 +28,11 @@ impl SideOps for crate::game::server_side::ServerState {
                     .filter(|g| g.placed || g.held),
             );
         }
+    }
+    fn side_worldgen_publisher(
+        &self,
+    ) -> Option<&sunrise_gameplay_common::game::native_worldgen_parts::Publisher> {
+        Some(&self.worldgen_publisher)
     }
     fn side_remote_enchantments(&self) -> Option<&Arc<Enchantments>> {
         None
@@ -69,26 +74,33 @@ impl SideOps for crate::game::server_side::ServerState {
         game.server_world_tables()
             .map(|tables| &*tables.transformers)
     }
-    fn side_acting_player_uuid(game: &Self::Game<'_>) -> Option<u128> {
-        game.server_acting_player_uuid()
+    fn side_acting_player_uuid(
+        lp: &crate::game::server_side::ServerTurn,
+        game: &Self::Game<'_>,
+    ) -> Option<u128> {
+        game.server_acting_player_uuid(lp)
     }
     fn side_tags_ready(game: &Self::Game<'_>) -> bool {
         game.server_tags_ready()
     }
-    fn side_resolve_enchant_particles(game: &Self::Game<'_>) {
+    fn side_resolve_enchant_particles(
+        lp: &crate::game::server_side::ServerTurn,
+        game: &Self::Game<'_>,
+    ) {
         {}
     }
-    fn side_resolve_block_paths(game: &Self::Game<'_>) {
+    fn side_resolve_block_paths(lp: &crate::game::server_side::ServerTurn, game: &Self::Game<'_>) {
         {
-            game.server_resolve_block_paths();
+            game.server_resolve_block_paths(lp);
         }
     }
     fn side_resolve_primary_items_server(
+        lp: &crate::game::server_side::ServerTurn,
         game: &Self::Game<'_>,
         support: sunrise_world::enchantment_answers::Answers,
     ) {
         {
-            game.server_resolve_primary_items_server(support);
+            game.server_resolve_primary_items_server(lp, support);
         }
     }
     fn side_clear_loot_enchantment_answers(game: &Self::Game<'_>) {
@@ -96,9 +108,12 @@ impl SideOps for crate::game::server_side::ServerState {
             game.server_clear_loot_enchantment_answers();
         }
     }
-    fn side_clear_random_tick_sections(game: &mut Self::Game<'_>) {
+    fn side_clear_random_tick_sections(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+    ) {
         {
-            game.server_clear_random_tick_sections();
+            game.server_clear_random_tick_sections(lp);
         }
     }
 }

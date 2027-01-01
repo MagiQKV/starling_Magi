@@ -2,13 +2,15 @@
 //! get stunned by a raised shield half the time and answer with a roar
 //! that hurts and flings everything within 4 blocks.
 use super::{
-    Damage, Mob, MobEvent, MobWorld, Species, Who,
+    Damage, Mob, MobEvent, MobSyncedRef, MobWorld, Species, Who,
     anim::{Poses, State},
     goals::{Float, HurtByTarget, LookAtPlayer, MeleeAttack, NearestTarget, Stroll},
     path::PathType,
 };
+use crate::store::base::{BaseFlags, EntityBase};
 use std::f32::consts::PI;
-use sunrise_core::geometry::trig::Mth;
+use sunrise_core::geometry::trig::{self, Mth};
+use sunrise_core::jmath;
 use sunrise_core::random::RandomSource;
 
 // Ravager state: `counter` attackTick, `counter2` stunnedTick,
@@ -54,23 +56,23 @@ pub fn blind(m: &Mob) -> bool {
     m.species() == Species::Ravager && (m.extra.counter2 > 0 || m.extra.anim_ticks > 0)
 }
 /// `Ravager.doHurtTarget`: the bite animation (entity event 4 for clients).
-pub fn on_attack(m: &mut Mob, events: &mut Vec<MobEvent>) {
+pub fn on_attack(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
     m.extra.counter = 10;
     events.push(MobEvent::EntityEvent {
-        mob: m.core.id,
+        mob: base.id.get(),
         event: 4,
-        at: [m.core.position.x, m.core.position.y, m.core.position.z],
+        at: [base.position().x, base.position().y, base.position().z],
     });
     events.push(MobEvent::Sound(
         "entity.ravager.attack",
-        [m.core.position.x, m.core.position.y, m.core.position.z],
+        [base.position().x, base.position().y, base.position().z],
         1.0,
         1.0,
     ));
 }
 /// `Ravager.blockedByItem`: a raised shield stuns it half the time (else
 /// flings the defender); returns whether it was stunned.
-pub fn blocked(m: &mut Mob, events: &mut Vec<MobEvent>) -> bool {
+pub fn blocked(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) -> bool {
     if m.extra.anim_ticks != 0 {
         return false;
     }
@@ -78,13 +80,13 @@ pub fn blocked(m: &mut Mob, events: &mut Vec<MobEvent>) -> bool {
         m.extra.counter2 = 40;
         // Entity event 39: the stun starts on clients.
         events.push(MobEvent::EntityEvent {
-            mob: m.core.id,
+            mob: base.id.get(),
             event: 39,
-            at: [m.core.position.x, m.core.position.y, m.core.position.z],
+            at: [base.position().x, base.position().y, base.position().z],
         });
         events.push(MobEvent::Sound(
             "entity.ravager.stunned",
-            [m.core.position.x, m.core.position.y, m.core.position.z],
+            [base.position().x, base.position().y, base.position().z],
             1.0,
             1.0,
         ));
@@ -95,8 +97,14 @@ pub fn blocked(m: &mut Mob, events: &mut Vec<MobEvent>) -> bool {
 }
 /// `Ravager.aiStep`: speed toward 0.35 while hunting, leaf and crop trampling, and
 /// the bite, stun and roar clocks.
-pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    if !m.alive() {
+pub fn ai_step(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) {
+    if !synced.alive() {
         return;
     }
     // The speed lives in the attribute's base, which the save writes and the
@@ -109,9 +117,9 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         base + (max - base) * 0.1
     };
     super::finalize::set_base(m, super::finalize::Attr::MovementSpeed, speed);
-    if m.ground.horizontal_collision && w.can_grief(m.core.id) {
+    if m.ground.horizontal_collision && w.can_grief(base.id.get()) {
         let b = m
-            .bounds()
+            .bounds(base)
             .inflate(sunrise_core::geometry::Vec3::new(0.2, 0.2, 0.2));
         let (lo, hi) = (b.min_position(), b.max_position());
         let mut destroyed = false;
@@ -123,7 +131,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
                         events.push(MobEvent::BreakBlock {
                             pos: [x, y, z],
                             drop: true,
-                            by: Some(m.core.id),
+                            by: Some(base.id.get()),
                             breaker: None,
                         });
                         destroyed = true;
@@ -131,15 +139,15 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
                 }
             }
         }
-        if m.ground.on_ground {
+        if base.flags.contains(BaseFlags::ON_GROUND) {
             if !destroyed {
                 m.ai.jumping = true;
             } else if w.asks_living_destroy_block {
                 // The jump follows only when the game kept every leaf.
                 events.push(MobEvent::IfBroke {
-                    mob: m.core.id,
+                    mob: base.id.get(),
                     effects: Vec::new(),
-                    otherwise: vec![MobEvent::Jump { mob: m.core.id }],
+                    otherwise: vec![MobEvent::Jump { mob: base.id.get() }],
                 });
             }
         }
@@ -150,7 +158,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     // Mods are asked through `can_grief` for each crop, the pitcher crop too.
     if w.griefing_possible() {
         let b = m
-            .bounds()
+            .bounds(base)
             .deflate(sunrise_core::geometry::Vec3::new(1.0e-5, 1.0e-5, 1.0e-5));
         let (lo, hi) = (b.min_position(), b.max_position());
         for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
@@ -161,8 +169,8 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
                         | "minecraft:carrots"
                         | "minecraft:potatoes"
                         | "minecraft:beetroots"
-                        | "minecraft:torchflower_crop" => w.can_grief(m.core.id),
-                        "minecraft:pitcher_crop" => w.can_grief(m.core.id),
+                        | "minecraft:torchflower_crop" => w.can_grief(base.id.get()),
+                        "minecraft:pitcher_crop" => w.can_grief(base.id.get()),
                         _ => false,
                     };
                     if breaks {
@@ -170,7 +178,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
                             pos: [x, y, z],
                             drop: true,
                             by: None,
-                            breaker: Some(m.core.id),
+                            breaker: Some(base.id.get()),
                         });
                     }
                 }
@@ -180,7 +188,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if m.extra.anim_ticks > 0 {
         m.extra.anim_ticks -= 1;
         if m.extra.anim_ticks == 10 {
-            roar(m, w, events);
+            roar(m, base, w, events);
         }
     }
     if m.extra.counter > 0 {
@@ -189,14 +197,14 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if m.extra.counter2 > 0 {
         m.extra.counter2 -= 1;
         if m.random.next_int_bound(6).unwrap_or(1) == 0 {
-            let yaw = m.body_yaw.to_radians();
+            let yaw = m.body_yaw * trig::DEG_TO_RAD;
             let width = f64::from(m.width());
             events.push(MobEvent::Particles {
                 kind: "entity_effect",
                 at: [
-                    m.core.position.x - width * f64::from(yaw.msin()),
-                    m.core.position.y + f64::from(m.height()) - 0.3,
-                    m.core.position.z + width * f64::from(yaw.mcos()),
+                    base.position().x - width * f64::from(yaw.msin()),
+                    base.position().y + f64::from(m.height()) - 0.3,
+                    base.position().z + width * f64::from(yaw.mcos()),
                 ],
                 count: 0,
             });
@@ -204,7 +212,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         if m.extra.counter2 == 0 {
             events.push(MobEvent::Sound(
                 "entity.ravager.roar",
-                [m.core.position.x, m.core.position.y, m.core.position.z],
+                [base.position().x, base.position().y, base.position().z],
                 1.0,
                 1.0,
             ));
@@ -223,8 +231,8 @@ pub fn entity_event(m: &mut Mob, event: u8) {
 /// `Ravager.aiStep`'s clocks on a client: the bite and roar run down, and
 /// the end of the stun starts the roar (the sounds, particles and the roar's
 /// damage are the server's).
-pub fn client_tick(m: &mut Mob) {
-    if !m.alive() {
+pub fn client_tick(m: &mut Mob, synced: MobSyncedRef<'_>) {
+    if !synced.alive() {
         return;
     }
     if m.extra.anim_ticks > 0 {
@@ -242,13 +250,13 @@ pub fn client_tick(m: &mut Mob) {
 }
 /// `Ravager.roar`: 6 damage to everything but illagers within 4 blocks,
 /// and a strong knockback (players too, through the client).
-fn roar(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+fn roar(m: &mut Mob, base: &EntityBase, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let area = m
-        .bounds()
+        .bounds(base)
         .inflate(sunrise_core::geometry::Vec3::new(4.0, 4.0, 4.0));
-    let from = [m.core.position.x, m.core.position.y, m.core.position.z];
+    let from = [base.position().x, base.position().y, base.position().z];
     let fling = |p: sunrise_core::geometry::Vec3| {
-        let (xd, zd) = (p.x - m.core.position.x, p.z - m.core.position.z);
+        let (xd, zd) = (p.x - base.position().x, p.z - base.position().z);
         let dd = (xd * xd + zd * zd).max(0.001);
         [xd / dd * 4.0, 0.2, zd / dd * 4.0]
     };
@@ -263,7 +271,7 @@ fn roar(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         }));
     }
     for s in w.others_near(area) {
-        if s.id == m.core.id
+        if s.id == base.id.get()
             || !s.alive
             || s.species == Species::Ravager
             || !s.bounds.intersects(area)
@@ -278,7 +286,7 @@ fn roar(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             events.push(MobEvent::DamageMob {
                 target: s.id,
                 amount: 6.0,
-                source: Damage::mob(m.core.id, from),
+                source: Damage::mob(base.id.get(), from),
             });
         }
         events.push(MobEvent::Push {
@@ -290,16 +298,16 @@ fn roar(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     // of this server (the window of the server thread) gets the event;
     // this window draws the puff itself.
     events.push(MobEvent::EntityEvent {
-        mob: m.core.id,
+        mob: base.id.get(),
         event: 69,
         at: from,
     });
     events.push(MobEvent::Particles {
         kind: "poof",
         at: [
-            m.core.position.x,
-            m.core.position.y + f64::from(m.height()) / 2.0,
-            m.core.position.z,
+            base.position().x,
+            base.position().y + f64::from(m.height()) / 2.0,
+            base.position().z,
         ],
         count: 40,
     });
@@ -342,14 +350,14 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
         neck[3] = x_rot;
         p.xrot("mouth", PI * if is_stunned { 0.05 } else { 0.01 });
         if is_stunned {
-            p.get("neck")[0] = ((f64::from(stunned) / 40.0) * 10.0).sin() as f32 * 3.0;
+            p.get("neck")[0] = jmath::sin((f64::from(stunned) / 40.0) * 10.0) as f32 * 3.0;
         } else if m.extra.anim_ticks > 0 {
             let roar = (20.0 - m.extra.anim_ticks as f32 + s.partial) / 20.0;
             p.xrot("mouth", PI / 2.0 * (roar * PI * 0.25).msin());
         }
     }
-    p.xrot("head", s.x_rot.to_radians());
-    p.yrot("head", s.y_rot.to_radians());
+    p.xrot("head", s.x_rot * trig::DEG_TO_RAD);
+    p.yrot("head", s.y_rot * trig::DEG_TO_RAD);
     let (pos, leg) = (s.pos, 0.4 * s.speed);
     p.xrot("right_hind_leg", (pos * 0.6662).mcos() * leg);
     p.xrot("left_hind_leg", (pos * 0.6662 + PI).mcos() * leg);
@@ -360,6 +368,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::TestMob;
     use std::sync::Arc;
     use sunrise_core::geometry::Vec3;
 
@@ -369,16 +378,22 @@ mod tests {
         assert!(super::super::world::with_test_world(&[], |world, types| {
             let mut world = world.clone();
             world.asks_living_destroy_block = true;
-            let mut mob = Mob::new(
+            let mut mob = TestMob::new(
                 1,
                 Arc::new(types.types.get("minecraft:ravager").unwrap().clone()),
                 Vec3::new(0.5, 64.0, 0.5),
                 0.0,
             );
             mob.ground.horizontal_collision = true;
-            mob.ground.on_ground = true;
+            mob.base.flags.insert(BaseFlags::ON_GROUND);
             let mut events = Vec::new();
-            ai_step(&mut mob, &world, &mut events);
+            ai_step(
+                &mut mob.mob,
+                &mob.base,
+                mob.synced.read(),
+                &world,
+                &mut events,
+            );
             assert!(mob.ai.jumping);
             assert!(!events.iter().any(|e| matches!(e, MobEvent::IfBroke { .. })));
         }));
@@ -406,14 +421,20 @@ mod tests {
                 |world, types| {
                     let mut world = world.clone();
                     world.mob_griefing = true;
-                    let mut mob = Mob::new(
+                    let mut mob = TestMob::new(
                         1,
                         Arc::new(types.types.get("minecraft:ravager").unwrap().clone()),
                         Vec3::new(0.5, 64.0, 0.5),
                         0.0,
                     );
                     let mut events = Vec::new();
-                    ai_step(&mut mob, &world, &mut events);
+                    ai_step(
+                        &mut mob.mob,
+                        &mob.base,
+                        mob.synced.read(),
+                        &world,
+                        &mut events,
+                    );
                     assert!(events.iter().any(|e| matches!(
                         e,
                         MobEvent::BreakBlock {
@@ -465,7 +486,7 @@ mod tests {
                 build,
                 |world, types| {
                     let ravager = || {
-                        Mob::new(
+                        TestMob::new(
                             1,
                             Arc::new(types.types.get("minecraft:ravager").unwrap().clone()),
                             Vec3::new(0.5, 64.0, 0.5),
@@ -474,7 +495,8 @@ mod tests {
                     };
                     let tramples = |world: &MobWorld<'_>| {
                         let mut events = Vec::new();
-                        ai_step(&mut ravager(), world, &mut events);
+                        let mut m = ravager();
+                        ai_step(&mut m.mob, &m.base, m.synced.read(), world, &mut events);
                         events.iter().any(|e| {
                             matches!(
                                 e,
@@ -517,16 +539,22 @@ mod tests {
             |world, types| {
                 let mut world = world.clone();
                 world.asks_living_destroy_block = true;
-                let mut mob = Mob::new(
+                let mut mob = TestMob::new(
                     1,
                     Arc::new(types.types.get("minecraft:ravager").unwrap().clone()),
                     Vec3::new(0.5, 64.0, 0.5),
                     0.0,
                 );
                 mob.ground.horizontal_collision = true;
-                mob.ground.on_ground = true;
+                mob.base.flags.insert(BaseFlags::ON_GROUND);
                 let mut events = Vec::new();
-                ai_step(&mut mob, &world, &mut events);
+                ai_step(
+                    &mut mob.mob,
+                    &mob.base,
+                    mob.synced.read(),
+                    &world,
+                    &mut events,
+                );
                 assert!(!mob.ai.jumping);
                 assert!(
                     events
@@ -535,16 +563,22 @@ mod tests {
                 );
                 assert!(events.iter().any(|e| matches!(e, MobEvent::IfBroke { otherwise, .. } if matches!(otherwise.as_slice(), [MobEvent::Jump { mob: 1 }]))));
                 world.asks_living_destroy_block = false;
-                let mut mob = Mob::new(
+                let mut mob = TestMob::new(
                     2,
                     Arc::new(types.types.get("minecraft:ravager").unwrap().clone()),
                     Vec3::new(0.5, 64.0, 0.5),
                     0.0,
                 );
                 mob.ground.horizontal_collision = true;
-                mob.ground.on_ground = true;
+                mob.base.flags.insert(BaseFlags::ON_GROUND);
                 let mut events = Vec::new();
-                ai_step(&mut mob, &world, &mut events);
+                ai_step(
+                    &mut mob.mob,
+                    &mob.base,
+                    mob.synced.read(),
+                    &world,
+                    &mut events,
+                );
                 assert!(
                     !events
                         .iter()
@@ -559,6 +593,7 @@ mod tests {
 #[cfg(test)]
 mod sight_tests {
     use super::*;
+    use crate::mobs::TestMob;
     use crate::mobs::world::{test_player, with_built_test_world};
     use std::sync::Arc;
     use sunrise_core::geometry::Vec3;
@@ -589,14 +624,14 @@ mod sight_tests {
             world.player = Some(test_player(Vec3::new(0.5, 65.0, 10.5)));
             // (the mob's state, whether it sees the player), each on a new mob: sight is cached per tick.
             let sees = |stunned: i32, roar: i32, bite: i32| {
-                let mut m = Mob::new(
+                let mut m = TestMob::new(
                     1,
                     Arc::new(types.types["minecraft:ravager"].clone()),
                     Vec3::new(0.5, 65.0, 0.5),
                     0.0,
                 );
                 (m.extra.counter2, m.extra.anim_ticks, m.extra.counter) = (stunned, roar, bite);
-                m.sees(&world, Who::Player)
+                m.mob.sees(&m.base, &world, Who::Player)
             };
             assert!(sees(0, 0, 0), "a plain ravager sees a player in the open");
             assert!(
@@ -614,13 +649,13 @@ mod sight_tests {
     }
 
     fn blind_of_other_species(world: &MobWorld, types: &crate::mobs::MobTypes) -> bool {
-        let mut m = Mob::new(
+        let mut m = TestMob::new(
             2,
             Arc::new(types.types["minecraft:pillager"].clone()),
             Vec3::new(0.5, 65.0, 0.5),
             0.0,
         );
         (m.extra.counter2, m.extra.anim_ticks) = (40, 20);
-        !m.sees(world, Who::Player)
+        !m.mob.sees(&m.base, world, Who::Player)
     }
 }

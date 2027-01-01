@@ -64,8 +64,8 @@ pub trait LevelWeatherBackendMut {
     /// `ServerLevel.findLightningTargetAround`: the closest lightning rod near the column at
     /// `pos`'s `x` and `z`, else a living entity under open sky within 3 blocks of it, picked
     /// with the level random as vanilla does (so this moves later draws), else the top of the
-    /// column. Strikes nothing. None for a refused level, a stale or parked handle, a client and
-    /// an unloaded column.
+    /// column. Strikes nothing. Only entities in that level are candidates. None for a refused
+    /// level, a stale handle, a client and an unloaded column.
     fn level_lightning_target(&mut self, level: LevelRef, pos: [i32; 3]) -> Option<[i32; 3]>;
     /// Side: server.
     /// Strikes lightning at `at`, as summoning a `minecraft:lightning_bolt`

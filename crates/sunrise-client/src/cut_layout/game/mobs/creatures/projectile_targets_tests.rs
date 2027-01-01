@@ -3,8 +3,36 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use sunrise_core::geometry::Vec3;
-use sunrise_core::random::{LegacyRandom, RandomSource};
+use sunrise_core::random::RandomSource;
+use sunrise_sim::lan::playerdata::ints_uuid;
 use sunrise_sim::mobs::{Who, leash::Holder};
+use sunrise_sim::store::{key::EntityKey, owner::EntityOwner};
+
+fn entity_key(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    lp.common
+        .lv
+        .store
+        .by_id(mod_api::EntityId::new(id)?)?
+        .entity_key()
+}
+
+fn newest_id(
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    keys: impl Iterator<Item = EntityKey>,
+) -> u32 {
+    keys.map(|key| lp.common.lv.store.base(key).unwrap().id.get())
+        .max()
+        .unwrap()
+}
+
+fn body_by_id<'a, T>(
+    lp: &'a sunrise_gameplay::game::server_side::ServerTurn,
+    column: &'a sunrise_sim::store::column::SlotColumn<T>,
+    id: u32,
+) -> Option<(&'a T, &'a sunrise_sim::store::base::EntityBase)> {
+    let key = entity_key(lp, id)?;
+    Some((column.get(key)?, lp.common.lv.store.base(key)?))
+}
 
 #[derive(Deserialize)]
 pub(crate) struct Witness {
@@ -94,27 +122,31 @@ pub(crate) fn setup_game<'a>(
     resources: &'a mut Option<std::sync::Arc<sunrise_gameplay_common::game::Resources>>,
 ) -> sunrise_gameplay::game::game_tests::tests::TestServerGame<'a> {
     let mut fixture = sunrise_gameplay::game::game_tests::tests::server_game(resources);
-    let game = fixture.game_mut();
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.load_ticking_neighbourhood(0, 0);
-    assert!(game.run_command("forceload add 0 0"));
-    assert!(game.run_command("difficulty normal"));
-    // The Java oracle has a live player as the owner of its creative arrows and fireballs.
-    let mut player =
-        sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 12.5));
-    player.client_loaded = true;
-    game.player = Some(player);
-    sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(game, 1, 1);
-    for command in [
-        "gamerule spawn_mobs false",
-        "gamerule advance_time false",
-        "gamerule advance_weather false",
-        "gamerule mob_griefing true",
-        "gamerule entity_drops true",
-        "gamerule random_tick_speed 0",
-    ] {
-        let _ = game.run_command(command);
+    {
+        let game = fixture.game_mut();
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            lp.common.load_ticking_neighbourhood(0, 0);
+            assert!(game.run_command(lp, "forceload add 0 0"));
+            assert!(game.run_command(lp, "difficulty normal"));
+            // The Java oracle has a live player as the owner of its creative arrows and fireballs.
+            let mut player =
+                sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 12.5));
+            player.client_loaded = true;
+            game.hold_console_body(lp, Box::new(player));
+            sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(game, lp, 1, 1);
+            for command in [
+                "gamerule spawn_mobs false",
+                "gamerule advance_time false",
+                "gamerule advance_weather false",
+                "gamerule mob_griefing true",
+                "gamerule entity_drops true",
+                "gamerule random_tick_speed 0",
+            ] {
+                let _ = game.run_command(lp, command);
+            }
+        });
     }
     fixture
 }
@@ -122,26 +154,30 @@ pub(crate) fn setup_game<'a>(
 #[allow(unused_imports)]
 pub(crate) use sunrise_gameplay::game::server_side::creatures_server::projectile_targets_tests::clear_entities;
 
-pub(crate) fn reset_arena(game: &mut sunrise_gameplay::game::ServerGame<'_>, target: &str) {
-    clear_entities(game);
-    let _ = game.run_command("fill 0 63 0 9 63 9 minecraft:stone");
-    let _ = game.run_command("fill 0 64 0 9 70 9 minecraft:air");
-    let _ = game.run_command("fill 7 64 2 7 67 6 minecraft:stone");
+pub(crate) fn reset_arena(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    target: &str,
+) {
+    clear_entities(game, lp);
+    let _ = game.run_command(lp, "fill 0 63 0 9 63 9 minecraft:stone");
+    let _ = game.run_command(lp, "fill 0 64 0 9 70 9 minecraft:air");
+    let _ = game.run_command(lp, "fill 7 64 2 7 67 6 minecraft:stone");
     let wall = target == "painting"
         || target.starts_with("item_frame")
         || target.starts_with("glow_item_frame");
     if wall {
-        let _ = game.run_command("fill 4 64 2 4 66 6 minecraft:stone");
+        let _ = game.run_command(lp, "fill 4 64 2 4 66 6 minecraft:stone");
     }
     if target.starts_with("leash_knot") {
-        let _ = game.run_command("setblock 3 64 4 minecraft:oak_fence");
+        let _ = game.run_command(lp, "setblock 3 64 4 minecraft:oak_fence");
     }
-    game.set_mode(sunrise_command::args::GameMode::Spectator);
-    if let Some(p) = game.player.as_mut() {
+    game.set_mode(lp, sunrise_command::args::GameMode::Spectator);
+    if let Some(p) = lp.common.pl.player.as_mut() {
         p.position = Vec3::new(0.5, 64.0, 12.5);
         p.velocity = Vec3::ZERO;
     }
-    game.tick_server(false).unwrap();
+    game.tick_server(lp, false).unwrap();
 }
 
 pub(crate) use sunrise_gameplay::game::server_side::creatures_server::projectile_targets_tests::TrackedTarget;
@@ -160,32 +196,43 @@ pub(crate) use sunrise_gameplay::game::server_side::creatures_server::projectile
 
 pub(crate) fn summon_projectile(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     proj: &str,
     y0: f64,
     proj_seed: i64,
 ) -> (TrackedProj, Option<u32>) {
     if proj == "arrow_skeleton" {
-        assert!(game.run_command("summon minecraft:skeleton 0.5 64.0 2.5 {NoAI:1b,Silent:1b}"));
-        let skel_id = game.entities.mobs.last().unwrap().core.id;
-        let skel_uuid = Some(game.mob_uuid(skel_id));
+        assert!(game.run_command(
+            lp,
+            "summon minecraft:skeleton 0.5 64.0 2.5 {NoAI:1b,Silent:1b}"
+        ));
+        let skel_id = newest_id(lp, lp.common.lv.bodies.mobs.iter().map(|(key, _)| key));
+        let skel_uuid = Some(game.mob_uuid(lp, skel_id));
         let cmd =
             format!("summon minecraft:arrow 1.5 {y0} 4.5 {{pickup:1b,Motion:[1.0d,0.0d,0.0d]}}");
-        assert!(game.run_command(&cmd), "{cmd}");
-        let idx = game.entities.projectiles.len() - 1;
-        let id = game.entities.projectiles[idx].core.id;
-        game.entities.projectiles.update(idx, |p| {
-            p.entity_random().set_seed(proj_seed);
-            p.owner = Some(Who::Mob(skel_id));
-            p.owner_uuid = skel_uuid;
-            p.left_owner = true;
-        });
+        assert!(game.run_command(lp, &cmd), "{cmd}");
+        let id = newest_id(
+            lp,
+            lp.common.lv.bodies.projectiles.iter().map(|(key, _)| key),
+        );
+        let key = entity_key(lp, id).unwrap();
+        lp.common
+            .lv
+            .store
+            .random_mut(key)
+            .unwrap()
+            .set_seed(proj_seed);
+        let p = lp.common.lv.bodies.projectiles.get_mut(key).unwrap();
+        p.owner = Some(Who::Mob(skel_id));
+        p.owner_ref = skel_uuid.map(|uuid| EntityOwner::new(ints_uuid(uuid)));
+        p.left_owner = true;
         return (TrackedProj::Projectile(id), Some(skel_id));
     }
     let owned = proj.ends_with("_owned") || proj.ends_with("_creative");
     if proj.ends_with("_creative") {
-        game.set_mode(sunrise_command::args::GameMode::Creative);
+        game.set_mode(lp, sunrise_command::args::GameMode::Creative);
     } else if proj.ends_with("_owned") {
-        game.set_mode(sunrise_command::args::GameMode::Survival);
+        game.set_mode(lp, sunrise_command::args::GameMode::Survival);
     }
     let base = proj
         .trim_end_matches("_creative")
@@ -216,29 +263,40 @@ pub(crate) fn summon_projectile(
         ),
         other => panic!("unexpected witness projectile {other}"),
     };
-    assert!(game.run_command(&cmd), "{cmd}");
+    assert!(game.run_command(lp, &cmd), "{cmd}");
     if base == "trident" {
-        let idx = game.entities.tridents.len() - 1;
-        let id = game.entities.tridents[idx].core.id;
+        let id = newest_id(lp, lp.common.lv.bodies.tridents.iter().map(|(key, _)| key));
+        let key = entity_key(lp, id).unwrap();
         let owner_uuid = game.level.player_uuid;
-        game.entities.tridents.update(idx, |t| {
-            t.random = LegacyRandom::new(proj_seed);
-            if owned {
-                t.owner_uuid = owner_uuid;
-            }
-        });
+        lp.common
+            .lv
+            .store
+            .random_mut(key)
+            .unwrap()
+            .set_seed(proj_seed);
+        let t = lp.common.lv.bodies.tridents.get_mut(key).unwrap();
+        if owned {
+            t.owner_ref = owner_uuid.map(|uuid| EntityOwner::new(ints_uuid(uuid)));
+        }
         (TrackedProj::Trident(id), None)
     } else {
-        let idx = game.entities.projectiles.len() - 1;
-        let id = game.entities.projectiles[idx].core.id;
+        let id = newest_id(
+            lp,
+            lp.common.lv.bodies.projectiles.iter().map(|(key, _)| key),
+        );
+        let key = entity_key(lp, id).unwrap();
         let owner_uuid = game.level.player_uuid;
-        game.entities.projectiles.update(idx, |p| {
-            p.entity_random().set_seed(proj_seed);
-            if owned {
-                p.owner = Some(Who::Player);
-                p.owner_uuid = owner_uuid;
-            }
-        });
+        lp.common
+            .lv
+            .store
+            .random_mut(key)
+            .unwrap()
+            .set_seed(proj_seed);
+        let p = lp.common.lv.bodies.projectiles.get_mut(key).unwrap();
+        if owned {
+            p.owner = Some(Who::Player);
+            p.owner_ref = owner_uuid.map(|uuid| EntityOwner::new(ints_uuid(uuid)));
+        }
         (TrackedProj::Projectile(id), None)
     }
 }
@@ -248,17 +306,18 @@ pub(crate) use sunrise_gameplay::game::server_side::creatures_server::projectile
 
 pub(crate) fn check_case(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     case: &Case,
     proj_seed: i64,
     level_seed: i64,
 ) -> Vec<String> {
     let label = format!("{} x {}", case.target, case.projectile);
     let mut errors = Vec::new();
-    reset_arena(game, &case.target);
-    game.world.random.set_seed(level_seed);
+    reset_arena(game, lp, &case.target);
+    lp.common.lv.world.random.get_mut().set_seed(level_seed);
 
-    let tracked_target = summon_target(game, &case.target);
-    let box_now = target_bounds(game, tracked_target);
+    let tracked_target = summon_target(game, lp, &case.target);
+    let box_now = target_bounds(game, lp, tracked_target);
     let actual_box = [
         box_now.min_position().x,
         box_now.min_position().y,
@@ -280,23 +339,29 @@ pub(crate) fn check_case(
     }
 
     let (tracked_proj, skel_id) =
-        summon_projectile(game, &case.projectile, case.spawn_y, proj_seed);
-    game.world.random.set_seed(level_seed);
-    let mut seen_drops: std::collections::HashSet<u32> =
-        game.entities.dropped.iter().map(|d| d.core.id).collect();
+        summon_projectile(game, lp, &case.projectile, case.spawn_y, proj_seed);
+    lp.common.lv.world.random.get_mut().set_seed(level_seed);
+    let mut seen_drops: std::collections::HashSet<u32> = lp
+        .common
+        .lv
+        .bodies
+        .items
+        .iter()
+        .map(|(key, _)| lp.common.lv.store.base(key).unwrap().id.get())
+        .collect();
     let mut expected_drops: BTreeMap<String, u32> = BTreeMap::new();
     let mut actual_drops: BTreeMap<String, u32> = BTreeMap::new();
 
     for expected in &case.ticks[1..] {
         sunrise_gameplay_common::game::side_ops::events::TEST_POSTED_EVENTS
             .with(|e| *e.borrow_mut() = Some(Vec::new()));
-        game.tick_server(false).unwrap();
+        game.tick_server(lp, false).unwrap();
         let posted = sunrise_gameplay_common::game::side_ops::events::TEST_POSTED_EVENTS
             .with(|e| e.borrow_mut().take().unwrap_or_default());
 
         // Record new non-terrain item drops surviving the tick.
-        for d in &game.entities.dropped {
-            if seen_drops.insert(d.core.id) {
+        for (key, d) in lp.common.lv.bodies.items.iter() {
+            if seen_drops.insert(lp.common.lv.store.base(key).unwrap().id.get()) {
                 let item = d.stack.item.to_string();
                 if item != "minecraft:oak_fence" && item != "minecraft:cobblestone" {
                     *actual_drops.entry(item).or_default() += d.stack.count;
@@ -312,7 +377,7 @@ pub(crate) fn check_case(
         // Check projectile alive and bit-exact kinematics while alive.
         match tracked_proj {
             TrackedProj::Projectile(id) => {
-                let live = game.entities.projectiles.iter().find(|p| p.core.id == id);
+                let live = body_by_id(lp, &lp.common.lv.bodies.projectiles, id);
                 let alive = live.is_some();
                 if alive != expected.projectile.alive {
                     errors.push(format!(
@@ -320,19 +385,22 @@ pub(crate) fn check_case(
                         expected.tick, expected.projectile.alive
                     ));
                 }
-                if let Some(p) = live {
-                    let pos_b = vec_bits(p.core.position);
-                    let vel_b = vec_bits(p.core.velocity);
+                if let Some((p, base)) = live {
+                    let pos_b = vec_bits(base.position());
+                    let vel_b = vec_bits(base.velocity);
                     if pos_b != expected.projectile.pos_bits {
                         errors.push(format!(
                             "{label} t={}: proj pos expected {:?} got {:?} ({:?})",
-                            expected.tick, expected.projectile.pos_bits, pos_b, p.core.position
+                            expected.tick,
+                            expected.projectile.pos_bits,
+                            pos_b,
+                            base.position()
                         ));
                     }
                     if vel_b != expected.projectile.vel_bits {
                         errors.push(format!(
                             "{label} t={}: proj vel expected {:?} got {:?} ({:?})",
-                            expected.tick, expected.projectile.vel_bits, vel_b, p.core.velocity
+                            expected.tick, expected.projectile.vel_bits, vel_b, base.velocity
                         ));
                     }
                     if let Some(exp_ig) = expected.projectile.in_ground {
@@ -347,7 +415,7 @@ pub(crate) fn check_case(
                 }
             }
             TrackedProj::Trident(id) => {
-                let live = game.entities.tridents.iter().find(|t| t.core.id == id);
+                let live = body_by_id(lp, &lp.common.lv.bodies.tridents, id);
                 let alive = live.is_some();
                 if alive != expected.projectile.alive {
                     errors.push(format!(
@@ -355,19 +423,22 @@ pub(crate) fn check_case(
                         expected.tick, expected.projectile.alive
                     ));
                 }
-                if let Some(t) = live {
-                    let pos_b = vec_bits(t.core.position);
-                    let vel_b = vec_bits(t.core.velocity);
+                if let Some((t, base)) = live {
+                    let pos_b = vec_bits(base.position());
+                    let vel_b = vec_bits(base.velocity);
                     if pos_b != expected.projectile.pos_bits {
                         errors.push(format!(
                             "{label} t={}: trident pos expected {:?} got {:?} ({:?})",
-                            expected.tick, expected.projectile.pos_bits, pos_b, t.core.position
+                            expected.tick,
+                            expected.projectile.pos_bits,
+                            pos_b,
+                            base.position()
                         ));
                     }
                     if vel_b != expected.projectile.vel_bits {
                         errors.push(format!(
                             "{label} t={}: trident vel expected {:?} got {:?} ({:?})",
-                            expected.tick, expected.projectile.vel_bits, vel_b, t.core.velocity
+                            expected.tick, expected.projectile.vel_bits, vel_b, base.velocity
                         ));
                     }
                     if let Some(exp_ig) = expected.projectile.in_ground
@@ -391,7 +462,7 @@ pub(crate) fn check_case(
         }
 
         // Check target liveness and target-specific state.
-        let t_alive = target_alive(game, tracked_target);
+        let t_alive = target_alive(game, lp, tracked_target);
         if t_alive != expected.target.alive {
             errors.push(format!(
                 "{label} t={}: target alive expected {} got {t_alive}",
@@ -400,17 +471,17 @@ pub(crate) fn check_case(
         }
         match tracked_target {
             TrackedTarget::Stand(id) => {
-                if let Some(a) = game.entities.armor_stands.iter().find(|a| a.core.id == id)
-                    && a.fire_ticks != expected.target.fire_ticks
+                if let Some((_, base)) = body_by_id(lp, &lp.common.lv.bodies.armor_stands, id)
+                    && base.fire_ticks != expected.target.fire_ticks
                 {
                     errors.push(format!(
                         "{label} t={}: stand fire_ticks expected {} got {}",
-                        expected.tick, expected.target.fire_ticks, a.fire_ticks
+                        expected.tick, expected.target.fire_ticks, base.fire_ticks
                     ));
                 }
             }
             TrackedTarget::Frame(id) => {
-                if let Some(f) = game.entities.item_frames.iter().find(|f| f.id == id) {
+                if let Some((f, _)) = body_by_id(lp, &lp.common.lv.bodies.item_frames, id) {
                     let item = f.item.as_ref().map(|s| s.item.to_string());
                     if item != expected.target.item {
                         errors.push(format!(
@@ -422,7 +493,11 @@ pub(crate) fn check_case(
             }
             TrackedTarget::Falling(_) => {
                 if expected.target.block_at_floor.as_deref() == Some("minecraft:sand") {
-                    let block = &*game.res.facts().get(game.world.block(3, 64, 4)).name;
+                    let block = &*game
+                        .res
+                        .facts()
+                        .get(lp.common.lv.world.block(3, 64, 4))
+                        .name;
                     if block != "minecraft:sand" {
                         errors.push(format!(
                             "{label} t={}: floor block expected minecraft:sand got {block}",
@@ -435,12 +510,8 @@ pub(crate) fn check_case(
                 if expected.tick == case.ticks.len() - 1
                     && let Some(exp_leashed) = expected.target.pig_leashed
                 {
-                    let leashed = game
-                        .entities
-                        .mobs
-                        .iter()
-                        .find(|m| m.core.id == pig_id)
-                        .is_some_and(|m| matches!(m.extra.leash, Some(Holder::Knot(_))));
+                    let leashed = body_by_id(lp, &lp.common.lv.bodies.mobs, pig_id)
+                        .is_some_and(|(m, _)| matches!(m.extra.leash, Some(Holder::Knot(_))));
                     if leashed != exp_leashed {
                         errors.push(format!(
                             "{label} t={}: pig leashed expected {exp_leashed} got {leashed}",
@@ -538,15 +609,18 @@ pub(crate) fn run_family(filter: impl Fn(&str) -> bool) {
     let game = fixture.game_mut();
     let mut failures = Vec::new();
     let mut ran = 0usize;
-    for case in witness.cases.iter().filter(|c| filter(&c.target)) {
-        ran += 1;
-        failures.extend(check_case(
-            game,
-            case,
-            witness.projectile_seed,
-            witness.level_seed,
-        ));
-    }
+    game.with_turn(|game, lp| {
+        for case in witness.cases.iter().filter(|c| filter(&c.target)) {
+            ran += 1;
+            failures.extend(check_case(
+                game,
+                lp,
+                case,
+                witness.projectile_seed,
+                witness.level_seed,
+            ));
+        }
+    });
     assert!(ran > 0, "no witness cases matched filter");
     assert!(
         failures.is_empty(),

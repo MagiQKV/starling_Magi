@@ -9,10 +9,11 @@ use crate::{
     registry::{BlockRegistry, BlockStateId},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     io,
     sync::Arc,
 };
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::geometry::{Direction, ShapeOp, VoxelShape};
 
 const NO_RULES: u32 = u32::MAX;
@@ -95,8 +96,8 @@ impl NeighborSet {
 /// client tag sync (join or `/reload`) can recompile those blocks without reloading
 /// occlusion geometry.
 struct TagRuleSource {
-    skip_blocks: BTreeMap<String, Vec<mod_api::FaceRule>>,
-    hides_blocks: BTreeMap<String, Vec<mod_api::FaceRule>>,
+    skip_blocks: BTreeMap<String, Vec<mod_api::FaceRule>>, // LOOKUP
+    hides_blocks: BTreeMap<String, Vec<mod_api::FaceRule>>, // LOOKUP
 }
 
 #[derive(Clone, Copy)]
@@ -121,7 +122,7 @@ pub struct FaceVisibility {
     faces: Arc<[VoxelShape]>,
     rule_lists: Arc<[Box<[CompiledRule]>]>,
     tag_sources: Option<Arc<TagRuleSource>>,
-    cache: HashMap<(u32, u32), bool>,
+    cache: FxHashMap<(u32, u32), bool>, // LOOKUP
 }
 
 fn rule_uses_tag(rule: &mod_api::FaceRule) -> bool {
@@ -165,9 +166,10 @@ fn coalesce_ranges(ids: &[u32]) -> Box<[(u32, u32)]> {
 
 fn matches_properties(
     state: &BlockState,
-    required: &BTreeMap<String, String>,
+    required: &BTreeMap<String, String>, // LOOKUP
     same: &[(&str, &str)],
 ) -> bool {
+    // ORDER-FREE: all-must-match bool
     for (k, v) in required {
         if state.properties.get(k) != Some(v) {
             return false;
@@ -185,8 +187,8 @@ fn compile_rule_for_state(
     rule: &mod_api::FaceRule,
     own_state: &BlockState,
     registry: &BlockRegistry,
-    block_states: &HashMap<&str, Vec<u32>>,
-    block_tags: &BTreeMap<String, BTreeSet<String>>,
+    block_states: &FxHashMap<&str, Vec<u32>>, // LOOKUP
+    block_tags: &BTreeMap<String, BTreeSet<String>>, // LOOKUP
 ) -> Option<CompiledRule> {
     let faces = rule.faces.mask();
     if faces == 0 {
@@ -289,8 +291,8 @@ fn compile_rules_for_state(
     rules: &[mod_api::FaceRule],
     own_state: &BlockState,
     registry: &BlockRegistry,
-    block_states: &HashMap<&str, Vec<u32>>,
-    block_tags: &BTreeMap<String, BTreeSet<String>>,
+    block_states: &FxHashMap<&str, Vec<u32>>, // LOOKUP
+    block_tags: &BTreeMap<String, BTreeSet<String>>, // LOOKUP
 ) -> Box<[CompiledRule]> {
     rules
         .iter()
@@ -304,7 +306,7 @@ fn compile_rules_for_state(
 fn intern_rules(
     compiled: Box<[CompiledRule]>,
     rule_lists: &mut Vec<Box<[CompiledRule]>>,
-    dedup: &mut HashMap<Box<[CompiledRule]>, u32>,
+    dedup: &mut FxHashMap<Box<[CompiledRule]>, u32>, // LOOKUP
 ) -> u32 {
     if let Some(&idx) = dedup.get(&compiled) {
         return idx;
@@ -315,8 +317,8 @@ fn intern_rules(
     idx
 }
 
-fn block_states_index(registry: &BlockRegistry) -> HashMap<&str, Vec<u32>> {
-    let mut map: HashMap<&str, Vec<u32>> = HashMap::new();
+fn block_states_index(registry: &BlockRegistry) -> FxHashMap<&str, Vec<u32>> {
+    let mut map: FxHashMap<&str, Vec<u32>> = FxHashMap::default(); // LOOKUP
     for id in 0..registry.len() {
         if let Some(state) = registry.state(BlockStateId(id as u32)) {
             map.entry(state.name.as_str()).or_default().push(id as u32);
@@ -334,7 +336,7 @@ impl FaceVisibility {
             faces: Arc::new([VoxelShape::empty(), VoxelShape::block()]),
             rule_lists: Arc::new([]),
             tag_sources: None,
-            cache: HashMap::new(),
+            cache: FxHashMap::default(),
         }
     }
 
@@ -350,15 +352,15 @@ impl FaceVisibility {
 
     pub fn new(
         occlusion: &CachedCollisionRegistry<'_>,
-        definitions: &BTreeMap<String, RenderDefinition>,
+        definitions: &BTreeMap<String, RenderDefinition>, // LOOKUP
     ) -> io::Result<Self> {
         Self::new_with_tags(occlusion, definitions, &BTreeMap::new())
     }
 
     pub fn new_with_tags(
         occlusion: &CachedCollisionRegistry<'_>,
-        definitions: &BTreeMap<String, RenderDefinition>,
-        block_tags: &BTreeMap<String, BTreeSet<String>>,
+        definitions: &BTreeMap<String, RenderDefinition>, // LOOKUP
+        block_tags: &BTreeMap<String, BTreeSet<String>>,  // LOOKUP
     ) -> io::Result<Self> {
         let registry = occlusion.registry();
         let has_any_rules = definitions
@@ -367,10 +369,11 @@ impl FaceVisibility {
         let block_states = if has_any_rules {
             block_states_index(registry)
         } else {
-            HashMap::new()
+            FxHashMap::default()
         };
-        let mut tag_skip_blocks: BTreeMap<String, Vec<mod_api::FaceRule>> = BTreeMap::new();
-        let mut tag_hides_blocks: BTreeMap<String, Vec<mod_api::FaceRule>> = BTreeMap::new();
+        let mut tag_skip_blocks: BTreeMap<String, Vec<mod_api::FaceRule>> = BTreeMap::new(); // LOOKUP
+        let mut tag_hides_blocks: BTreeMap<String, Vec<mod_api::FaceRule>> = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: collected into sorted BTreeMaps
         for (name, def) in definitions {
             if let Some(rules) = &def.skip_rules
                 && rules.iter().any(rule_uses_tag)
@@ -385,9 +388,9 @@ impl FaceVisibility {
         // IDs 0 and 1 represent the canonical empty/full face singletons used
         // by BlockState.initCache; other empty-like shapes retain their identity.
         let mut faces = vec![VoxelShape::empty(), VoxelShape::block()];
-        let mut shape_faces: HashMap<*const VoxelShape, ([u32; 6], bool)> = HashMap::new();
+        let mut shape_faces: FxHashMap<*const VoxelShape, ([u32; 6], bool)> = FxHashMap::default(); // LOOKUP
         let mut rule_lists: Vec<Box<[CompiledRule]>> = Vec::new();
-        let mut dedup: HashMap<Box<[CompiledRule]>, u32> = HashMap::new();
+        let mut dedup: FxHashMap<Box<[CompiledRule]>, u32> = FxHashMap::default(); // LOOKUP
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             let state = registry
@@ -528,7 +531,7 @@ impl FaceVisibility {
             faces: faces.into(),
             rule_lists: rule_lists.into(),
             tag_sources,
-            cache: HashMap::new(),
+            cache: FxHashMap::default(),
         })
     }
 
@@ -537,13 +540,13 @@ impl FaceVisibility {
     pub fn rebuild_for_tags(
         &self,
         registry: &BlockRegistry,
-        block_tags: &BTreeMap<String, BTreeSet<String>>,
+        block_tags: &BTreeMap<String, BTreeSet<String>>, // LOOKUP
     ) -> Option<Self> {
         let sources = self.tag_sources.as_ref()?;
         let block_states = block_states_index(registry);
         let mut new_states = self.states.to_vec();
         let mut new_rule_lists: Vec<Box<[CompiledRule]>> = Vec::new();
-        let mut dedup: HashMap<Box<[CompiledRule]>, u32> = HashMap::new();
+        let mut dedup: FxHashMap<Box<[CompiledRule]>, u32> = FxHashMap::default(); // LOOKUP
         for (id, entry) in new_states.iter_mut().enumerate() {
             let state = registry.state(BlockStateId(id as u32))?;
             if let Some(rules) = sources.skip_blocks.get(&state.name) {
@@ -585,7 +588,7 @@ impl FaceVisibility {
             faces: self.faces.clone(),
             rule_lists: new_rule_lists.into(),
             tag_sources: self.tag_sources.clone(),
-            cache: HashMap::new(),
+            cache: FxHashMap::default(),
         })
     }
 

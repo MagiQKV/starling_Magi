@@ -1,9 +1,9 @@
 //! A camel husk never breeds, an unsaddled camel sits down under its rider,
 //! and a camel is tempted by cactus.
 use super::*;
-use crate::mobs::MobType;
 use crate::mobs::ai::{feed_animal, takes_food};
 use crate::mobs::world::with_test_world;
+use crate::mobs::{MobType, TestMob};
 use std::sync::Arc;
 use sunrise_core::random::LegacyRandom;
 
@@ -18,12 +18,12 @@ fn a_camel_husk_never_breeds() {
         let husk = Arc::new(types.types["minecraft:camel_husk"].clone());
         let camel = Arc::new(types.types["minecraft:camel"].clone());
         let make = |id: u32, kind: Arc<MobType>, x: f64, in_love: bool| {
-            let mut m = Mob::new(id, kind, Vec3::new(x, 64.0, 0.5), 0.0);
+            let mut m = TestMob::new(id, kind, Vec3::new(x, 64.0, 0.5), 0.0);
             register(&mut m);
             if in_love {
                 m.extra.in_love = 600;
             }
-            m.ground.on_ground = true;
+            m.base.flags.insert(BaseFlags::ON_GROUND);
             m
         };
         mobs = Some((
@@ -39,30 +39,42 @@ fn a_camel_husk_never_breeds() {
         return;
     };
     let seen = [
-        husk_partner.seen(None, &crate::items::Items::empty()),
-        camel_partner.seen(None, &crate::items::Items::empty()),
+        husk_partner.seen(
+            &crate::mobs::EmptyRides,
+            None,
+            &crate::items::Items::empty(),
+        ),
+        camel_partner.seen(
+            &crate::mobs::EmptyRides,
+            None,
+            &crate::items::Items::empty(),
+        ),
     ];
     let ran = with_test_world(&seen, |w, _| {
         let mut lr = crate::health::TestLevel::new(0);
         let mut events = Vec::new();
         let husk_breeds = {
             let mut cx = Cx {
+                base: &mut husk.base,
+                synced: &mut husk.synced,
                 w,
                 level: &mut lr.level(),
                 events: &mut events,
             };
-            Breed::new(1.0).can_use(&mut husk, &mut cx)
+            Breed::new(1.0).can_use(&mut husk.mob, &mut cx)
         };
         assert!(!husk_breeds, "a camel husk has no partner to breed with");
         assert!(events.is_empty());
         // The control: a camel in love still finds the other camel.
         let camel_breeds = {
             let mut cx = Cx {
+                base: &mut camel.base,
+                synced: &mut camel.synced,
                 w,
                 level: &mut lr.level(),
                 events: &mut events,
             };
-            Breed::new(1.0).can_use(&mut camel, &mut cx)
+            Breed::new(1.0).can_use(&mut camel.mob, &mut cx)
         };
         assert!(camel_breeds, "a camel in love still breeds");
     });
@@ -70,8 +82,20 @@ fn a_camel_husk_never_breeds() {
     // `Animal.mobInteract` asks `canFallInLove` before it sets love mode, so a
     // husk fed its food never even starts (its `canBeABaby` is false too).
     let mut level = LegacyRandom::new(0);
-    assert!(!takes_food(&fed), "a husk never falls in love over food");
-    assert!(feed_animal(&mut fed, &mut level, None).is_none());
+    assert!(
+        !takes_food(&fed.mob, fed.synced.read()),
+        "a husk never falls in love over food"
+    );
+    assert!(
+        feed_animal(
+            &mut fed.mob,
+            &mut fed.base,
+            &mut fed.synced,
+            &mut level,
+            None
+        )
+        .is_none()
+    );
     assert_eq!(fed.extra.in_love, 0);
 }
 
@@ -87,7 +111,7 @@ fn an_unsaddled_camel_sits_down_under_its_rider() {
         assert!(
             with_test_world(&[], |_, types| {
                 let kind = Arc::new(types.types["minecraft:camel"].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let mut m = TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
                 m.extra.set_saddled(saddled);
                 if rider {
                     m.rider = Some(crate::mobs::equine::Rider::default());
@@ -97,20 +121,22 @@ fn an_unsaddled_camel_sits_down_under_its_rider() {
             "vanilla data is missing"
         );
         let mut m = camel?;
-        m.age = 1000;
+        m.base.tick_count = 1000;
         m.extra.egg_time = 0;
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         let mut started = false;
         assert!(
             with_test_world(&[], |w, _| {
                 let mut lr = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
                 let mut cx = Cx {
+                    base: &mut m.base,
+                    synced: &mut m.synced,
                     w,
                     level: &mut lr.level(),
                     events: &mut events,
                 };
-                started = (0..64).any(|_| RandomSitting.can_use(&mut m, &mut cx));
+                started = (0..64).any(|_| RandomSitting.can_use(&mut m.mob, &mut cx));
             }),
             "vanilla data is missing"
         );

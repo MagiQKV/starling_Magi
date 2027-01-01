@@ -2,12 +2,17 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use flate2::Compression;
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use prost::Message;
 use sunrise_perf_format::v1::{
-    Capture, HealthSample, SampleProfile, Side, Stop, StringEntry, Warning, WarningCode,
+    BenchResult, Capture, HealthSample, SampleProfile, Side, Stop, StringEntry, Warning,
+    WarningCode,
 };
-use sunrise_perf_format::{Field, PartMerger, StringSend, WriterThread};
+use sunrise_perf_format::{
+    CaptureWriter, Field, PartMerger, StringSend, WriterThread, copy_with_field,
+};
 
 /// A file that blocks every write until the test opens it, standing in for a stalled disk.
 #[derive(Clone, Default)]
@@ -208,4 +213,66 @@ fn a_dead_writer_returns_its_own_error_after_a_failed_final_send() {
         panic!("expected the disk error");
     };
     assert_eq!(error.to_string(), "capture disk failed");
+}
+
+#[test]
+fn copy_with_field_appends_bench_preserving_existing_and_unknown_fields() {
+    let mut writer = CaptureWriter::new(Vec::new()).unwrap();
+    writer.write(health(Side::Client, 1.5)).unwrap();
+    // Wire field 100 (length-delimited, 4 bytes) stands in for a newer schema field.
+    let unknown = [0xa2, 0x06, 0x04, b'k', b'e', b'p', b't'];
+    writer.write_raw(&unknown).unwrap();
+    writer
+        .write(Field::Stop(Stop {
+            side: Side::Client as i32,
+            t: 2.0,
+            ..Default::default()
+        }))
+        .unwrap();
+    let original = writer.finish().unwrap();
+
+    let bench = BenchResult {
+        side: Side::Client as i32,
+        format: "sunrise-benchmark-report".into(),
+        report_json: r#"{"format":"sunrise-benchmark-report","version":1}"#.into(),
+        corpus_id: String::new(),
+    };
+    let appended = copy_with_field(&original[..], Vec::new(), Field::Bench(bench.clone())).unwrap();
+
+    let mut inflated = Vec::new();
+    GzDecoder::new(&appended[..])
+        .read_to_end(&mut inflated)
+        .unwrap();
+    assert!(inflated.windows(unknown.len()).any(|w| w == unknown));
+    let capture = Capture::decode(&inflated[..]).unwrap();
+    assert_eq!(capture.format, 1);
+    assert_eq!(capture.health.len(), 1);
+    assert_eq!(capture.health[0].t, 1.5);
+    assert_eq!(capture.stop.len(), 1);
+    assert_eq!(capture.bench, std::slice::from_ref(&bench));
+
+    let empty_err = copy_with_field(&[][..], Vec::new(), Field::Bench(bench.clone())).unwrap_err();
+    assert_eq!(empty_err.kind(), io::ErrorKind::UnexpectedEof);
+    let empty_gzip = GzEncoder::new(Vec::new(), Compression::default())
+        .finish()
+        .unwrap();
+    let empty_member_err =
+        copy_with_field(&empty_gzip[..], Vec::new(), Field::Bench(bench.clone())).unwrap_err();
+    assert_eq!(empty_member_err.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(
+        copy_with_field(
+            &original[..original.len() - 1],
+            Vec::new(),
+            Field::Bench(bench.clone()),
+        )
+        .is_err()
+    );
+    assert!(
+        copy_with_field(
+            &original[..original.len() / 2],
+            Vec::new(),
+            Field::Bench(bench),
+        )
+        .is_err()
+    );
 }

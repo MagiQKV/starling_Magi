@@ -4,6 +4,7 @@
 //! caches, the renderer's bookkeeping and the GPU allocator's resources by
 //! label say where it goes. `unattributed_mb` is what the named parts leave.
 use crate::game::ServerGame;
+use crate::game::server_side::creatures_server::borrowed_tick::mob_synced_ref;
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -28,6 +29,13 @@ pub(in crate::game::server_side) fn vec_bytes<T>(v: &Vec<T>) -> usize {
 
 pub(in crate::game::server_side) fn string_bytes(s: &Option<String>) -> usize {
     s.as_ref().map_or(0, String::capacity)
+}
+
+fn custom_name_bytes(name: Option<&sunrise_core::nbt::Tag>) -> usize {
+    match name {
+        Some(sunrise_core::nbt::Tag::String(text)) => text.0.capacity() * size_of::<u16>(),
+        _ => 0,
+    }
 }
 
 /// The `limit` rows with the biggest key first, ties by name.
@@ -110,15 +118,27 @@ pub(in crate::game::server_side) fn chunk_send_census(hub: &Hub) -> ChunkSend {
 
 impl ServerGame<'_> {
     /// Copy one Arc per column, not its sections or block data.
-    pub(in crate::game) fn census_chunks(&self) -> Vec<Arc<Chunk>> {
-        std::iter::once(&self.common.world)
-            .chain(self.server.levels.0.parked_worlds())
+    pub(in crate::game) fn census_chunks(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Vec<Arc<Chunk>> {
+        std::iter::once(&lp.common.lv.world)
+            .chain(
+                self.server
+                    .levels
+                    .0
+                    .iter_home()
+                    .map(|(_, l)| &l.common.world),
+            )
             .flat_map(|w| w.chunks.values().cloned())
             .collect()
     }
 
     /// The entities of every level by type; a record's bytes are its struct and the buffers its fields own.
-    pub(in crate::game::server_side) fn entity_census(&self) -> Entities {
+    pub(in crate::game::server_side) fn entity_census(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Entities {
         let record = [
             size_of::<sunrise_sim::entities::ItemEntity>(),
             size_of::<sunrise_sim::entities::ExperienceOrb>(),
@@ -126,13 +146,20 @@ impl ServerGame<'_> {
             size_of::<super::minecarts::Minecart>(),
             size_of::<sunrise_gameplay_common::game::boats_common::Boat>(),
         ];
-        let mut by_type: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        let mut level = |mobs: &[sunrise_sim::mobs::Mob], loose: [usize; 5]| {
-            for m in mobs.iter().filter(|m| !m.removed) {
+        let mut by_type: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // LOOKUP
+        let mut level = |lv: &sunrise_gameplay_common::game::CommonLevel, loose: [usize; 5]| {
+            for (key, m) in lv
+                .bodies
+                .mobs
+                .iter()
+                .filter(|(key, _)| lv.store.base(*key).is_some_and(|base| !base.is_removed()))
+            {
+                let custom_name =
+                    mob_synced_ref(&lv.store, key).and_then(|synced| synced.custom_name());
                 let bytes = size_of::<sunrise_sim::mobs::Mob>()
                     + size_of_val(&*m.ai)
                     + vec_bytes(&m.outbox)
-                    + string_bytes(&m.custom_name)
+                    + custom_name_bytes(custom_name)
                     + string_bytes(&m.standing_on)
                     + string_bytes(&m.skin)
                     + string_bytes(&m.cape);
@@ -151,29 +178,21 @@ impl ServerGame<'_> {
             }
         };
         level(
-            &self.common.entities.mobs,
-            [
-                self.common.entities.dropped.len(),
-                self.common.entities.orbs.len(),
-                self.common.entities.projectiles.len(),
-                self.common.entities.carts.len(),
-                self.common.entities.boats.len(),
-            ],
+            &lp.common.lv,
+            crate::game::server_side::levels::entity_counts(&lp.common.lv).loose(),
         );
-        for dim in self.server.levels.0.parked_dims() {
-            if let Some(mobs) = self.server.levels.0.parked_mobs(dim) {
-                let loose = self
-                    .server
-                    .levels
-                    .0
-                    .parked_entity_counts(dim)
-                    .unwrap_or_default();
-                level(mobs, loose);
-            }
+        for (dim, home) in self.server.levels.0.iter_home() {
+            let loose = self
+                .server
+                .levels
+                .0
+                .home_entity_counts(dim)
+                .unwrap_or_default();
+            level(&home.common, loose);
         }
-        let count = by_type.values().map(|r| r.0).sum();
-        let bytes = by_type.values().map(|r| r.1).sum();
-        let rows = by_type.into_iter().map(|(id, (n, b))| (id, b, n)).collect();
+        let count = by_type.values().map(|r| r.0).sum(); // ORDER-FREE: sorted keys
+        let bytes = by_type.values().map(|r| r.1).sum(); // ORDER-FREE: sorted keys
+        let rows = by_type.into_iter().map(|(id, (n, b))| (id, b, n)).collect(); // ORDER-FREE: sorted keys
         Entities {
             count,
             total_mb: mb(bytes),
@@ -186,24 +205,33 @@ impl ServerGame<'_> {
     }
 
     /// This game's own server parts: it is a dedicated server, or the single-player server thread.
-    pub(in crate::game::server_side) fn server_side(&self) -> ServerSide {
+    pub(in crate::game::server_side) fn server_side(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> ServerSide {
         let (players, chunk_send) = match &self.server.lan {
             Some(host) => (player_census(&host.hub), chunk_send_census(&host.hub)),
             None => (Players::default(), ChunkSend::default()),
         };
         let (mut generation, mut light) = {
-            let q = self.server.streaming.queue_census();
+            let q = lp.lv.streaming.queue_census();
             (q.generation, q.light)
         };
-        for streaming in self.server.levels.0.parked_streamings() {
+        for streaming in self
+            .server
+            .levels
+            .0
+            .iter_home()
+            .map(|(_, l)| &l.server.streaming)
+        {
             let q = streaming.queue_census();
             generation = (generation.0 + q.generation.0, generation.1 + q.generation.1);
             light = (light.0 + q.light.0, light.1 + q.light.1);
         }
         ServerSide {
-            chunks: self.census_chunks(),
-            generation: Generation::of(&self.server.streaming),
-            entities: self.entity_census(),
+            chunks: self.census_chunks(lp),
+            generation: Generation::of(&lp.lv.streaming),
+            entities: self.entity_census(lp),
             players,
             chunk_send,
             light_queue: Queue {
@@ -218,17 +246,23 @@ impl ServerGame<'_> {
         }
     }
 
-    pub(in crate::game) fn server_memory_inputs(&self) -> MemoryInputs {
+    pub(in crate::game) fn server_memory_inputs(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> MemoryInputs {
         MemoryInputs {
-            render_distance: self.server.streaming.radius,
+            render_distance: lp.lv.streaming.radius,
             client: None,
             far: None,
         }
     }
 
-    pub(in crate::game) fn server_memory_report(&self) -> MemoryReport {
-        self.server_memory_inputs()
-            .report(Some(self.server_side()), || true, || None)
+    pub(in crate::game) fn server_memory_report(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> MemoryReport {
+        self.server_memory_inputs(lp)
+            .report(Some(self.server_side(lp)), || true, || None)
             .expect("a manual census cannot be canceled")
     }
 }
@@ -317,68 +351,6 @@ pub(in crate::game) mod tests {
         ];
         let names: Vec<_> = biggest(rows, 2).into_iter().map(|r| r.0).collect();
         assert_eq!(names, ["c", "a"]);
-    }
-
-    #[cfg(any())]
-    #[test]
-    #[ignore = "daily"]
-    fn a_servers_report_names_its_entities_and_players_and_leaves_the_rest_unattributed() {
-        use crate::game::test_pos_guest_tests::{GUEST, game};
-        use sunrise_sim::mobs::Mob;
-        let mut resources = None;
-        let mut game = game(&mut resources);
-        game.options.dedicated = Some(Vec::new());
-        for (id, kind) in [(1, "cow"), (2, "cow"), (3, "pig")] {
-            let kind = game
-                .res
-                .mob_types()
-                .get(&format!("minecraft:{kind}"))
-                .unwrap()
-                .clone();
-            game.entities.mobs.push(Mob::new(
-                id,
-                kind,
-                sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5),
-                0.0,
-            ));
-        }
-        // The fixture's guest has no reader, and a packet nobody will read is dropped rather than
-        // kept, so its bytes are not counted (`PlayerSender::publish_reserved`). A queue is counted
-        // while its reader is still to come: this one outlives the report.
-        let (tx, queue) = channel();
-        game.side
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .guests
-            .update(0, |guest| {
-                guest.sender = sunrise_sim::lan::PlayerSender::new(tx, Arc::default());
-                guest.sender.send(vec![0; 3 << 20]);
-            });
-        let report = game.memory_report();
-        drop(queue);
-        let by_type: std::collections::BTreeMap<_, _> = report
-            .entities
-            .as_ref()
-            .unwrap()
-            .by_type
-            .iter()
-            .map(|(id, n, _)| (id.as_str(), *n))
-            .collect();
-        assert_eq!((by_type["minecraft:cow"], by_type["minecraft:pig"]), (2, 1));
-        let players = report.players.as_ref().unwrap();
-        assert_eq!(players.count, 1);
-        assert_eq!(players.send_queue[0].0, GUEST);
-        assert_eq!(players.send_queue[0].2, 3.0);
-        assert!(report.client_columns.is_none() && report.columns.is_some());
-        let resident = report.process.resident_mb.unwrap();
-        let rest = report.unattributed_mb.unwrap();
-        assert!(
-            (rest - (resident - report.named_mb)).abs() <= 0.15,
-            "{rest} {resident} {}",
-            report.named_mb
-        );
     }
 
     #[test]

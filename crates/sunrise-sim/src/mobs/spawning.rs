@@ -2,7 +2,7 @@
 //! species' spawn predicate (`checkAnimalSpawnRules`, `checkMonsterSpawnRules`,
 //! water animals, bats...), and `finalizeSpawn` (variants, colours, babies,
 //! equipment).
-use super::{Mob, MobWorld, Species, farm::Climate};
+use super::{Mob, MobSyncedWork, MobWorld, Species, farm::Climate};
 
 /// Biome facts finalizeSpawn and the spawn rules read.
 #[derive(Clone, Copy, Debug, Default)]
@@ -111,10 +111,10 @@ impl LocalDifficulty {
 /// A baby from `Animal.spawnChildFromBreeding`: `getBreedOffspring` creates
 /// it without `finalizeSpawn`, so it never ran `Mob.finalizeSpawn`. Undoes
 /// that part of finalizeSpawn: no `random_spawn_bonus`, right-handed.
-pub fn bred_offspring(m: &mut Mob) {
+pub fn bred_offspring(m: &mut Mob, synced: &mut MobSyncedWork) {
     use super::finalize::{Attr, remove_modifier};
     remove_modifier(m, Attr::FollowRange, "minecraft:random_spawn_bonus");
-    m.extra.left_handed = false;
+    synced.set_left_handed(false);
 }
 /// VillagerType.byBiome
 pub fn villager_type(b: &BiomeFacts) -> u8 {
@@ -138,6 +138,7 @@ pub fn villager_type(b: &BiomeFacts) -> u8 {
 pub(in crate::mobs) mod tests {
     use super::*;
     use crate::mobs::finalize::{Attr, has_modifier, value};
+    use sunrise_core::random::RandomSource;
 
     fn types() -> Option<crate::mobs::MobTypes> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -173,17 +174,26 @@ pub(in crate::mobs) mod tests {
         fn no_collision(&self, _: sunrise_core::geometry::Aabb) -> bool {
             true
         }
-        fn free_chicken(&self, _: sunrise_core::geometry::Aabb) -> Option<u32> {
+        fn free_chicken(&self, _: sunrise_core::geometry::Aabb) -> Option<mod_api::EntityId> {
             None
         }
-        fn ride_chicken(&mut self, _: u32, _: u32) {}
+        fn ride_chicken(&mut self, _: mod_api::EntityId, _: mod_api::EntityId) {}
         fn game_time(&self) -> i64 {
             0
         }
         fn halloween(&self) -> bool {
             false
         }
-        fn create(&mut self, _: &str, _: crate::mobs::spawn_rules::Reason) -> Option<Mob> {
+        fn create(
+            &mut self,
+            _: &str,
+            _: crate::mobs::spawn_rules::Reason,
+        ) -> Option<(
+            crate::store::base::EntityBase,
+            crate::store::cold::ColdBase,
+            Mob,
+            MobSyncedWork,
+        )> {
             None
         }
         fn spawn_data(&self) -> crate::mobs::finalize::SpawnData<'_> {
@@ -195,7 +205,12 @@ pub(in crate::mobs) mod tests {
             }
         }
     }
-    pub(in crate::mobs) fn run_finalize(m: &mut Mob, difficulty: LocalDifficulty) {
+    pub(in crate::mobs) fn run_finalize(
+        m: &mut Mob,
+        base: &mut crate::store::base::EntityBase,
+        synced: &mut MobSyncedWork,
+        difficulty: LocalDifficulty,
+    ) {
         static LEVEL: std::sync::OnceLock<std::sync::Mutex<Level>> = std::sync::OnceLock::new();
         let mut level = LEVEL
             .get_or_init(|| {
@@ -222,12 +237,19 @@ pub(in crate::mobs) mod tests {
             random: &mut random,
             difficulty,
             created: Vec::new(),
+            rides: Vec::new(),
             jockey_rider: None,
         };
-        cx.finalize(m, crate::mobs::spawn_rules::Reason::Natural, None);
+        cx.finalize(
+            m,
+            base,
+            synced,
+            crate::mobs::spawn_rules::Reason::Natural,
+            None,
+        );
     }
 
-    fn spawn(types: &crate::mobs::MobTypes, kind: &str, id: u32) -> Mob {
+    fn spawn(types: &crate::mobs::MobTypes, kind: &str, id: u32) -> crate::mobs::TestMob {
         spawn_with(types, kind, id, &LocalDifficulty::new(3, 0, 0, 1.0))
     }
     fn spawn_with(
@@ -235,15 +257,17 @@ pub(in crate::mobs) mod tests {
         kind: &str,
         id: u32,
         difficulty: &LocalDifficulty,
-    ) -> Mob {
+    ) -> crate::mobs::TestMob {
         let kind = std::sync::Arc::new(types.types.get(kind).unwrap().clone());
-        let mut m = Mob::new(
+        let mut m = crate::mobs::TestMob::new(
             id,
             kind,
             sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5),
             0.0,
         );
-        run_finalize(&mut m, *difficulty);
+        m.random
+            .set_seed(i64::from(id).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64));
+        run_finalize(&mut m.mob, &mut m.base, &mut m.synced, *difficulty);
         m
     }
     /// The four effects `Spider.SpiderEffectsGroupData.setRandomEffect` picks.
@@ -331,20 +355,20 @@ pub(in crate::mobs) mod tests {
                 Attr::FollowRange,
                 "minecraft:random_spawn_bonus"
             ));
-            left += usize::from(m.extra.left_handed);
+            left += usize::from(m.synced.left_handed());
         }
         // 5 percent of 400 is 20.
         assert!((5..=40).contains(&left), "{left} of 400 left-handed");
         // A bred baby never ran it.
         let mut cow = spawn(&types, "minecraft:cow", 1);
-        cow.extra.left_handed = true;
-        bred_offspring(&mut cow);
+        cow.synced.set_left_handed(true);
+        bred_offspring(&mut cow.mob, &mut cow.synced);
         assert!(!has_modifier(
             &cow,
             Attr::FollowRange,
             "minecraft:random_spawn_bonus"
         ));
-        assert!(!cow.extra.left_handed);
+        assert!(!cow.synced.left_handed());
         assert_eq!(cow.attrs.follow_range, value(&cow, Attr::FollowRange));
         // CaveSpider.finalizeSpawn does not call super.
         let c = spawn(&types, "minecraft:cave_spider", 1);
@@ -359,7 +383,7 @@ pub(in crate::mobs) mod tests {
     fn unfinalized_spawns_skip_finalize_rolls() {
         let Some(types) = types() else { return };
         let kind = std::sync::Arc::new(types.types.get("minecraft:zombie").unwrap().clone());
-        let m = Mob::new(
+        let m = crate::mobs::TestMob::new(
             1,
             kind,
             sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5),
@@ -370,7 +394,7 @@ pub(in crate::mobs) mod tests {
             Attr::FollowRange,
             "minecraft:random_spawn_bonus"
         ));
-        assert!(!m.extra.left_handed);
+        assert!(!m.synced.left_handed());
         assert!(m.equipment_stacks()[5].is_none());
         assert!(m.equipment_stacks()[0].is_none());
     }

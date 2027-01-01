@@ -24,12 +24,13 @@ impl crate::game::ClientGame<'_> {
     /// (a thrown snowball's stack shrinks only when the server says so).
     pub(in crate::game::client_side) fn remote_hand_slot_set(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         slot: usize,
         changed: bool,
     ) {
         let hand = if slot == sunrise_gameplay_common::game::held_items::OFFHAND_SLOT {
             1
-        } else if slot == self.common.selected {
+        } else if slot == lp.common.pl.selected {
             0
         } else {
             return;
@@ -40,7 +41,7 @@ impl crate::game::ClientGame<'_> {
             .as_mut()
             .is_some_and(|r| std::mem::take(&mut r.swap_answer[hand]));
         if answer && changed {
-            self.hand_stack_replaced(slot);
+            self.hand_stack_replaced(lp, slot);
         }
     }
     /// The open menu's window id (0: the inventory).
@@ -53,6 +54,7 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game::client_side) fn set_menu_slot(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         container: i32,
         slot: i32,
         item: Option<ItemStack>,
@@ -100,30 +102,31 @@ impl crate::game::ClientGame<'_> {
             }
             return;
         }
-        let slot = self.slot_mut(internal);
+        let slot = self.slot_mut(lp, internal);
         let changed = !crate::game::hand::matches_for_swap(slot.as_ref(), item.as_ref());
         *slot = item;
         if internal < 36 {
-            self.remote_hand_slot_set(internal, changed);
+            self.remote_hand_slot_set(lp, internal, changed);
         } else if internal == 504 {
             self.remote_hand_slot_set(
+                lp,
                 sunrise_gameplay_common::game::held_items::OFFHAND_SLOT,
                 changed,
             );
         }
         if internal >= sunrise_gameplay_common::game::stations_common::INPUT
-            && self.common.station.is_some()
+            && lp.common.pl.station.is_some()
         {
-            self.remote_station_slot_changed(internal);
+            self.remote_station_slot_changed(lp, internal);
         }
     }
     /// `MultiPlayerGameMode.handleCreativeModeItemAdd` for inventory slot `i` (0 to 35) or the
     /// off hand (36): the stack goes out now and counts as synced. Nothing without a server.
-    pub fn remote_creative_slot_add(&mut self, i: usize) {
+    pub fn remote_creative_slot_add(&mut self, lp: &mut crate::game::ClientTurn, i: usize) {
         let stack = if i == 36 {
-            self.common.offhand.clone()
+            lp.common.pl.offhand.clone()
         } else {
-            self.common.inventory.get(i).cloned().flatten()
+            lp.common.pl.inventory.get(i).cloned().flatten()
         };
         let Some(r) = self.client.remote.as_mut() else {
             return;
@@ -131,21 +134,21 @@ impl crate::game::ClientGame<'_> {
         if let Some(synced) = r.synced.get_mut(i) {
             *synced = stack.clone();
         }
-        self.send_creative_item_add(creative_sync_slot(i), stack);
+        self.send_creative_item_add(lp, creative_sync_slot(i), stack);
     }
 
     /// A headless command oracle has a real connection but no movement tick.
     /// Acknowledge loaded terrain without predicting or sending movement.
-    pub fn poll_stationary_client(&mut self) -> Result<()> {
-        self.poll_remote()?;
-        let loaded = self.common.player.as_ref().is_some_and(|p| {
+    pub fn poll_stationary_client(&mut self, lp: &mut crate::game::ClientTurn) -> Result<()> {
+        self.poll_remote(lp)?;
+        let loaded = lp.common.pl.player.as_ref().is_some_and(|p| {
             self.client.streaming.is_lit(
                 (p.position.x.floor() as i32) >> 4,
                 (p.position.z.floor() as i32) >> 4,
             )
         });
         if loaded && self.client.remote.as_ref().is_some_and(|r| !r.loaded_sent) {
-            self.send(S::PlayerLoaded(Empty));
+            self.send(lp, S::PlayerLoaded(Empty));
             let r = self.client.remote.as_mut().unwrap();
             r.loaded_sent = true;
             r.level_load.finish();

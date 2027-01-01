@@ -6,7 +6,15 @@ use mod_api::{EntityTickPreEvent, HostSide, ModEntry, Mods};
 use std::sync::{Arc, Mutex};
 use sunrise_core::geometry::Vec3;
 use sunrise_level::{chunk::Chunk, containers::BlockEntity};
-use sunrise_sim::{lan::menu::Slots, mobs::Mob};
+use sunrise_sim::{
+    lan::{PlayerBodies as _, menu::Slots},
+    mobs::{Mob, MobSyncedWork},
+    store::{
+        base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase},
+        cold::ColdBase,
+        occupant::ServerOccupant,
+    },
+};
 
 /// A listener's calls, in order: the phase and the entities told.
 type Heard = Arc<Mutex<Vec<(&'static str, Vec<u32>)>>>;
@@ -57,26 +65,39 @@ impl mod_api::Hooks for Players {
     }
 }
 
+fn guest_position(game: &crate::game::ServerGame<'_>, gi: usize) -> [f64; 3] {
+    let key = game.server.lan.as_ref().unwrap().hub.guests[gi].player;
+    game.server.players.body_view(key).unwrap().body.position()
+}
+
 /// Both guests (12 and 13) with a chest open 20 blocks away, past reach, and the listener's
 /// cancel aimed at guest 12; returns their entity ids.
-fn far_chests(game: &mut crate::game::ServerGame<'_>, cancel: &Mutex<Option<u32>>) -> [u32; 2] {
-    game.common
-        .world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+fn far_chests(
+    game: &mut crate::game::ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+    cancel: &Mutex<Option<u32>>,
+) -> [u32; 2] {
+    if !lp.common.lv.world.chunks.contains_key(&(0, 0)) {
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    }
     let guests = &game.server.lan.as_ref().unwrap().hub.guests;
     let ids = [0, 1].map(|gi| guests[gi].entity_id as u32);
-    let eyes = [0, 1].map(|gi| guests[gi].position);
+    let eyes = [0, 1].map(|gi| guest_position(game, gi));
     for (gi, conn) in [(0, 12), (1, 13)] {
         let eye = eyes[gi];
         let far = (eye[0] as i32, eye[1] as i32, eye[2] as i32 + 20 + gi as i32);
-        game.common
+        lp.common
+            .lv
             .world
             .block_entities
             .insert(far, BlockEntity::Chest(vec![None; 27]));
         let host = game.server.lan.as_mut().unwrap();
         host.hub.open_container(
-            &game.common.world,
+            &lp.common.lv.world,
             conn,
             "minecraft:generic_9x3",
             sunrise_core::nbt::Tag::String("test".into()),
@@ -84,6 +105,11 @@ fn far_chests(game: &mut crate::game::ServerGame<'_>, cancel: &Mutex<Option<u32>
             Slots::Block(far),
             vec![None; 27],
             None,
+            &mut crate::game::server_side::players::ServerPlayers::new(
+                &mut game.server.players,
+                &mut lp.common.pl,
+                &mut lp.pl,
+            ),
         );
     }
     *cancel.lock().unwrap() = Some(ids[0]);
@@ -100,15 +126,17 @@ fn open(game: &crate::game::ServerGame<'_>, gi: usize) -> bool {
 #[ignore = "daily"]
 fn a_fresh_guest_starts_with_zero_fire_ticks() {
     crate::game::native_guest_turn_tests::with_guests(|game| {
-        game.as_guest(12, |game| {
-            let player = game.common.player.as_ref().unwrap();
-            assert_eq!(player.position, Vec3::new(3.0, 64.0, 5.0));
-            assert_eq!(player.velocity, Vec3::ZERO);
-            assert!(!player.ground.on_ground);
-            assert_eq!(player.fall_distance, 0.0);
-            assert_eq!(player.fire_ticks, 0);
-        })
-        .unwrap();
+        game.with_turn(|game, lp| {
+            game.as_player(lp, 12, |_, lp| {
+                let player = lp.common.pl.player.as_ref().unwrap();
+                assert_eq!(player.position, Vec3::new(3.0, 64.0, 5.0));
+                assert_eq!(player.velocity, Vec3::ZERO);
+                assert!(!player.ground.on_ground);
+                assert_eq!(player.fall_distance, 0.0);
+                assert_eq!(player.fire_ticks, 0);
+            })
+            .unwrap();
+        });
     });
 }
 
@@ -132,35 +160,37 @@ fn a_canceled_player_skips_its_server_player_tick_while_the_others_run_it() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         crate::game::native_guest_turn_tests::with_guests(|game| {
-            let [first, second] = far_chests(game, &cancel);
-            game.server.lan.as_mut().unwrap().owner = Some(crate::game::lan::Owner {
-                uuid: 12,
-                saved: None,
-            });
-            game.test_sculk_mut().tracker.ticks_since_last_warning = 5;
-            game.tick_guests();
-            game.tick_sculk_entities();
-            assert!(
-                open(game, 0),
-                "the canceled player's container check did not run"
-            );
-            assert!(
-                !open(game, 1),
-                "the other player's container check closed its chest"
-            );
-            assert_eq!(
-                game.test_sculk_mut().tracker.ticks_since_last_warning,
-                5,
-                "the canceled owner's warden spawn tracker did not count"
-            );
-            assert_eq!(
-                *heard.lock().unwrap(),
-                [
-                    ("pre", vec![first]),
-                    ("pre", vec![second]),
-                    ("post", vec![second]),
-                ]
-            );
+            game.with_turn(|game, lp| {
+                let [first, second] = far_chests(game, lp, &cancel);
+                game.server.lan.as_mut().unwrap().owner = Some(crate::game::lan::Owner {
+                    uuid: 12,
+                    saved: None,
+                });
+                game.test_sculk_mut().tracker.ticks_since_last_warning = 5;
+                game.tick_guests(lp);
+                game.tick_sculk_entities(lp);
+                assert!(
+                    open(game, 0),
+                    "the canceled player's container check did not run"
+                );
+                assert!(
+                    !open(game, 1),
+                    "the other player's container check closed its chest"
+                );
+                assert_eq!(
+                    game.test_sculk_mut().tracker.ticks_since_last_warning,
+                    5,
+                    "the canceled owner's warden spawn tracker did not count"
+                );
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    [
+                        ("pre", vec![first]),
+                        ("pre", vec![second]),
+                        ("post", vec![second]),
+                    ]
+                );
+            })
         });
     });
 }
@@ -185,69 +215,114 @@ fn a_player_riding_a_pig_is_told_its_own_tick_as_the_pig_is() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         crate::game::native_guest_turn_tests::with_guests(|game| {
-            let [rider, other] = far_chests(game, &cancel);
-            let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-            let at = game.server.lan.as_ref().unwrap().hub.guests[0].position;
-            let mut pig = Mob::new(90, kind, Vec3::new(at[0] + 1.0, at[1], at[2]), 0.0);
-            pig.no_ai = true;
-            pig.no_gravity = true;
-            pig.ground.on_ground = true;
-            game.entities.mobs.push(pig);
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(12, |guest| guest.vehicle = Some(90));
-            game.as_guest(12, |game| {
-                game.player.as_mut().unwrap().health.invulnerable_time = 8
-            })
-            .unwrap();
-            game.tick_creature_entities().unwrap();
-            game.tick_guests();
-            assert!(
-                open(game, 0),
-                "the rider's canceled tick left its chest open"
-            );
-            assert!(!open(game, 1));
-            assert_eq!(
-                *heard.lock().unwrap(),
-                [
-                    ("pre", vec![90]),
-                    ("post", vec![90]),
-                    ("pre", vec![rider]),
-                    ("pre", vec![other]),
-                    ("post", vec![other]),
-                ]
-            );
-            let seated = game.server.lan.as_ref().unwrap().hub.guests[0].position;
-            assert_eq!(
-                seated[0],
-                at[0] + 1.0,
-                "a canceled rider follows its moving seat"
-            );
+            game.with_turn(|game, lp| {
+                crate::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood(
+                    game,
+                    lp,
+                    sunrise_core::position::ChunkPos::new(0, 0),
+                );
+                let [rider, other] = far_chests(game, lp, &cancel);
+                crate::game::native_guest_turn_tests::admit_fixture_guests(game, lp, &[12]);
+                let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                let at = guest_position(game, 0);
+                let pig = Mob::new(kind, 0.0);
+                let mut synced = MobSyncedWork::for_mob(&pig, Some(world_variants!(game)));
+                synced.set_no_ai(true);
+                synced.set_no_gravity(true);
+                let mut base = EntityBase::new(
+                    mod_api::EntityId::new(90).unwrap(),
+                    pig.kind.type_key,
+                    [0, 0, 0, 90],
+                    Vec3::new(at[0] + 1.0, at[1], at[2]),
+                    DEFAULT_MAX_AIR,
+                );
+                base.flags.set(BaseFlags::ON_GROUND, true);
+                let pig_key =
+                    game.admit_new_mob_with_synced(lp, base, ColdBase::new(), pig, &synced);
+                let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                let rider_body = game.server.players.player_body_of(key).unwrap();
+                let pig_actor = game.mint_wire_actor(lp, 90).unwrap();
+                game.start_riding_actor(
+                    lp,
+                    crate::game::server_side::actors::ActorRef::Player(rider_body),
+                    pig_actor,
+                    true,
+                    crate::game::server_side::ride_transitions::RideCause::Load,
+                )
+                .unwrap();
+                game.as_player(lp, 12, |_, lp| {
+                    lp.common
+                        .pl
+                        .player
+                        .as_mut()
+                        .unwrap()
+                        .health
+                        .invulnerable_time = 8
+                })
+                .unwrap();
+                game.tick_mobs(lp).unwrap();
+                game.tick_guests(lp);
+                assert!(
+                    open(game, 0),
+                    "the rider's canceled tick left its chest open"
+                );
+                assert!(!open(game, 1));
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    [
+                        ("pre", vec![90]),
+                        ("post", vec![90]),
+                        ("pre", vec![rider]),
+                        ("pre", vec![other]),
+                        ("post", vec![other]),
+                    ]
+                );
+                let seated = guest_position(game, 0);
+                assert_eq!(
+                    seated[0],
+                    at[0] + 1.0,
+                    "a canceled rider follows its moving seat"
+                );
 
-            *cancel.lock().unwrap() = None;
-            heard.lock().unwrap().clear();
-            game.entities.mobs[0].core.position.x += 1.0;
-            game.tick_guests();
-            assert_eq!(
-                *heard.lock().unwrap(),
-                [
-                    ("pre", vec![rider]),
-                    ("post", vec![rider]),
-                    ("pre", vec![other]),
-                    ("post", vec![other]),
-                ]
-            );
-            assert!(
-                post_positions.lock().unwrap().contains(&(rider, seated)),
-                "the rider's Post still sees the old seat position"
-            );
-            assert_eq!(
-                game.server.lan.as_ref().unwrap().hub.guests[0].position[0],
-                at[0] + 2.0
-            );
+                *cancel.lock().unwrap() = None;
+                heard.lock().unwrap().clear();
+                let here = lp.common.lv.store.base(pig_key).unwrap().position();
+                let moved = Vec3::new(here.x + 1.0, here.y, here.z);
+                let pin = game
+                    .server
+                    .levels
+                    .0
+                    .pin_lifetime(lp.common.lv.store.lifetime())
+                    .unwrap();
+                let mut edit = lp
+                    .common
+                    .lv
+                    .store
+                    .edit_server(game.server.levels.0.directory_mut(), pin);
+                edit.set_position(ServerOccupant::Entity(pig_key), moved);
+                edit.commit();
+                game.tick_mobs(lp).unwrap();
+                game.tick_guests(lp);
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    [
+                        ("pre", vec![90]),
+                        ("post", vec![90]),
+                        ("pre", vec![rider]),
+                        ("post", vec![rider]),
+                        ("pre", vec![other]),
+                        ("post", vec![other]),
+                    ]
+                );
+                assert!(
+                    post_positions
+                        .lock()
+                        .unwrap()
+                        .contains(&(rider, [at[0] + 2.0, seated[1], seated[2]])),
+                    "the rider's Post sees the reseated position"
+                );
+                assert_eq!(guest_position(game, 0)[0], at[0] + 2.0);
+            })
         });
     });
 }

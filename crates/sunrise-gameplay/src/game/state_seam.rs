@@ -1,114 +1,129 @@
-use super::{ServerGame, commands::execute::Source};
+use super::{
+    ServerGame,
+    commands::execute::Source,
+    server_side::levels::{LevelId, LevelResidence},
+};
 use mod_api::WorldEpoch;
-use sunrise_gameplay_common::game::{Dim, lan_actions::TurnRefused};
+use sunrise_gameplay_common::game::{
+    Dim, lan_actions::TurnRefused, resident_state::LevelBodies, transactions::BodyGuard,
+};
 use sunrise_level::{world::World, worldborder::WorldBorder};
 use sunrise_sim::{
-    join_seq::JoinSeq,
     lan::{
-        guest::{Guest, GuestKind},
-        guest_list::GuestList,
+        PlayerKey, bodies::PlayerBodyId, guest::Guest, guest_list::GuestList,
+        player_record::PlayerBody,
     },
+    store::{entity_store::EntityStore, occupant::ServerOccupant},
     ticket_levels::ChunkTickets,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct LevelId {
-    pub(super) dim: Dim,
-    epoch: Option<WorldEpoch>,
-    opened: (u64, u64),
-}
-
 impl LevelId {
     #[inline(always)]
-    pub(super) fn loaded(game: &ServerGame<'_>, dim: Dim) -> Option<Self> {
-        let levels = &game.server.levels.0;
-        let loaded = if dim == game.common.dim {
-            !levels.active_closed
-        } else {
-            levels.parked.contains_key(&dim)
-        };
-        if !loaded {
+    pub fn loaded(
+        lp: &crate::game::server_side::ServerTurn,
+        game: &ServerGame<'_>,
+        dim: Dim,
+    ) -> Option<Self> {
+        if !game.server.levels.0.holds_turn(lp) {
             return None;
         }
-        Some(Self {
+        game.server.levels.0.locate_open(
             dim,
-            epoch: game.common.native_lifecycle.epoch(),
-            opened: levels.incarnation(dim)?,
-        })
+            game.common.native_lifecycle.epoch(),
+            sunrise_gameplay_common::game::transactions::LevelKey::of(&lp.common.lv),
+        )
     }
 
     #[inline(always)]
-    fn current(self, game: &ServerGame<'_>) -> bool {
-        Self::loaded(game, self.dim) == Some(self)
+    pub(super) fn residence(
+        self,
+        lp: &crate::game::server_side::ServerTurn,
+        game: &ServerGame<'_>,
+    ) -> Option<LevelResidence> {
+        if !game.server.levels.0.holds_turn(lp) {
+            return None;
+        }
+        game.server.levels.0.locate_exact(
+            self,
+            game.common.native_lifecycle.epoch(),
+            sunrise_gameplay_common::game::transactions::LevelKey::of(&lp.common.lv),
+        )
     }
 
     #[inline(always)]
-    pub(super) fn restore_dimension(self, game: &ServerGame<'_>, legacy: Dim) -> Dim {
-        if self.current(game) { self.dim } else { legacy }
+    fn current(self, lp: &crate::game::server_side::ServerTurn, game: &ServerGame<'_>) -> bool {
+        self.residence(lp, game).is_some()
     }
 
     #[inline(always)]
-    pub(super) fn view<'a>(self, game: &'a ServerGame<'_>) -> Option<LevelView<'a>> {
-        (self.dim == game.common.dim && self.current(game)).then(|| LevelView::active(game))
+    pub(super) fn view<'a>(
+        self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        game: &'a ServerGame<'_>,
+    ) -> Option<LevelView<'a>> {
+        matches!(self.residence(lp, game), Some(LevelResidence::Installed))
+            .then(|| LevelView::active(lp, game))
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlayerId {
-    Owner(Option<WorldEpoch>, JoinSeq),
-    Guest {
-        conn: u32,
-        kind: GuestKind,
-        join: JoinSeq,
-    },
+    Owner(Option<WorldEpoch>, PlayerBody),
+    Guest(PlayerBodyId),
 }
 
 impl PlayerId {
     #[inline(always)]
     pub(super) fn guest(guest: &Guest) -> Self {
-        Self::Guest {
-            conn: guest.conn,
-            kind: guest.kind,
-            join: guest.residency.join(),
-        }
+        Self::Guest(PlayerBodyId::of(guest))
     }
 
     #[inline(always)]
-    pub(super) fn acting(game: &ServerGame<'_>) -> Option<Self> {
-        if let Some(conn) = game.server.lan_acting {
+    pub(super) fn acting(
+        lp: &crate::game::server_side::ServerTurn,
+        game: &ServerGame<'_>,
+    ) -> Option<Self> {
+        if let Some(conn) = game.server.players.actor_conn() {
             return game.server.lan.as_ref()?.hub.guest(conn).map(Self::guest);
         }
-        game.common.player.as_ref()?;
+        let guard = lp.common.pl.player.current_guard()?;
         Some(Self::Owner(
             game.common.native_lifecycle.epoch(),
-            game.common.resident_entities.local_player.join(),
+            PlayerBody {
+                key: PlayerKey::CONSOLE,
+                guard,
+            },
         ))
     }
 
     #[inline(always)]
-    fn live(self, guest: &Guest) -> bool {
-        Self::guest(guest) == self
-            && if guest.is_fake() {
-                !guest.disconnect_pending && guest.left_reason.is_empty()
-            } else {
-                guest.play_connection_open()
-            }
+    pub(super) fn journal_guard(self) -> BodyGuard {
+        match self {
+            Self::Guest(body) => BodyGuard::Row(body),
+            Self::Owner(_, body) => BodyGuard::Console(body),
+        }
     }
 
     #[inline(always)]
     fn live_slot(self, guests: &GuestList) -> Option<usize> {
-        let Self::Guest { conn, .. } = self else {
+        let Self::Guest(body) = self else {
             return None;
         };
-        let index = guests.connection_index(conn)?;
-        self.live(guests.get(index)?).then_some(index)
+        let index = guests.body_index(body)?;
+        let guest = guests.get(index)?;
+        let live = if guest.is_fake() {
+            !guest.disconnect_pending && guest.left_reason.is_empty()
+        } else {
+            guest.play_connection_open()
+        };
+        live.then_some(index)
     }
 
     #[cfg(test)]
     #[inline(always)]
-    fn view_at<'a>(self, game: &'a ServerGame<'_>, index: usize) -> Option<PlayerView<'a>> {
+    fn view_at<'a>(self, game: &'a ServerGame<'_>, index: usize) -> Option<GuestRowView<'a>> {
         let guests = &game.server.lan.as_ref()?.hub.guests;
-        (self.live_slot(guests)? == index).then(|| PlayerView {
+        (self.live_slot(guests)? == index).then(|| GuestRowView {
             guest: &guests[index],
         })
     }
@@ -122,23 +137,37 @@ pub(super) struct ActorInLevel {
 
 impl ActorInLevel {
     #[inline(always)]
-    fn live_slot(self, game: &ServerGame<'_>) -> Option<usize> {
-        self.level.view(game)?;
+    fn live_slot(
+        self,
+        lp: &crate::game::server_side::ServerTurn,
+        game: &ServerGame<'_>,
+    ) -> Option<usize> {
+        self.level.view(lp, game)?;
         let guests = &game.server.lan.as_ref()?.hub.guests;
         let index = self.player.live_slot(guests)?;
-        (guests[index].dimension == self.level.dim.id()).then_some(index)
+        (guests[index].dimension == self.level.key.dim.id()).then_some(index)
     }
 
     #[cfg(test)]
     #[inline(always)]
-    fn view_at<'a>(self, game: &'a ServerGame<'_>, index: usize) -> Option<PlayerView<'a>> {
-        (self.live_slot(game)? == index).then_some(())?;
+    fn view_at<'a>(
+        self,
+        lp: &crate::game::server_side::ServerTurn,
+        game: &'a ServerGame<'_>,
+        index: usize,
+    ) -> Option<GuestRowView<'a>> {
+        (self.live_slot(lp, game)? == index).then_some(())?;
         self.player.view_at(game, index)
     }
 
     #[inline(always)]
-    pub(super) fn resume_connection(self, game: &ServerGame<'_>, legacy: u32) -> u32 {
-        let slot = self.live_slot(game);
+    pub(super) fn resume_connection(
+        self,
+        lp: &crate::game::server_side::ServerTurn,
+        game: &ServerGame<'_>,
+        legacy: u32,
+    ) -> u32 {
+        let slot = self.live_slot(lp, game);
         #[cfg(test)]
         tests::record_resume(self, slot.is_some());
         slot.and_then(|index| {
@@ -149,9 +178,14 @@ impl ActorInLevel {
     }
 
     #[inline(always)]
-    pub(super) fn resume_slot(self, game: &ServerGame<'_>, legacy: usize) -> usize {
+    pub(super) fn resume_slot(
+        self,
+        lp: &crate::game::server_side::ServerTurn,
+        game: &ServerGame<'_>,
+        legacy: usize,
+    ) -> usize {
         // A row change still takes the parent adapter's slot and outcome.
-        let slot = self.live_slot(game).filter(|&slot| slot == legacy);
+        let slot = self.live_slot(lp, game).filter(|&slot| slot == legacy);
         #[cfg(test)]
         tests::record_resume(self, slot.is_some());
         slot.unwrap_or(legacy)
@@ -160,37 +194,43 @@ impl ActorInLevel {
     #[inline(always)]
     pub(super) fn resume_transfer_slot(
         self,
+        lp: &crate::game::server_side::ServerTurn,
         game: &ServerGame<'_>,
         source: Option<LevelId>,
         legacy: usize,
     ) -> usize {
-        let slot = self.level.view(game).and_then(|_| {
-            let source = source.filter(|level| level.current(game))?;
+        let slot = self.level.view(lp, game).and_then(|_| {
+            let source = source.filter(|level| level.current(lp, game))?;
             let guests = &game.server.lan.as_ref()?.hub.guests;
             let slot = self.player.live_slot(guests)?;
-            (slot == legacy && guests[slot].dimension == source.dim.id()).then_some(slot)
+            (slot == legacy && guests[slot].dimension == source.key.dim.id()).then_some(slot)
         });
         slot.unwrap_or(legacy)
     }
 
     #[inline(always)]
-    pub(super) fn resume_level<'a>(self, game: &'a ServerGame<'_>) -> LevelView<'a> {
-        let slot = self.live_slot(game);
+    pub(super) fn resume_level<'a>(
+        self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        game: &'a ServerGame<'_>,
+    ) -> LevelView<'a> {
+        let slot = self.live_slot(lp, game);
         #[cfg(test)]
         tests::record_resume(self, slot.is_some());
-        LevelView::resume(game, slot.map(|_| self.level))
+        LevelView::resume(lp, game, slot.map(|_| self.level))
     }
 
     #[inline(always)]
     pub(super) fn with_guest<'g, R>(
         self,
+        lp: &mut crate::game::server_side::ServerTurn,
         game: &mut ServerGame<'g>,
         legacy: usize,
         conn: u32,
-        f: impl FnOnce(&mut ServerGame<'g>) -> R,
+        f: impl FnOnce(&mut ServerGame<'g>, &mut crate::game::server_side::ServerTurn) -> R,
     ) -> Result<R, TurnRefused> {
-        let slot = self.resume_slot(game, legacy);
-        game.as_guest_at(slot, conn, f)
+        let slot = self.resume_slot(lp, game, legacy);
+        game.as_player_at(lp, slot, conn, f)
     }
 }
 
@@ -204,15 +244,19 @@ pub(super) enum CommandOrigin<'a> {
 
 impl<'a> CommandOrigin<'a> {
     #[inline(always)]
-    pub(super) fn read(game: &'a ServerGame<'_>, source: &Source) -> Self {
+    pub(super) fn read(
+        lp: &crate::game::server_side::ServerTurn,
+        game: &'a ServerGame<'_>,
+        source: &Source,
+    ) -> Self {
         if let Some(id) = game.server.exec.0.functions.last() {
             Self::Function(id)
         } else if let Some(pos) = source.block {
-            Self::Block(pos, source.origin_dimension)
+            Self::Block(pos, source.origin_dim())
         } else if let Some(id) = source.cart {
             Self::Cart(id)
         } else if source.origin_player {
-            Self::Player(PlayerId::acting(game))
+            Self::Player(PlayerId::acting(lp, game))
         } else {
             Self::Console
         }
@@ -221,14 +265,15 @@ impl<'a> CommandOrigin<'a> {
 
 #[inline(always)]
 pub(super) fn active_views<'a>(
+    lp: &'a crate::game::server_side::ServerTurn,
     game: &'a ServerGame<'_>,
     level: Option<LevelId>,
     index: usize,
-) -> Option<(LevelView<'a>, PlayerView<'a>)> {
+) -> Option<(LevelView<'a>, GuestRowView<'a>)> {
     let guests = &game.server.lan.as_ref()?.hub.guests;
     Some((
-        LevelView::resume(game, level),
-        PlayerView {
+        LevelView::resume(lp, game, level),
+        GuestRowView {
             guest: &guests[index],
         },
     ))
@@ -237,27 +282,41 @@ pub(super) fn active_views<'a>(
 pub(super) struct LevelView<'a> {
     world: &'a World,
     border: &'a WorldBorder,
+    streaming_active: bool,
 }
 
 impl<'a> LevelView<'a> {
     #[inline(always)]
-    pub(super) fn active(game: &'a ServerGame<'_>) -> Self {
+    pub(super) fn active(
+        lp: &'a crate::game::server_side::ServerTurn,
+        _game: &'a ServerGame<'_>,
+    ) -> Self {
         Self {
-            world: &game.common.world,
-            border: &game.common.border,
+            world: &lp.common.lv.world,
+            border: &lp.common.lv.border,
+            streaming_active: !lp.lv.streaming.paused,
         }
     }
 
     #[inline(always)]
-    pub(super) fn resume(game: &'a ServerGame<'_>, level: Option<LevelId>) -> Self {
+    pub(super) fn resume(
+        lp: &'a crate::game::server_side::ServerTurn,
+        game: &'a ServerGame<'_>,
+        level: Option<LevelId>,
+    ) -> Self {
         level
-            .and_then(|id| id.view(game))
-            .unwrap_or_else(|| Self::active(game))
+            .and_then(|id| id.view(lp, game))
+            .unwrap_or_else(|| Self::active(lp, game))
     }
 
     #[inline(always)]
     pub(super) fn world(&self) -> &'a World {
         self.world
+    }
+
+    #[inline(always)]
+    pub(super) fn streaming_active(&self) -> bool {
+        self.streaming_active
     }
 
     #[inline(always)]
@@ -277,10 +336,25 @@ pub(super) struct LevelWrite<'a> {
 
 impl<'a> LevelWrite<'a> {
     #[inline(always)]
-    pub(super) fn active(game: &'a mut ServerGame<'_>) -> Self {
-        Self {
-            tickets: &mut game.server.chunk_ticking.tickets,
-        }
+    pub(super) fn resolve(
+        lp: &'a mut crate::game::server_side::ServerTurn,
+        game: &'a mut ServerGame<'_>,
+        level: LevelId,
+    ) -> Option<Self> {
+        let tickets = match level.residence(lp, game)? {
+            LevelResidence::Installed => &mut lp.lv.chunk_ticking.tickets,
+            LevelResidence::Home(dim) => {
+                &mut game
+                    .server
+                    .levels
+                    .0
+                    .home_mut(dim)?
+                    .server
+                    .chunk_ticking
+                    .tickets
+            }
+        };
+        Some(Self { tickets })
     }
 
     #[inline(always)]
@@ -289,23 +363,34 @@ impl<'a> LevelWrite<'a> {
     }
 }
 
-pub(super) struct PlayerView<'a> {
-    pub(super) guest: &'a Guest,
+#[allow(dead_code)]
+pub(super) struct EntitiesWrite<'a> {
+    pub(super) store: &'a mut EntityStore<ServerOccupant>,
+    pub(super) bodies: &'a mut LevelBodies,
 }
 
-pub(super) struct PlayerWrite<'a> {
-    pub(super) guest: &'a mut Guest,
-}
-
-impl PlayerWrite<'_> {
+impl<'a> EntitiesWrite<'a> {
     #[inline(always)]
-    pub(super) fn update<R>(
-        guests: &mut GuestList,
-        slot: usize,
-        f: impl FnOnce(PlayerWrite<'_>) -> R,
-    ) -> R {
-        guests.update(slot, |guest| f(PlayerWrite { guest }))
+    #[allow(dead_code)]
+    pub(super) fn resolve(
+        lp: &'a mut crate::game::server_side::ServerTurn,
+        game: &'a mut ServerGame<'_>,
+        level: LevelId,
+    ) -> Option<Self> {
+        let (store, bodies) = match level.residence(lp, game)? {
+            LevelResidence::Installed => (&mut lp.common.lv.store, &mut lp.common.lv.bodies),
+            LevelResidence::Home(dim) => {
+                let common = &mut *game.server.levels.0.home_mut(dim)?.common;
+                (&mut common.store, &mut common.bodies)
+            }
+        };
+        Some(Self { store, bodies })
     }
+}
+
+/// A listed guest row resumed by slot; record reads go through the resolver's `PlayerView`.
+pub(super) struct GuestRowView<'a> {
+    pub(super) guest: &'a Guest,
 }
 
 #[cfg(test)]

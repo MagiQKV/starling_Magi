@@ -53,41 +53,49 @@ pub(crate) mod tests {
                     }));
                 // Publish behind the callback while the first packet is still being handled.
                 (self.publish)(C::RemoveEntities(play::RemoveEntities {
-                    ids: vec![entity.id() as i32],
+                    ids: vec![entity.id().get() as i32],
                 }));
             }
         }
 
         with_client_game(|game| {
-            let (_reader, _writer) = connect_play_test(game, |_, _| {});
-            spawn_menu_test(game);
-            let publisher = game
-                .client
-                .remote
-                .as_ref()
-                .unwrap()
-                .session
-                .received_event_probe();
-            let publish = move |packet| publisher(Event::Packet(Box::new(packet)));
-            game.spawn_entity(20, "minecraft:pig", [2.0, 64.0, 0.0], [0.0; 3]);
-            let entity = game.entity(20).unwrap();
-            assert_eq!(entity.position(game), Some([2.0, 64.0, 0.0]));
+            game.with_here(|game, lp| {
+                let (_reader, _writer) = connect_play_test(game, lp, |_, _| {});
+                spawn_menu_test(game, lp);
+                let publisher = game
+                    .client
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .session
+                    .received_event_probe();
+                let publish = move |packet| publisher(Event::Packet(Box::new(packet)));
+                game.spawn_entity(lp, 20, "minecraft:pig", [2.0, 64.0, 0.0], [0.0; 3]);
+                let entity = game.entity(lp, 20).unwrap();
+                assert_eq!(
+                    entity.position(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some([2.0, 64.0, 0.0])
+                );
 
-            let (record, calls) = mpsc::channel();
-            publish(C::Ping(sunrise_protocol::packets::configuration::Ping {
-                id: 1,
-            }));
-            let mods = vec![ModEntry::new(
-                "during_packet",
-                Box::new(Listener {
-                    publish: Box::new(publish),
-                    entity,
-                    record,
-                }),
-            )]
-            .into();
-            mod_platform::testing::with_mods(mods, || game.poll_remote().unwrap());
-            assert_eq!(calls.try_recv(), Ok(None));
+                let (record, calls) = mpsc::channel();
+                publish(C::Ping(sunrise_protocol::packets::configuration::Ping {
+                    id: 1,
+                }));
+                let mods = vec![ModEntry::new(
+                    "during_packet",
+                    Box::new(Listener {
+                        publish: Box::new(publish),
+                        entity,
+                        record,
+                    }),
+                )]
+                .into();
+                mod_platform::testing::with_mods(mods, || game.poll_remote(lp).unwrap());
+                assert_eq!(calls.try_recv(), Ok(None));
+            });
         });
     }
 
@@ -132,75 +140,78 @@ pub(crate) mod tests {
         }
 
         with_client_game(|game| {
-            let (_reader, mut writer) = connect_play_test(game, |_, _| {});
-            spawn_menu_test(game);
-            let recorded = Arc::new(Mutex::new(Vec::new()));
-            game.client
-                .remote
-                .as_ref()
-                .unwrap()
-                .session
-                .start_recording(RecordIds(recorded.clone()), |_| {});
-            let delimiter = C::BundleDelimiter(sunrise_protocol::packets::Empty);
-            game.selected = 0;
-            for packet in [
-                delimiter.clone(),
-                C::SetHeldSlot(play::SetHeldSlot { slot: 1 }),
-                C::DebugSample(play::DebugSample {
-                    sample: vec![0; 5],
-                    kind: play::DEBUG_SAMPLE_TICK_TIME,
-                }),
-                C::SetHeldSlot(play::SetHeldSlot { slot: 2 }),
-                delimiter,
-            ] {
-                writer.send(&packet.encode()).unwrap();
-            }
-            let outcome =
-                |event: &Event| matches!(event, Event::Bundle(_) | Event::Disconnected { .. });
-            game.wait_for_test_remote_event(outcome);
-            let backlog = &mut game.client.remote.as_mut().unwrap().backlog;
-            let pos = backlog
-                .iter()
-                .position(|item| matches!(item, Received::Event(event, _) if outcome(event)))
-                .unwrap();
-            let Some(Received::Event(Event::Bundle(bundle), _credit)) = backlog.remove(pos) else {
-                panic!("the receiver closed before handing the completed bundle to main");
-            };
-            assert_eq!(
-                *recorded.lock().unwrap(),
-                [
-                    BUNDLE_DELIMITER,
-                    SET_HELD_SLOT,
-                    SET_HELD_SLOT,
-                    BUNDLE_DELIMITER
-                ],
-                "only the real bundle members surrounding the fault reach the recorder",
-            );
-            use sunrise_client::net::BundleMember;
-            assert!(matches!(
-                bundle.packets.as_slice(),
-                [
-                    BundleMember::Packet(C::SetHeldSlot(_)),
-                    BundleMember::OversizedDebugSample,
-                    BundleMember::Packet(C::SetHeldSlot(_)),
-                ]
-            ));
-            assert_eq!(game.selected, 0, "no member applied on the reader");
-            let mut turn = ListenerTurn::default();
-            game.handle_play_bundle(*bundle, &mut turn).unwrap();
-            assert_eq!(
-                game.selected, 1,
-                "the prefix applied but the suffix did not"
-            );
-            assert!(matches!(
-                turn.end,
-                Some(Event::Disconnected {
-                    key: Some(key),
-                    from_server: false,
-                    after_login: true,
-                    ..
-                }) if key == "disconnect.packetError"
-            ));
+            game.with_here(|game, lp| {
+                let (_reader, mut writer) = connect_play_test(game, lp, |_, _| {});
+                spawn_menu_test(game, lp);
+                let recorded = Arc::new(Mutex::new(Vec::new()));
+                game.client
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .session
+                    .start_recording(RecordIds(recorded.clone()), |_| {});
+                let delimiter = C::BundleDelimiter(sunrise_protocol::packets::Empty);
+                lp.common.pl.selected = 0;
+                for packet in [
+                    delimiter.clone(),
+                    C::SetHeldSlot(play::SetHeldSlot { slot: 1 }),
+                    C::DebugSample(play::DebugSample {
+                        sample: vec![0; 5],
+                        kind: play::DEBUG_SAMPLE_TICK_TIME,
+                    }),
+                    C::SetHeldSlot(play::SetHeldSlot { slot: 2 }),
+                    delimiter,
+                ] {
+                    writer.send(&packet.encode()).unwrap();
+                }
+                let outcome =
+                    |event: &Event| matches!(event, Event::Bundle(_) | Event::Disconnected { .. });
+                game.wait_for_test_remote_event(outcome);
+                let backlog = &mut game.client.remote.as_mut().unwrap().backlog;
+                let pos = backlog
+                    .iter()
+                    .position(|item| matches!(item, Received::Event(event, _) if outcome(event)))
+                    .unwrap();
+                let Some(Received::Event(Event::Bundle(bundle), _credit)) = backlog.remove(pos)
+                else {
+                    panic!("the receiver closed before handing the completed bundle to main");
+                };
+                assert_eq!(
+                    *recorded.lock().unwrap(),
+                    [
+                        BUNDLE_DELIMITER,
+                        SET_HELD_SLOT,
+                        SET_HELD_SLOT,
+                        BUNDLE_DELIMITER
+                    ],
+                    "only the real bundle members surrounding the fault reach the recorder",
+                );
+                use sunrise_client::net::BundleMember;
+                assert!(matches!(
+                    bundle.packets.as_slice(),
+                    [
+                        BundleMember::Packet(C::SetHeldSlot(_)),
+                        BundleMember::OversizedDebugSample,
+                        BundleMember::Packet(C::SetHeldSlot(_)),
+                    ]
+                ));
+                assert_eq!(lp.common.pl.selected, 0, "no member applied on the reader");
+                let mut turn = ListenerTurn::default();
+                game.handle_play_bundle(lp, *bundle, &mut turn).unwrap();
+                assert_eq!(
+                    lp.common.pl.selected, 1,
+                    "the prefix applied but the suffix did not"
+                );
+                assert!(matches!(
+                    turn.end,
+                    Some(Event::Disconnected {
+                        key: Some(key),
+                        from_server: false,
+                        after_login: true,
+                        ..
+                    }) if key == "disconnect.packetError"
+                ));
+            });
         });
     }
 
@@ -308,93 +319,99 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn invalid_biome_registry_disconnects_before_join_or_reconfigured_play() {
         with_client_game(|game| {
-            // Joined with an invalid biome identifier (e.g. `..:bad` with supplied data) must
-            // disconnect before marking the join complete or processing queued play packets.
-            game.client.title.0 = None;
-            let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(pipe, "InvalidBiomeJoin").unwrap();
-            game.connection_starts("example.invalid:25565", "InvalidBiomeJoin", false);
-            let invalid =
-                registries_with_biome(&game.client.remote.as_ref().unwrap().registries, "..:bad");
-            push_events(
-                game,
-                [
-                    Event::Joined {
-                        registries: invalid,
-                        datapacks: Default::default(),
-                        custom_registries: Default::default(),
-                        uuid: 1,
-                        name: "Alex".into(),
-                    },
-                    Event::Packet(Box::new(login_packet())),
-                ],
-            );
-            game.poll_remote_events(true).unwrap();
-            assert_disconnected_with_generic_reason(game);
+            game.with_here(|game, lp| {
+                // Joined with an invalid biome identifier (e.g. `..:bad` with supplied data) must
+                // disconnect before marking the join complete or processing queued play packets.
+                game.client.title.0 = None;
+                let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, pipe, "InvalidBiomeJoin").unwrap();
+                game.connection_starts("example.invalid:25565", "InvalidBiomeJoin", false);
+                let invalid = registries_with_biome(
+                    &game.client.remote.as_ref().unwrap().registries,
+                    "..:bad",
+                );
+                push_events(
+                    game,
+                    [
+                        Event::Joined {
+                            registries: invalid,
+                            datapacks: Default::default(),
+                            custom_registries: Default::default(),
+                            uuid: 1,
+                            name: "Alex".into(),
+                        },
+                        Event::Packet(Box::new(login_packet())),
+                    ],
+                );
+                game.poll_remote_events(lp, true).unwrap();
+                assert_disconnected_with_generic_reason(game);
 
-            // Reconfigured with an invalid biome identifier after a valid play session must
-            // disconnect rather than allowing play to resume with the previous registries.
-            game.common.world_biomes = None;
-            game.common.world_biomes_base = None;
-            game.client.title.0 = None;
-            let (_reader, mut writer) = connect_play_test(game, |_, _| {});
-            if !game.client.remote.as_ref().unwrap().joined {
-                game.wait_for_test_remote_event(|event| matches!(event, Event::Joined { .. }));
-                game.poll_remote_events(true).unwrap();
-            }
-            game.connection_starts("example.invalid:25565", "InvalidBiomeReconfigure", false);
-            let valid = registries_with_biome(
-                &game.client.remote.as_ref().unwrap().registries,
-                "test:marsh",
-            );
-            let invalid =
-                registries_with_biome(&game.client.remote.as_ref().unwrap().registries, "..:bad");
-            push_events(
-                game,
-                [
-                    Event::Joined {
-                        registries: valid,
-                        datapacks: Default::default(),
-                        custom_registries: Default::default(),
-                        uuid: 2,
-                        name: "Steve".into(),
-                    },
-                    Event::Packet(Box::new(login_packet())),
-                ],
-            );
-            game.poll_remote_events(true).unwrap();
-            assert!(
-                game.client
-                    .remote
-                    .as_ref()
-                    .is_some_and(|r| r.joined && r.logged_in && r.reconfiguring.is_none())
-            );
-            let biomes = game
-                .common
-                .world_biomes
-                .as_deref()
-                .unwrap_or_else(|| game.common.res.biomes());
-            assert!(biomes.contains("test:marsh"));
+                // Reconfigured with an invalid biome identifier after a valid play session must
+                // disconnect rather than allowing play to resume with the previous registries.
+                game.common.world_biomes = None;
+                game.common.world_biomes_base = None;
+                game.client.title.0 = None;
+                let (_reader, mut writer) = connect_play_test(game, lp, |_, _| {});
+                if !game.client.remote.as_ref().unwrap().joined {
+                    game.wait_for_test_remote_event(|event| matches!(event, Event::Joined { .. }));
+                    game.poll_remote_events(lp, true).unwrap();
+                }
+                game.connection_starts("example.invalid:25565", "InvalidBiomeReconfigure", false);
+                let valid = registries_with_biome(
+                    &game.client.remote.as_ref().unwrap().registries,
+                    "test:marsh",
+                );
+                let invalid = registries_with_biome(
+                    &game.client.remote.as_ref().unwrap().registries,
+                    "..:bad",
+                );
+                push_events(
+                    game,
+                    [
+                        Event::Joined {
+                            registries: valid,
+                            datapacks: Default::default(),
+                            custom_registries: Default::default(),
+                            uuid: 2,
+                            name: "Steve".into(),
+                        },
+                        Event::Packet(Box::new(login_packet())),
+                    ],
+                );
+                game.poll_remote_events(lp, true).unwrap();
+                assert!(
+                    game.client
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.joined && r.logged_in && r.reconfiguring.is_none())
+                );
+                let biomes = game
+                    .common
+                    .world_biomes
+                    .as_deref()
+                    .unwrap_or_else(|| game.common.res.biomes());
+                assert!(biomes.contains("test:marsh"));
 
-            writer
-                .send(&C::StartConfiguration(sunrise_protocol::packets::Empty).encode())
-                .unwrap();
-            game.wait_for_test_remote_event(|event| matches!(event, Event::Reconfiguring(_)));
-            game.poll_remote_events(true).unwrap();
-            assert!(game.client.remote.as_ref().unwrap().reconfiguring.is_some());
-            push_events(
-                game,
-                [
-                    Event::Reconfigured {
-                        registries: invalid,
-                        datapacks: Default::default(),
-                        custom_registries: Default::default(),
-                    },
-                    Event::Packet(Box::new(login_packet())),
-                ],
-            );
-            game.poll_remote_events(true).unwrap();
-            assert_disconnected_with_generic_reason(game);
+                writer
+                    .send(&C::StartConfiguration(sunrise_protocol::packets::Empty).encode())
+                    .unwrap();
+                game.wait_for_test_remote_event(|event| matches!(event, Event::Reconfiguring(_)));
+                game.poll_remote_events(lp, true).unwrap();
+                assert!(game.client.remote.as_ref().unwrap().reconfiguring.is_some());
+                push_events(
+                    game,
+                    [
+                        Event::Reconfigured {
+                            registries: invalid,
+                            datapacks: Default::default(),
+                            custom_registries: Default::default(),
+                        },
+                        Event::Packet(Box::new(login_packet())),
+                    ],
+                );
+                game.poll_remote_events(lp, true).unwrap();
+                assert_disconnected_with_generic_reason(game);
+            });
         });
     }
 
@@ -403,41 +420,43 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn malformed_trim_material_registry_disconnects_before_join() {
         with_client_game(|game| {
-            // A malformed synced trim_material entry must fail the registry load and disconnect
-            // instead of falling back to the client's own file for minecraft:gold.
-            game.client.title.0 = None;
-            let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(pipe, "MalformedTrimJoin").unwrap();
-            game.connection_starts("example.invalid:25565", "MalformedTrimJoin", false);
-            let mut registries = (*game.client.remote.as_ref().unwrap().registries).clone();
-            registries.registries.insert(
-                "minecraft:dimension_type".into(),
-                vec![("minecraft:overworld".into(), None)],
-            );
-            registries.registries.insert(
-                "minecraft:trim_material".into(),
-                vec![(
-                    "minecraft:gold".into(),
-                    Some(sunrise_core::nbt::Tag::Compound(
-                        sunrise_core::nbt::Compound::new(),
-                    )),
-                )],
-            );
-            push_events(
-                game,
-                [
-                    Event::Joined {
-                        registries: std::sync::Arc::new(registries),
-                        datapacks: Default::default(),
-                        custom_registries: Default::default(),
-                        uuid: 1,
-                        name: "Alex".into(),
-                    },
-                    Event::Packet(Box::new(login_packet())),
-                ],
-            );
-            game.poll_remote_events(true).unwrap();
-            assert_disconnected_with_generic_reason(game);
+            game.with_here(|game, lp| {
+                // A malformed synced trim_material entry must fail the registry load and disconnect
+                // instead of falling back to the client's own file for minecraft:gold.
+                game.client.title.0 = None;
+                let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, pipe, "MalformedTrimJoin").unwrap();
+                game.connection_starts("example.invalid:25565", "MalformedTrimJoin", false);
+                let mut registries = (*game.client.remote.as_ref().unwrap().registries).clone();
+                registries.registries.insert(
+                    "minecraft:dimension_type".into(),
+                    vec![("minecraft:overworld".into(), None)],
+                );
+                registries.registries.insert(
+                    "minecraft:trim_material".into(),
+                    vec![(
+                        "minecraft:gold".into(),
+                        Some(sunrise_core::nbt::Tag::Compound(
+                            sunrise_core::nbt::Compound::new(),
+                        )),
+                    )],
+                );
+                push_events(
+                    game,
+                    [
+                        Event::Joined {
+                            registries: std::sync::Arc::new(registries),
+                            datapacks: Default::default(),
+                            custom_registries: Default::default(),
+                            uuid: 1,
+                            name: "Alex".into(),
+                        },
+                        Event::Packet(Box::new(login_packet())),
+                    ],
+                );
+                game.poll_remote_events(lp, true).unwrap();
+                assert_disconnected_with_generic_reason(game);
+            });
         });
     }
 }

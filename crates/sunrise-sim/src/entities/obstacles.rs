@@ -7,7 +7,7 @@ use sunrise_core::geometry::{Aabb, Vec3};
 /// many vehicles checks a handful of boxes per item, not every box in the level.
 #[derive(Default)]
 pub struct ObstacleGrid {
-    cells: FxHashMap<(i32, i32, i32), Vec<u32>>,
+    cells: FxHashMap<(i32, i32, i32), Vec<u32>>, // LOOKUP
     boxes: Vec<Aabb>,
     /// Each box's entity's `getRootVehicle` when it rides something; empty
     /// when none was given.
@@ -23,7 +23,7 @@ impl ObstacleGrid {
     /// rides (`roots[i]` for `boxes[i]`), so [`Self::near_except`] can leave a
     /// mover's own riders out.
     pub fn with_roots(boxes: Vec<Aabb>, roots: Vec<Option<u32>>) -> Self {
-        let mut cells: FxHashMap<(i32, i32, i32), Vec<u32>> = Default::default();
+        let mut cells: FxHashMap<(i32, i32, i32), Vec<u32>> = Default::default(); // LOOKUP
         for (i, b) in boxes.iter().enumerate() {
             let (lo, hi) = Self::span(*b);
             for x in lo.0..=hi.0 {

@@ -316,7 +316,7 @@ impl TooltipDelay {
 /// `SocialInteractionsScreen.extractBackground`: the menu, panel and search icon.
 pub fn draw_background(batch: &mut HudBatch, atlas: &HudAtlas, in_world: bool) {
     let (w, h) = (batch.width, batch.height);
-    ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
+    ui::menu_background_full(batch, atlas, w, h, in_world);
     // `extractBackground`: the panel and the search icon.
     let mx = margin_x(w) + 3.0;
     ui::nine_slice(

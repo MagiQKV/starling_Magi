@@ -35,7 +35,7 @@ fn query<E>(error: super::placement::PlacementQueryError) -> FeatureExecutionErr
 
 #[derive(Clone, Debug)]
 pub struct VegetationPatchFeature {
-    replaceable: Arc<BTreeSet<BlockStateId>>,
+    replaceable: Arc<BTreeSet<BlockStateId>>, // LOOKUP
     ground: BlockStateProvider,
     vegetation: Box<PlacedFeatureDefinition>,
     /// CaveSurface direction: DOWN for floor, UP for ceiling.
@@ -581,7 +581,7 @@ pub struct MultifaceGrowthFeature {
     search_range: i32,
     directions: Vec<Direction>,
     chance_of_spreading: f32,
-    can_be_placed_on: Arc<BTreeSet<BlockStateId>>,
+    can_be_placed_on: Arc<BTreeSet<BlockStateId>>, // LOOKUP
     blocks: Arc<TreeBlocks>,
 }
 #[derive(Clone, Copy)]

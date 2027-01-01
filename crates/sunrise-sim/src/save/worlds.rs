@@ -81,13 +81,27 @@ fn last_played(millis: u64) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis.min(MAX_LAST_PLAYED_MILLIS))
 }
 
+/// `LevelVersion.parse`'s `LastPlayed`: `Dynamic.asLong(0)` over any numeric tag, 0 when absent or not a number.
+fn last_played_millis(data: &sunrise_core::nbt::Tag) -> i64 {
+    use sunrise_core::nbt::Tag;
+    match data.get("LastPlayed") {
+        Some(Tag::Byte(n)) => i64::from(*n),
+        Some(Tag::Short(n)) => i64::from(*n),
+        Some(Tag::Int(n)) => i64::from(*n),
+        Some(Tag::Long(n)) => *n,
+        Some(Tag::Float(n)) => f32::from_bits(*n) as i64,
+        Some(Tag::Double(n)) => f64::from_bits(*n) as i64,
+        _ => 0,
+    }
+}
+
 pub fn list_worlds(saves: &Path) -> Vec<WorldEntry> {
     let since_epoch = |time: std::time::SystemTime| {
         time.duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
+            .map_or(0, |d| d.as_millis() as i64)
     };
     // Sorted by the time as saved: the clamped time shown would make far-off ones tie.
-    let mut worlds: Vec<(std::time::Duration, WorldEntry)> = std::fs::read_dir(saves)
+    let mut worlds: Vec<(i64, WorldEntry)> = std::fs::read_dir(saves)
         .into_iter()
         .flatten()
         .flatten()
@@ -112,12 +126,8 @@ pub fn list_worlds(saves: &Path) -> Vec<WorldEntry> {
                 return Some((since_epoch(modified), WorldEntry::corrupted(folder, modified)));
             };
             let data = root.get("Data")?;
-            let (played, modified) = match data.get("LastPlayed") {
-                Some(sunrise_core::nbt::Tag::Long(millis)) if *millis >= 0 => {
-                    (std::time::Duration::from_millis(*millis as u64), last_played(*millis as u64))
-                }
-                _ => (since_epoch(modified), modified),
-            };
+            let played = last_played_millis(data);
+            let modified = last_played(played.max(0) as u64);
             Some((played, WorldEntry {
                 folder,
                 name: level.name,
@@ -137,7 +147,11 @@ pub fn list_worlds(saves: &Path) -> Vec<WorldEntry> {
             }))
         })
         .collect();
-    worlds.sort_by_key(|(played, _)| std::cmp::Reverse(*played));
+    worlds.sort_by(|(a_played, a), (b_played, b)| {
+        b_played
+            .cmp(a_played)
+            .then_with(|| a.folder.encode_utf16().cmp(b.folder.encode_utf16()))
+    });
     worlds.into_iter().map(|(_, world)| world).collect()
 }
 /// `FeatureFlags.isExperimental` of `LevelStorageSource.parseFeatureFlagsFromSummary`:

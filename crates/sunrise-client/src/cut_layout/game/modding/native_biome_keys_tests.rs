@@ -19,8 +19,9 @@ impl DataMap for VillagerTypes {
 fn biome_key_world_install_reload_and_unavailable_sides() {
     mod_platform::testing::with_mods(Default::default(), || {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
+            game.with_turn(|game, lp| {
             let root = tempfile::tempdir().unwrap();
-            game.server.world_root = root.path().to_owned();
+            game.server.session.install_fixture_root(root.path());
             game.options.dedicated = Some(Vec::new());
 
             let plains = BiomeKey::parse("minecraft:plains").unwrap();
@@ -39,9 +40,9 @@ fn biome_key_world_install_reload_and_unavailable_sides() {
                 game.biome("minecraft:plains"),
                 Err(BiomeKeyError::Unavailable)
             );
-            assert_eq!(plains.view(game), Err(BiomeKeyError::Unavailable));
+            assert_eq!(plains.view(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }), Err(BiomeKeyError::Unavailable));
             assert_eq!(
-                plains.data(game, &VillagerTypes),
+                plains.data(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }, &VillagerTypes),
                 Err(DataMapError::Unavailable)
             );
 
@@ -82,10 +83,10 @@ fn biome_key_world_install_reload_and_unavailable_sides() {
                     ),
                 )
                 .unwrap();
-                let packs = game.reload_datapacks(false, &[]).unwrap();
+                let packs = game.reload_datapacks(lp, false, &[]).unwrap();
                 let resources = game.options.resources.clone();
                 game.server.world_tables.0 = game
-                    .stage_world_tables(&packs, index > 0, &resources)
+                    .stage_world_tables(lp, &packs, index > 0, &resources)
                     .unwrap()
                     .tables;
 
@@ -93,13 +94,13 @@ fn biome_key_world_install_reload_and_unavailable_sides() {
                 assert_eq!(view.id(), "minecraft:plains");
                 assert_eq!(view.key(), &plains);
                 assert!(view.is(&plains));
-                assert_eq!(plains.view(game), Ok(view));
+                assert_eq!(plains.view(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }), Ok(view));
                 assert_eq!(game.biome("test:nope"), Err(BiomeKeyError::UnknownBiome));
                 assert_eq!(
                     game.biome("Bad Name"),
                     Err(BiomeKeyError::InvalidIdentifier)
                 );
-                assert_eq!(unknown.view(game), Err(BiomeKeyError::UnknownBiome));
+                assert_eq!(unknown.view(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }), Err(BiomeKeyError::UnknownBiome));
 
                 let expected = Ok(Some(Tag::Compound(sunrise_core::nbt::Compound::from([(
                     "villager_type".into(),
@@ -107,14 +108,14 @@ fn biome_key_world_install_reload_and_unavailable_sides() {
                 )]))));
                 let marsh_view = game.biome("test:marsh").unwrap();
                 assert_eq!(marsh_view.key(), &marsh);
-                assert_eq!(marsh_view.data(game, &VillagerTypes), expected);
-                assert_eq!(marsh.data(game, &VillagerTypes), expected);
-                let reload: &dyn mod_api::ReloadContext = game;
+                assert_eq!(marsh_view.data(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }, &VillagerTypes), expected);
+                assert_eq!(marsh.data(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }, &VillagerTypes), expected);
+                let reload: &dyn mod_api::ReloadContext = &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
                 assert_eq!(reload.biome_key_id(&marsh), Ok("test:marsh"));
                 assert_eq!(reload.data_map(&marsh, &VillagerTypes), expected);
-                assert_eq!(desert.data(game, &VillagerTypes), Ok(None));
+                assert_eq!(desert.data(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }, &VillagerTypes), Ok(None));
                 assert_eq!(
-                    unknown.data(game, &VillagerTypes),
+                    unknown.data(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }, &VillagerTypes),
                     Err(DataMapError::InvalidKey)
                 );
                 assert_eq!(
@@ -122,7 +123,7 @@ fn biome_key_world_install_reload_and_unavailable_sides() {
                     Err(BiomeKeyError::WrongGeneration)
                 );
                 assert_eq!(
-                    foreign_view.data(game, &VillagerTypes),
+                    foreign_view.data(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }, &VillagerTypes),
                     Err(DataMapError::InvalidKey)
                 );
             }
@@ -132,16 +133,17 @@ fn biome_key_world_install_reload_and_unavailable_sides() {
                     game.biome("minecraft:plains"),
                     Err(BiomeKeyError::Unavailable)
                 );
-                assert_eq!(plains.view(game), Err(BiomeKeyError::Unavailable));
+                game.with_here(|game, lp| {
+                assert_eq!(plains.view(&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp }), Err(BiomeKeyError::Unavailable));
                 assert_eq!(
-                    plains.data(game, &VillagerTypes),
+                    plains.data(&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp }, &VillagerTypes),
                     Err(DataMapError::Unavailable)
                 );
 
                 // Once the client receives its synchronized biome registry and synced data maps,
                 // typed BiomeKey, BiomeView and ReloadContext::data_map reads resolve the same
                 // synced rows while keeping unknown and stale-generation checks.
-                game.init_remote_for_replay().unwrap();
+                game.init_remote_for_replay(lp).unwrap();
                 let synced_value = Tag::Compound(sunrise_core::nbt::Compound::from([(
                     "villager_type".into(),
                     Tag::String("minecraft:savanna".into()),
@@ -162,7 +164,7 @@ fn biome_key_world_install_reload_and_unavailable_sides() {
                             [plains.clone(), marsh.clone()],
                         )));
                 }
-                game.apply_packet(sunrise_protocol::packets::play::Clientbound::CustomPayload(
+                game.apply_packet(lp, sunrise_protocol::packets::play::Clientbound::CustomPayload(
                     sunrise_protocol::packets::configuration::CustomPayload {
                         channel: sunrise_sim::data_map_net::SYNC_CHANNEL.into(),
                         data: payload,
@@ -172,29 +174,31 @@ fn biome_key_world_install_reload_and_unavailable_sides() {
 
                 let client_marsh = game.biome("test:marsh").unwrap();
                 assert_eq!(client_marsh.key(), &marsh);
+                let at = sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp };
                 assert_eq!(
-                    client_marsh.data(game, &VillagerTypes),
+                    client_marsh.data(&at, &VillagerTypes),
                     Ok(Some(synced_value.clone()))
                 );
                 assert_eq!(
-                    marsh.data(game, &VillagerTypes),
+                    marsh.data(&at, &VillagerTypes),
                     Ok(Some(synced_value.clone()))
                 );
-                let reload: &dyn mod_api::ReloadContext = game;
+                let reload: &dyn mod_api::ReloadContext = &at;
                 assert_eq!(reload.biome_key_id(&marsh), Ok("test:marsh"));
                 assert_eq!(
                     reload.data_map(&marsh, &VillagerTypes),
                     Ok(Some(synced_value))
                 );
-                assert_eq!(plains.data(game, &VillagerTypes), Ok(None));
+                assert_eq!(plains.data(&at, &VillagerTypes), Ok(None));
                 assert_eq!(
-                    unknown.data(game, &VillagerTypes),
+                    unknown.data(&at, &VillagerTypes),
                     Err(DataMapError::InvalidKey)
                 );
                 assert_eq!(
-                    foreign_view.data(game, &VillagerTypes),
+                    foreign_view.data(&at, &VillagerTypes),
                     Err(DataMapError::InvalidKey)
                 );
+                });
             });
 
             game.server.world_tables.0 = None;
@@ -203,9 +207,10 @@ fn biome_key_world_install_reload_and_unavailable_sides() {
                 Err(BiomeKeyError::Unavailable)
             );
             assert_eq!(
-                plains.data(game, &VillagerTypes),
+                plains.data(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }, &VillagerTypes),
                 Err(DataMapError::Unavailable)
             );
+        });
         });
     });
 }

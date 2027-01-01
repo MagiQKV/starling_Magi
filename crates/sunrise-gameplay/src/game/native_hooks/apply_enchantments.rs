@@ -7,10 +7,11 @@ impl crate::game::ServerGame<'_> {
     #[inline(never)]
     pub(in crate::game) fn native_apply_enchantments(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         stack: &ItemStack,
         enchantments: &[(std::sync::Arc<str>, u32)],
         result: &mut ItemStack,
     ) {
-        self.fire_apply_enchantments(stack, enchantments, result);
+        self.fire_apply_enchantments(lp, stack, enchantments, result);
     }
 }

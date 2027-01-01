@@ -5,6 +5,7 @@ use crate::game::native_hooks::anvil_update::GameHooks as _;
 pub trait ApiValuesCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     fn api_anvil_update(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         player: u128,
         entity: i32,
         pos: [i32; 3],
@@ -36,7 +37,7 @@ pub trait ApiValuesCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             material_cost: inputs.vanilla_material_cost,
         };
         let mut cancel = false;
-        self.native_anvil_update(player, entity, pos, &inputs, &mut edits, &mut cancel);
+        self.native_anvil_update(lp, player, entity, pos, &inputs, &mut edits, &mut cancel);
         if cancel {
             *result = Default::default();
             return;

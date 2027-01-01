@@ -105,8 +105,8 @@ fn keeper() -> (Arc<Mutex<Kept>>, mod_api::Mods) {
 }
 
 /// F3+T: the reload stages on a worker and applies here.
-pub fn reload(game: &mut crate::game::ClientGame<'_>) {
-    game.spawn_pack_reload(ReloadKind::Selection).unwrap();
+pub fn reload(game: &mut crate::game::ClientGame<'_>, lp: &mut crate::game::ClientTurn) {
+    game.spawn_pack_reload(lp, ReloadKind::Selection).unwrap();
     let started = std::time::Instant::now();
     while game.client.pack_reload.0.is_some() {
         assert!(
@@ -114,7 +114,7 @@ pub fn reload(game: &mut crate::game::ClientGame<'_>) {
             "the reload never finished"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
-        game.drive_pack_reload();
+        game.drive_pack_reload(lp);
     }
 }
 
@@ -130,61 +130,64 @@ fn a_client_mod_hears_model_baking_completed_once_per_load_and_keeps_its_handles
     let (kept, mods) = keeper();
     with_mods(mods, || {
         with_client_game(|game| {
-            // The first load, as `run` fires them before `client_setup`.
-            game.publish_initial_client_models(vec![
-                crate::game::client_reload::PreparedClientReload::Vanilla(()),
-            ])
-            .unwrap();
-            let first = {
+            game.with_here(|game, lp| {
+                // The first load, as `run` fires them before `client_setup`.
+                game.publish_initial_client_models(
+                    lp,
+                    vec![crate::game::client_reload::PreparedClientReload::Vanilla(())],
+                )
+                .unwrap();
+                let first = {
+                    let kept = kept.lock().unwrap();
+                    assert_eq!(
+                        kept.heard,
+                        ["atlas Blocks", "atlas Gui", "models", "setup"],
+                        "once, after both atlases, before client_setup"
+                    );
+                    assert_eq!(kept.nobody, [Err(ModelError::UnknownModel)]);
+                    let [Ok(first)] = kept.part[..] else {
+                        panic!("the standalone model resolves in the hook: {:?}", kept.part);
+                    };
+                    first
+                };
+                assert!(
+                    game.client.client_pack.render.resolve_model(first).is_ok(),
+                    "the handle is of the store the hook published"
+                );
+                {
+                    let mut log = kept.lock().unwrap();
+                    log.heard.clear();
+                    log.during_stitch.clear();
+                }
+                reload(game, lp);
                 let kept = kept.lock().unwrap();
                 assert_eq!(
                     kept.heard,
-                    ["atlas Blocks", "atlas Gui", "models", "setup"],
-                    "once, after both atlases, before client_setup"
+                    ["atlas Blocks", "atlas Gui", "models", "reloaded"],
+                    "once more, before client_resources_reloaded"
                 );
-                assert_eq!(kept.nobody, [Err(ModelError::UnknownModel)]);
-                let [Ok(first)] = kept.part[..] else {
-                    panic!("the standalone model resolves in the hook: {:?}", kept.part);
+                assert_eq!(
+                    kept.nobody,
+                    [Err(ModelError::UnknownModel), Err(ModelError::UnknownModel)]
+                );
+                let [Ok(_), Ok(second)] = kept.part[..] else {
+                    panic!(
+                        "the standalone model resolves in both hooks: {:?}",
+                        kept.part
+                    );
                 };
-                first
-            };
-            assert!(
-                game.client.client_pack.render.resolve_model(first).is_ok(),
-                "the handle is of the store the hook published"
-            );
-            {
-                let mut log = kept.lock().unwrap();
-                log.heard.clear();
-                log.during_stitch.clear();
-            }
-            reload(game);
-            let kept = kept.lock().unwrap();
-            assert_eq!(
-                kept.heard,
-                ["atlas Blocks", "atlas Gui", "models", "reloaded"],
-                "once more, before client_resources_reloaded"
-            );
-            assert_eq!(
-                kept.nobody,
-                [Err(ModelError::UnknownModel), Err(ModelError::UnknownModel)]
-            );
-            let [Ok(_), Ok(second)] = kept.part[..] else {
-                panic!(
-                    "the standalone model resolves in both hooks: {:?}",
-                    kept.part
+                assert_eq!(
+                    kept.during_stitch,
+                    [Ok(first), Ok(first)],
+                    "stitch still reads the old model store"
                 );
-            };
-            assert_eq!(
-                kept.during_stitch,
-                [Ok(first), Ok(first)],
-                "stitch still reads the old model store"
-            );
-            assert!(game.client.client_pack.render.resolve_model(second).is_ok());
-            assert_eq!(
-                game.client.client_pack.render.resolve_model(first).err(),
-                Some(ModelError::StaleModel),
-                "the first load's handle is superseded"
-            );
+                assert!(game.client.client_pack.render.resolve_model(second).is_ok());
+                assert_eq!(
+                    game.client.client_pack.render.resolve_model(first).err(),
+                    Some(ModelError::StaleModel),
+                    "the first load's handle is superseded"
+                );
+            })
         });
     });
 }
@@ -203,80 +206,83 @@ fn standalone_bakers_resolve_as_one_model_and_republish_after_resource_reload() 
         );
         let _fixture = sunrise_client::models::StandaloneFixture::from_registrations(staged);
         with_client_game(|game| {
-            game.publish_initial_client_models(vec![
-                crate::game::client_reload::PreparedClientReload::Vanilla(()),
-            ])
-            .unwrap();
-            let [Ok(turned), Ok(assembly), Err(ModelError::UnknownModel)] =
-                kept.lock().unwrap().baked[0]
-            else {
-                panic!("baker results not published atomically");
-            };
-            assert_eq!(
-                game.client
-                    .client_pack
-                    .render
-                    .resolve_model(turned)
-                    .unwrap()
-                    .faces
-                    .len(),
-                6
-            );
-            let model = game
-                .client
-                .client_pack
-                .render
-                .resolve_model(assembly)
+            game.with_here(|game, lp| {
+                game.publish_initial_client_models(
+                    lp,
+                    vec![crate::game::client_reload::PreparedClientReload::Vanilla(())],
+                )
                 .unwrap();
-            assert_eq!(model.faces.len(), 12);
-            // Both original geometries survive one ModelRef, not two draws or two copies
-            // of the first part. The full block and the bottom slab have distinct tops.
-            for (faces, height) in [(&model.faces[..6], 1.0), (&model.faces[6..], 0.5)] {
-                assert!(
-                    faces
-                        .iter()
-                        .any(|face| face.quad.positions.iter().all(|p| p[1] == height))
+                let [Ok(turned), Ok(assembly), Err(ModelError::UnknownModel)] =
+                    kept.lock().unwrap().baked[0]
+                else {
+                    panic!("baker results not published atomically");
+                };
+                assert_eq!(
+                    game.client
+                        .client_pack
+                        .render
+                        .resolve_model(turned)
+                        .unwrap()
+                        .faces
+                        .len(),
+                    6
                 );
-            }
-            reload(game);
-            let kept = kept.lock().unwrap();
-            assert_eq!(kept.baked.len(), 2);
-            let [
-                Ok(second_turned),
-                Ok(second_assembly),
-                Err(ModelError::UnknownModel),
-            ] = kept.baked[1]
-            else {
-                panic!("baker results not republished");
-            };
-            assert_eq!(
-                game.client.client_pack.render.resolve_model(turned).err(),
-                Some(ModelError::StaleModel)
-            );
-            assert_eq!(
-                game.client.client_pack.render.resolve_model(assembly).err(),
-                Some(ModelError::StaleModel)
-            );
-            assert_eq!(
-                game.client
+                let model = game
+                    .client
                     .client_pack
                     .render
-                    .resolve_model(second_turned)
-                    .unwrap()
-                    .faces
-                    .len(),
-                6
-            );
-            assert_eq!(
-                game.client
-                    .client_pack
-                    .render
-                    .resolve_model(second_assembly)
-                    .unwrap()
-                    .faces
-                    .len(),
-                12
-            );
+                    .resolve_model(assembly)
+                    .unwrap();
+                assert_eq!(model.faces.len(), 12);
+                // Both original geometries survive one ModelRef, not two draws or two copies
+                // of the first part. The full block and the bottom slab have distinct tops.
+                for (faces, height) in [(&model.faces[..6], 1.0), (&model.faces[6..], 0.5)] {
+                    assert!(
+                        faces
+                            .iter()
+                            .any(|face| face.quad.positions.iter().all(|p| p[1] == height))
+                    );
+                }
+                reload(game, lp);
+                let kept = kept.lock().unwrap();
+                assert_eq!(kept.baked.len(), 2);
+                let [
+                    Ok(second_turned),
+                    Ok(second_assembly),
+                    Err(ModelError::UnknownModel),
+                ] = kept.baked[1]
+                else {
+                    panic!("baker results not republished");
+                };
+                assert_eq!(
+                    game.client.client_pack.render.resolve_model(turned).err(),
+                    Some(ModelError::StaleModel)
+                );
+                assert_eq!(
+                    game.client.client_pack.render.resolve_model(assembly).err(),
+                    Some(ModelError::StaleModel)
+                );
+                assert_eq!(
+                    game.client
+                        .client_pack
+                        .render
+                        .resolve_model(second_turned)
+                        .unwrap()
+                        .faces
+                        .len(),
+                    6
+                );
+                assert_eq!(
+                    game.client
+                        .client_pack
+                        .render
+                        .resolve_model(second_assembly)
+                        .unwrap()
+                        .faces
+                        .len(),
+                    12
+                );
+            })
         });
     });
 }
@@ -417,67 +423,71 @@ fn pack_reload_runs_listeners_on_both_sides_of_model_manager() {
             let _fixture =
                 sunrise_client::models::StandaloneFixture::from_registrations(registrations);
             with_client_game(|game| {
-                for reject in [true, false] {
-                    refuse.store(reject, Ordering::Relaxed);
-                    // A clean registration snapshot for each candidate.
-                    game.mods.profession_declarations = Default::default();
-                    trace.lock().unwrap().clear();
-                    let previous = game.client.client_pack.render.clone();
-                    let staged = stage_pack(
-                        &game.vanilla_root(),
-                        &[],
-                        &[],
-                        &game.mods,
-                        game.register_client_reload_listeners(
+                game.with_here(|game, lp| {
+                    for reject in [true, false] {
+                        refuse.store(reject, Ordering::Relaxed);
+                        // A clean registration snapshot for each candidate.
+                        game.mods.profession_declarations = Default::default();
+                        trace.lock().unwrap().clear();
+                        let previous = game.client.client_pack.render.clone();
+                        let listeners = game.register_client_reload_listeners(
+                            lp,
                             &game
                                 .capture_candidate_settings(&game.options.resources)
                                 .unwrap(),
-                        ),
-                        &[],
-                        &game.pack.assets,
-                        &game.res,
-                        game.client_res(),
-                        &game.client.client_pack.context,
-                        game.client.settings.force_unicode,
-                        game.client.settings.japanese_glyphs,
-                        &Progress::new(),
-                    )
-                    .unwrap();
-                    assert_eq!(
-                        *trace.lock().unwrap(),
-                        ["prepare before", "bake model", "prepare after"]
-                    );
-                    if reject {
-                        let error = game.apply_staged_pack(staged).unwrap_err().to_string();
-                        assert!(
-                            error.contains("client villager professions refused"),
-                            "{error}"
                         );
-                        assert!(error.contains("duplicate"), "{error}");
-                        assert!(
-                            Arc::ptr_eq(&game.client.client_pack.render, &previous),
-                            "old model generation remains installed"
-                        );
+                        let staged = stage_pack(
+                            &game.vanilla_root(),
+                            &[],
+                            &[],
+                            &game.mods,
+                            listeners,
+                            &[],
+                            &game.pack.assets,
+                            &game.res,
+                            game.client_res(),
+                            &game.client.client_pack.context,
+                            game.client.settings.force_unicode,
+                            game.client.settings.japanese_glyphs,
+                            &Progress::new(),
+                        )
+                        .unwrap();
                         assert_eq!(
                             *trace.lock().unwrap(),
                             ["prepare before", "bake model", "prepare after"]
                         );
-                        continue;
+                        if reject {
+                            let error = game.apply_staged_pack(lp, staged).unwrap_err().to_string();
+                            assert!(
+                                error.contains("client villager professions refused"),
+                                "{error}"
+                            );
+                            assert!(error.contains("duplicate"), "{error}");
+                            assert!(
+                                Arc::ptr_eq(&game.client.client_pack.render, &previous),
+                                "old model generation remains installed"
+                            );
+                            assert_eq!(
+                                *trace.lock().unwrap(),
+                                ["prepare before", "bake model", "prepare after"]
+                            );
+                            continue;
+                        }
+                        game.apply_staged_pack(lp, staged).unwrap();
+                        assert!(!Arc::ptr_eq(&game.client.client_pack.render, &previous));
+                        assert_eq!(
+                            *trace.lock().unwrap(),
+                            [
+                                "prepare before",
+                                "bake model",
+                                "prepare after",
+                                "apply before",
+                                "install model generation",
+                                "apply after",
+                            ]
+                        );
                     }
-                    game.apply_staged_pack(staged).unwrap();
-                    assert!(!Arc::ptr_eq(&game.client.client_pack.render, &previous));
-                    assert_eq!(
-                        *trace.lock().unwrap(),
-                        [
-                            "prepare before",
-                            "bake model",
-                            "prepare after",
-                            "apply before",
-                            "install model generation",
-                            "apply after",
-                        ]
-                    );
-                }
+                })
             });
         },
     );
@@ -494,47 +504,51 @@ fn a_failed_reload_fires_no_model_baking_completed() {
     let (kept, mods) = keeper();
     with_mods(mods, || {
         with_client_game(|game| {
-            game.texture_atlases_stitched();
-            game.native_model_baking_completed();
-            let first = kept.lock().unwrap().part[0].unwrap();
-            kept.lock().unwrap().heard.clear();
-            let mut staged = stage_pack(
-                &game.vanilla_root(),
-                &[],
-                &[],
-                &game.mods,
-                game.register_client_reload_listeners(
+            game.with_here(|game, lp| {
+                game.texture_atlases_stitched(lp);
+                game.native_model_baking_completed(lp);
+                let first = kept.lock().unwrap().part[0].unwrap();
+                kept.lock().unwrap().heard.clear();
+                let listeners = game.register_client_reload_listeners(
+                    lp,
                     &game
                         .capture_candidate_settings(&game.options.resources)
                         .unwrap(),
-                ),
-                &[],
-                &game.pack.assets,
-                &game.res,
-                game.client_res(),
-                &game.client.client_pack.context,
-                game.client.settings.force_unicode,
-                game.client.settings.japanese_glyphs,
-                &Progress::new(),
-            )
-            .unwrap();
-            // An unreadable enabled-mods marker refuses the staged pack's application.
-            let root =
-                std::env::temp_dir().join(format!("model-baking-refusal-{}", std::process::id()));
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(
-                root.join(sunrise_mod_package::enabled::MARKER),
-                b"invalid json",
-            )
-            .unwrap();
-            staged.root = root.clone();
-            assert!(game.apply_staged_pack(staged).is_err());
-            std::fs::remove_dir_all(root).unwrap();
-            assert!(kept.lock().unwrap().heard.is_empty(), "nothing fired");
-            assert!(
-                game.client.client_pack.render.resolve_model(first).is_ok(),
-                "the last successful load's handle stays right"
-            );
+                );
+                let mut staged = stage_pack(
+                    &game.vanilla_root(),
+                    &[],
+                    &[],
+                    &game.mods,
+                    listeners,
+                    &[],
+                    &game.pack.assets,
+                    &game.res,
+                    game.client_res(),
+                    &game.client.client_pack.context,
+                    game.client.settings.force_unicode,
+                    game.client.settings.japanese_glyphs,
+                    &Progress::new(),
+                )
+                .unwrap();
+                // An unreadable enabled-mods marker refuses the staged pack's application.
+                let root = std::env::temp_dir()
+                    .join(format!("model-baking-refusal-{}", std::process::id()));
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(
+                    root.join(sunrise_mod_package::enabled::MARKER),
+                    b"invalid json",
+                )
+                .unwrap();
+                staged.root = root.clone();
+                assert!(game.apply_staged_pack(lp, staged).is_err());
+                std::fs::remove_dir_all(root).unwrap();
+                assert!(kept.lock().unwrap().heard.is_empty(), "nothing fired");
+                assert!(
+                    game.client.client_pack.render.resolve_model(first).is_ok(),
+                    "the last successful load's handle stays right"
+                );
+            })
         });
     });
 }
@@ -578,42 +592,44 @@ fn a_panicking_publication_notice_does_not_stop_later_subscribers_or_recur() {
     .into();
     with_mods(mods, || {
         with_client_game(|game| {
-            let journal = Arc::new(Mutex::new(Vec::new()));
-            game.transactions.trace = Some(journal.clone());
-            let mut reports = Vec::new();
-            for reload in 0..2 {
-                game.texture_atlases_stitched();
-                game.native_model_baking_completed();
-                let journal = std::mem::take(&mut *journal.lock().unwrap());
-                let mut expected = Vec::new();
-                for notification in 0..3 {
-                    if reload == 0 && notification != 1 {
-                        expected.extend(["open", "abort"]);
+            game.with_here(|game, lp| {
+                let journal = Arc::new(Mutex::new(Vec::new()));
+                game.transactions.trace = Some(journal.clone());
+                let mut reports = Vec::new();
+                for reload in 0..2 {
+                    game.texture_atlases_stitched(lp);
+                    game.native_model_baking_completed(lp);
+                    let journal = std::mem::take(&mut *journal.lock().unwrap());
+                    let mut expected = Vec::new();
+                    for notification in 0..3 {
+                        if reload == 0 && notification != 1 {
+                            expected.extend(["open", "abort"]);
+                        }
+                        expected.extend(["open", "commit"]);
                     }
-                    expected.extend(["open", "commit"]);
+                    assert_eq!(
+                        journal, expected,
+                        "journal closes each subscriber separately"
+                    );
+                    reports.extend(
+                        mod_api::__private::take_hook_panics()
+                            .into_iter()
+                            .filter(|report| report.mod_id == "panic_publication")
+                            .map(|report| (report.mod_id, report.hook)),
+                    );
                 }
                 assert_eq!(
-                    journal, expected,
-                    "journal closes each subscriber separately"
+                    *trace.lock().unwrap(),
+                    ["atlas", "atlas", "models", "atlas", "atlas", "models"]
                 );
-                reports.extend(
-                    mod_api::__private::take_hook_panics()
-                        .into_iter()
-                        .filter(|report| report.mod_id == "panic_publication")
-                        .map(|report| (report.mod_id, report.hook)),
+                assert_eq!(
+                    reports,
+                    [
+                        ("panic_publication", "texture_atlas_stitched"),
+                        ("panic_publication", "model_baking_completed")
+                    ]
                 );
-            }
-            assert_eq!(
-                *trace.lock().unwrap(),
-                ["atlas", "atlas", "models", "atlas", "atlas", "models"]
-            );
-            assert_eq!(
-                reports,
-                [
-                    ("panic_publication", "texture_atlas_stitched"),
-                    ("panic_publication", "model_baking_completed")
-                ]
-            );
+            })
         });
     });
 }

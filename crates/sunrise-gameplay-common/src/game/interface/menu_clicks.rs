@@ -6,11 +6,15 @@ use super::*;
 pub trait MenuClicksGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// `CrafterBlockEntity.setSlotState`: the menu's slot states land on the
     /// block entity, whose `setChanged` marks the chunk for saving.
-    fn apply_crafter_slot_states(&mut self, menu: &sunrise_sim::menu::Menu) {
-        let Some(key) = self.container else {
+    fn apply_crafter_slot_states(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        menu: &sunrise_sim::menu::Menu,
+    ) {
+        let Some(key) = lp.common.pl.container else {
             return;
         };
-        let Some(BlockEntity::Crafter(c)) = self.world.block_entities.get_mut(&key) else {
+        let Some(BlockEntity::Crafter(c)) = lp.common.lv.world.block_entities.get_mut(&key) else {
             return;
         };
         let mut changed = false;
@@ -20,7 +24,7 @@ pub trait MenuClicksGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             *d = disabled;
         }
         if changed {
-            self.side_container_changed(key);
+            self.side_container_changed(lp, key);
         }
     }
 }

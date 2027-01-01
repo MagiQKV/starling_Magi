@@ -7,9 +7,16 @@ use sunrise_gameplay_common::game::maps::{
 
 impl ClientGame<'_> {
     /// `CartographyTableScreen.extractBackground` after the background.
-    pub(in crate::game) fn draw_cartography(&mut self, batch: &mut HudBatch, ox: f32, oy: f32) {
-        let Some((map, extra)) = self
+    pub(in crate::game) fn draw_cartography(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+        ox: f32,
+        oy: f32,
+    ) {
+        let Some((map, extra)) = lp
             .common
+            .pl
             .station
             .as_ref()
             .map(|s| (s.inputs[0].clone(), s.inputs[1].clone()))
@@ -30,22 +37,45 @@ impl ClientGame<'_> {
             if is_locked {
                 locked = true;
                 if scaling || locking {
-                    batch.sprite(&self.client.gui.atlas, error, ox + 35.0, oy + 31.0);
+                    sunrise_client::ui::nine_slice(
+                        batch,
+                        &self.client.gui.atlas,
+                        error,
+                        ox + 35.0,
+                        oy + 31.0,
+                        28.0,
+                        21.0,
+                        u32::MAX,
+                    );
                 }
             }
             if scaling && scale >= 4 {
                 locked = true;
-                batch.sprite(&self.client.gui.atlas, error, ox + 35.0, oy + 31.0);
+                sunrise_client::ui::nine_slice(
+                    batch,
+                    &self.client.gui.atlas,
+                    error,
+                    ox + 35.0,
+                    oy + 31.0,
+                    28.0,
+                    21.0,
+                    u32::MAX,
+                );
             }
         }
-        let sprite = |batch: &mut HudBatch, game: &Self, name: &str, x: f32, y: f32| {
-            batch.sprite(
-                &game.client.gui.atlas,
-                &format!("container/cartography_table/{name}"),
-                ox + x,
-                oy + y,
-            );
-        };
+        let sprite =
+            |batch: &mut HudBatch, game: &Self, name: &str, x: f32, y: f32, w: f32, h: f32| {
+                sunrise_client::ui::nine_slice(
+                    batch,
+                    &game.client.gui.atlas,
+                    &format!("container/cartography_table/{name}"),
+                    ox + x,
+                    oy + y,
+                    w,
+                    h,
+                    u32::MAX,
+                );
+            };
         let preview = |batch: &mut HudBatch, game: &mut Self, x: f32, y: f32, scale: f32| {
             if let Some((id, rect)) = id
                 .filter(|_| state.is_some())
@@ -53,23 +83,23 @@ impl ClientGame<'_> {
             {
                 let size = 128.0 * scale;
                 batch.rect_uv(ox + x, oy + y, size, size, rect, u32::MAX);
-                game.draw_map_decorations(batch, id, ox + x, oy + y, scale);
+                game.draw_map_decorations(lp, batch, id, ox + x, oy + y, scale);
             }
         };
         if scaling && !locked {
-            sprite(batch, self, "scaled_map", 67.0, 13.0);
+            sprite(batch, self, "scaled_map", 67.0, 13.0, 66.0, 66.0);
             preview(batch, self, 85.0, 31.0, 0.226);
         } else if duplicate {
-            sprite(batch, self, "duplicated_map", 83.0, 13.0);
+            sprite(batch, self, "duplicated_map", 83.0, 13.0, 50.0, 66.0);
             preview(batch, self, 86.0, 16.0, 0.34);
-            sprite(batch, self, "duplicated_map", 67.0, 29.0);
+            sprite(batch, self, "duplicated_map", 67.0, 29.0, 50.0, 66.0);
             preview(batch, self, 70.0, 32.0, 0.34);
         } else if locking {
-            sprite(batch, self, "map", 67.0, 13.0);
+            sprite(batch, self, "map", 67.0, 13.0, 66.0, 66.0);
             preview(batch, self, 71.0, 17.0, 0.45);
-            sprite(batch, self, "locked", 118.0, 60.0);
+            sprite(batch, self, "locked", 118.0, 60.0, 10.0, 14.0);
         } else {
-            sprite(batch, self, "map", 67.0, 13.0);
+            sprite(batch, self, "map", 67.0, 13.0, 66.0, 66.0);
             preview(batch, self, 71.0, 17.0, 0.45);
         }
     }
@@ -78,7 +108,15 @@ impl ClientGame<'_> {
     /// `(x, y)` drawn `scale` GUI pixels per map pixel. Only those with
     /// `renderOnFrame` (`MapDecorationType.showOnItemFrame`) are drawn: the
     /// screen's `map` skips the player arrows and the two markers.
-    fn draw_map_decorations(&self, batch: &mut HudBatch, id: i32, x: f32, y: f32, scale: f32) {
+    fn draw_map_decorations(
+        &self,
+        lp: &crate::game::ClientTurn,
+        batch: &mut HudBatch,
+        id: i32,
+        x: f32,
+        y: f32,
+        scale: f32,
+    ) {
         let Some(map) = self.common.maps.data.get(&id) else {
             return;
         };
@@ -116,7 +154,7 @@ impl ClientGame<'_> {
             }
         }
         // A native mod's own icons (`native_map_decorations`).
-        for d in self.mod_map_decorations(id, true) {
+        for d in self.mod_map_decorations(lp, id, true) {
             let Some(s) = self.client.gui.atlas.gui_rect(d.sprite.as_str()).copied() else {
                 continue;
             };

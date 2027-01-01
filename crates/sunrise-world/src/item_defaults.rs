@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use sunrise_core::fast_hash::FxHashMap;
 mod component_text;
 pub use component_text::{strip_transient_component_map_tag, strip_transient_component_tag};
 pub use component_text::{
@@ -31,11 +32,10 @@ struct InFlight {
     result: Mutex<Option<Result<Arc<ItemDefaults>, (io::ErrorKind, String)>>>,
     ready: Condvar,
 }
-static IN_FLIGHT: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<InFlight>>>> =
-    OnceLock::new();
+static IN_FLIGHT: OnceLock<Mutex<FxHashMap<PathBuf, Arc<InFlight>>>> = OnceLock::new(); // LOOKUP
 
-fn in_flight() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<InFlight>>> {
-    IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+fn in_flight() -> &'static Mutex<FxHashMap<PathBuf, Arc<InFlight>>> {
+    IN_FLIGHT.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 /// `DataComponentType.codec`: these vanilla types have no persistent data form.
@@ -315,13 +315,51 @@ pub fn shared(root: &Path) -> io::Result<Arc<ItemDefaults>> {
 /// larger one would turn negative (and lose its item) on the way out.
 pub const MAX_STACK_SIZE: i64 = i32::MAX as i64;
 
-/// Vanilla's `ExtraCodecs.intRange(1, 99)` on a data pack's own value.
-const VANILLA_MAX_STACK_SIZE: i64 = 99;
 const STACK_SIZE: &str = "minecraft:max_stack_size";
 
-/// `value` as a stack size in `1..=max`, or None when it is not a number.
-fn stack_size(value: &Value, max: i64) -> Option<i64> {
-    value.as_f64().map(|n| (n as i64).clamp(1, max))
+/// The integer components a data pack's codec bounds: `ExtraCodecs.intRange(1, 99)`, then `POSITIVE_INT` and `NON_NEGATIVE_INT`.
+const PACK_BOUNDED_INTS: [(&str, i32, i32); 3] = [
+    (STACK_SIZE, 1, 99),
+    ("minecraft:max_damage", 1, i32::MAX),
+    ("minecraft:damage", 0, i32::MAX),
+];
+
+/// `Codec.INT` over a JSON number: Java's `intValue`.
+fn java_int(value: &Value) -> Option<i32> {
+    let number = value.as_number()?;
+    Some(match number.as_i64() {
+        Some(n) => n as i32,
+        None => number.as_f64()? as i32,
+    })
+}
+
+/// A native hook's stack size as a number kept to `1..=MAX_STACK_SIZE`, or None when it is not a number.
+fn native_stack_size(value: &Value) -> Option<i64> {
+    value.as_f64().map(|n| (n as i64).clamp(1, MAX_STACK_SIZE))
+}
+
+/// Refuse a bounded component of a data pack's prototype that its codec would refuse, and store its integer value.
+fn validate_pack_ints(item: &str, components: &mut Value) -> io::Result<()> {
+    let Some(components) = components.as_object_mut() else {
+        return Ok(());
+    };
+    for (key, min, max) in PACK_BOUNDED_INTS {
+        let Some(value) = components.get_mut(key) else {
+            continue;
+        };
+        let invalid = |what: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{item}: {key} {what} (range {min}..={max})"),
+            )
+        };
+        let n = java_int(value).ok_or_else(|| invalid("is not an integer"))?;
+        if !(min..=max).contains(&n) {
+            return Err(invalid(&format!("is {n}")));
+        }
+        *value = n.into();
+    }
+    Ok(())
 }
 
 // Root-keyed caches must also distinguish two snapshots of the same files.
@@ -397,7 +435,7 @@ impl ItemData {
 /// One resource generation's default components. The owning loader applies
 /// native changes before publishing this; consumers only borrow its entries.
 pub struct ItemDefaults {
-    entries: BTreeMap<String, Value>,
+    entries: BTreeMap<String, Value>, // LOOKUP
     generation: u64,
 }
 
@@ -405,13 +443,10 @@ impl ItemDefaults {
     /// Decode the same default-component report accepted by [`read`], from in-memory bytes.
     /// This codec does not run native load events.
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let mut entries: BTreeMap<String, Value> = serde_json::from_slice(bytes)?;
-        for components in entries.values_mut() {
-            if let Some(value) = components.get_mut(STACK_SIZE)
-                && let Some(size) = stack_size(value, VANILLA_MAX_STACK_SIZE)
-            {
-                *value = size.into();
-            }
+        let mut entries: BTreeMap<String, Value> = serde_json::from_slice(bytes)?; // LOOKUP
+        // ORDER-FREE: sorted keys
+        for (item, components) in &mut entries {
+            validate_pack_ints(item, components)?;
         }
         Ok(Self {
             entries,
@@ -430,6 +465,7 @@ impl ItemDefaults {
 
     /// Apply the registration-time event before the snapshot is shared.
     pub(crate) fn apply_native(&mut self, context: &LoadContext) {
+        // ORDER-FREE: sorted keys
         for (item, components) in &mut self.entries {
             let Value::Object(components) = components else {
                 continue;
@@ -440,7 +476,7 @@ impl ItemDefaults {
             // to the wire/save range, and keep the pack value for a non-number.
             match components.get(STACK_SIZE).cloned() {
                 None => {}
-                Some(size) => match stack_size(&size, MAX_STACK_SIZE) {
+                Some(size) => match native_stack_size(&size) {
                     Some(size) => {
                         components.insert(STACK_SIZE.into(), size.into());
                     }
@@ -459,9 +495,8 @@ impl ItemDefaults {
     }
 }
 
-/// Decode a default-component report, keeping a data pack's stack sizes in
-/// vanilla's `1..=99`. This is a codec, not a native firing boundary: the owning
-/// loader calls `apply_native` once, then publishes the immutable snapshot.
+/// Decode a default-component report, refusing a data pack's stack size, max damage or damage outside its codec range.
+/// This is a codec, not a native firing boundary: the owning loader calls `apply_native` once, then publishes the immutable snapshot.
 pub fn read(root: &Path) -> io::Result<ItemDefaults> {
     ItemDefaults::decode(&fs::read(root.join("items.json"))?)
 }
@@ -509,31 +544,43 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// A data pack's stack size is kept to vanilla's 1..=99, so stack
-    /// arithmetic never sees a 0, and a mod may raise it above 99 (up to the
-    /// count the wire and the save carry).
+    /// A data pack's bounded numbers are refused outside their codec ranges rather than clamped,
+    /// while a mod may raise a stack size above 99 (see `mod_sizes_are_sanitised`).
     #[test]
-    fn data_pack_sizes_stay_in_vanilla_range() {
-        let root = std::env::temp_dir().join(format!("sunrise-stack-sizes-{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-        let items = r#"{"a:none": {"minecraft:max_stack_size": 0},
-            "a:less": {"minecraft:max_stack_size": -5},
-            "a:many": {"minecraft:max_stack_size": 500},
-            "a:some": {"minecraft:max_stack_size": 16}, "a:unset": {}}"#;
-        fs::write(root.join("items.json"), items).unwrap();
-        let items = super::read(&root).unwrap();
-        fs::remove_dir_all(&root).unwrap();
-        let size = |id: &str| items.entries()[id].get("minecraft:max_stack_size").cloned();
-        assert_eq!(
-            ["a:none", "a:less", "a:many", "a:some", "a:unset"].map(size),
-            [
-                Some(1.into()),
-                Some(1.into()),
-                Some(99.into()),
-                Some(16.into()),
-                None
-            ]
-        );
+    fn data_pack_numbers_outside_their_codec_range_are_refused() {
+        let decode = |key: &str, value: &str| {
+            super::ItemDefaults::decode(format!(r#"{{"a:b":{{"{key}":{value}}}}}"#).as_bytes())
+        };
+        for (key, value) in [
+            ("minecraft:max_stack_size", "0"),
+            ("minecraft:max_stack_size", "-5"),
+            ("minecraft:max_stack_size", "100"),
+            ("minecraft:max_stack_size", "500"),
+            ("minecraft:max_stack_size", r#""many""#),
+            ("minecraft:max_damage", "0"),
+            ("minecraft:max_damage", "true"),
+            ("minecraft:damage", "-1"),
+        ] {
+            let error = decode(key, value).err().unwrap_or_else(|| {
+                panic!("{key}={value} was accepted");
+            });
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData,
+                "{key}={value}"
+            );
+        }
+        for (key, value, expected) in [
+            ("minecraft:max_stack_size", "1", 1),
+            ("minecraft:max_stack_size", "99", 99),
+            ("minecraft:max_stack_size", "16.5", 16),
+            ("minecraft:max_damage", "250", 250),
+            ("minecraft:damage", "0", 0),
+        ] {
+            let defaults = decode(key, value).unwrap();
+            assert_eq!(defaults.entries()["a:b"][key], expected, "{key}={value}");
+        }
+        assert!(super::ItemDefaults::decode(br#"{"a:unset": {}}"#).is_ok());
     }
 
     /// A mod's own size is kept to 1..=i32::MAX, a value that is not a number

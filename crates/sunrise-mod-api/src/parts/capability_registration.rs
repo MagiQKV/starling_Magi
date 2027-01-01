@@ -211,11 +211,24 @@ impl CapabilityRegistrationRegistrar for PartRegistrar {
         {
             return false;
         }
-        self.parts
+        let exact = self
+            .parts
             .entity_capabilities
             .get(name)
-            .and_then(|types| types.get(id))
-            .is_some_and(|providers| !providers.is_empty())
+            .and_then(|rows| rows.get(id))
+            .is_some_and(|providers| !providers.is_empty());
+        let family = EntityCapabilityFamily::ALL.into_iter().any(|family| {
+            let rows = match family {
+                EntityCapabilityFamily::Living => &self.parts.entity_living_capabilities,
+                EntityCapabilityFamily::All => &self.parts.entity_all_capabilities,
+            };
+            family.contains(id)
+                && rows
+                    .get(name)
+                    .is_some_and(|providers| !providers.is_empty())
+        });
+        exact
+            || family
             || mod_vocab::__private::parts_installation::game_capability_registered(
                 ProvidedBy::Entity,
                 name,

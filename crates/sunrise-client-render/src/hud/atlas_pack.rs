@@ -98,6 +98,10 @@ impl HudAtlas {
         folders: &[&str],
         full: bool,
         max_atlas_size: u32,
+        fluid_cameras: &[(
+            sunrise_world::fluid::ModFluid,
+            crate::fluid_models::FluidCamera,
+        )],
     ) -> Result<Self> {
         // Starling: the side the renderer found the GPU takes (`atlas_limit`, which a phone waits
         // for), where the loader started before the device opened.
@@ -445,6 +449,28 @@ impl HudAtlas {
         {
             edition.3 = pixels;
         }
+        // The world fluids' camera overlays (`IClientFluidTypeExtensions.getRenderOverlayTexture`),
+        // read from the load's own resources as NeoForge's `ScreenEffectRenderer.submitFluid`
+        // binds the texture: whole, with its `.mcmeta` sampling, under a name of their own. They
+        // are the first textures the layout leaves out, before the custom item textures: mod
+        // data never shrinks the game's own sprites, drops a pack's or fails the atlas.
+        let mut overlay_names = HashSet::new();
+        if full {
+            for (image, image_flags) in fluid_overlays(
+                root,
+                fluid_cameras
+                    .iter()
+                    .filter_map(|(_, camera)| camera.overlay.as_deref()),
+                max_atlas_size,
+                FLUID_OVERLAY_TEXELS,
+            ) {
+                overlay_names.insert(image.0.clone());
+                if let Some(f) = image_flags {
+                    flags.insert(image.0.clone(), f);
+                }
+                images.push(image);
+            }
+        }
         images.push(("sunrise/white".into(), 4, 4, vec![255; 64]));
         images.push((MISSING_GLYPH_SPRITE.into(), 5, 8, missing_glyph_rgba()));
         for image in crate::mark_sprite::image() {
@@ -503,7 +529,10 @@ impl HudAtlas {
         let (width, placements, glyph_region) = Self::layout_within(
             &mut base_images,
             &mut animated,
-            &cit_names,
+            &[
+                (&overlay_names, "fluid camera overlays"),
+                (&cit_names, "custom item textures"),
+            ],
             &padded,
             max_atlas_size,
             &mut full_sizes,
@@ -618,6 +647,13 @@ impl HudAtlas {
                 flags.insert(name.clone(), value);
             }
         }
+        // An overlay the layout left out (`layout_leaving_out`) resolves to none, as one the
+        // load lacks. The looks stay with the atlas for a rebuild of the same load.
+        let fluid_camera_looks: std::sync::Arc<[_]> = fluid_cameras.into();
+        let fluid_cameras = std::sync::Arc::new(crate::fluid_models::FluidCameras::resolve(
+            fluid_cameras,
+            |sprite| sprites.contains_key(sprite),
+        ));
         let skin_origins = (0..SKIN_SLOTS)
             .map_while(|i| placed_sprites.get(&format!("sunrise/skin{i}")))
             .map(|p| [p.x, p.y])
@@ -664,6 +700,8 @@ impl HudAtlas {
             blinks,
             font,
             white,
+            fluid_cameras,
+            fluid_camera_looks,
         })
     }
     /// `misc/<name>.png` on its own, or a transparent texel if the resource
@@ -682,6 +720,98 @@ impl HudAtlas {
         decode_resource(source, &relative)
             .map_or((vec![0; 4], 1, 1), |(w, h, pixels)| (pixels, w, h))
     }
+}
+
+/// Limit the decoded RGBA buffers held during one atlas rebuild to 32 MiB.
+const FLUID_OVERLAY_TEXELS: u64 = 4096 * 2048;
+/// Cap raw PNG bytes per mod fluid overlay to match the 32 MiB decoded budget.
+const FLUID_OVERLAY_MAX_PNG_BYTES: u64 = FLUID_OVERLAY_TEXELS * 4;
+/// Cap companion `.mcmeta` JSON bytes per mod fluid overlay to 64 KiB.
+const FLUID_OVERLAY_MAX_MCMETA_BYTES: u64 = 64 * 1024;
+
+/// The overlay textures `ids` name, each `assets/<namespace>/textures/<path>.png` of `root`
+/// decoded whole under [`crate::fluid_models::overlay_sprite`] with its `.mcmeta` sampling. One
+/// the root lacks, that exceeds [`FLUID_OVERLAY_MAX_PNG_BYTES`], that is no PNG, that no atlas
+/// `max_atlas_size` texels a side holds, or that would take the decoded texels past `texels_left`,
+/// is left out (and logged), so its look draws no overlay. Oversized or unreadable `.mcmeta`
+/// files past [`FLUID_OVERLAY_MAX_MCMETA_BYTES`] are logged and ignored.
+fn fluid_overlays<'a>(
+    root: &ResourceSource,
+    ids: impl Iterator<Item = &'a str>,
+    max_atlas_size: u32,
+    texels_left: u64,
+) -> Vec<(PackedImage, Option<TextureFlags>)> {
+    fluid_overlays_within(
+        root,
+        ids,
+        max_atlas_size,
+        texels_left,
+        FLUID_OVERLAY_MAX_PNG_BYTES,
+        FLUID_OVERLAY_MAX_MCMETA_BYTES,
+    )
+}
+
+fn fluid_overlays_within<'a>(
+    root: &ResourceSource,
+    ids: impl Iterator<Item = &'a str>,
+    max_atlas_size: u32,
+    mut texels_left: u64,
+    max_png_bytes: u64,
+    max_mcmeta_bytes: u64,
+) -> Vec<(PackedImage, Option<TextureFlags>)> {
+    let mut ids: Vec<_> = ids.collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .filter_map(|id| {
+            let (namespace, path) = id.split_once(':')?;
+            let file = format!("assets/{namespace}/textures/{path}.png");
+            let (w, h, pixels) =
+                fluid_overlay_within(root, &file, max_atlas_size, texels_left, max_png_bytes)
+                    .map_err(|e| log::warn!("skipped fluid overlay {file}: {e}"))
+                    .ok()?;
+            texels_left -= (pixels.len() / 4) as u64;
+            let flags = match root.read_limited(&format!("{file}.mcmeta"), max_mcmeta_bytes) {
+                Ok(bytes) => std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(TextureFlags::from_mcmeta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    log::warn!("skipped fluid overlay metadata {file}.mcmeta: {e}");
+                    None
+                }
+            };
+            Some((
+                (crate::fluid_models::overlay_sprite(id), w, h, pixels),
+                flags,
+            ))
+        })
+        .collect()
+}
+
+/// One overlay `file` of `root`, read once within `max_png_bytes` and decoded only if the size
+/// its decoder reads fits an atlas `max_atlas_size` a side and `texels_left`.
+fn fluid_overlay_within(
+    root: &ResourceSource,
+    file: &str,
+    max_atlas_size: u32,
+    texels_left: u64,
+    max_png_bytes: u64,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let bytes = root.read_limited(file, max_png_bytes)?;
+    if png_bytes_size(&bytes).is_none() {
+        return Err("no PNG header".into());
+    }
+    decode_bytes_admitted(&bytes, MAX_IMAGE_BYTES, |w, h| {
+        // `layout` places only images narrower than the atlas.
+        if w >= max_atlas_size || h >= max_atlas_size {
+            return Err(format!("{w}x{h} does not fit an atlas of {max_atlas_size}").into());
+        }
+        if u64::from(w) * u64::from(h) > texels_left {
+            return Err("decoded texture budget exhausted".into());
+        }
+        Ok(())
+    })
 }
 
 /// Size of a tightly packed RGBA8 image. Reject a size outside Vec's address space
@@ -1059,13 +1189,207 @@ mod tests {
         assert_eq!(&pages[a].pixels[..4], &[255, 0, 0, 255]);
         assert_eq!(&pages[b].pixels[..4], &[0, 0, 255, 255]);
         let mut batch = HudBatch::scratch([64, 64]);
-        batch.sprite(&atlas, FIRST, 0.0, 0.0);
-        batch.sprite(&atlas, SECOND, 0.0, 0.0);
+        crate::ui::nine_slice(&mut batch, &atlas, FIRST, 0.0, 0.0, 2.0, 2.0, u32::MAX);
+        crate::ui::nine_slice(&mut batch, &atlas, SECOND, 0.0, 0.0, 2.0, 2.0, u32::MAX);
         assert_eq!(
             batch.runs(),
             [
                 (0..6, Blend::AtlasPage(a, AtlasBlend::Alpha)),
                 (6..12, Blend::AtlasPage(b, AtlasBlend::Alpha))
+            ]
+        );
+    }
+
+    #[test]
+    fn fluid_overlays_respect_the_cumulative_decode_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let textures = dir.path().join("assets/demo/textures");
+        std::fs::create_dir_all(&textures).unwrap();
+        for name in ["first", "second", "third"] {
+            let file = std::fs::File::create(textures.join(format!("{name}.png"))).unwrap();
+            let mut encoder = png::Encoder::new(file, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[255; 16])
+                .unwrap();
+        }
+        let source = ResourceSource::directory(dir.path().to_path_buf());
+        let overlays = fluid_overlays(
+            &source,
+            ["demo:third", "demo:second", "demo:first", "demo:first"].into_iter(),
+            16,
+            8,
+        );
+        let names: Vec<_> = overlays
+            .iter()
+            .map(|((name, ..), _)| name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "sunrise/fluid_overlay/demo:first",
+                "sunrise/fluid_overlay/demo:second"
+            ]
+        );
+    }
+
+    /// #5433: an overlay's size and budget are checked on the bytes the decoder reads, before
+    /// it makes a pixel buffer: the gate sees the decoded image's own size, once, and a refusal
+    /// is its error, with nothing decoded; an admitted image decodes at that size.
+    #[test]
+    fn the_decode_gate_sees_the_size_of_the_bytes_it_decodes() {
+        let png = |w: u32, h: u32| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&vec![7; (w * h * 4) as usize])
+                .unwrap();
+            bytes
+        };
+        let (small, large) = (png(2, 2), png(3, 2));
+        let mut seen = Vec::new();
+        let refused = decode_bytes_admitted(&large, MAX_IMAGE_BYTES, |w, h| {
+            seen.push((w, h));
+            Err("refused".into())
+        });
+        assert_eq!(refused.unwrap_err().to_string(), "refused");
+        assert_eq!(seen, [(3, 2)]);
+        let mut seen = Vec::new();
+        let (w, h, pixels) = decode_bytes_admitted(&small, MAX_IMAGE_BYTES, |w, h| {
+            seen.push((w, h));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [(2, 2)]);
+        assert_eq!((w, h, pixels.len()), (2, 2, 16));
+        // Through the overlay loader: a budget of 5 texels admits the 2x2 and refuses the 3x2
+        // from the decoder's own read, the files replaced between loads included.
+        let dir = tempfile::tempdir().unwrap();
+        let textures = dir.path().join("assets/demo/textures");
+        std::fs::create_dir_all(&textures).unwrap();
+        let file = textures.join("swap.png");
+        let source = ResourceSource::directory(dir.path().to_path_buf());
+        let load = |budget| {
+            fluid_overlays(&source, ["demo:swap"].into_iter(), 16, budget)
+                .into_iter()
+                .map(|((_, w, h, pixels), _)| (w, h, pixels.len()))
+                .collect::<Vec<_>>()
+        };
+        std::fs::write(&file, &small).unwrap();
+        assert_eq!(load(5), [(2, 2, 16)]);
+        std::fs::write(&file, &large).unwrap();
+        assert!(load(5).is_empty());
+        assert_eq!(load(6), [(3, 2, 24)]);
+    }
+
+    #[test]
+    fn fluid_overlays_reject_oversized_png_before_decode_without_debiting_budget() {
+        let encode = |w: u32, h: u32, data: &[u8]| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(data)
+                .unwrap();
+            bytes
+        };
+        let first_png = encode(
+            2,
+            2,
+            &[
+                13, 211, 59, 255, 97, 3, 179, 128, 241, 67, 19, 255, 43, 149, 227, 64,
+            ],
+        );
+        let second_png = encode(2, 2, &[255; 16]);
+        assert!(first_png.len() > second_png.len());
+        let dir = tempfile::tempdir().unwrap();
+        let textures = dir.path().join("assets/demo/textures");
+        std::fs::create_dir_all(&textures).unwrap();
+        std::fs::write(textures.join("first.png"), &first_png).unwrap();
+        std::fs::write(textures.join("second.png"), &second_png).unwrap();
+        let source = ResourceSource::directory(dir.path().to_path_buf());
+        let load = |max_png_bytes| {
+            fluid_overlays_within(
+                &source,
+                ["demo:first", "demo:second"].into_iter(),
+                16,
+                4,
+                max_png_bytes,
+                FLUID_OVERLAY_MAX_MCMETA_BYTES,
+            )
+            .into_iter()
+            .map(|((name, ..), _)| name)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            load(first_png.len() as u64 - 1),
+            ["sunrise/fluid_overlay/demo:second"]
+        );
+        assert_eq!(
+            load(first_png.len() as u64),
+            ["sunrise/fluid_overlay/demo:first"]
+        );
+    }
+
+    #[test]
+    fn fluid_overlays_ignore_oversized_mcmeta_and_keep_valid_mcmeta() {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[255; 16])
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let textures = dir.path().join("assets/demo/textures");
+        std::fs::create_dir_all(&textures).unwrap();
+        std::fs::write(textures.join("big.png"), &png).unwrap();
+        let mut big_mcmeta = r#"{"texture":{"blur":true}}"#.to_owned();
+        big_mcmeta.extend(std::iter::repeat_n(
+            ' ',
+            FLUID_OVERLAY_MAX_MCMETA_BYTES as usize + 1 - big_mcmeta.len(),
+        ));
+        assert!(big_mcmeta.len() as u64 > FLUID_OVERLAY_MAX_MCMETA_BYTES);
+        std::fs::write(textures.join("big.png.mcmeta"), big_mcmeta).unwrap();
+        std::fs::write(textures.join("ok.png"), &png).unwrap();
+        std::fs::write(
+            textures.join("ok.png.mcmeta"),
+            r#"{"texture":{"blur":true}}"#,
+        )
+        .unwrap();
+        let source = ResourceSource::directory(dir.path().to_path_buf());
+        let overlays: Vec<_> = fluid_overlays(
+            &source,
+            ["demo:big", "demo:ok"].into_iter(),
+            16,
+            FLUID_OVERLAY_TEXELS,
+        )
+        .into_iter()
+        .map(|((name, ..), flags)| (name, flags))
+        .collect();
+        assert_eq!(
+            overlays,
+            [
+                ("sunrise/fluid_overlay/demo:big".to_owned(), None),
+                (
+                    "sunrise/fluid_overlay/demo:ok".to_owned(),
+                    Some(TextureFlags {
+                        blur: true,
+                        clamp: false,
+                    }),
+                ),
             ]
         );
     }

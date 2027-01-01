@@ -4,7 +4,6 @@ use crate::game::server_side::commands::knot_identity_tests::knots;
 use crate::game::server_side::commands::knot_identity_tests::step;
 use crate::game::server_side::commands::knot_identity_tests::summon_pig;
 use std::sync::{Arc, atomic::AtomicI32, mpsc};
-use sunrise_gameplay_common::game::Dim;
 use sunrise_protocol::packets::configuration::ClientInformation;
 use sunrise_sim::lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig};
 
@@ -13,43 +12,49 @@ use sunrise_sim::lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubCo
 fn a_server_that_starts_tracking_later_shows_the_same_knot() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    summon_pig(&mut game, 1, 16.5);
-    step(&mut game);
-    assert!(game.server.lan.is_none());
-    let [id] = knots(&game)[..] else {
-        panic!("{:?}", knots(&game));
-    };
-    let uuid = knot_uuid(&mut game);
-    assert_eq!(game.persist.uuids.get(&id), Some(&uuid));
-    // A later save prunes the memory of dead entities, not of this knot.
-    game.prune_entity_memory();
-    assert_eq!(knot_uuid(&mut game), uuid);
-    // The world opens to the network; the tracker shows the same entity.
-    host(&mut game);
-    step(&mut game);
-    step(&mut game);
-    assert!(game.server.lan.is_some());
-    game.lan_assign_ids();
-    assert_eq!(
-        game.server.knot_state.knot_ids.get(&[8, 201, 0]),
-        Some(&id),
-        "the tracker's id"
-    );
-    assert_eq!(game.uuid_for(id), uuid, "the tracker's UUID");
-    assert_eq!(knots(&game), [id]);
-    assert_eq!(knot_uuid(&mut game), uuid);
-    assert_eq!(
-        game.network_entity_id(sunrise_gameplay_common::game::commands_common::Target::Knot(id)),
-        Some(id as i32)
-    );
+    game.with_turn(|game, lp| {
+        summon_pig(game, lp, 1, 16.5);
+        step(game, lp);
+        assert!(game.server.lan.is_none());
+        let [id] = knots(game, lp)[..] else {
+            panic!("{:?}", knots(game, lp));
+        };
+        let uuid = knot_uuid(game, lp);
+        assert_eq!(
+            sunrise_gameplay_common::game::commands_common::entity_uuid_of(&lp.common.lv.store, id),
+            Some(uuid)
+        );
+        // A later save prunes the memory of dead entities, not of this knot.
+        game.prune_entity_memory(lp);
+        assert_eq!(knot_uuid(game, lp), uuid);
+        // The world opens to the network; the tracker shows the same entity.
+        host(game, lp);
+        step(game, lp);
+        step(game, lp);
+        assert!(game.server.lan.is_some());
+        assert_eq!(game.uuid_for(lp, id), uuid, "the tracker's UUID");
+        assert_eq!(knots(game, lp), [id]);
+        assert_eq!(knot_uuid(game, lp), uuid);
+        assert_eq!(
+            game.network_entity_id(
+                lp,
+                sunrise_gameplay_common::game::commands_common::Target::Knot(id)
+            ),
+            Some(id as i32)
+        );
+    });
 }
 
-pub(crate) fn host(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
+pub(crate) fn host(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
     let net = NetConfig {
         announce: false,
         ..NetConfig::lan(0, "knot-identity-test".into(), 2)
     };
     game.lan_host(
+        lp,
         sunrise_gameplay::game::lan::LanSettings {
             port: 0,
             guest_commands: true,
@@ -63,7 +68,6 @@ pub(crate) fn host(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
             hardcore: false,
             view_distance: 2,
             simulation_distance: 2,
-            dimension: Dim::Overworld.id().into(),
             allow_flight: false,
             seed: 0,
             max_players: 2,
@@ -77,7 +81,19 @@ pub(crate) fn host(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
     game.server.next_entity += 1;
     let guest_id = game.server.next_entity;
     let (tx, _rx) = mpsc::channel();
+    let guest_key = sunrise_sim::lan::PlayerSlab::allocate(
+        &mut game.server.players,
+        sunrise_sim::lan::ActorIdentity {
+            conn: 2,
+            uuid: 2,
+            entity_id: guest_id as i32,
+            fake: false,
+            name: "KnotGuest".into(),
+        },
+    )
+    .unwrap();
     let mut guest = Guest::new(
+        guest_key,
         Joined {
             conn: 2,
             uuid: 2,
@@ -95,6 +111,18 @@ pub(crate) fn host(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
         1,
     );
     guest.placed = true;
+    game.server
+        .players
+        .get_mut(guest_key)
+        .unwrap()
+        .body_parts()
+        .seed([12.5, 201.0, 4.5]);
     guest.loaded = true;
-    game.server.lan.as_mut().unwrap().hub.guests.push(guest);
+    game.server
+        .lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .guests
+        .push(guest, &mut game.server.players);
 }

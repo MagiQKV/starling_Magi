@@ -7,57 +7,73 @@ fn glide(hand: usize, creative: bool, components: Option<&str>) -> u32 {
     mod_platform::testing::with_mods(Default::default(), || {
         let mut damage = None;
         sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
-            let elytra = components.is_none();
-            let mut stack = ItemStack::new(
-                if elytra {
-                    "minecraft:elytra"
-                } else {
-                    "minecraft:stick"
-                },
-                1,
-            );
-            if let Some(components) = components {
-                let tag = sunrise_items::item_data::command_components(components).unwrap();
-                let (_, extra) = sunrise_items::item_data::decode_components(Some(&tag));
-                stack.extra = extra;
-            }
-            let body = sunrise_sim::motion::PlayerMotion::new(
-                game.motion,
-                sunrise_core::geometry::Vec3::new(3.0, 80.0, 5.0),
-            );
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(12, |g| {
-                    g.game_mode = if creative { 1 } else { 0 };
-                    g.on_ground = false;
-                    g.fall_flying = true;
-                    g.motion = Some(Box::new(body));
-                    g.armor = Default::default();
+            game.with_turn(|game, lp| {
+                let elytra = components.is_none();
+                let mut stack = ItemStack::new(
                     if elytra {
-                        g.armor[1] = Some(stack);
-                    } else if hand == 4 {
-                        g.inventory[g.selected] = Some(stack);
+                        "minecraft:elytra"
                     } else {
-                        g.offhand = Some(stack);
-                    }
-                })
+                        "minecraft:stick"
+                    },
+                    1,
+                );
+                if let Some(components) = components {
+                    let tag = sunrise_items::item_data::command_components(components).unwrap();
+                    let (_, extra) = sunrise_items::item_data::decode_components(Some(&tag));
+                    stack.extra = extra;
+                }
+                let body = sunrise_sim::motion::PlayerMotion::new(
+                    game.motion,
+                    sunrise_core::geometry::Vec3::new(3.0, 80.0, 5.0),
+                );
+                let key = game
+                    .server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |g| g.player)
+                    .unwrap();
+                game.server
+                    .players
+                    .get_mut(key)
+                    .unwrap()
+                    .mode_parts()
+                    .set_mode(if creative {
+                        sunrise_core::game_mode::GameMode::Creative
+                    } else {
+                        sunrise_core::game_mode::GameMode::Survival
+                    });
+                {
+                    let mut parts = game.server.players.get_mut(key).unwrap().body_parts();
+                    parts.body.take();
+                    parts.body.install(|_| Box::new(body));
+                    parts.body.set_on_ground(false);
+                    parts.body.set_fall_flying(true);
+                }
+                let common = &mut game.server.players.get_mut(key).unwrap().common;
+                common.armor = Default::default();
+                if elytra {
+                    common.armor[1] = Some(stack);
+                } else if hand == 4 {
+                    common.inventory[common.selected] = Some(stack);
+                } else {
+                    common.offhand = Some(stack);
+                }
+                for _ in 0..20 {
+                    game.guest_glide_tick(lp, 12, -1.0);
+                }
+                let common = &game.server.players.get(key).unwrap().common;
+                let stack = if elytra {
+                    common.armor[1].as_ref()
+                } else if hand == 4 {
+                    common.inventory[common.selected].as_ref()
+                } else {
+                    common.offhand.as_ref()
+                }
                 .unwrap();
-            for _ in 0..20 {
-                game.guest_glide_tick(12, -1.0);
-            }
-            let g = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
-            let stack = if elytra {
-                g.armor[1].as_ref()
-            } else if hand == 4 {
-                g.inventory[g.selected].as_ref()
-            } else {
-                g.offhand.as_ref()
-            }
-            .unwrap();
-            damage = Some(stack.damage);
+                damage = Some(stack.damage);
+            });
         });
         damage.unwrap()
     })

@@ -1,5 +1,7 @@
+use sunrise_gameplay::game::server_side::ServerTurn;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::mobs::finalize::{MAINHAND, item_stack};
+use sunrise_sim::store::key::EntityKey;
 use {
     sunrise_gameplay::game::native_entity_refs::tests::run_fresh_cases,
     sunrise_gameplay::game::native_entity_refs::tests::with_game,
@@ -7,6 +9,23 @@ use {
 
 pub(crate) const TRIDENT: &str = "minecraft:trident";
 pub(crate) const RIPTIDE: &str = "minecraft:riptide";
+
+fn at_x(lp: &ServerTurn, x: f64) -> EntityKey {
+    lp.common
+        .lv
+        .bodies
+        .mobs
+        .iter()
+        .find(|(key, _)| {
+            lp.common
+                .lv
+                .store
+                .base(*key)
+                .is_some_and(|b| b.position().x == x)
+        })
+        .map(|(key, _)| key)
+        .expect("a mob at x")
+}
 
 pub(crate) fn riptide(stack: Option<&ItemStack>) -> u32 {
     let stack = stack.expect("held stack");
@@ -25,7 +44,8 @@ fn enchant_reports_single_target_errors_and_counts_only_compatible_living_target
         return;
     }
     with_game(|game| {
-        game.player = None;
+        game.with_turn(|game, lp| {
+        lp.common.pl.player.clear();
         game.build_registries();
         game.set_allow_commands(true);
         for command in [
@@ -36,12 +56,15 @@ fn enchant_reports_single_target_errors_and_counts_only_compatible_living_target
             "summon zombie 8 64 4 {NoAI:1b,equipment:{mainhand:{id:\"minecraft:stick\",count:1,components:{\"minecraft:custom_name\":\"Not a trident\"}}}}",
             "summon zombie 9 64 4 {NoAI:1b,Tags:[\"empty_hand\"]}",
         ] {
-            assert!(game.as_console(|g| g.run_command(command)), "{command}");
+            assert!(game.as_console(lp, |g, lp| g.run_command(lp, command)), "{command}");
         }
         let empty_hand = ItemStack::new(TRIDENT, 0);
-        game.entities
+        let empty_zombie = at_x(lp, 9.0);
+        lp.common
+            .lv
+            .bodies
             .mobs
-            .last_mut()
+            .get_mut(empty_zombie)
             .unwrap()
             .set_equipment_stack(MAINHAND, Some(empty_hand.clone()));
         for (target, level, key, arg) in [
@@ -56,19 +79,30 @@ fn enchant_reports_single_target_errors_and_counts_only_compatible_living_target
                 Some("Not a trident"),
             ),
         ] {
-            enchant_outcome(game, target, level, false, 0, &format!("failed.{key}"), arg);
+            enchant_outcome(game, lp, target, level, false, 0, &format!("failed.{key}"), arg);
         }
-        enchant_outcome(game, "@e", 3, true, 2, "success.multiple", None);
+        enchant_outcome(game, lp, "@e", 3, true, 2, "success.multiple", None);
+        let trident_zombie = at_x(lp, 4.0);
         assert_eq!(
-            riptide(game.entities.mobs[0].equipment_stacks()[0].as_ref()),
+            riptide(lp.common.lv.bodies.mobs.get(trident_zombie).unwrap().equipment_stacks()[0].as_ref()),
             3
         );
-        assert_eq!(riptide(game.entities.armor_stands[0].equipment.get(0)), 3);
-        enchant_outcome(game, "@e", 3, false, 0, "failed", None);
+        let stand = lp
+            .common
+            .lv
+            .bodies
+            .armor_stands
+            .iter()
+            .find(|(key, _)| lp.common.lv.store.base(*key).is_some_and(|b| b.position().x == 5.0))
+            .expect("the armor stand at x=5")
+            .1;
+        assert_eq!(riptide(stand.equipment.get(0)), 3);
+        enchant_outcome(game, lp, "@e", 3, false, 0, "failed", None);
         assert_eq!(
-            item_stack(game.entities.mobs.last().unwrap(), MAINHAND),
+            item_stack(lp.common.lv.bodies.mobs.get(empty_zombie).unwrap(), MAINHAND),
             Some(empty_hand)
         );
+    });
     });
 }
 

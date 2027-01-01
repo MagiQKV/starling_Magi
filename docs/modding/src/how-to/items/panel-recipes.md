@@ -17,12 +17,19 @@ again keeps the page the player turned to.
 - `RecipePage`: a `title` beside the back button, a row of `tabs` (each an icon stack; `tab` is the
   selected one, set with `with_tabs`) and the `recipes`.
 - `RecipeView`: a `layout`, the input `slots` (each a list of stacks the slot cycles through, one a
-  second), up to four `results`, the fluid wells (`with_fluids`, amounts in millibuckets), a `note`
+  second), up to four `results`, the fluid wells (`with_fluids`, amounts in millibuckets), extra
+  wells (`with_extra_wells`, for chemicals, pigments, slurries or other mod resources), a `note`
   line and an optional action button (`with_action(enabled)`; `false` draws it greyed).
 - `RecipeLayout`: `Grid` (`width` x `height`, up to 3 x 3; slots past the grid continue in rows under
   it), `Cooking` (one input over a flame), `Single` (the stonecutter), `Smithing` and `Brewing`.
 - `RecipeResult`: the stacks a result slot cycles through and an optional chance in percent, drawn
   under it ("25%").
+- `RecipeWell` and `WellIcon`: an extra well showing an item (`WellIcon::Item`), a fluid
+  (`WellIcon::Fluid`) or a tinted GUI-atlas sprite (`WellIcon::Sprite { name, tint }`), with an
+  `i64` `amount` (omitted when `0`, compactly fitted on the panel with exact values on hover), an
+  optional `unit` drawn under the slot (`with_unit`), and optional custom `Text` `tooltip` lines
+  (`with_tooltip`). Extra wells flow beside fluid wells (inputs before outputs) and use the
+  built-in GUI sprite path.
 
 ## Limits
 
@@ -35,6 +42,7 @@ The renderer's limits are cut, never refused, and a call never panics:
 | Input slots in a recipe | 27 (`RecipeView::MAX_SLOTS`) |
 | Results in a recipe | 4 (`RecipeView::MAX_RESULTS`) |
 | Fluid wells, each way | 8 (`RecipeView::MAX_FLUIDS`) |
+| Extra wells, each way | 8 (`RecipeView::MAX_WELLS`) |
 | Stacks a slot or result cycles | 64 (`RecipeView::MAX_STACKS`) |
 
 A grid's `width` and `height` are kept to 1 to 3, and a chance to 0 to 100; a chance that isn't
@@ -44,8 +52,11 @@ finite draws none. A stack of an item the game doesn't know is left out of its s
 
 The page's events come back through `panel_event`, as the items' do:
 
-- `PanelEvent::SlotClicked { recipe, slot, stack, right }`: a click on a slot. `recipe` is the
-  recipe's index in the page's `recipes`; results are numbered after the slots.
+- `PanelEvent::SlotClicked { recipe, slot, stack, right }`: a click on a slot or extra well.
+  `recipe` is the recipe's index in the page's `recipes`; `slot` numbers the kept (post-truncation)
+  input slots, then kept results, then kept `extra_inputs`, then kept `extra_outputs`. `stack` is
+  `Some` for an item slot, result or resolved `WellIcon::Item` well, and `None` for a non-item
+  extra well; unresolved item slots and `WellIcon::Item` wells do not fire.
 - `PanelEvent::Action(recipe)`: the recipe's action button.
 - `PanelEvent::Page(first)`: the player turned the page; `first` is the first recipe now shown.
 - `PanelEvent::Back`: the back button. The mod chooses what follows, often `panel_recipes(mod_id,

@@ -28,6 +28,7 @@ use std::{
     sync::Arc,
 };
 use sunrise_assets::resource_source::ResourceSource;
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 use sunrise_optifine::cem::{
     files::{atlas_name, jem_files, load_jem},
     model::{Bone, EntityModel, MAX_BYTES},
@@ -36,7 +37,7 @@ use sunrise_optifine::cem::{
 /// The CEM models of the enabled packs, by model layer (`zombie#main`).
 #[derive(Default)]
 pub struct CemModels {
-    layers: HashMap<String, Arc<CemLayer>>,
+    layers: FxHashMap<String, Arc<CemLayer>>, // LOOKUP
 }
 
 /// A model layer as a `.jem` reshapes it, or as a pack's pre-1.21.5 mob texture needs it.
@@ -89,13 +90,13 @@ impl CemModels {
     /// rules read the standing block, for the per-tick gate.
     fn from_files(
         root: &ResourceSource,
-        files: &BTreeMap<String, Vec<String>>,
-        vanilla: &HashMap<&str, (&Arc<Part>, &str)>,
+        files: &BTreeMap<String, Vec<String>>,         // LOOKUP
+        vanilla: &FxHashMap<&str, (&Arc<Part>, &str)>, // LOOKUP
     ) -> (Self, Vec<String>) {
         // Every model name a file can shape: the files' own, and the names that fall back to
         // them, a chain of fallbacks deep.
-        let mut names: BTreeSet<String> = files.keys().cloned().collect();
-        let mut frontier: Vec<String> = names.iter().cloned().collect();
+        let mut names: BTreeSet<String> = files.keys().cloned().collect(); // LOOKUP // ORDER-FREE: sorted keys
+        let mut frontier: Vec<String> = names.iter().cloned().collect(); // ORDER-FREE: sorted keys
         for _ in 0..FALLBACK_STEPS {
             frontier = frontier
                 .iter()
@@ -109,7 +110,8 @@ impl CemModels {
         // `llama#decor`, `skeleton_horse_armor` and `zombie_horse_armor` both
         // `undead_horse_armor#main`) give it the first's, and the second's if the first is
         // broken; within one name, EMF's file before OptiFine's.
-        let mut plan: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
+        let mut plan: FxHashMap<String, Vec<(usize, &str)>> = FxHashMap::default(); // LOOKUP
+        // ORDER-FREE: sorted keys
         for name in &names {
             let chain = || std::iter::successors(Some(name.clone()), |n| falls_back_to(n));
             for key in layer_keys(name) {
@@ -125,12 +127,13 @@ impl CemModels {
             }
         }
         // Each file parsed once, when a layer first tries it.
-        let mut parsed: HashMap<&str, Option<EntityModel>> = HashMap::new();
-        let mut layers = HashMap::new();
+        let mut parsed: FxHashMap<&str, Option<EntityModel>> = FxHashMap::default(); // LOOKUP
+        let mut layers = FxHashMap::default(); // LOOKUP
         // The layers that took their own file (`pig.jem` for `pig#main`), for [`LEGACY`].
-        let mut own = HashMap::new();
+        let mut own = FxHashMap::default(); // LOOKUP
         // The species whose rules read the standing block, for the per-tick gate.
         let mut standing_species = Vec::new();
+        // ORDER-FREE: per-key candidates, result is keyed
         for (key, mut candidates) in plan {
             candidates.sort_by_key(|&(depth, _)| depth);
             let found = candidates
@@ -171,7 +174,7 @@ impl CemModels {
             }
             layers.insert(key, Arc::new(layer));
         }
-        let own: HashMap<String, (&str, &str, &EntityModel)> = own
+        let own: FxHashMap<String, (&str, &str, &EntityModel)> = own // LOOKUP
             .into_iter()
             .filter_map(|(key, (name, path))| {
                 Some((key, (name, path, parsed.get(path)?.as_ref()?)))
@@ -194,7 +197,7 @@ impl CemModels {
 
 /// Every model layer of `models` by its key, with its owner's id (`minecraft:cow` owns
 /// `cow#main` and `cold_cow#main` alike).
-fn vanilla_layers(models: &ClientMobModels) -> HashMap<&str, (&Arc<Part>, &str)> {
+fn vanilla_layers(models: &ClientMobModels) -> FxHashMap<&str, (&Arc<Part>, &str)> {
     models
         .types
         .iter()
@@ -232,7 +235,7 @@ pub struct Rule {
 /// The species whose model rules read the standing block (`blocks.<n>`): only their mobs
 /// pay the per-tick lookup, and none does without a pack of rules. Keyed like
 /// `MobType::id` (`minecraft:cow`), from the rule-carrying layers' owners.
-static RULE_SPECIES: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
+static RULE_SPECIES: std::sync::RwLock<Option<FxHashSet<String>>> = // LOOKUP
     std::sync::RwLock::new(None);
 
 /// Whether the species' models carry `blocks.<n>` rules, which read the block under the
@@ -265,10 +268,10 @@ fn load_rules(root: &ResourceSource, path: &str) -> Vec<Rule> {
 pub(super) fn parse_rules(text: &str) -> Vec<Rule> {
     fn entry(line: &str) -> Option<(&str, u8, &str, &str)> {
         let (k, v) = line.split_once('=')?;
-        let mut parts = k.trim().split('.');
+        let mut parts = k.trim().split('.'); // java-string: OptiFine .properties key, not vanilla text
         let kind = parts.next()?;
         let index = parts.next()?.parse().ok()?;
-        Some((kind, index, parts.next().unwrap_or(""), v.trim()))
+        Some((kind, index, parts.next().unwrap_or(""), v.trim())) // java-string: OptiFine .properties value, not vanilla text
     }
     let mut rules: Vec<Rule> = Vec::new();
     for line in text.lines() {
@@ -287,7 +290,7 @@ pub(super) fn parse_rules(text: &str) -> Vec<Rule> {
             }
         };
         match kind {
-            "blocks" => rule.blocks = value.split_whitespace().map(str::to_owned).collect(),
+            "blocks" => rule.blocks = value.split_whitespace().map(str::to_owned).collect(), // java-string: OptiFine .properties list, not vanilla text
             "nbt" => rule.nbt.push((rest.to_owned(), value.to_owned())),
             _ => {}
         }
@@ -346,13 +349,14 @@ fn matching_rule_index(
 /// The random-model rules' number for `m`: the block under its feet, whether a villager
 /// sleeps, a bee carries nectar, a snow golem was sheared of its pumpkin — a grazing
 /// Fresh Animations cow reads 2.
-pub fn rule_index(rules: &[Rule], m: &Mob) -> f32 {
+pub fn rule_index(rules: &[Rule], m: &Mob, synced: super::MobSyncedRef<'_>) -> f32 {
     matching_rule_index(
         rules,
         m.standing_on.as_deref(),
         super::villager::sleeping(m),
         super::bee::has_nectar(m),
-        m.species() == Species::SnowGolem && m.extra.sheared,
+        m.species() == Species::SnowGolem
+            && synced.species().and_then(|s| s.sheared()).unwrap_or(false),
     )
 }
 
@@ -639,7 +643,7 @@ impl CemLayer {
         // replaced node's own children are measured against (an entry can name a part below
         // one an earlier entry replaced). The same resolution an entry's own target takes,
         // fallback to the raw name included.
-        let named: std::collections::HashSet<String> = jem
+        let named: FxHashSet<String> = jem // LOOKUP
             .parts
             .iter()
             .map(|p| {
@@ -761,9 +765,9 @@ impl Legacy {
     fn layers(
         &self,
         root: &ResourceSource,
-        vanilla: &HashMap<&str, (&Arc<Part>, &str)>,
-        own: &HashMap<String, (&str, &str, &EntityModel)>,
-        layers: &mut HashMap<String, Arc<CemLayer>>,
+        vanilla: &FxHashMap<&str, (&Arc<Part>, &str)>, // LOOKUP
+        own: &FxHashMap<String, (&str, &str, &EntityModel)>, // LOOKUP
+        layers: &mut FxHashMap<String, Arc<CemLayer>>, // LOOKUP
     ) {
         // `root` holds vanilla's files too, which never had the old names.
         let legacy: Vec<_> = self
@@ -842,7 +846,7 @@ fn find_mut<'a>(part: &'a mut Part, name: &str) -> Option<&'a mut Part> {
 /// lose their polygons (the nodes stay, so a pack can still pose them): they are what the
 /// replacement stands in for. The parts every family can address keep theirs, and so does
 /// everything the file itself went on to name.
-fn hide_unnamed(node: &mut Part, named: &std::collections::HashSet<String>) {
+fn hide_unnamed(node: &mut Part, named: &FxHashSet<String>) {
     const KEEP: &[&str] = &[
         "head",
         "hat",
@@ -1096,7 +1100,7 @@ mod tests {
             vec![plane("head", vec![plane("hat", vec![])])],
         ));
         let cow = Arc::new(plane("root", vec![plane("right_hind_leg", vec![])]));
-        let vanilla: HashMap<&str, (&Arc<Part>, &str)> = [
+        let vanilla: FxHashMap<&str, (&Arc<Part>, &str)> = [
             ("zombie#main", (&zombie, "minecraft:zombie")),
             ("zombie_baby#main", (&zombie, "minecraft:zombie")),
             ("cow#main", (&cow, "minecraft:cow")),
@@ -1222,7 +1226,7 @@ mod tests {
     fn models(test: &str, files: &[(&str, &str)], layers: &[&str], tree: &Part) -> CemModels {
         let root = pack(test, files);
         let tree = Arc::new(tree.clone());
-        let vanilla: HashMap<&str, (&Arc<Part>, &str)> = layers
+        let vanilla: FxHashMap<&str, (&Arc<Part>, &str)> = layers
             .iter()
             .map(|k| (*k, (&tree, "minecraft:test")))
             .collect();
@@ -1448,13 +1452,55 @@ mod tests {
         sprites: &[&str],
         custom: bool,
     ) -> Vec<usize> {
+        sprite_counts_worn(mob, visuals, models, sprites, custom, |_| Vec::new())
+    }
+
+    /// A data source whose equipment layers are `worn`'s, as the game's resource owner resolves them.
+    struct Worn<'a> {
+        render: crate::mobs_render::ClientMobRender<'a>,
+        worn: fn(&super::super::Mob) -> Vec<super::super::render::Layer>,
+    }
+
+    impl super::super::render::RenderDataSource for Worn<'_> {
+        fn mob_tables(&self) -> crate::mobs_render::ClientMobRender<'_> {
+            self.render
+        }
+        fn render_offset(
+            &self,
+            m: &super::super::Mob,
+            base: &sunrise_sim::store::base::EntityBase,
+            alpha: f32,
+        ) -> glam::DVec3 {
+            super::super::render::RenderDataSource::render_offset(&self.render, m, base, alpha)
+        }
+        fn equipment_layers(
+            &self,
+            mob: &super::super::Mob,
+            _: super::super::MobSyncedRef<'_>,
+        ) -> Vec<super::super::render::Layer> {
+            (self.worn)(mob)
+        }
+    }
+
+    /// [`sprite_counts`] with the equipment layers `worn` resolves for the mob.
+    fn sprite_counts_worn(
+        mob: &super::super::Mob,
+        visuals: &ClientMobModels,
+        models: &Arc<CemModels>,
+        sprites: &[&str],
+        custom: bool,
+        worn: fn(&super::super::Mob) -> Vec<super::super::render::Layer>,
+    ) -> Vec<usize> {
         let data = crate::mobs_render::ClientMobData {
             cem: std::sync::RwLock::new(models.clone()),
             ..Default::default()
         };
-        let source = crate::mobs_render::ClientMobRender {
-            models: visuals,
-            data: &data,
+        let source = Worn {
+            render: crate::mobs_render::ClientMobRender {
+                models: visuals,
+                data: &data,
+            },
+            worn,
         };
         // Sprite i spans u and v from 0.2 i to 0.2 i + 0.1.
         let atlas = |name: &str| -> Option<[f32; 4]> {
@@ -1462,9 +1508,20 @@ mod tests {
             let lo = i as f32 * 0.2;
             (custom || i != 0).then_some([lo, lo, lo + 0.1, lo + 0.1])
         };
+        let base = sunrise_sim::store::base::EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            mob.kind.type_key,
+            [0; 4],
+            sunrise_core::geometry::Vec3::ZERO,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        );
+        let synced = sunrise_sim::mobs::MobSyncedWork::for_mob(mob, None);
         let mut vertices = Vec::new();
         super::super::render::render(
             mob,
+            &base,
+            mob.server_old(),
+            synced.read(),
             0.0,
             glam::DVec3::ZERO,
             &atlas,
@@ -1520,7 +1577,7 @@ mod tests {
             &["spider#main"],
             &tree("body1"),
         );
-        let mob = Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
+        let mob = Mob::new(kind, 0.0);
         let sprites = [
             "entity/spider/custom",
             "entity/spider/spider_eyes",
@@ -1552,7 +1609,7 @@ mod tests {
             &["sheep#main", "sheep#wool"],
             &tree("body"),
         );
-        let mob = Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
+        let mob = Mob::new(kind, 0.0);
         let sprites = [
             "entity/sheep/custom_wool",
             "entity/sheep/sheep_wool",
@@ -1573,7 +1630,7 @@ mod tests {
     /// not the cracks drawn over it on the same model.
     #[test]
     fn armour_cracks_keep_their_texture() {
-        use super::super::{Anim, Mob, Species, WOLF_ARMOR_DURABILITY};
+        use super::super::{Anim, Mob, Species};
         let tree = Part {
             name: "root".into(),
             pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -1600,11 +1657,28 @@ mod tests {
             &layers,
             &tree,
         );
-        let mut mob = Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
+        let mut mob = Mob::new(kind, 0.0);
         mob.extra.tame = true;
         mob.extra.set_body(Some("minecraft:wolf_armor".into()));
-        // Worn through: the high cracks.
-        mob.extra.set_body_damage(WOLF_ARMOR_DURABILITY);
+        // Worn through the wolf armour item's 64 durability: the high cracks.
+        mob.extra.set_body_damage(64);
+        fn worn(mob: &Mob) -> Vec<super::super::render::Layer> {
+            use super::super::render::{Layer, wolf_armor_cracks};
+            let Some(armor) = mob.extra.body_stack() else {
+                return Vec::new();
+            };
+            let mut layers = vec![Layer::equipment(
+                "wolf_armor#main",
+                "entity/equipment/wolf_body/armadillo_scute",
+                0xFFFF_FFFF,
+                0,
+            )];
+            layers.extend(
+                wolf_armor_cracks(armor, 64)
+                    .map(|cracks| Layer::equipment("wolf_armor#main", cracks, 0xFFFF_FFFF, 0)),
+            );
+            layers
+        }
         let sprites = [
             "entity/wolf/custom_armor",
             "entity/equipment/wolf_body/armadillo_scute",
@@ -1614,11 +1688,11 @@ mod tests {
         // The armour's custom box in the `.jem`'s texture, the cracks' over the same box in
         // theirs, and the collar on the vanilla body (whose own texture isn't in the atlas).
         assert_eq!(
-            sprite_counts(&mob, &visuals, &cem, &sprites, true),
+            sprite_counts_worn(&mob, &visuals, &cem, &sprites, true, worn),
             [24, 0, 24, 4]
         );
         assert_eq!(
-            sprite_counts(&mob, &visuals, &cem, &sprites, false),
+            sprite_counts_worn(&mob, &visuals, &cem, &sprites, false, worn),
             [0, 24, 24, 4]
         );
     }

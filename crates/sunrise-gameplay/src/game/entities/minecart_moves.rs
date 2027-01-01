@@ -17,11 +17,15 @@ impl ServerGame<'_> {
     /// current position, supporting block and the body's last water contact.
     pub(in crate::game) fn cart_move_fall(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         c: &Minecart,
+        (id, at): (u32, Vec3),
         from: Vec3,
         moved: Vec3,
     ) -> (f64, Option<CartLanding>) {
-        let mut distance = self.common.vehicle_fall_reset(c.fall_distance, from, moved);
+        let mut distance = self
+            .common
+            .vehicle_fall_reset(&lp.common, c.fall_distance, from, moved);
         if moved.y < 0.0 && !c.in_water {
             distance -= f64::from(moved.y as f32);
         }
@@ -31,10 +35,10 @@ impl ServerGame<'_> {
         (
             0.0,
             (distance > 0.0).then(|| CartLanding {
-                id: c.core.id,
+                id,
                 kind: c.kind,
-                at: c.core.position,
-                bounds: c.bounds(),
+                at,
+                bounds: c.bounds_at(at),
                 distance,
             }),
         )
@@ -44,9 +48,10 @@ impl ServerGame<'_> {
     /// landing game event. A removed cart cannot resolve block restitution.
     pub(in crate::game) fn finish_cart_landing(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         landing: Option<CartLanding>,
         effect: BodyContact,
-        explode: impl FnOnce(&mut Self, f64) -> bool,
+        explode: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn, f64) -> bool,
     ) -> bool {
         let Some(CartLanding {
             id,
@@ -58,14 +63,14 @@ impl ServerGame<'_> {
         else {
             return true;
         };
-        self.nonliving_fall_on(id, at, effect);
+        self.nonliving_fall_on(lp, id, at, effect);
         let removed = if kind == CartKind::Tnt && distance >= 3.0 {
             let speed = distance / 10.0;
-            explode(self, speed * speed)
+            explode(self, lp, speed * speed)
         } else {
             false
         };
-        self.post_landing_event(at, bounds, false);
+        self.post_landing_event(lp, at, bounds, false);
         !removed
     }
 }

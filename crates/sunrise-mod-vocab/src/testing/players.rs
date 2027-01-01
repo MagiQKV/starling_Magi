@@ -1,8 +1,9 @@
 //! The players fake: who is online, their inventories, and what the game told them.
 use super::FAKE_EPOCH;
 use crate::{
-    EntityRef, GameMode, GameProfile, Hand, ItemPlace, ItemStack, LevelRef, PlayerRef, Players,
-    Text, WorldEpoch, entity::types::profile_adapter::game_profile,
+    EntityId, GameMode, GameProfile, Hand, Incarnation, ItemPlace, ItemStack, LevelRef,
+    PlayerBodyRef, PlayerRecord, PlayerRef, Players, Text, WorldEpoch,
+    entity::types::profile_adapter::game_profile,
 };
 use std::collections::BTreeMap;
 use sunrise_core::profile::AccountProperty;
@@ -69,6 +70,7 @@ impl FakePlayers {
             given: Vec::new(),
             action_bar: Vec::new(),
             game_mode: GameMode::Survival,
+            record: PlayerRecord::new(u64::from(entity).max(1)).expect("a nonzero record"),
             infinite_materials: false,
             permission_level: 0,
         })
@@ -89,6 +91,9 @@ impl FakePlayers {
         let uuid = player.uuid();
         let online = self.get(uuid)?;
         (online.handle(uuid) == player).then_some(online)
+    }
+    pub(super) fn resolve_body(&self, player: PlayerRef) -> Option<PlayerBodyRef> {
+        self.resolve(player)?.body_handle(player.uuid())
     }
     pub(super) fn handles(&self) -> Vec<PlayerRef> {
         self.players
@@ -144,6 +149,7 @@ pub struct FakePlayer {
     /// The lines shown above their hotbar, in order.
     pub action_bar: Vec<Text>,
     pub(super) game_mode: GameMode,
+    record: PlayerRecord,
     /// The `instabuild` ability (`Player.hasInfiniteMaterials`). Set it after
     /// [`Self::set_game_mode`] to override the mode's default independently.
     pub infinite_materials: bool,
@@ -156,10 +162,16 @@ pub struct FakePlayer {
 
 impl FakePlayer {
     fn handle(&self, uuid: u128) -> PlayerRef {
-        PlayerRef {
-            entity: EntityRef::new(WorldEpoch::new(FAKE_EPOCH), self.entity),
-            uuid,
-        }
+        PlayerRef::new(WorldEpoch::new(FAKE_EPOCH), self.record, uuid)
+    }
+
+    fn body_handle(&self, uuid: u128) -> Option<PlayerBodyRef> {
+        let id = EntityId::new(self.entity)?;
+        Some(PlayerBodyRef::new(
+            self.handle(uuid),
+            id,
+            Incarnation::ENTITY,
+        ))
     }
 
     /// Set the fixture's game mode and reset `instabuild` to the mode's default:

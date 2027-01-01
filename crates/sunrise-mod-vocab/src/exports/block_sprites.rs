@@ -1,6 +1,6 @@
 pub use crate::block::block_sprites::{
     AtlasRegion, AtlasSpriteError, AtlasSpritePixels, BlockSprites, EmissiveSpriteRegistration,
-    FaceSprite, SpriteRef, TextureAtlas, TextureAtlasRegistration,
+    FaceSprite, ItemSprite, ItemSprites, SpriteRef, TextureAtlas, TextureAtlasRegistration,
 };
 mod __private {
     mod built {

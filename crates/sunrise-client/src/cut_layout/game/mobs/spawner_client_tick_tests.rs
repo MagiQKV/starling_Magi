@@ -64,10 +64,11 @@ pub(crate) fn run_client_ticks_match_the_vanilla_cases() {
         None => committed.iter().map(|row| row["case"].clone()).collect(),
     };
     with_remote_game(|game| {
+        game.with_here(|game, lp| {
         let mut reordered = false;
         let logs: Vec<String> = cases
             .iter()
-            .map(|case| client_tick_case(game, case, &mut reordered).to_string())
+            .map(|case| client_tick_case(game, lp, case, &mut reordered).to_string())
             .collect();
         match harness {
             Some((_, out)) => std::fs::write(
@@ -97,6 +98,7 @@ pub(crate) fn run_client_ticks_match_the_vanilla_cases() {
                 assert!(reordered, "no case sends a column out of its map's order");
             }
         }
+    })
     });
 }
 
@@ -112,15 +114,18 @@ fn run_in_child(test: &str) -> bool {
 /// A client of a server with the block entity types of `TYPES`, for `test`.
 fn with_remote_game(test: impl FnOnce(&mut sunrise_client_gameplay::game::ClientGame<'_>)) {
     sunrise_client_gameplay::game::native_entity_refs::tests::with_client_game(|game| {
-        game.client.settings.render_distance = 32;
-        let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-        game.connect_local(pipe, "ClientTick").unwrap();
-        let remote = game.client.remote.as_mut().unwrap();
-        remote.logged_in = true;
-        Arc::make_mut(&mut remote.builtin).registries.insert(
-            "minecraft:block_entity_type".into(),
-            sunrise_protocol::registry::Ids::from_names(TYPES.map(str::to_owned).to_vec()),
-        );
+        let _server = game.with_here(|game, lp| {
+            game.client.settings.render_distance = 32;
+            let (pipe, server) = sunrise_protocol::connection::Pipe::pair();
+            game.connect_local(lp, pipe, "ClientTick").unwrap();
+            let remote = game.client.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            Arc::make_mut(&mut remote.builtin).registries.insert(
+                "minecraft:block_entity_type".into(),
+                sunrise_protocol::registry::Ids::from_names(TYPES.map(str::to_owned).to_vec()),
+            );
+            server
+        });
         test(game);
     });
 }
@@ -288,6 +293,7 @@ fn client_tick_entity(
 /// the client's block entity map walks them.
 fn send_column(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     entities: &[(Pos, BlockStateId, i32, BlockEntity)],
     at: (i32, i32),
     listed: &[usize],
@@ -354,7 +360,7 @@ fn send_column(
         },
     };
     let format = game.client.remote.as_ref().unwrap().chunk_format.clone();
-    game.remote_chunk(&packet, Some((&format, Ok(chunk))));
+    game.remote_chunk(lp, &packet, Some((&format, Ok(chunk))));
     let order: Vec<Pos> = listed.iter().map(|&i| entities[i].0).collect();
     sunrise_level::block_entities::chunk_map_order(order.iter().copied()) != order
 }
@@ -409,10 +415,11 @@ fn event_stream(
 /// packets. Returns its block entities.
 fn start_case(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     case: &serde_json::Value,
     reordered: &mut bool,
 ) -> Vec<(Pos, BlockStateId, i32, BlockEntity)> {
-    game.forget_all_remote_columns();
+    game.forget_all_remote_columns(lp);
     // The last case's animation state: a level starts with none.
     game.client.be_anims.retain_present(&[]);
     let entities: Vec<_> = case["entities"]
@@ -429,8 +436,8 @@ fn start_case(
     let mut player =
         sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::new(at(0), at(1), at(2)));
     player.health.dead = p["dead"].as_bool().unwrap();
-    game.player = Some(player);
-    game.mode = if p["spectator"].as_bool().unwrap() {
+    lp.common.pl.player.set_live(player);
+    lp.common.pl.mode = if p["spectator"].as_bool().unwrap() {
         sunrise_command::args::GameMode::Spectator
     } else {
         sunrise_command::args::GameMode::Survival
@@ -444,7 +451,7 @@ fn start_case(
     // `EnchantingTableBlockEntity.RANDOM`, shared by every table: one stream per case.
     game.client.be_anims.book_random =
         sunrise_core::random::LegacyRandom::new(case["seed"].as_i64().unwrap());
-    game.world.game_time = case["gameTime"].as_i64().unwrap();
+    game.level_data.game_time = case["gameTime"].as_i64().unwrap();
     // The columns arrive in the order their first block entity is listed, each listing its
     // block entities in the case's order.
     let mut columns: Vec<((i32, i32), Vec<usize>)> = Vec::new();
@@ -455,7 +462,7 @@ fn start_case(
         }
     }
     for (at, listed) in &columns {
-        *reordered |= send_column(game, &entities, *at, listed, &case["fills"]);
+        *reordered |= send_column(game, lp, &entities, *at, listed, &case["fills"]);
     }
     game.client.particles.0.requested = Some(Vec::new());
     game.client.audio.0.capture = Some(Vec::new());
@@ -466,9 +473,10 @@ fn start_case(
 /// numbers, floats as raw bits, sorted as `Vec3i.compareTo` does.
 fn animation_states(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
 ) -> Vec<serde_json::Value> {
     use serde_json::json;
-    let mut rows: Vec<_> = (&game.world.block_entities)
+    let mut rows: Vec<_> = (&lp.common.lv.world.block_entities)
         .into_iter()
         .filter_map(|(k, e)| {
             let pos = [k.0, k.1, k.2];
@@ -479,7 +487,7 @@ fn animation_states(
                     .map(|(c, h)| json!([c & 0xFF_FFFF, h]))
                     .collect()
             };
-            let ticker = anims.ticker(game.world.block(k.0, k.1, k.2).0);
+            let ticker = anims.ticker(lp.common.lv.world.block(k.0, k.1, k.2).0);
             let [x, y, z] = pos;
             let row = match (e, ticker) {
                 (BlockEntity::Beacon(b), _) => json!([
@@ -561,10 +569,11 @@ fn animation_states(
 
 fn client_tick_case(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     case: &serde_json::Value,
     reordered: &mut bool,
 ) -> serde_json::Value {
-    let entities = start_case(game, case, reordered);
+    let entities = start_case(game, lp, case, reordered);
     let mut ticks = Vec::new();
     for t in 0..case["ticks"].as_i64().unwrap() {
         let particles_at_start = sunrise_client::particles::requested_count();
@@ -577,7 +586,7 @@ fn client_tick_case(
             match op[0].as_str().unwrap() {
                 "forget" => {
                     let at = (int(&op[1]), int(&op[2]));
-                    game.forget_remote_columns(&mut [at].into_iter().collect(), true);
+                    game.forget_remote_columns(lp, &mut [at].into_iter().collect(), true);
                 }
                 "send" => {
                     let listed: Vec<usize> = op[3]
@@ -588,6 +597,7 @@ fn client_tick_case(
                         .collect();
                     *reordered |= send_column(
                         game,
+                        lp,
                         &entities,
                         (int(&op[1]), int(&op[2])),
                         &listed,
@@ -596,27 +606,27 @@ fn client_tick_case(
                 }
                 "event" => {
                     let pos = [int(&op[2][0]), int(&op[2][1]), int(&op[2][2])];
-                    game.client_level_event_at(int(&op[1]), pos, int(&op[3]));
+                    game.client_level_event_at(lp, int(&op[1]), pos, int(&op[3]));
                 }
                 // `ClientboundBlockEventPacket`: the block's `triggerEvent`.
                 "blockEvent" => {
                     let pos = [int(&op[1][0]), int(&op[1][1]), int(&op[1][2])];
-                    game.block_entity_event(pos, int(&op[2]), int(&op[3]));
+                    game.block_entity_event(lp, pos, int(&op[2]), int(&op[3]));
                 }
                 other => panic!("unknown case event {other}"),
             }
         }
         // `path: remote` runs the whole phase, so a pass outside the ticker list shows.
         if case["path"] == "remote" {
-            game.tick_remote_block_entities();
+            game.tick_remote_block_entities(lp);
             // `Minecraft.tick`: the particle engine follows the block entities.
-            game.tick_particle_engine();
+            game.tick_particle_engine(lp);
         } else {
-            game.tick_client_block_entities();
+            game.tick_client_block_entities(lp);
         }
         let events = event_stream(game, particles_at_start);
         // Vec3i.compareTo: y, then z, then x.
-        let mut spins: Vec<_> = (&game.world.block_entities)
+        let mut spins: Vec<_> = (&lp.common.lv.world.block_entities)
             .into_iter()
             .filter_map(|(k, e)| {
                 let (spin, o_spin) = match e {
@@ -632,7 +642,7 @@ fn client_tick_case(
             })
             .collect();
         spins.sort_by_key(|(order, _)| *order);
-        let states = animation_states(game);
+        let states = animation_states(game, lp);
         // Keys in their sorted order, as the harness hashes vanilla's log.
         ticks.push(serde_json::json!({
             "events": events,
@@ -640,7 +650,7 @@ fn client_tick_case(
             "states": states,
             "spins": spins.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
         }));
-        game.world.game_time += 1;
+        game.level_data.game_time += 1;
     }
     game.client.particles.0.requested = None;
     game.client.audio.0.capture = None;
@@ -682,12 +692,15 @@ fn spawner_json(pos: [i32; 3]) -> serde_json::Value {
 /// One tick of a client's whole block entity phase (`tick_remote_block_entities`), then the
 /// particle engine as `tick_remote_player` runs it: what it requested, and the game time moves on.
 #[cfg(test)]
-fn tick_phase(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) -> Vec<serde_json::Value> {
+fn tick_phase(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) -> Vec<serde_json::Value> {
     let start = sunrise_client::particles::requested_count();
-    game.tick_remote_block_entities();
-    game.tick_particle_engine();
+    game.tick_remote_block_entities(lp);
+    game.tick_particle_engine(lp);
     let events = event_stream(game, start);
-    game.world.game_time += 1;
+    game.level_data.game_time += 1;
     events
 }
 
@@ -706,34 +719,36 @@ fn a_campfire_lit_before_the_first_ticker_pass_ticks_behind_the_spawner() {
         return;
     }
     with_remote_game(|game| {
-        let campfire = campfire_json([1, 64, 1], false);
-        let case = case_of(
-            1000,
-            [6.5, 64.0, 2.5],
-            serde_json::json!([campfire, spawner_json([5, 64, 1])]),
-            serde_json::json!([]),
-        );
-        start_case(game, &case, &mut false);
-        let lit = client_tick_entity(game, &campfire_json([1, 64, 1], true)).0;
-        game.world.set(1, 64, 1, lit).unwrap();
-        let (mut spawner_seen, mut campfire_seen) = (0, 0);
-        for _ in 0..60 {
-            let events = tick_phase(game);
-            let first_campfire = events.iter().position(|e| x_of(e) < 2.0);
-            let last_spawner = events.iter().rposition(|e| x_of(e) > 5.0);
-            campfire_seen += usize::from(first_campfire.is_some());
-            spawner_seen += usize::from(last_spawner.is_some());
-            if let (Some(c), Some(s)) = (first_campfire, last_spawner) {
-                assert!(
-                    s < c,
-                    "the lit campfire ticked ahead of the spawner: {events:?}"
-                );
+        game.with_here(|game, lp| {
+            let campfire = campfire_json([1, 64, 1], false);
+            let case = case_of(
+                1000,
+                [6.5, 64.0, 2.5],
+                serde_json::json!([campfire, spawner_json([5, 64, 1])]),
+                serde_json::json!([]),
+            );
+            start_case(game, lp, &case, &mut false);
+            let lit = client_tick_entity(game, &campfire_json([1, 64, 1], true)).0;
+            lp.common.lv.world.set(1, 64, 1, lit).unwrap();
+            let (mut spawner_seen, mut campfire_seen) = (0, 0);
+            for _ in 0..60 {
+                let events = tick_phase(game, lp);
+                let first_campfire = events.iter().position(|e| x_of(e) < 2.0);
+                let last_spawner = events.iter().rposition(|e| x_of(e) > 5.0);
+                campfire_seen += usize::from(first_campfire.is_some());
+                spawner_seen += usize::from(last_spawner.is_some());
+                if let (Some(c), Some(s)) = (first_campfire, last_spawner) {
+                    assert!(
+                        s < c,
+                        "the lit campfire ticked ahead of the spawner: {events:?}"
+                    );
+                }
             }
-        }
-        assert!(
-            spawner_seen > 0 && campfire_seen > 0,
-            "{spawner_seen} {campfire_seen}"
-        );
+            assert!(
+                spawner_seen > 0 && campfire_seen > 0,
+                "{spawner_seen} {campfire_seen}"
+            );
+        });
     });
 }
 
@@ -747,20 +762,25 @@ fn a_geyser_counts_its_eruption_from_the_tick_it_joined_the_level() {
         return;
     }
     with_remote_game(|game| {
-        let sulfur = serde_json::json!({ "kind": "potent_sulfur", "pos": [13, 64, 13],
+        game.with_here(|game, lp| {
+            let sulfur = serde_json::json!({ "kind": "potent_sulfur", "pos": [13, 64, 13],
             "state": "erupting" });
-        let water = serde_json::json!([{ "from": [13, 65, 13], "to": [13, 67, 13],
+            let water = serde_json::json!([{ "from": [13, 65, 13], "to": [13, 67, 13],
             "block": "minecraft:water" }]);
-        let case = case_of(1000, [6.5, 64.0, 2.5], serde_json::json!([sulfur]), water);
-        start_case(game, &case, &mut false);
-        game.world.game_time = 1005;
-        let mut plumes = Vec::new();
-        for time in 1005..1030 {
-            if tick_phase(game).iter().any(|e| e[1] == "minecraft:geyser") {
-                plumes.push(time);
+            let case = case_of(1000, [6.5, 64.0, 2.5], serde_json::json!([sulfur]), water);
+            start_case(game, lp, &case, &mut false);
+            game.level_data.game_time = 1005;
+            let mut plumes = Vec::new();
+            for time in 1005..1030 {
+                if tick_phase(game, lp)
+                    .iter()
+                    .any(|e| e[1] == "minecraft:geyser")
+                {
+                    plumes.push(time);
+                }
             }
-        }
-        assert_eq!(plumes, [1020]);
+            assert_eq!(plumes, [1020]);
+        });
     });
 }
 
@@ -775,96 +795,105 @@ fn a_decorated_pots_wobble_survives_the_client_ticks() {
     use sunrise_protocol::packets::play::{self, Clientbound as C};
 
     with_remote_game(|game| {
-        let pos = [8, 64, 8];
-        let fills = serde_json::json!([{
-            "from": pos, "to": pos, "block": "minecraft:decorated_pot",
-        }]);
-        let case = case_of(1000, [6.5, 64.0, 2.5], serde_json::json!([]), fills);
-        start_case(game, &case, &mut false);
-        send_column(game, &[], (0, 0), &[], &case["fills"]);
-        let remote = game.client.remote.as_mut().unwrap();
-        Arc::make_mut(&mut remote.builtin).registries.insert(
-            "minecraft:block".into(),
-            sunrise_protocol::registry::Ids::from_names(vec!["minecraft:decorated_pot".into()]),
-        );
-        let event = || {
-            C::BlockEvent(play::BlockEvent {
-                pos,
-                b0: 1,
-                b1: 0,
-                block: 0,
-            })
-        };
-        game.apply_packet(event()).unwrap();
-        for _ in 0..3 {
-            tick_phase(game);
-        }
-        let wobble = game.block_anim(pos, 0.5).wobble;
-        assert!(
-            wobble.is_some_and(|(_, progress)| progress > 0.0),
-            "{wobble:?}"
-        );
+        game.with_here(|game, lp| {
+            let pos = [8, 64, 8];
+            let fills = serde_json::json!([{
+                "from": pos, "to": pos, "block": "minecraft:decorated_pot",
+            }]);
+            let case = case_of(1000, [6.5, 64.0, 2.5], serde_json::json!([]), fills);
+            start_case(game, lp, &case, &mut false);
+            send_column(game, lp, &[], (0, 0), &[], &case["fills"]);
+            let event = || {
+                C::BlockEvent(play::BlockEvent {
+                    pos,
+                    b0: 1,
+                    b1: 0,
+                    block: 0,
+                })
+            };
+            game.apply_packet(lp, event()).unwrap();
+            for _ in 0..3 {
+                tick_phase(game, lp);
+            }
+            let wobble = game.block_anim(lp, pos, 0.5).wobble;
+            assert!(
+                wobble.is_some_and(|(_, progress)| progress > 0.0),
+                "{wobble:?}"
+            );
 
-        let registry = game.pack.assets.registry;
-        let pot = registry.default_state("minecraft:decorated_pot").unwrap();
-        let mut wet = registry.state(pot).unwrap().clone();
-        wet.properties.insert("waterlogged".into(), "true".into());
-        for state in [registry.id(&wet).unwrap(), pot] {
-            game.apply_packet(C::BlockUpdate(play::BlockUpdate {
-                pos,
-                state: state.0 as i32,
-            }))
-            .unwrap();
-            assert_eq!(game.block_anim(pos, 0.5).wobble, wobble);
-        }
-        game.apply_packet(C::BlockEntityData(play::BlockEntityData {
-            pos,
-            kind: TYPES
-                .iter()
-                .position(|&t| t == "minecraft:decorated_pot")
-                .unwrap() as i32,
-            tag: Tag::Compound(
-                [(
-                    "sherds".into(),
-                    Tag::Compound(
+            let registry = game.pack.assets.registry;
+            let pot = registry.default_state("minecraft:decorated_pot").unwrap();
+            let mut wet = registry.state(pot).unwrap().clone();
+            wet.properties.insert("waterlogged".into(), "true".into());
+            for state in [registry.id(&wet).unwrap(), pot] {
+                game.apply_packet(
+                    lp,
+                    C::BlockUpdate(play::BlockUpdate {
+                        pos,
+                        state: state.0 as i32,
+                    }),
+                )
+                .unwrap();
+                assert_eq!(game.block_anim(lp, pos, 0.5).wobble, wobble);
+            }
+            game.apply_packet(
+                lp,
+                C::BlockEntityData(play::BlockEntityData {
+                    pos,
+                    kind: TYPES
+                        .iter()
+                        .position(|&t| t == "minecraft:decorated_pot")
+                        .unwrap() as i32,
+                    tag: Tag::Compound(
                         [(
-                            "back".into(),
-                            Tag::String("minecraft:angler_pottery_sherd".into()),
+                            "sherds".into(),
+                            Tag::Compound(
+                                [(
+                                    "back".into(),
+                                    Tag::String("minecraft:angler_pottery_sherd".into()),
+                                )]
+                                .into_iter()
+                                .collect(),
+                            ),
                         )]
                         .into_iter()
                         .collect(),
                     ),
-                )]
-                .into_iter()
-                .collect(),
-            ),
-        }))
-        .unwrap();
-        let anim = game.block_anim(pos, 0.5);
-        assert_eq!(
-            anim.sherds[0].as_deref(),
-            Some("minecraft:angler_pottery_sherd")
-        );
-        assert_eq!(anim.wobble, wobble);
-
-        for state in [game.world.air, pot] {
-            game.apply_packet(C::BlockUpdate(play::BlockUpdate {
-                pos,
-                state: state.0 as i32,
-            }))
+                }),
+            )
             .unwrap();
-        }
-        assert_eq!(game.block_anim(pos, 0.5).wobble, None);
-        for forget in [false, true] {
-            game.apply_packet(event()).unwrap();
-            assert!(game.block_anim(pos, 0.5).wobble.is_some());
-            if forget {
-                game.apply_packet(C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [0, 0] }))
-                    .unwrap();
+            let anim = game.block_anim(lp, pos, 0.5);
+            assert_eq!(
+                anim.sherds[0].as_deref(),
+                Some("minecraft:angler_pottery_sherd")
+            );
+            assert_eq!(anim.wobble, wobble);
+
+            for state in [lp.common.lv.world.air, pot] {
+                game.apply_packet(
+                    lp,
+                    C::BlockUpdate(play::BlockUpdate {
+                        pos,
+                        state: state.0 as i32,
+                    }),
+                )
+                .unwrap();
             }
-            send_column(game, &[], (0, 0), &[], &case["fills"]);
-            assert_eq!(game.block_anim(pos, 0.5).wobble, None);
-        }
+            assert_eq!(game.block_anim(lp, pos, 0.5).wobble, None);
+            for forget in [false, true] {
+                game.apply_packet(lp, event()).unwrap();
+                assert!(game.block_anim(lp, pos, 0.5).wobble.is_some());
+                if forget {
+                    game.apply_packet(
+                        lp,
+                        C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [0, 0] }),
+                    )
+                    .unwrap();
+                }
+                send_column(game, lp, &[], (0, 0), &[], &case["fills"]);
+                assert_eq!(game.block_anim(lp, pos, 0.5).wobble, None);
+            }
+        })
     });
 }
 
@@ -877,29 +906,35 @@ fn a_conduit_sent_again_between_ticks_starts_fresh() {
         return;
     }
     with_remote_game(|game| {
-        let conduit = serde_json::json!({ "kind": "conduit", "pos": [8, 64, 8] });
-        let case = case_of(
-            1000,
-            [6.5, 64.0, 2.5],
-            serde_json::json!([conduit]),
-            serde_json::json!([]),
-        );
-        let entities = start_case(game, &case, &mut false);
-        for _ in 0..3 {
-            tick_phase(game);
-        }
-        let pos = [8, 64, 8];
-        assert_eq!(game.block_anim(pos, 0.5).conduit.0, 3);
-        game.apply_packet(
-            sunrise_protocol::packets::play::Clientbound::ForgetLevelChunk(
-                sunrise_protocol::packets::play::ForgetLevelChunk { pos: [0, 0] },
-            ),
-        )
-        .unwrap();
-        send_column(game, &entities, (0, 0), &[0], &case["fills"]);
-        assert_eq!(game.block_anim(pos, 0.5).conduit, (0, false, false, 0.0));
-        tick_phase(game);
-        assert_eq!(game.block_anim(pos, 0.5).conduit.0, 1);
+        game.with_here(|game, lp| {
+            let conduit = serde_json::json!({ "kind": "conduit", "pos": [8, 64, 8] });
+            let case = case_of(
+                1000,
+                [6.5, 64.0, 2.5],
+                serde_json::json!([conduit]),
+                serde_json::json!([]),
+            );
+            let entities = start_case(game, lp, &case, &mut false);
+            for _ in 0..3 {
+                tick_phase(game, lp);
+            }
+            let pos = [8, 64, 8];
+            assert_eq!(game.block_anim(lp, pos, 0.5).conduit.0, 3);
+            game.apply_packet(
+                lp,
+                sunrise_protocol::packets::play::Clientbound::ForgetLevelChunk(
+                    sunrise_protocol::packets::play::ForgetLevelChunk { pos: [0, 0] },
+                ),
+            )
+            .unwrap();
+            send_column(game, lp, &entities, (0, 0), &[0], &case["fills"]);
+            assert_eq!(
+                game.block_anim(lp, pos, 0.5).conduit,
+                (0, false, false, 0.0)
+            );
+            tick_phase(game, lp);
+            assert_eq!(game.block_anim(lp, pos, 0.5).conduit.0, 1);
+        });
     });
 }
 
@@ -913,22 +948,25 @@ fn a_book_after_a_shulker_lid_reads_the_pushed_player() {
         return;
     }
     with_remote_game(|game| {
-        let shulker = serde_json::json!({ "kind": "shulker", "pos": [8, 64, 8], "facing": "east" });
-        let table = serde_json::json!({ "kind": "enchanting_table", "pos": [9, 64, 10] });
-        let case = case_of(
-            1000,
-            [9.3, 64.0, 9.15],
-            serde_json::json!([shulker, table]),
-            serde_json::json!([]),
-        );
-        start_case(game, &case, &mut false);
-        game.block_entity_event([8, 64, 8], 1, 1);
-        tick_phase(game);
-        // VanillaBlockEntityClientTickOracle, "shulker pushes before spawner ticks".
-        assert_eq!(
-            game.block_anim([9, 64, 10], 0.5).book.t_rot.to_bits(),
-            0xbfd1_9528
-        );
+        game.with_here(|game, lp| {
+            let shulker =
+                serde_json::json!({ "kind": "shulker", "pos": [8, 64, 8], "facing": "east" });
+            let table = serde_json::json!({ "kind": "enchanting_table", "pos": [9, 64, 10] });
+            let case = case_of(
+                1000,
+                [9.3, 64.0, 9.15],
+                serde_json::json!([shulker, table]),
+                serde_json::json!([]),
+            );
+            start_case(game, lp, &case, &mut false);
+            game.block_entity_event(lp, [8, 64, 8], 1, 1);
+            tick_phase(game, lp);
+            // VanillaBlockEntityClientTickOracle, "shulker pushes before spawner ticks".
+            assert_eq!(
+                game.block_anim(lp, [9, 64, 10], 0.5).book.t_rot.to_bits(),
+                0xbfd1_9528
+            );
+        });
     });
 }
 
@@ -942,27 +980,29 @@ fn a_campfires_smoke_joins_the_engine_in_the_tick_that_made_it() {
         return;
     }
     with_remote_game(|game| {
-        let case = case_of(
-            1000,
-            [6.5, 64.0, 8.5],
-            serde_json::json!([campfire_json([8, 64, 8], true)]),
-            serde_json::json!([]),
-        );
-        start_case(game, &case, &mut false);
-        // The engine makes the particles, not the harness's log.
-        game.client.particles.0.requested = None;
-        game.client.remote.as_mut().unwrap().loaded_sent = true;
-        for _ in 0..40 {
-            game.tick_remote().unwrap();
-            assert_eq!(
-                game.client.particles.0.pending_len(),
-                0,
-                "particles wait a tick to join the engine"
+        game.with_here(|game, lp| {
+            let case = case_of(
+                1000,
+                [6.5, 64.0, 8.5],
+                serde_json::json!([campfire_json([8, 64, 8], true)]),
+                serde_json::json!([]),
             );
-        }
-        assert!(
-            !game.client.particles.0.is_empty(),
-            "the campfire made no smoke"
-        );
+            start_case(game, lp, &case, &mut false);
+            // The engine makes the particles, not the harness's log.
+            game.client.particles.0.requested = None;
+            game.client.remote.as_mut().unwrap().loaded_sent = true;
+            for _ in 0..40 {
+                game.tick_remote(lp).unwrap();
+                assert_eq!(
+                    game.client.particles.0.pending_len(),
+                    0,
+                    "particles wait a tick to join the engine"
+                );
+            }
+            assert!(
+                !game.client.particles.0.is_empty(),
+                "the campfire made no smoke"
+            );
+        });
     });
 }

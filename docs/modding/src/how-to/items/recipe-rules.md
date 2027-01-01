@@ -72,10 +72,10 @@ hold and exactly one action. A filter with no match keys matches every recipe:
 
 | Key | Meaning |
 |---|---|
-| `id` | the recipe id; `*` matches any run of characters (`minecraft:*_planks`), and `*` alone matches every id |
+| `id` | the recipe id; `*` matches any run of characters (`minecraft:*_planks`), and `*` alone matches every id. A pattern with a `*` may leave out the colon (`*_planks`): it is matched against the whole id, every namespace's |
 | `type` | the recipe's `type`, with the same `*` (`mymod:*`) |
 | `namespace` | the recipe id's namespace (`gtceu`, not a path prefix) |
-| `input` | an item id or `#tag` among the recipe's inputs |
+| `input` | an item id or `#tag` among the recipe's inputs. Without a namespace (`stick`, `#logs`) it is `minecraft`'s, and so is a recipe's own bare reference, so `stick` matches `"stick"` and `"minecraft:stick"` alike |
 | `output` | an item id or `#tag` among its outputs (anything under `result`, `results`, `output` or `outputs`) |
 | `remove` | `true`: the recipe is not loaded |
 | `replace_input` | `{"from": ..., "to": ...}`: every input that is `from` becomes `to` |

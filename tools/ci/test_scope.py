@@ -59,10 +59,12 @@ READERS = {
         "docs/modding/src/how-to/native-mods.md", "tools/ci/rust-version",
         # The installed-client daily builds and installs the fn-replace-check `lower` fixture.
         "tools/ci/fn-replace-check/lower",
+        # The cross-line proof daily builds and runs the cross-line-proof fixture.
+        "tools/fixtures/cross-line-proof",
     ],
     # The pinned Rust, the mods library's template and the packager's game/SDK lock pair.
     "sunrise-native-build": [
-        "crates/sunrise-client/src/native_mod_entry.rs.template", "extras/libraries/geckolib",
+        "crates/sunrise-client/src/native_mod_entry.rs.template",
         "tools/ci/rust-version", "tools/fixtures/sdk-git-patches",
     ],
     # The pipeline bench example links the bench mod's source in.
@@ -125,7 +127,7 @@ READERS = {
     # content_keys' source guard searches these crates' sources for the files that define declaration types.
     "sunrise-mod-package": [
         "Cargo.lock", "crates/sunrise-core/src", "crates/sunrise-mod-vocab/src", "docs/developer-install.md",
-        "tools/mixins/narrow-reference-rule.patch",
+        "tools/fixtures/cross-line-proof", "tools/mixins/narrow-reference-rule.patch",
     ],
     "sunrise-mod-render": MOD_API_GEN,
     "sunrise-official": ["extras", "extras/mods", "packaging/windows/exe.rs", "packaging/macos/exe.rs"],
@@ -139,8 +141,10 @@ READERS = {
         "crates/sunrise-client/src/cut_layout/game/network/remote/fixtures/signed_textures.json",
         "crates/sunrise-core/src/prepared_test_root.rs",
     ],
+    "sunrise-relay": ["docs/play-with-friends.md"],
     "sunrise-release-sign": [
-        "tests/install_ps1_signature.ps1", "tools/ci/sign_native_build.sh", "tools/ci/sign_release.sh",
+        "packaging/server/install.sh", "tests/install_ps1_signature.ps1", "tools/ci/sign_native_build.sh",
+        "tools/ci/sign_release.sh",
     ],
     # The HDR extension's fixture pack, read and translated as the game loads it.
     "sunrise-shaders": ["tools/fixtures/shaderpacks/hdr_extension"],

@@ -1,0 +1,3 @@
+ids = ["handle:EntityTags::contains_utf16"]
+why = "EntityTags now views the entity's live tag set, and EntityTags::contains_utf16 asks whether a tag has exactly the given UTF-16 code units without allocating. iter_utf16 keeps its item type but yields tags in the backing order, the live set's traversal order, not saved-list order; equality still compares sets, ignoring order."
+migrate = "Additive: nothing to change. Do not rely on iter_utf16 order matching the saved list, and use contains_utf16 where you hold UTF-16 units already."

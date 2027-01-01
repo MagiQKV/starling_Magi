@@ -93,7 +93,7 @@ ClientLevel.removeBlockBreakingProgress	inline	crates/sunrise-client-gameplay/sr
 ClientLevel.removeProgress	inline	crates/sunrise-client-gameplay/src/game/blocks/block_breaking.rs::ClientGame::destroy_block_progress	cracks are keyed by breaker id, so there are no per-position sets to tidy
 ClientLevel.shouldTickDeath	missing		minor: death animations tick for every remote mob held; no simulation-distance check
 ClientLevel.tickNonPassenger	port	crates/sunrise-client-gameplay/src/game/network/remote/tick_client.rs::Game::tick_remote_entities	ticks each remote entity
-ClientLevel.tickPassenger	port	crates/sunrise-gameplay-common/src/game/entities/passengers_common.rs::Game::position_riders	gap: minor: passengers are placed on their vehicle; no per-passenger tick
+ClientLevel.tickPassenger	port	crates/sunrise-client-gameplay/src/game/entities/passengers_client.rs::client_position_riders	gap: minor: passengers are placed on their vehicle; no per-passenger tick
 ClientLevel.update	skip:other		runs the light queue each tick; Sunrise relights when changes arrive
 ClientLevel.unload	inline	crates/sunrise-client-gameplay/src/game/network/remote/packets_world_client.rs::Game::apply_forget_level_chunk_packet	minor: the ForgetLevelChunk arm clears block entities and renderer columns; light and entity ticking are not toggled
 ClientLevel.onChunkLoaded	inline	crates/sunrise-client-gameplay/src/game/network/remote_chunks.rs::Game::remote_chunk	minor: chunks are meshed on arrival; no tint cache to clear and no entity-ticking gate

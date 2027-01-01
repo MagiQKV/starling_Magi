@@ -54,7 +54,7 @@ pub struct ArmorExtensions {
     pub generation: u64,
     pub(in crate::game) models: Vec<ArmorModel>,
     pub(in crate::game) textures: Vec<ArmorTexture>,
-    pub(in crate::game) items: FxHashMap<ItemKey, ItemExtensionsPart>,
+    pub(in crate::game) items: FxHashMap<ItemKey, ItemExtensionsPart>, // LOOKUP
 }
 impl Default for ArmorExtensions {
     fn default() -> Self {
@@ -75,8 +75,8 @@ impl ArmorExtensions {
 
 pub(in crate::game) struct Registration<'a> {
     state: ArmorExtensions,
-    texture_keys: FxHashMap<String, u32>,
-    published: Option<(&'a ArmorExtensions, &'a FxHashMap<String, u32>)>,
+    texture_keys: FxHashMap<String, u32>, // LOOKUP
+    published: Option<(&'a ArmorExtensions, &'a FxHashMap<String, u32>)>, // LOOKUP
     sprite_uv: &'a dyn Fn(&str) -> Option<[f32; 4]>,
     owners: &'a mut ItemExtensionOwners,
 }
@@ -237,6 +237,7 @@ impl crate::game::ClientGame<'_> {
     /// the stack cannot cross the API boundary, or the provider panics.
     pub(in crate::game::client_side) fn item_tooltip_font(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: &sunrise_items::items::ItemStack,
     ) -> Cow<'static, mod_api::Identifier> {
         let default = Cow::Borrowed(&*DEFAULT_TOOLTIP_FONT_ID);
@@ -260,7 +261,10 @@ impl crate::game::ClientGame<'_> {
         };
         part.owner()
             .call("client item extensions", "tooltip_font", || {
-                part.value().tooltip_font(self, &api_stack)
+                part.value().tooltip_font(
+                    &crate::game::client_side::ClientAtRef { g: self, lp },
+                    &api_stack,
+                )
             })
             .ok()
             .flatten()
@@ -274,6 +278,7 @@ impl crate::game::ClientGame<'_> {
     /// or the provider panics.
     pub(in crate::game::client_side) fn dropped_stack_motion(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: &sunrise_items::items::ItemStack,
     ) -> DroppedStackMotion {
         use sunrise_gameplay_common::game::api_values::TryIntoApi;
@@ -292,11 +297,16 @@ impl crate::game::ClientGame<'_> {
         let Ok(api_stack) = stack.try_into_api() else {
             return DroppedStackMotion::VANILLA;
         };
-        dispatch_dropped_stack_motion(self, part, &api_stack)
+        dispatch_dropped_stack_motion(
+            &crate::game::client_side::ClientAtRef { g: self, lp },
+            part,
+            &api_stack,
+        )
     }
 
     pub(in crate::game::client_side) fn extended_equipment_materials<'a>(
         &'a self,
+        lp: &crate::game::ClientTurn,
         piece: &super::equipment_piece::EquipmentPiece<'_>,
         stack: &EquipmentRead<'_>,
         trim: Option<super::equipment_piece::MaterialBinding<'a>>,
@@ -332,7 +342,7 @@ impl crate::game::ClientGame<'_> {
             metadata,
             |view, _| {
                 dispatch_equipment(
-                    self,
+                    &crate::game::client_side::ClientAtRef { g: self, lp },
                     state,
                     part,
                     &view,
@@ -1148,69 +1158,72 @@ mod tests {
             .into(),
             || {
                 with_client_game(|game| {
-                    game.resolve_client_item_extensions();
-                    assert!(!game.client.gui.atlas.sprites.is_empty());
-                    assert!(
-                        game.client
-                            .armor_stand_assets
-                            .0
-                            .extensions
-                            .textures
-                            .is_empty(),
-                        "no sprite was requested"
-                    );
-                    let game = &*game;
-                    let layers = [EquipmentAssetLayer {
-                        texture: "asset".into(),
-                        dyeable: true,
-                        use_player_texture: false,
-                        color_when_undyed: None,
-                    }];
-                    let piece = EquipmentPiece {
-                        asset: "minecraft:iron".into(),
-                        slot: ArmorSlot::Chest,
-                        kind: "humanoid",
-                        layers: &layers,
-                        overlay: 0,
-                    };
-                    let binding = Binding {
-                        name: "cit_texture",
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                    };
-                    let mut stack = ItemStack::new("minecraft:iron_chestplate", 1);
-                    stack.data_mut().dyed_color = Some(0x12_34_56);
-                    stack.count = 0;
+                    game.with_here(|game, lp| {
+                        game.resolve_client_item_extensions();
+                        assert!(!game.client.gui.atlas.sprites.is_empty());
+                        assert!(
+                            game.client
+                                .armor_stand_assets
+                                .0
+                                .extensions
+                                .textures
+                                .is_empty(),
+                            "no sprite was requested"
+                        );
+                        let game = &*game;
+                        let layers = [EquipmentAssetLayer {
+                            texture: "asset".into(),
+                            dyeable: true,
+                            use_player_texture: false,
+                            color_when_undyed: None,
+                        }];
+                        let piece = EquipmentPiece {
+                            asset: "minecraft:iron".into(),
+                            slot: ArmorSlot::Chest,
+                            kind: "humanoid",
+                            layers: &layers,
+                            overlay: 0,
+                        };
+                        let binding = Binding {
+                            name: "cit_texture",
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                        };
+                        let mut stack = ItemStack::new("minecraft:iron_chestplate", 1);
+                        stack.data_mut().dyed_color = Some(0x12_34_56);
+                        stack.count = 0;
 
-                    log::set_logger(&Capture).unwrap();
-                    log::set_max_level(log::LevelFilter::Warn);
-                    let draw = |stack: &ItemStack| {
-                        game.extended_equipment_materials(
-                            &piece,
-                            &EquipmentRead::resident(stack),
-                            None,
-                            |_| Some(binding),
-                            |_| None,
-                        )
-                    };
-                    assert!(
-                        draw(&stack).is_none(),
-                        "invalid stack selects the vanilla draw"
-                    );
-                    assert!(
-                        draw(&stack).is_none(),
-                        "a second invalid draw is also refused"
-                    );
-                    assert_eq!(
-                        WARNINGS.load(Ordering::Relaxed),
-                        2,
-                        "every refusal reports the mod and invalid stack",
-                    );
-                    stack.count = 1;
-                    let materials = draw(&stack).unwrap();
-                    assert_eq!(materials.len(), 1);
-                    assert_eq!(materials[0].binding.name, "cit_texture");
-                    assert_eq!(materials[0].color, 0xFF56_3412);
-                    assert!(!materials[0].final_texture);
+                        log::set_logger(&Capture).unwrap();
+                        log::set_max_level(log::LevelFilter::Warn);
+                        let draw = |stack: &ItemStack| {
+                            game.extended_equipment_materials(
+                                lp,
+                                &piece,
+                                &EquipmentRead::resident(stack),
+                                None,
+                                |_| Some(binding),
+                                |_| None,
+                            )
+                        };
+                        assert!(
+                            draw(&stack).is_none(),
+                            "invalid stack selects the vanilla draw"
+                        );
+                        assert!(
+                            draw(&stack).is_none(),
+                            "a second invalid draw is also refused"
+                        );
+                        assert_eq!(
+                            WARNINGS.load(Ordering::Relaxed),
+                            2,
+                            "every refusal reports the mod and invalid stack",
+                        );
+                        stack.count = 1;
+                        let materials = draw(&stack).unwrap();
+                        assert_eq!(materials.len(), 1);
+                        assert_eq!(materials[0].binding.name, "cit_texture");
+                        assert_eq!(materials[0].color, 0xFF56_3412);
+                        assert!(!materials[0].final_texture);
+                    });
                 });
             },
         );
@@ -1220,11 +1233,13 @@ mod tests {
     #[ignore = "daily"]
     fn mob_worn_callbacks_read_gear_and_submit_reload_bound_uvs() {
         use crate::game::native_entity_refs::tests::{run_fresh_cases, with_client_game};
-        use mod_api::{Component, ItemStackView, Tag};
+        use mod_api::{Component, EntityId, ItemStackView, Tag};
         use sunrise_client::{hud::Rect, mobs::render};
         use sunrise_core::{equipment_slot::EquipmentSlot, geometry::Vec3};
+        use sunrise_gameplay_common::game::SideGame as _;
         use sunrise_items::items::ItemStack;
         use sunrise_sim::mobs::{Mob, finalize};
+        use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
         if run_fresh_cases(
             "game::client_side::client_item_extensions::tests::mob_worn_callbacks_read_gear_and_submit_reload_bound_uvs",
@@ -1307,89 +1322,116 @@ mod tests {
             vec![mod_api::ModEntry::new("armor_test", Box::new(Register))].into(),
             || {
                 with_client_game(|game| {
-                    game.client.gui.atlas.sprites.insert(
-                        SPRITE.into(),
-                        Rect {
-                            u0: 0.25,
-                            v0: 0.375,
-                            u1: 0.5,
-                            v1: 0.75,
-                            w: 16,
-                            h: 16,
-                        },
-                    );
-                    game.resolve_client_item_extensions();
-                    let kind = game
-                        .res
-                        .mob_types()
-                        .get("minecraft:zombie")
-                        .unwrap()
-                        .clone();
-                    let mut mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
-                    let slot = EquipmentSlot::Chest;
-                    mob.extra.set_slot_stack(
-                        slot as usize,
-                        Some(ItemStack::new("minecraft:iron_chestplate", 1)),
-                    );
-                    finalize::set_slot_enchantments(
-                        &mut mob,
-                        slot as usize,
-                        vec![("minecraft:protection".into(), 3)],
-                    );
-                    let read = finalize::equipment_slot(&mob, slot).unwrap();
-                    assert!(read.base().enchantments().is_empty());
-                    let metadata =
-                        sunrise_gameplay_common::game::api_values::stack_read_metadata(read.base())
+                    game.with_here(|game, lp| {
+                        game.client.gui.atlas.sprites.insert(
+                            SPRITE.into(),
+                            Rect {
+                                u0: 0.25,
+                                v0: 0.375,
+                                u1: 0.5,
+                                v1: 0.75,
+                                w: 16,
+                                h: 16,
+                            },
+                        );
+                        game.resolve_client_item_extensions();
+                        let kind = game
+                            .res
+                            .mob_types()
+                            .get("minecraft:zombie")
+                            .unwrap()
+                            .clone();
+                        let mut mob = Mob::new(kind, 0.0);
+                        let base = EntityBase::new(
+                            EntityId::new(1).unwrap(),
+                            mob.kind.type_key,
+                            [0; 4],
+                            Vec3::ZERO,
+                            DEFAULT_MAX_AIR,
+                        );
+                        let slot = EquipmentSlot::Chest;
+                        mob.extra.set_slot_stack(
+                            slot as usize,
+                            Some(ItemStack::new("minecraft:iron_chestplate", 1)),
+                        );
+                        finalize::set_slot_enchantments(
+                            &mut mob,
+                            slot as usize,
+                            vec![("minecraft:protection".into(), 3)],
+                        );
+                        let read = finalize::equipment_slot(&mob, slot).unwrap();
+                        assert!(read.base().enchantments().is_empty());
+                        let metadata =
+                            sunrise_gameplay_common::game::api_values::stack_read_metadata(
+                                read.base(),
+                            )
                             .unwrap();
-                    sunrise_gameplay_common::game::native_equipment_read::with_equipment_view(
-                        &read,
-                        metadata,
-                        |view, _| {
-                            assert_eq!(view.project().unwrap().get(&Protection), Some(3));
-                        },
-                    );
+                        sunrise_gameplay_common::game::native_equipment_read::with_equipment_view(
+                            &read,
+                            metadata,
+                            |view, _| {
+                                assert_eq!(view.project().unwrap().get(&Protection), Some(3));
+                            },
+                        );
 
-                    let mut stack = read.base().clone();
-                    // An unrelated malformed component defeats a full projection, but not the
-                    // provider's single-component read of the live enchantment overlay.
-                    stack
-                        .data_mut()
-                        .set_other("!minecraft:damage", Some(Tag::Int(7)));
-                    mob.extra.set_slot_stack(slot as usize, Some(stack));
-                    let read = finalize::equipment_slot(&mob, slot).unwrap();
-                    let metadata =
-                        sunrise_gameplay_common::game::api_values::stack_read_metadata(read.base())
+                        let mut stack = read.base().clone();
+                        // An unrelated malformed component defeats a full projection, but not the
+                        // provider's single-component read of the live enchantment overlay.
+                        stack
+                            .data_mut()
+                            .set_other("!minecraft:damage", Some(Tag::Int(7)));
+                        mob.extra.set_slot_stack(slot as usize, Some(stack));
+                        let read = finalize::equipment_slot(&mob, slot).unwrap();
+                        let metadata =
+                            sunrise_gameplay_common::game::api_values::stack_read_metadata(
+                                read.base(),
+                            )
                             .unwrap();
-                    sunrise_gameplay_common::game::native_equipment_read::with_equipment_view(
-                        &read,
-                        metadata,
-                        |view, _| {
-                            assert!(view.project().is_none());
-                        },
-                    );
-                    let atlas = |name: &str| {
-                        assert_ne!(name, SPRITE, "the mob submission already has the bound UVs");
-                        Some([0.0, 0.0, 1.0, 1.0])
-                    };
-                    let mut vertices = Vec::new();
-                    render::render(
-                        &mob,
-                        0.0,
-                        glam::DVec3::ZERO,
-                        &atlas,
-                        0xF0F0,
-                        game,
-                        &mut vertices,
-                    );
-                    let worn = vertices
-                        .last_chunk::<4>()
-                        .expect("the worn model submitted a quad");
-                    assert!(worn.iter().all(|v| v.layer == render::ARMOR_GLINT));
-                    let uvs = worn.each_ref().map(|v| v.uv);
-                    assert_eq!(
-                        uvs,
-                        [[0.25, 0.375], [0.5, 0.375], [0.5, 0.75], [0.25, 0.75]]
-                    );
+                        sunrise_gameplay_common::game::native_equipment_read::with_equipment_view(
+                            &read,
+                            metadata,
+                            |view, _| {
+                                assert!(view.project().is_none());
+                            },
+                        );
+                        let atlas = |name: &str| {
+                            assert_ne!(
+                                name, SPRITE,
+                                "the mob submission already has the bound UVs"
+                            );
+                            Some([0.0, 0.0, 1.0, 1.0])
+                        };
+                        let synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
+                        let mut vertices = Vec::new();
+                        let old = sunrise_sim::mobs::OldLiving {
+                            pos: base.position(),
+                            yaw: base.yaw,
+                            pitch: base.pitch,
+                            head_yaw: mob.head_yaw,
+                            body_yaw: mob.body_yaw,
+                        };
+                        render::render(
+                            &mob,
+                            &base,
+                            old,
+                            synced.read(),
+                            0.0,
+                            glam::DVec3::ZERO,
+                            &atlas,
+                            0xF0F0,
+                            &game.at_ref(lp),
+                            &mut vertices,
+                        );
+                        let worn = vertices
+                            .last_chunk::<4>()
+                            .expect("the worn model submitted a quad");
+                        assert!(worn.iter().all(|v| v.layer == render::ARMOR_GLINT));
+                        let uvs = worn.each_ref().map(|v| v.uv);
+                        assert_eq!(
+                            uvs,
+                            [[0.25, 0.375], [0.5, 0.375], [0.5, 0.75], [0.25, 0.75]]
+                        );
+                    });
                 })
             },
         );
@@ -1722,6 +1764,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn client_item_extensions_can_draw_without_a_level() {
+        use sunrise_gameplay_common::game::SideGame as _;
         if crate::game::native_entity_refs::tests::run_fresh_cases(
             "game::client_side::client_item_extensions::tests::client_item_extensions_can_draw_without_a_level",
             "SUNRISE_DRAW_WITHOUT_LEVEL_CHILD",
@@ -1733,56 +1776,63 @@ mod tests {
             vec![mod_api::ModEntry::new("reads_level", Box::new(Empty))].into(),
             || {
                 crate::game::native_entity_refs::tests::with_client_game(|game| {
-                    let item = mod_api::__private::item_key("minecraft:iron_chestplate").unwrap();
-                    let layers = [EquipmentAssetLayer {
-                        texture: "original".into(),
-                        dyeable: false,
-                        use_player_texture: false,
-                        color_when_undyed: None,
-                    }];
-                    let piece = EquipmentPiece {
-                        asset: "minecraft:iron".into(),
-                        slot: ArmorSlot::Chest,
-                        kind: "humanoid",
-                        layers: &layers,
-                        overlay: 0,
-                    };
-                    let binding = Binding {
-                        name: "original",
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                    };
-                    let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let mut owners = ItemExtensionOwners::default();
-                    let mut registry = Registration {
-                        state: Default::default(),
-                        texture_keys: FxHashMap::default(),
-                        published: None,
-                        sprite_uv: &|_| None,
-                        owners: &mut owners,
-                    };
-                    {
-                        let _owner = owner("reads_level");
-                        registry
-                            .client_item_extensions(item, Arc::new(ReadsLevel(answered.clone())))
-                            .unwrap();
-                    }
-                    let part = &registry.state.items[&item];
-                    let draw = || {
-                        dispatch_equipment(
-                            &*game,
-                            &registry.state,
-                            part,
-                            &mod_api::ItemStackView::from_stack(&mod_api::ItemStack::of(item)),
-                            &piece,
-                            EquipmentBindings {
-                                trim: None,
-                                default: &mut |_| Some(binding),
-                                emissive: &mut |_| None,
-                            },
-                        )
-                    };
-                    assert_eq!(draw().unwrap().len(), 1);
-                    assert_eq!(answered.load(Ordering::Relaxed), 1);
+                    game.with_here(|game, lp| {
+                        let item =
+                            mod_api::__private::item_key("minecraft:iron_chestplate").unwrap();
+                        let layers = [EquipmentAssetLayer {
+                            texture: "original".into(),
+                            dyeable: false,
+                            use_player_texture: false,
+                            color_when_undyed: None,
+                        }];
+                        let piece = EquipmentPiece {
+                            asset: "minecraft:iron".into(),
+                            slot: ArmorSlot::Chest,
+                            kind: "humanoid",
+                            layers: &layers,
+                            overlay: 0,
+                        };
+                        let binding = Binding {
+                            name: "original",
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                        };
+                        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        let mut owners = ItemExtensionOwners::default();
+                        let mut registry = Registration {
+                            state: Default::default(),
+                            texture_keys: FxHashMap::default(),
+                            published: None,
+                            sprite_uv: &|_| None,
+                            owners: &mut owners,
+                        };
+                        {
+                            let _owner = owner("reads_level");
+                            registry
+                                .client_item_extensions(
+                                    item,
+                                    Arc::new(ReadsLevel(answered.clone())),
+                                )
+                                .unwrap();
+                        }
+                        let part = &registry.state.items[&item];
+                        let at = game.at_ref(lp);
+                        let draw = || {
+                            dispatch_equipment(
+                                &at,
+                                &registry.state,
+                                part,
+                                &mod_api::ItemStackView::from_stack(&mod_api::ItemStack::of(item)),
+                                &piece,
+                                EquipmentBindings {
+                                    trim: None,
+                                    default: &mut |_| Some(binding),
+                                    emissive: &mut |_| None,
+                                },
+                            )
+                        };
+                        assert_eq!(draw().unwrap().len(), 1);
+                        assert_eq!(answered.load(Ordering::Relaxed), 1);
+                    });
                 });
             },
         );

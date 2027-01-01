@@ -8,7 +8,11 @@ impl crate::game::ServerGame<'_> {
     /// of children vanilla already constructed (inspect, edit, replace, insert,
     /// push, remove, clear); cancel spawns none. Only for a parent above size 1,
     /// once its children are made. On the server.
-    pub(in crate::game) fn native_mob_split(&mut self, call: mod_api::__private::MobSplitCall<'_>) {
-        self.fire_mob_split(call);
+    pub(in crate::game) fn native_mob_split(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        call: mod_api::__private::MobSplitCall<'_>,
+    ) {
+        self.fire_mob_split(lp, call);
     }
 }

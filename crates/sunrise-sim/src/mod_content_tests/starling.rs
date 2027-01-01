@@ -22,7 +22,11 @@ pub(super) fn a_declared_shape_is_each_states_outline_and_collision() {
             (
                 "data/cogs/sunrise/block/disc.json",
                 r#"{"template": "minecraft:oak_log",
-                    "properties": {"shape": [[0, 6, 0, 16, 10, 16]]}}"#,
+                    "properties": {"occludes": false},
+                    "shapes": {"property": "axis", "values": {
+                        "y": [[0, 0.375, 0, 1, 0.625, 1]],
+                        "x": [[0.375, 0, 0, 0.625, 1, 1]],
+                        "z": [[0, 0, 0.375, 1, 1, 0.625]]}}}"#,
             ),
         ],
     );

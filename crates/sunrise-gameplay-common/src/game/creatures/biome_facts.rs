@@ -5,15 +5,16 @@ use sunrise_sim::mobs::{farm::Climate, spawning::BiomeFacts};
 pub(in crate::game) fn biome_facts_in(
     world: &sunrise_level::world::World,
     biomes: &sunrise_level::biome::Biomes,
+    biome_zoom: sunrise_core::biome::BiomeZoom,
     tags: &sunrise_sim::mobs::MobData,
     x: i32,
     y: i32,
     z: i32,
 ) -> BiomeFacts {
-    let Some(chunk) = world.chunks.get(&(x >> 4, z >> 4)) else {
+    let Some(biome) = world.biome_at(biome_zoom, x, y, z) else {
         return BiomeFacts::default();
     };
-    let b = biomes.get(chunk.biome(x, y, z));
+    let b = biomes.get(biome);
     let has = |t: &str| tags.biome_has(t, &b.name);
     let climate = if has("minecraft:spawns_warm_variant_farm_animals") {
         Climate::Warm

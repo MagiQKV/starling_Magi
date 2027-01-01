@@ -15,7 +15,7 @@ impl<K: JavaKey> JavaHashSet<K> {
     /// `new HashSet<>(collection)`: size from the complete source collection,
     /// including duplicate elements, then insert in traversal order.
     pub fn from_collection(keys: impl ExactSizeIterator<Item = K>) -> Self {
-        let mut set = Self(JavaHashMap::with_expected_entries(keys.len().max(12)));
+        let mut set = Self(JavaHashMap::with_expected_entries(keys.len().max(12))); // ORDER: java.util.HashSet
         set.extend(keys);
         set
     }
@@ -26,6 +26,11 @@ impl<K: JavaKey> JavaHashSet<K> {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Java's `table.length`: zero until the first insertion allocates the table.
+    pub fn bucket_count(&self) -> usize {
+        self.0.bucket_count()
     }
 
     pub fn contains<Q: JavaKey + ?Sized>(&self, key: &Q) -> bool
@@ -149,5 +154,59 @@ mod tests {
             live.iter().map(|u| u.0[0]).collect::<Vec<_>>(),
             [3, 0, 1, 2, 4]
         );
+    }
+
+    fn ids(set: &JavaHashSet<JavaUuid>) -> Vec<i32> {
+        set.iter().map(|u| u.0[0]).collect()
+    }
+
+    fn spread(i: i32) -> JavaUuid {
+        JavaUuid([i, 0, 0, 0])
+    }
+
+    #[test]
+    fn clone_is_the_exact_table_so_a_snapshot_restores_it() {
+        let mut set = JavaHashSet::default();
+        set.extend((0..16).map(|i| JavaUuid([i, 0, 0, i])));
+        set.extend((100..140).map(spread));
+        assert!(set.remove(&JavaUuid([3, 0, 0, 3])));
+        let before = ids(&set);
+        assert_eq!(set.bucket_count(), 128);
+
+        let snapshot = set.clone();
+        assert_eq!(ids(&snapshot), before);
+        assert_eq!(snapshot.bucket_count(), 128);
+
+        let mut twin = snapshot.clone();
+        for live in [&mut set, &mut twin] {
+            live.extend((200..260).map(spread));
+            live.retain(|u| u.0[0] % 3 != 0);
+            assert!(live.remove(&JavaUuid([4, 0, 0, 4])));
+        }
+        assert_eq!(ids(&set), ids(&twin));
+        assert_eq!(set.bucket_count(), twin.bucket_count());
+        assert!(set.bucket_count() > 128);
+
+        set = snapshot;
+        assert_eq!(ids(&set), before);
+        assert_eq!(set.bucket_count(), 128);
+    }
+
+    #[test]
+    fn clear_and_cleared_resume_from_the_same_bucket_count() {
+        let mut set = JavaHashSet::default();
+        set.extend((0..40).map(spread));
+        assert_eq!(set.bucket_count(), 64);
+
+        let mut emptied = set.clone();
+        emptied.clear();
+        let mut prepared = set.cleared();
+        assert_eq!((emptied.len(), prepared.len()), (0, 0));
+        assert_eq!(emptied.bucket_count(), 64);
+        for fresh in [&mut emptied, &mut prepared] {
+            fresh.extend([5, 37, 6].map(spread));
+            assert_eq!(fresh.bucket_count(), 64);
+            assert_eq!(ids(fresh), [5, 6, 37]);
+        }
     }
 }

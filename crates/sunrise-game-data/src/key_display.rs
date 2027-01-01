@@ -20,11 +20,11 @@ const SYMBOLS: [(&str, &str); 11] = [
 
 /// What the player's keyboard layout writes on each key that writes
 /// something, by key name, as the window reported it (`learn_layout`).
-static LAYOUT: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
+static LAYOUT: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new()); // LOOKUP
 
 /// Current action bindings (`KeyMapping` assigned keys): action name (`key.jump`)
 /// -> bound key name (`key.keyboard.space`, or `key.keyboard.unknown` if unbound).
-static ACTIONS: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
+static ACTIONS: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new()); // LOOKUP
 
 /// Optional dynamic action resolver callback (`KeybindResolver`).
 type ActionResolver = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -119,7 +119,7 @@ pub fn learn_layout(key: &str, text: &str) {
     let letter_key = rest.len() == 1 && rest.as_bytes()[0].is_ascii_lowercase();
     let latin = c.is_ascii() || ('\u{C0}'..='\u{24F}').contains(&c);
     if c.is_control()
-        || c.is_whitespace()
+        || c.is_whitespace() // java-string: window-reported keyboard text, not vanilla
         || !(letter_key || SYMBOLS.iter().any(|(k, _)| *k == key))
         || (letter_key && c.is_alphabetic() && !latin)
     {

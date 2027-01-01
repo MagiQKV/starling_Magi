@@ -50,11 +50,16 @@ pub(in crate::game::client_side) fn done_button(w: f32, h: f32) -> (f32, f32) {
 
 impl ClientGame<'_> {
     /// `SignBlock.openTextEdit` for the front side after placement.
-    pub fn open_sign_editor(&mut self, pos: (i32, i32, i32), front: bool) {
-        self.open_screen_overlay("sign_editor", |game| {
+    pub fn open_sign_editor(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: (i32, i32, i32),
+        front: bool,
+    ) {
+        self.open_screen_overlay(lp, "sign_editor", |game, lp| {
             // Minecraft.setScreen: the editor already open is removed first.
-            game.close_sign_editor();
-            let lines = match game.world.block_entities.get(&pos) {
+            game.close_sign_editor(lp);
+            let lines = match lp.common.lv.world.block_entities.get(&pos) {
                 Some(BlockEntity::Sign(sign)) if front => sign.front.lines.clone(),
                 Some(BlockEntity::Sign(sign)) => sign.back.lines.clone(),
                 _ => Default::default(),
@@ -66,26 +71,28 @@ impl ClientGame<'_> {
                 edit: sign_box(),
                 lines,
             });
-            game.sign_load();
+            game.sign_load(lp);
             game.clear_device_keys();
             game.set_mapping_held("key.use", false);
-            game.capture(false);
+            game.capture(lp, false);
         });
     }
     /// `AbstractSignEditScreen.tick`: the editor closes (and `removed` sends
     /// the text) once its sign is removed or the player's eyes are further
     /// than 4 blocks beyond the block interaction range
     /// (`SignBlockEntity.playerIsTooFarAwayToEdit`).
-    pub(in crate::game::client_side) fn tick_sign_editor(&mut self) {
+    pub(in crate::game::client_side) fn tick_sign_editor(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let Some(edit) = &self.client.sign_edit else {
             return;
         };
         let (x, y, z) = edit.pos;
         let buffer = 4.0;
-        let mut near = self
-            .common
-            .eye_position()
-            .is_some_and(|eye| within_block_range(eye, self.common.reach() + buffer, [x, y, z]));
+        let mut near = self.common.eye_position(&lp.common).is_some_and(|eye| {
+            within_block_range(eye, self.common.reach(&lp.common) + buffer, [x, y, z])
+        });
         if let Some(uuid) = self.common.level.player_uuid {
             native_block_interaction_range(
                 &self.common.loop_context,
@@ -96,36 +103,40 @@ impl ClientGame<'_> {
             );
         }
         let sign = matches!(
-            self.world.block_entities.get(&edit.pos),
+            lp.common.lv.world.block_entities.get(&edit.pos),
             Some(BlockEntity::Sign(_))
         );
         if !sign || !near {
-            self.close_sign_editor();
+            self.close_sign_editor(lp);
         }
     }
-    pub fn close_sign_editor(&mut self) {
-        if self.remove_sign_editor() {
-            self.refresh_screen_widgets();
+    pub fn close_sign_editor(&mut self, lp: &mut crate::game::ClientTurn) {
+        if self.remove_sign_editor(lp) {
+            self.refresh_screen_widgets(lp);
         }
-        self.capture(true);
+        self.capture(lp, true);
     }
 
     /// `AbstractSignEditScreen.removed`: send what the client wrote, or
     /// keep it in the window's own world and send its guests the block update.
-    pub fn remove_sign_editor(&mut self) -> bool {
+    pub fn remove_sign_editor(&mut self, lp: &mut crate::game::ClientTurn) -> bool {
         let Some(edit) = self.client.sign_edit.take() else {
             return false;
         };
         if self.client.remote.is_some() {
-            self.send(S::SignUpdate(play::SignUpdate {
-                pos: [edit.pos.0, edit.pos.1, edit.pos.2],
-                lines: edit.lines,
-                front: edit.front,
-            }));
+            self.send(
+                lp,
+                S::SignUpdate(play::SignUpdate {
+                    pos: [edit.pos.0, edit.pos.1, edit.pos.2],
+                    lines: edit.lines,
+                    front: edit.front,
+                }),
+            );
         }
         // `SignBlockEntity.updateSignText`'s `setAllowedPlayerEditor(null)`:
         // the editor that closes gives the sign up.
-        self.common
+        lp.common
+            .lv
             .world
             .block_entities
             .set_sign_editor(edit.pos, None);
@@ -134,13 +145,17 @@ impl ClientGame<'_> {
     /// `ClientPacketListener.handleOpenSignEditor`: the editor on a sign this
     /// client has.
     #[sunrise_mod_api_macros::replaceable]
-    pub fn remote_open_sign_editor(&mut self, p: play::OpenSignEditor) {
+    pub fn remote_open_sign_editor(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: play::OpenSignEditor,
+    ) {
         let key = (p.pos[0], p.pos[1], p.pos[2]);
         if matches!(
-            self.world.block_entities.get(&key),
+            lp.common.lv.world.block_entities.get(&key),
             Some(BlockEntity::Sign(_))
         ) {
-            self.open_sign_editor(key, p.front);
+            self.open_sign_editor(lp, key, p.front);
         } else {
             log::warn!(
                 "ignoring openTextEdit on a block that is no sign at {:?}",
@@ -150,11 +165,12 @@ impl ClientGame<'_> {
     }
     pub(in crate::game::client_side) fn sign_edit_key(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         shortcut: Option<sunrise_client::clipboard::EditShortcut>,
     ) -> bool {
         if let Some(shortcut) = shortcut {
-            self.sign_shortcut(shortcut);
+            self.sign_shortcut(lp, shortcut);
             true
         } else if matches!(
             key,
@@ -170,7 +186,7 @@ impl ClientGame<'_> {
                 | KeyCode::Backspace
                 | KeyCode::Delete
         ) {
-            self.sign_input(Some(key), None);
+            self.sign_input(lp, Some(key), None);
             true
         } else {
             false
@@ -178,15 +194,20 @@ impl ClientGame<'_> {
     }
     /// A key and the text it typed on the sign being edited (the keyboard,
     /// or a controller's on-screen keyboard).
-    pub fn sign_input(&mut self, key: Option<KeyCode>, typed: Option<&str>) {
+    pub fn sign_input(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: Option<KeyCode>,
+        typed: Option<&str>,
+    ) {
         if self.client.sign_edit.is_none() {
             return;
         }
         match key {
-            Some(KeyCode::Escape) => self.close_sign_editor(),
-            Some(KeyCode::ArrowUp) => self.sign_move_line(3),
+            Some(KeyCode::Escape) => self.close_sign_editor(lp),
+            Some(KeyCode::ArrowUp) => self.sign_move_line(lp, 3),
             Some(KeyCode::ArrowDown | KeyCode::Enter | KeyCode::NumpadEnter) => {
-                self.sign_move_line(1)
+                self.sign_move_line(lp, 1)
             }
             Some(
                 key @ (KeyCode::ArrowLeft
@@ -197,7 +218,7 @@ impl ClientGame<'_> {
                 | KeyCode::Delete),
             ) => {
                 let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
-                self.sign_change(|edit| {
+                self.sign_change(lp, |edit| {
                     edit.key(key, ctrl, shift);
                 });
             }
@@ -205,30 +226,37 @@ impl ClientGame<'_> {
                 let Some(typed) = typed else {
                     return;
                 };
-                self.sign_change(|edit| edit.insert_text(typed));
+                self.sign_change(lp, |edit| edit.insert_text(typed));
             }
         }
     }
     /// Up or down a line: the box writes the line it leaves and loads the next.
-    pub(in crate::game::client_side) fn sign_move_line(&mut self, by: usize) {
-        self.sign_write();
+    pub(in crate::game::client_side) fn sign_move_line(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        by: usize,
+    ) {
+        self.sign_write(lp);
         if let Some(edit) = self.client.sign_edit.as_mut() {
             edit.line = (edit.line + by) & 3;
         }
-        self.sign_load();
+        self.sign_load(lp);
     }
     /// The edited line's text.
-    pub(in crate::game::client_side) fn sign_current(&self) -> Option<String> {
+    pub(in crate::game::client_side) fn sign_current(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<String> {
         let edit = self.client.sign_edit.as_ref()?;
-        let BlockEntity::Sign(sign) = self.common.world.block_entities.get(&edit.pos)? else {
+        let BlockEntity::Sign(sign) = lp.common.lv.world.block_entities.get(&edit.pos)? else {
             return None;
         };
         let side = if edit.front { &sign.front } else { &sign.back };
         Some(side.lines[edit.line].clone())
     }
     /// `EditBox.setValue` from the line now being edited.
-    pub(in crate::game::client_side) fn sign_load(&mut self) {
-        let Some(text) = self.sign_current() else {
+    pub(in crate::game::client_side) fn sign_load(&mut self, lp: &mut crate::game::ClientTurn) {
+        let Some(text) = self.sign_current(lp) else {
             return;
         };
         if let Some(edit) = self.client.sign_edit.as_mut() {
@@ -237,18 +265,18 @@ impl ClientGame<'_> {
     }
     /// The box's text onto the editor's lines and the sign
     /// (`AbstractSignEditScreen.setMessage`), when it still fits the line.
-    pub(in crate::game::client_side) fn sign_write(&mut self) {
+    pub(in crate::game::client_side) fn sign_write(&mut self, lp: &mut crate::game::ClientTurn) {
         let Some(edit) = self.client.sign_edit.as_ref() else {
             return;
         };
         let (pos, front, line, value) = (edit.pos, edit.front, edit.line, edit.edit.value.clone());
-        if !self.sign_fits(&value) {
+        if !self.sign_fits(lp, &value) {
             return;
         }
         if let Some(edit) = self.client.sign_edit.as_mut() {
             edit.lines[line].clone_from(&value);
         }
-        let Some(BlockEntity::Sign(sign)) = self.common.world.block_entities.get_mut(&pos) else {
+        let Some(BlockEntity::Sign(sign)) = lp.common.lv.world.block_entities.get_mut(&pos) else {
             return;
         };
         let side = if front {
@@ -259,17 +287,25 @@ impl ClientGame<'_> {
         side.lines[line] = value;
     }
     /// TextFieldHelper: `font.width(s) <= maxTextLineWidth`.
-    pub(in crate::game::client_side) fn sign_fits(&self, value: &str) -> bool {
+    pub(in crate::game::client_side) fn sign_fits(
+        &self,
+        lp: &crate::game::ClientTurn,
+        value: &str,
+    ) -> bool {
         let Some(edit) = self.client.sign_edit.as_ref() else {
             return false;
         };
-        let Some(BlockEntity::Sign(sign)) = self.common.world.block_entities.get(&edit.pos) else {
+        let Some(BlockEntity::Sign(sign)) = lp.common.lv.world.block_entities.get(&edit.pos) else {
             return false;
         };
         HudBatch::text_width(&self.client.gui.atlas, value) <= sign.max_line_width()
     }
     /// Edit the line, then keep the result only when it still fits.
-    pub(in crate::game::client_side) fn sign_change(&mut self, f: impl FnOnce(&mut EditBox)) {
+    pub(in crate::game::client_side) fn sign_change(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        f: impl FnOnce(&mut EditBox),
+    ) {
         let before = self
             .client
             .sign_edit
@@ -285,11 +321,12 @@ impl ClientGame<'_> {
                 edit.edit.highlight = edit.edit.highlight.min(n);
             }
         }
-        self.sign_keep(before);
+        self.sign_keep(lp, before);
     }
     /// Write the box when the line still fits; otherwise put the old text back.
     pub(in crate::game::client_side) fn sign_keep(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         before: Option<(String, usize, usize)>,
     ) {
         let value = self
@@ -298,8 +335,8 @@ impl ClientGame<'_> {
             .as_ref()
             .map(|e| e.edit.value.clone())
             .unwrap_or_default();
-        if self.sign_fits(&value) {
-            self.sign_write();
+        if self.sign_fits(lp, &value) {
+            self.sign_write(lp);
         } else if let (Some(edit), Some((value, cursor, highlight))) =
             (self.client.sign_edit.as_mut(), before)
         {
@@ -313,12 +350,13 @@ impl ClientGame<'_> {
     /// pass the sign's width is refused whole.
     pub(in crate::game::client_side) fn sign_shortcut(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         shortcut: sunrise_client::clipboard::EditShortcut,
     ) {
         if shortcut == sunrise_client::clipboard::EditShortcut::Paste {
             let raw = sunrise_client::clipboard::Clipboard::get(&mut self.client.clipboard.0);
             let text = sunrise_client::clipboard::helper_clipboard_contents(&raw);
-            self.sign_change(|edit| edit.insert_text(&text));
+            self.sign_change(lp, |edit| edit.insert_text(&text));
             return;
         }
         let before = self
@@ -336,28 +374,36 @@ impl ClientGame<'_> {
                 edit.edit.highlight = edit.edit.highlight.min(n);
             }
         }
-        self.sign_keep(before);
+        self.sign_keep(lp, before);
     }
-    pub(in crate::game) fn sign_edit_press_child(&mut self, tag: u64) -> bool {
+    pub(in crate::game) fn sign_edit_press_child(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        tag: u64,
+    ) -> bool {
         if tag != 0 || self.client.sign_edit.is_none() {
             return false;
         }
-        self.play_audio_button_click();
-        self.close_sign_editor();
+        self.play_audio_button_click(lp);
+        self.close_sign_editor(lp);
         true
     }
     /// Done button (`this.width / 2 - 100, this.height / 4 + 144`, 200x20),
     /// or a click on a line (`EditBox.onClick`).
-    pub(in crate::game::client_side) fn sign_edit_click(&mut self, size: [u32; 2]) -> bool {
-        let b = self.interface_batch(size);
-        let (x, y) = done_button(b.width, b.height);
+    pub(in crate::game::client_side) fn sign_edit_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        size: [u32; 2],
+    ) -> bool {
+        let (w, h) = self.gui_frame_for(size).size();
+        let (x, y) = done_button(w, h);
         let (mx, my) = self.client.cursor;
         if mx >= x && mx < x + 200.0 && my >= y && my < y + 20.0 {
-            self.play_audio_button_click();
-            self.close_sign_editor();
+            self.play_audio_button_click(lp);
+            self.close_sign_editor(lp);
             return true;
         }
-        let Some((cx, top, line_height, max_width, lines)) = self.sign_lines(b.width) else {
+        let Some((cx, top, line_height, max_width, lines)) = self.sign_lines(lp, w) else {
             return false;
         };
         let shift = self.has_shift_down();
@@ -369,7 +415,7 @@ impl ClientGame<'_> {
             }
             let current = self.client.sign_edit.as_ref().map(|e| e.line);
             if current != Some(i) {
-                self.sign_move_line((i + 4 - current.unwrap_or(0)) & 3);
+                self.sign_move_line(lp, (i + 4 - current.unwrap_or(0)) & 3);
             }
             let value = self
                 .client
@@ -385,7 +431,7 @@ impl ClientGame<'_> {
                 edit.edit.width = max_width;
                 edit.edit.click(&self.client.gui.atlas, mx, shift, false);
             }
-            self.sign_write();
+            self.sign_write(lp);
             return true;
         }
         false
@@ -393,10 +439,11 @@ impl ClientGame<'_> {
     /// Centre x, the first line's y, the line height, the width limit and the four lines.
     pub(in crate::game::client_side) fn sign_lines(
         &self,
+        lp: &crate::game::ClientTurn,
         width: f32,
     ) -> Option<(f32, f32, f32, f32, Vec<String>)> {
         let edit = self.client.sign_edit.as_ref()?;
-        let BlockEntity::Sign(sign) = self.common.world.block_entities.get(&edit.pos)? else {
+        let BlockEntity::Sign(sign) = lp.common.lv.world.block_entities.get(&edit.pos)? else {
             return None;
         };
         let text = if edit.front { &sign.front } else { &sign.back };
@@ -411,14 +458,18 @@ impl ClientGame<'_> {
             text.lines.to_vec(),
         ))
     }
-    pub(in crate::game::client_side) fn draw_sign_editor(&self, batch: &mut HudBatch) {
+    pub(in crate::game::client_side) fn draw_sign_editor(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let Some(edit) = &self.client.sign_edit else {
             return;
         };
-        let Some(BlockEntity::Sign(sign)) = self.common.world.block_entities.get(&edit.pos) else {
+        let Some(BlockEntity::Sign(sign)) = lp.common.lv.world.block_entities.get(&edit.pos) else {
             return;
         };
-        self.render_transparent_background("sign_editor", batch);
+        self.render_transparent_background(lp, "sign_editor", batch);
         let atlas = &self.client.gui.atlas;
         let (w, h) = (batch.width, batch.height);
         let (key, fallback) = if sign.hanging {
@@ -434,7 +485,7 @@ impl ClientGame<'_> {
         let tw = HudBatch::text_width(atlas, &title);
         batch.text(atlas, &title, (w - tw) / 2.0, 40.0, u32::MAX, true);
         let facts = self.common.res.facts();
-        let block = facts.get(self.common.world.block(edit.pos.0, edit.pos.1, edit.pos.2));
+        let block = facts.get(lp.common.lv.world.block(edit.pos.0, edit.pos.1, edit.pos.2));
         let wood = facts.wood_type(&block.name).unwrap_or("oak");
         let cx = w / 2.0;
         let y = if sign.hanging {
@@ -517,7 +568,7 @@ impl ClientGame<'_> {
             sunrise_client::preedit::report_caret(caret_x, ly, line_height);
         }
         draw_done_button(batch, atlas, self.client.cursor, w, h);
-        self.draw_overlay_mounted_widgets(batch, "sign_editor");
+        self.draw_overlay_mounted_widgets(lp, batch, "sign_editor");
     }
 }
 

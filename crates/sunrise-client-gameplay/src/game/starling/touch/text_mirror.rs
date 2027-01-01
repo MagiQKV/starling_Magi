@@ -234,8 +234,11 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// The game rules' screen whose box takes the keys: World Options' or Create New World's.
-    fn typing_rules(&mut self) -> Option<&mut sunrise_client::game_rules_screen::RulesScreen> {
-        let rules = match self.text_context()? {
+    fn typing_rules(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Option<&mut sunrise_client::game_rules_screen::RulesScreen> {
+        let rules = match self.text_context(lp)? {
             "world" => self.world_rules()?,
             "title" => self.client.title.0.as_mut()?.creation_rules()?,
             _ => return None,
@@ -245,15 +248,15 @@ impl crate::game::ClientGame<'_> {
 
     /// The game rules' box that takes the keys, as the editor mirrors it: the search finds rules,
     /// a number box holds one's value (EditGameRulesScreen); another box starts afresh.
-    fn rules_mirror(&mut self) -> Option<Field> {
-        let (index, edit) = self.typing_rules()?.typed_box()?;
+    fn rules_mirror(&mut self, lp: &mut crate::game::ClientTurn) -> Option<Field> {
+        let (index, edit) = self.typing_rules(lp)?.typed_box()?;
         let flags = if index == 0 { SEARCH } else { DONE };
         Some(edit_box_field(("rules", index), edit, flags))
     }
 
     /// The text field shown now as the editor mirrors it; None where there is none, or one the
     /// editor cannot read.
-    pub(super) fn mirror_field(&mut self) -> Option<Field> {
+    pub(super) fn mirror_field(&mut self, lp: &mut crate::game::ClientTurn) -> Option<Field> {
         let field = |id, text: &str, selection, max, flags| Field {
             id,
             text: text.to_owned(),
@@ -261,7 +264,7 @@ impl crate::game::ClientGame<'_> {
             max,
             flags,
         };
-        Some(match self.text_context()? {
+        Some(match self.text_context(lp)? {
             "chat" => {
                 let screen = self.client.chat_ui.chat_screen.as_ref()?;
                 let input = &screen.input;
@@ -282,7 +285,9 @@ impl crate::game::ClientGame<'_> {
             }
             "sign" => {
                 let edit = self.client.sign_edit.as_ref()?;
-                let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get(&edit.pos) else {
+                let Some(BlockEntity::Sign(sign)) =
+                    lp.common.lv.world.block_entities.get(&edit.pos)
+                else {
                     return None;
                 };
                 let (side, name) = if edit.front {
@@ -317,7 +322,13 @@ impl crate::game::ClientGame<'_> {
                 field(("command", 0), &b.value, selection, b.max_length, DONE)
             }
             // AnvilScreen's name box holds 50.
-            "anvil" => field(("anvil", 0), &self.station.as_ref()?.name, None, 50, DONE),
+            "anvil" => field(
+                ("anvil", 0),
+                &lp.common.pl.station.as_ref()?.name,
+                None,
+                50,
+                DONE,
+            ),
             // A tap on the box puts its cursor under the finger: the editor holds it too.
             "creative" => field(
                 ("creative", 0),
@@ -330,7 +341,7 @@ impl crate::game::ClientGame<'_> {
                 SEARCH,
             ),
             // RecipeBookComponent's search box.
-            "recipe" => edit_box_field(("recipe", 0), self.recipe_search_box()?, SEARCH),
+            "recipe" => edit_box_field(("recipe", 0), self.recipe_search_box(lp)?, SEARCH),
             // The options' searches (languages, settings, packs), Skin Customization's name and
             // a custom button's text.
             "options" => {
@@ -341,7 +352,7 @@ impl crate::game::ClientGame<'_> {
             }
             // World Options' game rules (their search and number boxes), else its LAN port.
             "world" => {
-                if let Some(rules) = self.rules_mirror() {
+                if let Some(rules) = self.rules_mirror(lp) {
                     return Some(rules);
                 }
                 edit_box_field(("port", 0), self.world_options_port()?, DONE)
@@ -350,7 +361,7 @@ impl crate::game::ClientGame<'_> {
             "catalog" => field(("catalog", 0), self.catalog_query(), None, 0, SEARCH),
             "title" => {
                 // Create New World's game rules, which `focused_field` leaves out.
-                if let Some(rules) = self.rules_mirror() {
+                if let Some(rules) = self.rules_mirror(lp) {
                     return Some(rules);
                 }
                 let password = self.client.title.0.as_ref()?.password_focused();
@@ -379,8 +390,14 @@ impl crate::game::ClientGame<'_> {
 
     /// The editor's text and selection on the field shown now, through the field's own typing
     /// (its filters and limits hold).
-    fn mirror_write(&mut self, text: &str, cursor: usize, anchor: usize) {
-        let Some(field) = self.mirror_field() else {
+    fn mirror_write(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        text: &str,
+        cursor: usize,
+        anchor: usize,
+    ) {
+        let Some(field) = self.mirror_field(lp) else {
             return;
         };
         match field.id.0 {
@@ -398,7 +415,7 @@ impl crate::game::ClientGame<'_> {
                 }
             }
             "recipe" => {
-                if let Some(search) = self.recipe_search_box() {
+                if let Some(search) = self.recipe_search_box(lp) {
                     edit_box_set(search, text, cursor, anchor);
                 }
             }
@@ -410,7 +427,7 @@ impl crate::game::ClientGame<'_> {
             ),
             // Through the box's responder: the search filters the rules, a number sets its rule.
             "rules" => {
-                if let Some(rules) = self.typing_rules() {
+                if let Some(rules) = self.typing_rules(lp) {
                     rules.edit(|b| edit_box_set(b, text, cursor, anchor));
                 }
             }
@@ -428,7 +445,7 @@ impl crate::game::ClientGame<'_> {
             _ => {
                 // A field that types at its end: back to where the two texts part, then the
                 // rest typed. The title's fields are named for their screens ("world.name").
-                if self.text_context() == Some("title")
+                if self.text_context(lp) == Some("title")
                     && let Some(t) = self.client.title.0.as_mut()
                     && t.has_caret_field()
                 {
@@ -441,39 +458,39 @@ impl crate::game::ClientGame<'_> {
                     .take_while(|(a, b)| a == b)
                     .count();
                 for _ in same..field.text.chars().count() {
-                    self.mirror_key(KeyCode::Backspace);
+                    self.mirror_key(lp, KeyCode::Backspace);
                 }
                 let rest: String = text.chars().skip(same).collect();
                 if field.flags & MULTILINE != 0 {
                     for (i, line) in rest.split('\n').enumerate() {
                         if i > 0 {
-                            self.mirror_key(KeyCode::Enter);
+                            self.mirror_key(lp, KeyCode::Enter);
                         }
-                        self.mirror_type(line);
+                        self.mirror_type(lp, line);
                     }
                 } else {
                     // A line break pasted here goes with the field's filter, as typed.
-                    self.mirror_type(&rest);
+                    self.mirror_type(lp, &rest);
                 }
             }
         }
     }
 
     /// Text typed into a field that types at its end.
-    fn mirror_type(&mut self, text: &str) {
+    fn mirror_type(&mut self, lp: &mut crate::game::ClientTurn, text: &str) {
         if text.is_empty() {
             return;
         }
         // Sunrise's text inputs answer whether they took the text: a mirrored field always does.
-        match self.text_context() {
+        match self.text_context(lp) {
             Some("sign") => {
-                self.sign_input(None, Some(text));
+                self.sign_input(lp, None, Some(text));
             }
             Some("book") => {
-                let _ = self.book_input(None, Some(text));
+                let _ = self.book_input(lp, None, Some(text));
             }
             Some("anvil") => {
-                self.station_text(Some(text), false);
+                self.station_text(lp, Some(text), false);
             }
             Some("creative") => {
                 self.creative_search_edit(Some(text));
@@ -489,27 +506,27 @@ impl crate::game::ClientGame<'_> {
 
     /// A key on the field shown now, as the keyboard's would be: Enter, Backspace, the history's
     /// arrows.
-    fn mirror_key(&mut self, key: KeyCode) {
-        match self.text_context() {
+    fn mirror_key(&mut self, lp: &mut crate::game::ClientTurn, key: KeyCode) {
+        match self.text_context(lp) {
             Some("chat") => {
-                let _ = self.chat_key_code(key, None);
+                let _ = self.chat_key_code(lp, key, None);
             }
             Some("sign") => {
-                self.sign_input(Some(key), None);
+                self.sign_input(lp, Some(key), None);
             }
             Some("book") => {
-                let _ = self.book_input(Some(key), None);
+                let _ = self.book_input(lp, Some(key), None);
             }
             Some("command") => match key {
                 KeyCode::Enter | KeyCode::NumpadEnter => {
-                    self.command_block_done();
+                    self.command_block_done(lp);
                 }
                 _ => {
-                    let _ = self.command_block_key_code(key, None, None);
+                    let _ = self.command_block_key_code(lp, key, None, None);
                 }
             },
             Some("anvil") if key == KeyCode::Backspace => {
-                self.station_text(None, true);
+                self.station_text(lp, None, true);
             }
             Some("creative") if key == KeyCode::Backspace => {
                 self.creative_search_backspace(false);
@@ -528,7 +545,7 @@ impl crate::game::ClientGame<'_> {
                     KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Tab | KeyCode::Backspace
                 );
                 if keyed {
-                    let _ = self.options_key(key, None);
+                    let _ = self.options_key(lp, key, None);
                 }
             }
             #[cfg(target_os = "android")]
@@ -563,7 +580,7 @@ impl crate::game::ClientGame<'_> {
                     _ => false,
                 };
                 if keyed {
-                    let _ = self.dialog_key(key, None);
+                    let _ = self.dialog_key(lp, key, None);
                 }
             }
             _ => {}
@@ -572,21 +589,28 @@ impl crate::game::ClientGame<'_> {
 
     /// The keyboard's action key: the field's Enter. Where Enter leaves the field as it was (a
     /// search, a name), the keyboard goes away, as after Done in any app.
-    fn mirror_action(&mut self) {
-        let before = self.mirror_field();
-        self.mirror_key(KeyCode::Enter);
-        if before.is_some() && self.mirror_field() == before {
+    fn mirror_action(&mut self, lp: &mut crate::game::ClientTurn) {
+        let before = self.mirror_field(lp);
+        self.mirror_key(lp, KeyCode::Enter);
+        if before.is_some() && self.mirror_field(lp) == before {
             self.client.touch.wanted = false;
         }
     }
 
     /// An edit from the editor: set on the field when it is the field the edit was made on.
-    fn mirror_edit(&mut self, text: &str, cursor: usize, anchor: usize, generation: i32) {
-        let field = self.mirror_field().map(|f| f.id);
+    fn mirror_edit(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        text: &str,
+        cursor: usize,
+        anchor: usize,
+        generation: i32,
+    ) {
+        let field = self.mirror_field(lp).map(|f| f.id);
         if !self.client.touch.mirror.takes(generation, field) {
             return;
         }
-        self.mirror_write(text, cursor, anchor);
+        self.mirror_write(lp, text, cursor, anchor);
         self.client
             .touch
             .mirror
@@ -597,7 +621,11 @@ impl crate::game::ClientGame<'_> {
     /// decided: what the editor did applied in order, then the editor shown, told the field's
     /// own changes or put away; or NativeActivity's keyboard for a field it cannot read.
     #[cfg(target_os = "android")]
-    pub(in crate::game) fn android_keyboard(&mut self, keyboard: bool) {
+    pub(in crate::game) fn android_keyboard(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        keyboard: bool,
+    ) {
         for event in crate::android::take_mirror_events() {
             match event {
                 crate::android::MirrorEvent::Edit {
@@ -605,9 +633,9 @@ impl crate::game::ClientGame<'_> {
                     cursor,
                     anchor,
                     generation,
-                } => self.mirror_edit(&text, cursor, anchor, generation),
+                } => self.mirror_edit(lp, &text, cursor, anchor, generation),
                 _ if self.client.touch.mirror.shown.is_none() => {}
-                crate::android::MirrorEvent::Action => self.mirror_action(),
+                crate::android::MirrorEvent::Action => self.mirror_action(lp),
                 // Back closes the keyboard, not the page under the catalog.
                 crate::android::MirrorEvent::Key(111) if self.catalog_typing() => {
                     self.client.touch.wanted = false;
@@ -617,14 +645,18 @@ impl crate::game::ClientGame<'_> {
                 }
                 crate::android::MirrorEvent::Key(code) => {
                     if let Some(key) = android_key(code) {
-                        self.mirror_key(key);
+                        self.mirror_key(lp, key);
                     }
                 }
             }
         }
-        let field = if keyboard { self.mirror_field() } else { None };
+        let field = if keyboard {
+            self.mirror_field(lp)
+        } else {
+            None
+        };
         // A field the editor cannot read (not one that just went, with the line sent).
-        let unread = keyboard && field.is_none() && self.text_context().is_some();
+        let unread = keyboard && field.is_none() && self.text_context(lp).is_some();
         let requested = std::mem::take(&mut self.client.touch.keyboard_request);
         let push = self
             .client

@@ -7,11 +7,11 @@ use super::*;
 
 impl crate::game::ClientGame<'_> {
     /// Starling: Enter, as Done: the command block set, the screen closed.
-    pub(in crate::game) fn command_block_done(&mut self) {
+    pub(in crate::game) fn command_block_done(&mut self, lp: &mut crate::game::ClientTurn) {
         if let Some(s) = self.client.command_block_screen.0.take() {
-            self.set_command_block(&s);
+            self.set_command_block(lp, &s);
         }
-        self.close_command_block();
+        self.close_command_block(lp);
     }
     /// Starling: the command box, for the on-screen keyboard's editor (touch/text_mirror.rs).
     pub(in crate::game) fn command_box(

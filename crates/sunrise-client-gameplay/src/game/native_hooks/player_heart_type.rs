@@ -5,8 +5,9 @@ impl crate::game::ClientGame<'_> {
     /// vanilla's pick, and a mod may set another.
     pub(in crate::game) fn native_player_heart_type(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         kind: &mut mod_api::client::hud_layout::HeartKind,
     ) {
-        self.fire_player_heart_type(kind);
+        self.fire_player_heart_type(lp, kind);
     }
 }

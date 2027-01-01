@@ -1,8 +1,17 @@
 //! Scoped access to the compound mods keep on a server player (NeoForge's
 //! `Entity.getPersistentData`).
+use crate::game::server_side::player_resolve::PlayerHome;
 use mod_api::{Compound, JavaString, PlayerPersistentDataError, PlayerRef, Tag};
 use sunrise_core::nbt::{Limits, clone_tag};
-use sunrise_gameplay_common::game::native_server::PlayerRead;
+use sunrise_sim::lan::PlayerProgress as _;
+
+/// Whether the record's saved data is in the turn's boxes: the actor's, or a leased console's.
+fn in_turn(home: PlayerHome) -> bool {
+    matches!(
+        home,
+        PlayerHome::Actor | PlayerHome::Console { leased: true }
+    )
+}
 
 /// The key NeoForge writes the mods' compound under in the player file.
 const PERSISTENT_DATA: &str = "NeoForgeData";
@@ -70,13 +79,25 @@ pub(in crate::game) fn persistent_data_compound(saved: Option<&Tag>) -> Option<&
 impl crate::game::ServerGame<'_> {
     /// The mods' compound on a player: the acting player's saved data is the level's for their
     /// turn, another's is their record's.
-    pub(in crate::game) fn player_persistent_data(&self, player: PlayerRef) -> Option<&Compound> {
+    pub(in crate::game) fn player_persistent_data<'a>(
+        &'a self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        player: PlayerRef,
+    ) -> Option<&'a Compound> {
         if !self.common.is_logical_server() {
             return None;
         }
-        let saved = match self.player_handle_read(player)? {
-            PlayerRead::Acting { .. } => self.common.level.player_extra.as_ref(),
-            PlayerRead::Guest(g) => g.saved.as_ref(),
+        let record = self.player_handle_key(lp, player)?;
+        let target = self.resolve_player(lp, record).ok()?;
+        let saved = if in_turn(target.home) {
+            lp.pl.data.persistent.as_ref()
+        } else {
+            self.server
+                .players
+                .progress_view(record)?
+                .data
+                .persistent
+                .as_ref()
         };
         persistent_data_compound(saved)
     }
@@ -86,6 +107,7 @@ impl crate::game::ServerGame<'_> {
     /// Only the submitted value needs to be copied.
     pub(in crate::game) fn player_set_persistent_data_key(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         key: &JavaString,
         value: Option<&Tag>,
@@ -93,11 +115,12 @@ impl crate::game::ServerGame<'_> {
         if !self.common.is_logical_server() {
             return Err(PlayerPersistentDataError::Client);
         }
-        let target = match self.player_handle_read(player) {
-            Some(PlayerRead::Acting { .. }) => None,
-            Some(PlayerRead::Guest(g)) => Some(g.conn),
-            None => return Err(PlayerPersistentDataError::Stale),
-        };
+        let record = self
+            .player_handle_key(lp, player)
+            .ok_or(PlayerPersistentDataError::Stale)?;
+        let target = self
+            .resolve_player(lp, record)
+            .map_err(|_| PlayerPersistentDataError::Stale)?;
         if let Some(value) = value {
             if key.modified_utf8_len() > usize::from(u16::MAX) {
                 return Err(PlayerPersistentDataError::InvalidNbt);
@@ -137,54 +160,59 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         };
-        match target {
-            None => {
-                if value.is_none() && !has_key(self.common.level.player_extra.as_ref()) {
-                    return Ok(());
-                }
-                self.journal_player_extra(player.uuid());
-                edit(&mut self.common.level.player_extra);
-                Ok(())
+        if in_turn(target.home) {
+            if value.is_none() && !has_key(lp.pl.data.persistent.as_ref()) {
+                return Ok(());
             }
-            Some(conn) => {
-                let Some(index) = self
-                    .server
-                    .lan
-                    .as_ref()
-                    .and_then(|host| host.hub.guests.connection_index(conn))
-                else {
-                    return Err(PlayerPersistentDataError::Stale);
-                };
-                if value.is_none()
-                    && !has_key(
-                        self.server.lan.as_ref().expect("resolved guest").hub.guests[index]
-                            .saved
-                            .as_ref(),
-                    )
-                {
-                    return Ok(());
-                }
-                self.journal_parked_player_extra(index);
-                self.server
-                    .lan
-                    .as_mut()
-                    .expect("resolved guest")
-                    .hub
-                    .guests
-                    .update_connection(conn, |g| edit(&mut g.saved))
-                    .ok_or(PlayerPersistentDataError::Stale)
+            self.journal_player_extra(lp, player.uuid());
+            edit(&mut lp.pl.data.persistent);
+            return Ok(());
+        }
+        if value.is_none() {
+            let progress = self
+                .server
+                .players
+                .progress_view(record)
+                .ok_or(PlayerPersistentDataError::Stale)?;
+            if !has_key(progress.data.persistent.as_ref()) {
+                return Ok(());
             }
         }
+        let row = self.server.lan.as_ref().and_then(|host| {
+            let guest = self.player_key_row(record)?;
+            host.hub.guests.connection_index(guest.conn)
+        });
+        match row {
+            Some(index) => self.journal_parked_player_extra(index),
+            None => self.journal_player_extra(lp, player.uuid()),
+        }
+        let mut players = crate::game::server_side::players::ServerPlayers::new(
+            &mut self.server.players,
+            &mut lp.common.pl,
+            &mut lp.pl,
+        );
+        let progress = players
+            .progress_parts(record)
+            .ok_or(PlayerPersistentDataError::Stale)?;
+        edit(&mut progress.data.persistent);
+        Ok(())
     }
 
     /// `PlayerList.respawn` after a death and after a first exit from the End: of the saved
     /// compound only `PlayerPersisted` goes to the new player (NeoForge's
     /// `PlayerEvent.Clone` keeps that sub-compound). Called before the respawn's clone event.
     pub(in crate::game::server_side) fn keep_only_player_persisted(&mut self, conn: u32) {
-        if let Some(host) = self.server.lan.as_mut() {
-            host.hub
-                .guests
-                .update_connection(conn, |g| keep_player_persisted(&mut g.saved));
+        let Some(key) = self
+            .server
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .map(|g| g.player)
+        else {
+            return;
+        };
+        if let Some(record) = self.server.players.get_mut(key) {
+            keep_player_persisted(&mut record.server.data.persistent);
         }
     }
 }
@@ -261,6 +289,6 @@ mod tests {
             root.get(&PERSISTENT_DATA.into()).is_none(),
             "nothing kept, no key"
         );
-        assert_eq!(root.get(&"Other".into()), Some(&Tag::Int(1)));
+        assert_eq!(root.get_str("Other"), Some(&Tag::Int(1)));
     }
 }

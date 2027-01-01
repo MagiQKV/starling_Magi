@@ -76,6 +76,13 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.commit }}
+      # Mods linking the game's client need udev and ALSA headers on both runner pools (as machine-sample.yml).
+      - name: Check Dyna dependencies (install fallback without root)
+        if: needs.route.outputs.self_hosted == 'true'
+        run: bash tools/ci/dyna_ci_deps.sh
+      - name: Install the runner image's packages
+        if: needs.route.outputs.self_hosted != 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $(grep -v '^#' tools/ci/runner-packages.txt)
       # cargo-sunrise-mod is built with the Rust it was built for: tools/ci/rust-version, read at compile time.
       # It becomes the default toolchain and RUSTUP_TOOLCHAIN stays unset: the tool picks its own for a mod.
       - name: The pinned Rust (tools/ci/rust-version)
@@ -164,10 +171,80 @@ jobs:
       # names is verified when fetched). The mod pages run `new` with no --sunrise.
       - name: This run's SDK is the Nightly of the SDK folder
         if: inputs.own_sdk
+        env:
+          SDK_SOURCE: ${{ steps.sdk.outputs.source }}
         run: |
+          set -euo pipefail
           commit=$(git rev-parse HEAD)
-          mkdir -p "$QS_SCRATCH/sdk-base/nightly"
-          cp "$QS_SCRATCH/sdk-base/sdk-$commit/sdk.json" "$QS_SCRATCH/sdk-base/nightly/sdk.json"
+          game=$(python3 -c 'import pathlib, re, sys; m = re.search("^pub const VERSION_ID: [^=]+= \"([^\"]+)\";$", pathlib.Path("crates/sunrise-core/src/version.rs").read_text(encoding="utf-8"), re.M); v = m.group(1) if m else ""; sys.exit("::error::missing or invalid VERSION_ID in crates/sunrise-core/src/version.rs") if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?", v, re.ASCII) else print(v)')
+          sdk_dir="$QS_SCRATCH/sdk-base/sdk-$commit"
+          if [[ "$game" == "26.3" ]]; then
+            mkdir -p "$QS_SCRATCH/sdk-base/nightly"
+            cp "$sdk_dir/sdk.json" "$QS_SCRATCH/sdk-base/nightly/sdk.json"
+          else
+            if [[ "$SDK_SOURCE" == "published" ]]; then
+              key_args=()
+              while IFS= read -r line || [[ -n "$line" ]]; do
+                line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                [[ -z "$line" || "$line" == \#* ]] && continue
+                key_args+=(--key "$line")
+              done < crates/sunrise-release-sign/release-keys.txt
+              if [[ ${#key_args[@]} -eq 0 ]]; then
+                echo "::error::crates/sunrise-release-sign/release-keys.txt lists no release keys"
+                exit 1
+              fi
+              only_args=()
+              shopt -s nullglob
+              for f in "$sdk_dir"/*; do
+                [ -f "$f" ] || continue
+                name=$(basename "$f")
+                [[ "$name" == SHA256SUMS* ]] && continue
+                only_args+=(--only "$name")
+              done
+              shopt -u nullglob
+              if [[ ${#only_args[@]} -eq 0 || ! -f "$sdk_dir/sdk.json" ]]; then
+                echo "::error::published SDK download in $sdk_dir is incomplete"
+                exit 1
+              fi
+              python3 tools/ci/nightly.py verify-sums --tag "sdk-$commit" "${key_args[@]}" "${only_args[@]}" "$sdk_dir"
+            fi
+            rm -f "$sdk_dir"/SHA256SUMS*
+            key_dir="$QS_SCRATCH/ephemeral-key"
+            trap 'rm -rf "$key_dir"' EXIT
+            (umask 077 && mkdir -p "$key_dir")
+            key_der="$key_dir/ephemeral.der"
+            openssl genpkey -algorithm ed25519 -outform DER -out "$key_der"
+            pub_b64=$(openssl pkey -in "$key_der" -inform DER -pubout -outform DER | tail -c 32 | base64 | tr -d '\r\n')
+            sign_dir() {
+              local tag=$1 also=$2 dir=$3
+              shift 3
+              local names=() f
+              for f in "$@"; do names+=("$(basename "$f")"); done
+              rm -f "$dir/SHA256SUMS" "$dir/SHA256SUMS.sig" "$dir/SHA256SUMS.v2.sig"
+              (cd "$dir" && sha256sum -- "${names[@]}") > "$dir/SHA256SUMS"
+              { printf 'horizon release %s\n' "$tag"; cat "$dir/SHA256SUMS"; } > "$key_dir/msg"
+              openssl pkeyutl -sign -rawin -inkey "$key_der" -keyform DER -in "$key_dir/msg" -out "$key_dir/sig"
+              base64 < "$key_dir/sig" | tr -d '\r\n' > "$dir/SHA256SUMS.sig"
+              printf '\n' >> "$dir/SHA256SUMS.sig"
+              if [[ -n "$also" ]]; then
+                { printf 'horizon release %s\n' "$also"; cat "$dir/SHA256SUMS"; } > "$key_dir/msg.v2"
+                openssl pkeyutl -sign -rawin -inkey "$key_der" -keyform DER -in "$key_dir/msg.v2" -out "$key_dir/sig.v2"
+                base64 < "$key_dir/sig.v2" | tr -d '\r\n' > "$dir/SHA256SUMS.v2.sig"
+                printf '\n' >> "$dir/SHA256SUMS.v2.sig"
+              fi
+              rm -f "$key_dir/msg" "$key_dir/msg.v2" "$key_dir/sig" "$key_dir/sig.v2"
+            }
+            sign_dir "sdk-$commit" "" "$sdk_dir" "$sdk_dir"/*
+            today=$(date -u +%Y-%m-%d)
+            build_id="nightly-$game-$today-${commit:0:7}"
+            nightly_dir="$QS_SCRATCH/sdk-base/nightly-$game"
+            mkdir -p "$nightly_dir"
+            cp "$sdk_dir/sdk.json" "$nightly_dir/sdk.json"
+            python3 tools/release_file.py write --channel nightly --date "$today" --commit "$commit" --build "$build_id" "$nightly_dir/sunrise-release.json"
+            sign_dir "nightly-$game" "$build_id" "$nightly_dir" "$nightly_dir/sdk.json" "$nightly_dir/sunrise-release.json"
+            rm -rf "$key_dir"
+            echo "SUNRISE_SDK_TRUSTED_KEY=$pub_b64" >> "$GITHUB_ENV"
+          fi
           echo "SUNRISE_SDK_BASE=$QS_SCRATCH/sdk-base" >> "$GITHUB_ENV"
       # Build-error tests that build a starter mod: against this run's SDK, the one this commit's tool reads.
       - name: The tool's build-error tests on this run's SDK
@@ -251,6 +328,11 @@ jobs:
         run: >-
           cargo test --locked -p cargo-sunrise-mod --test m2m_load_conditions --
           --ignored --exact two_separately_built_mods_gate_all_data_loaders_with_load_conditions
+      - name: A mod built for the running game line runs and another line's package of it is refused
+        if: inputs.own_sdk
+        run: >-
+          cargo test --locked -p cargo-sunrise-mod --test cross_line_proof --
+          --ignored --exact a_mod_built_for_the_running_line_runs_and_its_package_for_another_line_is_refused
       - name: Installed native rows bend and route a client model
         if: inputs.own_sdk
         run: >-

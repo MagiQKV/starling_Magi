@@ -255,8 +255,8 @@ struct Chat {
     history: Vec<(String, String)>,
     /// A request is in flight.
     pending: bool,
-    /// The file the next request carries (a picked image or text file).
-    attachment: Option<Attachment>,
+    /// The files the next request carries (picked images or text files), in the order picked.
+    attachment: Vec<Attachment>,
 }
 
 static CHAT: OnceLock<Mutex<Chat>> = OnceLock::new();
@@ -270,7 +270,7 @@ fn chat() -> &'static Mutex<Chat> {
             receiver,
             history: Vec::new(),
             pending: false,
-            attachment: None,
+            attachment: Vec::new(),
         })
     })
 }
@@ -574,8 +574,9 @@ pub(super) fn write_thinking(on: bool) -> std::io::Result<()> {
 }
 
 /// Takes the picked file the next request carries.
-pub(super) fn take_attachment() -> Option<Attachment> {
-    chat().lock().unwrap().attachment.take()
+/// Takes every attached file, leaving none for later requests.
+pub(super) fn take_attachments() -> Vec<Attachment> {
+    std::mem::take(&mut chat().lock().unwrap().attachment)
 }
 
 /// Cuts `text` to `limit` characters, saying so.
@@ -592,31 +593,40 @@ pub(super) fn clip(text: &str, limit: usize) -> String {
     out
 }
 
-/// The content of a message that carries the picked file: an image as OpenAI's image_url block
-/// (inline base64), a text file as text under the message.
-fn message_content(attachment: &Attachment, text: &str) -> serde_json::Value {
-    if attachment.image {
-        serde_json::json!([
-            { "type": "text", "text": text },
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": format!(
-                        "data:{};base64,{}",
-                        mime_of(&attachment.name).unwrap_or("image/png"),
-                        base64(&attachment.data)
-                    )
-                }
-            }
-        ])
-    } else {
-        let body = String::from_utf8_lossy(&attachment.data);
-        serde_json::json!(format!(
-            "{text}\n\n附件 {} 的内容：\n{}",
-            attachment.name,
-            clip(&body, 20_000)
-        ))
+/// The content of a message that carries the picked files: text files append their text under the
+/// message, each image becomes an OpenAI image_url block (inline base64).
+fn message_content(attachments: &[Attachment], text: &str) -> serde_json::Value {
+    let mut text = text.to_string();
+    let mut images: Vec<&Attachment> = Vec::new();
+    for attachment in attachments {
+        if attachment.image {
+            images.push(attachment);
+        } else {
+            let body = String::from_utf8_lossy(&attachment.data);
+            text.push_str(&format!(
+                "\n\n附件 {} 的内容：\n{}",
+                attachment.name,
+                clip(&body, 20_000)
+            ));
+        }
     }
+    if images.is_empty() {
+        return serde_json::json!(text);
+    }
+    let mut content = vec![serde_json::json!({ "type": "text", "text": text })];
+    for image in images {
+        content.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!(
+                    "data:{};base64,{}",
+                    mime_of(&image.name).unwrap_or("image/png"),
+                    base64(&image.data)
+                )
+            }
+        }));
+    }
+    serde_json::Value::Array(content)
 }
 
 /// The request body: the system prompt, then the conversation.
@@ -624,7 +634,7 @@ fn body(
     config: &Config,
     messages: &[(String, String)],
     max_tokens: u32,
-    attachment: Option<&Attachment>,
+    attachments: &[Attachment],
     context: Option<&str>,
 ) -> serde_json::Value {
     let system = match context {
@@ -634,11 +644,13 @@ fn body(
     let mut chat = vec![serde_json::json!({ "role": "system", "content": system })];
     let last = messages.len().saturating_sub(1);
     for (i, (role, content)) in messages.iter().enumerate() {
-        let value = match attachment {
-            Some(a) if i == last && role == "user" => {
-                serde_json::json!({ "role": role, "content": message_content(a, content) })
-            }
-            _ => serde_json::json!({ "role": role, "content": content }),
+        let value = if i == last && role == "user" && !attachments.is_empty() {
+            serde_json::json!({
+                "role": role,
+                "content": message_content(attachments, content)
+            })
+        } else {
+            serde_json::json!({ "role": role, "content": content })
         };
         chat.push(value);
     }
@@ -740,7 +752,7 @@ pub(super) fn request(
     config: &Config,
     messages: &[(String, String)],
     max_tokens: u32,
-    attachment: Option<&Attachment>,
+    attachments: &[Attachment],
     context: Option<&str>,
 ) -> Result<String, String> {
     let url = format!(
@@ -751,7 +763,7 @@ pub(super) fn request(
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(360))
         .build();
-    let mut payload = body(config, messages, max_tokens, attachment, context);
+    let mut payload = body(config, messages, max_tokens, attachments, context);
     let mut relax_left = 2;
     // A relay may close a connection (an idle read timeout while the model thinks) or answer
     // 5xx under load: the same call is tried again, twice, before the error is the player's.
@@ -841,7 +853,7 @@ pub(super) fn request(
 fn spawn_request(
     config: Config,
     messages: Vec<(String, String)>,
-    attachment: Option<Attachment>,
+    attachments: Vec<Attachment>,
     context: Option<String>,
     sender: Sender<Reply>,
 ) {
@@ -853,7 +865,7 @@ fn spawn_request(
                 &config,
                 &messages,
                 384_000,
-                attachment.as_ref(),
+                &attachments,
                 context.as_deref(),
             ) {
                 Ok(answer) => Reply {
@@ -1092,14 +1104,14 @@ impl crate::game::ClientGame<'_> {
             "/baseurl [地址] — 查看或设置当前接口地址（如 https://api.openai.com/v1）",
             "/model [名字] — 查看或设置当前接口的模型",
             "/think [true|false] — 仅 DeepSeek 接口的思考模式开关",
-            "/file — 选一个文件（图片/文本），附给下一次 /ai 或 /build；/file clear 清除",
+            "/file — 选文件（图片/文本，可多选、可多次追加），附给下一次 /ai 或 /build；/file clear 清除",
             "/build <描述> — 让模型规划并建造（需要作弊/OP）",
             "/tick [1~10] — 查询或设置施工时两条命令间的 tick 数",
             "/batch [1~128] — 每 tick 发几条建造命令（默认 1，/bitch 也行）",
-            "/pixelart [宽] [高] — 把图片砌成 16 色混凝土像素墙（别名 /px）",
-            "/pixelartmodel [宽] [高] — 让模型逐格挑任意方块（别名 /pxm）",
-            "/scan [半径 下 上] — 查看周围方块扫描（高度图 + 方块种类；不受开关影响）",
-            "/autoscan [on|off|半径 下 上] — /build 是否附带周围扫描（默认关；改参数不自动打开）",
+            "/pixelart [宽] [高] — 把图片砌成 16 色混凝土像素墙（别名 /px；宽 1~128，高 1~256，不写高按比例）",
+            "/pixelartmodel [宽] [高] — 让模型逐格挑任意方块（别名 /pxm；宽 1~64，高 1~256）",
+            "/scan [半径 下 上] — 查看周围方块扫描（高度图 + 方块种类；半径 1~128，下 0~32，上 0~64）",
+            "/autoscan [on|off|半径 下 上] — /build 是否附带周围扫描（默认关；改参数不自动打开；半径 1~128，下 0~32，上 0~64）",
             "/build 会记住最近 3 次施工，也参考最近的 /ai 对话；换世界时清空",
             "/ai 保留最近 20 条对话（10 轮），重启后清空",
             "/help — 这个列表",
@@ -1367,16 +1379,11 @@ impl crate::game::ClientGame<'_> {
             self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
             return;
         }
-        let Some(attachment) = take_attachment() else {
+        let Some(attachment) = take_attachments().into_iter().rev().find(|a| a.image) else {
             let text = "先用 /file 选一张图片，再 /pxm 32";
             self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
             return;
         };
-        if !attachment.image {
-            let text = "附加的不是图片：先用 /file 选一张图片";
-            self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
-            return;
-        }
         let mut numbers = arg.split_whitespace().filter_map(|s| s.parse::<u32>().ok());
         let width = numbers.next().unwrap_or(32).clamp(1, 64);
         let height_wanted = numbers.next().map(|h| h.clamp(1, 256));
@@ -1452,7 +1459,7 @@ impl crate::game::ClientGame<'_> {
                         &config,
                         &messages,
                         384_000,
-                        Some(&attachment),
+                        std::slice::from_ref(&attachment),
                         None,
                     ) {
                         Ok(reply) => reply,
@@ -1545,16 +1552,11 @@ impl crate::game::ClientGame<'_> {
             self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
             return;
         }
-        let Some(attachment) = take_attachment() else {
+        let Some(attachment) = take_attachments().into_iter().rev().find(|a| a.image) else {
             let text = "先用 /file 选一张图片，再 /pixelart 32";
             self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
             return;
         };
-        if !attachment.image {
-            let text = "附加的不是图片：先用 /file 选一张图片";
-            self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
-            return;
-        }
         let mut numbers = arg.split_whitespace().filter_map(|s| s.parse::<u32>().ok());
         let width = numbers.next().unwrap_or(32).clamp(1, 128);
         let height_wanted = numbers.next().map(|h| h.clamp(1, 256));
@@ -1681,9 +1683,13 @@ impl crate::game::ClientGame<'_> {
     /// `/file`: the system's picker for the next request; `/file clear` drops what is attached.
     fn deepseek_file(&mut self, arg: &str) {
         if arg == "clear" {
-            let had = take_attachment().is_some();
-            let text = if had { "已清除附件" } else { "没有附件" };
-            self.deepseek_say(Self::deepseek_line("[AI] ", text, YELLOW));
+            let had = take_attachments().len();
+            let text = if had > 0 {
+                format!("已清除 {had} 个附件")
+            } else {
+                "没有附件".to_string()
+            };
+            self.deepseek_say(Self::deepseek_line("[AI] ", &text, YELLOW));
             return;
         }
         if !arg.is_empty() {
@@ -1692,7 +1698,7 @@ impl crate::game::ClientGame<'_> {
             return;
         }
         if sunrise_client::platform::pick_file_for_deepseek() {
-            let text = "请在文件管理器里选一个文件（图片或文本）";
+            let text = "请在文件管理器里选文件（图片或文本，可多选）";
             self.deepseek_say(Self::deepseek_line("[AI] ", text, GRAY));
         } else {
             let text = "这台设备打不开文件选择器";
@@ -1760,14 +1766,14 @@ impl crate::game::ClientGame<'_> {
             ));
             return;
         }
-        let attachment = take_attachment();
+        let attachments = take_attachments();
         let context = super::deepseek_build::past_summary();
         let context = if context.is_empty() {
             None
         } else {
             Some(context)
         };
-        spawn_request(config, messages, attachment, context, sender);
+        spawn_request(config, messages, attachments, context, sender);
     }
 
     /// A file the picker left in `private/deepseek-attach`: read it as the next request's
@@ -1808,15 +1814,18 @@ impl crate::game::ClientGame<'_> {
                 continue;
             }
             let kb = data.len().div_ceil(1024);
-            {
+            let count = {
                 let mut chat = chat().lock().unwrap();
-                chat.attachment = Some(Attachment {
+                chat.attachment.push(Attachment {
                     name: name.clone(),
                     image,
                     data,
                 });
-            }
-            let text = format!("已附加：{name}（{kb} KB）——接着发送 /ai 或 /build");
+                chat.attachment.len()
+            };
+            let text = format!(
+                "已附加：{name}（{kb} KB），现在共 {count} 个——接着发送 /ai 或 /build"
+            );
             self.deepseek_say(Self::deepseek_line("[AI] ", &text, YELLOW));
         }
     }

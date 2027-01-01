@@ -26,6 +26,8 @@ mod input_trace {
     pub enum InputOrigin { User, Agent }
 }
 use input_trace::InputOrigin;
+mod game { pub struct ClientTurn; }
+use game::ClientTurn;
 fn glfw_button(button: i32) -> i32 { button }
 fn glfw_modifiers(modifiers: u32) -> u32 { modifiers }
 struct ClientState { physical_buttons: HashSet<i32>, modifiers: u32, container_owned_up: bool, physical_presses: u64, synthetic_input: std::cell::Cell<bool> }
@@ -38,12 +40,12 @@ impl Game {
         assert!(!self.client.physical_buttons.contains(&button));
         self.calls.push("up"); false
     }
-    fn native_mouse_button_pre(&mut self, button: i32, pressed: bool, modifiers: u32, canceled: &mut bool) {
+    fn native_mouse_button_pre(&mut self, _: &mut ClientTurn, button: i32, pressed: bool, modifiers: u32, canceled: &mut bool) {
         assert_eq!((button, modifiers), (2, 5));
         assert_eq!(self.client.physical_buttons.contains(&button), pressed);
         self.calls.push("pre"); *canceled = self.cancel;
     }
-    fn native_mouse_button_post(&mut self, button: i32, pressed: bool, modifiers: u32) {
+    fn native_mouse_button_post(&mut self, _: &mut ClientTurn, button: i32, pressed: bool, modifiers: u32) {
         assert_eq!((button, modifiers), (2, 5));
         assert_eq!(self.client.physical_buttons.contains(&button), pressed);
         self.calls.push("post");
@@ -54,9 +56,9 @@ impl Game {
         self.calls.push("mappings");
     }
     fn millis(&self) -> u64 { 100 }
-    fn settle_title_mode(&mut self) { self.calls.push("settle"); }
-    fn notify_window_resize(&mut self) {}
-    fn handle_window_event_inner_as(&mut self, _: (), _: WindowEvent, cursor_sample: Option<PointerSample>,
+    fn settle_title_mode(&mut self, _: &mut ClientTurn) { self.calls.push("settle"); }
+    fn notify_window_resize(&mut self, _: &mut ClientTurn) {}
+    fn handle_window_event_inner_as(&mut self, _: &mut ClientTurn, _: (), _: WindowEvent, cursor_sample: Option<PointerSample>,
                                     press_millis: Option<u64>, _: InputOrigin) -> bool {
         assert!(cursor_sample.is_none());
         self.press_millis = press_millis;
@@ -65,7 +67,7 @@ impl Game {
         self.calls.push("finish");
         true
     }
-    fn dispatch(&mut self, event: WindowEvent, origin: InputOrigin) {
+    fn dispatch(&mut self, lp: &mut ClientTurn, event: WindowEvent, origin: InputOrigin) {
         let event_loop = ();
         let cursor_sample = None;
 DISPATCH
@@ -83,7 +85,7 @@ fn dispatch_order_and_bookkeeping() {
                 client: ClientState { physical_buttons: HashSet::from([2]), modifiers: 5,
                     container_owned_up: false, physical_presses: 0, synthetic_input: std::cell::Cell::new(false) },
                 synthetic, cancel, early, calls: vec![], press_millis: None };
-            game.dispatch(WindowEvent::MouseInput { state, button: 2 }, origin);
+            game.dispatch(&mut ClientTurn, WindowEvent::MouseInput { state, button: 2 }, origin);
             let pressed = state == ElementState::Pressed;
             if !pressed && !synthetic {
                 expected.insert(0, "up");
@@ -100,7 +102,7 @@ fn dispatch_order_and_bookkeeping() {
         client: ClientState { physical_buttons: HashSet::new(), modifiers: 5,
             container_owned_up: false, physical_presses: 0, synthetic_input: std::cell::Cell::new(false) },
         synthetic: false, cancel: true, early: false, calls: vec![], press_millis: None };
-    game.dispatch(WindowEvent::Other, InputOrigin::User);
+    game.dispatch(&mut ClientTurn, WindowEvent::Other, InputOrigin::User);
     assert_eq!(game.calls, ["handle", "finish"]);
 }
 """.replace("DISPATCH", dispatch)

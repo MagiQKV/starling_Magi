@@ -6,8 +6,8 @@
 //! Vanilla compares block states by identity (`CrudeIncrementalIntIdentityHashBiMap`
 //! and an identity set): states are instances here, numbered in one space with the
 //! instances of the `BlockStateData` table.
-use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 
 use super::block_state_data::{self as bsd, State};
 use super::dynamic::{as_bool, as_byte_buffer, as_int, as_str, ceillog2, key, set};
@@ -22,13 +22,13 @@ struct Consts {
     snowy_podzol: u32,
     snowy_grass: u32,
     snowy_mycelium: u32,
-    upper: HashMap<&'static str, u32>,
-    flower_pot: HashMap<String, u32>,
-    skull: HashMap<String, u32>,
-    door: HashMap<String, u32>,
-    note_block: HashMap<String, u32>,
-    bed: HashMap<String, u32>,
-    banner: HashMap<String, u32>,
+    upper: FxHashMap<&'static str, u32>, // LOOKUP
+    flower_pot: FxHashMap<String, u32>,  // LOOKUP
+    skull: FxHashMap<String, u32>,       // LOOKUP
+    door: FxHashMap<String, u32>,        // LOOKUP
+    note_block: FxHashMap<String, u32>,  // LOOKUP
+    bed: FxHashMap<String, u32>,         // LOOKUP
+    banner: FxHashMap<String, u32>,      // LOOKUP
 }
 
 const DYE_COLORS: [&str; 16] = [
@@ -63,7 +63,7 @@ fn consts(data: &bsd::Data) -> &'static Consts {
         let snowy_podzol = add("minecraft:podzol", &[("snowy", "true")]);
         let snowy_grass = add("minecraft:grass_block", &[("snowy", "true")]);
         let snowy_mycelium = add("minecraft:mycelium", &[("snowy", "true")]);
-        let mut upper = HashMap::new();
+        let mut upper = FxHashMap::default(); // LOOKUP
         for name in [
             "minecraft:sunflower",
             "minecraft:lilac",
@@ -74,7 +74,7 @@ fn consts(data: &bsd::Data) -> &'static Consts {
         ] {
             upper.insert(name, add(name, &[("half", "upper")]));
         }
-        let mut flower_pot = HashMap::new();
+        let mut flower_pot = FxHashMap::default(); // LOOKUP
         let pots: [(&str, &str); 22] = [
             ("minecraft:air0", "minecraft:flower_pot"),
             ("minecraft:red_flower0", "minecraft:potted_poppy"),
@@ -105,7 +105,7 @@ fn consts(data: &bsd::Data) -> &'static Consts {
         for (k, name) in pots {
             flower_pot.insert(k.to_owned(), add(name, &[]));
         }
-        let mut skull = HashMap::new();
+        let mut skull = FxHashMap::default(); // LOOKUP
         for (i, name, ty) in [
             (0, "skeleton", "skull"),
             (1, "wither_skeleton", "skull"),
@@ -133,7 +133,7 @@ fn consts(data: &bsd::Data) -> &'static Consts {
                 );
             }
         }
-        let mut door = HashMap::new();
+        let mut door = FxHashMap::default(); // LOOKUP
         for ty in [
             "oak_door",
             "iron_door",
@@ -145,6 +145,7 @@ fn consts(data: &bsd::Data) -> &'static Consts {
         ] {
             let id = format!("minecraft:{ty}");
             for facing in ["east", "north", "south", "west"] {
+                // ORDER-FREE: literal array, not the upper map
                 for half in ["lower", "upper"] {
                     for hinge in ["left", "right"] {
                         for open in ["false", "true"] {
@@ -168,7 +169,7 @@ fn consts(data: &bsd::Data) -> &'static Consts {
                 }
             }
         }
-        let mut note_block = HashMap::new();
+        let mut note_block = FxHashMap::default(); // LOOKUP
         for i in 0..26 {
             for powered in ["true", "false"] {
                 note_block.insert(
@@ -180,7 +181,7 @@ fn consts(data: &bsd::Data) -> &'static Consts {
                 );
             }
         }
-        let mut bed = HashMap::new();
+        let mut bed = FxHashMap::default(); // LOOKUP
         for (id, color) in DYE_COLORS.iter().enumerate() {
             if *color == "red" {
                 continue;
@@ -209,7 +210,7 @@ fn consts(data: &bsd::Data) -> &'static Consts {
                 );
             }
         }
-        let mut banner = HashMap::new();
+        let mut banner = FxHashMap::default(); // LOOKUP
         for (id, color) in DYE_COLORS.iter().enumerate() {
             if *color == "white" {
                 continue;
@@ -313,10 +314,10 @@ struct Section {
     has_data: bool,
     /// The `listTag`: instances in the order they were first seen.
     list: Vec<u32>,
-    seen: HashSet<u32>,
+    seen: FxHashSet<u32>, // LOOKUP
     /// `palette`: instance by palette id.
     palette: Vec<u32>,
-    palette_ids: HashMap<u32, i32>,
+    palette_ids: FxHashMap<u32, i32>, // LOOKUP
     to_fix: Vec<(usize, Vec<usize>)>,
     update: Vec<i32>,
     buffer: Vec<i32>,
@@ -331,9 +332,9 @@ impl Section {
             y,
             has_data,
             list: Vec::new(),
-            seen: HashSet::new(),
+            seen: FxHashSet::default(),
             palette: Vec::new(),
-            palette_ids: HashMap::new(),
+            palette_ids: FxHashMap::default(),
             to_fix: Vec::new(),
             update: Vec::new(),
             buffer: vec![0; 4096],

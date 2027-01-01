@@ -128,7 +128,7 @@ struct Cached {
 #[derive(Default)]
 pub struct RandomTickSections {
     /// Where each chunk's entry is in `entries`.
-    keys: FxHashMap<(i32, i32), usize>,
+    keys: FxHashMap<(i32, i32), usize>, // LOOKUP
     /// The per-chunk answers, in the order `keys` hands them out. An index
     /// stays valid while the chunk is loaded, so the next call for the same
     /// chunk skips the map.
@@ -285,6 +285,7 @@ impl RandomTickSections {
         behaviours: &Behaviours,
     ) {
         let mut todo: Vec<((i32, i32), usize, Arc<Chunk>)> = Vec::new();
+        // ORDER-FREE: caller's slice, each key's mask built from its own chunk
         for &key in keys {
             let Some(chunk) = chunk_of(key) else {
                 continue;
@@ -361,7 +362,7 @@ impl RandomTickSections {
         &'a mut self,
         key: (i32, i32),
         chunk: &Arc<Chunk>,
-        random: &mut impl FnMut(u32) -> bool,
+        ticks: &mut impl FnMut(u32) -> bool,
     ) -> &'a mut Cached {
         let cached = self.cached(key);
         if cached.chunk.as_ptr() != Arc::as_ptr(chunk) {
@@ -384,7 +385,7 @@ impl RandomTickSections {
                 cached.masks[i] = None;
                 cached.warm.remove(i);
                 cached.built.remove(i);
-                if section.blocks.has(&mut *random) {
+                if section.blocks.has(&mut *ticks) {
                     cached.sections.mask.insert(i);
                 } else {
                     cached.sections.mask.remove(i);
@@ -634,14 +635,14 @@ mod tick_parity {
     use std::{cell::RefCell, path::PathBuf};
     use sunrise_core::{
         position::{BlockPos, ChunkPos},
-        random::{LegacyRandom, RandomSource},
+        random::{LegacyRandom, LevelRandom, RandomSource},
     };
     use sunrise_world::level::{LevelAccess, LevelEvent, Ticks, data};
 
     #[derive(Clone)]
     struct Level {
         chunks: FxHashMap<(i32, i32), Arc<Chunk>>,
-        random: LegacyRandom,
+        random: LevelRandom,
         reads: RefCell<Vec<BlockPos>>,
         events: Vec<LevelEvent>,
         time: i64,
@@ -682,7 +683,7 @@ mod tick_parity {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             self.chunks.contains_key(&(pos.x >> 4, pos.z >> 4))
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             &mut self.random
         }
         fn game_time(&self) -> i64 {
@@ -731,7 +732,7 @@ mod tick_parity {
             ]
             .into_iter()
             .collect(),
-            random: LegacyRandom::new(42),
+            random: LevelRandom::for_level(LegacyRandom::new(42)),
             reads: RefCell::default(),
             events: Vec::new(),
             time: 0,
@@ -998,6 +999,7 @@ mod tick_parity {
                 friction: 0.6,
                 explosion_resistance: 1.0,
                 item: text("test:state"),
+                class_bits: Default::default(),
                 pick_item: text("test:state"),
                 sounds: BlockSoundType {
                     identity: BlockSoundTypeIdentity::Other,

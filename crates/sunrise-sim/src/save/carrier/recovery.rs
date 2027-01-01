@@ -402,7 +402,7 @@ fn edit_block_entities(
             "chunk root is not a compound".into(),
         ));
     };
-    let mut entities = match map.get(&"block_entities".into()) {
+    let mut entities = match map.get_str("block_entities") {
         Some(Tag::List(list)) => list.clone(),
         _ => Vec::new(),
     };
@@ -432,7 +432,7 @@ fn edit_block_entities(
         }
     }
     if entities.is_empty() {
-        map.remove(&"block_entities".into());
+        map.remove_str("block_entities");
     } else {
         map.insert("block_entities".into(), Tag::List(entities));
     }

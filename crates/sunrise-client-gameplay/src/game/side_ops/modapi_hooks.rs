@@ -7,9 +7,16 @@ impl SideOps for crate::game::client_side::ClientState {
         self.remote.is_some()
     }
 
-    fn side_fire_pending_block_entity_loads(game: &mut Self::Game<'_>) {
+    fn side_use_prediction(&self) -> Option<UsePrediction> {
+        self.remote.as_ref()?.use_prediction
+    }
+
+    fn side_fire_pending_block_entity_loads(
+        lp: &mut crate::game::ClientTurn,
+        game: &mut Self::Game<'_>,
+    ) {
         {
-            game.client_fire_pending_block_entity_loads();
+            game.client_fire_pending_block_entity_loads(lp);
         }
     }
     fn side_creative_holders(game: &Self::Game<'_>) -> Option<Holders> {
@@ -40,38 +47,73 @@ impl SideOps for crate::game::client_side::ClientState {
         game.sync_native_setting_ui_row(owner, spec, value);
     }
 
-    fn side_ask_swim_eligibility(game: &Self::Game<'_>, check: SwimmingCheck) -> Option<bool> {
-        game.client_ask_swim_eligibility(check)
+    fn side_ask_swim_eligibility(
+        lp: &crate::game::ClientTurn,
+        game: &Self::Game<'_>,
+        check: SwimmingCheck,
+    ) -> Option<bool> {
+        game.client_ask_swim_eligibility(lp, check)
     }
-    fn side_acting_id(game: &mut Self::Game<'_>) -> u128 {
-        game.client_acting_id()
+    fn side_acting_id(lp: &mut crate::game::ClientTurn, game: &mut Self::Game<'_>) -> u128 {
+        game.client_acting_id(lp)
     }
-    fn side_clicker(game: &mut Self::Game<'_>) -> (u128, i32) {
-        game.client_clicker()
+    fn side_player_capture(
+        lp: &mut crate::game::ClientTurn,
+        game: &mut Self::Game<'_>,
+        uuid: u128,
+    ) -> Option<PlayerCapture> {
+        if uuid != game.client_acting_id(lp) {
+            return None;
+        }
+        let guard = lp.common.pl.player.current_guard()?;
+        Some(PlayerCapture {
+            player: PlayerKey::CONSOLE,
+            body: BodyGuard::Console(sunrise_sim::lan::player_record::PlayerBody {
+                key: PlayerKey::CONSOLE,
+                guard,
+            }),
+            level: LevelKey::of(&lp.common.lv),
+            eye: game.common.eye_position(&lp.common)?,
+        })
     }
-    fn side_acting_or_local_player(game: &Self::Game<'_>) -> Option<PlayerRef> {
+    fn side_clicker(lp: &mut crate::game::ClientTurn, game: &mut Self::Game<'_>) -> (u128, i32) {
+        game.client_clicker(lp)
+    }
+    fn side_acting_or_local_player(
+        lp: &crate::game::ClientTurn,
+        game: &Self::Game<'_>,
+    ) -> Option<PlayerRef> {
         game.client_acting_or_local_player()
     }
-    fn side_chunks_loaded(game: &mut Self::Game<'_>) {
+    fn side_chunks_loaded(lp: &mut crate::game::ClientTurn, game: &mut Self::Game<'_>) {
         {
-            game.client_chunks_loaded();
+            game.client_chunks_loaded(lp);
         }
     }
-    fn side_chunks_unloaded(game: &mut Self::Game<'_>, unloaded: &[Arc<Chunk>]) {
+    fn side_chunks_unloaded(
+        lp: &mut crate::game::ClientTurn,
+        game: &mut Self::Game<'_>,
+        unloaded: &[Arc<Chunk>],
+    ) {
         {
             game.client_chunks_unloaded(unloaded);
         }
     }
-    fn side_apply_after_use_components(game: &mut Self::Game<'_>, stack: &ItemStack) {
+    fn side_apply_after_use_components(
+        lp: &mut crate::game::ClientTurn,
+        game: &mut Self::Game<'_>,
+        stack: &ItemStack,
+    ) {
         {
-            game.client_apply_after_use_components(stack);
+            game.client_apply_after_use_components(lp, stack);
         }
     }
 }
 use mod_api::PlayerRef;
 use mod_api::SwimmingCheck;
 use std::sync::Arc;
-use sunrise_gameplay_common::game::side_ops::modapi_hooks::SideOps;
+use sunrise_gameplay_common::game::side_ops::modapi_hooks::{SideOps, UsePrediction};
+use sunrise_gameplay_common::game::transactions::{BodyGuard, LevelKey, PlayerCapture, PlayerKey};
 use sunrise_items::creative_catalog::Catalog;
 use sunrise_items::creative_catalog::Holders;
 use sunrise_items::creative_catalog::TabContents;

@@ -40,32 +40,34 @@ pub(crate) mod client_information_updated_tests {
             vec![ModEntry::new("info", Box::new(Listen(heard.clone())))].into();
         mod_platform::testing::with_mods(mods, || {
             sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
-                let host = game.server.lan.as_mut().unwrap();
-                let (uuid, name) = host
-                    .hub
-                    .update_guest(12, |g| {
-                        g.info.view_distance = 12;
-                        g.info.main_hand = 0;
-                        (g.uuid, g.name.clone())
-                    })
-                    .unwrap();
-                game.announce_login(uuid, &name);
-                // Vanilla's `ClientInformation.createDefault()`.
-                let defaults = ClientInfo {
-                    language: "en_us".into(),
-                    view_distance: 2,
-                    chat_visibility: ChatVisibility::Full,
-                    chat_colors: true,
-                    model_customisation: 0,
-                    main_hand: MainHand::Right,
-                    text_filtering: false,
-                    allows_listing: false,
-                    particle_status: ParticleStatus::All,
-                };
-                assert_eq!(
-                    *heard.lock().unwrap(),
-                    [Some((defaults, 12, MainHand::Left)), None]
-                );
+                game.with_turn(|game, lp| {
+                    let host = game.server.lan.as_mut().unwrap();
+                    let (uuid, name) = host
+                        .hub
+                        .update_guest(12, |g| {
+                            g.info.view_distance = 12;
+                            g.info.main_hand = 0;
+                            (g.uuid, g.name.clone())
+                        })
+                        .unwrap();
+                    game.announce_login(lp, uuid, &name);
+                    // Vanilla's `ClientInformation.createDefault()`.
+                    let defaults = ClientInfo {
+                        language: "en_us".into(),
+                        view_distance: 2,
+                        chat_visibility: ChatVisibility::Full,
+                        chat_colors: true,
+                        model_customisation: 0,
+                        main_hand: MainHand::Right,
+                        text_filtering: false,
+                        allows_listing: false,
+                        particle_status: ParticleStatus::All,
+                    };
+                    assert_eq!(
+                        *heard.lock().unwrap(),
+                        [Some((defaults, 12, MainHand::Left)), None]
+                    );
+                });
             });
         });
     }

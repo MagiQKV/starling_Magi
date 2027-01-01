@@ -4,6 +4,7 @@ use sunrise_items::items::ItemStack as EngineStack;
 impl crate::game::ServerGame<'_> {
     pub(in crate::game) fn api_grindstone_place(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         entity: i32,
         pos: [i32; 3],
@@ -26,10 +27,10 @@ impl crate::game::ServerGame<'_> {
         };
         let tx_depth = self.common.transactions.len();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.native_grindstone_place(player, entity, pos, &inputs, &mut edits, cancel);
+            self.native_grindstone_place(lp, player, entity, pos, &inputs, &mut edits, cancel);
         }))
         .is_err();
-        self.abort_abandoned_transactions(tx_depth);
+        self.abort_abandoned_transactions(lp, tx_depth);
         if panicked {
             log::error!("grindstone_place: listener panicked at {pos:?}");
             *cancel = false;
@@ -52,6 +53,7 @@ impl crate::game::ServerGame<'_> {
     }
     pub(in crate::game) fn api_grindstone_take(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         entity: i32,
         pos: [i32; 3],
@@ -63,9 +65,13 @@ impl crate::game::ServerGame<'_> {
         let initial_xp = if take.xp >= 0 {
             take.xp
         } else {
-            let amount = take.vanilla_amount(&self.menu_env());
-            self.journal_level_random();
-            sunrise_sim::stations::grindstone_xp_roll(amount, &mut self.common.world.random) as i32
+            let amount = take.vanilla_amount(&self.menu_env(
+                lp,
+                &sunrise_gameplay_common::game::SideGame::at_ref(&*self, lp),
+            ));
+            self.journal_level_random(lp);
+            sunrise_sim::stations::grindstone_xp_roll(amount, lp.common.lv.world.random.get_mut())
+                as i32
         };
         let Ok([top, bottom]) = [take.top.as_ref(), take.bottom.as_ref()].try_into_api() else {
             return sunrise_sim::menu::GrindstoneTakeEdits::initial(initial_xp);
@@ -81,10 +87,10 @@ impl crate::game::ServerGame<'_> {
         };
         let tx_depth = self.common.transactions.len();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.native_grindstone_take(player, entity, pos, &inputs, &mut edits, cancel);
+            self.native_grindstone_take(lp, player, entity, pos, &inputs, &mut edits, cancel);
         }))
         .is_err();
-        self.abort_abandoned_transactions(tx_depth);
+        self.abort_abandoned_transactions(lp, tx_depth);
         if panicked {
             log::error!("grindstone_take: listener panicked at {pos:?}");
             *cancel = false;

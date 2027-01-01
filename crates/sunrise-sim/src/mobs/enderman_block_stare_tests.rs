@@ -4,9 +4,10 @@
 //! `onSyncedDataUpdated`) and `targetChangeTime` (`setTarget`).
 use super::*;
 use crate::mobs::world::{with_built_test_world, with_test_world};
+use crate::store::synced::types::SlotBlockState;
 use std::sync::Arc;
 use sunrise_core::random::LegacyRandom;
-use sunrise_world::registry::{BlockRegistry, BlockStateId};
+use sunrise_world::registry::BlockRegistry;
 
 /// The vanilla enderman type, from the extracted data.
 fn enderman_kind() -> Option<Arc<crate::mobs::MobType>> {
@@ -20,24 +21,29 @@ fn enderman_kind() -> Option<Arc<crate::mobs::MobType>> {
 /// Runs `goal.tick` with the first mob seed whose three draws pick `cube`,
 /// as `pick` maps them; the events it raised and the mob after.
 fn tick_at(
-    m: &mut Mob,
+    m: &mut crate::mobs::TestMob,
     w: &MobWorld,
     cube: [i32; 3],
-    pick: impl Fn(&Mob, [f64; 3]) -> [i32; 3],
+    pick: impl Fn(Vec3, [f64; 3]) -> [i32; 3],
     goal: &mut dyn Goal,
 ) -> Vec<MobEvent> {
     let seed = (0..100_000)
         .find(|&seed| {
             let mut r = LegacyRandom::new(seed);
-            pick(m, [r.next_double(), r.next_double(), r.next_double()]) == cube
+            pick(
+                m.base.position(),
+                [r.next_double(), r.next_double(), r.next_double()],
+            ) == cube
         })
         .expect("a seed picks the cube");
     m.random = LegacyRandom::new(seed);
     let mut events = Vec::new();
     let mut lr = crate::health::TestLevel::new(0);
     goal.tick(
-        m,
+        &mut m.mob,
         &mut Cx {
+            base: &mut m.base,
+            synced: &mut m.synced,
             w,
             level: &mut lr.level(),
             events: &mut events,
@@ -53,23 +59,41 @@ fn tick_at(
 fn the_enderman_itself_never_blocks_a_placement() {
     let Some(kind) = enderman_kind() else { return };
     let at = Vec3::new(0.5, 0.0, 0.5);
-    let mut m = Mob::new(1, kind.clone(), at, 0.0);
-    m.extra.carried = Some(BlockStateId(1));
-    let other = Mob::new(2, kind, at, 0.0);
+    let mut m = crate::mobs::TestMob::new(1, kind.clone(), at, 0.0);
+    m.synced
+        .species_mut()
+        .unwrap()
+        .set_carried(Some(SlotBlockState(1)));
+    let other = crate::mobs::TestMob::new(2, kind, at, 0.0);
     // EndermanLeaveBlockGoal.tick: x - 1 + 2d, y + 2d, z - 1 + 2d.
-    let pick = |m: &Mob, d: [f64; 3]| {
+    let pick = |p: Vec3, d: [f64; 3]| {
         [
-            (m.core.position.x - 1.0 + d[0] * 2.0).floor() as i32,
-            (m.core.position.y + d[1] * 2.0).floor() as i32,
-            (m.core.position.z - 1.0 + d[2] * 2.0).floor() as i32,
+            (p.x - 1.0 + d[0] * 2.0).floor() as i32,
+            (p.y + d[1] * 2.0).floor() as i32,
+            (p.z - 1.0 + d[2] * 2.0).floor() as i32,
         ]
     };
     for (others, blocked) in [
-        (vec![m.seen(None, &crate::items::Items::empty())], false),
+        (
+            vec![m.seen(
+                &crate::mobs::EmptyRides,
+                None,
+                &crate::items::Items::empty(),
+            )],
+            false,
+        ),
         (
             vec![
-                m.seen(None, &crate::items::Items::empty()),
-                other.seen(None, &crate::items::Items::empty()),
+                m.seen(
+                    &crate::mobs::EmptyRides,
+                    None,
+                    &crate::items::Items::empty(),
+                ),
+                other.seen(
+                    &crate::mobs::EmptyRides,
+                    None,
+                    &crate::items::Items::empty(),
+                ),
             ],
             true,
         ),
@@ -100,11 +124,11 @@ fn the_enderman_itself_never_blocks_a_placement() {
 fn take_block_reach_stops_at_outline_shapes() {
     let Some(kind) = enderman_kind() else { return };
     // EndermanTakeBlockGoal.tick: x - 2 + 4d, y + 3d, z - 2 + 4d.
-    let pick = |m: &Mob, d: [f64; 3]| {
+    let pick = |p: Vec3, d: [f64; 3]| {
         [
-            (m.core.position.x - 2.0 + d[0] * 4.0).floor() as i32,
-            (m.core.position.y + d[1] * 3.0).floor() as i32,
-            (m.core.position.z - 2.0 + d[2] * 4.0).floor() as i32,
+            (p.x - 2.0 + d[0] * 4.0).floor() as i32,
+            (p.y + d[1] * 3.0).floor() as i32,
+            (p.z - 2.0 + d[2] * 4.0).floor() as i32,
         ]
     };
     // (enderman column, pumpkin, block between, taken). Mth.getSeed(1, 0, 0)
@@ -147,9 +171,17 @@ fn take_block_reach_stops_at_outline_shapes() {
         assert!(
             with_built_test_world(&[], build, |w, _| {
                 let at = Vec3::new(f64::from(column[0]) + 0.5, 0.0, f64::from(column[1]) + 0.5);
-                let mut m = Mob::new(1, kind.clone(), at, 0.0);
+                let mut m = crate::mobs::TestMob::new(1, kind.clone(), at, 0.0);
                 tick_at(&mut m, w, pumpkin, pick, &mut TakeBlock);
-                assert_eq!(m.extra.carried.is_some(), taken, "{between:?}");
+                assert_eq!(
+                    m.synced
+                        .species()
+                        .and_then(|s| s.carried())
+                        .flatten()
+                        .is_some(),
+                    taken,
+                    "{between:?}"
+                );
             }),
             "vanilla data is missing"
         );
@@ -158,21 +190,23 @@ fn take_block_reach_stops_at_outline_shapes() {
 
 /// Plays one `setTarget` the way the goals do, then the AI step's end.
 fn step(
-    m: &mut Mob,
+    m: &mut crate::mobs::TestMob,
     w: &MobWorld,
     age: u32,
     change: impl FnOnce(&mut Mob, &mut Cx),
 ) -> Vec<MobEvent> {
-    m.age = age;
+    m.base.tick_count = age;
     let mut events = Vec::new();
     let mut lr = crate::health::TestLevel::new(0);
     let mut cx = Cx {
+        base: &mut m.base,
+        synced: &mut m.synced,
         w,
         level: &mut lr.level(),
         events: &mut events,
     };
-    change(m, &mut cx);
-    custom_server_ai_step(m, &mut cx);
+    change(&mut m.mob, &mut cx);
+    custom_server_ai_step(&mut m.mob, &mut cx);
     // The normal AI boundary drains setter side effects before the game
     // delivers LocalSound through its unshared playback path.
     events.append(&mut m.outbox);
@@ -217,7 +251,7 @@ fn the_stare_sound_is_throttled_silenced_and_at_the_eyes() {
             let mut w = w.clone();
             w.player = Some(crate::mobs::world::test_player(Vec3::new(0.5, 10.0, 30.5)));
             let w = &w;
-            let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 10.0, 0.5), 0.0);
+            let mut m = crate::mobs::TestMob::new(1, kind.clone(), Vec3::new(0.5, 10.0, 0.5), 0.0);
             let sounds = step(&mut m, w, 100, stare_anger);
             let [MobEvent::LocalSound("entity.enderman.stare", at, volume, pitch)] =
                 sounds.as_slice()
@@ -238,16 +272,16 @@ fn the_stare_sound_is_throttled_silenced_and_at_the_eyes() {
                 "within 400 ticks"
             );
 
-            let mut hit = Mob::new(2, kind.clone(), Vec3::ZERO, 0.0);
+            let mut hit = crate::mobs::TestMob::new(2, kind.clone(), Vec3::ZERO, 0.0);
             let sounds = step(&mut hit, w, 100, |m, _| m.ai.target = Some(Who::Player));
             assert!(sounds.is_empty(), "no stare");
             assert!(step(&mut hit, w, 150, calm).is_empty(), "no stare");
 
-            let mut silent = Mob::new(3, kind.clone(), Vec3::ZERO, 0.0);
-            silent.silent = true;
+            let mut silent = crate::mobs::TestMob::new(3, kind.clone(), Vec3::ZERO, 0.0);
+            silent.synced.set_silent(true);
             assert!(step(&mut silent, w, 100, stare_anger).is_empty(), "Silent");
             step(&mut silent, w, 150, calm);
-            silent.silent = false;
+            silent.synced.set_silent(false);
             assert!(
                 step(&mut silent, w, 200, stare_anger).is_empty(),
                 "the silent one stamped it"
@@ -268,10 +302,10 @@ fn every_target_stamps_the_target_change_time() {
     let Some(kind) = enderman_kind() else { return };
     assert!(
         with_test_world(&[], |w, _| {
-            let mut hit = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+            let mut hit = crate::mobs::TestMob::new(1, kind.clone(), Vec3::ZERO, 0.0);
             step(&mut hit, w, 300, |m, _| m.ai.target = Some(Who::Mob(7)));
             assert_eq!(hit.extra.counter, 300);
-            let mut stared = Mob::new(2, kind.clone(), Vec3::ZERO, 0.0);
+            let mut stared = crate::mobs::TestMob::new(2, kind.clone(), Vec3::ZERO, 0.0);
             step(&mut stared, w, 290, |m, cx| look().start(m, cx));
             assert_eq!(stared.extra.counter, 0, "a stare alone sets no target");
             step(&mut stared, w, 300, |m, _| m.ai.target = Some(Who::Player));

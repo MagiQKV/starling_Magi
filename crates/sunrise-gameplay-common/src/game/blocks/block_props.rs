@@ -1,5 +1,6 @@
 //! Pure common block-state, bed, respawn-anchor, and portal-eligibility helpers.
 
+use crate::game::side_ops::player::PlayerSideGameExt as _;
 use sunrise_core::geometry::{Vec3, VoxelShape};
 use sunrise_items::items::ItemStack;
 use sunrise_sim::{
@@ -68,8 +69,13 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// `RespawnAnchorBlock.useItemOn`'s test: `held` is glowstone and the anchor can be charged.
-    pub fn anchor_takes(&self, pos: [i32; 3], held: Option<&ItemStack>) -> bool {
-        let state = self.world.block(pos[0], pos[1], pos[2]);
+    pub fn anchor_takes(
+        &self,
+        lp: &crate::game::CommonTurn,
+        pos: [i32; 3],
+        held: Option<&ItemStack>,
+    ) -> bool {
+        let state = lp.lv.world.block(pos[0], pos[1], pos[2]);
         held.is_some_and(|s| &*s.item == "minecraft:glowstone")
             && self.is_anchor(state)
             && self.anchor_charges(state) < 4
@@ -81,10 +87,11 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// [`can_use_portal_of`](Self::can_use_portal_of) for the player of this game.
-    pub fn player_can_use_portal(&self) -> bool {
-        self.player
+    pub fn player_can_use_portal(&self, lp: &crate::game::CommonTurn, riding: bool) -> bool {
+        lp.pl
+            .player
             .as_ref()
-            .is_some_and(|p| self.can_use_portal_of(p, self.riding.is_some(), p.sleeping))
+            .is_some_and(|p| self.can_use_portal_of(p, riding, p.sleeping))
     }
 }
 
@@ -102,8 +109,8 @@ pub trait BlockPropsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     /// `LivingEntity.startSleeping`'s height: the top of the shape the player lies on.
-    fn sleep_height(&self, head: [i32; 3]) -> Option<f64> {
-        let state = self.world.block(head[0], head[1], head[2]);
+    fn sleep_height(&self, lp: &crate::game::Turn<Self::TurnSide>, head: [i32; 3]) -> Option<f64> {
+        let state = lp.common.lv.world.block(head[0], head[1], head[2]);
         if !self.is_bed(state) {
             return None;
         }
@@ -111,7 +118,7 @@ pub trait BlockPropsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let part = self.bed_part(state);
         let step = self.bed_forward(state);
         let foot_at = [head[0] - step[0], head[1], head[2] - step[2]];
-        let foot_state = self.world.block(foot_at[0], foot_at[1], foot_at[2]);
+        let foot_state = lp.common.lv.world.block(foot_at[0], foot_at[1], foot_at[2]);
         let foot_name = &self.res.facts().get(foot_state).name;
         let foot_part = self.bed_part(foot_state);
         let on = slept_on(name, part, Some((foot_name, foot_part)))?;
@@ -121,9 +128,10 @@ pub trait BlockPropsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         };
         shape_top(
             self.outline_boxes_iter(
-                &self.world,
-                self.world.block(at[0], at[1], at[2]),
-                crate::game::Side::shulkers(self.side_state()),
+                lp,
+                &lp.common.lv.world,
+                lp.common.lv.world.block(at[0], at[1], at[2]),
+                crate::game::Side::shulkers(self.side_state(), lp),
                 at,
                 true,
             ),
@@ -132,8 +140,12 @@ pub trait BlockPropsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     /// Where the sleeper lies (`setPosToBed`), when the bed gives it a shape.
-    fn sleeping_position(&self, head: [i32; 3]) -> Option<Vec3> {
-        self.sleep_height(head)
+    fn sleeping_position(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        head: [i32; 3],
+    ) -> Option<Vec3> {
+        self.sleep_height(lp, head)
             .map(|height| pos_to_bed(head, height))
     }
 }
@@ -152,11 +164,16 @@ pub trait BlockPropsGameExt2<'__sg>: crate::game::SideGame<'__sg> {
     /// `canUsePortal(false)` of a mob: what the mob itself decides
     /// (`mobs::mob_can_use_portal`), riding nothing, not asleep, and not
     /// carrying the players this side does.
-    fn mob_portal_eligible(&self, m: &sunrise_sim::mobs::Mob) -> bool {
+    fn mob_portal_eligible(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        m: sunrise_sim::mobs::MobRead<'_>,
+    ) -> bool {
+        let id = m.base.id.get();
         sunrise_sim::mobs::mob_can_use_portal(m)
-            && m.extra.mount.is_none()
-            && self.riding != Some(m.core.id)
-            && (!self.guest_rides(m.core.id) || self.carries_riders())
+            && self.side_entity_vehicle(lp, id).is_none()
+            && self.side_player_vehicle(lp) != Some(id)
+            && (!self.guest_rides(lp, id) || self.carries_riders())
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> BlockPropsGameExt2<'__sg> for G {}
@@ -164,8 +181,8 @@ impl<'__sg, G: crate::game::SideGame<'__sg>> BlockPropsGameExt2<'__sg> for G {}
 impl crate::game::CommonGame<'_> {
     /// The level in place (`minecraft:overworld`), for a hook that isn't told
     /// which it runs in.
-    pub fn dimension(&self) -> &'static str {
-        self.dim.id()
+    pub fn dimension(&self, lp: &crate::game::CommonTurn) -> &'static str {
+        lp.lv.dim().id()
     }
 }
 
@@ -185,6 +202,8 @@ impl crate::game::CommonGame<'_> {
 }
 
 use crate::game::side_ops::lan::LanSideGameExt as _;
+
+use crate::game::side_ops::mobs_rest::MobsRestSideGameExt as _;
 
 use crate::game::tables::WorldTablesExt as _;
 

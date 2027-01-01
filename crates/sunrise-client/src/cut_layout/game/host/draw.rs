@@ -526,25 +526,33 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn scaled_text_is_the_text_scaled_about_its_corner() {
         sunrise_client_gameplay::game::native_entity_refs::tests::with_client_game(|game| {
-            let at = [10.0, 20.0];
-            let mut plain = crate::hud::HudBatch::scratch([320, 240]);
-            GameDrawContext::new(game, &mut plain).text("Jump", at, 0xFFFF_FFFF, true);
-            let mut scaled = crate::hud::HudBatch::scratch([320, 240]);
-            GameDrawContext::new(game, &mut scaled).text_scaled("Jump", at, 0.5, 0xFFFF_FFFF, true);
-            assert!(!plain.vertices.is_empty(), "the text draws glyphs");
-            assert_eq!(plain.vertices.len(), scaled.vertices.len());
-            for (p, s) in plain.vertices.iter().zip(&scaled.vertices) {
-                let half = [
-                    at[0] + (p.pos[0] - at[0]) * 0.5,
-                    at[1] + (p.pos[1] - at[1]) * 0.5,
-                ];
-                assert_eq!(s.pos, half, "every corner halfway to `at`");
-                assert_eq!(
-                    (s.uv, s.color),
-                    (p.uv, p.color),
-                    "the same glyphs and colours"
+            game.with_here(|game, lp| {
+                let at = [10.0, 20.0];
+                let mut plain = crate::hud::HudBatch::scratch([320, 240]);
+                GameDrawContext::new(lp, game, &mut plain).text("Jump", at, 0xFFFF_FFFF, true);
+                let mut scaled = crate::hud::HudBatch::scratch([320, 240]);
+                GameDrawContext::new(lp, game, &mut scaled).text_scaled(
+                    "Jump",
+                    at,
+                    0.5,
+                    0xFFFF_FFFF,
+                    true,
                 );
-            }
+                assert!(!plain.vertices.is_empty(), "the text draws glyphs");
+                assert_eq!(plain.vertices.len(), scaled.vertices.len());
+                for (p, s) in plain.vertices.iter().zip(&scaled.vertices) {
+                    let half = [
+                        at[0] + (p.pos[0] - at[0]) * 0.5,
+                        at[1] + (p.pos[1] - at[1]) * 0.5,
+                    ];
+                    assert_eq!(s.pos, half, "every corner halfway to `at`");
+                    assert_eq!(
+                        (s.uv, s.color),
+                        (p.uv, p.color),
+                        "the same glyphs and colours"
+                    );
+                }
+            })
         });
     }
 
@@ -632,22 +640,25 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn local_tooltip_draws_deep_text_but_refuses_unrepresentable_metadata() {
         sunrise_client_gameplay::game::native_entity_refs::tests::with_client_game(|game| {
-            let mut deep = mod_api::Text::literal("Tooltip");
-            for _ in 0..mod_api::text::MAX_TEXT_DEPTH {
-                deep = mod_api::Text::literal("").append(deep);
-            }
-            let mut invalid = mod_api::Text::literal("Unrepresentable");
-            invalid.metadata = Tag::compound([("test:nonfinite", Tag::Double(f64::NAN.to_bits()))]);
+            game.with_here(|game, lp| {
+                let mut deep = mod_api::Text::literal("Tooltip");
+                for _ in 0..mod_api::text::MAX_TEXT_DEPTH {
+                    deep = mod_api::Text::literal("").append(deep);
+                }
+                let mut invalid = mod_api::Text::literal("Unrepresentable");
+                invalid.metadata =
+                    Tag::compound([("test:nonfinite", Tag::Double(f64::NAN.to_bits()))]);
 
-            let mut batch = crate::hud::HudBatch::scratch([400, 200]);
-            let mut draw = GameDrawContext::new(game, &mut batch);
-            assert_eq!(
-                draw.gui_tooltip(&[deep.clone(), invalid], [16.0, 16.0]),
-                Err(TextFormError::NonFinite)
-            );
-            assert!(draw.surface.vertices.is_empty());
-            draw.gui_tooltip(&[deep], [16.0, 16.0]).unwrap();
-            assert!(!draw.surface.vertices.is_empty());
+                let mut batch = crate::hud::HudBatch::scratch([400, 200]);
+                let mut draw = GameDrawContext::new(lp, game, &mut batch);
+                assert_eq!(
+                    draw.gui_tooltip(&[deep.clone(), invalid], [16.0, 16.0]),
+                    Err(TextFormError::NonFinite)
+                );
+                assert!(draw.surface.vertices.is_empty());
+                draw.gui_tooltip(&[deep], [16.0, 16.0]).unwrap();
+                assert!(!draw.surface.vertices.is_empty());
+            });
         });
     }
 

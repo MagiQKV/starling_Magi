@@ -2,12 +2,19 @@
 #[ignore = "daily"]
 fn client_host_reads_current_pause_state() {
     use super::super::native_entity_refs::tests::with_client_game;
+    use sunrise_gameplay_common::game::SideGame;
 
     with_client_game(|game| {
-        game.pause = false;
-        assert!(!mod_api::prelude::ClientViewClientHost::is_paused(game));
-        game.pause = true;
-        assert!(mod_api::prelude::ClientViewClientHost::is_paused(game));
+        game.with_here(|game, lp| {
+            game.pause = false;
+            assert!(!mod_api::prelude::ClientViewClientHost::is_paused(
+                &game.at_ref(lp)
+            ));
+            game.pause = true;
+            assert!(mod_api::prelude::ClientViewClientHost::is_paused(
+                &game.at_ref(lp)
+            ));
+        });
     });
 }
 

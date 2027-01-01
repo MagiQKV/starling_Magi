@@ -185,13 +185,13 @@ pub trait ActionTarget<H: ActionHost>: Clone {
     type Frozen;
 
     fn id(&self) -> MenuId;
-    fn keep(&self, _host: &mut H) {}
-    fn capture(&self, host: &H) -> Result<Self::Reads, Outcome>;
+    fn keep(&self, _lp: &mut H::Turn, _host: &mut H) {}
+    fn capture(&self, lp: &H::Turn, host: &H) -> Result<Self::Reads, Outcome>;
     fn view(reads: &Self::Reads) -> &Self::View;
     fn freeze(&self, reads: &Self::Reads, plan: Self::Plan) -> Result<Self::Frozen, InvalidReason>;
     fn empty(plan: &Self::Frozen) -> bool;
-    fn validate(&self, host: &H, reads: &Self::Reads) -> Result<(), Outcome>;
-    fn apply(&self, host: &mut H, plan: Self::Frozen);
+    fn validate(&self, lp: &H::Turn, host: &H, reads: &Self::Reads) -> Result<(), Outcome>;
+    fn apply(&self, lp: &mut H::Turn, host: &mut H, plan: Self::Frozen);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,7 +281,7 @@ fn validate_state(state: &MenuState) -> Result<(), InvalidReason> {
 }
 
 impl<T, R, P> Proposed<T, R, P> {
-    fn validate<H: ActionHost>(&self, host: &H) -> Result<(), Outcome>
+    fn validate<H: ActionHost>(&self, lp: &H::Turn, host: &H) -> Result<(), Outcome>
     where
         T: ActionTarget<H, Reads = R, Frozen = P>,
     {
@@ -300,16 +300,16 @@ impl<T, R, P> Proposed<T, R, P> {
             return Err(Outcome::Stale(StaleReason::Side));
         }
         if live.actor != self.identity.actor
-            || host.residence(self.identity.actor) != Residence::Found
+            || host.residence(lp, self.identity.actor) != Residence::Found
         {
             return Err(Outcome::Stale(StaleReason::Actor));
         }
         if live.target != self.identity.target
-            || host.residence(self.identity.target) != Residence::Found
+            || host.residence(lp, self.identity.target) != Residence::Found
         {
             return Err(Outcome::Stale(StaleReason::Target));
         }
-        self.target.validate(host, &self.reads)
+        self.target.validate(lp, host, &self.reads)
     }
 }
 
@@ -353,6 +353,7 @@ fn write_to(state: &mut MenuState, write: &Mutation) -> Result<(), InvalidReason
 /// Takes the decision by value, so cancellation and malformed output consume
 /// it too. Validation immediately precedes the first write to the live overlay.
 fn apply<H: ActionHost, T: ActionTarget<H>>(
+    lp: &mut H::Turn,
     host: &mut H,
     token: Decision<T, T::Reads, T::Frozen>,
     reply: Reply,
@@ -364,11 +365,11 @@ fn apply<H: ActionHost, T: ActionTarget<H>>(
         Reply::Invalid(reason) => return Outcome::InvalidInput(reason),
         Reply::Allow => {}
     }
-    if let Err(outcome) = proposed.validate(host) {
+    if let Err(outcome) = proposed.validate(lp, host) {
         return outcome;
     }
     // No callbacks or reentrant admission between validation and writes.
-    proposed.target.apply(host, proposed.plan);
+    proposed.target.apply(lp, host, proposed.plan);
     host.applied();
     Outcome::Applied
 }
@@ -383,7 +384,7 @@ impl<H: ActionHost> ActionTarget<H> for Menu {
         self.id
     }
 
-    fn capture(&self, _host: &H) -> Result<Reads, Outcome> {
+    fn capture(&self, _lp: &H::Turn, _host: &H) -> Result<Reads, Outcome> {
         let inner = self.inner.borrow();
         Ok(Reads {
             epoch: inner.epoch,
@@ -403,7 +404,7 @@ impl<H: ActionHost> ActionTarget<H> for Menu {
         plan.steps.is_empty()
     }
 
-    fn validate(&self, _host: &H, reads: &Reads) -> Result<(), Outcome> {
+    fn validate(&self, _lp: &H::Turn, _host: &H, reads: &Reads) -> Result<(), Outcome> {
         let inner = self.inner.borrow();
         validate_state(&inner.state).map_err(Outcome::InvalidInput)?;
         if inner.state.instance != reads.menu.instance {
@@ -418,7 +419,7 @@ impl<H: ActionHost> ActionTarget<H> for Menu {
         Ok(())
     }
 
-    fn apply(&self, host: &mut H, plan: FrozenPlan) {
+    fn apply(&self, _lp: &mut H::Turn, host: &mut H, plan: FrozenPlan) {
         for step in plan.steps {
             match step {
                 Step::Write(write) => self.edit(host, |state| {
@@ -437,12 +438,13 @@ struct ActionGuard<'a, H: ActionHost> {
     host: &'a mut H,
     savepoint: TransactionFrame,
     closed: bool,
+    lp: &'a mut H::Turn,
 }
 
 impl<H: ActionHost> Drop for ActionGuard<'_, H> {
     fn drop(&mut self) {
         if !self.closed {
-            self.host.close_action(self.savepoint, false);
+            self.host.close_action(&mut *self.lp, self.savepoint, false);
         }
     }
 }
@@ -451,10 +453,11 @@ impl<H: ActionHost> Drop for ActionGuard<'_, H> {
 /// snapshot/plan allocation, and dispatch. The enclosing Host transaction owns
 /// every committed child and is the sole publisher of effects.
 pub fn run<H: ActionHost, T: ActionTarget<H>>(
+    lp: &mut H::Turn,
     host: &mut H,
     menu: &T,
     decide: impl FnOnce(&H, &T::View) -> T::Plan,
-    fire: impl FnOnce(&mut H) -> Reply,
+    fire: impl FnOnce(&mut H, &mut H::Turn) -> Reply,
 ) -> Result<Outcome, Admission> {
     if !host.has_transaction() {
         return Err(Admission::NoTransaction);
@@ -464,25 +467,25 @@ pub fn run<H: ActionHost, T: ActionTarget<H>>(
     }
     let identity = host.identity();
     for holder in [identity.actor, identity.target] {
-        match host.residence(holder) {
+        match host.residence(lp, holder) {
             Residence::Found => {}
             Residence::Taken => return Err(Admission::Busy),
             Residence::Missing => return Err(Admission::MissingHolder),
         }
     }
-    let savepoint = host.open_action(menu.id());
-    let guard = ActionGuard {
+    let savepoint = host.open_action(lp, menu.id());
+    let mut guard = ActionGuard {
         host,
         savepoint,
         closed: false,
+        lp,
     };
-    let mut guard = guard;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let reads = match menu.capture(guard.host) {
+        let reads = match menu.capture(&*guard.lp, guard.host) {
             Ok(reads) => reads,
             Err(outcome) => return outcome,
         };
-        menu.keep(guard.host);
+        menu.keep(&mut *guard.lp, guard.host);
         let plan = decide(guard.host, T::view(&reads));
         let plan = match menu.freeze(&reads, plan) {
             Ok(plan) => plan,
@@ -501,21 +504,21 @@ pub fn run<H: ActionHost, T: ActionTarget<H>>(
             return Outcome::Canceled;
         }
         // First validation happens before dispatch.
-        if let Err(outcome) = token.0.validate(guard.host) {
+        if let Err(outcome) = token.0.validate(&*guard.lp, guard.host) {
             return outcome;
         }
         guard.host.dispatched();
         let failures = mod_api::runtime::isolated_failures();
-        let reply = fire(guard.host);
+        let reply = fire(guard.host, &mut *guard.lp);
         if mod_api::runtime::isolated_failures() != failures {
             return Outcome::ListenerFailed;
         }
-        apply(guard.host, token, reply)
+        apply(&mut *guard.lp, guard.host, token, reply)
     }))
     .unwrap_or(Outcome::ListenerFailed);
     guard
         .host
-        .close_action(savepoint, outcome == Outcome::Applied);
+        .close_action(&mut *guard.lp, savepoint, outcome == Outcome::Applied);
     guard.closed = true;
     Ok(outcome)
 }
@@ -524,17 +527,18 @@ pub fn run<H: ActionHost, T: ActionTarget<H>>(
 /// The fast branch does not enter the coordinator, snapshot a menu, or construct
 /// a Vec/read set/token. Baseline retains its enclosing transaction guarantees.
 pub(in crate::game) fn route<H: ActionHost, T: ActionTarget<H>>(
+    lp: &mut H::Turn,
     subscribed: bool,
     host: &mut H,
     menu: &T,
     baseline: impl FnOnce(&mut H) -> Outcome,
     decide: impl FnOnce(&H, &T::View) -> T::Plan,
-    fire: impl FnOnce(&mut H) -> Reply,
+    fire: impl FnOnce(&mut H, &mut H::Turn) -> Reply,
 ) -> Result<Outcome, Admission> {
     if !subscribed {
         return Ok(baseline(host));
     }
-    run(host, menu, decide, fire)
+    run(lp, host, menu, decide, fire)
 }
 
 #[cfg(any(test, feature = "test-support"))]

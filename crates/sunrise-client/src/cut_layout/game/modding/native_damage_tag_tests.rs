@@ -82,57 +82,63 @@ fn a_hit_listener_reads_its_damage_type_tags_as_bound() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let catalog = game.health_resources.damage.clone();
-            let mut tags: Vec<String> = catalog.tags().map(str::to_owned).collect();
-            tags.sort();
-            reads.lock().unwrap().tags = tags.clone();
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-            bind_local_player(game, 7, 7);
-            game.set_game_mode(GameMode::Survival);
-            for damage_type in TYPES {
-                game.hurt_player_from(
-                    2.0,
-                    None,
-                    damage_type,
-                    sunrise_gameplay_common::game::creatures::KnownCause::None,
-                    false,
-                );
-            }
-            let reads = reads.lock().unwrap();
-            let seen: Vec<_> = reads
-                .hits
-                .iter()
-                .map(|hit| hit.damage_type.as_str())
-                .collect();
-            assert_eq!(seen, TYPES);
-            for hit in &reads.hits {
-                let id = catalog.id(&hit.damage_type).unwrap();
-                let expected: Vec<_> = tags
-                    .iter()
-                    .map(|tag| Some(catalog.in_tag(id, tag)))
-                    .collect();
-                assert_eq!(hit.members, expected, "{}", hit.damage_type);
-                assert_eq!(hit.absent_tag, Some(false), "{}", hit.damage_type);
-                assert_eq!(hit.unknown_type, None, "{}", hit.damage_type);
-            }
-            let member = |damage_type: &str, tag: &str| {
-                let hit = reads
+            game.with_turn(|game, lp| {
+                let catalog = game.health_resources.damage.clone();
+                let mut tags: Vec<String> = catalog.tags().map(str::to_owned).collect();
+                tags.sort();
+                reads.lock().unwrap().tags = tags.clone();
+                lp.common
+                    .pl
+                    .player
+                    .set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
+                bind_local_player(game, lp, 7, 7);
+                game.set_game_mode(lp, GameMode::Survival);
+                for damage_type in TYPES {
+                    game.hurt_player_from(
+                        lp,
+                        2.0,
+                        None,
+                        damage_type,
+                        sunrise_gameplay_common::game::creatures::KnownCause::None,
+                        false,
+                    );
+                }
+                let reads = reads.lock().unwrap();
+                let seen: Vec<_> = reads
                     .hits
                     .iter()
-                    .find(|hit| hit.damage_type == damage_type)
-                    .unwrap();
-                hit.members[tags.iter().position(|name| name == tag).unwrap()]
-            };
-            assert_eq!(
-                member("minecraft:arrow", "minecraft:is_projectile"),
-                Some(true)
-            );
-            assert_eq!(
-                member("minecraft:mob_attack", "minecraft:is_projectile"),
-                Some(false)
-            );
-            assert_eq!(member("minecraft:in_fire", "minecraft:is_fire"), Some(true));
-            assert_eq!(member("minecraft:arrow", "minecraft:is_fire"), Some(false));
+                    .map(|hit| hit.damage_type.as_str())
+                    .collect();
+                assert_eq!(seen, TYPES);
+                for hit in &reads.hits {
+                    let id = catalog.id(&hit.damage_type).unwrap();
+                    let expected: Vec<_> = tags
+                        .iter()
+                        .map(|tag| Some(catalog.in_tag(id, tag)))
+                        .collect();
+                    assert_eq!(hit.members, expected, "{}", hit.damage_type);
+                    assert_eq!(hit.absent_tag, Some(false), "{}", hit.damage_type);
+                    assert_eq!(hit.unknown_type, None, "{}", hit.damage_type);
+                }
+                let member = |damage_type: &str, tag: &str| {
+                    let hit = reads
+                        .hits
+                        .iter()
+                        .find(|hit| hit.damage_type == damage_type)
+                        .unwrap();
+                    hit.members[tags.iter().position(|name| name == tag).unwrap()]
+                };
+                assert_eq!(
+                    member("minecraft:arrow", "minecraft:is_projectile"),
+                    Some(true)
+                );
+                assert_eq!(
+                    member("minecraft:mob_attack", "minecraft:is_projectile"),
+                    Some(false)
+                );
+                assert_eq!(member("minecraft:in_fire", "minecraft:is_fire"), Some(true));
+                assert_eq!(member("minecraft:arrow", "minecraft:is_fire"), Some(false));
+            });
         });
     });
 }

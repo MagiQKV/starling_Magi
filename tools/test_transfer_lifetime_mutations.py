@@ -34,7 +34,7 @@ cases = [
     ('wrong-arrival-epoch', levels, 'level.epoch(), id',
      'mod_api::WorldEpoch::new(level.epoch().get() + 1), id', arrival),
     ('wrong-destination-index', levels,
-     'self.common\n                .attachment_indexes\n                .entry(self.common.dim)',
+     'self.common\n                .attachment_indexes\n                .entry(self.common.lv.dim)',
      'self.common.attachment_indexes.entry(Dim::Overworld)', arrival),
     ('keep-source-join', travel,
      'v.set_join_seq(sunrise_sim::join_seq::JoinSeq::UNJOINED);', ';', arrival),
@@ -46,9 +46,9 @@ for short, name, variant, family in [
 ]:
     line = f'self.rebind_transferred_entity({name}.id, {name});'
     cases.append((f'omit-arrival-{short}', levels, line, ';', arrival))
-    line = f'OffLevel::{variant}({name}) => self.common.entities.{family}.push({name}),'
+    line = f'OffLevel::{variant}({name}) => self.common.lv.entities.{family}.push({name}),'
     cases.append((f'clone-arrival-{short}', levels, line,
-                  f'OffLevel::{variant}({name}) => self.common.entities.{family}.push({name}.clone()),', arrival))
+                  f'OffLevel::{variant}({name}) => self.common.lv.entities.{family}.push({name}.clone()),', arrival))
 
 
 def run(label, test, ignored=False, kill=False):

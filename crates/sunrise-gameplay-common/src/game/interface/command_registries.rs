@@ -1,6 +1,7 @@
 //! The command registries the game keeps in step with what the world's content and data
 //! packs define, outside the one-time build in `chat.rs`.
 use crate::game::chat_common::TimeMarker;
+use crate::game::clocks::{ClockLayout, WorldClocks, same_clock_names};
 use std::collections::BTreeMap;
 
 /// Extracts every timeline's `(clock, period)` and every clock's time markers from the world's
@@ -11,8 +12,8 @@ pub fn timelines_and_markers(
     BTreeMap<String, (String, Option<i64>)>,
     BTreeMap<(String, String), TimeMarker>,
 ) {
-    let mut timelines = BTreeMap::new();
-    let mut markers = BTreeMap::new();
+    let mut timelines = BTreeMap::new(); // LOOKUP
+    let mut markers = BTreeMap::new(); // LOOKUP; ORDER-FREE: inserts into sorted maps
     for (id, timeline) in &table.timelines {
         let period = timeline.period.map(i64::from);
         timelines.insert(id.clone(), (timeline.clock.clone(), period));
@@ -48,6 +49,7 @@ pub trait CommandRegistriesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             &synced
         };
         let (timelines, markers) = timelines_and_markers(table);
+        let on_server = self.side_world_tables().is_some();
         let mut clocks: Vec<String> = if let Some(tables) = self.side_world_tables() {
             tables
                 .packed_registries
@@ -58,13 +60,16 @@ pub trait CommandRegistriesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         } else {
             self.side_remote_world_clock_ids().unwrap_or_default()
         };
+        let remote_default =
+            crate::game::side_ops::world::SideOps::side_remote_dimension_context(self.side_state())
+                .and_then(|(_, facts)| facts.and_then(|f| f.default_clock.clone()));
         clocks.sort();
         clocks.dedup();
         let common = self.common_mut();
         common.ui.timelines = timelines;
         common.ui.markers = markers;
         let reg = &mut common.ui.registries;
-        let timeline_ids: Vec<String> = common.ui.timelines.keys().cloned().collect();
+        let timeline_ids: Vec<String> = common.ui.timelines.keys().cloned().collect(); // ORDER-FREE: sorted keys
         reg.timelines.clone_from(&timeline_ids);
         reg.by_registry
             .entry("minecraft:timeline".into())
@@ -86,18 +91,54 @@ pub trait CommandRegistriesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             .or_default()
             .ids
             .clone_from(&reg.clocks);
+        if on_server {
+            let layout = common.ui.clocks.layout();
+            let uncovered: Vec<&str> = common
+                .ui
+                .registries
+                .clocks
+                .iter()
+                .map(String::as_str)
+                .filter(|name| layout.resolve(name).is_none())
+                .collect();
+            if !uncovered.is_empty() {
+                log::error!("the frozen clock layout lacks registry clocks: {uncovered:?}");
+                debug_assert!(
+                    false,
+                    "the registry clocks are covered by the frozen layout"
+                );
+            }
+        } else {
+            let names = common
+                .ui
+                .registries
+                .clocks
+                .iter()
+                .map(String::as_str)
+                .chain(remote_default.as_deref())
+                .filter(|name| !name.is_empty())
+                .map(Box::<str>::from);
+            let layout = ClockLayout::new(names);
+            if !same_clock_names(common.ui.clocks.layout(), &layout) {
+                common.ui.clocks = WorldClocks::new(layout);
+            }
+        }
     }
 
     /// Active enchantment registry snapshot for command codecs and completions.
-    /// Replace both ID views; keep the existing registry tags intact.
+    /// Replace both ID views and the world's tags; keep the existing registry tags intact.
     fn sync_enchantment_registries(&mut self) {
-        let ids: Vec<String> = self
-            .active_enchantment_definitions()
+        let definitions = self.active_enchantment_definitions();
+        let ids: Vec<String> = definitions
             .list
             .iter()
             .map(|entry| entry.id.to_string())
             .collect();
-        self.common_mut().ui.registries.set_enchantment_ids(ids);
+        let mut tags: Vec<String> = definitions.tags.keys().cloned().collect(); // ORDER-FREE: sorted below
+        tags.sort();
+        let registries = &mut self.common_mut().ui.registries;
+        registries.set_enchantment_ids(ids);
+        registries.enchantment_tags = Some(tags);
     }
 
     /// `ResourceOrIdArgument`'s loot tables from the active item tables.

@@ -4,12 +4,100 @@ mod starling;
 #[allow(unused_imports)]
 pub use self::starling::*;
 
+struct PackAtlases {
+    color: Option<pack_atlas::PackAtlas>,
+    materials: Option<[pack_atlas::PackAtlas; 2]>,
+}
+
+/// GPU-side prepared shader-pack atlases, built on the frame thread without pack properties I/O.
+pub struct PreparedPackAtlases {
+    atlases: Option<PackAtlases>,
+    flat: bool,
+    terrain_pages: bool,
+}
+
+impl PreparedPackAtlases {
+    pub fn flat(&self) -> bool {
+        self.flat
+    }
+    pub fn terrain_pages(&self) -> bool {
+        self.terrain_pages
+    }
+}
+
+/// Pure CPU snapshot of renderer GPU capabilities and macros for off-frame pack translation.
+pub struct PackGpuSnapshot {
+    flat: bool,
+    terrain_pages: bool,
+    atlas_geometry: Option<([u32; 2], u32, u32)>,
+    gpu: pack_post::Gpu,
+    limits: wgpu::Limits,
+    interface_limits: naga::front::glsl::InterfaceLimits,
+    mod_programs: Vec<sunrise_shaders::ModPackProgramRequest>,
+    base_macros: sunrise_shaders::Macros,
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send + 'static>() {}
+    assert_send::<PackGpuSnapshot>();
+};
+
+impl PackGpuSnapshot {
+    pub fn flat(&self) -> bool {
+        self.flat
+    }
+    pub fn terrain_pages(&self) -> bool {
+        self.terrain_pages
+    }
+    pub fn base_macros(&self) -> &sunrise_shaders::Macros {
+        &self.base_macros
+    }
+    pub fn mod_programs(&self) -> &[sunrise_shaders::ModPackProgramRequest] {
+        &self.mod_programs
+    }
+    pub fn mod_program_names(&self) -> Vec<String> {
+        self.mod_programs
+            .iter()
+            .flat_map(|r| r.programs.iter().cloned())
+            .collect()
+    }
+    /// Computes terrain draw mode and `GameInputs` off-frame after `read_properties`.
+    pub fn build_inputs(
+        &self,
+        separate_ao: bool,
+        lava_layers: &[u16],
+        terrain_bindings: pack_atlas::TerrainBindings,
+        served: Option<sunrise_shaders::Tonemap>,
+        macros: &mut sunrise_shaders::Macros,
+    ) -> (pack_atlas::TerrainDraws, sunrise_shaders::GameInputs) {
+        use pack_atlas::TerrainDraws;
+        let draws = if self.flat {
+            TerrainDraws::Flat
+        } else if self.terrain_pages && terrain_bindings.pages_fit(&self.limits, self.gpu) {
+            TerrainDraws::Pages
+        } else if terrain_bindings.normals_fit(&self.limits, self.gpu) {
+            TerrainDraws::Normals
+        } else {
+            TerrainDraws::Attributes
+        };
+        let terrain = self.atlas_geometry.map(|(size, columns, sprite)| {
+            pack_atlas::PackAtlas::terrain_inputs_sized(size, columns, sprite, separate_ao, draws)
+        });
+        if let Some(tonemap) = served {
+            macros.define_sunrise_hdr(tonemap);
+        }
+        let inputs = sunrise_shaders::GameInputs {
+            interface_limits: self.interface_limits,
+            mod_programs: self.mod_programs.clone(),
+            hdr: served,
+            ..pack_atlas::game_inputs(terrain, self.flat, lava_layers)
+        };
+        (draws, inputs)
+    }
+}
+
 impl Renderer {
-    /// Runs `post` over the world from now on (`None`: no pack), for the dimension `dimension`;
-    /// `block_ids` gives each source state its model and fluid material ids (two values
-    /// per state); emission and ownership come from the mesher's quad records.
-    /// Returns the programs that run and the notes of loading them, or why the pack can't run:
-    /// the dimension then runs without a pack.
+    /// Installs `pack` (`None`: no pack) synchronously for `dimension` with per-state `block_ids`.
     pub fn set_shader_pack(
         &mut self,
         dimension: i32,
@@ -89,18 +177,14 @@ impl Renderer {
             )
         });
         self.pack_loading = None;
-        self.install_shader_pack(dimension, post.transpose(), block_ids.to_vec(), None)
+        self.install_shader_pack(dimension, post.transpose(), Arc::from(block_ids), None)
     }
-    /// Runs the pack `set_shader_pack` or `load_shader_pack` built (`None`: no pack), or none when
-    /// it can't run, for the dimension `dimension`; the programs that run and their notes.
-    /// `block_ids` are the pack's, as `set_shader_pack` takes them. The mod pipelines' pack
-    /// state is published with a pack that runs (`mod_pack_state`, built with the pack, or
-    /// built here), and dropped with one that doesn't.
+    /// Runs the built pack (`None`: no pack) for `dimension`, publishing `block_ids` and mod pack state.
     fn install_shader_pack(
         &mut self,
         dimension: i32,
         post: std::result::Result<Option<pack_post::PackPost>, pack_post::Refused>,
-        block_ids: Vec<i32>,
+        block_ids: Arc<[i32]>,
         mod_pack_state: Option<mod_pipelines::BuiltPackState>,
     ) -> std::result::Result<Option<(Vec<String>, Vec<String>)>, pack_post::Refused> {
         self.pack_changed();
@@ -112,11 +196,14 @@ impl Renderer {
                 world_primitives.pipelines.deselect_pack();
             }
         }
-        self.replace_pack_block_ids(if runs { block_ids } else { Vec::new() }, runs);
+        self.replace_pack_block_ids(if runs { block_ids } else { Arc::from([]) }, runs);
         let mut post = match post {
             Ok(post) => post,
             Err(e) => {
                 self.pack_post = Some((dimension, None));
+                if let Some(gpu) = &mut self.gpu_clouds {
+                    gpu.release_pack_buffers();
+                }
                 self.forget_pack_atlas();
                 return Err(e);
             }
@@ -131,18 +218,24 @@ impl Renderer {
         if post.is_some() {
             self.pack_builds += 1;
         }
+        if !post.as_ref().is_some_and(|p| p.needs_cloud_geometry())
+            && let Some(gpu) = &mut self.gpu_clouds
+        {
+            gpu.release_pack_buffers();
+        }
         self.pack_post = Some((dimension, post));
         if self.pack_post.as_ref().is_some_and(|p| p.1.is_some()) {
             self.native = None;
         }
         Ok(report)
     }
-    /// Makes `block_ids` the running pack's (`runs`: a pack runs with them): when they differ,
-    /// the normal stream, which holds each quad's id under the ids it was uploaded with, is
-    /// dropped, and the game meshes every section again. Whether they differed.
-    fn replace_pack_block_ids(&mut self, block_ids: Vec<i32>, runs: bool) -> bool {
-        let old = self.pack_block_ids.as_deref().map_or(&[][..], |ids| &ids.0);
-        if block_ids == old {
+    /// Updates the active or pending pack's block ids, clearing normal-stream sections once on change.
+    fn replace_pack_block_ids(&mut self, block_ids: Arc<[i32]>, runs: bool) -> bool {
+        let old = self
+            .pack_block_ids
+            .as_deref()
+            .map_or(&[][..], |ids| &*ids.0);
+        if &*block_ids == old {
             return false;
         }
         if runs && self.arena.has_normals() {
@@ -153,9 +246,12 @@ impl Renderer {
         self.pack_block_ids = (!block_ids.is_empty()).then(|| Box::new(PackBlockIds(block_ids)));
         true
     }
-    /// The pack's flat terrain table (`pack_post::block_ids`) rewritten with the running ids.
+    /// Rewrites the pack's flat terrain table (`pack_post::block_ids`) with the active ids.
     fn write_pack_terrain_ids(&mut self) {
-        let ids = self.pack_block_ids.as_deref().map_or(&[][..], |ids| &ids.0);
+        let ids = self
+            .pack_block_ids
+            .as_deref()
+            .map_or(&[][..], |ids| &*ids.0);
         let rects = self
             .pack_atlas
             .as_ref()
@@ -166,14 +262,12 @@ impl Renderer {
             log::warn!("shader pack: the block ids no longer fit its terrain table");
         }
     }
-    /// Replaces the block ids (`set_shader_pack`'s `block_ids`) of the pack that runs, or of the
-    /// one `load_shader_pack` builds, which then runs with them: the game resolves them again
-    /// when the world's tags its `block.properties` names change. The terrain draws them from
-    /// the next frame on (the normal stream once its sections are meshed again). Nothing without
-    /// a pack.
+    /// Replaces the running or pending pack's block ids when world tags change.
     pub fn set_pack_block_ids(&mut self, block_ids: Vec<i32>) {
+        let block_ids: Arc<[i32]> = block_ids.into();
         if let Some(loading) = &mut self.pack_loading {
-            loading.block_ids = Some(block_ids);
+            loading.block_ids = Some(block_ids.clone());
+            self.replace_pack_block_ids(block_ids, true);
             return;
         }
         if !matches!(self.pack_post, Some((_, Some(_)))) {
@@ -187,11 +281,8 @@ impl Renderer {
     pub fn set_external_pipeline(&mut self, pipeline: Option<Box<dyn external::ExternalPipeline>>) {
         self.external = pipeline;
     }
-    /// Makes the running shader pack, of either kind, forget what it kept from earlier frames:
-    /// the next frame draws as a freshly loaded pack's first. Nothing to do without a pack.
+    /// Resets the history of the running shader pack, of either kind, so the next frame draws as freshly loaded.
     pub fn reset_shader_pack_history(&mut self) {
-        // A frame still on the submit thread uses the targets and readbacks replaced
-        // here.
         self.land_frame();
         if let Some(pipeline) = &mut self.external {
             pipeline.reset_history();
@@ -210,19 +301,15 @@ impl Renderer {
     fn pack_changed(&mut self) {
         self.pack_generation = self.pack_generation.wrapping_add(1);
     }
-    /// The last `ShaderPackState::generation` this renderer counted, to hand to the renderer
-    /// that replaces it ([`Self::continue_pack_generation`]).
+    /// Last `ShaderPackState::generation` counted by this renderer.
     pub fn pack_generation(&self) -> u32 {
         self.pack_generation
     }
-    /// Before this renderer is published in place of one whose last generation was `previous`,
-    /// continue that count, keeping the pack changes this one already counted. The count wraps
-    /// around after `u32::MAX`, as every pack change counts it.
+    /// Continues the previous renderer's `pack_generation` count across a renderer rebuild.
     pub fn continue_pack_generation(&mut self, previous: u32) {
         self.pack_generation = previous.wrapping_add(self.pack_generation);
     }
-    /// The running pack as a mod reads it this frame, or `None` while the panorama shows or no
-    /// pack runs. `frame` gives the camera, so the shadow matrices are this frame's.
+    /// Active pack state for mods this frame, or `None` on the title screen / without a pack.
     pub fn shader_pack_state(&self, frame: &Frame<'_>) -> Option<mod_api::ShaderPackState> {
         if frame.title {
             return None;
@@ -242,24 +329,21 @@ impl Renderer {
             _ => None,
         }
     }
-    /// The mod pipeline slots the running `shaders/` pack bound to its programs.
+    /// Mod pipeline slots bound by the running `shaders/` pack.
     pub fn pack_bound_mod_slots(&self) -> &[usize] {
         match &self.pack_post {
             Some((_, Some(post))) => post.bound_mod_slots(),
             _ => &[],
         }
     }
-    /// The running shader pack's dimension (legacy id: 0, -1 the Nether, 1 the End) and build
-    /// number (the count of builds installed to run, this one included); `None` while none runs
-    /// (none picked, one still building, or one refused).
+    /// Running pack's legacy dimension id and build number, or `None` while none runs.
     pub fn running_shader_pack(&self) -> Option<(i32, u64)> {
         match &self.pack_post {
             Some((dimension, Some(_))) => Some((*dimension, self.pack_builds)),
             _ => None,
         }
     }
-    /// The running shader pack's kind: `iris` (a `shaders/` pack) or `native` (one of
-    /// Sunrise's own).
+    /// Running shader pack kind: `iris` (a `shaders/` pack) or `native` (one of Sunrise's own).
     pub fn shader_pack_kind(&self) -> Option<&'static str> {
         match (&self.pack_post, &self.native) {
             (Some((_, Some(_))), _) => Some("iris"),
@@ -267,10 +351,7 @@ impl Renderer {
             _ => None,
         }
     }
-    /// `screenshot-sequence`: waits (30 seconds at most) for the frame just drawn to finish on
-    /// the GPU, and takes the centre depth a `shaders/` pack copied in it, which its next frame
-    /// reads: that frame's, or an error, never an older one. The last frame's PNG has already
-    /// waited for it, without a limit, as `screenshot` does.
+    /// Waits up to 30 s for the GPU frame and takes the center depth for `screenshot-sequence`.
     pub fn finish_sequence_frame(&mut self) -> Result<()> {
         super::in_flight::poll_live(
             &self.device,
@@ -286,9 +367,7 @@ impl Renderer {
         }
         Ok(())
     }
-    /// As `set_shader_pack` with a pack, but its pipelines build on a thread of their own while
-    /// the game keeps drawing without one: the driver compiles a big pack's programs for seconds.
-    /// `poll_shader_pack` runs it once they are built. `label` and `started` come back with it.
+    /// Builds `pack`'s GPU pipelines on a worker thread; `poll_shader_pack` installs them when done.
     pub fn load_shader_pack(
         &mut self,
         dimension: i32,
@@ -298,21 +377,15 @@ impl Renderer {
         started: std::time::Instant,
     ) {
         let served = pack.hdr;
-        self.load_shader_pack_with(dimension, served, move || pack, block_ids, label, started);
-    }
-    /// Starling: as `load_shader_pack` with the pack `pack` returns, its programs translated on
-    /// the build thread too, with their pipelines: a frame can't give the seconds a phone takes
-    /// (about five). `served` is Sunrise's HDR as the translation serves it (`Post::hdr`), which
-    /// the game decides before it runs (`shader_pack_loaded_for`).
-    pub fn load_shader_pack_with(
-        &mut self,
-        dimension: i32,
-        served: Option<sunrise_shaders::Tonemap>,
-        pack: impl FnOnce() -> sunrise_shaders::Post + Send + 'static,
-        block_ids: Vec<i32>,
-        label: String,
-        started: std::time::Instant,
-    ) {
+        #[cfg(feature = "test-support")]
+        let test_mode = self.test_hooks.shader_pack_build_test_mode.take();
+        #[cfg(feature = "test-support")]
+        if test_mode == Some(test_hooks::ShaderPackBuildTestMode::SpawnFailure) {
+            let err = std::io::Error::other("forced GPU spawn failure");
+            self.pack_thread_failed(dimension, &label, &err);
+            self.pack_served = served;
+            return;
+        }
         let device = self.device.clone();
         let queue = self.queue.clone();
         let adapter = self.adapter.clone();
@@ -344,11 +417,7 @@ impl Renderer {
             .filter(|_| flat)
             .map(|f| f.draw_layout.clone());
         let terrain = self.pack_atlas.is_some();
-        // Starling translates the pack on the build thread (`pack`), which on a phone takes seconds
-        // a frame can't give: what its programs draw (`draws_of`) is set there once it is
-        // translated, and the layouts follow it while its pipelines are built.
-        let draws_sections = std::sync::Arc::new(std::sync::OnceLock::new());
-        let translated = draws_sections.clone();
+        let draws_sections = PackLoading::draws_of(&pack, terrain);
         #[cfg(feature = "test-support")]
         {
             self.test_hooks.pack_loads += 1;
@@ -371,14 +440,18 @@ impl Renderer {
             .as_ref()
             .map(|wp| wp.pipelines.pack_vertex_stages())
             .unwrap_or_default();
-        // Built with the pack, off the draw path: the mod pipelines' objects for its targets.
         let mod_pack_state = self
             .world_primitives
             .as_ref()
             .map(|wp| wp.pipelines.pack_state_builder());
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancelled = cancel.clone();
+        let block_ids: Arc<[i32]> = block_ids.into();
+        let build_block_ids = block_ids.clone();
+        let build_label = label.clone();
         let build = move || {
+            let _span = crate::spans::guard("shader_pack_gpu_build");
+            let build_started = std::time::Instant::now();
             let buffers = pack_terrain_buffers();
             let buffers = &buffers[..terrain_buffer_count(draws)];
             let mod_vertex_buffers = [Some(mod_pipelines::PipelineVertex::buffer_layout())];
@@ -391,7 +464,6 @@ impl Renderer {
                 lightmap,
                 gui_size,
                 terrain: terrain.then(|| pack_post::Geometry {
-                    // Flat terrain programs pull their vertices (`pack_atlas::PULL_FLAT`).
                     buffers: if flat { &[] } else { buffers },
                     table: table.as_ref(),
                     depth_write: true,
@@ -402,17 +474,15 @@ impl Renderer {
                     prepass: false,
                     pages,
                 }),
-                block_ids: &block_ids,
+                block_ids: &build_block_ids,
                 celestial,
                 clouds: Some(&clouds),
                 weather: true,
                 hand: true,
             };
-            let source = pack();
-            let _ = translated.set(PackLoading::draws_of(&source, terrain));
             let post = pack_post::PackPost::new_with_mods(
                 (&device, &queue, &adapter),
-                source,
+                pack,
                 format,
                 world,
                 mod_runtime
@@ -424,8 +494,11 @@ impl Renderer {
                 .then_some(mod_pack_state)
                 .flatten()
                 .map(|builder| builder.build(&device));
-            // The ids and the mod pipelines' state come back with it, for `install_shader_pack`.
-            (post, block_ids, mod_pack_state)
+            log::debug!(
+                "shader pack {build_label}: GPU build in {} ms",
+                build_started.elapsed().as_millis()
+            );
+            (post, build_block_ids, mod_pack_state)
         };
         #[cfg(feature = "test-support")]
         let (watch, running) = {
@@ -433,7 +506,6 @@ impl Renderer {
             let running = watch.started();
             (watch, running)
         };
-        // A pack is not the game's code: a panic building it turns the pack off (#3525).
         let thread = std::thread::Builder::new()
             .name("Shader pack".into())
             // naga's GLSL front end recurses into a pack's longest expressions.
@@ -443,13 +515,23 @@ impl Renderer {
                 let _running = running;
                 #[cfg(feature = "test-support")]
                 watch.wait_gate();
+                #[cfg(feature = "test-support")]
+                if test_mode == Some(test_hooks::ShaderPackBuildTestMode::Refuse) {
+                    let refused = pack_post::Refused {
+                        reason: "forced GPU build refusal".into(),
+                        notes: Vec::new(),
+                    };
+                    return Ok((Err(refused), Arc::<[i32]>::from([]), None));
+                }
                 crate::crash::contain(build)
             });
         match thread {
             Ok(thread) => {
-                // The last pack doesn't draw this dimension meanwhile.
                 self.pack_changed();
                 self.pack_post = None;
+                if let Some(gpu) = &mut self.gpu_clouds {
+                    gpu.release_pack_buffers();
+                }
                 if let Some(world_primitives) = self.world_primitives.as_mut() {
                     world_primitives.pipelines.deselect_pack();
                 }
@@ -457,6 +539,8 @@ impl Renderer {
                     dimension,
                     cancel,
                     thread: Some(thread),
+                    #[cfg(feature = "test-support")]
+                    ready: None,
                     retired: self.retired_pack_builds.clone(),
                     origin: self.pack_build_origin(),
                     label,
@@ -465,6 +549,17 @@ impl Renderer {
                     served,
                     block_ids: None,
                 });
+                self.replace_pack_block_ids(block_ids, true);
+                #[cfg(feature = "test-support")]
+                if matches!(
+                    test_mode,
+                    Some(
+                        test_hooks::ShaderPackBuildTestMode::Immediate
+                            | test_hooks::ShaderPackBuildTestMode::Refuse
+                    )
+                ) {
+                    self.wait_shader_pack_build_for_test();
+                }
             }
             Err(e) => {
                 self.pack_thread_failed(dimension, &label, &e);
@@ -476,13 +571,46 @@ impl Renderer {
     pub fn shader_pack_built(&self) -> bool {
         self.pack_loading
             .as_ref()
-            .and_then(|l| l.thread.as_ref())
-            .is_some_and(|t| t.is_finished())
+            .is_some_and(PackLoading::is_finished)
     }
-    /// `poll_shader_pack`, unless the pack in the renderer is `stale`: loaded, or still
-    /// building, from inputs the game no longer wants (another Iris compatibility). Then it is
-    /// dropped first (`drop_shader_packs`), so a build already done is never installed, and
-    /// nothing comes back.
+    /// Whether a GPU shader-pack build is currently pending.
+    pub fn shader_pack_build_pending(&self) -> bool {
+        self.pack_loading.is_some()
+    }
+    /// Whether a pending GPU shader-pack build has finished and is ready to poll.
+    pub fn shader_pack_build_ready(&self) -> bool {
+        self.pack_loading
+            .as_ref()
+            .is_some_and(PackLoading::is_finished)
+    }
+    /// Cancels and retires any pending GPU pack build, clearing pending block ids if no pack runs.
+    pub fn cancel_shader_pack_build(&mut self) -> bool {
+        if self.pack_loading.take().is_none() {
+            return false;
+        }
+        self.pack_changed();
+        if !matches!(self.pack_post, Some((_, Some(_)))) {
+            self.pack_block_ids = None;
+        }
+        true
+    }
+    /// Renderer input layout snapshot that invalidates off-frame pack translation when changed.
+    pub fn shader_pack_input_layout(&self) -> (bool, u32, Option<sunrise_shaders::Tonemap>) {
+        (
+            self.flat.is_some() && self.flat_on,
+            self.mipmaps,
+            self.pack_hdr,
+        )
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pack_block_id_for_test(&self, state: u32) -> Option<i32> {
+        self.pack_block_ids
+            .as_ref()?
+            .0
+            .get((state as usize).checked_mul(2)?)
+            .copied()
+    }
+    /// `poll_shader_pack`, dropping the pack first if `stale`.
     pub fn poll_shader_pack_unless(&mut self, stale: bool) -> Option<PackPoll> {
         if stale {
             self.drop_shader_packs();
@@ -490,9 +618,7 @@ impl Renderer {
         }
         self.poll_shader_pack()
     }
-    /// `load_shader_pack` found no thread to build its pack on: the pack is refused for
-    /// `dimension`, as one that fails to build is (`install_shader_pack`), so it is not tried
-    /// again every frame and its atlases go.
+    /// Marks the pack refused for `dimension` when spawning its build thread fails.
     pub(crate) fn pack_thread_failed(
         &mut self,
         dimension: i32,
@@ -505,29 +631,23 @@ impl Renderer {
             reason: format!("no thread to build it on: {error}"),
             notes: Vec::new(),
         };
-        let _ = self.install_shader_pack(dimension, Err(refused), Vec::new(), None);
+        let _ = self.install_shader_pack(dimension, Err(refused), Arc::<[i32]>::from([]), None);
     }
-    /// The pack `load_shader_pack` builds, once its thread is done: it runs from now on, as
-    /// `set_shader_pack` would run it. Its dimension, label, start and what `set_shader_pack`
-    /// returns.
+    /// Installs the pack built by `load_shader_pack` once its thread finishes.
     pub fn poll_shader_pack(&mut self) -> Option<PackPoll> {
-        // Builds cancelled earlier that have ended since: their packs go now, also while no
-        // pack is wanted.
         self.retired_pack_builds.reap();
-        if !self.pack_loading.as_ref()?.thread.as_ref()?.is_finished() {
+        if !self.pack_loading.as_ref()?.is_finished() {
             return None;
         }
         let mut loading = self.pack_loading.take()?;
-        let thread = loading.thread.take()?;
-        let (built, block_ids, mod_pack_state) = match thread.join() {
+        let (built, block_ids, mod_pack_state) = match loading.join()? {
             Ok(Ok(built)) => built,
-            // A pack that doesn't run keeps no ids.
             Ok(Err(panic)) => (
                 Err(pack_post::Refused {
                     reason: format!("building it panicked: {panic}"),
                     notes: Vec::new(),
                 }),
-                Vec::new(),
+                Arc::<[i32]>::from([]),
                 None,
             ),
             Err(_) => (
@@ -535,13 +655,11 @@ impl Renderer {
                     reason: "its thread panicked".into(),
                     notes: Vec::new(),
                 }),
-                Vec::new(),
+                Arc::<[i32]>::from([]),
                 None,
             ),
         };
         self.pack_served = loading.served;
-        // Ids given while it built replace those it was built with, in its terrain table too
-        // where they differ.
         let given = loading
             .block_ids
             .take()
@@ -560,11 +678,7 @@ impl Renderer {
         let label = std::mem::take(&mut loading.label);
         Some((loading.dimension, label, loading.started, report))
     }
-    /// Drops the pack still building for another served answer of Sunrise's HDR than `served`
-    /// (`Post::hdr`): whatever it ends in, success or refusal, is for a load nobody wants any
-    /// more, so `poll_shader_pack` never reports it against the pack wanted now. A build for
-    /// another dimension with the same answer is kept, to be polled as before. Whether one was
-    /// dropped; the loader then loads the wanted one.
+    /// Drops a pending build whose served HDR answer differs from `served`.
     pub fn drop_superseded_pack_load(&mut self, served: Option<sunrise_shaders::Tonemap>) -> bool {
         if self
             .pack_loading
@@ -573,9 +687,7 @@ impl Renderer {
         {
             return false;
         }
-        self.pack_loading = None;
-        self.pack_changed();
-        true
+        self.cancel_shader_pack_build()
     }
     /// What this renderer's pack builds run on (`BuildOrigin`).
     fn pack_build_origin(&self) -> BuildOrigin {
@@ -585,20 +697,16 @@ impl Renderer {
             watch: self.retired_pack_builds.watch.clone(),
         }
     }
-    /// Joins the cancelled pack builds that have ended, as every `poll_shader_pack` does: for the
-    /// frames that don't poll (the title screen's).
+    /// Joins ended cancelled pack builds (used on frames that skip `poll_shader_pack`).
     pub fn reap_pack_builds(&self) {
         self.retired_pack_builds.reap();
     }
-    /// The pack builds still running, for the renderer that replaces this one
-    /// (`adopt_pack_builds`): the one loading is cancelled first. This renderer then drops
-    /// without waiting for any (a renderer swap must not wait on the driver).
+    /// Cancels any active build and transfers retired builds to the replacement renderer.
     pub fn take_pack_builds(&mut self) -> PackBuilds {
         self.pack_loading = None;
         PackBuilds(self.retired_pack_builds.take())
     }
-    /// Keeps the pack builds another renderer handed over (`take_pack_builds`): joined as they
-    /// end, and before this renderer drops unless their own device is lost.
+    /// Adopts retired pack builds handed over from a previous renderer.
     pub fn adopt_pack_builds(&mut self, builds: PackBuilds) {
         for build in builds.0 {
             self.retired_pack_builds.retire(build);
@@ -610,6 +718,9 @@ impl Renderer {
         self.pack_changed();
         self.pack_post = None;
         self.native = None;
+        if let Some(gpu) = &mut self.gpu_clouds {
+            gpu.release_pack_buffers();
+        }
         self.pack_served = None;
         if let Some(world_primitives) = self.world_primitives.as_mut() {
             world_primitives.pipelines.deselect_pack();
@@ -618,8 +729,7 @@ impl Renderer {
         self.separate_ao = false;
         self.pack_block_ids = None;
     }
-    /// Frees the pack's block atlas and the material atlases made in its layout
-    /// (`pack_terrain_inputs` makes them again, together).
+    /// Frees the pack's block atlas and material atlases (`prepare_pack_atlases` rebuilds them).
     fn forget_pack_atlas(&mut self) {
         self.pack_atlas = None;
         self.pack_material_atlases = None;
@@ -712,94 +822,95 @@ impl Renderer {
         }
         Ok(labels)
     }
-    /// What a shader pack's gbuffers programs read from Sunrise's geometry: the sky's, and
-    /// terrain's in the pack's block atlas (made here when missing; none when it does not fit).
-    pub fn pack_inputs(&mut self) -> sunrise_shaders::GameInputs {
-        let terrain = self.pack_terrain_inputs();
-        sunrise_shaders::GameInputs {
-            interface_limits: crate::core_shader::interface_limits(&self.device.limits()),
-            mod_programs: crate::mod_pipelines::pack_program_requests(),
-            ..pack_atlas::game_inputs(terrain, self.pack_terrain_flat, &self.pack_lava_layers)
-        }
-    }
-
-    pub(super) fn pack_terrain_inputs(&mut self) -> Option<sunrise_shaders::GbuffersInputs> {
-        // Flat draws whenever the device has them (`render` keeps them on with a pack).
+    /// Prepares GPU pack atlases and a `Send` CPU capability/macro snapshot without pack properties.
+    pub fn prepare_pack_atlases(&self) -> (PreparedPackAtlases, PackGpuSnapshot) {
         let flat = self.flat.is_some() && self.flat_on;
-        // Flat draws read each sprite's place from a table: the atlas is stitched as the game's.
-        // Other draws need the grid.
-        if !flat && self.pack_atlas.as_ref().is_some_and(|a| a.is_stitched()) {
-            self.forget_pack_atlas();
-        }
-        if self.pack_atlas.is_none() {
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            let layers = self
-                .sprite_textures
-                .iter()
-                .map(|t| t.depth_or_array_layers())
-                .sum();
-            let sprite = self.sprite_textures[0].width();
-            // Vanilla's padding counts the anisotropy bit only with anisotropic filtering.
-            let anisotropy_bit = if self.texture_filtering == 2 {
-                u32::from(self.max_anisotropy).trailing_zeros()
-            } else {
-                0
-            };
-            let stitched = flat
-                .then(|| {
-                    pack_atlas::PackAtlas::stitched(
-                        &self.device,
-                        &mut encoder,
-                        &self.sprite_textures,
-                        self.sprite_split,
-                        sprite,
-                        &self.sprite_native,
-                        self.mipmap_option,
-                        anisotropy_bit,
-                    )
-                })
-                .flatten();
-            if flat && stitched.is_none() {
-                log::warn!(
-                    "shader pack block atlas: the sprites don't stitch on this device, a grid instead"
-                );
-            }
-            let mut atlas = stitched.or_else(|| {
-                pack_atlas::PackAtlas::new(
-                    &self.device,
-                    &mut encoder,
-                    &self.sprite_textures,
-                    self.sprite_split,
-                    layers,
-                    sprite,
-                )
-            });
-            if let Some(atlas) = &mut atlas {
-                atlas.separate_ao = self.separate_ao;
-            }
-            self.pack_material_atlases = atlas.as_ref().and_then(|colour| {
-                let maps = self.pbr_maps.as_ref()?;
-                let make = |kind: usize, encoder: &mut wgpu::CommandEncoder| {
-                    let arrays: Vec<_> = maps.iter().map(|pair| pair[kind].clone()).collect();
-                    colour.material_for(&self.device, encoder, &arrays, layers)
-                };
-                Some([make(0, &mut encoder)?, make(1, &mut encoder)?])
-            });
-            self.pack_atlas = atlas;
-            self.queue.submit([encoder.finish()]);
-        }
-        // Flat draws whenever the device has them (`render` keeps them on with a pack): the
-        // per-section draws give the pack no face normals and no `mc_Entity`.
-        self.pack_terrain_flat = flat;
-        // Per-section draws read the pages where the pack's terrain programs still fit the
-        // vertex stage with them, and the normal stream where they don't but fit with it.
+        let atlases = self
+            .pack_atlas
+            .as_ref()
+            .is_none_or(|atlas| !flat && atlas.is_stitched())
+            .then(|| self.make_pack_atlases(flat));
+        let atlas = match &atlases {
+            Some(atlases) => atlases.color.as_ref(),
+            None => self.pack_atlas.as_ref(),
+        };
+        let atlas_geometry = atlas.map(|atlas| (atlas.size(), atlas.columns, atlas.sprite));
         let gpu = pack_post::Gpu::of(&self.adapter, self.device.features());
         let limits = self.device.limits();
-        let fit = (self.pack_terrain_bindings).pages_fit(&limits, gpu);
-        self.pack_terrain_pages = !flat && self.terrain_pages && fit;
-        let stream = (self.pack_terrain_bindings).normals_fit(&limits, gpu);
-        self.pack_terrain_normals = !flat && !self.pack_terrain_pages && stream;
-        if !flat && !self.pack_terrain_pages && !stream {
+        let interface_limits = crate::core_shader::interface_limits(&limits);
+        let mod_programs = crate::mod_pipelines::pack_program_requests();
+        let mut base_macros = sunrise_shaders::Macros::standard();
+        self.define_pack_macros(&mut base_macros);
+        (
+            PreparedPackAtlases {
+                atlases,
+                flat,
+                terrain_pages: self.terrain_pages,
+            },
+            PackGpuSnapshot {
+                flat,
+                terrain_pages: self.terrain_pages,
+                atlas_geometry,
+                gpu,
+                limits,
+                interface_limits,
+                mod_programs,
+                base_macros,
+            },
+        )
+    }
+    /// Copies current animated sprite layers into staged atlases before async handoff.
+    pub fn refresh_prepared_pack_atlases(&self, prepared: &PreparedPackAtlases) {
+        let Some(PackAtlases {
+            color: Some(color),
+            materials,
+        }) = &prepared.atlases
+        else {
+            return;
+        };
+        let layers: Vec<_> = self.animations.animated_layers().collect();
+        if layers.is_empty() {
+            return;
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        color.copy(
+            &self.device,
+            &mut encoder,
+            &self.sprite_textures,
+            layers.iter().copied(),
+        );
+        if let (Some(atlases), Some(arrays)) = (materials, &self.pbr_maps) {
+            for (kind, atlas) in atlases.iter().enumerate() {
+                let arrays: Vec<_> = arrays.iter().map(|pair| pair[kind].clone()).collect();
+                atlas.copy(&self.device, &mut encoder, &arrays, layers.iter().copied());
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+    }
+    /// Commits staged atlases and worker-computed terrain draw state onto the renderer.
+    pub fn apply_prepared_shader_pack(
+        &mut self,
+        atlases: PreparedPackAtlases,
+        separate_ao: bool,
+        lava_layers: Vec<u16>,
+        terrain_bindings: pack_atlas::TerrainBindings,
+        draws: pack_atlas::TerrainDraws,
+    ) {
+        if let Some(atlases) = atlases.atlases {
+            self.pack_atlas = atlases.color;
+            self.pack_material_atlases = atlases.materials;
+        }
+        self.separate_ao = separate_ao;
+        if let Some(atlas) = &mut self.pack_atlas {
+            atlas.separate_ao = separate_ao;
+        }
+        self.pack_lava_layers = lava_layers;
+        self.pack_terrain_bindings = terrain_bindings;
+        use pack_atlas::TerrainDraws;
+        self.pack_terrain_flat = draws == TerrainDraws::Flat;
+        self.pack_terrain_pages = draws == TerrainDraws::Pages;
+        self.pack_terrain_normals = draws == TerrainDraws::Normals;
+        if draws == TerrainDraws::Attributes {
             log::warn!(
                 "shader pack terrain: {:?} fit the vertex stage's buffers with neither set 3 \
                  nor the normal stream; per-section draws give the constant normal and tangent, \
@@ -807,14 +918,78 @@ impl Renderer {
                 self.pack_terrain_bindings
             );
         }
-        let draws = self.pack_terrain_draws();
-        Some(self.pack_atlas.as_ref()?.terrain_inputs_for(draws))
     }
-    /// How the game's terrain draws give the pack's terrain programs their vertices, as
-    /// `pack_terrain_inputs` last took them: flat, or per section, reading their quad's corners
-    /// from the section arena's pages where vertex shaders read storage and the pack's programs
-    /// fit with them (`pack_terrain_pages`), else their quad's normal and tangent from the
-    /// normal stream where they fit with it (`pack_terrain_normals`), else as attributes alone.
+    /// What a shader pack's gbuffers programs read from Sunrise's geometry.
+    pub fn pack_inputs(&mut self) -> sunrise_shaders::GameInputs {
+        let (atlases, snapshot) = self.prepare_pack_atlases();
+        let mut macros = sunrise_shaders::Macros::default();
+        let (draws, inputs) = snapshot.build_inputs(
+            self.separate_ao,
+            &self.pack_lava_layers,
+            self.pack_terrain_bindings,
+            None,
+            &mut macros,
+        );
+        let separate_ao = self.separate_ao;
+        let lava_layers = self.pack_lava_layers.clone();
+        let terrain_bindings = self.pack_terrain_bindings;
+        self.apply_prepared_shader_pack(atlases, separate_ao, lava_layers, terrain_bindings, draws);
+        inputs
+    }
+    fn make_pack_atlases(&self, flat: bool) -> PackAtlases {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let layers = self
+            .sprite_textures
+            .iter()
+            .map(|t| t.depth_or_array_layers())
+            .sum();
+        let sprite = self.sprite_textures[0].width();
+        let anisotropy_bit = if self.texture_filtering == 2 {
+            u32::from(self.max_anisotropy).trailing_zeros()
+        } else {
+            0
+        };
+        let stitched = flat
+            .then(|| {
+                pack_atlas::PackAtlas::stitched(
+                    &self.device,
+                    &mut encoder,
+                    &self.sprite_textures,
+                    self.sprite_split,
+                    sprite,
+                    &self.sprite_native,
+                    self.mipmap_option,
+                    anisotropy_bit,
+                )
+            })
+            .flatten();
+        if flat && stitched.is_none() {
+            log::warn!(
+                "shader pack block atlas: the sprites don't stitch on this device, a grid instead"
+            );
+        }
+        let color = stitched.or_else(|| {
+            pack_atlas::PackAtlas::new(
+                &self.device,
+                &mut encoder,
+                &self.sprite_textures,
+                self.sprite_split,
+                layers,
+                sprite,
+            )
+        });
+        let materials = color.as_ref().and_then(|colour| {
+            let maps = self.pbr_maps.as_ref()?;
+            let make = |kind: usize, encoder: &mut wgpu::CommandEncoder| {
+                let arrays: Vec<_> = maps.iter().map(|pair| pair[kind].clone()).collect();
+                colour.material_for(&self.device, encoder, &arrays, layers)
+            };
+            Some([make(0, &mut encoder)?, make(1, &mut encoder)?])
+        });
+        self.queue.submit([encoder.finish()]);
+        PackAtlases { color, materials }
+    }
+    /// How terrain draws feed the pack's terrain programs, as `apply_prepared_shader_pack` last set.
     pub(crate) fn pack_terrain_draws(&self) -> pack_atlas::TerrainDraws {
         match (
             self.pack_terrain_flat,
@@ -827,16 +1002,11 @@ impl Renderer {
             (false, false, false) => pack_atlas::TerrainDraws::Attributes,
         }
     }
-    /// What the pack about to be loaded binds in its terrain programs' vertex stage
-    /// (`pack_atlas::TerrainBindings::of`), before `pack_inputs`: per-section draws read the
-    /// arena's pages, or else the normal stream, only where those programs still fit with them.
+    /// Sets the terrain vertex-stage bindings (`pack_atlas::TerrainBindings::of`) before `pack_inputs`.
     pub fn set_pack_terrain_bindings(&mut self, bindings: pack_atlas::TerrainBindings) {
         self.pack_terrain_bindings = bindings;
     }
-    /// The macros this renderer gives shader packs: the GL extensions this device has
-    /// (subgroups, when it has them), and the vendor, renderer and mipmap levels
-    /// (`Macros::define_renderer`); with them, the feature flags this device decides
-    /// (`define_device_features`).
+    /// Defines renderer, device feature, subgroup, and mod macros for shader packs.
     pub fn define_pack_macros(&self, macros: &mut sunrise_shaders::Macros) {
         macros.define_renderer(self.mipmaps);
         define_device_features(macros, self.adapter.get_downlevel_capabilities().flags);
@@ -847,7 +1017,6 @@ impl Renderer {
             macros.define(name, value);
         }
     }
-
     /// How the active translated shader pack binds mod pipeline `slot`.
     pub fn pack_override_state(&self, slot: usize) -> mod_api::PackOverrideState {
         match &self.pack_post {
@@ -861,10 +1030,7 @@ impl Renderer {
             _ => mod_api::PackOverrideState::NoPack,
         }
     }
-
-    /// The dimension the shader pack building or running was set for and Sunrise's HDR as it
-    /// was served then (`Post::hdr`): a pack set for another dimension or another answer is
-    /// loaded again.
+    /// Dimension and served HDR tonemap for the pending or running pack.
     pub fn shader_pack_loaded_for(&self) -> Option<(i32, Option<sunrise_shaders::Tonemap>)> {
         match &self.pack_loading {
             Some(loading) => Some((loading.dimension, loading.served)),
@@ -873,8 +1039,7 @@ impl Renderer {
     }
 }
 
-/// A built pack as `Renderer::poll_shader_pack` gives it: its dimension, label, start, and what
-/// `set_shader_pack` returns.
+/// Dimension, label, start time, and install result returned by `Renderer::poll_shader_pack`.
 pub type PackPoll = (
     i32,
     String,
@@ -885,9 +1050,7 @@ pub type PackPoll = (
 /// The section origins' vertex attribute (`section_instance`).
 const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![5=>Float32x4];
 
-/// The vertex buffers a pack's per-section terrain programs read: the arena's vertices, the
-/// sections' origins and the normal stream (`pack_atlas::NORMAL_ATTRIBUTES`), of which a
-/// pipeline takes `terrain_buffer_count`.
+/// Per-section terrain vertex buffers (arena vertices, section origins, optional normal stream).
 fn pack_terrain_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 3] {
     [
         Some(wgpu::VertexBufferLayout {
@@ -908,8 +1071,7 @@ fn pack_terrain_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 3] {
     ]
 }
 
-/// How many of `pack_terrain_buffers` a terrain program drawn as `draws` reads: the normal
-/// stream only with `TerrainDraws::Normals`.
+/// Number of `pack_terrain_buffers` bound for `draws` (3 with normal stream, 2 otherwise).
 fn terrain_buffer_count(draws: pack_atlas::TerrainDraws) -> usize {
     if draws == pack_atlas::TerrainDraws::Normals {
         3
@@ -918,9 +1080,7 @@ fn terrain_buffer_count(draws: pack_atlas::TerrainDraws) -> usize {
     }
 }
 
-/// The answers a device with `flags` gives to a pack's feature flags (spec 3.2) that depend on
-/// it: `PER_BUFFER_BLENDING` where wgpu draws colour targets that differ in blend
-/// (`DownlevelFlags::INDEPENDENT_BLEND`).
+/// Sets device-dependent feature flags (`PER_BUFFER_BLENDING`) on `macros`.
 pub(crate) fn define_device_features(
     macros: &mut sunrise_shaders::Macros,
     flags: wgpu::DownlevelFlags,

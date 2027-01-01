@@ -7,21 +7,23 @@ impl crate::game::ServerGame<'_> {
     /// or hurt by the fall.
     pub(in crate::game) fn native_farmland_trample(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         entity: mod_api::LivingRef,
         pos: BlockPos,
         state: BlockStateId,
         fall_distance: f64,
         cancel: &mut bool,
     ) {
-        self.fire_farmland_trample(entity, pos, state, fall_distance, cancel);
+        self.fire_farmland_trample(lp, entity, pos, state, fall_distance, cancel);
     }
 }
 
 impl crate::game::ServerGame<'_> {
     pub(in crate::game) fn apply_farmland_trample(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         trample: FarmlandTrample,
-        still: impl Fn(&Self) -> bool,
+        still: impl Fn(&Self, &crate::game::server_side::ServerTurn) -> bool,
         journalled: bool,
     ) -> bool {
         let FarmlandTrample {
@@ -30,18 +32,18 @@ impl crate::game::ServerGame<'_> {
             base,
             ..
         } = trample;
-        if !still(self) {
+        if !still(self, lp) {
             return false;
         }
         let at = [pos.x, pos.y, pos.z];
         // A section listener during the lift can change the decided cell too.
         // Validate after all such callbacks, with no callback between this check and the write.
-        self.push_entities_up(pos, state, base, |game| {
-            still(game)
+        self.push_entities_up(lp, pos, state, base, |game, lp| {
+            still(game, lp)
                 && if journalled {
-                    game.journal_set_block(at, base)
+                    game.journal_set_block(lp, at, base)
                 } else {
-                    game.level_set(at, base).is_ok()
+                    game.level_set(lp, at, base).is_ok()
                 }
         })
     }

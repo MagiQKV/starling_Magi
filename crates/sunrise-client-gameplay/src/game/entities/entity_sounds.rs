@@ -16,6 +16,7 @@ impl ClientGame<'_> {
 
     pub(in crate::game) fn client_play_player_bound_sound(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         event: &str,
         source: usize,
         volume: f32,
@@ -33,15 +34,16 @@ impl ClientGame<'_> {
         // `Level.playSound(Entity, Entity, ...)` draws `Level.soundSeedGenerator.nextLong()`,
         // not `ClientLevel.random`.
         let seed = self.client.audio.0.next_sound_seed();
-        self.play_client_level_sound(sound, seed);
+        self.play_client_level_sound(lp, sound, seed);
     }
 
     pub(in crate::game::client_side) fn sound_entity_state(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         id: u32,
     ) -> Option<SoundEntityState> {
         if self.client.remote.is_some() {
-            self.remote_sound_entity_state(id as i32)
+            self.remote_sound_entity_state(lp, id as i32)
         } else {
             None
         }

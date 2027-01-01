@@ -8,7 +8,7 @@ pub struct CrashSave {
     pub keep_owner_file: bool,
     hub_lost: bool,
     // Interrupted players' connections: their player-data, stats and advancement saves are skipped.
-    excluded: std::collections::BTreeSet<u32>,
+    excluded: std::collections::BTreeSet<u32>, // LOOKUP
 }
 
 impl CrashSave {

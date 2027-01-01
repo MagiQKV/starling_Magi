@@ -14,10 +14,11 @@ impl crate::game::ServerGame<'_> {
     /// fast.
     pub(in crate::game) fn native_xp_orb_targeting(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         orb: EntityRef,
         scan_distance: f64,
         following: &mut Option<PlayerRef>,
     ) {
-        self.fire_xp_orb_targeting(orb, scan_distance, following);
+        self.fire_xp_orb_targeting(lp, orb, scan_distance, following);
     }
 }

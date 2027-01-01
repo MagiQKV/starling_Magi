@@ -128,6 +128,10 @@ pub trait ClientSession {
     fn client_boss_bars(&self) -> Result<Option<Vec<ClientBossBarEntry>>, ClientSessionReadError> {
         Err(ClientSessionReadError::Unavailable)
     }
+    /// The open server dialog's title, body, input metadata (never current values), and button labels in sent order, including during configuration; `Ok(None)` when none is open, read-only. Side: client.
+    fn client_dialog_view(&self) -> Result<Option<ClientDialogView>, ClientSessionReadError> {
+        Err(ClientSessionReadError::Unavailable)
+    }
 }
 /// The commands service, reached through its host.
 pub trait Commands {
@@ -188,7 +192,7 @@ pub trait Commands {
     /// another level (`execute in minecraft:the_nether run tp Alex 0 70 0`)
     /// happens at the next tick's start, as the console's. Whether it ran
     /// without failing. During a guest's turn, live players (including the
-    /// acting player) are reachable; displaced outer players are excluded
+    /// acting player) are reachable; suspended players are excluded
     /// from name, UUID and selector resolution on this path only.
     fn run_command(&mut self, line: &str) -> bool {
         unimplemented!("Commands::run_command")

@@ -145,8 +145,6 @@ pub struct ArrowState {
     /// The block it stuck in (`lastState`).
     pub last_state: Option<BlockStateId>,
     pub pickup: Pickup,
-    /// Its entity type is `SpectralArrow` (the type is its own, not the pickup item's).
-    pub spectral: bool,
     /// `SpectralArrow` saved duration; its constructor default is 200.
     pub spectral_duration: i32,
     /// `pickupItemStack`: what picking the arrow up gives.
@@ -258,7 +256,6 @@ impl ArrowState {
             shake: 0,
             last_state: None,
             pickup: Pickup::Disallowed,
-            spectral: false,
             spectral_duration: 200,
             pickup_item: crate::items::ItemStack::new("minecraft:arrow", 1),
             fired_from_weapon: None,

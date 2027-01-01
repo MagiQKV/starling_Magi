@@ -7,16 +7,18 @@ use super::{
     data::{SyncData, json_to_nbt},
     recipes::{BookIngredient, BookProjections, BookRecipe, BookRecipeKind},
 };
+use crate::fast_hash::FxHashMap;
 use crate::{
     advancements::{Progress, Tree},
     recipe_book::{Category, RecipeIndex, Settings, crafting_category, crafting_station},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 use sunrise_core::vanilla_bytes::Writer;
 use sunrise_protocol::buf::Codec;
+use sunrise_world::loot::bind::{GenerationSources, LootGeneration};
 
 #[derive(Clone)]
 pub struct ServerAdvancements {
@@ -24,10 +26,10 @@ pub struct ServerAdvancements {
     kids: Vec<Vec<usize>>,
     layout: Vec<Option<(i32, f32)>>,
     /// Typed recipe-book projections built once from the decoded load cohort.
-    pub(super) recipes: BTreeMap<String, BookRecipe>,
+    pub(super) book_recipes: BTreeMap<String, BookRecipe>, // LOOKUP
     displays: RecipeIndex,
     /// RecipeManager.unpackRecipeInfo's group numbers.
-    groups: HashMap<String, i32>,
+    groups: FxHashMap<String, i32>, // LOOKUP
 }
 
 /// What the first tick sends: ClientboundRecipeBookAddPacket's payload (when
@@ -52,8 +54,13 @@ impl ServerAdvancements {
         resources: &Path,
         overlay: &sunrise_world::loot::PackOverlay,
         projections: BookProjections,
+        generation: std::sync::Arc<LootGeneration>,
+        sources: &dyn GenerationSources,
     ) -> Self {
-        Self::from_tree(Tree::shared(&resources.join("data"), overlay), projections)
+        Self::from_tree(
+            Tree::shared(&resources.join("data"), overlay, generation, sources),
+            projections,
+        )
     }
 
     pub(super) fn from_tree(tree: std::sync::Arc<Tree>, projections: BookProjections) -> Self {
@@ -63,7 +70,7 @@ impl ServerAdvancements {
             tree,
             kids,
             layout,
-            recipes: projections.recipes,
+            book_recipes: projections.recipes,
             displays: projections.displays,
             groups: projections.groups,
         }
@@ -145,7 +152,7 @@ impl ServerAdvancements {
 
     /// Drop progress for advancements or criteria absent from the reloaded tree.
     pub fn prune_progress(&self, progress: &mut Progress) {
-        let by_id: HashMap<&str, &crate::advancements::Advancement> =
+        let by_id: FxHashMap<&str, &crate::advancements::Advancement> = // LOOKUP
             self.tree.list.iter().map(|a| (a.id.as_str(), a)).collect();
         progress
             .criteria
@@ -520,7 +527,7 @@ impl ServerAdvancements {
     /// highlighted, and with a notification unless the recipe turns it off.
     fn book_entries(&self, id: &str, sync: &SyncData, flags: i8) -> Vec<Vec<u8>> {
         let ids = self.displays.display_ids(id);
-        let Some(recipe) = self.recipes.get(id) else {
+        let Some(recipe) = self.book_recipes.get(id) else {
             return Vec::new();
         };
         if matches!(recipe.kind, BookRecipeKind::Transmute { .. }) {
@@ -935,7 +942,7 @@ impl ServerAdvancements {
         advancements.layout = tree.layout();
         advancements.tree = std::sync::Arc::new(tree);
         advancements.displays = projections.displays;
-        advancements.recipes = projections.recipes;
+        advancements.book_recipes = projections.recipes;
         advancements
     }
 }
@@ -943,6 +950,7 @@ impl ServerAdvancements {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::advancements::NoSources;
     use serde_json::Value;
     use std::path::PathBuf;
     use sunrise_protocol::{
@@ -950,6 +958,7 @@ mod tests {
         item::Stack,
         packets::recipes::{HolderSet, RecipeBookEntry, RecipeDisplay, SlotDisplay},
     };
+    use sunrise_world::loot::default_generation;
 
     /// The registries `book_entries` looks up, in the game's order
     /// (`RecipeBookCategories` and the two display registries).
@@ -1056,6 +1065,8 @@ mod tests {
             &sunrise_world::loot::PackOverlay::NONE,
             &defaults,
             &server_sources(root, &sunrise_world::loot::PackOverlay::NONE),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         let entries = sync
@@ -1077,7 +1088,7 @@ mod tests {
         };
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../sunrise-client/tests/fixtures/advancement-icons/data");
-        let tree = Tree::load(&root);
+        let tree = Tree::load(&root, default_generation(), &NoSources);
         let mut sync = SyncData::empty();
         sync.advancements.kids = tree.children();
         sync.advancements.layout = tree.layout();
@@ -1324,8 +1335,15 @@ mod tests {
             None => sunrise_world::loot::PackOverlay::NONE,
         };
         let defaults = sunrise_world::item_defaults::read(&root).unwrap();
-        let sync =
-            SyncData::load(&root, &overlay, &defaults, &server_sources(&root, &overlay)).unwrap();
+        let sync = SyncData::load(
+            &root,
+            &overlay,
+            &defaults,
+            &server_sources(&root, &overlay),
+            default_generation(),
+            &NoSources,
+        )
+        .unwrap();
         // What the craft hands the book: find_with over the crafting
         // copy, the way award_crafted calls it.
         let items = crate::items::Items::catalog(&root, &overlay, &defaults).unwrap();
@@ -1573,6 +1591,8 @@ mod tests {
             &sunrise_world::loot::PackOverlay::NONE,
             &defaults,
             &server_sources(&root, &sunrise_world::loot::PackOverlay::NONE),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         let item = |n: &str| sync.id("minecraft:item", n).unwrap();
@@ -1624,8 +1644,15 @@ mod tests {
         )];
         let overlay = sunrise_world::loot::PackOverlay::new(&packs);
         let defaults = sunrise_world::item_defaults::read(&root).unwrap();
-        let sync =
-            SyncData::load(&root, &overlay, &defaults, &server_sources(&root, &overlay)).unwrap();
+        let sync = SyncData::load(
+            &root,
+            &overlay,
+            &defaults,
+            &server_sources(&root, &overlay),
+            default_generation(),
+            &NoSources,
+        )
+        .unwrap();
         let item = |n: &str| sync.id("minecraft:item", n).unwrap();
         let mut r = Reader::new(&sync.recipes);
         for _ in 0..r.varint().unwrap() {
@@ -1718,7 +1745,15 @@ mod tests {
                 std::fs::write(path, file).unwrap();
             }
             let sources = server_sources(&root, &PackOverlay::NONE);
-            let sync = SyncData::load(&root, &PackOverlay::NONE, &defaults, &sources).unwrap();
+            let sync = SyncData::load(
+                &root,
+                &PackOverlay::NONE,
+                &defaults,
+                &sources,
+                default_generation(),
+                &NoSources,
+            )
+            .unwrap();
             let recipes =
                 Recipes::from_resolved(&root, &items, &PackOverlay::NONE, &sources).unwrap();
             let stations = StationRecipes::from_sources(&items, &sources);
@@ -1813,6 +1848,8 @@ mod tests {
             &sunrise_world::loot::PackOverlay::NONE,
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &server_sources(&root, &sunrise_world::loot::PackOverlay::NONE),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         let packed = SyncData::load(
@@ -1820,6 +1857,8 @@ mod tests {
             &overlay,
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &server_sources(&root, &overlay),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         let over = SyncData::load_over(
@@ -1829,6 +1868,8 @@ mod tests {
             &packed,
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &server_sources(&root, &overlay),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         let full = SyncData::load_with_kept(
@@ -1838,11 +1879,16 @@ mod tests {
             Some(&packed),
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &server_sources(&root, &overlay),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         assert_ne!(full.recipes, vanilla.recipes, "the pack's recipe is sent");
         assert_eq!(over.recipes, full.recipes);
-        assert_eq!(over.advancements.recipes, full.advancements.recipes);
+        assert_eq!(
+            over.advancements.book_recipes,
+            full.advancements.book_recipes
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1875,6 +1921,8 @@ mod tests {
             &sunrise_world::loot::PackOverlay::NONE,
             &defaults,
             &server_sources(&root, &sunrise_world::loot::PackOverlay::NONE),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         assert_eq!(
@@ -1970,8 +2018,15 @@ mod tests {
         )];
         let overlay = sunrise_world::loot::PackOverlay::new(&packs);
         let defaults = sunrise_world::item_defaults::read(&root).unwrap();
-        let sync =
-            SyncData::load(&root, &overlay, &defaults, &server_sources(&root, &overlay)).unwrap();
+        let sync = SyncData::load(
+            &root,
+            &overlay,
+            &defaults,
+            &server_sources(&root, &overlay),
+            default_generation(),
+            &NoSources,
+        )
+        .unwrap();
         let entries = sync.advancements.book_entries(
             "minecraft:copper_ingot_from_smelting_raw_copper",
             &sync,
@@ -2068,6 +2123,8 @@ mod tests {
             none,
             &sunrise_world::item_defaults::read(&root).unwrap(),
             &server_sources(&root, none),
+            default_generation(),
+            &NoSources,
         )
         .unwrap();
         let items = Items::catalog(
@@ -2086,7 +2143,7 @@ mod tests {
             .map(|e| (e.id.clone(), e.display_id, e.group.clone()))
             .collect();
         let mut sent = Vec::new();
-        for id in sync.advancements.recipes.keys() {
+        for id in sync.advancements.book_recipes.keys() {
             for bytes in sync.advancements.book_entries(id, &sync, 0) {
                 sent.push(RecipeBookEntry::read(&mut Reader::new(&bytes)).unwrap());
             }

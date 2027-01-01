@@ -1,14 +1,28 @@
-//! `/compute` (ComputeCommand): context number providers
-//! (`context_int_provider`, `context_float_provider`) evaluated in a loot
-//! context of the source, optionally with a block or a target entity.
+//! `/compute` (ComputeCommand): context number providers over the loot engine, and the command loot helpers it shares.
 use super::{Arg, Context, R, Target, err};
+use crate::game::ServerGame;
+use crate::game::loot_facts::{level_id_for_loan, loot_operands};
+use crate::game::loot_rolls::{Subject, SubjectReads};
+use crate::game::server_side::ServerTurn;
+use crate::game::server_side::level_loan::LevelLoanScope;
 use serde_json::Value;
-use std::borrow::Cow;
+use std::sync::Arc;
 use sunrise_command::CommandError;
+use sunrise_core::geometry::Vec3;
 use sunrise_core::java_number::float_to_string;
+use sunrise_core::nbt::Tag;
+use sunrise_core::position::BlockPos;
+use sunrise_core::random::LevelRandom;
 use sunrise_game_data::text::Text;
-use sunrise_level::providers::{ConditionContext, Evaluation};
-use sunrise_sim::advancements::{self as adv, EntityView};
+use sunrise_gameplay_common::game::container_loot_level::OwnedNbt;
+use sunrise_level::world::loan::RandomLoan;
+use sunrise_world::loot::LootToolAccess;
+use sunrise_world::loot::access::{
+    BlockFacts, LootCx, LootFacts, LootLevelReads, LootNbtRead, LootOps, LootParam, ParamSet,
+};
+use sunrise_world::loot::bind::{InlineKind, InlineNode, InlineRoot, LootGeneration};
+use sunrise_world::loot::providers::{ProviderFailure, eval_float_unsafe, eval_int_unsafe};
+use sunrise_world::loot::visit::VisitStack;
 
 /// The loot context parameters of `LootContextSources`.
 #[derive(Clone, Copy, Default)]
@@ -19,66 +33,83 @@ pub struct ComputeContext {
     pub target: Option<Target>,
     /// `INTERACTING_ENTITY` (the player a composter's `addLayer` names).
     pub interacting: Option<Target>,
-    /// A context with no `THIS_ENTITY` (`LootContextParamSets.BLOCK_INTERACT`)
-    /// and this `ORIGIN`, instead of the command source's entity and position.
+    /// A context with no `THIS_ENTITY` and this `ORIGIN` (`BLOCK_INTERACT`), instead of the source's entity and position.
     pub without_this: Option<[f64; 3]>,
-}
-
-/// The entities and origin of a compute context's conditions: `this` and the
-/// origin come from the command source unless the context has no `this`.
-pub(in crate::game) fn context_entities<'a>(
-    c: &ComputeContext,
-    source_this: Option<&'a EntityView>,
-    source_pos: [f64; 3],
-    target: Option<&'a EntityView>,
-    interacting: Option<&'a EntityView>,
-) -> adv::Entities<'a> {
-    adv::Entities {
-        this: source_this.filter(|_| c.without_this.is_none()),
-        origin: c.without_this.unwrap_or(source_pos),
-        tool: None,
-        event_block: None,
-        target,
-        interacting,
-    }
 }
 
 /// An ArithmeticException's message.
 pub(in crate::game) type Arith = String;
 
-pub(in crate::game) struct ComputeCondition<'g, 'res> {
-    pub(in crate::game) game: &'g crate::game::ServerGame<'res>,
-    pub(in crate::game) context: &'g ComputeContext,
+const NO_LOOT_TABLES: &str = "the world's loot tables are not loaded";
+const STALE_SUBJECT: &str = "a loot context entity is stale or has no registry row";
+
+/// The facts of a command's loot context: its ORIGIN, and the BLOCK_STATE and TOOL when it has them.
+pub(in crate::game) fn command_facts<'a>(
+    origin: [f64; 3],
+    block: Option<BlockFacts<'a>>,
+    tool: Option<&'a dyn LootToolAccess>,
+) -> LootFacts<'a> {
+    let mut set = ParamSet::default().with(LootParam::Origin);
+    if block.is_some() {
+        set = set.with(LootParam::BlockState);
+    }
+    if tool.is_some() {
+        set = set.with(LootParam::Tool);
+    }
+    LootFacts {
+        set,
+        origin: Some(Vec3::new(origin[0], origin[1], origin[2])),
+        this: None,
+        interacting: None,
+        target: None,
+        attacker: None,
+        direct_attacker: None,
+        last_damage_player: None,
+        damage: None,
+        tool,
+        tool_extra: None,
+        explosion_radius: None,
+        block,
+        enchantment_level: None,
+        enchantment_active: None,
+        container: None,
+        luck: 0.0,
+    }
 }
 
-impl<'v> ConditionContext<'v> for ComputeCondition<'_, '_> {
-    fn named(&self, id: &str) -> Option<Cow<'v, Value>> {
-        self.game
-            .provider_file("minecraft:predicate", id)
-            .map(Cow::Owned)
-    }
+/// A loan that did not open, lend or restore ends the command; the fault is the log's.
+pub(in crate::game) fn loan_failed(fault: impl std::fmt::Debug) -> CommandError {
+    log::error!("a command's level random loan failed: {fault:?}");
+    err("command.failed", &[])
+}
 
-    fn kind<'n>(&self, condition: &'n Value) -> Option<&'n str> {
-        condition
-            .get("type")
-            .or_else(|| condition.get("condition"))?
-            .as_str()
-    }
+/// A loot failure of a command, with the message the evaluator gave.
+pub(in crate::game) fn loot_failed(message: impl Into<String>) -> CommandError {
+    CommandError::new(Text::literal(message.into()))
+}
 
-    fn chance<'n>(&self, condition: &'n Value) -> Option<&'n Value> {
-        Some(&condition["chance"])
-    }
+/// A context provider's value, as the bound root's kind gives it.
+enum Computed {
+    Int(i32),
+    Float(f32),
+}
 
-    fn singleton_terms(&self) -> bool {
-        false
-    }
+/// The context's entities and block entity, resolved before the roll borrows the game.
+struct ComputeSubjects {
+    this: Option<Subject>,
+    target: Option<Subject>,
+    interacting: Option<Subject>,
+    block_nbt: Option<OwnedNbt>,
+}
 
-    fn leaf(&mut self, condition: &Value) -> bool {
-        self.game.compute_leaf(condition, self.context)
+fn provider_message(failure: ProviderFailure) -> Arith {
+    match failure {
+        ProviderFailure::Arithmetic(arithmetic) => arithmetic.0,
+        ProviderFailure::Loot(error) => error.to_string(),
     }
 }
 
-impl crate::game::ServerGame<'_> {
+impl ServerGame<'_> {
     /// A provider argument: its registry id (None when inline) and value.
     pub(in crate::game::server_side) fn provider_arg(
         &self,
@@ -89,6 +120,7 @@ impl crate::game::ServerGame<'_> {
             Some(Arg::Resource(s) | Arg::Str(s)) => s.clone(),
             _ => return Err(err("command.failed", &[])),
         };
+        // java-string: command arg, not vanilla
         let first = raw.trim_start().chars().next().unwrap_or(' ');
         if first == '{' || first == '[' || first == '-' || first.is_ascii_digit() || first == '"' {
             let (tag, _) = sunrise_core::nbt::parse_snbt(&raw)
@@ -108,14 +140,15 @@ impl crate::game::ServerGame<'_> {
     /// The compute context the command's source literal selects.
     pub(in crate::game::server_side) fn compute_context(
         &mut self,
+        lp: &mut ServerTurn,
         ctx: &Context,
     ) -> R<ComputeContext> {
         let mut c = ComputeContext::default();
         if ctx.literals.iter().any(|l| l == "block") && ctx.get("computePos").is_some() {
-            c.block = Some(self.block_pos_arg(ctx, "computePos")?);
+            c.block = Some(self.block_pos_arg(lp, ctx, "computePos")?);
         }
         if ctx.get("computeTarget").is_some() {
-            let t = self.entities(ctx, "computeTarget", false)?;
+            let t = self.entities(lp, ctx, "computeTarget", false)?;
             if t.len() > 1 {
                 return Err(err("argument.entity.toomany", &[]));
             }
@@ -124,7 +157,11 @@ impl crate::game::ServerGame<'_> {
         Ok(c)
     }
     /// `ComputeCommand.computeAsInt` / `computeAsFloat`.
-    pub(in crate::game::server_side) fn cmd_compute(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_compute(
+        &mut self,
+        lp: &mut ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let integer = ctx.literals.iter().any(|l| l == "integer");
         let registry = if integer {
             "minecraft:context_int_provider"
@@ -132,7 +169,7 @@ impl crate::game::ServerGame<'_> {
             "minecraft:context_float_provider"
         };
         let (id, provider) = self.provider_arg(ctx, registry)?;
-        let c = self.compute_context(ctx)?;
+        let c = self.compute_context(lp, ctx)?;
         let invalid = |value: String| -> CommandError {
             match &id {
                 Some(id) => CommandError::new(Text::translate(
@@ -156,22 +193,22 @@ impl crate::game::ServerGame<'_> {
             ),
         };
         if integer {
-            let result = self.provider_int(&provider, &c).map_err(invalid)?;
-            self.feedback(exact(result));
+            let result = self.provider_int(lp, &provider, &c).map_err(invalid)?;
+            self.feedback(lp, exact(result));
             return Ok(result);
         }
         let scale = match ctx.get("scale") {
             Some(Arg::Float(s)) => *s,
             _ => 1.0,
         };
-        let original = self.provider_float(&provider, &c).map_err(invalid)?;
+        let original = self.provider_float(lp, &provider, &c).map_err(invalid)?;
         if !original.is_finite() {
             return Err(invalid(float_to_string(original)));
         }
         // Mth.floor(original * scale)
         let result = (original * scale).floor() as i32;
         if result as f32 == original {
-            self.feedback(exact(result));
+            self.feedback(lp, exact(result));
         } else {
             let original_text = Text::literal(float_to_string(original));
             let message = match &id {
@@ -188,165 +225,214 @@ impl crate::game::ServerGame<'_> {
                     &[original_text, Text::literal(result.to_string())],
                 ),
             };
-            self.feedback(message);
+            self.feedback(lp, message);
         }
         Ok(result)
     }
 
+    /// The live loot generation a command binds against.
+    pub(in crate::game) fn command_generation(
+        &mut self,
+        lp: &ServerTurn,
+    ) -> Result<Arc<LootGeneration>, String> {
+        let ops = loot_operands(self, lp).ok_or_else(|| NO_LOOT_TABLES.to_owned())?;
+        Ok(Arc::clone(&ops.generation))
+    }
+
+    /// One command argument bound on top of the live generation: the only parser of an inline loot value.
+    pub(in crate::game) fn bind_command_loot(
+        &mut self,
+        lp: &ServerTurn,
+        kind: InlineKind,
+        value: &Value,
+        path: &str,
+    ) -> Result<InlineNode, String> {
+        let ops = loot_operands(self, lp).ok_or_else(|| NO_LOOT_TABLES.to_owned())?;
+        ops.generation
+            .bind_inline(kind, value, &ops.generation_sources(), path)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Runs `stretch` on the level random lent for it, and gives the random back.
+    fn with_compute_random<T>(
+        &mut self,
+        lp: &mut ServerTurn,
+        stretch: impl FnOnce(&mut Self, &mut ServerTurn, &mut LevelRandom) -> Result<T, Arith>,
+    ) -> Result<T, Arith> {
+        let id = level_id_for_loan(self, lp)
+            .ok_or_else(|| "the level is not loaded: its random cannot be lent".to_owned())?;
+        let mut scope = LevelLoanScope::<RandomLoan>::open(self, lp, id)
+            .map_err(|error| format!("the level random cannot be lent: {error:?}"))?;
+        let out = scope.run(|game, lp, loan| stretch(game, lp, &mut loan.random));
+        scope
+            .finish()
+            .map_err(|fault| format!("the level random was not restored: {fault:?}"))?;
+        out.map_err(|fault| format!("the level random is not lent: {fault:?}"))?
+    }
+
     // ---- evaluation ---------------------------------------------------------------
 
-    pub fn provider_int(&mut self, v: &Value, c: &ComputeContext) -> Result<i32, Arith> {
-        let providers = self.active_providers().clone();
-        let mut random = self.common.world.random.clone();
-        let result = Evaluation::new(&providers, &mut random).int(
-            v,
-            &mut ComputeCondition {
-                game: self,
-                context: c,
-            },
-        );
-        self.common.world.random = random;
-        result
+    pub fn provider_int(
+        &mut self,
+        lp: &mut ServerTurn,
+        v: &Value,
+        c: &ComputeContext,
+    ) -> Result<i32, Arith> {
+        self.with_compute_random(lp, |game, lp, random| {
+            game.provider_int_with(lp, v, c, random)
+        })
     }
 
-    pub fn provider_float(&mut self, v: &Value, c: &ComputeContext) -> Result<f32, Arith> {
-        let providers = self.active_providers().clone();
-        let mut random = self.common.world.random.clone();
-        let result = Evaluation::new(&providers, &mut random).float(
-            v,
-            &mut ComputeCondition {
-                game: self,
-                context: c,
-            },
-        );
-        self.common.world.random = random;
-        result
+    pub fn provider_float(
+        &mut self,
+        lp: &mut ServerTurn,
+        v: &Value,
+        c: &ComputeContext,
+    ) -> Result<f32, Arith> {
+        self.with_compute_random(lp, |game, lp, random| {
+            game.provider_float_with(lp, v, c, random)
+        })
     }
-}
 
-use sunrise_gameplay_common::game::tables::GameItems as _;
-
-#[cfg(test)]
-pub(in crate::game) mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::collections::BTreeMap;
-
-    /// A world with nothing in it: the entity conditions under test read none of it.
-    pub(in crate::game) struct Void;
-    impl adv::World for Void {
-        fn is_loaded(&self, _: [i32; 3]) -> bool {
-            false
-        }
-        fn dimension(&self) -> &str {
-            "minecraft:overworld"
-        }
-        fn weather(&self) -> (bool, bool) {
-            (false, false)
-        }
-        fn biome(&self, _: [i32; 3]) -> String {
-            String::new()
-        }
-        fn structures(&self, _: [i32; 3]) -> Vec<String> {
-            Vec::new()
-        }
-        fn block(&self, _: [i32; 3]) -> (String, BTreeMap<String, String>) {
-            ("minecraft:air".into(), BTreeMap::new())
-        }
-        fn fluid(&self, _: [i32; 3]) -> Option<String> {
-            None
-        }
-        fn can_see_sky(&self, _: [i32; 3]) -> bool {
-            false
-        }
-        fn light(&self, _: [i32; 3]) -> i32 {
-            0
-        }
-        fn smokey(&self, _: [i32; 3]) -> bool {
-            false
-        }
-        fn in_tag(&self, _: &str, _: &str, _: &str) -> bool {
-            false
+    /// `ContextIntProvider.getIntUnsafe` of `v` in the compute context, drawing from `random`.
+    pub(in crate::game) fn provider_int_with(
+        &mut self,
+        lp: &mut ServerTurn,
+        v: &Value,
+        c: &ComputeContext,
+        random: &mut LevelRandom,
+    ) -> Result<i32, Arith> {
+        match self.provider_with(lp, v, c, random, InlineKind::IntProvider)? {
+            Computed::Int(value) => Ok(value),
+            Computed::Float(_) => Err("the bound provider is not an int provider".to_owned()),
         }
     }
 
-    pub(in crate::game) fn view(kind: &str, position: [f64; 3]) -> EntityView {
-        EntityView {
-            kind: kind.into(),
-            position,
-            ..Default::default()
+    /// `ContextFloatProvider.getFloatUnsafe` of `v` in the compute context, drawing from `random`.
+    fn provider_float_with(
+        &mut self,
+        lp: &mut ServerTurn,
+        v: &Value,
+        c: &ComputeContext,
+        random: &mut LevelRandom,
+    ) -> Result<f32, Arith> {
+        match self.provider_with(lp, v, c, random, InlineKind::FloatProvider)? {
+            Computed::Float(value) => Ok(value),
+            Computed::Int(_) => Err("the bound provider is not a float provider".to_owned()),
         }
     }
 
-    pub(in crate::game) fn holds(cond: &Value, entities: &adv::Entities) -> bool {
-        adv::conditions(cond, entities, &Void)
-    }
-
-    pub(in crate::game) fn of_type(who: &str, kind: &str) -> Value {
-        json!({"condition": "minecraft:entity_properties", "entity": who,
-            "predicate": {"minecraft:entity_type": kind}})
-    }
-
-    /// A command context's `this` and origin are the source's; `target_entity`
-    /// and `interacting_entity` are the ones the context carries.
-    #[test]
-    fn a_compute_context_selects_the_entities_it_carries() {
-        let (source, target, actor) = (
-            view("minecraft:player", [0.0; 3]),
-            view("minecraft:cow", [0.0; 3]),
-            view("minecraft:zombie", [0.0; 3]),
-        );
-        let c = ComputeContext::default();
-        let e = context_entities(
-            &c,
-            Some(&source),
-            [1.0, 2.0, 3.0],
-            Some(&target),
-            Some(&actor),
-        );
-        assert_eq!(e.origin, [1.0, 2.0, 3.0]);
-        assert!(holds(&of_type("this", "minecraft:player"), &e));
-        assert!(holds(&of_type("target_entity", "minecraft:cow"), &e));
-        assert!(!holds(&of_type("target_entity", "minecraft:zombie"), &e));
-        assert!(holds(
-            &of_type("interacting_entity", "minecraft:zombie"),
-            &e
-        ));
-        let bare = context_entities(&c, Some(&source), [0.0; 3], None, None);
-        assert!(!holds(&of_type("target_entity", "minecraft:cow"), &bare));
-        assert!(!holds(
-            &of_type("interacting_entity", "minecraft:zombie"),
-            &bare
-        ));
-    }
-
-    /// `BLOCK_INTERACT` (the composter) has no `THIS_ENTITY` and measures from
-    /// the block's centre, whoever ran the command or whatever the source is.
-    #[test]
-    fn a_context_without_this_measures_from_its_own_origin() {
-        let source = view("minecraft:player", [0.5, 64.0, 0.5]);
-        let actor = view("minecraft:player", [10.5, 64.0, 0.5]);
-        let c = ComputeContext {
-            without_this: Some([10.5, 64.0, 0.5]),
-            ..ComputeContext::default()
+    /// `LootContextSources`: the source's entity unless the context has none, and the target, interacting entity and block entity it names.
+    fn compute_subjects(
+        &self,
+        lp: &ServerTurn,
+        c: &ComputeContext,
+    ) -> Result<ComputeSubjects, Arith> {
+        let this = match c.without_this {
+            Some(_) => None,
+            None => self
+                .source_entity(lp)
+                .and_then(|source| self.loot_subject(lp, source)),
         };
-        let e = context_entities(&c, Some(&source), source.position, None, Some(&actor));
-        assert!(!holds(&of_type("this", "minecraft:player"), &e));
-        assert!(holds(
-            &of_type("interacting_entity", "minecraft:player"),
-            &e
-        ));
-        // The interacting player stands on the origin, ten blocks from the source.
-        let near = json!({"condition": "minecraft:entity_properties", "entity": "interacting_entity",
-            "predicate": {"minecraft:distance": {"absolute": {"max": 1.0}}}});
-        assert!(holds(&near, &e));
-        let from_source = context_entities(
-            &ComputeContext::default(),
-            Some(&source),
-            source.position,
-            None,
-            Some(&actor),
+        let target = c
+            .target
+            .map(|target| {
+                self.loot_subject(lp, target)
+                    .ok_or_else(|| STALE_SUBJECT.to_owned())
+            })
+            .transpose()?;
+        let interacting = c
+            .interacting
+            .and_then(|interacting| self.loot_subject(lp, interacting));
+        let block_nbt = c
+            .block
+            .and_then(|pos| match self.block_entity_nbt(lp, pos)? {
+                Tag::Compound(compound) => Some(OwnedNbt(compound)),
+                _ => None,
+            });
+        Ok(ComputeSubjects {
+            this,
+            target,
+            interacting,
+            block_nbt,
+        })
+    }
+
+    /// One context provider of `kind` evaluated in the compute context, drawing from `random`.
+    fn provider_with(
+        &mut self,
+        lp: &mut ServerTurn,
+        v: &Value,
+        c: &ComputeContext,
+        random: &mut LevelRandom,
+        kind: InlineKind,
+    ) -> Result<Computed, Arith> {
+        let origin = c.without_this.unwrap_or_else(|| self.source_position(lp));
+        let subjects = self.compute_subjects(lp, c)?;
+        let node = self.bind_command_loot(lp, kind, v, "provider")?;
+        let capture = self.capture_roll(
+            lp,
+            node.read_needs(),
+            [&subjects.this, &subjects.target, &subjects.interacting]
+                .into_iter()
+                .flatten(),
         );
-        assert!(!holds(&near, &from_source));
+        let mut ops = loot_operands(self, lp).ok_or_else(|| NO_LOOT_TABLES.to_owned())?;
+        let scope = ops.entity_scope_with(&capture);
+        let this = subjects.this.as_ref().and_then(|this| this.reads(scope));
+        let target = subjects
+            .target
+            .as_ref()
+            .map(|target| target.reads(scope).ok_or_else(|| STALE_SUBJECT.to_owned()))
+            .transpose()?;
+        let interacting = subjects
+            .interacting
+            .as_ref()
+            .and_then(|interacting| interacting.reads(scope));
+        let (reads, _pool, mut effects, caps) = ops.split();
+        let block_entity = subjects
+            .block_nbt
+            .as_ref()
+            .map(|nbt| nbt as &dyn LootNbtRead);
+        let block = c.block.map(|p| BlockFacts {
+            entity: block_entity,
+            ..reads.block(BlockPos::new(p[0], p[1], p[2]))
+        });
+        let mut facts = command_facts(origin, block, None);
+        facts.this = this.as_ref().map(SubjectReads::facts);
+        facts.target = target.as_ref().map(SubjectReads::facts);
+        facts.interacting = interacting.as_ref().map(SubjectReads::facts);
+        facts.set = [
+            (facts.this.is_some(), LootParam::ThisEntity),
+            (facts.target.is_some(), LootParam::TargetEntity),
+            (facts.interacting.is_some(), LootParam::InteractingEntity),
+            (
+                block.is_some() && block_entity.is_some(),
+                LootParam::BlockEntity,
+            ),
+        ]
+        .into_iter()
+        .filter(|(present, _)| *present)
+        .fold(facts.set, |set, (_, param)| set.with(param));
+        let mut cx = LootCx {
+            ops: LootOps {
+                facts: &facts,
+                reads: &reads,
+                items: &caps,
+                dynamic: None,
+                effects: &mut effects,
+            },
+            stream: random,
+        };
+        let mut visit = VisitStack::default();
+        match node.root {
+            InlineRoot::Int(id) => eval_int_unsafe(&node.generation, id, &mut cx, &mut visit)
+                .map(Computed::Int)
+                .map_err(provider_message),
+            InlineRoot::Float(id) => eval_float_unsafe(&node.generation, id, &mut cx, &mut visit)
+                .map(Computed::Float)
+                .map_err(provider_message),
+            _ => Err("the bound provider is not a number provider".to_owned()),
+        }
     }
 }

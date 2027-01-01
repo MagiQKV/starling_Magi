@@ -24,7 +24,7 @@ impl ModBookIndex {
 }
 
 impl<'a> ModBookPanel<'a> {
-    /// Stable category order, shared by tabs and the per-book search tab.
+    /// Declared order, shared by tabs and the per-book search tab.
     pub fn categories(&self) -> impl Iterator<Item = &'a RecipeBookCategory> + '_ {
         self.index
             .search_categories(self.book.as_str())

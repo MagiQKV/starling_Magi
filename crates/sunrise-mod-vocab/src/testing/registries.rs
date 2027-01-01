@@ -1,15 +1,16 @@
-//! The registries fake: item reports, items with slots of their own, and the loaded mods.
-use crate::{ItemStack, Tag};
-use std::collections::{HashMap, HashSet};
+//! The registries fake: item reports, item slots, content menu types, and loaded mods.
+use crate::{ItemStack, MenuKey, Tag};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // no wire: in-process testing harness state, not a mod boundary payload.
-/// The registries a test reads: each item's default components (its item report), the items
-/// that hold slots of their own, and the mods loaded beside the one under test.
+/// Fake registries: item components, item slots, content menu types, and loaded mods.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct FakeRegistries {
     components: HashMap<(String, String), Tag>,
     containers: HashMap<String, usize>,
+    menus: BTreeMap<String, usize>,
+    menu_keys: Vec<MenuKey>,
     loaded: HashSet<String>,
     fluid_sounds: HashMap<String, (&'static str, &'static str)>,
     fluid_buckets: HashMap<String, String>,
@@ -59,6 +60,28 @@ impl FakeRegistries {
     pub fn item_slots(&mut self, item: &str, slots: usize) -> &mut Self {
         self.containers.insert(item.to_owned(), slots);
         self
+    }
+    /// Declares content menu type `id` with `data_slots` on this fake and returns its `MenuKey`.
+    pub fn menu_type(&mut self, id: &str, data_slots: usize) -> Result<MenuKey, Vec<String>> {
+        if crate::parts::installed().is_none() {
+            crate::parts::install_input(
+                crate::__private::parts_installation::InstalledInput::default(),
+            );
+        }
+        let (key, canonical) = crate::content::registry_keys::intern_menu(id)?;
+        if !self.menus.contains_key(&canonical) {
+            self.menu_keys.push(key);
+        }
+        self.menus.insert(canonical, data_slots);
+        Ok(key)
+    }
+    /// The menu keys this fake declared, in declaration order.
+    pub(super) fn menu_keys(&self) -> Vec<MenuKey> {
+        self.menu_keys.clone()
+    }
+    /// The data slots the fake's menu type `id` declares, if a test declared it.
+    pub(super) fn menu_data_slots(&self, id: &str) -> Option<usize> {
+        self.menus.get(id).copied()
     }
     /// Gives fluid `fluid` the sounds a bucket plays as it fills with it (`pickup`) and empties
     /// it (`empty`), as [`FluidKey::pickup_sound`](crate::FluidKey::pickup_sound) and
@@ -164,6 +187,14 @@ impl crate::Tags for FakeRegistries {
             .id(block.0)?;
         Some(false)
     }
+    fn block_tags(&self, block: crate::BlockKey) -> Option<Vec<crate::Identifier>> {
+        crate::parts::installed()?
+            .resolved_blocks
+            .get()?
+            .names
+            .id(block.0)?;
+        Some(Vec::new())
+    }
     fn fluid_in_tag(
         &self,
         fluid: crate::FluidKey,
@@ -171,6 +202,10 @@ impl crate::Tags for FakeRegistries {
     ) -> Option<bool> {
         crate::parts::resolved_fluids().get()?.id(fluid.0)?;
         Some(false)
+    }
+    fn fluid_tags(&self, fluid: crate::FluidKey) -> Option<Vec<crate::Identifier>> {
+        crate::parts::resolved_fluids().get()?.id(fluid.0)?;
+        Some(Vec::new())
     }
     fn items(&self, _: crate::TagKey<crate::ItemKey>) -> crate::TagMembers<crate::ItemKey> {
         if crate::parts::installed()

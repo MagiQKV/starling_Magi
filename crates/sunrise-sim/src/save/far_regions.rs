@@ -133,7 +133,14 @@ impl SaveDir {
         }
         // The region is being written, or was a moment ago. The writer's own
         // open file is in the gameplay cache, and exact under its lock.
-        read_region_record(self.region_storage(Folder::Region), x, z).ok()?
+        // A folder a world session owns settles its own writes first.
+        region::read_region_record_bound(
+            self.region_storage(Folder::Region),
+            self.outstanding.binding().as_ref(),
+            x,
+            z,
+        )
+        .ok()?
     }
 }
 

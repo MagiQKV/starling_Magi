@@ -1,10 +1,6 @@
 //! Immutable block-definition flags and legacy solidity calculated from cached
 //! collision shapes. Replacement with an item/fluid context is separate behavior.
-use std::{
-    collections::{BTreeMap, HashMap},
-    io,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, io, sync::Arc};
 use sunrise_core::geometry::{Direction, ShapeError, ShapeOp, VoxelShape};
 use {
     crate::{
@@ -117,7 +113,7 @@ impl BoundOcclusionFaces {
 
 pub struct BlockPropertiesRegistry<'r> {
     registry: &'r BlockRegistry,
-    definitions: BTreeMap<String, BlockDefinitionProperties>,
+    definitions: BTreeMap<String, BlockDefinitionProperties>, // LOOKUP
     states: Arc<[u8]>,
     occlusion_faces: BoundOcclusionFaces,
 }
@@ -145,7 +141,7 @@ impl<'r> BlockPropertiesRegistry<'r> {
         let Some(Tag::Compound(blocks)) = tag.get("blocks") else {
             return Err(invalid("missing block definition properties"));
         };
-        let mut definitions = BTreeMap::new();
+        let mut definitions = BTreeMap::new(); // LOOKUP
         for (name, flags) in blocks {
             let name = name.to_string().map_err(|e| invalid(e.to_string()))?;
             let Tag::Byte(flags @ 0..=31) = flags else {
@@ -170,7 +166,7 @@ impl<'r> BlockPropertiesRegistry<'r> {
         )?;
         let mut result = Vec::with_capacity(registry.len());
         let mut faces = Vec::with_capacity(registry.len());
-        let mut face_cache = HashMap::new();
+        let mut face_cache = sunrise_core::fast_hash::FxHashMap::default(); // LOOKUP
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             let state = registry.state(id).unwrap();

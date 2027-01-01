@@ -40,7 +40,7 @@ pub fn load(
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Export {
-        properties: BTreeMap<String, Vec<String>>,
+        properties: BTreeMap<String, Vec<String>>, // LOOKUP
         default: serde_json::Value,
     }
     let invalid = || {
@@ -79,6 +79,7 @@ pub fn load(
             if defaults.map_or(0, |p| p.len()) != export.properties.len() {
                 return Err(invalid());
             }
+            // ORDER-FREE: sorted keys, error only
             for (name, values) in &export.properties {
                 if values.is_empty()
                     || values
@@ -101,7 +102,7 @@ pub fn load(
             Ok((
                 id.to_owned(),
                 FluidDefinition {
-                    properties: export.properties.into_iter().collect(),
+                    properties: export.properties.into_iter().collect(), // ORDER-FREE: sorted keys
                     default,
                 },
             ))

@@ -11,8 +11,8 @@ static EXPORTED: Mutex<Option<Result<std::path::PathBuf, String>>> = Mutex::new(
 static NOTICE: Mutex<Option<&'static str>> = Mutex::new(None);
 
 impl crate::game::ClientGame<'_> {
-    pub(super) fn diagnostic_context(&mut self) -> Value {
-        let mut context = self.stats_view().json();
+    pub(super) fn diagnostic_context(&mut self, lp: &crate::game::ClientTurn) -> Value {
+        let mut context = self.stats_view(lp).json();
         context["focused"] = json!(self.client.focused);
         context["paused"] = json!(self.pause);
         context["resolution"] = self
@@ -28,10 +28,10 @@ impl crate::game::ClientGame<'_> {
             context["graphics_limits"] = json!(format!("{:?}", r.device.limits()));
         }
         context["runtime"] = json!({"simulation_distance":self.client.settings.simulation_distance,
-            "fps_limit":self.framerate_limit(), "in_world":self.player.is_some(),
+            "fps_limit":self.framerate_limit(lp), "in_world":lp.common.pl.player.is_some(),
             "playing_screen":self.client.screen == sunrise_gameplay_common::game::Screen::Playing,"idle_seconds":self.client.last_input.elapsed().as_secs(),
-            "underwater":self.client.ambience.was_underwater(),"mobs":self.common.entities.mobs.len(),"particles":self.client.particles.0.len(),
-            "dirty_light":self.world.dirty_light.len(),"remote_backlog":self.remote_backlog(),
+            "underwater":self.client.ambience.was_underwater(),"mobs":lp.common.lv.bodies.mobs.len(),"particles":self.client.particles.0.len(),
+            "dirty_light":lp.common.lv.world.dirty_light.len(),"remote_backlog":self.remote_backlog(),
             "streaming":self.client.streaming.stages().into_iter().collect::<std::collections::BTreeMap<_,_>>()});
         if let Some(r) = &self.client.renderer.0 {
             let [arena, vertices] = r.section_vertex_bytes();
@@ -79,11 +79,11 @@ impl crate::game::ClientGame<'_> {
         self.client.chat_ui.options.perf_lab_notes = notes;
     }
 
-    pub(super) fn toggle_diagnostic_recording(&mut self) {
+    pub(super) fn toggle_diagnostic_recording(&mut self, lp: &crate::game::ClientTurn) {
         if crate::performance::active() {
             crate::performance::stop();
         } else {
-            let metadata = self.diagnostic_context();
+            let metadata = self.diagnostic_context(lp);
             if let Err(error) = crate::performance::start(&logging::private_home(), metadata) {
                 log::warn!("Cannot start performance recording: {error}");
                 *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) =

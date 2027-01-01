@@ -67,22 +67,39 @@ fn an_interaction_key_reaches_a_mod_as_its_kind_and_can_be_cancelled() {
     let mods = vec![ModEntry::new("keys", Box::new(KeyProbe(log.clone())))].into();
     with_mods(mods, || {
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            let hand = Hand::Main;
-            assert_eq!(
-                game.native_interaction(InteractionKey::Attack, hand, InteractionAttempt::Held)
+            game.with_here(|game, lp| {
+                let hand = Hand::Main;
+                assert_eq!(
+                    game.native_interaction(
+                        lp,
+                        InteractionKey::Attack,
+                        hand,
+                        InteractionAttempt::Held
+                    )
                     .canceled_swing(),
-                Some(false)
-            );
-            assert_eq!(
-                game.native_interaction(InteractionKey::Use, hand, InteractionAttempt::Press)
+                    Some(false)
+                );
+                assert_eq!(
+                    game.native_interaction(
+                        lp,
+                        InteractionKey::Use,
+                        hand,
+                        InteractionAttempt::Press
+                    )
                     .canceled_swing(),
-                Some(true)
-            );
-            assert_eq!(
-                game.native_interaction(InteractionKey::PickBlock, hand, InteractionAttempt::Press)
+                    Some(true)
+                );
+                assert_eq!(
+                    game.native_interaction(
+                        lp,
+                        InteractionKey::PickBlock,
+                        hand,
+                        InteractionAttempt::Press
+                    )
                     .canceled_swing(),
-                None
-            );
+                    None
+                );
+            });
         });
     });
     assert_eq!(take(&log), ["Attack:Held", "Use:Press", "PickBlock:Press"]);
@@ -171,10 +188,15 @@ pub(crate) fn with_game_of(
 ) {
     with_mods(mods, || {
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-                game.motion,
-                sunrise_core::geometry::Vec3::ZERO,
-            ));
+            game.with_here(|game, lp| {
+                lp.common
+                    .pl
+                    .player
+                    .set_live(sunrise_sim::motion::PlayerMotion::new(
+                        game.motion,
+                        sunrise_core::geometry::Vec3::ZERO,
+                    ));
+            });
             test(game);
         });
     });
@@ -188,12 +210,14 @@ pub(crate) fn take(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
 #[ignore = "daily"]
 fn the_same_screen_again_fires_nothing() {
     run(|game, log, _| {
-        game.set_screen(Screen::Playing);
-        assert!(take(log).is_empty());
-        game.set_screen(Screen::Inventory);
-        take(log);
-        game.set_screen(Screen::Inventory);
-        assert!(take(log).is_empty());
+        game.with_here(|game, lp| {
+            game.set_screen(lp, Screen::Playing);
+            assert!(take(log).is_empty());
+            game.set_screen(lp, Screen::Inventory);
+            take(log);
+            game.set_screen(lp, Screen::Inventory);
+            assert!(take(log).is_empty());
+        });
     });
 }
 
@@ -224,21 +248,23 @@ pub(crate) fn observed(id: &'static str, overlay: bool) -> Option<ObservedScreen
 #[ignore = "daily"]
 fn an_overlay_fires_opening_then_closing_through_the_observer() {
     run(|game, log, _| {
-        game.observe_change(observed("sign_editor", true));
-        assert_eq!(take(log), ["opening playing->sign_editor"]);
-        game.observe_change(observed("sign_editor", true));
-        assert!(take(log).is_empty());
-        game.observe_change(None);
-        assert_eq!(
-            take(log),
-            ["opening sign_editor->playing", "closing sign_editor"]
-        );
-        game.observe_change(observed("inventory", false));
-        game.observe_change(None);
-        assert!(take(log).is_empty());
-        game.observe_change(observed("inventory", false));
-        game.observe_change(observed("sign_editor", true));
-        assert_eq!(take(log), ["opening playing->sign_editor"]);
+        game.with_here(|game, lp| {
+            game.observe_change(lp, observed("sign_editor", true));
+            assert_eq!(take(log), ["opening playing->sign_editor"]);
+            game.observe_change(lp, observed("sign_editor", true));
+            assert!(take(log).is_empty());
+            game.observe_change(lp, None);
+            assert_eq!(
+                take(log),
+                ["opening sign_editor->playing", "closing sign_editor"]
+            );
+            game.observe_change(lp, observed("inventory", false));
+            game.observe_change(lp, None);
+            assert!(take(log).is_empty());
+            game.observe_change(lp, observed("inventory", false));
+            game.observe_change(lp, observed("sign_editor", true));
+            assert_eq!(take(log), ["opening playing->sign_editor"]);
+        });
     });
 }
 
@@ -301,28 +327,37 @@ fn title_hook_requests_one_orderly_quit() {
     let mods = vec![ModEntry::new("quit", Box::new(QuitProbe(log.clone())))].into();
     with_mods(mods, || {
         with_client_game(|game| {
-            let saves = tempfile::tempdir().unwrap();
-            let title = game.new_title(saves.path().to_path_buf());
-            *game.test_title_mut() = Some(title);
-            let event_loop = QuitLoop(Cell::new(0));
-            let batch = HudBatch::scratch([854, 480]);
-            let screen = game.title_screen_view(&batch).unwrap();
-            let mut canceled = false;
-            game.native_screen_key_pressed_pre(&screen, "key.keyboard.q", false, 0, &mut canceled);
-            let requests = [("request", true), ("request", false)];
-            assert_eq!(*log.lock().unwrap(), requests);
-            assert_eq!(event_loop.0.get(), 0);
+            game.with_here(|game, lp| {
+                let saves = tempfile::tempdir().unwrap();
+                let title = game.new_title(saves.path().to_path_buf());
+                *game.test_title_mut() = Some(title);
+                let event_loop = QuitLoop(Cell::new(0));
+                let batch = HudBatch::scratch([854, 480]);
+                let screen = game.title_screen_view(&batch).unwrap();
+                let mut canceled = false;
+                game.native_screen_key_pressed_pre(
+                    lp,
+                    &screen,
+                    "key.keyboard.q",
+                    false,
+                    0,
+                    &mut canceled,
+                );
+                let requests = [("request", true), ("request", false)];
+                assert_eq!(*log.lock().unwrap(), requests);
+                assert_eq!(event_loop.0.get(), 0);
 
-            game.idle(&event_loop);
-            assert_eq!(event_loop.0.get(), 1);
-            assert!(game.error.is_none(), "quit failed: {:?}", game.error);
-            assert_eq!(*log.lock().unwrap(), requests);
+                game.idle(lp, &event_loop);
+                assert_eq!(event_loop.0.get(), 1);
+                assert!(game.error.is_none(), "quit failed: {:?}", game.error);
+                assert_eq!(*log.lock().unwrap(), requests);
 
-            game.shut_down();
-            assert_eq!(
-                *log.lock().unwrap(),
-                [("request", true), ("request", false), ("stopping", false)]
-            );
+                game.shut_down(lp);
+                assert_eq!(
+                    *log.lock().unwrap(),
+                    [("request", true), ("request", false), ("stopping", false)]
+                );
+            });
         });
     });
 }
@@ -357,8 +392,10 @@ fn an_overlay_fires_init_post_after_it_opens() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let mods = vec![ModEntry::new("ordered", Box::new(Ordered(log.clone())))].into();
     with_game_of(mods, |game| {
-        game.open_sign_editor((0, 64, 0), true);
-        assert_eq!(take(&log), ["opening sign_editor", "init sign_editor"]);
+        game.with_here(|game, lp| {
+            game.open_sign_editor(lp, (0, 64, 0), true);
+            assert_eq!(take(&log), ["opening sign_editor", "init sign_editor"]);
+        });
     });
 }
 
@@ -427,291 +464,308 @@ fn mod_screen_open_replaces_vanilla_screens_overlays_and_mod_screens() {
 
     with_mods(mods, || {
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            // 1) Refused when headless (`renderer.is_none()`).
-            assert!(game.test_renderer().is_none());
-            assert!(!game.mod_screen_open("mod_a"));
-            assert_eq!(game.client.screen, Screen::Playing);
-            assert!(take(&log).is_empty());
+            game.with_here(|game, lp| {
+                // 1) Refused when headless (`renderer.is_none()`).
+                assert!(game.test_renderer().is_none());
+                assert!(!game.mod_screen_open(lp, "mod_a"));
+                assert_eq!(game.client.screen, Screen::Playing);
+                assert!(take(&log).is_empty());
 
-            // Attach an offscreen window + renderer for live screen transitions.
-            let mut builder = winit::event_loop::EventLoop::builder();
-            #[cfg(target_os = "linux")]
-            {
-                use winit::platform::x11::EventLoopBuilderExtX11;
-                builder.with_x11().with_any_thread(true);
-            }
-            let event_loop = builder.build().unwrap();
-            #[allow(deprecated)]
-            let window = Arc::new(
-                event_loop
-                    .create_window(
-                        winit::window::Window::default_attributes()
-                            .with_visible(false)
-                            .with_inner_size(winit::dpi::PhysicalSize::new(320, 240)),
-                    )
-                    .unwrap(),
-            );
-            game.options.offscreen = true;
-            *game.test_window_mut() = Some(window.clone());
-            let renderer = game.new_renderer(window).unwrap();
-            game.test_set_renderer(renderer);
-            *game.test_title_mut() = None;
-            game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-                game.motion,
-                sunrise_core::geometry::Vec3::ZERO,
-            ));
-            game.client.focused = true;
-
-            // 2) Opens over `Screen::Paused`, fires opening/closing/init_post.
-            game.set_screen(Screen::Paused);
-            take(&log);
-            assert!(game.mod_screen_open("mod_a"));
-            assert_eq!(game.client.screen, Screen::Mod);
-            assert_eq!(game.mod_screen(), Some("mod_a"));
-            assert!(game.screen_hooks_open());
-            assert_eq!(
-                take(&log),
-                vec![
-                    "opening paused->mod",
-                    "closing paused",
-                    "init mod:Some(\"mod_a\")",
-                ]
-            );
-
-            // 4) Idempotent `true` for the same mod with no re-fire.
-            assert!(game.mod_screen_open("mod_a"));
-            assert!(take(&log).is_empty());
-
-            // 5) Switches from `mod_a` to another mod `mod_b`, firing opening/closing/init_post.
-            assert!(game.mod_screen_open("mod_b"));
-            assert_eq!(game.client.screen, Screen::Mod);
-            assert_eq!(game.mod_screen(), Some("mod_b"));
-            assert_eq!(
-                take(&log),
-                vec![
-                    "opening mod->mod",
-                    "closing mod",
-                    "init mod:Some(\"mod_b\")",
-                ]
-            );
-
-            // 6) `ScreenOpening::Cancel` keeps `mod_b` open and returns `false`.
-            *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
-            assert!(!game.mod_screen_open("mod_c"));
-            assert_eq!(game.client.screen, Screen::Mod);
-            assert_eq!(game.mod_screen(), Some("mod_b"));
-            assert_eq!(take(&log), vec!["opening mod->mod"]);
-            *answer.lock().unwrap() = None;
-
-            // 7) Opens over `Screen::Creative`.
-            game.set_screen(Screen::Creative);
-            take(&log);
-            assert!(game.mod_screen_open("mod_a"));
-            assert_eq!(game.client.screen, Screen::Mod);
-            assert_eq!(game.mod_screen(), Some("mod_a"));
-            assert_eq!(
-                take(&log),
-                vec![
-                    "opening creative->mod",
-                    "closing creative",
-                    "init mod:Some(\"mod_a\")",
-                ]
-            );
-
-            // 8) Opens over `Screen::Inventory` with an open remote chest menu, sending
-            //    `ServerboundContainerClosePacket` during close cleanup.
-            let (mut reader, _writer) = crate::game::remote::tests::connect_menu_test(game);
-            use sunrise_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
-            game.handle_packet(C::Login(play::Login {
-                player_id: 7,
-                hardcore: false,
-                levels: vec!["minecraft:overworld".into()],
-                max_players: 20,
-                chunk_radius: 8,
-                simulation_distance: 8,
-                reduced_debug_info: false,
-                show_death_screen: true,
-                limited_crafting: false,
-                spawn: play::SpawnInfo {
-                    dimension_type: 0,
-                    dimension: "minecraft:overworld".into(),
-                    seed: 1,
-                    game_type: 0,
-                    previous_game_type: None,
-                    debug: false,
-                    flat: false,
-                    last_death: None,
-                    portal_cooldown: 0,
-                    sea_level: 63,
-                },
-                online_mode: false,
-                enforces_secure_chat: false,
-            }))
-            .unwrap();
-            game.handle_packet(C::PlayerPosition(play::PlayerPosition {
-                teleport: 1,
-                position: [0.5, 65.0, 0.5],
-                delta: [0.0; 3],
-                yaw: 0.0,
-                pitch: 0.0,
-                relatives: 0,
-            }))
-            .unwrap();
-            game.client.remote.as_mut().unwrap().level_load.finish();
-            let root = crate::prepared_test_root::prepared_root(&[&["registries.json"]]);
-            let report = sunrise_protocol::registry::Builtin::find(&root)
-                .expect("the prepared resources carry registries.json");
-            let builtin = sunrise_protocol::registry::Builtin::load(&report).unwrap();
-            let chest_menu = builtin
-                .get("minecraft:menu")
-                .unwrap()
-                .id("minecraft:generic_9x3")
-                .unwrap();
-            game.handle_packet(C::OpenScreen(play::OpenScreen {
-                container: 5,
-                menu: chest_menu,
-                title: Tag::String("Chest".into()),
-            }))
-            .unwrap();
-            assert_eq!(game.client.screen, Screen::Inventory);
-            reader
-                .set_read_timeout(Some(std::time::Duration::from_millis(100)))
-                .unwrap();
-            while reader.recv().is_ok() {}
-            take(&log);
-
-            assert!(game.mod_screen_open("mod_a"));
-            assert_eq!(game.client.screen, Screen::Mod);
-            assert_eq!(game.mod_screen(), Some("mod_a"));
-            assert!(game.client.remote.as_ref().unwrap().menu.as_ref().is_none());
-            let mut closed_container = None;
-            while let Ok((id, body)) = reader.recv() {
-                if let Ok(S::ContainerClose(close)) = S::decode(id, &body) {
-                    closed_container = Some(close.container);
+                // Attach an offscreen window + renderer for live screen transitions.
+                let mut builder = winit::event_loop::EventLoop::builder();
+                #[cfg(target_os = "linux")]
+                {
+                    use winit::platform::x11::EventLoopBuilderExtX11;
+                    builder.with_x11().with_any_thread(true);
                 }
-            }
-            assert_eq!(closed_container, Some(5));
-            assert_eq!(
-                take(&log),
-                vec![
-                    "opening inventory->mod",
-                    "closing inventory",
-                    "init mod:Some(\"mod_a\")",
-                ]
-            );
+                let event_loop = builder.build().unwrap();
+                #[allow(deprecated)]
+                let window = Arc::new(
+                    event_loop
+                        .create_window(
+                            winit::window::Window::default_attributes()
+                                .with_visible(false)
+                                .with_inner_size(winit::dpi::PhysicalSize::new(320, 240)),
+                        )
+                        .unwrap(),
+                );
+                game.options.offscreen = true;
+                *game.test_window_mut() = Some(window.clone());
+                let renderer = game.new_renderer(window).unwrap();
+                game.test_set_renderer(renderer);
+                *game.test_title_mut() = None;
+                lp.common
+                    .pl
+                    .player
+                    .set_live(sunrise_sim::motion::PlayerMotion::new(
+                        game.motion,
+                        sunrise_core::geometry::Vec3::ZERO,
+                    ));
+                game.client.focused = true;
 
-            // 9) Opens over active overlays (`book_view`, `sign_editor`, `dialog`, `link_prompt`):
-            //    reports each overlay's id in `opening`/`closing`, clears `screen_over_playing()`,
-            //    and leaves `screen_hooks_open() == true`.
-            game.set_screen(Screen::Playing);
-            game.open_book(sunrise_client_gameplay::game::books::BookScreen::View {
-                pages: Vec::new(),
-                page: 0,
-                lectern: None,
+                // 2) Opens over `Screen::Paused`, fires opening/closing/init_post.
+                game.set_screen(lp, Screen::Paused);
+                take(&log);
+                assert!(game.mod_screen_open(lp, "mod_a"));
+                assert_eq!(game.client.screen, Screen::Mod);
+                assert_eq!(game.mod_screen(), Some("mod_a"));
+                assert!(game.screen_hooks_open(lp));
+                assert_eq!(
+                    take(&log),
+                    vec![
+                        "opening paused->mod",
+                        "closing paused",
+                        "init mod:Some(\"mod_a\")",
+                    ]
+                );
+
+                // 4) Idempotent `true` for the same mod with no re-fire.
+                assert!(game.mod_screen_open(lp, "mod_a"));
+                assert!(take(&log).is_empty());
+
+                // 5) Switches from `mod_a` to another mod `mod_b`, firing opening/closing/init_post.
+                assert!(game.mod_screen_open(lp, "mod_b"));
+                assert_eq!(game.client.screen, Screen::Mod);
+                assert_eq!(game.mod_screen(), Some("mod_b"));
+                assert_eq!(
+                    take(&log),
+                    vec![
+                        "opening mod->mod",
+                        "closing mod",
+                        "init mod:Some(\"mod_b\")",
+                    ]
+                );
+
+                // 6) `ScreenOpening::Cancel` keeps `mod_b` open and returns `false`.
+                *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+                assert!(!game.mod_screen_open(lp, "mod_c"));
+                assert_eq!(game.client.screen, Screen::Mod);
+                assert_eq!(game.mod_screen(), Some("mod_b"));
+                assert_eq!(take(&log), vec!["opening mod->mod"]);
+                *answer.lock().unwrap() = None;
+
+                // 7) Opens over `Screen::Creative`.
+                game.set_screen(lp, Screen::Creative);
+                take(&log);
+                assert!(game.mod_screen_open(lp, "mod_a"));
+                assert_eq!(game.client.screen, Screen::Mod);
+                assert_eq!(game.mod_screen(), Some("mod_a"));
+                assert_eq!(
+                    take(&log),
+                    vec![
+                        "opening creative->mod",
+                        "closing creative",
+                        "init mod:Some(\"mod_a\")",
+                    ]
+                );
+
+                // 8) Opens over `Screen::Inventory` with an open remote chest menu, sending
+                //    `ServerboundContainerClosePacket` during close cleanup.
+                let (mut reader, _writer) = crate::game::remote::tests::connect_menu_test(game, lp);
+                use sunrise_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
+                game.handle_packet(
+                    lp,
+                    C::Login(play::Login {
+                        player_id: 7,
+                        hardcore: false,
+                        levels: vec!["minecraft:overworld".into()],
+                        max_players: 20,
+                        chunk_radius: 8,
+                        simulation_distance: 8,
+                        reduced_debug_info: false,
+                        show_death_screen: true,
+                        limited_crafting: false,
+                        spawn: play::SpawnInfo {
+                            dimension_type: 0,
+                            dimension: "minecraft:overworld".into(),
+                            seed: 1,
+                            game_type: 0,
+                            previous_game_type: None,
+                            debug: false,
+                            flat: false,
+                            last_death: None,
+                            portal_cooldown: 0,
+                            sea_level: 63,
+                        },
+                        online_mode: false,
+                        enforces_secure_chat: false,
+                    }),
+                )
+                .unwrap();
+                game.handle_packet(
+                    lp,
+                    C::PlayerPosition(play::PlayerPosition {
+                        teleport: 1,
+                        position: [0.5, 65.0, 0.5],
+                        delta: [0.0; 3],
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        relatives: 0,
+                    }),
+                )
+                .unwrap();
+                game.client.remote.as_mut().unwrap().level_load.finish();
+                let root = crate::prepared_test_root::prepared_root(&[&["registries.json"]]);
+                let report = sunrise_protocol::registry::Builtin::find(&root)
+                    .expect("the prepared resources carry registries.json");
+                let builtin = sunrise_protocol::registry::Builtin::load(&report).unwrap();
+                let chest_menu = builtin
+                    .get("minecraft:menu")
+                    .unwrap()
+                    .id("minecraft:generic_9x3")
+                    .unwrap();
+                game.handle_packet(
+                    lp,
+                    C::OpenScreen(play::OpenScreen {
+                        container: 5,
+                        menu: chest_menu,
+                        title: Tag::String("Chest".into()),
+                    }),
+                )
+                .unwrap();
+                assert_eq!(game.client.screen, Screen::Inventory);
+                reader
+                    .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+                    .unwrap();
+                while reader.recv().is_ok() {}
+                take(&log);
+
+                assert!(game.mod_screen_open(lp, "mod_a"));
+                assert_eq!(game.client.screen, Screen::Mod);
+                assert_eq!(game.mod_screen(), Some("mod_a"));
+                assert!(game.client.remote.as_ref().unwrap().menu.as_ref().is_none());
+                let mut closed_container = None;
+                while let Ok((id, body)) = reader.recv() {
+                    if let Ok(S::ContainerClose(close)) = S::decode(id, &body) {
+                        closed_container = Some(close.container);
+                    }
+                }
+                assert_eq!(closed_container, Some(5));
+                assert_eq!(
+                    take(&log),
+                    vec![
+                        "opening inventory->mod",
+                        "closing inventory",
+                        "init mod:Some(\"mod_a\")",
+                    ]
+                );
+
+                // 9) Opens over active overlays (`book_view`, `sign_editor`, `dialog`, `link_prompt`):
+                //    reports each overlay's id in `opening`/`closing`, clears `screen_over_playing()`,
+                //    and leaves `screen_hooks_open() == true`.
+                game.set_screen(lp, Screen::Playing);
+                game.open_book(
+                    lp,
+                    sunrise_client_gameplay::game::books::BookScreen::View {
+                        pages: Vec::new(),
+                        page: 0,
+                        lectern: None,
+                    },
+                );
+                assert!(game.screen_over_playing());
+                take(&log);
+                assert!(game.mod_screen_open(lp, "mod_a"));
+                assert!(game.client.book.is_none());
+                assert!(!game.screen_over_playing());
+                assert!(game.screen_hooks_open(lp));
+                assert_eq!(
+                    take(&log),
+                    vec![
+                        "opening book_view->mod",
+                        "closing book_view",
+                        "init mod:Some(\"mod_a\")",
+                    ]
+                );
+
+                game.set_screen(lp, Screen::Playing);
+                game.open_sign_editor(lp, (0, 64, 0), true);
+                assert!(game.screen_over_playing());
+                take(&log);
+                assert!(game.mod_screen_open(lp, "mod_a"));
+                assert!(game.client.sign_edit.is_none());
+                assert!(!game.screen_over_playing());
+                assert!(game.screen_hooks_open(lp));
+                assert_eq!(
+                    take(&log),
+                    vec![
+                        "opening sign_editor->mod",
+                        "closing sign_editor",
+                        "init mod:Some(\"mod_a\")",
+                    ]
+                );
+
+                game.set_screen(lp, Screen::Playing);
+                let mut dialog = Compound::new();
+                dialog.insert("type".into(), Tag::String("minecraft:notice".into()));
+                dialog.insert("title".into(), Tag::String("Notice".into()));
+                game.show_dialog(lp, &Tag::Compound(dialog));
+                assert!(game.dialog_open());
+                assert!(game.screen_over_playing());
+                take(&log);
+                assert!(game.mod_screen_open(lp, "mod_a"));
+                assert!(!game.dialog_open());
+                assert!(!game.screen_over_playing());
+                assert!(game.screen_hooks_open(lp));
+                assert_eq!(
+                    take(&log),
+                    vec![
+                        "opening dialog->mod",
+                        "closing dialog",
+                        "init mod:Some(\"mod_a\")",
+                    ]
+                );
+
+                game.set_screen(lp, Screen::Playing);
+                game.open_screen_overlay(lp, "link_prompt", |game, _lp| {
+                    game.client.link_prompt = Some("https://example.com".into());
+                });
+                assert!(game.screen_over_playing());
+                take(&log);
+                assert!(game.mod_screen_open(lp, "mod_a"));
+                assert!(game.client.link_prompt.is_none());
+                assert!(!game.screen_over_playing());
+                assert!(game.screen_hooks_open(lp));
+                assert_eq!(
+                    take(&log),
+                    vec![
+                        "opening link_prompt->mod",
+                        "closing link_prompt",
+                        "init mod:Some(\"mod_a\")",
+                    ]
+                );
+
+                // 10) Opens over the title screen, reporting `"title"`.
+                game.set_screen(lp, Screen::Playing);
+                game.client.remote = None;
+                lp.common.pl.player.clear();
+                let saves = tempfile::tempdir().unwrap();
+                let title = game.new_title(saves.path().to_path_buf());
+                *game.test_title_mut() = Some(title);
+                take(&log);
+                assert!(game.mod_screen_open(lp, "mod_a"));
+                assert_eq!(game.client.screen, Screen::Mod);
+                assert_eq!(game.mod_screen(), Some("mod_a"));
+                assert_eq!(
+                    take(&log),
+                    vec![
+                        "opening title->mod",
+                        "closing title",
+                        "init mod:Some(\"mod_a\")",
+                    ]
+                );
+
+                // 11) Refused while `remote_loading()` (connected with `player.is_none()`).
+                game.set_screen(lp, Screen::Playing);
+                let (_peer, _w) = crate::game::remote::tests::connect_menu_test(game, lp);
+                lp.common.pl.player.clear();
+                assert!(game.remote_loading(lp));
+                take(&log);
+                assert!(!game.mod_screen_open(lp, "mod_a"));
+                assert_eq!(game.client.screen, Screen::Playing);
+                assert!(take(&log).is_empty());
+
+                drop(event_loop);
             });
-            assert!(game.screen_over_playing());
-            take(&log);
-            assert!(game.mod_screen_open("mod_a"));
-            assert!(game.client.book.is_none());
-            assert!(!game.screen_over_playing());
-            assert!(game.screen_hooks_open());
-            assert_eq!(
-                take(&log),
-                vec![
-                    "opening book_view->mod",
-                    "closing book_view",
-                    "init mod:Some(\"mod_a\")",
-                ]
-            );
-
-            game.set_screen(Screen::Playing);
-            game.open_sign_editor((0, 64, 0), true);
-            assert!(game.screen_over_playing());
-            take(&log);
-            assert!(game.mod_screen_open("mod_a"));
-            assert!(game.client.sign_edit.is_none());
-            assert!(!game.screen_over_playing());
-            assert!(game.screen_hooks_open());
-            assert_eq!(
-                take(&log),
-                vec![
-                    "opening sign_editor->mod",
-                    "closing sign_editor",
-                    "init mod:Some(\"mod_a\")",
-                ]
-            );
-
-            game.set_screen(Screen::Playing);
-            let mut dialog = Compound::new();
-            dialog.insert("type".into(), Tag::String("minecraft:notice".into()));
-            dialog.insert("title".into(), Tag::String("Notice".into()));
-            game.show_dialog(&Tag::Compound(dialog));
-            assert!(game.dialog_open());
-            assert!(game.screen_over_playing());
-            take(&log);
-            assert!(game.mod_screen_open("mod_a"));
-            assert!(!game.dialog_open());
-            assert!(!game.screen_over_playing());
-            assert!(game.screen_hooks_open());
-            assert_eq!(
-                take(&log),
-                vec![
-                    "opening dialog->mod",
-                    "closing dialog",
-                    "init mod:Some(\"mod_a\")",
-                ]
-            );
-
-            game.set_screen(Screen::Playing);
-            game.open_screen_overlay("link_prompt", |game| {
-                game.client.link_prompt = Some("https://example.com".into());
-            });
-            assert!(game.screen_over_playing());
-            take(&log);
-            assert!(game.mod_screen_open("mod_a"));
-            assert!(game.client.link_prompt.is_none());
-            assert!(!game.screen_over_playing());
-            assert!(game.screen_hooks_open());
-            assert_eq!(
-                take(&log),
-                vec![
-                    "opening link_prompt->mod",
-                    "closing link_prompt",
-                    "init mod:Some(\"mod_a\")",
-                ]
-            );
-
-            // 10) Opens over the title screen, reporting `"title"`.
-            game.set_screen(Screen::Playing);
-            game.client.remote = None;
-            game.player = None;
-            let saves = tempfile::tempdir().unwrap();
-            let title = game.new_title(saves.path().to_path_buf());
-            *game.test_title_mut() = Some(title);
-            take(&log);
-            assert!(game.mod_screen_open("mod_a"));
-            assert_eq!(game.client.screen, Screen::Mod);
-            assert_eq!(game.mod_screen(), Some("mod_a"));
-            assert_eq!(
-                take(&log),
-                vec![
-                    "opening title->mod",
-                    "closing title",
-                    "init mod:Some(\"mod_a\")",
-                ]
-            );
-
-            // 11) Refused while `remote_loading()` (connected with `player.is_none()`).
-            game.set_screen(Screen::Playing);
-            let (_peer, _w) = crate::game::remote::tests::connect_menu_test(game);
-            game.player = None;
-            assert!(game.remote_loading());
-            take(&log);
-            assert!(!game.mod_screen_open("mod_a"));
-            assert_eq!(game.client.screen, Screen::Playing);
-            assert!(take(&log).is_empty());
-
-            drop(event_loop);
         });
     });
 }
@@ -771,45 +825,54 @@ fn with_sub_screen_game(
     .into();
     with_mods(mods, || {
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            let (mut reader, _writer) = crate::game::remote::tests::connect_menu_test(game);
-            game.handle_packet(C::Login(play::Login {
-                player_id: 7,
-                hardcore: false,
-                levels: vec!["minecraft:overworld".into()],
-                max_players: 20,
-                chunk_radius: 8,
-                simulation_distance: 8,
-                reduced_debug_info: false,
-                show_death_screen: true,
-                limited_crafting: false,
-                spawn: play::SpawnInfo {
-                    dimension_type: 0,
-                    dimension: "minecraft:overworld".into(),
-                    seed: 1,
-                    game_type: 0,
-                    previous_game_type: None,
-                    debug: false,
-                    flat: false,
-                    last_death: None,
-                    portal_cooldown: 0,
-                    sea_level: 63,
-                },
-                online_mode: false,
-                enforces_secure_chat: false,
-            }))
-            .unwrap();
-            game.handle_packet(C::PlayerPosition(play::PlayerPosition {
-                teleport: 1,
-                position: [0.5, 65.0, 0.5],
-                delta: [0.0; 3],
-                yaw: 0.0,
-                pitch: 0.0,
-                relatives: 0,
-            }))
-            .unwrap();
-            game.client.remote.as_mut().unwrap().level_load.finish();
-            sent_packets(&mut reader);
-            take(&log);
+            let (mut reader, _writer) = game.with_here(|game, lp| {
+                let (mut reader, _writer) = crate::game::remote::tests::connect_menu_test(game, lp);
+                game.handle_packet(
+                    lp,
+                    C::Login(play::Login {
+                        player_id: 7,
+                        hardcore: false,
+                        levels: vec!["minecraft:overworld".into()],
+                        max_players: 20,
+                        chunk_radius: 8,
+                        simulation_distance: 8,
+                        reduced_debug_info: false,
+                        show_death_screen: true,
+                        limited_crafting: false,
+                        spawn: play::SpawnInfo {
+                            dimension_type: 0,
+                            dimension: "minecraft:overworld".into(),
+                            seed: 1,
+                            game_type: 0,
+                            previous_game_type: None,
+                            debug: false,
+                            flat: false,
+                            last_death: None,
+                            portal_cooldown: 0,
+                            sea_level: 63,
+                        },
+                        online_mode: false,
+                        enforces_secure_chat: false,
+                    }),
+                )
+                .unwrap();
+                game.handle_packet(
+                    lp,
+                    C::PlayerPosition(play::PlayerPosition {
+                        teleport: 1,
+                        position: [0.5, 65.0, 0.5],
+                        delta: [0.0; 3],
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        relatives: 0,
+                    }),
+                )
+                .unwrap();
+                game.client.remote.as_mut().unwrap().level_load.finish();
+                sent_packets(&mut reader);
+                take(&log);
+                (reader, _writer)
+            });
             test(game, &mut reader, &log, &answer);
         });
     });
@@ -830,7 +893,11 @@ fn sent_packets(
 }
 
 /// The server opens a chest menu in window `container`; its container screen shows.
-fn open_chest(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, container: i32) {
+fn open_chest(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    container: i32,
+) {
     use sunrise_protocol::packets::play::{self, Clientbound as C};
     let root = crate::prepared_test_root::prepared_root(&[&["registries.json"]]);
     let report = sunrise_protocol::registry::Builtin::find(&root)
@@ -841,11 +908,14 @@ fn open_chest(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, containe
         .unwrap()
         .id("minecraft:generic_9x3")
         .unwrap();
-    game.handle_packet(C::OpenScreen(play::OpenScreen {
-        container,
-        menu,
-        title: sunrise_core::nbt::Tag::String("Chest".into()),
-    }))
+    game.handle_packet(
+        lp,
+        C::OpenScreen(play::OpenScreen {
+            container,
+            menu,
+            title: sunrise_core::nbt::Tag::String("Chest".into()),
+        }),
+    )
     .unwrap();
     assert_eq!(game.client.screen, Screen::Inventory);
 }
@@ -860,106 +930,108 @@ fn open_chest(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, containe
 #[ignore = "daily"]
 fn a_mod_screen_over_a_menu_keeps_it_and_escape_returns_to_its_screen() {
     with_sub_screen_game(|game, reader, log, _answer| {
-        // No window: refused as `mod_screen_open` is.
-        open_chest(game, 5);
-        assert!(!game.mod_screen_open_over_menu("mod_a"));
-        assert_eq!(game.client.screen, Screen::Inventory);
-        assert!(game.close_screen());
-        sent_packets(reader);
-        take(log);
+        game.with_here(|game, lp| {
+            // No window: refused as `mod_screen_open` is.
+            open_chest(game, lp, 5);
+            assert!(!game.mod_screen_open_over_menu(lp, "mod_a"));
+            assert_eq!(game.client.screen, Screen::Inventory);
+            assert!(game.close_screen(lp));
+            sent_packets(reader);
+            take(log);
 
-        // No menu the server opened: the world, then the player's own inventory.
-        assert!(!game.open_mod_screen_over_menu("mod_a"));
-        assert!(game.open_inventory());
-        assert_eq!(game.client.screen, Screen::Inventory);
-        take(log);
-        assert!(!game.open_mod_screen_over_menu("mod_a"));
-        assert_eq!(game.client.screen, Screen::Inventory);
-        assert!(take(log).is_empty());
-        assert!(game.close_screen());
+            // No menu the server opened: the world, then the player's own inventory.
+            assert!(!game.open_mod_screen_over_menu(lp, "mod_a"));
+            assert!(game.open_inventory(lp));
+            assert_eq!(game.client.screen, Screen::Inventory);
+            take(log);
+            assert!(!game.open_mod_screen_over_menu(lp, "mod_a"));
+            assert_eq!(game.client.screen, Screen::Inventory);
+            assert!(take(log).is_empty());
+            assert!(game.close_screen(lp));
 
-        open_chest(game, 5);
-        let kept = game.open_menu_key().expect("the chest menu is open");
-        assert_eq!(kept.0, 5);
-        let carried = Some(sunrise_client::items::ItemStack::new("minecraft:stone", 3));
-        game.carried = carried.clone();
-        sent_packets(reader);
-        take(log);
+            open_chest(game, lp, 5);
+            let kept = game.open_menu_key().expect("the chest menu is open");
+            assert_eq!(kept.0, 5);
+            let carried = Some(sunrise_client::items::ItemStack::new("minecraft:stone", 3));
+            lp.common.pl.carried = carried.clone();
+            sent_packets(reader);
+            take(log);
 
-        // A prompt over the container screen refuses.
-        game.client.link_prompt = Some("https://example.com".into());
-        assert!(!game.open_mod_screen_over_menu("mod_a"));
-        assert_eq!(game.client.screen, Screen::Inventory);
-        assert!(take(log).is_empty());
-        game.client.link_prompt = None;
+            // A prompt over the container screen refuses.
+            game.client.link_prompt = Some("https://example.com".into());
+            assert!(!game.open_mod_screen_over_menu(lp, "mod_a"));
+            assert_eq!(game.client.screen, Screen::Inventory);
+            assert!(take(log).is_empty());
+            game.client.link_prompt = None;
 
-        // The covered container screen's focus does not stay under the sub-screen.
-        let focus = sunrise_client::widgets::Target {
-            rect: [10.0, 10.0, 18.0, 18.0],
-            kind: sunrise_client::widgets::Kind::Button,
-        };
-        game.client.menu_focus.focus = Some(focus);
-        assert!(game.open_mod_screen_over_menu("mod_a"));
-        assert!(game.client.menu_focus.focus.is_none());
-        assert_eq!(game.client.screen, Screen::Mod);
-        assert_eq!(game.mod_screen(), Some("mod_a"));
-        assert_eq!(game.mod_screen_menu(), Some(kept));
-        assert_eq!(game.open_menu_key(), Some(kept), "the menu stays open");
-        assert_eq!(game.carried, carried);
-        assert_eq!(
-            game.screen_view_at(Screen::Mod, [0.0; 4]).slots,
-            0,
-            "the sub-screen shows none of the covered screen's slots"
-        );
-        assert_eq!(take(log), ["opening inventory->mod", "init mod:mod_a"]);
-        assert!(
-            sent_packets(reader).is_empty(),
-            "no container close goes out"
-        );
+            // The covered container screen's focus does not stay under the sub-screen.
+            let focus = sunrise_client::widgets::Target {
+                rect: [10.0, 10.0, 18.0, 18.0],
+                kind: sunrise_client::widgets::Kind::Button,
+            };
+            game.client.menu_focus.focus = Some(focus);
+            assert!(game.open_mod_screen_over_menu(lp, "mod_a"));
+            assert!(game.client.menu_focus.focus.is_none());
+            assert_eq!(game.client.screen, Screen::Mod);
+            assert_eq!(game.mod_screen(), Some("mod_a"));
+            assert_eq!(game.mod_screen_menu(), Some(kept));
+            assert_eq!(game.open_menu_key(), Some(kept), "the menu stays open");
+            assert_eq!(lp.common.pl.carried, carried);
+            assert_eq!(
+                game.screen_view_at(lp, Screen::Mod, [0.0; 4]).slots,
+                0,
+                "the sub-screen shows none of the covered screen's slots"
+            );
+            assert_eq!(take(log), ["opening inventory->mod", "init mod:mod_a"]);
+            assert!(
+                sent_packets(reader).is_empty(),
+                "no container close goes out"
+            );
 
-        // The same mod's again: nothing changes.
-        assert!(game.open_mod_screen_over_menu("mod_a"));
-        assert!(take(log).is_empty());
+            // The same mod's again: nothing changes.
+            assert!(game.open_mod_screen_over_menu(lp, "mod_a"));
+            assert!(take(log).is_empty());
 
-        // Another one replaces it, over the same menu.
-        assert!(game.open_mod_screen_over_menu("mod_b"));
-        assert_eq!(game.mod_screen(), Some("mod_b"));
-        assert_eq!(game.mod_screen_menu(), Some(kept));
-        assert_eq!(
-            take(log),
-            ["opening mod->mod", "closing mod", "init mod:mod_b"]
-        );
+            // Another one replaces it, over the same menu.
+            assert!(game.open_mod_screen_over_menu(lp, "mod_b"));
+            assert_eq!(game.mod_screen(), Some("mod_b"));
+            assert_eq!(game.mod_screen_menu(), Some(kept));
+            assert_eq!(
+                take(log),
+                ["opening mod->mod", "closing mod", "init mod:mod_b"]
+            );
 
-        // Escape goes back to the chest's screen, the menu as it was, and what the sub-screen had
-        // focused does not carry over.
-        game.client.menu_focus.focus = Some(focus);
-        assert!(game.close_screen());
-        assert!(game.client.menu_focus.focus.is_none());
-        assert_eq!(game.client.screen, Screen::Inventory);
-        assert_eq!(game.mod_screen(), None);
-        assert_eq!(game.mod_screen_menu(), None);
-        assert_eq!(game.open_menu_key(), Some(kept));
-        assert_eq!(game.carried, carried);
-        assert_eq!(
-            take(log),
-            ["opening mod->inventory", "closing mod", "init inventory:-"]
-        );
-        assert!(sent_packets(reader).is_empty(), "returning sends nothing");
+            // Escape goes back to the chest's screen, the menu as it was, and what the sub-screen had
+            // focused does not carry over.
+            game.client.menu_focus.focus = Some(focus);
+            assert!(game.close_screen(lp));
+            assert!(game.client.menu_focus.focus.is_none());
+            assert_eq!(game.client.screen, Screen::Inventory);
+            assert_eq!(game.mod_screen(), None);
+            assert_eq!(game.mod_screen_menu(), None);
+            assert_eq!(game.open_menu_key(), Some(kept));
+            assert_eq!(lp.common.pl.carried, carried);
+            assert_eq!(
+                take(log),
+                ["opening mod->inventory", "closing mod", "init inventory:-"]
+            );
+            assert!(sent_packets(reader).is_empty(), "returning sends nothing");
 
-        // `mod_screen_close` returns the same way.
-        assert!(game.open_mod_screen_over_menu("mod_a"));
-        game.mod_screen_close("mod_a");
-        assert_eq!(game.client.screen, Screen::Inventory);
-        assert_eq!(game.open_menu_key(), Some(kept));
-        assert!(sent_packets(reader).is_empty());
+            // `mod_screen_close` returns the same way.
+            assert!(game.open_mod_screen_over_menu(lp, "mod_a"));
+            game.mod_screen_close(lp, "mod_a");
+            assert_eq!(game.client.screen, Screen::Inventory);
+            assert_eq!(game.open_menu_key(), Some(kept));
+            assert!(sent_packets(reader).is_empty());
 
-        // The chest's own Escape still closes the menu.
-        assert!(game.close_screen());
-        assert_eq!(game.open_menu_key(), None);
-        assert!(sent_packets(reader).iter().any(|p| matches!(
-            p,
-            sunrise_protocol::packets::play::Serverbound::ContainerClose(c) if c.container == 5
-        )));
+            // The chest's own Escape still closes the menu.
+            assert!(game.close_screen(lp));
+            assert_eq!(game.open_menu_key(), None);
+            assert!(sent_packets(reader).iter().any(|p| matches!(
+                p,
+                sunrise_protocol::packets::play::Serverbound::ContainerClose(c) if c.container == 5
+            )));
+        });
     });
 }
 
@@ -971,37 +1043,42 @@ fn a_mod_screen_over_a_menu_keeps_it_and_escape_returns_to_its_screen() {
 fn the_menu_closing_closes_a_mod_screen_over_it() {
     use sunrise_protocol::packets::play::{self, Clientbound as C};
     with_sub_screen_game(|game, reader, log, _answer| {
-        open_chest(game, 5);
-        assert!(game.open_mod_screen_over_menu("mod_a"));
-        sent_packets(reader);
-        take(log);
+        game.with_here(|game, lp| {
+            open_chest(game, lp, 5);
+            assert!(game.open_mod_screen_over_menu(lp, "mod_a"));
+            sent_packets(reader);
+            take(log);
 
-        game.handle_packet(C::ContainerClose(play::ContainerClose { container: 5 }))
+            game.handle_packet(lp, C::ContainerClose(play::ContainerClose { container: 5 }))
+                .unwrap();
+            assert_eq!(game.client.screen, Screen::Playing);
+            assert_eq!(game.mod_screen(), None);
+            assert_eq!(game.mod_screen_menu(), None);
+            assert_eq!(game.open_menu_key(), None);
+            assert!(game.client.test_native_mod_screen_menu().is_none());
+            assert_eq!(take(log), ["closing mod"]);
+            assert!(
+                !sent_packets(reader)
+                    .iter()
+                    .any(|p| matches!(p, play::Serverbound::ContainerClose(_))),
+                "the server's close is not answered with another"
+            );
+
+            open_chest(game, lp, 6);
+            assert!(game.open_mod_screen_over_menu(lp, "mod_a"));
+            game.handle_packet(
+                lp,
+                C::SetHealth(play::SetHealth {
+                    health: 0.0,
+                    food: 20,
+                    saturation: 5.0,
+                }),
+            )
             .unwrap();
-        assert_eq!(game.client.screen, Screen::Playing);
-        assert_eq!(game.mod_screen(), None);
-        assert_eq!(game.mod_screen_menu(), None);
-        assert_eq!(game.open_menu_key(), None);
-        assert!(game.client.test_native_mod_screen_menu().is_none());
-        assert_eq!(take(log), ["closing mod"]);
-        assert!(
-            !sent_packets(reader)
-                .iter()
-                .any(|p| matches!(p, play::Serverbound::ContainerClose(_))),
-            "the server's close is not answered with another"
-        );
-
-        open_chest(game, 6);
-        assert!(game.open_mod_screen_over_menu("mod_a"));
-        game.handle_packet(C::SetHealth(play::SetHealth {
-            health: 0.0,
-            food: 20,
-            saturation: 5.0,
-        }))
-        .unwrap();
-        assert_eq!(game.client.screen, Screen::Dead);
-        assert_eq!(game.mod_screen(), None);
-        assert!(game.client.test_native_mod_screen_menu().is_none());
+            assert_eq!(game.client.screen, Screen::Dead);
+            assert_eq!(game.mod_screen(), None);
+            assert!(game.client.test_native_mod_screen_menu().is_none());
+        });
     });
 }
 
@@ -1027,66 +1104,68 @@ fn sent_container_close(
 #[ignore = "daily"]
 fn a_screen_opening_answer_decides_what_opens_over_a_menu() {
     with_sub_screen_game(|game, reader, log, answer| {
-        open_chest(game, 5);
-        let kept = game.open_menu_key().expect("the chest menu is open");
-        sent_packets(reader);
-        take(log);
+        game.with_here(|game, lp| {
+            open_chest(game, lp, 5);
+            let kept = game.open_menu_key().expect("the chest menu is open");
+            sent_packets(reader);
+            take(log);
 
-        // Cancel: nothing opens, nothing closes.
-        *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
-        assert!(!game.open_mod_screen_over_menu("mod_a"));
-        assert_eq!(game.client.screen, Screen::Inventory);
-        assert_eq!(game.mod_screen_menu(), None);
-        assert_eq!(game.open_menu_key(), Some(kept));
-        assert_eq!(take(log), ["opening inventory->mod"]);
-        assert!(sent_packets(reader).is_empty());
+            // Cancel: nothing opens, nothing closes.
+            *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+            assert!(!game.open_mod_screen_over_menu(lp, "mod_a"));
+            assert_eq!(game.client.screen, Screen::Inventory);
+            assert_eq!(game.mod_screen_menu(), None);
+            assert_eq!(game.open_menu_key(), Some(kept));
+            assert_eq!(take(log), ["opening inventory->mod"]);
+            assert!(sent_packets(reader).is_empty());
 
-        // ModScreen: the answering mod's own screen opens over the menu instead.
-        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
-        assert!(!game.open_mod_screen_over_menu("mod_a"));
-        assert_eq!(game.client.screen, Screen::Mod);
-        assert_eq!(game.mod_screen(), Some("probe"));
-        assert_eq!(game.mod_screen_menu(), Some(kept));
-        assert_eq!(game.open_menu_key(), Some(kept));
-        assert!(!sent_container_close(reader, 5));
-        assert_eq!(take(log), ["opening inventory->mod", "init mod:probe"]);
-        *answer.lock().unwrap() = None;
-        assert!(game.close_screen());
-        assert_eq!(game.client.screen, Screen::Inventory);
-        take(log);
+            // ModScreen: the answering mod's own screen opens over the menu instead.
+            *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+            assert!(!game.open_mod_screen_over_menu(lp, "mod_a"));
+            assert_eq!(game.client.screen, Screen::Mod);
+            assert_eq!(game.mod_screen(), Some("probe"));
+            assert_eq!(game.mod_screen_menu(), Some(kept));
+            assert_eq!(game.open_menu_key(), Some(kept));
+            assert!(!sent_container_close(reader, 5));
+            assert_eq!(take(log), ["opening inventory->mod", "init mod:probe"]);
+            *answer.lock().unwrap() = None;
+            assert!(game.close_screen(lp));
+            assert_eq!(game.client.screen, Screen::Inventory);
+            take(log);
 
-        // Vanilla over the container screen: the pause screen replaces it, and the menu closes.
-        *answer.lock().unwrap() = Some(ScreenOpening::Vanilla(mod_api::ScreenTarget::Pause));
-        assert!(!game.open_mod_screen_over_menu("mod_a"));
-        assert_eq!(game.client.screen, Screen::Paused);
-        assert_eq!(game.mod_screen_menu(), None);
-        assert_eq!(
-            game.open_menu_key(),
-            None,
-            "the menu closed with its screen"
-        );
-        assert!(sent_container_close(reader, 5));
-        let fired = take(log);
-        assert_eq!(fired[..2], ["opening inventory->mod", "closing inventory"]);
+            // Vanilla over the container screen: the pause screen replaces it, and the menu closes.
+            *answer.lock().unwrap() = Some(ScreenOpening::Vanilla(mod_api::ScreenTarget::Pause));
+            assert!(!game.open_mod_screen_over_menu(lp, "mod_a"));
+            assert_eq!(game.client.screen, Screen::Paused);
+            assert_eq!(game.mod_screen_menu(), None);
+            assert_eq!(
+                game.open_menu_key(),
+                None,
+                "the menu closed with its screen"
+            );
+            assert!(sent_container_close(reader, 5));
+            let fired = take(log);
+            assert_eq!(fired[..2], ["opening inventory->mod", "closing inventory"]);
 
-        // Vanilla over a sub-screen: the sub-screen's `screen_closing` fires with the decision,
-        // and the menu under it closes too.
-        *answer.lock().unwrap() = None;
-        game.client.pause_menu = false;
-        game.set_screen(Screen::Playing);
-        open_chest(game, 6);
-        assert!(game.open_mod_screen_over_menu("mod_a"));
-        sent_packets(reader);
-        take(log);
-        *answer.lock().unwrap() = Some(ScreenOpening::Vanilla(mod_api::ScreenTarget::Pause));
-        assert!(!game.open_mod_screen_over_menu("mod_b"));
-        assert_eq!(game.client.screen, Screen::Paused);
-        assert_eq!(game.mod_screen(), None);
-        assert_eq!(game.mod_screen_menu(), None);
-        assert_eq!(game.open_menu_key(), None);
-        assert!(sent_container_close(reader, 6));
-        let fired = take(log);
-        assert_eq!(fired[..2], ["opening mod->mod", "closing mod"]);
+            // Vanilla over a sub-screen: the sub-screen's `screen_closing` fires with the decision,
+            // and the menu under it closes too.
+            *answer.lock().unwrap() = None;
+            game.client.pause_menu = false;
+            game.set_screen(lp, Screen::Playing);
+            open_chest(game, lp, 6);
+            assert!(game.open_mod_screen_over_menu(lp, "mod_a"));
+            sent_packets(reader);
+            take(log);
+            *answer.lock().unwrap() = Some(ScreenOpening::Vanilla(mod_api::ScreenTarget::Pause));
+            assert!(!game.open_mod_screen_over_menu(lp, "mod_b"));
+            assert_eq!(game.client.screen, Screen::Paused);
+            assert_eq!(game.mod_screen(), None);
+            assert_eq!(game.mod_screen_menu(), None);
+            assert_eq!(game.open_menu_key(), None);
+            assert!(sent_container_close(reader, 6));
+            let fired = take(log);
+            assert_eq!(fired[..2], ["opening mod->mod", "closing mod"]);
+        });
     });
 }
 
@@ -1096,15 +1175,17 @@ fn a_screen_opening_answer_decides_what_opens_over_a_menu() {
 #[ignore = "daily"]
 fn a_server_opening_another_menu_replaces_the_sub_screen() {
     with_sub_screen_game(|game, _reader, _log, _answer| {
-        open_chest(game, 5);
-        assert!(game.open_mod_screen_over_menu("mod_a"));
-        assert_eq!(game.client.screen, Screen::Mod);
-        open_chest(game, 8);
-        assert_eq!(game.client.screen, Screen::Inventory);
-        assert_eq!(game.mod_screen(), None);
-        assert_eq!(game.mod_screen_menu(), None);
-        assert!(game.client.test_native_mod_screen_menu().is_none());
-        assert_eq!(game.open_menu_key().map(|key| key.0), Some(8));
+        game.with_here(|game, lp| {
+            open_chest(game, lp, 5);
+            assert!(game.open_mod_screen_over_menu(lp, "mod_a"));
+            assert_eq!(game.client.screen, Screen::Mod);
+            open_chest(game, lp, 8);
+            assert_eq!(game.client.screen, Screen::Inventory);
+            assert_eq!(game.mod_screen(), None);
+            assert_eq!(game.mod_screen_menu(), None);
+            assert!(game.client.test_native_mod_screen_menu().is_none());
+            assert_eq!(game.open_menu_key().map(|key| key.0), Some(8));
+        });
     });
 }
 
@@ -1116,53 +1197,55 @@ fn a_server_opening_another_menu_replaces_the_sub_screen() {
 #[ignore = "daily"]
 fn a_mod_screen_over_a_mod_menus_screen_keeps_the_menu_and_its_screen() {
     with_sub_screen_game(|game, reader, _log, _answer| {
-        open_chest(game, 5);
-        let kept = game.open_menu_key().expect("the chest menu is open");
-        let key = (i32::MIN, 0, 0);
-        game.container = Some(key);
-        game.client.mod_screen.0 = Some(
-            sunrise_client_gameplay::game::native_hooks::OpenNativeScreen::shown_for_test(
-                "probe:menu",
-                kept.0,
-                kept.1,
-                key,
-            ),
-        );
-        assert!(game.shown_native_screen().is_some());
-        assert_eq!(game.screen_slot("probe:menu", 0), Some([8.0, 18.0]));
-        let slots = game.screen_view_at(Screen::Inventory, [0.0; 4]).slots;
-        sent_packets(reader);
+        game.with_here(|game, lp| {
+            open_chest(game, lp, 5);
+            let kept = game.open_menu_key().expect("the chest menu is open");
+            let key = (i32::MIN, 0, 0);
+            lp.common.pl.container = Some(key);
+            game.client.mod_screen.0 = Some(
+                sunrise_client_gameplay::game::native_hooks::OpenNativeScreen::shown_for_test(
+                    "probe:menu",
+                    kept.0,
+                    kept.1,
+                    key,
+                ),
+            );
+            assert!(game.shown_native_screen(lp).is_some());
+            assert_eq!(game.screen_slot(lp, "probe:menu", 0), Some([8.0, 18.0]));
+            let slots = game.screen_view_at(lp, Screen::Inventory, [0.0; 4]).slots;
+            sent_packets(reader);
 
-        assert!(game.open_mod_screen_over_menu("mod_a"));
-        assert_eq!(game.client.screen, Screen::Mod);
-        assert!(game.shown_native_screen().is_none(), "covered, not shown");
-        assert!(game.active_native_screen().is_some(), "still the menu's");
-        assert!(
-            game.client
-                .mod_screen
-                .0
-                .as_ref()
-                .is_some_and(|s| !s.detached)
-        );
-        assert_eq!(game.screen_slot("probe:menu", 0), None);
-        assert_eq!(game.screen_view_at(Screen::Mod, [0.0; 4]).slots, 0);
-        assert_eq!(
-            game.hovered_stack_at(&HudBatch::scratch([854, 480]), 10.0, 10.0),
-            None
-        );
-        assert_eq!(game.open_menu_key(), Some(kept));
-        assert!(!sent_container_close(reader, 5));
+            assert!(game.open_mod_screen_over_menu(lp, "mod_a"));
+            assert_eq!(game.client.screen, Screen::Mod);
+            assert!(game.shown_native_screen(lp).is_none(), "covered, not shown");
+            assert!(game.active_native_screen().is_some(), "still the menu's");
+            assert!(
+                game.client
+                    .mod_screen
+                    .0
+                    .as_ref()
+                    .is_some_and(|s| !s.detached)
+            );
+            assert_eq!(game.screen_slot(lp, "probe:menu", 0), None);
+            assert_eq!(game.screen_view_at(lp, Screen::Mod, [0.0; 4]).slots, 0);
+            assert_eq!(
+                game.hovered_stack_at(lp, &HudBatch::scratch([854, 480]), 10.0, 10.0),
+                None
+            );
+            assert_eq!(game.open_menu_key(), Some(kept));
+            assert!(!sent_container_close(reader, 5));
 
-        assert!(game.close_screen());
-        assert_eq!(game.client.screen, Screen::Inventory);
-        assert!(game.shown_native_screen().is_some());
-        assert_eq!(game.screen_slot("probe:menu", 0), Some([8.0, 18.0]));
-        assert_eq!(
-            game.screen_view_at(Screen::Inventory, [0.0; 4]).slots,
-            slots
-        );
-        assert_eq!(game.open_menu_key(), Some(kept));
-        assert!(!sent_container_close(reader, 5));
+            assert!(game.close_screen(lp));
+            assert_eq!(game.client.screen, Screen::Inventory);
+            assert!(game.shown_native_screen(lp).is_some());
+            assert_eq!(game.screen_slot(lp, "probe:menu", 0), Some([8.0, 18.0]));
+            assert_eq!(
+                game.screen_view_at(lp, Screen::Inventory, [0.0; 4]).slots,
+                slots
+            );
+            assert_eq!(game.open_menu_key(), Some(kept));
+            assert!(!sent_container_close(reader, 5));
+        });
     });
 }
 
@@ -1181,67 +1264,69 @@ fn a_mod_screen_over_a_menu_goes_through_the_public_guard_and_mod_screen_open_re
         return;
     }
     with_sub_screen_game(|game, reader, log, _answer| {
-        // Headless: refused.
-        assert!(game.test_renderer().is_none());
-        assert!(!game.mod_screen_open_over_menu("mod_a"));
+        game.with_here(|game, lp| {
+            // Headless: refused.
+            assert!(game.test_renderer().is_none());
+            assert!(!game.mod_screen_open_over_menu(lp, "mod_a"));
 
-        // Attach an offscreen window and renderer, as `mod_screen_open`'s test does.
-        let mut builder = winit::event_loop::EventLoop::builder();
-        #[cfg(target_os = "linux")]
-        {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-            builder.with_x11().with_any_thread(true);
-        }
-        let event_loop = builder.build().unwrap();
-        #[allow(deprecated)]
-        let window = Arc::new(
-            event_loop
-                .create_window(
-                    winit::window::Window::default_attributes()
-                        .with_visible(false)
-                        .with_inner_size(winit::dpi::PhysicalSize::new(320, 240)),
-                )
-                .unwrap(),
-        );
-        game.options.offscreen = true;
-        *game.test_window_mut() = Some(window.clone());
-        {
-            let renderer = game.new_renderer(window).unwrap();
-            game.test_set_renderer(renderer);
-        }
-        game.client.focused = true;
+            // Attach an offscreen window and renderer, as `mod_screen_open`'s test does.
+            let mut builder = winit::event_loop::EventLoop::builder();
+            #[cfg(target_os = "linux")]
+            {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                builder.with_x11().with_any_thread(true);
+            }
+            let event_loop = builder.build().unwrap();
+            #[allow(deprecated)]
+            let window = Arc::new(
+                event_loop
+                    .create_window(
+                        winit::window::Window::default_attributes()
+                            .with_visible(false)
+                            .with_inner_size(winit::dpi::PhysicalSize::new(320, 240)),
+                    )
+                    .unwrap(),
+            );
+            game.options.offscreen = true;
+            *game.test_window_mut() = Some(window.clone());
+            {
+                let renderer = game.new_renderer(window).unwrap();
+                game.test_set_renderer(renderer);
+            }
+            game.client.focused = true;
 
-        open_chest(game, 5);
-        let kept = game.open_menu_key().expect("the chest menu is open");
-        sent_packets(reader);
-        take(log);
+            open_chest(game, lp, 5);
+            let kept = game.open_menu_key().expect("the chest menu is open");
+            sent_packets(reader);
+            take(log);
 
-        // No player (a world loading) and a prompt over the screen refuse.
-        let player = game.player.take();
-        assert!(game.remote_loading());
-        assert!(!game.mod_screen_open_over_menu("mod_a"));
-        game.player = player;
-        game.client.link_prompt = Some("https://example.com".into());
-        assert!(!game.mod_screen_open_over_menu("mod_a"));
-        game.client.link_prompt = None;
-        assert_eq!(game.client.screen, Screen::Inventory);
-        assert!(take(log).is_empty());
+            // No player (a world loading) and a prompt over the screen refuse.
+            let player = std::mem::take(&mut lp.common.pl.player);
+            assert!(game.remote_loading(lp));
+            assert!(!game.mod_screen_open_over_menu(lp, "mod_a"));
+            lp.common.pl.player = player;
+            game.client.link_prompt = Some("https://example.com".into());
+            assert!(!game.mod_screen_open_over_menu(lp, "mod_a"));
+            game.client.link_prompt = None;
+            assert_eq!(game.client.screen, Screen::Inventory);
+            assert!(take(log).is_empty());
 
-        // Through the guard it opens, and `mod_screen_open` replacing it closes the menu.
-        assert!(game.mod_screen_open_over_menu("mod_a"));
-        assert_eq!(game.mod_screen_menu(), Some(kept));
-        sent_packets(reader);
-        take(log);
-        assert!(game.mod_screen_open("mod_b"));
-        assert_eq!(game.client.screen, Screen::Mod);
-        assert_eq!(game.mod_screen(), Some("mod_b"));
-        assert_eq!(game.mod_screen_menu(), None);
-        assert_eq!(game.open_menu_key(), None, "the menu closed");
-        assert!(sent_container_close(reader, 5));
-        assert_eq!(
-            take(log),
-            ["opening mod->mod", "closing mod", "init mod:mod_b"]
-        );
-        drop(event_loop);
+            // Through the guard it opens, and `mod_screen_open` replacing it closes the menu.
+            assert!(game.mod_screen_open_over_menu(lp, "mod_a"));
+            assert_eq!(game.mod_screen_menu(), Some(kept));
+            sent_packets(reader);
+            take(log);
+            assert!(game.mod_screen_open(lp, "mod_b"));
+            assert_eq!(game.client.screen, Screen::Mod);
+            assert_eq!(game.mod_screen(), Some("mod_b"));
+            assert_eq!(game.mod_screen_menu(), None);
+            assert_eq!(game.open_menu_key(), None, "the menu closed");
+            assert!(sent_container_close(reader, 5));
+            assert_eq!(
+                take(log),
+                ["opening mod->mod", "closing mod", "init mod:mod_b"]
+            );
+            drop(event_loop);
+        });
     });
 }

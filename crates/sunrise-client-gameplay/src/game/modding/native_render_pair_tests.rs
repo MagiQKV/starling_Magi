@@ -117,18 +117,6 @@ impl Hooks for Pair {
 #[cfg(test)]
 const CAMERA: glam::DVec3 = glam::DVec3::new(0.5, 64.0, -4.5);
 
-/// A mob of `kind` with id `id`, standing `x` blocks east of the camera's line.
-#[cfg(test)]
-fn mob(game: &crate::game::ClientGame<'_>, kind: &str, id: u32, x: f64) -> Mob {
-    let kind = if kind == "minecraft:player" {
-        game.client_res().player_type().clone().unwrap()
-    } else {
-        game.common.res.mob_types().get(kind).unwrap().clone()
-    };
-    let at = sunrise_core::geometry::Vec3::new(0.5 + x, 64.0, 0.5);
-    Mob::new(id, kind, at, 0.0)
-}
-
 /// How many of `out`'s vertices are 100 or more blocks up: the pre hooks' markers.
 #[cfg(test)]
 fn markers(out: &[Vertex]) -> usize {
@@ -139,16 +127,22 @@ fn markers(out: &[Vertex]) -> usize {
 
 /// One frame of the level's mobs, begun as the entity pass begins it.
 #[cfg(test)]
-fn mob_frame(game: &mut crate::game::ClientGame<'_>) -> Vec<Vertex> {
-    game.prepare_entity_culling();
+fn mob_frame(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+) -> Vec<Vertex> {
+    game.prepare_entity_culling(lp);
     let mut out = Vec::new();
-    game.mob_geometry(CAMERA, 1.0, &mut out);
+    game.mob_geometry(lp, CAMERA, 1.0, &mut out);
     out
 }
 
 /// Runs `check` on a client game with prepared resources and the [`Pair`] mod.
 #[cfg(test)]
-fn with_pair(heard: &Arc<Mutex<Heard>>, check: impl FnOnce(&mut crate::game::ClientGame<'_>)) {
+fn with_pair(
+    heard: &Arc<Mutex<Heard>>,
+    check: impl FnOnce(&mut crate::game::ClientGame<'_>, &mut crate::game::ClientTurn),
+) {
     let mods = vec![mod_api::ModEntry::new(
         "pair",
         Box::new(Pair(heard.clone())),
@@ -156,8 +150,7 @@ fn with_pair(heard: &Arc<Mutex<Heard>>, check: impl FnOnce(&mut crate::game::Cli
     .into();
     mod_platform::testing::with_mods(mods, || {
         super::native_entity_refs::tests::with_client_game(|game| {
-            game.entities.mobs.clear();
-            check(game);
+            game.with_here(|game, lp| check(game, lp))
         });
     });
 }
@@ -165,12 +158,109 @@ fn with_pair(heard: &Arc<Mutex<Heard>>, check: impl FnOnce(&mut crate::game::Cli
 #[cfg(test)]
 fn with_player_pair(
     heard: &Arc<Mutex<Heard>>,
-    check: impl FnOnce(&mut crate::game::ClientGame<'_>),
+    check: impl FnOnce(&mut crate::game::ClientGame<'_>, &mut crate::game::ClientTurn),
 ) {
-    with_pair(heard, |game| {
-        game.init_remote_for_replay().unwrap();
-        check(game);
+    with_pair(heard, |game, lp| {
+        game.init_remote_for_replay(lp).unwrap();
+        check(game, lp);
     });
+}
+
+/// Spawns the replica `wire` of `kind` at `position` through the client's `AddEntity` packet path.
+#[cfg(test)]
+pub(in crate::game) fn spawn_entity(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+    kind: &str,
+    wire: i32,
+    position: [f64; 3],
+    data: i32,
+) {
+    use sunrise_protocol::packets::play::{self, Clientbound};
+    if game.client.remote.is_none() {
+        game.init_remote_for_replay(lp).unwrap();
+    }
+    let builtin = game.client.remote.as_ref().unwrap().builtin.clone();
+    let kind = builtin
+        .get("minecraft:entity_type")
+        .unwrap()
+        .id(kind)
+        .unwrap();
+    game.handle_packet(
+        lp,
+        Clientbound::AddEntity(play::AddEntity {
+            id: wire,
+            uuid: wire as u128,
+            kind,
+            position,
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data,
+        }),
+    )
+    .unwrap();
+}
+
+/// The mob body of the replica with wire id `wire`, if the level holds one.
+#[cfg(test)]
+pub(in crate::game) fn mob_body<'a>(
+    game: &crate::game::ClientGame<'_>,
+    lp: &'a crate::game::ClientTurn,
+    wire: u32,
+) -> Option<&'a Mob> {
+    let key = game
+        .client
+        .replicas
+        .key_by_wire(mod_api::EntityId::new(wire)?)?;
+    lp.common.lv.bodies.mobs.get(key)
+}
+
+/// The mob body of the replica with wire id `wire`, for a test to edit.
+#[cfg(test)]
+fn mob_mut<'a>(
+    game: &crate::game::ClientGame<'_>,
+    lp: &'a mut crate::game::ClientTurn,
+    wire: i32,
+) -> &'a mut Mob {
+    let key = game.client.replicas.key_by_wire_i32(wire).unwrap();
+    lp.common.lv.bodies.mobs.get_mut(key).unwrap()
+}
+
+/// Names the replica `wire` and shows its name, through the `SetEntityData` packet a server sends.
+#[cfg(test)]
+pub(in crate::game) fn name_entity(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+    wire: i32,
+    name: &str,
+) {
+    use sunrise_protocol::{
+        entity_data::{Value, serializer},
+        packets::play::{self, Clientbound},
+        text::literal,
+    };
+    use sunrise_sim::store::classes_generated::EntityC;
+    game.handle_packet(
+        lp,
+        Clientbound::SetEntityData(play::SetEntityData {
+            id: wire,
+            values: vec![
+                (
+                    EntityC::DATA_CUSTOM_NAME.index(),
+                    serializer::OPTIONAL_COMPONENT,
+                    Value::OptText(Some(literal(name))),
+                ),
+                (
+                    EntityC::DATA_CUSTOM_NAME_VISIBLE.index(),
+                    serializer::BOOLEAN,
+                    Value::Bool(true),
+                ),
+            ],
+        }),
+    )
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -190,18 +280,12 @@ fn two_entities_are_asked_in_the_draw_queues_order() {
         return;
     }
     let heard = Arc::default();
-    with_player_pair(&heard, |game| {
+    with_player_pair(&heard, |game, lp| {
         game.client.pack_ids = Some(Default::default());
-        game.common
-            .entities
-            .mobs
-            .push(mob(game, "minecraft:zombie", 91, 0.0));
-        admit_own_player(game, false);
-        game.common
-            .entities
-            .mobs
-            .push(mob(game, "minecraft:cow", 92, 2.0));
-        let (out, ..) = game.entity_geometry(CAMERA, 1.0, None, Vec::new(), &mut Vec::new());
+        spawn_entity(game, lp, "minecraft:zombie", 91, [0.5, 64.0, 0.5], 0);
+        admit_own_player(game, lp, false);
+        spawn_entity(game, lp, "minecraft:cow", 92, [2.5, 64.0, 0.5], 0);
+        let (out, ..) = game.entity_geometry(lp, CAMERA, 1.0, None, Vec::new(), &mut Vec::new());
         assert_eq!(
             events(&heard),
             [
@@ -243,16 +327,13 @@ fn a_spectator_following_an_entity_submits_no_local_body() {
     use sunrise_protocol::packets::play::{Clientbound, SetCamera};
 
     let heard = Arc::default();
-    with_pair(&heard, |game| {
+    with_pair(&heard, |game, lp| {
         let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-        game.connect_local(pipe, "Steve").unwrap();
-        admit_own_player(game, true);
-        game.mode = GameMode::Spectator;
-        game.common
-            .entities
-            .mobs
-            .push(mob(game, "minecraft:zombie", 91, 0.0));
-        game.handle_packet(Clientbound::SetCamera(SetCamera { camera_id: 91 }))
+        game.connect_local(lp, pipe, "Steve").unwrap();
+        admit_own_player(game, lp, true);
+        lp.common.pl.mode = GameMode::Spectator;
+        spawn_entity(game, lp, "minecraft:zombie", 91, [0.5, 64.0, 0.5], 0);
+        game.handle_packet(lp, Clientbound::SetCamera(SetCamera { camera_id: 91 }))
             .unwrap();
         assert!(!game.controls_camera());
 
@@ -264,7 +345,7 @@ fn a_spectator_following_an_entity_submits_no_local_body() {
         ] {
             game.client.camera_type = camera;
             game.client.occlusion.0.shadow_casters.1 = player_shadow;
-            game.entity_geometry(CAMERA, 1.0, None, Vec::new(), &mut Vec::new());
+            game.entity_geometry(lp, CAMERA, 1.0, None, Vec::new(), &mut Vec::new());
             assert!(!game.client.entity_runs.iter().any(|run| run.family
                 == crate::game::client_side::entity_client::DrawFamily::LocalPlayer));
             assert!(!events(&heard).iter().any(|event| matches!(
@@ -308,9 +389,10 @@ pub fn capture_body_witnesses<T>(draw: impl FnOnce() -> T) -> (T, Vec<BodyWitnes
 
 pub fn submitted_bodies<T>(
     game: &mut crate::game::ClientGame<'_>,
-    draw: impl FnOnce(&mut crate::game::ClientGame<'_>) -> T,
+    lp: &mut crate::game::ClientTurn,
+    draw: impl FnOnce(&mut crate::game::ClientGame<'_>, &mut crate::game::ClientTurn) -> T,
 ) -> (T, Vec<u32>) {
-    let (output, witnesses) = capture_body_witnesses(|| draw(game));
+    let (output, witnesses) = capture_body_witnesses(|| draw(game, lp));
     let mut bodies: Vec<_> = witnesses
         .into_iter()
         .map(|w| (w.vertices.start as u32, w.id))
@@ -324,7 +406,7 @@ pub fn submitted_bodies<T>(
                 let (start, id) = marks[0];
                 (id != 0 && start < marks[1].0).then(|| {
                     let id = if id == sunrise_gameplay_common::game::MOTION_OWN_PLAYER {
-                        game.own_entity_id() as u32
+                        game.own_entity_id(lp) as u32
                     } else {
                         id as u32
                     };
@@ -356,196 +438,214 @@ pub(in crate::game::client_side) fn run_entity_draw_order_after_client_packets()
         item::Stack,
         packets::play::{self, Clientbound as C},
     };
+    use sunrise_sim::store::occupant::ClientOccupant;
 
     super::native_entity_refs::tests::with_client_game(|game| {
-        let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-        game.connect_local(pipe, "Steve").unwrap();
-        let builtin = game.client.remote.as_ref().unwrap().builtin.clone();
-        let types = builtin.get("minecraft:entity_type").unwrap();
-        let stone = builtin
-            .get("minecraft:item")
-            .unwrap()
-            .id("minecraft:stone")
-            .unwrap();
-        let spawn = play::SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            seed: 1,
-            game_type: 0,
-            previous_game_type: None,
-            debug: false,
-            flat: false,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        };
-        game.client.pack_ids = Some(super::shader_packs::PackIds::with_entity_ids([
-            ("minecraft:ender_dragon", 101),
-            ("minecraft:end_crystal", 102),
-        ]));
-        let mut snapshots = Vec::new();
-        let mut check_beams = false;
-        for line in include_str!("entity-draw-order.txt").lines() {
-            let words: Vec<_> = line.split_whitespace().collect();
-            let packet = match words.as_slice() {
-                ["login", id] => C::Login(play::Login {
-                    player_id: id.parse().unwrap(),
-                    hardcore: false,
-                    levels: vec![spawn.dimension.clone()],
-                    max_players: 20,
-                    chunk_radius: 8,
-                    simulation_distance: 8,
-                    reduced_debug_info: false,
-                    show_death_screen: true,
-                    limited_crafting: false,
-                    spawn: spawn.clone(),
-                    online_mode: false,
-                    enforces_secure_chat: false,
-                }),
-                ["respawn", dimension @ ..] => C::Respawn(play::Respawn {
-                    spawn: play::SpawnInfo {
-                        dimension: dimension
-                            .first()
-                            .map_or_else(|| spawn.dimension.clone(), |key| (*key).into()),
-                        ..spawn.clone()
-                    },
-                    keep: 0,
-                }),
-                ["beams", crystal] => {
-                    let id: u32 = crystal.parse().unwrap();
-                    let index = game
-                        .entities
-                        .crystals
-                        .iter()
-                        .position(|c| c.id == id)
-                        .unwrap();
-                    game.entities.dragon.as_mut().unwrap().nearest_crystal = Some(index);
-                    check_beams = true;
-                    C::SetEntityData(play::SetEntityData {
-                        id: id as i32,
-                        values: vec![(8, OPTIONAL_BLOCK_POS, Value::OptPos(Some([3, 325, 3])))],
-                    })
-                }
-                ["add", id, kind] => {
-                    let id: i32 = id.parse().unwrap();
-                    C::AddEntity(play::AddEntity {
-                        id,
-                        uuid: id as u128,
-                        kind: types.id(kind).unwrap(),
-                        position: [id as f64 % 5.0, 321.0, 0.5],
-                        velocity: [0.0; 3],
-                        pitch: 0,
-                        yaw: 0,
-                        head_yaw: 0,
-                        data: 0,
-                    })
-                }
-                ["item", id] => C::SetEntityData(play::SetEntityData {
-                    id: id.parse().unwrap(),
-                    values: vec![(
-                        ITEM_ENTITY_ITEM,
-                        ITEM_STACK,
-                        Value::Item(Some(Stack::new(stone, 1))),
-                    )],
-                }),
-                ["remove", ids @ ..] => C::RemoveEntities(play::RemoveEntities {
-                    ids: ids.iter().map(|id| id.parse().unwrap()).collect(),
-                }),
-                ["passengers", vehicle, passengers @ ..] => {
-                    let vehicle = vehicle.parse().unwrap();
-                    let passengers: Vec<i32> =
-                        passengers.iter().map(|id| id.parse().unwrap()).collect();
-                    game.handle_packet(C::SetPassengers(play::SetPassengers {
-                        vehicle,
-                        passengers: passengers.clone(),
-                    }))
-                    .unwrap();
-                    let remote = game.client.remote.as_ref().unwrap();
-                    assert_eq!(
-                        remote.passenger_seats(vehicle as u32).count(),
-                        passengers.len()
-                    );
-                    for id in passengers {
-                        assert_eq!(remote.passenger_vehicle(id as u32), Some(vehicle as u32));
-                    }
-                    continue;
-                }
-                ["camera", camera_id] => C::SetCamera(play::SetCamera {
-                    camera_id: camera_id.parse().unwrap(),
-                }),
-                ["position"] => C::PlayerPosition(play::PlayerPosition {
-                    teleport: 1,
-                    position: [0.5, 321.0, 0.5],
-                    delta: [0.0; 3],
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    relatives: 0,
-                }),
-                ["frame"] => {
-                    game.client.camera_type = CameraType::ThirdPersonBack;
-                    game.tick_player_model();
-                    let ((vertices, ..), ids) = submitted_bodies(game, |game| {
-                        game.entity_geometry(
-                            glam::DVec3::new(0.5, 321.0, -4.5),
-                            1.0,
-                            None,
-                            Vec::new(),
-                            &mut Vec::new(),
-                        )
-                    });
-                    if std::mem::take(&mut check_beams) {
-                        let spans = game.client.entity_spans.borrow();
-                        let entities = sunrise_shaders::render_stage("ENTITIES");
-                        let none = sunrise_shaders::render_stage("NONE");
-                        let beams: Vec<_> = spans
-                            .windows(3)
-                            .filter_map(|w| {
-                                let [body, beam, next] = w else {
-                                    unreachable!()
-                                };
-                                let mesh = &vertices[beam.start as usize..next.start as usize];
-                                (!mesh.is_empty() && mesh.iter().all(|v| v.layer & 0xffff == 6))
-                                    .then_some((body, beam))
-                            })
-                            .collect();
-                        assert_eq!(beams.len(), 2);
-                        for ((body, beam), pack_id) in beams.into_iter().zip([101, 102]) {
-                            assert_eq!((body.stage, body.id), (entities, pack_id));
-                            assert!(body.start < beam.start);
-                            assert_eq!(beam.stage, none);
-                        }
-                    }
-                    println!("entity-draw-order: {ids:?}");
-                    snapshots.push(ids);
-                    continue;
-                }
-                _ => panic!("unknown scene operation: {line}"),
+        game.with_here(|game, lp| {
+            let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
+            game.connect_local(lp, pipe, "Steve").unwrap();
+            let builtin = game.client.remote.as_ref().unwrap().builtin.clone();
+            let types = builtin.get("minecraft:entity_type").unwrap();
+            let stone = builtin
+                .get("minecraft:item")
+                .unwrap()
+                .id("minecraft:stone")
+                .unwrap();
+            let spawn = play::SpawnInfo {
+                dimension_type: 0,
+                dimension: "minecraft:overworld".into(),
+                seed: 1,
+                game_type: 0,
+                previous_game_type: None,
+                debug: false,
+                flat: false,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 63,
             };
-            game.handle_packet(packet).unwrap();
-        }
-        assert_eq!(
-            snapshots,
-            [
-                vec![4321, 91],
-                vec![91, 40, 4321, 3],
-                vec![4321, 3],
-                vec![4321, 3, 40, 91],
-                vec![4321, 3, 91, 40],
-                vec![4321, 91, 40, 3],
-                vec![4321, 91, 40, 3],
-                vec![4321, 91, 40, 3],
-                vec![91, 40, 3],
-                vec![4321, 91, 40, 3],
-                vec![4321, 91, 40, 3, 7, 8, 9],
-                vec![4321, 91, 40, 3, 8, 9, 7],
-                vec![4321, 23, 82, 110, 20],
-                vec![4321, 23, 82, 110, 20],
-                vec![4321, 82, 110, 20, 23],
-                vec![4321, 82, 23, 110, 20],
-                vec![4321],
-                vec![4321, 110, 23],
-            ]
-        );
+            game.client.pack_ids = Some(super::shader_packs::PackIds::with_entity_ids([
+                ("minecraft:ender_dragon", 101),
+                ("minecraft:end_crystal", 102),
+            ]));
+            let mut snapshots = Vec::new();
+            let mut check_beams = false;
+            for line in include_str!("entity-draw-order.txt").lines() {
+                let words: Vec<_> = line.split_whitespace().collect();
+                let packet = match words.as_slice() {
+                    ["login", id] => C::Login(play::Login {
+                        player_id: id.parse().unwrap(),
+                        hardcore: false,
+                        levels: vec![spawn.dimension.clone()],
+                        max_players: 20,
+                        chunk_radius: 8,
+                        simulation_distance: 8,
+                        reduced_debug_info: false,
+                        show_death_screen: true,
+                        limited_crafting: false,
+                        spawn: spawn.clone(),
+                        online_mode: false,
+                        enforces_secure_chat: false,
+                    }),
+                    ["respawn", dimension @ ..] => C::Respawn(play::Respawn {
+                        spawn: play::SpawnInfo {
+                            dimension: dimension
+                                .first()
+                                .map_or_else(|| spawn.dimension.clone(), |key| (*key).into()),
+                            ..spawn.clone()
+                        },
+                        keep: 0,
+                    }),
+                    ["beams", crystal] => {
+                        let id: i32 = crystal.parse().unwrap();
+                        let crystal_key = game.client.replicas.key_by_wire_i32(id).unwrap();
+                        assert!(
+                            lp.common
+                                .lv
+                                .bodies
+                                .crystals
+                                .iter()
+                                .any(|(key, _)| key == crystal_key)
+                        );
+                        let (_, dragon) = lp.common.lv.bodies.dragons.iter_mut().next().unwrap();
+                        dragon.nearest_crystal = Some(crystal_key);
+                        check_beams = true;
+                        C::SetEntityData(play::SetEntityData {
+                            id,
+                            values: vec![(8, OPTIONAL_BLOCK_POS, Value::OptPos(Some([3, 325, 3])))],
+                        })
+                    }
+                    ["add", id, kind] => {
+                        let id: i32 = id.parse().unwrap();
+                        C::AddEntity(play::AddEntity {
+                            id,
+                            uuid: id as u128,
+                            kind: types.id(kind).unwrap(),
+                            position: [id as f64 % 5.0, 321.0, 0.5],
+                            velocity: [0.0; 3],
+                            pitch: 0,
+                            yaw: 0,
+                            head_yaw: 0,
+                            data: 0,
+                        })
+                    }
+                    ["item", id] => C::SetEntityData(play::SetEntityData {
+                        id: id.parse().unwrap(),
+                        values: vec![(
+                            ITEM_ENTITY_ITEM,
+                            ITEM_STACK,
+                            Value::Item(Some(Stack::new(stone, 1))),
+                        )],
+                    }),
+                    ["remove", ids @ ..] => C::RemoveEntities(play::RemoveEntities {
+                        ids: ids.iter().map(|id| id.parse().unwrap()).collect(),
+                    }),
+                    ["passengers", vehicle, passengers @ ..] => {
+                        let vehicle: i32 = vehicle.parse().unwrap();
+                        let passengers: Vec<i32> =
+                            passengers.iter().map(|id| id.parse().unwrap()).collect();
+                        game.handle_packet(
+                            lp,
+                            C::SetPassengers(play::SetPassengers {
+                                vehicle,
+                                passengers: passengers.clone(),
+                            }),
+                        )
+                        .unwrap();
+                        let vehicle_key = game.client.replicas.key_by_wire_i32(vehicle).unwrap();
+                        let riding = game.client.replica_store.view().riding();
+                        assert_eq!(
+                            riding.passengers_of(ClientOccupant(vehicle_key)).len(),
+                            passengers.len()
+                        );
+                        for id in passengers {
+                            let rider = game.client.replicas.key_by_wire_i32(id).unwrap();
+                            assert_eq!(
+                                riding
+                                    .vehicle_of(ClientOccupant(rider))
+                                    .map(|occupant| occupant.0),
+                                Some(vehicle_key)
+                            );
+                        }
+                        continue;
+                    }
+                    ["camera", camera_id] => C::SetCamera(play::SetCamera {
+                        camera_id: camera_id.parse().unwrap(),
+                    }),
+                    ["position"] => C::PlayerPosition(play::PlayerPosition {
+                        teleport: 1,
+                        position: [0.5, 321.0, 0.5],
+                        delta: [0.0; 3],
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        relatives: 0,
+                    }),
+                    ["frame"] => {
+                        game.client.camera_type = CameraType::ThirdPersonBack;
+                        game.tick_player_model(lp);
+                        let ((vertices, ..), ids) = submitted_bodies(game, lp, |game, lp| {
+                            game.entity_geometry(
+                                lp,
+                                glam::DVec3::new(0.5, 321.0, -4.5),
+                                1.0,
+                                None,
+                                Vec::new(),
+                                &mut Vec::new(),
+                            )
+                        });
+                        if std::mem::take(&mut check_beams) {
+                            let spans = game.client.entity_spans.borrow();
+                            let entities = sunrise_shaders::render_stage("ENTITIES");
+                            let none = sunrise_shaders::render_stage("NONE");
+                            let beams: Vec<_> = spans
+                                .windows(3)
+                                .filter_map(|w| {
+                                    let [body, beam, next] = w else {
+                                        unreachable!()
+                                    };
+                                    let mesh = &vertices[beam.start as usize..next.start as usize];
+                                    (!mesh.is_empty() && mesh.iter().all(|v| v.layer & 0xffff == 6))
+                                        .then_some((body, beam))
+                                })
+                                .collect();
+                            assert_eq!(beams.len(), 2);
+                            for ((body, beam), pack_id) in beams.into_iter().zip([101, 102]) {
+                                assert_eq!((body.stage, body.id), (entities, pack_id));
+                                assert!(body.start < beam.start);
+                                assert_eq!(beam.stage, none);
+                            }
+                        }
+                        println!("entity-draw-order: {ids:?}");
+                        snapshots.push(ids);
+                        continue;
+                    }
+                    _ => panic!("unknown scene operation: {line}"),
+                };
+                game.handle_packet(lp, packet).unwrap();
+            }
+            assert_eq!(
+                snapshots,
+                [
+                    vec![4321, 91],
+                    vec![91, 40, 4321, 3],
+                    vec![4321, 3],
+                    vec![4321, 3, 40, 91],
+                    vec![4321, 3, 91, 40],
+                    vec![4321, 91, 40, 3],
+                    vec![4321, 91, 40, 3],
+                    vec![4321, 91, 40, 3],
+                    vec![91, 40, 3],
+                    vec![4321, 91, 40, 3],
+                    vec![4321, 91, 40, 3, 7, 8, 9],
+                    vec![4321, 91, 40, 3, 8, 9, 7],
+                    vec![4321, 23, 82, 110, 20],
+                    vec![4321, 23, 82, 110, 20],
+                    vec![4321, 82, 110, 20, 23],
+                    vec![4321, 82, 23, 110, 20],
+                    vec![4321],
+                    vec![4321, 110, 23],
+                ]
+            );
+        })
     });
 }
 
@@ -561,16 +661,13 @@ fn a_canceled_living_pre_skips_the_model_and_the_post_hook() {
         return;
     }
     let heard: Arc<Mutex<Heard>> = Arc::default();
-    with_pair(&heard, |game| {
-        game.common
-            .entities
-            .mobs
-            .push(mob(game, "minecraft:zombie", 91, 0.0));
-        let drawn = mob_frame(game);
+    with_pair(&heard, |game, lp| {
+        spawn_entity(game, lp, "minecraft:zombie", 91, [0.5, 64.0, 0.5], 0);
+        let drawn = mob_frame(game, lp);
         assert!(drawn.len() > 4, "its model, beside the marker");
         events(&heard);
         heard.lock().unwrap().cancel_living.push(91);
-        let canceled = mob_frame(game);
+        let canceled = mob_frame(game, lp);
         assert_eq!(events(&heard), ["living_pre 91"], "no post hook");
         assert_eq!(
             canceled.len(),
@@ -589,31 +686,33 @@ fn a_canceled_living_pre_skips_the_model_and_the_post_hook() {
 #[ignore = "daily"]
 fn a_canceled_entity_draws_no_name_tag() {
     let heard: Arc<Mutex<Heard>> = Arc::default();
-    with_pair(&heard, |game| {
-        let mut named = mob(game, "minecraft:zombie", 91, 0.0);
-        named.custom_name = Some("Bob".into());
-        named.name_visible = true;
-        game.entities.mobs.push(named);
-        let tag = |game: &mut crate::game::ClientGame<'_>| {
-            mob_frame(game);
+    with_pair(&heard, |game, lp| {
+        spawn_entity(game, lp, "minecraft:zombie", 91, [0.5, 64.0, 0.5], 0);
+        name_entity(game, lp, 91, "Bob");
+        let tag = |game: &mut crate::game::ClientGame<'_>, lp: &mut crate::game::ClientTurn| {
+            mob_frame(game, lp);
             let (mut out, mut see_through) = (Vec::new(), Vec::new());
             let mut collector = std::mem::take(&mut game.client.see_through_collector);
             collector.clear();
-            game.name_tag_geometry(CAMERA, 1.0, &mut out, &mut collector);
+            game.name_tag_geometry(lp, CAMERA, 1.0, &mut out, &mut collector);
             collector.flush(&mut see_through);
             game.client.see_through_collector = collector;
             out.len() + see_through.len()
         };
-        assert!(tag(game) > 0, "a named zombie's tag");
+        assert!(tag(game, lp) > 0, "a named zombie's tag");
         heard.lock().unwrap().cancel_living.push(91);
-        assert_eq!(tag(game), 0, "none once its pre hook cancels");
+        assert_eq!(tag(game, lp), 0, "none once its pre hook cancels");
     });
 }
 
 /// A stone floor under the origin, so a standing entity has something to cast a shadow on.
 #[cfg(test)]
-fn place_stone_floor(game: &mut crate::game::ClientGame<'_>) {
-    game.common
+fn place_stone_floor(game: &mut crate::game::ClientGame<'_>, lp: &mut crate::game::ClientTurn) {
+    if game.client.remote.is_none() {
+        game.init_remote_for_replay(lp).unwrap();
+    }
+    lp.common
+        .lv
         .world
         .chunks
         .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
@@ -624,26 +723,37 @@ fn place_stone_floor(game: &mut crate::game::ClientGame<'_>) {
         .registry
         .default_state("minecraft:stone")
         .unwrap();
-    game.common.world.set(0, 63, 0, stone).unwrap();
+    lp.common.lv.world.set(0, 63, 0, stone).unwrap();
 }
 
 /// Vertices of one whole entity frame (`entity_geometry`).
 #[cfg(test)]
-fn entity_frame(game: &mut crate::game::ClientGame<'_>) -> usize {
-    let (out, ..) = game.entity_geometry(CAMERA, 1.0, None, Vec::new(), &mut Vec::new());
+fn entity_frame(game: &mut crate::game::ClientGame<'_>, lp: &mut crate::game::ClientTurn) -> usize {
+    let (out, ..) = game.entity_geometry(lp, CAMERA, 1.0, None, Vec::new(), &mut Vec::new());
     out.len()
 }
 
 /// The vertices of one whole entity frame with a zombie standing on stone, burning when
 /// `burning`, with entity shadows on when `shadows`.
 #[cfg(test)]
-fn zombie_frame(game: &mut crate::game::ClientGame<'_>, burning: bool, shadows: bool) -> usize {
-    let mut zombie = mob(game, "minecraft:zombie", 91, 0.0);
-    zombie.fire_ticks = if burning { 100 } else { 0 };
-    game.common.entities.mobs.clear();
-    game.common.entities.mobs.push(zombie);
+fn zombie_frame(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+    burning: bool,
+    shadows: bool,
+) -> usize {
+    if mob_body(game, lp, 91).is_none() {
+        spawn_entity(game, lp, "minecraft:zombie", 91, [0.5, 64.0, 0.5], 0);
+    }
+    let key = game.client.replicas.key_by_wire_i32(91).unwrap();
+    {
+        let mut edit = game.client.replica_store.edit();
+        let (mut live, _) = edit.turn_view(key).unwrap();
+        live.set_fire_ticks(if burning { 100 } else { 0 });
+        edit.flush();
+    }
     game.client.settings.entity_shadows = shadows;
-    entity_frame(game)
+    entity_frame(game, lp)
 }
 
 #[cfg(test)]
@@ -658,17 +768,17 @@ fn a_canceled_pre_keeps_the_flames_and_the_shadow() {
         return;
     }
     let heard: Arc<Mutex<Heard>> = Arc::default();
-    with_pair(&heard, |game| {
-        place_stone_floor(game);
+    with_pair(&heard, |game, lp| {
+        place_stone_floor(game, lp);
         // FlameFeatureRenderer submits six quads for an adult zombie; the stone gives one shadow quad.
         let (flames, shadow) = (24, 4);
-        let plain = zombie_frame(game, false, false);
-        assert_eq!(zombie_frame(game, true, false) - plain, flames);
-        assert_eq!(zombie_frame(game, false, true) - plain, shadow);
+        let plain = zombie_frame(game, lp, false, false);
+        assert_eq!(zombie_frame(game, lp, true, false) - plain, flames);
+        assert_eq!(zombie_frame(game, lp, false, true) - plain, shadow);
         heard.lock().unwrap().cancel_living.push(91);
-        let plain = zombie_frame(game, false, false);
-        assert_eq!(zombie_frame(game, true, false) - plain, flames);
-        assert_eq!(zombie_frame(game, false, true) - plain, shadow);
+        let plain = zombie_frame(game, lp, false, false);
+        assert_eq!(zombie_frame(game, lp, true, false) - plain, flames);
+        assert_eq!(zombie_frame(game, lp, false, true) - plain, shadow);
         assert!(game.render_canceled(91));
     });
 }
@@ -685,24 +795,24 @@ fn a_canceled_pre_keeps_the_local_players_flames() {
         return;
     }
     let heard: Arc<Mutex<Heard>> = Arc::default();
-    with_player_pair(&heard, |game| {
-        place_stone_floor(game);
-        admit_own_player(game, false);
+    with_player_pair(&heard, |game, lp| {
+        place_stone_floor(game, lp);
+        admit_own_player(game, lp, false);
         game.client.settings.entity_shadows = false;
         let expected = 20; // FlameFeatureRenderer submits five quads for a standing player.
-        let added = |game: &mut crate::game::ClientGame<'_>| {
-            game.player.as_mut().unwrap().fire_ticks = 0;
-            let plain = entity_frame(game);
-            game.player.as_mut().unwrap().fire_ticks = 100;
-            entity_frame(game) - plain
+        let added = |game: &mut crate::game::ClientGame<'_>, lp: &mut crate::game::ClientTurn| {
+            lp.common.pl.player.as_mut().unwrap().fire_ticks = 0;
+            let plain = entity_frame(game, lp);
+            lp.common.pl.player.as_mut().unwrap().fire_ticks = 100;
+            entity_frame(game, lp) - plain
         };
-        assert_eq!(added(game), expected);
+        assert_eq!(added(game, lp), expected);
         heard.lock().unwrap().cancel_living.push(4321);
-        assert_eq!(added(game), expected);
-        assert!(game.own_render_canceled());
+        assert_eq!(added(game, lp), expected);
+        assert!(game.own_render_canceled(lp));
         heard.lock().unwrap().cancel_player.push(true);
-        assert_eq!(added(game), expected);
-        assert!(game.own_render_canceled());
+        assert_eq!(added(game, lp), expected);
+        assert!(game.own_render_canceled(lp));
     });
 }
 
@@ -711,13 +821,10 @@ fn a_canceled_pre_keeps_the_local_players_flames() {
 #[ignore = "daily"]
 fn a_culled_entity_is_asked_neither_hook() {
     let heard: Arc<Mutex<Heard>> = Arc::default();
-    with_pair(&heard, |game| {
+    with_pair(&heard, |game, lp| {
         // Far past any render distance.
-        game.common
-            .entities
-            .mobs
-            .push(mob(game, "minecraft:zombie", 91, 100_000.0));
-        let out = mob_frame(game);
+        spawn_entity(game, lp, "minecraft:zombie", 91, [100_000.5, 64.0, 0.5], 0);
+        let out = mob_frame(game, lp);
         assert_eq!(events(&heard), Vec::<String>::new());
         assert_eq!(markers(&out), 0);
     });
@@ -725,27 +832,50 @@ fn a_culled_entity_is_asked_neither_hook() {
 
 /// Admit this window's player in third person with entity id 4321.
 #[cfg(test)]
-fn admit_own_player(game: &mut crate::game::ClientGame<'_>, spectator: bool) {
+fn admit_own_player(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+    spectator: bool,
+) {
     let at = sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5);
     let mut player = sunrise_sim::motion::PlayerMotion::new(game.common.motion, at);
     player.entity_id = 4321;
-    game.common.player = Some(player);
+    if lp.common.pl.player.is_none() {
+        lp.common.pl.player.set_live(player);
+    }
     game.common.previous_position = at;
     if let Some(remote) = game.client.remote.as_mut() {
         remote.entity_id = 4321;
     }
+    if game.client.replicas.local().is_none() {
+        let profile = game.client.remote.as_ref().map_or(0, |r| r.profile);
+        let key = game
+            .bind_local_replica(mod_api::EntityId::new(4321).unwrap(), profile, true)
+            .expect("the local player is admitted");
+        game.client
+            .replica_store
+            .edit()
+            .set_position(sunrise_sim::store::occupant::ClientOccupant(key), at);
+        game.client.replicas.set_live_pose(
+            key,
+            crate::game::client_side::replicas::LivePose::new(at, 0.0, 0.0),
+        );
+    }
     game.client.camera_type = sunrise_level::camera_math::CameraType::ThirdPersonBack;
-    game.common.resident_entities.local_player.renew();
-    game.tick_player_model();
+    game.tick_player_model(lp);
     game.client.player_model.as_mut().unwrap().extra.spectator = spectator;
 }
 
 #[cfg(test)]
-fn own_player_frame(game: &mut crate::game::ClientGame<'_>, spectator: bool) -> Vec<Vertex> {
-    admit_own_player(game, spectator);
-    game.prepare_entity_culling();
+fn own_player_frame(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+    spectator: bool,
+) -> Vec<Vertex> {
+    admit_own_player(game, lp, spectator);
+    game.prepare_entity_culling(lp);
     let mut out = Vec::new();
-    game.player_model_geometry(CAMERA, 1.0, &mut out);
+    game.player_model_geometry(lp, CAMERA, 1.0, &mut out);
     out
 }
 
@@ -754,8 +884,8 @@ fn own_player_frame(game: &mut crate::game::ClientGame<'_>, spectator: bool) -> 
 #[ignore = "daily"]
 fn the_player_pair_wraps_the_living_pair() {
     let heard: Arc<Mutex<Heard>> = Arc::default();
-    with_player_pair(&heard, |game| {
-        own_player_frame(game, false);
+    with_player_pair(&heard, |game, lp| {
+        own_player_frame(game, lp, false);
         assert_eq!(
             events(&heard),
             [
@@ -767,7 +897,7 @@ fn the_player_pair_wraps_the_living_pair() {
             "Living Pre and the final Player Post model both see the Player Pre edit"
         );
         heard.lock().unwrap().cancel_living.push(4321);
-        let out = own_player_frame(game, false);
+        let out = own_player_frame(game, lp, false);
         assert_eq!(
             events(&heard),
             [
@@ -778,16 +908,16 @@ fn the_player_pair_wraps_the_living_pair() {
             "the edit is draw-local, and canceling only Living Pre still calls Player Post without a model"
         );
         assert_eq!((out.len(), markers(&out)), (4, 4), "only the marker draws");
-        assert!(game.own_render_canceled());
+        assert!(game.own_render_canceled(lp));
         heard.lock().unwrap().cancel_player.push(true);
-        let out = own_player_frame(game, false);
+        let out = own_player_frame(game, lp, false);
         assert_eq!(
             events(&heard),
             ["player_pre true head Some(true)"],
             "a canceled player pre skips the rest"
         );
         assert!(out.is_empty());
-        assert!(game.own_render_canceled());
+        assert!(game.own_render_canceled(lp));
     });
 }
 
@@ -796,9 +926,9 @@ fn the_player_pair_wraps_the_living_pair() {
 #[ignore = "daily"]
 fn a_spectator_draws_no_layers_but_gets_its_post_hooks() {
     let heard: Arc<Mutex<Heard>> = Arc::default();
-    with_player_pair(&heard, |game| {
+    with_player_pair(&heard, |game, lp| {
         // This window's player, spectating, in third person.
-        own_player_frame(game, true);
+        own_player_frame(game, lp, true);
         assert_eq!(
             events(&heard),
             [
@@ -809,10 +939,9 @@ fn a_spectator_draws_no_layers_but_gets_its_post_hooks() {
             ]
         );
         // A spectating mannequin in the level's draw.
-        let mut mannequin = mob(game, "minecraft:mannequin", 94, 0.0);
-        mannequin.extra.spectator = true;
-        game.entities.mobs.push(mannequin);
-        mob_frame(game);
+        spawn_entity(game, lp, "minecraft:mannequin", 94, [0.5, 64.0, 0.5], 0);
+        mob_mut(game, lp, 94).extra.spectator = true;
+        mob_frame(game, lp);
         assert_eq!(events(&heard), ["living_pre 94", "living_post 94"]);
     });
 }

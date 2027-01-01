@@ -602,24 +602,56 @@ pub const COMMANDS: &[Cmd] = &[
     cmd!("bench", Scripting, "bench SECONDS [raw]", "reset frame stats, wait, reply with the summary", "", ["sunrise-ctl bench 10", "sunrise-ctl bench 4 raw"], &[p("seconds", Ty::Num, "how long to measure"), opt("raw", Ty::Bool, "every frame time too (frame_ms, cpu_ms, gpu_ms; alloc_count and alloc_bytes in an alloc-count build)")], mcp: true, local: false),
     cmd!("stats", Scripting, "stats [reset] [raw]", "frame-time summary since the last reset", "A build with the alloc-count feature adds alloc: the window thread's allocations and KiB per frame and all threads' allocations per second, else null.", ["sunrise-ctl stats"], &[opt("reset", Ty::Bool, "start counting again"), opt("raw", Ty::Bool, "every frame time too (frame_ms, cpu_ms, gpu_ms; alloc_count and alloc_bytes in an alloc-count build)")], mcp: true, local: false),
     cmd!("gpu-passes", Scripting, "gpu-passes [on|off|detail]", "time Sunrise's own render passes on the GPU, shown in F3 and in stats and bench; detail adds dispatch times and, on Vulkan, fragment and vertex counts per world pass", "", ["sunrise-ctl gpu-passes on"], &[opt("mode", Ty::Enum(&["on", "off", "detail"]), "on, off or detail; without it, only reports")], mcp: false, local: false),
-    cmd!("perf", Scripting, "perf", "the Stats overlay's numbers: fps with the 1% low, CPU and GPU time, memory, chunks, meshing, draws, temperatures, throttling",
-        "Memory is the process's (rss, pss), the native heap's and the GPU allocator's; temperatures and throttling are what the device lets the game read (null where it does not).",
-        ["sunrise-ctl perf"], &[], mcp: true, local: false),
-    cmd!("touch-layout", Scripting, "touch-layout [edit|done|reset]", "the touch controls' layout: show it, edit it in place on the phone, save, or go back to the default",
-        "Without an argument it replies with the layout (touch-layout.json: each control's centre as a share of the screen, its size in units of a ninth of the shorter side, and whether it shows). edit opens the editor, as a long press on pause does; done saves and closes it.",
-        ["sunrise-ctl touch-layout", "sunrise-ctl touch-layout edit"], &[opt("action", Ty::Enum(&["edit", "done", "reset"]), "what to do (nothing: show it)")], mcp: true, local: false),
-    cmd!("overlay", Scripting, "overlay off|fps|graph|stats", "show a performance overlay; stats is the full panel (perf's numbers)",
-        "", ["sunrise-ctl overlay stats"], &[p("mode", Ty::Enum(&["off", "fps", "graph", "stats"]), "which overlay")], mcp: true, local: false),
-    cmd!("trace", Scripting, "trace [FILE [SECONDS] | stop]", "write every thread's timed spans to FILE as a .hzperf capture holding a timeline, for SECONDS or until stop",
-        "Each span (ticks by system, streaming, uploads, far terrain, lighting, the renderer) is recorded on the thread that ran it, with its depth; the timeline stops after 60 seconds. trace stop replies with the file's path once it is whole. Without arguments, only reports whether a trace is being written. SUNRISE_TRACE=FILE writes one from the start; sunrise-trace on a dedicated server's console writes one to reports/. Open the file in the web UI. See docs/graphics.md.",
+    cmd!("perf",
+Scripting,
+"perf",
+"the Stats overlay's numbers: fps with the 1% low, CPU and GPU time, memory, chunks, meshing, draws, temperatures, throttling",
+"Memory is the process's (rss, pss), the native heap's and the GPU allocator's; temperatures and throttling are what the device lets the game read (null where it does not).",
+["sunrise-ctl perf"],
+&[],
+mcp: true,
+local: false),
+    cmd!("touch-layout",
+Scripting,
+"touch-layout [edit|done|reset]",
+"the touch controls' layout: show it, edit it in place on the phone, save, or go back to the default",
+"Without an argument it replies with the layout (touch-layout.json: each control's centre as a share of the screen, its size in units of a ninth of the shorter side, and whether it shows). edit opens the editor, as a long press on pause does; done saves and closes it.",
+["sunrise-ctl touch-layout",
+"sunrise-ctl touch-layout edit"],
+&[opt("action",
+Ty::Enum(&["edit",
+"done",
+"reset"]),
+"what to do (nothing: show it)")],
+mcp: true,
+local: false),
+    cmd!("overlay",
+Scripting,
+"overlay off|fps|graph|stats",
+"show a performance overlay; stats is the full panel (perf's numbers)",
+"",
+["sunrise-ctl overlay stats"],
+&[p("mode",
+Ty::Enum(&["off",
+"fps",
+"graph",
+"stats"]),
+"which overlay")],
+mcp: true,
+local: false),
+    cmd!("trace",
+Scripting,
+"trace [FILE [SECONDS] | stop]",
+"write every thread's timed spans to FILE as a .hzperf timeline for Perfetto export, for SECONDS or until stop",
+"Each span (ticks by system, streaming, uploads, far terrain, lighting, the renderer) is recorded on the thread that ran it, with its depth; the timeline stops after 60 seconds. trace stop replies with the file's path once it is whole. Without arguments, only reports whether a trace is being written. SUNRISE_TRACE=FILE writes one from the start; sunrise-trace on a dedicated server's console writes one to reports/. Open the file in the web UI. See docs/graphics.md.",
         ["sunrise-ctl trace /tmp/frame.hzperf 10", "sunrise-ctl trace stop"], &[], mcp: false, local: false),
-    cmd!("profile", Scripting, "profile [client|server] start [--seconds S] [--hz N] [--over MS] [--threads main|all] [--wall] [--gpu[=detail]] [--no-samples] [--timeline] | stop [--bench REPORT] | status | mark NAME | open FILE | share FILE", "capture the game's performance to a .hzperf file in reports/ in the game home",
-        "start records the frame times, the health history and the render thread's call trees until stop or --seconds (at most 600). stop replies with the file's path once the file is whole, and with the viewer's address (open_at) only in a build that has a part to open captures; open FILE serves the file once on 127.0.0.1 and opens the viewer on it, share FILE uploads it and replies with the link; both fail in a build without that part and work with every telemetry switch off; status says whether a capture runs, its age and its size; mark NAME puts a label at the current time. F3+O does start and stop from the keyboard; SUNRISE_PROFILE=DIR records the first 10 minutes of a run into DIR. --gpu adds each render pass's median GPU time and --gpu=detail the dispatch times and, on Vulkan, fragment and vertex counts per pass; SUNRISE_SHADER_PACK_TIMING and SUNRISE_GPU_PASS_DETAIL start a capture with them. stop --bench REPORT embeds a benchmark report (benchmarks/*.json) in the capture; --benchmark --profile does this by itself. Read the file with sunrise-perf (query gpu). With no side a single-player run captures both sides in one file (the window, and the server thread as its own section); client or server captures one. Connected to a Sunrise server, server asks that server to capture its side: it needs operator level 4, only one server capture runs at a time, and the server keeps the file in its reports/ and logs who asked; a refusal is a warning in the window's own capture.",
+    cmd!("profile", Scripting, "profile [client|server] start [--seconds S] [--hz N] [--over MS] [--threads main|all] [--wall] [--gpu[=detail]] [--no-samples] [--timeline] | stop [--bench REPORT] | status | mark NAME | open FILE | share FILE", "capture performance to a .hzperf file in reports/ in the game home (client frame intervals: sunrise-perf query frames)",
+        "start records the frame times, the health history and call trees until stop or --seconds (at most 600). --threads all samples every opted-in thread, including Render submit when in use on Linux; the default samples the render thread. stop replies with the file's path once the file is whole, and with the viewer's address (open_at) only in a build that has a part to open captures; open FILE serves the file once on 127.0.0.1 and opens the viewer on it, share FILE uploads it and replies with the link; both fail in a build without that part and work with every telemetry switch off; status says whether a capture runs, its age and its size; mark NAME puts a label at the current time. F3+O does start and stop from the keyboard; SUNRISE_PROFILE=DIR records the first 10 minutes of a run into DIR. --gpu adds each render pass's median GPU time and --gpu=detail the dispatch times and, on Vulkan, fragment and vertex counts per pass; SUNRISE_SHADER_PACK_TIMING and SUNRISE_GPU_PASS_DETAIL start a capture with them. stop --bench REPORT embeds a benchmark report (benchmarks/*.json) in the capture; --benchmark does this by default; add --profile-startup to start before resource loading or --no-profile to skip the capture. Read the file with sunrise-perf (query frames for frame timings and query gpu for passes). With no side a single-player run captures both sides in one file (the window, and the server thread as its own section); client or server captures one. Connected to a Sunrise server, server asks that server to capture its side: it needs operator level 4, only one server capture runs at a time, and the server keeps the file in its reports/ and logs who asked; a refusal is a warning in the window's own capture.",
         ["sunrise-ctl profile start --seconds 30", "sunrise-ctl profile mark loaded-the-nether", "sunrise-ctl profile stop", "sunrise-ctl profile open reports/profile-20251107-143844Z.hzperf"],
         &[p("action", Ty::Enum(&["start", "stop", "status", "mark", "open", "share"]), "what to do"), opt("name", Ty::Rest, "mark: the label; open and share: the file"),
           flag("side", Ty::Enum(&["client", "server"]), "client or server, for the window or the server (the single-player server thread, or the server joined); both when omitted"), flag("seconds", Ty::Int, "start: stop after this many seconds, 1 to 600"),
           flag("hz", Ty::Int, "start: samples per second, 10 to 1000 (default 250)"), flag("over", Ty::Num, "start: sample only frames slower than this many milliseconds"),
-          flag("threads", Ty::Enum(&["main", "all"]), "start: the render thread (default) or every thread that opted in"), flag("wall", Ty::Bool, "start: also sample on the wall clock, to find waits"),
+          flag("threads", Ty::Enum(&["main", "all"]), "start: the render thread (default) or every thread that opts in (including `Render submit` when in use on Linux)"), flag("wall", Ty::Bool, "start: also sample on the wall clock, to find waits"),
           flag("gpu", Ty::Enum(&["passes", "detail"]), "start: also record each render pass's GPU time (detail: its parts and counters too)"),
           flag("no-samples", Ty::Bool, "start: record frame times and health only"), flag("timeline", Ty::Bool, "start: also record every thread's spans, for 60 seconds at most"),
           flag("bench", Ty::Str, "stop: the path of a benchmark report to embed in the capture")], mcp: true, local: false),
@@ -848,6 +880,7 @@ fn capitalize(s: &str) -> String {
 fn wrap(text: &str, width: usize) -> String {
     let mut out = String::new();
     let mut line = String::new();
+    // java-string: CLI command line, not vanilla text
     for word in text.split_whitespace() {
         if !line.is_empty() && line.len() + 1 + word.len() > width {
             out.push_str(&line);
@@ -958,9 +991,11 @@ pub fn line_for(c: &Cmd, args: &Value) -> Result<Vec<String>, String> {
             if let Some(missing) = gap {
                 return Err(format!("{} needs {missing} to be given too", p.name));
             }
+            // java-string: CLI argument, not vanilla text
+            let not_a_word = text.contains(char::is_whitespace) || text.is_empty();
             if p.ty == Ty::Rest {
                 rest = Some(text);
-            } else if text.contains(char::is_whitespace) || text.is_empty() {
+            } else if not_a_word {
                 return Err(format!("{} must be a single word", p.name));
             } else {
                 words.push(text);

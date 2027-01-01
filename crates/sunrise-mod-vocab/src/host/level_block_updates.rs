@@ -15,6 +15,9 @@ pub trait LevelBlockUpdatesBackend {
     /// levels. None for a stale handle, a client, an unloaded position and one outside build
     /// height. Constant time, no allocation.
     fn level_capability_generation(&self, level: LevelRef, pos: [i32; 3]) -> Option<u64>;
+    /// Side: server.
+    /// How many aborts that restored anything have run; a [`BlockCapabilityCache`] looked up in a transaction without a push listener looks again once it moves.
+    fn transaction_abort_epoch(&self) -> u64;
 }
 /// The handles' writes of the `level_block_updates` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -26,15 +29,17 @@ pub trait LevelBlockUpdatesBackendMut {
     /// of block or block entity (NeoForge's `invalidateCapabilities`), such as a machine whose
     /// side configuration changed: the capability generation there moves on
     /// ([`LevelRef::capability_generation`]), so a [`BlockCapabilityCache`] there looks again
-    /// at its next `get`. Inside a transaction it happens at the root commit, and an aborted
-    /// one changes nothing. Block and block entity changes, chunk unloads and mod switches
-    /// need no call: the cache sees them itself. False, with nothing changed, off the level in
-    /// place, for a stale handle, on a client and for a position that isn't loaded.
+    /// at its next `get`. It happens at once, inside a transaction too, and an abort needs
+    /// nothing more: a cache refreshed inside a transaction expires when that transaction
+    /// aborts. Block and block entity changes, chunk unloads and mod switches need no call:
+    /// the cache sees them itself. False, with nothing changed, for a stale handle, on a
+    /// client and for a position that isn't loaded.
     fn level_invalidate_capabilities(&mut self, level: LevelRef, pos: [i32; 3]) -> bool;
     /// Side: server.
     /// Register a push-invalidated validity flag pair `(pos_valid, session_valid)` for
-    /// `BlockCapabilityCache` at `at` in the in-place level. Returns `None` when the level is
-    /// not in place, stale, unloaded, or on a mock backend without push invalidation.
+    /// `BlockCapabilityCache` at `at` in the handle's own level, parked or not. Returns `None`
+    /// when the level is stale, unloaded, or on a mock backend without push invalidation.
+    /// Inside a transaction the flag also expires when that transaction aborts.
     fn level_register_capability_listener(
         &mut self,
         at: BlockSide,

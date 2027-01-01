@@ -1,0 +1,2 @@
+# item_sprites (#7179): the game test reads the prepared 26.3 data.
+sunrise-client-gameplay game::client_side::native_block_sprites::item_sprites_tests::an_item_reads_the_sprites_its_default_model_draws lib daily resources

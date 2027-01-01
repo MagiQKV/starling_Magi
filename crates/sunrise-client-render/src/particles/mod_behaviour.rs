@@ -1,7 +1,7 @@
 //! A mod particle's declared behaviour (`particles/<name>.json` of a native mod): how it moves, walks
 //! through its sprite set and fades, read once when the sprite sets load.
 use super::{Behaviour, Particle};
-use sunrise_core::random::{LegacyRandom, RandomSource};
+use sunrise_core::random::RandomSource;
 
 /// How a mod particle walks through its sprite set.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
@@ -73,7 +73,12 @@ impl ModBehaviour {
 
     /// `spawn` is the velocity the spawn call passed; a declared velocity is added to it,
     /// with the jitter drawn from `random`.
-    pub(super) fn apply(self, particle: &mut Particle, spawn: [f64; 3], random: &mut LegacyRandom) {
+    pub(super) fn apply(
+        self,
+        particle: &mut Particle,
+        spawn: [f64; 3],
+        random: &mut impl RandomSource,
+    ) {
         if self.velocity.is_some() || self.velocity_jitter.is_some() {
             let base = self.velocity.unwrap_or([0.0; 3]);
             let jitter = self.velocity_jitter.unwrap_or([0.0; 3]);

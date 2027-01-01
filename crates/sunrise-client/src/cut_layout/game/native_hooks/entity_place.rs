@@ -43,9 +43,11 @@ mod entity_place_tests {
         )];
         with_mods(mods.into(), || {
             sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                let (foot, head) = (BlockPos::new(1, 64, 1), BlockPos::new(1, 64, 2));
-                let state = game.world.block(0, 0, 0);
-                assert!(game.place_canceled(1, foot, state, state, Some((head, state))));
+                game.with_turn(|game, lp| {
+                    let (foot, head) = (BlockPos::new(1, 64, 1), BlockPos::new(1, 64, 2));
+                    let state = lp.common.lv.world.block(0, 0, 0);
+                    assert!(game.place_canceled(lp, 1, foot, state, state, Some((head, state))));
+                });
             });
         });
         let seen = seen.lock().unwrap();
@@ -54,9 +56,11 @@ mod entity_place_tests {
         assert!(matches!(&seen[0].1, Placement::Multi(blocks) if blocks.len() == 2));
         with_mods(Vec::new().into(), || {
             sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                let at = BlockPos::new(1, 64, 1);
-                let state = game.world.block(0, 0, 0);
-                assert!(!game.place_canceled(1, at, state, state, None));
+                game.with_turn(|game, lp| {
+                    let at = BlockPos::new(1, 64, 1);
+                    let state = lp.common.lv.world.block(0, 0, 0);
+                    assert!(!game.place_canceled(lp, 1, at, state, state, None));
+                });
             });
         });
     }

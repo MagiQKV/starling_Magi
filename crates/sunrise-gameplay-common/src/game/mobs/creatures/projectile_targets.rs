@@ -2,6 +2,7 @@
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_sim::mobs::Who;
 use sunrise_sim::projectiles::{Projectile, ProjectileKind};
+use sunrise_sim::store::base::EntityBase;
 
 /// Per-projectile target filters (`canHitEntity` overrides).
 #[derive(Clone, Copy, Debug, Default)]
@@ -18,7 +19,7 @@ pub struct TargetQuery {
 
 impl TargetQuery {
     /// Build a live target query for a shared-list projectile.
-    pub fn for_projectile(p: &Projectile, include_guests: bool) -> Self {
+    pub fn for_projectile(id: u32, p: &Projectile, include_guests: bool) -> Self {
         let is_wind = matches!(
             p.kind,
             ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge
@@ -27,7 +28,7 @@ impl TargetQuery {
             skip_no_physics: projectile_skips_no_physics(&p.kind),
             skip_crystals: is_wind,
             skip_wind_charges: is_wind,
-            skip_self_id: (p.core.id != 0).then_some(p.core.id),
+            skip_self_id: (id != 0).then_some(id),
             include_guests,
             include_items: false,
             arrow_friendly_fire: p
@@ -86,6 +87,7 @@ pub struct ProjectileHitInfo {
 
 impl ProjectileHitInfo {
     pub fn from_projectile(
+        base: &EntityBase,
         p: &Projectile,
         damage_type: &'static str,
         amount: f32,
@@ -93,13 +95,13 @@ impl ProjectileHitInfo {
     ) -> Self {
         let burning_arrow = p.arrow.as_ref().is_some_and(|a| a.on_fire());
         Self {
-            direct_id: p.core.id,
+            direct_id: base.id.get(),
             owner: p.owner,
             guest: p.guest,
             damage_type,
             amount,
-            velocity: p.core.velocity,
-            position: p.core.position,
+            velocity: base.velocity,
+            position: base.position(),
             is_arrow: p.arrow.is_some(),
             burning_arrow,
             ignite_seconds,

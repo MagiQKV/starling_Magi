@@ -108,19 +108,24 @@ pub(crate) fn on_a_client(
     mods: mod_api::Mods,
     test: impl FnOnce(&mut sunrise_client_gameplay::game::ClientGame<'_>),
 ) {
-    let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+    let root = crate::prepared_test_root::prepared_root(&[]);
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_game_role_client(
             root,
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
             |game| {
-                let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-                game.connect_local(pipe, "PlacePrediction").unwrap();
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-                game.set_local_mode(sunrise_command::args::GameMode::Survival);
+                let _server = game.with_here(|game, lp| {
+                    let (pipe, server) = sunrise_protocol::connection::Pipe::pair();
+                    game.connect_local(lp, pipe, "PlacePrediction").unwrap();
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                    game.set_local_mode(lp, sunrise_command::args::GameMode::Survival);
+                    server
+                });
                 test(game);
             },
         );
@@ -144,27 +149,165 @@ pub(crate) fn top_of(x: i32, z: i32) -> sunrise_gameplay_common::game::Hit {
 fn client_placement_prediction_asks_placement_and_survival_parts() {
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new("place_test", Box::new(PlaceMod))].into();
     on_a_client(mods, |game| {
-        // (ground, held block, whether the client predicts the placement)
-        for (i, (ground, held, placed)) in [
-            ("minecraft:stone", "minecraft:dirt", false),
-            ("minecraft:stone", "minecraft:cobblestone", false),
-            ("minecraft:stone", "minecraft:oak_sapling", false),
-            ("minecraft:glass", "minecraft:oak_sapling", true),
-            ("minecraft:stone", "minecraft:birch_sapling", true),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = i as i32 * 2;
-            let below = game.pack.assets.registry.default_state(ground).unwrap();
-            game.world.set(x, 64, 0, below).unwrap();
-            let preview = game.remote_can_place(&top_of(x, 0), &ItemStack::new(held, 1));
-            assert_eq!(
-                preview.map(|placed| placed.pos),
-                placed.then(|| sunrise_core::position::BlockPos::new(x, 65, 0)),
-                "{held} on {ground}"
-            );
+        game.with_here(|game, lp| {
+            // (ground, held block, whether the client predicts the placement)
+            for (i, (ground, held, placed)) in [
+                ("minecraft:stone", "minecraft:dirt", false),
+                ("minecraft:stone", "minecraft:cobblestone", false),
+                ("minecraft:stone", "minecraft:oak_sapling", false),
+                ("minecraft:glass", "minecraft:oak_sapling", true),
+                ("minecraft:stone", "minecraft:birch_sapling", true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = i as i32 * 2;
+                let below = game.pack.assets.registry.default_state(ground).unwrap();
+                lp.common.lv.world.set(x, 64, 0, below).unwrap();
+                let preview = game.remote_can_place(lp, &top_of(x, 0), &ItemStack::new(held, 1));
+                assert_eq!(
+                    preview.map(|placed| placed.pos),
+                    placed.then(|| sunrise_core::position::BlockPos::new(x, 65, 0)),
+                    "{held} on {ground}"
+                );
+            }
+        })
+    });
+}
+
+/// What a placement part reads: (in the vanilla tag, in the mod's tag, every tag of dirt).
+#[cfg(feature = "client")]
+type TagRead = (Option<bool>, Option<bool>, Option<Vec<String>>);
+
+#[cfg(feature = "client")]
+static TAG_READS: std::sync::Mutex<Vec<TagRead>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "client")]
+struct TagGate {
+    dirt: mod_api::BlockKey,
+    vanilla: mod_api::TagKey<mod_api::BlockKey>,
+    own: mod_api::TagKey<mod_api::BlockKey>,
+}
+#[cfg(feature = "client")]
+#[mod_api::sunrise_part]
+impl BlockPart for TagGate {
+    fn state_for_placement(
+        &self,
+        level: LevelSide<'_>,
+        _: &mut StateForPlacementEvent<'_>,
+    ) -> Option<Option<BlockState>> {
+        let LevelSide::Client(level) = level else {
+            panic!("a prediction asks the client's level");
+        };
+        let tags = level.tags();
+        let own = self.dirt.is_in_tag(tags, self.own);
+        let mut all = tags.block_tags(self.dirt).map(|all| {
+            all.iter()
+                .map(|tag| tag.as_str().to_owned())
+                .collect::<Vec<_>>()
+        });
+        if let Some(all) = &mut all {
+            all.sort();
         }
+        TAG_READS
+            .lock()
+            .unwrap()
+            .push((self.dirt.is_in_tag(tags, self.vanilla), own, all));
+        (own == Some(false)).then_some(None)
+    }
+}
+
+#[cfg(feature = "client")]
+struct TagGateMod;
+#[cfg(feature = "client")]
+#[mod_api::__subscriptions]
+impl Hooks for TagGateMod {
+    fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+        let dirt = r.block_key("minecraft:dirt");
+        let gate = TagGate {
+            dirt,
+            vanilla: r.tag_key("minecraft:dirt").typed(),
+            own: r.tag_key("place_tags:allowed").typed(),
+        };
+        r.block_part(dirt, gate);
+    }
+}
+
+#[cfg(feature = "client")]
+#[test]
+#[ignore = "daily"]
+fn client_placement_prediction_reads_the_synced_block_tags() {
+    use crate::game::client_side::remote_tags::tests::{sync_damage_types, update};
+    let mods: mod_api::Mods =
+        vec![mod_api::ModEntry::new("place_tags", Box::new(TagGateMod))].into();
+    on_a_client(mods, |game| {
+        game.with_here(|game, lp| {
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            lp.common.lv.world.set(0, 64, 0, stone).unwrap();
+            sync_damage_types(game);
+            let builtin = game.client.remote.as_ref().unwrap().builtin.clone();
+            let predict =
+                |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                 lp: &mut sunrise_client_gameplay::game::ClientTurn| {
+                    TAG_READS.lock().unwrap().clear();
+                    let placed = game
+                        .remote_can_place(lp, &top_of(0, 0), &ItemStack::new("minecraft:dirt", 1))
+                        .is_some();
+                    (placed, TAG_READS.lock().unwrap().last().unwrap().clone())
+                };
+            assert_eq!(predict(game, lp), (true, (None, None, None)), "no tags yet");
+
+            type Rows<'a> = &'a [(&'a str, &'a str, &'a [&'a str])];
+            let sync = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                        lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                        rows: Rows<'_>| {
+                game.handle_packet(lp, C::UpdateTags(update(&builtin, rows)))
+                    .unwrap();
+            };
+            sync(
+                game,
+                lp,
+                &[
+                    ("minecraft:block", "minecraft:dirt", &["minecraft:dirt"]),
+                    (
+                        "minecraft:block",
+                        "place_tags:allowed",
+                        &["minecraft:stone"],
+                    ),
+                ],
+            );
+            assert_eq!(
+                predict(game, lp),
+                (
+                    false,
+                    (Some(true), Some(false), Some(vec!["minecraft:dirt".into()]))
+                ),
+                "the synced tags"
+            );
+
+            sync(
+                game,
+                lp,
+                &[("minecraft:block", "place_tags:allowed", &["minecraft:dirt"])],
+            );
+            assert_eq!(
+                predict(game, lp),
+                (
+                    true,
+                    (
+                        Some(false),
+                        Some(true),
+                        Some(vec!["place_tags:allowed".into()])
+                    )
+                ),
+                "after a reload's tags"
+            );
+        })
     });
 }
 
@@ -295,6 +438,7 @@ fn placement_and_prediction_choose_from_their_local_item_providers() {
     let server_state = std::cell::Cell::new(None);
     fn setup(
         game: &mut sunrise_gameplay_common::game::CommonGame<'_>,
+        lp: &mut sunrise_gameplay_common::game::CommonTurn,
         lit: bool,
     ) -> sunrise_world::registry::BlockStateId {
         let registry = game.pack.assets.registry;
@@ -313,9 +457,9 @@ fn placement_and_prediction_choose_from_their_local_item_providers() {
             })
             .unwrap();
         let ground = registry.default_state("minecraft:stone").unwrap();
-        game.world.set(4, 64, 4, ground).unwrap();
-        game.world.set(5, 65, 4, state).unwrap();
-        game.world.block_entities.insert(
+        lp.lv.world.set(4, 64, 4, ground).unwrap();
+        lp.lv.world.set(5, 65, 4, state).unwrap();
+        lp.lv.world.block_entities.insert(
             (5, 65, 4),
             sunrise_level::containers::BlockEntity::Campfire(Box::default()),
         );
@@ -323,96 +467,110 @@ fn placement_and_prediction_choose_from_their_local_item_providers() {
     }
     mod_platform::testing::with_mods(mods(), || {
         with_game_role(root, ExecutionRole::IntegratedServer, |game| {
-            resolve_kinds();
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            game.sync_tick_chunks();
-            setup(game, true);
-            let context = PlaceContext {
-                clicked_pos: BlockPos::new(4, 64, 4),
-                face: Direction::Up,
-                hit: sunrise_core::geometry::Vec3::new(4.5, 65.0, 4.5),
-                inside: false,
-                source: PlacementSource::Player {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    sneaking: false,
-                    rotation: None,
-                },
-                item: "minecraft:oak_log".to_owned(),
-                can_use_game_master_blocks: false,
-            };
-            let placed =
-                game.with_level(|rules, level, ticks| rules.place_block(level, ticks, &context));
-            let PlaceOutcome::Placed { pos, state } = placed else {
-                panic!("server refused placement")
-            };
-            assert_eq!(pos, BlockPos::new(4, 65, 4));
-            assert_eq!(
-                game.pack.assets.registry.state(state).unwrap().properties["axis"],
-                "x"
-            );
-            server_state.set(Some(state));
+            game.with_turn(|game, lp| {
+                resolve_kinds();
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                game.sync_tick_chunks(lp);
+                setup(game, &mut lp.common, true);
+                let context = PlaceContext {
+                    clicked_pos: BlockPos::new(4, 64, 4),
+                    face: Direction::Up,
+                    hit: sunrise_core::geometry::Vec3::new(4.5, 65.0, 4.5),
+                    inside: false,
+                    source: PlacementSource::Player {
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        sneaking: false,
+                        rotation: None,
+                    },
+                    item: "minecraft:oak_log".to_owned(),
+                    can_use_game_master_blocks: false,
+                };
+                let placed = game.with_level(lp, |rules, level, ticks| {
+                    rules.place_block(level, ticks, &context)
+                });
+                let PlaceOutcome::Placed { pos, state } = placed else {
+                    panic!("server refused placement")
+                };
+                assert_eq!(pos, BlockPos::new(4, 65, 4));
+                assert_eq!(
+                    game.pack.assets.registry.state(state).unwrap().properties["axis"],
+                    "x"
+                );
+                server_state.set(Some(state));
+            });
         });
     });
     on_a_client(mods(), |game| {
-        resolve_kinds();
-        game.client.remote.as_mut().unwrap().logged_in = true;
-        setup(game, false);
-        let guess = game
-            .remote_can_place(&top_of(4, 4), &ItemStack::new("minecraft:oak_log", 1))
+        game.with_here(|game, lp| {
+            resolve_kinds();
+            game.client.remote.as_mut().unwrap().logged_in = true;
+            setup(game, &mut lp.common, false);
+            let guess = game
+                .remote_can_place(lp, &top_of(4, 4), &ItemStack::new("minecraft:oak_log", 1))
+                .unwrap();
+            assert_eq!(guess.pos, BlockPos::new(4, 65, 4));
+            assert_eq!(guess.changes.len(), 1);
+            let guessed = guess.changes[0].1;
+            assert_eq!(
+                game.pack.assets.registry.state(guessed).unwrap().properties["axis"],
+                "z"
+            );
+            game.predict_blocks(lp, &guess.changes, 7);
+            assert_eq!(lp.common.lv.world.block(4, 65, 4), guessed);
+            let server = server_state.get().unwrap();
+            game.handle_packet(
+                lp,
+                C::BlockUpdate(play::BlockUpdate {
+                    pos: TARGET,
+                    state: server.0 as i32,
+                }),
+            )
             .unwrap();
-        assert_eq!(guess.pos, BlockPos::new(4, 65, 4));
-        assert_eq!(guess.changes.len(), 1);
-        let guessed = guess.changes[0].1;
-        assert_eq!(
-            game.pack.assets.registry.state(guessed).unwrap().properties["axis"],
-            "z"
-        );
-        game.predict_blocks(&guess.changes, 7);
-        assert_eq!(game.world.block(4, 65, 4), guessed);
-        let server = server_state.get().unwrap();
-        game.handle_packet(C::BlockUpdate(play::BlockUpdate {
-            pos: TARGET,
-            state: server.0 as i32,
-        }))
-        .unwrap();
-        game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence: 7 }))
+            game.handle_packet(
+                lp,
+                C::BlockChangedAck(play::BlockChangedAck { sequence: 7 }),
+            )
             .unwrap();
-        assert_eq!(game.world.block(4, 65, 4), server);
+            assert_eq!(lp.common.lv.world.block(4, 65, 4), server);
 
-        // Keep the same campfire state but remove its block entity in the disposable level.
-        let campfire = setup(game, true);
-        game.with_level(|_, level, ticks| {
-            assert_eq!(
-                level.view(ticks).has_item_capability(PORT, None),
-                Some(true)
+            // Keep the same campfire state but remove its block entity in the disposable level.
+            let campfire = setup(game, &mut lp.common, true);
+            game.with_level(lp, |_, level, ticks| {
+                assert_eq!(
+                    level.view(ticks).has_item_capability(PORT, None),
+                    Some(true)
+                );
+            });
+            game.check_dry_fire_odds_view(
+                lp,
+                |_, dry, _| {
+                    dry.remove_block_entity(BlockPos::new(5, 65, 4), campfire, false);
+                },
+                |view| assert_eq!(view.has_item_capability(PORT, None), Some(false)),
             );
-        });
-        game.check_dry_fire_odds_view(
-            |_, dry, _| {
-                dry.remove_block_entity(BlockPos::new(5, 65, 4), campfire, false);
-            },
-            |view| assert_eq!(view.has_item_capability(PORT, None), Some(false)),
-        );
-        // A staged replacement also removes the previous provider through the placement view.
-        let air = game.world.air;
-        game.with_level(|_, level, ticks| {
-            let changes =
-                sunrise_world::level::PreviewBlocks::from([(BlockPos::new(5, 65, 4), air)]);
-            assert_eq!(
-                level
-                    .view(ticks)
-                    .previewing(Some(&changes))
-                    .has_item_capability(PORT, None),
-                Some(false)
-            );
-            assert_eq!(
-                level.view(ticks).has_item_capability(PORT, None),
-                Some(true)
-            );
+            // A staged replacement also removes the previous provider through the placement view.
+            let air = lp.common.lv.world.air;
+            game.with_level(lp, |_, level, ticks| {
+                let changes =
+                    sunrise_world::level::PreviewBlocks::from([(BlockPos::new(5, 65, 4), air)]);
+                assert_eq!(
+                    level
+                        .view(ticks)
+                        .previewing(Some(&changes))
+                        .has_item_capability(PORT, None),
+                    Some(false)
+                );
+                assert_eq!(
+                    level.view(ticks).has_item_capability(PORT, None),
+                    Some(true)
+                );
+            });
         });
     });
 }
@@ -456,35 +614,37 @@ fn predicts_the_selected_beds_component_adjusted_head() {
     )]
     .into();
     on_a_client(mods, |game| {
-        let registry = game.pack.assets.registry;
-        let stone = registry.default_state("minecraft:stone").unwrap();
-        let air = registry.default_state("minecraft:air").unwrap();
-        let mut stack = ItemStack::new("minecraft:furnace", 1);
-        stack.data_mut().set_other(
-            "minecraft:block_state",
-            Some(Tag::Compound(Compound::from([
-                ("facing".into(), Tag::String("east".into())),
-                ("occupied".into(), Tag::String("not_a_boolean".into())),
-            ]))),
-        );
-        game.world.set(5, 64, 5, stone).unwrap();
-        game.world.set(6, 64, 5, stone).unwrap();
-        game.world.set(5, 65, 4, stone).unwrap(); // would block the default north head
-        let placed = game
-            .remote_can_place(&top_of(5, 5), &stack)
-            .expect("east-facing bed");
-        game.predict_place(&placed, &stack, 9);
-        let foot = registry.state(game.world.block(5, 65, 5)).unwrap();
-        let head = registry.state(game.world.block(6, 65, 5)).unwrap();
-        for part in [foot, head] {
-            assert_eq!(part.name, "minecraft:red_bed");
-            assert_eq!(part.properties["facing"], "east");
-            assert_eq!(part.properties["occupied"], "false");
-        }
-        assert_eq!(foot.properties["part"], "foot");
-        assert_eq!(head.properties["part"], "head");
-        assert_eq!(game.world.block(5, 65, 4), stone);
-        assert_eq!(game.world.block(5, 65, 6), air);
+        game.with_here(|game, lp| {
+            let registry = game.pack.assets.registry;
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let air = registry.default_state("minecraft:air").unwrap();
+            let mut stack = ItemStack::new("minecraft:furnace", 1);
+            stack.data_mut().set_other(
+                "minecraft:block_state",
+                Some(Tag::Compound(Compound::from([
+                    ("facing".into(), Tag::String("east".into())),
+                    ("occupied".into(), Tag::String("not_a_boolean".into())),
+                ]))),
+            );
+            lp.common.lv.world.set(5, 64, 5, stone).unwrap();
+            lp.common.lv.world.set(6, 64, 5, stone).unwrap();
+            lp.common.lv.world.set(5, 65, 4, stone).unwrap(); // would block the default north head
+            let placed = game
+                .remote_can_place(lp, &top_of(5, 5), &stack)
+                .expect("east-facing bed");
+            game.predict_place(lp, &placed, &stack, 9);
+            let foot = registry.state(lp.common.lv.world.block(5, 65, 5)).unwrap();
+            let head = registry.state(lp.common.lv.world.block(6, 65, 5)).unwrap();
+            for part in [foot, head] {
+                assert_eq!(part.name, "minecraft:red_bed");
+                assert_eq!(part.properties["facing"], "east");
+                assert_eq!(part.properties["occupied"], "false");
+            }
+            assert_eq!(foot.properties["part"], "foot");
+            assert_eq!(head.properties["part"], "head");
+            assert_eq!(lp.common.lv.world.block(5, 65, 4), stone);
+            assert_eq!(lp.common.lv.world.block(5, 65, 6), air);
+        });
     });
 }
 
@@ -573,27 +733,33 @@ fn a_neighbour_s_survival_part_reads_the_prediction_s_blocks() {
     )]
     .into();
     on_a_client(mods, |game| {
-        let state = |game: &sunrise_client_gameplay::game::ClientGame<'_>, name: &str| {
-            game.pack.assets.registry.default_state(name).unwrap()
-        };
-        for x in [0, 1] {
-            let stone = state(game, "minecraft:stone");
-            game.world.set(x, 64, 0, stone).unwrap();
-        }
-        let dandelion = state(game, "minecraft:dandelion");
-        game.world.set(0, 65, 0, dandelion).unwrap();
-        let placed = game
-            .remote_can_place(&top_of(1, 0), &ItemStack::new("minecraft:cobblestone", 1))
-            .expect("the cobblestone is placed");
-        let at = |x| {
-            placed
-                .changes
-                .iter()
-                .find(|(pos, _)| *pos == sunrise_core::position::BlockPos::new(x, 65, 0))
-                .map(|&(_, state)| state)
-        };
-        assert_eq!(at(1), Some(state(game, "minecraft:cobblestone")));
-        assert_eq!(at(0), None, "the dandelion stands");
+        game.with_here(|game, lp| {
+            let state = |game: &sunrise_client_gameplay::game::ClientGame<'_>, name: &str| {
+                game.pack.assets.registry.default_state(name).unwrap()
+            };
+            for x in [0, 1] {
+                let stone = state(game, "minecraft:stone");
+                lp.common.lv.world.set(x, 64, 0, stone).unwrap();
+            }
+            let dandelion = state(game, "minecraft:dandelion");
+            lp.common.lv.world.set(0, 65, 0, dandelion).unwrap();
+            let placed = game
+                .remote_can_place(
+                    lp,
+                    &top_of(1, 0),
+                    &ItemStack::new("minecraft:cobblestone", 1),
+                )
+                .expect("the cobblestone is placed");
+            let at = |x| {
+                placed
+                    .changes
+                    .iter()
+                    .find(|(pos, _)| *pos == sunrise_core::position::BlockPos::new(x, 65, 0))
+                    .map(|&(_, state)| state)
+            };
+            assert_eq!(at(1), Some(state(game, "minecraft:cobblestone")));
+            assert_eq!(at(0), None, "the dandelion stands");
+        });
     });
 }
 
@@ -611,60 +777,62 @@ fn a_predicted_break_reconciles_its_neighbour_s_shape_change() {
     )]
     .into();
     on_a_client(mods, |game| {
-        let registry = game.pack.assets.registry;
-        let fence = |east: &str| {
-            registry
-                .resolve(&sunrise_world::chunk::BlockState {
-                    name: "minecraft:oak_fence".into(),
-                    properties: [("east".into(), east.into())].into_iter().collect(),
-                })
-                .unwrap()
-        };
-        let connected = fence("true");
-        let disconnected = fence("false");
-        let stone = registry.default_state("minecraft:stone").unwrap();
-        let air = game.world.air;
-        // A non-air neighbour shape change, which a client's own prediction does write: the
-        // fence notices the stone gone from its east side and disconnects.
-        game.world.set(0, 65, 0, connected).unwrap();
-        game.world.set(1, 65, 0, stone).unwrap();
+        game.with_here(|game, lp| {
+            let registry = game.pack.assets.registry;
+            let fence = |east: &str| {
+                registry
+                    .resolve(&sunrise_world::chunk::BlockState {
+                        name: "minecraft:oak_fence".into(),
+                        properties: [("east".into(), east.into())].into_iter().collect(),
+                    })
+                    .unwrap()
+            };
+            let connected = fence("true");
+            let disconnected = fence("false");
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let air = lp.common.lv.world.air;
+            // A non-air neighbour shape change, which a client's own prediction does write: the
+            // fence notices the stone gone from its east side and disconnects.
+            lp.common.lv.world.set(0, 65, 0, connected).unwrap();
+            lp.common.lv.world.set(1, 65, 0, stone).unwrap();
 
-        game.predict_break([1, 65, 0], stone, 7);
-        let air_state = Some(air.try_into_api().unwrap());
-        let disconnected_state = Some(disconnected.try_into_api().unwrap());
-        let at = sunrise_core::position::BlockPos::new;
-        assert_eq!(
-            *observer.0.lock().unwrap(),
-            [
-                (at(0, 65, 0), disconnected_state, air_state),
-                (at(1, 65, 0), disconnected_state, air_state)
-            ],
-            "dependent notice precedes support notice; both read the completed shape writes"
-        );
-        game.server_block([1, 65, 0], stone.0 as i32, None);
-        game.end_predictions(6).unwrap();
-        assert_eq!(game.world.block(1, 65, 0), air);
-        assert_eq!(
-            game.world.block(0, 65, 0),
-            disconnected,
-            "the fence's shape change is predicted"
-        );
+            game.predict_break(lp, [1, 65, 0], stone, 7);
+            let air_state = Some(air.try_into_api().unwrap());
+            let disconnected_state = Some(disconnected.try_into_api().unwrap());
+            let at = sunrise_core::position::BlockPos::new;
+            assert_eq!(
+                *observer.0.lock().unwrap(),
+                [
+                    (at(0, 65, 0), disconnected_state, air_state),
+                    (at(1, 65, 0), disconnected_state, air_state)
+                ],
+                "dependent notice precedes support notice; both read the completed shape writes"
+            );
+            game.server_block(lp, [1, 65, 0], stone.0 as i32, None);
+            game.end_predictions(lp, 6).unwrap();
+            assert_eq!(lp.common.lv.world.block(1, 65, 0), air);
+            assert_eq!(
+                lp.common.lv.world.block(0, 65, 0),
+                disconnected,
+                "the fence's shape change is predicted"
+            );
 
-        game.end_predictions(7).unwrap();
-        assert_eq!(game.world.block(1, 65, 0), stone);
-        assert_eq!(
-            game.world.block(0, 65, 0),
-            connected,
-            "the dependent write rolled back too"
-        );
+            game.end_predictions(lp, 7).unwrap();
+            assert_eq!(lp.common.lv.world.block(1, 65, 0), stone);
+            assert_eq!(
+                lp.common.lv.world.block(0, 65, 0),
+                connected,
+                "the dependent write rolled back too"
+            );
 
-        game.server_block([1, 65, 0], air.0 as i32, None);
-        assert_eq!(game.world.block(1, 65, 0), air);
-        assert_eq!(
-            game.world.block(0, 65, 0),
-            connected,
-            "server updates skip local shape rules"
-        );
+            game.server_block(lp, [1, 65, 0], air.0 as i32, None);
+            assert_eq!(lp.common.lv.world.block(1, 65, 0), air);
+            assert_eq!(
+                lp.common.lv.world.block(0, 65, 0),
+                connected,
+                "server updates skip local shape rules"
+            );
+        });
     });
 }
 
@@ -684,14 +852,14 @@ fn a_denied_break_restores_wall_sign_text_and_synced_attachments() {
 
     const VALUE_CODEC: AttachmentCodec<i32> = AttachmentCodec {
         encode: |n, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-        decode: |c, _| match c.get(&"n".into()) {
+        decode: |c, _| match c.get_str("n") {
             Some(Tag::Int(n)) => Ok(*n),
             _ => Err(mod_api::AttachmentError::Decode),
         },
     };
     const VALUE_SYNC_CODEC: AttachmentSyncCodec<i32> = AttachmentSyncCodec {
         encode: |n, _, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-        decode: |c, _| match c.get(&"n".into()) {
+        decode: |c, _| match c.get_str("n") {
             Some(Tag::Int(n)) => Ok(*n),
             _ => Err(mod_api::AttachmentError::Decode),
         },
@@ -717,127 +885,142 @@ fn a_denied_break_restores_wall_sign_text_and_synced_attachments() {
     )]
     .into();
     on_a_client(mods, |game| {
-        let value_key = key_slot
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("BreakMod registered");
-        let spawn = play::SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            seed: 0,
-            game_type: 0,
-            previous_game_type: None,
-            debug: false,
-            flat: true,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        };
-        game.enter_remote_dimension(
-            &spawn,
-            RemoteDimensionEntry::Login,
-            sunrise_client::level_loading::Reason::Other,
-        );
-        game.client.remote.as_mut().unwrap().logged_in = true;
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-
-        let registry = game.pack.assets.registry;
-        let support = registry.default_state("minecraft:cobblestone").unwrap();
-        let wall_sign = |name: &str| {
-            registry
-                .resolve(&sunrise_world::chunk::BlockState {
-                    name: name.into(),
-                    properties: [
-                        ("facing".into(), "west".into()),
-                        ("waterlogged".into(), "false".into()),
-                    ]
-                    .into_iter()
-                    .collect(),
-                })
+        game.with_here(|game, lp| {
+            let value_key = key_slot
+                .lock()
                 .unwrap()
-        };
-        let oak = wall_sign("minecraft:oak_wall_sign");
-        let spruce = wall_sign("minecraft:spruce_wall_sign");
-        let pos = (0, 65, 0);
-        let holder = Holder::BlockEntity([0, 65, 0]);
-        let attachment_values = |game: &sunrise_client_gameplay::game::ClientGame<'_>| {
-            let host: &dyn Host = game;
-            let query = mod_api::AttachmentQueries::query(host, &value_key).unwrap();
-            let scope = host.attachment_read_scope().unwrap();
-            let mut rows = query.iter();
-            std::iter::from_fn(|| rows.try_next().unwrap())
-                .map(|row| row.with_value(scope, |value| *value).unwrap())
-                .collect::<Vec<_>>()
-        };
-        game.world.set(1, 65, 0, support).unwrap();
-        game.server_block([0, 65, 0], oak.0 as i32, None);
-        let Some(BlockEntity::Sign(sign)) = game.world.block_entities.get_mut(&pos) else {
-            panic!("wall sign was not created");
-        };
-        sign.front.lines[0] = "North entrance".into();
-        sign.back.lines[3] = "Keep this side clear".into();
-        sign.waxed = true;
-        let original = sign.clone();
-        game.remote_attachment_sync(Message {
-            holder,
-            replace: true,
-            changes: vec![AttachmentSync {
-                namespace: value_key.namespace().into(),
-                name: value_key.name().into(),
-                value: Some([("n".into(), Tag::Int(41))].into()),
-            }],
+                .clone()
+                .expect("BreakMod registered");
+            let spawn = play::SpawnInfo {
+                dimension_type: 0,
+                dimension: "minecraft:overworld".into(),
+                seed: 0,
+                game_type: 0,
+                previous_game_type: None,
+                debug: false,
+                flat: true,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 63,
+            };
+            game.enter_remote_dimension(
+                lp,
+                &spawn,
+                RemoteDimensionEntry::Login,
+                sunrise_client::level_loading::Reason::Other,
+            );
+            game.client.remote.as_mut().unwrap().logged_in = true;
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+
+            let registry = game.pack.assets.registry;
+            let support = registry.default_state("minecraft:cobblestone").unwrap();
+            let wall_sign = |name: &str| {
+                registry
+                    .resolve(&sunrise_world::chunk::BlockState {
+                        name: name.into(),
+                        properties: [
+                            ("facing".into(), "west".into()),
+                            ("waterlogged".into(), "false".into()),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    })
+                    .unwrap()
+            };
+            let oak = wall_sign("minecraft:oak_wall_sign");
+            let spruce = wall_sign("minecraft:spruce_wall_sign");
+            let pos = (0, 65, 0);
+            let holder = Holder::BlockEntity([0, 65, 0]);
+            let attachment_values =
+                |game: &sunrise_client_gameplay::game::ClientGame<'_>,
+                 lp: &sunrise_client_gameplay::game::ClientTurn| {
+                    let host: &dyn Host =
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp };
+                    let query = mod_api::AttachmentQueries::query(host, &value_key).unwrap();
+                    let scope = host.attachment_read_scope().unwrap();
+                    let mut rows = query.iter();
+                    std::iter::from_fn(|| rows.try_next().unwrap())
+                        .map(|row| row.with_value(scope, |value| *value).unwrap())
+                        .collect::<Vec<_>>()
+                };
+            lp.common.lv.world.set(1, 65, 0, support).unwrap();
+            game.server_block(lp, [0, 65, 0], oak.0 as i32, None);
+            let Some(BlockEntity::Sign(sign)) = lp.common.lv.world.block_entities.get_mut(&pos)
+            else {
+                panic!("wall sign was not created");
+            };
+            sign.front.lines[0] = "North entrance".into();
+            sign.back.lines[3] = "Keep this side clear".into();
+            sign.waxed = true;
+            let original = sign.clone();
+            game.remote_attachment_sync(
+                lp,
+                Message {
+                    holder,
+                    replace: true,
+                    changes: vec![AttachmentSync {
+                        namespace: value_key.namespace().into(),
+                        name: value_key.name().into(),
+                        value: Some([("n".into(), Tag::Int(41))].into()),
+                    }],
+                },
+            );
+            assert_eq!(attachment_values(game, lp), [41]);
+
+            game.predict_break(lp, [0, 65, 0], oak, 7);
+            assert_eq!(lp.common.lv.world.block(0, 65, 0), lp.common.lv.world.air);
+            assert!(lp.common.lv.world.block_entities.get(&pos).is_none());
+            assert!(attachment_values(game, lp).is_empty());
+            // A denied break need not come with block or block entity packets.
+            game.end_predictions(lp, 7).unwrap();
+            assert_eq!(lp.common.lv.world.block(0, 65, 0), oak);
+            let Some(BlockEntity::Sign(restored)) = lp.common.lv.world.block_entities.get(&pos)
+            else {
+                panic!("wall sign was not restored");
+            };
+            assert_eq!(restored, &original);
+            assert_eq!(attachment_values(game, lp), [41]);
+
+            // A different authoritative block must not inherit the old data, even if
+            // its block entity has the same type.
+            game.predict_break(lp, [0, 65, 0], oak, 8);
+            game.server_block(lp, [0, 65, 0], spruce.0 as i32, None);
+            game.end_predictions(lp, 8).unwrap();
+            assert_eq!(lp.common.lv.world.block(0, 65, 0), spruce);
+            let Some(BlockEntity::Sign(replacement)) = lp.common.lv.world.block_entities.get(&pos)
+            else {
+                panic!("replacement wall sign was not created");
+            };
+            assert_eq!(replacement, &Default::default());
+            assert!(attachment_values(game, lp).is_empty());
+
+            // A bare verification can supersede the block state, not the last explicit group.
+            let cell = [0, 65, 0];
+            let published = ConnectionCell {
+                group: Some(23),
+                appearance: Some(CellAppearance {
+                    state: spruce.0,
+                    faces: 1 << mod_api::Direction::West as u8,
+                }),
+            };
+            game.server_block(lp, cell, spruce.0 as i32, Some(ReceivedGroup(published)));
+            game.predict_break(lp, [0, 65, 0], spruce, 9);
+            game.server_block(
+                lp,
+                cell,
+                spruce.0 as i32,
+                Some(ReceivedGroup(ConnectionCell::default())),
+            );
+            game.server_block(lp, cell, spruce.0 as i32, None);
+            assert_eq!(lp.common.lv.world.connection_cell(0, 65, 0), published);
+            game.end_predictions(lp, 9).unwrap();
+            assert_eq!(lp.common.lv.world.block(0, 65, 0), spruce);
+            assert!(lp.common.lv.world.connection_cell(0, 65, 0).is_empty());
         });
-        assert_eq!(attachment_values(game), [41]);
-
-        game.predict_break([0, 65, 0], oak, 7);
-        assert_eq!(game.world.block(0, 65, 0), game.world.air);
-        assert!(game.world.block_entities.get(&pos).is_none());
-        assert!(attachment_values(game).is_empty());
-        // A denied break need not come with block or block entity packets.
-        game.end_predictions(7).unwrap();
-        assert_eq!(game.world.block(0, 65, 0), oak);
-        let Some(BlockEntity::Sign(restored)) = game.world.block_entities.get(&pos) else {
-            panic!("wall sign was not restored");
-        };
-        assert_eq!(restored, &original);
-        assert_eq!(attachment_values(game), [41]);
-
-        // A different authoritative block must not inherit the old data, even if
-        // its block entity has the same type.
-        game.predict_break([0, 65, 0], oak, 8);
-        game.server_block([0, 65, 0], spruce.0 as i32, None);
-        game.end_predictions(8).unwrap();
-        assert_eq!(game.world.block(0, 65, 0), spruce);
-        let Some(BlockEntity::Sign(replacement)) = game.world.block_entities.get(&pos) else {
-            panic!("replacement wall sign was not created");
-        };
-        assert_eq!(replacement, &Default::default());
-        assert!(attachment_values(game).is_empty());
-
-        // A bare verification can supersede the block state, not the last explicit group.
-        let cell = [0, 65, 0];
-        let published = ConnectionCell {
-            group: Some(23),
-            appearance: Some(CellAppearance {
-                state: spruce.0,
-                faces: 1 << mod_api::Direction::West as u8,
-            }),
-        };
-        game.server_block(cell, spruce.0 as i32, Some(ReceivedGroup(published)));
-        game.predict_break([0, 65, 0], spruce, 9);
-        game.server_block(
-            cell,
-            spruce.0 as i32,
-            Some(ReceivedGroup(ConnectionCell::default())),
-        );
-        game.server_block(cell, spruce.0 as i32, None);
-        assert_eq!(game.world.connection_cell(0, 65, 0), published);
-        game.end_predictions(9).unwrap();
-        assert_eq!(game.world.block(0, 65, 0), spruce);
-        assert!(game.world.connection_cell(0, 65, 0).is_empty());
     });
 }
 
@@ -912,77 +1095,81 @@ fn the_guide_s_look_asks_no_placement_or_survival_part_and_the_click_does() {
     use std::sync::atomic::Ordering;
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new("guide_test", Box::new(GuideMod))].into();
     on_a_client(mods, |game| {
-        let stone = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:stone")
-            .unwrap();
-        game.world.set(0, 64, 0, stone).unwrap();
-        let dirt = ItemStack::new("minecraft:dirt", 1);
-        GUIDE_ASKS.store(0, Ordering::Relaxed);
-        assert!(game.remote_would_place(&top_of(0, 0), &dirt));
-        assert_eq!(GUIDE_ASKS.load(Ordering::Relaxed), 0);
-        assert!(game.remote_can_place(&top_of(0, 0), &dirt).is_some());
-        assert!(GUIDE_ASKS.load(Ordering::Relaxed) > 0);
+        game.with_here(|game, lp| {
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            lp.common.lv.world.set(0, 64, 0, stone).unwrap();
+            let dirt = ItemStack::new("minecraft:dirt", 1);
+            GUIDE_ASKS.store(0, Ordering::Relaxed);
+            assert!(game.remote_would_place(lp, &top_of(0, 0), &dirt));
+            assert_eq!(GUIDE_ASKS.load(Ordering::Relaxed), 0);
+            assert!(game.remote_can_place(lp, &top_of(0, 0), &dirt).is_some());
+            assert!(GUIDE_ASKS.load(Ordering::Relaxed) > 0);
 
-        // A lever flipped beside a dandelion updates its shape, which asks its survival: the
-        // guide's look at the lever doesn't, the click does.
-        let registry = game.pack.assets.registry;
-        let lever = registry
-            .resolve(&sunrise_world::chunk::BlockState {
-                name: "minecraft:lever".into(),
-                properties: [("face", "floor"), ("facing", "north"), ("powered", "false")]
-                    .into_iter()
-                    .map(|(key, value)| (key.into(), value.into()))
-                    .collect(),
-            })
-            .unwrap();
-        for x in [4, 5] {
-            game.world.set(x, 64, 0, stone).unwrap();
-        }
-        game.world.set(4, 65, 0, lever).unwrap();
-        game.world
-            .set(
-                5,
-                65,
-                0,
-                registry.default_state("minecraft:dandelion").unwrap(),
-            )
-            .unwrap();
-        let hit = sunrise_gameplay_common::game::Hit {
-            pos: [4, 65, 0],
-            face: [0, 1, 0],
-            point: [4.5, 65.1, 0.5],
-            inside: false,
-        };
-        GUIDE_ASKS.store(0, Ordering::Relaxed);
-        assert!(game.block_takes_click(&hit, None));
-        assert!(!game.block_swallows_click(&hit, None));
-        assert_eq!(GUIDE_ASKS.load(Ordering::Relaxed), 0);
-        let (result, _) = game.remote_block_reacts(&hit, None, true);
-        assert!(result.consumes_action());
-        assert!(GUIDE_ASKS.load(Ordering::Relaxed) > 0);
+            // A lever flipped beside a dandelion updates its shape, which asks its survival: the
+            // guide's look at the lever doesn't, the click does.
+            let registry = game.pack.assets.registry;
+            let lever = registry
+                .resolve(&sunrise_world::chunk::BlockState {
+                    name: "minecraft:lever".into(),
+                    properties: [("face", "floor"), ("facing", "north"), ("powered", "false")]
+                        .into_iter()
+                        .map(|(key, value)| (key.into(), value.into()))
+                        .collect(),
+                })
+                .unwrap();
+            for x in [4, 5] {
+                lp.common.lv.world.set(x, 64, 0, stone).unwrap();
+            }
+            lp.common.lv.world.set(4, 65, 0, lever).unwrap();
+            lp.common
+                .lv
+                .world
+                .set(
+                    5,
+                    65,
+                    0,
+                    registry.default_state("minecraft:dandelion").unwrap(),
+                )
+                .unwrap();
+            let hit = sunrise_gameplay_common::game::Hit {
+                pos: [4, 65, 0],
+                face: [0, 1, 0],
+                point: [4.5, 65.1, 0.5],
+                inside: false,
+            };
+            GUIDE_ASKS.store(0, Ordering::Relaxed);
+            assert!(game.block_takes_click(lp, &hit, None));
+            assert!(!game.block_swallows_click(lp, &hit, None));
+            assert_eq!(GUIDE_ASKS.load(Ordering::Relaxed), 0);
+            let (result, _) = game.remote_block_reacts(lp, &hit, None, true);
+            assert!(result.consumes_action());
+            assert!(GUIDE_ASKS.load(Ordering::Relaxed) > 0);
 
-        // Glass isn't a wall, but its Part lowers the predicted gate next to it.
-        game.yaw = 0.0; // Face south, so the gate checks its west and east neighbours.
-        game.world.set(8, 64, 0, stone).unwrap();
-        let glass = registry.default_state("minecraft:glass").unwrap();
-        game.world.set(9, 65, 0, glass).unwrap();
-        let gate = ItemStack::new("minecraft:oak_fence_gate", 1);
-        let hit = top_of(8, 0);
-        GUIDE_ASKS.store(0, Ordering::Relaxed);
-        assert!(game.remote_would_place(&hit, &gate));
-        assert_eq!(GUIDE_ASKS.load(Ordering::Relaxed), 0);
-        let placed = game
-            .remote_can_place(&hit, &gate)
-            .expect("the gate is placed");
-        let &(_, state) = placed
-            .changes
-            .iter()
-            .find(|(pos, _)| *pos == placed.pos)
-            .expect("the gate's predicted write");
-        assert_eq!(registry.state(state).unwrap().properties["in_wall"], "true");
+            // Glass isn't a wall, but its Part lowers the predicted gate next to it.
+            lp.common.pl.yaw = 0.0; // Face south, so the gate checks its west and east neighbours.
+            lp.common.lv.world.set(8, 64, 0, stone).unwrap();
+            let glass = registry.default_state("minecraft:glass").unwrap();
+            lp.common.lv.world.set(9, 65, 0, glass).unwrap();
+            let gate = ItemStack::new("minecraft:oak_fence_gate", 1);
+            let hit = top_of(8, 0);
+            GUIDE_ASKS.store(0, Ordering::Relaxed);
+            assert!(game.remote_would_place(lp, &hit, &gate));
+            assert_eq!(GUIDE_ASKS.load(Ordering::Relaxed), 0);
+            let placed = game
+                .remote_can_place(lp, &hit, &gate)
+                .expect("the gate is placed");
+            let &(_, state) = placed
+                .changes
+                .iter()
+                .find(|(pos, _)| *pos == placed.pos)
+                .expect("the gate's predicted write");
+            assert_eq!(registry.state(state).unwrap().properties["in_wall"], "true");
+        });
     });
 }
 
@@ -1031,42 +1218,52 @@ fn a_placement_part_reads_comparator_outputs_the_client_holds() {
     )]
     .into();
     on_a_client(mods, |game| {
-        let registry = game.pack.assets.registry;
-        let comparator = registry
-            .resolve(&sunrise_world::chunk::BlockState {
-                name: "minecraft:comparator".into(),
-                properties: [("facing", "east"), ("powered", "true")]
-                    .into_iter()
-                    .map(|(key, value)| (key.into(), value.into()))
-                    .collect(),
-            })
-            .unwrap();
-        let [x, y, z] = COMPARATOR;
-        game.world.set(x, y, z, comparator).unwrap();
-        game.world
-            .set(0, 64, 0, registry.default_state("minecraft:stone").unwrap())
-            .unwrap();
-        let cobblestone = ItemStack::new("minecraft:cobblestone", 1);
-        let read = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>| {
-            COMPARATOR_READS.lock().unwrap().clear();
-            assert!(game.remote_can_place(&top_of(0, 0), &cobblestone).is_some());
-            std::mem::take(&mut *COMPARATOR_READS.lock().unwrap())
-        };
-        let reads = read(game);
-        assert!(
-            !reads.is_empty() && reads.iter().all(Option::is_none),
-            "{reads:?}"
-        );
-        for output in [0, 9] {
-            game.block_ticks
-                .comparator_outputs
-                .insert(sunrise_core::position::BlockPos::new(x, y, z), output);
-            let reads = read(game);
+        game.with_here(|game, lp| {
+            let registry = game.pack.assets.registry;
+            let comparator = registry
+                .resolve(&sunrise_world::chunk::BlockState {
+                    name: "minecraft:comparator".into(),
+                    properties: [("facing", "east"), ("powered", "true")]
+                        .into_iter()
+                        .map(|(key, value)| (key.into(), value.into()))
+                        .collect(),
+                })
+                .unwrap();
+            let [x, y, z] = COMPARATOR;
+            lp.common.lv.world.set(x, y, z, comparator).unwrap();
+            lp.common
+                .lv
+                .world
+                .set(0, 64, 0, registry.default_state("minecraft:stone").unwrap())
+                .unwrap();
+            let cobblestone = ItemStack::new("minecraft:cobblestone", 1);
+            let read = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                        lp: &mut sunrise_client_gameplay::game::ClientTurn| {
+                COMPARATOR_READS.lock().unwrap().clear();
+                assert!(
+                    game.remote_can_place(lp, &top_of(0, 0), &cobblestone)
+                        .is_some()
+                );
+                std::mem::take(&mut *COMPARATOR_READS.lock().unwrap())
+            };
+            let reads = read(game, lp);
             assert!(
-                !reads.is_empty() && reads.iter().all(|r| *r == Some(output)),
-                "stored {output}, read {reads:?}"
+                !reads.is_empty() && reads.iter().all(Option::is_none),
+                "{reads:?}"
             );
-        }
+            for output in [0, 9] {
+                lp.common
+                    .lv
+                    .block_ticks
+                    .comparator_outputs
+                    .insert(sunrise_core::position::BlockPos::new(x, y, z), output);
+                let reads = read(game, lp);
+                assert!(
+                    !reads.is_empty() && reads.iter().all(|r| *r == Some(output)),
+                    "stored {output}, read {reads:?}"
+                );
+            }
+        })
     });
 }
 
@@ -1079,31 +1276,33 @@ fn a_placement_view_hides_block_entity_data_at_replaced_positions() {
     use sunrise_world::level::PreviewBlocks;
 
     on_a_client(Vec::new().into(), |game| {
-        game.client.remote.as_mut().unwrap().logged_in = true;
-        let pos = [1, 65, 1];
-        let campfire = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:campfire")
-            .unwrap();
-        game.world.set(1, 65, 1, campfire).unwrap();
-        game.world.block_entities.insert(
-            (1, 65, 1),
-            sunrise_level::containers::BlockEntity::Campfire(Box::default()),
-        );
-        let air = game.world.air;
-        game.with_level(|_, live, ticks| {
-            let view = live.view(ticks);
-            let entity = view
-                .block_entity(pos)
-                .expect("campfire handle in the live view");
-            let data = view.block_entity_data(entity).expect("live campfire data");
+        game.with_here(|game, lp| {
+            game.client.remote.as_mut().unwrap().logged_in = true;
+            let pos = [1, 65, 1];
+            let campfire = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:campfire")
+                .unwrap();
+            lp.common.lv.world.set(1, 65, 1, campfire).unwrap();
+            lp.common.lv.world.block_entities.insert(
+                (1, 65, 1),
+                sunrise_level::containers::BlockEntity::Campfire(Box::default()),
+            );
+            let air = lp.common.lv.world.air;
+            game.with_level(lp, |_, live, ticks| {
+                let view = live.view(ticks);
+                let entity = view
+                    .block_entity(pos)
+                    .expect("campfire handle in the live view");
+                let data = view.block_entity_data(entity).expect("live campfire data");
 
-            let changes = PreviewBlocks::from([(BlockPos::new(1, 65, 1), air)]);
-            let preview = live.view(ticks).previewing(Some(&changes));
-            assert!(preview.block_entity_data(entity).is_none());
-            assert_eq!(view.block_entity_data(entity), Some(data));
+                let changes = PreviewBlocks::from([(BlockPos::new(1, 65, 1), air)]);
+                let preview = live.view(ticks).previewing(Some(&changes));
+                assert!(preview.block_entity_data(entity).is_none());
+                assert_eq!(view.block_entity_data(entity), Some(data));
+            });
         });
     });
 }
@@ -1112,7 +1311,7 @@ fn a_placement_view_hides_block_entity_data_at_replaced_positions() {
 /// the live ticks it reads; a look that asks no mods asks none.
 #[test]
 fn a_prediction_asks_the_live_level_over_its_writes() {
-    use sunrise_core::{position::BlockPos, random::LegacyRandom};
+    use sunrise_core::{position::BlockPos, random::LevelRandom};
     use sunrise_world::level::{LevelAccess, PreviewBlocks, Ticks};
 
     struct Live;
@@ -1130,7 +1329,7 @@ fn a_prediction_asks_the_live_level_over_its_writes() {
         fn is_client_side(&self) -> bool {
             true
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             panic!("the guess must not draw from the live level");
         }
         fn game_time(&self) -> i64 {
@@ -1176,70 +1375,83 @@ fn a_prediction_asks_the_live_level_over_its_writes() {
 #[ignore = "daily"]
 fn blocks_answer_a_held_item_s_click_on_the_client_as_vanilla() {
     on_a_client(Vec::new().into(), |game| {
-        let registry = game.pack.assets.registry;
-        let state = |name: &str, properties: &[(&str, &str)]| {
-            registry
-                .resolve(&sunrise_world::chunk::BlockState {
-                    name: name.into(),
-                    properties: properties
-                        .iter()
-                        .map(|(key, value)| ((*key).into(), (*value).into()))
-                        .collect(),
-                })
-                .unwrap()
-        };
-        let click = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, item: &str| {
-            let held = ItemStack::new(item, 1);
-            game.remote_block_reacts(&top_of(0, 0), Some(&held), true).0
-        };
-        // RedStoneOreBlock.useItemOn: SUCCESS, unless a block item would go on top (PASS).
-        game.world
-            .set(
-                0,
-                64,
-                0,
-                state("minecraft:redstone_ore", &[("lit", "false")]),
-            )
-            .unwrap();
-        assert!(click(game, "minecraft:stick").should_swing());
-        assert!(!click(game, "minecraft:cobblestone").consumes_action());
-        // PumpkinBlock.useItemOn: shears are SUCCESS; anything else goes on.
-        game.world
-            .set(0, 64, 0, state("minecraft:pumpkin", &[]))
-            .unwrap();
-        assert!(click(game, "minecraft:shears").should_swing());
-        assert!(!click(game, "minecraft:stick").consumes_action());
-        // WeatheringCopperGolemStatueBlock.useItemOn: an axe on an unaffected statue is SUCCESS.
-        game.world
-            .set(
-                0,
-                64,
-                0,
-                state(
-                    "minecraft:copper_golem_statue",
-                    &[
-                        ("copper_golem_pose", "standing"),
-                        ("facing", "north"),
-                        ("waterlogged", "false"),
-                    ],
-                ),
-            )
-            .unwrap();
-        assert!(click(game, "minecraft:iron_axe").should_swing());
-        // BeehiveBlock.useItemOn on a client level: a full hive takes a glass bottle; its
-        // shears are the server's, so they go on.
-        game.world
-            .set(
-                0,
-                64,
-                0,
-                state(
-                    "minecraft:beehive",
-                    &[("facing", "north"), ("honey_level", "5")],
-                ),
-            )
-            .unwrap();
-        assert!(click(game, "minecraft:glass_bottle").consumes_action());
-        assert!(!click(game, "minecraft:shears").consumes_action());
+        game.with_here(|game, lp| {
+            let registry = game.pack.assets.registry;
+            let state = |name: &str, properties: &[(&str, &str)]| {
+                registry
+                    .resolve(&sunrise_world::chunk::BlockState {
+                        name: name.into(),
+                        properties: properties
+                            .iter()
+                            .map(|(key, value)| ((*key).into(), (*value).into()))
+                            .collect(),
+                    })
+                    .unwrap()
+            };
+            let click = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                         lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                         item: &str| {
+                let held = ItemStack::new(item, 1);
+                game.remote_block_reacts(lp, &top_of(0, 0), Some(&held), true)
+                    .0
+            };
+            // RedStoneOreBlock.useItemOn: SUCCESS, unless a block item would go on top (PASS).
+            lp.common
+                .lv
+                .world
+                .set(
+                    0,
+                    64,
+                    0,
+                    state("minecraft:redstone_ore", &[("lit", "false")]),
+                )
+                .unwrap();
+            assert!(click(game, lp, "minecraft:stick").should_swing());
+            assert!(!click(game, lp, "minecraft:cobblestone").consumes_action());
+            // PumpkinBlock.useItemOn: shears are SUCCESS; anything else goes on.
+            lp.common
+                .lv
+                .world
+                .set(0, 64, 0, state("minecraft:pumpkin", &[]))
+                .unwrap();
+            assert!(click(game, lp, "minecraft:shears").should_swing());
+            assert!(!click(game, lp, "minecraft:stick").consumes_action());
+            // WeatheringCopperGolemStatueBlock.useItemOn: an axe on an unaffected statue is SUCCESS.
+            lp.common
+                .lv
+                .world
+                .set(
+                    0,
+                    64,
+                    0,
+                    state(
+                        "minecraft:copper_golem_statue",
+                        &[
+                            ("copper_golem_pose", "standing"),
+                            ("facing", "north"),
+                            ("waterlogged", "false"),
+                        ],
+                    ),
+                )
+                .unwrap();
+            assert!(click(game, lp, "minecraft:iron_axe").should_swing());
+            // BeehiveBlock.useItemOn on a client level: a full hive takes a glass bottle; its
+            // shears are the server's, so they go on.
+            lp.common
+                .lv
+                .world
+                .set(
+                    0,
+                    64,
+                    0,
+                    state(
+                        "minecraft:beehive",
+                        &[("facing", "north"), ("honey_level", "5")],
+                    ),
+                )
+                .unwrap();
+            assert!(click(game, lp, "minecraft:glass_bottle").consumes_action());
+            assert!(!click(game, lp, "minecraft:shears").consumes_action());
+        });
     });
 }

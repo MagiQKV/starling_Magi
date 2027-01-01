@@ -33,107 +33,130 @@ pub fn interact_vibrations(stack: &ItemStack, default: Option<bool>) -> bool {
 impl crate::game::ServerGame<'_> {
     /// `LivingEntity.updateUsingItem` for a `mod_use` item used `ticks` so far:
     /// `completeUsingItem` once its duration ran out.
-    pub fn tick_mod_use(&mut self, slot: usize, ticks: u32, stack: &ItemStack) {
-        if !self.item_on_use_tick(stack, ticks) {
+    pub fn tick_mod_use(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        slot: usize,
+        ticks: u32,
+        stack: &ItemStack,
+    ) {
+        if !self.item_on_use_tick(lp, stack, ticks) {
             return;
         }
-        if let Some(ticks) = count_down(ticks, self.common.use_duration) {
-            self.common.using = Some((slot, ticks));
+        if let Some(ticks) = count_down(ticks, lp.common.pl.use_duration) {
+            lp.common.pl.using = Some((slot, ticks));
             return;
         }
         let Some(info) = self.items().get(&stack.item).cloned() else {
-            self.common.using = None;
+            lp.common.pl.using = None;
             return;
         };
-        self.complete_using_item(slot, stack, &info);
+        self.complete_using_item(lp, slot, stack, &info);
     }
     /// `ServerPlayer.completeUsingItem` of `stack` in `slot`: the client is
     /// told, `ItemStack.finishUsingItem` (a consumable is eaten, a potion
     /// drunk, a spyglass lowered, anything else given back) with its use
     /// cooldown, then `LivingEntityUseItemEvent.Finish`.
-    pub fn complete_using_item(&mut self, slot: usize, stack: &ItemStack, info: &ItemInfo) {
+    pub fn complete_using_item(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        slot: usize,
+        stack: &ItemStack,
+        info: &ItemInfo,
+    ) {
         let hand = hand_of(Some((slot, 0))).unwrap_or(self.hand);
         // a potion is drunk (no last tick of its own: a mod's tick ran it out).
-        if self.finish_drinking(slot, stack) {
-            self.use_item_finished(stack);
-            self.use_vibration(stack, "minecraft:item_interact_finish");
-            self.stopped_using(stack, Some(self.own_entity_id()), hand, 0);
+        if self.finish_drinking(lp, slot, stack) {
+            self.use_item_finished(lp, stack);
+            self.use_vibration(lp, stack, "minecraft:item_interact_finish");
+            self.stopped_using(lp, stack, Some(self.own_entity_id(lp)), hand, 0);
             return;
         }
-        self.common.using = None;
-        self.send_use_item_complete();
-        self.apply_use_cooldown(stack);
+        lp.common.pl.using = None;
+        self.send_use_item_complete(lp);
+        self.apply_use_cooldown(lp, stack);
         if let Some(consumable) = self.consumable(stack) {
-            self.finish_consuming(info, &consumable, stack);
+            self.finish_consuming(lp, info, &consumable, stack);
         } else if &*stack.item == "minecraft:spyglass" {
-            self.stop_spyglass();
+            self.stop_spyglass(lp);
         }
-        self.use_item_finished(stack);
+        self.use_item_finished(lp, stack);
         // `LivingEntity.completeUsingItem` ends with `stopUsingItem`.
-        self.use_vibration(stack, "minecraft:item_interact_finish");
-        self.stopped_using(stack, Some(self.own_entity_id()), hand, 0);
+        self.use_vibration(lp, stack, "minecraft:item_interact_finish");
+        self.stopped_using(lp, stack, Some(self.own_entity_id(lp)), hand, 0);
     }
     /// `LivingEntityUseItemEvent.Finish` after `finishUsingItem` of `stack`
     /// (no ticks left): the hand holds what a mod made the result.
-    pub(in crate::game::server_side) fn use_item_finished(&mut self, stack: &ItemStack) {
-        let mut result = self.common.held().cloned();
+    pub(in crate::game::server_side) fn use_item_finished(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        stack: &ItemStack,
+    ) {
+        let mut result = self.common.held(&lp.common).cloned();
         let before = result.clone();
         let hand = self.common.hand;
         self.native_living_entity_use_item_finish(
+            lp,
             stack,
-            Some(self.own_entity_id()),
+            Some(self.own_entity_id(lp)),
             hand,
             0,
             &mut result,
         );
         if result != before {
-            *self.common.held_mut() = result.filter(|s| s.count > 0);
+            *self.common.held_mut(&mut lp.common) = result.filter(|s| s.count > 0);
         }
     }
     /// Whether a use in `slot` lost its item: switching hotbar slots only ends
     /// a main-hand use.
-    pub(in crate::game::server_side) fn use_hand_changed(&self, slot: usize) -> bool {
-        slot != self.common.selected && slot != OFFHAND_SLOT
+    pub(in crate::game::server_side) fn use_hand_changed(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        slot: usize,
+    ) -> bool {
+        slot != lp.common.pl.selected && slot != OFFHAND_SLOT
     }
     /// `LivingEntity.releaseUsingItem` of the acting player, the hand of the
     /// item in use acting: the use is over before any hook runs, so a mod
     /// that releases again from one finds nothing. False when none runs.
-    pub fn release_using_item(&mut self) -> bool {
-        let Some(hand) = self.common.used_hand() else {
+    pub fn release_using_item(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> bool {
+        let Some(hand) = self.common.used_hand(&lp.common) else {
             return false;
         };
-        self.with_hand(hand, |game| {
-            let Some((slot, ticks)) = game.using.take() else {
+        self.with_hand(lp, hand, |game, lp| {
+            let Some((slot, ticks)) = lp.common.pl.using.take() else {
                 return false;
             };
-            let Some(stack) = game.stack_in(slot).cloned() else {
-                game.use_start.item = None;
+            let Some(stack) = game.stack_in(&lp.common, slot).cloned() else {
+                lp.common.pl.use_start.item = None;
                 return true;
             };
             // `releaseUsing` only for the same item; `stopUsingItem` always,
             // from the stack the use began with.
-            let (stack, hand_changed) = match game.use_start.item.take() {
+            let (stack, hand_changed) = match lp.common.pl.use_start.item.take() {
                 Some(item) if item.item != stack.item => (item, true),
-                _ => (stack, game.use_hand_changed(slot)),
+                _ => (stack, game.use_hand_changed(lp, slot)),
             };
-            game.release_used_item(&stack, ticks, hand_changed);
+            game.release_used_item(lp, &stack, ticks, hand_changed);
             true
         })
     }
     /// The stack in the hand of mob `id`.
     pub(in crate::game::server_side) fn mob_hand_stack(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         id: u32,
         off_hand: bool,
     ) -> Option<ItemStack> {
         use sunrise_items::equipment::{MAINHAND, OFFHAND};
         let slot = if off_hand { OFFHAND } else { MAINHAND };
-        let mob = self.common.entities.mobs.iter().find(|m| m.core.id == id)?;
+        let (mob, _) = crate::game::server_side::trading::mob_ref(lp, id)?;
         mob.extra.slot_stack(slot).cloned()
     }
     /// `ItemStack.causeUseVibration` for `stack` used by mob `id`.
     pub(in crate::game::server_side) fn mob_use_vibration(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         stack: &ItemStack,
         event: &'static str,
@@ -141,18 +164,13 @@ impl crate::game::ServerGame<'_> {
         if !self.use_vibrates(stack) {
             return;
         }
-        let Some(p) = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == id)
-            .map(|m| m.core.position)
+        let Some(p) =
+            crate::game::server_side::trading::mob_ref(lp, id).map(|(_, base)| base.position())
         else {
             return;
         };
-        let ctx = self.mob_context(id, None);
-        self.post_game_event(event, [p.x, p.y, p.z], ctx);
+        let ctx = self.mob_context(lp, id, None);
+        self.post_game_event(lp, event, [p.x, p.y, p.z], ctx);
     }
     /// `LivingEntity.startUsingItem` of mob `id`, `native_living_entity_use_item_start`
     /// as for a player. True when the use started. A mob's use is its
@@ -160,6 +178,7 @@ impl crate::game::ServerGame<'_> {
     /// to `finishUsingItem` for it.
     pub(in crate::game::server_side) fn start_mob_using_item(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         hand: Hand,
     ) -> bool {
@@ -167,22 +186,17 @@ impl crate::game::ServerGame<'_> {
         let free = |m: &sunrise_sim::mobs::Mob| {
             !spear_use::is_using_item(m) && !spear_use::counts_own_timer(m)
         };
-        if !self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .any(|m| m.core.id == id && free(m))
-        {
+        if !crate::game::server_side::trading::mob_ref(lp, id).is_some_and(|(m, _)| free(m)) {
             return false;
         }
-        let Some(stack) = self.mob_hand_stack(id, off_hand) else {
+        let Some(stack) = self.mob_hand_stack(lp, id, off_hand) else {
             return false;
         };
-        let own = self.use_duration(&stack);
+        let own = self.use_duration(lp, &stack);
         let (mut duration, mut canceled) = (own, false);
         let entity = Some(id as i32);
         self.native_living_entity_use_item_start(
+            lp,
             &stack,
             entity,
             hand,
@@ -193,31 +207,41 @@ impl crate::game::ServerGame<'_> {
             return false;
         }
         // The hook may have changed the mob: the same checks again.
-        let started = self
-            .common
-            .entities
-            .mobs
-            .iter_mut()
-            .find(|m| m.core.id == id)
-            .is_some_and(|m| free(m) && spear_use::start_using_item(m, off_hand));
+        let started = match crate::game::server_side::trading::mob_key(lp, id) {
+            Some(key) => {
+                self.with_mob_turn(lp, key, |t| {
+                    free(t.mob) && spear_use::start_using_item(t.mob, t.synced, off_hand)
+                }) == Some(true)
+            }
+            None => false,
+        };
         if started {
-            self.mob_use_vibration(id, &stack, "minecraft:item_interact_start");
+            self.mob_use_vibration(lp, id, &stack, "minecraft:item_interact_start");
         }
         started
     }
     /// `LivingEntity.getUseItemRemainingTicks` of mob `id`: the use's duration
     /// less the ticks its counter has run, 0 when it uses nothing (an admiring
     /// piglin and a drinking witch use none). None for a mob that is gone.
-    pub(in crate::game::server_side) fn mob_item_use_remaining(&self, id: u32) -> Option<i32> {
-        let mob = self.common.entities.mobs.iter().find(|m| m.core.id == id)?;
-        if !spear_use::is_using_item(mob) {
+    pub(in crate::game::server_side) fn mob_item_use_remaining(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<i32> {
+        let key = crate::game::server_side::trading::mob_key(lp, id)?;
+        let mob = crate::game::server_side::creatures_server::borrowed_tick::mob_read(
+            &lp.common.lv.bodies.mobs,
+            &lp.common.lv.store,
+            key,
+        )?;
+        if !spear_use::is_using_item(mob.mob) {
             return Some(0);
         }
-        let stack = self.mob_hand_stack(id, mob.extra.using_off_hand);
+        let stack = self.mob_hand_stack(lp, id, mob.synced.using_off_hand());
         Some(stack.map_or(0, |stack| {
             ticks_left(
-                self.use_duration(&stack),
-                mob.extra.using_item.unsigned_abs() - 1,
+                self.use_duration(lp, &stack),
+                mob.mob.extra.using_item.unsigned_abs() - 1,
             )
         }))
     }
@@ -226,26 +250,28 @@ impl crate::game::ServerGame<'_> {
     /// runs out, so nothing else changes. False when it uses nothing.
     pub(in crate::game::server_side) fn mob_set_item_use_remaining(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         remaining: i32,
     ) -> bool {
-        let Some(mob) = self.common.entities.mobs.iter().find(|m| m.core.id == id) else {
+        let Some(key) = crate::game::server_side::trading::mob_key(lp, id) else {
             return false;
         };
-        if !spear_use::is_using_item(mob) {
+        let Some(mob) = crate::game::server_side::creatures_server::borrowed_tick::mob_read(
+            &lp.common.lv.bodies.mobs,
+            &lp.common.lv.store,
+            key,
+        ) else {
+            return false;
+        };
+        if !spear_use::is_using_item(mob.mob) {
             return false;
         }
-        let Some(stack) = self.mob_hand_stack(id, mob.extra.using_off_hand) else {
+        let Some(stack) = self.mob_hand_stack(lp, id, mob.synced.using_off_hand()) else {
             return false;
         };
-        let counter = use_counter_leaving(self.use_duration(&stack), remaining);
-        if let Some(mob) = self
-            .common
-            .entities
-            .mobs
-            .iter_mut()
-            .find(|m| m.core.id == id)
-        {
+        let counter = use_counter_leaving(self.use_duration(lp, &stack), remaining);
+        if let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) {
             mob.extra.using_item = counter;
         }
         true
@@ -254,35 +280,44 @@ impl crate::game::ServerGame<'_> {
     /// `Item.releaseUsing`, the use over before them as for a player. A bow's
     /// and a trident's own release ask for a player, and a use cooldown too
     /// (`UseCooldown.apply`). False when no use runs.
-    pub(in crate::game::server_side) fn release_mob_using_item(&mut self, id: u32) -> bool {
-        let Some(mob) = self
-            .common
-            .entities
-            .mobs
-            .iter_mut()
-            .find(|m| m.core.id == id)
+    pub(in crate::game::server_side) fn release_mob_using_item(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> bool {
+        let Some(key) = crate::game::server_side::trading::mob_key(lp, id) else {
+            return false;
+        };
+        let Some(off_hand) =
+            crate::game::server_side::creatures_server::borrowed_tick::mob_synced_ref(
+                &lp.common.lv.store,
+                key,
+            )
+            .map(|synced| synced.using_off_hand())
         else {
+            return false;
+        };
+        let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) else {
             return false;
         };
         if !spear_use::is_using_item(mob) {
             return false;
         }
-        let off_hand = mob.extra.using_off_hand;
         let ticks = mob.extra.using_item.unsigned_abs() - 1;
         spear_use::stop_using_item(mob);
-        let Some(stack) = self.mob_hand_stack(id, off_hand) else {
+        let Some(stack) = self.mob_hand_stack(lp, id, off_hand) else {
             return true;
         };
-        let remaining = ticks_left(self.use_duration(&stack), ticks);
+        let remaining = ticks_left(self.use_duration(lp, &stack), ticks);
         let hand = if off_hand { Hand::Off } else { Hand::Main };
         let entity = Some(id as i32);
         let mut canceled = false;
-        self.native_living_entity_use_item_stop(&stack, entity, hand, remaining, &mut canceled);
+        self.native_living_entity_use_item_stop(lp, &stack, entity, hand, remaining, &mut canceled);
         if !canceled {
-            self.native_release_using(&stack, entity, remaining, &mut false);
+            self.native_release_using(lp, &stack, entity, remaining, &mut false);
         }
-        self.mob_use_vibration(id, &stack, "minecraft:item_interact_finish");
-        self.stopped_using(&stack, entity, hand, remaining);
+        self.mob_use_vibration(lp, id, &stack, "minecraft:item_interact_finish");
+        self.stopped_using(lp, &stack, entity, hand, remaining);
         true
     }
 }

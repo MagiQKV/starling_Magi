@@ -15,6 +15,7 @@ Manifest {
     homepage: None,
     issues: None,
     api: "0.2",
+    game: None,
     side: Client,
     capabilities: [
         Registries,
@@ -40,4 +41,4 @@ icon:
 None
 
 content:
-refused: data/refused_entity_type_bad_template/sunrise/entity_type/sample.json: template "minecraft:cow" is not one of ["minecraft:snowball", "minecraft:cat", "minecraft:drowned", "minecraft:parrot", "minecraft:skeleton", "minecraft:villager", "minecraft:wandering_trader", "minecraft:wolf", "minecraft:zombie"]
+refused: data/refused_entity_type_bad_template/sunrise/entity_type/sample.json: template "minecraft:cow" is not one of ["minecraft:snowball", "minecraft:arrow", "minecraft:cat", "minecraft:drowned", "minecraft:parrot", "minecraft:skeleton", "minecraft:villager", "minecraft:wandering_trader", "minecraft:wolf", "minecraft:zombie"]

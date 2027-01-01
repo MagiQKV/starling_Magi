@@ -5,7 +5,11 @@ use sunrise_core::{
     position::BlockPos,
 };
 use sunrise_game_data::Result;
-use sunrise_sim::mobs::Species;
+use sunrise_sim::mobs::{MobSyncedWork, Species, mob_synced_ref};
+use sunrise_sim::store::{
+    key::EntityKey,
+    query::{QueryControl, QueryHit, QueryRoute},
+};
 use sunrise_world::{
     level::{LevelAccess, flags},
     registry::BlockStateId,
@@ -24,6 +28,28 @@ fn point_box(feet: [f64; 3], width: f64, height: f64) -> Aabb {
     )
 }
 
+/// The store key of enderman `id` that is not removed (and alive when `alive`) and still carries `carried`.
+fn carrying_enderman(
+    game: &ServerGame<'_>,
+    lp: &crate::game::server_side::ServerTurn,
+    id: u32,
+    carried: BlockStateId,
+    alive: bool,
+) -> Option<EntityKey> {
+    let (key, m, base) = game.mob_and_base(lp, id)?;
+    let synced = mob_synced_ref(&lp.common.lv.store, key)?;
+    let held = synced
+        .species()
+        .and_then(|s| s.carried())
+        .flatten()
+        .map(|s| BlockStateId(s.0 as u32));
+    (!base.is_removed()
+        && (!alive || synced.alive())
+        && m.species() == Species::Enderman
+        && held == Some(carried))
+    .then_some(key)
+}
+
 impl ServerGame<'_> {
     /// `Enderman.hurtServer` teleports inside the hurt (`teleport()`,
     /// `repeatedlyTryToTeleport()`), and so does `Shulker.hurtServer`
@@ -31,71 +57,98 @@ impl ServerGame<'_> {
     /// world, so it leaves them pending (an enderman's tries in `counter2`, a
     /// shulker's flags); a hurt the game layer deals runs them here, right
     /// after it, not on the mob's next AI step.
-    pub fn settle_hurt_teleports(&mut self) -> Result<()> {
-        let pending: Vec<u32> = self
-            .common
-            .entities
+    pub fn settle_hurt_teleports(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> Result<()> {
+        let lv = &lp.common.lv;
+        let pending: Vec<u32> = lv
+            .bodies
             .mobs
             .iter()
-            .filter(|m| {
+            .filter(|(_, m)| {
                 (m.species() == Species::Enderman && m.extra.counter2 > 0)
                     || sunrise_sim::mobs::shulker::teleport_pending(m)
             })
-            .map(|m| m.core.id)
+            .filter_map(|(key, _)| lv.store.base(key).map(|base| base.id.get()))
             .collect();
         for id in pending {
-            // What `LivingEntity.hurtServer` raised comes first, where the
-            // mob was hurt and from its random's next draws: the hurt
-            // sound, `InfestedMobEffect.onMobHurt`'s silverfish.
-            let Some(i) = self
-                .common
-                .entities
-                .mobs
-                .iter()
-                .position(|m| m.core.id == id)
-            else {
+            // What `LivingEntity.hurtServer` raised comes first: the hurt sound, `InfestedMobEffect.onMobHurt`'s silverfish.
+            let Some(key) = self.mob_key_by_id(lp, id) else {
                 continue;
             };
-            let hurt = std::mem::take(&mut self.common.entities.mobs[i].outbox);
+            let hurt = lp
+                .common
+                .lv
+                .bodies
+                .mobs
+                .get_mut(key)
+                .map(|m| std::mem::take(&mut m.outbox))
+                .unwrap_or_default();
             if !hurt.is_empty() {
-                self.handle_mob_events(hurt)?;
+                self.handle_mob_events(lp, hurt)?;
             }
-            let Some(i) = self
-                .common
-                .entities
-                .mobs
-                .iter()
-                .position(|m| m.core.id == id)
-            else {
+            let Some(key) = self.mob_key_by_id(lp, id) else {
                 continue;
             };
-            let shulker = self.common.entities.mobs[i].species() == Species::Shulker;
-            // A shulker's teleport reads the mobs around it (`noCollision`,
-            // the crowding count of `hitByShulkerBullet`), itself included as
-            // in its own tick; an enderman's reads only blocks.
+            let shulker = lp
+                .common
+                .lv
+                .bodies
+                .mobs
+                .get(key)
+                .is_some_and(|m| m.species() == Species::Shulker);
+            // A shulker's teleport reads every mob around it, itself included; an enderman's reads only blocks.
             let uuid = self.common.level.player_uuid;
+            let lv = &lp.common.lv;
+            let rides = self.mob_rides(lp);
             let others: Vec<_> = if shulker {
-                self.common
-                    .entities
+                lv.bodies
                     .mobs
                     .iter()
-                    .map(|m| sunrise_gameplay_common::game::creatures::seen(m, uuid, self.items()))
+                    .filter_map(|(other, m)| {
+                        Some(m.seen(
+                            lv.store.base(other)?,
+                            mob_synced_ref(&lv.store, other)?,
+                            &rides,
+                            uuid,
+                            self.items(),
+                        ))
+                    })
                     .collect()
             } else {
                 Vec::new()
             };
-            // The world is read while the mob moves: take it out, then put it
-            // back where it was (the mob order stays).
-            let mut mob = self.common.entities.mobs.swap_remove(i);
-            let from = mob.core.position;
+            let Some(mut base) = lv.store.base(key).copied() else {
+                continue;
+            };
+            let Some(mut synced) = lv
+                .store
+                .cold(key)
+                .zip(lv.store.body(key))
+                .and_then(|(cold, body)| MobSyncedWork::lend(&base, cold, body))
+            else {
+                continue;
+            };
+            // The world is read while the mob moves: take its body out, then put it back.
+            let Some(mut mob) = lp.common.lv.bodies.mobs.remove(key) else {
+                continue;
+            };
+            let from = base.position();
             let mut events = Vec::new();
             // `hitByShulkerBullet` draws its crowding check from the level's random.
-            let mut level_random = self.common.world.random.clone();
+            let mut level_random = lp.common.lv.world.random.get().clone();
             {
-                let world = self.mob_world_base(&others);
+                let mob_at = crate::game::server_side::ServerAtRef {
+                    g: &*self,
+                    lp: &*lp,
+                };
+                let world = mob_at.mob_world_base(&others);
                 if shulker {
                     sunrise_sim::mobs::shulker::run_pending_teleports(
                         &mut mob,
+                        &mut base,
+                        &mut synced,
                         &world,
                         &mut level_random,
                         &mut events,
@@ -103,19 +156,23 @@ impl ServerGame<'_> {
                 } else {
                     sunrise_sim::mobs::enderman::run_pending_teleports(
                         &mut mob,
+                        &mut base,
+                        synced.read(),
                         &world,
                         &mut events,
                     );
                 }
             }
-            self.common.world.random = level_random;
-            let to = mob.core.position;
-            self.common.entities.mobs.push(mob);
-            let last = self.common.entities.mobs.len() - 1;
-            self.common.entities.mobs.swap(i, last);
+            *lp.common.lv.world.random.get_mut() = level_random;
+            let to = base.position();
+            lp.common.lv.bodies.mobs.insert(key, mob);
+            self.commit_base(lp, key, &base);
+            if shulker {
+                self.with_mob_synced(lp, key, |w| *w = synced);
+            }
             // The hurt's teleport (`teleportTo`) is one position update, told at once.
-            self.entity_section_moved(id, Some([from.x, from.y, from.z]), [to.x, to.y, to.z]);
-            self.handle_mob_events(events)?;
+            self.entity_section_moved(lp, id, Some(from.components()), to.components());
+            self.handle_mob_events(lp, events)?;
         }
         Ok(())
     }
@@ -123,6 +180,7 @@ impl ServerGame<'_> {
     /// BLOCK_PLACE with the enderman and the placed state, then clear.
     pub fn enderman_place_block(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         mob: u32,
         pos: [i32; 3],
         carried: BlockStateId,
@@ -130,13 +188,7 @@ impl ServerGame<'_> {
     ) -> Result<()> {
         // Runtime ids identify the actual mob in this level. An obsolete attempt
         // must not clear another mob's hand or a subsequently changed stack.
-        if !self.common.entities.mobs.iter().any(|m| {
-            m.core.id == mob
-                && m.alive()
-                && !m.removed
-                && m.species() == Species::Enderman
-                && m.extra.carried == Some(carried)
-        }) {
+        if carrying_enderman(self, lp, mob, carried, true).is_none() {
             return Ok(());
         }
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
@@ -148,13 +200,13 @@ impl ServerGame<'_> {
                 f64::from(pos[2] + 1),
             ),
         );
-        let entity_in_cube = self.non_mob_entity_meets(area);
+        let entity_in_cube = self.non_mob_entity_meets(lp, area);
         struct Candidate {
             state: BlockStateId,
             target: BlockStateId,
             below: BlockStateId,
         }
-        let candidate = self.with_level(|b, level, ticks| {
+        let candidate = self.with_level(lp, |b, level, ticks| {
             let target = level.block_state(at);
             let below = level.block_state(at.offset(0, -1, 0));
             // Must run even when eligibility fails: updateShape can schedule
@@ -178,121 +230,99 @@ impl ServerGame<'_> {
             })
         });
         let Some(candidate) = candidate else {
-            return self.server_process_level_events();
+            return self.server_process_level_events(lp);
         };
         // Keep the fork's entity_place veto, with the normalized state. A cancel
         // leaves the original carried block intact, even when it normalized to AIR.
-        if self.place_canceled(mob, at, candidate.state, candidate.below, None) {
-            return self.server_process_level_events();
+        if self.place_canceled(lp, mob, at, candidate.state, candidate.below, None) {
+            return self.server_process_level_events(lp);
         }
         // A listener can change the candidate's blocks or the mob. Refuse that
         // stale attempt instead of overwriting its writes or normalizing twice.
-        let kind = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| {
-                m.core.id == mob
-                    && m.alive()
-                    && !m.removed
-                    && m.species() == Species::Enderman
-                    && m.extra.carried == Some(carried)
-            })
+        let kind = carrying_enderman(self, lp, mob, carried, true)
+            .and_then(|key| lp.common.lv.bodies.mobs.get(key))
             .map(|m| m.kind.id.clone());
         let Some(kind) = kind else {
-            return self.server_process_level_events();
+            return self.server_process_level_events(lp);
         };
-        if self.common.world.block(pos[0], pos[1], pos[2]) != candidate.target
-            || self.common.world.block(pos[0], pos[1] - 1, pos[2]) != candidate.below
+        if lp.common.lv.world.block(pos[0], pos[1], pos[2]) != candidate.target
+            || lp.common.lv.world.block(pos[0], pos[1] - 1, pos[2]) != candidate.below
         {
-            return self.server_process_level_events();
+            return self.server_process_level_events(lp);
         }
         let facts = self.common.res.facts();
         let from = facts.get(candidate.target).name.clone();
         let to = facts.get(candidate.state).name.clone();
         // AIR is a legitimate normalized state. setBlock may report no
         // change for it; the eligible operation still empties the hand.
-        let changed = self.with_level(|b, level, ticks| {
+        let changed = self.with_level(lp, |b, level, ticks| {
             b.set_block(level, ticks, at, candidate.state, flags::UPDATE_ALL)
         });
         self.post_block_game_event(
+            lp,
             "minecraft:block_place",
             pos,
             Some(sunrise_sim::mobs::Who::Mob(mob)),
             Some(candidate.state),
         );
-        if let Some(m) = self.common.entities.mobs.iter_mut().find(|m| {
-            m.core.id == mob
-                && !m.removed
-                && m.species() == Species::Enderman
-                && m.extra.carried == Some(carried)
-        }) {
-            m.extra.carried = None;
+        if let Some(key) = carrying_enderman(self, lp, mob, carried, false) {
+            self.with_mob_synced(lp, key, |w| {
+                if let Some(species) = w.species_mut() {
+                    species.set_carried(None);
+                }
+            });
         }
-        self.server_process_level_events()?;
+        self.server_process_level_events(lp)?;
         if changed {
-            self.native_entity_change_block(mob, &kind, pos, &from, &to);
+            self.native_entity_change_block(lp, mob, &kind, pos, &from, &to);
         }
         Ok(())
     }
     /// The rest of `Level.getEntities(enderman, box)` past the mobs the goal
     /// saw: whether a player who is not a spectator (`NO_SPECTATORS`) or any
     /// other entity has a box meeting `area`.
-    fn non_mob_entity_meets(&self, area: Aabb) -> bool {
-        use super::entity::{Entity as _, EntityLists, entity_lists_of, for_each_entity};
+    fn non_mob_entity_meets(&self, lp: &crate::game::server_side::ServerTurn, area: Aabb) -> bool {
         let boxed = |(lo, hi): ([f64; 3], [f64; 3])| {
             Aabb::new(
                 Vec3::new(lo[0], lo[1], lo[2]),
                 Vec3::new(hi[0], hi[1], hi[2]),
             )
         };
-        let spectator = self.common.spectator();
-        let player = self.common.player.as_ref().filter(|_| !spectator).map(|p| {
-            point_box(
-                [p.position.x, p.position.y, p.position.z],
-                f64::from(p.dimensions.width),
-                f64::from(p.dimensions.height),
-            )
-        });
-        let lists = EntityLists {
-            mobs: &[],
-            ..entity_lists_of!(self)
-        };
+        let spectator = self.common.spectator(&lp.common);
+        let player = lp
+            .common
+            .pl
+            .player
+            .as_ref()
+            .filter(|_| !spectator)
+            .map(|p| {
+                point_box(
+                    [p.position.x, p.position.y, p.position.z],
+                    f64::from(p.dimensions.width),
+                    f64::from(p.dimensions.height),
+                )
+            });
+        let lv = &lp.common.lv;
         let mut met = false;
-        for_each_entity!(lists, e => {
-            met |= !e.is_removed() && e.bounds().intersects(area);
-        });
-        met || player
+        lv.store
+            .visit(area, QueryRoute::Untyped { except: None }, |hit| {
+                if let QueryHit::Occupant(o) = hit
+                    && o.entity_key()
+                        .is_some_and(|key| lv.bodies.mobs.contains(key))
+                {
+                    return QueryControl::Continue;
+                }
+                met = true;
+                QueryControl::Stop
+            });
+        if met {
+            return true;
+        }
+        let mut guest_boxes = Vec::new();
+        self.lan_block_trigger_boxes_into(lp, &mut guest_boxes);
+        player
             .into_iter()
-            .chain(self.lan_block_trigger_boxes().into_iter().map(boxed))
-            .chain(
-                self.common
-                    .entities
-                    .item_frames
-                    .iter()
-                    .map(|f| boxed(f.bounds())),
-            )
-            .chain(
-                self.common
-                    .entities
-                    .paintings
-                    .iter()
-                    .map(|p| boxed(p.bounds())),
-            )
-            .chain(
-                self.common
-                    .entities
-                    .crystals
-                    .iter()
-                    .map(sunrise_gameplay_common::game::dragon_common::Crystal::bounds),
-            )
-            .chain(
-                self.common
-                    .hook
-                    .iter()
-                    .map(sunrise_gameplay_common::game::fishing_common::Hook::bounds),
-            )
+            .chain(guest_boxes.into_iter().map(boxed))
             .any(|b| b.intersects(area))
     }
 }

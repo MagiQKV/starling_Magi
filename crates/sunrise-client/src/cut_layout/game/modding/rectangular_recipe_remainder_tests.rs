@@ -68,49 +68,52 @@ fn rectangular_recipe_for_preserves_two_custom_remainder_cells() {
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let recipes = sunrise_sim::crafting::Recipes::from_sources(
-                &game.options.resources,
-                game.items(),
-                &sunrise_world::loot::PackOverlay::NONE,
-                vec![(
-                    "rectangular:vertical".into(),
-                    serde_json::json!({"type":"rectangular:vertical"}),
-                )],
-                game.res.core.item_data.context(),
-            )
-            .unwrap();
-            let scratch = tempfile::tempdir().unwrap();
-            game.server.world_root = scratch.path().to_path_buf();
-            game.reload_datapacks(false, &[]).unwrap();
-            game.server.world_tables.0.as_mut().unwrap().recipes = recipes;
-            let stack =
-                |name, count| ItemStack::new(mod_api::__private::item_key(name).unwrap(), count);
-            let input = mod_api::RecipeInput::Crafting {
-                width: 1,
-                height: 2,
-                slots: vec![
-                    stack("minecraft:milk_bucket", 1),
-                    stack("minecraft:stick", 1),
-                ],
-            };
-            let level = game.level(game.dim.id()).unwrap();
-            let recipe = level
-                .recipe_for(
-                    game,
-                    &mod_api::Identifier::parse("minecraft:crafting").unwrap(),
-                    &input,
+            game.with_turn(|game, lp| {
+                let recipes = sunrise_sim::crafting::Recipes::from_sources(
+                    &game.options.resources,
+                    game.items(),
+                    &sunrise_world::loot::PackOverlay::NONE,
+                    vec![(
+                        "rectangular:vertical".into(),
+                        serde_json::json!({"type":"rectangular:vertical"}),
+                    )],
+                    game.res.core.item_data.context(),
                 )
-                .unwrap()
                 .unwrap();
-            assert_eq!(recipe.recipe.to_string(), "rectangular:vertical");
-            assert_eq!(Some(recipe.output), stack("minecraft:diamond", 1));
-            assert_eq!(
-                recipe.remainders,
-                vec![
-                    stack("minecraft:glass_bottle", 2),
-                    stack("minecraft:paper", 3)
-                ]
-            );
+                let scratch = tempfile::tempdir().unwrap();
+                game.server.session.install_fixture_root(scratch.path());
+                game.reload_datapacks(lp, false, &[]).unwrap();
+                game.server.world_tables.0.as_mut().unwrap().recipes = recipes;
+                let stack = |name, count| {
+                    ItemStack::new(mod_api::__private::item_key(name).unwrap(), count)
+                };
+                let input = mod_api::RecipeInput::Crafting {
+                    width: 1,
+                    height: 2,
+                    slots: vec![
+                        stack("minecraft:milk_bucket", 1),
+                        stack("minecraft:stick", 1),
+                    ],
+                };
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let recipe = level
+                    .recipe_for(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        &mod_api::Identifier::parse("minecraft:crafting").unwrap(),
+                        &input,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(recipe.recipe.to_string(), "rectangular:vertical");
+                assert_eq!(Some(recipe.output), stack("minecraft:diamond", 1));
+                assert_eq!(
+                    recipe.remainders,
+                    vec![
+                        stack("minecraft:glass_bottle", 2),
+                        stack("minecraft:paper", 3)
+                    ]
+                );
+            });
         });
     });
 }

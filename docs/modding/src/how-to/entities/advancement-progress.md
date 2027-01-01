@@ -99,7 +99,8 @@ Implement `CriterionTest::test(&mut self, criterion: &dyn CriterionContext)` on 
 It can borrow the triggering event's data and is not retained by the game.
 
 Read mod-specific fields through `criterion.conditions()`, a borrowed `mod_api::serde_json::Value`.
-Use `criterion.item("pipe", &stack)?` to test an item field using the target player's level and tags.
+Use `criterion.item("pipe", &stack)?` to test an item field using the target player's level and tags,
+and `criterion.entity_type("type", kind)?` to test an entity type field (an id, a list of ids, or a `#tag`; a missing key passes and a malformed value refuses).
 A missing `conditions` value is null. The engine tests `player` after the mod predicate passes and
 awards matches through the normal advancement path.
 

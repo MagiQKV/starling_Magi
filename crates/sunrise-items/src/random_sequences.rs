@@ -10,7 +10,7 @@ pub struct RandomSequences {
     salt: i32,
     include_world_seed: bool,
     include_sequence_id: bool,
-    sequences: BTreeMap<String, XoroshiroRandom>,
+    sequences: BTreeMap<String, XoroshiroRandom>, // ORDER: RandomSequences.sequences
     /// `SavedData.dirty`: a draw marks it (`DirtyMarkingRandomSource`), the save clears
     /// it (`SavedDataStorage.collectDirtyTagsToSave`); `clear`, `setSeedDefaults` and
     /// `reset` leave it alone.
@@ -19,7 +19,7 @@ pub struct RandomSequences {
     /// (a draw always moves a xoroshiro stream), the moment vanilla's wrapper marks the data.
     watched: Option<(String, XoroshiroRandom)>,
     /// Sequences out on `lend`, as they left: still the world's, so the save keeps them.
-    lent: BTreeMap<String, XoroshiroRandom>,
+    lent: BTreeMap<String, XoroshiroRandom>, // LOOKUP
 }
 impl Default for RandomSequences {
     fn default() -> Self {
@@ -107,7 +107,9 @@ impl RandomSequences {
     /// `RandomSequences.CODEC` (`random_sequences.dat`'s data).
     pub fn to_nbt(&self) -> sunrise_core::nbt::Tag {
         use sunrise_core::nbt::Tag;
+        // ORDER: RandomSequences.sequences
         let mut all: BTreeMap<&str, &XoroshiroRandom> =
+            // ORDER-FREE: collected into a BTreeMap, which sorts the keys
             self.lent.iter().map(|(id, r)| (id.as_str(), r)).collect();
         all.extend(self.sequences.iter().map(|(id, r)| (id.as_str(), r)));
         let sequences = all

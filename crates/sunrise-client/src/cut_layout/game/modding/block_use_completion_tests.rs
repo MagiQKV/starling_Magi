@@ -11,6 +11,21 @@ use sunrise_gameplay::game::server_side::advancements::block_use_recording::{
     Recording, SEEN, counts,
 };
 
+fn guest_common<'a>(
+    game: &'a mut sunrise_gameplay::game::ServerGame<'_>,
+) -> &'a mut sunrise_gameplay_common::game::CommonPlayer {
+    let key = game
+        .server
+        .lan
+        .as_ref()
+        .unwrap()
+        .hub
+        .guest(12)
+        .unwrap()
+        .player;
+    &mut game.server.players.get_mut(key).unwrap().common
+}
+
 #[test]
 #[ignore = "daily"]
 fn consuming_cancellation_has_one_outer_on_local_and_packet_routes() {
@@ -58,185 +73,173 @@ fn consuming_cancellation_has_one_outer_on_local_and_packet_routes() {
         Box::new(Listener(mode.clone())),
     )]));
     sunrise_gameplay::game::native_guest_turn_tests::with_guests(|g| {
-        g.build_registries();
-        g.world.chunks.insert(
-            (0, 0),
-            Arc::new({
-                let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-                chunk.lit = true; // a FULL read of a hand-made column finds it ready
-                chunk
-            }),
-        );
-        let state = g
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:oak_trapdoor")
-            .unwrap();
-        let hit = Hit {
-            pos: [3, 64, 4],
-            face: [0, 1, 0],
-            point: [3.5, 65.0, 4.5],
-            inside: false,
-        };
-        for packet in [false, true] {
-            for (answer, expected) in [
-                (0, [1, 0, 1]),
-                (1, [1, 0, 1]),
-                (2, [0, 0, 0]),
-                (3, [0, 0, 1]),
-                (4, [0, 1, 1]),
-                (5, [0, 0, 0]),
-                (6, [0, 0, 1]),
-                (7, [0, 0, 1]),
-            ] {
-                mode.store(answer, Ordering::SeqCst);
-                g.world.set(3, 64, 4, state).unwrap();
-                g.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(12, |guest| {
-                        guest.inventory[0] =
-                            (answer == 4).then(|| ItemStack::new("minecraft:stone", 2));
-                        guest.offhand = None;
-                    })
-                    .unwrap();
-                SEEN.with_borrow_mut(Vec::clear);
-                if packet {
-                    let gi = g
-                        .server
-                        .lan
-                        .as_ref()
-                        .unwrap()
-                        .hub
-                        .guests
-                        .iter()
-                        .position(|guest| guest.conn == 12)
-                        .unwrap();
-                    assert!(g.guest_use_item_on(12, gi, hit, Hand::Main, None).is_ok());
-                } else {
-                    g.as_guest(12, |g| {
-                        g.server.forced_hit = Some(hit);
-                        g.use_hand(Some(&hit)).unwrap();
-                        g.server.forced_hit = None;
-                    })
-                    .unwrap();
-                }
-                assert_eq!(counts(), expected, "packet={packet}, mode={answer}");
-            }
-        }
-        // Item-internal triggers and the game-mode item trigger both run.
-        mode.store(0, Ordering::SeqCst);
-        for (block, item) in [
-            ("minecraft:copper_block", "minecraft:honeycomb"),
-            ("minecraft:cave_vines", "minecraft:shears"),
-        ] {
-            let initial = g.pack.assets.registry.default_state(block).unwrap();
-            for packet in [false, true] {
-                g.world.set(3, 64, 4, initial).unwrap();
-                g.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(12, |guest| {
-                        guest.inventory[0] = Some(ItemStack::new(item, 1));
-                    })
-                    .unwrap();
-                SEEN.with_borrow_mut(Vec::clear);
-                if packet {
-                    let gi = g
-                        .server
-                        .lan
-                        .as_ref()
-                        .unwrap()
-                        .hub
-                        .guests
-                        .iter()
-                        .position(|guest| guest.conn == 12)
-                        .unwrap();
-                    assert!(g.guest_use_item_on(12, gi, hit, Hand::Main, None).is_ok());
-                } else {
-                    g.as_guest(12, |g| {
-                        g.server.forced_hit = Some(hit);
-                        g.use_hand(Some(&hit)).unwrap();
-                        g.server.forced_hit = None;
-                    })
-                    .unwrap();
-                }
-                assert_ne!(
-                    g.world.block(3, 64, 4),
-                    initial,
-                    "packet={packet}, item={item}"
-                );
-                assert_eq!(counts(), [0, 2, 1], "packet={packet}, item={item}");
-            }
-        }
-        // Filling a cauldron replaces the hand but preserves the original water bucket.
-        mode.store(0, Ordering::SeqCst);
-        let cauldron = g
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:cauldron")
-            .unwrap();
-        for packet in [false, true] {
-            for original_item in ["minecraft:water_bucket", "minecraft:bucket"] {
-                if original_item == "minecraft:water_bucket" {
-                    g.world.set(3, 64, 4, cauldron).unwrap();
-                }
-                g.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(12, |guest| {
-                        guest.inventory[0] = Some(ItemStack::new(original_item, 1));
-                    })
-                    .unwrap();
-                SEEN.with_borrow_mut(Vec::clear);
-                if packet {
-                    let gi = g
-                        .server
-                        .lan
-                        .as_ref()
-                        .unwrap()
-                        .hub
-                        .guests
-                        .iter()
-                        .position(|guest| guest.conn == 12)
-                        .unwrap();
-                    assert!(g.guest_use_item_on(12, gi, hit, Hand::Main, None).is_ok());
-                } else {
-                    g.as_guest(12, |g| {
-                        g.server.forced_hit = Some(hit);
-                        g.use_hand(Some(&hit)).unwrap();
-                        g.server.forced_hit = None;
-                    })
-                    .unwrap();
-                }
-                g.as_guest(12, |g| {
-                    let final_item = if original_item == "minecraft:bucket" {
-                        "minecraft:water_bucket"
-                    } else {
-                        "minecraft:bucket"
-                    };
-                    assert_eq!(g.held(), Some(&ItemStack::new(final_item, 1)));
-                })
+        g.with_turn(|g, lp| {
+            g.build_registries();
+            lp.common.lv.world.chunks.insert(
+                (0, 0),
+                Arc::new({
+                    let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                    chunk.lit = true; // a FULL read of a hand-made column finds it ready
+                    chunk
+                }),
+            );
+            let state = g
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:oak_trapdoor")
                 .unwrap();
-                assert_eq!(counts()[2], 1);
-                SEEN.with_borrow(|seen| {
-                    let stack = &seen
-                        .iter()
-                        .find(|(name, _)| name == "minecraft:any_block_use")
-                        .unwrap()
-                        .1;
-                    assert_eq!(stack.as_ref(), Some(&ItemStack::new(original_item, 1)));
-                });
+            let hit = Hit {
+                pos: [3, 64, 4],
+                face: [0, 1, 0],
+                point: [3.5, 65.0, 4.5],
+                inside: false,
+            };
+            for packet in [false, true] {
+                for (answer, expected) in [
+                    (0, [1, 0, 1]),
+                    (1, [1, 0, 1]),
+                    (2, [0, 0, 0]),
+                    (3, [0, 0, 1]),
+                    (4, [0, 1, 1]),
+                    (5, [0, 0, 0]),
+                    (6, [0, 0, 1]),
+                    (7, [0, 0, 1]),
+                ] {
+                    mode.store(answer, Ordering::SeqCst);
+                    lp.common.lv.world.set(3, 64, 4, state).unwrap();
+                    let player = guest_common(g);
+                    player.inventory[0] =
+                        (answer == 4).then(|| ItemStack::new("minecraft:stone", 2));
+                    player.offhand = None;
+                    SEEN.with_borrow_mut(Vec::clear);
+                    if packet {
+                        let gi = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .unwrap()
+                            .hub
+                            .guests
+                            .iter()
+                            .position(|guest| guest.conn == 12)
+                            .unwrap();
+                        assert!(
+                            g.guest_use_item_on(lp, 12, gi, hit, Hand::Main, None)
+                                .is_ok()
+                        );
+                    } else {
+                        g.as_player(lp, 12, |g, lp| {
+                            g.server.forced_hit = Some(hit);
+                            g.use_hand(lp, Some(&hit)).unwrap();
+                            g.server.forced_hit = None;
+                        })
+                        .unwrap();
+                    }
+                    assert_eq!(counts(), expected, "packet={packet}, mode={answer}");
+                }
             }
-        }
+            // Item-internal triggers and the game-mode item trigger both run.
+            mode.store(0, Ordering::SeqCst);
+            for (block, item) in [
+                ("minecraft:copper_block", "minecraft:honeycomb"),
+                ("minecraft:cave_vines", "minecraft:shears"),
+            ] {
+                let initial = g.pack.assets.registry.default_state(block).unwrap();
+                for packet in [false, true] {
+                    lp.common.lv.world.set(3, 64, 4, initial).unwrap();
+                    guest_common(g).inventory[0] = Some(ItemStack::new(item, 1));
+                    SEEN.with_borrow_mut(Vec::clear);
+                    if packet {
+                        let gi = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .unwrap()
+                            .hub
+                            .guests
+                            .iter()
+                            .position(|guest| guest.conn == 12)
+                            .unwrap();
+                        assert!(
+                            g.guest_use_item_on(lp, 12, gi, hit, Hand::Main, None)
+                                .is_ok()
+                        );
+                    } else {
+                        g.as_player(lp, 12, |g, lp| {
+                            g.server.forced_hit = Some(hit);
+                            g.use_hand(lp, Some(&hit)).unwrap();
+                            g.server.forced_hit = None;
+                        })
+                        .unwrap();
+                    }
+                    assert_ne!(
+                        lp.common.lv.world.block(3, 64, 4),
+                        initial,
+                        "packet={packet}, item={item}"
+                    );
+                    assert_eq!(counts(), [0, 2, 1], "packet={packet}, item={item}");
+                }
+            }
+            // Filling a cauldron replaces the hand but preserves the original water bucket.
+            mode.store(0, Ordering::SeqCst);
+            let cauldron = g
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:cauldron")
+                .unwrap();
+            for packet in [false, true] {
+                for original_item in ["minecraft:water_bucket", "minecraft:bucket"] {
+                    if original_item == "minecraft:water_bucket" {
+                        lp.common.lv.world.set(3, 64, 4, cauldron).unwrap();
+                    }
+                    guest_common(g).inventory[0] = Some(ItemStack::new(original_item, 1));
+                    SEEN.with_borrow_mut(Vec::clear);
+                    if packet {
+                        let gi = g
+                            .server
+                            .lan
+                            .as_ref()
+                            .unwrap()
+                            .hub
+                            .guests
+                            .iter()
+                            .position(|guest| guest.conn == 12)
+                            .unwrap();
+                        assert!(
+                            g.guest_use_item_on(lp, 12, gi, hit, Hand::Main, None)
+                                .is_ok()
+                        );
+                    } else {
+                        g.as_player(lp, 12, |g, lp| {
+                            g.server.forced_hit = Some(hit);
+                            g.use_hand(lp, Some(&hit)).unwrap();
+                            g.server.forced_hit = None;
+                        })
+                        .unwrap();
+                    }
+                    g.as_player(lp, 12, |g, lp| {
+                        let final_item = if original_item == "minecraft:bucket" {
+                            "minecraft:water_bucket"
+                        } else {
+                            "minecraft:bucket"
+                        };
+                        assert_eq!(g.held(&lp.common), Some(&ItemStack::new(final_item, 1)));
+                    })
+                    .unwrap();
+                    assert_eq!(counts()[2], 1);
+                    SEEN.with_borrow(|seen| {
+                        let stack = &seen
+                            .iter()
+                            .find(|(name, _)| name == "minecraft:any_block_use")
+                            .unwrap()
+                            .1;
+                        assert_eq!(stack.as_ref(), Some(&ItemStack::new(original_item, 1)));
+                    });
+                }
+            }
+        })
     });
 }
 
@@ -247,43 +250,138 @@ fn consuming_cancellation_has_one_outer_on_local_and_packet_routes() {
 fn resource_gated_block_use_order_and_stacks_on_server_and_guest() {
     let _recording = Recording::start();
     sunrise_gameplay::game::native_guest_turn_tests::with_guests(|g| {
-        sunrise_gameplay::game::native_guest_turn_tests::place_host(g);
-        g.world.chunks.insert(
-            (0, 0),
-            Arc::new({
-                let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-                chunk.lit = true; // a FULL read of a hand-made column finds it ready
-                chunk
-            }),
-        );
-        let anchor = g
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:respawn_anchor")
-            .unwrap();
-        let hit = Hit {
-            pos: [3, 64, 4],
-            face: [0, 1, 0],
-            point: [3.5, 65.0, 4.5],
-            inside: false,
-        };
-        for packet in [false, true] {
-            g.world.set(3, 64, 4, anchor).unwrap();
-            let before = ItemStack::new("minecraft:glowstone", 5);
-            let after = ItemStack::new("minecraft:glowstone", 4);
-            SEEN.with_borrow_mut(Vec::clear);
-            if packet {
-                g.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(12, |guest| {
-                        guest.inventory[guest.selected] = Some(before.clone());
-                        guest.offhand = None;
-                    })
-                    .unwrap();
+        g.with_turn(|g, lp| {
+            sunrise_gameplay::game::native_guest_turn_tests::place_host(g, lp);
+            lp.common.lv.world.chunks.insert(
+                (0, 0),
+                Arc::new({
+                    let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                    chunk.lit = true; // a FULL read of a hand-made column finds it ready
+                    chunk
+                }),
+            );
+            let anchor = g
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:respawn_anchor")
+                .unwrap();
+            let hit = Hit {
+                pos: [3, 64, 4],
+                face: [0, 1, 0],
+                point: [3.5, 65.0, 4.5],
+                inside: false,
+            };
+            for packet in [false, true] {
+                lp.common.lv.world.set(3, 64, 4, anchor).unwrap();
+                let before = ItemStack::new("minecraft:glowstone", 5);
+                let after = ItemStack::new("minecraft:glowstone", 4);
+                SEEN.with_borrow_mut(Vec::clear);
+                if packet {
+                    let player = guest_common(g);
+                    player.inventory[player.selected] = Some(before.clone());
+                    player.offhand = None;
+                    let gi = g
+                        .server
+                        .lan
+                        .as_ref()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .iter()
+                        .position(|guest| guest.conn == 12)
+                        .unwrap();
+                    assert!(matches!(
+                        g.guest_use_item_on(lp, 12, gi, hit, Hand::Main, None),
+                        Ok(true)
+                    ));
+                    g.as_player(lp, 12, |g, lp| assert_eq!(g.held(&lp.common), Some(&after)))
+                        .unwrap();
+                } else {
+                    // Exercise the local server's outer use_target_then_item route,
+                    // not another call through guest_use_item_on.
+                    g.set_mode_id(lp, 0);
+                    lp.common.pl.inventory[lp.common.pl.selected] = Some(before.clone());
+                    lp.common.pl.offhand = None;
+                    g.server.forced_hit = Some(hit);
+                    assert_eq!(g.use_item_as_player(lp).unwrap(), Some(Hand::Main));
+                    g.server.forced_hit = None;
+                    assert_eq!(g.held(&lp.common), Some(&after));
+                }
+                SEEN.with_borrow(|seen| {
+                    assert_eq!(
+                        seen,
+                        &[
+                            ("minecraft:item_used_on_block".to_owned(), Some(before)),
+                            ("minecraft:any_block_use".to_owned(), Some(after)),
+                        ],
+                        "packet={packet}"
+                    );
+                });
+                let state = lp.common.lv.world.block(3, 64, 4);
+                assert_eq!(
+                    g.pack.assets.registry.state(state).unwrap().properties["charges"],
+                    "1",
+                    "packet={packet}"
+                );
+            }
+        })
+    });
+}
+
+/// MapItem.useOn toggles the marker once; the shared pre-block snapshot must
+/// not cause a second ITEM_USED_ON_BLOCK emission in the enclosing use path.
+#[test]
+#[ignore = "daily"]
+fn resource_gated_map_on_banner_fires_once_and_toggles_the_real_marker() {
+    let _recording = Recording::start();
+    sunrise_gameplay::game::native_guest_turn_tests::with_guests(|g| {
+        g.with_turn(|g, lp| {
+            lp.common.lv.world.chunks.insert(
+                (0, 0),
+                Arc::new({
+                    let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                    chunk.lit = true; // a FULL read of a hand-made column finds it ready
+                    chunk
+                }),
+            );
+            let banner = g
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:red_banner")
+                .unwrap();
+            lp.common.lv.world.set(3, 64, 4, banner).unwrap();
+            lp.common.lv.world.block_entities.insert(
+                (3, 64, 4),
+                sunrise_level::containers::BlockEntity::Banner(sunrise_level::containers::Banner {
+                    layers: Vec::new(),
+                    name: None,
+                    components: Default::default(),
+                }),
+            );
+            g.maps.data.insert(
+                42,
+                sunrise_gameplay_common::game::maps::MapData::fresh(
+                    0.0,
+                    0.0,
+                    0,
+                    "minecraft:overworld",
+                ),
+            );
+            let mut stack = ItemStack::new("minecraft:filled_map", 1);
+            stack.data_mut().map_id = Some(42);
+            let player = guest_common(g);
+            player.inventory[player.selected] = Some(stack.clone());
+            player.offhand = None;
+            let hit = Hit {
+                pos: [3, 64, 4],
+                face: [0, 1, 0],
+                point: [3.5, 65.0, 4.5],
+                inside: false,
+            };
+            for marked in [true, false] {
+                SEEN.with_borrow_mut(Vec::clear);
                 let gi = g
                     .server
                     .lan
@@ -295,133 +393,33 @@ fn resource_gated_block_use_order_and_stacks_on_server_and_guest() {
                     .position(|guest| guest.conn == 12)
                     .unwrap();
                 assert!(matches!(
-                    g.guest_use_item_on(12, gi, hit, Hand::Main, None),
+                    g.guest_use_item_on(lp, 12, gi, hit, Hand::Main, None),
                     Ok(true)
                 ));
-                g.as_guest(12, |g| assert_eq!(g.held(), Some(&after)))
+                SEEN.with_borrow(|seen| {
+                    assert_eq!(
+                        seen,
+                        &[
+                            (
+                                "minecraft:item_used_on_block".to_owned(),
+                                Some(stack.clone())
+                            ),
+                            ("minecraft:any_block_use".to_owned(), Some(stack.clone())),
+                        ]
+                    );
+                });
+                let map = &g.maps.data[&42];
+                if marked {
+                    assert_eq!(map.banners.len(), 1);
+                    assert_eq!(map.banners[0].pos, hit.pos);
+                    assert_eq!(map.banners[0].color, "red");
+                } else {
+                    assert!(map.banners.is_empty());
+                }
+                g.as_player(lp, 12, |g, lp| assert_eq!(g.held(&lp.common), Some(&stack)))
                     .unwrap();
-            } else {
-                // Exercise the local server's outer use_target_then_item route,
-                // not another call through guest_use_item_on.
-                g.set_mode_id(0);
-                g.common.inventory[g.common.selected] = Some(before.clone());
-                g.offhand = None;
-                g.server.forced_hit = Some(hit);
-                assert_eq!(g.use_item_as_player().unwrap(), Some(Hand::Main));
-                g.server.forced_hit = None;
-                assert_eq!(g.held(), Some(&after));
             }
-            SEEN.with_borrow(|seen| {
-                assert_eq!(
-                    seen,
-                    &[
-                        ("minecraft:item_used_on_block".to_owned(), Some(before)),
-                        ("minecraft:any_block_use".to_owned(), Some(after)),
-                    ],
-                    "packet={packet}"
-                );
-            });
-            let state = g.world.block(3, 64, 4);
-            assert_eq!(
-                g.pack.assets.registry.state(state).unwrap().properties["charges"],
-                "1",
-                "packet={packet}"
-            );
-        }
-    });
-}
-
-/// MapItem.useOn toggles the marker once; the shared pre-block snapshot must
-/// not cause a second ITEM_USED_ON_BLOCK emission in the enclosing use path.
-#[test]
-#[ignore = "daily"]
-fn resource_gated_map_on_banner_fires_once_and_toggles_the_real_marker() {
-    let _recording = Recording::start();
-    sunrise_gameplay::game::native_guest_turn_tests::with_guests(|g| {
-        g.world.chunks.insert(
-            (0, 0),
-            Arc::new({
-                let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-                chunk.lit = true; // a FULL read of a hand-made column finds it ready
-                chunk
-            }),
-        );
-        let banner = g
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:red_banner")
-            .unwrap();
-        g.world.set(3, 64, 4, banner).unwrap();
-        g.world.block_entities.insert(
-            (3, 64, 4),
-            sunrise_level::containers::BlockEntity::Banner(sunrise_level::containers::Banner {
-                layers: Vec::new(),
-                name: None,
-                components: Default::default(),
-            }),
-        );
-        g.maps.data.insert(
-            42,
-            sunrise_gameplay_common::game::maps::MapData::fresh(0.0, 0.0, 0, "minecraft:overworld"),
-        );
-        let mut stack = ItemStack::new("minecraft:filled_map", 1);
-        stack.data_mut().map_id = Some(42);
-        g.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .update_guest(12, |guest| {
-                guest.inventory[guest.selected] = Some(stack.clone());
-                guest.offhand = None;
-            })
-            .unwrap();
-        let hit = Hit {
-            pos: [3, 64, 4],
-            face: [0, 1, 0],
-            point: [3.5, 65.0, 4.5],
-            inside: false,
-        };
-        for marked in [true, false] {
-            SEEN.with_borrow_mut(Vec::clear);
-            let gi = g
-                .server
-                .lan
-                .as_ref()
-                .unwrap()
-                .hub
-                .guests
-                .iter()
-                .position(|guest| guest.conn == 12)
-                .unwrap();
-            assert!(matches!(
-                g.guest_use_item_on(12, gi, hit, Hand::Main, None),
-                Ok(true)
-            ));
-            SEEN.with_borrow(|seen| {
-                assert_eq!(
-                    seen,
-                    &[
-                        (
-                            "minecraft:item_used_on_block".to_owned(),
-                            Some(stack.clone())
-                        ),
-                        ("minecraft:any_block_use".to_owned(), Some(stack.clone())),
-                    ]
-                );
-            });
-            let map = &g.maps.data[&42];
-            if marked {
-                assert_eq!(map.banners.len(), 1);
-                assert_eq!(map.banners[0].pos, hit.pos);
-                assert_eq!(map.banners[0].color, "red");
-            } else {
-                assert!(map.banners.is_empty());
-            }
-            g.as_guest(12, |g| assert_eq!(g.held(), Some(&stack)))
-                .unwrap();
-        }
+        })
     });
 }
 
@@ -439,25 +437,29 @@ fn any_block_use_stacks() -> Vec<ItemStack> {
 fn block_use_original_shrink_and_damage_values() {
     let _recording = Recording::start();
     sunrise_gameplay::game::native_guest_turn_tests::with_guests(|g| {
-        g.set_mode_id(0);
-        g.common.inventory[g.common.selected] = Some(ItemStack::new("minecraft:glowstone", 5));
-        g.with_block_use_original(Hand::Main, |g| {
-            g.consume_held();
-            g.finish_block_use([3, 64, 4], Hand::Main);
+        g.with_turn(|g, lp| {
+            g.set_mode_id(lp, 0);
+            lp.common.pl.inventory[lp.common.pl.selected] =
+                Some(ItemStack::new("minecraft:glowstone", 5));
+            g.with_block_use_original(lp, Hand::Main, |g, lp| {
+                g.consume_held(lp);
+                g.finish_block_use(lp, [3, 64, 4], Hand::Main);
+            });
+            assert_eq!(
+                any_block_use_stacks(),
+                [ItemStack::new("minecraft:glowstone", 4)]
+            );
+            SEEN.with_borrow_mut(Vec::clear);
+            lp.common.pl.inventory[lp.common.pl.selected] =
+                Some(ItemStack::new("minecraft:iron_shovel", 1));
+            g.with_block_use_original(lp, Hand::Main, |g, lp| {
+                g.damage_held(lp, 1);
+                g.finish_block_use(lp, [3, 64, 4], Hand::Main);
+            });
+            let mut expected = ItemStack::new("minecraft:iron_shovel", 1);
+            expected.damage = 1;
+            assert_eq!(any_block_use_stacks(), [expected]);
         });
-        assert_eq!(
-            any_block_use_stacks(),
-            [ItemStack::new("minecraft:glowstone", 4)]
-        );
-        SEEN.with_borrow_mut(Vec::clear);
-        g.common.inventory[g.common.selected] = Some(ItemStack::new("minecraft:iron_shovel", 1));
-        g.with_block_use_original(Hand::Main, |g| {
-            g.damage_held(1);
-            g.finish_block_use([3, 64, 4], Hand::Main);
-        });
-        let mut expected = ItemStack::new("minecraft:iron_shovel", 1);
-        expected.damage = 1;
-        assert_eq!(any_block_use_stacks(), [expected]);
     });
 }
 
@@ -481,7 +483,7 @@ fn block_use_listener_replacements_keep_original_on_both_routes() {
                         "minecraft:glowstone"
                     };
                     let player = host.player(event.click.player).unwrap();
-                    let living = host.living(player.entity()).unwrap();
+                    let living = host.living(player.body(host).unwrap().entity()).unwrap();
                     living
                         .set_hand_item(
                             host,
@@ -504,96 +506,94 @@ fn block_use_listener_replacements_keep_original_on_both_routes() {
         )]));
         let _recording = Recording::start();
         sunrise_gameplay::game::native_guest_turn_tests::with_guests(|g| {
-            g.build_registries();
-            g.world.chunks.insert(
-                (0, 0),
-                Arc::new({
-                    let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-                    chunk.lit = true; // a FULL read of a hand-made column finds it ready
-                    chunk
-                }),
-            );
-            let hit = Hit {
-                pos: [3, 64, 4],
-                face: [0, 1, 0],
-                point: [3.5, 65.0, 4.5],
-                inside: false,
-            };
-            for replacement in [0, 1, 4] {
-                mode.store(replacement, Ordering::SeqCst);
-                for packet in [false, true] {
-                    let anchor = g
-                        .pack
-                        .assets
-                        .registry
-                        .default_state("minecraft:respawn_anchor")
-                        .unwrap();
-                    g.world.set(3, 64, 4, anchor).unwrap();
-                    g.server
-                        .lan
-                        .as_mut()
-                        .unwrap()
-                        .hub
-                        .update_guest(12, |guest| {
-                            guest.inventory[guest.selected] =
-                                Some(ItemStack::new("minecraft:glowstone", 5));
-                            guest.offhand = None;
-                        })
-                        .unwrap();
-                    SEEN.with_borrow_mut(Vec::clear);
-                    if packet {
-                        let gi = g
-                            .server
-                            .lan
-                            .as_ref()
-                            .unwrap()
-                            .hub
-                            .guests
-                            .iter()
-                            .position(|guest| guest.conn == 12)
+            g.with_turn(|g, lp| {
+                g.build_registries();
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    Arc::new({
+                        let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                        chunk.lit = true; // a FULL read of a hand-made column finds it ready
+                        chunk
+                    }),
+                );
+                let hit = Hit {
+                    pos: [3, 64, 4],
+                    face: [0, 1, 0],
+                    point: [3.5, 65.0, 4.5],
+                    inside: false,
+                };
+                for replacement in [0, 1, 4] {
+                    mode.store(replacement, Ordering::SeqCst);
+                    for packet in [false, true] {
+                        let anchor = g
+                            .pack
+                            .assets
+                            .registry
+                            .default_state("minecraft:respawn_anchor")
                             .unwrap();
-                        assert!(g.guest_use_item_on(12, gi, hit, Hand::Main, None).is_ok());
-                    } else {
-                        g.as_guest(12, |g| {
-                            g.server.forced_hit = Some(hit);
-                            g.use_hand(Some(&hit)).unwrap();
-                            g.server.forced_hit = None;
+                        lp.common.lv.world.set(3, 64, 4, anchor).unwrap();
+                        let player = guest_common(g);
+                        player.inventory[player.selected] =
+                            Some(ItemStack::new("minecraft:glowstone", 5));
+                        player.offhand = None;
+                        SEEN.with_borrow_mut(Vec::clear);
+                        if packet {
+                            let gi = g
+                                .server
+                                .lan
+                                .as_ref()
+                                .unwrap()
+                                .hub
+                                .guests
+                                .iter()
+                                .position(|guest| guest.conn == 12)
+                                .unwrap();
+                            assert!(
+                                g.guest_use_item_on(lp, 12, gi, hit, Hand::Main, None)
+                                    .is_ok()
+                            );
+                        } else {
+                            g.as_player(lp, 12, |g, lp| {
+                                g.server.forced_hit = Some(hit);
+                                g.use_hand(lp, Some(&hit)).unwrap();
+                                g.server.forced_hit = None;
+                            })
+                            .unwrap();
+                        }
+                        g.as_player(lp, 12, |g, lp| {
+                            let expected_item = if replacement == 0 {
+                                "minecraft:diamond"
+                            } else {
+                                "minecraft:glowstone"
+                            };
+                            assert_eq!(
+                                g.held(&lp.common),
+                                Some(&ItemStack::new(
+                                    expected_item,
+                                    if replacement >= 4 { 18 } else { 19 }
+                                ))
+                            );
                         })
                         .unwrap();
-                    }
-                    g.as_guest(12, |g| {
-                        let expected_item = if replacement == 0 {
-                            "minecraft:diamond"
-                        } else {
-                            "minecraft:glowstone"
-                        };
                         assert_eq!(
-                            g.held(),
-                            Some(&ItemStack::new(
-                                expected_item,
-                                if replacement >= 4 { 18 } else { 19 }
-                            ))
+                            counts(),
+                            if replacement >= 4 {
+                                [0, 1, 1]
+                            } else {
+                                [0, 0, 1]
+                            }
                         );
-                    })
-                    .unwrap();
-                    assert_eq!(
-                        counts(),
-                        if replacement >= 4 {
-                            [0, 1, 1]
-                        } else {
-                            [0, 0, 1]
-                        }
-                    );
-                    assert_eq!(
-                        any_block_use_stacks(),
-                        [ItemStack::new(
-                            "minecraft:glowstone",
-                            if replacement >= 4 { 4 } else { 5 }
-                        )],
-                        "replacement={replacement}, packet={packet}"
-                    );
+                        assert_eq!(
+                            any_block_use_stacks(),
+                            [ItemStack::new(
+                                "minecraft:glowstone",
+                                if replacement >= 4 { 4 } else { 5 }
+                            )],
+                            "replacement={replacement}, packet={packet}"
+                        );
+                    }
                 }
-            }
+            })
         });
     });
 }
@@ -603,25 +603,28 @@ fn block_use_listener_replacements_keep_original_on_both_routes() {
 fn block_use_nested_originals_and_replacements_are_isolated() {
     let _recording = Recording::start();
     sunrise_gameplay::game::native_guest_turn_tests::with_guests(|g| {
-        g.set_mode_id(0);
-        g.common.inventory[g.common.selected] = Some(ItemStack::new("minecraft:glowstone", 5));
-        g.with_block_use_original(Hand::Main, |g| {
-            g.consume_held();
-            *g.held_mut() = Some(ItemStack::new("minecraft:bucket", 1));
-            g.with_block_use_original(Hand::Main, |g| {
-                *g.held_mut() = Some(ItemStack::new("minecraft:water_bucket", 1));
-                g.finish_block_use([3, 64, 4], Hand::Main);
+        g.with_turn(|g, lp| {
+            g.set_mode_id(lp, 0);
+            lp.common.pl.inventory[lp.common.pl.selected] =
+                Some(ItemStack::new("minecraft:glowstone", 5));
+            g.with_block_use_original(lp, Hand::Main, |g, lp| {
+                g.consume_held(lp);
+                *g.held_mut(&mut lp.common) = Some(ItemStack::new("minecraft:bucket", 1));
+                g.with_block_use_original(lp, Hand::Main, |g, lp| {
+                    *g.held_mut(&mut lp.common) = Some(ItemStack::new("minecraft:water_bucket", 1));
+                    g.finish_block_use(lp, [3, 64, 4], Hand::Main);
+                });
+                g.finish_block_use(lp, [3, 64, 4], Hand::Main);
             });
-            g.finish_block_use([3, 64, 4], Hand::Main);
+            assert_eq!(
+                any_block_use_stacks(),
+                [
+                    ItemStack::new("minecraft:bucket", 1),
+                    ItemStack::new("minecraft:glowstone", 4)
+                ]
+            );
+            assert!(g.server.block_use_original.is_empty());
         });
-        assert_eq!(
-            any_block_use_stacks(),
-            [
-                ItemStack::new("minecraft:bucket", 1),
-                ItemStack::new("minecraft:glowstone", 4)
-            ]
-        );
-        assert!(g.server.block_use_original.is_empty());
     });
 }
 
@@ -629,72 +632,77 @@ fn block_use_nested_originals_and_replacements_are_isolated() {
 #[ignore = "daily"]
 fn block_use_registry_guard_final_hand_matches_original() {
     let _recording = Recording::start();
-    let scan_registry = |g: &mut sunrise_gameplay::game::ServerGame<'_>| {
-        g.build_registries();
-        g.set_mode_id(0);
-        g.world.chunks.insert(
-            (0, 0),
-            Arc::new({
-                let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-                chunk.lit = true; // a FULL read of a hand-made column finds it ready
-                chunk
-            }),
-        );
-        let stone = g
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:stone")
-            .unwrap();
-        let air = g
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:air")
-            .unwrap();
-        let hit = Hit {
-            pos: [3, 64, 4],
-            face: [0, 1, 0],
-            point: [3.5, 65.0, 4.5],
-            inside: false,
-        };
-        // Item bindings describe block placement; no exhaustive useOn marker exists.
-        // Iterate the entire item registry, a superset including non-block tools.
-        let items = g.items().order.clone();
-        let mut reports = 0;
-        for item in items.iter() {
-            g.world.set(3, 64, 4, stone).unwrap();
-            g.world.set(3, 65, 4, air).unwrap();
-            g.common.inventory[g.common.selected] = Some(ItemStack::new(item, 5));
-            g.offhand = None;
-            SEEN.with_borrow_mut(Vec::clear);
-            g.server.forced_hit = Some(hit);
-            g.use_hand(Some(&hit)).unwrap();
-            g.server.forced_hit = None;
-            for reported in any_block_use_stacks() {
-                reports += 1;
-                let final_stack = g
-                    .held()
-                    .cloned()
-                    .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
-                assert!(
-                    reported == final_stack || final_stack.item != *item,
-                    "untracked in-place block use for {item}: reported={reported:?}, final={final_stack:?}"
-                );
+    let scan_registry =
+        |g: &mut sunrise_gameplay::game::ServerGame<'_>,
+         lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+            g.build_registries();
+            g.set_mode_id(lp, 0);
+            lp.common.lv.world.chunks.insert(
+                (0, 0),
+                Arc::new({
+                    let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                    chunk.lit = true; // a FULL read of a hand-made column finds it ready
+                    chunk
+                }),
+            );
+            let stone = g
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            let air = g
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:air")
+                .unwrap();
+            let hit = Hit {
+                pos: [3, 64, 4],
+                face: [0, 1, 0],
+                point: [3.5, 65.0, 4.5],
+                inside: false,
+            };
+            // Item bindings describe block placement; no exhaustive useOn marker exists.
+            // Iterate the entire item registry, a superset including non-block tools.
+            let items = g.items().order.clone();
+            let mut reports = 0;
+            for item in items.iter() {
+                lp.common.lv.world.set(3, 64, 4, stone).unwrap();
+                lp.common.lv.world.set(3, 65, 4, air).unwrap();
+                lp.common.pl.inventory[lp.common.pl.selected] = Some(ItemStack::new(item, 5));
+                lp.common.pl.offhand = None;
+                SEEN.with_borrow_mut(Vec::clear);
+                g.server.forced_hit = Some(hit);
+                g.use_hand(lp, Some(&hit)).unwrap();
+                g.server.forced_hit = None;
+                for reported in any_block_use_stacks() {
+                    reports += 1;
+                    let final_stack = g
+                        .held(&lp.common)
+                        .cloned()
+                        .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
+                    assert!(
+                        reported == final_stack || final_stack.item != *item,
+                        "untracked in-place block use for {item}: reported={reported:?}, final={final_stack:?}"
+                    );
+                }
             }
-        }
-        assert!(
-            reports > 0,
-            "registry guard exercised no consuming block uses"
-        );
-    };
+            assert!(
+                reports > 0,
+                "registry guard exercised no consuming block uses"
+            );
+        };
     mod_platform::testing::with_mods(Arc::from([]), || {
-        sunrise_gameplay::game::native_guest_turn_tests::with_guests(scan_registry);
+        sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
+            game.with_turn(scan_registry)
+        });
     });
 }
 
 fn run_block_use_regression(
     g: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     packet: bool,
     stack: ItemStack,
 ) {
@@ -704,16 +712,9 @@ fn run_block_use_regression(
         point: [3.5, 65.0, 4.5],
         inside: false,
     };
-    g.server
-        .lan
-        .as_mut()
-        .unwrap()
-        .hub
-        .update_guest(12, |guest| {
-            guest.inventory[guest.selected] = Some(stack);
-            guest.offhand = None;
-        })
-        .unwrap();
+    let player = guest_common(g);
+    player.inventory[player.selected] = Some(stack);
+    player.offhand = None;
     SEEN.with_borrow_mut(Vec::clear);
     if packet {
         let gi = g
@@ -726,12 +727,15 @@ fn run_block_use_regression(
             .iter()
             .position(|guest| guest.conn == 12)
             .unwrap();
-        assert!(g.guest_use_item_on(12, gi, hit, Hand::Main, None).is_ok());
+        assert!(
+            g.guest_use_item_on(lp, 12, gi, hit, Hand::Main, None)
+                .is_ok()
+        );
     } else {
-        g.as_guest(12, |g| {
-            g.set_mode_id(0);
+        g.as_player(lp, 12, |g, lp| {
+            g.set_mode_id(lp, 0);
             g.server.forced_hit = Some(hit);
-            assert!(g.use_hand(Some(&hit)).unwrap());
+            assert!(g.use_hand(lp, Some(&hit)).unwrap());
             g.server.forced_hit = None;
         })
         .unwrap();
@@ -744,50 +748,55 @@ fn block_use_hive_bottles_report_shrink_and_exhaustion_on_both_routes() {
     mod_platform::__private::install(Arc::from([]));
     let _recording = Recording::start();
     sunrise_gameplay::game::native_guest_turn_tests::with_guests(|g| {
-        g.build_registries();
-        g.world.chunks.insert(
-            (0, 0),
-            Arc::new({
-                let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-                chunk.lit = true; // a FULL read of a hand-made column finds it ready
-                chunk
-            }),
-        );
-        let registry = g.pack.assets.registry;
-        let hive = registry.default_state("minecraft:beehive").unwrap();
-        let mut full = registry.state(hive).unwrap().clone();
-        full.properties.insert("honey_level".into(), "5".into());
-        let full = registry.id(&full).unwrap();
-        for packet in [false, true] {
-            for (count, reported, final_hand) in [
-                (
-                    5,
-                    ItemStack::new("minecraft:glass_bottle", 4),
-                    ItemStack::new("minecraft:glass_bottle", 4),
-                ),
-                (
-                    1,
-                    ItemStack::new("minecraft:air", 0),
-                    ItemStack::new("minecraft:honey_bottle", 1),
-                ),
-            ] {
-                g.world.set(3, 64, 4, full).unwrap();
-                run_block_use_regression(
-                    g,
-                    packet,
-                    ItemStack::new("minecraft:glass_bottle", count),
-                );
-                assert_eq!(
-                    any_block_use_stacks(),
-                    [reported],
-                    "packet={packet}, bottles={count}"
-                );
-                g.as_guest(12, |g| assert_eq!(g.held(), Some(&final_hand)))
+        g.with_turn(|g, lp| {
+            g.build_registries();
+            lp.common.lv.world.chunks.insert(
+                (0, 0),
+                Arc::new({
+                    let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                    chunk.lit = true; // a FULL read of a hand-made column finds it ready
+                    chunk
+                }),
+            );
+            let registry = g.pack.assets.registry;
+            let hive = registry.default_state("minecraft:beehive").unwrap();
+            let mut full = registry.state(hive).unwrap().clone();
+            full.properties.insert("honey_level".into(), "5".into());
+            let full = registry.id(&full).unwrap();
+            for packet in [false, true] {
+                for (count, reported, final_hand) in [
+                    (
+                        5,
+                        ItemStack::new("minecraft:glass_bottle", 4),
+                        ItemStack::new("minecraft:glass_bottle", 4),
+                    ),
+                    (
+                        1,
+                        ItemStack::new("minecraft:air", 0),
+                        ItemStack::new("minecraft:honey_bottle", 1),
+                    ),
+                ] {
+                    lp.common.lv.world.set(3, 64, 4, full).unwrap();
+                    run_block_use_regression(
+                        g,
+                        lp,
+                        packet,
+                        ItemStack::new("minecraft:glass_bottle", count),
+                    );
+                    assert_eq!(
+                        any_block_use_stacks(),
+                        [reported],
+                        "packet={packet}, bottles={count}"
+                    );
+                    g.as_player(lp, 12, |g, lp| {
+                        assert_eq!(g.held(&lp.common), Some(&final_hand))
+                    })
                     .unwrap();
-                let state = registry.state(g.world.block(3, 64, 4)).unwrap();
-                assert_eq!(state.properties["honey_level"], "0");
+                    let state = registry.state(lp.common.lv.world.block(3, 64, 4)).unwrap();
+                    assert_eq!(state.properties["honey_level"], "0");
+                }
             }
-        }
+        })
     });
 }
 
@@ -798,46 +807,50 @@ fn block_use_lodestone_reports_component_edit_on_both_routes() {
     mod_platform::__private::install(Arc::from([]));
     let _recording = Recording::start();
     sunrise_gameplay::game::native_guest_turn_tests::with_guests(|g| {
-        g.build_registries();
-        g.world.chunks.insert(
-            (0, 0),
-            Arc::new({
-                let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-                chunk.lit = true; // a FULL read of a hand-made column finds it ready
-                chunk
-            }),
-        );
-        let lodestone = g
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:lodestone")
-            .unwrap();
-        let mut expected = ItemStack::new("minecraft:compass", 1);
-        expected.data_mut().set_other(
-            "minecraft:lodestone_tracker",
-            Some(Tag::compound([
-                (
-                    "target",
-                    Tag::compound([
-                        ("dimension", Tag::String("minecraft:overworld".into())),
-                        ("pos", Tag::IntArray(vec![3, 64, 4])),
-                    ]),
-                ),
-                ("tracked", Tag::Byte(1)),
-            ])),
-        );
-        for packet in [false, true] {
-            g.world.set(3, 64, 4, lodestone).unwrap();
-            run_block_use_regression(g, packet, ItemStack::new("minecraft:compass", 1));
-            assert_eq!(
-                any_block_use_stacks(),
-                [expected.clone()],
-                "packet={packet}"
+        g.with_turn(|g, lp| {
+            g.build_registries();
+            lp.common.lv.world.chunks.insert(
+                (0, 0),
+                Arc::new({
+                    let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                    chunk.lit = true; // a FULL read of a hand-made column finds it ready
+                    chunk
+                }),
             );
-            g.as_guest(12, |g| assert_eq!(g.held(), Some(&expected)))
+            let lodestone = g
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:lodestone")
                 .unwrap();
-        }
+            let mut expected = ItemStack::new("minecraft:compass", 1);
+            expected.data_mut().set_other(
+                "minecraft:lodestone_tracker",
+                Some(Tag::compound([
+                    (
+                        "target",
+                        Tag::compound([
+                            ("dimension", Tag::String("minecraft:overworld".into())),
+                            ("pos", Tag::IntArray(vec![3, 64, 4])),
+                        ]),
+                    ),
+                    ("tracked", Tag::Byte(1)),
+                ])),
+            );
+            for packet in [false, true] {
+                lp.common.lv.world.set(3, 64, 4, lodestone).unwrap();
+                run_block_use_regression(g, lp, packet, ItemStack::new("minecraft:compass", 1));
+                assert_eq!(
+                    any_block_use_stacks(),
+                    [expected.clone()],
+                    "packet={packet}"
+                );
+                g.as_player(lp, 12, |g, lp| {
+                    assert_eq!(g.held(&lp.common), Some(&expected))
+                })
+                .unwrap();
+            }
+        })
     });
 }
 

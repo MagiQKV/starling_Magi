@@ -63,7 +63,7 @@ fn the_damage_hook_names_the_source() {
     };
     let zombie = Some(Who::Mob(3));
     // A registered type of a datapack reaches the hook under its own id.
-    let scorch = K::Named(sunrise_sim::mobs::NamedDamage::new("demo:scorch", 0));
+    let scorch = K::Named(sunrise_sim::mobs::NamedDamage::new("demo:scorch"));
     assert_eq!(source(scorch, None), ("demo:scorch", 0, 0));
     assert_eq!(source(scorch, zombie), ("demo:scorch", 3, 0));
     assert_eq!(source(K::MobAttack, zombie), ("minecraft:mob_attack", 3, 3));

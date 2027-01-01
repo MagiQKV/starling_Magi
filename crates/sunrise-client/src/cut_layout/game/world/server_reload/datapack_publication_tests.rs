@@ -71,36 +71,38 @@ fn recipe_priority_layer_is_named_and_applied_through_reload() {
     let path = pack.join(RECIPE_PRIORITIES_PATH);
     write(&path, r#"{"entries":{"priority_fixture:b":5}}"#);
     with_game(|game| {
-        let order = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-            game.recipes().by_type["minecraft:crafting"]
-                .iter()
-                .filter(|row| row.id.starts_with("priority_fixture:"))
-                .map(|row| row.id.clone())
-                .collect::<Vec<_>>()
-        };
-        game.load_world(request(root)).unwrap();
-        assert_eq!(order(game), ["priority_fixture:b", "priority_fixture:a"]);
-        write(
-            &path,
-            r#"{"replace":true,"entries":{"priority_fixture:a":10}}"#,
-        );
-        assert!(game.run_command("reload"));
-        assert_eq!(order(game), ["priority_fixture:a", "priority_fixture:b"]);
-        let layers = game.pack_files().priority_layers;
-        assert_eq!(layers.len(), 1);
-        assert_eq!(layers[0].pack, "file/priority_fixture");
-        assert_eq!(layers[0].path, "data/neoforge/recipe_priorities.json");
-        write(&path, "{");
-        let error = game
-            .reload_datapacks(true, &game.level.enabled_features.clone())
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(
-            error.contains("file/priority_fixture: data/neoforge/recipe_priorities.json"),
-            "{error}"
-        );
-        assert_eq!(order(game), ["priority_fixture:a", "priority_fixture:b"]);
+        game.with_turn(|game, lp| {
+            let order = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+                game.recipes().by_type["minecraft:crafting"]
+                    .iter()
+                    .filter(|row| row.id.starts_with("priority_fixture:"))
+                    .map(|row| row.id.clone())
+                    .collect::<Vec<_>>()
+            };
+            game.load_world(lp, request(root)).unwrap();
+            assert_eq!(order(game), ["priority_fixture:b", "priority_fixture:a"]);
+            write(
+                &path,
+                r#"{"replace":true,"entries":{"priority_fixture:a":10}}"#,
+            );
+            assert!(game.run_command(lp, "reload"));
+            assert_eq!(order(game), ["priority_fixture:a", "priority_fixture:b"]);
+            let layers = game.pack_files().priority_layers;
+            assert_eq!(layers.len(), 1);
+            assert_eq!(layers[0].pack, "file/priority_fixture");
+            assert_eq!(layers[0].path, "data/neoforge/recipe_priorities.json");
+            write(&path, "{");
+            let error = game
+                .reload_datapacks(lp, true, &game.level.enabled_features.clone())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("file/priority_fixture: data/neoforge/recipe_priorities.json"),
+                "{error}"
+            );
+            assert_eq!(order(game), ["priority_fixture:a", "priority_fixture:b"]);
+        });
     });
 }
 
@@ -133,34 +135,41 @@ fn goat_horn_use_plays_the_data_pack_instrument() {
         let mut played = Vec::new();
         let mut cooldown = Vec::new();
         with_game(|game| {
-            game.load_world(request(root)).unwrap();
-            // `finish_open_world` clears `self.player`; `play_player_bound_sound` looks up the
-            // player entity's state before emitting the bound sound on the server path.
-            game.player = Some(sunrise_client::motion::PlayerMotion::new(
-                game.motion,
-                sunrise_core::geometry::Vec3::new(0.5, 200.0, 0.5),
-            ));
-            let mut horn = sunrise_client::items::ItemStack::new("minecraft:goat_horn", 1);
-            if let Some(id) = instrument {
-                horn.data_mut()
-                    .set_other("minecraft:instrument", Some(Tag::String(id.into())));
-            }
-            game.selected = 0;
-            game.inventory[0] = Some(horn);
-            game.offhand = None;
-            game.start_audio_capture();
-            game.cooldowns = Default::default();
-            assert!(game.use_item().unwrap().is_some());
-            played = std::mem::take(&mut game.server.pending_sounds)
-                .into_iter()
-                .map(|sound| (sound.event, sound.volume))
-                .collect::<Vec<_>>();
-            game.stop_audio_capture();
-            cooldown = game
-                .cooldowns
-                .remaining()
-                .map(|(group, ticks)| (group.to_string(), ticks))
-                .collect::<Vec<_>>();
+            game.with_turn(|game, lp| {
+                game.load_world(lp, request(root)).unwrap();
+                // `finish_open_world` clears `self.player`; `play_player_bound_sound` looks up the
+                // player entity's state before emitting the bound sound on the server path.
+                lp.common
+                    .pl
+                    .player
+                    .set_live(sunrise_client::motion::PlayerMotion::new(
+                        game.motion,
+                        sunrise_core::geometry::Vec3::new(0.5, 200.0, 0.5),
+                    ));
+                let mut horn = sunrise_client::items::ItemStack::new("minecraft:goat_horn", 1);
+                if let Some(id) = instrument {
+                    horn.data_mut()
+                        .set_other("minecraft:instrument", Some(Tag::String(id.into())));
+                }
+                lp.common.pl.selected = 0;
+                lp.common.pl.inventory[0] = Some(horn);
+                lp.common.pl.offhand = None;
+                game.start_audio_capture();
+                lp.common.pl.cooldowns = Default::default();
+                assert!(game.use_item(lp).unwrap().is_some());
+                played = std::mem::take(&mut game.server.pending_sounds)
+                    .into_iter()
+                    .map(|sound| (sound.event, sound.volume))
+                    .collect::<Vec<_>>();
+                game.stop_audio_capture();
+                cooldown = lp
+                    .common
+                    .pl
+                    .cooldowns
+                    .remaining()
+                    .map(|(group, ticks)| (group.to_string(), ticks))
+                    .collect::<Vec<_>>();
+            });
         });
         (played, cooldown)
     };
@@ -228,6 +237,7 @@ fn datapack_game_open_reload_and_exhaustion_are_atomic() {
         vec![ModEntry::new("registry_test", Box::new(RegistryMod))].into(),
         || {
             with_game(|game| {
+                game.with_turn(|game, lp| {
                 let builtin = root.join("builtin");
                 for kind in ["predicate", "item_modifier"] {
                     write(
@@ -238,7 +248,7 @@ fn datapack_game_open_reload_and_exhaustion_are_atomic() {
                 let source = sunrise_assets::resource_source::ResourceSource::directory(builtin);
                 game.pack.data_source = source.clone();
                 game.pack.data_changes = source;
-                game.load_world(request(root)).unwrap();
+                game.load_world(lp, request(root)).unwrap();
                 assert_eq!(
                     game.server.fns.0.store.predicates["registry_test:native"]["chance"],
                     1
@@ -281,7 +291,7 @@ fn datapack_game_open_reload_and_exhaustion_are_atomic() {
                 );
                 let features = game.level.enabled_features.clone();
                 let error = game
-                    .reload_datapacks(true, &features)
+                    .reload_datapacks(lp, true, &features)
                     .err()
                     .expect("unknown ID refuses the winning registry entry")
                     .to_string();
@@ -316,7 +326,7 @@ fn datapack_game_open_reload_and_exhaustion_are_atomic() {
                     .map(|tables| tables.files.clone());
                 write(&winning, "{bad");
                 write(&tag, r#"{"values":["minecraft:dirt"]}"#);
-                assert!(!game.run_command("reload"));
+                assert!(!game.run_command(lp, "reload"));
                 assert_eq!(power(game), DatapackValue::Int(7));
                 assert!(std::sync::Arc::ptr_eq(
                     game.mods.datapack_registries.as_ref().unwrap(),
@@ -331,24 +341,25 @@ fn datapack_game_open_reload_and_exhaustion_are_atomic() {
                     old_files
                 );
                 write(&winning, r#"{"power":9}"#);
-                assert!(game.run_command("reload"));
+                assert!(game.run_command(lp, "reload"));
                 assert_eq!(power(game), DatapackValue::Int(9));
                 assert_eq!(
                     sunrise_sim::datapack_net::served(),
                     game.mods.datapack_registries
                 );
-                assert!(game.run_command("reload"));
+                assert!(game.run_command(lp, "reload"));
                 assert_eq!(power(game), DatapackValue::Int(9));
                 let features = game.level.enabled_features.clone();
-                game.reload_datapacks(true, &features).unwrap();
+                game.reload_datapacks(lp, true, &features).unwrap();
                 assert_eq!(power(game), DatapackValue::Int(9));
-                assert!(game.run_command("datapack disable \"file/override\""));
+                assert!(game.run_command(lp, "datapack disable \"file/override\""));
                 assert_eq!(power(game), DatapackValue::Int(3));
-                assert!(game.run_command("datapack enable \"file/override\" last"));
+                assert!(game.run_command(lp, "datapack enable \"file/override\" last"));
                 assert_eq!(power(game), DatapackValue::Int(9));
-                game.reload_datapacks(false, &features).unwrap();
+                game.reload_datapacks(lp, false, &features).unwrap();
                 assert_eq!(power(game), DatapackValue::Int(9));
                 assert!(sunrise_sim::data_map_net::served().is_some());
+                });
                 game.run_server_lifecycle(false, |_| {
                     Ok(sunrise_gameplay::game::ServerRunOutcome::Orderly)
                 })
@@ -358,8 +369,10 @@ fn datapack_game_open_reload_and_exhaustion_are_atomic() {
                 sunrise_gameplay_common::game::lan_common::sync::forget_server_sources();
                 game.options.execution_role =
                     sunrise_gameplay_common::game::execution_role::ExecutionRole::DedicatedServer;
-                game.load_world(request(root)).unwrap();
-                assert_eq!(power(game), DatapackValue::Int(9));
+                game.with_turn(|game, lp| {
+                    game.load_world(lp, request(root)).unwrap();
+                    assert_eq!(power(game), DatapackValue::Int(9));
+                });
             });
         },
     );
@@ -434,24 +447,27 @@ fn world_open_and_wire_use_the_pack_biome_instead_of_the_bundled_file() {
     let _publication = sunrise_sim::datapack_net::isolate_server_publication();
     let _data_map_publication = sunrise_sim::data_map_net::isolate_server_publication();
     with_game_at(resources, |game| {
-        game.load_world(request(&world)).unwrap();
-        let sync = sunrise_gameplay_common::game::lan_common::sync::cached_reload_sync().unwrap();
-        let biome = sync
-            .registry_packets(true, &game.server.level_shapes)
-            .into_iter()
-            .find(|registry| registry.registry == BIOME_REGISTRY)
-            .unwrap()
-            .entries
-            .into_iter()
-            .find(|entry| entry.id == id)
-            .unwrap();
-        let data = biome.data.expect("missing encoded biome winner");
-        assert_eq!(
-            data.get("temperature"),
-            Some(&Tag::Float(0.125_f32.to_bits()))
-        );
-        assert!(data.get("carvers").is_none());
-        assert!(data.get("features").is_none());
+        game.with_turn(|game, lp| {
+            game.load_world(lp, request(&world)).unwrap();
+            let sync =
+                sunrise_gameplay_common::game::lan_common::sync::cached_reload_sync().unwrap();
+            let biome = sync
+                .registry_packets(true, &game.server.level_shapes)
+                .into_iter()
+                .find(|registry| registry.registry == BIOME_REGISTRY)
+                .unwrap()
+                .entries
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .unwrap();
+            let data = biome.data.expect("missing encoded biome winner");
+            assert_eq!(
+                data.get("temperature"),
+                Some(&Tag::Float(0.125_f32.to_bits()))
+            );
+            assert!(data.get("carvers").is_none());
+            assert!(data.get("features").is_none());
+        });
     });
 }
 
@@ -479,46 +495,48 @@ fn refused_reload_names_the_pack_and_keeps_the_old_generation() {
         vec![ModEntry::new("registry_test", Box::new(RegistryMod))].into(),
         || {
             with_game(|game| {
-                game.load_world(request(root)).unwrap();
-                let features = game.level.enabled_features.clone();
-                let initial = game.mods.datapack_registries.as_ref().unwrap().clone();
-                assert_eq!(power(game), DatapackValue::Int(7));
-                let wide = format!(r#"{{"power":9{}}}"#, " ".repeat(1 << 20));
-                write(&winning, &wide);
-                game.reload_datapacks(true, &features).unwrap();
-                assert_eq!(power(game), DatapackValue::Int(9));
-                let published = game.mods.datapack_registries.as_ref().unwrap().clone();
-                assert!(!std::sync::Arc::ptr_eq(&published, &initial));
-                assert!(std::sync::Arc::ptr_eq(
-                    sunrise_sim::datapack_net::served().as_ref().unwrap(),
-                    &published
-                ));
+                game.with_turn(|game, lp| {
+                    game.load_world(lp, request(root)).unwrap();
+                    let features = game.level.enabled_features.clone();
+                    let initial = game.mods.datapack_registries.as_ref().unwrap().clone();
+                    assert_eq!(power(game), DatapackValue::Int(7));
+                    let wide = format!(r#"{{"power":9{}}}"#, " ".repeat(1 << 20));
+                    write(&winning, &wide);
+                    game.reload_datapacks(lp, true, &features).unwrap();
+                    assert_eq!(power(game), DatapackValue::Int(9));
+                    let published = game.mods.datapack_registries.as_ref().unwrap().clone();
+                    assert!(!std::sync::Arc::ptr_eq(&published, &initial));
+                    assert!(std::sync::Arc::ptr_eq(
+                        sunrise_sim::datapack_net::served().as_ref().unwrap(),
+                        &published
+                    ));
 
-                write(&winning, "{bad");
-                let Err(mod_api::__private::reload::ReloadStageError::DataSource(message)) =
-                    game.reload_datapacks(true, &features)
-                else {
-                    panic!("the reload is refused");
-                };
-                assert!(
+                    write(&winning, "{bad");
+                    let Err(mod_api::__private::reload::ReloadStageError::DataSource(message)) =
+                        game.reload_datapacks(lp, true, &features)
+                    else {
+                        panic!("the reload is refused");
+                    };
+                    assert!(
                     message.contains(
                         "pack file/override, file data/registry_test/registry_test/spell/fire.json"
                     ) && message.contains("Malformed"),
                     "{message}"
                 );
-                assert_eq!(power(game), DatapackValue::Int(9));
-                assert!(std::sync::Arc::ptr_eq(
-                    game.mods.datapack_registries.as_ref().unwrap(),
-                    &published
-                ));
-                assert!(std::sync::Arc::ptr_eq(
-                    sunrise_sim::datapack_net::served().as_ref().unwrap(),
-                    &published
-                ));
+                    assert_eq!(power(game), DatapackValue::Int(9));
+                    assert!(std::sync::Arc::ptr_eq(
+                        game.mods.datapack_registries.as_ref().unwrap(),
+                        &published
+                    ));
+                    assert!(std::sync::Arc::ptr_eq(
+                        sunrise_sim::datapack_net::served().as_ref().unwrap(),
+                        &published
+                    ));
 
-                write(&winning, r#"{"power":11}"#);
-                assert!(game.run_command("reload"));
-                assert_eq!(power(game), DatapackValue::Int(11));
+                    write(&winning, r#"{"power":11}"#);
+                    assert!(game.run_command(lp, "reload"));
+                    assert_eq!(power(game), DatapackValue::Int(11));
+                });
             });
         },
     );
@@ -561,7 +579,9 @@ fn with_membership_fixture(run: impl FnOnce(&mut sunrise_gameplay::game::ServerG
         vec![ModEntry::new("registry_test", Box::new(RegistryMod))].into(),
         || {
             with_game(|game| {
-                game.load_world(request(root)).unwrap();
+                game.with_turn(|game, lp| {
+                    game.load_world(lp, request(root)).unwrap();
+                });
                 run(game, root);
             })
         },
@@ -591,44 +611,50 @@ fn data_map_first_open_uses_staged_membership() {
 #[ignore = "daily"]
 fn data_map_reload_add_uses_staged_membership() {
     with_membership_fixture(|game, root| {
-        write(
-            &root.join("datapacks/base/data/registry_test/registry_test/spell/ice.json"),
-            r#"{"power":5}"#,
-        );
-        assert!(game.run_command("reload"));
-        assert_eq!(
-            weights(game),
-            &[
-                ("registry_test:fire".to_owned(), Tag::Int(11)),
-                ("registry_test:ice".to_owned(), Tag::Int(17)),
-            ]
-        );
+        game.with_turn(|game, lp| {
+            write(
+                &root.join("datapacks/base/data/registry_test/registry_test/spell/ice.json"),
+                r#"{"power":5}"#,
+            );
+            assert!(game.run_command(lp, "reload"));
+            assert_eq!(
+                weights(game),
+                &[
+                    ("registry_test:fire".to_owned(), Tag::Int(11)),
+                    ("registry_test:ice".to_owned(), Tag::Int(17)),
+                ]
+            );
+        });
     });
 }
 #[test]
 #[ignore = "daily"]
 fn data_map_reload_remove_uses_staged_membership() {
     with_membership_fixture(|game, root| {
-        std::fs::remove_file(
-            root.join("datapacks/base/data/registry_test/registry_test/spell/fire.json"),
-        )
-        .unwrap();
-        assert!(game.run_command("reload"));
-        assert!(weights(game).is_empty());
+        game.with_turn(|game, lp| {
+            std::fs::remove_file(
+                root.join("datapacks/base/data/registry_test/registry_test/spell/fire.json"),
+            )
+            .unwrap();
+            assert!(game.run_command(lp, "reload"));
+            assert!(weights(game).is_empty());
+        });
     });
 }
 #[test]
 #[ignore = "daily"]
 fn data_map_later_enabled_layer_uses_staged_membership() {
     with_membership_fixture(|game, _| {
-        assert!(game.run_command("datapack enable \"file/later\" last"));
-        assert_eq!(
-            weights(game),
-            &[
-                ("registry_test:fire".to_owned(), Tag::Int(11)),
-                ("registry_test:ice".to_owned(), Tag::Int(17)),
-            ]
-        );
+        game.with_turn(|game, lp| {
+            assert!(game.run_command(lp, "datapack enable \"file/later\" last"));
+            assert_eq!(
+                weights(game),
+                &[
+                    ("registry_test:fire".to_owned(), Tag::Int(11)),
+                    ("registry_test:ice".to_owned(), Tag::Int(17)),
+                ]
+            );
+        });
     });
 }
 

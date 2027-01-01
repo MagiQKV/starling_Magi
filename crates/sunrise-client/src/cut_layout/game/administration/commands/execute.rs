@@ -50,7 +50,7 @@ pub(crate) use sunrise_gameplay::game::server_side::commands_server::execute::te
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
+        game.with_turn(|game, lp| {game.build_registries();
         game.set_allow_commands(true);
         let mut chunk = Chunk::empty(0, 0);
         let stone = game
@@ -64,35 +64,38 @@ pub(crate) use sunrise_gameplay::game::server_side::commands_server::execute::te
                 chunk.set(x, 199, z, stone.0);
             }
         }
-        game.world.chunks.insert((0, 0), Arc::new(chunk));
-        game.block_ticks
+        lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+        lp.common.lv
+            .block_ticks
             .add_empty_chunk(ChunkPos::new(0, 0))
             .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        assert!(game.run_command("scoreboard objectives add h147 dummy"));
-        assert!(game.run_command("scoreboard players set zero h147 0"));
+        assert!(game.run_command(lp, "forceload add 0 0"));
+        assert!(game.run_command(lp, "scoreboard objectives add h147 dummy"));
+        assert!(game.run_command(lp, "scoreboard players set zero h147 0"));
         for n in [1, 2] {
-            assert!(game.run_command(&format!("summon pig {} 200 4.5 {{UUID:[I;147,0,0,{n}],Health:10f,NoAI:1b,NoGravity:1b,Tags:[\"h147\"]}}", n as f64 + 0.5)));
+            assert!(game.run_command(lp, &format!("summon pig {} 200 4.5 {{UUID:[I;147,0,0,{n}],Health:10f,NoAI:1b,NoGravity:1b,Tags:[\"h147\"]}}", n as f64 + 0.5)));
             assert!(
-                game.entities
+                lp.common.lv
+                    .bodies
                     .mobs
                     .iter()
-                    .any(
-                        |m| game.persist.uuids.get(&m.core.id) == Some(&[147, 0, 0, n])
+                    .any(|(key, m)| {
+                        let id = lp.common.lv.store.base(key).unwrap().id.get();
+                        sunrise_gameplay_common::game::commands_common::entity_uuid_of(&lp.common.lv.store, id) == Some([147, 0, 0, n])
                             && m.kind.id == "minecraft:pig"
-                            && m.health == 10.0
-                    )
+                            && sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap().health() == 10.0
+                    })
             );
         }
-        let time = game.world.game_time;
+        let time = game.level_data.game_time;
         let a = "00000093-0000-0000-0000-000000000001";
         let positive = capture(
-            &mut game,
-            &format!("execute as {a} if score zero h147 matches 0"),
+            game,
+            lp, &format!("execute as {a} if score zero h147 matches 0"),
         );
         assert_eq!(positive.0.len(), 1);
         assert_eq!(positive.1, vec![(true, 1)]);
-        let direct = capture(&mut game, "execute if score zero h147 matches 1");
+        let direct = capture(game, lp, "execute if score zero h147 matches 1");
         assert_eq!(direct.0.len(), 1);
         assert_eq!(direct.1, vec![(false, 0)]);
         for tail in [
@@ -100,11 +103,11 @@ pub(crate) use sunrise_gameplay::game::server_side::commands_server::execute::te
             format!("at {a} if block ~ ~-1 ~ air"),
             format!("as {a} if score zero h147_missing matches 1"),
         ] {
-            assert!(game.run_command("scoreboard players set result h147 -99"));
-            assert!(game.run_command("scoreboard players set success h147 -99"));
+            assert!(game.run_command(lp, "scoreboard players set result h147 -99"));
+            assert!(game.run_command(lp, "scoreboard players set success h147 -99"));
             let (messages, callbacks) = capture(
-                &mut game,
-                &format!(
+                game,
+                lp, &format!(
                     "execute store result score result h147 store success score success h147 {tail}"
                 ),
             );
@@ -120,20 +123,20 @@ pub(crate) use sunrise_gameplay::game::server_side::commands_server::execute::te
             assert!(messages.is_empty(), "forked terminal error: {messages:?}");
         }
         let many = capture(
-            &mut game,
-            "execute as @e[type=pig,tag=h147] if score zero h147 matches 1",
+            game,
+            lp, "execute as @e[type=pig,tag=h147] if score zero h147 matches 1",
         );
         assert!(many.0.is_empty());
         assert_eq!(many.1, vec![(false, 0), (false, 0)]);
-        let missing = capture(&mut game, "execute if score zero h147_missing matches 1");
+        let missing = capture(game, lp, "execute if score zero h147_missing matches 1");
         assert_eq!(missing.0.len(), 1);
         assert_eq!(missing.1, vec![(false, 0)]);
         let empty = capture(
-            &mut game,
-            "execute as @e[tag=h147_none] if score zero h147 matches 1",
+            game,
+            lp, "execute as @e[tag=h147_none] if score zero h147 matches 1",
         );
         assert!(empty.0.is_empty() && empty.1.is_empty());
-        assert_eq!(game.world.game_time, time);
+        assert_eq!(game.level_data.game_time, time);});
     }
 }
 
@@ -164,15 +167,21 @@ pub(crate) use sunrise_gameplay::game::server_side::commands_server::execute::sc
         let mut resources = None;
         let mut fixture = game(&mut resources);
         let game = fixture.game_mut();
-        assert!(game.run_command("scoreboard objectives add a dummy"));
-        for sign in ["if", "unless"] {
-            let (ok, said) = say(game, &format!("execute {sign} score zero a = zero nope"));
-            assert!(!ok, "{sign}: {said:?}");
-            assert!(
-                said.iter().any(|m| m.contains("nope")),
-                "{sign}: the source objective is named: {said:?}"
-            );
-        }
+        game.with_turn(|game, lp| {
+            assert!(game.run_command(lp, "scoreboard objectives add a dummy"));
+            for sign in ["if", "unless"] {
+                let (ok, said) = say(
+                    game,
+                    lp,
+                    &format!("execute {sign} score zero a = zero nope"),
+                );
+                assert!(!ok, "{sign}: {said:?}");
+                assert!(
+                    said.iter().any(|m| m.contains("nope")),
+                    "{sign}: the source objective is named: {said:?}"
+                );
+            }
+        })
     }
 
     /// A non-terminal `if`/`unless` is a fork: its error is silent and its
@@ -184,14 +193,17 @@ pub(crate) use sunrise_gameplay::game::server_side::commands_server::execute::sc
         let mut resources = None;
         let mut fixture = game(&mut resources);
         let game = fixture.game_mut();
-        assert!(game.run_command("scoreboard objectives add a dummy"));
-        for sign in ["if", "unless"] {
-            let (ok, said) = say(
-                game,
-                &format!("execute {sign} score zero a = zero nope run say hi"),
-            );
-            assert!(ok, "{sign}: {said:?}");
-            assert!(said.is_empty(), "{sign}: {said:?}");
-        }
+        game.with_turn(|game, lp| {
+            assert!(game.run_command(lp, "scoreboard objectives add a dummy"));
+            for sign in ["if", "unless"] {
+                let (ok, said) = say(
+                    game,
+                    lp,
+                    &format!("execute {sign} score zero a = zero nope run say hi"),
+                );
+                assert!(ok, "{sign}: {said:?}");
+                assert!(said.is_empty(), "{sign}: {said:?}");
+            }
+        })
     }
 }

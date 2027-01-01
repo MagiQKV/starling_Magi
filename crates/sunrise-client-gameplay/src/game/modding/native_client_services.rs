@@ -185,13 +185,14 @@ impl ClientGame<'_> {
     /// Draw an item stack with custom count/decoration text (or None) at `at` in GUI units.
     pub(in crate::game) fn native_gui_draw_item_with(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         stack: &EngineStack,
         at: [f32; 2],
         text: Option<&str>,
     ) {
-        self.draw_item_model(batch, stack, at[0], at[1], 0);
-        self.draw_item_decorations(batch, stack, at[0], at[1], text);
+        self.draw_item_model(lp, batch, stack, at[0], at[1], 0);
+        self.draw_item_decorations(lp, batch, stack, at[0], at[1], text);
     }
     /// Whether a specific key is currently held down.
     /// `key` is the vanilla physical key or mouse button name (`key.keyboard.left.shift`,
@@ -227,26 +228,28 @@ mod tests {
     #[ignore = "daily"]
     fn tooltip_helpers_read_live_keys_and_draw_count_overrides() {
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            use winit::keyboard::KeyCode;
+            game.with_here(|game, lp| {
+                use winit::keyboard::KeyCode;
 
-            game.client.physical_keys.insert(KeyCode::ShiftLeft);
-            assert!(game.is_key_down("key.keyboard.left.shift"));
-            assert!(!game.is_key_down("key.keyboard.right.shift"));
-            assert!(!game.is_key_down("not-a-key"));
-            game.client.physical_keys.clear();
-            assert!(!game.is_key_down("key.keyboard.left.shift"));
+                game.client.physical_keys.insert(KeyCode::ShiftLeft);
+                assert!(game.is_key_down("key.keyboard.left.shift"));
+                assert!(!game.is_key_down("key.keyboard.right.shift"));
+                assert!(!game.is_key_down("not-a-key"));
+                game.client.physical_keys.clear();
+                assert!(!game.is_key_down("key.keyboard.left.shift"));
 
-            let stack = EngineStack::new("minecraft:diamond", 5);
-            let mut automatic = HudBatch::scratch([320, 240]);
-            game.native_gui_draw_item_with(&mut automatic, &stack, [16.0, 32.0], None);
-            let mut custom = HudBatch::scratch([320, 240]);
-            game.native_gui_draw_item_with(&mut custom, &stack, [16.0, 32.0], Some("7"));
-            assert!(!automatic.vertices.is_empty());
-            assert_ne!(
-                bytemuck::cast_slice::<_, u8>(&automatic.vertices),
-                bytemuck::cast_slice::<_, u8>(&custom.vertices),
-                "custom count text must reach the actual GUI geometry"
-            );
+                let stack = EngineStack::new("minecraft:diamond", 5);
+                let mut automatic = HudBatch::scratch([320, 240]);
+                game.native_gui_draw_item_with(lp, &mut automatic, &stack, [16.0, 32.0], None);
+                let mut custom = HudBatch::scratch([320, 240]);
+                game.native_gui_draw_item_with(lp, &mut custom, &stack, [16.0, 32.0], Some("7"));
+                assert!(!automatic.vertices.is_empty());
+                assert_ne!(
+                    bytemuck::cast_slice::<_, u8>(&automatic.vertices),
+                    bytemuck::cast_slice::<_, u8>(&custom.vertices),
+                    "custom count text must reach the actual GUI geometry"
+                );
+            });
         });
     }
     #[test]

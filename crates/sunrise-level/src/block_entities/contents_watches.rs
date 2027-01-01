@@ -13,8 +13,8 @@ struct Watch {
 /// Runtime subscriptions, never saved or copied into a reloaded block entity.
 #[derive(Default)]
 pub struct ContentsWatches {
-    sources: FxHashMap<Pos, Arc<Vec<Watch>>>,
-    observers: FxHashMap<Pos, Vec<(Pos, Watch)>>,
+    sources: FxHashMap<Pos, Arc<Vec<Watch>>>,     // LOOKUP
+    observers: FxHashMap<Pos, Vec<(Pos, Watch)>>, // LOOKUP
     next_order: u64,
 }
 
@@ -99,6 +99,7 @@ impl ContentsWatches {
     /// Retire an observer on removal, replacement or chunk unload. The source's
     /// subscriptions remain positional: unloading the source does not remove observers.
     pub(super) fn remove(&mut self, pos: Pos) {
+        // ORDER-FREE: per-source retain, order-independent
         for (source, removed) in self.observers.remove(&pos).into_iter().flatten() {
             if let Some(watches) = self.sources.get_mut(&source) {
                 Arc::make_mut(watches).retain(|watch| watch.observer != removed.observer);

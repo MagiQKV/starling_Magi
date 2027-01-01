@@ -1,6 +1,8 @@
 use super::GameLevel;
 use super::api_values::{TryIntoApi, TryIntoEngine};
-use std::collections::HashMap;
+use crate::game::container_loot_level::{BlockRollKind, BlockTableRoll};
+use crate::game::transactions::RemovedRow;
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::position::BlockPos;
 use sunrise_core::random::RandomSource;
 use sunrise_game_data::block_entity_nbt;
@@ -18,15 +20,16 @@ use {
 /// Sources retained before removal; the table alone decides which components copy.
 #[derive(Default)]
 pub struct Pending {
-    sources: HashMap<[i32; 3], std::sync::Arc<sunrise_world::loot::copy::BlockSource>>,
+    sources: FxHashMap<[i32; 3], std::sync::Arc<sunrise_world::loot::copy::BlockSource>>, // LOOKUP
     /// A decorated pot's sherds for its dynamic drop, not component-copy policy.
-    pub(in crate::game) pot: HashMap<[i32; 3], [Option<ItemStack>; 4]>,
+    pub(in crate::game) pot: FxHashMap<[i32; 3], [Option<ItemStack>; 4]>, // LOOKUP
 }
 
 pub fn source_snapshot(
     mut saved: Tag,
     name: Option<Tag>,
     lock: Option<&Tag>,
+    state: BlockStateId,
 ) -> sunrise_world::loot::copy::BlockSource {
     if let Tag::Compound(fields) = &mut saved {
         if let Some(name) = name {
@@ -39,9 +42,10 @@ pub fn source_snapshot(
     let mut nbt = block_entity_nbt::canonical(&saved).unwrap_or(saved);
     // `saveWithFullMetadata` writes no chunk bookkeeping: `keepPacked` is the chunk's.
     if let Tag::Compound(fields) = &mut nbt {
-        fields.remove(&"keepPacked".into());
+        fields.remove_str("keepPacked");
     }
-    let components = block_entity_item::collected_components(&nbt);
+    let collected = crate::game::block_items::mod_collected(&nbt, state);
+    let components = block_entity_item::collected_components_with_hooks(&nbt, collected.as_ref());
     sunrise_world::loot::copy::BlockSource { nbt, components }
 }
 
@@ -52,6 +56,7 @@ pub fn world_source(
     block: &str,
     items: &Items,
     encode: impl FnOnce((i32, i32, i32), &BlockEntity, &str) -> Tag,
+    state: BlockStateId,
 ) -> Option<std::sync::Arc<sunrise_world::loot::copy::BlockSource>> {
     let key = (pos[0], pos[1], pos[2]);
     let saved = match world.block_entities.get(&key) {
@@ -78,6 +83,7 @@ pub fn world_source(
         saved,
         world.block_names.get(&key).cloned(),
         world.block_lock(key),
+        state,
     )))
 }
 
@@ -111,13 +117,27 @@ impl Pending {
     ) -> Option<std::sync::Arc<sunrise_world::loot::copy::BlockSource>> {
         self.sources.get(&pos).cloned()
     }
-    pub fn record_from(&mut self, world: &sunrise_level::world::World, pos: [i32; 3], saved: Tag) {
+    pub fn record_from(
+        &mut self,
+        world: &sunrise_level::world::World,
+        pos: [i32; 3],
+        saved: Tag,
+        state: BlockStateId,
+    ) {
         let key = (pos[0], pos[1], pos[2]);
         let name = world.block_names.get(&key).cloned();
-        self.record_source(pos, source_snapshot(saved, name, world.block_lock(key)));
+        self.record_source(
+            pos,
+            source_snapshot(saved, name, world.block_lock(key), state),
+        );
     }
-    pub fn record_saved(&mut self, pos: [i32; 3], tag: &sunrise_core::nbt::Tag) {
-        self.record_source(pos, source_snapshot(tag.clone(), None, None));
+    pub fn record_saved(
+        &mut self,
+        pos: [i32; 3],
+        tag: &sunrise_core::nbt::Tag,
+        state: BlockStateId,
+    ) {
+        self.record_source(pos, source_snapshot(tag.clone(), None, None, state));
     }
     pub fn record_source(&mut self, pos: [i32; 3], source: sunrise_world::loot::copy::BlockSource) {
         let source = std::sync::Arc::new(source);
@@ -544,6 +564,39 @@ pub struct Spill {
     /// Runs of `spawns` a player's use popped (a picked berry bush), for the
     /// mods' `native_loot_drops`.
     pub used: Vec<UsedDrops>,
+    /// Teleports a block hook asked for through its level write host, which the server runs once
+    /// the hook has returned.
+    pub teleports: Vec<EntityTeleport>,
+}
+
+/// One entity move a block hook asked for: within the entity's own level, or to `dimension`.
+pub struct EntityTeleport {
+    pub entity: mod_api::EntityRef,
+    pub dimension: Option<String>,
+    pub pos: [f64; 3],
+    pub rotation: Option<[f32; 2]>,
+}
+
+impl EntityTeleport {
+    /// None for another open's handle, an empty dimension or a non-finite place or rotation.
+    pub fn accept(
+        epoch: Option<mod_api::WorldEpoch>,
+        entity: mod_api::EntityRef,
+        dimension: Option<&str>,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> Option<Self> {
+        (epoch == Some(entity.epoch())
+            && !dimension.is_some_and(str::is_empty)
+            && pos.iter().all(|v| v.is_finite())
+            && !rotation.is_some_and(|r| !r.iter().all(|v| v.is_finite())))
+        .then(|| Self {
+            entity,
+            dimension: dimension.map(str::to_owned),
+            pos,
+            rotation,
+        })
+    }
 }
 
 /// `spawns[start..end]` came from `table` at the block `pos` in `state`.
@@ -562,6 +615,7 @@ impl Spill {
             && self.orbs.is_empty()
             && self.removed.is_empty()
             && self.used.is_empty()
+            && self.teleports.is_empty()
     }
 }
 
@@ -670,7 +724,7 @@ pub fn saved_entity(
 pub fn saved_full_metadata(world: &sunrise_level::world::World, pos: [i32; 3]) -> Option<Tag> {
     let mut tag = saved_entity(world, pos)?;
     if let Tag::Compound(fields) = &mut tag {
-        fields.remove(&"keepPacked".into());
+        fields.remove_str("keepPacked");
     }
     Some(tag)
 }
@@ -680,7 +734,7 @@ pub fn packed_block_entity_payload(tag: Tag) -> Option<Compound> {
     let Tag::Compound(mut data) = tag else {
         return None;
     };
-    data.remove(&"keepPacked".into());
+    data.remove_str("keepPacked");
     Some(crate::game::api_values_common::block_entity_payload(data))
 }
 
@@ -737,6 +791,47 @@ pub enum RemovingBlockEntity {
         neighbor_updates: u8,
     },
     OwnTick,
+}
+
+/// Where the block entity being removed stands: in its cell, or taken out of it.
+enum RemovalRow<'a> {
+    Placed,
+    Detached(&'a mut RemovedRow),
+}
+
+impl RemovalRow<'_> {
+    fn row<'s>(
+        &'s self,
+        entities: &'s sunrise_level::block_entities::BlockEntities,
+        key: (i32, i32, i32),
+    ) -> Option<&'s BlockEntity> {
+        match self {
+            Self::Placed => entities.get(&key),
+            Self::Detached(removed) => Some(&*removed.row),
+        }
+    }
+
+    fn row_mut<'s>(
+        &'s mut self,
+        entities: &'s mut sunrise_level::block_entities::BlockEntities,
+        key: (i32, i32, i32),
+    ) -> Option<&'s mut BlockEntity> {
+        match self {
+            Self::Placed => entities.get_mut(&key),
+            Self::Detached(removed) => Some(&mut *removed.row),
+        }
+    }
+
+    fn generation(
+        &self,
+        entities: &sunrise_level::block_entities::BlockEntities,
+        key: (i32, i32, i32),
+    ) -> Option<u64> {
+        match self {
+            Self::Placed => entities.generation(&key),
+            Self::Detached(removed) => Some(removed.generation),
+        }
+    }
 }
 
 /// Admitted effects from the retiring row's Parts, in the order each phase will apply them.
@@ -841,7 +936,8 @@ impl mod_api::BlockRemovalEffects for RemovalEffects<'_> {
 
 impl GameLevel<'_> {
     fn pop_resource(&mut self, pos: [i32; 3], stack: ItemStack) {
-        if let Some(at) = admitted_pop_position(&mut self.world.random, pos, self.rules.block_drops)
+        if let Some(at) =
+            admitted_pop_position(self.world.random.get_mut(), pos, self.rules.block_drops)
         {
             self.spill.spawns.push(Spawn {
                 random: None,
@@ -864,7 +960,7 @@ impl GameLevel<'_> {
     /// An item `atLowerCornerWithOffset(pos, 0.5, 1.01, 0.5).offsetRandomXZ(random,
     /// 0.7)` with the default pickup delay (`ComposterBlock.extractProduce`).
     pub(in crate::game) fn pop_above(&mut self, pos: BlockPos, item: std::sync::Arc<str>) {
-        let at = removal::jukebox_pop_position(&mut self.world.random, pos);
+        let at = removal::jukebox_pop_position(self.world.random.get_mut(), pos);
         self.spill.spawns.push(Spawn {
             random: None,
             stack: ItemStack::new(&item, 1),
@@ -873,86 +969,38 @@ impl GameLevel<'_> {
             delay: 10,
         });
     }
-    /// `Block.dropFromBlockInteractLootTable` with `Block.popResource` of
-    /// every stack.
+    /// `Block.dropFromBlockInteractLootTable` with `Block.popResource` of every stack.
     pub(in crate::game) fn drop_interact_loot(
         &mut self,
         pos: BlockPos,
         state: BlockStateId,
         table: &'static str,
     ) {
-        let loot = self.loot.clone();
-        let matcher = |predicate: &serde_json::Value, entity: &sunrise_world::loot::LootEntity| {
-            loot.as_ref()
-                .is_some_and(|data| data.entity_matches(predicate, Some(entity)))
-        };
-        let interacting = self.interacting.as_ref().map(|entity| {
-            (
-                entity,
-                &matcher as &dyn Fn(&serde_json::Value, &sunrise_world::loot::LootEntity) -> bool,
-            )
-        });
-        // `LocationCheck` reads from ORIGIN, the block's centre, through the
-        // advancement path's `LocationPredicate` over this level's own state.
-        // The roll draws from a copy of the level random, which the location
-        // reads of the world leave no hand on.
-        let origin = [pos.x, pos.y, pos.z];
-        let centre = origin.map(|c| f64::from(c) + 0.5);
         let source = world_source(
             self.world,
-            origin,
+            [pos.x, pos.y, pos.z],
             &self.facts.get(state).name,
             self.items,
             |key, entity, block| self.encode_live_block_entity(key, entity, block),
+            state,
         );
-        let (block_entity, block_components) = match source {
-            Some(source) => (Some(source.nbt.clone()), Some(source.components.clone())),
-            None => (None, None),
-        };
-        let place = sunrise_world::loot::LootPlace {
-            origin: Some(centre),
-            block_entity,
-            block_components,
-            storage: Some(self.loot_storage.clone()),
-            level: Some(sunrise_world::loot::LootLevel {
-                dimension: self.location.dimension.to_owned(),
-                game_time: self.world.game_time,
-                day_time: self.world.day_time,
-                raining: self.raining,
-                thundering: self.thundering,
-                clocks: self.loot_clocks.clone(),
-            }),
-        };
-        let level = super::location_world::LevelLocation {
-            world: &*self.world,
-            registry: self.registry,
-            facts: self.facts,
-            biomes: self.biomes,
-            items: self.items,
-            collision: self.collision,
-            hoppers: &*self.positions.hoppers,
-            raining: self.raining,
-            thundering: self.thundering,
-            refs: self.location,
-        };
-        let read = |predicate: &serde_json::Value, at: [f64; 3]| {
-            sunrise_sim::advancements::location(predicate, at, &level)
-        };
-        let mut random = self.world.random.clone();
-        let drops = sunrise_world::loot::with_native_loot_place(place, || {
-            self.items.interact_loot(
-                table,
-                self.registry,
-                state,
-                interacting,
-                self.interacting_tool.as_ref(),
-                Some(sunrise_sim::advancements::loot_location(centre, &read)),
-                &mut random,
-                self.rand_sequences,
-                self.seed,
-            )
+        let tool = self.interacting_tool.clone();
+        let drops = self.roll_block_table(BlockTableRoll {
+            table,
+            pos,
+            state,
+            kind: BlockRollKind::Interact,
+            roll: sunrise_items::items::BlockLootRoll {
+                held: tool.as_ref(),
+                ..Default::default()
+            },
+            source: source.as_deref(),
+            entity: None,
         });
-        self.world.random = random;
+        let drops = drops.unwrap_or_else(|error| {
+            log::error!("block interact loot {table} at {pos:?}: {error}");
+            Vec::new()
+        });
         let start = self.spill.spawns.len();
         for stack in drops {
             if &*stack.item != "minecraft:air" && stack.count > 0 {
@@ -967,12 +1015,7 @@ impl GameLevel<'_> {
             table,
         });
     }
-    /// `Block.dropResources(state, level, pos, blockEntity)`: the block's loot
-    /// (from its random sequence, else the level random), with what its block
-    /// entity copies into it, popped at once. While a mod's machine breaks
-    /// the block (`native_machine_destroy_block`), the loot is rolled with its
-    /// `drop_tool` (`dropResources(.., entity, tool)`) and, given `drop_into`,
-    /// kept there instead of popped.
+    /// `Block.dropResources(state, level, pos, blockEntity)` popped at once, or kept in `drop_into` while a mod's machine breaks the block.
     pub fn drop_resources_now(&mut self, pos: BlockPos, state: BlockStateId) {
         let key = (pos.x, pos.y, pos.z);
         let at = [pos.x, pos.y, pos.z];
@@ -981,10 +1024,10 @@ impl GameLevel<'_> {
             let name = &self.facts.get(state).name;
             let current = self.encode_live_block_entity(key, entity, name);
             let saved = live_full_metadata(self.world, key, entity, name, self.items, current);
-            self.pending.record_from(self.world, at, saved);
+            self.pending.record_from(self.world, at, saved, state);
             None
         } else if let Some(tag) = saved_entity(self.world, at) {
-            self.pending.record_saved(at, &tag);
+            self.pending.record_saved(at, &tag, state);
             if self.native_authoritative
                 && mod_api::__private::listened(mod_api::HookId::BlockDrops)
             {
@@ -1053,23 +1096,25 @@ impl GameLevel<'_> {
         let name = self.facts.get(state).name.clone();
         let Some(amount) = self
             .part_break_experience(pos, state, breaker, tool, block_entity)
-            .or_else(|| removal::break_experience(&mut self.world.random, &name))
+            .or_else(|| removal::break_experience(self.world.random.get_mut(), &name))
         else {
             return 0;
         };
         if &*name == "minecraft:spawner" {
             return amount;
         }
+        let clocks = self.clocks.loot_values();
         let ctx = sunrise_items::enchant::EffectContext {
             tool: tool.map(|stack| stack.item.as_ref()),
             items: Some(self.items),
+            clocks: Some(&clocks),
             ..Default::default()
         };
         let experience = self.items.enchantments.modify_value(
             tool,
             "minecraft:block_experience",
             &ctx,
-            &mut self.world.random,
+            self.world.random.get_mut(),
             amount as f32,
         );
         (experience as i32).max(0) as u32
@@ -1098,7 +1143,7 @@ impl GameLevel<'_> {
             .filter(|stack| &*stack.item != "minecraft:air" && stack.count > 0)
             .filter_map(|stack| {
                 let position = admitted_pop_position(
-                    &mut self.world.random,
+                    self.world.random.get_mut(),
                     [pos.x, pos.y, pos.z],
                     self.rules.block_drops,
                 )?;
@@ -1184,7 +1229,7 @@ impl GameLevel<'_> {
         while amount > 0 {
             let value = removal::orb_value(amount);
             amount -= value;
-            let merge_id = self.world.random.next_int_bound(40).unwrap_or(0);
+            let merge_id = self.world.random.get_mut().next_int_bound(40).unwrap_or(0);
             self.spill.orbs.push((at, value, merge_id));
         }
     }
@@ -1202,26 +1247,61 @@ impl GameLevel<'_> {
         old: BlockStateId,
         side_effects: bool,
     ) -> RemovingBlockEntity {
+        self.pre_remove_row(pos, old, side_effects, RemovalRow::Placed)
+    }
+
+    /// `pre_remove_entity` for a row taken out of its cell: the row, and what stands at `pos` now, are never swapped.
+    pub fn pre_remove_detached(
+        &mut self,
+        pos: BlockPos,
+        old: BlockStateId,
+        side_effects: bool,
+        removed: &mut RemovedRow,
+    ) -> RemovingBlockEntity {
+        self.pre_remove_row(pos, old, side_effects, RemovalRow::Detached(removed))
+    }
+
+    fn pre_remove_row(
+        &mut self,
+        pos: BlockPos,
+        old: BlockStateId,
+        side_effects: bool,
+        mut from: RemovalRow<'_>,
+    ) -> RemovingBlockEntity {
         let key = (pos.x, pos.y, pos.z);
-        self.unpack_loot(super::container_loot_level::LootTarget::Block(key), None);
+        match &mut from {
+            RemovalRow::Placed => {
+                self.unpack_loot(super::container_loot_level::LootTarget::Block(key), None);
+            }
+            RemovalRow::Detached(removed) => self.unpack_removed_loot(key, removed),
+        }
         // `Containers.dropItemStack` splits the original stack before adding the item.
         // A saved-only row has no live slots to drain. Take its backing data here, so a
         // join listener that replaces this cell again cannot decode the same stack twice.
-        if let Some(tag) = self.take_saved_entity(pos) {
+        if matches!(from, RemovalRow::Placed)
+            && let Some(tag) = self.take_saved_entity(pos)
+        {
             self.positions.hoppers.remove(&key);
             if side_effects {
                 self.drop_saved_contents(pos, old, tag);
             }
             return RemovingBlockEntity::Saved;
         }
-        // Sculk blocks and creaking hearts notice their removal on their own tick.
-        if matches!(
-            self.world.block_entities.get(&key),
-            Some(BlockEntity::Sculk(_) | BlockEntity::CreakingHeart(_))
-        ) {
+        // Sculk blocks notice their removal on their own tick.
+        if let Some(BlockEntity::Sculk(e)) = from.row(&self.world.block_entities, key) {
+            if side_effects
+                && e.kind == sunrise_level::sculk::SculkKind::Shrieker
+                && self.is_shrieking_shrieker(old)
+            {
+                self.events.push(LevelEvent::SculkShriekerRemoved {
+                    pos,
+                    old,
+                    warning_level: e.warning_level,
+                });
+            }
             return RemovingBlockEntity::OwnTick;
         }
-        let generation = self.world.block_entities.generation(&key);
+        let generation = from.generation(&self.world.block_entities, key);
         // A mod's block entity answers its parts in place (its slot, so its
         // attachments, stay until `put`), as vanilla's override runs on `this`.
         let mut effects = RemovalEffects {
@@ -1233,25 +1313,48 @@ impl GameLevel<'_> {
         };
         if side_effects
             && matches!(
-                self.world.block_entities.get(&key),
+                from.row(&self.world.block_entities, key),
                 Some(BlockEntity::Mod(_))
             )
             && mod_api::__private::has_part_hook(mod_api::HookId::PreRemoveSideEffects)
-            && let Some((lease, BlockEntity::Mod(entity))) = self.world.block_entities.take(&key)
         {
-            let data =
-                super::native_hooks::block_entity_read::ResidentReadBlockEntity::stored(&entity);
-            self.native_pre_remove_side_effects(
-                pos,
-                old,
-                mod_api::BlockEntityDataView::new(&data),
-                &mut effects,
-            );
-            self.world
-                .block_entities
-                .put(lease, BlockEntity::Mod(entity));
+            match &mut from {
+                RemovalRow::Placed => {
+                    if let Some((lease, BlockEntity::Mod(entity))) =
+                        self.world.block_entities.take(&key)
+                    {
+                        let data =
+                            super::native_hooks::block_entity_read::ResidentReadBlockEntity::stored(
+                                &entity,
+                            );
+                        self.native_pre_remove_side_effects(
+                            pos,
+                            old,
+                            mod_api::BlockEntityDataView::new(&data),
+                            &mut effects,
+                        );
+                        self.world
+                            .block_entities
+                            .put(lease, BlockEntity::Mod(entity));
+                    }
+                }
+                RemovalRow::Detached(removed) => {
+                    if let BlockEntity::Mod(entity) = &*removed.row {
+                        let data =
+                            super::native_hooks::block_entity_read::ResidentReadBlockEntity::stored(
+                                entity,
+                            );
+                        self.native_pre_remove_side_effects(
+                            pos,
+                            old,
+                            mod_api::BlockEntityDataView::new(&data),
+                            &mut effects,
+                        );
+                    }
+                }
+            }
         }
-        let entity = self.world.block_entities.get(&key);
+        let entity = from.row(&self.world.block_entities, key);
         let name = self.facts.get(old).name.clone();
         // BaseContainerBlockEntity.preRemoveSideEffects: Containers.dropContents
         // visits every declared slot, even if its empty storage hasn't been materialized.
@@ -1270,10 +1373,8 @@ impl GameLevel<'_> {
             match kind {
                 PreRemove::Contents { slots, furnace } => {
                     for slot in 0..if effects.keep_contents { 0 } else { slots } {
-                        let stack = self
-                            .world
-                            .block_entities
-                            .get_mut(&key)
+                        let stack = from
+                            .row_mut(&mut self.world.block_entities, key)
                             .and_then(|row| row.slots_mut().get_mut(slot))
                             .and_then(Option::take);
                         self.drop_item_stack(pos, stack);
@@ -1281,7 +1382,8 @@ impl GameLevel<'_> {
                     // AbstractFurnaceBlockEntity.preRemoveSideEffects: then the
                     // experience of what it made, at the block's centre.
                     if furnace
-                        && let Some(BlockEntity::Furnace(f)) = self.world.block_entities.get(&key)
+                        && let Some(BlockEntity::Furnace(f)) =
+                            from.row(&self.world.block_entities, key)
                     {
                         let at = [
                             f64::from(pos.x) + 0.5,
@@ -1292,14 +1394,14 @@ impl GameLevel<'_> {
                             let xp = sunrise_level::containers::create_experience(
                                 count,
                                 experience,
-                                &mut self.world.random,
+                                self.world.random.get_mut(),
                             );
                             self.award_orbs(at, xp);
                         }
                     }
                 }
                 PreRemove::Campfire => {
-                    let items = match self.world.block_entities.get_mut(&key) {
+                    let items = match from.row_mut(&mut self.world.block_entities, key) {
                         Some(BlockEntity::Campfire(c)) => std::mem::take(&mut c.items),
                         _ => Default::default(),
                     };
@@ -1311,14 +1413,15 @@ impl GameLevel<'_> {
                     // popOutTheItem: removeTheItem stops a playing song (its
                     // events and a neighbour update), the record pops, and
                     // onSongChanged updates the neighbours again.
-                    if let Some(BlockEntity::Jukebox(j)) = self.world.block_entities.get_mut(&key)
+                    if let Some(BlockEntity::Jukebox(j)) =
+                        from.row_mut(&mut self.world.block_entities, key)
                         && let Some(record) = j.items[0].take()
                     {
                         if j.playing {
                             self.jukebox_stopped(pos, old);
                             neighbour_updates += 1;
                         }
-                        let at = removal::jukebox_pop_position(&mut self.world.random, pos);
+                        let at = removal::jukebox_pop_position(self.world.random.get_mut(), pos);
                         self.spawn_removal_item(record, at, None);
                         neighbour_updates += 1;
                     }
@@ -1336,7 +1439,7 @@ impl GameLevel<'_> {
                     };
                     if has_book
                         && let Some(BlockEntity::Lectern(l)) =
-                            self.world.block_entities.get_mut(&key)
+                            from.row_mut(&mut self.world.block_entities, key)
                         && let Some(book) = l.book.take()
                     {
                         self.spawn_removal_item(
@@ -1346,9 +1449,17 @@ impl GameLevel<'_> {
                         );
                     }
                 }
+                PreRemove::CreakingHeart => {
+                    if let Some(BlockEntity::CreakingHeart(h)) =
+                        from.row_mut(&mut self.world.block_entities, key)
+                        && let Some(creaking) = h.creaking.take()
+                    {
+                        self.events
+                            .push(LevelEvent::CreakingHeartRemoved { pos, creaking });
+                    }
+                }
                 PreRemove::ShulkerBox
                 | PreRemove::SculkShrieker
-                | PreRemove::CreakingHeart
                 | PreRemove::Beacon
                 | PreRemove::Nothing => {}
             }
@@ -1421,6 +1532,49 @@ impl GameLevel<'_> {
         }
         neighbour_updates
     }
+    /// `finish_remove_entity` for a detached row: the cell keeps whatever row stands in it, and so its fields.
+    pub fn finish_remove_detached(
+        &mut self,
+        pos: BlockPos,
+        old: BlockStateId,
+        removal: RemovingBlockEntity,
+        removed: RemovedRow,
+    ) -> u8 {
+        let key = (pos.x, pos.y, pos.z);
+        // Headless levels cannot rely on a renderer to discard a replaced gateway.
+        if &*self.facts.get(old).name == "minecraft:end_gateway" {
+            self.positions.gateways.remove(&[pos.x, pos.y, pos.z]);
+        }
+        let (kind, neighbour_updates) = match removal {
+            RemovingBlockEntity::OwnTick | RemovingBlockEntity::Saved => return 0,
+            RemovingBlockEntity::Resident {
+                kind,
+                neighbor_updates,
+                ..
+            } => (kind, neighbor_updates),
+        };
+        // What sits by position belongs to the row standing there; with none, it was the removed row's.
+        if self.world.block_entities.get(&key).is_none() {
+            self.positions.hoppers.remove(&key);
+            self.world.block_names.remove(&key);
+            self.world.forget_block_entity_source(key);
+        }
+        match kind {
+            PreRemove::Jukebox => self.jukebox_stopped(pos, old),
+            PreRemove::Beacon => self.events.push(LevelEvent::Sound {
+                pos,
+                sound: "minecraft:block.beacon.deactivate".into(),
+                source: None,
+                volume: 1.0,
+                pitch: 1.0,
+            }),
+            _ => {}
+        }
+        self.spill
+            .removed
+            .push(([pos.x, pos.y, pos.z], *removed.row));
+        neighbour_updates
+    }
     /// `ItemEntity` with random or explicit velocity, followed by `setDefaultPickUpDelay`.
     fn spawn_removal_item(&mut self, stack: ItemStack, pos: [f64; 3], motion: Option<[f64; 3]>) {
         self.spill.spawns.push(Spawn {
@@ -1473,15 +1627,7 @@ impl GameLevel<'_> {
             PreRemove::Contents { slots, .. } if &*name == "minecraft:decorated_pot" => {
                 // Containers.dropContents reads getTheItem, which unpacks the loot table.
                 let mut tag = tag;
-                super::decorated_pot::unpack_loot(
-                    &mut tag,
-                    self.loot.as_deref(),
-                    &mut self.world.random,
-                    self.rand_sequences,
-                    self.seed,
-                    self.items,
-                    sunrise_world::loot::ContainerLootContext::default(),
-                );
+                self.unpack_saved_pot_loot(&mut tag);
                 let mut items = vec![None; slots];
                 items[0] = tag.get("item").and_then(sunrise_sim::save::item_from_nbt);
                 items
@@ -1490,17 +1636,47 @@ impl GameLevel<'_> {
                 sunrise_sim::save::decode_items(tag.get("Items"), slots)
             }
             PreRemove::Campfire => sunrise_sim::save::decode_items(tag.get("Items"), 4),
+            PreRemove::CreakingHeart => {
+                if let Some((_, BlockEntity::CreakingHeart(h))) =
+                    sunrise_sim::save::decode_block_entity(&tag)
+                    && let Some(creaking) = h.creaking
+                {
+                    self.events
+                        .push(LevelEvent::CreakingHeartRemoved { pos, creaking });
+                }
+                return;
+            }
+            PreRemove::SculkShrieker => {
+                if self.is_shrieking_shrieker(old)
+                    && let Some((_, BlockEntity::Sculk(e))) =
+                        sunrise_sim::save::decode_block_entity(&tag)
+                    && e.kind == sunrise_level::sculk::SculkKind::Shrieker
+                {
+                    self.events.push(LevelEvent::SculkShriekerRemoved {
+                        pos,
+                        old,
+                        warning_level: e.warning_level,
+                    });
+                }
+                return;
+            }
             _ => return,
         };
         for stack in items {
             self.drop_item_stack(pos, stack);
         }
     }
+    fn is_shrieking_shrieker(&self, state: BlockStateId) -> bool {
+        self.registry
+            .state(state)
+            .and_then(|s| s.properties.get("shrieking"))
+            .is_some_and(|v| v == "true")
+    }
     /// `Containers.dropItemStack` of one slot (an empty one still draws its spot).
     pub fn drop_item_stack(&mut self, pos: BlockPos, stack: Option<ItemStack>) {
         let stack = stack.filter(|s| &*s.item != "minecraft:air");
         let count = stack.as_ref().map_or(0, |s| s.count);
-        for piece in removal::drop_item_stack(&mut self.world.random, pos, count) {
+        for piece in removal::drop_item_stack(self.world.random.get_mut(), pos, count) {
             let Some(stack) = &stack else { break };
             self.spill.spawns.push(Spawn {
                 random: None,

@@ -1,0 +1,3 @@
+# Loot-facts NBT and seat reads boot a server fixture in a child process.
+sunrise-gameplay game::server_side::loot_facts::tests::a_roll_reads_the_saved_nbt_of_entity_and_player_subjects lib daily child-process
+sunrise-gameplay game::server_side::loot_facts::tests::a_roll_reads_the_seats_of_player_and_entity_subjects lib daily child-process

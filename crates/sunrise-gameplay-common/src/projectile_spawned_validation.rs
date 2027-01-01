@@ -5,7 +5,7 @@ pub fn requirements_supported(value: &Value) -> bool {
     if value.is_null() {
         return true;
     }
-    match value["condition"].as_str() {
+    match value["type"].as_str() {
         Some("minecraft:entity_properties") => {
             value["entity"] == "this"
                 && value["predicate"].as_object().is_some_and(|p| {
@@ -50,10 +50,10 @@ mod tests {
     #[test]
     fn fire_flags_refuse_before_effect_admission() {
         assert!(!requirements_supported(
-            &json!({"condition":"minecraft:entity_properties","entity":"this","predicate":{"minecraft:flags":{"is_on_fire":true}}})
+            &json!({"type":"minecraft:entity_properties","entity":"this","predicate":{"minecraft:flags":{"is_on_fire":true}}})
         ));
         assert!(requirements_supported(
-            &json!({"condition":"minecraft:entity_properties","entity":"this","predicate":{"type":"minecraft:arrow"}})
+            &json!({"type":"minecraft:entity_properties","entity":"this","predicate":{"type":"minecraft:arrow"}})
         ));
     }
     #[test]

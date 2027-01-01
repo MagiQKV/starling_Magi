@@ -7,7 +7,7 @@
 //! by the host: [`MobEvent::EnterHive`]); the hive lets them out
 //! (`crate::beehive`).
 use super::{
-    Damage, DamageKind, Mob, MobEvent, MobWorld, Species, Who,
+    Damage, DamageKind, Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld, Species, Who,
     control::{LookKind, MoveKind},
     goals::{
         Breed, Cx, Float, FollowParent, Goal, HurtByTarget, MOVE, MeleeAttack, NearestTarget,
@@ -16,9 +16,11 @@ use super::{
     nav::NavKind,
     path::PathType,
 };
+use crate::fast_hash::FxHashMap;
+use crate::store::base::{BaseFlags, EntityBase};
 use crate::{beehive::BeehiveExt, health::DamageLevel};
-use std::{collections::HashMap, ops::ControlFlow};
-use sunrise_core::random::{LegacyRandom, RandomSource};
+use std::ops::ControlFlow;
+use sunrise_core::random::RandomSource;
 
 const FLAG_ROLL: u8 = 2;
 const FLAG_HAS_STUNG: u8 = 4;
@@ -217,16 +219,20 @@ pub fn angry(m: &Mob, w: &MobWorld) -> bool {
     get(m).is_some_and(|b| b.anger_end > 0 && b.anger_end > w.game_time)
 }
 /// `NeutralMob.stopBeingAngry`.
-pub fn stop_being_angry(m: &mut Mob) {
-    stop_being_angry_with_world(m, None);
+pub fn stop_being_angry(m: &mut Mob, base: &EntityBase) {
+    stop_being_angry_with_world(m, base.tick_count, None);
 }
 
-fn stop_being_angry_with_world(m: &mut Mob, world: Option<&MobWorld>) {
+fn stop_being_angry_with_world(
+    m: &mut Mob,
+    tick: u32,
+    world: Option<(&mut EntityBase, MobSyncedRef<'_>, &MobWorld)>,
+) {
     m.ai.last_hurt_by = None;
     m.ai.last_hurt_by_ref = None;
-    m.ai.last_hurt_by_time = m.age as i32;
-    if let Some(world) = world {
-        m.set_ai_target(world, None);
+    m.ai.last_hurt_by_time = tick as i32;
+    if let Some((base, synced, world)) = world {
+        m.set_ai_target(base, synced, world, None);
     } else {
         m.ai.target = None;
     }
@@ -235,9 +241,9 @@ fn stop_being_angry_with_world(m: &mut Mob, world: Option<&MobWorld>) {
     b.anger_end = -1;
 }
 /// `NeutralMob.playerDied`: the anger at the player who died ends.
-pub fn forgive_dead_player(m: &mut Mob) {
+pub fn forgive_dead_player(m: &mut Mob, base: &EntityBase) {
     if get(m).and_then(|b| b.angry_at) == Some(Who::Player) {
-        stop_being_angry(m);
+        stop_being_angry(m, base);
     }
 }
 /// `Bee.startPersistentAngerTimer`: 20 to 39 seconds.
@@ -253,7 +259,12 @@ fn valid_player_target(w: &MobWorld) -> bool {
             .is_some_and(|p| !p.creative && !p.spectator)
 }
 /// `NeutralMob.updatePersistentAnger(level, false)`.
-fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
+fn update_persistent_anger(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &MobWorld,
+) {
     let previous = m.ai.target;
     let angry_at = get(m).and_then(|b| b.angry_at);
     let dead_mob = |who: Who| match who {
@@ -264,7 +275,7 @@ fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
         && dead_mob(p)
         && angry_at == Some(p)
     {
-        stop_being_angry_with_world(m, Some(w));
+        stop_being_angry_with_world(m, base.tick_count, Some((&mut *base, synced, w)));
         return;
     }
     if let Some(target) = m.ai.target
@@ -274,10 +285,10 @@ fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
         start_anger_timer(m, w);
     }
     if angry_at.is_some() && !angry(m, w) {
-        stop_being_angry_with_world(m, Some(w));
+        stop_being_angry_with_world(m, base.tick_count, Some((&mut *base, synced, w)));
     }
     if angry_at == Some(Who::Player) && !valid_player_target(w) {
-        stop_being_angry_with_world(m, Some(w));
+        stop_being_angry_with_world(m, base.tick_count, Some((&mut *base, synced, w)));
     }
 }
 /// `beeCanTarget`: angry and still armed.
@@ -289,7 +300,7 @@ fn can_target(m: &Mob, w: &MobWorld) -> bool {
 
 /// `Bee.tick` after `super.tick()`: nectar drips (positions drawn from the
 /// level's random even on the server), then the roll.
-pub fn tick(m: &mut Mob, level_random: &mut LegacyRandom) {
+pub fn tick(m: &mut Mob, level_random: &mut impl RandomSource) {
     if has_nectar(m) && get(m).is_some_and(|b| b.crops_grown < 10) && m.random.next_float() < 0.05 {
         let mut i = 0;
         while i < m.random.next_int_bound(2).unwrap_or(0) + 1 {
@@ -307,7 +318,7 @@ pub fn tick(m: &mut Mob, level_random: &mut LegacyRandom) {
     };
 }
 /// `Bee.aiStep` after `super.aiStep()`.
-pub fn ai_step(m: &mut Mob, w: &MobWorld) {
+pub fn ai_step(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
     let b = st(m);
     for c in [
         &mut b.stay_out_of_hive,
@@ -320,10 +331,10 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld) {
     }
     let close = m
         .target_info(w)
-        .is_some_and(|t| m.distance_sqr(t.position) < 4.0);
+        .is_some_and(|t| m.distance_sqr(base, t.position) < 4.0);
     let roll = angry(m, w) && !has_stung(m) && close;
     set_flag(m, FLAG_ROLL, roll);
-    if m.age.is_multiple_of(20) && !hive_valid(m, w) {
+    if base.tick_count.is_multiple_of(20) && !hive_valid(m, base, w) {
         st(m).hive = None;
     }
 }
@@ -338,6 +349,8 @@ pub(super) enum ServerAiStage {
 /// Finish each hurt before the next part of `Bee.customServerAiStep` runs.
 pub(super) fn server_ai_step(
     m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     mut stage: ServerAiStage,
@@ -349,11 +362,11 @@ pub(super) fn server_ai_step(
                 let next = ServerAiStage::AfterDrowning {
                     stung: has_stung(m),
                 };
-                let in_water = m.fluids.in_water;
+                let in_water = base.flags.contains(BaseFlags::IN_WATER);
                 let b = st(m);
                 b.under_water = if in_water { b.under_water + 1 } else { 0 };
                 if b.under_water > 20 {
-                    m.damage(level, 1.0, Damage::of(DamageKind::Drown));
+                    m.damage(base, synced, level, 1.0, Damage::of(DamageKind::Drown));
                     if m.damage_completion.is_some() {
                         return ControlFlow::Break(next);
                     }
@@ -371,8 +384,8 @@ pub(super) fn server_ai_step(
                             .unwrap_or(1)
                             == 0
                     {
-                        let health = m.health;
-                        m.damage(level, health, Damage::of(DamageKind::Generic));
+                        let health = synced.health();
+                        m.damage(base, synced, level, health, Damage::of(DamageKind::Generic));
                         if m.damage_completion.is_some() {
                             return ControlFlow::Break(ServerAiStage::AfterStingerExpiry);
                         }
@@ -384,7 +397,7 @@ pub(super) fn server_ai_step(
                 if !has_nectar(m) {
                     st(m).ticks_without_nectar += 1;
                 }
-                update_persistent_anger(m, w);
+                update_persistent_anger(m, base, synced.read(), w);
                 return ControlFlow::Continue(());
             }
         };
@@ -399,7 +412,7 @@ pub fn hurt(m: &mut Mob) {
 /// the stinger and the poison, and the sound, only when the hit lands
 /// (`MobEvent::Sting`); a refused hit puts the stinger and the anger back.
 pub fn sting(m: &mut Mob, who: Who, cx: &mut Cx) {
-    let from = [m.core.position.x, m.core.position.y, m.core.position.z];
+    let from = cx.base.position().components();
     let amount = (m.attrs.attack_damage as i32) as f32;
     // `Bee.doHurtTarget`: any living target is poisoned when the hit lands,
     // 10 s on normal and 18 s on hard. Easy adds none.
@@ -410,7 +423,7 @@ pub fn sting(m: &mut Mob, who: Who, cx: &mut Cx) {
     };
     let source = Damage {
         kind: DamageKind::Sting,
-        attacker: Some(Who::Mob(m.core.id)),
+        attacker: Some(Who::Mob(cx.base.id.get())),
         from: Some(from),
         direct: None,
         direct_on_fire: false,
@@ -435,15 +448,19 @@ pub fn sting(m: &mut Mob, who: Who, cx: &mut Cx) {
         target: m.ai.target,
     };
     set_has_stung(m, true);
-    stop_being_angry_with_world(m, Some(cx.w));
+    stop_being_angry_with_world(
+        m,
+        cx.base.tick_count,
+        Some((&mut *cx.base, cx.synced.read(), cx.w)),
+    );
     st(m).undo = Some(undo);
 }
 /// `Bee.doHurtTarget`'s sting landed: the stinger and the calm-down stay.
 /// Returns whether its sting is heard: `Entity.playSound` skips a silent
 /// entity.
-pub fn sting_landed(m: &mut Mob) -> bool {
+pub fn sting_landed(m: &mut Mob, synced: MobSyncedRef<'_>) -> bool {
     st(m).undo = None;
-    !m.silent
+    !synced.silent()
 }
 /// `Bee.doHurtTarget`'s sting was refused (`hurtServer` reported no hurt): the
 /// bee keeps the stinger and the anger `sting` took from it.
@@ -463,26 +480,27 @@ pub fn sting_refused(m: &mut Mob) {
 
 // --- places -------------------------------------------------------------------
 
-fn block_pos(m: &Mob) -> [i32; 3] {
-    [
-        m.core.position.x.floor() as i32,
-        m.core.position.y.floor() as i32,
-        m.core.position.z.floor() as i32,
-    ]
+fn block_pos(base: &EntityBase) -> [i32; 3] {
+    let p = base.position();
+    [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
 }
 /// `Bee.closerThan`: `Vec3i.closerThan` from the bee's block.
-fn closer_than(m: &Mob, p: [i32; 3], dist: i32) -> bool {
-    let b = block_pos(m);
+fn closer_than(base: &EntityBase, p: [i32; 3], dist: i32) -> bool {
+    let b = block_pos(base);
     let d = |i: usize| f64::from(p[i]) - f64::from(b[i]);
     d(0) * d(0) + d(1) * d(1) + d(2) * d(2) < f64::from(dist * dist)
 }
-fn too_far(m: &Mob, p: [i32; 3]) -> bool {
-    !closer_than(m, p, 48)
+fn too_far(base: &EntityBase, p: [i32; 3]) -> bool {
+    !closer_than(base, p, 48)
 }
 /// `Bee.getBeehiveBlockEntity`: the hive's block entity, unless too far.
-fn hive_entity<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a crate::beehive::Beehive> {
+fn hive_entity<'a>(
+    m: &Mob,
+    base: &EntityBase,
+    w: &'a MobWorld,
+) -> Option<&'a crate::beehive::Beehive> {
     let h = get(m)?.hive?;
-    if too_far(m, h) {
+    if too_far(base, h) {
         return None;
     }
     match w.world.block_entities.get(&(h[0], h[1], h[2])) {
@@ -490,12 +508,15 @@ fn hive_entity<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a crate::beehive::Beehi
         _ => None,
     }
 }
-fn hive_valid(m: &Mob, w: &MobWorld) -> bool {
-    hive_entity(m, w).is_some()
+fn hive_valid(m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
+    hive_entity(m, base, w).is_some()
 }
 /// `BeehiveBlockEntity.isFireNearby`: fire (not soul fire) next to the hive.
-fn hive_near_fire(m: &Mob, w: &MobWorld) -> bool {
-    let Some(h) = get(m).and_then(|b| b.hive).filter(|_| hive_valid(m, w)) else {
+fn hive_near_fire(m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
+    let Some(h) = get(m)
+        .and_then(|b| b.hive)
+        .filter(|_| hive_valid(m, base, w))
+    else {
         return false;
     };
     (-1..=1).any(|dx| {
@@ -504,23 +525,26 @@ fn hive_near_fire(m: &Mob, w: &MobWorld) -> bool {
         })
     })
 }
-/// `EnvironmentAttributes.BEES_STAY_IN_HIVE`: the overworld's night, or rain.
+/// `EnvironmentAttributes.BEES_STAY_IN_HIVE`: the level's night and weather layers.
 pub fn bees_stay_in_hive(w: &MobWorld) -> bool {
-    let night = w.dimension_type.has_timeline("minecraft:day")
-        && (12542..23460).contains(&w.day_time.rem_euclid(24000));
-    night || w.raining
+    w.env.bees_stay_in_hive
+}
+/// `EnvironmentAttributes.BEES_STAY_IN_HIVE` at `at` through `MobWorld::env`.
+pub fn bees_stay_in_hive_at(w: &MobWorld, at: sunrise_core::geometry::Vec3) -> bool {
+    w.env_bool(&super::world::BEES_STAY_IN_HIVE, at)
+        .unwrap_or(w.env.bees_stay_in_hive)
 }
 fn tired_of_looking_for_nectar(m: &Mob) -> bool {
     get(m).is_some_and(|b| b.ticks_without_nectar > 3600)
 }
 /// `Bee.wantsToEnterHive`.
-fn wants_to_enter_hive(m: &Mob, w: &MobWorld) -> bool {
+fn wants_to_enter_hive(m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
     let Some(b) = get(m) else { return false };
     if b.stay_out_of_hive > 0 || b.pollinating || has_stung(m) || m.ai.target.is_some() {
         return false;
     }
-    (has_nectar(m) || tired_of_looking_for_nectar(m) || bees_stay_in_hive(w))
-        && !hive_near_fire(m, w)
+    (has_nectar(m) || tired_of_looking_for_nectar(m) || bees_stay_in_hive_at(w, base.position()))
+        && !hive_near_fire(m, base, w)
 }
 /// `Bee.setHivePos`.
 pub fn set_hive(m: &mut Mob, hive: Option<[i32; 3]>) {
@@ -583,13 +607,19 @@ fn manhattan_box(o: [i32; 3], rx: i32, ry: i32, rz: i32) -> Vec<[i32; 3]> {
     out
 }
 /// `Bee.pathfindRandomlyTowards`.
-fn pathfind_randomly_towards(m: &mut Mob, w: &MobWorld, p: [i32; 3]) {
+fn pathfind_randomly_towards(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &MobWorld,
+    p: [i32; 3],
+) {
     let target = [
         f64::from(p[0]) + 0.5,
         f64::from(p[1]),
         f64::from(p[2]) + 0.5,
     ];
-    let here = block_pos(m);
+    let here = block_pos(base);
     let y_delta = target[1] as i32 - here[1];
     let y_adjust = if y_delta > 2 {
         4
@@ -605,9 +635,9 @@ fn pathfind_randomly_towards(m: &mut Mob, w: &MobWorld, p: [i32; 3]) {
         (6, 8)
     };
     let max_rad = f64::from((std::f64::consts::PI / 10.0) as f32);
-    if let Some(at) = m.air_random_pos_towards(w, h, v, y_adjust, target, max_rad) {
+    if let Some(at) = m.air_random_pos_towards(base, w, h, v, y_adjust, target, max_rad) {
         m.ai.nav.max_visited_multiplier = 0.5;
-        m.nav_move_to(w, at, 1.0);
+        m.nav_move_to(base, synced, w, at, 1.0);
     }
 }
 
@@ -665,10 +695,10 @@ impl BecomeAngryTarget {
         Self(
             NearestTarget::player(true)
                 .interval(10)
-                .gate(can_target)
+                .gate(|m, _, w| can_target(m, w))
                 // NeutralMob.isAngryAt: the persistent anger target, or
                 // every player under the `universal_anger` rule.
-                .when(|m, w| {
+                .when(|m, _, w| {
                     get(m).is_some_and(|b| {
                         b.angry_at == Some(Who::Player)
                             || (w.universal_anger && b.angry_at.is_none() && angry(m, w))
@@ -720,18 +750,15 @@ impl Goal for EnterHive {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        let at = cx.base.position();
         let close = get(m).and_then(|b| b.hive).is_some_and(|h| {
             let d = |i: usize, v: f64| f64::from(h[i]) + 0.5 - v;
-            let (x, y, z) = (
-                d(0, m.core.position.x),
-                d(1, m.core.position.y),
-                d(2, m.core.position.z),
-            );
+            let (x, y, z) = (d(0, at.x), d(1, at.y), d(2, at.z));
             x * x + y * y + z * z < 4.0
         });
         let mut enter = false;
-        if close && wants_to_enter_hive(m, cx.w) {
-            match hive_entity(m, cx.w).map(|h| h.full()) {
+        if close && wants_to_enter_hive(m, cx.base, cx.w) {
+            match hive_entity(m, cx.base, cx.w).map(|h| h.full()) {
                 Some(false) => enter = true,
                 Some(true) => st(m).hive = None,
                 None => {}
@@ -745,9 +772,12 @@ impl Goal for EnterHive {
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        if let Some(hive) = get(m).and_then(|b| b.hive).filter(|_| hive_valid(m, cx.w)) {
+        if let Some(hive) = get(m)
+            .and_then(|b| b.hive)
+            .filter(|_| hive_valid(m, cx.base, cx.w))
+        {
             cx.events.push(MobEvent::EnterHive {
-                mob: m.core.id,
+                mob: cx.base.id.get(),
                 hive,
             });
         }
@@ -782,7 +812,7 @@ impl Goal for ValidateHive {
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(h) = get(m).and_then(|b| b.hive)
             && cx.w.world.loaded(h[0], h[2])
-            && !hive_valid(m, cx.w)
+            && !hive_valid(m, cx.base, cx.w)
         {
             drop_hive(m);
         }
@@ -836,17 +866,23 @@ struct Pollinate {
     ticks: i32,
     /// `unreachableFlowerCache`: flowers and the game time until which they
     /// count as out of reach.
-    unreachable: HashMap<[i32; 3], i64>,
+    unreachable: FxHashMap<[i32; 3], i64>, // LOOKUP
 }
 impl Pollinate {
     fn long_enough(&self) -> bool {
         self.successful > 400
     }
     /// `findNearbyFlower`: the first reachable flower, nearest first.
-    fn find_flower(&mut self, m: &mut Mob, w: &MobWorld) -> Option<[i32; 3]> {
-        let mut cache = HashMap::new();
+    fn find_flower(
+        &mut self,
+        m: &mut Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        w: &MobWorld,
+    ) -> Option<[i32; 3]> {
+        let mut cache = FxHashMap::default(); // LOOKUP
         let mut found = None;
-        for p in manhattan_box(block_pos(m), 5, 5, 5) {
+        for p in manhattan_box(block_pos(base), 5, 5, 5) {
             if !attracts_bees(w, p) {
                 continue;
             }
@@ -855,7 +891,9 @@ impl Pollinate {
                 cache.insert(p, until);
                 continue;
             }
-            if m.create_path_to(w, p, 1).is_some_and(|path| path.reached) {
+            if m.create_path_to(base, synced, w, p, 1)
+                .is_some_and(|path| path.reached)
+            {
                 found = Some(p);
                 break;
             }
@@ -888,14 +926,14 @@ impl Goal for Pollinate {
         let usable =
             if get(m).is_some_and(|b| b.flower_cooldown > 0) || has_nectar(m) || cx.w.raining {
                 false
-            } else if let Some(p) = self.find_flower(m, cx.w) {
+            } else if let Some(p) = self.find_flower(m, cx.base, cx.synced.read(), cx.w) {
                 st(m).flower = Some(p);
                 let at = [
                     f64::from(p[0]) + 0.5,
                     f64::from(p[1]) + 0.5,
                     f64::from(p[2]) + 0.5,
                 ];
-                m.nav_move_to(cx.w, at, f64::from(1.2_f32));
+                m.nav_move_to(cx.base, cx.synced.read(), cx.w, at, f64::from(1.2_f32));
                 true
             } else {
                 let cooldown = next_int(m, 20, 60);
@@ -937,7 +975,7 @@ impl Goal for Pollinate {
         true
     }
     #[inline]
-    fn tick(&mut self, m: &mut Mob, _cx: &mut Cx) {
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         let Some(f) = get(m).and_then(|b| b.flower) else {
             return;
         };
@@ -953,13 +991,13 @@ impl Goal for Pollinate {
             f64::from(f[1]) + f64::from(0.6_f32),
             f64::from(f[2]) + 0.5,
         ];
-        if m.distance_to(flower) > 1.0 {
+        if m.distance_to(cx.base, flower) > 1.0 {
             self.hover = Some(flower);
             self.set_wanted(m);
             return;
         }
         let hover = *self.hover.get_or_insert(flower);
-        let arrived = m.distance_to(hover) <= 0.1;
+        let arrived = m.distance_to(cx.base, hover) <= 0.1;
         if !arrived && self.ticks > 600 {
             drop_flower(m);
             return;
@@ -982,8 +1020,8 @@ impl Goal for Pollinate {
         self.successful += 1;
         if m.random.next_float() < 0.05 && self.successful > self.last_sound + 60 {
             self.last_sound = self.successful;
-            if !m.silent {
-                let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+            if !cx.synced.silent() {
+                let at = cx.base.position().components();
                 m.outbox
                     .push(MobEvent::Sound("entity.bee.pollinate", at, 1.0, 1.0));
             }
@@ -1009,7 +1047,7 @@ impl Goal for LocateHive {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         let b = get(m);
         let usable = b.is_some_and(|b| b.hive_cooldown == 0 && b.hive.is_none())
-            && wants_to_enter_hive(m, cx.w);
+            && wants_to_enter_hive(m, cx.base, cx.w);
         usable && calm(m, cx.w)
     }
     #[inline]
@@ -1019,7 +1057,7 @@ impl Goal for LocateHive {
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         st(m).hive_cooldown = 200;
-        let hives = hives_with_space(m, cx.w);
+        let hives = hives_with_space(cx.base, cx.w);
         let b = st(m);
         let pick = hives
             .iter()
@@ -1045,8 +1083,8 @@ fn is_bee_home(w: &MobWorld, p: [i32; 3]) -> bool {
 
 /// `findNearbyHivesWithSpace`: the bee homes (`PoiTypeTags.BEE_HOME`)
 /// within 20 blocks whose hive has room, nearest first.
-fn hives_with_space(m: &Mob, w: &MobWorld) -> Vec<[i32; 3]> {
-    let here = block_pos(m);
+fn hives_with_space(base: &EntityBase, w: &MobWorld) -> Vec<[i32; 3]> {
+    let here = block_pos(base);
     let dist = |p: &[i32; 3]| {
         let d = |i: usize| i64::from(p[i] - here[i]);
         d(0) * d(0) + d(1) * d(1) + d(2) * d(2)
@@ -1073,8 +1111,8 @@ struct GoToHive {
     stuck: i32,
 }
 impl GoToHive {
-    fn reached(m: &Mob, p: [i32; 3]) -> bool {
-        closer_than(m, p, 2)
+    fn reached(m: &Mob, base: &EntityBase, p: [i32; 3]) -> bool {
+        closer_than(base, p, 2)
             || m.ai
                 .nav
                 .path
@@ -1091,11 +1129,17 @@ impl GoToHive {
         }
         drop_hive(m);
     }
-    fn pathfind_directly(m: &mut Mob, w: &MobWorld, p: [i32; 3]) -> bool {
-        let close_enough = if closer_than(m, p, 3) { 1 } else { 2 };
+    fn pathfind_directly(
+        m: &mut Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        w: &MobWorld,
+        p: [i32; 3],
+    ) -> bool {
+        let close_enough = if closer_than(base, p, 3) { 1 } else { 2 };
         m.ai.nav.max_visited_multiplier = 10.0;
-        let path = m.create_path_to(w, p, close_enough);
-        m.nav_move_to_path(w, path, 1.0);
+        let path = m.create_path_to(base, synced, w, p, close_enough);
+        m.nav_move_to_path(base, w, path, 1.0);
         m.ai.nav.path.as_ref().is_some_and(|path| path.reached)
     }
 }
@@ -1112,10 +1156,10 @@ impl Goal for GoToHive {
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         let usable = get(m).and_then(|b| b.hive).is_some_and(|h| {
-            !too_far(m, h)
+            !too_far(cx.base, h)
                 && m.ai.home.is_none()
-                && wants_to_enter_hive(m, cx.w)
-                && !Self::reached(m, h)
+                && wants_to_enter_hive(m, cx.base, cx.w)
+                && !Self::reached(m, cx.base, h)
                 && cx
                     .w
                     .has_tag("minecraft:beehives", cx.w.block_name(h[0], h[1], h[2]))
@@ -1143,13 +1187,13 @@ impl Goal for GoToHive {
         if self.travelling > reduced(2400) {
             self.drop_and_blacklist(m);
         } else if !m.ai.nav.is_in_progress() {
-            if !closer_than(m, h, 16) {
-                if too_far(m, h) {
+            if !closer_than(cx.base, h, 16) {
+                if too_far(cx.base, h) {
                     drop_hive(m);
                 } else {
-                    pathfind_randomly_towards(m, cx.w, h);
+                    pathfind_randomly_towards(m, cx.base, cx.synced.read(), cx.w, h);
                 }
-            } else if !Self::pathfind_directly(m, cx.w, h) {
+            } else if !Self::pathfind_directly(m, cx.base, cx.synced.read(), cx.w, h) {
                 self.drop_and_blacklist(m);
             } else if let Some(last) = &self.last_path
                 && m.ai
@@ -1190,7 +1234,7 @@ impl Goal for GoToKnownFlower {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         let usable = get(m).is_some_and(|b| {
             b.flower.is_some_and(|f| {
-                m.ai.home.is_none() && b.ticks_without_nectar > 600 && !closer_than(m, f, 2)
+                m.ai.home.is_none() && b.ticks_without_nectar > 600 && !closer_than(cx.base, f, 2)
             })
         });
         usable && calm(m, cx.w)
@@ -1214,10 +1258,10 @@ impl Goal for GoToKnownFlower {
         if self.travelling > reduced(2400) {
             drop_flower(m);
         } else if !m.ai.nav.is_in_progress() {
-            if too_far(m, f) {
+            if too_far(cx.base, f) {
                 drop_flower(m);
             } else {
-                pathfind_randomly_towards(m, cx.w, f);
+                pathfind_randomly_towards(m, cx.base, cx.synced.read(), cx.w, f);
             }
         }
     }
@@ -1242,7 +1286,7 @@ impl Goal for GrowCrop {
         let usable = get(m).is_none_or(|b| b.crops_grown < 10)
             && m.random.next_float() >= 0.3
             && has_nectar(m)
-            && hive_valid(m, cx.w);
+            && hive_valid(m, cx.base, cx.w);
         usable && calm(m, cx.w)
     }
     #[inline]
@@ -1250,7 +1294,7 @@ impl Goal for GrowCrop {
         if m.random.next_int_bound(reduced(30)).unwrap_or(1) != 0 {
             return;
         }
-        let here = block_pos(m);
+        let here = block_pos(cx.base);
         for i in 1..=2 {
             let p = [here[0], here[1] - i, here[2]];
             if let Some(state) = grown(cx.w, p) {
@@ -1335,13 +1379,14 @@ impl Goal for Wander {
         // Back towards a valid hive farther than 24 blocks, else ahead.
         let far_hive = get(m)
             .and_then(|b| b.hive)
-            .filter(|&h| hive_valid(m, cx.w) && !closer_than(m, h, 24));
+            .filter(|&h| hive_valid(m, cx.base, cx.w) && !closer_than(cx.base, h, 24));
         let dir = match far_hive {
             Some(h) => {
+                let at = cx.base.position();
                 let v = [
-                    f64::from(h[0]) + 0.5 - m.core.position.x,
-                    f64::from(h[1]) + 0.5 - m.core.position.y,
-                    f64::from(h[2]) + 0.5 - m.core.position.z,
+                    f64::from(h[0]) + 0.5 - at.x,
+                    f64::from(h[1]) + 0.5 - at.y,
+                    f64::from(h[2]) + 0.5 - at.z,
                 ];
                 // Vec3.normalize.
                 let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -1351,20 +1396,20 @@ impl Goal for Wander {
                     v.map(|c| c / len)
                 }
             }
-            None => m.view_vector(),
+            None => m.view_vector(m.server_old()),
         };
         let max_rad = f64::from(std::f32::consts::FRAC_PI_2);
         let at = m
-            .hover_random_pos(cx.w, 8, 7, dir[0], dir[2], max_rad, 3, 1)
-            .or_else(|| m.air_and_water_random_pos(cx.w, 8, 4, -2, dir[0], dir[2]));
+            .hover_random_pos(cx.base, cx.w, 8, 7, dir[0], dir[2], max_rad, 3, 1)
+            .or_else(|| m.air_and_water_random_pos(cx.base, cx.w, 8, 4, -2, dir[0], dir[2]));
         if let Some(at) = at {
             let p = [
                 at[0].floor() as i32,
                 at[1].floor() as i32,
                 at[2].floor() as i32,
             ];
-            let path = m.create_path_to(cx.w, p, 1);
-            m.nav_move_to_path(cx.w, path, 1.0);
+            let path = m.create_path_to(cx.base, cx.synced.read(), cx.w, p, 1);
+            m.nav_move_to_path(cx.base, cx.w, path, 1.0);
         }
     }
 }
@@ -1456,16 +1501,16 @@ mod tests {
     use super::sting;
     use crate::mobs::goals::Cx;
     use crate::mobs::world::with_test_world;
-    use crate::mobs::{Mob, MobEvent, Species, Who, sensor_scan_tests::kind};
+    use crate::mobs::{MobEvent, Species, TestMob, Who, sensor_scan_tests::kind};
     use sunrise_core::geometry::Vec3;
 
-    fn bee() -> Mob {
+    fn bee() -> TestMob {
         let mut kind = kind();
         let k = std::sync::Arc::make_mut(&mut kind);
         k.id = "minecraft:bee".into();
         k.species = Species::Bee;
         k.attack_damage = 2.0;
-        Mob::new(3, kind, Vec3::ZERO, 0.0)
+        TestMob::new(3, kind, Vec3::ZERO, 0.0)
     }
 
     /// `NeutralMob.updatePersistentAnger`: anger at the player ends on
@@ -1484,7 +1529,7 @@ mod tests {
                     let b = super::st(&mut m);
                     b.angry_at = Some(Who::Player);
                     b.anger_end = w.game_time + 400;
-                    super::update_persistent_anger(&mut m, &w);
+                    super::update_persistent_anger(&mut m.mob, &mut m.base, m.synced.read(), &w);
                     let angry = super::get(&m).is_some_and(|b| b.angry_at.is_some());
                     assert_eq!(angry, still_angry, "difficulty {difficulty}");
                 }
@@ -1511,7 +1556,7 @@ mod tests {
             },
             |w, _| {
                 let mut m = bee();
-                m.core.position = Vec3::new(0.5, 64.0, 0.5);
+                crate::mobs::set_base_position(&mut m.base, Vec3::new(0.5, 64.0, 0.5));
                 let mut test_level = crate::health::TestLevel::new(1);
                 let mut events = Vec::new();
                 // The goal grows on a 1-in-reduced(30) roll.
@@ -1520,11 +1565,13 @@ mod tests {
                         break;
                     }
                     let mut cx = Cx {
+                        base: &mut m.base,
+                        synced: &mut m.synced,
                         w,
                         level: &mut test_level.level(),
                         events: &mut events,
                     };
-                    super::GrowCrop.tick(&mut m, &mut cx);
+                    super::GrowCrop.tick(&mut m.mob, &mut cx);
                 }
                 assert!(
                     matches!(
@@ -1557,11 +1604,13 @@ mod tests {
                 let mut events = Vec::new();
                 let mut test_level = crate::health::TestLevel::new(1);
                 let mut cx = Cx {
+                    base: &mut m.base,
+                    synced: &mut m.synced,
                     w,
                     level: &mut test_level.level(),
                     events: &mut events,
                 };
-                sting(&mut m, Who::Mob(9), &mut cx);
+                sting(&mut m.mob, Who::Mob(9), &mut cx);
                 assert!(events.iter().any(|e| matches!(
                     e,
                     MobEvent::Sting {
@@ -1594,14 +1643,16 @@ mod tests {
                     m.ai.goals.add(1, super::BecomeAngryTarget::new());
                     let mut random = crate::health::TestLevel::new(1);
                     let mut events = Vec::new();
+                    let mut goals = std::mem::take(&mut m.ai.goals);
                     let mut cx = Cx {
+                        base: &mut m.base,
+                        synced: &mut m.synced,
                         w: &w,
                         level: &mut random.level(),
                         events: &mut events,
                     };
-                    let mut goals = std::mem::take(&mut m.ai.goals);
                     for _ in 0..200 {
-                        goals.tick(&mut m, &mut cx);
+                        goals.tick(&mut m.mob, &mut cx);
                     }
                     let targeted = m.ai.target == Some(Who::Player);
                     m.ai.goals = goals;
@@ -1629,14 +1680,22 @@ mod tests {
             b.anger_end = 500;
             b.angry_at = Some(Who::Player);
         }
-        let saved = mob_to_nbt(&m, [1, 2, 3, 4], None, None, |_| None, &Default::default());
+        let saved = mob_to_nbt(
+            &m.mob,
+            &m.base,
+            m.synced.read(),
+            None,
+            None,
+            |_| None,
+            &Default::default(),
+        );
         assert_eq!(
             saved.get("angry_at"),
             Some(&Tag::IntArray(player_uuid().to_vec())),
             "the save names the player"
         );
         let types = std::collections::HashMap::from([(m.kind.id.clone(), m.kind.clone())]);
-        let back = mob_from_nbt(&saved, &types, 2, None).unwrap();
+        let (_, back, _) = mob_from_nbt(&saved, &types, 2, None).unwrap();
         let b = super::get(&back).unwrap();
         assert_eq!(b.angry_at, Some(Who::Player), "the reloaded target");
         assert_eq!(b.anger_end, 500, "the reloaded timer");
@@ -1644,8 +1703,9 @@ mod tests {
         // compound that still names one.
         let calm = bee();
         let saved = mob_to_nbt(
-            &calm,
-            [1, 2, 3, 4],
+            &calm.mob,
+            &calm.base,
+            calm.synced.read(),
             Some(&saved),
             None,
             |_| None,

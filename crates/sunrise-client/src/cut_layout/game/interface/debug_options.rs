@@ -73,45 +73,56 @@ pub(crate) mod tests {
         use sunrise_client::debug_keys::KeyAction;
         let mut resources = None;
         let mut game = title_game(&mut resources);
-        assert!(
-            game.player.is_none()
-                && game.client.renderer.0.is_none()
-                && game.client.integrated.is_none()
-        );
-        game.debug_key(KeyCode::F3, KeyAction::Press);
-        game.debug_key(KeyCode::F3, KeyAction::Release);
-        assert!(
-            game.client.debug,
-            "the ordinary F3 toggle already reaches the title"
-        );
-        assert!(ScreensClientHost::debug_overlay_visible(&game));
-        let mut overlay = HudBatch::new([1280, 720], game.client.settings.gui_scale_inputs());
-        game.draw_debug_overlay_under(&mut overlay, [1280, 720]);
-        assert!(
-            !overlay.vertices.is_empty(),
-            "F3 must paint even without a level"
-        );
-        assert!(game.client.title.0.is_some());
-        // Gui treats the title as an open screen even when F1 hides the HUD.
-        game.client.chat_ui.hide_gui = true;
-        let mut hidden_hud = HudBatch::new([1280, 720], game.client.settings.gui_scale_inputs());
-        game.draw_debug_overlay_under(&mut hidden_hud, [1280, 720]);
-        assert!(!hidden_hud.vertices.is_empty());
-        game.debug_key(KeyCode::F3, KeyAction::Press);
-        game.debug_key(KeyCode::F3, KeyAction::Release);
-        assert!(!game.client.debug);
-        game.client
-            .debug_entries
-            .0
-            .set_status("fps", Status::AlwaysOn);
-        assert!(ScreensClientHost::debug_overlay_visible(&game));
+        game.with_here(|game, lp| {
+            assert!(
+                lp.common.pl.player.is_none()
+                    && game.client.renderer.0.is_none()
+                    && game.client.integrated.is_none()
+            );
+            game.debug_key(lp, KeyCode::F3, KeyAction::Press);
+            game.debug_key(lp, KeyCode::F3, KeyAction::Release);
+            assert!(
+                game.client.debug,
+                "the ordinary F3 toggle already reaches the title"
+            );
+            assert!(ScreensClientHost::debug_overlay_visible(
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+            ));
+            let mut overlay = HudBatch::new([1280, 720], game.client.settings.gui_scale_inputs());
+            game.draw_debug_overlay_under(lp, &mut overlay, [1280, 720]);
+            assert!(
+                !overlay.vertices.is_empty(),
+                "F3 must paint even without a level"
+            );
+            assert!(game.client.title.0.is_some());
+            // Gui treats the title as an open screen even when F1 hides the HUD.
+            game.client.chat_ui.hide_gui = true;
+            let mut hidden_hud =
+                HudBatch::new([1280, 720], game.client.settings.gui_scale_inputs());
+            game.draw_debug_overlay_under(lp, &mut hidden_hud, [1280, 720]);
+            assert!(!hidden_hud.vertices.is_empty());
+            game.debug_key(lp, KeyCode::F3, KeyAction::Press);
+            game.debug_key(lp, KeyCode::F3, KeyAction::Release);
+            assert!(!game.client.debug);
+            game.client
+                .debug_entries
+                .0
+                .set_status("fps", Status::AlwaysOn);
+            assert!(ScreensClientHost::debug_overlay_visible(
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+            ));
 
-        // With no screen open, the hidden HUD suppresses even an always-on entry.
-        game.client.title.0 = None;
-        game.client.screen = Screen::Playing;
-        assert!(!ScreensClientHost::debug_overlay_visible(&game));
-        game.client.chat_ui.hide_gui = false;
-        assert!(ScreensClientHost::debug_overlay_visible(&game));
+            // With no screen open, the hidden HUD suppresses even an always-on entry.
+            game.client.title.0 = None;
+            game.client.screen = Screen::Playing;
+            assert!(!ScreensClientHost::debug_overlay_visible(
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+            ));
+            game.client.chat_ui.hide_gui = false;
+            assert!(ScreensClientHost::debug_overlay_visible(
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+            ));
+        });
     }
     #[test]
     #[ignore = "daily"]
@@ -122,102 +133,104 @@ pub(crate) mod tests {
         use sunrise_client::debug_keys::KeyAction;
         let mut resources = None;
         let mut game = title_game(&mut resources);
-        let original_title = game.client.title.0.as_ref().unwrap().screen_key();
-        assert!(!game.client.captured);
-        game.debug_key(KeyCode::F3, KeyAction::Press);
-        game.debug_key(KeyCode::F6, KeyAction::Press);
-        assert!(
-            game.client.screen == Screen::DebugOptions,
-            "F3+F6 must open over the title"
-        );
-        assert!(game.client.debug_options.is_some());
-        // RedrawRequested only updates the world, spawns a player and ticks
-        // gameplay when title.is_none(). Keep that no-level sentinel intact.
-        assert!(
-            game.client.title.0.is_some(),
-            "F6 must not enable the world-entry gates"
-        );
-        assert!(
-            !game.title_input_active(),
-            "the covered title must not take input"
-        );
-        assert!(
-            game.shows_panorama(),
-            "the level-less options retain the panorama"
-        );
-        assert!(
-            game.player.is_none()
-                && game.client.renderer.0.is_none()
-                && game.client.integrated.is_none()
-        );
-        let frame = game.hud([1280, 720]);
-        assert!(
-            !frame.vertices.is_empty(),
-            "the actual debug options screen must paint"
-        );
-        assert!(
-            game.client.title.0.is_some(),
-            "drawing options must keep world entry disabled"
-        );
-        sunrise_client::widgets::end_frame(1);
-        assert!(
-            sunrise_client::widgets::last().iter().any(|w| {
-                w.label == sunrise_game_data::lang::get(Profile::Performance.translation_key())
-            }),
-            "debug options buttons, rather than title buttons, must be visible"
-        );
-        game.client.debug_options.as_mut().unwrap().search.focused = true;
-        assert!(
-            game.text_field_focused(),
-            "the covered title must not hide search focus"
-        );
-        game.ime_commit("fps");
-        assert_eq!(
-            game.client.debug_options.as_ref().unwrap().search.value,
-            "fps"
-        );
-        game.client.debug_options.as_mut().unwrap().search.focused = false;
-        game.debug_key(KeyCode::F6, KeyAction::Release);
-        game.debug_key(KeyCode::F6, KeyAction::Press);
-        assert!(game.client.screen == Screen::Playing);
-        assert!(game.client.title.0.is_some() && game.client.debug_options.is_none());
-        assert_eq!(
-            game.client.title.0.as_ref().unwrap().screen_key(),
-            original_title
-        );
-        assert!(
-            !game.client.captured,
-            "closing a title screen must not capture the pointer"
-        );
-        game.debug_key(KeyCode::F6, KeyAction::Release);
-        game.debug_key(KeyCode::F3, KeyAction::Release);
-        assert!(
-            !game.client.debug,
-            "a used debug combination does not toggle the overlay"
-        );
-        game.debug_key(KeyCode::F3, KeyAction::Press);
-        game.debug_key(KeyCode::F6, KeyAction::Press);
-        let (w, h) = game.gui_size();
-        let (xs, y) = footer(w, h);
-        game.client.cursor = (xs[3] + 1.0, y + 1.0);
-        game.debug_options_click();
-        assert!(game.client.title.0.is_some() && game.client.debug_options.is_none());
-        assert!(
-            !game.client.captured,
-            "Done also returns without grabbing the pointer"
-        );
-        assert!(game.client.screen == Screen::Playing);
-        game.client.title.0.as_mut().unwrap().mode = sunrise_client::title::Mode::Select {
-            worlds: Vec::new(),
-            selected: None,
-        };
-        let selection = game.client.title.0.as_ref().unwrap().screen_key();
-        game.debug_key(KeyCode::F6, KeyAction::Release);
-        game.debug_key(KeyCode::F6, KeyAction::Press);
-        assert!(game.client.debug_options.is_none());
-        assert_eq!(
-            game.client.title.0.as_ref().unwrap().screen_key(),
-            selection
-        );
+        game.with_here(|game, lp| {
+            let original_title = game.client.title.0.as_ref().unwrap().screen_key();
+            assert!(!game.client.captured);
+            game.debug_key(lp, KeyCode::F3, KeyAction::Press);
+            game.debug_key(lp, KeyCode::F6, KeyAction::Press);
+            assert!(
+                game.client.screen == Screen::DebugOptions,
+                "F3+F6 must open over the title"
+            );
+            assert!(game.client.debug_options.is_some());
+            // RedrawRequested only updates the world, spawns a player and ticks
+            // gameplay when title.is_none(). Keep that no-level sentinel intact.
+            assert!(
+                game.client.title.0.is_some(),
+                "F6 must not enable the world-entry gates"
+            );
+            assert!(
+                !game.title_input_active(),
+                "the covered title must not take input"
+            );
+            assert!(
+                game.shows_panorama(lp),
+                "the level-less options retain the panorama"
+            );
+            assert!(
+                lp.common.pl.player.is_none()
+                    && game.client.renderer.0.is_none()
+                    && game.client.integrated.is_none()
+            );
+            let frame = game.hud(lp, [1280, 720]);
+            assert!(
+                !frame.vertices.is_empty(),
+                "the actual debug options screen must paint"
+            );
+            assert!(
+                game.client.title.0.is_some(),
+                "drawing options must keep world entry disabled"
+            );
+            sunrise_client::widgets::end_frame(1);
+            assert!(
+                sunrise_client::widgets::last().iter().any(|w| {
+                    w.label == sunrise_game_data::lang::get(Profile::Performance.translation_key())
+                }),
+                "debug options buttons, rather than title buttons, must be visible"
+            );
+            game.client.debug_options.as_mut().unwrap().search.focused = true;
+            assert!(
+                game.text_field_focused(lp),
+                "the covered title must not hide search focus"
+            );
+            game.ime_commit(lp, "fps");
+            assert_eq!(
+                game.client.debug_options.as_ref().unwrap().search.value,
+                "fps"
+            );
+            game.client.debug_options.as_mut().unwrap().search.focused = false;
+            game.debug_key(lp, KeyCode::F6, KeyAction::Release);
+            game.debug_key(lp, KeyCode::F6, KeyAction::Press);
+            assert!(game.client.screen == Screen::Playing);
+            assert!(game.client.title.0.is_some() && game.client.debug_options.is_none());
+            assert_eq!(
+                game.client.title.0.as_ref().unwrap().screen_key(),
+                original_title
+            );
+            assert!(
+                !game.client.captured,
+                "closing a title screen must not capture the pointer"
+            );
+            game.debug_key(lp, KeyCode::F6, KeyAction::Release);
+            game.debug_key(lp, KeyCode::F3, KeyAction::Release);
+            assert!(
+                !game.client.debug,
+                "a used debug combination does not toggle the overlay"
+            );
+            game.debug_key(lp, KeyCode::F3, KeyAction::Press);
+            game.debug_key(lp, KeyCode::F6, KeyAction::Press);
+            let (w, h) = game.gui_size();
+            let (xs, y) = footer(w, h);
+            game.client.cursor = (xs[3] + 1.0, y + 1.0);
+            game.debug_options_click(lp);
+            assert!(game.client.title.0.is_some() && game.client.debug_options.is_none());
+            assert!(
+                !game.client.captured,
+                "Done also returns without grabbing the pointer"
+            );
+            assert!(game.client.screen == Screen::Playing);
+            game.client.title.0.as_mut().unwrap().mode = sunrise_client::title::Mode::Select {
+                worlds: Vec::new(),
+                selected: None,
+            };
+            let selection = game.client.title.0.as_ref().unwrap().screen_key();
+            game.debug_key(lp, KeyCode::F6, KeyAction::Release);
+            game.debug_key(lp, KeyCode::F6, KeyAction::Press);
+            assert!(game.client.debug_options.is_none());
+            assert_eq!(
+                game.client.title.0.as_ref().unwrap().screen_key(),
+                selection
+            );
+        });
     }
 }

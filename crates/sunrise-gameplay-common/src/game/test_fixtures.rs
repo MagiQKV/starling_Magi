@@ -352,16 +352,19 @@ pub fn resolve_fixture_key_tables<'g>(game: &impl super::SideGame<'g>) -> Result
     Ok(())
 }
 
-pub fn resolve_parts<'g>(game: &impl super::SideGame<'g>) -> Result<(), String> {
+pub fn resolve_parts<'g, G: super::SideGame<'g>>(
+    game: &G,
+    lp: &super::Turn<G::TurnSide>,
+) -> Result<(), String> {
     use super::tables::WorldTablesExt as _;
     resolve_fixture_key_tables(game)?;
-    game.resolve_parts().map_err(|error| error.to_string())
+    game.resolve_parts(lp).map_err(|error| error.to_string())
 }
 
 pub fn fixture_facts_mut(
     resources: &mut std::sync::Arc<super::Resources>,
 ) -> &mut sunrise_items::blocks::BlockFacts {
-    &mut std::sync::Arc::get_mut(resources).unwrap().core.facts
+    std::sync::Arc::get_mut(&mut std::sync::Arc::get_mut(resources).unwrap().core.facts).unwrap()
 }
 
 pub fn prepare_game_boot(
@@ -381,7 +384,7 @@ pub fn prepare_game_boot(
         let context =
             <mod_api::RegistrationContext as mod_api::__private::game::RegistrationContextNew>::new(
             );
-        let owners: std::collections::HashMap<_, _> = context
+        let owners: sunrise_core::fast_hash::FxHashMap<_, _> = context // LOOKUP
             .mods()
             .iter()
             .flat_map(|package| {

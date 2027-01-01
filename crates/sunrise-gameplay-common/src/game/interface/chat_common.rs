@@ -1,4 +1,5 @@
 //! Common command registries, resource-id caches, permissions, and shared helpers.
+use crate::game::clocks::WorldClocks;
 use crate::game::side_ops::tables::TablesSideGameExt as _;
 use std::{
     collections::BTreeMap,
@@ -7,7 +8,6 @@ use std::{
 };
 use sunrise_command::Registries;
 use sunrise_game_data::gamerules::GameRules;
-use sunrise_gameplay_common::world_clock::WorldClock;
 use sunrise_world::{
     heightmap::{HeightmapState, HeightmapType},
     registry::{BlockRegistry, BlockStateId},
@@ -41,23 +41,13 @@ pub struct WorldCommandState {
     pub rules: GameRules,
     /// The server session command tree.
     pub dispatcher: SessionDispatcher,
-    pub clock: WorldClock,
-    /// The totals and state of the clocks the world has met, the Overworld's total among them
-    /// while another clock is the one in `active_clock`. The active clock's total is
-    /// World.day_time; the Overworld's state stays in `clock`.
-    pub command_clocks: BTreeMap<String, (i64, WorldClock)>,
-    /// The clock `World.day_time` follows: the default clock of the level in place, the
-    /// Overworld's while empty. The totals of the others are in `command_clocks`.
-    pub active_clock: String,
-    pub end_clock: WorldClock,
+    pub clocks: WorldClocks,
     /// Time markers by `(clock_id, marker_id)` and timelines by `timeline_id -> (clock_id, period)`
     /// from the world's `minecraft:timeline` registry.
-    pub markers: BTreeMap<(String, String), TimeMarker>,
-    pub timelines: BTreeMap<String, (String, Option<i64>)>,
+    pub markers: BTreeMap<(String, String), TimeMarker>, // LOOKUP
+    pub timelines: BTreeMap<String, (String, Option<i64>)>, // LOOKUP
     /// 0 peaceful .. 3 hard.
     pub difficulty: u8,
-    /// Death message key set by the cause of death (e.g. /kill).
-    pub death_cause: Option<String>,
     /// The prepared resources before resource packs are layered on.
     pub vanilla_root: std::path::PathBuf,
 }
@@ -128,7 +118,7 @@ pub fn block_properties(registry: &BlockRegistry) -> Arc<BlockProperties> {
     if let Some((_, properties)) = cache.iter().find(|(cached, _)| *cached == key) {
         return properties.clone();
     }
-    let mut blocks: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let mut blocks: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new(); // LOOKUP
     for id in 0..registry.len() {
         let Some(state) = registry.state(BlockStateId(id as u32)) else {
             continue;
@@ -173,7 +163,7 @@ pub fn command_export(dir: &Path, keep: bool) -> Option<Arc<Registries>> {
 /// The ids of the `.json` files in `data/<namespace>/<kind>` of every namespace, sorted.
 pub(in crate::game) fn json_ids_of_every_namespace(root: &Path, kind: &str) -> Vec<String> {
     let data = root.join("data");
-    let mut namespaces: std::collections::BTreeSet<String> = std::fs::read_dir(&data)
+    let mut namespaces: std::collections::BTreeSet<String> = std::fs::read_dir(&data) // LOOKUP
         .into_iter()
         .flatten()
         .flatten()
@@ -291,6 +281,11 @@ pub fn summonable_entities(
     // content mods' thrown types.
     let thrown = sunrise_sim::projectiles::thrown_types().iter();
     summonable.extend(thrown.map(|t| t.id.to_owned()));
+    summonable.extend(
+        sunrise_sim::projectiles::arrow_types()
+            .iter()
+            .map(|t| t.id.to_owned()),
+    );
     summonable.sort();
     summonable.dedup();
     summonable
@@ -314,18 +309,25 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// `Heightmap.getFirstAvailable`: one above the highest block the heightmap counts.
-    pub fn column_height(&self, kind: HeightmapType, x: i32, z: i32) -> i32 {
+    pub fn column_height(
+        &self,
+        lp: &crate::game::CommonTurn,
+        kind: HeightmapType,
+        x: i32,
+        z: i32,
+    ) -> i32 {
         let properties = &self.pack.assets.properties;
-        let surface = self
+        let surface = lp
+            .lv
             .world
             .world_surface(x, z, |s| properties.heightmap_state(s).is_air());
         if kind == HeightmapType::WorldSurface {
             return surface;
         }
-        (self.world.bottom_y()..surface)
+        (lp.lv.world.bottom_y()..surface)
             .rev()
-            .find(|&y| kind.is_opaque(properties.heightmap_state(self.world.block(x, y, z))))
-            .map_or(self.world.bottom_y(), |y| y + 1)
+            .find(|&y| kind.is_opaque(properties.heightmap_state(lp.lv.world.block(x, y, z))))
+            .map_or(lp.lv.world.bottom_y(), |y| y + 1)
     }
 
     /// The engine-side rule values (block behaviour and health).
@@ -350,25 +352,25 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// Apply rules mirrored in other state (natural regeneration, difficulty).
-    pub fn sync_rules(&mut self) {
-        self.world.health_rules.natural_regeneration = self
+    pub fn sync_rules(&mut self, _lp: &mut crate::game::CommonTurn) {
+        self.level_data.health_rules.natural_regeneration = self
             .ui
             .rules
             .bool_at(sunrise_game_data::gamerules::vanilla::NATURAL_HEALTH_REGENERATION);
         // Player.isInvulnerableTo: the damage-type rules.
-        self.world.health_rules.drowning_damage = self
+        self.level_data.health_rules.drowning_damage = self
             .ui
             .rules
             .bool_at(sunrise_game_data::gamerules::vanilla::DROWNING_DAMAGE);
-        self.world.health_rules.fall_damage = self
+        self.level_data.health_rules.fall_damage = self
             .ui
             .rules
             .bool_at(sunrise_game_data::gamerules::vanilla::FALL_DAMAGE);
-        self.world.health_rules.fire_damage = self
+        self.level_data.health_rules.fire_damage = self
             .ui
             .rules
             .bool_at(sunrise_game_data::gamerules::vanilla::FIRE_DAMAGE);
-        self.world.health_rules.freeze_damage = self
+        self.level_data.health_rules.freeze_damage = self
             .ui
             .rules
             .bool_at(sunrise_game_data::gamerules::vanilla::FREEZE_DAMAGE);
@@ -378,7 +380,7 @@ impl crate::game::CommonGame<'_> {
                 .bool_at(sunrise_game_data::gamerules::vanilla::TNT_EXPLODES),
         );
         use sunrise_world::food::Difficulty;
-        self.world.health_rules.difficulty = match self.ui.difficulty {
+        self.level_data.health_rules.difficulty = match self.ui.difficulty {
             0 => Difficulty::Peaceful,
             1 => Difficulty::Easy,
             3 => Difficulty::Hard,
@@ -558,22 +560,6 @@ pub trait ChatCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> ChatCommonGameExt1<'__sg> for G {}
-
-impl crate::game::CommonGame<'_> {
-    /// Every world clock's total ticks by id, for the loot conditions that read one.
-    pub fn loot_clock_ticks(&self) -> std::collections::BTreeMap<String, i64> {
-        let mut clocks: std::collections::BTreeMap<String, i64> = self
-            .ui
-            .command_clocks
-            .iter()
-            .map(|(name, state)| (name.clone(), state.0))
-            .collect();
-        for name in [self.active_clock(), OVERWORLD_CLOCK, "minecraft:the_end"] {
-            clocks.insert(name.to_owned(), self.command_clock_time(name));
-        }
-        clocks
-    }
-}
 
 use crate::game::side_ops::presentation::PresentationSideGameExt as _;
 

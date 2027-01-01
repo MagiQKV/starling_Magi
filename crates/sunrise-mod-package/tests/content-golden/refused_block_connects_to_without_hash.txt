@@ -15,6 +15,7 @@ Manifest {
     homepage: None,
     issues: None,
     api: "0.2",
+    game: None,
     side: Client,
     capabilities: [
         Registries,

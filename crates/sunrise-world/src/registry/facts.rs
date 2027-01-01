@@ -13,7 +13,7 @@ use std::{cell::RefCell, collections::BTreeMap, fmt};
 #[derive(Deserialize)]
 pub(super) struct Facts {
     pub states: Vec<Row>,
-    pub defaults: BTreeMap<String, i64>,
+    pub defaults: BTreeMap<String, i64>, // LOOKUP
 }
 
 /// One `states` row: `[name, air, fluid, description, state, ...]`, keeping

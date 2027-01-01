@@ -5,46 +5,46 @@ impl crate::game::ServerGame<'_> {
     /// Then setItemInHand for the off hand, then the main hand. The stacks are
     /// copied only for a listener: `heard` holds the old main and off hands.
     #[allow(dead_code)]
-    pub fn own_swap_hands(&mut self) {
-        if self.common.spectator() {
+    pub fn own_swap_hands(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        if self.common.spectator(&lp.common) {
             return;
         }
         let heard = mod_api::__private::listened(mod_api::HookId::PlayerSwapHands).then(|| {
             (
-                self.common.inventory[self.common.selected].clone(),
-                self.common.offhand.clone(),
+                lp.common.pl.inventory[lp.common.pl.selected].clone(),
+                lp.common.pl.offhand.clone(),
             )
         });
         if let Some((old_main, old_off)) = &heard {
             let (mut to_main, mut to_off, mut cancel) = (old_off.clone(), old_main.clone(), false);
-            let (uuid, name) = (self.own_uuid(), self.own_profile_name());
-            self.native_player_swap_hands(uuid, &name, &mut to_main, &mut to_off, &mut cancel);
+            let (uuid, name) = (self.own_uuid(lp), self.own_profile_name(lp));
+            self.native_player_swap_hands(lp, uuid, &name, &mut to_main, &mut to_off, &mut cancel);
             if cancel {
                 return;
             }
             (
-                self.common.inventory[self.common.selected],
-                self.common.offhand,
+                lp.common.pl.inventory[lp.common.pl.selected],
+                lp.common.pl.offhand,
             ) = (to_main, to_off);
         } else {
             std::mem::swap(
-                &mut self.common.offhand,
-                &mut self.common.inventory[self.common.selected],
+                &mut lp.common.pl.offhand,
+                &mut lp.common.pl.inventory[lp.common.pl.selected],
             );
         }
         let (offhand, main) = (
-            self.common.offhand.clone(),
-            self.common.inventory[self.common.selected].clone(),
+            lp.common.pl.offhand.clone(),
+            lp.common.pl.inventory[lp.common.pl.selected].clone(),
         );
         let (old_main, old_off) = match &heard {
             Some((old_main, old_off)) => (old_main.as_ref(), old_off.as_ref()),
             None => (offhand.as_ref(), main.as_ref()),
         };
-        self.player_on_equip("offhand", old_off, offhand.as_ref());
-        self.player_on_equip("mainhand", old_main, main.as_ref());
+        self.player_on_equip(lp, "offhand", old_off, offhand.as_ref());
+        self.player_on_equip(lp, "mainhand", old_main, main.as_ref());
         // handlePlayerAction ends with stopUsingItem.
-        if self.common.using.is_some() {
-            self.stop_active_item_use();
+        if lp.common.pl.using.is_some() {
+            self.stop_active_item_use(lp);
         }
     }
 }
@@ -80,11 +80,11 @@ pub(in crate::game) mod swap_hands_tests {
         mod_platform::testing::with_mods(mods, || {
             let mut resources = None;
             let (mut game, receivers) = fixture(&mut resources);
-            let selected = game.side.lan.as_ref().unwrap().hub.guests[0].selected;
-            game.side.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                g.inventory[selected] = Some(ItemStack::new("minecraft:diamond_sword", 1));
-                g.offhand = None;
-            });
+            let key = game.side.lan.as_ref().unwrap().hub.guests[0].player;
+            let selected = game.side.players.get(key).unwrap().common.selected;
+            let common = &mut game.side.players.get_mut(key).unwrap().common;
+            common.inventory[selected] = Some(ItemStack::new("minecraft:diamond_sword", 1));
+            common.offhand = None;
             // One press through the connection's inbox; the hands (main, off)
             // in the last inventory the client was sent.
             let press = |game: &mut crate::game::ServerGame<'_>| {
@@ -103,10 +103,10 @@ pub(in crate::game) mod swap_hands_tests {
                     })
                     .unwrap();
                 game.server.level_pass.first = false;
-                game.server.level_pass.packets_drained = false;
-                game.tick_lan_packets();
-                let hub = &game.server.lan.as_ref().unwrap().hub;
-                sunrise_sim::lan::flush_all(hub.guests.iter().map(|g| &g.sender));
+                {
+                    let _holding = sunrise_sim::lan::Holding::start();
+                    game.tick_lan_ingress();
+                }
                 output(&receivers[0])
                     .into_iter()
                     .filter_map(|p| match p {
@@ -125,21 +125,21 @@ pub(in crate::game) mod swap_hands_tests {
             // Cancelled: both hands as they were.
             assert_eq!(press(&mut game), (sword.clone(), None));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
-            let g = &game.side.lan.as_ref().unwrap().hub.guests[0];
+            let common = &game.side.players.get(key).unwrap().common;
             assert_eq!(
-                g.inventory[selected].as_ref().map(|s| &*s.item),
+                common.inventory[selected].as_ref().map(|s| &*s.item),
                 Some("minecraft:diamond_sword")
             );
-            assert!(g.offhand.is_none());
+            assert!(common.offhand.is_none());
             // A listener's torch for the off hand: the sword is gone and the
             // client is sent the torch.
             cancel.store(false, Ordering::SeqCst);
             assert_eq!(press(&mut game), (None, torch));
             assert_eq!(calls.load(Ordering::SeqCst), 2);
-            let g = &game.side.lan.as_ref().unwrap().hub.guests[0];
-            assert!(g.inventory[selected].is_none());
+            let common = &game.side.players.get(key).unwrap().common;
+            assert!(common.inventory[selected].is_none());
             assert_eq!(
-                g.offhand.as_ref().map(|s| &*s.item),
+                common.offhand.as_ref().map(|s| &*s.item),
                 Some("minecraft:torch")
             );
         });

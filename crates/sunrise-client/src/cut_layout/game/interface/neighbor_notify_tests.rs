@@ -24,34 +24,45 @@ fn a_cancelled_update_leaves_the_lamp_unlit() {
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new("hush", Box::new(Hush))].into();
     mod_platform::testing::with_mods(mods, || {
         sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-            );
-            let registry = &game.pack.assets.registry;
-            let power = registry.default_state("minecraft:redstone_block").unwrap();
-            let lamp = registry.default_state("minecraft:redstone_lamp").unwrap();
-            // Two redstone blocks set without updates, each with an unlit
-            // lamp east of it.
-            for x in [0, 5] {
-                game.world.set(x, 64, 0, power).unwrap();
-                game.world.set(x + 1, 64, 0, lamp).unwrap();
-            }
-            game.with_level(|behaviours, level, ticks| {
-                let block = behaviours.block(power);
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+                );
+                let registry = &game.pack.assets.registry;
+                let power = registry.default_state("minecraft:redstone_block").unwrap();
+                let lamp = registry.default_state("minecraft:redstone_lamp").unwrap();
+                // Two redstone blocks set without updates, each with an unlit
+                // lamp east of it.
                 for x in [0, 5] {
-                    behaviours.update_neighbors_at(level, ticks, BlockPos::new(x, 64, 0), block);
+                    lp.common.lv.world.set(x, 64, 0, power).unwrap();
+                    lp.common.lv.world.set(x + 1, 64, 0, lamp).unwrap();
                 }
+                game.with_level(lp, |behaviours, level, ticks| {
+                    let block = behaviours.block(power);
+                    for x in [0, 5] {
+                        behaviours.update_neighbors_at(
+                            level,
+                            ticks,
+                            BlockPos::new(x, 64, 0),
+                            block,
+                        );
+                    }
+                });
+                assert_eq!(
+                    lp.common.lv.world.block(1, 64, 0),
+                    lamp,
+                    "the cancelled update"
+                );
+                assert_ne!(
+                    lp.common.lv.world.block(6, 64, 0),
+                    lamp,
+                    "the lamp that heard lights"
+                );
+                let heard = HEARD.lock().unwrap();
+                assert_eq!(heard[..2], [(0, 64, 0, None), (5, 64, 0, None)]);
             });
-            assert_eq!(game.world.block(1, 64, 0), lamp, "the cancelled update");
-            assert_ne!(
-                game.world.block(6, 64, 0),
-                lamp,
-                "the lamp that heard lights"
-            );
-            let heard = HEARD.lock().unwrap();
-            assert_eq!(heard[..2], [(0, 64, 0, None), (5, 64, 0, None)]);
         });
     });
 }

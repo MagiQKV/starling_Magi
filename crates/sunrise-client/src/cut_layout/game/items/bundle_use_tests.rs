@@ -34,51 +34,57 @@ fn bundle_completes_on_tick_200() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game("minecraft:bundle", |game| {
-            game.held_mut().as_mut().unwrap().data_mut().bundle_contents = vec![
-                ItemStack::new("minecraft:stone", 1),
-                ItemStack::new("minecraft:dirt", 1),
-                ItemStack::new("minecraft:stick", 1),
-            ];
-            game.server_set_acting_use(true);
-            game.server.lan_acting = Some(1);
-            EVENTS.with(|events| events.borrow_mut().clear());
-            assert!(game.start_using_item());
-            for _ in 0..199 {
-                game.tick_using_server();
-            }
-            assert_eq!(game.using, Some((game.selected, 199)));
-            assert!(game.server.guest_entity_events.is_empty());
-            assert_eq!(calls.load(Ordering::Relaxed), 0);
-            EVENTS.with(|events| {
-                assert!(
-                    events
-                        .borrow()
-                        .iter()
-                        .all(|e| e.0 != "minecraft:item_interact_finish")
-                )
+            game.with_turn(|game, lp| {
+                game.held_mut(&mut lp.common)
+                    .as_mut()
+                    .unwrap()
+                    .data_mut()
+                    .bundle_contents = vec![
+                    ItemStack::new("minecraft:stone", 1),
+                    ItemStack::new("minecraft:dirt", 1),
+                    ItemStack::new("minecraft:stick", 1),
+                ];
+                game.server_set_acting_use(lp, true);
+                game.server.players.forged_actor().conn = Some(1);
+                EVENTS.with(|events| events.borrow_mut().clear());
+                assert!(game.start_using_item(lp));
+                for _ in 0..199 {
+                    game.tick_using_server(lp);
+                }
+                assert_eq!(lp.common.pl.using, Some((lp.common.pl.selected, 199)));
+                assert!(lp.pl.out.entity_events.is_empty());
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+                EVENTS.with(|events| {
+                    assert!(
+                        events
+                            .borrow()
+                            .iter()
+                            .all(|e| e.0 != "minecraft:item_interact_finish")
+                    )
+                });
+                game.tick_using_server(lp);
+                assert_eq!(lp.common.pl.using, None);
+                assert_eq!(lp.pl.out.entity_events, vec![9]);
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                EVENTS.with(|events| {
+                    assert_eq!(
+                        events
+                            .borrow()
+                            .iter()
+                            .filter(|e| e.0 == "minecraft:item_interact_finish")
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        vec![(
+                            "minecraft:item_interact_finish",
+                            [10.5, 64.0, -3.25],
+                            Some(sunrise_sim::mobs::Who::Player)
+                        )]
+                    )
+                });
+                game.tick_using_server(lp);
+                assert_eq!(lp.pl.out.entity_events, vec![9]);
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
             });
-            game.tick_using_server();
-            assert_eq!(game.using, None);
-            assert_eq!(game.server.guest_entity_events, vec![9]);
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
-            EVENTS.with(|events| {
-                assert_eq!(
-                    events
-                        .borrow()
-                        .iter()
-                        .filter(|e| e.0 == "minecraft:item_interact_finish")
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    vec![(
-                        "minecraft:item_interact_finish",
-                        [10.5, 64.0, -3.25],
-                        Some(sunrise_sim::mobs::Who::Player)
-                    )]
-                )
-            });
-            game.tick_using_server();
-            assert_eq!(game.server.guest_entity_events, vec![9]);
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
         })
         .expect("prepared resources required");
     });

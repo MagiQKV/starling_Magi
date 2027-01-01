@@ -47,7 +47,7 @@ pub fn start_dedicated_game(
     if game.options.benchmark.is_none() {
         game.start_mods();
     }
-    game.refresh_loop_context()?;
+    game.with_turn(|game, lp| game.refresh_loop_context(lp))?;
     game.start_server_agent_control()?;
     if let Some(scenario) = game.options.benchmark.clone() {
         let control = game
@@ -76,7 +76,7 @@ pub fn start_dedicated_game(
         );
     }
     let result = game.run_dedicated();
-    game.native_game_shutting_down();
+    game.with_turn(|game, lp| game.native_game_shutting_down(lp));
     result
 }
 

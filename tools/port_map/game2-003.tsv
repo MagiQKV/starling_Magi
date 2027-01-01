@@ -11,7 +11,7 @@ Strider.getPassengerAttachmentPoint	port	crates/sunrise-sim/src/mobs/riders.rs::
 Strider.getDismountLocationForPassenger	port	crates/sunrise-gameplay/src/game/mobs/mounts.rs::strider_dismount_location	the five columns along the rider's facing (0, -22.5, 22.5, -45, 45), each from the top of the strider down to half a block below its feet; no lava, a valid floor and room for a dismount pose
 Strider.tickRidden	port	crates/sunrise-sim/src/mobs/equine.rs::ridden_step	strider branch: rider yaw, half pitch, boost factor, cold slowdown
 Strider.playStepSound	port	crates/sunrise-sim/src/mobs/ai/step.rs::inherited_step_sound	lava or normal step sound
-Strider.isBeingTempted	inline	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	the Tempt goal running check is folded into the ambient sound guard
+Strider.isBeingTempted	inline	crates/sunrise-sim/src/mobs/ai/social.rs::play_ambient	the Tempt goal running check is folded into the ambient sound guard
 Strider.canAddPassenger	missing		no boarding rule of its own: `mobs/riders.rs::start_riding` tests the mount and the cooldown only, so a player can still board a saddled strider whose head is in lava where vanilla refuses (`isEyeInFluid` LAVA)
 Strider.getLeashOffset	port	crates/sunrise-sim/src/mobs/leash.rs::leash_offset	0.6 of the eye height, the default width/2 forwards
 Strider.StriderPathNavigation.createPathFinder	port	crates/sunrise-sim/src/mobs/nav.rs::Navigation::evaluator	ground nav kind gets the walk evaluator, as WalkNodeEvaluator
@@ -40,7 +40,7 @@ Zoglin.updateActivity	port	crates/sunrise-sim/src/mobs/piglin.rs::zoglin_step	on
 Zoglin.customServerAiStep	inline	crates/sunrise-sim/src/mobs/piglin.rs::ai_step	gap: minor: the brain tick is not run; the zoglin goal set runs in the general AI loop
 Zoglin.setBaby	port	crates/sunrise-sim/src/mobs/finalize.rs::set_baby	Zoglin arm: non-ageable baby age and 0.5 attack damage
 Zoglin.handleEntityEvent	port	crates/sunrise-sim/src/mobs/piglin.rs::client_event	event 4 starts the headbutt; the attack sound comes from hoglin_hurt_target
-Zoglin.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai.rs::play_ambient
+Zoglin.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai/social.rs::play_ambient
 Breeze.createAttributes	skip:data		attribute defaults come from the data tables (mobs.rs attr lookup)
 Breeze.makeBrain	port	crates/sunrise-sim/src/mobs/monster_brain.rs::init	breezes get the fight default activity
 Breeze.onSyncedDataUpdated	port	crates/sunrise-sim/src/mobs/breeze.rs::ai_step	client pose change restarts the matching animation
@@ -77,7 +77,7 @@ Creaking.checkEyeBlink	inline	crates/sunrise-sim/src/mobs/creaking.rs::animate	e
 Creaking.knockback	port	crates/sunrise-sim/src/mobs/knockback.rs::Mob::knockback_full
 Creaking.CreakingPathNavigation.createPathFinder	missing		no home-distance node evaluator: `m.extra.home` is read for damage, tearing down and the save, never by the pathfinder
 Creaking.HomeNodeEvaluator.getPathType	missing		no node is marked blocked for being more than 32 blocks from the heart
-Creaking.getHurtSound	port	crates/sunrise-sim/src/mobs/ai.rs::inherited_voice_sounds	the sway while it is bound to a heart, `Monster.getHurtSound` (the hostile hurt) otherwise
+Creaking.getHurtSound	port	crates/sunrise-sim/src/mobs/ai/social.rs::inherited_voice_sounds	the sway while it is bound to a heart, `Monster.getHurtSound` (the hostile hurt) otherwise
 CreakingAi.initCoreActivity	port	crates/sunrise-sim/src/mobs/monster_brain.rs::creaking_packages	core swim, look-at-target and move sink
 CreakingAi.initIdleActivity	port	crates/sunrise-sim/src/mobs/monster_brain.rs::creaking_packages	idle: attack active creakings, look sometimes, stroll, look-walk or do nothing
 CreakingAi.initFightActivity	port	crates/sunrise-sim/src/mobs/monster_brain.rs::creaking_packages	fight: walk to target, melee on a 40 tick cooldown, stop when unreachable
@@ -97,13 +97,13 @@ Slime.addTargetingGoals	port	crates/sunrise-sim/src/mobs/cube.rs::register	same 
 Slime.finalizeSpawn	port	crates/sunrise-sim/src/mobs/cube.rs::finalize	same spawn size roll as the other cubes
 SulfurCube.defineSynchedData	skip:java		SynchedEntityData builder; the synced values are Mob fields (extra.counter2, flags)
 SulfurCube.playStepSound	port	crates/sunrise-sim/src/mobs/ai/step.rs::inherited_step_sound	a cube carrying a block in its body returns before the block's step and walks silently
-SulfurCube.canBreatheUnderwater	port	crates/sunrise-sim/src/mobs/ai.rs::can_breathe_under_water	true while it has a body item
+SulfurCube.canBreatheUnderwater	port	crates/sunrise-sim/src/mobs/ai/base_tick.rs::can_breathe_under_water	true while it has a body item
 SulfurCube.addBehaviourGoals	port	crates/sunrise-sim/src/mobs/sulfur_cube.rs::register	temptation goal at 2 and search-for-items at 3
 SulfurCube.onSyncedDataUpdated	skip:other		client copy of the fuse sync; the fuse is mob state (sulfur_cube::fuse)
 SulfurCube.saveToBucketTag	inline	crates/sunrise-sim/src/mobs/sulfur_cube.rs::to_nbt	the bucket keeps the mob NBT, including Age and AgeLocked
 SulfurCube.travelInFluid	inline	crates/sunrise-sim/src/mobs/sulfur_cube.rs::ai_step	buoyancy bob runs in the tick, not in the fluid travel
 SulfurCube.loadFromBucketTag	inline	crates/sunrise-gameplay/src/game/blocks/dispenser.rs::ServerGame::mob_placed	the bucket's lowercase age and age_locked, 0 and false when absent
-SulfurCube.requiresCustomPersistence	port	crates/sunrise-sim/src/mobs/ai.rs::requires_custom_persistence	holding a block or let out of a bucket
+SulfurCube.requiresCustomPersistence	port	crates/sunrise-sim/src/mobs/ai/social.rs::requires_custom_persistence	holding a block or let out of a bucket
 SulfurCube.hurtServer	port	crates/sunrise-sim/src/mobs/sulfur_cube.rs::accepts_damage	fire or explosion primes; a held block shrugs off blows and only knocks back
 SulfurCube.matchingArchetypes	port	crates/sunrise-sim/src/mobs/sulfur_cube.rs::archetype_of	one archetype per item, not a list
 SulfurCube.tickFuse	port	crates/sunrise-sim/src/mobs/sulfur_cube.rs::tick_fuse	gap: minor: fuse countdown and blast, but no leash drop or on-death effects at the blast
@@ -152,7 +152,7 @@ HoglinAi.piglinsOutnumberHoglins	port	crates/sunrise-sim/src/mobs/piglin.rs::pig
 HoglinAi.maybeRetaliate	port	crates/sunrise-sim/src/mobs/piglin.rs::register_hoglin	gap: minor: no check for hoglin attackers or the 4-block nearer-target rule; HurtByTarget alerts others
 HoglinAi.setAttackTarget	inline	crates/sunrise-sim/src/mobs/piglin.rs::register_hoglin	gap: minor: target has no 200-tick expiry and the breed target is not cleared
 HoglinAi.setAttackTargetIfCloserThanCurrent	inline	crates/sunrise-sim/src/mobs/piglin.rs::register_hoglin	NearestTarget keeps the closest target and skips pacified hoglins
-HoglinAi.getSoundForActivity	inline	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	gap: player: the retreat grunt near repellents or while retreating is missing; the angry grunt while a target is set is ported
+HoglinAi.getSoundForActivity	inline	crates/sunrise-sim/src/mobs/ai/social.rs::play_ambient	gap: player: the retreat grunt near repellents or while retreating is missing; the angry grunt while a target is set is ported
 Evoker.EvokerAttackSpellGoal.createSpellEntity	port	crates/sunrise-sim/src/mobs/illager.rs::fang_floor	gap: minor: the sturdy-face test is a full-collision test on the block below; the fang event comes from cast_fangs
 SulfurCube.doPush	inline	crates/sunrise-sim/src/mobs/sulfur_cube.rs::mob_contacts	mob contact stage only; ordinary AI push impulse remains in ai::push_entities
 Slime.canBeABaby	port	crates/sunrise-sim/src/mobs/species.rs::can_be_a_baby	the false arm: an AbstractCubeMob that is ageable but never a baby

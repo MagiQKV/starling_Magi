@@ -87,6 +87,7 @@ pub fn world_gen_unstable(world: &Path, data: &crate::datapack::DataPacks) -> bo
     if saved.is_none() && stems.is_empty() {
         return false;
     }
+    // LOOKUP
     let mut dimensions: std::collections::BTreeMap<String, Tag> = match saved {
         Some(Tag::Compound(saved)) => saved
             .into_iter()
@@ -355,22 +356,50 @@ pub fn write_world_gen_settings(dir: &Path, seed: i64, options: WorldGen) -> Res
 }
 
 pub(super) const VANILLA_FEATURE_FLAGS: [&str; 1] = ["minecraft:vanilla"];
+const REDSTONE_EXPERIMENTS_FLAG: &str = "minecraft:redstone_experiments";
+
 /// The effective feature flags stored by a level. Fresh and defaulted saves have vanilla's set.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FeatureFlagIds(Arc<[String]>);
+pub struct FeatureFlagIds {
+    ids: Arc<[String]>,
+    redstone_experiments: bool,
+}
 
 impl Default for FeatureFlagIds {
     fn default() -> Self {
         static VANILLA: std::sync::LazyLock<Arc<[String]>> =
             std::sync::LazyLock::new(|| VANILLA_FEATURE_FLAGS.map(str::to_owned).into());
-        Self(Arc::clone(&VANILLA))
+        Self {
+            ids: Arc::clone(&VANILLA),
+            redstone_experiments: false,
+        }
     }
 }
 
 impl FeatureFlagIds {
     /// Share the flag ids with views of this level without copying them.
     pub fn as_arc(&self) -> &Arc<[String]> {
-        &self.0
+        &self.ids
+    }
+
+    /// Whether the redstone experiments feature flag is enabled.
+    #[inline]
+    pub fn redstone_experiments(&self) -> bool {
+        self.redstone_experiments
+    }
+
+    /// Whether a raw feature flag slice includes the redstone experiments flag.
+    #[inline]
+    pub fn has_redstone_experiments(ids: &[String]) -> bool {
+        ids.iter().any(|f| f == REDSTONE_EXPERIMENTS_FLAG)
+    }
+
+    fn from_arc(ids: Arc<[String]>) -> Self {
+        let redstone_experiments = Self::has_redstone_experiments(&ids);
+        Self {
+            ids,
+            redstone_experiments,
+        }
     }
 }
 
@@ -378,13 +407,13 @@ impl std::ops::Deref for FeatureFlagIds {
     type Target = [String];
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.ids
     }
 }
 
 impl<T: Into<Arc<[String]>>> From<T> for FeatureFlagIds {
     fn from(ids: T) -> Self {
-        Self(ids.into())
+        Self::from_arc(ids.into())
     }
 }
 
@@ -397,6 +426,25 @@ impl FromIterator<mod_api::FeatureFlag> for FeatureFlagIds {
                 ids.push(id.to_owned());
             }
         }
-        Self(ids.into())
+        Self::from_arc(ids.into())
+    }
+}
+
+#[cfg(test)]
+mod feature_flag_tests {
+    use super::FeatureFlagIds;
+
+    #[test]
+    fn feature_flag_ids_caches_redstone_experiments() {
+        assert!(!FeatureFlagIds::default().redstone_experiments());
+        let plain = FeatureFlagIds::from(vec!["minecraft:vanilla".to_owned()]);
+        assert!(!plain.redstone_experiments());
+        assert!(!FeatureFlagIds::has_redstone_experiments(&plain));
+        let redstone = FeatureFlagIds::from(vec![
+            "minecraft:vanilla".to_owned(),
+            "minecraft:redstone_experiments".to_owned(),
+        ]);
+        assert!(redstone.redstone_experiments());
+        assert!(FeatureFlagIds::has_redstone_experiments(&redstone));
     }
 }

@@ -26,7 +26,7 @@ impl crate::game::ClientGame<'_> {
         if epoch != entity.epoch() {
             return Err(EntityReadError::Stale);
         }
-        Ok((remote, entity.id() as i32))
+        Ok((remote, entity.wire_id()))
     }
 
     /// An entity tracked by the remote client but absent from local entity lists.
@@ -34,8 +34,8 @@ impl crate::game::ClientGame<'_> {
         &self,
         entity: EntityRef,
     ) -> Option<(&str, [f64; 3])> {
-        let (remote, id) = self.native_client_entity_context(entity).ok()?;
-        let (kind, position) = remote.tracked_entity(id)?;
+        let (_, id) = self.native_client_entity_context(entity).ok()?;
+        let (kind, position) = self.client.tracked_entity(id)?;
         if Shows::from_kind(kind).is_some() {
             return Some((kind, self.side_client_display_position(entity)?));
         }
@@ -58,48 +58,78 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// What a handle names on a client: the local player or an entity tracked by the server.
-    pub fn native_client_entity_target(&self, entity: EntityRef) -> Option<Target> {
-        self.native_client_entity_body_target(entity).ok()
+    pub fn native_client_entity_target(
+        &self,
+        lp: &crate::game::ClientTurn,
+        entity: EntityRef,
+    ) -> Option<Target> {
+        self.native_client_entity_body_target(lp, entity).ok()
     }
 
     /// Resolve a projected body without mistaking packet-only tracking for a retired handle.
     pub(in crate::game) fn native_client_entity_body_target(
         &self,
+        lp: &crate::game::ClientTurn,
         entity: EntityRef,
     ) -> Result<Target, EntityReadError> {
         let (remote, id) = self.native_client_entity_context(entity)?;
+        // A replica that took over the wire id (a respawn, a reused id) has a new serial: an older handle is stale.
+        if self
+            .client_entity_ref_by_wire(entity.id().get())
+            .is_some_and(|current| current != entity)
+        {
+            return Err(EntityReadError::Stale);
+        }
         if id == remote.entity_id {
-            return self
+            return lp
                 .common
+                .pl
                 .player
                 .as_ref()
                 .map(|_| Target::Player)
                 .ok_or(EntityReadError::Unavailable);
         }
         // The server tracks the dragon alone; its parts are the client's own copies of it.
-        if self.common.entities.dragon.as_ref().is_some_and(|d| {
-            sunrise_gameplay_common::game::dragon_common::dragon_part_index(d.id, entity.id())
-                .is_some()
+        let dragon = lp
+            .common
+            .lv
+            .bodies
+            .dragons
+            .iter()
+            .next()
+            .and_then(|(key, _)| self.client.replicas.wire_of_key(key));
+        if dragon.is_some_and(|dragon| {
+            sunrise_gameplay_common::game::dragon_common::dragon_part_index(
+                dragon.get(),
+                entity.id().get(),
+            )
+            .is_some()
         }) {
-            return Ok(Target::DragonPart(entity.id()));
+            return Ok(Target::DragonPart(entity.id().get()));
         }
-        // General rows are not inserted into `remote.entities`, so check them before `remote.tracked`.
+        // General rows live outside the replica store, so check them before `tracked_entity`.
         if remote.general.rows.contains_key(&id) {
-            return Ok(Target::General(entity.id()));
+            return Ok(Target::General(entity.id().get()));
         }
-        let (kind, _) = remote.tracked_entity(id).ok_or(EntityReadError::Stale)?;
+        let (kind, _) = self
+            .client
+            .tracked_entity(id)
+            .ok_or(EntityReadError::Stale)?;
         if Shows::from_kind(kind).is_some() {
             // Displays have their own client bodies; never resolve one through another store.
             return Err(EntityReadError::Unavailable);
         }
-        match self.client_level_entity(id) {
-            Some(Target::Mob(mob))
-                if !self
-                    .common
-                    .entities
-                    .mobs
-                    .iter()
-                    .any(|m| m.core.id == mob && !m.removed) =>
+        match self.client_level_entity(lp, id) {
+            Some(Target::Mob(_))
+                if !self.client_entity_key(entity).is_some_and(|key| {
+                    lp.common.lv.bodies.mobs.contains(key)
+                        && self
+                            .client
+                            .replica_store
+                            .view()
+                            .base(key)
+                            .is_some_and(|base| !base.is_removed())
+                }) =>
             {
                 Err(EntityReadError::Unavailable)
             }
@@ -109,121 +139,77 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Resolve a tracked client entity's typed target across every body store a client holds.
-    pub(in crate::game::client_side) fn client_level_entity(&self, id: i32) -> Option<Target> {
+    pub(in crate::game::client_side) fn client_level_entity(
+        &self,
+        lp: &crate::game::ClientTurn,
+        id: i32,
+    ) -> Option<Target> {
         let uid = id as u32;
-        if self
-            .common
-            .entities
-            .dragon
-            .as_ref()
-            .is_some_and(|d| d.id == uid)
-        {
-            return Some(Target::Dragon(uid));
-        }
-        if self.common.entities.mobs.iter().any(|m| m.core.id == uid) {
-            return Some(Target::Mob(uid));
-        }
-        if self
-            .common
-            .entities
-            .dropped
-            .iter()
-            .any(|e| e.core.id == uid)
-        {
-            return Some(Target::Item(uid));
-        }
-        if self.common.entities.orbs.iter().any(|e| e.core.id == uid) {
-            return Some(Target::Orb(uid));
-        }
-        if self.common.entities.boats.iter().any(|e| e.core.id == uid) {
-            return Some(Target::Boat(uid));
-        }
-        if self.common.entities.carts.iter().any(|e| e.core.id == uid) {
-            return Some(Target::Cart(uid));
-        }
-        if self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .any(|e| e.core.id == uid)
-        {
-            return Some(Target::Stand(uid));
-        }
-        if self.common.entities.tnts.iter().any(|e| e.core.id == uid) {
-            return Some(Target::Tnt(uid));
-        }
-        if self
-            .common
-            .entities
-            .falling
-            .iter()
-            .any(|e| e.core.id == uid)
-        {
-            return Some(Target::Falling(uid));
-        }
-        if self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .any(|e| e.core.id == uid)
-        {
-            return Some(Target::Projectile(uid));
-        }
-        if self
-            .common
-            .entities
-            .rockets
-            .iter()
-            .any(|e| e.core.id == uid)
-        {
-            return Some(Target::Rocket(uid));
-        }
-        if self
-            .common
-            .entities
-            .tridents
-            .iter()
-            .any(|e| e.core.id == uid)
-        {
-            return Some(Target::Trident(uid));
-        }
-        if self.common.entities.crystals.iter().any(|e| e.id == uid) {
-            return Some(Target::Crystal(uid));
-        }
-        if self.common.entities.cushions.iter().any(|e| e.id == uid) {
-            return Some(Target::Cushion(uid));
-        }
-        if self.common.entities.item_frames.iter().any(|e| e.id == uid) {
-            return Some(Target::Frame(uid));
-        }
-        if self.common.entities.paintings.iter().any(|e| e.id == uid) {
-            return Some(Target::Painting(uid));
-        }
-        if self.common.entities.fangs.list.iter().any(|e| e.id == uid) {
-            return Some(Target::Fangs(uid));
-        }
-        if self.common.entities.bolts.iter().any(|b| b.id == uid) {
-            return Some(Target::Bolt(uid));
-        }
-        if self
-            .common
-            .entities
-            .breath_clouds
-            .iter()
-            .any(|e| e.id == uid)
-        {
-            return Some(Target::Cloud(uid));
-        }
-        if self
-            .common
-            .entities
-            .ominous_spawners
-            .iter()
-            .any(|s| s.id == uid)
-        {
-            return Some(Target::Spawner(uid));
+        if let Some(key) = self.client.replicas.key_by_wire_i32(id) {
+            let bodies = &lp.common.lv.bodies;
+            if bodies.dragons.contains(key) {
+                return Some(Target::Dragon(uid));
+            }
+            if bodies.mobs.contains(key) {
+                return Some(Target::Mob(uid));
+            }
+            if bodies.items.contains(key) {
+                return Some(Target::Item(uid));
+            }
+            if bodies.orbs.contains(key) {
+                return Some(Target::Orb(uid));
+            }
+            if bodies.boats.contains(key) {
+                return Some(Target::Boat(uid));
+            }
+            if bodies.carts.contains(key) {
+                return Some(Target::Cart(uid));
+            }
+            if bodies.armor_stands.contains(key) {
+                return Some(Target::Stand(uid));
+            }
+            if bodies.tnts.contains(key) {
+                return Some(Target::Tnt(uid));
+            }
+            if bodies.falling.contains(key) {
+                return Some(Target::Falling(uid));
+            }
+            if bodies.projectiles.contains(key) {
+                return Some(Target::Projectile(uid));
+            }
+            if bodies.rockets.contains(key) {
+                return Some(Target::Rocket(uid));
+            }
+            if bodies.eyes.contains(key) {
+                return Some(Target::Eye(uid));
+            }
+            if bodies.tridents.contains(key) {
+                return Some(Target::Trident(uid));
+            }
+            if bodies.crystals.contains(key) {
+                return Some(Target::Crystal(uid));
+            }
+            if bodies.cushions.contains(key) {
+                return Some(Target::Cushion(uid));
+            }
+            if bodies.item_frames.contains(key) {
+                return Some(Target::Frame(uid));
+            }
+            if bodies.paintings.contains(key) {
+                return Some(Target::Painting(uid));
+            }
+            if bodies.fangs.contains(key) {
+                return Some(Target::Fangs(uid));
+            }
+            if bodies.bolts.contains(key) {
+                return Some(Target::Bolt(uid));
+            }
+            if bodies.clouds.contains(key) {
+                return Some(Target::Cloud(uid));
+            }
+            if bodies.ominous_spawners.contains(key) {
+                return Some(Target::Spawner(uid));
+            }
         }
         if self.client.interactions.contains_key(&id) {
             return Some(Target::Other(uid));

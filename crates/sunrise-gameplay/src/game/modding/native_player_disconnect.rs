@@ -18,14 +18,12 @@ impl ServerGame<'_> {
         self.kick_conn(conn, component_nbt(&reason.component()))
     }
 
-    /// The guest record of a network or fake player, including an acting or displaced one.
+    /// The guest record of a network or fake player, including an acting or suspended one.
     fn disconnect_target(&self, player: PlayerRef) -> Option<u32> {
-        (self.common.native_lifecycle.epoch()? == player.entity().epoch()).then_some(())?;
+        (self.common.native_lifecycle.epoch()? == player.epoch()).then_some(())?;
+        let key = self.server.players.key_of_token(player.record())?;
         let hub = &self.server.lan.as_ref()?.hub;
-        let guest = hub.guests.get(
-            hub.guests
-                .identity_index(player.uuid(), player.entity().id())?,
-        )?;
+        let guest = self.player_key_row(key)?;
         (guest.placed
             && (guest.participates_online() || guest.is_fake())
             && hub.singleplayer_owner != Some(player.uuid()))

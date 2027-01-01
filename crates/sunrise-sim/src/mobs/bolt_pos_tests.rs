@@ -4,6 +4,7 @@
 //! value winning; `start` walks to the spot. A raw offset lands inside a hill
 //! or over a pond instead.
 use super::*;
+use crate::mobs::TestMob;
 use std::sync::Arc;
 use sunrise_core::geometry::Vec3;
 use sunrise_core::random::LegacyRandom;
@@ -42,18 +43,11 @@ fn shelf(world: &mut crate::world::World, registry: &sunrise_world::registry::Bl
     }
 }
 
-fn horse(seed: i64, types: &crate::mobs::MobTypes) -> Mob {
+fn horse(seed: i64, types: &crate::mobs::MobTypes) -> TestMob {
     let kind = Arc::new(types.types["minecraft:horse"].clone());
-    let mut m = Mob::with_random(
-        1,
-        kind,
-        Vec3::new(0.5, 64.0, 0.5),
-        0.0,
-        LegacyRandom::new(seed),
-    );
-    m.ground.on_ground = true;
-    // `isVehicle`: a mob's back is enough to bolt.
-    m.extra.rider = Some(9);
+    let mut m = TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+    m.random = LegacyRandom::new(seed);
+    m.base.flags.set(BaseFlags::ON_GROUND, true);
     m
 }
 
@@ -67,6 +61,12 @@ fn a_bucking_horse_bolts_only_where_the_filters_allow() {
     use crate::mobs::world::with_built_test_world;
     let mut out = None;
     if !with_built_test_world(&[], shelf, |w, types| {
+        // `isVehicle`: a mob's back is enough to bolt.
+        let rides = crate::mobs::WireRides(vec![(9, 1)]);
+        let w = &MobWorld {
+            rides: &rides,
+            ..w.clone()
+        };
         let mut trials = Vec::new();
         for seed in 0..SEEDS {
             let mut m = horse(seed, types);
@@ -81,11 +81,13 @@ fn a_bucking_horse_bolts_only_where_the_filters_allow() {
             let mut events = Vec::new();
             let mut cx = Cx {
                 w,
+                base: &mut m.base,
+                synced: &mut m.synced,
                 level: &mut lr.level(),
                 events: &mut events,
             };
             let mut goal = RunAroundLikeCrazy::new();
-            if !goal.can_use(&mut m, &mut cx) {
+            if !goal.can_use(&mut m.mob, &mut cx) {
                 continue;
             }
             let probe = |r: &mut LegacyRandom| {
@@ -93,8 +95,8 @@ fn a_bucking_horse_bolts_only_where_the_filters_allow() {
                     .map(|_| r.next_int_bound(1 << 20).unwrap_or(0))
                     .collect::<Vec<_>>()
             };
-            let draws = (probe(&mut m.random), probe(&mut expected));
-            goal.start(&mut m, &mut cx);
+            let draws = (probe(&mut m.mob.random), probe(&mut expected));
+            goal.start(&mut m.mob, &mut cx);
             let target = m.ai.nav.target_pos.map(|p| {
                 let cell = w.facts.get(w.world.block(p[0], p[1], p[2]));
                 (

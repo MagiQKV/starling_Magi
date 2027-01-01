@@ -8,12 +8,13 @@ impl crate::game::ServerGame<'_> {
     /// leaves the slot. Set `canceled` and the stack stays where it is.
     pub(in crate::game) fn native_on_dropped_by_player(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         stack: &ItemStack,
         all: bool,
         canceled: &mut bool,
     ) {
-        self.fire_on_dropped_by_player(player, stack, all, canceled);
+        self.fire_on_dropped_by_player(lp, player, stack, all, canceled);
     }
 }
 
@@ -21,11 +22,15 @@ impl crate::game::ServerGame<'_> {
     /// `ItemStack.onDroppedByPlayer` for the acting player's drop key: true
     /// when the selected stack's Part refused the drop. Nothing runs for an
     /// empty slot or an item without the Part.
-    pub(in crate::game) fn native_dropped_by_player_event(&mut self, all: bool) -> bool {
+    pub(in crate::game) fn native_dropped_by_player_event(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        all: bool,
+    ) -> bool {
         if !mod_api::__private::has_part_hook(mod_api::HookId::OnDroppedByPlayer) {
             return false;
         }
-        let Some(stack) = self.common.inventory[self.common.selected]
+        let Some(stack) = lp.common.pl.inventory[lp.common.pl.selected]
             .as_ref()
             .filter(|s| s.count > 0)
         else {
@@ -35,11 +40,11 @@ impl crate::game::ServerGame<'_> {
             return false;
         }
         let stack = stack.clone();
-        let Some(player) = self.native_acting_player() else {
+        let Some(player) = self.native_acting_player(lp) else {
             return false;
         };
         let mut canceled = false;
-        self.native_on_dropped_by_player(player, &stack, all, &mut canceled);
+        self.native_on_dropped_by_player(lp, player, &stack, all, &mut canceled);
         canceled
     }
 }

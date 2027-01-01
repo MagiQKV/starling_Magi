@@ -9,7 +9,7 @@ use sunrise_world::registry::{BlockRegistry, BlockStateId};
 pub struct Index {
     forward: Vec<BlockState>,
     mod_tickers: [Arc<ModTickerStates>; 2],
-    reverse: std::collections::HashMap<mod_api::BlockKey, Vec<Option<BlockStateId>>>,
+    reverse: sunrise_level::fast_hash::FxHashMap<mod_api::BlockKey, Vec<Option<BlockStateId>>>, // LOOKUP
     /// Each state's block key, shared with the phase views that tell who listens.
     #[cfg(test)]
     blocks: Arc<[mod_api::BlockKey]>,
@@ -54,6 +54,17 @@ impl AsRef<[BlockState]> for Index {
     /// Every engine state as a mod reads it, by state id.
     fn as_ref(&self) -> &[BlockState] {
         &self.forward
+    }
+}
+impl Index {
+    /// Resolve `block` to its canonical id against `registry` without thread-local state.
+    pub(crate) fn block_name<'a>(
+        &self,
+        registry: &'a BlockRegistry,
+        block: mod_api::BlockKey,
+    ) -> Option<&'a str> {
+        let state = self.reverse.get(&block)?.iter().flatten().copied().next()?;
+        Some(registry.state(state)?.name.as_str())
     }
 }
 pub fn snapshot() -> Result<Box<[BlockState]>, BlockStateError> {
@@ -107,7 +118,8 @@ fn prepare_with_role(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("block state index: {error:?}"))?;
-    let mut reverse = std::collections::HashMap::<_, Vec<Option<BlockStateId>>>::new();
+    let mut reverse =
+        sunrise_level::fast_hash::FxHashMap::<_, Vec<Option<BlockStateId>>>::default(); // LOOKUP
     for (id, state) in forward.iter().enumerate() {
         let states = reverse.entry(state.block()).or_default();
         states.resize(states.len().max(state.ordinal() as usize + 1), None);
@@ -167,7 +179,7 @@ fn prepare_mod_tickers(
     let Some(types) = types else {
         return tables.map(Arc::new);
     };
-    let mut by_block = FxHashMap::<_, Vec<_>>::default();
+    let mut by_block = FxHashMap::<_, Vec<_>>::default(); // LOOKUP
     for (block, kind) in types.memberships() {
         if let Some(binding) = types.registered(kind)
             && (binding.server_ticker.is_some() || (eval_client && binding.client_ticker.is_some()))
@@ -179,7 +191,7 @@ fn prepare_mod_tickers(
         return tables.map(Arc::new);
     }
     let metadata = mod_api::__private::block_definitions().expect("prepared block metadata");
-    let selectors: FxHashMap<_, _> = mod_api::__private::block_entity_ticker_selectors()
+    let selectors: FxHashMap<_, _> = mod_api::__private::block_entity_ticker_selectors() // LOOKUP
         .iter()
         .map(|selector| (selector.kind, selector))
         .collect();

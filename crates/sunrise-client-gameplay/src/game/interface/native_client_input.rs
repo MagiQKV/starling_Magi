@@ -9,6 +9,7 @@
 use crate::game::{ClientGame, client_side::saving::ClientQuit, event_loop::EventLoopCtl};
 use mod_api::{
     ClientModifiers, InputType, KeyAction, ScreenFocus, ScreenScrollArea, ScreenTargets,
+    ScreenWidgetId,
 };
 use std::cell::Cell;
 use sunrise_client::{
@@ -83,7 +84,13 @@ impl ClientGame<'_> {
     }
 
     /// `ClientInputClientHost::inject_key` (`KeyboardHandler.keyPress`).
-    pub fn inject_key(&mut self, key: &str, action: KeyAction, modifiers: ClientModifiers) -> bool {
+    pub fn inject_key(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: &str,
+        action: KeyAction,
+        modifiers: ClientModifiers,
+    ) -> bool {
         if !self.common.options.execution_role.is_client() {
             return false;
         }
@@ -97,34 +104,42 @@ impl ClientGame<'_> {
         };
         let mods = client_modifiers_to_winit(modifiers);
         self.with_synthetic_input(|game| {
-            game.with_deferred_loop(|game, lp| {
-                game.inject_key_with_loop(lp, code, pressed, repeat, mods)
+            game.with_deferred_loop(|game, event_loop| {
+                game.inject_key_with_loop(lp, event_loop, code, pressed, repeat, mods)
             })
         })
         .is_ok()
     }
 
     /// `ClientInputClientHost::inject_char` (`KeyboardHandler.charTyped`).
-    pub fn inject_char(&mut self, ch: char) -> bool {
+    pub fn inject_char(&mut self, lp: &mut crate::game::ClientTurn, ch: char) -> bool {
         if !self.common.options.execution_role.is_client()
             || ch == '\0'
-            || (self.observed_screen_view().is_none() && self.headless_screen_snapshot().is_none())
+            || (self.observed_screen_view(lp).is_none()
+                && self.headless_screen_snapshot(lp).is_none())
         {
             return false;
         }
         let mut buf = [0u8; 4];
         let text = ch.encode_utf8(&mut buf);
-        self.with_synthetic_input(|game| game.inject_text_with_loop(text));
+        self.with_synthetic_input(|game| game.inject_text_with_loop(lp, text));
         true
     }
 
     /// `ClientInputClientHost::inject_pointer_move` (`MouseHandler.onMove`).
-    pub fn inject_pointer_move(&mut self, x: f32, y: f32) -> bool {
+    pub fn inject_pointer_move(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        x: f32,
+        y: f32,
+    ) -> bool {
         if !self.common.options.execution_role.is_client() || !(x.is_finite() && y.is_finite()) {
             return false;
         }
         self.with_synthetic_input(|game| {
-            game.with_deferred_loop(|game, lp| game.inject_pointer_move_with_loop(lp, (x, y)))
+            game.with_deferred_loop(|game, event_loop| {
+                game.inject_pointer_move_with_loop(lp, event_loop, (x, y))
+            })
         });
         true
     }
@@ -132,6 +147,7 @@ impl ClientGame<'_> {
     /// `ClientInputClientHost::inject_pointer_button` (`MouseHandler.onButton`).
     pub fn inject_pointer_button(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         button: i32,
         pressed: bool,
         modifiers: ClientModifiers,
@@ -144,22 +160,31 @@ impl ClientGame<'_> {
         };
         let mods = client_modifiers_to_winit(modifiers);
         self.with_synthetic_input(|game| {
-            game.with_deferred_loop(|game, lp| {
-                game.inject_pointer_button_with_loop(lp, mouse_button, pressed, mods)
+            game.with_deferred_loop(|game, event_loop| {
+                game.inject_pointer_button_with_loop(lp, event_loop, mouse_button, pressed, mods)
             })
         });
         true
     }
 
     /// `ClientInputClientHost::inject_scroll` (`MouseHandler.onScroll`).
-    pub fn inject_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+    pub fn inject_scroll(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> bool {
         if !self.common.options.execution_role.is_client()
             || !(x.is_finite() && y.is_finite() && dx.is_finite() && dy.is_finite())
         {
             return false;
         }
         self.with_synthetic_input(|game| {
-            game.with_deferred_loop(|game, lp| game.inject_scroll_with_loop(lp, (x, y), dx, dy))
+            game.with_deferred_loop(|game, event_loop| {
+                game.inject_scroll_with_loop(lp, event_loop, (x, y), dx, dy)
+            })
         });
         true
     }
@@ -183,31 +208,80 @@ impl ClientGame<'_> {
         input_type_from_narrator(self.client.narration.last_input_type())
     }
 
-    /// `ScreensClientHost::screen_focus`
-    /// (`ContainerEventHandler.getCurrentFocusPath` + `AbstractSliderButton.canChangeValue`).
-    /// Reads the live focused child from its owner: keyboard/arrow menu focus when active,
-    /// otherwise a click-focused mounted widget on the open screen.
+    /// `ScreensClientHost::screen_focus` (`ContainerEventHandler.getCurrentFocusPath` + slider edit state).
     pub fn screen_focus(&self) -> Option<ScreenFocus> {
         if let Some(target) = self.menu_focus_target() {
-            return Some(ScreenFocus::new(
-                target.rect,
-                self.menu_focus_slider_editing(),
-            ));
+            let widget = match target.kind {
+                Kind::Mounted { id, .. } => {
+                    let id = ScreenWidgetId::from_raw(id);
+                    let inner = self.client.screen_state.0.widgets.inner.borrow();
+                    inner
+                        .entries
+                        .iter()
+                        .any(|entry| entry.as_ref().is_some_and(|w| w.id == id))
+                        .then_some(id)
+                }
+                Kind::Row | Kind::Slot => None,
+                _ => self.engine_child_for(target),
+            };
+            return Some(
+                ScreenFocus::new(target.rect, self.menu_focus_slider_editing()).with_widget(widget),
+            );
         }
-        if let Some(rect) = self.client.screen_state.0.widgets.focused_rect() {
-            return Some(ScreenFocus::new(rect, false));
+        let widgets = &self.client.screen_state.0.widgets;
+        if let Some(rect) = widgets.focused_rect() {
+            return Some(ScreenFocus::new(rect, false).with_widget(widgets.focused_id()));
         }
         None
     }
 
+    /// Resolve a non-mounted focus target via collector key metadata against live `engine_children` (never stale `children_cache`).
+    fn engine_child_for(&self, target: sunrise_client::widgets::Target) -> Option<ScreenWidgetId> {
+        let inner = self.client.screen_state.0.widgets.inner.borrow();
+        let is_live_visible =
+            |id: ScreenWidgetId, key: &sunrise_client::widgets::EngineWidgetKey| {
+                inner.engine_children.iter().any(|slot| slot.id == id)
+                    && inner
+                        .engine_overrides
+                        .overrides
+                        .get(key)
+                        .and_then(|ov| ov.visible)
+                        != Some(false)
+            };
+        let mut by_key = sunrise_client::widgets::last_drawn_targets_with_meta()
+            .into_iter()
+            .filter(|(drawn, _)| drawn.kind == target.kind && drawn.same_focus_target(target))
+            .filter_map(|(_, meta)| {
+                let key = meta.key?;
+                let id = *inner.engine_id_by_key.get(&key)?;
+                is_live_visible(id, &key).then_some(id)
+            });
+        if let Some(first) = by_key.next() {
+            return by_key.next().is_none().then_some(first);
+        }
+        let mut by_rect = inner.engine_children.iter().filter_map(|slot| {
+            let ov = inner.engine_overrides.overrides.get(&slot.key);
+            if ov.and_then(|ov| ov.visible) == Some(false) {
+                return None;
+            }
+            let rect = ov.and_then(|ov| ov.rect).unwrap_or(slot.default_rect);
+            rect.iter()
+                .zip(target.rect)
+                .all(|(a, b)| (a - b).abs() < 0.5)
+                .then_some(slot.id)
+        });
+        let first = by_rect.next()?;
+        by_rect.next().is_none().then_some(first)
+    }
+
     /// `ScreensClientHost::screen_targets`
     /// (`AbstractContainerMenu.slots` and `AbstractScrollArea`).
-    pub fn screen_targets(&self) -> ScreenTargets {
+    pub fn screen_targets(&self, lp: &crate::game::ClientTurn) -> ScreenTargets {
         if !self.key_focus_screen() && !self.prompt_open() {
             return ScreenTargets::default();
         }
         let slots = self
-            .visible_focus_targets()
+            .visible_focus_targets(lp)
             .into_iter()
             .filter_map(|t| (t.kind == Kind::Slot).then_some(t.rect))
             .collect();
@@ -224,16 +298,16 @@ impl ClientGame<'_> {
 
     /// `ClientViewClientHost::turn_player` (`Entity.turn`).
     #[sunrise_mod_api_macros::replaceable]
-    pub fn turn_player(&mut self, dx: f64, dy: f64) -> bool {
+    pub fn turn_player(&mut self, lp: &mut crate::game::ClientTurn, dx: f64, dy: f64) -> bool {
         if !self.common.options.execution_role.is_client()
             || self.native_session().is_none()
-            || self.common.player.is_none()
+            || lp.common.pl.player.is_none()
             || !(dx.is_finite() && dy.is_finite())
         {
             return false;
         }
         self.client.tutorial.mouse(dx, dy);
-        self.apply_player_turn(dx, dy);
+        self.apply_player_turn(lp, dx, dy);
         true
     }
 }
@@ -340,28 +414,32 @@ mod tests {
         )];
         mod_platform::testing::with_mods(mods.into(), || {
             with_client_game(|game| {
-                // Synthetic key & wheel injection must bypass all device-input hooks.
-                assert!(game.inject_key(
-                    "key.keyboard.e",
-                    KeyAction::Press,
-                    ClientModifiers::new(0)
-                ));
-                assert!(game.inject_scroll(0.0, 0.0, 0.0, 1.0));
-                assert_eq!(input_keys.load(Ordering::Relaxed), 0);
-                assert_eq!(screen_keys.load(Ordering::Relaxed), 0);
-                assert_eq!(scrolls.load(Ordering::Relaxed), 0);
+                game.with_here(|game, lp| {
+                    // Synthetic key & wheel injection must bypass all device-input hooks.
+                    assert!(game.inject_key(
+                        lp,
+                        "key.keyboard.e",
+                        KeyAction::Press,
+                        ClientModifiers::new(0)
+                    ));
+                    assert!(game.inject_scroll(lp, 0.0, 0.0, 0.0, 1.0));
+                    assert_eq!(input_keys.load(Ordering::Relaxed), 0);
+                    assert_eq!(screen_keys.load(Ordering::Relaxed), 0);
+                    assert_eq!(scrolls.load(Ordering::Relaxed), 0);
 
-                // Direct non-synthetic device dispatch still fires the hooks.
-                game.key_input(
-                    Some("key.keyboard.e"),
-                    Some("key.keyboard.e"),
-                    0,
-                    KeyAction::Press,
-                    0,
-                );
-                let _ = game.hotbar_scroll_canceled([0.0, 1.0], [0, 1]);
-                assert_eq!(input_keys.load(Ordering::Relaxed), 1);
-                assert_eq!(scrolls.load(Ordering::Relaxed), 1);
+                    // Direct non-synthetic device dispatch still fires the hooks.
+                    game.key_input(
+                        lp,
+                        Some("key.keyboard.e"),
+                        Some("key.keyboard.e"),
+                        0,
+                        KeyAction::Press,
+                        0,
+                    );
+                    let _ = game.hotbar_scroll_canceled(lp, [0.0, 1.0], [0, 1]);
+                    assert_eq!(input_keys.load(Ordering::Relaxed), 1);
+                    assert_eq!(scrolls.load(Ordering::Relaxed), 1);
+                })
             });
         });
     }
@@ -369,8 +447,10 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn injected_f2_queues_a_screenshot_with_chat_open() {
-        use crate::game::native_entity_refs::tests::{test_window, with_client_game};
+        use crate::game::native_entity_refs::tests::{test_window, with_game_role_client};
         use mod_api::{ClientModifiers, KeyAction};
+        use sunrise_core::prepared_test_support::{SERVER_INPUTS, STREAMING_INPUTS};
+        use sunrise_gameplay_common::game::execution_role::ExecutionRole;
         use sunrise_protocol::connection::Pipe;
 
         const FRESH: &str = "SUNRISE_TOUCH_F2_FRESH_CASE";
@@ -383,9 +463,13 @@ mod tests {
         ) {
             return;
         }
-        with_client_game(|game| {
-            // A renderer records the capture request: without one,
-            // `take_screenshot` returns early and nothing is observable.
+        let root = crate::prepared_test_root::prepared_root(&[
+            STREAMING_INPUTS,
+            SERVER_INPUTS,
+            &["gameplay-facts.json"],
+        ]);
+        with_game_role_client(root, ExecutionRole::Client, |game| {
+            // Attach a renderer so `take_screenshot` records the queued capture.
             let (_event_loop, window) = test_window([854, 480]);
             game.common.options.offscreen = true;
             game.client.settings.sunrise.api = sunrise_client::graphics::GraphicsApi::Vulkan;
@@ -393,57 +477,47 @@ mod tests {
             game.set_renderer(renderer);
             game.client.window.0 = Some(window.clone());
 
-            // A consuming screen open: the chat screen would swallow an F2
-            // that reached it, so the screenshot must fire before the screen.
-            let (client, _server) = Pipe::pair();
-            game.connect_local(client, "TouchF2Test").unwrap();
-            let remote = game.client.remote.as_mut().unwrap();
-            remote.joined = true;
-            remote.has_logical_player = true;
-            game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-                game.motion,
-                sunrise_core::geometry::Vec3::ZERO,
-            ));
-            game.client.screen = super::super::Screen::Playing;
-            game.open_chat_method("");
-            assert!(game.client.screen == super::super::Screen::Chat);
+            game.with_here(|game, lp| {
+                // Open chat so the test verifies the screenshot fires before screen consumption.
+                let (client, _server) = Pipe::pair();
+                game.connect_local(lp, client, "TouchF2Test").unwrap();
+                let remote = game.client.remote.as_mut().unwrap();
+                remote.joined = true;
+                remote.has_logical_player = true;
+                lp.common
+                    .pl
+                    .player
+                    .set_live(sunrise_sim::motion::PlayerMotion::new(
+                        game.common.motion,
+                        sunrise_core::geometry::Vec3::ZERO,
+                    ));
+                game.client.screen = super::super::Screen::Playing;
+                game.open_chat_method(lp, "");
+                assert!(game.client.screen == super::super::Screen::Chat);
 
-            // The touch keyboard's F2 arrives through the production injection
-            // entry point, not a window event.
-            assert!(game.inject_key("key.keyboard.f2", KeyAction::Press, ClientModifiers::new(0)));
-            assert!(
-                game.client
-                    .renderer
-                    .0
-                    .as_ref()
-                    .unwrap()
-                    .screenshot
-                    .is_some(),
-                "injected F2 did not queue a screenshot"
-            );
-            assert!(
-                !game.client.chat_ui.screenshot_messages.is_empty(),
-                "injected F2 did not report a screenshot"
-            );
-            let queued = game
-                .client
-                .renderer
-                .0
-                .as_ref()
-                .unwrap()
-                .screenshot
-                .as_ref()
-                .unwrap()
-                .path
-                .clone();
-            // Releasing the key must not take another screenshot.
-            assert!(game.inject_key(
-                "key.keyboard.f2",
-                KeyAction::Release,
-                ClientModifiers::new(0)
-            ));
-            assert_eq!(
-                game.client
+                // Host-injected F2 arrives through `ClientHost::inject_key` rather than a window event.
+                assert!(game.inject_key(
+                    lp,
+                    "key.keyboard.f2",
+                    KeyAction::Press,
+                    ClientModifiers::new(0)
+                ));
+                assert!(
+                    game.client
+                        .renderer
+                        .0
+                        .as_ref()
+                        .unwrap()
+                        .screenshot
+                        .is_some(),
+                    "injected F2 did not queue a screenshot"
+                );
+                assert!(
+                    !game.client.chat_ui.screenshot_messages.is_empty(),
+                    "injected F2 did not report a screenshot"
+                );
+                let queued = game
+                    .client
                     .renderer
                     .0
                     .as_ref()
@@ -451,9 +525,28 @@ mod tests {
                     .screenshot
                     .as_ref()
                     .unwrap()
-                    .path,
-                queued
-            );
+                    .path
+                    .clone();
+                // Releasing the key must not take another screenshot.
+                assert!(game.inject_key(
+                    lp,
+                    "key.keyboard.f2",
+                    KeyAction::Release,
+                    ClientModifiers::new(0)
+                ));
+                assert_eq!(
+                    game.client
+                        .renderer
+                        .0
+                        .as_ref()
+                        .unwrap()
+                        .screenshot
+                        .as_ref()
+                        .unwrap()
+                        .path,
+                    queued
+                );
+            });
         });
     }
 }

@@ -370,32 +370,37 @@ impl crate::game::ClientGame<'_> {
     /// `record-*` and `repro-export`; None for other commands, Some(None) when deferred.
     pub(in crate::game::client_side) fn repro_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         words: &[&str],
         _line: &str,
         reply: &Sender<String>,
     ) -> Result<Option<Option<Value>>> {
         match words[0] {
-            "record-start" => self.record_start_command(&words[1..], Some(reply.clone())),
-            "record-stop" => self.record_stop_command(&words[1..], Some(reply.clone())),
+            "record-start" => self.record_start_command(lp, &words[1..], Some(reply.clone())),
+            "record-stop" => self.record_stop_command(lp, &words[1..], Some(reply.clone())),
             "record-status" => Ok(Some(Some(
                 self.record_status(self.client.input_trace.0.events()),
             ))),
             "record-list" => Ok(Some(Some(self.record_list()))),
-            "record-replay" => self.replay_command(&words[1..], Some(reply.clone())),
-            "repro-export" => self.export_command(&words[1..], Some(reply.clone())),
+            "record-replay" => self.replay_command(lp, &words[1..], Some(reply.clone())),
+            "repro-export" => self.export_command(lp, &words[1..], Some(reply.clone())),
             _ => Ok(None),
         }
     }
 
     /// Once per loop turn: a waiting replay, the inputs due, and finished exports.
-    pub(in crate::game::client_side) fn poll_repro(&mut self, event_loop: &dyn EventLoopCtl) {
-        self.poll_pending_replay();
-        self.advance_replay(event_loop);
-        self.poll_exports();
+    pub(in crate::game::client_side) fn poll_repro(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+    ) {
+        self.poll_pending_replay(lp);
+        self.advance_replay(lp, event_loop);
+        self.poll_exports(lp);
     }
 
     /// Once per tick: the state keyframes. Stops a recording that outgrew its caps.
-    pub(in crate::game::client_side) fn repro_tick(&mut self) {
+    pub(in crate::game::client_side) fn repro_tick(&mut self, lp: &mut crate::game::ClientTurn) {
         let Some((start_tick, started, start_inputs, inputs)) =
             self.client.repro.0.recording.as_ref().map(|rec| {
                 (
@@ -411,11 +416,11 @@ impl crate::game::ClientGame<'_> {
         let ticking = self.client.title.0.is_none() && self.client.screen == Screen::Playing;
         let elapsed = self.common.ticks.saturating_sub(start_tick);
         if ticking && elapsed.is_multiple_of(KEYFRAME_TICKS) {
-            let state = self.state_value();
+            let state = self.state_value(lp);
             self.client.repro.0.record_state(self.common.ticks, state);
         }
         if ticking && elapsed.is_multiple_of(ENTITIES_TICKS) {
-            let entities = self.entities_value(48.0, None);
+            let entities = self.entities_value(lp, 48.0, None);
             self.client
                 .repro
                 .0
@@ -425,7 +430,7 @@ impl crate::game::ClientGame<'_> {
         let too_long = started.elapsed().as_secs() >= MAX_RECORDING_SECS;
         if too_many || too_long {
             log::warn!("Sunrise: the recording reached its limit; stopping it");
-            if let Err(e) = self.stop_recording(false, None) {
+            if let Err(e) = self.stop_recording(lp, false, None) {
                 log::warn!("Sunrise: stopping the recording: {e}");
             }
         }
@@ -433,51 +438,62 @@ impl crate::game::ClientGame<'_> {
 
     /// A native exit: finish the recording and write its bundle, so a crash or a
     /// quit still leaves a repro.
-    pub(in crate::game::client_side) fn repro_on_exit(&mut self) {
+    pub(in crate::game::client_side) fn repro_on_exit(&mut self, lp: &mut crate::game::ClientTurn) {
         if self.client.repro.0.recording.is_none() {
             return;
         }
-        if let Err(e) = self.stop_recording(true, None) {
+        if let Err(e) = self.stop_recording(lp, true, None) {
             log::warn!("Sunrise: the recording on exit: {e}");
         }
-        self.drain_exports(Duration::from_secs(10));
+        self.drain_exports(lp, Duration::from_secs(10));
     }
 
     /// The world is closing (quit to title, another world): a recording cannot
     /// cross it, and a replay feeding the title screen is nonsense.
-    pub(in crate::game::client_side) fn repro_world_closed(&mut self) {
+    pub(in crate::game::client_side) fn repro_world_closed(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if self.client.repro.0.recording.is_some()
-            && let Err(e) = self.stop_recording(false, None)
+            && let Err(e) = self.stop_recording(lp, false, None)
         {
             log::warn!("Sunrise: stopping the recording at the world close: {e}");
         }
-        if self.stop_replay() {
+        if self.stop_replay(lp) {
             log::info!("Sunrise: replay stopped: the world closed");
         }
     }
 
     /// F3+R: start a recording, or stop the running one and write its bundle.
-    pub(in crate::game::client_side) fn toggle_recording_key(&mut self) {
+    pub(in crate::game::client_side) fn toggle_recording_key(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if self.client.repro.0.replay.is_some() || self.client.repro.0.pending_replay.is_some() {
             return;
         }
         if self.client.repro.0.recording.is_some() {
-            if let Err(e) = self.stop_recording(true, None) {
+            if let Err(e) = self.stop_recording(lp, true, None) {
                 self.repro_say(
+                    lp,
                     "sunrise.repro.error",
                     &[Text::literal(format!("stopping the recording: {e}"))],
                 );
             }
-        } else if let Err(e) = self.start_recording(None, false, true) {
-            self.repro_say("sunrise.repro.error", &[Text::literal(format!("{e}"))]);
+        } else if let Err(e) = self.start_recording(lp, None, false, true) {
+            self.repro_say(lp, "sunrise.repro.error", &[Text::literal(format!("{e}"))]);
         }
     }
 
     /// F3+E: write a bundle now, from the running or the newest recording.
-    pub(in crate::game::client_side) fn export_repro_key(&mut self) {
+    pub(in crate::game::client_side) fn export_repro_key(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if self.client.repro.0.recording.is_some() {
-            if let Err(e) = self.stop_recording(true, None) {
+            if let Err(e) = self.stop_recording(lp, true, None) {
                 self.repro_say(
+                    lp,
                     "sunrise.repro.error",
                     &[Text::literal(format!("exporting the recording: {e}"))],
                 );
@@ -486,25 +502,32 @@ impl crate::game::ClientGame<'_> {
         }
         match newest_recording() {
             Some(dir) => {
-                if let Err(e) = self.spawn_export(dir, None, false, None, true) {
+                if let Err(e) = self.spawn_export(lp, dir, None, false, None, true) {
                     self.repro_say(
+                        lp,
                         "sunrise.repro.error",
                         &[Text::literal(format!("exporting the recording: {e}"))],
                     );
                 }
             }
-            None => self.repro_say("sunrise.repro.no_recording", &[]),
+            None => self.repro_say(lp, "sunrise.repro.no_recording", &[]),
         }
     }
 
-    pub(in crate::game::client_side) fn repro_say(&mut self, key: &str, args: &[Text]) {
-        self.client_system_message(Text::translate(key, args));
+    pub(in crate::game::client_side) fn repro_say(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: &str,
+        args: &[Text],
+    ) {
+        self.client_system_message(lp, Text::translate(key, args));
     }
 
     // ---- start / stop -------------------------------------------------------
 
     pub(in crate::game::client_side) fn record_start_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         args: &[&str],
         reply: Option<Sender<String>>,
     ) -> Result<Option<Option<Value>>> {
@@ -520,7 +543,7 @@ impl crate::game::ClientGame<'_> {
             }
         }
         let key = reply.is_none();
-        let value = self.start_recording(name, no_world, key)?;
+        let value = self.start_recording(lp, name, no_world, key)?;
         Ok(Some(Some(value)))
     }
 
@@ -528,6 +551,7 @@ impl crate::game::ClientGame<'_> {
     /// a later stop never races a half-copied world.
     pub(in crate::game::client_side) fn start_recording(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         name: Option<String>,
         no_world: bool,
         key: bool,
@@ -589,7 +613,7 @@ impl crate::game::ClientGame<'_> {
             .into());
         }
         let start_step = self.common.ticks;
-        let start_state = keyframe_state(self.state_value());
+        let start_state = keyframe_state(self.state_value(lp));
 
         // Save, then copy with the world frozen: the integrated server keeps
         // ticking and autosaving otherwise, and a region file would tear.
@@ -651,7 +675,7 @@ impl crate::game::ClientGame<'_> {
         self.client.repro.0.recording = Some(rec);
         prune_dir(&recordings_dir(), Some(&dir), KEPT_RECORDINGS);
         if key {
-            self.repro_say("sunrise.repro.started", &[]);
+            self.repro_say(lp, "sunrise.repro.started", &[]);
         }
         Ok(json!({
             "ok": true,
@@ -665,6 +689,7 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game::client_side) fn record_stop_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         args: &[&str],
         reply: Option<Sender<String>>,
     ) -> Result<Option<Option<Value>>> {
@@ -675,7 +700,7 @@ impl crate::game::ClientGame<'_> {
                 other => return Err(format!("record-stop: unknown argument {other}").into()),
             }
         }
-        match self.stop_recording(export, reply)? {
+        match self.stop_recording(lp, export, reply)? {
             Some(value) => Ok(Some(Some(value))),
             None => Ok(Some(None)),
         }
@@ -685,6 +710,7 @@ impl crate::game::ClientGame<'_> {
     /// thread: None means the reply comes later.
     pub(in crate::game::client_side) fn stop_recording(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         export: bool,
         reply: Option<Sender<String>>,
     ) -> Result<Option<Value>> {
@@ -693,8 +719,8 @@ impl crate::game::ClientGame<'_> {
         };
         // A last keyframe after the last input, so a replay's end is covered.
         if self.client.title.0.is_none() {
-            let state = keyframe_state(self.state_value());
-            let entities = self.entities_value(48.0, None);
+            let state = keyframe_state(self.state_value(lp));
+            let entities = self.entities_value(lp, 48.0, None);
             let tick = self.common.ticks;
             if let Some(states) = &rec.states {
                 if states
@@ -744,11 +770,15 @@ impl crate::game::ClientGame<'_> {
         });
         if export {
             let key = reply.is_none();
-            self.spawn_export(rec.dir.clone(), None, false, reply, key)?;
+            self.spawn_export(lp, rec.dir.clone(), None, false, reply, key)?;
             Ok(None)
         } else {
             if reply.is_none() {
-                self.repro_say("sunrise.repro.stopped", &[Text::literal(rec.name.clone())]);
+                self.repro_say(
+                    lp,
+                    "sunrise.repro.stopped",
+                    &[Text::literal(rec.name.clone())],
+                );
             }
             Ok(Some(summary))
         }
@@ -824,6 +854,7 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game::client_side) fn export_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         args: &[&str],
         reply: Option<Sender<String>>,
     ) -> Result<Option<Option<Value>>> {
@@ -845,7 +876,7 @@ impl crate::game::ClientGame<'_> {
         }
         if self.client.repro.0.recording.is_some() {
             // Exporting the run as it stands: stop it first so the files are closed.
-            match self.stop_recording(false, None)? {
+            match self.stop_recording(lp, false, None)? {
                 Some(_) => {}
                 None => return Err("the recording could not be stopped".into()),
             }
@@ -855,19 +886,20 @@ impl crate::game::ClientGame<'_> {
             None => newest_recording().ok_or("no recording to export yet")?,
         };
         let key = reply.is_none();
-        self.spawn_export(dir, path, no_world, reply, key)?;
+        self.spawn_export(lp, dir, path, no_world, reply, key)?;
         Ok(Some(None))
     }
 
     pub(in crate::game::client_side) fn spawn_export(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         dir: PathBuf,
         dest: Option<PathBuf>,
         no_world: bool,
         reply: Option<Sender<String>>,
         key: bool,
     ) -> Result<()> {
-        let status = self.control_status();
+        let status = self.control_status(lp);
         let home = home();
         let dest = dest.unwrap_or_else(|| {
             let name = dir
@@ -904,7 +936,7 @@ impl crate::game::ClientGame<'_> {
         Ok(())
     }
 
-    pub(in crate::game::client_side) fn poll_exports(&mut self) {
+    pub(in crate::game::client_side) fn poll_exports(&mut self, lp: &mut crate::game::ClientTurn) {
         let mut done = Vec::new();
         for (i, export) in self.client.repro.0.exports.iter().enumerate() {
             match export.rx.try_recv() {
@@ -925,33 +957,46 @@ impl crate::game::ClientGame<'_> {
                 let _ = reply.send(value.to_string());
             } else if export.key || value.get("error").is_some() {
                 if let Some(error) = value.get("error").and_then(Value::as_str) {
-                    self.repro_say("sunrise.repro.error", &[Text::literal(error.to_owned())]);
+                    self.repro_say(
+                        lp,
+                        "sunrise.repro.error",
+                        &[Text::literal(error.to_owned())],
+                    );
                 } else {
                     let path = value
                         .get("path")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    self.repro_say("sunrise.repro.bundle", &[Text::literal(path.to_owned())]);
+                    self.repro_say(
+                        lp,
+                        "sunrise.repro.bundle",
+                        &[Text::literal(path.to_owned())],
+                    );
                 }
             }
         }
     }
 
-    pub(in crate::game::client_side) fn drain_exports(&mut self, timeout: Duration) {
+    pub(in crate::game::client_side) fn drain_exports(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        timeout: Duration,
+    ) {
         let deadline = Instant::now() + timeout;
         while !self.client.repro.0.exports.is_empty() && Instant::now() < deadline {
-            self.poll_exports();
+            self.poll_exports(lp);
             if !self.client.repro.0.exports.is_empty() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        self.poll_exports();
+        self.poll_exports(lp);
     }
 
     // ---- replay -------------------------------------------------------------
 
     pub(in crate::game::client_side) fn replay_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         args: &[&str],
         reply: Option<Sender<String>>,
     ) -> Result<Option<Option<Value>>> {
@@ -981,7 +1026,7 @@ impl crate::game::ClientGame<'_> {
             i += 1;
         }
         if stop {
-            let stopped = self.stop_replay();
+            let stopped = self.stop_replay(lp);
             if stopped {
                 super::events::note(
                     &mut self.common.events,
@@ -1032,7 +1077,7 @@ impl crate::game::ClientGame<'_> {
                 start: meta.start,
                 events,
             };
-            self.begin_replay(pending);
+            self.begin_replay(lp, pending);
             return Ok(Some(None));
         }
         let world = dir.join("world");
@@ -1045,7 +1090,7 @@ impl crate::game::ClientGame<'_> {
         let folder = format!("{}-replay-{}", slug(&name), stamp());
         copy_tree(&world, &saves_dir().join(&folder))?;
         if self.client.title.0.is_none() {
-            self.close_world()?;
+            self.close_world(lp)?;
         }
         self.client.repro.0.pending_replay = Some(PendingReplay {
             reply,
@@ -1063,7 +1108,10 @@ impl crate::game::ClientGame<'_> {
         Ok(Some(None))
     }
 
-    pub(in crate::game::client_side) fn poll_pending_replay(&mut self) {
+    pub(in crate::game::client_side) fn poll_pending_replay(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let Some((in_place, opened, folder, deadline)) = self
             .client
             .repro
@@ -1077,7 +1125,7 @@ impl crate::game::ClientGame<'_> {
         if Instant::now() >= deadline {
             let pending = self.client.repro.0.pending_replay.take().unwrap();
             self.discard_replay_world(&pending);
-            self.reply_error(pending.reply, "the replay's world did not load in time");
+            self.reply_error(lp, pending.reply, "the replay's world did not load in time");
             return;
         }
         if !in_place {
@@ -1085,10 +1133,11 @@ impl crate::game::ClientGame<'_> {
                 if self.client.pending_save.0.is_some() || self.client.title.0.is_none() {
                     return;
                 }
-                if let Err(e) = self.open_world(&folder, None, None, false, None) {
+                if let Err(e) = self.open_world(lp, &folder, None, None, false, None) {
                     let pending = self.client.repro.0.pending_replay.take().unwrap();
                     self.discard_replay_world(&pending);
                     self.reply_error(
+                        lp,
                         pending.reply,
                         &format!("could not open the recording's world: {e}"),
                     );
@@ -1098,15 +1147,19 @@ impl crate::game::ClientGame<'_> {
                     pending.opened = true;
                 }
             }
-            if !self.loaded() || self.client.pending_entry.0.is_some() {
+            if !self.loaded(lp) || self.client.pending_entry.0.is_some() {
                 return;
             }
         }
         let pending = self.client.repro.0.pending_replay.take().unwrap();
-        self.begin_replay(pending);
+        self.begin_replay(lp, pending);
     }
 
-    pub(in crate::game::client_side) fn begin_replay(&mut self, pending: PendingReplay) {
+    pub(in crate::game::client_side) fn begin_replay(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pending: PendingReplay,
+    ) {
         let total = pending.events.len();
         let name = pending.name.clone();
         // The world copy's player data can be older than the recording: put the
@@ -1119,7 +1172,7 @@ impl crate::game::ClientGame<'_> {
                     position.get(1).and_then(Value::as_f64),
                     position.get(2).and_then(Value::as_f64),
                 )
-                && let Some(player) = self.common.player.as_mut()
+                && let Some(player) = lp.common.pl.player.as_mut()
             {
                 let to = Vec3::new(x, y, z);
                 player.position = to;
@@ -1134,15 +1187,15 @@ impl crate::game::ClientGame<'_> {
                     velocity.get(1).and_then(Value::as_f64),
                     velocity.get(2).and_then(Value::as_f64),
                 )
-                && let Some(player) = self.common.player.as_mut()
+                && let Some(player) = lp.common.pl.player.as_mut()
             {
                 player.velocity = Vec3::new(x, y, z);
             }
             if let Some(yaw) = start.pointer("/player/yaw").and_then(Value::as_f64) {
-                self.common.yaw = yaw as f32;
+                lp.common.pl.yaw = yaw as f32;
             }
             if let Some(pitch) = start.pointer("/player/pitch").and_then(Value::as_f64) {
-                self.common.pitch = pitch as f32;
+                lp.common.pl.pitch = pitch as f32;
             }
         }
         let start_tick = self.common.ticks.saturating_add(3);
@@ -1178,12 +1231,16 @@ impl crate::game::ClientGame<'_> {
                 let _ = reply.send(value.to_string());
             }
             None => {
-                self.repro_say("sunrise.repro.replay_started", &[Text::literal(name)]);
+                self.repro_say(lp, "sunrise.repro.replay_started", &[Text::literal(name)]);
             }
         }
     }
 
-    pub(in crate::game::client_side) fn advance_replay(&mut self, event_loop: &dyn EventLoopCtl) {
+    pub(in crate::game::client_side) fn advance_replay(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+    ) {
         let mut due = Vec::new();
         let mut timed_out = false;
         {
@@ -1207,7 +1264,7 @@ impl crate::game::ClientGame<'_> {
             }
         }
         for event in due {
-            let outcome = self.replay_event(event, event_loop);
+            let outcome = self.replay_event(lp, event, event_loop);
             if let Some(replay) = self.client.repro.0.replay.as_mut() {
                 if outcome {
                     replay.sent += 1;
@@ -1246,6 +1303,7 @@ impl crate::game::ClientGame<'_> {
     /// One recorded event, fed back. False when it is not replayed.
     pub(in crate::game::client_side) fn replay_event(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         event: TraceEvent,
         event_loop: &dyn EventLoopCtl,
     ) -> bool {
@@ -1256,19 +1314,19 @@ impl crate::game::ClientGame<'_> {
         let device_id = DeviceId::dummy();
         match event.kind {
             TraceKind::Command { line } => {
-                let name = line.split_whitespace().next().unwrap_or("");
+                let name = line.split_whitespace().next().unwrap_or(""); // java-string: input recording line, not vanilla
                 // A recording travels between machines: only input and movement
                 // lines may run on someone else's game.
                 if !REPLAY_COMMANDS.contains(&name) {
                     log::debug!("Sunrise: replay skips `{line}`");
                     return false;
                 }
-                self.replay_line(&line, event_loop);
+                self.replay_line(lp, &line, event_loop);
                 true
             }
             TraceKind::Key { key, action } => {
                 // Through the control line, so its release guard runs too.
-                self.replay_line(&format!("key {key} {action}"), event_loop);
+                self.replay_line(lp, &format!("key {key} {action}"), event_loop);
                 true
             }
             TraceKind::Mouse { button, action } => {
@@ -1281,6 +1339,7 @@ impl crate::game::ClientGame<'_> {
                     ElementState::Released
                 };
                 self.handle_window_event(
+                    lp,
                     event_loop,
                     id,
                     WindowEvent::MouseInput {
@@ -1299,6 +1358,7 @@ impl crate::game::ClientGame<'_> {
                     MouseScrollDelta::PixelDelta(PhysicalPosition::new(x, y))
                 };
                 self.handle_window_event(
+                    lp,
                     event_loop,
                     id,
                     WindowEvent::MouseWheel {
@@ -1323,6 +1383,7 @@ impl crate::game::ClientGame<'_> {
                     (PhysicalPosition::new(x, y), None)
                 };
                 self.handle_window_event_with_sample(
+                    lp,
                     event_loop,
                     id,
                     WindowEvent::CursorMoved {
@@ -1348,6 +1409,7 @@ impl crate::game::ClientGame<'_> {
         self.clear_device_keys();
         self.client.physical_keys.clear();
         self.client.physical_buttons.clear();
+        self.client.gui_margin_buttons.clear();
         self.set_mapping_held("key.attack", false);
         self.set_mapping_held("key.use", false);
         self.client.modifiers = winit::keyboard::ModifiersState::empty();
@@ -1384,11 +1446,18 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Stop a running or waiting replay; whether there was one.
-    pub(in crate::game::client_side) fn stop_replay(&mut self) -> bool {
+    pub(in crate::game::client_side) fn stop_replay(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         let mut stopped = false;
         if let Some(pending) = self.client.repro.0.pending_replay.take() {
             self.discard_replay_world(&pending);
-            self.reply_error(pending.reply, "the replay was stopped before it started");
+            self.reply_error(
+                lp,
+                pending.reply,
+                "the replay was stopped before it started",
+            );
             self.client.input_trace.0.set_suppress(false);
             self.release_replay_inputs();
             stopped = true;
@@ -1408,6 +1477,7 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game::client_side) fn reply_error(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         reply: Option<Sender<String>>,
         error: &str,
     ) {
@@ -1415,7 +1485,11 @@ impl crate::game::ClientGame<'_> {
             Some(reply) => {
                 let _ = reply.send(json!({ "error": error }).to_string());
             }
-            None => self.repro_say("sunrise.repro.error", &[Text::literal(error.to_owned())]),
+            None => self.repro_say(
+                lp,
+                "sunrise.repro.error",
+                &[Text::literal(error.to_owned())],
+            ),
         }
     }
 }
@@ -1613,7 +1687,7 @@ pub(in crate::game::client_side) fn read_events(path: &Path) -> Result<Vec<Trace
     let mut events = Vec::new();
     let mut skipped = 0;
     for (number, line) in text.lines().enumerate() {
-        let line = line.trim();
+        let line = line.trim(); // java-string: recording file line, not vanilla
         if line.is_empty() {
             continue;
         }

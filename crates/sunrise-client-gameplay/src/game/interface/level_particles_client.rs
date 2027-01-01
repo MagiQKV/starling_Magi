@@ -8,19 +8,30 @@ use sunrise_world::registry::BlockStateId;
 
 impl ClientGame<'_> {
     /// Queue and replay level event `id` at `pos` on the client.
-    pub fn client_level_event_at(&mut self, id: i32, pos: [i32; 3], data: i32) {
-        self.common.level_events.push(LevelEvent::LevelEvent {
+    pub fn client_level_event_at(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: i32,
+        pos: [i32; 3],
+        data: i32,
+    ) {
+        lp.common.lv.level_events.push(LevelEvent::LevelEvent {
             id,
             pos: BlockPos::new(pos[0], pos[1], pos[2]),
             data,
             source: None,
         });
-        let _ = self.client_process_level_events();
+        let _ = self.client_process_level_events(lp);
     }
     /// `BoneMealItem.addGrowthParticles` (event 1505) on a block or its neighbours.
-    pub(in crate::game::client_side) fn growth_particles(&mut self, pos: BlockPos, count: i32) {
+    pub(in crate::game::client_side) fn growth_particles(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: BlockPos,
+        count: i32,
+    ) {
         let p = [pos.x, pos.y, pos.z];
-        let state = self.common.world.block(p[0], p[1], p[2]);
+        let state = lp.common.lv.world.block(p[0], p[1], p[2]);
         let facts = self.common.res.facts();
         let (at, count, xz, height, floating) =
             match self.common.res.behaviours().bone_meal_spreads(state) {
@@ -36,7 +47,7 @@ impl ClientGame<'_> {
                             }
                             _ => p,
                         };
-                        (at, count, 0.5, self.block_shape_top(at), true)
+                        (at, count, 0.5, self.block_shape_top(lp, at), true)
                     }
                 }
                 None if &*facts.get(state).name == "minecraft:water" => {
@@ -44,16 +55,28 @@ impl ClientGame<'_> {
                 }
                 // Mod blocks default to in-block grower sparks.
                 None if !facts.get(state).name.starts_with("minecraft:") => {
-                    (p, count, 0.5, self.block_shape_top(p), true)
+                    (p, count, 0.5, self.block_shape_top(lp, p), true)
                 }
                 None => return,
             };
-        self.spawn_particles(at, count, xz, height, floating, ParticleType::HappyVillager);
+        self.spawn_particles(
+            lp,
+            at,
+            count,
+            xz,
+            height,
+            floating,
+            ParticleType::HappyVillager,
+        );
     }
     /// `BlockState.getShape(..).max(Y)` of the block at `at`, 1.0 for air.
-    pub(in crate::game::client_side) fn block_shape_top(&self, at: [i32; 3]) -> f64 {
+    pub(in crate::game::client_side) fn block_shape_top(
+        &self,
+        lp: &crate::game::ClientTurn,
+        at: [i32; 3],
+    ) -> f64 {
         let facts = self.common.res.facts();
-        let inside = self.common.world.block(at[0], at[1], at[2]);
+        let inside = lp.common.lv.world.block(at[0], at[1], at[2]);
         if facts.is_air(inside) {
             1.0
         } else {
@@ -62,14 +85,27 @@ impl ClientGame<'_> {
                 .outline
                 .iter()
                 .map(|b| b[4])
-                .fold(0.0, f64::max)
+                .fold(0.0, sunrise_core::jmath::max_f64)
         }
     }
     /// `LevelEventHandler` 2011 and 2012: happy villager sparks inside the block.
-    pub(in crate::game::client_side) fn turtle_egg_particles(&mut self, pos: BlockPos, count: i32) {
+    pub(in crate::game::client_side) fn turtle_egg_particles(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: BlockPos,
+        count: i32,
+    ) {
         let at = [pos.x, pos.y, pos.z];
-        let height = self.block_shape_top(at);
-        self.spawn_particles(at, count, 0.5, height, true, ParticleType::HappyVillager);
+        let height = self.block_shape_top(lp, at);
+        self.spawn_particles(
+            lp,
+            at,
+            count,
+            0.5,
+            height,
+            true,
+            ParticleType::HappyVillager,
+        );
     }
     /// `SpeleothemBlock.isStalactite`: a speleothem whose tip points down.
     pub(in crate::game::client_side) fn is_stalactite(&self, state: BlockStateId) -> bool {
@@ -88,15 +124,21 @@ impl ClientGame<'_> {
                 .is_some_and(|d| d == "down")
     }
     /// `ClientLevel.addBreakingBlockEffects`: hit sound and mining crumb on the hit face.
-    pub fn breaking_block_effects(&mut self, pos: [i32; 3], face: [i32; 3], play_sound: bool) {
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
+    pub fn breaking_block_effects(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: [i32; 3],
+        face: [i32; 3],
+        play_sound: bool,
+    ) {
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         if self.common.res.facts().is_air(state) {
             return;
         }
         if play_sound {
-            self.play_mining_hit_sound(state, pos, face, true);
+            self.play_mining_hit_sound(lp, state, pos, face, true);
         }
-        self.crack_particle(pos, face, state);
+        self.crack_particle(lp, pos, face, state);
     }
     /// `LevelEventHandler.levelEvent` 3002 to 3005, drawing from the client
     /// level's random.
@@ -138,7 +180,12 @@ impl ClientGame<'_> {
     }
     /// `LevelEventHandler` 2006 (`DragonFireball.onHit`): 200 dragon breath
     /// particles thrown outwards, then the explosion sound when `data` is 1.
-    pub(in crate::game) fn dragon_fireball_burst(&mut self, pos: BlockPos, data: i32) {
+    pub(in crate::game) fn dragon_fireball_burst(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: BlockPos,
+        data: i32,
+    ) {
         for _ in 0..200 {
             let r = self.client.particles.0.level_random();
             let dist = r.next_float() * 4.0;
@@ -162,8 +209,9 @@ impl ClientGame<'_> {
         }
         if data == 1 {
             let at = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
-            let pitch = self.common.world.random.next_float() * 0.1 + 0.9;
+            let pitch = lp.common.lv.world.random.get_mut().next_float() * 0.1 + 0.9;
             self.play_audio(
+                lp,
                 "minecraft:entity.dragon_fireball.explode",
                 Some(at),
                 1.0,
@@ -174,8 +222,12 @@ impl ClientGame<'_> {
     /// `LevelEventHandler` 1504: `PointedDripstoneBlock.spawnDripParticle` at
     /// the tip `pos`. The fluid above the stalactite's root picks the drip;
     /// with none, the dimension's default (lava in the Nether).
-    pub(in crate::game) fn dripstone_drip_particle(&mut self, pos: BlockPos) {
-        let tip_state = self.common.world.block(pos.x, pos.y, pos.z);
+    pub(in crate::game) fn dripstone_drip_particle(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: BlockPos,
+    ) {
+        let tip_state = lp.common.lv.world.block(pos.x, pos.y, pos.z);
         if !self.is_stalactite(tip_state) {
             return;
         }
@@ -184,10 +236,10 @@ impl ClientGame<'_> {
         let mut root = None;
         for step in 1..11 {
             let y = pos.y + step;
-            if !(self.common.world.bottom_y()..self.common.world.top_y()).contains(&y) {
+            if !(lp.common.lv.world.bottom_y()..lp.common.lv.world.top_y()).contains(&y) {
                 break;
             }
-            let state = self.common.world.block(pos.x, y, pos.z);
+            let state = lp.common.lv.world.block(pos.x, y, pos.z);
             if self.common.res.facts().get(state).name != tip_name {
                 root = Some(y);
                 break;
@@ -199,9 +251,9 @@ impl ClientGame<'_> {
         let Some(root_y) = root else {
             return;
         };
-        let above = self.common.world.block(pos.x, root_y + 1, pos.z);
+        let above = lp.common.lv.world.block(pos.x, root_y + 1, pos.z);
         let above_facts = self.common.res.facts().get(above);
-        let evaporates = self.dimension_type().water_evaporates;
+        let evaporates = self.dimension_type(lp).water_evaporates;
         let fluid = if &*above_facts.name == "minecraft:mud" && !evaporates {
             sunrise_items::blocks::Fluid::Water
         } else {
@@ -261,14 +313,19 @@ impl ClientGame<'_> {
     }
     /// `LevelEventHandler.globalLevelEvent`: the sound two blocks from the
     /// camera towards the event, so it is heard from anywhere.
-    pub(in crate::game) fn global_level_event_sound(&mut self, id: i32, pos: [i32; 3]) {
+    pub(in crate::game) fn global_level_event_sound(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: i32,
+        pos: [i32; 3],
+    ) {
         let (sound, volume) = match id {
             1023 => ("minecraft:entity.wither.spawn", 1.0),
             1028 => ("minecraft:entity.ender_dragon.death", 5.0),
             1038 => ("minecraft:block.end_portal.spawn", 1.0),
             _ => return,
         };
-        let at = self.common.eye_position().map(|eye| {
+        let at = self.common.eye_position(&lp.common).map(|eye| {
             let d = [
                 f64::from(pos[0]) + 0.5 - eye[0],
                 f64::from(pos[1]) + 0.5 - eye[1],
@@ -281,13 +338,14 @@ impl ClientGame<'_> {
             [0, 1, 2].map(|k| eye[k] + d[k] / length * 2.0)
         });
         // Each guest plays it from the global packet.
-        self.play_audio_unshared(sound, at, volume, 1.0);
+        self.play_audio_unshared(lp, sound, at, volume, 1.0);
     }
     /// `LevelEventHandler.potionSplashParticles` (2002 with `Effect`, 2007
     /// with `InstantEffect`): eight splash potion crumbs, and a hundred
     /// spell particles in the potion's colour `data`, flung out in a disc.
     pub(in crate::game) fn potion_splash_particles(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         pos: BlockPos,
         data: i32,
         instant: bool,
@@ -303,7 +361,7 @@ impl ClientGame<'_> {
             f64::from(pos.y),
             f64::from(pos.z) + 0.5,
         ];
-        let crumb = self.item_particle(&ItemStack::new("minecraft:splash_potion", 1));
+        let crumb = self.item_particle(lp, &ItemStack::new("minecraft:splash_potion", 1));
         let r = self.client.particles.0.level_random();
         let crumbs: Vec<[f64; 3]> = (0..8)
             .map(|_| {
@@ -324,9 +382,9 @@ impl ClientGame<'_> {
             let dist = r.next_double() * 4.0;
             let angle = r.next_double() * std::f64::consts::PI * 2.0;
             let velocity = [
-                angle.cos() * dist,
+                sunrise_core::jmath::cos(angle) * dist,
                 0.01 + r.next_double() * 0.5,
-                angle.sin() * dist,
+                sunrise_core::jmath::sin(angle) * dist,
             ];
             let brightness = 0.75 + r.next_float() * 0.25;
             let options = ParticleOptions {
@@ -393,6 +451,7 @@ impl ClientGame<'_> {
     /// unless floating ones are allowed.
     pub(in crate::game::client_side) fn spawn_particles(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         at: [i32; 3],
         count: i32,
         xz: f64,
@@ -414,7 +473,7 @@ impl ClientGame<'_> {
                     .common
                     .res
                     .facts()
-                    .is_air(self.common.world.block(below[0], below[1], below[2]))
+                    .is_air(lp.common.lv.world.block(below[0], below[1], below[2]))
             {
                 self.client.particles.0.add(&options, [x, y, z], v);
             }

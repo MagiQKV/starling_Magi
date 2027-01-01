@@ -3,6 +3,7 @@
 //! sides from the native trait roles; everything else from a walk of the public items
 //! of `sunrise-mod-api` and the vocabulary it re-exports. The optional engine audit uses the
 //! same loop and internal collectors as SDK source staging.
+pub mod abi;
 pub mod behaviours;
 mod engine;
 use crate::SourceLayout;
@@ -193,9 +194,20 @@ pub struct Export {
     /// One line per public item or declaration the export has no record kind for, and the
     /// counts of what it skips by rule.
     pub notes: Vec<String>,
+    /// The replacement ABI closure, present when [`ExportOptions::with_replaceable_abi`] asked for it.
+    pub replaceable_abi: Option<abi::ReplaceableAbi>,
 }
 
 impl Export {
+    /// Writes `replaceable_abi.json` beside the surface document `surface_out`, when the export has one.
+    pub fn write_replaceable_abi(&self, surface_out: &Path) -> Result<(), String> {
+        let Some(abi) = &self.replaceable_abi else {
+            return Ok(());
+        };
+        let out = surface_out.with_file_name(abi::FILE);
+        std::fs::write(&out, abi.to_json()).map_err(|error| format!("{}: {error}", out.display()))
+    }
+
     /// How many records of each kind, members included.
     pub fn counts(&self) -> Vec<(&'static str, usize)> {
         let s = &self.surface;
@@ -250,6 +262,8 @@ pub struct ExportOptions {
     pub with_loops: bool,
     /// Audit the full engine catalogs, including listed internals.
     pub with_internals: bool,
+    /// Resolve every admitted replacement slot's signature and the ABI of the types it reaches.
+    pub with_replaceable_abi: bool,
 }
 
 /// Exports the stable mod API of the source tree at `root`, as shipped by the SDK.
@@ -315,6 +329,10 @@ fn export_here(
     let mut export = build(root, &mut index, &catalog.hooks, &boundary)?;
     if let Some(engine) = engine {
         export.surface = export.surface.with_engine_items(engine);
+    }
+    if options.with_replaceable_abi {
+        let functions = crate::functions::index_with_layout(root, layout)?;
+        export.replaceable_abi = Some(abi::collect(root, &functions, &mut index)?);
     }
     Ok(export)
 }
@@ -912,6 +930,7 @@ pub(crate) fn build(
         .with_behaviours(behaviours)
         .with_extension_tags(extension_tags::read(root)?),
         notes,
+        replaceable_abi: None,
     })
 }
 

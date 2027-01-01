@@ -1,4 +1,16 @@
 # Daily rows for level-state swap and real-locator tests (require prepared resources).
 # PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
-sunrise-gameplay game::server_side::levels::tests::end_state_swap_level_exchanges_real_locators_and_keeps_siblings lib daily resources
-sunrise-gameplay game::server_side::levels::tests::production_level_swap_exchanges_all_six_subsystems_and_keeps_siblings lib daily resources
+sunrise-gameplay game::server_side::commands_server::execute::source_scope_tests::console_overworld_fallback_runs_nested_execute_without_reopening_closed_spawn_level lib daily resources
+sunrise-gameplay game::server_side::commands_server::execute::source_scope_tests::with_source_restores_outer_source_and_level_on_unwind lib daily resources
+sunrise-gameplay game::server_side::levels::tests::a_level_scope_swaps_boxes_and_runs_nothing_else lib daily resources
+sunrise-gameplay game::server_side::levels::tests::a_level_tick_drain_moves_a_boat_and_refuses_to_reenter lib daily resources
+sunrise-gameplay game::server_side::levels::tests::a_level_tick_frame_closes_only_its_own_scopes lib daily resources
+sunrise-gameplay game::server_side::levels::tests::a_panic_at_depth_two_restores_the_root_and_every_pin lib daily resources
+sunrise-gameplay game::server_side::levels::tests::a_panicking_level_tick_or_drain_leaves_the_registry_at_rest lib daily resources
+sunrise-gameplay game::server_side::levels::tests::a_stale_id_after_close_is_not_the_next_occupant lib daily resources
+sunrise-gameplay game::server_side::levels::tests::assert_at_rest_checks_pins_in_every_build lib daily resources
+sunrise-gameplay game::server_side::levels::tests::begin_on_a_stale_or_shell_id_changes_nothing lib daily resources
+sunrise-gameplay game::server_side::levels::tests::close_of_a_pinned_or_turn_level_is_busy_and_changes_nothing lib daily resources
+sunrise-gameplay game::server_side::levels::tests::iter_home_preserves_rank_then_insertion_order_across_slot_reuse lib daily resources
+sunrise-gameplay game::server_side::levels::tests::run_in_level_a_b_a_keeps_sentinels_and_rests_every_slot lib daily resources
+sunrise-gameplay game::server_side::levels::tests::set_root_level_inside_a_scope_is_refused lib daily resources

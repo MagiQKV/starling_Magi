@@ -57,12 +57,12 @@ impl Lan {
         id: i32,
         connections: impl Iterator<Item = u32>,
     ) -> Result<(), String> {
-        let mut waiting: BTreeSet<_> = connections.collect();
+        let mut waiting: BTreeSet<_> = connections.collect(); // LOOKUP
         if waiting.is_empty() {
             return Ok(());
         }
         self.scene_wait_events(|event| {
-            if let NetEvent::Packet(conn, packet, _) = event
+            if let NetEvent::Packet(conn, packet, ..) = event
                 && matches!(packet.as_ref(), Serverbound::Pong(pong) if pong.id == id)
             {
                 waiting.remove(conn);

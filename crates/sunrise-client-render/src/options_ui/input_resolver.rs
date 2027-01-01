@@ -70,6 +70,12 @@ fn map_rect_point(
 }
 
 impl OptionsUi {
+    /// Frame-local GUI frame of exactly `size`: unit scale, zero origin, no clip, so pointer-space rects pass through unchanged.
+    fn local_gui_frame(size: (f32, f32)) -> sunrise_client_input::window::GuiFrame {
+        let extent = |axis: f32| axis.round().max(0.0) as u32;
+        sunrise_client_input::window::GuiFrame::new([extent(size.0), extent(size.1)], 1, false)
+    }
+
     /// Run the existing read-only widget discovery pass for the current Options page at `size`.
     pub(super) fn collect_page_widgets(
         &mut self,
@@ -77,18 +83,13 @@ impl OptionsUi {
         atlas: &HudAtlas,
         size: (f32, f32),
     ) -> Vec<crate::widgets::CollectedWidget> {
-        let mut batch = HudBatch::new(
-            [
-                size.0.max(1.0).round() as u32,
-                size.1.max(1.0).round() as u32,
-            ],
-            s.gui_scale_inputs(),
-        );
-        batch.width = size.0;
-        batch.height = size.1;
+        let mut batch = HudBatch::for_frame(&Self::local_gui_frame(size));
         let ((), collected) = crate::widgets::with_widget_collector(|| {
             self.draw_contents(s, &mut batch, atlas, (-1.0, -1.0));
         });
+        // This batch only finds the widgets. A letter first drawn here (the languages' names once a
+        // tap put the list at its top) stayed blank until the game restarted.
+        atlas.font.return_patches(batch.patches);
         collected
     }
 

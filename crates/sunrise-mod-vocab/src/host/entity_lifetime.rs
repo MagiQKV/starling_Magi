@@ -54,12 +54,13 @@ pub trait EntityLifetimeBackendMut {
     /// a boat its lead, as vanilla's `remove` does. False for a player, a dragon
     /// part (it leaves with its dragon), or a stale handle. Also returns `false`
     /// if this entity's removal effects are already running, even if its handle still resolves.
-    /// A discarded dropped item immediately stops resolving. In an open
-    /// transaction the removal is journaled; abort restores the item and
-    /// commit delivers its removal notice. Non-item removal is immediate and
-    /// is not rolled back by this operation. An entity of a parked level is removed in that
-    /// level, put in place for the removal as `/execute in` does; the call is false for it
-    /// inside a Host transaction.
+    /// A discarded dropped item immediately stops resolving. Inside an open
+    /// transaction, or while a commit of the entity's level is being told, the
+    /// removal is staged in that level's journal, for a level in place and a
+    /// parked one alike: abort leaves the entity as it was, and the root commit
+    /// performs the removal and delivers its notice. Outside a transaction the
+    /// removal is immediate. An entity of a parked level is removed in that
+    /// level, put in place for the removal as `/execute in` does.
     fn entity_discard(&mut self, entity: EntityRef) -> bool;
     /// Side: server.
     /// Removes the entity for `reason` (`Entity.remove`): `Discarded`, as
@@ -69,8 +70,8 @@ pub trait EntityLifetimeBackendMut {
     /// leaves with its dragon), or a stale handle. Also returns `false` if this
     /// entity's removal effects are already running, even if its handle still resolves.
     /// Removing a general entity dismounts its passengers without removing them.
-    /// For dropped items, the same transaction rules apply as for
-    /// `entity_discard`, and an entity of a parked level is removed as it removes one.
+    /// The same transaction rules apply as for `entity_discard`, and an entity
+    /// of a parked level is removed as it removes one.
     fn entity_remove(&mut self, entity: EntityRef, reason: RemovalReason) -> bool;
     /// Side: server.
     /// Kills the entity as `/kill` does (vanilla `Entity.kill(ServerLevel)` and
@@ -78,14 +79,13 @@ pub trait EntityLifetimeBackendMut {
     /// a living entity dies and drops its loot, and any other entity is removed
     /// and posts `minecraft:entity_die`. Reaches entities in parked dimensions
     /// as well as the level in place. Returns `Ok(true)` when killed or staged
-    /// for the transaction's outermost commit; staging makes the handle stale
+    /// for the transaction's outermost commit, in the entity's own level whether
+    /// it is in place or parked; staging makes the handle stale
     /// until commit or abort, without running death or removal effects.
     /// Returns `Ok(false)` for a live target that refuses the kill (including
     /// disembodied dragon parts or a mob already dying). Returns
     /// `Err(LevelWriteError::Unavailable)` on a client or outside the world phase,
-    /// `Err(LevelWriteError::Stale)` for a stale, held-out, or missing handle,
-    /// and `Err(LevelWriteError::InTransaction)` when the entity lives in a
-    /// parked dimension while a Host transaction is open.
+    /// and `Err(LevelWriteError::Stale)` for a stale, held-out, or missing handle.
     fn entity_kill(&mut self, entity: EntityRef) -> Result<bool, LevelWriteError>;
     /// Side: server.
     /// Sets whether this entity may be written as a root in future world saves,

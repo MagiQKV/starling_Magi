@@ -315,6 +315,9 @@ mod tests {
         fn set_light(&mut self, light: u32) {
             self.0 = light;
         }
+        fn entity(&mut self, _: &crate::GuiEntity) -> Result<(), crate::GuiEntityError> {
+            Err(crate::GuiEntityError::Unavailable)
+        }
     }
 
     #[test]

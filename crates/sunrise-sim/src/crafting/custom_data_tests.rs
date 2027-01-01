@@ -4,14 +4,14 @@ use sunrise_world::native_load_context::{DataLoadOrigin, LoadContext, LoadInputs
 
 fn assert_custom_tags(data: &sunrise_core::nbt::Compound) {
     use sunrise_core::nbt::Tag;
-    assert_eq!(data.get(&"integer".into()), Some(&Tag::Int(32768)));
-    assert_eq!(data.get(&"long".into()), Some(&Tag::Long(2147483648)));
+    assert_eq!(data.get_str("integer"), Some(&Tag::Int(32768)));
+    assert_eq!(data.get_str("long"), Some(&Tag::Long(2147483648)));
     assert_eq!(
-        data.get(&"list".into()),
+        data.get_str("list"),
         Some(&Tag::List(vec![Tag::Byte(1), Tag::Short(128)]))
     );
     assert_eq!(
-        data.get(&"nested".into()),
+        data.get_str("nested"),
         Some(&Tag::compound([("enabled", Tag::Byte(1))]))
     );
 }

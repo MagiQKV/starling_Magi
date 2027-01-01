@@ -28,7 +28,7 @@ struct Offer {
     sections: Vec<Weak<Section>>,
 }
 
-static OFFERED: Mutex<Option<FxHashMap<(i32, i32), Offer>>> = Mutex::new(None);
+static OFFERED: Mutex<Option<FxHashMap<(i32, i32), Offer>>> = Mutex::new(None); // LOOKUP
 
 /// Columns changed in bulk and not sent to the window, the latest of each, until the window takes them.
 static CHANGED: Mutex<Option<FxHashMap<(i32, i32), Arc<Chunk>>>> = Mutex::new(None);

@@ -53,7 +53,8 @@ fn with_server<R>(run: impl FnOnce(Arc<Transport>) -> R) -> R {
 }
 fn player(id: u32, uuid: u128) -> mod_api::PlayerRef {
     mod_api::__private::game::player_ref(
-        mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), id),
+        mod_api::WorldEpoch::new(1),
+        mod_api::PlayerRecord::new(u64::from(id)).unwrap(),
         uuid,
     )
 }

@@ -3,7 +3,12 @@ use sunrise_core::random::RandomSource;
 use sunrise_game_data::text::{self, Text};
 
 impl crate::game::ServerGame<'_> {
-    pub(in crate::game::server_side) fn cmd_random(&mut self, id: &str, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_random(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        ctx: &Context,
+    ) -> R<i32> {
         let seed = self.common.level.seed;
         if id == "random.reset" {
             let sequence = match ctx.get("sequence") {
@@ -19,10 +24,13 @@ impl crate::game::ServerGame<'_> {
             return match (sequence, int("seed")) {
                 (None, None) => {
                     let n = self.server.rand_sequences.clear();
-                    self.feedback(Text::translate(
-                        "commands.random.reset.all.success",
-                        &[Text::literal(n.to_string())],
-                    ));
+                    self.feedback(
+                        lp,
+                        Text::translate(
+                            "commands.random.reset.all.success",
+                            &[Text::literal(n.to_string())],
+                        ),
+                    );
                     Ok(n as i32)
                 }
                 (None, Some(salt)) => {
@@ -32,18 +40,21 @@ impl crate::game::ServerGame<'_> {
                         flag("includeSequenceId"),
                     );
                     let n = self.server.rand_sequences.clear();
-                    self.feedback(Text::translate(
-                        "commands.random.reset.all.success",
-                        &[Text::literal(n.to_string())],
-                    ));
+                    self.feedback(
+                        lp,
+                        Text::translate(
+                            "commands.random.reset.all.success",
+                            &[Text::literal(n.to_string())],
+                        ),
+                    );
                     Ok(n as i32)
                 }
                 (Some(s), None) => {
                     self.server.rand_sequences.reset(&s, seed);
-                    self.feedback(Text::translate(
-                        "commands.random.reset.success",
-                        &[name_text(&s)],
-                    ));
+                    self.feedback(
+                        lp,
+                        Text::translate("commands.random.reset.success", &[name_text(&s)]),
+                    );
                     Ok(1)
                 }
                 (Some(s), Some(salt)) => {
@@ -54,10 +65,10 @@ impl crate::game::ServerGame<'_> {
                         flag("includeWorldSeed"),
                         flag("includeSequenceId"),
                     );
-                    self.feedback(Text::translate(
-                        "commands.random.reset.success",
-                        &[name_text(&s)],
-                    ));
+                    self.feedback(
+                        lp,
+                        Text::translate("commands.random.reset.success", &[name_text(&s)]),
+                    );
                     Ok(1)
                 }
             };
@@ -81,10 +92,12 @@ impl crate::game::ServerGame<'_> {
                     .get(&s, seed)
                     .next_int_between_inclusive(min, max)
             }
-            _ => self
+            _ => lp
                 .common
+                .lv
                 .world
                 .random
+                .get_mut()
                 .next_int_between_inclusive(min, max),
         }
         .unwrap_or(min);
@@ -92,7 +105,7 @@ impl crate::game::ServerGame<'_> {
             let line = Text::translate(
                 "commands.random.roll",
                 &[
-                    self.source_display_name(),
+                    self.source_display_name(lp),
                     Text::literal(value.to_string()),
                     Text::literal(min.to_string()),
                     Text::literal(max.to_string()),
@@ -104,7 +117,7 @@ impl crate::game::ServerGame<'_> {
                 .server
                 .chat_capture
                 .as_ref()
-                .and(self.server.lan_acting);
+                .and(self.server.players.actor_conn());
             if let Some(host) = &self.server.lan {
                 let content = sunrise_sim::lan::data::component_nbt(&line.component());
                 match captured {
@@ -115,23 +128,31 @@ impl crate::game::ServerGame<'_> {
             // MinecraftServer.sendSystemMessage: the server's log, unless the
             // console's captured reply below is what logs it (`console_reply`).
             if self.common.options.dedicated.is_some()
-                && (self.server.lan_acting.is_some() || self.server.chat_capture.is_none())
+                && (self.server.players.actor_conn().is_some()
+                    || self.server.chat_capture.is_none())
             {
                 super::super::dedicated::log("INFO", &format!("System chat: {}", line.plain()));
             }
             if self.server.lan.is_none() || self.server.chat_capture.is_some() {
-                self.server_system_message(line);
+                self.server_system_message(lp, line);
             }
         } else {
-            self.feedback(Text::translate(
-                "commands.random.sample.success",
-                &[Text::literal(value.to_string())],
-            ));
+            self.feedback(
+                lp,
+                Text::translate(
+                    "commands.random.sample.success",
+                    &[Text::literal(value.to_string())],
+                ),
+            );
         }
         Ok(value)
     }
     /// Sends disguised team chat using the world’s incoming and outgoing team chat types.
-    pub(in crate::game::server_side) fn cmd_teammsg(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_teammsg(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let entity = match &self.server.command_source {
             Some(s) => s.entity,
             None => Some(Target::Player),
@@ -139,7 +160,7 @@ impl crate::game::ServerGame<'_> {
         let Some(entity) = entity else {
             return Err(err("permissions.requires.entity", &[]));
         };
-        let Some(holder) = self.holder_name(entity) else {
+        let Some(holder) = self.holder_name(lp, entity) else {
             return Err(err("permissions.requires.entity", &[]));
         };
         let Some(team) = self.common.score.board.players_team(&holder).cloned() else {
@@ -147,7 +168,7 @@ impl crate::game::ServerGame<'_> {
         };
         let sender = match entity {
             Target::Guest(conn) => Some(conn),
-            Target::Player => self.server.lan_acting,
+            Target::Player => self.server.players.actor_conn(),
             _ => None,
         };
         let board = &self.common.score.board;
@@ -171,8 +192,8 @@ impl crate::game::ServerGame<'_> {
             Some(Arg::Str(m)) => m.clone(),
             _ => String::new(),
         };
-        let message = self.resolve_chat_message(&raw);
-        let name = self.source_display_name();
+        let message = self.resolve_chat_message(lp, &raw);
+        let name = self.source_display_name(lp);
         let suggest = text::Style {
             hover: Some(std::sync::Arc::new(Text::translate(
                 "chat.type.team.hover",

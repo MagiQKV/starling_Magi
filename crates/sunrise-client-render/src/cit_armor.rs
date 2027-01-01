@@ -1,21 +1,13 @@
-//! Custom Item Textures for worn armour and elytra (`type=armor`, `type=elytra`). An armour rule
-//! names its textures after the armour texture files of before 1.21.2
-//! (`textures/models/armor/diamond_layer_1.png`): `texture.diamond_layer_1`,
-//! `texture.leather_layer_2_overlay`..., with `texture` for any layer it does not name. 26.3's
-//! equipment assets name the same layers `entity/equipment/humanoid/diamond` (layer 1: helmet,
-//! chestplate, boots) and `entity/equipment/humanoid_leggings/diamond` (layer 2), so the layers
-//! are mapped back to the old names here. An elytra rule's `texture` replaces the wings'.
+//! Custom Item Textures for worn armour and elytra, mapping 26.3's equipment layers back to the pre-1.21.2 texture names rules use.
 
 use crate::cit_assets::{rule_sprites, sprite_id};
+use crate::equipment_layer::LayerType;
 use std::collections::BTreeSet;
 use sunrise_optifine::cit::{Kind, Rule};
 
-/// The pre-1.21.2 armour texture name of an equipment asset's layer: `asset` (`minecraft:gold`
-/// or `gold`) on the leggings layer (`humanoid_leggings`) or the others (`humanoid`), the dye
-/// overlay (`leather_overlay`) or the main texture.
+/// The pre-1.21.2 armour texture name (`diamond_layer_1`, `leather_layer_2_overlay`) of an equipment asset's layer.
 pub fn armor_layer_name(asset: &str, leggings: bool, overlay: bool) -> String {
     let path = asset.rsplit_once(':').map_or(asset, |(_, p)| p);
-    // The equipment assets renamed from their old textures; the rest kept their names.
     let old = match path {
         "turtle_scute" => "turtle",
         other => other,
@@ -25,8 +17,7 @@ pub fn armor_layer_name(asset: &str, leggings: bool, overlay: bool) -> String {
     format!("{old}_layer_{layer}{suffix}")
 }
 
-/// The texture (a resource path) `rule` draws on the layer named `layer`: its `texture.<layer>`,
-/// else its `texture`.
+/// The texture (a resource path) `rule` draws on layer `layer`: its `texture.<layer>`, else its `texture`.
 pub fn armor_texture<'a>(rule: &'a Rule, layer: &str) -> Option<&'a str> {
     rule.textures
         .iter()
@@ -35,8 +26,7 @@ pub fn armor_texture<'a>(rule: &'a Rule, layer: &str) -> Option<&'a str> {
         .or(rule.texture.as_deref())
 }
 
-/// The atlas name of a CIT texture: its `cit_assets` id, without `minecraft:` as the atlas packs
-/// vanilla's sprites.
+/// The atlas name of a CIT texture: its `cit_assets` id without `minecraft:`.
 fn atlas_name(resource: &str) -> Option<String> {
     let id = sprite_id(resource)?;
     Some(match id.strip_prefix("minecraft:") {
@@ -45,8 +35,7 @@ fn atlas_name(resource: &str) -> Option<String> {
     })
 }
 
-/// The atlas sprite `rule` puts on the layer of equipment asset `asset` (see
-/// [`armor_layer_name`]); `None` keeps the vanilla texture.
+/// The atlas sprite `rule` puts on a layer of `asset` (see [`armor_layer_name`]); `None` keeps vanilla's.
 pub fn layer_sprite(rule: &Rule, asset: &str, leggings: bool, overlay: bool) -> Option<String> {
     atlas_name(armor_texture(
         rule,
@@ -59,29 +48,24 @@ pub fn elytra_sprite(rule: &Rule) -> Option<String> {
     atlas_name(armor_texture(rule, "elytra")?)
 }
 
-/// The atlas sprite the one CIT armour rule `rule` puts on a worn armour layer: the layer
-/// `vanilla` (an atlas name, `…_overlay` for the dye overlay) of equipment asset `asset` in
-/// equipment layer `kind` (`humanoid_leggings` for the leggings). `None` draws `vanilla`, as does
-/// a name the atlas lacks; nothing is allocated without a rule.
+/// The atlas sprite the CIT armour rule `rule` puts on worn layer `vanilla` (`…_overlay` for the dye overlay) of `asset` in layer type `kind`; `None` draws `vanilla`.
 pub fn worn_layer_sprite(
     rule: Option<&Rule>,
     asset: &str,
     kind: &str,
     vanilla: &str,
 ) -> Option<String> {
-    let leggings = kind == "humanoid_leggings";
+    let leggings = LayerType::from_name(kind) == Some(LayerType::HumanoidLeggings);
     let overlay = vanilla.ends_with("_overlay");
     layer_sprite(rule?, asset, leggings, overlay)
 }
 
-/// The CIT elytra rule's wings sprite. On `None`, or a name the atlas lacks, the caller draws the
-/// cape, else the equipment asset's own wings.
+/// The CIT elytra rule's wings sprite; `None` leaves the cape or the asset's own wings.
 pub fn wings_sprite(rule: Option<&Rule>) -> Option<String> {
     elytra_sprite(rule?)
 }
 
-/// What a worn layer draws, looked up with `get` (the atlas): the rule's sprite
-/// ([`worn_layer_sprite`]), else `vanilla` when there is no rule or the atlas lacks its texture.
+/// What a worn layer draws through `get` (the atlas): the rule's sprite, else `vanilla`.
 pub fn worn_layer<R>(
     rule: Option<&Rule>,
     asset: &str,
@@ -94,8 +78,7 @@ pub fn worn_layer<R>(
         .or_else(|| get(vanilla))
 }
 
-/// What worn wings draw, looked up with `get`: the rule's sprite, else the cape; `None` leaves
-/// them to the equipment asset's own wings.
+/// What worn wings draw through `get`: the rule's sprite, else the cape.
 pub fn wings<R>(
     rule: Option<&Rule>,
     cape: Option<&str>,
@@ -227,7 +210,6 @@ mod tests {
             ),
             cit("legs")
         );
-        // No `texture.leather_layer_2_overlay` and no `texture`: the overlay stays vanilla.
         let legs_dye = "entity/equipment/humanoid_leggings/leather_overlay";
         assert_eq!(pick("humanoid_leggings", legs_dye), None);
         // No rule draws vanilla's.

@@ -40,7 +40,7 @@ impl crate::game::ClientGame<'_> {
     /// The player used `input`. Off the touch screen the fingers let go of what they held and the
     /// on-screen keyboard goes (touch_frame); any input but a controller takes the menus back
     /// from the pad's pointer.
-    pub(super) fn input_used(&mut self, input: InputMode) {
+    pub(super) fn input_used(&mut self, lp: &mut crate::game::ClientTurn, input: InputMode) {
         let mode = self.client.settings.touch.input_selection.resolve(
             self.client
                 .input_mode
@@ -50,7 +50,7 @@ impl crate::game::ClientGame<'_> {
             return;
         }
         if self.client.input_mode == InputMode::Touch {
-            self.touch_release_all();
+            self.touch_release_all(lp);
         }
         if mode != InputMode::Pad {
             self.client.pad.in_use = false;
@@ -70,7 +70,7 @@ impl crate::game::ClientGame<'_> {
             && !self.client.captured
             && self.client.focused
         {
-            self.capture(true);
+            self.capture(lp, true);
         }
     }
 
@@ -99,18 +99,22 @@ impl crate::game::ClientGame<'_> {
     /// a physical keyboard's keys, and the mouse's events since the last iteration, as window
     /// events (its captured motion turns the view as a computer's raw motion does).
     #[cfg(target_os = "android")]
-    pub(super) fn android_input_frame(&mut self, event_loop: &dyn EventLoopCtl) {
+    pub(super) fn android_input_frame(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+    ) {
         if crate::android::pointer_capture_lost() && self.client.captured {
-            self.capture(false);
+            self.capture(lp, false);
         }
         if crate::android::keyboard_used() {
-            self.input_used(InputMode::KeyboardMouse);
+            self.input_used(lp, InputMode::KeyboardMouse);
         }
         let events = crate::android::take_mouse_events();
         if events.is_empty() {
             return;
         }
-        self.input_used(InputMode::KeyboardMouse);
+        self.input_used(lp, InputMode::KeyboardMouse);
         let Some(id) = self.client.window.0.as_ref().map(|w| w.id()) else {
             return;
         };
@@ -125,7 +129,7 @@ impl crate::game::ClientGame<'_> {
                     }
                 }
                 crate::android::MouseEvent::Button(button, down) => {
-                    if button == MouseButton::Left && self.card_click(down) {
+                    if button == MouseButton::Left && self.card_click(lp, down) {
                         continue;
                     }
                     WindowEvent::MouseInput {
@@ -144,11 +148,11 @@ impl crate::game::ClientGame<'_> {
                     phase: TouchPhase::Moved,
                 },
                 crate::android::MouseEvent::Motion(x, y) => {
-                    self.grabbed_mouse_motion(x, y);
+                    self.grabbed_mouse_motion(lp, x, y);
                     continue;
                 }
             };
-            self.handle_window_event(event_loop, id, event, InputOrigin::User);
+            self.handle_window_event(lp, event_loop, id, event, InputOrigin::User);
         }
     }
 
@@ -157,13 +161,13 @@ impl crate::game::ClientGame<'_> {
     /// fingers, so with a mouse their buttons could not be pressed. The button goes to them as a
     /// finger where the pointer is; true when one took it.
     #[cfg(target_os = "android")]
-    fn card_click(&mut self, down: bool) -> bool {
+    fn card_click(&mut self, lp: &mut crate::game::ClientTurn, down: bool) -> bool {
         let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
         let touch = mouse_touch(at, down);
         self.files_offer_touch(&touch)
             || self.update_offer_touch(&touch)
             || self.native_builds_touch(&touch)
-            || self.catalog_touch(&touch)
+            || self.catalog_touch(lp, &touch)
     }
 }
 

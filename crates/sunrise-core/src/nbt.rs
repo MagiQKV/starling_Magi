@@ -18,9 +18,8 @@ impl From<&str> for JavaString {
         Self(value.encode_utf16().collect())
     }
 }
-/// `key` in UTF-16 in a buffer kept per thread, to search a compound
-/// without allocating a key every time.
-fn with_key<R>(key: &str, f: impl FnOnce(&JavaString) -> R) -> R {
+/// Reuse a per-thread UTF-16 buffer so compound lookups allocate no key.
+pub fn with_key<R>(key: &str, f: impl FnOnce(&JavaString) -> R) -> R {
     thread_local! {
         static KEY: std::cell::RefCell<JavaString> = Default::default();
     }
@@ -47,6 +46,26 @@ impl JavaString {
 impl JavaKey for JavaString {
     fn java_hash(&self) -> i32 {
         java_string_hash(self.0.iter().copied())
+    }
+
+    fn comparable_compare(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+
+    fn tie_break(&self, _other: &Self) -> Ordering {
+        unreachable!("unequal strings are Comparable")
+    }
+}
+
+impl std::borrow::Borrow<[u16]> for JavaString {
+    fn borrow(&self) -> &[u16] {
+        &self.0
+    }
+}
+
+impl JavaKey for [u16] {
+    fn java_hash(&self) -> i32 {
+        java_string_hash(self.iter().copied())
     }
 
     fn comparable_compare(&self, other: &Self) -> Option<Ordering> {
@@ -160,8 +179,14 @@ impl Compound {
     pub fn get(&self, key: &JavaString) -> Option<&Tag> {
         self.0.as_deref()?.get(key)
     }
+    pub fn get_str(&self, key: &str) -> Option<&Tag> {
+        with_key(key, |k| self.get(k))
+    }
     pub fn get_mut(&mut self, key: &JavaString) -> Option<&mut Tag> {
         self.0.as_deref_mut()?.get_mut(key)
+    }
+    pub fn get_str_mut(&mut self, key: &str) -> Option<&mut Tag> {
+        with_key(key, |k| self.get_mut(k))
     }
     pub fn contains_key(&self, key: &JavaString) -> bool {
         self.get(key).is_some()
@@ -173,6 +198,9 @@ impl Compound {
     }
     pub fn remove(&mut self, key: &JavaString) -> Option<Tag> {
         self.0.as_deref_mut()?.remove(key)
+    }
+    pub fn remove_str(&mut self, key: &str) -> Option<Tag> {
+        with_key(key, |k| self.remove(k))
     }
     pub fn clear(&mut self) {
         if let Some(map) = self.0.as_deref_mut() {
@@ -204,13 +232,13 @@ impl Compound {
     }
     pub fn retain(&mut self, keep: impl FnMut(&JavaString, &mut Tag) -> bool) {
         if let Some(map) = self.0.as_deref_mut() {
-            map.retain(keep);
+            map.retain(keep); // ORDER: CompoundTag.tags
         }
     }
     /// Boxed header and map arrays only; key/value descendants are excluded.
     pub fn storage_bytes(&self) -> usize {
         self.0.as_deref().map_or(0, |map| {
-            size_of::<JavaHashMap<JavaString, Tag>>().saturating_add(map.storage_bytes())
+            size_of::<JavaHashMap<JavaString, Tag>>().saturating_add(map.storage_bytes()) // ORDER: CompoundTag.tags
         })
     }
     fn clone_with(&self, mut clone_value: impl FnMut(&Tag) -> Tag) -> Self {
@@ -277,7 +305,7 @@ impl FromIterator<(JavaString, Tag)> for Compound {
         } else {
             0
         };
-        let mut map = Box::new(JavaHashMap::with_reserved_nodes(capacity));
+        let mut map = Box::new(JavaHashMap::with_reserved_nodes(capacity)); // ORDER: CompoundTag.tags
         map.put(first_key, first_value);
         for (key, value) in entries {
             map.put(key, value);
@@ -354,13 +382,13 @@ impl Tag {
     }
     pub fn get(&self, key: &str) -> Option<&Tag> {
         match self {
-            Self::Compound(map) => with_key(key, |key| map.get(key)),
+            Self::Compound(map) => map.get_str(key),
             _ => None,
         }
     }
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Tag> {
         match self {
-            Self::Compound(map) => with_key(key, |key| map.get_mut(key)),
+            Self::Compound(map) => map.get_str_mut(key),
             _ => None,
         }
     }
@@ -1910,7 +1938,7 @@ mod tests {
         };
         let order = |map: &Compound| map.keys().map(|key| key.0.clone()).collect::<Vec<_>>();
         assert_eq!(order(&parsed), [vec![66, 66], vec![65, 97]]);
-        assert_eq!(parsed.get(&"BB".into()), Some(&Tag::Int(3)));
+        assert_eq!(parsed.get_str("BB"), Some(&Tag::Int(3)));
         let Tag::Compound(copied) = clone_tag(&Tag::Compound(parsed.clone())) else {
             panic!("compound");
         };
@@ -1927,7 +1955,7 @@ mod tests {
         };
         assert_eq!(used, wire.len());
         assert_eq!(order(&decoded), [vec![66, 66], vec![65, 97]]);
-        assert_eq!(parsed.remove(&"BB".into()), Some(Tag::Int(3)));
+        assert_eq!(parsed.remove_str("BB"), Some(Tag::Int(3)));
         parsed.insert("BB".into(), Tag::Int(3));
         assert_eq!(order(&parsed), [vec![65, 97], vec![66, 66]]);
         assert_eq!(parsed, decoded);
@@ -2468,7 +2496,7 @@ mod tests {
             order(&map),
             "AaAaBBBB,AaAaAaAa,AaAaAaBB,AaAaBBAa,AaBBAaAa,AaBBAaBB,AaBBBBAa,AaBBBBBB,BBAaAaAa,BBAaAaBB,BBAaBBAa,BBAaBBBB,BBBBAaAa,BBBBAaBB,BBBBBBAa,BBBBBBBB"
         );
-        assert_eq!(map.remove(&"AaAaBBBB".into()), Some(Tag::Int(3)));
+        assert_eq!(map.remove_str("AaAaBBBB"), Some(Tag::Int(3)));
         let expected = "AaBBAaAa,AaAaAaAa,AaAaAaBB,AaAaBBAa,AaBBAaBB,AaBBBBAa,AaBBBBBB,BBAaAaAa,BBAaAaBB,BBAaBBAa,BBAaBBBB,BBBBAaAa,BBBBAaBB,BBBBBBAa,BBBBBBBB";
         assert_eq!(order(&map), expected);
         let root = Tag::Compound(map);
@@ -2476,7 +2504,7 @@ mod tests {
             let Tag::Compound(mut retained) = retained else {
                 panic!("compound")
             };
-            assert_eq!(retained.remove(&"AaAaAaAa".into()), Some(Tag::Int(0)));
+            assert_eq!(retained.remove_str("AaAaAaAa"), Some(Tag::Int(0)));
             retained.insert("AaAaAaAa".into(), Tag::Int(0));
             assert_eq!(
                 order(&retained),
@@ -2487,7 +2515,7 @@ mod tests {
             panic!("compound")
         };
         assert_eq!(order(&copy), expected);
-        assert_eq!(copy.remove(&"AaAaAaAa".into()), Some(Tag::Int(0)));
+        assert_eq!(copy.remove_str("AaAaAaAa"), Some(Tag::Int(0)));
         copy.insert("AaAaAaAa".into(), Tag::Int(0));
         assert_eq!(
             order(&copy),
@@ -2523,12 +2551,12 @@ mod tests {
                 order(&map),
                 ["!minecraft:custom_data", "minecraft:custom_data"]
             );
-            let Some(Tag::Compound(nested)) = map.get(&"minecraft:custom_data".into()) else {
+            let Some(Tag::Compound(nested)) = map.get_str("minecraft:custom_data") else {
                 panic!("nested data");
             };
             assert_eq!(order(nested), ["BB", "Aa"]);
             assert_eq!(
-                map.get(&"!minecraft:custom_data".into()),
+                map.get_str("!minecraft:custom_data"),
                 Some(&Tag::Compound(Compound::new()))
             );
             for i in 0..31 {
@@ -2543,7 +2571,7 @@ mod tests {
     #[test]
     fn entry_after_removal_and_retain_keep_java_collision_history() {
         let mut map = Compound::from([("BB".into(), Tag::Int(1)), ("Aa".into(), Tag::Int(2))]);
-        map.remove(&"BB".into());
+        map.remove_str("BB");
         *map.entry("BB".into()).or_insert_with(|| Tag::Int(3)) = Tag::Int(4);
         *map.entry("Aa".into())
             .or_insert_with(|| panic!("occupied value")) = Tag::Int(5);
@@ -2567,5 +2595,75 @@ mod tests {
             map.into_iter().collect::<Vec<_>>(),
             [(JavaString::from("Aa"), Tag::Int(15))],
         );
+    }
+
+    #[test]
+    fn compound_get_str_family_matches_java_string_and_non_nesting_with_key() {
+        let mut empty = Compound::new();
+        let mut empty_java = Compound::new();
+        assert_eq!(empty.get_str("missing"), empty_java.get(&"missing".into()));
+        assert_eq!(
+            empty.get_str_mut("missing"),
+            empty_java.get_mut(&"missing".into())
+        );
+        assert_eq!(
+            empty.remove_str("missing"),
+            empty_java.remove(&"missing".into())
+        );
+
+        let inner = Compound::from([("deep".into(), Tag::Int(99))]);
+        let mut by_str = Compound::from([
+            ("".into(), Tag::Byte(1)),
+            ("BB".into(), Tag::Int(10)),
+            ("Aa".into(), Tag::Int(20)),
+            ("🦀".into(), Tag::Short(7)),
+            ("nested".into(), Tag::Compound(inner)),
+        ]);
+        let mut by_java = by_str.clone();
+
+        for key in [
+            "",
+            "BB",
+            "Aa",
+            "🦀",
+            "nested",
+            "absent",
+            "invulnerable_time",
+        ] {
+            assert_eq!(by_str.get_str(key), by_java.get(&key.into()), "key={key}");
+        }
+        assert_eq!(
+            by_str.get_str("nested").and_then(|tag| match tag {
+                Tag::Compound(child) => child.get_str("deep"),
+                _ => None,
+            }),
+            Some(&Tag::Int(99))
+        );
+        if let Some(Tag::Int(v)) = by_str.get_str_mut("BB") {
+            *v = 11;
+        }
+        if let Some(Tag::Int(v)) = by_java.get_mut(&"BB".into()) {
+            *v = 11;
+        }
+        let order = |m: &Compound| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&by_str), order(&by_java));
+
+        for key in ["absent", "🦀", "BB"] {
+            assert_eq!(
+                by_str.remove_str(key),
+                by_java.remove(&key.into()),
+                "remove key={key}"
+            );
+            assert_eq!(order(&by_str), order(&by_java));
+        }
+
+        // Nesting with_key directly must panic on BorrowMutError and recover cleanly after unwind.
+        let nested = std::panic::catch_unwind(|| with_key("outer", |_| with_key("inner", |_| ())));
+        assert!(nested.is_err());
+        assert_eq!(by_str.get_str("Aa"), Some(&Tag::Int(20)));
     }
 }

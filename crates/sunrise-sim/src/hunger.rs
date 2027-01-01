@@ -9,6 +9,7 @@ use crate::{
         State, Updates,
     },
     motion::{MotionEvent, PlayerMotion},
+    store::entity_store::SyncBits,
 };
 use sunrise_world::native_load_context::LoopContext;
 use sunrise_world::{
@@ -122,7 +123,7 @@ impl PlayerMotion {
             hurt_animation_time: &mut h.hurt_animation_time,
             dead: &mut h.dead,
             damage_completion: &mut h.damage_completion,
-            sync_velocity: &mut h.sync_velocity,
+            sync: &mut h.sync,
             game_time: h.game_time,
             events: &mut self.events,
             status: self.status.clone(),
@@ -149,7 +150,7 @@ struct TickWorld<'a> {
     hurt_animation_time: &'a mut i32,
     dead: &'a mut bool,
     damage_completion: &'a mut Option<crate::health::DamageCompletion>,
-    sync_velocity: &'a mut bool,
+    sync: &'a mut SyncBits,
     game_time: i64,
     events: &'a mut Vec<MotionEvent>,
     /// Resistance, fire resistance and armor protection (effects.rs): the
@@ -238,7 +239,7 @@ impl FoodWorld for TickWorld<'_> {
             events: self.events,
             dead: self.dead,
             damage_completion: self.damage_completion,
-            sync_velocity: self.sync_velocity,
+            sync: self.sync,
             game_time: self.game_time,
             status: self.status.clone(),
             helmet: false,

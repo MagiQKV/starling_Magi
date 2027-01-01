@@ -152,7 +152,7 @@ impl Frame {
             .zip(other.rotation)
             .map(|(l, r)| l * r)
             .sum();
-        2.0 * dot.abs().clamp(0.0, 1.0).acos()
+        2.0 * dot.abs().clamp(0.0, 1.0).acos() // java-math: sunrise-only collider rotation
     }
 
     /// The frame `amount` of the way from `self` to `other` (0 is `self`): the pivot moves
@@ -174,10 +174,10 @@ impl Frame {
         let blended = if dot > 1.0 - 1.0e-12 {
             std::array::from_fn(|i| self.rotation[i] * (1.0 - a) + q1[i] * a)
         } else {
-            let theta = dot.clamp(-1.0, 1.0).acos();
-            let sin_theta = theta.sin();
-            let w0 = ((1.0 - a) * theta).sin() / sin_theta;
-            let w1 = (a * theta).sin() / sin_theta;
+            let theta = dot.clamp(-1.0, 1.0).acos(); // java-math: sunrise-only collider rotation
+            let sin_theta = theta.sin(); // java-math: sunrise-only collider rotation
+            let w0 = ((1.0 - a) * theta).sin() / sin_theta; // java-math: sunrise-only collider rotation
+            let w1 = (a * theta).sin() / sin_theta; // java-math: sunrise-only collider rotation
             std::array::from_fn(|i| self.rotation[i] * w0 + q1[i] * w1)
         };
         let pivot = if self.pivot == other.pivot {
@@ -272,7 +272,7 @@ impl Frame {
 #[derive(Clone, Debug, Default)]
 pub struct ColliderBoxes {
     boxes: Vec<Aabb>,
-    cells: FxHashMap<[i64; 3], Vec<u32>>,
+    cells: FxHashMap<[i64; 3], Vec<u32>>, // LOOKUP
     /// The side of a cell, from the boxes alone.
     cell: f64,
     oversized: Vec<u32>,
@@ -290,7 +290,7 @@ fn cell_side(boxes: &[Aabb]) -> f64 {
         .map(|b| {
             (0..3)
                 .map(|i| b.max(Axis::ALL[i]) - b.min(Axis::ALL[i]))
-                .fold(0.0, f64::max)
+                .fold(0.0, crate::jmath::max_f64)
         })
         .collect();
     if edges.is_empty() {
@@ -320,7 +320,7 @@ impl ColliderBoxes {
     /// Builds the grid. The boxes must be finite; callers refuse anything else first.
     pub fn new(boxes: Vec<Aabb>) -> Self {
         let cell = cell_side(&boxes);
-        let mut cells: FxHashMap<[i64; 3], Vec<u32>> = FxHashMap::default();
+        let mut cells: FxHashMap<[i64; 3], Vec<u32>> = FxHashMap::default(); // LOOKUP
         let mut oversized = Vec::new();
         let mut solid = Vec::new();
         let mut bounds: Option<Aabb> = None;
@@ -886,7 +886,7 @@ impl OrientedCollider {
                 let (distance, radii) = self.extents(mover, obb, axis);
                 radii - distance.abs()
             })
-            .fold(f64::INFINITY, f64::min)
+            .fold(f64::INFINITY, crate::jmath::min_f64)
     }
 
     /// How far along `direction` (one axis, signed) the box travels before meeting `obb`, if it

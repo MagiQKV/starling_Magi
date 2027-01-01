@@ -24,3 +24,14 @@ fn client_quit_refuses_host_without_live_client() {
     let host: &dyn mod_api::ClientHost = &Host;
     assert!(!host.request_client_quit());
 }
+
+#[test]
+fn fluid_look_returns_none_on_partial_client_host() {
+    let host: &dyn mod_api::ClientHost = &Host;
+    let stack = mod_api::FluidStack {
+        fluid: mod_api::FluidIdentity::of_name("minecraft:water").unwrap(),
+        amount: 1000,
+        components: None,
+    };
+    assert_eq!(host.fluid_look(&stack), None);
+}

@@ -2,7 +2,47 @@
 //! air, the visual fire flag and the fall distance.
 use super::{flag, float, int_value, put};
 use crate::projectiles::{Projectile, ProjectileKind};
-use sunrise_core::nbt::Tag;
+use sunrise_core::nbt::{Compound, Tag};
+
+/// The `invulnerable_time` and `Team` keys every leaf codec owns, kept as saved.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PassthroughKeys {
+    pub invulnerable_time: Option<Tag>,
+    pub team: Option<Tag>,
+}
+
+impl PassthroughKeys {
+    pub fn read(tag: &Compound) -> Self {
+        Self {
+            invulnerable_time: tag.get_str("invulnerable_time").cloned(),
+            team: tag.get_str("Team").cloned(),
+        }
+    }
+
+    /// Writes the keys that were loaded and leaves any other entry of `out` alone.
+    pub fn write(&self, out: &mut Compound) {
+        for (key, value) in [
+            ("invulnerable_time", &self.invulnerable_time),
+            ("Team", &self.team),
+        ] {
+            if let Some(value) = value {
+                out.insert(key.into(), value.clone());
+            }
+        }
+    }
+}
+
+/// Inserts a loaded optional tag under `key`, or removes the key when there is none.
+pub fn write_optional(out: &mut Compound, key: &str, value: &Option<Tag>) {
+    match value {
+        Some(value) => {
+            out.insert(key.into(), value.clone());
+        }
+        None => {
+            out.remove_str(key);
+        }
+    }
+}
 
 /// Fireballs, skulls and wind charges all go through `Entity.load` and
 /// `Entity.saveWithoutId`, so they keep their own fire and air.

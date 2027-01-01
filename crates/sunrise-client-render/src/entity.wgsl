@@ -200,6 +200,7 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
 struct CloudInfo {
     offset: vec4<f32>,
     colors: array<vec4<f32>, 4>,
+    uv: vec4<f32>,
 }
 @group(1) @binding(0) var<uniform> cloud: CloudInfo;
 @vertex fn vs_cloud(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,

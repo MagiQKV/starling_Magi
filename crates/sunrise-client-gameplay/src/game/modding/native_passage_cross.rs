@@ -76,17 +76,21 @@ impl ClientGame<'_> {
     /// feet, its last tick's place, its velocity and its look carried through, and the
     /// server is told the passage and where the feet were; a payload a mod cancels moves
     /// nothing. Until the server's position packet, the next crossing waits.
-    pub fn cross_passage(&mut self, passage: PassageId) -> Result<(), Error> {
+    pub fn cross_passage(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        passage: PassageId,
+    ) -> Result<(), Error> {
         if self.client.remote.is_none() {
             return Err(Error::Unavailable);
         }
-        if self.common.player.is_none() {
+        if lp.common.pl.player.is_none() {
             return Err(Error::NoPlayer);
         }
         if self.common.passages.crossing.is_some() {
             return Err(Error::Pending);
         }
-        if self.common.riding.is_some() {
+        if self.remote_riding() {
             return Err(Error::Riding);
         }
         let p = *self
@@ -95,7 +99,7 @@ impl ClientGame<'_> {
             .held
             .get(&passage)
             .ok_or(Error::UnknownPassage)?;
-        let Some(player) = self.common.player.as_ref() else {
+        let Some(player) = lp.common.pl.player.as_ref() else {
             return Err(Error::NoPlayer);
         };
         let from = [player.position.x, player.position.y, player.position.z];
@@ -111,13 +115,13 @@ impl ClientGame<'_> {
             channel: CROSS_CHANNEL.into(),
             data,
         });
-        match self.send_play(payload) {
+        match self.send_play(lp, payload) {
             PlaySend::Admitted => {}
             PlaySend::Cancelled => return Err(Error::Cancelled),
             PlaySend::Unavailable => return Err(Error::Unavailable),
         }
         // The send hook's listeners only read the host: the player is still there.
-        let player = self.common.player.as_mut().expect("checked above");
+        let player = lp.common.pl.player.as_mut().expect("checked above");
         let [x, y, z] = carried(&p, from);
         player.position = Motion::new(x, y, z);
         let v = player.velocity;
@@ -127,7 +131,7 @@ impl ClientGame<'_> {
         let [ox, oy, oz] = carried(&p, [o.x, o.y, o.z]);
         self.common.previous_position = Motion::new(ox, oy, oz);
         let turn = yaw_turn(&p);
-        self.common.yaw += turn;
+        lp.common.pl.yaw += turn;
         self.client.rope_rot_old.0 += turn;
         self.common.passages.crossing = Some(passage);
         self.common.passages.refused = None;

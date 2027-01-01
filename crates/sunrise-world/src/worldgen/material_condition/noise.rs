@@ -19,19 +19,20 @@ use sunrise_core::{
 pub struct MaterialNoiseSources<P: PositionalRandom, S: MaterialSurfaceQueries> {
     root: P,
     surface: S,
-    definitions: BTreeMap<String, NormalNoise>,
-    samplers: BTreeMap<String, Arc<dyn Noise>>,
+    definitions: BTreeMap<String, NormalNoise>, // LOOKUP
+    samplers: BTreeMap<String, Arc<dyn Noise>>, // LOOKUP
 }
 impl<P: PositionalRandom, S: MaterialSurfaceQueries> MaterialNoiseSources<P, S> {
     pub fn from_json(
         root: P,
         surface: S,
-        definitions: &BTreeMap<String, String>,
+        definitions: &BTreeMap<String, String>, // LOOKUP
     ) -> Result<Self, DecodeError> {
         if definitions.len() > 8192 {
             return Err(DecodeError::Field("material noise registry size"));
         }
-        let mut noises = BTreeMap::new();
+        let mut noises = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: sorted keys
         for (name, json) in definitions {
             if noises
                 .insert(identifier(name)?, decode_noise(json)?)

@@ -1,47 +1,10 @@
-//! Potent sulfur's pass grid, geyser states, level-seed random and areas, which need no Game.
+//! Potent sulfur's geyser states, level-seed random and areas, which need no Game.
 use sunrise_core::{
     geometry::{Aabb, Vec3},
     position::BlockPos,
     random::{PositionalRandom, RandomSource, XoroshiroRandom},
 };
 use sunrise_level::block_entities::Pos;
-use sunrise_sim::{
-    join_seq::{JoinList, ListStamp},
-    mobs::{Mob, seen_grid::SeenGrid},
-};
-
-/// The mobs' boxes for one block entity pass, built when a geyser's gas first
-/// looks for mobs and kept until the mob list's next write (a spawner's mob, a
-/// launch), so every geyser of the pass reads its neighbours, not every mob.
-#[derive(Default)]
-pub struct PassMobs {
-    grid: Option<(ListStamp, SeenGrid)>,
-}
-impl PassMobs {
-    /// The list was written without moving, adding or removing a mob.
-    pub fn wrote(&mut self, mobs: &JoinList<Mob>) {
-        if let Some((stamp, _)) = &mut self.grid {
-            *stamp = mobs.stamp();
-        }
-    }
-
-    /// Forget the grid: mobs may have moved, been added or removed unseen.
-    pub fn clear(&mut self) {
-        self.grid = None;
-    }
-
-    /// The grid of the mobs' boxes, rebuilt when the list was written since it was built.
-    pub fn grid_for(&mut self, mobs: &JoinList<Mob>) -> &SeenGrid {
-        if self
-            .grid
-            .as_ref()
-            .is_none_or(|(stamp, _)| *stamp != mobs.stamp())
-        {
-            self.grid = Some((mobs.stamp(), SeenGrid::new(mobs.iter().map(Mob::bounds))));
-        }
-        &self.grid.as_ref().expect("grid just built").1
-    }
-}
 
 /// `PotentSulfurBlockEntity.GEYSER_SALT`.
 pub const GEYSER_SALT: i64 = -904_011_478;

@@ -15,20 +15,28 @@ const OVERWORLD: &str = "minecraft:overworld";
 const NETHER: &str = "minecraft:the_nether";
 const END: &str = "minecraft:the_end";
 
-fn receive(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, packet: C) {
+fn receive(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    packet: C,
+) {
     let bytes = packet.try_encode().unwrap();
     let mut reader = sunrise_protocol::buf::Reader::new(&bytes);
     let id = reader.varint().unwrap();
-    game.handle_packet(C::decode_reader(id, reader).unwrap())
+    game.handle_packet(lp, C::decode_reader(id, reader).unwrap())
         .unwrap();
 }
 
 /// Join a local pipe as a client of the three vanilla dimensions.
-fn login(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
+fn login(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) {
     let (client, _server) = Pipe::pair();
-    game.connect_local(client, "spawn-compass").unwrap();
+    game.connect_local(lp, client, "spawn-compass").unwrap();
     receive(
         game,
+        lp,
         C::Login(play::Login {
             player_id: 7,
             hardcore: false,
@@ -66,6 +74,7 @@ impl Compass {
     fn observe(
         &mut self,
         game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+        lp: &mut sunrise_client_gameplay::game::ClientTurn,
         label: &str,
         dimension: &'static str,
         pos: Option<[i32; 3]>,
@@ -74,6 +83,7 @@ impl Compass {
         if let Some(pos) = pos {
             receive(
                 game,
+                lp,
                 C::SetDefaultSpawnPosition(play::SetDefaultSpawnPosition {
                     pos: play::GlobalPos {
                         dimension: String::from(dimension),
@@ -84,7 +94,7 @@ impl Compass {
                 }),
             );
         }
-        let target = game.level_state_now(OVERWORLD).respawn.unwrap();
+        let target = game.level_state_now(lp, OVERWORLD).respawn.unwrap();
         if (target.dimension.as_str(), target.pos) == (dimension, expected) {
             println!("{label} PASS");
         } else {
@@ -105,6 +115,7 @@ fn states(game: &sunrise_client_gameplay::game::ClientGame<'_>) -> [BlockStateId
 /// Column (-1, -1) with the given blocks at x = z = -1: `(y, state, fluid)`.
 fn send_column(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     words: Option<Vec<i64>>,
     blocks: &[(i32, BlockStateId, bool)],
 ) {
@@ -132,6 +143,7 @@ fn send_column(
         .collect();
     receive(
         game,
+        lp,
         C::LevelChunkWithLight(play::LevelChunkWithLight {
             x: -1,
             z: -1,
@@ -153,9 +165,15 @@ fn send_column(
 }
 
 /// A server block update at (-1, y, -1).
-fn update(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, y: i32, state: i32) {
+fn update(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    y: i32,
+    state: i32,
+) {
     receive(
         game,
+        lp,
         C::BlockUpdate(play::BlockUpdate {
             pos: [-1, y, -1],
             state,
@@ -164,10 +182,18 @@ fn update(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, y: i32, stat
 }
 
 /// A world border of size 8 about (-0.25, -0.75).
-fn border(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
-    receive(game, C::SetBorderSize(play::SetBorderSize { size: 8.0 }));
+fn border(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) {
     receive(
         game,
+        lp,
+        C::SetBorderSize(play::SetBorderSize { size: 8.0 }),
+    );
+    receive(
+        game,
+        lp,
         C::SetBorderCenter(play::SetBorderCenter { x: -0.25, z: -0.75 }),
     );
 }
@@ -191,153 +217,178 @@ fn spawn_packet_stores_the_border_adjusted_compass_target() {
         return;
     }
     with_client_game(|game| {
-        login(game);
-        let mut compass = Compass::default();
-        // These positions are checked by SyntheticSpawnBorder against 26.3.
-        receive(game, C::SetBorderSize(play::SetBorderSize { size: 8.0 }));
-        compass.observe(
-            game,
-            "inside retains all fields",
-            OVERWORLD,
-            Some([1, 23, -2]),
-            [1, 23, -2],
-        );
-        compass.observe(
-            game,
-            "minimum is inclusive",
-            OVERWORLD,
-            Some([-4, 23, -4]),
-            [-4, 23, -4],
-        );
-        compass.observe(
-            game,
-            "maximum is exclusive and centre chunk absent",
-            OVERWORLD,
-            Some([4, 23, -4]),
-            [0, -64, 0],
-        );
+        game.with_here(|game, lp| {
+            login(game, lp);
+            let mut compass = Compass::default();
+            // These positions are checked by SyntheticSpawnBorder against 26.3.
+            receive(
+                game,
+                lp,
+                C::SetBorderSize(play::SetBorderSize { size: 8.0 }),
+            );
+            compass.observe(
+                game,
+                lp,
+                "inside retains all fields",
+                OVERWORLD,
+                Some([1, 23, -2]),
+                [1, 23, -2],
+            );
+            compass.observe(
+                game,
+                lp,
+                "minimum is inclusive",
+                OVERWORLD,
+                Some([-4, 23, -4]),
+                [-4, 23, -4],
+            );
+            compass.observe(
+                game,
+                lp,
+                "maximum is exclusive and centre chunk absent",
+                OVERWORLD,
+                Some([4, 23, -4]),
+                [0, -64, 0],
+            );
 
-        receive(
-            game,
-            C::SetBorderCenter(play::SetBorderCenter { x: -0.25, z: -0.75 }),
-        );
-        let [stone, water, torch] = states(game);
-        let blocks = [(15, stone, false), (20, water, true), (39, torch, false)];
-        let outside = Some([32, 23, 32]);
-        send_column(game, Some(vec![0]), &blocks[..2]);
-        compass.observe(
-            game,
-            "fractional centre floors and highest fluid counts",
-            NETHER,
-            outside,
-            [-1, 21, -1],
-        );
-        send_column(game, Some(wire()), &blocks);
-        compass.observe(
-            game,
-            "encoded motion-blocking height wins",
-            END,
-            outside,
-            [-1, 40, -1],
-        );
-        receive(
-            game,
-            C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [-1, -1] }),
-        );
-        send_column(game, None, &blocks);
-        compass.observe(
-            game,
-            "new packet omitting heightmap leaves the initial minimum",
-            END,
-            outside,
-            [-1, -64, -1],
-        );
-        send_column(game, Some(wire()), &blocks);
-        send_column(game, None, &blocks);
-        compass.observe(
-            game,
-            "resident resend omitting heightmap preserves the old height",
-            END,
-            outside,
-            [-1, 40, -1],
-        );
-        update(game, 40, torch.0 as i32);
-        compass.observe(
-            game,
-            "nonblocking edit above the top leaves it alone",
-            END,
-            outside,
-            [-1, 40, -1],
-        );
-        update(game, 24, stone.0 as i32);
-        compass.observe(
-            game,
-            "new opaque block far below wire height leaves it alone",
-            END,
-            outside,
-            [-1, 40, -1],
-        );
-        update(game, 39, 0);
-        compass.observe(
-            game,
-            "nonopaque replacement at the old top scans down",
-            END,
-            outside,
-            [-1, 25, -1],
-        );
-        update(game, 41, water.0 as i32);
-        compass.observe(
-            game,
-            "new fluid above old height raises it",
-            END,
-            outside,
-            [-1, 42, -1],
-        );
-        send_column(game, Some(vec![0]), &blocks);
-        compass.observe(
-            game,
-            "wrong packed length primes from the newly read sections",
-            END,
-            outside,
-            [-1, 21, -1],
-        );
-        send_column(game, Some(vec![0]), &[]);
-        compass.observe(
-            game,
-            "wrong packed length does not zero previously nonzero empty columns",
-            END,
-            outside,
-            [-1, 21, -1],
-        );
-        compass.observe(
-            game,
-            "packet block coordinates are not centres",
-            END,
-            Some([3, 23, 3]),
-            [3, 23, 3],
-        );
-        receive(
-            game,
-            C::SetBorderCenter(play::SetBorderCenter {
-                x: 30_000_000.25,
-                z: -0.75,
-            }),
-        );
-        compass.observe(
-            game,
-            "border changes do not re-adjust stored spawn",
-            END,
-            None,
-            [3, 23, 3],
-        );
-        compass.observe(
-            game,
-            "column outside hard level bounds uses the supplied sea level",
-            OVERWORLD,
-            outside,
-            [30_000_000, 29, -1],
-        );
-        assert!(compass.0.is_empty(), "{}", compass.0.join("\n"));
+            receive(
+                game,
+                lp,
+                C::SetBorderCenter(play::SetBorderCenter { x: -0.25, z: -0.75 }),
+            );
+            let [stone, water, torch] = states(game);
+            let blocks = [(15, stone, false), (20, water, true), (39, torch, false)];
+            let outside = Some([32, 23, 32]);
+            send_column(game, lp, Some(vec![0]), &blocks[..2]);
+            compass.observe(
+                game,
+                lp,
+                "fractional centre floors and highest fluid counts",
+                NETHER,
+                outside,
+                [-1, 21, -1],
+            );
+            send_column(game, lp, Some(wire()), &blocks);
+            compass.observe(
+                game,
+                lp,
+                "encoded motion-blocking height wins",
+                END,
+                outside,
+                [-1, 40, -1],
+            );
+            receive(
+                game,
+                lp,
+                C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [-1, -1] }),
+            );
+            send_column(game, lp, None, &blocks);
+            compass.observe(
+                game,
+                lp,
+                "new packet omitting heightmap leaves the initial minimum",
+                END,
+                outside,
+                [-1, -64, -1],
+            );
+            send_column(game, lp, Some(wire()), &blocks);
+            send_column(game, lp, None, &blocks);
+            compass.observe(
+                game,
+                lp,
+                "resident resend omitting heightmap preserves the old height",
+                END,
+                outside,
+                [-1, 40, -1],
+            );
+            update(game, lp, 40, torch.0 as i32);
+            compass.observe(
+                game,
+                lp,
+                "nonblocking edit above the top leaves it alone",
+                END,
+                outside,
+                [-1, 40, -1],
+            );
+            update(game, lp, 24, stone.0 as i32);
+            compass.observe(
+                game,
+                lp,
+                "new opaque block far below wire height leaves it alone",
+                END,
+                outside,
+                [-1, 40, -1],
+            );
+            update(game, lp, 39, 0);
+            compass.observe(
+                game,
+                lp,
+                "nonopaque replacement at the old top scans down",
+                END,
+                outside,
+                [-1, 25, -1],
+            );
+            update(game, lp, 41, water.0 as i32);
+            compass.observe(
+                game,
+                lp,
+                "new fluid above old height raises it",
+                END,
+                outside,
+                [-1, 42, -1],
+            );
+            send_column(game, lp, Some(vec![0]), &blocks);
+            compass.observe(
+                game,
+                lp,
+                "wrong packed length primes from the newly read sections",
+                END,
+                outside,
+                [-1, 21, -1],
+            );
+            send_column(game, lp, Some(vec![0]), &[]);
+            compass.observe(
+                game,
+                lp,
+                "wrong packed length does not zero previously nonzero empty columns",
+                END,
+                outside,
+                [-1, 21, -1],
+            );
+            compass.observe(
+                game,
+                lp,
+                "packet block coordinates are not centres",
+                END,
+                Some([3, 23, 3]),
+                [3, 23, 3],
+            );
+            receive(
+                game,
+                lp,
+                C::SetBorderCenter(play::SetBorderCenter {
+                    x: 30_000_000.25,
+                    z: -0.75,
+                }),
+            );
+            compass.observe(
+                game,
+                lp,
+                "border changes do not re-adjust stored spawn",
+                END,
+                None,
+                [3, 23, 3],
+            );
+            compass.observe(
+                game,
+                lp,
+                "column outside hard level bounds uses the supplied sea level",
+                OVERWORLD,
+                outside,
+                [30_000_000, 29, -1],
+            );
+            assert!(compass.0.is_empty(), "{}", compass.0.join("\n"));
+        });
     });
 }
 
@@ -355,42 +406,49 @@ fn a_predicted_block_moves_the_compass_height_until_acknowledged() {
         return;
     }
     with_client_game(|game| {
-        login(game);
-        border(game);
-        let [stone, water, torch] = states(game);
-        send_column(
-            game,
-            Some(wire()),
-            &[(15, stone, false), (20, water, true), (39, torch, false)],
-        );
-        let mut compass = Compass::default();
-        let outside = Some([32, 23, 32]);
-        compass.observe(
-            game,
-            "encoded motion-blocking height wins",
-            END,
-            outside,
-            [-1, 40, -1],
-        );
-        game.predict_blocks(&[(BlockPos::new(-1, 45, -1), stone)], 1);
-        compass.observe(
-            game,
-            "a predicted block above the top raises it",
-            END,
-            outside,
-            [-1, 46, -1],
-        );
-        receive(
-            game,
-            C::BlockChangedAck(play::BlockChangedAck { sequence: 1 }),
-        );
-        compass.observe(
-            game,
-            "the acknowledgement restores the server's air and scans down to the water",
-            END,
-            outside,
-            [-1, 21, -1],
-        );
-        assert!(compass.0.is_empty(), "{}", compass.0.join("\n"));
+        game.with_here(|game, lp| {
+            login(game, lp);
+            border(game, lp);
+            let [stone, water, torch] = states(game);
+            send_column(
+                game,
+                lp,
+                Some(wire()),
+                &[(15, stone, false), (20, water, true), (39, torch, false)],
+            );
+            let mut compass = Compass::default();
+            let outside = Some([32, 23, 32]);
+            compass.observe(
+                game,
+                lp,
+                "encoded motion-blocking height wins",
+                END,
+                outside,
+                [-1, 40, -1],
+            );
+            game.predict_blocks(lp, &[(BlockPos::new(-1, 45, -1), stone)], 1);
+            compass.observe(
+                game,
+                lp,
+                "a predicted block above the top raises it",
+                END,
+                outside,
+                [-1, 46, -1],
+            );
+            receive(
+                game,
+                lp,
+                C::BlockChangedAck(play::BlockChangedAck { sequence: 1 }),
+            );
+            compass.observe(
+                game,
+                lp,
+                "the acknowledgement restores the server's air and scans down to the water",
+                END,
+                outside,
+                [-1, 21, -1],
+            );
+            assert!(compass.0.is_empty(), "{}", compass.0.join("\n"));
+        });
     });
 }

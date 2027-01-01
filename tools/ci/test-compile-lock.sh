@@ -25,8 +25,19 @@ command=("$@")
 if [ -n "${SUNRISE_TEST_RUSTC_WRAPPER:-}" ]; then
   command=("$SUNRISE_TEST_RUSTC_WRAPPER" "$@")
 fi
-if $test_unit && { [ "$crate_name" = sunrise_client ] || [ "$crate_name" = sunrise_client_lib ]; }; then
+heavy=false
+case "$crate_name" in
+  sunrise_mod_dimension_game|sunrise_hot_paths_game|sunrise_game|sunrise_official) heavy=true ;;
+  sunrise_client|sunrise_client_lib|sunrise_client_gameplay|sunrise_gameplay|sunrise_gameplay_common|sunrise_client_render)
+    if $test_unit; then heavy=true; fi ;;
+esac
+lock_file="${RUNNER_TEMP:?}/sunrise-lib-test-compile.lock"
+if $heavy; then
   # Keep the lock in flock's parent, not in compiler/cache daemon descendants.
-  exec flock -x -o "${RUNNER_TEMP:?}/sunrise-lib-test-compile.lock" "${command[@]}"
+  exec flock -x -o "$lock_file" "${command[@]}"
+fi
+if [ "${SUNRISE_TEST_LOCK_SHARED_OTHERS:-}" = 1 ]; then
+  # On 16 GiB hosted runners, small compiles share the lock so heavy units run alone.
+  exec flock -s -o "$lock_file" "${command[@]}"
 fi
 exec "${command[@]}"

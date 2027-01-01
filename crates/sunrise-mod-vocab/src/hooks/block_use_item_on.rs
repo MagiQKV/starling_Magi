@@ -6,7 +6,7 @@ pub trait Hooks {
     /// `None` defers to the template; `TryWithEmptyHand` selects `useWithoutItem`
     /// on the main hand, and `Pass` or `Fail` lets the item try its `useOn`.
     /// `Success` predicts a swing; `SuccessServer` and `Consume` do not.
-    /// The client host allows reads and local effects, not server writes.
+    /// The client host allows reads, local effects and the `predict_*` writes of its use prediction.
     /// A disabled owner's subscribed interaction passes without running the block template.
     #[hook(
         dispatch = "flat",

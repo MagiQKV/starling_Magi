@@ -3,8 +3,10 @@
 /// The Overworld's world clock.
 pub const OVERWORLD_CLOCK: &str = "minecraft:overworld";
 
-/// ServerClockManager.ServerClockInstance (the total ticks of the one the level in place follows
-/// are the world's day time).
+/// The End's world clock.
+pub const END_CLOCK: &str = "minecraft:the_end";
+
+/// ServerClockManager.ServerClockInstance: rate, partial tick, and pause state of a clock.
 #[derive(Clone, Copy, Debug)]
 pub struct WorldClock {
     pub partial: f32,

@@ -1,0 +1,2 @@
+sunrise-world level::tests::redstone::a_pressed_button_opens_the_door_it_powers_and_releases lib daily resources
+sunrise-world level::tests::redstone::a_pulled_lever_toggles_and_the_prediction_follows_its_state lib daily resources

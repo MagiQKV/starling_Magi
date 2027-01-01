@@ -4,6 +4,7 @@ use sunrise_gameplay_common::game::spill_common::{BlockDropEntity, BlockDrops};
 impl crate::game::ServerGame<'_> {
     pub fn entity_block_dropped(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         state: BlockStateId,
         breaker: Option<u32>,
@@ -15,11 +16,11 @@ impl crate::game::ServerGame<'_> {
             state,
         ) || mod_api::__private::listened(mod_api::HookId::BlockDrops)
         {
-            breaker.and_then(|id| self.entity(id))
+            breaker.and_then(|id| self.entity(lp, id))
         } else {
             None
         };
-        self.with_level(|_, level, _| {
+        self.with_level(lp, |_, level, _| {
             let pos = BlockPos::new(pos[0], pos[1], pos[2]);
             // with_level rebuilds GameLevel with both fields None on every call.
             level.drop_entity = breaker;
@@ -31,13 +32,14 @@ impl crate::game::ServerGame<'_> {
     /// the world. The saved data is read only when a `block_drops` listener will want it.
     pub(in crate::game) fn live_block_entity(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         key: (i32, i32, i32),
         block: &str,
     ) -> Option<LiveBlockEntity> {
-        let entity = self.common.world.block_entities.get(&key)?.clone();
+        let entity = lp.common.lv.world.block_entities.get(&key)?.clone();
         let data = (self.native_authoritative()
             && mod_api::__private::listened(mod_api::HookId::BlockDrops))
-        .then(|| self.saved_block_entity_data(key, &entity, block))
+        .then(|| self.saved_block_entity_data(lp, key, &entity, block))
         .flatten();
         Some((entity, data))
     }
@@ -47,6 +49,7 @@ impl crate::game::ServerGame<'_> {
     /// the stacks and an experience override.
     pub(in crate::game) fn player_block_dropped(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         at: ([i32; 3], BlockStateId),
         who: (Option<u128>, Option<&ItemStack>, Option<&Compound>),
         loot: (Vec<ItemStack>, Option<u32>),
@@ -57,7 +60,7 @@ impl crate::game::ServerGame<'_> {
             Some(data) => BlockDropEntity::Saved(data),
             None => BlockDropEntity::None,
         };
-        self.with_level(|_, level, _| {
+        self.with_level(lp, |_, level, _| {
             level.block_dropped(
                 BlockPos::new(x, y, z),
                 state,
@@ -71,6 +74,7 @@ impl crate::game::ServerGame<'_> {
     }
     pub(crate) fn prepare_part_break_experience(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         state: BlockStateId,
         experience: &mut Option<u32>,
@@ -83,9 +87,9 @@ impl crate::game::ServerGame<'_> {
         {
             return;
         }
-        let tool = self.common.held().cloned();
-        let breaker = Some(self.native_acting_id());
-        *experience = self.with_level(|_, level, _| {
+        let tool = self.common.held(&lp.common).cloned();
+        let breaker = Some(self.native_acting_id(lp));
+        *experience = self.with_level(lp, |_, level, _| {
             let pos = BlockPos::new(pos[0], pos[1], pos[2]);
             let block_entity = level.resident_block_entity(pos);
             Some(level.block_break_experience(pos, state, breaker, tool.as_ref(), block_entity))

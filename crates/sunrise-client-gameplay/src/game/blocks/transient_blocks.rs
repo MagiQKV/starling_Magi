@@ -27,6 +27,7 @@ impl ClientGame<'_> {
     /// (`performTransientBlockRemovals`).
     pub(in crate::game::client_side) fn transient_block_geometry(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         camera: glam::DVec3,
         out: &mut Vec<Vertex>,
     ) {
@@ -41,17 +42,21 @@ impl ClientGame<'_> {
             }
             // performTransientBlockRemovals: the section's uploaded mesh began compiling
             // at or after the block was created, so it shows the block.
-            !self.common.section_of(*pos).is_some_and(|section| {
-                shows_block(
-                    block.created,
-                    self.client.streaming.compile_start(section),
-                    self.section_upload_pending(section),
-                )
-            })
+            !self
+                .common
+                .section_of(&lp.common, *pos)
+                .is_some_and(|section| {
+                    shows_block(
+                        block.created,
+                        self.client.streaming.compile_start(section),
+                        self.section_upload_pending(section),
+                    )
+                })
         });
         for (pos, block) in &shown {
             let at = glam::DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
             self.moving_block_vertices(
+                lp,
                 block.state,
                 sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
                 at - camera,

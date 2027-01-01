@@ -141,27 +141,34 @@ impl crate::game::ClientGame<'_> {
     /// `ClientLevel.tickBlockEntities` for the beacon at `key`: a server's chunk data
     /// carries no beam sections, so the client builds them too; effects,
     /// sounds and the advancement stay with the server.
-    pub(in crate::game) fn client_tick_beacon(&mut self, key: (i32, i32, i32)) {
-        let Some((lease, BlockEntity::Beacon(mut b))) = self.common.world.block_entities.take(&key)
+    pub(in crate::game) fn client_tick_beacon(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: (i32, i32, i32),
+    ) {
+        let Some((lease, BlockEntity::Beacon(mut b))) =
+            lp.common.lv.world.block_entities.take(&key)
         else {
             return;
         };
-        let _ = self.advance_beacon_beam(key, &mut b);
-        self.common
+        let _ = self.advance_beacon_beam(lp, key, &mut b);
+        lp.common
+            .lv
             .world
             .block_entities
             .put(lease, BlockEntity::Beacon(b));
     }
-    fn beacon_levels(&self) -> i32 {
-        let Some((s, ui)) = self.station_and_ui() else {
+    fn beacon_levels(&self, lp: &crate::game::ClientTurn) -> i32 {
+        let Some((s, ui)) = self.station_and_ui(lp) else {
             return 0;
         };
         if let Some(levels) = ui.beacon_levels {
             return levels;
         }
         let pos = s.pos;
-        match self
+        match lp
             .common
+            .lv
             .world
             .block_entities
             .get(&(pos[0], pos[1], pos[2]))
@@ -186,12 +193,14 @@ impl crate::game::ClientGame<'_> {
     /// re-hit-testing. Returns `false` when the button's live preconditions fail (declined press).
     pub(in crate::game) fn beacon_press_child(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         action: crate::game::client_side::screen_widgets::BeaconAction,
     ) -> bool {
         use crate::game::client_side::screen_widgets::BeaconAction;
-        let levels = self.beacon_levels();
-        let Some((sel, paid)) = self
+        let levels = self.beacon_levels(lp);
+        let Some((sel, paid)) = lp
             .common
+            .pl
             .station
             .as_ref()
             .filter(|s| s.kind == super::stations::Kind::Beacon)
@@ -215,7 +224,7 @@ impl crate::game::ClientGame<'_> {
                     && !selected
                     && (primary || levels >= 4)
                 {
-                    if let Some(s) = self.common.station.as_mut() {
+                    if let Some(s) = lp.common.pl.station.as_mut() {
                         if primary {
                             s.beacon[0] = Some(effect);
                             if s.beacon[1] != Some(effect) {
@@ -225,7 +234,7 @@ impl crate::game::ClientGame<'_> {
                             s.beacon[1] = Some(effect);
                         }
                     }
-                    self.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
+                    self.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0);
                     true
                 } else {
                     false
@@ -235,10 +244,10 @@ impl crate::game::ClientGame<'_> {
                 if levels >= 4
                     && let Some(p) = sel[0]
                     && sel[1] != Some(p)
-                    && let Some(s) = self.common.station.as_mut()
+                    && let Some(s) = lp.common.pl.station.as_mut()
                 {
                     s.beacon[1] = Some(p);
-                    self.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
+                    self.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0);
                     true
                 } else {
                     false
@@ -246,25 +255,29 @@ impl crate::game::ClientGame<'_> {
             }
             BeaconAction::Confirm => {
                 if paid && sel[0].is_some() {
-                    self.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
-                    self.confirm_beacon(sel);
-                    self.close_beacon_screen();
+                    self.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0);
+                    self.confirm_beacon(lp, sel);
+                    self.close_beacon_screen(lp);
                     true
                 } else {
                     false
                 }
             }
             BeaconAction::Cancel => {
-                self.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
-                self.close_beacon_screen();
+                self.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0);
+                self.close_beacon_screen(lp);
                 true
             }
         }
     }
-    pub(in crate::game::client_side) fn beacon_click(&mut self, local: (f32, f32)) -> bool {
+    pub(in crate::game::client_side) fn beacon_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        local: (f32, f32),
+    ) -> bool {
         let l = (local.0 - SHIFT, local.1);
-        let levels = self.beacon_levels();
-        let Some(sel) = self.common.station.as_ref().map(|s| s.beacon) else {
+        let levels = self.beacon_levels(lp);
+        let Some(sel) = lp.common.pl.station.as_ref().map(|s| s.beacon) else {
             return false;
         };
         for (e, x, y, primary) in buttons() {
@@ -281,7 +294,7 @@ impl crate::game::ClientGame<'_> {
                 && !selected
                 && (primary || levels >= 4)
             {
-                if let Some(s) = self.common.station.as_mut() {
+                if let Some(s) = lp.common.pl.station.as_mut() {
                     if primary {
                         s.beacon[0] = Some(e);
                         if s.beacon[1] != Some(e) {
@@ -291,7 +304,7 @@ impl crate::game::ClientGame<'_> {
                         s.beacon[1] = Some(e);
                     }
                 }
-                self.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
+                self.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0);
             }
             return true;
         }
@@ -300,55 +313,66 @@ impl crate::game::ClientGame<'_> {
             if levels >= 4
                 && let Some(p) = sel[0]
                 && sel[1] != Some(p)
-                && let Some(s) = self.common.station.as_mut()
+                && let Some(s) = lp.common.pl.station.as_mut()
             {
                 s.beacon[1] = Some(p);
-                self.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
+                self.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0);
             }
             return true;
         }
         if inside(l, 164.0, 107.0, 22.0, 22.0) {
-            let paid = self
+            let paid = lp
                 .common
+                .pl
                 .station
                 .as_ref()
                 .is_some_and(|s| s.inputs[0].is_some());
             if paid && sel[0].is_some() {
-                self.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
-                self.confirm_beacon(sel);
-                self.close_beacon_screen();
+                self.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0);
+                self.confirm_beacon(lp, sel);
+                self.close_beacon_screen(lp);
             }
             return true;
         }
         if inside(l, 190.0, 107.0, 22.0, 22.0) {
-            self.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
-            self.close_beacon_screen();
+            self.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0);
+            self.close_beacon_screen(lp);
             return true;
         }
         false
     }
-    fn close_beacon_screen(&mut self) {
-        self.close_container_client();
-        self.set_screen(super::Screen::Playing);
-        self.capture(true);
+    fn close_beacon_screen(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.close_container_client(lp);
+        self.set_screen(lp, super::Screen::Playing);
+        self.capture(lp, true);
     }
     /// `BeaconScreen`'s confirm button sends `ServerboundSetBeaconPacket` to the server.
-    fn confirm_beacon(&mut self, sel: [Option<usize>; 2]) {
+    fn confirm_beacon(&mut self, lp: &mut crate::game::ClientTurn, sel: [Option<usize>; 2]) {
         if self.client.remote.is_some() {
             let id = |e: Option<usize>| e.and_then(|e| self.remote_effect_network_id(EFFECTS[e].0));
             let (primary, secondary) = (id(sel[0]), id(sel[1]));
-            self.send(S::SetBeacon(play::SetBeacon { primary, secondary }));
+            self.send(lp, S::SetBeacon(play::SetBeacon { primary, secondary }));
         }
     }
     /// `BeaconScreen`: background, labels, payment icons, power buttons.
-    pub(in crate::game::client_side) fn draw_beacon(&mut self, batch: &mut HudBatch) {
-        let (ox, oy) = self.inventory_origin(batch);
+    pub(in crate::game::client_side) fn draw_beacon(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
+        let (ox, oy) = self.inventory_origin(lp, batch);
         let (bx, by) = (ox + SHIFT, oy);
         let local = (self.client.cursor.0 - bx, self.client.cursor.1 - by);
-        let levels = self.beacon_levels();
-        let sel = self.common.station.as_ref().map_or([None; 2], |s| s.beacon);
-        let paid = self
+        let levels = self.beacon_levels(lp);
+        let sel = lp
             .common
+            .pl
+            .station
+            .as_ref()
+            .map_or([None; 2], |s| s.beacon);
+        let paid = lp
+            .common
+            .pl
             .station
             .as_ref()
             .is_some_and(|s| s.inputs[0].is_some());
@@ -359,15 +383,20 @@ impl crate::game::ClientGame<'_> {
                 |t| t.plain(),
             )
         });
-        self.render_transparent_background("beacon", batch);
+        self.render_transparent_background(lp, "beacon", batch);
         let atlas = &self.client.gui.atlas;
-        if let Some(mut r) = atlas.sprites.get("gui/container/beacon").copied() {
-            let (du, dv) = ((r.u1 - r.u0) / r.w as f32, (r.v1 - r.v0) / r.h as f32);
-            r.u1 = r.u0 + 230.0 * du;
-            r.v1 = r.v0 + HEIGHT * dv;
-            batch.rect_uv(bx, by, 230.0, HEIGHT, r, u32::MAX);
-        }
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+        batch.sprite_region(
+            atlas,
+            "gui/container/beacon",
+            [bx, by, 230.0, HEIGHT],
+            256.0,
+            256.0,
+        );
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         let label = 0xFFE0_E0E0;
         for (key, fallback, cx) in [
             ("block.minecraft.beacon.primary", "Primary Power", 62.0),
@@ -386,7 +415,7 @@ impl crate::game::ClientGame<'_> {
             );
         }
         for (item, x) in PAYMENT_ROW {
-            self.draw_item(batch, &ItemStack::new(item, 1), bx + x, by + 109.0);
+            self.draw_item(lp, batch, &ItemStack::new(item, 1), bx + x, by + 109.0);
         }
         let atlas = &self.client.gui.atlas;
         let buttons = buttons();
@@ -427,7 +456,7 @@ impl crate::game::ClientGame<'_> {
                       label: Option<&Text>| {
             let hover = inside(local, x, y, 22.0, 22.0);
             let rect = [bx + x, by + y, 22.0, 22.0];
-            match sunrise_client::widgets::resolve_engine_widget(
+            let resolved = match sunrise_client::widgets::resolve_engine_widget(
                 sunrise_client::widgets::EngineWidgetInput {
                     bucket: sunrise_client::widgets::WidgetBucket::Button,
                     rect,
@@ -439,61 +468,52 @@ impl crate::game::ClientGame<'_> {
                     tab_order_group: 0,
                 },
             ) {
-                sunrise_client::widgets::ResolvedEngineWidget::Skip => {}
+                sunrise_client::widgets::ResolvedEngineWidget::Skip => None,
                 sunrise_client::widgets::ResolvedEngineWidget::Unchanged => {
-                    let sprite = if !active {
-                        "button_disabled"
-                    } else if selected {
-                        "button_selected"
-                    } else if hover {
-                        "button_highlighted"
-                    } else {
-                        "button"
-                    };
-                    batch.sprite(atlas, &format!("container/beacon/{sprite}"), bx + x, by + y);
-                    batch.sprite_scaled(
-                        atlas,
-                        icon,
-                        bx + x + 2.0,
-                        by + y + 2.0,
-                        18.0,
-                        18.0,
-                        u32::MAX,
-                    );
+                    Some((active, hover, rect, u32::MAX))
                 }
                 sunrise_client::widgets::ResolvedEngineWidget::Draw(props) => {
                     let lit = props
                         .override_render_highlighted_sprite
                         .unwrap_or(props.hovered);
-                    let sprite = if !props.active {
-                        "button_disabled"
-                    } else if selected {
-                        "button_selected"
-                    } else if lit {
-                        "button_highlighted"
-                    } else {
-                        "button"
-                    };
-                    let tint = sunrise_client::widgets::white_abgr_alpha(props.alpha);
-                    batch.sprite_scaled(
-                        atlas,
-                        &format!("container/beacon/{sprite}"),
-                        props.rect[0],
-                        props.rect[1],
-                        props.rect[2],
-                        props.rect[3],
-                        tint,
-                    );
-                    batch.sprite_scaled(
-                        atlas,
-                        icon,
-                        props.rect[0] + 2.0,
-                        props.rect[1] + 2.0,
-                        18.0,
-                        18.0,
-                        tint,
-                    );
+                    Some((
+                        props.active,
+                        lit,
+                        props.rect,
+                        sunrise_client::widgets::white_abgr_alpha(props.alpha),
+                    ))
                 }
+            };
+            if let Some((active, lit, r, tint)) = resolved {
+                let sprite = if !active {
+                    "button_disabled"
+                } else if selected {
+                    "button_selected"
+                } else if lit {
+                    "button_highlighted"
+                } else {
+                    "button"
+                };
+                sunrise_client::ui::nine_slice(
+                    batch,
+                    atlas,
+                    &format!("container/beacon/{sprite}"),
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                    tint,
+                );
+                sunrise_client::ui::nine_slice(
+                    batch,
+                    atlas,
+                    icon,
+                    r[0] + 2.0,
+                    r[1] + 2.0,
+                    18.0,
+                    18.0,
+                    tint,
+                );
             }
         };
         use crate::game::client_side::screen_widgets::{BeaconAction, InventoryNativeAction};
@@ -566,36 +586,58 @@ impl crate::game::ClientGame<'_> {
             );
         });
         let slots: Vec<usize> = (0..36).chain([INPUT]).collect();
-        self.draw_hovered_slot_highlight(batch, false, ox, oy);
+        self.draw_hovered_slot_highlight(lp, batch, false, ox, oy);
         for i in slots {
-            let (sx, sy) = self.slot_position(i);
-            if let Some(stack) = self.slot_mut(i).clone() {
-                self.draw_item(batch, &stack, ox + sx, oy + sy);
+            let (sx, sy) = self.slot_position(lp, i);
+            if let Some(stack) = self.slot_mut(lp, i).clone() {
+                self.draw_item(lp, batch, &stack, ox + sx, oy + sy);
             }
         }
-        self.draw_hovered_slot_highlight(batch, true, ox, oy);
+        self.draw_hovered_slot_highlight(lp, batch, true, ox, oy);
         let mut stack_tip = None;
-        if let Some(slot) = self.slot_at(batch, self.client.cursor.0, self.client.cursor.1) {
-            stack_tip = self.slot_mut(slot).clone();
+        if let Some(slot) = self.slot_at(lp, batch, self.client.cursor.0, self.client.cursor.1) {
+            stack_tip = self.slot_mut(lp, slot).clone();
         }
-        let browser_tip = self.draw_mod_browser(batch);
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
-        if self.common.carried.is_some() {
-            self.draw_carried(batch);
-            if let Some(stack) = stack_tip.filter(|s| self.tooltip_with_carried(s)) {
-                self.draw_stack_tooltip(batch, &stack, self.client.cursor.0, self.client.cursor.1);
+        let browser_tip = self.draw_mod_browser(lp, batch);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Foreground,
+        );
+        if lp.common.pl.carried.is_some() {
+            self.draw_carried(lp, batch);
+            if let Some(stack) = stack_tip.filter(|s| self.tooltip_with_carried(lp, s)) {
+                self.draw_stack_tooltip(
+                    lp,
+                    batch,
+                    &stack,
+                    self.client.cursor.0,
+                    self.client.cursor.1,
+                );
             }
         } else if let Some(stack) = stack_tip {
-            self.draw_stack_tooltip(batch, &stack, self.client.cursor.0, self.client.cursor.1);
+            self.draw_stack_tooltip(
+                lp,
+                batch,
+                &stack,
+                self.client.cursor.0,
+                self.client.cursor.1,
+            );
         } else if let Some((text, positioner)) = tooltip {
-            self.draw_tooltip_lines_positioned(batch, &[(text, u32::MAX)], anchor, &positioner);
+            self.draw_tooltip_lines_positioned(lp, batch, &[(text, u32::MAX)], anchor, &positioner);
         }
         if let Some(tooltip) = browser_tip {
-            self.draw_mod_browser_tooltip(batch, tooltip);
+            self.draw_mod_browser_tooltip(lp, batch, tooltip);
         }
     }
     /// `BeaconRenderer`: each section's rotating solid beam and its glow.
-    pub fn beacon_geometry(&mut self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
+    pub fn beacon_geometry(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        camera: glam::DVec3,
+        alpha: f64,
+        out: &mut Vec<Vertex>,
+    ) {
         let Some(s) = self
             .client
             .gui
@@ -606,13 +648,14 @@ impl crate::game::ClientGame<'_> {
         else {
             return;
         };
-        let time = (self.common.world.game_time.rem_euclid(40)) as f32 + alpha as f32;
-        let scoping = self.scoping();
+        let time = (self.level_data.game_time.rem_euclid(40)) as f32 + alpha as f32;
+        let scoping = self.scoping(lp);
         // `BeaconRenderer.shouldRender` and `TestInstanceRenderer.shouldRender` cull at the
         // effective render distance.
         let view = self.effective_render_distance();
-        let beams = self
+        let beams = lp
             .common
+            .lv
             .world
             .block_entities
             .iter()

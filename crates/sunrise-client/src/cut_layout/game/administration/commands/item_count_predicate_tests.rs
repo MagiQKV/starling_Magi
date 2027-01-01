@@ -9,20 +9,21 @@ fn count_equality_uses_live_stack_bounds_and_command_flow() {
     let mut resources = None;
     let mut fixture = server_game(&mut resources);
     let game = fixture.game_mut();
-    game.build_registries();
+    game.with_turn(|game, lp| {game.build_registries();
     game.set_allow_commands(true);
-    game.block_ticks
+    lp.common.lv
+        .block_ticks
         .add_empty_chunk(BlockPos::new(0, 0, 0).chunk())
         .unwrap();
-    assert!(game.run_command("forceload add 0 0 15 15"));
-    assert!(game.world.loaded(4, 4), "actual loaded world chunk");
-    assert!(game.run_command("setblock 4 199 4 stone"));
-    assert!(game.run_command("setblock 4 200 4 chest{Items:[{Slot:0b,id:\"minecraft:diamond\",count:1},{Slot:1b,id:\"minecraft:diamond\",count:3},{Slot:2b,id:\"minecraft:diamond\",count:4},{Slot:3b,id:\"minecraft:dirt\",count:3},{Slot:5b,id:\"minecraft:stone\",count:2,components:{\"minecraft:custom_data\":{h194:1}}}]}"));
-    assert!(game.run_command("scoreboard objectives add h194 dummy"));
-    let clock = game.world.game_time;
-    let counts = |g: &sunrise_gameplay::game::ServerGame<'_>| {
+    assert!(game.run_command(lp, "forceload add 0 0 15 15"));
+    assert!(lp.common.lv.world.loaded(4, 4), "actual loaded world chunk");
+    assert!(game.run_command(lp, "setblock 4 199 4 stone"));
+    assert!(game.run_command(lp, "setblock 4 200 4 chest{Items:[{Slot:0b,id:\"minecraft:diamond\",count:1},{Slot:1b,id:\"minecraft:diamond\",count:3},{Slot:2b,id:\"minecraft:diamond\",count:4},{Slot:3b,id:\"minecraft:dirt\",count:3},{Slot:5b,id:\"minecraft:stone\",count:2,components:{\"minecraft:custom_data\":{h194:1}}}]}"));
+    assert!(game.run_command(lp, "scoreboard objectives add h194 dummy"));
+    let clock = game.level_data.game_time;
+    let counts = |_g: &sunrise_gameplay::game::ServerGame<'_>, lp: &sunrise_gameplay::game::server_side::ServerTurn| {
         let sunrise_level::containers::BlockEntity::Chest(slots) =
-            g.world.block_entities.get(&(4, 200, 4)).unwrap()
+            lp.common.lv.world.block_entities.get(&(4, 200, 4)).unwrap()
         else {
             panic!("actual chest model missing")
         };
@@ -33,11 +34,11 @@ fn count_equality_uses_live_stack_bounds_and_command_flow() {
             slots[2].as_ref().unwrap().count,
         ]
     };
-    assert_eq!(counts(&*game), [1, 3, 4]);
+    assert_eq!(counts(&*game, lp), [1, 3, 4]);
     let mut failed = Vec::new();
     for (slot, count) in [1, 3, 4].into_iter().enumerate() {
         assert!(
-            game.run_command(&format!(
+            game.run_command(lp, &format!(
                 "execute if items block 4 200 4 container.{slot} diamond"
             )),
             "plain admitted command path"
@@ -69,9 +70,9 @@ fn count_equality_uses_live_stack_bounds_and_command_flow() {
                 ));
             }
             assert_eq!(stack.count, count, "read-only evaluator");
-            assert!(game.run_command("scoreboard players set #r h194 91"));
-            assert!(game.run_command("scoreboard players set #s h194 17"));
-            let accepted = game.run_command(&format!("execute store result score #r h194 store success score #s h194 if items block 4 200 4 container.{slot} diamond[{term}]"));
+            assert!(game.run_command(lp, "scoreboard players set #r h194 91"));
+            assert!(game.run_command(lp, "scoreboard players set #s h194 17"));
+            let accepted = game.run_command(lp, &format!("execute store result score #r h194 store success score #s h194 if items block 4 200 4 container.{slot} diamond[{term}]"));
             let score = |name| game.score.board.score(name, "h194").unwrap().value;
             let got = (accepted, score("#r"), score("#s"));
             let want = if expected {
@@ -86,17 +87,17 @@ fn count_equality_uses_live_stack_bounds_and_command_flow() {
             }
         }
     }
-    assert!(game.run_command("execute unless items block 4 200 4 container.3 diamond[count=3]"));
-    assert!(game.run_command("execute unless items block 4 200 4 container.4 diamond[count=3]"));
+    assert!(game.run_command(lp, "execute unless items block 4 200 4 container.3 diamond[count=3]"));
+    assert!(game.run_command(lp, "execute unless items block 4 200 4 container.4 diamond[count=3]"));
     assert!(
-        game.run_command("execute if items block 4 200 4 container.5 stone[custom_data={h194:1}]")
+        game.run_command(lp, "execute if items block 4 200 4 container.5 stone[custom_data={h194:1}]")
     );
-    assert_eq!(counts(&*game), [1, 3, 4], "no inventory mutation");
-    assert_eq!(game.world.game_time, clock, "zero actor ticks");
+    assert_eq!(counts(&*game, lp), [1, 3, 4], "no inventory mutation");
+    assert_eq!(game.level_data.game_time, clock, "zero actor ticks");
     assert!(
         failed.is_empty(),
         "actual count predicate mismatches: {failed:?}"
-    );
+    );});
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

@@ -17,8 +17,9 @@ impl crate::game::ClientGame<'_> {
     /// slots' and the mods' name for `container_image`.
     pub(in crate::game) fn window_image(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &HudBatch,
     ) -> sunrise_client::container_screen::Image {
-        self.container_image(batch)
+        self.container_image(lp, batch)
     }
 }

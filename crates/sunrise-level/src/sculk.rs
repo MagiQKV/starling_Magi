@@ -139,7 +139,10 @@ pub fn redstone_strength(distance: f32, listener_radius: i32) -> i32 {
 /// `SculkSensorBlock.RESONANCE_PITCH_BEND`: `NoteBlock.getPitchFromNote`.
 pub fn resonance_pitch(frequency: i32) -> f32 {
     const TONES: [i32; 16] = [0, 0, 2, 4, 6, 7, 9, 10, 12, 14, 15, 18, 19, 21, 22, 24];
-    2.0f32.powf((TONES[frequency.clamp(0, 15) as usize] - 12) as f32 / 12.0)
+    sunrise_core::jmath::pow(
+        2.0,
+        f64::from(TONES[frequency.clamp(0, 15) as usize] - 12) / 12.0,
+    ) as f32
 }
 
 /// What an event's source looks like to listeners, captured when it is

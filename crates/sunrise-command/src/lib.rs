@@ -32,6 +32,7 @@ use std::{
     collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
 };
+use sunrise_core::{java_hash_map::JavaKey, java_hash_set::JavaHashSet, java_string::utf16_len};
 use sunrise_game_data::text::Text;
 
 /// Brigadier `StringReader.isAllowedInUnquotedString` on an ASCII byte.
@@ -726,16 +727,57 @@ pub fn suggestion_fits_packet(suggestion: &Suggestion) -> bool {
         })
 }
 
-/// Suggestions.create: merged, expanded to a common range and sorted case-insensitively.
+/// A suggestion keyed as `Suggestions.create`'s `HashSet` keys it; tie-break order of treeified bins is not modelled.
+#[derive(PartialEq, Eq)]
+struct SuggestionKey {
+    suggestion: Suggestion,
+    hash: i32,
+}
+impl JavaKey for SuggestionKey {
+    fn java_hash(&self) -> i32 {
+        self.hash
+    }
+    fn tie_break(&self, _: &Self) -> std::cmp::Ordering {
+        std::cmp::Ordering::Less
+    }
+}
+/// `Objects.hash(values)`.
+fn objects_hash(values: &[i32]) -> i32 {
+    values
+        .iter()
+        .fold(1i32, |hash, &v| hash.wrapping_mul(31).wrapping_add(v))
+}
+/// `MutableComponent.hashCode` of `Component.literal(text)`: contents, empty style, no siblings.
+fn literal_component_hash(text: &str) -> i32 {
+    let contents = sunrise_core::java_string::hash_code(&text.encode_utf16().collect::<Vec<_>>());
+    let empty_style = objects_hash(&[0; 11]);
+    objects_hash(&[contents, empty_style])
+        .wrapping_mul(31)
+        .wrapping_add(1)
+}
+/// `Suggestion.hashCode` (`Objects.hash(range, text, tooltip)`, an `IntegerSuggestion` adding its value) over UTF-16 range indices.
+fn suggestion_hash(input: &str, s: &Suggestion) -> i32 {
+    let index = |offset: usize| {
+        let units = input.get(..offset).map_or(offset, utf16_len);
+        i32::try_from(units).unwrap_or(i32::MAX)
+    };
+    let range = objects_hash(&[index(s.range.0), index(s.range.1)]);
+    let text = sunrise_core::java_string::hash_code(&s.text.encode_utf16().collect::<Vec<_>>());
+    let tooltip = s.tooltip.as_deref().map_or(0, literal_component_hash);
+    let hash = objects_hash(&[range, text, tooltip]);
+    s.int_value
+        .map_or(hash, |value| objects_hash(&[hash, value]))
+}
+
+/// Suggestions.create: merged, expanded to a common range, deduplicated through a Java `HashSet` and sorted case-insensitively.
 pub fn merge_suggestions(input: &str, list: Vec<Suggestion>) -> (Range, Vec<Suggestion>) {
     if list.is_empty() {
         return ((0, 0), Vec::new());
     }
     let start = list.iter().map(|s| s.range.0).min().unwrap_or(0);
     let end = list.iter().map(|s| s.range.1).max().unwrap_or(0);
-    let mut out: Vec<Suggestion> = Vec::new();
-    let mut seen: std::collections::HashSet<(String, Option<String>)> =
-        std::collections::HashSet::new();
+    // ORDER: Brigadier Suggestions.create `HashSet<Suggestion> texts`
+    let mut texts: JavaHashSet<SuggestionKey> = JavaHashSet::default();
     for s in list {
         // Suggestion.expand: pad the text with the input around it.
         let text = format!(
@@ -754,10 +796,13 @@ pub fn merge_suggestions(input: &str, list: Vec<Suggestion>) -> (Range, Vec<Sugg
                 None
             },
         };
-        if seen.insert((expanded.text.clone(), expanded.tooltip.clone())) {
-            out.push(expanded);
-        }
+        let hash = suggestion_hash(input, &expanded);
+        texts.insert(SuggestionKey {
+            suggestion: expanded,
+            hash,
+        });
     }
+    let mut out: Vec<Suggestion> = texts.iter().map(|key| key.suggestion.clone()).collect();
     let ints = out.iter().filter(|s| s.int_value.is_some()).count();
     if ints == 0 || ints == out.len() {
         out.sort_by(compare_suggestions);
@@ -1449,6 +1494,34 @@ impl Dispatcher {
                     .map(|u| (c, u))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod suggestion_order {
+    use super::*;
+
+    // Expected order printed by Brigadier 1.3.11 `Suggestions.create` over the same list.
+    #[test]
+    fn case_ties_follow_the_java_hash_set() {
+        let list = [
+            "foo", "Foo", "FOO", "fOo", "bar", "Bar", "BAR", "zed", "Zed", "alpha", "Alpha",
+        ]
+        .map(|text| Suggestion {
+            range: (2, 2),
+            text: text.into(),
+            tooltip: None,
+            int_value: None,
+        })
+        .to_vec();
+        let (_, merged) = merge_suggestions("x ", list);
+        let texts: Vec<&str> = merged.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Alpha", "alpha", "bar", "Bar", "BAR", "foo", "fOo", "Foo", "FOO", "Zed", "zed"
+            ]
+        );
     }
 }
 

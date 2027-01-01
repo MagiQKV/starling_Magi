@@ -322,8 +322,7 @@ impl GraphicsApi {
     }
     /// `SUNRISE_GRAPHICS_API` (auto, vulkan, dx12 or opengl) if set, else the setting.
     pub fn with_env(self) -> Self {
-        std::env::var("SUNRISE_GRAPHICS_API")
-            .ok()
+        crate::options_ui::extras_env("SUNRISE_GRAPHICS_API")
             .and_then(|v| Self::from_name(&v))
             .unwrap_or(self)
     }
@@ -1416,6 +1415,10 @@ impl Graphics {
     /// The settings stores of this file follow these lines (`sunrise_hooks::settings`).
     pub fn save(&self, dir: &Path) {
         use sunrise_hooks::settings::engine;
+        // A game built without `sunrise-extras` never writes the file (`Settings::load`).
+        if !crate::options_ui::sunrise_extras() {
+            return;
+        }
         let mut text = self.serialize();
         let mut stores = String::new();
         engine::append(FILE, &mut stores);
@@ -1635,6 +1638,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sunrise-extras")]
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "sunrise-{name}-{}-{:?}",
@@ -1646,6 +1650,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "sunrise-extras")]
     #[test]
     fn saving_without_a_store_preserves_its_setting() {
         let dir = scratch("graphics-unclaimed");
@@ -1667,6 +1672,7 @@ mod tests {
 
     /// A start that finds the marker (HDR output took the last one down) keeps the mode the
     /// player chose and saves the driver the marker names; HDR Off saves nothing.
+    #[cfg(feature = "sunrise-extras")]
     #[test]
     fn a_marker_keeps_the_mode_and_holds_the_driver_it_names() {
         let driver = "Vulkan 10de:2684 NVIDIA GeForce RTX 4090; NVIDIA; 581.57";
@@ -1691,6 +1697,7 @@ mod tests {
 
     /// Today's marker names no driver: it holds whichever driver the window starts on first,
     /// and is that driver's from then on.
+    #[cfg(feature = "sunrise-extras")]
     #[test]
     fn a_marker_without_a_driver_holds_the_first_one_seen() {
         let dir = scratch("hdr-marker-legacy");

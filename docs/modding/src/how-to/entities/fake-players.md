@@ -91,7 +91,7 @@ or an open transaction; the action's own ordinary write paths run transactionall
 
 ## Secondary use
 
-On either side, `player.entity().is_shift_key_down(host)` reads semantic secondary use rather than a physical
+On either side, `player.body(host)?.entity().is_shift_key_down(host)` reads semantic secondary use rather than a physical
 key mapping or a crouching pose. On the client obtain the reachable local handle with `host.local_player()`
 (or `host.entity(id)`); it reads live secondary use even before the next movement tick updates the body's
 shift flag. On the server the existing entity flag is read, including a scoped fake's setup. Stale handles and

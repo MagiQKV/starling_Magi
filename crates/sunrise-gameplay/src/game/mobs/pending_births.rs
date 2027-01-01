@@ -8,10 +8,14 @@
 use super::native_pending_children::{BabyChildSlot, ChildConstraint, PendingMob, SplitChildList};
 use crate::game::ServerGame;
 use crate::game::server_side::lan_entities::{advance_entity_id_counter, commit_next_entity_id};
+use crate::game::server_side::natural_spawning::NewMob;
 use mod_api::{BabyEntitySpawnChild, MobSplitChildren, UnspawnedMob, UnspawnedMobError};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use sunrise_sim::mobs::Mob;
+use sunrise_sim::{
+    mobs::{Mob, MobSyncedRef},
+    store::base::EntityBase,
+};
 
 static NEXT_CHILD_ACTION: AtomicU64 = AtomicU64::new(1);
 
@@ -26,28 +30,49 @@ pub(in crate::game::server_side) enum BreedOutcome {
 impl ServerGame<'_> {
     /// Run construction with the holder reachable, but retire only this unpublished mob's
     /// metadata if dispatch unwinds. Unrelated Host writes stay in the level.
-    pub(in crate::game::server_side) fn initialize_unpublished_mob(&mut self, id: u32, kind: &str) {
+    pub(in crate::game::server_side) fn initialize_unpublished_mob(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        kind: &str,
+    ) {
         let run = catch_unwind(AssertUnwindSafe(|| {
-            self.initialize_entity(mod_api::Holder::Entity(id), kind);
+            self.initialize_entity(lp, mod_api::Holder::Entity(id), kind);
         }));
         if let Err(panic) = run {
-            self.forget_entity(id);
+            self.forget_entity(lp, id);
             resume_unwind(panic);
         }
     }
 
     /// Move constructor state out of the level before lending a proposed child. Dropping
     /// the owned value now discards just this child's unpublished data.
-    fn stash_pending_child(&mut self, mut mob: Mob, action: u64) -> PendingMob {
-        let id = std::mem::replace(&mut mob.core.id, 0);
-        let (uuid, attachments, initialized) = self.take_pending_state(id);
+    fn stash_pending_child(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        new: NewMob,
+        action: u64,
+    ) -> PendingMob {
+        let NewMob {
+            base,
+            cold,
+            mob,
+            synced,
+            ..
+        } = new;
+        let id = base.id.get();
+        let uuid = Some(base.uuid);
+        let (attachments, initialized) = self.take_pending_state(lp, id);
         PendingMob {
             mob,
+            base,
+            cold,
+            synced,
             uuid,
             attachments,
             initialized,
             origin_reservation: Some((action, id)),
-            dimension: self.common.dim,
+            dimension: lp.common.lv.dim(),
             resources: self.common.res.clone(),
             attributes: self.common.motion.attributes().clone(),
         }
@@ -55,13 +80,9 @@ impl ServerGame<'_> {
 
     fn take_pending_state(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
-    ) -> (
-        Option<[i32; 4]>,
-        sunrise_mod_runtime::attachments::Attachments,
-        bool,
-    ) {
-        let uuid = self.common.persist.uuids.remove(&id);
+    ) -> (sunrise_mod_runtime::attachments::Attachments, bool) {
         let mut attachments = self
             .common
             .entity_attachments
@@ -73,14 +94,15 @@ impl ServerGame<'_> {
             .entity_initialization
             .initialized
             .remove(&mod_api::Holder::Entity(id));
-        self.forget_entity(id);
-        (uuid, attachments, initialized)
+        self.forget_entity(lp, id);
+        (attachments, initialized)
     }
 
     /// Reborrow the active server Host through the scoped editor to run the constructor now,
     /// not if and when the caller puts this detached mob in a slot or list.
     pub(in crate::game) fn initialize_pending_child(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         child: UnspawnedMob,
         action: u64,
     ) -> Result<UnspawnedMob, UnspawnedMobError> {
@@ -88,7 +110,7 @@ impl ServerGame<'_> {
             .into_any()
             .downcast::<PendingMob>()
             .map_err(|_| UnspawnedMobError::Invalid)?;
-        if child.dimension != self.common.dim || child.origin_reservation.is_some() {
+        if child.dimension != lp.common.lv.dim() || child.origin_reservation.is_some() {
             return Err(UnspawnedMobError::Invalid);
         }
         let id = self
@@ -97,12 +119,9 @@ impl ServerGame<'_> {
             .checked_add(1)
             .ok_or(UnspawnedMobError::Unsupported)?;
         self.server.next_entity = id;
-        if let Some(uuid) = child.uuid {
-            self.common.persist.uuids.insert(id, uuid);
-        }
         let kind = sunrise_gameplay_common::game::native_hooks::mob_kind(&child.mob);
-        self.initialize_unpublished_mob(id, &kind);
-        (child.uuid, child.attachments, child.initialized) = self.take_pending_state(id);
+        self.initialize_unpublished_mob(lp, id, &kind);
+        (child.attachments, child.initialized) = self.take_pending_state(lp, id);
         child.origin_reservation = Some((action, id));
         Ok(UnspawnedMob::new(child))
     }
@@ -110,35 +129,35 @@ impl ServerGame<'_> {
     /// Publish one pending child's constructor state immediately before it is offered to the level.
     pub(in crate::game::server_side) fn issue_pending_child(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         child: PendingMob,
         action: u64,
-    ) -> Mob {
+    ) -> NewMob {
         let PendingMob {
-            mut mob,
-            uuid,
+            mob,
+            synced,
+            mut base,
+            cold,
             attachments,
             initialized,
             origin_reservation,
             ..
         } = child;
-        // Reuse the ID only in its originating action. Detached children reattached to a
-        // different action or world get an ID belonging to that destination.
+        // Reuse the ID only in its originating action; a child reattached elsewhere gets a fresh one.
         let reused = origin_reservation
             .filter(|&(origin, id)| {
                 origin == action
-                    && !self.common.persist.uuids.contains_key(&id)
+                    && mod_api::EntityId::new(id)
+                        .is_none_or(|eid| lp.common.lv.store.by_id(eid).is_none())
                     && !self.common.entity_attachments.contains_key(&id)
-                    && !self.common.entities.mobs.iter().any(|m| m.core.id == id)
+                    && self.mob_key_by_id(lp, id).is_none()
             })
             .map(|(_, id)| id);
-        mob.core.id = match reused {
+        let id = match reused {
             Some(id) => id,
             None => commit_next_entity_id(&mut self.server.next_entity),
         };
-        let id = mob.core.id;
-        if let Some(uuid) = uuid {
-            self.common.persist.uuids.insert(id, uuid);
-        }
+        base.id = mod_api::EntityId::new(id).expect("an issued entity id is nonzero");
         if !attachments.is_empty() {
             self.common
                 .entity_attachments
@@ -152,35 +171,58 @@ impl ServerGame<'_> {
                 .initialized
                 .insert(mod_api::Holder::Entity(id));
         }
-        mob
+        NewMob {
+            base,
+            cold,
+            mob,
+            synced,
+            rides: Vec::new(),
+            created: Vec::new(),
+        }
     }
 
     /// Construct each original split proposal, including its own UUID and the parent's yaw draw.
     fn split_proposal(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         dying: &mut Mob,
+        dying_base: &EntityBase,
+        dying_synced: MobSyncedRef<'_>,
         index: u32,
         action: u64,
-        kind: &str,
-    ) -> PendingMob {
+    ) -> Option<PendingMob> {
         advance_entity_id_counter(&mut self.server.next_entity);
+        let id = self.server.next_entity;
         let (random, uuid) = sunrise_sim::mobs::living_random();
-        let mut child = Mob::with_random(
-            self.server.next_entity,
-            dying.kind.clone(),
-            dying.core.position,
-            0.0,
-            random,
+        let mut child = Self::unadmitted_mob(
+            id,
+            uuid,
+            dying_base.position(),
+            Mob::with_random(dying.kind.clone(), 0.0, random),
+        )?;
+        let kind = &dying.kind.id;
+        self.initialize_unpublished_mob(lp, id, kind);
+        sunrise_sim::mobs::cube::split_child(
+            dying,
+            dying_base,
+            dying_synced,
+            &mut child.mob,
+            &mut child.base,
+            &mut child.synced,
+            index,
         );
-        self.common.persist.uuids.insert(child.core.id, uuid);
-        self.initialize_unpublished_mob(child.core.id, kind);
-        sunrise_sim::mobs::cube::split_child(dying, &mut child, index);
-        self.stash_pending_child(child, action)
+        Some(self.stash_pending_child(lp, child, action))
     }
 
     /// NeoForge's `AbstractCubeMob.remove` collects the whole proposal list before admission.
     /// The unedited list fits inline; only a split listener needs a growable list.
-    pub fn split_cube_children(&mut self, dying: &mut Mob) {
+    pub fn split_cube_children(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dying: &mut Mob,
+        base: &EntityBase,
+        dying_synced: MobSyncedRef<'_>,
+    ) {
         let drawn = sunrise_sim::mobs::cube::split_count(dying);
         let action = NEXT_CHILD_ACTION.fetch_add(1, Ordering::Relaxed);
         let mob_type = dying.kind.clone();
@@ -189,17 +231,18 @@ impl ServerGame<'_> {
             // AbstractCubeMob.getSplitCount yields 2–4; SulfurCube.getSplitCount yields 0 or 2.
             let mut proposals: [Option<PendingMob>; 4] = std::array::from_fn(|_| None);
             for i in 0..drawn {
-                proposals[i as usize] = Some(self.split_proposal(dying, i, action, kind));
+                proposals[i as usize] =
+                    self.split_proposal(lp, dying, base, dying_synced, i, action);
             }
-            self.admit_split_children(proposals.into_iter().flatten(), action);
+            self.admit_split_children(lp, proposals.into_iter().flatten(), action);
             return;
         }
-        let dimension = self.common.dim;
+        let dimension = lp.common.lv.dim();
         let resources = self.common.res.clone();
         let attributes = self.common.motion.attributes().clone();
-        let (parent, size) = (dying.core.id, dying.extra.size);
+        let (parent, size) = (base.id.get(), dying.extra.size);
         let mut pending = (0..drawn)
-            .map(|i| self.split_proposal(dying, i, action, kind))
+            .filter_map(|i| self.split_proposal(lp, dying, base, dying_synced, i, action))
             .collect();
         let mut cancel = false;
         {
@@ -210,44 +253,60 @@ impl ServerGame<'_> {
                 attributes,
                 dimension,
             };
-            self.native_mob_split(mod_api::__private::MobSplitCall {
-                dimension: dimension.id(),
-                parent,
-                kind,
-                size,
-                child_size: size / 2,
-                children: MobSplitChildren::new(&mut editor),
-                cancel: &mut cancel,
-            });
+            self.native_mob_split(
+                lp,
+                mod_api::__private::MobSplitCall {
+                    dimension: dimension.id(),
+                    parent,
+                    kind,
+                    size,
+                    child_size: size / 2,
+                    children: MobSplitChildren::new(&mut editor),
+                    cancel: &mut cancel,
+                },
+            );
         }
         #[cfg(any(test, feature = "test-support"))]
         escaping_fault::reach(escaping_fault::At::SplitDispatched, parent);
         if !cancel {
-            self.admit_split_children(pending, action);
+            self.admit_split_children(lp, pending, action);
         }
     }
 
     fn admit_split_children(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         children: impl IntoIterator<Item = PendingMob>,
         action: u64,
     ) {
         for child in children {
             // A failure admitting one child leaves earlier joins alone and drops the rest
             // with their unpublished state, with no state on the level to clean up.
-            let mob = self.issue_pending_child(child, action);
-            self.common.entities.mobs.push(mob);
-            self.admit_new_mobs(self.common.entities.mobs.len() - 1);
+            let NewMob {
+                base,
+                cold,
+                mob,
+                synced,
+                rides,
+                ..
+            } = self.issue_pending_child(lp, child, action);
+            let id = base.id.get();
+            let key = self.admit_new_mob_with_synced(lp, base, cold, mob, &synced);
+            self.seat_pending_rides(lp, &rides);
+            if self.announce_fresh_join(lp, key, id) {
+                self.lan_add_joined(lp, key);
+            }
         }
     }
 
     /// Hold the child off-table through breeding credit and any preceding admissions.
     pub(in crate::game::server_side) fn stash_breeding_child(
         &mut self,
-        child: Mob,
+        lp: &mut crate::game::server_side::ServerTurn,
+        child: NewMob,
     ) -> (PendingMob, u64) {
         let action = NEXT_CHILD_ACTION.fetch_add(1, Ordering::Relaxed);
-        (self.stash_pending_child(child, action), action)
+        (self.stash_pending_child(lp, child, action), action)
     }
 
     /// `Animal.spawnChildFromBreeding` / `Fox.FoxBreedGoal.breed` once the proposed `baby`
@@ -255,17 +314,18 @@ impl ServerGame<'_> {
     /// listeners and distinguishes cancellation from an uncanceled empty slot.
     pub(in crate::game::server_side) fn breed_with_listeners(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         parent: u32,
         partner: u32,
         player: (Option<u128>, Option<i32>),
-        baby: Option<Mob>,
+        baby: Option<NewMob>,
         constraint: ChildConstraint,
     ) -> BreedOutcome {
-        let dimension = self.common.dim;
+        let dimension = lp.common.lv.dim();
         let resources = self.common.res.clone();
         let attributes = self.common.motion.attributes().clone();
         let action = NEXT_CHILD_ACTION.fetch_add(1, Ordering::Relaxed);
-        let mut slot = baby.map(|baby| self.stash_pending_child(baby, action));
+        let mut slot = baby.map(|baby| self.stash_pending_child(lp, baby, action));
         let mut cancel = false;
         {
             let mut editor = BabyChildSlot {
@@ -276,15 +336,18 @@ impl ServerGame<'_> {
                 dimension,
                 constraint,
             };
-            self.native_baby_entity_spawn(mod_api::__private::BabyEntitySpawnCall {
-                dimension: dimension.id(),
-                parent,
-                partner,
-                player: player.0,
-                player_entity_id: player.1,
-                child: BabyEntitySpawnChild::new(&mut editor),
-                cancel: &mut cancel,
-            });
+            self.native_baby_entity_spawn(
+                lp,
+                mod_api::__private::BabyEntitySpawnCall {
+                    dimension: dimension.id(),
+                    parent,
+                    partner,
+                    player: player.0,
+                    player_entity_id: player.1,
+                    child: BabyEntitySpawnChild::new(&mut editor),
+                    cancel: &mut cancel,
+                },
+            );
         }
         #[cfg(any(test, feature = "test-support"))]
         escaping_fault::reach(escaping_fault::At::BabyDispatched, parent);

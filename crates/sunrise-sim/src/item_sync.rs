@@ -1421,7 +1421,7 @@ mod tests {
                         schema: 17,
                         load: Box::new(move |fields| {
                             calls.fetch_add(1, Ordering::Relaxed);
-                            let Some(Tag::Int(points)) = fields.get(&"points".into()) else {
+                            let Some(Tag::Int(points)) = fields.get_str("points") else {
                                 return Err("expected points".into());
                             };
                             let mut saved = fields.clone();
@@ -2320,17 +2320,25 @@ mod tests {
         let authoritative = crate::merchant::ItemCost {
             stack: water.clone(),
         };
+        let items = crate::items::Items::empty();
         for payment in [
             water,
             ItemStack::new("minecraft:potion", 1).with_potion("minecraft:swiftness"),
             ItemStack::new("minecraft:potion", 1),
         ] {
-            assert_eq!(cost.test(&payment), authoritative.test(&payment));
+            assert_eq!(
+                cost.test(&items, &payment),
+                authoritative.test(&items, &payment)
+            );
         }
-        assert!(cost.test(&ItemStack::new("minecraft:potion", 1).with_potion("minecraft:water")));
-        assert!(
-            !cost.test(&ItemStack::new("minecraft:potion", 1).with_potion("minecraft:swiftness"))
-        );
+        assert!(cost.test(
+            &items,
+            &ItemStack::new("minecraft:potion", 1).with_potion("minecraft:water")
+        ));
+        assert!(!cost.test(
+            &items,
+            &ItemStack::new("minecraft:potion", 1).with_potion("minecraft:swiftness")
+        ));
         let emerald = crate::merchant::ItemCost {
             stack: from_network(
                 &decoded[0].cost_b.clone().unwrap().into(),
@@ -2338,7 +2346,7 @@ mod tests {
                 &dynamic,
             ),
         };
-        assert!(emerald.test(&ItemStack::new("minecraft:emerald", 2)));
+        assert!(emerald.test(&items, &ItemStack::new("minecraft:emerald", 2)));
     }
 
     /// A bundle's contents cross the wire, so a server's client can draw

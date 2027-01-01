@@ -8,7 +8,7 @@ use crate::{fluid::FluidState, registry::BlockStateId};
 use sunrise_core::{
     geometry::Direction,
     position::BlockPos,
-    random::{LegacyRandom, RandomSource},
+    random::{LevelRandom, RandomSource},
     ticks::{ScheduleResult, TickPriority},
 };
 
@@ -22,6 +22,29 @@ impl Behaviours {
         old == new
             || (tags.copper_chests.contains(old) && tags.copper_chests.contains(new))
             || (tags.copper_golem_statues.contains(old) && tags.copper_golem_statues.contains(new))
+    }
+
+    /// The post-state half of `Level.setBlock` for a cell already stored as `now`; false when it no longer reads `now`.
+    pub fn publish_committed_block<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut super::Ticks,
+        pos: BlockPos,
+        was: BlockStateId,
+        now: BlockStateId,
+        update_flags: i32,
+        removal_updates: u8,
+        ensure_entity: impl FnOnce(&mut L, BlockPos, BlockStateId),
+    ) -> bool {
+        self.sim(level, ticks).publish_committed_block(
+            pos,
+            was,
+            now,
+            update_flags,
+            removal_updates,
+            flags::UPDATE_LIMIT,
+            ensure_entity,
+        )
     }
 }
 
@@ -235,7 +258,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub fn fluid_at(&self, pos: BlockPos) -> FluidState {
         self.b.fluid(self.state(pos))
     }
-    pub fn random(&mut self) -> &mut LegacyRandom {
+    pub fn random(&mut self) -> &mut LevelRandom {
         self.level.random()
     }
     pub fn emit(&mut self, event: LevelEvent) {
@@ -457,6 +480,39 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if old == state {
             return None;
         }
+        Some(self.stored_block_write(pos, old, state, update_flags))
+    }
+
+    /// The post-state half of `Level.setBlock` for a cell storage already holds as `state`; no row is touched here.
+    pub(super) fn publish_committed_block(
+        &mut self,
+        pos: BlockPos,
+        was: BlockStateId,
+        state: BlockStateId,
+        update_flags: i32,
+        removal_updates: u8,
+        limit: i32,
+        ensure_entity: impl FnOnce(&mut L, BlockPos, BlockStateId),
+    ) -> bool {
+        if was == state
+            || !self.is_in_valid_bounds(pos)
+            || !self.level.is_loaded(pos)
+            || self.state(pos) != state
+        {
+            return false;
+        }
+        let write = self.stored_block_write(pos, was, state, update_flags);
+        self.finish_block_write(write, Some(removal_updates), limit, ensure_entity)
+    }
+
+    /// The invalidations that follow a block's storage write, and the paused write they hand on.
+    fn stored_block_write(
+        &mut self,
+        pos: BlockPos,
+        old: BlockStateId,
+        state: BlockStateId,
+        update_flags: i32,
+    ) -> BlockWrite {
         // A wire's own power and shape feed neither cached wire input, so a
         // cascade's own writes keep its cache; any other write can change one.
         let wire = self.b.named.redstone_wire;
@@ -481,13 +537,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 || self.level.has_native_block_entity(old)
                 || self.level.has_mod_block_entity(pos))
             && !self.b.keeps_block_entity(old, state);
-        Some(BlockWrite {
+        BlockWrite {
             pos,
             state,
             old,
             flags: update_flags,
             remove_entity,
-        })
+        }
     }
 
     fn finish_chunk_write(

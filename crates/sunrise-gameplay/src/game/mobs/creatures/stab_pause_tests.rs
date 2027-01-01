@@ -133,7 +133,6 @@ fn player_view(x: f64, uuid: i32) -> PlayerView {
         hero: false,
         effects: Vec::new(),
         uuid: [uuid, 0, 0, 0],
-        allies: Default::default(),
         remote: true,
         sleeping: false,
         sleep_timer: 0,

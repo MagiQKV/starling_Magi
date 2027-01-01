@@ -12,14 +12,17 @@ use sunrise_game_data::Result;
 use sunrise_items::items::Items;
 use sunrise_level::biome::Biomes;
 
+/// Bind world-owned registry tags, using `structure_holders` when the generator owns them.
 pub fn bind_world_registry_tags(
     items: &mut Items,
     root: &std::path::Path,
     tag_files: &sunrise_world::loot::PackOverlay<'_>,
     overlay: &sunrise_world::loot::PackOverlay<'_>,
     biomes: &Biomes,
+    structure_holders: Option<&std::collections::BTreeSet<String>>, // LOOKUP
 ) -> Result<()> {
     items.bind_enchantment_tags(root, tag_files)?;
+    items.bind_instrument_tags(root, tag_files)?;
     items.bind_registry_tags(
         root,
         tag_files,
@@ -27,15 +30,22 @@ pub fn bind_world_registry_tags(
         "worldgen/biome",
         |id| biomes.contains(id),
     )?;
-    let mut structures: std::collections::HashSet<String> = items
-        .component_registry
-        .ids("minecraft:worldgen/structure")
-        .iter()
-        .cloned()
-        .collect();
-    for (id, _) in overlay.kind("worldgen/structure") {
-        structures.insert(id.to_owned());
-    }
+    // LOOKUP
+    let structures: sunrise_core::fast_hash::FxHashSet<String> = structure_holders
+        .map(|holders| holders.iter().cloned().collect())
+        .unwrap_or_else(|| {
+            items
+                .component_registry
+                .ids("minecraft:worldgen/structure")
+                .iter()
+                .cloned()
+                .chain(
+                    overlay
+                        .kind("worldgen/structure")
+                        .map(|(id, _)| id.to_owned()),
+                )
+                .collect()
+        });
     items.bind_registry_tags(
         root,
         tag_files,
@@ -43,7 +53,7 @@ pub fn bind_world_registry_tags(
         "worldgen/structure",
         |id| structures.contains(id),
     )?;
-    let mut clocks: std::collections::HashSet<String> = items
+    let mut clocks: sunrise_core::fast_hash::FxHashSet<String> = items // LOOKUP
         .component_registry
         .ids("minecraft:world_clock")
         .iter()

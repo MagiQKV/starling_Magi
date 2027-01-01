@@ -338,4 +338,66 @@ mod identity_tests {
             );
         });
     }
+
+    #[test]
+    fn installed_recipe_types_track_enabled_mods_and_exclude_serializers() {
+        struct RecipeTypesMod;
+        #[crate::__subscriptions]
+        impl crate::Hooks for RecipeTypesMod {
+            fn register(&self, r: &mut dyn crate::Registrar, _: &crate::RegistrationContext) {
+                r.register_recipe_type("alloying");
+                r.register_recipe_type("grinding");
+                r.register_raw_recipe_serializer("grinder_json", "machine:grinding");
+                r.register_raw_recipe_serializer("crafting_extra", "minecraft:crafting");
+            }
+        }
+        let mods: std::sync::Arc<[crate::ModEntry]> =
+            vec![crate::ModEntry::new("machine", Box::new(RecipeTypesMod))].into();
+        crate::testing::with_mods(mods.clone(), || {
+            crate::__private::part_tests::install_parts_fixture(&mods).unwrap();
+            use mod_vocab::__private::parts_installation::{has_recipe_type, visit_recipe_types};
+            use std::ops::ControlFlow;
+            assert!(has_recipe_type("machine:alloying"));
+            assert!(has_recipe_type("machine:grinding"));
+            assert!(!has_recipe_type("machine:grinder_json"));
+            assert!(!has_recipe_type("machine:crafting_extra"));
+            assert!(!has_recipe_type("machine:missing"));
+
+            let mut seen = Vec::new();
+            assert_eq!(
+                visit_recipe_types(&mut |id| {
+                    seen.push(id.to_owned());
+                    ControlFlow::Continue(())
+                }),
+                ControlFlow::Continue(())
+            );
+            seen.sort();
+            assert_eq!(seen, ["machine:alloying", "machine:grinding"]);
+
+            let mut stopped = 0usize;
+            assert_eq!(
+                visit_recipe_types(&mut |_| {
+                    stopped += 1;
+                    ControlFlow::Break(())
+                }),
+                ControlFlow::Break(())
+            );
+            assert_eq!(stopped, 1);
+
+            assert!(crate::__private::set_mod_enabled("machine", false));
+            assert!(!has_recipe_type("machine:alloying"));
+            let mut disabled = Vec::new();
+            assert_eq!(
+                visit_recipe_types(&mut |id| {
+                    disabled.push(id.to_owned());
+                    ControlFlow::Continue(())
+                }),
+                ControlFlow::Continue(())
+            );
+            assert!(disabled.is_empty());
+
+            assert!(crate::__private::set_mod_enabled("machine", true));
+            assert!(has_recipe_type("machine:alloying"));
+        });
+    }
 }

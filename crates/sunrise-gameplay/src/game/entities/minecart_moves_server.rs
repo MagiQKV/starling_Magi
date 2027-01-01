@@ -3,17 +3,45 @@ use crate::game::ServerGame;
 use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::collision_source::Mover;
 use sunrise_level::collisions::SceneCollisions;
+use sunrise_sim::store::key::EntityKey;
+use sunrise_sim::store::move_gate::{MoveGate as StoreMoveGate, MoveOutcome};
+use sunrise_sim::store::occupant::ServerOccupant;
 
 impl ServerGame<'_> {
-    /// Entity.move for a cart: collisions zero the blocked components, the world border's walls
-    /// among them (`CollisionGetter.borderCollision`, asked for every entity).
-    pub fn move_cart(&mut self, c: &mut Minecart, delta: Vec3) -> bool {
-        // The cart's own move is a self move (#2414: vanilla's
-        // `AbstractMinecart.move` passes SELF for its own tick); PR 1a
-        // records the movement unchanged.
+    /// Entity.move for a cart: collisions zero the blocked components, the world border's walls among them (`CollisionGetter.borderCollision`, asked for every entity). `sense` is set when an `OldMinecartBehavior` pass here senses blocks.
+    pub fn move_cart(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        c: &mut Minecart,
+        delta: Vec3,
+        sense: bool,
+    ) -> bool {
+        self.move_cart_colliding(lp, key, c, delta, sense).0
+    }
+    /// [`Self::move_cart`], and whether the move's Y was cut short (`Entity.move`'s `verticalCollision`, on the move the gate and the stuck multiplier left).
+    pub(in crate::game::server_side) fn move_cart_colliding(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        c: &mut Minecart,
+        delta: Vec3,
+        sense: bool,
+    ) -> (bool, bool) {
+        let Some((id, mut position, mut velocity)) = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .map(|base| (base.id.get(), base.position(), base.velocity))
+        else {
+            return (false, false);
+        };
+        let mut vertical = false;
+        // #2414: `AbstractMinecart.move` passes SELF for the cart's own tick.
         let mut gate = sunrise_sim::move_gate::armed(
             &self.common.loop_context,
-            c.core.id,
+            id,
             c.kind.id(),
             sunrise_world::entity_move::MoverType::SelfMovement,
             delta,
@@ -23,46 +51,62 @@ impl ServerGame<'_> {
         if c.stuck.length_squared() > 1.0e-7 {
             delta = delta.multiply(c.stuck);
             c.stuck = Vec3::ZERO;
-            c.core.velocity = Vec3::ZERO;
+            velocity = Vec3::ZERO;
         }
         let scene = SceneCollisions {
-            world: &self.common.world,
+            world: &lp.common.lv.world,
             binding: self.common.collision,
             subject: None,
         };
-        // A zero move stays zero whatever surrounds it (`Entity.collide`, and the
-        // step-up needs a blocked horizontal move): a cart standing on its rails,
-        // as most do, gathers no entity boxes.
+        // A zero move stays zero whatever surrounds it, so a cart at rest gathers no entity boxes.
         let entities = if delta.length_squared() == 0.0 {
             Vec::new()
         } else {
-            self.entity_collisions(Mover::Cart(c))
+            let area = c.bounds_at(position).inflate(Vec3::new(2.0, 2.0, 2.0));
+            self.entity_collisions(lp, Mover::Cart { id, area })
         };
         let mut scene = sunrise_level::collisions::EntityCollisions {
             blocks: scene,
             entities: &entities,
-            border: Some((
-                self.common.border.geometry(),
-                [c.core.position.x, c.core.position.z],
-            )),
+            border: Some((lp.common.lv.border.geometry(), [position.x, position.z])),
         };
         if let Ok(moved) = sunrise_sim::move_gate::entities_resolve(
             &mut gate,
             &mut scene,
-            c.bounds(),
+            c.bounds_at(position),
             delta,
             0.0,
             c.ground.on_ground,
         ) {
-            let from = c.core.position;
-            c.core.position = Vec3::new(
-                c.core.position.x + moved.x,
-                c.core.position.y + moved.y,
-                c.core.position.z + moved.z,
-            );
-            let side = game_side!(self);
+            let from = position;
+            // `Entity.move` compares Y exactly (`Mth.equal` is only for X and Z).
+            vertical = delta.y != moved.y;
+            let landed_bounds = c.bounds_at(Vec3::new(
+                position.x + moved.x,
+                position.y + moved.y,
+                position.z + moved.z,
+            ));
+            let store_gate = StoreMoveGate::from_world(&gate, moved, Some(landed_bounds));
+            if let MoveOutcome::Moved(record) = self
+                .edit_server(lp)
+                .move_entity(ServerOccupant::Entity(key), &store_gate)
+            {
+                position = record.to_pos;
+            }
+            // `Entity.move` records it unless blocked; only `NewMinecartBehavior` sweeps it.
+            if self.minecart_improvements()
+                && (moved.length_squared() > 1.0e-7
+                    || delta.length_squared() - moved.length_squared() < 1.0e-7)
+            {
+                c.recorded_moves.push(sunrise_sim::entities::Movement {
+                    from,
+                    to: position,
+                    wanted: Some(delta),
+                });
+            }
+            let side = game_side!(lp; self);
             let motion = sunrise_sim::motion::BodyMotion {
-                world: &self.common.world,
+                world: &lp.common.lv.world,
                 collision: self.common.collision,
                 facts: self.common.res.facts(),
                 blocks: Some(&self.common.motion.blocks),
@@ -72,65 +116,72 @@ impl ServerGame<'_> {
             if !gate.skipped() {
                 motion.record_move(
                     sunrise_sim::motion::BodyCollision {
-                        footprint: (c.core.position, c.bounds()),
+                        footprint: (position, c.bounds_at(position)),
                         movement: (delta, moved),
                         authoritative: true,
-                        context: sunrise_sim::motion::BodyMotion::entity_context(
-                            c.core.id,
-                            c.core.position,
-                        ),
+                        context: sunrise_sim::motion::BodyMotion::entity_context(id, position),
                         subject: None,
                     },
                     &mut c.ground,
                 );
             }
-            let effect = motion.legacy_contact(c.core.position, &c.ground);
-            let (fall_distance, landing) = self.cart_move_fall(c, from, moved);
+            let effect = motion.legacy_contact(position, &c.ground);
+            let (fall_distance, landing) = self.cart_move_fall(lp, c, (id, position), from, moved);
             c.fall_distance = fall_distance;
-            if landing.is_some() {
-                let id = c.core.id;
-                let join = c.core.join;
-                if !self
-                    .finish_cart_landing(landing, effect, |game, power| game.explode_cart(c, power))
-                    || !self
+            if landing.is_some()
+                && (!self.finish_cart_landing(lp, landing, effect, |game, lp, power| {
+                    game.explode_cart(lp, key, c, power)
+                }) || !lp.common.lv.bodies.carts.contains(key)
+                    || lp
                         .common
-                        .entities
-                        .carts
-                        .iter()
-                        .any(|row| row.core.id == id && row.core.join == join)
-                    || self
-                        .common
+                        .lv
                         .persist
-                        .removals
-                        .contains(&super::commands::Target::Cart(id))
-                {
-                    return false;
-                }
+                        .contains_removal(&super::commands::Target::Cart(id)))
+            {
+                return (false, vertical);
             }
-            let entity = (c.core.id, c.kind.id());
-            let response = self.common.body_motion(&game_side!(self)).restitute(
-                entity,
-                sunrise_sim::motion::BodyMove {
-                    wanted: delta,
-                    moved,
-                    effect,
-                },
-                sunrise_sim::entity_rules::EntityRules::get_gravity(c),
-                0.95_f32,
-                c.core.velocity,
-                c.fall_distance,
-            );
-            c.core.velocity = self.finish_body_restitution(entity, c.core.position, response);
+            let entity = (id, c.kind.id());
+            let response = self
+                .common
+                .body_motion(&lp.common, &game_side!(lp; self))
+                .restitute(
+                    entity,
+                    sunrise_sim::motion::BodyMove {
+                        wanted: delta,
+                        moved,
+                        effect,
+                    },
+                    sunrise_sim::entity_rules::EntityRules::get_gravity(c),
+                    0.95_f32,
+                    velocity,
+                    c.fall_distance,
+                );
+            velocity = self.finish_body_restitution(lp, entity, position, response);
             self.common
-                .body_motion(&game_side!(self))
-                .apply_block_speed(c.core.position, &mut c.core.velocity);
+                .body_motion(&lp.common, &game_side!(lp; self))
+                .apply_block_speed(position, &mut velocity);
         }
-        // OldMinecartBehavior applies block effects here and at tick end.
-        // NewMinecartBehavior applies them after recording each track step.
+        self.set_cart_velocity(lp, key, velocity);
+        // OldMinecartBehavior applies block effects here and at tick end. NewMinecartBehavior applies them after recording each track step. A hurt that breaks the cart there ends the move.
         if !self.minecart_improvements() {
-            self.cart_block_effects(c);
+            return (
+                self.cart_block_effects(lp, key, c, position, sense),
+                vertical,
+            );
         }
-        true
+        (true, vertical)
+    }
+
+    /// Publish a cart's velocity into its base.
+    fn set_cart_velocity(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        velocity: Vec3,
+    ) {
+        if let Some((mut actor, _)) = self.edit_server(lp).turn_view(key) {
+            actor.set_velocity(velocity);
+        }
     }
 }
 

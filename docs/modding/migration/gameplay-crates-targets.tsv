@@ -2971,9 +2971,9 @@ sunrise_client::game::server_side::boats::Game::attack_boat	sunrise_gameplay::ga
 sunrise_client::game::server_side::boats::Game::boat_above_bubble_column	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_above_bubble_column	moved	body changed
 sunrise_client::game::server_side::boats::Game::boat_bubble_tick	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_bubble_tick	moved	body changed
 sunrise_client::game::server_side::boats::Game::boat_dismount_target	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_dismount_target	moved	body changed
-sunrise_client::game::server_side::boats::Game::boat_fire_passes	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_fire_passes	moved	body changed
-sunrise_client::game::server_side::boats::Game::boat_fire_tick	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_fire_tick	moved	body changed
-sunrise_client::game::server_side::boats::Game::boat_lava_tick	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_lava_tick	moved	body changed
+sunrise_client::game::server_side::boats::Game::boat_fire_passes	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_fire_passes	moved	body changed; signature changed in later builds that apply vehicle block effects step by step
+sunrise_client::game::server_side::boats::Game::boat_fire_tick	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_fire_tick	moved	body changed; signature changed in later builds that apply vehicle block effects step by step
+sunrise_client::game::server_side::boats::Game::boat_lava_tick	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_lava_tick	moved	body changed; removed in later builds that apply vehicle block effects step by step
 sunrise_client::game::server_side::boats::Game::boat_loot_pending	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_loot_pending	moved	
 sunrise_client::game::server_side::boats::Game::boat_player_dismount_target	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_player_dismount_target	moved	body changed
 sunrise_client::game::server_side::boats::Game::boat_powder_snow_cells	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::boat_powder_snow_cells	moved	body changed
@@ -3000,7 +3000,7 @@ sunrise_client::game::server_side::boats::Game::tick_boat_bubble_column	sunrise_
 sunrise_client::game::server_side::boats::Game::tick_boats	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::tick_boats	moved	
 sunrise_client::game::server_side::boats::Game::tick_boats_now	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::tick_boats_now	moved	body changed
 sunrise_client::game::server_side::boats::Game::unpack_boat_loot	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::unpack_boat_loot	moved	body changed
-sunrise_client::game::server_side::boats::Game::water_reaches	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::water_reaches	moved	body changed
+sunrise_client::game::server_side::boats::Game::water_reaches	sunrise_gameplay::game::server_side::boats::crate::game::ServerGame::water_reaches	moved	body changed; removed in later builds that apply vehicle block effects step by step
 sunrise_client::game::server_side::boats::below_world::Game::boat_below_world	sunrise_gameplay::game::server_side::boats::below_world::ServerGame::boat_below_world	moved	body changed
 sunrise_client::game::server_side::boats::below_world::Game::cart_in_world	sunrise_gameplay::game::server_side::boats::below_world::ServerGame::cart_in_world	moved	body changed
 sunrise_client::game::server_side::boats::below_world::below_world	sunrise_gameplay::game::server_side::boats::below_world::below_world	moved	
@@ -5077,7 +5077,7 @@ sunrise_client::game::server_side::lan::Game::lan_log_event	sunrise_gameplay::ga
 sunrise_client::game::server_side::lan::Game::lan_mark_synced	sunrise_gameplay::game::server_side::lan::crate::game::ServerGame::lan_mark_synced	moved	body changed
 sunrise_client::game::server_side::lan::Game::lan_note_joined	sunrise_gameplay::game::server_side::lan::crate::game::ServerGame::lan_note_joined	moved	body changed
 sunrise_client::game::server_side::lan::Game::lan_open	sunrise_gameplay::game::server_side::lan::crate::game::ServerGame::lan_open	moved	
-sunrise_client::game::server_side::lan::Game::lan_pair_joined	sunrise_gameplay::game::server_side::lan::crate::game::ServerGame::lan_pair_joined	moved	body changed
+sunrise_client::game::server_side::lan::Game::lan_pair_joined		removed	entities pair at their add point; target lan_add_joined
 sunrise_client::game::server_side::lan::Game::lan_player_chatted	sunrise_gameplay::game::server_side::lan::crate::game::ServerGame::lan_player_chatted	moved	body changed
 sunrise_client::game::server_side::lan::Game::lan_record_events	sunrise_gameplay::game::server_side::lan::crate::game::ServerGame::lan_record_events	moved	body changed
 sunrise_client::game::server_side::lan::Game::lan_status	sunrise_gameplay::game::server_side::lan::crate::game::ServerGame::lan_status	moved	body changed
@@ -5888,7 +5888,7 @@ sunrise_client::game::server_side::memory::chunk_send_census	sunrise_gameplay::g
 sunrise_client::game::server_side::memory::player_census	sunrise_gameplay::game::server_side::memory::player_census	moved	
 sunrise_client::game::server_side::memory::string_bytes	sunrise_gameplay::game::server_side::memory::string_bytes	moved	
 sunrise_client::game::server_side::minecart_moves::Game::cart_move_fall	sunrise_gameplay::game::server_side::minecart_moves::ServerGame::cart_move_fall	moved	body changed
-sunrise_client::game::server_side::minecart_moves_server::Game::move_cart	sunrise_gameplay::game::server_side::minecart_moves_server::ServerGame::move_cart	moved	body changed
+sunrise_client::game::server_side::minecart_moves_server::Game::move_cart	sunrise_gameplay::game::server_side::minecart_moves_server::ServerGame::move_cart	moved	body changed; signature changed in later builds that sense blocks before a pass's hurts (it takes the cart's slot as `sense`)
 sunrise_client::game::server_side::minecarts_ops_server::Game::cart_destroy_angers	sunrise_gameplay::game::server_side::minecarts_ops_server::ServerGame::cart_destroy_angers	moved	
 sunrise_client::game::server_side::minecarts_ops_server::Game::cart_drop	sunrise_gameplay::game::server_side::minecarts_ops_server::ServerGame::cart_drop	moved	body changed
 sunrise_client::game::server_side::minecarts_ops_server::Game::dismount_cart	sunrise_gameplay::game::server_side::minecarts_ops_server::ServerGame::dismount_cart	moved	body changed
@@ -5908,12 +5908,12 @@ sunrise_client::game::server_side::minecarts_server::CartIndex::usable	sunrise_g
 sunrise_client::game::server_side::minecarts_server::Game::activate_cart	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::activate_cart	moved	body changed
 sunrise_client::game::server_side::minecarts_server::Game::adjust_cart_to_rails	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::adjust_cart_to_rails	moved	
 sunrise_client::game::server_side::minecarts_server::Game::arrow_hits_cart	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::arrow_hits_cart	moved	body changed
-sunrise_client::game::server_side::minecarts_server::Game::cart_block_effects	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::cart_block_effects	moved	body changed
+sunrise_client::game::server_side::minecarts_server::Game::cart_block_effects	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::cart_block_effects	moved	body changed; signature changed in later builds that apply vehicle block effects step by step, and again in later builds that land its block hurts in its tick (it returns whether the cart is still in the level); it also takes the cart's slot as `sense`, in later builds that sense blocks before a pass's hurts
 sunrise_client::game::server_side::minecarts_server::Game::cart_inside_blocks	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::cart_inside_blocks	moved	body changed
-sunrise_client::game::server_side::minecarts_server::Game::cart_lava_tick	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::cart_lava_tick	moved	body changed
+sunrise_client::game::server_side::minecarts_server::Game::cart_lava_tick	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::cart_lava_tick	moved	body changed; removed in later builds that apply vehicle block effects step by step
 sunrise_client::game::server_side::minecarts_server::Game::cart_max_speed	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::cart_max_speed	moved	
 sunrise_client::game::server_side::minecarts_server::Game::close_cart_container	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::close_cart_container	moved	body changed
-sunrise_client::game::server_side::minecarts_server::Game::come_off_track	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::come_off_track	moved	
+sunrise_client::game::server_side::minecarts_server::Game::come_off_track	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::come_off_track	moved	signature changed in later builds that push and pick up in an experimental cart's move (it takes the cart's `slot` and `CartIndex`)
 sunrise_client::game::server_side::minecarts_server::Game::conductor	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::conductor	moved	body changed
 sunrise_client::game::server_side::minecarts_server::Game::finish_cart_step	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::finish_cart_step	moved	
 sunrise_client::game::server_side::minecarts_server::Game::interact_cart	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::interact_cart	moved	body changed
@@ -5921,9 +5921,9 @@ sunrise_client::game::server_side::minecarts_server::Game::is_descending	sunrise
 sunrise_client::game::server_side::minecarts_server::Game::max_speed	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::max_speed	moved	
 sunrise_client::game::server_side::minecarts_server::Game::max_speed_new	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::max_speed_new	moved	body changed
 sunrise_client::game::server_side::minecarts_server::Game::move_along_track	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::move_along_track	moved	
-sunrise_client::game::server_side::minecarts_server::Game::move_along_track_new	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::move_along_track_new	moved	
+sunrise_client::game::server_side::minecarts_server::Game::move_along_track_new	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::move_along_track_new	moved	signature changed in later builds that push and pick up in an experimental cart's move (it takes the cart's `slot` and `CartIndex`)
 sunrise_client::game::server_side::minecarts_server::Game::natural_slowdown	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::natural_slowdown	moved	
-sunrise_client::game::server_side::minecarts_server::Game::new_step_along_track	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::new_step_along_track	moved	
+sunrise_client::game::server_side::minecarts_server::Game::new_step_along_track	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::new_step_along_track	moved	signature changed in later builds that push and pick up in an experimental cart's move (it takes the cart's `slot` and `CartIndex`)
 sunrise_client::game::server_side::minecarts_server::Game::note_cart_pass	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::note_cart_pass	moved	body changed
 sunrise_client::game::server_side::minecarts_server::Game::open_cart_container	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::open_cart_container	moved	body changed
 sunrise_client::game::server_side::minecarts_server::Game::pickup_from_cart	sunrise_gameplay::game::server_side::minecarts_server::crate::game::ServerGame::pickup_from_cart	moved	body changed
@@ -8729,7 +8729,7 @@ sunrise_client::game::server_side::scoreboard::<GameEnv as Env>::select	sunrise_
 sunrise_client::game::server_side::scoreboard::<GameEnv as Env>::source	sunrise_gameplay::game::server_side::scoreboard::<GameEnv as Env>::source	moved	body changed
 sunrise_client::game::server_side::scoreboard::Game::advancements_match	sunrise_gameplay::game::server_side::scoreboard::crate::game::ServerGame::advancements_match	moved	body changed
 sunrise_client::game::server_side::scoreboard::Game::border_path	sunrise_gameplay::game::server_side::scoreboard::crate::game::ServerGame::border_path	moved	body changed
-sunrise_client::game::server_side::scoreboard::Game::cart_push_allowed	sunrise_gameplay::game::server_side::scoreboard::crate::game::ServerGame::cart_push_allowed	moved	
+sunrise_client::game::server_side::scoreboard::Game::cart_push_allowed	sunrise_gameplay::game::server_side::scoreboard::crate::game::ServerGame::cart_push_allowed	moved	signature changed in later builds that filter an experimental cart's pushes by team at any speed (it takes `new`)
 sunrise_client::game::server_side::scoreboard::Game::cmd_scoreboard	sunrise_gameplay::game::server_side::scoreboard::crate::game::ServerGame::cmd_scoreboard	moved	
 sunrise_client::game::server_side::scoreboard::Game::existing_holder_name	sunrise_gameplay::game::server_side::scoreboard::crate::game::ServerGame::existing_holder_name	moved	body changed
 sunrise_client::game::server_side::scoreboard::Game::holder_for	sunrise_gameplay::game::server_side::scoreboard::crate::game::ServerGame::holder_for	moved	

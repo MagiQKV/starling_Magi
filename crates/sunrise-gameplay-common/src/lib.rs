@@ -1,8 +1,20 @@
 //! Portable gameplay rules and data shared across both logical sides.
 #![forbid(unsafe_code)]
 
+#[cfg(all(test, not(feature = "alloc-count"), not(feature = "system-allocator")))]
+#[global_allocator]
+static TEST_ALLOCATOR: sunrise_threads::allocation_count::Allocator =
+    sunrise_threads::allocation_count::ALLOCATOR;
+
 #[cfg(test)]
 mod_platform::__install_engine_test_platform!();
+
+#[cfg(all(test, not(feature = "alloc-count"), not(feature = "system-allocator")))]
+#[test]
+fn test_allocator_observes_heap_allocations() {
+    let (_boxed, allocs) = sunrise_threads::allocation_count::measure(|| Box::new([0u8; 64]));
+    assert!(allocs > 0, "expected active test allocation counter");
+}
 
 pub mod brushing;
 pub mod cauldron_contents;
@@ -12,7 +24,6 @@ pub mod closest_space;
 pub mod command_blocks;
 pub mod container_openers;
 pub mod crash_save;
-pub mod entity_uuids;
 pub mod execution_role;
 pub mod game_master_blocks;
 pub mod game_modes;
@@ -22,19 +33,19 @@ pub mod hit;
 pub mod hoppers;
 pub mod interaction_shapes;
 pub mod inventory_tick;
-pub mod item_areas;
 pub mod lan;
 pub mod leash_knot;
 pub mod lectern;
 pub mod minecart_cells;
 pub mod minecart_seat;
-pub mod mob_index;
 pub mod mount_rules;
 pub mod painting_variants;
 pub mod particle_options;
 pub mod potent_sulfur;
 pub mod projectile_spawned_validation;
 pub mod projectile_world;
+#[cfg(any(test, feature = "test-support"))]
+pub mod proof;
 pub mod smithing_icons;
 pub mod stats;
 pub mod structure_blocks;

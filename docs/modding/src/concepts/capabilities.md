@@ -23,6 +23,7 @@ handler. A `Capability` wraps that handler and names its provider through `owner
 | --- | --- |
 | Offer storage by block entity type, including vanilla types | Register with `block_entity_capability`. |
 | Offer storage by block type, with or without a block entity | Register with `block_capability`. |
+| Answer an entity capability for every living entity, or every entity | Register with `entity_capability` and `LIVING_ENTITY_FAMILY`, or with `entity_capability_all`. |
 | Get a handler at a position and face | Use `level.capability(host, &ITEMS, pos, side)`; a `None` side is unsided, not all faces. |
 | Check for an offer without constructing a handler | Use the read-only `LevelHost::has_item_capability`, or `LevelHost::has_energy_capability` for `ENERGY`. |
 | Check whether a type is already covered | Use the registrar's coverage queries for a block, entity or item type. |
@@ -102,8 +103,8 @@ returned from its closure is wrapped in the outer transaction's `Aborted` varian
   them. If you open a nested transaction, forward the new context inside it, not its parent's.
 - Partial acceptance is not an overanswer. The helper attempts to extract exactly the accepted
   amount. If the source cannot supply it exactly, the step rolls back.
-- The separate `move_energy` helper keeps its source-first order: partial acceptance rolls
-  back its attempt and retries at the smaller amount.
+- The separate `move_energy` helper accepts `EnergyEndpoint` (`&Capability<dyn EnergyHandler>`
+  or a journaled `&dyn EnergyHandler`) in source-first order; see [Block energy](capabilities/block-energy.md).
 
 ### Hopper and dropper attempts
 

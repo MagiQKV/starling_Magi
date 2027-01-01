@@ -9,7 +9,7 @@ fn the_20th_tick_is_the_last_that_can_be_ruled_on() {
     // Held at tick 10 as the first: tick 29 is the 20th.
     hub.ticks = 29;
     hub.resolve_move(conn, true);
-    assert_eq!(hub.guests[0].position, [0.5, 64.0, 0.0], "ruled on in time");
+    assert_eq!(hub.position(), [0.5, 64.0, 0.0], "ruled on in time");
     assert!(hub.guests[0].awaiting_teleport.is_none());
 }
 
@@ -22,7 +22,7 @@ fn the_21st_tick_finds_a_ruling_too_late_and_drops_the_report_with_the_correctio
     hub.resolve_move(conn, true);
     let g = &hub.guests[0];
     assert_eq!(
-        g.position,
+        hub.position(),
         [0.0, 64.0, 0.0],
         "never committed, though the mods said yes"
     );
@@ -46,12 +46,12 @@ fn a_report_nobody_rules_on_holds_its_inbox_to_the_20th_tick_and_is_dropped_at_t
     drain(&mut hub);
     let g = &hub.guests[0];
     assert!(g.pending_move.is_none());
-    assert_eq!(g.position, [0.0, 64.0, 0.0], "never committed");
+    assert_eq!(hub.position(), [0.0, 64.0, 0.0], "never committed");
     assert!(g.awaiting_teleport.is_some(), "the client was corrected");
     assert!(g.inbox.is_empty(), "the inbox was released");
     hub.resolve_move(conn, true);
     assert_eq!(
-        hub.guests[0].position,
+        hub.position(),
         [0.0, 64.0, 0.0],
         "a late ruling finds nothing"
     );
@@ -62,15 +62,12 @@ fn a_teleport_or_a_level_change_drops_a_pending_report_without_a_correction() {
     let mut hub = standing(true, vec![at(0.5)]);
     let conn = hub.guests[0].conn;
     drain(&mut hub);
-    hub.teleport_command(0, [10.5, 70.0, 10.5], [false; 3]);
+    hub.hub
+        .teleport_command(0, [10.5, 70.0, 10.5], [false; 3], &mut hub.slab);
     assert!(hub.guests[0].pending_move.is_none());
     let counter = hub.guests[0].teleport_counter;
     hub.resolve_move(conn, true);
-    assert_eq!(
-        hub.guests[0].position,
-        [10.5, 70.0, 10.5],
-        "the teleport stands"
-    );
+    assert_eq!(hub.position(), [10.5, 70.0, 10.5], "the teleport stands");
     assert_eq!(
         hub.guests[0].teleport_counter, counter,
         "no second correction"
@@ -84,7 +81,7 @@ fn a_teleport_or_a_level_change_drops_a_pending_report_without_a_correction() {
     hub.resolve_move(conn, true);
     let g = &hub.guests[0];
     assert_eq!(
-        g.position,
+        hub.position(),
         [0.0, 64.0, 0.0],
         "not committed into another level"
     );
@@ -96,7 +93,7 @@ fn a_player_who_left_has_nothing_pending_and_a_late_ruling_is_ignored() {
     let mut hub = standing(true, vec![at(0.5)]);
     let conn = hub.guests[0].conn;
     drain(&mut hub);
-    let gone = hub.remove_guest(0, "gone");
+    let gone = hub.hub.remove_guest(0, "gone", &mut hub.slab);
     assert!(gone.pending_move.is_some(), "it leaves with the guest");
     hub.resolve_move(conn, true);
     hub.resolve_move(conn, false);

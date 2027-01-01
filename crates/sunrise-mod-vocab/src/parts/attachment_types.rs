@@ -1001,7 +1001,7 @@ mod tests {
     fn i32_codec() -> AttachmentCodec<i32> {
         AttachmentCodec {
             encode: |n, _| Ok(Some([("v".into(), Tag::Int(*n))].into())),
-            decode: |tag, _| match tag.get(&"v".into()) {
+            decode: |tag, _| match tag.get_str("v") {
                 Some(Tag::Int(n)) => Ok(*n),
                 _ => Err(AttachmentError::Decode),
             },
@@ -1011,7 +1011,7 @@ mod tests {
     fn i32_sync_codec() -> AttachmentSyncCodec<i32> {
         AttachmentSyncCodec {
             encode: |n, _, _| Ok(Some([("v".into(), Tag::Int(*n))].into())),
-            decode: |tag, _| match tag.get(&"v".into()) {
+            decode: |tag, _| match tag.get_str("v") {
                 Some(Tag::Int(n)) => Ok(*n),
                 _ => Err(AttachmentError::Decode),
             },
@@ -1167,7 +1167,7 @@ mod tests {
     fn active_descriptor_projects_unread_saved_dual_codec_for_tracking_and_resync() {
         let disk_codec = AttachmentCodec {
             encode: |n: &i32, _| Ok(Some([("disk".into(), Tag::Int(*n))].into())),
-            decode: |tag: &Compound, _| match tag.get(&"disk".into()) {
+            decode: |tag: &Compound, _| match tag.get_str("disk") {
                 Some(Tag::Int(n)) => Ok(*n),
                 _ => Err(AttachmentError::Decode),
             },
@@ -1182,7 +1182,7 @@ mod tests {
                     .into(),
                 ))
             },
-            decode: |tag: &Compound, _| match tag.get(&"net".into()) {
+            decode: |tag: &Compound, _| match tag.get_str("net") {
                 Some(Tag::Int(n)) => Ok(*n - 100),
                 _ => Err(AttachmentError::Decode),
             },
@@ -1202,10 +1202,10 @@ mod tests {
         key_v1.set_in(&mut level, Holder::Level, 7).unwrap();
 
         let mut saved = level.0.try_to_nbt(RawCodecContext::empty()).unwrap();
-        let Some(Tag::Compound(names)) = saved.get(&"mod_a".into()) else {
+        let Some(Tag::Compound(names)) = saved.get_str("mod_a") else {
             panic!("saved namespace missing");
         };
-        let Some(Tag::Compound(envelope)) = names.get(&"dual".into()) else {
+        let Some(Tag::Compound(envelope)) = names.get_str("dual") else {
             panic!("saved entry missing");
         };
         assert!(!envelope.contains_key(&"sync".into()));

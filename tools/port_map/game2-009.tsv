@@ -78,7 +78,7 @@ ResolvableProfile.Static.name	skip:other		no callers in the vanilla source
 ResolvableProfile.Static.equals	skip:java		value equality
 ResolvableProfile.Static.hashCode	skip:java		hash for collections
 Tool.Rule.minesAndDrops	port	crates/sunrise-items/src/items.rs::Items::load_with	rule read from the item JSON: speed and correct_for_drops set to true
-TooltipDisplay.withHidden	port	crates/sunrise-gameplay/src/game/administration/commands/items_server.rs::Game::apply_item_modifier	both `/item modify toggle_tooltips` and the loot table's `minecraft:toggle_tooltips` (`loot.rs::Context::run`) keep the component's hidden ids; the raid banner's hidden pattern is read in `item_tooltip` shows()
+TooltipDisplay.withHidden	port	crates/sunrise-gameplay/src/game/administration/commands/items_server.rs::modify_stack	both `/item modify toggle_tooltips` and the loot table's `minecraft:toggle_tooltips` (`loot/functions/display.rs::apply`) keep the component's hidden ids; the raid banner's hidden pattern is read in `item_tooltip` shows()
 WrittenBookContent.craftCopy	port	crates/sunrise-sim/src/crafting.rs::Special::assemble	book copy: generation plus one, pages kept
 WrittenBookContent.resolveForItem	port	crates/sunrise-gameplay/src/game/interface/books_server.rs::Game::resolve_held_book	the book in the acting hand resolves when `use_book` opens it, as `ServerPlayer.openItemGui` does before the book screen reads it
 WrittenBookContent.resolve	port	crates/sunrise-items/src/item_data.rs::WrittenBook::resolve	every page's selectors and scores become their text (`extra` and `with` recurse), and the book is marked resolved

@@ -132,7 +132,10 @@ pub fn fetch(account: &Account, secrets: &Secrets, root: &Path) -> Result<Cache,
             let value = response(
                 crate::ha_launcher::account::request_to(
                     "GET",
-                    &format!("https://skinsystem.ely.by/textures/{}", account.name),
+                    &format!(
+                        "https://skinsystem.ely.by/textures/{}",
+                        starling_account::ely::path_segment(&account.name)
+                    ),
                 )
                 .call(),
             )?;

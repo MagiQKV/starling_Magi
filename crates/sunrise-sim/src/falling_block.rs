@@ -3,8 +3,9 @@
 use crate::health::DamageLevel;
 use crate::motion::BubbleColumn;
 use crate::{
-    mobs::{Damage as MobDamage, DamageKind, Mob},
+    mobs::{Damage as MobDamage, DamageKind, Mob, MobSyncedWork},
     save::{float, number, put},
+    store::base::EntityBase,
 };
 use sunrise_core::{
     geometry::{Aabb, Axis, Direction, Vec3, sweep_intersected_blocks},
@@ -242,7 +243,7 @@ fn inside_blocks(
     original: Option<Vec3>,
     mut visit: impl FnMut(BlockPos, bool, Vec3, Vec3) -> bool,
 ) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::fast_hash::FxHashSet::default(); // LOOKUP
     // checkInsideBlocks(from, to, ..): the iterations used plus one.
     let mut check = |from: Vec3, to: Vec3, max: i32| {
         let d = f64::from(1.0e-5_f32);
@@ -272,7 +273,7 @@ fn inside_blocks(
     match original {
         Some(original) if delta.length_squared() > 0.0 => {
             let mut at = from;
-            for axis in Axis::step_order(original) {
+            for axis in original.step_order() {
                 let step = delta.component(axis);
                 if step != 0.0 {
                     let positive = match axis {
@@ -294,7 +295,7 @@ fn inside_blocks(
 }
 pub fn hurt_mobs<'a>(
     level: &mut DamageLevel<'_>,
-    mobs: impl IntoIterator<Item = &'a mut Mob>,
+    mobs: impl IntoIterator<Item = (&'a mut Mob, &'a mut EntityBase, &'a mut MobSyncedWork)>,
     position: Vec3,
     amount: f32,
 ) {
@@ -303,7 +304,7 @@ pub fn hurt_mobs<'a>(
 
 pub fn hurt_mobs_with_kind<'a>(
     level: &mut DamageLevel<'_>,
-    mobs: impl IntoIterator<Item = &'a mut Mob>,
+    mobs: impl IntoIterator<Item = (&'a mut Mob, &'a mut EntityBase, &'a mut MobSyncedWork)>,
     position: Vec3,
     amount: f32,
     kind: DamageKind,
@@ -320,11 +321,11 @@ pub fn hurt_mobs_with_kind<'a>(
         direct_on_fire: false,
         attacker_species: None,
     };
-    for mob in mobs
+    for (mob, base, synced) in mobs
         .into_iter()
-        .filter(|m| m.alive() && bounds.intersects(m.bounds()))
+        .filter(|(m, base, synced)| synced.alive() && bounds.intersects(m.bounds(base)))
     {
-        mob.damage(level, amount, source);
+        mob.damage(base, synced, level, amount, source);
     }
 }
 
@@ -526,32 +527,34 @@ mod tests {
     fn impact_hurts_only_living_intersecting_noninvulnerable_mobs() {
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
-        use crate::mobs::{Mob, MobTypes};
+        use crate::mobs::{MobTypes, TestMob};
+        use crate::store::base::BaseFlags;
         use std::{path::Path, sync::Arc};
         let root = std::env::var_os("SUNRISE_TEST_RESOURCES").expect("SUNRISE_TEST_RESOURCES");
         let types = MobTypes::load(Path::new(&root)).unwrap();
         let cow = Arc::new(types.types["minecraft:cow"].clone());
-        let mut mobs = vec![
-            Mob::new(1, cow.clone(), Vec3::ZERO, 0.0),
-            Mob::new(2, cow.clone(), Vec3::new(3.0, 0.0, 0.0), 0.0),
-            Mob::new(3, cow.clone(), Vec3::ZERO, 0.0),
-            Mob::new(4, cow, Vec3::ZERO, 0.0),
+        let mut mobs = [
+            TestMob::new(1, cow.clone(), Vec3::ZERO, 0.0),
+            TestMob::new(2, cow.clone(), Vec3::new(3.0, 0.0, 0.0), 0.0),
+            TestMob::new(3, cow.clone(), Vec3::ZERO, 0.0),
+            TestMob::new(4, cow, Vec3::ZERO, 0.0),
         ];
-        mobs[2].invulnerable_flag = true;
+        mobs[2].base.flags.set(BaseFlags::INVULNERABLE, true);
         mobs[3].extra.set_slot_id(
             sunrise_items::equipment::HEAD,
             Some("minecraft:carved_pumpkin".into()),
         );
-        let initial = mobs.iter().map(|m| m.health).collect::<Vec<_>>();
+        let initial = mobs.iter().map(|m| m.synced.health()).collect::<Vec<_>>();
         hurt_mobs(
             level,
-            &mut mobs,
+            mobs.iter_mut()
+                .map(|t| (&mut t.mob, &mut t.base, &mut t.synced)),
             Vec3::ZERO,
             Damage::anvil().impact(5.0).unwrap().amount,
         );
-        assert_eq!(mobs[0].health, initial[0] - 8.0);
-        assert_eq!(mobs[1].health, initial[1]);
-        assert_eq!(mobs[2].health, initial[2]);
-        assert_eq!(mobs[3].health, initial[3] - 6.0);
+        assert_eq!(mobs[0].synced.health(), initial[0] - 8.0);
+        assert_eq!(mobs[1].synced.health(), initial[1]);
+        assert_eq!(mobs[2].synced.health(), initial[2]);
+        assert_eq!(mobs[3].synced.health(), initial[3] - 6.0);
     }
 }

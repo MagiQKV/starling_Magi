@@ -5,7 +5,8 @@
 #![allow(dead_code, unused_imports)]
 
 use mod_api::{
-    BlockFace, ClipBlock, ClipFluid, ClipHit, ClipOutcome, CollisionContext, Host, LevelRef,
+    BlockEntityRef, BlockFace, ClipBlock, ClipFluid, ClipHit, ClipOutcome, CollisionContext,
+    EntityId, EntityRef, Host, Incarnation, LevelRef, PlayerRef,
 };
 
 /// `level-clip-collision-context`: `level.clip(host, from, to, blocks, fluids)` as it was, an
@@ -72,5 +73,54 @@ fn miss(from: [f64; 3], to: [f64; 3]) -> ClipHit {
         location: to,
         inside: false,
         world_border: false,
+    }
+}
+
+/// `player-record-and-body-handles`: `player.entity()` as it was, the entity of the player's body.
+/// The body is asked of the host now, and a player can have none (dead and not back yet): the
+/// answer is then a handle that names no entity, which every read and write refuses, as the old
+/// handle of a body that was gone did.
+pub trait EntityBefore {
+    fn entity_before(self, host: &dyn Host) -> EntityRef;
+}
+
+impl EntityBefore for PlayerRef {
+    fn entity_before(self, host: &dyn Host) -> EntityRef {
+        const NOBODY: EntityId = match EntityId::new(u32::MAX) {
+            Some(id) => id,
+            None => unreachable!(),
+        };
+        const NEVER: Incarnation = match Incarnation::new(u64::MAX) {
+            Some(incarnation) => incarnation,
+            None => unreachable!(),
+        };
+        self.body(host).map_or_else(
+            || EntityRef::new(self.epoch(), NOBODY, NEVER),
+            |body| body.entity(),
+        )
+    }
+}
+
+/// `in-place-and-in-transaction-refusals-removed`: `level.in_place(host)` as it was, whether the
+/// level is the one the server ticks now (`Host::dimension`, "the level in place").
+pub trait InPlaceBefore {
+    fn in_place_before(&self, host: &dyn Host) -> bool;
+}
+
+impl InPlaceBefore for LevelRef {
+    fn in_place_before(&self, host: &dyn Host) -> bool {
+        host.level(host.dimension()) == Some(*self)
+    }
+}
+
+/// `BlockEntityRef::level` with the host it took: None once the block entity is gone (the change's
+/// record: `position(host)` says whether it is there).
+pub trait LevelBefore {
+    fn level_before(self, host: &dyn Host) -> Option<LevelRef>;
+}
+
+impl LevelBefore for BlockEntityRef {
+    fn level_before(self, host: &dyn Host) -> Option<LevelRef> {
+        self.position(host).map(|_| self.level())
     }
 }

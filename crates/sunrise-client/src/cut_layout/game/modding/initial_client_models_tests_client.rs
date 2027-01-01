@@ -8,7 +8,8 @@ use {sunrise_gameplay_common::game::Options, sunrise_gameplay_common::game::Prog
 #[ignore = "daily"]
 fn a_client_start_joins_the_world_rest_worker_before_it_resolves_the_renderers() {
     with_loading_client(|game| {
-        game.publish_initial_client_models(vec![
+        game.with_here(|game, lp| {
+        game.publish_initial_client_models(lp, vec![
             sunrise_client_gameplay::game::client_side::client_reload::PreparedClientReload::Vanilla(()),
         ])
         .unwrap();
@@ -18,6 +19,7 @@ fn a_client_start_joins_the_world_rest_worker_before_it_resolves_the_renderers()
             game.res.mob_types().contains_key("minecraft:zombie"),
             "the renderer table resolved against the loaded mob types"
         );
+    });
     });
 }
 

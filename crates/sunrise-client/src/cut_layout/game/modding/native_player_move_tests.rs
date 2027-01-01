@@ -28,6 +28,22 @@ impl Hooks for Wall {
     }
 }
 
+fn body_of<'a>(
+    game: &'a sunrise_gameplay::game::ServerGame<'_>,
+    conn: u32,
+) -> sunrise_sim::lan::BodyPartsRef<'a> {
+    let key = game
+        .server
+        .lan
+        .as_ref()
+        .unwrap()
+        .hub
+        .guest(conn)
+        .unwrap()
+        .player;
+    game.server.players.get(key).unwrap().body_view()
+}
+
 fn hold(game: &mut sunrise_gameplay::game::ServerGame<'_>, conn: u32, to: [f64; 3], yaw: f32) {
     let hub = &mut game.server.lan.as_mut().unwrap().hub;
     let i = hub.guests.iter().position(|g| g.conn == conn).unwrap();
@@ -65,36 +81,40 @@ fn a_veto_corrects_the_player_and_a_pass_commits_the_report() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_guests(|game| {
-            // A report inside the wall: heard with the exact values, then committed.
-            hold(game, 13, [5.0, 64.0, 5.0], 40.0);
-            game.lan_player_move(13);
-            assert_eq!(
-                std::mem::take(&mut *heard.lock().unwrap()),
-                [(
-                    13,
-                    [3.0, 64.0, 5.0],
-                    [0.0, 0.0],
-                    [5.0, 64.0, 5.0],
-                    [40.0, 0.0]
-                )]
-            );
-            let g = game.server.lan.as_ref().unwrap().hub.guest(13).unwrap();
-            assert_eq!((g.position, g.yaw), ([5.0, 64.0, 5.0], 40.0));
-            assert!(g.pending_move.is_none());
-            // A report past it: vetoed, the player stays and the client is corrected.
-            hold(game, 13, [20.0, 64.0, 5.0], 90.0);
-            game.lan_player_move(13);
-            assert_eq!(heard.lock().unwrap().len(), 1);
-            let g = game.server.lan.as_ref().unwrap().hub.guest(13).unwrap();
-            assert_eq!((g.position, g.yaw), ([5.0, 64.0, 5.0], 40.0));
-            assert!(
-                g.awaiting_teleport.is_some(),
-                "corrected through the teleport"
-            );
-            // Nothing pending any more: the mods are not asked again.
-            heard.lock().unwrap().clear();
-            game.lan_player_move(13);
-            assert!(heard.lock().unwrap().is_empty());
+            game.with_turn(|game, lp| {
+                // A report inside the wall: heard with the exact values, then committed.
+                hold(game, 13, [5.0, 64.0, 5.0], 40.0);
+                game.lan_player_move(lp, 13);
+                assert_eq!(
+                    std::mem::take(&mut *heard.lock().unwrap()),
+                    [(
+                        13,
+                        [3.0, 64.0, 5.0],
+                        [0.0, 0.0],
+                        [5.0, 64.0, 5.0],
+                        [40.0, 0.0]
+                    )]
+                );
+                let g = game.server.lan.as_ref().unwrap().hub.guest(13).unwrap();
+                let body = body_of(game, 13);
+                assert_eq!((body.body.position(), body.yaw), ([5.0, 64.0, 5.0], 40.0));
+                assert!(g.pending_move.is_none());
+                // A report past it: vetoed, the player stays and the client is corrected.
+                hold(game, 13, [20.0, 64.0, 5.0], 90.0);
+                game.lan_player_move(lp, 13);
+                assert_eq!(heard.lock().unwrap().len(), 1);
+                let g = game.server.lan.as_ref().unwrap().hub.guest(13).unwrap();
+                let body = body_of(game, 13);
+                assert_eq!((body.body.position(), body.yaw), ([5.0, 64.0, 5.0], 40.0));
+                assert!(
+                    g.awaiting_teleport.is_some(),
+                    "corrected through the teleport"
+                );
+                // Nothing pending any more: the mods are not asked again.
+                heard.lock().unwrap().clear();
+                game.lan_player_move(lp, 13);
+                assert!(heard.lock().unwrap().is_empty());
+            });
         });
     });
 }
@@ -121,14 +141,25 @@ impl Hooks for Ruling {
 fn two_turns_waiting(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
     use sunrise_protocol::packets::play::{self, Serverbound as S};
     use sunrise_sim::lan::guest::InboxItem;
+    let key = game
+        .server
+        .lan
+        .as_ref()
+        .unwrap()
+        .hub
+        .guest(13)
+        .unwrap()
+        .player;
+    let body = game.server.players.get_mut(key).unwrap().body_parts();
+    let position = body.body.view().position();
+    (*body.yaw, *body.pitch) = (0.0, 0.0);
     let hub = &mut game.server.lan.as_mut().unwrap().hub;
     hub.ticks = 10;
     hub.update_guest(13, |g| {
         g.load_timeout = 0;
-        g.first_good = g.position;
-        (g.yaw, g.pitch) = (0.0, 0.0);
+        g.first_good = position;
         g.level_entered = 0;
-        g.last_reported = (g.position, [0.0, 0.0]);
+        g.last_reported = (position, [0.0, 0.0]);
         for yaw in [10.0, 20.0] {
             let turn = S::MovePlayerRot(play::MovePlayerRot {
                 yaw,
@@ -142,16 +173,19 @@ fn two_turns_waiting(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
 
 /// One server tick of the real game: the poll, the guests' packets, and the events the hub tells
 /// the game, with the mods' ruling in them.
-fn game_tick(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
-    game.server.level_pass.packets_drained = false;
-    game.tick_lan_packets();
+fn game_tick(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
+    game.tick_lan_ingress(lp);
 }
 
 /// The accepted look of guest 13, its inbox length, and whether a correction waits for it.
 fn state(game: &sunrise_gameplay::game::ServerGame<'_>) -> ([f32; 2], usize, bool) {
     let g = game.server.lan.as_ref().unwrap().hub.guest(13).unwrap();
+    let body = body_of(game, 13);
     (
-        [g.yaw, g.pitch],
+        [body.yaw, body.pitch],
         g.inbox.len(),
         g.awaiting_teleport.is_some(),
     )
@@ -170,17 +204,19 @@ fn two_reports_in_one_tick_are_heard_in_order_each_from_the_one_before_when_both
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_guests(|game| {
-            two_turns_waiting(game);
-            game_tick(game);
-            assert_eq!(
-                std::mem::take(&mut *heard.lock().unwrap()),
-                [
-                    (13, AT, [0.0, 0.0], AT, [10.0, 0.0]),
-                    (13, AT, [10.0, 0.0], AT, [20.0, 0.0])
-                ],
-                "both in the one tick, the second from the first's destination"
-            );
-            assert_eq!(state(game), ([20.0, 0.0], 0, false));
+            game.with_turn(|game, lp| {
+                two_turns_waiting(game);
+                game_tick(game, lp);
+                assert_eq!(
+                    std::mem::take(&mut *heard.lock().unwrap()),
+                    [
+                        (13, AT, [0.0, 0.0], AT, [10.0, 0.0]),
+                        (13, AT, [10.0, 0.0], AT, [20.0, 0.0])
+                    ],
+                    "both in the one tick, the second from the first's destination"
+                );
+                assert_eq!(state(game), ([20.0, 0.0], 0, false));
+            });
         });
     });
 }
@@ -196,8 +232,9 @@ fn a_veto_of_the_first_of_two_reports_in_one_tick_corrects_and_the_second_is_not
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_guests(|game| {
+            game.with_turn(|game, lp| {
             two_turns_waiting(game);
-            game_tick(game);
+            game_tick(game, lp);
             assert_eq!(
                 std::mem::take(&mut *heard.lock().unwrap()),
                 [(13, AT, [0.0, 0.0], AT, [10.0, 0.0])],
@@ -209,6 +246,7 @@ fn a_veto_of_the_first_of_two_reports_in_one_tick_corrects_and_the_second_is_not
                 "the second turn applies with the inbox drained and the correction still unconfirmed"
             );
         });
+        });
     });
 }
 
@@ -216,10 +254,12 @@ fn a_veto_of_the_first_of_two_reports_in_one_tick_corrects_and_the_second_is_not
 #[ignore = "daily"]
 fn two_reports_in_one_tick_with_no_listener_are_committed_in_the_one_pass() {
     with_guests(|game| {
-        two_turns_waiting(game);
-        game_tick(game);
-        assert_eq!(state(game), ([20.0, 0.0], 0, false));
-        let g = game.server.lan.as_ref().unwrap().hub.guest(13).unwrap();
-        assert!(g.pending_move.is_none(), "nothing was held");
+        game.with_turn(|game, lp| {
+            two_turns_waiting(game);
+            game_tick(game, lp);
+            assert_eq!(state(game), ([20.0, 0.0], 0, false));
+            let g = game.server.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(g.pending_move.is_none(), "nothing was held");
+        });
     });
 }

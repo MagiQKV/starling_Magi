@@ -9,6 +9,7 @@ use sunrise_gameplay_common::game::api_values::TryIntoApi;
 #[ignore = "daily"]
 fn a_hover_name_is_a_component_each_viewer_renders_in_their_language() {
     with_game(|game| {
+        game.with_turn(|game, lp| {
         let named: ItemStack = sunrise_items::item_data::parse_stack(
             r#"{id:"minecraft:diamond_pickaxe",count:1,components:{"minecraft:custom_name":"Hammer"}}"#,
         )
@@ -20,9 +21,9 @@ fn a_hover_name_is_a_component_each_viewer_renders_in_their_language() {
             .try_into_api()
             .unwrap();
 
-        let name = ItemsHost::hover_name(&*game, &named).unwrap();
+        let name = ItemsHost::hover_name(&sunrise_gameplay::game::server_side::ServerAtRef { g: &*game, lp: &*lp }, &named).unwrap();
         assert!(matches!(&name.content, TextContent::Literal(text) if text == "Hammer"));
-        let stone = ItemsHost::hover_name(&*game, &plain).unwrap();
+        let stone = ItemsHost::hover_name(&sunrise_gameplay::game::server_side::ServerAtRef { g: &*game, lp: &*lp }, &plain).unwrap();
         assert!(
             matches!(&stone.content, TextContent::Translatable { key, .. } if key == "block.minecraft.stone"),
             "{:?}",
@@ -35,8 +36,9 @@ fn a_hover_name_is_a_component_each_viewer_renders_in_their_language() {
             [("block.minecraft.stone".to_owned(), "Piedra".to_owned())],
         );
         scoped(spanish, || {
-            assert_eq!(TextHost::text_string(&*game, &stone), "Piedra");
-            assert_eq!(TextHost::text_string(&*game, &name), "Hammer");
+            assert_eq!(TextHost::text_string(&sunrise_gameplay::game::server_side::ServerAtRef { g: &*game, lp: &*lp }, &stone), "Piedra");
+            assert_eq!(TextHost::text_string(&sunrise_gameplay::game::server_side::ServerAtRef { g: &*game, lp: &*lp }, &name), "Hammer");
         });
+    });
     });
 }

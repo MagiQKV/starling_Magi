@@ -1,0 +1,15 @@
+# The daily tests of sunrise-client: each is #[ignore = "daily"] in its source and runs once a day in the daily run,
+# where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted; tools/ci/move_to_daily.py writes them.
+sunrise-client cut_layout::game::creatures::loaded_arrow_shot_tests::rocket_posts_only_on_its_first_tick lib daily resources
+sunrise-client cut_layout::game::falling_tick_tests::a_falling_block_gone_before_its_tick_is_skipped lib daily resources
+sunrise-client cut_layout::game::frog_variant_meta_tests::a_pack_frog_variant_reaches_the_client_by_network_id lib daily resources
+sunrise-client cut_layout::game::minecarts::tests::cart_index_finds_what_a_scan_finds lib daily resources
+sunrise-client cut_layout::game::server_side::commands::world_cmds::registered_damage_tests::projectile_and_command_targets_classify_actual_direct_entity_families lib daily resources
+sunrise-client cut_layout::game::server_side::entity_server::restore_tests::two_boats_keep_both_owners_bound_and_old_batches_immutable lib daily resources
+sunrise-client cut_layout::game::server_side::lan_vehicles::controller_tests::a_guests_horse_is_pricked_by_a_bush_on_an_accepted_move lib daily resources
+sunrise-client cut_layout::game::server_side::native_entities::tests::joins_follow_admission_order_and_canceled_entities_never_leave lib daily resources
+sunrise-client cut_layout::game::server_side::passengers::nested_vehicle_discard_tests::review_cycle_through_a_mounted_rider_is_refused lib daily resources
+sunrise-client cut_layout::game::server_side::passengers::rider_walk_tests::dying_riding_edges_survive_the_entity_walk lib daily resources
+sunrise-client cut_layout::game::server_side::potent_sulfur::pass_tests::nausea_listener_moving_a_mob_reaches_the_next_geyser lib daily resources
+sunrise-client cut_layout::game::server_side::spill::ominous_banner_tests::ominous_banner_survives_placement_save_and_drop lib daily resources
+sunrise-client cut_layout::game::server_side::sulfur_cubes::off_level_tests::power_primes_an_adopted_explosive_sulfur_cube lib daily resources

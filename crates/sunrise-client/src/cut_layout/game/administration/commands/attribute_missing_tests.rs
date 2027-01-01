@@ -12,15 +12,20 @@ pub(crate) fn game<'a>(
     resources: &'a mut Option<std::sync::Arc<sunrise_gameplay_common::game::Resources>>,
 ) -> sunrise_gameplay::game::game_tests::tests::TestServerGame<'a> {
     let mut fixture = sunrise_gameplay::game::game_tests::tests::server_game(resources);
-    let game = fixture.game_mut();
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 100.0, 0.5)));
-    game.reset_entity_residency();
-    sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(game, 1, 1);
+    fixture.game_mut().with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+        lp.common
+            .pl
+            .player
+            .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 100.0, 0.5)));
+        sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(game, lp, 1, 1);
+    });
     fixture
 }
 
@@ -39,44 +44,53 @@ fn modifier_add_on_an_attribute_the_player_lacks_is_the_no_attribute_error() {
     let mut resources = None;
     let mut fixture = game(&mut resources);
     let game = fixture.game_mut();
-    let (ok, said) = run(
-        game,
-        "attribute @s minecraft:follow_range modifier add test:a 1 add_value",
-    );
-    assert!(!ok, "vanilla throws ERROR_NO_SUCH_ATTRIBUTE: {said:?}");
-    // `commands.attribute.failed.no_attribute`, naming `getAttributeDescription`.
-    let said = only(&said);
-    assert!(said.contains("has no attribute"), "{said:?}");
-    assert!(said.contains("Mob Follow Range"), "{said:?}");
-    // The failed add stored nothing: the supplier still has no instance.
-    let key = game
-        .player
-        .as_mut()
-        .unwrap()
-        .attributes
-        .key("minecraft:follow_range")
-        .expect("registered attribute");
-    assert!(
-        game.player
+    game.with_turn(|game, lp| {
+        let (ok, said) = run(
+            game,
+            lp,
+            "attribute @s minecraft:follow_range modifier add test:a 1 add_value",
+        );
+        assert!(!ok, "vanilla throws ERROR_NO_SUCH_ATTRIBUTE: {said:?}");
+        // `commands.attribute.failed.no_attribute`, naming `getAttributeDescription`.
+        let said = only(&said);
+        assert!(said.contains("has no attribute"), "{said:?}");
+        assert!(said.contains("Mob Follow Range"), "{said:?}");
+        // The failed add stored nothing: the supplier still has no instance.
+        let key = lp
+            .common
+            .pl
+            .player
             .as_mut()
             .unwrap()
             .attributes
-            .get_instance(Some(key))
-            .unwrap()
-            .is_none()
-    );
-    // The same modifier on an attribute the player does have is added and read.
-    let (ok, said) = run(
-        game,
-        "attribute @s minecraft:movement_speed modifier add test:a 1 add_value",
-    );
-    assert!(ok, "{said:?}");
-    let (ok, said) = run(
-        game,
-        "attribute @s minecraft:movement_speed modifier value get test:a",
-    );
-    assert!(ok, "{said:?}");
-    assert!(only(&said).contains("1.0"), "{said:?}");
+            .key("minecraft:follow_range")
+            .expect("registered attribute");
+        assert!(
+            lp.common
+                .pl
+                .player
+                .as_mut()
+                .unwrap()
+                .attributes
+                .get_instance(Some(key))
+                .unwrap()
+                .is_none()
+        );
+        // The same modifier on an attribute the player does have is added and read.
+        let (ok, said) = run(
+            game,
+            lp,
+            "attribute @s minecraft:movement_speed modifier add test:a 1 add_value",
+        );
+        assert!(ok, "{said:?}");
+        let (ok, said) = run(
+            game,
+            lp,
+            "attribute @s minecraft:movement_speed modifier value get test:a",
+        );
+        assert!(ok, "{said:?}");
+        assert!(only(&said).contains("1.0"), "{said:?}");
+    });
 }
 
 #[test]
@@ -85,21 +99,25 @@ fn modifier_remove_on_an_attribute_the_player_lacks_is_the_no_attribute_error() 
     let mut resources = None;
     let mut fixture = game(&mut resources);
     let game = fixture.game_mut();
-    let (ok, said) = run(
-        game,
-        "attribute @s minecraft:follow_range modifier remove test:a",
-    );
-    assert!(!ok, "vanilla throws ERROR_NO_SUCH_ATTRIBUTE: {said:?}");
-    let said = only(&said);
-    assert!(said.contains("has no attribute"), "{said:?}");
-    assert!(said.contains("Mob Follow Range"), "{said:?}");
-    // On an attribute the player has, an absent modifier is the no-modifier error.
-    let (ok, said) = run(
-        game,
-        "attribute @s minecraft:movement_speed modifier remove test:a",
-    );
-    assert!(!ok, "{said:?}");
-    assert!(only(&said).contains("has no modifier"), "{said:?}");
+    game.with_turn(|game, lp| {
+        let (ok, said) = run(
+            game,
+            lp,
+            "attribute @s minecraft:follow_range modifier remove test:a",
+        );
+        assert!(!ok, "vanilla throws ERROR_NO_SUCH_ATTRIBUTE: {said:?}");
+        let said = only(&said);
+        assert!(said.contains("has no attribute"), "{said:?}");
+        assert!(said.contains("Mob Follow Range"), "{said:?}");
+        // On an attribute the player has, an absent modifier is the no-modifier error.
+        let (ok, said) = run(
+            game,
+            lp,
+            "attribute @s minecraft:movement_speed modifier remove test:a",
+        );
+        assert!(!ok, "{said:?}");
+        assert!(only(&said).contains("has no modifier"), "{said:?}");
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

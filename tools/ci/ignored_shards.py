@@ -61,6 +61,27 @@ PREPARE = {
     "sunrise-render-shaderpack": ["cargo", "build", "--locked", "--profile", "test", "-p", "sunrise-render-shaderpack",
                                   "--example", "shader_fuzz"],
 }
+# The features a package shard builds with beyond the package's defaults: the released game's `sunrise-extras`, without which its daily rows' switches do nothing.
+FEATURES = {
+    "sunrise-client-gameplay": ["sunrise-extras"],
+    "sunrise-client-render": ["sunrise-extras"],
+    "sunrise-gameplay": ["sunrise-extras"],
+}
+# The leg that runs the daily rows NO_EXTRAS names again in a desktop build without `sunrise-extras`, which no shard builds.
+NO_EXTRAS_LEG = "no-extras"
+# By package: that build's features (with `--no-default-features`), and its daily rows' tests, by target, that the leg runs.
+NO_EXTRAS = {
+    "sunrise-client": (["client", "audio"], {"lib": [
+        "entry::startup_role_tests::a_dedicated_launch_reads_its_settings_once",
+    ]}),
+    "sunrise-client-gameplay": (["client"], {"lib": [
+        "game::client_side::native_shaders::tests::the_frame_and_pack_switches_are_read_only_with_extras",
+    ]}),
+    "sunrise-client-render": ([], {"lib": [
+        "gfx::tests::flat_draws_off_is_read_only_with_extras",
+        "gfx::tests::sunrise_switches_are_read_only_with_extras",
+    ]}),
+}
 # A package too big for one test process's memory runs as several legs, `PACKAGE#NofM` (tools/ci/ignored_tests.py
 # gives each test to exactly one leg). sunrise-client's single process was killed (signal 9) on three main runs;
 # after the gameplay split it still holds ~4,437 tests (4,114 ignored game-boot/resource tests), so it keeps 2 legs,
@@ -193,12 +214,17 @@ def select(paths, dependencies):
     ]
 
 
+def full_matrix():
+    """Every leg of the daily run: the package shards, the daily-rows legs and the extras-off leg."""
+    return [*expand(SHARDS), *DAILY_ROWS_LEGS.values(), NO_EXTRAS_LEG]
+
+
 if __name__ == "__main__":
     arguments = sys.argv[1:]
     every = arguments[:2] == ["--matrix", "--all"]
     selected = len(arguments) == 3 and arguments[0] == "--matrix"
     if every:
-        shards = [*expand(SHARDS), *DAILY_ROWS_LEGS.values()]
+        shards = full_matrix()
     elif selected:
         shards = expand(select(rust_changes.changed_paths(arguments[1], arguments[2]), workspace_dependencies()))
     else:

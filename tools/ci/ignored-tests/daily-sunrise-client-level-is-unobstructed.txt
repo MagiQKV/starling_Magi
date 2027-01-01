@@ -3,3 +3,15 @@ sunrise-client cut_layout::game::native_state_shapes::tests::is_unobstructed_tes
 sunrise-client cut_layout::game::native_state_shapes::tests::is_unobstructed_counts_a_dead_guest_until_its_body_is_removed lib daily child-process
 sunrise-client cut_layout::game::lan_actions::tick::building_cache_tests::a_guest_killed_mid_tick_still_blocks_until_its_body_is_removed lib daily resources
 sunrise-client cut_layout::game::lan_actions::tick::building_cache_tests::a_guests_placement_is_refused_at_a_dead_guests_body_until_it_is_removed lib daily resources
+# LevelRef::press_button, pull_lever, switch_would_power and visit_state_collision.
+sunrise-client cut_layout::game::native_state_shapes::tests::a_mob_presses_and_pulls_with_vanilla_activation_and_the_power_is_predicted lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_proposed_states_collision_answers_the_entity_and_reports_errors lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_switch_use_inside_a_transaction_is_refused_before_it_writes lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_dead_guest_cannot_use_a_switch lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_state_collision_resolves_the_entity_in_the_requested_level lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_state_collision_refuses_the_local_player_handle_from_before_a_respawn lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_state_collision_refuses_a_handle_whose_wire_id_was_reused lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_switch_event_is_delivered_after_a_listener_discards_the_actor lib daily child-process
+
+sunrise-client cut_layout::game::native_state_shapes::tests::a_switch_event_keeps_its_fake_player_after_a_listener_removes_it lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_switch_event_survives_a_listener_that_drains_the_event_queue lib daily child-process

@@ -1,10 +1,11 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use prost::Message;
 
@@ -146,6 +147,38 @@ impl<W: Write> CaptureWriter<W> {
     pub fn finish(self) -> io::Result<W> {
         self.gz.finish()
     }
+}
+
+/// Copies a complete gzip capture from `source` to `dest`, appending `field` in one gzip member; fails on empty or truncated input.
+pub fn copy_with_field<R: io::Read, W: Write>(source: R, dest: W, field: Field) -> io::Result<W> {
+    let mut decoder = GzDecoder::new(source);
+    let mut encoder = GzEncoder::new(dest, Compression::default());
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                encoder.write_all(&buf[..n])?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if total == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "empty capture",
+        ));
+    }
+    let mut encoded = Vec::new();
+    field
+        .into_capture()
+        .encode(&mut encoded)
+        .map_err(io::Error::other)?;
+    encoder.write_all(&encoded)?;
+    encoder.finish()
 }
 
 #[derive(Default)]

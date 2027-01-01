@@ -45,10 +45,10 @@ pub enum DisplayLoadError {
 #[derive(Debug, Default)]
 pub struct ModBookIndex {
     generation: u64,
-    categories: BTreeMap<String, RecipeBookCategory>,
-    layouts: BTreeMap<String, super::slot_layout::CheckedSlotLayout>,
-    placements: BTreeMap<String, Option<crate::recipe_book::custom_plan::MenuPlacement>>,
-    books: BTreeMap<String, (String, String, Vec<String>)>,
+    categories: BTreeMap<String, RecipeBookCategory>, // LOOKUP
+    layouts: BTreeMap<String, super::slot_layout::CheckedSlotLayout>, // LOOKUP
+    placements: BTreeMap<String, Option<crate::recipe_book::custom_plan::MenuPlacement>>, // LOOKUP
+    books: BTreeMap<String, (String, String, Vec<String>)>, // LOOKUP; categories in declared tab order
 }
 impl ModBookIndex {
     pub fn build(
@@ -73,8 +73,8 @@ impl ModBookIndex {
             })?;
             index.layouts.insert(menu, compiled);
         }
-        let mut search_owners = BTreeMap::new();
-        let mut recipe_ids = BTreeSet::new();
+        let mut search_owners = BTreeMap::new(); // LOOKUP
+        let mut recipe_ids = BTreeSet::new(); // LOOKUP
         for category in declarations {
             for id in [&category.id, &category.recipe_type, &category.search_group] {
                 if mod_api::Identifier::parse_namespaced(id).is_none()
@@ -182,9 +182,6 @@ impl ModBookIndex {
         {
             return Err(DisplayLoadError::DuplicateCategory(id.clone()));
         }
-        for (_, _, categories) in index.books.values_mut() {
-            categories.sort();
-        }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         index.generation = NEXT
             .try_update(
@@ -220,7 +217,7 @@ impl ModBookIndex {
     pub fn layout(&self, menu: &str) -> Option<&super::slot_layout::CheckedSlotLayout> {
         self.layouts.get(menu)
     }
-    /// Search tab's exact membership. Unknown (including vanilla) books are empty.
+    /// Search tab's exact membership, in declared tab order. Unknown (including vanilla) books are empty.
     pub fn search_categories(&self, book: &str) -> &[String] {
         self.books
             .get(book)
@@ -231,7 +228,7 @@ impl ModBookIndex {
     }
     /// Validated declarations in stable category-id order.
     pub fn categories(&self) -> impl Iterator<Item = &RecipeBookCategory> {
-        self.categories.values()
+        self.categories.values() // ORDER-FREE: sorted keys
     }
 }
 fn unknown(kind: &'static str, id: &str) -> DisplayLoadError {

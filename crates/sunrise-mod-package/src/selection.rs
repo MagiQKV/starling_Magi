@@ -25,7 +25,19 @@ pub fn content_packages<'a>(
     enabled: &'a BTreeSet<String>,
     dev: &'a [PathBuf],
 ) -> impl Iterator<Item = SelectedPackage> + 'a {
-    content_packages_read(game_dir, enabled, dev, |path| Package::read(path).ok())
+    // Held to this game's line as the manifest is read, before any of the package's content is.
+    content_packages_read(
+        game_dir,
+        enabled,
+        dev,
+        |path| match Package::read_for_game(path) {
+            Ok(package) => Some(package),
+            Err(error) => {
+                log::warn!("{}: not loaded: {error}", path.display());
+                None
+            }
+        },
+    )
 }
 
 /// [`content_packages`] from packages the caller has read: `read` answers once for each candidate
@@ -66,12 +78,13 @@ mod tests {
             Self(home)
         }
         fn package(&self, folder: &str, id: &str, code: bool) -> PathBuf {
+            let line = sunrise_core::version::VERSION_ID;
             let mut manifest = format!(
-                "id='{id}'\nname='{id}'\nversion='1'\napi='0.2'\ncapabilities=['registries']\n"
+                "id='{id}'\nname='{id}'\nversion='1'\napi='0.2'\ncapabilities=['registries']\ngame='{line}'\n"
             );
             let source: &[(&str, &[u8])] = if code {
                 manifest += &format!(
-                    "[native]\ngame='26.3'\nsunrise='{}'\nmixins='{}'\n",
+                    "[native]\ngame='{line}'\nsunrise='{}'\nmixins='{}'\n",
                     "a".repeat(40),
                     "b".repeat(40)
                 );
@@ -86,6 +99,19 @@ mod tests {
             fs::create_dir_all(&directory).unwrap();
             let path = directory.join(format!("{id}.smod"));
             fs::write(&path, Package::write_files(&manifest, source).unwrap()).unwrap();
+            path
+        }
+        fn package_for_line(&self, folder: &str, id: &str, game: Option<&str>) -> PathBuf {
+            let mut manifest = format!(
+                "id='{id}'\nname='{id}'\nversion='1'\napi='0.2'\ncapabilities=['registries']\n"
+            );
+            if let Some(line) = game {
+                manifest += &format!("game='{line}'\n");
+            }
+            let directory = self.0.join(folder);
+            fs::create_dir_all(&directory).unwrap();
+            let path = directory.join(format!("{id}.smod"));
+            fs::write(&path, Package::write_files(&manifest, &[]).unwrap()).unwrap();
             path
         }
     }
@@ -136,5 +162,32 @@ mod tests {
             .map(|p| p.path)
             .collect();
         assert_eq!(selected, [discovered, external]);
+    }
+
+    #[test]
+    fn content_packages_skip_other_game_lines_and_keep_running_and_legacy_ones() {
+        let home = Scratch::new();
+        let current = home.package_for_line(
+            "sunrise-mods",
+            "current",
+            Some(sunrise_core::version::VERSION_ID),
+        );
+        let other = home.package_for_line("sunrise-mods", "other", Some("99.0"));
+        let legacy = home.package_for_line("sunrise-mods", "legacy", None);
+        let dev_other = home.package_for_line("workspace", "dev_other", Some("99.0"));
+        let enabled = BTreeSet::from(["current".into(), "other".into(), "legacy".into()]);
+        let selected: Vec<_> = content_packages(&home.0, &enabled, &[dev_other])
+            .map(|p| p.path)
+            .collect();
+        assert!(selected.contains(&current));
+        assert!(!selected.contains(&other));
+        assert_eq!(
+            selected.contains(&legacy),
+            sunrise_core::version::VERSION_ID == "26.3"
+        );
+        assert_eq!(
+            selected.len(),
+            1 + usize::from(sunrise_core::version::VERSION_ID == "26.3")
+        );
     }
 }

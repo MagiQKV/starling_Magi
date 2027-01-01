@@ -1,4 +1,4 @@
-Fox.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	gap: minor: the type and the flags byte are synced; the two trusted-entity slots are not
+Fox.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, FoxC)
 Fox.canEat	inline	crates/sunrise-sim/src/mobs/fox.rs::ai_step	held food (eats), no target, on the ground and awake, tested in the eating block of ai_step
 Fox.populateDefaultEquipmentSlots	port	crates/sunrise-sim/src/mobs/finalize.rs::populate	Ctx::finalize calls Ctx::populate for fox equipment: one fox in five (nextFloat below 0.2) holds, by a second draw, an emerald (below 0.05), egg (0.2), rabbit foot or hide (0.4, by nextBoolean), wheat (0.6), leather (0.8) or feather
 Fox.handleEntityEvent	port	crates/sunrise-sim/src/mobs/fox.rs::ai_step	ticked in #3512; `Fox.handleEntityEvent` is cited at crates/sunrise-client/src/mobs/fox.rs:227 (in a comment, so `where` names the enclosing fn)
@@ -19,8 +19,8 @@ Fox.dropItemStack	inline	crates/sunrise-gameplay/src/foxes.rs::fox_pick_up	the r
 Fox.pickUpItem	port	crates/sunrise-gameplay/src/foxes.rs::fox_pick_up	the game's pickup loop takes one item of the stack and marks the mouth as full
 Fox.getHeadRollAngle	port	crates/sunrise-sim/src/mobs/fox.rs::pose	head_roll_angle from the interested angle at the partial tick
 Fox.setTarget	missing		minor: only clears the defending flag, which is never set
-Fox.playAmbientSound	port	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	ticked in #3512; `Fox.playAmbientSound` is cited at crates/sunrise-client/src/mobs/ai.rs:1095 (in a comment, so `where` names the enclosing fn)
-Fox.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai.rs::play_ambient	ticked in #3512; `Fox.getAmbientSound` is cited at crates/sunrise-client/src/mobs/ai.rs:1093 (in a comment, so `where` names the enclosing fn)
+Fox.playAmbientSound	port	crates/sunrise-sim/src/mobs/ai/social.rs::play_ambient	ticked in #3512; `Fox.playAmbientSound` is cited at crates/sunrise-client/src/mobs/ai.rs:1095 (in a comment, so `where` names the enclosing fn)
+Fox.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai/social.rs::play_ambient	ticked in #3512; `Fox.getAmbientSound` is cited at crates/sunrise-client/src/mobs/ai.rs:1093 (in a comment, so `where` names the enclosing fn)
 Fox.getLeashOffset	port	crates/sunrise-sim/src/mobs/leash.rs::leash_offset	0.55 of the eye height
 Fox.FoxAlertableEntitiesSelector.test	inline	crates/sunrise-sim/src/mobs/fox.rs::alertable	gap: minor: any other mob counts even when asleep or sneaking, and a trusted mob is not skipped (no trust)
 Fox.FoxEatBerriesGoal.onReachedTarget	inline	crates/sunrise-sim/src/mobs/fox.rs::EatBerries::tick	after 40 ticks at the bush, picks when mob griefing is on
@@ -32,7 +32,7 @@ Fox.FoxMeleeAttackGoal.checkAndPerformAttack	port	crates/sunrise-sim/src/mobs/go
 Fox.FoxPanicGoal.shouldPanic	inline	crates/sunrise-sim/src/mobs/fox.rs::register	Panic(2.2); the not-defending test is moot because defending is never set
 Fox.FoxPounceGoal.canContinueToUse	inline	crates/sunrise-sim/src/mobs/fox.rs::Pounce::can_continue	target alive, still in the air or tilted 15 degrees, not faceplanted
 Fox.FoxStrollThroughVillageGoal.canFoxMove	port	crates/sunrise-sim/src/mobs/fox.rs::can_fox_move	not sleeping, sitting or defending, and no target; fox.rs::can_move is Fox.canMove, a different test
-Frog.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	variant holder and tongue target id
+Frog.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, FrogC)
 Frog.getTongueTarget	inline	crates/sunrise-sim/src/mobs/frog.rs::ShootTongue::tick	gap: minor: the target lives in Frog.State; FrogLookControl.resetXRotOnTick has no frog case, so the head pitch is zeroed while the tongue is out
 Frog.get	port	crates/sunrise-sim/src/mobs/finalize.rs::species_variant_component	frog/variant component
 Frog.applyImplicitComponent	port	crates/sunrise-sim/src/entity_nbt.rs::apply_item_components	the `minecraft:frog/variant` name sets the variant (WARM over TEMPERATE)
@@ -76,15 +76,15 @@ Goat.ageBoundaryReached	port	crates/sunrise-sim/src/mobs/finalize.rs::age_bounda
 Goat.getBreedOffspring	port	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::breed	ticked in #3512; `Goat.getBreedOffspring` is cited at crates/sunrise-client/src/game/mobs/creatures/mod.rs:2605 (in a comment, so `where` names the enclosing fn)
 Goat.customServerAiStep	inline	crates/sunrise-sim/src/mobs/ai.rs::generic	goals stand in for the brain: Float, Panic 2.0, Breed, Tempt, FollowParent, stroll and look (ai.rs generic) and the ram goal (goat.rs); the ram cooldown counts down in goat.rs::tick
 Goat.setYHeadRot	port	crates/sunrise-sim/src/mobs/control.rs::look_control_tick	the head is clamped to `getMaxHeadYRot` (15 degrees) from the body after every look update, walking or standing
-Goat.playEatingSound	port	crates/sunrise-sim/src/mobs/ai.rs::eating_sound	screaming or normal eat sound at 0.8 to 1.2 pitch
-Goat.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai.rs::inherited_voice_sounds	screaming ambient event selected by IsScreamingGoat
-Goat.getHurtSound	port	crates/sunrise-sim/src/mobs/ai.rs::inherited_voice_sounds	screaming hurt event selected by IsScreamingGoat
-Goat.getDeathSound	port	crates/sunrise-sim/src/mobs/ai.rs::inherited_voice_sounds	screaming death event selected by IsScreamingGoat
+Goat.playEatingSound	port	crates/sunrise-sim/src/mobs/ai/social.rs::eating_sound	screaming or normal eat sound at 0.8 to 1.2 pitch
+Goat.getAmbientSound	port	crates/sunrise-sim/src/mobs/ai/social.rs::inherited_voice_sounds	screaming ambient event selected by IsScreamingGoat
+Goat.getHurtSound	port	crates/sunrise-sim/src/mobs/ai/social.rs::inherited_voice_sounds	screaming hurt event selected by IsScreamingGoat
+Goat.getDeathSound	port	crates/sunrise-sim/src/mobs/ai/social.rs::inherited_voice_sounds	screaming death event selected by IsScreamingGoat
 Goat.finalizeSpawn	port	crates/sunrise-sim/src/mobs/finalize.rs::goat_spawn	called for a live spawn by spawning.rs::finalize; Ctx::finalize has its own arm with the same draws for a structure mob: the ram and long jump cooldowns, screaming when nextDouble is below 0.02, ageBoundaryReached, and for an adult a lost horn one time in ten (nextFloat below 0.1, the side by nextBoolean)
 Goat.getDefaultDimensions	port	crates/sunrise-sim/src/mobs/living.rs::Mob::dims	baby box (0.45 x 0.65, eye 0.59375) from the species table; no long jump pose scale since there is no long jump
 Goat.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	IsScreamingGoat, HasLeftHorn, HasRightHorn; the GoatAi LONG_JUMP_COOLDOWN_TICKS brain memory is saved too
 Goat.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	IsScreamingGoat and both horn flags (default true)
-Goat.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	gap: minor: the two horn flags are synced; the screaming flag is not
+Goat.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, GoatC)
 Goat.checkGoatSpawnRules	port	crates/sunrise-sim/src/mobs/spawn_rules.rs::check_spawn_rules	goats_spawnable_on below and bright enough
 GoatAi.initMemories	port	crates/sunrise-sim/src/mobs/finalize.rs::goat_init_memories	the long jump cooldown uniform 600 to 1200 and the ram cooldown uniform 600 to 6000 (TIME_BETWEEN_LONG_JUMPS, TIME_BETWEEN_RAMS); Ctx::finalize and creatures.rs::breed (a baby, as Goat.getBreedOffspring calls initMemories) call it, and goat_spawn draws the same two values for a live spawn
 GoatAi.initCoreActivity	inline	crates/sunrise-sim/src/mobs/ai.rs::generic	Float (swim), Panic 2.0 and the cooldown count in goat.rs::tick
@@ -92,7 +92,7 @@ GoatAi.initIdleActivity	inline	crates/sunrise-sim/src/mobs/ai.rs::generic	Breed,
 GoatAi.initLongJumpActivity	port	crates/sunrise-sim/src/mobs/goat.rs::register	ticked in #3512; `GoatAi.initLongJumpActivity` is cited at crates/sunrise-client/src/mobs/goat.rs:61 (in a comment, so `where` names the enclosing fn)
 GoatAi.initRamActivity	port	crates/sunrise-sim/src/mobs/goat.rs::register	the Ram goal: prepare four to seven blocks away, wait 20 ticks head down, charge, knock back or break a horn
 CopperGolem.createAttributes	skip:data		attributes come from entity-types.json
-CopperGolem.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	weather state and golem state
+CopperGolem.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, CopperGolemC)
 CopperGolem.canTurnToStatue	inline	crates/sunrise-sim/src/mobs/copper_golem.rs::update_weathering	oxidized, standing in air, 0.0058 chance per tick on the level random
 CopperGolem.playHeadSpinSound	port	crates/sunrise-sim/src/mobs/copper_golem.rs::ai_step	gap: minor: local spin sound by oxidation level, but a silent golem still plays it
 CopperGolem.getLeashOffset	port	crates/sunrise-sim/src/mobs/leash.rs::leash_offset	0.75 of the eye height on the centre, no forwards shift
@@ -101,10 +101,10 @@ CopperGolemAi.initIdleActivity	port	crates/sunrise-sim/src/mobs/animal_brain.rs:
 CopperGolemAi.getTargetReachedInteractions	inline	crates/sunrise-sim/src/mobs/transport_items.rs::reached_interaction	pickup, pickup nothing, place, place nothing from what the chest holds and what the golem carries
 CopperGolemAi.onReachedTargetInteraction	inline	crates/sunrise-sim/src/mobs/transport_items.rs::Transport::on_reached	tick 1 opens the chest and sets the state, tick 9 plays the sound, tick 60 closes it
 IronGolem.registerGoals	port	crates/sunrise-sim/src/mobs/golem.rs::register_iron	gap: player: no MoveBackToVillageGoal and no village-bound stroll (plain stroll 0.6), so golems wander off from their village; no ResetUniversalAngerTargetGoal
-IronGolem.decreaseAirSupply	port	crates/sunrise-sim/src/mobs/ai.rs::keeps_its_air	`iload_1; ireturn`: the air is handed back unchanged, so a golem under water never loses a bubble and never reaches the -20 that drowns
+IronGolem.decreaseAirSupply	port	crates/sunrise-sim/src/mobs/ai/base_tick.rs::keeps_its_air	`iload_1; ireturn`: the air is handed back unchanged, so a golem under water never loses a bubble and never reaches the -20 that drowns
 IronGolem.createAttributes	skip:data		attributes come from entity-types.json
 IronGolem.doPush	port	crates/sunrise-sim/src/mobs/ai.rs::push_entities	a monster that is not a creeper becomes the target one time in 20, drawn only for those, then the push
-IronGolem.canSpawnSprintParticle	port	crates/sunrise-sim/src/mobs/ai.rs::Mob::base_tick	ticked in #3512; `IronGolem.canSpawnSprintParticle` is cited at crates/sunrise-client/src/mobs/ai.rs:862 (in a comment, so `where` names the enclosing fn)
+IronGolem.canSpawnSprintParticle	port	crates/sunrise-sim/src/mobs/ai/base_tick.rs::base_tick	ticked in #3512; `IronGolem.canSpawnSprintParticle` is cited at crates/sunrise-client/src/mobs/ai.rs:862 (in a comment, so `where` names the enclosing fn)
 IronGolem.canAttack	port	crates/sunrise-sim/src/mobs/goals.rs::Mob::spares_players	the creator rule: player_created makes every player-target path skip players; gap: minor: the creeper refusal is only golem_prey's nearest-target filter, so HurtByTarget can still target a creeper that hits the golem
 IronGolem.addAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_write.rs::mob_to_nbt	PlayerCreated in the iron golem arm; persistent anger writes anger_end_time and angry_at
 IronGolem.readAdditionalSaveData	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	PlayerCreated (absent is false); persistent anger reads anger_end_time and angry_at
@@ -133,8 +133,8 @@ HappyGhast.tickRidden	port	crates/sunrise-sim/src/mobs/happy_ghast.rs::ridden	tu
 HappyGhast.getHappyGhastRestrictionRadius	port	crates/sunrise-sim/src/mobs/happy_ghast.rs::restriction_radius	64 for a bare adult, 32 otherwise
 HappyGhast.checkRestriction	inline	crates/sunrise-sim/src/mobs/happy_ghast.rs::ai_step	home set to the block when unleashed and unridden and stale or the radius changed
 HappyGhast.continuousHeal	inline	crates/sunrise-sim/src/mobs/happy_ghast.rs::ai_step	gap: minor: one point every 600 ticks, every 20 in precipitation; the in-clouds fast heal is missing
-HappyGhast.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	gap: minor: STAYS_STILL is synced; IS_LEASH_HOLDER is not tracked (no leashHolderTime), so the harness rope layer is never drawn
-HappyGhast.syncStayStillFlag	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	STAYS_STILL shown while the timeout is above zero (on_still_timeout)
+HappyGhast.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, HappyGhastC)
+HappyGhast.syncStayStillFlag	port	crates/sunrise-sim/src/mobs/happy_ghast.rs::on_still_timeout	STAYS_STILL shown while the timeout is above zero
 HappyGhast.getLeashOffset	port	crates/sunrise-sim/src/mobs/leash.rs::leash_offset	Vec3.ZERO, the rope at the ghast's feet rather than an eye height up
 HappyGhastAi.initCoreActivity	port	crates/sunrise-sim/src/mobs/animal_brain.rs::ghastling_package	swim, flying panic 2.0, look sink, move sink and the tempt cooldown countdown
 HappyGhastAi.initIdleActivity	port	crates/sunrise-sim/src/mobs/animal_brain.rs::ghastling_package	tempt with look in the eyes, follow a player, follow an adult, then fly stroll or walk to the look target

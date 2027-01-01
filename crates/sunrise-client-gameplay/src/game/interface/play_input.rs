@@ -130,13 +130,20 @@ impl crate::game::ClientGame<'_> {
         }
     }
     /// Apply a physical key to every mapping bound to it.
-    pub fn mapped_key_event(&mut self, key: KeyCode, pressed: bool, repeat: bool) -> Result<()> {
-        self.mapped_key_event_from(key, pressed, repeat, Source::Keyboard)
+    pub fn mapped_key_event(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: KeyCode,
+        pressed: bool,
+        repeat: bool,
+    ) -> Result<()> {
+        self.mapped_key_event_from(lp, key, pressed, repeat, Source::Keyboard)
     }
     /// Apply a physical key edge from `source` to every mapping bound to it, once per binding
     /// (`KeyboardHandler.keyPress` -> `KeyMapping.set` / `KeyMapping.click`).
     pub(in crate::game::client_side) fn mapped_key_event_from(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         pressed: bool,
         repeat: bool,
@@ -171,19 +178,13 @@ impl crate::game::ClientGame<'_> {
         for mapped in self.client.settings.keys.translate_all(key) {
             match mapped {
                 Ok(k) => {
-                    self.mapped_key_dispatch(k, pressed, repeat, key, source, true)?;
+                    self.mapped_key_dispatch(lp, k, pressed, repeat, key, source, true)?;
                 }
                 Err(button) => {
-                    if let Some(pressed) = keyboard_button(
-                        gameplay_has_keyboard(
-                            self.client.screen,
-                            self.client.title.0.is_some(),
-                            self.screen_over_playing(),
-                        ),
-                        action,
-                    ) && button != MouseButton::Middle
+                    if let Some(pressed) = keyboard_button(!self.mod_mappings_screen_open(), action)
+                        && button != MouseButton::Middle
                     {
-                        self.mouse_mapping(button, pressed, source)?;
+                        self.mouse_mapping(lp, button, pressed, source)?;
                     }
                 }
             }
@@ -193,16 +194,18 @@ impl crate::game::ClientGame<'_> {
     /// Apply a physical mouse button to every mapping bound to it.
     pub fn mapped_mouse_event(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         button: MouseButton,
         input: &str,
         pressed: bool,
     ) -> Result<()> {
-        self.mapped_mouse_event_from(button, input, pressed, Source::Keyboard)
+        self.mapped_mouse_event_from(lp, button, input, pressed, Source::Keyboard)
     }
     /// Apply a physical mouse button edge from `source` to every mapping bound to `input`,
     /// once per binding (`MouseHandler.onButton` -> `KeyMapping.set` / `KeyMapping.click`).
     pub(in crate::game::client_side) fn mapped_mouse_event_from(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         button: MouseButton,
         input: &str,
         pressed: bool,
@@ -226,8 +229,8 @@ impl crate::game::ClientGame<'_> {
         for mapped in self.client.settings.keys.translate_mouse_all(button) {
             match mapped {
                 Err(MouseButton::Middle) => {}
-                Err(b) => self.mouse_mapping(b, pressed, source)?,
-                Ok(k) => self.mapped_key_dispatch(k, pressed, false, k, source, true)?,
+                Err(b) => self.mouse_mapping(lp, b, pressed, source)?,
+                Ok(k) => self.mapped_key_dispatch(lp, k, pressed, false, k, source, true)?,
             }
         }
         Ok(())
@@ -242,6 +245,7 @@ impl crate::game::ClientGame<'_> {
     #[sunrise_mod_api_macros::replaceable]
     pub fn mapped_key(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         pressed: bool,
         repeat: bool,
@@ -249,6 +253,7 @@ impl crate::game::ClientGame<'_> {
         source: Source,
     ) -> Result<()> {
         self.mapped_key_dispatch(
+            lp,
             key,
             pressed,
             repeat,
@@ -259,6 +264,7 @@ impl crate::game::ClientGame<'_> {
     }
     fn mapped_key_dispatch(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         pressed: bool,
         repeat: bool,
@@ -288,11 +294,7 @@ impl crate::game::ClientGame<'_> {
             if !pressed && self.toggle_held_elsewhere(slot, key, source) {
                 return Ok(());
             }
-            let screen_open = !gameplay_has_keyboard(
-                self.client.screen,
-                self.client.title.0.is_some(),
-                self.screen_over_playing(),
-            );
+            let screen_open = self.mod_mappings_screen_open();
             self.client
                 .vanilla_mappings
                 .toggle_state_mut(slot)
@@ -314,9 +316,9 @@ impl crate::game::ClientGame<'_> {
         // The window and mapped-input paths already queued their mapping clicks by resolved slot.
         // Screen keys still see the immediately delivered input; direct controller edges queue here.
         if vanilla_queued {
-            self.immediate_key_pressed(key, raw)
+            self.immediate_key_pressed(lp, key, raw)
         } else if !repeat || key == KeyCode::KeyQ {
-            self.key_pressed(key, raw)
+            self.key_pressed(lp, key, raw)
         } else {
             Ok(())
         }
@@ -350,15 +352,18 @@ impl crate::game::ClientGame<'_> {
     }
     /// `MouseHandler.onScroll`: the hotbar (or the spectator menu) takes the wheel only when no
     /// screen is open; a book, lectern, sign or prompt drawn over gameplay is one.
-    pub(in crate::game::client_side) fn hotbar_takes_wheel(&self) -> bool {
-        self.client.screen == Screen::Playing
-            && !self.screen_over_playing()
-            && self.common.sleeping.is_none()
-            && self.common.player.is_some()
+    pub(in crate::game::client_side) fn hotbar_takes_wheel(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> bool {
+        !self.mod_mappings_screen_open()
+            && lp.common.pl.sleeping.is_none()
+            && lp.common.pl.player.is_some()
     }
     /// A mod's `MouseScrolling` cancels the step about to turn the hotbar.
     pub(in crate::game::client_side) fn hotbar_scroll_canceled(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         scroll: [f64; 2],
         steps: [i32; 2],
     ) -> bool {
@@ -367,6 +372,7 @@ impl crate::game::ClientGame<'_> {
         }
         let mut canceled = false;
         self.native_mouse_scrolling(
+            lp,
             scroll,
             steps,
             [
@@ -384,13 +390,14 @@ impl crate::game::ClientGame<'_> {
     /// flying speed, else the selected hotbar slot.
     pub(in crate::game::client_side) fn hotbar_wheel_step(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         wheel: i32,
         vertical_steps: i32,
     ) {
-        if self.own_player_is_spectator() && self.client.spectator_gui.is_menu_active() {
+        if self.own_player_is_spectator(lp) && self.client.spectator_gui.is_menu_active() {
             self.spectator_scroll(-wheel);
-        } else if self.own_player_is_spectator() {
-            let speed = self.common.player.as_mut().map(|player| {
+        } else if self.own_player_is_spectator(lp) {
+            let speed = lp.common.pl.player.as_mut().map(|player| {
                 player.flying_speed = sunrise_game_data::move_input::spectator_flying_speed(
                     player.flying_speed,
                     vertical_steps,
@@ -398,12 +405,12 @@ impl crate::game::ClientGame<'_> {
                 player.flying_speed
             });
             if let Some(speed) = speed {
-                self.set_remote_flying_speed(speed);
+                self.set_remote_flying_speed(lp, speed);
             }
         } else {
-            self.common.selected = sunrise_client::mouse::ScrollWheelHandler::next_selection(
+            lp.common.pl.selected = sunrise_client::mouse::ScrollWheelHandler::next_selection(
                 f64::from(wheel),
-                self.common.selected as i32,
+                lp.common.pl.selected as i32,
                 9,
             ) as usize;
         }
@@ -413,6 +420,7 @@ impl crate::game::ClientGame<'_> {
     /// (`HeldKeys`).
     pub fn mouse_mapping(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         button: MouseButton,
         pressed: bool,
         source: Source,
@@ -440,7 +448,7 @@ impl crate::game::ClientGame<'_> {
             }
             return Ok(());
         }
-        self.play_mouse(button, pressed)
+        self.play_mouse(lp, button, pressed)
     }
     /// Whether a device other than `source` holds what `button` stands for. Asks each device's own
     /// live state rather than keeping a count: a screen takes a mouse release without telling the
@@ -472,11 +480,16 @@ impl crate::game::ClientGame<'_> {
     }
     /// A translated mouse mapping (`Left` = attack, `Right` = use, `Middle` = middle pair) while playing.
     #[sunrise_mod_api_macros::replaceable]
-    pub fn play_mouse(&mut self, button: MouseButton, pressed: bool) -> Result<()> {
+    pub fn play_mouse(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        button: MouseButton,
+        pressed: bool,
+    ) -> Result<()> {
         if self.mobile_holds_mouse(button, pressed) {
             return Ok(());
         }
-        if self.common.sleeping.is_some() {
+        if lp.common.pl.sleeping.is_some() {
             return Ok(());
         }
         let names: &[&str] = match button {
@@ -508,7 +521,12 @@ impl crate::game::ClientGame<'_> {
     /// Asks the mods about each gameplay mapping a physical input (a key's or a mouse button's
     /// name) is bound to, before the game acts on it: true when one cancels a press. Only while
     /// playing, and nothing is asked with no mod listening.
-    pub fn key_mapping_canceled(&mut self, input: Option<&str>, pressed: bool) -> bool {
+    pub fn key_mapping_canceled(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        input: Option<&str>,
+        pressed: bool,
+    ) -> bool {
         let Some(input) = input else {
             return false;
         };
@@ -530,7 +548,7 @@ impl crate::game::ClientGame<'_> {
         let mut canceled = false;
         for name in names {
             let mut this = false;
-            self.native_key_mapping_pre(name, pressed, &mut this);
+            self.native_key_mapping_pre(lp, name, pressed, &mut this);
             canceled |= this;
         }
         canceled && pressed
@@ -540,12 +558,18 @@ impl crate::game::ClientGame<'_> {
     /// repeats); a cancelled repeat only drops its own action and keeps the hold an accepted
     /// press made.
     #[sunrise_mod_api_macros::replaceable]
-    pub fn key_press_canceled(&mut self, key: KeyCode, pressed: bool, repeat: bool) -> bool {
+    pub fn key_press_canceled(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: KeyCode,
+        pressed: bool,
+        repeat: bool,
+    ) -> bool {
         if !repeat {
             self.client.rejected_keys.remove(&key);
         }
         let name = sunrise_client::keybinds::key_name(key);
-        if !self.key_mapping_canceled(name, pressed) {
+        if !self.key_mapping_canceled(lp, name, pressed) {
             return false;
         }
         if !repeat {

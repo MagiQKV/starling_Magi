@@ -599,7 +599,13 @@ pub mod tests {
     pub(crate) fn a_players_items_are_their_inventory_and_each_index_takes_only_what_fits_there() {
         install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
         game_thread();
-        let entity = |id| EntityRef::new(WorldEpoch::new(1), id);
+        let entity = |id: u32| {
+            EntityRef::new(
+                WorldEpoch::new(1),
+                crate::EntityId::new(id).unwrap(),
+                crate::Incarnation::ENTITY,
+            )
+        };
         let helmet = || stack("minecraft:iron_helmet", 1, 0);
         let mut player = player_world(Some(stack("minecraft:stick", 60, 0)));
         player_mut(&mut player)
@@ -655,19 +661,23 @@ pub mod tests {
     }
 
     #[test]
-    pub(crate) fn an_entitys_items_come_from_its_types_provider_and_none_outside_the_level_in_place()
-     {
+    pub(crate) fn an_entitys_items_come_from_its_types_provider_across_open_levels() {
         install_parts(&[], &crate::parts::tests::rule_schema(), |_| false).unwrap();
         install_shared_parts(true);
-        let entity = |id| EntityRef::new(WorldEpoch::new(1), id);
+        let entity = |id: u32| {
+            EntityRef::new(
+                WorldEpoch::new(1),
+                crate::EntityId::new(id).unwrap(),
+                crate::Incarnation::ENTITY,
+            )
+        };
         let mut player = player_world(None);
         let host: &mut dyn ServerHost = &mut player;
-        // A pig has no items; a mod's robot has its provider's; a player in a parked level
-        // is asked nothing.
+        // A pig has no items; a mod's robot and a player in a parked level both answer.
         assert!(entity(2).capability(host, &ENTITY_ITEMS, ()).is_none());
         let robot = entity(3).capability(host, &ENTITY_ITEMS, ()).unwrap();
         assert_eq!((robot.owner(), robot.size(host)), ("doubler".to_owned(), 3));
-        assert!(entity(4).capability(host, &ENTITY_ITEMS, ()).is_none());
+        assert!(entity(4).capability(host, &ENTITY_ITEMS, ()).is_some());
     }
 
     #[cfg(test)]
@@ -756,12 +766,6 @@ pub mod tests {
         }
     }
     #[cfg(test)]
-    impl mod_api::prelude::LevelTickingBackend for Shelf {
-        fn level_in_place(&self, level: LevelRef) -> bool {
-            level == here()
-        }
-    }
-    #[cfg(test)]
     impl mod_api::prelude::BlockEntitiesBackend for Shelf {
         fn block_entity_kind(&self, _: BlockEntityRef) -> Option<BlockEntityTypeKey> {
             self.overstates.then(|| type_key("test:item_overstates"))
@@ -793,10 +797,7 @@ pub mod tests {
     #[cfg(test)]
     impl Backend for Shelf {}
     #[cfg(test)]
-    mod_api::impl_backend_areas!(
-        Shelf,
-        except(block_entities, items, level_blocks, level_ticking)
-    );
+    mod_api::impl_backend_areas!(Shelf, except(block_entities, items, level_blocks));
     #[cfg(test)]
     impl mod_api::prelude::ItemsBackendMut for Shelf {
         fn container_insert(
@@ -1322,7 +1323,8 @@ pub mod tests {
         let sticks = |n| Some(stack("minecraft:stick", n, 0));
         let apples = Some(stack("minecraft:apple", 3, 0));
         let mut world = two_chests([sticks(5), apples, sticks(4)]);
-        let only_sticks = |r: &ItemResource| r.item() == fixture_item_key("minecraft:stick");
+        let only_sticks =
+            |_: &dyn crate::Host, r: &ItemResource| r.item() == fixture_item_key("minecraft:stick");
         let moved = |world: &mut FakeHost, max| {
             let host: &mut dyn ServerHost = world;
             let from = here().capability(host, &ITEMS, FROM, None).unwrap();
@@ -1361,8 +1363,8 @@ pub mod tests {
                 Box::new(TakesMore),
                 Some("doubler"),
             );
-        let moved =
-            host.transaction(|host, tx| move_resources(host, &from, &liar, |_| true, 64, Some(tx)));
+        let moved = host
+            .transaction(|host, tx| move_resources(host, &from, &liar, |_, _| true, 64, Some(tx)));
         let owner = "doubler".to_owned();
         assert_eq!(
             moved,

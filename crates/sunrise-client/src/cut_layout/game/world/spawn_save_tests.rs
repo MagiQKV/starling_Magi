@@ -7,6 +7,10 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use sunrise_core::geometry::Vec3;
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase},
+    cold::ColdBase,
+};
 
 #[derive(Default)]
 struct SaveOnSpawnJoin {
@@ -31,24 +35,13 @@ impl Hooks for SaveOnSpawnJoin {
 #[test]
 #[ignore = "daily"]
 fn spawn_batches_refuse_saves_until_all_rows_are_published() {
-    for planned in [false, true] {
-        let root = PathBuf::from(std::env::var_os("SUNRISE_HOME").unwrap())
-            .join(format!("save-spawn-batch-{planned}"));
-        std::fs::create_dir_all(&root).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let succeeded = Arc::new(AtomicUsize::new(0));
-        visibility_unwind_tests::with_save_game(&root, |game| {
+    let root = PathBuf::from(std::env::var_os("SUNRISE_HOME").unwrap()).join("save-spawn-batch");
+    std::fs::create_dir_all(&root).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let succeeded = Arc::new(AtomicUsize::new(0));
+    visibility_unwind_tests::with_save_game(&root, |game| {
+        game.with_turn(|game, lp| {
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-            let mobs: Vec<_> = (1..=2)
-                .map(|i| {
-                    sunrise_sim::mobs::Mob::new(
-                        u32::MAX - i,
-                        kind.clone(),
-                        Vec3::new(5.0 + f64::from(i), 64.0, 5.0),
-                        0.0,
-                    )
-                })
-                .collect();
             let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
                 "save-spawn-batch",
                 Box::new(SaveOnSpawnJoin {
@@ -59,25 +52,27 @@ fn spawn_batches_refuse_saves_until_all_rows_are_published() {
             .into();
             mod_platform::testing::with_mods(mods, || {
                 mod_api::__private::mark_game_thread();
-                if planned {
-                    game.add_planned(
-                        mobs.into_iter()
-                            .map(sunrise_gameplay::game::spawner::Planned::Finalized)
-                            .collect(),
-                        Vec::new(),
-                        Vec::new(),
+                let _lease = sunrise_gameplay_common::game::transactions::SaveGateLease::enter();
+                for i in 1..=2u32 {
+                    let id = game.take_entity_id();
+                    let mob = sunrise_sim::mobs::Mob::new(kind.clone(), 0.0);
+                    let base = EntityBase::new(
+                        mod_api::EntityId::new(id).unwrap(),
+                        mob.kind.type_key,
+                        [0, 0, 0, id as i32],
+                        Vec3::new(5.0 + f64::from(i), 64.0, 5.0),
+                        DEFAULT_MAX_AIR,
                     );
-                } else {
-                    game.add_spawned(mobs, Vec::new(), Vec::new(), false);
+                    game.admit_new_mob(lp, base, ColdBase::new(), mob);
                 }
             });
             assert_eq!(calls.load(Ordering::SeqCst), 2);
             assert_eq!(succeeded.load(Ordering::SeqCst), 0);
-            assert_eq!(game.entities.mobs.len(), 2);
-            game.server.save.0.flush().unwrap();
-            assert!(game.server.save.0.load_entities(0, 0).unwrap().is_empty());
-            game.save_game().unwrap();
-            assert_eq!(game.server.save.0.load_entities(0, 0).unwrap().len(), 2);
+            assert_eq!(lp.common.lv.bodies.mobs.iter().len(), 2);
+            lp.lv.save.0.flush().unwrap();
+            assert!(lp.lv.save.0.load_entities(0, 0).unwrap().is_empty());
+            game.save_game(lp).unwrap();
+            assert_eq!(lp.lv.save.0.load_entities(0, 0).unwrap().len(), 2);
         });
-    }
+    });
 }

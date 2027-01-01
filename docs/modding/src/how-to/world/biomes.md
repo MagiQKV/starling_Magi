@@ -9,6 +9,7 @@ Use biome content, region declarations and level handles to control biome genera
 | Give my dimension its own biomes | `DimensionSettings::biome_source`: `Fixed`, `Checkerboard`, `MultiNoise` by preset, `End`, or `Points` for an explicit climate-point layout ([dimension shape](dimension-shape.md)) | Both |
 | Put my biomes among the Overworld's or the Nether's | `Registrar::declare_biome_region` with a weighted `BiomeRegion` ([biome regions](../content-mods/biome-regions.md)) | Both |
 | Know the biome at a position | `LevelRef::biome_at` on a server level, `LevelRef::client_biome` on a client | Server, client |
+| Read a biome's temperature or precipitation at a position | `LevelRef::biome_temperature_at`, `LevelRef::biome_precipitation_at` ([biome climate](#read-a-biomes-climate-at-a-position)) | Both |
 | Check a biome's tag membership | [`Host::level_biome_in_tag`](#check-biome-tags) | Both |
 | Find the nearest biome or tag | `LevelRef::find_closest_biome` with a `BiomeSearch` | Server |
 | Change a biome | `LevelRef::set_biome`, one 4x4x4 cell, as `/fillbiome` does | Server |
@@ -70,6 +71,29 @@ fn inspect(host: &dyn Host, level: LevelRef) {
 ```
 
 The table includes data packs and biome modifiers. Spawners describe the biome's own natural spawn lists, not a position-specific potential-spawn query.
+
+## Read a biome's climate at a position
+
+`LevelRef::biome_temperature_at(host, pos)` is `Biome.getTemperature(pos, level.getSeaLevel())`: the
+temperature of the biome at `pos`, with the frozen-ocean modifier and vanilla's altitude drop above
+`sea_level + 17` applied, so two positions in one biome can differ. `LevelRef::biome_precipitation_at`
+is `Biome.getPrecipitationAt` and asks that same temperature: `Some(Precipitation::None)` in a biome
+without precipitation, otherwise `Some(Precipitation::Rain)`, or `Some(Precipitation::Snow)` below
+0.15. A machine that predicts snow or loses efficiency with altitude reads these instead of the
+biome's own `BiomeProperties`, which stay position-free.
+
+```rust,ignore
+use mod_api::{Host, LevelRef, Precipitation};
+
+fn climate(host: &dyn Host, level: LevelRef, pos: [i32; 3]) {
+    let temperature = level.biome_temperature_at(host, pos);
+    let snows = level.biome_precipitation_at(host, pos) == Some(Precipitation::Snow);
+}
+```
+
+Both work on a server level (in place or parked) and on the client's own level. They read no chunk
+beyond the biome lookup, and answer `None` for a stale handle, a level unavailable on that side, an
+unloaded column or a client without resolved biome data.
 
 ## Read blended biome tints on the client
 

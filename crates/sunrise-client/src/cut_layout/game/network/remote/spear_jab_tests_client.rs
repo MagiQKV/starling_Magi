@@ -12,32 +12,41 @@ use sunrise_sim::motion::PlayerMotion;
 #[ignore = "daily"]
 fn a_spear_jab_sends_only_its_stab() {
     crate::game::native_entity_refs::tests::with_client_game(|game| {
-        let (mut peer, _writer) = super::connect_menu_test(game);
-        peer.set_read_timeout(Some(std::time::Duration::from_millis(50)))
-            .unwrap();
-        game.set_local_mode(sunrise_command::args::GameMode::Survival);
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.inventory[0] = Some(ItemStack::new("minecraft:iron_spear", 1));
-        game.selected = 0;
-        game.client.hand_strength.ticker = 100;
-        while peer.recv().is_ok() {}
-        game.yaw = 37.0;
-        assert!(game.remote_start_attack());
-        let mut sent = Vec::new();
-        while let Ok((id, bytes)) = peer.recv() {
-            match play::Serverbound::decode(id, &bytes) {
-                Ok(play::Serverbound::PlayerAction(a)) => sent.push(format!("action {}", a.action)),
-                Ok(
-                    play::Serverbound::MovePlayerPos(_)
-                    | play::Serverbound::MovePlayerPosRot(_)
-                    | play::Serverbound::MovePlayerRot(_),
-                ) => sent.push("move".into()),
-                _ => {}
+        game.with_here(|game, lp| {
+            let (mut peer, _writer) = super::connect_menu_test(game, lp);
+            peer.set_read_timeout(Some(std::time::Duration::from_millis(50)))
+                .unwrap();
+            game.set_local_mode(lp, sunrise_command::args::GameMode::Survival);
+            lp.common
+                .pl
+                .player
+                .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            lp.common.pl.inventory[0] = Some(ItemStack::new("minecraft:iron_spear", 1));
+            lp.common.pl.selected = 0;
+            game.client.hand_strength.ticker = 100;
+            while peer.recv().is_ok() {}
+            lp.common.pl.yaw = 37.0;
+            assert!(game.remote_start_attack(lp));
+            let mut sent = Vec::new();
+            while let Ok((id, bytes)) = peer.recv() {
+                match play::Serverbound::decode(id, &bytes) {
+                    Ok(play::Serverbound::PlayerAction(a)) => {
+                        sent.push(format!("action {}", a.action))
+                    }
+                    Ok(
+                        play::Serverbound::MovePlayerPos(_)
+                        | play::Serverbound::MovePlayerPosRot(_)
+                        | play::Serverbound::MovePlayerRot(_),
+                    ) => sent.push("move".into()),
+                    _ => {}
+                }
             }
-        }
-        assert_eq!(sent, ["action 8"]);
+            assert_eq!(sent, ["action 8"]);
+        });
     });
 }

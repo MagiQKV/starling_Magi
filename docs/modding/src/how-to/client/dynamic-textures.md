@@ -35,8 +35,10 @@ a hook that has it, such as `client_tick_post`, not from inside a draw.
 - **`release_dynamic_texture(id)`** frees it (`TextureManager.release`). A texture never released lasts until its mod
   unloads or the game ends.
 
-Calls are checked at once and applied in the order they were made, before the frame that follows; none is merged. The
-game keeps no copy of your pixels: keep your own if you need them again.
+Calls are checked at once: `create_dynamic_texture` allocates the GPU texture and uploads level 0 synchronously on the
+client thread (returning `DeviceRefused` and leaving the id free if the device refuses), while updates and releases are
+applied in the order they were made before the frame that follows; none is merged. The game keeps no copy of your
+pixels: keep your own if you need them again.
 
 ## Names and drawing
 
@@ -64,6 +66,7 @@ and `mip_levels` of 0 or past the full chain is `BadMipLevels`. There is no coun
 | `OutOfBounds` | a region not inside the mip level |
 | `BadMipLevels` | `mip_levels` of 0 or past the full chain, a `mip_level` the texture lacks, or a new size whose chain is shorter than the texture's levels |
 | `Unavailable` | nothing draws here: a server, or no window |
+| `DeviceRefused` | the graphics device refused the synchronous `create_dynamic_texture` allocation or upload; the id stays free |
 
 Match `DynamicTextureError` non-exhaustively.
 

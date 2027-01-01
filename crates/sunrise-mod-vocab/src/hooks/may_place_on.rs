@@ -14,6 +14,7 @@ pub trait Hooks {
     /// its default: never answer from those as if they were the server's.
     /// Answer `None` on a client where only a server can decide: the plant's
     /// default rule then predicts, and the server still decides.
+    /// World generation asks it too on worker threads, before the block's own rule: the level is the generating region, without light, weather or item tags; outside it reads are `None`.
     /// Version 2 is catalog metadata; rebuild for the `LevelSide` signature.
     /// A disabled owner's subscribed rule preserves a plant of this type already
     /// at the position or settling there, but does not authorize a new planting.

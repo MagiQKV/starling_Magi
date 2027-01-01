@@ -44,7 +44,37 @@ fn recipe_view(view: mod_api::RecipeView) -> Option<NativeRecipeView> {
             .collect(),
         fluid_inputs: view.fluid_inputs,
         fluid_outputs: view.fluid_outputs,
+        extra_inputs: view
+            .extra_inputs
+            .into_iter()
+            .filter_map(recipe_well)
+            .collect(),
+        extra_outputs: view
+            .extra_outputs
+            .into_iter()
+            .filter_map(recipe_well)
+            .collect(),
         note: view.note,
         action: view.action,
+    })
+}
+
+fn recipe_well(well: mod_api::RecipeWell) -> Option<NativeRecipeWell> {
+    let icon = match well.icon {
+        mod_api::WellIcon::Item(stack) => NativeWellIcon::Item(stack),
+        mod_api::WellIcon::Fluid(fluid) => NativeWellIcon::Fluid(fluid),
+        mod_api::WellIcon::Sprite { name, tint } => NativeWellIcon::Sprite { name, tint },
+        _ => {
+            log::warn!(
+                "E_RECIPE_WELL_ICON_UNSUPPORTED: panel_recipes refused an unsupported recipe well icon"
+            );
+            return None;
+        }
+    };
+    Some(NativeRecipeWell {
+        icon,
+        amount: well.amount,
+        unit: well.unit,
+        tooltip: well.tooltip,
     })
 }

@@ -108,9 +108,9 @@ pub struct OpenNativeMenu {
 pub struct SlotMoves {
     /// Each moved slot's position, or None for a slot a mod hid.
     pub(in crate::game) committed:
-        std::cell::RefCell<std::collections::HashMap<usize, Option<[f32; 2]>>>,
+        std::cell::RefCell<sunrise_core::fast_hash::FxHashMap<usize, Option<[f32; 2]>>>, // LOOKUP
     pub(in crate::game) pending:
-        std::cell::RefCell<std::collections::HashMap<usize, Option<[f32; 2]>>>,
+        std::cell::RefCell<sunrise_core::fast_hash::FxHashMap<usize, Option<[f32; 2]>>>, // LOOKUP
     /// How many moves changed a position, for the layout build's cache key.
     pub(in crate::game) count: std::cell::Cell<u32>,
 }
@@ -189,10 +189,20 @@ impl OpenNativeScreen {
         (ox, oy): (f32, f32),
         (x, y): (f32, f32),
     ) -> mod_api::MenuScreenFrame<'_> {
+        self.frame_in(batch.size(), (ox, oy), (x, y))
+    }
+
+    #[inline(always)]
+    pub(in crate::game) fn frame_in(
+        &self,
+        (w, h): (f32, f32),
+        (ox, oy): (f32, f32),
+        (x, y): (f32, f32),
+    ) -> mod_api::MenuScreenFrame<'_> {
         mod_api::MenuScreenFrame {
             origin: [ox, oy],
             pointer: [x as i32, y as i32],
-            gui_size: [batch.width as i32, batch.height as i32],
+            gui_size: [w as i32, h as i32],
             at: [x - ox, y - oy],
             data: &self.menu.data,
         }

@@ -59,6 +59,10 @@ impl<'a> BlockTables<'a> {
         Self { tag_items, ..self }
     }
 
+    pub(in crate::game) fn tag_items(&self) -> Option<&'a sunrise_items::items::Items> {
+        self.tag_items
+    }
+
     /// This view with one side's tables for the reads a world's data packs change: its level's
     /// suffocation rules (`GameItems::level_suffocation`) and its item table (`GameItems::items`).
     /// A block callback's level takes them once, when it is built, so a part reads in the

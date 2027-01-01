@@ -1944,7 +1944,7 @@ fn read_levels(t: Option<&Tag>) -> Levels {
 /// no style and no siblings is written as its string.
 fn plain_component(t: &Tag) -> Tag {
     if let Tag::Compound(c) = t
-        && let Some(text @ Tag::String(_)) = c.get(&"text".into())
+        && let Some(text @ Tag::String(_)) = c.get_str("text")
         && c.iter().all(|(k, v)| {
             k.to_string_lossy() == "text"
                 || (k.to_string_lossy() == "type"
@@ -2048,7 +2048,7 @@ impl WrittenBook {
         for tag in &self.page_tags {
             let resolved = resolve_page_tag(tag, &mut text);
             let plain = sunrise_game_data::component::name_text(&resolved).plain();
-            if plain.chars().count() > 32767 {
+            if sunrise_core::java_string::utf16_len(&plain) > 32767 {
                 return false;
             }
             pages.push(plain);
@@ -2338,6 +2338,17 @@ pub fn live_component_patch_matching(
 /// Persistent stacks use [`encode_components`] with the loaded catalog instead.
 pub fn component_snapshot(stack: &ItemStack) -> Option<Tag> {
     encode_persistent_components(stack, true, &|_| true)
+}
+
+/// `ItemStack.getComponents`: the item's prototype with the stack's patch over it.
+pub fn effective_components(
+    stack: &ItemStack,
+    items: &crate::items::Items,
+) -> sunrise_core::nbt::Compound {
+    sunrise_world::loot::copy::components_with_patch(
+        items.component_defaults.get(stack.item.as_ref()),
+        component_snapshot(stack).as_ref(),
+    )
 }
 
 /// Encode the persistable extra patch for a snapshot whose typed scalar already carries damage.
@@ -2955,6 +2966,7 @@ fn decode_components_map(
     // DataComponentPatch.CODEC visits NbtOps' compound entries in Java map
     // order; the last entry for the component type is the one it stores.
     let mut fuel = None;
+    let mut dye = None;
     for (key, v) in map {
         let key = key.to_string_lossy();
         match key.as_str() {
@@ -2964,6 +2976,14 @@ fn decode_components_map(
             }
             cooking_fuel::REMOVED | "!cooking_fuel" | "!:cooking_fuel" => {
                 fuel = Some((cooking_fuel::REMOVED, v));
+                continue;
+            }
+            "minecraft:dye" | "dye" | ":dye" => {
+                dye = Some(("minecraft:dye", v));
+                continue;
+            }
+            "!minecraft:dye" | "!dye" | "!:dye" => {
+                dye = Some(("!minecraft:dye", v));
                 continue;
             }
             _ => {}
@@ -3007,7 +3027,11 @@ fn decode_components_map(
     }
     if let Some((id, value)) = fuel {
         data.set_other(id, Some(value.clone()));
-    } else {
+    }
+    if let Some((id, value)) = dye {
+        data.set_other(id, Some(value.clone()));
+    }
+    if fuel.is_none() && dye.is_none() {
         data.other.sort_by(|a, b| a.0.cmp(&b.0));
     }
     if compact_banner {
@@ -3067,7 +3091,7 @@ fn villager_food_stack_override_and_removal() {
         .clone();
     info.villager_food = Some(4);
     let info = Some(&info);
-    use sunrise_world::loot::{LootData, PackOverlay};
+    use sunrise_world::loot::PackOverlay;
     let root = std::env::temp_dir().join(format!("sunrise-villager-food-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("items.json"), r#"{"test:meal":{}}"#).unwrap();
@@ -3078,22 +3102,23 @@ fn villager_food_stack_override_and_removal() {
     ]}]}]}"#;
     let files = [("loot_table/test:meal".into(), vec![table.to_vec()])];
     let defaults = sunrise_world::item_defaults::read(&root).unwrap();
-    let loot = LootData::load(&root, &PackOverlay::new(&files), &defaults).unwrap();
-    let rolled = loot.roll_split("test:meal", &mut sunrise_core::random::LegacyRandom::new(7));
+    let items = crate::items::Items::catalog(&root, &PackOverlay::new(&files), &defaults).unwrap();
+    let rows = crate::loot_predicate_tests::Rows::of_items(&items);
+    let mut rolled = crate::loot_predicate_tests::roll_named(
+        &items,
+        &rows,
+        &crate::loot_predicate_tests::StubReads::new(),
+        &crate::loot_predicate_tests::blank_facts(),
+        "test:meal",
+        &mut sunrise_core::random::LegacyRandom::new(7),
+    )
+    .unwrap();
     std::fs::remove_dir_all(root).unwrap();
-    let [rolled] = rolled.as_slice() else {
-        panic!("one meal should be rolled");
-    };
-
-    let mut stack = ItemStack::new(&rolled.item, rolled.count as u32);
+    assert_eq!(rolled.len(), 1, "one meal should be rolled");
+    let mut stack = rolled.remove(0);
     let id = "minecraft:villager_food";
-    assert_eq!(stack.villager_food(info), Some(4));
-    assert_eq!(rolled.components.len(), 3);
-    for ((key, tag), expected) in rolled.components.iter().zip([Some(7), None, Some(9)]) {
-        stack.data_mut().set_loot_component(key, tag);
-        assert_eq!(stack.villager_food(info), expected, "after {key}");
-        assert_eq!(stack.carries_component(None, id), expected.is_some());
-    }
+    assert_eq!(stack.villager_food(info), Some(9));
+    assert!(stack.carries_component(None, id));
     let saved = components_tag(0, stack.data()).unwrap();
     assert!(saved.get("!minecraft:villager_food").is_none());
     stack.extra = decode_components(Some(&saved)).1;
@@ -5130,6 +5155,14 @@ mod written_book_tests {
         assert!(!changed);
         assert!(book.resolved, "the book is still marked resolved");
         assert_eq!(book.pages, ["x"], "the raw pages stay");
+        // `String.length()` counts UTF-16 units: 16384 emoji are 32768 of them.
+        let mut emoji = WrittenBook {
+            pages: vec!["x".into()],
+            page_tags: vec![Tag::compound([("selector", Tag::String("@p".into()))])],
+            ..Default::default()
+        };
+        assert!(!emoji.resolve(|_| Some("\u{1f600}".repeat(16384))));
+        assert_eq!(emoji.pages, ["x"]);
     }
 
     /// `WrittenBookContent.CODEC` keeps the resolved flag through a save and a

@@ -97,7 +97,11 @@ impl Recorder {
 
 impl ServerGame<'_> {
     /// Run the workloads and write their lines to `output`.
-    pub(in crate::game::server_side) fn hot_paths(&mut self, output: &str) -> Result<()> {
+    pub(in crate::game::server_side) fn hot_paths(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        output: &str,
+    ) -> Result<()> {
         assert!(
             !self.options.execution_role.is_client(),
             "the benchmark requires a server Game"
@@ -112,23 +116,21 @@ impl ServerGame<'_> {
         // from the resources, as a world's opening sets them.
         self.build_registries();
         self.common.ui.registries.permission = 4;
-        // The levels' handles, which a world's opening publishes to mods.
-        self.reset_entity_residency();
         self.common
             .native_lifecycle
             .begin_open(Some(mod_api::Authority::DedicatedServer));
         if let Ok(mode) = std::env::var("SUNRISE_BLOCK_ENTITY_VIEW_BENCH") {
-            return self.hot_block_entity_view(&mut recorder, &mode);
+            return self.hot_block_entity_view(lp, &mut recorder, &mode);
         }
         match HotPathsMods::from_env()? {
             HotPathsMods::None => {
-                self.hot_ticks(&mut recorder)?;
-                self.hot_commands(&mut recorder)?;
-                self.hot_chunks(&mut recorder)?;
-                self.hot_mods(&mut recorder, false)
+                self.hot_ticks(lp, &mut recorder)?;
+                self.hot_commands(lp, &mut recorder)?;
+                self.hot_chunks(lp, &mut recorder)?;
+                self.hot_mods(lp, &mut recorder, false)
             }
-            HotPathsMods::Native => self.hot_mods(&mut recorder, true),
-            HotPathsMods::Fanout(count) => self.hot_hook_fanout(&mut recorder, count),
+            HotPathsMods::Native => self.hot_mods(lp, &mut recorder, true),
+            HotPathsMods::Fanout(count) => self.hot_hook_fanout(lp, &mut recorder, count),
         }
     }
 }

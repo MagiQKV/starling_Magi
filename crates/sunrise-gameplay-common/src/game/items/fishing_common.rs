@@ -1,8 +1,9 @@
 use sunrise_core::{
     geometry::{Aabb, Vec3},
-    random::{LegacyRandom, RandomSource},
+    random::{HookSyncRandom, RandomSource},
 };
 use sunrise_level::random_source;
+use sunrise_world::{linear_interpolation::LinearInterpolation, stepped_interpolation::PosRot};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum State {
@@ -11,17 +12,12 @@ pub enum State {
     Hooked(u32),
 }
 
+/// A bobber's body; its id, UUID, position, velocity and own random live in the store.
 pub struct Hook {
-    pub uuid: [i32; 4],
     pub attachment_lifetime: sunrise_mod_runtime::attachments::AttachmentLifetime,
-    pub join: sunrise_sim::join_seq::JoinSeq,
-    pub caster: Option<u32>,
-    pub caster_generation: sunrise_sim::join_seq::JoinSeq,
-    /// Its entity id, which a server's players track it under.
-    pub id: u32,
-    pub position: Vec3,
+    /// `Projectile.getOwner`: the player who cast it.
+    pub owner_ref: Option<sunrise_sim::store::owner::EntityOwner>,
     pub previous: Vec3,
-    pub velocity: Vec3,
     pub state: State,
     /// `FishingHook.hookedIn`: set in `onHitEntity`, transitioned to `State::Hooked` on the next tick.
     pub hooked_in: Option<u32>,
@@ -37,10 +33,14 @@ pub struct Hook {
     pub previous_yaw: f32,
     pub previous_pitch: f32,
     pub last_deflected_by: Option<u32>,
-    pub needs_sync: bool,
+    pub sync_delta: sunrise_sim::store::entity_store::SyncBits,
     pub tick_count: i32,
     pub life: i32,
     pub ground: sunrise_world::ground_support::GroundState,
+    /// `Entity.fallDistance`, which a powder snow block reads.
+    pub fall_distance: f64,
+    /// `Entity.stuckSpeedMultiplier`: a cobweb or powder snow it went through; the next move scales by it.
+    pub stuck: Vec3,
     pub nibble: i32,
     pub time_until_lured: i32,
     pub time_until_hooked: i32,
@@ -53,22 +53,14 @@ pub struct Hook {
     /// table its catch rolls and the wait it draws. None in water.
     pub medium: Option<HookMedium>,
     /// The position a server's update put it heading for.
-    pub lerp: HookLerp,
-    pub random: LegacyRandom,
+    pub lerp: LinearInterpolation,
+    /// `FishingHook.syncronizedRandom`, reseeded each tick; never the entity's own random.
+    pub sync_random: HookSyncRandom,
     /// The bobber's base entity state, which is never saved.
-    pub base: crate::game::native_entity_base::EntityBase,
+    pub base: crate::game::native_entity_base::NativeEntityBase,
 }
 
 sunrise_mod_runtime::impl_attachment_lifetime!(Hook);
-
-impl sunrise_sim::join_seq::Joined for Hook {
-    fn join_seq(&self) -> sunrise_sim::join_seq::JoinSeq {
-        self.join
-    }
-    fn set_join_seq(&mut self, join: sunrise_sim::join_seq::JoinSeq) {
-        self.join = join;
-    }
-}
 
 /// What a hook keeps of the mod's fishing medium it floats in, on the server.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -97,12 +89,19 @@ pub fn inside_medium(position: Vec3, medium: &mod_api::FishingMedium) -> bool {
     medium.surface.is_finite() && position.y < medium.surface.floor() + 1.0
 }
 
+/// `FishingHook.syncronizedRandom.setSeed`'s argument: the UUID's least bits xor the game time.
+pub fn synchronized_seed(uuid: [i32; 4], game_time: i64) -> i64 {
+    let least = (i64::from(uuid[2]) << 32) | i64::from(uuid[3] as u32);
+    least ^ game_time
+}
+
 /// `FishingHook.syncronizedRandom`, reseeded every tick from the hook's UUID and the game
 /// time so the server and its clients draw alike. Kept off the level's random,
 /// whose draws must stay in vanilla's order.
-pub fn synchronized_random(uuid: [i32; 4], game_time: i64) -> LegacyRandom {
-    let least = (i64::from(uuid[2]) << 32) | i64::from(uuid[3] as u32);
-    LegacyRandom::new(least ^ game_time)
+pub fn synchronized_random(uuid: [i32; 4], game_time: i64) -> HookSyncRandom {
+    let mut random = HookSyncRandom::for_hook(random_source::create());
+    random.set_seed(synchronized_seed(uuid, game_time));
+    random
 }
 
 /// `FishingHook.onSyncedDataUpdated` on DATA_BITING: the downward plunge,
@@ -126,60 +125,11 @@ pub fn resting(was: bool, at: Vec3, target: [f64; 3], sent: bool) -> bool {
     sent || (was && target[1] <= at.y + 1.0e-3)
 }
 
-/// `LinearInterpolationHandler`: where a server's update has a hook heading
-/// and the steps left (`DEFAULT_INTERPOLATION_STEPS` 3).
-#[derive(Default)]
-pub struct HookLerp {
-    pub(in crate::game) target: Vec3,
-    pub(in crate::game) steps: u32,
-}
-
-impl HookLerp {
-    /// `interpolateTo`: a new target restarts the steps, the same one does not.
-    pub fn start(&mut self, target: [f64; 3]) {
-        let target = Vec3::new(target[0], target[1], target[2]);
-        if self.steps == 0 || self.target != target {
-            self.target = target;
-            self.steps = 3;
-        }
-    }
-    /// `doInterpolate`: a step of the way there.
-    pub fn step(&mut self, at: Vec3) -> Vec3 {
-        if self.steps == 0 {
-            return at;
-        }
-        let n = f64::from(self.steps);
-        self.steps -= 1;
-        Vec3::new(
-            at.x + (self.target.x - at.x) / n,
-            at.y + (self.target.y - at.y) / n,
-            at.z + (self.target.z - at.z) / n,
-        )
-    }
-    /// `applyPredictedMovement`: what the hook moved by itself carries the
-    /// target along while it is heading there.
-    pub fn moved(&mut self, by: Vec3) {
-        if self.steps > 0 {
-            self.target = Vec3::new(
-                self.target.x + by.x,
-                self.target.y + by.y,
-                self.target.z + by.z,
-            );
-        }
-    }
-}
-
 impl Hook {
-    pub fn bounds(&self) -> Aabb {
-        bounds(self.position)
-    }
     /// `FishingHook.tick` returns before `applyEffectsFromBlocks` while it
     /// holds an entity.
     pub fn applies_block_effects(&self) -> bool {
         !matches!(self.state, State::Hooked(_))
-    }
-    pub fn id(&self) -> u32 {
-        self.id
     }
     /// `FishingHook.getHookedIn`, by entity id.
     pub fn hooked_in(&self) -> Option<u32> {
@@ -192,28 +142,76 @@ impl Hook {
     pub fn open_water(&self) -> bool {
         self.open_water
     }
+    /// `Entity.applyEffectsFromBlocks` after the bobber's move: cobwebs and powder snow make it stuck, bubble columns push; returns the columns it is at the top of.
+    pub fn apply_block_effects(
+        &mut self,
+        motion: sunrise_sim::motion::BodyMotion<'_>,
+        (from, to): (Vec3, Vec3),
+        (wanted, moved): (Vec3, Vec3),
+        vel: &mut Vec3,
+    ) -> Vec<sunrise_core::position::BlockPos> {
+        use sunrise_sim::falling_block::Inside;
+        let (world, facts) = (motion.world, motion.facts);
+        let registry = motion.collision.registry();
+        let mut tops = Vec::new();
+        let effects = sunrise_sim::falling_block::Effects {
+            bounds,
+            from,
+            to,
+            original: sunrise_sim::entities::move_applies(wanted, moved).then_some(wanted),
+        };
+        let stuck = sunrise_sim::falling_block::apply_effects_from_blocks_of(
+            effects,
+            vel,
+            &mut self.fall_distance,
+            &mut tops,
+            |p| match &*facts.get(world.block(p.x, p.y, p.z)).name {
+                "minecraft:cobweb" => Inside::Cobweb,
+                "minecraft:powder_snow" => Inside::PowderSnow,
+                _ => sunrise_sim::motion::bubble_column_at(
+                    world,
+                    registry,
+                    facts,
+                    motion.collision,
+                    p,
+                )
+                .map_or(Inside::Nothing, Inside::BubbleColumn),
+            },
+        );
+        if let Some(multiplier) = stuck {
+            self.stuck = multiplier;
+        }
+        tops
+    }
     /// A server's update of this client's own hook (`handleMoveEntity` also
     /// sets `onGround`).
-    pub fn move_to(&mut self, target: [f64; 3], on_ground: bool) {
-        self.ground.on_ground = resting(self.ground.on_ground, self.position, target, on_ground);
-        self.lerp.start(target);
+    pub fn move_to(&mut self, at: Vec3, target: [f64; 3], on_ground: bool) {
+        self.ground.on_ground = resting(self.ground.on_ground, at, target, on_ground);
+        let entity = PosRot {
+            position: at.components(),
+            yaw: self.yaw,
+            pitch: self.pitch,
+        };
+        self.lerp.interpolate_to(entity, Some(target), None);
     }
-    /// This client's own hook as its server tracks it: drawn, never ticked here.
-    pub fn remote(id: u32, at: Vec3, uuid: [i32; 4]) -> Self {
-        let mut random = random_source::entity();
-        // Entity initializes a local UUID before recreateFromPacket replaces it.
-        let _local_uuid = sunrise_sim::save::insecure_uuid(&mut random);
-        let _synchronized = random_source::create();
+    pub fn sync_delta(&self) -> sunrise_sim::store::entity_store::SyncBits {
+        self.sync_delta
+    }
+    pub fn request_sync(&mut self, bits: sunrise_sim::store::entity_store::SyncBits) {
+        self.sync_delta.insert(bits);
+    }
+    pub fn take_sync_delta(&mut self) -> sunrise_sim::store::entity_store::SyncBits {
+        std::mem::replace(
+            &mut self.sync_delta,
+            sunrise_sim::store::entity_store::SyncBits::EMPTY,
+        )
+    }
+    /// A hook a server sent (`handleAddEntity`), drawn and never ticked here; `at` seeds `previous`.
+    pub fn remote(at: Vec3) -> Self {
         Self {
-            uuid,
             attachment_lifetime: Default::default(),
-            join: sunrise_sim::join_seq::JoinSeq::UNJOINED,
-            caster: None,
-            caster_generation: sunrise_sim::join_seq::JoinSeq::UNJOINED,
-            id,
-            position: at,
+            owner_ref: None,
             previous: at,
-            velocity: Vec3::ZERO,
             state: State::Flying,
             hooked_in: None,
             left_owner: false,
@@ -222,10 +220,12 @@ impl Hook {
             previous_yaw: 0.0,
             previous_pitch: 0.0,
             last_deflected_by: None,
-            needs_sync: false,
+            sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
             tick_count: 0,
             life: 0,
             ground: Default::default(),
+            fall_distance: 0.0,
+            stuck: Vec3::ZERO,
             nibble: 0,
             time_until_lured: 0,
             time_until_hooked: 0,
@@ -235,8 +235,8 @@ impl Hook {
             luck: 0,
             lure: 0,
             medium: None,
-            lerp: HookLerp::default(),
-            random,
+            lerp: LinearInterpolation::default(),
+            sync_random: HookSyncRandom::for_hook(random_source::create()),
             base: Default::default(),
         }
     }

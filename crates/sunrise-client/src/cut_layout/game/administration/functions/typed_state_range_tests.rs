@@ -12,8 +12,8 @@ mod typed_state_range_read_tests {
         let game = fixture.game_mut();
         let source =
             std::path::PathBuf::from(std::env::var_os("SUNRISE_TYPED_RANGE_PACK").unwrap());
-        game.server.world_root = scratch.path().join("typed-range-world");
-        let target = game.server.world_root.join("datapacks/typed_ranges");
+        game.with_turn(|game, lp| {game.server.session.install_fixture_root(scratch.path().join("typed-range-world"));
+        let target = game.server.session.fixture_root_path().join("datapacks/typed_ranges");
         let preds = target.join("data/ranges/predicate");
         std::fs::create_dir_all(&preds).unwrap();
         std::fs::copy(source.join("pack.mcmeta"), target.join("pack.mcmeta")).unwrap();
@@ -23,7 +23,7 @@ mod typed_state_range_read_tests {
         }
         game.build_registries();
         game.set_allow_commands(true);
-        assert!(game.run_command("reload"));
+        assert!(game.run_command(lp, "reload"));
         assert!(
             game.server
                 .fns
@@ -60,43 +60,44 @@ mod typed_state_range_read_tests {
         }
         // The helper's empty resident column has not passed server loading.
         // Use actual streaming and forced-ticket paths, never a lit/status override.
-        game.world.chunks.remove(&(0, 0));
+        lp.common.lv.world.chunks.remove(&(0, 0));
         // Game::new pauses its placeholder streamer until world opening.
-        game.server.streaming.paused = false;
-        assert!(game.run_command("forceload add 0 0 15 15"));
-        game.update_chunk_tickets();
+        lp.lv.streaming.paused = false;
+        assert!(game.run_command(lp, "forceload add 0 0 15 15"));
+        game.update_chunk_tickets(lp);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        while !game.server.streaming.is_lit(0, 0) || !game.world.chunks.contains_key(&(0, 0)) {
-            let _ = game.server.streaming.update(&mut game.common.world);
-            game.spawn_loaded_entities();
+        while !lp.lv.streaming.is_lit(0, 0) || !lp.common.lv.world.chunks.contains_key(&(0, 0))
+        {
+            let _ = lp.lv.streaming.update(&mut lp.common.lv.world);
+            game.spawn_loaded_entities(lp);
             assert!(
                 std::time::Instant::now() < deadline,
                 "server column did not finish loading"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        game.spawn_loaded_entities();
-        game.update_chunk_tickets();
-        assert!(game.run_command("execute if loaded 0 200 0"));
-        assert!(game.run_command("scoreboard objectives add ranges dummy"));
+        game.spawn_loaded_entities(lp);
+        game.update_chunk_tickets(lp);
+        assert!(game.run_command(lp, "execute if loaded 0 200 0"));
+        assert!(game.run_command(lp, "scoreboard objectives add ranges dummy"));
         assert!(game.run_command(
-            "setblock 0 200 0 minecraft:chest[facing=north,type=single,waterlogged=false]"
+            lp, "setblock 0 200 0 minecraft:chest[facing=north,type=single,waterlogged=false]"
         ));
-        assert!(game.run_command("item replace block 0 200 0 container.0 with minecraft:stone 3"));
-        let chest = game.block_entity_nbt([0, 200, 0]).unwrap();
+        assert!(game.run_command(lp, "item replace block 0 200 0 container.0 with minecraft:stone 3"));
+        let chest = game.block_entity_nbt(lp, [0, 200, 0]).unwrap();
         let (expected_chest, _) = sunrise_core::nbt::parse_snbt(r#"{components:{},x:0,y:200,z:0,id:"minecraft:chest",Items:[{count:3,Slot:0b,id:"minecraft:stone"}]}"#).unwrap();
         assert_eq!(chest, expected_chest);
-        let clock = game.world.game_time;
+        let clock = game.level_data.game_time;
         let mut failures = Vec::new();
-        let mut callback = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        let mut callback = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
                             x: i32,
                             name: &str,
                             expected: bool| {
             for (sign, expected) in [("if", expected), ("unless", !expected)] {
                 for h in ["#r", "#s"] {
-                    assert!(game.run_command(&format!("scoreboard players set {h} ranges -99")));
+                    assert!(game.run_command(lp, &format!("scoreboard players set {h} ranges -99")));
                 }
-                game.run_command(&format!("execute store result score #r ranges store success score #s ranges positioned {x} 200 0 {sign} predicate ranges:{name}"));
+                game.run_command(lp, &format!("execute store result score #r ranges store success score #s ranges positioned {x} 200 0 {sign} predicate ranges:{name}"));
                 for h in ["#r", "#s"] {
                     let actual = game.score.board.score(h, "ranges").unwrap().value;
                     if actual != i32::from(expected) {
@@ -106,17 +107,17 @@ mod typed_state_range_read_tests {
                         ));
                     }
                 }
-                assert_eq!(game.block_entity_nbt([0, 200, 0]).as_ref(), Some(&chest));
-                assert_eq!(game.world.game_time, clock);
+                assert_eq!(game.block_entity_nbt(lp, [0, 200, 0]).as_ref(), Some(&chest));
+                assert_eq!(game.level_data.game_time, clock);
             }
         };
-        callback(game, 0, "always", true);
-        callback(game, 0, "never", false);
+        callback(game, lp, 0, "always", true);
+        callback(game, lp, 0, "never", false);
         for sign in ["if", "unless"] {
             for h in ["#r", "#s"] {
-                assert!(game.run_command(&format!("scoreboard players set {h} ranges -99")));
+                assert!(game.run_command(lp, &format!("scoreboard players set {h} ranges -99")));
             }
-            assert!(!game.run_command(&format!("execute store result score #r ranges store success score #s ranges positioned 0 200 0 {sign} predicate ranges:missing")));
+            assert!(!game.run_command(lp, &format!("execute store result score #r ranges store success score #s ranges positioned 0 200 0 {sign} predicate ranges:missing")));
             for h in ["#r", "#s"] {
                 assert_eq!(game.score.board.score(h, "ranges").unwrap().value, -99);
             }
@@ -124,11 +125,11 @@ mod typed_state_range_read_tests {
         for (i, facing) in ["north", "south", "west", "east"].iter().enumerate() {
             let x = 2 + 2 * i as i32;
             let wet = i % 2 == 1;
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 "setblock {x} 200 0 minecraft:chest[facing={facing},type=single,waterlogged={wet}]"
             )));
-            assert!(game.run_command(&format!("execute if loaded {x} 200 0")));
-            assert!(game.run_command(&format!("execute if block {x} 200 0 minecraft:chest[facing={facing},type=single,waterlogged={wet}]")));
+            assert!(game.run_command(lp, &format!("execute if loaded {x} 200 0")));
+            assert!(game.run_command(lp, &format!("execute if block {x} 200 0 minecraft:chest[facing={facing},type=single,waterlogged={wet}]")));
             for (name, want) in [
                 ("enum", matches!(*facing, "south" | "west")),
                 ("enum_max", *facing != "east"),
@@ -137,17 +138,17 @@ mod typed_state_range_read_tests {
                 ("inverted", false),
                 ("boolean", !wet),
             ] {
-                callback(game, x, name, want);
+                callback(game, lp, x, name, want);
             }
         }
-        assert!(game.run_command("setblock 10 199 0 minecraft:farmland"));
+        assert!(game.run_command(lp, "setblock 10 199 0 minecraft:farmland"));
         for age in [0, 2, 5, 7] {
-            assert!(game.run_command(&format!("setblock 10 200 0 minecraft:wheat[age={age}]")));
-            assert!(game.run_command("execute if loaded 10 200 0"));
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!("setblock 10 200 0 minecraft:wheat[age={age}]")));
+            assert!(game.run_command(lp, "execute if loaded 10 200 0"));
+            assert!(game.run_command(lp, &format!(
                 "execute if block 10 200 0 minecraft:wheat[age={age}]"
             )));
-            assert!(game.run_command("execute if block 10 199 0 minecraft:farmland"));
+            assert!(game.run_command(lp, "execute if block 10 199 0 minecraft:farmland"));
             for (name, want) in [
                 ("age", (2..=6).contains(&age)),
                 ("age_padded", (2..=6).contains(&age)),
@@ -155,16 +156,16 @@ mod typed_state_range_read_tests {
                 ("age_inverted", false),
                 ("age_exact", age == 5),
             ] {
-                callback(game, 10, name, want);
+                callback(game, lp, 10, name, want);
             }
         }
-        assert_eq!(game.block_entity_nbt([0, 200, 0]).as_ref(), Some(&chest));
-        assert_eq!(game.world.game_time, clock);
+        assert_eq!(game.block_entity_nbt(lp, [0, 200, 0]).as_ref(), Some(&chest));
+        assert_eq!(game.level_data.game_time, clock);
         assert!(
             failures.is_empty(),
             "typed state range failures:\n{}",
             failures.join("\n")
-        );
+        );});
     }
 
     #[test]
@@ -176,8 +177,8 @@ mod typed_state_range_read_tests {
         let game = fixture.game_mut();
         let source =
             std::path::PathBuf::from(std::env::var_os("SUNRISE_TYPED_RANGE_PACK").unwrap());
-        game.server.world_root = scratch.path().join("typed-direction-world");
-        let target = game.server.world_root.join("datapacks/typed_ranges");
+        game.with_turn(|game, lp| {game.server.session.install_fixture_root(scratch.path().join("typed-direction-world"));
+        let target = game.server.session.fixture_root_path().join("datapacks/typed_ranges");
         let preds = target.join("data/ranges/predicate");
         std::fs::create_dir_all(&preds).unwrap();
         std::fs::copy(source.join("pack.mcmeta"), target.join("pack.mcmeta")).unwrap();
@@ -187,7 +188,7 @@ mod typed_state_range_read_tests {
         }
         game.build_registries();
         game.set_allow_commands(true);
-        assert!(game.run_command("reload"));
+        assert!(game.run_command(lp, "reload"));
         assert!(
             game.server
                 .fns
@@ -224,24 +225,25 @@ mod typed_state_range_read_tests {
         }
         // The helper's empty resident column has not passed server loading.
         // Use actual streaming and forced-ticket paths, never a lit/status override.
-        game.world.chunks.remove(&(0, 0));
+        lp.common.lv.world.chunks.remove(&(0, 0));
         // Game::new pauses its placeholder streamer until world opening.
-        game.server.streaming.paused = false;
-        assert!(game.run_command("forceload add 0 0 15 15"));
-        game.update_chunk_tickets();
+        lp.lv.streaming.paused = false;
+        assert!(game.run_command(lp, "forceload add 0 0 15 15"));
+        game.update_chunk_tickets(lp);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        while !game.server.streaming.is_lit(0, 0) || !game.world.chunks.contains_key(&(0, 0)) {
-            let _ = game.server.streaming.update(&mut game.common.world);
-            game.spawn_loaded_entities();
+        while !lp.lv.streaming.is_lit(0, 0) || !lp.common.lv.world.chunks.contains_key(&(0, 0))
+        {
+            let _ = lp.lv.streaming.update(&mut lp.common.lv.world);
+            game.spawn_loaded_entities(lp);
             assert!(
                 std::time::Instant::now() < deadline,
                 "server column did not finish loading"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        game.spawn_loaded_entities();
-        game.update_chunk_tickets();
-        assert!(game.run_command("execute if loaded 0 200 0"));
+        game.spawn_loaded_entities(lp);
+        game.update_chunk_tickets(lp);
+        assert!(game.run_command(lp, "execute if loaded 0 200 0"));
 
         let cases = [
             (
@@ -268,7 +270,7 @@ mod typed_state_range_read_tests {
         for (name, prop, bounds) in &cases {
             std::fs::write(preds.join(format!("{name}.json")), serde_json::json!({"type":"minecraft:location_check","predicate":{"block":{"state":{prop.to_string():bounds}}}}).to_string()).unwrap();
         }
-        assert!(game.run_command("reload"));
+        assert!(game.run_command(lp, "reload"));
         assert_eq!(
             game.server
                 .fns
@@ -280,20 +282,20 @@ mod typed_state_range_read_tests {
                 .count(),
             17
         );
-        assert!(game.run_command("scoreboard objectives add ranges dummy"));
-        assert!(game.run_command("setblock 0 200 0 minecraft:chest"));
-        assert!(game.run_command("item replace block 0 200 0 container.0 with minecraft:stone 3"));
-        let chest = game.block_entity_nbt([0, 200, 0]).unwrap();
-        let clock = game.world.game_time;
-        let callback = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        assert!(game.run_command(lp, "scoreboard objectives add ranges dummy"));
+        assert!(game.run_command(lp, "setblock 0 200 0 minecraft:chest"));
+        assert!(game.run_command(lp, "item replace block 0 200 0 container.0 with minecraft:stone 3"));
+        let chest = game.block_entity_nbt(lp, [0, 200, 0]).unwrap();
+        let clock = game.level_data.game_time;
+        let callback = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
                         x: i32,
                         name: &str,
                         expected: bool| {
             for (sign, want) in [("if", expected), ("unless", !expected)] {
                 for h in ["#r", "#s"] {
-                    assert!(game.run_command(&format!("scoreboard players set {h} ranges -99")));
+                    assert!(game.run_command(lp, &format!("scoreboard players set {h} ranges -99")));
                 }
-                game.run_command(&format!("execute store result score #r ranges store success score #s ranges positioned {x} 200 0 {sign} predicate ranges:{name}"));
+                game.run_command(lp, &format!("execute store result score #r ranges store success score #s ranges positioned {x} 200 0 {sign} predicate ranges:{name}"));
                 for h in ["#r", "#s"] {
                     assert_eq!(
                         game.score.board.score(h, "ranges").unwrap().value,
@@ -301,38 +303,38 @@ mod typed_state_range_read_tests {
                         "{name}/{sign}/{h}"
                     );
                 }
-                assert_eq!(game.block_entity_nbt([0, 200, 0]).as_ref(), Some(&chest));
-                assert_eq!(game.world.game_time, clock);
+                assert_eq!(game.block_entity_nbt(lp, [0, 200, 0]).as_ref(), Some(&chest));
+                assert_eq!(game.level_data.game_time, clock);
             }
         };
         for facing in ["down", "up", "north", "south", "west", "east"] {
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 "setblock 2 200 0 minecraft:barrel[facing={facing}]"
             )));
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 "execute if block 2 200 0 minecraft:barrel[facing={facing}]"
             )));
-            assert!(game.run_command("execute if loaded 2 200 0"));
+            assert!(game.run_command(lp, "execute if loaded 2 200 0"));
             callback(
                 game,
-                2,
+                lp, 2,
                 "direction_span",
                 matches!(facing, "north" | "south" | "west"),
             );
-            callback(game, 2, "direction_reversed", false);
+            callback(game, lp, 2, "direction_reversed", false);
         }
         for (x, block) in [(4, "pointed_dripstone"), (6, "sulfur_spike")] {
             for vertical in ["up", "down"] {
-                assert!(game.run_command(&format!(
+                assert!(game.run_command(lp, &format!(
                     "setblock {x} 200 0 minecraft:{block}[vertical_direction={vertical}]"
                 )));
-                assert!(game.run_command(&format!(
+                assert!(game.run_command(lp, &format!(
                     "execute if block {x} 200 0 minecraft:{block}[vertical_direction={vertical}]"
                 )));
-                assert!(game.run_command(&format!("execute if loaded {x} 200 0")));
-                callback(game, x, "vertical_up", vertical == "up");
-                callback(game, x, "vertical_invalid", false);
+                assert!(game.run_command(lp, &format!("execute if loaded {x} 200 0")));
+                callback(game, lp, x, "vertical_up", vertical == "up");
+                callback(game, lp, x, "vertical_invalid", false);
             }
-        }
+        }})
     }
 }

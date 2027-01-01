@@ -54,37 +54,42 @@ fn each_console_listener_gets_the_original_overflow_count() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            // The queue's own tests cover retention and overflow. Drive the hook with local
-            // batches so unrelated threads cannot add lines or consume the first report.
-            let line = |level, message: &str, dropped| TappedLine {
-                level,
-                thread: "Server thread".into(),
-                message: message.into(),
-                dropped,
-            };
-            game.dispatch_console_lines(vec![
-                line(log::Level::Warn, "first in batch", 3),
-                line(log::Level::Info, "later in batch", 0),
-            ]);
-            game.dispatch_console_lines(vec![line(log::Level::Info, "next batch", 0)]);
-            let heard = heard.lock().unwrap();
-            let heard: Vec<_> = heard
-                .iter()
-                .map(|(level, thread, message, dropped)| {
-                    (level.as_str(), thread.as_str(), message.as_str(), *dropped)
-                })
-                .collect();
-            assert_eq!(
-                heard,
-                [
-                    ("WARN", "Server thread", "first in batch", 99),
-                    ("WARN", "Server thread", "first in batch", 3),
-                    ("INFO", "Server thread", "later in batch", 99),
-                    ("INFO", "Server thread", "later in batch", 0),
-                    ("INFO", "Server thread", "next batch", 99),
-                    ("INFO", "Server thread", "next batch", 0),
-                ]
-            );
+            game.with_turn(|game, lp| {
+                // The queue's own tests cover retention and overflow. Drive the hook with local
+                // batches so unrelated threads cannot add lines or consume the first report.
+                let line = |level, message: &str, dropped| TappedLine {
+                    level,
+                    thread: "Server thread".into(),
+                    message: message.into(),
+                    dropped,
+                };
+                game.dispatch_console_lines(
+                    lp,
+                    vec![
+                        line(log::Level::Warn, "first in batch", 3),
+                        line(log::Level::Info, "later in batch", 0),
+                    ],
+                );
+                game.dispatch_console_lines(lp, vec![line(log::Level::Info, "next batch", 0)]);
+                let heard = heard.lock().unwrap();
+                let heard: Vec<_> = heard
+                    .iter()
+                    .map(|(level, thread, message, dropped)| {
+                        (level.as_str(), thread.as_str(), message.as_str(), *dropped)
+                    })
+                    .collect();
+                assert_eq!(
+                    heard,
+                    [
+                        ("WARN", "Server thread", "first in batch", 99),
+                        ("WARN", "Server thread", "first in batch", 3),
+                        ("INFO", "Server thread", "later in batch", 99),
+                        ("INFO", "Server thread", "later in batch", 0),
+                        ("INFO", "Server thread", "next batch", 99),
+                        ("INFO", "Server thread", "next batch", 0),
+                    ]
+                );
+            });
         });
     });
 }
@@ -95,25 +100,27 @@ fn each_console_listener_gets_the_original_overflow_count() {
 #[ignore = "daily"]
 fn a_captured_command_returns_its_feedback() {
     with_guests(|game| {
-        let result = game.native_run_command_with_output("/time query gametime");
-        assert!(result.success);
-        assert_eq!(result.feedback.len(), 1, "{result:?}");
-        assert!(
-            result.feedback[0].starts_with("The game time is"),
-            "{result:?}"
-        );
-        let result = game.native_run_command_with_output(" time query gametime ");
-        assert!(result.success && result.feedback.len() == 1, "{result:?}");
-        let result = game.native_run_command_with_output("gamerule nosuchrule");
-        assert!(!result.success);
-        assert!(!result.feedback.is_empty());
-        assert!(
-            game.server.chat_capture.is_none(),
-            "the outer capture is put back"
-        );
-        // The same line through `run_command`'s path answers as the captured one does.
-        assert!(game.native_run_command("time query gametime"));
-        assert!(!game.native_run_command("gamerule nosuchrule"));
+        game.with_turn(|game, lp| {
+            let result = game.native_run_command_with_output(lp, "/time query gametime");
+            assert!(result.success);
+            assert_eq!(result.feedback.len(), 1, "{result:?}");
+            assert!(
+                result.feedback[0].starts_with("The game time is"),
+                "{result:?}"
+            );
+            let result = game.native_run_command_with_output(lp, " time query gametime ");
+            assert!(result.success && result.feedback.len() == 1, "{result:?}");
+            let result = game.native_run_command_with_output(lp, "gamerule nosuchrule");
+            assert!(!result.success);
+            assert!(!result.feedback.is_empty());
+            assert!(
+                game.server.chat_capture.is_none(),
+                "the outer capture is put back"
+            );
+            // The same line through `run_command`'s path answers as the captured one does.
+            assert!(game.native_run_command(lp, "time query gametime"));
+            assert!(!game.native_run_command(lp, "gamerule nosuchrule"));
+        });
     });
 }
 
@@ -122,11 +129,13 @@ fn a_captured_command_returns_its_feedback() {
 #[ignore = "daily"]
 fn the_dedicated_consoles_own_commands_are_not_reached() {
     with_guests(|game| {
-        for line in ["stop", "op nobody", "whitelist list", "ban nobody"] {
-            let result = game.native_run_command_with_output(line);
-            assert!(!result.success, "{line}: {result:?}");
-            assert!(!result.feedback.is_empty(), "{line}");
-        }
+        game.with_turn(|game, lp| {
+            for line in ["stop", "op nobody", "whitelist list", "ban nobody"] {
+                let result = game.native_run_command_with_output(lp, line);
+                assert!(!result.success, "{line}: {result:?}");
+                assert!(!result.feedback.is_empty(), "{line}");
+            }
+        })
     });
 }
 
@@ -136,25 +145,27 @@ fn the_dedicated_consoles_own_commands_are_not_reached() {
 #[ignore = "daily"]
 fn a_blank_line_or_no_server_runs_nothing() {
     with_guests(|game| {
-        for blank in ["", "   ", "/", " / ", "/   "] {
+        game.with_turn(|game, lp| {
+            for blank in ["", "   ", "/", " / ", "/   "] {
+                assert_eq!(
+                    game.native_run_command_with_output(lp, blank),
+                    CommandResult::default(),
+                    "{blank:?}"
+                );
+            }
+            assert!(game.server.chat_capture.is_none(), "nothing was captured");
+            let host = game.server.lan.take();
             assert_eq!(
-                game.native_run_command_with_output(blank),
-                CommandResult::default(),
-                "{blank:?}"
+                game.native_run_command_with_output(lp, "time query gametime"),
+                CommandResult::default()
             );
-        }
-        assert!(game.server.chat_capture.is_none(), "nothing was captured");
-        let host = game.server.lan.take();
-        assert_eq!(
-            game.native_run_command_with_output("time query gametime"),
-            CommandResult::default()
-        );
-        assert!(!game.native_run_command("time query gametime"));
-        game.server.lan = host;
-        assert!(
-            game.native_run_command_with_output("time query gametime")
-                .success
-        );
+            assert!(!game.native_run_command(lp, "time query gametime"));
+            game.server.lan = host;
+            assert!(
+                game.native_run_command_with_output(lp, "time query gametime")
+                    .success
+            );
+        });
     });
 }
 
@@ -198,53 +209,58 @@ fn native_console_delivers_all_source_feedback_in_order() {
         .into(),
         || {
             with_guests(|game| {
-                game.build_registries();
-                game.register_native_commands();
-                assert!(
-                    game.ui
-                        .rules
-                        .set("send_command_feedback", Value::Bool(false))
-                );
-                assert!(!game.ui.rules.bool_at(SEND_COMMAND_FEEDBACK));
+                game.with_turn(|game, lp| {
+                    game.build_registries();
+                    game.register_native_commands(lp);
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("send_command_feedback", Value::Bool(false))
+                    );
+                    assert!(!game.ui.rules.bool_at(SEND_COMMAND_FEEDBACK));
 
-                let (send, receive) = std::sync::mpsc::channel();
-                assert!(!Commands::run_command_with_feedback(
-                    game,
-                    "/feedback_probe",
-                    send
-                ));
-                let mut output = receive.try_iter();
-                let long = "€".repeat(1500);
-                let Some(Ok(CommandFeedback::Success(first))) = output.next() else {
-                    panic!("expected the command's first success message");
-                };
-                assert_eq!(first.content, TextContent::Literal(long.clone()));
-                assert_eq!(first.style.bold, Some(true));
-                for index in 1..300 {
-                    let Some(Ok(CommandFeedback::Success(line))) = output.next() else {
-                        panic!("missing success message {index}");
+                    let (send, receive) = std::sync::mpsc::channel();
+                    assert!(!Commands::run_command_with_feedback(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        "/feedback_probe",
+                        send
+                    ));
+                    let mut output = receive.try_iter();
+                    let long = "€".repeat(1500);
+                    let Some(Ok(CommandFeedback::Success(first))) = output.next() else {
+                        panic!("expected the command's first success message");
                     };
-                    assert_eq!(line.content, TextContent::Literal(format!("line {index}")));
-                }
-                let Some(Ok(CommandFeedback::Failure(error))) = output.next() else {
-                    panic!("a failed command must deliver its error after earlier successes");
-                };
-                assert!(
-                    matches!(error.style.color.as_deref(), Some("red" | "#FF5555")),
-                    "the error keeps its red style"
-                );
-                assert_eq!(
-                    output.next(),
-                    None,
-                    "the nested command's output stays separate"
-                );
+                    assert_eq!(first.content, TextContent::Literal(long.clone()));
+                    assert_eq!(first.style.bold, Some(true));
+                    for index in 1..300 {
+                        let Some(Ok(CommandFeedback::Success(line))) = output.next() else {
+                            panic!("missing success message {index}");
+                        };
+                        assert_eq!(line.content, TextContent::Literal(format!("line {index}")));
+                    }
+                    let Some(Ok(CommandFeedback::Failure(error))) = output.next() else {
+                        panic!("a failed command must deliver its error after earlier successes");
+                    };
+                    assert!(
+                        matches!(error.style.color.as_deref(), Some("red" | "#FF5555")),
+                        "the error keeps its red style"
+                    );
+                    assert_eq!(
+                        output.next(),
+                        None,
+                        "the nested command's output stays separate"
+                    );
 
-                let plain = Commands::run_command_with_output(game, "feedback_probe");
-                assert!(!plain.success);
-                assert_eq!(plain.feedback.len(), 301);
-                assert_eq!(plain.feedback[0], long);
-                assert_eq!(plain.feedback[299], "line 299");
-                assert!(!plain.feedback[300].is_empty());
+                    let plain = Commands::run_command_with_output(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        "feedback_probe",
+                    );
+                    assert!(!plain.success);
+                    assert_eq!(plain.feedback.len(), 301);
+                    assert_eq!(plain.feedback[0], long);
+                    assert_eq!(plain.feedback[299], "line 299");
+                    assert!(!plain.feedback[300].is_empty());
+                });
             })
         },
     );
@@ -361,23 +377,24 @@ fn native_console_delivers_delayed_game_test_summary_and_closes() {
         .into(),
         || {
             with_guests(|game| {
+                game.with_turn(|game, lp| {
                 game.build_registries();
-                game.reload_datapacks(false, &[]).unwrap();
-                let layout = game.world.layout();
+                game.reload_datapacks(lp, false, &[]).unwrap();
+                let layout = lp.common.lv.world.layout();
                 for cx in -2..=2 {
                     for cz in -2..=2 {
-                        game.world.chunks.insert(
+                        lp.common.lv.world.chunks.insert(
                             (cx, cz),
                             Arc::new(sunrise_client::chunk::Chunk::with_layout(cx, cz, layout)),
                         );
-                        let _ = game
+                        let _ = lp.common.lv
                             .block_ticks
                             .add_empty_chunk(sunrise_core::position::ChunkPos::new(cx, cz));
                     }
                 }
                 let (send, receive) = std::sync::mpsc::channel();
                 assert!(Commands::run_command_with_feedback(
-                    game,
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
                     "test run feedback_probe:*",
                     send,
                 ));
@@ -399,7 +416,7 @@ fn native_console_delivers_delayed_game_test_summary_and_closes() {
                 );
 
                 for _ in 0..8 {
-                    game.tick_game_tests();
+                    game.tick_game_tests(lp);
                 }
                 let delayed: Vec<_> = receive.try_iter().collect();
                 assert_eq!(delayed.len(), 4, "{delayed:?}");
@@ -444,12 +461,13 @@ fn native_console_delivers_delayed_game_test_summary_and_closes() {
                 );
 
                 let plain =
-                    Commands::run_command_with_output(game, "test run minecraft:always_pass");
+                    Commands::run_command_with_output(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, "test run minecraft:always_pass");
                 assert!(plain.success);
                 assert_eq!(plain.feedback.len(), 2, "{plain:?}");
                 for _ in 0..8 {
-                    game.tick_game_tests();
+                    game.tick_game_tests(lp);
                 }
+            })
             })
         },
     );
@@ -463,64 +481,69 @@ fn native_console_delivers_delayed_game_test_summary_and_closes() {
 fn native_console_msg_routes_outgoing_confirmation_to_source() {
     use std::sync::mpsc::TryRecvError;
     with_guests(|game| {
-        game.build_registries();
-        let (tx12, rx12) = std::sync::mpsc::channel();
-        let (tx13, rx13) = std::sync::mpsc::channel();
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .guests
-            .update_all(|guest| {
-                let tx = if guest.conn == 12 {
-                    tx12.clone()
-                } else {
-                    tx13.clone()
-                };
-                guest.sender = sunrise_client::lan::PlayerSender::new(tx, Arc::default());
-            });
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            let (tx12, rx12) = std::sync::mpsc::channel();
+            let (tx13, rx13) = std::sync::mpsc::channel();
+            game.server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update_all(|guest| {
+                    let tx = if guest.conn == 12 {
+                        tx12.clone()
+                    } else {
+                        tx13.clone()
+                    };
+                    guest.sender = sunrise_client::lan::PlayerSender::new(tx, Arc::default());
+                });
 
-        let (send, receive) = std::sync::mpsc::channel();
-        assert!(Commands::run_command_with_feedback(
-            game,
-            "msg guest12 hello there",
-            send,
-        ));
-        for guest in &game.server.lan.as_ref().unwrap().hub.guests {
-            guest.sender.flush();
-        }
-        let messages: Vec<_> = receive.try_iter().collect();
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        let Ok(CommandFeedback::System(outgoing)) = &messages[0] else {
-            panic!("expected outgoing system confirmation: {:?}", messages[0]);
-        };
-        assert_eq!(
-            translation_key(outgoing),
-            Some("commands.message.display.outgoing")
-        );
-        assert_eq!(outgoing.style.italic, Some(true));
-        assert!(matches!(
-            receive.try_recv(),
-            Err(TryRecvError::Disconnected)
-        ));
+            let (send, receive) = std::sync::mpsc::channel();
+            assert!(Commands::run_command_with_feedback(
+                &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                "msg guest12 hello there",
+                send,
+            ));
+            for guest in &game.server.lan.as_ref().unwrap().hub.guests {
+                guest.sender.flush();
+            }
+            let messages: Vec<_> = receive.try_iter().collect();
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            let Ok(CommandFeedback::System(outgoing)) = &messages[0] else {
+                panic!("expected outgoing system confirmation: {:?}", messages[0]);
+            };
+            assert_eq!(
+                translation_key(outgoing),
+                Some("commands.message.display.outgoing")
+            );
+            assert_eq!(outgoing.style.italic, Some(true));
+            assert!(matches!(
+                receive.try_recv(),
+                Err(TryRecvError::Disconnected)
+            ));
 
-        // The target's copy is private chat with the incoming whisper type (`Hub::whisper`'s
-        // delivery, which respects the recipient's chat visibility), not system chat.
-        let received12 = guest_disguised_chats(&rx12);
-        assert_eq!(received12, ["hello there"]);
-        assert!(
-            guest_chats(&rx12).is_empty(),
-            "no system chat for the target"
-        );
-        assert!(guest_chats(&rx13).is_empty());
-        assert!(guest_disguised_chats(&rx13).is_empty());
+            // The target's copy is private chat with the incoming whisper type (`Hub::whisper`'s
+            // delivery, which respects the recipient's chat visibility), not system chat.
+            let received12 = guest_disguised_chats(&rx12);
+            assert_eq!(received12, ["hello there"]);
+            assert!(
+                guest_chats(&rx12).is_empty(),
+                "no system chat for the target"
+            );
+            assert!(guest_chats(&rx13).is_empty());
+            assert!(guest_disguised_chats(&rx13).is_empty());
 
-        let plain = Commands::run_command_with_output(game, "msg guest12 second whisper");
-        assert!(plain.success);
-        assert_eq!(plain.feedback.len(), 1, "{plain:?}");
-        assert!(plain.feedback[0].contains("guest12"), "{plain:?}");
-        assert!(plain.feedback[0].contains("second whisper"), "{plain:?}");
+            let plain = Commands::run_command_with_output(
+                &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                "msg guest12 second whisper",
+            );
+            assert!(plain.success);
+            assert_eq!(plain.feedback.len(), 1, "{plain:?}");
+            assert!(plain.feedback[0].contains("guest12"), "{plain:?}");
+            assert!(plain.feedback[0].contains("second whisper"), "{plain:?}");
+        });
     });
 }
 
@@ -533,71 +556,88 @@ fn native_console_runs_in_world_spawn_level_and_restores_dimension() {
     use std::sync::mpsc::TryRecvError;
     use sunrise_gameplay_common::game::Dim;
     with_guests(|game| {
-        game.build_registries();
-        let stone = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:stone")
-            .unwrap();
-        let overworld_layout = game.world.layout();
-        game.world.chunks.insert(
-            (0, 0),
-            Arc::new(sunrise_client::chunk::Chunk::with_layout(
-                0,
-                0,
-                overworld_layout,
-            )),
-        );
-        let _ = game
-            .block_ticks
-            .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0));
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            let overworld_layout = lp.common.lv.world.layout();
+            lp.common.lv.world.chunks.insert(
+                (0, 0),
+                Arc::new(sunrise_client::chunk::Chunk::with_layout(
+                    0,
+                    0,
+                    overworld_layout,
+                )),
+            );
+            let _ = lp
+                .common
+                .lv
+                .block_ticks
+                .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0));
 
-        game.enter_command_level(Dim::Nether).unwrap();
-        let nether_layout = game.world.layout();
-        game.world.chunks.insert(
-            (0, 0),
-            Arc::new(sunrise_client::chunk::Chunk::with_layout(
-                0,
-                0,
-                nether_layout,
-            )),
-        );
-        let _ = game
-            .block_ticks
-            .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0));
-        assert_eq!(game.dim, Dim::Nether);
+            (lp.common.lv.dim() != Dim::Nether && !game.common.options.execution_role.is_client())
+                .then_some(lp.common.lv.dim())
+                .filter(|_| game.set_root_dim(lp, Dim::Nether).is_ok())
+                .expect("entered Nether");
+            let nether_layout = lp.common.lv.world.layout();
+            lp.common.lv.world.chunks.insert(
+                (0, 0),
+                Arc::new(sunrise_client::chunk::Chunk::with_layout(
+                    0,
+                    0,
+                    nether_layout,
+                )),
+            );
+            let _ = lp
+                .common
+                .lv
+                .block_ticks
+                .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0));
+            assert_eq!(lp.common.lv.dim(), Dim::Nether);
 
-        let (send, receive) = std::sync::mpsc::channel();
-        assert!(Commands::run_command_with_feedback(
-            game,
-            "setblock 1 64 1 minecraft:stone",
-            send,
-        ));
-        assert_eq!(game.dim, Dim::Nether, "previous dimension must be restored");
-        assert_ne!(
-            game.world.block(1, 64, 1),
-            stone,
-            "nether must stay untouched"
-        );
-        let messages: Vec<_> = receive.try_iter().collect();
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        assert!(matches!(
-            &messages[0],
-            Ok(CommandFeedback::Success(text))
-                if translation_key(text) == Some("commands.setblock.success")
-        ));
-        assert!(matches!(
-            receive.try_recv(),
-            Err(TryRecvError::Disconnected)
-        ));
+            let (send, receive) = std::sync::mpsc::channel();
+            assert!(Commands::run_command_with_feedback(
+                &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                "setblock 1 64 1 minecraft:stone",
+                send,
+            ));
+            assert_eq!(
+                lp.common.lv.dim(),
+                Dim::Nether,
+                "previous dimension must be restored"
+            );
+            assert_ne!(
+                lp.common.lv.world.block(1, 64, 1),
+                stone,
+                "nether must stay untouched"
+            );
+            let messages: Vec<_> = receive.try_iter().collect();
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            assert!(matches!(
+                &messages[0],
+                Ok(CommandFeedback::Success(text))
+                    if translation_key(text) == Some("commands.setblock.success")
+            ));
+            assert!(matches!(
+                receive.try_recv(),
+                Err(TryRecvError::Disconnected)
+            ));
 
-        game.enter_command_level(Dim::Overworld).unwrap();
-        assert_eq!(
-            game.world.block(1, 64, 1),
-            stone,
-            "command must run in the world spawn level"
-        );
+            (lp.common.lv.dim() != Dim::Overworld
+                && !game.common.options.execution_role.is_client())
+            .then_some(lp.common.lv.dim())
+            .filter(|_| game.set_root_dim(lp, Dim::Overworld).is_ok())
+            .expect("entered Overworld");
+            assert_eq!(
+                lp.common.lv.world.block(1, 64, 1),
+                stone,
+                "command must run in the world spawn level"
+            );
+        });
     });
 }
 
@@ -607,21 +647,23 @@ fn native_console_runs_in_world_spawn_level_and_restores_dimension() {
 #[ignore = "daily"]
 fn a_nested_capture_leaves_the_outer_one_as_it_was() {
     with_guests(|game| {
-        let outer = game
-            .server
-            .chat_capture
-            .replace(vec![sunrise_game_data::text::Text::literal("outer line")]);
-        let result = game.native_run_command_with_output("time query gametime");
-        assert!(result.success && result.feedback.len() == 1, "{result:?}");
-        let kept: Vec<String> = game
-            .server
-            .chat_capture
-            .take()
-            .unwrap()
-            .iter()
-            .map(|t| t.plain())
-            .collect();
-        assert_eq!(kept, ["outer line"]);
-        game.server.chat_capture = outer;
+        game.with_turn(|game, lp| {
+            let outer = game
+                .server
+                .chat_capture
+                .replace(vec![sunrise_game_data::text::Text::literal("outer line")]);
+            let result = game.native_run_command_with_output(lp, "time query gametime");
+            assert!(result.success && result.feedback.len() == 1, "{result:?}");
+            let kept: Vec<String> = game
+                .server
+                .chat_capture
+                .take()
+                .unwrap()
+                .iter()
+                .map(|t| t.plain())
+                .collect();
+            assert_eq!(kept, ["outer line"]);
+            game.server.chat_capture = outer;
+        });
     });
 }

@@ -1,0 +1,5 @@
+{
+  "template": "minecraft:arrow",
+  "item": "entity_type_arrow:shaft_tip",
+  "base_damage": 3.5
+}

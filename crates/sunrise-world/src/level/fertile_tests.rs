@@ -28,7 +28,7 @@ impl LevelAccess for Growth {
     fn is_loaded(&self, pos: BlockPos) -> bool {
         self.inner.is_loaded(pos)
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         self.inner.random()
     }
     fn game_time(&self) -> i64 {
@@ -110,9 +110,8 @@ fn a_soils_fertile_answer_sets_the_crops_growth_speed() {
         }
     };
     level.set_raw(crop, wheat);
-    let speed = |level: &mut Growth, ticks: &mut Ticks| {
-        b.sim(level, ticks).crop_growth_speed(b.block(wheat), crop)
-    };
+    let speed =
+        |level: &mut Growth, ticks: &mut Ticks| b.sim(level, ticks).crop_growth_speed(wheat, crop);
 
     // One farmland under the wheat, stone around it: 1 + 1 dry, 1 + 3 moist.
     ground(&mut level, under, farmland(0), false);

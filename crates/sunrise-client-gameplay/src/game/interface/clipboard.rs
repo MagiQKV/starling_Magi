@@ -88,7 +88,10 @@ impl crate::game::ClientGame<'_> {
     /// a search box, the anvil's name, the title screens' and the options'
     /// fields, the LAN port, a dialog's input, the command box and the edit
     /// screens of the jigsaw, structure and test blocks.
-    pub(in crate::game::client_side) fn text_input_focused(&self) -> bool {
+    pub(in crate::game::client_side) fn text_input_focused(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> bool {
         self.mounted_widget_captures_input()
             || (self.client.screen == Screen::Chat && self.client.title.0.is_none())
             || self.client.sign_edit.is_some()
@@ -98,8 +101,8 @@ impl crate::game::ClientGame<'_> {
             )
             || (self.client.screen == Screen::Creative
                 && self.client.creative_screen.0.tab().search)
-            || self.recipe_search_focused()
-            || self.station_typing()
+            || self.recipe_search_focused(lp)
+            || self.station_typing(lp)
             || self.dialog_typing()
             || self.mod_browser_typing()
             || matches!(

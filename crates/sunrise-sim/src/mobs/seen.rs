@@ -54,8 +54,8 @@ pub struct Seen {
     pub caravan: u32,
     /// A schooling fish's leader and how many fish follow it.
     pub school: (Option<u32>, i32),
-    /// `MobExtra::section` and `section_seq`.
-    pub section: ([i32; 3], u64),
+    /// The entity-section seat the store lists this mob at (`EntitySectionStorage` order).
+    pub section: crate::store::section_index::SectionSeat,
     /// A wandering trader's despawn delay.
     pub delay: i32,
     /// `getLastHurtByMob` and its timestamp.
@@ -79,6 +79,12 @@ pub struct Seen {
     pub hitbox: Aabb,
     /// `isPushable` and pushed by others (`Entity.push(Entity)` moves it).
     pub pushable: bool,
+    /// Pushable when not climbing, suppressed while on a climbable block.
+    pub climbable_suppressed_push: bool,
+    /// Whether the mob is climbing.
+    pub climbing: bool,
+    /// Whether the mob is fall flying.
+    pub fall_flying: bool,
     /// A sleeping villager, wandering trader or fox vetoes its own `push(Entity)`.
     pub sleeping: bool,
     /// A cold strider (`Strider.isSuffocating`).
@@ -106,7 +112,7 @@ pub struct Seen {
     pub silent: bool,
     /// `Cat.isLying` or `isRelaxStateOne`.
     pub lying: bool,
-    /// `Entity.isVehicle` or `isPassenger`.
+    /// Whether this mob carries a passenger or rides a vehicle.
     pub ridden: bool,
     pub is_vehicle: bool,
     /// `Attributes.KNOCKBACK_RESISTANCE`.
@@ -121,10 +127,87 @@ pub struct Seen {
     pub huntable: bool,
     /// A happy ghast's `isOnStillTimeout` (a player on its back holds it).
     pub still: bool,
-    /// `Entity.isVehicle`: something rides it.
+    /// Whether something rides this mob.
     pub carrying: bool,
 }
 impl Seen {
+    /// An empty row of `kind` for `Mob::seen_into` to overwrite in full.
+    fn blank(kind: Arc<MobType>) -> Self {
+        let none_box = Aabb::new(Vec3::ZERO, Vec3::ZERO);
+        Self {
+            species: kind.species,
+            kind,
+            in_water: false,
+            playing_dead: false,
+            last_damage: None,
+            id: 0,
+            position: Vec3::ZERO,
+            bounds: none_box,
+            eye_y: 0.0,
+            alive: false,
+            removed: false,
+            invulnerable: false,
+            baby: false,
+            in_love: false,
+            tame: false,
+            bred: false,
+            owner: None,
+            hostile: false,
+            target: None,
+            health: 0.0,
+            max_health: 0.0,
+            variant: 0,
+            size: 0,
+            color: 0,
+            job: None,
+            bed: None,
+            yaw: 0.0,
+            velocity: Vec3::ZERO,
+            known_speed: Vec3::ZERO,
+            leash: None,
+            caravan: 0,
+            school: (None, 0),
+            section: crate::store::section_index::SectionSeat { section: 0, at: 0 },
+            delay: 0,
+            hurt_by: None,
+            invisible: false,
+            cover: visibility::Cover::default(),
+            panicking: false,
+            active_raid: false,
+            opened_chest: None,
+            passenger: false,
+            vehicle: None,
+            hitbox: none_box,
+            pushable: false,
+            climbable_suppressed_push: false,
+            climbing: false,
+            fall_flying: false,
+            sleeping: false,
+            cold_strider: false,
+            category: "misc",
+            potential_job: None,
+            meeting: None,
+            profession: None,
+            custom_profession: None,
+            secondary_variant: 0,
+            xp: 0,
+            villager: None,
+            stats: [0.0; 3],
+            sitting: false,
+            silent: false,
+            lying: false,
+            ridden: false,
+            is_vehicle: false,
+            knockback_resistance: 0.0,
+            effects: Vec::new(),
+            hunted_recently: false,
+            hurt_recently: false,
+            huntable: false,
+            still: false,
+            carrying: false,
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn assert_same_projection(&self, expected: &Self) {
         let Self {
@@ -172,6 +255,9 @@ impl Seen {
             vehicle,
             hitbox,
             pushable,
+            climbable_suppressed_push,
+            climbing,
+            fall_flying,
             sleeping,
             cold_strider,
             category,
@@ -239,6 +325,9 @@ impl Seen {
             passenger,
             vehicle,
             pushable,
+            climbable_suppressed_push,
+            climbing,
+            fall_flying,
             sleeping,
             cold_strider,
             category,
@@ -329,7 +418,7 @@ impl Seen {
     /// Whether `canBeCollidedWith` can ever hold for this kind: the slots
     /// [`MobWorld::others_solid`] lists.
     pub fn may_block_mobs(&self) -> bool {
-        matches!(self.species, Species::Shulker | Species::HappyGhast)
+        may_block_mobs(self.species)
     }
     /// This snapshot as an obstacle for [`crate::entity_solids::Solids`].
     pub fn solid_candidate(&self) -> crate::entity_solids::Candidate {
@@ -348,8 +437,15 @@ impl Seen {
     }
     /// `LivingEntity.hasEffect`, by id without namespace.
     pub fn has_effect(&self, effect: &str) -> bool {
-        self.effects.contains(&effect)
+        has_effect(&self.effects, effect)
     }
+}
+/// Whether `canBeCollidedWith` can ever hold for `species`.
+fn may_block_mobs(species: Species) -> bool {
+    matches!(species, Species::Shulker | Species::HappyGhast)
+}
+fn has_effect(effects: &[&'static str], effect: &str) -> bool {
+    effects.contains(&effect)
 }
 /// How `canBeCollidedWith` tells a mob's species apart.
 pub(crate) fn solid_kind(species: Species) -> crate::entity_solids::SolidKind {

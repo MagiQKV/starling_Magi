@@ -13,12 +13,17 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
 import re
 from subprocess import CalledProcessError, TimeoutExpired, run
 import sys
 from time import monotonic, sleep
-from typing import TypeGuard
 from urllib.parse import quote
+
+_ROOT = str(Path(__file__).resolve().parents[2])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from tools.ci.branch_mod_api_gate import is_pr_number, is_protected_mod_api_branch, is_sha
 
 # Keep selection short: this is the old ten-read, three-second window, including request time now.
 REFRESH_SECONDS = 30
@@ -32,6 +37,7 @@ class TestMerge:
     head: str
     merge: str
     trusted: bool
+    base_ref: str = ""
 
 
 def integration(labels, head_ref: str) -> bool:
@@ -42,10 +48,6 @@ def integration(labels, head_ref: str) -> bool:
     """
     return bool({"rollup", "sync"}.intersection(labels)) or head_ref.startswith(
         ("fork-review-rollup-", "sunrise-review-rollup-", "rollup-", "sync-", "sync/upstream-"))
-
-
-def is_sha(value: object) -> TypeGuard[str]:
-    return isinstance(value, str) and value != "0" * 40 and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
 def select_merge(number: str, repository: str) -> TestMerge:
@@ -87,7 +89,7 @@ def select_merge(number: str, repository: str) -> TestMerge:
                 or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", head_repo)
                 or (mergeable is not None and type(mergeable) is not bool)):
             raise error("invalid pull request head, base or mergeability")
-        if "\0" in base_ref or {"", ".", ".."}.intersection(base_ref.split("/")):
+        if "\0" in base_ref or "\r" in base_ref or "\n" in base_ref or {"", ".", ".."}.intersection(base_ref.split("/")):
             raise error("invalid pull request base ref")
         try:
             ref_path = quote(base_ref, safe="")
@@ -133,16 +135,16 @@ def select_merge(number: str, repository: str) -> TestMerge:
             else:
                 merge, first, second = candidate
                 if (first, second) == (live, head):
-                    return TestMerge(live, head, merge, trusted)
+                    return TestMerge(live, head, merge, trusted, base_ref)
                 waiting = "the test merge parents do not match the live base and observed PR head"
         if (left := deadline - monotonic()) > 0:
             sleep(min(POLL_SECONDS, left))
 
 
 def outputs(event: str, same_repository: bool, pr: str, *, repository: str, summary_path: str = "",
-            labels: tuple[str, ...] | list[str] = (), head_ref: str = "") -> dict[str, str]:
+            labels: tuple[str, ...] | list[str] = (), head_ref: str = "", base_ref: str = "") -> dict[str, str]:
     if event == "workflow_dispatch" and pr:
-        if not re.fullmatch(r"[1-9][0-9]{0,6}", pr):
+        if not is_pr_number(pr):
             raise SystemExit("::error::pr must be a canonical pull request number (1–7 digits, no leading zero)")
         tested = select_merge(pr, repository)
         if summary_path:
@@ -152,18 +154,21 @@ def outputs(event: str, same_repository: bool, pr: str, *, repository: str, summ
                               f"- Tested merge: `{tested.merge}`\n"
                               f"- PR head: `{tested.head}`\n")
         return {"heavy": "true", "pr_sha": tested.head, "pr_merge": tested.merge,
-                "trusted": "true" if tested.trusted else "false"}
+                "trusted": "true" if tested.trusted else "false", "pr_base_ref": tested.base_ref}
     # ci.yml's full checks run only for a fork's pull request (and scheduled runs on main): this repository's other
     # pull requests get dyna-checks' cheap checks, and these integration pull requests the heavy gate.
-    heavy = event != "pull_request" or (same_repository and integration(labels, head_ref))
-    return {"heavy": "true" if heavy else "false", "pr_sha": "", "pr_merge": "", "trusted": ""}
+    heavy = (event != "pull_request"
+             or (same_repository and integration(labels, head_ref))
+             or is_protected_mod_api_branch(base_ref))
+    return {"heavy": "true" if heavy else "false", "pr_sha": "", "pr_merge": "", "trusted": "", "pr_base_ref": ""}
 
 
 def main(env: Mapping[str, str] = os.environ) -> None:
     repository = env.get("GITHUB_REPOSITORY", "")
     values = outputs(env.get("EVENT", ""), env.get("HEAD_REPO") == repository, env.get("PR", ""),
                      repository=repository, summary_path=env.get("GITHUB_STEP_SUMMARY", ""),
-                     labels=json.loads(env.get("PR_LABELS", "[]")) or [], head_ref=env.get("HEAD_REF", ""))
+                     labels=json.loads(env.get("PR_LABELS", "[]")) or [], head_ref=env.get("HEAD_REF", ""),
+                     base_ref=env.get("BASE_REF", ""))
     for key, value in values.items():
         print(f"{key}={value}")
     print(f"heavy checks: {values['heavy']}", file=sys.stderr)

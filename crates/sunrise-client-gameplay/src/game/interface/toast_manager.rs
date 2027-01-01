@@ -95,14 +95,12 @@ impl ToastManager {
 mod still_tests {
     use crate::game::{ClientGame, native_entity_refs::tests::with_client_game};
     use sunrise_client::{clock::FixedStep, hud::HudBatch, text::Text, toasts::SystemToast};
-    use sunrise_gameplay_common::game::{
-        in_own_process, native_hooks::block_entity_on_load::world_for_mods,
-    };
+    use sunrise_gameplay_common::game::in_own_process;
 
     /// One draw of every toast: its vertices' bytes.
-    fn frame(game: &mut ClientGame<'_>) -> Vec<u8> {
+    fn frame(game: &mut ClientGame<'_>, lp: &mut crate::game::ClientTurn) -> Vec<u8> {
         let mut batch = HudBatch::scratch([640, 480]);
-        game.draw_every_toast(&mut batch);
+        game.draw_every_toast(lp, &mut batch);
         bytemuck::cast_slice(&batch.vertices).to_vec()
     }
 
@@ -116,51 +114,55 @@ mod still_tests {
             "game::toast_manager::still_tests::a_still_game_posts_toasts_into_nothing",
             || {
                 with_client_game(|game| {
-                    let saves = tempfile::tempdir().unwrap();
-                    game.common.clock = FixedStep::still_for_tests();
-                    let empty = frame(game);
-                    for i in 0..1000 {
-                        let title = Text::literal(format!("Saved {i}"));
-                        if i % 2 == 0 {
-                            assert!(game.add_system_toast(None, SystemToast::new(title, None)));
-                        } else {
-                            game.add_toast(mod_api::ModToast::new(mod_api::Text::literal(
-                                format!("Mod {i}"),
-                            )))
-                            .unwrap();
-                        }
-                        match i {
-                            300 => {
-                                game.common.world = world_for_mods(game.common.res.facts().air, 9)
+                    game.with_here(|game, lp| {
+                        let saves = tempfile::tempdir().unwrap();
+                        game.common.clock = FixedStep::still_for_tests();
+                        let empty = frame(game, lp);
+                        for i in 0..1000 {
+                            let title = Text::literal(format!("Saved {i}"));
+                            if i % 2 == 0 {
+                                assert!(game.add_system_toast(
+                                    lp,
+                                    None,
+                                    SystemToast::new(title, None)
+                                ));
+                            } else {
+                                game.add_toast(mod_api::ModToast::new(mod_api::Text::literal(
+                                    format!("Mod {i}"),
+                                )))
+                                .unwrap();
                             }
-                            600 => {
-                                game.common.world.game_time = 90_000;
-                                game.common.world.day_time = 90_000;
+                            match i {
+                                300 => game.reset_client_world_in(lp, 9, lp.common.lv.dim()),
+                                600 => {
+                                    game.level_data.game_time = 90_000;
+                                    game.common.set_day_time(&lp.common.lv, 90_000);
+                                }
+                                900 => {
+                                    game.client.title.0 =
+                                        Some(game.new_title(saves.path().to_path_buf()));
+                                }
+                                _ => {}
                             }
-                            900 => {
-                                game.client.title.0 =
-                                    Some(game.new_title(saves.path().to_path_buf()));
+                            if i % 100 == 99 {
+                                assert_eq!(frame(game, lp), empty, "after {} toasts", i + 1);
                             }
-                            _ => {}
                         }
-                        if i % 100 == 99 {
-                            assert_eq!(frame(game), empty, "after {} toasts", i + 1);
-                        }
-                    }
-                    assert_eq!(frame(game), empty);
-                    assert!(game.client.toast_manager.visible.is_empty());
-                    assert!(game.client.toast_manager.queued.is_empty());
+                        assert_eq!(frame(game, lp), empty);
+                        assert!(game.client.toast_manager.visible.is_empty());
+                        assert!(game.client.toast_manager.queued.is_empty());
 
-                    // Normal play: five slots fill, the sixth waits.
-                    game.common.clock = FixedStep::default();
-                    assert!(!game.common.clock.still());
-                    for i in 0..6 {
-                        let title = Text::literal(format!("Real {i}"));
-                        assert!(game.add_system_toast(None, SystemToast::new(title, None)));
-                    }
-                    frame(game);
-                    assert_eq!(game.client.toast_manager.visible.len(), 5);
-                    assert_eq!(game.client.toast_manager.queued.len(), 1);
+                        // Normal play: five slots fill, the sixth waits.
+                        game.common.clock = FixedStep::default();
+                        assert!(!game.common.clock.still());
+                        for i in 0..6 {
+                            let title = Text::literal(format!("Real {i}"));
+                            assert!(game.add_system_toast(lp, None, SystemToast::new(title, None)));
+                        }
+                        frame(game, lp);
+                        assert_eq!(game.client.toast_manager.visible.len(), 5);
+                        assert_eq!(game.client.toast_manager.queued.len(), 1);
+                    })
                 });
             },
         );
@@ -179,51 +181,64 @@ mod still_tests {
             "game::toast_manager::still_tests::visible_toasts_are_where_the_draw_put_them",
             || {
                 with_client_game(|game| {
-                    game.common.clock = FixedStep::default();
-                    assert!(game.visible_toasts().is_empty());
-                    for title in ["Short", "A much longer system toast title, wider than 160"] {
-                        let toast = SystemToast::new(Text::literal(title), None);
-                        assert!(game.add_system_toast(None, toast));
-                    }
-                    // The first draw admits them, the second starts their slide.
-                    frame(game);
-                    frame(game);
-                    for entry in &mut game.client.toast_manager.visible {
-                        let Toast::System(_, toast) = &mut entry.toast else {
-                            panic!("a system toast")
-                        };
-                        toast.slide.origin = Some(Instant::now() - Duration::from_millis(300));
-                    }
-                    let mut batch = HudBatch::scratch([640, 480]);
-                    game.draw_every_toast(&mut batch);
-                    let rects = game.visible_toasts();
-                    assert_eq!(rects.len(), 2, "{rects:?}");
-                    assert!(rects[1][2] > rects[0][2], "different widths: {rects:?}");
-                    for (slot, &[x, y, width, height]) in rects.iter().enumerate() {
-                        assert_eq!((y, height), (slot as f32 * 32.0, 32.0));
-                        assert!(
-                            x > batch.width - width && x < batch.width,
-                            "part of the way in: {:?}",
-                            rects[slot]
-                        );
-                        let band = batch
-                            .vertices
-                            .iter()
-                            .filter(|v| v.pos[1] >= y && v.pos[1] < y + height)
-                            .map(|v| v.pos[0]);
-                        let (left, right) =
-                            band.fold((f32::MAX, f32::MIN), |(l, r), vx| (l.min(vx), r.max(vx)));
-                        // The title starts 18 pixels in (`SystemToast`'s text x) and the
-                        // drawing stays inside the rectangle.
-                        assert_eq!(left, x + 18.0, "slot {slot}");
-                        assert!(
-                            right <= x + width,
-                            "slot {slot}: {right} past {x} + {width}"
-                        );
-                    }
-                    game.client.chat_ui.player_hides_gui = true;
-                    frame(game);
-                    assert!(game.visible_toasts().is_empty());
+                    game.with_here(|game, lp| {
+                        game.common.clock = FixedStep::default();
+                        assert!(game.visible_toasts().is_empty());
+                        for title in ["Short", "A much longer system toast title, wider than 160"] {
+                            let toast = SystemToast::new(Text::literal(title), None);
+                            assert!(game.add_system_toast(lp, None, toast));
+                        }
+                        // The first draw admits them, the second starts their slide.
+                        frame(game, lp);
+                        frame(game, lp);
+                        for entry in &mut game.client.toast_manager.visible {
+                            let Toast::System(_, toast) = &mut entry.toast else {
+                                panic!("a system toast")
+                            };
+                            toast.slide.origin = Some(Instant::now() - Duration::from_millis(300));
+                        }
+                        let mut batch = HudBatch::scratch([640, 480]);
+                        game.draw_every_toast(lp, &mut batch);
+                        let rects = game.visible_toasts();
+                        assert_eq!(rects.len(), 2, "{rects:?}");
+                        assert!(rects[1][2] > rects[0][2], "different widths: {rects:?}");
+                        for (slot, &[x, y, width, height]) in rects.iter().enumerate() {
+                            assert_eq!((y, height), (slot as f32 * 32.0, 32.0));
+                            assert!(
+                                x > batch.width - width && x < batch.width,
+                                "part of the way in: {:?}",
+                                rects[slot]
+                            );
+                            let mut backdrop = HudBatch::scratch([640, 480]);
+                            sunrise_client::toasts::background(
+                                &game.client.gui.atlas,
+                                &mut backdrop,
+                                x,
+                                y,
+                                width,
+                            );
+                            let backdrop: Vec<_> =
+                                backdrop.vertices.iter().map(|v| (v.pos, v.uv)).collect();
+                            let band = batch
+                                .vertices
+                                .iter()
+                                .filter(|v| v.pos[1] >= y && v.pos[1] < y + height)
+                                .filter(|v| !backdrop.contains(&(v.pos, v.uv)))
+                                .map(|v| v.pos[0]);
+                            let (left, right) = band
+                                .fold((f32::MAX, f32::MIN), |(l, r), vx| (l.min(vx), r.max(vx)));
+                            // The title starts 18 pixels in (`SystemToast`'s text x) and the
+                            // drawing stays inside the rectangle.
+                            assert_eq!(left, x + 18.0, "slot {slot}");
+                            assert!(
+                                right <= x + width,
+                                "slot {slot}: {right} past {x} + {width}"
+                            );
+                        }
+                        game.client.chat_ui.player_hides_gui = true;
+                        frame(game, lp);
+                        assert!(game.visible_toasts().is_empty());
+                    })
                 });
             },
         );

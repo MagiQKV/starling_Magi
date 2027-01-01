@@ -52,12 +52,12 @@ impl MaterialBiomeTag {
 }
 #[derive(Debug)]
 struct BiomeCatalog {
-    names: BTreeSet<String>,
-    tags: BTreeMap<String, Arc<[String]>>,
+    names: BTreeSet<String>,               // LOOKUP
+    tags: BTreeMap<String, Arc<[String]>>, // LOOKUP
 }
 #[derive(Clone, Debug, Default)]
 pub struct MaterialConditionRegistry {
-    values: BTreeMap<String, Arc<MaterialCondition>>,
+    values: BTreeMap<String, Arc<MaterialCondition>>, // LOOKUP
     biomes: Option<Arc<BiomeCatalog>>,
 }
 impl MaterialConditionRegistry {
@@ -69,15 +69,17 @@ impl MaterialConditionRegistry {
     /// Bind resolved biome tags, such as the `tags` from `TagDefinitions::bind`.
     /// Names and memberships remain immutable for the lifetime of this registry.
     pub fn from_json_with_biome_tags(
-        definitions: &BTreeMap<String, String>,
-        biomes: &BTreeSet<String>,
-        tags: &BTreeMap<String, Vec<String>>,
+        definitions: &BTreeMap<String, String>, // LOOKUP
+        biomes: &BTreeSet<String>,              // LOOKUP
+        tags: &BTreeMap<String, Vec<String>>,   // LOOKUP
     ) -> Result<Self, DecodeError> {
+        // LOOKUP
         let names: BTreeSet<_> = biomes
             .iter()
             .map(|name| identifier(name))
             .collect::<Result<_, _>>()?;
-        let mut values = BTreeMap::new();
+        let mut values = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: sorted keys
         for (name, members) in tags {
             let mut bound = Vec::with_capacity(members.len());
             for member in members {
@@ -100,7 +102,7 @@ impl MaterialConditionRegistry {
         )
     }
     fn load(
-        definitions: &BTreeMap<String, String>,
+        definitions: &BTreeMap<String, String>, // LOOKUP
         biomes: Option<Arc<BiomeCatalog>>,
     ) -> Result<Self, DecodeError> {
         if definitions.len() > 8192 {
@@ -110,6 +112,7 @@ impl MaterialConditionRegistry {
             biomes,
             ..Loader::default()
         };
+        // ORDER-FREE: sorted keys
         for (name, json) in definitions {
             if loader
                 .definitions
@@ -119,7 +122,8 @@ impl MaterialConditionRegistry {
                 return Err(DecodeError::Field("duplicate material condition"));
             }
         }
-        let names: Vec<_> = loader.definitions.keys().cloned().collect();
+        let names: Vec<_> = loader.definitions.keys().cloned().collect(); // ORDER-FREE: sorted keys
+        // ORDER-FREE: sorted keys
         for name in names {
             loader.resolve(&name, 0)?;
         }
@@ -160,9 +164,9 @@ impl MaterialConditionRegistry {
 }
 #[derive(Default)]
 struct Loader<'a> {
-    definitions: BTreeMap<String, Box<RawValue>>,
-    values: Cow<'a, BTreeMap<String, Arc<MaterialCondition>>>,
-    active: BTreeSet<String>,
+    definitions: BTreeMap<String, Box<RawValue>>, // LOOKUP
+    values: Cow<'a, BTreeMap<String, Arc<MaterialCondition>>>, // LOOKUP
+    active: BTreeSet<String>,                     // LOOKUP
     biomes: Option<Arc<BiomeCatalog>>,
     nodes: usize,
 }
@@ -262,6 +266,7 @@ impl Loader<'_> {
                     return Err(DecodeError::Field("biome condition size"));
                 }
                 let mut resolved = Vec::with_capacity(names.len());
+                // ORDER-FREE: Vec input order, not a map
                 for name in names {
                     let name = identifier(&name)?;
                     if !catalog.names.contains(&name) {

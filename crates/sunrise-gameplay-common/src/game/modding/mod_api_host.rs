@@ -176,6 +176,12 @@ impl mod_api::LevelHost for super::native_hooks::LevelView<'_> {
     ) -> Result<mod_api::AttachmentBatch, mod_api::PartStateError> {
         mod_api::LevelHost::block_entity_part_snapshot(self.level, entity, namespace, name)
     }
+    fn block_entity_part_holder(
+        &self,
+        entity: mod_api::BlockEntityRef,
+    ) -> Result<mod_api::Holder, mod_api::PartStateError> {
+        mod_api::LevelHost::block_entity_part_holder(self.level, entity)
+    }
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         mod_api::LevelHost::block_entity_data(self.level, entity)
     }
@@ -236,6 +242,9 @@ impl mod_api::LevelHost for super::native_hooks::LevelView<'_> {
     }
     fn dimension(&self) -> Option<mod_api::DimensionKey> {
         mod_api::LevelHost::dimension(self.level)
+    }
+    fn game_time(&self) -> Option<i64> {
+        mod_api::LevelHost::game_time(self.level)
     }
     fn enabled_features(&self) -> mod_api::FeatureFlags {
         mod_api::LevelHost::enabled_features(self.level)
@@ -370,6 +379,7 @@ impl mod_api::LevelHost for FireOddsLevel<'_> {
         fn is_raining() -> Option<bool>;
         fn sky_darken() -> Option<i32>;
         fn dimension() -> Option<mod_api::DimensionKey>;
+        fn game_time() -> Option<i64>;
     }
 
     #[inline]
@@ -430,6 +440,20 @@ impl mod_api::LevelHost for FireOddsLevel<'_> {
             return Err(mod_api::PartStateError::Stale);
         }
         mod_api::LevelHost::block_entity_part_snapshot(self.base, entity, namespace, name)
+    }
+    #[inline]
+    fn block_entity_part_holder(
+        &self,
+        entity: mod_api::BlockEntityRef,
+    ) -> Result<mod_api::Holder, mod_api::PartStateError> {
+        use mod_api::__private::game::Fields;
+        let fields = entity.fields();
+        if self.base.fire_api_level() == Some(fields.level)
+            && self.block_entity_removed(fields.position)
+        {
+            return Err(mod_api::PartStateError::Stale);
+        }
+        mod_api::LevelHost::block_entity_part_holder(self.base, entity)
     }
     #[inline]
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
@@ -578,7 +602,7 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
     }
     #[inline]
     fn attachment_read_scope(&self) -> mod_api::AttachmentReadScope<'_> {
-        mod_api::__private::game::attachment_read_scope(self.attachment_query_scopes)
+        mod_api::__private::game::attachment_read_scope(&self.transactions.attachment_query_scopes)
     }
     #[inline]
     fn block_entity_part_snapshot(
@@ -592,11 +616,18 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
             self.api_level,
             self.native_authoritative,
             self.part_state_index,
-            self.attachment_query_scopes,
+            &self.transactions.attachment_query_scopes,
             self.attachment_decode_context.clone(),
             entity,
             (namespace, name),
         )
+    }
+    #[inline]
+    fn block_entity_part_holder(
+        &self,
+        entity: mod_api::BlockEntityRef,
+    ) -> Result<mod_api::Holder, mod_api::PartStateError> {
+        crate::game::native_block_entity_read::part_holder(self.world, self.api_level, entity)
     }
     #[inline]
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
@@ -727,6 +758,9 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
     fn dimension(&self) -> Option<mod_api::DimensionKey> {
         self.api_level.map(mod_api::LevelRef::dimension)
     }
+    fn game_time(&self) -> Option<i64> {
+        Some(self.game_time)
+    }
     #[inline]
     fn enabled_features(&self) -> mod_api::FeatureFlags {
         mod_api::FeatureFlags::new(self.enabled_features.clone())
@@ -777,6 +811,12 @@ impl mod_api::AttachmentHost for super::GameLevel<'_> {
         if !self.native_authoritative {
             return Err(mod_api::AttachmentError::MissingHolder);
         }
+        self.transactions.journal_world_attachments(
+            self.level_key,
+            self.world,
+            self.positions.hoppers,
+            holder,
+        );
         world_attachments(self.world, holder)
     }
 }
@@ -799,7 +839,7 @@ impl mod_api::LevelRandomHost for super::GameLevel<'_> {
     #[inline]
     fn lend_random(&mut self, draw: mod_api::RandomDraw<'_>) {
         if self.native_authoritative {
-            super::api_values::with_live_level_random(&mut self.world.random, draw);
+            super::api_values::with_live_level_random(self.world.random.get_mut(), draw);
         }
     }
 }
@@ -946,7 +986,9 @@ impl mod_api::LevelRandomHost for super::native_hooks::HitLevel<'_> {
     }
     #[inline]
     fn lend_random(&mut self, draw: mod_api::RandomDraw<'_>) {
-        super::api_values::with_live_level_random(self.0.random(), draw);
+        if let Ok(random) = self.0.random() {
+            super::api_values::with_live_level_random(random, draw);
+        }
     }
 }
 
@@ -975,10 +1017,10 @@ impl mod_api::HitHost for super::native_hooks::HitLevel<'_> {
         volume: f32,
         pitch: f32,
     ) -> bool {
-        let Some(hit) = self.0.hit_effects() else {
+        let Some((id, at, _)) = self.0.lent_entity(entity) else {
             return false;
         };
-        let Some((id, at, _)) = hit.entity(entity) else {
+        let Some(hit) = self.0.hit_effects() else {
             return false;
         };
         super::native_hooks::sound_id(sound)
@@ -986,8 +1028,15 @@ impl mod_api::HitHost for super::native_hooks::HitLevel<'_> {
     }
     #[inline]
     fn lend_entity_random(&mut self, entity: mod_api::EntityRef, draw: mod_api::RandomDraw<'_>) {
-        if let Some((_, _, random)) = self.0.hit_effects().and_then(|hit| hit.entity(entity)) {
-            super::api_values::with_live_level_random(random, draw);
+        if let Some((_, _, random)) = self.0.lent_entity(entity) {
+            match random {
+                sunrise_sim::health::LentRandom::Mob(random) => {
+                    super::api_values::with_live_level_random(random, draw);
+                }
+                sunrise_sim::health::LentRandom::Player(random) => {
+                    super::api_values::with_live_level_random(random, draw);
+                }
+            }
         }
     }
     #[inline]
@@ -1248,6 +1297,12 @@ impl<
     ) -> Result<mod_api::AttachmentBatch, mod_api::PartStateError> {
         mod_api::LevelHost::block_entity_part_snapshot(&*self.level, entity, namespace, name)
     }
+    fn block_entity_part_holder(
+        &self,
+        entity: mod_api::BlockEntityRef,
+    ) -> Result<mod_api::Holder, mod_api::PartStateError> {
+        mod_api::LevelHost::block_entity_part_holder(&*self.level, entity)
+    }
     fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
         use mod_api::__private::game::Fields;
         let [x, y, z] = entity.fields().position;
@@ -1322,6 +1377,9 @@ impl<
     }
     fn dimension(&self) -> Option<mod_api::DimensionKey> {
         mod_api::LevelHost::dimension(&*self.level)
+    }
+    fn game_time(&self) -> Option<i64> {
+        mod_api::LevelHost::game_time(&*self.level)
     }
     fn enabled_features(&self) -> mod_api::FeatureFlags {
         mod_api::LevelHost::enabled_features(&*self.level)
@@ -1552,6 +1610,15 @@ impl<
 impl<'a: 'b, 'b, T: std::ops::DerefMut<Target = Ticks>> mod_api::LevelWriteHost
     for LevelTicks<'b, &mut super::GameLevel<'a>, T>
 {
+    fn game_event(
+        &mut self,
+        event: &str,
+        at: [f64; 3],
+        context: mod_api::GameEventContext,
+    ) -> bool {
+        self.level.native_game_event(event, at, context)
+    }
+
     fn set_block(
         &mut self,
         pos: [i32; 3],
@@ -1567,6 +1634,10 @@ impl<'a: 'b, 'b, T: std::ops::DerefMut<Target = Ticks>> mod_api::LevelWriteHost
 
     fn remove_block(&mut self, pos: [i32; 3], moved: bool) -> bool {
         self.level.remove_block_write(&mut self.ticks, pos, moved)
+    }
+
+    fn destroy_block(&mut self, pos: [i32; 3], drop: bool) -> bool {
+        self.level.destroy_block_write(&mut self.ticks, pos, drop)
     }
 
     fn set_block_property(
@@ -1614,18 +1685,80 @@ impl<'a: 'b, 'b, T: std::ops::DerefMut<Target = Ticks>> mod_api::LevelWriteHost
     fn level_event(&mut self, id: i32, pos: [i32; 3], data: i32) -> bool {
         self.level.native_level_event(id, pos, data)
     }
+
+    fn is_valid_bonemeal_target(&mut self, pos: [i32; 3]) -> bool {
+        self.level.native_bonemeal_valid(pos)
+    }
+
+    fn perform_bonemeal(&mut self, pos: [i32; 3]) -> bool {
+        self.level.native_bonemeal_perform(&mut self.ticks, pos)
+    }
+
+    fn visit_entities_in(
+        &self,
+        min: [f64; 3],
+        max: [f64; 3],
+        visit: &mut dyn FnMut(mod_api::EntityRef) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, mod_api::LevelReadError> {
+        self.level.native_visit_entities_in(min, max, visit)
+    }
+
+    fn entity_teleport_to(
+        &mut self,
+        entity: mod_api::EntityRef,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        self.level
+            .native_queue_entity_teleport(entity, None, pos, rotation)
+    }
+
+    fn entity_teleport_to_level(
+        &mut self,
+        entity: mod_api::EntityRef,
+        dimension: &str,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        self.level
+            .native_queue_entity_teleport(entity, Some(dimension), pos, rotation)
+    }
+
+    fn push_entities_up(
+        &mut self,
+        pos: [i32; 3],
+        old_state: mod_api::BlockState,
+        new_state: mod_api::BlockState,
+    ) -> bool {
+        let (Ok(old), Ok(new)) = (
+            old_state.try_into_engine(&()),
+            new_state.try_into_engine(&()),
+        ) else {
+            return false;
+        };
+        self.level.native_push_entities_up(pos, old, new)
+    }
 }
 
+// Each side binds its own loaded tags, so a predicting client's level answers from the synced ones.
 super::native_tags::impl_tags!(
     super::GameLevel<'_>,
     level,
-    level.native_authoritative.then_some(level.items),
+    level.tables.tag_items(),
     level
         .native_authoritative
         .then_some(level.biome_keys)
         .flatten()
 );
 super::native_tags::impl_tags!(super::native_hooks::HitLevel<'_>, level, level.0.tags());
+
+/// A position inside the world's horizontal and vertical bounds.
+pub fn in_bounds(at: [f64; 3]) -> bool {
+    at.iter().all(|v| v.is_finite())
+        && at[0].abs() < 30_000_000.0
+        && at[2].abs() < 30_000_000.0
+        && at[1].abs() < 20_000_000.0
+}
 
 /// Whether level event `id` can play with `data`: the events that carry a
 /// block state (2001, 2014, 3008) need `data` to be one of the `states`.
@@ -1657,6 +1790,66 @@ impl super::GameLevel<'_> {
             source: None,
         });
         true
+    }
+
+    /// `Level.gameEvent(event, at, context)` for a hook that holds the level's write host: the
+    /// event joins the ones the block behaviour emits, in order, and posts when the write that
+    /// runs the hook is done (`process_level_events`), where the source entity is checked.
+    /// False off an authoritative server, for an unknown event, a position outside the world or an
+    /// affected state that isn't one.
+    pub(in crate::game) fn native_game_event(
+        &mut self,
+        event: &str,
+        at: [f64; 3],
+        context: mod_api::GameEventContext,
+    ) -> bool {
+        let Some(event) = sunrise_level::sculk::intern(event) else {
+            return false;
+        };
+        if !self.native_authoritative
+            || !in_bounds(at)
+            || context
+                .affected_state
+                .is_some_and(|state| state.try_into_engine(&()).is_err())
+        {
+            return false;
+        }
+        self.events
+            .push(LevelEvent::ContextualGameEvent { at, event, context });
+        true
+    }
+
+    /// `Block.pushEntitiesUp(old, new, level, pos)` for a hook that holds the level's write host:
+    /// queues both states, so the push runs after the write that follows, in order with the
+    /// events that write emits (`server_process_level_events`), whatever the cell holds then.
+    /// False off an authoritative server, at a position that isn't loaded, or for a state the
+    /// game does not know.
+    pub(in crate::game) fn native_push_entities_up(
+        &mut self,
+        pos: [i32; 3],
+        old: sunrise_world::registry::BlockStateId,
+        new: sunrise_world::registry::BlockStateId,
+    ) -> bool {
+        if !self.native_authoritative
+            || !self.world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.registry.state(old).is_none()
+            || self.registry.state(new).is_none()
+        {
+            return false;
+        }
+        self.events.push(LevelEvent::PushEntitiesUp {
+            pos: sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
+            old,
+            new,
+        });
+        true
+    }
+}
+
+impl crate::game::CommonGame<'_> {
+    /// `LevelBlockUpdatesBackend::transaction_abort_epoch`: how many aborts that restored anything have run.
+    pub fn transaction_abort_epoch(&self) -> u64 {
+        self.transactions.abort_epoch
     }
 }
 
@@ -1690,5 +1883,26 @@ mod level_view_dimension_tests {
             mod_api::LevelHost::dimension(&view),
             Some(mod_api::DimensionKey::NETHER)
         );
+    }
+
+    #[test]
+    fn a_level_view_answers_its_levels_game_time() {
+        struct TimedLevel;
+        impl mod_api::LevelHost for TimedLevel {
+            fn block_entity_data(&self, _: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
+                None
+            }
+            fn game_time(&self) -> Option<i64> {
+                Some(4_321)
+            }
+        }
+        impl SidedLevel for TimedLevel {
+            fn client_side(&self) -> bool {
+                false
+            }
+        }
+        let world = sunrise_level::world::World::new(sunrise_world::registry::BlockStateId(0), 0);
+        let view = super::super::native_hooks::LevelView::new(&TimedLevel, &world);
+        assert_eq!(mod_api::LevelHost::game_time(&view), Some(4_321));
     }
 }

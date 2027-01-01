@@ -1,30 +1,29 @@
 use super::*;
-pub(in crate::game::server_side) use crate::game::commands::targets::non_player_entity_id;
 use sunrise_gameplay_common::game::entity::{
-    DragonPartRef, EntityProjection, with_common_entity_projection,
+    DragonPartRef, EntityProjection, ProjectedBody, with_common_entity_projection,
 };
 
 /// Read-only lookup of a server entity target through [`EntityProjection`].
 #[inline(always)]
 pub(in crate::game) fn with_server_entity_projection<R>(
+    lp: &crate::game::server_side::ServerTurn,
     game: &crate::game::ServerGame<'_>,
     target: Target,
     visit: impl FnOnce(&dyn EntityProjection) -> R,
 ) -> Option<R> {
     match target {
-        Target::Guest(conn) => game.command_guest(conn).map(|g| visit(g)),
-        Target::Other(id) => game
-            .server
-            .others
-            .0
-            .iter()
-            .find(|o| o.id == id)
+        Target::Guest(conn) => game.command_guest_read(lp, conn).map(|g| visit(&g)),
+        Target::Other(id) => entity_key_of(&lp.common.lv.store, id)
+            .and_then(|key| lp.common.lv.bodies.others.get(key))
             .map(|o| visit(o)),
-        Target::Hook(id) => game.fishing_hook_by_id(id).map(|(h, _)| visit(h)),
+        Target::Hook(id) => game.fishing_hook_by_id(lp, id).and_then(|(key, h, _)| {
+            let base = lp.common.lv.store.base(key)?;
+            Some(visit(&ProjectedBody::new(h, base)))
+        }),
         Target::DragonPart(id) => game
-            .resident_dragon_part(id)
+            .resident_dragon_part(lp, id)
             .map(|(d, i)| visit(&DragonPartRef::new(id, d, i))),
-        other => with_common_entity_projection(&game.common, other, visit),
+        other => with_common_entity_projection(&lp.common, &game.common, other, visit),
     }
 }
 
@@ -32,22 +31,26 @@ impl crate::game::ServerGame<'_> {
     /// The level `t` is in (`Entity.level`): a server's players have their
     /// own, which need not be the one in place; everything else is in the
     /// level in place.
-    pub fn target_level(&self, t: Target) -> Dim {
+    pub fn target_level(&self, lp: &crate::game::server_side::ServerTurn, t: Target) -> Dim {
         let conn = match t {
-            Target::Player => self.server.lan_acting,
+            Target::Player => self.server.players.actor_conn(),
             Target::Guest(conn) => Some(conn),
             _ => None,
         };
         conn.and_then(|c| self.command_guest(c))
-            .map_or(self.common.dim, |g| Dim::from_id(&g.dimension))
+            .map_or(lp.common.lv.dim(), |g| Dim::named(&g.dimension))
     }
-    pub fn target_position(&self, t: Target) -> Option<[f64; 3]> {
+    pub fn target_position(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        t: Target,
+    ) -> Option<[f64; 3]> {
         match t {
-            Target::Knot(id) => self.natural_knot(id).map(|fence| {
+            Target::Knot(id) => self.natural_knot(lp, id).map(|fence| {
                 let p = sunrise_sim::mobs::leash::knot_state(fence).position;
                 [p.x, p.y, p.z]
             }),
-            other => with_server_entity_projection(self, other, |entity| {
+            other => with_server_entity_projection(lp, self, other, |entity| {
                 let p = entity.projected_position();
                 [p.x, p.y, p.z]
             }),
@@ -63,25 +66,26 @@ use sunrise_gameplay_common::game::dragon_common::DragonCommonGameExt1 as _;
 mod projection_tests {
     use super::*;
     use sunrise_core::geometry::Vec3;
-    use sunrise_gameplay_common::game::entity_memory::OffLevel;
-    use sunrise_sim::mobs::Mob;
+    use sunrise_sim::mobs::{Mob, MobRead, MobSyncedWork};
+    use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
     #[test]
-    fn mob_and_off_level_mob_projection_match_body() {
-        let mut mob = Mob::new(
-            301,
-            sunrise_sim::mobs::sensor_scan_tests::kind(),
-            Vec3::new(4.0, 64.0, -5.0),
-            90.0,
-        );
-        mob.head_pitch = -12.0;
-        assert_eq!(mob.projected_position(), mob.core.position);
-        assert_eq!(mob.projected_rotation(), Some([mob.yaw, mob.head_pitch]));
-        assert_eq!(mob.projected_bounds(), Some(mob.bounds()));
-
-        let expected_bounds = mob.bounds();
-        let off = OffLevel::Mob(mob);
-        assert_eq!(off.projected_bounds(), Some(expected_bounds));
+    fn mob_projection_matches_body() {
+        let kind = sunrise_sim::mobs::sensor_scan_tests::kind();
+        let position = Vec3::new(4.0, 64.0, -5.0);
+        let id = mod_api::EntityId::new(301).unwrap();
+        let mut base = EntityBase::new(id, kind.type_key, [0; 4], position, DEFAULT_MAX_AIR);
+        let mob = Mob::new(kind, 90.0);
+        base.pitch = -12.0;
+        let synced = MobSyncedWork::for_mob(&mob, None);
+        let projected = MobRead {
+            mob: &mob,
+            base: &base,
+            synced: synced.read(),
+        };
+        assert_eq!(projected.projected_position(), position);
+        assert_eq!(projected.projected_rotation(), Some([base.yaw, base.pitch]));
+        assert_eq!(projected.projected_bounds(), Some(mob.bounds(&base)));
     }
 
     #[test]

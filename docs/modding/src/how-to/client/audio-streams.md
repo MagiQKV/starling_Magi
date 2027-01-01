@@ -69,7 +69,7 @@ server-assigned network entity ID and the encoded audio:
 {{#include ../../../examples/src/audio_streams.rs:voice_frame}}
 ```
 
-Put the emitter's `entity.id()` in the clientbound frame, not its `EntityRef`: the handle belongs to
+Put the emitter's `entity.id().get()` in the clientbound frame, not its `EntityRef`: the handle belongs to
 its own world epoch. On the receiving client's main thread, use `host.entity(frame.emitter_id)` to
 resolve a handle in the current level. If it returns `None`, skip the frame. Otherwise, use
 `StreamPlacement::Entity(entity)` when opening the local stream or call

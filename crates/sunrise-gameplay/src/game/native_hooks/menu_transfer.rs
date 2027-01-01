@@ -5,8 +5,9 @@ impl crate::game::ServerGame<'_> {
     #[inline(never)]
     pub(in crate::game) fn native_menu_transfer(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         call: mod_api::__private::MenuTransferCall<'_>,
     ) {
-        self.fire_menu_transfer(call);
+        self.fire_menu_transfer(lp, call);
     }
 }

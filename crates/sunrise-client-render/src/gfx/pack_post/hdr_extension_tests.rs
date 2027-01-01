@@ -399,7 +399,7 @@ fn an_unfilterable_colortex0_is_copied_served() {
 
 /// Served without `final`, the colortex0 copy stands for it: the same encode, a negative
 /// channel 0, alpha as written; a NaN, an infinity and a negative infinity in colortex0 come out
-/// 0, half float's largest and 0, whether the copy filters (a render scale) or not; alpha is
+/// 0 (Starling: a pack's program writes 0 for each, `hz_finite`), whether the copy filters (a render scale) or not; alpha is
 /// the centre texel's, never filtered.
 #[test]
 #[ignore = "daily"]
@@ -424,14 +424,10 @@ fn without_final_the_colortex0_copy_encodes_served_light() {
             Some(tonemap),
         );
         let got = frame(&gpu, odd.clone(), LINEAR_FRAME, [4, 4], [4, 4]);
-        assert!(
-            all(&got, [0.0, 65504.0, 0.0, 0.5]),
-            "{tonemap:?}: {:?}",
-            got[0]
-        );
+        assert!(all(&got, [0.0, 0.0, 0.0, 0.5]), "{tonemap:?}: {:?}", got[0]);
     }
     // With a render scale the copy filters colortex0 up to the window, from the four texels
-    // around each pixel, each weighed above 0: the same light comes out, an infinity too.
+    // around each pixel, each weighed above 0: the same light comes out.
     let scaled = frame(
         &gpu,
         colortex0_pack(Some(Tonemap::Pack)),
@@ -445,7 +441,7 @@ fn without_final_the_colortex0_copy_encodes_served_light() {
         Some(Tonemap::Pack),
     );
     let scaled = frame(&gpu, odd, LINEAR_FRAME, [4, 4], [8, 8]);
-    assert!(all(&scaled, [0.0, 65504.0, 0.0, 0.5]), "{:?}", scaled[0]);
+    assert!(all(&scaled, [0.0, 0.0, 0.0, 0.5]), "{:?}", scaled[0]);
     // Alpha isn't filtered: each window pixel has its centre texel's, here 1/8 to 4/8 across
     // colortex0's four columns, two window pixels each, while the light is filtered.
     let columns = colortex0_writing(
@@ -466,7 +462,7 @@ fn without_final_the_colortex0_copy_encodes_served_light() {
     );
     let got = frame(&gpu, lone, LINEAR_FRAME, [11, 4], [11, 4]);
     for (n, texel) in got.iter().enumerate() {
-        let red = if n % 11 == 5 { 65504.0 } else { TENTH };
+        let red = if n % 11 == 5 { 0.0 } else { TENTH };
         assert_eq!(*texel, [red, TENTH, TENTH, 1.0], "pixel {n}");
     }
 }

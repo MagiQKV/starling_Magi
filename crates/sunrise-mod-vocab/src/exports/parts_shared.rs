@@ -7,4 +7,5 @@ mod __private {
         has_scoped_hook, install_resolved_parts, mark_game_thread, parts, prepare_parts,
         publish_worldgen_parts, resolve_parts, worldgen_feature, worldgen_part_mods,
     };
+    pub use crate::parts::{with_worldgen_parts, worldgen_feature_with};
 }

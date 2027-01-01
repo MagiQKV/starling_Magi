@@ -128,7 +128,11 @@ impl crate::game::ClientGame<'_> {
 
     /// Once per loop iteration, after the touch frame: the pad's edges to the mappings, and the
     /// right stick's turn.
-    pub(in crate::game) fn pad_frame(&mut self, event_loop: &dyn EventLoopCtl) {
+    pub(in crate::game) fn pad_frame(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+    ) {
         let enabled = self.client.settings.controller.enabled;
         // Sunrise's controllers mod plays the phone's controllers when it is on (its
         // hardware/starling.rs, crates/starling-pad-bridge): this pad keeps the touch controls,
@@ -159,7 +163,7 @@ impl crate::game::ClientGame<'_> {
         };
         if claimed && mods_pad.active(&self.client.settings.controller) && self.pad_focused() {
             self.client.last_input = Instant::now();
-            self.input_used(sunrise_client::input_mode::InputMode::Pad);
+            self.input_used(lp, sunrise_client::input_mode::InputMode::Pad);
         }
         #[cfg(target_os = "android")]
         let hardware = {
@@ -180,13 +184,14 @@ impl crate::game::ClientGame<'_> {
         };
         if enabled && hardware.active(&self.client.settings.controller) && self.pad_focused() {
             self.client.last_input = Instant::now();
-            self.input_used(sunrise_client::input_mode::InputMode::Pad);
+            self.input_used(lp, sunrise_client::input_mode::InputMode::Pad);
             self.client.pad.in_use =
                 self.client.input_mode == sunrise_client::input_mode::InputMode::Pad;
         }
         // Damage from any source, here or on a server; nothing counts on the title screen.
-        let health = self
+        let health = lp
             .common
+            .pl
             .player
             .as_ref()
             .filter(|_| self.client.title.0.is_none())
@@ -215,12 +220,12 @@ impl crate::game::ClientGame<'_> {
             }
         }
         for button in due {
-            self.pad_button_logged(event_loop, button, false);
+            self.pad_button_logged(lp, event_loop, button, false);
         }
         for (button, down) in edges {
-            self.pad_edge(event_loop, button, down);
+            self.pad_edge(lp, event_loop, button, down);
         }
-        self.pad_drop_frame();
+        self.pad_drop_frame(lp);
         let now = Instant::now();
         let seconds = self
             .client
@@ -228,7 +233,7 @@ impl crate::game::ClientGame<'_> {
             .last_poll
             .replace(now)
             .map_or(0.0, |last| (now - last).as_secs_f32());
-        self.pad_look(seconds);
+        self.pad_look(lp, seconds);
         #[cfg(target_os = "android")]
         self.mobile_pad_end(state.triggers == [0.; 2] && self.client.pad.late_releases.is_empty());
     }
@@ -270,7 +275,13 @@ impl crate::game::ClientGame<'_> {
         let _ = pulse;
     }
 
-    fn pad_edge(&mut self, event_loop: &dyn EventLoopCtl, button: Button, down: bool) {
+    fn pad_edge(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+        button: Button,
+        down: bool,
+    ) {
         let ticking = self.client.title.0.is_none()
             && self.client.screen == Screen::Playing
             && !self.common.pause;
@@ -284,7 +295,7 @@ impl crate::game::ClientGame<'_> {
                 .position(|b| *b == button)
             {
                 self.client.pad.late_releases.remove(i);
-                self.pad_button_logged(event_loop, button, false);
+                self.pad_button_logged(lp, event_loop, button, false);
             }
             self.client.pad.pressed_at[button as usize] = Some(self.common.ticks);
         } else if ticking && self.client.pad.pressed_at[button as usize] == Some(self.common.ticks)
@@ -292,17 +303,24 @@ impl crate::game::ClientGame<'_> {
             self.client.pad.late_releases.push(button);
             return;
         }
-        self.pad_button_logged(event_loop, button, down);
+        self.pad_button_logged(lp, event_loop, button, down);
     }
 
-    fn pad_button_logged(&mut self, event_loop: &dyn EventLoopCtl, button: Button, down: bool) {
-        if let Err(e) = self.pad_button(event_loop, button, down) {
+    fn pad_button_logged(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+        button: Button,
+        down: bool,
+    ) {
+        if let Err(e) = self.pad_button(lp, event_loop, button, down) {
             log::warn!("Starling: controller {}: {e}", button.name());
         }
     }
 
     fn pad_button(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         event_loop: &dyn EventLoopCtl,
         button: Button,
         down: bool,
@@ -313,10 +331,10 @@ impl crate::game::ClientGame<'_> {
         let playing = !self.pad_in_menu();
         if down && playing && !self.client.captured && self.client.focused {
             // Like a click into the window: take the pointer.
-            self.capture(true);
+            self.capture(lp, true);
         }
         if !playing {
-            self.pad_menu_button(event_loop, button, down)?;
+            self.pad_menu_button(lp, event_loop, button, down)?;
             if down {
                 return Ok(());
             }
@@ -335,7 +353,7 @@ impl crate::game::ClientGame<'_> {
             std::mem::take(&mut self.client.pad.actions[button as usize])
         };
         for action in actions {
-            self.pad_action(action, down)?;
+            self.pad_action(lp, action, down)?;
         }
         Ok(())
     }
@@ -344,6 +362,7 @@ impl crate::game::ClientGame<'_> {
     /// in menus, so this is a controller's or a keypad's.
     pub(in crate::game) fn pad_menu_button(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         event_loop: &dyn EventLoopCtl,
         button: Button,
         down: bool,
@@ -362,7 +381,7 @@ impl crate::game::ClientGame<'_> {
             _ => return Ok(()),
         };
         self.client.pad.in_use = true;
-        self.inject_key_with_loop(event_loop, key, down, false, mods)
+        self.inject_key_with_loop(lp, event_loop, key, down, false, mods)
     }
 
     /// B and Start: what Escape does where the pad is (the touch keys' path, which every screen,
@@ -375,7 +394,12 @@ impl crate::game::ClientGame<'_> {
     /// A bound action: a vanilla mapping acts as its default key or mouse button, like a rebound
     /// keyboard key. (The touch chat and camera buttons act through it too,
     /// game/starling/mobile_controls.)
-    pub(in crate::game) fn pad_action(&mut self, action: &str, down: bool) -> Result<()> {
+    pub(in crate::game) fn pad_action(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        action: &str,
+        down: bool,
+    ) -> Result<()> {
         let Some(route) = gamepad::route(action) else {
             log::warn!("Starling: controller action {action} has no handler");
             return Ok(());
@@ -383,8 +407,8 @@ impl crate::game::ClientGame<'_> {
         match route {
             Route::Radial => Ok(()),
             Route::HotbarStep { next } => {
-                if down && self.hotbar_takes_wheel() {
-                    self.hotbar_wheel_step(if next { -1 } else { 1 }, 0);
+                if down && self.hotbar_takes_wheel(lp) {
+                    self.hotbar_wheel_step(lp, if next { -1 } else { 1 }, 0);
                 }
                 Ok(())
             }
@@ -394,7 +418,7 @@ impl crate::game::ClientGame<'_> {
                     .toggle_state_mut(sunrise_client::keymapping::SNEAK)
                     .is_down = down;
                 if down {
-                    self.key_pressed(KeyCode::ShiftLeft, KeyCode::ShiftLeft)?;
+                    self.key_pressed(lp, KeyCode::ShiftLeft, KeyCode::ShiftLeft)?;
                 }
                 Ok(())
             }
@@ -417,9 +441,10 @@ impl crate::game::ClientGame<'_> {
                     state.pad_toggle();
                     state.click();
                 }
-                self.key_pressed(KeyCode::ShiftLeft, KeyCode::ShiftLeft)
+                self.key_pressed(lp, KeyCode::ShiftLeft, KeyCode::ShiftLeft)
             }
             Route::Sneak => self.mapped_key(
+                lp,
                 KeyCode::ShiftLeft,
                 down,
                 false,
@@ -440,7 +465,7 @@ impl crate::game::ClientGame<'_> {
             }
             Route::Fullscreen => {
                 if down {
-                    self.toggle_fullscreen();
+                    self.toggle_fullscreen(lp);
                 }
                 Ok(())
             }
@@ -455,7 +480,7 @@ impl crate::game::ClientGame<'_> {
                 if let Some(key) =
                     sunrise_client::actions::Action::parse(action).and_then(|a| a.key())
                 {
-                    self.mapped_key(key, down, false, key, Source::Pad)?;
+                    self.mapped_key(lp, key, down, false, key, Source::Pad)?;
                 }
                 Ok(())
             }
@@ -463,7 +488,7 @@ impl crate::game::ClientGame<'_> {
                 let playing =
                     self.client.title.0.is_none() && self.client.screen == Screen::Playing;
                 if !down || playing {
-                    self.mouse_mapping(button, down, Source::Pad)?;
+                    self.mouse_mapping(lp, button, down, Source::Pad)?;
                 }
                 Ok(())
             }
@@ -476,14 +501,14 @@ impl crate::game::ClientGame<'_> {
                         std::time::Duration::from_secs_f32(delay),
                     )
                 });
-                self.mapped_key(KeyCode::KeyQ, down, false, KeyCode::KeyQ, Source::Pad)
+                self.mapped_key(lp, KeyCode::KeyQ, down, false, KeyCode::KeyQ, Source::Pad)
             }
-            Route::Key(key) => self.mapped_key(key, down, false, key, Source::Pad),
+            Route::Key(key) => self.mapped_key(lp, key, down, false, key, Source::Pad),
         }
     }
 
     /// Each poll: a held drop button, as a held Q's key repeats reach the mapping.
-    fn pad_drop_frame(&mut self) {
+    fn pad_drop_frame(&mut self, lp: &mut crate::game::ClientTurn) {
         if self.pad_in_menu() {
             return;
         }
@@ -495,7 +520,7 @@ impl crate::game::ClientGame<'_> {
             return;
         };
         self.client.pad.drop_stack = step == gamepad::DropStep::Stack;
-        if let Err(e) = self.mapped_key(KeyCode::KeyQ, true, true, KeyCode::KeyQ, Source::Pad) {
+        if let Err(e) = self.mapped_key(lp, KeyCode::KeyQ, true, true, KeyCode::KeyQ, Source::Pad) {
             log::warn!("Starling: controller drop: {e}");
         }
     }
@@ -524,11 +549,11 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// The right stick turns the view, once per frame (`Entity.turn`).
-    fn pad_look(&mut self, seconds: f32) {
+    fn pad_look(&mut self, lp: &mut crate::game::ClientTurn, seconds: f32) {
         let settings = &self.client.settings.controller;
         if !settings.enabled
             || self.pad_in_menu()
-            || self.common.player.is_none()
+            || lp.common.pl.player.is_none()
             || !self.pad_focused()
         {
             return;
@@ -539,7 +564,7 @@ impl crate::game::ClientGame<'_> {
             self.client.pad.state.right,
             settings,
             seconds,
-            self.scoping(),
+            self.scoping(lp),
         );
         // The cinematic camera eases the stick's turn in and out, as it does the mouse's.
         let smooth = self.client.smooth_camera;
@@ -547,6 +572,6 @@ impl crate::game::ClientGame<'_> {
         if yaw == 0.0 && pitch == 0.0 {
             return;
         }
-        self.look_turn(yaw / 0.15, pitch / 0.15);
+        self.look_turn(lp, yaw / 0.15, pitch / 0.15);
     }
 }

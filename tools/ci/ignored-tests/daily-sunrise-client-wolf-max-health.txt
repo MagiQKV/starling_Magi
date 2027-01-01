@@ -1,0 +1,4 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+# A wolf's max health across /data and its first tick after a load.
+sunrise-client cut_layout::game::server_side::commands::data::residency_tests::an_ownerless_wolf_saved_above_eight_health_is_clamped_on_its_first_tick lib daily resources
+sunrise-client cut_layout::game::server_side::commands::data::residency_tests::removing_attributes_keeps_a_tamed_wolfs_max_health lib daily resources

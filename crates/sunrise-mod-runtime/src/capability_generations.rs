@@ -16,6 +16,7 @@ use std::sync::{
 
 /// Push-invalidated capability cache listeners keyed by chunk and block position (NeoForge's
 /// `ILevelExtension.registerCapabilityListener`). Dropping invalidates all registered listeners.
+/// A flag registered while a transaction is open is also held by that frame, which clears it on abort.
 #[derive(Debug, Default)]
 pub struct CapabilityListeners {
     chunks: HashMap<(i32, i32), HashMap<(i32, i32, i32), Vec<Weak<AtomicBool>>>>,
@@ -98,7 +99,7 @@ impl CapabilityListeners {
         });
     }
 
-    /// Invalidate every registered listener across the whole level (on park, clear, or drop).
+    /// Invalidate every registered listener across the whole level (on clear or drop, never on park).
     #[inline]
     pub fn invalidate_all(&mut self) {
         if self.chunks.is_empty() {
@@ -161,7 +162,7 @@ impl CapabilityGenerations {
     pub fn invalidate_pos(&mut self, pos: (i32, i32, i32)) {
         self.listeners.invalidate_pos(pos);
     }
-    /// Invalidate all push listeners in this level (called when the level is parked).
+    /// Invalidate all push listeners in this level (level close and world reset, never park).
     #[inline]
     pub fn invalidate_all_listeners(&mut self) {
         self.listeners.invalidate_all();

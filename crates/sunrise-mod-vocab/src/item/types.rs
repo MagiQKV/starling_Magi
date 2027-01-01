@@ -125,6 +125,42 @@ impl EnchantmentInfo {
     }
 }
 
+/// The registry facts a mod reads for a jukebox song (`JukeboxSong`).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct JukeboxSongInfo {
+    /// Registry name of the song (`minecraft:jukebox_song`).
+    pub id: Identifier,
+    /// Sound event identifier (`JukeboxSong.soundEvent`).
+    pub sound_event: Identifier,
+    /// Duration in game ticks (`JukeboxSong.lengthInTicks`).
+    pub length_ticks: u32,
+    /// Redstone comparator output (`JukeboxSong.comparatorOutput`, 0..=15).
+    pub comparator_output: u8,
+    /// Song display description (`JukeboxSong.description`).
+    pub description: Text,
+}
+
+impl JukeboxSongInfo {
+    /// Construct registry facts for a jukebox song.
+    pub fn new(
+        id: Identifier,
+        sound_event: Identifier,
+        length_ticks: u32,
+        comparator_output: u8,
+        description: Text,
+    ) -> Self {
+        Self {
+            id,
+            sound_event,
+            length_ticks,
+            comparator_output,
+            description,
+        }
+    }
+}
+
 /// One armor slot of an `ArmorHurtEvent`: the piece in `slot`, the durability
 /// damage vanilla works out for it (`damage`, `max(1, hit / 4)`) and the damage it
 /// takes (`new_damage`, starts equal; a mod may change it, below 1 for none; the

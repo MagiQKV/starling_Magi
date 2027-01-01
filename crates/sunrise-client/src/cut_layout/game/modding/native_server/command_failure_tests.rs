@@ -109,106 +109,115 @@ fn executor_failure_respects_source_silence_and_stores_zero() {
                 .into(),
                 || {
                     with_guests(|game| {
-                        game.build_registries();
-                        game.register_native_commands();
-                        assert!(
-                            game.ui
-                                .rules
-                                .set("send_command_feedback", gamerules::Value::Bool(false),)
-                        );
-                        let command = |line: &str, quiet| GuestCommand {
-                            conn: 12,
-                            command: line.into(),
-                            permission: 2,
-                            integrated: true,
-                            quiet,
-                        };
+                        game.with_turn(|game, lp| {
+                            game.build_registries();
+                            game.register_native_commands(lp);
+                            assert!(
+                                game.ui
+                                    .rules
+                                    .set("send_command_feedback", gamerules::Value::Bool(false),)
+                            );
+                            let command = |line: &str, quiet| GuestCommand {
+                                conn: 12,
+                                command: line.into(),
+                                permission: 2,
+                                integrated: true,
+                                quiet,
+                            };
 
-                        let (ok, chat) = game
-                            .run_guest_command_told(command("rejecttest", false))
-                            .unwrap();
-                        assert!(!ok);
-                        assert_eq!(chat.len(), 1);
-                        assert_eq!(chat[0].plain(), "No room for another item");
-                        assert_eq!(chat[0].spans[0].style.color, Some(text::RED));
-                        assert_eq!(calls.load(Ordering::Relaxed), 1);
+                            let (ok, chat) = game
+                                .run_guest_command_told(lp, command("rejecttest", false))
+                                .unwrap();
+                            assert!(!ok);
+                            assert_eq!(chat.len(), 1);
+                            assert_eq!(chat[0].plain(), "No room for another item");
+                            assert_eq!(chat[0].spans[0].style.color, Some(text::RED));
+                            assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-                        let (ok, chat) = game
-                            .run_guest_command_told(command("rejecttest", true))
-                            .unwrap();
-                        assert!(!ok);
-                        assert!(chat.is_empty());
-                        assert_eq!(calls.load(Ordering::Relaxed), 2);
+                            let (ok, chat) = game
+                                .run_guest_command_told(lp, command("rejecttest", true))
+                                .unwrap();
+                            assert!(!ok);
+                            assert!(chat.is_empty());
+                            assert_eq!(calls.load(Ordering::Relaxed), 2);
 
-                        // The guest route serializes these lines to SystemChat.
-                        let ((ok, chat), outcome) = game.recording_command_outcome(|game| {
-                            game.run_guest_command_told(command("rejectinvalid", false))
+                            // The guest route serializes these lines to SystemChat.
+                            let ((ok, chat), outcome) =
+                                game.recording_command_outcome(lp, |game, lp| {
+                                    game.run_guest_command_told(lp, command("rejectinvalid", false))
+                                        .unwrap()
+                                });
+                            assert!(!ok);
+                            assert_eq!(outcome, Some((false, 0)));
+                            assert_eq!(chat.len(), 1);
+                            assert_eq!(
+                                chat[0].plain(),
+                                text::Text::tr("command.failed", &[]).plain()
+                            );
+
+                            // The original component fits on the wire; the red parent
+                            // and its `extra` list put the formatted failure over the limit.
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            game.server
+                                .lan
+                                .as_mut()
                                 .unwrap()
-                        });
-                        assert!(!ok);
-                        assert_eq!(outcome, Some((false, 0)));
-                        assert_eq!(chat.len(), 1);
-                        assert_eq!(
-                            chat[0].plain(),
-                            text::Text::tr("command.failed", &[]).plain()
-                        );
-
-                        // The original component fits on the wire; the red parent
-                        // and its `extra` list put the formatted failure over the limit.
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        game.server
-                            .lan
-                            .as_mut()
-                            .unwrap()
-                            .hub
-                            .update_guest(12, |guest| {
-                                guest.sender = PlayerSender::new(tx, Arc::default());
+                                .hub
+                                .update_guest(12, |guest| {
+                                    guest.sender = PlayerSender::new(tx, Arc::default());
+                                });
+                            let (ok, outcome) = game.recording_command_outcome(lp, |game, lp| {
+                                game.run_guest_command(lp, command("rejectformatted", false))
                             });
-                        let (ok, outcome) = game.recording_command_outcome(|game| {
-                            game.run_guest_command(command("rejectformatted", false))
-                        });
-                        assert!(!ok);
-                        assert_eq!(outcome, Some((false, 0)));
-                        let received: Vec<_> = rx
-                            .try_iter()
-                            .flat_map(|out| match out {
-                                Out::Packet(body) => vec![body],
-                                Out::Packets(bodies) => bodies,
-                                Out::Disconnect(_) => Vec::new(),
-                            })
-                            .filter_map(|body| {
-                                let mut reader = Reader::new(&body);
-                                if reader.varint().unwrap() != SYSTEM_CHAT {
-                                    return None;
-                                }
-                                let Clientbound::SystemChat(chat) =
-                                    Clientbound::decode(SYSTEM_CHAT, reader.rest()).unwrap()
-                                else {
-                                    unreachable!()
-                                };
-                                Some(
-                                    sunrise_gameplay_common::game::remote::remote_text(
-                                        &chat.content,
+                            assert!(!ok);
+                            assert_eq!(outcome, Some((false, 0)));
+                            let received: Vec<_> = rx
+                                .try_iter()
+                                .flat_map(|out| match out {
+                                    Out::Packet(body) => vec![body],
+                                    Out::Packets(bodies) => bodies,
+                                    Out::Disconnect(_) => Vec::new(),
+                                })
+                                .filter_map(|body| {
+                                    let mut reader = Reader::new(&body);
+                                    if reader.varint().unwrap() != SYSTEM_CHAT {
+                                        return None;
+                                    }
+                                    let Clientbound::SystemChat(chat) =
+                                        Clientbound::decode(SYSTEM_CHAT, reader.rest()).unwrap()
+                                    else {
+                                        unreachable!()
+                                    };
+                                    Some(
+                                        sunrise_gameplay_common::game::remote::remote_text(
+                                            &chat.content,
+                                        )
+                                        .plain(),
                                     )
-                                    .plain(),
-                                )
-                            })
-                            .collect();
-                        assert_eq!(received, [text::Text::tr("command.failed", &[]).plain()]);
+                                })
+                                .collect();
+                            assert_eq!(received, [text::Text::tr("command.failed", &[]).plain()]);
 
-                        assert!(game.run_guest_command(command(
-                            "data merge storage test:out {success:42,result:42}",
-                            true,
-                        )));
-                        assert!(!game.run_guest_command(command(
-                            "execute store success storage test:out success int 1 \
+                            assert!(game.run_guest_command(
+                                lp,
+                                command("data merge storage test:out {success:42,result:42}", true,)
+                            ));
+                            assert!(!game.run_guest_command(
+                                lp,
+                                command(
+                                    "execute store success storage test:out success int 1 \
                              store result storage test:out result int 1 run rejecttest",
-                            true,
-                        )));
-                        assert!(game.run_guest_command(command(
-                            "execute if data storage test:out {success:0,result:0}",
-                            true,
-                        )));
+                                    true,
+                                )
+                            ));
+                            assert!(game.run_guest_command(
+                                lp,
+                                command(
+                                    "execute if data storage test:out {success:0,result:0}",
+                                    true,
+                                )
+                            ));
+                        });
                     });
                 },
             );
@@ -234,50 +243,59 @@ fn a_failure_line_then_zero_is_a_red_line_and_a_zero_result() {
                 .into(),
                 || {
                     with_guests(|game| {
-                        game.build_registries();
-                        game.register_native_commands();
-                        assert!(
-                            game.ui
-                                .rules
-                                .set("send_command_feedback", gamerules::Value::Bool(false))
-                        );
-                        let command = |line: &str, quiet| GuestCommand {
-                            conn: 12,
-                            command: line.into(),
-                            permission: 2,
-                            integrated: true,
-                            quiet,
-                        };
+                        game.with_turn(|game, lp| {
+                            game.build_registries();
+                            game.register_native_commands(lp);
+                            assert!(
+                                game.ui
+                                    .rules
+                                    .set("send_command_feedback", gamerules::Value::Bool(false))
+                            );
+                            let command = |line: &str, quiet| GuestCommand {
+                                conn: 12,
+                                command: line.into(),
+                                permission: 2,
+                                integrated: true,
+                                quiet,
+                            };
 
-                        let ((ok, chat), outcome) = game.recording_command_outcome(|game| {
-                            game.run_guest_command_told(command("failzero", false))
-                                .unwrap()
-                        });
-                        assert!(ok, "the command ran");
-                        assert_eq!(outcome, Some((true, 0)));
-                        assert_eq!(chat.len(), 1);
-                        assert_eq!(chat[0].plain(), "Not enough mana");
-                        assert_eq!(chat[0].spans[0].style.color, Some(text::RED));
+                            let ((ok, chat), outcome) =
+                                game.recording_command_outcome(lp, |game, lp| {
+                                    game.run_guest_command_told(lp, command("failzero", false))
+                                        .unwrap()
+                                });
+                            assert!(ok, "the command ran");
+                            assert_eq!(outcome, Some((true, 0)));
+                            assert_eq!(chat.len(), 1);
+                            assert_eq!(chat[0].plain(), "Not enough mana");
+                            assert_eq!(chat[0].spans[0].style.color, Some(text::RED));
 
-                        let (ok, chat) = game
-                            .run_guest_command_told(command("failzero", true))
-                            .unwrap();
-                        assert!(ok);
-                        assert!(chat.is_empty(), "a silent source gets no line");
+                            let (ok, chat) = game
+                                .run_guest_command_told(lp, command("failzero", true))
+                                .unwrap();
+                            assert!(ok);
+                            assert!(chat.is_empty(), "a silent source gets no line");
 
-                        assert!(game.run_guest_command(command(
-                            "data merge storage test:out {success:42,result:42}",
-                            true,
-                        )));
-                        assert!(game.run_guest_command(command(
-                            "execute store success storage test:out success int 1 \
+                            assert!(game.run_guest_command(
+                                lp,
+                                command("data merge storage test:out {success:42,result:42}", true,)
+                            ));
+                            assert!(game.run_guest_command(
+                                lp,
+                                command(
+                                    "execute store success storage test:out success int 1 \
                              store result storage test:out result int 1 run failzero",
-                            true,
-                        )));
-                        assert!(game.run_guest_command(command(
-                            "execute if data storage test:out {success:1,result:0}",
-                            true,
-                        )));
+                                    true,
+                                )
+                            ));
+                            assert!(game.run_guest_command(
+                                lp,
+                                command(
+                                    "execute if data storage test:out {success:1,result:0}",
+                                    true,
+                                )
+                            ));
+                        });
                     });
                 },
             );
@@ -295,67 +313,87 @@ fn cart_failure_metadata_keeps_timestamp_and_literal_fragments() {
         ids::play::clientbound::SET_ENTITY_DATA,
         packets::play::SetEntityData,
     };
-    use sunrise_sim::lan::entity::States;
+    use sunrise_sim::lan::{
+        entity::TrackSource as _,
+        track::{TrackKey, TrackTag},
+    };
 
     in_own_process(
         "cut_layout::game::native_server::command_failure_tests::cart_failure_metadata_keeps_timestamp_and_literal_fragments",
         || {
             with_failure_sources(|game| {
-                // Eleven ASCII bytes of timestamp take the flattened output to
-                // 65,535 and 65,536 modified UTF-8 bytes, respectively.
-                for (command, first) in [("rejectmetaedge", 32_762), ("rejectmetaover", 32_763)] {
-                    game.entities
-                        .carts
-                        .update(0, |cart| cart.command.set_command(command));
-                    game.world.game_time += 1;
-                    assert!(game.perform_cart_command(99));
-                    let mut states = States::default();
-                    game.lan_object_states(&mut states, false, 0);
-                    let cart = states
-                        .as_slice()
-                        .iter()
-                        .find(|state| state.id == 99)
+                game.with_turn(|game, lp| {
+                    // Eleven ASCII bytes of timestamp take the flattened output to
+                    // 65,535 and 65,536 modified UTF-8 bytes, respectively.
+                    for (command, first) in [("rejectmetaedge", 32_762), ("rejectmetaover", 32_763)]
+                    {
+                        let key = sunrise_gameplay_common::game::commands_common::entity_key_of(
+                            &lp.common.lv.store,
+                            99,
+                        )
                         .unwrap();
-                    let body = Clientbound::SetEntityData(SetEntityData {
-                        id: cart.id,
-                        values: cart.meta.clone(),
-                    })
-                    .encode();
-                    let mut reader = Reader::new(&body);
-                    assert_eq!(reader.varint().unwrap(), SET_ENTITY_DATA);
-                    let Clientbound::SetEntityData(meta) =
-                        Clientbound::decode(SET_ENTITY_DATA, reader.rest()).unwrap()
-                    else {
-                        unreachable!();
-                    };
-                    assert_eq!(meta.id, 99);
-                    let (_, kind, Value::Text(output)) = meta
-                        .values
-                        .iter()
-                        .find(|(index, _, _)| *index == 14)
-                        .unwrap()
-                    else {
-                        panic!("cart output is not a component");
-                    };
-                    assert_eq!(*kind, serializer::COMPONENT);
-                    let Some(Tag::String(prefix)) = output.get("text") else {
-                        panic!("cart output does not preserve the timestamp component");
-                    };
-                    let prefix = prefix.to_string_lossy();
-                    assert_eq!(prefix.len(), 11);
-                    assert!(chrono::NaiveTime::parse_from_str(&prefix, "[%H:%M:%S] ").is_ok());
-                    let decoded = sunrise_gameplay_common::game::remote::remote_text(output);
-                    assert_eq!(
-                        decoded.plain(),
-                        format!("{prefix}{}{}", "a".repeat(first), "b".repeat(32_762))
-                    );
-                    assert!(
-                        decoded
-                            .spans
+                        game.common
+                            .edit_command_cart(&mut lp.common, key, |cart| {
+                                cart.command.set_command(command)
+                            })
+                            .unwrap();
+                        game.level_data.game_time += 1;
+                        assert!(game.perform_cart_command(lp, 99));
+                        let row = TrackKey::Entity(TrackTag { id: 99 });
+                        let dirty = game
+                            .with_lan_live(lp, |live, keys| {
+                                assert!(keys.contains(&row), "the cart is tracked");
+                                live.drain_dirty(
+                                    row,
+                                    sunrise_sim::lan::entity::RowDirt {
+                                        data: true,
+                                        attributes: true,
+                                    },
+                                )
+                                .data
+                            })
+                            .expect("a hub at rest");
+                        let body = Clientbound::SetEntityData(SetEntityData {
+                            id: 99,
+                            values: dirty.iter().map(|entry| entry.to_wire()).collect(),
+                        })
+                        .encode();
+                        let mut reader = Reader::new(&body);
+                        assert_eq!(reader.varint().unwrap(), SET_ENTITY_DATA);
+                        let Clientbound::SetEntityData(meta) =
+                            Clientbound::decode(SET_ENTITY_DATA, reader.rest()).unwrap()
+                        else {
+                            unreachable!();
+                        };
+                        assert_eq!(meta.id, 99);
+                        let (_, kind, Value::Text(output)) = meta
+                            .values
                             .iter()
-                            .any(|span| span.style.color == Some(text::RED))
-                    );
-                }
+                            .find(|(index, _, _)| *index == 14)
+                            .unwrap()
+                        else {
+                            panic!("cart output is not a component");
+                        };
+                        assert_eq!(*kind, serializer::COMPONENT);
+                        let Some(Tag::String(prefix)) = output.get("text") else {
+                            panic!("cart output does not preserve the timestamp component");
+                        };
+                        let prefix = prefix.to_string_lossy();
+                        assert_eq!(prefix.len(), 11);
+                        assert!(chrono::NaiveTime::parse_from_str(&prefix, "[%H:%M:%S] ").is_ok());
+                        let decoded = sunrise_gameplay_common::game::remote::remote_text(output);
+                        assert_eq!(
+                            decoded.plain(),
+                            format!("{prefix}{}{}", "a".repeat(first), "b".repeat(32_762))
+                        );
+                        assert!(
+                            decoded
+                                .spans
+                                .iter()
+                                .any(|span| span.style.color == Some(text::RED))
+                        );
+                    }
+                })
             })
         },
     );

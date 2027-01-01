@@ -466,7 +466,7 @@ pub(crate) fn fix_1493(base: &Path) -> io::Result<()> {
         (&["EndCity"], "DIM1", "minecraft:the_end", "minecraft:noise"),
     ];
     for (ids, folder, dimension, generator) in dimensions {
-        let mut structures: BTreeMap<(i32, i32), LegacyData> = BTreeMap::new();
+        let mut structures: BTreeMap<(i32, i32), LegacyData> = BTreeMap::new(); // LOOKUP
         for id in ids {
             let path = base.join("data").join(format!("{id}.dat"));
             let Some(data) = read_saved_data(&path, Ty::SavedStructureFeatureIndices, 1493)? else {
@@ -1844,5 +1844,22 @@ mod upgrade_tests {
             assert!(items.iter().all(|item| *item == Tag::Byte(1)));
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 4773 `GeneratedStructuresRenameFileFix`: old saved templates move to `structure`.
+    #[test]
+    fn an_old_worlds_saved_templates_move_to_the_structure_folder() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path();
+        let old = base.join("generated/test/structures/house.nbt");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"template").unwrap();
+
+        fix_4773(base).unwrap();
+        assert!(!old.exists());
+        assert_eq!(
+            fs::read(base.join("generated/test/structure/house.nbt")).unwrap(),
+            b"template"
+        );
     }
 }

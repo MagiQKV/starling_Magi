@@ -1,6 +1,41 @@
+use super::projectile_fields::{PassthroughKeys, write_optional};
 use super::{loaded_motion, position, rotation};
+use crate::store::codec::{Decoded, FamilyCodec};
 use sunrise_core::geometry::Vec3;
-use sunrise_core::nbt::Tag;
+use sunrise_core::nbt::{Compound, Tag};
+
+/// The boat keys beside the base: cargo, leash and wood type, each kept as saved.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BoatFields {
+    pub items: Option<Tag>,
+    pub leash: Option<Tag>,
+    pub variant: Option<Tag>,
+    pub passthrough: PassthroughKeys,
+}
+
+pub struct BoatCodec;
+
+impl FamilyCodec<BoatFields> for BoatCodec {
+    const OWNS: &'static [&'static str] = &["Items", "leash", "Type", "invulnerable_time", "Team"];
+
+    fn write_fields(value: &BoatFields, out: &mut Compound) {
+        write_optional(out, "Items", &value.items);
+        write_optional(out, "leash", &value.leash);
+        write_optional(out, "Type", &value.variant);
+        value.passthrough.write(out);
+    }
+
+    fn read_fields(tag: &Compound) -> Decoded<BoatFields> {
+        Decoded::Known(BoatFields {
+            items: tag.get_str("Items").cloned(),
+            leash: tag.get_str("leash").cloned(),
+            variant: tag.get_str("Type").cloned(),
+            passthrough: PassthroughKeys::read(tag),
+        })
+    }
+
+    fn finalize(_value: &mut BoatFields) {}
+}
 
 /// `Entity.load` for a record with a saved position: clamp coordinates before
 /// rebuilding the box. Reject invalid positions; motion over 10 resets.

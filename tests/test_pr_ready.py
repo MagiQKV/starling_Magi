@@ -38,7 +38,7 @@ SURFACE_DEPENDENCIES = {
 }
 MODS = ""
 CLIPPY = (f'status=0\n{pr_ready.CI_CLIPPY} || status=$?\n{pr_ready.CI_CLIPPY_SERVER} || status=$?\n'
-          f'{pr_ready.CI_CLIPPY_VANILLA} || status=$?\nexit "$status"')
+          f'{pr_ready.CI_CLIPPY_SERVER_EXTRAS} || status=$?\n{pr_ready.CI_CLIPPY_VANILLA} || status=$?\nexit "$status"')
 
 
 def args(host="local", quick=False, harnesses=False, full=False):

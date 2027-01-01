@@ -79,7 +79,11 @@ impl PacketRecorder for PacketLog {
 }
 
 impl ClientGame<'_> {
-    pub(in crate::game::client_side) fn run_net_harness(&mut self, report: &Path) -> Result<()> {
+    pub(in crate::game::client_side) fn run_net_harness(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        report: &Path,
+    ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut next = Instant::now();
         let mut spawned_at: Option<Instant> = None;
@@ -105,7 +109,7 @@ impl ClientGame<'_> {
         let packets = std::env::var_os("SUNRISE_NET_PACKETS").map(PathBuf::from);
         let mut entity_tag_snapshots = Vec::new();
         while Instant::now() < deadline {
-            self.side_update_world();
+            self.side_update_world(lp);
             if self.client.remote.is_none() {
                 error = Some(match self.client.title.0.as_ref().map(|t| &t.mode) {
                     Some(sunrise_client::title::Mode::Multiplayer(
@@ -117,16 +121,16 @@ impl ClientGame<'_> {
             }
             if Instant::now() >= next {
                 next += Duration::from_millis(50);
-                self.tick()?;
+                self.tick(lp)?;
                 // Gui.tick: ChatListener.tick, which the frame runs in play.
-                self.tick_chat_queue();
+                self.tick_chat_queue(lp);
             }
             let now = Instant::now();
-            if let Some(p) = &self.common.player {
+            if let Some(p) = lp.common.pl.player.as_ref() {
                 spawned_at.get_or_insert(now);
                 position.get_or_insert([p.position.x, p.position.y, p.position.z]);
             }
-            let count = self.common.world.chunks.len();
+            let count = lp.common.lv.world.chunks.len();
             if count != last_chunks {
                 last_chunks = count;
                 quiet_since = now;
@@ -166,7 +170,7 @@ impl ClientGame<'_> {
                             |_| {},
                         );
                     }
-                    self.send_signed_chat_input(&lines[0]);
+                    self.send_signed_chat_input(lp, &lines[0]);
                     sent = 1;
                     step = 2;
                     step_at = now;
@@ -177,10 +181,10 @@ impl ClientGame<'_> {
                     if let Some(delay) = line.strip_prefix(".delay ") {
                         self.client.settings.chat_delay = delay.parse().unwrap_or(0.0);
                     } else if let Some(command) = line.strip_prefix(".click ") {
-                        self.click_command(command);
+                        self.click_command(lp, command);
                         prompts.push(self.command_prompt_message());
                     } else if let Some(answer) = line.strip_prefix(".answer ") {
-                        self.answer_command_prompt(answer == "yes");
+                        self.answer_command_prompt(lp, answer == "yes");
                         chat_box = self
                             .client
                             .chat_ui
@@ -188,7 +192,7 @@ impl ClientGame<'_> {
                             .as_ref()
                             .map(|c| c.value().to_owned());
                     } else {
-                        self.send_signed_chat_input(line);
+                        self.send_signed_chat_input(lp, line);
                     }
                     sent += 1;
                     step_at = now;
@@ -196,12 +200,15 @@ impl ClientGame<'_> {
                 }
                 2 if answered && !quiet.is_empty() => {
                     for data in sunrise_protocol::quiet::encode("net_harness", &quiet) {
-                        self.send(sunrise_protocol::packets::play::Serverbound::CustomPayload(
-                            sunrise_protocol::packets::configuration::CustomPayload {
-                                channel: sunrise_protocol::quiet::CHANNEL.into(),
-                                data,
-                            },
-                        ));
+                        self.send(
+                            lp,
+                            sunrise_protocol::packets::play::Serverbound::CustomPayload(
+                                sunrise_protocol::packets::configuration::CustomPayload {
+                                    channel: sunrise_protocol::quiet::CHANNEL.into(),
+                                    data,
+                                },
+                            ),
+                        );
                     }
                     step = 4;
                     step_at = now;
@@ -237,7 +244,7 @@ impl ClientGame<'_> {
             error.get_or_insert(format!("SUNRISE_NET_PACKETS: {e}"));
         }
         if self.client.remote.is_some() {
-            self.leave_server(None)?;
+            self.leave_server(lp, None)?;
         }
         std::fs::write(
             report,

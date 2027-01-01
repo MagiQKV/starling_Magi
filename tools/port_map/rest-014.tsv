@@ -18,7 +18,7 @@ ServerScoreboard.updatePlayerWaypoint	port	crates/sunrise-sim/src/lan/waypoints.
 ServerScoreboard.updateTeamWaypoints	port	crates/sunrise-sim/src/lan/waypoints.rs::Waypoints::tick_level	every player on a changed team, via the per-tick diff
 ServerScoreboard.load	port	crates/sunrise-game-data/src/scoreboard.rs::Scoreboard::unpack	the saved data's Objectives, Scores, DisplaySlots and Teams read back
 ServerScoreboard.store	port	crates/sunrise-game-data/src/scoreboard.rs::Scoreboard::pack	ScoreboardSaveData.Packed's fields, those equal to their codec default left out
-ServerTickRateManager.updateJoiningPlayer	port	crates/sunrise-sim/src/lan/hub.rs::Hub::send_level_info	sends ticking state and step to the joining guest
+ServerTickRateManager.updateJoiningPlayer	port	crates/sunrise-sim/src/lan/hub/clock_sync.rs::send_level_info	sends ticking state and step to the joining guest
 ServerTickRateManager.updateStepTicks	inline	crates/sunrise-sim/src/lan/hub/tracking.rs::Hub::sync_ticking	a step's revision change broadcasts TickingStep, and the same fn sends the ticking state when the rate or the freeze changed
 SuppressedExceptionCollector.addEntry	port	crates/sunrise-sim/src/chunk_io.rs::SaveFailureReporter::record	tracks messages and counts for chunk/save per server; gap: chunk/load and packet locations
 SuppressedExceptionCollector.dump	port	crates/sunrise-sim/src/chunk_io.rs::SaveFailureReporter::suppressed_summary	latest entries and counts for the server report

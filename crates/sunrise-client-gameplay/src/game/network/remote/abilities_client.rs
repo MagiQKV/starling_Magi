@@ -24,16 +24,20 @@ impl Remote {
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
     /// `Abilities.getWalkingSpeed()` of the local player: the server's, on a server.
-    pub fn remote_walking_speed(&self) -> f32 {
-        walking_speed(self.client.remote.as_ref().map(|r| &r.abilities))
+    pub fn remote_walking_speed(&self, lp: &crate::game::ClientTurn) -> f32 {
+        walking_speed(self.remote_abilities(lp))
     }
 
-    /// Mirror `Remote::abilities` onto the live `PlayerMotion` body.
-    pub(in crate::game::client_side) fn apply_remote_abilities(&mut self) {
-        let (Some(player), Some(a)) = (
-            self.common.player.as_mut(),
-            self.client.remote.as_ref().map(|r| &r.abilities),
-        ) else {
+    /// Mirror `CommonPlayer.abilities` onto the live `PlayerMotion` body.
+    pub(in crate::game::client_side) fn apply_remote_abilities(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        if self.client.remote.is_none() {
+            return;
+        }
+        let a = lp.common.pl.abilities;
+        let Some(player) = lp.common.pl.player.as_mut() else {
             return;
         };
         player.invulnerable = a.invulnerable;
@@ -44,51 +48,63 @@ impl crate::game::ClientGame<'_> {
     /// ClientPacketListener.handleRotatePlayer: the server's yaw and pitch, each added to the
     /// current one when its bit says relative, then sent back as a `Rot` move with both
     /// flags false.
-    pub(in crate::game) fn remote_rotation(&mut self, p: &play::PlayerRotation) {
-        self.common.yaw = if p.relative_yaw {
-            self.common.yaw + p.yaw
+    pub(in crate::game) fn remote_rotation(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: &play::PlayerRotation,
+    ) {
+        lp.common.pl.yaw = if p.relative_yaw {
+            lp.common.pl.yaw + p.yaw
         } else {
             p.yaw
         };
-        self.common.pitch = (if p.relative_pitch {
-            self.common.pitch + p.pitch
+        lp.common.pl.pitch = (if p.relative_pitch {
+            lp.common.pl.pitch + p.pitch
         } else {
             p.pitch
         })
         .clamp(-90.0, 90.0);
-        self.snap_player_model_pitch();
-        self.send(S::MovePlayerRot(play::MovePlayerRot {
-            yaw: self.common.yaw,
-            pitch: self.common.pitch,
-            flags: 0,
-        }));
+        self.snap_player_model_pitch(lp);
+        self.send(
+            lp,
+            S::MovePlayerRot(play::MovePlayerRot {
+                yaw: lp.common.pl.yaw,
+                pitch: lp.common.pl.pitch,
+                flags: 0,
+            }),
+        );
     }
-    /// Mirror spectator scroll-wheel `flying_speed` back into `Remote::abilities`.
-    pub(in crate::game::client_side) fn set_remote_flying_speed(&mut self, speed: f32) {
-        if let Some(r) = self.client.remote.as_mut() {
-            r.abilities.flying_speed = speed;
+    /// Mirror spectator scroll-wheel `flying_speed` back into `CommonPlayer.abilities`.
+    pub(in crate::game::client_side) fn set_remote_flying_speed(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        speed: f32,
+    ) {
+        if self.client.remote.is_some() {
+            lp.common.pl.abilities.flying_speed = speed;
         }
     }
     /// Sync local and remote player spectator modes from `PlayerInfo` and `MultiPlayerGameMode`.
-    pub(in crate::game::client_side) fn sync_remote_player_game_mode(&mut self) {
+    pub(in crate::game::client_side) fn sync_remote_player_game_mode(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         debug_assert!(self.client.remote.is_some());
-        if self.common.player.is_some() {
-            let info_spectator = self.own_player_is_spectator();
-            let local_spectator = self.common.spectator();
-            if let Some(player) = self.common.player.as_mut() {
+        if lp.common.pl.player.is_some() {
+            let info_spectator = self.own_player_is_spectator(lp);
+            let local_spectator = self.common.spectator(&lp.common);
+            if let Some(player) = lp.common.pl.player.as_mut() {
                 player.spectator = info_spectator;
                 player.local_spectator = local_spectator;
             }
         }
         if let Some(r) = self.client.remote.as_ref() {
-            for i in 0..self.common.entities.mobs.len() {
-                let id = self.common.entities.mobs[i].core.id as i32;
+            for (key, mob) in lp.common.lv.bodies.mobs.iter_mut() {
+                let Some(id) = self.client.replicas.wire_of_key(key).map(|w| w.wire()) else {
+                    continue;
+                };
                 if r.level_players.contains_key(&id) {
-                    let spectator = r.remote_player_info_game_mode(id) == Some(SPECTATOR);
-                    self.common
-                        .entities
-                        .mobs
-                        .update(i, |m| m.extra.spectator = spectator);
+                    mob.extra.spectator = r.remote_player_info_game_mode(id) == Some(SPECTATOR);
                 }
             }
         }
@@ -107,20 +123,25 @@ impl Remote {
         }
         self.tab_players.get(&self.profile).map(|t| t.game_mode)
     }
-    /// Copy predicted body flight and scroll speed into `Remote::abilities` before mode updates.
+    /// Copy predicted body flight and scroll speed into `CommonPlayer.abilities` before mode updates.
     pub(in crate::game::client_side) fn sync_body_flight(
-        &mut self,
+        &self,
+        lp: &mut crate::game::ClientTurn,
         flying: bool,
         flying_speed: f32,
     ) {
-        self.abilities.flying = flying;
-        self.abilities.flying_speed = flying_speed;
+        lp.common.pl.abilities.flying = flying;
+        lp.common.pl.abilities.flying_speed = flying_speed;
     }
     /// Apply `GameType.updatePlayerAbilities` onto `LocalPlayer.abilities` and mirror `game_mode`.
-    pub(in crate::game::client_side) fn update_local_mode_abilities(&mut self, mode: i32) -> bool {
+    pub(in crate::game::client_side) fn update_local_mode_abilities(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mode: i32,
+    ) -> bool {
         self.game_mode = mode;
-        self.abilities.update_for_mode(mode);
-        self.abilities.instabuild
+        lp.common.pl.abilities.update_for_mode(mode);
+        lp.common.pl.abilities.instabuild
     }
 }
 

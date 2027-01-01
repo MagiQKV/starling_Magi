@@ -9,11 +9,14 @@ pub use self::starling::*;
 
 impl crate::game::ClientGame<'_> {
     /// The options `MouseHandler.turnPlayer` reads.
-    pub(in crate::game::client_side) fn look_options(&self) -> LookOptions {
+    pub(in crate::game::client_side) fn look_options(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> LookOptions {
         LookOptions {
             sensitivity: self.client.settings.sensitivity,
             smooth_camera: self.client.smooth_camera,
-            scoping: self.scoping() && self.client.camera_type.is_first_person(),
+            scoping: self.scoping(lp) && self.client.camera_type.is_first_person(),
             invert_x: self.client.settings.invert_x,
             invert_y: self.client.settings.invert_y,
         }
@@ -22,13 +25,16 @@ impl crate::game::ClientGame<'_> {
     /// An agent moving the mouse (`mouse-move`) counts as a grabbed pointer in
     /// an active window, as it cannot grab the real one.
     #[sunrise_mod_api_macros::replaceable]
-    pub(in crate::game::client_side) fn apply_mouse_look(&mut self) {
-        let mut look = self.look_options();
+    pub(in crate::game::client_side) fn apply_mouse_look(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        let mut look = self.look_options(lp);
         let time = self.client.started.elapsed().as_secs_f64();
         // The touch controls turn the view as a grabbed pointer does (game/touch.rs).
         let pointer = self.client.captured || self.client.agent_pointer || self.touch_turns();
         let grabbed =
-            pointer && self.client.screen == Screen::Playing && self.common.player.is_some();
+            pointer && self.client.screen == Screen::Playing && lp.common.pl.player.is_some();
         let active = self.client.focused || self.client.agent_pointer || self.touch_turns();
         if active
             && grabbed
@@ -36,7 +42,8 @@ impl crate::game::ClientGame<'_> {
             && let Some(remote) = &self.client.remote
         {
             self.native_calculate_player_turn(
-                self.own_entity_id(),
+                lp,
+                self.own_entity_id(lp),
                 remote.profile,
                 &mut look.sensitivity,
                 &mut look.smooth_camera,
@@ -47,13 +54,18 @@ impl crate::game::ClientGame<'_> {
             .mouse
             .handle_accumulated_movement(time, active, grabbed, look)
         {
-            self.look_turn(xo, yo);
+            self.look_turn(lp, xo, yo);
         }
     }
     /// The tutorial hears the mouse or controller's turn before the player applies it.
-    pub(in crate::game::client_side) fn look_turn(&mut self, x: f64, y: f64) {
+    pub(in crate::game::client_side) fn look_turn(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        x: f64,
+        y: f64,
+    ) {
         self.client.tutorial.mouse(x, y);
-        self.apply_player_turn(x, y);
+        self.apply_player_turn(lp, x, y);
     }
     /// `Minecraft.pause`: a single-player game with a pausing screen open.
     pub(in crate::game::client_side) fn pauses_game(&self) -> bool {
@@ -88,14 +100,17 @@ impl crate::game::ClientGame<'_> {
     /// `Minecraft.pauseIfInactive`: a window without focus for more than 500 ms
     /// pauses the game. An open screen (books, signs, the pack prompt, a server
     /// dialog) stays instead of pausing (`Gui.setPauseScreen`).
-    pub(in crate::game::client_side) fn pause_if_inactive(&mut self) {
+    pub(in crate::game::client_side) fn pause_if_inactive(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if self
             .client
             .focus_lost
             .is_some_and(|t| t.elapsed() > Duration::from_millis(500))
             && self.common.control.is_none()
             && self.client.screen == Screen::Playing
-            && self.common.player.is_some()
+            && lp.common.pl.player.is_some()
             && !self.common.options.no_pause
             && self.client.settings.file.bool("pauseOnLostFocus")
             && self.client.book.is_none()
@@ -104,7 +119,7 @@ impl crate::game::ClientGame<'_> {
             && !self.dialog_open()
         {
             self.client.pause_focus = None;
-            self.set_screen(Screen::Paused);
+            self.set_screen(lp, Screen::Paused);
         }
     }
     /// `KeyMapping.setAll`: every key physically held is held again, as the
@@ -171,7 +186,7 @@ impl crate::game::ClientGame<'_> {
     /// already released does nothing, so moving from screen to screen keeps
     /// the cursor where it is. Like GLFW's `glfwSetCursorPos`, nothing warps
     /// while the window is unfocused (losing focus releases the pointer).
-    pub fn capture(&mut self, capture: bool) {
+    pub fn capture(&mut self, lp: &mut crate::game::ClientTurn, capture: bool) {
         // MouseHandler.grabMouse never captures an inactive window, and vanilla
         // grabs only on `setScreen(null)`: the pack prompt and server dialogs
         // are screens over the world that keep the pointer, as does a screen a
@@ -193,7 +208,7 @@ impl crate::game::ClientGame<'_> {
         // screen's quick move and clicks.
         self.reset_inventory_clicks();
         if !capture {
-            self.stop_mining();
+            self.stop_mining(lp);
         }
         // The real pointer takes over from an agent's.
         self.client.agent_pointer = false;
@@ -325,13 +340,17 @@ impl crate::game::ClientGame<'_> {
 
     /// The device's motion with the pointer grabbed (`MouseHandler.onMove`, applied once per
     /// frame): a grabbing mod screen's `screen_pointer_motion`, otherwise the camera's.
-    pub(in crate::game) fn grabbed_pointer_motion(&mut self, [x, y]: [f64; 2]) {
+    pub(in crate::game) fn grabbed_pointer_motion(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        [x, y]: [f64; 2],
+    ) {
         self.note_input(
             input_trace::InputOrigin::User,
             input_trace::TraceKind::Motion { x, y },
         );
         if self.mod_screen_grabs_pointer() {
-            self.screen_pointer_motion([x, y]);
+            self.screen_pointer_motion(lp, [x, y]);
         } else {
             self.client.mouse.on_move(0.0, 0.0, x, y, true, true);
         }
@@ -339,15 +358,19 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Dispatch the grabbing mod screen's raw device motion.
-    pub(in crate::game) fn screen_pointer_motion(&self, delta: [f64; 2]) {
+    pub(in crate::game) fn screen_pointer_motion(
+        &self,
+        lp: &crate::game::ClientTurn,
+        delta: [f64; 2],
+    ) {
         if delta == [0.0; 2]
             || !self.mod_screen_grabs_pointer()
             || !mod_api::__private::listened(mod_api::HookId::ScreenPointerMotion)
         {
             return;
         }
-        if let Some(receiver) = self.observed_input_screen() {
-            self.native_screen_pointer_motion(&receiver.view(), delta);
+        if let Some(receiver) = self.observed_input_screen(lp) {
+            self.native_screen_pointer_motion(lp, &receiver.view(), delta);
         }
     }
 
@@ -362,7 +385,11 @@ impl crate::game::ClientGame<'_> {
     /// screen is another mod's or none, or, for a grab, when the window is not focused
     /// (`MouseHandler.grabMouse` never grabs an inactive window; `capture` allows the same
     /// unclaimed and scripted windows).
-    pub(in crate::game) fn set_pointer_grab(&self, grab: bool) -> bool {
+    pub(in crate::game) fn set_pointer_grab(
+        &self,
+        lp: &crate::game::ClientTurn,
+        grab: bool,
+    ) -> bool {
         if !self.calling_mod_owns_screen() {
             return false;
         }
@@ -373,7 +400,7 @@ impl crate::game::ClientGame<'_> {
             return true;
         }
         if !(self.client.focused || self.client.unclaimed_window || self.scripted_run())
-            || self.has_live_context_menu()
+            || self.has_live_context_menu(lp)
         {
             return false;
         }
@@ -397,7 +424,7 @@ impl crate::game::ClientGame<'_> {
     /// the game, has the keyboard) and is not refused by an earlier `screen_opening` answer,
     /// which only meant that caller's grab after that change. Released by `capture(false)`,
     /// which every screen change and focus loss run.
-    pub(in crate::game) fn apply_pointer_grab_request(&mut self) {
+    pub(in crate::game) fn apply_pointer_grab_request(&mut self, lp: &mut crate::game::ClientTurn) {
         let request = self.client.pointer_grab_request.take();
         let owner_off = self
             .client
@@ -408,15 +435,15 @@ impl crate::game::ClientGame<'_> {
                     .is_some_and(|i| !mod_api::__private::mod_index_on(i))
             });
         if self.client.screen_grab && (owner_off || request == Some(false)) {
-            self.capture(false);
+            self.capture(lp, false);
         } else if request == Some(true)
             && !owner_off
             && self.client.screen == Screen::Mod
-            && !self.live_context_menu()
+            && !self.live_context_menu(lp)
         {
             self.client.screen_grab = true;
             self.client.screen_state.0.answered.set(false);
-            self.capture(true);
+            self.capture(lp, true);
             if !self.client.captured {
                 self.client.screen_grab = false;
             }
@@ -429,33 +456,37 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Close the screen before grabbing the pointer for gameplay.
-    pub(in crate::game) fn set_mouse_grabbed(&mut self, grabbed: bool) {
+    pub(in crate::game) fn set_mouse_grabbed(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        grabbed: bool,
+    ) {
         if !self.common.options.execution_role.is_client() {
             return;
         }
         if !grabbed {
             if self.client.captured {
-                self.capture(false);
+                self.capture(lp, false);
             }
             return;
         }
         if self.client.captured
             || !(self.client.focused || self.client.unclaimed_window || self.scripted_run())
-            || self.common.player.is_none()
-            || self.remote_screen_up()
+            || lp.common.pl.player.is_none()
+            || self.remote_screen_up(lp)
             || self.client.screen == Screen::Dead
         {
             return;
         }
         if self.client.screen == Screen::Inventory {
-            self.close_container_client();
+            self.close_container_client(lp);
         }
-        self.set_screen(Screen::Playing);
+        self.set_screen(lp, Screen::Playing);
         if self.client.screen == Screen::Playing
             && self.client.title.0.is_none()
             && !self.screen_over_playing()
         {
-            self.capture(true);
+            self.capture(lp, true);
             if self.client.captured {
                 self.client.clicks.miss_time = 10000;
             }
@@ -473,7 +504,11 @@ impl crate::game::ClientGame<'_> {
     /// unclaimed, or an agent's `pad focus`, may have left the game's idea of the focus apart
     /// from the window's: it catches up first, as a `Focused` would have told it. So do the
     /// modifiers the person holds (`held_modifiers`).
-    pub(in crate::game::client_side) fn claim_window(&mut self, event_loop: &dyn EventLoopCtl) {
+    pub(in crate::game::client_side) fn claim_window(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+    ) {
         self.client.unclaimed_window = false;
         self.client.captured = false;
         // A regrab owed since an agent's `pad focus false` would take the pointer as the focus
@@ -485,6 +520,7 @@ impl crate::game::ClientGame<'_> {
         let (id, focused) = (window.id(), window.has_focus());
         if focused != self.client.focused {
             self.handle_window_event(
+                lp,
                 event_loop,
                 id,
                 WindowEvent::Focused(focused),
@@ -493,6 +529,7 @@ impl crate::game::ClientGame<'_> {
         }
         if let Some(modifiers) = self.client.unclaimed_modifiers.take() {
             self.handle_window_event(
+                lp,
                 event_loop,
                 id,
                 WindowEvent::ModifiersChanged(modifiers),
@@ -503,7 +540,11 @@ impl crate::game::ClientGame<'_> {
     /// Once a scripted run is over, the person's last click into the window or away from it
     /// applies (`held_focus`), and the system pointer follows the grab the run left inside the
     /// game, as if the window had taken or released it now.
-    pub(in crate::game::client_side) fn settle_after_run(&mut self, event_loop: &dyn EventLoopCtl) {
+    pub(in crate::game::client_side) fn settle_after_run(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+    ) {
         if self.scripted_run() {
             return;
         }
@@ -515,6 +556,7 @@ impl crate::game::ClientGame<'_> {
                 .as_ref()
                 .map_or_else(WindowId::dummy, |w| w.id());
             self.handle_window_event(
+                lp,
                 event_loop,
                 id,
                 WindowEvent::Focused(focused),
@@ -533,7 +575,7 @@ impl crate::game::ClientGame<'_> {
         {
             let grab = self.client.captured;
             self.client.captured = self.client.capture_mode.is_some();
-            self.capture(grab);
+            self.capture(lp, grab);
         }
     }
     /// A Linux window manager can release the native pointer grab while the
@@ -593,10 +635,13 @@ impl crate::game::ClientGame<'_> {
         self.client.cursor_icon = effective;
     }
     /// LevelLoadingScreen.onClose -> Gui.setScreen(null) -> grabMouse.
-    pub(in crate::game::client_side) fn capture_loaded_world(&mut self) {
+    pub(in crate::game::client_side) fn capture_loaded_world(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         // Loading may finish after focus was lost or another screen opened.
         if self.client.title.0.is_none() && self.client.screen == Screen::Playing {
-            self.capture(true);
+            self.capture(lp, true);
         }
     }
     /// The window came back into focus after holding the pointer: the system
@@ -605,11 +650,14 @@ impl crate::game::ClientGame<'_> {
     /// mode), so the game takes the pointer again without waiting for a
     /// click. A screen that is open keeps it free, as releasing the pointer
     /// for that screen did: it is the screen, not the focus, that shows it.
-    pub(in crate::game::client_side) fn regrab_on_refocus(&mut self) {
+    pub(in crate::game::client_side) fn regrab_on_refocus(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if std::mem::take(&mut self.client.regrab_on_refocus)
             && self.client.screen == Screen::Playing
         {
-            self.capture(true);
+            self.capture(lp, true);
         }
     }
 }

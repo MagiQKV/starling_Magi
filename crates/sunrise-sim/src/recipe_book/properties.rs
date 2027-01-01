@@ -1,8 +1,6 @@
 //! Authoritative server recipe properties, replaced as one resource generation.
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use crate::fast_hash::{FxHashMap, FxHashSet};
+use std::sync::Arc;
 use sunrise_protocol::packets::recipes::{HolderSet, SlotDisplay, UpdateRecipes};
 
 /// The client's current server generation. None is distinct from an empty
@@ -10,7 +8,7 @@ use sunrise_protocol::packets::recipes::{HolderSet, SlotDisplay, UpdateRecipes};
 /// after an empty replacement no previous set may survive.
 #[derive(Default)]
 pub struct ServerRecipeProperties {
-    pub sets: Option<Arc<HashMap<String, HashSet<i32>>>>,
+    pub sets: Option<Arc<FxHashMap<String, FxHashSet<i32>>>>, // LOOKUP
     pub stonecutter: Arc<[(HolderSet, SlotDisplay)]>,
 }
 impl ServerRecipeProperties {
@@ -39,7 +37,7 @@ mod tests {
             stonecutter: vec![(HolderSet::Items(vec![4]), SlotDisplay::Empty)],
         });
         let captured = state.sets.clone().unwrap();
-        assert_eq!(captured["mod:input"], HashSet::from([4, 7]));
+        assert_eq!(captured["mod:input"], FxHashSet::from_iter([4, 7]));
         state.replace(UpdateRecipes::default());
         assert!(state.sets.as_ref().unwrap().is_empty());
         assert!(state.stonecutter.is_empty());

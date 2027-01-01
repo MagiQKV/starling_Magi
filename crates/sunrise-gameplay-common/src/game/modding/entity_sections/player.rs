@@ -17,6 +17,7 @@ use sunrise_sim::motion::{
 #[derive(Clone, Copy)]
 pub struct PlayerSectionScope {
     scope: Scope,
+    entity: EntityRef,
     id: u32,
     body_id: i32,
     local_player: Option<PlayerRef>,
@@ -46,7 +47,7 @@ impl PositionObserver for PlayerSectionObserver {
         tell_live(
             &self.sections,
             SectionWriter {
-                entity: EntityRef::new(active.scope.epoch, active.id),
+                entity: active.entity,
                 residency: active.residency,
                 position: to,
                 player: Some(PlayerMoveState {
@@ -91,18 +92,22 @@ impl PlayerSectionScope {
 }
 
 pub trait PlayerGameExt1<'__sg>: crate::game::SideGame<'__sg> {
-    fn player_section_scope(&self) -> Option<PlayerSectionScope> {
-        let scope = self.entity_section_scope()?;
-        let id = u32::try_from(self.own_entity_id())
+    fn player_section_scope(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+    ) -> Option<PlayerSectionScope> {
+        let scope = self.entity_section_scope(lp)?;
+        let id = u32::try_from(self.own_entity_id(lp))
             .ok()
             .filter(|id| *id != 0)?;
-        let entity = EntityRef::new(scope.epoch, id);
+        let entity = self.side_mint_entity(lp, id)?;
         Some(PlayerSectionScope {
             scope,
+            entity,
             id,
-            body_id: self.player.as_ref()?.entity_id,
+            body_id: lp.common.pl.player.as_ref()?.entity_id,
             local_player: self.local_player(),
-            residency: self.entity_residency(entity),
+            residency: self.entity_residency(lp, entity),
             server: self.is_logical_server(),
         })
     }
@@ -112,3 +117,5 @@ impl<'__sg, G: crate::game::SideGame<'__sg>> PlayerGameExt1<'__sg> for G {}
 use crate::game::entity_sections::EntitySectionsGameExt1 as _;
 
 use crate::game::player_identity::PlayerIdentityGameExt1 as _;
+
+use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;

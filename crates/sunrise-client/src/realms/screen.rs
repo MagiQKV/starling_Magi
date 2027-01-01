@@ -809,7 +809,8 @@ impl Screen {
                         // saved distances are the tier's new current ones.
                         Ok(()) => {
                             if let Some(draft) = settings.as_ref() {
-                                server.name = draft.name.trim().to_owned();
+                                server.name =
+                                    sunrise_core::java_string::java_trim(&draft.name).to_owned();
                                 server.motd = draft.description.clone();
                                 server.region_selection_preference = Some(draft.preference_dto());
                                 if let Some(Ok(config)) = tier.as_mut() {
@@ -2074,11 +2075,12 @@ impl Screen {
                 job,
                 ..
             } if job.is_none() => (
-                name.trim().to_owned(),
+                sunrise_core::java_string::java_trim(name).to_owned(),
                 server.id,
-                players
-                    .iter()
-                    .any(|p| p.name.eq_ignore_ascii_case(name.trim())),
+                players.iter().any(|p| {
+                    p.name
+                        .eq_ignore_ascii_case(sunrise_core::java_string::java_trim(name))
+                }),
             ),
             _ => return,
         };
@@ -2159,8 +2161,10 @@ impl Screen {
             wanted.region_selection_preference != client::AUTOMATIC_OWNER,
             |p| *p != wanted,
         );
-        let configuration_changed =
-            draft.name.trim() != server.name || draft.description != server.motd || region_changed;
+        let configuration_changed = sunrise_core::java_string::java_trim(&draft.name)
+            != server.name
+            || draft.description != server.motd
+            || region_changed;
         let (render_distance, sim_distance) = match tier.as_ref() {
             Some(Ok(config)) => (
                 changed_distance(draft.render_distance, config.render_distance.as_ref()),
@@ -2182,7 +2186,7 @@ impl Screen {
         };
         let (id, name, description) = (
             server.id,
-            draft.name.trim().to_owned(),
+            sunrise_core::java_string::java_trim(&draft.name).to_owned(),
             draft.description.clone(),
         );
         *saving = Some(spawn(move || {
@@ -3045,11 +3049,11 @@ impl Screen {
             Some(20) => {
                 if let SubScreen::JoinCode { code, error, job } = &mut self.subscreen
                     && job.is_none()
-                    && !code.trim().is_empty()
+                    && !sunrise_core::java_string::java_trim(code).is_empty()
                 {
                     match client() {
                         Some(client) => {
-                            let code = code.trim().to_owned();
+                            let code = sunrise_core::java_string::java_trim(code).to_owned();
                             *error = None;
                             *job = Some(spawn(move || client.redeem_invite_code(&code)));
                         }
@@ -3504,12 +3508,12 @@ impl Screen {
                     description,
                     ..
                 } = &self.subscreen
-                    && !name.trim().is_empty()
+                    && !sunrise_core::java_string::java_trim(name).is_empty()
                 {
                     let (server, name, description) = (
                         server.clone(),
-                        name.trim().to_owned(),
-                        description.trim().to_owned(),
+                        sunrise_core::java_string::java_trim(name).to_owned(),
+                        sunrise_core::java_string::java_trim(description).to_owned(),
                     );
                     let slot = server.active_slot;
                     let job = client().map(|client| {
@@ -4418,7 +4422,8 @@ impl Screen {
     fn open_link(&mut self, url: String) {
         // `ConfirmLinkScreen.confirmLink`: no link, no question. An empty URI would be
         // handed to the desktop's opener, which opens the game directory.
-        if url.trim().is_empty() {
+        let blank = url.trim().is_empty(); // java-string: Rust-side empty-link guard
+        if blank {
             return;
         }
         let parent = self.subscreen.clone();
@@ -5208,7 +5213,7 @@ impl Screen {
                     content_y + 41.0,
                     200.0,
                     t("mco.selectServer.joinCode.select"),
-                    !code.trim().is_empty() && job.is_none(),
+                    !sunrise_core::java_string::java_trim(code).is_empty() && job.is_none(),
                     20,
                     None,
                 ));
@@ -5957,7 +5962,7 @@ impl Screen {
                     h - 27.0,
                     150.0,
                     t("gui.continue"),
-                    !name.trim().is_empty(),
+                    !sunrise_core::java_string::java_trim(name).is_empty(),
                     42,
                     None,
                 ));
@@ -6129,7 +6134,7 @@ impl Screen {
         let cx = (w / 2.0).floor();
         let mid = (h / 2.0).floor();
         let t = crate::lang::get;
-        crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+        crate::ui::menu_background_full(batch, atlas, w, h, false);
         // Popup underlays and the configure tab strip are part of the active
         // screen's background; report only after their final background paint.
         match &self.subscreen {
@@ -6395,7 +6400,7 @@ impl Screen {
                 // which *replaces* the backup screen: only the logo, the task's title and
                 // the dots show. Nothing of the list may leak through behind them.
                 if restore_job.is_some() || download_task.is_some() {
-                    crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+                    crate::ui::menu_background_full(batch, atlas, w, h, false);
                     phases(crate::screen_draw::RenderPhase::Background, batch);
                     let top = task_stack_top((w, h));
                     realms_logo(batch, atlas, cx, top);
@@ -8197,7 +8202,7 @@ impl Screen {
                 ..
             }) => {
                 self.draw_main(batch, atlas, cursor, w, h, false);
-                batch.fill(atlas, 0.0, 0.0, w, h, rgba(16, 16, 16, 192));
+                batch.fill_target(atlas, rgba(16, 16, 16, 192));
                 let lines = if message.is_empty() {
                     Vec::new()
                 } else {
@@ -8409,7 +8414,7 @@ impl Screen {
                 // 6 apart and at most 150 wide (`RealmsPopups` picks the title).
                 // `Screen.extractTransparentBackground`: `fillGradient` from
                 // 0xC0101010 to 0xD0101010 down the screen.
-                batch.fill_gradient(atlas, (0.0, 0.0, w, h), 0xC010_1010, 0xD010_1010);
+                batch.fill_gradient_target(atlas, 0xC010_1010, 0xD010_1010);
                 let message = match popup {
                     Popup::Leave(_) => t("mco.configure.world.leave.question.line1"),
                     Popup::ResourcePack { .. } => t("mco.configure.world.resourcepack.question"),

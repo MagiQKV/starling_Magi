@@ -65,9 +65,9 @@ impl ClientGame<'_> {
                 on_title()?;
                 let folder = folder()?;
                 let name = line
-                    .trim_start()
+                    .trim_start() // java-string: ctl command line, not vanilla
                     .strip_prefix("world-rename")
-                    .and_then(|rest| rest.trim_start().strip_prefix(folder))
+                    .and_then(|rest| rest.trim_start().strip_prefix(folder)) // java-string: ctl world name, not vanilla
                     .map(str::trim)
                     .filter(|n| !n.is_empty())
                     .ok_or("world-rename FOLDER NAME: missing the new name")?;

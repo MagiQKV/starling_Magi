@@ -2754,3 +2754,11 @@ fn item_particles_refuse_transient_nested_stack_patches() {
         );
     }
 }
+
+/// Without `sunrise-extras` there is no /pregen, even when `--pregen` or `sunrise-pregen=true` asks.
+#[cfg(not(feature = "sunrise-extras"))]
+#[test]
+fn a_build_without_extras_never_turns_on_sunrise_commands() {
+    vanilla::set_sunrise_commands(true);
+    assert!(vanilla::game_dispatcher().find("pregen").is_none());
+}

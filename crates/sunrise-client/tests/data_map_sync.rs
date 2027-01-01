@@ -289,7 +289,8 @@ fn join_spanning_reload_resends_current_tags_before_data_maps() {
             ids: vec![1, 2],
         }],
     });
-    host.hub.sync = Arc::new(reloaded_sync);
+    // A clock remap refusal still installs the reloaded registries.
+    let _ = host.hub.replace_sync(Arc::new(reloaded_sync));
     let mut reloaded_maps = BTreeMap::new();
     reloaded_maps.insert(
         "minecraft:item".to_owned(),

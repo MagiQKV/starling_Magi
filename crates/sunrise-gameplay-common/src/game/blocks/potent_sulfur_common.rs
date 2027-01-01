@@ -1,6 +1,5 @@
 //! Common potent sulfur state/source queries and sound constants.
 use sunrise_gameplay_common::potent_sulfur::Geyser;
-pub use sunrise_gameplay_common::potent_sulfur::PassMobs;
 use sunrise_level::block_entities::Pos;
 use sunrise_level::potent_sulfur_level::{SulfurLevel, find_noxious_gas_source_block};
 use sunrise_world::registry::BlockStateId;
@@ -13,8 +12,12 @@ pub const GEYSER_CONTINUOUS_ACTIVE: &str =
 
 impl crate::game::CommonGame<'_> {
     /// The `potent_sulfur_state` of the block at `pos`, with its block state.
-    pub fn potent_sulfur_state(&self, pos: Pos) -> Option<(BlockStateId, Geyser)> {
-        let state = self.world.block(pos.0, pos.1, pos.2);
+    pub fn potent_sulfur_state(
+        &self,
+        lp: &crate::game::CommonTurn,
+        pos: Pos,
+    ) -> Option<(BlockStateId, Geyser)> {
+        let state = lp.lv.world.block(pos.0, pos.1, pos.2);
         let value = self
             .pack
             .assets
@@ -34,8 +37,8 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// `PotentSulfurBlockEntity.findNoxiousGasSourceBlock` of the sulfur at `pos`.
-    pub fn potent_sulfur_source(&self, pos: Pos) -> Option<[i32; 3]> {
-        let level = SulfurLevel::new(&self.world, self.res.facts(), self.collision);
+    pub fn potent_sulfur_source(&self, lp: &crate::game::CommonTurn, pos: Pos) -> Option<[i32; 3]> {
+        let level = SulfurLevel::new(&lp.lv.world, self.res.facts(), self.collision);
         find_noxious_gas_source_block(&level, [pos.0, pos.1, pos.2])
     }
 }

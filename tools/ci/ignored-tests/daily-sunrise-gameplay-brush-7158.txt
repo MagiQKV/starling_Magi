@@ -1,0 +1,8 @@
+# Daily rows for the mod API brush call on a block (#7158, prepared resources).
+sunrise-gameplay game::server_side::native_brush_tests::a_brush_stroke_advances_dusted_and_only_the_tenth_completes lib daily resources
+sunrise-gameplay game::server_side::native_brush_tests::a_brush_stroke_inside_an_open_transaction_is_refused lib daily resources
+sunrise-gameplay game::server_side::native_brush_tests::a_brush_stroke_inside_the_cooldown_does_not_count lib daily resources
+sunrise-gameplay game::server_side::native_brush_tests::brushing_a_non_brushable_block_refuses_without_changing_it lib daily resources
+sunrise-gameplay game::server_side::native_brush_tests::brushing_refuses_a_stale_level_an_unloaded_position_and_an_unknown_player lib daily resources
+sunrise-gameplay game::server_side::native_brush_tests::brushing_through_handle_accepts_a_player_and_detached_tool lib daily resources
+sunrise-gameplay game::server_side::native_brush_tests::ordinary_brushing_reads_live_slot_after_use_item_tick_while_handle_uses_explicit_tool lib daily resources

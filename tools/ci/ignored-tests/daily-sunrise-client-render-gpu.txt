@@ -24,6 +24,10 @@ sunrise-client-render gfx::celestial::tests::only_the_suns_quad_takes_the_suns_p
 sunrise-client-render gfx::celestial::tests::the_halo_and_the_moon_add_as_before_below_the_peak lib daily gpu
 sunrise-client-render gfx::celestial::tests::the_suns_disc_leaves_the_frame_opaque_without_hdr_output lib daily gpu
 sunrise-client-render gfx::celestial::tests::the_suns_disc_shows_vanillas_colour_with_white_at_the_peak lib daily gpu
+sunrise-client-render gfx::clouds_gpu::tests::gpu_clouds_buffer_growth_fallback_and_pack_transitions lib daily gpu
+sunrise-client-render gfx::clouds_gpu::tests::gpu_clouds_emit_and_draw_vanillas_mesh lib daily gpu
+sunrise-client-render gfx::clouds_gpu::tests::gpu_clouds_pack_post_draw_clouds_preserves_vertex_id lib daily gpu
+sunrise-client-render gfx::clouds_gpu::tests::gpu_clouds_renderer_draw_frame_matches_cpu_fallback lib daily child-process
 sunrise-client-render gfx::core_clouds::tests::linear_light_links_the_required_programs_before_suppressing_the_draw lib daily gpu
 sunrise-client-render gfx::core_lines::tests::a_pack_block_bigger_than_vanillas_draws lib daily gpu
 sunrise-client-render gfx::core_lines::tests::a_pack_fragment_shader_colours_the_outline lib daily gpu

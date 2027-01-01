@@ -30,7 +30,7 @@ pub enum PlayerWorldRefusal {
     UnknownState,
     /// `place_block`'s level handle is of an earlier open of the world.
     StaleLevel,
-    /// `place_block` in a level that is not the one in place, where the player is.
+    /// `place_block` in a level other than the one the player is in.
     OtherLevel,
     /// `place_block` above or below the world or outside the 30,000,000 block limit.
     OutOfWorld {
@@ -46,9 +46,7 @@ pub enum PlayerWorldRefusal {
     Unchanged,
     /// The origin or a cell the placement would write directly is held by a carrier transfer.
     Fenced,
-    /// This placement completes a wither pattern and cannot run inside a Host transaction.
-    InTransaction,
-    /// An `entity_place` listener vetoed `place_block`.
+    /// An `entity_place` listener vetoed `place_block`, or a wither pattern was placed inside an open Host transaction.
     Canceled,
     /// A cell the placement writes no longer holds its tentative state, is unloaded or is fenced.
     PlacementChanged,

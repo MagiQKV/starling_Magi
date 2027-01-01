@@ -1,61 +1,39 @@
 use crate::game::ClientGame;
+#[cfg(feature = "client")]
+use crate::game::client_side::replicas::ReplicaColumn;
 use sunrise_core::geometry::{Aabb, Vec3};
 use sunrise_core::position::BlockPos;
 use sunrise_gameplay_common::game::{
     boats_common::Boat,
-    collision_source::{Mover, boat, cart, cart_reach, player},
+    collision_source::{Mover, boat, cart, player},
     commands_common::Target,
-    entity::{EntityHandle, EntityLists},
     minecarts::Minecart,
-    remote::passengers::passenger_root,
 };
 use sunrise_sim::entities::{ArmorStand, Cushion, ItemEntity, ItemFrame, Painting};
-use sunrise_sim::join_seq::JoinSeq;
-use sunrise_sim::mobs::Mob;
+use sunrise_sim::mobs::{Mob, MobSyncedRef};
+#[cfg(all(test, feature = "client"))]
+use sunrise_sim::store::classes_generated::kind_spec;
+use sunrise_sim::store::family::Family;
+use sunrise_sim::store::key::EntityKey;
+use sunrise_sim::store::occupant::ClientOccupant;
 
-/// Identity and glowing state needed by the render occlusion culler.
-pub(in crate::game) trait RenderEntity {
-    fn render_id(&self) -> u32;
-    #[cfg(feature = "client")]
-    fn render_glowing(&self, game: &crate::game::ClientGame<'_>) -> bool {
-        game.tracked_entity_glowing(self.render_id())
-    }
-}
-
-/// Bounds and identity needed by the render occlusion culler. Moving renderers
-/// use interpolated entity bounds; attached entities use their own world bounds.
-pub(in crate::game) trait RenderEntityBounds: RenderEntity {
-    fn render_bounds(&self, alpha: f64) -> Aabb;
-}
-
-impl RenderEntity for Mob {
-    fn render_id(&self) -> u32 {
-        self.core.id
-    }
-
-    #[cfg(feature = "client")]
-    fn render_glowing(&self, game: &crate::game::ClientGame<'_>) -> bool {
-        game.remote_glowing(self.core.id)
-            .unwrap_or_else(|| self.is_currently_glowing())
-    }
+/// Bounds needed by the render occlusion culler, at the render position `at`.
+pub(in crate::game) trait RenderEntityBounds {
+    fn render_bounds(&self, at: Vec3) -> Aabb;
 }
 
 #[cfg(feature = "client")]
 pub(in crate::game) fn mob_render_bounds(
     mob: &Mob,
+    synced: MobSyncedRef<'_>,
     models: &sunrise_client::mobs_render::ClientMobModels,
-    alpha: f64,
+    at: Vec3,
 ) -> Option<Aabb> {
     use sunrise_sim::mobs::Species;
     let visuals = models.get(&mob.kind.id)?;
     let (width, height, _) = mob.awake_dims();
-    let at = mob
-        .previous
-        .lerp(mob.core.position, f64::from(alpha as f32));
-    if matches!(
-        mob.species(),
-        Species::Guardian | Species::ElderGuardian | Species::Phantom
-    ) {
+    // The renderers that override `getBoundingBoxForCulling` are these three, not a vanilla tag.
+    if let Species::Guardian | Species::ElderGuardian | Species::Phantom = mob.species() {
         let root_scale = visuals.root_scale();
         let radius = width.max(height) * 2.5 + 3.0 * f64::from(root_scale * mob.model_scale());
         return Some(Aabb::of_size(
@@ -67,11 +45,10 @@ pub(in crate::game) fn mob_render_bounds(
     let mut horizontal = (width * 2.0).max(height * 1.5).max(3.5);
     let mut vertical_below = height * 3.0 + 0.5;
     let mut vertical_above = vertical_below;
-    if mob.species() == Species::Illusioner && mob.is_invisible() {
+    if mob.species() == Species::Illusioner && synced.invisible() {
         use sunrise_sim::mobs::illusioner;
         // Mirror images scatter up to `MAX_HORIZONTAL_SCATTER` in +/-X/Z and up to
-        // `MAX_VERTICAL_SCATTER` above the body (+Y only), plus wobble on each axis,
-        // independent of `minecraft:scale`.
+        // `MAX_VERTICAL_SCATTER` above the body (+Y only), plus wobble on each axis.
         horizontal += illusioner::MAX_HORIZONTAL_SCATTER + illusioner::HORIZONTAL_WOBBLE;
         vertical_below += illusioner::VERTICAL_WOBBLE;
         vertical_above += illusioner::MAX_VERTICAL_SCATTER + illusioner::VERTICAL_WOBBLE;
@@ -82,15 +59,8 @@ pub(in crate::game) fn mob_render_bounds(
     ))
 }
 
-impl RenderEntity for ArmorStand {
-    fn render_id(&self) -> u32 {
-        self.core.id
-    }
-}
-
 impl RenderEntityBounds for ArmorStand {
-    fn render_bounds(&self, alpha: f64) -> Aabb {
-        let at = self.previous.lerp(self.core.position, alpha);
+    fn render_bounds(&self, at: Vec3) -> Aabb {
         let scale = if self.small { 0.5 } else { 1.0 };
         let equipped = self.equipment.iter().any(Option::is_some);
         let horizontal = if equipped { 2.0 } else { 1.5 * scale };
@@ -108,15 +78,8 @@ impl RenderEntityBounds for ArmorStand {
     }
 }
 
-impl RenderEntity for ItemEntity {
-    fn render_id(&self) -> u32 {
-        self.core.id
-    }
-}
-
 impl RenderEntityBounds for ItemEntity {
-    fn render_bounds(&self, alpha: f64) -> Aabb {
-        let at = self.previous.lerp(self.core.position, alpha);
+    fn render_bounds(&self, at: Vec3) -> Aabb {
         Aabb::new(
             at.subtract(Vec3::new(0.75, 0.1, 0.75)),
             at.add_vector(Vec3::new(0.75, 1.0, 0.75)),
@@ -124,15 +87,8 @@ impl RenderEntityBounds for ItemEntity {
     }
 }
 
-impl RenderEntity for Boat {
-    fn render_id(&self) -> u32 {
-        self.core.id
-    }
-}
-
 impl RenderEntityBounds for Boat {
-    fn render_bounds(&self, alpha: f64) -> Aabb {
-        let at = self.previous.lerp(self.core.position, alpha);
+    fn render_bounds(&self, at: Vec3) -> Aabb {
         Aabb::new(
             at.subtract(Vec3::new(1.75, 0.75, 1.75)),
             at.add_vector(Vec3::new(1.75, 1.5, 1.75)),
@@ -140,15 +96,8 @@ impl RenderEntityBounds for Boat {
     }
 }
 
-impl RenderEntity for Minecart {
-    fn render_id(&self) -> u32 {
-        self.core.id
-    }
-}
-
 impl RenderEntityBounds for Minecart {
-    fn render_bounds(&self, alpha: f64) -> Aabb {
-        let at = self.previous.lerp(self.core.position, alpha);
+    fn render_bounds(&self, at: Vec3) -> Aabb {
         let offset = self.custom_offset.map_or_else(
             || {
                 if self.kind == super::minecarts::CartKind::Hopper {
@@ -176,26 +125,14 @@ fn aabb_from_extents(bounds: ([f64; 3], [f64; 3])) -> Aabb {
     )
 }
 
-impl RenderEntity for Painting {
-    fn render_id(&self) -> u32 {
-        self.id
-    }
-}
-
 impl RenderEntityBounds for Painting {
-    fn render_bounds(&self, _alpha: f64) -> Aabb {
+    fn render_bounds(&self, _at: Vec3) -> Aabb {
         aabb_from_extents(self.bounds())
     }
 }
 
-impl RenderEntity for ItemFrame {
-    fn render_id(&self) -> u32 {
-        self.id
-    }
-}
-
 impl RenderEntityBounds for ItemFrame {
-    fn render_bounds(&self, _alpha: f64) -> Aabb {
+    fn render_bounds(&self, _at: Vec3) -> Aabb {
         let (lo, hi) = self.bounds();
         let step = self.step().map(f64::from);
         let center: [f64; 3] = std::array::from_fn(|axis| (lo[axis] + hi[axis]) * 0.5);
@@ -208,55 +145,52 @@ impl RenderEntityBounds for ItemFrame {
     }
 }
 
-impl RenderEntity for Cushion {
-    fn render_id(&self) -> u32 {
-        self.id
-    }
-}
-
 impl RenderEntityBounds for Cushion {
-    fn render_bounds(&self, _alpha: f64) -> Aabb {
-        aabb_from_extents(self.bounds())
+    fn render_bounds(&self, at: Vec3) -> Aabb {
+        aabb_from_extents(self.bounds_at(at))
     }
 }
 
 #[cfg(feature = "client")]
 impl ClientGame<'_> {
-    /// The entities of the families `entity_geometry` draws in one ordered pass, as runs in the
-    /// order they joined the level.
+    /// The drawn entities in replica tick-list order as same-family runs; `keys` holds the keys the runs index.
     pub(in crate::game) fn ordered_draw_runs(
         &self,
+        lp: &crate::game::ClientTurn,
         draw_general: bool,
         draw_crystals: bool,
+        keys: &mut Vec<EntityKey>,
         runs: &mut Vec<DrawRun>,
     ) {
-        let local_player = self
-            .player_model_shown()
-            .then(|| self.common.resident_entities.local_player.join());
-        draw_runs(
-            sunrise_gameplay_common::game::entity::entity_lists_of!(self),
-            DrawExtras {
-                local_player,
-                dragon: self
-                    .common
-                    .entities
-                    .dragon
-                    .as_ref()
-                    .map(|dragon| dragon.join),
-                crystals: if draw_crystals {
-                    &self.common.entities.crystals
-                } else {
-                    &[]
-                },
-                general: self
-                    .client
-                    .remote
-                    .as_ref()
-                    .filter(|_| draw_general)
-                    .map(|r| &r.general),
-            },
-            runs,
-        );
+        keys.clear();
+        runs.clear();
+        let local = self.client.replicas.local().map(|(key, _)| key);
+        let local_shown = self.player_model_shown(lp);
+        let view = self.client.replica_store.view();
+        for occupant in view.tick_list().iter_live() {
+            let key = occupant.0;
+            let family = if Some(key) == local {
+                local_shown.then_some(DrawFamily::LocalPlayer)
+            } else {
+                remote_draw_family(
+                    self.client.replicas.column_of(key),
+                    draw_general,
+                    draw_crystals,
+                )
+            };
+            let Some(family) = family else {
+                continue;
+            };
+            let index = keys.len();
+            keys.push(key);
+            match runs.last_mut() {
+                Some(run) if run.family == family => run.range.end = index + 1,
+                _ => runs.push(DrawRun {
+                    family,
+                    range: index..index + 1,
+                }),
+            }
+        }
     }
 
     pub(in crate::game) fn client_player_equipped(
@@ -267,12 +201,6 @@ impl ClientGame<'_> {
     }
 
     #[inline(always)]
-    pub(in crate::game) fn client_game_side_fields(
-        &self,
-    ) -> (Option<u128>, Option<mod_api::LevelRef>, bool) {
-        self.game_side_client()
-    }
-
     pub(in crate::game) fn client_finish_body_restitution(
         &mut self,
         _entity: (u32, &str),
@@ -284,14 +212,15 @@ impl ClientGame<'_> {
 
     pub(in crate::game) fn client_body_step_on(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         entity: (u32, &str),
         footprint: (Vec3, Aabb),
         ground: &sunrise_world::ground_support::GroundState,
         velocity: &mut Vec3,
     ) -> Vec<mod_api::EntityWrite> {
-        let side = client_game_side!(self, self.game_side_client());
+        let side = client_game_side!(lp; self, self.client_side_meta(&lp.common, &lp.pl));
         self.common
-            .body_motion(&side)
+            .body_motion(&lp.common, &side)
             .step_on(entity, footprint, ground, velocity);
         Vec::new()
     }
@@ -301,15 +230,17 @@ impl ClientGame<'_> {
 
     pub(in crate::game) fn client_item_post_move_contacts(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         item: &mut ItemEntity,
+        (id, pos, vel, _, _, _): (u32, Vec3, &mut Vec3, &mut f64, &mut i32, u32),
         _client: bool,
-        _sources: sunrise_gameplay_common::game::entity_common::InsideSources<'_>,
     ) -> bool {
         let _ = self.client_body_step_on(
-            (item.core.id, "minecraft:item"),
-            (item.core.position, item.bounds()),
+            lp,
+            (id, "minecraft:item"),
+            (pos, item.bounds_at(pos)),
             &item.ground,
-            &mut item.core.velocity,
+            vel,
         );
         true
     }
@@ -319,50 +250,75 @@ impl ClientGame<'_> {
         id: u32,
         _target: Target,
     ) -> Option<u32> {
+        let key = self.client.replicas.key_by_wire_i32(id as i32)?;
+        let root = self
+            .client
+            .replica_store
+            .view()
+            .riding()
+            .root_of(ClientOccupant(key))
+            .0;
         self.client
-            .remote
-            .as_ref()
-            .and_then(|r| passenger_root(&r.passenger_vehicles, id).ok())
+            .replicas
+            .wire_of_key(root)
+            .map(mod_api::EntityId::get)
     }
 
     pub(in crate::game) fn client_vehicle_solids(
         &self,
-        mover: Mover<'_>,
+        lp: &crate::game::ClientTurn,
+        mover: Mover,
         solids: &sunrise_sim::entity_solids::Solids,
-        each: &mut dyn FnMut(&sunrise_sim::entity_solids::Candidate, Option<usize>),
+        each: &mut dyn FnMut(&sunrise_sim::entity_solids::Candidate, Option<EntityKey>),
     ) {
         use sunrise_sim::entity_solids::{Candidate, SolidKind};
+        let store = &self.client.replica_store;
         match mover {
-            Mover::Cart(c) => {
-                for o in
-                    self.common
-                        .entities
-                        .carts
-                        .iter()
-                        .filter(|o| o.core.id != c.core.id)
-                        .map(|c| cart(|id, p, bounds| self.client_copy_box(id, p, bounds), c))
-                        .chain(
-                            self.common.entities.boats.iter().map(|b| {
-                                boat(|id, p, bounds| self.client_copy_box(id, p, bounds), b)
-                            }),
-                        )
+            Mover::Cart { id, area } => {
+                for o in lp
+                    .common
+                    .lv
+                    .bodies
+                    .carts
+                    .iter()
+                    .filter_map(|(key, c)| {
+                        let base = store.base(key)?;
+                        Some(cart(
+                            |id, p, bounds| self.client_copy_box(lp, id, p, bounds),
+                            base,
+                            c,
+                        ))
+                    })
+                    .chain(lp.common.lv.bodies.boats.iter().filter_map(|(key, b)| {
+                        let base = store.base(key)?;
+                        Some(boat(
+                            |id, p, bounds| self.client_copy_box(lp, id, p, bounds),
+                            base,
+                            b,
+                        ))
+                    }))
                 {
                     if solids.accepts(&o, || None) {
                         each(&o, None);
                     }
                 }
-                let reach = cart_reach(c);
-                for (j, m) in self.common.entities.mobs.iter().enumerate() {
-                    if m.bounds().intersects(reach) {
-                        let cand = m.solid_candidate();
+                for (key, m) in lp.common.lv.bodies.mobs.iter() {
+                    let Some(base) = store.base(key) else {
+                        continue;
+                    };
+                    let Some(synced) = sunrise_sim::mobs::mob_synced_ref(store, key) else {
+                        continue;
+                    };
+                    if m.bounds(base).intersects(area) {
+                        let cand = m.solid_candidate(base, synced, self);
                         if solids.accepts(&cand, || None) {
-                            each(&cand, Some(j));
+                            each(&cand, Some(key));
                         }
                     }
                 }
-                if self.common.riding != Some(c.core.id)
-                    && let Some(p) = self.common.player.as_ref()
-                    && !self.common.spectator()
+                if self.local_vehicle() != Some(id)
+                    && let Some(p) = lp.common.pl.player.as_ref()
+                    && !self.common.spectator(&lp.common)
                 {
                     let p = player(p.bounds());
                     if solids.accepts(&p, || None) {
@@ -371,41 +327,61 @@ impl ClientGame<'_> {
                 }
             }
             Mover::Boat { id, area } => {
-                for (j, m) in self.common.entities.mobs.iter().enumerate() {
-                    if !m.removed && m.bounds().intersects(area) {
-                        let cand = m.solid_candidate();
+                for (key, m) in lp.common.lv.bodies.mobs.iter() {
+                    let Some(base) = store.base(key) else {
+                        continue;
+                    };
+                    let Some(synced) = sunrise_sim::mobs::mob_synced_ref(store, key) else {
+                        continue;
+                    };
+                    if !base.is_removed() && m.bounds(base).intersects(area) {
+                        let cand = m.solid_candidate(base, synced, self);
                         if solids.accepts(&cand, || {
-                            self.client_boat_collision_root(m.core.id, Target::Mob(m.core.id))
+                            self.client_boat_collision_root(
+                                base.id.get(),
+                                Target::Mob(base.id.get()),
+                            )
                         }) {
-                            each(&cand, Some(j));
+                            each(&cand, Some(key));
                         }
                     }
                 }
-                for (c, target) in self
+                for (c, target) in lp
                     .common
-                    .entities
+                    .lv
+                    .bodies
                     .boats
                     .iter()
-                    .map(|b| {
-                        (
-                            boat(|id, p, bounds| self.client_copy_box(id, p, bounds), b),
-                            Target::Boat(b.core.id),
-                        )
+                    .filter_map(|(key, b)| {
+                        let base = store.base(key)?;
+                        Some((
+                            boat(
+                                |id, p, bounds| self.client_copy_box(lp, id, p, bounds),
+                                base,
+                                b,
+                            ),
+                            Target::Boat(base.id.get()),
+                        ))
                     })
-                    .chain(self.common.entities.carts.iter().map(|c| {
-                        (
-                            cart(|id, p, bounds| self.client_copy_box(id, p, bounds), c),
-                            Target::Cart(c.core.id),
-                        )
+                    .chain(lp.common.lv.bodies.carts.iter().filter_map(|(key, c)| {
+                        let base = store.base(key)?;
+                        Some((
+                            cart(
+                                |id, p, bounds| self.client_copy_box(lp, id, p, bounds),
+                                base,
+                                c,
+                            ),
+                            Target::Cart(base.id.get()),
+                        ))
                     }))
                 {
                     if solids.accepts(&c, || self.client_boat_collision_root(c.id, target)) {
                         each(&c, None);
                     }
                 }
-                if self.common.riding != Some(id)
-                    && let Some(p) = self.common.player.as_ref()
-                    && !self.common.spectator()
+                if self.local_vehicle() != Some(id)
+                    && let Some(p) = lp.common.pl.player.as_ref()
+                    && !self.common.spectator(&lp.common)
                     && !p.health.dead_or_dying()
                 {
                     let pid = self
@@ -445,120 +421,64 @@ pub enum DrawFamily {
     Rocket,
 }
 
-/// Entities of one family, by list index, that joined back to back as far as the ordered
-/// pass is concerned.
+/// The draw family of a replica's placed column; unplaced, stale and model-less columns draw nothing here.
+#[cfg(feature = "client")]
+fn remote_draw_family(
+    column: Option<ReplicaColumn>,
+    draw_general: bool,
+    draw_crystals: bool,
+) -> Option<DrawFamily> {
+    match column? {
+        ReplicaColumn::Body(Family::Mob) => Some(DrawFamily::Mob),
+        ReplicaColumn::Body(Family::Item) => Some(DrawFamily::Item),
+        ReplicaColumn::Body(Family::Orb) => Some(DrawFamily::Orb),
+        ReplicaColumn::Body(Family::Falling) => Some(DrawFamily::Falling),
+        ReplicaColumn::Body(Family::Tnt) => Some(DrawFamily::Tnt),
+        ReplicaColumn::Body(Family::ArmorStand) => Some(DrawFamily::ArmorStand),
+        ReplicaColumn::Body(Family::Boat) => Some(DrawFamily::Boat),
+        ReplicaColumn::Body(Family::Cart) => Some(DrawFamily::Cart),
+        ReplicaColumn::Body(Family::Trident) => Some(DrawFamily::Trident),
+        ReplicaColumn::Body(Family::Rocket) => Some(DrawFamily::Rocket),
+        ReplicaColumn::Body(Family::Dragon) => Some(DrawFamily::Dragon),
+        ReplicaColumn::Body(Family::Crystal) => draw_crystals.then_some(DrawFamily::Crystal),
+        ReplicaColumn::General | ReplicaColumn::Body(Family::General) => {
+            draw_general.then_some(DrawFamily::RemoteGeneral)
+        }
+        _ => None,
+    }
+}
+
+/// Entities of one family that are adjacent in the draw order; `range` indexes the draw keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrawRun {
     pub family: DrawFamily,
     pub(in crate::game) range: std::ops::Range<usize>,
 }
 
-impl DrawFamily {
-    /// The drawn family of an entity and its index in that family's list; `None` for the
-    /// entities the pass does not draw.
-    fn of(handle: EntityHandle) -> Option<(Self, usize)> {
-        use EntityHandle as H;
-        Some(match handle {
-            H::Mob(i) => (Self::Mob, i),
-            H::Item(i) => (Self::Item, i),
-            H::Orb(i) => (Self::Orb, i),
-            H::Falling(i) => (Self::Falling, i),
-            H::Tnt(i) => (Self::Tnt, i),
-            H::ArmorStand(i) => (Self::ArmorStand, i),
-            H::Boat(i) => (Self::Boat, i),
-            H::Cart(i) => (Self::Cart, i),
-            H::Trident(i) => (Self::Trident, i),
-            H::Rocket(i) => (Self::Rocket, i),
-            _ => return None,
-        })
-    }
-}
-
-/// Draw sources that the shared `EntityLists` walk does not own.
-#[derive(Default)]
-pub(in crate::game) struct DrawExtras<'a> {
-    pub(in crate::game) local_player: Option<JoinSeq>,
-    pub(in crate::game) dragon: Option<JoinSeq>,
-    pub(in crate::game) crystals: &'a [sunrise_gameplay_common::game::dragon_common::Crystal],
-    pub(in crate::game) general:
-        Option<&'a crate::game::client_side::remote_client::general::RemoteGenerals>,
-}
-
-/// The drawn entities as runs in the order they joined the level. Keep the next draw-only
-/// entity cached, so the existing body walk only compares its join with that one head.
-pub(in crate::game) fn draw_runs(
-    lists: EntityLists<'_>,
-    mut extra: DrawExtras<'_>,
-    runs: &mut Vec<DrawRun>,
-) {
-    use DrawFamily as F;
-    enum Head {
-        LocalPlayer,
-        Dragon,
-        Crystal(usize),
-        General(usize),
-    }
-    let mut crystals = extra.crystals.iter().enumerate().peekable();
-    let mut general = extra
-        .general
-        .into_iter()
-        .flat_map(|g| g.rows.values())
-        .enumerate()
-        .peekable();
-    let mut next_extra = || {
-        let (join, head) = [
-            extra.local_player.map(|seq| (seq, Head::LocalPlayer)),
-            extra.dragon.map(|seq| (seq, Head::Dragon)),
-            crystals.peek().map(|&(i, c)| (c.join, Head::Crystal(i))),
-            general.peek().map(|&(i, row)| (row.join, Head::General(i))),
-        ]
-        .into_iter()
-        .flatten()
-        .min_by_key(|&(seq, _)| seq)?;
-        let (family, index) = match head {
-            Head::LocalPlayer => {
-                extra.local_player = None;
-                (F::LocalPlayer, 0)
-            }
-            Head::Dragon => {
-                extra.dragon = None;
-                (F::Dragon, 0)
-            }
-            Head::Crystal(index) => {
-                crystals.next();
-                (F::Crystal, index)
-            }
-            Head::General(index) => {
-                general.next();
-                (F::RemoteGeneral, index)
-            }
-        };
-        Some((join, family, index))
-    };
-    runs.clear();
-    let mut push = |family, index| match runs.last_mut() {
-        Some(run) if run.family == family && run.range.end == index => run.range.end += 1,
-        _ => runs.push(DrawRun {
-            family,
-            range: index..index + 1,
-        }),
-    };
-    let mut pending = next_extra();
-    for (handle, seq) in lists.merge_in_join_order(|handle| DrawFamily::of(handle).is_some()) {
-        while let Some((join, family, index)) = pending
-            && join < seq
-        {
-            push(family, index);
-            pending = next_extra();
-        }
-        if let Some((family, index)) = DrawFamily::of(handle) {
-            push(family, index);
-        }
-    }
-    while let Some((_, family, index)) = pending {
-        push(family, index);
-        pending = next_extra();
-    }
-}
-
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_bodies_draw_when_kind_spec_misses() {
+        let player = kind_spec(mod_api::__private::entity_types::PLAYER).map(|spec| spec.family);
+        assert_eq!(player, Some(Family::Other));
+        let mob = Some(ReplicaColumn::Body(Family::Mob));
+        assert_eq!(remote_draw_family(mob, true, true), Some(DrawFamily::Mob));
+        assert_eq!(remote_draw_family(None, true, true), None);
+        assert_eq!(
+            remote_draw_family(Some(ReplicaColumn::General), true, true),
+            Some(DrawFamily::RemoteGeneral)
+        );
+        assert_eq!(
+            remote_draw_family(Some(ReplicaColumn::General), false, true),
+            None
+        );
+        assert_eq!(
+            remote_draw_family(Some(ReplicaColumn::Body(Family::Crystal)), true, false),
+            None
+        );
+    }
+}

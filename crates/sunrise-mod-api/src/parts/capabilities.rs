@@ -23,44 +23,44 @@ impl PartRegistrar {
         let me = self.mod_id;
         let registry_keys = Rc::clone(&self.registry_keys);
         let mut keys = registry_keys.borrow_mut();
-        let (by, id) = match target {
-            ProviderTarget::Block(block) => (
-                ProvidedBy::Block,
-                self.capability_key_target(name, "block", &keys.blocks, block_key_slot(block)),
-            ),
-            ProviderTarget::BlockEntity(kind) => (
-                ProvidedBy::BlockEntity,
-                self.capability_key_target(
+        enum TableTarget<'a> {
+            Block(&'a str),
+            BlockEntity(&'a str),
+            Item(&'a str),
+            Entity(&'a str),
+            EntityFamily(EntityCapabilityFamily),
+        }
+        let target = match target {
+            ProviderTarget::Block(block) => self
+                .capability_key_target(name, "block", &keys.blocks, block_key_slot(block))
+                .map(TableTarget::Block),
+            ProviderTarget::BlockEntity(kind) => self
+                .capability_key_target(
                     name,
                     "block entity type",
                     &keys.block_entity_types,
                     block_entity_type_key_slot(kind),
-                ),
-            ),
-            ProviderTarget::Item(id) | ProviderTarget::Entity(id) => {
-                let (by, kind, registry) = if matches!(target, ProviderTarget::Item(_)) {
-                    (ProvidedBy::Item, "item", &mut keys.items)
-                } else {
-                    (ProvidedBy::Entity, "entity type", &mut keys.entity_types)
-                };
-                let Some(identifier) = crate::Identifier::parse_namespaced(id) else {
-                    self.refused.push(format!(
-                        "mod {me} answered capability {name} for invalid {kind} id {id:?}: expected a namespaced identifier"
-                    ));
-                    return;
-                };
-                let slot = match registry.request_identifier(me, &identifier) {
-                    Ok(slot) => slot,
-                    Err(error) => {
-                        self.refused.push(error);
-                        return;
-                    }
-                };
-                (by, Some(registry.entries[slot as usize].id.as_str()))
-            }
+                )
+                .map(TableTarget::BlockEntity),
+            ProviderTarget::Item(id) => self
+                .capability_registry_id("item", name, id, &mut keys.items)
+                .map(TableTarget::Item),
+            ProviderTarget::Entity(id) => match EntityCapabilityFamily::from_id(id) {
+                // Families live in disjoint storage and request no entity-type registry key.
+                Some(family) => Some(TableTarget::EntityFamily(family)),
+                None => self
+                    .capability_registry_id("entity type", name, id, &mut keys.entity_types)
+                    .map(TableTarget::Entity),
+            },
         };
-        let Some(id) = id else {
+        let Some(target) = target else {
             return;
+        };
+        let by = match target {
+            TableTarget::Block(_) => ProvidedBy::Block,
+            TableTarget::BlockEntity(_) => ProvidedBy::BlockEntity,
+            TableTarget::Item(_) => ProvidedBy::Item,
+            TableTarget::Entity(_) | TableTarget::EntityFamily(_) => ProvidedBy::Entity,
         };
         if self
             .note_capability(by, name, capability_provider_binding(&provider))
@@ -68,13 +68,44 @@ impl PartRegistrar {
         {
             return;
         }
-        let table = match by {
-            ProvidedBy::Block => &mut self.parts.block_capabilities,
-            ProvidedBy::BlockEntity => &mut self.parts.capabilities,
-            ProvidedBy::Item => &mut self.parts.item_capabilities,
-            ProvidedBy::Entity => &mut self.parts.entity_capabilities,
+        let providers = match target {
+            TableTarget::Block(id) => self
+                .parts
+                .block_capabilities
+                .entry(name)
+                .or_default()
+                .entry(id.into())
+                .or_default(),
+            TableTarget::BlockEntity(id) => self
+                .parts
+                .capabilities
+                .entry(name)
+                .or_default()
+                .entry(id.into())
+                .or_default(),
+            TableTarget::Item(id) => self
+                .parts
+                .item_capabilities
+                .entry(name)
+                .or_default()
+                .entry(id.into())
+                .or_default(),
+            TableTarget::Entity(id) => self
+                .parts
+                .entity_capabilities
+                .entry(name)
+                .or_default()
+                .entry(id.into())
+                .or_default(),
+            TableTarget::EntityFamily(EntityCapabilityFamily::Living) => self
+                .parts
+                .entity_living_capabilities
+                .entry(name)
+                .or_default(),
+            TableTarget::EntityFamily(EntityCapabilityFamily::All) => {
+                self.parts.entity_all_capabilities.entry(name).or_default()
+            }
         };
-        let providers = table.entry(name).or_default().entry(id.into()).or_default();
         self.registered += 1;
         let order = self.registered;
         // Those asked ahead of the game first, each kind in registration order.
@@ -94,6 +125,31 @@ impl PartRegistrar {
                 provider,
             },
         );
+    }
+
+    /// Requests a registry slot for `id`, or records a refusal if `id` is not namespaced.
+    fn capability_registry_id<'a>(
+        &mut self,
+        kind: &str,
+        name: &str,
+        id: &'a str,
+        registry: &'a mut sunrise_mod_runtime::registry_keys::Names,
+    ) -> Option<&'a str> {
+        let me = self.mod_id;
+        let Some(identifier) = crate::Identifier::parse_namespaced(id) else {
+            self.refused.push(format!(
+                "mod {me} answered capability {name} for invalid {kind} id {id:?}: expected a namespaced identifier"
+            ));
+            return None;
+        };
+        let slot = match registry.request_identifier(me, &identifier) {
+            Ok(slot) => slot,
+            Err(error) => {
+                self.refused.push(error);
+                return None;
+            }
+        };
+        Some(registry.entries[slot as usize].id.as_str())
     }
 }
 
@@ -160,10 +216,10 @@ pub mod tests {
         }
         fn held(&self, host: &dyn Host) -> Option<(Chemical, u32)> {
             let data = self.entity(host)?.data(host)?;
-            let Some(Tag::String(chemical)) = data.get(&"chemical".into()) else {
+            let Some(Tag::String(chemical)) = data.get_str("chemical") else {
                 return None;
             };
-            let Some(&Tag::Int(amount)) = data.get(&"amount".into()) else {
+            let Some(&Tag::Int(amount)) = data.get_str("amount") else {
                 return None;
             };
             let amount = u32::try_from(amount).ok().filter(|&a| a > 0)?;
@@ -465,7 +521,11 @@ pub mod tests {
                 assert!(has_entity_providers(&UNSIDED));
                 assert!(!has_entity_providers(&SIDED));
                 let mut host = player_world(None);
-                let pig = EntityRef::new(WorldEpoch::new(1), 2);
+                let pig = EntityRef::new(
+                    WorldEpoch::new(1),
+                    EntityId::new(2).unwrap(),
+                    Incarnation::ENTITY,
+                );
                 let found = pig.capability(&mut host, &UNSIDED, ()).unwrap();
                 assert_eq!(found.owner(), "first");
                 assert_eq!(found.size(&mut host), 3);
@@ -475,6 +535,358 @@ pub mod tests {
                 );
             },
         );
+    }
+
+    /// Family providers act as fallbacks even when registered before an exact-type provider.
+    #[test]
+    fn an_entity_capability_registered_for_a_family_answers_for_every_type_in_it() {
+        const EXPOSURE: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:exposure");
+
+        struct Empty;
+        #[mod_api::__subscriptions]
+        impl Hooks for Empty {}
+
+        crate::testing::with_mods(
+            vec![ModEntry::new("family", Box::new(Empty))].into(),
+            || {
+                let living_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let living_calls_cb = Arc::clone(&living_calls);
+                let mut registrar = PartRegistrar::new("family");
+                let registration = &mut registrar as &mut dyn Registrar;
+                // Register the living family before the exact pig provider so precedence is tested.
+                registration.entity_capability(
+                    &EXPOSURE,
+                    crate::LIVING_ENTITY_FAMILY,
+                    move |_, _, ()| {
+                        living_calls_cb.fetch_add(1, Ordering::Relaxed);
+                        Some(Box::new(Marked(2)))
+                    },
+                );
+                registration.entity_capability(&EXPOSURE, "minecraft:pig", |_, _, ()| {
+                    Some(Box::new(Marked(1)))
+                });
+                assert!(registrar.refused.is_empty(), "{:?}", registrar.refused);
+                install_registrar(registrar, &rule_schema()).unwrap();
+                // Completing the registry requires only the concrete pig key, not the family id.
+                mod_vocab::__private::resolve_entity_types(
+                    mod_vocab::__private::entity_types::VANILLA_NAMES
+                        .iter()
+                        .copied(),
+                    |id| Some(id != "minecraft:oak_boat"),
+                )
+                .unwrap();
+
+                let mut host = FakeHost::new();
+                for (id, kind) in [
+                    (2, "minecraft:pig"),
+                    (3, "minecraft:cow"),
+                    (4, "minecraft:oak_boat"),
+                ] {
+                    host.level.entity(id, kind);
+                }
+                let size = |host: &mut dyn ServerHost, id: u32| {
+                    EntityRef::new(
+                        WorldEpoch::new(1),
+                        EntityId::new(id).unwrap(),
+                        Incarnation::ENTITY,
+                    )
+                    .capability(host, &EXPOSURE, ())
+                    .map(|found| found.size(host))
+                };
+                // Exact beats the earlier living-family provider without calling it.
+                assert_eq!(size(&mut host, 2), Some(1));
+                assert_eq!(living_calls.load(Ordering::Relaxed), 0);
+                // Living cow falls back to the living family; non-living boat answers none.
+                assert_eq!(size(&mut host, 3), Some(2));
+                assert_eq!(living_calls.load(Ordering::Relaxed), 1);
+                assert_eq!(size(&mut host, 4), None);
+            },
+        );
+    }
+
+    /// Declining exact and living providers fall through to living and all-entity fallbacks.
+    #[test]
+    fn entity_capability_tiers_fall_through_on_decline_and_respect_before_game() {
+        const EXPOSURE: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:exposure_tiers");
+
+        struct Empty;
+        #[mod_api::__subscriptions]
+        impl Hooks for Empty {}
+
+        crate::testing::with_mods(vec![ModEntry::new("tiers", Box::new(Empty))].into(), || {
+            let exact_answers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let living_answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let before_exact_answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let before_living_answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let before_all_answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let exact_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let living_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let all_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            let mut registrar = PartRegistrar::new("tiers");
+            let registration = &mut registrar as &mut dyn Registrar;
+            // Register all -> living -> exact so registration order opposes tier precedence.
+            {
+                let calls = Arc::clone(&all_calls);
+                registration.entity_capability_all(&EXPOSURE, move |_, _, ()| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Some(Box::new(Marked(3)))
+                });
+            }
+            {
+                let flag = Arc::clone(&living_answers);
+                let calls = Arc::clone(&living_calls);
+                registration.entity_capability(
+                    &EXPOSURE,
+                    crate::LIVING_ENTITY_FAMILY,
+                    move |_, _, ()| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        flag.load(Ordering::Relaxed)
+                            .then(|| Box::new(Marked(2)) as Box<dyn ResourceHandler<ItemResource>>)
+                    },
+                );
+            }
+            {
+                let flag = Arc::clone(&exact_answers);
+                let calls = Arc::clone(&exact_calls);
+                registration.entity_capability(&EXPOSURE, "minecraft:pig", move |_, _, ()| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    flag.load(Ordering::Relaxed)
+                        .then(|| Box::new(Marked(1)) as Box<dyn ResourceHandler<ItemResource>>)
+                });
+            }
+            // Register before_game all -> living -> exact on ENTITY_ITEMS against game default.
+            {
+                let flag = Arc::clone(&before_all_answers);
+                registration.entity_capability_before_game(
+                    &ENTITY_ITEMS,
+                    crate::ALL_ENTITY_FAMILY,
+                    move |_, _, ()| {
+                        flag.load(Ordering::Relaxed)
+                            .then(|| Box::new(Marked(13)) as Box<dyn ResourceHandler<ItemResource>>)
+                    },
+                );
+            }
+            {
+                let flag = Arc::clone(&before_living_answers);
+                registration.entity_capability_before_game(
+                    &ENTITY_ITEMS,
+                    crate::LIVING_ENTITY_FAMILY,
+                    move |_, _, ()| {
+                        flag.load(Ordering::Relaxed)
+                            .then(|| Box::new(Marked(12)) as Box<dyn ResourceHandler<ItemResource>>)
+                    },
+                );
+            }
+            {
+                let flag = Arc::clone(&before_exact_answers);
+                registration.entity_capability_before_game(
+                    &ENTITY_ITEMS,
+                    "minecraft:player",
+                    move |_, _, ()| {
+                        flag.load(Ordering::Relaxed)
+                            .then(|| Box::new(Marked(11)) as Box<dyn ResourceHandler<ItemResource>>)
+                    },
+                );
+            }
+            registration.entity_capability(&ENTITY_ITEMS, "minecraft:player", |_, _, ()| {
+                Some(Box::new(Marked(21)))
+            });
+            assert!(registrar.refused.is_empty(), "{:?}", registrar.refused);
+            install_registrar(registrar, &rule_schema()).unwrap();
+            mod_vocab::__private::resolve_entity_types(
+                mod_vocab::__private::entity_types::VANILLA_NAMES
+                    .iter()
+                    .copied(),
+                |id| Some(id != "minecraft:oak_boat"),
+            )
+            .unwrap();
+
+            let mut host = FakeHost::new();
+            host.join(1, 1);
+            host.level.entity(2, "minecraft:pig");
+            host.level.entity(3, "minecraft:oak_boat");
+            let exposure = |host: &mut dyn ServerHost, id: u32| {
+                EntityRef::new(
+                    WorldEpoch::new(1),
+                    EntityId::new(id).unwrap(),
+                    Incarnation::ENTITY,
+                )
+                .capability(host, &EXPOSURE, ())
+                .map(|found| found.size(host))
+            };
+            // Exact declines -> living family answers; all-entity family is not called.
+            assert_eq!(exposure(&mut host, 2), Some(2));
+            assert_eq!(exact_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(living_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(all_calls.load(Ordering::Relaxed), 0);
+            // Exact and living both decline -> all-entity family answers.
+            living_answers.store(false, Ordering::Relaxed);
+            assert_eq!(exposure(&mut host, 2), Some(3));
+            assert_eq!(all_calls.load(Ordering::Relaxed), 1);
+            // Exact answers -> neither family provider runs.
+            exact_answers.store(true, Ordering::Relaxed);
+            assert_eq!(exposure(&mut host, 2), Some(1));
+            assert_eq!(all_calls.load(Ordering::Relaxed), 1);
+
+            let items = |host: &mut dyn ServerHost, id: u32| {
+                EntityRef::new(
+                    WorldEpoch::new(1),
+                    EntityId::new(id).unwrap(),
+                    Incarnation::ENTITY,
+                )
+                .capability(host, &ENTITY_ITEMS, ())
+                .map(|found| (found.owner(), found.size(host)))
+            };
+            // before_game exact > before_game living > before_game all > game default.
+            assert_eq!(items(&mut host, 1), Some(("tiers".into(), 11)));
+            before_exact_answers.store(false, Ordering::Relaxed);
+            assert_eq!(items(&mut host, 1), Some(("tiers".into(), 12)));
+            before_living_answers.store(false, Ordering::Relaxed);
+            assert_eq!(items(&mut host, 1), Some(("tiers".into(), 13)));
+            before_all_answers.store(false, Ordering::Relaxed);
+            assert_eq!(items(&mut host, 1), Some(("the game".into(), 41)));
+        });
+    }
+
+    /// Concrete entity ids matching family selector strings stay disjoint from family storage.
+    #[test]
+    fn family_selectors_do_not_collide_with_concrete_entity_ids() {
+        const EXPOSURE: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:disjoint_family");
+        const ALL_ONLY: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:all_only_coverage");
+
+        struct Empty;
+        #[mod_api::__subscriptions]
+        impl Hooks for Empty {}
+
+        crate::testing::with_mods(
+            vec![ModEntry::new("disjoint", Box::new(Empty))].into(),
+            || {
+                let living_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let all_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let living_cb = Arc::clone(&living_calls);
+                let all_cb = Arc::clone(&all_calls);
+
+                // Before entity resolution, living-family coverage is false and does not collide.
+                {
+                    let mut probe = PartRegistrar::new("disjoint");
+                    let probe_reg = &mut probe as &mut dyn Registrar;
+                    probe_reg.entity_capability(
+                        &EXPOSURE,
+                        crate::LIVING_ENTITY_FAMILY,
+                        |_, _, ()| Some(Box::new(Marked(1))),
+                    );
+                    let literal_living = probe_reg.entity_type_key(crate::LIVING_ENTITY_FAMILY);
+                    let probe_pig = probe_reg.entity_type_key("minecraft:pig");
+                    assert!(!probe_reg.is_entity_capability_registered(&EXPOSURE, &literal_living));
+                    assert!(!probe_reg.is_entity_capability_registered(&EXPOSURE, &probe_pig));
+                }
+
+                let mut registrar = PartRegistrar::new("disjoint");
+                let registration = &mut registrar as &mut dyn Registrar;
+                registration.entity_capability(
+                    &EXPOSURE,
+                    crate::LIVING_ENTITY_FAMILY,
+                    move |_, _, ()| {
+                        living_cb.fetch_add(1, Ordering::Relaxed);
+                        Some(Box::new(Marked(1)))
+                    },
+                );
+                let pig = registration.entity_type_key("minecraft:pig");
+                assert!(!registration.is_entity_capability_registered(&EXPOSURE, &pig));
+                // ALL_ENTITY_FAMILY reports coverage immediately during registration.
+                registration.entity_capability_all(&ALL_ONLY, |_, _, ()| None);
+                assert!(registration.is_entity_capability_registered(&ALL_ONLY, &pig));
+
+                registration.entity_capability_all(&EXPOSURE, move |_, _, ()| {
+                    all_cb.fetch_add(1, Ordering::Relaxed);
+                    None
+                });
+                assert!(registrar.refused.is_empty(), "{:?}", registrar.refused);
+                install_registrar(registrar, &rule_schema()).unwrap();
+                assert!(has_entity_providers(&EXPOSURE));
+                assert!(has_entity_providers(&ALL_ONLY));
+                mod_vocab::__private::resolve_entity_types(
+                    mod_vocab::__private::entity_types::VANILLA_NAMES
+                        .iter()
+                        .copied()
+                        .chain(["test:living_entity", "test:entity"]),
+                    |id| Some(id == "minecraft:pig"),
+                )
+                .unwrap();
+
+                let mut host = FakeHost::new();
+                host.level.entity(2, "test:living_entity");
+                host.level.entity(3, "test:entity");
+                host.level.entity(4, "minecraft:pig");
+                let exposure = |host: &mut dyn ServerHost, id: u32| {
+                    EntityRef::new(
+                        WorldEpoch::new(1),
+                        EntityId::new(id).unwrap(),
+                        Incarnation::ENTITY,
+                    )
+                    .capability(host, &EXPOSURE, ())
+                    .map(|found| found.size(host))
+                };
+                // Non-living entity skips the living-family provider and falls through to all.
+                assert_eq!(exposure(&mut host, 2), None);
+                assert_eq!(living_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(all_calls.load(Ordering::Relaxed), 1);
+                // Second non-living entity invokes the declining all-family provider once.
+                assert_eq!(exposure(&mut host, 3), None);
+                assert_eq!(living_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(all_calls.load(Ordering::Relaxed), 2);
+                // Living pig still hits the living-family provider.
+                assert_eq!(exposure(&mut host, 4), Some(1));
+                assert_eq!(living_calls.load(Ordering::Relaxed), 1);
+            },
+        );
+    }
+
+    /// `entity_capability_all` answers for every entity type, living or not.
+    #[test]
+    fn entity_capability_all_answers_for_every_type() {
+        const EXPOSURE: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:exposure");
+
+        struct Empty;
+        #[mod_api::__subscriptions]
+        impl Hooks for Empty {}
+
+        crate::testing::with_mods(vec![ModEntry::new("every", Box::new(Empty))].into(), || {
+            let mut registrar = PartRegistrar::new("every");
+            (&mut registrar as &mut dyn Registrar)
+                .entity_capability_all(&EXPOSURE, |_, _, ()| Some(Box::new(Marked(2))));
+            assert!(registrar.refused.is_empty(), "{:?}", registrar.refused);
+            install_registrar(registrar, &rule_schema()).unwrap();
+            assert!(has_entity_providers(&EXPOSURE));
+            mod_vocab::__private::resolve_entity_types(
+                mod_vocab::__private::entity_types::VANILLA_NAMES
+                    .iter()
+                    .copied(),
+                |id| Some(id != "minecraft:oak_boat"),
+            )
+            .unwrap();
+
+            let mut host = FakeHost::new();
+            host.level.entity(2, "minecraft:cow");
+            host.level.entity(3, "minecraft:oak_boat");
+            let size = |host: &mut dyn ServerHost, id: u32| {
+                EntityRef::new(
+                    WorldEpoch::new(1),
+                    EntityId::new(id).unwrap(),
+                    Incarnation::ENTITY,
+                )
+                .capability(host, &EXPOSURE, ())
+                .map(|found| found.size(host))
+            };
+            assert_eq!(size(&mut host, 2), Some(2));
+            assert_eq!(size(&mut host, 3), Some(2));
+        });
     }
 
     #[test]
@@ -544,23 +956,31 @@ pub mod tests {
             "test:later_entity",
             |_, _, ()| None,
         );
-        registration.entity_capability(&ENTITY_ITEMS, "minecraft:pigg", |_, _, ()| None);
+        registration.entity_capability(&ENTITY_ITEMS, "test:pigg", |_, _, ()| None);
         install_registrar(registrar, &rule_schema()).unwrap();
 
         let errors = mod_vocab::__private::resolve_items(["test:later_item"]).unwrap_err();
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].mod_id, "provider");
         assert_eq!(errors[0].id, "test:typo_item");
-        let errors = mod_vocab::__private::resolve_entity_types(["test:later_entity"], |_| None)
-            .unwrap_err();
+        let vanilla = mod_vocab::__private::entity_types::VANILLA_NAMES;
+        let errors = mod_vocab::__private::resolve_entity_types(
+            vanilla.iter().copied().chain(["test:later_entity"]),
+            |_| None,
+        )
+        .unwrap_err();
         assert_eq!(
             errors,
-            ["mod provider requested unknown entity type minecraft:pigg"]
+            ["mod provider requested unknown entity type test:pigg"]
         );
         mod_vocab::__private::resolve_items(["test:later_item", "test:typo_item"]).unwrap();
-        mod_vocab::__private::resolve_entity_types(["test:later_entity", "minecraft:pigg"], |_| {
-            None
-        })
+        mod_vocab::__private::resolve_entity_types(
+            vanilla
+                .iter()
+                .copied()
+                .chain(["test:later_entity", "test:pigg"]),
+            |_| None,
+        )
         .unwrap();
     }
 
@@ -1006,7 +1426,11 @@ pub mod tests {
             side: None,
         };
         let direct_block = || block_providers(&ITEMS, &ordered_world(), at).unwrap();
-        let robot = EntityRef::new(WorldEpoch::new(1), 3);
+        let robot = EntityRef::new(
+            WorldEpoch::new(1),
+            EntityId::new(3).unwrap(),
+            Incarnation::ENTITY,
+        );
         let mut player = player_world(None);
         let direct_entity =
             || entity_providers(&ENTITY_ITEMS, &player_world(None), robot, ()).unwrap();
@@ -1826,5 +2250,211 @@ pub mod tests {
                 assert_eq!(sibling_calls.load(Ordering::Relaxed), 1);
             },
         );
+    }
+
+    #[test]
+    fn item_capability_covers_checks_enabled_providers_and_type_only_defaults_without_calling_them()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        trait ProbeTrait {}
+        const CUSTOM_CAP: ItemCapabilityKey<dyn ProbeTrait> =
+            ItemCapabilityKey::new("test:item_probe");
+        const WRONG_ITEMS_TYPE: ItemCapabilityKey<dyn ProbeTrait> =
+            ItemCapabilityKey::new("sunrise:item_items");
+        const OTHER_ITEMS_CAP: ItemCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            ItemCapabilityKey::new("test:other_items");
+
+        const BEFORE_GAME_CAP: ItemCapabilityKey<dyn ProbeTrait> =
+            ItemCapabilityKey::new("test:item_before_game");
+        const POISON_CAP: ItemCapabilityKey<dyn ProbeTrait> =
+            ItemCapabilityKey::new("test:item_poison");
+
+        struct Keys {
+            probe_item: ItemKey,
+            before_game_item: ItemKey,
+            poison_item: ItemKey,
+            bag_item: ItemKey,
+            bundle: ItemKey,
+            shulker: ItemKey,
+            bucket: ItemKey,
+            water_bucket: ItemKey,
+            oil_bucket: ItemKey,
+            milk_bucket: ItemKey,
+            powder_snow_bucket: ItemKey,
+            stick: ItemKey,
+        }
+
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let container_calls = Arc::new(AtomicUsize::new(0));
+        let keys_out = Arc::new(std::sync::OnceLock::<Keys>::new());
+
+        struct CapMod {
+            provider_calls: Arc<AtomicUsize>,
+            container_calls: Arc<AtomicUsize>,
+            keys_out: Arc<std::sync::OnceLock<Keys>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for CapMod {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                let probe_item = r.item_key("test:probe_item");
+                let before_game_item = r.item_key("test:before_game_item");
+                let poison_item = r.item_key("test:poison_item");
+                let bag_item = r.item_key("test:dynamic_bag");
+                let bundle = r.item_key("minecraft:bundle");
+                let shulker = r.item_key("minecraft:shulker_box");
+                let bucket = r.item_key("minecraft:bucket");
+                let water_bucket = r.item_key("minecraft:water_bucket");
+                let oil_bucket = r.item_key("test:oil_bucket");
+                let milk_bucket = r.item_key("minecraft:milk_bucket");
+                let powder_snow_bucket = r.item_key("minecraft:powder_snow_bucket");
+                let stick = r.item_key("minecraft:stick");
+
+                let calls = self.provider_calls.clone();
+                r.item_capability(&CUSTOM_CAP, "test:probe_item", move |_, _| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    None
+                });
+                let calls = self.provider_calls.clone();
+                r.item_capability_before_game(
+                    &BEFORE_GAME_CAP,
+                    "test:before_game_item",
+                    move |_, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        None
+                    },
+                );
+                r.item_capability(&POISON_CAP, "test:poison_item", |_, _| {
+                    panic!("poison item capability provider");
+                });
+                let c_calls = self.container_calls.clone();
+                r.item_container(&bag_item, move |_: &dyn Host| {
+                    c_calls.fetch_add(1, Ordering::Relaxed);
+                    Some(9)
+                });
+                let _ = self.keys_out.set(Keys {
+                    probe_item,
+                    before_game_item,
+                    poison_item,
+                    bag_item,
+                    bundle,
+                    shulker,
+                    bucket,
+                    water_bucket,
+                    oil_bucket,
+                    milk_bucket,
+                    powder_snow_bucket,
+                    stick,
+                });
+            }
+        }
+
+        // Capture a stale ItemKey whose slot won't exist after the next install.
+        struct StaleItems(Arc<std::sync::OnceLock<ItemKey>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for StaleItems {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                for n in 0..16 {
+                    let key = r.item_key(&format!("test:stale_item_{n}"));
+                    if n == 15 {
+                        let _ = self.0.set(key);
+                    }
+                }
+            }
+        }
+        let stale_out = Arc::new(std::sync::OnceLock::new());
+        let stale_mods = vec![ModEntry::new(
+            "stale",
+            Box::new(StaleItems(stale_out.clone())),
+        )];
+        crate::testing::with_mods(stale_mods.into(), || {
+            install_parts(crate::__private::mods(), &rule_schema(), |_| false).unwrap();
+        });
+        let unresolved = *stale_out.get().expect("stale item key");
+
+        let mods = vec![ModEntry::new(
+            "cap_mod",
+            Box::new(CapMod {
+                provider_calls: provider_calls.clone(),
+                container_calls: container_calls.clone(),
+                keys_out: keys_out.clone(),
+            }),
+        )];
+        crate::testing::with_mods(mods.into(), || {
+            install_parts(crate::__private::mods(), &rule_schema(), |_| false).unwrap();
+            let keys = keys_out.get().expect("keys registered");
+
+            let mut fake = FakeHost::new();
+            fake.registries
+                .resolve_items([
+                    Identifier::parse("test:probe_item").unwrap(),
+                    Identifier::parse("test:before_game_item").unwrap(),
+                    Identifier::parse("test:poison_item").unwrap(),
+                    Identifier::parse("test:dynamic_bag").unwrap(),
+                    Identifier::parse("minecraft:bundle").unwrap(),
+                    Identifier::parse("minecraft:shulker_box").unwrap(),
+                    Identifier::parse("minecraft:bucket").unwrap(),
+                    Identifier::parse("minecraft:water_bucket").unwrap(),
+                    Identifier::parse("test:oil_bucket").unwrap(),
+                    Identifier::parse("minecraft:milk_bucket").unwrap(),
+                    Identifier::parse("minecraft:powder_snow_bucket").unwrap(),
+                    Identifier::parse("minecraft:stick").unwrap(),
+                ])
+                .unwrap();
+            fake.registries.resolve_fluids(["test:oil"]).unwrap();
+            fake.registries.fluid_bucket("test:oil", "test:oil_bucket");
+            let host: &dyn Host = &fake;
+
+            // Registered providers qualify without being invoked, even if they would decline.
+            assert!(CUSTOM_CAP.covers(host, keys.probe_item));
+            assert!(BEFORE_GAME_CAP.covers(host, keys.before_game_item));
+            assert!(POISON_CAP.covers(host, keys.poison_item));
+            assert!(!CUSTOM_CAP.covers(host, keys.stick));
+            // Type-bound default_item_containers qualifies for ITEM_ITEMS without invoking slots().
+            assert!(ITEM_ITEMS.covers(host, keys.bag_item));
+            // Stack-dependent container/bundle defaults do not count for ITEM_ITEMS on their own.
+            assert!(!ITEM_ITEMS.covers(host, keys.bundle));
+            assert!(!ITEM_ITEMS.covers(host, keys.shulker));
+            // Mismatched handler type or distinct capability name does not match ITEM_ITEMS.
+            assert!(!WRONG_ITEMS_TYPE.covers(host, keys.bag_item));
+            assert!(!OTHER_ITEMS_CAP.covers(host, keys.bag_item));
+            // Vanilla and generated mod-fluid buckets qualify for ITEM_FLUIDS; non-fluid buckets do not.
+            assert!(ITEM_FLUIDS.covers(host, keys.bucket));
+            assert!(ITEM_FLUIDS.covers(host, keys.water_bucket));
+            assert!(ITEM_FLUIDS.covers(host, keys.oil_bucket));
+            assert!(!ITEM_FLUIDS.covers(host, keys.milk_bucket));
+            assert!(!ITEM_FLUIDS.covers(host, keys.powder_snow_bucket));
+            assert!(!ITEM_FLUIDS.covers(host, keys.stick));
+            // ITEM_ENERGY has no game default.
+            assert!(!ITEM_ENERGY.covers(host, keys.stick));
+            // Unresolvable item key returns false without panicking.
+            assert!(!CUSTOM_CAP.covers(host, unresolved));
+            assert!(!ITEM_ITEMS.covers(host, unresolved));
+            assert!(!ITEM_FLUIDS.covers(host, unresolved));
+
+            // Disabling the registering mod removes its coverage; re-enabling restores it.
+            assert!(crate::__private::set_mod_enabled("cap_mod", false));
+            assert!(!CUSTOM_CAP.covers(host, keys.probe_item));
+            assert!(!BEFORE_GAME_CAP.covers(host, keys.before_game_item));
+            assert!(!ITEM_ITEMS.covers(host, keys.bag_item));
+            assert!(ITEM_FLUIDS.covers(host, keys.bucket));
+            assert!(crate::__private::set_mod_enabled("cap_mod", true));
+            assert!(CUSTOM_CAP.covers(host, keys.probe_item));
+            assert!(BEFORE_GAME_CAP.covers(host, keys.before_game_item));
+            assert!(ITEM_ITEMS.covers(host, keys.bag_item));
+
+            // Neither provider nor dynamic container callback was ever executed.
+            assert_eq!(provider_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(container_calls.load(Ordering::Relaxed), 0);
+
+            // A provider poisoned by an earlier panic is excluded from coverage.
+            fake.join(7, 41)
+                .slots
+                .insert(0, ItemStack::of(keys.poison_item));
+            let place = ItemPlace::PlayerSlot { player: 7, slot: 0 };
+            assert!(place.capability(&mut fake, &POISON_CAP).is_none());
+            assert!(!POISON_CAP.covers(&fake, keys.poison_item));
+            assert!(CUSTOM_CAP.covers(&fake, keys.probe_item));
+        });
     }
 }

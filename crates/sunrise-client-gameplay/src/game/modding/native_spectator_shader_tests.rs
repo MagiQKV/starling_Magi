@@ -31,7 +31,12 @@ impl Hooks for Vision {
 }
 
 /// A remote client in the overworld, with entity `id` of type `kind` added.
-fn add_entity(game: &mut crate::game::ClientGame<'_>, id: i32, kind: &str) {
+fn add_entity(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+    id: i32,
+    kind: &str,
+) {
     use sunrise_protocol::packets::play::{self, Clientbound as C};
     let kind = game
         .client
@@ -43,17 +48,20 @@ fn add_entity(game: &mut crate::game::ClientGame<'_>, id: i32, kind: &str) {
         .unwrap()
         .id(kind)
         .unwrap();
-    game.handle_packet(C::AddEntity(play::AddEntity {
-        id,
-        uuid: id as u128,
-        kind,
-        position: [10.0, 64.0, 12.0],
-        velocity: [0.0; 3],
-        pitch: 0,
-        yaw: 0,
-        head_yaw: 0,
-        data: 0,
-    }))
+    game.handle_packet(
+        lp,
+        C::AddEntity(play::AddEntity {
+            id,
+            uuid: id as u128,
+            kind,
+            position: [10.0, 64.0, 12.0],
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        }),
+    )
     .unwrap();
 }
 
@@ -70,38 +78,46 @@ fn a_mods_entity_type_puts_its_chain_on_while_spectated() {
             ExecutionRole::Client,
         );
         with_client_game(|game| {
-            let _server = logged_client(game);
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
+            game.with_here(|game, lp| {
+                let _server = logged_client(game, lp);
+                lp.common
+                    .pl
+                    .player
+                    .set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
 
-            add_entity(game, 31, "minecraft:cow");
-            game.remote_set_camera(31);
-            assert_eq!(
-                game.client.spectated_post_effect,
-                Some("example:cow_vision")
-            );
-            // The third-person view clears it; back in first person it applies again.
-            game.check_entity_post_effect(false);
-            assert_eq!(game.client.spectated_post_effect, None);
-            game.check_entity_post_effect(true);
-            assert_eq!(
-                game.client.spectated_post_effect,
-                Some("example:cow_vision")
-            );
-            // Removing the entity retains the detached camera's chain until SetCamera replaces it.
-            game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![31] }))
+                add_entity(game, lp, 31, "minecraft:cow");
+                game.remote_set_camera(lp, 31);
+                assert_eq!(
+                    game.client.spectated_post_effect,
+                    Some("example:cow_vision")
+                );
+                // The third-person view clears it; back in first person it applies again.
+                game.check_entity_post_effect(lp, false);
+                assert_eq!(game.client.spectated_post_effect, None);
+                game.check_entity_post_effect(lp, true);
+                assert_eq!(
+                    game.client.spectated_post_effect,
+                    Some("example:cow_vision")
+                );
+                // Removing the entity retains the detached camera's chain until SetCamera replaces it.
+                game.handle_packet(
+                    lp,
+                    C::RemoveEntities(play::RemoveEntities { ids: vec![31] }),
+                )
                 .unwrap();
-            assert_eq!(
-                game.client.spectated_post_effect,
-                Some("example:cow_vision")
-            );
-            let own = game.own_entity_id();
-            game.remote_set_camera(own);
-            assert_eq!(game.client.spectated_post_effect, None);
+                assert_eq!(
+                    game.client.spectated_post_effect,
+                    Some("example:cow_vision")
+                );
+                let own = game.own_entity_id(lp);
+                game.remote_set_camera(lp, own);
+                assert_eq!(game.client.spectated_post_effect, None);
 
-            // A vanilla mob keeps its own chain: the mod's registration for it was skipped.
-            add_entity(game, 32, "minecraft:creeper");
-            game.remote_set_camera(32);
-            assert_eq!(game.client.spectated_post_effect, Some("minecraft:creeper"));
+                // A vanilla mob keeps its own chain: the mod's registration for it was skipped.
+                add_entity(game, lp, 32, "minecraft:creeper");
+                game.remote_set_camera(lp, 32);
+                assert_eq!(game.client.spectated_post_effect, Some("minecraft:creeper"));
+            });
         });
     });
 }

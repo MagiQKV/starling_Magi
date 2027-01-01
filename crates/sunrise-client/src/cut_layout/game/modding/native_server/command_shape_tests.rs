@@ -65,18 +65,24 @@ fn with_shaped_commands(
         .into(),
         || {
             with_guests(|game| {
-                game.build_registries();
-                let (tx, rx) = std::sync::mpsc::channel();
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(12, |guest| {
-                        guest.sender = PlayerSender::new(tx, Arc::default());
-                        guest.permission = 2;
-                    });
-                game.register_native_commands();
+                let rx = game.with_turn(|game, lp| {
+                    game.build_registries();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let key = game
+                        .server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .update_guest(12, |guest| {
+                            guest.sender = PlayerSender::new(tx, Arc::default());
+                            guest.player
+                        })
+                        .unwrap();
+                    game.server.players.get_mut(key).unwrap().server.permission = 2;
+                    game.register_native_commands(lp);
+                    rx
+                });
                 test(game, &calls, rx);
             });
         },
@@ -140,66 +146,68 @@ fn bounded_numbers_reach_the_client_and_refuse_out_of_range() {
         "cut_layout::game::native_server::command_shape_tests::bounded_numbers_reach_the_client_and_refuse_out_of_range",
         || {
             with_shaped_commands(|game, calls, rx| {
-                let tree = sent_tree(&rx);
-                let parser = |name: &str| {
-                    tree.nodes
-                        .iter()
-                        .find(|n| n.name == name)
-                        .and_then(|n| n.parser.clone())
-                        .unwrap()
-                };
-                // `brigadier:integer` and `brigadier:long` (protocol ids 3 and 4 of
-                // `minecraft:command_argument_type`), then `serializeToNetwork`.
-                assert_eq!(parser("amount"), (3, vec![3, 0, 0, 0, 0, 0, 0, 0x03, 0xE8]));
-                assert_eq!(
-                    parser("total"),
-                    (
-                        4,
-                        vec![
-                            3, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB, 0, 0, 0, 0x02, 0x18,
-                            0x71, 0x1A, 0x00
+                game.with_turn(|game, lp| {
+                    let tree = sent_tree(&rx);
+                    let parser = |name: &str| {
+                        tree.nodes
+                            .iter()
+                            .find(|n| n.name == name)
+                            .and_then(|n| n.parser.clone())
+                            .unwrap()
+                    };
+                    // `brigadier:integer` and `brigadier:long` (protocol ids 3 and 4 of
+                    // `minecraft:command_argument_type`), then `serializeToNetwork`.
+                    assert_eq!(parser("amount"), (3, vec![3, 0, 0, 0, 0, 0, 0, 0x03, 0xE8]));
+                    assert_eq!(
+                        parser("total"),
+                        (
+                            4,
+                            vec![
+                                3, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB, 0, 0, 0, 0x02,
+                                0x18, 0x71, 0x1A, 0x00
+                            ]
+                        )
+                    );
+
+                    for (line, refusal) in [
+                        (
+                            "pay 1001",
+                            text::Text::tr("argument.integer.big", &[&1000, &1001]),
+                        ),
+                        ("pay -1", text::Text::tr("argument.integer.low", &[&0, &-1])),
+                        (
+                            "bank 9000000001",
+                            text::Text::tr(
+                                "argument.long.big",
+                                &[&9_000_000_000_i64, &9_000_000_001_i64],
+                            ),
+                        ),
+                        ("bank -6", text::Text::tr("argument.long.low", &[&-5, &-6])),
+                    ] {
+                        let (ok, chat) = game.run_guest_command_told(lp, command(line, 2)).unwrap();
+                        assert!(!ok, "{line}");
+                        assert_eq!(chat[0].plain(), refusal.plain(), "{line}");
+                        assert_eq!(chat[0].spans[0].style.color, Some(text::RED), "{line}");
+                    }
+                    assert!(calls.lock().unwrap().is_empty(), "no executor ran");
+
+                    for line in ["pay 1000", "bank 9000000000"] {
+                        assert!(game.run_guest_command_told(lp, command(line, 2)).unwrap().0);
+                    }
+                    assert_eq!(
+                        *calls.lock().unwrap(),
+                        [
+                            (
+                                "pay".to_owned(),
+                                Some(mod_api::CommandArgumentValue::Integer(1000))
+                            ),
+                            (
+                                "bank".to_owned(),
+                                Some(mod_api::CommandArgumentValue::Long(9_000_000_000))
+                            ),
                         ]
-                    )
-                );
-
-                for (line, refusal) in [
-                    (
-                        "pay 1001",
-                        text::Text::tr("argument.integer.big", &[&1000, &1001]),
-                    ),
-                    ("pay -1", text::Text::tr("argument.integer.low", &[&0, &-1])),
-                    (
-                        "bank 9000000001",
-                        text::Text::tr(
-                            "argument.long.big",
-                            &[&9_000_000_000_i64, &9_000_000_001_i64],
-                        ),
-                    ),
-                    ("bank -6", text::Text::tr("argument.long.low", &[&-5, &-6])),
-                ] {
-                    let (ok, chat) = game.run_guest_command_told(command(line, 2)).unwrap();
-                    assert!(!ok, "{line}");
-                    assert_eq!(chat[0].plain(), refusal.plain(), "{line}");
-                    assert_eq!(chat[0].spans[0].style.color, Some(text::RED), "{line}");
-                }
-                assert!(calls.lock().unwrap().is_empty(), "no executor ran");
-
-                for line in ["pay 1000", "bank 9000000000"] {
-                    assert!(game.run_guest_command_told(command(line, 2)).unwrap().0);
-                }
-                assert_eq!(
-                    *calls.lock().unwrap(),
-                    [
-                        (
-                            "pay".to_owned(),
-                            Some(mod_api::CommandArgumentValue::Integer(1000))
-                        ),
-                        (
-                            "bank".to_owned(),
-                            Some(mod_api::CommandArgumentValue::Long(9_000_000_000))
-                        ),
-                    ]
-                );
+                    );
+                });
             });
         },
     );
@@ -212,62 +220,64 @@ fn a_usage_merged_into_a_vanilla_command_keeps_its_usages() {
         "cut_layout::game::native_server::command_shape_tests::a_usage_merged_into_a_vanilla_command_keeps_its_usages",
         || {
             with_shaped_commands(|game, calls, rx| {
-                // The client gets one `/time`, vanilla's usages first and the mod's after them.
-                let tree = sent_tree(&rx);
-                let time = children(&tree, &["time"]);
-                assert_eq!(time.last(), Some(&"season"), "{time:?}");
-                for vanilla in ["set", "add", "query"] {
-                    assert!(time.contains(&vanilla), "{vanilla} in {time:?}");
-                }
-                assert_eq!(
-                    children(&tree, &[])
-                        .iter()
-                        .filter(|name| **name == "time")
-                        .count(),
-                    1
-                );
+                game.with_turn(|game, lp| {
+                    // The client gets one `/time`, vanilla's usages first and the mod's after them.
+                    let tree = sent_tree(&rx);
+                    let time = children(&tree, &["time"]);
+                    assert_eq!(time.last(), Some(&"season"), "{time:?}");
+                    for vanilla in ["set", "add", "query"] {
+                        assert!(time.contains(&vanilla), "{vanilla} in {time:?}");
+                    }
+                    assert_eq!(
+                        children(&tree, &[])
+                            .iter()
+                            .filter(|name| **name == "time")
+                            .count(),
+                        1
+                    );
 
-                let (ok, chat) = game
-                    .run_guest_command_told(command("time add 1", 2))
-                    .unwrap();
-                assert!(
-                    ok,
-                    "{:?}",
-                    chat.iter().map(|line| line.plain()).collect::<Vec<_>>()
-                );
-                assert!(
-                    calls.lock().unwrap().is_empty(),
-                    "vanilla's usage stays vanilla's"
-                );
-                assert!(
-                    game.run_guest_command_told(command("time season spring", 2))
-                        .unwrap()
-                        .0
-                );
-                // Vanilla's `/time` keeps its permission: a level-0 player does not reach the
-                // mod's word under it.
-                assert!(
-                    !game
-                        .run_guest_command_told(command("time season spring", 0))
-                        .unwrap()
-                        .0
-                );
-                // The later executor at vanilla's `seed` node runs instead of vanilla's.
-                let ((ok, _), outcome) = game.recording_command_outcome(|game| {
-                    game.run_guest_command_told(command("seed", 2)).unwrap()
+                    let (ok, chat) = game
+                        .run_guest_command_told(lp, command("time add 1", 2))
+                        .unwrap();
+                    assert!(
+                        ok,
+                        "{:?}",
+                        chat.iter().map(|line| line.plain()).collect::<Vec<_>>()
+                    );
+                    assert!(
+                        calls.lock().unwrap().is_empty(),
+                        "vanilla's usage stays vanilla's"
+                    );
+                    assert!(
+                        game.run_guest_command_told(lp, command("time season spring", 2))
+                            .unwrap()
+                            .0
+                    );
+                    // Vanilla's `/time` keeps its permission: a level-0 player does not reach the
+                    // mod's word under it.
+                    assert!(
+                        !game
+                            .run_guest_command_told(lp, command("time season spring", 0))
+                            .unwrap()
+                            .0
+                    );
+                    // The later executor at vanilla's `seed` node runs instead of vanilla's.
+                    let ((ok, _), outcome) = game.recording_command_outcome(lp, |game, lp| {
+                        game.run_guest_command_told(lp, command("seed", 2)).unwrap()
+                    });
+                    assert!(ok);
+                    assert_eq!(outcome, Some((true, 7)));
+                    assert_eq!(
+                        *calls.lock().unwrap(),
+                        [
+                            (
+                                "time".to_owned(),
+                                Some(mod_api::CommandArgumentValue::String("spring".into()))
+                            ),
+                            ("seed".to_owned(), None),
+                        ]
+                    );
                 });
-                assert!(ok);
-                assert_eq!(outcome, Some((true, 7)));
-                assert_eq!(
-                    *calls.lock().unwrap(),
-                    [
-                        (
-                            "time".to_owned(),
-                            Some(mod_api::CommandArgumentValue::String("spring".into()))
-                        ),
-                        ("seed".to_owned(), None),
-                    ]
-                );
             });
         },
     );

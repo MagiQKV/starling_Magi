@@ -19,10 +19,11 @@ use sunrise_gameplay_common::game::api_values::TryIntoEngine;
 use sunrise_gameplay_common::game::native_menu_values::MenuSlotPlaces;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::lan::{
+    GuestView,
     guest::Guest,
     menu::{NativeMenuEvent, Slots},
 };
-use sunrise_sim::menu::{SlotContext, SlotRules, apply_menu_slot_rules, item_max_stack};
+use sunrise_sim::menu::{SlotContext, apply_menu_slot_rules, item_max_stack};
 
 /// A held container's identity: the stack without the contents its `ITEM_ITEMS` handler
 /// writes (`minecraft:container`, `minecraft:bundle_contents`), so writes through the menu
@@ -39,35 +40,52 @@ fn held_identity(stack: &ItemStack) -> ItemStack {
 }
 
 impl ServerGame<'_> {
-    /// The inventory slot holding `hand`'s stack (the selected hotbar slot, or the offhand's 40) and
-    /// that stack, of `guest`: read from the game in their own turn, when their record holds the
-    /// outer player's.
-    pub(in crate::game::server_side) fn held_by<'a>(
+    /// A guest row with its player record: the turn's boxes while it acts, its slot otherwise.
+    pub(in crate::game) fn guest_view<'a>(
         &'a self,
-        guest: &'a Guest,
+        lp: &'a crate::game::server_side::ServerTurn,
+        row: &'a Guest,
+    ) -> GuestView<'a> {
+        let player = if self.server.players.actor_conn() == Some(row.conn) {
+            crate::game::server_side::players::turn_view(&lp.common.pl, &lp.pl)
+        } else {
+            self.server
+                .players
+                .get(row.player)
+                .expect("a listed guest row has a reachable player record")
+                .view()
+        };
+        GuestView { row, player }
+    }
+
+    /// The inventory slot holding `hand`'s stack (selected hotbar slot, or 40) and that stack.
+    pub(in crate::game::server_side) fn held_by<'a>(
+        guest: GuestView<'a>,
         hand: Hand,
     ) -> (usize, Option<&'a ItemStack>) {
-        let (selected, inventory, offhand) = match self.server.lan_acting == Some(guest.conn) {
-            true => (
-                self.common.selected,
-                &self.common.inventory,
-                &self.common.offhand,
-            ),
-            false => (guest.selected, &guest.inventory, &guest.offhand),
-        };
+        let selected = guest.player.selected;
         match hand {
-            Hand::Off => (40, offhand.as_ref()),
-            _ => (selected, inventory.get(selected).and_then(Option::as_ref)),
+            Hand::Off => (40, guest.player.items.offhand.as_ref()),
+            _ => (
+                selected,
+                guest
+                    .player
+                    .items
+                    .inventory
+                    .get(selected)
+                    .and_then(Option::as_ref),
+            ),
         }
     }
 
     /// `menu_back_slots`: backs `menu`'s first container slots with `places`. An
     /// empty list takes the backing away; a slot no longer backed is emptied, so the copy it
     /// showed never becomes the menu's own storage. In the player's own turn (an item's use
-    /// that opened the menu), the record holds the outer player's inventory, so mirroring
+    /// that opened the menu), the record holds the acting player's inventory, so mirroring
     /// and resending wait until after the turn.
     pub fn menu_back_slots(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         menu: MenuRef,
         places: Vec<MenuSlotPlace>,
     ) -> Result<(), MenuSlotBackRefusal> {
@@ -75,7 +93,7 @@ impl ServerGame<'_> {
         let window = menu.fields().window;
         let uuid = player.uuid();
         let guest = self
-            .native_menu_guest(menu)
+            .native_menu_guest(lp, menu)
             .ok_or(MenuSlotBackRefusal::NoPlayerOrWindow)?;
         let Some(open) = guest.menu.as_ref() else {
             return Err(MenuSlotBackRefusal::UnsupportedMenu);
@@ -89,18 +107,21 @@ impl ServerGame<'_> {
         let mut held = [None, None];
         for place in &places {
             if let MenuSlotPlace::HeldItem { hand, .. } = *place {
-                let (index, stack) = self.held_by(guest, hand);
+                let (index, stack) = Self::held_by(guest, hand);
                 held[usize::from(hand == Hand::Off)] = stack.map(|s| (index, held_identity(s)));
             }
         }
-        let selected = self.held_by(guest, Hand::Main).0;
+        let selected = Self::held_by(guest, Hand::Main).0;
         let conn = guest.conn;
         let size = open.size;
-        let acting = self.server.lan_acting == Some(conn);
+        let acting = self.server.players.actor_conn() == Some(conn);
         if places.len() > size {
             return Err(MenuSlotBackRefusal::TooManyPlaces);
         }
-        let host: &mut dyn ServerHost = self;
+        let host: &mut dyn ServerHost = &mut crate::game::server_side::ServerAt {
+            g: &mut *self,
+            lp: &mut *lp,
+        };
         if let Some(index) = places
             .iter()
             .position(|place| !place.resolves(host, player))
@@ -121,14 +142,21 @@ impl ServerGame<'_> {
             .then_some(selected);
         let transactional = !self.common.transactions.is_empty();
         if transactional {
-            self.journal_menus(player);
-            self.journal_menu_click(conn);
+            self.journal_menus(lp, player);
+            self.journal_menu_click(lp, conn);
         }
-        let Some(lan) = self.server.lan.as_mut() else {
+        // A notice belongs to the window, not the backing that happened to queue it.
+        let noticed = self.server.lan.as_ref().is_some_and(|lan| {
+            lan.hub.native_menu_events.iter().any(|event| {
+                matches!(event, NativeMenuEvent::PlacesChanged { uuid: owner, window: queued }
+                    if *owner == uuid && *queued == window)
+            })
+        });
+        let Some(menus) = self.guest_menus_mut(lp, conn) else {
             return Err(MenuSlotBackRefusal::NoPlayerOrWindow);
         };
         let count = places.len();
-        let entry = &mut lan.menus.entry(conn).or_default().slot_places;
+        let entry = &mut menus.slot_places;
         // The slots this window's old backing mirrored that the new one does not show.
         let before = entry
             .as_ref()
@@ -139,13 +167,10 @@ impl ServerGame<'_> {
             places,
             locked,
             held,
-            // A notice belongs to the window, not the backing that happened to queue it.
-            noticed: lan.hub.native_menu_events.iter().any(|event| {
-                matches!(event, NativeMenuEvent::PlacesChanged { uuid: owner, window: queued }
-                    if *owner == uuid && *queued == window)
-            }),
+            noticed,
         });
-        if let Some(index) = lan.hub.guests.connection_index(conn)
+        if let Some(lan) = self.server.lan.as_mut()
+            && let Some(index) = lan.hub.guests.connection_index(conn)
             && let Some(shown) = lan.hub.guests.native_menu_mut(index)
         {
             for slot in shown.iter_mut().take(before).skip(count) {
@@ -154,6 +179,7 @@ impl ServerGame<'_> {
         }
         if transactional && !acting {
             self.after_commit(
+                lp,
                 sunrise_gameplay_common::game::transactions::After::BackedMenuClick(
                     conn, uuid, menu, window,
                 ),
@@ -163,6 +189,7 @@ impl ServerGame<'_> {
         if acting {
             // Slots cleared above reach the client through the container sync after the turn.
             self.after_commit(
+                lp,
                 sunrise_gameplay_common::game::transactions::After::MenuPlacesNotice(
                     conn, uuid, window,
                 ),
@@ -170,12 +197,21 @@ impl ServerGame<'_> {
             return Ok(());
         }
         if count > 0 {
-            self.refresh_menu_places(conn, menu);
+            self.refresh_menu_places(lp, conn, menu);
         }
         if before > count
             && let Some(lan) = self.server.lan.as_mut()
         {
-            lan.hub.resend_menu(conn, window, &self.common.world);
+            lan.hub.resend_menu(
+                conn,
+                window,
+                &lp.common.lv.world,
+                &mut crate::game::server_side::players::ServerPlayers::new(
+                    &mut self.server.players,
+                    &mut lp.common.pl,
+                    &mut lp.pl,
+                ),
+            );
         }
         Ok(())
     }
@@ -183,56 +219,68 @@ impl ServerGame<'_> {
     /// What container slot `n` of `conn`'s menu `window` shows, when a mod backed it.
     pub(in crate::game) fn native_menu_place(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         conn: u32,
         window: i32,
         n: usize,
     ) -> Option<MenuSlotPlace> {
-        let backed = self.active_menu_places(conn)?;
+        let backed = self.active_menu_places(lp, conn)?;
         (backed.window == window).then_some(())?;
         backed.places.get(n).copied()
     }
 
     /// The backing of `conn`'s menu: its window, how many slots and the locked hotbar slot.
-    pub fn menu_places_of(&self, conn: u32) -> Option<(i32, usize, Option<usize>)> {
-        let backed = self.active_menu_places(conn)?;
+    pub fn menu_places_of(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) -> Option<(i32, usize, Option<usize>)> {
+        let backed = self.active_menu_places(lp, conn)?;
         Some((backed.window, backed.places.len(), backed.locked))
     }
 
-    fn active_menu_places(&self, conn: u32) -> Option<&MenuSlotPlaces> {
+    fn active_menu_places<'a>(
+        &'a self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) -> Option<&'a MenuSlotPlaces> {
         let lan = self.server.lan.as_ref()?;
-        let backed = lan.menus.get(&conn)?.slot_places.as_ref()?;
+        let backed = self.guest_menus(lp, conn)?.slot_places.as_ref()?;
         let open = lan.hub.guest(conn)?.menu.as_ref()?;
         (open.window == backed.window && open.slots == Slots::Native).then_some(backed)
     }
 
-    pub(in crate::game::server_side) fn forget_menu_places(&mut self, conn: u32) {
-        if let Some(menus) = self
-            .server
-            .lan
-            .as_mut()
-            .and_then(|lan| lan.menus.get_mut(&conn))
-        {
+    pub(in crate::game::server_side) fn forget_menu_places(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) {
+        if let Some(menus) = self.guest_menus_mut(lp, conn) {
             menus.slot_places = None;
         }
     }
 
     /// Whether the stacks `conn`'s held places were bound to are still where they were: the same
     /// inventory slot (the same hotbar slot selected) holding the same stack, its contents aside.
-    pub(super) fn held_places_bound(&self, conn: u32, player: mod_api::PlayerRef) -> bool {
+    pub(super) fn held_places_bound(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        conn: u32,
+        player: mod_api::PlayerRef,
+    ) -> bool {
         let Some(backed) = self
-            .server
-            .lan
-            .as_ref()
-            .and_then(|lan| lan.menus.get(&conn)?.slot_places.as_ref())
+            .guest_menus(lp, conn)
+            .and_then(|menus| menus.slot_places.as_ref())
         else {
             return true;
         };
         if backed.held.iter().all(Option::is_none) {
             return true;
         }
-        let Some(guest) = self.online_player_record(player) else {
+        let Some(row) = self.online_player_record(lp, player) else {
             return false;
         };
+        let guest = self.guest_view(lp, row);
         [Hand::Main, Hand::Off]
             .into_iter()
             .zip(&backed.held)
@@ -240,7 +288,7 @@ impl ServerGame<'_> {
                 let Some((index, identity)) = bound else {
                     return true;
                 };
-                let (now, stack) = self.held_by(guest, hand);
+                let (now, stack) = Self::held_by(guest, hand);
                 now == *index && stack.is_some_and(|stack| held_identity(stack) == *identity)
             })
     }
@@ -249,17 +297,25 @@ impl ServerGame<'_> {
     /// container sync sends; closes the menu, as a gone block entity's, once a place stops
     /// resolving or a held place's stack is no longer the bound one. False when it closed or was
     /// not open.
-    fn refresh_menu_places(&mut self, conn: u32, menu: MenuRef) -> bool {
-        let Some((window, count, _)) = self.menu_places_of(conn) else {
+    fn refresh_menu_places(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        menu: MenuRef,
+    ) -> bool {
+        let Some((window, count, _)) = self.menu_places_of(lp, conn) else {
             return false;
         };
         let player = menu.fields().player;
-        let mut open = self.held_places_bound(conn, player);
+        let mut open = self.held_places_bound(lp, conn, player);
         for n in 0..count {
-            let Some(place) = self.native_menu_place(conn, window, n) else {
+            let Some(place) = self.native_menu_place(lp, conn, window, n) else {
                 break;
             };
-            let host: &mut dyn ServerHost = self;
+            let host: &mut dyn ServerHost = &mut crate::game::server_side::ServerAt {
+                g: &mut *self,
+                lp: &mut *lp,
+            };
             if !open || !place.resolves(host, player) {
                 open = false;
                 break;
@@ -282,8 +338,8 @@ impl ServerGame<'_> {
             }
         }
         if !open {
-            self.forget_menu_places(conn);
-            self.request_menu_close(conn, window, menu.fields().generation);
+            self.forget_menu_places(lp, conn);
+            self.request_menu_close(lp, conn, window, menu.fields().generation);
         }
         open
     }
@@ -293,7 +349,11 @@ impl ServerGame<'_> {
     /// menu's slots), queues one look at that menu's places for after the write
     /// (`NativeMenuEvent::PlacesChanged`). Any other write, and every write while no menu is
     /// backed, returns at the first checks.
-    pub fn notice_menu_place_write(&mut self, place: &ItemPlace) {
+    pub fn notice_menu_place_write(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        place: &ItemPlace,
+    ) {
         let mut root = place;
         while let ItemPlace::Nested { parent, .. } = root {
             root = &**parent;
@@ -303,18 +363,19 @@ impl ServerGame<'_> {
             ItemPlace::MenuSlot { menu, .. } => menu.fields().player.uuid(),
             _ => return,
         };
-        if self
-            .server
-            .lan
-            .as_ref()
-            .is_none_or(|lan| lan.menus.values().all(|m| m.slot_places.is_none()))
-        {
+        if self.server.lan.as_ref().is_none_or(|lan| {
+            lan.hub.guests.iter().all(|guest| {
+                self.guest_menus(lp, guest.conn)
+                    .is_none_or(|m| m.slot_places.is_none())
+            })
+        }) {
             return;
         }
         if let Some(conn) = self.native_conn(uuid)
-            && let Some(window) = self.menu_places_of(conn).map(|(window, ..)| window)
+            && let Some(window) = self.menu_places_of(lp, conn).map(|(window, ..)| window)
         {
             self.after_commit(
+                lp,
                 sunrise_gameplay_common::game::transactions::After::MenuPlacesNotice(
                     conn, uuid, window,
                 ),
@@ -324,19 +385,24 @@ impl ServerGame<'_> {
 
     /// Queues one look at the places of `conn`'s backed menu (`NativeMenuEvent::PlacesChanged`),
     /// unless one is already waiting to be taken.
-    pub(in crate::game) fn queue_menu_places_notice(&mut self, conn: u32, uuid: u128, window: i32) {
-        let Some(lan) = self.server.lan.as_mut() else {
-            return;
-        };
-        let Some(backed) = lan
-            .menus
-            .get_mut(&conn)
+    pub(in crate::game) fn queue_menu_places_notice(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        uuid: u128,
+        window: i32,
+    ) {
+        let Some(backed) = self
+            .guest_menus_mut(lp, conn)
             .and_then(|m| m.slot_places.as_mut())
             .filter(|backed| backed.window == window && !backed.noticed)
         else {
             return;
         };
         backed.noticed = true;
+        let Some(lan) = self.server.lan.as_mut() else {
+            return;
+        };
         lan.hub
             .native_menu_events
             .push(NativeMenuEvent::PlacesChanged { uuid, window });
@@ -344,53 +410,62 @@ impl ServerGame<'_> {
 
     /// A change notice taken (`NativeMenuEvent::PlacesChanged`): the backed menu's places looked
     /// at again, or forgotten once that menu is no longer open.
-    pub fn menu_places_changed(&mut self, uuid: u128, window: i32) {
+    pub fn menu_places_changed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        uuid: u128,
+        window: i32,
+    ) {
         let Some(conn) = self.native_conn(uuid) else {
             return;
         };
         let Some(backed) = self
-            .server
-            .lan
-            .as_mut()
-            .and_then(|lan| lan.menus.get_mut(&conn)?.slot_places.as_mut())
+            .guest_menus_mut(lp, conn)
+            .and_then(|menus| menus.slot_places.as_mut())
             .filter(|backed| backed.window == window)
         else {
             return;
         };
         backed.noticed = false;
-        match self.native_menu_ref(uuid, window) {
+        match self.native_menu_ref(lp, uuid, window) {
             Some(menu) => {
-                self.refresh_menu_places(conn, menu);
+                self.refresh_menu_places(lp, conn, menu);
             }
-            None => self.forget_menu_places(conn),
+            None => self.forget_menu_places(lp, conn),
         }
     }
 
     /// The menu `window` closed (`NativeMenuEvent::Closed`): its places end with it. Its
     /// mirrored slots went with the menu (`native_menu` is cleared on close).
-    pub(in crate::game::server_side) fn menu_places_closed(&mut self, uuid: u128, window: i32) {
+    pub(in crate::game::server_side) fn menu_places_closed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        uuid: u128,
+        window: i32,
+    ) {
         if let Some(conn) = self.native_conn(uuid)
             && self
-                .server
-                .lan
-                .as_ref()
-                .and_then(|lan| lan.menus.get(&conn)?.slot_places.as_ref())
+                .guest_menus(lp, conn)
+                .and_then(|menus| menus.slot_places.as_ref())
                 .is_some_and(|backed| backed.window == window)
         {
-            self.forget_menu_places(conn);
+            self.forget_menu_places(lp, conn);
         }
     }
 
     /// The inventory slot of a held backpack takes no click.
-    pub(super) fn backed_menu_slot_enabled(&self, guest: &Guest, slot: usize) -> bool {
+    pub(super) fn backed_menu_slot_enabled(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        guest: &Guest,
+        slot: usize,
+    ) -> bool {
         let Some(open) = &guest.menu else {
             return true;
         };
         let locked = self
-            .server
-            .lan
-            .as_ref()
-            .and_then(|host| host.menus.get(&guest.conn)?.slot_places.as_ref())
+            .guest_menus(lp, guest.conn)
+            .and_then(|menus| menus.slot_places.as_ref())
             .filter(|backed| backed.window == open.window && open.slots == Slots::Native)
             .and_then(|backed| backed.locked);
         !locked.is_some_and(|locked| {
@@ -407,6 +482,7 @@ impl ServerGame<'_> {
     /// answers what a click would do.
     pub(super) fn place_menu_rules(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         conn: u32,
         size: usize,
         locked: Option<usize>,
@@ -423,6 +499,7 @@ impl ServerGame<'_> {
         let Some(open) = guest.menu.as_ref() else {
             return (false, false, 0);
         };
+        let view = self.guest_view(lp, guest);
         if !self.listens(&open.registry_id) {
             return (true, true, u32::MAX);
         }
@@ -433,12 +510,12 @@ impl ServerGame<'_> {
             return (true, true, u32::MAX);
         };
         apply_menu_slot_rules(
-            Some(self),
+            Some(&crate::game::server_side::ServerAtRef { g: self, lp }),
             &open.registry_id,
             native_menu_inventory_slot(size, slot as i32).unwrap_or(slot),
             &stack,
             SlotContext::blockless(
-                guest,
+                &view,
                 open.pos.map(|(x, y, z)| [x, y, z]),
                 if slot < size {
                     MenuContainer::Main
@@ -458,6 +535,7 @@ impl ServerGame<'_> {
     /// closes and the click does nothing.
     pub fn place_menu_click(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         uuid: u128,
         window: i32,
         slot: i32,
@@ -466,17 +544,17 @@ impl ServerGame<'_> {
     ) -> Option<bool> {
         use sunrise_gameplay_common::game::lan_menu_data::ClickReply;
         let conn = self.native_conn(uuid)?;
-        let (backed_window, count, locked) = self.menu_places_of(conn)?;
+        let (backed_window, count, locked) = self.menu_places_of(lp, conn)?;
         if backed_window != window {
             return None;
         }
-        let menu = self.native_menu_ref(uuid, window)?;
-        if !self.held_places_bound(conn, menu.fields().player) {
-            self.reply_menu_click(conn, ClickReply::Close(window));
+        let menu = self.native_menu_ref(lp, uuid, window)?;
+        if !self.held_places_bound(lp, conn, menu.fields().player) {
+            self.reply_menu_click(lp, conn, ClickReply::Close(window));
             return Some(true);
         }
         let at = usize::try_from(slot).ok()?;
-        let guest = self.native_menu_guest(menu)?;
+        let guest = self.native_menu_guest(lp, menu)?;
         let open = guest.menu.as_ref()?;
         let (size, total) = (open.size, open.slot_count());
         let pickup = mode == 0 && matches!(button, 0 | 1);
@@ -486,46 +564,63 @@ impl ServerGame<'_> {
         let inventory = native_menu_inventory_slot(size, slot);
         // The held backpack's own slot takes no click, so it can't go into itself.
         let applied = if at < count
-            && (ItemPlace::MenuSlot { menu, slot: at }).amount(self) > 0
-            && menu.probe_slot_gives(self, at) != Ok(Some(true))
+            && (ItemPlace::MenuSlot { menu, slot: at }).amount(
+                &mut crate::game::server_side::ServerAt {
+                    g: &mut *self,
+                    lp: &mut *lp,
+                },
+            ) > 0
+            && menu.probe_slot_gives(
+                &mut crate::game::server_side::ServerAt {
+                    g: &mut *self,
+                    lp: &mut *lp,
+                },
+                at,
+            ) != Ok(Some(true))
         {
             true
         } else if inventory.is_none() || inventory != locked {
-            let accepts =
-                |game: &crate::game::ServerGame<'_>, slot, resource: &ItemResource, amount| {
-                    game.place_menu_rules(conn, size, locked, slot, resource, amount)
-                };
+            let accepts = |game: &crate::game::ServerGame<'_>,
+                           lp: &crate::game::server_side::ServerTurn,
+                           slot,
+                           resource: &ItemResource,
+                           amount| {
+                game.place_menu_rules(lp, conn, size, locked, slot, resource, amount)
+            };
             if pickup {
-                click_pickup(self, menu, at, button == 1, accepts)
+                click_pickup(lp, self, menu, at, button == 1, accepts)
             } else {
-                click_quick_move(self, menu, at, size, total - size, count, accepts)
+                click_quick_move(lp, self, menu, at, size, total - size, count, accepts)
             }
         } else {
             true
         };
         if applied {
             self.after_commit(
+                lp,
                 sunrise_gameplay_common::game::transactions::After::BackedMenuClick(
                     conn, uuid, menu, window,
                 ),
             );
         } else {
-            self.reply_menu_click(conn, ClickReply::Resend(window));
+            self.reply_menu_click(lp, conn, ClickReply::Resend(window));
         }
         Some(applied)
     }
 
     pub(in crate::game) fn publish_backed_menu_click(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         uuid: u128,
         menu: MenuRef,
         window: i32,
     ) {
-        if self.native_menu_ref(uuid, window) == Some(menu)
-            && (self.menu_places_of(conn).is_none() || self.refresh_menu_places(conn, menu))
+        if self.native_menu_ref(lp, uuid, window) == Some(menu)
+            && (self.menu_places_of(lp, conn).is_none() || self.refresh_menu_places(lp, conn, menu))
         {
             self.reply_menu_click(
+                lp,
                 conn,
                 sunrise_gameplay_common::game::lan_menu_data::ClickReply::Resend(window),
             );
@@ -536,35 +631,73 @@ impl ServerGame<'_> {
 /// `PICKUP` on menu slot `at`: an empty cursor takes all (or half, `right`) of the slot; a
 /// full one puts all (or one) in, or swaps with a slot of another item. All or nothing.
 fn click_pickup(
+    lp: &mut crate::game::server_side::ServerTurn,
     game: &mut crate::game::ServerGame<'_>,
     menu: MenuRef,
     slot: usize,
     right: bool,
-    accepts: impl Fn(&crate::game::ServerGame<'_>, usize, &ItemResource, u32) -> (bool, bool, u32),
+    accepts: impl Fn(
+        &crate::game::ServerGame<'_>,
+        &crate::game::server_side::ServerTurn,
+        usize,
+        &ItemResource,
+        u32,
+    ) -> (bool, bool, u32),
 ) -> bool {
     let cursor = menu.cursor();
     let at = ItemPlace::MenuSlot { menu, slot };
-    game.storage_transaction(|host, tx| {
-        let here = at.resource(host);
-        let have = at.amount(host);
+    game.storage_transaction(lp, |host, lp, tx| {
+        let here = at.resource(&mut crate::game::server_side::ServerAt {
+            g: &mut *host,
+            lp: &mut *lp,
+        });
+        let have = at.amount(&mut crate::game::server_side::ServerAt {
+            g: &mut *host,
+            lp: &mut *lp,
+        });
         if let Some(here) = &here
-            && !accepts(host, slot, here, have).1
+            && !accepts(host, lp, slot, here, have).1
         {
             return Ok(());
         }
-        let Some(held) = cursor.resource(host) else {
+        let Some(held) = cursor.resource(&mut crate::game::server_side::ServerAt {
+            g: &mut *host,
+            lp: &mut *lp,
+        }) else {
             let Some(here) = here else {
                 return Ok(());
             };
             let want = if right { have.div_ceil(2) } else { have };
-            let out = at.extract(host, tx, &here, want).map_err(|_| ())?;
-            return match cursor.insert(host, tx, &here, out) == Ok(out) {
+            let out = at
+                .extract(
+                    &mut crate::game::server_side::ServerAt {
+                        g: &mut *host,
+                        lp: &mut *lp,
+                    },
+                    tx,
+                    &here,
+                    want,
+                )
+                .map_err(|_| ())?;
+            return match cursor.insert(
+                &mut crate::game::server_side::ServerAt {
+                    g: &mut *host,
+                    lp: &mut *lp,
+                },
+                tx,
+                &here,
+                out,
+            ) == Ok(out)
+            {
                 true => Ok(()),
                 false => Err(()),
             };
         };
-        let carried = cursor.amount(host);
-        let (place, _, max) = accepts(host, slot, &held, carried);
+        let carried = cursor.amount(&mut crate::game::server_side::ServerAt {
+            g: &mut *host,
+            lp: &mut *lp,
+        });
+        let (place, _, max) = accepts(host, lp, slot, &held, carried);
         if !place {
             return Ok(());
         }
@@ -574,10 +707,27 @@ fn click_pickup(
             max
         };
         let put = at
-            .insert(host, tx, &held, (if right { 1 } else { carried }).min(room))
+            .insert(
+                &mut crate::game::server_side::ServerAt {
+                    g: &mut *host,
+                    lp: &mut *lp,
+                },
+                tx,
+                &held,
+                (if right { 1 } else { carried }).min(room),
+            )
             .map_err(|_| ())?;
         if put > 0 {
-            return match cursor.extract(host, tx, &held, put) == Ok(put) {
+            return match cursor.extract(
+                &mut crate::game::server_side::ServerAt {
+                    g: &mut *host,
+                    lp: &mut *lp,
+                },
+                tx,
+                &held,
+                put,
+            ) == Ok(put)
+            {
                 true => Ok(()),
                 false => Err(()),
             };
@@ -585,10 +735,42 @@ fn click_pickup(
         let Some(here) = here.filter(|here| *here != held && carried <= max) else {
             return Ok(());
         };
-        let swapped = at.extract(host, tx, &here, have) == Ok(have)
-            && cursor.extract(host, tx, &held, carried) == Ok(carried)
-            && at.insert(host, tx, &held, carried) == Ok(carried)
-            && cursor.insert(host, tx, &here, have) == Ok(have);
+        let swapped = at.extract(
+            &mut crate::game::server_side::ServerAt {
+                g: &mut *host,
+                lp: &mut *lp,
+            },
+            tx,
+            &here,
+            have,
+        ) == Ok(have)
+            && cursor.extract(
+                &mut crate::game::server_side::ServerAt {
+                    g: &mut *host,
+                    lp: &mut *lp,
+                },
+                tx,
+                &held,
+                carried,
+            ) == Ok(carried)
+            && at.insert(
+                &mut crate::game::server_side::ServerAt {
+                    g: &mut *host,
+                    lp: &mut *lp,
+                },
+                tx,
+                &held,
+                carried,
+            ) == Ok(carried)
+            && cursor.insert(
+                &mut crate::game::server_side::ServerAt {
+                    g: &mut *host,
+                    lp: &mut *lp,
+                },
+                tx,
+                &here,
+                have,
+            ) == Ok(have);
         match swapped {
             true => Ok(()),
             false => Err(()),
@@ -603,27 +785,40 @@ fn click_pickup(
 /// Onto matching stacks first, then into empty slots (`moveItemStackTo`), all or
 /// nothing.
 fn click_quick_move(
+    lp: &mut crate::game::server_side::ServerTurn,
     game: &mut crate::game::ServerGame<'_>,
     menu: MenuRef,
     at: usize,
     size: usize,
     player_slots: usize,
     count: usize,
-    accepts: impl Fn(&crate::game::ServerGame<'_>, usize, &ItemResource, u32) -> (bool, bool, u32),
+    accepts: impl Fn(
+        &crate::game::ServerGame<'_>,
+        &crate::game::server_side::ServerTurn,
+        usize,
+        &ItemResource,
+        u32,
+    ) -> (bool, bool, u32),
 ) -> bool {
     let from = ItemPlace::MenuSlot { menu, slot: at };
-    let Some(resource) = from.resource(game) else {
+    let Some(resource) = from.resource(&mut crate::game::server_side::ServerAt {
+        g: &mut *game,
+        lp: &mut *lp,
+    }) else {
         return true;
     };
-    let amount = from.amount(game);
-    if !accepts(game, at, &resource, amount).1 {
+    let amount = from.amount(&mut crate::game::server_side::ServerAt {
+        g: &mut *game,
+        lp: &mut *lp,
+    });
+    if !accepts(game, lp, at, &resource, amount).1 {
         return true;
     }
     let (first, len, reverse) = match at < size {
         true => (size, player_slots, true),
         false => (0, count, false),
     };
-    game.storage_transaction(|host, tx| {
+    game.storage_transaction(lp, |host, lp, tx| {
         let mut left = amount;
         for merge in [true, false] {
             for i in 0..len {
@@ -636,21 +831,44 @@ fn click_quick_move(
                     first + i
                 };
                 let to = ItemPlace::MenuSlot { menu, slot };
-                match to.resource(host) {
+                match to.resource(&mut crate::game::server_side::ServerAt {
+                    g: &mut *host,
+                    lp: &mut *lp,
+                }) {
                     Some(here) if merge && here == resource => {}
                     None if !merge => {}
                     _ => continue,
                 }
-                let (place, _, max) = accepts(host, slot, &resource, left);
+                let (place, _, max) = accepts(host, lp, slot, &resource, left);
                 if !place {
                     continue;
                 }
-                let room = max.saturating_sub(to.amount(host));
+                let room = max.saturating_sub(to.amount(&mut crate::game::server_side::ServerAt {
+                    g: &mut *host,
+                    lp: &mut *lp,
+                }));
                 let moved = to
-                    .insert(host, tx, &resource, left.min(room))
+                    .insert(
+                        &mut crate::game::server_side::ServerAt {
+                            g: &mut *host,
+                            lp: &mut *lp,
+                        },
+                        tx,
+                        &resource,
+                        left.min(room),
+                    )
                     .map_err(|_| ())?;
                 if moved > 0 {
-                    if from.extract(host, tx, &resource, moved) != Ok(moved) {
+                    if from.extract(
+                        &mut crate::game::server_side::ServerAt {
+                            g: &mut *host,
+                            lp: &mut *lp,
+                        },
+                        tx,
+                        &resource,
+                        moved,
+                    ) != Ok(moved)
+                    {
                         return Err(());
                     }
                     left -= moved;
@@ -661,6 +879,8 @@ fn click_quick_move(
     })
     .is_ok()
 }
+
+use sunrise_gameplay_common::game::slot_rules::GameSlotRules as _;
 
 use sunrise_gameplay_common::game::tables::GameItems as _;
 

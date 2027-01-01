@@ -335,7 +335,7 @@ impl HudAtlas {
     pub(crate) fn layout_within(
         images: &mut Vec<PackedImage>,
         animated: &mut Vec<String>,
-        extras: &HashSet<String>,
+        extras: &[(&HashSet<String>, &str)],
         bordered: &HashSet<String>,
         max: u32,
         full_sizes: &mut HashMap<String, (u32, u32)>,

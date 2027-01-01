@@ -4,6 +4,7 @@ impl crate::game::ServerGame<'_> {
     /// The mods' say on a broken block's drops (`native_loot_drops`).
     pub(in crate::game) fn native_block_loot(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         state: BlockStateId,
         player: Option<u128>,
@@ -29,7 +30,7 @@ impl crate::game::ServerGame<'_> {
             weapon: None,
             damage_source: None,
             table: table.as_deref().unwrap_or_default(),
-            dimension: self.common.dim.id(),
+            dimension: lp.common.lv.dim().id(),
             origin: pos.map(|c| f64::from(c) + 0.5),
             block: Some((pos, state)),
             entity: None,
@@ -38,7 +39,7 @@ impl crate::game::ServerGame<'_> {
             explosion,
             used: false,
         });
-        self.native_loot_drops(&context, drops);
+        self.native_loot_drops(lp, &context, drops);
         drops.retain(|stack| stack.count > 0 && &*stack.item != "minecraft:air");
     }
 
@@ -47,6 +48,7 @@ impl crate::game::ServerGame<'_> {
     /// dispenser.
     pub(in crate::game) fn native_use_drops(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         table: &str,
         origin: [f64; 3],
         block: Option<([i32; 3], BlockStateId)>,
@@ -71,7 +73,7 @@ impl crate::game::ServerGame<'_> {
             weapon: None,
             damage_source: None,
             table,
-            dimension: self.common.dim.id(),
+            dimension: lp.common.lv.dim().id(),
             origin,
             block,
             entity,
@@ -80,7 +82,7 @@ impl crate::game::ServerGame<'_> {
             explosion: None,
             used: true,
         });
-        self.native_loot_drops(&context, drops);
+        self.native_loot_drops(lp, &context, drops);
         drops.retain(|stack| stack.count > 0 && &*stack.item != "minecraft:air");
     }
 }

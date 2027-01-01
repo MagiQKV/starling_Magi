@@ -44,25 +44,27 @@ fn game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
+    game.with_turn(|game, lp| {game.build_registries();
     game.set_allow_commands(true);
-    game.world
+    lp.common.lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.block_ticks
+    lp.common.lv
+        .block_ticks
         .add_empty_chunk(ChunkPos::new(0, 0))
         .unwrap();
-    assert!(game.run_command("fill 0 99 0 15 99 15 stone"));
-    assert!(game.run_command("scoreboard objectives add os dummy"));
+    assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
+    assert!(game.run_command(lp, "scoreboard objectives add os dummy"));
     assert!(game.run_command(
-        "summon experience_orb 4.5 100 8.5 {UUID:[I;0,0,0,167],Value:7s,Count:2,Age:0s,Health:5s,NoGravity:1b,Motion:[0d,0d,0d]}"
+        lp, "summon experience_orb 4.5 100 8.5 {UUID:[I;0,0,0,167],Value:7s,Count:2,Age:0s,Health:5s,NoGravity:1b,Motion:[0d,0d,0d]}"
     ));
-    assert!(game.run_command("summon armor_stand 10.5 100 8.5 {UUID:[I;0,0,0,168],NoGravity:1b}"));
+    assert!(game.run_command(lp, "summon armor_stand 10.5 100 8.5 {UUID:[I;0,0,0,168],NoGravity:1b}"));
     // The orb is the source, and its getter works.
-    assert!(game.run_command(&format!(
+    assert!(game.run_command(lp, &format!(
         "execute as {ORB} if entity @s[type=experience_orb]"
     )));
-    assert!(game.run_command(&format!("execute as {ORB} run data get entity @s Value")));
+    assert!(game.run_command(lp, &format!("execute as {ORB} run data get entity @s Value")));});
     game
 }
 
@@ -74,14 +76,16 @@ fn score(game: &sunrise_gameplay::game::ServerGame<'_>, name: &str) -> Option<i3
 /// from 31: whether it ran and the subject's score after it.
 fn store(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     subject: &str,
     kind: &str,
     getter: &str,
 ) -> (bool, Option<i32>) {
-    assert!(game.run_command(&format!("scoreboard players set {subject} os 31")));
-    let ok = game.run_command(&format!(
-        "execute as {subject} store {kind} score @s os run data get entity @s {getter}"
-    ));
+    assert!(game.run_command(lp, &format!("scoreboard players set {subject} os 31")));
+    let ok = game.run_command(
+        lp,
+        &format!("execute as {subject} store {kind} score @s os run data get entity @s {getter}"),
+    );
     (ok, score(game, subject))
 }
 
@@ -91,11 +95,13 @@ fn an_orb_stores_into_its_own_score() {
     let mut resources = None;
     let mut game = game(&mut resources);
     // The supported holder: the armor stand's own score.
-    assert_eq!(store(&mut game, STAND, "result", "Air"), (true, Some(300)));
-    assert_eq!(store(&mut game, STAND, "success", "Air"), (true, Some(1)));
-    // The orb's own score, by its UUID.
-    assert_eq!(store(&mut game, ORB, "result", "Value"), (true, Some(7)));
-    assert_eq!(store(&mut game, ORB, "success", "Value"), (true, Some(1)));
+    game.with_turn(|game, lp| {
+        assert_eq!(store(game, lp, STAND, "result", "Air"), (true, Some(300)));
+        assert_eq!(store(game, lp, STAND, "success", "Air"), (true, Some(1)));
+        // The orb's own score, by its UUID.
+        assert_eq!(store(game, lp, ORB, "result", "Value"), (true, Some(7)));
+        assert_eq!(store(game, lp, ORB, "success", "Value"), (true, Some(1)));
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

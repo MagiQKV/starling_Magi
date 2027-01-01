@@ -688,7 +688,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         } else {
             direction.opposite()
         };
-        let mut delete_after: JavaHashMap<PosKey, BlockStateId> = JavaHashMap::default();
+        let mut delete_after: JavaHashMap<PosKey, BlockStateId> = JavaHashMap::default(); // ORDER: PistonBaseBlock.moveBlocks deleteAfterMove
         let mut shapes = Vec::with_capacity(to_push.len());
         for pos in &to_push {
             let state = self.state(*pos);

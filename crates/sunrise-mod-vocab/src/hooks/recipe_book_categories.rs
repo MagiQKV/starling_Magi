@@ -5,6 +5,7 @@ pub trait Hooks {
     /// Asked lazily once per recipe table. Use the Host's recipe table to build
     /// `RecipeBookCategory::displays` from the type's own opaque recipe JSON.
     /// Each category names its menu, book identity and per-book search group.
+    /// A book's tabs keep the order its categories are pushed in.
     /// The display/index load boundary returns typed errors; screen integration
     /// is separate. This declaration does not register a settings book.
     #[hook(

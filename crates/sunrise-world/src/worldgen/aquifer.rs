@@ -2,10 +2,12 @@
 mod config;
 mod noise_based;
 use crate::registry::BlockStateId;
+use crate::worldgen::terrain::TerrainAquifer;
 pub use config::{AquiferConfig, AquiferField, AquiferSamplers};
 pub use noise_based::{
-    AquiferBlockStates, AquiferError, NoiseBasedAquifer, RegistryAquiferBlockStates,
+    AquiferBlockStates, AquiferError, AquiferScratch, NoiseBasedAquifer, RegistryAquiferBlockStates,
 };
+use sunrise_core::{density::SamplerContext, random::PositionalRandom};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FluidStatus {
@@ -131,5 +133,58 @@ impl<P: FluidPicker> DisabledAquifer<P> {
     }
     pub const fn should_schedule_fluid_update(&self) -> bool {
         false
+    }
+}
+/// The generation pipeline's aquifer: the noise-based one, or the disabled one where the noise router has none.
+pub enum PipelineAquifer<P, F, B> {
+    Disabled(DisabledAquifer<P>),
+    NoiseBased(NoiseBasedAquifer<P, F, B>),
+}
+impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> PipelineAquifer<P, F, B> {
+    /// The noise-based aquifer's buffers, for the next chunk's ([`NoiseBasedAquifer::new_in`]).
+    pub fn into_scratch(self) -> Option<AquiferScratch> {
+        match self {
+            Self::Disabled(_) => None,
+            Self::NoiseBased(aquifer) => Some(aquifer.into_scratch()),
+        }
+    }
+}
+impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> TerrainAquifer
+    for PipelineAquifer<P, F, B>
+{
+    #[inline]
+    fn compute_substance(
+        &mut self,
+        context: &mut SamplerContext,
+        position: [i32; 3],
+        density: f64,
+    ) -> Result<Option<BlockStateId>, AquiferError> {
+        match self {
+            Self::Disabled(aquifer) => {
+                TerrainAquifer::compute_substance(aquifer, context, position, density)
+            }
+            Self::NoiseBased(aquifer) => aquifer.compute_substance(context, position, density),
+        }
+    }
+    #[inline]
+    fn should_schedule_fluid_update(&self) -> bool {
+        match self {
+            Self::Disabled(aquifer) => TerrainAquifer::should_schedule_fluid_update(aquifer),
+            Self::NoiseBased(aquifer) => aquifer.should_schedule_fluid_update(),
+        }
+    }
+    #[inline]
+    fn air_above_y(&self) -> Option<i32> {
+        match self {
+            Self::Disabled(aquifer) => TerrainAquifer::air_above_y(aquifer),
+            Self::NoiseBased(aquifer) => aquifer.air_above_y(),
+        }
+    }
+    #[inline]
+    fn note_skipped(&mut self) {
+        match self {
+            Self::Disabled(aquifer) => TerrainAquifer::note_skipped(aquifer),
+            Self::NoiseBased(aquifer) => aquifer.note_skipped(),
+        }
     }
 }

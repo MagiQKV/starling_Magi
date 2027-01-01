@@ -2,16 +2,22 @@ use crate::game::server_side::projectile_spawned_tests::enchanted;
 use crate::game::server_side::projectile_spawned_tests::ignite;
 use crate::game::server_side::projectile_spawned_tests::sound;
 use crate::game::server_side::projectile_spawned_tests::with_enchantments;
+use mod_api::EntityId;
 use serde_json::json;
 use sunrise_core::{
     geometry::Vec3,
-    random::{LegacyRandom, RandomSource},
+    random::{EntityRandom, LegacyRandom, RandomSource},
 };
 use sunrise_items::items::ItemStack;
+use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::{
     mobs::Who,
     projectiles::{Projectile, ProjectileKind},
 };
+
+fn entity_key(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    lp.common.lv.store.by_id(EntityId::new(id)?)?.entity_key()
+}
 
 /// The sounds played since capture began, as (event, volume, pitch).
 pub(crate) fn played(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> Vec<(String, f32, f32)> {
@@ -31,51 +37,72 @@ pub(crate) fn played(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> Vec<(
 #[test]
 #[ignore = "daily"]
 fn requirements_draw_the_level_random_before_each_effect() {
-    let coin = json!({"condition": "minecraft:random_chance", "chance": 0.5});
+    let coin = json!({"type": "minecraft:random_chance", "chance": 0.5});
     let effects = json!([
         {"requirements": coin, "effect": sound("minecraft:entity.arrow.shoot")},
         {"effect": sound("minecraft:entity.snowball.throw")},
         // Arrows only: the projectile is the context's `this`.
-        {"requirements": {"condition": "minecraft:entity_properties", "entity": "this",
+        {"requirements": {"type": "minecraft:entity_properties", "entity": "this",
             "predicate": {"type": "minecraft:arrow"}}, "effect": ignite(3.0)},
     ]);
     with_enchantments(&[("coin", effects)], |game| {
-        let stack = enchanted("minecraft:snowball", 1, &[("spawn_test:coin", 1)]);
-        let mut both = false;
-        let mut neither = false;
-        for seed in 0..32_i64 {
-            let mut level = game.world.random.clone();
-            // LootItemRandomChanceCondition: nextFloat() < chance.
-            let flipped = level.next_float() < 0.5;
-            let mut own = LegacyRandom::new(seed);
-            // UniformFloat.sample: nextFloat() * (max - min) + min, volume first.
-            let mut uniform = |min: f32, max: f32| own.next_float() * (max - min) + min;
-            let mut expected = Vec::new();
-            if flipped {
+        game.with_turn(|game, lp| {
+            let stack = enchanted("minecraft:snowball", 1, &[("spawn_test:coin", 1)]);
+            let mut both = false;
+            let mut neither = false;
+            for seed in 0..32_i64 {
+                let mut level = lp.common.lv.world.random.get().clone();
+                // LootItemRandomChanceCondition: nextFloat() < chance.
+                let flipped = level.next_float() < 0.5;
+                let mut own = sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                    LegacyRandom::new(seed),
+                ))
+                .random;
+                // UniformFloat.sample: nextFloat() * (max - min) + min, volume first.
+                let mut uniform = |min: f32, max: f32| own.next_float() * (max - min) + min;
+                let mut expected = Vec::new();
+                if flipped {
+                    let (v, p) = (uniform(0.5, 1.0), uniform(1.0, 2.0));
+                    expected.push(("minecraft:entity.arrow.shoot".to_owned(), v, p));
+                }
                 let (v, p) = (uniform(0.5, 1.0), uniform(1.0, 2.0));
-                expected.push(("minecraft:entity.arrow.shoot".to_owned(), v, p));
+                expected.push(("minecraft:entity.snowball.throw".to_owned(), v, p));
+                let after = own.next_long();
+                game.start_audio_capture();
+                let shot =
+                    Projectile::new(ProjectileKind::Snowball, Vec3::new(0.5, 70.0, 0.5), None);
+                let random = EntityRandom::own(LegacyRandom::new(seed));
+                let id = game
+                    .spawn_projectile(
+                        lp,
+                        shot,
+                        Vec3::ZERO,
+                        sunrise_sim::save::Constructed::from_random(random),
+                        &stack,
+                    )
+                    .unwrap();
+                assert_eq!(played(game), expected, "seed {seed}");
+                let key = entity_key(lp, id).unwrap();
+                let mut projectile_random = lp
+                    .common
+                    .lv
+                    .store
+                    .cold(key)
+                    .unwrap()
+                    .random
+                    .clone()
+                    .unwrap();
+                assert_eq!(projectile_random.next_long(), after, "seed {seed}");
+                // The entity_properties requirement draws nothing and fails.
+                assert_eq!(lp.common.lv.store.base(key).unwrap().fire_ticks, 0);
+                assert_eq!(
+                    lp.common.lv.world.random.get_mut().next_long(),
+                    level.next_long()
+                );
+                (both, neither) = (both || flipped, neither || !flipped);
             }
-            let (v, p) = (uniform(0.5, 1.0), uniform(1.0, 2.0));
-            expected.push(("minecraft:entity.snowball.throw".to_owned(), v, p));
-            let after = own.next_long();
-            game.start_audio_capture();
-            let shot = Projectile::new(ProjectileKind::Snowball, Vec3::new(0.5, 70.0, 0.5), None)
-                .with_entity_random(LegacyRandom::new(seed));
-            let id = game.spawn_projectile(shot, &stack).unwrap();
-            assert_eq!(played(game), expected, "seed {seed}");
-            let p = game
-                .entities
-                .projectiles
-                .iter()
-                .find(|p| p.core.id == id)
-                .unwrap();
-            assert_eq!(p.random.0.clone().next_long(), after, "seed {seed}");
-            // The entity_properties requirement draws nothing and fails.
-            assert_eq!(p.fire_ticks, 0);
-            assert_eq!(game.world.random.next_long(), level.next_long());
-            (both, neither) = (both || flipped, neither || !flipped);
-        }
-        assert!(both && neither, "the coin landed both ways");
+            assert!(both && neither, "the coin landed both ways");
+        });
     });
 }
 
@@ -109,61 +136,84 @@ fn stack_then_weapon_in_component_order() {
         ),
     ];
     with_enchantments(&defs, |game| {
-        let ammo = enchanted(
-            "minecraft:arrow",
-            1,
-            &[("spawn_test:first", 1), ("spawn_test:second", 1)],
-        );
-        let bow = enchanted("minecraft:bow", 1, &[("spawn_test:weapon", 1)]);
-        let arrow = |weapon: &ItemStack| {
-            let mut p = Projectile::new(
-                ProjectileKind::Arrow {
-                    base_damage: 2.0,
-                    critical: false,
-                    effect: None,
-                },
-                Vec3::new(0.5, 70.0, 0.5),
-                Some(Who::Player),
-            )
-            .with_entity_random(LegacyRandom::new(7));
-            let a = p.arrow.as_mut().unwrap();
-            a.set_item(&ammo);
-            a.fired_from_weapon = Some(weapon.clone());
-            p
-        };
-        let names = |sounds: Vec<(String, f32, f32)>| -> Vec<String> {
-            sounds.into_iter().map(|(name, _, _)| name).collect()
-        };
-        let order: Vec<String> = ammo
-            .enchantments()
-            .iter()
-            .map(|(id, _)| match &**id {
-                "spawn_test:first" => "minecraft:block.note_block.bell",
-                _ => "minecraft:block.note_block.chime",
-            })
-            .chain(["minecraft:block.note_block.flute"])
-            .map(str::to_owned)
-            .collect();
-        game.start_audio_capture();
-        let id = game.spawn_projectile(arrow(&bow), &ammo).unwrap();
-        assert_eq!(names(played(game)), order);
-        let p = game
-            .entities
-            .projectiles
-            .iter()
-            .find(|p| p.core.id == id)
-            .unwrap();
-        // igniteForTicks keeps the longer fire: the weapon's 5 s.
-        assert_eq!(p.arrow.as_ref().unwrap().fire_ticks, 100);
-        // The weapon is the ammo's own item: its effects run once.
-        let id = game.spawn_projectile(arrow(&ammo), &ammo).unwrap();
-        assert_eq!(names(played(game)).len(), 2);
-        let p = game
-            .entities
-            .projectiles
-            .iter()
-            .find(|p| p.core.id == id)
-            .unwrap();
-        assert_eq!(p.arrow.as_ref().unwrap().fire_ticks, 40);
+        game.with_turn(|game, lp| {
+            let ammo = enchanted(
+                "minecraft:arrow",
+                1,
+                &[("spawn_test:first", 1), ("spawn_test:second", 1)],
+            );
+            let bow = enchanted("minecraft:bow", 1, &[("spawn_test:weapon", 1)]);
+            let arrow = |weapon: &ItemStack| {
+                let mut p = Projectile::new(
+                    ProjectileKind::Arrow {
+                        base_damage: 2.0,
+                        critical: false,
+                        effect: None,
+                    },
+                    Vec3::new(0.5, 70.0, 0.5),
+                    Some(Who::Player),
+                );
+                let a = p.arrow.as_mut().unwrap();
+                a.set_item(&ammo);
+                a.fired_from_weapon = Some(weapon.clone());
+                p
+            };
+            let names = |sounds: Vec<(String, f32, f32)>| -> Vec<String> {
+                sounds.into_iter().map(|(name, _, _)| name).collect()
+            };
+            let order: Vec<String> = ammo
+                .enchantments()
+                .iter()
+                .map(|(id, _)| match &**id {
+                    "spawn_test:first" => "minecraft:block.note_block.bell",
+                    _ => "minecraft:block.note_block.chime",
+                })
+                .chain(["minecraft:block.note_block.flute"])
+                .map(str::to_owned)
+                .collect();
+            game.start_audio_capture();
+            let id = game
+                .spawn_projectile(
+                    lp,
+                    arrow(&bow),
+                    Vec3::ZERO,
+                    sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                        LegacyRandom::new(7),
+                    )),
+                    &ammo,
+                )
+                .unwrap();
+            assert_eq!(names(played(game)), order);
+            let p = lp
+                .common
+                .lv
+                .bodies
+                .projectiles
+                .get(entity_key(lp, id).unwrap())
+                .unwrap();
+            // igniteForTicks keeps the longer fire: the weapon's 5 s.
+            assert_eq!(p.arrow.as_ref().unwrap().fire_ticks, 100);
+            // The weapon is the ammo's own item: its effects run once.
+            let id = game
+                .spawn_projectile(
+                    lp,
+                    arrow(&ammo),
+                    Vec3::ZERO,
+                    sunrise_sim::save::Constructed::from_random(EntityRandom::own(
+                        LegacyRandom::new(7),
+                    )),
+                    &ammo,
+                )
+                .unwrap();
+            assert_eq!(names(played(game)).len(), 2);
+            let p = lp
+                .common
+                .lv
+                .bodies
+                .projectiles
+                .get(entity_key(lp, id).unwrap())
+                .unwrap();
+            assert_eq!(p.arrow.as_ref().unwrap().fire_ticks, 40);
+        });
     });
 }

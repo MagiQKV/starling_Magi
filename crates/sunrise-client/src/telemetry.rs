@@ -192,7 +192,7 @@ fn peak_ram_mb() -> u32 {
             .and_then(|t| {
                 t.lines()
                     .find(|l| l.starts_with("VmHWM:"))?
-                    .split_whitespace()
+                    .split_whitespace() // java-string: /proc status line, not vanilla text
                     .nth(1)?
                     .parse::<u64>()
                     .ok()
@@ -204,7 +204,7 @@ fn peak_ram_mb() -> u32 {
             .ok()
             .and_then(|o| {
                 String::from_utf8_lossy(&o.stdout)
-                    .trim()
+                    .trim() // java-string: ps output, not vanilla text
                     .parse::<u64>()
                     .ok()
             })
@@ -428,6 +428,7 @@ mod tests {
     fn slow_frames_are_put_down_to_their_step() {
         use crate::spans::Span;
         let span = |name, ms, depth| Span {
+            lap: false,
             name,
             ms,
             cpu_ms: Some(ms),

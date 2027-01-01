@@ -12,34 +12,38 @@ use winit::keyboard::KeyCode;
 #[ignore = "daily"]
 fn client_option_snapshots_follow_settings() {
     crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-        game.client.settings.fov = 90.0;
-        game.client.settings.render_distance = 12;
-        game.client.settings.gamma = 0.75;
-        game.client.settings.gui_scale = 3;
-        game.client.settings.show_subtitles = true;
-        game.client.settings.chat_visibility = 1;
-        game.client.settings.chat_delay = 1.5;
-        game.client.settings.master_volume = 0.25;
-        let host: &dyn mod_api::ClientHost = game;
-        let (graphics, gui, chat, audio) = (
-            host.graphics_options(),
-            host.gui_options(),
-            host.chat_options(),
-            host.audio_options(),
-        );
-        assert_eq!(graphics.fov, 90.0);
-        assert_eq!(graphics.render_distance, 12);
-        assert_eq!(graphics.brightness, 0.75);
-        assert_eq!(gui.gui_scale, 3);
-        assert!(gui.show_subtitles);
-        assert_eq!(chat.visibility, 1);
-        assert_eq!(chat.delay, 1.5);
-        assert_eq!(audio.master_volume, 0.25);
+        game.with_here(|game, lp| {
+            game.client.settings.fov = 90.0;
+            game.client.settings.render_distance = 12;
+            game.client.settings.gamma = 0.75;
+            game.client.settings.gui_scale = 3;
+            game.client.settings.show_subtitles = true;
+            game.client.settings.chat_visibility = 1;
+            game.client.settings.chat_delay = 1.5;
+            game.client.settings.master_volume = 0.25;
+            let host: &dyn mod_api::ClientHost =
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp };
+            let (graphics, gui, chat, audio) = (
+                host.graphics_options(),
+                host.gui_options(),
+                host.chat_options(),
+                host.audio_options(),
+            );
+            assert_eq!(graphics.fov, 90.0);
+            assert_eq!(graphics.render_distance, 12);
+            assert_eq!(graphics.brightness, 0.75);
+            assert_eq!(gui.gui_scale, 3);
+            assert!(gui.show_subtitles);
+            assert_eq!(chat.visibility, 1);
+            assert_eq!(chat.delay, 1.5);
+            assert_eq!(audio.master_volume, 0.25);
 
-        game.client.settings.fov = 70.0;
-        let host: &dyn mod_api::ClientHost = game;
-        assert_eq!(host.graphics_options().fov, 70.0);
-        assert_eq!(graphics.fov, 90.0, "an older snapshot stays unchanged");
+            game.client.settings.fov = 70.0;
+            let host: &dyn mod_api::ClientHost =
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp };
+            assert_eq!(host.graphics_options().fov, 70.0);
+            assert_eq!(graphics.fov, 90.0, "an older snapshot stays unchanged");
+        });
     });
 }
 
@@ -48,44 +52,48 @@ fn client_option_snapshots_follow_settings() {
 #[ignore = "daily"]
 fn client_input_options_follow_settings() {
     crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-        game.client.settings.sensitivity = 0.25;
-        game.client.settings.invert_x = true;
-        game.client.settings.invert_y = false;
-        game.client.settings.mouse_wheel_sensitivity = 0.75;
-        game.client.settings.discrete_scroll = true;
-        game.client.settings.toggle_crouch = false;
-        game.client.settings.toggle_sprint = true;
-        game.client.settings.auto_jump = false;
-        let host: &dyn mod_api::ClientHost = game;
-        let first = host.input_options();
-        assert_eq!(first.sensitivity, 0.25);
-        assert!(first.invert_x);
-        assert!(!first.invert_y);
-        assert_eq!(first.mouse_wheel_sensitivity, 0.75);
-        assert!(first.discrete_scroll);
-        assert!(!first.toggle_crouch);
-        assert!(first.toggle_sprint);
-        assert!(!first.auto_jump);
+        game.with_here(|game, lp| {
+            game.client.settings.sensitivity = 0.25;
+            game.client.settings.invert_x = true;
+            game.client.settings.invert_y = false;
+            game.client.settings.mouse_wheel_sensitivity = 0.75;
+            game.client.settings.discrete_scroll = true;
+            game.client.settings.toggle_crouch = false;
+            game.client.settings.toggle_sprint = true;
+            game.client.settings.auto_jump = false;
+            let host: &dyn mod_api::ClientHost =
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp };
+            let first = host.input_options();
+            assert_eq!(first.sensitivity, 0.25);
+            assert!(first.invert_x);
+            assert!(!first.invert_y);
+            assert_eq!(first.mouse_wheel_sensitivity, 0.75);
+            assert!(first.discrete_scroll);
+            assert!(!first.toggle_crouch);
+            assert!(first.toggle_sprint);
+            assert!(!first.auto_jump);
 
-        game.client.settings.sensitivity = 0.5;
-        game.client.settings.invert_x = false;
-        game.client.settings.invert_y = true;
-        game.client.settings.mouse_wheel_sensitivity = 1.5;
-        game.client.settings.discrete_scroll = false;
-        game.client.settings.toggle_crouch = true;
-        game.client.settings.toggle_sprint = false;
-        game.client.settings.auto_jump = true;
-        let host: &dyn mod_api::ClientHost = game;
-        let second = host.input_options();
-        assert_eq!(second.sensitivity, 0.5);
-        assert!(!second.invert_x);
-        assert!(second.invert_y);
-        assert_eq!(second.mouse_wheel_sensitivity, 1.5);
-        assert!(!second.discrete_scroll);
-        assert!(second.toggle_crouch);
-        assert!(!second.toggle_sprint);
-        assert!(second.auto_jump);
-        assert_eq!(first.sensitivity, 0.25);
+            game.client.settings.sensitivity = 0.5;
+            game.client.settings.invert_x = false;
+            game.client.settings.invert_y = true;
+            game.client.settings.mouse_wheel_sensitivity = 1.5;
+            game.client.settings.discrete_scroll = false;
+            game.client.settings.toggle_crouch = true;
+            game.client.settings.toggle_sprint = false;
+            game.client.settings.auto_jump = true;
+            let host: &dyn mod_api::ClientHost =
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp };
+            let second = host.input_options();
+            assert_eq!(second.sensitivity, 0.5);
+            assert!(!second.invert_x);
+            assert!(second.invert_y);
+            assert_eq!(second.mouse_wheel_sensitivity, 1.5);
+            assert!(!second.discrete_scroll);
+            assert!(second.toggle_crouch);
+            assert!(!second.toggle_sprint);
+            assert!(second.auto_jump);
+            assert_eq!(first.sensitivity, 0.25);
+        });
     });
 }
 
@@ -474,10 +482,9 @@ fn a_falling_block_keeps_its_model_offset() {
         size_answer: None,
         ground: Default::default(),
         fire_ticks: 0,
-        sync_velocity: false,
+        sync_delta: Default::default(),
         attachment_lifetime: Default::default(),
         rotation: [0.0, 0.0],
-        core: sunrise_sim::entity_core::EntityCore::new(0, at, Vec3::ZERO),
         state: BlockStateId(7),
         blocks_building: true,
         start_pos: BlockPos::new(3, 72, -2),
@@ -496,10 +503,10 @@ fn a_falling_block_keeps_its_model_offset() {
         assert_eq!(state, BlockStateId(7));
         ((x, z) == (3, -2)).then_some([0.125, 0.0, -0.0625])
     };
-    let origin = falling.model_origin(0.5, offset);
+    let origin = falling.model_origin(at, 0.5, offset);
     assert_eq!(origin, glam::DVec3::new(3.125, 70.625, -2.0625));
     // Blocks without a random offset are drawn centred on the entity.
-    let origin = falling.model_origin(1.0, |_, _, _| None);
+    let origin = falling.model_origin(at, 1.0, |_, _, _| None);
     assert_eq!(origin, glam::DVec3::new(3.0, 70.25, -2.0));
 }
 
@@ -1053,19 +1060,28 @@ pub(crate) mod wind_charge_burst_tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.block_ticks
-            .add_empty_chunk(ChunkPos::new(0, 0))
-            .unwrap();
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)));
-        game.creative = true;
-        assert!(game.run_command("forceload add 0 0"));
-        assert!(game.run_command("tick freeze"));
-        assert!(game.run_command("fill 0 198 0 15 199 15 stone"));
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            lp.common
+                .lv
+                .block_ticks
+                .add_empty_chunk(ChunkPos::new(0, 0))
+                .unwrap();
+            lp.common
+                .pl
+                .player
+                .set_live(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)));
+            lp.common.pl.creative = true;
+            assert!(game.run_command(lp, "forceload add 0 0"));
+            assert!(game.run_command(lp, "tick freeze"));
+            assert!(game.run_command(lp, "fill 0 198 0 15 199 15 stone"));
+        });
         test(&mut game);
     }
 
@@ -1091,27 +1107,35 @@ pub(crate) mod wind_charge_burst_tests {
     #[ignore = "daily"]
     fn a_nether_charge_bursts_above_the_nethers_top() {
         with_game(|game| {
-            game.world.shape = LevelShape::NETHER;
-            game.start_audio_capture();
-            let at = Vec3::new(2.5, 300.5, 2.5);
-            game.add_projectile(Projectile::new(
-                ProjectileKind::WindCharge,
-                at,
-                Some(Who::Player),
-            ));
-            game.server.ticked_entities_through = game.server.next_entity;
-            let id = game.entities.projectiles.last().unwrap().core.id;
-            game.tick_projectiles().unwrap();
-            let bursts: Vec<_> = std::mem::take(&mut game.server.pending_sounds)
-                .into_iter()
-                .filter(|s| s.event == "minecraft:entity.wind_charge.wind_burst")
-                .collect();
-            assert_eq!(bursts.len(), 1, "the charge bursts once");
-            assert_eq!(bursts[0].position, [at.x, at.y, at.z]);
-            assert!(
-                !game.entities.projectiles.iter().any(|p| p.core.id == id),
-                "the charge is spent"
-            );
+            game.with_turn(|game, lp| {
+                lp.common.lv.world.shape = LevelShape::NETHER;
+                game.start_audio_capture();
+                let at = Vec3::new(2.5, 300.5, 2.5);
+                let (charge, _) = game
+                    .add_projectile(
+                        lp,
+                        Projectile::new(ProjectileKind::WindCharge, at, Some(Who::Player)),
+                        Vec3::ZERO,
+                        sunrise_sim::save::Constructed::from_random(
+                            sunrise_core::random::EntityRandom::own(
+                                sunrise_core::random::LegacyRandom::new(0),
+                            ),
+                        ),
+                    )
+                    .unwrap();
+                game.server.ticked_entities_through = game.server.next_entity;
+                game.tick_projectiles(lp).unwrap();
+                let bursts: Vec<_> = std::mem::take(&mut game.server.pending_sounds)
+                    .into_iter()
+                    .filter(|s| s.event == "minecraft:entity.wind_charge.wind_burst")
+                    .collect();
+                assert_eq!(bursts.len(), 1, "the charge bursts once");
+                assert_eq!(bursts[0].position, [at.x, at.y, at.z]);
+                assert!(
+                    !lp.common.lv.bodies.projectiles.contains(charge),
+                    "the charge is spent"
+                );
+            });
         });
     }
 
@@ -1122,40 +1146,64 @@ pub(crate) mod wind_charge_burst_tests {
     #[ignore = "daily"]
     fn a_wind_charge_kill_of_a_mob_deals_the_wind_charge_damage_type() {
         with_game(|game| {
-            assert!(game.run_command(
-                "summon pig 2.5 200.5 2.5 {UUID:[I;116,0,0,97],NoAI:1b,NoGravity:1b,Health:1f}"
-            ));
-            let id = game.entities.mobs.last().expect("the pig").core.id;
-            let at = Vec3::new(2.5, 200.5, 2.5);
-            let mut p = Projectile::new(ProjectileKind::WindCharge, at, Some(Who::Player));
-            p.previous = at;
-            game.wind_charge_hit(
-                &p,
-                Hit::Entity {
-                    who: Who::Mob(id),
-                    at,
-                },
-            )
-            .unwrap();
-            let pig = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == id)
+            game.with_turn(|game, lp| {
+                assert!(game.run_command(
+                    lp,
+                    "summon pig 2.5 200.5 2.5 {UUID:[I;116,0,0,97],NoAI:1b,NoGravity:1b,Health:1f}"
+                ));
+                let pig_key = lp
+                    .common
+                    .lv
+                    .store
+                    .by_uuid(sunrise_sim::store::base::uuid_to_u128([116, 0, 0, 97]))
+                    .and_then(|occupant| occupant.entity_key())
+                    .expect("the pig");
+                let id = lp.common.lv.store.base(pig_key).unwrap().id.get();
+                let at = Vec3::new(2.5, 200.5, 2.5);
+                let mut p = Projectile::new(ProjectileKind::WindCharge, at, Some(Who::Player));
+                p.previous = at;
+                let (charge, _) = game
+                    .add_projectile(
+                        lp,
+                        p.clone(),
+                        Vec3::ZERO,
+                        sunrise_sim::save::Constructed::from_random(
+                            sunrise_core::random::EntityRandom::own(
+                                sunrise_core::random::LegacyRandom::new(0),
+                            ),
+                        ),
+                    )
+                    .unwrap();
+                game.wind_charge_hit(
+                    lp,
+                    charge,
+                    &p,
+                    Hit::Entity {
+                        who: Who::Mob(id),
+                        at,
+                    },
+                )
+                .unwrap();
+                let pig = sunrise_sim::mobs::mob_read(
+                    &lp.common.lv.bodies.mobs,
+                    &lp.common.lv.store,
+                    pig_key,
+                )
                 .expect("the pig");
-            assert!(!pig.alive(), "a point of damage kills 1 health");
-            let hit = pig.combat.entries.last().expect("the hit").source;
-            assert_eq!(
-                sunrise_sim::health::attack::source_damage_type(hit),
-                "minecraft:wind_charge"
-            );
-            let def = game
-                .health_resources
-                .damage
-                .id("minecraft:wind_charge")
-                .and_then(|id| game.health_resources.damage.definition(id))
-                .expect("the wind charge damage type");
-            assert_eq!(def.message_id, "mob", "death.attack.mob");
+                assert!(!pig.synced.alive(), "a point of damage kills 1 health");
+                let hit = pig.mob.combat.entries.last().expect("the hit").source;
+                assert_eq!(
+                    sunrise_sim::health::attack::source_damage_type(hit),
+                    "minecraft:wind_charge"
+                );
+                let def = game
+                    .health_resources
+                    .damage
+                    .id("minecraft:wind_charge")
+                    .and_then(|id| game.health_resources.damage.definition(id))
+                    .expect("the wind charge damage type");
+                assert_eq!(def.message_id, "mob", "death.attack.mob");
+            });
         });
     }
 }

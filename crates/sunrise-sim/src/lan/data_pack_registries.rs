@@ -218,7 +218,7 @@ type Registry = BTreeMap<(String, String), Option<(Definition, bool)>>;
 /// winning entry, including any prepared or lower-priority definition.
 #[derive(Default)]
 pub struct PackRegistryDefinitions {
-    entries: BTreeMap<&'static str, Registry>,
+    entries: BTreeMap<&'static str, Registry>, // LOOKUP
     /// Admitted prepared holders for registries whose pack winners are stored above.
     pub(super) prepared_ids: Vec<(&'static str, String)>,
 }
@@ -260,6 +260,7 @@ impl PackRegistryDefinitions {
         self.entries
             .iter()
             .flat_map(|(&registry, entries)| {
+                // ORDER-FREE: sorted keys
                 entries.iter().map(move |((namespace, path), entry)| {
                     (registry, format!("{namespace}:{path}"), entry.is_some())
                 })
@@ -277,7 +278,7 @@ impl PackRegistryDefinitions {
         resources: &Path,
         defaults: &ItemDefaults,
         overlay: &PackOverlay<'_>,
-        read_errors: &BTreeMap<String, String>,
+        read_errors: &BTreeMap<String, String>, // LOOKUP
         text_registries: &crate::command::Registries,
         sound_exists: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
@@ -298,7 +299,7 @@ impl PackRegistryDefinitions {
         resources: &Path,
         defaults: &ItemDefaults,
         overlay: &PackOverlay<'_>,
-        read_errors: &BTreeMap<String, String>,
+        read_errors: &BTreeMap<String, String>, // LOOKUP
         text_registries: &crate::command::Registries,
         sound_exists: impl Fn(&str) -> bool,
     ) -> (Self, Result<(), String>) {
@@ -345,14 +346,14 @@ impl PackRegistryDefinitions {
         resources: &Path,
         defaults: &ItemDefaults,
         overlay: &PackOverlay<'_>,
-        read_errors: &BTreeMap<String, String>,
+        read_errors: &BTreeMap<String, String>, // LOOKUP
         text_registries: &crate::command::Registries,
         sound_exists: impl Fn(&str) -> bool,
         staged: impl Fn(&str) -> bool,
         strict: bool,
     ) -> (Self, Result<(), String>) {
         let mut definitions = Self::default();
-        let mut errors = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut errors = BTreeMap::<_, BTreeMap<_, _>>::new(); // LOOKUP
         let mut decoder = Decoder {
             registries: text_registries,
             defaults,
@@ -364,6 +365,7 @@ impl PackRegistryDefinitions {
             let registry = table.key;
             let kind = registry.trim_start_matches("minecraft:");
             let entries = definitions.entries.entry(registry).or_default();
+            // ORDER-FREE: sorted keys
             for (key, error) in read_errors {
                 if let Some(id) = key.strip_prefix(kind).and_then(|id| id.strip_prefix('/')) {
                     if let Ok(id) = Identifier::parse(id) {
@@ -463,7 +465,7 @@ impl PackRegistryDefinitions {
                 // `RegistryValidator.nonEmpty()` for the variant registries.
                 if had_candidates
                     && is_variant_kind(kind)
-                    && entries.values().all(Option::is_none)
+                    && entries.values().all(Option::is_none) // ORDER-FREE: all() is order-free
                     && !errors.contains_key(registry)
                 {
                     errors.entry(registry).or_default().insert(
@@ -538,7 +540,7 @@ impl PackRegistryDefinitions {
         }
         // Validate `minecraft:enchantment_provider` holder and tag references against
         // the admitted `minecraft:enchantment` registry (RegistryDataLoader freeze).
-        let held_enchantments: BTreeSet<String> = definitions
+        let held_enchantments: BTreeSet<String> = definitions // LOOKUP
             .entries
             .get("minecraft:enchantment")
             .into_iter()
@@ -610,7 +612,7 @@ impl PackRegistryDefinitions {
             let mut prepared = synchronized_entries(&root, resources, "minecraft:dialog");
             prepared.retain(|(key, ..)| !dialogs.is_some_and(|d| d.contains_key(key)));
             condition_filter::filter(&mut prepared, false, overlay.conditions, "dialog");
-            let held: BTreeSet<String> = dialogs
+            let held: BTreeSet<String> = dialogs // LOOKUP
                 .into_iter()
                 .flatten()
                 .filter(|(_, entry)| entry.is_some())
@@ -622,7 +624,7 @@ impl PackRegistryDefinitions {
                 )
                 .collect();
             let (tags, mut unbound) = bind_dialog_tags(&root, overlay, |id| held.contains(id));
-            let mut unbound_tags = BTreeSet::new();
+            let mut unbound_tags = BTreeSet::new(); // LOOKUP
             for reference in dialog_references {
                 match reference {
                     Reference::Id(id) if !held.contains(&id) => unbound.insert(id),
@@ -630,6 +632,7 @@ impl PackRegistryDefinitions {
                     _ => false,
                 };
             }
+            // ORDER-FREE: literal array; BTreeSet sorted
             for (what, names) in [("values", unbound), ("tags", unbound_tags)] {
                 if !names.is_empty() {
                     errors.entry("minecraft:dialog").or_default().insert(
@@ -639,6 +642,25 @@ impl PackRegistryDefinitions {
                 }
             }
         }
+        // The registry freeze refuses a required instrument tag value it lacks, used or not.
+        if staged("minecraft:instrument") {
+            let held: BTreeSet<String> = definitions // LOOKUP
+                .entries
+                .get("minecraft:instrument")
+                .into_iter()
+                .flatten()
+                .filter(|(_, entry)| entry.is_some())
+                .map(|((namespace, path), _)| format!("{namespace}:{path}"))
+                .collect();
+            let (_, unbound) =
+                bind_writable_tags(&root, overlay, "instrument", |id| held.contains(id));
+            if !unbound.is_empty() {
+                errors.entry("minecraft:instrument").or_default().insert(
+                    "(unbound values)".into(),
+                    format!("unbound values in registry: {unbound:?}"),
+                );
+            }
+        }
         // WorldClock.CODEC holder binding and Timeline.validateRegistry, for kinds that need clocks.
         let needs_clocks = staged("minecraft:world_clock")
             || staged("minecraft:timeline")
@@ -646,6 +668,7 @@ impl PackRegistryDefinitions {
                 .holder_references
                 .iter()
                 .any(|reference| reference.target_registry == "minecraft:world_clock");
+        // LOOKUP
         let held_clocks: BTreeSet<String> = if needs_clocks {
             let clocks = definitions.entries.get("minecraft:world_clock");
             let mut prepared_clocks =
@@ -674,6 +697,7 @@ impl PackRegistryDefinitions {
         if let Some(entries) = definitions.entries.get_mut("minecraft:timeline") {
             let mut rejected = Vec::new();
             let mut valid_timelines: Vec<(String, (String, String), Arc<Timeline>)> = Vec::new();
+            // ORDER-FREE: sorted keys
             for (key, entry) in entries.iter() {
                 let Some((Definition::Timeline(timeline, _), _)) = entry.as_ref() else {
                     continue;
@@ -745,8 +769,10 @@ impl PackRegistryDefinitions {
             return (definitions, Ok(()));
         }
         let mut report = String::from("failed to load world registry definitions:");
+        // ORDER-FREE: sorted keys
         for (registry, entries) in errors {
             report.push_str(&format!("\n{registry}:"));
+            // ORDER-FREE: sorted keys
             for (id, error) in entries {
                 report.push_str(&format!("\n  {id}: {error}"));
             }
@@ -760,7 +786,7 @@ impl PackRegistryDefinitions {
         entries: &mut Vec<((String, String), Value, bool)>,
     ) {
         if let Some(pack) = self.entries.get(registry) {
-            entries.retain(|(key, _, _)| !pack.contains_key(key));
+            entries.retain(|(key, _, _)| !pack.contains_key(key)); // ORDER-FREE: Vec retain keeps order
         }
     }
 
@@ -969,6 +995,7 @@ impl PackRegistryDefinitions {
     pub fn variant_tables(&self) -> crate::mobs::variants::VariantTables {
         use crate::mobs::variants::{VariantTable, VariantTables};
         fn collect<T: Clone>(
+            // LOOKUP
             entries: &BTreeMap<
                 &'static str,
                 BTreeMap<(String, String), Option<(Definition, bool)>>,
@@ -1126,8 +1153,18 @@ pub(super) fn bind_dialog_tags(
     overlay: &PackOverlay<'_>,
     held: impl Fn(&str) -> bool,
 ) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
-    let mut unbound = BTreeSet::new();
-    let bound = bind_registry_tags(root, overlay, "dialog", |id, required| {
+    bind_writable_tags(root, overlay, "dialog", held)
+}
+
+/// One registry's tags through that writable lookup, with the required values it doesn't hold.
+fn bind_writable_tags(
+    root: &Path,
+    overlay: &PackOverlay<'_>,
+    kind: &str,
+    held: impl Fn(&str) -> bool,
+) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
+    let mut unbound = BTreeSet::new(); // LOOKUP
+    let bound = bind_registry_tags(root, overlay, kind, |id, required| {
         if held(id) {
             Some(id.to_owned())
         } else {
@@ -1153,7 +1190,8 @@ pub(super) fn bind_registry_tags<T: Clone + Ord>(
     // ResourceManager lists whole stacks in Identifier file order (path
     // first, namespace second). Pack versions then apply low to high.
     let prepared = sunrise_world::json_folder::read(&root.join("tags").join(kind)).ok();
-    let mut files = BTreeMap::<_, Vec<&[u8]>>::new();
+    let mut files = BTreeMap::<_, Vec<&[u8]>>::new(); // LOOKUP
+    // ORDER-FREE: folder.files is a Vec
     for file in prepared.iter().flat_map(|folder| &folder.files) {
         if let Ok(bytes) = file.bytes() {
             files
@@ -1172,6 +1210,7 @@ pub(super) fn bind_registry_tags<T: Clone + Ord>(
     // Built-in c: convention tags sit below every pack layer, as in tag_layers::load (#6208).
     let mut definitions =
         TagDefinitions::with_conventions(kind).expect("built-in convention tags decode");
+    // ORDER-FREE: sorted keys
     for ((path, namespace), stack) in files {
         let id = format!("{namespace}:{}", path.strip_suffix(".json").unwrap());
         for bytes in stack {
@@ -2325,12 +2364,6 @@ mod tests {
         "body/component/invalid_key_chars",
         "body/component/not_transient_only",
         "body/component/bad_nested_text",
-        "text_show_item/unknown_key",
-        "text_show_item/wrong_type",
-        "text_show_item/removal_number",
-        "text_show_item/duplicate_after_namespace",
-        "text_show_item/in_button_label",
-        "text_show_item/in_body",
     ];
 
     const DIALOG_FIXTURE: &str =
@@ -3107,6 +3140,32 @@ mod tests {
                 "push_sound_impulse_threshold": 0.2, "push_sound_cooldown": 0.5
             }
         })
+    }
+
+    #[test]
+    fn an_unused_instrument_tags_missing_required_value_refuses_the_open() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("items.json"), "{}").unwrap();
+        let defaults = sunrise_world::item_defaults::read(root.path()).unwrap();
+        let open = |json: &[u8]| {
+            let files = [(
+                "tags/minecraft:instrument/unused".to_owned(),
+                vec![json.to_vec()],
+            )];
+            PackRegistryDefinitions::load(
+                root.path(),
+                &defaults,
+                &PackOverlay::new(&files),
+                &BTreeMap::new(),
+                &Default::default(),
+                |_| true,
+            )
+        };
+        let error = open(br#"{"values":["demo:missing"]}"#).err().unwrap();
+        assert!(error.contains("demo:missing"), "{error}");
+        open(br#"{"values":[{"id":"demo:missing","required":false}]}"#)
+            .map(drop)
+            .unwrap();
     }
 
     #[test]

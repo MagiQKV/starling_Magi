@@ -6,7 +6,7 @@ use sunrise_gameplay_common::game::Dim;
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
     /// The client's table of the server's levels on entering `entered`: a level past vanilla's
-    /// three that the process does not know yet is added, so that [`Dim::from_id`] finds it, and
+    /// three that the process does not know yet is added, so that [`Dim::try_from_id`] finds it, and
     /// the level left is dropped when the server opened it after Login (a runtime level), so that a
     /// long session through many of them keeps none. A viewed world of such a level needs no
     /// entry: it keeps its own name. Only a level this connection added leaves the table: in single

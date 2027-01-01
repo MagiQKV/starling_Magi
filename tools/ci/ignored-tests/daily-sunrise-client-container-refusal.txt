@@ -1,0 +1,27 @@
+# #8282: a mod refuses an item going into an item frame, a composter or a dropper target, and a listener that changes the world is found again (prepared resources)
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_composter_takes_a_hoppers_item_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_composter_takes_a_players_item_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_dropper_does_not_ask_about_a_move_into_a_full_container lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_dropper_fills_a_container_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_hit_breaks_an_empty_frame_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_hit_takes_the_item_out_of_a_frame_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_a_dropper_filling_a_container lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_a_hit_breaking_an_empty_frame lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_a_hit_taking_the_item_out_of_a_frame lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_a_hoppers_item_going_into_a_composter lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_a_players_item_going_into_a_composter lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_an_item_going_into_a_frame lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::a_mod_can_refuse_turning_a_frame lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::an_item_frame_takes_the_item_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::an_item_frame_turns_when_no_mod_refuses lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_composter_the_listener_broke_during_a_hoppers_move_keeps_the_item_in_the_hopper lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_composter_the_listener_broke_during_a_player_use_composts_nothing lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_dropper_slot_changed_by_a_listener_is_not_composted_or_overwritten lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_frame_the_listener_filled_during_a_put_keeps_its_item lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_frame_the_listener_fixed_during_a_hit_keeps_its_item lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_frame_the_listener_fixed_during_a_put_takes_nothing lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_frame_the_listener_removed_during_a_hit_drops_nothing lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_frame_the_listener_removed_during_a_put_takes_nothing lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_frame_the_listener_removed_during_a_turn_is_not_turned lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_refusal_after_the_dropper_slot_changed_leaves_the_new_item_alone lib daily resources
+sunrise-client cut_layout::game::server_side::container_refusal_tests::listener_changes::a_refusal_after_the_hopper_slot_changed_leaves_the_new_item_alone lib daily resources

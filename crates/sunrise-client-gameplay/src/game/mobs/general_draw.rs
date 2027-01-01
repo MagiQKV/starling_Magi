@@ -1,22 +1,23 @@
-//! A mod's general entity rows on the window (#792, stage 5): each row the server shows
-//! (`game/network/remote/general.rs`), drawn by the renderer a mod registered for its type
-//! (`register_entity_renderers`), with the row's shared, frozen synced attachments. A general
-//! type has no look of its own: without a renderer, when its renderer returns an `Err` for
-//! that draw, or when its renderer has been disabled for the session after a panic, its rows
-//! draw nothing.
+//! A mod's general entity rows on the window, drawn by the renderer registered for their type.
 use super::entity_culling;
 use super::native_entity_renderers::EntityRendererTable;
-use crate::game::client_side::remote_client::general::RemoteGeneral;
 use glam::DVec3;
 use std::{sync::Arc, time::Instant};
 use sunrise_client::mesher::Vertex;
+use sunrise_sim::store::key::EntityKey;
 
-/// `EntityRenderState` for a general row: its identity, age and pose at the frame's `partial`
-/// tick, interpolated from the tick before as `Entity.getYRot(partial)` does, with no family's
-/// fields. The frame clones only the attachment generation's Arc; it never consults the live holder.
+/// A row's look as a frame draws it: age, yaw and pitch now and at the last tick, attachments.
+struct RowRender {
+    age: f32,
+    rotation: [f32; 2],
+    previous_rotation: [f32; 2],
+    attachments: mod_api::EntityRenderAttachments,
+}
+
+/// `EntityRenderState` for a general row at the frame's `partial` tick, interpolated as `Entity.getYRot(partial)`.
 fn render_state(
     id: u32,
-    row: &RemoteGeneral,
+    look: &RowRender,
     partial: f32,
     at: DVec3,
     camera: DVec3,
@@ -27,9 +28,9 @@ fn render_state(
     mod_api::__private::built::EntityRenderState {
         id,
         partial,
-        age: row.age as f32 + partial,
-        yaw: lerp(row.previous_rotation[0], row.rotation[0]),
-        pitch: lerp(row.previous_rotation[1], row.rotation[1]),
+        age: look.age + partial,
+        yaw: lerp(look.previous_rotation[0], look.rotation[0]),
+        pitch: lerp(look.previous_rotation[1], look.rotation[1]),
         position: at.to_array(),
         size: [width as f32, height as f32],
         eye_height: (height * 0.85) as f32,
@@ -39,14 +40,13 @@ fn render_state(
         orb_value: None,
         painting: None,
         item_frame: None,
-        attachments: Some(row.render_attachments.clone()),
+        attachments: Some(look.attachments.clone()),
         equipment: None,
     }
     .into()
 }
 
-pub(in crate::game) struct GeneralDrawFrame<'a> {
-    rows: &'a indexmap::map::Slice<i32, RemoteGeneral>,
+pub(in crate::game) struct GeneralDrawFrame {
     renderers: Arc<EntityRendererTable>,
     camera: DVec3,
     alpha: f64,
@@ -59,13 +59,8 @@ impl crate::game::ClientGame<'_> {
         &self,
         camera: DVec3,
         alpha: f64,
-    ) -> Option<GeneralDrawFrame<'_>> {
-        let rows = self.client.remote.as_ref()?.general.rows.as_slice();
-        if rows.is_empty() {
-            return None;
-        }
+    ) -> Option<GeneralDrawFrame> {
         Some(GeneralDrawFrame {
-            rows,
             renderers: super::native_entity_renderers::general_renderers()?,
             camera,
             alpha,
@@ -76,37 +71,57 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game::client_side) fn general_run_geometry(
         &self,
-        frame: &GeneralDrawFrame<'_>,
-        range: std::ops::Range<usize>,
+        lp: &mut crate::game::ClientTurn,
+        frame: &GeneralDrawFrame,
+        run: &[EntityKey],
         out: &mut Vec<Vertex>,
     ) {
-        for (&id, row) in frame.rows[range].iter() {
-            if self.hides_as_camera(id as u32) {
+        for &key in run {
+            let Some(id) = self.client.replicas.wire_of_key(key) else {
+                continue;
+            };
+            if self.hides_as_camera(lp, id.get()) {
                 continue;
             }
-            self.general_entity_geometry(frame, id as u32, row, out);
+            self.general_entity_geometry(lp, frame, key, id.get(), out);
         }
     }
 
-    /// Extracts and submits one shown row from the client's immutable frame state, lit at its
-    /// interpolated eye (`EntityRenderer.getPackedLightCoords`, at 0.85 of declared height).
+    /// Submits one shown row, lit at its interpolated eye (`EntityRenderer.getPackedLightCoords`).
     fn general_entity_geometry(
         &self,
-        frame: &GeneralDrawFrame<'_>,
+        lp: &mut crate::game::ClientTurn,
+        frame: &GeneralDrawFrame,
+        key: EntityKey,
         id: u32,
-        row: &RemoteGeneral,
         out: &mut Vec<Vertex>,
     ) {
-        let Some(resolved) = frame.renderers.general(row.type_slot) else {
+        let Some(remote_row) = self
+            .client
+            .remote
+            .as_ref()
+            .and_then(|r| r.general.rows.get(&(id as i32)))
+        else {
+            return;
+        };
+        let Some(pose) = self.client.replicas.live_pose(key) else {
+            return;
+        };
+        let view = self.client.replica_store.view();
+        let (Some(base), Some(bounds)) = (view.base(key), view.bounds(key)) else {
+            return;
+        };
+        let type_slot = remote_row.type_slot;
+        let Some(resolved) = frame.renderers.general(type_slot) else {
             return;
         };
         if !resolved.is_enabled() {
             return;
         }
-        let position = DVec3::from_array(row.position);
-        let previous = DVec3::from_array(row.previous);
+        let attachments = remote_row.render_attachments.clone();
+        let position = DVec3::from_array(base.position().components());
+        let previous = DVec3::from_array(pose.old_pos.components());
         let at = previous + (position - previous) * frame.alpha;
-        let bounds = row.bounds();
         let range =
             entity_culling::default_range(entity_culling::at(bounds.size()), frame.view_scale);
         let offset = at - position;
@@ -120,7 +135,7 @@ impl crate::game::ClientGame<'_> {
             return;
         }
         let section_block = position.floor().as_ivec3().to_array();
-        if self.common.world.shape.contains_y(section_block[1])
+        if lp.common.lv.world.shape.contains_y(section_block[1])
             && !self.client.renderer.0.as_ref().is_some_and(|renderer| {
                 renderer.entity_section_visible(
                     section_block,
@@ -133,20 +148,27 @@ impl crate::game::ClientGame<'_> {
         }
         let block = at.floor().as_ivec3().to_array();
         let catalog = sunrise_gameplay_common::game::general::general_type_catalog();
-        let dimensions = catalog.dimensions(row.type_slot);
+        let dimensions = catalog.dimensions(type_slot);
         let (_, height) = dimensions;
-        let entity = render_state(id, row, frame.alpha as f32, at, frame.camera, dimensions);
+        let look = RowRender {
+            age: pose.tick_count as f32,
+            rotation: [base.yaw, base.pitch],
+            previous_rotation: [pose.old_yaw, pose.old_pitch],
+            attachments,
+        };
+        let entity = render_state(id, &look, frame.alpha as f32, at, frame.camera, dimensions);
         let eye = (at.y + height * 0.85).floor() as i32;
-        let light = self.common.world.light(block[0], eye, block[2]);
+        let light = lp.common.lv.world.light(block[0], eye, block[2]);
         let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
-        let key = catalog.key(row.type_slot);
+        let name = catalog.key(type_slot);
         let start = out.len();
-        self.mark_entity(start, key);
+        self.mark_entity(start, name);
         self.mark_motion(start, 0);
         self.mod_entity_renderer_geometry(
+            lp,
             resolved,
             &entity,
-            key,
+            name,
             at - frame.camera,
             Some(at),
             block,
@@ -160,24 +182,20 @@ impl crate::game::ClientGame<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::render_state;
+    use super::{RowRender, render_state};
 
-    /// The frame between two ticks: a quarter of the way, in age, yaw and pitch alike, with no
-    /// family's fields.
+    /// A quarter of the way between two ticks, in age, yaw and pitch alike.
     #[test]
     fn a_rows_state_is_interpolated_to_the_frame() {
-        let mut row = super::RemoteGeneral::new(
-            0,
-            1,
-            [0.0; 3],
-            [90.0, 20.0],
-            mod_api::EntityRenderAttachments::default(),
-        );
-        row.previous_rotation = [0.0, -20.0];
-        row.age = 40;
+        let look = RowRender {
+            age: 40.0,
+            rotation: [90.0, 20.0],
+            previous_rotation: [0.0, -20.0],
+            attachments: mod_api::EntityRenderAttachments::default(),
+        };
         let state = render_state(
             9,
-            &row,
+            &look,
             0.25,
             glam::DVec3::new(1.0, 2.0, 3.0),
             glam::DVec3::new(4.0, 6.0, 3.0),

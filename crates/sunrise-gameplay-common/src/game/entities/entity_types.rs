@@ -1,30 +1,23 @@
-//! `Entity`: what every kind in the game's entity lists answers to, so a system
-//! can treat them alike and only write down where vanilla's kinds differ.
-//!
-//! Default methods follow vanilla's `Entity`; a kind overrides one only where
-//! its vanilla class does. [`EntityHandle`] names one entity by list and index,
-//! so a system can walk handles and reach each entity after other borrows of
-//! `Game` end. The walk allocates nothing and dispatch is static: hot paths pay
-//! no vtable. A new kind is one line in `entity_lists!` and one `impl Entity`.
+//! Static `Entity` trait for stored bodies in `LevelBodies` keyed by `EntityKey`.
 
 use crate::game::{
     FallingBlock, boats_common::Boat, commands_common::Target, fireworks::Rocket,
-    minecarts::Minecart, tnt_common::PrimedTnt,
+    minecarts::Minecart, resident_state::LevelBodies, tnt_common::PrimedTnt,
 };
-use crate::game::{boats_common, dragon_common, tnt_common};
 use std::borrow::Cow;
 use sunrise_core::geometry::{Aabb, Direction, Vec3};
 use sunrise_core::position::BlockPos;
 use sunrise_level::collisions::{PowderSnowSubject, SceneCollisions};
 use sunrise_sim::entities::{ArmorStand, ExperienceOrb, ItemEntity};
 use sunrise_sim::entity_rules::EntityRules;
-use sunrise_sim::join_seq::{JoinSeq, Joined as _};
-use sunrise_sim::mobs::{Mob, Species};
-use sunrise_sim::projectiles::{Projectile, ProjectileKind};
+use sunrise_sim::mobs::{Mob, MobEntityMut, Species};
+use sunrise_sim::projectiles::Projectile;
+use sunrise_sim::store::base::EntityBase;
+use sunrise_sim::store::entity_store::SyncBits;
 use sunrise_sim::thrown_trident::ThrownTrident;
 use sunrise_world::{
     block_collision_scan::CollisionScanError, collision_context::CollisionContext,
-    ground_support::GroundState, level::data::PushReaction, move_gate::MoveGate, piston_push,
+    ground_support::GroundState, level::data::PushReaction, piston_push,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,31 +48,19 @@ pub struct Blast {
 pub(in crate::game) const THROWN_TRIDENT_DIMENSIONS: [f32; 3] = [0.5, 0.5, 0.13];
 
 pub trait Entity: EntityRules {
-    /// `Entity.getId`.
-    fn id(&self) -> u32;
-    fn position(&self) -> Vec3;
-    fn position_mut(&mut self) -> &mut Vec3;
-    /// Where it stood when the last tick began (`Entity.lastKnownPosition`'s
-    /// reading): `position - previous_position` is `computeSpeed`.
-    fn previous_position(&self) -> Vec3;
-    /// `Entity.getDeltaMovement`.
-    fn velocity(&self) -> Vec3;
-    fn velocity_mut(&mut self) -> &mut Vec3;
-    /// The server's accumulated `Entity.fallDistance`. A kind that does not track it has zero.
-    fn fall_distance(&self) -> f64 {
-        self.body_fall_distance()
+    /// Its box with its feet at `pos`.
+    fn bounds_at(&self, pos: Vec3) -> Aabb;
+    /// Its box where `base` stands.
+    fn bounds(&self, base: &EntityBase) -> Aabb {
+        self.bounds_at(base.position())
     }
+    /// `Entity.xo`, `yo`, `zo`: where it stood when its tick began.
+    fn previous_position(&self) -> Vec3;
+    /// `Entity.yRotO` and `xRotO`: the yaw and pitch when its tick began; a kind with none of its own answers `base`'s.
+    fn previous_rotation(&self, base: &EntityBase) -> [f32; 2];
     /// `Entity.resetFallDistance`: how far it has fallen is forgotten, so its next landing
     /// hurts it as a step does. Required, so a new kind states whether it keeps a fall distance.
     fn reset_fall_distance(&mut self);
-    /// `Entity.getYRot` and `getXRot`: yaw, pitch.
-    fn rotation(&self) -> [f32; 2];
-    /// `Entity.yRotO` and `xRotO`: the previous tick's yaw and pitch.
-    fn previous_rotation(&self) -> [f32; 2];
-    /// The rotation part of `Entity.teleportSetPosition`: `setYRot`, `setXRot`
-    /// (clamped to -90..90), then `setOldRot`.
-    fn set_rotation(&mut self, rotation: [f32; 2]);
-    fn bounds(&self) -> Aabb;
     /// `Entity.getDimensions(getPose())` before `entity_size`, for a kind the server asks for
     /// at its size passes (`modding/entity_sizes.rs`), its pose standing; None for one asked
     /// another way (a mob, by `native_mob_sizes`) or not at all.
@@ -94,27 +75,28 @@ pub trait Entity: EntityRules {
     fn set_size_answer(&mut self, _answer: sunrise_sim::pose::SizeAnswer) {}
     /// What a selector finds this entity as (`@e`), or `None` for one it cannot
     /// name yet. Required, so a new kind states which.
-    fn selector_target(&self) -> Option<Target>;
+    fn selector_target(&self, base: &EntityBase) -> Option<Target>;
     /// The entity type id a native mod's join hook names (`minecraft:oak_boat`).
     fn native_type(&self) -> Cow<'_, str>;
-    fn on_ground(&self) -> bool {
-        self.ground_state().is_some_and(|g| g.on_ground)
+    fn on_ground(&self, base: &EntityBase) -> bool {
+        self.ground_state(base).is_some_and(|g| g.on_ground)
     }
     fn body_fall_distance(&self) -> f64 {
         0.0
     }
-    fn ground_state(&self) -> Option<&GroundState> {
+    /// Its retained ground and support, read where the kind keeps each part (a mob's flag is on `base`).
+    fn ground_state(&self, _base: &EntityBase) -> Option<GroundState> {
         None
     }
-    fn ground_state_mut(&mut self) -> Option<&mut GroundState> {
-        None
-    }
+    /// Keep `ground` where [`Self::ground_state`] reads it; kinds that keep none ignore it.
+    fn set_ground_state(&mut self, _base: &mut EntityBase, _ground: GroundState) {}
     fn support_collision(
         &self,
+        base: &EntityBase,
         _tags: &sunrise_items::items::EntityTypeTags,
     ) -> (CollisionContext<'_>, Option<PowderSnowSubject<'_>>) {
         (
-            sunrise_sim::motion::BodyMotion::entity_context(self.id(), self.position()),
+            sunrise_sim::motion::BodyMotion::entity_context(base.id.get(), base.position()),
             Some(PowderSnowSubject {
                 fall_distance: self.body_fall_distance(),
                 ..Default::default()
@@ -122,19 +104,21 @@ pub trait Entity: EntityRules {
         )
     }
     /// Update the live owner's retained support. None is `Entity.setOnGround`'s null movement.
+    #[allow(clippy::too_many_arguments)]
     fn update_retained_ground(
         &mut self,
+        base: &mut EntityBase,
         world: &sunrise_level::world::World,
         binding: &sunrise_world::block_collision::BlockCollisionRegistry<'_>,
         tags: &sunrise_items::items::EntityTypeTags,
         on_ground: bool,
         movement: Option<Vec3>,
     ) -> Result<bool, CollisionScanError<std::io::Error>> {
-        let Some(mut ground) = self.ground_state().copied() else {
+        let Some(mut ground) = self.ground_state(base) else {
             return Ok(false);
         };
         ground.on_ground = on_ground;
-        let (context, subject) = self.support_collision(tags);
+        let (context, subject) = self.support_collision(base, tags);
         let mut scene = SceneCollisions {
             world,
             binding,
@@ -142,17 +126,14 @@ pub trait Entity: EntityRules {
         };
         let scan = scene.update_ground_support(
             &mut ground,
-            self.position(),
-            self.bounds(),
+            base.position(),
+            self.bounds(base),
             movement,
             context,
         );
-        if let Some(owner) = self.ground_state_mut() {
-            // Entity.setOnGround writes the flag before checking support.
-            *owner = ground;
-            return scan.map(|()| true);
-        }
-        Ok(false)
+        // Entity.setOnGround writes the flag before checking support.
+        self.set_ground_state(base, ground);
+        scan.map(|()| true)
     }
     /// `Entity.maxUpStep`.
     fn get_step_height(&self) -> f32 {
@@ -162,8 +143,8 @@ pub trait Entity: EntityRules {
         true
     }
     /// `Entity.isRemoved`.
-    fn is_removed(&self) -> bool {
-        false
+    fn is_removed(&self, base: &EntityBase) -> bool {
+        base.is_removed()
     }
     /// `Entity.isPickable`: true for kinds a projectile or ray pick can strike.
     fn is_pickable(&self) -> bool {
@@ -183,8 +164,8 @@ pub trait Entity: EntityRules {
     }
     /// Whether it presses plates and tripwires: `getEntitiesOfClass` skips
     /// removed entities, and the block's predicate skips the ones above.
-    fn triggers_blocks(&self) -> bool {
-        !self.is_removed() && !self.is_ignoring_block_triggers()
+    fn triggers_blocks(&self, base: &EntityBase) -> bool {
+        !self.is_removed(base) && !self.is_ignoring_block_triggers()
     }
     /// Whether `tick_blocks` sends the blocks in its box to `entityInside`
     /// (`applyEffectsFromBlocks`). A kind that function sweeps another way, or
@@ -197,13 +178,13 @@ pub trait Entity: EntityRules {
         ThunderHit::Untouched
     }
     /// The box a lightning strike tests against.
-    fn thunder_bounds(&self) -> Aabb {
-        self.bounds()
+    fn thunder_bounds(&self, base: &EntityBase) -> Aabb {
+        self.bounds(base)
     }
     /// `Entity.ignoreExplosion`: the blast neither hurts nor pushes it. Also
     /// answers for what `getEntities(source, box)` never lists: the exploding
     /// mob, and the dead.
-    fn ignores_explosion(&self, _blast: &Blast) -> bool {
+    fn ignores_explosion(&self, _base: &EntityBase, _blast: &Blast) -> bool {
         false
     }
     /// Whether a burst of wind moves it: what `Entity.push` moves, unless the
@@ -217,13 +198,13 @@ pub trait Entity: EntityRules {
         true
     }
     /// The box the blast casts its rays at: `getSeenPercent`.
-    fn explosion_box(&self) -> Aabb {
-        self.bounds()
+    fn explosion_box(&self, base: &EntityBase) -> Aabb {
+        self.bounds(base)
     }
     /// How far above its feet `pushFromExplosion` aims: `getEyeHeight`, which
     /// defaults to 0.85 of the box.
-    fn explosion_eye_height(&self) -> f64 {
-        let b = self.explosion_box();
+    fn explosion_eye_height(&self, base: &EntityBase) -> f64 {
+        let b = self.explosion_box(base);
         f64::from((b.max_position().y - b.min_position().y) as f32 * 0.85f32)
     }
     /// Whether this kind can still be waiting for its tick when a projectile
@@ -236,26 +217,26 @@ pub trait Entity: EntityRules {
     fn waits_for_spawn_packet(&self) -> bool {
         false
     }
-    /// `Entity.push` with the explosion's knockback.
-    fn push_from_explosion(&mut self, push: Vec3) {
-        let v = self.velocity_mut();
-        *v = Vec3::new(v.x + push.x, v.y + push.y, v.z + push.z);
+    /// `Entity.push` with the explosion's knockback, onto its `velocity`.
+    fn push_from_explosion(&mut self, velocity: &mut Vec3, push: Vec3) {
+        *velocity = velocity.add_vector(push);
     }
     /// `Entity.isSupportedBy`.
-    fn is_supported_by(&self, pos: BlockPos) -> bool {
-        self.ground_state()
+    fn is_supported_by(&self, base: &EntityBase, pos: BlockPos) -> bool {
+        self.ground_state(base)
             .is_some_and(|g| g.supporting_block == Some(pos))
     }
     /// `Entity.getEyeY`, where `updateFluidHeightAndDoFluidPushing` reads the
     /// eye's fluid; the top of the box unless a kind sets it.
-    fn fluid_eye_y(&self) -> f64 {
-        self.bounds().max_position().y
+    fn fluid_eye_y(&self, base: &EntityBase) -> f64 {
+        self.bounds(base).max_position().y
     }
     /// `Entity.updateFluidHeightAndDoFluidPushing`: its water and lava heights
     /// (`(0, 0)` for a kind that is not pushed by fluid), and the current of
     /// each fluid added to its velocity. One body for every kind.
     fn push_by_fluid(
         &mut self,
+        base: &mut EntityBase,
         world: &sunrise_level::world::World,
         fluids: &sunrise_sim::motion::FluidResources,
         context: &sunrise_world::native_load_context::LoopContext,
@@ -263,12 +244,12 @@ pub trait Entity: EntityRules {
         if !self.is_pushed_by_fluid() {
             return (0.0, 0.0);
         }
-        let (bounds, at, eye) = (self.bounds(), self.position(), self.fluid_eye_y());
+        let (bounds, at, eye) = (self.bounds(base), base.position(), self.fluid_eye_y(base));
         let (water, lava, _) = sunrise_sim::entities::update_entity_fluids(
             bounds,
             at,
             eye,
-            self.velocity_mut(),
+            &mut base.velocity,
             world,
             fluids,
             context,
@@ -279,31 +260,33 @@ pub trait Entity: EntityRules {
     /// column lifts or drags every kind alike.
     fn push_by_bubble_column(
         &mut self,
+        base: &mut EntityBase,
         world: &sunrise_level::world::World,
         registry: &sunrise_world::registry::BlockRegistry,
         facts: &sunrise_items::blocks::BlockFacts,
         collision: &sunrise_world::block_collision::BlockCollisionRegistry<'_>,
     ) -> bool {
-        self.push_by_bubble_column_over(world, registry, facts, collision, |_| {})
+        self.push_by_bubble_column_over(base, world, registry, facts, collision, |_| {})
     }
     /// [`Entity::push_by_bubble_column`], telling `surface` the position of
     /// each column block it lies in (for the bubbles at the top).
     fn push_by_bubble_column_over(
         &mut self,
+        base: &mut EntityBase,
         world: &sunrise_level::world::World,
         registry: &sunrise_world::registry::BlockRegistry,
         facts: &sunrise_items::blocks::BlockFacts,
         collision: &sunrise_world::block_collision::BlockCollisionRegistry<'_>,
         surface: impl FnMut(BlockPos),
     ) -> bool {
-        let bounds = self.bounds();
+        let bounds = self.bounds(base);
         sunrise_sim::motion::bubble_column_push_over(
             world,
             registry,
             facts,
             collision,
             bounds,
-            self.velocity_mut(),
+            &mut base.velocity,
             surface,
         )
     }
@@ -316,37 +299,25 @@ pub trait Entity: EntityRules {
     fn is_vehicle(&self) -> bool {
         false
     }
-    /// `Entity.noPhysics` between ticks: its moves pass through the blocks,
-    /// and a shulker's lid leaves it be. `stored` is the value a mod wrote for
-    /// a kind that keeps no field of its own (`EntityMemory.no_physics`); None
-    /// when none was written, so the kind answers its own default.
-    fn no_physics(&self, stored: Option<bool>) -> bool {
-        stored.unwrap_or(false)
+    /// `Entity.noPhysics` held by the body itself; the kinds that set it in their constructor keep it in `BaseFlags::NO_PHYSICS`.
+    fn no_physics(&self) -> bool {
+        false
     }
-    /// Apply this kind's resolved movement after the invocation's gate is armed.
-    /// Every entity kind states how it moves; family ticks resolve through
-    /// the same gate in their own movement path.
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3);
-    /// Bounds for `AbstractArrow.shouldFall` after a non-SELF piston move.
-    fn piston_release_bounds(&self) -> Option<Aabb> {
-        None
-    }
-    fn release_after_piston(&mut self, _no_block_collision: bool) {}
     /// Set the ground flag for a push, or for the carry pass's collider contact.
     /// Terrain support still comes from `Entity.checkSupportingBlock`; a collider
     /// is not `mainSupportingBlockPos`.
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        if let Some(ground) = self.ground_state_mut() {
+    fn set_piston_on_ground(&mut self, base: &mut EntityBase, on_ground: bool) {
+        if let Some(mut ground) = self.ground_state(base) {
             ground.on_ground = on_ground;
+            self.set_ground_state(base, ground);
         }
     }
     /// `Entity.setOnGround` from outside the entity's own move (`/tp`'s
     /// `TeleportCommand.performTeleport`); kinds that keep no ground flag ignore it.
     fn set_on_ground(&mut self, _on_ground: bool) {}
-    /// `PistonMovingBlockEntity.causeBounce`: a slime block sets the velocity
+    /// `PistonMovingBlockEntity.causeBounce`: a slime block sets `velocity`
     /// along the movement axis.
-    fn piston_slime_bounce(&mut self, movement: Direction) {
-        let velocity = self.velocity_mut();
+    fn piston_slime_bounce(&mut self, velocity: &mut Vec3, movement: Direction) {
         *velocity = piston_push::bounce_velocity(movement, *velocity);
     }
 }
@@ -373,51 +344,42 @@ macro_rules! stored_ground {
     () => {
         stored_ground!(fall_distance);
     };
+    (none) => {
+        fn ground_state(
+            &self,
+            _base: &sunrise_sim::store::base::EntityBase,
+        ) -> Option<sunrise_world::ground_support::GroundState> {
+            Some(self.ground)
+        }
+        fn set_ground_state(
+            &mut self,
+            _base: &mut sunrise_sim::store::base::EntityBase,
+            ground: sunrise_world::ground_support::GroundState,
+        ) {
+            self.ground = ground;
+        }
+    };
     ($fall_distance:ident) => {
         fn body_fall_distance(&self) -> f64 {
             self.$fall_distance
         }
-        fn ground_state(&self) -> Option<&sunrise_world::ground_support::GroundState> {
-            Some(&self.ground)
+        fn ground_state(
+            &self,
+            _base: &sunrise_sim::store::base::EntityBase,
+        ) -> Option<sunrise_world::ground_support::GroundState> {
+            Some(self.ground)
         }
-        fn ground_state_mut(&mut self) -> Option<&mut sunrise_world::ground_support::GroundState> {
-            Some(&mut self.ground)
+        fn set_ground_state(
+            &mut self,
+            _base: &mut sunrise_sim::store::base::EntityBase,
+            ground: sunrise_world::ground_support::GroundState,
+        ) {
+            self.ground = ground;
         }
     };
 }
 #[allow(unused_imports)]
 pub(in crate::game) use stored_ground;
-
-macro_rules! stored_core_motion {
-    () => {
-        #[inline(always)]
-        fn id(&self) -> u32 {
-            self.core.id
-        }
-        #[inline(always)]
-        fn position(&self) -> Vec3 {
-            self.core.position
-        }
-        #[inline(always)]
-        fn position_mut(&mut self) -> &mut Vec3 {
-            &mut self.core.position
-        }
-        #[inline(always)]
-        fn previous_position(&self) -> Vec3 {
-            self.previous
-        }
-        #[inline(always)]
-        fn velocity(&self) -> Vec3 {
-            self.core.velocity
-        }
-        #[inline(always)]
-        fn velocity_mut(&mut self) -> &mut Vec3 {
-            &mut self.core.velocity
-        }
-    };
-}
-#[allow(unused_imports)]
-pub(in crate::game) use stored_core_motion;
 
 /// Apply the common non-damage `Entity` writes to the state the mover actually owns.
 /// An absent field means this mover does not track that effect.
@@ -456,461 +418,180 @@ pub fn apply_contact_writes(
     }
 }
 
-/// The game's lists of entities, in the order systems walk them. Hands them to
-/// `$then`, so one list drives the handles and every typed dispatch.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! entity_lists {
-    ($($then:ident)::+, $($args:tt)*) => {
-        $($then)::+! {
-            ($($args)*)
-            Mob(sunrise_sim::mobs::Mob) mobs: entities.mobs,
-            Item(sunrise_sim::entities::ItemEntity) dropped: entities.dropped,
-            Boat($crate::game::boats_common::Boat) boats: entities.boats,
-            Cart($crate::game::minecarts::Minecart) carts: entities.carts,
-            ArmorStand(sunrise_sim::entities::ArmorStand) armor_stands: entities.armor_stands,
-            Tnt($crate::game::tnt_common::PrimedTnt) tnts: entities.tnts,
-            Falling($crate::game::FallingBlock) falling: entities.falling,
-            Orb(sunrise_sim::entities::ExperienceOrb) orbs: entities.orbs,
-            Projectile(sunrise_sim::projectiles::Projectile) projectiles: entities.projectiles,
-            Rocket($crate::game::fireworks::Rocket) rockets: entities.rockets,
-            Trident(sunrise_sim::thrown_trident::ThrownTrident) tridents: entities.tridents,
-            General($crate::game::general::GeneralRow) general: entities.general.rows,
-        }
-    };
-}
-#[allow(unused_imports)]
-pub use crate::entity_lists;
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! direct_entity_edit {
-    (Projectile) => {
-        false
-    };
-    (Cart) => {
-        false
-    };
-    (Falling) => {
-        false
-    };
-    (Boat) => {
-        false
-    };
-    ($kind:ident) => {
-        true
-    };
-}
-#[allow(unused_imports)]
-pub use crate::direct_entity_edit;
-
-macro_rules! define_entity_handles {
-    (() $($kind:ident($ty:ty) $field:ident: $($list:ident).+,)*) => {
-        /// Every list, borrowed apart from the rest of `Game`, for
-        /// [`for_each_entity`] while the world is borrowed mutably.
-        #[derive(Clone, Copy)]
-        pub struct EntityLists<'w> {
-            $(pub $field: &'w [$ty],)*
-        }
-
-        /// One entity, by list and index.
-        #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-        pub enum EntityHandle {
-            $($kind(usize),)*
-        }
-
-        impl<'w> EntityLists<'w> {
-            /// Merge lists already ordered by join number, taking the lowest head at each
-            /// step. The cursors live on the stack.
-            pub fn merge_in_join_order(self, include: impl Fn(EntityHandle) -> bool + 'w)
-                -> impl Iterator<Item = (EntityHandle, JoinSeq)> + 'w
-            {
-                let mut cursors = [$(self.$field.len()),*].map(|_| 0usize);
-                std::iter::from_fn(move || {
-                    let mut best: Option<(usize, EntityHandle, JoinSeq)> = None;
-                    let mut list = 0;
-                    $(
-                        let index = cursors[list];
-                        let handle = EntityHandle::$kind(index);
-                        if include(handle)
-                            && let Some(row) = self.$field.get(index)
-                        {
-                            let seq = row.join_seq();
-                            if best.is_none_or(|(_, _, lowest)| seq < lowest) {
-                                best = Some((list, handle, seq));
-                            }
-                        }
-                        list += 1;
-                    )*
-                    let _ = list;
-                    let (list, handle, seq) = best?;
-                    cursors[list] += 1;
-                    Some((handle, seq))
-                })
-            }
-
-            /// Visits every entity once in join order. On authoritative lists, tick passes
-            /// can reorder storage; report any such list rather than taking it as join order.
-            pub fn walk_in_join_order(
-                self,
-                mut visit: impl FnMut(EntityHandle, JoinSeq),
-            ) -> Result<(), JoinOrderError> {
-                let mut last = JoinSeq::UNJOINED;
-                for (handle, seq) in self.merge_in_join_order(|_| true) {
-                    if !seq.is_joined() {
-                        return Err(JoinOrderError::Unjoined(handle));
-                    }
-                    if seq <= last {
-                        return Err(JoinOrderError::OutOfOrder(handle));
-                    }
-                    last = seq;
-                    visit(handle, seq);
-                }
-                Ok(())
-            }
-        }
-
-impl $crate::game::CommonGame<'_> {
-            /// Every entity's handle: lengths read now, nothing allocated, and
-            /// no borrow of `Game` held, so the caller can change it mid-walk.
-            pub fn entity_handles(&self) -> impl Iterator<Item = EntityHandle> + use<> {
-                std::iter::empty()
-                    $(.chain((0..self$(.$list)+.len()).map(EntityHandle::$kind)))*
-            }
-}
-    };
-}
-#[allow(unused_imports)]
-pub(crate) use define_entity_handles;
-
-entity_lists!(crate::game::entity::define_entity_handles,);
-
-/// Why [`EntityLists::walk_in_join_order`] stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "the tick order work that reads this has not landed yet"
-)]
-pub enum JoinOrderError {
-    /// Never put in its list through the list's own `push`, so it has no
-    /// join number.
-    Unjoined(EntityHandle),
-    /// Joined before an entity the walk had already visited: its list is out
-    /// of join order.
-    OutOfOrder(EntityHandle),
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! entity_access {
-    (shared, $list:expr, $index:expr, $entity:ident, $body:expr) => {{
-        let $entity = &$list[$index];
-        $body
-    }};
-    (exclusive, $list:expr, $index:expr, $entity:ident, $body:expr) => {
-        $list.update($index, |$entity| $body)
-    };
-}
-#[allow(unused_imports)]
-pub use crate::entity_access;
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! match_entity {
-    (($borrow:ident, $entity:ident, $game:expr, $handle:expr, $body:expr)
-     $($kind:ident($ty:ty) $field:ident: $($list:ident).+,)*) => {
-        match $handle {
-            $($crate::game::entity::EntityHandle::$kind(i) => {
-                $crate::entity_access!($borrow, $game$(.$list)+, i, $entity, $body)
-            })*
-        }
-    };
-}
-#[allow(unused_imports)]
-pub use crate::match_entity;
-
-/// Runs `$body` with `$entity` bound to the handle's entity, as its own type:
-/// one match, each arm compiled for its kind, so nothing goes through a vtable.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! with_entity {
-    ($game:expr, $handle:expr, $entity:ident => $body:expr) => {
-        $crate::entity_lists!($crate::match_entity, shared, $entity, $game, $handle, $body)
-    };
-}
-#[allow(unused_imports)]
-pub use crate::with_entity;
-
-#[path = "entity/list_borrows.rs"]
-pub mod list_borrows;
 #[path = "entity/projection.rs"]
 pub mod projection;
 #[allow(unused_imports)]
-pub use list_borrows::entity_lists_of;
-#[allow(unused_imports)]
-pub use list_borrows::{borrow_level_list, borrow_lists};
-#[allow(unused_imports)]
 pub use projection::{
-    DragonPartRef, EntityProjection, extents_aabb, knot_bounds, with_common_entity_projection,
+    DragonPartRef, EntityProjection, ProjectedBody, extents_aabb, knot_bounds,
+    with_common_entity_projection,
 };
-#[doc(hidden)]
-#[macro_export]
-macro_rules! walk_lists {
-    (($lists:expr, $entity:ident, $body:block)
-     $($kind:ident($ty:ty) $field:ident: $($list:ident).+,)*) => {
-        $(for $entity in $lists.$field $body)*
-    };
+
+/// `Entity.maxUpStep` of a mob, for readers that hold the row without its synced slots.
+pub fn mob_step_height(m: &Mob) -> f32 {
+    m.kind.step_height as f32
 }
-#[allow(unused_imports)]
-pub use crate::walk_lists;
 
-/// Runs `$body` for every entity, with `$entity` as a reference to its own
-/// type: one loop per list, each compiled for its kind, so nothing allocates
-/// or goes through a vtable and a check a kind answers with a constant folds
-/// away. A kind added to `entity_lists!` joins every walk.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! for_each_entity {
-    ($lists:expr, $entity:ident => $body:block) => {
-        $crate::entity_lists!($crate::walk_lists, $lists, $entity, $body)
-    };
-}
-#[allow(unused_imports)]
-pub use crate::for_each_entity;
+/// `Entity.getPistonPushReaction` of a mob: no mob kind overrides the default here.
+pub const MOB_PISTON_PUSH_REACTION: PushReaction = PushReaction::PushPull;
 
-/// [`with_entity`], with the entity mutable.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! with_entity_mut {
-    ($game:expr, $handle:expr, $entity:ident => $body:expr) => {
-        $crate::entity_lists!(
-            $crate::match_entity,
-            exclusive,
-            $entity,
-            $game,
-            $handle,
-            $body
-        )
-    };
-}
-#[allow(unused_imports)]
-pub use crate::with_entity_mut;
-
-impl Entity for Mob {
-    stored_ground!();
-
-    fn fall_distance(&self) -> f64 {
-        self.fall_distance
+impl Entity for MobEntityMut<'_> {
+    fn body_fall_distance(&self) -> f64 {
+        0.0
     }
-    fn reset_fall_distance(&mut self) {
-        self.fall_distance = 0.0;
+    fn ground_state(&self, base: &EntityBase) -> Option<GroundState> {
+        Some(self.mob.ground.with_flags(base.flags))
     }
+    fn set_ground_state(&mut self, base: &mut EntityBase, ground: GroundState) {
+        self.mob.ground = sunrise_sim::mobs::MobGround::store(ground, &mut base.flags);
+    }
+
+    fn previous_position(&self) -> Vec3 {
+        self.mob.server_old().pos
+    }
+    fn previous_rotation(&self, _base: &EntityBase) -> [f32; 2] {
+        let old = self.mob.server_old();
+        [old.yaw, old.pitch]
+    }
+
+    fn reset_fall_distance(&mut self) {}
     fn support_collision(
         &self,
+        base: &EntityBase,
         tags: &sunrise_items::items::EntityTypeTags,
     ) -> (CollisionContext<'_>, Option<PowderSnowSubject<'_>>) {
-        let (context, subject) = Mob::support_collision(self, Some(tags));
+        let (context, subject) = Mob::support_collision(self.mob, base, Some(tags));
         (context, Some(subject))
     }
-    /// `Entity.noPhysics`: written through the mod API; no mob tick rewrites it
-    /// (a vex sets it only for the length of its own, custom travel). Its own
-    /// field is the write's store, so `stored` is None for a mob.
-    fn no_physics(&self, _stored: Option<bool>) -> bool {
-        self.no_physics
-    }
-    /// `Entity.move(MoverType.PISTON, ...)` ends in `setPos`, which `Shulker`
-    /// overrides to snap to the block centre.
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        let moved = self.core.position.add_vector(movement);
-        if self.species() == Species::Shulker {
-            sunrise_sim::mobs::shulker::client_set_pos(self, moved.x, moved.y, moved.z);
-        } else {
-            self.core.position = moved;
-        }
-    }
-    fn rotation(&self) -> [f32; 2] {
-        [self.yaw, self.head_pitch]
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
-        [self.previous_yaw, self.previous_head_pitch]
-    }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.yaw = yaw;
-        self.body_yaw = yaw;
-        self.head_yaw = yaw;
-        self.head_pitch = pitch.clamp(-90.0, 90.0);
-        self.previous_yaw = self.yaw;
-        self.previous_head_pitch = self.head_pitch;
+    /// `Entity.noPhysics` for mobs lives in `BaseFlags::NO_PHYSICS`.
+    fn no_physics(&self) -> bool {
+        false
     }
     fn native_type(&self) -> Cow<'_, str> {
-        super::native_hooks::mob_kind(self).into()
+        super::native_hooks::mob_kind(self.mob).into()
     }
-    stored_core_motion!();
-    /// `PersistentEntitySectionManager.Callback.onRemove`: discard stops
-    /// section enumeration immediately, before the entity list is swept.
-    fn selector_target(&self) -> Option<Target> {
-        (!self.removed && self.death_time == 0).then_some(Target::Mob(self.core.id))
+    /// `PersistentEntitySectionManager.Callback.onRemove`: discard stops section enumeration at once.
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        (!base.is_removed() && self.mob.death_time == 0).then_some(Target::Mob(base.id.get()))
     }
-    fn bounds(&self) -> Aabb {
-        Mob::bounds(self)
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        Mob::bounds_at(self.mob, pos)
     }
     fn get_step_height(&self) -> f32 {
-        self.kind.step_height as f32
+        mob_step_height(self.mob)
     }
     fn is_alive(&self) -> bool {
-        !self.removed && self.alive()
+        self.synced.alive()
     }
-    fn is_removed(&self) -> bool {
-        self.removed
+    fn is_removed(&self, base: &EntityBase) -> bool {
+        base.is_removed()
     }
     fn is_pickable(&self) -> bool {
-        !self.removed && !(&*self.kind.id == "minecraft:player" && self.extra.spectator)
+        !(&*self.mob.kind.id == "minecraft:player" && self.mob.extra.spectator)
     }
     fn is_living(&self) -> bool {
         true
     }
     /// `Bat.isIgnoringBlockTriggers`.
     fn is_ignoring_block_triggers(&self) -> bool {
-        self.species() == Species::Bat
+        self.mob.species() == Species::Bat
     }
     /// `Warden.ignoreExplosion`: while it digs or emerges.
-    fn ignores_explosion(&self, blast: &Blast) -> bool {
-        !self.alive()
-            || blast.spared == Some(self.core.id)
-            || (self.species() == Species::Warden
-                && sunrise_sim::mobs::warden::digging_or_emerging(self))
+    fn ignores_explosion(&self, base: &EntityBase, blast: &Blast) -> bool {
+        !self.synced.alive()
+            || blast.spared == Some(base.id.get())
+            || (self.mob.species() == Species::Warden
+                && sunrise_sim::mobs::warden::digging_or_emerging(self.mob))
     }
-    /// `getEyeHeight` of the mob as it stands: a baby's, a slime's or a
-    /// phantom's own scaled eye height, not the adult kind's. The blast's box
-    /// is its real `bounds`, so it needs no override.
-    fn explosion_eye_height(&self) -> f64 {
-        self.eye_height()
+    /// `getEyeHeight` of the mob as it stands, not the adult kind's; the blast box is its real `bounds`.
+    fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
+        self.mob.eye_height()
     }
-    /// `Entity.push` sets `needsSync`.
-    fn push_from_explosion(&mut self, push: Vec3) {
-        self.core.velocity = Vec3::new(
-            self.core.velocity.x + push.x,
-            self.core.velocity.y + push.y,
-            self.core.velocity.z + push.z,
-        );
-        self.needs_sync = true;
+    /// `Entity.push` adds the blast push; callers request `SyncBits::NEEDS` on the store row.
+    fn push_from_explosion(&mut self, velocity: &mut Vec3, push: Vec3) {
+        *velocity = velocity.add_vector(push);
+    }
+    fn get_piston_push_reaction(&self) -> PushReaction {
+        MOB_PISTON_PUSH_REACTION
     }
     fn thunder_hit(&self) -> ThunderHit {
-        if self.alive() {
+        if self.synced.alive() {
             ThunderHit::Mob
         } else {
             ThunderHit::Untouched
         }
     }
     /// The kind's own size, as the strike has always read it.
-    fn thunder_bounds(&self) -> Aabb {
-        let (p, w) = (self.core.position, self.kind.width / 2.0);
+    fn thunder_bounds(&self, base: &EntityBase) -> Aabb {
+        let (p, w) = (base.position(), self.mob.kind.width / 2.0);
         Aabb::new(
             Vec3::new(p.x - w, p.y, p.z - w),
-            Vec3::new(p.x + w, p.y + self.kind.height, p.z + w),
+            Vec3::new(p.x + w, p.y + self.mob.kind.height, p.z + w),
         )
     }
 }
 
 impl Entity for ItemEntity {
     stored_size!(|_: &Self| ItemEntity::DIMENSIONS);
-    stored_ground!();
-    fn fall_distance(&self) -> f64 {
-        self.fall_distance
+    stored_ground!(none);
+    fn previous_position(&self) -> Vec3 {
+        self.previous
+    }
+    fn previous_rotation(&self, base: &EntityBase) -> [f32; 2] {
+        [base.yaw, base.pitch]
     }
     fn support_collision(
         &self,
+        base: &EntityBase,
         _tags: &sunrise_items::items::EntityTypeTags,
     ) -> (CollisionContext<'_>, Option<PowderSnowSubject<'_>>) {
         (
-            self.collision_context(),
+            self.collision_context(base.id.get(), base.position()),
             Some(PowderSnowSubject {
-                fall_distance: self.fall_distance,
+                fall_distance: base.fall_distance,
                 ..Default::default()
             }),
         )
     }
     fn reset_fall_distance(&mut self) {
-        self.fall_distance = 0.0;
+        // An item's fall distance lives on its base.
     }
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
-    }
-
-    fn rotation(&self) -> [f32; 2] {
-        self.rotation
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
-        self.rotation
-    }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
-    }
-    fn fluid_eye_y(&self) -> f64 {
-        ItemEntity::fluid_eye_y(self)
+    fn fluid_eye_y(&self, base: &EntityBase) -> f64 {
+        ItemEntity::fluid_eye_y(self, base.position())
     }
     fn native_type(&self) -> Cow<'_, str> {
         "minecraft:item".into()
     }
-    stored_core_motion!();
-    fn selector_target(&self) -> Option<Target> {
-        Some(Target::Item(self.core.id))
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        Some(Target::Item(base.id.get()))
     }
     fn thunder_hit(&self) -> ThunderHit {
         ThunderHit::Item
     }
-    fn ignores_explosion(&self, blast: &Blast) -> bool {
+    fn ignores_explosion(&self, _base: &EntityBase, blast: &Blast) -> bool {
         blast.items_ignore
     }
-    fn explosion_eye_height(&self) -> f64 {
+    fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
         Self::EYE_HEIGHT
     }
-    fn bounds(&self) -> Aabb {
-        ItemEntity::bounds(self)
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        ItemEntity::bounds_at(self, pos)
     }
-    fn piston_slime_bounce(&mut self, movement: Direction) {
-        ItemEntity::piston_slime_bounce(self, movement);
+    fn piston_slime_bounce(&mut self, velocity: &mut Vec3, movement: Direction) {
+        ItemEntity::piston_slime_bounce(self, velocity, movement);
     }
 }
 
 impl Entity for ExperienceOrb {
     stored_size!(|_: &Self| ExperienceOrb::DIMENSIONS);
-    stored_ground!();
+    stored_ground!(none);
+    fn previous_position(&self) -> Vec3 {
+        self.previous
+    }
+    fn previous_rotation(&self, base: &EntityBase) -> [f32; 2] {
+        [base.yaw, base.pitch]
+    }
     fn reset_fall_distance(&mut self) {
         // An orb keeps no fall distance here.
-    }
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
-    }
-
-    fn rotation(&self) -> [f32; 2] {
-        self.rotation
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
-        self.rotation
-    }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
     }
     fn ticks_after_projectiles(&self) -> bool {
         true
@@ -918,21 +599,20 @@ impl Entity for ExperienceOrb {
     fn native_type(&self) -> Cow<'_, str> {
         "minecraft:experience_orb".into()
     }
-    stored_core_motion!();
-    fn selector_target(&self) -> Option<Target> {
-        Some(Target::Orb(self.core.id))
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        Some(Target::Orb(base.id.get()))
     }
     fn thunder_hit(&self) -> ThunderHit {
         ThunderHit::Orb
     }
-    fn explosion_eye_height(&self) -> f64 {
+    fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
         f64::from(0.5f32 * 0.85f32)
     }
-    fn bounds(&self) -> Aabb {
-        ExperienceOrb::bounds(self)
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        ExperienceOrb::bounds_at(self, pos)
     }
-    fn piston_slime_bounce(&mut self, movement: Direction) {
-        self.core.velocity = piston_push::bounce_velocity(movement, self.core.velocity);
+    fn piston_slime_bounce(&mut self, velocity: &mut Vec3, movement: Direction) {
+        *velocity = piston_push::bounce_velocity(movement, *velocity);
         self.ground.on_ground = false;
         self.ground.clear_support();
     }
@@ -941,57 +621,40 @@ impl Entity for ExperienceOrb {
 impl Entity for Boat {
     stored_size!(|_: &Self| Boat::DIMENSIONS);
     stored_ground!();
-    fn reset_fall_distance(&mut self) {
-        // A boat keeps no fall distance here.
+    fn previous_position(&self) -> Vec3 {
+        self.previous
     }
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
-    }
-
-    fn rotation(&self) -> [f32; 2] {
-        [self.yaw, self.pitch]
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
+    fn previous_rotation(&self, _base: &EntityBase) -> [f32; 2] {
         [self.previous_yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
-        self.previous_yaw = self.yaw;
+    fn reset_fall_distance(&mut self) {
+        // A boat keeps no fall distance here.
     }
     fn native_type(&self) -> Cow<'_, str> {
         self.entity_type_name().into()
     }
-    stored_core_motion!();
     fn is_vehicle(&self) -> bool {
         true
     }
     /// `Boat.getEyeY`: the top of the 0.5625 box.
-    fn fluid_eye_y(&self) -> f64 {
-        self.core.position.y + super::boats_common::HEIGHT
+    fn fluid_eye_y(&self, base: &EntityBase) -> f64 {
+        base.position().y + super::boats_common::HEIGHT
     }
-    fn selector_target(&self) -> Option<Target> {
-        Some(Target::Boat(self.core.id))
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        Some(Target::Boat(base.id.get()))
     }
     fn thunder_hit(&self) -> ThunderHit {
         ThunderHit::Vehicle
     }
-    fn ignores_explosion(&self, blast: &Blast) -> bool {
+    fn ignores_explosion(&self, _base: &EntityBase, blast: &Blast) -> bool {
         blast.vehicles_ignore
     }
     /// `EntityType.OAK_BOAT & co`: the full 0.5625.
-    fn explosion_eye_height(&self) -> f64 {
+    fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
         0.5625
     }
-    fn bounds(&self) -> Aabb {
-        Boat::bounds(self)
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        Boat::bounds_at(self, pos)
     }
     fn is_pickable(&self) -> bool {
         true
@@ -1001,53 +664,32 @@ impl Entity for Boat {
 impl Entity for Minecart {
     stored_size!(|_: &Self| Minecart::DIMENSIONS);
     stored_ground!();
-    fn fall_distance(&self) -> f64 {
-        self.fall_distance
+    fn previous_position(&self) -> Vec3 {
+        self.previous
+    }
+    fn previous_rotation(&self, _base: &EntityBase) -> [f32; 2] {
+        [self.previous_yaw, self.previous_pitch]
     }
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
     }
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
-    }
-
-    fn rotation(&self) -> [f32; 2] {
-        [self.yaw, self.pitch]
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
-        [self.previous_yaw, self.previous_pitch]
-    }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
-        self.previous_yaw = self.yaw;
-        self.previous_pitch = self.pitch;
-    }
     fn native_type(&self) -> Cow<'_, str> {
         self.kind.id().into()
     }
-    stored_core_motion!();
     fn is_vehicle(&self) -> bool {
         true
     }
-    fn selector_target(&self) -> Option<Target> {
-        Some(Target::Cart(self.core.id))
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        Some(Target::Cart(base.id.get()))
     }
     fn thunder_hit(&self) -> ThunderHit {
         ThunderHit::Vehicle
     }
-    fn ignores_explosion(&self, blast: &Blast) -> bool {
+    fn ignores_explosion(&self, _base: &EntityBase, blast: &Blast) -> bool {
         blast.vehicles_ignore
     }
-    fn bounds(&self) -> Aabb {
-        Minecart::bounds(self)
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        Minecart::bounds_at(self, pos)
     }
     fn is_pickable(&self) -> bool {
         true
@@ -1071,16 +713,24 @@ pub fn armor_stand_size(stand: &ArmorStand) -> (f64, f64) {
 
 impl Entity for ArmorStand {
     stored_size!(ArmorStand::default_dimensions);
-    stored_ground!(enchantment_fall_distance);
+    stored_ground!(none);
+    fn previous_position(&self) -> Vec3 {
+        self.previous
+    }
+    fn previous_rotation(&self, _base: &EntityBase) -> [f32; 2] {
+        [self.previous_yaw, self.previous_pitch]
+    }
     fn support_collision(
         &self,
+        base: &EntityBase,
         _tags: &sunrise_items::items::EntityTypeTags,
     ) -> (CollisionContext<'_>, Option<PowderSnowSubject<'_>>) {
-        let (context, subject) = ArmorStand::support_collision(self);
+        let (context, subject) =
+            ArmorStand::support_collision(self, base.id.get(), base.position(), base.fall_distance);
         (context, Some(subject))
     }
     fn reset_fall_distance(&mut self) {
-        self.enchantment_fall_distance = 0.0;
+        // A stand's fall distance lives on its base.
     }
     /// `LivingEntity.isAlive`: health above 0 (removal is the level's).
     fn is_alive(&self) -> bool {
@@ -1089,59 +739,31 @@ impl Entity for ArmorStand {
     fn is_pickable(&self) -> bool {
         !self.marker
     }
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
-    }
-
-    fn rotation(&self) -> [f32; 2] {
-        [self.yaw, self.pitch]
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
-        [self.previous_yaw, self.previous_pitch]
-    }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.yaw = yaw;
-        // Entity.forceSetRotation and teleportSetPosition call ArmorStand.setYHeadRot.
-        self.head_yaw = yaw;
-        self.previous_head_yaw = yaw;
-        self.previous_body_yaw = yaw;
-        self.previous_yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
-        self.previous_pitch = self.pitch;
-    }
-    fn fluid_eye_y(&self) -> f64 {
-        ArmorStand::fluid_eye_y(self)
+    fn fluid_eye_y(&self, base: &EntityBase) -> f64 {
+        ArmorStand::fluid_eye_y(self, base.position())
     }
     fn native_type(&self) -> Cow<'_, str> {
         super::armor_stands_common::TYPE_ID.into()
     }
-    stored_core_motion!();
-    fn selector_target(&self) -> Option<Target> {
-        Some(Target::Stand(self.core.id))
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        Some(Target::Stand(base.id.get()))
     }
     /// `ArmorStand.ignoreExplosion`: a visible stand feels only a burst that
     /// affects block-like entities (`items_ignore` is that flag, negated).
-    fn ignores_explosion(&self, blast: &Blast) -> bool {
+    fn ignores_explosion(&self, _base: &EntityBase, blast: &Blast) -> bool {
         self.invisible || blast.items_ignore
     }
     /// `EntityType.ARMOR_STAND`'s size, halved when small; a marker has none.
-    fn explosion_box(&self) -> Aabb {
+    fn explosion_box(&self, base: &EntityBase) -> Aabb {
         let (w, h) = armor_stand_size(self);
         let half = w / 2.0;
-        let p = self.core.position;
+        let p = base.position();
         Aabb::new(
             Vec3::new(p.x - half, p.y, p.z - half),
             Vec3::new(p.x + half, p.y + h, p.z + half),
         )
     }
-    fn explosion_eye_height(&self) -> f64 {
+    fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
         if self.marker {
             0.0
         } else if self.small {
@@ -1154,8 +776,8 @@ impl Entity for ArmorStand {
     fn pushed_by_wind(&self) -> bool {
         true
     }
-    fn bounds(&self) -> Aabb {
-        ArmorStand::bounds(self)
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        ArmorStand::bounds_at(self, pos)
     }
     fn is_living(&self) -> bool {
         true
@@ -1173,10 +795,8 @@ impl Entity for ArmorStand {
     fn pushed_by_explosion(&self) -> bool {
         false
     }
-    /// `Entity.noPhysics`: `Marker` or `NoGravity` unless a mod wrote it,
-    /// recomputed from them on load because `readAdditionalSaveData` does.
-    /// Its own field is the write's store, so `stored` is None for a stand.
-    fn no_physics(&self, _stored: Option<bool>) -> bool {
+    /// `Entity.noPhysics`: `Marker` or `NoGravity` unless a mod wrote it, recomputed on load.
+    fn no_physics(&self) -> bool {
         self.no_physics.unwrap_or(self.marker || self.no_gravity)
     }
     /// `ArmorStand.getPistonPushReaction`: a marker is ignored.
@@ -1192,34 +812,24 @@ impl Entity for ArmorStand {
 impl Entity for PrimedTnt {
     stored_size!(|_: &Self| PrimedTnt::DIMENSIONS);
     stored_ground!();
+    fn previous_position(&self) -> Vec3 {
+        self.previous
+    }
+    fn previous_rotation(&self, _base: &EntityBase) -> [f32; 2] {
+        self.rotation
+    }
     fn support_collision(
         &self,
+        base: &EntityBase,
         _tags: &sunrise_items::items::EntityTypeTags,
     ) -> (CollisionContext<'_>, Option<PowderSnowSubject<'_>>) {
-        (self.collision_context(), Some(self.powder_snow_subject()))
+        (
+            PrimedTnt::collision_context(base.id.get(), base.position()),
+            Some(self.powder_snow_subject()),
+        )
     }
     fn reset_fall_distance(&mut self) {
         // Primed TNT keeps no fall distance here.
-    }
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
-    }
-
-    fn rotation(&self) -> [f32; 2] {
-        self.rotation
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
-        self.rotation
-    }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
     }
     fn ticks_after_projectiles(&self) -> bool {
         true
@@ -1230,27 +840,26 @@ impl Entity for PrimedTnt {
     fn native_type(&self) -> Cow<'_, str> {
         "minecraft:tnt".into()
     }
-    stored_core_motion!();
     /// `EntityTypes.TNT`'s explicit `eyeHeight(0.15F)`. Nothing vanilla reads
     /// for TNT depends on it (only `isEyeInFluid` does), but it is the type's.
-    fn fluid_eye_y(&self) -> f64 {
-        self.core.position.y + f64::from(0.15_f32)
+    fn fluid_eye_y(&self, base: &EntityBase) -> f64 {
+        base.position().y + f64::from(0.15_f32)
     }
-    fn selector_target(&self) -> Option<Target> {
-        Some(Target::Tnt(self.core.id))
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        Some(Target::Tnt(base.id.get()))
     }
     /// Pushed from its position, not its eyes.
-    fn explosion_eye_height(&self) -> f64 {
+    fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
         0.0
     }
-    fn bounds(&self) -> Aabb {
-        PrimedTnt::bounds(self)
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        PrimedTnt::bounds_at(self, pos)
     }
     fn is_pickable(&self) -> bool {
         true
     }
-    fn piston_slime_bounce(&mut self, movement: Direction) {
-        self.core.velocity = piston_push::bounce_velocity(movement, self.core.velocity);
+    fn piston_slime_bounce(&mut self, velocity: &mut Vec3, movement: Direction) {
+        *velocity = piston_push::bounce_velocity(movement, *velocity);
         // Leave the ground so the next tick does not apply the on-ground
         // Y * -0.5 friction that cancels the launch.
         self.ground.on_ground = false;
@@ -1261,15 +870,19 @@ impl Entity for PrimedTnt {
 impl Entity for FallingBlock {
     stored_size!(|_: &Self| FallingBlock::DIMENSIONS);
     stored_ground!();
-    fn fall_distance(&self) -> f64 {
-        self.fall_distance
+    fn previous_position(&self) -> Vec3 {
+        self.previous
+    }
+    fn previous_rotation(&self, _base: &EntityBase) -> [f32; 2] {
+        self.rotation
     }
     fn support_collision(
         &self,
+        base: &EntityBase,
         _tags: &sunrise_items::items::EntityTypeTags,
     ) -> (CollisionContext<'_>, Option<PowderSnowSubject<'_>>) {
         (
-            sunrise_sim::motion::BodyMotion::entity_context(self.core.id, self.core.position),
+            sunrise_sim::motion::BodyMotion::entity_context(base.id.get(), base.position()),
             Some(PowderSnowSubject {
                 fall_distance: self.fall_distance,
                 falling_block: true,
@@ -1280,25 +893,6 @@ impl Entity for FallingBlock {
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
     }
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
-    }
-    fn rotation(&self) -> [f32; 2] {
-        self.rotation
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
-        self.rotation
-    }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
-    }
     fn ticks_after_projectiles(&self) -> bool {
         true
     }
@@ -1308,12 +902,11 @@ impl Entity for FallingBlock {
     fn native_type(&self) -> Cow<'_, str> {
         "minecraft:falling_block".into()
     }
-    stored_core_motion!();
-    fn selector_target(&self) -> Option<Target> {
-        Some(Target::Falling(self.core.id))
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        Some(Target::Falling(base.id.get()))
     }
-    fn bounds(&self) -> Aabb {
-        FallingBlock::bounds(self)
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        FallingBlock::bounds_at(self, pos)
     }
     fn is_pickable(&self) -> bool {
         true
@@ -1322,46 +915,25 @@ impl Entity for FallingBlock {
 
 impl Entity for Projectile {
     stored_size!(|p: &Self| p.kind.dimensions());
-    stored_ground!();
-    fn fall_distance(&self) -> f64 {
+    stored_ground!(none);
+    fn previous_position(&self) -> Vec3 {
+        self.previous
+    }
+    fn previous_rotation(&self, _base: &EntityBase) -> [f32; 2] {
+        [self.previous_yaw, self.previous_pitch]
+    }
+    fn body_fall_distance(&self) -> f64 {
         self.arrow
             .as_ref()
             .map_or(self.fall_distance, |arrow| arrow.fall_distance)
-    }
-    fn support_collision(
-        &self,
-        _tags: &sunrise_items::items::EntityTypeTags,
-    ) -> (CollisionContext<'_>, Option<PowderSnowSubject<'_>>) {
-        (
-            sunrise_sim::motion::BodyMotion::entity_context(self.core.id, self.core.position),
-            Some(PowderSnowSubject {
-                fall_distance: self.fall_distance(),
-                ..Default::default()
-            }),
-        )
     }
     fn reset_fall_distance(&mut self) {
         if let Some(arrow) = self.arrow.as_deref_mut() {
             arrow.fall_distance = 0.0;
         }
     }
-    fn rotation(&self) -> [f32; 2] {
-        [self.yaw, self.pitch]
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
-        [self.previous_yaw, self.previous_pitch]
-    }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
-        self.previous_yaw = self.yaw;
-        self.previous_pitch = self.pitch;
-    }
     /// `Entity.move(MoverType.PISTON)` ends in `setOnGroundWithMovement`.
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
+    fn set_piston_on_ground(&mut self, _base: &mut EntityBase, on_ground: bool) {
         self.ground.on_ground = on_ground;
     }
     fn set_on_ground(&mut self, on_ground: bool) {
@@ -1370,8 +942,7 @@ impl Entity for Projectile {
     fn native_type(&self) -> Cow<'_, str> {
         self.entity_type().into()
     }
-    stored_core_motion!();
-    fn selector_target(&self) -> Option<Target> {
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
         use sunrise_sim::projectiles::ProjectileKind as K;
         // The kinds /data can write (entity_nbt).
         let selectable = self.is_arrow()
@@ -1384,50 +955,29 @@ impl Entity for Projectile {
                     | K::WindCharge
                     | K::BreezeWindCharge
             );
-        selectable.then_some(Target::Projectile(self.core.id))
+        selectable.then_some(Target::Projectile(base.id.get()))
     }
     /// `AbstractArrow.push` does nothing in the ground; a wind charge's motion
     /// stays 0.
     fn pushed_by_explosion(&self) -> bool {
         !self.stuck && !self.kind.ignores_blast()
     }
-    fn explosion_eye_height(&self) -> f64 {
+    fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
         self.kind.eye_height()
     }
-    fn push_from_explosion(&mut self, push: Vec3) {
-        self.core.velocity = Vec3::new(
-            self.core.velocity.x + push.x,
-            self.core.velocity.y + push.y,
-            self.core.velocity.z + push.z,
-        );
-        self.needs_sync = true;
+    fn push_from_explosion(&mut self, velocity: &mut Vec3, push: Vec3) {
+        *velocity = velocity.add_vector(push);
+        self.request_sync(SyncBits::NEEDS);
     }
-    fn bounds(&self) -> Aabb {
-        Projectile::bounds(self)
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        Projectile::bounds_at(self, pos)
     }
-    /// A shulker bullet's, set when it is made, unless a mod wrote one: the
-    /// write has no field on this struct and lands in `stored`, so a cleared
-    /// flag is what the movement code reads; an arrow's `AbstractArrow.noPhysics`.
-    fn no_physics(&self, stored: Option<bool>) -> bool {
-        stored.unwrap_or_else(|| {
-            matches!(self.kind, ProjectileKind::ShulkerBullet { .. })
-                || self.arrow.as_ref().is_some_and(|a| a.no_physics)
-        })
+    /// An arrow's `AbstractArrow.noPhysics`; a shulker bullet's lives in `BaseFlags::NO_PHYSICS`.
+    fn no_physics(&self) -> bool {
+        self.arrow.as_ref().is_some_and(|a| a.no_physics)
     }
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        Projectile::move_by_piston(self, movement);
-    }
-    fn piston_release_bounds(&self) -> Option<Aabb> {
-        Projectile::piston_release_bounds(self)
-    }
-    fn release_after_piston(&mut self, no_block_collision: bool) {
-        Projectile::release_after_piston(self, no_block_collision);
-    }
-    fn piston_slime_bounce(&mut self, movement: Direction) {
-        Projectile::piston_slime_bounce(self, movement);
+    fn piston_slime_bounce(&mut self, velocity: &mut Vec3, movement: Direction) {
+        Projectile::piston_slime_bounce(self, velocity, movement);
     }
     // `Projectile.isPickable` reads the level's bound `#minecraft:redirectable_projectile`,
     // which this trait cannot see: it is `HeldItemsGameExt1::projectile_is_pickable`.
@@ -1436,42 +986,27 @@ impl Entity for Projectile {
 impl Entity for Rocket {
     stored_size!(|_: &Self| Rocket::DIMENSIONS);
     stored_ground!();
-    fn reset_fall_distance(&mut self) {
-        // A firework rocket keeps no fall distance here.
+    fn previous_position(&self) -> Vec3 {
+        self.previous
     }
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
-    }
-    fn rotation(&self) -> [f32; 2] {
-        self.rotation
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
+    fn previous_rotation(&self, _base: &EntityBase) -> [f32; 2] {
         self.previous_rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
-        self.previous_rotation = self.rotation;
+    fn reset_fall_distance(&mut self) {
+        // A firework rocket keeps no fall distance here.
     }
     fn native_type(&self) -> Cow<'_, str> {
         "minecraft:firework_rocket".into()
     }
-    stored_core_motion!();
-    fn selector_target(&self) -> Option<Target> {
-        Some(Target::Rocket(self.core.id))
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        Some(Target::Rocket(base.id.get()))
     }
     /// 0.25 wide, so 0.2125 to the eyes.
-    fn explosion_eye_height(&self) -> f64 {
+    fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
         0.2125
     }
-    fn bounds(&self) -> Aabb {
-        Rocket::bounds(self)
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        self.bounds_of(pos)
     }
     /// `FireworkRocketEntity.tick`: boosting a player skips the step.
     fn sweeps_blocks_inside(&self) -> bool {
@@ -1479,26 +1014,45 @@ impl Entity for Rocket {
     }
 }
 
+impl EntityRules for crate::game::end_state::EyeOfEnder {}
+
+impl Entity for crate::game::end_state::EyeOfEnder {
+    fn previous_position(&self) -> Vec3 {
+        Vec3::ZERO
+    }
+    fn previous_rotation(&self, base: &EntityBase) -> [f32; 2] {
+        [base.yaw, base.pitch]
+    }
+    fn reset_fall_distance(&mut self) {}
+    fn native_type(&self) -> Cow<'_, str> {
+        "minecraft:eye_of_ender".into()
+    }
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        Some(Target::Eye(base.id.get()))
+    }
+    fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
+        0.2125
+    }
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        let half = 0.125;
+        Aabb::new(
+            Vec3::new(pos.x - half, pos.y, pos.z - half),
+            Vec3::new(pos.x + half, pos.y + 0.25, pos.z + half),
+        )
+    }
+}
+
 impl Entity for ThrownTrident {
     stored_size!(|_: &Self| THROWN_TRIDENT_DIMENSIONS);
     stored_ground!();
-    fn reset_fall_distance(&mut self) {
-        // A thrown trident keeps no fall distance here.
+    fn previous_position(&self) -> Vec3 {
+        self.previous
     }
-    fn rotation(&self) -> [f32; 2] {
-        [self.yaw, self.pitch]
-    }
-    fn previous_rotation(&self) -> [f32; 2] {
+    fn previous_rotation(&self, _base: &EntityBase) -> [f32; 2] {
         [self.previous_yaw, self.previous_pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
-        self.previous_yaw = self.yaw;
-        self.previous_pitch = self.pitch;
+    fn reset_fall_distance(&mut self) {
+        // A thrown trident keeps no fall distance here.
     }
     fn set_on_ground(&mut self, on_ground: bool) {
         self.ground.on_ground = on_ground;
@@ -1506,50 +1060,26 @@ impl Entity for ThrownTrident {
     fn native_type(&self) -> Cow<'_, str> {
         "minecraft:trident".into()
     }
-    stored_core_motion!();
-    fn selector_target(&self) -> Option<Target> {
-        Some(Target::Trident(self.core.id))
+    fn selector_target(&self, base: &EntityBase) -> Option<Target> {
+        Some(Target::Trident(base.id.get()))
     }
     /// Like any arrow (`AbstractArrow.push`) not pushed while in the ground.
     fn pushed_by_explosion(&self) -> bool {
         !self.in_ground
     }
     /// `EntityType.TRIDENT`: eyes at 0.13.
-    fn explosion_eye_height(&self) -> f64 {
+    fn explosion_eye_height(&self, _base: &EntityBase) -> f64 {
         f64::from(0.13_f32)
     }
-    fn bounds(&self) -> Aabb {
-        let p = self.core.position;
-        let vanilla = Aabb::new(
-            Vec3::new(p.x - 0.25, p.y, p.z - 0.25),
-            Vec3::new(p.x + 0.25, p.y + 0.5, p.z + 0.25),
-        );
-        sunrise_sim::pose::SizeAnswer::sized_box(
-            self.size_answer,
-            THROWN_TRIDENT_DIMENSIONS,
-            p,
-            vanilla,
-        )
+    fn bounds_at(&self, pos: Vec3) -> Aabb {
+        ThrownTrident::bounds_at(self, pos)
     }
-    /// `AbstractArrow.noPhysics`, set once a loyal trident turns back. Its own
-    /// field is the write's store, so `stored` is None for a trident.
-    fn no_physics(&self, _stored: Option<bool>) -> bool {
+    /// `AbstractArrow.noPhysics`, set once a loyal trident turns back.
+    fn no_physics(&self) -> bool {
         self.no_physics
     }
-    fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
-        if gate.skipped() {
-            return;
-        }
-        ThrownTrident::move_by_piston(self, movement);
-    }
-    fn piston_release_bounds(&self) -> Option<Aabb> {
-        ThrownTrident::piston_release_bounds(self)
-    }
-    fn release_after_piston(&mut self, no_block_collision: bool) {
-        ThrownTrident::release_after_piston(self, no_block_collision);
-    }
-    fn piston_slime_bounce(&mut self, movement: Direction) {
-        ThrownTrident::piston_slime_bounce(self, movement);
+    fn piston_slime_bounce(&mut self, velocity: &mut Vec3, movement: Direction) {
+        ThrownTrident::piston_slime_bounce(self, velocity, movement);
     }
     /// `GameLevel::tick_blocks` sweeps tridents itself.
     fn sweeps_blocks_inside(&self) -> bool {
@@ -1557,29 +1087,29 @@ impl Entity for ThrownTrident {
     }
 }
 
-impl<'w> EntityLists<'w> {
-    /// Non-player, non-mob boxes with `Entity.blocksBuilding`. The block level
-    /// supplies its minecart snapshot; the mob level reads the live cart boxes.
-    pub fn non_mob_building_blocker_boxes(
-        self,
+impl LevelBodies {
+    /// Non-player, non-mob boxes with `Entity.blocksBuilding`, after the caller's minecart boxes.
+    pub fn non_mob_building_blocker_boxes<'w, O: sunrise_sim::store::column::OccupantKey>(
+        &'w self,
+        store: &'w sunrise_sim::store::entity_store::EntityStore<O>,
         carts: impl Iterator<Item = Aabb> + 'w,
-        crystals: &'w [dragon_common::Crystal],
     ) -> impl Iterator<Item = Aabb> + 'w {
+        let boxed = move |key| store.bounds(key);
         carts
             .chain(
                 self.armor_stands
                     .iter()
-                    .filter(|s| !s.marker)
-                    .map(|s| s.bounds()),
+                    .filter(|(_, s)| !s.marker)
+                    .filter_map(move |(key, _)| boxed(key)),
             )
-            .chain(self.boats.iter().map(boats_common::Boat::bounds))
-            .chain(crystals.iter().map(dragon_common::Crystal::bounds))
-            .chain(self.tnts.iter().map(tnt_common::PrimedTnt::bounds))
+            .chain(self.boats.iter().filter_map(move |(key, _)| boxed(key)))
+            .chain(self.crystals.iter().filter_map(move |(key, _)| boxed(key)))
+            .chain(self.tnts.iter().filter_map(move |(key, _)| boxed(key)))
             .chain(
                 self.falling
                     .iter()
-                    .filter(|f| f.blocks_building)
-                    .map(FallingBlock::bounds),
+                    .filter(|(_, f)| f.blocks_building)
+                    .filter_map(move |(key, _)| boxed(key)),
             )
     }
 }

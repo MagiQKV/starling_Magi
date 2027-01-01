@@ -297,6 +297,7 @@ impl Libraries {
     ) -> Result<BTreeMap<String, PathBuf>, String> {
         let mut build_data = None;
         let game = &bundle.native().game;
+        let line = sdk.index.build.game.as_str();
         let selected = self.select(&bundle.manifest, |project, row| {
             let registry = self.registry.as_ref().expect("a registry release");
             let archive = registry.package(cache, project, row)?;
@@ -310,6 +311,9 @@ impl Libraries {
                     return Ok(Err(
                         "the registry lists content, but its package is native".into()
                     ));
+                }
+                if let Err(why) = package.manifest.check_game(line) {
+                    return Ok(Err(why));
                 }
                 (package.manifest, None)
             };
@@ -386,13 +390,7 @@ impl Libraries {
                 }
             } else {
                 let into = root.join(format!("{}.smod", super::stage_name(&id)));
-                if source.path.is_dir() {
-                    std::fs::write(&into, Package::pack_directory(&source.path)?)
-                        .map_err(|e| format!("{}: {e}", into.display()))?;
-                } else {
-                    source.package.read_runtime(&source.path)?;
-                    super::copy(&source.path, &into)?;
-                }
+                stage_content(&source.package, &source.path, &into, line)?;
             }
             println!(
                 "Using library {id} {} from {}",
@@ -402,6 +400,33 @@ impl Libraries {
         }
         Ok(origins)
     }
+}
+
+/// Stage a `--with` content library for the game line `line`: a folder is packed with it written, and a line already declared must be it.
+fn stage_content(package: &Package, path: &Path, into: &Path, line: &str) -> Result<(), String> {
+    let folder = path.is_dir();
+    if !folder || package.manifest.game.is_some() {
+        package
+            .manifest
+            .check_game(line)
+            .map_err(|e| format!("--with {}: {e}", path.display()))?;
+    }
+    if !folder {
+        package.read_runtime(path)?;
+        return super::copy(path, into);
+    }
+    let text = crate::bounded::read(
+        &path.join(sunrise_mod_package::manifest::MANIFEST),
+        crate::bounded::MAX_MANIFEST,
+    )?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if package.manifest.game.is_none() {
+        doc.as_table_mut().insert("game", toml_edit::value(line));
+    }
+    let bytes = Package::pack_directory_with(path, None, Some(doc.to_string()))?;
+    std::fs::write(into, bytes).map_err(|e| format!("{}: {e}", into.display()))
 }
 
 /// Published SDKs compare the library's recorded uses, just as the install path does. Keep the

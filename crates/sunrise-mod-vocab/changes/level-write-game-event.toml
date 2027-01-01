@@ -1,0 +1,3 @@
+ids = ["method:LevelWriteHost::game_event"]
+why = "Block hooks can emit gameplay events directly from the level writer they already receive."
+migrate = "Call game_event(event, at, context) from the block hook when it needs to emit a gameplay event in its own level."

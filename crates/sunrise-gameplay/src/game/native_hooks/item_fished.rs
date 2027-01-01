@@ -21,6 +21,7 @@ impl crate::game::ServerGame<'_> {
     /// listener change the stacks but not the list.
     pub(in crate::game) fn native_item_fished(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         player_entity_id: i32,
         fished: &ItemFished,
@@ -28,7 +29,15 @@ impl crate::game::ServerGame<'_> {
         rod_damage: &mut i32,
         cancel: &mut bool,
     ) {
-        self.fire_item_fished(player, player_entity_id, fished, drops, rod_damage, cancel);
+        self.fire_item_fished(
+            lp,
+            player,
+            player_entity_id,
+            fished,
+            drops,
+            rod_damage,
+            cancel,
+        );
         drops.retain(|stack| stack.count > 0);
     }
 }

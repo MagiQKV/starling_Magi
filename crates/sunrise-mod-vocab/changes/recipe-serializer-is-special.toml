@@ -1,0 +1,3 @@
+ids = ["method:RecipeSerializer::is_special", "handle:Registrar::register_special_raw_recipe_serializer"]
+why = "Java's Recipe.isSpecial applies to every recipe type, keeping a recipe out of /recipe and out of the awards. Only mod crafting kinds could declare it, so a mod machine recipe was always learnable."
+migrate = "Nothing changes by default. A read-only serializer overrides RecipeSerializer::is_special; a raw serializer whose recipes are all special is registered with register_special_raw_recipe_serializer."

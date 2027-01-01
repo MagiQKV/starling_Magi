@@ -3,7 +3,7 @@ pub(crate) mod tests {
 
     use sunrise_gameplay_common::game::server_side::dragon::tests::flying;
 
-    use sunrise_core::random::LegacyRandom;
+    use sunrise_core::random::{EntityRandom, LegacyRandom};
     use sunrise_gameplay_common::game::dragon_common::Phase;
 
     use crate::game::client_side::dragon_client::breath_puffs;
@@ -16,7 +16,7 @@ pub(crate) mod tests {
         let look = [0.0, -0.6, 0.8];
         let head = [10.0, 70.5, -3.0];
         let motion = [0.25, -0.05, 0.5];
-        let mut random = LegacyRandom::new(7);
+        let mut random = EntityRandom::own(LegacyRandom::new(7));
         let puffs = breath_puffs(
             &Phase::Landing { target: None },
             look,
@@ -49,7 +49,7 @@ pub(crate) mod tests {
         let look = [0.6, -0.0, 0.8];
         let head = [0.0, 65.5, 4.0];
         for (tick, want) in [(1, 0), (2, 48), (3, 0), (4, 48), (8, 48), (9, 0), (10, 0)] {
-            let mut random = LegacyRandom::new(11);
+            let mut random = EntityRandom::own(LegacyRandom::new(11));
             let puffs = breath_puffs(
                 &Phase::Flaming { ticks: tick },
                 look,
@@ -59,7 +59,7 @@ pub(crate) mod tests {
             );
             assert_eq!(puffs.len(), want, "flame tick {tick}");
         }
-        let mut random = LegacyRandom::new(11);
+        let mut random = EntityRandom::own(LegacyRandom::new(11));
         let puffs = breath_puffs(
             &Phase::Flaming { ticks: 2 },
             look,
@@ -84,7 +84,7 @@ pub(crate) mod tests {
     /// No other phase has a `doClientTick` that breathes.
     #[test]
     fn only_the_landing_and_flaming_phases_breathe() {
-        let mut random = LegacyRandom::new(3);
+        let mut random = EntityRandom::own(LegacyRandom::new(3));
         for phase in [
             flying(),
             Phase::Scanning { time: 5 },

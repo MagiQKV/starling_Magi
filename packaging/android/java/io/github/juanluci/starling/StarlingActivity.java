@@ -483,9 +483,18 @@ public class StarlingActivity extends NativeActivity {
                 && data.getData() != null) {
             // The game shows the copy arriving in its inbox, then the import.
             LauncherActivity.receive(this, data.getData(), null);
-        } else if (requestCode == PICK_DEEPSEEK && resultCode == RESULT_OK && data != null
-                && data.getData() != null) {
-            LauncherActivity.receiveInto(this, data.getData(), "deepseek-attach", null);
+        } else if (requestCode == PICK_DEEPSEEK && resultCode == RESULT_OK && data != null) {
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri uri = clip.getItemAt(i).getUri();
+                    if (uri != null) {
+                        LauncherActivity.receiveInto(this, uri, "deepseek-attach", null);
+                    }
+                }
+            } else if (data.getData() != null) {
+                LauncherActivity.receiveInto(this, data.getData(), "deepseek-attach", null);
+            }
         } else if (requestCode == PICK_SUNRISE && resultCode == RESULT_OK && data != null
                 && data.getData() != null) {
             SunriseImport.start(this, data.getData());
@@ -841,6 +850,7 @@ public class StarlingActivity extends NativeActivity {
                 Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 try {
                     startActivityForResult(intent, PICK_DEEPSEEK);
                 } catch (ActivityNotFoundException e) {

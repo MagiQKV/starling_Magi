@@ -54,9 +54,10 @@ fn registered_contents_and_rebuilt_tables_are_read_through_public_host() {
             .prepared()
             .to_path_buf();
         with_game_at(root, |game| {
+            game.with_turn(|game, lp| {
             let block = |id| mod_api::__private::block_key(id).unwrap();
             let fluid = |id| mod_api::__private::fluid_key(id).unwrap();
-            let host: &dyn Host = game;
+            let host: &dyn Host = &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
             let water = host
                 .cauldron_content_for_block(block("minecraft:water_cauldron"))
                 .unwrap();
@@ -126,6 +127,7 @@ fn registered_contents_and_rebuilt_tables_are_read_through_public_host() {
                 2000
             );
             assert_eq!(old.of_fluid("test:honey").unwrap().1.total, 2000);
+        });
         });
     });
 }

@@ -29,6 +29,13 @@ fn assert_staged_fits<P>() {
     }
 }
 
+impl Incoming {
+    /// A payload whose callback runs on the receiving thread rather than as a main root.
+    pub fn runs_on_receiver(&self) -> bool {
+        matches!(self.body, Body::Payload(_)) && self.receiver.thread != HandlerThread::Main
+    }
+}
+
 /// Called by the physical receiving executor. Main events use its ordinary ordered stream.
 pub fn dispatch_client<Ev: ClientEvent>(
     incoming: Incoming,
@@ -38,13 +45,30 @@ pub fn dispatch_client<Ev: ClientEvent>(
     dispatch_on(incoming, endpoint, main);
 }
 
-/// A hosted guest's receiver: its delivery keeps the physical identity main orders on.
+/// A hosted guest's receiver; a play receiver gets back a main root the full queue refused.
 pub fn dispatch_server<Ev: HostedEvent>(
     incoming: Incoming,
     endpoint: Endpoint,
     main: ServerQueue<Ev>,
-) {
-    dispatch_on(incoming, endpoint, main);
+) -> Option<Incoming> {
+    if main.conn.is_none() {
+        dispatch_on(incoming, endpoint, main);
+        return None;
+    }
+    assert_staged_fits::<<ServerQueue<Ev> as MainRoute<Ev>>::Prepared>();
+    let connection = endpoint.transport().connection.as_ref()?;
+    // A root given back earlier still holds its receiving turn: it runs before those behind it.
+    let turn = if incoming.turn.is_some() {
+        Some(incoming)
+    } else {
+        connection.queue_payload(incoming)
+    };
+    if let Some(incoming) = turn
+        && let Some(held) = execute_hosted(incoming, &endpoint, &main)
+    {
+        return Some(held);
+    }
+    dispatch_pending_server(&endpoint, &main)
 }
 
 fn dispatch_on<Ev, R: MainRoute<Ev>>(incoming: Incoming, endpoint: Endpoint, main: R) {
@@ -85,9 +109,62 @@ pub fn dispatch_pending_client<Ev: ClientEvent>(endpoint: &Endpoint, main: &Clie
     dispatch_pending_on(endpoint, main);
 }
 
-/// The pooled play receiver calls this from its existing maintenance turn.
-pub fn dispatch_pending_server<Ev: HostedEvent>(endpoint: &Endpoint, main: &ServerQueue<Ev>) {
-    dispatch_pending_on(endpoint, main);
+/// The pooled play receiver's maintenance turn; it gets back a main root the full queue refused.
+pub fn dispatch_pending_server<Ev: HostedEvent>(
+    endpoint: &Endpoint,
+    main: &ServerQueue<Ev>,
+) -> Option<Incoming> {
+    if main.conn.is_none() {
+        dispatch_pending_on(endpoint, main);
+        return None;
+    }
+    let connection = endpoint.transport().connection.as_ref()?;
+    if !connection.payloads_pending() {
+        return None;
+    }
+    while let Some(incoming) = connection.next_payload() {
+        if let Some(held) = execute_hosted(incoming, endpoint, main) {
+            return Some(held);
+        }
+    }
+    None
+}
+
+/// [`execute`] for a hosted play receiver, except a main root the full queue refuses comes back.
+fn execute_hosted<Ev: HostedEvent>(
+    incoming: Incoming,
+    endpoint: &Endpoint,
+    main: &ServerQueue<Ev>,
+) -> Option<Incoming> {
+    if incoming.runs_on_receiver() || !incoming.epoch.active() || incoming.receiver.poisoned() {
+        execute(incoming, endpoint, main, None, |reason| {
+            endpoint.disconnect(reason);
+        });
+        return None;
+    }
+    let epoch = incoming.epoch.clone();
+    match main
+        .events
+        .prepare(Ev::delivery(main.conn, main.endpoint.clone(), incoming))
+    {
+        Ok(prepared) => publish_main::<Ev, _>(&epoch, main, prepared, |reason| {
+            endpoint.disconnect(reason);
+        }),
+        Err(refused) if refused.reason == super::ingress::Refusal::Pressure => {
+            return Some(refused.value.into_incoming());
+        }
+        // A closed queue refuses it again there, with the usual report.
+        Err(refused) => execute(
+            refused.value.into_incoming(),
+            endpoint,
+            main,
+            None,
+            |reason| {
+                endpoint.disconnect(reason);
+            },
+        ),
+    }
+    None
 }
 
 fn dispatch_pending_on<Ev, R: MainRoute<Ev>>(endpoint: &Endpoint, main: &R) {
@@ -114,7 +191,7 @@ fn execute<Ev, R: MainRoute<Ev>>(
     if !incoming.epoch.active() {
         return;
     }
-    if matches!(incoming.body, Body::Work(_)) || incoming.receiver.thread == HandlerThread::Main {
+    if !incoming.runs_on_receiver() {
         // The callback may have panicked while this delivery waited for its ordered turn.
         if incoming.receiver.poisoned() {
             return;
@@ -136,23 +213,13 @@ fn execute<Ev, R: MainRoute<Ev>>(
             }
         }
         let epoch = incoming.epoch.clone();
-        let prepared = match main.prepare(incoming, credit) {
-            Ok(prepared) => prepared,
+        match main.prepare(incoming, credit) {
+            Ok(prepared) => publish_main::<Ev, _>(&epoch, main, prepared, disconnect),
             Err((error, work_failure)) => {
                 if work_failure.is_none() {
                     disconnect(failure(&format!("payload main refused: {error:?}")));
                 }
-                return;
             }
-        };
-        // The value stays outside the closure if invalidated before publication.
-        let mut prepared = Some(prepared);
-        let result = epoch.with_active(|| main.publish(prepared.take().unwrap()));
-        drop(prepared);
-        if let Some(Err(error)) = result {
-            let reason = error.reason();
-            drop(error);
-            disconnect(failure(&format!("payload main refused: {reason:?}")));
         }
         return;
     }
@@ -225,6 +292,23 @@ fn execute<Ev, R: MainRoute<Ev>>(
                 None => {}
             }
         }
+    }
+}
+/// Publish a prepared main root under its epoch; a refusal ends the session through `disconnect`.
+fn publish_main<Ev, R: MainRoute<Ev>>(
+    epoch: &super::connection::Epoch,
+    main: &R,
+    prepared: R::Prepared,
+    disconnect: impl FnOnce(Text),
+) {
+    // The value stays outside the closure if invalidated before publication.
+    let mut prepared = Some(prepared);
+    let result = epoch.with_active(|| main.publish(prepared.take().unwrap()));
+    drop(prepared);
+    if let Some(Err(error)) = result {
+        let reason = error.reason();
+        drop(error);
+        disconnect(failure(&format!("payload main refused: {reason:?}")));
     }
 }
 fn handler_failed(incoming: &Incoming, error: &str) -> Option<Text> {

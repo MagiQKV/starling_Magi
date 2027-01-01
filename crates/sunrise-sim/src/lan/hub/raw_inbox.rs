@@ -1,115 +1,128 @@
 //! Ordered raw/ordinary receiving turns and physical input ownership.
 use super::*;
+use crate::store::{occupant::ServerOccupant, riding::RidingGraph};
 
 pub(super) struct PacketDrain {
-    pub(super) conns: Vec<u32>,
+    // Each connection with the incarnation it had when the pass began: a reused number is skipped.
+    pub(super) conns: Vec<(u32, crate::lan::track::ConnIncarnation)>,
     pub(super) next: usize,
     pub(super) started: bool,
     // Ordinary action deferral survives raw yields until this guest turn ends.
     pub(super) movement_held: bool,
-    // While a spectator's turn travels, remember where to finish the other
-    // connections in this pass.
-    spectator_source: Option<String>,
+    // The entry the pass last paused at to enter its level: pausing there again skips it.
+    routed: Option<usize>,
 }
 
 impl Hub {
-    fn drains_in(&self, g: &Guest) -> bool {
-        self.watches(g) || (g.respawning && g.dimension == self.config.dimension)
+    /// The level whose pass handles `g`'s packets: its own, while it is placed, held or respawning there.
+    fn drain_dimension(g: &Guest) -> Option<&str> {
+        (g.watches_level(&g.dimension) || g.respawning).then_some(g.dimension.as_str())
     }
 
-    /// Handle the players in this level's packets (`ServerGamePacketListenerImpl`
-    /// for each), before the level's scheduled block ticks so a place landed in
-    /// the same tick as a falling block's schedule still sees the support
-    /// (#4510). `tick_level` then syncs what those packets (and the block ticks)
-    /// changed.
-    pub fn drain_packets(&mut self, ctx: &mut TickCtx) -> Vec<HostEvent> {
-        let mut events = Vec::new();
-        let mut pass = self.packet_drain.take().unwrap_or_else(|| PacketDrain {
+    /// `MinecraftServer.processQueuedPackets`, once per server tick before any level: freezes every connection with its incarnation, in guest order.
+    pub fn begin_ingress(&mut self) {
+        if self.packet_drain.is_some() {
+            log::error!("a packet pass began while the last one was still paused");
+        }
+        self.packet_drain = Some(PacketDrain {
             conns: self
                 .guests
                 .iter()
-                .filter(|g| self.drains_in(g))
-                .map(|g| g.conn)
+                .map(|g| (g.conn, g.incarnation()))
                 .collect(),
             next: 0,
             started: false,
             movement_held: false,
-            spectator_source: None,
+            routed: None,
         });
-        if !pass.started {
-            // A travelling spectator's turn ended and the original level is back.
-            pass.spectator_source = None;
-        }
-        while let Some(&conn) = pass.conns.get(pass.next) {
-            // A game turn may close the physical endpoint before its Left event
-            // reaches the next frozen poll. Do not apply input in that incarnation.
+    }
+
+    /// Continues this tick's packet pass in `ctx.level` against `riding`, the authoritative seat graph, pausing for a game turn or when the next connection lives elsewhere ([`Self::packet_resume_dimension`]).
+    pub fn drain_packets(
+        &mut self,
+        ctx: &mut TickCtx,
+        players: &mut impl PlayerProgress,
+        riding: &RidingGraph<ServerOccupant>,
+    ) -> Vec<HostEvent> {
+        let mut events = Vec::new();
+        let level = ctx.level;
+        let Some(mut pass) = self.packet_drain.take() else {
+            return events;
+        };
+        while let Some(&(conn, incarnation)) = pass.conns.get(pass.next) {
+            // A game turn may close the physical endpoint before its Left event reaches the next poll.
             if let Some(i) = self.guests.connection_index(conn)
+                && self.guests[i].incarnation() == incarnation
                 && !self.discard_closed_input(i)
-                && self.drains_in(&self.guests[i])
+                && let Some(here) = Self::drain_dimension(&self.guests[i])
+                    .map(|dimension| dimension == self.row(level).key.id())
             {
-                let g = &self.guests[i];
-                let frozen = g.handover.is_some() || g.held || g.respawning;
-                if frozen {
-                    self.keep_acknowledgements(i, &mut events);
-                }
-                if self.process_inbox(
-                    i,
-                    ctx,
-                    &mut events,
-                    !pass.started,
-                    &mut pass.movement_held,
-                    &mut pass.spectator_source,
-                ) {
-                    pass.started = true;
-                    self.packet_drain = Some(pass);
-                    return events;
-                }
-                if !frozen && self.here(&self.guests[i]) {
-                    self.tick_floating(i, &mut events);
+                if !here {
+                    if pass.routed != Some(pass.next) {
+                        pass.routed = Some(pass.next);
+                        self.packet_drain = Some(pass);
+                        return events;
+                    }
+                    log::error!(
+                        "connection {conn}'s packets wait in {}, which the pass could not enter",
+                        self.guests[i].dimension
+                    );
+                } else {
+                    pass.routed = None;
+                    let g = &self.guests[i];
+                    let frozen = g.handover.is_some() || g.held || g.respawning;
+                    if frozen {
+                        self.keep_acknowledgements(i, &mut events, &*players);
+                    }
+                    // A spectator's teleport is followed through the guest's own level instead.
+                    let mut travelled = None;
+                    if self.process_inbox_with_riding(
+                        i,
+                        ctx,
+                        &mut events,
+                        !pass.started,
+                        &mut pass.movement_held,
+                        &mut travelled,
+                        players,
+                        riding,
+                    ) {
+                        pass.started = true;
+                        self.packet_drain = Some(pass);
+                        return events;
+                    }
+                    if !frozen && self.here(level, &self.guests[i]) {
+                        self.tick_floating_with_riding(i, &mut events, &*players, riding);
+                    }
                 }
             }
             pass.next += 1;
             pass.started = false;
             pass.movement_held = false;
-            if pass
-                .spectator_source
-                .as_deref()
-                .is_some_and(|source| source != self.config.dimension.as_str())
-            {
-                self.packet_drain = Some(pass);
-                return events;
-            }
-            pass.spectator_source = None;
+            pass.routed = None;
         }
         events
     }
 
-    /// A UUID teleport resumes the same connection in its new level, then restores
-    /// the source level before the pass advances to the next connection.
+    /// Where the paused pass resumes: its current connection's level (a UUID teleport's destination included), or `None` to stay.
     pub fn packet_resume_dimension(&self) -> Option<&str> {
         let pass = self.packet_drain.as_ref()?;
-        let source = pass.spectator_source.as_deref()?;
-        if pass.started
-            && let Some(guest) = self.guest(pass.conns[pass.next])
-        {
-            return Some(&guest.dimension);
-        }
-        Some(source)
+        let &(conn, incarnation) = pass.conns.get(pass.next)?;
+        Self::drain_dimension(self.guest_exact(conn, incarnation)?)
     }
 
-    /// A game turn must finish before continuing the packet pass.
-    /// Resuming drains only the frozen inbox turn: no poll, maintenance or world tick.
+    /// This tick's packet pass has connections left; resuming drains only the frozen pass, with no poll, maintenance or world tick.
     pub fn packets_paused(&self) -> bool {
         self.packet_drain.is_some()
     }
 
-    pub(super) fn bind_raw_player(&self, guest: &Guest, entity_id: i32) {
+    pub(super) fn bind_raw_player(&self, guest: &Guest) {
         if let Some(epoch) = self.payload_player_epoch {
             guest
                 .sender
                 .payload_transport()
                 .bind_player(mod_api::__private::game::player_ref(
-                    mod_api::EntityRef::new(epoch, entity_id as u32),
+                    epoch,
+                    crate::lan::player_record::PlayerRecordMint::mint(guest.player),
                     guest.uuid,
                 ));
         }
@@ -120,7 +133,7 @@ impl Hub {
         delivery: Box<crate::raw_payloads::Delivery>,
         credit: crate::raw_payloads::ingress::ReceiveLease<NetEvent>,
         events: &mut Vec<HostEvent>,
-        credits: &mut Vec<crate::raw_payloads::ingress::ReceiveLease<NetEvent>>,
+        credits: &mut Vec<crate::lan::guest::InputCredit>,
     ) {
         if let Some(conn) = delivery.conn {
             self.update_guest(conn, |g| {
@@ -130,7 +143,7 @@ impl Hub {
             });
         } else {
             events.push(HostEvent::RawPayload(delivery));
-            credits.push(credit);
+            credits.push(credit.into());
         }
     }
 }
@@ -154,9 +167,9 @@ pub(super) fn yield_raw(
     delivery: Box<crate::raw_payloads::Delivery>,
     credit: crate::raw_payloads::ingress::ReceiveLease<NetEvent>,
     events: &mut Vec<HostEvent>,
-    credits: &mut Vec<crate::raw_payloads::ingress::ReceiveLease<NetEvent>>,
+    credits: &mut Vec<crate::lan::guest::InputCredit>,
 ) -> bool {
-    credits.push(credit);
+    credits.push(credit.into());
     if !delivery.incoming.epoch.active() {
         return false;
     }

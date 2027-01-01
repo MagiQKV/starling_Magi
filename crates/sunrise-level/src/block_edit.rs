@@ -103,7 +103,7 @@ impl World {
         let mut out = Outcome::default();
         let mut publication = BulkPublication::default();
         // the runs of each chunk, in order, and the chunks in the order they were first named
-        let mut by_chunk: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
+        let mut by_chunk: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default(); // LOOKUP
         let mut order = Vec::new();
         for (i, r) in runs.iter().enumerate() {
             if r.y1 < r.y0 {
@@ -118,7 +118,7 @@ impl World {
                 })
                 .push(i as u32);
         }
-        let mut filter_memo: FxHashMap<usize, Memo> = FxHashMap::default();
+        let mut filter_memo: FxHashMap<usize, Memo> = FxHashMap::default(); // LOOKUP
         let mut tracked_memo = Memo::default();
         let mut values: Vec<Option<Box<[u32; 4096]>>> = Vec::new();
         let mut changed: Vec<bool> = Vec::new();

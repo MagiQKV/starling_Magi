@@ -1,6 +1,8 @@
 #[cfg(test)]
 pub(crate) mod block_entity_data_tests;
 #[cfg(test)]
+pub(crate) mod block_event_tests;
+#[cfg(test)]
 pub(crate) mod chat_audit_tests;
 #[cfg(test)]
 pub(crate) mod claimed_item_use_tests;
@@ -275,20 +277,17 @@ pub(crate) mod tests {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         mod_platform::testing::with_mods(mods, || {
             crate::game::native_entity_refs::tests::with_client_game(|game| {
-                let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-                game.connect_local(client, "avatar-tick-client").unwrap();
-                let remote = game.client.remote.as_mut().unwrap();
-                let kind = remote.player_type.as_ref().unwrap().clone();
-                for id in [66, 67] {
-                    remote.level_players.insert(id, id as u128);
-                    game.common.entities.mobs.push(sunrise_sim::mobs::Mob::new(
-                        id as u32,
-                        kind.clone(),
-                        sunrise_core::geometry::Vec3::ZERO,
-                        0.0,
-                    ));
-                }
-                game.tick_remote_entities(false);
+                game.with_here(|game, lp| {
+                    let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                    game.connect_local(lp, client, "avatar-tick-client")
+                        .unwrap();
+                    for id in [66, 67] {
+                        let remote = game.client.remote.as_mut().unwrap();
+                        remote.level_players.insert(id, id as u128);
+                        game.spawn_entity(lp, id, "minecraft:player", [0.0; 3], [0.0; 3]);
+                    }
+                    game.tick_remote_entities(lp, false);
+                });
             });
         });
         assert_eq!(
@@ -336,15 +335,17 @@ pub(crate) mod tests {
     /// client sends) and writer.
     pub(crate) fn connect_menu_test(
         game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+        lp: &mut sunrise_client_gameplay::game::ClientTurn,
     ) -> (
         sunrise_protocol::connection::ConnReader,
         sunrise_protocol::connection::ConnWriter,
     ) {
-        connect_play_test(game, |_, _| {})
+        connect_play_test(game, lp, |_, _| {})
     }
 
     pub(crate) fn connect_play_test(
         game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+        lp: &mut sunrise_client_gameplay::game::ClientTurn,
         configure: impl FnOnce(
             &mut sunrise_protocol::connection::ConnReader,
             &mut sunrise_protocol::connection::ConnWriter,
@@ -357,12 +358,13 @@ pub(crate) mod tests {
         game.options.execution_role =
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client;
         let (client, server) = Pipe::pair();
-        game.connect_local(client, "MenuReadTest").unwrap();
-        finish_play_test(game, Connection::local(server), configure)
+        game.connect_local(lp, client, "MenuReadTest").unwrap();
+        finish_play_test(game, lp, Connection::local(server), configure)
     }
 
     pub(crate) fn finish_play_test(
         game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+        lp: &mut sunrise_client_gameplay::game::ClientTurn,
         server: sunrise_protocol::connection::Connection,
         configure: impl FnOnce(
             &mut sunrise_protocol::connection::ConnReader,
@@ -399,16 +401,27 @@ pub(crate) mod tests {
         ));
         reader.recv().unwrap();
         reader.recv().unwrap();
+        writer
+            .send(
+                &cfg::Clientbound::RegistryData(
+                    sunrise_client_gameplay::game::client_side::remote_tags::built_in_damage_types(
+                    ),
+                )
+                .encode(),
+            )
+            .unwrap();
         configure(&mut reader, &mut writer);
         writer
             .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
             .unwrap();
-        game.acknowledge_test_configuration();
+        game.acknowledge_test_configuration(lp);
         let (id, body) = reader.recv().unwrap();
         assert!(matches!(
             cfg::Serverbound::decode(id, &body).unwrap(),
             cfg::Serverbound::FinishConfiguration(_)
         ));
+        // The play listener's registries publish before any play packet a test then hands in.
+        game.drain_test_remote_join(lp);
         (reader, writer)
     }
 
@@ -442,6 +455,7 @@ pub(crate) mod tests {
     #[cfg(test)]
     pub(crate) fn spawn_menu_test(
         game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+        lp: &mut sunrise_client_gameplay::game::ClientTurn,
     ) -> sunrise_protocol::packets::play::SpawnInfo {
         use sunrise_client::level_loading::Reason;
         use sunrise_client_gameplay::game::client_side::remote_client::session_state::RemoteDimensionEntry;
@@ -458,11 +472,11 @@ pub(crate) mod tests {
             portal_cooldown: 0,
             sea_level: 63,
         };
-        game.enter_remote_dimension(&spawn, RemoteDimensionEntry::Login, Reason::Other);
         let remote = game.client.remote.as_mut().unwrap();
-        remote.logged_in = true;
         remote.entity_id = 7;
         remote.profile = 42;
+        game.enter_remote_dimension(lp, &spawn, RemoteDimensionEntry::Login, Reason::Other);
+        game.client.remote.as_mut().unwrap().logged_in = true;
         spawn
     }
 
@@ -552,54 +566,58 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.world = World::new(game.res.facts().air, 1);
-        for x in -1..=1 {
-            for z in -1..=1 {
-                game.world
-                    .chunks
-                    .insert((x, z), Arc::new(Chunk::empty(x, z)));
+        game.with_turn(|game, lp| {
+            game.replace_world_for_test(lp, World::new(game.res.facts().air, 1));
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((x, z), Arc::new(Chunk::empty(x, z)));
+                }
             }
-        }
-        game.sync_tick_chunks();
-        game.set_mode_id(0);
-        game.player = None;
-        game.selected = 0;
-        let target = game
-            .pack
-            .assets
-            .registry
-            .default_state("ruby:frame")
-            .unwrap();
-        for (i, name) in ["ruby:empty", "ruby:filled"].iter().enumerate() {
-            let pos = [i as i32 * 2, 70, 0];
-            let hit = sunrise_gameplay_common::game::Hit {
-                pos,
+            game.sync_tick_chunks(lp);
+            game.set_mode_id(lp, 0);
+            lp.common.pl.player.clear();
+            lp.common.pl.selected = 0;
+            let target = game
+                .pack
+                .assets
+                .registry
+                .default_state("ruby:frame")
+                .unwrap();
+            for (i, name) in ["ruby:empty", "ruby:filled"].iter().enumerate() {
+                let pos = [i as i32 * 2, 70, 0];
+                let hit = sunrise_gameplay_common::game::Hit {
+                    pos,
+                    face: [0, 1, 0],
+                    inside: false,
+                    point: [f64::from(pos[0]) + 0.5, 70.0, 0.5],
+                };
+                let stack = ItemStack::new(name, 2);
+                assert_eq!(game.items().get(name).unwrap().block, Some(target));
+                *game.held_mut(&mut lp.common) = Some(stack);
+                assert!(game.use_hand(lp, Some(&hit)).unwrap());
+                assert_eq!(lp.common.lv.world.block(pos[0], pos[1], pos[2]), target);
+                let held = game.held(&lp.common).unwrap();
+                assert_eq!((&*held.item, held.count), (*name, 1));
+            }
+            let blocked = sunrise_gameplay_common::game::Hit {
+                pos: [0, 70, 0],
                 face: [0, 1, 0],
                 inside: false,
-                point: [f64::from(pos[0]) + 0.5, 70.0, 0.5],
+                point: [0.5, 71.0, 0.5],
             };
-            let stack = ItemStack::new(name, 2);
-            assert_eq!(game.items().get(name).unwrap().block, Some(target));
-            *game.held_mut() = Some(stack);
-            assert!(game.use_hand(Some(&hit)).unwrap());
-            assert_eq!(game.world.block(pos[0], pos[1], pos[2]), target);
-            let held = game.held().unwrap();
-            assert_eq!((&*held.item, held.count), (*name, 1));
-        }
-        let blocked = sunrise_gameplay_common::game::Hit {
-            pos: [0, 70, 0],
-            face: [0, 1, 0],
-            inside: false,
-            point: [0.5, 71.0, 0.5],
-        };
-        game.set_mode_id(2);
-        let before = game.held().cloned();
-        game.use_hand(Some(&blocked)).unwrap();
-        assert_eq!(
-            game.held(),
-            before.as_ref(),
-            "adventure refusal keeps the alias stack"
-        );
+            game.set_mode_id(lp, 2);
+            let before = game.held(&lp.common).cloned();
+            game.use_hand(lp, Some(&blocked)).unwrap();
+            assert_eq!(
+                game.held(&lp.common),
+                before.as_ref(),
+                "adventure refusal keeps the alias stack"
+            );
+        });
         drop(game);
 
         let settings = Settings::default();
@@ -639,47 +657,62 @@ pub(crate) mod tests {
         )
         .unwrap();
         let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-        client.connect_local(pipe, "AliasTest").unwrap();
-        client.world = World::new(client.res.facts().air, 1);
-        for x in -1..=1 {
-            for z in -1..=1 {
-                client
-                    .world
-                    .chunks
-                    .insert((x, z), Arc::new(Chunk::empty(x, z)));
-            }
-        }
-        client.set_local_mode(sunrise_command::args::GameMode::Survival);
-        client.player = None;
-        client.selected = 0;
-        let target = client
-            .pack
-            .assets
-            .registry
-            .default_state("ruby:frame")
-            .unwrap();
-        for (i, name) in ["ruby:empty", "ruby:filled"].iter().enumerate() {
-            let pos = [i as i32 * 2, 70, 0];
-            let hit = sunrise_gameplay_common::game::Hit {
-                pos,
-                face: [0, 1, 0],
-                inside: false,
-                point: [f64::from(pos[0]) + 0.5, 70.0, 0.5],
-            };
-            let stack = ItemStack::new(name, 2);
-            assert_eq!(client.items().get(name).unwrap().block, Some(target));
-            let preview = client
-                .remote_can_place(&hit, &stack)
-                .expect("client predicts the alias");
-            assert_eq!([preview.pos.x, preview.pos.y, preview.pos.z], pos);
-            assert_eq!(
-                client.world.block(pos[0], pos[1], pos[2]),
-                client.res.facts().air,
-                "prediction is dry"
+        client.with_here(|client, lp| {
+            client.connect_local(lp, pipe, "AliasTest").unwrap();
+            let (dim, clock) = (
+                lp.common.lv.dim(),
+                sunrise_gameplay_common::game::clocks::ClockId::OVERWORLD,
             );
-        }
-        drop(client);
-        std::fs::remove_dir_all(root).unwrap();
+            drop(
+                sunrise_gameplay_common::game::CommonLevel::replace_lifetime(
+                    &mut lp.common.lv,
+                    dim,
+                    clock,
+                    World::new(client.res.facts().air, 1),
+                    &client.common.transactions,
+                ),
+            );
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((x, z), Arc::new(Chunk::empty(x, z)));
+                }
+            }
+            client.set_local_mode(lp, sunrise_command::args::GameMode::Survival);
+            lp.common.pl.player.clear();
+            lp.common.pl.selected = 0;
+            let target = client
+                .pack
+                .assets
+                .registry
+                .default_state("ruby:frame")
+                .unwrap();
+            for (i, name) in ["ruby:empty", "ruby:filled"].iter().enumerate() {
+                let pos = [i as i32 * 2, 70, 0];
+                let hit = sunrise_gameplay_common::game::Hit {
+                    pos,
+                    face: [0, 1, 0],
+                    inside: false,
+                    point: [f64::from(pos[0]) + 0.5, 70.0, 0.5],
+                };
+                let stack = ItemStack::new(name, 2);
+                assert_eq!(client.items().get(name).unwrap().block, Some(target));
+                let preview = client
+                    .remote_can_place(lp, &hit, &stack)
+                    .expect("client predicts the alias");
+                assert_eq!([preview.pos.x, preview.pos.y, preview.pos.z], pos);
+                assert_eq!(
+                    lp.common.lv.world.block(pos[0], pos[1], pos[2]),
+                    client.res.facts().air,
+                    "prediction is dry"
+                );
+            }
+            let _ = client;
+            std::fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[cfg(test)]
@@ -746,72 +779,79 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.init_remote_for_replay().unwrap();
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-        let me = game.client.remote.as_ref().unwrap().entity_id;
-        let speed = game.remote_effect_network_id("speed").unwrap();
-        let attribute = {
-            let p = game.player.as_ref().unwrap();
-            let key = p.attributes.key("minecraft:movement_speed").unwrap();
-            key.attribute().registry_id()
-        };
-        // Player.createAttributes: 0.1F.
-        let walking = f64::from(0.1f32);
-        // Speed II: 0.2 (a float) a level, multiplying the total.
-        let amount = f64::from(0.2f32) * 2.0;
-        let attributes = |sped: bool| {
-            C::UpdateAttributes(UpdateAttributes {
-                id: me,
-                values: vec![AttributeSnapshot {
-                    attribute,
-                    base: walking,
-                    modifiers: sped
-                        .then(|| AttributeModifier {
-                            id: "minecraft:effect.speed".into(),
-                            amount,
-                            operation: 2,
-                        })
-                        .into_iter()
-                        .collect(),
-                }],
-            })
-        };
-        // Each step: the packets of one server tick, then a client tick.
-        let mut step = |packets: Vec<C>| {
-            for packet in packets {
-                game.handle_packet(packet).unwrap();
-            }
-            game.tick_client_effects();
-            game.player
-                .as_mut()
-                .unwrap()
-                .attribute("minecraft:movement_speed")
-                .unwrap()
-        };
-        let effect = C::UpdateMobEffect(UpdateMobEffect {
-            id: me,
-            effect: speed,
-            amplifier: 1,
-            duration: 60,
-            flags: 2 | 4,
-        });
-        let fast = walking * (1.0 + amount);
-        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        let seen = [
-            step(vec![effect]),
-            step(vec![attributes(true)]),
-            step(Vec::new()),
-            step(vec![C::RemoveMobEffect(RemoveMobEffect {
+        game.with_here(|game, lp| {
+            game.init_remote_for_replay(lp).unwrap();
+            lp.common
+                .pl
+                .player
+                .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
+            let me = game.client.remote.as_ref().unwrap().entity_id;
+            let speed = game.remote_effect_network_id("speed").unwrap();
+            let attribute = {
+                let p = lp.common.pl.player.as_ref().unwrap();
+                let key = p.attributes.key("minecraft:movement_speed").unwrap();
+                key.attribute().registry_id()
+            };
+            // Player.createAttributes: 0.1F.
+            let walking = f64::from(0.1f32);
+            // Speed II: 0.2 (a float) a level, multiplying the total.
+            let amount = f64::from(0.2f32) * 2.0;
+            let attributes = |sped: bool| {
+                C::UpdateAttributes(UpdateAttributes {
+                    id: me,
+                    values: vec![AttributeSnapshot {
+                        attribute,
+                        base: walking,
+                        modifiers: sped
+                            .then(|| AttributeModifier {
+                                id: "minecraft:effect.speed".into(),
+                                amount,
+                                operation: 2,
+                            })
+                            .into_iter()
+                            .collect(),
+                    }],
+                })
+            };
+            // Each step: the packets of one server tick, then a client tick.
+            let mut step = |packets: Vec<C>| {
+                for packet in packets {
+                    game.handle_packet(lp, packet).unwrap();
+                }
+                game.tick_client_effects(lp);
+                lp.common
+                    .pl
+                    .player
+                    .as_mut()
+                    .unwrap()
+                    .attribute("minecraft:movement_speed")
+                    .unwrap()
+            };
+            let effect = C::UpdateMobEffect(UpdateMobEffect {
                 id: me,
                 effect: speed,
-            })]),
-            step(vec![attributes(false)]),
-        ];
-        let expected = [walking, fast, fast, fast, walking];
-        assert!(
-            seen.iter().zip(expected).all(|(&s, e)| close(s, e)),
-            "speed on each tick: {seen:?}, vanilla's client: {expected:?}"
-        );
+                amplifier: 1,
+                duration: 60,
+                flags: 2 | 4,
+            });
+            let fast = walking * (1.0 + amount);
+            let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+            let seen = [
+                step(vec![effect]),
+                step(vec![attributes(true)]),
+                step(Vec::new()),
+                step(vec![C::RemoveMobEffect(RemoveMobEffect {
+                    id: me,
+                    effect: speed,
+                })]),
+                step(vec![attributes(false)]),
+            ];
+            let expected = [walking, fast, fast, fast, walking];
+            assert!(
+                seen.iter().zip(expected).all(|(&s, e)| close(s, e)),
+                "speed on each tick: {seen:?}, vanilla's client: {expected:?}"
+            );
+        });
     }
 }
 

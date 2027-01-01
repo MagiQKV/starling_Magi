@@ -1,5 +1,5 @@
 //! `item_picked_up_post` on whole and partial pickups through the game's own pickup
-//! paths, the host's player (`tick_dropped_items`) and a LAN guest (`guest_pickups`),
+//! paths, the host's player (`tick_entities_walk`) and a LAN guest (`guest_pickups`),
 //! with literal counts.
 use mod_api::{
     Hooks, HostTransaction, ItemPickedUpEvent, ItemPickedUpPostEvent, ModEntry, ServerHost,
@@ -53,7 +53,7 @@ impl Hooks for Probe {
             .flatten();
         let (answer, action) = {
             let mut state = self.0.lock().unwrap();
-            state.touched.push((event.item.entity().id(), read));
+            state.touched.push((event.item.entity().id().get(), read));
             (state.answer, state.pre_action.clone())
         };
         match action {
@@ -88,7 +88,11 @@ impl Hooks for Probe {
         host: &mut dyn ServerHost,
         event: &mut ItemPickedUpPostEvent<'_>,
     ) {
-        self.0.lock().unwrap().posted.push(event.item.entity().id());
+        self.0
+            .lock()
+            .unwrap()
+            .posted
+            .push(event.item.entity().id().get());
         self.heard(
             host,
             event.item,
@@ -166,9 +170,20 @@ pub(crate) fn apples(room: u32) -> Option<ItemStack> {
     .filter(|stack| stack.count > 0)
 }
 
-pub(crate) fn clear_ground(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
-    while !game.entities.dropped.is_empty() {
-        game.remove_dropped(0);
+pub(crate) fn clear_ground(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
+    let items: Vec<_> = lp
+        .common
+        .lv
+        .bodies
+        .items
+        .iter()
+        .map(|(key, _)| key)
+        .collect();
+    for key in items {
+        game.remove_dropped(lp, key);
     }
 }
 
@@ -186,11 +201,13 @@ pub(crate) fn arm(probe: &Probe, case: &Case) {
 
 pub(crate) fn spawn(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     at: [f64; 3],
     case: &Case,
 ) -> u32 {
-    let level = game.level(game.dim.id()).unwrap();
+    let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
     game.level_spawn_item(
+        lp,
         level,
         at[0],
         at[1],
@@ -200,14 +217,20 @@ pub(crate) fn spawn(
     )
     .unwrap()
     .id()
+    .get()
 }
 
-pub(crate) fn ground(game: &sunrise_gameplay::game::ServerGame<'_>, id: u32) -> Option<u32> {
-    game.entities
-        .dropped
-        .iter()
-        .find(|item| item.core.id == id)
-        .map(|item| item.stack.count)
+pub(crate) fn ground(
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<u32> {
+    sunrise_gameplay_common::game::commands_common::body_by_id(
+        &lp.common.lv.store,
+        &lp.common.lv.bodies.items,
+        id,
+    )
+    .map(|item| item.stack.count)
 }
 
 pub(crate) fn with_probe(probe: &Probe, test: impl FnOnce()) {
@@ -218,20 +241,22 @@ pub(crate) fn with_probe(probe: &Probe, test: impl FnOnce()) {
 /// The host's player picks up through the lifted pass.
 pub(crate) fn host_case(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     probe: &Probe,
     case: &Case,
 ) -> Outcome {
-    clear_ground(game);
-    game.inventory
+    clear_ground(game, lp);
+    lp.common
+        .pl
+        .inventory
         .fill(Some(ItemStack::new("minecraft:stone", 64)));
-    game.offhand = Some(ItemStack::new("minecraft:stone", 64));
-    game.inventory[0] = apples(case.room);
+    lp.common.pl.offhand = Some(ItemStack::new("minecraft:stone", 64));
+    lp.common.pl.inventory[0] = apples(case.room);
     arm(probe, case);
-    let id = spawn(game, [1.5, 64.0, 1.5], case);
-    let mut round = game.native_tick_round();
-    game.tick_dropped_items(&mut round);
-    game.native_removals_flush();
-    let first = game.inventory[0].as_ref().map_or(0, |stack| {
+    let id = spawn(game, lp, [1.5, 64.0, 1.5], case);
+    game.tick_entities_walk(lp, true).unwrap();
+    game.native_removals_flush(lp);
+    let first = lp.common.pl.inventory[0].as_ref().map_or(0, |stack| {
         if &*stack.item == "minecraft:apple" {
             stack.count
         } else {
@@ -239,15 +264,20 @@ pub(crate) fn host_case(
         }
     });
     let notices = std::mem::take(&mut probe.0.lock().unwrap().notices);
-    (notices, ground(game, id), first)
+    (notices, ground(game, lp, id), first)
 }
 
 #[cfg(feature = "client")]
 #[allow(unused_imports)]
 pub(crate) use sunrise_client_gameplay::game::client_side::lan_actions_client::pickups::pickup_post_tests::host_animations;
 
-pub(crate) fn host_stat(game: &sunrise_gameplay::game::ServerGame<'_>) -> i64 {
-    game.stats
+pub(crate) fn host_stat(
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> i64 {
+    lp.common
+        .pl
+        .stats
         .values
         .get("minecraft:picked_up")
         .and_then(|items| items.get("minecraft:apple"))
@@ -257,45 +287,59 @@ pub(crate) fn host_stat(game: &sunrise_gameplay::game::ServerGame<'_>) -> i64 {
 /// Guest 12 picks up next to itself.
 pub(crate) fn guest_case(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     probe: &Probe,
     case: &Case,
 ) -> Outcome {
-    clear_ground(game);
+    clear_ground(game, lp);
     let room = case.room;
-    game.server
+    let key = game
+        .server
         .lan
-        .as_mut()
+        .as_ref()
         .unwrap()
         .hub
-        .update_guest(12, |guest| {
-            guest
-                .inventory
-                .fill(Some(ItemStack::new("minecraft:stone", 64)));
-            guest.offhand = Some(ItemStack::new("minecraft:stone", 64));
-            guest.inventory[0] = apples(room);
-        })
-        .unwrap();
+        .guest(12)
+        .unwrap()
+        .player;
+    let record = game.server.players.get_mut(key).unwrap();
+    record
+        .common
+        .inventory
+        .fill(Some(ItemStack::new("minecraft:stone", 64)));
+    record.common.offhand = Some(ItemStack::new("minecraft:stone", 64));
+    record.common.inventory[0] = apples(room);
     arm(probe, case);
-    let id = spawn(game, [3.0, 64.0, 5.0], case);
+    let id = spawn(game, lp, [3.0, 64.0, 5.0], case);
     let gi = game.guest_index(12).unwrap();
-    game.guest_pickups(gi);
+    game.guest_pickups(lp, gi);
     if case.kill {
         assert!(
-            game.entity(id).is_none(),
+            game.entity(lp, id).is_none(),
             "Post discard takes effect immediately"
         );
     }
-    game.native_removals_flush();
-    let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
-    let first = guest.inventory[0].as_ref().map_or(0, |stack| {
-        if &*stack.item == "minecraft:apple" {
-            stack.count
-        } else {
-            0
-        }
-    });
+    game.native_removals_flush(lp);
+    let key = game
+        .server
+        .lan
+        .as_ref()
+        .unwrap()
+        .hub
+        .guest(12)
+        .unwrap()
+        .player;
+    let first = game.server.players.get(key).unwrap().common.inventory[0]
+        .as_ref()
+        .map_or(0, |stack| {
+            if &*stack.item == "minecraft:apple" {
+                stack.count
+            } else {
+                0
+            }
+        });
     let notices = std::mem::take(&mut probe.0.lock().unwrap().notices);
-    (notices, ground(game, id), first)
+    (notices, ground(game, lp, id), first)
 }
 
 #[test]
@@ -304,88 +348,93 @@ fn guest_pickup_tells_whole_and_partial_pickups_and_keeps_listener_changes() {
     let probe = Probe::default();
     with_probe(&probe, || {
         sunrise_gameplay::game::native_guest_turn_tests::with_resident_guests(|game| {
-            // The whole stack goes in: one post notice naming guest 12, original 8.
-            assert_eq!(
-                guest_case(game, &probe, &CASE),
-                (vec![(12, 8, None)], None, 64)
-            );
+            game.with_turn(|game, lp| {
+                // The whole stack goes in: one post notice naming guest 12, original 8.
+                assert_eq!(
+                    guest_case(game, lp, &probe, &CASE),
+                    (vec![(12, 8, None)], None, 64)
+                );
 
-            // 8 offered, 5 fit: one post notice, original 8 (untouched by the insertion),
-            // remainder 3.
-            let partial = Case { room: 5, ..CASE };
-            assert_eq!(
-                guest_case(game, &probe, &partial),
-                (vec![(12, 8, Some(3))], Some(3), 64)
-            );
+                // 8 offered, 5 fit: one post notice, original 8 (untouched by the insertion),
+                // remainder 3.
+                let partial = Case { room: 5, ..CASE };
+                assert_eq!(
+                    guest_case(game, lp, &probe, &partial),
+                    (vec![(12, 8, Some(3))], Some(3), 64)
+                );
 
-            // The listener on a partial pickup raises the remainder to 6: the entity keeps 6.
-            let raised = Case {
-                raise: Some(6),
-                ..partial
-            };
-            assert_eq!(
-                guest_case(game, &probe, &raised),
-                (vec![(12, 8, Some(3))], Some(6), 64)
-            );
+                // The listener on a partial pickup raises the remainder to 6: the entity keeps 6.
+                let raised = Case {
+                    raise: Some(6),
+                    ..partial
+                };
+                assert_eq!(
+                    guest_case(game, lp, &probe, &raised),
+                    (vec![(12, 8, Some(3))], Some(6), 64)
+                );
 
-            // The listener on a partial pickup empties the remainder: the entity goes.
-            let emptied = Case {
-                empty: true,
-                ..partial
-            };
-            assert_eq!(
-                guest_case(game, &probe, &emptied),
-                (vec![(12, 8, Some(3))], None, 64)
-            );
+                // The listener on a partial pickup empties the remainder: the entity goes.
+                let emptied = Case {
+                    empty: true,
+                    ..partial
+                };
+                assert_eq!(
+                    guest_case(game, lp, &probe, &emptied),
+                    (vec![(12, 8, Some(3))], None, 64)
+                );
 
-            // The listener on a partial pickup kills the entity: it stays gone, with no panic.
-            let killed = Case {
-                kill: true,
-                ..partial
-            };
-            assert_eq!(
-                guest_case(game, &probe, &killed),
-                (vec![(12, 8, Some(3))], None, 64)
-            );
+                // The listener on a partial pickup kills the entity: it stays gone, with no panic.
+                let killed = Case {
+                    kill: true,
+                    ..partial
+                };
+                assert_eq!(
+                    guest_case(game, lp, &probe, &killed),
+                    (vec![(12, 8, Some(3))], None, 64)
+                );
 
-            // Refused by `item_picked_up`: nothing is told.
-            let refused = Case {
-                answer: TriState::False,
-                ..CASE
-            };
-            assert_eq!(guest_case(game, &probe, &refused), (vec![], Some(8), 56));
+                // Refused by `item_picked_up`: nothing is told.
+                let refused = Case {
+                    answer: TriState::False,
+                    ..CASE
+                };
+                assert_eq!(
+                    guest_case(game, lp, &probe, &refused),
+                    (vec![], Some(8), 56)
+                );
 
-            // A full inventory takes nothing, even when `True` forces the pickup.
-            let full = Case { room: 0, ..CASE };
-            assert_eq!(guest_case(game, &probe, &full), (vec![], Some(8), 0));
-            let forced = Case {
-                answer: TriState::True,
-                room: 0,
-                delay: 40,
-                ..CASE
-            };
-            assert_eq!(guest_case(game, &probe, &forced), (vec![], Some(8), 0));
+                // A full inventory takes nothing, even when `True` forces the pickup.
+                let full = Case { room: 0, ..CASE };
+                assert_eq!(guest_case(game, lp, &probe, &full), (vec![], Some(8), 0));
+                let forced = Case {
+                    answer: TriState::True,
+                    room: 0,
+                    delay: 40,
+                    ..CASE
+                };
+                assert_eq!(guest_case(game, lp, &probe, &forced), (vec![], Some(8), 0));
 
-            // The listener puts 3 back: the entity stays with 3.
-            let raised = Case {
-                raise: Some(3),
-                ..CASE
-            };
-            assert_eq!(
-                guest_case(game, &probe, &raised),
-                (vec![(12, 8, None)], Some(3), 64)
-            );
+                // The listener puts 3 back: the entity stays with 3.
+                let raised = Case {
+                    raise: Some(3),
+                    ..CASE
+                };
+                assert_eq!(
+                    guest_case(game, lp, &probe, &raised),
+                    (vec![(12, 8, None)], Some(3), 64)
+                );
 
-            // The listener puts 3 back, then kills the entity: it stays gone, with no panic.
-            let killed = Case {
-                raise: Some(3),
-                kill: true,
-                ..CASE
-            };
-            assert_eq!(
-                guest_case(game, &probe, &killed),
-                (vec![(12, 8, None)], None, 64)
-            );
+                // The listener puts 3 back, then kills the entity: it stays gone, with no panic.
+                let killed = Case {
+                    raise: Some(3),
+                    kill: true,
+                    ..CASE
+                };
+                assert_eq!(
+                    guest_case(game, lp, &probe, &killed),
+                    (vec![(12, 8, None)], None, 64)
+                );
+            });
         });
     });
 }
@@ -393,23 +442,23 @@ fn guest_pickup_tells_whole_and_partial_pickups_and_keeps_listener_changes() {
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
-use sunrise_gameplay_common::game::native_ticks::NativeTicksGameExt1 as _;
-
 fn ground_state(
-    game: &sunrise_gameplay::game::ServerGame<'_>,
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
     id: u32,
 ) -> Option<(String, u32, i32)> {
-    game.entities
-        .dropped
-        .iter()
-        .find(|item| item.core.id == id)
-        .map(|item| {
-            (
-                item.stack.item.to_string(),
-                item.stack.count,
-                item.pickup_delay,
-            )
-        })
+    sunrise_gameplay_common::game::commands_common::body_by_id(
+        &lp.common.lv.store,
+        &lp.common.lv.bodies.items,
+        id,
+    )
+    .map(|item| {
+        (
+            item.stack.item.to_string(),
+            item.stack.count,
+            item.pickup_delay,
+        )
+    })
 }
 
 /// Both the host-player and guest pickup paths share one NeoForge
@@ -423,21 +472,22 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
     let probe = Probe::default();
     with_probe(&probe, || {
         sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
+            game.with_turn(|game, lp| {
             game.build_registries();
             game.ui.dispatcher = sunrise_gameplay_common::game::chat_common::SessionDispatcher(
                 Arc::new(sunrise_command::vanilla::build_for(false, true)),
             );
-            game.player = Some(sunrise_sim::motion::PlayerMotion::new(
+            lp.common.pl.player.set_live(sunrise_sim::motion::PlayerMotion::new(
                 game.motion,
                 sunrise_core::geometry::Vec3::new(1.5, 64.0, 1.5),
             ));
             game.level.player_uuid = Some(sunrise_sim::lan::playerdata::uuid_ints(7));
-            game.server.lan_acting_uuid = Some(7);
-            game.server.lan_acting_name = Some("pickup_post".into());
+            game.server.players.forged_actor().uuid = Some(7);
+            game.server.players.forged_actor().name = Some("pickup_post".into());
             // The guest fixture reserves network IDs below the pickup entities.
             game.server.next_entity = game.server.next_entity.max(100);
             sunrise_gameplay::game::native_entity_refs::tests::fixture_resident_column(
-                &mut game.world,
+                &mut lp.common.lv.world,
                 (0, 0),
             );
 
@@ -453,48 +503,43 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                     [3.0, 64.0, 5.0]
                 };
 
-                let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                let run = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
                            case: &Case,
                            pre_action: PreAction,
                            flush: bool|
                  -> (u32, Vec<Notice>, Option<(String, u32, i32)>, u32) {
-                    clear_ground(game);
+                    clear_ground(game, lp);
                     if is_host {
-                        game.inventory
+                        lp.common.pl
+                            .inventory
                             .fill(Some(ItemStack::new("minecraft:stone", 64)));
-                        game.offhand = Some(ItemStack::new("minecraft:stone", 64));
-                        game.inventory[0] = apples(case.room);
+                        lp.common.pl.offhand = Some(ItemStack::new("minecraft:stone", 64));
+                        lp.common.pl.inventory[0] = apples(case.room);
                     } else {
                         let room = case.room;
-                        game.server
-                            .lan
-                            .as_mut()
-                            .unwrap()
-                            .hub
-                            .update_guest(12, |guest| {
-                                guest
-                                    .inventory
-                                    .fill(Some(ItemStack::new("minecraft:stone", 64)));
-                                guest.offhand = Some(ItemStack::new("minecraft:stone", 64));
-                                guest.inventory[0] = apples(room);
-                            })
-                            .unwrap();
+                        let key = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap().player;
+                        let record = game.server.players.get_mut(key).unwrap();
+                        record
+                            .common
+                            .inventory
+                            .fill(Some(ItemStack::new("minecraft:stone", 64)));
+                        record.common.offhand = Some(ItemStack::new("minecraft:stone", 64));
+                        record.common.inventory[0] = apples(room);
                     }
                     arm(&probe, case);
                     probe.0.lock().unwrap().pre_action = pre_action;
-                    let id = spawn(game, at, case);
+                    let id = spawn(game, lp, at, case);
                     if is_host {
-                        let mut round = game.native_tick_round();
-                        game.tick_dropped_items(&mut round);
+                        game.tick_entities_walk(lp, true).unwrap();
                     } else {
                         let gi = game.guest_index(12).unwrap();
-                        game.guest_pickups(gi);
+                        game.guest_pickups(lp, gi);
                     }
                     if flush {
-                        game.native_removals_flush();
+                        game.native_removals_flush(lp);
                     }
                     let first = if is_host {
-                        game.inventory[0].as_ref().map_or(0, |stack| {
+                        lp.common.pl.inventory[0].as_ref().map_or(0, |stack| {
                             if &*stack.item == "minecraft:apple" {
                                 stack.count
                             } else {
@@ -502,13 +547,12 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                             }
                         })
                     } else {
+                        let key = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap().player;
                         game.server
-                            .lan
-                            .as_ref()
+                            .players
+                            .get(key)
                             .unwrap()
-                            .hub
-                            .guest(12)
-                            .unwrap()
+                            .common
                             .inventory[0]
                             .as_ref()
                             .map_or(0, |stack| {
@@ -520,13 +564,13 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                             })
                     };
                     let notices = std::mem::take(&mut probe.0.lock().unwrap().notices);
-                    (id, notices, ground_state(game, id), first)
+                    (id, notices, ground_state(game, lp, id), first)
                 };
 
                 // 1. Pre stack read & replacement on False veto: entity keeps replacement, no pickup.
                 let (id, notices, ground_after, first) = run(
                     game,
-                    &Case {
+                    lp, &Case {
                         answer: TriState::False,
                         ..CASE
                     },
@@ -555,7 +599,7 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                 // Post sees original 8 / remainder 3, and entity keeps replacement emerald(5).
                 let (_, notices, ground_after, first) = run(
                     game,
-                    &Case { room: 5, ..CASE },
+                    lp, &Case { room: 5, ..CASE },
                     PreAction::SetStack(replacement.clone()),
                     true,
                 );
@@ -573,7 +617,7 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                         &ItemStack::new(kind, count),
                     );
                     let (_, notices, ground_after, first) =
-                        run(game, &CASE, PreAction::SetStack(replacement), true);
+                        run(game, lp, &CASE, PreAction::SetStack(replacement), true);
                     assert_eq!(notices, vec![(expected_player, 8, None)]);
                     assert_eq!(first, 64, "the inventory took the eight captured apples");
                     assert_eq!(ground_after, Some((kind.into(), count, 0)));
@@ -581,7 +625,7 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                 // An aborted setter doesn't replace the captured stack.
                 let (_, notices, ground_after, first) = run(
                     game,
-                    &CASE,
+                    lp, &CASE,
                     PreAction::AbortStackWrite(replacement.clone()),
                     true,
                 );
@@ -592,7 +636,7 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                 // 4. Pre empty set_stack(None) on False veto: entity stays resident with empty air stack.
                 let (_, notices, ground_after, first) = run(
                     game,
-                    &Case {
+                    lp, &Case {
                         answer: TriState::False,
                         ..CASE
                     },
@@ -606,7 +650,7 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                 // 5. Pre empty set_stack(None) on partial pickup: pre-event apples inserted,
                 // entity keeps empty air stack instead of being overwritten with remainder apples.
                 let (_, notices, ground_after, first) =
-                    run(game, &Case { room: 5, ..CASE }, PreAction::ClearStack, true);
+                    run(game, lp, &Case { room: 5, ..CASE }, PreAction::ClearStack, true);
                 assert_eq!(notices, vec![(expected_player, 8, Some(3))]);
                 assert_eq!(first, 64);
                 assert_eq!(ground_after, Some(("minecraft:air".into(), 0, 0)));
@@ -614,7 +658,7 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                 // 6. Pre explicit cooldown with False veto: delay is preserved, no pickup.
                 let (_, notices, ground_after, first) = run(
                     game,
-                    &Case {
+                    lp, &Case {
                         answer: TriState::False,
                         ..CASE
                     },
@@ -627,7 +671,7 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
 
                 // 7. Pre explicit cooldown with Default: live post-hook delay blocks pickup.
                 let (_, notices, ground_after, first) =
-                    run(game, &CASE, PreAction::SetDelay(25), true);
+                    run(game, lp, &CASE, PreAction::SetDelay(25), true);
                 assert_eq!(notices, vec![]);
                 assert_eq!(first, 56);
                 assert_eq!(ground_after, Some(("minecraft:apple".into(), 8, 25)));
@@ -635,7 +679,7 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                 // 8. Default needs exactly zero, while True overrides a negative delay.
                 let (_, notices, ground_after, first) = run(
                     game,
-                    &Case { delay: 40, ..CASE },
+                    lp, &Case { delay: 40, ..CASE },
                     PreAction::SetDelay(-5),
                     true,
                 );
@@ -645,7 +689,7 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                 for (delay, answer) in [(0, TriState::Default), (-5, TriState::True)] {
                     let (_, notices, ground_after, first) = run(
                         game,
-                        &Case {
+                        lp, &Case {
                             delay: 40,
                             answer,
                             ..CASE
@@ -659,19 +703,19 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                 }
 
                 // 9. Pre removal via EntityRef::discard: no pickup, no Post, entity flushed away.
-                let (id, notices, _, first) = run(game, &CASE, PreAction::Discard, false);
+                let (id, notices, _, first) = run(game, lp, &CASE, PreAction::Discard, false);
                 assert_eq!(notices, vec![]);
                 assert_eq!(first, 56);
                 assert!(
-                    game.entity(id).is_none(),
+                    game.entity(lp, id).is_none(),
                     "discarded item is logically removed immediately"
                 );
-                game.native_removals_flush();
-                assert_eq!(ground_state(game, id), None);
+                game.native_removals_flush(lp);
+                assert_eq!(ground_state(game, lp, id), None);
 
                 // 10. Pre removal via /kill: no pickup, no Post, and never resurrected.
                 let (_, notices, ground_after, first) =
-                    run(game, &CASE, PreAction::KillCommand, false);
+                    run(game, lp, &CASE, PreAction::KillCommand, false);
                 assert_eq!(notices, vec![]);
                 assert_eq!(first, 56);
                 assert_eq!(
@@ -679,6 +723,7 @@ fn pre_pickup_edits_and_removals_match_on_host_and_guest() {
                     "/kill in Pre must not be resurrected on return"
                 );
             }
+        })
         });
     });
 }

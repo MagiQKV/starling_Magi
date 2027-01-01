@@ -20,7 +20,7 @@ pub struct SpringFeature {
     requires_below: bool,
     rocks: i32,
     holes: i32,
-    valid: Arc<BTreeSet<BlockStateId>>,
+    valid: Arc<BTreeSet<BlockStateId>>, // LOOKUP
     air: [BlockStateId; 3],
 }
 impl SpringFeature {

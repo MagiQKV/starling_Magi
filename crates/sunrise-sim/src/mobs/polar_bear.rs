@@ -9,7 +9,7 @@
 use sunrise_core::{geometry::Vec3, random::RandomSource};
 
 use super::{
-    Mob, MobWorld, Species, Who,
+    EntityBase, Mob, MobSyncedRef, MobWorld, Species, Who,
     goals::{
         Cx, Float, FollowParent, Goal, HurtByTarget, LookAtPlayer, MOVE, MeleeAttack,
         NearestTarget, Panic, RandomLookAround, Stroll, goal_clone,
@@ -41,27 +41,27 @@ pub fn register(m: &mut Mob) {
             .interval(20)
             .follow_scale(0.5)
             .reach()
-            .gate(|m, _| !m.is_baby())
+            .gate(|m, _, _| !m.is_baby())
             .when(cub_nearby)
             .named("PolarBearAttackPlayersGoal"),
     );
     t.add(
         3,
-        NearestTarget::player(true).when(|m, _| m.extra.anger > 0 && m.extra.flag2),
+        NearestTarget::player(true).when(|m, _, _| m.extra.anger > 0 && m.extra.flag2),
     );
     t.add(
         4,
         NearestTarget::species(&[Species::Fox], true)
             .interval(10)
             .reach()
-            .when(|m, _| !m.is_baby()),
+            .when(|m, _, _| !m.is_baby()),
     );
 }
 
 /// `PolarBearAttackPlayersGoal.canUse`: a polar bear cub within 8 blocks
 /// (4 up and down).
-fn cub_nearby(m: &Mob, w: &MobWorld) -> bool {
-    let area = m.bounds().inflate(Vec3::new(8.0, 4.0, 8.0));
+fn cub_nearby(m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
+    let area = m.bounds(base).inflate(Vec3::new(8.0, 4.0, 8.0));
     w.others_near(area)
         .any(|s| s.species == Species::PolarBear && s.baby && s.bounds.intersects(area))
 }
@@ -78,7 +78,8 @@ impl Goal for PolarBearPanic {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        (m.is_baby() || environmental_panic(m)) && self.0.can_use(m, cx)
+        (m.is_baby() || environmental_panic(m, cx.base, cx.level.damage_tags()))
+            && self.0.can_use(m, cx)
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
@@ -95,10 +96,14 @@ impl Goal for PolarBearPanic {
 }
 /// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES` (`armadillo::environmental`), or
 /// burning.
-fn environmental_panic(m: &Mob) -> bool {
-    m.is_on_fire()
+fn environmental_panic(
+    m: &Mob,
+    base: &EntityBase,
+    tags: &sunrise_game_data::tags::TagGeneration,
+) -> bool {
+    m.is_on_fire(base)
         || m.last_damage.is_some_and(|(d, t)| {
-            super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40
+            super::armadillo::environmental(&d, tags) && i64::from(base.tick_count) - t <= 40
         })
 }
 
@@ -110,7 +115,12 @@ pub fn set_standing(m: &mut Mob, standing: bool) {
 /// `PolarBear.playWarningSound`.
 fn play_warning_sound(m: &mut Mob, cx: &mut Cx) {
     if m.extra.counter <= 0 {
-        m.voice("entity.polar_bear.warning", cx.events);
+        m.voice(
+            cx.base,
+            cx.synced.read(),
+            "entity.polar_bear.warning",
+            cx.events,
+        );
         m.extra.counter = 40;
     }
 }
@@ -125,14 +135,17 @@ pub fn check_and_perform_attack(
     t: &TargetInfo,
     cx: &mut Cx,
 ) {
-    if *until_attack <= 0 && m.within_melee_range(cx.w, t) && m.sees(cx.w, who) {
+    if *until_attack <= 0
+        && m.within_melee_range(cx.base, cx.synced.read(), cx.w, t)
+        && m.sees(cx.base, cx.w, who)
+    {
         *until_attack = cooldown;
         super::ai::do_hurt_target(m, who, cx);
         set_standing(m, false);
         return;
     }
     let reach = t.bounds.size().x as f32 + 3.0;
-    if m.distance_sqr(t.position) < f64::from(reach * reach) {
+    if m.distance_sqr(cx.base, t.position) < f64::from(reach * reach) {
         if *until_attack <= 0 {
             set_standing(m, false);
             *until_attack = cooldown;
@@ -174,7 +187,7 @@ pub fn stand_box_scale(m: &Mob) -> f32 {
 
 /// `PolarBear.tick`: the stand animation, the warning sound's delay and
 /// `NeutralMob.updatePersistentAnger`.
-pub fn ai_step(m: &mut Mob, w: &MobWorld) {
+pub fn ai_step(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>, w: &MobWorld) {
     client_tick(m);
     if m.extra.counter > 0 {
         m.extra.counter -= 1;
@@ -187,7 +200,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld) {
     } else if m.extra.anger > 0 {
         m.extra.anger -= 1;
         if m.extra.anger == 0 {
-            stop_being_angry_with_world(m, Some(w));
+            stop_being_angry_with_world(m, Some((&mut *base, synced, w)));
         }
     }
     // A player in creative or spectator mode is forgiven at once.
@@ -195,12 +208,12 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld) {
         && w.selected_player()
             .is_some_and(|p| p.creative || p.spectator)
     {
-        stop_being_angry_with_world(m, Some(w));
+        stop_being_angry_with_world(m, Some((&mut *base, synced, w)));
     }
 }
 /// `NeutralMob.playerDied`: a bear angry at the player (its target, kept in
 /// `flag2` until the anger ends) stops.
-pub fn forgive_dead_player(m: &mut Mob) {
+pub fn forgive_dead_player(m: &mut Mob, _base: &EntityBase) {
     if m.extra.flag2 {
         stop_being_angry(m);
     }
@@ -210,11 +223,14 @@ fn stop_being_angry(m: &mut Mob) {
     stop_being_angry_with_world(m, None);
 }
 
-fn stop_being_angry_with_world(m: &mut Mob, world: Option<&MobWorld>) {
+fn stop_being_angry_with_world(
+    m: &mut Mob,
+    world: Option<(&mut EntityBase, MobSyncedRef<'_>, &MobWorld)>,
+) {
     m.ai.last_hurt_by = None;
     m.ai.last_hurt_by_ref = None;
-    if let Some(world) = world {
-        m.set_ai_target(world, None);
+    if let Some((base, synced, world)) = world {
+        m.set_ai_target(base, synced, world, None);
     } else {
         m.ai.target = None;
     }
@@ -231,7 +247,7 @@ mod tests {
     fn bear() -> Mob {
         let mut kind = kind();
         Arc::make_mut(&mut kind).species = Species::PolarBear;
-        Mob::new(1, kind, Vec3::ZERO, 0.0)
+        Mob::new(kind, 0.0)
     }
 
     fn rear(m: &mut Mob) {
@@ -294,18 +310,22 @@ mod freeze_panic_tests {
     #[test]
     fn freezing_and_a_hot_sulfur_cube_are_environmental() {
         let kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        let tags = sunrise_entity_data::damage::test_generation(&[]);
         for cause in [
             super::super::DamageKind::Freeze,
             super::super::DamageKind::SulfurCubeHot,
         ] {
-            let mut m = Mob::new(
+            let mut m = crate::mobs::TestMob::new(
                 1,
                 std::sync::Arc::new(kind.clone()),
                 sunrise_core::geometry::Vec3::ZERO,
                 0.0,
             );
-            m.last_damage = Some((super::super::Damage::of(cause), i64::from(m.age)));
-            assert!(environmental_panic(&m), "{cause:?}");
+            m.last_damage = Some((
+                super::super::Damage::of(cause),
+                i64::from(m.base.tick_count),
+            ));
+            assert!(environmental_panic(&m.mob, &m.base, &tags), "{cause:?}");
         }
     }
 }

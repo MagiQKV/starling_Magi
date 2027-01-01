@@ -35,17 +35,21 @@ pub(crate) fn with_game(check: impl FnOnce(&mut sunrise_gameplay::game::ServerGa
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
+    game.with_turn(|game, lp| {
+        game.build_registries();
 
-    game.set_allow_commands(true);
-    game.world.chunks.insert(
-        (0, 0),
-        std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-    );
-    game.block_ticks
-        .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
-        .unwrap();
-    assert!(game.run_command("forceload add 0 0"));
+        game.set_allow_commands(true);
+        lp.common.lv.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+        );
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command(lp, "forceload add 0 0"));
+    });
     check(&mut game);
 }
 
@@ -53,17 +57,18 @@ pub(crate) fn with_game(check: impl FnOnce(&mut sunrise_gameplay::game::ServerGa
 #[ignore = "daily"]
 fn item_replace_jukebox_accepts_music_disc_cat() {
     with_game(|game| {
-        assert!(game.run_command("setblock 4 200 4 jukebox"));
-        assert!(
-            game.run_command(
+        game.with_turn(|game, lp| {
+            assert!(game.run_command(lp, "setblock 4 200 4 jukebox"));
+            assert!(game.run_command(
+                lp,
                 "item replace block 4 200 4 container.0 with minecraft:music_disc_cat"
-            )
-        );
-        assert_eq!(
-            game.slot_get(&Slot::Block([4, 200, 4], 0))
-                .map(|s| (s.item.to_string(), s.count)),
-            Some(("minecraft:music_disc_cat".into(), 1))
-        );
+            ));
+            assert_eq!(
+                game.slot_get(lp, &Slot::Block([4, 200, 4], 0))
+                    .map(|s| (s.item.to_string(), s.count)),
+                Some(("minecraft:music_disc_cat".into(), 1))
+            );
+        });
     });
 }
 
@@ -71,23 +76,29 @@ fn item_replace_jukebox_accepts_music_disc_cat() {
 #[ignore = "daily"]
 fn loot_empty_replace_jukebox_preserves_music_disc_13() {
     with_game(|game| {
-        assert!(game.run_command("setblock 4 200 4 jukebox"));
-        assert!(
-            game.run_command("item replace block 4 200 4 container.0 with minecraft:music_disc_13")
-        );
-        assert_eq!(
-            game.slot_get(&Slot::Block([4, 200, 4], 0))
-                .unwrap()
-                .item
-                .as_ref(),
-            "minecraft:music_disc_13"
-        );
-        assert!(game.run_command(r#"loot replace block 4 200 4 container.0 1 loot {"pools":[]}"#));
-        assert_eq!(
-            game.slot_get(&Slot::Block([4, 200, 4], 0))
-                .map(|s| (s.item.to_string(), s.count)),
-            Some(("minecraft:music_disc_13".into(), 1))
-        );
+        game.with_turn(|game, lp| {
+            assert!(game.run_command(lp, "setblock 4 200 4 jukebox"));
+            assert!(game.run_command(
+                lp,
+                "item replace block 4 200 4 container.0 with minecraft:music_disc_13"
+            ));
+            assert_eq!(
+                game.slot_get(lp, &Slot::Block([4, 200, 4], 0))
+                    .unwrap()
+                    .item
+                    .as_ref(),
+                "minecraft:music_disc_13"
+            );
+            assert!(game.run_command(
+                lp,
+                r#"loot replace block 4 200 4 container.0 1 loot {"pools":[]}"#
+            ));
+            assert_eq!(
+                game.slot_get(lp, &Slot::Block([4, 200, 4], 0))
+                    .map(|s| (s.item.to_string(), s.count)),
+                Some(("minecraft:music_disc_13".into(), 1))
+            );
+        });
     });
 }
 
@@ -95,14 +106,16 @@ fn loot_empty_replace_jukebox_preserves_music_disc_13() {
 #[ignore = "daily"]
 fn loot_replace_furnace_fuel_refuses_non_fuel() {
     with_game(|game| {
-        assert!(game.run_command("setblock 4 200 4 furnace"));
-        assert!(game.run_command("item replace block 4 200 4 container.1 with minecraft:coal 3"));
-        assert!(game.run_command(r#"loot replace block 4 200 4 container.1 1 loot {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#));
+        game.with_turn(|game, lp| {
+        assert!(game.run_command(lp, "setblock 4 200 4 furnace"));
+        assert!(game.run_command(lp, "item replace block 4 200 4 container.1 with minecraft:coal 3"));
+        assert!(game.run_command(lp, r#"loot replace block 4 200 4 container.1 1 loot {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#));
         assert_eq!(
-            game.slot_get(&Slot::Block([4, 200, 4], 1))
+            game.slot_get(lp, &Slot::Block([4, 200, 4], 1))
                 .map(|s| (s.item.to_string(), s.count)),
             Some(("minecraft:coal".into(), 3))
         );
+    });
     });
 }
 
@@ -110,39 +123,41 @@ fn loot_replace_furnace_fuel_refuses_non_fuel() {
 #[ignore = "daily"]
 fn item_commands_bypass_block_acceptance() {
     with_game(|game| {
+        game.with_turn(|game, lp| {
         for slot in [1, 2] {
             // Destroy first so repeated rows also place a fresh container.
-            assert!(game.run_command("setblock 4 200 4 furnace destroy"));
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, "setblock 4 200 4 furnace destroy"));
+            assert!(game.run_command(lp, &format!(
                 "item replace block 4 200 4 container.{slot} with minecraft:diamond 2"
             )));
             assert_eq!(
-                game.slot_get(&Slot::Block([4, 200, 4], slot))
+                game.slot_get(lp, &Slot::Block([4, 200, 4], slot))
                     .map(|s| (s.item.to_string(), s.count)),
                 Some(("minecraft:diamond".into(), 2))
             );
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 r#"item modify block 4 200 4 container.{slot} {{"type":"minecraft:set_count","count":3}}"#
             )));
             assert_eq!(
-                game.slot_get(&Slot::Block([4, 200, 4], slot))
+                game.slot_get(lp, &Slot::Block([4, 200, 4], slot))
                     .map(|s| (s.item.to_string(), s.count)),
                 Some(("minecraft:diamond".into(), 3))
             );
         }
         for modify in [false, true] {
-            assert!(game.run_command("setblock 4 200 4 jukebox destroy"));
+            assert!(game.run_command(lp, "setblock 4 200 4 jukebox destroy"));
             assert!(game.run_command(
-                "item replace block 4 200 4 container.0 with minecraft:music_disc_cat"
+                lp, "item replace block 4 200 4 container.0 with minecraft:music_disc_cat"
             ));
             let command = if modify {
                 r#"item modify block 4 200 4 container.0 {"type":"minecraft:set_count","count":0}"#
             } else {
                 "item replace block 4 200 4 container.0 with minecraft:air"
             };
-            assert!(game.run_command(command));
-            assert!(game.slot_get(&Slot::Block([4, 200, 4], 0)).is_none());
+            assert!(game.run_command(lp, command));
+            assert!(game.slot_get(lp, &Slot::Block([4, 200, 4], 0)).is_none());
         }
+    })
     });
 }
 
@@ -150,6 +165,7 @@ fn item_commands_bypass_block_acceptance() {
 #[ignore = "daily"]
 fn empty_loot_preserves_restricted_slots_but_clears_chest() {
     with_game(|game| {
+        game.with_turn(|game, lp| {
         for (block, slot, item) in [
             ("furnace", 1, "coal"),
             ("furnace", 2, "iron_ingot"),
@@ -159,15 +175,15 @@ fn empty_loot_preserves_restricted_slots_but_clears_chest() {
             ("chest", 0, "diamond"),
         ] {
             // An unchanged block state makes `setblock ... replace` fail.
-            assert!(game.run_command(&format!("setblock 4 200 4 {block} destroy")));
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!("setblock 4 200 4 {block} destroy")));
+            assert!(game.run_command(lp, &format!(
                 "item replace block 4 200 4 container.{slot} with minecraft:{item}"
             )));
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 r#"loot replace block 4 200 4 container.{slot} 1 loot {{"pools":[]}}"#
             )));
             let actual = game
-                .slot_get(&Slot::Block([4, 200, 4], slot))
+                .slot_get(lp, &Slot::Block([4, 200, 4], slot))
                 .map(|s| (s.item.to_string(), s.count));
             let expected = if block == "chest" {
                 None
@@ -176,13 +192,14 @@ fn empty_loot_preserves_restricted_slots_but_clears_chest() {
             };
             assert_eq!(actual, expected, "{block} slot {slot}");
         }
-        assert!(game.run_command("setblock 4 200 4 chest destroy"));
-        assert!(game.run_command(r#"loot replace block 4 200 4 container.0 1 loot {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#));
+        assert!(game.run_command(lp, "setblock 4 200 4 chest destroy"));
+        assert!(game.run_command(lp, r#"loot replace block 4 200 4 container.0 1 loot {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#));
         assert_eq!(
-            game.slot_get(&Slot::Block([4, 200, 4], 0))
+            game.slot_get(lp, &Slot::Block([4, 200, 4], 0))
                 .map(|s| (s.item.to_string(), s.count)),
             Some(("minecraft:diamond".into(), 1))
         );
+    });
     });
 }
 
@@ -193,28 +210,35 @@ fn empty_loot_preserves_restricted_slots_but_clears_chest() {
 #[ignore = "daily"]
 fn loot_replace_mine_fills_an_accepting_slot_and_leaves_a_refusing_one() {
     with_game(|game| {
-        let slot = |game: &mut sunrise_gameplay::game::ServerGame<'_>, n| {
-            game.slot_get(&Slot::Block([4, 200, 4], n))
-                .map(|s| (s.item.to_string(), s.count))
-        };
-        assert!(game.run_command("setblock 4 200 4 furnace"));
-        // Accepts: a diamond pickaxe mines one coal out of coal ore, and coal is fuel.
-        assert!(game.run_command("setblock 6 200 4 coal_ore"));
-        assert!(game.run_command(
-            "loot replace block 4 200 4 container.1 1 mine 6 200 4 minecraft:diamond_pickaxe"
-        ));
-        assert_eq!(slot(game, 1), Some(("minecraft:coal".into(), 1)));
-        // Refuses: iron ore drops raw iron, which is not fuel; the coal stays.
-        assert!(game.run_command("setblock 6 200 4 iron_ore"));
-        assert!(game.run_command(
-            "loot replace block 4 200 4 container.1 1 mine 6 200 4 minecraft:diamond_pickaxe"
-        ));
-        assert_eq!(slot(game, 1), Some(("minecraft:coal".into(), 1)));
-        // The same drop goes into the input slot, which takes anything.
-        assert!(game.run_command(
-            "loot replace block 4 200 4 container.0 1 mine 6 200 4 minecraft:diamond_pickaxe"
-        ));
-        assert_eq!(slot(game, 0), Some(("minecraft:raw_iron".into(), 1)));
+        game.with_turn(|game, lp| {
+            let slot = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                        n| {
+                game.slot_get(lp, &Slot::Block([4, 200, 4], n))
+                    .map(|s| (s.item.to_string(), s.count))
+            };
+            assert!(game.run_command(lp, "setblock 4 200 4 furnace"));
+            // Accepts: a diamond pickaxe mines one coal out of coal ore, and coal is fuel.
+            assert!(game.run_command(lp, "setblock 6 200 4 coal_ore"));
+            assert!(game.run_command(
+                lp,
+                "loot replace block 4 200 4 container.1 1 mine 6 200 4 minecraft:diamond_pickaxe"
+            ));
+            assert_eq!(slot(game, lp, 1), Some(("minecraft:coal".into(), 1)));
+            // Refuses: iron ore drops raw iron, which is not fuel; the coal stays.
+            assert!(game.run_command(lp, "setblock 6 200 4 iron_ore"));
+            assert!(game.run_command(
+                lp,
+                "loot replace block 4 200 4 container.1 1 mine 6 200 4 minecraft:diamond_pickaxe"
+            ));
+            assert_eq!(slot(game, lp, 1), Some(("minecraft:coal".into(), 1)));
+            // The same drop goes into the input slot, which takes anything.
+            assert!(game.run_command(
+                lp,
+                "loot replace block 4 200 4 container.0 1 mine 6 200 4 minecraft:diamond_pickaxe"
+            ));
+            assert_eq!(slot(game, lp, 0), Some(("minecraft:raw_iron".into(), 1)));
+        });
     });
 }
 
@@ -224,25 +248,211 @@ fn loot_replace_mine_fills_an_accepting_slot_and_leaves_a_refusing_one() {
 #[ignore = "daily"]
 fn loot_replace_kill_fills_an_accepting_slot_and_leaves_a_refusing_one() {
     with_game(|game| {
-        let slot = |game: &mut sunrise_gameplay::game::ServerGame<'_>, n| {
-            game.slot_get(&Slot::Block([4, 200, 4], n))
-                .map(|s| (s.item.to_string(), s.count))
-        };
-        assert!(game.run_command("setblock 4 200 4 furnace"));
-        assert!(game.run_command("summon minecraft:sheep 8 200 8 {Sheared:1b,NoAI:1b}"));
-        assert!(game.run_command("item replace block 4 200 4 container.1 with minecraft:coal 3"));
-        // Refuses: mutton is not fuel.
-        assert!(game.run_command(
-            "loot replace block 4 200 4 container.1 1 kill @e[type=minecraft:sheep,limit=1]"
-        ));
-        assert_eq!(slot(game, 1), Some(("minecraft:coal".into(), 3)));
-        // Accepts: the input slot takes the mutton (one or two of it).
-        assert!(game.run_command(
-            "loot replace block 4 200 4 container.0 1 kill @e[type=minecraft:sheep,limit=1]"
-        ));
-        let (item, count) = slot(game, 0).expect("the input slot took the drop");
-        assert_eq!(item, "minecraft:mutton");
-        assert!((1..=2).contains(&count), "{count}");
+        game.with_turn(|game, lp| {
+            let slot = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                        n| {
+                game.slot_get(lp, &Slot::Block([4, 200, 4], n))
+                    .map(|s| (s.item.to_string(), s.count))
+            };
+            assert!(game.run_command(lp, "setblock 4 200 4 furnace"));
+            assert!(game.run_command(lp, "summon minecraft:sheep 8 200 8 {Sheared:1b,NoAI:1b}"));
+            assert!(game.run_command(
+                lp,
+                "item replace block 4 200 4 container.1 with minecraft:coal 3"
+            ));
+            // Refuses: mutton is not fuel.
+            assert!(game.run_command(
+                lp,
+                "loot replace block 4 200 4 container.1 1 kill @e[type=minecraft:sheep,limit=1]"
+            ));
+            assert_eq!(slot(game, lp, 1), Some(("minecraft:coal".into(), 3)));
+            // Accepts: the input slot takes the mutton (one or two of it).
+            assert!(game.run_command(
+                lp,
+                "loot replace block 4 200 4 container.0 1 kill @e[type=minecraft:sheep,limit=1]"
+            ));
+            let (item, count) = slot(game, lp, 0).expect("the input slot took the drop");
+            assert_eq!(item, "minecraft:mutton");
+            assert!((1..=2).contains(&count), "{count}");
+        });
+    });
+}
+
+fn with_prepared_game(check: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>)) {
+    let root = crate::prepared_test_root::prepared_root(&[]);
+    let scratch = tempfile::tempdir().unwrap();
+    let settings = Settings::default();
+    let loaded = load_resources(
+        sunrise_assets::resource_source::ResourceRoot::directory(root.clone()),
+        Vec::new(),
+        None,
+        &root,
+        &settings,
+        std::time::Instant::now(),
+        false,
+        sunrise_gameplay_common::game::execution_role::ExecutionRole::IntegratedServer,
+        &Progress::new(),
+        &mut |_, _| unreachable!(),
+    )
+    .unwrap();
+    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+    options.resources = root.clone();
+    options.game_dir = Some(scratch.path().to_path_buf());
+    options.execution_role =
+        sunrise_gameplay_common::game::execution_role::ExecutionRole::IntegratedServer;
+    let mut game = sunrise_gameplay::game::ServerGame::new(
+        &loaded.resources,
+        loaded.pack,
+        options,
+        settings.sim_settings(),
+        None,
+        crate::game::profile_resolver,
+    )
+    .unwrap();
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common.lv.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+        );
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command(lp, "forceload add 0 0"));
+    });
+    check(&mut game);
+}
+
+/// `HopperBlockEntity.setItem` and `AbstractFurnaceBlockEntity.setItem` (when overwriting
+/// slot 0 with the same item & components) omit `setChanged()`, so `/item replace block`
+/// does not schedule an adjacent comparator until a later neighbor update arrives, while
+/// `/loot insert` explicitly calls `container.setChanged()` and updates immediately.
+#[test]
+#[ignore = "daily"]
+fn hopper_and_furnace_item_replace_comparator_notifications_match_vanilla() {
+    use sunrise_core::{
+        position::BlockPos,
+        ticks::{TickArea, TickTypeId},
+    };
+    use sunrise_gameplay_common::game::GameGameExt1 as _;
+    let _publication = sunrise_sim::datapack_net::isolate_server_publication();
+    with_prepared_game(|game| {
+        game.with_turn(|game, lp| {
+            game.reload_datapacks(lp, true, &[]).unwrap();
+            let output = |lp: &sunrise_gameplay::game::server_side::ServerTurn, pos: BlockPos| {
+                lp.common
+                    .lv
+                    .block_ticks
+                    .comparator_outputs
+                    .get(&pos)
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let scheduled = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                             lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                             pos: BlockPos| {
+                let state = lp.common.lv.world.block(pos.x, pos.y, pos.z);
+                let kind = TickTypeId(u32::from(game.res.behaviours().block(state).0));
+                lp.common.lv.block_ticks.blocks.has_scheduled(pos, kind)
+            };
+            let tick = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                        pos: BlockPos| {
+                lp.common
+                    .lv
+                    .block_ticks
+                    .blocks
+                    .clear_area(TickArea::new(pos, pos));
+                game.with_level(lp, |b, level, ticks| {
+                    b.scheduled_block_tick(level, ticks, pos)
+                });
+            };
+
+            assert!(game.run_command(lp, "fill 2 199 3 14 199 7 minecraft:stone"));
+
+            // 1. Hopper + /item replace block: no comparator tick until a neighbor update,
+            // while still marking the chunk modified for save persistence.
+            let hopper_comp = BlockPos::new(4, 200, 5);
+            assert!(game.run_command(lp, "setblock 4 200 4 minecraft:hopper"));
+            assert!(game.run_command(lp, "setblock 4 200 5 minecraft:comparator[facing=north]"));
+            tick(game, lp, hopper_comp);
+            assert_eq!(output(lp, hopper_comp), 0);
+            assert!(!scheduled(game, lp, hopper_comp));
+
+            lp.common.lv.world.modified.clear();
+            assert!(game.run_command(
+                lp,
+                "item replace block 4 200 4 container.0 with minecraft:stone 64"
+            ));
+            assert!(lp.common.lv.world.modified.contains(&(0, 0)));
+            assert!(!scheduled(game, lp, hopper_comp));
+            assert_eq!(output(lp, hopper_comp), 0);
+            assert!(game.run_command(lp, "setblock 4 200 6 minecraft:stone"));
+            assert!(scheduled(game, lp, hopper_comp));
+            tick(game, lp, hopper_comp);
+            assert_eq!(output(lp, hopper_comp), 3);
+
+            // 2. Hopper + /loot insert: LootCommand calls container.setChanged() immediately.
+            let loot_hopper_comp = BlockPos::new(8, 200, 5);
+            assert!(game.run_command(lp, "setblock 8 200 4 minecraft:hopper"));
+            assert!(game.run_command(lp, "setblock 8 200 5 minecraft:comparator[facing=north]"));
+            tick(game, lp, loot_hopper_comp);
+            assert!(!scheduled(game, lp, loot_hopper_comp));
+
+            assert!(game.run_command(lp, "loot insert 8 200 4 loot minecraft:blocks/stone"));
+            assert!(scheduled(game, lp, loot_hopper_comp));
+            tick(game, lp, loot_hopper_comp);
+            assert_eq!(output(lp, loot_hopper_comp), 1);
+
+            // 3. Chest + /item replace block: BaseContainerBlockEntity calls setChanged().
+            let chest_comp = BlockPos::new(10, 200, 5);
+            assert!(game.run_command(lp, "setblock 10 200 4 minecraft:chest"));
+            assert!(game.run_command(lp, "setblock 10 200 5 minecraft:comparator[facing=north]"));
+            tick(game, lp, chest_comp);
+            assert!(!scheduled(game, lp, chest_comp));
+
+            assert!(game.run_command(
+                lp,
+                "item replace block 10 200 4 container.0 with minecraft:stone 64"
+            ));
+            assert!(scheduled(game, lp, chest_comp));
+            tick(game, lp, chest_comp);
+            assert_eq!(output(lp, chest_comp), 1);
+
+            // 4. Furnace slot 0: new item triggers comparator; same item & components does not,
+            // while still marking the chunk modified for save persistence.
+            let furnace_comp = BlockPos::new(12, 200, 5);
+            assert!(game.run_command(lp, "setblock 12 200 4 minecraft:furnace"));
+            assert!(game.run_command(lp, "setblock 12 200 5 minecraft:comparator[facing=north]"));
+            tick(game, lp, furnace_comp);
+            assert!(!scheduled(game, lp, furnace_comp));
+
+            assert!(game.run_command(
+                lp,
+                "item replace block 12 200 4 container.0 with minecraft:iron_ore 1"
+            ));
+            assert!(scheduled(game, lp, furnace_comp));
+            tick(game, lp, furnace_comp);
+            assert_eq!(output(lp, furnace_comp), 1);
+
+            lp.common.lv.world.modified.clear();
+            assert!(game.run_command(
+                lp,
+                "item replace block 12 200 4 container.0 with minecraft:iron_ore 64"
+            ));
+            assert!(lp.common.lv.world.modified.contains(&(0, 0)));
+            assert!(!scheduled(game, lp, furnace_comp));
+            assert_eq!(output(lp, furnace_comp), 1);
+
+            assert!(game.run_command(lp, "setblock 12 200 6 minecraft:stone"));
+            assert!(scheduled(game, lp, furnace_comp));
+            tick(game, lp, furnace_comp);
+            assert_eq!(output(lp, furnace_comp), 5);
+        });
     });
 }
 

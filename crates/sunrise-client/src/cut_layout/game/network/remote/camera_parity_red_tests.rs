@@ -62,22 +62,27 @@ pub(in crate::game) use crate::game::client_side::remote_client::tests::camera_p
 
 pub(in crate::game) fn add_player_info(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     id: i32,
     uuid: u128,
 ) {
-    game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
-        actions: 1, // ADD_PLAYER
-        entries: vec![play::PlayerInfo {
-            uuid,
-            name: Some(format!("Remote{id}")),
-            ..Default::default()
-        }],
-    }))
+    game.handle_packet(
+        lp,
+        C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+            actions: 1, // ADD_PLAYER
+            entries: vec![play::PlayerInfo {
+                uuid,
+                name: Some(format!("Remote{id}")),
+                ..Default::default()
+            }],
+        }),
+    )
     .unwrap();
 }
 
 pub(in crate::game) fn add_entity(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     id: i32,
     kind: &str,
     position: [f64; 3],
@@ -86,38 +91,45 @@ pub(in crate::game) fn add_entity(
 ) {
     let uuid = id as u128;
     if kind == "minecraft:player" {
-        add_player_info(game, id, uuid);
+        add_player_info(game, lp, id, uuid);
     }
     let kind_id = entity_type_id(game, kind);
     let y = pack_degrees(yaw);
     let p = pack_degrees(pitch);
-    game.handle_packet(C::AddEntity(play::AddEntity {
-        id,
-        uuid,
-        kind: kind_id,
-        position,
-        velocity: [0.0; 3],
-        pitch: p,
-        yaw: y,
-        head_yaw: y,
-        data: 0,
-    }))
+    game.handle_packet(
+        lp,
+        C::AddEntity(play::AddEntity {
+            id,
+            uuid,
+            kind: kind_id,
+            position,
+            velocity: [0.0; 3],
+            pitch: p,
+            yaw: y,
+            head_yaw: y,
+            data: 0,
+        }),
+    )
     .unwrap();
 }
 
 pub(in crate::game) fn sync_interaction_size(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     id: i32,
     width: f32,
     height: f32,
 ) {
-    game.handle_packet(C::SetEntityData(play::SetEntityData {
-        id,
-        values: vec![
-            (8, 3, EntityDataValue::Float(width)),
-            (9, 3, EntityDataValue::Float(height)),
-        ],
-    }))
+    game.handle_packet(
+        lp,
+        C::SetEntityData(play::SetEntityData {
+            id,
+            values: vec![
+                (8, 3, EntityDataValue::Float(width)),
+                (9, 3, EntityDataValue::Float(height)),
+            ],
+        }),
+    )
     .unwrap();
 }
 
@@ -193,54 +205,68 @@ pub(in crate::game) fn run_frozen_camera_partial_tick_matches_26_3_witness() {
     let witness = parity_witness();
     let frozen = &witness["camera_consumers"]["frozen_partial"];
     with_client_game(|game| {
-        let _server = setup_remote_overworld(game, 1, [0.5, 64.0, 0.5], true);
-        add_entity(
-            game,
-            2,
-            "minecraft:interaction",
-            [0.5, 300.0, 0.5],
-            0.0,
-            0.0,
-        );
-        add_entity(game, 3, "minecraft:creeper", [5.0, 64.0, 5.0], 0.0, 0.0);
-        add_entity(game, 4, "minecraft:minecart", [5.0, 64.0, 5.0], 0.0, 0.0);
-        game.handle_packet(C::SetPassengers(play::SetPassengers {
-            vehicle: 4,
-            passengers: vec![1],
-        }))
-        .unwrap();
-
-        game.clock.reset();
-        game.clock.set_frozen(true);
-        game.clock.tick_world_runs();
-        game.clock.end_frame(false);
-        // 3ms / 8ms = 0.375 exactly (0x3ec00000), matching real_partial_bits in witness.
-        let ran = game.clock.advance(std::time::Duration::from_millis(3), 8.0);
-        assert_eq!(ran, 0);
-        assert_eq!(
-            (game.clock.camera_fraction() as f32).to_bits(),
-            hex_f32(&frozen["real_partial_bits"]),
-            "setup residual must match real_partial_bits"
-        );
-
-        for (label, cam_id, key) in [
-            ("local_player", 1, "local_player_partial_bits"),
-            ("interaction", 2, "interaction_partial_bits"),
-            ("creeper", 3, "creeper_partial_bits"),
-            (
-                "minecart_with_player",
-                4,
-                "minecart_with_player_partial_bits",
-            ),
-        ] {
-            game.handle_packet(C::SetCamera(play::SetCamera { camera_id: cam_id }))
-                .unwrap();
-            assert_eq!(
-                (game.camera_partial_tick() as f32).to_bits(),
-                hex_f32(&frozen[key]),
-                "frozen camera partial tick for {label}"
+        game.with_here(|game, lp| {
+            let _server = setup_remote_overworld(game, lp, 1, [0.5, 64.0, 0.5], true);
+            add_entity(
+                game,
+                lp,
+                2,
+                "minecraft:interaction",
+                [0.5, 300.0, 0.5],
+                0.0,
+                0.0,
             );
-        }
+            add_entity(game, lp, 3, "minecraft:creeper", [5.0, 64.0, 5.0], 0.0, 0.0);
+            add_entity(
+                game,
+                lp,
+                4,
+                "minecraft:minecart",
+                [5.0, 64.0, 5.0],
+                0.0,
+                0.0,
+            );
+            game.handle_packet(
+                lp,
+                C::SetPassengers(play::SetPassengers {
+                    vehicle: 4,
+                    passengers: vec![1],
+                }),
+            )
+            .unwrap();
+
+            game.clock.reset();
+            game.clock.set_frozen(true);
+            game.clock.tick_world_runs();
+            game.clock.end_frame(false);
+            // 3ms / 8ms = 0.375 exactly (0x3ec00000), matching real_partial_bits in witness.
+            let ran = game.clock.advance(std::time::Duration::from_millis(3), 8.0);
+            assert_eq!(ran, 0);
+            assert_eq!(
+                (game.clock.camera_fraction() as f32).to_bits(),
+                hex_f32(&frozen["real_partial_bits"]),
+                "setup residual must match real_partial_bits"
+            );
+
+            for (label, cam_id, key) in [
+                ("local_player", 1, "local_player_partial_bits"),
+                ("interaction", 2, "interaction_partial_bits"),
+                ("creeper", 3, "creeper_partial_bits"),
+                (
+                    "minecart_with_player",
+                    4,
+                    "minecart_with_player_partial_bits",
+                ),
+            ] {
+                game.handle_packet(lp, C::SetCamera(play::SetCamera { camera_id: cam_id }))
+                    .unwrap();
+                assert_eq!(
+                    (game.camera_partial_tick(lp) as f32).to_bits(),
+                    hex_f32(&frozen[key]),
+                    "frozen camera partial tick for {label}"
+                );
+            }
+        })
     });
 }
 
@@ -255,32 +281,38 @@ pub(in crate::game) fn run_block_outline_requires_player_camera_26_3() {
     let witness = parity_witness();
     let outline = &witness["camera_consumers"]["block_outline"];
     with_client_game(|game| {
-        let _server = setup_remote_overworld(game, 1, [0.5, 64.0, 0.5], true);
-        game.handle_packet(C::GameEvent(play::GameEvent {
-            event: 3,
-            param: 1.0,
-        }))
-        .unwrap();
-        game.chat_ui_mut_for_test().hide_gui = false;
-        add_entity(
-            game,
-            2,
-            "minecraft:interaction",
-            [0.5, 300.0, 0.5],
-            0.0,
-            0.0,
-        );
-        add_entity(game, 3, "minecraft:creeper", [5.0, 64.0, 5.0], 0.0, 0.0);
-
-        for (label, cam_id) in [("local_player", 1), ("interaction", 2), ("creeper", 3)] {
-            game.handle_packet(C::SetCamera(play::SetCamera { camera_id: cam_id }))
-                .unwrap();
-            assert_eq!(
-                game.should_render_block_outline(),
-                outline[label].as_bool().unwrap(),
-                "should_render_block_outline for {label}"
+        game.with_here(|game, lp| {
+            let _server = setup_remote_overworld(game, lp, 1, [0.5, 64.0, 0.5], true);
+            game.handle_packet(
+                lp,
+                C::GameEvent(play::GameEvent {
+                    event: 3,
+                    param: 1.0,
+                }),
+            )
+            .unwrap();
+            game.chat_ui_mut_for_test().hide_gui = false;
+            add_entity(
+                game,
+                lp,
+                2,
+                "minecraft:interaction",
+                [0.5, 300.0, 0.5],
+                0.0,
+                0.0,
             );
-        }
+            add_entity(game, lp, 3, "minecraft:creeper", [5.0, 64.0, 5.0], 0.0, 0.0);
+
+            for (label, cam_id) in [("local_player", 1), ("interaction", 2), ("creeper", 3)] {
+                game.handle_packet(lp, C::SetCamera(play::SetCamera { camera_id: cam_id }))
+                    .unwrap();
+                assert_eq!(
+                    game.should_render_block_outline(lp),
+                    outline[label].as_bool().unwrap(),
+                    "should_render_block_outline for {label}"
+                );
+            }
+        })
     });
 }
 
@@ -306,9 +338,11 @@ pub(in crate::game) fn run_culling_near_plane_uses_max_of_fov_and_option_fov_26_
     );
 
     with_client_game(|game| {
+        game.with_here(|game, lp| {
         // Bottom stone_slab at [1,65,0] uses NEAR_PLANE_INTERSECTS_OUTLINE: 70-deg hits, 7-deg misses.
-        let _server = setup_remote_overworld(game, 1, [0.99, 63.6, 0.5], true);
-        game.world
+        let _server = setup_remote_overworld(game, lp, 1, [0.99, 63.6, 0.5], true);
+        lp.common.lv
+            .world
             .chunks
             .insert((0, 0), Arc::new(make_chunk(0, 0, 0, 0xF0)));
         let slab = game
@@ -317,17 +351,17 @@ pub(in crate::game) fn run_culling_near_plane_uses_max_of_fov_and_option_fov_26_
             .registry
             .default_state("minecraft:stone_slab")
             .unwrap();
-        game.world.set(1, 65, 0, slab).unwrap();
+        lp.common.lv.world.set(1, 65, 0, slab).unwrap();
 
-        game.yaw = 0.0;
-        game.pitch = 0.0;
+        lp.common.pl.yaw = 0.0;
+        lp.common.pl.pitch = 0.0;
         game.client.settings.fov = 70.0;
         game.chat_ui_mut_for_test().hide_gui = true;
         let hand_proj = sunrise_client::camera::hand_projection(70.0, 1280.0, 800.0, 512.0);
         for _ in 0..20 {
-            game.tick_fov();
+            game.tick_fov(lp);
         }
-        let baseline_quads = game.screen_quads(1.0, [1280, 800], 1.0, hand_proj);
+        let baseline_quads = game.screen_quads(lp, 1.0, [1280, 800], 1.0, hand_proj);
         assert!(
             baseline_quads
                 .iter()
@@ -335,19 +369,19 @@ pub(in crate::game) fn run_culling_near_plane_uses_max_of_fov_and_option_fov_26_
             "baseline 70-deg near plane must intersect stone_slab at x=1.0"
         );
 
-        game.inventory[0] = Some(ItemStack::new("minecraft:spyglass", 1));
-        game.selected = 0;
-        assert!(game.start_using_item());
+        lp.common.pl.inventory[0] = Some(ItemStack::new("minecraft:spyglass", 1));
+        lp.common.pl.selected = 0;
+        assert!(game.start_using_item(lp));
         for _ in 0..20 {
-            game.tick_fov();
+            game.tick_fov(lp);
         }
         let eye = [0.99, 65.22, 0.5];
         assert!(
-            game.fov_degrees(1.0, eye) < 15.0,
+            game.fov_degrees(lp, 1.0, eye) < 15.0,
             "spyglass must narrow render FOV well below option FOV 70"
         );
 
-        let quads = game.screen_quads(1.0, [1280, 800], 1.0, hand_proj);
+        let quads = game.screen_quads(lp, 1.0, [1280, 800], 1.0, hand_proj);
         assert!(
             quads
                 .iter()
@@ -355,10 +389,12 @@ pub(in crate::game) fn run_culling_near_plane_uses_max_of_fov_and_option_fov_26_
             "cull near plane must use max(fov, option_fov)=70 so stone_slab at x=1.0 is view-blocking"
         );
     });
+    });
 }
 
 pub(in crate::game) fn add_entity_with_data(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     id: i32,
     kind: &str,
     position: [f64; 3],
@@ -368,22 +404,25 @@ pub(in crate::game) fn add_entity_with_data(
 ) {
     let uuid = id as u128 + 1000;
     if kind == "minecraft:player" {
-        add_player_info(game, id, uuid);
+        add_player_info(game, lp, id, uuid);
     }
     let kind_id = entity_type_id(game, kind);
     let y = pack_degrees(yaw);
     let p = pack_degrees(pitch);
-    game.handle_packet(C::AddEntity(play::AddEntity {
-        id,
-        uuid,
-        kind: kind_id,
-        position,
-        velocity: [0.0; 3],
-        pitch: p,
-        yaw: y,
-        head_yaw: y,
-        data,
-    }))
+    game.handle_packet(
+        lp,
+        C::AddEntity(play::AddEntity {
+            id,
+            uuid,
+            kind: kind_id,
+            position,
+            velocity: [0.0; 3],
+            pitch: p,
+            yaw: y,
+            head_yaw: y,
+            data,
+        }),
+    )
     .unwrap();
 }
 
@@ -436,74 +475,79 @@ pub(in crate::game) fn run_camera_entity_excluded_from_pick_for_all_pickable_kin
         let cam_id = 700 + idx as i32;
 
         with_client_game(|game| {
-            let _server = setup_remote_overworld(game, 1, [50.5, 64.0, 50.5], true);
-            game.handle_packet(C::GameEvent(play::GameEvent {
-                event: 3,
-                param: 3.0,
-            }))
-            .unwrap();
-            game.entity_reach = 4.5;
-
-            add_entity_with_data(game, cam_id, kind, spawn_pos, 0.0, 0.0, data);
-            if kind == "minecraft:interaction" {
-                sync_interaction_size(game, cam_id, 1.0, 1.0);
-            }
-            game.handle_packet(C::SetCamera(play::SetCamera { camera_id: cam_id }))
+            game.with_here(|game, lp| {
+                let _server = setup_remote_overworld(game, lp, 1, [50.5, 64.0, 50.5], true);
+                game.handle_packet(
+                    lp,
+                    C::GameEvent(play::GameEvent {
+                        event: 3,
+                        param: 3.0,
+                    }),
+                )
                 .unwrap();
+                lp.common.pl.entity_reach = 4.5;
 
-            let snap = game
-                .spectated_camera_snapshot()
-                .unwrap_or_else(|| panic!("{name}: camera snapshot missing"));
-            assert_eq!(
-                snap.position.map(f64::to_bits),
-                vec3_bits_expected(&tc["camera_pos_bits"]),
-                "{name}: camera_pos_bits"
-            );
-            assert_eq!(
-                snap.eye_height.to_bits(),
-                hex_f32(&tc["camera_eye_height_bits"]),
-                "{name}: camera_eye_height_bits"
-            );
-            assert_eq!(
-                snap.y_rot.to_bits(),
-                hex_f32(&tc["camera_yRot_bits"]),
-                "{name}: camera_yRot_bits"
-            );
-            assert_eq!(
-                snap.x_rot.to_bits(),
-                hex_f32(&tc["camera_xRot_bits"]),
-                "{name}: camera_xRot_bits"
-            );
+                add_entity_with_data(game, lp, cam_id, kind, spawn_pos, 0.0, 0.0, data);
+                if kind == "minecraft:interaction" {
+                    sync_interaction_size(game, lp, cam_id, 1.0, 1.0);
+                }
+                game.handle_packet(lp, C::SetCamera(play::SetCamera { camera_id: cam_id }))
+                    .unwrap();
 
-            assert!(
-                game.native_lifecycle.epoch().is_some(),
-                "{name}: world epoch must be live for client pick"
-            );
-            game.refresh_client_pick(1.0);
-            assert_eq!(
-                game.crosshair_entity_id(),
-                None,
-                "{name}: camera entity must be excluded from crosshair_entity_id when alone"
-            );
-            assert_eq!(
-                game.spectator_click_target(),
-                None,
-                "{name}: camera entity must be excluded from spectator_click_target when alone"
-            );
+                let snap = game
+                    .spectated_camera_snapshot(lp)
+                    .unwrap_or_else(|| panic!("{name}: camera snapshot missing"));
+                assert_eq!(
+                    snap.position.map(f64::to_bits),
+                    vec3_bits_expected(&tc["camera_pos_bits"]),
+                    "{name}: camera_pos_bits"
+                );
+                assert_eq!(
+                    snap.eye_height.to_bits(),
+                    hex_f32(&tc["camera_eye_height_bits"]),
+                    "{name}: camera_eye_height_bits"
+                );
+                assert_eq!(
+                    snap.y_rot.to_bits(),
+                    hex_f32(&tc["camera_yRot_bits"]),
+                    "{name}: camera_yRot_bits"
+                );
+                assert_eq!(
+                    snap.x_rot.to_bits(),
+                    hex_f32(&tc["camera_xRot_bits"]),
+                    "{name}: camera_xRot_bits"
+                );
 
-            add_entity_with_data(game, 900, "minecraft:creeper", target_feet, 0.0, 0.0, 0);
-            game.refresh_client_pick(1.0);
-            let want = tc["hit_with_target_id"].as_i64().unwrap() as i32;
-            assert_eq!(
-                game.crosshair_entity_id(),
-                Some(want),
-                "{name}: crosshair_entity_id must hit target past excluded camera entity"
-            );
-            assert_eq!(
-                game.spectator_click_target(),
-                Some(want),
-                "{name}: spectator_click_target must hit target past excluded camera entity"
-            );
+                assert!(
+                    game.native_lifecycle.epoch().is_some(),
+                    "{name}: world epoch must be live for client pick"
+                );
+                game.refresh_client_pick(lp, 1.0);
+                assert_eq!(
+                    game.crosshair_entity_id(lp),
+                    None,
+                    "{name}: camera entity must be excluded from crosshair_entity_id when alone"
+                );
+                assert_eq!(
+                    game.spectator_click_target(lp),
+                    None,
+                    "{name}: camera entity must be excluded from spectator_click_target when alone"
+                );
+
+                add_entity_with_data(game, lp, 900, "minecraft:creeper", target_feet, 0.0, 0.0, 0);
+                game.refresh_client_pick(lp, 1.0);
+                let want = tc["hit_with_target_id"].as_i64().unwrap() as i32;
+                assert_eq!(
+                    game.crosshair_entity_id(lp),
+                    Some(want),
+                    "{name}: crosshair_entity_id must hit target past excluded camera entity"
+                );
+                assert_eq!(
+                    game.spectator_click_target(lp),
+                    Some(want),
+                    "{name}: spectator_click_target must hit target past excluded camera entity"
+                );
+            });
         });
     }
 }
@@ -538,166 +582,182 @@ pub(in crate::game) fn run_spectated_rider_mount_attributes_26_3() {
     let mut failures = Vec::new();
 
     with_client_game(|game| {
-        let _server = setup_remote_overworld(game, 1, [0.5, 64.0, 0.5], true);
-        let scale_id = game
-            .motion
-            .attributes()
-            .id("minecraft:scale")
-            .unwrap()
-            .registry_id();
-        let dist_id = game
-            .motion
-            .attributes()
-            .id("minecraft:camera_distance")
-            .unwrap()
-            .registry_id();
+        game.with_here(|game, lp| {
+            let _server = setup_remote_overworld(game, lp, 1, [0.5, 64.0, 0.5], true);
+            let scale_id = game
+                .motion
+                .attributes()
+                .id("minecraft:scale")
+                .unwrap()
+                .registry_id();
+            let dist_id = game
+                .motion
+                .attributes()
+                .id("minecraft:camera_distance")
+                .unwrap()
+                .registry_id();
 
-        let mut next_id = 950i32;
-        for tc in cases {
-            let name = tc["name"].as_str().unwrap();
-            let rider_kind = tc["rider_kind"].as_str().unwrap();
-            let rider_scale = f64::from_bits(hex_f64(&tc["rider_scale_bits"]));
-            let rider_dist = f64::from_bits(hex_f64(&tc["rider_distance_bits"]));
-            let vehicle_kind = tc["vehicle_kind"].as_str();
-            let vehicle_scale = f64::from_bits(hex_f64(&tc["vehicle_scale_bits"]));
-            let vehicle_dist = f64::from_bits(hex_f64(&tc["vehicle_distance_bits"]));
+            let mut next_id = 950i32;
+            for tc in cases {
+                let name = tc["name"].as_str().unwrap();
+                let rider_kind = tc["rider_kind"].as_str().unwrap();
+                let rider_scale = f64::from_bits(hex_f64(&tc["rider_scale_bits"]));
+                let rider_dist = f64::from_bits(hex_f64(&tc["rider_distance_bits"]));
+                let vehicle_kind = tc["vehicle_kind"].as_str();
+                let vehicle_scale = f64::from_bits(hex_f64(&tc["vehicle_scale_bits"]));
+                let vehicle_dist = f64::from_bits(hex_f64(&tc["vehicle_distance_bits"]));
 
-            let rider_id = next_id;
-            next_id += 1;
-            let at = [10.25, 64.0, -3.75];
-            add_entity_with_data(game, rider_id, rider_kind, at, 45.0, 22.5, 0);
-            if rider_kind != "minecraft:oak_boat" {
-                game.handle_packet(C::UpdateAttributes(play::UpdateAttributes {
-                    id: rider_id,
-                    values: vec![
-                        play::AttributeSnapshot {
-                            attribute: scale_id,
-                            base: rider_scale,
-                            modifiers: vec![],
-                        },
-                        play::AttributeSnapshot {
-                            attribute: dist_id,
-                            base: rider_dist,
-                            modifiers: vec![],
-                        },
-                    ],
-                }))
-                .unwrap();
-            }
-
-            let mut vehicle_id = None;
-            if let Some(vk) = vehicle_kind {
-                let vid = next_id;
+                let rider_id = next_id;
                 next_id += 1;
-                vehicle_id = Some(vid);
-                add_entity_with_data(game, vid, vk, at, 0.0, 0.0, 0);
-                game.handle_packet(C::UpdateAttributes(play::UpdateAttributes {
-                    id: vid,
-                    values: vec![
-                        play::AttributeSnapshot {
-                            attribute: scale_id,
-                            base: vehicle_scale,
-                            modifiers: vec![],
-                        },
-                        play::AttributeSnapshot {
-                            attribute: dist_id,
-                            base: vehicle_dist,
-                            modifiers: vec![],
-                        },
-                    ],
-                }))
-                .unwrap();
-                game.handle_packet(C::SetPassengers(play::SetPassengers {
-                    vehicle: vid,
-                    passengers: vec![rider_id],
-                }))
-                .unwrap();
-            }
-            game.refresh_remote_attributes();
-            game.handle_packet(C::SetCamera(play::SetCamera {
-                camera_id: rider_id,
-            }))
-            .unwrap();
-
-            // Pin exact unquantized yaw/pitch to match the oracle's (45.0, 22.5).
-            let pos = Vec3::new(at[0], at[1], at[2]);
-            if let Some(m) = game
-                .entities
-                .mobs
-                .iter_mut()
-                .find(|m| m.core.id == rider_id as u32)
-            {
-                (m.core.position, m.previous) = (pos, pos);
-                (m.yaw, m.previous_yaw, m.head_yaw, m.previous_head_yaw) = (45.0, 45.0, 45.0, 45.0);
-                (m.head_pitch, m.previous_head_pitch) = (22.5, 22.5);
-            }
-            if let Some(a) = game
-                .entities
-                .armor_stands
-                .iter_mut()
-                .find(|a| a.core.id == rider_id as u32)
-            {
-                (a.core.position, a.previous) = (pos, pos);
-                (a.yaw, a.previous_yaw, a.pitch) = (45.0, 45.0, 22.5);
-            }
-            game.entities.boats.for_each_mut(|b| {
-                if b.core.id == rider_id as u32 {
-                    (b.core.position, b.previous, b.yaw, b.previous_yaw, b.pitch) =
-                        (pos, pos, 45.0, 45.0, 22.5);
+                let at = [10.25, 64.0, -3.75];
+                add_entity_with_data(game, lp, rider_id, rider_kind, at, 45.0, 22.5, 0);
+                if rider_kind != "minecraft:oak_boat" {
+                    game.handle_packet(
+                        lp,
+                        C::UpdateAttributes(play::UpdateAttributes {
+                            id: rider_id,
+                            values: vec![
+                                play::AttributeSnapshot {
+                                    attribute: scale_id,
+                                    base: rider_scale,
+                                    modifiers: vec![],
+                                },
+                                play::AttributeSnapshot {
+                                    attribute: dist_id,
+                                    base: rider_dist,
+                                    modifiers: vec![],
+                                },
+                            ],
+                        }),
+                    )
+                    .unwrap();
                 }
-            });
 
-            let snap = game
-                .spectated_camera_snapshot()
-                .unwrap_or_else(|| panic!("{name}: missing spectated camera snapshot"));
-            let want_eye = hex_f32(&tc["rider_eye_height_bits"]);
-            if snap.eye_height.to_bits() != want_eye {
-                failures.push(format!(
-                    "{name}: eye_height {:08x} ({}) want {:08x} ({})",
-                    snap.eye_height.to_bits(),
-                    snap.eye_height,
-                    want_eye,
-                    f32::from_bits(want_eye)
-                ));
-            }
-
-            for (ct_name, ct) in [
-                ("first_person", CameraType::FirstPerson),
-                ("third_person_back", CameraType::ThirdPersonBack),
-            ] {
-                let mut cam = Camera::default();
-                for _ in 0..40 {
-                    cam.tick(Some(snap.eye_height), 1.0);
+                let mut vehicle_id = None;
+                if let Some(vk) = vehicle_kind {
+                    let vid = next_id;
+                    next_id += 1;
+                    vehicle_id = Some(vid);
+                    add_entity_with_data(game, lp, vid, vk, at, 0.0, 0.0, 0);
+                    game.handle_packet(
+                        lp,
+                        C::UpdateAttributes(play::UpdateAttributes {
+                            id: vid,
+                            values: vec![
+                                play::AttributeSnapshot {
+                                    attribute: scale_id,
+                                    base: vehicle_scale,
+                                    modifiers: vec![],
+                                },
+                                play::AttributeSnapshot {
+                                    attribute: dist_id,
+                                    base: vehicle_dist,
+                                    modifiers: vec![],
+                                },
+                            ],
+                        }),
+                    )
+                    .unwrap();
+                    game.handle_packet(
+                        lp,
+                        C::SetPassengers(play::SetPassengers {
+                            vehicle: vid,
+                            passengers: vec![rider_id],
+                        }),
+                    )
+                    .unwrap();
                 }
-                cam.align_with_entity(&snap, 1.0, ct, |_, _| None);
-                let want = &tc[ct_name];
-                let want_pos = vec3_bits_expected(&want["pos_bits"]);
-                let got_pos = cam.position.map(f64::to_bits);
-                if got_pos != want_pos {
+                game.refresh_remote_attributes(lp);
+                game.handle_packet(
+                    lp,
+                    C::SetCamera(play::SetCamera {
+                        camera_id: rider_id,
+                    }),
+                )
+                .unwrap();
+
+                // Pin exact unquantized yaw/pitch to match the oracle's (45.0, 22.5).
+                let pos = Vec3::new(at[0], at[1], at[2]);
+                if let Some(key) = game.client.replicas.key_by_wire_i32(rider_id) {
+                    {
+                        let mut edit = game.client.replica_store.edit();
+                        let _ = edit
+                            .set_position(sunrise_sim::store::occupant::ClientOccupant(key), pos);
+                        if let Some((mut live, _)) = edit.turn_view(key) {
+                            live.set_rotation(45.0, 22.5);
+                        }
+                        edit.flush();
+                    }
+                    if let Some(pose) = game.client.replicas.live_pose_mut(key) {
+                        (pose.old_pos, pose.old_yaw, pose.old_pitch) = (pos, 45.0, 22.5);
+                        (pose.head_yaw, pose.old_head_yaw) = (45.0, 45.0);
+                    }
+                    if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
+                        m.head_yaw = 45.0;
+                    }
+                    if let Some(a) = lp.common.lv.bodies.armor_stands.get_mut(key) {
+                        (a.previous, a.previous_yaw, a.previous_pitch) = (pos, 45.0, 22.5);
+                    }
+                    if let Some(b) = lp.common.lv.bodies.boats.get_mut(key) {
+                        (b.previous, b.yaw, b.previous_yaw, b.pitch) = (pos, 45.0, 45.0, 22.5);
+                    }
+                }
+
+                let snap = game
+                    .spectated_camera_snapshot(lp)
+                    .unwrap_or_else(|| panic!("{name}: missing spectated camera snapshot"));
+                let want_eye = hex_f32(&tc["rider_eye_height_bits"]);
+                if snap.eye_height.to_bits() != want_eye {
                     failures.push(format!(
-                        "{name} {ct_name}: pos {:?} want {:?}",
-                        cam.position,
-                        want_pos.map(f64::from_bits)
+                        "{name}: eye_height {:08x} ({}) want {:08x} ({})",
+                        snap.eye_height.to_bits(),
+                        snap.eye_height,
+                        want_eye,
+                        f32::from_bits(want_eye)
                     ));
                 }
-                if cam.x_rot.to_bits() != hex_f32(&want["xRot_bits"])
-                    || cam.y_rot.to_bits() != hex_f32(&want["yRot_bits"])
-                    || cam.detached != want["detached"].as_bool().unwrap()
-                {
-                    failures.push(format!(
-                        "{name} {ct_name}: rot/detached mismatch ({}, {}, {})",
-                        cam.x_rot, cam.y_rot, cam.detached
-                    ));
-                }
-            }
 
-            let mut to_remove = vec![rider_id];
-            if let Some(vid) = vehicle_id {
-                to_remove.push(vid);
-            }
-            game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: to_remove }))
+                for (ct_name, ct) in [
+                    ("first_person", CameraType::FirstPerson),
+                    ("third_person_back", CameraType::ThirdPersonBack),
+                ] {
+                    let mut cam = Camera::default();
+                    for _ in 0..40 {
+                        cam.tick(Some(snap.eye_height), 1.0);
+                    }
+                    cam.align_with_entity(&snap, 1.0, ct, |_, _| None);
+                    let want = &tc[ct_name];
+                    let want_pos = vec3_bits_expected(&want["pos_bits"]);
+                    let got_pos = cam.position.map(f64::to_bits);
+                    if got_pos != want_pos {
+                        failures.push(format!(
+                            "{name} {ct_name}: pos {:?} want {:?}",
+                            cam.position,
+                            want_pos.map(f64::from_bits)
+                        ));
+                    }
+                    if cam.x_rot.to_bits() != hex_f32(&want["xRot_bits"])
+                        || cam.y_rot.to_bits() != hex_f32(&want["yRot_bits"])
+                        || cam.detached != want["detached"].as_bool().unwrap()
+                    {
+                        failures.push(format!(
+                            "{name} {ct_name}: rot/detached mismatch ({}, {}, {})",
+                            cam.x_rot, cam.y_rot, cam.detached
+                        ));
+                    }
+                }
+
+                let mut to_remove = vec![rider_id];
+                if let Some(vid) = vehicle_id {
+                    to_remove.push(vid);
+                }
+                game.handle_packet(
+                    lp,
+                    C::RemoveEntities(play::RemoveEntities { ids: to_remove }),
+                )
                 .unwrap();
-        }
+            }
+        })
     });
 
     assert!(

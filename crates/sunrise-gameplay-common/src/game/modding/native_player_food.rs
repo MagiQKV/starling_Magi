@@ -4,45 +4,68 @@ use sunrise_sim::entities::Experience;
 
 pub trait NativePlayerFoodGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// `FoodData.needsFood`: the food level is below 20.
-    fn player_needs_food(&self, player: PlayerRef) -> Option<bool> {
-        Some(self.player_food(player)?.level < 20)
+    fn player_needs_food(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<bool> {
+        Some(self.player_food(lp, player)?.level < 20)
     }
 
     /// `FoodData.hasEnoughFood`: the food level is above 6, enough to sprint.
-    fn player_has_enough_food(&self, player: PlayerRef) -> Option<bool> {
-        Some(self.player_food(player)?.level as f32 > 6.0)
+    fn player_has_enough_food(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<bool> {
+        Some(self.player_food(lp, player)?.level as f32 > 6.0)
     }
 
     /// `Player.canEat(always)`: an invulnerable player (creative), `always`
     /// (food that can always be eaten) or a food level below 20.
-    fn player_can_eat(&self, player: PlayerRef, always: bool) -> Option<bool> {
-        let invulnerable = self.player_abilities(player)?.invulnerable;
-        Some(invulnerable || always || self.player_needs_food(player)?)
+    fn player_can_eat(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+        always: bool,
+    ) -> Option<bool> {
+        let invulnerable = self.player_abilities(lp, player)?.invulnerable;
+        Some(invulnerable || always || self.player_needs_food(lp, player)?)
     }
 
     /// `Player.experienceLevel`, `experienceProgress` and `totalExperience`.
-    fn player_experience(&self, player: PlayerRef) -> Option<PlayerExperience> {
-        Some(match self.player_read_both(player)? {
+    fn player_experience(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<PlayerExperience> {
+        Some(match self.player_read_both(lp, player)? {
             super::native_server::PlayerRead::Guest(g) => {
                 PlayerExperience::from(mod_api::__private::built::PlayerExperience {
-                    level: g.xp_level,
-                    progress: g.xp_progress,
-                    total: g.xp_total,
+                    level: g.progress.experience.level,
+                    progress: g.progress.experience.progress,
+                    total: g.progress.experience.total,
                 })
             }
             super::native_server::PlayerRead::Acting { .. } => {
                 PlayerExperience::from(mod_api::__private::built::PlayerExperience {
-                    level: self.experience.level,
-                    progress: self.experience.progress,
-                    total: self.experience.total,
+                    level: lp.common.pl.experience.level,
+                    progress: lp.common.pl.experience.progress,
+                    total: lp.common.pl.experience.total,
                 })
             }
         })
     }
 
     /// `Player.getXpNeededForNextLevel`: the points the current level needs to fill.
-    fn player_xp_needed_for_next_level(&self, player: PlayerRef) -> Option<i32> {
-        Some(Experience::needed(self.player_experience(player)?.level))
+    fn player_xp_needed_for_next_level(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<i32> {
+        Some(Experience::needed(
+            self.player_experience(lp, player)?.level,
+        ))
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> NativePlayerFoodGameExt1<'__sg> for G {}

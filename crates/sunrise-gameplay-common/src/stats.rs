@@ -292,8 +292,10 @@ impl Stats {
     /// `ServerStatsCounter.save`.
     pub fn write(&self, path: &Path) {
         let json = self.to_json();
-        if let Ok(text) = serde_json::to_string_pretty(&json) {
-            let _ = sunrise_sim::save::write_durable(path, text.as_bytes());
+        if let Ok(text) = serde_json::to_string_pretty(&json)
+            && let Err(error) = sunrise_sim::save::write_durable(path, text.as_bytes())
+        {
+            log::warn!("Sunrise: {} is not saved: {error}", path.display());
         }
     }
 }

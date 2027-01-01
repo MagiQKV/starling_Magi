@@ -57,7 +57,25 @@ impl Hooks for Probe {
 /// Guest 14 joins the two of `with_guests` (12 and 13, both at 3, 64, 5), standing at `position`.
 fn third_guest(game: &mut sunrise_gameplay::game::ServerGame<'_>, position: [f64; 3]) {
     let (tx, _rx) = std::sync::mpsc::channel();
+    let key = sunrise_sim::lan::PlayerSlab::allocate(
+        &mut game.server.players,
+        sunrise_sim::lan::ActorIdentity {
+            conn: 14,
+            uuid: 14,
+            entity_id: 14,
+            fake: false,
+            name: "guest14".to_owned().into(),
+        },
+    )
+    .unwrap();
+    game.server
+        .players
+        .get_mut(key)
+        .unwrap()
+        .body_parts()
+        .seed(position);
     let mut guest = Guest::new(
+        key,
         Joined {
             conn: 14,
             uuid: 14,
@@ -75,7 +93,13 @@ fn third_guest(game: &mut sunrise_gameplay::game::ServerGame<'_>, position: [f64
         10,
     );
     guest.placed = true;
-    game.server.lan.as_mut().unwrap().hub.guests.push(guest);
+    game.server
+        .lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .guests
+        .push(guest, &mut game.server.players);
 }
 
 /// Runs `test` with the probe listening and three guests, guest 14 standing apart at `FAR`.
@@ -104,21 +128,23 @@ fn camera(game: &sunrise_gameplay::game::ServerGame<'_>, conn: u32) -> Option<i3
 #[ignore = "daily"]
 fn a_guests_camera_is_heard_starting_once_and_stopping() {
     with_probe(|game, take| {
-        // Guest 12 (index 0) watches guest 13's entity.
-        game.guest_set_camera(0, Some(13));
-        assert_eq!(
-            take(),
-            [("start", 12, "guest12".to_owned(), 13, Some(NEAR))]
-        );
-        // The same target again changes nothing and is not heard.
-        game.guest_set_camera(0, Some(13));
-        assert!(take().is_empty());
-        // Their own entity is no camera: it is the return to the player.
-        game.guest_set_camera(0, Some(12));
-        assert_eq!(take(), [("stop", 12, "guest12".to_owned(), 13, Some(NEAR))]);
-        // Without a camera, returning to the player hears nothing.
-        game.guest_set_camera(0, None);
-        assert!(take().is_empty());
+        game.with_turn(|game, lp| {
+            // Guest 12 (index 0) watches guest 13's entity.
+            game.guest_set_camera(lp, 0, Some(13));
+            assert_eq!(
+                take(),
+                [("start", 12, "guest12".to_owned(), 13, Some(NEAR))]
+            );
+            // The same target again changes nothing and is not heard.
+            game.guest_set_camera(lp, 0, Some(13));
+            assert!(take().is_empty());
+            // Their own entity is no camera: it is the return to the player.
+            game.guest_set_camera(lp, 0, Some(12));
+            assert_eq!(take(), [("stop", 12, "guest12".to_owned(), 13, Some(NEAR))]);
+            // Without a camera, returning to the player hears nothing.
+            game.guest_set_camera(lp, 0, None);
+            assert!(take().is_empty());
+        });
     });
 }
 
@@ -126,11 +152,13 @@ fn a_guests_camera_is_heard_starting_once_and_stopping() {
 #[ignore = "daily"]
 fn switching_straight_to_another_target_is_one_start_and_no_stop() {
     with_probe(|game, take| {
-        game.guest_set_camera(0, Some(13));
-        take();
-        game.guest_set_camera(0, Some(14));
-        assert_eq!(take(), [("start", 12, "guest12".to_owned(), 14, Some(FAR))]);
-        assert_eq!(camera(game, 12), Some(14));
+        game.with_turn(|game, lp| {
+            game.guest_set_camera(lp, 0, Some(13));
+            take();
+            game.guest_set_camera(lp, 0, Some(14));
+            assert_eq!(take(), [("start", 12, "guest12".to_owned(), 14, Some(FAR))]);
+            assert_eq!(camera(game, 12), Some(14));
+        });
     });
 }
 
@@ -138,15 +166,17 @@ fn switching_straight_to_another_target_is_one_start_and_no_stop() {
 #[ignore = "daily"]
 fn a_target_that_is_gone_sets_no_camera_and_is_not_heard() {
     with_probe(|game, take| {
-        game.guest_set_camera(0, Some(9999));
-        assert!(take().is_empty());
-        assert_eq!(camera(game, 12), None);
-        // Nor while watching someone: the camera stays where it was.
-        game.guest_set_camera(0, Some(13));
-        take();
-        game.guest_set_camera(0, Some(9999));
-        assert!(take().is_empty());
-        assert_eq!(camera(game, 12), Some(13));
+        game.with_turn(|game, lp| {
+            game.guest_set_camera(lp, 0, Some(9999));
+            assert!(take().is_empty());
+            assert_eq!(camera(game, 12), None);
+            // Nor while watching someone: the camera stays where it was.
+            game.guest_set_camera(lp, 0, Some(13));
+            take();
+            game.guest_set_camera(lp, 0, Some(9999));
+            assert!(take().is_empty());
+            assert_eq!(camera(game, 12), Some(13));
+        });
     });
 }
 
@@ -154,10 +184,12 @@ fn a_target_that_is_gone_sets_no_camera_and_is_not_heard() {
 #[ignore = "daily"]
 fn the_start_is_heard_once_the_camera_has_moved() {
     with_probe(|game, take| {
-        // Guest 12 stands at NEAR; guest 14 at FAR. The listener reads 12 already at FAR: the
-        // view moved to the target before the hook ran.
-        game.guest_set_camera(0, Some(14));
-        assert_eq!(take(), [("start", 12, "guest12".to_owned(), 14, Some(FAR))]);
-        assert_eq!(camera(game, 12), Some(14));
+        game.with_turn(|game, lp| {
+            // Guest 12 stands at NEAR; guest 14 at FAR. The listener reads 12 already at FAR: the
+            // view moved to the target before the hook ran.
+            game.guest_set_camera(lp, 0, Some(14));
+            assert_eq!(take(), [("start", 12, "guest12".to_owned(), 14, Some(FAR))]);
+            assert_eq!(camera(game, 12), Some(14));
+        });
     });
 }

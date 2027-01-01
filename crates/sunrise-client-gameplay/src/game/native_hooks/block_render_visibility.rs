@@ -7,9 +7,10 @@ impl crate::game::ClientGame<'_> {
     /// state at join and on `refresh_render_visibility`. Client-side.
     pub(in crate::game) fn native_block_render_visibility(
         &self,
+        lp: &crate::game::ClientTurn,
         state: BlockStateId,
         hidden: &mut bool,
     ) {
-        self.fire_block_render_visibility(state, hidden);
+        self.fire_block_render_visibility(lp, state, hidden);
     }
 }

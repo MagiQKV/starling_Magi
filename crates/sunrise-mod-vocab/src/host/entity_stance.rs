@@ -86,4 +86,28 @@ pub trait EntityStanceBackendMut {
     /// player's client sets its own flag again from its input. False for a stale handle, on a
     /// client, and for kinds with no sprinting flag.
     fn entity_set_sprinting(&mut self, entity: EntityRef, sprinting: bool) -> bool;
+    /// Side: server.
+    /// Sets the entity's pose (`Entity::setPose`): the pose goes out to the clients as the
+    /// synched `DATA_POSE`, and the entity's box and eye height follow
+    /// `getDimensions(pose)` at once (`refreshDimensions`): sleeping is the fixed 0.2 box of
+    /// every living entity, a player's box follows `Avatar.POSES`, any other pose a mob's
+    /// own `getDefaultDimensions` gives. A pose from `entity_pose` is read back as set.
+    ///
+    /// Two engine rules decide how long it lasts. A player's pose is recomputed every tick by
+    /// `Player.updatePlayerPose` (`Player.getDesiredPose`: sleeping, gliding, swimming,
+    /// sneaking), which takes a pose set without `hold` back at the next tick; with `hold`
+    /// that update keeps the pose as set, fitting or not, until a later call without `hold`
+    /// releases it. `hold` is for players: a mob keeps its pose until something sets it again,
+    /// and a mob AI that sets its own (a frog's, a goat's, a cat's) does so on its next step.
+    /// A player takes the six poses a player can take (`standing`, `fall_flying`,
+    /// `sleeping`, `swimming`, `spin_attack`, `crouching`). A player's own client predicts
+    /// its pose itself each tick, so a hold shows on the other players' clients and in a
+    /// single-player or hosting game's own view, not in a remote player's own first-person
+    /// view. Unlike vanilla's `refreshDimensions`, it does not move the entity out of a block a
+    /// grown box now overlaps (`fudgePositionAfterSizeChange`). False for a stale handle, on a
+    /// client, for an entity that has no pose (items, armor stands, projectiles, ...), for a pose
+    /// the player cannot take, and for a warden, breeze or camel, which read their pose from
+    /// their own state, a mannequin, whose pose is its avatar stance, and a sleeping villager
+    /// (wake it first).
+    fn entity_set_pose(&mut self, entity: EntityRef, pose: Pose, hold: bool) -> bool;
 }

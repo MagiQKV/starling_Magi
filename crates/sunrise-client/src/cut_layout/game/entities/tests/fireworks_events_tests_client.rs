@@ -14,31 +14,35 @@ use sunrise_items::items::ItemStack;
 #[ignore = "daily"]
 fn a_falling_rocket_hits_the_ground_and_one_in_water_splashes() {
     with_game(|game| {
+        game.with_turn(|game, lp| {
         // Commands and collisions need resident terrain for both rocket columns.
         // Use the shared chunk fixture and the player's real ticket sources.
         sunrise_gameplay::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood(
             game,
-            ChunkPos::new(0, 0),
+            lp, ChunkPos::new(0, 0),
         );
         game.build_registries();
         game.set_allow_commands(true);
-        game.update_chunk_tickets();
-        assert!(game.run_command("setblock 6 199 10 stone"));
+        game.update_chunk_tickets(lp);
+        assert!(game.run_command(lp, "setblock 6 199 10 stone"));
         // Keep the falling rocket submerged through the sixth move: one
         // floating source block ends at y = 200, above its final position.
-        assert!(game.run_command("setblock 20 199 10 water"));
-        assert!(game.run_command("setblock 20 200 10 water"));
+        assert!(game.run_command(lp, "setblock 20 199 10 water"));
+        assert!(game.run_command(lp, "setblock 20 200 10 water"));
         for x in [6, 20] {
-            assert!(game.run_command(&format!(
+            assert!(game.run_command(lp, &format!(
                 "summon firework_rocket {x}.5 202 10.5 {{LifeTime:100,HasBeenShot:1b,ShotAtAngle:1b,Motion:[0d,-0.5d,0d]}}"
             )));
         }
+        let rockets: Vec<_> = lp.common.lv.bodies.rockets.iter().map(|(key, _)| key).collect();
         game.start_audio_capture();
         start_events();
         let mut falls = Vec::new();
         for _ in 0..6 {
-            game.tick_rockets();
-            falls.push(game.entities.rockets[0].fall_distance);
+            for &key in &rockets {
+                game.tick_rocket_body(lp, key).unwrap();
+            }
+            falls.push(lp.common.lv.bodies.rockets.get(rockets[0]).unwrap().fall_distance);
         }
         let events: Vec<_> = sunrise_gameplay_common::game::side_ops::events::TEST_POSTED_EVENTS
             .with(|v| {
@@ -51,7 +55,10 @@ fn a_falling_rocket_hits_the_ground_and_one_in_water_splashes() {
         stop_events();
         // The fourth move ends on the stone without a collision; the fifth lands.
         assert_eq!(falls, [0.5, 1.0, 1.5, 2.0, 0.0, 0.0]);
-        assert_eq!(game.entities.rockets[1].fall_distance, 0.0);
+        assert_eq!(
+            lp.common.lv.bodies.rockets.get(rockets[1]).unwrap().fall_distance,
+            0.0
+        );
         assert_eq!(
             events,
             [("minecraft:splash", 20), ("minecraft:hit_ground", 6)]
@@ -66,6 +73,7 @@ fn a_falling_rocket_hits_the_ground_and_one_in_water_splashes() {
         );
         game.stop_audio_capture();
     });
+    });
 }
 
 /// `FireworkParticles.Starter.playSound`: a silent rocket launches quietly (as
@@ -75,26 +83,42 @@ fn a_falling_rocket_hits_the_ground_and_one_in_water_splashes() {
 #[ignore = "daily"]
 fn a_silent_rocket_bursts_without_blast_or_twinkle() {
     with_game(|game| {
-        let stack = ItemStack::new("minecraft:firework_rocket", 1);
-        let mut launching = game.new_rocket(
-            Vec3::new(6.5, 201.5, 10.5),
-            &stack,
-            false,
-            &mut LegacyRandom::new(0),
-        );
-        launching.silent = true;
-        launching.lifetime = 100;
-        game.entities.rockets.push(launching);
-        game.start_audio_capture();
-        game.tick_rockets();
-        let heard = std::mem::take(&mut game.server.pending_sounds);
-        game.stop_audio_capture();
-        assert!(
-            heard
-                .iter()
-                .all(|s| s.event != "minecraft:entity.firework_rocket.launch"),
-            "a silent rocket launches quietly: {heard:?}"
-        );
+        game.with_turn(|game, lp| {
+            let stack = ItemStack::new("minecraft:firework_rocket", 1);
+            let mut own = LegacyRandom::new(0);
+            let (base, mut launching) =
+                game.new_rocket(Vec3::new(6.5, 201.5, 10.5), &stack, false, &mut own);
+            launching.silent = true;
+            launching.lifetime = 100;
+            let bounds = launching.bounds_of(base.position());
+            let kind = base.kind;
+            let key = sunrise_gameplay::game::server_side::entity_io::admit_loaded_body(
+                game,
+                lp,
+                base,
+                sunrise_sim::store::cold::ColdBase::with_random(
+                    sunrise_core::random::EntityRandom::own(own),
+                ),
+                bounds,
+                sunrise_sim::store::entity_store::FamilyBody::for_kind(kind),
+                &[],
+                true,
+                move |bodies, key| {
+                    bodies.rockets.insert(key, launching);
+                },
+            )
+            .unwrap();
+            game.start_audio_capture();
+            game.tick_rocket_body(lp, key).unwrap();
+            let heard = std::mem::take(&mut game.server.pending_sounds);
+            game.stop_audio_capture();
+            assert!(
+                heard
+                    .iter()
+                    .all(|s| s.event != "minecraft:entity.firework_rocket.launch"),
+                "a silent rocket launches quietly: {heard:?}"
+            );
+        });
     });
     crate::game::client_side::fireworks_client::tests::assert_client_silent_rocket_burst_without_blast_or_twinkle(
         twinkling(),

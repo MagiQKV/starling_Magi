@@ -11,6 +11,7 @@ use sunrise_sim::mobs::Who;
 /// A lectern at `pos`: the state's `has_book`, and the entity's book.
 fn lectern(
     game: &mut crate::game::ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
     pos: [i32; 3],
     has_book: bool,
     book: Option<ItemStack>,
@@ -22,11 +23,12 @@ fn lectern(
         .properties
         .insert("has_book".into(), has_book.to_string());
     let state = registry.id(&state).unwrap();
-    game.common
+    lp.common
+        .lv
         .world
         .set(pos[0], pos[1], pos[2], state)
         .unwrap();
-    game.common.world.block_entities.insert(
+    lp.common.lv.world.block_entities.insert(
         (pos[0], pos[1], pos[2]),
         BlockEntity::Lectern(Lectern { book, page: 0 }),
     );
@@ -56,9 +58,13 @@ fn click(pos: [i32; 3]) -> Hit {
 
 /// The `has_book` of the lectern state at `pos`, and what a comparator beside
 /// it reads (`LecternBlock.getAnalogOutputSignal`).
-fn state_at(game: &crate::game::ServerGame<'_>, pos: [i32; 3]) -> (String, i32) {
+fn state_at(
+    game: &crate::game::ServerGame<'_>,
+    lp: &crate::game::server_side::ServerTurn,
+    pos: [i32; 3],
+) -> (String, i32) {
     let registry = game.common.pack.assets.registry;
-    let state = game.common.world.block(pos[0], pos[1], pos[2]);
+    let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
     let has_book = registry
         .state(state)
         .unwrap()
@@ -68,7 +74,7 @@ fn state_at(game: &crate::game::ServerGame<'_>, pos: [i32; 3]) -> (String, i32) 
         .unwrap_or_default();
     let at = sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
     let comparator =
-        sunrise_gameplay_common::lectern::lectern_signal(&game.common.world, registry, state, at)
+        sunrise_gameplay_common::lectern::lectern_signal(&lp.common.lv.world, registry, state, at)
             .expect("a lectern");
     (has_book, comparator)
 }
@@ -83,25 +89,27 @@ fn a_placed_lectern_takes_has_book_from_its_item() {
     let mut resources = None;
     let mut fixture = server_game(&mut resources);
     let game = fixture.game_mut();
-    game.set_mode_id(1);
-    game.ui.registries.permission = 2;
-    *game.held_mut() = Some(lectern_item());
-    assert!(game.use_hand(Some(&click([8, 64, 8]))).unwrap());
-    assert!(
-        matches!(game.world.block_entities.get(&(8, 64, 8)), Some(BlockEntity::Lectern(l)) if l.book.is_some())
-    );
-    // A two-page book on page 0: `floor(0 / 1 * 14) + 1`.
-    assert_eq!(state_at(&*game, [8, 64, 8]), ("true".into(), 1));
+    game.with_turn(|game, lp| {
+        game.set_mode_id(lp, 1);
+        game.common.ui.registries.permission = 2;
+        *game.held_mut(&mut lp.common) = Some(lectern_item());
+        assert!(game.use_hand(lp, Some(&click([8, 64, 8]))).unwrap());
+        assert!(
+            matches!(lp.common.lv.world.block_entities.get(&(8, 64, 8)), Some(BlockEntity::Lectern(l)) if l.book.is_some())
+        );
+        // A two-page book on page 0: `floor(0 / 1 * 14) + 1`.
+        assert_eq!(state_at(&*game, lp, [8, 64, 8]), ("true".into(), 1));
 
-    // The same item from a placer who may not use game-master blocks gains
-    // neither the state nor the block entity book, so the comparator reads 0.
-    game.ui.registries.permission = 0;
-    *game.held_mut() = Some(lectern_item());
-    assert!(game.use_hand(Some(&click([10, 64, 8]))).unwrap());
-    assert!(
-        matches!(game.world.block_entities.get(&(10, 64, 8)), Some(BlockEntity::Lectern(l)) if l.book.is_none())
-    );
-    assert_eq!(state_at(&*game, [10, 64, 8]), ("false".into(), 0));
+        // The same item from a placer who may not use game-master blocks gains
+        // neither the state nor the block entity book, so the comparator reads 0.
+        game.common.ui.registries.permission = 0;
+        *game.held_mut(&mut lp.common) = Some(lectern_item());
+        assert!(game.use_hand(lp, Some(&click([10, 64, 8]))).unwrap());
+        assert!(
+            matches!(lp.common.lv.world.block_entities.get(&(10, 64, 8)), Some(BlockEntity::Lectern(l)) if l.book.is_none())
+        );
+        assert_eq!(state_at(&*game, lp, [10, 64, 8]), ("false".into(), 0));
+    });
 }
 
 fn record_events(record: bool) {
@@ -130,32 +138,41 @@ fn a_book_going_on_or_off_posts_one_block_change() {
     let mut resources = None;
     let mut fixture = server_game(&mut resources);
     let game = fixture.game_mut();
-    let key = (8, 64, 8);
-    lectern(game, [8, 64, 8], false, None);
-    *game.held_mut() = Some(ItemStack::new("minecraft:written_book", 1));
-    record_events(true);
-    assert!(game.use_hand(Some(&click([8, 64, 8]))).unwrap());
-    assert_eq!(
-        block_changes(),
-        [(
-            "minecraft:block_change",
-            [8.5, 64.5, 8.5],
-            Some(Who::Player)
-        )]
-    );
-    assert_eq!(state_at(&*game, [8, 64, 8]).0, "true");
+    game.with_turn(|game, lp| {
+        let key = (8, 64, 8);
+        lectern(game, lp, [8, 64, 8], false, None);
+        *game.held_mut(&mut lp.common) = Some(ItemStack::new("minecraft:written_book", 1));
+        record_events(true);
+        assert!(game.use_hand(lp, Some(&click([8, 64, 8]))).unwrap());
+        assert_eq!(
+            block_changes(),
+            [(
+                "minecraft:block_change",
+                [8.5, 64.5, 8.5],
+                Some(Who::Player)
+            )]
+        );
+        assert_eq!(state_at(&*game, lp, [8, 64, 8]).0, "true");
 
-    // Taking it back off through the lectern's menu.
-    record_events(true);
-    let mut menu = game.lectern_menu(key).expect("the lectern's menu");
-    menu.set_slot(&game.menu_env(), 0, None);
-    game.lectern_menu_done(key, &menu);
-    assert_eq!(
-        block_changes(),
-        [("minecraft:block_change", [8.5, 64.5, 8.5], None)]
-    );
-    assert_eq!(state_at(&*game, [8, 64, 8]).0, "false");
-    record_events(false);
+        // Taking it back off through the lectern's menu.
+        record_events(true);
+        let mut menu = game.lectern_menu(lp, key).expect("the lectern's menu");
+        menu.set_slot(
+            &game.menu_env(
+                lp,
+                &sunrise_gameplay_common::game::SideGame::at_ref(&*game, lp),
+            ),
+            0,
+            None,
+        );
+        game.lectern_menu_done(lp, key, &menu);
+        assert_eq!(
+            block_changes(),
+            [("minecraft:block_change", [8.5, 64.5, 8.5], None)]
+        );
+        assert_eq!(state_at(&*game, lp, [8, 64, 8]).0, "false");
+        record_events(false);
+    });
 }
 
 use sunrise_gameplay_common::game::tables::WorldTablesExt as _;

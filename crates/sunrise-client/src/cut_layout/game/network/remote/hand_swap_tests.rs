@@ -17,33 +17,45 @@ use {
 #[ignore = "daily"]
 fn the_hand_swap_event_keeps_whole_stacks() {
     with_client_game(|game| {
-        let kind = game
-            .res
-            .mob_types()
-            .get("minecraft:zombie")
-            .unwrap()
-            .clone();
-        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
-        sword.damage = 40;
-        sword.data_mut().custom_name = Some(sunrise_core::nbt::Tag::String("Biter".into()));
-        let mut shield = ItemStack::new("minecraft:shield", 1);
-        shield.damage = 12;
-        let mut mob = Mob::new(31, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-        mob.extra.set_slot_stack(MAINHAND, Some(sword.clone()));
-        mob.extra.set_slot_stack(OFFHAND, Some(shield.clone()));
-        game.entities.mobs.push(mob);
-        let swap = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>| {
-            game.handle_packet(C::EntityEvent(EntityEvent { id: 31, event: 55 }))
-                .unwrap();
-        };
-        swap(game);
-        let m = game.entities.mobs.iter().find(|m| m.core.id == 31).unwrap();
-        assert_eq!(m.extra.slot_stack(MAINHAND), Some(&shield));
-        assert_eq!(m.extra.slot_stack(OFFHAND), Some(&sword));
-        swap(game);
-        let m = game.entities.mobs.iter().find(|m| m.core.id == 31).unwrap();
-        assert_eq!(m.extra.slot_stack(MAINHAND), Some(&sword));
-        assert_eq!(m.extra.slot_stack(OFFHAND), Some(&shield));
+        game.with_here(|game, lp| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+            sword.damage = 40;
+            sword.data_mut().custom_name = Some(sunrise_core::nbt::Tag::String("Biter".into()));
+            let mut shield = ItemStack::new("minecraft:shield", 1);
+            shield.damage = 12;
+            let at = Vec3::new(0.5, 64.0, 0.5);
+            let mut mob = Mob::new(kind, 0.0);
+            mob.extra.set_slot_stack(MAINHAND, Some(sword.clone()));
+            mob.extra.set_slot_stack(OFFHAND, Some(shield.clone()));
+            let key = game.admit_object_replica(
+                lp,
+                31,
+                mob.kind.type_key,
+                at,
+                [0.0, 0.0],
+                mob.bounds_at(at),
+            );
+            lp.common.lv.bodies.mobs.insert(key, mob);
+            let swap = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                        lp: &mut sunrise_client_gameplay::game::ClientTurn| {
+                game.handle_packet(lp, C::EntityEvent(EntityEvent { id: 31, event: 55 }))
+                    .unwrap();
+            };
+            swap(game, lp);
+            let m = lp.common.lv.bodies.mobs.get(key).unwrap();
+            assert_eq!(m.extra.slot_stack(MAINHAND), Some(&shield));
+            assert_eq!(m.extra.slot_stack(OFFHAND), Some(&sword));
+            swap(game, lp);
+            let m = lp.common.lv.bodies.mobs.get(key).unwrap();
+            assert_eq!(m.extra.slot_stack(MAINHAND), Some(&sword));
+            assert_eq!(m.extra.slot_stack(OFFHAND), Some(&shield));
+        });
     });
 }
 
@@ -89,34 +101,62 @@ fn joining_a_server_empties_the_off_hand_too() {
     )
     .unwrap();
     let (first, _first_server) = sunrise_protocol::connection::Pipe::pair();
-    game.connect_local(first, "HopTest").unwrap();
-    let stack = || Some(ItemStack::new("minecraft:shield", 1));
-    game.inventory[0] = stack();
-    game.armor[0] = stack();
-    game.offhand = stack();
-    game.equipment.set(sunrise_items::equipment::BODY, stack());
-    game.equipment
-        .set(sunrise_items::equipment::SADDLE, stack());
-    let (second, _second_server) = sunrise_protocol::connection::Pipe::pair();
-    game.connect_local(second, "HopTest").unwrap();
-    assert!(game.inventory[0].is_none() && game.armor[0].is_none());
-    assert!(game.offhand.is_none());
-    assert!(game.equipment.get(sunrise_items::equipment::BODY).is_none());
-    assert!(
-        game.equipment
-            .get(sunrise_items::equipment::SADDLE)
-            .is_none()
-    );
+    game.with_here(|game, lp| {
+        game.connect_local(lp, first, "HopTest").unwrap();
+        let stack = || Some(ItemStack::new("minecraft:shield", 1));
+        lp.common.pl.inventory[0] = stack();
+        lp.common.pl.armor[0] = stack();
+        lp.common.pl.offhand = stack();
+        lp.common
+            .pl
+            .equipment
+            .set(sunrise_items::equipment::BODY, stack());
+        lp.common
+            .pl
+            .equipment
+            .set(sunrise_items::equipment::SADDLE, stack());
+        let (second, _second_server) = sunrise_protocol::connection::Pipe::pair();
+        game.connect_local(lp, second, "HopTest").unwrap();
+        assert!(lp.common.pl.inventory[0].is_none() && lp.common.pl.armor[0].is_none());
+        assert!(lp.common.pl.offhand.is_none());
+        assert!(
+            lp.common
+                .pl
+                .equipment
+                .get(sunrise_items::equipment::BODY)
+                .is_none()
+        );
+        assert!(
+            lp.common
+                .pl
+                .equipment
+                .get(sunrise_items::equipment::SADDLE)
+                .is_none()
+        );
 
-    // Replacing the remote LocalPlayer (handleRespawn / handleLogin) also resets extra equipment.
-    game.equipment.set(sunrise_items::equipment::BODY, stack());
-    game.equipment
-        .set(sunrise_items::equipment::SADDLE, stack());
-    game.drop_remote_player();
-    assert!(game.equipment.get(sunrise_items::equipment::BODY).is_none());
-    assert!(
-        game.equipment
-            .get(sunrise_items::equipment::SADDLE)
-            .is_none()
-    );
+        // Replacing the remote LocalPlayer (handleRespawn / handleLogin) also resets extra equipment.
+        lp.common
+            .pl
+            .equipment
+            .set(sunrise_items::equipment::BODY, stack());
+        lp.common
+            .pl
+            .equipment
+            .set(sunrise_items::equipment::SADDLE, stack());
+        game.drop_remote_player(lp);
+        assert!(
+            lp.common
+                .pl
+                .equipment
+                .get(sunrise_items::equipment::BODY)
+                .is_none()
+        );
+        assert!(
+            lp.common
+                .pl
+                .equipment
+                .get(sunrise_items::equipment::SADDLE)
+                .is_none()
+        );
+    });
 }

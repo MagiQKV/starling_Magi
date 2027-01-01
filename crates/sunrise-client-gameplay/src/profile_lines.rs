@@ -100,7 +100,7 @@ fn folder(file: &Path, shown: &str) -> Text {
 }
 
 fn seconds(secs: f64) -> Text {
-    Text::literal(format!("{secs:.0}"))
+    Text::literal(sunrise_core::java_number::format_fixed(secs, 0))
 }
 
 /// The shared address as a white, underlined link that drops the scheme from view.

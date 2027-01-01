@@ -59,6 +59,7 @@ pub trait DatapackRegistriesRegistrar {
     ///
     /// A both-side declarer gets `WrongSide` at registration for a required registry
     /// in a namespace supplied by a server-only package it serves.
+    /// A [`DatapackFieldKind::Dispatch`](crate::DatapackFieldKind::Dispatch) may also reference a custom [`DatapackVariantSchema`](crate::DatapackVariantSchema) registry resolved once custom registries freeze.
     /// Refused, naming the mod: a built-in registry key, a malformed key,
     /// a duplicate (of this mod's or
     /// another's, caught where the declarations join), an empty or repeated

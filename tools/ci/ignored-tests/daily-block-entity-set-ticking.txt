@@ -1,0 +1,6 @@
+sunrise-gameplay game::server_side::native_block_entity_refs::tests::a_load_callback_that_stops_the_slot_keeps_that_pass_from_ticking_it lib daily child-process
+sunrise-gameplay game::server_side::native_block_entity_refs::tests::a_stop_holds_through_every_transaction_settlement lib daily child-process
+sunrise-gameplay game::server_side::native_block_entity_refs::tests::a_ticking_to_ticking_state_change_keeps_a_stopped_ticker_stopped lib daily child-process
+sunrise-gameplay game::server_side::native_block_entity_refs::tests::an_abort_puts_back_a_stopped_ticker_stopped lib daily child-process
+sunrise-gameplay game::server_side::native_block_entity_refs::tests::replacing_a_stopped_creaking_heart_honors_block_entity_side_effects lib daily child-process
+sunrise-gameplay game::server_side::native_block_entity_refs::tests::set_ticking_from_a_first_load_callback_builds_every_machine_table lib daily child-process

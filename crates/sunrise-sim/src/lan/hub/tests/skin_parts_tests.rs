@@ -1,4 +1,9 @@
 use super::*;
+use crate::lan::entity::{TrackFixture, TrackPhase};
+use sunrise_protocol::{
+    entity_data::{Value, serializer},
+    packets::configuration::ClientInformation,
+};
 
 /// The `Avatar.DATA_PLAYER_MODE_CUSTOMISATION` skin layers sent to `entity`.
 fn skin_layers(
@@ -15,18 +20,19 @@ fn skin_layers(
         .collect()
 }
 
-/// `ServerPlayer.updateOptions` sets the skin layers, and a client never
-/// tracks its own entity: the server has to send them to the player itself.
+/// Clients never track themselves, so the server sends the player its own skin layers.
 #[test]
 fn the_player_receives_its_own_skin_layers_and_changes() {
-    let (mut hub, rx) = hub_with_a_guest();
+    let (mut hub, rx, mut slab) = hub_with_a_guest();
+    let level = overworld(&hub);
     let mut world = World::new(sunrise_world::registry::BlockStateId(0), 0);
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
     let mut ctx = TickCtx {
+        level,
+        game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -46,7 +52,7 @@ fn the_player_receives_its_own_skin_layers_and_changes() {
     // ClientInformation from configuration: every part shown.
     assert_eq!(hub.guests[0].info.model_customisation, 0x7F);
 
-    hub.sync_player_state(0);
+    hub.sync_player_state(0, &mut slab);
     assert_eq!(
         skin_layers(&rx, id),
         [(16, serializer::BYTE, Value::Byte(0x7F))],
@@ -54,11 +60,10 @@ fn the_player_receives_its_own_skin_layers_and_changes() {
     );
 
     // Unchanged layers are not sent again.
-    hub.sync_player_state(0);
+    hub.sync_player_state(0, &mut slab);
     assert_eq!(skin_layers(&rx, id), []);
 
-    // ClientInformation in the play phase changes them, last one off is a
-    // change back to the default of 0.
+    // Play-phase ClientInformation updates skin layers, including clearing back to 0.
     for bits in [1u8, 0u8] {
         hub.guests.update(0, |g| {
             let info = ClientInformation {
@@ -68,8 +73,16 @@ fn the_player_receives_its_own_skin_layers_and_changes() {
             g.inbox
                 .push_back(InboxItem::Packet(S::ClientInformation(info), None));
         });
-        hub.process_inbox(0, &mut ctx, &mut Vec::new(), false, &mut false, &mut None);
-        hub.sync_player_state(0);
+        hub.process_inbox(
+            0,
+            &mut ctx,
+            &mut Vec::new(),
+            false,
+            &mut false,
+            &mut None,
+            &mut slab,
+        );
+        hub.sync_player_state(0, &mut slab);
         assert_eq!(
             skin_layers(&rx, id),
             [(16, serializer::BYTE, Value::Byte(bits as i8))]
@@ -77,18 +90,30 @@ fn the_player_receives_its_own_skin_layers_and_changes() {
     }
 }
 
-/// `Avatar.DATA_PLAYER_MODE_CUSTOMISATION` defaults to 0: another player
-/// turning every layer off is a change back to the default, which the tracker
-/// has to send them.
+/// Turning every outer skin layer off must send 0 back to other viewers.
 #[test]
 fn turning_off_all_skin_layers_resets_them_for_other_players() {
-    let (mut hub, viewer) = hub_with_a_guest();
-    let (mut second, _sender_rx) = hub_with_a_guest();
-    let mut sender = second.guests.remove(0);
+    let (mut hub, viewer, mut slab) = hub_with_a_guest();
+    let (mut second, _sender_rx, mut second_slab) = hub_with_a_guest();
+    let mut sender = second.guests.remove(0, &mut second_slab);
+    let level = overworld(&hub);
+    sender.player = slab.alloc_at([0.5, 64.0, 0.5]);
+    {
+        let mut parts = slab.body_parts(sender.player).unwrap();
+        parts.body.install(|_| {
+            Box::new(crate::motion::PlayerMotion::for_test_at(
+                sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+            ))
+        });
+        parts.body.settle(crate::lan::HealthApply::Always);
+        if let Some(entity) = parts.body.entity_mut() {
+            entity.init_client_info(sender.info.main_hand, sender.info.model_customisation);
+        }
+    }
     sender.conn = 2;
     sender.uuid = 2;
     sender.entity_id = 2;
-    hub.guests.push(sender);
+    hub.guests.push(sender, &mut slab);
     hub.guests.update_all(|g| {
         g.sent_chunks.insert((0, 0));
     });
@@ -96,9 +121,10 @@ fn turning_off_all_skin_layers_resets_them_for_other_players() {
     let mut world = World::new(sunrise_world::registry::BlockStateId(0), 0);
     let mut next_entity = 3;
     let mut ctx = TickCtx {
+        level,
+        game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -114,8 +140,16 @@ fn turning_off_all_skin_layers_resets_them_for_other_players() {
         streaming: None,
         ticking: None,
     };
+    let mut fx = TrackFixture::new();
 
-    hub.track_entities(&mut ctx, None);
+    hub.track_level_entities(
+        ctx.level,
+        TrackPhase::Scheduled,
+        &fx.keys(),
+        &mut fx,
+        None,
+        &mut slab,
+    );
     assert_eq!(
         skin_layers(&viewer, 2),
         [(16, serializer::BYTE, Value::Byte(0x7F))]
@@ -130,8 +164,23 @@ fn turning_off_all_skin_layers_resets_them_for_other_players() {
         g.inbox
             .push_back(InboxItem::Packet(S::ClientInformation(info), None));
     });
-    hub.process_inbox(1, &mut ctx, &mut Vec::new(), false, &mut false, &mut None);
-    hub.track_entities(&mut ctx, None);
+    hub.process_inbox(
+        1,
+        &mut ctx,
+        &mut Vec::new(),
+        false,
+        &mut false,
+        &mut None,
+        &mut slab,
+    );
+    hub.track_level_entities(
+        ctx.level,
+        TrackPhase::Scheduled,
+        &fx.keys(),
+        &mut fx,
+        None,
+        &mut slab,
+    );
     assert_eq!(
         skin_layers(&viewer, 2),
         [(16, serializer::BYTE, Value::Byte(0))],
@@ -139,18 +188,19 @@ fn turning_off_all_skin_layers_resets_them_for_other_players() {
     );
 }
 
-/// `PlayerList.respawn` starts a fresh `LocalPlayer` with default entity data,
-/// so the player is sent its skin layers again.
+/// Respawn creates a fresh `LocalPlayer` at default metadata, so skin layers must be resent.
 #[test]
 fn respawn_resends_own_skin_layers() {
-    let (mut hub, rx) = hub_with_a_guest();
+    let (mut hub, rx, mut slab) = hub_with_a_guest();
+    let level = overworld(&hub);
     let mut world = World::new(sunrise_world::registry::BlockStateId(0), 0);
     let mut next_entity = 2;
     let border = crate::worldborder::WorldBorder::default();
     let ctx = TickCtx {
+        level,
+        game_time: 0,
         sea_level: 63,
         world: &mut world,
-        entities: &[],
         next_entity: &mut next_entity,
         spawn: [0.5, 64.0, 0.5],
         spawn_angle: [0.0; 2],
@@ -168,18 +218,27 @@ fn respawn_resends_own_skin_layers() {
     };
     let id = hub.guests[0].entity_id;
 
-    hub.sync_player_state(0);
+    hub.sync_player_state(0, &mut slab);
     assert_eq!(
         skin_layers(&rx, id),
         [(16, serializer::BYTE, Value::Byte(0x7F))]
     );
 
-    hub.remove_player_for_respawn(0);
-    hub.begin_respawn(0, [0.5, 64.0, 0.5], Some([0.0; 2]), false, &ctx);
-    hub.sync_player_state(0);
+    hub.remove_player_for_respawn(0, &mut slab);
+    hub.begin_respawn(0, [0.5, 64.0, 0.5], Some([0.0; 2]), false, &ctx, &mut slab);
+    hub.sync_player_state(0, &mut slab);
     assert_eq!(
         skin_layers(&rx, id),
         [(16, serializer::BYTE, Value::Byte(0x7F))],
         "the replacement player starts at the default and is told again"
     );
+}
+
+#[test]
+fn omitted_configuration_client_info_defaults_skin_layers_to_zero() {
+    let (mut hub, rx, mut slab) = hub_with_a_guest();
+    let id = hub.guests[0].entity_id;
+    hub.guests.update(0, |g| g.info.model_customisation = 0);
+    hub.sync_player_state(0, &mut slab);
+    assert_eq!(skin_layers(&rx, id), []);
 }

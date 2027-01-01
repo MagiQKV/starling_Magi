@@ -1,9 +1,14 @@
 //! Connectionless players finish a kick at the same poll boundary as network leaves.
 
 use super::{HostEvent, Hub};
+use crate::lan::{PlayerRecords, PlayerSlab};
 
 impl Hub {
-    pub(super) fn finish_fake_kicks(&mut self, events: &mut Vec<HostEvent>) {
+    pub(super) fn finish_fake_kicks(
+        &mut self,
+        events: &mut Vec<HostEvent>,
+        slab: &mut (impl PlayerSlab + PlayerRecords),
+    ) {
         // Visit only queued kicks, without scanning the player list on ordinary ticks.
         // Keep each Kicked before its Left, as for a connection closed in this poll.
         for event in 0..events.len() {
@@ -16,7 +21,7 @@ impl Hub {
             if !self.guests[index].is_fake() || !self.guests[index].disconnect_pending {
                 continue;
             }
-            let guest = self.remove_guest(index, "");
+            let guest = self.remove_guest(index, "", slab);
             events.push(HostEvent::Left(Box::new(guest)));
         }
     }

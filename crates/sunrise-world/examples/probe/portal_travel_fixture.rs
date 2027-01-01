@@ -11,7 +11,7 @@ use std::{
 use sunrise_core::{
     geometry::{Axis, Direction, Vec3},
     position::BlockPos,
-    random::LegacyRandom,
+    random::{LegacyRandom, LevelRandom},
 };
 use {
     sunrise_core::dimension::Dimension,
@@ -32,7 +32,7 @@ use {
 struct Cells {
     cells: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
-    random: LegacyRandom,
+    random: LevelRandom,
     nether: bool,
 }
 impl sunrise_world::level::BlockEntityNeighbors for Cells {}
@@ -58,7 +58,7 @@ impl LevelAccess for Cells {
     fn max_y(&self) -> i32 {
         if self.nether { 256 } else { 320 }
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -91,7 +91,7 @@ fn level(case: &Value, key: &str, air: BlockStateId, nether: bool) -> Cells {
     Cells {
         cells,
         air,
-        random: LegacyRandom::new(case["seed"].as_i64().unwrap()),
+        random: LevelRandom::for_level(LegacyRandom::new(case["seed"].as_i64().unwrap())),
         nether,
     }
 }

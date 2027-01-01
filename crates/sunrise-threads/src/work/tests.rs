@@ -28,6 +28,9 @@ fn spin(cpu_ms: u64) {
 
 /// Runs `body` on a thread sampled at 1 kHz under `name`, returning its records.
 fn sampled(name: &'static str, body: fn()) -> Vec<Record> {
+    let _guard = sampler::TEST_SESSIONS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let (ready, wait) = mpsc::channel();
     let (go, start) = mpsc::channel::<()>();
     let worker = thread::spawn(move || {

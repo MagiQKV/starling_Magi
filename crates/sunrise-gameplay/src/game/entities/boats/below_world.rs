@@ -6,8 +6,9 @@
 //! chest boat or container minecart spills its slots
 //! (`AbstractChestBoat.remove`, `AbstractMinecartContainer.remove`), but no
 //! ENTITY_DIE and no item of the vehicle itself.
-use super::super::{minecarts::cart_at, native_ticks::TickRound};
+use super::super::native_ticks::TickRound;
 use crate::game::ServerGame;
+use sunrise_sim::store::key::EntityKey;
 
 /// `Entity.checkBelowWorld`: `getY() < level.getMinY() - 64`.
 pub(in crate::game::server_side) fn below_world(y: f64, min_y: i32) -> bool {
@@ -15,41 +16,41 @@ pub(in crate::game::server_side) fn below_world(y: f64, min_y: i32) -> bool {
 }
 
 impl ServerGame<'_> {
-    /// `Entity.checkBelowWorld` for the boat at `i`: true when it fell out of
-    /// the world and is gone.
-    pub fn boat_below_world(&mut self, i: usize) -> bool {
-        if !below_world(
-            self.common.entities.boats[i].core.position.y,
-            self.common.world.shape.min_y,
-        ) {
+    /// `Entity.checkBelowWorld` for the boat `key`: true when it fell out of the world and is gone.
+    pub fn boat_below_world(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) -> bool {
+        let Some(base) = lp.common.lv.store.base(key) else {
+            return false;
+        };
+        if !below_world(base.position().y, lp.common.lv.world.shape.min_y) {
             return false;
         }
-        self.kill_vehicle_object(crate::game::commands::Target::Boat(
-            self.common.entities.boats[i].core.id,
-        ));
+        let id = base.id.get();
+        self.kill_vehicle_object(lp, crate::game::commands::Target::Boat(id));
         true
     }
 
-    /// The minecart `id` at or after `slot`, unless `AbstractMinecart.tick`'s
-    /// `checkBelowWorld` discards it: then its tick is over and the round's
-    /// post hook runs for it.
+    /// Whether the minecart `key` stays in the world; `checkBelowWorld` discards it and runs the round's post hook.
     pub fn cart_in_world(
         &mut self,
-        id: u32,
-        slot: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         round: &TickRound,
         kind: &str,
-    ) -> Option<usize> {
-        let i = cart_at(&self.common.entities.carts, id, slot)?;
-        if !below_world(
-            self.common.entities.carts[i].core.position.y,
-            self.common.world.shape.min_y,
-        ) {
-            return Some(i);
+    ) -> bool {
+        let Some(base) = lp.common.lv.store.base(key) else {
+            return false;
+        };
+        if !below_world(base.position().y, lp.common.lv.world.shape.min_y) {
+            return true;
         }
-        self.kill_vehicle_object(crate::game::commands::Target::Cart(id));
-        self.native_tick_post_one(round, id, kind);
-        None
+        let id = base.id.get();
+        self.kill_vehicle_object(lp, crate::game::commands::Target::Cart(id));
+        self.native_tick_post_one(lp, round, id, kind);
+        false
     }
 }
 

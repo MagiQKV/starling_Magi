@@ -1,16 +1,16 @@
 //! Reads that combine a lent mob with authoritative game state.
 use super::{GoalCx, Resolved};
 use mod_api::EntityRef;
-use sunrise_sim::mobs::Mob;
+use sunrise_sim::mobs::MobRead;
 
 impl GoalCx<'_, '_> {
     pub(super) fn r_entity_on_block(&self, entity: EntityRef) -> Option<[i32; 3]> {
-        let mob = match self.resolve(entity)? {
-            Resolved::Own if !self.m.removed => &*self.m,
-            Resolved::Live(mob) if !mob.removed => mob,
+        let (mob, base) = match self.resolve(entity)? {
+            Resolved::Own if !self.own().is_removed() => (&*self.m, &*self.base),
+            Resolved::Live(read) if !read.is_removed() => (read.mob, read.base),
             _ => return None,
         };
-        Some(self.w.goal_host?.mob_on_block(mob))
+        Some(self.w.goal_host?.mob_on_block(mob, base))
     }
 
     pub(super) fn r_entity_entities_team_damage_allowed(
@@ -18,12 +18,12 @@ impl GoalCx<'_, '_> {
         entity: EntityRef,
         source: EntityRef,
     ) -> Option<bool> {
-        let mob = |handle| -> Option<Option<&Mob>> {
+        let mob = |handle| -> Option<Option<MobRead<'_>>> {
             match self.resolve(handle) {
-                Some(Resolved::Own) if !self.m.removed => Some(Some(&*self.m)),
-                Some(Resolved::Live(mob)) if !mob.removed => Some(Some(mob)),
+                Some(Resolved::Own) if !self.own().is_removed() => Some(Some(self.own())),
+                Some(Resolved::Live(read)) if !read.is_removed() => Some(Some(read)),
                 Some(
-                    Resolved::Seen(_) | Resolved::Own | Resolved::Live(_) | Resolved::Unavailable,
+                    Resolved::Seen(_) | Resolved::Own | Resolved::Live(..) | Resolved::Unavailable,
                 ) => None,
                 _ if self.is_game_entity(handle) => Some(None),
                 _ => None,
@@ -34,7 +34,7 @@ impl GoalCx<'_, '_> {
             mob(entity)?,
             source,
             mob(source)?,
-            self.m,
+            self.own(),
             self.w,
         )
     }

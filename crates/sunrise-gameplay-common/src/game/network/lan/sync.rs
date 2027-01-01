@@ -6,7 +6,10 @@ use sunrise_sim::{
     crafting::ResolvedSources,
     lan::data::{FrozenDamage, PackRegistryDefinitions, PackTags, SyncData, WorldTags},
 };
-use sunrise_world::item_defaults::ItemData;
+use sunrise_world::{
+    item_defaults::ItemData,
+    loot::bind::{GenerationSources, LootGeneration},
+};
 
 /// The recipes one server load resolved (the `ingredient` hook asked once per
 /// occurrence), shared by every table and the network copy that reads them.
@@ -231,9 +234,19 @@ pub fn sync_data(
     item_data: &ItemData,
     items: &Items,
     overlay: &sunrise_world::loot::PackOverlay,
+    loot_generation: &Arc<LootGeneration>,
+    generation_sources: &dyn GenerationSources,
 ) -> std::result::Result<Arc<SyncData>, String> {
     let mut sync = SYNC.lock().unwrap_or_else(|e| e.into_inner());
-    cached_sync_data(&mut sync, root, overlay, item_data, items)
+    cached_sync_data(
+        &mut sync,
+        root,
+        overlay,
+        item_data,
+        items,
+        loot_generation,
+        generation_sources,
+    )
 }
 
 pub fn cached_sync_data(
@@ -242,6 +255,8 @@ pub fn cached_sync_data(
     overlay: &sunrise_world::loot::PackOverlay,
     item_data: &ItemData,
     items: &Items,
+    loot_generation: &Arc<LootGeneration>,
+    generation_sources: &dyn GenerationSources,
 ) -> std::result::Result<Arc<SyncData>, String> {
     let packs = !overlay.files.is_empty();
     let generation = item_data.defaults().generation();
@@ -264,10 +279,19 @@ pub fn cached_sync_data(
                 packed,
                 item_data.defaults(),
                 &sources,
+                Arc::clone(loot_generation),
+                generation_sources,
                 advancements,
                 world_tags,
             ),
-            None => SyncData::load(root, overlay, item_data.defaults(), &sources),
+            None => SyncData::load(
+                root,
+                overlay,
+                item_data.defaults(),
+                &sources,
+                Arc::clone(loot_generation),
+                generation_sources,
+            ),
         }
         .map(Arc::new)
     };
@@ -303,6 +327,8 @@ pub fn prepare_world_sync_data(
     pack_tags: Option<&Arc<PackTags>>,
     packed_registries: Option<Arc<PackRegistryDefinitions>>,
     advancements: Arc<Tree>,
+    loot_generation: &Arc<LootGeneration>,
+    generation_sources: &dyn GenerationSources,
 ) -> std::result::Result<SyncCache, String> {
     let mut world_tags = WorldTags::new(items.clone(), damage);
     if let Some(pack_tags) = pack_tags {
@@ -316,7 +342,16 @@ pub fn prepare_world_sync_data(
         advancements: Some(advancements),
         ..Default::default()
     };
-    initialize_world_sync_data(&mut staged, root, overlay, damage, item_data, &items)?;
+    initialize_world_sync_data(
+        &mut staged,
+        root,
+        overlay,
+        damage,
+        item_data,
+        &items,
+        loot_generation,
+        generation_sources,
+    )?;
     Ok(staged)
 }
 
@@ -331,6 +366,8 @@ pub fn initialize_world_sync_data(
     damage: &sunrise_world::damage_source::Catalog,
     item_data: &ItemData,
     items: &Items,
+    loot_generation: &Arc<LootGeneration>,
+    generation_sources: &dyn GenerationSources,
 ) -> std::result::Result<(), String> {
     sync.world_packs =
         !overlay.files.is_empty() || sync.biomes.as_ref().is_some_and(|(_, differs)| *differs);
@@ -343,7 +380,15 @@ pub fn initialize_world_sync_data(
     }
     sync.damage = Some(FrozenDamage::new(damage, overlay));
     if overlay.kind("damage_type").next().is_some() {
-        cached_sync_data(sync, root, overlay, item_data, items)?;
+        cached_sync_data(
+            sync,
+            root,
+            overlay,
+            item_data,
+            items,
+            loot_generation,
+            generation_sources,
+        )?;
     }
     Ok(())
 }
@@ -389,6 +434,8 @@ pub fn prepare_wire_reload(
     overlay: &sunrise_world::loot::PackOverlay,
     kept: &SyncData,
     sources: &ResolvedSources,
+    loot_generation: &Arc<LootGeneration>,
+    generation_sources: &dyn GenerationSources,
     advancements: &Arc<Tree>,
     world_tags: &WorldTags,
 ) -> std::result::Result<Arc<SyncData>, String> {
@@ -398,6 +445,8 @@ pub fn prepare_wire_reload(
         kept,
         item_data.defaults(),
         sources,
+        Arc::clone(loot_generation),
+        generation_sources,
         advancements,
         Some(world_tags),
     )
@@ -473,6 +522,8 @@ pub fn preload_sync_data(
     item_data: &Arc<ItemData>,
     items: Arc<Items>,
     biomes: &Arc<sunrise_level::biome::Biomes>,
+    loot_generation: Arc<LootGeneration>,
+    generation_sources: Arc<dyn GenerationSources + Send + Sync>,
 ) -> Option<SyncPreload> {
     let generation = item_data.defaults().generation();
     if !SYNC.try_lock().is_ok_and(|sync| {
@@ -512,6 +563,8 @@ pub fn preload_sync_data(
                 server_sources(item_data.root(), &item_data, &items, &none)
                     .map_err(|error| error.to_string())?
                     .as_ref(),
+                loot_generation,
+                generation_sources.as_ref(),
             )
         })
         .map(|worker| SyncPreload {

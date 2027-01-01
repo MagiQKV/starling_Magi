@@ -47,10 +47,16 @@ of a frame restores its recorded state without publishing those effects.
 | Entity inventory | Vehicle and pack-animal slots |
 | Item entity | Stack; an emptied item entity is removed at root commit |
 
-The transaction is not a snapshot of the world. Level-local work joins only the journal for its
-own level; a command that enters another level does not carry that journal along. Player-owned
+The transaction is not a snapshot of the world. A frame keeps one journal for each level it
+writes, parked levels included, and settles every one of them together. Player-owned
 storage can be restored even if the player moved, died or left before the transaction closed;
 restoring the storage does not rewind their movement or death.
+
+A few operations run gameplay code that writes outside the journal: explosions, feature
+placement, block, random and fluid ticks, dispensing, bone meal, `destroy_block` and the dragon
+fight respawn. Each runs at once, as outside a transaction, and is refused with `Unsettled` (or
+returns `false`) while an open transaction holds state it could touch. Frames opened around it keep
+journaling afterwards, so an abort returns to the state the operation left.
 
 Default engine-managed storage defers its implicit change notices. Explicit changed, comparator,
 neighbour and data-send notices are immediate and survive abort. Rollback writes do not issue

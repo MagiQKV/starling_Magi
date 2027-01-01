@@ -370,11 +370,11 @@ struct Target {
 #[derive(Default)]
 pub struct FinderBuffers {
     pub nodes: Vec<Node>,
-    pub index: FxHashMap<(i32, i32, i32), u32>,
+    pub index: FxHashMap<(i32, i32, i32), u32>, // LOOKUP
     pub heap: heap::OpenSet,
-    pub types: FxHashMap<(i32, i32, i32), PathType>,
-    pub statics: std::cell::RefCell<FxHashMap<(i32, i32, i32), PathType>>,
-    pub collisions: FxHashMap<[u64; 6], bool>,
+    pub types: FxHashMap<(i32, i32, i32), PathType>, // LOOKUP
+    pub statics: std::cell::RefCell<FxHashMap<(i32, i32, i32), PathType>>, // LOOKUP
+    pub collisions: FxHashMap<[u64; 6], bool>,       // LOOKUP
 }
 
 impl FinderBuffers {
@@ -409,13 +409,13 @@ pub struct Finder<'a, 'w> {
     mob: &'a PathMob,
     eval: Evaluator,
     nodes: Vec<Node>,
-    index: FxHashMap<(i32, i32, i32), u32>,
+    index: FxHashMap<(i32, i32, i32), u32>, // LOOKUP
     heap: heap::OpenSet,
-    types: FxHashMap<(i32, i32, i32), PathType>,
+    types: FxHashMap<(i32, i32, i32), PathType>, // LOOKUP
     /// `path_type` of each position asked during this query: it reads up to
     /// 26 blocks, and overlapping mob boxes ask for the same positions.
-    statics: std::cell::RefCell<FxHashMap<(i32, i32, i32), PathType>>,
-    collisions: FxHashMap<[u64; 6], bool>,
+    statics: std::cell::RefCell<FxHashMap<(i32, i32, i32), PathType>>, // LOOKUP
+    collisions: FxHashMap<[u64; 6], bool>,       // LOOKUP
     entity_width: i32,
     entity_height: i32,
     entity_depth: i32,

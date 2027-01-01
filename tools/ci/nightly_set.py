@@ -454,14 +454,37 @@ def push(sha: str, ref: str, token: str, cwd: str | None = None, force: bool = F
     return git(*auth(token), "push", "--quiet", "--no-verify", "origin", spec, cwd=cwd, check=False).returncode == 0
 
 
-def builds_today(today: str, cwd: str | None = None) -> list[str]:
-    listed = out("ls-remote", "origin", f"refs/heads/{BUILD_PREFIX}{today}-*", cwd=cwd)
+_MC_VERSION_RE = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?$", re.ASCII)
+
+
+def _build_prefix(target: str | None = None) -> str:
+    if target is None:
+        return BUILD_PREFIX
+    if not _MC_VERSION_RE.fullmatch(target):
+        raise ValueError(f"invalid Minecraft target version: {target!r}")
+    versioned = (
+        target != "26.3"
+        or os.environ.get("VERSIONED_26_3_TAGS", "").strip().lower() in ("1", "true", "on", "yes")
+    )
+    return f"{BUILD_PREFIX}{target}-" if versioned else BUILD_PREFIX
+
+
+def builds_today(today: str, cwd: str | None = None, *, target: str | None = None) -> list[str]:
+    prefix = _build_prefix(target)
+    listed = out("ls-remote", "origin", f"refs/heads/{prefix}{today}-*", cwd=cwd)
     return [line.split("refs/heads/", 1)[1] for line in listed.splitlines() if "refs/heads/" in line]
 
 
-def next_build(today: str, existing: list[str]) -> str:
-    taken = [int(m.group(1)) for b in existing if (m := re.search(r"-(\d+)$", b))]
-    return f"{BUILD_PREFIX}{today}-{max(taken, default=0) + 1}"
+def next_build(today: str, existing: list[str], *, target: str | None = None) -> str:
+    prefix = _build_prefix(target)
+    taken = [
+        int(m.group(1))
+        for b in existing
+        if b.startswith(f"{prefix}{today}-") and (m := re.search(r"-(\d+)$", b))
+    ]
+    if not taken and target is None:
+        taken = [int(m.group(1)) for b in existing if (m := re.search(r"-(\d+)$", b))]
+    return f"{prefix}{today}-{max(taken, default=0) + 1}"
 
 
 # --- the state branch ------------------------------------------------------------------------------------------
@@ -542,9 +565,10 @@ def answer(repo: str, issue: str, text: str) -> None:
     gh("api", f"repos/{repo}/issues/{issue}/comments", "-f", f"body=🤖 Nightly: {text}")
 
 
-def dispatch(repo: str, issue: str, request: str, dry_run: list[dict] | None) -> str:
+def dispatch(repo: str, issue: str, request: str, dry_run: list[dict] | None, ref: str | None = None) -> str:
     """Starts `nightly build` for this request; returns its run's URL once GitHub lists it."""
-    args = ["workflow", "run", "nightly-build.yml", "--repo", repo, "--ref", "main", "-f", f"issue={issue}",
+    target_ref = ref or "main"
+    args = ["workflow", "run", "nightly-build.yml", "--repo", repo, "--ref", target_ref, "-f", f"issue={issue}",
             "-f", f"request={request}", "-f", "force=true"]
     if dry_run is not None:
         args += ["-f", "dry_run=true", "-f", "prs=" + " ".join(f"{e['number']}@{e['head']}" for e in dry_run)]

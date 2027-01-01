@@ -284,7 +284,7 @@ pub trait PlayerInteractionBackendMut {
     /// (that `level` is not the level in place: both placement steps, the write
     /// and `setPlacedBy`, use the supplied level), `UnknownState`, `OutOfWorld`, `NotLoaded`,
     /// `Fenced` (the origin or a direct companion or callback write is held by a carrier transfer),
-    /// `InTransaction` (a completed wither pattern in an open Host transaction), `Unchanged`
+    /// `Unsettled` (a completed wither pattern while a transaction is open or state is unsettled), `Unchanged`
     /// (that state already stands there, or `level_set_block` returns false), `Canceled` (a
     /// placement veto) or `PlacementChanged` (a written cell no longer holds its tentative
     /// state, is unloaded or is fenced). Neighbour updates follow the level's normal rules.

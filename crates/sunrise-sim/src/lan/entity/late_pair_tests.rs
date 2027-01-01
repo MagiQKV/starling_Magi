@@ -1,15 +1,14 @@
 use super::*;
-use sunrise_protocol::buf::Reader;
+use crate::lan::track::DataEntry;
+use sunrise_protocol::{
+    buf::Reader,
+    entity_data::{Value, serializer},
+};
 
-fn trident() -> EntityState {
-    EntityState {
-        id: 37,
-        uuid: 37,
-        kind: "minecraft:trident".into(),
-        position: [0.5, 65.5, 0.5],
-        velocity: [0.25, 0.0, 0.0],
-        ..EntityState::default()
-    }
+fn trident() -> FixtureRow {
+    FixtureRow::new(37, 37, entity_types::TRIDENT)
+        .at([0.5, 65.5, 0.5])
+        .moving([0.25, 0.0, 0.0])
 }
 
 fn decode(bytes: &[u8]) -> play::Clientbound {
@@ -40,19 +39,30 @@ fn late_pairing_does_not_duplicate_or_spend_the_next_arrow_update() {
         tracker: &mut tracker,
         out: &mut out,
     }];
-    let riding = Riding::default();
-    level.tick(&[], &riding, &mut viewers, None, |_| Some(0));
+    let mut fx = TrackFixture::new();
+    level.tick(&[], &mut fx, &mut viewers, None, |_, _| Some(0));
     assert_eq!(level.tick, 1);
-    let mut e = trident();
+    fx.push(trident());
     level.pair_after_tick(
-        std::slice::from_ref(&e),
-        &riding,
+        &fx.keys(),
+        &mut fx,
+        &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
         &mut viewers,
         None,
-        |_| Some(0),
+        |_, _| Some(0),
     );
     assert_eq!(level.tick, 1);
-    assert_eq!(level.states.get(&37).unwrap().tick, 0);
+    assert_eq!(
+        level
+            .standalone_order
+            .as_ref()
+            .unwrap()
+            .get(37)
+            .unwrap()
+            .aux
+            .seen,
+        level.tick
+    );
     assert!(viewers[0].tracker.is_tracking(37));
     assert_eq!(
         viewers[0]
@@ -65,22 +75,52 @@ fn late_pairing_does_not_duplicate_or_spend_the_next_arrow_update() {
     assert_eq!(viewers[0].tracker.take_events().len(), 1);
     viewers[0].out.clear();
     level.pair_after_tick(
-        std::slice::from_ref(&e),
-        &riding,
+        &fx.keys(),
+        &mut fx,
+        &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
         &mut viewers,
         None,
-        |_| Some(0),
+        |_, _| Some(0),
     );
     assert!(viewers[0].out.is_empty());
     assert!(viewers[0].tracker.take_events().is_empty());
-    assert_eq!(level.states.get(&37).unwrap().tick, 0);
+    assert_eq!(
+        level
+            .standalone_order
+            .as_ref()
+            .unwrap()
+            .get(37)
+            .unwrap()
+            .aux
+            .seen,
+        level.tick
+    );
+    assert_eq!(fx.get(37).unwrap().drains, 0);
     // It hits a block between its introduction and the next tracking pass.
-    e.position[0] += 0.25;
-    e.velocity = [0.0; 3];
-    e.meta.push((10, serializer::BOOLEAN, Value::Bool(true)));
-    level.tick(&[&e], &riding, &mut viewers, None, |_| Some(0));
+    let hit = DataEntry {
+        index: 10,
+        serializer: serializer::BOOLEAN,
+        value: Value::Bool(true),
+    };
+    let arrow = fx.get_mut(37).unwrap();
+    arrow.position[0] += 0.25;
+    arrow.velocity = [0.0; 3];
+    arrow.dirty_data.push(hit.clone());
+    arrow.non_default = vec![hit];
+    level.tick(&fx.keys(), &mut fx, &mut viewers, None, |_, _| Some(0));
     assert_eq!(level.tick, 2);
-    assert_eq!(level.states.get(&37).unwrap().tick, 1);
+    assert_eq!(
+        level
+            .standalone_order
+            .as_ref()
+            .unwrap()
+            .get(37)
+            .unwrap()
+            .aux
+            .seen,
+        level.tick
+    );
+    assert_eq!(fx.get(37).unwrap().drains, 1);
     assert!(
         !viewers[0]
             .out
@@ -133,10 +173,16 @@ fn late_pairing_keeps_chunk_range_and_own_entity_filters() {
             tracker: &mut tracker,
             out: &mut out,
         }];
-        level.tick(&[], &Riding::default(), &mut viewers, None, |_| Some(0));
-        level.pair_after_tick(&[trident()], &Riding::default(), &mut viewers, None, |_| {
-            Some(0)
-        });
+        let mut fx = TrackFixture::new().with(trident());
+        level.tick(&[], &mut fx, &mut viewers, None, |_, _| Some(0));
+        level.pair_after_tick(
+            &fx.keys(),
+            &mut fx,
+            &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
+            &mut viewers,
+            None,
+            |_, _| Some(0),
+        );
         assert_eq!(
             viewers[0].tracker.is_tracking(37),
             expected,
@@ -155,14 +201,14 @@ fn late_pairing_keeps_chunk_range_and_own_entity_filters() {
 #[test]
 fn a_vehicle_uses_a_later_passengers_range_in_the_same_late_batch() {
     let mut boat = trident();
-    boat.kind = "minecraft:oak_boat".into();
-    let ghast = EntityState {
+    boat.kind = entity_types::OAK_BOAT;
+    let ghast = FixtureRow {
         id: 38,
         uuid: 38,
-        kind: "minecraft:ghast".into(),
+        kind: entity_types::GHAST,
         ..boat.clone()
     };
-    for entities in [[boat.clone(), ghast.clone()], [ghast.clone(), boat.clone()]] {
+    for rows in [[boat.clone(), ghast.clone()], [ghast.clone(), boat.clone()]] {
         let mut level = Entities::default();
         let mut tracker = Tracker::default();
         let mut out = Vec::new();
@@ -183,10 +229,20 @@ fn a_vehicle_uses_a_later_passengers_range_in_the_same_late_batch() {
             tracker: &mut tracker,
             out: &mut out,
         }];
-        let mut riding = Riding::default();
-        riding.add(37, 38);
-        level.tick(&[], &riding, &mut viewers, None, |_| Some(0));
-        level.pair_after_tick(&entities, &riding, &mut viewers, None, |_| Some(0));
+        let mut fx = TrackFixture::new();
+        fx.riding.add(37, 38);
+        for row in rows {
+            fx.push(row);
+        }
+        level.tick(&[], &mut fx, &mut viewers, None, |_, _| Some(0));
+        level.pair_after_tick(
+            &fx.keys(),
+            &mut fx,
+            &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
+            &mut viewers,
+            None,
+            |_, _| Some(0),
+        );
         // Outside the boat's 128 blocks, inside its ghast passenger's 160.
         assert!(viewers[0].tracker.is_tracking(37));
         assert!(viewers[0].tracker.is_tracking(38));

@@ -80,7 +80,7 @@ impl Hooks for Queries {
         if event.recipient == 12 {
             let console = host.commands().run_command("time query gametime");
             let player = host.players().player_by_name("guest12").unwrap();
-            let entity = player.entity().run_command(
+            let entity = player.body(&*host).unwrap().entity().run_command(
                 host,
                 "time query gametime",
                 PermissionLevel::from_level(2),
@@ -95,7 +95,19 @@ impl Hooks for Queries {
 /// A placed operator guest, named `guest<conn>`, and what the hub sends it.
 fn join_guest(game: &mut sunrise_gameplay::game::ServerGame<'_>, conn: u32) -> mpsc::Receiver<Out> {
     let (tx, rx) = mpsc::channel();
+    let key = sunrise_sim::lan::PlayerSlab::allocate(
+        &mut game.server.players,
+        sunrise_sim::lan::ActorIdentity {
+            conn,
+            uuid: u128::from(conn),
+            entity_id: conn as i32,
+            fake: false,
+            name: format!("guest{conn}").into(),
+        },
+    )
+    .unwrap();
     let mut guest = Guest::new(
+        key,
         Joined {
             conn,
             uuid: u128::from(conn),
@@ -113,14 +125,28 @@ fn join_guest(game: &mut sunrise_gameplay::game::ServerGame<'_>, conn: u32) -> m
         2,
     );
     guest.placed = true;
-    guest.permission = 4;
-    game.server.lan.as_mut().unwrap().hub.guests.push(guest);
+    let server = &mut game.server;
+    server.players.get_mut(key).unwrap().server.permission = 4;
+    server
+        .players
+        .get_mut(key)
+        .unwrap()
+        .body_parts()
+        .seed([0.5, 64.0, 0.5]);
+    server
+        .lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .guests
+        .push(guest, &mut server.players);
     rx
 }
 
 /// Guests 12 (the sender) and 13 on a LAN host, with what each is sent.
 fn two_guests(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
 ) -> (mpsc::Receiver<Out>, mpsc::Receiver<Out>) {
     let net = NetConfig {
         listen: false,
@@ -135,7 +161,6 @@ fn two_guests(
         hardcore: false,
         view_distance: 2,
         simulation_distance: 2,
-        dimension: game.dim.id().to_owned(),
         allow_flight: true,
         seed: 0,
         max_players: 3,
@@ -148,7 +173,7 @@ fn two_guests(
         guest_commands: true,
         force_game_mode: false,
     };
-    game.lan_host(settings, net, config).unwrap();
+    game.lan_host(lp, settings, net, config).unwrap();
     (join_guest(game, 12), join_guest(game, 13))
 }
 
@@ -204,49 +229,56 @@ fn a_chat_line_hidden_from_one_receiver_reaches_the_others() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let (sender, other) = two_guests(game);
-            lines(&sender);
-            lines(&other);
-            let bound = play::ChatTypeBound {
-                chat_type: 0,
-                name: sunrise_sim::lan::data::component_nbt(&Text::literal("guest12").component()),
-                target: None,
-            };
-            let say = |game: &mut sunrise_gameplay::game::ServerGame<'_>, content: &str| {
-                game.lan_broadcast_chat(
-                    (12, "guest12"),
-                    content,
-                    Text::literal(format!("<guest12> {content}")),
-                    &bound,
-                    sunrise_gameplay::game::server_side::lan_chat::ChatDelivery::Player(&signed(
+            game.with_turn(|game, lp2| {
+                let (sender, other) = two_guests(game, lp2);
+                lines(&sender);
+                lines(&other);
+                let bound = play::ChatTypeBound {
+                    chat_type: 0,
+                    name: sunrise_sim::lan::data::component_nbt(
+                        &Text::literal("guest12").component(),
+                    ),
+                    target: None,
+                };
+                let say = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                           lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                           content: &str| {
+                    game.lan_broadcast_chat(
+                        lp,
+                        (12, "guest12"),
                         content,
-                    )),
+                        Text::literal(format!("<guest12> {content}")),
+                        &bound,
+                        sunrise_gameplay::game::server_side::lan_chat::ChatDelivery::Player(
+                            &signed(content),
+                        ),
+                    );
+                };
+                say(game, lp2, "a secret");
+                let play::Clientbound::PlayerChat(chat) = packets(&sender).next().unwrap() else {
+                    panic!("the sender still sees signed player chat");
+                };
+                assert_eq!(chat.content, "a secret");
+                assert_eq!(
+                    chat.signature.as_deref(),
+                    Some([9; sunrise_protocol::secure_chat::SIGNATURE_BYTES].as_slice())
                 );
-            };
-            say(game, "a secret");
-            let play::Clientbound::PlayerChat(chat) = packets(&sender).next().unwrap() else {
-                panic!("the sender still sees signed player chat");
-            };
-            assert_eq!(chat.content, "a secret");
-            assert_eq!(
-                chat.signature.as_deref(),
-                Some([9; sunrise_protocol::secure_chat::SIGNATURE_BYTES].as_slice())
-            );
-            assert_eq!(lines(&other), 0, "the hidden receiver is not sent it");
-            assert_eq!(
-                std::mem::take(&mut *asked.lock().unwrap()),
-                [
-                    (12, "guest12".to_owned(), "a secret".to_owned(), 12),
-                    (12, "guest12".to_owned(), "a secret".to_owned(), 13),
-                ],
-                "asked once per receiver, the sender included"
-            );
-            say(game, "hello");
-            assert_eq!(lines(&sender), 1);
-            let play::Clientbound::PlayerChat(chat) = packets(&other).next().unwrap() else {
-                panic!("a line no mod hides reaches everyone");
-            };
-            assert_eq!(chat.global_index, 0, "an omitted line consumes no index");
+                assert_eq!(lines(&other), 0, "the hidden receiver is not sent it");
+                assert_eq!(
+                    std::mem::take(&mut *asked.lock().unwrap()),
+                    [
+                        (12, "guest12".to_owned(), "a secret".to_owned(), 12),
+                        (12, "guest12".to_owned(), "a secret".to_owned(), 13),
+                    ],
+                    "asked once per receiver, the sender included"
+                );
+                say(game, lp2, "hello");
+                assert_eq!(lines(&sender), 1);
+                let play::Clientbound::PlayerChat(chat) = packets(&other).next().unwrap() else {
+                    panic!("a line no mod hides reaches everyone");
+                };
+                assert_eq!(chat.global_index, 0, "an omitted line consumes no index");
+            });
         });
     });
 }
@@ -264,33 +296,43 @@ fn say_and_me_are_asked_per_receiver_and_a_whisper_is_not() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let (sender, other) = two_guests(game);
-            lines(&sender);
-            lines(&other);
-            assert!(game.guest_message_command(12, "say a secret", None));
-            assert_eq!(lines(&sender), 1);
-            assert_eq!(lines(&other), 0, "/say, unsigned: hidden from guest 13");
-            assert!(game.guest_message_command(12, "me waves", None));
-            assert_eq!(lines(&sender), 1);
-            assert_eq!(lines(&other), 1, "/me: nothing hides it");
-            assert_eq!(asked.lock().unwrap().len(), 4, "two lines, two receivers");
-            asked.lock().unwrap().clear();
-            assert!(game.guest_message_command(12, "msg guest13 a secret", None));
-            assert!(asked.lock().unwrap().is_empty(), "a whisper is not public");
-            assert_eq!(lines(&other), 1, "and it reaches its target");
+            game.with_turn(|game, lp| {
+                let (sender, other) = two_guests(game, lp);
+                lines(&sender);
+                lines(&other);
+                assert!(game.guest_message_command(lp, 12, "say a secret", None));
+                assert_eq!(lines(&sender), 1);
+                assert_eq!(lines(&other), 0, "/say, unsigned: hidden from guest 13");
+                assert!(game.guest_message_command(lp, 12, "me waves", None));
+                assert_eq!(lines(&sender), 1);
+                assert_eq!(lines(&other), 1, "/me: nothing hides it");
+                assert_eq!(asked.lock().unwrap().len(), 4, "two lines, two receivers");
+                asked.lock().unwrap().clear();
+                assert!(game.guest_message_command(lp, 12, "msg guest13 a secret", None));
+                assert!(asked.lock().unwrap().is_empty(), "a whisper is not public");
+                assert_eq!(lines(&other), 1, "and it reaches its target");
+            });
         });
     });
 }
 
-fn place_say_block(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> BlockPos {
+fn place_say_block(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) -> BlockPos {
     game.build_registries();
-    game.world
+    lp.common
+        .lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-    game.block_ticks
+    lp.common
+        .lv
+        .block_ticks
         .add_empty_chunk(ChunkPos::new(0, 0))
         .unwrap();
-    assert!(game.as_console(|game| game.run_command(
+    assert!(game.as_console(lp, |game, lp| game.run_command(
+        lp,
         r#"setblock 5 100 2 command_block[facing=up]{Command:"say block secret",CustomName:"Announcer",conditionMet:1b}"#,
     )));
     BlockPos::new(5, 100, 2)
@@ -307,48 +349,58 @@ fn console_and_command_block_say_can_be_hidden_per_receiver() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let (first, second) = two_guests(game);
-            let block = place_say_block(game);
-            let level = game.level(game.dim.id()).unwrap();
-            game.fake_player(level, 14, "robot").unwrap();
-            lines(&first);
-            lines(&second);
+            game.with_turn(|game, lp| {
+                let (first, second) = two_guests(game, lp);
+                let block = place_say_block(game, lp);
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                game.fake_player(lp, level, 14, "robot").unwrap();
+                lines(&first);
+                lines(&second);
 
-            assert!(game.as_console_in_spawn_level(|game| game.run_command("say console secret")));
-            assert_eq!(lines(&first), 1);
-            assert_eq!(lines(&second), 0);
-            game.command_block_tick(block);
-            assert_eq!(lines(&first), 1);
-            assert_eq!(lines(&second), 0);
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(13, |guest| {
-                    guest.info.chat_visibility = 1; // Commands Only
-                });
-            assert!(
-                game.as_console_in_spawn_level(|game| game.run_command("say public announcement"))
-            );
-            assert_eq!(lines(&first), 1);
-            assert_eq!(lines(&second), 0, "Commands Only does not show /say");
-            assert_eq!(
-                *asked.lock().unwrap(),
-                [
-                    ("Server", "console secret", 12),
-                    ("Server", "console secret", 13),
-                    ("Announcer", "block secret", 12),
-                    ("Announcer", "block secret", 13),
-                    ("Server", "public announcement", 12),
-                ]
-                .map(|(name, message, receiver)| (
-                    0,
-                    name.to_owned(),
-                    message.to_owned(),
-                    receiver
-                )),
-            );
+                assert!(
+                    game.as_console_in_spawn_level(lp, |game, lp| {
+                        game.run_command(lp, "say console secret")
+                    })
+                    .unwrap()
+                );
+                assert_eq!(lines(&first), 1);
+                assert_eq!(lines(&second), 0);
+                game.command_block_tick(lp, block);
+                assert_eq!(lines(&first), 1);
+                assert_eq!(lines(&second), 0);
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(13, |guest| {
+                        guest.info.chat_visibility = 1; // Commands Only
+                    });
+                assert!(
+                    game.as_console_in_spawn_level(lp, |game, lp| {
+                        game.run_command(lp, "say public announcement")
+                    })
+                    .unwrap()
+                );
+                assert_eq!(lines(&first), 1);
+                assert_eq!(lines(&second), 0, "Commands Only does not show /say");
+                assert_eq!(
+                    *asked.lock().unwrap(),
+                    [
+                        ("Server", "console secret", 12),
+                        ("Server", "console secret", 13),
+                        ("Announcer", "block secret", 12),
+                        ("Announcer", "block secret", 13),
+                        ("Server", "public announcement", 12),
+                    ]
+                    .map(|(name, message, receiver)| (
+                        0,
+                        name.to_owned(),
+                        message.to_owned(),
+                        receiver
+                    )),
+                );
+            });
         });
     });
 }
@@ -368,63 +420,68 @@ fn dispatcher_say_uses_player_chat_for_the_source_too() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let (peer, actor) = two_guests(game);
-            let chat = |rx| {
-                packets(rx)
-                    .filter_map(|packet| match packet {
-                        C::DisguisedChat(p) => Some((false, p.message)),
-                        C::SystemChat(p) => Some((true, p.content)),
-                        _ => None,
-                    })
-                    .map(|(system, tag)| (system, comp_text(&tag_to_json(&tag)).plain()))
-                    .collect::<Vec<_>>()
-            };
-            chat(&peer);
-            chat(&actor);
-            for (message, visibility, delivered) in [
-                ("a secret", 0, false),
-                ("hello", 0, true),
-                ("commands only", 1, false),
-            ] {
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(13, |guest| {
-                        guest.info.chat_visibility = visibility;
-                    });
-                assert!(game.run_guest_command(GuestCommand {
-                    conn: 13,
-                    command: format!("execute run say {message}"),
-                    permission: 4,
-                    integrated: true,
-                    quiet: false,
-                }));
-                assert_eq!(chat(&peer), [(false, message.to_owned())]);
-                let actor_lines = chat(&actor);
-                if delivered {
-                    assert_eq!(actor_lines, [(false, message.to_owned())]);
-                } else {
-                    assert!(actor_lines.is_empty(), "no indirect copy: {actor_lines:?}");
+            game.with_turn(|game, lp| {
+                let (peer, actor) = two_guests(game, lp);
+                let chat = |rx| {
+                    packets(rx)
+                        .filter_map(|packet| match packet {
+                            C::DisguisedChat(p) => Some((false, p.message)),
+                            C::SystemChat(p) => Some((true, p.content)),
+                            _ => None,
+                        })
+                        .map(|(system, tag)| (system, comp_text(&tag_to_json(&tag)).plain()))
+                        .collect::<Vec<_>>()
+                };
+                chat(&peer);
+                chat(&actor);
+                for (message, visibility, delivered) in [
+                    ("a secret", 0, false),
+                    ("hello", 0, true),
+                    ("commands only", 1, false),
+                ] {
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .update_guest(13, |guest| {
+                            guest.info.chat_visibility = visibility;
+                        });
+                    assert!(game.run_guest_command(
+                        lp,
+                        GuestCommand {
+                            conn: 13,
+                            command: format!("execute run say {message}"),
+                            permission: 4,
+                            integrated: true,
+                            quiet: false,
+                        }
+                    ));
+                    assert_eq!(chat(&peer), [(false, message.to_owned())]);
+                    let actor_lines = chat(&actor);
+                    if delivered {
+                        assert_eq!(actor_lines, [(false, message.to_owned())]);
+                    } else {
+                        assert!(actor_lines.is_empty(), "no indirect copy: {actor_lines:?}");
+                    }
                 }
-            }
-            assert_eq!(
-                *asked.lock().unwrap(),
-                [
-                    ("a secret", 12),
-                    ("a secret", 13),
-                    ("hello", 12),
-                    ("hello", 13),
-                    ("commands only", 12),
-                ]
-                .map(|(message, recipient)| (
-                    13,
-                    "guest13".to_owned(),
-                    message.to_owned(),
-                    recipient
-                )),
-            );
+                assert_eq!(
+                    *asked.lock().unwrap(),
+                    [
+                        ("a secret", 12),
+                        ("a secret", 13),
+                        ("hello", 12),
+                        ("hello", 13),
+                        ("commands only", 12),
+                    ]
+                    .map(|(message, recipient)| (
+                        13,
+                        "guest13".to_owned(),
+                        message.to_owned(),
+                        recipient
+                    )),
+                );
+            });
         });
     });
 }
@@ -442,21 +499,22 @@ fn listener_commands_do_not_count_as_command_block_successes() {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                let _receivers = two_guests(game);
-                game.reset_entity_residency();
-                let pos = place_say_block(game);
-                game.command_block_tick(pos);
-                assert_eq!(
-                    *results.lock().unwrap(),
-                    [true, true],
-                    "both listener queries ran"
-                );
-                let sunrise_level::containers::BlockEntity::CommandBlock(block) =
-                    &game.world.block_entities[&(pos.x, pos.y, pos.z)]
-                else {
-                    panic!("expected the command block");
-                };
-                assert_eq!(block.success_count, 1, "only the block's /say counts");
+                game.with_turn(|game, lp| {
+                    let _receivers = two_guests(game, lp);
+                    let pos = place_say_block(game, lp);
+                    game.command_block_tick(lp, pos);
+                    assert_eq!(
+                        *results.lock().unwrap(),
+                        [true, true],
+                        "both listener queries ran"
+                    );
+                    let sunrise_level::containers::BlockEntity::CommandBlock(block) =
+                        &lp.common.lv.world.block_entities[&(pos.x, pos.y, pos.z)]
+                    else {
+                        panic!("expected the command block");
+                    };
+                    assert_eq!(block.success_count, 1, "only the block's /say counts");
+                });
             });
         });
     });
@@ -477,44 +535,50 @@ fn nested_say_passes_through_the_same_recipient_checks() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let (first, second) = two_guests(game);
-            lines(&first);
-            lines(&second);
-            assert!(game.as_console_in_spawn_level(|game| game.run_command("say outer")));
-            let result = nested.lock().unwrap().take().unwrap();
-            assert!(result.success, "nested /say is a normal command");
-            assert!(
-                result.feedback.is_empty(),
-                "the public message is not command feedback"
-            );
-            use sunrise_game_data::scoreboard::{comp_text, tag_to_json};
-            let disguised = |rx| {
-                packets(rx)
-                    .filter_map(|packet| match packet {
-                        play::Clientbound::DisguisedChat(chat) => {
-                            Some(comp_text(&tag_to_json(&chat.message)).plain())
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(
-                disguised(&first),
-                ["outer", "nested"],
-                "the first delivery already happened when the second listener runs"
-            );
-            assert_eq!(
-                disguised(&second),
-                ["outer"],
-                "outer reaches guest 13 while the nested veto still applies"
-            );
-            let seen = asked.lock().unwrap();
-            assert_eq!(
-                seen.iter()
-                    .map(|row| (row.2.as_str(), row.3))
-                    .collect::<Vec<_>>(),
-                [("outer", 12), ("outer", 13), ("nested", 12), ("nested", 13)],
-            );
+            game.with_turn(|game, lp| {
+                let (first, second) = two_guests(game, lp);
+                lines(&first);
+                lines(&second);
+                assert!(
+                    game.as_console_in_spawn_level(lp, |game, lp| game
+                        .run_command(lp, "say outer"))
+                        .unwrap()
+                );
+                let result = nested.lock().unwrap().take().unwrap();
+                assert!(result.success, "nested /say is a normal command");
+                assert!(
+                    result.feedback.is_empty(),
+                    "the public message is not command feedback"
+                );
+                use sunrise_game_data::scoreboard::{comp_text, tag_to_json};
+                let disguised = |rx| {
+                    packets(rx)
+                        .filter_map(|packet| match packet {
+                            play::Clientbound::DisguisedChat(chat) => {
+                                Some(comp_text(&tag_to_json(&chat.message)).plain())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    disguised(&first),
+                    ["outer", "nested"],
+                    "the first delivery already happened when the second listener runs"
+                );
+                assert_eq!(
+                    disguised(&second),
+                    ["outer"],
+                    "outer reaches guest 13 while the nested veto still applies"
+                );
+                let seen = asked.lock().unwrap();
+                assert_eq!(
+                    seen.iter()
+                        .map(|row| (row.2.as_str(), row.3))
+                        .collect::<Vec<_>>(),
+                    [("outer", 12), ("outer", 13), ("nested", 12), ("nested", 13)],
+                );
+            });
         });
     });
 }
@@ -543,20 +607,32 @@ fn panicking_chat_filter_is_reported_without_losing_other_vetoes() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let (first, second) = two_guests(game);
-            lines(&first);
-            lines(&second);
-            assert!(game.as_console_in_spawn_level(|game| game.run_command("say first secret")));
-            assert!(game.as_console_in_spawn_level(|game| game.run_command("say second secret")));
-            assert_eq!(lines(&first), 2);
-            assert_eq!(lines(&second), 0);
-            assert_eq!(
-                mod_api::__private::take_hook_panics(),
-                [mod_api::__private::HookPanicReport {
-                    mod_id: "a_broken",
-                    hook: "chat_recipient",
-                }]
-            );
+            game.with_turn(|game, lp| {
+                let (first, second) = two_guests(game, lp);
+                lines(&first);
+                lines(&second);
+                assert!(
+                    game.as_console_in_spawn_level(lp, |game, lp| {
+                        game.run_command(lp, "say first secret")
+                    })
+                    .unwrap()
+                );
+                assert!(
+                    game.as_console_in_spawn_level(lp, |game, lp| {
+                        game.run_command(lp, "say second secret")
+                    })
+                    .unwrap()
+                );
+                assert_eq!(lines(&first), 2);
+                assert_eq!(lines(&second), 0);
+                assert_eq!(
+                    mod_api::__private::take_hook_panics(),
+                    [mod_api::__private::HookPanicReport {
+                        mod_id: "a_broken",
+                        hook: "chat_recipient",
+                    }]
+                );
+            });
         });
     });
 }
@@ -576,82 +652,89 @@ fn guest_public_command_selectors_change_display_not_the_signed_body() {
         .into(),
         || {
             with_game(|game| {
-                let (first, second) = two_guests(game);
-                lines(&first);
-                lines(&second);
-                let plain = |tag| comp_text(&tag_to_json(&tag)).plain();
-                let body = "hello @s";
-                let signed_message = signed(body);
-                assert!(game.guest_message_command(
-                    12,
-                    "say hello @s",
-                    Some(&vec![("message".into(), signed_message.clone())])
-                ));
-                for receiver in [&first, &second] {
-                    let C::PlayerChat(chat) = packets(receiver)
-                        .find(|p| matches!(p, C::PlayerChat(_)))
+                game.with_turn(|game, lp| {
+                    let (first, second) = two_guests(game, lp);
+                    lines(&first);
+                    lines(&second);
+                    let plain = |tag| comp_text(&tag_to_json(&tag)).plain();
+                    let body = "hello @s";
+                    let signed_message = signed(body);
+                    assert!(game.guest_message_command(
+                        lp,
+                        12,
+                        "say hello @s",
+                        Some(&vec![("message".into(), signed_message.clone())])
+                    ));
+                    for receiver in [&first, &second] {
+                        let C::PlayerChat(chat) = packets(receiver)
+                            .find(|p| matches!(p, C::PlayerChat(_)))
+                            .unwrap()
+                        else {
+                            unreachable!()
+                        };
+                        assert_eq!(
+                            chat.signature.as_deref(),
+                            signed_message
+                                .signature
+                                .as_ref()
+                                .map(|signature| signature.as_slice())
+                        );
+                        assert_eq!(chat.content, body);
+                        assert_eq!(plain(chat.unsigned_content.unwrap()), "hello guest12");
+                    }
+                    assert_eq!(asked.lock().unwrap().len(), 2);
+                    assert!(
+                        asked
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .all(|row| row.2 == "hello guest12")
+                    );
+                    asked.lock().unwrap().clear();
+                    assert!(game.guest_message_command(lp, 12, "me waves to @s", None));
+                    let C::DisguisedChat(chat) = packets(&second)
+                        .find(|p| matches!(p, C::DisguisedChat(_)))
                         .unwrap()
                     else {
                         unreachable!()
                     };
-                    assert_eq!(
-                        chat.signature.as_deref(),
-                        signed_message
-                            .signature
-                            .as_ref()
-                            .map(|signature| signature.as_slice())
+                    assert_eq!(plain(chat.message), "waves to guest12");
+                    assert_eq!(asked.lock().unwrap().len(), 2);
+                    assert!(
+                        asked
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .all(|row| row.2 == "waves to guest12")
                     );
-                    assert_eq!(chat.content, body);
-                    assert_eq!(plain(chat.unsigned_content.unwrap()), "hello guest12");
-                }
-                assert_eq!(asked.lock().unwrap().len(), 2);
-                assert!(
-                    asked
-                        .lock()
+                    asked.lock().unwrap().clear();
+                    let key = game
+                        .server
+                        .lan
+                        .as_ref()
                         .unwrap()
-                        .iter()
-                        .all(|row| row.2 == "hello guest12")
-                );
-                asked.lock().unwrap().clear();
-                assert!(game.guest_message_command(12, "me waves to @s", None));
-                let C::DisguisedChat(chat) = packets(&second)
-                    .find(|p| matches!(p, C::DisguisedChat(_)))
-                    .unwrap()
-                else {
-                    unreachable!()
-                };
-                assert_eq!(plain(chat.message), "waves to guest12");
-                assert_eq!(asked.lock().unwrap().len(), 2);
-                assert!(
-                    asked
-                        .lock()
+                        .hub
+                        .guest(12)
                         .unwrap()
-                        .iter()
-                        .all(|row| row.2 == "waves to guest12")
-                );
-                asked.lock().unwrap().clear();
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(12, |guest| guest.permission = 0);
-                assert!(game.guest_message_command(12, "me waves to @s", None));
-                let C::DisguisedChat(chat) = packets(&second)
-                    .find(|p| matches!(p, C::DisguisedChat(_)))
-                    .unwrap()
-                else {
-                    unreachable!()
-                };
-                assert_eq!(plain(chat.message), "waves to @s");
-                assert_eq!(asked.lock().unwrap().len(), 2);
-                assert!(
-                    asked
-                        .lock()
+                        .player;
+                    game.server.players.get_mut(key).unwrap().server.permission = 0;
+                    assert!(game.guest_message_command(lp, 12, "me waves to @s", None));
+                    let C::DisguisedChat(chat) = packets(&second)
+                        .find(|p| matches!(p, C::DisguisedChat(_)))
                         .unwrap()
-                        .iter()
-                        .all(|row| row.2 == "waves to @s")
-                );
+                    else {
+                        unreachable!()
+                    };
+                    assert_eq!(plain(chat.message), "waves to @s");
+                    assert_eq!(asked.lock().unwrap().len(), 2);
+                    assert!(
+                        asked
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .all(|row| row.2 == "waves to @s")
+                    );
+                });
             });
         },
     );
@@ -696,23 +779,28 @@ fn a_relay_answering_its_own_answer_stops_at_the_repeat() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            two_guests(game);
-            assert!(game.as_console_in_spawn_level(|game| game.run_command("say ping")));
-            let seen: Vec<_> = asked
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|row| (row.2.clone(), row.3))
-                .collect();
-            assert_eq!(
-                seen,
-                [
-                    ("ping".to_owned(), 12),
-                    ("ping".to_owned(), 13),
-                    ("pong".to_owned(), 12),
-                    ("pong".to_owned(), 13),
-                ]
-            );
+            game.with_turn(|game, lp| {
+                two_guests(game, lp);
+                assert!(
+                    game.as_console_in_spawn_level(lp, |game, lp| game.run_command(lp, "say ping"))
+                        .unwrap()
+                );
+                let seen: Vec<_> = asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|row| (row.2.clone(), row.3))
+                    .collect();
+                assert_eq!(
+                    seen,
+                    [
+                        ("ping".to_owned(), 12),
+                        ("ping".to_owned(), 13),
+                        ("pong".to_owned(), 12),
+                        ("pong".to_owned(), 13),
+                    ]
+                );
+            });
         });
     });
 }
@@ -724,46 +812,48 @@ fn a_relay_answering_its_own_answer_stops_at_the_repeat() {
 #[ignore = "daily"]
 fn teammsg_sends_the_team_chat_types_bound_to_the_team_name() {
     with_game(|game| {
-        let (sender, other) = two_guests(game);
-        let outsider = join_guest(game, 14);
-        lines(&sender);
-        lines(&other);
-        game.score.board.add_team("red");
-        game.score.board.add_to_team("guest12", "red");
-        game.score.board.add_to_team("guest13", "red");
-        game.guest_command(12, "teammsg hi", None);
-        game.run_guest_commands();
-        let hub = &game.server.lan.as_ref().unwrap().hub;
-        let (outgoing, incoming) = (
-            hub.chat_type_id("team_msg_command_outgoing")
-                .unwrap()
-                .network_id() as i32,
-            hub.chat_type_id("team_msg_command_incoming")
-                .unwrap()
-                .network_id() as i32,
-        );
-        assert_ne!(outgoing, incoming);
-        let hi = sunrise_sim::lan::data::component_nbt(&Text::literal("hi").component());
-        let play::Clientbound::DisguisedChat(mine) = packets(&sender).next().unwrap() else {
-            panic!("the sender is sent chat");
-        };
-        assert_eq!(mine.chat_type.chat_type, outgoing);
-        assert_eq!(mine.message, hi);
-        let play::Clientbound::DisguisedChat(theirs) = packets(&other).next().unwrap() else {
-            panic!("the team member is sent chat");
-        };
-        assert_eq!(theirs.chat_type.chat_type, incoming);
-        assert_eq!(theirs.message, hi);
-        assert!(
-            theirs.chat_type.target.is_some(),
-            "bound to the team's name"
-        );
-        assert_eq!(theirs.chat_type.target, mine.chat_type.target);
-        assert_eq!(
-            lines(&outsider),
-            0,
-            "a player outside the team is sent nothing"
-        );
+        game.with_turn(|game, lp| {
+            let (sender, other) = two_guests(game, lp);
+            let outsider = join_guest(game, 14);
+            lines(&sender);
+            lines(&other);
+            game.score.board.add_team("red");
+            game.score.board.add_to_team("guest12", "red");
+            game.score.board.add_to_team("guest13", "red");
+            game.guest_command(lp, 12, "teammsg hi", None);
+            game.run_guest_commands(lp);
+            let hub = &game.server.lan.as_ref().unwrap().hub;
+            let (outgoing, incoming) = (
+                hub.chat_type_id("team_msg_command_outgoing")
+                    .unwrap()
+                    .network_id() as i32,
+                hub.chat_type_id("team_msg_command_incoming")
+                    .unwrap()
+                    .network_id() as i32,
+            );
+            assert_ne!(outgoing, incoming);
+            let hi = sunrise_sim::lan::data::component_nbt(&Text::literal("hi").component());
+            let play::Clientbound::DisguisedChat(mine) = packets(&sender).next().unwrap() else {
+                panic!("the sender is sent chat");
+            };
+            assert_eq!(mine.chat_type.chat_type, outgoing);
+            assert_eq!(mine.message, hi);
+            let play::Clientbound::DisguisedChat(theirs) = packets(&other).next().unwrap() else {
+                panic!("the team member is sent chat");
+            };
+            assert_eq!(theirs.chat_type.chat_type, incoming);
+            assert_eq!(theirs.message, hi);
+            assert!(
+                theirs.chat_type.target.is_some(),
+                "bound to the team's name"
+            );
+            assert_eq!(theirs.chat_type.target, mine.chat_type.target);
+            assert_eq!(
+                lines(&outsider),
+                0,
+                "a player outside the team is sent nothing"
+            );
+        });
     });
 }
 
@@ -775,21 +865,30 @@ fn teammsg_sends_the_team_chat_types_bound_to_the_team_name() {
 #[ignore = "daily"]
 fn teammsg_fails_without_a_panic_when_a_chat_type_is_missing() {
     with_game(|game| {
-        let (sender, other) = two_guests(game);
-        lines(&sender);
-        lines(&other);
-        game.score.board.add_team("red");
-        game.score.board.add_to_team("guest12", "red");
-        game.score.board.add_to_team("guest13", "red");
-        let mut sync = sunrise_sim::lan::data::SyncData::empty();
-        sync.dynamic
-            .registries
-            .insert("minecraft:chat_type".to_owned(), Vec::new());
-        game.server.lan.as_mut().unwrap().hub.sync = Arc::new(sync);
-        game.guest_command(12, "teammsg hi", None);
-        game.run_guest_commands();
-        assert_eq!(lines(&sender), 0);
-        assert_eq!(lines(&other), 0);
+        game.with_turn(|game, lp| {
+            let (sender, other) = two_guests(game, lp);
+            lines(&sender);
+            lines(&other);
+            game.score.board.add_team("red");
+            game.score.board.add_to_team("guest12", "red");
+            game.score.board.add_to_team("guest13", "red");
+            let mut sync = sunrise_sim::lan::data::SyncData::empty();
+            sync.dynamic
+                .registries
+                .insert("minecraft:chat_type".to_owned(), Vec::new());
+            // A clock remap refusal still installs the fixture's registries.
+            let _ = game
+                .server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .replace_sync(Arc::new(sync));
+            game.guest_command(lp, 12, "teammsg hi", None);
+            game.run_guest_commands(lp);
+            assert_eq!(lines(&sender), 0);
+            assert_eq!(lines(&other), 0);
+        });
     });
 }
 

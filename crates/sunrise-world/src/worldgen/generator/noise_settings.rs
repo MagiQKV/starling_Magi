@@ -51,6 +51,14 @@ fn heights(settings_json: &Value, level: Option<(i32, i32)>) -> Result<Heights, 
     })
 }
 
+/// `Codec.BOOL.fieldOf(name)`: the field must be present and a bool.
+fn required_bool(settings_json: &Value, name: &str) -> Result<bool, GeneratorError> {
+    settings_json
+        .get(name)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| resource(name))
+}
+
 impl GeneratorData {
     pub(super) fn decode_noise_settings(
         &self,
@@ -71,23 +79,21 @@ impl GeneratorData {
             sea_level: heights.sea_level,
             default_block: state(&codec, &settings_json["default_block"])?,
             default_fluid: state(&codec, &settings_json["default_fluid"])?,
-            legacy: settings_json["legacy_random_source"]
-                .as_bool()
-                .unwrap_or(false),
-            disable_mob_generation: settings_json["disable_mob_generation"]
-                .as_bool()
-                .unwrap_or(false),
+            legacy: required_bool(settings_json, "legacy_random_source")?,
+            disable_mob_generation: required_bool(settings_json, "disable_mob_generation")?,
         };
         let mut densities = DensityRegistry::from_json(&data.noises, &data.densities)?;
         let router =
             NoiseRouter::from_json(&settings_json["noise_router"].to_string(), &mut densities)?;
         // NoiseGeneratorSettings.debugFunctions: a registered density or an
         // inline one, each with its label.
-        let debug_functions = settings_json
-            .get("debug_functions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+        let debug_functions = match settings_json.get("debug_functions") {
+            None => &[][..],
+            Some(Value::Array(entries)) => entries.as_slice(),
+            Some(_) => return Err(resource("debug_functions")),
+        };
+        let debug_functions = debug_functions
+            .iter()
             .map(|entry| {
                 let label = entry["label"]
                     .as_str()
@@ -146,7 +152,7 @@ impl GeneratorData {
                     Ok(SpawnTargetPoint { parameters })
                 })
                 .collect::<Result<_, GeneratorError>>()?,
-            _ => Vec::new(),
+            _ => return Err(resource("spawn_target")),
         };
         Ok(DecodedNoiseSettings {
             settings,

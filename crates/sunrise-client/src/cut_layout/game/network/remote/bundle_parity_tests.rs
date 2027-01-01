@@ -66,99 +66,101 @@ pub(crate) fn genpvp_ping_rotation_and_keepalive_bundle_body() {
         json_strings(&witness["keepalive_ordering"]["bundled"]["sent_after_process"]);
 
     with_client_game(|game| {
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "BundleOrder").unwrap();
-        let (session, mut peer) = Session::play_loop_probe();
-        let remote = game.client.remote.as_mut().unwrap();
-        remote.session = session;
-        remote.joined = true;
-        remote.logged_in = true;
-        remote.entity_id = 83081;
-        game.yaw = 0.0;
-        game.pitch = 0.0;
-        peer.reader
-            .set_read_timeout(Some(Duration::from_millis(40)))
-            .unwrap();
+        game.with_here(|game, lp| {
+            let (client, _server) = Pipe::pair();
+            game.connect_local(lp, client, "BundleOrder").unwrap();
+            let (session, mut peer) = Session::play_loop_probe();
+            let remote = game.client.remote.as_mut().unwrap();
+            remote.session = session;
+            remote.joined = true;
+            remote.logged_in = true;
+            remote.entity_id = 83081;
+            lp.common.pl.yaw = 0.0;
+            lp.common.pl.pitch = 0.0;
+            peer.reader
+                .set_read_timeout(Some(Duration::from_millis(40)))
+                .unwrap();
 
-        // Open bundle without closing delimiter: neither packet may apply yet.
-        for packet in [
-            C::BundleDelimiter(Empty),
-            C::Ping(cfg::Ping { id: -26 }),
-            C::PlayerRotation(play::PlayerRotation {
-                yaw: 22.5,
-                relative_yaw: false,
-                pitch: -11.25,
-                relative_pitch: false,
-            }),
-        ] {
-            peer.send(&packet.encode()).unwrap();
-        }
-        let mut early = Vec::new();
-        let hold_until = Instant::now() + Duration::from_millis(80);
-        while Instant::now() < hold_until {
-            game.poll_remote().unwrap();
-            while let Ok((id, body)) = peer.recv() {
-                if let Some(tag) = format_serverbound(S::decode(id, &body).unwrap()) {
-                    early.push(tag);
-                }
+            // Open bundle without closing delimiter: neither packet may apply yet.
+            for packet in [
+                C::BundleDelimiter(Empty),
+                C::Ping(cfg::Ping { id: -26 }),
+                C::PlayerRotation(play::PlayerRotation {
+                    yaw: 22.5,
+                    relative_yaw: false,
+                    pitch: -11.25,
+                    relative_pitch: false,
+                }),
+            ] {
+                peer.send(&packet.encode()).unwrap();
             }
-            std::thread::yield_now();
-        }
-        assert!(early.is_empty(), "unclosed bundle sent replies: {early:?}");
-        assert_eq!(
-            game.yaw.to_bits(),
-            0.0f32.to_bits(),
-            "unclosed bundle mutated player yaw"
-        );
+            let mut early = Vec::new();
+            let hold_until = Instant::now() + Duration::from_millis(80);
+            while Instant::now() < hold_until {
+                game.poll_remote(lp).unwrap();
+                while let Ok((id, body)) = peer.recv() {
+                    if let Some(tag) = format_serverbound(S::decode(id, &body).unwrap()) {
+                        early.push(tag);
+                    }
+                }
+                std::thread::yield_now();
+            }
+            assert!(early.is_empty(), "unclosed bundle sent replies: {early:?}");
+            assert_eq!(
+                lp.common.pl.yaw.to_bits(),
+                0.0f32.to_bits(),
+                "unclosed bundle mutated player yaw"
+            );
 
-        // Close bundle: both packets apply together in wire order.
-        peer.send(&C::BundleDelimiter(Empty).encode()).unwrap();
-        let mut seen = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while seen.len() < expected_ping_rot.len() && Instant::now() < deadline {
-            game.poll_remote().unwrap();
-            while let Ok((id, body)) = peer.recv() {
-                if let Some(tag) = format_serverbound(S::decode(id, &body).unwrap()) {
-                    seen.push(tag);
+            // Close bundle: both packets apply together in wire order.
+            peer.send(&C::BundleDelimiter(Empty).encode()).unwrap();
+            let mut seen = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while seen.len() < expected_ping_rot.len() && Instant::now() < deadline {
+                game.poll_remote(lp).unwrap();
+                while let Ok((id, body)) = peer.recv() {
+                    if let Some(tag) = format_serverbound(S::decode(id, &body).unwrap()) {
+                        seen.push(tag);
+                    }
                 }
+                std::thread::yield_now();
             }
-            std::thread::yield_now();
-        }
-        assert_eq!(seen, expected_ping_rot);
-        assert_eq!(game.yaw.to_bits(), expected_yaw_bits);
-        assert_eq!(game.pitch.to_bits(), expected_pitch_bits);
+            assert_eq!(seen, expected_ping_rot);
+            assert_eq!(lp.common.pl.yaw.to_bits(), expected_yaw_bits);
+            assert_eq!(lp.common.pl.pitch.to_bits(), expected_pitch_bits);
 
-        // Bundled KeepAlive stays in bundle order behind Ping and ahead of PlayerRotation.
-        for packet in [
-            C::BundleDelimiter(Empty),
-            C::Ping(cfg::Ping { id: 7 }),
-            C::KeepAlive(cfg::KeepAlive { id: 999 }),
-            C::PlayerRotation(play::PlayerRotation {
-                yaw: 90.0,
-                relative_yaw: false,
-                pitch: 12.5,
-                relative_pitch: false,
-            }),
-            C::BundleDelimiter(Empty),
-        ] {
-            peer.send(&packet.encode()).unwrap();
-        }
-        assert!(
-            peer.recv().is_err(),
-            "bundled KeepAlive answered before game thread polled"
-        );
-        let mut keepalive_seen = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while keepalive_seen.len() < expected_keepalive.len() && Instant::now() < deadline {
-            game.poll_remote().unwrap();
-            while let Ok((id, body)) = peer.recv() {
-                if let Some(tag) = format_serverbound(S::decode(id, &body).unwrap()) {
-                    keepalive_seen.push(tag);
-                }
+            // Bundled KeepAlive stays in bundle order behind Ping and ahead of PlayerRotation.
+            for packet in [
+                C::BundleDelimiter(Empty),
+                C::Ping(cfg::Ping { id: 7 }),
+                C::KeepAlive(cfg::KeepAlive { id: 999 }),
+                C::PlayerRotation(play::PlayerRotation {
+                    yaw: 90.0,
+                    relative_yaw: false,
+                    pitch: 12.5,
+                    relative_pitch: false,
+                }),
+                C::BundleDelimiter(Empty),
+            ] {
+                peer.send(&packet.encode()).unwrap();
             }
-            std::thread::yield_now();
-        }
-        assert_eq!(keepalive_seen, expected_keepalive);
+            assert!(
+                peer.recv().is_err(),
+                "bundled KeepAlive answered before game thread polled"
+            );
+            let mut keepalive_seen = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while keepalive_seen.len() < expected_keepalive.len() && Instant::now() < deadline {
+                game.poll_remote(lp).unwrap();
+                while let Ok((id, body)) = peer.recv() {
+                    if let Some(tag) = format_serverbound(S::decode(id, &body).unwrap()) {
+                        keepalive_seen.push(tag);
+                    }
+                }
+                std::thread::yield_now();
+            }
+            assert_eq!(keepalive_seen, expected_keepalive);
+        });
     });
 }
 
@@ -202,6 +204,7 @@ pub(crate) fn hex_bytes(hex: &str) -> Vec<u8> {
 
 pub(crate) fn wait_pong_in_game(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     peer: &mut sunrise_protocol::connection::Connection,
     ping_id: i32,
 ) {
@@ -209,7 +212,7 @@ pub(crate) fn wait_pong_in_game(
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        game.poll_remote().unwrap();
+        game.poll_remote(lp).unwrap();
         while let Ok((id, body)) = peer.recv() {
             if matches!(S::decode(id, &body), Ok(S::Pong(p)) if p.id == ping_id) {
                 return;

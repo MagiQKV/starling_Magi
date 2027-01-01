@@ -60,14 +60,14 @@ impl SupportType {
     }
 }
 
-use std::{collections::HashMap, io};
+use std::io;
 use {
     crate::{
         collision::CachedCollisionRegistry,
         compression::invalid,
         registry::{BlockRegistry, BlockStateId, BlockTable},
     },
-    sunrise_core::nbt::Tag,
+    sunrise_core::{fast_hash::FxHashMap, nbt::Tag},
 };
 /// Cached branch of BlockState.isFaceSturdy. Dynamic support-shape selection
 /// stays explicit as None, even when a context-free approximation looks obvious.
@@ -85,7 +85,7 @@ impl<'r> CachedBlockSupportRegistry<'r> {
         }
         let registry = table.registry();
         let shapes = CachedCollisionRegistry::from_table(table)?;
-        let mut cache = HashMap::new();
+        let mut cache = FxHashMap::default(); // LOOKUP
         let mut states = Vec::with_capacity(registry.len());
         for id in 0..registry.len() {
             let Some(shape) = shapes.cached_shape(BlockStateId(id as u32))? else {
@@ -160,7 +160,7 @@ use crate::dynamic_support::{DynamicSupport, DynamicSupportError, DynamicSupport
 /// the world, including the moving-piston entity's collision calculation.
 pub struct BlockSupportRegistry<'r> {
     cached: CachedBlockSupportRegistry<'r>,
-    dynamic: HashMap<BlockStateId, DynamicSupport>,
+    dynamic: FxHashMap<BlockStateId, DynamicSupport>, // LOOKUP
 }
 #[derive(Debug)]
 pub enum SupportQueryError<E> {
@@ -185,7 +185,7 @@ impl<'r> BlockSupportRegistry<'r> {
     pub fn from_table(table: BlockTable<'_, 'r>) -> io::Result<Self> {
         let registry = table.registry();
         let cached = CachedBlockSupportRegistry::from_table(table)?;
-        let mut dynamic = HashMap::new();
+        let mut dynamic = FxHashMap::default(); // LOOKUP
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             if cached.cached_shape(id)?.is_none()

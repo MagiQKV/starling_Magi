@@ -261,7 +261,7 @@ fn old_movements(
         let mut budget = 16;
         match movement.original {
             Some(original) if delta.length_squared() > 0.0 => {
-                for axis in Axis::step_order(original) {
+                for axis in original.step_order() {
                     let step = delta.component(axis);
                     if step != 0.0 {
                         let to = from.relative(

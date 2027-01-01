@@ -2,12 +2,12 @@
 use super::{super::tags::BuiltTags, *};
 /// Feature resources for the FEATURES status, keyed by resource identifier.
 pub(in crate::worldgen) struct FeatureResources {
-    pub(in crate::worldgen) features: BTreeMap<String, String>,
-    pub(in crate::worldgen) placed: BTreeMap<String, String>,
-    pub(in crate::worldgen) feature_tags: BTreeMap<String, String>,
+    pub(in crate::worldgen) features: BTreeMap<String, String>, // LOOKUP
+    pub(in crate::worldgen) placed: BTreeMap<String, String>,   // LOOKUP
+    pub(in crate::worldgen) feature_tags: BTreeMap<String, String>, // LOOKUP
     pub(in crate::worldgen) placed_tags: TagDefinitions,
-    pub(in crate::worldgen) fluid_tags: BTreeMap<String, Vec<String>>,
-    pub(in crate::worldgen) state_providers: BTreeMap<String, String>,
+    pub(in crate::worldgen) fluid_tags: BTreeMap<String, Vec<String>>, // LOOKUP
+    pub(in crate::worldgen) state_providers: BTreeMap<String, String>, // LOOKUP
     /// Block properties, support, collision and survival for placement checks.
     pub(in crate::worldgen) blocks: Option<super::super::generator_blocks::BlockBehavior>,
 }
@@ -15,14 +15,14 @@ pub(in crate::worldgen) struct FeatureResources {
 /// Registry inputs for the same feature codecs at biome admission and during generation.
 pub(in crate::worldgen) struct FeatureCodecContext<'a> {
     pub registry: &'static BlockRegistry,
-    pub integers: &'a BTreeSet<(String, String)>,
-    pub block_tags: &'a BTreeMap<String, Vec<String>>,
-    pub fluid_tags: &'a BTreeMap<String, Vec<String>>,
-    pub biome_ids: &'a BTreeMap<String, BiomeId>,
-    pub biome_tags: &'a BTreeMap<String, Vec<String>>,
+    pub integers: &'a BTreeSet<(String, String)>, // LOOKUP
+    pub block_tags: &'a BTreeMap<String, Vec<String>>, // LOOKUP
+    pub fluid_tags: &'a BTreeMap<String, Vec<String>>, // LOOKUP
+    pub biome_ids: &'a BTreeMap<String, BiomeId>, // LOOKUP
+    pub biome_tags: &'a BTreeMap<String, Vec<String>>, // LOOKUP
     pub structures: Option<&'a Arc<super::super::structure::StructureResources>>,
     pub blocks: Option<&'a super::super::generator_blocks::BlockBehavior>,
-    pub state_providers: &'a BTreeMap<String, String>,
+    pub state_providers: &'a BTreeMap<String, String>, // LOOKUP
 }
 
 impl FeatureCodecContext<'_> {
@@ -73,9 +73,9 @@ impl FeatureCodecContext<'_> {
 
 /// Raw structure, structure-set and template-pool resources.
 pub(in crate::worldgen) struct StructureBundles {
-    pub(in crate::worldgen) structures: BTreeMap<String, String>,
-    pub(in crate::worldgen) sets: BTreeMap<String, String>,
-    pub(in crate::worldgen) pools: BTreeMap<String, String>,
+    pub(in crate::worldgen) structures: BTreeMap<String, String>, // LOOKUP
+    pub(in crate::worldgen) sets: BTreeMap<String, String>,       // LOOKUP
+    pub(in crate::worldgen) pools: BTreeMap<String, String>,      // LOOKUP
 }
 
 type RegistryNames = BTreeSet<String>;
@@ -87,19 +87,19 @@ type RegistryCache = BTreeMap<&'static str, (OnceLock<Option<RegistryNames>>, Re
 pub struct GeneratorData {
     pub(super) registry: &'static BlockRegistry,
     pub(super) states: GenBlockStates,
-    pub(super) integers: BTreeSet<(String, String)>,
-    pub(super) noises: BTreeMap<String, String>,
-    pub(super) densities: BTreeMap<String, String>,
-    pub(super) rules: BTreeMap<String, String>,
-    pub(super) settings: BTreeMap<String, String>,
-    pub(super) presets: BTreeMap<String, String>,
-    pub(super) world_presets: BTreeMap<String, String>,
+    pub(super) integers: BTreeSet<(String, String)>, // LOOKUP
+    pub(super) noises: BTreeMap<String, String>,     // LOOKUP
+    pub(super) densities: BTreeMap<String, String>,  // LOOKUP
+    pub(super) rules: BTreeMap<String, String>,      // LOOKUP
+    pub(super) settings: BTreeMap<String, String>,   // LOOKUP
+    pub(super) presets: BTreeMap<String, String>,    // LOOKUP
+    pub(super) world_presets: BTreeMap<String, String>, // LOOKUP
     /// Data packs' level stems (`dimension/<id>.json`), by dimension id:
     /// they replace the world preset's.
-    pub(super) dimensions: BTreeMap<String, String>,
+    pub(super) dimensions: BTreeMap<String, String>, // LOOKUP
     /// Data packs' dimension types (`dimension_type/<id>.json`), by id:
     /// they replace the vanilla ones' build ranges.
-    pub(super) dimension_types: BTreeMap<String, String>,
+    pub(super) dimension_types: BTreeMap<String, String>, // LOOKUP
     /// What loading the worldgen resources left out, for the log.
     pub(super) warnings: Vec<String>,
     pub(super) conditions: MaterialConditionRegistry,
@@ -107,7 +107,7 @@ pub struct GeneratorData {
     pub(super) biome_names: Vec<Arc<str>>,
     /// The validated registry key at each resolver slot, in the same order as `biome_names`.
     pub(super) biome_keys: Vec<mod_api::BiomeKey>,
-    pub(super) biome_ids: BTreeMap<String, BiomeId>,
+    pub(super) biome_ids: BTreeMap<String, BiomeId>, // LOOKUP
     pub(super) biome_json: Vec<String>,
     pub(super) temperatures: Vec<BiomeTemperatureSettings>,
     pub(super) biome_carvers: Vec<Vec<Arc<WorldCarver>>>,
@@ -116,11 +116,11 @@ pub struct GeneratorData {
     accepted_registries: OnceLock<RegistryCache>,
     decoded_structures: OnceLock<Option<super::super::structure::start::StructureRegistry>>,
     pub(super) carving_blocks: CarvingBlocks,
-    pub(in crate::worldgen) block_tags: BTreeMap<String, Vec<String>>,
+    pub(in crate::worldgen) block_tags: BTreeMap<String, Vec<String>>, // LOOKUP
     /// `block_tags` bound to block states, once for the feature bindings of
     /// decoration, structures and live features (`feature_block_bindings`).
     pub(super) bound_block_tags: std::sync::OnceLock<super::super::block_feature::BoundBlockTags>,
-    pub(in crate::worldgen) biome_tags: BTreeMap<String, Vec<String>>,
+    pub(in crate::worldgen) biome_tags: BTreeMap<String, Vec<String>>, // LOOKUP
     pub(in crate::worldgen) feature_resources: Option<FeatureResources>,
     /// Templates, processor lists and per-state template transforms.
     pub(in crate::worldgen) structures: Option<Arc<super::super::structure::StructureResources>>,
@@ -305,7 +305,7 @@ pub(super) fn build_tags(
 /// without loading terrain-stage resources (`settings.json`, `noises.json`, `block_flags.json`, ...).
 pub struct BiomeSourceData {
     source_catalog: BiomeSourceCatalog,
-    presets: BTreeMap<String, String>,
+    presets: BTreeMap<String, String>, // LOOKUP
     warnings: Vec<String>,
 }
 
@@ -328,7 +328,7 @@ fn load_biome_sources(
     let biome_tags = load_biome_tags(dir, ov, require_biome_tags, warnings, |id| {
         biomes.contains_key(id)
     })?;
-    let biome_set = biomes.keys().cloned().collect::<BTreeSet<_>>();
+    let biome_set = biomes.keys().cloned().collect::<BTreeSet<_>>(); // LOOKUP
     let mut presets = read_optional_bundle(dir, ov, "presets")?.unwrap_or_default();
     let reports = dir.join("biome_parameters");
     if reports.is_dir() {
@@ -363,7 +363,7 @@ fn load_biome_sources(
         presets.insert(id.to_owned(), table.clone());
     }
     let source_catalog =
-        BiomeSourceCatalog::new(&biome_set, &biome_tags, &presets.keys().cloned().collect())?;
+        BiomeSourceCatalog::new(&biome_set, &biome_tags, &presets.keys().cloned().collect())?; // ORDER-FREE: sorted keys
     Ok((biomes, biome_tags, presets, source_catalog))
 }
 
@@ -485,7 +485,7 @@ pub(in crate::worldgen) fn load_biome_tags(
 pub(in crate::worldgen) fn load_structure_resources(
     dir: &Path,
     registry: &'static BlockRegistry,
-    tags: &BTreeMap<String, Vec<String>>,
+    tags: &BTreeMap<String, Vec<String>>, // LOOKUP
     overrides: &WorldgenOverrides,
 ) -> Result<Option<Arc<super::super::structure::StructureResources>>, GeneratorError> {
     let Ok(json) = fs::read_to_string(dir.join("blocks/structure-blocks.json")) else {
@@ -586,7 +586,7 @@ impl GeneratorData {
             })
             .collect::<Vec<_>>();
         let integers = super::super::block_feature::integer_properties(registry);
-        let biome_set = biomes.keys().cloned().collect::<BTreeSet<_>>();
+        let biome_set = biomes.keys().cloned().collect::<BTreeSet<_>>(); // LOOKUP
         let conditions = MaterialConditionRegistry::from_json_with_biome_tags(
             &read_bundle(dir, ov, "conditions")?,
             &biome_set,
@@ -594,7 +594,7 @@ impl GeneratorData {
         )?;
         let carvers = load_carvers(dir, ov)?;
         let mut biome_names = Vec::new();
-        let mut biome_ids = BTreeMap::new();
+        let mut biome_ids = BTreeMap::new(); // LOOKUP
         let mut biome_json = Vec::new();
         let mut temperatures = Vec::new();
         let mut biome_carvers = Vec::new();
@@ -800,7 +800,8 @@ impl GeneratorData {
     }
     fn old_chunk_facts(&self) -> &OldChunkFacts {
         self.old_chunk_facts.get_or_init(|| {
-            let members = |tag: &str| -> std::collections::HashSet<&str> {
+            let members = |tag: &str| -> sunrise_core::fast_hash::FxHashSet<&str> {
+                // LOOKUP
                 self.block_tags
                     .get(tag)
                     .into_iter()

@@ -2,6 +2,8 @@
 //! `ClientboundLevelParticlesPacket` (`ServerLevel.sendParticles`, which
 //! `/particle` uses) and `ClientboundExplodePacket` (`ServerLevel.explode`).
 use super::{explosion_settings::BlastEffects, lan::LanHost};
+use crate::game::server_side::levels::LevelId;
+use crate::game::server_side::players::ServerPlayersRef;
 use mod_api::SoundSource;
 use sunrise_core::{
     geometry::{Aabb, Vec3},
@@ -9,6 +11,7 @@ use sunrise_core::{
     random::RandomSource,
 };
 use sunrise_gameplay_common::game::level_sounds_common::LevelSound;
+use sunrise_items::blocks::BlockClass;
 use sunrise_level::particle_options::ParticleType;
 use sunrise_protocol::{
     entity_data::Particle,
@@ -17,7 +20,12 @@ use sunrise_protocol::{
 use sunrise_sim::lan::server_effects::{
     ServerExplosion, ServerExplosionParticle, ServerParticle, ServerQueuedParticle,
 };
-use sunrise_sim::lan::{Body, containers::within_range, hub::Hub};
+use sunrise_sim::lan::{
+    Body, PlayerBodies,
+    containers::within_range,
+    guest::Guest,
+    hub::{Hub, levels::HubLevelId},
+};
 use sunrise_world::registry::BlockStateId;
 
 /// `PowderSnowBlock.entityInside`'s server roll. The branch and both float
@@ -29,32 +37,67 @@ pub(in crate::game::server_side) fn powder_snow_velocity(
     sunrise_sim::powder_snow::particle_velocity(known, random)
 }
 
-pub(in crate::game::server_side) fn send_native_nearby(
-    host: &LanHost,
-    dimension: &str,
-    packet: Vec<u8>,
-    sunrise_only: bool,
-    except: Option<u32>,
-    within_range: impl Fn([f64; 3]) -> bool,
-) {
-    for guest in host.hub.guests.iter().filter(|g| {
-        g.placed && g.dimension == dimension && Some(g.conn) != except && within_range(g.position)
-    }) {
-        // A vanilla client cannot decode a native mod's particle id; see
-        // `Particle::sunrise_only`.
-        if sunrise_only && !guest.is_sunrise() {
-            continue;
+fn try_encode_packet(packet: &C) -> Option<Vec<u8>> {
+    match packet.try_encode() {
+        Ok(body) => Some(body),
+        Err(error) => {
+            eprintln!("[lan] send refused: {error}");
+            None
         }
-        guest.sender.send(packet.clone());
     }
 }
 
-/// `ServerLevel.sendParticles` of one soul particle moving by `velocity`
-/// (Soul Speed's `spawn_particles`): sent to the players within 32 blocks.
+fn guest_at(players: &impl PlayerBodies, g: &Guest) -> Option<[f64; 3]> {
+    players.body_view(g.player).map(|b| b.body.position())
+}
+
+fn broadcast_guests<'a>(
+    recipients: impl Iterator<Item = &'a sunrise_sim::lan::guest::Guest>,
+    encode: impl FnOnce() -> Option<Vec<u8>>,
+) {
+    let mut recipients = recipients.filter(|g| g.participates_online()).peekable();
+    let Some(first) = recipients.next() else {
+        return;
+    };
+    let Some(body) = encode() else {
+        return;
+    };
+    if recipients.peek().is_none() {
+        first.sender.send(body);
+        return;
+    }
+    let shared = Body::shared(body);
+    for guest in std::iter::once(first).chain(recipients) {
+        guest.sender.send_many([shared.clone()]);
+    }
+}
+
+pub(in crate::game::server_side) fn send_native_nearby(
+    host: &LanHost,
+    dimension: &str,
+    sunrise_only: bool,
+    except: Option<u32>,
+    within_range: impl Fn([f64; 3]) -> bool,
+    encode: impl FnOnce() -> Option<Vec<u8>>,
+    players: &impl PlayerBodies,
+) {
+    broadcast_guests(
+        host.hub.guests.iter().filter(|g| {
+            g.placed_in(dimension)
+                && Some(g.conn) != except
+                && (!sunrise_only || g.is_sunrise())
+                && guest_at(players, g).is_some_and(&within_range)
+        }),
+        encode,
+    );
+}
+
 pub(in crate::game::server_side) fn send_soul_particle(
     host: &super::lan::LanHost,
+    level: HubLevelId,
     at: [f64; 3],
     velocity: [f64; 3],
+    players: &impl PlayerBodies,
 ) {
     let Some(id) = host
         .hub
@@ -72,31 +115,48 @@ pub(in crate::game::server_side) fn send_soul_particle(
         count: 0,
         randomization: 0,
     });
-    for g in host.hub.guests.iter().filter(|g| host.hub.here(g)) {
-        let distance: f64 = (0..3)
-            .map(|k| (g.position[k].floor() + 0.5 - at[k]).powi(2))
-            .sum();
-        if distance < 32.0 * 32.0 {
-            g.send(&packet);
-        }
-    }
+    broadcast_guests(
+        host.hub.guests.iter().filter(|g| {
+            if !host.hub.here(level, g) || !g.participates_online() {
+                return false;
+            }
+            let Some(position) = guest_at(players, g) else {
+                return false;
+            };
+            let distance: f64 = (0..3)
+                .map(|k| (position[k].floor() + 0.5 - at[k]).powi(2))
+                .sum();
+            distance < 32.0 * 32.0
+        }),
+        || try_encode_packet(&packet),
+    );
 }
 
 impl crate::game::ServerGame<'_> {
-    /// A snowflake from a vehicle (`PowderSnowBlock.entityInside`), to every player around.
-    pub(in crate::game::server_side) fn lan_snowflake(&self, at: [f64; 3], velocity: [f64; 3]) {
+    pub(in crate::game::server_side) fn lan_snowflake(
+        &self,
+        at: [f64; 3],
+        velocity: [f64; 3],
+        lp: &crate::game::server_side::ServerTurn,
+    ) {
         if let Some(host) = self.server.lan.as_ref() {
-            send_snowflake_particle(host, at, velocity);
+            send_snowflake_particle(
+                host,
+                lp.lv.hub_level(),
+                at,
+                velocity,
+                &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
+            );
         }
     }
 }
 
-/// `PowderSnowBlock.entityInside`'s `ServerLevel.sendParticles` of one
-/// snowflake (`count` 1, no spread, `RandomizationType.ALTERNATIVE`).
 pub(in crate::game) fn send_snowflake_particle(
     host: &super::lan::LanHost,
+    level: HubLevelId,
     at: [f64; 3],
     velocity: [f64; 3],
+    players: &impl PlayerBodies,
 ) {
     let Some(id) = host
         .hub
@@ -114,24 +174,32 @@ pub(in crate::game) fn send_snowflake_particle(
         count: 1,
         randomization: 1,
     });
-    for g in host.hub.guests.iter().filter(|g| host.hub.here(g)) {
-        let distance: f64 = (0..3)
-            .map(|k| (g.position[k].floor() + 0.5 - at[k]).powi(2))
-            .sum();
-        if distance < 32.0 * 32.0 {
-            g.send(&packet);
-        }
-    }
+    broadcast_guests(
+        host.hub.guests.iter().filter(|g| {
+            if !host.hub.here(level, g) || !g.participates_online() {
+                return false;
+            }
+            let Some(position) = guest_at(players, g) else {
+                return false;
+            };
+            let distance: f64 = (0..3)
+                .map(|k| (position[k].floor() + 0.5 - at[k]).powi(2))
+                .sum();
+            distance < 32.0 * 32.0
+        }),
+        || try_encode_packet(&packet),
+    );
 }
 
-/// `ServerLevel.sendParticles`: sends a `ClientboundLevelParticlesPacket` to each player within 32 blocks.
 pub(in crate::game::server_side) fn send_hub_level_particles(
     hub: &Hub,
+    level: HubLevelId,
     particle: &ServerParticle,
     at: [f64; 3],
     spread: [f64; 3],
     speed: f64,
     count: u32,
+    players: &impl PlayerBodies,
 ) {
     let Some(particle) = hub.server_particle(particle) else {
         return;
@@ -147,55 +215,40 @@ pub(in crate::game::server_side) fn send_hub_level_particles(
         count: count as i32,
         randomization: 0,
     });
-    let mut recipients = hub
-        .guests
-        .iter()
-        .filter(|guest| {
-            if !hub.here(guest)
+    broadcast_guests(
+        hub.guests.iter().filter(|guest| {
+            if !hub.here(level, guest)
                 || !guest.participates_online()
                 || sunrise_only && !guest.is_sunrise()
             {
                 return false;
             }
             // ServerLevel compares the player's block centre, strictly within 32.
+            let Some(position) = guest_at(players, guest) else {
+                return false;
+            };
             let distance: f64 = (0..3)
-                .map(|k| (guest.position[k].floor() + 0.5 - at[k]).powi(2))
+                .map(|k| (position[k].floor() + 0.5 - at[k]).powi(2))
                 .sum();
             distance < 32.0 * 32.0
-        })
-        .peekable();
-    let Some(first) = recipients.next() else {
-        return;
-    };
-    let body = match packet.try_encode() {
-        Ok(body) => body,
-        Err(error) => {
-            eprintln!("[lan] send refused: {error}");
-            return;
-        }
-    };
-    if recipients.peek().is_none() {
-        first.sender.send(body);
-        return;
-    }
-    let shared = Body::shared(body);
-    for guest in std::iter::once(first).chain(recipients) {
-        guest.sender.send_many([shared.clone()]);
-    }
+        }),
+        || try_encode_packet(&packet),
+    );
 }
 
 impl crate::game::ServerGame<'_> {
-    /// `SonicBoom.tick` uses `ServerLevel.sendParticles` for each ray point.
-    /// Connected players receive one at rest.
     pub(in crate::game::server_side) fn lan_sonic_boom(
         &self,
         particle: &ServerParticle,
         at: [f64; 3],
+        lp: &crate::game::server_side::ServerTurn,
     ) {
         let (Some(host), Some(particle)) = (&self.server.lan, self.network_particle(particle))
         else {
             return;
         };
+        let sunrise_only = particle.sunrise_only();
+        let players = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl);
         let packet = C::LevelParticles(play::LevelParticles {
             particle,
             override_limiter: false,
@@ -206,15 +259,25 @@ impl crate::game::ServerGame<'_> {
             count: 0,
             randomization: 0,
         });
-        for g in host.hub.guests.iter().filter(|g| host.hub.here(g)) {
-            // ServerLevel compares the player's block centre, strictly within 32.
-            let distance: f64 = (0..3)
-                .map(|k| (g.position[k].floor() + 0.5 - at[k]).powi(2))
-                .sum();
-            if distance < 32.0 * 32.0 {
-                g.send(&packet);
-            }
-        }
+        broadcast_guests(
+            host.hub.guests.iter().filter(|g| {
+                if !host.hub.here(lp.lv.hub_level(), g)
+                    || !g.participates_online()
+                    || (sunrise_only && !g.is_sunrise())
+                {
+                    return false;
+                }
+                // ServerLevel compares the player's block centre, strictly within 32.
+                let Some(position) = guest_at(&players, g) else {
+                    return false;
+                };
+                let distance: f64 = (0..3)
+                    .map(|k| (position[k].floor() + 0.5 - at[k]).powi(2))
+                    .sum();
+                distance < 32.0 * 32.0
+            }),
+            || try_encode_packet(&packet),
+        );
     }
 
     /// `ServerLevel.sendParticles` of a server particle: a packet to each
@@ -226,27 +289,44 @@ impl crate::game::ServerGame<'_> {
         spread: [f64; 3],
         speed: f64,
         count: u32,
+        lp: &crate::game::server_side::ServerTurn,
     ) {
         let Some(hub) = self.server.lan.as_ref().map(|h| &h.hub) else {
             return;
         };
-        send_hub_level_particles(hub, particle, at, spread, speed, count);
+        send_hub_level_particles(
+            hub,
+            lp.lv.hub_level(),
+            particle,
+            at,
+            spread,
+            speed,
+            count,
+            &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
+        );
     }
 
     /// `BucketItem.emptyContents` where water evaporates: `sendParticles(
     /// LARGE_SMOKE, x, y, z, 8, 1, 1, 1, 0, ALTERNATIVE)` from the block's
     /// corner, so each puff lands inside the block.
-    pub(in crate::game) fn evaporation_smoke(&mut self, pos: [i32; 3]) {
-        self.server_send_particles(ServerQueuedParticle {
-            dimension: self.common.dim.id(),
-            particle: ServerParticle::simple(ParticleType::LargeSmoke),
-            at: pos.map(f64::from),
-            spread: [1.0; 3],
-            speed: [0.0; 3],
-            count: 8,
-            randomization: 1,
-            except: None,
-        });
+    pub(in crate::game) fn evaporation_smoke(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) {
+        self.server_send_particles(
+            ServerQueuedParticle {
+                dimension: lp.common.lv.dim().id(),
+                particle: ServerParticle::simple(ParticleType::LargeSmoke),
+                at: pos.map(f64::from),
+                spread: [1.0; 3],
+                speed: [0.0; 3],
+                count: 8,
+                randomization: 1,
+                except: None,
+            },
+            lp,
+        );
     }
 
     /// `LivingEntity.checkFallDamage`'s `ServerLevel.sendParticles` of the
@@ -257,6 +337,7 @@ impl crate::game::ServerGame<'_> {
         at: Vec3,
         count: i32,
         speed: f64,
+        lp: &crate::game::server_side::ServerTurn,
     ) {
         assert!(
             self.is_logical_server(),
@@ -269,26 +350,36 @@ impl crate::game::ServerGame<'_> {
             [0.0; 3],
             speed,
             count.max(0) as u32,
+            lp,
         );
     }
 
     /// `PowderSnowBlock.entityInside`'s snowflake particle, sent to nearby players.
-    pub(in crate::game) fn snowflake_particle(&mut self, at: [f64; 3], velocity: [f64; 3]) {
-        self.server_send_particles(ServerQueuedParticle {
-            dimension: self.common.dim.id(),
-            particle: ServerParticle::simple(ParticleType::Snowflake),
-            at,
-            spread: [0.0; 3],
-            speed: velocity,
-            count: 1,
-            randomization: 1,
-            except: None,
-        });
+    pub(in crate::game) fn snowflake_particle(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        at: [f64; 3],
+        velocity: [f64; 3],
+    ) {
+        self.server_send_particles(
+            ServerQueuedParticle {
+                dimension: lp.common.lv.dim().id(),
+                particle: ServerParticle::simple(ParticleType::Snowflake),
+                at,
+                spread: [0.0; 3],
+                speed: velocity,
+                count: 1,
+                randomization: 1,
+                except: None,
+            },
+            lp,
+        );
     }
 
     /// Shared block callback for any entity family that applies block effects.
     pub(in crate::game) fn entity_powder_snow_particles(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         previous: Vec3,
         position: Vec3,
         bounds: Aabb,
@@ -301,23 +392,22 @@ impl crate::game::ServerGame<'_> {
         {
             return;
         }
+        let (facts, world) = (self.common.res.facts(), &lp.common.lv.world);
         let snow = sunrise_sim::powder_snow::contacts(previous, position, bounds, living, |p| {
-            &*self
-                .common
-                .res
-                .facts()
-                .get(self.common.world.block(p.x, p.y, p.z))
-                .name
-                == "minecraft:powder_snow"
+            facts
+                .get(world.block(p.x, p.y, p.z))
+                .class_bits
+                .contains(BlockClass::POWDER_SNOW)
         });
-        for block in snow {
-            self.powder_snow_particle(block, position, known_movement);
+        for &block in snow.iter() {
+            self.powder_snow_particle(lp, block, position, known_movement);
         }
     }
 
     /// `PowderSnowBlock.entityInside` for an entity with known movement.
     pub(in crate::game) fn powder_snow_particle(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         block: BlockPos,
         position: Vec3,
         known_movement: Vec3,
@@ -325,11 +415,16 @@ impl crate::game::ServerGame<'_> {
         if !self.common.is_logical_server() {
             return;
         }
-        let Some(velocity) = powder_snow_velocity(known_movement, &mut self.common.world.random)
+        let Some(velocity) =
+            powder_snow_velocity(known_movement, lp.common.lv.world.random.get_mut())
         else {
             return;
         };
-        self.snowflake_particle([position.x, f64::from(block.y + 1), position.z], velocity);
+        self.snowflake_particle(
+            lp,
+            [position.x, f64::from(block.y + 1), position.z],
+            velocity,
+        );
     }
 
     /// `ParticleTypes.STREAM_CODEC`'s value for `particle`: the type's
@@ -345,10 +440,14 @@ impl crate::game::ServerGame<'_> {
     /// `ClientboundLevelParticlesPacket` to each player in the level whose
     /// block is within 32 blocks of `at`. The window's own player is not
     /// sent it (the caller draws it in this window). While the host holds
-    /// the players (a guest's turn through `as_guest`, a host's hit on a
+    /// the players (a guest's turn through `as_player`, a host's hit on a
     /// guest) the packet waits for the turn to end so that it reaches every
     /// player, the guest too.
-    pub(in crate::game) fn server_send_particles(&mut self, request: ServerQueuedParticle) {
+    pub(in crate::game) fn server_send_particles(
+        &mut self,
+        request: ServerQueuedParticle,
+        lp: &crate::game::server_side::ServerTurn,
+    ) {
         if self.server.lan.is_none() {
             if self.common.is_logical_server() {
                 self.server.pending_particles.push(request);
@@ -372,7 +471,7 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let sunrise_only = particle.sunrise_only();
-        let body = C::LevelParticles(play::LevelParticles {
+        let packet = C::LevelParticles(play::LevelParticles {
             particle,
             override_limiter: false,
             always_show: false,
@@ -381,21 +480,27 @@ impl crate::game::ServerGame<'_> {
             max_speed: speed.map(|v| v as f32),
             count,
             randomization,
-        })
-        .encode();
-        // BlockPos.closerToCenterThan(at, 32): from the centre of the
-        // player's block.
-        send_native_nearby(host, dimension, body, sunrise_only, except, |position| {
-            let d: f64 = (0..3)
-                .map(|k| (position[k].floor() + 0.5 - at[k]).powi(2))
-                .sum();
-            d < 32.0 * 32.0
         });
+        send_native_nearby(
+            host,
+            dimension,
+            sunrise_only,
+            except,
+            |position| {
+                let d: f64 = (0..3)
+                    .map(|k| (position[k].floor() + 0.5 - at[k]).powi(2))
+                    .sum();
+                d < 32.0 * 32.0
+            },
+            || try_encode_packet(&packet),
+            &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
+        );
     }
 
     /// Preserve the original sound holder unless a listener replaces the event key.
     pub(in crate::game::server_side) fn resolve_native_sound(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         mut sound: sunrise_gameplay_common::game::creatures::NativeSound,
     ) -> Option<sunrise_gameplay_common::game::creatures::NativeSound> {
         if sound.skip_hooks || self.common.creatures.asking_level_sound {
@@ -410,9 +515,13 @@ impl crate::game::ServerGame<'_> {
                     .unwrap_or(SoundSource::Master),
             );
         asked.emitter = emitter;
-        let dim = super::Dim::from_id(sound.dimension);
-        let heard =
-            self.with_effect_level(dim, |game| game.ask_level_sound(sound.dimension, asked))??;
+        let dim = super::Dim::try_from_id(sound.dimension)?;
+        let level_id = LevelId::loaded(lp, self, dim)?;
+        let heard = self
+            .run_in_level(lp, level_id, |game, lp| {
+                game.ask_level_sound(lp, sound.dimension, asked)
+            })
+            .ok()??;
         let (edited_name, source, volume, pitch) = (
             match heard.name {
                 std::borrow::Cow::Borrowed(_) => None,
@@ -439,6 +548,7 @@ impl crate::game::ServerGame<'_> {
     pub(in crate::game::server_side) fn send_resolved_native_sound(
         &self,
         sound: &sunrise_gameplay_common::game::creatures::NativeSound,
+        lp: &crate::game::server_side::ServerTurn,
     ) {
         let Some(host) = &self.server.lan else { return };
         let mut packet = host.hub.sound_packet(
@@ -454,8 +564,6 @@ impl crate::game::ServerGame<'_> {
         {
             packet.sound = (-1, Some((sound.sound.clone(), range)));
         }
-        // `Level.playSound(except, entity, ...)`: the same sound and
-        // seed, bound to the entity.
         let packet = match (packet, sound.entity) {
             (C::Sound(s), Some(id)) => C::SoundEntity(play::SoundEntity {
                 sound: s.sound,
@@ -466,47 +574,47 @@ impl crate::game::ServerGame<'_> {
                 seed: s.seed,
             }),
             (packet, _) => packet,
-        }
-        .encode();
+        };
         let range = sound
             .inline_range
             .flatten()
             .map_or_else(|| f64::from(sound.volume.max(1.0)) * 16.0, f64::from);
-        // Wrapped for the level's viewers too: one bound to an entity for those tracking it.
+        let encoded = std::cell::OnceCell::new();
         host.hub
             .send_viewed_sound(sound.dimension, sound.at, range, sound.entity, || {
-                packet.clone()
+                encoded.get_or_init(|| packet.encode()).clone()
             });
         send_native_nearby(
             host,
             sound.dimension,
-            packet,
             false,
             sound.except,
             |position| within_range(sound.at, position, range),
+            || Some(encoded.into_inner().unwrap_or_else(|| packet.encode())),
+            &ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl),
         );
     }
 
     /// Resolve queued sounds and send them to their level's players and viewers.
-    pub fn flush_native_sounds(&mut self) {
+    pub fn flush_native_sounds(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         if self.server.lan.is_none() {
             return;
         }
         // Leave sounds queued by callbacks for the next flush.
         for sound in std::mem::take(&mut self.server.pending_native_sounds) {
-            if let Some(resolved) = self.resolve_native_sound(sound) {
-                self.send_resolved_native_sound(&resolved);
+            if let Some(resolved) = self.resolve_native_sound(lp, sound) {
+                self.send_resolved_native_sound(&resolved, lp);
             }
         }
     }
 
     /// The particles guests' turns put off.
-    pub fn flush_lan_particles(&mut self) {
+    pub fn flush_lan_particles(&mut self, lp: &crate::game::server_side::ServerTurn) {
         if self.server.lan.is_none() {
             return;
         }
         for request in std::mem::take(&mut self.server.pending_particles) {
-            self.server_send_particles(request);
+            self.server_send_particles(request, lp);
         }
     }
 
@@ -517,6 +625,7 @@ impl crate::game::ServerGame<'_> {
     /// player's push (the motion they are sent).
     pub(in crate::game::server_side) fn lan_explode(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         center: [f64; 3],
         small: bool,
         radius: f32,
@@ -525,9 +634,9 @@ impl crate::game::ServerGame<'_> {
         effects: BlastEffects,
     ) {
         // In a guest's turn (their hit on an end crystal or a minecart) the
-        // host holds the players (`as_guest`): the packet waits for the turn
+        // host holds the players (`as_player`): the packet waits for the turn
         // to end so that it reaches every player, the guest too.
-        if self.server.lan_acting.is_some() && self.server.lan.is_none() {
+        if self.server.players.actor_conn().is_some() && self.server.lan.is_none() {
             self.server.pending_explosions.push(ServerExplosion {
                 center,
                 small,
@@ -550,14 +659,18 @@ impl crate::game::ServerGame<'_> {
             )
         });
         if let Some(packet) = packet {
-            self.send_explosion(packet, &pushed);
+            self.send_explosion(lp, packet, &pushed);
         }
     }
 
     /// The explosions guests' turns put off.
-    pub(in crate::game) fn flush_lan_explosions(&mut self) {
+    pub(in crate::game) fn flush_lan_explosions(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         for e in std::mem::take(&mut self.server.pending_explosions) {
             self.lan_explode(
+                lp,
                 e.center,
                 e.small,
                 e.radius,
@@ -579,6 +692,7 @@ impl crate::game::ServerGame<'_> {
         sound: &str,
         block_count: usize,
         pushed: &[(u32, [f64; 3])],
+        lp: &crate::game::server_side::ServerTurn,
     ) {
         let emitter = ServerParticle::simple(if radius < 2.0 {
             ParticleType::GustEmitterSmall
@@ -589,33 +703,43 @@ impl crate::game::ServerGame<'_> {
             explosion_packet(&lan.hub, center, radius, block_count, &emitter, sound, &[])
         });
         if let Some(packet) = packet {
-            self.send_explosion(packet, pushed);
+            self.send_explosion(lp, packet, pushed);
         }
     }
 
     /// `packet` to each player within 64 blocks of its centre, with the push
-    /// `pushed` holds for them.
+    /// `pushed` holds for them: the players it pushes get their own, the rest share one body.
     pub(in crate::game::server_side) fn send_explosion(
         &self,
-        mut packet: play::Explode,
+        lp: &crate::game::server_side::ServerTurn,
+        packet: play::Explode,
         pushed: &[(u32, [f64; 3])],
     ) {
         let Some(host) = self.server.lan.as_ref() else {
             return;
         };
+        let level = lp.lv.hub_level();
+        let players = ServerPlayersRef::new(&self.server.players, &lp.common.pl, &lp.pl);
         let center = packet.center;
-        let plain = C::Explode(packet.clone()).encode();
-        for g in host.hub.guests.iter().filter(|g| host.hub.here(g)) {
-            let d: f64 = (0..3).map(|k| (g.position[k] - center[k]).powi(2)).sum();
+        let mut plain: Option<Body> = None;
+        for g in host.hub.guests.iter().filter(|g| host.hub.here(level, g)) {
+            let Some(position) = guest_at(&players, g) else {
+                continue;
+            };
+            let d: f64 = (0..3).map(|k| (position[k] - center[k]).powi(2)).sum();
             if d >= 4096.0 {
                 continue;
             }
             match pushed.iter().find(|(conn, _)| *conn == g.conn) {
-                Some((_, push)) => {
-                    packet.knockback = Some(*push);
-                    g.send(&C::Explode(packet.clone()));
+                Some((_, push)) => g.send(&C::Explode(play::Explode {
+                    knockback: Some(*push),
+                    ..packet.clone()
+                })),
+                None => {
+                    let body = plain
+                        .get_or_insert_with(|| Body::shared(C::Explode(packet.clone()).encode()));
+                    g.sender.send_many([body.clone()]);
                 }
-                None => g.sender.send(plain.clone()),
             }
         }
     }
@@ -689,6 +813,7 @@ pub mod tests {
 
     /// `PowderSnowBlock.entityInside`: vertical-only movement skips the roll;
     /// horizontal movement uses nextBoolean, then X and Z floats in order.
+    #[cfg(test)]
     #[test]
     fn powder_snow_snowflakes_use_the_vanilla_movement_gate_and_random_order() {
         let mut stationary = LegacyRandom::new(1);
@@ -717,6 +842,11 @@ pub mod tests {
         );
     }
 
+    #[cfg(test)]
+    fn overworld(hub: &Hub) -> sunrise_sim::lan::hub::levels::HubLevelId {
+        hub.level_of("minecraft:overworld").unwrap()
+    }
+
     /// A hub whose `minecraft:particle_type` registry holds `particle_names`
     /// in registry order, plus a near guest at (5, 64, 5) and a far one at
     /// (100, 64, 100).
@@ -729,6 +859,21 @@ pub mod tests {
         std::sync::mpsc::Receiver<Out>,
         std::sync::mpsc::Receiver<Out>,
     ) {
+        let (hub, near, far, _) = test_hub_in(label, particle_names, supplied_sync);
+        (hub, near, far)
+    }
+
+    /// [`test_hub`] with the slab that holds the guests' records.
+    pub fn test_hub_in(
+        label: &str,
+        particle_names: Vec<String>,
+        supplied_sync: Option<std::sync::Arc<data::SyncData>>,
+    ) -> (
+        Hub,
+        std::sync::mpsc::Receiver<Out>,
+        std::sync::mpsc::Receiver<Out>,
+        sunrise_sim::lan::TestSlab,
+    ) {
         let config = NetConfig {
             announce: false,
             listen: false,
@@ -738,6 +883,16 @@ pub mod tests {
         sync.builtin.registries.insert(
             "minecraft:particle_type".to_string(),
             sunrise_protocol::registry::Ids::from_names(particle_names),
+        );
+        sync.dynamic.registries.insert(
+            "minecraft:dimension_type".to_owned(),
+            [
+                "minecraft:overworld",
+                "minecraft:the_end",
+                "minecraft:the_nether",
+            ]
+            .map(|name| (name.to_owned(), None))
+            .to_vec(),
         );
         let sync = supplied_sync.unwrap_or_else(|| std::sync::Arc::new(sync));
         let lan = Lan::start_with(sync.clone(), config).unwrap();
@@ -755,7 +910,6 @@ pub mod tests {
             hardcore: false,
             view_distance: 10,
             simulation_distance: 10,
-            dimension: "minecraft:overworld".into(),
             allow_flight: false,
             seed: 0,
             max_players: 20,
@@ -774,8 +928,11 @@ pub mod tests {
             ),
         );
 
-        let guest = |conn, uuid, name: &str, at, tx| {
+        hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+        let mut slab = sunrise_sim::lan::TestSlab::new();
+        let guest = |slab: &mut sunrise_sim::lan::TestSlab, conn, uuid, name: &str, at, tx| {
             let mut g = Guest::new(
+                slab.alloc_at(at),
                 Joined {
                     conn,
                     uuid,
@@ -797,12 +954,12 @@ pub mod tests {
             g
         };
         let (tx_near, rx_near) = std::sync::mpsc::channel();
-        hub.guests
-            .push(guest(1, 1, "NearPlayer", [5.0, 64.0, 5.0], tx_near));
+        let near = guest(&mut slab, 1, 1, "NearPlayer", [5.0, 64.0, 5.0], tx_near);
+        hub.guests.push(near, &mut slab);
         let (tx_far, rx_far) = std::sync::mpsc::channel();
-        hub.guests
-            .push(guest(2, 2, "FarPlayer", [100.0, 64.0, 100.0], tx_far));
-        (hub, rx_near, rx_far)
+        let far = guest(&mut slab, 2, 2, "FarPlayer", [100.0, 64.0, 100.0], tx_far);
+        hub.guests.push(far, &mut slab);
+        (hub, rx_near, rx_far, slab)
     }
 
     /// A blast's effects reach `ClientboundExplodePacket` as given: its centre
@@ -880,7 +1037,7 @@ pub mod tests {
                 "measured",
                 false,
                 mod_api::ParticleMapCodec::new(
-                    |fields, _| match fields.get(&"measure".into()) {
+                    |fields, _| match fields.get_str("measure") {
                         Some(mod_api::Tag::Int(value)) => {
                             PARTICLE_MAP_READS.set(PARTICLE_MAP_READS.get() + 1);
                             Ok(*value)
@@ -908,6 +1065,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(test)]
     #[test]
     #[cfg(any())]
     fn typed_particle_packet_is_shared_by_spawns_and_kept_from_vanilla_peers() {
@@ -919,14 +1077,19 @@ pub mod tests {
         mod_platform::__private::part_tests::install_parts_fixture(&entries).unwrap();
         sunrise_gameplay_common::game::mods::resolve_particle_providers(&Default::default())
             .unwrap();
-        let (mut hub, sunrise, vanilla) =
-            test_hub("TypedParticle", vec!["minecraft:crit".into()], None);
+        let (mut hub, sunrise, vanilla, mut slab) =
+            test_hub_in("TypedParticle", vec!["minecraft:crit".into()], None);
         hub.guests.update_all(|guest| {
             if guest.conn == 1 {
                 guest.brand = "sunrise".into();
             }
-            guest.position = [1.0, 2.0, 3.0];
         });
+        for g in hub.guests.iter() {
+            slab.body_parts(g.player)
+                .unwrap()
+                .body
+                .set_position([1.0, 2.0, 3.0]);
+        }
         let typed = mod_api::__private::decode_particle_map(
             "test:measured",
             &mod_api::Compound::from([("measure".into(), mod_api::Tag::Int(257))]),
@@ -936,7 +1099,16 @@ pub mod tests {
         let options = ParticleOptions::typed(typed).unwrap();
         let server_particle = server_particle_from_options(&options, None).unwrap();
         let at = [1.0, 2.0, 3.0];
-        send_hub_level_particles(&hub, &server_particle, at, [0.25, 0.5, 1.0], 2.0, 2);
+        send_hub_level_particles(
+            &hub,
+            overworld(&hub),
+            &server_particle,
+            at,
+            [0.25, 0.5, 1.0],
+            2.0,
+            2,
+            &slab,
+        );
         assert!(vanilla.try_recv().is_err());
         let mut packet = level_particles(&sunrise);
         let Some(ParticleData::Mod {
@@ -983,11 +1155,13 @@ pub mod tests {
 
         send_hub_level_particles(
             &hub,
+            overworld(&hub),
             &ServerParticle::simple(ParticleType::from_name("crit").unwrap()),
             at,
             [0.0; 3],
             0.0,
             1,
+            &slab,
         );
         let Out::Packet(vanilla) = vanilla.try_recv().unwrap() else {
             panic!("expected vanilla particle packet")
@@ -1015,12 +1189,21 @@ pub mod tests {
     /// are sent to tracking players within 32 blocks.
     #[test]
     fn hitting_shulker_bullet_sends_15_crit_particles_to_players() {
-        let (hub, rx_near, rx_far) =
-            test_hub("ShulkerBulletTest", vec!["minecraft:crit".into()], None);
+        let (hub, rx_near, rx_far, slab) =
+            test_hub_in("ShulkerBulletTest", vec!["minecraft:crit".into()], None);
 
         let at = [0.0, 64.0, 0.0];
         let particle = ServerParticle::simple(ParticleType::from_name("crit").unwrap());
-        send_hub_level_particles(&hub, &particle, at, [0.2, 0.2, 0.2], 0.0, 15);
+        send_hub_level_particles(
+            &hub,
+            overworld(&hub),
+            &particle,
+            at,
+            [0.2, 0.2, 0.2],
+            0.0,
+            15,
+            &slab,
+        );
 
         assert!(
             rx_far.try_recv().is_err(),
@@ -1045,12 +1228,21 @@ pub mod tests {
         // `Particle::read` reads a vibration's data from its pinned id, 58.
         let mut names = vec!["minecraft:empty".to_string(); 58];
         names.push("minecraft:vibration".to_string());
-        let (hub, rx_near, rx_far) = test_hub("VibrationTest", names, None);
+        let (hub, rx_near, rx_far, slab) = test_hub_in("VibrationTest", names, None);
 
         let source = PositionSource::Block([3, 64, -7]);
         let at = [1.25, 64.0, 3.75];
         let particle = ServerParticle::vibration(source, 14);
-        send_hub_level_particles(&hub, &particle, at, [0.0; 3], 0.0, 1);
+        send_hub_level_particles(
+            &hub,
+            overworld(&hub),
+            &particle,
+            at,
+            [0.0; 3],
+            0.0,
+            1,
+            &slab,
+        );
 
         assert!(rx_far.try_recv().is_err(), "only players within 32 blocks");
         let p = level_particles(&rx_near);
@@ -1075,7 +1267,16 @@ pub mod tests {
             y_offset: 1.15,
         };
         let particle = ServerParticle::vibration(source, 7);
-        send_hub_level_particles(&hub, &particle, at, [0.0; 3], 0.0, 1);
+        send_hub_level_particles(
+            &hub,
+            overworld(&hub),
+            &particle,
+            at,
+            [0.0; 3],
+            0.0,
+            1,
+            &slab,
+        );
         assert!(rx_far.try_recv().is_err(), "only players within 32 blocks");
         let p = level_particles(&rx_near);
         assert_eq!(p.count, 1);
@@ -1138,7 +1339,7 @@ pub mod tests {
     /// `entity_effect` and `tinted_leaves`): the colour as its ARGB int.
     #[test]
     fn flash_particles_carry_their_colour_to_guests() {
-        let (hub, rx_near, rx_far) = test_hub(
+        let (hub, rx_near, rx_far, slab) = test_hub_in(
             "FlashTest",
             {
                 // `Particle::read` reads a flash's colour from its pinned id, 52.
@@ -1151,7 +1352,16 @@ pub mod tests {
 
         let at = [0.0, 64.0, 0.0];
         let particle = ServerParticle::colored(ParticleType::Flash, [1.0, 0.0, 0.0, 1.0]);
-        send_hub_level_particles(&hub, &particle, at, [0.0; 3], 0.0, 1);
+        send_hub_level_particles(
+            &hub,
+            overworld(&hub),
+            &particle,
+            at,
+            [0.0; 3],
+            0.0,
+            1,
+            &slab,
+        );
 
         assert!(rx_far.try_recv().is_err(), "only players within 32 blocks");
         let p = level_particles(&rx_near);
@@ -1162,13 +1372,258 @@ pub mod tests {
         );
     }
 
-    /// An emitter id with the high bit set is stored as a negative `i32`; the
-    /// flush must read it back through its bits, not drop it (#6335).
     #[test]
     fn issue_6335_a_high_bit_emitter_id_reaches_the_entity_sound() {
         let wire = 0x8000_0001_u32 as i32;
         assert_eq!(super::native_sound_emitter(Some(wire)), Some(0x8000_0001));
         assert_eq!(super::native_sound_emitter(Some(-1)), Some(u32::MAX));
         assert_eq!(super::native_sound_emitter(None), None);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn shared_particle_broadcast_skips_zero_owns_one_and_shares_two_or_more() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let (hub, rx1, rx2, mut slab) = test_hub_in(
+            "SharedParticles",
+            vec![
+                "minecraft:soul".into(),
+                "minecraft:snowflake".into(),
+                "minecraft:crit".into(),
+            ],
+            None,
+        );
+        let at = [5.0, 64.0, 5.0];
+        let mut host = LanHost::for_test(hub);
+        // Add a placed connectionless fake player at `at` to verify fake guests are excluded.
+        let mut fake = Guest::new(
+            slab.alloc_at(at),
+            Joined {
+                conn: 3,
+                uuid: 3,
+                name: "FakePlayer".into(),
+                properties: Vec::new(),
+                info: sunrise_protocol::packets::configuration::ClientInformation::new(8),
+                brand: String::new(),
+                sender: PlayerSender::disabled(),
+                latency: Arc::default(),
+                address: "127.0.0.1:25568".parse().unwrap(),
+                expected: false,
+            },
+            3,
+            at,
+            8,
+        );
+        fake.kind = sunrise_sim::lan::guest::GuestKind::Fake;
+        fake.placed = true;
+        fake.dimension = "minecraft:overworld".into();
+        host.hub.guests.push(fake, &mut slab);
+
+        // Zero recipients (and fake-only audience): encode closure must not run.
+        let encodes = AtomicUsize::new(0);
+        send_native_nearby(
+            &host,
+            "minecraft:overworld",
+            false,
+            None,
+            |_| false,
+            || {
+                encodes.fetch_add(1, Ordering::Relaxed);
+                Some(vec![1, 2, 3])
+            },
+            &slab,
+        );
+        send_native_nearby(
+            &host,
+            "minecraft:overworld",
+            false,
+            Some(1),
+            |pos| within_range(at, pos, 32.0),
+            || {
+                encodes.fetch_add(1, Ordering::Relaxed);
+                Some(vec![1, 2, 3])
+            },
+            &slab,
+        );
+        assert_eq!(encodes.load(Ordering::Relaxed), 0);
+        assert!(rx1.try_recv().is_err());
+        assert!(rx2.try_recv().is_err());
+
+        // One real recipient plus one fake player: owned Body, 1 encode, no Arc sharing.
+        let encodes = AtomicUsize::new(0);
+        {
+            let _hold = sunrise_sim::lan::Holding::start();
+            send_native_nearby(
+                &host,
+                "minecraft:overworld",
+                false,
+                None,
+                |pos| within_range(at, pos, 32.0),
+                || {
+                    encodes.fetch_add(1, Ordering::Relaxed);
+                    Some(vec![4, 5, 6])
+                },
+                &slab,
+            );
+            assert_eq!(encodes.load(Ordering::Relaxed), 1);
+            let h1 = host.hub.guests[0].sender.test_held_bodies();
+            assert_eq!(h1.len(), 1);
+            assert!(
+                matches!(&h1[0], Body::Owned(bytes) if *bytes == [4, 5, 6]),
+                "real guest plus fake player must still use owned body"
+            );
+        }
+        assert!(matches!(rx1.try_recv().unwrap(), Out::Packets(b) if b == [vec![4, 5, 6]]));
+        assert!(rx2.try_recv().is_err());
+
+        // One recipient (NearPlayer within 32 blocks, FarPlayer at 100): owned Body, 1 encode.
+        let expected_soul = C::LevelParticles(play::LevelParticles {
+            particle: Particle { id: 0, data: None },
+            override_limiter: false,
+            always_show: false,
+            pos: at,
+            dist: [0.1, 0.2, 0.3],
+            max_speed: [1.0; 3],
+            count: 0,
+            randomization: 0,
+        })
+        .encode();
+        {
+            let _hold = sunrise_sim::lan::Holding::start();
+            send_soul_particle(&host, overworld(&host.hub), at, [0.1, 0.2, 0.3], &slab);
+            let held1 = host.hub.guests[0].sender.test_held_bodies();
+            let held2 = host.hub.guests[1].sender.test_held_bodies();
+            assert_eq!(held1.len(), 1);
+            assert!(held2.is_empty());
+            assert!(
+                matches!(&held1[0], Body::Owned(bytes) if *bytes == expected_soul),
+                "single recipient must receive owned body without Arc sharing"
+            );
+        }
+        assert!(matches!(rx1.try_recv().unwrap(), Out::Packets(b) if b == [expected_soul.clone()]));
+        assert!(rx2.try_recv().is_err());
+
+        // Two recipients: encode once into one shared Arc<[u8]> across both guests.
+        for g in host.hub.guests.iter() {
+            slab.body_parts(g.player).unwrap().body.set_position(at);
+        }
+        let encodes = AtomicUsize::new(0);
+        {
+            let _hold = sunrise_sim::lan::Holding::start();
+            send_native_nearby(
+                &host,
+                "minecraft:overworld",
+                false,
+                None,
+                |_| true,
+                || {
+                    encodes.fetch_add(1, Ordering::Relaxed);
+                    Some(vec![7, 8, 9])
+                },
+                &slab,
+            );
+            assert_eq!(encodes.load(Ordering::Relaxed), 1);
+            let h1 = host.hub.guests[0].sender.test_held_bodies();
+            let h2 = host.hub.guests[1].sender.test_held_bodies();
+            let (Body::Shared(a), Body::Shared(b)) = (&h1[0], &h2[0]) else {
+                panic!("two recipients must share one Body::Shared");
+            };
+            assert!(Arc::ptr_eq(a, b));
+        }
+        assert!(matches!(rx1.try_recv().unwrap(), Out::Packets(b) if b == [vec![7, 8, 9]]));
+        assert!(matches!(rx2.try_recv().unwrap(), Out::Packets(b) if b == [vec![7, 8, 9]]));
+
+        // Two recipients via send_snowflake_particle also share one Body::Shared.
+        let expected_flake = C::LevelParticles(play::LevelParticles {
+            particle: Particle { id: 1, data: None },
+            override_limiter: false,
+            always_show: false,
+            pos: at,
+            dist: [0.0; 3],
+            max_speed: [0.25, 0.05, -0.25],
+            count: 1,
+            randomization: 1,
+        })
+        .encode();
+        {
+            let _hold = sunrise_sim::lan::Holding::start();
+            send_snowflake_particle(&host, overworld(&host.hub), at, [0.25, 0.05, -0.25], &slab);
+            let h1 = host.hub.guests[0].sender.test_held_bodies();
+            let h2 = host.hub.guests[1].sender.test_held_bodies();
+            let (Body::Shared(a), Body::Shared(b)) = (&h1[0], &h2[0]) else {
+                panic!("two snowflake recipients must share one Body::Shared");
+            };
+            assert!(Arc::ptr_eq(a, b));
+            assert_eq!(a.as_ref(), expected_flake.as_slice());
+        }
+        assert!(
+            matches!(rx1.try_recv().unwrap(), Out::Packets(b) if b == [expected_flake.clone()])
+        );
+        assert!(matches!(rx2.try_recv().unwrap(), Out::Packets(b) if b == [expected_flake]));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn level_phase_particle_and_end_phase_packet_arrive_in_one_tick_handoff() {
+        use sunrise_protocol::buf::Reader;
+
+        let (hub, rx_near, _rx_far, slab) =
+            test_hub_in("SingleHandoff", vec!["minecraft:crit".into()], None);
+        let mut host = LanHost::for_test(hub);
+        host.hub.ticks = 601;
+
+        let holding = sunrise_sim::lan::Holding::start();
+        send_hub_level_particles(
+            &host.hub,
+            overworld(&host.hub),
+            &ServerParticle::simple(ParticleType::Crit),
+            [5.0, 64.0, 5.0],
+            [0.0; 3],
+            0.0,
+            1,
+            &slab,
+        );
+        host.hub.end_tick();
+        assert!(
+            rx_near.try_recv().is_err(),
+            "held tick packets must not flush before handoff"
+        );
+        drop(holding);
+
+        let mut handovers = Vec::new();
+        while let Ok(out) = rx_near.try_recv() {
+            handovers.push(out);
+        }
+        assert_eq!(
+            handovers.len(),
+            1,
+            "level-phase and end-phase output must arrive in one hand-over"
+        );
+        let Out::Packets(bodies) = handovers.pop().unwrap() else {
+            panic!("expected one Out::Packets batch");
+        };
+        let decoded: Vec<C> = bodies
+            .iter()
+            .map(|body| {
+                let mut r = Reader::new(body);
+                let id = r.varint().unwrap();
+                C::decode(id, r.rest()).unwrap()
+            })
+            .collect();
+        let particle_idx = decoded
+            .iter()
+            .position(|p| matches!(p, C::LevelParticles(_)))
+            .expect("missing level-phase LevelParticles packet");
+        let end_phase_idx = decoded
+            .iter()
+            .position(|p| matches!(p, C::PlayerInfoUpdate(u) if u.actions == 16))
+            .expect("missing end-phase PlayerInfoUpdate packet");
+        assert!(
+            particle_idx < end_phase_idx,
+            "level-phase particle ({particle_idx}) must precede end-phase packet ({end_phase_idx})"
+        );
     }
 }

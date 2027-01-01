@@ -3,10 +3,16 @@ use super::Dim;
 
 impl crate::game::ServerGame<'_> {
     /// `CatSpawner.tick` (the overworld's custom spawner).
-    pub(in crate::game::server_side) fn tick_cat_spawner(&mut self) {
-        if self.common.dim != Dim::Overworld || !self.server.cat.due() {
+    pub(in crate::game::server_side) fn tick_cat_spawner(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        if lp.common.lv.dim() != Dim::Overworld || !self.server.cat.due() {
             return;
         }
-        sunrise_gameplay::cat_spawner::spawn_near_player(self);
+        sunrise_gameplay::cat_spawner::spawn_near_player(&mut crate::game::server_side::ServerAt {
+            g: &mut *self,
+            lp: &mut *lp,
+        });
     }
 }

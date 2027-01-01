@@ -18,6 +18,7 @@ bytemuck = { version = "1.24", features = ["derive"], optional = true }
 ab_glyph = { version = "0.2.32", optional = true }
 chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
 indexmap = "2"
+smallvec = { version = "1", features = ["const_new"] }
 mod_api = { package = "sunrise-mod-vocab", path = "../sunrise-mod-vocab" }
 sunrise-mod-api-macros = { path = "../sunrise-mod-api-macros", optional = true }
 png = "0.18"
@@ -82,7 +83,7 @@ sunrise-mod-api-gen = { path = "../sunrise-mod-api-gen" }
 [features]
 parity-fixtures = ["test-support", "dep:tempfile", "sunrise-core/test-support"]
 rng-trace = ["sunrise-client-lib/rng-trace"]
-sunrise-extras = ["client", "friends"]
+sunrise-extras = ["client", "friends", "sunrise-client-render/sunrise-extras"]
 friends = ["dep:sunrise-friends"]
 audio = ["client", "sunrise-client-lib/audio", "sunrise-client-render/audio"]
 test-support = ["sunrise-gameplay-common/test-support", "sunrise-level/test-support", "sunrise-client-render/test-support", "sunrise-hooks/test-support", "sunrise-game-data/test-language-publication", "sunrise-game-data/test-effect-registry", "sunrise-client-lib/test-support", "sunrise-client-lib/test-menu-validity", "sunrise-client-lib/test-payload-probe", "sunrise-client-lib/test-publication-scope", "sunrise-client-lib/test-residency-observer", "sunrise-client-lib/test-dry-side", "sunrise-client-lib/test-tooltip-factories", "sunrise-client-lib/test-pack-feedback", "sunrise-client-lib/test-resource-cache", "sunrise-client-lib/test-still-clock", "sunrise-mod-runtime/test-work-count", "sunrise-threads/test-allocation-count", "sunrise-threads/test-game-dir", "mod_api/testing", "sunrise-items/test-support", "sunrise-world/test-support"]

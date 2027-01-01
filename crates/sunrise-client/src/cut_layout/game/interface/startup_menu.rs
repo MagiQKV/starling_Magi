@@ -75,7 +75,7 @@ pub(crate) mod tests {
             started: Instant::now(),
             panorama_rotation: Default::default(),
             progress: Progress::new(),
-            bar: 0.0,
+            bar: Default::default(),
             receiver,
             loaded: None,
             delivered: false,
@@ -129,7 +129,7 @@ pub(crate) mod tests {
                 let mut menu = StartupMenu::default();
                 menu.set_root(
                     scratch.path().to_path_buf(),
-                    None,
+                    Default::default(),
                     &Settings::default(),
                     Arc::from([]),
                     "",
@@ -167,51 +167,53 @@ pub(crate) mod tests {
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new("example", Box::new(Mod))].into();
         mod_platform::testing::with_mods(mods, || {
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                let saves = std::env::temp_dir()
-                    .join(format!("sunrise-startup-rules-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&saves);
-                let mut title = game.new_title(saves);
-                title.enter_singleplayer();
-                let Action::Create { mut options, .. } = title.create_action() else {
-                    panic!("creation")
-                };
-                options.rules.set("keep_inventory", Value::Bool(true));
-                let mut menu = StartupMenu::default();
-                menu.title = Some(title);
-                menu.pending = Some(PendingWorldEntry::Local {
-                    folder: "test".into(),
-                    name: None,
-                    seed: Some(1),
-                    creative: true,
-                    create: Some(Box::new(options)),
+                game.with_here(|game, lp| {
+                    let saves = std::env::temp_dir()
+                        .join(format!("sunrise-startup-rules-{}", std::process::id()));
+                    let _ = std::fs::remove_dir_all(&saves);
+                    let mut title = game.new_title(saves);
+                    title.enter_singleplayer();
+                    let Action::Create { mut options, .. } = title.create_action() else {
+                        panic!("creation")
+                    };
+                    options.rules.set("keep_inventory", Value::Bool(true));
+                    let mut menu = StartupMenu::default();
+                    menu.title = Some(title);
+                    menu.pending = Some(PendingWorldEntry::Local {
+                        folder: "test".into(),
+                        name: None,
+                        seed: Some(1),
+                        creative: true,
+                        create: Some(Box::new(options)),
+                    });
+                    menu.handoff(lp, game);
+                    let Some(PendingWorldEntry::Local {
+                        create: Some(options),
+                        ..
+                    }) = &game.client.pending_entry.0
+                    else {
+                        panic!("pending")
+                    };
+                    assert_eq!(
+                        options.rules.get("example:enabled"),
+                        Some(Value::Bool(true))
+                    );
+                    assert_eq!(options.rules.get("keep_inventory"), Some(Value::Bool(true)));
+                    let request =
+                        sunrise_gameplay::game::server_side::world_loading::WorldRequest::new(
+                            "test",
+                            None,
+                            None,
+                            true,
+                            Some(options.as_ref()),
+                            options.rules.registry().clone(),
+                        )
+                        .unwrap();
+                    assert!(Arc::ptr_eq(
+                        &request.rule_registry,
+                        options.rules.registry()
+                    ));
                 });
-                menu.handoff(game);
-                let Some(PendingWorldEntry::Local {
-                    create: Some(options),
-                    ..
-                }) = &game.client.pending_entry.0
-                else {
-                    panic!("pending")
-                };
-                assert_eq!(
-                    options.rules.get("example:enabled"),
-                    Some(Value::Bool(true))
-                );
-                assert_eq!(options.rules.get("keep_inventory"), Some(Value::Bool(true)));
-                let request =
-                    sunrise_gameplay::game::server_side::world_loading::WorldRequest::new(
-                        "test",
-                        None,
-                        None,
-                        true,
-                        Some(options.as_ref()),
-                        options.rules.registry().clone(),
-                    )
-                    .unwrap();
-                assert!(Arc::ptr_eq(
-                    &request.rule_registry,
-                    options.rules.registry()
-                ));
             })
         });
     }
@@ -233,10 +235,12 @@ pub(crate) mod tests {
         assert_eq!(view(&first), (3.0, 320.0, 240.0));
         assert_eq!(view(&second), (4.0, 240.0, 180.0));
         super::super::native_entity_refs::tests::with_client_game(|server| {
-            server.client.settings.gui_scale = 1;
-            server.apply_ui_settings();
-            assert_eq!(view(&first), (3.0, 320.0, 240.0));
-            assert_eq!(view(&second), (4.0, 240.0, 180.0));
+            server.with_here(|server, lp| {
+                server.client.settings.gui_scale = 1;
+                server.apply_ui_settings(lp);
+                assert_eq!(view(&first), (3.0, 320.0, 240.0));
+                assert_eq!(view(&second), (4.0, 240.0, 180.0));
+            });
         });
         first.settings.force_unicode = true;
         first.menu.pointer = first
@@ -247,6 +251,100 @@ pub(crate) mod tests {
         assert_eq!(view(&first), (4.0, 240.0, 180.0));
         assert_eq!(first.menu.cursor, (100.0, 50.0));
     }
+    #[test]
+    fn safe_area_title_button_draw_and_click_agree() {
+        use sunrise_client::title::Title;
+        use winit::{
+            dpi::PhysicalPosition,
+            event::{DeviceId, ElementState, MouseButton},
+        };
+
+        struct Loop;
+        impl EventLoopCtl for Loop {
+            fn exit(&self) {}
+            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
+        }
+        let (_, receiver) = std::sync::mpsc::channel();
+        let mut loading = loading(receiver);
+        let root = std::path::Path::new("/nonexistent/sunrise-title-fixture");
+        loading.gui = Some(gui(root));
+        loading.menu.title = Some(Title::new(root.join("saves"), root, ""));
+        loading.settings.gui_scale = 2;
+        loading.settings.force_unicode = false;
+        let target = loading.menu_size();
+        loading.test_set_menu_safe_area(
+            target,
+            sunrise_hooks::Insets {
+                left: 59,
+                top: 19,
+                right: 11,
+                bottom: 31,
+            },
+        );
+        let frame = loading.gui_frame();
+        let mut batch = HudBatch::for_frame(&frame);
+        loading.draw_menu_in(frame, &mut batch);
+        sunrise_client::widgets::end_frame(u64::MAX - 1);
+        let options_label = sunrise_client::text::Text::translate("menu.options", &[]).plain();
+        let options = sunrise_client::widgets::last()
+            .into_iter()
+            .find(|widget| widget.label == options_label)
+            .expect("the title painted the Options button");
+        loading
+            .menu_event(
+                &Loop,
+                WindowEvent::CursorMoved {
+                    device_id: DeviceId::dummy(),
+                    position: PhysicalPosition::new(1.0, 1.0),
+                },
+            )
+            .unwrap();
+        loading
+            .menu_event(
+                &Loop,
+                WindowEvent::MouseInput {
+                    device_id: DeviceId::dummy(),
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                },
+            )
+            .unwrap();
+        assert!(!loading.menu.options_open);
+        let [x, y] =
+            frame.gui_to_target([options.x + options.w / 2.0, options.y + options.h / 2.0]);
+        loading
+            .menu_event(
+                &Loop,
+                WindowEvent::CursorMoved {
+                    device_id: DeviceId::dummy(),
+                    position: PhysicalPosition::new(f64::from(x), f64::from(y)),
+                },
+            )
+            .unwrap();
+        loading
+            .menu_event(
+                &Loop,
+                WindowEvent::MouseInput {
+                    device_id: DeviceId::dummy(),
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                },
+            )
+            .unwrap();
+        assert!(!loading.menu.options_open);
+        loading
+            .menu_event(
+                &Loop,
+                WindowEvent::MouseInput {
+                    device_id: DeviceId::dummy(),
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                },
+            )
+            .unwrap();
+        assert!(loading.menu.options_open);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn resource_pack_drops_import_from_startup_and_game_options() {
@@ -332,47 +430,50 @@ pub(crate) mod tests {
         assert!(loading.settings.resource_packs.is_empty());
 
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            game.client.title.0 = Some(game.new_title(PathBuf::from("saves")));
-            game.open_options_at(true, Page::Packs);
-            game.handle_window_event_inner(
-                &Loop,
-                WindowEvent::DroppedFile(source.join("Game pack")),
-                None,
-                None,
-            );
-            assert!(
-                game.client
-                    .chat_ui
-                    .options
-                    .pack_screen
-                    .as_ref()
-                    .unwrap()
-                    .confirming()
-            );
-            assert!(!packs::packs_dir().join("Game pack").exists());
-            let size = game.gui_size();
-            let events = game.client.chat_ui.options.click(
-                &mut game.client.settings,
-                &game.client.gui.atlas,
-                size.0 / 2.0 - 150.0,
-                size.1 / 2.0 + 20.0,
-                size,
-                [1280, 720],
-                false,
-                false,
-            );
-            assert!(events.iter().any(|e| matches!(e, Event::ImportPacks(_))));
-            game.handle_option_events(events).unwrap();
-            assert!(packs::packs_dir().join("Game pack/pack.mcmeta").is_file());
-            assert!(
-                game.client
-                    .chat_ui
-                    .options
-                    .pack_infos
-                    .iter()
-                    .any(|p| p.id == "file/Game pack")
-            );
-            assert!(game.client.settings.resource_packs.is_empty());
+            game.with_here(|game, lp| {
+                game.client.title.0 = Some(game.new_title(PathBuf::from("saves")));
+                game.open_options_at(lp, true, Page::Packs);
+                game.handle_window_event_inner(
+                    lp,
+                    &Loop,
+                    WindowEvent::DroppedFile(source.join("Game pack")),
+                    None,
+                    None,
+                );
+                assert!(
+                    game.client
+                        .chat_ui
+                        .options
+                        .pack_screen
+                        .as_ref()
+                        .unwrap()
+                        .confirming()
+                );
+                assert!(!packs::packs_dir().join("Game pack").exists());
+                let size = game.gui_size();
+                let events = game.client.chat_ui.options.click(
+                    &mut game.client.settings,
+                    &game.client.gui.atlas,
+                    size.0 / 2.0 - 150.0,
+                    size.1 / 2.0 + 20.0,
+                    size,
+                    [1280, 720],
+                    false,
+                    false,
+                );
+                assert!(events.iter().any(|e| matches!(e, Event::ImportPacks(_))));
+                game.handle_option_events(lp, events).unwrap();
+                assert!(packs::packs_dir().join("Game pack/pack.mcmeta").is_file());
+                assert!(
+                    game.client
+                        .chat_ui
+                        .options
+                        .pack_infos
+                        .iter()
+                        .any(|p| p.id == "file/Game pack")
+                );
+                assert!(game.client.settings.resource_packs.is_empty());
+            });
         });
         std::env::set_current_dir(previous_dir).unwrap();
     }

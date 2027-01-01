@@ -5,8 +5,12 @@ use sunrise_items::items::ItemStack;
 
 pub trait ItemsSideGameExt<'__sg>: crate::game::SideGame<'__sg> {
     #[inline(always)]
-    fn side_fishing_hook_on_ground(&self, id: u32) -> Option<bool> {
-        <Self::State as SideOps>::side_fishing_hook_on_ground(self, id)
+    fn side_fishing_hook_on_ground(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        id: u32,
+    ) -> Option<bool> {
+        <Self::State as SideOps>::side_fishing_hook_on_ground(lp, self, id)
     }
 
     #[inline(always)]
@@ -15,18 +19,29 @@ pub trait ItemsSideGameExt<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     #[inline(always)]
-    fn side_remote_owns_bobber_target(&self, id: u32) -> bool {
-        <Self::State as SideOps>::side_remote_owns_bobber_target(self.side_state(), id)
+    fn side_hooked_target_pose(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        id: u32,
+    ) -> Option<(Vec3, f64)> {
+        <Self::State as SideOps>::side_hooked_target_pose(lp, self, id)
     }
 
     #[inline(always)]
-    fn side_emit_consume(&mut self, consumable: &ItemConsumable, stack: &ItemStack, count: i32) {
-        <Self::State as SideOps>::side_emit_consume(self, consumable, stack, count)
+    fn side_emit_consume(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        consumable: &ItemConsumable,
+        stack: &ItemStack,
+        count: i32,
+    ) {
+        <Self::State as SideOps>::side_emit_consume(lp, self, consumable, stack, count)
     }
 
     #[inline(always)]
     fn side_move_bobber_response(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         id: u32,
         position: Vec3,
         ground: &mut sunrise_world::ground_support::GroundState,
@@ -35,78 +50,120 @@ pub trait ItemsSideGameExt<'__sg>: crate::game::SideGame<'__sg> {
         velocity: &mut Vec3,
     ) {
         <Self::State as SideOps>::side_move_bobber_response(
-            self, id, position, ground, wanted, moved, velocity,
+            lp, self, id, position, ground, wanted, moved, velocity,
         )
     }
 
     #[inline(always)]
-    fn side_consume_held_slot(&mut self, amount: u32) {
-        <Self::State as SideOps>::side_consume_held_slot(self, amount)
+    fn side_consume_held_slot(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>, amount: u32) {
+        <Self::State as SideOps>::side_consume_held_slot(lp, self, amount)
     }
 
     #[inline(always)]
-    fn side_on_start_using_item(&mut self, stack: &ItemStack) {
-        <Self::State as SideOps>::side_on_start_using_item(self, stack)
+    fn side_on_start_using_item(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        stack: &ItemStack,
+    ) {
+        <Self::State as SideOps>::side_on_start_using_item(lp, self, stack)
     }
 
     #[inline(always)]
-    fn side_apply_use_cooldown(&mut self, stack: &ItemStack) {
-        <Self::State as SideOps>::side_apply_use_cooldown(self, stack)
+    fn side_apply_use_cooldown(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        stack: &ItemStack,
+    ) {
+        <Self::State as SideOps>::side_apply_use_cooldown(lp, self, stack)
     }
 
     #[inline(always)]
-    fn side_item_pick(&self) -> Option<Hit> {
-        <Self::State as SideOps>::side_item_pick(self)
+    fn side_item_pick(&self, lp: &crate::game::Turn<Self::TurnSide>) -> Option<Hit> {
+        <Self::State as SideOps>::side_item_pick(lp, self)
     }
 
     #[inline(always)]
-    fn side_bucket_liquid_user_entity_id(&self) -> Option<u32> {
-        <Self::State as SideOps>::side_bucket_liquid_user_entity_id(self)
+    fn side_bucket_liquid_user_entity_id(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+    ) -> Option<u32> {
+        <Self::State as SideOps>::side_bucket_liquid_user_entity_id(lp, self)
     }
 
     #[inline(always)]
-    fn side_in_rain(&mut self, at: Vec3, top: f64) -> bool {
-        <Self::State as SideOps>::side_in_rain(self, at, top)
+    fn side_in_rain(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        at: Vec3,
+        top: f64,
+    ) -> bool {
+        <Self::State as SideOps>::side_in_rain(lp, self, at, top)
     }
 
     #[inline(always)]
-    fn side_projectile_player_uuid(&mut self) -> Option<u128> {
-        <Self::State as SideOps>::side_projectile_player_uuid(self)
+    fn side_projectile_player_uuid(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+    ) -> Option<u128> {
+        <Self::State as SideOps>::side_projectile_player_uuid(lp, self)
     }
 
     #[inline(always)]
-    fn side_acting_player_ref(&self) -> Option<mod_api::PlayerRef> {
-        <Self::State as SideOps>::side_acting_player_ref(self)
+    fn side_acting_player_ref(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+    ) -> Option<mod_api::PlayerRef> {
+        <Self::State as SideOps>::side_acting_player_ref(lp, self)
     }
 
     #[inline(always)]
-    fn side_destroy_progress_player_ref(&self) -> Option<mod_api::PlayerRef> {
-        <Self::State as SideOps>::side_destroy_progress_player_ref(self)
+    fn side_destroy_progress_player_ref(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+    ) -> Option<mod_api::PlayerRef> {
+        <Self::State as SideOps>::side_destroy_progress_player_ref(lp, self)
     }
 
     #[inline(always)]
-    fn side_current_level_ref(&self) -> Option<mod_api::LevelRef> {
-        <Self::State as SideOps>::side_current_level_ref(self)
+    fn side_current_level_ref(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+    ) -> Option<mod_api::LevelRef> {
+        <Self::State as SideOps>::side_current_level_ref(lp, self)
     }
 }
 impl<'__sg, T: crate::game::SideGame<'__sg>> ItemsSideGameExt<'__sg> for T {}
 
 // Generated by Shape G codemod from side_* role dispatchers.
-pub trait SideOps: Sized {
+pub trait SideOps: Sized + crate::game::HasTurn {
     type Game<'g>;
 
     fn side_redirectable_projectile_tag(&self, kind: &str) -> Option<bool>;
-    fn side_remote_owns_bobber_target(&self, id: u32) -> bool;
-    fn side_command_hook_rotation(game: &Self::Game<'_>, id: u32) -> Option<[f32; 2]>;
-    fn side_fishing_hook_on_ground(game: &Self::Game<'_>, id: u32) -> Option<bool>;
+    fn side_hooked_target_pose(
+        lp: &crate::game::Turn<Self::TurnSide>,
+        game: &Self::Game<'_>,
+        id: u32,
+    ) -> Option<(Vec3, f64)>;
+    fn side_command_hook_rotation(
+        lp: &crate::game::Turn<Self::TurnSide>,
+        game: &Self::Game<'_>,
+        id: u32,
+    ) -> Option<[f32; 2]>;
+    fn side_fishing_hook_on_ground(
+        lp: &crate::game::Turn<Self::TurnSide>,
+        game: &Self::Game<'_>,
+        id: u32,
+    ) -> Option<bool>;
 
     fn side_emit_consume(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         game: &mut Self::Game<'_>,
         consumable: &ItemConsumable,
         stack: &ItemStack,
         count: i32,
     );
     fn side_move_bobber_response(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         game: &mut Self::Game<'_>,
         id: u32,
         position: Vec3,
@@ -115,14 +172,47 @@ pub trait SideOps: Sized {
         moved: Vec3,
         velocity: &mut Vec3,
     );
-    fn side_consume_held_slot(game: &mut Self::Game<'_>, amount: u32);
-    fn side_on_start_using_item(game: &mut Self::Game<'_>, stack: &ItemStack);
-    fn side_apply_use_cooldown(game: &mut Self::Game<'_>, stack: &ItemStack);
-    fn side_item_pick(game: &Self::Game<'_>) -> Option<Hit>;
-    fn side_bucket_liquid_user_entity_id(game: &Self::Game<'_>) -> Option<u32>;
-    fn side_in_rain(game: &mut Self::Game<'_>, at: Vec3, top: f64) -> bool;
-    fn side_projectile_player_uuid(game: &mut Self::Game<'_>) -> Option<u128>;
-    fn side_acting_player_ref(game: &Self::Game<'_>) -> Option<mod_api::PlayerRef>;
-    fn side_destroy_progress_player_ref(game: &Self::Game<'_>) -> Option<mod_api::PlayerRef>;
-    fn side_current_level_ref(game: &Self::Game<'_>) -> Option<mod_api::LevelRef>;
+    fn side_consume_held_slot(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        game: &mut Self::Game<'_>,
+        amount: u32,
+    );
+    fn side_on_start_using_item(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        game: &mut Self::Game<'_>,
+        stack: &ItemStack,
+    );
+    fn side_apply_use_cooldown(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        game: &mut Self::Game<'_>,
+        stack: &ItemStack,
+    );
+    fn side_item_pick(lp: &crate::game::Turn<Self::TurnSide>, game: &Self::Game<'_>)
+    -> Option<Hit>;
+    fn side_bucket_liquid_user_entity_id(
+        lp: &crate::game::Turn<Self::TurnSide>,
+        game: &Self::Game<'_>,
+    ) -> Option<u32>;
+    fn side_in_rain(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        game: &mut Self::Game<'_>,
+        at: Vec3,
+        top: f64,
+    ) -> bool;
+    fn side_projectile_player_uuid(
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        game: &mut Self::Game<'_>,
+    ) -> Option<u128>;
+    fn side_acting_player_ref(
+        lp: &crate::game::Turn<Self::TurnSide>,
+        game: &Self::Game<'_>,
+    ) -> Option<mod_api::PlayerRef>;
+    fn side_destroy_progress_player_ref(
+        lp: &crate::game::Turn<Self::TurnSide>,
+        game: &Self::Game<'_>,
+    ) -> Option<mod_api::PlayerRef>;
+    fn side_current_level_ref(
+        lp: &crate::game::Turn<Self::TurnSide>,
+        game: &Self::Game<'_>,
+    ) -> Option<mod_api::LevelRef>;
 }

@@ -5,6 +5,7 @@ use super::{Projectile, ProjectileKind, ProjectileWorld};
 use crate::entity_nbt::fireball_from_nbt;
 use crate::mobs::Who;
 use crate::save::{doubles, floats};
+use crate::store::entity_store::SyncBits;
 use sunrise_core::{
     geometry::{Aabb, Vec3},
     nbt::Tag,
@@ -33,37 +34,59 @@ fn rotation_shot_consumes_six_doubles_in_axis_order_and_inherits_motion() {
     // Vanilla Projectile.shoot: normalize [0,0,1], add x/y/z triangles
     // scaled by .0172275, multiply by 1.5, then add known movement.
     for grounded in [false, true] {
-        let mut shot = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None)
-            .with_entity_random(LegacyRandom::new(1234));
-        shot.shoot_from_rotation(0.0, 0.0, 0.0, 1.5, 1.0, Vec3::new(0.2, 0.3, -0.4), grounded);
+        let mut shot = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+        let mut vel = Vec3::ZERO;
+        let mut random = LegacyRandom::new(1234);
+        shot.shoot_from_rotation(
+            &mut vel,
+            &mut random,
+            0.0,
+            0.0,
+            0.0,
+            1.5,
+            1.0,
+            Vec3::new(0.2, 0.3, -0.4),
+            grounded,
+        );
         let expected_y = if grounded {
             0.0103198363925326
         } else {
             0.3103198363925326
         };
         for (actual, expected) in [
-            (shot.core.velocity.x, 0.19212421880232217),
-            (shot.core.velocity.y, expected_y),
-            (shot.core.velocity.z, 1.1034130508130342),
+            (vel.x, 0.19212421880232217),
+            (vel.y, expected_y),
+            (vel.z, 1.1034130508130342),
         ] {
             assert!((actual - expected).abs() < 1e-14, "{actual} != {expected}");
         }
-        assert_eq!(shot.entity_random().next_double(), 0.34690742873967684);
-        assert!(shot.needs_sync);
+        assert_eq!(random.next_double(), 0.34690742873967684);
+        assert!(shot.sync_delta().contains(SyncBits::NEEDS));
     }
 }
 
 #[test]
 fn rotation_shot_applies_vanilla_near_zero_normalization_without_skipping_draws() {
-    let mut shot = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None)
-        .with_entity_random(LegacyRandom::new(1234));
+    let mut shot = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+    let mut vel = Vec3::ZERO;
+    let mut random = LegacyRandom::new(1234);
     // At pitch 90 with a -90 vertical offset all three direction components
     // are below Vec3.normalize's widened 1.0E-5F threshold. Spread is zero,
     // but Projectile.getMovementToShoot still takes all six double draws.
-    shot.shoot_from_rotation(90.0, 0.0, -90.0, 1.5, 0.0, Vec3::new(0.2, 0.3, -0.4), false);
-    assert_eq!(shot.core.velocity, Vec3::new(0.2, 0.3, -0.4));
-    assert_eq!(shot.entity_random().next_double(), 0.34690742873967684);
-    assert!(shot.needs_sync);
+    shot.shoot_from_rotation(
+        &mut vel,
+        &mut random,
+        90.0,
+        0.0,
+        -90.0,
+        1.5,
+        0.0,
+        Vec3::new(0.2, 0.3, -0.4),
+        false,
+    );
+    assert_eq!(vel, Vec3::new(0.2, 0.3, -0.4));
+    assert_eq!(random.next_double(), 0.34690742873967684);
+    assert!(shot.sync_delta().contains(SyncBits::NEEDS));
 }
 
 /// `AbstractWindCharge.tick` runs `AbstractHurtingProjectile.tick`, which
@@ -75,10 +98,12 @@ fn rotation_shot_applies_vanilla_near_zero_normalization_without_skipping_draws(
 fn a_wind_charge_turns_a_fifth_of_the_way_to_its_motion_each_tick() {
     for kind in [ProjectileKind::WindCharge, ProjectileKind::BreezeWindCharge] {
         let mut p = Projectile::new(kind.clone(), Vec3::new(0.5, 100.0, 0.5), None);
-        p.core.velocity = Vec3::new(0.6, 0.0, 0.0);
+        let mut pos = Vec3::new(0.5, 100.0, 0.5);
+        let mut vel = Vec3::new(0.6, 0.0, 0.0);
+        let mut random = LegacyRandom::new(1);
         let mut seen = Vec::new();
         for _ in 0..3 {
-            p.tick(&Air);
+            p.tick(&Air, &mut pos, &mut vel, &mut random);
             seen.push([p.yaw, p.pitch]);
         }
         assert_eq!(
@@ -91,7 +116,7 @@ fn a_wind_charge_turns_a_fifth_of_the_way_to_its_motion_each_tick() {
             "{kind:?}"
         );
         // The charge's motion is untouched by the turn (inertia 1.0, no power).
-        assert_eq!(p.core.velocity, Vec3::new(0.6, 0.0, 0.0), "{kind:?}");
+        assert_eq!(vel, Vec3::new(0.6, 0.0, 0.0), "{kind:?}");
     }
 }
 
@@ -105,8 +130,11 @@ fn a_still_wind_charge_keeps_its_rotation() {
         let mut p = Projectile::new(kind.clone(), Vec3::new(0.5, 100.0, 0.5), None);
         p.yaw = -170.5;
         p.pitch = -90.0;
+        let mut pos = Vec3::new(0.5, 100.0, 0.5);
+        let mut vel = Vec3::ZERO;
+        let mut random = LegacyRandom::new(1);
         for _ in 0..3 {
-            p.tick(&Air);
+            p.tick(&Air, &mut pos, &mut vel, &mut random);
         }
         assert_eq!([p.yaw, p.pitch], [-170.5, -90.0], "{kind:?}");
     }
@@ -140,9 +168,12 @@ fn a_restored_wind_charge_with_a_huge_rotation_turns_back_into_range() {
         // Entity.load runs setYRot, setXRot, then setRot(yRot % 360, xRot % 360):
         // 1.0e30 % 360 == 120.0 and clamp(f32::MAX % 360, -90, 90) == 0.0 (26.3 witness).
         assert_eq!([p.yaw, p.pitch], [120.0, 0.0], "{id}");
+        let mut pos = Vec3::new(0.5, 100.0, 0.5);
+        let mut vel = Vec3::new(0.6, 0.0, 0.0);
+        let mut random = LegacyRandom::new(1);
         let mut seen = Vec::new();
         for _ in 0..3 {
-            p.tick(&Air);
+            p.tick(&Air, &mut pos, &mut vel, &mut random);
             seen.push([p.yaw, p.pitch]);
         }
         assert_eq!(
@@ -157,7 +188,9 @@ fn a_restored_wind_charge_with_a_huge_rotation_turns_back_into_range() {
         // Direct huge yaw via Entity.setYRot also stays finite and turns cleanly via shift_by_turns.
         let mut huge = fireball_from_nbt(&tag, None).unwrap();
         huge.set_yaw(1.0e30);
-        huge.tick(&Air);
+        let mut huge_pos = Vec3::new(0.5, 100.0, 0.5);
+        let mut huge_vel = Vec3::new(0.6, 0.0, 0.0);
+        huge.tick(&Air, &mut huge_pos, &mut huge_vel, &mut random);
         assert_eq!([huge.yaw, huge.pitch], [114.0_f32, -1.525_878_9e-6], "{id}");
     }
 }
@@ -173,9 +206,12 @@ fn a_restored_wind_charge_with_an_infinite_rotation_turns_as_from_zero() {
         ("Rotation", floats(&[f32::INFINITY, f32::NEG_INFINITY])),
     ]);
     let mut p = fireball_from_nbt(&tag, None).unwrap();
+    let mut pos = Vec3::new(0.5, 100.0, 0.5);
+    let mut vel = Vec3::new(0.6, 0.0, 0.0);
+    let mut random = LegacyRandom::new(1);
     let mut seen = Vec::new();
     for _ in 0..3 {
-        p.tick(&Air);
+        p.tick(&Air, &mut pos, &mut vel, &mut random);
         seen.push([p.yaw, p.pitch]);
     }
     assert_eq!(
@@ -240,8 +276,7 @@ fn a_shot_faces_its_motion_with_the_folded_float_degree_constant() {
         ),
     ] {
         let mut p = Projectile::new(kind.clone(), Vec3::ZERO, None);
-        p.core.velocity = Vec3::new(motion[0], motion[1], motion[2]);
-        p.update_rotation();
+        p.update_rotation(Vec3::new(motion[0], motion[1], motion[2]));
         assert_eq!([p.yaw, p.pitch], rotation, "{kind:?}");
         assert_eq!([p.previous_yaw, p.previous_pitch], rotation, "{kind:?}");
     }
@@ -255,14 +290,16 @@ fn a_shot_faces_its_motion_with_the_folded_float_degree_constant() {
 #[test]
 fn shoot_sets_the_vanilla_rotation_of_its_motion() {
     let mut p = Projectile::new(ProjectileKind::Egg, Vec3::ZERO, None);
+    let mut vel = Vec3::ZERO;
     p.shoot(
+        &mut vel,
         &mut LegacyRandom::new(1),
         [1.0921503583127599, 0.07908806208644255, 0.05642147364871476],
         1.1,
         0.0,
     );
     assert_eq!(
-        p.core.velocity,
+        vel,
         Vec3::new(
             1.0956736529323259,
             0.07934320144660496,
@@ -291,12 +328,11 @@ fn a_turn_towards_a_non_finite_angle_keeps_the_rotation() {
         Vec3::new(0.0, 1e200, 0.0),
     ] {
         let mut p = Projectile::new(ProjectileKind::WindCharge, Vec3::new(0.5, 100.0, 0.5), None);
-        p.core.velocity = v;
         p.yaw = 30.0;
         p.pitch = -10.0;
         p.previous_yaw = 25.0;
         p.previous_pitch = -5.0;
-        p.rotate_towards_movement(0.2);
+        p.rotate_towards_movement(v, 0.2);
         assert_eq!(
             [p.yaw, p.pitch, p.previous_yaw, p.previous_pitch],
             [30.0, -10.0, 25.0, -5.0],

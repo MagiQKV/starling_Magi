@@ -462,6 +462,29 @@ impl References<'_> {
                         );
                     }
                 }
+                // A select's arms are single or weighted, each checked as a variant is.
+                VariantSet::Select(select) => {
+                    let arms = select
+                        .cases
+                        .iter()
+                        .enumerate()
+                        .map(|(index, case)| {
+                            (format!("{field}.select.cases[{index}].apply"), &case.apply)
+                        })
+                        .chain([(format!("{field}.select.fallback"), &*select.fallback)]);
+                    for (arm, set) in arms {
+                        let mut index = 0;
+                        set.each_variant(&mut |variant| {
+                            self.missing(
+                                name,
+                                &format!("{arm}[{index}].model"),
+                                &variant.model,
+                                Asset::Model,
+                            );
+                            index += 1;
+                        });
+                    }
+                }
             }
         }
         Ok(())

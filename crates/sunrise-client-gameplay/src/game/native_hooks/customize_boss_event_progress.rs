@@ -5,12 +5,13 @@ impl crate::game::ClientGame<'_> {
     /// which a mod may change; `cancel` skips drawing it.
     pub(in crate::game) fn native_customize_boss_event_progress(
         &self,
+        lp: &crate::game::ClientTurn,
         bar: &mod_api::ClientBossBar,
         x: &mut i32,
         y: &mut i32,
         increment: &mut i32,
         cancel: &mut bool,
     ) {
-        self.fire_customize_boss_event_progress(bar, x, y, increment, cancel);
+        self.fire_customize_boss_event_progress(lp, bar, x, y, increment, cancel);
     }
 }

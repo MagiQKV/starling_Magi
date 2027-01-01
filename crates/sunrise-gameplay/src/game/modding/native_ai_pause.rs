@@ -11,21 +11,21 @@
 //! Server authority: each case the pause cannot apply to is told apart here,
 //! where the side, the epoch and the held-out list are known.
 use super::commands::Target;
+use super::native_mob_refs::{mob_row, mob_row_mut};
 use mod_api::{EntityRef, MobAiPauseRefusal, MobRef};
 
 impl crate::game::ServerGame<'_> {
     /// Whether a mod paused the mob's AI step. None for a stale or held-out
     /// handle, anything but a mob, the dragon, or on a client.
-    pub(in crate::game) fn mob_ai_paused(&self, mob: MobRef) -> Option<bool> {
-        let Target::Mob(id) = self.native_entity_target(mob.entity())? else {
+    pub(in crate::game) fn mob_ai_paused(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        mob: MobRef,
+    ) -> Option<bool> {
+        let Target::Mob(id) = self.native_entity_target(lp, mob.entity())? else {
             return None;
         };
-        let m = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == id && !m.removed)?;
+        let (m, _) = mob_row(lp, id).filter(|(_, base)| !base.is_removed())?;
         Some(m.ai.ai_paused)
     }
 
@@ -33,16 +33,13 @@ impl crate::game::ServerGame<'_> {
     /// Refused, with nothing changed, as `MobAiPauseRefusal` names.
     pub(in crate::game) fn mob_set_ai_paused(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         mob: MobRef,
         paused: bool,
     ) -> Result<(), MobAiPauseRefusal> {
-        let id = self.ai_pause_target(mob.entity())?;
-        let m = self
-            .common
-            .entities
-            .mobs
-            .iter_mut()
-            .find(|m| m.core.id == id && !m.removed)
+        let id = self.ai_pause_target(lp, mob.entity())?;
+        let (m, _) = mob_row_mut(lp, id)
+            .filter(|(_, base)| !base.is_removed())
             .ok_or(MobAiPauseRefusal::Stale)?;
         m.ai.ai_paused = paused;
         if paused {
@@ -57,21 +54,25 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// The mob a pause names, or which of the named refusals it is.
-    fn ai_pause_target(&self, entity: EntityRef) -> Result<u32, MobAiPauseRefusal> {
+    fn ai_pause_target(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        entity: EntityRef,
+    ) -> Result<u32, MobAiPauseRefusal> {
         if !self.common.is_logical_server() {
             return Err(MobAiPauseRefusal::Client);
         }
         if self.common.native_lifecycle.epoch() != Some(entity.epoch()) {
             return Err(MobAiPauseRefusal::Stale);
         }
-        if self.server.held_out.contains(&entity.id()) {
+        if self.server.held_out.contains(&entity.id().get()) {
             return Err(MobAiPauseRefusal::HeldOut);
         }
-        match self.native_entity_target(entity) {
+        match self.native_entity_target(lp, entity) {
             Some(Target::Mob(id)) => Ok(id),
             Some(Target::Dragon(_) | Target::DragonPart(_)) => Err(MobAiPauseRefusal::NoAiStep),
             Some(_) => Err(MobAiPauseRefusal::NotAMob),
-            None if self.level_dragon_part(entity.id()).is_some() => {
+            None if self.level_dragon_part(lp, entity.id().get()).is_some() => {
                 Err(MobAiPauseRefusal::NoAiStep)
             }
             None => Err(MobAiPauseRefusal::Stale),

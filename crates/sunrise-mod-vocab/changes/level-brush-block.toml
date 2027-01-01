@@ -1,0 +1,2 @@
+ids = ["handle:LevelRef::brush_block"]
+why = "Adds `LevelRef::brush_block(pos, face, player, tool)` for mod-driven brushing (`BrushableBlockEntity.brush`): advances a brushable block's dusted state across vanilla's cooldown and thresholds, completes on the tenth counted stroke by dropping the rolled item and turning the block into its target block, and returns `true` only on completion. Accepts a living same-level `PlayerRef` (or `None` for a playerless brush) and a detached `tool` stack (`#[read_stack]`), and refuses while a `Host` transaction is open in the level."

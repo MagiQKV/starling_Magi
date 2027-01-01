@@ -19,10 +19,15 @@ impl crate::game::ServerGame<'_> {
     /// A proxy's `player-*` request; the reply is one JSON line, `{"ok": true, ...}` or
     /// `{"error": "..."}`. Each request writes one line to the log with what became of it
     /// (`arrivals::request_log`): a hand-over that failed leaves a trace.
-    pub(super) fn player_request(&mut self, verb: &str, args: &str) -> Value {
+    pub(super) fn player_request(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        verb: &str,
+        args: &str,
+    ) -> arrivals::Reply {
         // The name is read before the request runs: a release or a drop takes the player away.
         let name = args
-            .split_whitespace()
+            .split_whitespace() // java-string: dedicated console input
             .next()
             .and_then(arrivals::parse_uuid)
             .and_then(|uuid| {
@@ -35,7 +40,7 @@ impl crate::game::ServerGame<'_> {
                     .find(|g| g.uuid == uuid)
                     .map(|g| g.name.clone())
             });
-        let reply = self.run_player_request(verb, args);
+        let reply = self.run_player_request(lp, verb, args);
         let (level, line) = arrivals::request_log(verb, name.as_deref(), args, &reply);
         super::log(level, &line);
         reply
@@ -126,14 +131,23 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    fn run_player_request(&mut self, verb: &str, args: &str) -> Value {
+    fn run_player_request(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        verb: &str,
+        args: &str,
+    ) -> arrivals::Reply {
         let Some(host) = self.server.lan.as_ref() else {
-            return json!({ "error": "the server is not open to players" });
+            return json!({ "error": "the server is not open to players" }).into();
         };
         if host.hub.transfers.is_none() {
-            return json!({ "error": arrivals::OFF });
+            return json!({ "error": arrivals::OFF }).into();
         }
-        match verb {
+        if self.server.players.in_player_action() {
+            return json!({ "error": "busy" }).into();
+        }
+        let reply: Value = match verb {
+            "player-export" => return self.player_export(lp, args),
             "player-expect" => match self.server.lan.as_mut() {
                 Some(host) => arrivals::expect_request(&mut host.hub, args, Instant::now()),
                 None => json!({ "error": "the server is not open to players" }),
@@ -142,76 +156,90 @@ impl crate::game::ServerGame<'_> {
                 Some(host) => arrivals::drop_request(&mut host.hub, args),
                 None => json!({ "error": "the server is not open to players" }),
             },
-            "player-export" => self.player_export(args),
-            "player-import" => self.player_import(args),
-            "player-confirm" => self.player_confirm(args),
+            "player-import" => self.player_import(lp, args),
+            "player-confirm" => self.player_confirm(lp, args),
             "player-release" => match self.server.lan.as_mut() {
-                Some(host) => arrivals::release_request(&mut host.hub, args),
+                Some(host) => {
+                    arrivals::release_request(&mut host.hub, args, &mut self.server.players)
+                }
                 None => json!({ "error": "the server is not open to players" }),
             },
             other => json!({ "error": format!("unknown request {other:?}") }),
-        }
+        };
+        reply.into()
     }
 
     /// `player-export <uuid> [freeze]`: closes the player's menus as vanilla does when a menu closes
     /// (the cursor stack and the crafting grids go back into the inventory), then answers with the
     /// player's record (`arrivals::export_record`). With `freeze`, a hand-over starts: the player's
     /// own inputs stop being acted on until it ends, and a later export answers with the same record.
-    fn player_export(&mut self, args: &str) -> Value {
-        let mut parts = args.split_whitespace();
+    fn player_export(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        args: &str,
+    ) -> arrivals::Reply {
+        let mut parts = args.split_whitespace(); // java-string: dedicated console input
         let Some(uuid) = parts.next().and_then(arrivals::parse_uuid) else {
-            return json!({ "error": "player-export needs the player's unique id" });
+            return json!({ "error": "player-export needs the player's unique id" }).into();
         };
         let freeze = match parts.next() {
             None => false,
             Some("freeze") => true,
-            Some(_) => return json!({ "error": "the only option of player-export is freeze" }),
+            Some(_) => {
+                return json!({ "error": "the only option of player-export is freeze" }).into();
+            }
         };
         if parts.next().is_some() {
-            return json!({ "error": "player-export takes a unique id and at most freeze" });
+            return json!({ "error": "player-export takes a unique id and at most freeze" }).into();
         }
-        self.export_from(uuid, freeze)
+        self.export_from(lp, uuid, freeze)
     }
 
     /// `player-import <uuid> <json>`: applies a record to the held player (`lan/import.rs`), with
     /// its advancements and statistics, which need the game's tree and counters, and the mods'
     /// attachments. Unless the request says `"place": false`, it then places the player as
     /// `player-confirm` does, its file written first.
-    fn player_import(&mut self, args: &str) -> Value {
+    fn player_import(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        args: &str,
+    ) -> Value {
+        // java-string: dedicated console input
         let Some((id, request)) = args.trim().split_once(char::is_whitespace) else {
             return json!({ "error": "player-import needs a unique id and a request" });
         };
         let Some(uuid) = arrivals::parse_uuid(id) else {
             return json!({ "error": "player-import needs the player's unique id" });
         };
+        // java-string: dedicated console input
         let request: Value = match serde_json::from_str(request.trim()) {
             Ok(v) => v,
             Err(e) => return json!({ "error": format!("the request is not JSON: {e}") }),
         };
-        // The held player's level, which a recentring import asks readiness against: the level in
-        // place, or the parked one it is held in (the server swaps the levels between ticks).
+        // Readiness runs against the held player's level, either the turn's or its parked home.
         let Some(hub) = self.server.lan.as_ref().map(|host| &host.hub) else {
             return json!({ "error": "the server is not open to players" });
         };
+        let turn_dimension = lp.common.lv.dim().id();
         let dimension = (hub.guests.iter())
             .find(|g| g.uuid == uuid && g.held && !g.placed)
-            .map_or_else(|| hub.config.dimension.clone(), |g| g.dimension.clone());
-        let parked = (dimension != hub.config.dimension)
-            .then(|| self.server.levels.0.parked.get(&Dim::from_id(&dimension)))
+            .map_or_else(|| turn_dimension.to_owned(), |g| g.dimension.clone());
+        let parked = (dimension != turn_dimension)
+            .then(|| self.server.levels.0.home(Dim::try_from_id(&dimension)?))
             .flatten();
         let ticking = parked.map_or_else(
-            || self.server.chunk_ticking.tickets.levels(),
+            || lp.lv.chunk_ticking.tickets.levels(),
             |p| p.ticket_levels(),
         );
         let world: &sunrise_level::world::World = match parked {
-            Some(p) => &p.world,
-            None => &self.common.world,
+            Some(p) => &p.common.world,
+            None => &lp.common.lv.world,
         };
         let streaming: &sunrise_level::chunk_streamer::ChunkState = match parked {
-            Some(p) => &p.streaming,
-            None => &self.server.streaming,
+            Some(p) => &p.server.streaming,
+            None => &lp.lv.streaming,
         };
-        let in_place = parked.is_some() || dimension == hub.config.dimension;
+        let in_place = parked.is_some() || dimension == turn_dimension;
         let Some(host) = self.server.lan.as_mut() else {
             return json!({ "error": "the server is not open to players" });
         };
@@ -243,14 +271,19 @@ impl crate::game::ServerGame<'_> {
             uuid,
             &request,
             level,
+            &mut crate::game::server_side::players::ServerPlayers::new(
+                &mut self.server.players,
+                &mut lp.common.pl,
+                &mut lp.pl,
+            ),
         );
         match result {
             Ok(done) => {
-                self.take_arrival_records(uuid, &done);
-                self.sync_replaced_book_settings(uuid);
+                self.take_arrival_records(lp, uuid, &done);
+                self.sync_replaced_book_settings(lp, uuid);
                 let handover = arrivals::handover_text(done.handover);
                 let placed = if done.place {
-                    self.place_arrival(uuid, done.handover)
+                    self.place_arrival(lp, uuid, done.handover)
                 } else {
                     Ok(false)
                 };
@@ -272,32 +305,54 @@ impl crate::game::ServerGame<'_> {
 
     /// What an import brought that the game keeps itself: the advancements (`PlayerAdvancements
     /// .applyFrom` drops those this server lacks) and the statistics.
-    fn take_arrival_records(&mut self, uuid: u128, done: &sunrise_sim::lan::import::Imported) {
+    fn take_arrival_records(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        uuid: u128,
+        done: &sunrise_sim::lan::import::Imported,
+    ) {
+        use sunrise_sim::lan::PlayerProgress as _;
         let tree = self.advancement_tree();
-        let host = self.server.lan.as_mut().expect("server host is present");
-        let Some(index) = host.hub.guests.iter().position(|g| g.uuid == uuid) else {
+        let host = self.server.lan.as_ref().expect("server host is present");
+        let Some(key) = host
+            .hub
+            .guests
+            .iter()
+            .find(|g| g.uuid == uuid)
+            .map(|g| g.player)
+        else {
             return;
         };
-        host.hub.guests.update(index, |g| {
-            if let Some(saved) = &done.advancements {
-                let mut progress = sunrise_sim::advancements::Progress::from_json(saved);
-                progress
-                    .criteria
-                    .retain(|id, _| tree.by_id.contains_key(id));
-                g.advancements = progress;
-                g.advancements_loaded = true;
-            }
-            if let Some(stats) = &done.stats {
-                let play = host.play.entry(g.conn).or_default();
-                play.stats = crate::game::stats::Stats::from_json(stats);
-                play.stats.mark_all_dirty();
-            }
-        });
+        let mut players = crate::game::server_side::players::ServerPlayers::new(
+            &mut self.server.players,
+            &mut lp.common.pl,
+            &mut lp.pl,
+        );
+        if let Some(saved) = &done.advancements
+            && let Some(parts) = players.progress_parts(key)
+        {
+            let mut progress = sunrise_sim::advancements::Progress::from_json(saved);
+            progress
+                .criteria
+                .retain(|id, _| tree.by_id.contains_key(id));
+            *parts.advancements = progress;
+            parts.data.disk_loaded = true;
+        }
+        if let Some(stats) = &done.stats
+            && let Some(play) = self.server.players.get_mut(key)
+        {
+            play.common.stats = crate::game::stats::Stats::from_json(stats);
+            play.common.stats.mark_all_dirty();
+        }
     }
 
     /// `player-confirm <uuid> <hand-over>`: places a held player whose record of that hand-over was
     /// imported without placing it.
-    fn player_confirm(&mut self, args: &str) -> Value {
+    fn player_confirm(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        args: &str,
+    ) -> Value {
         let Some(host) = self.server.lan.as_ref() else {
             return json!({ "error": "the server is not open to players" });
         };
@@ -312,7 +367,7 @@ impl crate::game::ServerGame<'_> {
                     "retried": true,
                 })
             }
-            Ok((uuid, id)) => match self.place_arrival(uuid, id) {
+            Ok((uuid, id)) => match self.place_arrival(lp, uuid, id) {
                 Ok(_) => {
                     let announced = self
                         .server
@@ -337,7 +392,12 @@ impl crate::game::ServerGame<'_> {
     /// `ok`, so a proxy that sends `player-release moved` to the source after it knows a copy of
     /// the player is on disk here. When the file cannot be written the player stays held and
     /// imported: the proxy can confirm again or drop it.
-    fn place_arrival(&mut self, uuid: u128, id: u128) -> Result<bool, String> {
+    fn place_arrival(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        uuid: u128,
+        id: u128,
+    ) -> Result<bool, String> {
         self.server
             .lan
             .as_ref()
@@ -346,78 +406,132 @@ impl crate::game::ServerGame<'_> {
             .imported_arrival(uuid, id)?;
         // An autosave of this player still in flight must not land after this write.
         // Its completion fires save hooks, so the Host must still see the server.
-        let _ = self.finish_player_autosaves(true);
-        let encode_context = self.attachment_codec_context();
-        let host = self.server.lan.as_mut().expect("server host is present");
-        let i = host.hub.imported_arrival(uuid, id)?;
-        let g = host.hub.guests.take_for_save(i);
-        let written = sunrise_sim::lan::playerdata::save_now_with_context(
-            &g,
-            &self.server.world_root,
-            self.common.res.items(),
-            encode_context.as_ref(),
-        )
-        .and_then(|()| {
-            self.write_arrival_records(
-                self.server.lan.as_ref().expect("server host is present"),
+        let _ = self.finish_player_autosaves(lp, true);
+        let encode_context = self.attachment_codec_context(lp);
+        let root = self.path_io_root()?;
+        root.with_dir(|world_dir| {
+            let host = self.server.lan.as_mut().expect("server host is present");
+            let i = host.hub.imported_arrival(uuid, id)?;
+            let g = host.hub.guests.take_for_save(i, &mut self.server.players);
+            let (record, attachments) = self
+                .server
+                .players
+                .record_and_attachments(g.player)
+                .expect("an arriving guest's record is at rest");
+            let written = sunrise_sim::lan::playerdata::save_now_checked_with_context(
+                &root,
                 &g,
+                record.view(),
+                record.body_view(),
+                record.progress_view(attachments),
+                record.mode_view(),
+                self.common.res.items(),
+                encode_context.as_ref(),
             )
-        });
-        let name = g.name.clone();
-        let host = self.server.lan.as_mut().expect("server host is present");
-        host.hub.guests.insert(i, g);
-        written?;
-        let announced = host.hub.confirm_arrival(uuid, id)?;
-        let directory = sunrise_sim::lan::playerdata::directory(&self.server.world_root);
-        self.native_player_save_to_file(uuid, &name, &directory);
-        self.arrival_placed(uuid, &name, announced);
-        Ok(true)
+            .and_then(|()| {
+                self.write_arrival_records(
+                    self.server.lan.as_ref().expect("server host is present"),
+                    &g,
+                )
+            });
+            let name = g.name.clone();
+            let host = self.server.lan.as_mut().expect("server host is present");
+            host.hub.guests.insert(i, g, &mut self.server.players);
+            written?;
+            let announced = host.hub.confirm_arrival(
+                uuid,
+                id,
+                &mut crate::game::server_side::players::ServerPlayers::new(
+                    &mut self.server.players,
+                    &mut lp.common.pl,
+                    &mut lp.pl,
+                ),
+            )?;
+            let directory = sunrise_sim::lan::playerdata::directory(world_dir);
+            self.native_player_save_to_file(lp, uuid, &name, &directory);
+            self.arrival_placed(lp, uuid, &name, announced);
+            Ok(true)
+        })
+        .map_err(|e| e.to_string())?
     }
 
     /// What the game does once a held player is placed: the log's lines, and the mods' "logged
     /// in" (`native_player_logged_in`), which a held login did not send, so a placed arrival
     /// is heard of as any login and its leaving later is not the mods' first word of it.
-    fn arrival_placed(&mut self, uuid: u128, name: &str, announced: bool) {
+    fn arrival_placed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        uuid: u128,
+        name: &str,
+        announced: bool,
+    ) {
         super::log("INFO", &arrivals::placed_line(name));
         if announced {
             super::log("INFO", &format!("System chat: {name} joined the game"));
         }
-        self.announce_login(uuid, name);
+        self.announce_login(lp, uuid, name);
     }
 
-    fn export_from(&mut self, uuid: u128, freeze: bool) -> Value {
+    fn export_from(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        uuid: u128,
+        freeze: bool,
+    ) -> arrivals::Reply {
         let host = self.server.lan.as_ref().expect("server host is present");
-        let i = match arrivals::check_exportable(&host.hub, uuid) {
+        let players = crate::game::server_side::players::ServerPlayersRef::new(
+            &self.server.players,
+            &lp.common.pl,
+            &lp.pl,
+        );
+        let i = match arrivals::check_exportable(&host.hub, uuid, &players, |g| {
+            use sunrise_sim::lan::PlayerBodies as _;
+            let riding = if g.dimension == lp.common.lv.dim().id() {
+                lp.common.lv.store.riding()
+            } else if let Some(parked) = self.server.levels.0.home_of(&g.dimension) {
+                parked.common.store.riding()
+            } else {
+                return false;
+            };
+            players.current_player_body(g.player).is_some_and(|body| {
+                riding.is_passenger(sunrise_sim::store::occupant::ServerOccupant::Player(body))
+            })
+        }) {
             Ok(i) => i,
-            Err(why) => return json!({ "error": why }),
+            Err(why) => return json!({ "error": why }).into(),
         };
         if host.hub.guests[i].is_fake() {
-            return json!({ "error": "fake players cannot be exported" });
+            return json!({ "error": "fake players cannot be exported" }).into();
         }
         if freeze && let Err(why) = arrivals::check_freeze(&host.hub, i, Instant::now()) {
-            return json!({ "error": why });
+            return json!({ "error": why }).into();
         }
         // A repeat while the hand-over lasts: the same record, and nothing touched.
         if let Some(h) = &host.hub.guests[i].handover {
-            return arrivals::export_reply(&host.hub, i, h.record.clone());
+            return arrivals::Reply::Record(arrivals::export_reply(&host.hub, i, &h.record));
         }
         let conn = host.hub.guests[i].conn;
         let window = host.hub.guests[i].menu.as_ref().map(|m| m.window);
         // The menu closes in the player's own level, as when it leaves (`game/network/lan/mod.rs`'s close of
         // every guest): a chest's lid, a villager's trade and a dropped cursor stack belong there.
-        let back = self.common.dim;
-        let level = Dim::from_id(&host.hub.guests[i].dimension);
-        if let Err(e) = self.enter_level(level) {
-            return json!({ "error": format!("the player's level could not be opened: {e}") });
-        }
-        let hold = self.guest_close_menus_for_save(conn);
-        if let Err(e) = self.enter_level(back) {
-            log::error!("could not reopen {}: {e}", back.id());
-        }
+        let level = Dim::try_from_id(&host.hub.guests[i].dimension)
+            .and_then(|dim| crate::game::server_side::levels::LevelId::loaded(lp, self, dim));
+        let Some(level) = level else {
+            return json!({ "error": "the player's level is not loaded" }).into();
+        };
+        let hold = match self
+            .run_in_level(lp, level, |g, lp| g.guest_close_menus_for_save(lp, conn))
+        {
+            Ok(hold) => hold,
+            Err(e) => {
+                return json!({ "error": format!("the player's level could not be entered: {e:?}") })
+                    .into();
+            }
+        };
         let host = self.server.lan.as_mut().expect("server host is present");
         let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn) else {
-            self.resume_menu_opens(hold);
-            return json!({ "error": "that player is not connected to this server" });
+            self.resume_menu_opens(lp, hold);
+            return json!({ "error": "that player is not connected to this server" }).into();
         };
         // The player may stay (a hand-over that does not finish): its client closes the menu too
         // and shows the inventory as it now is.
@@ -425,32 +539,63 @@ impl crate::game::ServerGame<'_> {
             host.hub
                 .send_to(conn, &C::ContainerClose(play::ContainerClose { container }));
         }
-        host.hub.send_inventory(i);
+        host.hub.send_inventory(
+            i,
+            &mut crate::game::server_side::players::ServerPlayers::new(
+                &mut self.server.players,
+                &mut lp.common.pl,
+                &mut lp.pl,
+            ),
+        );
         let advancements = if self.common.adv.tree.list.is_empty() {
-            Value::Null
+            None
         } else {
-            host.hub.guests[i]
-                .advancements
-                .to_json(&self.common.adv.tree, sunrise_world::DATA_VERSION)
+            use sunrise_sim::lan::PlayerProgress as _;
+            let players = crate::game::server_side::players::ServerPlayersRef::new(
+                &self.server.players,
+                &lp.common.pl,
+                &lp.pl,
+            );
+            let Some(progress) = players.progress_view(host.hub.guests[i].player) else {
+                self.resume_menu_opens(lp, hold);
+                return json!({ "error": "that player has no record on this server" }).into();
+            };
+            Some(
+                progress
+                    .advancements
+                    .to_ordered_json(&self.common.adv.tree, sunrise_world::DATA_VERSION),
+            )
         };
-        let stats = host
-            .play
-            .get(&conn)
-            .map_or(Value::Null, |p| p.stats.to_json());
+        let stats = self
+            .server
+            .players
+            .get(host.hub.guests[i].player)
+            .map_or(Value::Null, |p| p.common.stats.to_json());
         let records = arrivals::Records {
             advancements,
             stats,
         };
-        match arrivals::export_record(&mut host.hub, i, freeze, records) {
+        let exported = arrivals::export_record(
+            &mut host.hub,
+            i,
+            freeze,
+            records,
+            &mut crate::game::server_side::players::ServerPlayers::new(
+                &mut self.server.players,
+                &mut lp.common.pl,
+                &mut lp.pl,
+            ),
+        );
+        match exported {
             Ok(record) => {
-                let reply = arrivals::export_reply(&host.hub, i, record);
+                let reply = arrivals::export_reply(&host.hub, i, &record);
                 // The player leaves with the record: a menu the close asked for never opens.
-                self.discard_menu_opens(hold);
-                reply
+                self.discard_menu_opens(lp, hold);
+                arrivals::Reply::Record(reply)
             }
             Err(e) => {
-                self.resume_menu_opens(hold);
-                json!({ "error": e })
+                self.resume_menu_opens(lp, hold);
+                json!({ "error": e }).into()
             }
         }
     }
@@ -463,6 +608,9 @@ mod tests {
         ServerGame,
         native_entity_refs::tests::with_game_at,
         native_guest_turn_tests::{open_fixture_hub, with_guests},
+        server_side::lan_configuration_tasks::{
+            JoinContinuation, SpawnTicketHold, spawn_level_key,
+        },
     };
     use mod_api::{Flow, Hooks, HostSide, ModEntry, ServerHost};
     use std::sync::{
@@ -482,12 +630,14 @@ mod tests {
         crypto::offline_uuid,
         packets::{Empty, configuration as cfg, handshake, login},
     };
+    use sunrise_sim::lan::PlayerBodies as _;
     use sunrise_sim::lan::{
         Joined, Out, PlayerSender,
         configuration_tasks::{PreparedSpawn, SpawnLevel, SpawnTask},
         guest::Guest,
         playerdata,
     };
+    use sunrise_sim::ticket_levels::SpawnTicketKind;
 
     const NETHER: &str = "minecraft:the_nether";
     const HELD_UUID: u128 = 0x123e4567_e89b_12d3_a456_426614174000;
@@ -542,92 +692,131 @@ mod tests {
         assert_eq!(vanilla.first(), Some(&"center 7 0"));
 
         crate::game::native_guest_turn_tests::with_guests(|game| {
-            // The Nether parked, the Overworld in place.
-            game.enter_level(Dim::Nether).unwrap();
-            game.enter_level(Dim::Overworld).unwrap();
-            assert_eq!(game.dim, Dim::Overworld);
-            let hub = &mut game.server.lan.as_mut().unwrap().hub;
-            assert_eq!(hub.config.dimension, "minecraft:overworld");
-            hub.transfers = Some(arrivals::Transfers::new(arrivals::Settings::default()));
+            game.with_turn(|game, lp| {
+                // The Nether parked, the Overworld in place.
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                hub.transfers = Some(arrivals::Transfers::new(arrivals::Settings::default()));
 
-            // The record: a fixture guest's, in the Nether at chunk (7, 0) (x 120.5 is block 120),
-            // exported under the arriving player's unique id.
-            let source = hub.guests.iter().position(|g| g.uuid == 13).unwrap();
-            hub.guests.update(source, |g| {
-                g.uuid = HELD_UUID;
-                g.position = [120.5, 64.0, 8.5];
-                g.dimension = NETHER.into();
-            });
-            let record = arrivals::export_record(hub, source, true, Default::default()).unwrap();
-            hub.guests.update(source, |g| {
-                g.uuid = 13;
-                g.dimension = "minecraft:overworld".into();
-            });
+                // The record: a fixture guest's, in the Nether at chunk (7, 0) (x 120.5 is block 120),
+                // exported under the arriving player's unique id.
+                let source = hub.guests.iter().position(|g| g.uuid == 13).unwrap();
+                hub.guests.update(source, |g| {
+                    g.uuid = HELD_UUID;
+                    g.dimension = NETHER.into();
+                });
+                game.server
+                    .players
+                    .get_mut(hub.guests[source].player)
+                    .unwrap()
+                    .body_parts()
+                    .body
+                    .set_position([120.5, 64.0, 8.5]);
+                let record = arrivals::export_record(
+                    hub,
+                    source,
+                    true,
+                    Default::default(),
+                    &mut game.server.players,
+                )
+                .unwrap();
+                hub.guests.update(source, |g| {
+                    g.uuid = 13;
+                    g.dimension = "minecraft:overworld".into();
+                });
 
-            // The arrival: expected, then held in the Nether, unplaced, viewing (0, 0) at distance 2
-            // with (0, 0) sent.
-            let args = format!("{HELD_UUID:032x}");
-            assert_eq!(
-                arrivals::expect_request(hub, &args, std::time::Instant::now())["ok"],
-                true
-            );
-            let (tx, rx) = channel();
-            let mut held = Guest::new(
-                Joined {
-                    conn: 20,
-                    uuid: HELD_UUID,
-                    name: "Alex".into(),
-                    properties: Vec::new(),
-                    info: cfg::ClientInformation::new(2),
-                    brand: "vanilla".into(),
-                    sender: PlayerSender::new(tx, Arc::new(AtomicUsize::new(0))),
-                    latency: Arc::new(AtomicI32::new(0)),
-                    address: "127.0.0.1:25565".parse().unwrap(),
-                    expected: true,
-                },
-                20,
-                [8.5, 64.0, 8.5],
-                2,
-            );
-            held.dimension = NETHER.into();
-            held.held = true;
-            held.placed = false;
-            held.center = Some((0, 0));
-            held.tracked_view = Some(((0, 0), 2));
-            held.sent_chunks = [(0, 0)].into_iter().collect();
-            hub.guests.push(held);
+                // The arrival: expected, then held in the Nether, unplaced, viewing (0, 0) at distance 2
+                // with (0, 0) sent.
+                let args = format!("{HELD_UUID:032x}");
+                assert_eq!(
+                    arrivals::expect_request(hub, &args, std::time::Instant::now())["ok"],
+                    true
+                );
+                let (tx, rx) = channel();
+                let held_key = sunrise_sim::lan::PlayerSlab::allocate(
+                    &mut game.server.players,
+                    sunrise_sim::lan::ActorIdentity {
+                        conn: 20,
+                        uuid: HELD_UUID,
+                        entity_id: 20,
+                        fake: false,
+                        name: "Alex".into(),
+                    },
+                )
+                .unwrap();
+                game.server
+                    .players
+                    .get_mut(held_key)
+                    .unwrap()
+                    .body_parts()
+                    .seed([8.5, 64.0, 8.5]);
+                let mut held = Guest::new(
+                    held_key,
+                    Joined {
+                        conn: 20,
+                        uuid: HELD_UUID,
+                        name: "Alex".into(),
+                        properties: Vec::new(),
+                        info: cfg::ClientInformation::new(2),
+                        brand: "vanilla".into(),
+                        sender: PlayerSender::new(tx, Arc::new(AtomicUsize::new(0))),
+                        latency: Arc::new(AtomicI32::new(0)),
+                        address: "127.0.0.1:25565".parse().unwrap(),
+                        expected: true,
+                    },
+                    20,
+                    [8.5, 64.0, 8.5],
+                    2,
+                );
+                held.dimension = NETHER.into();
+                held.held = true;
+                held.placed = false;
+                held.center = Some((0, 0));
+                held.tracked_view = Some(((0, 0), 2));
+                held.sent_chunks = [(0, 0)].into_iter().collect();
+                hub.guests.push(held, &mut game.server.players);
 
-            // In the parked Nether: (2, 0)'s 3×3 lit and resident, and (0, 0); then, between ticks
-            // just before the import, (2, 0) becomes ready against the view at (0, 0).
-            let lit = |world: &mut sunrise_level::world::World, (x, z): (i32, i32)| {
-                let mut chunk = sunrise_level::chunk::Chunk::empty(x, z);
-                chunk.lit = true;
-                world.chunks.insert((x, z), Arc::new(chunk));
-            };
-            let nether = game.server.levels.0.parked_world_mut_of(NETHER).unwrap();
-            lit(nether, (0, 0));
-            for x in 1..=3 {
-                for z in -1..=1 {
-                    if (x, z) != (2, 0) {
-                        lit(nether, (x, z));
+                // In the parked Nether: (2, 0)'s 3×3 lit and resident, and (0, 0); then, between ticks
+                // just before the import, (2, 0) becomes ready against the view at (0, 0).
+                let lit = |world: &mut sunrise_level::world::World, (x, z): (i32, i32)| {
+                    let mut chunk = sunrise_level::chunk::Chunk::empty(x, z);
+                    chunk.lit = true;
+                    world.chunks.insert((x, z), Arc::new(chunk));
+                };
+                let nether = game
+                    .server
+                    .levels
+                    .0
+                    .home_mut_of(NETHER)
+                    .map(|l| &mut l.common.world)
+                    .unwrap();
+                lit(nether, (0, 0));
+                for x in 1..=3 {
+                    for z in -1..=1 {
+                        if (x, z) != (2, 0) {
+                            lit(nether, (x, z));
+                        }
                     }
                 }
-            }
-            nether.chunks.track_send_ready(true);
-            let _ = nether.chunks.take_send_ready();
-            lit(nether, (2, 0));
+                nether.chunks.track_send_ready(true);
+                let _ = nether.chunks.take_send_ready();
+                lit(nether, (2, 0));
 
-            let request = json!({ "record": record, "place": false });
-            let reply = game.run_player_request("player-import", &format!("{args} {request}"));
-            assert_eq!(reply["ok"], true, "{reply}");
-            assert_eq!(reply["recentered"], true, "{reply}");
-            assert_eq!(
-                centres_and_forgets(&rx),
-                vanilla,
-                "the import's centre and forgets are vanilla's move's"
-            );
-            let hub = &game.server.lan.as_ref().unwrap().hub;
-            assert_eq!(hub.config.dimension, "minecraft:overworld");
+                let request = json!({ "record": record, "place": false });
+                let reply = game
+                    .run_player_request(lp, "player-import", &format!("{args} {request}"))
+                    .to_value();
+                assert_eq!(reply["ok"], true, "{reply}");
+                assert_eq!(reply["recentered"], true, "{reply}");
+                assert_eq!(
+                    centres_and_forgets(&rx),
+                    vanilla,
+                    "the import's centre and forgets are vanilla's move's"
+                );
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+            });
         });
     }
 
@@ -640,13 +829,20 @@ mod tests {
         level: SpawnLevel {
             id: "minecraft:overworld",
             generation: 0,
+            instance: sunrise_sim::lan::configuration_tasks::LevelInstance::FIRST,
         },
         position: PREPARED,
         rotation: [40.0, 10.0],
     };
 
-    fn write_saved_player(game: &mut ServerGame<'_>, player: u128) {
-        game.server.world_root = game.server.save.0.root.clone();
+    fn write_saved_player(
+        game: &mut ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        player: u128,
+    ) {
+        game.server
+            .session
+            .install_fixture_root(lp.lv.save.0.root.clone());
         let tag = Tag::compound([
             (
                 "Pos",
@@ -667,24 +863,44 @@ mod tests {
                 ),
             ),
         ]);
-        sunrise_sim::save::write_dat(&playerdata::path(&game.server.world_root, player), tag)
-            .unwrap();
+        game.with_world_dir(|world_dir| {
+            sunrise_sim::save::write_dat(&playerdata::path(world_dir, player), tag)
+        })
+        .unwrap()
+        .unwrap();
     }
 
-    fn join_held_player(game: &mut ServerGame<'_>) {
-        write_saved_player(game, UUID);
+    fn join_held_player(game: &mut ServerGame<'_>, lp: &mut crate::game::server_side::ServerTurn) {
+        write_saved_player(game, lp, UUID);
+        let key = game
+            .server
+            .lan
+            .as_ref()
+            .unwrap()
+            .hub
+            .guest(CONN)
+            .unwrap()
+            .player;
+        assert!(
+            game.server
+                .players
+                .body_view(key)
+                .unwrap()
+                .body
+                .motion()
+                .is_none()
+        );
         game.server
             .lan
             .as_mut()
             .unwrap()
             .hub
             .update_guest(CONN, |guest| {
-                assert!(guest.motion.is_none());
                 guest.placed = false;
                 guest.expected = true;
             })
             .unwrap();
-        game.lan_guest_joined(CONN, &[], PREPARED, Some(PREPARED_SPAWN));
+        game.lan_guest_joined(lp, CONN, PREPARED, Some(PREPARED_SPAWN));
     }
 
     /// Drive a configured join through the packet handler and check that each observed hook
@@ -777,12 +993,13 @@ mod tests {
                 event: &mut mod_api::PlayerCommandsSentEvent<'_>,
             ) -> Option<mod_api::CommandTreeSelection> {
                 assert_eq!(event.player.uuid(), self.player);
+                let body = event.player.body(host).expect("joining player's lent body");
                 let living = host
-                    .living(event.player.entity())
+                    .living(body.entity())
                     .expect("joining player's lent body");
                 assert_eq!(living.max_health(host), Some(30.0));
                 assert_eq!(living.health(host), Some(25.0));
-                assert_eq!(event.player.entity().position(host), Some(PREPARED));
+                assert_eq!(body.entity().position(host), Some(PREPARED));
                 self.stages.lock().unwrap().push(Stage::Commands);
                 None
             }
@@ -824,122 +1041,175 @@ mod tests {
         ]);
         mod_platform::testing::with_mods(mods, || {
             with_game_at(root, |game| {
-                write_saved_player(game, player);
-                game.world.loaded_entities.push((
-                    (0, 0),
-                    vec![
-                        Tag::compound([
-                            ("id", string("minecraft:marker")),
-                            ("UUID", Tag::IntArray(vec![100, 2, 3, 4])),
-                            (
-                                "Pos",
-                                Tag::List(SAVED.map(|v| Tag::Double(v.to_bits())).to_vec()),
-                            ),
-                        ])
-                        .into(),
-                    ],
-                ));
-                open_fixture_hub(game);
-                let lan = &mut game.server.lan.as_mut().unwrap().hub.lan;
-                let mut client = Connection::local(lan.connect_local().unwrap());
-                client.reader.set_read_timeout(Some(WAIT)).unwrap();
-                for packet in [
-                    handshake::Serverbound::Intention(handshake::Intention {
-                        protocol: PROTOCOL_VERSION,
-                        host: "local".into(),
-                        port: 0,
-                        intent: handshake::LOGIN,
-                    })
-                    .encode(),
-                    login::Serverbound::Hello(login::ServerHello {
-                        name: NAME.into(),
-                        uuid: player,
-                    })
-                    .encode(),
-                ] {
-                    client.send(&packet).unwrap();
-                }
-                let (id, body) = client.recv().unwrap();
-                assert!(matches!(
-                    login::Clientbound::decode(id, &body).unwrap(),
-                    login::Clientbound::LoginFinished(_)
-                ));
-                client
-                    .send(&login::Serverbound::LoginAcknowledged(Empty).encode())
-                    .unwrap();
-
-                loop {
-                    let (id, body) = client.recv().unwrap();
-                    match cfg::Clientbound::decode(id, &body).unwrap() {
-                        cfg::Clientbound::SelectKnownPacks(packs) => client
-                            .send(&cfg::Serverbound::SelectKnownPacks(packs).encode())
-                            .unwrap(),
-                        cfg::Clientbound::UpdateTags(_) => {
-                            // Registry sync precedes the configuration request. Supply the
-                            // already-ready spawn; this test does not drive chunk generation.
-                            let deadline = Instant::now() + WAIT;
-                            let request = loop {
-                                if let Some(request) = lan.configuration_requests().next() {
-                                    break request;
-                                }
-                                assert!(Instant::now() < deadline, "no configuration request");
-                                std::thread::yield_now();
-                            };
-                            lan.configuration_tasks.insert(&request);
-                            request
-                                .session
-                                .advance_spawn(SpawnTask::Ready(PREPARED_SPAWN));
-                            lan.configuration_tasks
-                                .register(request.connection, Vec::new());
-                        }
-                        cfg::Clientbound::FinishConfiguration(_) => break,
-                        cfg::Clientbound::Disconnect(d) => panic!("configuration refused: {d:?}"),
-                        _ => {}
-                    }
-                }
-                client
-                    .send(&cfg::Serverbound::FinishConfiguration(Empty).encode())
-                    .unwrap();
-
-                // The hub emits HostEvent::Joined with the configured lease and the
-                // packet tick dispatches it via lan_process_events.
-                let deadline = Instant::now() + WAIT;
-                loop {
-                    game.server.level_pass = Default::default();
-                    game.tick_lan_packets();
-                    if let Some(guest) = game
-                        .server
-                        .lan
-                        .as_ref()
-                        .unwrap()
-                        .hub
-                        .guests
-                        .iter()
-                        .find(|g| g.uuid == player && g.placed)
-                    {
-                        assert_eq!(guest.position, PREPARED);
-                        assert!(guest.motion.is_some(), "body already installed on join");
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "configured join did not place the player"
+                game.with_turn(|game, lp| {
+                    write_saved_player(game, lp, player);
+                    lp.common.lv.world.loaded_entities.push(
+                        sunrise_level::world::LoadedEntityChunk {
+                            key: (0, 0),
+                            read_gen: sunrise_level::world::EntityReadGen::NonDisk,
+                            entities: vec![
+                                Tag::compound([
+                                    ("id", string("minecraft:marker")),
+                                    ("UUID", Tag::IntArray(vec![100, 2, 3, 4])),
+                                    (
+                                        "Pos",
+                                        Tag::List(SAVED.map(|v| Tag::Double(v.to_bits())).to_vec()),
+                                    ),
+                                ])
+                                .into(),
+                            ],
+                        },
                     );
-                    std::thread::yield_now();
-                }
-                assert_eq!(
-                    *stages.lock().unwrap(),
-                    [
-                        Stage::BeforePlacement,
-                        Stage::Entities,
-                        Stage::Construct,
-                        Stage::File,
-                        Stage::DatapackSync,
-                        Stage::Commands,
-                        Stage::ClientInformation,
-                        Stage::Announced,
-                    ]
-                );
+                    open_fixture_hub(game, lp);
+                    let mut client = Connection::local(
+                        game.server
+                            .lan
+                            .as_mut()
+                            .unwrap()
+                            .hub
+                            .lan
+                            .connect_local()
+                            .unwrap(),
+                    );
+                    client.reader.set_read_timeout(Some(WAIT)).unwrap();
+                    for packet in [
+                        handshake::Serverbound::Intention(handshake::Intention {
+                            protocol: PROTOCOL_VERSION,
+                            host: "local".into(),
+                            port: 0,
+                            intent: handshake::LOGIN,
+                        })
+                        .encode(),
+                        login::Serverbound::Hello(login::ServerHello {
+                            name: NAME.into(),
+                            uuid: player,
+                        })
+                        .encode(),
+                    ] {
+                        client.send(&packet).unwrap();
+                    }
+                    let (id, body) = client.recv().unwrap();
+                    assert!(matches!(
+                        login::Clientbound::decode(id, &body).unwrap(),
+                        login::Clientbound::LoginFinished(_)
+                    ));
+                    client
+                        .send(&login::Serverbound::LoginAcknowledged(Empty).encode())
+                        .unwrap();
+
+                    loop {
+                        let (id, body) = client.recv().unwrap();
+                        match cfg::Clientbound::decode(id, &body).unwrap() {
+                            cfg::Clientbound::SelectKnownPacks(packs) => client
+                                .send(&cfg::Serverbound::SelectKnownPacks(packs).encode())
+                                .unwrap(),
+                            cfg::Clientbound::UpdateTags(_) => {
+                                // Registry sync precedes the configuration request. Supply the
+                                // already-ready spawn; this test does not drive chunk generation.
+                                let deadline = Instant::now() + WAIT;
+                                let request = loop {
+                                    let lan = &mut game.server.lan.as_mut().unwrap().hub.lan;
+                                    if let Some(request) = lan.configuration_requests().next() {
+                                        break request;
+                                    }
+                                    assert!(Instant::now() < deadline, "no configuration request");
+                                    std::thread::yield_now();
+                                };
+                                let lan = &mut game.server.lan.as_mut().unwrap().hub.lan;
+                                lan.configuration_tasks.insert(&request);
+                                let mut spawn = PREPARED_SPAWN;
+                                spawn.level.instance =
+                                    sunrise_sim::lan::configuration_tasks::LevelInstance::new(
+                                        lp.common.lv.instance_id(),
+                                    )
+                                    .unwrap();
+                                let conn = game
+                                    .server
+                                    .lan
+                                    .as_ref()
+                                    .unwrap()
+                                    .hub
+                                    .lan
+                                    .configuration_tasks
+                                    .conn_incarnation(request.connection)
+                                    .unwrap();
+                                let key = spawn_level_key(spawn.level).unwrap();
+                                let mut ticket = SpawnTicketHold::on(game, key).unwrap();
+                                ticket
+                                    .hold(game, lp, spawn.chunk(), SpawnTicketKind::Player)
+                                    .unwrap();
+                                game.server.pending_joins.insert(
+                                    conn,
+                                    JoinContinuation {
+                                        conn,
+                                        player,
+                                        level: spawn.level,
+                                        ticket,
+                                    },
+                                );
+                                request.session.advance_spawn(SpawnTask::Ready(spawn));
+                                game.server
+                                    .lan
+                                    .as_mut()
+                                    .unwrap()
+                                    .hub
+                                    .lan
+                                    .configuration_tasks
+                                    .register(request.connection, Vec::new());
+                            }
+                            cfg::Clientbound::FinishConfiguration(_) => break,
+                            cfg::Clientbound::Disconnect(d) => {
+                                panic!("configuration refused: {d:?}")
+                            }
+                            _ => {}
+                        }
+                    }
+                    client
+                        .send(&cfg::Serverbound::FinishConfiguration(Empty).encode())
+                        .unwrap();
+
+                    // The hub emits HostEvent::Joined with the configured lease and the
+                    // packet tick dispatches it via lan_process_events.
+                    let deadline = Instant::now() + WAIT;
+                    loop {
+                        game.server.level_pass = Default::default();
+                        game.tick_lan_ingress(lp);
+                        if let Some(key) = game
+                            .server
+                            .lan
+                            .as_ref()
+                            .unwrap()
+                            .hub
+                            .guests
+                            .iter()
+                            .find(|g| g.uuid == player && g.placed)
+                            .map(|g| g.player)
+                        {
+                            let body = game.server.players.body_view(key).unwrap().body;
+                            assert_eq!(body.position(), PREPARED);
+                            assert!(body.motion().is_some(), "body already installed on join");
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "configured join did not place the player"
+                        );
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(
+                        *stages.lock().unwrap(),
+                        [
+                            Stage::BeforePlacement,
+                            Stage::Entities,
+                            Stage::Construct,
+                            Stage::File,
+                            Stage::DatapackSync,
+                            Stage::Commands,
+                            Stage::ClientInformation,
+                            Stage::Announced,
+                        ]
+                    );
+                });
             });
         });
     }
@@ -948,82 +1218,95 @@ mod tests {
     #[ignore = "daily"]
     fn held_partial_import_confirms_the_merged_save_without_reseeding_the_body() {
         with_guests(|game| {
-            join_held_player(game);
-            let hub = &mut game.server.lan.as_mut().unwrap().hub;
-            hub.transfers = Some(arrivals::Transfers::new(Default::default()));
-            let mut expected = LegacyRandom::new(816);
-            let identity = hub
-                .update_guest(CONN, |guest| {
-                    assert!(guest.held && !guest.placed);
-                    let body = guest
-                        .motion
-                        .as_deref_mut()
-                        .expect("held join, before any lend");
-                    body.random.set_seed(816);
-                    assert_eq!(body.random.next_long(), expected.next_long());
-                    std::ptr::from_ref(body)
-                })
-                .unwrap();
-
-            let handover = arrivals::handover_text(1);
-            let uuid = sunrise_protocol::crypto::uuid_string(UUID);
-            let bytes = sunrise_core::nbt::write_named(
-                &sunrise_core::nbt::NamedTag {
-                    name: "".into(),
-                    tag: Tag::compound([("XpLevel", Tag::Int(28))]),
-                },
-                sunrise_core::nbt::Limits::saved(),
-            )
-            .unwrap();
-            let request = json!({
-                "record": {
-                    "version": arrivals::RECORD_VERSION,
-                    "data_version": sunrise_world::DATA_VERSION,
-                    "uuid": uuid,
-                    "handover": handover,
-                    "player": sunrise_sim::lan::base64(&bytes),
-                },
-                "parts": ["experience"],
-                "place": false,
-            });
-            let imported = game.player_request("player-import", &format!("{uuid} {request}"));
-            assert_eq!(imported["ok"], true, "{imported}");
-            assert_eq!(imported["placed"], false);
-            let confirmed = game.player_request("player-confirm", &format!("{uuid} {handover}"));
-            assert_eq!(confirmed["ok"], true, "{confirmed}");
-            assert_eq!(confirmed["placed"], true);
-            let saved =
-                sunrise_sim::save::read_dat(&playerdata::path(&game.server.world_root, UUID))
+            game.with_turn(|game, lp| {
+                join_held_player(game, lp);
+                let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                hub.transfers = Some(arrivals::Transfers::new(Default::default()));
+                let mut expected = LegacyRandom::new(816);
+                let key = hub
+                    .guest(CONN)
+                    .map(|guest| {
+                        assert!(guest.held && !guest.placed);
+                        guest.player
+                    })
                     .unwrap();
-            let mut level = sunrise_sim::save::Level::default();
-            level.read_player(&saved);
-            assert_eq!(level.xp_level, 28);
-            assert_eq!(level.position, Some(PREPARED));
-            assert_eq!(level.health, 25.0);
-            let Some(Tag::List(attributes)) = saved.get("attributes") else {
-                panic!("saved attributes")
-            };
-            let scale = attributes
-                .iter()
-                .find(|a| text(a.get("id")).as_deref() == Some("minecraft:scale"))
+                let mut parts = game.server.players.get_mut(key).unwrap().body_parts();
+                let body = parts.body.motion_mut().expect("held join, before any lend");
+                body.random.set_seed(816);
+                assert_eq!(body.random.next_long(), expected.next_long());
+                let identity = std::ptr::from_mut(body).cast_const();
+
+                let handover = arrivals::handover_text(1);
+                let uuid = sunrise_protocol::crypto::uuid_string(UUID);
+                let bytes = sunrise_core::nbt::write_named(
+                    &sunrise_core::nbt::NamedTag {
+                        name: "".into(),
+                        tag: Tag::compound([("XpLevel", Tag::Int(28))]),
+                    },
+                    sunrise_core::nbt::Limits::saved(),
+                )
                 .unwrap();
-            assert_eq!(float(scale.get("base")), Some(0.5));
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(CONN, |guest| {
-                    assert!(guest.placed && !guest.held);
-                    let body = guest.motion.as_deref_mut().unwrap();
-                    assert_eq!(std::ptr::from_ref(body), identity);
-                    assert_eq!(
-                        body.position,
-                        Vec3::new(PREPARED[0], PREPARED[1], PREPARED[2])
-                    );
-                    assert_eq!(body.random.next_long(), expected.next_long());
-                })
-                .unwrap();
+                let request = json!({
+                    "record": {
+                        "version": arrivals::RECORD_VERSION,
+                        "data_version": sunrise_world::DATA_VERSION,
+                        "uuid": uuid,
+                        "handover": handover,
+                        "player": sunrise_sim::lan::base64(&bytes),
+                    },
+                    "parts": ["experience"],
+                    "place": false,
+                });
+                let imported = game
+                    .player_request(lp, "player-import", &format!("{uuid} {request}"))
+                    .to_value();
+                assert_eq!(imported["ok"], true, "{imported}");
+                assert_eq!(imported["placed"], false);
+                let confirmed = game
+                    .player_request(lp, "player-confirm", &format!("{uuid} {handover}"))
+                    .to_value();
+                assert_eq!(confirmed["ok"], true, "{confirmed}");
+                assert_eq!(confirmed["placed"], true);
+                let saved = game
+                    .with_world_dir(|world_dir| {
+                        sunrise_sim::save::read_dat(&playerdata::path(world_dir, UUID))
+                    })
+                    .unwrap()
+                    .unwrap();
+                let mut level = sunrise_sim::save::Level::default();
+                level.read_player(&saved);
+                assert_eq!(level.xp_level, 28);
+                assert_eq!(level.position, Some(PREPARED));
+                assert_eq!(level.health, 25.0);
+                let Some(Tag::List(attributes)) = saved.get("attributes") else {
+                    panic!("saved attributes")
+                };
+                let scale = attributes
+                    .iter()
+                    .find(|a| text(a.get("id")).as_deref() == Some("minecraft:scale"))
+                    .unwrap();
+                assert_eq!(float(scale.get("base")), Some(0.5));
+                let key = game
+                    .server
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(CONN)
+                    .map(|guest| {
+                        assert!(guest.placed && !guest.held);
+                        guest.player
+                    })
+                    .unwrap();
+                let mut parts = game.server.players.get_mut(key).unwrap().body_parts();
+                let body = parts.body.motion_mut().unwrap();
+                assert_eq!(std::ptr::from_ref(&*body), identity);
+                assert_eq!(
+                    body.position,
+                    Vec3::new(PREPARED[0], PREPARED[1], PREPARED[2])
+                );
+                assert_eq!(body.random.next_long(), expected.next_long());
+            });
         });
     }
 }

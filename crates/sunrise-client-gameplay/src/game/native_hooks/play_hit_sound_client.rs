@@ -5,6 +5,7 @@ use sunrise_core::{geometry::Direction, position::BlockPos};
 impl crate::game::ClientGame<'_> {
     pub fn play_mining_hit_sound(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         state: BlockStateId,
         pos: [i32; 3],
         face: [i32; 3],
@@ -15,12 +16,15 @@ impl crate::game::ClientGame<'_> {
         if mod_api::__private::has_scoped_hook(mod_api::HookId::PlayHitSound)
             && let Some(face) = Direction::ALL.into_iter().find(|d| d.normal() == face)
         {
-            self.native_play_hit_sound(super::fire::PlayHitSoundCall {
-                state,
-                pos: BlockPos::new(pos[0], pos[1], pos[2]),
-                face,
-                cancel: &mut cancel,
-            });
+            self.native_play_hit_sound(
+                lp,
+                super::fire::PlayHitSoundCall {
+                    state,
+                    pos: BlockPos::new(pos[0], pos[1], pos[2]),
+                    face,
+                    cancel: &mut cancel,
+                },
+            );
         }
         if cancel {
             return;

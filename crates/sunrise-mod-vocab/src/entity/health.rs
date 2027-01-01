@@ -515,10 +515,13 @@ impl<'h> LivingView<'h> {
     pub fn entity(&self) -> crate::EntityRef {
         self.entity
     }
-    /// The entity's id (`Entity.getId`, the network id events carry), as
-    /// [`LivingRef::id`](crate::LivingRef::id).
-    pub fn id(&self) -> u32 {
+    /// The entity's id (`Entity.getId`), as [`LivingRef::id`](crate::LivingRef::id).
+    pub fn id(&self) -> crate::EntityId {
         self.entity.id()
+    }
+    /// The entity's id as the Java `int` packets carry.
+    pub fn wire_id(&self) -> i32 {
+        self.entity.wire_id()
     }
     /// The entity's type key (`Entity.getType`), as [`EntityRef::kind`](crate::EntityRef::kind).
     pub fn kind(&self) -> Option<crate::EntityTypeKey> {

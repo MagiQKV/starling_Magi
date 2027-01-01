@@ -12,12 +12,7 @@ pub struct Polygon {
 }
 impl Polygon {
     pub(crate) fn vertex_normal(&self, pose: ModelNormals) -> [i8; 4] {
-        let n = pose.matrix * glam::Vec3::from_array(self.normal);
-        let n = if pose.trusted {
-            n
-        } else {
-            n.normalize_or_zero()
-        };
+        let n = pose.turn(self.normal);
         let packed = n.to_array().map(|v| (v.clamp(-1.0, 1.0) * 127.0) as i8);
         let w = if self.cull_back {
             crate::mesher::SHADED_CULL_W
@@ -54,6 +49,20 @@ impl ModelNormals {
             trusted: uniform,
         }
     }
+    /// `PoseStack.Pose::transformNormal`: trusted poses keep length, untrusted ones normalize.
+    pub fn turn(&self, normal: [f32; 3]) -> glam::Vec3 {
+        // JOML's `Matrix3f.transform` order: `m00 * x + (m10 * y + m20 * z)`, a row at a time.
+        let [x, y, z] = normal;
+        let m = &self.matrix;
+        let n = m.x_axis * x + (m.y_axis * y + m.z_axis * z);
+        if self.trusted {
+            n
+        } else {
+            // JOML's `Vector3f.normalize`: `1 / sqrt(x * x + (y * y + z * z))`, then each axis.
+            let length_squared = n.x * n.x + (n.y * n.y + n.z * n.z);
+            n * (1.0 / length_squared.sqrt())
+        }
+    }
     /// A rigid root pose: its linear part already transforms normals.
     pub fn from_rotation(pose: glam::Mat4) -> Self {
         Self {
@@ -68,12 +77,18 @@ impl ModelNormals {
 
     /// `PoseStack.Pose.scale`: test uniform scale exactly and keep reciprocals otherwise.
     pub fn scale(&mut self, scale: glam::Vec3) {
+        // JOML's `Matrix3f.scale` scales columns in place so zeroes keep their sign.
+        let mut columns = |by: glam::Vec3| {
+            self.matrix.x_axis *= by.x;
+            self.matrix.y_axis *= by.y;
+            self.matrix.z_axis *= by.z;
+        };
         if scale.x.abs() == scale.y.abs() && scale.x.abs() == scale.z.abs() {
             if scale.min_element() < 0.0 {
-                self.matrix *= glam::Mat3::from_diagonal(scale.signum());
+                columns(scale.signum());
             }
         } else {
-            self.matrix *= glam::Mat3::from_diagonal(scale.recip());
+            columns(scale.recip());
             self.trusted = false;
         }
     }
@@ -124,12 +139,26 @@ impl ModelNormals {
             zz - yy - xx + ww,
         ])
     }
-    pub(crate) fn part(self, pose: [f32; 9]) -> Self {
+    /// `ModelPart::translateAndRotate` on the normal pose (`rotationZYX` then scale).
+    pub fn part(self, pose: [f32; 9]) -> Self {
+        if pose[3] == 0.0 && pose[4] == 0.0 && pose[5] == 0.0 {
+            let mut out = self;
+            let scale = glam::Vec3::new(pose[6], pose[7], pose[8]);
+            if scale != glam::Vec3::ONE {
+                out.scale(scale);
+            }
+            return out;
+        }
         self.part_rotated(pose, Self::rotation(pose[3], pose[4], pose[5]))
     }
     pub(super) fn part_rotated(mut self, pose: [f32; 9], rotation: glam::Mat3) -> Self {
-        self.rotate(rotation);
-        self.scale(glam::Vec3::new(pose[6], pose[7], pose[8]));
+        if pose[3] != 0.0 || pose[4] != 0.0 || pose[5] != 0.0 {
+            self.rotate(rotation);
+        }
+        let scale = glam::Vec3::new(pose[6], pose[7], pose[8]);
+        if scale != glam::Vec3::ONE {
+            self.scale(scale);
+        }
         self
     }
 }

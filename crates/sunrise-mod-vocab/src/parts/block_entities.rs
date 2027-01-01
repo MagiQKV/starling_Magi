@@ -85,6 +85,56 @@ pub fn block_entity_transforms() -> std::collections::HashMap<String, Registered
     })
 }
 
+/// Implicit block entity NBT-to-component mappings registered for `id`.
+pub fn block_entity_implicit_components(id: &str) -> &'static [(String, String)] {
+    installed()
+        .and_then(|table| table.block_entity_implicit_components.get(id))
+        .map_or(&[], Vec::as_slice)
+}
+
+#[derive(Clone, Default)]
+/// Callbacks and component keys installed for one block entity type.
+#[non_exhaustive]
+pub struct BlockEntityImplicitHooks {
+    /// Converts selected item components into block entity data during placement.
+    pub apply: Option<Arc<dyn crate::ApplyImplicitComponents>>,
+    /// Converts block entity data into item components during collection.
+    pub collect: Option<Arc<dyn crate::CollectImplicitComponents>>,
+    /// Extra top-level NBT keys stripped from the saved tag on Ctrl+pick.
+    pub remove_keys: Vec<String>,
+}
+
+/// Implicit component hooks paired with the mod that registered them.
+#[non_exhaustive]
+pub struct RegisteredBlockEntityImplicitHooks {
+    /// Owner that contains apply callback panics and reports its failures, independently of collect.
+    pub apply_owner: crate::callback_owner::CallbackOwner,
+    /// Owner that contains collect callback panics and reports its failures, independently of apply.
+    pub collect_owner: crate::callback_owner::CallbackOwner,
+    /// Installed apply, collect, and removal configuration.
+    pub hooks: BlockEntityImplicitHooks,
+}
+
+impl RegisteredBlockEntityImplicitHooks {
+    /// Bind each callback independently so a panic only disables the failing callback.
+    pub fn new(mod_id: &'static str, hooks: BlockEntityImplicitHooks) -> Self {
+        Self {
+            apply_owner: crate::callback_owner::CallbackOwner::for_mod(mod_id),
+            collect_owner: crate::callback_owner::CallbackOwner::for_mod(mod_id),
+            hooks,
+        }
+    }
+}
+
+// hidden: the engine reads installed hooks, while mods declare them on the type builder.
+/// Return the implicit component hooks registered for a block entity type ID.
+#[doc(hidden)]
+pub fn block_entity_implicit_hooks(
+    id: &str,
+) -> Option<&'static RegisteredBlockEntityImplicitHooks> {
+    installed()?.block_entity_implicit_hooks.get(id)
+}
+
 /// Owned declarations of the block entity types mods registered.
 /// The game converts these snapshots to its content model when registration freezes.
 pub fn block_entity_types() -> &'static [(&'static str, BlockEntityTypeDecl)] {
@@ -99,27 +149,32 @@ pub(crate) fn resolved_block_entity_types()
 
 /// Whether this type has a Part subscribing to `hook`.
 pub fn block_entity_type_listens(hook: HookId, id: &str) -> bool {
-    has_part_hook(hook)
-        && parts(hook, "block entity routing")
-            .for_hook(hook)
-            .is_some_and(|table| {
-                let key = resolved_block_entity_types()
-                    .get()
-                    .unwrap_or(&requested_keys().block_entity_types)
-                    .slots
-                    .get(id)
-                    .copied()
-                    .map(crate::BlockEntityTypeKey);
-                !table.block_entity_kind_key(key).is_empty()
-            })
+    if !has_part_hook(hook) {
+        return false;
+    }
+    let Ok(parts) = try_parts(hook, "block entity routing") else {
+        return true;
+    };
+    let Some(names) = resolved_block_entity_types().get() else {
+        return true;
+    };
+    parts.for_hook(hook).is_some_and(|table| {
+        let key = names.slots.get(id).copied().map(crate::BlockEntityTypeKey);
+        !table.block_entity_kind_key(key).is_empty()
+    })
 }
 
 /// Whether this block has a block entity Part subscribing to `hook`.
 pub fn block_entity_block_listens(hook: HookId, block: &str) -> bool {
-    has_part_hook(hook)
-        && parts(hook, "block entity routing")
-            .for_hook(hook)
-            .is_some_and(|table| !table.block_entity(|| Some(block)).is_empty())
+    if !has_part_hook(hook) {
+        return false;
+    }
+    let Ok(parts) = try_parts(hook, "block entity routing") else {
+        return true;
+    };
+    parts
+        .for_hook(hook)
+        .is_some_and(|table| !table.block_entity(|| Some(block)).is_empty())
 }
 
 impl HookParts {
@@ -285,6 +340,8 @@ impl dyn Registrar + '_ {
             transform: None,
             ticker: None,
             blocks: Vec::new(),
+            implicit_components: Vec::new(),
+            implicit_hooks: Default::default(),
         }
     }
     /// Attach a Part to a registered native type, including one another mod declares later.
@@ -396,6 +453,18 @@ pub trait BlockEntitiesRegistrar {
         key: crate::BlockEntityTypeKey,
         step: Arc<dyn crate::BlockEntityTransform>,
     );
+    /// Set the implicit NBT-to-component mappings of a type declared by this mod.
+    fn set_block_entity_implicit_components(
+        &mut self,
+        key: crate::BlockEntityTypeKey,
+        parts: Vec<(String, String)>,
+    );
+    /// Set implicit component callbacks for a type declared by this mod.
+    fn set_block_entity_implicit_hooks(
+        &mut self,
+        key: crate::BlockEntityTypeKey,
+        hooks: BlockEntityImplicitHooks,
+    );
     // hidden: the type builder calls it; mods select tickers on the builder.
     #[doc(hidden)]
     fn set_block_entity_ticker_selector(
@@ -444,4 +513,128 @@ pub trait BlockEntitiesRegistrar {
         before_game: bool,
         provider: NativeCapabilityProvider,
     );
+}
+
+#[cfg(test)]
+#[test]
+fn block_entity_listens_guards_keep_distinct_routes_and_conservative_fallthrough() {
+    std::thread::spawn(|| {
+        struct Probe;
+        #[mod_api::sunrise_part]
+        impl BlockPart for Probe {}
+        #[mod_api::sunrise_part]
+        impl BlockEntityPart for Probe {
+            fn block_entity(
+                &self,
+                _: crate::LevelSide<'_>,
+                _: &mut crate::BlockEntityEvent<'_>,
+            ) -> Option<crate::Compound> {
+                None
+            }
+            fn pre_remove_side_effects(
+                &self,
+                _: &mut dyn crate::LevelRandomHost,
+                _: &mut crate::PreRemoveSideEffectsEvent<'_>,
+            ) {
+            }
+        }
+
+        struct RestoreParts(Option<&'static Installed>);
+        impl Drop for RestoreParts {
+            fn drop(&mut self) {
+                TEST_PARTS.set(self.0);
+            }
+        }
+
+        let mut installed = Installed::default();
+        installed
+            .registry_keys
+            .block_entity_types
+            .request("probe", "probe:press_entity")
+            .unwrap();
+        let attached = Attached::<dyn BlockEntityPart> {
+            mod_id: "probe",
+            mod_index: 0,
+            order: 0,
+            type_name: "Probe",
+            part: Arc::new(Probe),
+            panicked: Default::default(),
+        };
+        installed
+            .keys
+            .block_entities
+            .insert("probe:press_block".into(), vec![attached.clone()]);
+        installed
+            .keys
+            .block_entity_kinds
+            .insert("probe:press_entity".into(), vec![attached]);
+        installed
+            .keys
+            .index_hooks(&installed.registry_keys, None, None, None);
+        installed.hook_bits = installed.keys.hooks.iter().map(Option::is_some).collect();
+        installed.tag_hook_bits = vec![false; HOOK_COUNT];
+        let leaked: &'static Installed = Box::leak(Box::new(installed));
+        let _restore = RestoreParts(TEST_PARTS.replace(Some(leaked)));
+
+        // Before resolve_block_entity_types completes, type routing falls through conservatively.
+        assert!(block_entity_type_listens(
+            HookId::PreRemoveSideEffects,
+            "probe:other_entity"
+        ));
+        assert!(!block_entity_type_listens(
+            HookId::BlockEntityTick,
+            "probe:other_entity"
+        ));
+
+        // Block-ID route checks the block table directly and does not match the type ID.
+        assert!(block_entity_block_listens(
+            HookId::BlockEntity,
+            "probe:press_block"
+        ));
+        assert!(!block_entity_block_listens(
+            HookId::BlockEntity,
+            "probe:press_entity"
+        ));
+
+        crate::content::registry_keys::resolve_block_entity_types(
+            ["probe:press_entity", "probe:other_entity"],
+            |_| Some(()),
+        )
+        .unwrap();
+        assert!(block_entity_type_listens(
+            HookId::PreRemoveSideEffects,
+            "probe:press_entity"
+        ));
+        assert!(!block_entity_type_listens(
+            HookId::PreRemoveSideEffects,
+            "probe:other_entity"
+        ));
+        assert!(!block_entity_type_listens(
+            HookId::PreRemoveSideEffects,
+            "probe:press_block"
+        ));
+
+        // Missing resolved tag context falls through conservatively instead of panicking.
+        let mut tagged = Installed {
+            hook_bits: vec![false; HOOK_COUNT],
+            tag_hook_bits: vec![false; HOOK_COUNT],
+            ..Installed::default()
+        };
+        tagged.hook_bits[HookId::BlockEntity as usize] = true;
+        tagged.tag_hook_bits[HookId::BlockEntity as usize] = true;
+        tagged.hook_bits[HookId::PreRemoveSideEffects as usize] = true;
+        tagged.tag_hook_bits[HookId::PreRemoveSideEffects as usize] = true;
+        let tagged_ref: &'static Installed = Box::leak(Box::new(tagged));
+        let _restore_tagged = RestoreParts(TEST_PARTS.replace(Some(tagged_ref)));
+        assert!(block_entity_block_listens(
+            HookId::BlockEntity,
+            "probe:other_block"
+        ));
+        assert!(block_entity_type_listens(
+            HookId::PreRemoveSideEffects,
+            "probe:other_entity"
+        ));
+    })
+    .join()
+    .unwrap();
 }

@@ -62,7 +62,9 @@ impl Tracker {
 pub fn do_hurt_target_any(m: &mut Mob, who: Who, cx: &mut Cx) -> Option<bool> {
     match m.species() {
         Species::Creeper => return Some(true),
-        Species::Warden => super::warden::do_hurt_target(m, who, cx.w, cx.level, cx.events),
+        Species::Warden => {
+            super::warden::do_hurt_target(m, cx.base, cx.synced, who, cx.w, cx.level, cx.events)
+        }
         _ => do_hurt_target(m, who, cx),
     }
     None
@@ -79,17 +81,21 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
         return super::piglin::hoglin_hurt_target(m, who, cx);
     }
     if m.species() == Species::Ravager {
-        super::ravager::on_attack(m, cx.events);
+        super::ravager::on_attack(m, cx.base, cx.events);
     }
     if m.species() == Species::Panda {
         super::panda::bit(m);
     }
     if super::creaking::is_creaking(m) {
-        super::creaking::on_attack(m, cx.events);
+        super::creaking::on_attack(m, cx.base, cx.events);
     }
     let mut amount = super::gear::attack_damage(m, cx.w.items);
-    let from = [m.core.position.x, m.core.position.y, m.core.position.z];
-    let source = with_species(Damage::mob(m.core.id, from), m.species());
+    let from = [
+        cx.base.position().x,
+        cx.base.position().y,
+        cx.base.position().z,
+    ];
+    let source = with_species(Damage::mob(cx.base.id.get(), from), m.species());
     let first_event = cx.events.len();
     // `CaveSpider`, `Husk` and `WitherSkeleton.doHurtTarget` all test
     // `target instanceof LivingEntity`, so the effect reaches a mob the hit
@@ -143,11 +149,11 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
             } => Some((effect, ticks, amplifier)),
             _ => None,
         });
-    use sunrise_core::geometry::trig::Mth;
+    use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
     let knockback = m.attrs.attack_knockback as f32;
     let direction = [
-        f64::from(m.yaw.to_radians().msin()),
-        f64::from(-m.yaw.to_radians().mcos()),
+        f64::from((cx.base.yaw * DEG_TO_RAD).msin()),
+        f64::from(-(cx.base.yaw * DEG_TO_RAD).mcos()),
     ];
     if let Some(weapon) = m
         .extra
@@ -177,23 +183,23 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
                 source,
                 apply_blocking: None,
             }));
-            m.core.velocity = Vec3::new(
-                m.core.velocity.x * 0.6,
-                m.core.velocity.y,
-                m.core.velocity.z * 0.6,
+            cx.base.velocity = Vec3::new(
+                cx.base.velocity.x * 0.6,
+                cx.base.velocity.y,
+                cx.base.velocity.z * 0.6,
             );
         }
         match who {
             Who::Player => cx.events.push(cx.w.route_player_event(match effect {
                 Some((effect, ticks, amplifier)) => MobEvent::AttackPlayerWithEffect {
-                    attacker: m.core.id,
+                    attacker: cx.base.id.get(),
                     amount,
                     from,
                     effect,
                     ticks,
                     amplifier,
                 },
-                None => MobEvent::AttackPlayer(amount, from, Some(m.core.id)),
+                None => MobEvent::AttackPlayer(amount, from, Some(cx.base.id.get())),
             })),
             Who::Mob(id) => cx.events.push(match effect {
                 Some((effect, ticks, amplifier)) => MobEvent::AttackMobWithEffect {
@@ -215,36 +221,53 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     }
     // Mob.doHurtTarget ends with playAttackSound once the hit landed.
     if super::creaking::is_creaking(m) {
-        m.voice("entity.creaking.attack", cx.events);
+        m.voice(
+            cx.base,
+            cx.synced.read(),
+            "entity.creaking.attack",
+            cx.events,
+        );
     }
     // Rabbit.playAttackSound: only the killer bunny.
     if m.species() == Species::Rabbit {
-        super::rabbit::attack_sound(m, cx.events);
+        super::rabbit::attack_sound(m, cx.base, cx.synced.read(), cx.events);
     }
     // Panda.playAttackSound: playSound(PANDA_BITE, 1.0, 1.0).
-    if m.species() == Species::Panda && !m.silent {
-        let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+    if m.species() == Species::Panda && !cx.synced.silent() {
+        let at = [
+            cx.base.position().x,
+            cx.base.position().y,
+            cx.base.position().z,
+        ];
         cx.events
             .push(MobEvent::Sound("entity.panda.bite", at, 1.0, 1.0));
     }
     // Axolotl.playAttackSound: playSound(AXOLOTL_ATTACK, 1.0, 1.0).
-    if m.species() == Species::Axolotl && !m.silent {
-        let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+    if m.species() == Species::Axolotl && !cx.synced.silent() {
+        let at = [
+            cx.base.position().x,
+            cx.base.position().y,
+            cx.base.position().z,
+        ];
         cx.events
             .push(MobEvent::Sound("entity.axolotl.attack", at, 1.0, 1.0));
     }
     // Dolphin.playAttackSound: playSound(DOLPHIN_ATTACK, 1.0, 1.0), once
     // the blow landed. A dolphin that is hurt takes its attacker as a target
     // and strikes with the melee goal, so its bite is heard as it lands.
-    if m.species() == Species::Dolphin && !m.silent {
-        let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+    if m.species() == Species::Dolphin && !cx.synced.silent() {
+        let at = [
+            cx.base.position().x,
+            cx.base.position().y,
+            cx.base.position().z,
+        ];
         cx.events
             .push(MobEvent::Sound("entity.dolphin.attack", at, 1.0, 1.0));
     }
     // `Zombie.doHurtTarget` (every zombie): drawn here, lit if the blow hurt.
     // Queue this after the attack so the handler reads this blow's hit outcome.
     let difficulty = cx.w.difficulty.effective;
-    if m.is_on_fire()
+    if m.is_on_fire(cx.base)
         && m.extra.main_hand_id().is_none()
         && super::doors::is_zombie(m.species())
         && m.random.next_float() < difficulty * 0.3

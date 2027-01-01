@@ -4,15 +4,18 @@ use sunrise_level::environment::Environment;
 
 pub trait EndGameExt<'__sg>: crate::game::SideGame<'__sg> {
     /// The environment attributes of the current dimension.
-    fn dim_environment<'__loan>(&'__loan self) -> &'__loan Environment
+    fn dim_environment<'__loan>(
+        &'__loan self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+    ) -> &'__loan Environment
     where
         '__sg: '__loan,
     {
         Self::level_environment(
             self.side_state().side_remote_environment(),
             &self.res,
-            self.dim.id(),
-            &self.dimension_type().id,
+            lp.common.lv.dim().id(),
+            &self.dimension_type(lp).id,
         )
     }
 
@@ -31,9 +34,9 @@ pub trait EndGameExt<'__sg>: crate::game::SideGame<'__sg> {
 
     /// EnderEyeItem.use's `getPlayerPOVHitResult`: whether the block aimed
     /// at is an End portal frame (the use passes there).
-    fn aims_at_end_portal_frame(&self) -> bool {
-        self.pick()
-            .is_some_and(|hit| &*self.block_name(hit.pos) == "minecraft:end_portal_frame")
+    fn aims_at_end_portal_frame(&self, lp: &mut crate::game::Turn<Self::TurnSide>) -> bool {
+        self.pick(lp)
+            .is_some_and(|hit| &*self.block_name(lp, hit.pos) == "minecraft:end_portal_frame")
     }
 }
 impl<'__sg, T: crate::game::SideGame<'__sg>> EndGameExt<'__sg> for T {}

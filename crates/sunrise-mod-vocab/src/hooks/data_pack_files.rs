@@ -8,9 +8,14 @@ pub trait Hooks {
     /// is the overlay's key, `<kind>/<namespace>:<path>` without `.json`, over
     /// the kinds the tables read: `recipe/mymod:thing`,
     /// `tags/mymod:block/thing`, `loot_table/…`, `advancement/…`,
-    /// `trade_set/…`, `villager_trade/…`, `dialog/…`. A file that isn't JSON
-    /// is skipped with a warning. Asked once per load on both paths, so this
-    /// is where a mod recomputes them.
+    /// `trade_set/…`, `villager_trade/…`, `dialog/…`, and the worldgen
+    /// registries `worldgen/template_pool/…` and `worldgen/processor_list/…`,
+    /// which like vanilla's are read on a world's first open only. A pool or list
+    /// file holding `sunrise:add_to` appends its entries to the pools or lists it
+    /// names (vanilla's included) after every mod's own additions, by
+    /// `sunrise:priority` among the contributions, instead of replacing them; a
+    /// malformed one is skipped with a warning, as is a file that isn't JSON.
+    /// Asked once per load on both paths, so this is where a mod recomputes them.
     /// Contributed files sit below the world's own data packs: a pack's file
     /// for the same path still overrides a mod's. Server-side (the single
     /// player's integrated server included). Listener applies run first. A later reload refusal

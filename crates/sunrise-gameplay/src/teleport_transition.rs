@@ -171,15 +171,25 @@ pub enum TeleportMotion {
     Keep,
 }
 
-/// `AbstractMinecart.getKnownMovement` with `OldMinecartBehavior`: the cart's
-/// motion clamped to 0.4 either way along x and z, what a teleport's
-/// `PositionMoveRotation.of(this)` carries over.
+/// `OldMinecartBehavior.getKnownMovement`: x and z clamped to 0.4 either way, zero on a NaN.
 pub fn cart_known_movement(velocity: Vec3) -> Vec3 {
+    if velocity.x.is_nan() || velocity.y.is_nan() || velocity.z.is_nan() {
+        return Vec3::ZERO;
+    }
     Vec3::new(
         velocity.x.clamp(-0.4, 0.4),
         velocity.y,
         velocity.z.clamp(-0.4, 0.4),
     )
+}
+
+/// `AbstractMinecart.getKnownMovement`: the new behaviour's motion as is, the old one's clamped.
+pub fn cart_known_movement_with(velocity: Vec3, new_behavior: bool) -> Vec3 {
+    if new_behavior {
+        velocity
+    } else {
+        cart_known_movement(velocity)
+    }
 }
 
 #[cfg(test)]
@@ -225,6 +235,19 @@ mod tests {
         assert_eq!(
             passenger_rotation([0.0, 0.0], [0.0, 100.0], [0.0, -50.0]),
             [0.0, 50.0]
+        );
+    }
+    #[test]
+    fn only_the_old_cart_behaviour_clamps_its_known_movement() {
+        let fast = Vec3::new(1.5, -2.0, -0.9);
+        assert_eq!(cart_known_movement_with(fast, true), fast);
+        assert_eq!(
+            cart_known_movement_with(fast, false),
+            Vec3::new(0.4, -2.0, -0.4)
+        );
+        assert_eq!(
+            cart_known_movement_with(Vec3::new(0.1, f64::NAN, 0.1), false),
+            Vec3::ZERO
         );
     }
     #[test]

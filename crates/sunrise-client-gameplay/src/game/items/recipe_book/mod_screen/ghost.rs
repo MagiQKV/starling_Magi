@@ -2,8 +2,12 @@
 use super::*;
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    pub(super) fn draw_mod_book_ghosts(&mut self, batch: &mut HudBatch) {
-        let (ox, oy) = self.inventory_origin(batch);
+    pub(super) fn draw_mod_book_ghosts(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
+        let (ox, oy) = self.inventory_origin(lp, batch);
         let ghosts: Vec<GhostView> = self
             .client
             .recipe_ui
@@ -14,7 +18,7 @@ impl crate::game::ClientGame<'_> {
                 let slot = sunrise_gameplay_common::game::inventory_slots::container_slot_index(
                     ghost.slot,
                 )?;
-                let (x, y) = self.native_screen_slot(slot)?;
+                let (x, y) = self.native_screen_slot(lp, slot)?;
                 let (x, y) = (ox + x, oy + y);
                 // Clip in floating-point screen space before the shared integer
                 // painter adds its padding. Offscreen mod coordinates never overflow it.
@@ -29,8 +33,8 @@ impl crate::game::ClientGame<'_> {
                 })
             })
             .collect();
-        let big_result = self.native_screen_big_result();
+        let big_result = self.native_screen_big_result(lp);
         let calls = screen::ghost(self.swap_index(), 0, 0, big_result, &ghosts);
-        self.paint_book(batch, &calls);
+        self.paint_book(lp, batch, &calls);
     }
 }

@@ -12,16 +12,14 @@ pub trait ToolModificationGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// Without a listener, `state` stands.
     fn hit_tool_modification(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         hit: &Hit,
         stack: &ItemStack,
         ability: mod_api::ToolAbility,
         state: Option<BlockStateId>,
         by_player: bool,
     ) -> Option<BlockStateId> {
-        let block = self
-            .common()
-            .world
-            .block(hit.pos[0], hit.pos[1], hit.pos[2]);
+        let block = lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
         if !mod_api::__private::listened(mod_api::HookId::BlockToolModification)
             && !crate::game::api_values::block_state::block_listens(
                 mod_api::HookId::ToolModifiedState,
@@ -31,8 +29,8 @@ pub trait ToolModificationGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             return state;
         }
         let tool = mod_api::ToolUse::from(mod_api::__private::built::ToolUse {
-            player: (by_player && self.common().player.is_some())
-                .then(|| self.own_entity_id() as u32),
+            player: (by_player && lp.common.pl.player.is_some())
+                .then(|| self.own_entity_id(lp) as u32),
             hand: self.common().hand,
             pos: hit.pos,
             face: hit.face,
@@ -42,7 +40,7 @@ pub trait ToolModificationGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         });
         let mut state = state;
         let mut cancel = false;
-        self.mod_tool_modification(stack, block, &tool, &mut state, &mut cancel);
+        self.mod_tool_modification(lp, stack, block, &tool, &mut state, &mut cancel);
         if cancel { None } else { state }
     }
 
@@ -53,18 +51,16 @@ pub trait ToolModificationGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// at the face instead. `by_player` as [`Self::hit_tool_modification`] takes it.
     fn fire_starter_lit(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         hit: &Hit,
         stack: &ItemStack,
         by_player: bool,
     ) -> sunrise_game_data::Result<Option<BlockStateId>> {
-        let clicked = self
-            .common()
-            .world
-            .block(hit.pos[0], hit.pos[1], hit.pos[2]);
+        let clicked = lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
         let name = self.common().res.facts().get(clicked).name.clone();
         let lights = super::item_abilities::ability::FIRESTARTER_LIGHT;
         let vanilla =
-            if self.stack_can_perform(stack, lights, true) && self.can_light(clicked, &name) {
+            if self.stack_can_perform(lp, stack, lights, true) && self.can_light(clicked, &name) {
                 let registry = self.common().pack.assets.registry;
                 let mut state = registry
                     .state(clicked)
@@ -76,7 +72,7 @@ pub trait ToolModificationGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 None
             };
         let light = mod_api::ToolAbility::FirestarterLight;
-        Ok(self.hit_tool_modification(hit, stack, light, vanilla, by_player))
+        Ok(self.hit_tool_modification(lp, hit, stack, light, vanilla, by_player))
     }
 
     /// What the tool action `tool` makes of the block `block`: `state` starts with vanilla's
@@ -85,6 +81,7 @@ pub trait ToolModificationGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// unless they cancelled the action.
     fn mod_tool_modification(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         block: BlockStateId,
         tool: &mod_api::ToolUse,
@@ -93,12 +90,12 @@ pub trait ToolModificationGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     ) {
         let template = *state;
         let mut inert = false;
-        self.native_tool_modified_state(block, stack, tool, state, cancel, &mut inert);
+        self.native_tool_modified_state(lp, block, stack, tool, state, cancel, &mut inert);
         if *cancel {
             return;
         }
         let part_state = *state;
-        self.native_block_tool_modification(stack, tool, state, cancel);
+        self.native_block_tool_modification(lp, stack, tool, state, cancel);
         // Suppress only an unchanged template answer. Leaving no result (rather than
         // cancelling) lets the tool try its next ability and notify listeners of it.
         if inert && part_state == template && *state == part_state {

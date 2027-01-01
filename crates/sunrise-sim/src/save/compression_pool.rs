@@ -50,7 +50,7 @@ pub fn pool() -> &'static CompressionPool {
     POOL.get_or_init(|| {
         let workers = std::env::var("SUNRISE_SAVE_THREADS")
             .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|v| v.trim().parse::<usize>().ok()) // java-string: env var, not vanilla text
             .filter(|&n| n > 0)
             .unwrap_or_else(|| sunrise_threads::worker_count().div_ceil(2).max(1));
         CompressionPool::new(workers)

@@ -10,7 +10,7 @@ pub const KIND: &str = "general_render_fixture:render_probe";
 
 const FUEL_CODEC: AttachmentCodec<i32> = AttachmentCodec {
     encode: |n, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-    decode: |tag, _| match tag.get(&"n".into()) {
+    decode: |tag, _| match tag.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(AttachmentError::Decode),
     },
@@ -18,7 +18,7 @@ const FUEL_CODEC: AttachmentCodec<i32> = AttachmentCodec {
 
 const FUEL_SYNC_CODEC: AttachmentSyncCodec<i32> = AttachmentSyncCodec {
     encode: |n, _, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-    decode: |tag, _| match tag.get(&"n".into()) {
+    decode: |tag, _| match tag.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(AttachmentError::Decode),
     },

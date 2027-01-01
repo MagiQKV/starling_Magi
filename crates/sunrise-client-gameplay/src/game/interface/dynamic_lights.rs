@@ -34,10 +34,11 @@ impl ClientGame<'_> {
     }
     /// The player's, mobs' and dropped items' sources in their original order, with borrowed
     /// item names (none for fire). Nothing, including luminance, is visited while disabled.
-    pub(in crate::game::client_side) fn dynamic_light_sources(
+    pub(in crate::game::client_side) fn dynamic_light_sources<'a>(
         &self,
+        lp: &'a crate::game::ClientTurn,
         alpha: f64,
-    ) -> impl Iterator<Item = (Source, Option<&str>)> {
+    ) -> impl Iterator<Item = (Source, Option<&'a str>)> {
         let lum = self
             .client
             .settings
@@ -45,8 +46,9 @@ impl ClientGame<'_> {
             .dynamic_lights
             .then(|| self.luminance());
         lum.into_iter().flat_map(move |lum| {
-            let player = self
+            let player = lp
                 .common
+                .pl
                 .player
                 .as_ref()
                 .filter(|p| !p.spectator)
@@ -58,8 +60,12 @@ impl ClientGame<'_> {
                     let (level, item) = brighter(
                         lum,
                         [
-                            self.common.stack_in(self.common.selected).map(|s| &*s.item),
-                            self.common.stack_in(OFFHAND_SLOT).map(|s| &*s.item),
+                            self.common
+                                .stack_in(&lp.common, lp.common.pl.selected)
+                                .map(|s| &*s.item),
+                            self.common
+                                .stack_in(&lp.common, OFFHAND_SLOT)
+                                .map(|s| &*s.item),
                         ],
                         p.is_on_fire(),
                     );
@@ -71,45 +77,48 @@ impl ClientGame<'_> {
                         item,
                     )
                 });
-            let mobs = self
+            let mobs = lp.common.lv.bodies.mobs.iter().filter_map(move |(key, m)| {
+                let base = self.client.replica_store.base(key)?;
+                if base.is_removed() {
+                    return None;
+                }
+                let wire = self.client.replicas.wire_of_key(key)?;
+                let (level, item) = brighter(
+                    lum,
+                    [m.extra.main_hand_id(), m.extra.off_hand_id()],
+                    m.is_on_fire_with_synced(base, self.tracked_entity_on_fire(wire.get())),
+                );
+                if level == 0 {
+                    return None;
+                }
+                let old = self.client.replicas.live_pose(key)?.old_pos;
+                let at = old.lerp(base.position(), alpha);
+                Some((
+                    Source {
+                        at: DVec3::new(at.x, at.y + f64::from(m.height()) * 0.6, at.z),
+                        level,
+                    },
+                    item,
+                ))
+            });
+            let dropped = lp
                 .common
-                .entities
-                .mobs
+                .lv
+                .bodies
+                .items
                 .iter()
-                .filter(|m| !m.removed)
-                .filter_map(move |m| {
-                    let (level, item) = brighter(
-                        lum,
-                        [m.extra.main_hand_id(), m.extra.off_hand_id()],
-                        m.is_on_fire_with_synced(self.tracked_entity_on_fire(m.core.id)),
-                    );
-                    if level == 0 {
-                        return None;
-                    }
-                    let at = m.previous.lerp(m.core.position, alpha);
-                    Some((
-                        Source {
-                            at: DVec3::new(at.x, at.y + f64::from(m.height()) * 0.6, at.z),
-                            level,
-                        },
-                        item,
-                    ))
-                });
-            let dropped = self
-                .common
-                .entities
-                .dropped
-                .iter()
-                .filter_map(move |dropped| {
+                .filter_map(move |(key, dropped)| {
+                    let base = self.client.replica_store.base(key)?;
                     let (level, item) = brighter(
                         lum,
                         [Some(&*dropped.stack.item), None],
-                        self.dropped_item_is_on_fire(dropped),
+                        self.dropped_item_is_on_fire(key, dropped),
                     );
                     if level == 0 {
                         return None;
                     }
-                    let at = dropped.previous.lerp(dropped.core.position, alpha);
+                    let old = self.client.replicas.live_pose(key)?.old_pos;
+                    let at = old.lerp(base.position(), alpha);
                     Some((
                         Source {
                             at: DVec3::new(at.x, at.y + 0.25, at.z),
@@ -124,13 +133,14 @@ impl ClientGame<'_> {
     /// The nearest MAX sources, without building an intermediate list or owning item names.
     pub(in crate::game::client_side) fn gather_dynamic_lights(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         camera: DVec3,
         alpha: f64,
     ) {
         let _span = sunrise_level::spans::guard("pr_light_gather");
         let mut out = std::mem::take(&mut self.client.dynamic_lights);
         dynamic_light::select_iter(
-            self.dynamic_light_sources(alpha).map(|(s, _)| s),
+            self.dynamic_light_sources(lp, alpha).map(|(s, _)| s),
             camera,
             &mut out,
         );

@@ -9,10 +9,11 @@ impl crate::game::ServerGame<'_> {
     /// every `/reload`) and path finding and spawning read the answers. Server-side.
     pub(in crate::game) fn native_is_pathfindable(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         state: BlockStateId,
         kind: PathComputationType,
         pathfindable: &mut bool,
     ) {
-        self.fire_is_pathfindable(state, kind, pathfindable);
+        self.fire_is_pathfindable(lp, state, kind, pathfindable);
     }
 }

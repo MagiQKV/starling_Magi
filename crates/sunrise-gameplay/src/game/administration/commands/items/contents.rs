@@ -24,11 +24,12 @@ impl<'a> Provider<'a> {
 impl crate::game::ServerGame<'_> {
     pub(in crate::game::server_side) fn contents_slots(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         parent: Slot,
         component: Component,
     ) -> Vec<Slot> {
         let size = self
-            .slot_get(&parent)
+            .slot_get(lp, &parent)
             .map_or(0, |s| component.items(self.res.items(), &s).len());
         (0..size)
             .map(|i| Slot::ContentItem(Box::new(parent.clone()), component, i))
@@ -36,6 +37,7 @@ impl crate::game::ServerGame<'_> {
     }
     fn select_contents_item(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         candidate: &SlotCandidate,
         selected: &mut usize,
         stack: Option<&ItemStack>,
@@ -48,7 +50,7 @@ impl crate::game::ServerGame<'_> {
         if !candidate
             .filters
             .iter()
-            .all(|f| self.loot_item_filter(f, stack.unwrap_or(&air)))
+            .all(|f| self.loot_item_filter(lp, f, stack.unwrap_or(&air)))
         {
             return false;
         }
@@ -94,33 +96,38 @@ impl crate::game::ServerGame<'_> {
     /// commit the component through the same live parent slot.
     pub(in crate::game::server_side) fn modify_contents(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         parent: &Slot,
         component: Component,
         candidate: &SlotCandidate,
         selected: &mut usize,
-        mut modifier: impl FnMut(&mut Self, ItemStack) -> Option<ItemStack>,
+        mut modifier: impl FnMut(
+            &mut Self,
+            &mut crate::game::server_side::ServerTurn,
+            ItemStack,
+        ) -> Option<ItemStack>,
     ) -> i32 {
-        let Some(mut stack) = self.slot_get(parent) else {
+        let Some(mut stack) = self.slot_get(lp, parent) else {
             return 0;
         };
         let mut slots = component.items(self.res.items(), &stack);
         let mut changed = 0;
         for i in 0..slots.len() {
-            if !self.select_contents_item(candidate, selected, slots[i].as_ref(), true) {
+            if !self.select_contents_item(lp, candidate, selected, slots[i].as_ref(), true) {
                 continue;
             }
             let Some(current) = slots[i].clone() else {
                 continue;
             };
             let next =
-                modifier(self, current).filter(|s| s.count > 0 && &*s.item != "minecraft:air");
+                modifier(self, lp, current).filter(|s| s.count > 0 && &*s.item != "minecraft:air");
             if self.contents_accepts(component, &slots, i, next.as_ref()) {
                 slots[i] = next;
                 changed += 1;
             }
         }
         component.store(self.res.items(), &mut stack, slots);
-        if self.slot_set(parent, Some(stack)) {
+        if self.slot_set(lp, parent, Some(stack)) {
             changed
         } else {
             0
@@ -130,6 +137,7 @@ impl crate::game::ServerGame<'_> {
     /// by the owner's source terms, including new component slots.
     pub(in crate::game) fn replace_contents(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         parent: &Slot,
         component: Component,
         candidate: &SlotCandidate,
@@ -139,7 +147,7 @@ impl crate::game::ServerGame<'_> {
         let items = provider.items;
         let position = &mut *provider.position;
         let mode = provider.mode;
-        let original = self.slot_get(parent);
+        let original = self.slot_get(lp, parent);
         let mut stack = original
             .clone()
             .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
@@ -149,7 +157,7 @@ impl crate::game::ServerGame<'_> {
             if !has_next(items, *position, mode) {
                 break;
             }
-            if !self.select_contents_item(candidate, selected, slots[i].as_ref(), false) {
+            if !self.select_contents_item(lp, candidate, selected, slots[i].as_ref(), false) {
                 continue;
             }
             let next = next_item(items, position, mode);
@@ -159,7 +167,7 @@ impl crate::game::ServerGame<'_> {
             }
         }
         while has_next(items, *position, mode) && self.contents_can_grow(component, &slots) {
-            if !self.select_contents_item(candidate, selected, None, false) {
+            if !self.select_contents_item(lp, candidate, selected, None, false) {
                 break;
             }
             if component != Component::Container && !find_nonempty(items, position, mode) {
@@ -178,7 +186,7 @@ impl crate::game::ServerGame<'_> {
             return changed;
         }
         component.store(self.res.items(), &mut stack, slots);
-        if self.slot_set(parent, Some(stack)) {
+        if self.slot_set(lp, parent, Some(stack)) {
             changed
         } else {
             0

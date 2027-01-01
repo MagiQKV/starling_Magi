@@ -1,0 +1,4 @@
+sunrise-gameplay game::server_side::lan_actions_server::packets::held_and_unlit_click_tests::a_click_on_an_unlit_or_unloaded_column_is_refused lib daily child-process
+sunrise-gameplay game::server_side::lan_actions_server::packets::held_and_unlit_click_tests::a_click_waits_for_the_awaited_teleport lib daily child-process
+sunrise-gameplay game::server_side::lan_actions_server::packets::held_and_unlit_click_tests::a_click_waits_while_the_guest_is_landing lib daily child-process
+sunrise-gameplay game::server_side::lan_actions_server::packets::held_and_unlit_click_tests::a_creative_start_never_loads_a_column_on_the_tick lib daily child-process

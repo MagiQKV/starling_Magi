@@ -10,6 +10,7 @@ use mod_api::{
 use std::cell::{Cell, RefCell};
 use sunrise_client_gameplay::game::ClientGame;
 use sunrise_gameplay::game::{ServerGame, native_guest_turn_tests::with_guests};
+use sunrise_gameplay_common::game::SideGame as _;
 use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_items::items::ItemStack;
 use sunrise_protocol::packets::{
@@ -135,26 +136,35 @@ fn held(inventory: &[(usize, Option<ItemStack>)], carried: Option<ItemStack>) ->
 }
 
 /// The client's prediction of `click` on its `InventoryMenu`, from `before`: what it leaves.
-fn predicted(game: &ClientGame<'_>, before: &Held, click: (usize, i32, Input)) -> Held {
+fn predicted(game: &mut ClientGame<'_>, before: &Held, click: (usize, i32, Input)) -> Held {
     let mut menu = Menu::new(Kind::Inventory);
     for (i, stack) in before.0.iter().enumerate() {
         menu.set_player_item(i, stack.clone());
     }
     menu.carried = before.1.clone();
-    menu.click(&game.menu_env(), click.0 as i32, click.1, click.2)
-        .unwrap();
+    game.with_here(|game, lp| {
+        let at = game.at_ref(lp);
+        menu.click(&game.menu_env(lp, &at), click.0 as i32, click.1, click.2)
+            .unwrap();
+    });
     let inventory = (0..36).map(|i| menu.player_item(i).cloned()).collect();
     (inventory, menu.carried.clone())
 }
 
 /// Guest 12 clicks window 0 from `before` on the server: what it is left with.
-fn served(game: &mut ServerGame<'_>, before: &Held, click: (usize, i32, Input)) -> Held {
-    let hub = &mut game.server.lan.as_mut().unwrap().hub;
-    hub.guests.update(0, |guest| {
-        guest.inventory[..36].clone_from_slice(&before.0);
-        guest.carried = before.1.clone();
-    });
-    let state = hub.guests[0].menu_state;
+fn served(
+    game: &mut ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    before: &Held,
+    click: (usize, i32, Input),
+) -> Held {
+    let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+    {
+        let common = &mut game.server.players.get_mut(key).unwrap().common;
+        common.inventory[..36].clone_from_slice(&before.0);
+        common.carried = before.1.clone();
+    }
+    let state = game.server.lan.as_ref().unwrap().hub.guests[0].menu_state;
     let input = match click.2 {
         Input::Pickup => 0,
         Input::QuickMove => 1,
@@ -162,6 +172,7 @@ fn served(game: &mut ServerGame<'_>, before: &Held, click: (usize, i32, Input)) 
         other => panic!("{other:?} is not clicked here"),
     };
     game.lan_guest_packet(
+        lp,
         12,
         Serverbound::ContainerClick(ContainerClick {
             container: 0,
@@ -173,8 +184,8 @@ fn served(game: &mut ServerGame<'_>, before: &Held, click: (usize, i32, Input)) 
             carried: None,
         }),
     );
-    let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
-    (guest.inventory[..36].to_vec(), guest.carried.clone())
+    let common = &game.server.players.get(key).unwrap().common;
+    (common.inventory[..36].to_vec(), common.carried.clone())
 }
 
 /// `click` from `before`, predicted on a real client and served on a real server: both must
@@ -190,14 +201,20 @@ fn refused_on_both_sides(cases: &[(Held, (usize, i32, Input))]) {
         }
     });
     with_guests(|server| {
-        assert!(
-            server.server.lan.as_ref().unwrap().hub.guests[0]
-                .menu
-                .is_none()
-        );
-        for (before, click) in cases {
-            assert_eq!(served(server, before, *click), *before, "served {click:?}");
-        }
+        server.with_turn(|server, lp| {
+            assert!(
+                server.server.lan.as_ref().unwrap().hub.guests[0]
+                    .menu
+                    .is_none()
+            );
+            for (before, click) in cases {
+                assert_eq!(
+                    served(server, lp, before, *click),
+                    *before,
+                    "served {click:?}"
+                );
+            }
+        })
     });
 }
 
@@ -229,10 +246,12 @@ fn locked_hotbar_slots_refuse_a_click_a_shift_click_a_pickup_and_a_swap_on_both_
             );
         });
         with_guests(|server| {
-            assert_eq!(
-                served(server, &carrying, (HOTBAR + 5, 0, Input::Pickup)),
-                placed
-            );
+            server.with_turn(|server, lp| {
+                assert_eq!(
+                    served(server, lp, &carrying, (HOTBAR + 5, 0, Input::Pickup)),
+                    placed
+                );
+            });
         });
     });
 }
@@ -256,15 +275,17 @@ fn a_handled_inventory_click_skips_the_default_click() {
         r.menu_part(INVENTORY_MENU, Clicks);
     }
     with_inventory_mods(vec![("clicks", clicks)], |game| {
-        CLICKED.with(|clicked| clicked.borrow_mut().clear());
-        let holding = held(&[(9, stack("minecraft:stone", 5))], None);
-        HANDLES.set(true);
-        assert_eq!(served(game, &holding, (9, 0, Input::Pickup)), holding);
-        // Left to the game, the same click takes the stone.
-        HANDLES.set(false);
-        let taken = held(&[], stack("minecraft:stone", 5));
-        assert_eq!(served(game, &holding, (9, 0, Input::Pickup)), taken);
-        assert_eq!(CLICKED.with(|clicked| clicked.borrow().clone()), [9, 9]);
+        game.with_turn(|game, lp| {
+            CLICKED.with(|clicked| clicked.borrow_mut().clear());
+            let holding = held(&[(9, stack("minecraft:stone", 5))], None);
+            HANDLES.set(true);
+            assert_eq!(served(game, lp, &holding, (9, 0, Input::Pickup)), holding);
+            // Left to the game, the same click takes the stone.
+            HANDLES.set(false);
+            let taken = held(&[], stack("minecraft:stone", 5));
+            assert_eq!(served(game, lp, &holding, (9, 0, Input::Pickup)), taken);
+            assert_eq!(CLICKED.with(|clicked| clicked.borrow().clone()), [9, 9]);
+        });
     });
 }
 
@@ -275,34 +296,41 @@ fn an_inventory_part_that_places_nothing_refuses_the_2x2_grid_a_recipe() {
         r.menu_part(INVENTORY_MENU, NoPlacement);
     }
     with_inventory_mods(vec![("grid", no_placement)], |game| {
-        let index = game.stations().recipe_index.clone();
-        let planks = index.first_display("minecraft:oak_planks").unwrap();
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .guests
-            .update(0, |guest| {
-                guest.dimension = "minecraft:overworld".into();
-                guest.loaded = true;
-                guest
-                    .recipe_book
-                    .add_recipes(&index, &["minecraft:oak_planks".to_owned()]);
-                guest.inventory[0] = stack("minecraft:oak_log", 3);
-            });
-        game.lan_guest_packet(
-            12,
-            Serverbound::PlaceRecipe(PlaceRecipe {
-                container: 0,
-                recipe: planks,
-                use_max: false,
-            }),
-        );
-        let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
-        assert_eq!(guest.craft_grid, [None, None, None, None]);
-        assert_eq!(guest.craft_result, None);
-        assert_eq!(guest.inventory[0], stack("minecraft:oak_log", 3));
+        game.with_turn(|game, lp| {
+            let index = game.stations().recipe_index.clone();
+            let planks = index.first_display("minecraft:oak_planks").unwrap();
+            game.server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |guest| {
+                    guest.dimension = "minecraft:overworld".into();
+                    guest.loaded = true;
+                });
+            let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+            let record = game.server.players.get_mut(key).unwrap();
+            record
+                .server
+                .data
+                .recipe_book
+                .add_recipes(&index, &["minecraft:oak_planks".to_owned()]);
+            record.common.inventory[0] = stack("minecraft:oak_log", 3);
+            game.lan_guest_packet(
+                lp,
+                12,
+                Serverbound::PlaceRecipe(PlaceRecipe {
+                    container: 0,
+                    recipe: planks,
+                    use_max: false,
+                }),
+            );
+            let record = game.server.players.get(key).unwrap();
+            assert_eq!(record.server.craft2, [None, None, None, None]);
+            assert_eq!(record.server.craft2_result, None);
+            assert_eq!(record.common.inventory[0], stack("minecraft:oak_log", 3));
+        });
     });
 }
 

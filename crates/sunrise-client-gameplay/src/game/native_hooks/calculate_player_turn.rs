@@ -6,12 +6,14 @@ impl crate::game::ClientGame<'_> {
     /// for this turn only; the options are unchanged. Client-side.
     pub(in crate::game) fn native_calculate_player_turn(
         &self,
+        lp: &crate::game::ClientTurn,
         player_entity_id: i32,
         player_uuid: u128,
         mouse_sensitivity: &mut f64,
         cinematic_camera_enabled: &mut bool,
     ) {
         self.fire_calculate_player_turn(
+            lp,
             player_entity_id,
             player_uuid,
             mouse_sensitivity,

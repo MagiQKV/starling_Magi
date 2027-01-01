@@ -48,29 +48,35 @@ fn game(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
+    game.with_turn(|game, lp| {game.build_registries();
     game.set_allow_commands(true);
-    game.world
+    lp.common.lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.block_ticks
+    lp.common.lv
+        .block_ticks
         .add_empty_chunk(ChunkPos::new(0, 0))
         .unwrap();
-    assert!(game.run_command("fill 0 99 0 15 99 15 stone"));
+    assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
     // The sensor joins the listeners through the level's own index.
-    game.sculk_prepare();
-    assert!(game.run_command("setblock 8 100 8 sculk_sensor"));
-    game.sculk_sync_index();
+    game.sculk_prepare(lp);
+    assert!(game.run_command(lp, "setblock 8 100 8 sculk_sensor"));
+    game.sculk_sync_index(lp);
     assert!(game.run_command(
-        "summon pig 5.5 100 8.5 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Health:10f,UUID:[I;100,0,0,1]}"
-    ));
+        lp, "summon pig 5.5 100 8.5 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Health:10f,UUID:[I;100,0,0,1]}"
+    ));});
     game
 }
 
 /// What `data get block 8 100 8 <path>` says, if anything.
-fn read(game: &mut sunrise_gameplay::game::ServerGame<'_>, path: &str) -> Option<String> {
+fn read(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    path: &str,
+) -> Option<String> {
     game.server.chat_capture = Some(Vec::new());
-    let ok = game.run_command(&format!("data get block 8 100 8 {path}"));
+    let ok = game.run_command(lp, &format!("data get block 8 100 8 {path}"));
     let said = game.server.chat_capture.take().unwrap_or_default();
     ok.then(|| {
         said.iter()
@@ -84,20 +90,22 @@ fn read(game: &mut sunrise_gameplay::game::ServerGame<'_>, path: &str) -> Option
 fn a_saved_vibration_names_its_source() {
     let mut game_resources = None;
     let mut game = game(&mut game_resources);
-    assert!(game.run_command("damage 00000064-0000-0000-0000-000000000001 1"));
-    let game_event = read(&mut game, "listener.selector.event.game_event").unwrap();
-    assert!(
-        game_event.ends_with("\"minecraft:entity_damage\""),
-        "{game_event}"
-    );
-    let source = read(&mut game, "listener.selector.event.source");
-    assert!(
-        source
-            .as_deref()
-            .is_some_and(|s| s.ends_with("[I; 100, 0, 0, 1]")),
-        "the damaged pig is the source: {source:?}"
-    );
-    assert!(read(&mut game, "listener.selector.event.projectile_owner").is_none());
+    game.with_turn(|game, lp| {
+        assert!(game.run_command(lp, "damage 00000064-0000-0000-0000-000000000001 1"));
+        let game_event = read(game, lp, "listener.selector.event.game_event").unwrap();
+        assert!(
+            game_event.ends_with("\"minecraft:entity_damage\""),
+            "{game_event}"
+        );
+        let source = read(game, lp, "listener.selector.event.source");
+        assert!(
+            source
+                .as_deref()
+                .is_some_and(|s| s.ends_with("[I; 100, 0, 0, 1]")),
+            "the damaged pig is the source: {source:?}"
+        );
+        assert!(read(game, lp, "listener.selector.event.projectile_owner").is_none());
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

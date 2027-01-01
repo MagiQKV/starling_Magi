@@ -16,6 +16,7 @@ impl ClientGame<'_> {
     /// `nested` stack (a bundle's, a crossbow's projectile) has no player.
     pub(in crate::game::client_side) fn stack_attribute_tooltip(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: &ItemStack,
         shown: bool,
         nested: bool,
@@ -30,8 +31,9 @@ impl ClientGame<'_> {
         modifiers.extend(self.active_enchantment_definitions().modifier_rows(stack));
         let player_base = (!nested).then(|| {
             [
-                self.player_attribute_base("minecraft:attack_damage", 1.0),
+                self.player_attribute_base(lp, "minecraft:attack_damage", 1.0),
                 self.player_attribute_base(
+                    lp,
                     "minecraft:attack_speed",
                     sunrise_sim::attack_strength::BASE_ATTACK_SPEED,
                 ),
@@ -46,15 +48,16 @@ impl ClientGame<'_> {
         // `AttributeUtil.addAttributeTooltips`: the one builder the recipe search shares,
         // with the mods' skipped modifiers and added lines. A nested stack has no player.
         let listener = crate::game::native_hooks::HookedAttributeTooltips::new(
+            lp,
             self,
-            (!nested).then(|| (self.own_uuid(), self.own_entity_id())),
+            (!nested).then(|| (self.own_uuid(lp), self.own_entity_id(lp))),
         );
         let listener: &dyn AttributeTooltipListener = if mod_callbacks {
             &listener
         } else {
             &NoAttributeListener
         };
-        let style = |attribute: &str| self.attribute_style(attribute, !nested);
+        let style = |attribute: &str| self.attribute_style(lp, attribute, !nested);
         let translate = |k: &str| self.common.pack.names.display_get(k);
         attribute_tooltip(
             stack, &modifiers, &context, shown, listener, &translate, &style,
@@ -67,6 +70,7 @@ impl ClientGame<'_> {
     /// recipe search has no player.
     pub(in crate::game) fn attribute_style(
         &self,
+        lp: &crate::game::ClientTurn,
         attribute: &str,
         player: bool,
     ) -> Option<AttributeStyle> {
@@ -78,14 +82,15 @@ impl ClientGame<'_> {
         Some(AttributeStyle {
             tooltip: registered.tooltip.clone(),
             player_base: (player && registered.tooltip.base_modifier.is_some()).then(|| {
-                self.player_attribute_base(attribute, registered.definition.default_value())
+                self.player_attribute_base(lp, attribute, registered.definition.default_value())
             }),
         })
     }
 
     /// `Player.getAttributeBaseValue`: the attribute's default where the player has none.
-    fn player_attribute_base(&self, name: &str, default: f64) -> f64 {
-        self.common
+    fn player_attribute_base(&self, lp: &crate::game::ClientTurn, name: &str, default: f64) -> f64 {
+        lp.common
+            .pl
             .player
             .as_ref()
             .and_then(|player| {

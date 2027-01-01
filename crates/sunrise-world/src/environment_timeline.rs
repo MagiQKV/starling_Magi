@@ -556,7 +556,7 @@ pub struct Timeline {
     pub clock: String,
     pub period: Option<i32>,
     pub tracks: Vec<Track>,
-    pub time_markers: BTreeMap<String, TimelineMarker>,
+    pub time_markers: BTreeMap<String, TimelineMarker>, // LOOKUP
 }
 
 impl Timeline {
@@ -591,7 +591,7 @@ impl Timeline {
                 tracks.push(Track::parse(attribute, track).map_err(|e| format!("{id}: {e}"))?);
             }
         }
-        let mut time_markers = BTreeMap::new();
+        let mut time_markers = BTreeMap::new(); // LOOKUP
         if let Some(raw_markers) = obj.get("time_markers") {
             let map = raw_markers
                 .as_object()
@@ -605,6 +605,7 @@ impl Timeline {
             }
         }
         if let Some(period) = period {
+            // ORDER-FREE: sorted keys
             for (id, marker) in &time_markers {
                 if marker.ticks < 0 || marker.ticks >= period {
                     return Err(format!("Time Marker {id} must be in range [0; {period})"));
@@ -637,9 +638,10 @@ impl Timeline {
     pub fn validate_registry<'a>(
         timelines: impl IntoIterator<Item = (&'a str, &'a Timeline)>,
     ) -> Vec<(String, String)> {
-        let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new(); // LOOKUP
         let mut errors = Vec::new();
         for (id, timeline) in timelines {
+            // ORDER-FREE: sorted keys
             for marker in timeline.time_markers.keys() {
                 if !seen.insert((timeline.clock.as_str(), marker.as_str())) {
                     errors.push((

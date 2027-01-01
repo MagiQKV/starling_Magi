@@ -43,8 +43,8 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// The screen uses the completed cache, with the same holder definitions for search text.
-    pub fn refresh_creative_tabs(&mut self) {
-        let Ok(lists) = self.build_creative(self.creative_permissions()) else {
+    pub fn refresh_creative_tabs(&mut self, lp: &mut crate::game::ClientTurn) {
+        let Ok(lists) = self.build_creative(lp, self.creative_permissions(lp)) else {
             return;
         };
         if let Some(published) = &self.common.creative_contents.published

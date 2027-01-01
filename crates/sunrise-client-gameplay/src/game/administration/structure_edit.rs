@@ -414,14 +414,16 @@ impl crate::game::ClientGame<'_> {
     /// `BlockEntityWithBoundingBoxRenderer`: structure and test-instance boxes within `Reach`.
     pub(in crate::game::client_side) fn bounding_box_gizmos(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: [f64; 3],
         g: &mut Gizmos,
     ) {
-        let game_master = self.common.can_use_game_master_blocks() || self.common.spectator();
+        let game_master =
+            self.common.can_use_game_master_blocks(&lp.common) || self.common.spectator(&lp.common);
         let facts = self.common.res.facts();
         let render_distance = self.effective_render_distance();
         let camera_at = glam::DVec3::from_array(camera);
-        for (pos, entity) in self.common.world.block_entities.boxes() {
+        for (pos, entity) in lp.common.lv.world.block_entities.boxes() {
             let block = [pos.0, pos.1, pos.2];
             let drawn = |reach: Reach| reach.should_render(block, camera_at, render_distance);
             let (mode, area) = match entity {
@@ -433,8 +435,9 @@ impl crate::game::ClientGame<'_> {
                         continue;
                     }
                     // TestInstanceBlockEntity.renderMode: BOX.
-                    let padding = self.side_test_holder_padding(*pos);
-                    let (offset, size) = b.renderable_box(padding, self.side_test_rotation(*pos));
+                    let padding = self.side_test_holder_padding(lp, *pos);
+                    let (offset, size) =
+                        b.renderable_box(padding, self.side_test_rotation(lp, *pos));
                     (
                         RenderMode::Box,
                         sunrise_level::structure_block::RenderableBox { offset, size },
@@ -452,7 +455,7 @@ impl crate::game::ClientGame<'_> {
                     for y in 0..sy {
                         for z in 0..sz {
                             let at = [0, 1, 2].map(|i| block[i] + area.offset[i] + [x, y, z][i]);
-                            let state = self.common.world.block(at[0], at[1], at[2]);
+                            let state = lp.common.lv.world.block(at[0], at[1], at[2]);
                             let kind = if facts.is_air(state) {
                                 Some(InvisibleBlock::Air)
                             } else {
@@ -476,13 +479,17 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `LocalPlayer.openStructureBlock`.
-    pub(in crate::game::client_side) fn open_structure_block(&mut self, pos: Pos) {
-        let Some(BlockEntity::StructureBlock(b)) = self.common.world.block_entities.get(&pos)
+    pub(in crate::game::client_side) fn open_structure_block(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: Pos,
+    ) {
+        let Some(BlockEntity::StructureBlock(b)) = lp.common.lv.world.block_entities.get(&pos)
         else {
             return;
         };
         let editor = StructureEditor::new(b);
-        self.open_block_editor(pos, Box::new(editor));
+        self.open_block_editor(lp, pos, Box::new(editor));
     }
 }
 

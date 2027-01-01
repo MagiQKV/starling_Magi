@@ -53,11 +53,15 @@ fn with_game<R>(f: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>) -> R
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    });
     Some(f(&mut game))
 }
 
@@ -73,6 +77,7 @@ fn record(f: impl FnOnce()) -> Vec<(&'static str, [f64; 3], Option<Who>)> {
 /// as `/setblock` leaves them.
 fn place_shelf(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     occupied: &[usize],
     books: &[usize],
 ) {
@@ -89,12 +94,12 @@ fn place_shelf(
         );
     }
     let id = registry.id(&state).unwrap();
-    game.world.set(POS[0], POS[1], POS[2], id).unwrap();
+    lp.common.lv.world.set(POS[0], POS[1], POS[2], id).unwrap();
     let mut shelf = ChiseledBookshelf::default();
     for &slot in books {
         shelf.items[slot] = Some(ItemStack::new("minecraft:book", 1));
     }
-    game.world.block_entities.insert(
+    lp.common.lv.world.block_entities.insert(
         (POS[0], POS[1], POS[2]),
         BlockEntity::ChiseledBookshelf(Box::new(shelf)),
     );
@@ -102,16 +107,29 @@ fn place_shelf(
 
 /// `ChiseledBookShelfBlock.getAnalogOutputSignal`: the last slot touched, plus
 /// one, as a comparator beside the shelf reads it.
-fn signal(game: &sunrise_gameplay::game::ServerGame<'_>) -> i32 {
+fn signal(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> i32 {
     let registry = game.pack.assets.registry;
-    let state = game.world.block(POS[0], POS[1], POS[2]);
+    let state = lp.common.lv.world.block(POS[0], POS[1], POS[2]);
     let at = BlockPos::new(POS[0], POS[1], POS[2]);
-    shelf_signal(&game.world, registry, state, at, Direction::South).expect("a chiseled bookshelf")
+    shelf_signal(&lp.common.lv.world, registry, state, at, Direction::South)
+        .expect("a chiseled bookshelf")
 }
 
 /// The slot `updateState` last stored.
-fn last_slot(game: &sunrise_gameplay::game::ServerGame<'_>) -> i32 {
-    match game.world.block_entities.get(&(POS[0], POS[1], POS[2])) {
+fn last_slot(
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> i32 {
+    match lp
+        .common
+        .lv
+        .world
+        .block_entities
+        .get(&(POS[0], POS[1], POS[2]))
+    {
         Some(BlockEntity::ChiseledBookshelf(b)) => b.last_slot,
         other => panic!("no chiseled bookshelf: {other:?}"),
     }
@@ -124,20 +142,28 @@ fn last_slot(game: &sunrise_gameplay::game::ServerGame<'_>) -> i32 {
 #[ignore = "daily"]
 fn a_book_written_over_a_book_makes_its_slot_the_last_touched() {
     let Some((posted, slot, signal)) = with_game(|game| {
-        place_shelf(game, &[2], &[2]);
-        assert!(
-            game.run_command("item replace block 8 64 8 container.0 with minecraft:book"),
-            "slot 0 takes a book"
-        );
-        assert_eq!(last_slot(game), 0);
-        assert_eq!(signal(game), 1);
-        let posted = record(|| {
+        game.with_turn(|game, lp| {
+            place_shelf(game, lp, &[2], &[2]);
             assert!(
-                game.run_command("item replace block 8 64 8 container.2 with minecraft:book"),
-                "slot 2 takes a book over its own"
+                game.run_command(
+                    lp,
+                    "item replace block 8 64 8 container.0 with minecraft:book"
+                ),
+                "slot 0 takes a book"
             );
-        });
-        (posted, last_slot(game), signal(game))
+            assert_eq!(last_slot(game, lp), 0);
+            assert_eq!(signal(game, lp), 1);
+            let posted = record(|| {
+                assert!(
+                    game.run_command(
+                        lp,
+                        "item replace block 8 64 8 container.2 with minecraft:book"
+                    ),
+                    "slot 2 takes a book over its own"
+                );
+            });
+            (posted, last_slot(game, lp), signal(game, lp))
+        })
     }) else {
         return;
     };
@@ -153,31 +179,33 @@ fn a_book_written_over_a_book_makes_its_slot_the_last_touched() {
 #[ignore = "daily"]
 fn an_empty_slot_clicked_as_occupied_still_plays_the_pickup() {
     let Some((posted, sounds)) = with_game(|game| {
-        place_shelf(game, &[2], &[]);
-        // `SelectableSlotContainer.getHitSlot` on the front face, three columns
-        // by two rows: column 2, row 0 is slot 2.
-        let hit = Hit {
-            pos: POS,
-            face: [0, 0, 1],
-            point: [8.8, 64.75, 9.0],
-            inside: false,
-        };
-        game.start_audio_capture();
-        let posted = record(|| {
+        game.with_turn(|game, lp| {
+            place_shelf(game, lp, &[2], &[]);
+            // `SelectableSlotContainer.getHitSlot` on the front face, three columns
+            // by two rows: column 2, row 0 is slot 2.
+            let hit = Hit {
+                pos: POS,
+                face: [0, 0, 1],
+                point: [8.8, 64.75, 9.0],
+                inside: false,
+            };
+            game.start_audio_capture();
+            let posted = record(|| {
+                assert!(
+                    game.use_hand(lp, Some(&hit)).unwrap(),
+                    "removeBook answers SUCCESS"
+                );
+            });
+            let sounds = std::mem::take(&mut game.server.pending_sounds);
+            game.stop_audio_capture();
             assert!(
-                game.use_hand(Some(&hit)).unwrap(),
-                "removeBook answers SUCCESS"
+                lp.common.lv.bodies.items.iter().len() == 0,
+                "an empty stack drops nothing"
             );
-        });
-        let sounds = std::mem::take(&mut game.server.pending_sounds);
-        game.stop_audio_capture();
-        assert!(
-            game.entities.dropped.is_empty(),
-            "an empty stack drops nothing"
-        );
-        assert_eq!(last_slot(game), -1, "nothing came out of the slot");
-        assert_eq!(signal(game), 0);
-        (posted, sounds)
+            assert_eq!(last_slot(game, lp), -1, "nothing came out of the slot");
+            assert_eq!(signal(game, lp), 0);
+            (posted, sounds)
+        })
     }) else {
         return;
     };

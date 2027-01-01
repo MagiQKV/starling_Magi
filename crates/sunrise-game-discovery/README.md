@@ -23,8 +23,9 @@ and never build it. No game feature names, platform dependencies or unsafe code.
   candidates for production callers. Test context comes from an integration test target, `#[test]`, or a
   `#[cfg(test)]` gate (including a `test` requirement within `all(...)`) on an item, its enclosing impl or
   type, or a containing module. Macro token scans skip struct field labels but still scan their values.
-  The scanner does not follow dependencies or model lexical shadowing, macro expansion, general receiver types,
-  or other `cfg` predicates. `tools/ci/check_ignored_test_rows.py` applies the policy.
+  The scanner does not follow dependencies or model `let` and closure lexical shadowing (a function
+  parameter name does shadow a same-named module item), macro expansion, general receiver types, or other
+  `cfg` predicates. `tools/ci/check_ignored_test_rows.py` applies the policy.
 
 The game's modules are ordinary `mod` items: `game.rs` names each module of `game/<area>/` with a `#[path]`, so an area
 folder groups files without becoming a module.

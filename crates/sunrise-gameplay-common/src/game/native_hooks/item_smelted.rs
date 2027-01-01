@@ -9,8 +9,12 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// and pops experience (`AbstractFurnaceBlockEntity.awardUsedRecipesAndPopExperience`);
     /// on the client it fires with `HostSide::Client` during menu click
     /// prediction without awarding experience. Both logical sides.
-    fn native_item_smelted(&mut self, call: mod_api::__private::ItemSmeltedCall<'_>) {
-        crate::game::native_hooks::fire::FireHooks::fire_item_smelted(self, call);
+    fn native_item_smelted(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        call: mod_api::__private::ItemSmeltedCall<'_>,
+    ) {
+        crate::game::native_hooks::fire::FireHooks::fire_item_smelted(self, lp, call);
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> GameHooks<'__sg> for G {}

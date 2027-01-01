@@ -139,7 +139,8 @@ event.commands.push(Command::new("pocket").executes(|host, source, _| {
     let CommandSource::Player { player, .. } = source else {
         return Err(Text::translate("mymod.commands.player_required", vec![]).into());
     };
-    player.entity().teleport_to_level(host, "mymod:pocket", [8.5, 100.0, 8.5], None)
+    player.body(host)
+        .and_then(|body| body.entity().teleport_to_level(host, "mymod:pocket", [8.5, 100.0, 8.5], None))
         .then_some(1)
         .ok_or_else(|| Text::translate("mymod.commands.teleport_failed", vec![]).into())
 }));
@@ -243,7 +244,7 @@ use core::ops::ControlFlow::Continue;
 
 let mut recipients = Vec::new();
 let _ = level.visit_online_players(host, &mut |player| {
-    if player.entity().position(host).is_some_and(|pos| pos[1] > min_y) {
+    if player.body(host).and_then(|body| body.entity().position(host)).is_some_and(|pos| pos[1] > min_y) {
         recipients.push(player);
     }
     Continue(())
@@ -430,8 +431,10 @@ box of a parked level, as Applied Energistics 2's spatial storage does when it s
 with a plot of its own level, a server hook calls `LevelRef::visit_entities_in_parked`, which
 gives each entity with its position. It takes the `ServerHost` mutably, so the visitor only
 collects; `EntityRef::teleport_to_level` and `EntityRef::discard` then move or remove each entity
-from its own level, in the same tick as the hook's block writes there. Both refuse a parked
-level's entity inside a Host transaction.
+from its own level, in the same tick as the hook's block writes there. Inside a Host
+transaction both still work: a removal is staged in the entity's level and the root commit
+performs it, so an abort leaves the entity, while a teleport is written at once and an abort
+does not move the entity back.
 
 ```rust,ignore
 use core::ops::ControlFlow;

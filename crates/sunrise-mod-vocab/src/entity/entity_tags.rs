@@ -1,26 +1,58 @@
 use std::fmt;
-use sunrise_core::nbt::Tag;
+use sunrise_core::{
+    java_hash_set::JavaHashSet,
+    nbt::{JavaString, Tag},
+};
 
-// no wire: borrows the live entity's saved tags from the host.
-/// A borrowed view of an entity's scoreboard tags (`Entity.entityTags()`).
-/// Equality compares set membership by exact UTF-16 code units, ignoring order and
-/// duplicates. Debug output lists the string tags in saved order.
-///
-/// For an ordered comparison, use `a.iter_utf16().eq(b.iter_utf16())`. To match
-/// the old `Vec<String>` equality, map both iterators through
-/// [`String::from_utf16_lossy`] before comparing them.
+// no wire: borrows the live entity's tags from the host.
+/// A borrowed view of an entity's scoreboard tags (`Entity.entityTags()`), compared as a set by exact UTF-16 units.
 // exhaustive: its field is private
 #[derive(Clone, Copy)]
-pub struct EntityTags<'a>(&'a [Tag]);
+pub struct EntityTags<'a>(Backing<'a>);
+
+#[derive(Clone, Copy)]
+enum Backing<'a> {
+    Saved(&'a [Tag]),
+    Set(&'a JavaHashSet<JavaString>),
+}
+
+enum Units<A, B> {
+    Saved(A),
+    Set(B),
+}
+
+impl<'a, A, B> Iterator for Units<A, B>
+where
+    A: Iterator<Item = &'a [u16]>,
+    B: Iterator<Item = &'a [u16]>,
+{
+    type Item = &'a [u16];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Saved(units) => units.next(),
+            Self::Set(units) => units.next(),
+        }
+    }
+}
 
 impl<'a> EntityTags<'a> {
-    /// Visit string tags in saved order as their exact UTF-16 code units.
-    /// Non-string entries are skipped. An unpaired surrogate is not replaced.
+    // hidden: only the game constructs a live tag view; not API for mod authors.
+    #[doc(hidden)]
+    /// Borrow a live tag set; the game's tag authority is the only caller.
+    pub fn from_set(set: &'a JavaHashSet<JavaString>) -> Self {
+        Self(Backing::Set(set))
+    }
+
+    /// Visit tags in the backing order (saved list or set traversal) as their exact UTF-16 units; an unpaired surrogate is kept.
     pub fn iter_utf16(self) -> impl Iterator<Item = &'a [u16]> {
-        self.0.iter().filter_map(|tag| match tag {
-            Tag::String(text) => Some(text.0.as_slice()),
-            _ => None,
-        })
+        match self.0 {
+            Backing::Saved(tags) => Units::Saved(tags.iter().filter_map(|tag| match tag {
+                Tag::String(text) => Some(text.0.as_slice()),
+                _ => None,
+            })),
+            Backing::Set(set) => Units::Set(set.iter().map(|tag| tag.0.as_slice())),
+        }
     }
 
     /// Whether the view contains no string tags.
@@ -28,11 +60,22 @@ impl<'a> EntityTags<'a> {
         self.iter_utf16().next().is_none()
     }
 
-    /// Compare a Rust string's UTF-16 code units with the saved tags without
-    /// allocating or replacing unpaired surrogates.
+    /// Compare a Rust string's UTF-16 units with the tags without allocating or replacing unpaired surrogates.
     pub fn contains(&self, tag: &str) -> bool {
-        self.iter_utf16()
-            .any(|units| units.iter().copied().eq(tag.encode_utf16()))
+        match self.0 {
+            Backing::Set(set) => sunrise_core::nbt::with_key(tag, |key| set.contains(key)),
+            Backing::Saved(_) => self
+                .iter_utf16()
+                .any(|units| units.iter().copied().eq(tag.encode_utf16())),
+        }
+    }
+
+    /// Whether a tag has exactly these UTF-16 code units.
+    pub fn contains_utf16(&self, tag: &[u16]) -> bool {
+        match self.0 {
+            Backing::Set(set) => set.contains(tag),
+            Backing::Saved(_) => self.iter_utf16().any(|units| units == tag),
+        }
     }
 }
 
@@ -56,14 +99,12 @@ impl Eq for EntityTags<'_> {}
 
 /// Lend the game's saved tag list without exposing NBT to mods.
 pub fn borrow_entity_tags(tags: &[Tag]) -> EntityTags<'_> {
-    EntityTags(tags)
+    EntityTags(Backing::Saved(tags))
 }
 
 #[cfg(test)]
 #[test]
 fn entity_tag_view_preserves_saved_order_and_exact_strings() {
-    use sunrise_core::nbt::JavaString;
-
     let saved = [
         Tag::String(JavaString(vec![0xD800])),
         Tag::Byte(7),
@@ -86,8 +127,6 @@ fn entity_tag_view_preserves_saved_order_and_exact_strings() {
 #[cfg(test)]
 #[test]
 fn entity_tag_view_equality_uses_exact_utf16_set_membership() {
-    use sunrise_core::nbt::JavaString;
-
     let surrogate = Tag::String(JavaString(vec![0xD800]));
     let x = Tag::String("x".into());
     let original = [surrogate.clone(), Tag::Byte(7), x.clone()];
@@ -110,4 +149,26 @@ fn entity_tag_view_equality_uses_exact_utf16_set_membership() {
         tags,
         borrow_entity_tags(&[Tag::String("\u{fffd}".into()), x])
     );
+}
+
+#[cfg(test)]
+#[test]
+fn entity_tag_set_view_iterates_traversal_order_and_matches_the_saved_view() {
+    let mut set = JavaHashSet::default();
+    set.extend([JavaString(vec![0xD800]), JavaString::from("x")]);
+    let view = EntityTags::from_set(&set);
+    let traversal: Vec<&[u16]> = set.iter().map(|tag| tag.0.as_slice()).collect();
+    assert_eq!(view.iter_utf16().collect::<Vec<_>>(), traversal);
+    assert!(!view.is_empty() && EntityTags::from_set(&JavaHashSet::default()).is_empty());
+    assert!(view.contains_utf16(&[0xD800]) && view.contains("x"));
+    assert!(!view.contains_utf16(&[0xFFFD]) && !view.contains("\u{fffd}"));
+    let saved = [
+        Tag::String("x".into()),
+        Tag::Byte(1),
+        Tag::String(JavaString(vec![0xD800])),
+    ];
+    assert_eq!(view, borrow_entity_tags(&saved));
+    assert_eq!(borrow_entity_tags(&saved), view);
+    assert_ne!(view, borrow_entity_tags(&saved[..1]));
+    assert_eq!(format!("{view:?}").matches('[').count(), 3);
 }

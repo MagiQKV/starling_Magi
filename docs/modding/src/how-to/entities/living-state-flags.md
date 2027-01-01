@@ -38,6 +38,29 @@ handle, on a client and for a kind with no sprinting flag. The read also answers
 predicted flag, or a tracked entity's synced one. It is the flag `Entity.isSprinting` reads, not
 the player's sprint key: a player's own client sets its flag again from its input.
 
+## Pose
+
+`EntityRef::pose` reads `Entity.getPose` and `EntityRef::set_pose(host, pose, hold)` sets it (`Entity.setPose`,
+server only), so a mod can lay a mob down or make an entity crawl. `pose` is a `Pose`; the entity's box and eye height
+follow `getDimensions(pose)` at once and the pose goes out to the clients as the synched `DATA_POSE`. Sleeping is the
+fixed 0.2 box of every living entity, a player's box follows `Avatar.POSES`, and any other pose gives a mob its own
+default box. It returns `false` for a stale handle, on a client, for a kind with no pose (items, armor stands,
+projectiles), for a pose a player cannot take (a player takes `Standing`, `FallFlying`, `Sleeping`, `Swimming`,
+`SpinAttack` and `Crouching`), for a warden, breeze or camel, which read their pose from their own state, for a
+mannequin, whose pose is its avatar stance, and for a sleeping villager (wake it with `stop_sleeping` first). Unlike
+vanilla's `refreshDimensions`, it does not move the entity out of a block a grown box now overlaps.
+
+The engine's own pose updates decide how long a pose lasts:
+
+- A player's pose is recomputed every tick (`Player.updatePlayerPose`, from `Player.getDesiredPose`: sleeping,
+  gliding, swimming, sneaking). A pose set with `hold: false` is taken back at the next tick. With `hold: true` that update
+  leaves the pose as set, fitting or not, until a later `set_pose` call without `hold` releases it; the held pose is also
+  what the other players are sent.
+- A mob keeps the pose it was given until something sets it again. `hold` has no effect on a mob, and a mob AI that sets
+  its own pose (a frog's, a goat's or a cat's) does so on its next step.
+- A remote player's own client predicts its pose itself every tick, so a held pose is shown to the other players, not
+  in that player's own first-person view.
+
 ## No gravity
 
 `EntityRef::no_gravity(host)` reads `Entity.isNoGravity` and

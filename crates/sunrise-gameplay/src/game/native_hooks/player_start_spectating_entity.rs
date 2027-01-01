@@ -4,10 +4,11 @@ impl crate::game::ServerGame<'_> {
     /// (`ServerPlayer.setCamera`) and their client was told. Server-side.
     pub(in crate::game) fn native_player_start_spectating_entity(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         name: &str,
         entity_id: i32,
     ) {
-        self.fire_player_start_spectating_entity(player, name, entity_id);
+        self.fire_player_start_spectating_entity(lp, player, name, entity_id);
     }
 }

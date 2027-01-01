@@ -335,6 +335,9 @@ pub trait GuiCanvas {
         argb: u32,
     ) -> Result<(), GuiDrawError>;
 
+    /// Fill `[x, y, w, h]` with the opaque screen-projected End portal starfield (sorted corners, current pose/scissor).
+    fn end_portal(&mut self, rect: [f32; 4]) -> Result<(), GuiDrawError>;
+
     /// Draw living entity `entity` standing in `view.rect` (`[x0, y0, x1, y1]`, local GUI
     /// pixels), `view.size` GUI pixels a block, turned as `view.look` says, under the current
     /// pose and scissor: vanilla's `InventoryScreen.extractEntityInInventoryFollowsMouse`

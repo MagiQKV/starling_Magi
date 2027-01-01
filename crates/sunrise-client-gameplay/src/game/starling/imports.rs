@@ -652,7 +652,7 @@ fn pixels(ui: &mut Ui<'_>, art: &[&str], cx: f32, cy: f32, cell: f32) {
 
 impl crate::game::ClientGame<'_> {
     /// The inbox, a few times a second, from the frame; the banner's sounds.
-    pub(in crate::game) fn poll_imports(&mut self) {
+    pub(in crate::game) fn poll_imports(&mut self, lp: &mut crate::game::ClientTurn) {
         #[cfg(target_os = "android")]
         self.poll_wardrobe_import();
         if !self.button_image_wait() {
@@ -665,7 +665,7 @@ impl crate::game::ClientGame<'_> {
                     "Minecraft resources imported",
                     "Restart the game to use them".into(),
                 ),
-                Some(Kind::ResourcePack) => self.refresh_pack_lists(),
+                Some(Kind::ResourcePack) => self.refresh_pack_lists(lp),
                 // The Mods page lists it at once; a mod with code runs as soon as it is turned on.
                 Some(Kind::Mod | Kind::NativeMod) => self.start_mods(),
                 // A skin is worn at once (Skin Customization's Choose a File...).
@@ -678,7 +678,7 @@ impl crate::game::ClientGame<'_> {
                 Some(Kind::Controls) => {
                     if let Some(path) = self.client.imports.controls.take() {
                         #[cfg(target_os = "android")]
-                        self.touch_layout_imported(&path);
+                        self.touch_layout_imported(lp, &path);
                         #[cfg(not(target_os = "android"))]
                         let _ = path;
                     }

@@ -15,27 +15,38 @@ fn courtship(mates: &[[f64; 3]]) -> Option<(bool, Option<[i32; 3]>)> {
         .iter()
         .enumerate()
         .map(|(i, [x, y, z])| {
-            let mut p = Mob::new(i as u32 + 2, kind.clone(), Vec3::new(*x, *y, *z), 0.0);
+            let mut p = TestMob::new(i as u32 + 2, kind.clone(), Vec3::new(*x, *y, *z), 0.0);
             p.extra.in_love = 600;
-            p.seen(None, &crate::items::Items::empty())
+            p.seen(
+                &crate::mobs::EmptyRides,
+                None,
+                &crate::items::Items::empty(),
+            )
         })
         .collect();
     let mut out = None;
     crate::mobs::world::with_built_test_world(&seen, shelf, |w, _| {
-        let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
-        m.extra.in_love = 600;
-        m.ground.on_ground = true;
+        let TestMob {
+            mut mob,
+            mut base,
+            mut synced,
+            ..
+        } = TestMob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+        mob.extra.in_love = 600;
+        base.flags.set(BaseFlags::ON_GROUND, true);
         let mut damage = crate::health::TestLevel::new(0);
         let mut events = Vec::new();
         let mut cx = Cx {
+            base: &mut base,
+            synced: &mut synced,
             w,
             level: &mut damage.level(),
             events: &mut events,
         };
-        let mut goals = std::mem::take(&mut m.ai.goals);
-        goals.tick(&mut m, &mut cx);
-        m.ai.goals = goals;
-        out = Some((m.ai.goals.is_running("Breed"), m.ai.nav.target_pos));
+        let mut goals = std::mem::take(&mut mob.ai.goals);
+        goals.tick(&mut mob, &mut cx);
+        mob.ai.goals = goals;
+        out = Some((mob.ai.goals.is_running("Breed"), mob.ai.nav.target_pos));
     });
     out
 }

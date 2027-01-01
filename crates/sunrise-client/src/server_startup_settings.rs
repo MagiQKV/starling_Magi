@@ -24,6 +24,7 @@ pub(super) fn load(path: &Path) -> (SimSettings, Workers) {
     const EXTRAS: &str = "sunrise-extras.txt";
     const GRAPHICS: &str = "sunrise-graphics.txt";
     let parent = path.parent();
+    // Every build reads both files: none of a server's settings in them is an extra (docs/forking.md).
     let extras = parent.map_or_else(String::new, |dir| match engine::read(&dir.join(EXTRAS)) {
         Ok(None) => String::new(),
         Ok(Some(read)) => {
@@ -211,5 +212,66 @@ mod tests {
         assert_eq!(bare_cr.simulation_distance, 9);
         assert!(bare_cr.main_hand_left);
         assert!(bare_cr.auto_jump);
+    }
+
+    /// A server folder with both of Sunrise's own files, every value off its default.
+    fn extras_folder() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let on = ParallelTickMode::On.name();
+        std::fs::write(
+            dir.path().join("sunrise-extras.txt"),
+            "noAi:true\nagentControl:true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("sunrise-graphics.txt"),
+            format!("parallelTick:{on}\nworkers:3\nbatteryMode:true\n"),
+        )
+        .unwrap();
+        let path = dir.path().join("options.txt");
+        (dir, path)
+    }
+
+    /// Every server build takes its speed-ups and agent settings from both files.
+    #[test]
+    fn every_server_build_reads_its_speed_ups_and_agent_settings() {
+        let (_dir, path) = extras_folder();
+        let (settings, workers) = load(&path);
+        assert!(settings.no_ai && settings.agent_control);
+        assert_eq!(settings.parallel_tick, ParallelTickMode::On);
+        assert_eq!(workers.count(), 3);
+    }
+
+    /// With no worker count set, battery mode halves the automatic one, rounding up.
+    #[test]
+    fn every_server_build_halves_its_automatic_workers_in_battery_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("sunrise-graphics.txt"),
+            "batteryMode:true\n",
+        )
+        .unwrap();
+        let (_, workers) = load(&dir.path().join("options.txt"));
+        let auto = sunrise_threads::jobs::default_threads();
+        assert_eq!(workers.count(), auto.div_ceil(2));
+    }
+
+    /// A dedicated launch, client-enabled binaries included, starts from this reader and leaves the desktop's HDR marker.
+    #[test]
+    fn every_server_build_starts_a_dedicated_launch_from_the_server_reader() {
+        use super::super::StartupSettings;
+        let (dir, path) = extras_folder();
+        let marker = dir.path().join("sunrise-hdr-pending");
+        std::fs::write(&marker, "driver\n").unwrap();
+        let role = sunrise_gameplay_common::execution_role::ExecutionRole::DedicatedServer;
+        let (settings, workers) = match StartupSettings::load(role, &path) {
+            StartupSettings::Server(settings, workers) => (settings, workers),
+            #[cfg(feature = "client")]
+            StartupSettings::Desktop(_) => panic!("a dedicated launch took the desktop's reader"),
+        };
+        assert!(settings.no_ai && settings.agent_control);
+        assert_eq!(settings.parallel_tick, ParallelTickMode::On);
+        assert_eq!(workers.count(), 3);
+        assert!(marker.is_file());
     }
 }

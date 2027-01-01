@@ -4,7 +4,7 @@
 //! (`SyncData::effect_meta`); an effect's colour is read on every call, as
 //! resource packs can change it while the world is open (`set_pack_colors`).
 
-use std::collections::HashMap;
+use crate::fast_hash::FxHashMap;
 use sunrise_protocol::entity_data::{Particle, ParticleData};
 
 /// The `minecraft:particle_type` registry id of each particle type an effect
@@ -12,7 +12,7 @@ use sunrise_protocol::entity_data::{Particle, ParticleData};
 /// registry lacks.
 #[derive(Default)]
 pub(crate) struct ParticleTypeIds {
-    ids: HashMap<String, Option<i32>>,
+    ids: FxHashMap<String, Option<i32>>, // LOOKUP
 }
 
 impl ParticleTypeIds {

@@ -30,28 +30,32 @@ mod player_game_mode_changed_tests {
         let mods: mod_api::Mods = vec![ModEntry::new("lobby", Box::new(Lobby))].into();
         mod_platform::testing::with_mods(mods, || {
             sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
-                let mode = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                    game.server
-                        .lan
-                        .as_ref()
-                        .unwrap()
-                        .hub
-                        .guest(13)
-                        .unwrap()
-                        .game_mode
-                };
-                game.as_guest(13, |g| {
-                    g.set_game_mode(GameMode::Survival);
-                    assert!(g.set_game_mode(GameMode::Creative));
-                    assert_eq!(g.mode, GameMode::Adventure);
-                })
-                .unwrap();
-                assert_eq!(mode(game), GameMode::Adventure.id());
-                let changed = game
-                    .as_guest(13, |g| g.set_game_mode(GameMode::Spectator))
+                game.with_turn(|game, lp| {
+                    let mode = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+                        let key = game
+                            .server
+                            .lan
+                            .as_ref()
+                            .unwrap()
+                            .hub
+                            .guest(13)
+                            .unwrap()
+                            .player;
+                        game.server.players.get(key).unwrap().mode_view().mode
+                    };
+                    game.as_player(lp, 13, |g, lp| {
+                        g.set_game_mode(lp, GameMode::Survival);
+                        assert!(g.set_game_mode(lp, GameMode::Creative));
+                        assert_eq!(lp.common.pl.mode, GameMode::Adventure);
+                    })
                     .unwrap();
-                assert!(!changed, "a redirect to the current mode is no change");
-                assert_eq!(mode(game), GameMode::Adventure.id());
+                    assert_eq!(mode(game), GameMode::Adventure);
+                    let changed = game
+                        .as_player(lp, 13, |g, lp| g.set_game_mode(lp, GameMode::Spectator))
+                        .unwrap();
+                    assert!(!changed, "a redirect to the current mode is no change");
+                    assert_eq!(mode(game), GameMode::Adventure);
+                });
             });
         });
     }
@@ -98,16 +102,20 @@ mod player_game_mode_changed_tests {
         let mods: mod_api::Mods = vec![ModEntry::new("lobby", Box::new(Lobby))].into();
         mod_platform::testing::with_mods(mods, || {
             sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
-                let sent = watch_modes(game);
-                game.as_guest(13, |g| assert!(g.set_game_mode(GameMode::Creative)))
+                game.with_turn(|game, lp| {
+                    let sent = watch_modes(game);
+                    game.as_player(lp, 13, |g, lp| {
+                        assert!(g.set_game_mode(lp, GameMode::Creative))
+                    })
                     .unwrap();
-                // Adventure's id is 2.
-                assert_eq!(sent(), [2.0]);
-                let changed = game
-                    .as_guest(13, |g| g.set_game_mode(GameMode::Spectator))
-                    .unwrap();
-                assert!(!changed);
-                assert!(sent().is_empty());
+                    // Adventure's id is 2.
+                    assert_eq!(sent(), [2.0]);
+                    let changed = game
+                        .as_player(lp, 13, |g, lp| g.set_game_mode(lp, GameMode::Spectator))
+                        .unwrap();
+                    assert!(!changed);
+                    assert!(sent().is_empty());
+                });
             });
         });
     }
@@ -138,9 +146,13 @@ mod player_game_mode_changed_tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
-                game.as_guest(13, |g| assert!(g.set_game_mode(GameMode::Creative)))
+                game.with_turn(|game, lp| {
+                    game.as_player(lp, 13, |g, lp| {
+                        assert!(g.set_game_mode(lp, GameMode::Creative))
+                    })
                     .unwrap();
-                assert_eq!(*heard.lock().unwrap(), [GameMode::Adventure]);
+                    assert_eq!(*heard.lock().unwrap(), [GameMode::Adventure]);
+                });
             });
         });
     }

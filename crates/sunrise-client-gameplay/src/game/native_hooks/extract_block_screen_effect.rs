@@ -7,6 +7,7 @@ impl crate::game::ClientGame<'_> {
     /// using the overlay's state and position and the world and player interpolation values.
     pub(in crate::game) fn native_extract_block_screen_effect(
         &self,
+        lp: &crate::game::ClientTurn,
         effect: mod_api::BlockScreenEffect,
         state: mod_api::BlockState,
         pos: BlockPos,
@@ -16,6 +17,7 @@ impl crate::game::ClientGame<'_> {
         renderer: &mut Option<mod_api::__private::SelectedBlockScreenEffectRenderer>,
     ) {
         self.fire_extract_block_screen_effect(
+            lp,
             effect,
             state,
             pos,

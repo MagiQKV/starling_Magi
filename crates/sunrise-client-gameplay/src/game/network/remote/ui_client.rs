@@ -3,15 +3,19 @@ use super::*;
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
     /// Connecting / loading screens; true when it covered the frame.
-    pub fn remote_overlay(&mut self, batch: &mut HudBatch) -> bool {
-        if !self.remote_screen_up() {
+    pub fn remote_overlay(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) -> bool {
+        if !self.remote_screen_up(lp) {
             return false;
         }
         let Some(r) = &self.client.remote else {
             return false;
         };
         let loading = r.level_load.is_active();
-        if self.common.player.is_some() && !loading {
+        if lp.common.pl.player.is_some() && !loading {
             return false;
         }
         let (w, h) = (batch.width, batch.height);
@@ -51,6 +55,7 @@ impl crate::game::ClientGame<'_> {
             begin_loading_screen();
             if r.level_load.transition_screen().is_some() {
                 if self.draw_dimension_transition_screen(
+                    lp,
                     batch,
                     &r.level_load,
                     progress.map(|_| self.client.loading_progress),
@@ -72,7 +77,7 @@ impl crate::game::ClientGame<'_> {
             }
             return true;
         }
-        let cancel = self.connect_cancel((w, h)).is_some();
+        let cancel = self.connect_cancel(lp, (w, h)).is_some();
         // ConnectScreen.extractRenderState: "Joining the world" every 2 s (a
         // server's: single player's isn't joined through ConnectScreen).
         if self.client.integrated.is_none()
@@ -117,40 +122,61 @@ impl crate::game::ClientGame<'_> {
     /// hit has no attacker side; but `RemotePlayer.hurtClient` is true, so a
     /// hit on another player runs the attacker's side: a critical hit's
     /// particles and `causeExtraKnockback` (`remote_attacker_knockback`).
-    pub(in crate::game) fn remote_player_attack(&mut self, mob: usize) {
+    pub(in crate::game) fn remote_player_attack(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mob: sunrise_sim::store::key::EntityKey,
+    ) {
         // Java dispatches this through the target's RemotePlayer type. The
         // level_players map is profile bookkeeping and can lag the entity;
         // mobs must stay out because their hurtClient returns false.
-        if self.common.entities.mobs[mob].kind.id != "minecraft:player" {
+        if lp
+            .common
+            .lv
+            .bodies
+            .mobs
+            .get(mob)
+            .is_none_or(|m| m.kind.id != "minecraft:player")
+        {
             return;
         }
-        let (damage, strength) = self.remote_attack_damage();
+        let (damage, strength) = self.remote_attack_damage(lp);
         // attackVisualEffects: a RemotePlayer's hurtClient is true, so a
         // critical hit (full strength, canCriticalAttack) with damage left
         // after baseDamageScaleFactor runs LocalPlayer.crit, this client's
         // own CRIT emitter beside the one the server's Animate brings.
         // magicBoost is 0 on a client, so no ENCHANTED_HIT one.
-        if damage * (0.2 + strength * strength * 0.8) > 0.0 && self.common.critical_attack(strength)
+        let riding = self.remote_riding();
+        if damage * (0.2 + strength * strength * 0.8) > 0.0
+            && self.common.critical_attack(&lp.common, strength, riding)
         {
             use sunrise_level::particle_options::{ParticleOptions, ParticleType};
-            let m = &self.common.entities.mobs[mob];
-            self.client.particles.0.tracking_emitter(
-                ParticleOptions::simple(ParticleType::Crit),
-                TrackingTarget::Entity(m.core.id as i32),
-                mob_tracking_body(m),
-                None,
-            );
+            if let (Some(m), Some(base), Some(wire)) = (
+                lp.common.lv.bodies.mobs.get(mob),
+                self.client.replica_store.base(mob),
+                self.client.replicas.wire_of_key(mob),
+            ) {
+                self.client.particles.0.tracking_emitter(
+                    ParticleOptions::simple(ParticleType::Crit),
+                    TrackingTarget::Entity(wire.wire()),
+                    mob_tracking_body(m, base),
+                    None,
+                );
+            }
         }
-        self.remote_attacker_knockback(damage, strength);
+        self.remote_attacker_knockback(lp, damage, strength);
     }
     /// The inventory key when the vehicle owns its screen.
-    pub(in crate::game) fn remote_request_mount_inventory(&self) {
+    pub(in crate::game) fn remote_request_mount_inventory(&self, lp: &crate::game::ClientTurn) {
         if let Some(r) = &self.client.remote {
-            self.send(S::PlayerCommand(play::PlayerCommand {
-                id: r.entity_id,
-                action: 5,
-                data: 0,
-            }));
+            self.send(
+                lp,
+                S::PlayerCommand(play::PlayerCommand {
+                    id: r.entity_id,
+                    action: 5,
+                    data: 0,
+                }),
+            );
         }
     }
 }

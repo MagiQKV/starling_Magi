@@ -1,0 +1,5 @@
+# The daily tests of sunrise-client-gameplay: each is #[ignore = "daily"] in its source and runs once a day in the daily run,
+# where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted; tools/ci/move_to_daily.py writes them.
+sunrise-client-gameplay game::client_side::remote_camera::camera_tests::a_frame_camera_turns_with_its_facing lib daily resources
+sunrise-client-gameplay game::client_side::remote_camera::camera_tests::a_server_camera_follows_a_tracked_display lib daily resources
+sunrise-client-gameplay game::client_side::remote_camera::camera_tests::a_server_camera_takes_any_entity_the_level_holds lib daily resources

@@ -1,0 +1,3 @@
+ids = ["hook:recipe_book_changed"]
+why = "A client mod caching known_recipes or recipe_book_ids had no signal when the server changed the player's recipe book, so its numbering went stale until it happened to re-query."
+migrate = "Listen to recipe_book_changed and re-query known_recipes and recipe_book_ids in the handler. It fires once per applied server book update, including the join sync once the window has its player."

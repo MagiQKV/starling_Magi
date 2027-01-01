@@ -24,7 +24,10 @@ mod switch;
 mod tests;
 pub mod view;
 
-use super::{guest::Guest, hub::Hub};
+use super::{
+    guest::Guest,
+    hub::{Hub, levels::HubLevelId},
+};
 use crate::ticket_levels::ViewedTicket;
 use areas::{Areas, ChunkArea, ChunkAreaMode, ChunkAreaRefusal, ViewedCaps};
 use std::collections::BTreeMap;
@@ -65,9 +68,9 @@ impl Drop for Counted {
 pub struct Viewed {
     areas: Areas,
     /// The `(loaded, ticking)` chunks the areas hold in each level they name.
-    counts: BTreeMap<String, (u32, u32)>,
+    counts: BTreeMap<String, (u32, u32)>, // LOOKUP
     /// The viewed levels open on the client, by dimension.
-    pub(super) views: BTreeMap<String, View>,
+    pub(super) views: BTreeMap<String, View>, // LOOKUP
     /// Its own level past its view.
     pub(in crate::lan) own: own::Own,
     /// The levels its client was told at Login: before revision 4 a viewed level is named by its
@@ -211,6 +214,7 @@ impl Hub {
                 v.areas.insert(owner.to_owned(), areas);
             }
             v.counts = counts;
+            // ORDER-FREE: sets a flag on every view
             for view in v.views.values_mut() {
                 view.dirty = true;
             }
@@ -284,13 +288,10 @@ impl Hub {
                 .any(|g| g.viewed.views.contains_key(dimension))
     }
 
-    /// Whether a player's client views the level in place.
-    pub fn viewed_here(&self) -> bool {
-        self.viewed.active()
-            && self
-                .guests
-                .iter()
-                .any(|g| g.views_level(&self.config.dimension))
+    /// Whether a player's client views `level`.
+    pub fn viewed_here(&self, level: HubLevelId) -> bool {
+        let dimension = self.row(level).key.id();
+        self.viewed.active() && self.guests.iter().any(|g| g.views_level(dimension))
     }
 
     /// The level `dimension` closed (a runtime level unloaded or deleted): each client that
@@ -312,11 +313,12 @@ impl Hub {
         }
     }
 
-    /// The view of the level in place `g`'s client holds, if it holds one.
-    pub(super) fn view_here<'g>(&self, g: &'g Guest) -> Option<&'g View> {
-        if !g.views_level(&self.config.dimension) {
+    /// The view of `level` `g`'s client holds, if it holds one.
+    pub(super) fn view_here<'g>(&self, level: HubLevelId, g: &'g Guest) -> Option<&'g View> {
+        let dimension = self.row(level).key.id();
+        if !g.views_level(dimension) {
             return None;
         }
-        g.viewed.view(&self.config.dimension)
+        g.viewed.view(dimension)
     }
 }

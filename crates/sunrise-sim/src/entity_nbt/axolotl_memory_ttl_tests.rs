@@ -1,7 +1,18 @@
 use super::*;
+use crate::mobs::MobSyncedWork;
 
 fn memory<'a>(tag: &'a Tag, key: &str) -> Option<&'a Tag> {
     tag.get("Brain")?.get("memories")?.get(key)
+}
+
+fn entity() -> EntityBase {
+    EntityBase::new(
+        mod_api::EntityId::new(1).unwrap(),
+        mod_api::__private::entity_types::PIG,
+        [0; 4],
+        Vec3::ZERO,
+        crate::store::base::DEFAULT_MAX_AIR,
+    )
 }
 
 #[test]
@@ -23,11 +34,13 @@ fn integer_memory_saves_keep_finite_ttl_and_drop_it_after_a_permanent_write() {
             let ty = Arc::make_mut(&mut kind);
             ty.id = "minecraft:axolotl".into();
             ty.species = crate::mobs::Species::Axolotl;
-            let mut mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
-            restore_axolotl_memories(&mut mob, &raw);
+            let mut mob = Mob::new(kind, 0.0);
+            restore_axolotl_memories(&mut mob, &entity(), &raw);
+            let synced = MobSyncedWork::for_mob(&mob, None);
             let saved = mob_to_nbt(
                 &mob,
-                [0; 4],
+                &entity(),
+                synced.read(),
                 Some(&raw),
                 None,
                 |_| None,
@@ -47,7 +60,8 @@ fn integer_memory_saves_keep_finite_ttl_and_drop_it_after_a_permanent_write() {
             }
             let saved = mob_to_nbt(
                 &mob,
-                [0; 4],
+                &entity(),
+                synced.read(),
                 Some(&raw),
                 None,
                 |_| None,

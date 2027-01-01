@@ -460,6 +460,7 @@ struct RoomMemo {
 #[derive(Default)]
 pub struct ScreenBuildState {
     pub current: Option<ScreenBuild>,
+    geometry: Option<sunrise_client::window::GuiGeometry>,
     /// The frame's effects answer, while this frame asked for one.
     effects: std::cell::Cell<Option<EffectsMemo>>,
     /// The frame's `screen_room` answer, while this frame asked for one.
@@ -469,6 +470,18 @@ pub struct ScreenBuildState {
 }
 
 impl ScreenBuildState {
+    #[inline(always)]
+    fn use_geometry(&mut self, geometry: Option<sunrise_client::window::GuiGeometry>) -> bool {
+        if self.geometry == geometry {
+            return false;
+        }
+        self.geometry = geometry;
+        self.current = None;
+        self.effects.set(None);
+        self.room.set(None);
+        true
+    }
+
     /// A fresh overlay instance must build even when its kind is unchanged.
     pub fn reopened(&mut self) {
         self.current = None;
@@ -623,8 +636,20 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Framebuffer size and GUI projection, including before the renderer is initialized.
+    #[allow(dead_code)]
     pub fn gui_frame_now(&self) -> ([u32; 2], GuiSize) {
-        let framebuffer = self.client.renderer.0.as_ref().map_or_else(
+        let frame = self.gui_frame();
+        (frame.target, frame.gui)
+    }
+
+    #[inline(always)]
+    pub fn gui_frame(&self) -> sunrise_client::window::GuiFrame {
+        self.gui_frame_for(self.gui_target())
+    }
+
+    #[inline(always)]
+    fn gui_target(&self) -> [u32; 2] {
+        self.client.renderer.0.as_ref().map_or_else(
             || {
                 self.client.window.0.as_ref().map_or([1280, 720], |window| {
                     let size = window.inner_size();
@@ -632,34 +657,26 @@ impl crate::game::ClientGame<'_> {
                 })
             },
             |renderer| [renderer.config.width, renderer.config.height],
-        );
-        let inputs = self.client.settings.gui_scale_inputs();
-        (
-            framebuffer,
-            GuiSize::new(framebuffer, inputs.requested, inputs.unicode),
         )
     }
 
     /// `Screen.init`/`Screen.resize` builds the open screen, and drops it when it closes.
-    pub fn build_screen(&mut self) {
-        self.build_screen_at(self.gui_frame_now().0);
+    pub fn build_screen(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.build_screen_at(lp, self.gui_target());
     }
 
-    pub fn build_screen_at(&mut self, framebuffer: [u32; 2]) {
+    pub fn build_screen_at(&mut self, lp: &mut crate::game::ClientTurn, framebuffer: [u32; 2]) {
         let shown = self.client.screen != Screen::Playing
             || self.client.title.0.is_some()
             || self.screen_over_playing();
-        let inputs = self.client.settings.gui_scale_inputs();
-        let gui = GuiSize::new(framebuffer, inputs.requested, inputs.unicode);
-        // Starling: on a phone the interface is laid out at its own scale (the safe zones).
-        #[cfg(target_os = "android")]
-        let gui = {
-            let batch = self.interface_batch(framebuffer);
-            GuiSize {
-                size: [batch.width as u32, batch.height as u32],
-                ..gui
-            }
-        };
+        let frame = self.gui_frame_for(framebuffer);
+        let state = &mut self.client.screen_state.0;
+        if state.build.use_geometry(frame.geometry()) {
+            state.regions.0 = None;
+            state.regions.1.clear();
+            state.drawn_book_tabs.set(None);
+        }
+        let gui = frame.gui;
         let identity = self
             .client
             .title
@@ -668,23 +685,20 @@ impl crate::game::ClientGame<'_> {
             .map(|title| title.mode.id())
             .or_else(|| {
                 self.screen_over_playing()
-                    .then(|| self.observed_screen_view().map(|view| view.id))
+                    .then(|| self.observed_screen_view(lp).map(|view| view.id))
                     .flatten()
             });
         // Validate the assigned mod book before its flags can affect any
         // cached origin, slot rectangles or exclusion areas.
-        if self.native_screen_book().is_some() {
-            self.ensure_mod_book_displays();
+        if self.native_screen_book(lp).is_some() {
+            self.ensure_mod_book_displays(lp);
         }
         // The container screens' layout is a build input: the frame's own
         // state, and the mods' effects answer, compared here so the panels and
         // the exclusion never disagree by a frame.
         let container = (shown
             && matches!(self.client.screen, Screen::Inventory | Screen::Creative))
-        .then(|| {
-            let batch = self.interface_batch(framebuffer);
-            self.container_layout_inputs(&batch)
-        });
+        .then(|| self.container_layout_inputs_in(lp, frame.size()));
         let container = container.and_then(|inputs| {
             let unchanged = self
                 .client
@@ -710,8 +724,7 @@ impl crate::game::ClientGame<'_> {
                                     && old.slot_inputs == inputs.slot_inputs
                             })
                 });
-            (!unchanged)
-                .then(|| self.build_container_layout(&self.interface_batch(framebuffer), inputs))
+            (!unchanged).then(|| self.build_container_layout_in(lp, frame.size(), inputs))
         });
         // The pause menu's inputs can change while it is open: a server's
         // links or a custom-additions dialog arriving. Compare them here and
@@ -758,6 +771,7 @@ impl crate::game::ClientGame<'_> {
     /// window. The book's tabs join them as painted (`publish_screen_regions`).
     fn collect_screen_regions(
         &self,
+        lp: &crate::game::ClientTurn,
         screen: Screen,
         layout: &ContainerLayout,
         width: f32,
@@ -765,7 +779,7 @@ impl crate::game::ClientGame<'_> {
     ) {
         use mod_api::{ScreenRegion, ScreenRegionKind};
         if let Some(book) = layout.book
-            && !self.book_covers_menu(width)
+            && !self.book_covers_menu(lp, width)
         {
             out.push(ScreenRegion::new(ScreenRegionKind::RecipeBook, book));
         }
@@ -793,6 +807,7 @@ impl crate::game::ClientGame<'_> {
     /// input hooks then read it until the next draw.
     pub(in crate::game::client_side) fn publish_screen_regions(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         batch: &HudBatch,
         region_screen: Option<Screen>,
     ) {
@@ -804,7 +819,7 @@ impl crate::game::ClientGame<'_> {
         if let Some(screen) = shown
             && let Some(layout) = self.built_container(batch)
         {
-            self.collect_screen_regions(screen, layout, batch.width, &mut regions);
+            self.collect_screen_regions(lp, screen, layout, batch.width, &mut regions);
             if screen == Screen::Inventory
                 && let Some(tabs) = tabs
             {
@@ -830,18 +845,23 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
-    /// The build's container layout, when it holds `batch`'s size.
+    /// The build's container layout, when it holds the current GUI size.
     pub fn built_container(
         &self,
         batch: &sunrise_client::hud::HudBatch,
     ) -> Option<&ContainerLayout> {
+        self.built_container_in(batch.size())
+    }
+
+    #[inline(always)]
+    pub fn built_container_in(&self, gui: (f32, f32)) -> Option<&ContainerLayout> {
         self.client
             .screen_state
             .0
             .build
             .current
             .as_ref()?
-            .container(batch.width, batch.height)
+            .container(gui.0, gui.1)
     }
 
     /// The build's pause layout, when it holds `(width, height)`.
@@ -1102,6 +1122,347 @@ mod tests {
             assert_eq!(build.rect, [0.0, 0.0, batch.width, batch.height]);
             assert!(matches!(build.layout, BuildLayout::Empty));
         }
+    }
+
+    #[test]
+    fn frame_and_legacy_hud_match_at_odd_targets() {
+        use sunrise_client::window::{GuiFrame, PointerSpace};
+
+        for (target, requested, unicode) in [
+            ([641, 481], 0, false),
+            ([853, 479], 1, true),
+            ([1279, 719], 2, false),
+            ([1921, 1081], 3, false),
+        ] {
+            let frame = GuiFrame::new(target, requested, unicode)
+                .with_pointer_space(PointerSpace::new([1927, 1083], 1.25));
+            let mut batch = HudBatch::for_frame(&frame);
+            let mut legacy = HudBatch::new(target, GuiScale { requested, unicode });
+            assert_eq!(frame.size(), (legacy.width, legacy.height));
+            assert_eq!(frame.scale(), legacy.scale);
+
+            let mut state = ScreenBuildState::default();
+            state.sync(Screen::Inventory, true, None, frame.gui, None);
+            let build = state.current.as_ref().unwrap();
+            assert_eq!(build.size, (legacy.width, legacy.height));
+            assert_eq!(build.scale, legacy.scale);
+
+            assert_eq!(batch.size(), legacy.size());
+            assert_eq!(batch.scale, legacy.scale);
+
+            let (right, bottom) = (legacy.width + 1.0, legacy.height + 1.0);
+            let quad = [[0.0, 0.0], [right, 0.0], [right, bottom], [0.0, bottom]];
+            for batch in [&mut batch, &mut legacy] {
+                batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
+            }
+            let bounds = legacy.visible_vertex_bounds(0);
+            assert!(bounds.is_some());
+            assert_eq!(batch.visible_vertex_bounds(0), bounds);
+
+            for point in [[0.0, -0.0], [1.25, -3.75], [legacy.width, legacy.height]] {
+                assert_eq!(
+                    frame.gui_to_target(point).map(f32::to_bits),
+                    point.map(|v| (v * legacy.scale).to_bits())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_safe_origin_rebuilds_the_same_content_extent() {
+        use sunrise_client::window::GuiFrame;
+
+        let first = GuiFrame::from_insets([853, 481], 1, false, Some([18, 7, 6, 3]));
+        let second = GuiFrame::from_insets([853, 481], 1, false, Some([6, 3, 18, 7]));
+        assert_eq!(first.gui, second.gui);
+        let mut state = ScreenBuildState::default();
+        assert!(state.use_geometry(first.geometry()));
+        state.sync(Screen::Paused, true, None, first.gui, None);
+        assert!(!state.use_geometry(first.geometry()));
+        assert!(state.use_geometry(second.geometry()));
+        state.sync(Screen::Paused, true, None, second.gui, None);
+        assert_eq!(state.builds, 2);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    #[ignore = "daily"]
+    fn resize_uses_the_renderer_target_and_reprojects_the_retained_cursor() {
+        use crate::game::native_entity_refs::tests::{test_window, with_client_game};
+        use sunrise_client::window::{PointerProjection, PointerSpace};
+        use winit::dpi::{PhysicalPosition, PhysicalSize};
+
+        sunrise_gameplay_common::game::in_own_process(
+            "game::client_side::screen_build::tests::resize_uses_the_renderer_target_and_reprojects_the_retained_cursor",
+            || {
+                with_client_game(|game| {
+                    let (_event_loop, window) = test_window([641, 481]);
+                    game.common.options.offscreen = true;
+                    let renderer = game.new_renderer(window.clone()).unwrap();
+                    game.client.window.0 = Some(window);
+                    game.set_renderer(renderer);
+                    game.client.settings.gui_scale = 2;
+                    game.client.settings.force_unicode = true;
+
+                    let live_size = PhysicalSize::new(641, 481);
+                    let window_space = PointerSpace::new(live_size.into(), 1.25);
+                    let retained = PointerSpace::new([853, 479], 1.5)
+                        .physical_sample(PhysicalPosition::new(413.0, 203.0));
+                    game.client.window_pointer_space.take();
+                    game.client.window_pointer_space.set(window_space).unwrap();
+                    game.client.window_cursor = Some(retained);
+
+                    let mut previous = None;
+                    for target in [[853, 479], [641, 481]] {
+                        game.client
+                            .renderer
+                            .0
+                            .as_mut()
+                            .unwrap()
+                            .resize(target[0], target[1]);
+                        let legacy_gui = GuiSize::new(target, 2, true);
+                        let resize = game.resize_state_of(live_size);
+                        assert_eq!(resize.size, live_size);
+                        assert_eq!(resize.gui_size, legacy_gui.size);
+
+                        let legacy = PointerProjection {
+                            gui: legacy_gui,
+                            window: window_space,
+                        }
+                        .project_pointer(retained);
+                        let projected = game.project_window_cursor(target).unwrap();
+                        assert_eq!(projected.pixel(), legacy.pixel());
+                        game.refresh_window_cursor();
+                        assert_eq!(game.client.cursor, legacy.subpixel());
+                        assert_ne!(Some(game.client.cursor), previous);
+                        previous = Some(game.client.cursor);
+                    }
+                });
+            },
+        );
+    }
+
+    #[cfg(feature = "client")]
+    mod safe_area_input {
+        use mod_api::{ClientHost, Flow, Hooks};
+        use std::sync::Mutex;
+
+        pub(super) static DRAGS: Mutex<Vec<[f32; 2]>> = Mutex::new(Vec::new());
+        pub(super) static WHEELS: Mutex<usize> = Mutex::new(0);
+
+        pub(super) fn with_game(run: impl FnOnce(&mut crate::game::ClientGame<'_>)) {
+            mod_platform::testing::with_mods(
+                vec![mod_api::ModEntry::new("safe_area_input", hooks())].into(),
+                || crate::game::native_entity_refs::tests::with_client_game(run),
+            );
+        }
+
+        #[derive(Default)]
+        struct Input;
+
+        #[mod_api::sunrise_mod]
+        impl Hooks for Input {
+            fn screen_mouse_dragged_pre(
+                &self,
+                _: &mut dyn ClientHost,
+                event: &mut mod_api::ScreenMouseDraggedPreEvent<'_>,
+            ) -> Flow {
+                DRAGS.lock().unwrap().push(event.delta);
+                Flow::Continue
+            }
+
+            fn screen_mouse_scrolled_pre(
+                &self,
+                _: &mut dyn ClientHost,
+                _: &mut mod_api::ScreenMouseScrolledPreEvent<'_>,
+            ) -> Flow {
+                *WHEELS.lock().unwrap() += 1;
+                Flow::Cancel
+            }
+        }
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    #[ignore = "daily"]
+    fn a_safe_area_keeps_pause_slot_and_chat_mouse_hits_on_their_draws() {
+        use crate::game::native_entity_refs::tests::test_window;
+        use crate::{game::client_side::event_loop::EventLoopCtl, input_trace::InputOrigin};
+        use sunrise_client::{
+            widgets::{self, Kind},
+            window::{GuiFrame, PointerProjection, PointerSpace},
+        };
+        use winit::{
+            dpi::PhysicalPosition,
+            event::{
+                DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+            },
+        };
+
+        struct Loop;
+        impl EventLoopCtl for Loop {
+            fn exit(&self) {}
+            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
+        }
+
+        sunrise_gameplay_common::game::in_own_process(
+            "game::client_side::screen_build::tests::a_safe_area_keeps_pause_slot_and_chat_mouse_hits_on_their_draws",
+            || {
+                safe_area_input::with_game(|game| {
+                    game.with_here(|game, lp| {
+                        let target = [853, 521];
+                        let (_event_loop, window) = test_window(target);
+                        game.common.options.offscreen = true;
+                        let mut renderer = game.new_renderer(window.clone()).unwrap();
+                        renderer.resize(target[0], target[1]);
+                        let window_id = window.id();
+                        game.client.window.0 = Some(window);
+                        game.set_renderer(renderer);
+                        lp.common
+                            .pl
+                            .player
+                            .set_live(sunrise_sim::motion::PlayerMotion::new(
+                                game.common.motion,
+                                sunrise_core::geometry::Vec3::ZERO,
+                            ));
+                        game.client.title.0 = None;
+                        let frame = GuiFrame::from_insets(target, 1, false, Some([35, 11, 7, 17]));
+                        game.client.settings.gui_scale = 1;
+                        game.client.settings.force_unicode = false;
+                        game.client.gui_safe_area = Some((
+                            target,
+                            sunrise_hooks::Insets {
+                                left: 35,
+                                top: 11,
+                                right: 7,
+                                bottom: 17,
+                            },
+                        ));
+                        assert_eq!(game.gui_frame_for(target).geometry(), frame.geometry());
+                        game.client.settings.gui_scale = 2;
+                        assert_eq!(game.gui_frame_for(target).scale(), 2.0);
+                        game.client.settings.gui_scale = 1;
+                        game.client.settings.force_unicode = true;
+                        assert_eq!(game.gui_frame_for(target).scale(), 2.0);
+                        game.client.settings.force_unicode = false;
+                        let space = PointerSpace::new(target, 1.0);
+                        let projection = PointerProjection::new(frame.with_pointer_space(space));
+                        let place = |game: &mut crate::game::ClientGame<'_>, at: [f32; 2]| {
+                            let [x, y] = frame.gui_to_target(at);
+                            game.set_window_cursor(
+                                space.physical_sample(PhysicalPosition::new(
+                                    f64::from(x),
+                                    f64::from(y),
+                                )),
+                                projection,
+                            );
+                            assert_eq!(game.client.cursor, (at[0], at[1]));
+                        };
+                        let mut batch = HudBatch::for_frame(&frame);
+
+                        game.client.screen = Screen::Paused;
+                        game.client.pause_menu = true;
+                        game.build_screen_at(lp, target);
+                        let event = |game: &mut crate::game::ClientGame<'_>,
+                                     lp: &mut crate::game::ClientTurn,
+                                     event| {
+                            game.handle_window_event_as(
+                                lp,
+                                &Loop,
+                                window_id,
+                                event,
+                                InputOrigin::Agent,
+                                None,
+                            );
+                        };
+                        let event_projection = game.pointer_projection(target);
+                        let moved = |x, y| WindowEvent::CursorMoved {
+                            device_id: DeviceId::dummy(),
+                            position: event_projection.window_pointer((x, y)),
+                        };
+                        let button = |state| WindowEvent::MouseInput {
+                            device_id: DeviceId::dummy(),
+                            state,
+                            button: MouseButton::Left,
+                        };
+                        let wheel = || WindowEvent::MouseWheel {
+                            device_id: DeviceId::dummy(),
+                            delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+                            phase: TouchPhase::Moved,
+                        };
+
+                        event(game, lp, moved(-15.0, 29.0));
+                        assert!(game.pointer_in_gui_margin());
+                        let presses = game.client.physical_presses;
+                        event(game, lp, button(ElementState::Pressed));
+                        event(game, lp, wheel());
+                        assert_eq!(game.client.physical_presses, presses);
+                        assert_eq!(*safe_area_input::WHEELS.lock().unwrap(), 0);
+                        event(game, lp, moved(25.0, 29.0));
+                        event(game, lp, button(ElementState::Released));
+                        assert_eq!(game.client.drag_button, None);
+                        assert!(safe_area_input::DRAGS.lock().unwrap().is_empty());
+
+                        event(game, lp, button(ElementState::Pressed));
+                        event(game, lp, moved(-15.0, 29.0));
+                        let drags = safe_area_input::DRAGS.lock().unwrap();
+                        assert_eq!(drags.len(), 1);
+                        assert!((drags[0][0] + 40.0).abs() < 0.05);
+                        assert_eq!(drags[0][1], 0.0);
+                        drop(drags);
+                        event(game, lp, button(ElementState::Released));
+                        assert_eq!(game.client.drag_button, None);
+
+                        game.client.captured = true;
+                        game.client.screen_grab = true;
+                        assert!(!game.pointer_in_gui_margin());
+                        event(game, lp, wheel());
+                        assert_eq!(*safe_area_input::WHEELS.lock().unwrap(), 1);
+                        game.client.screen_grab = false;
+                        game.client.captured = false;
+
+                        let (w, h) = frame.size();
+                        let &(x, y, width, _, _, _) = game
+                            .built_pause(w, h)
+                            .unwrap()
+                            .buttons
+                            .iter()
+                            .find(|button| button.4 == 1 && button.5)
+                            .unwrap();
+                        game.draw_pause_menu(lp, &mut batch);
+                        widgets::end_frame(1);
+                        assert!(
+                            widgets::last_drawn_targets()
+                                .iter()
+                                .any(|t| t.rect == [x, y, width, 20.0])
+                        );
+                        place(game, [x + width * 0.5, y + 10.0]);
+                        assert!(game.pause_click(lp).unwrap());
+                        assert_eq!(game.client.screen, Screen::Options);
+
+                        game.client.screen = Screen::Inventory;
+                        lp.common.pl.craft_size = 2;
+                        game.build_screen_at(lp, target);
+                        let (slot, [x, y, w, h]) = game.built_container(&batch).unwrap().slots[0];
+                        place(game, [x + w * 0.5, y + h * 0.5]);
+                        assert!(game.draw_inventory(lp, &mut batch));
+                        assert_eq!(game.inventory_target(lp).0, Some(slot));
+
+                        assert!(game.begin_chat_screen(lp, "hello", false));
+                        widgets::end_frame(2);
+                        game.draw_chat_screen(lp, &mut batch);
+                        widgets::end_frame(3);
+                        let field = widgets::last_targets()
+                            .into_iter()
+                            .find(|t| t.kind == Kind::Field)
+                            .unwrap();
+                        let (x, y) = field.center();
+                        place(game, [x, y]);
+                        assert!(game.chat_click(lp));
+                    })
+                })
+            },
+        );
     }
 
     /// The pause menu's layout is made when it opens and when it resizes, not

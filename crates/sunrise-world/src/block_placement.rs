@@ -86,12 +86,13 @@ impl<'r> BlockPlacementBindings<'r> {
     pub fn new(
         registry: &'r BlockRegistry,
         properties: &BlockPropertiesRegistry<'r>,
-        double_plants: &BTreeSet<String>,
-        mossy_carpets: &BTreeSet<String>,
+        double_plants: &BTreeSet<String>, // LOOKUP
+        mossy_carpets: &BTreeSet<String>, // LOOKUP
     ) -> io::Result<Self> {
         if !std::ptr::eq(registry, properties.registry()) {
             return Err(invalid("placement properties use another registry"));
         }
+        // ORDER-FREE: sorted keys, constant error
         for name in double_plants.iter().chain(mossy_carpets) {
             if registry.default_state(name).is_none() {
                 return Err(invalid("unknown placement definition"));

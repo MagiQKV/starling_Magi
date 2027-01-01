@@ -95,6 +95,7 @@ fn save_additional(
 pub trait BlockEntitySaveAdditionalGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     fn capture_block_entity_payload(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         pos: Pos,
         block: &str,
         row: &ModBlockEntity,
@@ -102,8 +103,9 @@ pub trait BlockEntitySaveAdditionalGameExt1<'__sg>: crate::game::SideGame<'__sg>
     ) -> Option<Compound> {
         // A detached unload column still has its live slots until after capture.
         self.capture_block_entity_payload_at(
+            lp,
             pos,
-            self.world.block_entities.generation(&pos),
+            lp.common.lv.world.block_entities.generation(&pos),
             block,
             row,
             items,
@@ -112,6 +114,7 @@ pub trait BlockEntitySaveAdditionalGameExt1<'__sg>: crate::game::SideGame<'__sg>
 
     fn capture_block_entity_payload_at(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         pos: Pos,
         generation: Option<u64>,
         block: &str,
@@ -120,16 +123,16 @@ pub trait BlockEntitySaveAdditionalGameExt1<'__sg>: crate::game::SideGame<'__sg>
     ) -> Option<Compound> {
         if self.is_logical_server()
             && mod_api::__private::has_part_hook(HookId::BlockEntitySaveAdditional)
-            && let Some(level) = self.level(self.dim.id())
+            && let Some(level) = self.level(lp, lp.common.lv.dim().id())
         {
-            let host = ReadLevel::new(self, level, &self.world);
+            let host = ReadLevel::new(lp, self, level, &lp.common.lv.world);
             save_additional(
                 level,
                 pos,
                 generation,
                 row,
                 items,
-                || owns_slots(&self.world, self.pack.assets.registry, block),
+                || owns_slots(&lp.common.lv.world, self.pack.assets.registry, block),
                 |id, entity, tag| {
                     let pos = [pos.0, pos.1, pos.2];
                     mod_api::dispatch_block_entity_save_additional(
@@ -146,6 +149,7 @@ pub trait BlockEntitySaveAdditionalGameExt1<'__sg>: crate::game::SideGame<'__sg>
     /// The handle still names the captured generation, but its level slot may be gone.
     fn encode_removed_block_entity(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         pos: Pos,
         entity: &BlockEntity,
         generation: Option<u64>,
@@ -153,20 +157,21 @@ pub trait BlockEntitySaveAdditionalGameExt1<'__sg>: crate::game::SideGame<'__sg>
         items: &sunrise_items::items::Items,
     ) -> Tag {
         block_entity_encode::encode_with(pos, entity, block, Default::default(), items, |row| {
-            self.capture_block_entity_payload_at(pos, generation, block, row, items)
+            self.capture_block_entity_payload_at(lp, pos, generation, block, row, items)
         })
     }
 
     /// Save the live entity for a command, a template, an item or a loot copy.
     fn encode_live_block_entity(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         pos: Pos,
         entity: &BlockEntity,
         block: &str,
         items: &sunrise_items::items::Items,
     ) -> Tag {
         block_entity_encode::encode_with(pos, entity, block, Default::default(), items, |row| {
-            self.capture_block_entity_payload(pos, block, row, items)
+            self.capture_block_entity_payload(lp, pos, block, row, items)
         })
     }
 }

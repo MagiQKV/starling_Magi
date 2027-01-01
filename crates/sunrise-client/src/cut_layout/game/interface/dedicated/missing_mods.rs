@@ -32,12 +32,14 @@ pub(crate) mod tests {
             std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap()),
             sunrise_gameplay_common::game::execution_role::ExecutionRole::DedicatedServer,
             |game| {
-                let refused = game
-                    .check_missing_mods(&dir, false)
-                    .unwrap_err()
-                    .to_string();
-                assert!(refused.contains(level_mods::ALLOW_FLAG), "{refused}");
-                assert!(game.check_missing_mods(&dir, true).is_ok());
+                game.with_turn(|game, lp| {
+                    let refused = game
+                        .check_missing_mods(lp, &dir, false)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(refused.contains(level_mods::ALLOW_FLAG), "{refused}");
+                    assert!(game.check_missing_mods(lp, &dir, true).is_ok());
+                });
             },
         );
         assert_eq!(std::fs::read(dir.join("level.dat")).unwrap(), before);

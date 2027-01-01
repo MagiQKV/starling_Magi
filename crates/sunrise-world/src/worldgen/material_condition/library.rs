@@ -39,14 +39,14 @@ enum Definition {
 /// cached SamplerContext per worker. The library does not own mutable chunk data.
 #[derive(Debug)]
 pub struct MaterialRuleLibrary {
-    definitions: BTreeMap<String, Arc<Definition>>,
+    definitions: BTreeMap<String, Arc<Definition>>, // LOOKUP
     roots: Vec<FunctionId>,
     compiler: DensityCompiler,
-    compiled: BTreeMap<usize, Arc<MaterialRule>>,
+    compiled: BTreeMap<usize, Arc<MaterialRule>>, // LOOKUP
 }
 impl MaterialRuleLibrary {
     pub fn from_json(
-        definitions: &BTreeMap<String, String>,
+        definitions: &BTreeMap<String, String>, // LOOKUP
         conditions: &MaterialConditionRegistry,
         blocks: &BlockStateJsonCodec<'_>,
         mut densities: DensityRegistry,
@@ -56,7 +56,8 @@ impl MaterialRuleLibrary {
         if definitions.len() > 8192 {
             return Err(DecodeError::Field("material rule registry size"));
         }
-        let mut raw = BTreeMap::new();
+        let mut raw = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: sorted keys
         for (name, json) in definitions {
             let value: Box<RawValue> = serde_json::from_str(json)?;
             if raw.insert(identifier(name)?, value).is_some() {
@@ -72,6 +73,7 @@ impl MaterialRuleLibrary {
             roots: Vec::new(),
             nodes: 0,
         };
+        // ORDER-FREE: sorted keys
         for name in loader.raw.keys().cloned().collect::<Vec<_>>() {
             loader.resolve(&name, 0)?;
         }
@@ -85,7 +87,7 @@ impl MaterialRuleLibrary {
         })
     }
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.definitions.keys().map(String::as_str)
+        self.definitions.keys().map(String::as_str) // ORDER-FREE: sorted keys
     }
     /// Resolve a named rule without sampling chunk densities yet. Binding the
     /// returned rule to MaterialConditions performs eager per-chunk sampling.
@@ -170,9 +172,9 @@ impl MaterialRuleLibrary {
     }
 }
 struct Loader<'a, 'b> {
-    raw: BTreeMap<String, Box<RawValue>>,
-    values: BTreeMap<String, Arc<Definition>>,
-    active: BTreeSet<String>,
+    raw: BTreeMap<String, Box<RawValue>>,      // LOOKUP
+    values: BTreeMap<String, Arc<Definition>>, // LOOKUP
+    active: BTreeSet<String>,                  // LOOKUP
     conditions: &'a MaterialConditionRegistry,
     blocks: &'a BlockStateJsonCodec<'b>,
     roots: Vec<String>,

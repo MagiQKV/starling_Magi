@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -157,9 +158,14 @@ class NetCaptureProbeHookTests(unittest.TestCase):
             self.assertTrue(c2_errors, f'expected proxy error event in {entries}')
 
     def test_stop_close_ends_active_connected_peers_and_closes_capture(self):
+        self.check_active_stop(seal=False)
+
+    def test_sealed_stop_with_live_connection_is_incomplete(self):
+        self.check_active_stop(seal=True)
+
+    def check_active_stop(self, seal):
         with tempfile.TemporaryDirectory() as directory:
             capture = Path(directory) / 'capture.jsonl'
-            capture.touch()
             upstream_ready = threading.Event()
             upstream_received = threading.Event()
             upstream_eof = threading.Event()
@@ -186,7 +192,7 @@ class NetCaptureProbeHookTests(unittest.TestCase):
 
             listen_port = free_local_port()
             stop = net_capture.start_background(listen_port, f'127.0.0.1:{upstream_port}', capture,
-                                                full=True, names=NAMES)
+                                                full=True, names=NAMES, seal=seal)
             with socket.create_connection(('127.0.0.1', listen_port), timeout=5) as cli:
                 cli.settimeout(5)
                 intention = (join_probe.varint(777) + join_probe.string('127.0.0.1')
@@ -203,6 +209,461 @@ class NetCaptureProbeHookTests(unittest.TestCase):
             entries = net_capture.load(capture)
             self.assertEqual([e.get('name') for e in entries if 'name' in e], ['intention'])
             self.assertEqual([e for e in entries if e.get('event') == 'error'], [])
+            if seal:
+                self.assertEqual(entries[-1], {'event': 'capture_end', 'connections': 1,
+                                               'incomplete': {'1': 'proxy stopped before both directions reached EOF'}})
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(net_capture.main(['diff', str(capture), str(capture), '--order']), 2)
+                self.assertIn('proxy stopped before both directions reached EOF', output.getvalue())
+            else:
+                self.assertEqual(len(entries), 1)
+
+    def test_sealed_proxy_records_compression_and_play_reconfiguration(self):
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+            capture = Path(directory) / 'capture.jsonl'
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            listener.settimeout(5)
+            port = free_local_port()
+            upstream_port = listener.getsockname()[1]
+            stop = net_capture.start_background(port, f'127.0.0.1:{upstream_port}', capture,
+                                                full=True, seal=True)
+            try:
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as client:
+                    upstream, _ = listener.accept()
+                    with upstream:
+                        upstream.settimeout(5)
+                        to_client = FrameReader(client)
+                        to_upstream = FrameReader(upstream)
+                        intention = bytes.fromhex('89060178006302')
+                        client.sendall(join_probe.frame(-1, b'\x00' + intention))
+                        self.assertEqual(to_upstream.recv(-1), (0, intention))
+                        upstream.sendall(bytes.fromhex('020308'))
+                        self.assertEqual(to_client.recv(-1), (3, b'\x08'))
+                        upstream.sendall(bytes.fromhex('0100'))
+                        self.assertEqual(client.recv(1) + client.recv(1), bytes.fromhex('0100'))
+                        flow = [
+                            (upstream, to_client, 4, bytes.fromhex('0603703a7170726f6265')),
+                            (client, to_upstream, 3, b''),
+                            (upstream, to_client, 3, b''),
+                            (client, to_upstream, 3, b''),
+                            (upstream, to_client, 0, b''),
+                            (upstream, to_client, 54, bytes.fromhex('0702000000000001')),
+                            (upstream, to_client, 0, b''),
+                            (upstream, to_client, 120, b''),
+                            (client, to_upstream, 16, b''),
+                            (upstream, to_client, 6, b''),
+                            (upstream, to_client, 3, b''),
+                            (client, to_upstream, 3, b''),
+                            (upstream, to_client, 45, bytes.fromhex('0102030405060708')),
+                        ]
+                        for sender, receiver, packet_id, payload in flow:
+                            sender.sendall(join_probe.frame(8, bytes([packet_id]) + payload))
+                            self.assertEqual(receiver.recv(8), (packet_id, payload))
+                        client.shutdown(socket.SHUT_WR)
+                        self.assertEqual(upstream.recv(1), b'')
+                        upstream.shutdown(socket.SHUT_WR)
+                        self.assertEqual(client.recv(1), b'')
+            finally:
+                stop.close()
+            entries = net_capture.load(capture)
+            self.assertEqual(entries[-1], {'event': 'capture_end', 'connections': 1, 'incomplete': {}})
+            self.assertEqual([(e['state'], e['name'], e['data']) for e in entries if e.get('dir') == 's2c'], [
+                ('login', 'login_compression', '08'),
+                ('login', 'custom_query', '0603703a7170726f6265'),
+                ('configuration', 'finish_configuration', ''),
+                ('play', 'bundle_delimiter', ''),
+                ('play', 'move_entity_pos', '0702000000000001'),
+                ('play', 'bundle_delimiter', ''),
+                ('play', 'start_configuration', ''),
+                ('configuration', 'reset_chat', ''),
+                ('configuration', 'finish_configuration', ''),
+                ('play', 'keep_alive', '0102030405060708'),
+            ])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(net_capture.main(['diff', str(capture), str(capture), '--order']), 0)
+
+    def test_client_half_close_preserves_late_server_packet(self):
+        self.check_half_close(client_first=True)
+
+    def test_server_half_close_drains_final_packet_and_preserves_client_reply(self):
+        self.check_half_close(client_first=False)
+
+    def check_half_close(self, client_first):
+        names = net_capture.load_names()
+        out = io.StringIO()
+        recorder = net_capture.SealedWriter(out, True)
+        with contextlib.ExitStack() as sockets:
+            client, source = (sockets.enter_context(sock) for sock in socket.socketpair())
+            destination, server = (sockets.enter_context(sock) for sock in socket.socketpair())
+            client.settimeout(2)
+            server.settimeout(2)
+            session = net_capture.SealedSession(1, names, (source, destination), recorder)
+            session.state = dict.fromkeys(('clientbound', 'serverbound'), 'play')
+            forward = net_capture.SealedPipe(session, 'serverbound', source, destination)
+            reverse = net_capture.SealedPipe(session, 'clientbound', destination, source)
+            frame = bytes.fromhex('092d0102030405060708')
+            reply = bytes.fromhex('091c0102030405060708')
+            try:
+                if client_first:
+                    client.shutdown(socket.SHUT_WR)
+                    forward.run()
+                    self.assertEqual(server.recv(1), b'')
+                    self.assertFalse(session.closed.is_set())
+                    server.sendall(frame)
+                    server.shutdown(socket.SHUT_WR)
+                    reverse.run()
+                    with client.makefile('rb') as downstream:
+                        self.assertEqual(downstream.read(len(frame)), frame)
+                else:
+                    server.sendall(frame)
+                    server.shutdown(socket.SHUT_WR)
+                    reverse.run()
+                    with client.makefile('rb') as downstream:
+                        self.assertEqual(downstream.read(), frame)
+                    self.assertFalse(session.closed.is_set())
+                    client.sendall(reply)
+                    client.shutdown(socket.SHUT_WR)
+                    forward.run()
+                    with server.makefile('rb') as upstream:
+                        self.assertEqual(upstream.read(len(reply)), reply)
+                self.assertTrue(session.closed.is_set())
+                self.assertIsNone(session.failure)
+            finally:
+                self.assertEqual(recorder.finish(), {})
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([row['data'] for row in rows if row['dir'] == 's2c'], ['0102030405060708'])
+
+    def test_partial_client_fin_does_not_cut_off_a_pending_server_write(self):
+        for sealed in (True, False):
+            with self.subTest(sealed=sealed), contextlib.ExitStack() as sockets:
+                self.check_partial_fin(sockets, sealed)
+
+    def check_partial_fin(self, sockets, sealed):
+        ready, release = threading.Event(), threading.Event()
+        out = io.StringIO()
+        names = net_capture.load_names()
+        client, source = (sockets.enter_context(sock) for sock in socket.socketpair())
+        destination, server = (sockets.enter_context(sock) for sock in socket.socketpair())
+        client.settimeout(2)
+        server.settimeout(2)
+
+        class GatedWrite:
+            def sendall(self, frame):
+                ready.set()
+                if not release.wait(2):
+                    raise TimeoutError("test did not release the pending write")
+                source.sendall(frame)
+
+            def shutdown(self, how):
+                source.shutdown(how)
+
+        if sealed:
+            recorder = net_capture.SealedWriter(out, True)
+            session = net_capture.SealedSession(1, names, (source, destination), recorder)
+            pipe = net_capture.SealedPipe
+        else:
+            session = net_capture.Session(1, out, names, threading.Lock(), True, sockets=(source, destination))
+            pipe = net_capture.Pipe
+        session.state = dict.fromkeys(('clientbound', 'serverbound'), 'play')
+        reverse = pipe(session, 'clientbound', destination, GatedWrite())
+        frame = bytes.fromhex('092d0102030405060708')
+        reverse.start()
+        try:
+            server.sendall(frame)
+            server.shutdown(socket.SHUT_WR)
+            self.assertTrue(ready.wait(2))
+            client.sendall(bytes.fromhex('0300'))
+            client.shutdown(socket.SHUT_WR)
+            pipe(session, 'serverbound', source, destination).run()
+        finally:
+            release.set()
+            reverse.join(2)
+            self.assertFalse(reverse.is_alive())
+            if sealed:
+                self.assertEqual(recorder.finish(), {1: 'serverbound: connection ended inside a frame'})
+        self.assertEqual(client.recv(len(frame)), frame if sealed else b'')
+        self.assertEqual(server.recv(2), bytes.fromhex('0300') if sealed else b'')
+        self.assertEqual(server.recv(1), b'')
+
+    def test_client_eof_inside_a_frame_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+            capture = Path(directory) / 'capture.jsonl'
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            listener.settimeout(5)
+            port = free_local_port()
+            stop = net_capture.start_background(port, f'127.0.0.1:{listener.getsockname()[1]}', capture,
+                                                full=True, seal=True)
+            try:
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as client:
+                    upstream, _ = listener.accept()
+                    with upstream:
+                        upstream.settimeout(5)
+                        client.sendall(bytes.fromhex('0300'))
+                        client.shutdown(socket.SHUT_WR)
+                        self.assertEqual(upstream.recv(1) + upstream.recv(1), bytes.fromhex('0300'))
+                        self.assertEqual(upstream.recv(1), b'')
+                        upstream.shutdown(socket.SHUT_WR)
+                        self.assertEqual(client.recv(1), b'')
+            finally:
+                stop.close()
+            self.assertEqual(net_capture.load(capture), [
+                {'event': 'capture_end', 'connections': 1,
+                 'incomplete': {'1': 'serverbound: connection ended inside a frame'}},
+            ])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(net_capture.main(['diff', str(capture), str(capture), '--order']), 2)
+            self.assertIn('connection ended inside a frame', output.getvalue())
+
+    def test_legacy_eof_inside_a_frame_stays_silent(self):
+        out = io.StringIO()
+        session = net_capture.Session(1, out, NAMES, threading.Lock(), True)
+        with contextlib.ExitStack() as sockets:
+            peer, source = (sockets.enter_context(sock) for sock in socket.socketpair())
+            sink, onward = (sockets.enter_context(sock) for sock in socket.socketpair())
+            onward.settimeout(2)
+            peer.sendall(bytes.fromhex('0300'))
+            peer.shutdown(socket.SHUT_WR)
+            net_capture.Pipe(session, 'serverbound', source, sink).run()
+            self.assertEqual(onward.recv(1), b'')
+        self.assertEqual(out.getvalue(), '')
+
+    def test_legacy_empty_compressed_frame_still_raises_before_forwarding(self):
+        out = io.StringIO()
+        session = net_capture.Session(1, out, NAMES, threading.Lock(), True)
+        session.threshold = 8
+        with contextlib.ExitStack() as sockets:
+            peer, source = (sockets.enter_context(sock) for sock in socket.socketpair())
+            sink, onward = (sockets.enter_context(sock) for sock in socket.socketpair())
+            onward.settimeout(2)
+            peer.sendall(bytes.fromhex('0100020000'))
+            peer.shutdown(socket.SHUT_WR)
+            with self.assertRaisesRegex(IndexError, 'truncated varint'):
+                net_capture.Pipe(session, 'serverbound', source, sink).run()
+            self.assertEqual(onward.recv(1), b'')
+        self.assertEqual(out.getvalue(), '')
+
+    def test_stalled_sealed_writer_overflows_without_blocking_forwarding(self):
+        entered = threading.Event()
+        released = threading.Event()
+
+        class StalledFile(io.StringIO):
+            def write(self, row):
+                entered.set()
+                if not released.wait(5):
+                    raise TimeoutError('test did not release the stalled writer')
+                return super().write(row)
+
+        out = StalledFile()
+        recorder = net_capture.SealedWriter(out, True, budget=266)
+        frame = bytes.fromhex('092d0102030405060708')
+        with contextlib.ExitStack() as sockets:
+            client, source = (sockets.enter_context(sock) for sock in socket.socketpair())
+            destination, server = (sockets.enter_context(sock) for sock in socket.socketpair())
+            client.settimeout(2)
+            session = net_capture.SealedSession(1, net_capture.load_names(), (source, destination), recorder)
+            session.state = dict.fromkeys(('clientbound', 'serverbound'), 'play')
+            reverse = net_capture.SealedPipe(session, 'clientbound', destination, source)
+            try:
+                reverse.start()
+                server.sendall(frame)
+                self.assertTrue(entered.wait(2))
+                reader = FrameReader(client)
+                self.assertEqual(reader.recv(-1), (45, frame[2:]))
+                server.sendall(frame)
+                server.shutdown(socket.SHUT_WR)
+                self.assertEqual(reader.recv(-1), (45, frame[2:]))
+                self.assertEqual(client.recv(1), b'')
+                reverse.join(2)
+                self.assertFalse(reverse.is_alive())
+            finally:
+                released.set()
+                session.shutdown()
+                reverse.join(2)
+                errors = recorder.finish()
+        self.assertEqual(errors, {1: 'recording queue overflow'})
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+
+    def test_follower_reads_complete_sealed_rows_before_proxy_stops(self):
+        written = threading.Event()
+        original_write = net_capture.SealedWriter.write
+
+        def observe_write(writer, *args):
+            original_write(writer, *args)
+            written.set()
+
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+            capture = Path(directory) / 'capture.jsonl'
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            listener.settimeout(5)
+            port = free_local_port()
+            with mock.patch.object(net_capture.SealedWriter, 'write', observe_write):
+                stop = net_capture.start_background(port, f'127.0.0.1:{listener.getsockname()[1]}', capture,
+                                                    full=True, seal=True)
+                try:
+                    with socket.create_connection(('127.0.0.1', port), timeout=5) as client:
+                        upstream, _ = listener.accept()
+                        with upstream, capture.open(encoding='utf-8') as follower:
+                            upstream.settimeout(5)
+                            for sender, wire, payload in ((client, '080089060178006302', '89060178006302'),
+                                                          (upstream, '020308', '08')):
+                                written.clear()
+                                sender.sendall(bytes.fromhex(wire))
+                                self.assertTrue(written.wait(2))
+                                row = follower.readline()
+                                self.assertTrue(row.endswith('\n'), repr(row))
+                                self.assertEqual(json.loads(row)['data'], payload)
+                                self.assertEqual(follower.readline(), '')
+                finally:
+                    stop.close()
+
+    def test_sealed_invalid_frame_prefix_does_not_change_forwarded_stream(self):
+        out = io.StringIO()
+        recorder = net_capture.SealedWriter(out, True)
+        wire = bytes.fromhex('808080092d0102030405060708')
+        with contextlib.ExitStack() as sockets:
+            client, source = (sockets.enter_context(sock) for sock in socket.socketpair())
+            destination, server = (sockets.enter_context(sock) for sock in socket.socketpair())
+            client.settimeout(2)
+            session = net_capture.SealedSession(1, net_capture.load_names(), (source, destination), recorder)
+            try:
+                server.sendall(wire)
+                server.shutdown(socket.SHUT_WR)
+                client.shutdown(socket.SHUT_WR)
+                net_capture.SealedPipe(session, 'clientbound', destination, source).run()
+                net_capture.SealedPipe(session, 'serverbound', source, destination).run()
+                with client.makefile('rb') as downstream:
+                    self.assertEqual(downstream.read(), wire)
+            finally:
+                self.assertEqual(recorder.finish(), {1: 'clientbound: invalid frame length'})
+        self.assertEqual(out.getvalue(), '')
+
+    def test_recording_does_not_inflate_until_original_bytes_are_forwarded(self):
+        out = io.StringIO()
+        recorder = net_capture.SealedWriter(out, True)
+        events = []
+        with contextlib.ExitStack() as sockets:
+            client, source = (sockets.enter_context(sock) for sock in socket.socketpair())
+            destination, server = (sockets.enter_context(sock) for sock in socket.socketpair())
+            client.settimeout(2)
+            session = net_capture.SealedSession(1, net_capture.load_names(), (source, destination), recorder)
+            session.state = dict.fromkeys(('clientbound', 'serverbound'), 'play')
+            session.threshold = 8
+            packet = bytes.fromhex('2d0102030405060708')
+            frame = join_probe.frame(8, packet)
+
+            class ObserveSend:
+                def sendall(self, data):
+                    source.sendall(data)
+                    events.append(("forward", threading.current_thread()))
+
+                def shutdown(self, how):
+                    source.shutdown(how)
+
+            inflate = zlib.decompressobj
+
+            def observe_inflate():
+                events.append(("inflate", threading.current_thread()))
+                return inflate()
+
+            try:
+                server.sendall(frame)
+                server.shutdown(socket.SHUT_WR)
+                with mock.patch.object(net_capture.zlib, "decompressobj", side_effect=observe_inflate):
+                    net_capture.SealedPipe(session, 'clientbound', destination, ObserveSend()).run()
+                    self.assertEqual(recorder.finish(), {})
+                with client.makefile('rb') as downstream:
+                    self.assertEqual(downstream.read(len(frame)), frame)
+            finally:
+                session.shutdown()
+        self.assertEqual(events, [("forward", threading.current_thread()), ("inflate", recorder.worker)])
+        self.assertEqual(json.loads(out.getvalue())["data"], packet[1:].hex())
+
+    def test_decode_rejects_oversized_declared_output_without_inflating(self):
+        self.check_inflate_refused(8 * 1024 * 1024 + 1, 32 * 1024 * 1024,
+                                   'invalid declared inflated packet length')
+
+    def test_inflate_charges_decoded_bytes_against_budget(self):
+        self.check_inflate_refused(1024, 512, 'recording decode budget exceeded')
+
+    def check_inflate_refused(self, declared, budget, reason):
+        out = io.StringIO()
+        recorder = net_capture.SealedWriter(out, True, budget=budget)
+        session = net_capture.SealedSession(1, net_capture.load_names(), (), recorder)
+        session.threshold = 8
+        body = join_probe.varint(declared) + zlib.compress(bytes(1024))
+        frame = join_probe.varint(len(body)) + body
+        with mock.patch.object(net_capture.zlib, "decompressobj") as inflate:
+            recorder.offer(session, 0, 0, 'clientbound', frame)
+            self.assertEqual(recorder.finish(), {1: f'clientbound: {reason}'})
+        inflate.assert_not_called()
+        self.assertEqual(recorder.retained, 0)
+
+    def test_inflate_caps_output_when_declared_length_is_false(self):
+        out = io.StringIO()
+        recorder = net_capture.SealedWriter(out, True)
+        session = net_capture.SealedSession(1, net_capture.load_names(), (), recorder)
+        session.threshold = 8
+        body = b'\x08' + zlib.compress(bytes(1024))
+        frame = join_probe.varint(len(body)) + body
+        inflater = zlib.decompressobj()
+        calls = []
+
+        class BoundWitness:
+            def __getattr__(self, name):
+                return getattr(inflater, name)
+
+            def decompress(self, data, limit):
+                result = inflater.decompress(data, limit)
+                calls.append((limit, len(result)))
+                return result
+
+        with mock.patch.object(net_capture.zlib, "decompressobj", return_value=BoundWitness()):
+            recorder.offer(session, 0, 0, 'clientbound', frame)
+            self.assertEqual(recorder.finish(), {1: 'clientbound: inflated packet length disagrees with frame'})
+        self.assertEqual(calls, [(9, 9)])
+        self.assertEqual(recorder.retained, 0)
+
+    def test_recording_replays_compression_before_an_early_enqueued_reply(self):
+        out = io.StringIO()
+        recorder = net_capture.SealedWriter(out, True)
+        session = net_capture.SealedSession(1, net_capture.load_names(), (), recorder)
+        session.state = dict.fromkeys(('clientbound', 'serverbound'), 'login')
+        recorder.offer(session, 1, 0, 'serverbound', bytes.fromhex('020003'))
+        recorder.offer(session, 0, 0, 'clientbound', bytes.fromhex('020308'))
+        self.assertEqual(recorder.finish(), {})
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([(r['name'], r['data']) for r in rows],
+                         [('login_compression', '08'), ('login_acknowledged', '')])
+        self.assertEqual(recorder.retained, 0)
+
+    def test_sealed_rejects_zero_length_outer_frame_and_six_byte_varint(self):
+        out = io.StringIO()
+        recorder = net_capture.SealedWriter(out, True)
+        session = net_capture.SealedSession(1, net_capture.load_names(), (), recorder)
+        recorder.offer(session, 0, 0, 'clientbound', b'\x00')
+        self.assertEqual(recorder.finish(), {1: 'clientbound: invalid frame length'})
+
+        out = io.StringIO()
+        recorder = net_capture.SealedWriter(out, True)
+        session = net_capture.SealedSession(1, net_capture.load_names(), (), recorder)
+        session.state = dict.fromkeys(('clientbound', 'serverbound'), 'play')
+        six_byte_id = b'\x80\x80\x80\x80\x80\x00'
+        recorder.offer(session, 0, 0, 'clientbound', join_probe.varint(len(six_byte_id)) + six_byte_id)
+        self.assertEqual(recorder.finish(), {1: 'clientbound: varint too long'})
+
+        out = io.StringIO()
+        recorder = net_capture.SealedWriter(out, True)
+        session = net_capture.SealedSession(1, net_capture.load_names(), (), recorder)
+        session.state = dict.fromkeys(('clientbound', 'serverbound'), 'play')
+        session.threshold = 8
+        recorder.offer(session, 0, 0, 'clientbound', b'\x01\x00')
+        self.assertEqual(recorder.finish(), {})
+        self.assertEqual(out.getvalue(), '')
 
     def test_after_forward_skipped_when_packet_swallowed(self):
         forwarded = []

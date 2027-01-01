@@ -1,6 +1,7 @@
 use sunrise_protocol::entity_data::Value;
 use sunrise_sim::mobs::Mob;
 
+#[allow(dead_code)]
 pub(in crate::game) fn unhappy_counter(
     m: &Mob,
     meta: &mut Vec<(u8, i32, Value)>,

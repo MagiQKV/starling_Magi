@@ -12,13 +12,14 @@ use super::schema::Ty;
 use super::{CURRENT, update_chunk_to, update_region_tag_to};
 use crate::compression::Compression;
 use crate::region::{ChunkRecord, RegionFile};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use sunrise_core::fast_hash::FxHashSet;
 use sunrise_core::nbt::{Limits, Tag};
 use sunrise_core::position::ChunkPos;
 
@@ -449,7 +450,7 @@ fn all_chunk_positions(folder: &Path) -> Vec<FileToUpgrade> {
         let (x_offset, z_offset) = (rx.wrapping_shl(5), rz.wrapping_shl(5));
         match RegionFile::open(&path) {
             Ok(region) => {
-                let present: HashSet<ChunkPos> = region.chunks().map(|(p, _)| p).collect();
+                let present: FxHashSet<ChunkPos> = region.chunks().map(|(p, _)| p).collect(); // LOOKUP
                 let mut chunks = Vec::new();
                 for x in 0..32 {
                     for z in 0..32 {

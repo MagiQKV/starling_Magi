@@ -4,6 +4,7 @@ use crate::{
     fast_hash::FxHashSet,
     position::{BlockBoxIter, BlockPos},
 };
+use std::cell::RefCell;
 
 #[derive(Debug)]
 struct Work {
@@ -27,6 +28,23 @@ impl Work {
 /// set. Ordinary entity movements cross only a handful of cells per tick.
 const INLINE_VISITED: usize = 16;
 
+/// The capacity a spilled set keeps when it returns to [`SWEEP_POOL`]; a longer sweep's set shrinks back to it.
+const POOLED_SPILL: usize = 1024;
+
+thread_local! {
+    // LOOKUP: the spilled visited sets of finished sweeps; each live sweep, nested ones included, holds its own.
+    static SWEEP_POOL: RefCell<Vec<FxHashSet<i64>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A cleared spill set from this thread's pool, or a new one when every pooled set is in use.
+fn take_spill() -> FxHashSet<i64> {
+    SWEEP_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| FxHashSet::with_capacity_and_hasher(32, Default::default()))
+}
+
 #[derive(Debug)]
 enum Visited {
     Inline {
@@ -34,6 +52,17 @@ enum Visited {
         len: u8,
     },
     Set(FxHashSet<i64>),
+}
+
+impl Drop for Visited {
+    fn drop(&mut self) {
+        if let Self::Set(set) = self {
+            let mut set = std::mem::take(set);
+            set.clear();
+            set.shrink_to(POOLED_SPILL);
+            let _ = SWEEP_POOL.try_with(|pool| pool.borrow_mut().push(set));
+        }
+    }
 }
 
 impl Visited {
@@ -60,7 +89,7 @@ impl Visited {
                     *len = (n + 1) as u8;
                     return true;
                 }
-                let mut set = FxHashSet::with_capacity_and_hasher(32, Default::default());
+                let mut set = take_spill();
                 for &existing in &items[..n] {
                     set.insert(existing);
                 }
@@ -411,5 +440,31 @@ mod tests {
             Ok(true)
         );
         assert_eq!(count, 25);
+    }
+
+    #[test]
+    fn a_nested_sweep_spills_into_its_own_pooled_set() {
+        let start = Vec3::new(0.25, 0.25, 0.25);
+        let end = Vec3::new(24.25, 0.25, 0.25);
+        let bounds = Aabb::new(end, end.add_vector(Vec3::new(0.5, 0.5, 0.5)));
+        let pooled = || SWEEP_POOL.with_borrow(Vec::len);
+        let before = pooled();
+        let (mut outer, mut inner) = (0, 0);
+        assert_eq!(
+            sweep_intersected_blocks(start, end, bounds, 500, |_, _| {
+                outer += 1;
+                if outer == 20 {
+                    let nested = sweep_intersected_blocks(start, end, bounds, 500, |_, _| {
+                        inner += 1;
+                        true
+                    });
+                    assert_eq!(nested, Ok(true));
+                }
+                true
+            }),
+            Ok(true)
+        );
+        assert_eq!((outer, inner), (25, 25));
+        assert_eq!(pooled(), before.max(2));
     }
 }

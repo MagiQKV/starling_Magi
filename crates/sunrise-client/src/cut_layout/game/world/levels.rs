@@ -79,24 +79,26 @@ pub(crate) mod tests {
     fn worldborder_add_extends_a_change_in_flight() {
         let mut resources = None;
         let mut game = prepared_game(&mut resources);
-        assert!(game.run_command("worldborder set 100 1000"));
-        assert_eq!(game.border.remaining_ticks(), 1000);
-        // Part way through the change, where the size is between its ends.
-        for _ in 0..100 {
-            game.border.tick().unwrap();
-        }
-        assert_eq!(game.border.remaining_ticks(), 900);
-        let from = game.border.size();
-        assert!(from < 59_999_968.0 && from > 100.0);
-        // The new change starts from that size and lasts the ticks still
-        // running plus the argument, not just the argument.
-        assert!(game.run_command("worldborder add -50 5s"));
-        assert_eq!(game.border.target_size(), from - 50.0);
-        assert_eq!(game.border.remaining_ticks(), 1000);
-        // `set` starts over from the size the border has now.
-        assert!(game.run_command("worldborder set 200 40"));
-        assert_eq!(game.border.target_size(), 200.0);
-        assert_eq!(game.border.remaining_ticks(), 40);
+        game.with_turn(|game, lp| {
+            assert!(game.run_command(lp, "worldborder set 100 1000"));
+            assert_eq!(lp.common.lv.border.remaining_ticks(), 1000);
+            // Part way through the change, where the size is between its ends.
+            for _ in 0..100 {
+                lp.common.lv.border.tick().unwrap();
+            }
+            assert_eq!(lp.common.lv.border.remaining_ticks(), 900);
+            let from = lp.common.lv.border.size();
+            assert!(from < 59_999_968.0 && from > 100.0);
+            // The new change starts from that size and lasts the ticks still
+            // running plus the argument, not just the argument.
+            assert!(game.run_command(lp, "worldborder add -50 5s"));
+            assert_eq!(lp.common.lv.border.target_size(), from - 50.0);
+            assert_eq!(lp.common.lv.border.remaining_ticks(), 1000);
+            // `set` starts over from the size the border has now.
+            assert!(game.run_command(lp, "worldborder set 200 40"));
+            assert_eq!(lp.common.lv.border.target_size(), 200.0);
+            assert_eq!(lp.common.lv.border.remaining_ticks(), 40);
+        });
     }
     /// `ServerLevel.getWorldBorder`: `/worldborder` in one level leaves the others' alone.
     #[test]
@@ -104,12 +106,23 @@ pub(crate) mod tests {
     fn each_level_keeps_its_own_world_border() {
         let mut resources = None;
         let mut game = prepared_game(&mut resources);
-        assert!(game.run_command("worldborder set 1000"));
-        assert!(game.run_command("execute in minecraft:the_nether run worldborder set 100"));
-        assert_eq!(game.dim, Dim::Overworld);
-        assert_eq!(game.border.size(), 1000.0);
-        let nether = game.server.levels.0.parked_border(Dim::Nether).unwrap();
-        assert_eq!(nether.size(), 100.0);
+        game.with_turn(|game, lp| {
+            assert!(game.run_command(lp, "worldborder set 1000"));
+            assert!(game.run_command(
+                lp,
+                "execute in minecraft:the_nether run worldborder set 100"
+            ));
+            assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+            assert_eq!(lp.common.lv.border.size(), 1000.0);
+            let nether = game
+                .server
+                .levels
+                .0
+                .home(Dim::Nether)
+                .map(|l| &l.common.border)
+                .unwrap();
+            assert_eq!(nether.size(), 100.0);
+        });
     }
     /// 300 slow ticks in ten seconds log no Sunrise slow-tick line, and the ring holds the last 256.
     #[test]
@@ -151,34 +164,36 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
-        let mut perf = ServerPerf::new(0.0, 0.0);
-        for i in 0..300 {
-            let mut detail = None;
-            let started = Instant::now();
-            game.tick_server_spans(false, |timing| {
-                detail = Some(TickDetail {
-                    cpu_ms: timing.cpu_ms,
-                    spans: timing.raw,
-                });
-            })
-            .unwrap();
-            let wall_ms = started.elapsed().as_secs_f32() * 1000.0;
-            perf.tick(
-                f64::from(i) / 30.0,
-                wall_ms,
-                detail,
-                WorldCounts::default,
-                Vec::new,
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            let mut perf = ServerPerf::new(0.0, 0.0);
+            for i in 0..300 {
+                let mut detail = None;
+                let started = Instant::now();
+                game.tick_server_spans(lp, false, |timing| {
+                    detail = Some(TickDetail {
+                        cpu_ms: timing.cpu_ms,
+                        spans: timing.raw,
+                    });
+                })
+                .unwrap();
+                let wall_ms = started.elapsed().as_secs_f32() * 1000.0;
+                perf.tick(
+                    f64::from(i) / 30.0,
+                    wall_ms,
+                    detail,
+                    WorldCounts::default,
+                    Vec::new,
+                );
+            }
+            let kept: Vec<u64> = perf.slow_records().map(|r| r.counter).collect();
+            assert_eq!(kept, (45..=300).collect::<Vec<u64>>());
+            let logged = LOGGED.lock().unwrap();
+            assert!(
+                logged.iter().all(|line| !line.contains("slow tick")),
+                "{logged:?}"
             );
-        }
-        let kept: Vec<u64> = perf.slow_records().map(|r| r.counter).collect();
-        assert_eq!(kept, (45..=300).collect::<Vec<u64>>());
-        let logged = LOGGED.lock().unwrap();
-        assert!(
-            logged.iter().all(|line| !line.contains("slow tick")),
-            "{logged:?}"
-        );
+        });
     }
     /// A game on a scratch world folder, the way `dedicated.rs` opens one
     /// (`load_world` with an absolute folder).
@@ -224,24 +239,27 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.native_lifecycle_open_started();
-        let folder = world.to_string_lossy().into_owned();
-        game.load_world(
-            sunrise_gameplay::game::world_loading::WorldRequest::new(
-                &folder,
-                Some("h260"),
-                Some(260),
-                true,
-                None,
-                std::sync::Arc::new(
-                    sunrise_gameplay_common::game::api_values::game_rule_registry(),
-                ),
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.native_lifecycle_open_started(lp);
+            let folder = world.to_string_lossy().into_owned();
+            game.load_world(
+                lp,
+                sunrise_gameplay::game::world_loading::WorldRequest::new(
+                    &folder,
+                    Some("h260"),
+                    Some(260),
+                    true,
+                    None,
+                    std::sync::Arc::new(
+                        sunrise_gameplay_common::game::api_values::game_rule_registry(),
+                    ),
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .unwrap();
+        });
         game
     }
 
@@ -285,40 +303,46 @@ pub(crate) mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             let mut resources = None;
-            let game = open_game(&mut resources, &root, &home, &world);
-            let epoch = game.native_lifecycle.epoch().unwrap();
+            let mut game = open_game(&mut resources, &root, &home, &world);
+            game.with_turn(|game, lp| {
+                let epoch = game.native_lifecycle.epoch().unwrap();
 
-            // The streamer can send a late chunk straight to its writer, even
-            // while its level is parked and the Overworld is in place.
-            game.server
-                .streaming
-                .save_finished(Chunk::with_layout(2, -3, game.world.layout()));
-            game.server.save.0.flush().unwrap();
-            let nether = &game.server.levels.0.parked[&Dim::Nether];
-            nether
-                .streaming
-                .save_finished(Chunk::with_layout(-4, 5, nether.world.layout()));
-            nether.save.flush().unwrap();
+                // The streamer can send a late chunk straight to its writer, even
+                // while its level is parked and the Overworld is in place.
+                lp.lv.streaming.save_finished(Chunk::with_layout(
+                    2,
+                    -3,
+                    lp.common.lv.world.layout(),
+                ));
+                lp.lv.save.0.flush().unwrap();
+                let nether = game.server.levels.0.home(Dim::Nether).unwrap();
+                nether.server.streaming.save_finished(Chunk::with_layout(
+                    -4,
+                    5,
+                    nether.common.world.layout(),
+                ));
+                nether.server.save.0.flush().unwrap();
 
-            assert_eq!(
-                seen.lock().unwrap().as_slice(),
-                [
-                    ChunkDiskContext::new(
-                        epoch,
-                        Identifier::parse("minecraft:overworld").unwrap(),
-                        [2, -3],
-                        ChunkDiskKind::Full,
-                        ChunkDiskPhase::Save,
-                    ),
-                    ChunkDiskContext::new(
-                        epoch,
-                        Identifier::parse("minecraft:the_nether").unwrap(),
-                        [-4, 5],
-                        ChunkDiskKind::Full,
-                        ChunkDiskPhase::Save,
-                    ),
-                ],
-            );
+                assert_eq!(
+                    seen.lock().unwrap().as_slice(),
+                    [
+                        ChunkDiskContext::new(
+                            epoch,
+                            Identifier::parse("minecraft:overworld").unwrap(),
+                            [2, -3],
+                            ChunkDiskKind::Full,
+                            ChunkDiskPhase::Save,
+                        ),
+                        ChunkDiskContext::new(
+                            epoch,
+                            Identifier::parse("minecraft:the_nether").unwrap(),
+                            [-4, 5],
+                            ChunkDiskKind::Full,
+                            ChunkDiskPhase::Save,
+                        ),
+                    ],
+                );
+            });
         });
     }
     /// `MinecraftServer.prepareLevels` activates each level's saved tickets and
@@ -383,7 +407,9 @@ pub(crate) mod tests {
             {
                 let mut resources = None;
                 let mut game = open_game(&mut resources, &root, home.path(), &world);
-                game.save_game_metadata().unwrap();
+                game.with_turn(|game, lp| {
+                    game.save_game_metadata(lp).unwrap();
+                });
             }
             let nether = Dim::Nether;
             let end = Dim::End;
@@ -409,45 +435,62 @@ pub(crate) mod tests {
             let mut resources = None;
             let mut game = open_game(&mut resources, &root, home.path(), &world);
             assert!(!saw_end.load(Ordering::Relaxed), "validation has not run");
-            assert!(
-                game.server.levels.0.parked[&end]
-                    .streaming
-                    .commanded()
-                    .is_empty()
-            );
-            // An early final save can run after the world is adopted but
-            // before ticket activation. The originals on disk must survive.
-            game.save_all_levels(false).unwrap();
-            game.prepare_levels().unwrap();
-            assert!(
-                saw_end.load(Ordering::Relaxed),
-                "Nether validator sees the End"
-            );
-            assert_eq!(game.dim, Dim::Overworld);
-            let nether_level = &game.server.levels.0.parked[&nether];
-            assert_eq!(
-                nether_level
-                    .streaming
-                    .mod_tickets()
-                    .of_controller(controller_slot)
-                    .next(),
-                Some(&ticket)
-            );
-            let end_level = &game.server.levels.0.parked[&end];
-            assert!(end_level.streaming.commanded().contains(&commanded_chunk));
-            let ticking = |game: &sunrise_gameplay::game::ServerGame<'_>, dim, (x, z)| {
-                let world = if dim == game.dim {
-                    &game.world
-                } else {
-                    &game.server.levels.0.parked[&dim].world
+            game.with_turn(|game, lp| {
+                assert!(
+                    game.server
+                        .levels
+                        .0
+                        .home(end)
+                        .unwrap()
+                        .server
+                        .streaming
+                        .commanded()
+                        .is_empty()
+                );
+                // An early final save can run after the world is adopted but
+                // before ticket activation. The originals on disk must survive.
+                game.save_all_levels(lp, false).unwrap();
+                game.prepare_levels(lp).unwrap();
+                assert!(
+                    saw_end.load(Ordering::Relaxed),
+                    "Nether validator sees the End"
+                );
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                let nether_level = game.server.levels.0.home(nether).unwrap();
+                assert_eq!(
+                    nether_level
+                        .server
+                        .streaming
+                        .mod_tickets()
+                        .of_controller(controller_slot)
+                        .next(),
+                    Some(&ticket)
+                );
+                let end_level = game.server.levels.0.home(end).unwrap();
+                assert!(
+                    end_level
+                        .server
+                        .streaming
+                        .commanded()
+                        .contains(&commanded_chunk)
+                );
+                let ticking = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                               lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                               dim,
+                               (x, z)| {
+                    let world = if dim == lp.common.lv.dim() {
+                        &lp.common.lv.world
+                    } else {
+                        &game.server.levels.0.home(dim).unwrap().common.world
+                    };
+                    sunrise_gameplay_common::game::ticking_chunk(world, x, z)
                 };
-                sunrise_gameplay_common::game::ticking_chunk(world, x, z)
-            };
-            assert!(ticking(&game, nether, ticket.chunk));
-            assert!(ticking(&game, end, commanded_chunk));
-            game.tick_server(false).unwrap();
-            assert!(ticking(&game, nether, ticket.chunk));
-            assert!(ticking(&game, end, commanded_chunk));
+                assert!(ticking(game, lp, nether, ticket.chunk));
+                assert!(ticking(game, lp, end, commanded_chunk));
+                game.tick_server(lp, false).unwrap();
+                assert!(ticking(game, lp, nether, ticket.chunk));
+                assert!(ticking(game, lp, end, commanded_chunk));
+            });
         });
     }
     /// `WorldDimensions.BUILTIN_ORDER` is independent of a saved player's dimension.
@@ -497,8 +540,11 @@ pub(crate) mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             let mut resources = None;
-            let game = open_game(&mut resources, &root, home.path(), &world);
-            assert_eq!(game.dim, Dim::Nether);
+            let mut game = open_game(&mut resources, &root, home.path(), &world);
+            game.with_turn(|game, lp| {
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                assert!(game.server.levels.0.home(Dim::Nether).is_some());
+            });
         });
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), BUILT_INS.len());
@@ -599,197 +645,248 @@ pub(crate) mod tests {
             // Configure as a dedicated server with real commands (`/save-off`,
             // `/save-on`, `/tick freeze`, `/forceload`) and a local placed guest
             // (no network listener) so ticks, visits and shutdown run normally.
-            game.options.execution_role =
-                sunrise_gameplay_common::game::execution_role::ExecutionRole::DedicatedServer;
-            game.options.dedicated = Some(Vec::new());
-            game.server.settings.render_distance = 2;
-            game.server.settings.simulation_distance = 2;
-            game.server.streaming.radius = -1;
-            game.server.server_lists.0 = Some(Arc::new(Mutex::new(
-                sunrise_gameplay::game::dedicated::Lists {
-                    ops: OpList::new(home.path().join("ops.json")),
-                    white: WhiteList::new(home.path().join("whitelist.json")),
-                    bans: BanList::new(home.path().join("banned-players.json")),
-                    ip_bans: IpBanList::new(home.path().join("banned-ips.json")),
-                    use_whitelist: false,
-                    enforce_whitelist: false,
-                    op_level: 4,
-                    player_idle_timeout: 0,
-                    stop: false,
-                    autosave: true,
-                },
-            )));
-            game.ui.dispatcher = sunrise_gameplay_common::game::chat_common::SessionDispatcher(
-                Arc::new(sunrise_command::vanilla::build_for(false, true)),
-            );
-            game.lan_host(
-                LanSettings {
-                    port: 0,
-                    guest_commands: true,
-                    force_game_mode: false,
-                },
-                NetConfig {
-                    listen: false,
-                    announce: false,
-                    ..NetConfig::lan(0, "builtin-lifetime".into(), 2)
-                },
-                HubConfig {
-                    default_game_mode: 0,
-                    guest_commands: true,
-                    force_game_mode: false,
-                    hardcore: false,
-                    view_distance: 2,
-                    simulation_distance: 2,
-                    dimension: Dim::Overworld.id().into(),
-                    allow_flight: false,
-                    seed: game.level.seed,
-                    max_players: 2,
-                    integrated: false,
-                    levels: game.server.level_shapes.clone(),
-                    level_seeds: game.server.levels.0.runtime.seeds(),
-                },
-            )
-            .unwrap();
-            let (tx, _rx) = std::sync::mpsc::channel();
-            let joined = Joined {
-                conn: 1,
-                uuid: 1,
-                name: "Visitor".into(),
-                properties: Vec::new(),
-                info: sunrise_protocol::packets::configuration::ClientInformation::new(2),
-                brand: "sunrise".into(),
-                sender: PlayerSender::new(tx, Arc::default()),
-                latency: Arc::new(std::sync::atomic::AtomicI32::new(0)),
-                address: "127.0.0.1:25565".parse().unwrap(),
-                expected: false,
-            };
-            game.server.next_entity += 1;
-            let mut guest = Guest::new(joined, game.server.next_entity as i32, [0.5, 80.0, 0.5], 0);
-            guest.placed = true;
-            guest.loaded = true;
-            guest.dimension = Dim::Overworld.id().into();
-            // Creative: no fall or suffocation where the teleports below land.
-            guest.game_mode = sunrise_sim::lan::guest::CREATIVE;
-            guest.motion = Some(Box::new(sunrise_sim::motion::PlayerMotion::new(
-                game.motion,
-                sunrise_core::geometry::Vec3::new(0.5, 80.0, 0.5),
-            )));
-            guest.max_unacknowledged = 1000;
-            game.server.lan.as_mut().unwrap().hub.guests.push(guest);
-
-            game.prepare_levels().unwrap();
-            game.native_lifecycle_world_ready();
-
-            // Force one chunk in the Nether (to release later) and one in the End
-            // (to keep ticketed), then drive real server ticks until both load.
-            assert!(game.run_command("execute in minecraft:the_nether run forceload add 0 0"));
-            assert!(game.run_command("execute in minecraft:the_end run forceload add 0 0"));
-            let mut loaded = false;
-            for _ in 0..2000 {
-                game.tick_server(false).unwrap();
-                let nether_ready = game
-                    .server
-                    .levels
-                    .0
-                    .parked
-                    .get(&Dim::Nether)
-                    .is_some_and(|p| {
-                        p.world.chunks.contains_key(&(0, 0)) && p.world.entities_pending.is_empty()
-                    });
-                let end_ready = game.server.levels.0.parked.get(&Dim::End).is_some_and(|p| {
-                    p.world.chunks.contains_key(&(0, 0)) && p.world.entities_pending.is_empty()
-                });
-                if nether_ready && end_ready {
-                    loaded = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(loaded, "forced chunks in Nether and End did not load");
-
-            // Release the Nether ticket while keeping the End chunk ticketed.
-            assert!(game.run_command("execute in minecraft:the_nether run forceload remove 0 0"));
-
-            // Server pause (`paused = true`) must not drain the parked Nether chunk.
-            for _ in 0..16 {
-                game.tick_server(true).unwrap();
-            }
-            assert!(
-                game.server.levels.0.parked[&Dim::Nether]
-                    .world
-                    .chunks
-                    .contains_key(&(0, 0)),
-                "paused server must keep parked Nether chunk resident"
-            );
-
-            // `/save-off` must keep the parked Nether chunk resident until `/save-on`.
-            assert!(game.run_command("save-off"));
-            for _ in 0..16 {
-                game.tick_server(false).unwrap();
-            }
-            assert!(
-                game.server.levels.0.parked[&Dim::Nether]
-                    .world
-                    .chunks
-                    .contains_key(&(0, 0)),
-                "save-off must keep parked Nether chunk resident"
-            );
-            assert!(game.run_command("save-on"));
-
-            assert!(game.run_command("tick freeze"));
-            game.tick_server(false).unwrap();
-            assert!(game.server.levels.0.parked.contains_key(&Dim::Nether));
-            assert!(game.server.levels.0.parked.contains_key(&Dim::End));
-            assert!(
-                game.server.levels.0.parked[&Dim::Nether]
-                    .world
-                    .chunks
-                    .is_empty(),
-                "released Nether chunk unloaded while parked under /tick freeze"
-            );
-            assert!(
-                !game.run_command_quietly("execute in minecraft:the_nether if loaded 0 64 0"),
-                "released Nether chunk reports unloaded"
-            );
-            assert!(
-                game.run_command_quietly("execute in minecraft:the_end if loaded 0 64 0"),
-                "ticketed End chunk stays loaded"
-            );
-            assert!(
-                game.run_command("execute in minecraft:the_nether run worldborder get"),
-                "idle built-in Nether stays addressable"
-            );
-            assert!(
-                unloads.lock().unwrap().is_empty(),
-                "built-in levels stay open after their idle chunk sweep"
-            );
-            assert!(game.run_command("tick unfreeze"));
-
-            // The guest's first visits to the Nether and the End after the idle
-            // period cross levels as a player's own `/execute in ... run tp`
-            // does (`ServerPlayer.teleport`): no second `level_load`.
-            for dim in [Dim::Nether, Dim::End, Dim::Overworld] {
-                assert!(game.run_guest_command(GuestCommand {
+            game.with_turn(|game, lp| {
+                game.options.execution_role =
+                    sunrise_gameplay_common::game::execution_role::ExecutionRole::DedicatedServer;
+                game.options.dedicated = Some(Vec::new());
+                game.server.settings.render_distance = 2;
+                game.server.settings.simulation_distance = 2;
+                lp.lv.streaming.radius = -1;
+                game.server.server_lists.0 = Some(Arc::new(Mutex::new(
+                    sunrise_gameplay::game::dedicated::Lists {
+                        ops: OpList::new(home.path().join("ops.json")),
+                        white: WhiteList::new(home.path().join("whitelist.json")),
+                        bans: BanList::new(home.path().join("banned-players.json")),
+                        ip_bans: IpBanList::new(home.path().join("banned-ips.json")),
+                        use_whitelist: false,
+                        enforce_whitelist: false,
+                        op_level: 4,
+                        player_idle_timeout: 0,
+                        stop: false,
+                        autosave: true,
+                    },
+                )));
+                game.ui.dispatcher = sunrise_gameplay_common::game::chat_common::SessionDispatcher(
+                    Arc::new(sunrise_command::vanilla::build_for(false, true)),
+                );
+                game.lan_host(
+                    lp,
+                    LanSettings {
+                        port: 0,
+                        guest_commands: true,
+                        force_game_mode: false,
+                    },
+                    NetConfig {
+                        listen: false,
+                        announce: false,
+                        ..NetConfig::lan(0, "builtin-lifetime".into(), 2)
+                    },
+                    HubConfig {
+                        default_game_mode: 0,
+                        guest_commands: true,
+                        force_game_mode: false,
+                        hardcore: false,
+                        view_distance: 2,
+                        simulation_distance: 2,
+                        allow_flight: false,
+                        seed: game.level.seed,
+                        max_players: 2,
+                        integrated: false,
+                        levels: game.server.level_shapes.clone(),
+                        level_seeds: game.server.levels.0.runtime.seeds(),
+                    },
+                )
+                .unwrap();
+                let (tx, _rx) = std::sync::mpsc::channel();
+                let joined = Joined {
                     conn: 1,
-                    command: format!("execute in {} run tp @s 0.5 100 0.5", dim.id()),
-                    permission: 4,
-                    integrated: false,
-                    quiet: false,
-                }));
-                let mut arrived = false;
+                    uuid: 1,
+                    name: "Visitor".into(),
+                    properties: Vec::new(),
+                    info: sunrise_protocol::packets::configuration::ClientInformation::new(2),
+                    brand: "sunrise".into(),
+                    sender: PlayerSender::new(tx, Arc::default()),
+                    latency: Arc::new(std::sync::atomic::AtomicI32::new(0)),
+                    address: "127.0.0.1:25565".parse().unwrap(),
+                    expected: false,
+                };
+                game.server.next_entity += 1;
+                let entity_id = game.server.next_entity as i32;
+                let key = sunrise_sim::lan::PlayerSlab::allocate(
+                    &mut game.server.players,
+                    sunrise_sim::lan::ActorIdentity {
+                        conn: 1,
+                        uuid: 1,
+                        entity_id,
+                        fake: false,
+                        name: "Visitor".into(),
+                    },
+                )
+                .unwrap();
+                let mut guest = Guest::new(key, joined, entity_id, [0.5, 80.0, 0.5], 0);
+                guest.placed = true;
+                guest.loaded = true;
+                guest.dimension = Dim::Overworld.id().into();
+                // Creative: no fall or suffocation where the teleports below land.
+                let motion = game.motion;
+                let record = game.server.players.get_mut(key).unwrap();
+                record
+                    .mode_parts()
+                    .set_mode(sunrise_core::game_mode::GameMode::Creative);
+                let mut body = record.body_parts();
+                body.seed([0.5, 80.0, 0.5]);
+                body.body.install(|_| {
+                    Box::new(sunrise_sim::motion::PlayerMotion::new(
+                        motion,
+                        sunrise_core::geometry::Vec3::new(0.5, 80.0, 0.5),
+                    ))
+                });
+                guest.max_unacknowledged = 1000;
+                let server = &mut game.server;
+                server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .guests
+                    .push(guest, &mut server.players);
+
+                game.prepare_levels(lp).unwrap();
+                game.native_lifecycle_world_ready(lp);
+
+                // Force one chunk in the Nether (to release later) and one in the End
+                // (to keep ticketed), then drive real server ticks until both load.
+                assert!(
+                    game.run_command(lp, "execute in minecraft:the_nether run forceload add 0 0")
+                );
+                assert!(game.run_command(lp, "execute in minecraft:the_end run forceload add 0 0"));
+                let mut loaded = false;
                 for _ in 0..2000 {
-                    game.tick_server(false).unwrap();
-                    let guest = game.server.lan.as_ref().unwrap().hub.guest(1).unwrap();
-                    if guest.dimension == dim.id() && !game.on_server_trip(1) {
-                        arrived = true;
+                    game.tick_server(lp, false).unwrap();
+                    let nether_ready = game.server.levels.0.home(Dim::Nether).is_some_and(|p| {
+                        p.common.world.chunks.contains_key(&(0, 0))
+                            && p.common.world.entities_pending.is_empty()
+                    });
+                    let end_ready = game.server.levels.0.home(Dim::End).is_some_and(|p| {
+                        p.common.world.chunks.contains_key(&(0, 0))
+                            && p.common.world.entities_pending.is_empty()
+                    });
+                    if nether_ready && end_ready {
+                        loaded = true;
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                assert!(arrived, "the guest never arrived in {dim:?}");
-            }
-            assert_eq!(*loads.lock().unwrap(), initial_loads);
-            assert!(unloads.lock().unwrap().is_empty());
+                assert!(loaded, "forced chunks in Nether and End did not load");
+
+                // Release the Nether ticket while keeping the End chunk ticketed.
+                assert!(game.run_command(
+                    lp,
+                    "execute in minecraft:the_nether run forceload remove 0 0"
+                ));
+
+                // Server pause (`paused = true`) must not drain the parked Nether chunk.
+                for _ in 0..16 {
+                    game.tick_server(lp, true).unwrap();
+                }
+                assert!(
+                    game.server
+                        .levels
+                        .0
+                        .home(Dim::Nether)
+                        .unwrap()
+                        .common
+                        .world
+                        .chunks
+                        .contains_key(&(0, 0)),
+                    "paused server must keep parked Nether chunk resident"
+                );
+
+                // `/save-off` must keep the parked Nether chunk resident until `/save-on`.
+                assert!(game.run_command(lp, "save-off"));
+                for _ in 0..16 {
+                    game.tick_server(lp, false).unwrap();
+                }
+                assert!(
+                    game.server
+                        .levels
+                        .0
+                        .home(Dim::Nether)
+                        .unwrap()
+                        .common
+                        .world
+                        .chunks
+                        .contains_key(&(0, 0)),
+                    "save-off must keep parked Nether chunk resident"
+                );
+                assert!(game.run_command(lp, "save-on"));
+
+                assert!(game.run_command(lp, "tick freeze"));
+                game.tick_server(lp, false).unwrap();
+                assert!(game.server.levels.0.is_home(Dim::Nether));
+                assert!(game.server.levels.0.is_home(Dim::End));
+                assert!(
+                    game.server
+                        .levels
+                        .0
+                        .home(Dim::Nether)
+                        .unwrap()
+                        .common
+                        .world
+                        .chunks
+                        .is_empty(),
+                    "released Nether chunk unloaded while parked under /tick freeze"
+                );
+                assert!(
+                    !game.run_command_quietly(
+                        lp,
+                        "execute in minecraft:the_nether if loaded 0 64 0"
+                    ),
+                    "released Nether chunk reports unloaded"
+                );
+                assert!(
+                    game.run_command_quietly(lp, "execute in minecraft:the_end if loaded 0 64 0"),
+                    "ticketed End chunk stays loaded"
+                );
+                assert!(
+                    game.run_command(lp, "execute in minecraft:the_nether run worldborder get"),
+                    "idle built-in Nether stays addressable"
+                );
+                assert!(
+                    unloads.lock().unwrap().is_empty(),
+                    "built-in levels stay open after their idle chunk sweep"
+                );
+                assert!(game.run_command(lp, "tick unfreeze"));
+
+                // The guest's first visits to the Nether and the End after the idle
+                // period cross levels as a player's own `/execute in ... run tp`
+                // does (`ServerPlayer.teleport`): no second `level_load`.
+                for dim in [Dim::Nether, Dim::End, Dim::Overworld] {
+                    assert!(game.run_guest_command(
+                        lp,
+                        GuestCommand {
+                            conn: 1,
+                            command: format!("execute in {} run tp @s 0.5 100 0.5", dim.id()),
+                            permission: 4,
+                            integrated: false,
+                            quiet: false,
+                        }
+                    ));
+                    let mut arrived = false;
+                    for _ in 0..2000 {
+                        game.tick_server(lp, false).unwrap();
+                        let guest = game.server.lan.as_ref().unwrap().hub.guest(1).unwrap();
+                        if guest.dimension == dim.id() && !game.on_server_trip(1) {
+                            arrived = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(arrived, "the guest never arrived in {dim:?}");
+                }
+                assert_eq!(*loads.lock().unwrap(), initial_loads);
+                assert!(unloads.lock().unwrap().is_empty());
+            });
 
             game.run_server_lifecycle(true, |_| Ok(ServerRunOutcome::Orderly))
                 .unwrap();
@@ -812,39 +909,51 @@ pub(crate) mod tests {
             let mut resources = None;
             let mut game = open_game(&mut resources, &root, &home, &world);
             // A server ticks before it saves.
-            game.tick_world(true).unwrap();
-            assert!(game.run_command("worldborder set 50"));
-            assert!(game.run_command("execute in minecraft:the_nether run worldborder set 100"));
-            game.save_game().unwrap();
+            game.with_turn(|game, lp| {
+                game.tick_world(lp, true).unwrap();
+                assert!(game.run_command(lp, "worldborder set 50"));
+                assert!(game.run_command(
+                    lp,
+                    "execute in minecraft:the_nether run worldborder set 100"
+                ));
+                game.save_game(lp).unwrap();
+            });
         }
         let mut resources = None;
         let mut game = open_game(&mut resources, &root, &home, &world);
         let mut failures = Vec::new();
-        if game.border.size() != 50.0 {
-            failures.push(format!("in place after the open: {}", game.border.size()));
-        }
-        assert!(game.run_command("worldborder set 70"));
-        game.tick_world(true).unwrap();
-        assert!(game.run_command("execute in minecraft:the_nether run worldborder get"));
-        assert!(game.run_command("execute in minecraft:the_end run worldborder get"));
-        assert_eq!(game.dim, Dim::Overworld);
-        let sizes = (
-            game.border.size(),
-            game.server
-                .levels
-                .0
-                .parked_border(Dim::Nether)
-                .map(|b| b.size()),
-            game.server
-                .levels
-                .0
-                .parked_border(Dim::End)
-                .map(|b| b.size()),
-        );
-        if sizes != (70.0, Some(100.0), Some(59_999_968.0)) {
-            failures.push(format!("after the first set and a tick: {sizes:?}"));
-        }
-        assert!(failures.is_empty(), "reopened borders: {failures:#?}");
+        game.with_turn(|game, lp| {
+            if lp.common.lv.border.size() != 50.0 {
+                failures.push(format!(
+                    "in place after the open: {}",
+                    lp.common.lv.border.size()
+                ));
+            }
+            assert!(game.run_command(lp, "worldborder set 70"));
+            game.tick_world(lp, true).unwrap();
+            assert!(game.run_command(lp, "execute in minecraft:the_nether run worldborder get"));
+            assert!(game.run_command(lp, "execute in minecraft:the_end run worldborder get"));
+            assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+            let sizes = (
+                lp.common.lv.border.size(),
+                game.server
+                    .levels
+                    .0
+                    .home(Dim::Nether)
+                    .map(|l| &l.common.border)
+                    .map(|b| b.size()),
+                game.server
+                    .levels
+                    .0
+                    .home(Dim::End)
+                    .map(|l| &l.common.border)
+                    .map(|b| b.size()),
+            );
+            if sizes != (70.0, Some(100.0), Some(59_999_968.0)) {
+                failures.push(format!("after the first set and a tick: {sizes:?}"));
+            }
+            assert!(failures.is_empty(), "reopened borders: {failures:#?}");
+        });
     }
     /// Added controls (H260, after the baseline): a new world, and a read and a
     /// set before the first tick that survive a tick, a save and another reopen.
@@ -857,14 +966,22 @@ pub(crate) mod tests {
         // A new world each run, as the first open expects.
         let _ = std::fs::remove_dir_all(&home);
         let world = home.join("saves/h260");
-        let sizes = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
-            assert!(game.run_command("execute in minecraft:overworld run worldborder get"));
-            assert!(game.run_command("execute in minecraft:the_nether run worldborder get"));
-            assert!(game.run_command("execute in minecraft:the_end run worldborder get"));
-            let parked = |d| game.server.levels.0.parked_border(d).map(|b| b.size());
+        let sizes = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+            assert!(game.run_command(lp, "execute in minecraft:overworld run worldborder get"));
+            assert!(game.run_command(lp, "execute in minecraft:the_nether run worldborder get"));
+            assert!(game.run_command(lp, "execute in minecraft:the_end run worldborder get"));
+            let parked = |d| {
+                game.server
+                    .levels
+                    .0
+                    .home(d)
+                    .map(|l| &l.common.border)
+                    .map(|b| b.size())
+            };
             let size = |d: Dim| {
-                if game.dim == d {
-                    Some(game.border.size())
+                if lp.common.lv.dim() == d {
+                    Some(lp.common.lv.border.size())
                 } else {
                     parked(d)
                 }
@@ -877,43 +994,61 @@ pub(crate) mod tests {
             let mut resources = None;
             let mut game = open_game(&mut resources, &root, &home, &world);
             // A new world: every level at the default.
-            if game.border.size() != DEFAULT {
-                failures.push(format!("new world in place: {}", game.border.size()));
-            }
-            game.tick_world(true).unwrap();
-            let got = sizes(&mut game);
-            if got != (Some(DEFAULT), Some(DEFAULT), Some(DEFAULT)) {
-                failures.push(format!("new world: {got:?}"));
-            }
-            assert!(game.run_command("worldborder set 50"));
-            assert!(game.run_command("execute in minecraft:the_nether run worldborder set 100"));
-            game.save_game().unwrap();
+            game.with_turn(|game, lp| {
+                if lp.common.lv.border.size() != DEFAULT {
+                    failures.push(format!(
+                        "new world in place: {}",
+                        lp.common.lv.border.size()
+                    ));
+                }
+                game.tick_world(lp, true).unwrap();
+                let got = sizes(game, lp);
+                if got != (Some(DEFAULT), Some(DEFAULT), Some(DEFAULT)) {
+                    failures.push(format!("new world: {got:?}"));
+                }
+                assert!(game.run_command(lp, "worldborder set 50"));
+                assert!(game.run_command(
+                    lp,
+                    "execute in minecraft:the_nether run worldborder set 100"
+                ));
+                game.save_game(lp).unwrap();
+            });
         }
         {
             let mut resources = None;
             let mut game = open_game(&mut resources, &root, &home, &world);
             // Before the first tick: the read, then the set.
-            if game.border.size() != 50.0 {
-                failures.push(format!("first read before a tick: {}", game.border.size()));
-            }
-            assert!(game.run_command("worldborder set 70"));
-            if game.border.size() != 70.0 {
-                failures.push(format!("first set before a tick: {}", game.border.size()));
-            }
-            game.tick_world(true).unwrap();
-            let got = sizes(&mut game);
-            if got != (Some(70.0), Some(100.0), Some(DEFAULT)) {
-                failures.push(format!("after a tick: {got:?}"));
-            }
-            game.save_game().unwrap();
+            game.with_turn(|game, lp| {
+                if lp.common.lv.border.size() != 50.0 {
+                    failures.push(format!(
+                        "first read before a tick: {}",
+                        lp.common.lv.border.size()
+                    ));
+                }
+                assert!(game.run_command(lp, "worldborder set 70"));
+                if lp.common.lv.border.size() != 70.0 {
+                    failures.push(format!(
+                        "first set before a tick: {}",
+                        lp.common.lv.border.size()
+                    ));
+                }
+                game.tick_world(lp, true).unwrap();
+                let got = sizes(game, lp);
+                if got != (Some(70.0), Some(100.0), Some(DEFAULT)) {
+                    failures.push(format!("after a tick: {got:?}"));
+                }
+                game.save_game(lp).unwrap();
+            });
         }
         {
             let mut resources = None;
             let mut game = open_game(&mut resources, &root, &home, &world);
-            let got = sizes(&mut game);
-            if got != (Some(70.0), Some(100.0), Some(DEFAULT)) {
-                failures.push(format!("after the save and another reopen: {got:?}"));
-            }
+            game.with_turn(|game, lp| {
+                let got = sizes(game, lp);
+                if got != (Some(70.0), Some(100.0), Some(DEFAULT)) {
+                    failures.push(format!("after the save and another reopen: {got:?}"));
+                }
+            })
         }
         assert!(failures.is_empty(), "reopened borders: {failures:#?}");
     }
@@ -945,39 +1080,41 @@ pub(crate) mod tests {
         let mut resources = None;
         let mut game = open_game(&mut resources, &root, &home, &world);
         // The world's level.dat has cheats off: the open read it after open_game's setting.
-        game.set_allow_commands(true);
-        assert!(game.run_command("forceload add 208 0 239 15"));
-        let mut loaded = false;
-        // As the dedicated server's loop: a tick, then the chunk streaming.
-        for _ in 0..2000 {
-            game.tick_world(true).unwrap();
-            game.server_update_world();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            if game.run_command_quietly("execute if loaded 215 64 8") {
-                loaded = true;
-                break;
+        game.with_turn(|game, lp| {
+            game.set_allow_commands(true);
+            assert!(game.run_command(lp, "forceload add 208 0 239 15"));
+            let mut loaded = false;
+            // As the dedicated server's loop: a tick, then the chunk streaming.
+            for _ in 0..2000 {
+                game.tick_world(lp, true).unwrap();
+                game.server_update_world(lp);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if game.run_command_quietly(lp, "execute if loaded 215 64 8") {
+                    loaded = true;
+                    break;
+                }
             }
-        }
-        assert!(loaded, "the new chunk (13, 0) was not generated");
-        game.save_game().unwrap();
-        let mut failures = Vec::new();
-        for (p, want) in [
-            // A spruce tree and a mushroom of the new chunks: ordinary writes.
-            ([207, 68, -10], "minecraft:air"),
-            ([207, 69, -6], "minecraft:air"),
-            ([202, 69, -5], "minecraft:air"),
-            // A gold ore blob: section writes.
-            ([207, -32, -12], "minecraft:deepslate_gold_ore"),
-        ] {
-            let got = game.block_name(p);
-            if &*got != want {
-                failures.push(format!("{p:?}: {got}, expected {want}"));
+            assert!(loaded, "the new chunk (13, 0) was not generated");
+            game.save_game(lp).unwrap();
+            let mut failures = Vec::new();
+            for (p, want) in [
+                // A spruce tree and a mushroom of the new chunks: ordinary writes.
+                ([207, 68, -10], "minecraft:air"),
+                ([207, 69, -6], "minecraft:air"),
+                ([202, 69, -5], "minecraft:air"),
+                // A gold ore blob: section writes.
+                ([207, -32, -12], "minecraft:deepslate_gold_ore"),
+            ] {
+                let got = game.block_name(lp, p);
+                if &*got != want {
+                    failures.push(format!("{p:?}: {got}, expected {want}"));
+                }
             }
-        }
-        assert!(
-            failures.is_empty(),
-            "the full chunk (12, -1): {failures:#?}"
-        );
+            assert!(
+                failures.is_empty(),
+                "the full chunk (12, -1): {failures:#?}"
+            );
+        });
     }
     /// `BlendingData.pack` of an old chunk whose border columns a new chunk's
     /// generation calculated (`getOrUpdateBlendingData`), as the official 26.3
@@ -1007,21 +1144,23 @@ pub(crate) mod tests {
             let mut resources = None;
             let mut game = open_game(&mut resources, &root, &home, &world);
             // The world's level.dat has cheats off: the open read it after open_game's setting.
-            game.set_allow_commands(true);
-            assert!(game.run_command("forceload add 208 0 239 15"));
-            let mut loaded = false;
-            // As the dedicated server's loop: a tick, then the chunk streaming.
-            for _ in 0..2000 {
-                game.tick_world(true).unwrap();
-                game.server_update_world();
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                if game.run_command_quietly("execute if loaded 215 64 8") {
-                    loaded = true;
-                    break;
+            game.with_turn(|game, lp| {
+                game.set_allow_commands(true);
+                assert!(game.run_command(lp, "forceload add 208 0 239 15"));
+                let mut loaded = false;
+                // As the dedicated server's loop: a tick, then the chunk streaming.
+                for _ in 0..2000 {
+                    game.tick_world(lp, true).unwrap();
+                    game.server_update_world(lp);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    if game.run_command_quietly(lp, "execute if loaded 215 64 8") {
+                        loaded = true;
+                        break;
+                    }
                 }
-            }
-            assert!(loaded, "the new chunk (13, 0) was not generated");
-            game.save_game().unwrap();
+                assert!(loaded, "the new chunk (13, 0) was not generated");
+                game.save_game(lp).unwrap();
+            });
         }
         let save = sunrise_sim::save::SaveDir::new(
             sunrise_sim::save::dimension_dir(&world, "minecraft:overworld"),
@@ -1105,40 +1244,42 @@ pub(crate) mod tests {
         copy(&source, &world);
         let mut resources = None;
         let mut game = open_game(&mut resources, &root, &home, &world);
-        game.set_allow_commands(true);
-        assert!(game.run_command("forceload add 208 0 239 15"));
-        let mut loaded = false;
-        for _ in 0..2000 {
-            game.tick_world(true).unwrap();
-            game.server_update_world();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            if game.run_command_quietly("execute if loaded 215 64 8") {
-                loaded = true;
-                break;
+        game.with_turn(|game, lp| {
+            game.set_allow_commands(true);
+            assert!(game.run_command(lp, "forceload add 208 0 239 15"));
+            let mut loaded = false;
+            for _ in 0..2000 {
+                game.tick_world(lp, true).unwrap();
+                game.server_update_world(lp);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if game.run_command_quietly(lp, "execute if loaded 215 64 8") {
+                    loaded = true;
+                    break;
+                }
             }
-        }
-        assert!(loaded, "the new chunk (13, 0) was not generated");
-        assert_eq!(game.dim, Dim::Overworld);
-        let mut want = vec![f32::MAX.to_bits(); 12];
-        want.extend([70.0f32, 70.0, 69.0, 68.0].map(f32::to_bits));
-        let edge = game
-            .server
-            .save
-            .0
-            .calculated_blending(12, 0)
-            .expect("(12, 0) was calculated");
-        let (min, max, heights) = edge.pack();
-        assert_eq!((min, max), (-4, 20));
-        assert_eq!(heights.map(|h| h.map(f32::to_bits).to_vec()), Some(want));
-        // (11, 0) borders no new chunk: the generation's calculation adds no height
-        // to it (it may have an entry), so it packs without heights, as vanilla's.
-        let inner = game.server.save.0.calculated_blending(11, 0);
-        assert!(
-            inner.as_ref().is_none_or(|data| data.pack().2.is_none()),
-            "{inner:?}"
-        );
-        // (0, 0) is far from the new chunks: nothing calculated it.
-        assert!(game.server.save.0.calculated_blending(0, 0).is_none());
+            assert!(loaded, "the new chunk (13, 0) was not generated");
+            assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+            let mut want = vec![f32::MAX.to_bits(); 12];
+            want.extend([70.0f32, 70.0, 69.0, 68.0].map(f32::to_bits));
+            let edge = lp
+                .lv
+                .save
+                .0
+                .calculated_blending(12, 0)
+                .expect("(12, 0) was calculated");
+            let (min, max, heights) = edge.pack();
+            assert_eq!((min, max), (-4, 20));
+            assert_eq!(heights.map(|h| h.map(f32::to_bits).to_vec()), Some(want));
+            // (11, 0) borders no new chunk: the generation's calculation adds no height
+            // to it (it may have an entry), so it packs without heights, as vanilla's.
+            let inner = lp.lv.save.0.calculated_blending(11, 0);
+            assert!(
+                inner.as_ref().is_none_or(|data| data.pack().2.is_none()),
+                "{inner:?}"
+            );
+            // (0, 0) is far from the new chunks: nothing calculated it.
+            assert!(lp.lv.save.0.calculated_blending(0, 0).is_none());
+        });
     }
 }
 
@@ -1150,13 +1291,15 @@ mod request_save_tests {
     #[ignore = "daily"]
     fn requested_save_waits_without_consuming_the_queue_while_lifted() {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            game.server.levels.0.request_save(Dim::Overworld);
-            let pass = game.entities.dropped.lift();
-            game.run_requested_saves();
-            assert_eq!(game.server.levels.0.requested_saves, [Dim::Overworld]);
-            drop(pass);
-            game.run_requested_saves();
-            assert!(game.server.levels.0.requested_saves.is_empty());
+            game.with_turn(|game, lp| {
+                game.server.levels.0.request_save(Dim::Overworld);
+                let lease = sunrise_gameplay_common::game::transactions::SaveGateLease::enter();
+                game.run_requested_saves(lp);
+                assert_eq!(game.server.levels.0.requested_saves, [Dim::Overworld]);
+                drop(lease);
+                game.run_requested_saves(lp);
+                assert!(game.server.levels.0.requested_saves.is_empty());
+            });
         });
     }
 

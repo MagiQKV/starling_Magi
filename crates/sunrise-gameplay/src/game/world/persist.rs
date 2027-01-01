@@ -1,11 +1,9 @@
 //! Saving and loading the game state that lives outside chunk blocks:
 //! entities (`entities/*.mca`, per chunk like vanilla's `EntityStorage`) and
 //! scheduled block/fluid ticks (chunk `block_ticks`/`fluid_ticks`).
-use crate::game::ServerGame;
 use crate::game::server_side::lan_entities::{
     advance_entity_id_counter, candidate_entity_id, commit_decoded_entity_id, commit_next_entity_id,
 };
-use sunrise_gameplay_common::game::GameGameExt3;
 #[path = "persist/display.rs"]
 pub mod display;
 #[path = "persist/loaded_pass.rs"]
@@ -23,13 +21,13 @@ mod unload_sweep;
 
 use super::FallingBlock;
 use {
-    sunrise_gameplay_common::game::end_state::SummonedEye,
+    sunrise_gameplay_common::game::end_state::EyeOfEnder,
     sunrise_gameplay_common::game::entity_memory::EntityMemory,
-    sunrise_gameplay_common::game::entity_memory::OffLevel,
     sunrise_gameplay_common::game::interactions_common::InteractionState,
     sunrise_gameplay_common::game::interactions_common::is_interaction,
     sunrise_gameplay_common::game::piston_nbt::block_entity_pos,
     sunrise_gameplay_common::game::potions_common::area_effect_cloud_to_nbt,
+    sunrise_gameplay_common::game::resident_memory,
 };
 
 use std::{
@@ -37,31 +35,54 @@ use std::{
     sync::Arc,
 };
 use sunrise_core::{
+    fast_hash::{FxHashMap, FxHashSet},
     geometry::{Direction, Vec3},
     position::{BlockPos, ChunkPos},
     random::RandomSource,
     ticks::ChunkTicks,
 };
 use sunrise_game_data::{Result, scoreboard::Scoreboard};
+use sunrise_gameplay_common::game::native_entity_refs_common::store_family;
 use sunrise_level::{chunk::Chunk, random_source};
 use sunrise_mod_runtime::attachments::{ATTACHMENTS_KEY, attachment_compound};
 pub use sunrise_sim::entity_nbt::add_passengers;
 use sunrise_sim::{
     entity_nbt,
     mobs::{Mob, Who},
-    save::{ChunkExtras, random_uuid, text, uuid_from_text, uuid_text},
+    save::{ChunkExtras, text, uuid_from_text, uuid_text},
+    store::{
+        base::{DEFAULT_MAX_AIR, EntityBase},
+        classes_generated::kind_spec,
+        codec::{BaseCodec, Decoded, EntityBaseCodec, FamilyCodec, TopEncode},
+        cold::ColdBase,
+        column::SlotColumn,
+        entity_store::{FamilyBody, RuntimeBits},
+        family::Family,
+        key::EntityKey,
+        occupant::ServerOccupant,
+    },
 };
 use {
-    sunrise_core::nbt::Tag,
+    super::entity_io,
+    sunrise_core::{geometry::Aabb, nbt::Tag},
+    sunrise_gameplay_common::game::resident_state::LevelBodies,
     sunrise_world::{level::MovingPiston, registry::BlockStateId},
 };
 
 /// The UUID an entity loads with: the saved one, else the one its constructor made.
 /// `Entity.<init>` always draws it from the entity's own random, so the draw is taken
-/// whether or not the tag has a UUID (as `load_item_transferred` and `load_mob` do).
+/// whether or not the tag has a UUID (as `load_item` and `load_mob` do).
 fn with_constructor_uuid(saved: Option<[i32; 4]>) -> Option<[i32; 4]> {
     let made = sunrise_sim::save::insecure_uuid(&mut random_source::entity());
     Some(saved.unwrap_or(made))
+}
+
+/// Constructor random and UUID for `Entity.<init>`: one seed supplies both the cold random and fallback UUID.
+fn with_constructor_random_and_uuid(
+    saved: Option<[i32; 4]>,
+) -> (sunrise_core::random::EntityRandom, Option<[i32; 4]>) {
+    let own = sunrise_sim::save::Constructed::fresh();
+    (own.random, Some(saved.unwrap_or(own.uuid)))
 }
 /// `Entity.saveWithoutId`: materialize the mandatory fields of an entity
 /// whose simulation state is still represented by its loaded compound.
@@ -108,57 +129,10 @@ pub(in crate::game::server_side) fn write_static_entity_fields(tag: &mut Tag) {
 #[derive(Clone, Copy)]
 pub enum EntitySnapshot {
     Save,
+    /// One chunk's record written beside a legacy portal landing, as it stands: a mob seated on a player stays seated and out of it.
+    Landing,
     Unload,
     Structure,
-}
-
-/// Runtime ownership paired with the serialized tree out of band. UUIDs are
-/// admission identities, not keys for matching these distinct object states.
-#[derive(Debug)]
-pub struct TransferredVehicleTree {
-    source_id: u32,
-    kind: VehicleTreeKind,
-    pub name: String,
-    state: super::entity_initialization::TransferredEntityState,
-    passengers: Vec<TransferredVehicleTree>,
-}
-
-impl TransferredVehicleTree {
-    pub(in crate::game::server_side) fn is_transient(&self) -> bool {
-        self.state.transient
-    }
-}
-
-pub struct RestoredVehicleTree {
-    pub root: u32,
-    pub by_source: HashMap<u32, u32>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum VehicleTreeKind {
-    Mob,
-    Boat,
-    Cart,
-    General,
-    Stand,
-    Other,
-}
-
-/// The boundary has paired each modeled NBT node with exactly one captured
-/// object state before any destination object or attachment map is installed.
-pub struct PreparedVehicleTransfer {
-    source_id: u32,
-    tag: Tag,
-    kind: VehicleTreeKind,
-    name: String,
-    state: super::entity_initialization::TransferredEntityState,
-    passengers: Vec<PreparedVehicleTransfer>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MobObject {
-    Resident(usize),
-    OffLevel(u32),
 }
 
 /// The key that marks a compound queued with the chunk loads as a fresh add
@@ -166,20 +140,6 @@ enum MobObject {
 /// arrival), not an entity loaded from disk. Taken off before the compound
 /// is kept or saved.
 const FRESH_ADD: &str = "sunrise:fresh_add";
-
-/// The kinds `load_unlisted` loads, before `load_listed` sees them.
-const UNLISTED_KINDS: &[&str] = &[
-    "minecraft:area_effect_cloud",
-    "minecraft:evoker_fangs",
-    "minecraft:ominous_item_spawner",
-    "minecraft:ender_dragon",
-    "minecraft:end_crystal",
-    "minecraft:item_frame",
-    "minecraft:glow_item_frame",
-    "minecraft:cushion",
-    "minecraft:painting",
-    "minecraft:lightning_bolt",
-];
 
 /// Queue `tag` with the chunk loads as a fresh add.
 pub fn mark_fresh(tag: &mut Tag) {
@@ -231,8 +191,8 @@ fn anon_key(kind: &str, p: Vec3) -> (String, [u64; 3]) {
 pub(in crate::game::server_side) fn with_raw(modelled: Tag, raw: Option<&Tag>) -> Tag {
     with_raw_over(modelled, raw, &[])
 }
-/// The orb saves ticked Fire and stored (not ticked) Air over the loaded compound.
-pub const ORB_LIVE: &[&str] = &["Fire", "Air"];
+/// The orb saves ticked Fire, stored Air, and live NoGravity over the loaded compound.
+pub const ORB_LIVE: &[&str] = &["Fire", "Air", "NoGravity"];
 /// [`with_raw`] for a writer that simulates some of the fields Sunrise
 /// otherwise invents: the keys in `live` keep the writer's value.
 pub fn with_raw_over(mut modelled: Tag, raw: Option<&Tag>, live: &[&str]) -> Tag {
@@ -248,6 +208,9 @@ pub fn with_raw_over(mut modelled: Tag, raw: Option<&Tag>, live: &[&str]) -> Tag
             if !(invented && out.contains_key(key)) {
                 out.insert(key.clone(), value.clone());
             }
+        }
+        if live.contains(&"NoGravity") && fields.get_str("NoGravity").is_none() {
+            out.remove_str("NoGravity");
         }
         modelled = Tag::Compound(out);
     }
@@ -319,15 +282,6 @@ fn painting_center(p: &sunrise_sim::entities::Painting) -> Vec3 {
         (lo[2] + hi[2]) / 2.0,
     )
 }
-/// `EntitySectionStorage.getExistingSectionsInChunk`: a chunk's sections in
-/// packed `SectionPos` order, whose low 20 bits are the section Y: section 0
-/// upward, then the negative sections. A record without a position goes last.
-fn section_order(tag: &Tag) -> u32 {
-    entity_nbt::position(tag).map_or(u32::MAX, |at| {
-        ((at.y.floor() as i32 >> 4) as u32) & 0xF_FFFF
-    })
-}
-
 #[inline(always)]
 fn sort_structure_entity_columns(chunks: &mut [(ChunkKey, Vec<Tag>)]) {
     // `EntitySectionStorage.forEachAccessibleNonEmptySection` walks signed X, then packed Z and Y.
@@ -354,21 +308,141 @@ fn chunk_of(p: Vec3) -> (i32, i32) {
     ((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4)
 }
 
+/// The storage family of a saved `id`, when the kind is known.
+fn family_of_kind(kind: &str) -> Option<Family> {
+    sunrise_sim::lan::track::settings::kind_by_name(kind)
+        .and_then(kind_spec)
+        .map(|spec| spec.family)
+}
+
+/// The rider-less families `load_unlisted` loads, before `load_listed` sees them; it also loads eyes of ender, which keep their riders.
+fn is_unlisted(kind: &str) -> bool {
+    matches!(
+        family_of_kind(kind),
+        Some(
+            Family::Cloud
+                | Family::Fangs
+                | Family::OminousSpawner
+                | Family::Dragon
+                | Family::Crystal
+                | Family::ItemFrame
+                | Family::Cushion
+                | Family::Painting
+                | Family::Bolt
+        )
+    )
+}
+
+/// `EntityDimensions.makeBoundingBox` at `at`.
+fn box_at(at: Vec3, width: f64, height: f64) -> Aabb {
+    let half = width / 2.0;
+    Aabb::new(
+        Vec3::new(at.x - half, at.y, at.z - half),
+        Vec3::new(at.x + half, at.y + height, at.z + half),
+    )
+}
+
+/// `seats::saves_with_chunk` for a saved kind name; a kind with no registered type saves.
+fn kind_saves_with_chunk(kind: &str) -> bool {
+    mod_api::__private::resolved_entity_type_key(kind).is_none_or(super::seats::saves_with_chunk)
+}
+
+fn pair_box((lo, hi): ([f64; 3], [f64; 3])) -> Aabb {
+    Aabb::new(
+        Vec3::new(lo[0], lo[1], lo[2]),
+        Vec3::new(hi[0], hi[1], hi[2]),
+    )
+}
+
+fn sanitize_remembered_raw(mut tag: Tag) -> Tag {
+    if let Tag::Compound(c) = &mut tag {
+        c.remove(&"Team".into());
+    }
+    entity_nbt::sanitize_custom_name(&mut tag);
+    tag
+}
+
+fn remembered_tags_raw(tag: &Tag, family_known_keys: &[&str]) -> Option<Tag> {
+    let mut map = sunrise_core::nbt::Compound::new();
+    if let Some(tags @ Tag::List(_)) = tag.get("Tags") {
+        map.insert("Tags".into(), tags.clone());
+    }
+    if let Some(item @ Tag::Compound(_)) = tag.get("Item") {
+        map.insert("Item".into(), item.clone());
+    }
+    for key in [
+        "Silent",
+        "Glowing",
+        "HasVisualFire",
+        "Invulnerable",
+        "CustomName",
+        "CustomNameVisible",
+    ] {
+        if let Some(v) = tag.get(key)
+            && (key != "CustomName" || entity_nbt::valid_custom_name_tag(v))
+        {
+            map.insert(key.into(), v.clone());
+        }
+    }
+    // Genuine unknowns keep their Java keys here; the String-keyed fallback would drop unpaired surrogates.
+    sunrise_sim::store::codec::write_unknown_from_raw(tag, family_known_keys, &mut map);
+    (!map.is_empty()).then_some(Tag::Compound(map))
+}
+
+/// Whether `kind` is a content mod's thrown projectile, which has no generated spec.
+fn is_thrown_projectile(kind: mod_api::EntityTypeKey) -> bool {
+    sunrise_sim::projectiles::thrown_types()
+        .iter()
+        .any(|thrown| thrown.key == kind)
+}
+
+/// `EyeOfEnder.readAdditionalSaveData`'s `setItem`: one of the saved `Item`, else `getDefaultItem` (an ender eye) when it is missing, invalid or empty.
+pub(in crate::game) fn loaded_eye_item(tag: &Tag) -> sunrise_items::items::ItemStack {
+    match tag
+        .get("Item")
+        .and_then(sunrise_items::item_nbt::item_from_nbt)
+    {
+        Some(mut stack) if !stack.is_empty() => {
+            stack.count = 1;
+            stack
+        }
+        _ => sunrise_items::items::ItemStack::new("minecraft:ender_eye", 1),
+    }
+}
+
+/// Forgets what `level` kept of entity `id`, which left it.
+pub(in crate::game) fn forget_entity_in_level(
+    level: &mut sunrise_gameplay_common::game::CommonLevel,
+    id: u32,
+) {
+    if let Some(key) = resident_memory::resolve_entity_key(&level.store, id) {
+        level.bodies.remove_piston_movement(key);
+        level.bodies.take_living(key);
+    }
+    let persist = &mut level.persist;
+    persist.untrack_scored(id);
+    persist
+        .released_score_destroyed
+        .retain(|&(_, entry_id)| entry_id != id);
+    persist.consume_released_death_by_id(id);
+}
+
 impl crate::game::ServerGame<'_> {
     /// Saved ticks and the save time for a chunk about to be written.
-    pub fn attach_save_data(&self, chunk: &mut Chunk) {
+    pub fn attach_save_data(&self, lp: &crate::game::server_side::ServerTurn, chunk: &mut Chunk) {
         let pos = ChunkPos::new(chunk.x, chunk.z);
-        let time = self.common.world.game_time;
+        let time = self.level_data.game_time;
         let mut extras: ChunkExtras = chunk.saved.as_deref().cloned().unwrap_or_default();
-        extras.block_entity_attachments = self
+        extras.block_entity_attachments = lp
             .common
+            .lv
             .world
             .block_entities
             .chunk_attachments(chunk.x, chunk.z);
         // ComparatorBlockEntity.saveAdditional: the output belongs to the
         // circuit, not the inventory map. Overlay only that field on the raw
         // compound so components and other saved data survive.
-        for (p, output) in &self.common.block_ticks.comparator_outputs {
+        for (p, output) in &lp.common.lv.block_ticks.comparator_outputs {
             if (p.x >> 4, p.z >> 4) != (chunk.x, chunk.z)
                 || self
                     .common
@@ -413,7 +487,7 @@ impl crate::game::ServerGame<'_> {
         // HopperBlockEntity.saveAdditional: its inventory is modelled, but its
         // transfer phase lives in Game. The snapshot's source overlay preserves
         // the remaining NBT without changing the live source compound.
-        for (p, state) in &self.server.hoppers {
+        for (p, state) in &lp.lv.hoppers {
             if (p.0 >> 4, p.2 >> 4) != (chunk.x, chunk.z)
                 || self
                     .common
@@ -457,17 +531,17 @@ impl crate::game::ServerGame<'_> {
         // A chunk the scheduler hasn't registered yet (one loaded and
         // unloaded again before the next tick) still holds its saved ticks:
         // `register_chunk_ticks` empties that list once it takes them.
-        if let Some(t) = self.common.block_ticks.blocks.chunk(pos) {
+        if let Some(t) = lp.common.lv.block_ticks.blocks.chunk(pos) {
             extras.block_ticks = t.pack(time);
         }
-        if let Some(t) = self.common.block_ticks.fluids.chunk(pos) {
+        if let Some(t) = lp.common.lv.block_ticks.fluids.chunk(pos) {
             extras.fluid_ticks = t.pack(time);
         }
         extras.last_update = time;
         // PistonMovingBlockEntity.saveAdditional: a block caught mid-move is
         // saved with its chunk (#3310).
-        let encode_context = self.attachment_codec_context();
-        for (p, piston) in &self.common.block_ticks.moving_pistons {
+        let encode_context = self.attachment_codec_context(lp);
+        for (p, piston) in &lp.common.lv.block_ticks.moving_pistons {
             if (p.x >> 4, p.z >> 4) != (chunk.x, chunk.z) {
                 continue;
             }
@@ -475,6 +549,7 @@ impl crate::game::ServerGame<'_> {
                 .block_entities
                 .retain(|tag| block_entity_pos(tag) != [p.x, p.y, p.z]);
             extras.block_entities.push(self.common.saved_moving_piston(
+                &lp.common,
                 *p,
                 piston,
                 encode_context.as_ref(),
@@ -484,13 +559,13 @@ impl crate::game::ServerGame<'_> {
         for tag in &mut extras.block_entities {
             let pos = [tag.get("x"), tag.get("y"), tag.get("z")]
                 .map(|v| sunrise_sim::save::number(v).unwrap_or(0) as i32);
-            if let Some(g) = self.server.be_anims.level.gateway_servers.get(&pos)
+            if let Some(g) = lp.lv.anims.gateway_servers.get(&pos)
                 && let Some(age) = tag.get_mut("Age")
             {
                 *age = sunrise_core::nbt::Tag::Long(g.age);
             }
         }
-        if let Some(t) = self.common.world.inhabited.get(&(chunk.x, chunk.z)) {
+        if let Some(t) = lp.common.lv.world.inhabited.get(&(chunk.x, chunk.z)) {
             extras
                 .root
                 .insert("InhabitedTime".into(), sunrise_core::nbt::Tag::Long(*t));
@@ -501,10 +576,15 @@ impl crate::game::ServerGame<'_> {
     /// block and fluid ticks it was saved with (`LevelChunk.registerTickContainerInLevel`
     /// at FULL). They are unpacked when the chunk starts ticking
     /// (`start_ticking_chunks`).
-    pub fn register_chunk_ticks(&mut self, key: (i32, i32)) {
+    pub fn register_chunk_ticks(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: (i32, i32),
+    ) {
         let pos = ChunkPos::new(key.0, key.1);
-        let saved = self
+        let saved = lp
             .common
+            .lv
             .world
             .chunks
             .get(&key)
@@ -515,11 +595,12 @@ impl crate::game::ServerGame<'_> {
             for tag in &saved.block_entities {
                 let p = block_entity_pos(tag);
                 if text(tag.get("id")).as_deref() == Some("minecraft:comparator")
-                    && self.common.data_block_name(p) == "minecraft:comparator"
+                    && self.common.data_block_name(&lp.common, p) == "minecraft:comparator"
                     && let Some(tag) = sunrise_game_data::block_entity_nbt::canonical(tag)
                     && let Some(Tag::Int(output)) = tag.get("OutputSignal")
                 {
-                    self.common
+                    lp.common
+                        .lv
                         .block_ticks
                         .comparator_outputs
                         .insert(BlockPos::new(p[0], p[1], p[2]), *output);
@@ -527,9 +608,10 @@ impl crate::game::ServerGame<'_> {
             }
             for (p, tag) in &saved.block_entity_sources {
                 if text(tag.get("id")).as_deref() == Some("minecraft:hopper")
-                    && self.common.data_block_name([p.0, p.1, p.2]) == "minecraft:hopper"
+                    && self.common.data_block_name(&lp.common, [p.0, p.1, p.2])
+                        == "minecraft:hopper"
                 {
-                    self.server
+                    lp.lv
                         .hoppers
                         .insert(*p, super::machines::HopperState::load(tag));
                 }
@@ -538,16 +620,17 @@ impl crate::game::ServerGame<'_> {
         // ChunkAccess.inhabitedTime as saved.
         if let Some(Tag::Long(t)) = saved
             .as_deref()
-            .and_then(|s| s.root.get(&"InhabitedTime".into()))
+            .and_then(|s| s.root.get_str("InhabitedTime"))
         {
-            self.common.world.inhabited.insert(key, *t);
+            lp.common.lv.world.inhabited.insert(key, *t);
         }
         let (blocks, fluids) = saved.as_deref().map_or((Vec::new(), Vec::new()), |s| {
             (s.block_ticks.clone(), s.fluid_ticks.clone())
         });
         let loaded = !blocks.is_empty() || !fluids.is_empty();
-        if self
+        if lp
             .common
+            .lv
             .block_ticks
             .add_chunk(
                 pos,
@@ -557,10 +640,10 @@ impl crate::game::ServerGame<'_> {
             .is_ok()
             && loaded
         {
-            self.server.tick_chunks.wait(key);
+            lp.lv.tick_chunks.wait(key);
         }
         // The saved list is consumed: later saves take the scheduler's ticks.
-        if loaded && let Some(c) = self.common.world.chunks.get_mut(&key) {
+        if loaded && let Some(c) = lp.common.lv.world.chunks.get_mut(&key) {
             let c = Arc::make_mut(c);
             if let Some(s) = c.saved.as_mut() {
                 let s = Arc::make_mut(s);
@@ -573,7 +656,7 @@ impl crate::game::ServerGame<'_> {
         let pistons: Vec<_> = saved.as_deref().map_or_else(Vec::new, |s| {
             s.block_entities
                 .iter()
-                .filter_map(|tag| self.moving_piston_from_nbt(tag))
+                .filter_map(|tag| self.moving_piston_from_nbt(lp, tag))
                 .collect()
         });
         if pistons.is_empty() {
@@ -581,9 +664,9 @@ impl crate::game::ServerGame<'_> {
         }
         for &(pos, piston) in &pistons {
             self.common
-                .restore_moving_piston(pos, piston, saved.as_deref());
+                .restore_moving_piston(&mut lp.common, pos, piston, saved.as_deref());
         }
-        if let Some(c) = self.common.world.chunks.get_mut(&key) {
+        if let Some(c) = lp.common.lv.world.chunks.get_mut(&key) {
             let c = Arc::make_mut(c);
             if let Some(s) = c.saved.as_mut() {
                 Arc::make_mut(s).block_entities.retain(|tag| {
@@ -595,13 +678,17 @@ impl crate::game::ServerGame<'_> {
     }
     /// `PistonMovingBlockEntity.loadAdditional`, for a `minecraft:piston`
     /// entity whose block is still a moving piston.
-    fn moving_piston_from_nbt(&self, tag: &Tag) -> Option<(BlockPos, MovingPiston)> {
+    fn moving_piston_from_nbt(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        tag: &Tag,
+    ) -> Option<(BlockPos, MovingPiston)> {
         use sunrise_sim::save::{float, number, text};
         if text(tag.get("id")).as_deref() != Some("minecraft:piston") {
             return None;
         }
         let [x, y, z] = block_entity_pos(tag);
-        let here = self.common.world.block(x, y, z);
+        let here = lp.common.lv.world.block(x, y, z);
         if &*self.common.res.facts().get(here).name != "minecraft:moving_piston" {
             return None;
         }
@@ -636,146 +723,201 @@ impl crate::game::ServerGame<'_> {
             },
         ))
     }
-    /// The kinds `entity_lists!` does not hold: `Err` hands the compound back
-    /// when `kind` is not one of them.
+    /// The families `load_listed` does not hold: `Err` hands the compound back when `kind` is not one of them.
     pub fn load_unlisted(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         key: ChunkKey,
         kind: &str,
         uuid: Option<[i32; 4]>,
         tag: Tag,
     ) -> std::result::Result<(), Tag> {
-        self.load_unlisted_transferred(key, kind, uuid, tag, &mut None)
-    }
-    pub(in crate::game::server_side) fn load_unlisted_transferred(
-        &mut self,
-        key: ChunkKey,
-        kind: &str,
-        uuid: Option<[i32; 4]>,
-        tag: Tag,
-        transferred: &mut Option<super::entity_initialization::TransferredEntityState>,
-    ) -> std::result::Result<(), Tag> {
-        if !UNLISTED_KINDS.contains(&kind) {
-            return Err(tag);
-        }
-        match kind {
-            "minecraft:area_effect_cloud" => {
-                let id = if let Some(state) = transferred.take() {
-                    self.load_potion_cloud_transferred(&tag, Some(state))
-                } else {
-                    self.load_potion_cloud(&tag)
-                };
-                if let Some(id) = id {
-                    let uuid = with_constructor_uuid(uuid);
-                    self.remember(id, uuid, tag);
+        match family_of_kind(kind) {
+            Some(Family::Cloud) => {
+                if let Some(id) = self.load_potion_cloud_with_uuid(lp, &tag, uuid) {
+                    self.remember(lp, id, uuid, tag);
                 }
             }
-            "minecraft:evoker_fangs" => {
-                if let Some(at) = entity_nbt::position(&tag) {
-                    let id = commit_next_entity_id(&mut self.server.next_entity);
-                    let delay = sunrise_sim::save::number(tag.get("Warmup")).unwrap_or(0) as i32;
-                    let owner = self.loaded_fangs_owner(&tag);
-                    if let Some(state) = transferred.take() {
-                        self.adopt_transferred_entity_state(id, state);
-                    }
-                    self.common.insert_fangs(
-                        id,
-                        [at.x, at.y, at.z],
-                        entity_nbt::loaded_rotation(&tag)[0],
-                        delay,
-                        owner,
-                    );
-                    self.restore_installed_fangs(id, uuid, tag);
-                }
+            Some(Family::Fangs) => self.load_fangs(lp, uuid, tag),
+            Some(Family::OminousSpawner) => self.load_ominous_item_spawner(lp, tag),
+            Some(Family::Dragon) => self.load_dragon(lp, tag, uuid),
+            Some(Family::Crystal) => self.load_crystal(lp, tag, uuid),
+            Some(Family::ItemFrame) => self.load_item_frame(lp, tag, uuid),
+            Some(Family::Cushion) => self.load_cushion(lp, tag, uuid),
+            Some(Family::Painting) => self.load_painting(lp, tag, uuid, key),
+            Some(Family::Bolt) => {
+                let _ = self.load_bolt(lp, tag, false);
             }
-            "minecraft:ominous_item_spawner" => {
-                if let Some(state) = transferred.take() {
-                    self.load_ominous_item_spawner_transferred(tag, Some(state));
-                } else {
-                    self.load_ominous_item_spawner(tag);
-                }
-            }
-            "minecraft:ender_dragon" => {
-                if let Some(state) = transferred.take() {
-                    self.load_dragon_transferred(tag, uuid, Some(state), false);
-                } else {
-                    self.load_dragon(tag, uuid);
-                }
-            }
-            "minecraft:end_crystal" => {
-                if let Some(state) = transferred.take() {
-                    self.load_crystal_transferred(tag, uuid, Some(state));
-                } else {
-                    self.load_crystal(tag, uuid);
-                }
-            }
-            "minecraft:item_frame" | "minecraft:glow_item_frame" => {
-                if let Some(state) = transferred.take() {
-                    self.load_item_frame_transferred(tag, uuid, Some(state));
-                } else {
-                    self.load_item_frame(tag, uuid);
-                }
-            }
-            "minecraft:cushion" => {
-                if let Some(state) = transferred.take() {
-                    self.load_cushion_transferred(tag, uuid, Some(state));
-                } else {
-                    self.load_cushion(tag, uuid);
-                }
-            }
-            "minecraft:painting" => {
-                if let Some(state) = transferred.take() {
-                    self.load_painting_transferred(tag, uuid, key, Some(state));
-                } else {
-                    self.load_painting(tag, uuid, key);
-                }
-            }
-            "minecraft:lightning_bolt" => {
-                let _ = self.load_bolt(tag, None, false);
+            Some(Family::EyeOfEnder) => {
+                let _ = self.load_eye(lp, tag);
             }
             _ => return Err(tag),
         }
         Ok(())
     }
 
-    #[inline(always)]
-    fn restore_installed_fangs(&mut self, id: u32, uuid: Option<[i32; 4]>, tag: Tag) {
-        let last = self.common.entities.fangs.list.len() - 1;
-        let motion = entity_nbt::loaded_motion(&tag);
-        let fire = entity_nbt::fire_ticks_from_nbt(&tag);
-        let has_visual_fire = entity_nbt::flag(&tag, "HasVisualFire");
-        self.common.entities.fangs.list.update(last, |f| {
-            f.motion = motion;
-            f.fire_ticks = fire;
-            f.has_visual_fire = has_visual_fire;
-        });
-        let uuid = with_constructor_uuid(uuid);
-        self.remember(id, uuid, tag);
-    }
-
-    /// A saved dropped item.
-    pub fn load_item(&mut self, tag: Tag, uuid: Option<[i32; 4]>) {
-        self.load_item_transferred(tag, uuid, None);
-    }
-
-    /// A saved experience orb (or the orbs it stands for).
-    pub fn load_orb(&mut self, tag: Tag, uuid: Option<[i32; 4]>) {
-        self.load_orb_transferred(tag, uuid, None);
-    }
-
-    /// A saved arrow or spectral arrow.
-    pub fn load_arrow(&mut self, tag: Tag, uuid: Option<[i32; 4]>, player_uuid: Option<[i32; 4]>) {
-        self.load_arrow_transferred(tag, uuid, player_uuid, None);
-    }
-
-    /// A saved llama spit or shulker bullet.
-    pub(in crate::game::server_side) fn load_spit_or_bullet(
+    fn with_server_edit<R>(
         &mut self,
-        tag: Tag,
+        lp: &mut crate::game::server_side::ServerTurn,
+        f: impl FnOnce(&mut sunrise_sim::store::entity_store::ServerEdit<'_>, &mut EntityMemory) -> R,
+    ) -> Option<R> {
+        self.ensure_host_store_scope(lp);
+        let pin = self
+            .server
+            .levels
+            .0
+            .pin_lifetime(lp.common.lv.store.lifetime())
+            .ok()?;
+        let lv = &mut lp.common.lv;
+        let mut edit = lv
+            .store
+            .edit_server_direct(self.server.levels.0.directory_mut(), pin);
+        Some(f(&mut edit, &mut lv.persist))
+    }
+
+    fn decode_loaded_base(
+        tag: &Tag,
+        known_keys: Option<&[&str]>,
+        id: u32,
+        kind: &str,
         uuid: Option<[i32; 4]>,
-        player_uuid: Option<[i32; 4]>,
+        random: Option<sunrise_core::random::EntityRandom>,
+    ) -> Option<(EntityBase, ColdBase)> {
+        let Tag::Compound(fields) = tag else {
+            return None;
+        };
+        let kind = sunrise_sim::lan::track::settings::kind_by_name(kind)?;
+        let position = entity_nbt::position(tag)?;
+        let base = EntityBase::new(
+            mod_api::EntityId::new(id)?,
+            kind,
+            uuid.unwrap_or_default(),
+            position,
+            DEFAULT_MAX_AIR,
+        );
+        let cold = random.map_or_else(ColdBase::new, ColdBase::with_random);
+        let mut loaded = (base, cold);
+        EntityBaseCodec.read_base(fields, &mut loaded).ok()?;
+        let (mut base, mut cold) = loaded;
+        if let Some(uuid) = uuid {
+            base.uuid = uuid;
+        }
+        if let Some(known_keys) = known_keys {
+            entity_io::capture_unknown_on_load(tag, known_keys, &mut cold);
+        }
+        Some((base, cold))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_loaded_parts<T>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        (base, cold): (EntityBase, ColdBase),
+        bounds: Aabb,
+        part_ids: &[mod_api::EntityId],
+        raw: Option<Tag>,
+        column: fn(&mut LevelBodies) -> &mut SlotColumn<T>,
+        body: T,
+    ) -> Option<EntityKey> {
+        let kind = base.kind;
+        let key = entity_io::admit_loaded_body_with_raw(
+            self,
+            lp,
+            base,
+            cold,
+            bounds,
+            FamilyBody::for_entity(kind, false, is_thrown_projectile(kind)),
+            part_ids,
+            true,
+            raw,
+            move |bodies, key| {
+                column(bodies).insert(key, body);
+            },
+        )?;
+        self.sync_family_slots(lp, key);
+        Some(key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_loaded_raw<T>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        raw: Tag,
+        id: u32,
+        kind: &str,
+        uuid: Option<[i32; 4]>,
+        random: Option<sunrise_core::random::EntityRandom>,
+        bounds: Aabb,
+        part_ids: &[mod_api::EntityId],
+        column: fn(&mut LevelBodies) -> &mut SlotColumn<T>,
+        body: T,
+    ) -> Option<EntityKey> {
+        let parts = Self::decode_loaded_base(&raw, None, id, kind, uuid, random)?;
+        self.admit_loaded_parts(lp, parts, bounds, part_ids, Some(raw), column, body)
+    }
+
+    /// `Entity.load` into the store: base fields and tags from `tag`, unknown top-level keys kept (OD-G3(a)), then the family body.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_loaded<T>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        tag: &Tag,
+        known_keys: &[&str],
+        id: u32,
+        kind: &str,
+        uuid: Option<[i32; 4]>,
+        random: Option<sunrise_core::random::EntityRandom>,
+        bounds: Aabb,
+        part_ids: &[mod_api::EntityId],
+        raw: Option<Tag>,
+        column: fn(&mut LevelBodies) -> &mut SlotColumn<T>,
+        body: T,
+    ) -> Option<EntityKey> {
+        let parts = Self::decode_loaded_base(
+            tag,
+            raw.is_none().then_some(known_keys),
+            id,
+            kind,
+            uuid,
+            random,
+        )?;
+        self.admit_loaded_parts(lp, parts, bounds, part_ids, raw, column, body)
+    }
+
+    /// A saved evoker fangs.
+    fn load_fangs(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        uuid: Option<[i32; 4]>,
+        tag: Tag,
     ) {
-        self.load_spit_or_bullet_transferred(tag, uuid, player_uuid, None);
+        let Some(at) = entity_nbt::position(&tag) else {
+            return;
+        };
+        let id = commit_next_entity_id(&mut self.server.next_entity);
+        let delay = sunrise_sim::save::number(tag.get("Warmup")).unwrap_or(0) as i32;
+        let owner = self.loaded_fangs_owner(lp, &tag);
+        let (random, uuid) = with_constructor_random_and_uuid(uuid);
+        // `EvokerFangs`' 0.5 x 0.8 box; the base codec reads `Fire` and `HasVisualFire`.
+        let bounds = box_at(at, 0.5, f64::from(0.8_f32));
+        let raw = sanitize_remembered_raw(tag.clone());
+        if self
+            .admit_loaded_raw(
+                lp,
+                raw,
+                id,
+                "minecraft:evoker_fangs",
+                uuid,
+                Some(random),
+                bounds,
+                &[],
+                |b| &mut b.fangs,
+                sunrise_gameplay_common::game::fangs_common::Fangs::new(delay, owner),
+            )
+            .is_some()
+        {
+            self.remember_sidecars(lp, id, uuid, &tag);
+        }
     }
 
     /// `ShulkerBullet.readAdditionalSaveData`'s `Target`, resolved over the UUID
@@ -783,272 +925,301 @@ impl crate::game::ServerGame<'_> {
     /// for one that is not here. Vanilla keeps the UUID and re-resolves it every
     /// tick; a `Who` can only name an entity in the level, so a target that is
     /// away leaves the bullet with none and it falls (`ShulkerBullet.tick`).
-    fn bullet_target(&self, tag: &Tag) -> Option<Who> {
-        self.who_by_uuid(entity_nbt::bullet_target(tag)?)
-    }
-    /// A saved fireball or wind charge.
-    pub fn load_fireball(
-        &mut self,
-        tag: Tag,
-        uuid: Option<[i32; 4]>,
-        player_uuid: Option<[i32; 4]>,
-    ) {
-        self.load_fireball_transferred(tag, uuid, player_uuid, None);
-    }
-
-    /// A saved thrown item.
-    pub fn load_throwable(
-        &mut self,
-        tag: Tag,
-        uuid: Option<[i32; 4]>,
-        player_uuid: Option<[i32; 4]>,
-    ) {
-        self.load_throwable_transferred(tag, uuid, player_uuid, None);
-    }
-
-    /// A saved falling block.
-    pub(in crate::game::server_side) fn load_falling(&mut self, tag: Tag, uuid: Option<[i32; 4]>) {
-        self.load_falling_transferred(tag, uuid, None);
-    }
-
-    /// A saved thrown trident.
-    pub fn load_trident(&mut self, tag: Tag, uuid: Option<[i32; 4]>) {
-        self.load_trident_transferred(tag, uuid, None);
-    }
-
-    /// A saved firework rocket.
-    pub(in crate::game::server_side) fn load_rocket(
-        &mut self,
-        tag: Tag,
-        uuid: Option<[i32; 4]>,
-        player_uuid: Option<[i32; 4]>,
-    ) {
-        self.load_rocket_transferred(tag, uuid, player_uuid, None);
-    }
-
-    /// `PrimedTnt.readAdditionalSaveData`: its numeric short fuse (80 when absent) and motion.
-    // Its Passengers ride it (EntityType.loadEntityRecursive forces them on).
-    pub fn load_tnt(&mut self, tag: Tag, uuid: Option<[i32; 4]>) {
-        self.load_tnt_transferred(tag, uuid, None);
-    }
-
-    /// A saved boat.
-    pub fn load_boat(&mut self, tag: Tag, uuid: Option<[i32; 4]>, k: &str) {
-        self.load_boat_transferred(tag, uuid, k, None);
-    }
-
-    /// A saved minecart.
-    pub fn load_cart(&mut self, tag: Tag, uuid: Option<[i32; 4]>, k: &str) {
-        self.load_cart_transferred(tag, uuid, k, None);
+    fn bullet_target(&self, lp: &crate::game::server_side::ServerTurn, tag: &Tag) -> Option<Who> {
+        self.resolve_who_by_uuid(lp, entity_nbt::bullet_target(tag)?)
     }
 
     /// A saved armor stand.
-    pub fn load_armor_stand(&mut self, tag: Tag, uuid: Option<[i32; 4]>) {
-        self.load_armor_stand_transferred(tag, uuid, None)
-    }
-    pub(in crate::game::server_side) fn load_armor_stand_transferred(
+    pub fn load_armor_stand(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         tag: Tag,
         uuid: Option<[i32; 4]>,
-        transferred: Option<super::entity_initialization::TransferredEntityState>,
     ) {
         advance_entity_id_counter(&mut self.server.next_entity);
-        if let Some(mut a) = entity_nbt::armor_stand_from_nbt(&tag, self.server.next_entity) {
-            let mut tag = tag;
-            let riders = self.take_passengers(&mut tag);
-            a.live
-                .retain_supplier(self.common.motion.attributes(), "minecraft:armor_stand");
-            if let Some(state) = transferred {
-                self.adopt_transferred_entity_state(a.core.id, state);
-            }
-            // Entity.<init>: its own random's first draws, saved UUID or not.
-            let uuid = with_constructor_uuid(uuid);
-            let id = a.core.id;
-            self.remember_loaded_entity_before_bound_install(
-                id,
-                uuid,
-                tag,
-                &mut a.attachment_lifetime,
-            );
-            self.common.entities.armor_stands.push(a);
-            self.load_passengers(id, riders);
+        let Some((mut a, at, ..)) = entity_nbt::armor_stand_from_nbt(&tag) else {
+            return;
+        };
+        let mut tag = tag;
+        let riders = self.take_passengers(lp, &mut tag);
+        a.live
+            .retain_supplier(self.common.motion.attributes(), "minecraft:armor_stand");
+        // Entity.<init>: its own random's first draws, saved UUID or not.
+        let (mut random, uuid) = with_constructor_random_and_uuid(uuid);
+        // LivingEntity initial yaw draw.
+        random.next_float();
+        let (id, bounds) = (self.server.next_entity, a.bounds_at(at));
+        let raw = self.prepare_remembered_before_bound_install(
+            lp,
+            id,
+            uuid,
+            tag,
+            &mut a.attachment_lifetime,
+        );
+        let admitted = self.admit_loaded_raw(
+            lp,
+            raw,
+            id,
+            "minecraft:armor_stand",
+            uuid,
+            Some(random),
+            bounds,
+            &[],
+            |b| &mut b.armor_stands,
+            a,
+        );
+        if admitted.is_some() {
+            self.load_passengers(lp, id, riders);
         }
     }
 
     /// The saved ender dragon.
-    pub fn load_dragon(&mut self, tag: Tag, uuid: Option<[i32; 4]>) {
-        self.load_dragon_transferred(tag, uuid, None, true)
-    }
-    pub(in crate::game::server_side) fn load_dragon_transferred(
+    pub fn load_dragon(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         tag: Tag,
         uuid: Option<[i32; 4]>,
-        transferred: Option<super::entity_initialization::TransferredEntityState>,
+    ) {
+        self.load_dragon_from_disk(lp, tag, uuid, true);
+    }
+
+    /// The ender dragon from `tag`; only a disk load takes back its `DragonDeathCanceled` mark.
+    pub(in crate::game::server_side) fn load_dragon_from_disk(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        tag: Tag,
+        uuid: Option<[i32; 4]>,
         from_disk: bool,
     ) {
-        // The loaded dragon's own random (`Entity.random`): loading draws
-        // nothing from the level's.
-        let seed = random_source::unique_seed();
-        if self.common.entities.dragon.is_none()
-            && let Some(mut d) =
-                sunrise_gameplay_common::game::dragon_common::Dragon::from_nbt(&tag, seed)
-        {
-            // EnderDragon's constructor takes its id and its
-            // parts' from the entity counter.
-            d.live
-                .retain_supplier(self.common.motion.attributes(), "minecraft:ender_dragon");
-            d.id = candidate_entity_id(self.server.next_entity);
-            super::dragon::commit_dragon_and_part_ids(&mut self.server.next_entity);
-            if let Some(state) = transferred {
-                self.adopt_transferred_entity_state(d.id, state);
-            }
-            let uuid = with_constructor_uuid(uuid);
-            if from_disk && let Some(saved_uuid) = uuid.or_else(|| entity_nbt::uuid(&tag)) {
-                if self.common.persist.dragon_death_canceled.is_none() {
-                    let (set, on_disk) = self.server.save.0.load_dragon_death_canceled();
-                    self.common.persist.dragon_death_canceled = Some(set);
-                    self.common.persist.entity_metadata_on_disk = on_disk;
-                }
-                if self
-                    .common
-                    .persist
-                    .dragon_death_canceled
-                    .as_mut()
-                    .is_some_and(|set| set.remove(&saved_uuid))
-                {
-                    d.death_canceled = true;
-                }
-            }
-            self.remember_tags(d.id, &tag);
-            self.remember_uuid(d.id, uuid, &tag);
-            d.join = sunrise_sim::join_seq::JoinSeq::next();
-            assert!(self.entities.dragon.install(d).is_ok());
+        // The loaded dragon's own random (`Entity.random`): loading draws nothing from the level's.
+        if lp.common.lv.bodies.dragons.iter().next().is_some() {
+            return;
         }
+        let Some(mut d) = sunrise_gameplay_common::game::dragon_common::Dragon::from_nbt(
+            &tag,
+            random_source::fresh_entity_random(),
+        ) else {
+            return;
+        };
+        // EnderDragon's constructor takes its id and its parts' from the entity counter.
+        d.live
+            .retain_supplier(self.common.motion.attributes(), "minecraft:ender_dragon");
+        let Some((id, parts)) =
+            super::dragon::try_reserve_dragon_and_part_ids(&mut self.server.next_entity)
+        else {
+            return;
+        };
+        d.id = id;
+        let (random, uuid) = with_constructor_random_and_uuid(uuid);
+        if from_disk && let Some(saved_uuid) = uuid.or_else(|| entity_nbt::uuid(&tag)) {
+            if lp.common.lv.persist.dragon_death_canceled.is_none() {
+                let (set, on_disk) = lp.lv.save.0.load_dragon_death_canceled();
+                lp.common.lv.persist.dragon_death_canceled = Some(set);
+                lp.common.lv.persist.entity_metadata_on_disk = on_disk;
+            }
+            if lp
+                .common
+                .lv
+                .persist
+                .dragon_death_canceled
+                .as_mut()
+                .is_some_and(|set| set.remove(&saved_uuid))
+            {
+                d.death_canceled = true;
+            }
+        }
+        let raw = remembered_tags_raw(&tag, entity_nbt::EnderDragonCodec::OWNS);
+        self.remember_uuid(lp, id, uuid, &tag);
+        // EntityType.ENDER_DRAGON: sized 16 by 8.
+        let bounds = box_at(d.position, 16.0, 8.0);
+        self.admit_loaded(
+            lp,
+            &tag,
+            entity_nbt::EnderDragonCodec::OWNS,
+            id,
+            "minecraft:ender_dragon",
+            uuid,
+            Some(random),
+            bounds,
+            &parts,
+            raw,
+            |b| &mut b.dragons,
+            d,
+        );
     }
 
     /// A saved end crystal.
-    pub(in crate::game::server_side) fn load_crystal(&mut self, tag: Tag, uuid: Option<[i32; 4]>) {
-        self.load_crystal_transferred(tag, uuid, None)
-    }
-    pub(in crate::game::server_side) fn load_crystal_transferred(
+    pub(in crate::game::server_side) fn load_crystal(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         tag: Tag,
         uuid: Option<[i32; 4]>,
-        transferred: Option<super::entity_initialization::TransferredEntityState>,
     ) {
         // The constructor's draws; the saved UUID replaces the one it drew.
-        let (drawn, _) = sunrise_gameplay_common::game::dragon_common::Crystal::own_draws();
-        if let Some(mut c) =
+        let (drawn, made) = sunrise_gameplay_common::game::dragon_common::Crystal::own_draws();
+        let uuid = Some(uuid.unwrap_or(made));
+        let Some(mut c) =
             sunrise_gameplay_common::game::dragon_common::Crystal::from_nbt(&tag, drawn)
-        {
-            c.time = sunrise_gameplay_common::game::dragon_common::Crystal::start_time(
-                c.position,
-                drawn,
-                self.common.clock.still(),
-            );
-            // EndCrystal's constructor takes an id from the
-            // entity counter.
-            advance_entity_id_counter(&mut self.server.next_entity);
-            c.id = self.server.next_entity;
-            if let Some(state) = transferred {
-                self.adopt_transferred_entity_state(c.id, state);
-            }
-            self.remember(c.id, uuid, tag);
-            self.common.entities.crystals.push(c);
-        }
+        else {
+            return;
+        };
+        c.time = sunrise_gameplay_common::game::dragon_common::Crystal::start_time(
+            c.position,
+            drawn,
+            self.common.clock.still(),
+        );
+        // EndCrystal's constructor takes an id from the entity counter.
+        advance_entity_id_counter(&mut self.server.next_entity);
+        c.id = self.server.next_entity;
+        let (id, bounds) = (c.id, c.bounds());
+        let raw = self.prepare_remembered(lp, id, uuid, tag);
+        self.admit_loaded_raw(
+            lp,
+            raw,
+            id,
+            "minecraft:end_crystal",
+            uuid,
+            None,
+            bounds,
+            &[],
+            |b| &mut b.crystals,
+            c,
+        );
     }
 
     /// A saved item frame.
-    pub fn load_item_frame(&mut self, tag: Tag, uuid: Option<[i32; 4]>) {
-        self.load_item_frame_transferred(tag, uuid, None)
-    }
-    pub(in crate::game::server_side) fn load_item_frame_transferred(
+    pub fn load_item_frame(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         tag: Tag,
         uuid: Option<[i32; 4]>,
-        transferred: Option<super::entity_initialization::TransferredEntityState>,
     ) {
         advance_entity_id_counter(&mut self.server.next_entity);
-        if let Some(mut f) = entity_nbt::item_frame_from_nbt(&tag, self.server.next_entity) {
-            let item = f.item.take();
-            f.set_item(item);
-            if let Some(state) = transferred {
-                self.adopt_transferred_entity_state(f.id, state);
-            }
-            self.remember_loaded_entity_before_bound_install(
-                f.id,
-                uuid,
-                tag,
-                &mut f.attachment_lifetime,
-            );
-            self.common.entities.item_frames.push(f);
-        }
+        let Some(mut f) = entity_nbt::item_frame_from_nbt(&tag) else {
+            return;
+        };
+        let Some(kind) = entity_nbt::kind(&tag) else {
+            return;
+        };
+        let item = f.item.take();
+        f.set_item(item);
+        let (random, uuid) = with_constructor_random_and_uuid(uuid);
+        let (id, bounds) = (self.server.next_entity, pair_box(f.bounds()));
+        let raw = self.prepare_remembered_before_bound_install(
+            lp,
+            id,
+            uuid,
+            tag,
+            &mut f.attachment_lifetime,
+        );
+        self.admit_loaded_raw(
+            lp,
+            raw,
+            id,
+            &kind,
+            uuid,
+            Some(random),
+            bounds,
+            &[],
+            |b| &mut b.item_frames,
+            f,
+        );
     }
 
     /// A saved cushion.
-    pub fn load_cushion(&mut self, tag: Tag, uuid: Option<[i32; 4]>) {
-        self.load_cushion_transferred(tag, uuid, None)
-    }
-    pub(in crate::game::server_side) fn load_cushion_transferred(
+    pub fn load_cushion(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         tag: Tag,
         uuid: Option<[i32; 4]>,
-        transferred: Option<super::entity_initialization::TransferredEntityState>,
     ) {
         advance_entity_id_counter(&mut self.server.next_entity);
-        if let Some(c) = entity_nbt::cushion_from_nbt(&tag, self.server.next_entity) {
-            if let Some(state) = transferred {
-                self.adopt_transferred_entity_state(c.id, state);
-            }
-            self.remember(c.id, uuid, tag);
-            self.common.entities.cushions.push(c);
-        }
+        let (Some(c), Some(at)) = (
+            entity_nbt::cushion_from_nbt(&tag),
+            entity_nbt::position(&tag),
+        ) else {
+            return;
+        };
+        let (random, uuid) = with_constructor_random_and_uuid(uuid);
+        let (id, bounds) = (self.server.next_entity, pair_box(c.bounds_at(at)));
+        let raw = self.prepare_remembered(lp, id, uuid, tag);
+        self.admit_loaded_raw(
+            lp,
+            raw,
+            id,
+            "minecraft:cushion",
+            uuid,
+            Some(random),
+            bounds,
+            &[],
+            |b| &mut b.cushions,
+            c,
+        );
     }
 
     /// A saved painting, or its compound when its block position is unreadable.
-    pub fn load_painting(&mut self, tag: Tag, uuid: Option<[i32; 4]>, key: ChunkKey) {
-        self.load_painting_transferred(tag, uuid, key, None)
-    }
-    pub(in crate::game::server_side) fn load_painting_transferred(
+    pub fn load_painting(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         tag: Tag,
         uuid: Option<[i32; 4]>,
         key: ChunkKey,
-        transferred: Option<super::entity_initialization::TransferredEntityState>,
     ) {
         // Painting.readAdditionalSaveData: a `variant` that does not resolve
         // leaves Painting.defineSynchedData's VariantUtils.getAny in place.
-        if let Some((pos, facing, variant)) = entity_nbt::painting_from_nbt(&tag)
-            && let Some(v) = world_paintings!(self).saved_or_default(variant.as_deref())
-        {
-            let id = commit_next_entity_id(&mut self.server.next_entity);
-            if let Some(state) = transferred {
-                self.adopt_transferred_entity_state(id, state);
-            }
-            self.remember(id, uuid, tag);
-            let mut painting = sunrise_sim::entities::Painting {
-                attachment_lifetime: Default::default(),
-                join: Default::default(),
-                id,
-                pos,
-                facing,
-                variant: Some(v.id),
-                asset: None,
-                width: v.width,
-                height: v.height,
-                check_interval: 0,
-                ticks: 0,
-            };
-            self.bind_saved_entity_attachments(id, &mut painting.attachment_lifetime);
-            self.common.entities.paintings.push(painting);
-        } else {
-            self.common
+        let Some((pos, facing, variant)) = entity_nbt::painting_from_nbt(&tag) else {
+            lp.common
+                .lv
                 .persist
                 .unknown
                 .entry(key)
                 .or_default()
                 .push(tag);
-        }
+            return;
+        };
+        let Some(v) = world_paintings!(self).saved_or_default(variant.as_deref()) else {
+            lp.common
+                .lv
+                .persist
+                .unknown
+                .entry(key)
+                .or_default()
+                .push(tag);
+            return;
+        };
+        let id = commit_next_entity_id(&mut self.server.next_entity);
+        let (random, uuid) = with_constructor_random_and_uuid(uuid);
+        let mut painting = sunrise_sim::entities::Painting {
+            attachment_lifetime: Default::default(),
+            pos,
+            facing,
+            variant: Some(v.id),
+            asset: None,
+            width: v.width,
+            height: v.height,
+            check_interval: 0,
+            ticks: 0,
+        };
+        let raw = self.prepare_remembered_before_bound_install(
+            lp,
+            id,
+            uuid,
+            tag,
+            &mut painting.attachment_lifetime,
+        );
+        let bounds = pair_box(painting.bounds());
+        self.admit_loaded_raw(
+            lp,
+            raw,
+            id,
+            "minecraft:painting",
+            uuid,
+            Some(random),
+            bounds,
+            &[],
+            |b| &mut b.paintings,
+            painting,
+        );
     }
 
     /// `Entity.load`: adopt the bounded TAG_LIST_CODEC input as a set.
@@ -1062,19 +1233,12 @@ impl crate::game::ServerGame<'_> {
         };
         tags.retain(|tag| matches!(tag, Tag::String(_)));
         tags.truncate(1024);
-        let mut seen = HashSet::new();
+        // LOOKUP
+        let mut seen = FxHashSet::default();
         tags.retain(|tag| seen.insert(tag.clone()));
         if !tags.is_empty() {
             raw.insert("Tags".into(), Tag::List(tags));
         }
-    }
-
-    /// A saved mob and, under `Passengers`, the mobs riding it.
-    pub fn load_mob(&mut self, mut tag: Tag, mount: Option<u32>) -> Option<u32> {
-        if !self.retain_feature_eligible_entity_tree(&mut tag) {
-            return None;
-        }
-        self.load_mob_transferred(tag, mount, None)
     }
 
     /// A passenger that uses the canonical mob NBT loader.
@@ -1090,32 +1254,118 @@ impl crate::game::ServerGame<'_> {
 
     /// Install each supported passenger in list order. Raw records for an unavailable
     /// general type stay with the vehicle rather than becoming independent entities.
-    fn load_passengers(&mut self, vehicle: u32, riders: Vec<Tag>) {
+    fn load_passengers(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        vehicle: u32,
+        riders: Vec<Tag>,
+    ) {
         let mut unknown = Vec::new();
-        for rider in riders {
+        let mut after = None;
+        for (ordinal, rider) in riders.into_iter().enumerate() {
             if self.loads_as_mob_passenger(&rider) {
-                if let Some(id) = self.load_mob_transferred(rider, Some(vehicle), None)
-                    && let Some(mob) = self.mob_object_mut(vehicle)
-                {
-                    mob.extra.rider.get_or_insert(id);
-                }
+                after = self
+                    .load_mob_passenger(lp, vehicle, rider, ordinal, after)
+                    .or(after);
             } else if entity_nbt::kind(&rider).as_deref() == Some("minecraft:lightning_bolt") {
-                let _ = self.load_bolt(rider, Some(vehicle), false);
-            } else if self
-                .load_general_passenger(&rider, Some(vehicle), None)
-                .is_err()
-                && let Some(kind) = entity_nbt::kind(&rider)
-                && entity_nbt::position(&rider)
-                    .is_some_and(|at| self.general_quarantine_admits(&rider, &kind, at))
-            {
-                unknown.push(rider);
+                if let Some(key) = self.load_bolt(lp, rider, false)
+                    && let Some(bolt) = lp.common.lv.store.base(key).map(|base| base.id)
+                    && let Some(mount) = mod_api::EntityId::new(vehicle)
+                {
+                    after = Some(sunrise_sim::store::codec::SiblingMark::Live(bolt));
+                    let _ = self.start_riding_actor(
+                        lp,
+                        super::actors::ActorRef::Entity(bolt),
+                        super::actors::ActorRef::Entity(mount),
+                        true,
+                        super::ride_transitions::RideCause::Load,
+                    );
+                }
+            } else {
+                match self.load_general_passenger(lp, &rider, Some(vehicle)) {
+                    Ok(id) => {
+                        after = id
+                            .and_then(mod_api::EntityId::new)
+                            .map(sunrise_sim::store::codec::SiblingMark::Live)
+                            .or(after);
+                    }
+                    Err(()) => {
+                        if let Some(kind) = entity_nbt::kind(&rider)
+                            && entity_nbt::position(&rider).is_some_and(|at| {
+                                self.general_quarantine_admits(lp, &rider, &kind, at)
+                            })
+                        {
+                            unknown.push(rider);
+                        }
+                    }
+                }
             }
         }
         if !unknown.is_empty()
-            && let Some(raw) = self.common.persist.raw.get_mut(&vehicle)
+            && let Some(key) = object_memory::key_of_id(lp, vehicle)
         {
-            add_passengers(raw, unknown);
+            let mut unknown = Some(unknown);
+            self.with_server_edit(lp, |edit, _| {
+                edit.mutate_raw(key, |slot| {
+                    if let (Some(raw), Some(riders)) = (slot.as_mut(), unknown.take()) {
+                        add_passengers(raw, riders);
+                    }
+                });
+            });
         }
+    }
+
+    /// Whether admission would refuse `uuid` as held in this level by an entity or player in its store.
+    fn level_holds_uuid(&self, lp: &crate::game::server_side::ServerTurn, uuid: [i32; 4]) -> bool {
+        lp.common
+            .lv
+            .store
+            .by_uuid(sunrise_sim::store::base::uuid_to_u128(uuid))
+            .is_some()
+    }
+
+    /// One mob passenger record onto `vehicle`; a record refused for a UUID the level holds, whether a mob or a player, stays unchanged, riders included, as a retained branch its vehicle saves in record order.
+    fn load_mob_passenger(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        vehicle: u32,
+        rider: Tag,
+        ordinal: usize,
+        after: Option<sunrise_sim::store::codec::SiblingMark<mod_api::EntityId>>,
+    ) -> Option<sunrise_sim::store::codec::SiblingMark<mod_api::EntityId>> {
+        use sunrise_sim::store::codec::{
+            Anchor, BranchId, Provenance, RecordOrigin, RetainedBranch, SiblingMark,
+        };
+        let refused = entity_nbt::uuid(&rider).is_some_and(|uuid| self.level_holds_uuid(lp, uuid));
+        let kept = refused.then(|| rider.clone());
+        if let Some(id) = self.load_mob_tree(lp, rider, Some(vehicle)) {
+            return mod_api::EntityId::new(id).map(SiblingMark::Live);
+        }
+        let Some(Tag::Compound(tag)) = kept else {
+            return None;
+        };
+        let anchor = mod_api::EntityId::new(vehicle)?;
+        let key = object_memory::key_of_id(lp, vehicle)?;
+        let retained = lp.common.lv.store.retained_mut(key)?;
+        let id = BranchId(
+            retained
+                .iter()
+                .map(|b| b.id.0)
+                .max()
+                .map_or(1, |top| top + 1),
+        );
+        retained.push(RetainedBranch {
+            id,
+            anchor: Anchor::Live(anchor),
+            after,
+            ordinal: u16::try_from(ordinal).unwrap_or(u16::MAX),
+            tag,
+            intake: Provenance {
+                origin: RecordOrigin::Generated,
+                path: sunrise_sim::save::ownership::OccPath::new(),
+            },
+        });
+        Some(SiblingMark::Branch(id))
     }
     /// The UUIDs `spawn_entity_from_nbt` would add for `tag`, in
     /// `Entity.getSelfAndPassengers` order: the root's, then those of the
@@ -1125,15 +1375,15 @@ impl crate::game::ServerGame<'_> {
     pub(in crate::game::server_side) fn summon_tree_uuids(&self, tag: &Tag) -> Vec<[i32; 4]> {
         let mut uuids: Vec<[i32; 4]> = entity_nbt::entity_uuid(tag).into_iter().collect();
         let kind = entity_nbt::kind(tag).unwrap_or_default();
-        let takes_riders = ((!UNLISTED_KINDS.contains(&kind.as_str())
-            && self.listed_kind_takes_riders(&kind))
+        let unlisted = is_unlisted(&kind);
+        let takes_riders = ((!unlisted && self.listed_kind_takes_riders(&kind))
             || kind == "minecraft:armor_stand"
             || super::general::general_type_catalog().slot(&kind).is_some()
-            || (!UNLISTED_KINDS.contains(&kind.as_str())
+            || (!unlisted
                 && !self.listed_kind_takes_riders(&kind)
                 && Self::other_takes_passengers(&kind)))
             && sunrise_gameplay_common::game::seats_common::could_accept_passenger(&kind)
-            && super::seats::saves_with_chunk(&kind);
+            && kind_saves_with_chunk(&kind);
         if takes_riders {
             self.rider_uuids(tag, &mut uuids);
         }
@@ -1148,7 +1398,7 @@ impl crate::game::ServerGame<'_> {
                 uuids.extend(entity_nbt::entity_uuid(p));
                 let p_kind = entity_nbt::kind(p).unwrap_or_default();
                 if sunrise_gameplay_common::game::seats_common::could_accept_passenger(&p_kind)
-                    && super::seats::saves_with_chunk(&p_kind)
+                    && kind_saves_with_chunk(&p_kind)
                 {
                     self.rider_uuids(p, uuids);
                 }
@@ -1156,79 +1406,71 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    pub(in crate::game::server_side) fn put_passengers(&mut self, tag: &mut Tag, id: u32) {
-        self.put_passengers_for(tag, id, false);
-    }
-
-    /// The passengers of `id` under `tag`'s `Passengers`, whole subtrees of either family. Tags are
-    /// built top-down and attached bottom-up, so no chain of passengers recurses (vanilla bounds a
-    /// saved tree only by the NBT nesting limit, which the region writer applies).
-    pub(in crate::game::server_side) fn put_passengers_for(
+    /// The passengers of `id` under `tag`'s `Passengers`, each saved as a passenger with its own riders.
+    pub(in crate::game::server_side) fn put_passengers(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         tag: &mut Tag,
         id: u32,
-        transferring: bool,
     ) {
-        entity_nbt::write_passenger_tree(
-            self,
-            tag,
-            id,
-            |game, vehicle| game.vehicle_passenger_ids(vehicle),
-            |game, rider| {
-                if let Some(object) = game.mob_object_slot(rider) {
-                    Some(game.mob_object_nbt(object))
-                } else {
-                    game.general_own_nbt(rider, transferring)
-                }
-            },
-        );
+        let Some(key) = object_memory::key_of_id(lp, id) else {
+            return;
+        };
+        let rows = entity_io::passenger_rows(self, lp, key);
+        if !rows.is_empty() {
+            add_passengers(tag, rows);
+        }
     }
 
-    #[cfg(not(feature = "test-support"))]
-    pub(in crate::game::server_side) fn vehicle_passenger_ids(&self, vehicle: u32) -> Vec<u32> {
-        self.non_player_passenger_ids(vehicle)
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn vehicle_passenger_ids(&self, vehicle: u32) -> Vec<u32> {
-        self.non_player_passenger_ids(vehicle)
-    }
-
-    /// Non-player passengers in `getPassengers` order, shared by NBT and transfer state.
-    fn non_player_passenger_ids(&self, vehicle: u32) -> Vec<u32> {
-        self.seated_passengers(vehicle)
-            .into_iter()
-            .filter_map(|(_, id, player)| (!player).then_some(id))
+    /// Non-player passengers of `vehicle` in `getPassengers` order.
+    pub fn vehicle_passenger_ids(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        vehicle: u32,
+    ) -> Vec<u32> {
+        let Some(key) = object_memory::key_of_id(lp, vehicle) else {
+            return Vec::new();
+        };
+        let store = &lp.common.lv.store;
+        store
+            .riding()
+            .passengers_of(ServerOccupant::Entity(key))
+            .iter()
+            .filter_map(|o| store.base(o.entity_key()?))
+            .map(|base| base.id.get())
             .collect()
     }
 
-    pub(in crate::game::server_side) fn vehicle_tree_ids(&self, root: u32) -> Vec<u32> {
-        let mounts: Vec<_> = self
-            .mob_objects()
-            .filter(|m| !m.removed)
-            .map(|m| (m.core.id, m.extra.mount))
-            .chain(
-                self.common
-                    .entities
-                    .general
-                    .rows
-                    .iter()
-                    .map(|r| (r.core.id, r.mount)),
-            )
-            .collect();
-        vehicle_tree(root, &mounts)
+    /// `Entity.getSelfAndPassengers` of `root`: the root, then its riders in preorder.
+    pub(in crate::game::server_side) fn vehicle_tree_ids(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        root: u32,
+    ) -> Vec<u32> {
+        let mut tree = vec![root];
+        let Some(key) = object_memory::key_of_id(lp, root) else {
+            return tree;
+        };
+        let store = &lp.common.lv.store;
+        tree.extend(
+            store
+                .riding()
+                .all_passengers_preorder(ServerOccupant::Entity(key))
+                .into_iter()
+                .filter_map(|o| store.base(o.entity_key()?))
+                .map(|base| base.id.get()),
+        );
+        tree
     }
 
-    /// Read an unsimulated entity without assigning it a new identity; an eye
-    /// of ender's `Item` is normalised in `tag`, which is what it saves.
+    /// Read an unsimulated entity without assigning it a new identity.
     pub fn other_from_nbt(
         &self,
-        tag: &mut Tag,
+        tag: &Tag,
         id: u32,
         kind: &str,
     ) -> Option<sunrise_gameplay_common::game::commands_common::OtherEntity> {
         let mut position = entity_nbt::position(tag)?;
-        let display = self.read_display_nbt(kind, tag).map(Arc::new);
         let knot_check = (kind == "minecraft:leash_knot").then_some(0);
         if knot_check.is_some() {
             // BlockAttachedEntity.setPos -> LeashFenceKnotEntity.recalculateBoundingBox.
@@ -1241,61 +1483,208 @@ impl crate::game::ServerGame<'_> {
             sunrise_gameplay_common::game::commands_common::OtherEntity {
                 size_answer: None,
                 attachment_lifetime: Default::default(),
-                join: Default::default(),
                 id,
                 kind: kind.to_owned(),
                 position,
                 yaw: rotation[0],
                 pitch: rotation[1],
-                display,
                 interaction,
                 knot_check,
-                eye: (kind == "minecraft:eye_of_ender").then(|| SummonedEye::load(tag)),
             },
         )
     }
 
-    /// An entity of a type Sunrise does not simulate, kept as its compound.
-    pub fn load_other(&mut self, tag: Tag, kind: &str) -> Option<u32> {
-        self.load_other_transferred(tag, kind, None)
-    }
-    pub fn load_other_transferred(
+    /// An entity of a registered type Sunrise does not simulate; a kind the registry lacks keeps its compound untouched for the chunk's next save and returns `None`.
+    pub fn load_other(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         mut tag: Tag,
         kind: &str,
-        transferred: Option<super::entity_initialization::TransferredEntityState>,
     ) -> Option<u32> {
-        // A missing mod's record is opaque, not a vanilla fallback entity to normalize.
-        let quarantined = super::general::quarantined_kind(kind).then(|| tag.clone());
+        if sunrise_sim::lan::track::settings::kind_by_name(kind).is_none() {
+            let at = entity_nbt::position(&tag)?;
+            lp.common
+                .lv
+                .persist
+                .unknown
+                .entry(chunk_of(at))
+                .or_default()
+                .push(tag);
+            return None;
+        }
         strip_finalize(&mut tag);
         let id = candidate_entity_id(self.server.next_entity);
-        let other = self.other_from_nbt(&mut tag, id, kind)?;
-        if let Some(display) = &other.display {
+        let other = self.other_from_nbt(&tag, id, kind)?;
+        let display = self.read_display_nbt(kind, &tag);
+        if let Some(display) = &display {
             display::strip_display_nbt(display, &mut tag);
         }
-        let riders = if quarantined.is_none() && Self::other_takes_passengers(kind) {
-            self.take_passengers(&mut tag)
+        let riders = if Self::other_takes_passengers(kind) {
+            self.take_passengers(lp, &mut tag)
         } else {
             Vec::new()
         };
         commit_decoded_entity_id(&mut self.server.next_entity, id);
-        let uuid = with_constructor_uuid(entity_nbt::uuid(&tag));
-        if let Some(state) = transferred {
-            self.adopt_transferred_entity_state(id, state);
+        let (random, uuid) = with_constructor_random_and_uuid(entity_nbt::uuid(&tag));
+        let position = other.position;
+        let raw = self.prepare_remembered(lp, id, uuid, tag);
+        let key = self.admit_loaded_raw(
+            lp,
+            raw,
+            id,
+            kind,
+            uuid,
+            Some(random),
+            Aabb::new(position, position),
+            &[],
+            |b| &mut b.others,
+            other,
+        )?;
+        if let Some(display) = &display {
+            self.apply_display_nbt(lp, key, display);
         }
-        self.remember(id, uuid, tag);
-        if let Some(original) = quarantined {
-            self.common.persist.raw.insert(id, original);
-        }
-        self.server.others.0.push(other);
-        self.load_passengers(id, riders);
+        self.load_passengers(lp, id, riders);
         Some(id)
     }
 
-    /// A kept entity carries passengers in its save when it accepts and saves (quarantined records stay raw).
+    /// `EyeOfEnder` from its NBT (`/summon`, a saved chunk): `Entity.load` and `setItem`; it has no target and does not survive (`signalTo` never ran).
+    pub fn load_eye(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        mut tag: Tag,
+    ) -> Option<u32> {
+        const KIND: &str = "minecraft:eye_of_ender";
+        strip_finalize(&mut tag);
+        let id = candidate_entity_id(self.server.next_entity);
+        let position = entity_nbt::position(&tag)?;
+        let item = loaded_eye_item(&tag);
+        let riders = if Self::other_takes_passengers(KIND) {
+            self.take_passengers(lp, &mut tag)
+        } else {
+            Vec::new()
+        };
+        commit_decoded_entity_id(&mut self.server.next_entity, id);
+        let (random, uuid) = with_constructor_random_and_uuid(entity_nbt::uuid(&tag));
+        let raw = self.prepare_remembered(lp, id, uuid, tag);
+        let eye = EyeOfEnder {
+            attachment_lifetime: Default::default(),
+            target: None,
+            life: 0,
+            survive: false,
+            item: Arc::new(item),
+        };
+        // `EntityTypes.EYE_OF_ENDER` is 0.25 by 0.25.
+        let bounds = box_at(position, 0.25, 0.25);
+        self.admit_loaded_raw(
+            lp,
+            raw,
+            id,
+            KIND,
+            uuid,
+            Some(random),
+            bounds,
+            &[],
+            |b| &mut b.eyes,
+            eye,
+        )?;
+        self.load_passengers(lp, id, riders);
+        Some(id)
+    }
+
+    /// Syncs the eye's `DATA_ITEM_STACK` slot from the body's item.
+    pub(in crate::game) fn sync_eye_slots(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        use sunrise_sim::store::classes_generated::EyeOfEnderC;
+        let Some(eye) = lp.common.lv.bodies.eyes.get(key) else {
+            return;
+        };
+        let assign = self.display_item_assign(&Some((*eye.item).clone()));
+        let at = ServerOccupant::Entity(key);
+        self.edit_server_with_bodies(lp, |edit, _| {
+            if let Some(mut synced) = edit.synced(at)
+                && let Some(mut view) = synced.view::<EyeOfEnderC>()
+            {
+                let _ = view.assign(EyeOfEnderC::DATA_ITEM_STACK, assign);
+            }
+        });
+    }
+
+    /// `EyeOfEnder.saveWithoutId` from the store: `Entity`'s fields, then `addAdditionalSaveData`'s `Item`.
+    pub fn eye_to_nbt(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        include_id: bool,
+    ) -> Option<Tag> {
+        use entity_nbt::{EyeOfEnderCodec, EyeOfEnderFields};
+        let store = &lp.common.lv.store;
+        let (base, held) = (store.base(key)?, store.cold(key)?);
+        let eye = lp.common.lv.bodies.eyes.get(key)?;
+        let unknown = entity_io::unknown_nbt_view(store, key)?;
+        let mut out = sunrise_core::nbt::Compound::new();
+        if include_id {
+            out.insert("id".into(), Tag::String("minecraft:eye_of_ender".into()));
+        }
+        EntityBaseCodec.write_base_with_unknown(
+            base,
+            held,
+            unknown,
+            entity_io::family_known_keys(base.kind),
+            &mut out,
+        );
+        // A non-living entity never counts `invulnerable_time` down, so it saves as loaded; a thrown eye was never loaded and keeps the constructor's 0.
+        let mut fields = match store.raw(key) {
+            Some(Tag::Compound(raw)) => match EyeOfEnderCodec::read_fields(raw) {
+                Decoded::Known(fields) => fields,
+                _ => EyeOfEnderFields::default(),
+            },
+            _ => EyeOfEnderFields::default(),
+        };
+        fields.item = Some(sunrise_items::item_nbt::item_to_nbt(
+            &eye.item,
+            self.common.res.items(),
+        ));
+        EyeOfEnderCodec::write_fields(&fields, &mut out);
+        Some(Tag::Compound(out))
+    }
+
+    /// Writes a kept entity's own slots: an interaction's width, height and response.
+    pub(in crate::game) fn sync_other_slots(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
+        use sunrise_sim::store::classes_generated::InteractionC;
+        let Some((width, height, response)) = lp
+            .common
+            .lv
+            .bodies
+            .others
+            .get(key)
+            .and_then(|o| o.interaction.as_ref())
+            .map(|i| (i.width, i.height, i.response))
+        else {
+            return;
+        };
+        let at = ServerOccupant::Entity(key);
+        self.edit_server_with_bodies(lp, |edit, _| {
+            if let Some(mut synced) = edit.synced(at)
+                && let Some(mut view) = synced.view::<InteractionC>()
+            {
+                let _ = view.set(InteractionC::DATA_WIDTH_ID, width);
+                let _ = view.set(InteractionC::DATA_HEIGHT_ID, height);
+                let _ = view.set(InteractionC::DATA_RESPONSE_ID, response);
+            }
+        });
+    }
+
+    /// A kept entity carries passengers in its save when it accepts and saves (a quarantined record is kept whole, never a live entity).
     pub(in crate::game::server_side) fn other_takes_passengers(kind: &str) -> bool {
         sunrise_gameplay_common::game::seats_common::could_accept_passenger(kind)
-            && super::seats::saves_with_chunk(kind)
+            && kind_saves_with_chunk(kind)
             && !super::general::quarantined_kind(kind)
     }
 
@@ -1303,23 +1692,23 @@ impl crate::game::ServerGame<'_> {
     /// position, rotation and UUID.
     pub fn other_to_nbt(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         o: &sunrise_gameplay_common::game::commands_common::OtherEntity,
         uuid: [i32; 4],
     ) -> Tag {
-        self.other_tag(o, uuid, true)
+        self.other_tag(lp, o, uuid, true)
     }
 
     pub(in crate::game::server_side) fn other_tag(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         o: &sunrise_gameplay_common::game::commands_common::OtherEntity,
         uuid: [i32; 4],
         include_id: bool,
     ) -> Tag {
-        let mut tag = self
-            .common
-            .persist
-            .raw
-            .get(&o.id)
+        let key = object_memory::key_of_id(lp, o.id);
+        let mut tag = key
+            .and_then(|key| lp.common.lv.store.raw(key))
             .cloned()
             .unwrap_or_else(|| Tag::Compound(Default::default()));
         let marker = matches!(o.kind.as_str(), "minecraft:marker" | "marker");
@@ -1360,49 +1749,38 @@ impl crate::game::ServerGame<'_> {
             );
             c.insert("UUID".into(), Tag::IntArray(uuid.to_vec()));
         }
-        if o.display.is_some() || is_interaction(&o.kind) {
+        let display = key
+            .and_then(|key| lp.common.lv.store.body(key))
+            .and_then(|body| body.display_body());
+        if display.is_some() || is_interaction(&o.kind) {
             write_static_entity_fields(&mut tag);
         }
-        if let Some(display) = &o.display {
-            display.write_nbt(&mut tag, self.common.pack.assets.registry, self.items());
-        }
-        if let Some(eye) = o.eye
-            && let Tag::Compound(c) = &mut tag
-        {
-            // Entity.saveWithoutId: the live motion and the fire ticks.
-            let m = eye.motion;
-            c.insert(
-                "Motion".into(),
-                sunrise_sim::save::doubles(&[m.x, m.y, m.z]),
+        if let Some(display) = display {
+            display::write_display_nbt(
+                display,
+                self.common.pack.assets.registry,
+                self.common.res.items(),
+                &mut tag,
             );
-            c.insert("Fire".into(), Tag::Short(eye.fire_ticks as i16));
         }
-        // LeashFenceKnotEntity and EyeOfEnder still use the common fields
-        // of Entity.saveWithoutId, which their own saves leave out.
-        if o.eye.is_some() || o.kind == "minecraft:leash_knot" {
+        // LeashFenceKnotEntity still writes the common fields of Entity.saveWithoutId, which its own save leaves out.
+        if o.kind == "minecraft:leash_knot" {
             entity_nbt::fill_common_defaults(&mut tag);
         }
         with_raw(tag, None) // Entity.saveWithoutId's flags, as booleans.
     }
-    /// A known, non-player vehicle's position for choosing the passenger tree's chunk.
-    fn saved_vehicle_position(&self, id: u32) -> Option<Vec3> {
-        self.common
-            .mob_object(id)
-            .map(|m| m.core.position)
-            .or_else(|| self.boat_object(id).map(|b| b.core.position))
-            .or_else(|| self.cart_object(id).map(|c| c.core.position))
-            .or_else(|| self.seat(id).map(|seat| seat.position))
+    /// `Entity.getVehicle` of entity `id`, when the vehicle is an entity.
+    fn vehicle_of(&self, lp: &crate::game::server_side::ServerTurn, id: u32) -> Option<u32> {
+        let store = &lp.common.lv.store;
+        let vehicle = store
+            .riding()
+            .vehicle_of(ServerOccupant::Entity(object_memory::key_of_id(lp, id)?))?;
+        Some(store.base(vehicle.entity_key()?)?.id.get())
     }
-
-    /// `Entity.getVehicle` for the entities whose tree a player can save.
-    fn vehicle_of(&self, id: u32) -> Option<u32> {
-        let vehicle = self.vehicle_of_any(id)?;
-        self.saved_vehicle_position(vehicle).map(|_| vehicle)
-    }
-    fn riding_root(&self, id: u32) -> Option<u32> {
+    fn riding_root(&self, lp: &crate::game::server_side::ServerTurn, id: u32) -> Option<u32> {
         let mut root = id;
-        for _ in 0..=self.riding_link_limit() {
-            match self.vehicle_of(root) {
+        for _ in 0..=self.riding_link_limit(lp) {
+            match self.vehicle_of(lp, root) {
                 Some(parent) => root = parent,
                 None => return Some(root),
             }
@@ -1410,8 +1788,13 @@ impl crate::game::ServerGame<'_> {
         None
     }
 
-    pub(in crate::game) fn write_entity_attachments(&mut self, tag: &mut Tag, id: u32) {
-        let encode_context = self.attachment_codec_context();
+    pub(in crate::game) fn write_entity_attachments(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        tag: &mut Tag,
+        id: u32,
+    ) {
+        let encode_context = self.attachment_codec_context(lp);
         write_attachments(
             tag,
             id,
@@ -1421,76 +1804,22 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// The root vehicle `root` with its passengers (`Entity.save`).
-    pub fn vehicle_tree_nbt(&mut self, root: u32) -> Option<Tag> {
-        self.vehicle_tree_nbt_for(root, false)
-    }
-
-    pub(in crate::game::server_side) fn vehicle_tree_nbt_for(
+    pub fn vehicle_tree_nbt(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         root: u32,
-        transferring: bool,
     ) -> Option<Tag> {
-        if let Some(object) = self.mob_object_slot(root) {
-            return Some(self.mob_object_tree_nbt(object, transferring));
-        }
-        if self.common.entities.boats.iter().any(|b| b.core.id == root)
-            && self.resident_source_target_visible(
-                self.common.dim.key(),
-                sunrise_gameplay_common::game::commands_common::Target::Boat(root),
-            )
-        {
-            let uuid = self.uuid_for(root);
-            let b = self.boat_object(root)?;
-            let mut tag = b.to_nbt(
-                uuid,
-                self.common.persist.raw.get(&root),
-                self.common.res.items(),
-            );
-            self.put_passengers_for(&mut tag, root, transferring);
-            self.write_entity_attachments(&mut tag, root);
-            return Some(tag);
-        }
-        if self.common.general_row(root).is_some() {
-            return self.general_tree_nbt(root, transferring);
-        }
-        let uuid = self.uuid_for(root);
-        let mut tag = if self.common.entities.carts.iter().any(|c| c.core.id == root)
-            && self.resident_source_target_visible(
-                self.common.dim.key(),
-                sunrise_gameplay_common::game::commands_common::Target::Cart(root),
-            ) {
-            self.cart_object(root)?.to_nbt(
-                uuid,
-                self.common.persist.raw.get(&root),
-                self.common.res.items(),
-            )
-        } else if let Some(stand) = self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .find(|a| a.core.id == root)
-        {
-            let mut tag = entity_nbt::armor_stand_to_nbt(
-                stand,
-                uuid,
-                self.common.persist.raw.get(&root),
-                self.common.res.items(),
-            );
-            self.save_portal_cooldown(root, &mut tag);
-            tag
-        } else {
-            let other = self
-                .server
-                .others
-                .0
-                .iter()
-                .find(|o| o.id == root && Self::other_takes_passengers(&o.kind))?;
-            self.other_to_nbt(other, uuid)
-        };
-        self.put_passengers_for(&mut tag, root, transferring);
-        self.write_entity_attachments(&mut tag, root);
-        Some(tag)
+        let key = object_memory::key_of_id(lp, root)?;
+        entity_io::encode_entity_with_children(self, lp, key, TopEncode::Save, None)
+    }
+    /// Live entity tree encoded via `SavePurpose::Clone` (`Entity.saveWithoutId`, mounted or not).
+    pub fn entity_nbt_for_clone(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<Tag> {
+        let key = object_memory::key_of_id(lp, id)?;
+        entity_io::copy_entity_nbt(self, lp, key)
     }
     /// `ServerPlayer.saveParentVehicle`: a player riding `vehicle` saves
     /// RootVehicle {Attach: that mount's UUID, Entity: the root vehicle with
@@ -1499,153 +1828,203 @@ impl crate::game::ServerGame<'_> {
     /// other players in the level ride. With the root and the mount's UUID.
     pub(in crate::game::server_side) fn parent_vehicle_tag(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         vehicle: Option<u32>,
         others: &[u32],
     ) -> Option<(Tag, u32, [i32; 4])> {
         let vehicle = vehicle?;
-        let root = parent_vehicle_root(vehicle, others, |id| self.vehicle_of(id))?;
-        if self.common.persist.transient.contains(&root) {
+        let root = parent_vehicle_root(vehicle, others, |id| self.vehicle_of(lp, id))?;
+        if resident_memory::is_transient_id(&lp.common.lv.store, root) {
             return None;
         }
-        let entity = self.vehicle_tree_nbt(root)?;
-        let attach = self.uuid_for(vehicle);
+        let entity = self.vehicle_tree_nbt(lp, root)?;
+        let attach = lp
+            .common
+            .lv
+            .store
+            .base(object_memory::key_of_id(lp, vehicle)?)?
+            .uuid;
         Some((root_vehicle_tag(attach, entity), root, attach))
     }
 
     /// On logout the sole player's tree leaves even if its root opts out of saving.
     pub fn snapshot_parent_vehicle(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         vehicle: u32,
         others: &[u32],
         remove: bool,
     ) -> Option<(Tag, [i32; 4])> {
-        let saved = self.parent_vehicle_tag(Some(vehicle), others);
+        let saved = self.parent_vehicle_tag(lp, Some(vehicle), others);
         if remove {
             let root = saved.as_ref().map(|(_, root, _)| *root).or_else(|| {
-                if self.common.persist.transient.is_empty() {
-                    return None;
-                }
-                parent_vehicle_root(vehicle, others, |id| self.vehicle_of(id))
-                    .filter(|root| self.common.persist.transient.contains(root))
+                parent_vehicle_root(vehicle, others, |id| self.vehicle_of(lp, id))
+                    .filter(|&root| resident_memory::is_transient_id(&lp.common.lv.store, root))
             });
             if let Some(root) = root {
-                self.remove_vehicle_tree(root);
+                self.remove_vehicle_tree(lp, root);
             }
         }
         saved.map(|(tag, _, attach)| (tag, attach))
     }
     /// `PlayerList.remove`: the root vehicle and its passengers leave the
     /// world with the player (`setRemoved(UNLOADED_WITH_PLAYER)`).
-    pub fn remove_vehicle_tree(&mut self, root: u32) {
-        let gone = self.vehicle_tree_ids(root);
+    pub fn remove_vehicle_tree(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        root: u32,
+    ) {
+        let gone = self.vehicle_tree_ids(lp, root);
         #[cfg(feature = "state-digest")]
         crate::game::state_transcript::record_vehicle_tree_departures(
             self,
+            lp,
             &gone,
             Some("unloaded_with_player"),
         );
-        self.remove_vehicle_rows(&gone);
+        self.remove_vehicle_rows(
+            lp,
+            &gone,
+            sunrise_sim::store::base::RemovalReason::UnloadedWithPlayer,
+        );
         for id in gone {
-            self.forget_entity(id);
+            self.forget_entity(lp, id);
         }
     }
 
     #[inline(always)]
+    #[allow(dead_code)]
     pub(in crate::game::server_side) fn extract_vehicle_rows_for_reconstruction(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         ids: Vec<u32>,
     ) {
-        self.remove_vehicle_rows(&ids);
+        self.remove_vehicle_rows(
+            lp,
+            &ids,
+            sunrise_sim::store::base::RemovalReason::ChangedDimension,
+        );
         for id in ids {
-            self.detach_entity(id);
+            self.detach_entity(lp, id);
         }
     }
 
     /// Drop objects after the caller captured the tree, before forgetting or transferring its state.
-    pub(in crate::game::server_side) fn remove_vehicle_rows(&mut self, gone: &[u32]) {
+    pub(in crate::game::server_side) fn remove_vehicle_rows(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        gone: &[u32],
+        reason: sunrise_sim::store::base::RemovalReason,
+    ) {
         use crate::game::natural_spawning::NaturalAdmission;
-        if let Some(NaturalAdmission::Placed { level, id, join }) = &self.server.natural_admission
-            && *level == self.common.dim
-            && gone.contains(id)
-            && let Some(index) = self.common.entities.mobs.locate(*join)
+        if let Some(NaturalAdmission::Placed { level, id, .. }) = &self.server.natural_admission
+            && *level == lp.common.lv.dim()
+            && gone.contains(&id.get())
+            && let Some(key) = object_memory::key_of_id(lp, id.get())
         {
-            self.detach_natural_candidate(*id, index);
+            self.detach_natural_candidate(lp, *id, key);
         }
-        self.common
-            .entities
-            .mobs
-            .retain(|m| !gone.contains(&m.core.id));
-        self.common
-            .persist
-            .retain_off_level_payloads(|id, _| !gone.contains(id));
         for &id in gone {
-            self.common.release_vehicle_container(id);
+            self.common.release_vehicle_container(&mut lp.common, id);
         }
-        self.common
-            .entities
-            .boats
-            .retain(|b| !gone.contains(&b.core.id));
-        self.common
-            .entities
-            .carts
-            .retain(|c| !gone.contains(&c.core.id));
-        self.common
-            .entities
-            .armor_stands
-            .retain(|a| !gone.contains(&a.core.id));
-        self.server.others.0.retain(|o| !gone.contains(&o.id));
-        self.common
-            .entities
-            .general
-            .rows
-            .retain(|r| !gone.contains(&r.core.id));
+        let keys: Vec<(EntityKey, Family, u32)> = gone
+            .iter()
+            .filter_map(|&id| {
+                let key = object_memory::key_of_id(lp, id)?;
+                let family = store_family(lp.common.lv.store.base(key)?.kind)?;
+                Some((key, family, id))
+            })
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        for &(key, _, id) in &keys {
+            self.release_living_departure(lp, key, id);
+            resident_memory::release_score_destroyed(
+                &lp.common.lv.store,
+                &mut lp.common.lv.persist,
+                key,
+                id,
+            );
+        }
+        self.ensure_host_store_scope(lp);
+        let Ok(pin) = self
+            .server
+            .levels
+            .0
+            .pin_lifetime(lp.common.lv.store.lifetime())
+        else {
+            return;
+        };
+        if !self.common.transactions.is_empty() {
+            self.ensure_host_store_scope(lp);
+        }
+        let mut edit = lp
+            .common
+            .lv
+            .store
+            .edit_server(self.server.levels.0.directory_mut(), pin);
+        for &(key, _, _) in &keys {
+            edit.remove(key, reason);
+        }
+        edit.commit();
+        for (key, family, _) in keys {
+            if family == Family::Boat && !self.common.transactions.is_empty() {
+                if let Some(boat) = lp.common.lv.bodies.boats.remove(key) {
+                    self.journal_removed_boat(lp, key, boat);
+                }
+            } else if family == Family::Knot && !self.common.transactions.is_empty() {
+                if let Some(knot) = lp.common.lv.bodies.knots.remove(key) {
+                    self.journal_removed_knot(lp, key, knot);
+                }
+            } else {
+                lp.common.lv.bodies.remove(family, key);
+            }
+        }
     }
     /// The vehicle with this UUID, among the ones in the world.
-    pub fn vehicle_by_uuid(&self, uuid: [i32; 4]) -> Option<u32> {
-        self.common.persist.uuids.iter().find_map(|(&id, &found)| {
-            (found == uuid
-                && (self
-                    .common
-                    .entities
-                    .mobs
-                    .iter()
-                    .any(|mob| mob.core.id == id && !mob.removed)
-                    || (self
-                        .common
-                        .entities
-                        .boats
-                        .iter()
-                        .any(|boat| boat.core.id == id)
-                        && self.resident_source_target_visible(
-                            self.common.dim.key(),
-                            sunrise_gameplay_common::game::commands_common::Target::Boat(id),
-                        ))
-                    || (self
-                        .common
-                        .entities
-                        .carts
-                        .iter()
-                        .any(|cart| cart.core.id == id)
-                        && self.resident_source_target_visible(
-                            self.common.dim.key(),
-                            sunrise_gameplay_common::game::commands_common::Target::Cart(id),
-                        ))
-                    || self.seat(id).is_some()))
-            .then_some(id)
-        })
+    pub fn vehicle_by_uuid(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        uuid: [i32; 4],
+    ) -> Option<u32> {
+        let store = &lp.common.lv.store;
+        let key = store
+            .by_uuid(sunrise_sim::lan::playerdata::ints_uuid(uuid))?
+            .entity_key()?;
+        let base = store.base(key).filter(|base| !base.is_removed())?;
+        let id = base.id.get();
+        use sunrise_gameplay_common::game::{GameGameExt3 as _, commands_common::Target};
+        let dim = lp.common.lv.dim().key();
+        let vehicle = match store_family(base.kind)? {
+            Family::Mob => true,
+            Family::Boat => self.resident_source_target_visible(lp, dim, Target::Boat(id)),
+            Family::Cart => self.resident_source_target_visible(lp, dim, Target::Cart(id)),
+            _ => false,
+        };
+        (vehicle || self.seat(lp, id).is_some()).then_some(id)
     }
     /// A vehicle already in the world that was restored from the player's file
     /// during this load (not any entity whose UUID is remembered).
-    pub fn restored_vehicle(&self, uuid: [i32; 4]) -> Option<u32> {
-        if !self.common.persist.restored.contains(&uuid) {
+    pub fn restored_vehicle(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        uuid: [i32; 4],
+    ) -> Option<u32> {
+        if !lp.common.lv.persist.restored.contains(&uuid) {
             return None;
         }
-        self.vehicle_by_uuid(uuid)
+        self.vehicle_by_uuid(lp, uuid)
     }
     /// Vanilla stores the root entity in the player's file, outside chunk entities.
     /// Keep the raw wrapper until attachment succeeds, including unsupported trees.
-    pub fn restore_saved_vehicle(&mut self, uuid: [i32; 4], raw: Option<&Tag>) -> Option<u32> {
-        if let Some(id) = self.vehicle_by_uuid(uuid) {
+    pub fn restore_saved_vehicle(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        uuid: [i32; 4],
+        raw: Option<&Tag>,
+    ) -> Option<u32> {
+        if let Some(id) = self.vehicle_by_uuid(lp, uuid) {
             return Some(id);
         }
         let tag = raw?.get("RootVehicle")?.get("Entity")?.clone();
@@ -1660,84 +2039,205 @@ impl crate::game::ServerGame<'_> {
         {
             return None;
         }
-        if self.vehicle_by_uuid(root_uuid).is_none() {
+        if self.vehicle_by_uuid(lp, root_uuid).is_none() {
             let at = entity_nbt::position(&tag)?;
             let key = (
                 (at.x.floor() as i32).div_euclid(16),
                 (at.z.floor() as i32).div_euclid(16),
             );
-            self.common.persist.restored.insert(root_uuid);
-            self.common.world.queue_entity_nbt(key, vec![tag]);
-            self.spawn_loaded_entities();
+            lp.common.lv.persist.restored.insert(root_uuid);
+            lp.common.lv.world.queue_entity_nbt(key, vec![tag]);
+            self.spawn_loaded_entities(lp);
         }
-        self.common.persist.restored.insert(uuid);
-        self.vehicle_by_uuid(uuid)
+        lp.common.lv.persist.restored.insert(uuid);
+        self.vehicle_by_uuid(lp, uuid)
+    }
+    /// The UUID of the tree root a player compound's `RootVehicle.Entity` carries.
+    fn saved_root_uuid(raw: Option<&Tag>) -> Option<[i32; 4]> {
+        entity_nbt::uuid(raw?.get("RootVehicle")?.get("Entity")?)
+    }
+    /// K11.O: the `RootVehicle` at `[0]` of `player`'s file is `Stale`, so its tree lives elsewhere and must not be remounted.
+    pub(in crate::game::server_side) fn saved_vehicle_stale(
+        &self,
+        player: [i32; 4],
+        raw: Option<&Tag>,
+    ) -> bool {
+        let Some(root_uuid) = Self::saved_root_uuid(raw) else {
+            return false;
+        };
+        let Some(ownership) = self
+            .server
+            .session
+            .0
+            .root()
+            .ok()
+            .and_then(|root| root.ownership())
+        else {
+            return false;
+        };
+        let Ok(mut world) = ownership.lock() else {
+            log::warn!("Sunrise: ownership log poisoned; vehicle {root_uuid:?} restores unchecked");
+            return false;
+        };
+        let file = sunrise_sim::save::ownership::SaveFile::Player(player);
+        if let Err(error) = world.settle_readers(&file) {
+            log::warn!("Sunrise: {file:?} stays undecided before vehicle restore: {error}");
+        }
+        let Some(seq) = world
+            .state()
+            .authority()
+            .publications()
+            .last_decided_seq(&file)
+        else {
+            return false;
+        };
+        let slot = sunrise_sim::save::ownership::OccurrenceRef {
+            r#gen: sunrise_sim::save::ownership::RecordGen { file, seq },
+            path: sunrise_sim::save::ownership::OccPath::from_slice(&[0]),
+            root_uuid,
+        };
+        let state = world.state();
+        let owner = state.authority().owner_of_occurrence(&slot);
+        owner == sunrise_sim::save::handoff::OccurrenceOwner::Stale
+    }
+    /// K11.O §7.5: after a restore attempt the saved tree's persisted owner follows who rides it now.
+    pub(in crate::game::server_side) fn settle_saved_vehicle_owner(
+        &mut self,
+        lp: &crate::game::server_side::ServerTurn,
+        raw: Option<&Tag>,
+    ) {
+        let Some(root) = Self::saved_root_uuid(raw).and_then(|uuid| {
+            lp.common
+                .lv
+                .store
+                .by_uuid(sunrise_sim::lan::playerdata::ints_uuid(uuid))
+        }) else {
+            return;
+        };
+        entity_io::settle_vehicle_owner(self, lp, root);
     }
     /// `ServerPlayer.loadAndSpawnParentVehicle`: the ride the player's file
     /// names, once the vehicle is in the world.
-    pub(in crate::game::server_side) fn restore_root_vehicle(&mut self) {
+    pub(in crate::game::server_side) fn restore_root_vehicle(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         if self.server.serving.is_some()
             || self.common.options.dedicated.is_some()
-            || self.common.riding.is_some()
-            || self.common.player.is_none()
+            || self.server_acting_vehicle_id(lp).is_some()
+            || lp.common.pl.player.is_none()
         {
             return;
         }
         let Some(uuid) = self.server.pending_vehicle else {
             return;
         };
-        let raw = self.common.level.player_extra.clone();
-        let Some(id) = self.restore_saved_vehicle(uuid, raw.as_ref()) else {
-            return;
+        let raw = lp.pl.data.persistent.clone();
+        let player = self.common.level.ensure_player_uuid();
+        let stale = self.saved_vehicle_stale(player, raw.as_ref());
+        let restored = if stale {
+            None
+        } else {
+            self.restore_saved_vehicle(lp, uuid, raw.as_ref())
         };
-        if let Some(Tag::Compound(p)) = &mut self.common.level.player_extra {
-            p.remove(&"RootVehicle".into());
+        if stale || restored.is_some() {
+            if let Some(Tag::Compound(p)) = &mut lp.pl.data.persistent {
+                p.remove(&"RootVehicle".into());
+            }
+            self.server.pending_vehicle = None;
         }
-        self.server.pending_vehicle = None;
-        self.common.riding = Some(id);
+        if stale {
+            return;
+        }
         // `PlayerList.placeNewPlayer` boards the saved vehicle through `startRiding`, so `addPassenger` places it.
-        self.seat_player(id);
+        if let Some(id) = restored
+            && let Some(rider) = self.acting_player_actor(lp)
+            && let Some(vehicle) = mod_api::EntityId::new(id)
+        {
+            let _ = self.start_riding_actor(
+                lp,
+                rider,
+                super::actors::ActorRef::Entity(vehicle),
+                true,
+                super::ride_transitions::RideCause::Load,
+            );
+        }
+        self.settle_saved_vehicle_owner(lp, raw.as_ref());
     }
     /// A mob's entity tag with the mobs riding it under `Passengers`.
-    pub fn mob_tree_nbt(&mut self, i: usize) -> Tag {
-        self.mob_object_tree_nbt(MobObject::Resident(i), false)
+    pub fn mob_tree_nbt(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) -> Tag {
+        self.mob_object_tree_nbt(lp, key)
     }
 
-    pub(in crate::game::server_side) fn mob_tree_tag_without_id(&mut self, i: usize) -> Tag {
-        let id = self.common.entities.mobs[i].core.id;
-        let mut tag = self.mob_object_tag(MobObject::Resident(i), false);
-        self.put_passengers(&mut tag, id);
-        tag
+    pub(in crate::game::server_side) fn mob_tree_tag_without_id(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) -> Option<Tag> {
+        entity_io::inspect_entity_nbt(self, lp, key, false)
     }
     /// A hive stores just its entering bee, not its riding tree.
-    pub(in crate::game::server_side) fn mob_own_nbt(&mut self, i: usize) -> Tag {
-        self.mob_object_nbt(MobObject::Resident(i))
+    pub(in crate::game::server_side) fn mob_own_nbt(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) -> Tag {
+        self.mob_object_nbt(lp, key)
     }
     /// Forget the records of an entity that left the world.
-    pub fn forget_entity(&mut self, id: u32) {
-        self.common.persist.transient.remove(&id);
-        self.common.persist.uuids.remove(&id);
-        self.server.last_hurt_by_player.remove(&id);
-        self.common.persist.score_destroyed.remove(&id);
-        self.common
-            .forget_entity_initialization(mod_api::Holder::Entity(id));
+    pub fn forget_entity(&mut self, lp: &mut crate::game::server_side::ServerTurn, id: u32) {
+        if let Some(key) = object_memory::key_of_id(lp, id) {
+            self.with_server_edit(lp, |edit, _| {
+                resident_memory::set_transient(edit, key, false);
+                edit.clear_life_bits(key, RuntimeBits::SCORE_DESTROYED);
+                edit.replace_raw(key, None);
+            });
+        }
+        forget_entity_in_level(&mut lp.common.lv, id);
+        self.forget_entity_initialization(lp, mod_api::Holder::Entity(id));
         self.common.entity_attachments.remove(&id);
         self.common.entity_attachments.remove_collider(id);
-        self.common.persist.raw.remove(&id);
-        self.common.persist.no_physics.remove(&id);
-        self.common.persist.piston_movement.remove(&id);
+    }
+    /// What a discarded entity leaves in the game's own tables, once its level's are forgotten.
+    pub(in crate::game) fn forget_entity_globals(&mut self, id: u32) {
+        self.common
+            .entity_initialization
+            .initialized
+            .remove(&mod_api::Holder::Entity(id));
+        self.common.entity_attachments.remove(&id);
+        self.common.entity_attachments.remove_collider(id);
     }
     /// Detach a travelling entity without discarding its in-memory attachments.
-    pub fn detach_entity(&mut self, id: u32) {
-        self.common.persist.score_destroyed.remove(&id);
-        self.common.persist.uuids.remove(&id);
-        self.common.persist.raw.remove(&id);
-        self.common.persist.piston_movement.remove(&id);
+    pub fn detach_entity(&mut self, lp: &mut crate::game::server_side::ServerTurn, id: u32) {
+        if let Some(key) = object_memory::key_of_id(lp, id) {
+            lp.common.lv.bodies.remove_piston_movement(key);
+            self.with_server_edit(lp, |edit, persist| {
+                resident_memory::clear_score_destroyed(edit, persist, id);
+                edit.replace_raw(key, None);
+            });
+        } else {
+            lp.common
+                .lv
+                .persist
+                .released_score_destroyed
+                .retain(|&(_, entry_id)| entry_id != id);
+        }
+        lp.common.lv.persist.untrack_scored(id);
     }
     /// The compound a crystal or the dragon was loaded with, found again by type
     /// and position.
-    pub(in crate::game::server_side) fn persist_anon(&self, kind: &str, p: Vec3) -> Option<&Tag> {
-        self.common
+    pub(in crate::game::server_side) fn persist_anon<'a>(
+        &self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        kind: &str,
+        p: Vec3,
+    ) -> Option<&'a Tag> {
+        lp.common
+            .lv
             .persist
             .anon
             .get(&anon_key(kind, p))
@@ -1746,216 +2246,242 @@ impl crate::game::ServerGame<'_> {
     /// `Entity.applyEffectsFromBlocks` on a fire-immune entity that is not
     /// burning (`EndCrystal.tick`): the loaded `Fire` is reset to
     /// `-getFireImmuneTicks()`, which is 0.
-    pub fn clear_crystal_fire(&mut self) {
-        for crystal in &mut self.common.entities.crystals {
+    pub fn clear_crystal_fire(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        for (_, crystal) in lp.common.lv.bodies.crystals.iter_mut() {
             crystal.fire = 0;
         }
     }
 
     pub fn crystal_nbt(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         crystal: &sunrise_gameplay_common::game::dragon_common::Crystal,
     ) -> Tag {
-        let uuid = saved_uuid(&self.common.persist, crystal.id);
-        let raw = self
-            .common
-            .persist
-            .raw
-            .get(&crystal.id)
-            .or_else(|| self.persist_anon("minecraft:end_crystal", crystal.position));
+        let uuid = sunrise_gameplay_common::game::commands_common::entity_uuid_of(
+            &lp.common.lv.store,
+            crystal.id,
+        )
+        .unwrap_or_default();
+        let raw = object_memory::key_of_id(lp, crystal.id)
+            .and_then(|key| lp.common.lv.store.raw(key))
+            .or_else(|| self.persist_anon(lp, "minecraft:end_crystal", crystal.position));
         crystal.to_nbt(uuid, raw)
     }
 
-    /// An entity Sunrise keeps no compound for (orbs, projectiles, the
-    /// crystals and the dragon) still keeps its `Tags`, by entity id, so
-    /// `@e[tag=]`, `/tag` and `/data get` see them, and the `Item` a
-    /// fireball or a thrown item projectile was loaded with.
-    pub(in crate::game) fn remember_tags(&mut self, id: u32, tag: &Tag) {
-        let mut map = sunrise_core::nbt::Compound::new();
-        if let Some(tags @ Tag::List(_)) = tag.get("Tags") {
-            map.insert("Tags".into(), tags.clone());
-        }
-        if let Some(item @ Tag::Compound(_)) = tag.get("Item") {
-            map.insert("Item".into(), item.clone());
-        }
-        // Entity.saveWithoutId's optional fields Sunrise models nowhere for
-        // these entities, kept as loaded (written only when set).
-        for key in [
-            "Silent",
-            "Glowing",
-            "HasVisualFire",
-            "Invulnerable",
-            "CustomName",
-            "CustomNameVisible",
-        ] {
-            if let Some(v) = tag.get(key)
-                && (key != "CustomName" || entity_nbt::valid_custom_name_tag(v))
-            {
-                map.insert(key.into(), v.clone());
-            }
-        }
-        if !map.is_empty() {
-            self.common.persist.raw.insert(id, Tag::Compound(map));
-        }
+    /// Replace the store's raw NBT of the entity with id `id`, for fixtures.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replace_persist_raw(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        raw: Option<Tag>,
+    ) -> Option<Tag> {
+        let key = object_memory::key_of_id(lp, id)?;
+        self.with_server_edit(lp, |edit, _| edit.replace_raw(key, raw))
+            .flatten()
     }
-    /// `Entity.isSilent`: mobs model it directly; other entities retain it
-    /// in their saved fields, including command changes to `Silent`.
-    pub(in crate::game) fn entity_silent(&self, id: u32) -> bool {
-        self.common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == id)
-            .map_or_else(
-                || {
-                    self.common
-                        .persist
-                        .raw
-                        .get(&id)
-                        .is_some_and(|tag| sunrise_sim::entity_nbt::flag(tag, "Silent"))
-                },
-                |m| m.silent,
-            )
+
+    /// `Entity.isSilent`: the store's synced base holds it for every entity in the level.
+    pub(in crate::game) fn entity_silent(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> bool {
+        object_memory::key_of_id(lp, id)
+            .and_then(|key| lp.common.lv.store.base(key))
+            .is_some_and(|base| base.synced().silent())
     }
-    /// The `Tags` of the projectile `add_projectile` just pushed.
-    fn remember_last_projectile_tags(&mut self, tag: &Tag) {
-        if let Some(id) = self.common.entities.projectiles.last().map(|p| p.core.id) {
-            self.remember_tags(id, tag);
-        }
+    fn remember_sidecars(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        uuid: Option<[i32; 4]>,
+        tag: &Tag,
+    ) {
+        self.restore_portal_cooldown(lp, id, tag);
+        self.remember_uuid(lp, id, uuid, tag);
+    }
+    fn prepare_remembered(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        uuid: Option<[i32; 4]>,
+        tag: Tag,
+    ) -> Tag {
+        self.remember_sidecars(lp, id, uuid, &tag);
+        sanitize_remembered_raw(tag)
     }
     pub(in crate::game::server_side) fn remember(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         uuid: Option<[i32; 4]>,
-        mut tag: Tag,
+        tag: Tag,
     ) {
-        self.restore_portal_cooldown(id, &tag);
-        self.remember_uuid(id, uuid, &tag);
-        // `Team` is read, never written: the team keeps its members itself.
-        if let Tag::Compound(c) = &mut tag {
-            c.remove(&"Team".into());
+        let raw = self.prepare_remembered(lp, id, uuid, tag);
+        if let Some(key) = object_memory::key_of_id(lp, id) {
+            self.with_server_edit(lp, |edit, _| {
+                edit.replace_raw(key, Some(raw));
+            });
         }
-        entity_nbt::sanitize_custom_name(&mut tag);
-        self.common.persist.raw.insert(id, tag);
     }
     #[inline(always)]
-    fn remember_loaded_entity_before_bound_install(
+    fn prepare_remembered_before_bound_install(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         uuid: Option<[i32; 4]>,
         tag: Tag,
         lifetime: &mut sunrise_mod_runtime::attachments::AttachmentLifetime,
-    ) {
-        self.remember(id, uuid, tag);
-        self.bind_saved_entity_attachments(id, lifetime);
+    ) -> Tag {
+        let raw = self.prepare_remembered(lp, id, uuid, tag);
+        self.bind_saved_entity_attachments(lp, id, lifetime);
+        raw
     }
 
     /// The UUID entity `id` was loaded with, and the attachments `tag` saved under it.
-    pub fn remember_uuid(&mut self, id: u32, uuid: Option<[i32; 4]>, tag: &Tag) {
-        if let Some(u) = uuid {
-            self.common.persist.uuids.insert(id, u);
-        }
+    pub fn remember_uuid(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        uuid: Option<[i32; 4]>,
+        tag: &Tag,
+    ) {
         // `EntityType.create` then `Entity.load`: the constructing listeners set their
         // values first and the saved attachments are read over them. An entity whose map
         // is already live (told before) keeps it, as before.
         let live = self.common.entity_attachments.contains_key(&id);
         if let Some(kind) = text(tag.get("id")) {
-            self.initialize_entity(mod_api::Holder::Entity(id), &kind);
+            self.initialize_entity(lp, mod_api::Holder::Entity(id), &kind);
         }
         read_attachments(tag, id, &mut self.common.entity_attachments, live);
-        self.load_saved_collider(id, tag);
-        self.join_saved_team(id, tag);
+        self.load_saved_collider(lp, id, tag);
+        self.join_saved_team_with_uuid(lp, id, uuid, tag);
     }
-    pub(in crate::game::server_side) fn join_saved_team(&mut self, id: u32, tag: &Tag) {
-        if tag.get("Team").is_some() {
-            let name = uuid_text(self.uuid_for(id));
-            join_saved_team(&mut self.common.score.board, &name, tag);
+    pub(in crate::game::server_side) fn join_saved_team(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        tag: &Tag,
+    ) {
+        self.join_saved_team_with_uuid(lp, id, None, tag);
+    }
+    fn join_saved_team_with_uuid(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        uuid: Option<[i32; 4]>,
+        tag: &Tag,
+    ) {
+        if tag.get("Team").is_none() {
+            return;
+        }
+        let Some(uuid) = uuid.or_else(|| self.entity_uuid_in_level(lp, id)) else {
+            return;
+        };
+        if join_saved_team(&mut self.common.score.board, &uuid_text(uuid), tag) {
+            lp.common.lv.persist.track_scored(id, uuid);
         }
     }
-    /// The entity a UUID read back from a save names, while it is in the level:
-    /// the player, or a mob loaded or saved with that UUID. `None` for nothing
-    /// loaded (an entity that is not here, or one `Who` cannot carry) - never
-    /// some other entity as a stand-in.
-    pub fn who_by_uuid(&self, uuid: [i32; 4]) -> Option<Who> {
-        let player = if self.common.player.is_some() {
-            self.common.level.player_uuid
-        } else {
-            None
-        };
-        entity_nbt::who_by_uuid(
-            &self.common.persist.uuids,
-            &self.common.entities.mobs,
-            player,
-            uuid,
-        )
+    /// The player or the level's mob a saved UUID names; `None` for nothing loaded here, never a stand-in.
+    pub(in crate::game) fn resolve_who_by_uuid(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        uuid: [i32; 4],
+    ) -> Option<Who> {
+        let raw = sunrise_sim::lan::playerdata::ints_uuid(uuid);
+        if self.select_player_by_uuid(lp, raw).is_some() {
+            return Some(Who::Player);
+        }
+        let store = &lp.common.lv.store;
+        let key = store.by_uuid(raw)?.entity_key()?;
+        if !lp.common.lv.bodies.mobs.contains(key) {
+            return None;
+        }
+        Some(Who::Mob(store.base(key)?.id.get()))
     }
-    /// The mob that was loaded or saved with a UUID.
-    pub fn mob_by_uuid(&self, uuid: [i32; 4]) -> Option<u32> {
-        match self.who_by_uuid(uuid) {
+    /// The mob in the level with a UUID.
+    pub fn mob_by_uuid(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        uuid: [i32; 4],
+    ) -> Option<u32> {
+        match self.resolve_who_by_uuid(lp, uuid) {
             Some(Who::Mob(id)) => Some(id),
             _ => None,
         }
     }
-    /// A mob's UUID, made up for new ones.
-    pub fn mob_uuid(&mut self, id: u32) -> [i32; 4] {
-        self.uuid_for(id)
-    }
-    pub fn uuid_for(&mut self, id: u32) -> [i32; 4] {
-        if let Some(uuid) = self.known_resident_entity_uuid_at(self.common.dim.key(), id) {
-            return uuid;
+    /// The UUID of the live entity, player or dragon part `id` names in the level, read without minting one.
+    pub fn entity_uuid_in_level(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<[i32; 4]> {
+        match mod_api::EntityId::new(id).and_then(|eid| lp.common.lv.store.by_id(eid)) {
+            Some(ServerOccupant::Entity(key)) => lp
+                .common
+                .lv
+                .store
+                .base(key)
+                .filter(|base| !base.is_removed())
+                .map(|base| base.uuid),
+            Some(ServerOccupant::Player(body)) => self
+                .server
+                .players
+                .identity(body.key)
+                .map(|identity| sunrise_sim::lan::playerdata::uuid_ints(identity.uuid)),
+            None => self
+                .resident_dragon_part_source(lp, id)
+                .map(|(dragon, part)| dragon.parts[part].3),
         }
-        self.common
-            .persist
-            .uuids
-            .get_or_insert_with(id, random_uuid)
+    }
+    /// A live mob's UUID; the zero UUID when `id` names nothing in the level.
+    pub fn mob_uuid(&self, lp: &crate::game::server_side::ServerTurn, id: u32) -> [i32; 4] {
+        self.entity_uuid_in_level(lp, id).unwrap_or_default()
+    }
+    pub fn uuid_for(&self, lp: &crate::game::server_side::ServerTurn, id: u32) -> [i32; 4] {
+        self.entity_uuid_in_level(lp, id).unwrap_or_default()
     }
 
     pub(in crate::game) fn entity_set_persistent(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         entity: mod_api::EntityRef,
         persistent: bool,
     ) -> std::result::Result<bool, mod_api::LevelWriteError> {
         use sunrise_gameplay_common::game::commands_common::Target;
-        let id = entity.id();
-        match self.native_entity_target(entity) {
+        let id = entity.id().get();
+        match self.native_entity_target(lp, entity) {
             None | Some(Target::Player | Target::Guest(_) | Target::DragonPart(_)) => {
                 return Ok(false);
             }
             Some(Target::Spawner(_)) => {
-                // A freshly spawned ominous spawner already carries its save UUID.
-                let Some(spawner) = self
-                    .common
-                    .entities
-                    .ominous_spawners
-                    .iter()
-                    .find(|row| row.id == id)
-                else {
+                if object_memory::key_of_id(lp, id)
+                    .and_then(|key| lp.common.lv.bodies.ominous_spawners.get(key))
+                    .is_none()
+                {
                     return Ok(false);
-                };
-                self.common
-                    .persist
-                    .uuids
-                    .get_or_insert_with(id, || spawner.uuid);
+                }
             }
-            Some(_) => {
-                self.uuid_for(id);
-            }
+            Some(_) => {}
         }
-        if persistent {
-            self.common.persist.transient.remove(&id);
-        } else {
-            self.common.persist.transient.insert(id);
-        }
+        let Some(key) = object_memory::key_of_id(lp, id) else {
+            return Ok(false);
+        };
+        let _ = self.with_server_edit(lp, |edit, _| {
+            resident_memory::set_transient(edit, key, !persistent);
+        });
         Ok(true)
     }
 
-    /// `BlockState.CODEC`: a block name or `{id, properties}` (or legacy `{Name, Properties}`).
+    /// `BlockState.CODEC`: a block name, or `{id, properties}` with each property read alone.
     pub fn state_from_nbt(&self, tag: &Tag) -> Option<BlockStateId> {
         entity_nbt::state_from_nbt(self.common.pack.assets.registry, tag)
     }
     /// `PersistentEntitySectionManager.storeChunkSections`: save each column by section and then by entry order.
     pub fn entity_chunks(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         keys: &HashSet<(i32, i32)>,
         remove: bool,
     ) -> Vec<((i32, i32), Vec<Tag>)> {
@@ -1964,476 +2490,413 @@ impl crate::game::ServerGame<'_> {
         } else {
             EntitySnapshot::Save
         };
-        self.snapshot_entity_chunks(keys, purpose).0
+        self.snapshot_entity_chunks(lp, keys, purpose).0
     }
 
-    /// The entity NBT in `keys`, plus any unknown entities kept for them.
-    /// No snapshot holds a player vehicle: a mob seated on a player gets off first.
+    /// The entity NBT in `keys` plus the unknown records kept for them; a mob seated on a player gets off first, except beside a legacy landing.
     pub fn snapshot_entity_chunks(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         keys: &HashSet<ChunkKey>,
         purpose: EntitySnapshot,
     ) -> (Vec<(ChunkKey, Vec<Tag>)>, HashSet<ChunkKey>) {
-        use sunrise_sim::join_seq::{JoinSeq, Joined};
-        self.eject_player_riders(None);
+        if !matches!(purpose, EntitySnapshot::Landing) {
+            self.eject_player_riders(lp, None);
+        }
         let structure = matches!(purpose, EntitySnapshot::Structure);
-        // Each root with its id and join number, ordered once all are in.
-        let mut roots: HashMap<ChunkKey, Vec<(u32, JoinSeq, Tag)>> = HashMap::new();
-        // Every kind in `entity_lists!` saves itself (`Entity::save_nbt`).
-        self.save_every_entity(keys, &mut roots, structure);
-        let encode_context = self.attachment_codec_context();
-        // Owned, since saving a passenger tree borrows `self` mutably.
-        let transient = self.common.persist.transient.clone();
-        let include =
-            |id, at| keys.contains(&chunk_of(at)) && (structure || !transient.contains(&id));
-        if let Some(d) = self.common.entities.dragon.as_ref()
-            && include(d.id, d.position)
-        {
-            let raw = anon_raw(&self.common.persist, "minecraft:ender_dragon", d.position);
-            let uuid = saved_uuid(&self.common.persist, d.id);
-            // The fields kept with it (`remember_tags`: Silent, Tags, a
-            // name...) once it has flown from where it was loaded.
-            let mut tag = with_raw(
-                d.to_nbt(uuid, raw.as_ref(), self.common.res.items()),
-                self.common.persist.raw.get(&d.id),
-            );
-            let key = chunk_of(d.position);
-            write_attachments(
-                &mut tag,
-                d.id,
-                &self.common.entity_attachments,
-                encode_context.as_ref(),
-            );
-            roots
-                .entry(key)
-                .or_default()
-                .push((d.id, d.join_seq(), tag));
-        }
-        for c in &self.common.entities.crystals {
-            if include(c.id, c.position) {
-                let mut tag = self.crystal_nbt(c);
-                let key = chunk_of(c.position);
-                write_attachments(
-                    &mut tag,
-                    c.id,
-                    &self.common.entity_attachments,
-                    encode_context.as_ref(),
-                );
-                roots
-                    .entry(key)
-                    .or_default()
-                    .push((c.id, c.join_seq(), tag));
+        // LOOKUP: a native discard takes effect before the physical removal sweep.
+        let mut removed_keys = FxHashSet::default();
+        // LOOKUP: keyless deferred removals match by wire id until physical sweep.
+        let mut removed_ids = FxHashSet::default();
+        for &(target, entry_key) in &lp.common.lv.persist.removals {
+            if let Some(key) = entry_key {
+                removed_keys.insert(key);
+            } else if let Some(id) =
+                sunrise_gameplay_common::game::commands_common::target_id(target)
+            {
+                removed_ids.insert(id);
             }
         }
-        for s in &self.common.entities.ominous_spawners {
-            let at = Vec3::new(s.position[0], s.position[1], s.position[2]);
-            if include(s.id, at) {
-                let mut tag = entity_nbt::ominous_item_spawner_to_nbt(
-                    &s.item,
-                    at,
-                    s.spawn_item_after,
-                    s.fire_ticks,
-                    self.common
-                        .persist
-                        .uuids
-                        .get(&s.id)
-                        .copied()
-                        .unwrap_or(s.uuid),
-                    s.raw.as_deref(),
-                    self.common.res.items(),
-                );
-                let key = chunk_of(at);
-                write_attachments(
-                    &mut tag,
-                    s.id,
-                    &self.common.entity_attachments,
-                    encode_context.as_ref(),
-                );
-                roots
-                    .entry(key)
-                    .or_default()
-                    .push((s.id, s.join_seq(), tag));
-            }
-        }
-        for f in &self.common.entities.item_frames {
-            let (lo, hi) = f.bounds();
-            let at = Vec3::new(
-                (lo[0] + hi[0]) / 2.0,
-                (lo[1] + hi[1]) / 2.0,
-                (lo[2] + hi[2]) / 2.0,
-            );
-            if include(f.id, at) {
-                let uuid = self
-                    .common
-                    .persist
-                    .uuids
-                    .get(&f.id)
-                    .copied()
-                    .unwrap_or_else(random_uuid);
-                let mut tag = entity_nbt::item_frame_to_nbt(
-                    f,
-                    uuid,
-                    self.common.persist.raw.get(&f.id),
-                    self.common.res.items(),
-                );
-                let key = chunk_of(at);
-                write_attachments(
-                    &mut tag,
-                    f.id,
-                    &self.common.entity_attachments,
-                    encode_context.as_ref(),
-                );
-                roots
-                    .entry(key)
-                    .or_default()
-                    .push((f.id, f.join_seq(), tag));
-            }
-        }
-        for c in &self.common.entities.cushions {
-            if include(c.id, c.position) {
-                let uuid = self
-                    .common
-                    .persist
-                    .uuids
-                    .get(&c.id)
-                    .copied()
-                    .unwrap_or_else(random_uuid);
-                let mut tag =
-                    entity_nbt::cushion_to_nbt(c, uuid, self.common.persist.raw.get(&c.id));
-                let key = chunk_of(c.position);
-                write_attachments(
-                    &mut tag,
-                    c.id,
-                    &self.common.entity_attachments,
-                    encode_context.as_ref(),
-                );
-                roots
-                    .entry(key)
-                    .or_default()
-                    .push((c.id, c.join_seq(), tag));
-            }
-        }
-        for p in &self.common.entities.paintings {
-            let at = painting_center(p);
-            if include(p.id, at) {
-                let uuid = self
-                    .common
-                    .persist
-                    .uuids
-                    .get(&p.id)
-                    .copied()
-                    .unwrap_or_else(random_uuid);
-                let mut tag =
-                    entity_nbt::painting_to_nbt(p, uuid, self.common.persist.raw.get(&p.id));
-                let key = chunk_of(at);
-                write_attachments(
-                    &mut tag,
-                    p.id,
-                    &self.common.entity_attachments,
-                    encode_context.as_ref(),
-                );
-                roots
-                    .entry(key)
-                    .or_default()
-                    .push((p.id, p.join_seq(), tag));
-            }
-        }
-        for f in &self.common.entities.fangs.list {
-            let at = Vec3::new(f.pos[0], f.pos[1], f.pos[2]);
-            if include(f.id, at) {
-                let uuid = self
-                    .common
-                    .persist
-                    .uuids
-                    .get(&f.id)
-                    .copied()
-                    .unwrap_or_else(random_uuid);
-                let mut tag = self.fangs_to_nbt(f, uuid);
-                let key = chunk_of(at);
-                write_attachments(
-                    &mut tag,
-                    f.id,
-                    &self.common.entity_attachments,
-                    encode_context.as_ref(),
-                );
-                roots
-                    .entry(key)
-                    .or_default()
-                    .push((f.id, f.join_seq(), tag));
-            }
-        }
-        // `AreaEffectCloud.addAdditionalSaveData`: a lingering potion's cloud is
-        // an entity of its chunk. A dragon's own breath carries no potion and
-        // is not written.
-        for c in &self.common.entities.breath_clouds {
-            let at = Vec3::new(c.at[0], c.at[1], c.at[2]);
-            if c.potion.is_none() || !include(c.id, at) {
-                continue;
-            }
-            let uuid = self
-                .common
-                .persist
-                .uuids
-                .get(&c.id)
-                .copied()
-                .unwrap_or_else(random_uuid);
-            let mut tag = area_effect_cloud_to_nbt(c, uuid, self.common.persist.raw.get(&c.id));
-            let key = chunk_of(at);
-            write_attachments(
-                &mut tag,
-                c.id,
-                &self.common.entity_attachments,
-                encode_context.as_ref(),
-            );
-            roots
-                .entry(key)
-                .or_default()
-                .push((c.id, c.join_seq(), tag));
-        }
-        for i in 0..self.server.others.0.len() {
-            let o = &self.server.others.0[i];
-            // EntityType.noSave: Entity.getEncodeId is null, so the chunk never stores it.
-            if include(o.id, o.position) && o.kind.as_str() != "minecraft:leash_knot" {
-                let uuid = self
-                    .common
-                    .persist
-                    .uuids
-                    .get(&o.id)
-                    .copied()
-                    .unwrap_or_else(random_uuid);
-                let (id, position, join) = (o.id, o.position, o.join_seq());
-                let key = chunk_of(position);
-                let tag = if super::general::quarantined_kind(&o.kind)
-                    && let Some(raw) = self.common.persist.raw.get(&o.id)
-                {
-                    raw.clone()
-                } else {
-                    let mut tag = self.other_to_nbt(o, uuid);
-                    self.put_passengers(&mut tag, id);
-                    write_attachments(
-                        &mut tag,
-                        id,
-                        &self.common.entity_attachments,
-                        encode_context.as_ref(),
-                    );
-                    tag
-                };
-                roots.entry(key).or_default().push((id, join, tag));
-            }
-        }
-        let mut out: HashMap<(i32, i32), Vec<Tag>> =
-            keys.iter().map(|k| (*k, Vec::new())).collect();
-        let refused: HashSet<ChunkKey> = HashSet::new();
-        {
-            // A native discard takes effect before the physical removal sweep.
-            let removed: HashSet<_> = self
-                .common
-                .persist
-                .removals
-                .iter()
-                .filter_map(|&target| {
-                    sunrise_gameplay_common::game::commands_common::target_id(target)
+        let mut roots: Vec<(ChunkKey, (u64, u32), EntityKey)> = {
+            let store = &lp.common.lv.store;
+            store
+                .iter_live_bases()
+                .filter_map(|(key, base)| {
+                    let chunk = chunk_of(base.position());
+                    let id = base.id.get();
+                    let me = ServerOccupant::Entity(key);
+                    let pending_removal =
+                        resident_memory::has_life_bit(store, key, RuntimeBits::REMOVAL_PENDING)
+                            || removed_keys.contains(&key)
+                            || removed_ids.contains(&id);
+                    let root = keys.contains(&chunk)
+                        && !pending_removal
+                        && (structure || !resident_memory::is_transient(store, key))
+                        && !store.riding().is_passenger(me);
+                    // `EntitySectionStorage.getExistingSectionsInChunk`: packed section Y, then entry order.
+                    let order = store.section_of(me).map_or((u64::MAX, u32::MAX), |seat| {
+                        (seat.section & 0xF_FFFF, seat.at)
+                    });
+                    root.then_some((chunk, order, key))
                 })
-                .collect();
-            // An unfiled resident still has its entry sequence from admission.
-            let entry = self
-                .common
-                .resident_entities
-                .table
-                .get_mut()
-                .section_entry_order();
-            for (key, mut tags) in roots {
-                tags.retain(|(id, _, _)| !removed.contains(id));
-                let Some(dest) = out.get_mut(&key) else {
-                    continue;
-                };
-                // A root without a residency entry falls back to its storage join sequence.
-                tags.sort_by_cached_key(|(id, join, tag)| {
-                    (section_order(tag), entry(*id).unwrap_or(*join))
-                });
-                dest.extend(tags.into_iter().map(|(_, _, tag)| tag));
+                .collect()
+        };
+        roots.sort_unstable_by_key(|&(_, order, _)| order);
+        // LOOKUP
+        let mut out: FxHashMap<ChunkKey, Vec<Tag>> =
+            keys.iter().map(|k| (*k, Vec::new())).collect();
+        for (chunk, _, key) in roots {
+            if let Some(tag) =
+                entity_io::encode_entity_with_children(self, lp, key, TopEncode::Save, None)
+                && let Some(dest) = out.get_mut(&chunk)
+            {
+                dest.push(tag);
             }
         }
         for key in keys {
             if let Some(dest) = out.get_mut(key)
-                && let Some(list) = self.common.persist.unknown.get(key)
+                && let Some(list) = lp.common.lv.persist.unknown.get(key)
             {
                 dest.extend(list.iter().cloned());
             }
         }
         if matches!(purpose, EntitySnapshot::Unload) {
-            let unloading = keys.difference(&refused).copied().collect();
-            self.remove_unloading_entities(&unloading);
+            self.remove_unloading_entities(lp, keys);
         }
+        // ORDER-FREE: each column is its own record; structure captures are sorted below.
         let mut chunks: Vec<_> = out.into_iter().collect();
         if structure {
             sort_structure_entity_columns(&mut chunks);
         }
-        (chunks, refused)
+        (chunks, Default::default())
+    }
+
+    /// `Entity.saveWithoutId` of one live entity without its passengers, by family; `None` for a kind that never saves.
+    pub(in crate::game) fn own_entity_nbt(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        with_id: bool,
+    ) -> Option<Tag> {
+        let base = lp.common.lv.store.base(key)?;
+        let (id, uuid, at, velocity) = (base.id.get(), base.uuid, base.position(), base.velocity);
+        let family = store_family(base.kind)?;
+        let bodies = &lp.common.lv.bodies;
+        let raw = lp.common.lv.store.raw(key);
+        let tag = match family {
+            Family::Mob => {
+                bodies.mobs.contains(key).then_some(())?;
+                self.mob_object_tag(lp, key, with_id)
+            }
+            Family::Item => {
+                let mut tag =
+                    entity_nbt::item_entity_to_nbt(bodies.items.get(key)?, base, raw, self.items());
+                self.save_portal_cooldown(lp, id, &mut tag);
+                tag
+            }
+            Family::Orb => {
+                let anon = anon_raw(&lp.common.lv.persist, "minecraft:experience_orb", at);
+                // Entity.saveWithoutId: the live fire, air and portal cooldown.
+                let mut tag = with_raw_over(
+                    with_raw_over(
+                        entity_nbt::orb_to_nbt(bodies.orbs.get(key)?, base),
+                        anon.as_ref(),
+                        ORB_LIVE,
+                    ),
+                    raw,
+                    ORB_LIVE,
+                );
+                self.save_portal_cooldown(lp, id, &mut tag);
+                tag
+            }
+            Family::Projectile => self.projectile_nbt(lp, key, id, at)?,
+            Family::Trident => bodies.tridents.get(key)?.to_nbt(
+                uuid,
+                (at, velocity),
+                self.common.pack.assets.registry,
+                raw,
+                self.common.res.items(),
+            ),
+            Family::Rocket => {
+                let r = bodies.rockets.get(key)?;
+                let owner_uuid = match r.guest {
+                    Some(conn) => self
+                        .server
+                        .lan
+                        .as_ref()
+                        .and_then(|host| {
+                            host.hub
+                                .guests
+                                .iter()
+                                .find(|g| g.conn == conn)
+                                .map(|g| sunrise_sim::lan::playerdata::uuid_ints(g.uuid))
+                        })
+                        .or_else(|| {
+                            r.owner_ref
+                                .map(|o| sunrise_sim::store::base::u128_to_uuid(o.uuid()))
+                        }),
+                    None => self.common.level.player_uuid,
+                };
+                r.to_nbt(
+                    uuid,
+                    (at, velocity),
+                    owner_uuid,
+                    raw,
+                    self.common.res.items(),
+                )
+            }
+            Family::Tnt => self.tnt_nbt(lp, key),
+            Family::Falling => {
+                let f = bodies.falling.get(key)?;
+                let no_gravity = f.no_gravity || base.synced().no_gravity();
+                let saved = match &f.saved {
+                    Some(saved) => Some(saved.1.clone()),
+                    None => anon_raw(&lp.common.lv.persist, "minecraft:falling_block", at),
+                };
+                let tag = entity_nbt::falling_block_to_nbt_with_no_gravity(
+                    self.state_to_nbt(f.state),
+                    at,
+                    velocity,
+                    f.age,
+                    f.drop_item,
+                    f.damage,
+                    f.fall_distance,
+                    f.ground.on_ground,
+                    f.rotation,
+                    uuid,
+                    no_gravity,
+                );
+                let mut tag = with_raw(tag, saved.as_ref());
+                entity_nbt::set_no_gravity_tag(&mut tag, no_gravity);
+                if let Tag::Compound(fields) = &mut tag {
+                    fields.insert("PortalCooldown".into(), Tag::Int(f.portal.cooldown));
+                    // Its simulated fire, not a saved copy's (`with_raw` keeps those).
+                    fields.insert("Fire".into(), Tag::Short(f.fire_ticks as i16));
+                }
+                tag
+            }
+            Family::Boat => {
+                let mut tag = bodies
+                    .boats
+                    .get(key)?
+                    .to_nbt(base, raw, self.common.res.items());
+                // AbstractBoat.addAdditionalSaveData: the lead's holder.
+                self.write_boat_leash(lp, &mut tag, key);
+                self.save_portal_cooldown(lp, id, &mut tag);
+                tag
+            }
+            Family::Cart => {
+                let mut tag = bodies.carts.get(key)?.to_nbt(
+                    (at, velocity),
+                    uuid,
+                    raw,
+                    self.common.res.items(),
+                );
+                self.save_portal_cooldown(lp, id, &mut tag);
+                tag
+            }
+            Family::ArmorStand => {
+                let mut tag = entity_nbt::armor_stand_tag(
+                    bodies.armor_stands.get(key)?,
+                    base,
+                    raw,
+                    self.common.res.items(),
+                    with_id,
+                );
+                self.save_portal_cooldown(lp, id, &mut tag);
+                tag
+            }
+            Family::ItemFrame => entity_nbt::item_frame_to_nbt(
+                bodies.item_frames.get(key)?,
+                uuid,
+                raw,
+                self.common.res.items(),
+            ),
+            Family::Painting => entity_nbt::painting_to_nbt(bodies.paintings.get(key)?, uuid, raw),
+            Family::Cushion => entity_nbt::cushion_to_nbt(bodies.cushions.get(key)?, base, raw),
+            Family::Crystal => self.crystal_nbt(lp, bodies.crystals.get(key)?),
+            Family::Fangs => self.fangs_to_nbt(lp, key, uuid)?,
+            Family::OminousSpawner => {
+                let s = bodies.ominous_spawners.get(key)?;
+                entity_nbt::ominous_item_spawner_to_nbt(
+                    &s.item,
+                    at,
+                    s.spawn_item_after,
+                    base.fire_ticks,
+                    uuid,
+                    s.raw.as_deref(),
+                    self.common.res.items(),
+                )
+            }
+            // A dragon's own breath carries no potion and is not written.
+            Family::Cloud => {
+                let cloud = bodies.clouds.get(key).filter(|c| c.potion.is_some())?;
+                area_effect_cloud_to_nbt(cloud, uuid, raw)
+            }
+            Family::Dragon => {
+                let anon = anon_raw(&lp.common.lv.persist, "minecraft:ender_dragon", at);
+                with_raw(
+                    bodies
+                        .dragons
+                        .get(key)?
+                        .to_nbt(uuid, anon.as_ref(), self.common.res.items()),
+                    raw,
+                )
+            }
+            Family::Other => self.other_tag(lp, bodies.others.get(key)?, uuid, with_id),
+            Family::EyeOfEnder => self.eye_to_nbt(lp, key, with_id)?,
+            Family::General => return self.general_own_nbt(lp, id, false),
+            // EntityType.noSave, or a family whose save codec has not landed on its store body.
+            Family::Knot | Family::Hook | Family::Bolt => return None,
+        };
+        Some(tag)
     }
 
     /// Every chunk that currently holds an in-memory savable entity or kept
     /// unknown record (`PersistentEntitySectionManager.getAllChunksToSave`).
-    fn occupied_entity_chunks(&self) -> HashSet<ChunkKey> {
-        use sunrise_gameplay_common::game::entity::{
-            Entity as _, entity_lists_of, for_each_entity,
-        };
-        let mut keys = HashSet::new();
-        let mut include = |id: u32, at: Vec3| {
-            if at.x.is_finite() && at.z.is_finite() && !self.common.persist.transient.contains(&id)
-            {
-                keys.insert(chunk_of(at));
-            }
-        };
-        for_each_entity!(entity_lists_of!(self), e => {
-            if !e.is_removed() {
-                include(e.id(), e.position());
-            }
-        });
-        if let Some(d) = self.common.entities.dragon.as_ref() {
-            include(d.id, d.position);
-        }
-        for c in &self.common.entities.crystals {
-            include(c.id, c.position);
-        }
-        for s in &self.common.entities.ominous_spawners {
-            include(s.id, Vec3::new(s.position[0], s.position[1], s.position[2]));
-        }
-        for f in &self.common.entities.item_frames {
-            let (lo, hi) = f.bounds();
-            include(
-                f.id,
-                Vec3::new(
-                    (lo[0] + hi[0]) / 2.0,
-                    (lo[1] + hi[1]) / 2.0,
-                    (lo[2] + hi[2]) / 2.0,
-                ),
-            );
-        }
-        for c in &self.common.entities.cushions {
-            include(c.id, c.position);
-        }
-        for p in &self.common.entities.paintings {
-            include(p.id, painting_center(p));
-        }
-        for f in &self.common.entities.fangs.list {
-            include(f.id, Vec3::new(f.pos[0], f.pos[1], f.pos[2]));
-        }
-        for c in &self.common.entities.breath_clouds {
-            if c.potion.is_some() {
-                include(c.id, Vec3::new(c.at[0], c.at[1], c.at[2]));
-            }
-        }
-        for o in &self.server.others.0 {
-            if o.kind.as_str() != "minecraft:leash_knot" {
-                include(o.id, o.position);
-            }
-        }
-        keys.extend(self.common.persist.unknown.keys().copied());
+    fn occupied_entity_chunks(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> HashSet<ChunkKey> {
+        let store = &lp.common.lv.store;
+        let mut keys: HashSet<ChunkKey> = store
+            .iter_live_bases()
+            .filter(|&(key, base)| !base.is_removed() && !resident_memory::is_transient(store, key))
+            .map(|(_, base)| base.position())
+            .filter(|at| at.x.is_finite() && at.z.is_finite())
+            .map(chunk_of)
+            .collect();
+        keys.extend(lp.common.lv.persist.unknown.keys().copied());
         keys
     }
 
     /// `PersistentEntitySectionManager.getAllChunksToSave` / `storeChunkSections`:
     /// a fresh section with entities must read and admit the old records first.
     /// Its later saves replace only from the live section, even once empty.
-    pub(in crate::game) fn prepare_entity_save(&mut self) -> HashSet<ChunkKey> {
-        self.spawn_loaded_entities();
-        let mut keys: HashSet<_> = self.common.world.chunks.keys().copied().collect();
-        keys.extend(self.common.persist.hidden_entity_sections.iter().copied());
-        let mut failed = HashSet::new();
+    pub(in crate::game) fn prepare_entity_save(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> HashSet<ChunkKey> {
+        self.spawn_loaded_entities(lp);
+        let mut keys: HashSet<_> = lp.common.lv.world.chunks.keys().copied().collect();
+        keys.extend(lp.common.lv.persist.hidden_entity_sections.iter().copied());
+        // LOOKUP
+        let mut failed = FxHashSet::default();
         loop {
             let mut queued = false;
-            for key in self.occupied_entity_chunks() {
+            for key in self.occupied_entity_chunks(lp) {
                 // Skip columns already known-pending from an earlier failed read:
                 // keep them out of `keys` (never write) and out of `failed` (only
                 // fresh admission failures make `entity_save_complete` error).
                 if keys.contains(&key)
                     || failed.contains(&key)
-                    || self.server.save.0.is_entity_read_failed(key.0, key.1)
+                    || lp.lv.save.0.is_entity_read_failed(key.0, key.1)
                 {
                     continue;
                 }
-                let Ok(tags) = self.server.save.0.load_entities(key.0, key.1) else {
+                let Ok((read_gen, tags)) = lp.lv.save.0.load_entities_with_gen(key.0, key.1) else {
                     failed.insert(key);
                     continue;
                 };
-                self.common.persist.hidden_entity_sections.insert(key);
+                lp.common.lv.persist.hidden_entity_sections.insert(key);
                 keys.insert(key);
                 if !tags.is_empty() {
-                    // Ownership is already set. Queue admission, not a worker
-                    // snapshot which would be ignored for an owned section.
-                    self.common.world.queue_entity_nbt(key, tags);
+                    // Ownership is already set: queue ordinary admission judged at `read_gen`, not an ignored worker snapshot.
+                    lp.common.lv.world.loaded_entities.push(
+                        sunrise_level::world::LoadedEntityChunk {
+                            key,
+                            read_gen,
+                            entities: tags
+                                .into_iter()
+                                .map(sunrise_level::world::PendingEntity::from)
+                                .collect(),
+                        },
+                    );
                     queued = true;
                 }
             }
             if !queued {
-                self.common.persist.unreadable_entity_sections = failed.len();
+                lp.common.lv.persist.unreadable_entity_sections = failed.len();
                 return keys;
             }
             // Loading entities can itself add or move them to another column.
-            self.spawn_loaded_entities();
+            self.spawn_loaded_entities(lp);
         }
     }
 
     /// Save a generated full chunk that finished outside the kept terrain. If the
     /// level already owns its entity section, file the new generation records
     /// there rather than letting the terrain writer replace that section.
-    pub(in crate::game) fn save_late_full_chunk(&mut self, mut chunk: Chunk) {
+    pub(in crate::game) fn save_late_full_chunk(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        mut chunk: Chunk,
+    ) {
         let key = (chunk.x, chunk.z);
-        let additions = if self.common.persist.hidden_entity_sections.contains(&key) {
+        let additions = if lp.common.lv.persist.hidden_entity_sections.contains(&key) {
             std::mem::take(&mut chunk.entities)
         } else {
             Vec::new()
         };
-        self.server.streaming.save_finished(chunk);
+        lp.lv.streaming.save_finished(chunk);
         if !additions.is_empty() {
-            self.common.world.queue_entity_nbt(key, additions);
-            if let Err(e) = self.save_entities(false) {
+            lp.common.lv.world.queue_entity_nbt(key, additions);
+            if let Err(e) = self.save_entities(lp, false) {
                 log::warn!("Sunrise: failed to save entities: {e}");
             }
         }
     }
     #[inline(always)]
-    pub(in crate::game) fn save_entity_metadata(&mut self) -> Result<()> {
-        if let Some(d) = self.common.entities.dragon.as_ref() {
-            if d.death_canceled {
-                if self.common.persist.dragon_death_canceled.is_none() {
-                    let (set, on_disk) = self.server.save.0.load_dragon_death_canceled();
-                    self.common.persist.dragon_death_canceled = Some(set);
-                    self.common.persist.entity_metadata_on_disk = on_disk;
+    pub(in crate::game) fn save_entity_metadata(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> Result<()> {
+        let dragon = lp
+            .common
+            .lv
+            .bodies
+            .dragons
+            .iter()
+            .next()
+            .and_then(|(key, d)| Some((lp.common.lv.store.base(key)?.uuid, d.death_canceled)));
+        if let Some((uuid, death_canceled)) = dragon {
+            if death_canceled {
+                if lp.common.lv.persist.dragon_death_canceled.is_none() {
+                    let (set, on_disk) = lp.lv.save.0.load_dragon_death_canceled();
+                    lp.common.lv.persist.dragon_death_canceled = Some(set);
+                    lp.common.lv.persist.entity_metadata_on_disk = on_disk;
                 }
-                let id = d.id;
-                let uuid = self.uuid_for(id);
-                self.common
+                lp.common
+                    .lv
                     .persist
                     .dragon_death_canceled
-                    .get_or_insert_with(HashSet::new)
+                    .get_or_insert_with(Default::default)
                     .insert(uuid);
-            } else if let Some(&uuid) = self.common.persist.uuids.get(&d.id)
-                && let Some(set) = self.common.persist.dragon_death_canceled.as_mut()
-            {
+            } else if let Some(set) = lp.common.lv.persist.dragon_death_canceled.as_mut() {
                 set.remove(&uuid);
             }
         }
-        if !self.common.persist.entity_metadata_on_disk
-            && self
+        if !lp.common.lv.persist.entity_metadata_on_disk
+            && lp
                 .common
+                .lv
                 .persist
                 .dragon_death_canceled
                 .as_ref()
-                .is_none_or(HashSet::is_empty)
+                .is_none_or(|set| set.is_empty())
         {
             return Ok(());
         }
-        let empty = HashSet::new();
-        let set = self
+        let empty = Default::default();
+        let set = lp
             .common
+            .lv
             .persist
             .dragon_death_canceled
             .as_ref()
             .unwrap_or(&empty);
-        self.server.save.0.save_dragon_death_canceled(set)?;
-        self.common.persist.entity_metadata_on_disk = !set.is_empty();
+        lp.lv.save.0.save_dragon_death_canceled(set)?;
+        lp.common.lv.persist.entity_metadata_on_disk = !set.is_empty();
         Ok(())
     }
 
@@ -2441,20 +2904,39 @@ impl crate::game::ServerGame<'_> {
     /// Without `wait` (the autosave) they are written on the region writer
     /// meanwhile: `PersistentEntitySectionManager.autoSave` stores them
     /// without `saveAll`'s flush.
-    pub fn save_entities(&mut self, wait: bool) -> Result<()> {
-        let keys = self.prepare_entity_save();
-        let chunks = self.entity_chunks(&keys, false);
-        self.save_entity_metadata()?;
-        self.prune_entity_memory();
+    pub fn save_entities(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        wait: bool,
+    ) -> Result<()> {
+        let keys = self.prepare_entity_save(lp);
+        let mut chunks = self.entity_chunks(lp, &keys, false);
+        self.save_entity_metadata(lp)?;
+        self.prune_entity_memory(lp);
+        let publications = self.entity_chunk_publications(lp, &mut chunks)?;
+        let refusal = publications.refusal();
         if wait {
-            self.server.save.0.save_entities(chunks)?;
+            lp.lv
+                .save
+                .0
+                .save_entities_owned(chunks, publications.ready)?;
         } else {
-            self.server.save.0.save_entities_later(chunks)?;
+            lp.lv
+                .save
+                .0
+                .save_entities_later_owned(chunks, publications.ready)?;
         }
-        self.entity_save_complete()
+        self.entity_save_complete(lp)?;
+        match refusal {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(()),
+        }
     }
-    pub(in crate::game) fn entity_save_complete(&self) -> Result<()> {
-        match self.common.persist.unreadable_entity_sections {
+    pub(in crate::game) fn entity_save_complete(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> Result<()> {
+        match lp.common.lv.persist.unreadable_entity_sections {
             0 => Ok(()),
             n => Err(format!("the old entity records of {n} column(s) could not be read").into()),
         }
@@ -2462,11 +2944,41 @@ impl crate::game::ServerGame<'_> {
 
     /// Complete a removed vehicle's scoreboard callback at logical removal,
     /// even when physical removal waits for the native-removal sweep.
-    pub(in crate::game::server_side) fn score_destroyed_vehicle_once(&mut self, id: u32) {
-        if self.common.persist.score_destroyed.insert(id)
-            && let Some(uuid) = self.common.persist.uuids.get(&id)
-        {
-            self.common.score.board.entity_removed(&uuid_text(*uuid));
+    pub(in crate::game::server_side) fn score_destroyed_vehicle_once(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+    ) {
+        self.score_destroyed_vehicle_with_uuid(lp, id, None);
+    }
+    pub(in crate::game::server_side) fn score_destroyed_vehicle_with_uuid(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        uuid: Option<[i32; 4]>,
+    ) {
+        let marked = self
+            .with_server_edit(lp, |edit, persist| {
+                resident_memory::mark_score_destroyed(edit, persist, id)
+            })
+            .unwrap_or(false);
+        if !marked {
+            return;
+        }
+        let uuid = uuid
+            .or_else(|| self.entity_uuid_in_level(lp, id))
+            .or_else(|| {
+                lp.common
+                    .lv
+                    .persist
+                    .scored_entities
+                    .iter()
+                    .find(|&&(e, _)| e == id)
+                    .map(|&(_, uuid)| uuid)
+            });
+        lp.common.lv.persist.untrack_scored(id);
+        if let Some(uuid) = uuid {
+            self.common.score.board.entity_removed(&uuid_text(uuid));
         }
     }
     /// `ServerLevel.EntityCallbacks.onDestroyed` → `Scoreboard.entityRemoved`
@@ -2475,10 +2987,17 @@ impl crate::game::ServerGame<'_> {
     /// its scores and team.
     pub(in crate::game::server_side) fn score_destroyed_entity_once(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         uuid: [i32; 4],
     ) {
-        if self.common.persist.score_destroyed.insert(id) {
+        lp.common.lv.persist.untrack_scored(id);
+        let marked = self
+            .with_server_edit(lp, |edit, persist| {
+                resident_memory::mark_score_destroyed(edit, persist, id)
+            })
+            .unwrap_or(false);
+        if marked {
             self.common.score.board.entity_removed(&uuid_text(uuid));
         }
     }
@@ -2487,30 +3006,14 @@ impl crate::game::ServerGame<'_> {
     /// for every kind of entity: a mob's body once it is removed, an item
     /// picked up or killed, an expired cloud, a discarded projectile leaves
     /// the board and its team. Unloaded and
-    /// travelling entities leave `persist.uuids` first (`forget_entity`,
+    /// travelling entities leave `persist.scored_entities` first (`forget_entity`,
     /// `detach_entity`), so they keep their scores, as vanilla's do. Once a
     /// tick, so a command in the same tick still sees them; nothing to do
     /// while no entity holds a score or a team.
-    pub fn score_destroyed_entities(&mut self) {
-        if !self.common.persist.off_level.is_empty() {
-            for (&id, object) in &self.common.persist.off_level {
-                if object.is_removed()
-                    && self.common.persist.score_destroyed.insert(id)
-                    && let Some(uuid) = self.common.persist.uuids.get(&id)
-                {
-                    self.common.score.board.entity_removed(&uuid_text(*uuid));
-                }
-            }
-        }
-        for &id in self.common.persist.removed_vehicles.keys() {
-            if self.common.persist.score_destroyed.insert(id)
-                && let Some(uuid) = self.common.persist.uuids.get(&id)
-            {
-                self.common.score.board.entity_removed(&uuid_text(*uuid));
-            }
-        }
+    pub fn score_destroyed_entities(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         let board = &self.common.score.board;
-        let held: HashSet<[i32; 4]> = board
+        // LOOKUP
+        let held: FxHashSet<[i32; 4]> = board
             .scores
             .keys()
             .map(String::as_str)
@@ -2519,83 +3022,68 @@ impl crate::game::ServerGame<'_> {
             .filter_map(uuid_from_text)
             .collect();
         if held.is_empty() {
+            lp.common.lv.persist.scored_entities.clear();
             return;
         }
-        let candidates: Vec<(u32, [i32; 4])> = self
-            .common
-            .persist
-            .uuids
-            .iter()
-            .filter(|(id, uuid)| {
-                !self.common.persist.score_destroyed.contains(*id) && held.contains(*uuid)
-            })
-            .map(|(&id, &uuid)| (id, uuid))
-            .collect();
-        if candidates.is_empty() {
-            return;
+        let alive = self.live_entity_ids(lp);
+        let mut gone = Vec::new();
+        {
+            let lv = &mut lp.common.lv;
+            let store = &lv.store;
+            let persist = &mut lv.persist;
+            let mut kept = Vec::with_capacity(persist.scored_entities.len());
+            for &(id, uuid) in &persist.scored_entities {
+                if alive.contains(&id) {
+                    kept.push((id, uuid));
+                    continue;
+                }
+                if !resident_memory::is_score_destroyed(store, persist, id) && held.contains(&uuid)
+                {
+                    gone.push(uuid);
+                }
+            }
+            persist.scored_entities = kept;
         }
-        let mut alive = self.live_entity_ids();
-        if !self.common.persist.off_level.is_empty() {
-            // Query residency is not destruction. Rejected objects still own
-            // their UUID state until removed, just like registered objects.
-            alive.extend(
-                self.common
+        for uuid in gone {
+            self.common.score.board.entity_removed(&uuid_text(uuid));
+        }
+        let lv = &mut lp.common.lv;
+        for (key, base) in lv.store.iter_live_bases() {
+            let id = base.id.get();
+            if held.contains(&base.uuid)
+                && !resident_memory::has_life_bit(&lv.store, key, RuntimeBits::SCORE_DESTROYED)
+                && !lv
                     .persist
-                    .off_level
+                    .released_score_destroyed
                     .iter()
-                    .filter_map(|(&id, object)| (!object.is_removed()).then_some(id)),
-            );
-        }
-        for (id, uuid) in candidates {
-            if !alive.contains(&id) {
-                self.common.score.board.entity_removed(&uuid_text(uuid));
+                    .any(|&(entry_key, entry_id)| entry_key == key && entry_id == id)
+            {
+                lv.persist.track_scored(id, base.uuid);
             }
         }
     }
-    pub fn prune_entity_memory(&mut self) {
-        if !self.common.persist.removed_vehicles.is_empty()
-            || self
-                .common
-                .persist
-                .off_level
-                .values()
-                .any(OffLevel::is_removed)
-        {
-            // Complete the former resident's destruction before graph GC can
-            // forget the UUID retained solely for dismount geometry.
-            self.score_destroyed_entities();
-        }
+    pub fn prune_entity_memory(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         // Forget entities that no longer exist.
-        let mut alive = self.live_entity_ids();
-        if !self.common.persist.off_level.is_empty()
-            || !self.common.persist.removed_vehicles.is_empty()
-        {
-            self.retain_off_level_objects(&mut alive);
-        }
-        for id in self.common.persist.uuids.keys() {
-            if !alive.contains(id) {
-                self.common.entity_attachments.remove(id);
-            }
-        }
-        self.prune_entity_initializations(&alive);
-        self.common
+        let alive = self.live_entity_ids(lp);
+        self.prune_entity_attachments(lp);
+        self.prune_entity_initializations(lp, &alive);
+        lp.common
+            .lv
             .persist
-            .transient
-            .retain(|id| alive.contains(id));
-        self.common.persist.uuids.retain(|id, _| alive.contains(id));
-        self.common.persist.raw.retain(|id, _| alive.contains(id));
-        self.common
-            .persist
-            .score_destroyed
-            .retain(|id| alive.contains(id));
+            .scored_entities
+            .retain(|&(id, _)| alive.contains(&id));
     }
 
     /// A loaded projectile's `Owner`: living hit credit and vehicle collision identity.
     pub(in crate::game::server_side) fn claim_owner(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         p: &mut sunrise_sim::projectiles::Projectile,
     ) {
-        let Some(uuid) = p.owner_uuid else {
+        let Some(uuid) = p
+            .owner_ref
+            .map(|owner| sunrise_sim::store::base::u128_to_uuid(owner.uuid()))
+        else {
             return;
         };
         let guest = self.server.lan.as_ref().and_then(|host| {
@@ -2609,13 +3097,14 @@ impl crate::game::ServerGame<'_> {
         if guest.is_some() {
             (p.owner, p.guest) = (Some(Who::Player), guest);
         } else if p.owner.is_none() {
-            p.owner = self.mob_by_uuid(uuid).map(Who::Mob);
+            p.owner = self.mob_by_uuid(lp, uuid).map(Who::Mob);
         }
         use sunrise_gameplay_common::game::commands_common::Target;
-        p.owner_vehicle = match self.target_by_uuid(sunrise_sim::lan::playerdata::ints_uuid(uuid)) {
-            Some(Target::Boat(id) | Target::Cart(id)) => Some(id),
-            _ => None,
-        };
+        p.owner_vehicle =
+            match self.target_by_uuid(lp, sunrise_sim::lan::playerdata::ints_uuid(uuid)) {
+                Some(Target::Boat(id) | Target::Cart(id)) => Some(id),
+                _ => None,
+            };
     }
 
     /// Capture the entity records before committing a chunk unload
@@ -2623,111 +3112,115 @@ impl crate::game::ServerGame<'_> {
     /// whose record was refused: those stay loaded with their entities.
     pub fn unloading_entity_snapshots(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         keys: &HashSet<ChunkKey>,
     ) -> (Vec<(ChunkKey, Vec<Tag>)>, HashSet<ChunkKey>) {
-        self.spawn_loaded_entities();
+        self.spawn_loaded_entities(lp);
         if keys.is_empty() {
             return (Vec::new(), HashSet::new());
         }
-        if self
-            .common
-            .entities
-            .dragon
-            .as_ref()
-            .is_some_and(|d| d.death_canceled && keys.contains(&chunk_of(d.position)))
-        {
-            let _ = self.save_entity_metadata();
+        if lp.common.lv.bodies.dragons.iter().any(|(key, d)| {
+            d.death_canceled
+                && lp
+                    .common
+                    .lv
+                    .store
+                    .base(key)
+                    .is_some_and(|base| keys.contains(&chunk_of(base.position())))
+        }) {
+            let _ = self.save_entity_metadata(lp);
         }
-        self.snapshot_entity_chunks(keys, EntitySnapshot::Save)
+        self.snapshot_entity_chunks(lp, keys, EntitySnapshot::Save)
     }
     /// Remove the entities and kept unknown records for `keys` (the chunks
     /// actually queued by `SaveDir::save_entities_later` / `save_eviction`,
     /// minus any refused or kept columns).
-    pub fn remove_unloading_entities(&mut self, keys: &HashSet<ChunkKey>) {
-        self.evict_entity_sections(keys);
+    pub fn remove_unloading_entities(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        keys: &HashSet<ChunkKey>,
+    ) {
+        self.evict_entity_sections(lp, keys);
     }
 
     #[inline(always)]
-    fn evict_entity_sections(&mut self, keys: &HashSet<ChunkKey>) {
+    fn evict_entity_sections(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        keys: &HashSet<ChunkKey>,
+    ) {
         if keys.is_empty() {
             return;
         }
         for key in keys {
-            self.common.persist.unknown.remove(key);
+            lp.common.lv.persist.unknown.remove(key);
         }
-        self.unload_removed_entities(keys);
+        self.unload_removed_entities(lp, keys);
     }
 }
 
 impl crate::game::ServerGame<'_> {
-    /// `Entity::save_nbt` for a mob: a rider is saved inside its root vehicle,
-    /// in the root's chunk; a boat's or cart's passengers inside the vehicle.
-    pub fn save_mob(&mut self, i: usize, keys: &HashSet<ChunkKey>) -> Option<(ChunkKey, Tag)> {
-        let m = &self.common.entities.mobs[i];
-        // `Entity.shouldBeSaved`: a passenger saves only under its root, even
-        // when that root is a boat or cart retained off-level and never saved.
-        let saves = m
-            .extra
-            .mount
-            .is_none_or(|vehicle| self.saved_vehicle_position(vehicle).is_none())
-            && keys.contains(&chunk_of(m.core.position))
-            && !m.removed;
-        saves.then(|| {
-            (
-                chunk_of(self.common.entities.mobs[i].core.position),
-                self.mob_tree_nbt(i),
-            )
-        })
+    /// `Entity::save_nbt` for a non-transient chunk root in `keys` (`Entity.save`), passengers inside it.
+    fn save_chunk_root(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        keys: &HashSet<ChunkKey>,
+    ) -> Option<(ChunkKey, Tag)> {
+        let base = lp.common.lv.store.base(key)?;
+        let chunk = chunk_of(base.position());
+        if resident_memory::is_transient(&lp.common.lv.store, key) {
+            return None;
+        }
+        let tag =
+            entity_io::encode_entity_with_children(self, lp, key, TopEncode::Save, Some(keys))?;
+        Some((chunk, tag))
     }
+    pub fn save_mob(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        keys: &HashSet<ChunkKey>,
+    ) -> Option<(ChunkKey, Tag)> {
+        self.save_chunk_root(lp, key, keys)
+    }
+    #[allow(dead_code)]
     pub(in crate::game::server_side) fn save_item(
         &mut self,
-        i: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
-        let at = self.common.entities.dropped[i].core.position;
-        keys.contains(&chunk_of(at)).then(|| {
-            let id = self.common.entities.dropped[i].core.id;
-            let uuid = self.uuid_for(id);
-            let mut tag = entity_nbt::item_entity_to_nbt(
-                &self.common.entities.dropped[i],
-                uuid,
-                self.common.persist.raw.get(&id),
-                self.items(),
-            );
-            self.save_portal_cooldown(id, &mut tag);
-            (chunk_of(at), tag)
-        })
+        self.save_chunk_root(lp, key, keys)
     }
+    #[allow(dead_code)]
     pub(in crate::game::server_side) fn save_orb(
         &mut self,
-        i: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
-        let o = &self.common.entities.orbs[i];
-        keys.contains(&chunk_of(o.core.position)).then(|| {
-            let raw = anon_raw(
-                &self.common.persist,
-                "minecraft:experience_orb",
-                o.core.position,
-            );
-            let uuid = saved_uuid(&self.common.persist, o.core.id);
-            // Entity.saveWithoutId: the live fire, air and portal cooldown.
-            let mut tag = with_raw_over(
-                with_raw_over(entity_nbt::orb_to_nbt(o, uuid), raw.as_ref(), ORB_LIVE),
-                self.common.persist.raw.get(&o.core.id),
-                ORB_LIVE,
-            );
-            self.save_portal_cooldown(o.core.id, &mut tag);
-            (chunk_of(o.core.position), tag)
-        })
+        self.save_chunk_root(lp, key, keys)
     }
     pub fn save_projectile(
         &mut self,
-        i: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
-        let p = &self.common.entities.projectiles[i];
-        if !keys.contains(&chunk_of(p.core.position)) || !entity_nbt::saved_with_chunk(p) {
+        self.save_chunk_root(lp, key, keys)
+    }
+    /// A projectile's own row; one that `saved_with_chunk` refuses writes none.
+    fn projectile_nbt(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        id: u32,
+        at: Vec3,
+    ) -> Option<Tag> {
+        let p = lp.common.lv.bodies.projectiles.get(key)?;
+        let base = lp.common.lv.store.base(key)?;
+        if !entity_nbt::saved_with_chunk(p) {
             return None;
         }
         // `ShulkerBullet`'s target, over the UUID bridge: a mob the level has
@@ -2735,17 +3228,19 @@ impl crate::game::ServerGame<'_> {
         let target = match &p.kind {
             sunrise_sim::projectiles::ProjectileKind::ShulkerBullet {
                 target: Some(who), ..
-            } => self.save_who_uuid(*who),
+            } => self.save_who_uuid(lp, *who),
             _ => None,
         };
-        let owner = p.owner_uuid;
-        // Throwables own their typed Item and use id-keyed memory, never a position-keyed entry.
-        let raw = if p.kind.is_throwable_item() {
-            self.common.persist.raw.get(&p.core.id).cloned()
+        let owner = p
+            .owner_ref
+            .map(|owner| sunrise_sim::store::base::u128_to_uuid(owner.uuid()));
+        let mod_arrow = p.arrow_type.is_some();
+        // Throwables and registered mod arrows keep id-keyed memory.
+        let raw = if p.kind.is_throwable_item() || mod_arrow {
+            lp.common.lv.store.raw(key).cloned()
         } else {
-            anon_raw(&self.common.persist, p.kind.id(), p.core.position)
+            anon_raw(&lp.common.lv.persist, p.entity_type(), at)
         };
-        let uuid = saved_uuid(&self.common.persist, p.core.id);
         let in_block = p
             .arrow
             .as_ref()
@@ -2753,24 +3248,26 @@ impl crate::game::ServerGame<'_> {
             .map(|s| self.common.state_to_nbt(s));
         let tag = entity_nbt::arrow_to_nbt(
             p,
-            uuid,
+            base,
             owner,
             in_block,
             raw.as_ref(),
             self.common.res.items(),
         )
         .or_else(|| {
-            entity_nbt::fireball_to_nbt(p, uuid, owner, raw.as_ref(), self.common.res.items())
+            entity_nbt::fireball_to_nbt(p, base, owner, raw.as_ref(), self.common.res.items())
         })
         .or_else(|| {
-            entity_nbt::throwable_to_nbt(p, uuid, owner, raw.as_ref(), self.common.res.items())
+            entity_nbt::throwable_to_nbt(p, base, owner, raw.as_ref(), self.common.res.items())
         })
-        .or_else(|| entity_nbt::spit_or_bullet_to_nbt(p, uuid, owner, target, raw.as_ref()))?;
+        .or_else(|| entity_nbt::spit_or_bullet_to_nbt(p, base, owner, target, raw.as_ref()))?;
         // HasBeenShot and Fire are modeled for these projectiles. The generic raw
         // overlay also serves entity types whose fields are still opaque.
         let shot = tag.get("HasBeenShot").cloned();
         let fire = tag.get("Fire").cloned();
-        let mut tag = with_raw(tag, self.common.persist.raw.get(&p.core.id));
+        let overlay = (!mod_arrow).then(|| lp.common.lv.store.raw(key)).flatten();
+        let mut tag = with_raw(tag, overlay);
+        entity_nbt::set_no_gravity_tag(&mut tag, p.no_gravity || base.synced().no_gravity());
         if let Tag::Compound(map) = &mut tag {
             if let Some(shot) = shot {
                 map.insert("HasBeenShot".into(), shot);
@@ -2779,190 +3276,79 @@ impl crate::game::ServerGame<'_> {
                 map.insert("Fire".into(), fire);
             }
         }
-        self.save_projectile_portal_cooldown(p, &mut tag);
-        Some((chunk_of(p.core.position), tag))
+        self.save_projectile_portal_cooldown(lp, id, p, &mut tag);
+        Some(tag)
     }
-    /// The UUID a save writes for a reference to `who`, as `mob_to_nbt`'s
-    /// `angry_at` does: the bridge's `who_uuid` over `EntityMemory::uuid_of`,
-    /// which answers the UUID the entity was loaded or saved with. A mob the
-    /// level has none for writes nothing.
-    pub(in crate::game) fn save_who_uuid(&self, who: Who) -> Option<[i32; 4]> {
-        entity_nbt::who_uuid(who, &mut |id| self.common.persist.uuid_of(id))
+    /// The UUID a save writes for `who` via `who_uuid` over the store; absent mobs write nothing.
+    pub(in crate::game) fn save_who_uuid(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        who: Who,
+    ) -> Option<[i32; 4]> {
+        entity_nbt::who_uuid(who, &mut |id| {
+            sunrise_gameplay_common::game::commands_common::entity_uuid_of(&lp.common.lv.store, id)
+        })
     }
-    pub fn save_falling(&mut self, i: usize, keys: &HashSet<ChunkKey>) -> Option<(ChunkKey, Tag)> {
-        let (id, pos) = (
-            self.common.entities.falling[i].core.id,
-            self.common.entities.falling[i].core.position,
-        );
-        if !keys.contains(&chunk_of(pos)) {
-            return None;
-        }
-        let uuid = if id != 0 {
-            self.uuid_for(id)
-        } else {
-            random_uuid()
-        };
-        let f = &self.common.entities.falling[i];
-        let raw = match &f.saved {
-            Some(saved) => Some(saved.1.clone()),
-            None => anon_raw(
-                &self.common.persist,
-                "minecraft:falling_block",
-                f.core.position,
-            ),
-        };
-        let tag = entity_nbt::falling_block_to_nbt(
-            self.state_to_nbt(f.state),
-            f.core.position,
-            f.core.velocity,
-            f.age,
-            f.drop_item,
-            f.damage,
-            f.fall_distance,
-            f.ground.on_ground,
-            f.rotation,
-            uuid,
-        );
-        let mut tag = with_raw(tag, raw.as_ref());
-        if let Tag::Compound(fields) = &mut tag {
-            fields.insert("PortalCooldown".into(), Tag::Int(f.portal.cooldown));
-            // Its simulated fire, not a saved copy's (`with_raw` keeps those).
-            fields.insert("Fire".into(), Tag::Short(f.fire_ticks as i16));
-        }
-        Some((chunk_of(pos), tag))
+    pub fn save_falling(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        keys: &HashSet<ChunkKey>,
+    ) -> Option<(ChunkKey, Tag)> {
+        self.save_chunk_root(lp, key, keys)
     }
+    #[allow(dead_code)]
     pub(in crate::game::server_side) fn save_rocket(
         &mut self,
-        i: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
-        let (id, at) = (
-            self.common.entities.rockets[i].core.id,
-            self.common.entities.rockets[i].core.position,
-        );
-        keys.contains(&chunk_of(at)).then(|| {
-            let uuid = self.uuid_for(id);
-            let tag = self.common.entities.rockets[i].to_nbt(
-                uuid,
-                self.common.level.player_uuid,
-                self.common.persist.raw.get(&id),
-                self.common.res.items(),
-            );
-            (chunk_of(at), tag)
-        })
+        self.save_chunk_root(lp, key, keys)
     }
+    #[allow(dead_code)]
     pub(in crate::game::server_side) fn save_trident(
         &mut self,
-        i: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
-        let (id, at) = (
-            self.common.entities.tridents[i].core.id,
-            self.common.entities.tridents[i].core.position,
-        );
-        keys.contains(&chunk_of(at)).then(|| {
-            let (uuid, reg) = (self.uuid_for(id), self.common.pack.assets.registry);
-            let tag = self.common.entities.tridents[i].to_nbt(
-                uuid,
-                reg,
-                self.common.persist.raw.get(&id),
-                self.common.res.items(),
-            );
-            (chunk_of(at), tag)
-        })
+        self.save_chunk_root(lp, key, keys)
     }
+    #[allow(dead_code)]
     pub(in crate::game::server_side) fn save_tnt(
         &mut self,
-        i: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
-        let at = self.common.entities.tnts[i].core.position;
-        keys.contains(&chunk_of(at))
-            .then(|| (chunk_of(at), self.tnt_nbt(i)))
+        self.save_chunk_root(lp, key, keys)
     }
+    #[allow(dead_code)]
     pub(in crate::game::server_side) fn save_boat(
         &mut self,
-        i: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
-        let b = &self.common.entities.boats[i];
-        let (id, at) = (b.core.id, b.core.position);
-        if !keys.contains(&chunk_of(at)) {
-            return None;
-        }
-        let uuid = self.saved_uuid_or_random(id);
-        let mut tag = b.to_nbt(
-            uuid,
-            self.common.persist.raw.get(&id),
-            self.common.res.items(),
-        );
-        self.put_passengers(&mut tag, id);
-        // AbstractBoat.addAdditionalSaveData: the lead's holder.
-        self.write_boat_leash(&mut tag, i);
-        self.save_portal_cooldown(id, &mut tag);
-        Some((chunk_of(at), tag))
+        self.save_chunk_root(lp, key, keys)
     }
-    pub fn save_cart(&mut self, i: usize, keys: &HashSet<ChunkKey>) -> Option<(ChunkKey, Tag)> {
-        let (id, at) = (
-            self.common.entities.carts[i].core.id,
-            self.common.entities.carts[i].core.position,
-        );
-        if !keys.contains(&chunk_of(at)) {
-            return None;
-        }
-        let uuid = self.saved_uuid_or_random(id);
-        let mut tag = self.common.entities.carts[i].to_nbt(
-            uuid,
-            self.common.persist.raw.get(&id),
-            self.common.res.items(),
-        );
-        self.put_passengers(&mut tag, id);
-        self.save_portal_cooldown(id, &mut tag);
-        Some((chunk_of(at), tag))
+    pub fn save_cart(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        keys: &HashSet<ChunkKey>,
+    ) -> Option<(ChunkKey, Tag)> {
+        self.save_chunk_root(lp, key, keys)
     }
+    #[allow(dead_code)]
     pub(in crate::game::server_side) fn save_armor_stand(
         &mut self,
-        i: usize,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
         keys: &HashSet<ChunkKey>,
     ) -> Option<(ChunkKey, Tag)> {
-        let a = &self.common.entities.armor_stands[i];
-        let (id, key) = (a.core.id, chunk_of(a.core.position));
-        if !keys.contains(&key) {
-            return None;
-        }
-        let uuid = self.saved_uuid_or_random(id);
-        let mut tag = entity_nbt::armor_stand_to_nbt(
-            a,
-            uuid,
-            self.common.persist.raw.get(&id),
-            self.common.res.items(),
-        );
-        self.put_passengers(&mut tag, id);
-        self.save_portal_cooldown(id, &mut tag);
-        Some((key, tag))
-    }
-    /// The UUID kept for `id`, or a new one that is not remembered (what a
-    /// saved vehicle or stand gets when it never had one).
-    fn saved_uuid_or_random(&self, id: u32) -> [i32; 4] {
-        self.common
-            .persist
-            .uuids
-            .get(&id)
-            .copied()
-            .unwrap_or_else(random_uuid)
-    }
-}
-
-/// The mob layer's [`sunrise_client::mobs::WhoLookup`]: a warden's anger keeps
-/// the suspects that left by UUID, and resolves the ones that are back through
-/// the same map a save writes them from (`mob_to_nbt`'s `uuid_of`).
-impl sunrise_sim::mobs::WhoLookup for ServerGame<'_> {
-    fn who_by_uuid(&self, uuid: [i32; 4]) -> Option<Who> {
-        crate::game::ServerGame::who_by_uuid(self, uuid)
-    }
-
-    fn mob_uuid(&self, id: u32) -> Option<[i32; 4]> {
-        self.common.persist.uuids.get(&id).copied()
+        self.save_chunk_root(lp, key, keys)
     }
 }
 
@@ -2976,11 +3362,6 @@ fn anon_raw(persist: &EntityMemory, kind: &str, at: Vec3) -> Option<Tag> {
         .get(&anon_key(kind, at))
         .map(|(_, raw)| raw.clone())
 }
-/// The UUID entity `id` was loaded with or given, else a new one for this save.
-fn saved_uuid(persist: &EntityMemory, id: u32) -> [i32; 4] {
-    persist.uuids.get(&id).copied().unwrap_or_else(random_uuid)
-}
-
 /// Only a mob is finalized; another entity drops the request.
 fn strip_finalize(tag: &mut Tag) {
     if let Tag::Compound(c) = tag {
@@ -3073,48 +3454,138 @@ mod departure_order_tests {
     use crate::game::{
         native_entity_refs::tests::with_resident_game, natural_spawning::NaturalAdmission,
     };
+    use sunrise_sim::mobs::Mob;
+
+    fn spawn_pig(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> EntityKey {
+        let mob_type = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+        let kind = sunrise_sim::lan::track::settings::kind_by_name("minecraft:pig").unwrap();
+        let base = EntityBase::new(
+            mod_api::EntityId::new(id).unwrap(),
+            kind,
+            [0, 0, 0, 1],
+            Vec3::ZERO,
+            DEFAULT_MAX_AIR,
+        );
+        entity_io::admit_loaded_body(
+            game,
+            lp,
+            base,
+            ColdBase::new(),
+            box_at(Vec3::ZERO, 0.9, 0.9),
+            FamilyBody::for_kind(kind),
+            &[],
+            true,
+            |bodies, key| {
+                bodies.mobs.insert(key, Mob::new(mob_type, 0.0));
+            },
+        )
+        .unwrap()
+    }
 
     #[test]
     #[ignore = "daily"]
     fn reconstruction_captures_natural_candidate_before_detaching_saved_tags() {
         with_resident_game(|game| {
-            let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-            let id = game.take_entity_id();
-            game.common
-                .entities
-                .mobs
-                .push(Mob::new(id, kind, Vec3::ZERO, 0.0));
-            game.server.natural_admission = Some(NaturalAdmission::Placed {
-                level: game.common.dim,
-                id,
-                join: game.common.entities.mobs[0].core.join,
+            game.with_turn(|game, lp| {
+                let id = game.take_entity_id();
+                let key = spawn_pig(game, lp, id);
+                game.server.natural_admission = Some(NaturalAdmission::Placed {
+                    level: lp.common.lv.dim(),
+                    id: mod_api::EntityId::new(id).unwrap(),
+                    key,
+                });
+                assert!(game.set_entity_tags(
+                    lp,
+                    sunrise_gameplay_common::game::commands_common::Target::Mob(id),
+                    &["travelling".to_owned()],
+                ));
+                game.with_server_edit(lp, |edit, _| {
+                    edit.replace_raw(
+                        key,
+                        Some(Tag::compound([(
+                            "Tags",
+                            Tag::List(vec![Tag::String("travelling".into())]),
+                        )])),
+                    );
+                    resident_memory::set_transient(edit, key, true);
+                });
+                assert!(lp.common.lv.store.raw(key).is_some());
+                assert!(resident_memory::is_transient(&lp.common.lv.store, key));
+
+                game.extract_vehicle_rows_for_reconstruction(lp, vec![id]);
+
+                let Some(NaturalAdmission::Detached(candidate)) = &game.server.natural_admission
+                else {
+                    panic!("natural candidate should survive as a detached owner");
+                };
+                assert_eq!(candidate.mob().extra.spawn_tags, ["travelling"]);
+                assert!(lp.common.lv.bodies.mobs.iter().next().is_none());
+                assert!(lp.common.lv.store.raw(key).is_none());
+                assert!(!resident_memory::is_transient(&lp.common.lv.store, key));
+
+                game.server.natural_admission = None;
+                let key = spawn_pig(game, lp, id);
+                game.with_server_edit(lp, |edit, _| {
+                    resident_memory::set_transient(edit, key, true);
+                });
+                assert!(resident_memory::is_transient(&lp.common.lv.store, key));
+                game.remove_vehicle_tree(lp, id);
+                assert!(!resident_memory::is_transient(&lp.common.lv.store, key));
+                assert!(!resident_memory::is_transient_id(&lp.common.lv.store, id));
             });
-            game.common.persist.raw.insert(
-                id,
-                Tag::compound([("Tags", Tag::List(vec![Tag::String("travelling".into())]))]),
-            );
-            game.common.persist.transient.insert(id);
-            game.common.persist.uuids.insert(id, [0, 0, 0, 1]);
-
-            game.extract_vehicle_rows_for_reconstruction(vec![id]);
-
-            let Some(NaturalAdmission::Detached(candidate)) = &game.server.natural_admission else {
-                panic!("natural candidate should survive as a detached owner");
-            };
-            assert_eq!(candidate.extra.spawn_tags, ["travelling"]);
-            assert!(game.common.entities.mobs.is_empty());
-            assert!(!game.common.persist.raw.contains_key(&id));
-            assert!(!game.common.persist.uuids.contains_key(&id));
-            assert!(game.common.persist.transient.contains(&id));
-
-            game.server.natural_admission = None;
-            let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-            game.common
-                .entities
-                .mobs
-                .push(Mob::new(id, kind, Vec3::ZERO, 0.0));
-            game.remove_vehicle_tree(id);
-            assert!(!game.common.persist.transient.contains(&id));
         });
+    }
+}
+
+#[cfg(test)]
+mod raw_image_tests {
+    use super::*;
+    use sunrise_core::nbt::{Compound, JavaString};
+
+    fn with_lone_surrogate_key(entries: &[(&str, Tag)]) -> (Tag, JavaString) {
+        let key = JavaString(vec![u16::from(b'k'), 0xD800]);
+        let mut map = Compound::new();
+        for (name, value) in entries {
+            map.insert((*name).into(), value.clone());
+        }
+        map.insert(key.clone(), Tag::Int(42));
+        (Tag::Compound(map), key)
+    }
+
+    fn surrogate_entry<'a>(tag: &'a Tag, key: &JavaString) -> Option<&'a Tag> {
+        match tag {
+            Tag::Compound(map) => map.get(key),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_arrow_whose_sole_extra_key_is_a_lone_surrogate_keeps_it_on_save() {
+        let (loaded, key) = with_lone_surrogate_key(&[
+            ("id", Tag::String("minecraft:arrow".into())),
+            ("life", Tag::Short(3)),
+        ]);
+        let raw = remembered_tags_raw(&loaded, entity_nbt::PROJECTILE_OWNS)
+            .expect("an unknown key keeps the raw image");
+        let saved = with_raw(Tag::compound([("life", Tag::Short(4))]), Some(&raw));
+        assert_eq!(surrogate_entry(&saved, &key), Some(&Tag::Int(42)));
+        assert_eq!(saved.get("life"), Some(&Tag::Short(4)));
+    }
+
+    #[test]
+    fn an_orb_whose_sole_extra_key_is_a_lone_surrogate_keeps_it_on_save() {
+        let (loaded, key) = with_lone_surrogate_key(&[("Value", Tag::Short(7))]);
+        let raw = remembered_tags_raw(&loaded, entity_nbt::ExperienceOrbCodec::OWNS)
+            .expect("an unknown key keeps the raw image");
+        let saved = with_raw_over(
+            Tag::compound([("Value", Tag::Short(7))]),
+            Some(&raw),
+            ORB_LIVE,
+        );
+        assert_eq!(surrogate_entry(&saved, &key), Some(&Tag::Int(42)));
     }
 }

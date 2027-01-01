@@ -28,6 +28,7 @@ pub fn resource_files(root: &Path, kind: &str) -> io::Result<BTreeMap<String, Ve
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
+        // ORDER-FREE: Vec entries, inserted into a keyed map
         for file in &folder.files {
             if crate::json_folder::valid_resource_path(&ns, &file.name) {
                 files.insert(format!("{ns}:{}", file.name), file.bytes()?.to_vec());
@@ -45,7 +46,7 @@ pub fn resource_tags<T: Clone + Ord>(
     overlay: &PackOverlay<'_>,
     lookup: impl FnMut(&str, bool) -> Option<T>,
 ) -> io::Result<BTreeMap<String, Vec<T>>> {
-    let mut files: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut files: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new(); // LOOKUP
     for (id, json) in crate::tag_layers::convention::json_entries("damage_type") {
         files
             .entry(id.clone())
@@ -55,7 +56,7 @@ pub fn resource_tags<T: Clone + Ord>(
     let exported = root.join("damage-tags.json");
     if exported.exists() {
         let value: Value = serde_json::from_slice(&fs::read(exported)?)?;
-        for (id, json) in value
+        for (id, json) in value // ORDER-FREE: keys unique, files sorted below
             .as_object()
             .ok_or_else(|| invalid("expected damage tags"))?
         {
@@ -76,12 +77,13 @@ pub fn resource_tags<T: Clone + Ord>(
     }
     // ResourceManager lists stacks in Identifier file order (path first,
     // namespace second). Insertion order matters when tag cycles are pruned.
-    let mut files: Vec<_> = files.into_iter().collect();
+    let mut files: Vec<_> = files.into_iter().collect(); // ORDER-FREE: collect then sort
     files.sort_by_cached_key(|(id, _)| {
         let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
         (format!("{path}.json"), ns.to_owned())
     });
     let mut tags = TagDefinitions::default();
+    // ORDER-FREE: sorted above
     for (id, versions) in files {
         for bytes in versions {
             let result = std::str::from_utf8(&bytes)
@@ -134,7 +136,7 @@ impl Definition {
 
     /// DamageType.DIRECT_CODEC: three required fields, two optional enums.
     pub fn from_json(name: &str, bytes: &[u8]) -> io::Result<Self> {
-        let value: BTreeMap<String, &serde_json::value::RawValue> = serde_json::from_slice(bytes)?;
+        let value: BTreeMap<String, &serde_json::value::RawValue> = serde_json::from_slice(bytes)?; // LOOKUP
         let text = |key: &str, default: Option<&str>| -> io::Result<String> {
             match value.get(key).filter(|v| v.get() != "null") {
                 Some(v) => serde_json::from_str(v.get()).map_err(|e| invalid(e.to_string())),
@@ -219,7 +221,7 @@ impl Catalog {
         let mut catalog = self.clone();
         for (id, bytes) in files {
             // Preserve number literals for the typed decoder, as Gson does.
-            let fields: BTreeMap<String, &serde_json::value::RawValue> =
+            let fields: BTreeMap<String, &serde_json::value::RawValue> = // LOOKUP
                 serde_json::from_slice(&bytes)?;
             let mut conditions = serde_json::Map::new();
             for key in [NEOFORGE_KEY, FABRIC_KEY] {

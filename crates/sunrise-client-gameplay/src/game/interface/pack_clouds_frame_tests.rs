@@ -66,14 +66,17 @@ const CLOUDS: [(&str, &str); 2] = [
 ];
 
 /// The frame's pixels, RGBA, and its width.
-fn drawn_frame(game: &mut crate::game::ClientGame<'_>) -> (Vec<u8>, usize) {
+fn drawn_frame(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+) -> (Vec<u8>, usize) {
     game.client.renderer.0.as_mut().unwrap().screenshot = Some(ScreenshotRequest {
         path: "unused.png".into(),
         size: None,
         scaled: false,
         background: false,
     });
-    game.render_with(|renderer, frame| renderer.render(frame, None))
+    game.render_with(lp, |renderer, frame| renderer.render(frame, None))
         .unwrap();
     let result = game
         .client
@@ -117,13 +120,14 @@ fn a_packs_clouds_draw_with_and_without_improved_transparency() {
     }
     let improved = std::env::var(CASE).unwrap() == "improved_transparency";
     with_client_game(|game| {
+        game.with_here(|game, lp| {
         game.client.gui =
             crate::game::UiResources::load(&pack(&[]), std::path::Path::new("")).unwrap();
         assert!(
             game.client.gui.atlas.clouds_shader.is_none(),
             "no core/clouds"
         );
-        let _event_loop = frame_scene(game);
+        let _event_loop = frame_scene(game, lp);
         let renderer = game.client.renderer.0.as_mut().unwrap();
         renderer.improved_transparency = improved;
         if improved
@@ -142,13 +146,13 @@ fn a_packs_clouds_draw_with_and_without_improved_transparency() {
         game.client.screen_fx.vignette_brightness = 0.0;
         // Straight up at the layer, with the field of view a tick would have settled
         // (`Camera.tick` eases the modifier from 0; this scene runs no tick).
-        game.pitch = -90.0;
+        lp.common.pl.pitch = -90.0;
         game.client.view.fov_modifier = 1.0;
         game.client.view.old_fov_modifier = 1.0;
         game.client.settings.clouds = "true".into();
-        let before = drawn_frame(game);
+        let before = drawn_frame(game, lp);
         game.client.settings.clouds = "false".into();
-        let off = drawn_frame(game);
+        let off = drawn_frame(game, lp);
         // This pixel is under the north-west cell's bottom face. Compare it with the same
         // scene with clouds off: the fogged blend's byte from another adapter is not a reference.
         assert_ne!(
@@ -208,10 +212,10 @@ fn a_packs_clouds_draw_with_and_without_improved_transparency() {
         // `renderClouds`: true is fancy.
         for style in ["true", "fast"] {
             game.client.settings.clouds = style.into();
-            assert_eq!(samples(&drawn_frame(game)), [expected; 3], "{style}");
+            assert_eq!(samples(&drawn_frame(game, lp)), [expected; 3], "{style}");
         }
         game.client.settings.clouds = "false".into();
-        assert!(drawn_frame(game).0 == off.0, "no clouds drawn while off");
+        assert!(drawn_frame(game, lp).0 == off.0, "no clouds drawn while off");
 
         game.client
             .renderer
@@ -222,8 +226,9 @@ fn a_packs_clouds_draw_with_and_without_improved_transparency() {
             .unwrap();
         game.client.settings.clouds = "true".into();
         assert!(
-            drawn_frame(game).0 == before.0,
+            drawn_frame(game, lp).0 == before.0,
             "the native clouds again, to the byte"
         );
+    })
     });
 }

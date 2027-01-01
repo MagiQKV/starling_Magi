@@ -234,8 +234,8 @@ def main():
         print(f'Recorded {count} tooltip_style wire cases for {lock["minecraft"]["version"]}: {witness}')
         return
     witness, _ = write_tooltip_style_witness(lock, jars, oracle, fixtures, vanilla_rows)
-    run(['cargo', 'build', '--release', '-p', 'sunrise-protocol', '--example', 'item_wire_probe'], 'compile-rust')
-    binary = lab.cargo_target() / 'release/examples' / ('item_wire_probe.exe' if os.name == 'nt' else 'item_wire_probe')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-protocol', '--example', 'item_wire_probe'], 'compile-rust')
+    binary = lab.cargo_target() / 'fast/examples' / ('item_wire_probe.exe' if os.name == 'nt' else 'item_wire_probe')
     run([binary, vanilla_path, rust_path], 'rust')
     failures, stacks, covered = compare(vanilla_rows, read(rust_path))
     for failure in failures[:40]:

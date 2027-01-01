@@ -17,82 +17,96 @@ use sunrise_gameplay_common::game::remote::{C, Chunk, play};
 #[ignore = "daily"]
 fn a_predicted_break_leaves_the_unsupported_plants_around_it() {
     with_client_game(|game| {
-        let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-        game.connect_local(client, "UnsupportedPlantBreak").unwrap();
-        let spawn = play::SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            seed: 0,
-            game_type: 0,
-            previous_game_type: None,
-            debug: false,
-            flat: true,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        };
-        game.enter_remote_dimension(
-            &spawn,
-            RemoteDimensionEntry::Login,
-            sunrise_client::level_loading::Reason::Other,
-        );
-        game.client.remote.as_mut().unwrap().logged_in = true;
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        let registry = &game.pack.assets.registry;
-        let named = |name: &str| registry.default_state(name).unwrap();
-        let tall = named("minecraft:tall_grass");
-        let lower = with_property(registry, tall, "half", "lower").unwrap();
-        let (grass, wool, clay) = (
-            named("minecraft:grass_block"),
-            named("minecraft:green_wool"),
-            named("minecraft:clay"),
-        );
-        let (short, orchid) = (
-            named("minecraft:short_grass"),
-            named("minecraft:blue_orchid"),
-        );
-        let target = [5, 64, 5];
-        let put = [
-            ([5, 63, 5], grass),
-            (target, short),
-            ([5, 65, 5], lower),
-            ([6, 63, 5], wool),
-            ([6, 64, 5], short),
-            ([7, 63, 5], wool),
-            ([7, 64, 5], lower),
-            ([5, 63, 6], clay),
-            ([5, 64, 6], orchid),
-        ];
-        for &([x, y, z], state) in &put {
-            game.world.set(x, y, z, state).unwrap();
-        }
-        let changed = |game: &sunrise_client_gameplay::game::ClientGame<'_>| -> Vec<[i32; 3]> {
-            (put.iter())
-                .filter(|&&([x, y, z], state)| game.world.block(x, y, z) != state)
-                .map(|&(pos, _)| pos)
-                .collect()
-        };
+        game.with_here(|game, lp| {
+            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+            game.connect_local(lp, client, "UnsupportedPlantBreak")
+                .unwrap();
+            let spawn = play::SpawnInfo {
+                dimension_type: 0,
+                dimension: "minecraft:overworld".into(),
+                seed: 0,
+                game_type: 0,
+                previous_game_type: None,
+                debug: false,
+                flat: true,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 63,
+            };
+            game.enter_remote_dimension(
+                lp,
+                &spawn,
+                RemoteDimensionEntry::Login,
+                sunrise_client::level_loading::Reason::Other,
+            );
+            game.client.remote.as_mut().unwrap().logged_in = true;
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let registry = &game.pack.assets.registry;
+            let named = |name: &str| registry.default_state(name).unwrap();
+            let tall = named("minecraft:tall_grass");
+            let lower = with_property(registry, tall, "half", "lower").unwrap();
+            let (grass, wool, clay) = (
+                named("minecraft:grass_block"),
+                named("minecraft:green_wool"),
+                named("minecraft:clay"),
+            );
+            let (short, orchid) = (
+                named("minecraft:short_grass"),
+                named("minecraft:blue_orchid"),
+            );
+            let target = [5, 64, 5];
+            let put = [
+                ([5, 63, 5], grass),
+                (target, short),
+                ([5, 65, 5], lower),
+                ([6, 63, 5], wool),
+                ([6, 64, 5], short),
+                ([7, 63, 5], wool),
+                ([7, 64, 5], lower),
+                ([5, 63, 6], clay),
+                ([5, 64, 6], orchid),
+            ];
+            for &([x, y, z], state) in &put {
+                lp.common.lv.world.set(x, y, z, state).unwrap();
+            }
+            let changed = |_game: &sunrise_client_gameplay::game::ClientGame<'_>,
+                           lp: &sunrise_client_gameplay::game::ClientTurn|
+             -> Vec<[i32; 3]> {
+                (put.iter())
+                    .filter(|&&([x, y, z], state)| lp.common.lv.world.block(x, y, z) != state)
+                    .map(|&(pos, _)| pos)
+                    .collect()
+            };
 
-        game.predict_break(target, short, 7);
-        assert_eq!(
-            changed(game),
-            [target],
-            "the prediction takes the broken plant only"
-        );
+            game.predict_break(lp, target, short, 7);
+            assert_eq!(
+                changed(game, lp),
+                [target],
+                "the prediction takes the broken plant only"
+            );
 
-        game.handle_packet(C::BlockUpdate(play::BlockUpdate {
-            pos: target,
-            state: short.0 as i32,
-        }))
-        .unwrap();
-        game.handle_packet(C::BlockChangedAck(play::BlockChangedAck { sequence: 7 }))
+            game.handle_packet(
+                lp,
+                C::BlockUpdate(play::BlockUpdate {
+                    pos: target,
+                    state: short.0 as i32,
+                }),
+            )
             .unwrap();
-        assert_eq!(
-            changed(game),
-            Vec::<[i32; 3]>::new(),
-            "the refused break leaves the world as it was"
-        );
+            game.handle_packet(
+                lp,
+                C::BlockChangedAck(play::BlockChangedAck { sequence: 7 }),
+            )
+            .unwrap();
+            assert_eq!(
+                changed(game, lp),
+                Vec::<[i32; 3]>::new(),
+                "the refused break leaves the world as it was"
+            );
+        });
     });
 }

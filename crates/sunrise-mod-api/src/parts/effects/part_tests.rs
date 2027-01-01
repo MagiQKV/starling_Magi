@@ -360,7 +360,11 @@ fn effect_owner_runs_first_even_when_the_dependent_dispatches_first() {
                                 dimension: "minecraft:overworld",
                                 entity: Some(7),
                                 amplifier,
-                                holder: LivingRef::new(EntityRef::new(WorldEpoch::new(1), 7)),
+                                holder: LivingRef::new(EntityRef::new(
+                                    WorldEpoch::new(1),
+                                    EntityId::new(7).unwrap(),
+                                    Incarnation::ENTITY,
+                                )),
                                 health: 10.0,
                                 max_health: 20.0,
                                 food: None,
@@ -451,7 +455,11 @@ fn on_effect_added_part_runs_owner_first_and_only_after_validation() {
         ModEntry::new("owner", Box::new(AddedRecorder::<true>(seen.clone()))),
     ]
     .into();
-    let living = LivingRef::new(EntityRef::new(WorldEpoch::new(1), 7));
+    let living = LivingRef::new(EntityRef::new(
+        WorldEpoch::new(1),
+        EntityId::new(7).unwrap(),
+        Incarnation::ENTITY,
+    ));
     crate::load_state::with_test_package_inventory(
         vec![
             package("owner", None),

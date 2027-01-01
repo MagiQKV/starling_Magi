@@ -615,3 +615,102 @@ fn a_held_picture_keeps_its_texture_between_frames_until_released() {
     assert!(gpu.hud.pictures.is_empty());
     assert!(weak.upgrade().is_none());
 }
+
+/// A translucent annotation crossing an opaque face blends in front without erasing the opaque pixels behind it.
+#[test]
+#[ignore = "daily"]
+fn translucent_annotation_crossing_opaque_face_preserves_opaque_pixels() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let gpu = Gpu::new().expect("translucent annotation GPU test requires the GPU fixture");
+    let white = [[0.25, 0.5]; 4];
+    let mut batch = HudBatch::new(
+        [4, 2],
+        crate::hud::GuiScale {
+            requested: 1,
+            unicode: false,
+        },
+    );
+    // Opaque red face at constant depth z = 0.0 covering the entire 4x2 target.
+    batch.quad_3d(
+        [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ],
+        white,
+        rgba(255, 0, 0, 255),
+    );
+    let translucent = batch.vertices.len();
+    // Translucent 40% green line slanted from z = +2.0 (left) to z = -6.0 (right): mean z = -2.0 is behind the opaque face, yet pixel 0 sits in front at z = +1.0.
+    batch.quad_3d(
+        [
+            [0.0, 0.0, 2.0],
+            [4.0, 0.0, -6.0],
+            [4.0, 2.0, -6.0],
+            [0.0, 2.0, 2.0],
+        ],
+        white,
+        rgba(0, 255, 0, 102),
+    );
+    batch.depth_scene_since(0, translucent);
+    batch.clip_since(0, 0.0, 0.0, 4.0, 2.0);
+    // Pixel 0 blends 40% green over opaque red (153, 102, 0, 255); pixels 1..4 stay pure opaque red behind the face.
+    let expected = [
+        [153, 102, 0, 255],
+        [255, 0, 0, 255],
+        [255, 0, 0, 255],
+        [255, 0, 0, 255],
+    ]
+    .repeat(2);
+    for coverage in [false, true] {
+        let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, coverage);
+        let drawn: Vec<[u8; 4]> = pixels.as_chunks::<4>().0.to_vec();
+        assert_eq!(drawn, expected, "coverage={coverage}");
+    }
+}
+
+/// Depth-tested and always-on-top scene annotations produce identical clipped pixels on a fractional rect.
+#[test]
+#[ignore = "daily"]
+fn scene_depth_and_overlay_annotations_share_fractional_scissor_edges() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let gpu = Gpu::new().expect("scene fractional scissor GPU test requires the GPU fixture");
+    let white = [[0.25, 0.5]; 4];
+    let rect = [0.6, 0.0, 3.4, 2.0];
+    let make = |always_on_top: bool| {
+        let mut batch = HudBatch::new(
+            [4, 2],
+            crate::hud::GuiScale {
+                requested: 1,
+                unicode: false,
+            },
+        );
+        batch.quad_3d(
+            [
+                [0.0, 0.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [4.0, 2.0, 0.0],
+                [0.0, 2.0, 0.0],
+            ],
+            white,
+            rgba(255, 0, 0, 255),
+        );
+        if !always_on_top {
+            batch.depth_scene_since(0, batch.vertices.len());
+        }
+        batch.clip_since(0, rect[0], rect[1], rect[2], rect[3]);
+        gpu.draw(&batch, 0.0, 0.0, false).0
+    };
+    let depth_pixels: Vec<[u8; 4]> = make(false).as_chunks::<4>().0.to_vec();
+    let overlay_pixels: Vec<[u8; 4]> = make(true).as_chunks::<4>().0.to_vec();
+    let expected = [
+        [0, 0, 0, 0],
+        [255, 0, 0, 255],
+        [255, 0, 0, 255],
+        [0, 0, 0, 0],
+    ]
+    .repeat(2);
+    assert_eq!(depth_pixels, expected);
+    assert_eq!(overlay_pixels, depth_pixels);
+}

@@ -51,18 +51,19 @@ fn creative_catalog_builds_lazily_and_edits_before_filtering_on_both_sides() {
         ModEntry::new("later_edit", Box::new(Observe)),
     ]
     .into();
-    fn check<'g, G>(
-        game: &mut G,
+    fn check<A>(
+        game: &mut A,
         side: LogicalSide,
         seen: &Arc<Mutex<Seen>>,
-        set_features: impl Fn(&mut G, [String; 2]),
-        mut before_build: impl FnMut(&mut G),
-        mut after_build: impl FnMut(&mut G),
+        set_features: impl Fn(&mut A, [String; 2]),
+        build: impl Fn(&mut A, CreativeTabPermissions),
+        mut before_build: impl FnMut(&mut A),
+        mut after_build: impl FnMut(&mut A),
     ) -> Arc<CreativeModeTabs>
     where
-        G: sunrise_gameplay_common::game::SideGame<'g> + mod_api::Host + ItemsHost,
+        A: mod_api::Host + ItemsHost,
     {
-        let flags = |game: &mut G, ids: [&str; 2]| {
+        let flags = |game: &mut A, ids: [&str; 2]| {
             set_features(game, ids.map(str::to_owned));
         };
         flags(game, ["test:alpha", "test:beta"]);
@@ -74,7 +75,7 @@ fn creative_catalog_builds_lazily_and_edits_before_filtering_on_both_sides() {
             assert_eq!(reader.built_creative_tabs(), Ok(None));
             assert!(seen.lock().unwrap().events.is_empty());
         }
-        sunrise_gameplay_common::game::native_hooks::build_creative_mode_tab_contents::GameHooks::build_creative(game, CreativeTabPermissions::Normal).unwrap();
+        build(game, CreativeTabPermissions::Normal);
         let built_events = seen.lock().unwrap().events.len();
         let reader: &dyn mod_api::Host = game;
         let normal = reader.built_creative_tabs().unwrap().unwrap();
@@ -166,10 +167,11 @@ fn creative_catalog_builds_lazily_and_edits_before_filtering_on_both_sides() {
         assert_eq!(book_level(&normal), 2);
         normal
     }
-    fn check_replacement<'g, G>(game: &mut G, old: &CreativeModeTabs, seen: &Arc<Mutex<Seen>>)
-    where
-        G: sunrise_gameplay_common::game::SideGame<'g> + ItemsHost,
-    {
+    fn check_replacement<A: ItemsHost>(
+        game: &mut A,
+        old: &CreativeModeTabs,
+        seen: &Arc<Mutex<Seen>>,
+    ) {
         // Registry installation must not dispatch; the next demand uses the changed definition.
         assert!(seen.lock().unwrap().events.is_empty());
         let fresh = ItemsHost::creative_tabs(game, CreativeTabPermissions::Normal).unwrap();
@@ -182,93 +184,117 @@ fn creative_catalog_builds_lazily_and_edits_before_filtering_on_both_sides() {
         mod_platform::testing::with_mods(setups, || {
             let mut dedicated = None;
             with_game_role(fixture_root(), ExecutionRole::DedicatedServer, |game| {
-                install_dedicated_holders(game, 2);
-                let creative = Creative::from_json(&catalog).unwrap();
-                game.test_set_creative_catalog(creative.catalog().clone());
-                assert!(game.creative_contents.published.is_none());
-                dedicated = Some(check(
-                    game,
-                    LogicalSide::Server,
-                    &seen,
-                    |game, flags| game.level.enabled_features = flags.into(),
-                    |game| {
-                        assert_eq!(
-                            creative.stock_order(&game.stock_creative_lists()).of(
-                                "minecraft:stick",
-                                sunrise_items::items::ItemStack::new("minecraft:stick", 1)
-                                    .merge_kind()
-                            ),
-                            Some(0)
-                        );
-                    },
-                    |game| {
-                        assert_eq!(
-                            creative.stock_order(&game.stock_creative_lists()).of(
-                                "minecraft:torch",
-                                sunrise_items::items::ItemStack::new("minecraft:torch", 1)
-                                    .merge_kind()
-                            ),
-                            Some(0)
-                        );
-                    },
-                ));
+                game.with_turn(|game, lp| {
+                    install_dedicated_holders(game, lp, 2);
+                    let creative = Creative::from_json(&catalog).unwrap();
+                    game.test_set_creative_catalog(creative.catalog().clone());
+                    assert!(game.creative_contents.published.is_none());
+                    dedicated = Some(check(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        LogicalSide::Server,
+                        &seen,
+                        |at, flags| at.g.level.enabled_features = flags.into(),
+                        |at, permissions| {
+                            sunrise_gameplay_common::game::native_hooks::build_creative_mode_tab_contents::GameHooks::build_creative(&mut *at.g, &mut *at.lp, permissions).unwrap();
+                        },
+                        |at| {
+                            assert_eq!(
+                                creative.stock_order(&at.g.stock_creative_lists()).of(
+                                    "minecraft:stick",
+                                    sunrise_items::items::ItemStack::new("minecraft:stick", 1)
+                                        .merge_kind()
+                                ),
+                                Some(0)
+                            );
+                        },
+                        |at| {
+                            assert_eq!(
+                                creative.stock_order(&at.g.stock_creative_lists()).of(
+                                    "minecraft:torch",
+                                    sunrise_items::items::ItemStack::new("minecraft:torch", 1)
+                                        .merge_kind()
+                                ),
+                                Some(0)
+                            );
+                        },
+                    ));
+                });
             });
             with_game_role(fixture_root(), ExecutionRole::DedicatedServer, |game| {
-                install_dedicated_holders(game, 4);
-                game.test_set_creative_catalog(
-                    Creative::from_json(&catalog).unwrap().catalog().clone(),
-                );
-                check_replacement(game, dedicated.as_deref().unwrap(), &seen);
+                game.with_turn(|game, lp| {
+                    install_dedicated_holders(game, lp, 4);
+                    game.test_set_creative_catalog(
+                        Creative::from_json(&catalog).unwrap().catalog().clone(),
+                    );
+                    check_replacement(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        dedicated.as_deref().unwrap(),
+                        &seen,
+                    );
+                });
             });
             with_client_game(|game| {
-                let _server = logged_client(game);
-                game.native_lifecycle.begin_open(None);
-                replace_client_definition(game, 2);
-                game.client.creative_screen.0 = Creative::from_json(&catalog).unwrap();
-                assert!(!game.client.creative_screen.0.has_contents());
-                let old = check(
-                    game,
-                    LogicalSide::Client,
-                    &seen,
-                    |game, flags| {
-                        if let Some(remote) = &mut game.client.remote {
-                            remote.features = flags.into();
-                        } else {
-                            game.level.enabled_features = flags.into();
-                        }
-                    },
-                    |game| {
-                        assert_eq!(
-                            game.stock_sort_order().of(
-                                "minecraft:stick",
-                                sunrise_items::items::ItemStack::new("minecraft:stick", 1)
-                                    .merge_kind()
-                            ),
-                            Some(0)
-                        );
-                    },
-                    |game| {
-                        assert_eq!(
-                            game.stock_sort_order().of(
-                                "minecraft:torch",
-                                sunrise_items::items::ItemStack::new("minecraft:torch", 1)
-                                    .merge_kind()
-                            ),
-                            Some(0)
-                        );
-                    },
-                );
-                replace_client_definition(game, 4);
-                check_replacement(game, &old, &seen);
-                game.native_lifecycle.begin_close();
-                game.native_lifecycle_world_closed();
-                assert!(game.native_lifecycle.epoch().is_none());
-                assert!(game.creative_contents.published.is_some());
-                let host: &dyn mod_api::Host = game;
-                assert_eq!(
-                    host.built_creative_tabs(),
-                    Err(CreativeTabReadError::Unavailable)
-                );
+                game.with_here(|game, lp| {
+                    let _server = logged_client(game, lp);
+                    game.native_lifecycle.begin_open(None);
+                    replace_client_definition(game, lp, 2);
+                    game.client.creative_screen.0 = Creative::from_json(&catalog).unwrap();
+                    assert!(!game.client.creative_screen.0.has_contents());
+                    let old = check(
+                        &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                        LogicalSide::Client,
+                        &seen,
+                        |at, flags| {
+                            if let Some(remote) = &mut at.g.client.remote {
+                                remote.features = flags.into();
+                            } else {
+                                at.g.level.enabled_features = flags.into();
+                            }
+                        },
+                        |at, permissions| {
+                            sunrise_gameplay_common::game::native_hooks::build_creative_mode_tab_contents::GameHooks::build_creative(&mut *at.g, &mut *at.lp, permissions).unwrap();
+                        },
+                        |at| {
+                            assert_eq!(
+                                at.g.stock_sort_order().of(
+                                    "minecraft:stick",
+                                    sunrise_items::items::ItemStack::new("minecraft:stick", 1)
+                                        .merge_kind()
+                                ),
+                                Some(0)
+                            );
+                        },
+                        |at| {
+                            assert_eq!(
+                                at.g.stock_sort_order().of(
+                                    "minecraft:torch",
+                                    sunrise_items::items::ItemStack::new("minecraft:torch", 1)
+                                        .merge_kind()
+                                ),
+                                Some(0)
+                            );
+                        },
+                    );
+                    replace_client_definition(game, lp, 4);
+                    check_replacement(
+                        &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                        &old,
+                        &seen,
+                    );
+                    game.native_lifecycle.begin_close();
+                    game.native_lifecycle_world_closed(lp);
+                    assert!(game.native_lifecycle.epoch().is_none());
+                    assert!(game.creative_contents.published.is_some());
+                    let host: &dyn mod_api::Host =
+                        &sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp,
+                        };
+                    assert_eq!(
+                        host.built_creative_tabs(),
+                        Err(CreativeTabReadError::Unavailable)
+                    );
+                });
             });
         })
     };

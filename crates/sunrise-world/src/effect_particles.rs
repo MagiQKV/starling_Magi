@@ -34,7 +34,7 @@ enum Factory {
     Constant(Particle),
 }
 pub struct Catalog {
-    effects: BTreeMap<String, Factory>,
+    effects: BTreeMap<String, Factory>, // LOOKUP
 }
 impl Catalog {
     /// The native exporter verifies inherited factories, captured arguments,
@@ -45,9 +45,9 @@ impl Catalog {
         {
             return Err(invalid("effect particle catalog version mismatch"));
         }
-        let mut effects = BTreeMap::new();
-        let mut simple = BTreeMap::<String, Particle>::new();
-        for item in value["effects"]
+        let mut effects = BTreeMap::new(); // LOOKUP
+        let mut simple = BTreeMap::<String, Particle>::new(); // LOOKUP
+        for item in value["effects"] // ORDER-FREE: JSON array, not the map
             .as_array()
             .ok_or_else(|| invalid("missing effects"))?
         {

@@ -9,14 +9,16 @@
 //! when a listener subscribes (one branch otherwise: no snapshot, no
 //! allocation, no mod scan).
 use crate::collisions::{EntityCollisions, SceneCollisions};
-use mod_api::MoveCause;
+use crate::store::classes_generated::kind_spec;
+use crate::store::move_gate::MoveGate as StoreMoveGate;
+use mod_api::{EntityTypeKey, MoveCause};
 use std::borrow::Cow;
 use std::io;
 use sunrise_core::geometry::{Aabb, Vec3, border::BorderGeometry};
 use sunrise_world::block_collision_scan::BlockCollisionWorld;
 use sunrise_world::collision_context::CollisionContext;
 use sunrise_world::entity_move::MoverType;
-use sunrise_world::move_gate::MoveGate;
+use sunrise_world::move_gate::{MoveDecision, MoveGate};
 use sunrise_world::native_load_context::LoopContext;
 use sunrise_world::world_movement::EntityMovementWorld;
 
@@ -101,12 +103,47 @@ pub fn arm_with_controlled<'k>(
     delta: Vec3,
     client_controlled: bool,
 ) {
-    // The requested delta is the floor every listener result falls back to:
-    // armed first, the decision replaced only by a result that passes
-    // validation — the request stays what `overridden` measures against.
     gate.arm(entity, cause, delta);
+    match fire_entity_move(context, entity, kind, cause, delta, client_controlled) {
+        Some(MoveDecision::Skip) => gate.skip(),
+        Some(MoveDecision::Run(decided)) => gate.decide(decided),
+        None => {}
+    }
+}
+
+/// [`arm_with_controlled`] on the store's [`StoreMoveGate`]; `mod_kind` names a kind the generated vanilla table does not (a mod's), and runs only then, after the subscriber check.
+#[inline(never)]
+pub fn arm_store_gate<'k>(
+    context: &LoopContext,
+    entity: u32,
+    kind: EntityTypeKey,
+    mod_kind: impl FnOnce() -> Cow<'k, str>,
+    cause: MoverType,
+    delta: Vec3,
+    client_controlled: bool,
+) -> StoreMoveGate {
+    let mut gate = StoreMoveGate::arm(cause, delta);
+    let name = || kind_spec(kind).map_or_else(mod_kind, |spec| Cow::Borrowed(spec.id));
+    match fire_entity_move(context, entity, name, cause, delta, client_controlled) {
+        Some(MoveDecision::Skip) => gate.skip(),
+        Some(MoveDecision::Run(decided)) => gate.override_delta(decided),
+        None => {}
+    }
+    gate
+}
+
+/// The `entity_move` hook for one move: `None` with no listener (no snapshot, string or mod scan), else the listeners' decision, which falls back to `delta` where a result fails validation.
+#[inline(never)]
+fn fire_entity_move<'k>(
+    context: &LoopContext,
+    entity: u32,
+    kind: impl FnOnce() -> Cow<'k, str>,
+    cause: MoverType,
+    delta: Vec3,
+    client_controlled: bool,
+) -> Option<MoveDecision> {
     if !mod_api::__private::listened(mod_api::HookId::EntityMove) {
-        return;
+        return None;
     }
     let kind = kind();
     let client_controlled = client_controlled || &*kind == "minecraft:player";
@@ -122,11 +159,11 @@ pub fn arm_with_controlled<'k>(
         &mut canceled,
         client_controlled,
     );
-    if canceled {
-        gate.skip();
+    Some(if canceled {
+        MoveDecision::Skip
     } else {
-        gate.decide(Vec3::new(replaced[0], replaced[1], replaced[2]));
-    }
+        MoveDecision::Run(Vec3::new(replaced[0], replaced[1], replaced[2]))
+    })
 }
 
 /// [`arm_with`] for a mover whose type name is already a borrowed `&str`.

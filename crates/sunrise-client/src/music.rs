@@ -7,12 +7,8 @@ use crate::sound_engine::{InstanceId, MUSIC, PlayResult, SoundEngine, SoundInsta
 use crate::sound_events::{Sentinel, SoundRegistry};
 pub use mod_api::client::music::{Music, MusicLayer};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashMap},
-    fs,
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::random::{LegacyRandom, RandomSource};
 use sunrise_protocol::registry::Builtin;
 use sunrise_world::environment_attributes::{
@@ -69,7 +65,7 @@ pub fn track_groups(registry: &SoundRegistry) -> Vec<MusicGroup> {
     events.sort();
     // Keyed by the heading's rank, so the dimensions keep their order however
     // the event ids sort.
-    let mut rest: BTreeMap<u8, (&'static str, Vec<MusicTrack>)> = BTreeMap::new();
+    let mut rest: BTreeMap<u8, (&'static str, Vec<MusicTrack>)> = BTreeMap::new(); // LOOKUP
     for event in events {
         if builtin.iter().any(|(_, music)| music.sound == *event) {
             continue;
@@ -93,6 +89,7 @@ pub fn track_groups(registry: &SoundRegistry) -> Vec<MusicGroup> {
             .1
             .extend(tracks);
     }
+    // ORDER-FREE: sorted keys
     groups.extend(rest.into_values().map(|(label, tracks)| MusicGroup {
         label: label.to_owned(),
         tracks,
@@ -232,14 +229,14 @@ impl Situation<'_> {
 #[derive(Clone, Debug, Default)]
 pub struct MusicTables {
     builtin: Arc<Builtin>,
-    dimensions: HashMap<String, Layer>,
-    biomes: HashMap<String, Layer>,
+    dimensions: FxHashMap<String, Layer>, // LOOKUP
+    biomes: FxHashMap<String, Layer>,     // LOOKUP
 }
 impl MusicTables {
     pub fn load(root: &Path, builtin: Arc<Builtin>) -> Self {
-        let read = |dir: &str| -> HashMap<String, Layer> {
+        let read = |dir: &str| -> FxHashMap<String, Layer> {
             let Ok(entries) = fs::read_dir(root.join("data/minecraft").join(dir)) else {
-                return HashMap::new();
+                return FxHashMap::default();
             };
             entries
                 .flatten()
@@ -313,7 +310,7 @@ impl MusicFrequency {
             Self::Constant => 0,
         }
     }
-    fn next_song_delay(self, music: Option<&Music>, random: &mut LegacyRandom) -> i32 {
+    fn next_song_delay(self, music: Option<&Music>, random: &mut impl RandomSource) -> i32 {
         let Some(music) = music else {
             return self.max_frequency();
         };
@@ -326,7 +323,7 @@ impl MusicFrequency {
     }
 }
 /// `Mth.nextInt(random, min, max)`: inclusive.
-fn next_int(random: &mut LegacyRandom, min: i32, max: i32) -> i32 {
+fn next_int(random: &mut impl RandomSource, min: i32, max: i32) -> i32 {
     if min >= max {
         min
     } else {
@@ -733,14 +730,18 @@ mod tests {
         }
         let builtin = Arc::new(Builtin::default());
         let tables = MusicTables {
-            dimensions: HashMap::from([(
+            dimensions: [(
                 "minecraft:overworld".to_owned(),
                 Layer::parse(&layer_of("test:game", 0.8.into()), &builtin).unwrap(),
-            )]),
-            biomes: HashMap::from([(
+            )]
+            .into_iter()
+            .collect(),
+            biomes: [(
                 "minecraft:plains".to_owned(),
                 Layer::parse(&layer_of("test:meadow", 0.3.into()), &builtin).unwrap(),
-            )]),
+            )]
+            .into_iter()
+            .collect(),
             builtin,
         };
         let sound =

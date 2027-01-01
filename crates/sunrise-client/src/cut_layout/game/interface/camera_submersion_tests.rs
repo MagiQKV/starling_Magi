@@ -78,8 +78,13 @@ fn a_panicking_submersion_listener_preserves_the_incoming_fog() {
     });
 }
 
-fn water_at_4_64_4(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
-    game.world
+fn water_at_4_64_4(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) {
+    lp.common
+        .lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
     let water = game
@@ -88,7 +93,7 @@ fn water_at_4_64_4(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
         .registry
         .default_state("minecraft:water")
         .unwrap();
-    game.world.set(4, 64, 4, water).unwrap();
+    lp.common.lv.world.set(4, 64, 4, water).unwrap();
 }
 
 #[test]
@@ -97,13 +102,15 @@ fn listeners_replace_the_fluid_the_camera_is_in() {
     use FogType::*;
     let (wet, dry, high) = ([4.5, 64.5, 4.5], [4.5, 66.5, 4.5], [4.5, 70.5, 4.5]);
     with_client_game(|game| {
-        water_at_4_64_4(game);
-        assert_eq!(
-            game.camera_fog_type(wet),
-            Water,
-            "no listener: vanilla's answer"
-        );
-        assert_eq!(game.camera_fog_type(high), Atmospheric);
+        game.with_here(|game, lp| {
+            water_at_4_64_4(game, lp);
+            assert_eq!(
+                game.camera_fog_type(lp, wet),
+                Water,
+                "no listener: vanilla's answer"
+            );
+            assert_eq!(game.camera_fog_type(lp, high), Atmospheric);
+        });
     });
     let (first, second) = (Heard::default(), Heard::default());
     let mods: mod_api::Mods = vec![
@@ -113,15 +120,17 @@ fn listeners_replace_the_fluid_the_camera_is_in() {
     .into();
     with_mods(mods, || {
         with_client_game(|game| {
-            water_at_4_64_4(game);
-            assert_eq!(game.camera_fog_type(wet), Atmospheric, "water cleared");
-            assert_eq!(
-                game.camera_fluid(wet),
-                CameraFluid::None,
-                "the FOV reads it too"
-            );
-            assert_eq!(game.camera_fog_type(dry), Atmospheric);
-            assert_eq!(game.camera_fog_type(high), Lava, "lava forced");
+            game.with_here(|game, lp| {
+                water_at_4_64_4(game, lp);
+                assert_eq!(game.camera_fog_type(lp, wet), Atmospheric, "water cleared");
+                assert_eq!(
+                    game.camera_fluid(lp, wet),
+                    CameraFluid::None,
+                    "the FOV reads it too"
+                );
+                assert_eq!(game.camera_fog_type(lp, dry), Atmospheric);
+                assert_eq!(game.camera_fog_type(lp, high), Lava, "lava forced");
+            });
         });
     });
     assert_eq!(

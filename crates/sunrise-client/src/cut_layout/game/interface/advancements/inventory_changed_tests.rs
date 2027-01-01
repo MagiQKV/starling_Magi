@@ -46,58 +46,65 @@ fn a_changed_inventory_is_heard_once_with_its_41_slots() {
 
 fn a_changed_inventory_is_heard_once_with_its_41_slots_isolated() {
     sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-        let probe = Probe::default();
-        let heard_values = probe.heard.clone();
-        mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new("inventory_watch", Box::new(probe))].into(),
-            || {
-                game.world = World::new(game.res.facts().air, 1);
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-                let me = game.native_acting_id();
-                let heard = || std::mem::take(&mut *heard_values.lock().unwrap());
+        game.with_turn(|game, lp| {
+            let probe = Probe::default();
+            let heard_values = probe.heard.clone();
+            mod_platform::testing::with_mods(
+                vec![mod_api::ModEntry::new("inventory_watch", Box::new(probe))].into(),
+                || {
+                    game.replace_world_for_test(lp, World::new(game.res.facts().air, 1));
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    lp.common
+                        .pl
+                        .player
+                        .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
+                    let me = game.native_acting_id(lp);
+                    let heard = || std::mem::take(&mut *heard_values.lock().unwrap());
 
-                // The first check after joining reports what the player holds.
-                game.check_inventory_trigger();
-                let first = heard();
-                assert_eq!(first.len(), 1);
-                assert_eq!(first[0].0, me);
-                assert_eq!(first[0].1.len(), 41);
-                assert!(first[0].1.iter().all(Option::is_none));
+                    // The first check after joining reports what the player holds.
+                    game.check_inventory_trigger(lp);
+                    let first = heard();
+                    assert_eq!(first.len(), 1);
+                    assert_eq!(first[0].0, me);
+                    assert_eq!(first[0].1.len(), 41);
+                    assert!(first[0].1.iter().all(Option::is_none));
 
-                // Nothing changed: nothing heard.
-                game.check_inventory_trigger();
-                assert!(heard().is_empty());
+                    // Nothing changed: nothing heard.
+                    game.check_inventory_trigger(lp);
+                    assert!(heard().is_empty());
 
-                // An item picked up is heard once, in its slot.
-                game.inventory[4] = Some(ItemStack::new("minecraft:diamond", 3));
-                game.check_inventory_trigger();
-                game.check_inventory_trigger();
-                let added = heard();
-                assert_eq!(added.len(), 1);
-                assert_eq!(added[0].1[4], Some(("minecraft:diamond".into(), 3)));
+                    // An item picked up is heard once, in its slot.
+                    lp.common.pl.inventory[4] = Some(ItemStack::new("minecraft:diamond", 3));
+                    game.check_inventory_trigger(lp);
+                    game.check_inventory_trigger(lp);
+                    let added = heard();
+                    assert_eq!(added.len(), 1);
+                    assert_eq!(added[0].1[4], Some(("minecraft:diamond".into(), 3)));
 
-                // Armour feet to head (36..40), the off hand at 40.
-                game.armor[3] = Some(ItemStack::new("minecraft:iron_boots", 1));
-                game.armor[0] = Some(ItemStack::new("minecraft:iron_helmet", 1));
-                game.offhand = Some(ItemStack::new("minecraft:shield", 1));
-                game.check_inventory_trigger();
-                let worn = heard();
-                assert_eq!(worn.len(), 1);
-                let slots = &worn[0].1;
-                assert_eq!(slots[36], Some(("minecraft:iron_boots".into(), 1)));
-                assert_eq!(slots[39], Some(("minecraft:iron_helmet".into(), 1)));
-                assert_eq!(slots[40], Some(("minecraft:shield".into(), 1)));
-                assert_eq!(slots[4], Some(("minecraft:diamond".into(), 3)));
+                    // Armour feet to head (36..40), the off hand at 40.
+                    lp.common.pl.armor[3] = Some(ItemStack::new("minecraft:iron_boots", 1));
+                    lp.common.pl.armor[0] = Some(ItemStack::new("minecraft:iron_helmet", 1));
+                    lp.common.pl.offhand = Some(ItemStack::new("minecraft:shield", 1));
+                    game.check_inventory_trigger(lp);
+                    let worn = heard();
+                    assert_eq!(worn.len(), 1);
+                    let slots = &worn[0].1;
+                    assert_eq!(slots[36], Some(("minecraft:iron_boots".into(), 1)));
+                    assert_eq!(slots[39], Some(("minecraft:iron_helmet".into(), 1)));
+                    assert_eq!(slots[40], Some(("minecraft:shield".into(), 1)));
+                    assert_eq!(slots[4], Some(("minecraft:diamond".into(), 3)));
 
-                // A count change is a change.
-                game.inventory[4].as_mut().unwrap().count = 1;
-                game.check_inventory_trigger();
-                assert_eq!(heard()[0].1[4], Some(("minecraft:diamond".into(), 1)));
-            },
-        );
+                    // A count change is a change.
+                    lp.common.pl.inventory[4].as_mut().unwrap().count = 1;
+                    game.check_inventory_trigger(lp);
+                    assert_eq!(heard()[0].1[4], Some(("minecraft:diamond".into(), 1)));
+                },
+            );
+        });
     });
 }
 

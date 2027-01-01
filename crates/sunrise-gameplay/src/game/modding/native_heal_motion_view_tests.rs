@@ -6,6 +6,7 @@
 use super::native_entity_refs::tests::{bind_local_player, run_fresh_cases, with_game};
 use super::native_living_refs::tests::summon_mob;
 use crate::game::ServerGame;
+use crate::game::server_side::{ServerAt, ServerAtRef, ServerTurn};
 use mod_api::{
     ActiveEffect, EffectKey, Flow, Holder, Hooks, LivingFlyingSpeedEvent, LivingHealEvent,
     LivingJumpPowerEvent, LivingSpeedEvent, LivingView,
@@ -38,7 +39,7 @@ struct Read {
 fn view_read(view: &LivingView<'_>) -> Read {
     let pair = |e: ActiveEffect| (e.amplifier, e.duration);
     Read {
-        id: view.id(),
+        id: view.id().get(),
         kind: view.kind(),
         health: view.health(),
         max_health: view.max_health(),
@@ -102,34 +103,45 @@ impl Hooks for Probe {
     }
 }
 
-fn add(game: &mut ServerGame<'_>, id: u32, key: &str, duration: i32, amplifier: i32) {
-    let living = game.living(game.entity(id).unwrap()).unwrap();
+fn add(
+    game: &mut ServerGame<'_>,
+    lp: &mut ServerTurn,
+    id: u32,
+    key: &str,
+    duration: i32,
+    amplifier: i32,
+) {
+    let living = game.living(lp, game.entity(lp, id).unwrap()).unwrap();
     let effect = ActiveEffect::new(effect(key), duration, amplifier, false, true, true);
-    assert!(game.living_add_effect(living, &effect));
+    assert!(game.living_add_effect(lp, living, &effect));
 }
 
-fn remove(game: &mut ServerGame<'_>, id: u32, key: &str) {
-    let living = game.living(game.entity(id).unwrap()).unwrap();
-    assert!(game.living_remove_effect(living, effect(key)));
+fn remove(game: &mut ServerGame<'_>, lp: &mut ServerTurn, id: u32, key: &str) {
+    let living = game.living(lp, game.entity(lp, id).unwrap()).unwrap();
+    assert!(game.living_remove_effect(lp, living, effect(key)));
 }
 
 /// The player's jump power, speed and flying speed, computed by its motion world as its tick
 /// does, through the three hooks.
-fn player_motion_values(game: &mut ServerGame<'_>) -> (f32, f32, f32) {
-    let Some(player) = game.common.player.as_mut() else {
+fn player_motion_values(game: &mut ServerGame<'_>, lp: &mut ServerTurn) -> (f32, f32, f32) {
+    let Some(player) = lp.common.pl.player.as_mut() else {
         panic!("a player in place");
     };
-    let side = server_game_side!(game);
+    let damage_tags = sunrise_entity_data::damage::test_generation(&[]);
+    let side = server_game_side!(lp; game);
     let mut w = MotionWorld {
         side: &side,
         entities: &[],
         player,
-        scene: &mut game.common.world,
+        scene: &mut lp.common.lv.world,
         assets: &game.common.pack.assets,
         collision_binding: game.common.collision,
         resources: game.common.motion,
+        game_time: game.common.level_data.game_time,
+        health_rules: game.common.level_data.health_rules,
         health: &game.common.health_resources,
         tag_items: Some(server_world_items!(game)),
+        damage_tags: &damage_tags,
         loop_context: &game.common.loop_context,
         damage_hooks: &game.common.damage_hooks,
         block_registries: Some(&game.common.pack.block_registries),
@@ -140,7 +152,7 @@ fn player_motion_values(game: &mut ServerGame<'_>) -> (f32, f32, f32) {
     (jump, speed, flying)
 }
 
-fn with_probe(test: impl FnOnce(&mut ServerGame<'_>, &Mutex<Vec<Seen>>)) {
+fn with_probe(test: impl FnOnce(&mut ServerGame<'_>, &mut ServerTurn, &Mutex<Vec<Seen>>)) {
     sunrise_gameplay_common::game::native_hooks::install_client_hooks();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
@@ -150,14 +162,20 @@ fn with_probe(test: impl FnOnce(&mut ServerGame<'_>, &Mutex<Vec<Seen>>)) {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            // The column the fixture's mobs stand in, so their handles resolve.
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-            bind_local_player(game, 7, 7);
-            game.set_game_mode(GameMode::Survival);
-            test(game, &seen);
+            game.with_turn(|game, lp| {
+                // The column the fixture's mobs stand in, so their handles resolve.
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                let console_body = Box::new(PlayerMotion::new(game.motion, Vec3::ZERO));
+                game.with_console_body(lp, console_body, |game, lp| {
+                    bind_local_player(game, lp, 7, 7);
+                    game.set_game_mode(lp, GameMode::Survival);
+                    test(game, lp, &seen);
+                })
+            });
         });
     });
 }
@@ -193,19 +211,31 @@ fn a_heal_or_movement_listener_reads_the_entity_live_through_its_view() {
 /// Each heal site lends the healed entity: the player through `living.heal` (an instant
 /// effect's path), peaceful regeneration and the food tick, and a mob through `living.heal`.
 fn heals() {
-    with_probe(|game, seen| {
+    with_probe(|game, lp, seen| {
         let key = mod_api::__private::resolved_entity_type_key;
         let player_kind = Some(key("minecraft:player").expect("player"));
-        let zombie = summon_mob(game, "minecraft:zombie", "{}");
+        let zombie = summon_mob(game, lp, "minecraft:zombie", "{}");
         let zombie_kind = Some(key("minecraft:zombie").expect("zombie"));
-        let mob = game.living(game.entity(zombie).unwrap()).unwrap();
-        assert!(mob.set_health(game, 12.0));
-        let player = game.living(game.entity(7).unwrap()).unwrap();
-        assert!(player.set_health(game, 10.0));
+        let mob = game.living(lp, game.entity(lp, zombie).unwrap()).unwrap();
+        assert!(mob.set_health(
+            &mut ServerAt {
+                g: &mut *game,
+                lp: &mut *lp
+            },
+            12.0
+        ));
+        let player = game.living(lp, game.entity(lp, 7).unwrap()).unwrap();
+        assert!(player.set_health(
+            &mut ServerAt {
+                g: &mut *game,
+                lp: &mut *lp
+            },
+            10.0
+        ));
 
         // Added just before the heal, in the same tick: the listener reads it.
-        add(game, 7, "minecraft:speed", 400, 1);
-        assert!(game.living_heal(player, 2.0));
+        add(game, lp, 7, "minecraft:speed", 400, 1);
+        assert!(game.living_heal(lp, player, 2.0));
         let player_read = |health, speed, effects| Read {
             id: 7,
             kind: player_kind,
@@ -226,11 +256,11 @@ fn heals() {
                 read: player_read(10.0, Some((1, 400)), 1),
             }]
         );
-        assert_eq!(game.player.as_ref().unwrap().health.health(), 12.0);
+        assert_eq!(lp.common.pl.player.as_ref().unwrap().health.health(), 12.0);
 
         // Removed just before the next heal: the listener reads none.
-        remove(game, 7, "minecraft:speed");
-        assert!(game.living_heal(player, 1.0));
+        remove(game, lp, 7, "minecraft:speed");
+        assert!(game.living_heal(lp, player, 1.0));
         assert_eq!(
             take(seen),
             [Seen {
@@ -242,15 +272,15 @@ fn heals() {
         );
 
         // Peaceful regeneration (`Player.aiStep`): one health every 20 ticks.
-        let mut rules = game.world.health_rules;
+        let mut rules = game.level_data.health_rules;
         rules.difficulty = sunrise_world::food::Difficulty::Peaceful;
         rules.natural_regeneration = true;
-        add(game, 7, "minecraft:speed", 300, 0);
-        let p = game.common.player.as_mut().unwrap();
+        add(game, lp, 7, "minecraft:speed", 300, 0);
+        let p = lp.common.pl.player.as_mut().unwrap();
         p.health.tick_count = 20;
         p.peaceful_regeneration(
             &game.common.loop_context,
-            &|| crate::game::entity_server::hit_reads_of!(game),
+            &|| crate::game::entity_server::hit_reads_of!(lp; game),
             rules,
         )
         .unwrap();
@@ -266,19 +296,19 @@ fn heals() {
 
         // The food tick (`FoodData.tick`): full food and 5 saturation heal 5/6 on the tenth tick.
         rules.difficulty = sunrise_world::food::Difficulty::Normal;
-        let p = game.player.as_mut().unwrap();
+        let p = lp.common.pl.player.as_mut().unwrap();
         p.health.food.food = 20;
         p.health.food.saturation = 5.0;
         for _ in 0..10 {
-            let p = game.common.player.as_mut().unwrap();
+            let p = lp.common.pl.player.as_mut().unwrap();
             p.food_tick(
                 &game.common.loop_context,
-                crate::game::entity_server::damage_level_of!(
+                crate::game::entity_server::damage_level_of!(lp;
                     game,
                     &sunrise_sim::health::NO_ATTACK,
                     no_push,
                     None,
-                    sunrise_gameplay_common::acting_equipment!(game.common)
+                    sunrise_gameplay_common::acting_equipment!(lp.common.pl)
                 ),
                 &game.common.health_resources,
                 rules,
@@ -296,8 +326,8 @@ fn heals() {
         );
 
         // A mob: its own effects, health and type.
-        add(game, zombie, "minecraft:jump_boost", 200, 2);
-        assert!(game.living_heal(mob, 3.0));
+        add(game, lp, zombie, "minecraft:jump_boost", 200, 2);
+        assert!(game.living_heal(lp, mob, 3.0));
         assert_eq!(
             take(seen),
             [Seen {
@@ -323,12 +353,12 @@ fn heals() {
 /// The player's and a mob's jump power with Jump Boost and a listener's own modifier, both
 /// changed in the same tick: the power and the view agree at each call.
 fn motion_values() {
-    with_probe(|game, seen| {
+    with_probe(|game, lp, seen| {
         // Jump Boost II and Weakness added in this tick: vanilla's 0.42 jump strength plus
         // 0.1 × 2, then halved by the listener.
-        add(game, 7, "minecraft:jump_boost", 400, 1);
-        add(game, 7, "minecraft:weakness", 400, 0);
-        let (jump, speed, flying) = player_motion_values(game);
+        add(game, lp, 7, "minecraft:jump_boost", 400, 1);
+        add(game, lp, 7, "minecraft:weakness", 400, 0);
+        let (jump, speed, flying) = player_motion_values(game, lp);
         assert_eq!((jump, speed, flying), (0.31, 0.1, 0.02));
         let calls = take(seen);
         let hooks: Vec<_> = calls.iter().map(|c| (c.hook, c.entity, c.value)).collect();
@@ -355,9 +385,9 @@ fn motion_values() {
         }
 
         // Weakness removed and Jump Boost raised in the same tick: no halving, 0.1 × 4.
-        remove(game, 7, "minecraft:weakness");
-        add(game, 7, "minecraft:jump_boost", 100, 3);
-        let (jump, _, _) = player_motion_values(game);
+        remove(game, lp, 7, "minecraft:weakness");
+        add(game, lp, 7, "minecraft:jump_boost", 100, 3);
+        let (jump, _, _) = player_motion_values(game, lp);
         assert_eq!(jump, 0.82);
         let calls = take(seen);
         assert_eq!((calls[0].hook, calls[0].value), ("jump_power", 0.82));
@@ -367,18 +397,33 @@ fn motion_values() {
         );
 
         // A mob: its own Jump Boost and the listener's halving, read the same way.
-        let zombie = summon_mob(game, "minecraft:zombie", "{}");
-        add(game, zombie, "minecraft:jump_boost", 200, 0);
-        add(game, zombie, "minecraft:weakness", 200, 0);
+        let zombie = summon_mob(game, lp, "minecraft:zombie", "{}");
+        add(game, lp, zombie, "minecraft:jump_boost", 200, 0);
+        add(game, lp, zombie, "minecraft:weakness", 200, 0);
         let jump = {
-            let w = game.mob_world_base(&[]);
-            let m = game
-                .entities
+            let at = ServerAtRef {
+                g: &*game,
+                lp: &*lp,
+            };
+            let w = at.mob_world_base(&[]);
+            let (key, _) = lp
+                .common
+                .lv
+                .bodies
                 .mobs
                 .iter()
-                .find(|m| m.core.id == zombie)
+                .find(|(key, _)| {
+                    lp.common
+                        .lv
+                        .store
+                        .base(*key)
+                        .is_some_and(|b| b.id.get() == zombie)
+                })
                 .unwrap();
-            m.jump_power(&w)
+            let read =
+                sunrise_sim::mobs::mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key)
+                    .unwrap();
+            read.mob.jump_power(read.base, read.synced, &w)
         };
         assert_eq!(jump, 0.26);
         let calls = take(seen);

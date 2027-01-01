@@ -5,6 +5,7 @@ pub trait ClipRayGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// `clip_ray`; with `fluids`, the first fluid block a hit too, at its near face (`ClipContext.Fluid.ANY`).
     fn clip_ray_fluids(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         origin: [f64; 3],
         dir: [f64; 3],
         reach: f64,
@@ -45,10 +46,10 @@ pub trait ClipRayGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let mut face = [0; 3];
         let mut t = 0.0;
         while t <= reach {
-            let state = self.world.block(pos[0], pos[1], pos[2]);
+            let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
             let f = self.res.facts().get(state);
             if self.collision.cached_shapes().has_context_shapes(state) {
-                if let Some(hit) = self.clip_declared_outline(state, pos, origin, dir, reach) {
+                if let Some(hit) = self.clip_declared_outline(lp, state, pos, origin, dir, reach) {
                     return Some(hit);
                 }
             } else if !self.res.facts().is_air(state)
@@ -62,7 +63,7 @@ pub trait ClipRayGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 )
             {
                 // The nearest entry into one of the outline's boxes (slab method).
-                let boxes = self.outline_boxes(pos);
+                let boxes = self.outline_boxes(lp, pos);
                 // `VoxelShape.clip`: a ray that starts inside the outline hits
                 // it there, facing the way the look comes from.
                 if let Some(hit) = inside_hit(nudged, sweep, &boxes, pos) {

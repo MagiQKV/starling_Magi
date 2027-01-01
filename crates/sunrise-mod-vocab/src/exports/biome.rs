@@ -1,5 +1,5 @@
 pub use crate::world::biome::{
-    BiomeColors, BiomeEffects, BiomeProperties, BiomeSpawners, SpawnEntry,
+    BiomeColors, BiomeEffects, BiomeProperties, BiomeSpawners, Precipitation, SpawnEntry,
 };
 pub use crate::world::biome_modifier::{
     BiomeAmbientAddition, BiomeAmbientMood, BiomeAmbientParticle, BiomeColourChange, BiomeModifier,

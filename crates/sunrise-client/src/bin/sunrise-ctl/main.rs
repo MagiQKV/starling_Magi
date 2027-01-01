@@ -99,7 +99,9 @@ impl Client {
         if n == 0 {
             return Err(Failure::unreachable("the game closed the connection"));
         }
+        // java-string: CLI reply text, not vanilla
         serde_json::from_str(reply.trim_end()).map_err(|_| Failure {
+            // java-string: CLI reply text, not vanilla
             reply: json!({ "error": "the game sent a reply that is not JSON", "reply": reply.trim_end() }),
             status: GAME_ERROR,
         })
@@ -653,6 +655,7 @@ pub fn split_line(line: &str) -> Result<Vec<String>, String> {
                 in_word = true;
             }
             (None, '#') if !in_word => break,
+            // java-string: CLI argument split, not vanilla text
             (None, c) if c.is_whitespace() => {
                 if in_word {
                     words.push(std::mem::take(&mut word));

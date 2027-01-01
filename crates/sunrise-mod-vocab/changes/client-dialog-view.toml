@@ -1,0 +1,3 @@
+ids = ["method:ClientSession::client_dialog_view", "type:ClientDialogView", "type:ClientDialogBody", "type:ClientDialogInput", "type:ClientDialogInputKind"]
+why = "#8366: a client mod reads the open server dialog's content (title, body entries, inputs by key, label and control kind, and button labels in sent order) so it can recognise an auth dialog instead of guessing from generic widget children. Current input values are not exposed."
+migrate = "Additive. Read it on the client; it is Ok(None) when no dialog is open and, unlike the other session reads, it answers during the configuration phase too, since dialogs can open before login completes."

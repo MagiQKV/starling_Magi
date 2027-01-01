@@ -12,7 +12,12 @@ use sunrise_level::particle_options::{ParticleOptions, ParticleType};
 impl crate::game::ClientGame<'_> {
     /// Level event 3008 (`LevelEventHandler`): the finished block's sound
     /// and break particles.
-    pub(in crate::game) fn brush_complete_event(&mut self, pos: [i32; 3], data: i32) {
+    pub(in crate::game) fn brush_complete_event(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: [i32; 3],
+        data: i32,
+    ) {
         let state = sunrise_world::registry::BlockStateId(data as u32);
         let sound = match &*self.common.res.facts().get(state).name {
             "minecraft:suspicious_sand" => "minecraft:item.brush.brushing.sand.complete",
@@ -22,14 +27,19 @@ impl crate::game::ClientGame<'_> {
         if !sound.is_empty() {
             let at = pos.map(|v| f64::from(v) + 0.5);
             // Each client plays it from the event itself.
-            self.play_audio_unshared(sound, Some(at), 1.0, 1.0);
+            self.play_audio_unshared(lp, sound, Some(at), 1.0, 1.0);
         }
-        self.destroy_particles(pos, state);
+        self.destroy_particles(lp, pos, state);
     }
     /// `BrushItem.spawnDustParticles`.
-    pub(in crate::game::client_side) fn brush_dust(&mut self, hit: &Hit, off_hand: bool) {
-        let state = self.common.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
-        let Some((sprite, tint)) = self.particle_sprite(state, hit.pos) else {
+    pub(in crate::game::client_side) fn brush_dust(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        hit: &Hit,
+        off_hand: bool,
+    ) {
+        let state = lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+        let Some((sprite, tint)) = self.particle_sprite(lp, state, hit.pos) else {
             return;
         };
         let options = ParticleOptions::block(ParticleType::Block, sprite, tint);
@@ -39,7 +49,7 @@ impl crate::game::ClientGame<'_> {
         } else {
             -1.0
         };
-        let view = view_vector(self.common.yaw, self.common.pitch);
+        let view = view_vector(lp.common.pl.yaw, lp.common.pl.pitch);
         // DustParticlesDelta.fromDirection.
         let (dx, dz) = match hit.face {
             [0, _, 0] => (view[2], -view[0]),
@@ -71,20 +81,30 @@ impl crate::game::ClientGame<'_> {
         }
     }
     /// `BrushableBlockRenderer`: reveal the item from the first brushed face.
-    pub fn brushable_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
-        self.brushable_items(camera, |d| {
-            self.submit_item_world(d.state, d.pose, d.light, out);
+    pub fn brushable_geometry(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: glam::DVec3,
+        out: &mut Vec<Vertex>,
+    ) {
+        self.brushable_items(lp, camera, |d| {
+            self.submit_item_world(lp, d.state, d.pose, d.light, out);
         });
     }
     /// The items [`Self::brushable_geometry`] draws.
-    pub fn brushable_items(&self, camera: glam::DVec3, mut draw: impl FnMut(BlockItemDraw)) {
+    pub fn brushable_items(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: glam::DVec3,
+        mut draw: impl FnMut(BlockItemDraw),
+    ) {
         use sunrise_assets::item_model::DisplayContext;
         let _items = sunrise_level::spans::raw_flight_guard("block_entity_items");
         let reach = Reach::Default;
         sunrise_level::spans::note_block_entity_item_visits(|| {
-            self.common.world.block_entities.len() as u64
+            lp.common.lv.world.block_entities.len() as u64
         });
-        for (key, entity) in &self.common.world.block_entities {
+        for (key, entity) in &lp.common.lv.world.block_entities {
             let BlockEntity::Brushable(b) = entity else {
                 continue;
             };
@@ -94,7 +114,7 @@ impl crate::game::ClientGame<'_> {
             if !reach.should_render([key.0, key.1, key.2], camera, 0) {
                 continue;
             }
-            let state = self.common.world.block(key.0, key.1, key.2);
+            let state = lp.common.lv.world.block(key.0, key.1, key.2);
             let progress = self
                 .common
                 .pack
@@ -118,7 +138,7 @@ impl crate::game::ClientGame<'_> {
                 5 => ([0.73 + offset, 0.0, 0.5], [1, 0, 0], true),
                 _ => continue,
             };
-            let item = self.resolve_item(stack, DisplayContext::Fixed, None, 0);
+            let item = self.resolve_item(lp, stack, DisplayContext::Fixed, None, 0);
             if item.is_empty() {
                 continue;
             }
@@ -128,7 +148,7 @@ impl crate::game::ClientGame<'_> {
             rotate_degrees(&mut pose, 1, 75.0);
             rotate_degrees(&mut pose, 1, if east_west { 101.0 } else { 11.0 });
             pose.scale(0.5, 0.5, 0.5);
-            let light = self.common.world.light(
+            let light = lp.common.lv.world.light(
                 key.0 + adjacent[0],
                 key.1 + adjacent[1],
                 key.2 + adjacent[2],

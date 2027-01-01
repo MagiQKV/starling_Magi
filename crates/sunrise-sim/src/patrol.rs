@@ -3,6 +3,7 @@
 //! near a village. The level is read through [`PatrolLevel`] and the pillagers
 //! are made by the caller, so the game and the differential test
 //! (`tools/test_raid_parity.py`) run the same decisions and random draws.
+use crate::fast_hash::FxHashMap;
 use crate::mobs::{
     MobType,
     spawn_rules::{self, Reason, SpawnLevel},
@@ -149,11 +150,11 @@ pub fn patrol_target(at: [i32; 3], random: &mut impl RandomSource) -> [i32; 3] {
 #[derive(Clone, Debug, Default)]
 pub struct GameplayAttributes {
     /// attribute -> dimension type -> value.
-    dimensions: std::collections::HashMap<String, std::collections::HashMap<String, bool>>,
+    dimensions: FxHashMap<String, FxHashMap<String, bool>>, // LOOKUP
     /// attribute -> biome -> value.
-    biomes: std::collections::HashMap<String, std::collections::HashMap<String, bool>>,
+    biomes: FxHashMap<String, FxHashMap<String, bool>>, // LOOKUP
     /// attribute -> dimension type -> boolean tracks (keyframes, modifier).
-    tracks: std::collections::HashMap<String, std::collections::HashMap<String, Vec<BoolTrack>>>,
+    tracks: FxHashMap<String, FxHashMap<String, Vec<BoolTrack>>>, // LOOKUP
 }
 #[derive(Clone, Debug)]
 struct BoolTrack {
@@ -220,7 +221,7 @@ impl GameplayAttributes {
         };
         let keys = [CAN_PILLAGER_PATROL_SPAWN, CAN_START_RAID];
         let mut out = Self::default();
-        let timelines: std::collections::HashMap<String, Value> =
+        let timelines: FxHashMap<String, Value> = // LOOKUP
             list("timeline").into_iter().collect();
         let tags = sunrise_world::tag_layers::load(root, "timeline", overlay, |id| {
             timelines.contains_key(id)

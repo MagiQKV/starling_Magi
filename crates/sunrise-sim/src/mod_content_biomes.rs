@@ -44,7 +44,7 @@ pub(super) fn modifier_key(file: &str) -> Option<(&str, &str)> {
 pub(super) fn check_registry<'a>(
     sources: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<()> {
-    let mut keys = BTreeMap::new();
+    let mut keys = BTreeMap::new(); // LOOKUP
     for (owner, file) in sources {
         let Some((namespace, path)) = modifier_key(file) else {
             return Err(format!("mod {owner}: invalid biome modifier path {file}").into());
@@ -527,12 +527,12 @@ pub(super) struct Registries<'a> {
 impl<'a> Registries<'a> {
     /// The registries a content build or a world open names entries of.
     pub(super) fn of(
-        biome_ids: &'a BTreeSet<String>,
-        biome_tags: &'a BTreeMap<String, String>,
-        placed: &'a BTreeSet<String>,
-        feature_tags: &'a BTreeMap<String, String>,
-        entities: (&'a BTreeSet<String>, &'a BTreeMap<String, String>),
-        carvers: (&'a BTreeSet<String>, &'a BTreeMap<String, String>),
+        biome_ids: &'a BTreeSet<String>,            // LOOKUP
+        biome_tags: &'a BTreeMap<String, String>,   // LOOKUP
+        placed: &'a BTreeSet<String>,               // LOOKUP
+        feature_tags: &'a BTreeMap<String, String>, // LOOKUP
+        entities: (&'a BTreeSet<String>, &'a BTreeMap<String, String>), // LOOKUP
+        carvers: (&'a BTreeSet<String>, &'a BTreeMap<String, String>), // LOOKUP
     ) -> Self {
         let registry = |what, ids, tags| Registry { what, ids, tags };
         Self {
@@ -559,8 +559,8 @@ pub(super) fn carver_ids(path: &Path) -> Result<BTreeSet<String>> {
 /// the tag file's text), as the worldgen loader's bundles hold them.
 pub(super) struct Registry<'a> {
     pub what: &'static str,
-    pub ids: &'a BTreeSet<String>,
-    pub tags: &'a BTreeMap<String, String>,
+    pub ids: &'a BTreeSet<String>,          // LOOKUP
+    pub tags: &'a BTreeMap<String, String>, // LOOKUP
 }
 
 impl Registry<'_> {
@@ -580,7 +580,7 @@ impl Registry<'_> {
     // Determine the edge to drop from the graph, not from traversal order.
     fn removal_reaches(&self, start: &str, goal: &str) -> bool {
         let mut pending = vec![start.to_owned()];
-        let mut visited = BTreeSet::new();
+        let mut visited = BTreeSet::new(); // LOOKUP
         while let Some(tag) = pending.pop() {
             if tag == goal {
                 return true;
@@ -616,7 +616,7 @@ impl Registry<'_> {
         &self,
         tag: &str,
         out: &mut Vec<String>,
-        seen: &mut BTreeSet<String>,
+        seen: &mut BTreeSet<String>, // LOOKUP
     ) -> std::result::Result<(), String> {
         if !seen.insert(tag.to_owned()) {
             return Ok(());
@@ -700,10 +700,10 @@ impl sunrise_world::holder_set::HolderLookup for Registry<'_> {
         Ok(out)
     }
     fn all(&self) -> std::result::Result<Vec<String>, String> {
-        Ok(self.ids.iter().cloned().collect())
+        Ok(self.ids.iter().cloned().collect()) // ORDER-FREE: sorted keys
     }
     fn entry_keys(&self) -> Option<std::result::Result<Vec<String>, String>> {
-        Some(Ok(self.ids.iter().cloned().collect()))
+        Some(Ok(self.ids.iter().cloned().collect())) // ORDER-FREE: sorted keys
     }
     fn defined_tag_keys(&self, tag: &str) -> Option<std::result::Result<Vec<String>, String>> {
         let canonical = full(tag);
@@ -720,6 +720,7 @@ impl sunrise_world::holder_set::HolderLookup for Registry<'_> {
 
 /// Appends the ids `out` lacks.
 fn extend(out: &mut Vec<String>, ids: impl IntoIterator<Item = String>) {
+    // ORDER-FREE: callers pass a Vec in modifier order, no hash collection
     for id in ids {
         if !out.contains(&id) {
             out.push(id);
@@ -888,7 +889,7 @@ pub(super) fn apply(
     biomes: &mut J,
     modifiers: &[Modifier],
     registries: &Registries<'_>,
-    entity_categories: &BTreeMap<String, String>,
+    entity_categories: &BTreeMap<String, String>, // LOOKUP
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(String, String)>> {
     let Registries {
@@ -904,7 +905,7 @@ pub(super) fn apply(
     // NeoForge's MODIFY phase follows ADD and REMOVE.
     let modifies = modifiers.iter().filter(|m| m.action.is_modify());
     // Each biome changed, parsed once, in the bundle's order.
-    let mut changed: BTreeMap<String, J> = BTreeMap::new();
+    let mut changed: BTreeMap<String, J> = BTreeMap::new(); // LOOKUP
     for m in adds.chain(removes).chain(modifies) {
         let at = |e: String| format!("{}: {e}", m.name);
         let resolved: std::result::Result<(Vec<String>, Vec<String>), String> = m
@@ -964,6 +965,7 @@ pub(super) fn apply(
         }
     }
     let mut out = Vec::with_capacity(changed.len());
+    // ORDER-FREE: sorted keys
     for (id, doc) in changed {
         let text = serde_json::to_string(&doc)?;
         biomes.set(&id, J::Str(text.clone()));
@@ -977,7 +979,7 @@ fn edit(
     biome: &mut J,
     action: &Action,
     ids: &[String],
-    entity_categories: &BTreeMap<String, String>,
+    entity_categories: &BTreeMap<String, String>, // LOOKUP
 ) -> std::result::Result<(), String> {
     match action {
         Action::AddFeatures { step, .. } => {
@@ -1076,6 +1078,7 @@ fn edit_carvers(biome: &mut J, add: bool, carvers: &[String]) -> std::result::Re
         _ => None,
     };
     if add {
+        // ORDER-FREE: caller's slice in modifier order, no hash collection
         for carver in carvers {
             if !list.iter().any(|v| held(v).as_deref() == Some(carver)) {
                 list.push(J::Str(carver.clone()));
@@ -1181,7 +1184,7 @@ fn natural_spawns(biome: &mut J) -> std::result::Result<&mut J, String> {
 fn add_spawns(
     biome: &mut J,
     spawners: &[Spawner],
-    entity_categories: &BTreeMap<String, String>,
+    entity_categories: &BTreeMap<String, String>, // LOOKUP
 ) -> std::result::Result<(), String> {
     let nat = natural_spawns(biome)?;
     if nat.get("spawns_by_category").is_none() {
@@ -1255,6 +1258,7 @@ fn add_spawn_costs(
     let Some(costs @ J::Obj(_)) = nat.get_mut("spawn_costs") else {
         return Err("spawn_costs: not an object".into());
     };
+    // ORDER-FREE: caller's slice in modifier order, no hash collection
     for entity in entities {
         if let J::Obj(entries) = costs {
             entries.retain(|(k, _)| k == entity || full(k) != *entity);
@@ -1337,7 +1341,7 @@ pub fn modified(root: &Path) -> BTreeSet<String> {
     saved
         .as_ref()
         .and_then(|saved| saved.get("unmodified")?.as_object())
-        .map(|ids| ids.keys().cloned().collect())
+        .map(|ids| ids.keys().cloned().collect()) // ORDER-FREE: collected into a BTreeSet
         .unwrap_or_default()
 }
 

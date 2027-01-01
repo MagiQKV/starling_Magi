@@ -8,6 +8,7 @@ impl crate::game::ServerGame<'_> {
     /// Server-side.
     pub(in crate::game) fn native_grindstone_place(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         player_entity_id: i32,
         pos: [i32; 3],
@@ -15,6 +16,6 @@ impl crate::game::ServerGame<'_> {
         edits: &mut mod_api::item::menu::GrindstonePlaceEdits,
         cancel: &mut bool,
     ) {
-        self.fire_grindstone_place(player, player_entity_id, pos, inputs, edits, cancel);
+        self.fire_grindstone_place(lp, player, player_entity_id, pos, inputs, edits, cancel);
     }
 }

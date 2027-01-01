@@ -150,8 +150,16 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
             }
             if !frame.title && frame.dark_disc && !pack_draws_sky && sky_switches.sky {
-                pass.set_pipeline(&self.dark_disc);
-                pass.draw(0..3, 0..1);
+                match self.core_sky.as_ref().filter(|c| c.draws_disc()) {
+                    Some(core) => {
+                        core.draw_dark_disc(pass);
+                        pass.set_bind_group(0, &self.group, &[]);
+                    }
+                    None => {
+                        pass.set_pipeline(&self.dark_disc);
+                        pass.draw(0..3, 0..1);
+                    }
+                }
             }
         }
     }

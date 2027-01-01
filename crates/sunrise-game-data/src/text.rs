@@ -4,6 +4,8 @@
 use crate::lang;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use sunrise_core::fast_hash::FxHashSet;
+use sunrise_core::java_string::{TemplatePart, decompose_template, to_lower_char};
 
 pub use sunrise_core::text::{CHAT_COLORS as COLORS, named_color};
 
@@ -132,6 +134,7 @@ pub fn filter_text(input: &str, multiline: bool) -> String {
 pub fn strip_formatting(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
+    // `(?i)` without UNICODE_CASE folds ASCII only, unlike `getByCode`'s `Character.toLowerCase`.
     while let Some(c) = chars.next() {
         if c == '§'
             && chars.peek().is_some_and(
@@ -404,17 +407,19 @@ impl TextSpanScratch {
 pub struct Text {
     pub(crate) rendered: RenderedText,
     // JSON pointers identify nodes in the canonical source. Missing entries are remote.
-    origins: std::sync::Arc<BTreeMap<String, Origin>>,
+    origins: std::sync::Arc<BTreeMap<String, Origin>>, // LOOKUP
     source: Option<std::sync::Arc<Value>>,
 }
 // Uniform origins are shared singletons: plain text and layout leaves must not
 // allocate a provenance record per node (or even per line).
 fn remote_origins() -> std::sync::Arc<BTreeMap<String, Origin>> {
+    // LOOKUP
     static ORIGINS: std::sync::LazyLock<std::sync::Arc<BTreeMap<String, Origin>>> =
         std::sync::LazyLock::new(|| std::sync::Arc::new(BTreeMap::new()));
     ORIGINS.clone()
 }
 fn local_origins() -> std::sync::Arc<BTreeMap<String, Origin>> {
+    // LOOKUP
     static ORIGINS: std::sync::LazyLock<std::sync::Arc<BTreeMap<String, Origin>>> =
         std::sync::LazyLock::new(|| std::sync::Arc::new([(String::new(), Origin::Local)].into()));
     ORIGINS.clone()
@@ -543,7 +548,7 @@ impl Text {
         t.origins = if args.is_empty() {
             local_origins()
         } else {
-            let mut origins = BTreeMap::from([(String::new(), Origin::Local)]);
+            let mut origins = BTreeMap::from([(String::new(), Origin::Local)]); // LOOKUP
             for (i, arg) in args.iter().enumerate() {
                 arg.copy_origins(&format!("/with/{i}"), &mut origins);
             }
@@ -587,7 +592,7 @@ impl Text {
         t.origins = if args.is_empty() {
             local_origins()
         } else {
-            let mut origins = BTreeMap::from([(String::new(), Origin::Local)]);
+            let mut origins = BTreeMap::from([(String::new(), Origin::Local)]); // LOOKUP
             for (i, arg) in args.iter().enumerate() {
                 arg.copy_origins(&format!("/with/{i}"), &mut origins);
             }
@@ -651,7 +656,7 @@ impl Text {
             std::sync::Arc::try_unwrap(std::mem::take(&mut self.origins))
                 .unwrap_or_else(|origins| (*origins).clone())
         } else {
-            let mut origins = BTreeMap::new();
+            let mut origins = BTreeMap::new(); // LOOKUP
             self.copy_origins("", &mut origins);
             origins
         };
@@ -660,12 +665,7 @@ impl Text {
             None => std::sync::Arc::new(self.component()),
             Some(c) => c,
         };
-        let mut root = if !root.is_object()
-            || STYLE_KEYS
-                .iter()
-                .chain(["clickEvent", "hoverEvent"].iter())
-                .any(|k| root.get(*k).is_some())
-        {
+        let mut root = if !root.is_object() || STYLE_KEYS.iter().any(|k| root.get(*k).is_some()) {
             origins = origins
                 .into_iter()
                 .map(|(p, o)| (format!("/extra/0{p}"), o))
@@ -709,18 +709,18 @@ impl Text {
     /// Apply `style` underneath every span (MutableComponent.withStyle on a parent).
     pub fn with_style(mut self, style: &Style) -> Self {
         if self.source.is_none() {
-            let mut origins = BTreeMap::new();
+            let mut origins = BTreeMap::new(); // LOOKUP
             self.copy_origins("", &mut origins);
             self.origins = origins.into();
         }
         let mut c = self.component();
         if !c.is_object() {
-            let mut origins = BTreeMap::new();
+            let mut origins = BTreeMap::new(); // LOOKUP
             self.copy_origins("/extra/0", &mut origins);
             self.origins = origins.into();
             c = json!({"text":"", "extra":[c]});
         }
-        let adds_hover = c.get("hover_event").is_none() && c.get("hoverEvent").is_none();
+        let adds_hover = c.get("hover_event").is_none();
         if let Value::Object(o) = &mut c {
             inherit_component_style(o, style);
         }
@@ -838,15 +838,7 @@ impl Text {
             c = json!({ "text": s });
         }
         if let Value::Object(o) = &mut c {
-            for (k, v) in fields {
-                if k == "hover_event" {
-                    o.remove("hoverEvent");
-                }
-                if k == "click_event" {
-                    o.remove("clickEvent");
-                }
-                o.insert(k, v);
-            }
+            o.extend(fields);
         }
         // Raw JSON fields are decoded input, even when attached to a local root.
         std::sync::Arc::make_mut(&mut self.origins).remove("");
@@ -866,7 +858,7 @@ impl Text {
             self.origins.get(pointer).copied().unwrap_or_default()
         } else {
             // Provenance queries are boundary work, never text layout work.
-            let mut origins = BTreeMap::new();
+            let mut origins = BTreeMap::new(); // LOOKUP
             self.copy_origins("", &mut origins);
             origins.get(pointer).copied().unwrap_or_default()
         }
@@ -899,7 +891,8 @@ impl Text {
         let Some(source) = &self.source else {
             return;
         };
-        let mut local = std::collections::HashSet::new();
+        let mut local = FxHashSet::default(); // LOOKUP
+        // ORDER-FREE: fills a lookup set
         for (path, origin) in self.origins.iter() {
             if *origin == Origin::Local
                 && let Some(node) = source.pointer(path)
@@ -927,7 +920,7 @@ impl Text {
         let mut c = self.component();
         let mut wrapper_style;
         let style = if !c.is_object() {
-            let mut origins = BTreeMap::new();
+            let mut origins = BTreeMap::new(); // LOOKUP
             self.copy_origins("/extra/0", &mut origins);
             self.origins = origins.into();
             c = json!({"text":"", "extra":[c]});
@@ -937,7 +930,7 @@ impl Text {
         } else {
             style
         };
-        let adds_hover = c.get("hover_event").is_none() && c.get("hoverEvent").is_none();
+        let adds_hover = c.get("hover_event").is_none();
         if adds_hover && let Some(hover) = &style.hover {
             let mut origins = (*self.origins).clone();
             hover.copy_origins("/hover_event/value", &mut origins);
@@ -956,7 +949,7 @@ impl Text {
         value: &Value,
         origin: &dyn Fn(&Value) -> Origin,
     ) {
-        let mut origins = BTreeMap::new();
+        let mut origins = BTreeMap::new(); // LOOKUP
         let mut pending = vec![(value, String::new())];
         while let Some((node, path)) = pending.pop() {
             if origin(node) == Origin::Local {
@@ -1067,7 +1060,7 @@ impl Text {
                     style: style.clone(),
                 });
             }
-            let code = code.to_ascii_lowercase();
+            let code = to_lower_char(code);
             if let Some(c) = COLORS.iter().find(|c| c.0 == code) {
                 // Colour codes reset decorations (Style.applyLegacyFormat).
                 style = Style::color(c.2);
@@ -1121,6 +1114,7 @@ impl Text {
         if !self.rendered.spans.iter().any(|s| s.text.contains('§')) {
             return self.clone();
         }
+        // ASCII fold only, as `strip_formatting`'s `(?i)` pattern.
         let code =
             |c: char| matches!(c.to_ascii_lowercase(), '0'..='9' | 'a'..='f' | 'k'..='o' | 'r');
         let mut out = Text::default();
@@ -1189,15 +1183,8 @@ const STYLE_KEYS: [&str; 11] = [
     "insertion",
     "font",
 ];
-// Legacy event spellings still represent an already-set style field. A style
-// inherited underneath them must not insert a modern spelling that shadows it.
 fn inherit_component_style(fields: &mut Map<String, Value>, style: &Style) {
     for (key, value) in style_json(style) {
-        if (key == "click_event" && fields.contains_key("clickEvent"))
-            || (key == "hover_event" && fields.contains_key("hoverEvent"))
-        {
-            continue;
-        }
         fields.entry(key).or_insert(value);
     }
 }
@@ -1332,7 +1319,7 @@ fn style_json_with(
 /// `Style.applyLegacyFormat` for the code after a `§`, `§r` going back to
 /// `reset` (`StringDecomposer.iterateFormatted`); an unknown code changes nothing.
 pub fn legacy_format(style: &Style, code: char, reset: &Style) -> Style {
-    let code = code.to_ascii_lowercase();
+    let code = to_lower_char(code);
     if let Some(c) = COLORS.iter().find(|c| c.0 == code) {
         // A colour clears the decorations.
         return Style {
@@ -1418,61 +1405,25 @@ pub fn format_translation(template: &str, args: &[Text]) -> Text {
     Text::from_spans(text.rendered.spans)
 }
 pub(crate) fn format_translation_origin(template: &str, args: &[Text], origin: Origin) -> Text {
+    let verbatim = || {
+        Text::from_spans(vec![Span {
+            text: template.into(),
+            style: Style::default(),
+            origin,
+        }])
+    };
+    let Ok(parts) = decompose_template(template, args.len()) else {
+        return verbatim();
+    };
     let mut out = Text::default();
     let mut bytes = 0usize;
     let mut literal = String::new();
-    let mut next = 0usize;
-    let chars: Vec<char> = template.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '%' {
-            literal.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        // %(?:(\d+)\$)?([A-Za-z%]|$)
-        let mut j = i + 1;
-        let mut number = None;
-        let digits_start = j;
-        while j < chars.len() && chars[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > digits_start && j < chars.len() && chars[j] == '$' {
-            number = chars[digits_start..j]
-                .iter()
-                .collect::<String>()
-                .parse::<usize>()
-                .ok();
-            j += 1;
-        } else {
-            j = digits_start;
-        }
-        let conversion = chars.get(j).copied();
-        match conversion {
-            Some('%') if number.is_none() => {
-                literal.push('%');
-                i = j + 1;
-            }
-            // Not a format specifier at all: the percent sign is literal.
-            Some(c) if !c.is_ascii_alphabetic() && c != '%' => {
-                literal.push('%');
-                i += 1;
-            }
-            Some('s') => {
-                let index = match number {
-                    Some(n) => n.wrapping_sub(1),
-                    None => {
-                        next += 1;
-                        next - 1
-                    }
-                };
-                let Some(arg) = args.get(index) else {
-                    return Text::from_spans(vec![Span {
-                        text: template.into(),
-                        style: Style::default(),
-                        origin,
-                    }]);
-                };
+    for part in parts {
+        match part {
+            TemplatePart::Literal(text) => literal.push_str(text),
+            TemplatePart::Percent => literal.push('%'),
+            TemplatePart::Argument(index) => {
+                let arg = &args[index];
                 bytes = bytes
                     .saturating_add(literal.len())
                     .saturating_add(crate::component::rendered_bytes(arg, None));
@@ -1484,11 +1435,7 @@ pub(crate) fn format_translation_origin(template: &str, args: &[Text], origin: O
                     >= MAX_TRANSLATION_SPANS
                     || bytes > MAX_TRANSLATION_BYTES
                 {
-                    return Text::from_spans(vec![Span {
-                        text: template.into(),
-                        style: Style::default(),
-                        origin,
-                    }]);
+                    return verbatim();
                 }
                 if !literal.is_empty() {
                     out.rendered.spans.push(Span {
@@ -1500,14 +1447,6 @@ pub(crate) fn format_translation_origin(template: &str, args: &[Text], origin: O
                 out.rendered
                     .spans
                     .extend(arg.rendered.spans.iter().cloned());
-                i = j + 1;
-            }
-            _ => {
-                return Text::from_spans(vec![Span {
-                    text: template.into(),
-                    style: Style::default(),
-                    origin,
-                }]);
             }
         }
     }
@@ -1651,12 +1590,13 @@ mod tests {
         assert_eq!(text.spans, expected);
         assert_eq!(Text::from(text.component()).spans, expected);
         assert_eq!(origins(&text), [Origin::Remote; 3]);
-        let legacy =
-            Text::from(json!({"text":"label", "hoverEvent":{"action":"show_text", "value":"old"}}))
-                .with_style(&Style {
-                    hover: Some(std::sync::Arc::new(Text::literal("new"))),
-                    ..Style::default()
-                });
+        let kept = Text::from(
+            json!({"text":"label", "hover_event":{"action":"show_text", "value":"old"}}),
+        )
+        .with_style(&Style {
+            hover: Some(std::sync::Arc::new(Text::literal("new"))),
+            ..Style::default()
+        });
         let expected = vec![Span::new(
             "label",
             Style {
@@ -1664,10 +1604,10 @@ mod tests {
                 ..Style::default()
             },
         )];
-        assert_eq!(legacy.spans, expected);
-        assert_eq!(Text::from(legacy.component()).spans, expected);
+        assert_eq!(kept.spans, expected);
+        assert_eq!(Text::from(kept.component()).spans, expected);
         assert_eq!(
-            origins(legacy.spans[0].style.hover.as_ref().unwrap()),
+            origins(kept.spans[0].style.hover.as_ref().unwrap()),
             [Origin::Remote]
         );
     }
@@ -1973,13 +1913,10 @@ mod tests {
             format_translation("100%% sure %s", &a).plain(),
             "100% sure Steve"
         );
-        // Missing arguments or unknown conversions show the template.
+        // Missing arguments, unknown conversions and a stray percent sign show the template.
         assert_eq!(format_translation("%s %s %s", &a).plain(), "%s %s %s");
         assert_eq!(format_translation("%d", &a).plain(), "%d");
-        assert_eq!(
-            format_translation("50% off %s", &a).plain(),
-            "50% off Steve"
-        );
+        assert_eq!(format_translation("50% off %s", &a).plain(), "50% off %s");
         assert_eq!(format_translation("end %", &a).plain(), "end %");
         let t = format_translation("%s was slain by %s", &a);
         assert_eq!(t.rendered.spans.last().unwrap().style.color, Some(RED));
@@ -1991,6 +1928,9 @@ mod tests {
         assert_eq!(t.rendered.spans[0].style.color, Some(GREEN));
         assert!(t.rendered.spans[1].style.is_bold());
         assert_eq!(t.rendered.spans[2].style, Style::default());
+        // `Character.toLowerCase` maps the Kelvin sign to `k`.
+        let kelvin = Text::legacy("§\u{212a}x");
+        assert_eq!(kelvin.rendered.spans[0].style.obfuscated, Some(true));
         let t = Text::literal("x")
             .append(Text::colored("y", GOLD))
             .with_color(RED);

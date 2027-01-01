@@ -7,14 +7,7 @@ pub fn lerp(alpha: f32, p0: f32, p1: f32) -> f32 {
 }
 /// `Mth.wrapDegrees(float)`.
 pub fn wrap_degrees(angle: f32) -> f32 {
-    let mut normalized = angle % 360.0;
-    if normalized >= 180.0 {
-        normalized -= 360.0;
-    }
-    if normalized < -180.0 {
-        normalized += 360.0;
-    }
-    normalized
+    crate::mth::wrap_degrees_f32(angle)
 }
 /// What `AbstractClientPlayer.getFieldOfViewModifier` reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,7 +115,7 @@ impl CameraEntity {
         if partial == 1.0 {
             self.y_rot
         } else {
-            self.y_rot_o + partial * wrap_degrees(self.y_rot - self.y_rot_o)
+            crate::mth::rot_lerp_f32(partial, self.y_rot_o, self.y_rot)
         }
     }
 }

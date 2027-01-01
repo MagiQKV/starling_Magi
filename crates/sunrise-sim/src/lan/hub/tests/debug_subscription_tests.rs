@@ -28,7 +28,8 @@ fn a_request_is_stored_and_only_an_operator_is_a_tick_time_subscriber() {
 fn the_tick_time_snapshot_counts_joined_live_network_players_including_respawns() {
     let mut hub = standing(false, vec![request(vec![0])]);
     let conn = hub.guests[0].conn;
-    hub.ops.insert(hub.guests[0].uuid, 4);
+    let uuid = hub.guests[0].uuid;
+    hub.ops.insert(uuid, 4);
     drain(&mut hub);
     assert_eq!(hub.tick_time_subscribers(), [conn]);
 
@@ -62,7 +63,8 @@ fn a_closed_outbox_stops_counting_before_the_hub_sees_the_disconnect() {
 #[test]
 fn an_empty_request_unsubscribes_and_other_ids_do_not_subscribe() {
     let mut hub = standing(false, vec![request(vec![0]), request(vec![])]);
-    hub.ops.insert(hub.guests[0].uuid, 4);
+    let uuid = hub.guests[0].uuid;
+    hub.ops.insert(uuid, 4);
     drain(&mut hub);
     assert!(hub.guests[0].debug_subscriptions.is_empty());
     assert!(hub.tick_time_subscribers().is_empty());
@@ -73,10 +75,11 @@ fn an_empty_request_unsubscribes_and_other_ids_do_not_subscribe() {
 #[test]
 fn a_cleared_request_survives_the_frozen_inbox() {
     let mut hub = standing(false, vec![request(vec![])]);
-    hub.ops.insert(hub.guests[0].uuid, 4);
+    let uuid = hub.guests[0].uuid;
+    hub.ops.insert(uuid, 4);
     hub.guests.update(0, |g| g.debug_subscriptions = vec![0]);
 
-    hub.keep_acknowledgements(0, &mut Vec::new());
+    hub.hub.keep_acknowledgements(0, &mut Vec::new(), &hub.slab);
     assert_eq!(
         hub.guests[0].debug_subscriptions,
         [0],

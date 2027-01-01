@@ -4,27 +4,208 @@
 //! the default pose, the hit wobble and humanoid armor layers.
 use super::InteractTarget;
 use super::entity::Entity;
-use crate::game::server_side::lan_entities::{advance_entity_id_counter, candidate_entity_id};
+use super::paintings::with_invisible;
+use crate::game::deflect::with_flag;
+use crate::game::server_side::creatures_server::borrowed_tick::drain_effect_latches;
+use crate::game::server_side::{
+    ServerTurn,
+    lan_entities::{advance_entity_id_counter, candidate_entity_id},
+    loot_rolls::{DamageRoll, EntityRoll, Subject},
+};
 use sunrise_core::{
     geometry::{Aabb, Vec3},
     random::RandomSource,
 };
-use sunrise_game_data::Result;
+use sunrise_game_data::{Result, scoreboard::json_to_tag};
 use sunrise_gameplay_common::game::armor_stands_common::{TYPE_ID, swap_with_equipment_slot};
-use sunrise_gameplay_common::game::native_ticks::NativeTicksGameExt1 as _;
-use sunrise_gameplay_common::game::transactions::entities::EntityRemovalGameExt as _;
+use sunrise_gameplay_common::game::resident_state::LevelBodies;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::{
     entities::ArmorStand,
-    join_seq::JoinSeq,
-    mobs::{Species, Who},
+    mobs::Who,
+    store::{
+        base::{BaseFlags, DEFAULT_MAX_AIR, EntityBase, RemovalReason, SHARED_FLAG_ON_FIRE},
+        classes_generated::{ArmorStandC, EntityC, LivingEntityC},
+        entity_store::{FamilyBody, ServerEdit},
+        family::Family,
+        key::EntityKey,
+        occupant::ServerOccupant,
+        synced::types::SlotComponent,
+    },
 };
+
+/// `ArmorStand.DATA_CLIENT_FLAGS`'s `isSmall`, `isShowArms`, `isNoBasePlate` and `isMarker` bits.
+const FLAG_SMALL: u8 = 1;
+const FLAG_SHOW_ARMS: u8 = 4;
+const FLAG_NO_BASE_PLATE: u8 = 8;
+const FLAG_MARKER: u8 = 16;
+
+/// The live stand a wire id names in the installed level.
+fn stand_key_by_id(lp: &ServerTurn, id: u32) -> Option<EntityKey> {
+    let key = lp
+        .common
+        .lv
+        .store
+        .by_id(mod_api::EntityId::new(id)?)?
+        .entity_key()?;
+    lp.common
+        .lv
+        .bodies
+        .armor_stands
+        .contains(key)
+        .then_some(key)
+}
+
+/// The base and stand body of the live stand `key`.
+fn stand_row(lp: &ServerTurn, key: EntityKey) -> Option<(&EntityBase, &ArmorStand)> {
+    let base = lp.common.lv.store.base(key).filter(|b| !b.is_removed())?;
+    Some((base, lp.common.lv.bodies.armor_stands.get(key)?))
+}
+
+/// The id, position, velocity, fall distance and fire ticks of the live stand `key`.
+fn stand_motion(lp: &ServerTurn, key: EntityKey) -> Option<(u32, Vec3, Vec3, f64, i32)> {
+    let (base, _) = stand_row(lp, key)?;
+    Some((
+        base.id.get(),
+        base.position(),
+        base.velocity,
+        base.fall_distance,
+        base.fire_ticks,
+    ))
+}
+
+/// `ArmorStand.onSyncedDataUpdated(DATA_CLIENT_FLAGS)`: the stand takes the flag byte's four flags and works out its physics again.
+pub(crate) fn armor_stand_sync_client_flags(
+    edit: &mut ServerEdit<'_>,
+    bodies: &mut LevelBodies,
+    at: ServerOccupant,
+) {
+    let Some(key) = at.entity_key() else {
+        return;
+    };
+    let Some(flags) = edit
+        .body(key)
+        .and_then(FamilyBody::armor_stand_client_flags)
+    else {
+        return;
+    };
+    let flags = flags as u8;
+    let Some(stand) = bodies.armor_stands.get_mut(key) else {
+        return;
+    };
+    let marker = flags & FLAG_MARKER != 0;
+    stand.small = flags & FLAG_SMALL != 0;
+    stand.show_arms = flags & FLAG_SHOW_ARMS != 0;
+    stand.no_base_plate = flags & FLAG_NO_BASE_PLATE != 0;
+    if stand.marker != marker {
+        stand.marker = marker;
+        stand.no_physics = None;
+    }
+    let no_physics = stand.no_physics();
+    let held_answer = stand
+        .size_answer
+        .filter(|answer| answer.size.is_some() && answer.vanilla == stand.default_dimensions());
+    if let Some(answer) = held_answer
+        && let Some(position) = edit.base(key).map(|base| base.position())
+    {
+        let [width, height, eye] = answer.effective();
+        edit.set_bounds(at, width, height, eye, stand.bounds_at(position));
+    }
+    if let Some((mut actor, _)) = edit.turn_view(key) {
+        actor.flags_mut().set(BaseFlags::NO_PHYSICS, no_physics);
+    }
+}
+
+/// Packs a stand's four client flags into `ArmorStand.DATA_CLIENT_FLAGS`.
+fn client_flags_of(stand: &ArmorStand) -> i8 {
+    let bit = |on: bool, flag: u8| if on { flag } else { 0 };
+    (bit(stand.small, FLAG_SMALL)
+        | bit(stand.show_arms, FLAG_SHOW_ARMS)
+        | bit(stand.no_base_plate, FLAG_NO_BASE_PLATE)
+        | bit(stand.marker, FLAG_MARKER)) as i8
+}
+
+/// Writes every synced slot of the stand `key` from its legacy row, then drains the effect latches the writes set.
+fn write_stand_slots(edit: &mut ServerEdit<'_>, bodies: &mut LevelBodies, key: EntityKey) {
+    let Some(stand) = bodies.armor_stands.get(key) else {
+        return;
+    };
+    let name = stand
+        .custom_name
+        .as_ref()
+        .map(|name| SlotComponent(json_to_tag(&name.component())));
+    let (air, health, flags, pose) = (stand.air, stand.health, client_flags_of(stand), stand.pose);
+    let (invisible, name_visible, no_gravity) =
+        (stand.invisible, stand.name_visible, stand.no_gravity);
+    let at = ServerOccupant::Entity(key);
+    let on_fire = edit
+        .base(key)
+        .is_some_and(|b| b.fire_ticks > 0 || b.flags.contains(BaseFlags::HAS_VISUAL_FIRE));
+    if let Some(mut synced) = edit.synced(at) {
+        if let Some(mut view) = synced.view::<EntityC>() {
+            let shared = with_invisible(view.get(EntityC::DATA_SHARED_FLAGS_ID), invisible);
+            let _ = view.set(
+                EntityC::DATA_SHARED_FLAGS_ID,
+                with_flag(shared, SHARED_FLAG_ON_FIRE as i8, on_fire),
+            );
+            let _ = view.set(EntityC::DATA_AIR_SUPPLY_ID, air);
+            let _ = view.set(EntityC::DATA_CUSTOM_NAME, name);
+            let _ = view.set(EntityC::DATA_CUSTOM_NAME_VISIBLE, name_visible);
+            let _ = view.set(EntityC::DATA_NO_GRAVITY, no_gravity);
+        }
+        if let Some(mut view) = synced.view::<LivingEntityC>() {
+            let _ = view.set(LivingEntityC::DATA_HEALTH_ID, health);
+        }
+        if let Some(mut view) = synced.view::<ArmorStandC>() {
+            let _ = view.set(ArmorStandC::DATA_CLIENT_FLAGS, flags);
+            let _ = view.set(ArmorStandC::DATA_HEAD_POSE, pose[0]);
+            let _ = view.set(ArmorStandC::DATA_BODY_POSE, pose[1]);
+            let _ = view.set(ArmorStandC::DATA_LEFT_ARM_POSE, pose[2]);
+            let _ = view.set(ArmorStandC::DATA_RIGHT_ARM_POSE, pose[3]);
+            let _ = view.set(ArmorStandC::DATA_LEFT_LEG_POSE, pose[4]);
+            let _ = view.set(ArmorStandC::DATA_RIGHT_LEG_POSE, pose[5]);
+        }
+    }
+    drain_effect_latches(edit, bodies, at);
+    if let Some(no_physics) = bodies.armor_stands.get(key).map(ArmorStand::no_physics)
+        && let Some((mut actor, _)) = edit.turn_view(key)
+    {
+        actor.flags_mut().set(BaseFlags::NO_PHYSICS, no_physics);
+    }
+}
+
+/// Writes the stand `key`'s `Entity.airSupply` and `LivingEntity.DATA_HEALTH_ID` after the tick or a hit changed them.
+fn write_stand_vitals(edit: &mut ServerEdit<'_>, bodies: &LevelBodies, key: EntityKey) {
+    let Some(stand) = bodies.armor_stands.get(key) else {
+        return;
+    };
+    let (air, health) = (stand.air, stand.health);
+    let on_fire = edit
+        .base(key)
+        .is_some_and(|b| b.fire_ticks > 0 || b.flags.contains(BaseFlags::HAS_VISUAL_FIRE));
+    let Some(mut synced) = edit.synced(ServerOccupant::Entity(key)) else {
+        return;
+    };
+    if let Some(mut view) = synced.view::<EntityC>() {
+        let shared = view.get(EntityC::DATA_SHARED_FLAGS_ID);
+        let _ = view.set(
+            EntityC::DATA_SHARED_FLAGS_ID,
+            with_flag(shared, SHARED_FLAG_ON_FIRE as i8, on_fire),
+        );
+        let _ = view.set(EntityC::DATA_AIR_SUPPLY_ID, air);
+    }
+    if let Some(mut view) = synced.view::<LivingEntityC>() {
+        let _ = view.set(LivingEntityC::DATA_HEALTH_ID, health);
+    }
+}
+
 /// Build the living-drops input at the loot-source boundary, before equipment pops.
 pub(in crate::game::server_side) fn armor_stand_dying_drops<'a>(
     stand: &ArmorStand,
+    at: Vec3,
     mob_drops: bool,
     dying: sunrise_gameplay_common::game::creatures::DyingDrops<'a>,
-    roll: impl FnOnce(&str) -> Vec<sunrise_world::loot::LootStack>,
+    roll: impl FnOnce(&str) -> Vec<ItemStack>,
 ) -> (
     sunrise_gameplay_common::game::creatures::DyingDrops<'a>,
     Vec<(ItemStack, [f64; 3])>,
@@ -33,18 +214,9 @@ pub(in crate::game::server_side) fn armor_stand_dying_drops<'a>(
         Vec::new()
     } else {
         roll("minecraft:entities/armor_stand")
-            .iter()
-            .filter(|stack| !stack.is_empty())
-            .map(|stack| {
-                (
-                    sunrise_gameplay_common::game::creatures::from_loot(stack),
-                    [
-                        stand.core.position.x,
-                        stand.core.position.y,
-                        stand.core.position.z,
-                    ],
-                )
-            })
+            .into_iter()
+            .filter(|stack| stack.count > 0 && &*stack.item != "minecraft:air")
+            .map(|stack| (stack, [at.x, at.y, at.z]))
             .collect()
     };
     (dying, stacks)
@@ -57,36 +229,24 @@ pub(in crate::game) mod death_loot_tests {
     #[test]
     fn loot_source_stacks_reach_dying_drops_and_obey_gates() {
         for (small, mob_drops) in [(false, true), (true, true), (false, false), (true, false)] {
-            let mut stand = ArmorStand::new(42, Vec3::new(1.5, 64.0, -2.5), 0.0);
+            let at = Vec3::new(1.5, 64.0, -2.5);
+            let mut stand = ArmorStand::new(at, 0.0);
             stand.small = small;
             let dying = sunrise_gameplay_common::game::creatures::DyingDrops {
-                entity: stand.core.id,
+                entity: 42,
                 kind: "minecraft:armor_stand",
                 player: None,
                 source: None,
                 recently_hit: false,
             };
             let mut called = false;
-            let (dying, stacks) = armor_stand_dying_drops(&stand, mob_drops, dying, |table| {
+            let (dying, stacks) = armor_stand_dying_drops(&stand, at, mob_drops, dying, |table| {
                 assert_eq!(table, "minecraft:entities/armor_stand");
                 called = true;
-                // A fake table source; no prepared vanilla resources or Game required.
-                let stack = sunrise_world::loot::LootStack {
-                    item: "minecraft:stick".into(),
-                    count: 3,
-                    damage: 0,
-                    enchantments: Vec::new(),
-                    potion: None,
-                    map: false,
-                    exploration: None,
-                    ominous_amplifier: None,
-                    stew_effects: Vec::new(),
-                    names: Vec::new(),
-                    components: Vec::new(),
-                };
-                let mut empty = stack.clone();
-                empty.count = 0;
-                vec![stack, empty]
+                vec![
+                    ItemStack::new("minecraft:stick", 3),
+                    ItemStack::new("minecraft:stick", 0),
+                ]
             });
             assert_eq!(dying.entity, 42);
             assert_eq!(dying.kind, "minecraft:armor_stand");
@@ -146,38 +306,130 @@ pub(in crate::game::server_side) fn armor_stand_cart_shove(
     })
 }
 impl crate::game::ServerGame<'_> {
-    #[inline(always)]
-    fn install_player_stand_after_stack_config(
+    /// Admits a stand the server built into the level's store, with its body in the stand column.
+    pub fn admit_new_armor_stand(
         &mut self,
-        stand: sunrise_sim::entities::ArmorStand,
+        lp: &mut ServerTurn,
+        mut base: EntityBase,
+        cold: sunrise_sim::store::cold::ColdBase,
+        stand: ArmorStand,
+    ) -> EntityKey {
+        base.flags.set(BaseFlags::NO_PHYSICS, stand.no_physics());
+        let bounds = stand.bounds_at(base.position());
+        let kind = base.kind;
+        let key = crate::game::server_side::entity_io::admit_loaded_body(
+            self,
+            lp,
+            base,
+            cold,
+            bounds,
+            FamilyBody::for_kind(kind),
+            &[],
+            true,
+            move |bodies, key| {
+                bodies.armor_stands.insert(key, stand);
+            },
+        )
+        .expect("a new armor stand's id and UUID are free in its pinned level");
+        self.sync_family_slots(lp, key);
+        key
+    }
+
+    /// Writes every synced slot of the stand `key` from its row, then drains the latches the writes set.
+    pub(in crate::game) fn sync_stand_slots(&mut self, lp: &mut ServerTurn, key: EntityKey) {
+        self.edit_server_with_bodies(lp, |edit, bodies| write_stand_slots(edit, bodies, key));
+    }
+
+    /// Writes the stand `key`'s air and health slots from its row, after the tick or a hit changed them.
+    pub(in crate::game) fn sync_stand_vitals(&mut self, lp: &mut ServerTurn, key: EntityKey) {
+        let store = &lp.common.lv.store;
+        let (Some(stand), Some(base)) =
+            (lp.common.lv.bodies.armor_stands.get(key), store.base(key))
+        else {
+            return;
+        };
+        let held_health = store.body(key).and_then(FamilyBody::health);
+        let on_fire = base.fire_ticks > 0 || base.flags.contains(BaseFlags::HAS_VISUAL_FIRE);
+        if base.synced().air == stand.air
+            && held_health == Some(stand.health)
+            && base.synced().shared_flag(SHARED_FLAG_ON_FIRE) == on_fire
+        {
+            return;
+        }
+        self.edit_server_with_bodies(lp, |edit, bodies| write_stand_vitals(edit, bodies, key));
+    }
+
+    /// Writes the stand `key`'s moved position, velocity, fall distance, fire and ground state through one store edit.
+    fn commit_stand_motion(
+        &mut self,
+        lp: &mut ServerTurn,
+        key: EntityKey,
+        (pos, vel, fall, fire): (Vec3, Vec3, f64, i32),
+        on_ground: bool,
     ) {
-        self.common.entities.armor_stands.push(stand);
+        let no_physics = lp
+            .common
+            .lv
+            .bodies
+            .armor_stands
+            .get(key)
+            .is_some_and(ArmorStand::no_physics);
+        let mut edit = self.edit_server(lp);
+        if edit.base(key).is_some_and(|b| b.position() != pos) {
+            let _ = edit.set_position(ServerOccupant::Entity(key), pos);
+        }
+        if let Some((mut actor, _)) = edit.turn_view(key) {
+            actor.set_velocity(vel);
+            actor.set_fall_distance(fall);
+            actor.set_fire_ticks(fire);
+            actor.set_on_ground(on_ground);
+            actor.flags_mut().set(BaseFlags::NO_PHYSICS, no_physics);
+        }
     }
 
     /// `ArmorStandItem.useOn`.
     pub(in crate::game::server_side) fn place_armor_stand(
         &mut self,
+        lp: &mut ServerTurn,
         hit: &super::Hit,
         stack: &ItemStack,
     ) -> bool {
         if &*stack.item != "minecraft:armor_stand" {
             return false;
         }
-        let Some((pos, mut stand, uuid)) = self.common.armor_stand_spawn(hit, stack) else {
+        let Some((pos, mut stand, uuid, random)) =
+            self.common.armor_stand_spawn(&lp.common, hit, stack)
+        else {
             return false;
         };
-        stand.core.id = candidate_entity_id(self.server.next_entity);
+        let id = candidate_entity_id(self.server.next_entity);
+        let Some(entity_id) = mod_api::EntityId::new(id) else {
+            return false;
+        };
+        let yaw = stand.body_yaw;
         // EntityType.create(.., tryMoveDown, movedUp): the new stand falls onto what is under it,
         // up to two blocks (a bottom slab, the block under replaced grass).
-        let drop = self.drop_offset_from(0.5, 1.975, (pos[0], pos[1], pos[2]), true);
-        stand.core.position.y = f64::from(pos[1]) + drop;
-        stand.previous = stand.core.position;
+        let drop = self.drop_offset_from(lp, 0.5, 1.975, (pos[0], pos[1], pos[2]), true);
+        let mut foot = Vec3::new(
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + drop,
+            f64::from(pos[2]) + 0.5,
+        );
+        stand.previous = foot;
         // `EntityType.createDefaultStackConfig`: the item's `custom_data`, then its
         // `entity_data` merged over the stand; `ArmorStandItem.useOn` then snaps it
         // to the placement yaw with pitch 0.
+        let mut base = EntityBase::new(
+            entity_id,
+            mod_api::__private::entity_types::ARMOR_STAND,
+            uuid,
+            foot,
+            DEFAULT_MAX_AIR,
+        );
+        base.yaw = yaw;
         let own = sunrise_sim::entity_nbt::armor_stand_to_nbt(
             &stand,
-            [0; 4],
+            &base,
             None,
             self.common.res.items(),
         );
@@ -186,29 +438,26 @@ impl crate::game::ServerGame<'_> {
             "minecraft:armor_stand",
             &own,
         );
-        if let Some(mut loaded) = sunrise_sim::entity_nbt::armor_stand_from_nbt(&raw, stand.core.id)
+        let mut velocity = Vec3::ZERO;
+        let mut fall = 0.0;
+        if let Some((mut loaded, at, motion, _, loaded_fall)) =
+            sunrise_sim::entity_nbt::armor_stand_from_nbt(&raw)
         {
             loaded.first_tick = stand.first_tick;
-            loaded.random = stand.random;
-            loaded.yaw = stand.yaw;
-            loaded.body_yaw = stand.body_yaw;
             loaded.previous_yaw = stand.previous_yaw;
+            loaded.body_yaw = stand.body_yaw;
             loaded.previous_body_yaw = stand.previous_body_yaw;
-            loaded.pitch = 0.0;
             loaded.previous_pitch = 0.0;
-            loaded.previous = loaded.core.position;
-            stand = loaded;
+            loaded.previous = at;
+            (stand, foot, velocity, fall) = (loaded, at, motion, loaded_fall);
         }
         if let sunrise_core::nbt::Tag::Compound(map) = &mut raw {
             map.remove(&"UUID".into());
         }
-        self.common.persist.raw.insert(stand.core.id, raw);
-        let foot = stand.core.position;
         // EntityType.create's spawn yaw, `level.getRandom().nextFloat() * 360`, before
         // ArmorStandItem.useOn turns the stand to face the player.
-        self.common.world.random.next_float();
+        lp.common.lv.world.random.get_mut().next_float();
         advance_entity_id_counter(&mut self.server.next_entity);
-        self.common.persist.uuids.insert(stand.core.id, uuid);
         self.server_play_sound(
             "minecraft:entity.armor_stand.place",
             [foot.x, foot.y, foot.z],
@@ -216,20 +465,38 @@ impl crate::game::ServerGame<'_> {
             0.8,
         );
         // ArmorStandItem.useOn: the stand's ENTITY_PLACE, by the player.
-        let ctx = self.player_context(None);
-        self.post_game_event("minecraft:entity_place", [foot.x, foot.y, foot.z], ctx);
-        self.common
+        let ctx = self.player_context(lp, None);
+        self.post_game_event(lp, "minecraft:entity_place", [foot.x, foot.y, foot.z], ctx);
+        lp.common
+            .lv
             .world
             .modified
             .insert((pos[0] >> 4, pos[2] >> 4));
-        self.install_player_stand_after_stack_config(stand);
-        if !self.common.creative {
-            self.consume_held();
+        let mut base = EntityBase::new(
+            entity_id,
+            mod_api::__private::entity_types::ARMOR_STAND,
+            uuid,
+            foot,
+            DEFAULT_MAX_AIR,
+        );
+        base.yaw = yaw;
+        base.velocity = velocity;
+        base.fall_distance = fall;
+        let stand_key = self.admit_new_armor_stand(
+            lp,
+            base,
+            sunrise_sim::store::cold::ColdBase::with_random(random),
+            stand,
+        );
+        self.edit_server(lp).replace_raw(stand_key, Some(raw));
+        self.lan_add_joined(lp, stand_key);
+        if !lp.common.pl.creative {
+            self.consume_held(lp);
         }
         // ItemStack.useOn counts the use.
-        self.award_stat("used", &stack.item, 1);
+        self.award_stat(lp, "used", &stack.item, 1);
         // ArmorStandItem.useOn returns SUCCESS: the hand swings.
-        self.swing_arm();
+        self.swing_arm(lp);
         true
     }
     pub(in crate::game::server_side) fn equipment_slot(&self, stack: &ItemStack) -> usize {
@@ -250,69 +517,79 @@ impl crate::game::ServerGame<'_> {
     }
     /// `ArmorStand.interactAt` for the stand under the crosshair, or for the
     /// stand a guest's interact packet named (its client's click point).
-    pub fn interact_armor_stand(&mut self, target: Option<InteractTarget>) -> bool {
-        let Some((mut i, d, point)) = (match target {
+    pub fn interact_armor_stand(
+        &mut self,
+        lp: &mut ServerTurn,
+        target: Option<InteractTarget>,
+    ) -> bool {
+        let Some((mut key, d, point)) = (match target {
             // interactAt gets the packet's location, measured from the stand's
             // position, so getClickedSlot reads the height the client clicked.
-            Some(t) => sunrise_gameplay_common::game::item_actions::named_entity(
-                &self.common.entities.armor_stands,
-                t.id,
-                |a| a.core.id,
-            )
-            .map(|i| {
-                let p = self.common.entities.armor_stands[i].core.position;
-                (
-                    i,
-                    0.0,
-                    [
-                        p.x + t.location[0],
-                        p.y + t.location[1],
-                        p.z + t.location[2],
-                    ],
-                )
-            }),
-            None => self.armor_stand_hit(),
+            Some(t) => u32::try_from(t.id)
+                .ok()
+                .and_then(|id| stand_key_by_id(lp, id))
+                .and_then(|key| {
+                    let p = lp.common.lv.store.base(key)?.position();
+                    Some((
+                        key,
+                        0.0,
+                        [
+                            p.x + t.location[0],
+                            p.y + t.location[1],
+                            p.z + t.location[2],
+                        ],
+                    ))
+                }),
+            None => self.armor_stand_hit(lp),
         }) else {
             return false;
         };
         // Only a client's own pick is stopped by a block: the range check passed.
-        if target.is_none() && !self.before_block(d) {
+        if target.is_none() && !self.before_block(lp, d) {
             return false;
         }
-        let held = self.common.held().cloned();
+        let held = self.common.held(&lp.common).cloned();
         if let Some(stack) = held.as_ref().filter(|h| &*h.item == "minecraft:name_tag") {
-            let stand = &mut self.common.entities.armor_stands[i];
+            let Some((id, p)) = lp
+                .common
+                .lv
+                .store
+                .base(key)
+                .map(|base| (base.id.get(), base.position()))
+            else {
+                return false;
+            };
+            let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) else {
+                return false;
+            };
             let alive = stand.health > 0.0;
             if !stand.name_with_tag(stack) {
                 return false;
             }
-            let id = stand.core.id;
-            let at = [
-                stand.core.position.x,
-                stand.core.position.y,
-                stand.core.position.z,
-            ];
+            let at = [p.x, p.y, p.z];
             let name = stand.custom_name.as_ref().map(|name| name.plain());
             if alive {
                 // `Player.interactOn` gives a creative player the count back.
-                self.consume_held();
+                self.consume_held(lp);
                 if let (Some(player), Some(player_name), Some(name)) = (
-                    self.server.lan_acting_uuid,
-                    self.server.lan_acting_name.clone(),
+                    self.server.players.actor_uuid(),
+                    self.server.players.actor_name().map(str::to_owned),
                     name,
                 ) {
-                    self.native_player_name_entity(player, &player_name, id, &name);
+                    self.native_player_name_entity(lp, player, &player_name, id, &name);
                 }
             }
             // `Player.interactOn`: the tag consumed the use, so the stand
             // posts `gameEvent(GameEvent.ENTITY_INTERACT)` from the player,
             // alive or not (`NameTagItem` succeeds either way).
-            let ctx = self.who_context(Some(Who::Player), None);
-            self.post_game_event("minecraft:entity_interact", at, ctx);
-            self.swing_arm();
+            let ctx = self.who_context(lp, Some(Who::Player), None);
+            self.post_game_event(lp, "minecraft:entity_interact", at, ctx);
+            self.swing_arm(lp);
             return true;
         }
-        let a = &self.common.entities.armor_stands[i];
+        let Some((base, a)) = stand_row(lp, key) else {
+            return false;
+        };
         let slot = match &held {
             Some(h) => {
                 let slot = self.equipment_slot(h);
@@ -325,7 +602,7 @@ impl crate::game::ServerGame<'_> {
             }
             None => {
                 // getClickedSlot by the height of the click.
-                let y = (point[1] - a.core.position.y) / if a.small { 0.5 } else { 1.0 };
+                let y = (point[1] - base.position().y) / if a.small { 0.5 } else { 1.0 };
                 let has = |s: usize| a.equipment[s].is_some();
                 let small = a.small;
                 if y >= 0.1 && y < 0.1 + if small { 0.8 } else { 0.45 } && has(2) {
@@ -358,7 +635,7 @@ impl crate::game::ServerGame<'_> {
         if a.swap_locked(slot) {
             return false;
         }
-        let current = self.common.entities.armor_stands[i].equipment[slot].clone();
+        let current = a.equipment[slot].clone();
         if held.is_none() && current.is_none() {
             return false;
         }
@@ -370,91 +647,105 @@ impl crate::game::ServerGame<'_> {
         if moves
             && target.is_some()
             && let (Some(player), Some(name)) = (
-                self.server.lan_acting_uuid,
-                self.server.lan_acting_name.clone(),
+                self.server.players.actor_uuid(),
+                self.server.players.actor_name().map(str::to_owned),
             )
         {
-            let stand = self.common.entities.armor_stands[i].core.id as i32;
+            let stand_id = base.id.get();
             let slot_name = ["mainhand", "offhand", "feet", "legs", "chest", "head"][slot];
             let mut cancel = false;
-            self.native_armor_stand_manipulate(player, &name, stand, slot_name, &mut cancel);
+            self.native_armor_stand_manipulate(
+                lp,
+                player,
+                &name,
+                stand_id as i32,
+                slot_name,
+                &mut cancel,
+            );
             if cancel {
                 return true;
             }
             // The listener had the game in its hands: find the stand again by
             // its id and check the click's facts. A change spends the click.
-            let Some(now) = sunrise_gameplay_common::game::item_actions::named_entity(
-                &self.common.entities.armor_stands,
-                stand,
-                |a| a.core.id,
-            ) else {
+            let Some(now) = stand_key_by_id(lp, stand_id) else {
                 return true;
             };
-            let stand = &self.common.entities.armor_stands[now];
+            let Some((_, stand)) = stand_row(lp, now) else {
+                return true;
+            };
             if !Self::same_item_and_count(stand.equipment[slot].as_ref(), current.as_ref())
-                || !Self::same_item_and_count(self.common.held(), held.as_ref())
+                || !Self::same_item_and_count(self.common.held(&lp.common), held.as_ref())
                 || stand.swap_locked(slot)
             {
                 return true;
             }
-            i = now;
+            key = now;
         }
         // ArmorStand.swapItem.
         match held {
             // A player with infinite materials puts a copy of one on an empty
             // slot and keeps the stack.
-            Some(h) if self.common.creative && current.is_none() => {
-                self.common.entities.armor_stands[i].equipment[slot] =
-                    Some(ItemStack { count: 1, ..h });
+            Some(h) if lp.common.pl.creative && current.is_none() => {
+                if let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) {
+                    stand.equipment[slot] = Some(ItemStack { count: 1, ..h });
+                }
             }
             Some(h) if h.count > 1 => {
                 if current.is_some() {
                     return true;
                 }
-                self.common.entities.armor_stands[i].equipment[slot] = Some(ItemStack {
-                    count: 1,
-                    ..h.clone()
-                });
-                *self.common.held_mut() = Some(ItemStack {
+                if let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) {
+                    stand.equipment[slot] = Some(ItemStack {
+                        count: 1,
+                        ..h.clone()
+                    });
+                }
+                *self.common.held_mut(&mut lp.common) = Some(ItemStack {
                     count: h.count - 1,
                     ..h
                 });
             }
             h => {
-                self.common.entities.armor_stands[i].equipment[slot] = h;
-                *self.common.held_mut() = current;
+                if let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) {
+                    stand.equipment[slot] = h;
+                }
+                *self.common.held_mut(&mut lp.common) = current;
             }
         }
-        let p = self.common.entities.armor_stands[i].core.position;
-        self.common
+        let Some(p) = lp.common.lv.store.base(key).map(|base| base.position()) else {
+            return true;
+        };
+        lp.common
+            .lv
             .world
             .modified
             .insert(((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4));
-        self.swing_arm();
+        self.swing_arm(lp);
         true
     }
     /// `ArmorStand.hurtServer` from a player attack.
-    pub(in crate::game::server_side) fn attack_armor_stand(&mut self) -> bool {
-        let Some((i, d, _)) = self.armor_stand_hit() else {
+    pub(in crate::game::server_side) fn attack_armor_stand(&mut self, lp: &mut ServerTurn) -> bool {
+        let Some((key, d, _)) = self.armor_stand_hit(lp) else {
             return false;
         };
-        if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
+        if !self.before_block(lp, d) || self.mob_hit(lp).is_some_and(|m| m.1 < d) {
             return false;
         }
-        let ((_, scale, crit, magic), admitted) = self.melee_damage_with_admission(
-            "minecraft:armor_stand",
-            true,
-            Some(self.common.entities.armor_stands[i].core.id),
-        );
-        let sweep = self.sweep_before_hit("minecraft:armor_stand", crit);
-        let hurt = self.hit_armor_stand(i, |g, area, id| {
+        let Some(stand_id) = lp.common.lv.store.base(key).map(|b| b.id.get()) else {
+            return false;
+        };
+        let ((_, scale, crit, magic), admitted) =
+            self.melee_damage_with_admission(lp, "minecraft:armor_stand", true, Some(stand_id));
+        let sweep = self.sweep_before_hit(lp, "minecraft:armor_stand", crit);
+        let hurt = self.hit_armor_stand(lp, key, |g, lp, area, id| {
             let knockback = if admitted {
-                g.extra_knockback("minecraft:armor_stand", id, scale, None)
+                g.extra_knockback(lp, "minecraft:armor_stand", id, scale, None)
                     .0
             } else {
                 0.0
             };
             g.attack_effects(
+                lp,
                 area,
                 sweep,
                 Some(id as i32),
@@ -462,60 +753,60 @@ impl crate::game::ServerGame<'_> {
                 super::mace::Spared::Stand(id),
                 magic.then_some(id as i32),
             );
-            g.special_attack_slowdown(knockback);
+            g.special_attack_slowdown(lp, knockback);
             if admitted {
-                g.remember_player_target(Some(id));
+                g.remember_player_target(lp, Some(id));
             }
         });
         // Player.onAttack: the hit starts the attack strength again, hurt or
         // not (skipAttackInteraction only asks mayInteract).
-        self.server.attack_ticks = 0;
+        lp.pl.attack_ticks = 0;
         if hurt {
             if admitted {
-                self.special_attack_exhaustion();
+                self.special_attack_exhaustion(lp);
             }
-            self.swing_arm();
+            self.swing_arm(lp);
         }
         hurt
     }
-    /// A player's attack on the stand `i` once it is picked: the stand's own
+    /// A player's attack on the stand `key` once it is picked: the stand's own
     /// hurt, `before_weapon` (the attack's sounds and particles, given the
     /// stand's box and id) and `Player.itemAttackInteraction`, which treats
     /// the stand as a living target: the held weapon's hit and post-attack
     /// effects.
     pub(in crate::game::server_side) fn hit_armor_stand(
         &mut self,
-        i: usize,
-        before_weapon: impl FnOnce(&mut Self, Aabb, u32),
+        lp: &mut ServerTurn,
+        key: EntityKey,
+        before_weapon: impl FnOnce(&mut Self, &mut ServerTurn, Aabb, u32),
     ) -> bool {
         // The stand's box, id and place, before the hit may remove it.
-        let (area, id) = (
-            self.common.entities.armor_stands[i].bounds(),
-            self.common.entities.armor_stands[i].core.id,
-        );
-        let (center, on_ground) = (
-            self.common.entities.armor_stands[i].core.position,
-            self.common.entities.armor_stands[i].ground.on_ground,
-        );
-        let hurt = self.punch_armor_stand(i);
+        let Some((base, stand)) = stand_row(lp, key) else {
+            return false;
+        };
+        let (id, center) = (base.id.get(), base.position());
+        let (area, on_ground) = (stand.bounds_at(center), stand.ground.on_ground);
+        let hurt = self.punch_armor_stand(lp, key);
         if hurt {
-            before_weapon(self, area, id);
-            self.weapon_hit_stand(id, center, on_ground);
+            before_weapon(self, lp, area, id);
+            self.weapon_hit_stand(lp, id, center, on_ground);
         }
         hurt
     }
     /// `ArmorStand.hurtServer` for a player's attack (also a sweep's): a
     /// creative player breaks it, otherwise the first hit wobbles it and a
     /// second within five ticks breaks it.
-    pub fn punch_armor_stand(&mut self, i: usize) -> bool {
+    pub fn punch_armor_stand(&mut self, lp: &mut ServerTurn, key: EntityKey) -> bool {
         // `Entity.isInvulnerableTo` before ArmorStand's own branches (#916):
         // the saved flag or window refuses the hit — past only for
         // #bypasses_invulnerability damage and a creative player's hit
         // (`DamageSource.isCreativePlayer`).
-        let id = self.common.entities.armor_stands[i].core.id;
-        let attacker = self.own_entity_id();
+        let Some(id) = lp.common.lv.store.base(key).map(|b| b.id.get()) else {
+            return false;
+        };
+        let attacker = self.own_entity_id(lp);
         let vanilla =
-            self.saved_refuses_damage(id, "minecraft:player_attack", self.common.creative);
+            self.saved_refuses_damage(lp, id, "minecraft:player_attack", lp.common.pl.creative);
         let source = sunrise_sim::health::HurtSource {
             damage_type: "minecraft:player_attack",
             causing: attacker,
@@ -523,9 +814,9 @@ impl crate::game::ServerGame<'_> {
             position: None,
             direct_type: None,
         };
-        if super::entity_server::damage_level_of!(
+        if super::entity_server::damage_level_of!(lp;
             self,
-            self.server.combat.0.attack(),
+            lp.pl.combat.0.attack(),
             no_push,
             None
         )
@@ -537,8 +828,9 @@ impl crate::game::ServerGame<'_> {
         }
 
         self.break_armor_stand_by_hit(
-            i,
-            self.common.creative,
+            lp,
+            key,
+            lp.common.pl.creative,
             false,
             Some(super::commands::Target::Player),
             "minecraft:player_attack",
@@ -550,509 +842,408 @@ impl crate::game::ServerGame<'_> {
     /// no listener tells apart from none).
     pub(in crate::game) fn stand_game_event(
         &mut self,
+        lp: &mut ServerTurn,
         event: &'static str,
         at: [f64; 3],
         by: Option<super::commands::Target>,
     ) {
-        self.entity_event_by(event, at, by);
-    }
-    /// Run stand turns that precede the level's first shulker. The mob tick
-    /// interleaves the remaining turns with shulkers before applying each lid push.
-    pub(in crate::game::server_side) fn begin_armor_stand_ticks(&mut self) -> Result<()> {
-        self.server.ordered.armor_stands.extend(
-            self.common
-                .entities
-                .armor_stands
-                .iter()
-                .filter(|stand| stand.core.join < self.server.ordered.born)
-                .map(|stand| stand.core.join),
-        );
-        if self.server.ordered.armor_stands.is_empty() {
-            return Ok(());
-        }
-        self.server
-            .ordered
-            .armor_stands
-            .make_contiguous()
-            .sort_unstable();
-        let first_shulker = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .filter(|mob| !mob.removed && mob.species() == Species::Shulker)
-            .map(|mob| mob.core.join)
-            .min();
-        self.tick_armor_stands_before(first_shulker.unwrap_or(JoinSeq::MAX))
+        self.entity_event_by(lp, event, at, by);
     }
 
-    pub fn tick_armor_stands_before(&mut self, cut: JoinSeq) -> Result<()> {
-        if self
-            .server
-            .ordered
-            .armor_stands
-            .front()
-            .is_none_or(|&join| join >= cut)
-        {
-            return Ok(());
-        }
-        let mut pending = std::mem::take(&mut self.server.ordered.armor_stands);
-        let count = pending
-            .make_contiguous()
-            .partition_point(|&join| join < cut);
-        let result = self.tick_armor_stand_turns(pending.drain(..count));
-        self.server.ordered.armor_stands = pending;
-        result
-    }
-
+    /// Ticks every stand's body once, without the turn the ordered walk wraps around each.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn tick_armor_stands(&mut self) -> Result<()> {
-        let joins: Vec<_> = self
+    pub fn tick_armor_stands(&mut self, lp: &mut ServerTurn) -> Result<()> {
+        let keys: Vec<EntityKey> = lp
             .common
-            .entities
+            .lv
+            .bodies
             .armor_stands
             .iter()
-            .map(|stand| stand.core.join)
+            .map(|(key, _)| key)
             .collect();
-        self.tick_armor_stand_turns(joins)
+        for key in keys {
+            self.tick_armor_stand_body(lp, key)?;
+        }
+        Ok(())
     }
 
-    pub(in crate::game::server_side) fn tick_armor_stand_turns(
-        &mut self,
-        joins: impl IntoIterator<Item = JoinSeq>,
-    ) -> Result<()> {
-        let mut dead = Vec::new();
-        let mut drowned = Vec::new();
-        // ServerLevel.tick: only entities in entity-ticking chunks tick.
-        let ticking = self.entity_ticking_area();
+    /// `ArmorStand.tick` after `Entity.baseTick`, for the stand `key`: its own turn up to its drowning and death.
+    pub fn tick_armor_stand_body(&mut self, lp: &mut ServerTurn, key: EntityKey) -> Result<()> {
         let stand_breathes_under_water = self.items().entity_type_tags.has_flag(
             TYPE_ID,
             sunrise_items::items::EntityTypeTags::CAN_BREATHE_UNDER_WATER,
         );
-        // EntityGetter.getEntityCollisions: the boxes that stop a stand's move
-        // (a living shulker, a boat, a happy ghast held still), gathered when
-        // the first stand travels. A server's stand rides nothing (`vehicle`
-        // is set on a server's client only), but mobs can ride it (`/ride`):
-        // `isPassengerOfSameVehicle` leaves those riders out.
-        let mut obstacles: Option<sunrise_sim::entities::ObstacleGrid> = None;
-        let mut nearby = Vec::new();
-        let mut round = self.native_tick_round();
-        // The stand whose turn just ended: it hears its Post before the next one's Pre.
-        let mut told = None;
-        for join in joins {
-            if let Some(id) = told.take() {
-                self.settle_armor_stand_turn(&mut drowned, &mut dead);
-                self.native_tick_post_one(&round, id, TYPE_ID);
+        let Some((base, stand)) = stand_row(lp, key) else {
+            return Ok(());
+        };
+        let id = base.id.get();
+        let ticks = base.tick_count.wrapping_add(1);
+        let has_equipment = !stand.equipment.is_empty();
+        // Entity.commonTick's `tickCount++` precedes the stand's tick.
+        {
+            let mut edit = self.edit_server(lp);
+            if let Some((mut actor, _)) = edit.turn_view(key) {
+                *actor.tick_count_mut() = ticks;
             }
-            let Some(i) = self.common.entities.armor_stands.locate(join) else {
-                continue;
-            };
-            let at = self.common.entities.armor_stands[i].core.position;
-            if !ticking(at.x.floor() as i32, at.z.floor() as i32) {
-                self.common.entities.armor_stands[i].previous = at;
-                self.common.entities.armor_stands[i].previous_yaw =
-                    self.common.entities.armor_stands[i].yaw;
-                self.common.entities.armor_stands[i].previous_body_yaw =
-                    self.common.entities.armor_stands[i].previous_yaw;
-                continue;
+        }
+        if has_equipment {
+            self.tick_equipment_enchantments(lp, super::commands::Target::Stand(id), id);
+        }
+        let target_dead = lp
+            .common
+            .lv
+            .bodies
+            .armor_stands
+            .get(key)
+            .and_then(|stand| stand.last_hurt_mob)
+            .is_some_and(|(hurt, _)| !self.last_hurt_target_alive(lp, hurt));
+        // The slow end of a death: a stand at 0 health goes at a death time of 20 with no drops.
+        let mut death: Option<Option<&'static str>> = None;
+        let mut drowned: Option<i32> = None;
+        let mut died_of_age = false;
+        let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) else {
+            return Ok(());
+        };
+        stand.first_tick = false;
+        if target_dead {
+            stand.last_hurt_mob = None;
+        }
+        // LivingEntity.baseTick -> tickDeath: a stand at 0 health or less is dead.
+        if stand.health <= 0.0 {
+            stand.death_time = stand.death_time.wrapping_add(1);
+            if stand.death_time >= 20 {
+                death = Some(None);
+                died_of_age = true;
             }
-            let id = self.common.entities.armor_stands[i].core.id;
-            // ServerLevel.tick skips an entity that `isRemoved`, here one whose removal is queued.
-            let target = super::commands::Target::Stand(id);
-            if self.target_removed(&target) || !self.native_tick_pre_one(&mut round, id, TYPE_ID) {
-                continue;
-            }
-            // The Pre's listener may have removed stands, this one included.
-            if self.target_removed(&target) {
-                continue;
-            }
-            let Some(i) = self.common.entities.armor_stands.locate(join) else {
-                continue;
-            };
-            told = Some(id);
-            crate::game::record_turn!(
-                self.common.dim,
-                id,
-                TYPE_ID,
-                self.common.entities.armor_stands[i].vehicle
-            );
-            self.common.entities.armor_stands[i].enchantment_tick =
-                self.common.entities.armor_stands[i]
-                    .enchantment_tick
-                    .wrapping_add(1);
-            if !self.common.entities.armor_stands[i].equipment.is_empty() {
-                self.tick_equipment_enchantments(super::commands::Target::Stand(id), id);
-            }
-            let Some(i) = self.common.entities.armor_stands.locate(join) else {
-                continue;
-            };
-            let target_dead = self.common.entities.armor_stands[i]
-                .last_hurt_mob
-                .is_some_and(|(id, _)| !self.last_hurt_target_alive(id));
-            let stand = &mut self.common.entities.armor_stands[i];
-            stand.tick_count = stand.tick_count.wrapping_add(1);
-            stand.first_tick = false;
-            if target_dead {
-                stand.last_hurt_mob = None;
-            }
-            // Entity.baseTick: the saved invulnerability window counts down
-            // (#916).
-            self.tick_saved_invulnerable_time(self.common.entities.armor_stands[i].core.id);
-            // LivingEntity.baseTick -> tickDeath: a stand at 0 health or less
-            // is dead, and goes at a death time of 20 with no drops.
-            let mut died_of_age = false;
-            let a = &mut self.common.entities.armor_stands[i];
-            if a.health <= 0.0 {
-                a.death_time = a.death_time.wrapping_add(1);
-                if a.death_time >= 20 {
-                    dead.push((a.core.id, None));
-                    died_of_age = true;
-                }
-            }
-            self.armor_stand_location_effects(i, false);
-            // ArmorStand.travel: a marker or a NoGravity stand does not move.
-            let travels = !self.common.entities.armor_stands[i].marker
-                && !self.common.entities.armor_stands[i].no_gravity;
-            if travels && obstacles.is_none() {
-                obstacles = Some(self.stand_entity_collisions());
-            }
-            let a = &mut self.common.entities.armor_stands[i];
-            a.previous = a.core.position;
-            a.previous_yaw = a.yaw;
-            a.previous_pitch = a.pitch;
-            a.previous_head_yaw = a.head_yaw;
-            // aiStep's freezing step (removeFrost) makes the speed instance.
-            a.speed_instance = true;
-            // LivingEntity.aiStep -> EntityEquipment.tick, before movement.
-            let a = &mut self.common.entities.armor_stands[i];
-            super::inventory_tick::equipment_inventory_tick(
-                &self.common.world,
-                self.common.res.facts(),
-                self.common.dim.id(),
-                &mut a.equipment,
-            );
-            // Entity.baseTick's updateFluidInteraction; a marker takes none.
-            let (water_height, lava_height, eye_in_water) = if a.marker {
-                (0.0, 0.0, false)
-            } else {
-                let (bounds, at, eye) = (a.bounds(), a.core.position, a.fluid_eye_y());
-                sunrise_sim::entities::update_entity_fluids(
-                    bounds,
-                    at,
-                    eye,
-                    &mut a.core.velocity,
-                    &self.common.world,
-                    &self.common.res.motion().fluids,
-                    &self.common.loop_context,
-                )
-            };
-            let in_water = water_height > 0.0;
-            // LivingEntity.baseTick: shared air logic, then hurt time; aiStep clears fall flying.
-            let stand_air = if a.health > 0.0 {
-                let in_bubble_column = eye_in_water && {
-                    let eye = a.fluid_eye_y();
-                    let eye_block = sunrise_core::position::BlockPos::containing(Vec3::new(
-                        a.core.position.x,
-                        eye,
-                        a.core.position.z,
-                    ));
-                    &*self
-                        .common
-                        .res
-                        .facts()
-                        .get(
-                            self.common
-                                .world
-                                .block(eye_block.x, eye_block.y, eye_block.z),
-                        )
-                        .name
-                        == "minecraft:bubble_column"
-                };
-                let drowns = eye_in_water && !in_bubble_column && !stand_breathes_under_water;
-                let vanilla = sunrise_sim::breathing::Breath {
-                    can_breathe: !drowns,
-                    consume: 1,
-                    refill: if drowns { 0 } else { 4 },
-                };
-                Some((
-                    a.core.id,
-                    sunrise_sim::breathing::AirStep::generic(a.air, 300, vanilla),
-                ))
-            } else {
-                None
-            };
-            let i = if let Some((stand_id, step)) = stand_air {
-                let answer = if sunrise_sim::breathing::heard() {
-                    self.ask_stand_breath(stand_id, step)
-                } else {
-                    Some(step.vanilla)
-                };
-                let Some(i) = self.common.entities.armor_stands.locate(join) else {
-                    continue;
-                };
-                let a = &mut self.common.entities.armor_stands[i];
-                if let Some(breath) = answer
-                    && a.air == step.air
-                    && let Some(drowning) = step.finish(
-                        &self.common.loop_context,
-                        a.core.id,
-                        TYPE_ID,
-                        &mut a.air,
-                        breath,
-                    )
-                {
-                    // Stand refuses drown damage; queue entity event 67 / bubble particles.
-                    drowned.push((a.core.id, drowning.bubbles));
-                }
-                i
-            } else {
-                i
-            };
-            let a = &mut self.common.entities.armor_stands[i];
-            if a.hurt_time > 0 {
-                a.hurt_time -= 1;
-            }
-            a.fall_flying = false;
-            let medium =
-                sunrise_sim::entities::StandMedium::from_heights(water_height, lava_height);
-            // Entity.collide asks for the entities meeting the box stretched
-            // by this tick's movement (the fluid push is already in it).
-            nearby.clear();
-            if let Some(grid) = obstacles.as_mut().filter(|_| travels) {
-                let area = a.bounds().expand_towards(a.core.velocity);
-                let area = area.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-                grid.near_except(area, Some(a.core.id), &mut nearby);
-            }
-            let (world, registry, facts, collision) = (
-                &self.common.world,
-                self.common.pack.assets.registry,
-                self.common.res.facts(),
-                self.common.collision,
-            );
-            let scene = sunrise_level::collisions::SceneCollisions {
-                world,
-                binding: collision,
-                subject: None,
-            };
-            let side = game_side!(self);
-            let step = a.tick_move(
-                &scene,
-                facts,
-                Some(&self.common.res.motion().blocks),
-                &self.common.res.motion().climbing,
-                in_water,
-                Some(self.common.border.geometry()),
-                &nearby,
+        }
+        self.armor_stand_location_effects(lp, key, false);
+        let Some((_, stand)) = stand_row(lp, key) else {
+            return Ok(());
+        };
+        // ArmorStand.travel: a marker or a NoGravity stand does not move.
+        let travels = !stand.marker && !stand.no_gravity;
+        let obstacles = travels.then(|| self.stand_entity_collisions(lp));
+        let Some((_, mut pos, mut vel, mut fall, mut fire)) = stand_motion(lp, key) else {
+            return Ok(());
+        };
+        let Some((base, _)) = stand_row(lp, key) else {
+            return Ok(());
+        };
+        let (yaw, pitch) = (base.yaw, base.pitch);
+        let level_dim = lp.common.lv.dim();
+        let Some(a) = lp.common.lv.bodies.armor_stands.get_mut(key) else {
+            return Ok(());
+        };
+        a.previous = pos;
+        a.previous_yaw = yaw;
+        a.previous_pitch = pitch;
+        a.previous_head_yaw = a.head_yaw;
+        // aiStep's freezing step (removeFrost) makes the speed instance.
+        a.speed_instance = true;
+        // LivingEntity.aiStep -> EntityEquipment.tick, before movement.
+        super::inventory_tick::equipment_inventory_tick(
+            &lp.common.lv.world,
+            self.common.res.facts(),
+            level_dim.id(),
+            &mut a.equipment,
+        );
+        // Entity.baseTick's updateFluidInteraction; a marker takes none.
+        let (water_height, lava_height, eye_in_water) = if a.marker {
+            (0.0, 0.0, false)
+        } else {
+            sunrise_sim::entities::update_entity_fluids(
+                a.bounds_at(pos),
+                pos,
+                a.fluid_eye_y(pos),
+                &mut vel,
+                &lp.common.lv.world,
+                &self.common.res.motion().fluids,
                 &self.common.loop_context,
-                &side,
-            );
-            if let Some(step) = step {
-                // LivingEntity.aiStep: `travel` settles before applyEffectsFromBlocks.
-                a.tick_settle(medium, step);
-            }
-            let section_step = (a.core.id, a.previous, a.core.position);
-            let a = &mut self.common.entities.armor_stands[i];
-            if in_water {
-                a.enchantment_fall_distance = 0.0;
+            )
+        };
+        let in_water = water_height > 0.0;
+        // LivingEntity.baseTick: shared air logic, then hurt time; aiStep clears fall flying.
+        let stand_air = if a.health > 0.0 {
+            let in_bubble_column = eye_in_water && {
+                let eye = a.fluid_eye_y(pos);
+                let eye_block =
+                    sunrise_core::position::BlockPos::containing(Vec3::new(pos.x, eye, pos.z));
+                &*self
+                    .common
+                    .res
+                    .facts()
+                    .get(
+                        lp.common
+                            .lv
+                            .world
+                            .block(eye_block.x, eye_block.y, eye_block.z),
+                    )
+                    .name
+                    == "minecraft:bubble_column"
+            };
+            let drowns = eye_in_water && !in_bubble_column && !stand_breathes_under_water;
+            let vanilla = sunrise_sim::breathing::Breath {
+                can_breathe: !drowns,
+                consume: 1,
+                refill: if drowns { 0 } else { 4 },
+            };
+            Some(sunrise_sim::breathing::AirStep::generic(
+                a.air, 300, vanilla,
+            ))
+        } else {
+            None
+        };
+        if let Some(step) = stand_air {
+            let answer = if sunrise_sim::breathing::heard() {
+                self.ask_stand_breath(lp, id, step)
             } else {
-                // Entity.checkFallDamage narrows each movement before adding to the double.
-                a.enchantment_fall_distance +=
-                    f64::from((a.previous.y - a.core.position.y).max(0.0) as f32);
+                Some(step.vanilla)
+            };
+            let Some(a) = lp.common.lv.bodies.armor_stands.get_mut(key) else {
+                return Ok(());
+            };
+            if let Some(breath) = answer
+                && a.air == step.air
+                && let Some(drowning) =
+                    step.finish(&self.common.loop_context, id, TYPE_ID, &mut a.air, breath)
+            {
+                // Stand refuses drown damage; queue entity event 67 / bubble particles.
+                drowned = Some(drowning.bubbles);
             }
-            let landed = a.ground.on_ground && a.enchantment_fall_distance > 0.0;
-            if a.ground.on_ground {
-                a.enchantment_fall_distance = 0.0;
-            }
-            // LivingEntity.checkFallDamage: onChangedBlock before the block's
-            // fallOn, then aiStep's applyEffectsFromBlocks (stepOn, then the
-            // blocks it is inside).
-            if landed {
-                self.armor_stand_location_effects(i, true);
-            }
-            self.armor_stand_turtle_eggs(i, landed)?;
-            if landed {
-                let stand = &self.common.entities.armor_stands[i];
-                let (position, bounds) = (stand.core.position, stand.bounds());
-                self.post_landing_event(position, bounds, true);
-            }
-            if step.is_some() && !self.common.entities.armor_stands[i].no_physics(None) {
-                let stand = &self.common.entities.armor_stands[i];
-                let (id, footprint, ground, mut velocity) = (
-                    stand.core.id,
-                    (stand.core.position, stand.bounds()),
-                    stand.ground,
-                    stand.core.velocity,
-                );
-                let writes = self.body_step_on((id, TYPE_ID), footprint, &ground, &mut velocity);
-                let stand = &mut self.common.entities.armor_stands[i];
-                // `ArmorStand.hurtServer` does not take generic damage; the stand
-                // has no stuck multiplier or active-effect list in its travel row.
-                super::entity::apply_contact_writes(
-                    writes,
-                    &mut velocity,
-                    Some(&mut stand.enchantment_fall_distance),
-                    None,
-                    Some(&mut stand.fire_ticks),
-                );
-                stand.core.velocity = velocity;
-                // BubbleColumnBlock.entityInside runs in the sweep after Block.stepOn.
-                let mut tops = Vec::new();
-                stand.push_by_bubble_column_over(
-                    &self.common.world,
+        }
+        let Some(a) = lp.common.lv.bodies.armor_stands.get_mut(key) else {
+            return Ok(());
+        };
+        if a.hurt_time > 0 {
+            a.hurt_time -= 1;
+        }
+        a.fall_flying = false;
+        let medium = sunrise_sim::entities::StandMedium::from_heights(water_height, lava_height);
+        // Entity.collide asks for the entities meeting the box stretched by this tick's movement.
+        let mut nearby = Vec::new();
+        if let Some(mut grid) = obstacles {
+            let area = a.bounds_at(pos).expand_towards(vel);
+            let area = area.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
+            grid.near_except(area, Some(id), &mut nearby);
+        }
+        let (world, registry, collision) = (
+            &lp.common.lv.world,
+            self.common.pack.assets.registry,
+            self.common.collision,
+        );
+        let scene = sunrise_level::collisions::SceneCollisions {
+            world,
+            binding: collision,
+            subject: None,
+        };
+        let side = server_game_side!(lp; self; level_dim);
+        let from = pos;
+        let step = a.tick_move(
+            id,
+            &mut pos,
+            &mut vel,
+            &mut fall,
+            &scene,
+            self.common.res.facts(),
+            Some(&self.common.res.motion().blocks),
+            &self.common.res.motion().climbing,
+            in_water,
+            Some(lp.common.lv.border.geometry()),
+            &nearby,
+            &self.common.loop_context,
+            &side,
+        );
+        if let Some(step) = step {
+            // LivingEntity.aiStep: `travel` settles before applyEffectsFromBlocks.
+            a.tick_settle(&mut vel, medium, step);
+        }
+        if in_water {
+            fall = 0.0;
+        } else {
+            // Entity.checkFallDamage narrows each movement before adding to the double.
+            fall += f64::from((from.y - pos.y).max(0.0) as f32);
+        }
+        let landed = a.ground.on_ground && fall > 0.0;
+        let on_ground = a.ground.on_ground;
+        if on_ground {
+            fall = 0.0;
+        }
+        self.commit_stand_motion(lp, key, (pos, vel, fall, fire), on_ground);
+        // LivingEntity.checkFallDamage: onChangedBlock before the block's fallOn.
+        if landed {
+            self.armor_stand_location_effects(lp, key, true);
+        }
+        self.armor_stand_turtle_eggs(lp, key, landed)?;
+        if landed && let Some((base, stand)) = stand_row(lp, key) {
+            let (position, bounds) = (base.position(), stand.bounds_at(base.position()));
+            self.post_landing_event(lp, position, bounds, true);
+        }
+        let Some((_, stand)) = stand_row(lp, key) else {
+            return Ok(());
+        };
+        if step.is_some() && !stand.no_physics() {
+            let (footprint, ground) = ((pos, stand.bounds_at(pos)), stand.ground);
+            let writes = self.body_step_on(lp, (id, TYPE_ID), footprint, &ground, &mut vel);
+            // A stand has no stuck multiplier or active-effect list in its travel row.
+            super::entity::apply_contact_writes(
+                writes,
+                &mut vel,
+                Some(&mut fall),
+                None,
+                Some(&mut fire),
+            );
+            // BubbleColumnBlock.entityInside runs in the sweep after Block.stepOn.
+            let mut tops = Vec::new();
+            if let Some(stand) = lp.common.lv.bodies.armor_stands.get(key) {
+                sunrise_sim::motion::bubble_column_push_over(
+                    &lp.common.lv.world,
                     registry,
                     self.common.res.facts(),
                     collision,
-                    |pos| tops.push(pos),
+                    stand.bounds_at(pos),
+                    &mut vel,
+                    |at| tops.push(at),
                 );
-                for pos in tops {
-                    self.bubble_column_particles(pos);
+            }
+            for at in tops {
+                self.bubble_column_particles(lp, at);
+            }
+        }
+        if let Some(stand) = lp.common.lv.bodies.armor_stands.get(key) {
+            stand.apply_honey_slide(
+                pos,
+                &mut vel,
+                &mut fall,
+                &lp.common.lv.world,
+                self.common.res.facts(),
+            );
+        }
+        if let Some(stand) = lp.common.lv.bodies.armor_stands.get(key)
+            && !stand.marker
+            && !stand.no_gravity
+        {
+            let bounds = stand.bounds_at(pos);
+            self.entity_powder_snow_particles(lp, from, pos, bounds, vel, true);
+        }
+        self.commit_stand_motion(lp, key, (pos, vel, fall, fire), on_ground);
+        // LivingEntity.aiStep calls pushEntities after travel; only this shove runs.
+        self.push_rideable_minecarts(lp, key);
+        let Some((_, pos, vel, _, _)) = stand_motion(lp, key) else {
+            return Ok(());
+        };
+        let prev_fire = fire;
+        let saved = ["minecraft:on_fire", "minecraft:in_fire"]
+            .map(|damage| self.saved_refuses_damage(lp, id, damage, false));
+        let tags = world_items!(self);
+        let registry = self.common.pack.assets.registry;
+        let game_time = self.common.level_data.game_time;
+        let block_registries = &self.common.pack.block_registries;
+        let hooks = &self.common.damage_hooks;
+        let damage_tags = server_damage_tags!(self);
+        if let Some(damage_type) = lp.common.lv.bodies.armor_stands.get_mut(key).and_then(|a| {
+            a.environment_tick_with_hook(
+                pos,
+                &mut fire,
+                &mut lp.common.lv.world,
+                self.common.res.facts(),
+                registry,
+                |world, damage| {
+                    let vanilla = if damage == "minecraft:on_fire" {
+                        saved[0]
+                    } else {
+                        saved[1]
+                    };
+                    let source = sunrise_sim::health::HurtSource {
+                        damage_type: damage,
+                        causing: 0,
+                        direct: 0,
+                        position: None,
+                        direct_type: None,
+                    };
+                    sunrise_sim::health::DamageLevel::of(
+                        world,
+                        game_time,
+                        registry,
+                        Some(tags),
+                        Some(block_registries),
+                        hooks,
+                        damage_tags,
+                        &sunrise_sim::mobs::EmptyRides,
+                    )
+                    .with_clocks(self.common.ui.clocks.loot_values())
+                    .no_push()
+                    .invulnerability_check(
+                        sunrise_sim::health::Hurting::ArmorStand(id as i32, source),
+                        vanilla,
+                    )
+                },
+            )
+        }) && !died_of_age
+        {
+            death = Some(Some(damage_type));
+        }
+        if fire > 0 && fire >= prev_fire {
+            let _ = self.edit_server(lp).mutate_raw(key, |slot| {
+                if let Some(sunrise_core::nbt::Tag::Compound(map)) = slot {
+                    map.remove(&"TicksFrozen".into());
                 }
-            }
-            self.common.entities.armor_stands[i]
-                .apply_honey_slide(&self.common.world, self.common.res.facts());
-            let a = &self.common.entities.armor_stands[i];
-            if !a.marker && !a.no_gravity {
-                self.entity_powder_snow_particles(
-                    a.previous,
-                    a.core.position,
-                    a.bounds(),
-                    a.core.velocity,
-                    true,
-                );
-            }
-            // LivingEntity.aiStep calls pushEntities after travel. The stand's
-            // own doPush is empty; only this shove runs.
-            self.push_rideable_minecarts(i);
-            let id = self.common.entities.armor_stands[i].core.id;
-            let prev_fire = self.common.entities.armor_stands[i].fire_ticks;
-            let saved = ["minecraft:on_fire", "minecraft:in_fire"]
-                .map(|damage| self.saved_refuses_damage(id, damage, false));
-            let tags = world_items!(self);
-            let registry = self.common.pack.assets.registry;
-            let block_registries = &self.common.pack.block_registries;
-            let hooks = &self.common.damage_hooks;
-            if let Some(damage_type) = self.common.entities.armor_stands[i]
-                .environment_tick_with_hook(
-                    &mut self.common.world,
-                    self.common.res.facts(),
-                    registry,
-                    |world, damage| {
-                        let vanilla = if damage == "minecraft:on_fire" {
-                            saved[0]
-                        } else {
-                            saved[1]
-                        };
-                        let source = sunrise_sim::health::HurtSource {
-                            damage_type: damage,
-                            causing: 0,
-                            direct: 0,
-                            position: None,
-                            direct_type: None,
-                        };
-                        sunrise_sim::health::DamageLevel::of(
-                            world,
-                            registry,
-                            Some(tags),
-                            Some(block_registries),
-                            hooks,
-                        )
-                        .no_push()
-                        .invulnerability_check(
-                            sunrise_sim::health::Hurting::ArmorStand(id as i32, source),
-                            vanilla,
-                        )
-                    },
-                )
-                && !died_of_age
-            {
-                dead.push((id, Some(damage_type)));
-            }
-            if self.common.entities.armor_stands[i].fire_ticks > 0
-                && self.common.entities.armor_stands[i].fire_ticks >= prev_fire
-                && let Some(sunrise_core::nbt::Tag::Compound(map)) =
-                    self.common.persist.raw.get_mut(&id)
-            {
-                map.remove(&"TicksFrozen".into());
-            }
-            // ArmorStand.tickHeadTurn copies the view angle to its body after aiStep.
-            let stand = &mut self.common.entities.armor_stands[i];
+            });
+        }
+        self.commit_stand_motion(lp, key, (pos, vel, fall, fire), on_ground);
+        // ArmorStand.tickHeadTurn copies the view angle to its body after aiStep.
+        if let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) {
             stand.previous_body_yaw = stand.previous_yaw;
-            stand.body_yaw = stand.yaw;
-            let (id, from, to) = section_step;
-            self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
+            stand.body_yaw = yaw;
             // The end of LivingEntity.tick.
-            let a = &mut self.common.entities.armor_stands[i];
-            if a.impulse_grace > 0 {
-                a.impulse_grace -= 1;
+            if stand.impulse_grace > 0 {
+                stand.impulse_grace -= 1;
             }
         }
-        if let Some(id) = told {
-            self.settle_armor_stand_turn(&mut drowned, &mut dead);
-            self.native_tick_post_one(&round, id, TYPE_ID);
+        if from != pos {
+            self.entity_section_step(lp, id, [from.x, from.y, from.z], [pos.x, pos.y, pos.z]);
         }
+        self.sync_stand_vitals(lp, key);
+        self.settle_armor_stand_turn(lp, key, drowned, death);
         Ok(())
     }
 
     fn settle_armor_stand_turn(
         &mut self,
-        drowned: &mut Vec<(u32, i32)>,
-        dead: &mut Vec<(u32, Option<&'static str>)>,
+        lp: &mut ServerTurn,
+        key: EntityKey,
+        drowned: Option<i32>,
+        death: Option<Option<&'static str>>,
     ) {
-        for (id, bubbles) in drowned.drain(..) {
-            let Some((at, v)) = self
-                .common
-                .entities
-                .armor_stands
-                .iter()
-                .find(|a| a.core.id == id)
-                .map(|a| {
-                    (
-                        [a.core.position.x, a.core.position.y, a.core.position.z],
-                        [a.core.velocity.x, a.core.velocity.y, a.core.velocity.z],
-                    )
-                })
-            else {
-                continue;
-            };
-            if self.drown_bubbles(at, v, bubbles) {
-                self.lan_entity_event(
-                    id as i32,
-                    sunrise_gameplay_common::game::combat_common::DROWN_EVENT,
-                    at,
-                );
-            }
+        if let Some(bubbles) = drowned
+            && let Some((id, at, v, _, _)) = stand_motion(lp, key)
+                .map(|(id, p, v, f, fire)| (id, [p.x, p.y, p.z], [v.x, v.y, v.z], f, fire))
+            && self.drown_bubbles(lp, at, v, bubbles)
+        {
+            self.lan_entity_event(
+                lp,
+                id as i32,
+                sunrise_gameplay_common::game::combat_common::DROWN_EVENT,
+                at,
+            );
         }
-        for (id, damage_type) in dead.drain(..) {
-            match damage_type {
-                Some(damage_type) => {
-                    if let Some(i) = self
-                        .common
-                        .entities
-                        .armor_stands
-                        .iter()
-                        .position(|a| a.core.id == id)
-                    {
-                        self.break_armor_stand_by_anything(i, damage_type, 0);
-                    }
-                }
-                None => {
-                    // Entity event 60 (the poof), then remove(KILLED).
-                    if let Some(a) = self
-                        .common
-                        .entities
-                        .armor_stands
-                        .iter()
-                        .find(|a| a.core.id == id)
-                    {
-                        let at = a.core.position.components();
-                        self.remove_armor_stand_after(id, |game| {
-                            game.lan_entity_event(id as i32, 60, at);
-                            let (x, z) = (at[0].floor() as i32, at[2].floor() as i32);
-                            game.world.modified.insert((x >> 4, z >> 4));
-                        });
-                    }
+        match death {
+            Some(Some(damage_type)) => {
+                if stand_row(lp, key).is_some() {
+                    self.break_armor_stand_by_anything(lp, key, damage_type, 0);
                 }
             }
+            // Entity event 60 (the poof), then remove(KILLED).
+            Some(None) => {
+                if let Some((id, at, ..)) = stand_motion(lp, key) {
+                    let at = at.components();
+                    self.remove_armor_stand_after(lp, key, |game, lp| {
+                        game.lan_entity_event(lp, id as i32, 60, at);
+                        let (x, z) = (at[0].floor() as i32, at[2].floor() as i32);
+                        lp.common.lv.world.modified.insert((x >> 4, z >> 4));
+                    });
+                }
+            }
+            None => {}
         }
     }
     /// `Entity.move(mover, delta)` for a stand with physics (not a marker or
@@ -1061,35 +1252,46 @@ impl crate::game::ServerGame<'_> {
     /// `grid` holds the stands' obstacles, built once per lid at its first stand.
     pub(in crate::game) fn shoves_armor_stand(
         &mut self,
-        i: usize,
+        lp: &mut ServerTurn,
+        key: EntityKey,
         mover: sunrise_world::entity_move::MoverType,
         delta: Vec3,
         grid: &mut Option<sunrise_sim::entities::ObstacleGrid>,
     ) {
-        let grid = grid.get_or_insert_with(|| self.stand_entity_collisions());
+        let Some((id, mut pos, mut vel, fall, fire)) = stand_motion(lp, key) else {
+            return;
+        };
+        let grid = grid.get_or_insert_with(|| self.stand_entity_collisions(lp));
         let mut nearby = Vec::new();
-        let a = &mut self.common.entities.armor_stands[i];
-        let from = a.core.position;
+        let Some(a) = lp.common.lv.bodies.armor_stands.get_mut(key) else {
+            return;
+        };
+        let from = pos;
         // Entity.collide: the entities meeting the box stretched by the push.
-        let reach = a.bounds().expand_towards(delta);
+        let reach = a.bounds_at(pos).expand_towards(delta);
         let reach = reach.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-        grid.near_except(reach, Some(a.core.id), &mut nearby);
+        grid.near_except(reach, Some(id), &mut nearby);
         let scene = sunrise_level::collisions::SceneCollisions {
-            world: &self.common.world,
+            world: &lp.common.lv.world,
             binding: self.common.collision,
             subject: None,
         };
         a.shove(
+            id,
+            &mut pos,
+            &mut vel,
+            fall,
             scene,
             delta,
-            Some(self.common.border.geometry()),
+            Some(lp.common.lv.border.geometry()),
             &nearby,
             !self.common.options.execution_role.is_client(),
             mover,
             &self.common.loop_context,
         );
-        let (id, to) = (a.core.id, a.core.position);
-        self.entity_section_entered(id, from.components(), to.components());
+        let on_ground = a.ground.on_ground;
+        self.commit_stand_motion(lp, key, (pos, vel, fall, fire), on_ground);
+        self.entity_section_moved(lp, id, Some(from.components()), pos.components());
     }
     /// `Ravager.roar` with `mob_griefing` on: every armor stand in `area` (the
     /// ravager's box grown by 4) takes `strongKnockback` from the ravager at
@@ -1097,13 +1299,18 @@ impl crate::game::ServerGame<'_> {
     /// not a damage type that breaks one).
     pub(in crate::game::server_side) fn roar_pushes_armor_stands(
         &mut self,
+        lp: &mut ServerTurn,
         area: Aabb,
         from: [f64; 3],
     ) {
-        for a in self.common.entities.armor_stands.iter_mut() {
+        let mut pushed = Vec::new();
+        for (key, a) in lp.common.lv.bodies.armor_stands.iter() {
+            let Some(base) = lp.common.lv.store.base(key) else {
+                continue;
+            };
             let (width, height) = stand_box(a);
             let half = f64::from(width) / 2.0;
-            let p = a.core.position;
+            let p = base.position();
             let bounds = Aabb::new(
                 Vec3::new(p.x - half, p.y, p.z - half),
                 Vec3::new(p.x + half, p.y + f64::from(height), p.z + half),
@@ -1114,10 +1321,17 @@ impl crate::game::ServerGame<'_> {
             let (xd, zd) = (p.x - from[0], p.z - from[2]);
             let dd = (xd * xd + zd * zd).max(0.001);
             // Entity.push.
-            a.core.velocity =
-                a.core
-                    .velocity
-                    .add_vector(Vec3::new(xd / dd * 4.0, 0.2, zd / dd * 4.0));
+            pushed.push((
+                key,
+                base.velocity
+                    .add_vector(Vec3::new(xd / dd * 4.0, 0.2, zd / dd * 4.0)),
+            ));
+        }
+        let mut edit = self.edit_server(lp);
+        for (key, velocity) in pushed {
+            if let Some((mut actor, _)) = edit.turn_view(key) {
+                actor.set_velocity(velocity);
+            }
         }
     }
     /// `ArmorStand.pushEntities`: a plain minecart (`RIDABLE_MINECARTS`,
@@ -1127,42 +1341,64 @@ impl crate::game::ServerGame<'_> {
     /// (`Entity.push(double)` does not consult `isPushable`). A stand with no
     /// physics (`Marker` or `NoGravity`, `ArmorStand.hasPhysics` / `noPhysics`)
     /// or one riding that cart does not shove it.
-    pub(in crate::game::server_side) fn push_rideable_minecarts(&mut self, i: usize) {
-        let stand = &self.common.entities.armor_stands[i];
+    pub(in crate::game::server_side) fn push_rideable_minecarts(
+        &mut self,
+        lp: &mut ServerTurn,
+        key: EntityKey,
+    ) {
+        let Some((base, stand)) = stand_row(lp, key) else {
+            return;
+        };
         if stand.marker || stand.no_gravity {
             return;
         }
-        let stand_pos = stand.core.position;
-        let stand_box = stand.bounds();
-        let vehicle = stand.vehicle;
+        let stand_pos = base.position();
+        let stand_box = stand.bounds_at(stand_pos);
+        let vehicle = lp
+            .common
+            .lv
+            .store
+            .riding()
+            .vehicle_of(ServerOccupant::Entity(key));
         let mut applied = Vec::new();
-        for (j, cart) in self.common.entities.carts.iter().enumerate() {
-            let Some(shove) = armor_stand_cart_shove(
-                stand_pos,
-                stand_box,
-                cart.core.position,
-                cart.bounds(),
-                cart.kind,
-                vehicle == Some(cart.core.id),
+        for (cart_key, cart) in lp.common.lv.bodies.carts.iter() {
+            let (Some(cart_base), Some(cart_box)) = (
+                lp.common.lv.store.base(cart_key),
+                lp.common.lv.store.bounds(cart_key),
             ) else {
                 continue;
             };
-            applied.push((j, shove));
+            let Some(shove) = armor_stand_cart_shove(
+                stand_pos,
+                stand_box,
+                cart_base.position(),
+                cart_box,
+                cart.kind,
+                vehicle == Some(ServerOccupant::Entity(cart_key)),
+            ) else {
+                continue;
+            };
+            applied.push((cart_key, cart_base.velocity, shove));
         }
         let mut stand_x = 0.0;
         let mut stand_z = 0.0;
-        for (j, shove) in applied {
-            self.common.entities.carts.update(j, |cart| {
-                cart.core.velocity.x += shove.cart_x;
-                cart.core.velocity.z += shove.cart_z;
-            });
+        let mut edit = self.edit_server(lp);
+        for (cart_key, velocity, shove) in applied {
+            if let Some((mut actor, _)) = edit.turn_view(cart_key) {
+                actor.set_velocity(Vec3::new(
+                    velocity.x + shove.cart_x,
+                    velocity.y,
+                    velocity.z + shove.cart_z,
+                ));
+            }
             stand_x += shove.stand_x;
             stand_z += shove.stand_z;
         }
         if stand_x != 0.0 || stand_z != 0.0 {
-            let stand = &mut self.common.entities.armor_stands[i];
-            stand.core.velocity.x += stand_x;
-            stand.core.velocity.z += stand_z;
+            let own = edit.base(key).map(|b| b.velocity);
+            if let (Some(own), Some((mut actor, _))) = (own, edit.turn_view(key)) {
+                actor.set_velocity(Vec3::new(own.x + stand_x, own.y, own.z + stand_z));
+            }
         }
     }
     /// An armor stand is a `LivingEntity`, so the egg under it
@@ -1173,19 +1409,22 @@ impl crate::game::ServerGame<'_> {
     /// still steps). `canDestroyEgg` wants mob griefing before the level's roll.
     pub(in crate::game::server_side) fn armor_stand_turtle_eggs(
         &mut self,
-        i: usize,
+        lp: &mut ServerTurn,
+        key: EntityKey,
         landed: bool,
     ) -> Result<()> {
-        let stand = &self.common.entities.armor_stands[i];
+        let Some((base, stand)) = stand_row(lp, key) else {
+            return Ok(());
+        };
         if !stand.ground.on_ground || self.common.options.execution_role.is_client() {
             return Ok(());
         }
-        let p = stand.on_pos_legacy(|p| {
+        let p = stand.on_pos_legacy(base.position(), |p| {
             let name = &self
                 .common
                 .res
                 .facts()
-                .get(self.common.world.block(p.x, p.y, p.z))
+                .get(lp.common.lv.world.block(p.x, p.y, p.z))
                 .name;
             let tags = &self.common.res.items().block_tags;
             [
@@ -1202,7 +1441,7 @@ impl crate::game::ServerGame<'_> {
                 .pack
                 .assets
                 .registry
-                .state(self.common.world.block(p.x, p.y, p.z))
+                .state(lp.common.lv.world.block(p.x, p.y, p.z))
                 .is_some_and(|s| s.name == "minecraft:turtle_egg");
             if egg
                 && self
@@ -1210,9 +1449,17 @@ impl crate::game::ServerGame<'_> {
                     .ui
                     .rules
                     .bool_at(sunrise_game_data::gamerules::vanilla::MOB_GRIEFING)
-                && self.common.world.random.next_int_bound(chance).unwrap_or(1) == 0
+                && lp
+                    .common
+                    .lv
+                    .world
+                    .random
+                    .get_mut()
+                    .next_int_bound(chance)
+                    .unwrap_or(1)
+                    == 0
             {
-                self.crack_turtle_egg([p.x, p.y, p.z])?;
+                self.crack_turtle_egg(lp, [p.x, p.y, p.z])?;
             }
         }
         Ok(())
@@ -1222,80 +1469,100 @@ impl crate::game::ServerGame<'_> {
     /// the stand item and equipment pop outside it, as in vanilla.
     pub(in crate::game) fn armor_stand_death_drops(
         &mut self,
+        lp: &mut ServerTurn,
+        key: EntityKey,
         stand: &ArmorStand,
         damage_type: &str,
         causing: u32,
     ) {
+        let Some((id, at)) = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .map(|base| (base.id.get(), base.position()))
+        else {
+            return;
+        };
         let source = (!mod_api::__private::mods().is_empty()).then(|| {
             sunrise_gameplay_common::game::creatures::death_hurt_source(damage_type, causing)
         });
+        let ask_entity = self.loot_entity_ref(Some(id)).map(mod_api::LivingRef::new);
+        let ask_attacker = self.loot_entity_ref(Some(causing));
         let dying = sunrise_gameplay_common::game::creatures::DyingDrops {
-            entity: stand.core.id,
+            entity: id,
             kind: "minecraft:armor_stand",
             player: None,
             source,
             recently_hit: false,
         };
-        let (dying, stacks) = armor_stand_dying_drops(
-            stand,
-            self.common
-                .ui
-                .rules
-                .bool_at(sunrise_game_data::gamerules::vanilla::MOB_DROPS),
-            dying,
-            |table| {
-                let Some(loot) = self.server.server_loot.0.get() else {
-                    return Vec::new();
-                };
-                if !loot.has_table(table) {
-                    return Vec::new();
+        let mob_drops = self
+            .common
+            .ui
+            .rules
+            .bool_at(sunrise_game_data::gamerules::vanilla::MOB_DROPS);
+        let (dying, stacks) = armor_stand_dying_drops(stand, at, mob_drops, dying, |table| {
+            if !self.common.res.items().has_loot_table(table) {
+                return Vec::new();
+            }
+            let subject = Subject::Store { key, baby: false };
+            let roll = EntityRoll {
+                table,
+                origin: Some([at.x, at.y, at.z]),
+                this: Some(&subject),
+                damage: Some(DamageRoll {
+                    kind: damage_type,
+                    source_pos: None,
+                }),
+                ask: ask_entity.zip(source.as_ref()).map(|(entity, source)| {
+                    crate::game::loot_rolls::EntityAsk {
+                        entity,
+                        source,
+                        attacker: ask_attacker,
+                    }
+                }),
+                ..EntityRoll::default()
+            };
+            match self.roll_entity_loot(lp, &roll) {
+                Ok(stacks) => stacks,
+                Err(error) => {
+                    log::error!("armor stand loot of {table}: {error}");
+                    Vec::new()
                 }
-                let params = sunrise_world::loot::EntityLootParams {
-                    this: sunrise_world::loot::LootEntity {
-                        on_fire: stand.is_on_fire(),
-                        baby: false,
-                        ..sunrise_world::loot::LootEntity::new("minecraft:armor_stand")
-                    },
-                    ..Default::default()
-                };
-                match loot.random_sequence(table) {
-                    Some(sequence) => loot.roll_entity(
-                        table,
-                        self.server
-                            .rand_sequences
-                            .get(sequence, self.common.level.seed),
-                        &params,
-                    ),
-                    None => loot.roll_entity(table, &mut self.common.world.random, &params),
-                }
-            },
-        );
+            }
+        });
         self.drop_death_items(
+            lp,
             &dying,
             stacks
                 .into_iter()
                 .map(|(stack, at)| (stack, at, 0))
                 .collect(),
             10,
-            |_| None,
+            |_, _lp| None,
         );
     }
     pub(in crate::game) fn remove_armor_stand_after(
         &mut self,
-        id: u32,
-        effects: impl FnOnce(&mut Self),
+        lp: &mut ServerTurn,
+        key: EntityKey,
+        effects: impl FnOnce(&mut Self, &mut ServerTurn),
     ) -> bool {
-        self.with_vehicle_removal_effects(super::commands::Target::Stand(id), effects, |game| {
-            if let Some(i) = game
-                .entities
-                .armor_stands
-                .iter()
-                .position(|stand| stand.core.id == id)
-            {
-                game.entities.armor_stands.remove(i);
-                crate::game::record_departure!(game.common.dim, id, TYPE_ID, None);
-            }
-        })
+        let Some(id) = lp.common.lv.store.base(key).map(|b| b.id.get()) else {
+            return false;
+        };
+        self.with_vehicle_removal_effects(
+            lp,
+            super::commands::Target::Stand(id),
+            effects,
+            |game, lp| {
+                if lp.common.lv.bodies.armor_stands.contains(key) {
+                    game.edit_server(lp).remove(key, RemovalReason::Killed);
+                    lp.common.lv.bodies.remove(Family::ArmorStand, key);
+                    crate::game::record_departure!(lp.common.lv.dim(), id, TYPE_ID, None);
+                }
+            },
+        )
         .is_some()
     }
 
@@ -1309,18 +1576,20 @@ impl crate::game::ServerGame<'_> {
     /// refused (false), as `/damage` fails for it in vanilla.
     pub fn command_damage_stand(
         &mut self,
+        lp: &mut ServerTurn,
         id: u32,
         damage_type: &str,
         causing: Option<super::commands::Target>,
     ) -> bool {
         let direct = causing
-            .and_then(|target| self.network_entity_id(target))
+            .and_then(|target| self.network_entity_id(lp, target))
             .unwrap_or(0) as u32;
-        self.hurt_armor_stand(id, damage_type, causing, direct, None)
+        self.hurt_armor_stand(lp, id, damage_type, causing, direct, None)
     }
     /// `ArmorStand.hurtServer`: shared damage entry for commands and projectiles.
     pub(in crate::game) fn hurt_armor_stand(
         &mut self,
+        lp: &mut ServerTurn,
         id: u32,
         damage_type: &str,
         causing: Option<super::commands::Target>,
@@ -1328,13 +1597,7 @@ impl crate::game::ServerGame<'_> {
         position: Option<[f64; 3]>,
     ) -> bool {
         use super::commands::Target;
-        if !self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .any(|a| a.core.id == id)
-        {
+        if stand_key_by_id(lp, id).is_none() {
             return false;
         }
         let Some(kind) = self.common.health_resources.damage.id(damage_type) else {
@@ -1351,19 +1614,21 @@ impl crate::game::ServerGame<'_> {
             return false;
         }
         if tagged(self, "minecraft:bypasses_invulnerability") {
-            self.kill_target(Target::Stand(id));
+            self.kill_target(lp, Target::Stand(id));
             return false;
         }
         // Entity.isInvulnerableToBase: the flag, unless a creative player hits.
         let creative = match causing {
-            Some(Target::Player) => self.common.creative,
-            Some(Target::Guest(conn)) => self.command_guest(conn).is_some_and(|g| g.creative()),
+            Some(Target::Player) => lp.common.pl.creative,
+            Some(Target::Guest(conn)) => self
+                .command_guest_read(lp, conn)
+                .is_some_and(|g| g.creative()),
             _ => false,
         };
         let causing_id = causing
-            .and_then(|target| self.network_entity_id(target))
+            .and_then(|target| self.network_entity_id(lp, target))
             .unwrap_or(0) as u32;
-        let invulnerable = self.saved_refuses_damage(id, damage_type, creative);
+        let invulnerable = self.saved_refuses_damage(lp, id, damage_type, creative);
         let source = sunrise_sim::health::HurtSource {
             damage_type,
             causing: causing_id as i32,
@@ -1371,9 +1636,9 @@ impl crate::game::ServerGame<'_> {
             position,
             direct_type: None,
         };
-        if super::entity_server::damage_level_of!(
+        if super::entity_server::damage_level_of!(lp;
             self,
-            self.server.combat.0.attack(),
+            lp.pl.combat.0.attack(),
             no_push,
             None
         )
@@ -1384,20 +1649,18 @@ impl crate::game::ServerGame<'_> {
             return false;
         }
         // Re-locate after invulnerability hooks may have removed or moved the stand.
-        let Some(i) = self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .position(|a| a.core.id == id)
-        else {
+        let Some(key) = stand_key_by_id(lp, id) else {
             return false;
         };
-        let a = &self.common.entities.armor_stands[i];
-        if (a.mod_fire_immune && tagged(self, "minecraft:is_fire"))
-            || a.invisible
-            || a.marker
-            || self.stand_immune_to_damage(i, damage_type, causing)
+        let Some((base, a)) = stand_row(lp, key) else {
+            return false;
+        };
+        let (mod_fire_immune, invisible, marker) = (a.mod_fire_immune, a.invisible, a.marker);
+        let on_fire = a.is_on_fire(base.fire_ticks);
+        if (mod_fire_immune && tagged(self, "minecraft:is_fire"))
+            || invisible
+            || marker
+            || self.stand_immune_to_damage(lp, key, damage_type, causing)
         {
             return false;
         }
@@ -1416,29 +1679,45 @@ impl crate::game::ServerGame<'_> {
             tagged(self, "minecraft:always_kills_armor_stands"),
         );
         if explosion {
-            self.break_armor_stand_by_anything(i, damage_type, causing_id);
+            self.break_armor_stand_by_anything(lp, key, damage_type, causing_id);
             return false;
         }
         if ignites {
-            if self.common.entities.armor_stands[i].mod_fire_immune {
+            if mod_fire_immune {
                 return false;
             }
-            if self.common.entities.armor_stands[i].is_on_fire() {
-                self.cause_stand_damage(i, 0.15, damage_type, causing_id);
+            if on_fire {
+                self.cause_stand_damage(lp, key, 0.15, damage_type, causing_id);
             } else {
                 // igniteForSeconds(5.0f): at least 100 ticks, and clearFreeze.
-                let a = &mut self.common.entities.armor_stands[i];
-                a.fire_ticks = a.fire_ticks.max(100);
-                if let Some(sunrise_core::nbt::Tag::Compound(map)) =
-                    self.common.persist.raw.get_mut(&id)
-                {
-                    map.remove(&"TicksFrozen".into());
+                let ticks = lp
+                    .common
+                    .lv
+                    .store
+                    .base(key)
+                    .map_or(100, |b| b.fire_ticks.max(100));
+                if let Some((mut actor, _)) = self.edit_server(lp).turn_view(key) {
+                    actor.set_fire_ticks(ticks);
                 }
+                let _ = self.edit_server(lp).mutate_raw(key, |slot| {
+                    if let Some(sunrise_core::nbt::Tag::Compound(map)) = slot {
+                        map.remove(&"TicksFrozen".into());
+                    }
+                });
+                self.sync_stand_vitals(lp, key);
             }
             return false;
         }
-        if burns && self.common.entities.armor_stands[i].health > 0.5 {
-            self.cause_stand_damage(i, 4.0, damage_type, causing_id);
+        if burns
+            && lp
+                .common
+                .lv
+                .bodies
+                .armor_stands
+                .get(key)
+                .is_some_and(|a| a.health > 0.5)
+        {
+            self.cause_stand_damage(lp, key, 4.0, damage_type, causing_id);
             return false;
         }
         if !breaks && !always_kills {
@@ -1446,29 +1725,32 @@ impl crate::game::ServerGame<'_> {
         }
         // A causing player who may not build (adventure, spectator) cannot.
         let may_build = match causing {
-            Some(Target::Player) => self.may_build(),
+            Some(Target::Player) => self.may_build(lp),
             Some(Target::Guest(conn)) => self
-                .command_guest(conn)
-                .is_none_or(|g| g.abilities.may_build),
+                .command_guest_read(lp, conn)
+                .is_none_or(|g| g.mode.abilities.may_build),
             _ => true,
         };
         if !may_build {
             return false;
         }
-        self.break_armor_stand_by_hit(i, creative, always_kills, by, damage_type, causing_id)
+        self.break_armor_stand_by_hit(lp, key, creative, always_kills, by, damage_type, causing_id)
     }
-    /// `EnchantmentHelper.isImmuneToDamage` for the stand at `i`: whether an
+    /// `EnchantmentHelper.isImmuneToDamage` for the stand `key`: whether an
     /// enchantment on an active equipment slot has a `minecraft:damage_immunity`
     /// effect whose requirements hold for `damage_type` and `causing`.
     pub(in crate::game::server_side) fn stand_immune_to_damage(
         &mut self,
-        i: usize,
+        lp: &mut ServerTurn,
+        key: EntityKey,
         damage_type: &str,
         causing: Option<super::commands::Target>,
     ) -> bool {
         let mut checks = Vec::new();
-        let equipment = &self.common.entities.armor_stands[i].equipment;
-        for (stack, slot) in equipment.iter().zip(ArmorStand::SLOTS) {
+        let Some((_, stand)) = stand_row(lp, key) else {
+            return false;
+        };
+        for (stack, slot) in stand.equipment.iter().zip(ArmorStand::SLOTS) {
             let Some(stack) = stack else { continue };
             let armor = matches!(slot, "head" | "chest" | "legs" | "feet");
             let hand = matches!(slot, "mainhand" | "offhand");
@@ -1490,16 +1772,24 @@ impl crate::game::ServerGame<'_> {
         if checks.is_empty() {
             return false;
         }
-        let attack = self.current_attack();
+        let attack = self.current_attack(lp);
         let causing = causing
-            .and_then(|target| self.network_entity_id(target))
+            .and_then(|target| self.network_entity_id(lp, target))
             .unwrap_or(0);
         let source = attack.player_source(damage_type, causing);
-        let ctx = attack.enchantment_context(source, "minecraft:armor_stand");
+        let clocks = self.common.ui.clocks.loot_values();
+        let mut ctx = attack.enchantment_context(source, "minecraft:armor_stand");
+        ctx.clocks = Some(&clocks);
         let ench = &self.common.res.stations().enchantments;
-        let rng = &mut self.common.world.random;
+        let rng = lp.common.lv.world.random.get_mut();
         for (req, level) in checks {
-            if req.is_none_or(|r| ench.condition(&r, level, &ctx, rng)) {
+            if req.is_none_or(|r| match ench.condition(&r, level, &ctx, rng) {
+                Ok(held) => held,
+                Err(error) => {
+                    log::warn!("armor stand enchantment condition refused: {error}");
+                    false
+                }
+            }) {
                 return true;
             }
         }
@@ -1509,84 +1799,105 @@ impl crate::game::ServerGame<'_> {
     /// at 0.5 or less.
     pub(in crate::game::server_side) fn cause_stand_damage(
         &mut self,
-        i: usize,
+        lp: &mut ServerTurn,
+        key: EntityKey,
         amount: f32,
         damage_type: &str,
         causing: u32,
     ) {
-        let health = self.common.entities.armor_stands[i].health - amount;
+        let Some((base, stand)) = stand_row(lp, key) else {
+            return;
+        };
+        let (at, health) = (base.position(), stand.health - amount);
         if health <= 0.5 {
-            self.break_armor_stand_by_anything(i, damage_type, causing);
+            self.break_armor_stand_by_anything(lp, key, damage_type, causing);
         } else {
-            let at = self.common.entities.armor_stands[i].core.position;
-            self.common.entities.armor_stands[i].health = health;
+            if let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) {
+                stand.health = health;
+            }
+            self.sync_stand_vitals(lp, key);
             self.stand_game_event(
+                lp,
                 "minecraft:entity_damage",
                 [at.x, at.y, at.z],
-                self.level_entity(causing as i32),
+                self.level_entity(lp, causing as i32),
             );
         }
     }
     /// `ArmorStand.brokenByAnything`, then `kill`.
     pub fn break_armor_stand_by_anything(
         &mut self,
-        i: usize,
+        lp: &mut ServerTurn,
+        key: EntityKey,
         damage_type: &str,
         causing: u32,
     ) -> bool {
-        let a = self.common.entities.armor_stands[i].clone();
-        let id = a.core.id;
-        let at = a.core.position.components();
-        let removed = self.remove_armor_stand_after(id, |game| {
+        let Some((base, stand)) = stand_row(lp, key) else {
+            return false;
+        };
+        let (id, pos) = (base.id.get(), base.position());
+        let a = stand.clone();
+        let at = pos.components();
+        let removed = self.remove_armor_stand_after(lp, key, |game, lp| {
             game.server_play_sound("minecraft:entity.armor_stand.break", at, 1.0, 1.0);
-            game.armor_stand_death_drops(&a, damage_type, causing);
-            let (pos, drops) = broken_armor_stand_equipment(a);
+            game.armor_stand_death_drops(lp, key, &a, damage_type, causing);
+            let (pos, drops) = broken_armor_stand_equipment(a, Vec3::new(at[0], at[1], at[2]));
             for stack in drops {
-                game.pop_resource(pos, stack);
+                game.pop_resource(lp, pos, stack);
             }
-            game.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+            lp.common
+                .lv
+                .world
+                .modified
+                .insert((pos[0] >> 4, pos[2] >> 4));
         });
         if removed {
             let source = self
-                .level_entity(causing as i32)
+                .level_entity(lp, causing as i32)
                 .or(Some(super::commands::Target::Stand(id)));
-            self.entity_killed_event_by(at, source);
+            self.entity_killed_event_by(lp, at, source);
         }
         removed
     }
     /// The end of `ArmorStand.hurtServer` for `#can_break_armor_stand` or `#always_kills_armor_stands`.
     pub(in crate::game) fn break_armor_stand_by_hit(
         &mut self,
-        i: usize,
+        lp: &mut ServerTurn,
+        key: EntityKey,
         creative: bool,
         always_kills: bool,
         by: Option<super::commands::Target>,
         damage_type: &str,
         causing_id: u32,
     ) -> bool {
-        let time = self.common.world.game_time;
-        let at = self.common.entities.armor_stands[i].core.position;
+        let time = self.level_data.game_time;
+        let Some((base, stand)) = stand_row(lp, key) else {
+            return false;
+        };
+        let id = base.id.get() as i32;
+        let at = base.position();
         let at = [at.x, at.y, at.z];
         if creative {
-            let id = self.common.entities.armor_stands[i].core.id;
-            let (width, height) = stand_box(&self.common.entities.armor_stands[i]);
-            if !self.remove_armor_stand_after(id, |game| {
+            let (width, height) = stand_box(stand);
+            if !self.remove_armor_stand_after(lp, key, |game, lp| {
                 game.server_play_sound("minecraft:entity.armor_stand.break", at, 1.0, 1.0);
-                game.show_breaking_particles(at, f64::from(width), f64::from(height));
+                game.show_breaking_particles(lp, at, f64::from(width), f64::from(height));
             }) {
                 return false;
             }
-            self.stand_game_event("minecraft:entity_die", at, by);
+            self.stand_game_event(lp, "minecraft:entity_die", at, by);
             return true;
         }
-        if time - self.common.entities.armor_stands[i].last_hit > 5 && !always_kills {
-            self.server_play_sound("minecraft:entity.armor_stand.hit", at, 0.3, 1.0);
-            self.stand_game_event("minecraft:entity_damage", at, by);
-            self.common.entities.armor_stands[i].last_hit = time;
+        if time - stand.last_hit > 5 && !always_kills {
+            self.lan_entity_event(lp, id, 32, at);
+            self.stand_game_event(lp, "minecraft:entity_damage", at, by);
+            if let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) {
+                stand.last_hit = time;
+            }
             return true;
         }
-        let a = self.common.entities.armor_stands[i].clone();
-        let removed = self.remove_armor_stand_after(a.core.id, |game| {
+        let a = stand.clone();
+        let removed = self.remove_armor_stand_after(lp, key, |game, lp| {
             let (width, height) = stand_box(&a);
             let center = [at[0], at[1] + if a.small { 0.4875 } else { 0.9875 }, at[2]];
             let mut stand = ItemStack::new("minecraft:armor_stand", 1);
@@ -1595,28 +1906,29 @@ impl crate::game::ServerGame<'_> {
                     .data_mut()
                     .set_loot_name("minecraft:custom_name", &name.component());
             }
-            game.spawn_item(stand, center, [0.0; 3], 10);
+            game.spawn_item(lp, stand, center, [0.0; 3], 10);
             game.server_play_sound("minecraft:entity.armor_stand.break", at, 1.0, 1.0);
-            game.armor_stand_death_drops(&a, damage_type, causing_id);
+            game.armor_stand_death_drops(lp, key, &a, damage_type, causing_id);
             for stack in a.equipment.into_iter().flatten() {
-                let r = &mut game.world.random;
+                let r = lp.common.lv.world.random.get_mut();
                 let v = [
                     f64::from(r.next_float()) * 0.2 - 0.1,
                     0.2,
                     f64::from(r.next_float()) * 0.2 - 0.1,
                 ];
-                game.spawn_item(stack, center, v, 10);
+                game.spawn_item(lp, stack, center, v, 10);
             }
-            game.show_breaking_particles(at, f64::from(width), f64::from(height));
+            game.show_breaking_particles(lp, at, f64::from(width), f64::from(height));
         });
         if removed {
-            self.stand_game_event("minecraft:entity_die", at, by);
+            self.stand_game_event(lp, "minecraft:entity_die", at, by);
         }
         removed
     }
     /// `ArmorStand.showBreakingParticles`: ten oak plank crumbs sent via `server_level_particles`.
     pub(in crate::game::server_side) fn show_breaking_particles(
         &mut self,
+        lp: &ServerTurn,
         at: [f64; 3],
         width: f64,
         height: f64,
@@ -1641,6 +1953,7 @@ impl crate::game::ServerGame<'_> {
             spread,
             0.05,
             10,
+            lp,
         );
     }
 }
@@ -1648,7 +1961,11 @@ impl crate::game::ServerGame<'_> {
     /// `Equippable.swapWithEquipmentSlot`: right-clicking armor swaps it into
     /// its slot (the worn piece comes back to the hand). It runs on a client
     /// too (`Item.use`), as the prediction the server's slot packets confirm.
-    pub(in crate::game) fn equip_from_hand(&mut self, stack: &ItemStack) -> bool {
+    pub(in crate::game) fn equip_from_hand(
+        &mut self,
+        lp: &mut ServerTurn,
+        stack: &ItemStack,
+    ) -> bool {
         let Some(info) = self.items().get(&stack.item) else {
             return false;
         };
@@ -1703,28 +2020,28 @@ impl crate::game::ServerGame<'_> {
         if !swappable {
             return false;
         }
-        let current = self.common.armor[index].clone();
+        let current = lp.common.pl.armor[index].clone();
         // PREVENT_ARMOR_CHANGE (Curse of Binding) outside creative, or the same item.
         if current.as_ref().is_some_and(|c| {
-            (world_stations!(self).enchantments.prevents_armor_change(c) && !self.common.creative)
+            (world_stations!(self).enchantments.prevents_armor_change(c) && !lp.common.pl.creative)
                 || c.same_item_same_components(stack)
         }) {
             return true;
         }
-        self.award_stat("used", &stack.item, 1);
-        let swap = swap_with_equipment_slot(stack, current, self.common.creative);
-        self.common.armor[index] = Some(swap.worn.clone());
-        self.player_equipped(slot, Some(&swap.worn));
-        *self.common.held_mut() = swap.hand;
+        self.award_stat(lp, "used", &stack.item, 1);
+        let swap = swap_with_equipment_slot(stack, current, lp.common.pl.creative);
+        lp.common.pl.armor[index] = Some(swap.worn.clone());
+        self.player_equipped(lp, slot, Some(&swap.worn));
+        *self.common.held_mut(&mut lp.common) = swap.hand;
         if let Some(old) = swap.to_inventory
-            && let Some(rest) = self.add_stack_to_inventory(old)
-            && !self.common.creative
-            && let Some(eye) = self.common.eye_position()
+            && let Some(rest) = self.add_stack_to_inventory(lp, old)
+            && !lp.common.pl.creative
+            && let Some(eye) = self.common.eye_position(&lp.common)
         {
-            self.throw_from_eyes(rest, eye, false, false);
+            self.throw_from_eyes(lp, rest, eye, false, false);
         }
-        self.apply_equipment();
-        self.swing_arm();
+        self.apply_equipment(lp);
+        self.swing_arm(lp);
         true
     }
 }
@@ -1744,11 +2061,14 @@ pub(in crate::game::server_side) fn spared_by_blast(a: &ArmorStand) -> bool {
 
 /// `ArmorStand.brokenByAnything`: the equipment, less what curse of vanishing
 /// keeps (`PREVENT_EQUIPMENT_DROP`), popped at `blockPosition().above()`.
-pub(in crate::game) fn broken_armor_stand_equipment(a: ArmorStand) -> ([i32; 3], Vec<ItemStack>) {
+pub(in crate::game) fn broken_armor_stand_equipment(
+    a: ArmorStand,
+    at: Vec3,
+) -> ([i32; 3], Vec<ItemStack>) {
     let pos = [
-        a.core.position.x.floor() as i32,
-        a.core.position.y.floor() as i32 + 1,
-        a.core.position.z.floor() as i32,
+        at.x.floor() as i32,
+        at.y.floor() as i32 + 1,
+        at.z.floor() as i32,
     ];
     let drops = a
         .equipment
@@ -1766,7 +2086,7 @@ pub(in crate::game) mod swap_tests {
     }
     #[test]
     fn disabled_slots_lock_by_filter_flag() {
-        let mut a = ArmorStand::new(1, sunrise_core::geometry::Vec3::ZERO, 0.0);
+        let mut a = ArmorStand::new(sunrise_core::geometry::Vec3::ZERO, 0.0);
         // Hands need arms.
         assert!(a.is_disabled(0) && a.is_disabled(1));
         a.show_arms = true;
@@ -1829,7 +2149,7 @@ pub(in crate::game) mod burn_drop_tests {
     use super::*;
     #[test]
     fn only_visible_non_marker_stands_are_broken_by_blasts() {
-        let mut stand = ArmorStand::new(1, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        let mut stand = ArmorStand::new(Vec3::new(0.5, 64.0, 0.5), 0.0);
         assert!(!spared_by_blast(&stand));
         stand.invisible = true;
         assert!(spared_by_blast(&stand));
@@ -1839,7 +2159,8 @@ pub(in crate::game) mod burn_drop_tests {
     }
     #[test]
     fn burnt_equipment_drops_above_the_block_and_vanishing_items_do_not_drop() {
-        let mut stand = ArmorStand::new(1, Vec3::new(-0.1, 4.8, 0.0), 0.0);
+        let at = Vec3::new(-0.1, 4.8, 0.0);
+        let mut stand = ArmorStand::new(at, 0.0);
         let kept = ItemStack::new("minecraft:diamond_boots", 1);
         let mut vanished = ItemStack::new("minecraft:diamond_helmet", 1);
         vanished
@@ -1848,14 +2169,15 @@ pub(in crate::game) mod burn_drop_tests {
             .push(("minecraft:vanishing_curse".into(), 1));
         stand.equipment[0] = Some(kept.clone());
         stand.equipment[1] = Some(vanished);
-        let (pos, drops) = broken_armor_stand_equipment(stand);
+        let (pos, drops) = broken_armor_stand_equipment(stand, at);
         assert_eq!(pos, [-1, 5, 0]);
         assert_eq!(drops, vec![kept]);
     }
     #[test]
     fn a_broken_stand_pops_body_and_saddle_after_the_other_six_slots() {
         use sunrise_items::equipment::{BODY, HEAD, MAINHAND, SADDLE};
-        let mut stand = ArmorStand::new(1, Vec3::new(0.5, 4.0, 0.5), 0.0);
+        let at = Vec3::new(0.5, 4.0, 0.5);
+        let mut stand = ArmorStand::new(at, 0.0);
         let stacks: Vec<_> = [SADDLE, BODY, HEAD, MAINHAND]
             .into_iter()
             .map(|slot| {
@@ -1865,7 +2187,7 @@ pub(in crate::game) mod burn_drop_tests {
                 (slot, stack)
             })
             .collect();
-        let (_, drops) = broken_armor_stand_equipment(stand);
+        let (_, drops) = broken_armor_stand_equipment(stand, at);
         let order = |slots: [usize; 4]| {
             slots
                 .map(|s| {
@@ -1883,13 +2205,17 @@ pub(in crate::game) mod burn_drop_tests {
 }
 #[cfg(test)]
 pub(in crate::game) mod push_tests {
-    use super::super::minecarts::{CartKind, Minecart};
+    use super::super::minecarts::CartKind;
     use super::*;
 
-    fn boxes(kind: CartKind, cart_at: Vec3) -> (Aabb, Aabb) {
-        let stand = ArmorStand::new(1, Vec3::ZERO, 0.0);
-        let cart = Minecart::new(2, kind, cart_at);
-        (stand.bounds(), cart.bounds())
+    /// A stand at the origin and a cart at `cart_at`, with the cart's 0.98 by 0.7 box.
+    fn boxes(cart_at: Vec3) -> (Aabb, Aabb) {
+        let stand = ArmorStand::new(Vec3::ZERO, 0.0);
+        let cart = Aabb::new(
+            Vec3::new(cart_at.x - 0.49, cart_at.y, cart_at.z - 0.49),
+            Vec3::new(cart_at.x + 0.49, cart_at.y + 0.7, cart_at.z + 0.49),
+        );
+        (stand.bounds_at(Vec3::ZERO), cart)
     }
 
     #[test]
@@ -1897,7 +2223,7 @@ pub(in crate::game) mod push_tests {
         // 0.25² is inside the 0.2 gate; 0.5² is not. The function's Some/None is the check.
         let near = Vec3::new(0.25, 0.0, 0.0);
         let far = Vec3::new(0.5, 0.0, 0.0);
-        let (stand_box, cart_box) = boxes(CartKind::Rideable, near);
+        let (stand_box, cart_box) = boxes(near);
         let shove = armor_stand_cart_shove(
             Vec3::ZERO,
             stand_box,
@@ -1915,7 +2241,7 @@ pub(in crate::game) mod push_tests {
         assert_eq!(shove.stand_x, -scale / 4.0);
         assert_eq!(shove.stand_z, 0.0);
 
-        let (stand_box, cart_box) = boxes(CartKind::Rideable, far);
+        let (stand_box, cart_box) = boxes(far);
         assert!(
             armor_stand_cart_shove(
                 Vec3::ZERO,
@@ -1936,7 +2262,7 @@ pub(in crate::game) mod push_tests {
             CartKind::CommandBlock,
             CartKind::Spawner,
         ] {
-            let (stand_box, cart_box) = boxes(kind, near);
+            let (stand_box, cart_box) = boxes(near);
             assert!(
                 armor_stand_cart_shove(Vec3::ZERO, stand_box, near, cart_box, kind, false)
                     .is_none(),
@@ -1944,7 +2270,7 @@ pub(in crate::game) mod push_tests {
                 kind.id()
             );
         }
-        let (stand_box, cart_box) = boxes(CartKind::Rideable, near);
+        let (stand_box, cart_box) = boxes(near);
         assert!(
             armor_stand_cart_shove(
                 Vec3::ZERO,

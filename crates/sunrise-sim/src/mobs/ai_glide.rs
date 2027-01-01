@@ -10,12 +10,18 @@ use super::*;
 /// It starts with `checkFallDistanceAccumulation`: a glide that is not
 /// diving keeps at most 1 of its fall. Every 10th glide tick, after the
 /// wear, the mob posts `GameEvent.ELYTRA_GLIDE` at its position.
-pub(super) fn update_fall_flying(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+pub(super) fn update_fall_flying(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) {
     use sunrise_core::equipment_slot::EquipmentSlot;
-    if !m.extra.fall_flying {
+    if !synced.fall_flying() {
         return;
     }
-    crate::mobs::leash::check_fall_distance(m);
+    crate::mobs::leash::check_fall_distance(m, base);
     let gliders: Vec<EquipmentSlot> = match w.items {
         Some(items) => EquipmentSlot::ALL
             .into_iter()
@@ -27,12 +33,12 @@ pub(super) fn update_fall_flying(m: &mut Mob, w: &MobWorld, events: &mut Vec<Mob
             .collect(),
         None => Vec::new(),
     };
-    if m.ground.on_ground
-        || m.extra.mount.is_some()
+    if base.flags.contains(BaseFlags::ON_GROUND)
+        || w.rides.vehicle(base.id.get()).is_some()
         || m.has_effect("minecraft:levitation")
         || gliders.is_empty()
     {
-        m.extra.fall_flying = false;
+        synced.set_fall_flying(false);
         return;
     }
     let ticks = m.extra.fall_fly_ticks + 1;
@@ -42,14 +48,15 @@ pub(super) fn update_fall_flying(m: &mut Mob, w: &MobWorld, events: &mut Vec<Mob
     if (ticks / 10) % 2 == 0 {
         let pick = m.random.next_int_bound(gliders.len() as i32).unwrap_or(0) as usize;
         events.push(MobEvent::GliderWear {
-            mob: m.core.id,
+            mob: base.id.get(),
             slot: gliders[pick],
         });
     }
+    let p = base.position();
     events.push(MobEvent::GameEvent {
         event: "minecraft:elytra_glide",
-        at: [m.core.position.x, m.core.position.y, m.core.position.z],
-        source: m.core.id,
+        at: [p.x, p.y, p.z],
+        source: base.id.get(),
         state: sunrise_world::registry::BlockStateId(0),
     });
 }

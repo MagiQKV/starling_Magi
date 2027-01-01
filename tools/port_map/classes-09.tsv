@@ -1,54 +1,54 @@
 SetStewEffectFunction.Builder	skip:java		builder for the stew effect list; Sunrise keeps the effects in loot.rs Context::run (set_stew_effect)
 SetWritableBookPagesFunction	missing		`sunrise-world/src/loot.rs::modify` has no `set_writable_book_pages` arm, and no vanilla loot table asks for one
 SetWrittenBookPagesFunction	home	crates/sunrise-world/src/loot.rs,crates/sunrise-items/src/item_data.rs	the set_written_book_pages arm applies the page operation to the written_book_content component; written_book_from_tag reads the content into the book's pages
-SmeltItemFunction.run	port	crates/sunrise-world/src/loot.rs::Context::run	furnace_smelt arm: smelting recipe, use_input_count and stack cap
+SmeltItemFunction.run	port	crates/sunrise-world/src/loot/functions/item.rs::apply	furnace_smelt arm: smelting recipe, use_input_count and stack cap
 SmeltItemFunction.smelted	skip:java		static builder factory
 ToggleTooltips	home	crates/sunrise-client/src/game/commands/items.rs,crates/sunrise-world/src/loot.rs	the /item modify arm and the toggle_tooltips loot arm both update the tooltip_display component's hidden_components as TooltipDisplay.withHidden does
-ToggleTooltips.run	port	crates/sunrise-world/src/loot.rs::Context::run	the arm keeps a hide_tooltip an earlier function set, removes a shown component from hidden_components and adds a hidden one
+ToggleTooltips.run	port	crates/sunrise-world/src/loot/functions/display.rs::apply	the arm keeps a hide_tooltip an earlier function set, removes a shown component from hidden_components and adds a hidden one
 LootContextParamSets	skip:data		loot parameter set registry and validation; Sunrise reads its loot tables
 AllOfCondition.allOf	skip:java		static builder
-AllOfCondition.combine	inline	crates/sunrise-items/src/items.rs::LootContext::condition	all_of arm: every term must hold
-AnyOfCondition.combine	inline	crates/sunrise-items/src/items.rs::LootContext::condition	any_of arm: one term must hold
+AllOfCondition.combine	inline	crates/sunrise-world/src/loot/conditions.rs::evaluate	all_of arm: every term must hold
+AnyOfCondition.combine	inline	crates/sunrise-world/src/loot/conditions.rs::evaluate	any_of arm: one term must hold
 AnyOfCondition.Builder	skip:java		builder (or)
 BonusLevelTableCondition.bonusLevelFlatChance	skip:java		static builder
-BonusLevelTableCondition.test	port	crates/sunrise-items/src/items.rs::LootContext::condition	table_bonus arm: chance by enchantment level, capped at the last entry
+BonusLevelTableCondition.test	port	crates/sunrise-world/src/loot/conditions.rs::evaluate	table_bonus arm: chance by enchantment level, capped at the last entry
 CompositeLootItemCondition	skip:java		codec only
 CompositeLootItemCondition.Builder	skip:java		builder (addTerm)
 ConditionUserBuilder	skip:java		builder interface for loot conditions
-DamageSourceCondition.test	port	crates/sunrise-world/src/loot.rs::Context::condition	damage_source_properties arm (mob death loot)
+DamageSourceCondition.test	port	crates/sunrise-world/src/loot/conditions.rs::evaluate	damage_source_properties arm (mob death loot)
 EnchantmentActiveCheck.test	inline	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::ServerGame::update_soul_speed_location	the soul speed modifiers switch on and off here; the ENCHANTMENT_ACTIVE flag itself is not read as a condition
 EntityHasScoreCondition.hasScore	missing		named Game predicates support this/constant ranges in advancements::conditions; the separate global loot.rs::condition engine and score providers remain unsupported
 EntityHasScoreCondition.test	missing		same global-loot gap as hasScore; named Game this/constant ranges use the actual holder snapshot via Game::check_predicate
 EntityHasScoreCondition.validate	skip:data		datapack validation
 EnvironmentAttributeCheck.createCodec	skip:java		codec
 EnvironmentAttributeCheck.test	missing		no `environment_attribute_check` arm in `loot.rs::condition`; no vanilla data uses it
-ExplosionCondition.test	port	crates/sunrise-items/src/items.rs::LootContext::condition	survives_explosion arm: 1 / radius under an explosion (block loot; only block tables use it)
+ExplosionCondition.test	port	crates/sunrise-world/src/loot/conditions.rs::evaluate	survives_explosion arm: 1 / radius under an explosion (block loot; only block tables use it)
 FloatValueCheck.validate	skip:data		datapack validation
 IntValueCheck.validate	skip:data		datapack validation
 InvertedLootItemCondition.invert	skip:java		static builder
-InvertedLootItemCondition.test	port	crates/sunrise-world/src/loot.rs::Context::condition	inverted arm
+InvertedLootItemCondition.test	port	crates/sunrise-world/src/loot/conditions.rs::evaluate	inverted arm
 LocationCheck.checkLocation	skip:java		static builder
-LocationCheck.test	port	crates/sunrise-world/src/loot.rs::Context::condition	gap: minor: biome lists only; block predicate and offsetY are not read here, and block loot (items.rs) passes location_check unconditionally
+LocationCheck.test	port	crates/sunrise-world/src/loot/conditions.rs::evaluate	location_check arm: the predicate and its block offset
 LootItemCondition.Builder	skip:java		builders (and, or)
 LootItemEntityPropertyCondition.hasProperties	skip:java		static builder
-LootItemEntityPropertyCondition.test	port	crates/sunrise-world/src/loot.rs::Context::condition	entity_properties arm (mob loot); the block-loot arm covers only a bare 'this' check
-LootItemRandomChanceCondition.test	port	crates/sunrise-world/src/loot.rs::Context::condition	random_chance arm
+LootItemEntityPropertyCondition.test	port	crates/sunrise-world/src/loot/conditions.rs::evaluate	entity_properties arm
+LootItemRandomChanceCondition.test	port	crates/sunrise-world/src/loot/conditions.rs::evaluate	random_chance arm
 LootItemRandomChanceWithEnchantedBonusCondition.randomChanceAndLootingBoost	skip:java		static builder
-LootItemRandomChanceWithEnchantedBonusCondition.test	port	crates/sunrise-world/src/loot.rs::Context::condition	random_chance_with_enchanted_bonus arm: living attacker's enchantment level
+LootItemRandomChanceWithEnchantedBonusCondition.test	port	crates/sunrise-world/src/loot/conditions.rs::evaluate	random_chance_with_enchanted_bonus arm: living attacker's enchantment level
 LootPredicates	skip:data		registry bootstrap; loot conditions are matched in loot.rs and items.rs
 MatchBlock.blockMatches	skip:java		static builder
 MatchBlock.getReferencedContextParams	skip:data		validation metadata for context params
-MatchBlock.test	port	crates/sunrise-items/src/items.rs::LootContext::condition	match_block arm: block id, state and property ranges; gap: minor: the block-entity part of the predicate is not read
-MatchTool.test	port	crates/sunrise-items/src/items.rs::LootContext::condition	match_tool arm; gap: minor: item ids, tags and enchantment levels only, other ItemPredicate parts are not read
+MatchBlock.test	port	crates/sunrise-world/src/loot/conditions.rs::block_predicate_holds	match_block arm: block id, state, property ranges and the block-entity part
+MatchTool.test	port	crates/sunrise-world/src/loot_item_predicates.rs::matches	match_tool arm; gap: minor: item ids, tags and enchantment levels only, other ItemPredicate parts are not read
 TimeCheck	missing		no `time_check` arm in `loot.rs::condition`; no vanilla data file uses it, so only a datapack reaches it
 WeatherCheck.test	port	crates/sunrise-sim/src/advancements.rs::conditions	named command predicates compare both optional fields against Game View's effective weather; channeling remains a separate thunder-only caller
 NbtProviders	skip:data		registry bootstrap
 AggregateProvider	skip:java		codec only
 BinaryProvider.mapCodec	skip:java		codec
 BinaryProvider.validate	skip:data		datapack validation
-ConditionalProvider.selectValue	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::run	Work::Branch: on_true or on_false by the condition
+ConditionalProvider.selectValue	port	crates/sunrise-world/src/loot/providers.rs::begin_int	the conditional frame: on_true or on_false by the condition (begin_float for the float form)
 DispatcherProvider.mapCodec	skip:java		codec
-DispatcherProvider.selectValue	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::run	Work::Dispatch: first case whose condition holds, else default
+DispatcherProvider.selectValue	port	crates/sunrise-world/src/loot/providers.rs::begin_int	the dispatcher frame: first case whose condition holds, else default (begin_float for the float form)
 DispatcherProvider.validate	skip:data		datapack validation
 DispatcherProvider.Case.codec	skip:java		codec
 DispatcherProvider.Case.validate	skip:data		datapack validation
@@ -61,48 +61,48 @@ RangeProvider.mapCodec	skip:java		codec
 RangeProvider.validate	skip:data		datapack validation
 StoredNumberAccess	missing		no storage-backed number provider: `loot.rs::level_value` and the int and float readers know constant, uniform, binomial, linear, clamped, fraction, levels_squared and lookup only
 UnaryProvider	skip:java		codec only
-floats/Average.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	avg arm
+floats/Average.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	avg arm
 floats/ContextFloatProviders	skip:data		registry bootstrap
-floats/Difference.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	sub arm
+floats/Difference.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	sub arm
 floats/EnchantmentLevelProvider.getFloatUnsafe	port	crates/sunrise-items/src/enchant.rs::Enchantments::condition	random_chance arm: chance at the enchantment level; gap: minor: only the random_chance use is read
 floats/EnvironmentAttributeValue	missing		no `environment_attribute` provider in `loot.rs::level_value`
-floats/Length.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	length arm
-floats/Maximum.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	max arm
-floats/Minimum.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	min arm
-floats/Modulus.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::run	Work::Apply evaluates the divisor first and skips the dividend when the divisor is zero; otherwise Op::apply returns the remainder
-floats/Product.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	mul arm
-floats/Quotient.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	div arm
-ResolvableFloat.getFromItem	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::cooking_fuel	furnace fuel speed multiplier (COOKING_FUEL); gap: minor: only the furnace fuel component is read
+floats/Length.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	length arm
+floats/Maximum.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	max arm
+floats/Minimum.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	min arm
+floats/Modulus.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::resume_float	resume_float skips the dividend when the divisor is zero; otherwise apply_float returns the remainder
+floats/Product.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	mul arm
+floats/Quotient.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	div arm
+ResolvableFloat.getFromItem	port	crates/sunrise-world/src/loot/providers.rs::eval_cooking_speed	furnace fuel speed multiplier (COOKING_FUEL); gap: minor: only the furnace fuel component is read
 ResolvableFloat.wrap	skip:java		codec helper
 floats/StorageValue	missing		no `storage` provider in `loot.rs::level_value`
-floats/Sum.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	add arm
-floats/Truncate.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	truncate arm
-floats/UniformGenerator.getFloatUnsafe	port	crates/sunrise-world/src/loot.rs::Context::float	uniform arm: min + random * (max - min)
-floats/WeightedListValue.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::weighted	picks one list entry by weight before visiting its value
-ints/Average.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	avg arm
-ints/BinomialDistributionGenerator.getIntUnsafe	port	crates/sunrise-world/src/loot.rs::Context::int	binomial arm
+floats/Sum.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	add arm
+floats/Truncate.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	truncate arm
+floats/UniformGenerator.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	uniform arm: min + random * (max - min)
+floats/WeightedListValue.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::weighted_pick	picks one list entry by weight before visiting its value
+ints/Average.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	avg arm
+ints/BinomialDistributionGenerator.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	binomial arm
 ints/BinomialDistributionGenerator.validate	skip:data		datapack validation
 ints/ContextIntProviders.bootstrap	skip:data		registry bootstrap
 ints/ContextIntProviders.compostable	port	crates/sunrise-gameplay/src/game/blocks/composter.rs::Game::compostable	the item's compostable layer provider; evaluated when the composter takes it (Game::composter_add)
-ints/ContextIntProviders.cooking	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::cooking_fuel	fuel burn times (the cooking/time_* providers)
-ints/Difference.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	sub arm
+ints/ContextIntProviders.cooking	port	crates/sunrise-world/src/loot/providers.rs::eval_cooking_fuel	fuel burn times (the cooking/time_* providers)
+ints/Difference.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	sub arm
 ints/EnvironmentAttributeValue	missing		no `environment_attribute` provider in the int reader (`loot.rs::int`)
-ints/FloorModulus.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	floor_mod arm
-ints/FloorQuotient.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	floor_div arm
-ints/Maximum.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	max arm
-ints/Minimum.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	min arm
-ints/Modulus.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	mod arm
-ints/Product.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	mul arm
-ints/Quotient.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	div arm
-ResolvableInt.getFromItem	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::cooking_fuel	furnace fuel burn time (COOKING_FUEL); gap: minor: only the furnace fuel component is read
+ints/FloorModulus.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	floor_mod arm
+ints/FloorQuotient.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	floor_div arm
+ints/Maximum.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	max arm
+ints/Minimum.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	min arm
+ints/Modulus.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	mod arm
+ints/Product.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	mul arm
+ints/Quotient.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	div arm
+ResolvableInt.getFromItem	port	crates/sunrise-world/src/loot/providers.rs::eval_cooking_fuel	furnace fuel burn time (COOKING_FUEL); gap: minor: only the furnace fuel component is read
 ResolvableInt.wrap	skip:java		codec helper
 ints/ScoreboardValue.getIntUnsafe	missing		no `score` provider in `loot.rs::int`
 ints/ScoreboardValue.getScoreInfo	missing		no `score` provider in `loot.rs::int`
 ints/ScoreboardValue.validate	skip:data		datapack validation
 ints/StorageValue	missing		no `storage` provider in `loot.rs::int`
-ints/Sum.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	add arm
-ints/UniformGenerator.getIntUnsafe	port	crates/sunrise-world/src/loot.rs::Context::int	uniform arm: inclusive random int between min and max
-ints/WeightedListValue.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::weighted	picks one list entry by weight before visiting its value
+ints/Sum.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	add arm
+ints/UniformGenerator.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	uniform arm: inclusive random int between min and max
+ints/WeightedListValue.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::weighted_pick	picks one list entry by weight before visiting its value
 ScoreboardNameProviders	skip:data		registry bootstrap
 FunctionCallback.handle	port	crates/sunrise-gameplay/src/game/administration/functions.rs::Game::run_function_by_id	runs the function by id when its time comes
 FunctionTagCallback.handle	inline	crates/sunrise-gameplay/src/game/administration/functions.rs::Game::tick_functions	tag branch: runs every function in the tag
@@ -151,7 +151,7 @@ IndirectMerger.<init>	skip:java		list wrapper constructor
 IndirectMerger.forMergedIndexes	port	crates/sunrise-core/src/geometry/shape/join.rs::merge
 IndirectMerger.getList	skip:java		list accessor
 MinecartCollisionContext	missing		`game/entities/minecarts.rs::move_cart` has no exclusion for the block a rail rests on or the slope block of an ascending rail, so a cart's move collides with them as with any other block
-NonOverlappingMerger.forMergedIndexes	port	crates/sunrise-core/src/geometry/shape/join.rs::disjoint
-NonOverlappingMerger.forNonSwappedIndexes	port	crates/sunrise-core/src/geometry/shape/join.rs::disjoint
+NonOverlappingMerger.forMergedIndexes	port	crates/sunrise-core/src/geometry/shape/join.rs::merge
+NonOverlappingMerger.forNonSwappedIndexes	port	crates/sunrise-core/src/geometry/shape/join.rs::merge
 NonOverlappingMerger.getDouble	skip:java		list accessor
 PositionCollisionContext.isAbove	port	crates/sunrise-world/src/collision_context.rs::CollisionContext::is_above

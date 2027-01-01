@@ -1,5 +1,6 @@
 //! Shulker bullets for tools/test_shulker_bullet_parity.py: origin, stand-on checks, and 26.3 tick rotation.
 #![forbid(unsafe_code)]
+use mod_api::EntityId;
 use serde_json::Value;
 use std::{
     fs::File,
@@ -16,8 +17,9 @@ use sunrise_client::{
 use sunrise_core::{
     geometry::{Aabb, Vec3},
     position::BlockPos,
-    random::LegacyRandom,
+    random::{EntityRandom, LegacyRandom},
 };
+use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 use sunrise_world::{chunk::BlockState, registry::BlockStateId};
 
 /// The bullet's first move only asks which neighbours are empty: all are.
@@ -92,7 +94,16 @@ pub fn main() -> Result<()> {
     for line in BufReader::new(File::open(&args[1])?).lines() {
         let f: Value = serde_json::from_str(&line?)?;
         if f["mode"] == "origin" {
-            let mut m = Mob::new(1, kind.clone(), vector(&f["position"]), 0.0);
+            let position = vector(&f["position"]);
+            let mut m = Mob::new(kind.clone(), 0.0);
+            let base = EntityBase::new(
+                EntityId::new(1).expect("a probe mob's id is not zero"),
+                kind.type_key,
+                [0; 4],
+                position,
+                DEFAULT_MAX_AIR,
+            );
+            m.init_positioned(&base);
             m.extra.variant3 = f["face"].as_u64().unwrap() as u8;
             m.anim.v[shulker::PEEK] = f32::from_bits(f["peek"].as_u64().unwrap() as u32);
             m.extra.model_scale = f["scale"].as_f64().unwrap() as f32;
@@ -104,9 +115,16 @@ pub fn main() -> Result<()> {
                 _ => 0,
             };
             let world = Open(vec![(Who::Mob(2), target)]);
-            let at = shulker::bullet_origin(&m);
-            let p = Projectile::shulker_bullet(&world, at, Who::Mob(1), Who::Mob(2), axis, 1);
-            let b = p.core.position;
+            let at = shulker::bullet_origin(&m, &base);
+            let p = Projectile::shulker_bullet(
+                &world,
+                at,
+                Who::Mob(1),
+                Who::Mob(2),
+                axis,
+                &mut EntityRandom::own(LegacyRandom::new(1)),
+            );
+            let b = p.previous;
             writeln!(
                 out,
                 "{:016x} {:016x} {:016x}",
@@ -121,23 +139,24 @@ pub fn main() -> Result<()> {
                     dir: None,
                     steps: 0,
                     delta: [0.0; 3],
-                    seed: 0,
                 },
                 Vec3::new(0.5, 110.0, 0.5),
                 None,
             );
-            p.no_gravity = f["no_gravity"].as_bool().unwrap();
-            p.core.velocity = Vec3::new(
+            let mut pos = Vec3::new(0.5, 110.0, 0.5);
+            let mut vel = Vec3::new(
                 hex_f64(&f["velocity"][0]),
                 hex_f64(&f["velocity"][1]),
                 hex_f64(&f["velocity"][2]),
             );
+            let mut random =
+                EntityRandom::own(LegacyRandom::new(f["deflect_seed"].as_i64().unwrap_or(0)));
+            p.no_gravity = f["no_gravity"].as_bool().unwrap();
             p.yaw = hex_f32(&f["yaw"]);
             p.pitch = hex_f32(&f["pitch"]);
-            p.set_old_pos_and_rot();
+            p.set_old_pos_and_rot(pos);
             let mut targets = Vec::new();
-            if let Some(seed) = f["deflect_seed"].as_i64() {
-                p = p.with_entity_random(LegacyRandom::new(seed));
+            if f["deflect_seed"].as_i64().is_some() {
                 let at = Vec3::new(
                     hex_f64(&f["breeze"][0]),
                     hex_f64(&f["breeze"][1]),
@@ -148,10 +167,17 @@ pub fn main() -> Result<()> {
             let world = Open(targets);
             let ticks = f["ticks"].as_u64().unwrap();
             for tick in 0..ticks {
-                let (_, hit) = p.tick(&world);
+                let (_, hit) = p.tick(&world, &mut pos, &mut vel, &mut random);
                 if matches!(hit, Hit::Entity { .. }) {
-                    assert!(p.deflect(Turn::Reverse, [1.0; 3], (None, None, None), false));
-                    p.turn_bullet();
+                    assert!(p.deflect(
+                        &mut vel,
+                        &mut random,
+                        Turn::Reverse,
+                        [1.0; 3],
+                        (None, None, None),
+                        false
+                    ));
+                    p.turn_bullet(vel);
                 }
                 if tick > 0 {
                     write!(out, ",")?;

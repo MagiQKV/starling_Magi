@@ -266,9 +266,13 @@ impl mod_api::__private::ChunkSnapshotBackend for EngineChunkSnapshot {
 pub trait NativeChunkSnapshotGameExt<'__sg>: crate::game::SideGame<'__sg> {
     /// Capture an immutable, copy-on-write snapshot of a resident chunk on either side (server
     /// active/parked levels, or a logged-in client's loaded level).
-    fn chunk_snapshot(&self, chunk: ChunkRef) -> Option<ChunkSnapshot> {
+    fn chunk_snapshot(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        chunk: ChunkRef,
+    ) -> Option<ChunkSnapshot> {
         let [x, z] = chunk.pos();
-        let world = self.native_level_view_world(chunk.level())?;
+        let world = self.native_level_view_world(lp, chunk.level())?;
         let column = world.chunks.get(&(x, z))?;
         let states = crate::game::api_values::block_state::current().ok()?;
         let biomes = crate::world_biomes!(self).clone();

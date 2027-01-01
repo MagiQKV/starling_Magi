@@ -73,6 +73,11 @@ SINGLE_COMPOUNDS = [
     ('entity', 'entity', 1900, '{id:"minecraft:villager",Profession:1,Career:2,CareerLevel:1,Passengers:[{id:"minecraft:villager",Profession:2,Career:1,CareerLevel:1}]}'),
     ('riding', 'entity_tree', 100, '{id:"Pig",Riding:{id:"Pig"}}'),
     ('passengers', 'entity_tree', 1900, '{id:"minecraft:villager",Profession:1,Career:2,CareerLevel:1,Passengers:[{id:"minecraft:villager",Profession:2,Career:1,CareerLevel:1}]}'),
+    # Template files: 500 is what `TemplateSource.readStructure` assumes for one without a DataVersion.
+    ('structure_unversioned', 'structure', 500, '{size:[1,1,1],palette:[{Name:"minecraft:stone",Properties:{variant:"granite"}}],blocks:[{pos:[0,0,0],state:0,nbt:{id:"Chest",Items:[{Slot:0b,id:"minecraft:stone",Count:1b,Damage:1s}]}}],entities:[{pos:[0.5d,0.0d,0.5d],blockPos:[0,0,0],nbt:{id:"Pig"}}]}'),
+    ('structure_pre_flattening', 'structure', 1343, '{size:[2,1,1],palette:[{Name:"minecraft:stone",Properties:{variant:"granite"}},{Name:"minecraft:noteblock"}],blocks:[{pos:[0,0,0],state:0},{pos:[1,0,0],state:1,nbt:{id:"minecraft:noteblock",note:3b,powered:0b}}],entities:[{pos:[0.5d,0.0d,0.5d],blockPos:[0,0,0],nbt:{id:"minecraft:pig",Saddle:1b}}]}'),
+    ('structure_palettes', 'structure', 3000, '{size:[1,1,1],palettes:[[{Name:"minecraft:grass"}],[{Name:"minecraft:oak_stairs",Properties:{facing:"north"}}]],blocks:[{pos:[0,0,0],state:0,nbt:{id:"minecraft:chest",Items:[{Slot:0b,id:"minecraft:stone",Count:2b}]}}],entities:[]}'),
+    ('structure_bed_block_entity', 'structure', 4884, '{size:[2,1,1],palette:[{Name:"minecraft:red_bed",Properties:{part:"head",facing:"north",occupied:"false"}}],blocks:[{pos:[0,0,0],state:0,nbt:{id:"minecraft:bed"}},{pos:[1,0,0],state:0,nbt:{id:"minecraft:chest"}}],entities:[]}'),
 ]
 
 
@@ -92,11 +97,11 @@ def java_classpath():
 
 
 def build_rust():
-    subprocess.run(['cargo', 'build', '--locked', '--release', '-p', 'sunrise-world', '--example', 'world_probe'],
+    subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'sunrise-world', '--example', 'world_probe'],
                    cwd=ROOT, check=True)
     meta = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'],
                                               cwd=ROOT))
-    return Path(meta['target_directory']) / 'release' / 'examples' / 'world_probe'
+    return Path(meta['target_directory']) / 'fast' / 'examples' / 'world_probe'
 
 
 def run_vanilla(classpath, world, out, target=None):

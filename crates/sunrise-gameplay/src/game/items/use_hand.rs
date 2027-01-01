@@ -1,4 +1,5 @@
 use super::*;
+use crate::game::server_side::composter::ComposterUse;
 use sunrise_gameplay_common::game::native_hooks::block_use_item_on::GameHooks as _;
 use sunrise_gameplay_common::game::native_hooks::block_use_without_item::GameHooks as _;
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
@@ -11,13 +12,15 @@ impl crate::game::ServerGame<'_> {
     /// the other guests without leaving it in the broadcast capture.
     pub(in crate::game::server_side) fn play_block_use_sound(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         sound: &str,
         at: [f64; 3],
         pitch: f32,
     ) {
-        if self.server.lan_acting.is_some() {
-            self.server
-                .guest_block_sounds
+        if self.server.players.actor_conn().is_some() {
+            lp.pl
+                .out
+                .block_sounds
                 .push((sound.to_owned(), at, 1.0, pitch));
         } else {
             self.server_play_sound(sound, at, 1.0, pitch);
@@ -26,18 +29,25 @@ impl crate::game::ServerGame<'_> {
 
     /// One hand's turn in `startUseItem`: `useItemOn` the block aimed at,
     /// then `useItem`. Whether the click ends here (it acted or failed).
-    pub fn use_hand(&mut self, block_hit: Option<&Hit>) -> Result<bool> {
+    pub fn use_hand(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        block_hit: Option<&Hit>,
+    ) -> Result<bool> {
         if self.server.guest_use.is_none()
             && let Some(hit) = block_hit
         {
-            return self.use_target_then_item(hit);
+            return self.use_target_then_item(lp, hit);
         }
         self.server.use_failed = false;
         // isSecondaryUseActive with something in either hand keeps blocks
         // from reacting.
-        let sneaking = self.server_acting_sneak();
-        let hands_full =
-            self.common.stack_in(self.common.selected).is_some() || self.common.offhand.is_some();
+        let sneaking = self.server_acting_sneak(lp);
+        let hands_full = self
+            .common
+            .stack_in(&lp.common, lp.common.pl.selected)
+            .is_some()
+            || lp.common.pl.offhand.is_some();
         let mut anchor_passed = false;
         // Native mods, where ServerPlayerGameMode.useItemOn starts
         // (RightClickBlock): a cancel answers for the block and the item, and
@@ -51,9 +61,9 @@ impl crate::game::ServerGame<'_> {
         let (mut use_block, mut use_item) = (TriState::Default, TriState::Default);
         let block_phase = sunrise_level::spans::guard("use_block");
         if let Some(hit) = block_hit {
-            let held = self.common.held().cloned();
+            let held = self.common.held(&lp.common).cloned();
             let answer = sunrise_level::spans::time("use_mods", || {
-                self.right_click_block(hit, self.common.hand, held.as_ref())
+                self.right_click_block(lp, hit, self.common.hand, held.as_ref())
             });
             match answer {
                 native_hooks::BlockClickAnswer::Go {
@@ -63,9 +73,7 @@ impl crate::game::ServerGame<'_> {
                 native_hooks::BlockClickAnswer::Canceled(answer)
                     if answer.consumes_action() || answer == Answer::Fail =>
                 {
-                    if matches!(answer, Answer::Success | Answer::SuccessServer) {
-                        self.swing_arm();
-                    }
+                    self.swing_for_result(lp, answer);
                     self.server.use_failed = answer == Answer::Fail;
                     return Ok(true);
                 }
@@ -79,25 +87,24 @@ impl crate::game::ServerGame<'_> {
         // ServerPlayerGameMode.useItemOn: the held item's onItemUseFirst, when RightClickBlock didn't deny the item, ahead of the sneak gate and every block behaviour. Any non-PASS answer ends this hand's block interaction.
         if use_item.or(true)
             && let Some(hit) = block_hit
-            && let Some(held) = self.common.held().cloned()
-            && let Ok(Some(answer)) = self.item_use_first(hit, self.common.hand, &held)
+            && let Some(held) = self.common.held(&lp.common).cloned()
+            && let Ok(Some(answer)) = self.item_use_first(lp, hit, self.common.hand, &held)
             && answer != Answer::Pass
         {
-            if matches!(answer, Answer::Success | Answer::SuccessServer) {
-                self.swing_arm();
-            }
+            self.swing_for_result(lp, answer);
             self.server.use_failed = answer == Answer::Fail;
             return Ok(answer.consumes_action() || answer == Answer::Fail);
         }
         // ServerPlayerGameMode.useItemOn: after the spectator and sneak gates, BlockState.useItemOn first. ITEM_USED_ON_BLOCK sees the stack from before it, whichever phase consumes.
-        let held = self.common.held().cloned();
+        let held = self.common.held(&lp.common).cloned();
         let empty = ItemStack::new("minecraft:air", 0);
         let before = held.as_ref().unwrap_or(&empty);
         if use_block.or(!(sneaking && hands_full))
             && let Some(hit) = block_hit
         {
-            let state = self.common.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+            let state = lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
             let mut block_answer = self.use_item_on_block(
+                lp,
                 hit,
                 self.common.hand,
                 held.as_ref(),
@@ -108,8 +115,8 @@ impl crate::game::ServerGame<'_> {
                 && api_values::block_state::block_listens(mod_api::HookId::UseItemOn, state)
                 && let Ok(snapshot) = held.try_into_api()
             {
-                let click = self.block_click(hit, self.common.hand, snapshot.as_ref());
-                self.native_use_item_on(state, &click, &mut block_answer);
+                let click = self.block_click(lp, hit, self.common.hand, snapshot.as_ref());
+                self.native_use_item_on(lp, state, &click, &mut block_answer);
             }
             let mut chains_sign = false;
             if block_answer.is_none() {
@@ -117,68 +124,85 @@ impl crate::game::ServerGame<'_> {
                 // ItemStack.useOn's adventure can_place_on gate. It reads the
                 // hand as the block phase's listeners left it, as
                 // `state.useItemOn(player.getItemInHand(hand), ...)` does.
-                if let Some(stack) = self.common.held().cloned()
-                    && self.ignite_tnt(&stack)?
+                if let Some(stack) = self.common.held(&lp.common).cloned()
+                    && self.ignite_tnt(lp, &stack)?
                 {
                     return Ok(true);
                 }
-                match self.use_on_cauldron(hit.pos)? {
-                    sunrise_sim::cauldron::Outcome::Success => {
-                        self.swing_arm();
+                match self.use_cauldron(lp, hit.pos)? {
+                    (sunrise_sim::cauldron::Outcome::Success, by_mod) => {
+                        // The client predicts the vanilla entries, not a mod's handler.
+                        if by_mod {
+                            self.swing_arm(lp);
+                        } else {
+                            self.swing_arm_predicted(lp);
+                        }
                         return Ok(true);
                     }
-                    sunrise_sim::cauldron::Outcome::Consume => return Ok(true),
-                    sunrise_sim::cauldron::Outcome::Pass => {}
+                    (sunrise_sim::cauldron::Outcome::Consume, _) => return Ok(true),
+                    (sunrise_sim::cauldron::Outcome::Pass, _) => {}
                 }
-                if let Some(placed) = self.use_on_campfire(hit.pos)? {
+                if let Some(placed) = self.use_on_campfire(lp, hit.pos)? {
                     if placed {
-                        self.swing_arm();
+                        self.swing_arm(lp);
                     }
                     return Ok(true);
                 }
-                if self.use_lectern(hit.pos, held.as_ref()) {
-                    self.swing_arm();
+                if self.use_lectern(lp, hit.pos, held.as_ref()) {
+                    self.swing_arm(lp);
                     return Ok(true);
                 }
-                if self.use_sign_applicator(hit.pos, held.as_ref()) {
-                    self.swing_arm();
+                if self.use_sign_applicator(lp, hit.pos, held.as_ref()) {
+                    self.swing_arm(lp);
                     return Ok(true);
                 }
-                if self.use_golem_statue(hit.pos, held.as_ref()) {
-                    self.swing_arm();
+                if self.use_golem_statue(lp, hit.pos, held.as_ref()) {
+                    self.swing_arm_predicted(lp);
                     return Ok(true);
                 }
-                if let Some(swings) = self.use_shelf(hit) {
-                    self.trigger_block("minecraft:item_used_on_block", hit.pos, before);
+                if let Some(swings) = self.use_shelf(lp, hit) {
+                    self.trigger_block(lp, "minecraft:item_used_on_block", hit.pos, before);
                     if swings {
-                        self.swing_arm();
+                        self.swing_arm(lp);
                     }
                     return Ok(true);
                 }
-                if self.use_composter(hit.pos, held.as_ref()) {
-                    self.swing_arm();
+                match self.use_composter(lp, hit.pos, held.as_ref()) {
+                    ComposterUse::Used => {
+                        self.swing_arm_predicted_main(lp);
+                        return Ok(true);
+                    }
+                    ComposterUse::Refused => return Ok(true),
+                    ComposterUse::Pass => {}
+                }
+                if self.use_vault(lp, hit.pos, held.as_ref())? {
+                    self.swing_arm(lp);
                     return Ok(true);
                 }
-                if self.use_vault(hit.pos, held.as_ref())? {
-                    self.swing_arm();
+                if self.use_pumpkin(lp, hit.pos, hit.face, held.as_ref())? {
+                    self.swing_arm_predicted(lp);
                     return Ok(true);
                 }
-                if self.use_pumpkin(hit.pos, hit.face, held.as_ref())? {
-                    self.swing_arm();
+                if self.use_beehive(lp, hit.pos, held.as_ref())? {
+                    // The client predicts the bottle, not the shears.
+                    if held
+                        .as_ref()
+                        .is_some_and(|s| &*s.item == "minecraft:glass_bottle")
+                    {
+                        self.swing_arm_predicted_main(lp);
+                    } else {
+                        self.swing_arm(lp);
+                    }
                     return Ok(true);
                 }
-                if self.use_beehive(hit.pos, held.as_ref())? {
-                    self.swing_arm();
+                if self.use_campfire_douse(lp, hit, held.as_ref())? {
+                    self.swing_arm_predicted(lp);
                     return Ok(true);
                 }
-                if self.use_campfire_douse(hit, held.as_ref())? {
-                    self.swing_arm();
-                    return Ok(true);
-                }
-                block_answer = self.use_redstone_ore(hit, held.as_ref())?;
-                match self.use_respawn_anchor(hit.pos, held.as_ref())? {
+                block_answer = self.use_redstone_ore(lp, hit, held.as_ref())?;
+                match self.use_respawn_anchor(lp, hit.pos, held.as_ref())? {
                     respawn_anchor::AnchorUse::Charged => {
-                        self.swing_arm();
+                        self.swing_arm_predicted(lp);
                         return Ok(true);
                     }
                     // The main hand passes; its item is used, then the off hand's glowstone.
@@ -186,14 +210,14 @@ impl crate::game::ServerGame<'_> {
                     respawn_anchor::AnchorUse::Other => {}
                 }
                 // Hanging signs chain on ceiling undersides and wall edges unless click commands run.
-                chains_sign = self.chains_hanging_sign(hit.pos, hit.face, held.as_ref());
+                chains_sign = self.chains_hanging_sign(lp, hit.pos, hit.face, held.as_ref());
             }
             if block_answer.is_none() {
                 use sunrise_world::level::UseBranch::ItemOn;
                 block_answer = self
-                    .use_jukebox(hit.pos, state, held.as_ref(), ItemOn)
-                    .or_else(|| self.use_decorated_pot(hit.pos, state, held.as_ref(), ItemOn))
-                    .or_else(|| self.use_chiseled_bookshelf(hit, state, held.as_ref(), ItemOn));
+                    .use_jukebox(lp, hit.pos, state, held.as_ref(), ItemOn)
+                    .or_else(|| self.use_decorated_pot(lp, hit.pos, state, held.as_ref(), ItemOn))
+                    .or_else(|| self.use_chiseled_bookshelf(lp, hit, state, held.as_ref(), ItemOn));
             }
             // TRY_WITH_EMPTY_HAND: only the main hand's turn uses the block itself (useWithoutItem). The block's item behaviour hears both hands.
             if !anchor_passed
@@ -208,7 +232,7 @@ impl crate::game::ServerGame<'_> {
                     [-1, 0, 0] => Direction::West,
                     _ => Direction::East,
                 };
-                let player = self.use_context();
+                let player = self.use_context(lp);
                 let block_hit = sunrise_core::geometry::BlockHit {
                     block: BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]),
                     direction: face,
@@ -216,17 +240,21 @@ impl crate::game::ServerGame<'_> {
                     inside: hit.inside,
                 };
                 let item = held.as_ref().map(|s| s.item.to_string());
-                let adds_candle = self
-                    .with_level(|b, _, _| b.cake_candle_state(state, item.as_deref()).is_some());
-                let pots_flower = self
-                    .with_level(|b, _, _| b.potted_flower_state(state, item.as_deref()).is_some());
-                let sign_consumes = self.sign_consumes_click(hit.pos);
+                let adds_candle = self.with_level(lp, |b, _, _| {
+                    b.cake_candle_state(state, item.as_deref()).is_some()
+                });
+                let pots_flower = self.with_level(lp, |b, _, _| {
+                    b.potted_flower_state(state, item.as_deref()).is_some()
+                });
+                let sign_consumes = self.sign_consumes_click(lp, hit.pos);
                 use sunrise_world::level::{InteractionResult, UseBranch};
+                // The mod result that settled the use, whose own swing source applies.
+                let mut answered = block_answer;
                 let item_result = match block_answer {
                     Some(answer) => {
                         native_hooks::block_use_result(answer, mod_api::LogicalSide::Server)
                     }
-                    None => self.with_level(|b, level, ticks| {
+                    None => self.with_level(lp, |b, level, ticks| {
                         b.block_use_item_on(level, ticks, state, block_hit, player, item.as_deref())
                     }),
                 };
@@ -240,10 +268,10 @@ impl crate::game::ServerGame<'_> {
                             mod_api::HookId::UseWithoutItem,
                             state,
                         )
-                        && let Ok(snapshot) = self.common.held().try_into_api()
+                        && let Ok(snapshot) = self.common.held(&lp.common).try_into_api()
                     {
-                        let click = self.block_click(hit, self.common.hand, snapshot.as_ref());
-                        self.native_use_without_item(state, &click, &mut empty_answer);
+                        let click = self.block_click(lp, hit, self.common.hand, snapshot.as_ref());
+                        self.native_use_without_item(lp, state, &click, &mut empty_answer);
                     }
                     if empty_answer.is_none()
                         && self
@@ -252,18 +280,25 @@ impl crate::game::ServerGame<'_> {
                             .behaviours()
                             .data(state)
                             .is(sunrise_world::level::classes::Class::Fence)
-                        && self.use_knot(hit.pos, false)
+                        && self.use_knot(lp, hit.pos, false)
                     {
-                        self.trigger_default_block_use(hit.pos);
+                        self.trigger_default_block_use(lp, hit.pos);
                         return Ok(true);
                     }
                     let answer = empty_answer.or_else(|| {
-                        self.use_jukebox(hit.pos, state, None, UseBranch::WithoutItem)
+                        self.use_jukebox(lp, hit.pos, state, None, UseBranch::WithoutItem)
                             .or_else(|| {
-                                self.use_decorated_pot(hit.pos, state, None, UseBranch::WithoutItem)
+                                self.use_decorated_pot(
+                                    lp,
+                                    hit.pos,
+                                    state,
+                                    None,
+                                    UseBranch::WithoutItem,
+                                )
                             })
                             .or_else(|| {
                                 self.use_chiseled_bookshelf(
+                                    lp,
                                     hit,
                                     state,
                                     None,
@@ -271,15 +306,16 @@ impl crate::game::ServerGame<'_> {
                                 )
                             })
                     });
+                    answered = answer;
                     let result = if let Some(answer) = answer {
                         native_hooks::block_use_result(answer, mod_api::LogicalSide::Server)
                             .unwrap_or(InteractionResult::Pass)
                     } else {
                         empty_template_ran = true;
-                        let player = self.use_context();
-                        let actor = self.interacting_loot_entity();
-                        self.with_block_use_level(|b, level, ticks| {
-                            level.interacting = Some(actor.clone());
+                        let player = self.use_context(lp);
+                        let actor = self.acting_loot_facts(lp);
+                        self.with_block_use_level(lp, |b, level, ticks| {
+                            level.interacting = actor.clone();
                             b.use_without_item(level, ticks, state, block_hit, player)
                         })
                     };
@@ -287,15 +323,15 @@ impl crate::game::ServerGame<'_> {
                 } else {
                     (InteractionResult::Pass, UseBranch::ItemOn)
                 };
-                self.server_process_level_events()?;
+                self.server_process_level_events(lp)?;
                 // CakeBlock.useItemOn: the candle is used up and counted.
                 if block_answer.is_none()
                     && adds_candle
                     && result == sunrise_world::level::InteractionResult::Success
                     && let Some(used) = held.as_ref()
                 {
-                    self.award_stat("used", &used.item, 1);
-                    self.consume_held();
+                    self.award_stat(lp, "used", &used.item, 1);
+                    self.consume_held(lp);
                 }
                 // FlowerPotBlock.useItemOn: the plant is potted, used up, and counted.
                 if block_answer.is_none()
@@ -303,15 +339,15 @@ impl crate::game::ServerGame<'_> {
                     && result == sunrise_world::level::InteractionResult::Success
                     && let Some(used) = held.as_ref()
                 {
-                    self.award_stat("used", &used.item, 1);
-                    self.award_custom_stat("pot_flower", 1);
-                    self.consume_held();
+                    self.award_stat(lp, "used", &used.item, 1);
+                    self.award_custom_stat(lp, "pot_flower", 1);
+                    self.consume_held(lp);
                     if let (Some(player), Some(name)) = (
-                        self.server.lan_acting_uuid,
-                        self.server.lan_acting_name.clone(),
+                        self.server.players.actor_uuid(),
+                        self.server.players.actor_name().map(str::to_owned),
                     ) {
                         self.native_player_flower_pot_manipulate(
-                            player, &name, hit.pos, &used.item,
+                            lp, player, &name, hit.pos, &used.item,
                         );
                     }
                 }
@@ -322,12 +358,12 @@ impl crate::game::ServerGame<'_> {
                         .common
                         .res
                         .facts()
-                        .get(self.common.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
+                        .get(lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
                         .name
                         .clone();
                     match &*name {
-                        "minecraft:note_block" => self.award_custom_stat("tune_noteblock", 1),
-                        "minecraft:bell" => self.award_custom_stat("bell_ring", 1),
+                        "minecraft:note_block" => self.award_custom_stat(lp, "tune_noteblock", 1),
+                        "minecraft:bell" => self.award_custom_stat(lp, "bell_ring", 1),
                         _ => {}
                     }
                 }
@@ -339,18 +375,24 @@ impl crate::game::ServerGame<'_> {
                     // ServerPlayerGameMode.useItemOn: ITEM_USED_ON_BLOCK with the stack before the use, or DEFAULT_BLOCK_USE.
                     match branch {
                         sunrise_world::level::UseBranch::ItemOn => {
-                            self.trigger_block("minecraft:item_used_on_block", hit.pos, before);
+                            self.trigger_block(lp, "minecraft:item_used_on_block", hit.pos, before);
                         }
                         sunrise_world::level::UseBranch::WithoutItem => {
-                            self.trigger_default_block_use(hit.pos);
+                            self.trigger_default_block_use(lp, hit.pos);
                         }
                     }
                     if result.should_swing() {
                         // SUCCESS swings on the client too; the beds, light, respawn anchor and sign's own uses are SUCCESS_SERVER.
-                        if server_only_block_use(self.common.res.facts().get(state), branch) {
-                            self.swing_arm();
+                        let server_only = match answered {
+                            Some(answer) => answer == Answer::SuccessServer,
+                            None => {
+                                server_only_block_use(self.common.res.facts().get(state), branch)
+                            }
+                        };
+                        if server_only {
+                            self.swing_arm(lp);
                         } else {
-                            self.swing_arm_predicted();
+                            self.swing_arm_predicted(lp);
                         }
                     }
                     return Ok(true);
@@ -374,7 +416,7 @@ impl crate::game::ServerGame<'_> {
         }
         drop(block_phase);
         let _item_phase = sunrise_level::spans::guard("use_item");
-        let stack = self.common.held().cloned();
+        let stack = self.common.held(&lp.common).cloned();
         let info = stack
             .as_ref()
             .and_then(|s| self.items().get(&s.item))
@@ -390,7 +432,8 @@ impl crate::game::ServerGame<'_> {
                 .as_ref()
                 .zip(info.as_ref())
                 .is_none_or(|(stack, info)| {
-                    self.common
+                    lp.common
+                        .pl
                         .cooldowns
                         .is_on_cooldown(&sunrise_items::cooldowns::group(
                             stack,
@@ -402,8 +445,8 @@ impl crate::game::ServerGame<'_> {
         }
         // ItemStack.useOn: adventure's predicate selects Item.useOn before its event and Part, not just before the eventual block placement.
         if let Some(hit) = block_hit
-            && !self.may_build()
-            && !self.can_place_on_in_adventure(hit.pos)
+            && !self.may_build(lp)
+            && !self.can_place_on_in_adventure(lp, hit.pos)
         {
             if on_block {
                 return Ok(false);
@@ -414,6 +457,7 @@ impl crate::game::ServerGame<'_> {
         // UseItemOn reaches only useOn, its UseItem only use.
         if let Some(hit) = block_hit
             && let Some(answer) = self.use_item_on_block(
+                lp,
                 hit,
                 self.common.hand,
                 stack.as_ref(),
@@ -421,10 +465,8 @@ impl crate::game::ServerGame<'_> {
             )
         {
             if answer.consumes_action() {
-                self.trigger_block("minecraft:item_used_on_block", hit.pos, before);
-                if matches!(answer, Answer::Success | Answer::SuccessServer) {
-                    self.swing_arm();
-                }
+                self.trigger_block(lp, "minecraft:item_used_on_block", hit.pos, before);
+                self.swing_for_result(lp, answer);
                 return Ok(true);
             }
             if answer == Answer::Fail {
@@ -441,10 +483,10 @@ impl crate::game::ServerGame<'_> {
             return Ok(false);
         };
         if let Some(hit) = block_hit
-            && let Some(answer) = self.item_on_interaction(hit, self.common.hand, &stack)
+            && let Some(answer) = self.item_on_interaction(lp, hit, self.common.hand, &stack)
         {
-            if self.interaction_consumed(answer) {
-                self.trigger_block("minecraft:item_used_on_block", hit.pos, before);
+            if self.interaction_consumed(lp, answer) {
+                self.trigger_block(lp, "minecraft:item_used_on_block", hit.pos, before);
                 return Ok(true);
             }
             if answer == Answer::Fail {
@@ -452,58 +494,59 @@ impl crate::game::ServerGame<'_> {
                 return Ok(true);
             }
         }
-        if let Some(used) = self.use_item_fallthrough(&stack, on_block) {
+        if let Some(used) = self.use_item_fallthrough(lp, &stack, on_block) {
             return Ok(used);
         }
         // LeadItem.useOn follows the block and the item's override, including
         // when sneaking bypassed the block's useWithoutItem.
-        if block_hit.is_some() && &*stack.item == "minecraft:lead" && self.interact_knot() {
+        if block_hit.is_some() && &*stack.item == "minecraft:lead" && self.interact_knot(lp) {
             return Ok(true);
         }
         // ItemStack.useOn: after the block's own useItemOn/useWithoutItem
         // passed, and only where the player may use an item on that block.
         // DebugStickItem.useOn cycles the selected property.
-        let may_use_on = block_hit.is_some_and(|hit| self.may_use_on(hit.pos));
+        let may_use_on = block_hit.is_some_and(|hit| self.may_use_on(lp, hit.pos));
         if may_use_on
             && let Some(hit) = block_hit
-            && let Some(success) = self.debug_stick_use_on(hit.pos)?
+            && let Some(success) = self.debug_stick_use_on(lp, hit.pos)?
         {
             // `Minecraft.startUseItem`: the stick's client-side `useOn` is
             // SUCCESS, so the actor's hand swings; a remote guest swings in
             // its own client, not on the server.
-            if self.server.lan_acting.is_none() {
-                self.swing_arm();
+            if self.server.players.actor_conn().is_none() {
+                self.swing_arm(lp);
             }
             if success {
                 // `ServerPlayerGameMode.useItemOn`: a consuming `useOn` triggers ITEM_USED_ON_BLOCK.
-                self.trigger_block("minecraft:item_used_on_block", hit.pos, before);
+                self.trigger_block(lp, "minecraft:item_used_on_block", hit.pos, before);
             } else {
                 // DebugStickItem.useOn's FAIL.
                 self.server.use_failed = true;
             }
             return Ok(true);
         }
-        if may_use_on && self.use_bone_meal(&stack)? {
+        if may_use_on && self.use_bone_meal(lp, &stack)? {
             return Ok(true);
         }
         // ShearsItem.useOn: shears crop a growing plant's head to its top age.
         if may_use_on
             && let Some(hit) = block_hit
-            && self.shears_crop(hit.pos, &stack)?
+            && self.shears_crop(lp, hit.pos, &stack)?
         {
-            return self.finish_item_block_use(block_hit, before);
+            return self.finish_item_block_use(lp, block_hit, before);
         }
         // A guest's UseItemOn stops at ItemStack.useOn: what Item.use does
         // (throw, drink, eat, raise, equip) waits for its UseItem.
-        let spawn_egg = stack.item.ends_with("_spawn_egg");
+        let spawn_egg = self.is_spawn_egg(&stack);
         use sunrise_sim::first_person_sim::UseResult;
-        let swings = self.common.swings_started;
-        match self.use_tool(&stack, block_hit.is_some())? {
+        let swings = lp.common.pl.swings_started;
+        match self.use_tool(lp, &stack, block_hit.is_some())? {
             UseResult::Success { swing } => {
-                if (UseResult::Success { swing }).should_swing(swings, self.common.swings_started) {
-                    self.swing_arm();
+                if (UseResult::Success { swing }).should_swing(swings, lp.common.pl.swings_started)
+                {
+                    self.swing_arm(lp);
                 }
-                return self.finish_item_block_use(block_hit, before);
+                return self.finish_item_block_use(lp, block_hit, before);
             }
             UseResult::Fail => {
                 self.server.use_failed = true;
@@ -514,46 +557,48 @@ impl crate::game::ServerGame<'_> {
         // PotionItem.useOn comes before PotionItem.use's drink.
         if may_use_on
             && let Some(hit) = block_hit
-            && self.use_water_bottle_on_block(hit.pos, hit.face, &stack)?
+            && self.use_water_bottle_on_block(lp, hit.pos, hit.face, &stack)?
         {
             return Ok(true);
         }
         // a mod's item used over time: its Item.use, once a block item's
         // useOn had its turn.
-        if !on_block && (info.block.is_none() || block_hit.is_none()) && self.start_mod_use(&stack)
+        if !on_block
+            && (info.block.is_none() || block_hit.is_none())
+            && self.start_mod_use(lp, &stack)
         {
             return Ok(true);
         }
-        if (!on_block && self.use_potion_item(&stack)?)
-            || ((!on_block || (spawn_egg && block_hit.is_some())) && self.throw_item(&stack)?)
+        if (!on_block && self.use_potion_item(lp, &stack)?)
+            || ((!on_block || (spawn_egg && block_hit.is_some())) && self.throw_item(lp, &stack)?)
         {
             return Ok(true);
         }
         // BrushItem.useOn: brushing starts on the block aimed at (CONSUME).
         if block_hit.is_some() && &*stack.item == "minecraft:brush" {
-            self.start_using_item();
+            self.start_using_item(lp);
             return Ok(true);
         }
         if !on_block
-            && (self.raise_shield(self.common.held_slot())
-                || self.use_fishing_rod(&stack)
-            || self.use_crossbow(&stack)
-            || self.use_trident(&stack)
-            || self.use_spear(&stack)
-            || self.boost_firework(&stack)
-            || self.use_empty_map(&stack)
-                || self.use_book(&stack)
+            && (self.raise_shield(lp, self.common.held_slot(&lp.common))
+                || self.use_fishing_rod(lp, &stack)
+            || self.use_crossbow(lp, &stack)
+            || self.use_trident(lp, &stack)
+            || self.use_spear(lp, &stack)
+            || self.boost_firework(lp, &stack)
+            || self.use_empty_map(lp, &stack)
+                || self.use_book(lp, &stack)
                 // KnowledgeBookItem.use: the recipes it names become known.
-                || self.use_knowledge_book(&stack)
+                || self.use_knowledge_book(lp, &stack)
                 // Block items (heads, carved pumpkins) aimed at a block are
                 // placed first (useItemOn before useItem).
                 || (!(info.block.is_some() && block_hit.is_some())
-                    && self.equip_from_hand(&stack)))
+                    && self.equip_from_hand(lp, &stack)))
         {
             return Ok(true);
         }
         if !on_block && &*stack.item == "minecraft:spyglass" {
-            self.use_spyglass();
+            self.use_spyglass(lp);
             return Ok(true);
         }
         // FoodOnAStickItem.use with no boost (not riding its mount, or the
@@ -564,59 +609,59 @@ impl crate::game::ServerGame<'_> {
                 "minecraft:carrot_on_a_stick" | "minecraft:warped_fungus_on_a_stick"
             )
         {
-            self.award_stat("used", &stack.item, 1);
+            self.award_stat(lp, "used", &stack.item, 1);
         }
         // BundleItem.use: startUsingItem, then onUseTick empties it.
         if !on_block && info.bundle {
-            self.start_using_item();
-            self.swing_arm();
+            self.start_using_item(lp);
+            self.swing_arm(lp);
             return Ok(true);
         }
         if !on_block && &*stack.item == "minecraft:goat_horn" {
-            self.use_instrument(&stack);
+            self.use_instrument(lp, &stack);
             return Ok(true);
         }
         if !on_block && &*stack.item == "minecraft:bow" {
             // BowItem.use: ArrowNockEvent, then FAIL without ammunition.
-            let found_projectile = self.get_projectile(&stack).is_some();
-            let has_ammo = found_projectile || self.common.creative;
-            let player = sunrise_sim::lan::playerdata::ints_uuid(self.acting_player_uuid());
-            let name = self.acting_player_name().to_owned();
+            let found_projectile = self.get_projectile(lp, &stack).is_some();
+            let has_ammo = found_projectile || lp.common.pl.creative;
+            let player = sunrise_sim::lan::playerdata::ints_uuid(self.acting_player_uuid(lp));
+            let name = self.acting_player_name(lp).to_owned();
             let (hand, mut cancel) = (self.common.hand, false);
-            self.native_arrow_nock(player, &name, &stack, hand, has_ammo, &mut cancel);
+            self.native_arrow_nock(lp, player, &name, &stack, hand, has_ammo, &mut cancel);
             if has_ammo && !cancel {
-                self.start_using_item();
+                self.start_using_item(lp);
             }
             return Ok(true);
         }
         // Block foods attempt placement before starting consumption.
         if !on_block
             && (info.block.is_none() || block_hit.is_none())
-            && self.server_start_eating(&info)
+            && self.server_start_eating(lp, &info)
         {
             return Ok(true);
         }
         // BoatItem.use also performs its own fluid/block raycast.
-        if !on_block && self.place_boat(&stack) {
+        if !on_block && self.place_boat(lp, &stack) {
             return Ok(true);
         }
         // ItemStack.useOn passes in adventure mode unless the item's
         // can_place_on matches the clicked block; Item.use then runs as usual.
         if let Some(hit) = block_hit
-            && self.may_use_on(hit.pos)
-            && (self.launch_firework(hit, &stack)
-                || self.place_minecart(hit, &stack)
-                || self.place_painting(hit, &stack)
-                || self.place_item_frame(hit, &stack)
-                || self.use_lodestone_compass(hit, &stack, before)
-                || self.use_map_on_banner(hit, &stack, before)
-                || self.place_armor_stand(hit, &stack)
-                || self.place_cushion(hit, &stack)
-                || self.place_end_crystal(hit, &stack))
+            && self.may_use_on(lp, hit.pos)
+            && (self.launch_firework(lp, hit, &stack)
+                || self.place_minecart(lp, hit, &stack)
+                || self.place_painting(lp, hit, &stack)
+                || self.place_item_frame(lp, hit, &stack)
+                || self.use_lodestone_compass(lp, hit, &stack, before)
+                || self.use_map_on_banner(lp, hit, &stack, before)
+                || self.place_armor_stand(lp, hit, &stack)
+                || self.place_cushion(lp, hit, &stack)
+                || self.place_end_crystal(lp, hit, &stack))
         {
             return Ok(true);
         }
-        if self.use_ender_eye(&stack, block_hit.is_some())? {
+        if self.use_ender_eye(lp, &stack, block_hit.is_some())? {
             return Ok(true);
         }
         // PlaceOnWaterBlockItem.use: the lily pad and frogspawn aim at the block
@@ -625,7 +670,7 @@ impl crate::game::ServerGame<'_> {
         let water_placement = matches!(&*stack.item, "minecraft:lily_pad" | "minecraft:frogspawn");
         let water_hit;
         let hit = if water_placement {
-            let Some(h) = self.pick_fluid() else {
+            let Some(h) = self.pick_fluid(lp) else {
                 return Ok(false);
             };
             water_hit = Hit {
@@ -642,18 +687,18 @@ impl crate::game::ServerGame<'_> {
         if info.block.is_none() {
             return Ok(false);
         }
-        if !self.may_use_on(hit.pos) {
+        if !self.may_use_on(lp, hit.pos) {
             // ItemStack.useOn passes in adventure mode; useItem eats.
-            return Ok(!on_block && self.server_start_eating(&info));
+            return Ok(!on_block && self.server_start_eating(lp, &info));
         }
         // BlockItem.place through the vanilla placement rules.
-        let ctx = self.block_place_context(hit, &stack.item, self.server_acting_sneak());
-        let Some(placed) = self.place_item_block(&ctx, true, &stack)? else {
-            self.server_process_level_events()?;
+        let ctx = self.block_place_context(lp, hit, &stack.item, self.server_acting_sneak(lp));
+        let Some(placed) = self.place_item_block(lp, &ctx, true, &stack)? else {
+            self.server_process_level_events(lp)?;
             // BlockItem.useOn: a consumable that could not be placed is used,
             // which ItemStack.useOn counts as a use of the item.
-            if self.server_start_eating(&info) {
-                self.award_stat("used", &stack.item, 1);
+            if self.server_start_eating(lp, &info) {
+                self.award_stat(lp, "used", &stack.item, 1);
             } else {
                 // BlockItem.place's FAIL.
                 self.server.use_failed = true;
@@ -663,14 +708,14 @@ impl crate::game::ServerGame<'_> {
         let pos = placed.context.pos;
         let target = [pos.x, pos.y, pos.z];
         // BlockItem.place's SUCCESS: the client swings with its own prediction.
-        self.swing_arm_predicted();
-        self.server_process_level_events()?;
-        self.award_stat("used", &stack.item, 1);
-        self.check_golem_spawn(target)?;
-        self.consume_placed(&stack);
+        self.swing_arm_predicted(lp);
+        self.server_process_level_events(lp)?;
+        self.award_stat(lp, "used", &stack.item, 1);
+        self.check_golem_spawn(lp, target)?;
+        self.consume_placed(lp, &stack);
         // ItemStack.useOn applies the pre-use stack's component side effects
         // after the successful placement and its hand replacement.
-        self.apply_use_cooldown(&stack);
+        self.apply_use_cooldown(lp, &stack);
         Ok(true)
     }
 }
@@ -678,10 +723,11 @@ impl crate::game::ServerGame<'_> {
 impl crate::game::ServerGame<'_> {
     pub(in crate::game::server_side) fn apply_consume_effect(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         consumed: &sunrise_items::items::ItemStack,
         effect: &sunrise_items::items::ConsumeEffect,
         mob: Option<mod_api::LivingRef>,
-        user: mod_api::EntityRef,
+        user: Option<mod_api::EntityRef>,
     ) -> Option<bool> {
         use sunrise_items::items::ConsumeEffect;
         Some(match effect {
@@ -693,18 +739,14 @@ impl crate::game::ServerGame<'_> {
                 // even at probability 1 (also in a guest's swapped-in turn).
                 let draw = match mob {
                     Some(living) => {
-                        let commands::Target::Mob(id) = self.native_living_target(living)? else {
+                        let commands::Target::Mob(id) = self.native_living_target(lp, living)?
+                        else {
                             return None;
                         };
-                        self.common
-                            .entities
-                            .mobs
-                            .iter_mut()
-                            .find(|m| m.core.id == id)?
-                            .random
-                            .next_float()
+                        let key = self.mob_key_by_id(lp, id)?;
+                        lp.common.lv.bodies.mobs.get_mut(key)?.random.next_float()
                     }
-                    None => self.common.player.as_mut()?.random.next_float(),
+                    None => lp.common.pl.player.as_mut()?.random.next_float(),
                 };
                 if draw >= *probability {
                     return Some(false);
@@ -726,39 +768,40 @@ impl crate::game::ServerGame<'_> {
                     instance.visible = eff.show_particles;
                     instance.show_icon = eff.show_icon;
                     if let Some(living) = mob {
-                        let commands::Target::Mob(id) = self.native_living_target(living)? else {
+                        let commands::Target::Mob(id) = self.native_living_target(lp, living)?
+                        else {
                             return None;
                         };
-                        changed |= self.add_mob_effect(id, instance, None);
+                        changed |= self.add_mob_effect(lp, id, instance, None);
                     } else {
-                        changed |= self.add_player_effect(instance);
+                        changed |= self.add_player_effect(lp, instance);
                     }
                 }
                 changed
             }
             ConsumeEffect::ClearAllEffects => match mob {
                 Some(living) => {
-                    let commands::Target::Mob(_) = self.native_living_target(living)? else {
+                    let commands::Target::Mob(_) = self.native_living_target(lp, living)? else {
                         return None;
                     };
-                    self.living_remove_all_effects(living)
+                    self.living_remove_all_effects(lp, living)
                 }
-                None => self.remove_player_effects(None),
+                None => self.remove_player_effects(lp, None),
             },
             ConsumeEffect::RemoveEffects(effects) => {
                 let mut changed = false;
                 if let Some(living) = mob {
-                    let commands::Target::Mob(id) = self.native_living_target(living)? else {
+                    let commands::Target::Mob(id) = self.native_living_target(lp, living)? else {
                         return None;
                     };
                     for effect in effects {
                         changed |= sunrise_level::brewing::effect(effect)
-                            .is_some_and(|def| self.remove_mob_effect_by_index(id, def.index));
+                            .is_some_and(|def| self.remove_mob_effect_by_index(lp, id, def.index));
                     }
                 } else {
                     for effect in effects {
                         changed |= sunrise_level::brewing::effect(effect)
-                            .is_some_and(|def| self.remove_player_effects(Some(def.index)));
+                            .is_some_and(|def| self.remove_player_effects(lp, Some(def.index)));
                     }
                 }
                 changed
@@ -767,37 +810,37 @@ impl crate::game::ServerGame<'_> {
                 if mob.is_some() {
                     return None;
                 }
-                self.teleport_randomly(teleport, consumed)
+                self.teleport_randomly(lp, teleport, consumed)
             }
             ConsumeEffect::PlaySound(sound) => {
                 let at = match mob {
                     Some(living) => {
-                        let commands::Target::Mob(id) = self.native_living_target(living)? else {
+                        let commands::Target::Mob(id) = self.native_living_target(lp, living)?
+                        else {
                             return None;
                         };
-                        self.common
-                            .entities
-                            .mobs
-                            .iter()
-                            .find(|m| m.core.id == id)
-                            .map(|m| m.core.position)?
+                        let (_, base) = crate::game::native_mob_refs::mob_row(lp, id)?;
+                        base.position()
                     }
-                    None => self.common.player.as_ref()?.position,
+                    None => lp.common.pl.player.as_ref()?.position,
                 };
                 let source = match mob {
-                    Some(living) => self.entity_sound_source(living.entity())?,
+                    Some(living) => self.entity_sound_source(lp, living.entity())?,
                     None => mod_api::SoundSource::Players,
                 };
-                self.queue_consume_sound(sound, BlockPos::containing(at), source)?;
+                self.queue_consume_sound(lp, sound, BlockPos::containing(at), source)?;
                 true
             }
-            ConsumeEffect::Native(effect) => self.native_consume_effect(effect, consumed, user),
+            ConsumeEffect::Native(effect) => {
+                user.is_none_or(|user| self.native_consume_effect(lp, effect, consumed, user))
+            }
         })
     }
 
     /// `PlaySoundConsumeEffect.apply` calls the level, not the entity, at the block's centre.
     pub fn queue_consume_sound(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         sound: &sunrise_items::items::ConsumeSound,
         pos: BlockPos,
         source: mod_api::SoundSource,
@@ -808,48 +851,57 @@ impl crate::game::ServerGame<'_> {
             ConsumeSound::Direct { id, range } => (id, Some(*range)),
         };
         let at = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
-        let level = self.level(self.common.dim.id())?;
-        self.native_queue_sound(super::native_level_effects::NativeSoundRequest {
-            level,
-            sound: id,
-            at,
-            source,
-            volume: 1.0,
-            pitch: 1.0,
-            except: None,
-            entity: None,
-            inline_range,
-            seed: None,
-        })
+        let level = self.level(lp, lp.common.lv.dim().id())?;
+        self.native_queue_sound(
+            lp,
+            super::native_level_effects::NativeSoundRequest {
+                level,
+                sound: id,
+                at,
+                source,
+                volume: 1.0,
+                pitch: 1.0,
+                except: None,
+                entity: None,
+                inline_range,
+                seed: None,
+            },
+        )
         .then_some(())
     }
     /// BowItem.releaseUsing: power from charge time, arrows at power * 3, as
     /// many as the weapon's `projectile_count` says, fanned by its
     /// `projectile_spread`.
-    pub fn release_bow(&mut self, stack: &ItemStack, ticks: u32) {
-        let Some(ammo) = self.get_projectile(stack) else {
+    pub fn release_bow(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        stack: &ItemStack,
+        ticks: u32,
+    ) {
+        let Some(ammo) = self.get_projectile(lp, stack) else {
             return;
         };
         let mut charge = i32::try_from(ticks).unwrap_or(i32::MAX);
         let mut canceled = false;
-        self.native_arrow_loose(stack, true, &mut charge, &mut canceled);
+        self.native_arrow_loose(lp, stack, true, &mut charge, &mut canceled);
         let Some(power) = item_use::bow_release_power(true, charge, canceled) else {
             return;
         };
         let arrow_slot = ammo.slot;
         let weapon = Some(stack.clone());
-        let Some(eye) = self.common.eye_position() else {
+        let Some(eye) = self.common.eye_position(&lp.common) else {
             return;
         };
         // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1).
         let p = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
-        let shooter = self.own_entity_id() as u32;
+        let shooter = self.own_entity_id(lp) as u32;
         let (drawn, debit) = self.draw_weapon_ammo(
+            lp,
             stack,
             &ammo.stack,
             shooter,
             "minecraft:player",
-            self.common.creative,
+            lp.common.pl.creative,
         );
         if drawn.is_empty() {
             return;
@@ -857,10 +909,11 @@ impl crate::game::ServerGame<'_> {
         if debit > 0
             && let Some(i) = arrow_slot
         {
-            self.consume_player_slot(i, debit);
+            self.consume_player_slot(lp, i, debit);
         }
         let count = drawn.len();
         let spread = self.entity_enchantment_value(
+            lp,
             stack,
             shooter,
             "minecraft:player",
@@ -868,12 +921,13 @@ impl crate::game::ServerGame<'_> {
             0.0,
         );
         let spread = if spread < 0.0 { 0.0 } else { spread };
-        let (velocity, on_ground) = self
+        let (velocity, on_ground) = lp
             .common
+            .pl
             .player
             .as_ref()
             .map_or((Vec3::ZERO, true), |pl| {
-                (self.known_player_movement(), pl.ground.on_ground)
+                (self.known_player_movement(lp), pl.ground.on_ground)
             });
         // ProjectileWeaponItem.shoot: an odd count is centred on the view, the
         // arrows alternate either side of it, `direction` flipping per arrow.
@@ -886,14 +940,12 @@ impl crate::game::ServerGame<'_> {
         let offset = (count.saturating_sub(1) % 2) as f32 * step / 2.0;
         let mut direction = 1.0f32;
         for (index, ammo) in drawn.iter().enumerate() {
-            let effect = dispenser::tipped_effect(ammo).or_else(|| {
-                (&*ammo.item == "minecraft:spectral_arrow").then_some(("minecraft:glowing", 200))
-            });
-            let kind = sunrise_sim::projectiles::ProjectileKind::Arrow {
-                base_damage: 2.0,
-                critical: power >= 1.0,
-                effect,
-            };
+            let kind = sunrise_sim::projectiles::ProjectileKind::for_ammo(
+                &ammo.item,
+                2.0,
+                power >= 1.0,
+                dispenser::tipped_effect(ammo),
+            );
             let angle = offset + direction * index.div_ceil(2) as f32 * step;
             direction = -direction;
             let mut arrow = sunrise_sim::projectiles::Projectile::new(
@@ -902,9 +954,9 @@ impl crate::game::ServerGame<'_> {
                 Some(sunrise_sim::mobs::Who::Player),
             );
             // AbstractArrow's constructor asks the weapon for its piercing count.
-            let pierce = self.projectile_pierce(stack, ammo);
+            let pierce = self.projectile_pierce(lp, stack, ammo);
+            arrow.set_arrow_item(ammo);
             if let Some(a) = arrow.arrow.as_mut() {
-                a.set_item(ammo);
                 a.set_owner(Some(sunrise_sim::mobs::Who::Player));
                 a.fired_from_weapon = weapon.clone();
                 a.pierce = pierce;
@@ -912,45 +964,51 @@ impl crate::game::ServerGame<'_> {
             // Flame: the arrow is spawned burning (EnchantmentHelper.onProjectileSpawned).
 
             // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1).
+            let mut own = sunrise_sim::save::Constructed::fresh();
+            let mut shot_velocity = Vec3::ZERO;
             arrow.shoot_from_rotation(
-                self.common.pitch,
-                self.common.yaw + angle,
+                &mut shot_velocity,
+                &mut own.random,
+                lp.common.pl.pitch,
+                lp.common.pl.yaw + angle,
                 0.0,
                 power * 3.0,
                 1.0,
                 velocity,
                 on_ground,
             );
-            self.spawn_projectile(arrow, ammo);
+            self.spawn_projectile(lp, arrow, shot_velocity, own, ammo);
             // ProjectileWeaponItem.shoot: one point of wear per arrow, and a
             // bow that breaks mid-volley shoots no more.
-            let held = self.common.held().is_some();
-            self.damage_held(1);
-            if held && self.common.held().is_none() {
+            let held = self.common.held(&lp.common).is_some();
+            self.damage_held(lp, 1);
+            if held && self.common.held(&lp.common).is_none() {
                 break;
             }
         }
         // ArrowState posts projectile_shoot on the arrow's first tick.
-        let pitch = 1.0 / (self.common.world.random.next_float() * 0.4 + 1.2) + power * 0.5;
+        let pitch =
+            1.0 / (lp.common.lv.world.random.get_mut().next_float() * 0.4 + 1.2) + power * 0.5;
         // BowItem.releaseUsing: `playSound(null, getX(), getY(), getZ(), ...)`, at
         // the feet: an eye-height source a few cm from the listener pans hard.
-        let feet = self
+        let feet = lp
             .common
+            .pl
             .player
             .as_ref()
             .map_or(eye, |pl| [pl.position.x, pl.position.y, pl.position.z]);
         self.server_play_sound("minecraft:entity.arrow.shoot", feet, 1.0, pitch);
-        self.award_stat("used", "minecraft:bow", 1);
+        self.award_stat(lp, "used", "minecraft:bow", 1);
     }
     /// `SpyglassItem.use`: the sound, then start scoping (a mod's `Start`
     /// may refuse that, not the sound).
-    pub(in crate::game) fn use_spyglass(&mut self) {
-        if let Some(p) = self.common.player.as_ref() {
+    pub(in crate::game) fn use_spyglass(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        if let Some(p) = lp.common.pl.player.as_ref() {
             let at = [p.position.x, p.position.y, p.position.z];
             self.server_play_sound("minecraft:item.spyglass.use", at, 1.0, 1.0);
         }
-        self.award_stat("used", "minecraft:spyglass", 1);
-        self.start_using_item();
+        self.award_stat(lp, "used", "minecraft:spyglass", 1);
+        self.start_using_item(lp);
     }
 }
 

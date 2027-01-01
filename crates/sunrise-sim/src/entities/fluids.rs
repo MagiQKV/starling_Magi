@@ -1,5 +1,5 @@
 //! Dropped-item, experience-orb and armor-stand immersion and currents through the shared vanilla fluid helpers.
-use super::{ArmorStand, ExperienceOrb, ItemEntity};
+use super::{ArmorStand, ExperienceOrb, ItemEntity, OrbBase};
 use crate::mobs::living::Fluids;
 use crate::{
     motion::{FluidResources, FluidTags, LAVA, WATER},
@@ -190,27 +190,21 @@ pub fn scan_entity_fluids(
 }
 impl ItemEntity {
     /// `Entity.getEyeY` of an item, sampled by `EntityFluidInteraction.update`.
-    pub fn fluid_eye_y(&self) -> f64 {
-        self.core.position.y + Self::EYE_HEIGHT
+    pub fn fluid_eye_y(&self, pos: Vec3) -> f64 {
+        pos.y + Self::EYE_HEIGHT
     }
     /// The fluid push as the game runs it, for the unit tests.
     #[cfg(test)]
     pub(super) fn update_fluids(
-        &mut self,
+        &self,
+        pos: Vec3,
+        vel: &mut Vec3,
         world: &World,
         fluids: &FluidResources,
         context: &LoopContext,
     ) -> (f64, f64) {
-        let (bounds, at, eye) = (self.bounds(), self.core.position, self.fluid_eye_y());
-        let (water, lava, _) = update_entity_fluids(
-            bounds,
-            at,
-            eye,
-            &mut self.core.velocity,
-            world,
-            fluids,
-            context,
-        );
+        let (bounds, eye) = (self.bounds_at(pos), self.fluid_eye_y(pos));
+        let (water, lava, _) = update_entity_fluids(bounds, pos, eye, vel, world, fluids, context);
         (water, lava)
     }
 }
@@ -223,45 +217,75 @@ impl ExperienceOrb {
     /// above the orb's feet, `isInWater`, and `isInLava` (before
     /// `Entity.firstTick` is taken into account).
     pub fn update_fluids(
-        &mut self,
+        &self,
+        base: &mut OrbBase<'_>,
         world: &World,
         fluids: &FluidResources,
         context: &LoopContext,
     ) -> (bool, bool, bool) {
+        let pos = *base.pos;
         let (water, lava, eye) = update_entity_fluids(
-            self.bounds(),
-            self.core.position,
-            self.core.position.y + f64::from(0.425f32),
-            &mut self.core.velocity,
+            self.bounds_at(pos),
+            pos,
+            pos.y + f64::from(0.425f32),
+            base.vel,
             world,
             fluids,
             context,
         );
         if water > 0.0 {
-            self.fall_distance = 0.0;
+            *base.fall_distance = 0.0;
         }
         // `tick_among` counts this tick first: `tickCount` is 1 on the first.
-        if lava > 0.0 && self.ticks > 1 {
-            self.fall_distance *= 0.5;
+        if lava > 0.0 && *base.tick_count > 1 {
+            *base.fall_distance *= 0.5;
         }
         (eye, water > 0.0, lava > 0.0)
+    }
+    /// `isInLava` as this tick's `Entity.baseTick` will see it, before the orb is touched: [`Self::update_fluids`]'s scan on a copy of its velocity, false on the orb's first tick (`Entity.firstTick`).
+    pub fn in_lava_for_base_tick(
+        &self,
+        pos: Vec3,
+        vel: Vec3,
+        ticks: u32,
+        world: &World,
+        fluids: &FluidResources,
+        context: &LoopContext,
+    ) -> bool {
+        // `move_before_fall` counts the tick first: `ticks > 1` there.
+        if ticks < 1 {
+            return false;
+        }
+        let mut velocity = vel;
+        let (_, lava, _) = update_entity_fluids(
+            self.bounds_at(pos),
+            pos,
+            pos.y + f64::from(0.425f32),
+            &mut velocity,
+            world,
+            fluids,
+            context,
+        );
+        lava > 0.0
     }
 }
 impl ArmorStand {
     /// `Entity.getEyeY` of a stand: its eye height by size.
-    pub fn fluid_eye_y(&self) -> f64 {
+    pub fn fluid_eye_y(&self, pos: Vec3) -> f64 {
         let eye = if self.small {
             f64::from(0.9875f32 * 0.9)
         } else {
             f64::from(1.7775f32)
         };
-        self.core.position.y + eye
+        pos.y + eye
     }
     /// The fluid push as the game runs it, for the unit tests: whether the
     /// stand is in water (`isInWater`).
     #[cfg(test)]
     pub fn update_fluids(
-        &mut self,
+        &self,
+        pos: Vec3,
+        vel: &mut Vec3,
         world: &World,
         fluids: &FluidResources,
         context: &LoopContext,
@@ -270,17 +294,8 @@ impl ArmorStand {
         if !self.is_pushed_by_fluid() {
             return false;
         }
-        let (bounds, at, eye) = (self.bounds(), self.core.position, self.fluid_eye_y());
-        update_entity_fluids(
-            bounds,
-            at,
-            eye,
-            &mut self.core.velocity,
-            world,
-            fluids,
-            context,
-        )
-        .0 > 0.0
+        let (bounds, eye) = (self.bounds_at(pos), self.fluid_eye_y(pos));
+        update_entity_fluids(bounds, pos, eye, vel, world, fluids, context).0 > 0.0
     }
 }
 impl FluidMembership for EntityFluidWorld<'_> {
@@ -435,7 +450,7 @@ impl FluidFlowWorld for FlowLevel<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::placed::Placed, *};
     /// `FluidState.getFlow`: water running out of a pool flows away from it,
     /// while the pool itself, its edge on a solid floor and the air beside it
     /// have no current.
@@ -511,38 +526,20 @@ mod tests {
             }
         }
         let at = Vec3::new(20.5, 4.0, 20.5);
-        let item = ItemEntity {
-            size_answer: None,
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            random: sunrise_core::random::LegacyRandom::new(0),
-            rotation: [0.0, 0.0],
-            core: crate::entity_core::EntityCore::new(1, at, Vec3::ZERO),
-            no_gravity: false,
-            health: 5,
-            fire_ticks: 0,
-            stack: crate::items::ItemStack {
-                item: "minecraft:sugar_cane".into(),
-                count: 1,
-                damage: 0,
-                extra: None,
-            },
-            thrower: None,
-            target: None,
-            previous: at,
-            ground: Default::default(),
-            vertical_collision: false,
-            age: 0,
-            synced_fire: false,
-            stack_revision: 0,
-            lifespan: ItemEntity::LIFETIME,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-        };
+        let item = Placed::item(
+            ItemEntity::new(
+                crate::items::ItemStack {
+                    item: "minecraft:sugar_cane".into(),
+                    count: 1,
+                    damage: 0,
+                    extra: None,
+                },
+                at,
+                0.0,
+            ),
+            1,
+            at,
+        );
         let mut still = item.clone();
         assert!(still.tick(
             &world,
@@ -555,8 +552,8 @@ mod tests {
             None,
             None
         ));
-        assert_eq!(still.core.position.x, at.x);
-        assert_eq!(still.core.velocity.x, 0.0);
+        assert_eq!(still.pos.x, at.x);
+        assert_eq!(still.vel.x, 0.0);
         world.set(21, 4, 20, flowing).unwrap();
         let mut carried = item;
         assert!(carried.tick(
@@ -573,8 +570,8 @@ mod tests {
         // First push is damped by buoyancy before motion, second follows drag.
         // `setUnderwaterMovement` and the air drag are floats (0.99F, 0.98F).
         let (water, air) = (f64::from(0.99_f32), f64::from(0.98_f32));
-        assert!((carried.core.position.x - at.x - 0.014 * water).abs() < 1e-12);
-        assert!((carried.core.velocity.x - (0.014 * water * air + 0.014)).abs() < 1e-12);
+        assert!((carried.pos.x - at.x - 0.014 * water).abs() < 1e-12);
+        assert!((carried.vel.x - (0.014 * water * air + 0.014)).abs() < 1e-12);
         for _ in 0..20 {
             carried.tick(
                 &world,
@@ -588,7 +585,7 @@ mod tests {
                 None,
             );
         }
-        assert!(carried.core.position.x > at.x + 0.5);
+        assert!(carried.pos.x > at.x + 0.5);
     }
 
     /// `Entity.baseTick` pushes an experience orb by the current it sits in: an
@@ -621,24 +618,7 @@ mod tests {
             }
         }
         let at = Vec3::new(20.5, 4.0, 20.5);
-        let orb = ExperienceOrb {
-            size_answer: None,
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            core: crate::entity_core::EntityCore::new(1, at, Vec3::ZERO),
-            no_gravity: false,
-            previous: at,
-            value: 1,
-            age: 0,
-            ground: Default::default(),
-            count: 1,
-            ticks: 0,
-            health: 5,
-            air: 300,
-            following: None,
-            fire_ticks: 0,
-        };
+        let orb = Placed::orb(1, at, Vec3::ZERO, 1);
         let mut still = orb.clone();
         assert!(still.tick(
             &world,
@@ -654,8 +634,8 @@ mod tests {
             crate::motion::dry_side(),
             &mut |_, _| {},
         ));
-        assert_eq!(still.core.position.x, at.x);
-        assert_eq!(still.core.velocity.x, 0.0);
+        assert_eq!(still.pos.x, at.x);
+        assert_eq!(still.vel.x, 0.0);
         world.set(21, 4, 20, flowing).unwrap();
         let mut carried = orb;
         assert!(carried.tick(
@@ -674,11 +654,8 @@ mod tests {
         ));
         // Current pushes the orb, then underwater and air drag each widen
         // their float constants before multiplying the double motion.
-        assert!((carried.core.position.x - at.x - 0.014 * f64::from(0.99_f32)).abs() < 1e-12);
-        assert!(
-            (carried.core.velocity.x - 0.014 * f64::from(0.99_f32) * f64::from(0.98_f32)).abs()
-                < 1e-12
-        );
+        assert!((carried.pos.x - at.x - 0.014 * f64::from(0.99_f32)).abs() < 1e-12);
+        assert!((carried.vel.x - 0.014 * f64::from(0.99_f32) * f64::from(0.98_f32)).abs() < 1e-12);
         for _ in 0..20 {
             carried.tick(
                 &world,
@@ -695,7 +672,7 @@ mod tests {
                 &mut |_, _| {},
             );
         }
-        assert!(carried.core.position.x > at.x + 0.5);
+        assert!(carried.pos.x > at.x + 0.5);
     }
 
     /// `ExperienceOrb.tick`'s water branch reads `isEyeInFluid(FluidTags.WATER)`,
@@ -724,24 +701,7 @@ mod tests {
             }
         }
         let at = Vec3::new(20.5, 4.6, 20.5);
-        let mut orb = ExperienceOrb {
-            size_answer: None,
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            core: crate::entity_core::EntityCore::new(1, at, Vec3::ZERO),
-            no_gravity: false,
-            previous: at,
-            value: 1,
-            age: 0,
-            ground: Default::default(),
-            count: 1,
-            ticks: 0,
-            health: 5,
-            air: 300,
-            following: None,
-            fire_ticks: 0,
-        };
+        let mut orb = Placed::orb(1, at, Vec3::ZERO, 1);
         assert!(orb.tick(
             &world,
             &facts,
@@ -757,9 +717,9 @@ mod tests {
             &mut |_, _| {},
         ));
         assert!(
-            orb.core.velocity.y > 0.0,
+            orb.vel.y > 0.0,
             "the eye in the water floats the orb, got {}",
-            orb.core.velocity.y
+            orb.vel.y
         );
     }
 
@@ -855,7 +815,7 @@ mod tests {
             }
         }
         let at = Vec3::new(20.5, 4.0, 20.5);
-        let stand = ArmorStand::new(1, at, 0.0);
+        let stand = Placed::stand(1, at, 0.0);
         let mut still = stand.clone();
         let in_water = still.update_fluids(
             &world,
@@ -873,8 +833,8 @@ mod tests {
             sunrise_world::climbing::ClimbingRegistry::new(assets.registry, &empty, &empty, &empty)
                 .unwrap();
         still.tick(&mut scene, &facts, &climbing, in_water, None);
-        assert_eq!(still.core.position.x, at.x);
-        assert_eq!(still.core.velocity.x, 0.0);
+        assert_eq!(still.pos.x, at.x);
+        assert_eq!(still.vel.x, 0.0);
 
         world.set(21, 4, 20, flowing).unwrap();
         let mut marker = stand.clone();
@@ -891,8 +851,8 @@ mod tests {
             subject: None,
         };
         marker.tick(&mut scene, &facts, &climbing, in_water, None);
-        assert_eq!(marker.core.position, at);
-        assert_eq!(marker.core.velocity, Vec3::ZERO);
+        assert_eq!(marker.pos, at);
+        assert_eq!(marker.vel, Vec3::ZERO);
 
         let mut carried = stand;
         let in_water = carried.update_fluids(
@@ -907,8 +867,8 @@ mod tests {
             subject: None,
         };
         carried.tick(&mut scene, &facts, &climbing, in_water, None);
-        assert!((carried.core.position.x - (at.x + 0.014)).abs() < 1e-12);
-        assert!((carried.core.velocity.x - 0.014 * f64::from(0.8f32)).abs() < 1e-12);
+        assert!((carried.pos.x - (at.x + 0.014)).abs() < 1e-12);
+        assert!((carried.vel.x - 0.014 * f64::from(0.8f32)).abs() < 1e-12);
         for _ in 0..20 {
             let in_water = carried.update_fluids(
                 &world,
@@ -922,6 +882,6 @@ mod tests {
             };
             carried.tick(&mut scene, &facts, &climbing, in_water, None);
         }
-        assert!(carried.core.position.x > at.x + 0.5);
+        assert!(carried.pos.x > at.x + 0.5);
     }
 }

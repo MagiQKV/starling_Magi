@@ -6,7 +6,7 @@ use sunrise_level::particle_options::ParticleType::{self};
 // and independent feet/dimensions, never the packet handler's body lookup.
 pub(in crate::game) fn assert_bursts(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
-    random: &mut LegacyRandom,
+    random: &mut impl RandomSource,
     bodies: &[(ParticleType, [f64; 3], f32, f32)],
 ) {
     let mut expected = Vec::new();

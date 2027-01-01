@@ -29,6 +29,21 @@ impl RangeChoiceSampler {
     }
 }
 impl DensitySampler for RangeChoiceSampler {
+    fn fused_node(&self) -> Option<FusedNode<'_>> {
+        Some(FusedNode::RangeChoice {
+            input: &self.input,
+            min_inclusive: self.min_inclusive,
+            max_exclusive: self.max_exclusive,
+            when_in_range: &self.when_in_range,
+            when_out_of_range: &self.when_out_of_range,
+        })
+    }
+    fn vertical_slice_inputs(&self) -> Option<(i32, Vec<&Arc<dyn DensitySampler>>)> {
+        Some((
+            1,
+            vec![&self.input, &self.when_in_range, &self.when_out_of_range],
+        ))
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -162,7 +177,7 @@ pub struct LerpSampler {
     pub first: DensityValue,
     pub second: DensityValue,
 }
-fn interpolate(alpha: f32, first: f32, second: f32) -> f32 {
+pub(super) fn interpolate(alpha: f32, first: f32, second: f32) -> f32 {
     if alpha == 0.0 {
         first
     } else if alpha == 1.0 {
@@ -172,6 +187,23 @@ fn interpolate(alpha: f32, first: f32, second: f32) -> f32 {
     }
 }
 impl DensitySampler for LerpSampler {
+    fn fused_node(&self) -> Option<FusedNode<'_>> {
+        Some(FusedNode::Lerp {
+            alpha: &self.alpha,
+            first: &self.first,
+            second: &self.second,
+        })
+    }
+    fn vertical_slice_inputs(&self) -> Option<(i32, Vec<&Arc<dyn DensitySampler>>)> {
+        let mut inputs = vec![&self.alpha];
+        if let DensityValue::Sampler(s) = &self.first {
+            inputs.push(s);
+        }
+        if let DensityValue::Sampler(s) = &self.second {
+            inputs.push(s);
+        }
+        Some((1, inputs))
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -275,6 +307,12 @@ impl IntervalSelectSampler {
     }
 }
 impl DensitySampler for IntervalSelectSampler {
+    fn vertical_slice_inputs(&self) -> Option<(i32, Vec<&Arc<dyn DensitySampler>>)> {
+        let mut inputs = Vec::with_capacity(1 + self.branches.len());
+        inputs.push(&self.input);
+        inputs.extend(self.branches.iter());
+        Some((1, inputs))
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -320,7 +358,7 @@ impl IntervalSelectSampler {
         // Each value is read from the one branch its input selects, so a branch need not be
         // sampled elsewhere. Every branch is still asked, in vanilla's order.
         let branch_needed = self.branch_needed(buffer, volume, needed);
-        let columns = volume.size() / volume.sizes()[1];
+        let stride = (volume.size() / volume.sizes()[1]) * mask_words(volume.sizes()[1]);
         // Contiguous retained storage replaces a separate allocation per branch.
         // Each child still receives a slice with exactly the logical volume size.
         context.with_buffer(total, |context, values| {
@@ -332,7 +370,7 @@ impl IntervalSelectSampler {
             {
                 let needed = branch_needed
                     .as_ref()
-                    .map(|masks| &masks[index * columns..(index + 1) * columns]);
+                    .map(|masks| &masks[index * stride..(index + 1) * stride]);
                 sample_with(&**branch, context, output, volume, needed)?;
             }
             // Delay every output selection until all child volumes have returned.
@@ -343,8 +381,7 @@ impl IntervalSelectSampler {
         })
     }
 
-    /// For each branch in turn, the Ys of each column (one bit per Y, if at most 64) a caller
-    /// needing `needed` reads from it: those whose `input` selects it.
+    /// Per-branch Y demand masks for volumes up to `MAX_MASK_Y` tall.
     fn branch_needed(
         &self,
         input: &[f32],
@@ -352,19 +389,133 @@ impl IntervalSelectSampler {
         needed: Option<&[u64]>,
     ) -> Option<Vec<u64>> {
         let size_y = volume.sizes()[1];
-        if size_y > 64 {
+        if size_y > MAX_MASK_Y {
             return None;
         }
+        let words = mask_words(size_y);
         let columns = volume.size() / size_y;
-        let mut masks = vec![0_u64; self.branches.len() * columns];
+        let stride = columns * words;
+        let needed = needed.and_then(|n| n.get(..stride));
+        let mut masks = vec![0_u64; self.branches.len() * stride];
         for (column, values) in input[..volume.size()].chunks_exact(size_y).enumerate() {
-            let wanted = needed.map_or(u64::MAX, |needed| needed[column]);
-            for (y, &value) in values.iter().enumerate() {
-                if (wanted >> y) & 1 == 1 {
-                    masks[self.select(value) * columns + column] |= 1 << y;
+            let col_base = column * words;
+            for (word, chunk) in values.chunks(64).enumerate() {
+                let wanted = needed.map_or(u64::MAX, |n| n[col_base + word]);
+                if wanted == 0 {
+                    continue;
+                }
+                for (bit, &value) in chunk.iter().enumerate() {
+                    if (wanted >> bit) & 1 != 0 {
+                        masks[self.select(value) * stride + col_base + word] |= 1_u64 << bit;
+                    }
                 }
             }
         }
         Some(masks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingBranch {
+        inner: Arc<dyn DensitySampler>,
+        spoiled: AtomicUsize,
+    }
+
+    impl DensitySampler for CountingBranch {
+        fn sample_value(
+            &self,
+            context: &mut SamplerContext,
+            position: [i32; 3],
+        ) -> Result<f32, SampleError> {
+            self.inner.sample_value(context, position)
+        }
+
+        fn sample_volume(
+            &self,
+            context: &mut SamplerContext,
+            buffer: &mut [f32],
+            volume: DensityVolume,
+        ) -> Result<(), SampleError> {
+            self.inner.sample_volume(context, buffer, volume)
+        }
+
+        fn sample_needed(
+            &self,
+            context: &mut SamplerContext,
+            buffer: &mut [f32],
+            volume: DensityVolume,
+            needed: &[u64],
+        ) -> Result<(), SampleError> {
+            self.inner.sample_volume(context, buffer, volume)?;
+            let size_y = volume.sizes()[1];
+            let words = mask_words(size_y);
+            let Some(mask) = usable_mask(needed, volume) else {
+                return Ok(());
+            };
+            for (col, col_values) in buffer[..volume.size()].chunks_exact_mut(size_y).enumerate() {
+                let col_base = col * words;
+                for (y, slot) in col_values.iter_mut().enumerate() {
+                    if (mask[col_base + (y >> 6)] >> (y & 63)) & 1 == 0 {
+                        *slot = f32::NAN;
+                        self.spoiled.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn interval_select_propagates_multi_word_demand_masks_up_to_max_mask_y() {
+        for size_y in [130_i32, MAX_MASK_Y as i32] {
+            let input: Arc<dyn DensitySampler> = Arc::new(GradientSampler::new(
+                Axis::Y,
+                TilingMode::ClampToEdge,
+                0,
+                size_y,
+                0.0,
+                3.0,
+            ));
+            let branches: Vec<Arc<CountingBranch>> = [10.0, 20.0, 30.0]
+                .into_iter()
+                .map(|v| {
+                    Arc::new(CountingBranch {
+                        inner: Arc::new(ConstantSampler(v)),
+                        spoiled: AtomicUsize::new(0),
+                    })
+                })
+                .collect();
+            let sampler = IntervalSelectSampler::new(
+                input,
+                vec![1.0, 2.0],
+                branches
+                    .iter()
+                    .map(|b| Arc::clone(b) as Arc<dyn DensitySampler>)
+                    .collect(),
+            )
+            .unwrap();
+            let volume = DensityVolume::new([2, size_y, 2], [0; 3], [1; 3]).unwrap();
+            let mut ctx = SamplerContext::default();
+            let mut actual = vec![0.0; volume.size()];
+            sampler
+                .sample_volume(&mut ctx, &mut actual, volume)
+                .unwrap();
+            for (index, &val) in actual.iter().enumerate() {
+                let y = index % size_y as usize;
+                let expected = sampler.sample_value(&mut ctx, [0, y as i32, 0]).unwrap();
+                assert_eq!(val.to_bits(), expected.to_bits(), "size_y={size_y} y={y}");
+            }
+            for (branch_idx, branch) in branches.iter().enumerate() {
+                assert!(
+                    branch.spoiled.load(Ordering::Relaxed) > 0,
+                    "size_y={size_y} branch={branch_idx} should skip unselected Ys"
+                );
+            }
+        }
     }
 }

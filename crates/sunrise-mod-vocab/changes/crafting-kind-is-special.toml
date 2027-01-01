@@ -1,0 +1,3 @@
+ids = ["method:CraftingRecipeKind::is_special"]
+why = "Java's Recipe.isSpecial keeps a recipe out of /recipe and out of the awards, and lets it craft without being learned under limited_crafting. A mod crafting kind had no way to declare it, so every mod recipe was treated as special in crafting and as learnable only through /recipe give."
+migrate = "A kind keeps the old behaviour of crafting without being learned under limited_crafting by overriding CraftingRecipeKind::is_special to return true. The default (false) now makes its recipes ordinary: learned by awards and crafting, and required to be learned under limited_crafting."

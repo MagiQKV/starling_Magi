@@ -35,14 +35,14 @@ pub struct MovementBlock {
 }
 #[derive(Default)]
 pub struct MovementTags {
-    pub fences: BTreeSet<String>,
-    pub walls: BTreeSet<String>,
-    pub suppresses_bounce: BTreeSet<String>,
+    pub fences: BTreeSet<String>,            // LOOKUP
+    pub walls: BTreeSet<String>,             // LOOKUP
+    pub suppresses_bounce: BTreeSet<String>, // LOOKUP
 }
 /// Definitions are private version-specific data; no runtime Java is required.
 pub struct MovementProperties<'r> {
     registry: &'r BlockRegistry,
-    definitions: BTreeMap<String, MovementCoefficients>,
+    definitions: BTreeMap<String, MovementCoefficients>, // LOOKUP
 }
 impl<'r> MovementProperties<'r> {
     pub fn registry(&self) -> &'r BlockRegistry {
@@ -67,7 +67,7 @@ impl<'r> MovementProperties<'r> {
         let Some(Tag::Compound(blocks)) = tag.get("blocks") else {
             return Err(invalid("missing movement definitions"));
         };
-        let mut definitions = BTreeMap::new();
+        let mut definitions = BTreeMap::new(); // LOOKUP
         for (name, properties) in blocks {
             let name = name.to_string().map_err(|e| invalid(e.to_string()))?;
             if registry.default_state(&name).is_none() {
@@ -108,7 +108,7 @@ impl<'r> MovementProperties<'r> {
     }
     /// Bind again when tags reload; existing bindings retain their old snapshot.
     pub fn bind(&self, tags: &MovementTags) -> io::Result<BoundMovementProperties> {
-        for name in tags
+        for name in tags // ORDER-FREE: sorted keys; the error names no member
             .fences
             .iter()
             .chain(&tags.walls)

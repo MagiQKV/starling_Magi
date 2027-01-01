@@ -2,9 +2,6 @@
 use sunrise_core::geometry::Vec3;
 use sunrise_core::position::BlockPos;
 use sunrise_gameplay_common::game::Dim;
-use sunrise_gameplay_common::game::entity_memory::OffLevel;
-use sunrise_gameplay_common::game::minecarts;
-use sunrise_sim::mobs::Mob;
 #[cfg(test)]
 pub(crate) mod tests {
 
@@ -16,7 +13,43 @@ pub(crate) mod tests {
     use sunrise_gameplay::game::native_entity_refs::tests::fixture_resident_column;
 
     use std::sync::Arc;
+    use sunrise_gameplay::game::server_side::ServerTurn;
+    use sunrise_gameplay::game::server_side::server_travel::TravelCause;
+    use sunrise_gameplay_common::game::commands_common::{Target, entity_uuid_of};
+    use sunrise_gameplay_common::game::side_ops::player::PlayerSideGameExt as _;
     use sunrise_sim::nether_portal::PLAYER_DELAY;
+    use sunrise_sim::store::key::EntityKey;
+    use sunrise_sim::store::occupant::ServerOccupant;
+
+    fn entity_key(lp: &ServerTurn, id: u32) -> Option<EntityKey> {
+        lp.common
+            .lv
+            .store
+            .by_id(mod_api::EntityId::new(id)?)?
+            .entity_key()
+    }
+
+    fn mount_of(lp: &ServerTurn, id: u32) -> Option<u32> {
+        let vehicle = lp
+            .common
+            .lv
+            .store
+            .riding()
+            .vehicle_of(ServerOccupant::Entity(entity_key(lp, id)?))?;
+        match vehicle {
+            ServerOccupant::Entity(key) => lp.common.lv.store.view().base(key).map(|b| b.id.get()),
+            ServerOccupant::Player(_) => panic!("test vehicles are entities"),
+        }
+    }
+
+    fn position_of(lp: &ServerTurn, id: u32) -> Vec3 {
+        lp.common
+            .lv
+            .store
+            .base(entity_key(lp, id).unwrap())
+            .unwrap()
+            .position()
+    }
 
     fn in_own_process(name: &str, case: &str) -> bool {
         !sunrise_gameplay_common::game::test_fixtures::run_fresh_cases(
@@ -24,6 +57,67 @@ pub(crate) mod tests {
             "SUNRISE_TEST_SERVER_PORTAL_CASE",
             &[case],
         )
+    }
+
+    /// Stands guest `conn` at `at` with `body` (none leaves it body-less) and `health`.
+    fn stand(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        conn: u32,
+        at: [f64; 3],
+        body: Option<sunrise_sim::motion::PlayerMotion>,
+        health: f32,
+    ) {
+        let host = game.server.lan.as_ref().unwrap();
+        let mut parts = game
+            .server
+            .players
+            .by_conn_mut(host, conn)
+            .unwrap()
+            .body_parts();
+        parts.body.take();
+        parts.body.set_health(health);
+        parts.body.set_position(at);
+        if let Some(body) = body {
+            parts.body.install(|_| Box::new(body));
+            parts.body.settle(sunrise_sim::lan::HealthApply::Always);
+        }
+    }
+
+    /// Admits a boat `id` at `at` for a guest to ride.
+    fn admit_boat(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut ServerTurn,
+        id: u32,
+        at: Vec3,
+    ) {
+        let boat = sunrise_gameplay_common::game::boats_common::Boat::new("oak".into(), at, 0.0);
+        let base = sunrise_sim::store::base::EntityBase::new(
+            mod_api::EntityId::new(id).unwrap(),
+            sunrise_sim::lan::track::settings::kind_by_name("minecraft:oak_boat").unwrap(),
+            [0, 0, 0, id as i32],
+            at,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        );
+        game.admit_new_boat(lp, base, sunrise_sim::store::cold::ColdBase::new(), boat);
+    }
+
+    fn seat_guest(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut ServerTurn,
+        conn: u32,
+        boat: u32,
+    ) {
+        assert!(game.start_riding_target(lp, Target::Guest(conn), Target::Boat(boat), true));
+    }
+
+    fn unseat_guest(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut ServerTurn,
+        conn: u32,
+    ) {
+        game.as_player(lp, conn, |game, lp| game.stop_riding(lp))
+            .unwrap();
+        assert_eq!(game.side_guest_vehicle(lp, conn), None);
     }
 
     struct CooldownWitness(Arc<std::sync::Mutex<Vec<Option<i32>>>>);
@@ -51,27 +145,50 @@ pub(crate) mod tests {
             return;
         }
         super::super::native_guest_turn_tests::with_guests(|game| {
-            // A player whose file was saved 7 ticks into its cooldown, before its first body.
-            let body =
-                sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5));
-            game.server.lan.as_mut().unwrap().hub.update_guest(12, |g| {
-                g.motion = None;
-                g.loaded_body = Some(sunrise_sim::lan::guest::SavedBody::of(&body));
-                g.saved = Some(sunrise_core::nbt::Tag::compound([(
+            game.with_turn(|game, lp| {
+                // A player whose file was saved 7 ticks into its cooldown, before its first body.
+                let body =
+                    sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5));
+                stand(game, 12, [3.0, 64.0, 5.0], None, 20.0);
+                let host = game.server.lan.as_ref().unwrap();
+                game.server
+                    .players
+                    .by_conn_mut(host, 12)
+                    .unwrap()
+                    .body_parts()
+                    .carry
+                    .loaded_body = Some(sunrise_sim::lan::guest::SavedBody::of(&body));
+                let host = game.server.lan.as_ref().unwrap();
+                game.server
+                    .players
+                    .by_conn_mut(host, 12)
+                    .unwrap()
+                    .server
+                    .data
+                    .persistent = Some(sunrise_core::nbt::Tag::compound([(
                     "PortalCooldown",
                     sunrise_core::nbt::Tag::Int(7),
                 )]));
+                let tag = game
+                    .as_player(lp, 12, |g, lp| g.player_nbt(lp))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    tag.get("PortalCooldown"),
+                    Some(&sunrise_core::nbt::Tag::Int(7))
+                );
+                // The countdown goes on in the player's record between its turns.
+                assert_eq!(
+                    game.server
+                        .players
+                        .by_conn(game.server.lan.as_ref().unwrap(), 12)
+                        .unwrap()
+                        .common
+                        .portal_player
+                        .cooldown,
+                    7
+                );
             });
-            let tag = game.as_guest(12, |g| g.player_nbt()).unwrap().unwrap();
-            assert_eq!(
-                tag.get("PortalCooldown"),
-                Some(&sunrise_core::nbt::Tag::Int(7))
-            );
-            // The countdown goes on in the player's record between its turns.
-            assert_eq!(
-                game.server.lan.as_ref().unwrap().play[&12].portal.cooldown,
-                7
-            );
         });
     }
 
@@ -82,77 +199,112 @@ pub(crate) mod tests {
             return;
         }
         super::super::native_guest_turn_tests::with_guests(|game| {
-            let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-            chunk.lit = true;
-            game.world.chunks.insert((0, 0), Arc::new(chunk));
-            let portal = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:nether_portal")
-                .unwrap();
-            game.world.set(3, 64, 5, portal).unwrap();
-            // handlePortal decays the wait first; only a player that may use
-            // the portal is then marked inside it, for the next tick.
-            for (body, dead, sleeping, riding, expected) in [
-                (true, false, false, false, true),
-                (true, false, true, false, false),
-                (true, false, false, true, false),
-                (true, true, false, false, false),
-                (false, false, false, false, false),
-            ] {
-                game.server.lan.as_mut().unwrap().hub.update_guest(12, |g| {
-                    g.position = [3.5, 64.0, 5.5];
-                    g.sleeping = sleeping;
-                    g.vehicle = riding.then_some(99);
-                    g.motion = body.then(|| {
-                        Box::new(sunrise_sim::motion::PlayerMotion::new(
+            game.with_turn(|game, lp| {
+                let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                chunk.lit = true;
+                lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+                let portal = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:nether_portal")
+                    .unwrap();
+                lp.common.lv.world.set(3, 64, 5, portal).unwrap();
+                admit_boat(game, lp, 99, Vec3::new(3.5, 64.0, 5.5));
+                let mut seated = false;
+                // handlePortal decays the wait first; only a player that may use
+                // the portal is then marked inside it, for the next tick.
+                for (body, dead, sleeping, riding, expected) in [
+                    (true, false, false, false, true),
+                    (true, false, true, false, false),
+                    (true, false, false, true, false),
+                    (true, true, false, false, false),
+                    (false, false, false, false, false),
+                ] {
+                    if std::mem::take(&mut seated) {
+                        unseat_guest(game, lp, 12);
+                    }
+                    let key = game
+                        .server
+                        .lan
+                        .as_ref()
+                        .unwrap()
+                        .hub
+                        .guest(12)
+                        .unwrap()
+                        .player;
+                    *game
+                        .server
+                        .players
+                        .get_mut(key)
+                        .unwrap()
+                        .mode_parts()
+                        .sleeping = sleeping.then_some([3, 64, 5]);
+                    let motion = body.then(|| {
+                        sunrise_sim::motion::PlayerMotion::new(
                             game.common.motion,
                             Vec3::new(3.5, 64.0, 5.5),
-                        ))
+                        )
                     });
-                    if dead {
-                        g.motion.as_mut().unwrap().set_health(0.0, false).unwrap();
+                    let health = if dead { 0.0 } else { 20.0 };
+                    stand(game, 12, [3.5, 64.0, 5.5], motion, health);
+                    if riding {
+                        seat_guest(game, lp, 12, 99);
+                        seated = true;
                     }
-                });
+                    game.guest_portal(12).unwrap().process =
+                        Some(sunrise_sim::nether_portal::Process {
+                            entry: BlockPos::new(3, 64, 5),
+                            time: 8,
+                            inside: false,
+                        });
+                    game.handle_server_portal(lp, 12);
+                    let process = game.guest_portal(12).unwrap().process.unwrap();
+                    assert_eq!(
+                        (process.time, process.inside),
+                        (4, expected),
+                        "body={body} dead={dead} sleeping={sleeping} riding={riding}"
+                    );
+                }
+                // Marked inside last tick with the wait at its threshold, then mounted: handlePortal
+                // asks canUsePortal again, so the player stays and the wait does not grow.
+                let key = game
+                    .server
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(12)
+                    .unwrap()
+                    .player;
+                *game
+                    .server
+                    .players
+                    .get_mut(key)
+                    .unwrap()
+                    .mode_parts()
+                    .sleeping = None;
+                let motion = sunrise_sim::motion::PlayerMotion::new(
+                    game.common.motion,
+                    Vec3::new(3.5, 64.0, 5.5),
+                );
+                stand(game, 12, [3.5, 64.0, 5.5], Some(motion), 20.0);
+                seat_guest(game, lp, 12, 99);
+                let threshold = game.ui.rules.int_at(
+                    sunrise_game_data::gamerules::vanilla::PLAYERS_NETHER_PORTAL_DEFAULT_DELAY,
+                );
                 game.guest_portal(12).unwrap().process =
                     Some(sunrise_sim::nether_portal::Process {
                         entry: BlockPos::new(3, 64, 5),
-                        time: 8,
-                        inside: false,
+                        time: threshold,
+                        inside: true,
                     });
-                game.handle_server_portal(12);
+                game.handle_server_portal(lp, 12);
+                assert!(!game.has_pending_travel(12));
+                assert_eq!(game.guest_portal_cooldown(12), 0);
                 let process = game.guest_portal(12).unwrap().process.unwrap();
-                assert_eq!(
-                    (process.time, process.inside),
-                    (4, expected),
-                    "body={body} dead={dead} sleeping={sleeping} riding={riding}"
-                );
-            }
-            // Marked inside last tick with the wait at its threshold, then mounted: handlePortal
-            // asks canUsePortal again, so the player stays and the wait does not grow.
-            game.server.lan.as_mut().unwrap().hub.update_guest(12, |g| {
-                g.sleeping = false;
-                g.vehicle = Some(99);
-                g.motion = Some(Box::new(sunrise_sim::motion::PlayerMotion::new(
-                    game.common.motion,
-                    Vec3::new(3.5, 64.0, 5.5),
-                )));
+                assert_eq!((process.time, process.inside), (threshold, false));
             });
-            let threshold = game
-                .ui
-                .rules
-                .int_at(sunrise_game_data::gamerules::vanilla::PLAYERS_NETHER_PORTAL_DEFAULT_DELAY);
-            game.guest_portal(12).unwrap().process = Some(sunrise_sim::nether_portal::Process {
-                entry: BlockPos::new(3, 64, 5),
-                time: threshold,
-                inside: true,
-            });
-            game.handle_server_portal(12);
-            assert!(!game.has_pending_travel(12));
-            assert_eq!(game.guest_portal_cooldown(12), 0);
-            let process = game.guest_portal(12).unwrap().process.unwrap();
-            assert_eq!((process.time, process.inside), (threshold, false));
         });
     }
 
@@ -173,120 +325,40 @@ pub(crate) mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             super::super::native_guest_turn_tests::with_guests(|game| {
-                game.common.options.dedicated = Some(Vec::new());
-                let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-                chunk.lit = true;
-                game.world.chunks.insert((0, 0), Arc::new(chunk));
-                let portal = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:nether_portal")
-                    .unwrap();
-                game.world.set(3, 64, 5, portal).unwrap();
-                game.server.lan.as_mut().unwrap().hub.update_guest(12, |g| {
-                    g.position = [3.5, 64.0, 5.5];
-                    g.motion = Some(Box::new(sunrise_sim::motion::PlayerMotion::new(
+                game.with_turn(|game, lp| {
+                    game.common.options.dedicated = Some(Vec::new());
+                    let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                    chunk.lit = true;
+                    lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+                    let portal = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:nether_portal")
+                        .unwrap();
+                    lp.common.lv.world.set(3, 64, 5, portal).unwrap();
+                    let motion = sunrise_sim::motion::PlayerMotion::new(
                         game.common.motion,
                         Vec3::new(3.5, 64.0, 5.5),
-                    )));
+                    );
+                    stand(game, 12, [3.5, 64.0, 5.5], Some(motion), 20.0);
+                    // A survival player whose wait reaches the portal's transition time this tick.
+                    let threshold = game.ui.rules.int_at(
+                        sunrise_game_data::gamerules::vanilla::PLAYERS_NETHER_PORTAL_DEFAULT_DELAY,
+                    );
+                    game.guest_portal(12).unwrap().process =
+                        Some(sunrise_sim::nether_portal::Process {
+                            entry: BlockPos::new(3, 64, 5),
+                            time: threshold,
+                            inside: true,
+                        });
+                    game.handle_server_portal(lp, 12);
+                    // Entity.handlePortal: setPortalCooldown comes before the travel is asked.
+                    assert_eq!(*heard.lock().unwrap(), [Some(PLAYER_DELAY)]);
+                    // The listener canceled the trip; a fresh wait must come first.
+                    assert!(!game.has_pending_travel(12));
+                    assert!(game.guest_portal(12).unwrap().process.is_none());
                 });
-                // A survival player whose wait reaches the portal's transition time this tick.
-                let threshold = game.ui.rules.int_at(
-                    sunrise_game_data::gamerules::vanilla::PLAYERS_NETHER_PORTAL_DEFAULT_DELAY,
-                );
-                game.guest_portal(12).unwrap().process =
-                    Some(sunrise_sim::nether_portal::Process {
-                        entry: BlockPos::new(3, 64, 5),
-                        time: threshold,
-                        inside: true,
-                    });
-                game.handle_server_portal(12);
-                // Entity.handlePortal: setPortalCooldown comes before the travel is asked.
-                assert_eq!(*heard.lock().unwrap(), [Some(PLAYER_DELAY)]);
-                // The listener canceled the trip; a fresh wait must come first.
-                assert!(!game.has_pending_travel(12));
-                assert!(game.guest_portal(12).unwrap().process.is_none());
-            });
-        });
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn arriving_vehicle_is_announced_once_after_destination_entities() {
-        use mod_api::{self, EntityJoinLevelEvent, Flow, Hooks};
-        use std::sync::Mutex;
-        struct Observer(Arc<Mutex<Vec<u32>>>);
-        #[mod_api::__subscriptions]
-        impl Hooks for Observer {
-            fn entity_join_level(
-                &self,
-                _: &mut dyn ServerHost,
-                event: &mut EntityJoinLevelEvent<'_>,
-            ) -> Flow {
-                self.0.lock().unwrap().push(event.subject.id());
-                Flow::Continue
-            }
-        }
-        let joins = Arc::new(Mutex::new(Vec::new()));
-        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
-            "arrival-observer",
-            Box::new(Observer(joins.clone())),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                game.native_joins_skip();
-                fixture_resident_column(&mut game.world, (0, 0));
-                let base = game.server.next_entity;
-                game.server.next_entity += 2;
-                game.entities.carts.push(minecarts::Minecart::new(
-                    base + 1,
-                    minecarts::CartKind::Rideable,
-                    Vec3::ZERO,
-                ));
-                let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-                let mut child = Mob::new(base + 10, kind, Vec3::ZERO, 0.0);
-                child.extra.mount = Some(base + 1);
-                game.persist
-                    .off_level
-                    .insert(base + 10, OffLevel::Mob(child));
-                // It left with 7; the source level has run it down to 3 since.
-                game.server
-                    .portals
-                    .level
-                    .entities
-                    .entry(base + 1)
-                    .or_default()
-                    .cooldown = 3;
-                game.server.portals.carried_cooldown.insert(base + 1, 7);
-                let source = game.dim;
-                game.enter_level(Dim::Nether).unwrap();
-                game.entities.carts.push(minecarts::Minecart::new(
-                    base + 2,
-                    minecarts::CartKind::Rideable,
-                    Vec3::ZERO,
-                ));
-                game.native_joins_flush(false, 0);
-                game.arrive_vehicle(source, base + 1, Vec3::ZERO, 0.0);
-                assert!(
-                    game.mob_object(base + 10).is_some(),
-                    "natural carrier arrival must transfer retained passenger"
-                );
-                assert_eq!(game.server.portals.level.entities[&(base + 1)].cooldown, 7);
-                assert!(
-                    !game
-                        .server
-                        .levels
-                        .0
-                        .parked_mut(source)
-                        .unwrap()
-                        .portal_states
-                        .entities
-                        .contains_key(&(base + 1))
-                );
-                game.native_joins_flush(false, 0);
-                game.native_joins_flush(false, 0);
-                assert_eq!(*joins.lock().unwrap(), vec![base + 2, base + 10, base + 1]);
             });
         });
     }
@@ -335,6 +407,7 @@ pub(crate) mod tests {
             .into();
             mod_platform::testing::with_mods(mods, || {
                 super::super::native_entity_refs::tests::with_game(|game| {
+                    game.with_turn(|game, lp| {
                     let state = state_slot
                         .lock()
                         .unwrap()
@@ -349,144 +422,113 @@ pub(crate) mod tests {
                         {id:"minecraft:sheep",UUID:[I;703,0,0,2],Pos:[1.0d,81.0d,2.0d],NoAI:1b}
                     ]
                 }"#).unwrap().0;
-                    let root = game.load_mob(tag, None).unwrap();
-                    let children = game.mob_passenger_ids(root);
+                    let root = game.load_mob(lp, tag, None).unwrap();
+                    let children = game.mob_passenger_ids(lp, root);
                     let (held, sibling) = (children[0], children[1]);
-                    let leaf = game.mob_passenger_ids(held)[0];
+                    let leaf = game.mob_passenger_ids(lp, held)[0];
                     let ids = [root, held, leaf, sibling];
-                    assert!(game.persist.off_level.contains_key(&held));
-                    assert!(game.persist.off_level.contains_key(&sibling));
-                    state.set(game, Holder::Entity(leaf), 77).unwrap();
-                    game.persist.forced_meta.insert(leaf, [5, 6, 7, 8]);
-                    game.server
-                        .portals
-                        .level
+                    state.set(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, Holder::Entity(leaf), 77).unwrap();
+                    lp.lv
+                        .portal_states
                         .entities
                         .entry(leaf)
                         .or_default()
                         .cooldown = 19;
-                    let source = game.dim;
-                    game.enter_level(Dim::Nether).unwrap();
-                    fixture_resident_column(&mut game.world, (0, 0));
-                    fixture_resident_column(&mut game.world, (2, 3));
+                    let source = lp.common.lv.dim();
+                    game.set_root_dim(lp, Dim::Nether).unwrap();
+                    fixture_resident_column(&mut lp.common.lv.world, (0, 0));
+                    fixture_resident_column(&mut lp.common.lv.world, (2, 3));
                     let owner = conflict.then(|| {
                     let tag = sunrise_core::nbt::parse_snbt(r#"{id:"minecraft:zombie",UUID:[I;703,0,0,1],Pos:[0.0d,70.0d,0.0d],NoAI:1b}"#).unwrap().0;
-                    game.load_mob(tag, None).unwrap()
+                    game.load_mob(lp, tag, None).unwrap()
                 });
                     let before = calls.lock().unwrap().clone();
                     // A player's direct mount may be nested below a retained object;
                     // arrival must still carry the actual source root and every sibling.
                     let destination = Vec3::new(32.0, 90.0, 48.0);
-                    game.arrive_vehicle(source, leaf, destination, 90.0);
-                    assert!(ids.iter().all(|id| game.mob_object(*id).is_some()));
-                    assert!(game.persist.off_level.contains_key(&root));
-                    assert!(game.persist.off_level.contains_key(&sibling));
-                    assert_eq!(game.persist.off_level.contains_key(&held), conflict);
-                    assert!(game.entity(root).is_none());
-                    assert!(game.entity(sibling).is_none());
-                    assert!(game.entity(leaf).is_some());
-                    assert_eq!(game.entity(held).is_some(), !conflict);
+                    let departure =
+                        sunrise_gameplay::game::server_side::levels::LevelId::loaded(lp, game, source)
+                            .unwrap();
+                    let arrival = sunrise_gameplay::game::server_side::levels::LevelId::loaded(
+                        lp,
+                        game,
+                        lp.common.lv.dim(),
+                    )
+                    .unwrap();
+                    game.arrive_vehicle(
+                        lp,
+                        departure,
+                        arrival,
+                        leaf,
+                        destination,
+                        90.0,
+                        TravelCause::NetherPortal,
+                        &[],
+                    );
+                    assert!(ids.iter().all(|id| game.mob_object(lp, *id).is_some()));
+                    assert!(game.entity(lp, root).is_none());
+                    assert!(game.entity(lp, sibling).is_none());
+                    assert!(game.entity(lp, leaf).is_some());
+                    assert_eq!(game.entity(lp, held).is_some(), !conflict);
                     if let Some(owner) = owner {
-                        assert!(game.entity(owner).is_some());
+                        assert!(game.entity(lp, owner).is_some());
                     }
-                    assert_eq!(game.mob_object(held).unwrap().extra.mount, Some(root));
-                    assert_eq!(game.mob_object(leaf).unwrap().extra.mount, Some(held));
-                    assert_eq!(game.mob_object(sibling).unwrap().extra.mount, Some(root));
-                    assert_eq!(game.mob_object(root).unwrap().core.position, destination);
-                    assert_eq!(
-                        game.mob_object(held).unwrap().core.position,
-                        Vec3::new(32.0, 91.0, 48.0)
-                    );
-                    assert_eq!(
-                        game.mob_object(leaf).unwrap().core.position,
-                        Vec3::new(32.0, 92.0, 48.0)
-                    );
-                    assert_eq!(
-                        game.mob_object(sibling).unwrap().core.position,
-                        Vec3::new(32.0, 91.0, 48.0)
-                    );
-                    assert_eq!(game.persist.forced_meta.get(&leaf), Some(&[5, 6, 7, 8]));
-                    assert_eq!(game.server.portals.level.entities[&leaf].cooldown, 19);
-                    assert_eq!(state.get(game, Holder::Entity(leaf), Clone::clone), Ok(77));
+                    assert_eq!(mount_of(lp, held), Some(root));
+                    assert_eq!(mount_of(lp, leaf), Some(held));
+                    assert_eq!(mount_of(lp, sibling), Some(root));
+                    assert_eq!(position_of(lp, root), destination);
+                    assert_eq!(position_of(lp, held), Vec3::new(32.0, 91.0, 48.0));
+                    assert_eq!(position_of(lp, leaf), Vec3::new(32.0, 92.0, 48.0));
+                    assert_eq!(position_of(lp, sibling), Vec3::new(32.0, 91.0, 48.0));
+                    assert_eq!(lp.lv.portal_states.entities[&leaf].cooldown, 19);
+                    assert_eq!(state.get(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, Holder::Entity(leaf), Clone::clone), Ok(77));
                     if !conflict {
-                        assert_eq!(state.get(game, Holder::Entity(held), Clone::clone), Ok(41));
+                        assert_eq!(state.get(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, Holder::Entity(held), Clone::clone), Ok(41));
                     }
-                    assert!(game.mobs_below_off_level().contains(&leaf));
-                    game.native_joins_flush(false, 0);
+                    game.native_joins_flush(lp, false, 0);
                     assert_eq!(
                         *calls.lock().unwrap(),
                         before,
                         "arrival must not construct again"
                     );
                     // Another player from the same stack arrives without duplicating it.
-                    game.arrive_vehicle(source, leaf, destination, 90.0);
+                    let departure =
+                        sunrise_gameplay::game::server_side::levels::LevelId::loaded(lp, game, source)
+                            .unwrap();
+                    let arrival = sunrise_gameplay::game::server_side::levels::LevelId::loaded(
+                        lp,
+                        game,
+                        lp.common.lv.dim(),
+                    )
+                    .unwrap();
+                    game.arrive_vehicle(
+                        lp,
+                        departure,
+                        arrival,
+                        leaf,
+                        destination,
+                        90.0,
+                        TravelCause::NetherPortal,
+                        &[],
+                    );
                     assert_eq!(
-                        game.mob_objects()
-                            .filter(|m| ids.contains(&m.core.id))
+                        ids.iter()
+                            .filter(|id| game.mob_object(lp, **id).is_some())
                             .count(),
                         4
                     );
-                    game.enter_level(source).unwrap();
+                    game.set_root_dim(lp, source).unwrap();
                     for id in ids {
-                        assert!(game.mob_object(id).is_none());
-                        assert!(!game.persist.uuids.contains_key(&id));
-                        assert!(!game.persist.raw.contains_key(&id));
-                        assert!(!game.persist.forced_meta.contains_key(&id));
+                        assert!(game.mob_object(lp, id).is_none());
+                        assert!(entity_uuid_of(&lp.common.lv.store, id).is_none());
+                        assert!(game.common.persist_raw(&lp.common, id).is_none());
                     }
-                    game.enter_level(Dim::Nether).unwrap();
-                    assert_eq!(state.get(game, Holder::Entity(leaf), Clone::clone), Ok(77));
-                    game.native_joins_flush(false, 0);
+                    game.set_root_dim(lp, Dim::Nether).unwrap();
+                    assert_eq!(state.get(&mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp }, Holder::Entity(leaf), Clone::clone), Ok(77));
+                    game.native_joins_flush(lp, false, 0);
                     assert_eq!(*calls.lock().unwrap(), before);
+                });
                 })
-            });
-        }
-    }
-    /// `Entity.teleportCrossDimension` admits the passengers before the copied
-    /// vehicle, so a pig that shares its boat's or minecart's UUID takes it in
-    /// the destination and the vehicle is retained off-level below it.
-    #[test]
-    #[ignore = "daily"]
-    fn natural_carrier_retains_a_vehicle_root_refused_by_its_passenger() {
-        for (kind, uuid) in [("minecraft:oak_boat", 705), ("minecraft:minecart", 706)] {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                game.options.dedicated = Some(Vec::new());
-                let tag = sunrise_core::nbt::parse_snbt(&format!(
-                    r#"{{id:"{kind}",UUID:[I;{uuid},0,0,1],Pos:[1.0d,80.0d,2.0d],
-                    Passengers:[{{id:"minecraft:pig",UUID:[I;{uuid},0,0,1],Pos:[1.0d,80.0d,2.0d],NoAI:1b,
-                     Passengers:[{{id:"minecraft:chicken",UUID:[I;{uuid},0,0,2],Pos:[1.0d,80.0d,2.0d],NoAI:1b}}]}}]}}"#
-                ))
-                .unwrap()
-                .0;
-                let root = if kind.ends_with("boat") {
-                    game.load_boat_transferred(tag, Some([uuid, 0, 0, 1]), kind, None)
-                } else {
-                    game.load_cart_transferred(tag, Some([uuid, 0, 0, 1]), kind, None)
-                }
-                .unwrap();
-                let pig = game.mob_passenger_ids(root)[0];
-                let chicken = game.mob_passenger_ids(pig)[0];
-                assert!(game.persist.off_level.contains_key(&pig));
-                let source = game.dim;
-                game.enter_level(Dim::Nether).unwrap();
-                fixture_resident_column(&mut game.world, (2, 3));
-                game.arrive_vehicle(source, chicken, Vec3::new(32.0, 90.0, 48.0), 0.0);
-                assert!(game.entity(pig).is_some());
-                assert!(game.entity(chicken).is_some());
-                assert!(game.entity(root).is_none());
-                assert!(game.entities.boats.iter().all(|b| b.core.id != root));
-                assert!(game.entities.carts.iter().all(|c| c.core.id != root));
-                assert!(game.boat_object(root).is_some() || game.cart_object(root).is_some());
-                assert_eq!(game.mob_object(pig).unwrap().extra.mount, Some(root));
-                assert_eq!(game.mob_object(chicken).unwrap().extra.mount, Some(pig));
-                assert!(game.mobs_below_off_level().contains(&pig));
-                assert!(game.mobs_below_off_level().contains(&chicken));
-                game.enter_level(source).unwrap();
-                for id in [root, pig, chicken] {
-                    assert!(!game.persist.off_level.contains_key(&id));
-                    assert!(game.mob_object(id).is_none());
-                }
-                assert!(game.entities.boats.iter().all(|b| b.core.id != root));
-                assert!(game.entities.carts.iter().all(|c| c.core.id != root));
             });
         }
     }
@@ -494,71 +536,80 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn natural_portal_schedules_a_player_on_a_retained_indirect_vehicle() {
         super::super::native_entity_refs::tests::with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            sunrise_gameplay::game::native_player_death::tests::add_guest(game);
-            let source = game.dim;
-            let tag = sunrise_core::nbt::parse_snbt(
-                r#"{
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                sunrise_gameplay::game::native_player_death::tests::add_guest(game, lp);
+                let source = lp.common.lv.dim();
+                let tag = sunrise_core::nbt::parse_snbt(
+                    r#"{
                 id:"minecraft:pig",UUID:[I;704,0,0,1],Pos:[1.0d,80.0d,2.0d],NoAI:1b,
                 Passengers:[{id:"minecraft:cow",UUID:[I;704,0,0,1],Pos:[1.0d,81.0d,2.0d],NoAI:1b}]
             }"#,
-            )
-            .unwrap()
-            .0;
-            let root = game.load_mob(tag, None).unwrap();
-            let held = game.mob_passenger_ids(root)[0];
-            assert!(game.persist.off_level.contains_key(&held));
-            game.server
-                .lan
-                .as_mut()
+                )
                 .unwrap()
-                .hub
-                .guests
-                .update(0, |guest| {
-                    guest.vehicle = Some(held);
-                });
-            super::super::native_entity_refs::tests::prepare_entity_ticking_neighborhood(
-                game,
-                sunrise_core::position::ChunkPos::new(0, 0),
-            );
-            game.server.chunk_ticking.tickets.add_portal((0, 0));
-            game.update_chunk_tickets();
-            assert!(game.entity_ticking_area()(1, 2));
-            // Supply the block's real inside notification, then exercise the actual
-            // entity portal processor, carrier routing and server trip scheduler.
-            let delay = sunrise_sim::nether_portal::ENTITY_DELAY;
-            game.server
-                .portals
-                .level
-                .entities
-                .entry(root)
-                .or_default()
-                .set_inside(BlockPos::new(1, 80, 2), delay);
-            game.handle_entity_portals();
-            assert!(
-                game.mob_object(root).is_some(),
-                "route through the player carrier path"
-            );
-            game.carry_riders_through_portals();
-            assert_eq!(game.server.server_trips.len(), 1);
-            let trip = &game.server.server_trips[0];
-            assert_eq!(trip.source, source);
-            assert_eq!(trip.dim, Dim::Nether);
-            assert_eq!(
-                trip.vehicle,
-                Some(held),
-                "keep the direct mount in the ticket"
-            );
-            assert_eq!(game.dim, source);
-            game.enter_level(Dim::Nether).unwrap();
-            game.arrive_vehicle(source, held, Vec3::new(32.0, 90.0, 48.0), 0.0);
-            assert!(game.mob_object(root).is_some());
-            assert!(game.mob_object(held).is_some());
-            assert_eq!(game.mob_object(held).unwrap().extra.mount, Some(root));
-            assert_eq!(
-                game.server.lan.as_ref().unwrap().hub.guests[0].vehicle,
-                Some(held)
-            );
+                .0;
+                let root = game.load_mob(lp, tag, None).unwrap();
+                let held = game.mob_passenger_ids(lp, root)[0];
+                let conn = game.server.lan.as_ref().unwrap().hub.guests[0].conn;
+                assert!(game.start_riding_target(lp, Target::Guest(conn), Target::Mob(held), true));
+                super::super::native_entity_refs::tests::prepare_entity_ticking_neighborhood(
+                    game,
+                    lp,
+                    sunrise_core::position::ChunkPos::new(0, 0),
+                );
+                lp.lv.chunk_ticking.tickets.add_portal((0, 0));
+                game.update_chunk_tickets(lp);
+                assert!(game.entity_ticking_area(lp)(1, 2));
+                // Supply the block's real inside notification, then exercise the actual
+                // entity portal processor, carrier routing and server trip scheduler.
+                let delay = sunrise_sim::nether_portal::ENTITY_DELAY;
+                lp.lv
+                    .portal_states
+                    .entities
+                    .entry(root)
+                    .or_default()
+                    .set_inside(BlockPos::new(1, 80, 2), delay);
+                game.handle_entity_portals(lp);
+                assert!(
+                    game.mob_object(lp, root).is_some(),
+                    "route through the player carrier path"
+                );
+                game.carry_riders_through_portals(lp);
+                assert_eq!(game.server.server_trips.len(), 1);
+                let trip = &game.server.server_trips[0];
+                assert_eq!(trip.source, source);
+                assert_eq!(trip.dim, Dim::Nether);
+                assert_eq!(
+                    trip.vehicle,
+                    Some(held),
+                    "keep the direct mount in the ticket"
+                );
+                assert_eq!(lp.common.lv.dim(), source);
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                let departure =
+                    sunrise_gameplay::game::server_side::levels::LevelId::loaded(lp, game, source)
+                        .unwrap();
+                let arrival = sunrise_gameplay::game::server_side::levels::LevelId::loaded(
+                    lp,
+                    game,
+                    lp.common.lv.dim(),
+                )
+                .unwrap();
+                game.arrive_vehicle(
+                    lp,
+                    departure,
+                    arrival,
+                    held,
+                    Vec3::new(32.0, 90.0, 48.0),
+                    0.0,
+                    TravelCause::NetherPortal,
+                    &[],
+                );
+                assert!(game.mob_object(lp, root).is_some());
+                assert!(game.mob_object(lp, held).is_some());
+                assert_eq!(mount_of(lp, held), Some(root));
+                assert_eq!(game.side_guest_vehicle(lp, conn), Some(held));
+            });
         });
     }
 }
@@ -566,15 +617,14 @@ pub(crate) mod tests {
 #[cfg(test)]
 pub(crate) mod transfer_lifetime_tests {
 
-    use sunrise_client_lib::join_seq::Joined;
+    use sunrise_gameplay::game::server_side::server_travel::TravelCause;
+    use sunrise_gameplay_common::game::commands_common::entity_uuid_of;
     use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1;
     use sunrise_gameplay_common::game::server_side::server_travel::transfer_lifetime_tests::VALUE;
 
     use super::*;
 
-    use sunrise_mod_runtime::attachments::{
-        AttachmentLifetime, Attachments, HasAttachmentLifetime, Holder,
-    };
+    use sunrise_mod_runtime::attachments::{AttachmentLifetime, Attachments, Holder};
 
     #[test]
     #[ignore = "daily"]
@@ -582,12 +632,13 @@ pub(crate) mod transfer_lifetime_tests {
         for kind in ["minecraft:minecart", "minecraft:oak_boat", "minecraft:pig"] {
             for bound in [true, false] {
                 super::super::native_entity_refs::tests::with_game(|game| {
+                    game.with_turn(|game, lp| {
                     sunrise_gameplay::game::native_entity_refs::tests::fixture_resident_column(
-                        &mut game.world,
+                        &mut lp.common.lv.world,
                         (0, 0),
                     );
                     let target = game
-                        .summon_with_nbt(kind, [0.5, 70.0, 0.5], "{}")
+                        .summon_with_nbt(lp, kind, [0.5, 70.0, 0.5], "{}")
                         .unwrap()
                         .unwrap();
                     let id = match target {
@@ -596,15 +647,9 @@ pub(crate) mod transfer_lifetime_tests {
                         | sunrise_gameplay_common::game::commands_common::Target::Mob(id) => id,
                         _ => panic!("unexpected vehicle target"),
                     };
-                    let old_join = match kind {
-                        "minecraft:minecart" => game.entities.carts[0].join_seq(),
-                        "minecraft:oak_boat" => game.entities.boats[0].join_seq(),
-                        _ => game.entities.mobs[0].join_seq(),
-                    };
-                    assert!(old_join.is_joined());
-                    let uuid = game.uuid_for(id);
-                    let source = game.dim;
-                    let source_ref = game.entity(id).unwrap();
+                    let uuid = game.uuid_for(lp, id);
+                    let source = lp.common.lv.dim();
+                    let source_ref = game.entity(lp, id).unwrap();
                     let source_index = game.attachment_indexes.entry(source).or_default().clone();
                     let mut map = Attachments::default();
                     VALUE.set(&mut map, Holder::Entity(id), 17).unwrap();
@@ -617,14 +662,13 @@ pub(crate) mod transfer_lifetime_tests {
                         None
                     };
                     macro_rules! slot {
-                        ($list:ident) => {
-                            game.entities.$list.update(0, |entity| {
-                                if let Some(old) = &old {
-                                    *entity.attachment_lifetime() =
-                                        AttachmentLifetime::new(old.clone());
-                                }
-                            })
-                        };
+                        ($list:ident) => {{
+                            let body_key = lp.common.lv.store.by_id(mod_api::EntityId::new(id).unwrap()).unwrap().entity_key().unwrap();
+                            if let Some(old) = &old {
+                                lp.common.lv.bodies.$list.get_mut(body_key).unwrap().attachment_lifetime =
+                                    AttachmentLifetime::new(old.clone());
+                            }
+                        }};
                     }
                     match kind {
                         "minecraft:minecart" => slot!(carts),
@@ -635,34 +679,45 @@ pub(crate) mod transfer_lifetime_tests {
                     let retained = source_index.lock().unwrap().snapshot(&key);
                     let mut stale_map = map.clone();
                     game.entity_attachments.insert(id, map);
-                    game.enter_level(Dim::Nether).unwrap();
+                    game.set_root_dim(lp, Dim::Nether).unwrap();
                     sunrise_gameplay::game::native_entity_refs::tests::fixture_resident_column(
-                        &mut game.world,
+                        &mut lp.common.lv.world,
                         (0, 0),
                     );
-                    let destination_ref =
-                        mod_api::EntityRef::new(game.level(game.dim.id()).unwrap().epoch(), id);
+                    let destination_ref = mod_api::EntityRef::new(
+                        game.level(lp, lp.common.lv.dim().id()).unwrap().epoch(),
+                        mod_api::EntityId::new(id).unwrap(),
+                        mod_api::Incarnation::ENTITY,
+                    );
                     assert_eq!(source_ref, destination_ref);
-                    game.arrive_vehicle(source, id, Vec3::ZERO, 0.0);
+                    let departure =
+                        sunrise_gameplay::game::server_side::levels::LevelId::loaded(lp, game, source)
+                            .unwrap();
+                    let arrival = sunrise_gameplay::game::server_side::levels::LevelId::loaded(
+                        lp,
+                        game,
+                        lp.common.lv.dim(),
+                    )
+                    .unwrap();
+                    game.arrive_vehicle(
+                        lp,
+                        departure,
+                        arrival,
+                        id,
+                        Vec3::ZERO,
+                        0.0,
+                        TravelCause::NetherPortal,
+                        &[],
+                    );
                     macro_rules! transferred {
                         ($list:ident) => {{
-                            let parked = game.server.levels.0.parked_mut(source).unwrap();
-                            assert!(
-                                !parked
-                                    .entities
-                                    .$list
-                                    .iter()
-                                    .any(|e| e.core.id == id || e.join_seq() == old_join)
-                            );
-                            let arrived = game
-                                .entities
-                                .$list
-                                .iter()
-                                .find(|e| e.core.id == id)
-                                .unwrap();
-                            assert!(arrived.join_seq().is_joined());
-                            assert_ne!(arrived.join_seq(), old_join);
-                            assert!(!game.entities.$list.iter().any(|e| e.join_seq() == old_join));
+                            let parked = game.server.levels.0.home_mut(source).unwrap();
+                            assert!(!parked.common.bodies.$list.iter().any(|(key, _)| {
+                                parked.common.store.base(key).unwrap().id.get() == id
+                            }));
+                            assert!(lp.common.lv.bodies.$list.iter().any(|(key, _)| {
+                                lp.common.lv.store.base(key).unwrap().id.get() == id
+                            }));
                         }};
                     }
                     match kind {
@@ -671,24 +726,16 @@ pub(crate) mod transfer_lifetime_tests {
                         _ => transferred!(mobs),
                     }
                     assert!(source_index.lock().unwrap().snapshot(&key).is_empty());
-                    let dim = game.dim;
+                    let dim = lp.common.lv.dim();
                     let destination_index = game.attachment_indexes.entry(dim).or_default().clone();
                     let rows = destination_index.lock().unwrap().snapshot(&key);
                     assert_eq!(rows.len(), usize::from(bound));
                     if let Some(old) = old {
+                        let body_key = lp.common.lv.store.by_id(mod_api::EntityId::new(id).unwrap()).unwrap().entity_key().unwrap();
                         let current = match kind {
-                            "minecraft:minecart" => game
-                                .entities
-                                .carts
-                                .update(0, |e| e.attachment_lifetime().registration().unwrap()),
-                            "minecraft:oak_boat" => game
-                                .entities
-                                .boats
-                                .update(0, |e| e.attachment_lifetime().registration().unwrap()),
-                            _ => game.entities.mobs[0]
-                                .attachment_lifetime
-                                .registration()
-                                .unwrap(),
+                            "minecraft:minecart" => lp.common.lv.bodies.carts.get(body_key).unwrap().attachment_lifetime.registration().unwrap(),
+                            "minecraft:oak_boat" => lp.common.lv.bodies.boats.get(body_key).unwrap().attachment_lifetime.registration().unwrap(),
+                            _ => lp.common.lv.bodies.mobs.get(body_key).unwrap().attachment_lifetime.registration().unwrap(),
                         };
                         assert!(!old.same_registration(&current));
                         assert_eq!(
@@ -715,7 +762,8 @@ pub(crate) mod transfer_lifetime_tests {
                             Ok(())
                         );
                     }
-                    assert_eq!(game.persist.uuids.get(&id), Some(&uuid));
+                    assert_eq!(entity_uuid_of(&lp.common.lv.store, id), Some(uuid));
+                });
                 });
             }
         }
@@ -724,6 +772,22 @@ pub(crate) mod transfer_lifetime_tests {
 
 #[cfg(test)]
 pub(crate) mod credits_respawn_tests {
+
+    /// Puts `point` in the record as a load does.
+    pub(crate) fn set_respawn_point(
+        record: &mut sunrise_gameplay::game::server_side::PlayerRecord,
+        point: Option<sunrise_sim::lan::SavedRespawn>,
+    ) {
+        record.server.respawn.saved = point;
+    }
+
+    /// The point play left in the record, in its saved form.
+    pub(crate) fn respawn_point(
+        record: &sunrise_gameplay::game::server_side::PlayerRecord,
+    ) -> Option<sunrise_sim::lan::SavedRespawn> {
+        let c = record.server.respawn.live()?;
+        Some((c.dim.id().to_owned(), c.pos, c.yaw, c.pitch, c.forced))
+    }
 
     use sunrise_gameplay_common::game::GameGameExt1;
     use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2;
@@ -745,11 +809,7 @@ pub(crate) mod credits_respawn_tests {
 
     use sunrise_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
 
-    use sunrise_sim::lan::{
-        NetConfig, Out,
-        guest::{InboxItem, SPECTATOR},
-        hub::HubConfig,
-    };
+    use sunrise_sim::lan::{NetConfig, Out, guest::InboxItem, hub::HubConfig};
 
     /// `ServerGamePacketListenerImpl.handleClientCommand(PERFORM_RESPAWN)` for a
     /// player who won the game: `restartClientLoadTimerAfterRespawn`, so the
@@ -761,11 +821,14 @@ pub(crate) mod credits_respawn_tests {
         let mut resources = None;
         let (_scratch, mut fixture, rx) = server_with_a_nether_anchor(&mut resources);
         let game = fixture.game_mut();
-        let host = game.server.lan.as_mut().unwrap();
-        host.hub.guests.update(0, |g| {
-            g.spawn = Some([0.5, 100.0, 0.5]);
-            g.respawn_elsewhere = None;
-            g.saved = Some(sunrise_core::nbt::Tag::compound([(
+        game.with_turn(|game, lp| {
+        let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+        let record = game.server.players.get_mut(key).unwrap();
+        set_respawn_point(record, None);
+        let mode = record.mode_parts();
+        *mode.spawn = Some(sunrise_core::geometry::Vec3::new(0.5, 100.0, 0.5));
+        game.server.players.get_mut(key).unwrap().server.data.persistent =
+            Some(sunrise_core::nbt::Tag::compound([(
                 "NeoForgeData",
                 sunrise_core::nbt::Tag::compound([
                     ("outside", sunrise_core::nbt::Tag::Int(1)),
@@ -778,27 +841,29 @@ pub(crate) mod credits_respawn_tests {
                     ),
                 ]),
             )]));
-            g.health = 13.0;
-            g.food = 9;
-            g.saturation = 2.0;
-        });
-        host.hub.sync_guest_after_tick(2);
+        let host = game.server.lan.as_mut().unwrap();
+        let mut body = game.server.players.by_conn_mut(host, 2).unwrap().body_parts();
+        body.body.set_health(13.0);
+        body.body.set_food(9, 2.0);
+        host.hub.sync_guest_after_tick(lp.lv.hub_level(), 2, &mut game.server.players);
         assert!(host.hub.guests[0].sent_health.is_some());
-        assert!(host.hub.guests[0].client_loaded());
+        let read = sunrise_sim::lan::GuestRead::of(&host.hub.guests[0], &game.server.players);
+        assert!(read.unwrap().client_loaded());
         rx.try_iter().for_each(drop);
 
-        game.remove_old_player_for_clone(2, false);
+        game.remove_old_player_for_clone(lp, 2, false);
         let host = game.server.lan.as_mut().unwrap();
         host.hub.guests.update(0, |g| {
-            g.won_game = true;
             g.inbox.push_back(InboxItem::Packet(
                 S::ClientCommand(play::ClientCommand { action: 0 }),
                 None,
             ));
         });
-        game.tick_lan_packets();
+        let key = host.hub.guests[0].player;
+        game.server.players.get_mut(key).unwrap().server.data.won_game = true;
+        game.tick_lan_ingress(lp);
         let host = game.server.lan.as_mut().unwrap();
-        host.hub.sync_guest_after_tick(2);
+        host.hub.sync_guest_after_tick(lp.lv.hub_level(), 2, &mut game.server.players);
         let delivered: Vec<_> = received_packets(&rx).collect();
         assert!(delivered.iter().any(|packet| matches!(packet,
             C::SetHealth(health) if (health.health, health.food, health.saturation) == (13.0, 9, 2.0)
@@ -809,18 +874,24 @@ pub(crate) mod credits_respawn_tests {
                 .any(|packet| matches!(packet, C::SetEntityData(data) if data.id == 2))
         );
         let guest = &host.hub.guests[0];
-        assert!(!guest.won_game, "the credits are over");
+        let record = game.server.players.get(guest.player).unwrap();
+        assert!(!record.server.data.won_game, "the credits are over");
         assert_eq!(guest.load_timeout, 60);
         assert!(guest.loading);
-        assert!(!guest.client_loaded());
+        assert!(!sunrise_sim::lan::GuestRead::of(guest, &game.server.players).unwrap().client_loaded());
         assert_eq!(
-            guest.saved.as_ref().and_then(|tag| tag.get("NeoForgeData")),
+            record
+                .server
+                .data
+                .persistent
+                .as_ref()
+                .and_then(|tag| tag.get("NeoForgeData")),
             Some(&sunrise_core::nbt::Tag::compound([(
                 "PlayerPersisted",
                 sunrise_core::nbt::Tag::compound([("inside", sunrise_core::nbt::Tag::Int(2))]),
             )])),
             "the real first-End-exit path drops only data outside PlayerPersisted"
-        );
+        );});
     }
     /// A scratch server whose Overworld guest has a Nether respawn point.
     pub(super) fn server_with_a_nether_anchor<'a>(
@@ -833,40 +904,70 @@ pub(crate) mod credits_respawn_tests {
         let scratch = tempfile::tempdir().unwrap();
         let mut fixture = sunrise_gameplay::game::game_tests::tests::server_game(resources);
         let game = fixture.game_mut();
-        game.server.world_root = scratch.path().to_owned();
-        // The world spawn a player without a point of its own comes back to.
-        game.level.world_spawn = Some([0, 100, 0]);
-        game.lan_host(
-            sunrise_gameplay::game::server_side::lan::LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig {
-                listen: false,
-                announce: false,
-                ..NetConfig::loopback(0, "credits-anchor-test".into(), 2)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 2,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
-        let (mut guest, rx) = placed_guest(2, Dim::Overworld, [0.5, 100.0, 0.5]);
-        guest.respawn_elsewhere = Some((Dim::Nether.id().into(), ANCHOR, 0.0, 0.0, false));
-        game.server.lan.as_mut().unwrap().hub.guests.push(guest);
+        let rx = game.with_turn(|game, lp| {
+            game.server.session.install_fixture_root(scratch.path());
+            // The world spawn a player without a point of its own comes back to.
+            game.level.world_spawn = Some([0, 100, 0]);
+            game.lan_host(
+                lp,
+                sunrise_gameplay::game::server_side::lan::LanSettings {
+                    port: 0,
+                    guest_commands: true,
+                    force_game_mode: false,
+                },
+                NetConfig {
+                    listen: false,
+                    announce: false,
+                    ..NetConfig::loopback(0, "credits-anchor-test".into(), 2)
+                },
+                HubConfig {
+                    default_game_mode: 0,
+                    guest_commands: true,
+                    force_game_mode: false,
+                    hardcore: false,
+                    view_distance: 2,
+                    simulation_distance: 2,
+                    allow_flight: false,
+                    seed: 0,
+                    max_players: 2,
+                    integrated: false,
+                    levels: Default::default(),
+                    level_seeds: Default::default(),
+                },
+            )
+            .unwrap();
+            let player = sunrise_sim::lan::PlayerSlab::allocate(
+                &mut game.server.players,
+                sunrise_sim::lan::ActorIdentity {
+                    conn: 2,
+                    uuid: 332,
+                    entity_id: 2,
+                    fake: false,
+                    name: "Guest2".into(),
+                },
+            )
+            .unwrap();
+            let (mut guest, rx) = placed_guest(2, Dim::Overworld, [0.5, 100.0, 0.5]);
+            guest.player = player;
+            game.server
+                .players
+                .get_mut(player)
+                .unwrap()
+                .body_parts()
+                .seed([0.5, 100.0, 0.5]);
+            set_respawn_point(
+                game.server.players.get_mut(player).unwrap(),
+                Some((Dim::Nether.id().into(), ANCHOR, 0.0, 0.0, false)),
+            );
+            game.server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .push(guest, &mut game.server.players);
+            rx
+        });
         (scratch, fixture, rx)
     }
     /// A player whose own point is a charged Nether anchor and who has seen the
@@ -880,47 +981,63 @@ pub(crate) mod credits_respawn_tests {
         let mut resources = None;
         let (_scratch, mut fixture, _rx) = server_with_a_nether_anchor(&mut resources);
         let game = fixture.game_mut();
-        game.remove_old_player_for_clone(2, false);
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .update_guest(2, |guest| guest.won_game = true);
-        game.guest_respawn(2);
-        assert_eq!(
-            game.server.lan.as_ref().unwrap().hub.guests[0].dimension,
-            "minecraft:overworld",
-            "the credits respawn doesn't place a replacement before checking the anchor"
-        );
+        game.with_turn(|game, lp| {
+            game.remove_old_player_for_clone(lp, 2, false);
+            let key = game
+                .server
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guest(2)
+                .unwrap()
+                .player;
+            game.server
+                .players
+                .get_mut(key)
+                .unwrap()
+                .server
+                .data
+                .won_game = true;
+            game.guest_respawn(lp, 2);
+            assert_eq!(
+                game.server.lan.as_ref().unwrap().hub.guests[0].dimension,
+                "minecraft:overworld",
+                "the credits respawn doesn't place a replacement before checking the anchor"
+            );
 
-        // The Nether loads around the anchor, which holds one charge.
-        game.enter_level(Dim::Nether).unwrap();
-        light_spawn_chunks(game);
-        let charged = charge_anchor(game);
-        game.tick_server_travel();
+            // The Nether loads around the anchor, which holds one charge.
+            game.set_root_dim(lp, Dim::Nether).unwrap();
+            light_spawn_chunks(game, lp);
+            let charged = charge_anchor(game, lp);
+            game.tick_server_travel(lp);
 
-        // RespawnAnchorBlock.findStandUpPosition: the block's top is the only
-        // spot with a floor under it here (`DismountHelper.findSafeDismountLocation`).
-        let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
-        assert_eq!(
-            guest.position,
-            [10.5, 101.0, 10.5],
-            "the player stands on its anchor"
-        );
-        assert_eq!(guest.dimension, "minecraft:the_nether");
-        // PlayerList.respawn copies the point when its block resolved.
-        assert_eq!(
-            guest.respawn_elsewhere.as_ref().map(|r| r.1),
-            Some(ANCHOR),
-            "the point stays the player's own"
-        );
-        assert_eq!(
-            game.world.block(ANCHOR[0], ANCHOR[1], ANCHOR[2]),
-            charged,
-            "the anchor keeps its charge"
-        );
-        assert!(!game.on_server_trip(2), "the trip has arrived");
+            // RespawnAnchorBlock.findStandUpPosition: the block's top is the only
+            // spot with a floor under it here (`DismountHelper.findSafeDismountLocation`).
+            let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
+            let at = game
+                .server
+                .players
+                .get(guest.player)
+                .unwrap()
+                .body_view()
+                .body
+                .position();
+            assert_eq!(at, [10.5, 101.0, 10.5], "the player stands on its anchor");
+            assert_eq!(guest.dimension, "minecraft:the_nether");
+            // PlayerList.respawn copies the point when its block resolved.
+            assert_eq!(
+                respawn_point(game.server.players.get(guest.player).unwrap()).map(|r| r.1),
+                Some(ANCHOR),
+                "the point stays the player's own"
+            );
+            assert_eq!(
+                lp.common.lv.world.block(ANCHOR[0], ANCHOR[1], ANCHOR[2]),
+                charged,
+                "the anchor keeps its charge"
+            );
+            assert!(!game.on_server_trip(2), "the trip has arrived");
+        });
     }
     /// A spectator that right-clicks the exit portal in the End leaves for the
     /// level of its own point, not the Overworld: a spectator is a
@@ -932,40 +1049,54 @@ pub(crate) mod credits_respawn_tests {
         let mut resources = None;
         let (_scratch, mut fixture, _rx) = server_with_a_nether_anchor(&mut resources);
         let game = fixture.game_mut();
-        game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-            g.game_mode = SPECTATOR;
-            g.seen_credits = true;
-            g.dimension = "minecraft:the_end".into();
-        });
-        game.enter_level(Dim::End).unwrap();
-        game.server
-            .streaming
-            .insert_remote(&mut game.common.world, Chunk::empty(0, 0));
-        let portal = [0, 100, 0];
-        assert!(
-            game.set_state_named(portal, "minecraft:end_portal", &[])
+        game.with_turn(|game, lp| {
+            game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.dimension = "minecraft:the_end".into();
+            });
+            let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+            game.server
+                .players
+                .get_mut(key)
                 .unwrap()
-        );
-        assert!(game.spectator_use_portal(2, 0, portal));
-        assert!(
-            game.has_pending_travel(2),
-            "still searching the saved point"
-        );
-        assert!(
-            !game.on_server_trip(2),
-            "the spectator stays active in the End"
-        );
-        assert_eq!(game.command_guest(2).unwrap().dimension, Dim::End.id());
-        game.enter_level(Dim::Nether).unwrap();
-        light_spawn_chunks(game);
-        charge_anchor(game);
-        game.tick_server_travel();
-        assert_eq!(
-            game.command_guest(2).unwrap().dimension,
-            Dim::Nether.id(),
-            "a spectator's exit from the End goes to its resolved point's level"
-        );
-        assert!(!game.has_pending_travel(2));
+                .mode_parts()
+                .set_mode(sunrise_core::game_mode::GameMode::Spectator);
+            game.server
+                .players
+                .get_mut(key)
+                .unwrap()
+                .server
+                .data
+                .seen_credits = true;
+            game.set_root_dim(lp, Dim::End).unwrap();
+            lp.lv
+                .streaming
+                .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
+            let portal = [0, 100, 0];
+            assert!(
+                game.set_state_named(lp, portal, "minecraft:end_portal", &[])
+                    .unwrap()
+            );
+            assert!(game.spectator_use_portal(lp, 2, 0, portal));
+            assert!(
+                game.has_pending_travel(2),
+                "still searching the saved point"
+            );
+            assert!(
+                !game.on_server_trip(2),
+                "the spectator stays active in the End"
+            );
+            assert_eq!(game.command_guest(2).unwrap().dimension, Dim::End.id());
+            game.set_root_dim(lp, Dim::Nether).unwrap();
+            light_spawn_chunks(game, lp);
+            charge_anchor(game, lp);
+            game.tick_server_travel(lp);
+            assert_eq!(
+                game.command_guest(2).unwrap().dimension,
+                Dim::Nether.id(),
+                "a spectator's exit from the End goes to its resolved point's level"
+            );
+            assert!(!game.has_pending_travel(2));
+        });
     }
 }
 

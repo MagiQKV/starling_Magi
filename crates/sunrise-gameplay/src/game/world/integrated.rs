@@ -18,6 +18,8 @@ use super::{
 };
 #[cfg(any())]
 use crate::game::client_side::integrated_client::Integrated;
+use crate::game::server_side::entity_io::continue_past_refusals;
+use crate::game::server_side::levels::LevelId;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::mpsc::channel;
 #[cfg(test)]
@@ -37,7 +39,7 @@ use sunrise_gameplay_common::game::integrated_link::stack_for;
 use sunrise_gameplay_common::game::{
     integrated_link::{
         ComponentHarness, Flags, Launch, PLAYER_CHUNKS, ProfileResolverFactory, Ready,
-        ServerOptions, server_thread_stack,
+        RetainedShutdownReply, ServerOptions, park_retained_integrated_server, server_thread_stack,
     },
     lan_common::{
         LanSettings,
@@ -48,6 +50,7 @@ use sunrise_level::level_loading::{STATUS_RADIUS, Stage};
 use sunrise_level::sim_settings::SimSettings;
 use sunrise_level::spans::startup;
 use sunrise_protocol::text::translatable;
+use sunrise_sim::lan::PlayerKey;
 use sunrise_sim::{
     chunk_io::Reports,
     lan::{Lan, MAX_PLAYERS, NetConfig, hub::HubConfig},
@@ -62,9 +65,12 @@ pub use super::owner_link_server::{ClientHandoff, test_owner_request};
 #[cfg(feature = "test-support")]
 pub fn run_test_owner_tasks(
     game: &mut crate::game::ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
     handoff: &mut ClientHandoff<'_>,
 ) {
-    game.drain_owner_tasks(|game, request| game.dispatch_owner_request(request, handoff));
+    game.drain_owner_tasks(lp, |game, lp, request| {
+        game.dispatch_owner_request(lp, request, handoff)
+    });
 }
 
 /// The server thread's side of the window's handle (`Game::serving`).
@@ -144,7 +150,10 @@ impl crate::game::ServerGame<'_> {
     /// loading screen: the focus moves to the spawn chunk when the stage
     /// starts, the 7x7 chunks around it count as they are ready, and the
     /// status map around the focus follows (`ChunkLoadStatusView.get`).
-    pub(in crate::game::server_side) fn publish_load_view(&mut self) {
+    pub(in crate::game::server_side) fn publish_load_view(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         let Some(serving) = self.server.serving.as_mut() else {
             return;
         };
@@ -155,7 +164,7 @@ impl crate::game::ServerGame<'_> {
         let focus = match serving.load.focus {
             Some(focus) => focus,
             None => {
-                let Some(spawn) = self.common.spawn else {
+                let Some(spawn) = lp.common.pl.spawn else {
                     return;
                 };
                 let focus = ((spawn.x.floor() as i32) >> 4, (spawn.z.floor() as i32) >> 4);
@@ -166,7 +175,7 @@ impl crate::game::ServerGame<'_> {
         };
         let ready = (-3..=3)
             .flat_map(|dz| (-3..=3).map(move |dx| (focus.0 + dx, focus.1 + dz)))
-            .filter(|&(x, z)| self.server.streaming.is_lit(x, z))
+            .filter(|&(x, z)| lp.lv.streaming.is_lit(x, z))
             .count();
         view.update(Stage::LoadPlayerChunks, ready, PLAYER_CHUNKS);
         let diameter = STATUS_RADIUS * 2 + 1;
@@ -174,8 +183,8 @@ impl crate::game::ServerGame<'_> {
             (0..diameter)
                 .flat_map(|x| (0..diameter).map(move |z| (x, z)))
                 .map(|(x, z)| {
-                    self.server.streaming.latest_status(
-                        &self.common.world,
+                    lp.lv.streaming.latest_status(
+                        &lp.common.lv.world,
                         focus.0 + x - STATUS_RADIUS,
                         focus.1 + z - STATUS_RADIUS,
                     )
@@ -210,7 +219,16 @@ impl crate::game::ServerGame<'_> {
         let result = self.run_server_lifecycle(false, |game| {
             game.run_integrated_inner(launch, flags, tasks, ready, opening)
         });
-        self.finish_server_capture();
+        if self.server.profile.server.is_some()
+            && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.with_turn(|g, lp| g.finish_server_capture(lp));
+            }))
+        {
+            log::error!(
+                "Sunrise: the server capture could not be closed after shutdown: {}",
+                super::dedicated::panic_message(payload.as_ref())
+            );
+        }
         result
     }
 
@@ -222,12 +240,15 @@ impl crate::game::ServerGame<'_> {
         ready: &Sender<Ready>,
         opening: Opening,
     ) -> Result<super::server_lifecycle::ServerRunOutcome> {
-        let world_name = self.integrated_open(&launch, &flags, tasks, opening)?;
+        let world_name =
+            self.with_turn(|g, lp| g.integrated_open(lp, &launch, &flags, tasks, opening))?;
         // IntegratedServer.initServer ends with `ServerStartingEvent`, right before
         // `MinecraftServer.runServer` fires `ServerStartedEvent`.
-        self.native_server_starting(false);
-        // The server thread's `server_started` site, before the tick loop.
-        self.native_lifecycle_world_ready();
+        self.with_turn(|g, lp| {
+            g.native_server_starting(lp, false);
+            // The server thread's `server_started` site, before the tick loop.
+            g.native_lifecycle_world_ready(lp);
+        });
         // `Minecraft.doWorldLoad` waits for the server before `startMemoryChannel` and
         // `connectToLocalServer`: the memory connection (and its login timeout) starts only
         // now, so a slow `server_starting` listener cannot run the owner's login out. A failed
@@ -254,7 +275,7 @@ impl crate::game::ServerGame<'_> {
         ) {
             // The script owns the clock: connection setup and terrain loading
             // cannot add wall-clock-dependent world ticks to oracle output.
-            self.run_command_harness(script.as_ref(), output.as_ref())?;
+            self.with_turn(|g, lp| g.run_command_harness(lp, script.as_ref(), output.as_ref()))?;
             return Ok(super::server_lifecycle::ServerRunOutcome::Orderly);
         }
         let slow_ms = self
@@ -280,38 +301,43 @@ impl crate::game::ServerGame<'_> {
         let mut smoothed_tick_ms = 0.0f32;
         let mut failure = None;
         while !flags.stop.load(Ordering::Relaxed) {
-            self.run_tasks();
+            self.with_turn(|g, lp| g.run_tasks(lp));
             if self.server.hold_server {
                 // Keep servicing control requests so the fixture can release the barrier.
                 // Unlike /tick freeze, no player's queued packets are applied here.
-                self.wait_for_next_server_tick(&mut next, true);
+                self.with_turn(|g, lp| g.wait_for_next_server_tick(lp, &mut next, true));
                 continue;
             }
             self.server.server_tick_deadline = Some(next + self.common.clock.tick_duration());
             let paused = flags.paused.load(Ordering::Relaxed);
             let ticked =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-                    #[cfg(any(test, feature = "test-support"))]
-                    if flags.fail_tick.swap(false, Ordering::Relaxed) {
-                        self.common.level.name = "saved after integrated tick panic".into();
-                        self.common.experience.total = 37;
-                        panic!("integrated tick fixture");
-                    }
-                    if paused && !was_paused {
-                        // IntegratedServer.tickServer: the tick the game pauses saves
-                        // everything (saveEverything, without flushing), as an
-                        // autosave does.
-                        log::info!("Saving and pausing game...");
-                        self.save_game_with(false)?;
-                    }
-                    was_paused = paused;
-                    if paused {
-                        // Only the connections run.
-                        self.tick_server_measured(true)?;
-                    } else {
-                        self.tick_integrated_unpaused(flags, &mut smoothed_tick_ms)?;
-                    }
-                    Ok(())
+                    self.with_turn(|g, lp| {
+                        #[cfg(any(test, feature = "test-support"))]
+                        if flags.fail_tick.swap(false, Ordering::Relaxed) {
+                            g.common.level.name = "saved after integrated tick panic".into();
+                            lp.common.pl.experience.total = 37;
+                            panic!("integrated tick fixture");
+                        }
+                        if paused && !was_paused {
+                            // IntegratedServer.tickServer: the tick the game pauses saves
+                            // everything (saveEverything, without flushing), as an
+                            // autosave does.
+                            log::info!("Saving and pausing game...");
+                            continue_past_refusals(
+                                g.save_game_with(lp, false),
+                                format_args!("the pause save"),
+                            )?;
+                        }
+                        was_paused = paused;
+                        if paused {
+                            // Only the connections run.
+                            g.tick_server_measured(lp, true)?;
+                        } else {
+                            g.tick_integrated_unpaused(lp, flags, &mut smoothed_tick_ms)?;
+                        }
+                        Ok(())
+                    })
                 }));
             match ticked {
                 Ok(Ok(())) => {}
@@ -324,14 +350,18 @@ impl crate::game::ServerGame<'_> {
                     break;
                 }
             }
-            self.apply_publish();
-            self.publish_load_view();
-            self.wait_for_next_server_tick(&mut next, paused);
+            self.with_turn(|g, lp| {
+                g.apply_publish(lp);
+                g.publish_load_view(lp);
+                g.wait_for_next_server_tick(lp, &mut next, paused);
+            });
         }
         if let Some(failure) = failure {
-            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.finish_server_capture();
-            }));
+            let finished = self.with_turn(|g, lp| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    g.finish_server_capture(lp);
+                }))
+            });
             if let Err(payload) = finished {
                 log::error!(
                     "Sunrise: the server capture could not be closed after the crash: {}",
@@ -348,12 +378,13 @@ impl crate::game::ServerGame<'_> {
 
     pub fn tick_integrated_unpaused(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         flags: &Flags,
         smoothed_tick_ms: &mut f32,
     ) -> Result<()> {
         let cpu = sunrise_level::spans::thread_cpu();
         let started = Instant::now();
-        self.tick_server_measured(false)?;
+        self.tick_server_measured(lp, false)?;
         // MinecraftServer.tickServer's tick times, for /tick query.
         self.common.clock.record(started.elapsed());
         // Parallel Tick's Auto decides here, between ticks, how the next one runs.
@@ -367,9 +398,10 @@ impl crate::game::ServerGame<'_> {
         flags
             .smoothed_tick_ms
             .store(smoothed_tick_ms.to_bits(), Ordering::Relaxed);
-        if let (Some(terrain), Ok(mut terrains)) = (self.common.end.locator(), flags.terrain.lock())
+        if let (Some(terrain), Ok(mut terrains)) =
+            (lp.common.lv.end.locator(), flags.terrain.lock())
         {
-            terrains.insert(self.common.dim.id(), terrain);
+            terrains.insert(lp.common.lv.dim().id(), terrain);
         }
         self.follow_distances(flags);
         Ok(())
@@ -377,7 +409,11 @@ impl crate::game::ServerGame<'_> {
 
     /// After the level of `dim` ticked: the window's debug entries' server
     /// lines, when they want them from this level.
-    pub(in crate::game::server_side) fn publish_server_debug(&self, dim: Dim) {
+    pub(in crate::game::server_side) fn publish_server_debug(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        dim: Dim,
+    ) {
         let Some(serving) = &self.server.serving else {
             return;
         };
@@ -385,7 +421,7 @@ impl crate::game::ServerGame<'_> {
         if let Some((at, feet)) = want
             && at == dim
         {
-            let lines = self.server_debug_lines(feet);
+            let lines = self.server_debug_lines(lp, feet);
             if let Ok(mut debug) = serving.flags.debug.lock() {
                 *debug = (debug.0.wrapping_add(1), lines);
             }
@@ -397,6 +433,7 @@ impl crate::game::ServerGame<'_> {
     /// one open failure (`WorldOpenFailed`, the engine's own error text).
     pub(in crate::game::server_side) fn integrated_open(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         launch: &Launch,
         flags: &Arc<Flags>,
         tasks: Receiver<OwnerRequest>,
@@ -409,16 +446,16 @@ impl crate::game::ServerGame<'_> {
                 log::warn!("{warning}");
             }
             self.server.user_cache = Some(cache);
-            self.native_configs_server_start(&dir.join("saves").join(&launch.folder), false);
+            self.native_configs_server_start(lp, &dir.join("saves").join(&launch.folder), false);
         }
         let prepared = self.prepare_early_game_rules(opening.world?)?;
-        self.native_server_about_to_start(false);
-        self.native_lifecycle_open_started();
+        self.native_server_about_to_start(lp, false);
+        self.native_lifecycle_open_started(lp);
         // `load_world`, with the world `serve` started preparing.
         startup::time("server.wait_rest", || self.common.join_world_rest())?;
         sunrise_level::spans::startup::arm("world.opening");
         let open_step = startup::step("server.open_world");
-        self.finish_open_world(prepared)?;
+        self.finish_open_world(lp, prepared)?;
         drop(open_step);
         if let Some(sync) = opening.sync {
             startup::time("server.sync_adopt", || sync.adopt(&self.pack_files()));
@@ -426,7 +463,7 @@ impl crate::game::ServerGame<'_> {
         let saved = Box::new(self.common.level.clone());
         // IntegratedServer runs the server mods; the window the client mods.
         startup::time("server.start_mods", || self.start_mods());
-        self.refresh_loop_context()?;
+        self.refresh_loop_context(lp)?;
         // Math.max(2, options.renderDistance): past vanilla's 32 when the
         // window's render distance is (Sunrise's options go to 64).
         let view_distance = self.server.settings.render_distance.max(2);
@@ -448,7 +485,6 @@ impl crate::game::ServerGame<'_> {
             hardcore: self.common.level.hardcore,
             view_distance,
             simulation_distance: self.server.settings.simulation_distance.max(2),
-            dimension: self.common.dim.id().to_owned(),
             levels: self.server.level_shapes.clone(),
             level_seeds: self.server.levels.0.runtime.seeds(),
             seed: self.common.level.seed,
@@ -466,7 +502,7 @@ impl crate::game::ServerGame<'_> {
                 launch.online_auth,
                 launch.session_verifier.clone(),
             ),
-            gate: Some(Arc::new(move |address, uuid, _| {
+            gate: Some(Arc::new(move |_, address, uuid, _| {
                 refused(
                     uuid == owner,
                     published.published.load(Ordering::Relaxed) != 0,
@@ -495,10 +531,12 @@ impl crate::game::ServerGame<'_> {
             guest_commands: false,
             force_game_mode: false,
         };
-        startup::time("server.lan_host", || self.lan_host(settings, net, config))?;
+        startup::time("server.lan_host", || {
+            self.lan_host(lp, settings, net, config)
+        })?;
         self.server.settings.render_distance =
             sunrise_sim::lan::hub::effective_view_distance(view_distance);
-        self.server.streaming.radius = self.server.settings.render_distance;
+        lp.lv.streaming.radius = self.server.settings.render_distance;
         let commands = self.common.allow_commands();
         {
             let host = self
@@ -527,27 +565,51 @@ impl crate::game::ServerGame<'_> {
         // player's chunks come after.
         let view = &flags.load;
         view.start(Stage::LoadInitialChunks, 0);
-        startup::time("server.prepare_levels", || self.prepare_levels())?;
+        startup::time("server.prepare_levels", || self.prepare_levels(lp))?;
         view.finish(Stage::LoadInitialChunks);
-        startup::time("server.settle_spawn", || self.settle_player_spawn())?;
+        startup::time("server.settle_spawn", || self.settle_player_spawn(lp))?;
         startup::time("server.initial_save", || {
             if mod_api::__private::enabled_listened(mod_api::HookId::WorldSaveStart) {
-                self.begin_world_save(true)?;
+                self.begin_world_save(lp, true)?;
             }
-            self.save_world_after_players(false)
+            self.save_world_after_players(lp, false)
         })?;
         Ok(self.common.level.name.clone())
     }
 
     /// `MinecraftServer.stopServer`: the players are saved and sent away,
     /// then the world is saved.
-    pub(in crate::game::server_side) fn stop_integrated(&mut self, crashed: bool) -> Result<()> {
+    pub(in crate::game::server_side) fn stop_integrated(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        crashed: bool,
+    ) -> Result<()> {
         // Abort background terrain generation/decoration on shutdown, matching vanilla behavior.
-        self.server.streaming.abort_generation();
-        self.server.levels.0.abort_parked_generation();
+        lp.lv.streaming.abort_generation();
+        self.server.levels.0.abort_home_generation();
         // The close request: lifecycle observation stops.
         self.common.native_lifecycle.begin_close();
-        self.finish_server_save(false, crashed)
+        self.finish_server_save(lp, false, crashed)
+    }
+}
+
+/// Why there is no owner to act for; no caller runs in another level instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game::server_side) enum OwnerRefusal {
+    NoServer,
+    NoHost,
+    NotPresent,
+    LevelNotLoaded,
+}
+
+impl std::fmt::Display for OwnerRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoServer => "no integrated server owner",
+            Self::NoHost => "no active integrated server host",
+            Self::NotPresent => "owner player is not present in the world",
+            Self::LevelNotLoaded => "the owner's level is not loaded",
+        })
     }
 }
 
@@ -572,51 +634,67 @@ impl crate::game::ServerGame<'_> {
     /// (`recording_command_outcome`; None when nothing ran).
     pub(in crate::game::server_side) fn owner_console_command(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         command: &str,
     ) -> (Vec<String>, Option<(bool, i32)>) {
-        let Some(owner) = self.server.serving.as_ref().map(|s| s.owner) else {
-            return (Vec::new(), None);
+        let (_, conn, level) = match self.owner_pair(lp) {
+            Ok(pair) => pair,
+            Err(refusal) => return (vec![refusal.to_string()], None),
         };
-        let Some(host) = self.server.lan.as_ref() else {
-            return (Vec::new(), None);
+        let Some(admitted) = self.admit_guest(lp, conn) else {
+            return (vec![OwnerRefusal::NotPresent.to_string()], None);
         };
         let mut out = Vec::new();
         let mut outcome = None;
-        if let Some(g) = host.hub.guests.iter().find(|g| g.uuid == owner && g.placed) {
-            let conn = g.conn;
-            // Commands.performCommand runs in the player's level.
-            let (back, theirs) = (self.common.dim, super::Dim::from_id(&g.dimension));
-            let entered = theirs == back || self.enter_level(theirs).is_ok();
-            if entered
-                && let Some((lines, ran)) = self.with_guest_swap(conn, back, |game| {
-                    let command = command.strip_prefix('/').unwrap_or(command).to_owned();
-                    game.recording_command_outcome(|game| {
-                        game.as_console(|g| {
-                            g.server.chat_capture = Some(Vec::new());
-                            // A command a native mod registered goes to the mods
-                            // first, as the owner's own chat does (the console is
-                            // level 4, so every registered usage is allowed).
-                            if g.perform_native_command(conn, 4, command.trim(), false)
-                                .is_none()
-                            {
-                                g.run_command(&command);
-                            }
-                            g.server.chat_capture.take().unwrap_or_default()
-                        })
-                    })
+        // Commands.performCommand runs in the player's level; the admitted scope enters it with the outer actor's frame.
+        let back = lp.common.lv.dim();
+        let swapped = self.with_admitted_swap(lp, admitted, back, |game, lp| {
+            let command = command.strip_prefix('/').unwrap_or(command).to_owned();
+            game.recording_command_outcome(lp, |game, lp| {
+                game.as_console(lp, |g, lp| {
+                    g.server.chat_capture = Some(Vec::new());
+                    // A command a native mod registered goes to the mods
+                    // first, as the owner's own chat does (the console is
+                    // level 4, so every registered usage is allowed).
+                    if g.perform_native_command(lp, conn, 4, command.trim(), false)
+                        .is_none()
+                    {
+                        g.run_command(lp, &command);
+                    }
+                    g.server.chat_capture.take().unwrap_or_default()
                 })
-            {
-                outcome = ran;
-                if let Some(host) = self.server.lan.as_mut() {
-                    host.hub.sync_all_effects();
+            })
+        });
+        let ran = match swapped {
+            Ok((ran, None)) => Some(ran),
+            Ok((_, Some(payload))) => std::panic::resume_unwind(payload),
+            Err(refused) => {
+                log::warn!("could not run the owner's console command: {refused:?}");
+                out.push(OwnerRefusal::NotPresent.to_string());
+                None
+            }
+        };
+        if let Some((lines, ran)) = ran {
+            outcome = ran;
+            // The feedback runs in the owner's level, as the command did.
+            let sent = self.run_in_level(lp, level, |game, lp| {
+                let mut feedback = Vec::new();
+                if let Some(host) = game.server.lan.as_mut() {
+                    host.hub.sync_all_effects(
+                        &crate::game::server_side::players::ServerPlayersRef::new(
+                            &game.server.players,
+                            &lp.common.pl,
+                            &lp.pl,
+                        ),
+                    );
                 }
                 // A teleport into another level happens before its feedback is
                 // sent, and what the command earned is announced before it too.
-                self.run_level_teleports();
-                self.announce_guest_advancements();
+                game.run_level_teleports(lp);
+                game.announce_guest_advancements();
                 for line in lines {
-                    out.push(line.plain());
-                    if let Some(host) = self.server.lan.as_ref() {
+                    feedback.push(line.plain());
+                    if let Some(host) = game.server.lan.as_ref() {
                         host.hub.send_to(
                             conn,
                             &sunrise_protocol::packets::play::Clientbound::SystemChat(
@@ -630,12 +708,15 @@ impl crate::game::ServerGame<'_> {
                         );
                     }
                 }
-                self.send_admin_feedback();
-            }
-            if theirs != back
-                && let Err(e) = self.enter_level(back)
-            {
-                log::error!("could not reopen {}: {e}", back.id());
+                game.send_admin_feedback();
+                feedback
+            });
+            match sent {
+                Ok(feedback) => out.extend(feedback),
+                Err(e) => {
+                    log::error!("could not enter the owner's level: {e:?}");
+                    out.push(OwnerRefusal::LevelNotLoaded.to_string());
+                }
             }
         }
         (out, outcome)
@@ -644,74 +725,77 @@ impl crate::game::ServerGame<'_> {
     /// Run `f` inside the placed single-player owner guest's turn and dimension.
     pub(in crate::game::server_side) fn in_owner_guest_turn<T>(
         &mut self,
-        f: impl FnOnce(&mut Self) -> T,
+        lp: &mut crate::game::server_side::ServerTurn,
+        f: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn) -> T,
     ) -> std::result::Result<T, String> {
+        let (_, conn, _) = self.owner_pair(lp).map_err(|e| e.to_string())?;
+        let admitted = self
+            .admit_guest(lp, conn)
+            .ok_or_else(|| "owner player guest turn unavailable".to_owned())?;
+        let back = lp.common.lv.dim();
+        match self.with_admitted_swap(lp, admitted, back, f) {
+            Ok((out, None)) => Ok(out),
+            Ok((_, Some(payload))) => std::panic::resume_unwind(payload),
+            Err(refused) => Err(format!("owner player guest turn unavailable: {refused:?}")),
+        }
+    }
+
+    /// Run `f` in a scope of the owner's level, which is never opened; a refusal is the caller's error.
+    pub(in crate::game::server_side) fn in_owner_level<T>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        f: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn) -> T,
+    ) -> std::result::Result<T, OwnerRefusal> {
+        let (_, _, level) = self.owner_pair(lp)?;
+        self.run_in_level(lp, level, f)
+            .map_err(|_| OwnerRefusal::LevelNotLoaded)
+    }
+
+    /// The one owner lookup: its record, connection and loaded level, or why there is none.
+    pub(in crate::game::server_side) fn owner_pair(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> std::result::Result<(PlayerKey, u32, LevelId), OwnerRefusal> {
         let owner = self
             .server
             .serving
             .as_ref()
-            .ok_or_else(|| "no integrated server owner".to_owned())?
+            .ok_or(OwnerRefusal::NoServer)?
             .owner;
-        let host = self
-            .server
-            .lan
-            .as_ref()
-            .ok_or_else(|| "no active integrated server host".to_owned())?;
+        let host = self.server.lan.as_ref().ok_or(OwnerRefusal::NoHost)?;
         let guest = host
             .hub
             .guests
             .iter()
             .find(|g| g.uuid == owner && g.placed)
-            .ok_or_else(|| "owner player is not present in the world".to_owned())?;
-        let conn = guest.conn;
-        let (back, theirs) = (self.common.dim, super::Dim::from_id(&guest.dimension));
-        if theirs != back {
-            self.enter_level(theirs).map_err(|e| e.to_string())?;
-        }
-        let out = self
-            .with_guest_swap(conn, back, f)
-            .ok_or_else(|| "owner player guest turn unavailable".to_owned());
-        if theirs != back
-            && let Err(e) = self.enter_level(back)
-        {
-            log::error!("could not reopen {}: {e}", back.id());
-        }
-        out
-    }
-
-    /// Run `f` with the owner's level in place (the server holds one per
-    /// dimension), then put back the level that was.
-    pub(in crate::game::server_side) fn in_owner_level<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let owner = self.server.serving.as_ref().map(|s| s.owner);
-        let dim = self.server.lan.as_ref().and_then(|h| {
-            let g = h.hub.guests.iter().find(|g| Some(g.uuid) == owner)?;
-            Some(super::Dim::from_id(&g.dimension))
-        });
-        let back = dim.and_then(|d| self.enter_command_level(d));
-        let out = f(self);
-        if let Some(back) = back {
-            self.enter_command_level(back);
-        }
-        out
+            .ok_or(OwnerRefusal::NotPresent)?;
+        let level = Dim::try_from_id(&guest.dimension)
+            .and_then(|dim| LevelId::loaded(lp, self, dim))
+            .ok_or(OwnerRefusal::LevelNotLoaded)?;
+        Ok((guest.player, guest.conn, level))
     }
 
     /// The window's requests, between two ticks.
-    pub(in crate::game::server_side) fn run_tasks(&mut self) {
-        self.drain_owner_tasks(Self::serve_owner_request);
+    pub(in crate::game::server_side) fn run_tasks(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        self.drain_owner_tasks(lp, Self::serve_owner_request);
     }
 
     #[inline(always)]
-    fn drain_owner_tasks(&mut self, mut dispatch: impl FnMut(&mut Self, OwnerRequest)) {
+    fn drain_owner_tasks(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        mut dispatch: impl FnMut(&mut Self, &mut crate::game::server_side::ServerTurn, OwnerRequest),
+    ) {
         let requests: Vec<OwnerRequest> = match &self.server.serving {
             Some(s) => s.tasks.try_iter().collect(),
             None => return,
         };
         for request in requests {
-            dispatch(self, request);
-            self.apply_publish();
+            dispatch(self, lp, request);
+            self.apply_publish(lp);
         }
     }
     /// Whether anyone but a single-player owner can join this world: any hub of a client or
@@ -727,7 +811,11 @@ impl crate::game::ServerGame<'_> {
     /// `IntegratedServer.publishServer`: listen on `settings.port` (0 picks
     /// one) and announce the world. The socket is bound at once so a busy
     /// port fails here; the hub starts listening once it is at hand.
-    pub fn publish(&mut self, settings: LanSettings) -> std::result::Result<u16, String> {
+    pub fn publish(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        settings: LanSettings,
+    ) -> std::result::Result<u16, String> {
         if self.common.options.developer_single_player {
             return Err(sunrise_game_data::lang::get(
                 "sunrise.developer_offline.single_player",
@@ -744,12 +832,12 @@ impl crate::game::ServerGame<'_> {
         log::info!("Published LAN server on port {port}");
         s.flags.published.store(port, Ordering::Relaxed);
         s.pending = Some(Publish::Open(listener, LanSettings { port, ..settings }));
-        self.apply_publish();
+        self.apply_publish(lp);
         Ok(port)
     }
     /// `IntegratedServer.unpublishServer`: stop listening and send every
     /// player but the owner away. False when it was not published.
-    pub fn unpublish(&mut self) -> bool {
+    pub fn unpublish(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> bool {
         let Some(s) = self.server.serving.as_mut() else {
             return false;
         };
@@ -757,7 +845,7 @@ impl crate::game::ServerGame<'_> {
             return false;
         }
         s.pending = Some(Publish::Close);
-        self.apply_publish();
+        self.apply_publish(lp);
         true
     }
     /// IntegratedServer.tickServer: the server follows the window's render
@@ -783,7 +871,10 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    pub(in crate::game::server_side) fn apply_publish(&mut self) {
+    pub(in crate::game::server_side) fn apply_publish(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         if self.server.lan.is_none() {
             return;
         }
@@ -807,7 +898,7 @@ impl crate::game::ServerGame<'_> {
                 // IntegratedServer.setGuestCommandAccess, then updatePermissions.
                 host.hub.allow_commands = allow_commands;
                 host.hub.config.guest_commands = settings.guest_commands;
-                self.resend_commands_filtered();
+                self.resend_commands_filtered(lp);
             }
             Publish::Close => {
                 host.hub.lan.stop_listening();
@@ -832,12 +923,18 @@ impl crate::game::ServerGame<'_> {
         }
     }
     /// The world options screen's state, read on the server.
-    pub(in crate::game::server_side) fn server_options(&self) -> ServerOptions {
+    pub(in crate::game::server_side) fn server_options(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> ServerOptions {
         let owner = self.server.serving.as_ref().map(|s| s.owner);
         let host = self.server.lan.as_ref();
         let personal_mode = host
             .and_then(|h| h.hub.guests.iter().find(|g| Some(g.uuid) == owner))
-            .map_or(self.common.level.mode(), |g| g.game_mode);
+            .map_or(self.common.level.mode(), |g| {
+                crate::game::lan_crafting::mode_record_view(&self.server.players, lp, g.player)
+                    .game_mode()
+            });
         let published = self.published_port();
         ServerOptions {
             default_mode: self.common.level.mode(),
@@ -852,7 +949,11 @@ impl crate::game::ServerGame<'_> {
         }
     }
     /// `IntegratedServer.setPersonalGameType`: the owner's game mode.
-    pub(in crate::game) fn set_owner_mode(&mut self, mode: i32) {
+    pub(in crate::game) fn set_owner_mode(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        mode: i32,
+    ) {
         let Some(owner) = self.server.serving.as_ref().map(|s| s.owner) else {
             return;
         };
@@ -864,13 +965,26 @@ impl crate::game::ServerGame<'_> {
                 .find(|g| g.uuid == owner)
                 .map(|g| g.conn)
         {
-            host.hub
-                .set_game_mode(conn, mode, &self.common.world, Some(self.common.collision));
+            host.hub.set_game_mode(
+                conn,
+                mode,
+                &lp.common.lv.world,
+                Some(self.common.collision),
+                &mut crate::game::server_side::players::ServerPlayers::new(
+                    &mut self.server.players,
+                    &mut lp.common.pl,
+                    &mut lp.pl,
+                ),
+            );
         }
     }
     /// `IntegratedServer.setWorldAllowCommands`: the owner is an operator
     /// while the world allows commands; everyone's level is sent again.
-    pub(in crate::game) fn owner_allow_commands(&mut self, allow: bool) {
+    pub(in crate::game) fn owner_allow_commands(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        allow: bool,
+    ) {
         let Some(owner) = self.server.serving.as_ref().map(|s| s.owner) else {
             return;
         };
@@ -882,7 +996,7 @@ impl crate::game::ServerGame<'_> {
             if published {
                 host.hub.config.guest_commands = host.settings.guest_commands;
             }
-            self.resend_commands_filtered();
+            self.resend_commands_filtered(lp);
         }
     }
 }
@@ -978,9 +1092,21 @@ fn serve_inner(
             flags.upgrade.clone(),
         )
     });
+    let items = res.shared_items();
+    let tags = crate::game::server_side::world_entry_server::bind_tag_generation(
+        &items,
+        &res.core.motion.health.damage,
+        &res.behaviours().table,
+    )?;
     let opening = Opening {
         world,
-        sync: preload_sync_data(&res.core.item_data, res.shared_items(), res.biomes()),
+        sync: preload_sync_data(
+            &res.core.item_data,
+            items.clone(),
+            res.biomes(),
+            items.loot_generation_arc(),
+            crate::game::loot_facts::owned_generation_sources(Arc::new(tags), &items),
+        ),
     };
     let mut server = match startup::time("server.game_new", || {
         server_game(res, pack, options, settings, profile_resolver)
@@ -995,7 +1121,93 @@ fn serve_inner(
         }
     };
     server.server.ticket_activation = ticket_activation;
-    server.run_integrated(launch, flags, tasks, ready, opening)
+    run_integrated_with_retained_handoff(&mut server, &flags, ready, |server| {
+        server.run_integrated(launch, flags.clone(), tasks, ready, opening)
+    })
+}
+
+pub(in crate::game) fn run_integrated_with_retained_handoff<'a>(
+    server: &mut crate::game::ServerGame<'a>,
+    flags: &Flags,
+    ready: &Sender<Ready>,
+    run: impl FnOnce(&mut crate::game::ServerGame<'a>) -> Result<()>,
+) -> Result<()> {
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(server))) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = super::dedicated::panic_message(payload.as_ref());
+            log::error!("Sunrise: integrated server panicked: {message}");
+            if server.has_retained_shutdown() {
+                server.server.session.0.set_retained_shutdown(true);
+            }
+            Err(format!("the integrated server panicked: {message}").into())
+        }
+    };
+    if server.has_retained_shutdown() {
+        let message = result
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "the integrated server kept retained shutdown work".into());
+        log::error!(
+            "Sunrise: integrated server retained shutdown; keeping server alive for recovery: {message}"
+        );
+        if let Ok(mut failure) = flags.failure.lock() {
+            failure.get_or_insert_with(|| message.clone());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = park_retained_integrated_server(tx);
+        flags.retained_id.store(id, Ordering::Release);
+        flags.retained_shutdown.store(true, Ordering::Release);
+        flags.notify_ended();
+        let _ = ready.send(Err(message));
+        while let Ok(reply) = rx.recv() {
+            let status = drive_retained_shutdown_pass(server);
+            let completed = matches!(status, RetainedShutdownReply::Completed);
+            let _ = reply.send(status);
+            if completed {
+                break;
+            }
+        }
+    }
+    result
+}
+
+pub(in crate::game) fn drive_retained_shutdown_pass(
+    server: &mut crate::game::ServerGame<'_>,
+) -> RetainedShutdownReply {
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.resume_shutdown()));
+    match outcome {
+        Ok(super::server_lifecycle::Resumed::Done(res)) => {
+            if let Err(error) = res {
+                log::error!(
+                    "Sunrise: retained integrated server shutdown completed with error: {error}"
+                );
+            }
+            if server.has_retained_shutdown() {
+                RetainedShutdownReply::Retained
+            } else {
+                RetainedShutdownReply::Completed
+            }
+        }
+        Ok(super::server_lifecycle::Resumed::Idle) => {
+            if server.has_retained_shutdown() {
+                RetainedShutdownReply::Retained
+            } else {
+                RetainedShutdownReply::Completed
+            }
+        }
+        Ok(super::server_lifecycle::Resumed::Open { .. }) => RetainedShutdownReply::Retained,
+        Ok(super::server_lifecycle::Resumed::Faulted(message)) => {
+            RetainedShutdownReply::Failed(message)
+        }
+        Err(payload) => {
+            let message = super::dedicated::panic_message(payload.as_ref());
+            log::error!("Sunrise: retained integrated server recovery panicked: {message}");
+            RetainedShutdownReply::Failed(message)
+        }
+    }
 }
 
 /// What `serve` starts beside the server's own Game.
@@ -1020,14 +1232,31 @@ pub fn run_component_harness_on_server(
         .spawn(move || {
             let run = || -> Result<()> {
                 let mut server = server_game(&res, pack, options, settings, profile_resolver)?;
-                match fixture {
-                    ComponentHarness::Dispenser(spec) => server.dispense_fixture(&spec),
-                    ComponentHarness::Sculk(spec) => server.sculk_fixture(&spec),
-                    ComponentHarness::HotPaths(output) => server.hot_paths(&output),
-                    ComponentHarness::BoatAuthorityAttacks(dir, out) => {
-                        server.run_boat_authority_attacks(&dir, &out)
+                server.with_turn(|server, lp| {
+                    let root = server.common.options.resources.clone();
+                    // The harness world is empty: no saved folder, so only the built-in packs load.
+                    let world = std::env::temp_dir().join("sunrise-component-harness-world");
+                    let stack = crate::game::server_side::functions::pack_stack(
+                        &world,
+                        &root,
+                        &sunrise_assets::resource_source::ResourceSource::directory(root.clone()),
+                        &Default::default(),
+                        false,
+                        &[],
+                        &[],
+                    );
+                    let staged = server.stage_world_tables(lp, &stack, false, &root)?;
+                    server.server.world_tables.0 = staged.tables;
+                    server.common.health_resources = staged.health;
+                    match fixture {
+                        ComponentHarness::Dispenser(spec) => server.dispense_fixture(lp, &spec),
+                        ComponentHarness::Sculk(spec) => server.sculk_fixture(lp, &spec),
+                        ComponentHarness::HotPaths(output) => server.hot_paths(lp, &output),
+                        ComponentHarness::BoatAuthorityAttacks(dir, out) => {
+                            server.run_boat_authority_attacks(lp, &dir, &out)
+                        }
                     }
-                }
+                })
             };
             run().map_err(|e| e.to_string())
         })?

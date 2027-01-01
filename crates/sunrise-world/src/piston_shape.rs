@@ -71,13 +71,13 @@ struct Base {
 }
 pub struct PistonBlockBindings<'r> {
     registry: &'r BlockRegistry,
-    bases: BTreeMap<BlockStateId, Base>,
+    bases: BTreeMap<BlockStateId, Base>, // LOOKUP
     heads: [[[BlockStateId; 2]; 6]; 2],
 }
 const DIRECTION_NAMES: [&str; 6] = ["down", "up", "north", "south", "west", "east"];
 impl<'r> PistonBlockBindings<'r> {
     pub fn new(registry: &'r BlockRegistry) -> io::Result<Self> {
-        let mut bases = BTreeMap::new();
+        let mut bases = BTreeMap::new(); // LOOKUP
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             let state = registry.state(id).unwrap();

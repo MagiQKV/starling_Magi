@@ -1,6 +1,6 @@
 Entity.<init>	port	crates/sunrise-sim/src/mobs.rs::Mob::new	mobs only; players and projectiles are built by their own structs and the synched defaults (flags, air, name, pose) are plain fields
 Entity.get	port	crates/sunrise-gameplay/src/game/interface/advancements/mod.rs::Game::mob_entity	mob predicate projection: live custom_name Text and the existing type-variant component; gap: custom_data is not projected
-Entity.getMovementEmission	port	crates/sunrise-sim/src/mobs/ai.rs::movement_sounds	EVENTS for silverfish, endermite, bats, squids, glow squids, guardians, elder guardians and breezes (game events, no sounds), NONE for a shulker (ai.rs::emits_movement), ALL for every other type
+Entity.getMovementEmission	port	crates/sunrise-sim/src/mobs/ai/social.rs::movement_sounds	EVENTS for silverfish, endermite, bats, squids, glow squids, guardians, elder guardians and breezes (game events, no sounds), NONE for a shulker (ai.rs::emits_movement), ALL for every other type
 Entity.isColliding	port	crates/sunrise-client-gameplay/src/game/network/remote/interaction_actions_client.rs::Game::block_meets_player	the state's collision shape at the player's pose against the player's box; `end_predictions` asks it for a restored block and snaps the player to the position the prediction remembered (`snap_target`, guarded by `onTeleport`)
 Entity.canInteractWithLevel	inline	crates/sunrise-sim/src/mobs/leash.rs::tick	the leashed mob's life, and its player holder's life and spectator state, are checked: a dead or spectating holder drops the lead
 Entity.unRide	inline	crates/sunrise-gameplay/src/game/items/consume.rs::Game::stop_riding	gap: minor: the player's half (boat, minecart or mob mount); riders of a vehicle are let go by sync_riders and eject_boat_mobs
@@ -10,7 +10,7 @@ Entity.setRot	skip:other		plain setter; yaw and pitch are struct fields and the 
 Entity.reapplyPosition	skip:other		bounding boxes are built from the position on demand (Mob::bounds_at), so there is no cached box to refresh
 Entity.commonTick	inline	crates/sunrise-sim/src/mobs/ai.rs::tick	previous position and rotations saved and age counted; invulnerable time counts down in base_tick; remote mobs do the same in tick_remote_entities
 Entity.computeSpeed	port	crates/sunrise-sim/src/mobs/ai.rs::tick	`Mob.known_speed` is the position minus the previous one; gap: minor: mobs only, the player keeps no lastKnownSpeed
-Entity.setSharedFlagOnFire	inline	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	gap: minor: flag 0x01 is fire_ticks > 0, packed only when a mob goes to LAN guests; HasVisualFire is not read
+Entity.setSharedFlagOnFire	port	crates/sunrise-sim/src/store/synced/write.rs::write_base_slot	the on-fire bit (SHARED_FLAG_ON_FIRE, 0x01) is part of the shared flags byte, base slot 0
 Entity.isSupportedBy	inline	crates/sunrise-gameplay/src/game/blocks/piston_push_server.rs::Game::push_body	supporting block equal to the piston's block decides whether the body rides it
 Entity.getBlockBounciness	port	crates/sunrise-world/src/movement_restitution.rs::restitute_movement	mobs bind it too through crates/sunrise-client/src/mobs/living.rs::MobRestitution::block_bounce_restitution, so a mob landing on a slime block or bed bounces
 Entity.addMovementThisTick	port	crates/sunrise-world/src/entity_move.rs::MovementHistory::add	the 100 record cap merges the first two (MovementHistory); only the player keeps a history, mobs and arrows sweep from the start to the end of their move
@@ -51,8 +51,8 @@ Entity.moveOrInterpolateTo	port	crates/sunrise-world/src/stepped_interpolation.r
 Entity.getHandHoldingItemAngle	port	crates/sunrise-gameplay-common/src/game/entities/fireworks.rs::Game::rocket_hand_angle	ticked in #3514; `Entity.getHandHoldingItemAngle` is cited at crates/sunrise-client/src/game/entities/fireworks.rs:241
 Entity.teleportToPortalDestination	inline	crates/sunrise-gameplay/src/game/blocks/nether_portal.rs::Game::send_through_portal	may_enter checks isAllowedToEnterPortal; the entity is saved and waits for its dimension
 Entity.getDimensionChangingDelay	port	crates/sunrise-gameplay/src/game/blocks/nether_portal.rs::Game::dimension_changing_delay	virtual dispatch: vehicles and players 10, projectiles 2; base first server-player passenger 10, otherwise 300
-Entity.getSharedFlag	inline	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	flags are separate fields (fire_ticks, invisible, glowing, sprinting) packed into the shared flags byte only for LAN guests
-Entity.setSharedFlag	inline	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	flags are separate fields (fire_ticks, invisible, glowing, sprinting) packed into the shared flags byte only for LAN guests
+Entity.getSharedFlag	port	crates/sunrise-sim/src/store/base.rs::shared_flag	the shared flags byte lives on SyncedBase and is read per bit mask
+Entity.setSharedFlag	port	crates/sunrise-sim/src/store/synced/write.rs::write_base_slot	the shared flags byte is base slot 0, written whole
 Entity.handleOnInsideBubbleColumn	port	crates/sunrise-sim/src/motion/fluids.rs::bubble_column_push	mobs, items and pearls; arrows have Ticker::bubble_column and the player motion/environment.rs
 Entity.removeAction	skip:other		a mob's custom name is kept as plain text, so it carries no click event; other entities show the stored CustomName as it is
 Entity.getName	inline	crates/sunrise-gameplay-common/src/game/administration/commands_common.rs::Game::target_name	custom name, else the entity type's translated name
@@ -63,19 +63,19 @@ Entity.restoreFrom	inline	crates/sunrise-gameplay/src/game/blocks/nether_portal.
 Entity.teleport	inline	crates/sunrise-gameplay/src/game/administration/commands/mod.rs::Game::teleport_to_in_level	gap: minor: same level /tp only; a riding mob is not dismounted first, so it is pulled back onto its vehicle next tick (the player does stop riding); portals use send_through_portal
 Entity.teleportSameDimension	inline	crates/sunrise-gameplay/src/game/administration/commands/mod.rs::Game::teleport_to_in_level	position, rotation and old rotation set; riders are re-seated each tick by position_riders
 Entity.teleportSpectators	inline	crates/sunrise-gameplay/src/game/administration/commands/extra_server.rs::Game::tick_camera	a spectator's camera follows its target every tick, so no teleport is needed; it drops when the target is gone
-Entity.calculatePassengerTransition	inline	crates/sunrise-gameplay-common/src/game/entities/passengers_common.rs::Game::position_riders	riders are seated on the vehicle each tick instead of getting an offset transition
-Entity.sendTeleportTransitionToPlayers	inline	crates/sunrise-sim/src/lan/entity.rs::ServerEntity::send_changes	a LAN guest sees a teleport as an EntityPositionSync when the jump is too big for a relative move; no ClientboundTeleportEntity is sent
+Entity.calculatePassengerTransition	inline	crates/sunrise-gameplay/src/game/entities/passengers.rs::server_position_riders	riders are seated on the vehicle each tick instead of getting an offset transition
+Entity.sendTeleportTransitionToPlayers	inline	crates/sunrise-sim/src/lan/entity.rs::send_changes	a LAN guest sees a teleport as an EntityPositionSync when the jump is too big for a relative move; no ClientboundTeleportEntity is sent
 Entity.forceSetRotation	inline	crates/sunrise-gameplay/src/game/administration/commands/world_cmds_server.rs::Game::cmd_rotate	/rotate goes through teleport_to_in_level with the new rotation; the pitch of non-players is not clamped separately
 Entity.placePortalTicket	port	crates/sunrise-gameplay/src/game/blocks/nether_portal.rs::Game::place_portal_ticket	a TicketType.PORTAL ticket of radius 3 on the chunk, 300 ticks, on the server only (a client has no levels of its own); the nether and end travel paths call it on arrival
 Entity.canTeleport	inline	crates/sunrise-gameplay/src/game/world/end.rs::Game::tick_end	leaving the End before the credits have been seen shows the credits instead of teleporting the player
 Entity.fillCrashReportCategory	skip:debug		crash report detail
-Entity.teleportPassengers	inline	crates/sunrise-gameplay-common/src/game/entities/passengers_common.rs::Game::position_riders	riders and riders of riders are seated again each tick
+Entity.teleportPassengers	inline	crates/sunrise-gameplay/src/game/entities/vehicle_teleport.rs::ServerGame::teleport_tree_in_level	a teleporting vehicle's riders are walked deepest first and teleported with it
 Entity.teleportRelative	port	crates/sunrise-sim/src/landing.rs::MotionWorld::teleport_relative	gap: minor: only the player is lifted out of a block that turns solid; mobs are lifted by trample_farmland, dropped items and boats are not
 Entity.fixupDimensions	inline	crates/sunrise-sim/src/mobs/living.rs::Mob::dims	dimensions are worked out on each call from size, age and pose, so there is nothing to refresh after a slime resize
 Entity.createHoverEvent	inline	crates/sunrise-gameplay/src/game/network/lan_trading.rs::Game::merchant_display_name	gap: minor: only players and merchants get the show_entity hover in chat; other mobs' names have none
 Entity.getInterpolatedBoundingBox	port	crates/sunrise-client-gameplay/src/game/interface/entity_culling/mod.rs::Game::standing_entity_in_view	the box is moved to the interpolated position for culling
-Entity.getFirstPassenger	inline	crates/sunrise-gameplay/src/game/entities/passengers.rs::Game::sync_riders	gap: minor: one rider id per mob vehicle (extra.rider), not a list
-Entity.hasPassenger	inline	crates/sunrise-gameplay/src/game/entities/passengers.rs::Game::sync_riders	gap: minor: one rider id per mob vehicle (extra.rider); the player's vehicle is Game.riding
+Entity.getFirstPassenger	inline	crates/sunrise-sim/src/store/riding.rs::first_passenger	the riding graph's first seated passenger of a vehicle
+Entity.hasPassenger	inline	crates/sunrise-sim/src/store/riding.rs::is_passenger	the riding graph answers whether an entity rides a vehicle
 Entity.hasIndirectPassenger	skip:other		vehicle chains are seated by position_riders in three passes; no separate lookup is kept
 Entity.isLocalInstanceAuthoritative	port	crates/sunrise-sim/src/motion/integrate.rs::MotionWorld::locally_authoritative	the player's server copy is not authoritative; mobs are always local
 Entity.isLocalClientAuthoritative	inline	crates/sunrise-sim/src/motion/integrate.rs::MotionWorld::locally_authoritative	a ridden vehicle's passenger check is not modelled; the player's own copy decides
@@ -92,7 +92,7 @@ Entity.getRandomZ	skip:other		a random point in the box; each effect draws its o
 Entity.getRopeHoldPosition	inline	crates/sunrise-client-gameplay/src/game/entities/leads_client.rs::Game::leash_geometry	a mob holder's end is its interpolated position plus 0.7 of its eye height; a player's comes from player_rope_hold
 Entity.setYRot	skip:other		plain setter; yaw is a struct field
 Entity.getClientPosition	port	crates/sunrise-world/src/stepped_interpolation.rs::SteppedInterpolation::heading	the interpolation target while it runs, else the entity's position
-Entity.shouldBeSaved	inline	crates/sunrise-gameplay/src/game/world/persist.rs::ServerGame::put_passengers_for	riders are saved inside their vehicle's tag, not on their own
+Entity.shouldBeSaved	inline	crates/sunrise-gameplay/src/game/world/persist.rs::vehicle_tree_nbt	riders are saved inside their vehicle's tag, not on their own
 Entity.lerpPositionAndRotationStep	inline	crates/sunrise-client-gameplay/src/game/network/remote/tick_client.rs::Game::tick_remote_entities	boats, minecarts, projectiles and orbs of a server step toward the packet's target by 1/steps each tick
 Entity.applyImplicitComponents	port	crates/sunrise-gameplay-common/src/game/entities/entity_common.rs::Game::armor_stand_spawn	ticked in #3514; `Entity.applyImplicitComponents` is cited at crates/sunrise-client/src/game/entities/armor_stands.rs:390 (in a comment, so `where` names the enclosing fn)
 Entity.applyImplicitComponent	inline	crates/sunrise-sim/src/entity_nbt.rs::apply_item_components	the stack's components (name, bucket data, variant, trim...) applied to the entity it spawns
@@ -125,8 +125,8 @@ EntityType.appendCustomEntityStackConfig	port	crates/sunrise-gameplay/src/game/m
 EntityType.updateCustomEntityTag	port	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::apply_spawn_egg_entity_data	the egg's minecraft:entity_data is merged over the mob's own compound and loaded back (TypedEntityData.loadInto), for a player's egg and a dispenser's
 EntityType.getDescription	inline	crates/sunrise-gameplay-common/src/game/administration/commands_common.rs::Game::target_name	entity.<namespace>.<name> translated
 EntityType.toShortString	skip:debug		only a game test message uses it
-EntityType.loadPassengersRecursive	port	crates/sunrise-gameplay/src/game/world/persist.rs::Game::load_mob	riders under Passengers are loaded after the vehicle; gap: minor: only mobs Sunrise simulates, the rest stay in the tag
-EntityType.loadEntitiesRecursive	inline	crates/sunrise-gameplay/src/game/world/persist.rs::Game::load_mob	chunk entity lists, spawner and structure entities load each tag through load_mob
+EntityType.loadPassengersRecursive	port	crates/sunrise-gameplay/src/game/world/persist.rs::load_passengers	riders under Passengers are loaded after the vehicle; gap: minor: only mobs Sunrise simulates, the rest stay in the tag
+EntityType.loadEntitiesRecursive	inline	crates/sunrise-gameplay/src/game/world/persist.rs::admit_loaded	every tag of a chunk entity list, spawner or structure loads through admit_loaded; passengers follow through load_passengers
 EntityType.loadStaticEntity	port	crates/sunrise-sim/src/entity_nbt/mob_load.rs::mob_from_nbt	a bad tag gives None instead of an exception
 EntityType.Builder.passengerAttachments	inline	crates/sunrise-sim/src/mobs/riders.rs::passenger_attachment	per species heights for the vehicles that carry riders; others use the box top
 EntityType.Builder.attach	inline	crates/sunrise-sim/src/mobs/riders.rs::passenger_attachment	only the PASSENGER point is a table; NAME_TAG and the rest use their defaults
@@ -141,6 +141,6 @@ ExperienceOrb.awardWithDirection	port	crates/sunrise-gameplay/src/game/items/ite
 ExperienceOrb.setUnderwaterMovement	port	crates/sunrise-sim/src/entities.rs::ExperienceOrb::set_underwater_movement	widened float arithmetic; gap: minor: caller still tests the block at the orb's feet, not its eyes
 ExperienceOrb.hurtServer	port	crates/sunrise-sim/src/entities.rs::ExperienceOrb::hurt	ticked in #3514; `ExperienceOrb.hurtServer` is cited at crates/sunrise-client/src/entities.rs:538
 ExperienceOrb.addAdditionalSaveData	port	crates/sunrise-sim/src/entities/orb_nbt.rs::orb_to_nbt	writes live Health narrowed to a signed short
-ExperienceOrb.readAdditionalSaveData	port	crates/sunrise-sim/src/entities/orb_nbt.rs::orbs_from_nbt	reads numeric Health and defaults to 5 if absent or nonnumeric
+ExperienceOrb.readAdditionalSaveData	port	crates/sunrise-sim/src/entities/orb_nbt.rs::orb_from_nbt	reads numeric Health and defaults to 5 if absent or nonnumeric
 HumanoidArm.getOpposite	inline	crates/sunrise-client-gameplay/src/game/interface/frame_geometry.rs::ClientGame::hand_geometry	the main hand's side is main_hand_left; the off hand is the other side
 InsideBlockEffectApplier.StepBasedCollector.flushStep	port	crates/sunrise-sim/src/entities/arrows/flight.rs::Collector::flush	gap: minor: the arrow collector has four effects (clear freeze, fire, lava, extinguish); the player's collector sits in motion.rs check_inside_blocks

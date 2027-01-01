@@ -3,7 +3,10 @@
 use crate::first_person_sim::SwingAnimation;
 use std::f32::consts::PI;
 use sunrise_core::{
-    geometry::{Aabb, Vec3 as Vec3d, trig::Mth},
+    geometry::{
+        Aabb, Vec3 as Vec3d,
+        trig::{DEG_TO_RAD, Mth},
+    },
     jmath::pow,
 };
 use sunrise_items::kinetic_weapon::UseDuration;
@@ -314,7 +317,7 @@ fn in_out_elastic(x: f32) -> f32 {
     if x == 1.0 {
         return 1.0;
     }
-    let sin = (f64::from(20.0 * x - 11.125) * f64::from(PI * 4.0 / 9.0)).sin();
+    let sin = sunrise_core::jmath::sin(f64::from(20.0 * x - 11.125) * f64::from(PI * 4.0 / 9.0));
     if x < 0.5 {
         (-(p(2.0, f64::from(20.0 * x - 10.0)) * sin) / 2.0) as f32
     } else {
@@ -422,5 +425,5 @@ pub fn third_person_attack_arm(swing: f32) -> f32 {
     let prepare = in_out_sine(progress(swing, 0.0, 0.05));
     let attack = in_quad(progress(swing, 0.05, 0.2));
     let retract = in_out_expo(progress(swing, 0.4, 1.0));
-    (90.0 * prepare - 120.0 * attack + 30.0 * retract).to_radians()
+    (90.0 * prepare - 120.0 * attack + 30.0 * retract) * DEG_TO_RAD
 }

@@ -7,8 +7,19 @@ use sunrise_gameplay_common::game::World;
 
 pub(crate) fn with_game(test: impl FnOnce(&mut sunrise_client_gameplay::game::ClientGame<'_>)) {
     sunrise_client_gameplay::game::native_entity_refs::tests::with_client_game(|g| {
-        g.world = World::new(g.res.facts().air, 1);
-        g.client.audio.0.capture = Some(Vec::new());
+        g.with_here(|g, lp| {
+            let (dim, clock) = (lp.common.lv.dim(), lp.common.lv.clock());
+            drop(
+                sunrise_gameplay_common::game::CommonLevel::replace_lifetime(
+                    &mut lp.common.lv,
+                    dim,
+                    clock,
+                    World::new(g.res.facts().air, 1),
+                    &g.common.transactions,
+                ),
+            );
+            g.client.audio.0.capture = Some(Vec::new());
+        });
         test(g);
     });
 }
@@ -40,27 +51,29 @@ fn a_phantom_bite_level_event_plays_the_bite_at_0_3_volume() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|g| {
-            let inputs = Arc::new(LoadInputs::new(
-                Default::default(),
-                g.options.resources.clone(),
-            ));
-            let context = LoadContext::new(DataLoadOrigin::ClientPreload, inputs, []);
-            g.client
-                .audio
-                .0
-                .set_loop_context(context.loop_context(LoopSide::Client, []));
-            g.client.audio.0.engine.loaded = true;
-            *g.client.particles.0.level_random() = LegacyRandom::new(7);
-            let pitch = LegacyRandom::new(7).next_float() * 0.1 + 0.9;
-            g.client_level_event_at(1039, [0, 64, 0], 0);
-            let sounds = sounds.lock().unwrap();
-            assert_eq!(sounds.len(), 1);
-            let bite = &sounds[0];
-            assert_eq!(bite.volume, 0.3);
-            assert_eq!(bite.pitch, pitch);
-            assert_eq!(bite.position, [0.5, 64.5, 0.5]);
-            assert_eq!(bite.source, SoundSource::Hostile);
-            assert!(g.client.audio.0.capture.as_ref().unwrap().is_empty());
+            g.with_here(|g, lp| {
+                let inputs = Arc::new(LoadInputs::new(
+                    Default::default(),
+                    g.options.resources.clone(),
+                ));
+                let context = LoadContext::new(DataLoadOrigin::ClientPreload, inputs, []);
+                g.client
+                    .audio
+                    .0
+                    .set_loop_context(context.loop_context(LoopSide::Client, []));
+                g.client.audio.0.engine.loaded = true;
+                *g.client.particles.0.level_random() = LegacyRandom::new(7);
+                let pitch = LegacyRandom::new(7).next_float() * 0.1 + 0.9;
+                g.client_level_event_at(lp, 1039, [0, 64, 0], 0);
+                let sounds = sounds.lock().unwrap();
+                assert_eq!(sounds.len(), 1);
+                let bite = &sounds[0];
+                assert_eq!(bite.volume, 0.3);
+                assert_eq!(bite.pitch, pitch);
+                assert_eq!(bite.position, [0.5, 64.5, 0.5]);
+                assert_eq!(bite.source, SoundSource::Hostile);
+                assert!(g.client.audio.0.capture.as_ref().unwrap().is_empty());
+            });
         });
     });
 }

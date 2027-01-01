@@ -5,6 +5,7 @@ use sunrise_core::position::ChunkPos;
 use sunrise_gameplay::game::commands::data::DataRef;
 use sunrise_gameplay_common::game::GameGameExt1;
 use sunrise_sim::motion::PlayerMotion;
+use sunrise_sim::store::key::EntityKey;
 use {
     sunrise_gameplay::game::native_entity_refs::tests::bind_local_player,
     sunrise_gameplay::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood,
@@ -59,24 +60,36 @@ fn motion_bits(v: Vec3) -> [u64; 3] {
     [canon(v.x), canon(v.y), canon(v.z)]
 }
 
+fn fang_key(
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    uuid: [i32; 4],
+) -> Option<EntityKey> {
+    lp.common
+        .lv
+        .store
+        .by_uuid(sunrise_sim::lan::playerdata::ints_uuid(uuid))?
+        .entity_key()
+}
+
 fn check_fangs_motion(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     name: &str,
     uuid: [i32; 4],
-    id: u32,
+    key: EntityKey,
     tick: usize,
     want: [u64; 3],
 ) {
     let expected_tag = Some(Tag::List(want.into_iter().map(Tag::Double).collect()));
     let (live_motion, saved) = {
-        let fangs = game
-            .entities
-            .fangs
-            .list
-            .iter()
-            .find(|f| f.id == id)
-            .unwrap_or_else(|| panic!("missing fangs {name}"));
-        (fangs.motion, game.fangs_to_nbt(fangs, uuid))
+        let live_motion = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .unwrap_or_else(|| panic!("missing fangs {name}"))
+            .velocity;
+        (live_motion, game.fangs_to_nbt(lp, key, uuid).unwrap())
     };
     assert_eq!(
         motion_bits(live_motion),
@@ -94,9 +107,9 @@ fn check_fangs_motion(
         "re-read motion bits mismatch for {name} at tick {tick}"
     );
     let target = game
-        .target_with_uuid(uuid)
+        .target_with_uuid(lp, uuid)
         .unwrap_or_else(|| panic!("missing command target for {name}"));
-    let live_nbt = game.data_of(&DataRef::Entity(target)).unwrap();
+    let live_nbt = game.data_of(lp, &DataRef::Entity(target)).unwrap();
     assert_eq!(
         live_nbt.get("Motion").cloned(),
         expected_tag,
@@ -125,17 +138,18 @@ pub(crate) fn run_fangs_in_a_current_are_pushed_and_fangs_in_still_water_are_not
 
     // Overworld cases, widened 0.8F height boundary, and non-ticking/late-admission guards.
     with_game(|game| {
-        prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
+        game.with_turn(|game, lp| {
+        prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
         // Loaded but non-entity-ticking chunk neighborhood well outside simulation distance.
-        prepare_entity_ticking_neighborhood(game, ChunkPos::new(20, 0));
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-        game.update_chunk_tickets();
-        bind_local_player(game, 1, 99);
+        prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(20, 0));
+        lp.common.pl.player.set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
+        game.update_chunk_tickets(lp);
+        bind_local_player(game, lp, 1, 99);
         game.set_allow_commands(true);
         game.build_registries();
-        assert!(game.run_command("forceload add 0 0 15 15"));
+        assert!(game.run_command(lp, "forceload add 0 0 15 15"));
         assert!(
-            !game.entity_ticking_area()(326, 3),
+            !game.entity_ticking_area(lp)(326, 3),
             "chunk (20, 0) must be loaded without entity ticking"
         );
         for command in [
@@ -169,7 +183,7 @@ pub(crate) fn run_fangs_in_a_current_are_pushed_and_fangs_in_still_water_are_not
             "setblock 326 200 4 minecraft:water",
             "setblock 326 200 3 minecraft:water[level=1]",
         ] {
-            assert!(game.run_command(command), "{command}");
+            assert!(game.run_command(lp, command), "{command}");
         }
         let cases = [
             (
@@ -225,42 +239,30 @@ pub(crate) fn run_fangs_in_a_current_are_pushed_and_fangs_in_still_water_are_not
         ];
         let mut spawned = Vec::with_capacity(cases.len());
         for (name, uuid, command) in cases {
-            assert!(game.run_command(command), "{command}");
-            let id = game.entities.fangs.list.last().expect("summoned fangs").id;
-            spawned.push((name, uuid, id));
+            assert!(game.run_command(lp, command), "{command}");
+            let key = fang_key(lp, uuid).expect("summoned fangs");
+            spawned.push((name, uuid, key));
         }
         assert!(game.run_command(
-            "summon minecraft:evoker_fangs 326.5 200 3.5 {UUID:[I;2362,0,1,1],Warmup:100}"
+            lp, "summon minecraft:evoker_fangs 326.5 200 3.5 {UUID:[I;2362,0,1,1],Warmup:100}"
         ));
-        let non_ticking_id = game
-            .entities
-            .fangs
-            .list
-            .last()
-            .expect("non-ticking fangs")
-            .id;
+        let non_ticking_key = fang_key(lp, [2362, 0, 1, 1]).expect("non-ticking fangs");
 
         for tick in 0..=2usize {
             if tick > 0 {
-                game.tick_world(true).unwrap();
+                game.tick_world(lp, true).unwrap();
             }
-            for &(name, uuid, id) in &spawned {
+            for &(name, uuid, key) in &spawned {
                 let want = *expected
                     .get(&(name, tick))
                     .unwrap_or_else(|| panic!("missing witness row ({name}, {tick})"));
-                check_fangs_motion(game, name, uuid, id, tick, want);
+                check_fangs_motion(game, lp, name, uuid, key, tick, want);
                 checked += 1;
             }
             // Non-entity-ticking loaded chunk must never push or warm down fangs.
-            let non_ticking = game
-                .entities
-                .fangs
-                .list
-                .iter()
-                .find(|f| f.id == non_ticking_id)
-                .unwrap();
+            let non_ticking = lp.common.lv.bodies.fangs.get(non_ticking_key).unwrap();
             assert_eq!(
-                motion_bits(non_ticking.motion),
+                motion_bits(lp.common.lv.store.base(non_ticking_key).unwrap().velocity),
                 [0; 3],
                 "non-entity-ticking fangs must not be pushed at tick {tick}"
             );
@@ -272,18 +274,13 @@ pub(crate) fn run_fangs_in_a_current_are_pushed_and_fangs_in_still_water_are_not
 
         // Fangs added during the current mob pass (id > ticked_entities_through) wait for next tick.
         game.server.ticked_entities_through = game.server.next_entity;
-        game.add_fangs([6.5, 200.0, 3.5], 0.0, 100, 0);
-        let late_id = game.entities.fangs.list.last().unwrap().id;
-        game.tick_mobs().unwrap();
-        let late = game
-            .entities
-            .fangs
-            .list
-            .iter()
-            .find(|f| f.id == late_id)
-            .unwrap();
+        game.add_fangs(lp, [6.5, 200.0, 3.5], 0.0, 100, 0);
+        let late_key = lp.common.lv.bodies.fangs.iter().last().unwrap().0;
+        game.tick_mobs(lp).unwrap();
+        let late = lp.common.lv.bodies.fangs.get(late_key).unwrap();
+        let late_velocity = lp.common.lv.store.base(late_key).unwrap().velocity;
         assert_eq!(
-            motion_bits(late.motion),
+            motion_bits(late_velocity),
             [0; 3],
             "fangs added during the mob pass must not be pushed in the same pass"
         );
@@ -293,32 +290,29 @@ pub(crate) fn run_fangs_in_a_current_are_pushed_and_fangs_in_still_water_are_not
         );
 
         // Next full world tick admits them and pushes them to the exact tick-1 water_north bits.
-        game.tick_world(true).unwrap();
-        let late = game
-            .entities
-            .fangs
-            .list
-            .iter()
-            .find(|f| f.id == late_id)
-            .unwrap();
+        game.tick_world(lp, true).unwrap();
+        let late = lp.common.lv.bodies.fangs.get(late_key).unwrap();
+        let late_velocity = lp.common.lv.store.base(late_key).unwrap().velocity;
         assert_eq!(late.warmup, 99);
         assert_eq!(
-            motion_bits(late.motion),
+            motion_bits(late_velocity),
             expected[&("water_north", 1)],
             "admitted fangs must be pushed on the next tick"
         );
     });
+    });
 
     // Fast-lava (Nether) cases against the exact 26.3 Nether witness.
     with_game(|game| {
-        prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
-        game.world.fast_lava = true;
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-        game.update_chunk_tickets();
-        bind_local_player(game, 1, 99);
+        game.with_turn(|game, lp| {
+        prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
+        lp.common.lv.world.fast_lava = true;
+        lp.common.pl.player.set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
+        game.update_chunk_tickets(lp);
+        bind_local_player(game, lp, 1, 99);
         game.set_allow_commands(true);
         game.build_registries();
-        assert!(game.run_command("forceload add 0 0 15 15"));
+        assert!(game.run_command(lp, "forceload add 0 0 15 15"));
         for command in [
             "fill 1 199 1 4 199 5 minecraft:stone",
             "fill 1 200 1 4 202 5 minecraft:barrier",
@@ -326,7 +320,7 @@ pub(crate) fn run_fangs_in_a_current_are_pushed_and_fangs_in_still_water_are_not
             "setblock 2 200 4 minecraft:lava",
             "setblock 2 200 3 minecraft:lava[level=1]",
         ] {
-            assert!(game.run_command(command), "{command}");
+            assert!(game.run_command(lp, command), "{command}");
         }
         let cases = [
             (
@@ -342,22 +336,23 @@ pub(crate) fn run_fangs_in_a_current_are_pushed_and_fangs_in_still_water_are_not
         ];
         let mut spawned = Vec::with_capacity(cases.len());
         for (name, uuid, command) in cases {
-            assert!(game.run_command(command), "{command}");
-            let id = game.entities.fangs.list.last().expect("summoned fangs").id;
-            spawned.push((name, uuid, id));
+            assert!(game.run_command(lp, command), "{command}");
+            let key = fang_key(lp, uuid).expect("summoned fangs");
+            spawned.push((name, uuid, key));
         }
         for tick in 0..=2usize {
             if tick > 0 {
-                game.tick_world(true).unwrap();
+                game.tick_world(lp, true).unwrap();
             }
-            for &(name, uuid, id) in &spawned {
+            for &(name, uuid, key) in &spawned {
                 let want = *expected
                     .get(&(name, tick))
                     .unwrap_or_else(|| panic!("missing witness row ({name}, {tick})"));
-                check_fangs_motion(game, name, uuid, id, tick, want);
+                check_fangs_motion(game, lp, name, uuid, key, tick, want);
                 checked += 1;
             }
         }
+    })
     });
 
     assert_eq!(checked, expected.len(), "every witness row must be checked");

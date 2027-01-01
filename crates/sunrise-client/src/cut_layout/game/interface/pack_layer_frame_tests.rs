@@ -46,15 +46,21 @@ pub(super) fn write_files(root: &std::path::Path, files: &[(&str, String)]) {
 }
 
 /// The frame's pixels, RGBA, and its width.
-pub(super) fn drawn_frame(game: &mut ClientGame<'_>) -> (Vec<u8>, usize) {
+pub(super) fn drawn_frame(
+    game: &mut ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) -> (Vec<u8>, usize) {
     game.client.renderer.0.as_mut().unwrap().screenshot = Some(ScreenshotRequest {
         path: "unused.png".into(),
         size: None,
         scaled: false,
         background: false,
     });
-    game.render_with(|renderer, frame| renderer.render(frame, None))
-        .unwrap();
+    game.render_with(
+        lp,
+        |renderer: &mut sunrise_client_render::gfx::Renderer, frame| renderer.render(frame, None),
+    )
+    .unwrap();
     let result = game
         .client
         .renderer
@@ -68,8 +74,11 @@ pub(super) fn drawn_frame(game: &mut ClientGame<'_>) -> (Vec<u8>, usize) {
     (std::mem::take(&mut image.rgba), image.width as usize)
 }
 
-pub(super) fn slabs_drawn(game: &mut ClientGame<'_>) -> [[u8; 4]; 2] {
-    let (pixels, width) = drawn_frame(game);
+pub(super) fn slabs_drawn(
+    game: &mut ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) -> [[u8; 4]; 2] {
+    let (pixels, width) = drawn_frame(game, lp);
     let height = pixels.len() / 4 / width;
     let at =
         |x: usize, y: usize| -> [u8; 4] { pixels[(y * width + x) * 4..][..4].try_into().unwrap() };
@@ -77,10 +86,13 @@ pub(super) fn slabs_drawn(game: &mut ClientGame<'_>) -> [[u8; 4]; 2] {
 }
 
 /// Meshes and uploads every section waiting, without drawing a frame (no pack is polled).
-pub(super) fn settle(game: &mut ClientGame<'_>) {
+pub(super) fn settle(
+    game: &mut ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) {
     let started = std::time::Instant::now();
     loop {
-        game.client_update_world();
+        game.client_update_world(lp);
         if !game.client.streaming.busy() && game.test_pending_uploads_empty() {
             return;
         }
@@ -109,12 +121,16 @@ fn slab(game: &ClientGame<'_>, name: &str, kind: &str) -> u32 {
 }
 
 /// Frames until the pack runs and every section meshed since it loaded is drawn.
-pub(super) fn pack_frames<T>(game: &mut ClientGame<'_>, read: fn(&mut ClientGame<'_>) -> T) -> T {
+pub(super) fn pack_frames<T>(
+    game: &mut ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    read: fn(&mut ClientGame<'_>, &mut sunrise_client_gameplay::game::ClientTurn) -> T,
+) -> T {
     for _ in 0..200 {
-        drawn_frame(game);
-        settle(game);
-        if game.client.renderer.0.as_ref().unwrap().shader_pack_kind() == Some("iris") {
-            return read(game);
+        drawn_frame(game, lp);
+        settle(game, lp);
+        if game.test_requested_shader_pack_running(lp) {
+            return read(game, lp);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -127,8 +143,12 @@ type Scene = (
     sunrise_protocol::connection::ConnWriter,
 );
 
-fn scene(game: &mut ClientGame<'_>, flat: bool) -> Option<Scene> {
-    scene_of(game, flat, |game| {
+fn scene(
+    game: &mut ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    flat: bool,
+) -> Option<Scene> {
+    scene_of(game, lp, flat, |game| {
         [
             slab(game, "minecraft:oak_slab", "bottom"),
             slab(game, "minecraft:oak_slab", "top"),
@@ -139,12 +159,13 @@ fn scene(game: &mut ClientGame<'_>, flat: bool) -> Option<Scene> {
 /// [`scene`] with the block states `blocks` gives north and south of the player.
 pub(super) fn scene_of(
     game: &mut ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     flat: bool,
     blocks: impl FnOnce(&ClientGame<'_>) -> [u32; 2],
 ) -> Option<Scene> {
-    let (reader, writer) = crate::game::remote::tests::connect_menu_test(game);
+    let (reader, writer) = crate::game::remote::tests::connect_menu_test(game, lp);
     game.client.remote.as_mut().unwrap().logged_in = true;
-    let event_loop = frame_scene(game);
+    let event_loop = frame_scene(game, lp);
     if game
         .client
         .renderer
@@ -161,12 +182,12 @@ pub(super) fn scene_of(
     game.client.screen = Screen::Playing;
     game.client.chat_ui.hide_gui = true;
     game.client.screen_fx.vignette_brightness = 0.0;
-    game.world.day_time = 6000;
-    game.pitch = 90.0;
-    game.yaw = 0.0;
+    game.set_day_time(&lp.common.lv, 6000);
+    lp.common.pl.pitch = 90.0;
+    lp.common.pl.yaw = 0.0;
     game.client.view.fov_modifier = 1.0;
     game.client.view.old_fov_modifier = 1.0;
-    let player = game.player.as_mut().unwrap();
+    let player = lp.common.pl.player.as_mut().unwrap();
     player.position = sunrise_core::geometry::Vec3::new(8.5, 64.0, 8.5);
     game.previous_position = player.position;
     let [bottom, top] = blocks(game);
@@ -184,10 +205,10 @@ pub(super) fn scene_of(
             }
             game.client
                 .streaming
-                .insert_remote(&mut game.common.world, chunk);
+                .insert_remote(&mut lp.common.lv.world, chunk);
         }
     }
-    settle(game);
+    settle(game, lp);
     Some((event_loop, reader, writer))
 }
 
@@ -215,112 +236,118 @@ fn terrain_layer_rule_frames(name: &str, flat: bool) {
     let tagged = scratch.path().join("tagged");
     write_pack(&tagged, "layer.translucent=%slabs:type=bottom\n");
     with_client_game(|game| {
-        let Some(_event_loop) = scene(game, flat) else {
-            sunrise_client_render::gfx::test_gpu::skip_or_fail(format_args!(
-                "{name}: this adapter has no flat section draws"
-            ));
-            return;
-        };
-        let bottom = slab(game, "minecraft:oak_slab", "bottom");
-        let top = slab(game, "minecraft:oak_slab", "top");
-        let native = slabs_drawn(game);
-        for pixel in native {
-            assert!(pixel != RED && pixel != GREEN, "{native:?}");
-        }
+        game.with_here(|game, lp| {
+            let Some(_event_loop) = scene(game, lp, flat) else {
+                sunrise_client_render::gfx::test_gpu::skip_or_fail(format_args!(
+                    "{name}: this adapter has no flat section draws"
+                ));
+                return;
+            };
+            let bottom = slab(game, "minecraft:oak_slab", "bottom");
+            let top = slab(game, "minecraft:oak_slab", "top");
+            let native = slabs_drawn(game, lp);
+            for pixel in native {
+                assert!(pixel != RED && pixel != GREEN, "{native:?}");
+            }
 
-        let pack_name = pack.to_str().unwrap();
-        // This pack uses no identity macros. Skip Auto's scan so this frame starts the pipeline
-        // build and sections can settle before a later frame installs the pipelines.
-        game.client
-            .settings
-            .sunrise
-            .set_iris_compat(pack_name, IrisCompat::Off);
-        game.client.settings.sunrise.shader_pack = pack_name.to_owned();
-        drawn_frame(game);
-        assert!(game.client.pack_ids.is_some(), "the pack loads");
-        settle(game);
-        assert!(
+            let pack_name = pack.to_str().unwrap();
+            // Skip Auto's scan; wait for the load worker so the next frame starts the pipeline build.
             game.client
-                .renderer
-                .0
-                .as_ref()
+                .settings
+                .sunrise
+                .set_iris_compat(pack_name, IrisCompat::Off);
+            game.client.settings.sunrise.shader_pack = pack_name.to_owned();
+            drawn_frame(game, lp);
+            game.test_wait_shader_pack_load();
+            drawn_frame(game, lp);
+            assert!(game.client.pack_ids.is_some(), "the pack loads");
+            settle(game, lp);
+            assert!(
+                game.client
+                    .renderer
+                    .0
+                    .as_ref()
+                    .unwrap()
+                    .shader_pack_kind()
+                    .is_none(),
+                "the sections were uploaded while the pack was pending"
+            );
+            assert_eq!(
+                pack_frames(game, lp, slabs_drawn),
+                [GREEN, RED],
+                "the bottom slab blended by gbuffers_water"
+            );
+            let overrides = &game.client.streaming.layer_overrides;
+            assert_eq!(overrides[bottom as usize], Some(RenderLayer::Translucent));
+            assert_eq!(overrides[top as usize], None);
+
+            // Reloaded with the other state named.
+            write_pack(&pack, "layer.translucent=oak_slab:type=top\n");
+            game.test_open_shader_options();
+            game.test_save_shader_options();
+            assert_eq!(
+                pack_frames(game, lp, slabs_drawn),
+                [RED, GREEN],
+                "reloaded: the rules swapped"
+            );
+
+            // Another pack: cut out, both drawn by gbuffers_terrain; the oak log keeps its layer.
+            game.client.settings.sunrise.shader_pack = other.to_str().unwrap().to_owned();
+            assert_eq!(
+                pack_frames(game, lp, slabs_drawn),
+                [RED, RED],
+                "cutout stays in gbuffers_terrain"
+            );
+            let log = state(game, "minecraft:oak_log", &[("axis", "y")]);
+            let overrides = &game.client.streaming.layer_overrides;
+            assert_eq!(overrides[bottom as usize], Some(RenderLayer::Cutout));
+            assert_eq!(overrides[log as usize], None, "a full opaque cube");
+
+            // A tag's rule, then the world's tags without oak slabs in `minecraft:slabs`.
+            game.client.settings.sunrise.shader_pack = tagged.to_str().unwrap().to_owned();
+            assert_eq!(
+                pack_frames(game, lp, slabs_drawn),
+                [GREEN, RED],
+                "through %slabs"
+            );
+            let mut items = game.items().clone();
+            items
+                .block_tags
+                .get_mut("minecraft:slabs")
                 .unwrap()
-                .shader_pack_kind()
-                .is_none(),
-            "the sections were uploaded while the pack was pending"
-        );
-        assert_eq!(
-            pack_frames(game, slabs_drawn),
-            [GREEN, RED],
-            "the bottom slab blended by gbuffers_water"
-        );
-        let overrides = &game.client.streaming.layer_overrides;
-        assert_eq!(overrides[bottom as usize], Some(RenderLayer::Translucent));
-        assert_eq!(overrides[top as usize], None);
+                .remove("minecraft:oak_slab");
+            items.rebuild_block_tag_flags(items.block_state_names());
+            game.server_items = Some(Arc::new(items));
+            assert_eq!(
+                pack_frames(game, lp, slabs_drawn),
+                [RED, RED],
+                "the tags changed"
+            );
+            let birch = slab(game, "minecraft:birch_slab", "bottom");
+            let overrides = &game.client.streaming.layer_overrides;
+            assert_eq!(overrides[bottom as usize], None);
+            assert_eq!(
+                overrides[birch as usize],
+                Some(RenderLayer::Translucent),
+                "the tag's other slabs still move"
+            );
 
-        // Reloaded with the other state named.
-        write_pack(&pack, "layer.translucent=oak_slab:type=top\n");
-        game.test_open_shader_options();
-        game.test_save_shader_options();
-        assert_eq!(
-            pack_frames(game, slabs_drawn),
-            [RED, GREEN],
-            "reloaded: the rules swapped"
-        );
-
-        // Another pack: cut out, both drawn by gbuffers_terrain; the oak log keeps its layer.
-        game.client.settings.sunrise.shader_pack = other.to_str().unwrap().to_owned();
-        assert_eq!(
-            pack_frames(game, slabs_drawn),
-            [RED, RED],
-            "cutout stays in gbuffers_terrain"
-        );
-        let log = state(game, "minecraft:oak_log", &[("axis", "y")]);
-        let overrides = &game.client.streaming.layer_overrides;
-        assert_eq!(overrides[bottom as usize], Some(RenderLayer::Cutout));
-        assert_eq!(overrides[log as usize], None, "a full opaque cube");
-
-        // A tag's rule, then the world's tags without oak slabs in `minecraft:slabs`.
-        game.client.settings.sunrise.shader_pack = tagged.to_str().unwrap().to_owned();
-        assert_eq!(
-            pack_frames(game, slabs_drawn),
-            [GREEN, RED],
-            "through %slabs"
-        );
-        let mut items = game.items().clone();
-        items
-            .block_tags
-            .get_mut("minecraft:slabs")
-            .unwrap()
-            .remove("minecraft:oak_slab");
-        items.rebuild_block_tag_flags(items.block_state_names());
-        game.server_items = Some(Arc::new(items));
-        assert_eq!(
-            pack_frames(game, slabs_drawn),
-            [RED, RED],
-            "the tags changed"
-        );
-        let birch = slab(game, "minecraft:birch_slab", "bottom");
-        let overrides = &game.client.streaming.layer_overrides;
-        assert_eq!(overrides[bottom as usize], None);
-        assert_eq!(
-            overrides[birch as usize],
-            Some(RenderLayer::Translucent),
-            "the tag's other slabs still move"
-        );
-
-        game.client.settings.sunrise.shader_pack = String::new();
-        drawn_frame(game);
-        settle(game);
-        drawn_frame(game);
-        assert!(game.client.streaming.layer_overrides.is_empty());
-        settle(game);
-        assert_eq!(slabs_drawn(game), native);
+            game.client.settings.sunrise.shader_pack = String::new();
+            drawn_frame(game, lp);
+            settle(game, lp);
+            drawn_frame(game, lp);
+            assert!(game.client.streaming.layer_overrides.is_empty());
+            settle(game, lp);
+            assert_eq!(slabs_drawn(game, lp), native);
+        });
     });
 }
 
-fn shadow_drawn(game: &mut ClientGame<'_>) -> [u8; 4] {
-    let (pixels, width) = drawn_frame(game);
+fn shadow_drawn(
+    game: &mut ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+) -> [u8; 4] {
+    let (pixels, width) = drawn_frame(game, lp);
     let height = pixels.len() / 4 / width;
     pixels[(height / 2 * width) * 4..][..4].try_into().unwrap()
 }
@@ -380,21 +407,23 @@ fn shadow_layer_rule_frames(name: &str, flat: bool) {
         root
     });
     with_client_game(|game| {
-        let Some(_event_loop) = scene(game, flat) else {
-            sunrise_client_render::gfx::test_gpu::skip_or_fail(format_args!(
-                "{name}: this adapter has no flat section draws"
-            ));
-            return;
-        };
-        let expected = [[255, 0, 0, 255], [255, 255, 0, 255], [0, 255, 0, 255]];
-        for (root, expected) in packs.iter().zip(expected) {
-            game.client.settings.sunrise.shader_pack = root.to_str().unwrap().to_owned();
-            assert_eq!(
-                pack_frames(game, shadow_drawn),
-                expected,
-                "{}",
-                root.display()
-            );
-        }
+        game.with_here(|game, lp| {
+            let Some(_event_loop) = scene(game, lp, flat) else {
+                sunrise_client_render::gfx::test_gpu::skip_or_fail(format_args!(
+                    "{name}: this adapter has no flat section draws"
+                ));
+                return;
+            };
+            let expected = [[255, 0, 0, 255], [255, 255, 0, 255], [0, 255, 0, 255]];
+            for (root, expected) in packs.iter().zip(expected) {
+                game.client.settings.sunrise.shader_pack = root.to_str().unwrap().to_owned();
+                assert_eq!(
+                    pack_frames(game, lp, shadow_drawn),
+                    expected,
+                    "{}",
+                    root.display()
+                );
+            }
+        })
     });
 }

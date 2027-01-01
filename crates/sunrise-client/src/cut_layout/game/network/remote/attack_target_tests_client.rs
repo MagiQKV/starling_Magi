@@ -1,5 +1,6 @@
 use crate::game::client_side::native_hotbar_slot::hotbar_slot_tests::{logged_in, sent};
 use crate::game::server_side::native_entity_refs::tests::with_client_game;
+use mod_api::__private::entity_types as vt;
 use std::sync::Arc;
 use sunrise_client_gameplay::game::remote::gamemode_actions_tests::add_entity;
 use sunrise_core::geometry::Vec3;
@@ -44,43 +45,54 @@ fn client_critical_hit_isolated() {
     let mods = vec![mod_api::ModEntry::new("crits", Box::new(Crits))].into();
     mod_platform::testing::with_mods(mods, || {
         with_client_game(|game| {
-            let mut reader = logged_in(game);
-            let at = Vec3::new(0.5, 65.0, 2.5);
-            add_entity(game, 201, "minecraft:zombie", [at.x, at.y, at.z]);
-            game.entities
-                .armor_stands
-                .push(ArmorStand::new(202, at, 0.0));
-            game.entities
-                .boats
-                .push(Boat::new(203, Arc::from("oak"), at, 0.0));
-            for (id, falling, heard) in [
-                (201, true, Some(("minecraft:zombie", true))),
-                (201, false, Some(("minecraft:zombie", false))),
-                (202, true, Some(("minecraft:armor_stand", true))),
-                (203, true, None),
-            ] {
-                game.client.hand_strength.ticker = 100;
-                let p = game.player.as_mut().unwrap();
-                p.ground.on_ground = !falling;
-                p.fall_distance = if falling { 1.0 } else { 0.0 };
-                sent(&mut reader);
-                HEARD.lock().unwrap().clear();
-                assert!(game.remote_attack_entity(id, 2.0), "entity {id}");
-                let heard_now = std::mem::take(&mut *HEARD.lock().unwrap());
-                let expected: Vec<Heard> = heard
-                    .map(|(kind, crit)| {
-                        let multiplier = if crit { 1.5 } else { 1.0 };
-                        (true, kind.to_owned(), crit, crit, multiplier)
-                    })
-                    .into_iter()
-                    .collect();
-                assert_eq!(heard_now, expected, "entity {id}, falling {falling}");
-                let packets = sent(&mut reader);
-                assert!(
-                    matches!(packets.as_slice(), [S::Attack(a)] if a.id == id),
-                    "entity {id}: {packets:?}"
+            game.with_here(|game, lp| {
+                let mut reader = logged_in(game, lp);
+                let at = Vec3::new(0.5, 65.0, 2.5);
+                add_entity(game, lp, 201, "minecraft:zombie", [at.x, at.y, at.z]);
+                let stand = ArmorStand::new(at, 0.0);
+                let bounds = stand.bounds_at(at);
+                let key =
+                    game.admit_object_replica(lp, 202, vt::ARMOR_STAND, at, [0.0, 0.0], bounds);
+                lp.common.lv.bodies.armor_stands.insert(key, stand);
+                let boat = Boat::new(Arc::from("oak"), at, 0.0);
+                let key = game.admit_object_replica(
+                    lp,
+                    203,
+                    boat.kind(),
+                    at,
+                    [0.0, 0.0],
+                    boat.bounds_at(at),
                 );
-            }
+                lp.common.lv.bodies.boats.insert(key, boat);
+                for (id, falling, heard) in [
+                    (201, true, Some(("minecraft:zombie", true))),
+                    (201, false, Some(("minecraft:zombie", false))),
+                    (202, true, Some(("minecraft:armor_stand", true))),
+                    (203, true, None),
+                ] {
+                    game.client.hand_strength.ticker = 100;
+                    let p = lp.common.pl.player.as_mut().unwrap();
+                    p.ground.on_ground = !falling;
+                    p.fall_distance = if falling { 1.0 } else { 0.0 };
+                    sent(&mut reader);
+                    HEARD.lock().unwrap().clear();
+                    assert!(game.remote_attack_entity(lp, id, 2.0), "entity {id}");
+                    let heard_now = std::mem::take(&mut *HEARD.lock().unwrap());
+                    let expected: Vec<Heard> = heard
+                        .map(|(kind, crit)| {
+                            let multiplier = if crit { 1.5 } else { 1.0 };
+                            (true, kind.to_owned(), crit, crit, multiplier)
+                        })
+                        .into_iter()
+                        .collect();
+                    assert_eq!(heard_now, expected, "entity {id}, falling {falling}");
+                    let packets = sent(&mut reader);
+                    assert!(
+                        matches!(packets.as_slice(), [S::Attack(a)] if a.id == id),
+                        "entity {id}: {packets:?}"
+                    );
+                }
+            })
         });
     });
 }

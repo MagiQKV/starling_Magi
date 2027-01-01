@@ -12,7 +12,7 @@ use {
 
 const VALUE_CODEC: AttachmentCodec<i32> = AttachmentCodec {
     encode: |n, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-    decode: |c, _| match c.get(&"n".into()) {
+    decode: |c, _| match c.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(mod_api::AttachmentError::Decode),
     },
@@ -20,7 +20,7 @@ const VALUE_CODEC: AttachmentCodec<i32> = AttachmentCodec {
 
 const VALUE_SYNC_CODEC: AttachmentSyncCodec<i32> = AttachmentSyncCodec {
     encode: |n, _, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-    decode: |c, _| match c.get(&"n".into()) {
+    decode: |c, _| match c.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(mod_api::AttachmentError::Decode),
     },
@@ -43,9 +43,10 @@ impl mod_api::Hooks for MirrorMod {
 
 fn values(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
     key: &AttachmentKey<i32>,
 ) -> Vec<i32> {
-    let host: &dyn Host = game;
+    let host: &dyn Host = &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp };
     let batch = mod_api::AttachmentQueries::capture(host, key).unwrap();
     let query = batch.query(key).unwrap();
     let scope = host.attachment_read_scope().unwrap();
@@ -57,16 +58,24 @@ fn values(
 fn client<'a>(game: &'a mut sunrise_client_gameplay::game::ClientGame<'_>) -> &'a mut Remote {
     game.client.remote.as_mut().unwrap()
 }
-fn sync(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, holder: Holder, value: i32) {
-    game.remote_attachment_sync(Message {
-        holder,
-        replace: true,
-        changes: vec![AttachmentSync {
-            namespace: "mirror".into(),
-            name: "value".into(),
-            value: Some([("n".into(), Tag::Int(value))].into()),
-        }],
-    });
+fn sync(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    holder: Holder,
+    value: i32,
+) {
+    game.remote_attachment_sync(
+        lp,
+        Message {
+            holder,
+            replace: true,
+            changes: vec![AttachmentSync {
+                namespace: "mirror".into(),
+                name: "value".into(),
+                value: Some([("n".into(), Tag::Int(value))].into()),
+            }],
+        },
+    );
 }
 #[test]
 #[ignore = "daily"]
@@ -79,80 +88,90 @@ fn synced_client_queries_follow_replacement_retirement_and_level_changes() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_client_game(|game| {
-            let value_key = key_slot
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("MirrorMod registered");
-            let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(pipe, "QueryMirror").unwrap();
-            let mut spawn = sunrise_protocol::packets::play::SpawnInfo {
-                dimension_type: 0,
-                dimension: "test:pocket".into(),
-                seed: 0,
-                game_type: 1,
-                previous_game_type: None,
-                debug: false,
-                flat: true,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            };
-            game.enter_remote_dimension(
-                &spawn,
-                RemoteDimensionEntry::Login,
-                sunrise_client_render::level_loading::Reason::Other,
-            );
-            client(game).logged_in = true;
-            assert!(values(game, &value_key).is_empty());
-            let host: &mut dyn Host = game;
-            value_key.set(host, Holder::Level, 73).unwrap();
-            assert_eq!(values(game, &value_key), [73]);
-            client(game).attachments.clear();
-            let host: &mut dyn Host = game;
-            assert_eq!(value_key.get(host, Holder::Level, Clone::clone), Ok(73));
-            assert_eq!(values(game, &value_key), [73]);
-            client(game).attachments.clear();
-            sync(game, Holder::Level, 41);
-            assert_eq!(values(game, &value_key), [41]);
-            let captured = mod_api::AttachmentQueries::capture(game, &value_key).unwrap();
-            let query = captured.query(&value_key).unwrap();
-            let row = query.iter().try_next().unwrap().unwrap();
-            assert_eq!(
-                row.holder,
-                mod_api::AttachmentHolder::Level(game.level("test:pocket").unwrap())
-            );
-            let token = row.write_token();
-            sync(game, Holder::Level, 42);
-            assert_eq!(values(game, &value_key), [42]);
-            assert_eq!(
-                row.with_value(game.attachment_frame_borrow(), |value| *value),
-                Ok(41)
-            );
-            client(game).attachments.remove(&Holder::Level);
-            assert!(values(game, &value_key).is_empty());
-            assert_eq!(
-                game.attachment_validate_write(token),
-                Err(mod_api::AttachmentRowError::StaleHolder)
-            );
-            sync(game, Holder::Chunk([1, 2]), 51);
-            assert_eq!(values(game, &value_key), [51]);
-            client(game).attachments.retain(|_, _| false);
-            assert!(values(game, &value_key).is_empty());
-            sync(game, Holder::Level, 61);
-            client(game).attachments.clear();
-            assert!(values(game, &value_key).is_empty());
-            sync(game, Holder::Level, 71);
-            spawn.dimension = "minecraft:the_nether".into();
-            game.enter_remote_dimension(
-                &spawn,
-                RemoteDimensionEntry::Login,
-                sunrise_client_render::level_loading::Reason::Other,
-            );
-            assert!(values(game, &value_key).is_empty());
-            assert!(game.client.remote.as_ref().unwrap().attachments.is_empty());
-            sync(game, Holder::Level, 81);
-            assert_eq!(values(game, &value_key), [81]);
+            game.with_here(|game, lp| {
+                let value_key = key_slot
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("MirrorMod registered");
+                let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, pipe, "QueryMirror").unwrap();
+                let mut spawn = sunrise_protocol::packets::play::SpawnInfo {
+                    dimension_type: 0,
+                    dimension: "test:pocket".into(),
+                    seed: 0,
+                    game_type: 1,
+                    previous_game_type: None,
+                    debug: false,
+                    flat: true,
+                    last_death: None,
+                    portal_cooldown: 0,
+                    sea_level: 63,
+                };
+                game.enter_remote_dimension(
+                    lp,
+                    &spawn,
+                    RemoteDimensionEntry::Login,
+                    sunrise_client_render::level_loading::Reason::Other,
+                );
+                client(game).logged_in = true;
+                assert!(values(game, lp, &value_key).is_empty());
+                let host: &mut dyn Host =
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp };
+                value_key.set(host, Holder::Level, 73).unwrap();
+                assert_eq!(values(game, lp, &value_key), [73]);
+                client(game).attachments.clear();
+                let host: &mut dyn Host =
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp };
+                assert_eq!(value_key.get(host, Holder::Level, Clone::clone), Ok(73));
+                assert_eq!(values(game, lp, &value_key), [73]);
+                client(game).attachments.clear();
+                sync(game, lp, Holder::Level, 41);
+                assert_eq!(values(game, lp, &value_key), [41]);
+                let captured = mod_api::AttachmentQueries::capture(
+                    &sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                    &value_key,
+                )
+                .unwrap();
+                let query = captured.query(&value_key).unwrap();
+                let row = query.iter().try_next().unwrap().unwrap();
+                assert_eq!(
+                    row.holder,
+                    mod_api::AttachmentHolder::Level(game.level(lp, "test:pocket").unwrap())
+                );
+                let token = row.write_token();
+                sync(game, lp, Holder::Level, 42);
+                assert_eq!(values(game, lp, &value_key), [42]);
+                assert_eq!(
+                    row.with_value(game.attachment_frame_borrow(), |value| *value),
+                    Ok(41)
+                );
+                client(game).attachments.remove(&Holder::Level);
+                assert!(values(game, lp, &value_key).is_empty());
+                assert_eq!(
+                    game.attachment_validate_write(&lp.common, token),
+                    Err(mod_api::AttachmentRowError::StaleHolder)
+                );
+                sync(game, lp, Holder::Chunk([1, 2]), 51);
+                assert_eq!(values(game, lp, &value_key), [51]);
+                client(game).attachments.retain(|_, _| false);
+                assert!(values(game, lp, &value_key).is_empty());
+                sync(game, lp, Holder::Level, 61);
+                client(game).attachments.clear();
+                assert!(values(game, lp, &value_key).is_empty());
+                sync(game, lp, Holder::Level, 71);
+                spawn.dimension = "minecraft:the_nether".into();
+                game.enter_remote_dimension(
+                    lp,
+                    &spawn,
+                    RemoteDimensionEntry::Login,
+                    sunrise_client_render::level_loading::Reason::Other,
+                );
+                assert!(values(game, lp, &value_key).is_empty());
+                assert!(game.client.remote.as_ref().unwrap().attachments.is_empty());
+                sync(game, lp, Holder::Level, 81);
+                assert_eq!(values(game, lp, &value_key), [81]);
+            });
         });
     });
 }

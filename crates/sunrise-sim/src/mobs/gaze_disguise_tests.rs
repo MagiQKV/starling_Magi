@@ -32,7 +32,7 @@ fn gaze_cases(replace_tag: bool) {
                     ]
                 } {
                     for id in ["minecraft:enderman", "minecraft:creaking"] {
-                        let mut m = Mob::new(
+                        let mut m = crate::mobs::TestMob::new(
                             1,
                             std::sync::Arc::new(types.types[id].clone()),
                             Vec3::new(0.5, 64.0, 0.5),
@@ -40,7 +40,7 @@ fn gaze_cases(replace_tag: bool) {
                         );
                         let mut p = test_player(Vec3::new(2.5, 64.0, 0.5));
                         p.head = head.map(Into::into);
-                        let dy = m.eye_y() - p.eye[1];
+                        let dy = m.eye_y(&m.base) - p.eye[1];
                         let len = (4.0 + dy * dy).sqrt();
                         p.look = [-2.0 / len, dy / len, 0.0];
                         let mut world = w.clone();
@@ -48,7 +48,7 @@ fn gaze_cases(replace_tag: bool) {
                         world.player = Some(p);
                         if id == "minecraft:enderman" {
                             assert_eq!(
-                                crate::mobs::enderman::stared_at(&m, &world),
+                                crate::mobs::enderman::stared_at(&m.mob, &m.base, &world),
                                 !disguised,
                                 "{head:?}"
                             );
@@ -59,7 +59,13 @@ fn gaze_cases(replace_tag: bool) {
                                 .set_list(vec![Who::Player]);
                             m.extra.flag = true;
                             assert_eq!(
-                                check_can_move(&mut m, &world, &mut Vec::new()),
+                                check_can_move(
+                                    &mut m.mob,
+                                    &mut m.base,
+                                    m.synced.read(),
+                                    &world,
+                                    &mut Vec::new()
+                                ),
                                 disguised,
                                 "{head:?}"
                             );
@@ -105,6 +111,8 @@ impl crate::mobs::MobHooks for Flip {
     fn living_change_target(
         &self,
         _: &mut Mob,
+        _: &mut crate::store::base::EntityBase,
+        _: crate::mobs::MobSyncedRef<'_>,
         _: &MobWorld<'_>,
         _: bool,
         _: Option<Who>,
@@ -131,7 +139,7 @@ fn a_mods_gaze_disguise_answer_rules_the_enderman_and_the_creaking() {
                 let hook = Flip(Default::default());
                 for (head, vanilla) in [(Some("minecraft:carved_pumpkin"), true), (None, false)] {
                     for (id, observer) in [("minecraft:enderman", 7), ("minecraft:creaking", 8)] {
-                        let mut m = Mob::new(
+                        let mut m = crate::mobs::TestMob::new(
                             observer,
                             std::sync::Arc::new(types.types[id].clone()),
                             Vec3::new(0.5, 64.0, 0.5),
@@ -139,7 +147,7 @@ fn a_mods_gaze_disguise_answer_rules_the_enderman_and_the_creaking() {
                         );
                         let mut p = test_player(Vec3::new(2.5, 64.0, 0.5));
                         p.head = head.map(Into::into);
-                        let dy = m.eye_y() - p.eye[1];
+                        let dy = m.eye_y(&m.base) - p.eye[1];
                         let len = (4.0 + dy * dy).sqrt();
                         p.look = [-2.0 / len, dy / len, 0.0];
                         let mut world = w.clone();
@@ -148,7 +156,7 @@ fn a_mods_gaze_disguise_answer_rules_the_enderman_and_the_creaking() {
                         hook.0.lock().unwrap().clear();
                         if id == "minecraft:enderman" {
                             assert_eq!(
-                                crate::mobs::enderman::stared_at(&m, &world),
+                                crate::mobs::enderman::stared_at(&m.mob, &m.base, &world),
                                 vanilla,
                                 "{head:?}"
                             );
@@ -159,7 +167,13 @@ fn a_mods_gaze_disguise_answer_rules_the_enderman_and_the_creaking() {
                                 .set_list(vec![Who::Player]);
                             m.extra.flag = true;
                             assert_eq!(
-                                check_can_move(&mut m, &world, &mut Vec::new()),
+                                check_can_move(
+                                    &mut m.mob,
+                                    &mut m.base,
+                                    m.synced.read(),
+                                    &world,
+                                    &mut Vec::new()
+                                ),
                                 !vanilla,
                                 "{head:?}"
                             );
@@ -168,7 +182,7 @@ fn a_mods_gaze_disguise_answer_rules_the_enderman_and_the_creaking() {
                     }
                 }
                 // A dormant creaking wakes whatever the player wears: it doesn't ask.
-                let mut m = Mob::new(
+                let mut m = crate::mobs::TestMob::new(
                     9,
                     std::sync::Arc::new(types.types["minecraft:creaking"].clone()),
                     Vec3::new(0.5, 64.0, 0.5),
@@ -182,7 +196,13 @@ fn a_mods_gaze_disguise_answer_rules_the_enderman_and_the_creaking() {
                 world.player = Some(test_player(Vec3::new(30.5, 64.0, 0.5)));
                 world.mob_hooks = Some(&hook);
                 hook.0.lock().unwrap().clear();
-                check_can_move(&mut m, &world, &mut Vec::new());
+                check_can_move(
+                    &mut m.mob,
+                    &mut m.base,
+                    m.synced.read(),
+                    &world,
+                    &mut Vec::new(),
+                );
                 assert!(
                     hook.0.lock().unwrap().is_empty(),
                     "a dormant creaking doesn't ask"

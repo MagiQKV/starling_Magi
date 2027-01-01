@@ -1,0 +1,2 @@
+# The item a thrown projectile carries reaches guests (#6916): boots a server fixture in a child process.
+sunrise-gameplay game::server_side::lan_entities::tests::a_throwables_own_item_is_sent_to_guests lib daily child-process

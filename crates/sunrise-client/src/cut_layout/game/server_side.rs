@@ -19,6 +19,9 @@ pub(crate) mod cauldron_underwater_tests;
 #[path = "administration/clone_dimensions_tests.rs"]
 pub(crate) mod clone_dimensions_tests;
 #[cfg(test)]
+#[path = "modding/container_refusal_tests.rs"]
+pub(crate) mod container_refusal_tests;
+#[cfg(test)]
 #[path = "runtime/core_tests_server.rs"]
 pub(crate) mod core_tests_server;
 #[cfg(test)]
@@ -96,9 +99,6 @@ pub(crate) mod item_void_tests;
 #[cfg(any(test, feature = "parity-fixtures"))]
 #[path = "entities/kill_die_vibration_tests.rs"]
 pub(crate) mod kill_die_vibration_tests;
-#[cfg(test)]
-#[path = "entities/knot_residency_tests.rs"]
-pub(crate) mod knot_residency_tests;
 #[cfg(test)]
 #[path = "network/lan_menus_tests.rs"]
 pub(crate) mod lan_menus_tests;
@@ -258,9 +258,6 @@ pub(crate) mod play_ping_tests;
 #[cfg(test)]
 #[path = "blocks/player_destroy_tests.rs"]
 pub(crate) mod player_destroy_tests;
-#[cfg(test)]
-#[path = "entities/player_residency_tests.rs"]
-pub(crate) mod player_residency_tests;
 #[cfg(test)]
 #[path = "world/player_save_projection_tests.rs"]
 pub(crate) mod player_save_projection_tests;
@@ -878,9 +875,6 @@ pub(crate) mod explosion_detonate;
 
 #[path = "entities/explosion.rs"]
 pub(crate) mod explosion;
-
-#[path = "entities/entity_residency.rs"]
-pub(crate) mod entity_residency;
 
 #[path = "entities/entity.rs"]
 pub(crate) mod entity_server;

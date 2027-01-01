@@ -12,7 +12,7 @@ use sunrise_client::{
 };
 use sunrise_core::{
     position::{BlockPos, ChunkPos},
-    random::LegacyRandom,
+    random::{LegacyRandom, LevelRandom},
 };
 use sunrise_world::{
     fluid::FluidKind,
@@ -22,7 +22,7 @@ use sunrise_world::{
 
 struct Air {
     reads: RefCell<Vec<BlockPos>>,
-    random: LegacyRandom,
+    random: LevelRandom,
     speed: i32,
 }
 impl sunrise_world::level::BlockEntityNeighbors for Air {}
@@ -37,7 +37,7 @@ impl LevelAccess for Air {
     fn is_loaded(&self, _: BlockPos) -> bool {
         true
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -69,7 +69,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         ticks.random_tick_value = words.next().ok_or("no randValue")?.parse()?;
         let mut level = Air {
             reads: RefCell::default(),
-            random: LegacyRandom::new(0),
+            random: LevelRandom::for_level(LegacyRandom::new(0)),
             speed: words.next().ok_or("no speed")?.parse()?,
         };
         let mut chunk = Arc::new(Chunk::empty(0, 0));

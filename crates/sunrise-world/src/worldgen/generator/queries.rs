@@ -105,5 +105,5 @@ pub struct DecorateStats {
     /// Their partial writes are kept, as each root reseeds its own random.
     pub failed: usize,
     /// Identifiers of skipped or failed roots, for diagnostics.
-    pub skipped: BTreeSet<String>,
+    pub skipped: BTreeSet<String>, // LOOKUP
 }

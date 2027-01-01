@@ -9,7 +9,7 @@ pub struct ActiveEffects<H> {
     pub dirty: bool,
     /// Native activeEffects is exposed by getActiveEffectsMap. Direct mutations
     /// bypass lifecycle notifications, but retain the map's iterator semantics.
-    pub entries: JavaHashMap<H, EffectInstance<H>>,
+    pub entries: JavaHashMap<H, EffectInstance<H>>, // ORDER: LivingEntity.activeEffects
 }
 impl<H: JavaKey> Default for ActiveEffects<H> {
     fn default() -> Self {

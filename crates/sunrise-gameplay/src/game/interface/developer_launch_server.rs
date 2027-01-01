@@ -7,6 +7,7 @@ impl crate::game::ServerGame<'_> {
     /// host's own profile reserved) or for a dedicated server (no host).
     pub fn lan_host(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         settings: LanSettings,
         net: NetConfig,
         config: HubConfig,
@@ -16,6 +17,6 @@ impl crate::game::ServerGame<'_> {
                 sunrise_game_data::lang::get("sunrise.developer_offline.single_player").into(),
             );
         }
-        self.start_lan_hub(settings, net, config)
+        self.start_lan_hub(lp, settings, net, config)
     }
 }

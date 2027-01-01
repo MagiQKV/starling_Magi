@@ -46,6 +46,14 @@ Feature → files → harness for the most-changed areas: [docs/architecture.md]
 - **Controllers reach what registers.** Draw controls with a registering helper (`ui::button`, `settings_shell::foot_button`); `graphics_style::button` and `screen_draw::button` only paint, and registering one part of a screen ends its crosshair, so register all of it.
 - **Render passes keep HDR's light.** A pass that reads, filters or redraws the world's picture (upscaling,
   anti-aliasing, sharpening, frame generation, post effects, captures) follows [docs/hdr-passes.md](docs/hdr-passes.md).
+- **Vanilla's arithmetic, randomness, data, order and decoding have one owner each.** Use `sunrise_core::mth` for `Mth`
+  and `sunrise_core::jmath` for `Math`, never std float math or a local angle wrap. Draw randomness from a named owner
+  (`EntityRandom`, `LevelRandom` and their siblings), borrowed with `get`/`get_mut`: owners have no `Deref`, and a
+  fresh entity takes `fresh_entity_random()`. Read vanilla tag and id lists from data, not literals. Use a Java
+  collection port where order is observable and mark each map or set `ORDER:` or `LOOKUP`. A decoder refuses bad
+  data, or cites the vanilla default it applies. Each rule has a shrink-only ratchet in `tools/ci/` (`check_java_math.py`,
+  `check_random_sources.py`, `check_hardcoded_data.py`, `check_iteration_order.py`, `check_java_strings.py`,
+  `no_silent_fallback.py`, `vanilla_rule_owners.py`), configured by `tools/ci/practices_manifest.toml`; a baseline only shrinks.
 - **Docs say where and how, not how many.** Point to where a thing lives and the command that lists or measures it.
   Don't write counts, growing lists, timings or current status into a doc: they go stale, and the next agent
   spends a turn fixing them.

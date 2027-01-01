@@ -5,9 +5,22 @@ use std::sync::{
 };
 use sunrise_core::random::RandomSource;
 use sunrise_gameplay::game::native_entity_refs::tests::with_resident_game;
+use sunrise_gameplay::game::server_side::ServerTurn;
 use sunrise_gameplay_common::game::creatures::{
     Arc, Hit, Mob, Projectile, ProjectileKind, Species, Vec3, Who,
 };
+use sunrise_sim::mobs::MobSyncedWork;
+use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+use sunrise_sim::store::cold::ColdBase;
+use sunrise_sim::store::key::EntityKey;
+
+fn entity_key(lp: &ServerTurn, id: u32) -> Option<EntityKey> {
+    lp.common
+        .lv
+        .store
+        .by_id(mod_api::EntityId::new(id)?)?
+        .entity_key()
+}
 
 pub(crate) struct PearlProbe {
     pub mode: Arc<AtomicU8>,
@@ -25,7 +38,7 @@ impl Hooks for PearlProbe {
         host: &mut dyn ServerHost,
         event: &mut EnderPearlTeleportEvent<'_>,
     ) -> Flow {
-        self.owners.lock().unwrap().push(event.owner.id());
+        self.owners.lock().unwrap().push(event.owner.id().get());
         assert_eq!(event.owner.position(host), Some(event.from));
         assert_eq!(
             event.damage, 0.0,
@@ -60,7 +73,12 @@ impl Hooks for PlayerPearlProbe {
         event: &mut EnderPearlTeleportEvent<'_>,
     ) -> Flow {
         assert_eq!(
-            host.players().acting_player().unwrap().entity(),
+            host.players()
+                .acting_player()
+                .unwrap()
+                .body(&*host)
+                .unwrap()
+                .entity(),
             event.owner
         );
         assert_eq!(event.damage, 5.0);
@@ -111,79 +129,126 @@ pub(crate) fn run_mob_pearls_use_the_hook_and_recheck_listener_writes_without_pl
     .into();
     mod_api::testing::engine_platform::with_mods(mods, || {
         with_resident_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            for action in 0..4 {
-                mode.store(action, Ordering::SeqCst);
-                let id = 40 + u32::from(action);
-                let from = Vec3::new(0.0, 65.0, 0.0);
-                let ty = game.res.mob_types().get("minecraft:cow").unwrap().clone();
-                let mut mob = Mob::new(id, ty, from, 37.0);
-                mob.head_pitch = -12.0;
-                mob.previous_yaw = -10.0;
-                mob.previous_head_pitch = 20.0;
-                mob.core.velocity = Vec3::new(0.5, -0.25, 0.75);
-                mob.fall_distance = 9.0;
-                let health = mob.health;
-                game.entities.mobs.push(mob);
-                let mut pearl = Projectile::new(
-                    ProjectileKind::EnderPearl,
-                    Vec3::new(6.0, 75.0, 6.0),
-                    Some(Who::Mob(id)),
-                );
-                pearl.core.id = 100 + id;
-                let mut expected_random = game.world.random.clone();
-                game.projectile_hit(
-                    &pearl,
-                    Hit::Block {
-                        pos: [6, 75, 6],
-                        at: pearl.core.position,
-                        face: [0; 3],
-                    },
-                )
-                .unwrap();
-                assert_eq!(
-                    game.world.random.next_long(),
-                    expected_random.next_long(),
-                    "mob pearl handling makes no player endermite draw"
-                );
-                let mob = game
-                    .entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.core.id == id && !m.removed);
-                match action {
-                    0 => {
-                        let m = mob.unwrap();
-                        assert_eq!(m.core.position, from);
-                        assert_eq!(m.fall_distance, 9.0);
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                for action in 0..4 {
+                    mode.store(action, Ordering::SeqCst);
+                    let id = 40 + u32::from(action);
+                    let from = Vec3::new(0.0, 65.0, 0.0);
+                    let ty = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+                    let mut mob = Mob::new(ty, 37.0);
+                    let mut old = mob.server_old();
+                    old.yaw = -10.0;
+                    old.pitch = 20.0;
+                    mob.set_server_old(old);
+                    let mut base = EntityBase::new(
+                        mod_api::EntityId::new(id).unwrap(),
+                        mob.kind.type_key,
+                        [0, 0, 0, id as i32],
+                        from,
+                        DEFAULT_MAX_AIR,
+                    );
+                    base.yaw = 37.0;
+                    base.pitch = -12.0;
+                    base.fall_distance = 9.0;
+                    base.velocity = Vec3::new(0.5, -0.25, 0.75);
+                    let synced = MobSyncedWork::for_mob(&mob, None);
+                    let health = synced.health();
+                    game.admit_new_mob_with_synced(lp, base, ColdBase::new(), mob, &synced);
+                    let pearl = Projectile::new(
+                        ProjectileKind::EnderPearl,
+                        Vec3::new(6.0, 75.0, 6.0),
+                        Some(Who::Mob(id)),
+                    );
+                    let (pearl_key, _) = game
+                        .add_projectile(
+                            lp,
+                            pearl.clone(),
+                            Vec3::ZERO,
+                            sunrise_sim::save::Constructed::from_random(
+                                sunrise_core::random::EntityRandom::own(
+                                    sunrise_core::random::LegacyRandom::new(i64::from(action)),
+                                ),
+                            ),
+                        )
+                        .unwrap();
+                    let pearl_at = lp.common.lv.store.base(pearl_key).unwrap().position();
+                    let mut expected_random = lp.common.lv.world.random.get().clone();
+                    game.projectile_hit(
+                        lp,
+                        pearl_key,
+                        &pearl,
+                        Hit::Block {
+                            pos: [6, 75, 6],
+                            at: pearl_at,
+                            face: [0; 3],
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        lp.common.lv.world.random.get_mut().next_long(),
+                        expected_random.next_long(),
+                        "mob pearl handling makes no player endermite draw"
+                    );
+                    let mob_key = entity_key(lp, id).filter(|&key| {
+                        lp.common.lv.bodies.mobs.get(key).is_some()
+                            && lp
+                                .common
+                                .lv
+                                .store
+                                .base(key)
+                                .is_some_and(|b| !b.is_removed())
+                    });
+                    let mob = mob_key.and_then(|key| {
+                        Some((
+                            lp.common.lv.store.base(key)?,
+                            lp.common.lv.bodies.mobs.get(key)?,
+                        ))
+                    });
+                    match action {
+                        0 => {
+                            let (base, _) = mob.unwrap();
+                            assert_eq!(base.position(), from);
+                            assert_eq!(base.fall_distance, 9.0);
+                        }
+                        1 => {
+                            let (base, m) = mob.unwrap();
+                            assert_eq!(base.position(), Vec3::new(12.0, 80.0, -4.0));
+                            assert_eq!(base.velocity, Vec3::ZERO);
+                            assert_eq!(base.fall_distance, 0.0);
+                            assert_eq!((base.yaw, base.pitch), (37.0, -12.0));
+                            let old = m.server_old();
+                            assert_eq!((old.yaw, old.pitch), (37.0, -12.0));
+                            assert_eq!(
+                                sunrise_sim::mobs::mob_synced_ref(
+                                    &lp.common.lv.store,
+                                    mob_key.unwrap()
+                                )
+                                .unwrap()
+                                .health(),
+                                health
+                            );
+                        }
+                        2 => assert_eq!(mob.unwrap().0.position(), Vec3::new(3.0, 70.0, 3.0)),
+                        3 => assert!(mob.is_none()),
+                        _ => unreachable!(),
                     }
-                    1 => {
-                        let m = mob.unwrap();
-                        assert_eq!(m.core.position, Vec3::new(12.0, 80.0, -4.0));
-                        assert_eq!(m.core.velocity, Vec3::ZERO);
-                        assert_eq!(m.fall_distance, 0.0);
-                        assert_eq!((m.yaw, m.head_pitch), (37.0, -12.0));
-                        assert_eq!((m.previous_yaw, m.previous_head_pitch), (37.0, -12.0));
-                        assert_eq!(m.health, health);
-                    }
-                    2 => assert_eq!(mob.unwrap().core.position, Vec3::new(3.0, 70.0, 3.0)),
-                    3 => assert!(mob.is_none()),
-                    _ => unreachable!(),
+                    assert!(
+                        !lp.common
+                            .lv
+                            .bodies
+                            .mobs
+                            .iter()
+                            .any(|(_, m)| m.species() == Species::Endermite)
+                    );
+                    assert_eq!(
+                        *command_teleports.lock().unwrap(),
+                        if action < 2 { vec![] } else { vec![42] },
+                        "only the listener's explicit teleport emits the command notification"
+                    );
                 }
-                assert!(
-                    !game
-                        .entities
-                        .mobs
-                        .iter()
-                        .any(|m| m.species() == Species::Endermite)
-                );
-                assert_eq!(
-                    *command_teleports.lock().unwrap(),
-                    if action < 2 { vec![] } else { vec![42] },
-                    "only the listener's explicit teleport emits the command notification"
-                );
-            }
-            assert_eq!(*owners.lock().unwrap(), [40, 41, 42, 43]);
+                assert_eq!(*owners.lock().unwrap(), [40, 41, 42, 43]);
+            });
         })
     });
 }

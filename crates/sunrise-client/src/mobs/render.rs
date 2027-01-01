@@ -3,7 +3,7 @@
 //! scale, and extra layers (sheep wool, spider eyes, drowned/stray outer
 //! layers, villager overlays, collars...).
 use super::{
-    Mob, ModelNormals, Part, Species,
+    Mob, MobSyncedRef, ModelNormals, OldLiving, Part, Species,
     anim::{self, Poses},
     living::wrap,
     skin::Paint,
@@ -13,6 +13,7 @@ use crate::mobs_render::{ClientMobData, ClientMobModels, ClientMobRender, Client
 use std::borrow::Cow;
 use std::f32::consts::PI;
 use sunrise_core::geometry::trig::Mth;
+use sunrise_sim::store::base::EntityBase;
 
 mod frame_model;
 use frame_model::FrameBody;
@@ -37,10 +38,25 @@ macro_rules! replaced {
     };
 }
 
+/// What a mob rides and whether it carries a rider, from the client's riding graph by wire id.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Riding {
+    /// The wire id of the vehicle the mob rides (`getVehicle`).
+    pub vehicle: Option<u32>,
+    /// Whether a player or a mob rides it.
+    pub ridden: bool,
+}
+
 /// Immutable resources and the optional frame-local gameplay animation observer.
 /// Ordinary tools and probes use `ClientMobRender` directly, with no callbacks.
 pub trait RenderDataSource {
     fn mob_tables(&self) -> ClientMobRender<'_>;
+    /// The riding graph's answer for the mob with wire id `id`.
+    fn riding(&self, _id: u32) -> Riding {
+        Riding::default()
+    }
+    /// `getRenderOffset` (owner: `mob_render_offset` in `game_client.rs`) of `m` this frame, sampled once and shared by its model, shadow and flames.
+    fn render_offset(&self, m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3;
     fn synced_flags(&self, _id: u32) -> super::cem_anim::SyncedFlags {
         super::cem_anim::SyncedFlags::default()
     }
@@ -48,12 +64,12 @@ pub trait RenderDataSource {
         self.mob_tables().data
     }
     /// Equipment asset layers, resolved by the resource owner after the slot gate.
-    fn equipment_layers(&self, _mob: &Mob) -> Vec<Layer> {
+    fn equipment_layers(&self, _mob: &Mob, _synced: MobSyncedRef<'_>) -> Vec<Layer> {
         Vec::new()
     }
     /// Default material inventory for random-texture selection, without frame callbacks.
-    fn equipment_inventory(&self, mob: &Mob) -> Vec<Layer> {
-        self.equipment_layers(mob)
+    fn equipment_inventory(&self, mob: &Mob, synced: MobSyncedRef<'_>) -> Vec<Layer> {
+        self.equipment_layers(mob, synced)
     }
     fn humanoid_setup(&self) -> Option<&dyn anim::HumanoidSetup> {
         None
@@ -107,6 +123,9 @@ pub trait ModelPosed {
     fn posed(
         &self,
         mob: &Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
         partial: f32,
         camera: Option<glam::DVec3>,
         layer: &str,
@@ -137,6 +156,9 @@ pub fn native_living_model_posed(
 /// registered it under its own namespace; the default body is `<entity>#main`.
 fn model_posed(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     partial: f32,
     camera: Option<glam::DVec3>,
     data: &dyn RenderDataSource,
@@ -162,6 +184,9 @@ fn model_posed(
     };
     observer.posed(
         m,
+        base,
+        old,
+        synced,
         partial,
         camera,
         &location,
@@ -315,17 +340,20 @@ pub fn jeb_wool_rgb(age: f32) -> u32 {
     mix(16) | mix(8) | mix(0)
 }
 pub use super::villager::VILLAGER_TYPES;
-/// The saddle layer texture.
-fn saddle_texture(s: Species) -> &'static str {
-    match s {
-        Species::Donkey => "entity/equipment/donkey_saddle/saddle",
-        Species::Mule => "entity/equipment/mule_saddle/saddle",
-        Species::SkeletonHorse => "entity/equipment/skeleton_horse_saddle/saddle",
-        Species::ZombieHorse => "entity/equipment/zombie_horse_saddle/saddle",
-        Species::Camel => "entity/equipment/camel_saddle/saddle",
-        Species::CamelHusk => "entity/equipment/camel_husk_saddle/saddle",
-        _ => "entity/equipment/horse_saddle/saddle",
+/// `WolfArmorLayer.maybeRenderCracks`: the crack texture of the worn wolf armour's damage against its `max_damage` (`Crackiness.WOLF_ARMOR`).
+pub fn wolf_armor_cracks(armor: &crate::items::ItemStack, max_damage: i32) -> Option<&'static str> {
+    if max_damage <= 0 {
+        return None;
     }
+    let left = (max_damage - armor.damage as i32) as f32 / max_damage as f32;
+    [
+        (0.32, "entity/wolf/wolf_armor_crackiness_high"),
+        (0.69, "entity/wolf/wolf_armor_crackiness_medium"),
+        (0.95, "entity/wolf/wolf_armor_crackiness_low"),
+    ]
+    .into_iter()
+    .find(|(threshold, _)| left < *threshold)
+    .map(|(_, texture)| texture)
 }
 
 fn baby_or<'a>(
@@ -356,14 +384,26 @@ pub fn avatar(m: &Mob) -> bool {
 pub fn layers_shown(m: &Mob) -> bool {
     !(avatar(m) && m.extra.spectator)
 }
+/// `MobRenderer.checkMagicName`: whether the synced custom name's plain text is exactly `name`.
+pub fn custom_name_is(synced: MobSyncedRef<'_>, name: &str) -> bool {
+    synced
+        .custom_name()
+        .and_then(sunrise_sim::entity_nbt::decode_custom_name_text)
+        .is_some_and(|text| text.plain() == name)
+}
 /// The model layer key and texture for the mob's body.
-pub fn body<'a>(m: &'a Mob, visuals: &'a ClientMobVisuals) -> (Cow<'static, str>, Cow<'a, str>) {
-    body_with_variants(m, visuals, None)
+pub fn body<'a>(
+    m: &'a Mob,
+    synced: MobSyncedRef<'_>,
+    visuals: &'a ClientMobVisuals,
+) -> (Cow<'static, str>, Cow<'a, str>) {
+    body_with_variants(m, synced, visuals, None)
 }
 
 /// [`body`] with the synced or world variant tables for registry-backed textures.
 pub fn body_with_variants<'a>(
     m: &'a Mob,
+    synced: MobSyncedRef<'_>,
     visuals: &'a ClientMobVisuals,
     variants: Option<&super::variants::VariantTables>,
 ) -> (Cow<'static, str>, Cow<'a, str>) {
@@ -414,7 +454,7 @@ pub fn body_with_variants<'a>(
         }
         S::Wolf => (
             baby_or(m, visuals, "wolf#main", "wolf_baby#main"),
-            super::tame::texture(m, variants).into(),
+            super::tame::texture(m, synced, variants).into(),
         ),
         S::Panda => (
             baby_or(m, visuals, "panda#main", "panda_baby#main"),
@@ -429,9 +469,14 @@ pub fn body_with_variants<'a>(
             },
         ),
         S::Nautilus | S::ZombieNautilus => (
-            super::nautilus::model(m, variants, visuals.layer("nautilus_baby#main").is_some())
-                .into(),
-            super::nautilus::texture(m, variants).into(),
+            super::nautilus::model(
+                m,
+                synced,
+                variants,
+                visuals.layer("nautilus_baby#main").is_some(),
+            )
+            .into(),
+            super::nautilus::texture(m, synced, variants).into(),
         ),
         S::SulfurCube => {
             let (model, texture) = super::sulfur_cube::body(m);
@@ -458,12 +503,12 @@ pub fn body_with_variants<'a>(
         ),
         S::Cat => (
             baby_or(m, visuals, "cat#main", "cat_baby#main"),
-            super::tame::cat_texture(m, variants).into(),
+            super::tame::cat_texture(m, synced, variants).into(),
         ),
         S::Frog => {
             let texture = variants
                 .and_then(|v| {
-                    let r = m.frog_variant(&v.frog)?;
+                    let r = synced.species().and_then(|s| s.frog_variant())?;
                     Some(v.frog.get(r)?.texture().to_owned())
                 })
                 .unwrap_or_default();
@@ -472,7 +517,7 @@ pub fn body_with_variants<'a>(
         // RabbitRenderer.getTextureLocation: the Toast name tag, else the
         // variant (the killer bunny's id is 99).
         S::Rabbit => {
-            let name = if m.custom_name.as_deref() == Some("Toast") {
+            let name = if custom_name_is(synced, "Toast") {
                 "toast"
             } else {
                 match m.extra.variant {
@@ -557,7 +602,11 @@ pub fn body_with_variants<'a>(
             if let Some(table) = variants.map(|v| &v.pig)
                 && !table.is_empty()
             {
-                if let Some(entry) = m.pig_variant(table).and_then(|r| table.get(r)) {
+                if let Some(entry) = synced
+                    .species()
+                    .and_then(|s| s.pig_variant())
+                    .and_then(|r| table.get(r))
+                {
                     (
                         entry.model_key(baby).into(),
                         entry.texture(baby).to_owned().into(),
@@ -579,7 +628,11 @@ pub fn body_with_variants<'a>(
             if let Some(table) = variants.map(|v| &v.cow)
                 && !table.is_empty()
             {
-                if let Some(entry) = m.cow_variant(table).and_then(|r| table.get(r)) {
+                if let Some(entry) = synced
+                    .species()
+                    .and_then(|s| s.cow_variant())
+                    .and_then(|r| table.get(r))
+                {
                     (
                         entry.model_key(baby).into(),
                         entry.texture(baby).to_owned().into(),
@@ -609,7 +662,11 @@ pub fn body_with_variants<'a>(
             if let Some(table) = variants.map(|v| &v.chicken)
                 && !table.is_empty()
             {
-                if let Some(entry) = m.chicken_variant(table).and_then(|r| table.get(r)) {
+                if let Some(entry) = synced
+                    .species()
+                    .and_then(|s| s.chicken_variant())
+                    .and_then(|r| table.get(r))
+                {
                     (
                         entry.model_key(baby).into(),
                         entry.texture(baby).to_owned().into(),
@@ -768,7 +825,7 @@ pub fn body_color(m: &Mob, alpha: f32) -> u32 {
 }
 /// Extra render layers drawn over the body with the same pose. `age` is the
 /// render state's `ageInTicks` (`Mob.age` plus the partial tick).
-pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
+pub fn layers(m: &Mob, synced: MobSyncedRef<'_>, age: f32) -> Vec<Layer> {
     use Species as S;
     let mut v = Vec::new();
     if avatar(m) {
@@ -795,37 +852,13 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
         })
     }
     match m.species() {
-        // WolfArmorLayer, then WolfCollarLayer.
+        // WolfCollarLayer; the armour and its cracks are equipment layers.
         S::Wolf if m.extra.tame => {
             let (model, texture) = if m.is_baby() {
                 ("wolf_baby#main", "entity/wolf/wolf_collar_baby")
             } else {
                 ("wolf#main", "entity/wolf/wolf_collar")
             };
-            // The armor, then the cracks of its damage (`Crackiness.WOLF_ARMOR`).
-            if !m.is_baby() && m.extra.body_id() == Some("minecraft:wolf_armor") {
-                let left = (super::WOLF_ARMOR_DURABILITY - m.extra.body_damage()) as f32
-                    / super::WOLF_ARMOR_DURABILITY as f32;
-                push(
-                    &mut v,
-                    "wolf_armor#main",
-                    "entity/equipment/wolf_body/armadillo_scute",
-                    white,
-                    false,
-                );
-                let crack = [(0.32, "high"), (0.69, "medium"), (0.95, "low")]
-                    .iter()
-                    .find(|(t, _)| left < *t);
-                if let Some((_, level)) = crack {
-                    push(
-                        &mut v,
-                        "wolf_armor#main",
-                        interned(format_args!("entity/wolf/wolf_armor_crackiness_{level}")),
-                        white,
-                        false,
-                    );
-                }
-            }
             push(
                 &mut v,
                 model,
@@ -833,40 +866,6 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 abgr(dye(m.extra.color as usize)),
                 false,
             );
-        }
-        // SimpleEquipmentLayer: the harness over the body.
-        S::HappyGhast => {
-            let harness = m
-                .extra
-                .body_id()
-                .and_then(super::happy_ghast::harness_texture);
-            if !m.is_baby()
-                && let Some(texture) = &harness
-            {
-                push(
-                    &mut v,
-                    "happy_ghast_harness#main",
-                    texture.clone(),
-                    white,
-                    false,
-                );
-            }
-            // RopesLayer: the ropes over a harnessed body while the ghast
-            // holds a quad lead (`isLeashHolder`), the baby's model for a baby.
-            if harness.is_some() && super::happy_ghast::is_leash_holder(m) {
-                let model = if m.is_baby() {
-                    "happy_ghast_baby_ropes#main"
-                } else {
-                    "happy_ghast_ropes#main"
-                };
-                push(
-                    &mut v,
-                    model,
-                    "entity/ghast/happy_ghast_ropes",
-                    white,
-                    false,
-                );
-            }
         }
         // BreezeWindLayer and BreezeEyesLayer. The wind layer's texture
         // scrolls (`RenderTypes.breezeWind`): the offset is taken inside the
@@ -897,7 +896,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 push(&mut v, model, texture, white, false);
             }
         }
-        // HorseMarkingLayer and the saddle; the body armour is an equipment layer.
+        // HorseMarkingLayer; the body armour and saddle are equipment layers.
         s if super::equine::is_equine(s) => {
             let name = super::equine::model_name(s);
             let body = if m.is_baby() {
@@ -908,31 +907,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
             if let Some(tex) = super::equine::markings(m) {
                 push(&mut v, body, tex, white, false);
             }
-            if m.extra.saddled() && !m.is_baby() {
-                push(
-                    &mut v,
-                    interned(format_args!("{name}#saddle")),
-                    saddle_texture(s),
-                    white,
-                    false,
-                );
-            }
         }
-        // SimpleEquipmentLayer: pig and strider saddles.
-        S::Pig if m.extra.saddled() && !m.is_baby() => push(
-            &mut v,
-            "pig#saddle",
-            "entity/equipment/pig_saddle/saddle",
-            white,
-            false,
-        ),
-        S::Strider if m.extra.saddled() && !m.is_baby() => push(
-            &mut v,
-            "strider#saddle",
-            "entity/equipment/strider_saddle/saddle",
-            white,
-            false,
-        ),
         // CatCollarLayer.
         S::Cat if m.extra.tame => {
             let (model, texture) = if m.is_baby() {
@@ -950,20 +925,8 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
         }
         // IronGolemCrackinessLayer.
         S::IronGolem => {
-            if let Some(texture) = super::golem::crackiness(m) {
+            if let Some(texture) = super::golem::crackiness(m, synced) {
                 push(&mut v, "iron_golem#main", texture, white, false);
-            }
-        }
-        // NautilusRenderer: the saddle SimpleEquipmentLayer; the armour is an equipment layer.
-        S::Nautilus | S::ZombieNautilus if !m.is_baby() => {
-            if m.extra.saddled() {
-                push(
-                    &mut v,
-                    "nautilus#saddle",
-                    "entity/equipment/nautilus_saddle/saddle",
-                    white,
-                    false,
-                );
             }
         }
         // SulfurCubeInnerLayer.
@@ -978,7 +941,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
         // keeps it, while only SheepWoolLayer stops.
         S::Sheep => {
             // MobRenderer.checkMagicName(entity, "jeb_"): an exact custom name.
-            let jeb = m.custom_name.as_deref() == Some("jeb_");
+            let jeb = custom_name_is(synced, "jeb_");
             let color = abgr(if jeb {
                 jeb_wool_rgb(age)
             } else {
@@ -994,7 +957,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 );
             }
             // SheepWoolLayer: none once sheared.
-            if !m.extra.sheared {
+            if !synced.species().and_then(|s| s.sheared()).unwrap_or(false) {
                 let (model, texture) = if m.is_baby() {
                     ("sheep_baby#wool", "entity/sheep/sheep_wool_baby")
                 } else {
@@ -1064,7 +1027,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
             white,
             false,
         ),
-        S::Bogged if !m.extra.sheared => push(
+        S::Bogged if !synced.species().and_then(|s| s.sheared()).unwrap_or(false) => push(
             &mut v,
             "bogged#outer",
             "entity/skeleton/bogged_overlay",
@@ -1149,11 +1112,12 @@ pub fn has_head_item_layer(m: &Mob) -> bool {
 /// The existing humanoid equipment model, without rebuilding its key each frame.
 pub fn equipment_model_key(
     mob: &Mob,
+    synced: MobSyncedRef<'_>,
     layer: &str,
     models: &ClientMobModels,
 ) -> Option<Cow<'static, str>> {
     let visuals = models.get(&mob.kind.id)?;
-    let (model, _) = body(mob, visuals);
+    let (model, _) = body(mob, synced, visuals);
     let base = model.strip_suffix("#main")?;
     let key = interned(format_args!("{base}#{layer}"));
     visuals.layer(&key).map(|_| key)
@@ -1176,16 +1140,25 @@ impl Layer {
     }
 }
 /// Camera-relative entity root translation (`EntityRenderDispatcher.submit`), rounded to `f32`.
-pub fn origin_transform(m: &Mob, alpha: f32, camera: glam::DVec3) -> glam::Mat4 {
+pub fn origin_transform(
+    base: &EntityBase,
+    old: OldLiving,
+    alpha: f32,
+    camera: glam::DVec3,
+    offset: glam::DVec3,
+) -> glam::Mat4 {
     let a = f64::from(alpha);
     let p = glam::DVec3::new(
-        m.previous.x + (m.core.position.x - m.previous.x) * a,
-        m.previous.y + (m.core.position.y - m.previous.y) * a,
-        m.previous.z + (m.core.position.z - m.previous.z) * a,
+        old.pos.x + (base.position().x - old.pos.x) * a,
+        old.pos.y + (base.position().y - old.pos.y) * a,
+        old.pos.z + (base.position().z - old.pos.z) * a,
     ) - camera
-        + enderman_render_offset(m, alpha)
-        + super::shulker::render_offset(m, alpha);
+        + offset;
     glam::Mat4::from_translation(p.as_vec3())
+}
+/// `getRenderOffset`'s one sampler (creepy enderman jitter, shulker peek); only a frame's offset owner calls it.
+pub fn sample_render_offset(m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3 {
+    enderman_render_offset(m, base, alpha) + super::shulker::render_offset(m, base, alpha)
 }
 
 /// Root poses for an invisible illusioner's four mirror images: first rounds the camera-relative
@@ -1193,11 +1166,14 @@ pub fn origin_transform(m: &Mob, alpha: f32, camera: glam::DVec3) -> glam::Mat4 
 /// that float pose (`IllusionerRenderer.submit`).
 pub fn illusioner_mirror_origins(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
     alpha: f32,
     camera: glam::DVec3,
+    offset: glam::DVec3,
 ) -> [glam::Mat4; super::illusioner::COPIES] {
-    let origin = origin_transform(m, alpha, camera);
-    super::illusioner::mirror_offsets(m, alpha).map(|off| {
+    let origin = origin_transform(base, old, alpha, camera, offset);
+    super::illusioner::mirror_offsets(m, base, alpha).map(|off| {
         origin
             * glam::Mat4::from_translation(glam::Vec3::new(
                 off[0] as f32,
@@ -1207,21 +1183,51 @@ pub fn illusioner_mirror_origins(
     })
 }
 
+/// The animation state of `m` with the riding graph's answer for its wire id.
+fn drawn_state(
+    m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
+    alpha: f32,
+    data: &dyn RenderDataSource,
+) -> anim::State<'static> {
+    let riding = data.riding(base.id.get());
+    anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha, old)
+}
+
 /// The mob's root transform (LivingEntityRenderer.submit + setupRotations).
-pub fn base_transform(m: &Mob, alpha: f32, camera: glam::DVec3) -> glam::Mat4 {
-    base_transform_at(m, alpha, origin_transform(m, alpha, camera))
+pub fn base_transform(
+    m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
+    riding: Riding,
+    alpha: f32,
+    camera: glam::DVec3,
+    offset: glam::DVec3,
+) -> glam::Mat4 {
+    base_transform_at(
+        m,
+        base,
+        old,
+        synced,
+        riding,
+        alpha,
+        origin_transform(base, old, alpha, camera, offset),
+    )
 }
 /// `EndermanRenderer.getRenderOffset`: a creepy (angry) enderman is moved by
 /// a gaussian 0.02 blocks sideways in x and z every frame. Vanilla draws from
 /// the renderer's own random; this one is seeded by the mob and the frame's
 /// age, so the body, its carried block and its eyes agree within a frame.
-fn enderman_render_offset(m: &Mob, alpha: f32) -> glam::DVec3 {
+fn enderman_render_offset(m: &Mob, base: &EntityBase, alpha: f32) -> glam::DVec3 {
     use sunrise_core::random::{LegacyRandom, RandomSource};
     if m.species() != Species::Enderman || !m.extra.flag {
         return glam::DVec3::ZERO;
     }
-    let frame = (m.age as f32 + alpha).to_bits();
-    let mut random = LegacyRandom::new((i64::from(m.core.id) << 32) ^ i64::from(frame));
+    let frame = (base.tick_count as f32 + alpha).to_bits();
+    let mut random = LegacyRandom::new((i64::from(base.id.get()) << 32) ^ i64::from(frame));
     // `0.02 * state.scale`.
     let d = 0.02 * f64::from(m.model_scale());
     let x = random.next_gaussian() * d;
@@ -1231,11 +1237,19 @@ fn enderman_render_offset(m: &Mob, alpha: f32) -> glam::DVec3 {
 /// `LivingEntityRenderer.setupRotations` and the rest of the model transform, from the
 /// entity's origin pose (`EntityRenderDispatcher.submit`, including mobs drawn in spawners).
 #[sunrise_mod_api_macros::replaceable]
-pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 {
-    let mut body = anim::body_rot(m, alpha);
-    if shaking(m) {
+pub fn base_transform_at(
+    m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
+    riding: Riding,
+    alpha: f32,
+    origin: glam::Mat4,
+) -> glam::Mat4 {
+    let mut body = anim::body_rot(m, riding.vehicle, alpha, old);
+    if shaking(m, synced) {
         // LivingEntityRenderer.setupRotations: a rapid wobble.
-        let ticks = (m.age as f32 + alpha).floor();
+        let ticks = (base.tick_count as f32 + alpha).floor();
         body += (f64::from(ticks * 3.25).cos() * std::f64::consts::PI * 0.4) as f32;
     }
     // A sleeping villager, or another player lying in their bed.
@@ -1271,7 +1285,7 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
         }
         None => (
             glam::Mat4::IDENTITY,
-            super::aquatic::rotations(m, alpha, body)
+            super::aquatic::rotations(m, base, alpha, body)
                 .unwrap_or_else(|| glam::Mat4::from_rotation_y((180.0 - body).to_radians())),
         ),
     };
@@ -1280,52 +1294,52 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
     // setupRotations, so a pose translation scales with the model but the bed
     // it lies in does not.
     let entity_scale = m.model_scale();
-    let mut base = origin
+    let mut root = origin
         * sleep_offset
         * glam::Mat4::from_scale(glam::Vec3::splat(entity_scale))
-        * pufferfish_bob(m, alpha)
+        * pufferfish_bob(m, base, alpha)
         * rotation;
     if m.death_time > 0 && !super::creaking::tearing_down(m) {
         let f = ((m.death_time as f32 + alpha - 1.0) / 20.0 * 1.6)
             .sqrt()
             .min(1.0);
-        base *= glam::Mat4::from_rotation_z(f * flip_degrees(m).to_radians());
-    } else if m.extra.auto_spin_attack {
+        root *= glam::Mat4::from_rotation_z(f * flip_degrees(m).to_radians());
+    } else if synced.auto_spin_attack() {
         // Riptide: lying along the look direction, spinning 75 degrees a tick.
-        let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
-        base *= glam::Mat4::from_rotation_x((-90.0 - pitch).to_radians())
-            * glam::Mat4::from_rotation_y(((m.age as f32 + alpha) * -75.0).to_radians());
-    } else if anim::upside_down(m) && m.pose() != mod_api::Pose::Sleeping {
+        let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
+        root *= glam::Mat4::from_rotation_x((-90.0 - pitch).to_radians())
+            * glam::Mat4::from_rotation_y(((base.tick_count as f32 + alpha) * -75.0).to_radians());
+    } else if anim::upside_down(synced) && m.pose() != mod_api::Pose::Sleeping {
         // The box height already includes entity scale. Undo the pose's scale
         // for the whole offset, including the 0.1-block clearance.
         let lift = (m.height() + 0.1) / entity_scale;
-        base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, lift, 0.0))
+        root *= glam::Mat4::from_translation(glam::Vec3::new(0.0, lift, 0.0))
             * glam::Mat4::from_rotation_z(PI);
     }
     // IronGolemRenderer.setupRotations, after LivingEntityRenderer's: the body
     // tilts side to side while it walks.
     if m.species() == Species::IronGolem {
-        let s = anim::state(m, alpha);
+        let s = anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha, old);
         if s.speed >= 0.01 {
             let wp = s.pos + 6.0;
             let triangle_wave = ((wp % 13.0 - 6.5).abs() - 3.25) / 3.25;
-            base *= glam::Mat4::from_rotation_z((6.5 * triangle_wave).to_radians());
+            root *= glam::Mat4::from_rotation_z((6.5 * triangle_wave).to_radians());
         }
     }
     // AvatarRenderer.setupRotations, after LivingEntityRenderer's.
-    if m.extra.fall_flying {
+    if synced.fall_flying() {
         let ticks = m.extra.fall_fly_ticks as f32 + alpha;
         let scale = (ticks * ticks / 100.0).min(1.0);
-        let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
-        if !m.extra.auto_spin_attack {
-            base *= glam::Mat4::from_rotation_x((scale * (-90.0 - pitch)).to_radians());
+        let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
+        if !synced.auto_spin_attack() {
+            root *= glam::Mat4::from_rotation_x((scale * (-90.0 - pitch)).to_radians());
         }
-        let yaw = m.previous_head_yaw + wrap(m.head_yaw - m.previous_head_yaw) * alpha;
+        let yaw = old.head_yaw + wrap(m.head_yaw - old.head_yaw) * alpha;
         let (look_x, look_z) = (-(yaw.to_radians()).msin(), (yaw.to_radians()).mcos());
         let v = m
             .extra
             .previous_velocity
-            .lerp(m.core.velocity, f64::from(alpha));
+            .lerp(base.velocity, f64::from(alpha));
         let view_scale = (pitch.to_radians()).mcos();
         let (look_x, look_z) = (look_x * view_scale, look_z * view_scale);
         let view_length = f64::from(look_x * look_x + look_z * look_z);
@@ -1334,7 +1348,7 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
             let dot =
                 (v.x * f64::from(look_x) + v.z * f64::from(look_z)) / (speed * view_length).sqrt();
             let sign = (v.x * f64::from(look_z) - v.z * f64::from(look_x)).signum();
-            base *= glam::Mat4::from_rotation_y(
+            root *= glam::Mat4::from_rotation_y(
                 (sign * sunrise_core::jmath::acos(dot.abs().min(1.0))) as f32,
             );
         }
@@ -1343,9 +1357,9 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
         // the middle of the box while swimming.
         let amount = m.extra.swim.amount(alpha);
         if amount > 0.0 {
-            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+            let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
             let middle = glam::Vec3::new(0.0, m.height() / 2.0, 0.0);
-            base *= glam::Mat4::from_translation(middle)
+            root *= glam::Mat4::from_translation(middle)
                 * glam::Mat4::from_rotation_x((amount * (-10.0 - pitch)).to_radians())
                 * glam::Mat4::from_translation(-middle);
         }
@@ -1353,31 +1367,31 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
         // AvatarRenderer.setupRotations: tip forward with the swim amount,
         // following the pitch in water, then lie along the swimming box.
         let amount = m.extra.swim.amount(alpha);
-        let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+        let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
         let target = if m.extra.swim.in_water {
             -90.0 - pitch
         } else {
             -90.0
         };
-        base *= glam::Mat4::from_rotation_x((amount * target).to_radians());
+        root *= glam::Mat4::from_rotation_x((amount * target).to_radians());
         if m.extra.swim.visually {
-            base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.0, 0.3));
+            root *= glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.0, 0.3));
         }
     }
-    base *= species_rotations(m, alpha);
-    base *= glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
-    base *= species_scale(m, alpha);
-    base * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0))
+    root *= species_rotations(m, base, old, alpha);
+    root *= glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
+    root *= species_scale(m, alpha);
+    root * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0))
 }
 /// `PufferfishRenderer.setupRotations`: `translate(0, cos(ageInTicks * 0.05) * 0.08, 0)`
 /// before the usual rotations, so a pufferfish bobs up and down.
-fn pufferfish_bob(m: &Mob, alpha: f32) -> glam::Mat4 {
+fn pufferfish_bob(m: &Mob, base: &EntityBase, alpha: f32) -> glam::Mat4 {
     if m.species() != Species::Pufferfish {
         return glam::Mat4::IDENTITY;
     }
     glam::Mat4::from_translation(glam::Vec3::new(
         0.0,
-        pufferfish_bob_y(m.age as f32 + alpha),
+        pufferfish_bob_y(base.tick_count as f32 + alpha),
         0.0,
     ))
 }
@@ -1387,8 +1401,8 @@ fn pufferfish_bob_y(age_in_ticks: f32) -> f32 {
 /// `LivingEntityRenderer.isShaking`: a fully frozen mob (the skeleton's own
 /// `isShaking` is its stray conversion only), converting zombies, piglins
 /// and hoglins, a zombie villager being cured and a cold strider.
-fn shaking(m: &Mob) -> bool {
-    if m.is_fully_frozen() && m.species() != Species::Skeleton {
+fn shaking(m: &Mob, synced: MobSyncedRef<'_>) -> bool {
+    if synced.is_fully_frozen() && m.species() != Species::Skeleton {
         return true;
     }
     match m.species() {
@@ -1407,19 +1421,19 @@ fn flip_degrees(m: &Mob) -> f32 {
         _ => 90.0,
     }
 }
-fn species_rotations(m: &Mob, alpha: f32) -> glam::Mat4 {
+fn species_rotations(m: &Mob, base: &EntityBase, old: OldLiving, alpha: f32) -> glam::Mat4 {
     match m.species() {
         Species::Cat => super::tame::cat_rotations(m, alpha),
-        Species::Panda => super::panda::rotations(m, alpha),
+        Species::Panda => super::panda::rotations(m, base, alpha, old),
         Species::Shulker => super::shulker::rotations(m),
         // FoxRenderer.setupRotations: the body follows a pounce's pitch.
         Species::Fox if super::fox::flag(m, super::fox::POUNCING | super::fox::FACEPLANTED) => {
-            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+            let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
             glam::Mat4::from_rotation_x((-pitch).to_radians())
         }
         // PhantomRenderer.setupRotations: the body follows its pitch.
         Species::Phantom => {
-            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+            let pitch = old.pitch + (base.pitch - old.pitch) * alpha;
             glam::Mat4::from_rotation_x(pitch.to_radians())
         }
         _ => glam::Mat4::IDENTITY,
@@ -1431,19 +1445,27 @@ fn creeper_swelling(m: &Mob, alpha: f32) -> f32 {
         / (m.max_swell - 2) as f32
 }
 /// LivingEntityRenderer.getOverlayCoords for the body: the hurt red, or a
-/// swelling creeper's white flash. Layers take the red only (progress 0).
+/// swelling creeper's white flash. Layers take the red only (progress 0). A display
+/// copy (`extra.no_overlay`) takes `OverlayTexture.NO_OVERLAY`, read only once it would
+/// take an overlay.
 fn body_overlay(m: &Mob, alpha: f32) -> u32 {
     let white = if m.species() == Species::Creeper {
         crate::overlay::creeper_progress(creeper_swelling(m, alpha))
     } else {
         0.0
     };
-    crate::overlay::living(white, red_overlay(m))
+    let overlay = crate::overlay::living(white, red_overlay(m));
+    if overlay != 0 && m.extra.no_overlay {
+        0
+    } else {
+        overlay
+    }
 }
 /// LivingEntityRenderState.hasRedOverlay: hurt or dying (not a creaking
-/// tearing down).
+/// tearing down), and not a display copy (`extra.no_overlay`).
 pub fn red_overlay(m: &Mob) -> bool {
-    m.hurt_time > 0 || (m.death_time > 0 && !super::creaking::tearing_down(m))
+    (m.hurt_time > 0 || (m.death_time > 0 && !super::creaking::tearing_down(m)))
+        && !m.extra.no_overlay
 }
 fn species_scale(m: &Mob, alpha: f32) -> glam::Mat4 {
     if avatar(m) {
@@ -1744,6 +1766,9 @@ pub fn put(
 /// Render a mob with its variant model, texture and layers.
 pub fn render(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
     atlas: Atlas,
@@ -1751,7 +1776,19 @@ pub fn render(
     data: &dyn RenderDataSource,
     out: &mut Vec<Vertex>,
 ) {
-    render_with(m, alpha, camera, atlas, light, data, &[], out);
+    render_with(
+        m,
+        base,
+        old,
+        synced,
+        alpha,
+        camera,
+        atlas,
+        light,
+        data,
+        &[],
+        out,
+    );
 }
 /// `render` plus extra layers posed like the body (`HumanoidArmorLayer`:
 /// the armour model's parts copy the body's): (model, texture rect, colour,
@@ -1759,6 +1796,9 @@ pub fn render(
 #[allow(clippy::too_many_arguments)]
 pub fn render_with(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
     atlas: Atlas,
@@ -1769,6 +1809,9 @@ pub fn render_with(
 ) {
     render_with_frame(
         m,
+        base,
+        old,
+        synced,
         alpha,
         camera,
         atlas,
@@ -1804,19 +1847,21 @@ impl<'a> FrameDraw<'a> {
     pub fn prepare(
         &mut self,
         mob: &'a Mob,
+        synced: MobSyncedRef<'_>,
         data: &ClientMobData,
         models: &'a ClientMobModels,
     ) -> Option<&mut dyn mod_api::FrameModelEdit> {
-        self.prepare_with_source(mob, &ClientMobRender { models, data }, models)
+        self.prepare_with_source(mob, synced, &ClientMobRender { models, data }, models)
     }
 
     pub fn prepare_with_source(
         &mut self,
         mob: &'a Mob,
+        synced: MobSyncedRef<'_>,
         data: &dyn RenderDataSource,
         models: &'a ClientMobModels,
     ) -> Option<&mut dyn mod_api::FrameModelEdit> {
-        let body = FrameBody::select(mob, data.mob_data(), models, data.variants())?;
+        let body = FrameBody::select(mob, synced, data.mob_data(), models, data.variants())?;
         let layout = body.layout(data.mob_data())?.clone();
         let mut poses = Poses::pooled();
         poses.reset(body.model());
@@ -1851,6 +1896,9 @@ impl<'a> FrameDraw<'a> {
 #[allow(clippy::too_many_arguments)]
 pub fn render_with_frame(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
     atlas: Atlas,
@@ -1863,13 +1911,33 @@ pub fn render_with_frame(
     let paint = Some(body_color(m, alpha));
     // The invisibility effect hides the model (a drinking wandering trader);
     // an illusioner shows its four mirror images instead.
-    if m.is_invisible() {
+    if synced.invisible() {
         if m.species() == Species::Illusioner {
-            let bases = illusioner_mirror_origins(m, alpha, camera)
-                .into_iter()
-                .map(|origin| base_transform_at(m, alpha, origin));
+            let bases = illusioner_mirror_origins(
+                m,
+                base,
+                old,
+                alpha,
+                camera,
+                data.render_offset(m, base, alpha),
+            )
+            .into_iter()
+            .map(|origin| {
+                base_transform_at(
+                    m,
+                    base,
+                    old,
+                    synced,
+                    data.riding(base.id.get()),
+                    alpha,
+                    origin,
+                )
+            });
             render_visible(
                 m,
+                base,
+                old,
+                synced,
                 alpha,
                 Some(camera),
                 bases,
@@ -1890,9 +1958,21 @@ pub fn render_with_frame(
     }
     render_visible(
         m,
+        base,
+        old,
+        synced,
         alpha,
         Some(camera),
-        [base_transform(m, alpha, camera)],
+        [base_transform(
+            m,
+            base,
+            old,
+            synced,
+            data.riding(base.id.get()),
+            alpha,
+            camera,
+            data.render_offset(m, base, alpha),
+        )],
         atlas,
         light,
         data,
@@ -1909,6 +1989,9 @@ pub fn render_with_frame(
 #[allow(clippy::too_many_arguments)]
 pub fn render_skinned(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
     atlas: Atlas,
@@ -1918,15 +2001,40 @@ pub fn render_skinned(
     out: &mut Vec<Vertex>,
     skin: &mut super::skin::Skin,
 ) {
-    if m.is_invisible() {
-        render_with_frame(m, alpha, camera, atlas, light, data, &[], frame, out);
+    if synced.invisible() {
+        render_with_frame(
+            m,
+            base,
+            old,
+            synced,
+            alpha,
+            camera,
+            atlas,
+            light,
+            data,
+            &[],
+            frame,
+            out,
+        );
         return;
     }
     render_visible(
         m,
+        base,
+        old,
+        synced,
         alpha,
         Some(camera),
-        [base_transform(m, alpha, camera)],
+        [base_transform(
+            m,
+            base,
+            old,
+            synced,
+            data.riding(base.id.get()),
+            alpha,
+            camera,
+            data.render_offset(m, base, alpha),
+        )],
         atlas,
         light,
         data,
@@ -1939,13 +2047,16 @@ pub fn render_skinned(
 }
 /// `CapeLayer.submit` with `PlayerCapeModel`: the player model's body posed
 /// as the player's, its cape turned by `ModelPart.rotateBy` with the cape's
-/// flap and leans. `base` is the player's root transform (moved out over a
+/// flap and leans. `root` is the player's root transform (moved out over a
 /// chestplate); `uv` the cape texture.
 #[allow(clippy::too_many_arguments)]
 pub fn cape(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
-    base: glam::Mat4,
+    root: glam::Mat4,
     uv: [f32; 4],
     light: u32,
     data: &dyn RenderDataSource,
@@ -1955,16 +2066,16 @@ pub fn cape(
     let Some(model) = tables.models.layer(&m.kind.id, "player#cape") else {
         return;
     };
-    let s = anim::state(m, alpha).drawn_from(m, &data);
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let mut poses = Poses::new(model);
-    anim::setup(m, &s, &mut poses, &tables.data.animations);
+    anim::setup(m, base, synced, &s, &mut poses, &tables.data.animations);
     let a = f64::from(alpha);
     let at = [
-        m.previous.x + (m.core.position.x - m.previous.x) * a,
-        m.previous.y + (m.core.position.y - m.previous.y) * a,
-        m.previous.z + (m.core.position.z - m.previous.z) * a,
+        old.pos.x + (base.position().x - old.pos.x) * a,
+        old.pos.y + (base.position().y - old.pos.y) * a,
+        old.pos.z + (base.position().z - old.pos.z) * a,
     ];
-    let body = anim::body_rot(m, alpha);
+    let body = anim::body_rot(m, data.riding(base.id.get()).vehicle, alpha, old);
     // LivingEntityRenderState.fallFlyingScale.
     let ticks = m.extra.fall_fly_ticks as f32 + alpha;
     let gliding = (ticks * ticks / 100.0).clamp(0.0, 1.0);
@@ -1978,7 +2089,7 @@ pub fn cape(
     let (z, y, x) = (now * by).to_euler(glam::EulerRot::ZYX);
     (pose[3], pose[4], pose[5]) = (x, y, z);
     // RenderTypes.entitySolid with OverlayTexture.NO_OVERLAY.
-    draw(model, base, &poses, uv, 0xFFFF_FFFF, light, 0, out);
+    draw(model, root, &poses, uv, 0xFFFF_FFFF, light, 0, out);
 }
 /// `Deadmau5EarsLayer.submit` with `PlayerEarsModel`: the player model's
 /// head carrying two 6x6x1 ears (the model's other cubes are cleared),
@@ -1987,27 +2098,30 @@ pub fn cape(
 #[allow(clippy::too_many_arguments)]
 pub fn ears(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
-    base: glam::Mat4,
+    root: glam::Mat4,
     uv: [f32; 4],
     light: u32,
     data: &dyn RenderDataSource,
     out: &mut Vec<Vertex>,
 ) {
-    if m.is_invisible() {
+    if synced.invisible() {
         return;
     }
     let tables = data.mob_tables();
     let Some(model) = tables.models.layer(&m.kind.id, "player#ears") else {
         return;
     };
-    let s = anim::state(m, alpha).drawn_from(m, &data);
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let mut poses = Poses::new(model);
-    anim::setup(m, &s, &mut poses, &tables.data.animations);
+    anim::setup(m, base, synced, &s, &mut poses, &tables.data.animations);
     // LivingEntityRenderer.getOverlayCoords(state, 0.0F).
     draw(
         model,
-        base,
+        root,
         &poses,
         uv,
         0xFFFF_FFFF,
@@ -2061,6 +2175,9 @@ fn snap_to_face(value: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub fn stuck_in_body(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     id: i32,
     alpha: f32,
     camera: glam::DVec3,
@@ -2080,12 +2197,21 @@ pub fn stuck_in_body(
     let Some(visuals) = tables.models.get(&m.kind.id) else {
         return;
     };
-    let base = base_transform(m, alpha, camera);
-    let s = anim::state(m, alpha).drawn_from(m, &data);
-    let (model_key, _) = body_with_variants(m, visuals, data.variants());
+    let root = base_transform(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        camera,
+        data.render_offset(m, base, alpha),
+    );
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let (model_key, _) = body_with_variants(m, synced, visuals, data.variants());
     let model = visuals.layer(&model_key).unwrap_or(&visuals.model);
     let mut poses = Poses::new(model);
-    anim::setup(m, &s, &mut poses, &tables.data.animations);
+    anim::setup(m, base, synced, &s, &mut poses, &tables.data.animations);
     let mut random = LegacyRandom::new(i64::from(id));
     for _ in 0..count {
         let name = BODY_PARTS[random.next_int_bound(BODY_PARTS.len() as i32).unwrap_or(0) as usize];
@@ -2097,7 +2223,7 @@ pub fn stuck_in_body(
             return;
         };
         let cube = cubes[index as usize];
-        let Some(mut t) = part_matrix(model, base, &poses, name, 0.0) else {
+        let Some(mut t) = part_matrix(model, root, &poses, name, 0.0) else {
             return;
         };
         let mut mid = [
@@ -2137,6 +2263,10 @@ pub fn stuck_in_body(
 #[allow(clippy::too_many_arguments)]
 pub fn shoulder_parrot(
     avatar: &Mob,
+    avatar_base: &EntityBase,
+    avatar_old: OldLiving,
+    synced: MobSyncedRef<'_>,
+    riding: Riding,
     parrot: &ClientMobVisuals,
     variant: i32,
     left: bool,
@@ -2152,7 +2282,15 @@ pub fn shoulder_parrot(
     let model = parrot.layer("parrot#main").unwrap_or(&parrot.model);
     let s = anim::State {
         baby: false,
-        ..anim::state(avatar, alpha)
+        ..anim::state(
+            avatar,
+            avatar_base,
+            synced,
+            riding.vehicle,
+            riding.ridden,
+            alpha,
+            avatar_old,
+        )
     };
     let mut poses = Poses::new(model);
     // ParrotRenderState.flapAngle stays 0.
@@ -2162,7 +2300,7 @@ pub fn shoulder_parrot(
         super::body_anim::ParrotPose::OnShoulder,
         0.0,
     );
-    let y = if avatar.extra.crouching { -1.3 } else { -1.5 };
+    let y = if synced.crouching() { -1.3 } else { -1.5 };
     let x = if left { 0.4 } else { -0.4 };
     let base = base * glam::Mat4::from_translation(glam::Vec3::new(x, y, 0.0));
     // ParrotModel's cutout render type with OverlayTexture.NO_OVERLAY.
@@ -2186,6 +2324,9 @@ fn shoulder_parrot_texture(variant: i32) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn render_layers(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
     atlas: Atlas,
@@ -2195,12 +2336,24 @@ pub fn render_layers(
     frame: &mut FrameDraw<'_>,
     out: &mut Vec<Vertex>,
 ) {
-    let base = base_transform(m, alpha, camera);
+    let root = base_transform(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        camera,
+        data.render_offset(m, base, alpha),
+    );
     render_visible(
         m,
+        base,
+        old,
+        synced,
         alpha,
         Some(camera),
-        [base],
+        [root],
         atlas,
         light,
         data,
@@ -2215,6 +2368,9 @@ pub fn render_layers(
 /// of `SpawnerRenderer.submitEntityInSpawner`).
 pub fn render_posed(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     origin: glam::Mat4,
     atlas: Atlas,
@@ -2222,12 +2378,23 @@ pub fn render_posed(
     data: &dyn RenderDataSource,
     out: &mut Vec<Vertex>,
 ) {
-    let base = base_transform_at(m, alpha, origin);
+    let root = base_transform_at(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        origin,
+    );
     render_visible(
         m,
+        base,
+        old,
+        synced,
         alpha,
         None,
-        [base],
+        [root],
         atlas,
         light,
         data,
@@ -2252,7 +2419,12 @@ fn cem_key(model_key: &str) -> &str {
 /// the atlas lacks it, and only the layer a `.jem` was made for takes it, `paints_with_jem`),
 /// and the warden's glowing layers (whether they glow this frame or not). Random textures
 /// choose a variant for each.
-pub fn drawn_textures(m: &Mob, data: &dyn RenderDataSource) -> Vec<String> {
+pub fn drawn_textures(
+    m: &Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    data: &dyn RenderDataSource,
+) -> Vec<String> {
     fn push(names: &mut Vec<String>, custom: Option<&super::cem::CemLayer>, vanilla: String) {
         if let Some(texture) = custom.and_then(|c| c.texture_for(&vanilla)) {
             names.push(texture.to_owned());
@@ -2263,20 +2435,20 @@ pub fn drawn_textures(m: &Mob, data: &dyn RenderDataSource) -> Vec<String> {
     let Some(visuals) = tables.models.get(&m.kind.id) else {
         return Vec::new();
     };
-    let equipment = data.equipment_inventory(m);
+    let equipment = data.equipment_inventory(m, synced);
     let cem = tables
         .data
         .cem
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (model_key, texture) = body_with_variants(m, visuals, data.variants());
+    let (model_key, texture) = body_with_variants(m, synced, visuals, data.variants());
     let cem_key = cem_key(&model_key);
     let mut names = Vec::new();
     push(&mut names, cem.layer(cem_key), texture.into_owned());
-    let mut all_layers = layers(m, m.age as f32);
+    let mut all_layers = layers(m, synced, 0.0);
     all_layers.extend(equipment);
     if m.species() == Species::Warden {
-        for (model, texture, _) in super::warden::emissive_layers(m, 0.0) {
+        for (model, texture, _) in super::warden::emissive_layers(m, base, 0.0) {
             all_layers.push(Layer {
                 equipment_overlay: None,
                 equipment_hidden: false,
@@ -2325,41 +2497,61 @@ fn paints_with_jem(layers: &[Layer], i: usize, body: [&str; 2]) -> bool {
 /// block on its head — walks the same tree the player saw.
 fn posed_body(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     data: &dyn RenderDataSource,
-) -> Option<(std::sync::Arc<Part>, Poses, Vec<(String, String, [f32; 3])>)> {
+    poses: &mut Poses,
+) -> Option<PosedBody> {
     let tables = data.mob_tables();
     let visuals = tables.models.get(&m.kind.id)?;
-    let s = anim::state(m, alpha).drawn_from(m, &data);
-    let (model_key, _) = body_with_variants(m, visuals, data.variants());
-    let cem = tables
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let (model_key, _) = body_with_variants(m, synced, visuals, data.variants());
+    let custom = tables
         .data
         .cem
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let custom = cem.layer(cem_key(&model_key));
-    let model = match custom {
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .layer_ref(cem_key(&model_key))
+        .cloned();
+    let model = match &custom {
         Some(c) => c.model.clone(),
         None => visuals.layer(&model_key).unwrap_or(&visuals.model).clone(),
     };
-    let mut poses = Poses::new(&model);
-    anim::setup(m, &s, &mut poses, &tables.data.animations);
-    if let Some(c) = custom
+    poses.reset(&model);
+    anim::setup(m, base, synced, &s, poses, &tables.data.animations);
+    if let Some(c) = &custom
         && let Some(animation) = &c.animation
     {
-        animation.run(m, &s, &mut poses, data.synced_flags(m.core.id));
+        animation.run(m, base, synced, &s, poses, data.synced_flags(base.id.get()));
     }
-    let anchors = custom.map_or(Vec::new(), |c| c.anchors.clone());
-    Some((model, poses, anchors))
+    Some(PosedBody { model, custom })
+}
+/// A mob's body as [`posed_body`] selected it, borrowing its pack layer's anchors, not copying.
+struct PosedBody {
+    model: std::sync::Arc<Part>,
+    custom: Option<std::sync::Arc<super::cem::CemLayer>>,
+}
+impl PosedBody {
+    fn anchors(&self) -> &[(String, String, [f32; 3])] {
+        self.custom
+            .as_deref()
+            .map_or(&[][..], |c| c.anchors.as_slice())
+    }
 }
 
 /// Stock item-layer attachments for `m`'s vanilla body model: `(custom_head, main_hand, off_hand)`.
-pub fn stock_item_layers(m: &Mob, data: &dyn RenderDataSource) -> (bool, bool, bool) {
+pub fn stock_item_layers(
+    m: &Mob,
+    synced: MobSyncedRef<'_>,
+    data: &dyn RenderDataSource,
+) -> (bool, bool, bool) {
     let tables = data.mob_tables();
     let Some(visuals) = tables.models.get(&m.kind.id) else {
         return (false, false, false);
     };
-    let (key, _) = body_with_variants(m, visuals, data.variants());
+    let (key, _) = body_with_variants(m, synced, visuals, data.variants());
     let model = visuals.layer(&key).unwrap_or(&visuals.model);
     let has = |part| find_part(model, part).is_some();
     let mut main_hand = false;
@@ -2392,6 +2584,9 @@ pub fn stock_item_layers(m: &Mob, data: &dyn RenderDataSource) -> (bool, bool, b
 /// [`render_with_frame`], for a mod layer calling `StockLayerDraw::draw_stock_layer`.
 pub fn render_extra_layers(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
     light: u32,
@@ -2403,23 +2598,43 @@ pub fn render_extra_layers(
         return;
     }
     let tables = data.mob_tables();
-    let Some(body) = FrameBody::select(m, tables.data, tables.models, data.variants()) else {
+    let Some(body) = FrameBody::select(m, synced, tables.data, tables.models, data.variants())
+    else {
         return;
     };
-    let base = base_transform(m, alpha, camera);
-    let s = anim::state(m, alpha).drawn_from(m, &data);
+    let root = base_transform(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        camera,
+        data.render_offset(m, base, alpha),
+    );
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let mut poses = Poses::pooled();
     poses.reset(body.model());
-    anim::setup(m, &s, &mut poses, &data.mob_data().animations);
+    anim::setup(m, base, synced, &s, &mut poses, &data.mob_data().animations);
     if let Some(animation) = body
         .custom
         .as_deref()
         .and_then(|layer| layer.animation.as_ref())
     {
-        animation.run(m, &s, &mut poses, data.synced_flags(m.core.id));
+        animation.run(
+            m,
+            base,
+            synced,
+            &s,
+            &mut poses,
+            data.synced_flags(base.id.get()),
+        );
     }
     model_posed(
         m,
+        base,
+        old,
+        synced,
         alpha,
         Some(camera),
         data,
@@ -2432,7 +2647,7 @@ pub fn render_extra_layers(
         let light = if *glows { FULL_BRIGHT } else { light };
         part.submit(
             &mut None,
-            base,
+            root,
             &poses,
             Paint {
                 uv: *uv,
@@ -2461,6 +2676,9 @@ pub struct LayerFrame {
 /// [`render_with_frame`], for a mod layer calling `StockLayerDraw::draw_stock_layer`.
 pub fn render_equipment_layers(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     frame: LayerFrame,
     atlas: Atlas,
     data: &dyn RenderDataSource,
@@ -2476,11 +2694,21 @@ pub fn render_equipment_layers(
         return;
     }
     let tables = data.mob_tables();
-    let Some(body) = FrameBody::select(m, tables.data, tables.models, data.variants()) else {
+    let Some(body) = FrameBody::select(m, synced, tables.data, tables.models, data.variants())
+    else {
         return;
     };
-    let base = base_transform(m, alpha, camera);
-    let s = anim::state(m, alpha).drawn_from(m, &data);
+    let root = base_transform(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        camera,
+        data.render_offset(m, base, alpha),
+    );
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let cem = &body.cem;
     let body_model = body.model();
     let random = data
@@ -2505,7 +2733,7 @@ pub fn render_equipment_layers(
                 if super::villager::sleeping(m) {
                     Some(b.shut.as_str())
                 } else {
-                    b.frame(s.age as u32, m.core.id.wrapping_mul(0x9E37_79B1))
+                    b.frame(s.age as u32, base.id.get().wrapping_mul(0x9E37_79B1))
                 }
             })
             .filter(|f| atlas(f).is_some());
@@ -2525,16 +2753,26 @@ pub fn render_equipment_layers(
     };
     let mut poses = Poses::pooled();
     poses.reset(body_model);
-    anim::setup(m, &s, &mut poses, &data.mob_data().animations);
+    anim::setup(m, base, synced, &s, &mut poses, &data.mob_data().animations);
     if let Some(animation) = body
         .custom
         .as_deref()
         .and_then(|layer| layer.animation.as_ref())
     {
-        animation.run(m, &s, &mut poses, data.synced_flags(m.core.id));
+        animation.run(
+            m,
+            base,
+            synced,
+            &s,
+            &mut poses,
+            data.synced_flags(base.id.get()),
+        );
     }
     model_posed(
         m,
+        base,
+        old,
+        synced,
         alpha,
         Some(camera),
         data,
@@ -2542,7 +2780,7 @@ pub fn render_equipment_layers(
         body.layout(data.mob_data()).map(|l| &**l),
         &mut poses,
     );
-    let mut all_layers = layers(m, s.age);
+    let mut all_layers = layers(m, synced, s.age);
     let first = all_layers.len();
     all_layers.extend(equipment);
     let overlay_body = u32::from(red_overlay(m));
@@ -2584,12 +2822,29 @@ pub fn render_equipment_layers(
         let draw_poses = match part {
             WornModel::Vanilla(part) if !uses_body_pose => {
                 layer_poses.reset(part);
-                anim::setup(m, &s, &mut layer_poses, &data.mob_data().animations);
+                anim::setup(
+                    m,
+                    base,
+                    synced,
+                    &s,
+                    &mut layer_poses,
+                    &data.mob_data().animations,
+                );
                 if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
-                    animation.run(m, &s, &mut layer_poses, data.synced_flags(m.core.id));
+                    animation.run(
+                        m,
+                        base,
+                        synced,
+                        &s,
+                        &mut layer_poses,
+                        data.synced_flags(base.id.get()),
+                    );
                 }
                 model_posed(
                     m,
+                    base,
+                    old,
+                    synced,
                     alpha,
                     Some(camera),
                     data,
@@ -2619,13 +2874,13 @@ pub fn render_equipment_layers(
             light: layer_light,
             overlay,
         };
-        part.submit(&mut None, base, draw_poses, paint, out);
+        part.submit(&mut None, root, draw_poses, paint, out);
         if overlay != crate::gfx::ARMOR_GLINT_ONLY_OVERLAY
             && let Some(glow) = emissive_uv(drawn)
         {
             part.submit(
                 &mut None,
-                base,
+                root,
                 draw_poses,
                 Paint {
                     uv: glow,
@@ -2641,6 +2896,9 @@ pub fn render_equipment_layers(
 #[allow(clippy::too_many_arguments)]
 fn render_visible(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: Option<glam::DVec3>,
     bases: impl IntoIterator<Item = glam::Mat4>,
@@ -2659,7 +2917,8 @@ fn render_visible(
     let (body, mut poses, layout) = match frame.prepared.take() {
         Some((body, prepared)) => (body, prepared.poses, Some(prepared.layout)),
         None => {
-            let Some(body) = FrameBody::select(m, tables.data, tables.models, data.variants())
+            let Some(body) =
+                FrameBody::select(m, synced, tables.data, tables.models, data.variants())
             else {
                 return;
             };
@@ -2670,7 +2929,7 @@ fn render_visible(
     };
     let texture = body.texture(atlas);
     let pre_vertices_start = frame.pre_vertices_start.take();
-    for (i, base) in bases.into_iter().enumerate() {
+    for (i, root) in bases.into_iter().enumerate() {
         if i != 0 {
             // Each illusioner mirror runs vanilla setup and CEM from bind pose, with the same
             // overrides from the entity's single Pre call.
@@ -2679,9 +2938,12 @@ fn render_visible(
         poses.apply_frame_visibility(false);
         render_selected(
             m,
+            base,
+            old,
+            synced,
             alpha,
             camera,
-            base,
+            root,
             atlas,
             light,
             data,
@@ -2712,9 +2974,12 @@ fn render_visible(
 #[allow(clippy::too_many_arguments)]
 fn render_selected(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: Option<glam::DVec3>,
-    base: glam::Mat4,
+    root: glam::Mat4,
     atlas: Atlas,
     light: u32,
     data: &dyn RenderDataSource,
@@ -2729,10 +2994,10 @@ fn render_selected(
     mut skin: Option<&mut super::skin::Skin>,
 ) {
     // The armour is a layer: none for a spectator.
-    let equipment = data.equipment_layers(m);
+    let equipment = data.equipment_layers(m, synced);
     let extra = if layers_shown(m) { extra } else { &[] };
     let overlay = u32::from(red_overlay(m));
-    let s = anim::state(m, alpha).drawn_from(m, &data);
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
     let cem = &body.cem;
     let body_model = body.model();
     // OptiFine random textures and ETF blinking: the sprite a texture draws with instead, when
@@ -2758,7 +3023,7 @@ fn render_selected(
                 if super::villager::sleeping(m) {
                     Some(b.shut.as_str())
                 } else {
-                    b.frame(s.age as u32, m.core.id.wrapping_mul(0x9E37_79B1))
+                    b.frame(s.age as u32, base.id.get().wrapping_mul(0x9E37_79B1))
                 }
             })
             .filter(|f| atlas(f).is_some());
@@ -2777,16 +3042,19 @@ fn render_selected(
         }
         atlas(emissive.overlay(drawn)?)
     };
-    anim::setup(m, &s, poses, &mob_data.animations);
+    anim::setup(m, base, synced, &s, poses, &mob_data.animations);
     if let Some(animation) = body
         .custom
         .as_deref()
         .and_then(|layer| layer.animation.as_ref())
     {
-        animation.run(m, &s, poses, data.synced_flags(m.core.id));
+        animation.run(m, base, synced, &s, poses, data.synced_flags(base.id.get()));
     }
     model_posed(
         m,
+        base,
+        old,
+        synced,
         alpha,
         camera,
         data,
@@ -2794,11 +3062,11 @@ fn render_selected(
         body.layout(data.mob_data()).map(|l| &**l),
         poses,
     );
-    let mut all_layers = layers(m, s.age);
+    let mut all_layers = layers(m, synced, s.age);
     all_layers.extend(equipment);
     // WardenRenderer: the translucent emissive layers fade with the animations.
     if m.species() == Species::Warden {
-        for (model, texture, a) in super::warden::emissive_layers(m, alpha) {
+        for (model, texture, a) in super::warden::emissive_layers(m, base, alpha) {
             if a > 0.0 {
                 all_layers.push(Layer {
                     equipment_overlay: None,
@@ -2822,7 +3090,7 @@ fn render_selected(
             || !extra.is_empty()
             || m.species() == Species::SulfurCube
             || translucent_body(m)
-            || energy_swirl(m, s.age).is_some()
+            || energy_swirl(m, synced, s.age).is_some()
             || all_layers.iter().any(|layer| {
                 !layer.equipment_hidden
                     && (layer.equipment_overlay == Some(crate::gfx::ARMOR_GLINT_ONLY_OVERLAY)
@@ -2862,7 +3130,7 @@ fn render_selected(
             put(
                 skin,
                 body_model,
-                base,
+                root,
                 poses,
                 uv,
                 0.0,
@@ -2875,7 +3143,7 @@ fn render_selected(
                 put(
                     skin,
                     body_model,
-                    base,
+                    root,
                     poses,
                     glow,
                     0.0,
@@ -2916,7 +3184,7 @@ fn render_selected(
             let light = if *glows { FULL_BRIGHT } else { light };
             part.submit(
                 &mut None,
-                base,
+                root,
                 poses,
                 Paint {
                     uv: *uv,
@@ -2991,12 +3259,29 @@ fn render_selected(
         let draw_poses = match part {
             WornModel::Vanilla(part) if !uses_body_pose => {
                 layer_poses.reset(part);
-                anim::setup(m, &s, &mut layer_poses, &data.mob_data().animations);
+                anim::setup(
+                    m,
+                    base,
+                    synced,
+                    &s,
+                    &mut layer_poses,
+                    &data.mob_data().animations,
+                );
                 if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
-                    animation.run(m, &s, &mut layer_poses, data.synced_flags(m.core.id));
+                    animation.run(
+                        m,
+                        base,
+                        synced,
+                        &s,
+                        &mut layer_poses,
+                        data.synced_flags(base.id.get()),
+                    );
                 }
                 model_posed(
                     m,
+                    base,
+                    old,
+                    synced,
                     alpha,
                     camera,
                     data,
@@ -3039,7 +3324,7 @@ fn render_selected(
             {
                 let c = layer.color;
                 let rgb = (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16) & 0xFF;
-                let day = (m.age as f32 + alpha).rem_euclid(24000.0) / 24000.0;
+                let day = (base.tick_count as f32 + alpha).rem_euclid(24000.0) / 24000.0;
                 crate::custom_armor::layer_look(Some(armor), Some(rgb), uv, day)
             }
             _ => (uv, layer.color),
@@ -3051,13 +3336,13 @@ fn render_selected(
             light,
             overlay,
         };
-        part.submit(&mut skin, base, draw_poses, paint, out);
+        part.submit(&mut skin, root, draw_poses, paint, out);
         if overlay != crate::gfx::ARMOR_GLINT_ONLY_OVERLAY
             && let Some(glow) = emissive_uv(drawn)
         {
             part.submit(
                 &mut skin,
-                base,
+                root,
                 draw_poses,
                 Paint {
                     uv: glow,
@@ -3114,14 +3399,24 @@ fn render_selected(
         }
     }
     // EnergySwirlLayer: the armour model, additive, scrolling over the sprite.
-    if let Some((model, texture, x_offset)) = energy_swirl(m, s.age)
+    if let Some((model, texture, x_offset)) = energy_swirl(m, synced, s.age)
         && let Some(part) = body.visuals.layer(model)
         && let Some([u0, v0, u1, v1]) = atlas(texture)
     {
         layer_poses.reset(part);
-        anim::setup(m, &s, &mut layer_poses, &data.mob_data().animations);
+        anim::setup(
+            m,
+            base,
+            synced,
+            &s,
+            &mut layer_poses,
+            &data.mob_data().animations,
+        );
         model_posed(
             m,
+            base,
+            old,
+            synced,
             alpha,
             camera,
             data,
@@ -3134,7 +3429,7 @@ fn render_selected(
         let start = out.len();
         draw(
             part,
-            base,
+            root,
             &layer_poses,
             [du, dv, 1.0 + du, 1.0 + dv],
             crate::breaking::stage_light([u1 - u0, v1 - v0]),
@@ -3153,12 +3448,16 @@ fn render_selected(
 }
 /// `EnergySwirlLayer`'s model, texture and `xOffset(t)` for a charged creeper
 /// (`CreeperPowerLayer`) or a powered wither (`WitherArmorLayer`); `t` is `ageInTicks`.
-fn energy_swirl(m: &Mob, t: f32) -> Option<(&'static str, &'static str, f32)> {
+fn energy_swirl(
+    m: &Mob,
+    synced: MobSyncedRef<'_>,
+    t: f32,
+) -> Option<(&'static str, &'static str, f32)> {
     match m.species() {
         Species::Creeper if m.extra.charged => {
             Some(("creeper#armor", "entity/creeper/creeper_armor", t * 0.01))
         }
-        Species::Wither if super::wither::powered(m) => Some((
+        Species::Wither if super::wither::powered(m, synced) => Some((
             "wither#armor",
             "entity/wither/wither_armor",
             (t * 0.02).mcos() * 3.0,
@@ -3169,9 +3468,14 @@ fn energy_swirl(m: &Mob, t: f32) -> Option<(&'static str, &'static str, f32)> {
 /// Render with a fixed texture rect.
 pub fn render_single(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
+    riding: Riding,
     models: &ClientMobModels,
     alpha: f32,
     camera: glam::DVec3,
+    offset: glam::DVec3,
     uv: [f32; 4],
     light: u32,
     out: &mut Vec<Vertex>,
@@ -3179,13 +3483,20 @@ pub fn render_single(
     let Some(visuals) = models.get(&m.kind.id) else {
         return;
     };
-    let base = base_transform(m, alpha, camera);
+    let root = base_transform(m, base, old, synced, riding, alpha, camera, offset);
     let overlay = body_overlay(m, alpha);
-    let s = anim::state(m, alpha);
+    let s = anim::state(m, base, synced, riding.vehicle, riding.ridden, alpha, old);
     let model = &visuals.model;
     let mut poses = Poses::new(model);
-    anim::setup(m, &s, &mut poses, &std::collections::HashMap::new());
-    draw(model, base, &poses, uv, 0xFFFF_FFFF, light, overlay, out);
+    anim::setup(
+        m,
+        base,
+        synced,
+        &s,
+        &mut poses,
+        &std::collections::HashMap::new(),
+    );
+    draw(model, root, &poses, uv, 0xFFFF_FFFF, light, overlay, out);
 }
 
 /// The transform of a named part (ModelPart.translateAndRotate down the tree).
@@ -3385,19 +3696,31 @@ fn item_from_hand(mut t: glam::Mat4, m: &Mob, left: bool) -> glam::Mat4 {
 /// Writes up to `out.len()` transforms and returns the count written (0 if missing).
 pub fn part_transforms_at(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     origins: &[glam::Mat4],
     data: &dyn RenderDataSource,
     part: &str,
     out: &mut [glam::Mat4],
 ) -> usize {
-    let Some((model, poses, _)) = posed_body(m, alpha, data) else {
+    let mut poses = Poses::pooled();
+    let Some(body) = posed_body(m, base, old, synced, alpha, data, &mut poses) else {
         return 0;
     };
     let mut written = 0;
     for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-        let base = base_transform_at(m, alpha, origin);
-        let Some(t) = part_matrix(&model, base, &poses, part, 0.0) else {
+        let root = base_transform_at(
+            m,
+            base,
+            old,
+            synced,
+            data.riding(base.id.get()),
+            alpha,
+            origin,
+        );
+        let Some(t) = part_matrix(&body.model, root, &poses, part, 0.0) else {
             return 0;
         };
         *dst = t;
@@ -3410,32 +3733,49 @@ pub fn part_transforms_at(
 /// (`ModelPart.translateAndRotate` down the tree).
 pub fn part_transform(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
     data: &dyn RenderDataSource,
     part: &str,
 ) -> Option<glam::Mat4> {
     let mut out = [glam::Mat4::IDENTITY; 1];
-    let origin = origin_transform(m, alpha, camera);
-    (part_transforms_at(m, alpha, &[origin], data, part, &mut out) == 1).then_some(out[0])
+    let origin = origin_transform(base, old, alpha, camera, data.render_offset(m, base, alpha));
+    (part_transforms_at(m, base, old, synced, alpha, &[origin], data, part, &mut out) == 1)
+        .then_some(out[0])
 }
 /// `PlayerItemInHandLayer.renderItemHeldToEye` up to the item: the root and
 /// the head with its pitch clamped to -30 to 90 degrees, `translateToHead`
 /// (`CustomHeadLayer.translateToHead`), then the hand's side of the eye.
 pub fn held_to_eye_matrix(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
     data: &dyn RenderDataSource,
     left: bool,
 ) -> Option<glam::Mat4> {
     use glam::{Mat4, Vec3};
-    let base = base_transform(m, alpha, camera);
-    let (model, mut poses, _) = posed_body(m, alpha, data)?;
+    let root = base_transform(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        camera,
+        data.render_offset(m, base, alpha),
+    );
+    let mut poses = Poses::pooled();
+    let body = posed_body(m, base, old, synced, alpha, data, &mut poses)?;
     let pitch =
         poses.get("head")[3].clamp(-std::f32::consts::FRAC_PI_6, std::f32::consts::FRAC_PI_2);
     poses.xrot("head", pitch);
-    let head = part_matrix(&model, base, &poses, "head", 0.0)?;
+    let head = part_matrix(&body.model, root, &poses, "head", 0.0)?;
     let side = if left { -2.5 / 16.0 } else { 2.5 / 16.0 };
     Some(
         head * Mat4::from_translation(Vec3::new(0.0, -0.25, 0.0))
@@ -3449,18 +3789,29 @@ pub fn held_to_eye_matrix(
 /// it sleeps), pushed out to the mouth.
 fn fox_item_transform_at(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     origin: glam::Mat4,
     data: &dyn RenderDataSource,
+    poses: &mut Poses,
 ) -> Option<glam::Mat4> {
     use glam::{Mat4, Vec3};
-    let s = anim::state(m, alpha).drawn_from(m, &data);
-    let (model, mut poses, anchors) = posed_body(m, alpha, data)?;
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let body = posed_body(m, base, old, synced, alpha, data, poses)?;
     let head = *poses.get("head");
-    let fox = super::fox::pose(m, alpha);
+    let fox = super::fox::pose(m, base, alpha);
     let baby = m.is_baby();
-    let mut t = base_transform_at(m, alpha, origin)
-        * Mat4::from_translation(Vec3::new(head[0], head[1], head[2]) / 16.0);
+    let mut t = base_transform_at(
+        m,
+        base,
+        old,
+        synced,
+        data.riding(base.id.get()),
+        alpha,
+        origin,
+    ) * Mat4::from_translation(Vec3::new(head[0], head[1], head[2]) / 16.0);
     if baby {
         t *= Mat4::from_scale(Vec3::splat(0.75));
     }
@@ -3472,7 +3823,7 @@ fn fox_item_transform_at(
     // offset, as EMF's fox offset injects the positioner in place of the layer's first
     // translate. The layer's own rotations (the item's upright) keep applying after
     // either way.
-    if let Some(anchor) = attachment_matrix(&model, t, &poses, &anchors, "fox_item") {
+    if let Some(anchor) = attachment_matrix(&body.model, t, poses, body.anchors(), "fox_item") {
         t = anchor;
     } else {
         let (x, y, z) = match (baby, fox.sleeping) {
@@ -3530,21 +3881,33 @@ fn held_item_anchor(m: &Mob) -> HeldItemAnchor {
 /// count written (0 when the mob shows no held item).
 pub fn held_item_transforms_at(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     origins: &[glam::Mat4],
     data: &dyn RenderDataSource,
     left: bool,
+    poses: &mut Poses,
     out: &mut [glam::Mat4],
 ) -> usize {
     let anchor = held_item_anchor(m);
     // PandaHoldsItemLayer: the main hand's item in its mouth.
     if anchor == HeldItemAnchor::Panda {
-        let Some(offset) = super::panda::item_offset(m, alpha).filter(|_| !left) else {
+        let Some(offset) = super::panda::item_offset(m, base, alpha).filter(|_| !left) else {
             return 0;
         };
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            *dst = base_transform_at(m, alpha, origin) * offset;
+            *dst = base_transform_at(
+                m,
+                base,
+                old,
+                synced,
+                data.riding(base.id.get()),
+                alpha,
+                origin,
+            ) * offset;
             written += 1;
         }
         return written;
@@ -3556,7 +3919,8 @@ pub fn held_item_transforms_at(
         }
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            let Some(t) = fox_item_transform_at(m, alpha, origin, data) else {
+            let Some(t) = fox_item_transform_at(m, base, old, synced, alpha, origin, data, poses)
+            else {
                 return 0;
             };
             *dst = t;
@@ -3570,7 +3934,9 @@ pub fn held_item_transforms_at(
         if left {
             return 0;
         }
-        let pitch = anim::state(m, alpha).drawn_from(m, &data).x_rot;
+        let pitch = drawn_state(m, base, old, synced, alpha, data)
+            .drawn_from(m, base, synced, &data)
+            .x_rot;
         let percent = pitch.abs() / 60.0;
         let offset = if pitch < 0.0 {
             glam::Vec3::new(0.0, 1.0 - percent * 0.5, -1.0 + percent * 0.5)
@@ -3580,16 +3946,24 @@ pub fn held_item_transforms_at(
         let shift = glam::Mat4::from_translation(offset);
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            *dst = base_transform_at(m, alpha, origin) * shift;
+            *dst = base_transform_at(
+                m,
+                base,
+                old,
+                synced,
+                data.riding(base.id.get()),
+                alpha,
+                origin,
+            ) * shift;
             written += 1;
         }
         return written;
     }
-    if !super::illager::shows_item(m) {
+    if !super::illager::shows_item(m, synced) {
         return 0;
     }
-    let s = anim::state(m, alpha).drawn_from(m, &data);
-    let Some((model, poses, anchors)) = posed_body(m, alpha, data) else {
+    let s = drawn_state(m, base, old, synced, alpha, data).drawn_from(m, base, synced, &data);
+    let Some(body) = posed_body(m, base, old, synced, alpha, data, poses) else {
         return 0;
     };
     // WitchItemLayer.applyTranslation: a potion is held at the nose, any other
@@ -3598,15 +3972,23 @@ pub fn held_item_transforms_at(
         let Some(item) = m.extra.main_hand_id() else {
             return 0;
         };
-        if left != m.main_arm_left() {
+        if left != synced.main_arm_left() {
             return 0;
         }
         let potion = super::witch::holds_potion(item);
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            let base = base_transform_at(m, alpha, origin);
+            let root = base_transform_at(
+                m,
+                base,
+                old,
+                synced,
+                data.riding(base.id.get()),
+                alpha,
+                origin,
+            );
             let t = if potion {
-                let Some(nose) = part_matrix(&model, base, &poses, "nose", 0.0) else {
+                let Some(nose) = part_matrix(&body.model, root, poses, "nose", 0.0) else {
                     return 0;
                 };
                 nose * glam::Mat4::from_translation(glam::Vec3::new(0.0625, 0.25, 0.0))
@@ -3615,7 +3997,7 @@ pub fn held_item_transforms_at(
                     * glam::Mat4::from_rotation_z(10.0f32.to_radians())
                     * glam::Mat4::from_rotation_x(180.0f32.to_radians())
             } else {
-                let Some(t) = crossed_arms_matrix(&model, base, &poses) else {
+                let Some(t) = crossed_arms_matrix(&body.model, root, poses) else {
                     return 0;
                 };
                 t
@@ -3628,13 +4010,21 @@ pub fn held_item_transforms_at(
     // CrossedArmsItemLayer (villagers and wandering traders): the main hand's
     // item over the folded arms.
     if anchor == HeldItemAnchor::CrossedArms {
-        if m.extra.main_hand_id().is_none() || left != m.main_arm_left() {
+        if m.extra.main_hand_id().is_none() || left != synced.main_arm_left() {
             return 0;
         }
         let mut written = 0;
         for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-            let base = base_transform_at(m, alpha, origin);
-            let Some(t) = crossed_arms_matrix(&model, base, &poses) else {
+            let root = base_transform_at(
+                m,
+                base,
+                old,
+                synced,
+                data.riding(base.id.get()),
+                alpha,
+                origin,
+            );
+            let Some(t) = crossed_arms_matrix(&body.model, root, poses) else {
                 return 0;
             };
             *dst = t;
@@ -3646,7 +4036,10 @@ pub fn held_item_transforms_at(
     // (SpearAnimations.thirdPersonAttackItem, the main hand's forward
     // movement), and a spear in use moves with it (ArmPose.SPEAR's
     // animateUseItem).
-    let swing_left = m.extra.swing_right_arm.map_or(m.main_arm_left(), |r| !r);
+    let swing_left = m
+        .extra
+        .swing_right_arm
+        .map_or(synced.main_arm_left(), |r| !r);
     let stab = (m.extra.swing_stab && swing_left == left).then(|| {
         let forward = m
             .extra
@@ -3655,8 +4048,8 @@ pub fn held_item_transforms_at(
             .map_or(0.0, |k| k.forward_movement);
         crate::spear::third_person_attack_item(s.swing, forward)
     });
-    let off_hand = left != m.main_arm_left();
-    let spear_use = (super::spear_use::is_using_item(m) && m.extra.using_off_hand == off_hand)
+    let off_hand = left != synced.main_arm_left();
+    let spear_use = (super::spear_use::is_using_item(m) && synced.using_off_hand() == off_hand)
         .then(|| {
             if off_hand {
                 m.extra.off_hand_id()
@@ -3672,8 +4065,16 @@ pub fn held_item_transforms_at(
         });
     let mut written = 0;
     for (&origin, dst) in origins.iter().zip(out.iter_mut()) {
-        let base = base_transform_at(m, alpha, origin);
-        let Some(mut t) = hand_base(m, &model, base, &poses, &anchors, left) else {
+        let root = base_transform_at(
+            m,
+            base,
+            old,
+            synced,
+            data.riding(base.id.get()),
+            alpha,
+            origin,
+        );
+        let Some(mut t) = hand_base(m, &body.model, root, poses, body.anchors(), left) else {
             return 0;
         };
         if let Some(stab) = stab {
@@ -3693,24 +4094,56 @@ pub fn held_item_transforms_at(
 /// display transform), or `None` when the mob shows no held items.
 pub fn held_item_transform(
     m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
     alpha: f32,
     camera: glam::DVec3,
     data: &dyn RenderDataSource,
     left: bool,
 ) -> Option<glam::Mat4> {
     let mut out = [glam::Mat4::IDENTITY; 1];
-    let origin = origin_transform(m, alpha, camera);
-    (held_item_transforms_at(m, alpha, &[origin], data, left, &mut out) == 1).then_some(out[0])
+    let origin = origin_transform(base, old, alpha, camera, data.render_offset(m, base, alpha));
+    let mut poses = Poses::pooled();
+    let origins = [origin];
+    (held_item_transforms_at(
+        m, base, old, synced, alpha, &origins, data, left, &mut poses, &mut out,
+    ) == 1)
+        .then_some(out[0])
 }
 
 /// `ArmedEntityRenderState.extractArmedEntityRenderState`: each arm's item
 /// model reads the stack held by that arm: each hand has its own slot, so
 /// the off hand never inherits the main hand's item or components.
-pub fn held_item_stack(extra: &super::Extra, off_hand: bool) -> Option<crate::items::ItemStack> {
+pub fn held_item_stack(extra: &super::Extra, off_hand: bool) -> Option<&crate::items::ItemStack> {
     use sunrise_items::equipment::{MAINHAND, OFFHAND};
-    extra
-        .slot_stack(if off_hand { OFFHAND } else { MAINHAND })
-        .cloned()
+    extra.slot_stack(if off_hand { OFFHAND } else { MAINHAND })
+}
+
+#[cfg(test)]
+fn render_test_synced(m: &Mob) -> super::MobSyncedWork {
+    super::MobSyncedWork::for_mob(m, None)
+}
+
+#[cfg(test)]
+fn plain_name(name: &str) -> Option<sunrise_sim::store::synced::types::SlotComponent> {
+    Some(sunrise_sim::store::synced::types::SlotComponent(
+        sunrise_core::nbt::Tag::String(name.into()),
+    ))
+}
+
+#[cfg(test)]
+fn render_test_base(m: &Mob) -> EntityBase {
+    render_test_base_at(m, 1, sunrise_core::geometry::Vec3::ZERO)
+}
+
+#[cfg(test)]
+fn render_test_base_at(m: &Mob, id: u32, at: sunrise_core::geometry::Vec3) -> EntityBase {
+    let id = mod_api::EntityId::new(id).expect("a test mob's id is not zero");
+    let max_air = sunrise_sim::store::base::DEFAULT_MAX_AIR;
+    let mut base = EntityBase::new(id, m.kind.type_key, [0; 4], at, max_air);
+    base.yaw = m.server_old().yaw;
+    base
 }
 
 #[cfg(test)]
@@ -3755,13 +4188,7 @@ mod tests {
                 texture: String::new(),
             },
         );
-        let mut mob = Mob::new(
-            1,
-            std::sync::Arc::new(kind),
-            sunrise_core::geometry::Vec3::ZERO,
-            0.0,
-        );
-        mob.age = 37;
+        let mob = Mob::new(std::sync::Arc::new(kind), 0.0);
         let data = ClientMobData {
             frame_models: BakedFrameModels::bake(models.types.values()),
             ..Default::default()
@@ -3779,6 +4206,7 @@ mod tests {
     #[test]
     fn a_hidden_part_leaves_the_body_but_not_its_armour() {
         let (mob, models, data) = humanoid_zombie();
+        let mob_base = render_test_base(&mob);
         let source = ClientMobRender {
             models: &models,
             data: &data,
@@ -3792,12 +4220,16 @@ mod tests {
             0,
             false,
         )];
+        let synced = render_test_synced(&mob);
         let draw_parts = |names: &[&str], extra: &[WornLayer<'_>]| {
             let mut out = Vec::new();
             let mut frame = FrameDraw::new(true);
-            hide_in_draw(&mut frame, &mob, &data, &models, names);
+            hide_in_draw(&mut frame, &mob, synced.read(), &data, &models, names);
             render_with_frame(
                 &mob,
+                &mob_base,
+                mob.server_old(),
+                synced.read(),
                 0.5,
                 glam::DVec3::ZERO,
                 &atlas,
@@ -3845,12 +4277,7 @@ mod tests {
 
     #[test]
     fn creeper_swelling_uses_local_fuse_and_keeps_java_zero_division() {
-        let mut mob = Mob::new(
-            1,
-            crate::mobs::sensor_scan_tests::kind(),
-            sunrise_core::geometry::Vec3::ZERO,
-            0.0,
-        );
+        let mut mob = Mob::new(crate::mobs::sensor_scan_tests::kind(), 0.0);
         mob.previous_swell = 19;
         mob.swell = 20;
         assert_eq!(creeper_swelling(&mob, 0.5), 19.5 / 28.0);
@@ -3861,6 +4288,55 @@ mod tests {
         mob.previous_swell = 0;
         mob.swell = 0;
         assert!(creeper_swelling(&mob, 0.5).is_nan());
+    }
+
+    /// A display copy (`extra.no_overlay`) that is hurt or dying takes no red and a swelling one
+    /// no white flash, while its hurt, death and swell state stay as they were; the same mobs
+    /// that are not display copies take them.
+    #[test]
+    fn a_display_copy_draws_no_red_and_no_white_flash_and_keeps_the_state() {
+        let mut hurt = Mob::new(crate::mobs::sensor_scan_tests::kind(), 0.0);
+        hurt.hurt_time = 5;
+        let mut dying = hurt.clone();
+        dying.hurt_time = 0;
+        dying.death_time = 3;
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let creeper = std::sync::Arc::make_mut(&mut kind);
+        creeper.id = "minecraft:creeper".into();
+        creeper.species = Species::Creeper;
+        let mut swelling = Mob::new(kind, 0.0);
+        // (15 + 0.4) / 28 = 0.55: CreeperRenderer.getWhiteOverlayProgress 0.55, column 8.
+        swelling.previous_swell = 15;
+        swelling.swell = 16;
+        let flash = crate::overlay::WHITE + 8;
+        assert_eq!(
+            [&hurt, &dying].map(red_overlay),
+            [true, true],
+            "hurt and dying are red"
+        );
+        assert_eq!(body_overlay(&swelling, 0.4), flash);
+        let display_copy = |m: &Mob| {
+            let mut copy = m.clone();
+            copy.extra.no_overlay = true;
+            copy
+        };
+        let (hurt_copy, dying_copy, swelling_copy) = (
+            display_copy(&hurt),
+            display_copy(&dying),
+            display_copy(&swelling),
+        );
+        assert_eq!([&hurt_copy, &dying_copy].map(red_overlay), [false, false]);
+        assert_eq!(
+            [&hurt_copy, &dying_copy].map(|m| body_overlay(m, 0.4)),
+            [0, 0],
+            "no red"
+        );
+        assert_eq!(body_overlay(&swelling_copy, 0.4), 0, "no white flash");
+        assert_eq!(creeper_swelling(&swelling_copy, 0.4), 15.4 / 28.0);
+        assert_eq!((hurt_copy.hurt_time, dying_copy.death_time), (5, 3));
+        assert_eq!((hurt.hurt_time, dying.death_time), (5, 3));
+        assert_eq!([&hurt, &dying].map(red_overlay), [true, true]);
+        assert_eq!(body_overlay(&swelling, 0.4), flash);
     }
 
     #[test]
@@ -3915,7 +4391,7 @@ mod tests {
         use sunrise_core::geometry::Vec3;
 
         let kind = Arc::new(MobType {
-            type_key: Default::default(),
+            type_key: mod_api::__private::entity_types::PLAYER,
             id: "minecraft:player".into(),
             species: Species::Zombie,
             width: 0.6,
@@ -3957,16 +4433,28 @@ mod tests {
             passenger_attachments: Vec::new(),
         });
         let gliding = |previous: Vec3, current: Vec3| {
-            let mut m = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
-            m.extra.fall_flying = true;
+            let mut m = Mob::new(kind.clone(), 0.0);
+            let mut work = render_test_synced(&m);
+            work.set_fall_flying(true);
             m.extra.fall_fly_ticks = 20;
             m.extra.previous_velocity = previous;
-            m.core.velocity = current;
-            m
+            let mut base = render_test_base(&m);
+            base.velocity = current;
+            (m, base, work)
         };
         let from = Vec3::new(0.4, 0.0, 0.4);
         let to = Vec3::new(0.0, 0.0, 0.5);
-        let at = |m: &Mob, alpha: f32| base_transform_at(m, alpha, glam::Mat4::IDENTITY);
+        let at = |(m, base, work): &(Mob, EntityBase, super::super::MobSyncedWork), alpha: f32| {
+            base_transform_at(
+                m,
+                base,
+                m.server_old(),
+                work.read(),
+                Riding::default(),
+                alpha,
+                glam::Mat4::IDENTITY,
+            )
+        };
         let differs = |a: glam::Mat4, b: glam::Mat4| {
             a.to_cols_array()
                 .iter()
@@ -4052,13 +4540,12 @@ mod tests {
             for baby in [false, true] {
                 for t in 0..VILLAGER_TYPES.len() {
                     for p in 0..crate::mobs::villager::profession_table().entries().len() {
-                        let mut m =
-                            Mob::new(1, kind.clone(), sunrise_core::geometry::Vec3::ZERO, 0.0);
+                        let mut m = Mob::new(kind.clone(), 0.0);
                         m.extra.age = if baby { -24000 } else { 0 };
                         (m.extra.variant, m.extra.villager_level) = (t as u8, 5);
                         m.extra.profession =
                             super::super::villager::ProfessionState::from_index(p as u8);
-                        let layers = layers(&m, m.age as f32);
+                        let layers = layers(&m, render_test_synced(&m).read(), 0.0);
                         let group = if baby { "/baby/" } else { "/type/" };
                         assert!(
                             layers.iter().any(|l| l.texture.contains(group)),
@@ -4098,15 +4585,20 @@ mod tests {
             })
         };
         for baby in [false, true] {
-            let mut mob = Mob::new(1, kind.clone(), sunrise_core::geometry::Vec3::ZERO, 0.0);
+            let mut mob = Mob::new(kind.clone(), 0.0);
+            let mob_base = render_test_base(&mob);
             mob.extra.age = if baby { -24000 } else { 0 };
-            super::super::sulfur_cube::finalize(&mut mob);
+            let mut synced = super::super::MobSyncedWork::for_mob(&mob, None);
+            super::super::sulfur_cube::finalize(&mut mob, &mut synced);
             assert_eq!(mob.is_baby(), baby);
             for posed in [false, true] {
                 let mut vertices = Vec::new();
                 if posed {
                     render_posed(
                         &mob,
+                        &mob_base,
+                        mob.server_old(),
+                        synced.read(),
                         0.5,
                         glam::Mat4::IDENTITY,
                         &atlas,
@@ -4117,6 +4609,9 @@ mod tests {
                 } else {
                     render(
                         &mob,
+                        &mob_base,
+                        mob.server_old(),
+                        synced.read(),
                         0.5,
                         glam::DVec3::ZERO,
                         &atlas,
@@ -4140,6 +4635,9 @@ mod tests {
             let mut vertices = Vec::new();
             render(
                 &mob,
+                &mob_base,
+                mob.server_old(),
+                synced.read(),
                 0.5,
                 glam::DVec3::ZERO,
                 &atlas,
@@ -4182,11 +4680,15 @@ mod tests {
             })
         };
         for variant in 0..4 {
-            let mut mob = Mob::new(1, kind.clone(), sunrise_core::geometry::Vec3::ZERO, 0.0);
+            let mut mob = Mob::new(kind.clone(), 0.0);
+            let mob_base = render_test_base(&mob);
             mob.extra.variant = variant;
             let mut vertices = Vec::new();
             render(
                 &mob,
+                &mob_base,
+                mob.server_old(),
+                render_test_synced(&mob).read(),
                 0.5,
                 glam::DVec3::ZERO,
                 &atlas,
@@ -4215,7 +4717,8 @@ mod tests {
         }
         let types = super::super::MobTypes::load(&root).unwrap();
         let kind = std::sync::Arc::new(types.types["minecraft:vex"].clone());
-        let mob = Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
+        let mob = Mob::new(kind, 0.0);
+        let mob_base = render_test_base(&mob);
         let models = ClientMobModels::load(&root).unwrap();
         let client_data = ClientMobData::default();
         let data = ClientMobRender {
@@ -4223,7 +4726,17 @@ mod tests {
             data: &client_data,
         };
         for left in [false, true] {
-            let t = held_item_transform(&mob, 0.5, glam::DVec3::ZERO, &data, left).unwrap();
+            let t = held_item_transform(
+                &mob,
+                &mob_base,
+                mob.server_old(),
+                render_test_synced(&mob).read(),
+                0.5,
+                glam::DVec3::ZERO,
+                &data,
+                left,
+            )
+            .unwrap();
             // The model's own part scale is 1, so the item's scale is the
             // renderer's: `poseStack.scale(0.55F, 0.55F, 0.55F)`.
             for axis in [t.x_axis, t.y_axis, t.z_axis] {
@@ -4258,12 +4771,25 @@ mod tests {
         };
         for id in ["minecraft:villager", "minecraft:wandering_trader"] {
             let kind = std::sync::Arc::new(types.types[id].clone());
-            let mut mob = Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
-            let main = mob.main_arm_left();
-            assert!(held_item_transform(&mob, 1.0, glam::DVec3::ZERO, &data, main).is_none());
+            let mut mob = Mob::new(kind, 0.0);
+            let mob_base = render_test_base(&mob);
+            let held = |mob: &Mob, left: bool| {
+                held_item_transform(
+                    mob,
+                    &mob_base,
+                    mob.server_old(),
+                    render_test_synced(mob).read(),
+                    1.0,
+                    glam::DVec3::ZERO,
+                    &data,
+                    left,
+                )
+            };
+            let main = render_test_synced(&mob).read().main_arm_left();
+            assert!(held(&mob, main).is_none());
             mob.extra.set_main_hand(Some("minecraft:emerald".into()));
-            assert!(held_item_transform(&mob, 1.0, glam::DVec3::ZERO, &data, main).is_some());
-            assert!(held_item_transform(&mob, 1.0, glam::DVec3::ZERO, &data, !main).is_none());
+            assert!(held(&mob, main).is_some());
+            assert!(held(&mob, !main).is_none());
         }
     }
     /// PhantomRenderer.scale moves the model down into its 0.5-high box:
@@ -4278,11 +4804,21 @@ mod tests {
         }
         let types = super::super::MobTypes::load(&root).unwrap();
         let kind = std::sync::Arc::new(types.types["minecraft:phantom"].clone());
-        let mut mob = Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
+        let mut mob = Mob::new(kind, 0.0);
+        let mob_base = render_test_base(&mob);
         for (size, scale) in [(0, 1.0f32), (5, 1.75)] {
             mob.extra.size = size;
-            let origin =
-                base_transform(&mob, 1.0, glam::DVec3::ZERO).transform_point3(glam::Vec3::ZERO);
+            let origin = base_transform(
+                &mob,
+                &mob_base,
+                mob.server_old(),
+                render_test_synced(&mob).read(),
+                Riding::default(),
+                1.0,
+                glam::DVec3::ZERO,
+                glam::DVec3::ZERO,
+            )
+            .transform_point3(glam::Vec3::ZERO);
             let y = (1.501 - 1.3125) * scale;
             assert!(
                 (origin.y - y).abs() < 1.0e-4,
@@ -4326,7 +4862,8 @@ mod tests {
         }
         let types = super::super::MobTypes::load(&root).unwrap();
         let kind = std::sync::Arc::new(types.types["minecraft:zombie"].clone());
-        let mut mob = Mob::new(1, kind.clone(), sunrise_core::geometry::Vec3::ZERO, 0.0);
+        let mut mob = Mob::new(kind.clone(), 0.0);
+        let mob_base = render_test_base(&mob);
         mob.hurt_time = 5;
         let models = ClientMobModels::load(&root).unwrap();
         let client_data = ClientMobData::default();
@@ -4340,6 +4877,9 @@ mod tests {
             let mut vertices = Vec::new();
             render_with(
                 &mob,
+                &mob_base,
+                mob.server_old(),
+                render_test_synced(&mob).read(),
                 0.5,
                 glam::DVec3::ZERO,
                 &atlas,
@@ -4406,8 +4946,15 @@ mod tests {
         assert_eq!(jeb_wool_rgb(400.0), 0xE6E6E6);
     }
 
-    fn sheep_layer(m: &Mob, model: &str, age: f32) -> Option<Layer> {
-        layers(m, age).into_iter().find(|l| l.model == model)
+    fn sheep_layer(
+        m: &Mob,
+        synced: &super::super::MobSyncedWork,
+        model: &str,
+        age: f32,
+    ) -> Option<Layer> {
+        layers(m, synced.read(), age)
+            .into_iter()
+            .find(|l| l.model == model)
     }
 
     /// SheepRenderer.extractRenderState's `jeb_` magic name: the wool layer
@@ -4423,53 +4970,54 @@ mod tests {
         }
         let types = super::super::MobTypes::load(&root).unwrap();
         let kind = std::sync::Arc::new(types.types["minecraft:sheep"].clone());
-        let mut mob = Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
-        mob.custom_name = Some("jeb_".into());
-        let young = sheep_layer(&mob, "sheep#wool", 0.0)
+        let mut mob = Mob::new(kind, 0.0);
+        let mut work = render_test_synced(&mob);
+        work.set_custom_name(plain_name("jeb_"));
+        let young = sheep_layer(&mob, &work, "sheep#wool", 0.0)
             .expect("an unsheared sheep draws its wool")
             .color;
         assert_eq!(young, abgr(0xE6E6E6));
-        let older = sheep_layer(&mob, "sheep#wool", 100.0)
+        let older = sheep_layer(&mob, &work, "sheep#wool", 100.0)
             .expect("an unsheared sheep draws its wool")
             .color;
         assert_ne!(young, older, "the colour cycles with the age");
-        let undercoat = sheep_layer(&mob, "sheep#wool_undercoat", 0.0)
+        let undercoat = sheep_layer(&mob, &work, "sheep#wool_undercoat", 0.0)
             .expect("a jeb_ sheep keeps its undercoat");
         assert_eq!(undercoat.color, abgr(0xE6E6E6));
         // A name that is not exactly "jeb_" leaves a dyed sheep's colour, and
         // a non-white sheep has its undercoat too.
-        mob.custom_name = Some("jeb".into());
+        work.set_custom_name(plain_name("jeb"));
         mob.extra.color = 14;
         let dyed = abgr(sheep_wool_rgb(14));
         assert_eq!(
-            sheep_layer(&mob, "sheep#wool", 0.0)
+            sheep_layer(&mob, &work, "sheep#wool", 0.0)
                 .expect("an unsheared sheep draws its wool")
                 .color,
             dyed
         );
         assert_eq!(
-            sheep_layer(&mob, "sheep#wool_undercoat", 0.0)
+            sheep_layer(&mob, &work, "sheep#wool_undercoat", 0.0)
                 .expect("a dyed sheep keeps its undercoat")
                 .color,
             dyed
         );
         // A baby `jeb_` sheep gets the lerped colour on the baby wool and
         // never an undercoat.
-        mob.custom_name = Some("jeb_".into());
+        work.set_custom_name(plain_name("jeb_"));
         mob.extra.color = 0;
         mob.extra.age = -24000;
         assert!(mob.is_baby());
         assert_eq!(
-            sheep_layer(&mob, "sheep_baby#wool", 50.0)
+            sheep_layer(&mob, &work, "sheep_baby#wool", 50.0)
                 .expect("a baby sheep draws its wool")
                 .color,
             abgr(0x953A8D)
         );
-        assert!(sheep_layer(&mob, "sheep#wool_undercoat", 50.0).is_none());
+        assert!(sheep_layer(&mob, &work, "sheep#wool_undercoat", 50.0).is_none());
         // Sheared: no wool layer at all.
         mob.extra.age = 0;
-        mob.extra.sheared = true;
-        assert!(sheep_layer(&mob, "sheep#wool", 0.0).is_none());
+        assert!(work.species_mut().is_some_and(|s| s.set_sheared(true)));
+        assert!(sheep_layer(&mob, &work, "sheep#wool", 0.0).is_none());
     }
 }
 
@@ -4521,15 +5069,16 @@ mod scroll_tests {
         let types = super::super::MobTypes::load(&root).unwrap();
         let kind = std::sync::Arc::new(types.types["minecraft:sheep"].clone());
         let sheep = |color: u8, sheared: bool, baby: bool| {
-            let mut m = Mob::new(1, kind.clone(), sunrise_core::geometry::Vec3::ZERO, 0.0);
+            let mut m = Mob::new(kind.clone(), 0.0);
+            let mut work = render_test_synced(&m);
             m.extra.color = color;
-            m.extra.sheared = sheared;
+            assert!(work.species_mut().is_some_and(|s| s.set_sheared(sheared)));
             m.extra.age = if baby { -24000 } else { 0 };
-            m
+            (m, work)
         };
         // The sheep's wool layers, model, texture and colour, in submission order.
-        let wool = |m: &Mob| -> Vec<(String, String, u32)> {
-            layers(m, 0.0)
+        let wool = |(m, work): &(Mob, super::super::MobSyncedWork)| -> Vec<(String, String, u32)> {
+            layers(m, work.read(), 0.0)
                 .into_iter()
                 .filter(|l| l.model.contains("#wool"))
                 .map(|l| (l.model.into_owned(), l.texture.into_owned(), l.color))
@@ -4618,7 +5167,7 @@ mod scroll_tests {
             "husk", "creeper", "cow", "pig", "sheep", "chicken", "villager", "spider",
         ]
         .map(|k| std::sync::Arc::new(types.types[&format!("minecraft:{k}")].clone()));
-        let mobs: Vec<Mob> = (0..1000u32)
+        let mobs: Vec<(Mob, EntityBase, super::super::MobSyncedWork)> = (0..1000u32)
             .map(|i| {
                 let (layer, row, col) = (i / 200, i / 20 % 10, i % 20);
                 let at = sunrise_core::geometry::Vec3::new(
@@ -4626,10 +5175,12 @@ mod scroll_tests {
                     1.0 + 2.5 * f64::from(layer),
                     8.0 + 2.0 * f64::from(row),
                 );
-                let mut m = Mob::new(i + 1, kinds[i as usize % 8].clone(), at, 180.0);
-                m.previous = at;
-                m.age = i;
-                m
+                let mut m = Mob::new(kinds[i as usize % 8].clone(), 180.0);
+                m.set_server_old_pos(at);
+                let mut base = render_test_base_at(&m, i + 1, at);
+                base.tick_count = i;
+                let work = render_test_synced(&m);
+                (m, base, work)
             })
             .collect();
         let client_data = ClientMobData::default();
@@ -4645,8 +5196,20 @@ mod scroll_tests {
         let mut out = Vec::new();
         let frame = |out: &mut Vec<Vertex>| {
             out.clear();
-            for m in &mobs {
-                render_with(m, 0.5, camera, &atlas, 0xf0f0, &data, &[], out);
+            for (m, base, work) in &mobs {
+                render_with(
+                    m,
+                    base,
+                    m.server_old(),
+                    work.read(),
+                    0.5,
+                    camera,
+                    &atlas,
+                    0xf0f0,
+                    &data,
+                    &[],
+                    out,
+                );
             }
         };
         frame(&mut out);
@@ -4682,29 +5245,52 @@ mod scroll_tests {
         };
         let posed: Vec<(std::sync::Arc<Part>, Poses)> = mobs
             .iter()
-            .map(|m| {
+            .map(|(m, base, work)| {
                 let model = mob_models.model(&m.kind.id).unwrap().clone();
                 let mut poses = Poses::new(&model);
-                anim::setup(m, &anim::state(m, 0.5), &mut poses, &client_data.animations);
+                anim::setup(
+                    m,
+                    base,
+                    work.read(),
+                    &anim::state(m, base, work.read(), None, false, 0.5, m.server_old()),
+                    &mut poses,
+                    &client_data.animations,
+                );
                 (model, poses)
             })
             .collect();
         let poses_ms = median(Box::new(|| {
-            for m in &mobs {
+            for (m, base, work) in &mobs {
                 let model = mob_models.model(&m.kind.id).unwrap().clone();
                 let mut poses = Poses::new(&model);
-                anim::setup(m, &anim::state(m, 0.5), &mut poses, &client_data.animations);
+                anim::setup(
+                    m,
+                    base,
+                    work.read(),
+                    &anim::state(m, base, work.read(), None, false, 0.5, m.server_old()),
+                    &mut poses,
+                    &client_data.animations,
+                );
                 black_box(&poses);
             }
         }));
         let mut body = Vec::new();
         let draw_ms = median(Box::new(|| {
             body.clear();
-            for (m, (model, poses)) in mobs.iter().zip(&posed) {
-                let base = base_transform(m, 0.5, camera);
+            for ((m, base, work), (model, poses)) in mobs.iter().zip(&posed) {
+                let transform = base_transform(
+                    m,
+                    base,
+                    m.server_old(),
+                    work.read(),
+                    Riding::default(),
+                    0.5,
+                    camera,
+                    glam::DVec3::ZERO,
+                );
                 draw(
                     model,
-                    base,
+                    transform,
                     poses,
                     [0.0, 0.0, 0.25, 0.25],
                     u32::MAX,
@@ -4759,10 +5345,7 @@ mod emissive_tests {
                 texture: "entity/silverfish".into(),
             },
         );
-        (
-            Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0),
-            models,
-        )
+        (Mob::new(kind, 0.0), models)
     }
 
     fn data(files: &[&str]) -> ClientMobData {
@@ -4822,6 +5405,7 @@ mod emissive_tests {
     fn an_emissive_overlay_draws_the_body_again_at_full_brightness() {
         let lit = (3 * 16) | ((5 * 16) << 8);
         let (m, models) = silverfish();
+        let m_base = render_test_base(&m);
         let draw = |data: &ClientMobData| {
             let source = ClientMobRender {
                 models: &models,
@@ -4830,6 +5414,9 @@ mod emissive_tests {
             let mut out = Vec::new();
             render_with(
                 &m,
+                &m_base,
+                m.server_old(),
+                render_test_synced(&m).read(),
                 0.0,
                 glam::DVec3::ZERO,
                 &atlas,
@@ -4868,8 +5455,9 @@ mod emissive_tests {
             "assets/minecraft/textures/entity/silverfish_blink.png",
         ]);
         let uvs = |age: u32| {
-            let (mut m, models) = silverfish();
-            m.age = age;
+            let (m, models) = silverfish();
+            let mut m_base = render_test_base(&m);
+            m_base.tick_count = age;
             let source = ClientMobRender {
                 models: &models,
                 data: &data,
@@ -4877,6 +5465,9 @@ mod emissive_tests {
             let mut out = Vec::new();
             render_with(
                 &m,
+                &m_base,
+                m.server_old(),
+                render_test_synced(&m).read(),
                 0.0,
                 glam::DVec3::ZERO,
                 &atlas,
@@ -4916,9 +5507,10 @@ mod emissive_tests {
             "assets/minecraft/textures/entity/silverfish_blink.png",
         ];
         let at = |data: &ClientMobData, age: u32| {
-            let (mut m, models) = silverfish();
-            m.age = age;
-            drawn(&m, &models, data, &atlas)
+            let (m, models) = silverfish();
+            let mut base = render_test_base(&m);
+            base.tick_count = age;
+            drawn_with_base(&m, &base, &models, data, &atlas)
         };
         // Age 89 is shut (see above), 0 open.
         let plain = data(&base);
@@ -4942,9 +5534,32 @@ mod emissive_tests {
         data: &ClientMobData,
         atlas: Atlas,
     ) -> Vec<([f32; 2], u32)> {
+        let base = render_test_base(m);
+        drawn_with_base(m, &base, models, data, atlas)
+    }
+
+    fn drawn_with_base(
+        m: &Mob,
+        base: &EntityBase,
+        models: &ClientMobModels,
+        data: &ClientMobData,
+        atlas: Atlas,
+    ) -> Vec<([f32; 2], u32)> {
         let source = ClientMobRender { models, data };
         let mut out = Vec::new();
-        render_with(m, 0.0, glam::DVec3::ZERO, atlas, 7, &source, &[], &mut out);
+        render_with(
+            m,
+            base,
+            m.server_old(),
+            render_test_synced(m).read(),
+            0.0,
+            glam::DVec3::ZERO,
+            atlas,
+            7,
+            &source,
+            &[],
+            &mut out,
+        );
         out.iter().map(|v| (v.uv, v.light)).collect()
     }
 
@@ -5026,8 +5641,16 @@ mod emissive_tests {
             };
             {
                 let textures = data.random_textures.read().unwrap();
-                let names = drawn_textures(&m, &source);
-                crate::mobs::random_textures::choose(&mut m, &textures, names, Some(seen()), 0);
+                let work = render_test_synced(&m);
+                let names = drawn_textures(&m, &render_test_base(&m), work.read(), &source);
+                crate::mobs::random_textures::choose(
+                    &mut m,
+                    work.read(),
+                    &textures,
+                    names,
+                    Some(seen()),
+                    0,
+                );
             }
             let v = drawn(&m, &models, &data, &atlas);
             assert!(inside(&v[..4], 0.5), "the variant");
@@ -5043,6 +5666,7 @@ mod emissive_tests {
     #[test]
     fn worn_armour_glows_when_its_extra_layer_says_so() {
         let (m, models) = silverfish();
+        let m_base = render_test_base(&m);
         let data = data(&[]);
         let source = ClientMobRender {
             models: &models,
@@ -5069,6 +5693,9 @@ mod emissive_tests {
         let mut out = Vec::new();
         render_with(
             &m,
+            &m_base,
+            m.server_old(),
+            render_test_synced(&m).read(),
             0.0,
             glam::DVec3::ZERO,
             &atlas,
@@ -5120,10 +5747,7 @@ mod random_texture_tests {
                 texture: "entity/silverfish".into(),
             },
         );
-        (
-            Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0),
-            models,
-        )
+        (Mob::new(kind, 0.0), models)
     }
 
     /// A pack whose silverfish has a second variant, every silverfish wearing it.
@@ -5148,7 +5772,20 @@ mod random_texture_tests {
     fn uvs(m: &Mob, models: &ClientMobModels, data: &ClientMobData, atlas: Atlas) -> Vec<[f32; 2]> {
         let source = ClientMobRender { models, data };
         let mut out = Vec::new();
-        render_with(m, 0.0, glam::DVec3::ZERO, atlas, 0, &source, &[], &mut out);
+        let base = render_test_base(m);
+        render_with(
+            m,
+            &base,
+            m.server_old(),
+            render_test_synced(m).read(),
+            0.0,
+            glam::DVec3::ZERO,
+            atlas,
+            0,
+            &source,
+            &[],
+            &mut out,
+        );
         out.iter().map(|v| v.uv).collect()
     }
 
@@ -5170,8 +5807,16 @@ mod random_texture_tests {
                 day_time: 0,
                 weather: sunrise_optifine::random::Weather::Clear,
             };
-            let names = drawn_textures(&m, &source);
-            crate::mobs::random_textures::choose(&mut m, &textures, names, Some(seen), 0);
+            let work = render_test_synced(&m);
+            let names = drawn_textures(&m, &render_test_base(&m), work.read(), &source);
+            crate::mobs::random_textures::choose(
+                &mut m,
+                work.read(),
+                &textures,
+                names,
+                Some(seen),
+                0,
+            );
         }
         let both = |name: &str| match name {
             "entity/silverfish" => Some([0.0, 0.0, 0.5, 0.5]),
@@ -5193,18 +5838,18 @@ mod random_texture_tests {
     /// gaussian offset doubles, and at the default it is the old 0.02.
     #[test]
     fn a_scaled_creepy_endermans_render_offset_scales() {
-        use sunrise_core::geometry::Vec3;
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:enderman".into();
         kind.species = Species::Enderman;
-        let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+        let mut m = Mob::new(std::sync::Arc::new(kind), 0.0);
+        let mob_base = render_test_base(&m);
         // Enderman.isCreepy: the angry flag that adds the offset.
         m.extra.flag = true;
         m.extra.model_scale = 1.0;
-        let one = enderman_render_offset(&m, 0.5);
+        let one = enderman_render_offset(&m, &mob_base, 0.5);
         assert!(one.length() > 0.0, "the offset is the renderer's gaussian");
         m.extra.model_scale = 2.0;
-        let two = enderman_render_offset(&m, 0.5);
+        let two = enderman_render_offset(&m, &mob_base, 0.5);
         assert!((two.x - 2.0 * one.x).abs() < 1.0e-12, "{two:?} vs {one:?}");
         assert!((two.z - 2.0 * one.z).abs() < 1.0e-12, "{two:?} vs {one:?}");
         assert_eq!(two.y, 0.0);
@@ -5218,12 +5863,12 @@ mod random_texture_tests {
     #[test]
     fn a_scaled_sleepers_bed_offset_is_not_scaled() {
         use crate::mobs::Species;
-        use sunrise_core::geometry::Vec3;
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:villager".into();
         kind.species = Species::Villager;
         (kind.width, kind.height, kind.eye_height) = (0.6, 1.95, 1.62);
-        let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+        let mut m = Mob::new(std::sync::Arc::new(kind), 0.0);
+        let mob_base = render_test_base(&m);
         // Villager.sleeping: the bed faces north, so the head goes to +z.
         m.extra.ints[1] = 1;
         // The eye height of the standing pose, as `submit` extracts it.
@@ -5231,10 +5876,27 @@ mod random_texture_tests {
             let eye = m.awake_dims().2 as f32;
             glam::Vec3::new(0.0, 0.0, eye - 0.1)
         };
-        let unscaled = base_transform_at(&m, 0.5, glam::Mat4::IDENTITY);
+        let mut work = render_test_synced(&m);
+        let unscaled = base_transform_at(
+            &m,
+            &mob_base,
+            m.server_old(),
+            work.read(),
+            Riding::default(),
+            0.5,
+            glam::Mat4::IDENTITY,
+        );
         let unscaled_pose = glam::Mat4::from_translation(-bed(&m)) * unscaled;
         m.extra.model_scale = 2.0;
-        let scaled = base_transform_at(&m, 0.5, glam::Mat4::IDENTITY);
+        let scaled = base_transform_at(
+            &m,
+            &mob_base,
+            m.server_old(),
+            work.read(),
+            Riding::default(),
+            0.5,
+            glam::Mat4::IDENTITY,
+        );
         let scaled_pose = glam::Mat4::from_translation(-bed(&m)) * scaled;
         let expected = glam::Mat4::from_scale(glam::Vec3::splat(2.0)) * unscaled_pose;
         let got = scaled_pose.to_cols_array();
@@ -5247,8 +5909,19 @@ mod random_texture_tests {
                 want[i]
             );
         }
-        m.custom_name = Some("Dinnerbone".into());
-        assert_eq!(base_transform_at(&m, 0.5, glam::Mat4::IDENTITY), scaled);
+        work.set_custom_name(plain_name("Dinnerbone"));
+        assert_eq!(
+            base_transform_at(
+                &m,
+                &mob_base,
+                m.server_old(),
+                work.read(),
+                Riding::default(),
+                0.5,
+                glam::Mat4::IDENTITY
+            ),
+            scaled
+        );
     }
 
     /// A sleeping avatar's bed offset is `getEyeHeight(Pose.STANDING) - 0.1`,
@@ -5256,20 +5929,37 @@ mod random_texture_tests {
     /// bed offset is 3.14, not the type's 1.52, and the pose after it doubles.
     #[test]
     fn a_scaled_sleeping_avatar_uses_its_scaled_eye_height() {
-        use sunrise_core::geometry::Vec3;
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:player".into();
         (kind.width, kind.height, kind.eye_height) = (0.6, 1.8, 1.62);
-        let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+        let mut m = Mob::new(std::sync::Arc::new(kind), 0.0);
+        let mob_base = render_test_base(&m);
         m.extra.ints[1] = 1;
         let bed = |m: &Mob| {
             let eye = m.kind.eye_height as f32 * m.model_scale();
             glam::Vec3::new(0.0, 0.0, eye - 0.1)
         };
-        let unscaled = base_transform_at(&m, 0.5, glam::Mat4::IDENTITY);
+        let work = render_test_synced(&m);
+        let unscaled = base_transform_at(
+            &m,
+            &mob_base,
+            m.server_old(),
+            work.read(),
+            Riding::default(),
+            0.5,
+            glam::Mat4::IDENTITY,
+        );
         let unscaled_pose = glam::Mat4::from_translation(-bed(&m)) * unscaled;
         m.extra.model_scale = 2.0;
-        let scaled = base_transform_at(&m, 0.5, glam::Mat4::IDENTITY);
+        let scaled = base_transform_at(
+            &m,
+            &mob_base,
+            m.server_old(),
+            work.read(),
+            Riding::default(),
+            0.5,
+            glam::Mat4::IDENTITY,
+        );
         let scaled_pose = glam::Mat4::from_translation(-bed(&m)) * scaled;
         let expected = glam::Mat4::from_scale(glam::Vec3::splat(2.0)) * unscaled_pose;
         let got = scaled_pose.to_cols_array();
@@ -5289,12 +5979,20 @@ mod random_texture_tests {
     /// the model's, not 3.75, so the submitted scale is not applied twice.
     #[test]
     fn an_avatar_at_scale_two_scales_its_model_once() {
-        use sunrise_core::geometry::Vec3;
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.id = "minecraft:player".into();
-        let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+        let mut m = Mob::new(std::sync::Arc::new(kind), 0.0);
+        let mob_base = render_test_base(&m);
         m.extra.model_scale = 2.0;
-        let transform = base_transform_at(&m, 0.5, glam::Mat4::IDENTITY);
+        let transform = base_transform_at(
+            &m,
+            &mob_base,
+            m.server_old(),
+            render_test_synced(&m).read(),
+            Riding::default(),
+            0.5,
+            glam::Mat4::IDENTITY,
+        );
         for axis in [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z] {
             let length = transform.transform_vector3(axis).length();
             assert!(
@@ -5322,10 +6020,7 @@ mod translate_to_hand_tests {
                 "left_arm": {"pose": [5.0, 2.0, 0.0, 0.3, -0.1, -0.05, 1.0, 1.0, 1.0]}
             }}),
         );
-        (
-            Mob::new(1, kind, sunrise_core::geometry::Vec3::ZERO, 0.0),
-            model,
-        )
+        (Mob::new(kind, 0.0), model)
     }
 
     /// `ItemInHandLayer.submitArmWithItem`: `translateToHand`, then the two item rotations
@@ -5381,12 +6076,26 @@ mod translate_to_hand_tests {
             data: &client_data,
         };
         let (alpha, camera) = (0.5, glam::DVec3::new(-2.0, 1.0, 3.0));
-        let (posed, poses, _) = posed_body(&m, alpha, &data).unwrap();
-        let base = base_transform(&m, alpha, camera);
+        let mob_base = render_test_base(&m);
+        let work = render_test_synced(&m);
+        let mut poses = Poses::default();
+        let old = m.server_old();
+        let posed = posed_body(&m, &mob_base, old, work.read(), alpha, &data, &mut poses).unwrap();
+        let base = base_transform(
+            &m,
+            &mob_base,
+            old,
+            work.read(),
+            Riding::default(),
+            alpha,
+            camera,
+            data.render_offset(&m, &mob_base, alpha),
+        );
         for left in [false, true] {
-            let hand = translate_to_hand(&m, &posed, base, &poses, left).unwrap();
+            let hand = translate_to_hand(&m, &posed.model, base, &poses, left).unwrap();
             assert_eq!(
-                held_item_transform(&m, alpha, camera, &data, left).unwrap(),
+                held_item_transform(&m, &mob_base, old, work.read(), alpha, camera, &data, left)
+                    .unwrap(),
                 item_from_hand(hand, &m, left)
             );
         }
@@ -5670,12 +6379,14 @@ mod compile_part_tests {
     /// `anim::setup` with the fixture's `pose` RETURN row.
     fn setup_installed(
         m: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
         s: &anim::State<'_>,
         p: &mut Poses,
         animations: &std::collections::HashMap<String, super::super::keyframes::Animation>,
     ) {
         // The row hands the helper the game's return value: `()` here.
-        anim::setup(m, s, p, animations);
+        anim::setup(m, base, synced, s, p, animations);
         pose((), m, p)
     }
     /// `compile_part` with the fixture's cancellable `bend` HEAD row.
@@ -5716,13 +6427,7 @@ mod compile_part_tests {
                 texture: String::new(),
             },
         );
-        let mut mob = Mob::new(
-            1,
-            std::sync::Arc::new(kind),
-            sunrise_core::geometry::Vec3::ZERO,
-            0.0,
-        );
-        mob.age = 37;
+        let mob = Mob::new(std::sync::Arc::new(kind), 0.0);
         (mob, models)
     }
 
@@ -5735,11 +6440,27 @@ mod compile_part_tests {
     fn the_lower_fixture_bends_the_right_forearm_from_pose_write_to_quads() {
         let model = humanoid();
         let (m, _) = mob(Species::Zombie, model.clone(), &[]);
-        let state = anim::state(&m, 0.5);
+        let mob_base = render_test_base(&m);
+        let work = render_test_synced(&m);
+        let state = anim::state(&m, &mob_base, work.read(), None, false, 0.5, m.server_old());
         let mut poses = Poses::new(&model);
-        setup_installed(&m, &state, &mut poses, &Default::default());
+        setup_installed(
+            &m,
+            &mob_base,
+            work.read(),
+            &state,
+            &mut poses,
+            &Default::default(),
+        );
         let mut game = Poses::new(&model);
-        anim::setup(&m, &state, &mut game, &Default::default());
+        anim::setup(
+            &m,
+            &mob_base,
+            work.read(),
+            &state,
+            &mut game,
+            &Default::default(),
+        );
         let plain = drawn(&model, &game, None);
         assert_eq!(plain.len(), 20);
         assert_eq!(
@@ -5820,6 +6541,7 @@ mod compile_part_tests {
             main.clone(),
             &[("drowned#main", main), ("drowned#outer", outer)],
         );
+        let mob_base = render_test_base(&m);
         let client_data = ClientMobData {
             frame_models: BakedFrameModels::bake(mob_models.types.values()),
             ..Default::default()
@@ -5838,8 +6560,12 @@ mod compile_part_tests {
         };
         // The whole mob on the CPU: the body's 20 vertices, then the outer layer's 20.
         let mut cpu = Vec::new();
+        let work = render_test_synced(&m);
         render_with_frame(
             &m,
+            &mob_base,
+            m.server_old(),
+            work.read(),
             0.5,
             glam::DVec3::ZERO,
             &atlas,
@@ -5881,13 +6607,20 @@ mod compile_part_tests {
                 let mut frame_draw = FrameDraw::new(false);
                 let mut out = Vec::new();
                 if !prefix.is_empty() {
-                    assert!(frame_draw.prepare(&m, &client_data, &mob_models).is_some());
+                    assert!(
+                        frame_draw
+                            .prepare(&m, work.read(), &client_data, &mob_models)
+                            .is_some()
+                    );
                     out.extend_from_slice(prefix);
                     frame_draw.mark_pre_vertices(0);
                 }
                 let mut skin = super::super::skin::Skin::new(&mut models, &mut frame);
                 render_skinned(
                     &m,
+                    &mob_base,
+                    m.server_old(),
+                    work.read(),
                     0.5,
                     glam::DVec3::ZERO,
                     &atlas,

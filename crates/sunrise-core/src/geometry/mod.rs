@@ -18,7 +18,7 @@ pub use movement::{
     try_resolve_step_movement_colliders_into, try_resolve_step_movement_oriented,
     try_resolve_step_movement_oriented_into,
 };
-pub use shape::{ShapeError, ShapeOp, VoxelShape};
+pub use shape::{ShapeError, ShapeOp, ShapeRotation, VoxelShape};
 pub use sweep::{SweepCursor, sweep_intersected_blocks};
 pub use traversal::{TraversalError, traverse_blocks, traverse_blocks_window};
 
@@ -34,13 +34,6 @@ pub enum Axis {
 
 impl Axis {
     pub const ALL: [Self; 3] = [Self::X, Self::Y, Self::Z];
-    pub fn step_order(movement: Vec3) -> [Self; 3] {
-        if movement.x.abs() < movement.z.abs() {
-            [Self::Y, Self::Z, Self::X]
-        } else {
-            [Self::Y, Self::X, Self::Z]
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -285,9 +278,16 @@ impl Vec3 {
     }
     /// Return vanilla's (pitch, yaw) float pair in degrees.
     pub fn rotation(self) -> [f32; 2] {
-        let yaw = ((-self.x).atan2(self.z) as f32) * trig::RAD_TO_DEG;
-        let pitch = ((-self.y / self.length()).asin() as f32) * trig::RAD_TO_DEG;
+        let yaw = (crate::jmath::atan2(-self.x, self.z) as f32) * trig::RAD_TO_DEG;
+        let pitch = (crate::jmath::asin(-self.y / self.length()) as f32) * trig::RAD_TO_DEG;
         [pitch, yaw]
+    }
+    pub fn step_order(self) -> [Axis; 3] {
+        if self.x.abs() < self.z.abs() {
+            [Axis::Y, Axis::Z, Axis::X]
+        } else {
+            [Axis::Y, Axis::X, Axis::Z]
+        }
     }
 }
 

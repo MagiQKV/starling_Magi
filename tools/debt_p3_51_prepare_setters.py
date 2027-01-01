@@ -242,7 +242,7 @@ def main() -> None:
     }
     /// `LivingEntity.baseTick`: a player outside the border, further than
     /// its safe zone, is hurt by the blocks beyond it. The game's player, or
-    /// a guest's in their turn (`as_guest`).
+    /// a guest's in their turn (`as_player`).
     pub(in crate::game) fn border_damage(&mut self) {
         let Some((px, pz, half)) = self.player.as_ref().map(|p| {
             (

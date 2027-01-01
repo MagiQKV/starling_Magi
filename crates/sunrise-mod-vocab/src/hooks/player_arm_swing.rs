@@ -6,8 +6,8 @@ pub trait Hooks {
     /// `progress` is an owned snapshot of every criterion (including its stored grant date),
     /// the requirement groups and their completion at this exact mutation. It belongs to
     /// the mutated progress, including first-tick and reload grants queued by the server hub.
-    /// During a nested player turn, a suspended player's hub record may contain displaced
-    /// progress. A listener may retain a clone; later mutations do not change the snapshot.
+    /// A suspended player's advancement progress is live record data, not queued.
+    /// A listener may retain a clone; later mutations do not change the snapshot.
     #[hook(
         target = "sunrise_gameplay::game::native_hooks::base::ServerGame<'_>::native_player_advancement_progress",
         dispatch = "api_carrier",

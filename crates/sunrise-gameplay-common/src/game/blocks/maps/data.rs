@@ -722,8 +722,9 @@ pub fn decoration_pose_at(x: i8, y: i8, rot: u8, z: f32) -> glam::Mat4 {
         f32::from(x) / 2.0 + 64.0,
         f32::from(y) / 2.0 + 64.0,
         z,
-    )) * glam::Mat4::from_rotation_z((f32::from(rot) * 360.0 / 16.0).to_radians())
-        * glam::Mat4::from_scale(glam::Vec3::splat(4.0))
+    )) * glam::Mat4::from_rotation_z(
+        (f32::from(rot) * 360.0 / 16.0) * sunrise_core::geometry::trig::DEG_TO_RAD,
+    ) * glam::Mat4::from_scale(glam::Vec3::splat(4.0))
         * glam::Mat4::from_translation(glam::Vec3::new(-0.125, 0.125, 0.0))
 }
 pub fn shown_on_frame(sprite: &str) -> bool {

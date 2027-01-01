@@ -2,9 +2,9 @@ use crate::game::native_mob_draw::{MobRender, PlayerRender};
 use mod_api::{
     ActiveEffect, Answered, BlockEntityDataSource, BlockEntityDataView, BlockRim,
     ClientMiningPrediction, ClientPacket, ClientReloadListeners, ColoredLight,
-    EmissiveSpriteRegistration, EntityLayers, EntityRef, FrameModel, FrameModelEdit, GameMode,
-    GuiCanvas, GuiLayerRegistrar, HandDrawContext, HandRender, Identifier, InteractionAttempt,
-    InteractionKey, LevelRef, NameTagLine, PanelEvent, PlayerRef, RandomSource,
+    EmissiveSpriteRegistration, EntityLayers, EntityRef, EquipmentSlot, FrameModel, FrameModelEdit,
+    GameMode, GuiCanvas, GuiLayerRegistrar, HandDrawContext, HandRender, Identifier,
+    InteractionAttempt, InteractionKey, LevelRef, NameTagLine, PanelEvent, PlayerRef, RandomSource,
     RenderStateModifiers, ScreenOpening, ScreenView, ScreenWidgets, ScreenshotImage, SoundPlay,
     TooltipElement, TriState,
 };
@@ -23,23 +23,25 @@ include!(concat!(env!("OUT_DIR"), "/mod_api_fire_generated.rs"));
 impl crate::game::ClientGame<'_> {
     pub fn test_fire_block_highlight(
         &self,
+        lp: &crate::game::ClientTurn,
         pos: [i32; 3],
         state: BlockStateId,
         partial: f32,
         canceled: &mut bool,
     ) {
-        self.fire_block_highlight(pos, state, partial, canceled);
+        self.fire_block_highlight(lp, pos, state, partial, canceled);
     }
 
     pub fn test_fire_screen_exclusion_areas(
         &self,
+        lp: &crate::game::ClientTurn,
         screen: &ScreenView<'_>,
         areas: &mut Vec<[f32; 4]>,
     ) {
-        self.fire_screen_exclusion_areas(screen, areas);
+        self.fire_screen_exclusion_areas(lp, screen, areas);
     }
 
-    pub fn test_fire_client_tick_pre(&mut self) {
-        self.fire_client_tick_pre();
+    pub fn test_fire_client_tick_pre(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.fire_client_tick_pre(lp);
     }
 }

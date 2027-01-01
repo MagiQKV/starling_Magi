@@ -13,11 +13,11 @@ use sunrise_world::{
 /// including full-shape tests and block entities, stays in SuffocationRegistry.
 pub fn bind<'r>(
     collision: Arc<BlockCollisionRegistry<'r>>,
-    causes_suffocation: &BTreeSet<String>,
+    causes_suffocation: &BTreeSet<String>, // LOOKUP
 ) -> io::Result<SuffocationRegistry<'r>> {
     use SuffocationDefinition::*;
     let registry = collision.registry();
-    let mut definitions = BTreeMap::new();
+    let mut definitions = BTreeMap::new(); // LOOKUP
     for i in 0..registry.len() {
         let state = registry
             .state(sunrise_world::registry::BlockStateId(i as u32))

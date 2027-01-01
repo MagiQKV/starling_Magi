@@ -743,6 +743,7 @@ fn inert_support_signals_that_the_simulation_decides() {
             other,
             state,
             BlockPos,
+            Direction,
             &mut sustains,
             &mut inert,
         );

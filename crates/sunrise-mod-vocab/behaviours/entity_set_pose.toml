@@ -1,0 +1,7 @@
+version = 1
+doc = "EntityRef::set_pose sets a living entity's pose (Entity.setPose) on the logical server and its box follows getDimensions(pose): a mob keeps the pose until something sets it again; a player's pose is recomputed every tick by Player.updatePlayerPose, which takes a pose set without hold back at once and leaves a pose set with hold, fitting or not, until a later call without hold releases it."
+tests = [
+    "crates/sunrise-client/src/cut_layout/game/modding/native_small_reads_tests.rs::set_pose_lays_a_mob_down_and_the_clients_are_sent_it",
+    "crates/sunrise-client/src/cut_layout/game/modding/native_small_reads_tests.rs::set_pose_sets_a_players_pose_and_box_and_hold_survives_a_turn",
+    "crates/sunrise-sim/src/lan/hub/tests/desired_pose_tests.rs::a_held_pose_survives_update_player_pose",
+]

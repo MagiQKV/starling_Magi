@@ -82,7 +82,7 @@ impl Remote {
             dimension.has_skylight,
             dimension.has_ceiling,
         )
-        .unwrap_or_else(|_| Dim::from_id(&dimension.name).shape());
+        .unwrap_or_else(|_| Dim::named(&dimension.name).shape());
         let chunk_format = Arc::new(
             self.chunk_format
                 .with_dimension(&dimension)

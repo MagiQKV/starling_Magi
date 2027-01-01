@@ -4,11 +4,15 @@ use mod_api::{BlockKey, ChunkRef};
 use sunrise_core::random::{RandomSource, slime_chunk_random};
 
 impl ServerGame<'_> {
-    pub(in crate::game) fn chunk_is_slime_chunk(&self, chunk: ChunkRef) -> Option<bool> {
-        let seed = self.level_seed(chunk.level())?;
+    pub(in crate::game) fn chunk_is_slime_chunk(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        chunk: ChunkRef,
+    ) -> Option<bool> {
+        let seed = self.level_seed(lp, chunk.level())?;
         let [x, z] = chunk.pos();
         // Reuse the same world-bound validation as handles for unloaded chunks.
-        self.level_chunk_ref(chunk.level(), [x, z])?;
+        self.level_chunk_ref(lp, chunk.level(), [x, z])?;
         Some(
             slime_chunk_random(x, z, seed, 987_234_911)
                 .next_int_bound(10)
@@ -21,6 +25,7 @@ impl ServerGame<'_> {
     /// by section Y, bottom up.
     pub(in crate::game) fn chunk_sections_with_block(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         chunk: ChunkRef,
         block: BlockKey,
     ) -> Option<Vec<i32>> {
@@ -29,7 +34,7 @@ impl ServerGame<'_> {
         }
         let [x, z] = chunk.pos();
         let column = self
-            .native_level_world(chunk.level())?
+            .native_level_world(lp, chunk.level())?
             .chunks
             .get(&(x, z))?;
         let states = sunrise_gameplay_common::game::api_values::block_state::current().ok()?;

@@ -4,13 +4,14 @@ impl crate::game::CommonGame<'_> {
     /// Write pages into the book and quill at `slot`, or sign it into a written book by `author`.
     pub fn write_book_with_author(
         &mut self,
+        lp: &mut crate::game::CommonTurn,
         slot: usize,
         pages: Vec<String>,
         title: Option<String>,
         author: String,
     ) {
         let Some(stack) = self
-            .stack_in_mut(slot)
+            .stack_in_mut(lp, slot)
             .as_mut()
             .filter(|s| &*s.item == "minecraft:writable_book")
         else {

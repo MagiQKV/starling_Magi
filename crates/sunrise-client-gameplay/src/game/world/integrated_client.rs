@@ -12,7 +12,8 @@ use sunrise_game_data::Result;
 use sunrise_gameplay_common::game::Dim;
 use sunrise_gameplay_common::game::execution_role::ExecutionRole;
 use sunrise_gameplay_common::game::integrated_link::{
-    CALL_TIMEOUT, Finished, Flags, Launch, Ready, server_thread_stack,
+    CALL_TIMEOUT, Finished, Flags, Launch, Ready, attach_retained_integrated_thread,
+    resume_retained_integrated_servers, server_thread_stack,
 };
 use sunrise_gameplay_common::game::owner_link::{OwnerRequest, Reply};
 use sunrise_level::level_loading::ServerLoadView;
@@ -124,11 +125,14 @@ impl Integrated {
                     if Instant::now() >= deadline {
                         log::warn!(
                             "Sunrise: the server thread did not answer within {} s (running: {}, \
-                             autosaving: {}, smoothed tick {:.1} ms)",
+                             autosaving: {}, smoothed tick {} ms)",
                             CALL_TIMEOUT.as_secs(),
                             !self.stopped(),
                             self.is_saving(),
-                            self.smoothed_tick_ms()
+                            sunrise_core::java_number::format_fixed(
+                                f64::from(self.smoothed_tick_ms()),
+                                1
+                            )
                         );
                         return None;
                     }
@@ -149,17 +153,25 @@ impl Integrated {
         self.flags.stop.store(true, Ordering::Relaxed);
     }
     pub fn stopped(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_none_or(|thread| thread.is_finished())
+        self.flags.finished.load(Ordering::Acquire)
+            || self
+                .thread
+                .as_ref()
+                .is_none_or(|thread| thread.is_finished())
     }
     pub fn halt(&mut self) -> Result<()> {
         self.request_stop();
         self.emergency_save.take();
         if let Some(thread) = self.thread.take() {
-            thread
-                .join()
-                .map_err(|_| "the integrated server panicked")?;
+            self.flags.wait_ended_or_thread(&thread);
+            if self.flags.retained_shutdown.load(Ordering::Acquire) {
+                let id = self.flags.retained_id.load(Ordering::Acquire);
+                attach_retained_integrated_thread(id, thread);
+            } else {
+                thread
+                    .join()
+                    .map_err(|_| "the integrated server panicked")?;
+            }
         }
         match self
             .flags
@@ -227,6 +239,7 @@ impl crate::game::ClientGame<'_> {
     /// window joins it through memory once it is ready (`poll_integrated_start`).
     pub fn open_integrated(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         folder: &str,
         name: Option<&str>,
         seed: Option<i64>,
@@ -234,7 +247,7 @@ impl crate::game::ClientGame<'_> {
         create: Option<&WorldOptions>,
     ) -> Result<()> {
         self.reset_server_debug_lines();
-        self.client_logging_out();
+        self.client_logging_out(lp);
         sunrise_command::vanilla::set_sunrise_commands(
             self.common.options.pregen || self.client.settings.extras.pregen,
         );
@@ -306,6 +319,7 @@ impl crate::game::ClientGame<'_> {
         options.report = None;
         options.server = None;
         options.world = None;
+        resume_retained_integrated_servers();
         self.common.join_world_rest()?;
         let (res, pack, settings) = (
             self.common.res.clone(),
@@ -390,7 +404,7 @@ impl crate::game::ClientGame<'_> {
         // Harnesses, control scripts and runs without a window go on with the world open.
         if self.client.window.0.is_none() || super::synchronous_startup(&self.common.options) {
             while self.client.integrated_starting.is_some() {
-                self.poll_integrated_start()?;
+                self.poll_integrated_start(lp)?;
                 if self.client.integrated_starting.is_some() {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -399,7 +413,10 @@ impl crate::game::ClientGame<'_> {
         Ok(())
     }
     /// The starting server's answer, polled each frame: joined once it is ready.
-    pub(in crate::game::client_side) fn poll_integrated_start(&mut self) -> Result<()> {
+    pub(in crate::game::client_side) fn poll_integrated_start(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Result<()> {
         if self.client.integrated_starting.is_none() {
             return Ok(());
         }
@@ -440,7 +457,7 @@ impl crate::game::ClientGame<'_> {
         // Use the logical server's admitted table, including its saved-name IDs.
         self.world_biomes_base = Some(biomes.clone());
         self.world_biomes = Some(biomes);
-        self.connect_local(pipe, &player)?;
+        self.connect_local(lp, pipe, &player)?;
         if let Some(r) = self.client.remote.as_mut() {
             // `new LevelLoadTracker(newWorld ? 500L : 0L)`.
             r.level_load = sunrise_client::level_loading::LevelLoadTracker::new(if new_world {
@@ -559,5 +576,59 @@ mod tests {
             rule_registry: Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
         };
         assert_eq!(server.stop().unwrap_err().to_string(), "disk write failed");
+    }
+
+    #[test]
+    fn halt_hands_retained_server_to_recovery_owner_until_resumed() {
+        use std::sync::atomic::AtomicBool;
+        use sunrise_gameplay_common::game::integrated_link::{
+            RetainedShutdownReply, park_retained_integrated_server,
+        };
+
+        let flags = Arc::new(Flags::default());
+        let server_flags = flags.clone();
+        let blocker_cleared = Arc::new(AtomicBool::new(false));
+        let blocker_ref = blocker_cleared.clone();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_ref = dropped.clone();
+        let (tasks, _) = channel();
+        let server = Integrated {
+            emergency_save: None,
+            flags,
+            thread: Some(std::thread::spawn(move || {
+                let (tx, rx) = channel();
+                let id = park_retained_integrated_server(tx);
+                *server_flags.failure.lock().unwrap() = Some("shutdown retained".into());
+                server_flags.retained_id.store(id, Ordering::Release);
+                server_flags
+                    .retained_shutdown
+                    .store(true, Ordering::Release);
+                server_flags.notify_ended();
+                while let Ok(reply) = rx.recv() {
+                    let status = if blocker_ref.load(Ordering::Acquire) {
+                        RetainedShutdownReply::Completed
+                    } else {
+                        RetainedShutdownReply::Retained
+                    };
+                    let completed = matches!(status, RetainedShutdownReply::Completed);
+                    let _ = reply.send(status);
+                    if completed {
+                        break;
+                    }
+                }
+                dropped_ref.store(true, Ordering::Release);
+            })),
+            tasks,
+            world_name: String::new(),
+            save_folder: String::new(),
+            rule_registry: Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
+        };
+        assert_eq!(server.stop().unwrap_err().to_string(), "shutdown retained");
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(resume_retained_integrated_servers().completed, 0);
+        assert!(!dropped.load(Ordering::Acquire));
+        blocker_cleared.store(true, Ordering::Release);
+        assert!(resume_retained_integrated_servers().completed >= 1);
+        assert!(dropped.load(Ordering::Acquire));
     }
 }

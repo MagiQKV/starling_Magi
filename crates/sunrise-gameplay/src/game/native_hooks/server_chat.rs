@@ -13,8 +13,9 @@ impl crate::game::ServerGame<'_> {
     /// chat here. Server-side, with no player's state swapped in.
     pub(in crate::game) fn native_server_chat(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         call: mod_api::__private::ServerChatCall<'_>,
     ) {
-        self.fire_server_chat(call);
+        self.fire_server_chat(lp, call);
     }
 }

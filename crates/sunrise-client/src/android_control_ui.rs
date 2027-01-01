@@ -1481,7 +1481,7 @@ fn draw_input_picker_modal(
                 10.8,
                 r_sys,
                 accent,
-                "⌨ Type / Capture Key (System / Physical Keyboard)",
+                "Type / Capture Key (System / Physical Keyboard)",
             );
             if for_custom_send {
                 let r_can = [dx + 16.0, dy + 180.0, dw - 32.0, 36.0];
@@ -1537,7 +1537,7 @@ fn draw_input_picker_modal(
             let b_right = [dx + dw - 134.0, dy + 8.0, 56.0, 26.0];
             let b_back = [dx + dw - 72.0, dy + 8.0, 58.0, 26.0];
             for (r, lbl) in [
-                (b_ime, "⌨ Sys Key"),
+                (b_ime, "Sys Key"),
                 (b_left, "◀ Left"),
                 (b_right, "Right ▶"),
                 (b_back, "Back"),

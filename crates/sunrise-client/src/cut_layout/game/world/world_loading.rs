@@ -51,53 +51,55 @@ pub(crate) mod tests {
             resources,
             DedicatedServer,
             |game| {
-                let mut request = WorldRequest::new(
-                    "recovery",
-                    None,
-                    Some(54_321),
-                    false,
-                    None,
-                    Level::default().rule_registry,
-                )
-                .unwrap();
-                request.save_root = world.to_owned();
-                game.load_world(request).unwrap();
-                assert_eq!(
-                    fs::read(&settings_path).unwrap(),
-                    b"unreadable generator settings"
-                );
-                let y = game.common.world.shape.min_y + 1;
-                assert!(game.server.streaming.set_forced_loaded(
-                    &mut game.common.world,
-                    32,
-                    32,
-                    true
-                ));
-                let chunk = &game.common.world.chunks[&(32, 32)];
-                assert_eq!(
-                    Some(chunk.get(0, y, 0)),
-                    game.pack
-                        .assets
-                        .registry
-                        .default_state("minecraft:diamond_block")
-                        .map(|id| id.0)
-                );
+                game.with_turn(|game, lp| {
+                    let mut request = WorldRequest::new(
+                        "recovery",
+                        None,
+                        Some(54_321),
+                        false,
+                        None,
+                        Level::default().rule_registry,
+                    )
+                    .unwrap();
+                    request.save_root = world.to_owned();
+                    game.load_world(lp, request).unwrap();
+                    assert_eq!(
+                        fs::read(&settings_path).unwrap(),
+                        b"unreadable generator settings"
+                    );
+                    let y = lp.common.lv.world.shape.min_y + 1;
+                    assert!(lp.lv.streaming.set_forced_loaded(
+                        &mut lp.common.lv.world,
+                        32,
+                        32,
+                        true
+                    ));
+                    let chunk = &lp.common.lv.world.chunks[&(32, 32)];
+                    assert_eq!(
+                        Some(chunk.get(0, y, 0)),
+                        game.pack
+                            .assets
+                            .registry
+                            .default_state("minecraft:diamond_block")
+                            .map(|id| id.0)
+                    );
 
-                // The spawn search sees the pack's flat layers before the first save.
-                assert_eq!(
-                    game.spawn_origin().unwrap(),
-                    ((0, 0), game.common.world.shape.min_y + 3)
-                );
+                    // The spawn search sees the pack's flat layers before the first save.
+                    assert_eq!(
+                        game.spawn_origin(lp).unwrap(),
+                        ((0, 0), lp.common.lv.world.shape.min_y + 3)
+                    );
 
-                game.common.level.write_without_player(world).unwrap();
-                assert_eq!(
-                    save::world_gen_settings(world).as_ref(),
-                    game.common
-                        .level
-                        .generator
-                        .as_ref()
-                        .map(|generator| generator.settings()),
-                );
+                    game.common.level.write_without_player(world).unwrap();
+                    assert_eq!(
+                        save::world_gen_settings(world).as_ref(),
+                        game.common
+                            .level
+                            .generator
+                            .as_ref()
+                            .map(|generator| generator.settings()),
+                    );
+                });
             },
         );
     }
@@ -146,26 +148,30 @@ pub(crate) mod tests {
                 vec![mod_api::ModEntry::new("region_fixture", Box::new(Regions))].into(),
                 || {
                     with_game_role(root.clone(), role, |game| {
-                        let request = WorldRequest {
-                            owner: None,
-                            chunk_reports: sunrise_sim::chunk_io::PROCESS_REPORTS.clone(),
-                            save_root: world.clone(),
-                            folder: "world".into(),
-                            name: Some("Region fixture".into()),
-                            seed: Some(12345),
-                            creative: true,
-                            create: None,
-                            rule_registry: Level::default().rule_registry,
-                        };
-                        game.load_world(request).unwrap();
-                        let layout =
-                            sunrise_sim::save::biome_regions::layout(&world, "minecraft:overworld")
-                                .unwrap()
-                                .unwrap();
-                        assert_eq!(layout.regions.len(), 1, "{role:?}");
-                        assert_eq!(layout.regions[0].id, "region_fixture:ice");
-                        assert_eq!(layout.regions[0].weight, 3);
-                        assert_eq!(layout.regions[0].points[0].biome, "minecraft:ice_spikes");
+                        game.with_turn(|game, lp| {
+                            let request = WorldRequest {
+                                owner: None,
+                                chunk_reports: sunrise_sim::chunk_io::PROCESS_REPORTS.clone(),
+                                save_root: world.clone(),
+                                folder: "world".into(),
+                                name: Some("Region fixture".into()),
+                                seed: Some(12345),
+                                creative: true,
+                                create: None,
+                                rule_registry: Level::default().rule_registry,
+                            };
+                            game.load_world(lp, request).unwrap();
+                            let layout = sunrise_sim::save::biome_regions::layout(
+                                &world,
+                                "minecraft:overworld",
+                            )
+                            .unwrap()
+                            .unwrap();
+                            assert_eq!(layout.regions.len(), 1, "{role:?}");
+                            assert_eq!(layout.regions[0].id, "region_fixture:ice");
+                            assert_eq!(layout.regions[0].weight, 3);
+                            assert_eq!(layout.regions[0].points[0].biome, "minecraft:ice_spikes");
+                        });
                     });
                 },
             );
@@ -298,6 +304,7 @@ mod unused_feature_startup_tests {
                 &options,
                 &settings.sim_settings(),
                 &biomes,
+                |_| Ok(()),
             );
             if height == 0 {
                 assert!(result.is_ok(), "valid unused registry entry must load");

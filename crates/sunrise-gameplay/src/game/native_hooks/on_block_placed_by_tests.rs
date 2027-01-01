@@ -60,7 +60,7 @@ impl ItemPart for Probe {
                     .block_entity(level, event.pos)
                     .expect("new block entity");
                 assert_eq!(
-                    entity.data(host).unwrap().get(&"Marker".into()),
+                    entity.data(host).unwrap().get_str("Marker"),
                     Some(&Tag::Int(7)),
                     "stack block-entity data must already be loaded"
                 );
@@ -69,7 +69,7 @@ impl ItemPart for Probe {
                     .components()
                     .unwrap()
                     .as_nbt()
-                    .get(&"minecraft:custom_name".into())
+                    .get_str("minecraft:custom_name")
                     .unwrap()
                     .clone();
                 assert_eq!(

@@ -89,6 +89,13 @@ pub trait LevelWorldgenBackend {
     /// included: temperature, downfall, whether it has precipitation and the frozen modifier
     /// (`Biome.ClimateSettings`). None for a stale handle or an unknown biome. Reads no chunks.
     fn level_biome_properties(&self, level: LevelRef, biome: &str) -> Option<BiomeProperties>;
+    /// Side: both.
+    /// `Biome::getTemperature(pos, seaLevel)` for the biome selected at `pos` (quart Y clamped like `ChunkAccess::getNoiseBiome`; height adjustment uses `pos[1]` directly), or `None` for a stale/unavailable level, unloaded column, or unresolved client biome.
+    fn level_biome_temperature_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<f32>;
+    /// Side: both.
+    /// `Biome::getPrecipitationAt(pos, seaLevel)` from the same height-adjusted temperature (`Some(Precipitation::None)` without precipitation, else `Rain` or `Snow` below 0.15; outer `None` as for [`LevelRef::biome_temperature_at`](crate::LevelRef::biome_temperature_at)).
+    fn level_biome_precipitation_at(&self, level: LevelRef, pos: [i32; 3])
+    -> Option<Precipitation>;
     /// Side: server.
     /// The world's seed (`WorldOptions.seed`), as `/seed` shows it.
     fn level_seed(&self, level: LevelRef) -> Option<i64>;
@@ -115,9 +122,9 @@ pub trait LevelWorldgenBackendMut {
     /// it says it didn't (a tree with no room). A feature may set blocks before it reports
     /// `false`; they are kept, as `/place feature` keeps them. Refusals are checked before the
     /// feature runs, change nothing and are named by
-    /// `PlaceFeatureRefusal`: `Stale`, `Client`, `NotInPlace` (only the level being ticked is
-    /// written), `NotLoaded` (a chunk of the 3x3 around `pos` is not loaded, or `pos` is out of
-    /// height) and `UnknownFeature`.
+    /// `PlaceFeatureRefusal`: `Stale`, `Client`, `NotLoaded` (a chunk of the 3x3 around `pos` is
+    /// not loaded, or `pos` is out of height), `UnknownFeature` and `Unsettled`.
+    /// Irrevocable: runs at once; refused with `Unsettled` while an open transaction holds state it could touch.
     fn level_place_feature(
         &mut self,
         level: LevelRef,
@@ -138,6 +145,7 @@ pub trait LevelWorldgenBackendMut {
     /// remained or all invocations failed. Blocks set before failure are kept. Other refusals
     /// are checked before placement, as for `level_place_feature`, with `UnknownFeature` for an
     /// id the placed-feature registry lacks.
+    /// Irrevocable: runs at once; refused with `Unsettled` while an open transaction holds state it could touch.
     fn level_place_placed_feature(
         &mut self,
         level: LevelRef,

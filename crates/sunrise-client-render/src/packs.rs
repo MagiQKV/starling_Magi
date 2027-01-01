@@ -8,9 +8,16 @@ mod import;
 use crate::text::{Style, Text};
 pub use import::copy_pack;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs, io,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use sunrise_game_data::lang::{
+    LangLayers, LangStackError, Language, LayerRead, PackId, merge_lang_file,
 };
 pub use sunrise_level::pack_meta::{
     ALLOWED_SYMLINKS_CONFIG_NAME, BLOCKSTATE_LAYERS, DirectoryValidator, Filter, Format, Merge,
@@ -186,8 +193,13 @@ fn pack(id: String, title: Text, source: Source) -> Option<Pack> {
 /// A pack whose compatibility is against `format`.
 pub fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> Option<Pack> {
     let meta = read_meta(&source)?;
+    let Some((raw_description, description_style)) =
+        sunrise_level::pack_meta::pack_description(&meta)
+    else {
+        log::warn!("Failed to read pack {id} metadata: no valid pack description");
+        return None;
+    };
     let polytone_configs = polytone_configs(&source);
-    let (raw_description, description_style) = component_root(&meta["pack"]["description"]);
     Some(Pack {
         id,
         title,
@@ -462,8 +474,68 @@ pub fn resources(
         hidden,
     } = resolve(packs)?;
     let filters: Vec<_> = packs.iter().flat_map(|pack| &pack.filter).collect();
-    let merged = merged_resources(&base, packs, &stacks);
+    let Merged {
+        documents,
+        languages,
+    } = merged_resources(&base, packs, &stacks);
     let mut filtered_leaves = base.cached_get::<FilteredLeaves>().is_some_and(|f| f.0);
+    if filters.is_empty() {
+        let mut overrides = BTreeMap::new();
+        for (name, (_, (_, source, inner))) in files {
+            overrides.insert(name, Resource::file(source, inner));
+        }
+        for (name, bytes) in documents {
+            overrides.insert(name, Resource::bytes(bytes));
+        }
+        let mut hidden_set: BTreeSet<String> = hidden.into_iter().collect();
+        if !overrides.contains_key(sunrise_core::prepared_files::FILE_NAME) {
+            hidden_set.insert(sunrise_core::prepared_files::FILE_NAME.to_owned());
+        }
+        let deprecated = VANILLA_LANG_DEPRECATIONS;
+        if base.contains(deprecated) {
+            overrides.insert(
+                deprecated.to_owned(),
+                Resource::file(base.clone(), deprecated.to_owned()),
+            );
+            hidden_set.remove(deprecated);
+        } else {
+            overrides.remove(deprecated);
+            hidden_set.insert(deprecated.to_owned());
+        }
+        let mut raw_overrides = BTreeMap::new();
+        let mut raw_hidden = BTreeSet::new();
+        let mut stacked = base.layers().cloned().unwrap_or_default();
+        for (name, provided) in layers {
+            if let Some((_, (_, source, inner))) = provided.last() {
+                raw_overrides.insert(name.clone(), Resource::file(source.clone(), inner.clone()));
+            }
+            let below = base.stack(&name);
+            let copies = provided
+                .into_iter()
+                .map(|(_, (_, source, inner))| Resource::file(source, inner));
+            stacked.insert(name, below.into_iter().chain(copies).collect());
+        }
+        if !raw_overrides.contains_key(sunrise_core::prepared_files::FILE_NAME) {
+            raw_hidden.insert(sunrise_core::prepared_files::FILE_NAME.to_owned());
+        }
+        stacked.retain(|name, _| {
+            overrides.contains_key(name) || (!hidden_set.contains(name) && base.contains(name))
+        });
+        let raw = ResourceSource::overlay_with_layers(
+            base.raw_pack_files().clone(),
+            raw_overrides,
+            raw_hidden,
+            BTreeMap::new(),
+            None,
+        );
+        let out =
+            ResourceSource::overlay_with_layers(base, overrides, hidden_set, stacked, Some(raw));
+        if filtered_leaves {
+            out.cached(|| FilteredLeaves(true));
+        }
+        out.cached(|| languages);
+        return Ok(out);
+    }
     let mut index_base = |source: &ResourceSource, track_filtered: bool| -> BTreeMap<_, _> {
         source
             .list("")
@@ -495,7 +567,7 @@ pub fn resources(
     for (name, (_, (_, source, inner))) in files {
         index.insert(name, Resource::file(source, inner));
     }
-    for (name, bytes) in merged {
+    for (name, bytes) in documents {
         index.insert(name, Resource::bytes(bytes));
     }
     let deprecated = VANILLA_LANG_DEPRECATIONS;
@@ -528,46 +600,152 @@ pub fn resources(
     if filtered_leaves {
         out.cached(|| FilteredLeaves(true));
     }
+    out.cached(|| languages);
     Ok(out)
+}
+
+/// A language file's layers as `merge_lang_file` classified them, a failed stack included.
+type PreparedLangFile = Result<Arc<LangLayers>, LangStackError>;
+
+/// Each stacked language file's prepared layers, kept on the composed source of their generation.
+struct PreparedLangFiles(BTreeMap<String, PreparedLangFile>);
+
+/// What the packs' stacked files merge to: the documents the game reads, and the language files' layers.
+struct Merged {
+    documents: BTreeMap<String, Vec<u8>>,
+    languages: PreparedLangFiles,
+}
+
+fn layer_read(pack: PackId, read: io::Result<Vec<u8>>) -> LayerRead {
+    match read {
+        Ok(bytes) => LayerRead::Bytes { pack, bytes },
+        Err(error) => LayerRead::IoFailed {
+            pack,
+            error: error.kind(),
+        },
+    }
 }
 
 fn merged_resources(
     base: &crate::resource_source::ResourceSource,
     packs: &[Pack],
     stacks: &BTreeMap<String, Vec<(usize, Provided)>>,
-) -> BTreeMap<String, Vec<u8>> {
+) -> Merged {
     let filters: Vec<_> = packs.iter().flat_map(|pack| &pack.filter).collect();
-    let mut merged = BTreeMap::new();
+    let mut merged = Merged {
+        documents: BTreeMap::new(),
+        languages: PreparedLangFiles(BTreeMap::new()),
+    };
     for (name, stack) in stacks {
-        let mut layers = Vec::new();
+        let Some(kind) = merge_kind(name) else {
+            continue;
+        };
+        let mut reads = Vec::new();
         if !filters.iter().any(|filter| filter.blocks(name)) {
-            layers.extend(base.read(name).ok());
+            if kind == Merge::Lang {
+                reads.extend(base.stack(name).iter().enumerate().map(|(index, layer)| {
+                    layer_read(PackId::from(format!("base[{index}]")), layer.read())
+                }));
+            } else if let Ok(bytes) = base.read(name) {
+                reads.push(LayerRead::Bytes {
+                    pack: PackId::from("base"),
+                    bytes,
+                });
+            }
         }
         for (owner, (_, source, inner)) in stack {
-            let bytes = source.read(inner).ok();
-            let bytes = match (bytes, merge_kind(name)) {
-                (Some(bytes), Some(Merge::Sounds)) => Some(
-                    packs
-                        .get(*owner)
-                        .and_then(|pack| {
-                            sunrise_polytone::pack::sounds_without_unmet(
-                                &bytes,
-                                &pack.polytone_configs,
-                            )
-                        })
-                        .unwrap_or(bytes),
-                ),
-                (bytes, _) => bytes,
-            };
-            layers.extend(bytes);
+            let pack = PackId::from(packs[*owner].id.as_str());
+            let read = source.read(inner).map(|bytes| match kind {
+                Merge::Sounds => sunrise_polytone::pack::sounds_without_unmet(
+                    &bytes,
+                    &packs[*owner].polytone_configs,
+                )
+                .unwrap_or(bytes),
+                _ => bytes,
+            });
+            reads.push(layer_read(pack, read));
         }
-        if let Some(kind) = merge_kind(name)
-            && let Some(bytes) = merge(kind, &layers)
-        {
-            merged.insert(name.clone(), bytes);
+        if kind == Merge::Lang {
+            let file = merge_lang_file(name, reads.into_iter()).map(Arc::new);
+            match &file {
+                Ok(layers) => {
+                    if let Some(bytes) = layers.merged_json() {
+                        merged.documents.insert(name.clone(), bytes);
+                    }
+                }
+                Err(error) => log::warn!("Refusing the language stack of {name}: {error}"),
+            }
+            merged.languages.0.insert(name.clone(), file);
+            continue;
+        }
+        let layers: Vec<Vec<u8>> = reads
+            .into_iter()
+            .filter_map(|read| match read {
+                LayerRead::Bytes { bytes, .. } => Some(bytes),
+                LayerRead::IoFailed { .. } => None,
+            })
+            .collect();
+        if let Some(bytes) = merge(kind, &layers) {
+            merged.documents.insert(name.clone(), bytes);
         }
     }
     merged
+}
+
+/// One generation of opened resources, which a published language is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResourceGeneration(u64);
+
+/// A language prepared from a resource generation's layers, shared by every reader of that generation.
+pub type PreparedLanguage = Arc<Language>;
+
+/// Each language a generation prepared, failures included, so every reader gets the same answer.
+struct PreparedLanguages {
+    generation: ResourceGeneration,
+    by_code: Mutex<HashMap<String, Result<PreparedLanguage, LangStackError>>>,
+}
+
+/// A source whose language files come from the layers prepared with its generation.
+struct PreparedSource<'a>(&'a crate::resource_source::ResourceSource);
+
+impl sunrise_game_data::lang::ResourceSource for PreparedSource<'_> {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.0.read(path).ok()
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.0.contains(path)
+    }
+    fn namespaces(&self) -> Vec<String> {
+        self.0.namespaces("assets")
+    }
+    fn lang_file(&self, path: &str) -> Result<Option<Arc<LangLayers>>, LangStackError> {
+        let prepared = self
+            .0
+            .cached_get::<PreparedLangFiles>()
+            .and_then(|files| files.0.get(path).cloned());
+        match prepared {
+            Some(file) => file.map(Some),
+            None => sunrise_game_data::lang::ResourceSource::lang_file(self.0, path),
+        }
+    }
+}
+
+/// Language `code` of `source`'s generation, prepared once from the per-layer results: every caller gets the same `Ok` or `Err`.
+pub fn prepared_language(
+    source: &crate::resource_source::ResourceSource,
+    code: &str,
+) -> (ResourceGeneration, Result<PreparedLanguage, LangStackError>) {
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+    let cache = source.cached(|| PreparedLanguages {
+        generation: ResourceGeneration(NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)),
+        by_code: Mutex::default(),
+    });
+    let mut by_code = cache.by_code.lock().unwrap_or_else(PoisonError::into_inner);
+    let language = by_code
+        .entry(code.to_owned())
+        .or_insert_with(|| Language::try_load(&[&PreparedSource(source)], code).map(Arc::new))
+        .clone();
+    (cache.generation, language)
 }
 
 fn build_overlay_uncached(
@@ -595,7 +773,8 @@ fn build_overlay_uncached(
         &crate::resource_source::ResourceSource::directory(vanilla.to_owned()),
         packs,
         &stacks,
-    );
+    )
+    .documents;
     let touched_dirs: BTreeSet<String> = files
         .keys()
         .flat_map(|f| {
@@ -773,14 +952,9 @@ fn unpack_budget(packs: &[Pack]) -> u64 {
         .clamp(64 << 20, 8 << 30)
 }
 
-/// One file with the effect of loading `layers` (bottom first) as vanilla
-/// does. Layers that do not parse are skipped, as vanilla logs and skips them.
+/// One file with the effect of loading `layers` (bottom first) as vanilla does; language files go through `merge_lang_file` instead.
 fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
     use serde_json::{Map, Value};
-    if kind == Merge::Lang {
-        // Delegate lang files to the lenient layer reader so a non-primitive ends only its layer.
-        return sunrise_game_data::lang::merge_lang_file(layers);
-    }
     let mut parsed: Vec<Map<String, Value>> = layers
         .iter()
         // SoundManager skips a sounds.json Gson rejects, whole.
@@ -796,7 +970,7 @@ fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
         Value::Object(Map::from_iter([(key.to_owned(), Value::Array(items))]))
     };
     let out = match kind {
-        Merge::Lang => unreachable!("language files are read before merging"),
+        Merge::Lang => unreachable!("language files are merged by merge_lang_file"),
         Merge::Sounds => {
             let mut events = Map::new();
             for (event, def) in parsed.into_iter().flatten() {
@@ -1589,33 +1763,126 @@ mod tests {
         );
         let _ = fs::remove_dir_all(base);
     }
-    #[test]
-    fn mod_pack_languages_keep_each_files_primitive_prefix() {
+    fn merge_lang(layers: &[&str]) -> Vec<u8> {
+        let reads = layers.iter().map(|json| LayerRead::Bytes {
+            pack: PackId::from("test"),
+            bytes: json.as_bytes().to_vec(),
+        });
+        merge_lang_file("assets/test/lang/en_us.json", reads)
+            .unwrap()
+            .merged_json()
+            .unwrap()
+    }
+
+    fn language_pack(id: &str, json: &str) -> Pack {
         use crate::resource_source::{Resource, ResourceSource};
-        let make_source = |data: &str| {
-            ResourceSource::indexed(BTreeMap::from([(
+        Pack::mod_layer(
+            id.into(),
+            Source::Opened(ResourceSource::indexed(BTreeMap::from([(
                 "assets/test/lang/en_us.json".to_owned(),
-                Resource::bytes(data.as_bytes().to_vec()),
-            )]))
+                Resource::bytes(json.as_bytes().to_vec()),
+            )]))),
+        )
+    }
+
+    fn language_base() -> crate::resource_source::ResourceSource {
+        use crate::resource_source::{Resource, ResourceSource};
+        ResourceSource::indexed(BTreeMap::from([(
+            "assets/test/lang/en_us.json".to_owned(),
+            Resource::bytes(br#"{"a":"old","m":"still here"}"#.to_vec()),
+        )]))
+    }
+
+    /// A zip whose English file fails to inflate: the layer's read fails, not its JSON.
+    fn unreadable_language_pack(id: &str) -> Pack {
+        use crate::resource_source::ResourceSource;
+        use std::io::{Cursor, Write};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("assets/test/lang/en_us.json", options)
+            .unwrap();
+        zip.write_all(br#"{"unread":"x"}"#).unwrap();
+        let mut bytes = zip.finish().unwrap().into_inner();
+        let offset = {
+            let mut zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+            zip.by_index_raw(0).unwrap().data_start().unwrap() as usize
         };
-        let base = make_source(r#"{"a":"old","m":"still here"}"#);
-        let lower = Pack::mod_layer(
-            "lower".into(),
-            Source::Opened(make_source(
-                r#"{"z":1.50,"b":{"text":"not a client value"},"a":"unread"}"#,
-            )),
-        );
-        let upper = Pack::mod_layer(
-            "upper".into(),
-            Source::Opened(make_source(r#"{"h":"higher pack still loads"}"#)),
-        );
-        let merged = resources(base, &[lower, upper]).unwrap();
-        let language = sunrise_game_data::lang::Language::load(&[&merged], "en_us");
+        bytes[offset] = 0b0000_0111; // Reserved DEFLATE block type.
+        let archive = ResourceSource::opened_archive(crate::zip::Zip::from_bytes(bytes).unwrap());
+        Pack::mod_layer(id.into(), Source::Opened(archive))
+    }
+
+    #[test]
+    fn an_unreadable_language_layer_is_skipped_and_the_others_still_load() {
+        let merged = resources(
+            language_base(),
+            &[
+                unreadable_language_pack("broken"),
+                language_pack("upper", r#"{"z":1.50,"h":"higher pack loads"}"#),
+            ],
+        )
+        .unwrap();
+        let (_, language) = prepared_language(&merged, "en_us");
+        let language = language.ok().unwrap();
         assert_eq!(language.get("a"), Some("old"));
         assert_eq!(language.get("m"), Some("still here"));
         assert_eq!(language.get("z"), Some("1.50"));
-        assert_eq!(language.get("h"), Some("higher pack still loads"));
-        assert_eq!(language.get("b"), None);
+        assert_eq!(language.get("h"), Some("higher pack loads"));
+        assert_eq!(language.get("unread"), None);
+    }
+
+    #[test]
+    fn a_malformed_or_non_primitive_language_layer_fails_the_stack_for_every_reader() {
+        let selected = |packs: &[Pack]| resources(language_base(), packs).unwrap();
+        let bad_value = selected(&[
+            unreadable_language_pack("broken"),
+            language_pack("lower", r#"{"z":1.50,"b":{"text":"not a string"}}"#),
+            language_pack("upper", r#"{"h":"higher pack"}"#),
+        ]);
+        let (generation, first) = prepared_language(&bad_value, "en_us");
+        let error = LangStackError::Value {
+            pack: PackId::from("lower"),
+            key: "b".into(),
+        };
+        assert_eq!(first.err(), Some(error.clone()));
+        // A manual selection on the same generation reads the cached failure.
+        let (again, second) = prepared_language(&bad_value, "en_us");
+        assert_eq!((again, second.err()), (generation, Some(error)));
+
+        let malformed = selected(&[language_pack("syntax", "{ not json")]);
+        let (other, result) = prepared_language(&malformed, "en_us");
+        assert_ne!(other, generation);
+        assert_eq!(
+            result.err(),
+            Some(LangStackError::Syntax {
+                pack: PackId::from("syntax"),
+                path: "assets/test/lang/en_us.json".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_pack_without_a_valid_description_is_refused() {
+        use crate::resource_source::{Resource, ResourceSource};
+        let pack_with = |meta: &str| {
+            let source = ResourceSource::indexed(BTreeMap::from([(
+                "pack.mcmeta".to_owned(),
+                Resource::bytes(meta.as_bytes().to_vec()),
+            )]));
+            pack_for(
+                "p".into(),
+                Text::literal("p"),
+                Source::Opened(source),
+                RESOURCE_FORMAT,
+            )
+        };
+        assert!(pack_with(r#"{"pack":{"pack_format":97}}"#).is_none());
+        assert!(
+            pack_with(r#"{"pack":{"description":{"text":1,"color":"nope"},"pack_format":97}}"#)
+                .is_none()
+        );
+        assert!(pack_with(r#"{"pack":{"description":"d","pack_format":97}}"#).is_some());
     }
 
     #[test]
@@ -1623,14 +1890,10 @@ mod tests {
         use crate::resource_source::{Resource, ResourceSource};
 
         let name = "assets/ruby/lang/en_us.json";
-        let merged = merge(
-            Merge::Lang,
-            &[
-                br#"{"item.ruby.gem":"Ruby Gem","item.ruby.count":1.5}"#.to_vec(),
-                br#"{"item.ruby.gem":"Pack Gem"}"#.to_vec(),
-            ],
-        )
-        .unwrap();
+        let merged = merge_lang(&[
+            r#"{"item.ruby.gem":"Ruby Gem","item.ruby.count":1.5}"#,
+            r#"{"item.ruby.gem":"Pack Gem"}"#,
+        ]);
         let layer =
             ResourceSource::indexed(BTreeMap::from([(name.to_owned(), Resource::bytes(merged))]));
         let language = sunrise_game_data::lang::Language::load(&[&layer], "en_us");
@@ -1643,27 +1906,18 @@ mod tests {
         let json = |v: &str| v.as_bytes().to_vec();
         let parse = |b: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&b).unwrap();
         // ClientLanguage: later packs override keys, the rest stays.
-        let lang = merge(
-            Merge::Lang,
-            &[
-                json(r#"{"a":"vanilla a","b":"vanilla b"}"#),
-                json(r#"{"b":"pack b"}"#),
-            ],
-        );
+        let lang = merge_lang(&[r#"{"a":"vanilla a","b":"vanilla b"}"#, r#"{"b":"pack b"}"#]);
         assert_eq!(
-            parse(lang.unwrap()),
+            parse(lang),
             serde_json::json!({"a":"vanilla a","b":"pack b"})
         );
         // A layer with `#` comments is read leniently, not dropped.
-        let lenient = merge(
-            Merge::Lang,
-            &[
-                json(r#"{"a":"vanilla a"}"#),
-                json("# a pack comment\n{\"b\":\"pack b\", # trailing\n\"a\":\"pack a\"}"),
-            ],
-        );
+        let lenient = merge_lang(&[
+            r#"{"a":"vanilla a"}"#,
+            "# a pack comment\n{\"b\":\"pack b\", # trailing\n\"a\":\"pack a\"}",
+        ]);
         assert_eq!(
-            parse(lenient.unwrap()),
+            parse(lenient),
             serde_json::json!({"a":"pack a","b":"pack b"})
         );
         // SoundManager: sounds add up; `replace` starts the event over.

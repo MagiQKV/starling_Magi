@@ -2369,3 +2369,220 @@ fn mod_program_requests_resolve_chain_fallback_and_defines_without_panicking() {
         post.notes
     );
 }
+
+#[test]
+fn fuzzer_program_support_matches_loader_dispatch_names() {
+    for name in [
+        "setup",
+        "setup99",
+        "composite1",
+        "final",
+        "shadowcomp",
+        "shadowcomp4",
+        "gbuffers_terrain",
+        "gbuffers_particles_translucent",
+        "shadow_entities",
+    ] {
+        assert!(post_program_supported(name), "{name}");
+    }
+    for name in ["extra", "composite0", "composite100", "composite01"] {
+        assert!(!post_program_supported(name), "{name}");
+    }
+}
+
+#[test]
+fn fuzzer_program_enable_uses_the_candidate_pack_options() {
+    let mut files = BTreeMap::from([(
+        "options.glsl".to_owned(),
+        "#define DISABLE_FINAL // [true false]\n#ifdef DISABLE_FINAL\n#endif\n".to_owned(),
+    )]);
+    let properties = "program.final.enabled = !DISABLE_FINAL\n";
+    let mut macros = Macros::standard();
+    macros.define_renderer(4);
+    assert!(!program_enabled_from_sources(
+        properties, "", "final", &files, &macros
+    ));
+
+    files.insert(
+        "options.glsl".to_owned(),
+        "//#define DISABLE_FINAL // [true false]\n#ifdef DISABLE_FINAL\n#endif\n".to_owned(),
+    );
+    assert!(program_enabled_from_sources(
+        properties, "", "final", &files, &macros
+    ));
+}
+
+#[test]
+fn size_audit_uses_loader_preprocessing_and_includes_tessellation_stages() {
+    let vertex = "#version 430\nvoid main() { gl_Position = vec4(0.0); }";
+    let pack = Pack::from_zip_bytes(
+        "size-audit",
+        crate::pack::tests::zip(&[
+            ("shaders/composite.vsh", vertex),
+            (
+                "shaders/composite.fsh",
+                "#version 430\nout vec4 color; void main() { color = vec4(1.0); }",
+            ),
+            ("shaders/composite.tcs", "#version 430\n// tessellation control"),
+            (
+                "shaders/composite.tes",
+                "#version 430\n// tessellation evaluation",
+            ),
+            ("shaders/composite1.vsh", vertex),
+            ("shaders/composite1.fsh", "#version 430\nvoid main() {}"),
+            ("shaders/final.vsh", vertex),
+            (
+                "shaders/final.fsh",
+                "#version 430\n#include \"lib/common.glsl\"\nvoid main() { gl_FragColor = FZ_AUDIT; }",
+            ),
+            (
+                "shaders/lib/common.glsl",
+                "#define FZ_AUDIT vec4(1.0, 0.0, 0.0, 1.0)\n",
+            ),
+        ]),
+    )
+    .unwrap();
+    let properties = Properties::parse("program.composite1.enabled = false", &Macros::standard());
+    let (post, sizes) = load_post_with_sizes(
+        &pack,
+        "",
+        &properties,
+        &Macros::standard(),
+        &GameInputs::default(),
+    );
+    assert!(
+        post.notes
+            .iter()
+            .any(|note| note.contains("composite: uses a tessellation stage"))
+    );
+    for file in [
+        "composite.vsh",
+        "composite.fsh",
+        "composite.tcs",
+        "composite.tes",
+        "composite1.vsh",
+        "composite1.fsh",
+    ] {
+        assert!(sizes.contains_key(file), "missing {file}: {sizes:?}");
+    }
+    assert!(
+        !post
+            .programs
+            .iter()
+            .any(|program| program.name == "composite1")
+    );
+    let raw_size = pack.read("final.fsh").unwrap().len();
+    assert!(
+        sizes["final.fsh"] > 50 && sizes["final.fsh"] < raw_size,
+        "{sizes:?}"
+    );
+}
+
+#[test]
+fn size_audit_counts_image_qualifiers_added_at_the_limit() {
+    // Independent pre- and post-rewrite fixtures pin the audited byte count without calling preprocess().
+    const BEFORE_IMAGE_QUALIFIER: &str =
+        "\nlayout(local_size_x = 1) in;\nwriteonly uniform uimage3D voxels;\nvoid main() {}\n";
+    const AFTER_IMAGE_QUALIFIER: &str = "\nlayout(local_size_x = 1) in;\nlayout(r32ui) writeonly uniform uimage3D voxels;\nvoid main() {}\n";
+    const LIMIT: usize = 80;
+    const EXPECTED_BYTES: usize = 94;
+    assert_eq!(BEFORE_IMAGE_QUALIFIER.len(), LIMIT);
+    assert_eq!(AFTER_IMAGE_QUALIFIER.len(), EXPECTED_BYTES);
+
+    let source = "#version 430\nlayout(local_size_x = 1) in;\n\
+                  writeonly uniform uimage3D voxels;\nvoid main() {}\n";
+    let pack = Pack::from_zip_bytes(
+        "image-size-audit",
+        crate::pack::tests::zip(&[("shaders/composite99.csh", source)]),
+    )
+    .unwrap();
+    let path = "composite99.csh";
+    let properties = Properties::parse(
+        "image.voxels = none RED_INTEGER R32UI UNSIGNED_INT false false 4 4 4\n\
+         program.composite99.enabled = false\n",
+        &Macros::standard(),
+    );
+    let (_, sizes) = load_post_with_sizes(
+        &pack,
+        "",
+        &properties,
+        &Macros::standard(),
+        &GameInputs::default(),
+    );
+
+    assert_eq!(
+        sizes[path], EXPECTED_BYTES,
+        "the added qualifier pushes the stage across its pre-rewrite size limit"
+    );
+    assert!(sizes[path] > LIMIT, "{sizes:?}");
+}
+
+#[test]
+fn loader_records_typed_program_and_compute_stage_outcomes() {
+    let vertex = "#version 430\nvoid main() { gl_Position = vec4(0.0); }";
+    let fragment = "#version 430\nout vec4 color; void main() { color = vec4(1.0); }";
+    let pack = Pack::from_zip_bytes(
+        "typed-loader-outcomes",
+        crate::pack::tests::zip(&[
+            ("shaders/composite.vsh", vertex),
+            ("shaders/composite.fsh", fragment),
+            (
+                "shaders/composite.tcs",
+                "#version 430\n// unsupported tessellation",
+            ),
+            ("shaders/composite1.vsh", vertex),
+            ("shaders/composite1.fsh", fragment),
+            (
+                "shaders/composite1_a.csh",
+                "#version 430\n#include \\\"missing.glsl\\\"\n\
+                 layout(local_size_x = 1) in; void main() {}",
+            ),
+            (
+                "shaders/composite1_b.csh",
+                "#version 430\nlayout(local_size_x = 1) in; void main() {}",
+            ),
+        ]),
+    )
+    .unwrap();
+    let post = load_post(
+        &pack,
+        "",
+        &Properties::default(),
+        &Macros::standard(),
+        &GameInputs::default(),
+    );
+
+    assert!(
+        post.loader_refusals
+            .contains(&LoaderRefusal::Program("composite".to_owned()))
+    );
+    assert!(
+        post.loader_refusals
+            .contains(&LoaderRefusal::ComputeStage("composite1_a.csh".to_owned()))
+    );
+    assert_eq!(
+        post.compute_stage_attempts,
+        [
+            ComputeStageAttempt {
+                owner: "composite1".to_owned(),
+                name: "composite1_a".to_owned(),
+                path: "composite1_a.csh".to_owned(),
+            },
+            ComputeStageAttempt {
+                owner: "composite1".to_owned(),
+                name: "composite1_b".to_owned(),
+                path: "composite1_b.csh".to_owned(),
+            },
+        ]
+    );
+    assert!(
+        post.notes
+            .iter()
+            .any(|note| { note == "composite: uses a tessellation stage (unsupported); skipped" })
+    );
+    assert!(
+        post.notes
+            .iter()
+            .any(|note| note == "composite1_a: skipped")
+    );
+}

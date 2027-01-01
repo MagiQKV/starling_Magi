@@ -26,7 +26,7 @@ Transformation.compose	port	crates/sunrise-assets/src/bake/transform.rs::Affine:
 Transformation.inverse	port	crates/sunrise-assets/src/bake/transform.rs::Affine::inverse	gap: minor: no null result for a non-finite inverse
 Transformation.ensureDecomposed	skip:other		SVD split of a matrix-built transform; Sunrise never needs it (text displays store decomposed parts)
 Transformation.equals	skip:java		value equality of a Java wrapper
-Transformation.slerp	port	crates/sunrise-client/src/text_display.rs::TextDisplayData::blend	gap: player: only text displays ease their transform; item and block displays have no renderer here, so their transform changes snap
+Transformation.slerp	port	crates/sunrise-client/src/display_render.rs::TextDisplayData::blend	gap: player: only text displays ease their transform; item and block displays have no renderer here, so their transform changes snap
 CharPredicate.and	skip:java		Java functional combinator
 CharPredicate.or	skip:java		Java functional combinator
 ChatFormatting.getByCode	inline	crates/sunrise-game-data/src/text.rs::Text::legacy	colour codes come from COLORS, format codes from the k-o and r arms, both in the legacy parser

@@ -75,9 +75,10 @@ pub fn outline_offset(
 pub trait NativeStateShapesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     fn selected_outline<'a>(
         &'a self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         world: &'a World,
         state: BlockStateId,
-        shulkers: &FxHashMap<[i32; 3], Shulker>,
+        shulkers: &FxHashMap<[i32; 3], Shulker>, // LOOKUP
         pos: [i32; 3],
         player_context: bool,
     ) -> (Outline<'a>, [f64; 3])
@@ -103,7 +104,7 @@ pub trait NativeStateShapesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         }
         let cached = self.collision.cached_shapes();
         let kind = if player_context {
-            self.outline_context_kind()
+            self.outline_context_kind(lp)
         } else {
             EntityContextKind::Other
         };
@@ -113,7 +114,8 @@ pub trait NativeStateShapesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 cached.shape_offset(state, ShapeChannel::ContextOutline, pos),
             );
         }
-        if let Some(bounds) = self.context_outline(pos, state, player_context, shulkers) {
+        if let Some(bounds) = self.context_outline(&lp.common, pos, state, player_context, shulkers)
+        {
             return (Outline::Dynamic(bounds), [0.0; 3]);
         }
         (Outline::Default(facts), default_offset())
@@ -122,24 +124,27 @@ pub trait NativeStateShapesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// The same outline traversal without allocating a box list.
     fn outline_boxes_iter<'a>(
         &'a self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         world: &'a World,
         state: BlockStateId,
-        shulkers: &FxHashMap<[i32; 3], Shulker>,
+        shulkers: &FxHashMap<[i32; 3], Shulker>, // LOOKUP
         pos: [i32; 3],
         player_context: bool,
     ) -> impl Iterator<Item = [f64; 6]> + 'a
     where
         '__sg: 'a,
     {
-        let (outline, offset) = self.selected_outline(world, state, shulkers, pos, player_context);
+        let (outline, offset) =
+            self.selected_outline(lp, world, state, shulkers, pos, player_context);
         let base = std::array::from_fn(|i| f64::from(pos[i]) + offset[i]);
         outline_boxes(outline, base)
     }
 
     fn visit_state_shape(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         world: &World,
-        shulkers: &FxHashMap<[i32; 3], Shulker>,
+        shulkers: &FxHashMap<[i32; 3], Shulker>, // LOOKUP
         state: BlockStateId,
         pos: [i32; 3],
         kind: BlockShapeKind,
@@ -147,7 +152,8 @@ pub trait NativeStateShapesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     ) -> ControlFlow<()> {
         match kind {
             BlockShapeKind::Outline => {
-                let (outline, offset) = self.selected_outline(world, state, shulkers, pos, false);
+                let (outline, offset) =
+                    self.selected_outline(lp, world, state, shulkers, pos, false);
                 // Stay block-local; translating to world space and back loses precision.
                 outline_boxes(outline, offset).try_for_each(visit)
             }
@@ -164,7 +170,7 @@ pub trait NativeStateShapesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                     VisualShape::Empty => return ControlFlow::Continue(()),
                     VisualShape::Block => return visit([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
                 };
-                self.visit_state_shape(world, shulkers, state, pos, kind, visit)
+                self.visit_state_shape(lp, world, shulkers, state, pos, kind, visit)
             }
             _ => unreachable!("BlockShapeKind: unhandled variant"),
         }

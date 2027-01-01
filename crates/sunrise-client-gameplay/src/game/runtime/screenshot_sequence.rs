@@ -44,10 +44,10 @@ impl Sequence {
 /// one), the picked file, and the dimension (legacy id) and build number it runs as
 /// (`Renderer::running_shader_pack`, which the pack's load line names too); taken when the
 /// sequence starts, which ends with an error if the pack changes while it draws.
-fn sequence_pack(kind: Option<&str>, picked: &str, running: Option<(i32, u64)>) -> Value {
+fn sequence_pack(kind: Option<&str>, name: &str, running: Option<(i32, u64)>) -> Value {
     json!({
         "kind": kind.unwrap_or("none"),
-        "name": (!picked.is_empty()).then_some(picked),
+        "name": (!name.is_empty()).then_some(name),
         "dimension": running.map(|(dimension, _)| dimension),
         "build": running.map(|(_, build)| build),
     })
@@ -56,10 +56,10 @@ fn sequence_pack(kind: Option<&str>, picked: &str, running: Option<(i32, u64)>) 
 /// `FRAMES STEP_MS PATH`; the path is the rest of the line and may hold spaces.
 fn parse(args: &str) -> Result<(u32, f64, PathBuf)> {
     let usage = "screenshot-sequence FRAMES STEP_MS PATH, or screenshot-sequence cancel";
-    let (frames, rest) = args.trim().split_once(char::is_whitespace).ok_or(usage)?;
+    let (frames, rest) = args.trim().split_once(char::is_whitespace).ok_or(usage)?; // java-string: ctl arguments, not vanilla
     let (step_ms, path) = rest
-        .trim_start()
-        .split_once(char::is_whitespace)
+        .trim_start() // java-string: ctl arguments, not vanilla
+        .split_once(char::is_whitespace) // java-string: ctl arguments, not vanilla
         .ok_or(usage)?;
     let frames: u32 = frames.parse().map_err(|_| usage)?;
     let step_ms: f64 = step_ms.parse().map_err(|_| usage)?;
@@ -69,12 +69,12 @@ fn parse(args: &str) -> Result<(u32, f64, PathBuf)> {
     if !step_ms.is_finite() || step_ms <= 0.0 {
         return Err("STEP_MS must be a number of milliseconds more than 0".into());
     }
-    Ok((frames, step_ms, path.trim().into()))
+    Ok((frames, step_ms, path.trim().into())) // java-string: ctl path, not vanilla
 }
 
 impl crate::game::ClientGame<'_> {
     /// Why a sequence can't start (or go on) now, if it can't.
-    fn sequence_refusal(&self) -> Option<&'static str> {
+    fn sequence_refusal(&self, lp: &crate::game::ClientTurn) -> Option<&'static str> {
         let g = &self.client.settings.sunrise;
         if !self.common.clock.still() {
             Some("screenshot-sequence needs SUNRISE_STILL=1")
@@ -85,7 +85,7 @@ impl crate::game::ClientGame<'_> {
             Some("screenshot-sequence needs the world frozen (/tick freeze), not stepping")
         } else if self.client.title.0.is_some()
             || self.client.screen != Screen::Playing
-            || self.common.player.is_none()
+            || lp.common.pl.player.is_none()
             || self.client.integrated_starting.is_some()
             || self.client.pending_entry.0.is_some()
             || self.client.reload_overlay.is_some()
@@ -96,12 +96,12 @@ impl crate::game::ClientGame<'_> {
                 .as_ref()
                 .is_some_and(|r| r.level_load.is_active())
             || self.client.flight.0.is_some()
-            || self.common.world.chunks.is_empty()
+            || lp.common.lv.world.chunks.is_empty()
             || self.client.streaming.pending() != 0
             || !self.client.pending_uploads.0.is_empty()
             || self.remote_backlog() != 0
-            || !self.common.world.dirty_light.is_empty()
-            || !self.common.world.dirty_sections.is_empty()
+            || !lp.common.lv.world.dirty_light.is_empty()
+            || !lp.common.lv.world.dirty_sections.is_empty()
         {
             Some("screenshot-sequence needs a loaded world in play, with nothing left to load")
         } else if self.client.lod.0.is_some() || self.far_terrain_choice().0 > 0 {
@@ -118,21 +118,75 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// What a sequence's frames must share apart from the extracted camera.
-    fn sequence_scene(&self, renderer: &sunrise_client::gfx::Renderer) -> String {
+    fn sequence_scene(
+        &self,
+        lp: &crate::game::ClientTurn,
+        renderer: &sunrise_client::gfx::Renderer,
+    ) -> String {
         format!(
             "{:?}",
             (
-                (self.dim.id(), self.world.game_time, self.world.day_time),
-                (self.world.revision, self.world.chunks.len()),
-                self.world.chunks.membership_revision(),
+                (
+                    lp.common.lv.dim().id(),
+                    self.level_data.game_time,
+                    self.common.day_time(&lp.common.lv)
+                ),
+                (lp.common.lv.world.revision, lp.common.lv.world.chunks.len()),
+                lp.common.lv.world.chunks.membership_revision(),
                 &self.client.settings,
                 (
                     &self.client.native_shaders.picked,
-                    renderer.shader_pack_kind()
+                    &self.client.native_shaders.running,
+                    renderer.shader_pack_kind(),
+                    renderer.running_shader_pack(),
                 ),
                 [renderer.config.width, renderer.config.height],
             )
         )
+    }
+
+    fn sequence_invalid_reason(&self, lp: &crate::game::ClientTurn) -> Option<&'static str> {
+        let sequence = self.client.screenshot_sequence.0.as_ref()?;
+        self.sequence_refusal(lp).or_else(|| {
+            let Some(renderer) = &self.client.renderer.0 else {
+                return Some("no renderer");
+            };
+            (self.sequence_scene(lp, renderer) != sequence.scene)
+                .then_some("the world, settings, shader pack or window size changed while it ran")
+        })
+    }
+
+    pub(in crate::game::client_side) fn check_screenshot_sequence_scene(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+    ) {
+        if let Some(reason) = self.sequence_invalid_reason(lp) {
+            self.end_screenshot_sequence(Err(reason.into()));
+        }
+    }
+
+    pub(in crate::game::client_side) fn arm_screenshot_sequence_capture(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+    ) {
+        if let Some(reason) = self.sequence_invalid_reason(lp) {
+            self.end_screenshot_sequence(Err(reason.into()));
+            return;
+        }
+        let Some(sequence) = &self.client.screenshot_sequence.0 else {
+            return;
+        };
+        if sequence.next == sequence.frames
+            && let Some(renderer) = &mut self.client.renderer.0
+        {
+            renderer.screenshot = Some(ScreenshotRequest {
+                path: sequence.path.clone(),
+                size: None,
+                scaled: false,
+                background: false,
+            });
+            renderer.screenshot_result = None;
+        }
     }
 
     /// Check the camera that this frame will actually draw. On failure, render the same frame
@@ -162,13 +216,15 @@ impl crate::game::ClientGame<'_> {
     /// `screenshot-sequence ...`; `None` while the reply waits for the PNG.
     pub(in crate::game::client_side) fn screenshot_sequence_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         line: &str,
         reply: &Sender<String>,
     ) -> Result<Option<Value>> {
         let args = line
-            .trim_start()
+            .trim_start() // java-string: ctl command line, not vanilla
             .strip_prefix("screenshot-sequence")
             .unwrap_or("");
+        // java-string: ctl command, not vanilla
         if args.trim() == "cancel" {
             let running = self.client.screenshot_sequence.0.is_some();
             self.end_screenshot_sequence(Err("cancelled".into()));
@@ -182,16 +238,16 @@ impl crate::game::ClientGame<'_> {
         if self.client.pending_screenshot.0.is_some() || renderer.screenshot.is_some() {
             return Err("a screenshot is already pending".into());
         }
-        if let Some(refusal) = self.sequence_refusal() {
+        if let Some(refusal) = self.sequence_refusal(lp) {
             return Err(refusal.into());
         }
-        let picked = self.client.native_shaders.picked.clone();
         let kind = renderer.shader_pack_kind();
         let running = renderer.running_shader_pack();
-        if !picked.is_empty() && kind.is_none() {
+        if !self.client.native_shaders.picked.is_empty() && kind.is_none() {
             return Err("the shader pack isn't running (still loading, or it failed)".into());
         }
-        let scene = self.sequence_scene(renderer);
+        let running_name = self.client.native_shaders.running.clone();
+        let scene = self.sequence_scene(lp, renderer);
         let renderer = self.client.renderer.0.as_mut().ok_or("no renderer yet")?;
         renderer.reset_shader_pack_history();
         self.client.screenshot_sequence.0 = Some(Sequence {
@@ -202,7 +258,7 @@ impl crate::game::ClientGame<'_> {
             reply: reply.clone(),
             scene,
             camera: None,
-            pack: sequence_pack(kind, &picked, running),
+            pack: sequence_pack(kind, &running_name, running),
         });
         Ok(None)
     }
@@ -249,37 +305,25 @@ impl crate::game::ClientGame<'_> {
 
     /// One frame of the running sequence: the next one, on its clock. A frame the surface
     /// refused is drawn again; the last is saved, and the reply sent.
-    pub(in crate::game::client_side) fn render_sequence_frame(&mut self) -> Result<bool> {
-        let sequence = self
-            .client
-            .screenshot_sequence
-            .0
-            .as_ref()
-            .expect("a running sequence");
-        let refusal = self.sequence_refusal().or_else(|| {
-            let Some(renderer) = &self.client.renderer.0 else {
-                return Some("no renderer");
-            };
-            (self.sequence_scene(renderer) != sequence.scene)
-                .then_some("the world, settings, shader pack or window size changed while it ran")
-        });
-        if let Some(reason) = refusal {
+    pub(in crate::game::client_side) fn render_sequence_frame(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Result<bool> {
+        let last = {
+            let sequence = self
+                .client
+                .screenshot_sequence
+                .0
+                .as_ref()
+                .expect("a running sequence");
+            sequence.next == sequence.frames
+        };
+        if let Some(reason) = self.sequence_invalid_reason(lp) {
             self.end_screenshot_sequence(Err(reason.into()));
-            return self.render_frame();
+            return self.render_frame(lp);
         }
-        let last = sequence.next == sequence.frames;
-        if last && let Some(renderer) = &mut self.client.renderer.0 {
-            renderer.screenshot = Some(ScreenshotRequest {
-                path: sequence.path.clone(),
-                size: None,
-                scaled: false,
-                background: false,
-            });
-            renderer.screenshot_result = None;
-        }
-        let drawn = self.render_frame();
+        let drawn = self.render_frame(lp);
         if self.client.screenshot_sequence.0.is_none() {
-            // The extracted camera changed; its frame was drawn outside the sequence.
             return drawn;
         }
         let renderer = self.client.renderer.0.as_mut().ok_or("no renderer")?;
@@ -417,10 +461,130 @@ mod tests {
         )];
         mod_platform::testing::with_mods(mods.into(), || {
             with_client_game(|game| {
-                let _event_loop = frame_scene(game);
+                game.with_here(|game, lp| {
+                    let _event_loop = frame_scene(game, lp);
+                    game.client.screen = Screen::Playing;
+                    game.client.settings.view_bobbing = false;
+                    // This scene freezes before the camera tick that initializes the FOV scale.
+                    game.client.view.fov_modifier = 1.0;
+                    game.client.view.old_fov_modifier = 1.0;
+                    game.client.settings.chunk_fade = 0.0;
+                    game.client.settings.sunrise.taa = false;
+                    game.client.settings.sunrise.shadow_cache = false;
+                    game.client.settings.sunrise.frame_generation =
+                        sunrise_client::graphics::FrameGeneration::Off;
+                    game.common.clock.set_frozen(true);
+                    let (reply, result) = mpsc::channel();
+                    let scratch = tempfile::tempdir().unwrap();
+                    let target = scratch.path().join("final.png");
+                    assert!(
+                        game.screenshot_sequence_command(
+                            lp,
+                            &format!("screenshot-sequence 2 16 {}", target.display()),
+                            &reply,
+                        )
+                        .unwrap()
+                        .is_none()
+                    );
+                    assert_eq!(angles.load(Ordering::Relaxed), 0);
+                    assert_eq!(positions.load(Ordering::Relaxed), 0);
+
+                    assert!(game.render_sequence_frame(lp).unwrap());
+                    assert_eq!(angles.load(Ordering::Relaxed), 1);
+                    assert_eq!(positions.load(Ordering::Relaxed), 1);
+                    assert_eq!(game.client.screenshot_sequence.0.as_ref().unwrap().next, 2);
+                    assert!(result.try_recv().is_err());
+
+                    assert!(game.render_sequence_frame(lp).unwrap());
+                    assert_eq!(angles.load(Ordering::Relaxed), 2);
+                    assert_eq!(positions.load(Ordering::Relaxed), 2);
+                    assert!(game.client.screenshot_sequence.0.is_none());
+                    assert!(
+                        game.client
+                            .renderer
+                            .0
+                            .as_ref()
+                            .unwrap()
+                            .screenshot
+                            .is_none()
+                    );
+                    assert!(
+                        game.client
+                            .renderer
+                            .0
+                            .as_ref()
+                            .unwrap()
+                            .screenshot_result
+                            .is_none()
+                    );
+                    assert!(!target.exists());
+                    let response: serde_json::Value =
+                        serde_json::from_str(&result.try_recv().unwrap()).unwrap();
+                    assert_eq!(response["frame"].as_u64(), Some(2));
+                    assert!(
+                        response["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("camera changed"),
+                        "{response}"
+                    );
+
+                    game.client.screen = Screen::Paused;
+                    game.render_with(lp, |_, frame| {
+                        assert_eq!(frame.bob, glam::Mat4::IDENTITY);
+                        assert_eq!(
+                            frame.view_transform,
+                            glam::Mat4::from_translation(glam::Vec3::new(2.0, 0.0, 0.0))
+                        );
+                        Ok(true)
+                    })
+                    .unwrap();
+                })
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn sequence_aborts_when_shader_pack_swaps_on_capture_frame() {
+        const FLAG: &str = "SUNRISE_SEQUENCE_PACK_SWAP_CASE";
+        if run_fresh_cases_with_env(
+            &format!(
+                "{}::sequence_aborts_when_shader_pack_swaps_on_capture_frame",
+                module_path!().split_once("::").unwrap().1
+            ),
+            FLAG,
+            &["swap-removes-pack", "swap-replaces-pack-immediately"],
+            1,
+            &[("SUNRISE_STILL", "1")],
+        ) {
+            return;
+        }
+        const VERTEX: &str = "#version 120\nvarying vec4 glcolor;\nvoid main() {\n    gl_Position = ftransform();\n    glcolor = gl_Color;\n}\n";
+        const FRAGMENT: &str = "#version 120\nvarying vec4 glcolor;\nvoid main() {\n    gl_FragData[0] = glcolor;\n}\n";
+        let case = std::env::var(FLAG).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let write_pack = |name: &str| {
+            let pack = scratch.path().join(name);
+            let shaders = pack.join("shaders");
+            std::fs::create_dir_all(&shaders).unwrap();
+            for (file, text) in [
+                ("shaders.properties", ""),
+                ("gbuffers_terrain.vsh", VERTEX),
+                ("gbuffers_terrain.fsh", FRAGMENT),
+            ] {
+                std::fs::write(shaders.join(file), text).unwrap();
+            }
+            pack.to_str().unwrap().to_owned()
+        };
+        let pack_a = write_pack("pack-a");
+        let pack_b = write_pack("pack-b");
+        with_client_game(|game| {
+            game.with_here(|game, lp| {
+                sunrise_client::sprites::set_labpbr_maps(true);
+                let _event_loop = frame_scene(game, lp);
                 game.client.screen = Screen::Playing;
                 game.client.settings.view_bobbing = false;
-                // This scene freezes before the camera tick that initializes the FOV scale.
                 game.client.view.fov_modifier = 1.0;
                 game.client.view.old_fov_modifier = 1.0;
                 game.client.settings.chunk_fade = 0.0;
@@ -430,70 +594,148 @@ mod tests {
                 game.client.settings.sunrise.frame_generation =
                     sunrise_client::graphics::FrameGeneration::Off;
                 game.common.clock.set_frozen(true);
-                let (reply, result) = mpsc::channel();
-                let scratch = tempfile::tempdir().unwrap();
-                let target = scratch.path().join("final.png");
-                assert!(
-                    game.screenshot_sequence_command(
-                        &format!("screenshot-sequence 2 16 {}", target.display()),
-                        &reply,
-                    )
+                game.client
+                    .renderer
+                    .0
+                    .as_mut()
                     .unwrap()
-                    .is_none()
+                    .set_shader_pack_build_test_mode(
+                        sunrise_client_render::gfx::ShaderPackBuildTestMode::Immediate,
+                    );
+                game.client.settings.sunrise.shader_pack = pack_a.clone();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !game.test_requested_shader_pack_running(lp) {
+                    assert!(std::time::Instant::now() < deadline, "pack A never settled");
+                    assert!(game.render_frame(lp).unwrap());
+                    game.test_wait_shader_pack_load();
+                }
+                assert!(game.render_frame(lp).unwrap());
+                lp.common.lv.world.dirty_sections.clear();
+                lp.common.lv.world.dirty_light.clear();
+                assert_eq!(game.client.native_shaders.running, pack_a);
+                assert_eq!(
+                    game.client.renderer.0.as_ref().unwrap().shader_pack_kind(),
+                    Some("iris")
                 );
-                assert_eq!(angles.load(Ordering::Relaxed), 0);
-                assert_eq!(positions.load(Ordering::Relaxed), 0);
+                let build_a = game
+                    .client
+                    .renderer
+                    .0
+                    .as_ref()
+                    .unwrap()
+                    .running_shader_pack();
+                assert!(build_a.is_some());
 
-                assert!(game.render_sequence_frame().unwrap());
-                assert_eq!(angles.load(Ordering::Relaxed), 1);
-                assert_eq!(positions.load(Ordering::Relaxed), 1);
-                assert_eq!(game.client.screenshot_sequence.0.as_ref().unwrap().next, 2);
-                assert!(result.try_recv().is_err());
+                let gate = game.test_block_next_shader_pack_load();
+                game.client.settings.sunrise.shader_pack = pack_b.clone();
+                assert!(game.render_frame(lp).unwrap());
+                gate.wait_entered();
+                assert_eq!(game.client.native_shaders.running, pack_a);
+                assert_eq!(
+                    game.client.renderer.0.as_ref().unwrap().shader_pack_kind(),
+                    Some("iris")
+                );
 
-                assert!(game.render_sequence_frame().unwrap());
-                assert_eq!(angles.load(Ordering::Relaxed), 2);
-                assert_eq!(positions.load(Ordering::Relaxed), 2);
+                let (reply, result) = mpsc::channel();
+                let target = scratch.path().join(format!("{case}.png"));
+                let expected_frame = match case.as_str() {
+                    "swap-removes-pack" => {
+                        game.client
+                            .renderer
+                            .0
+                            .as_mut()
+                            .unwrap()
+                            .test_hooks
+                            .shader_pack_build_test_mode = None;
+                        let watch = game.client.renderer.0.as_ref().unwrap().pack_build_watch();
+                        watch.hold();
+                        assert!(
+                            game.screenshot_sequence_command(
+                                lp,
+                                &format!("screenshot-sequence 1 16 {}", target.display()),
+                                &reply,
+                            )
+                            .unwrap()
+                            .is_none()
+                        );
+                        assert_eq!(
+                            game.client.screenshot_sequence.0.as_ref().unwrap().pack["name"]
+                                .as_str(),
+                            Some(pack_a.as_str())
+                        );
+                        gate.release();
+                        game.test_wait_shader_pack_load();
+                        assert!(game.render_sequence_frame(lp).unwrap());
+                        assert_eq!(
+                            game.client.renderer.0.as_ref().unwrap().shader_pack_kind(),
+                            None
+                        );
+                        watch.release();
+                        1
+                    }
+                    "swap-replaces-pack-immediately" => {
+                        assert!(
+                            game.screenshot_sequence_command(
+                                lp,
+                                &format!("screenshot-sequence 2 16 {}", target.display()),
+                                &reply,
+                            )
+                            .unwrap()
+                            .is_none()
+                        );
+                        assert_eq!(
+                            game.client.screenshot_sequence.0.as_ref().unwrap().pack["name"]
+                                .as_str(),
+                            Some(pack_a.as_str())
+                        );
+                        assert!(game.render_sequence_frame(lp).unwrap());
+                        assert_eq!(game.client.screenshot_sequence.0.as_ref().unwrap().next, 2);
+                        assert!(result.try_recv().is_err());
+                        game.client
+                            .renderer
+                            .0
+                            .as_mut()
+                            .unwrap()
+                            .set_shader_pack_build_test_mode(
+                                sunrise_client_render::gfx::ShaderPackBuildTestMode::Immediate,
+                            );
+                        gate.release();
+                        game.test_wait_shader_pack_load();
+                        assert!(game.render_sequence_frame(lp).unwrap());
+                        assert_eq!(game.client.native_shaders.running, pack_b);
+                        let renderer = game.client.renderer.0.as_ref().unwrap();
+                        assert_eq!(renderer.shader_pack_kind(), Some("iris"));
+                        let build_b = renderer.running_shader_pack();
+                        assert!(build_b.is_some());
+                        assert_ne!(build_b, build_a);
+                        2
+                    }
+                    other => panic!("unknown case {other}"),
+                };
+
                 assert!(game.client.screenshot_sequence.0.is_none());
-                assert!(
-                    game.client
-                        .renderer
-                        .0
-                        .as_ref()
-                        .unwrap()
-                        .screenshot
-                        .is_none()
-                );
-                assert!(
-                    game.client
-                        .renderer
-                        .0
-                        .as_ref()
-                        .unwrap()
-                        .screenshot_result
-                        .is_none()
-                );
+                let renderer = game.client.renderer.0.as_ref().unwrap();
+                assert!(renderer.screenshot.is_none());
+                assert!(renderer.screenshot_result.is_none());
                 assert!(!target.exists());
                 let response: serde_json::Value =
                     serde_json::from_str(&result.try_recv().unwrap()).unwrap();
-                assert_eq!(response["frame"].as_u64(), Some(2));
+                assert_ne!(
+                    response.get("ok"),
+                    Some(&serde_json::json!(true)),
+                    "{response}"
+                );
+                assert_eq!(
+                    response["frame"].as_u64(),
+                    Some(expected_frame),
+                    "{response}"
+                );
                 assert!(
                     response["error"]
                         .as_str()
-                        .unwrap()
-                        .contains("camera changed"),
+                        .is_some_and(|e| e.contains("shader pack")),
                     "{response}"
                 );
-
-                game.client.screen = Screen::Paused;
-                game.render_with(|_, frame| {
-                    assert_eq!(frame.bob, glam::Mat4::IDENTITY);
-                    assert_eq!(
-                        frame.view_transform,
-                        glam::Mat4::from_translation(glam::Vec3::new(2.0, 0.0, 0.0))
-                    );
-                    Ok(true)
-                })
-                .unwrap();
             });
         });
     }

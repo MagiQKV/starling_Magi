@@ -192,7 +192,7 @@ pub struct PoiExtension {
 }
 
 /// The states mods added, replaced as a whole each time the hook is collected.
-static EXTENSIONS: RwLock<BTreeMap<BlockState, PoiType>> = RwLock::new(BTreeMap::new());
+static EXTENSIONS: RwLock<BTreeMap<BlockState, PoiType>> = RwLock::new(BTreeMap::new()); // LOOKUP
 static HAS_EXTENSIONS: AtomicBool = AtomicBool::new(false);
 /// Held while the table is replaced, and by [`with_extensions`] for as long as its
 /// table is in use, so one replacement never lands in the middle of another's reads.
@@ -232,7 +232,7 @@ pub fn with_extensions<R>(additions: Vec<PoiExtension>, f: impl FnOnce(Vec<Strin
 }
 
 fn replace(additions: Vec<PoiExtension>) -> Vec<String> {
-    let mut table = BTreeMap::new();
+    let mut table = BTreeMap::new(); // LOOKUP
     let mut refusals = Vec::new();
     for addition in additions {
         let Some(asked) = PoiType::from_id(&addition.poi) else {

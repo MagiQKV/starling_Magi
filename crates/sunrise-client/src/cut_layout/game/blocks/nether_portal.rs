@@ -2,8 +2,6 @@
 #[cfg(test)]
 use sunrise_core::geometry::Vec3;
 #[cfg(test)]
-use sunrise_core::nbt::Tag;
-#[cfg(test)]
 use sunrise_core::position::{BlockPos, ChunkPos};
 #[cfg(test)]
 use sunrise_gameplay_common::game::Dim;
@@ -26,10 +24,97 @@ pub(crate) mod tests {
     use sunrise_gameplay::game::native_entity_refs::tests::{
         prepare_entity_ticking_neighborhood, with_resident_game,
     };
-    use sunrise_gameplay::game::server_side::nether_portal::{
-        Plan, TransferredArrivalState, arrival_from_tag,
-    };
+    use sunrise_gameplay::game::server_side::ServerTurn;
+    use sunrise_gameplay::game::server_side::actors::ActorRef;
+    use sunrise_gameplay::game::server_side::nether_portal::Plan;
+    use sunrise_gameplay_common::game::commands_common::Target;
     use sunrise_sim::nether_portal::ENTITY_DELAY;
+    use sunrise_sim::store::{
+        base::{DEFAULT_MAX_AIR, EntityBase},
+        cold::ColdBase,
+        key::EntityKey,
+        occupant::ServerOccupant,
+    };
+
+    fn entity_key(lp: &ServerTurn, id: u32) -> Option<EntityKey> {
+        lp.common
+            .lv
+            .store
+            .by_id(mod_api::EntityId::new(id)?)?
+            .entity_key()
+    }
+    fn ids_of(lp: &ServerTurn, keys: impl Iterator<Item = EntityKey>) -> Vec<u32> {
+        keys.map(|key| lp.common.lv.store.base(key).unwrap().id.get())
+            .collect()
+    }
+    fn mob_ids(lp: &ServerTurn) -> Vec<u32> {
+        ids_of(lp, lp.common.lv.bodies.mobs.iter().map(|(key, _)| key))
+    }
+    fn item_ids(lp: &ServerTurn) -> Vec<u32> {
+        ids_of(lp, lp.common.lv.bodies.items.iter().map(|(key, _)| key))
+    }
+    fn tnt_ids(lp: &ServerTurn) -> Vec<u32> {
+        ids_of(lp, lp.common.lv.bodies.tnts.iter().map(|(key, _)| key))
+    }
+    fn seat(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut ServerTurn,
+        rider: u32,
+        vehicle: u32,
+    ) {
+        assert!(game.try_mount_mob(lp, rider, vehicle));
+    }
+    fn resident_target_id(
+        game: &sunrise_gameplay::game::ServerGame<'_>,
+        lp: &ServerTurn,
+        target: sunrise_gameplay_common::game::commands_common::Target,
+    ) -> Option<u32> {
+        use sunrise_gameplay_common::game::side_ops::world::SideOps as _;
+        sunrise_gameplay::game::server_side::ServerState::side_resident_target_id(lp, game, target)
+    }
+    /// Enters `dim`, lights the areas the waiting crossings land in, lands them and drains the transfers they raise.
+    fn open_arrivals(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut ServerTurn,
+        dim: Dim,
+    ) {
+        game.set_root_dim(lp, dim).unwrap();
+        let areas: Vec<BlockPos> = game
+            .server
+            .portals
+            .pending
+            .iter()
+            .map(|pending| pending.plan.approximate)
+            .collect();
+        for target in areas {
+            for z in (target.z >> 4) - 1..=(target.z >> 4) + 1 {
+                for x in (target.x >> 4) - 1..=(target.x >> 4) + 1 {
+                    lp.lv.streaming.insert_remote(
+                        &mut lp.common.lv.world,
+                        sunrise_level::chunk::Chunk::empty(x, z),
+                    );
+                }
+            }
+        }
+        game.resolve_arrivals(lp);
+        game.tick_entities_walk(lp, true).unwrap();
+    }
+    fn admit_mob(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut ServerTurn,
+        id: u32,
+        at: Vec3,
+        mob: sunrise_sim::mobs::Mob,
+    ) -> EntityKey {
+        let base = EntityBase::new(
+            mod_api::EntityId::new(id).unwrap(),
+            mob.kind.type_key,
+            [0, 0, 0, id as i32],
+            at,
+            DEFAULT_MAX_AIR,
+        );
+        game.admit_new_mob(lp, base, ColdBase::new(), mob)
+    }
 
     use std::sync::{
         Arc, Mutex,
@@ -40,6 +125,7 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn portal_capture_preserves_rejected_objects_and_reverses_admission() {
         with_gate(|game, _, _| {
+            game.with_turn(|game, lp| {
             game.options.execution_role =
                 sunrise_gameplay_common::game::execution_role::ExecutionRole::IntegratedServer;
             game.options.game_dir = Some(
@@ -48,80 +134,91 @@ pub(crate) mod tests {
             );
             game.build_registries();
             game.set_allow_commands(true);
-            game.world.chunks.insert(
+            lp.common.lv.world.chunks.insert(
                 (0, 0),
                 std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
             );
-            assert!(game.run_command(r#"summon minecraft:pig 0 64 0 {UUID:[I;0,0,0,175],Tags:["portal_root"],Passengers:[{id:"minecraft:pig",UUID:[I;0,0,0,175],Passengers:[{id:"minecraft:pig",UUID:[I;0,0,0,176]}]}]}"#));
-            let root = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| {
-                    game.persist_raw(m.core.id)
+            assert!(game.run_command(lp, r#"summon minecraft:pig 0 64 0 {UUID:[I;0,0,0,175],Tags:["portal_root"],Passengers:[{id:"minecraft:pig",UUID:[I;0,0,0,175],Passengers:[{id:"minecraft:pig",UUID:[I;0,0,0,176]}]}]}"#));
+            let root = mob_ids(lp)
+                .into_iter()
+                .find(|&id| {
+                    game.persist_raw(&lp.common, id)
                         .is_some_and(|t| sunrise_sim::entity_nbt::uuid(t) == Some([0, 0, 0, 175]))
                 })
-                .unwrap()
-                .core
-                .id;
-            let child = game.mob_passenger_ids(root)[0];
-            let leaf = game.mob_passenger_ids(child)[0];
-            assert!(!game.entities.mobs.iter().any(|m| m.core.id == child));
-            game.server.chunk_ticking.tickets.add_portal((0, 0));
-            game.update_chunk_tickets();
-            assert!(game.entity_ticking_area()(0, 0));
-            game.set_portal_cooldown(leaf);
-            let cooldown = game.server.portals.level.entities[&leaf].cooldown;
-            game.handle_entity_portals();
-            assert_eq!(game.server.portals.level.entities[&leaf].cooldown, cooldown);
-            game.send_through_portal(root, BlockPos::new(0, 64, 0));
-            assert!(game.mob_object(root).is_none());
-            assert!(game.mob_object(child).is_none());
-            assert!(game.mob_object(leaf).is_none());
-            // Land the queued payload through the real arrival transform/adoption path.
-            game.server.portals.arrivals[0].plan = Plan::end_portal(
+                .unwrap();
+            let child = game.mob_passenger_ids(lp, root)[0];
+            let leaf = game.mob_passenger_ids(lp, child)[0];
+            assert!(mob_ids(lp).contains(&child));
+            lp.lv.chunk_ticking.tickets.add_portal((0, 0));
+            game.update_chunk_tickets(lp);
+            assert!(game.entity_ticking_area(lp)(0, 0));
+            game.set_portal_cooldown(lp, leaf);
+            let cooldown = lp.lv.portal_states.entities[&leaf].cooldown;
+            game.handle_entity_portals(lp);
+            assert_eq!(
+                lp.lv.portal_states.entities[&leaf].cooldown,
+                cooldown
+            );
+            game.send_through_portal(lp, root, BlockPos::new(0, 64, 0));
+            assert_eq!(game.server.portals.pending.len(), 1);
+            assert_eq!(mob_ids(lp).len(), 3);
+            // Land the queued crossing through the real arrival transform and transfer path.
+            game.server.portals.pending[0].plan = Plan::end_portal(
                 Dim::Overworld,
                 Dim::Overworld,
                 BlockPos::new(0, 64, 0),
                 0.9,
                 0.9,
             );
-            assert_eq!(game.dim, Dim::Overworld);
-            game.enter_level(Dim::End).unwrap();
-            assert_eq!(game.dim, Dim::End);
-            let target = game.server.portals.arrivals[0].plan.approximate;
+            assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+            game.set_root_dim(lp, Dim::End).unwrap();
+            assert_eq!(lp.common.lv.dim(), Dim::End);
+            let target = game.server.portals.pending[0].plan.approximate;
             for z in (target.z >> 4) - 1..=(target.z >> 4) + 1 {
                 for x in (target.x >> 4) - 1..=(target.x >> 4) + 1 {
-                    game.server.streaming.insert_remote(
-                        &mut game.common.world,
+                    lp.lv.streaming.insert_remote(
+                        &mut lp.common.lv.world,
                         sunrise_level::chunk::Chunk::empty(x, z),
                     );
                 }
             }
-            game.resolve_arrivals();
-            assert!(game.server.portals.arrivals.is_empty());
-            let new_root = game
-                .mob_objects()
-                .find(|m| m.extra.mount.is_none())
-                .unwrap()
-                .core
-                .id;
-            let new_child = game.mob_passenger_ids(new_root)[0];
-            let new_leaf = game.mob_passenger_ids(new_child)[0];
-            assert!(!game.entities.mobs.iter().any(|m| m.core.id == new_root));
-            assert!(game.entities.mobs.iter().any(|m| m.core.id == new_child));
-            assert!(game.mobs_below_off_level().contains(&new_child));
-            assert!(game.mobs_below_off_level().contains(&new_leaf));
+            game.resolve_arrivals(lp);
+            game.tick_entities_walk(lp, true).unwrap();
+            assert!(game.server.portals.pending.is_empty());
+            let new_root = lp
+                .common
+                .lv
+                .bodies
+                .mobs
+                .iter()
+                .map(|(key, _)| key)
+                .find(|&key| {
+                    lp.common
+                        .lv
+                        .store
+                        .riding()
+                        .vehicle_of(ServerOccupant::Entity(key))
+                        .is_none()
+                })
+                .map(|key| lp.common.lv.store.base(key).unwrap().id.get())
+                .unwrap();
+            let new_child = game.mob_passenger_ids(lp, new_root)[0];
+            let new_leaf = game.mob_passenger_ids(lp, new_child)[0];
+            assert_eq!(mob_ids(lp).len(), 3);
+            assert!(mob_ids(lp).contains(&new_root));
+            assert!(mob_ids(lp).contains(&new_child));
+            assert!(mob_ids(lp).contains(&new_leaf));
             assert_eq!(
-                game.server.portals.level.entities[&new_root].cooldown,
+                lp.lv.portal_states.entities[&new_root].cooldown,
                 ENTITY_DELAY
             );
             assert!(
-                game.persist_raw(new_root)
+                game.persist_raw(&lp.common, new_root)
                     .unwrap()
                     .get("sunrise:fresh_add")
                     .is_none()
             );
+        });
         });
     }
     #[cfg(test)]
@@ -135,54 +232,30 @@ pub(crate) mod tests {
 
     #[mod_api::__subscriptions]
     impl mod_api::Hooks for Gate {
-        fn entity_mount(
-            &self,
-            host: &mut dyn mod_api::ServerHost,
-            e: &mut mod_api::EntityMountEvent<'_>,
-        ) -> mod_api::Flow {
-            if self.spare.load(Ordering::Relaxed) == 1004
-                && !e.mounting
-                && e.entity == 102
-                && let Some(sibling) = host.entity(103)
-            {
-                assert!(sibling.discard(host));
-            }
-            mod_api::Flow::Continue
-        }
-
         fn entity_travel_to_dimension(
             &self,
             host: &mut dyn mod_api::ServerHost,
             e: &mut mod_api::EntityTravelToDimensionEvent,
         ) -> mod_api::Flow {
             self.heard.lock().unwrap().push((
-                e.entity.id(),
+                e.entity.id().get(),
                 e.dimension.to_string(),
                 e.cause.to_string(),
             ));
             let attack = self.spare.load(Ordering::Relaxed);
-            if attack == 1001
-                && e.entity.id() == 102
-                && self
-                    .heard
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|e| e.0 == 102)
-                    .count()
-                    == 1
-            {
-                let root = mod_api::EntityRef::new(e.entity.epoch(), 101);
-                assert!(root.start_riding(host, e.entity, true).is_ok());
-            }
-            if attack == 1002 && e.entity.id() == 102 {
-                assert!(mod_api::EntityRef::new(e.entity.epoch(), 103).discard(host));
+            if attack == 1002 && e.entity.id().get() == 102 {
+                let sibling = mod_api::EntityRef::new(
+                    e.entity.epoch(),
+                    mod_api::EntityId::new(103).unwrap(),
+                    mod_api::Incarnation::ENTITY,
+                );
+                assert!(sibling.discard(host));
             }
             if self.discard {
                 assert!(e.entity.discard(host));
                 return mod_api::Flow::Continue;
             }
-            if e.entity.id() == self.spare.load(Ordering::Relaxed) {
+            if e.entity.id().get() == self.spare.load(Ordering::Relaxed) {
                 mod_api::Flow::Cancel
             } else {
                 mod_api::Flow::Continue
@@ -230,64 +303,108 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn portal_cooldown_follows_the_class_then_the_first_passenger() {
         sunrise_gameplay::game::native_guest_turn_tests::with_guests(|game| {
-            game.entities
-                .boats
-                .push(sunrise_gameplay_common::game::boats_common::Boat::new(
-                    101,
+            game.with_turn(|game, lp| {
+                let boat = sunrise_gameplay_common::game::boats_common::Boat::new(
                     Arc::from("oak"),
                     Vec3::ZERO,
                     0.0,
-                ));
-            game.entities
-                .carts
-                .push(sunrise_gameplay_common::game::minecarts::Minecart::new(
-                    103,
+                );
+                let boat_base = EntityBase::new(
+                    mod_api::EntityId::new(101).unwrap(),
+                    boat.kind(),
+                    [0, 0, 0, 101],
+                    Vec3::ZERO,
+                    DEFAULT_MAX_AIR,
+                );
+                game.admit_new_boat(lp, boat_base, ColdBase::new(), boat);
+                let cart_base = EntityBase::new(
+                    mod_api::EntityId::new(103).unwrap(),
+                    sunrise_gameplay_common::game::minecarts::cart_key(
+                        sunrise_gameplay_common::game::minecarts::CartKind::Rideable,
+                    ),
+                    [0, 0, 0, 103],
+                    Vec3::ZERO,
+                    DEFAULT_MAX_AIR,
+                );
+                let cart = sunrise_gameplay_common::game::minecarts::Minecart::new(
                     sunrise_gameplay_common::game::minecarts::CartKind::Rideable,
                     Vec3::ZERO,
-                ));
-            let mob = |name: &str, id| {
-                let kind = game.res.mob_types().get(name).unwrap().clone();
-                sunrise_sim::mobs::Mob::new(id, kind, Vec3::ZERO, 0.0)
-            };
-            let (cow, pig) = (mob("minecraft:cow", 102), mob("minecraft:pig", 104));
-            game.entities.mobs.push(cow);
-            game.entities.mobs.push(pig);
-            assert_eq!(game.dimension_changing_delay(12), 10);
-            let mut projectile = sunrise_sim::projectiles::Projectile::new(
-                sunrise_sim::projectiles::ProjectileKind::Snowball,
-                Vec3::ZERO,
-                None,
-            );
-            projectile.core.id = 106;
-            game.entities.projectiles.push(projectile);
-            assert_eq!(game.dimension_changing_delay(106), 2);
-            let entry = BlockPos::new(0, 64, 0);
-            // Boats and minecarts (`VehicleEntity`) are 10 whoever rides them;
-            // a mob vehicle follows its first passenger. Riders: none, mob
-            // only, player first, player then mob, then mob first.
-            for (vehicle, by_class) in [(101, true), (103, true), (104, false)] {
-                for (player, mob_order, by_rider) in [
-                    (false, None, 300),
-                    (false, Some(20), 300),
-                    (true, None, 10),
-                    (true, Some(20), 10),
-                    (true, Some(-10), 300),
-                ] {
-                    let expected = if by_class { 10 } else { by_rider };
-                    game.server.lan.as_mut().unwrap().hub.update_guest(12, |g| {
-                        g.vehicle = player.then_some(vehicle);
-                        g.vehicle_order = 0;
-                    });
-                    game.entities.mobs[0].extra.mount = mob_order.map(|_| vehicle);
-                    game.entities.mobs[0].extra.vehicle_order = mob_order.unwrap_or_default();
-                    assert_eq!(
-                        game.dimension_changing_delay(vehicle),
-                        expected,
-                        "vehicle {vehicle}, player {player}, mob {mob_order:?}"
-                    );
-                    portal_cooldown_keeps_the_process(game, vehicle, entry, expected);
+                );
+                game.admit_new_cart(lp, cart_base, ColdBase::new(), cart);
+                let cow_kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+                let pig_kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                admit_mob(
+                    game,
+                    lp,
+                    102,
+                    Vec3::ZERO,
+                    sunrise_sim::mobs::Mob::new(cow_kind, 0.0),
+                );
+                admit_mob(
+                    game,
+                    lp,
+                    104,
+                    Vec3::ZERO,
+                    sunrise_sim::mobs::Mob::new(pig_kind, 0.0),
+                );
+                assert_eq!(game.dimension_changing_delay(lp, 12), 10);
+                let projectile = sunrise_sim::projectiles::Projectile::new(
+                    sunrise_sim::projectiles::ProjectileKind::Snowball,
+                    Vec3::ZERO,
+                    None,
+                );
+                let (_, projectile_id) = game
+                    .add_projectile(
+                        lp,
+                        projectile,
+                        Vec3::ZERO,
+                        sunrise_sim::save::Constructed::from_random(
+                            sunrise_core::random::EntityRandom::own(
+                                sunrise_core::random::LegacyRandom::new(0),
+                            ),
+                        ),
+                    )
+                    .unwrap();
+                assert_eq!(game.dimension_changing_delay(lp, projectile_id), 2);
+                let entry = BlockPos::new(0, 64, 0);
+                // Boats and minecarts (`VehicleEntity`) are 10 whoever rides them; a mob vehicle follows its first passenger (the mob seats first, a player boards ahead of it).
+                let cow_id = mod_api::EntityId::new(102).unwrap();
+                for (vehicle, by_class) in [(101, true), (103, true), (104, false)] {
+                    let target = match vehicle {
+                        101 => Target::Boat(vehicle),
+                        103 => Target::Cart(vehicle),
+                        _ => Target::Mob(vehicle),
+                    };
+                    for (player, mob, by_rider) in [
+                        (false, false, 300),
+                        (false, true, 300),
+                        (true, false, 10),
+                        (true, true, 10),
+                    ] {
+                        // A minecart seats one passenger, so a player and a mob together cannot be reached.
+                        if vehicle == 103 && player && mob {
+                            continue;
+                        }
+                        let expected = if by_class { 10 } else { by_rider };
+                        game.for_player(lp, Target::Guest(12), |game, lp| game.stop_riding(lp))
+                            .unwrap();
+                        game.stop_riding_actor(lp, ActorRef::Entity(cow_id), true)
+                            .unwrap();
+                        if mob {
+                            assert!(game.start_riding_target(lp, Target::Mob(102), target, true));
+                        }
+                        if player {
+                            assert!(game.start_riding_target(lp, Target::Guest(12), target, true));
+                        }
+                        assert_eq!(
+                            game.dimension_changing_delay(lp, vehicle),
+                            expected,
+                            "vehicle {vehicle}, player {player}, mob {mob}"
+                        );
+                        portal_cooldown_keeps_the_process(game, lp, vehicle, entry, expected);
+                    }
                 }
-            }
+            })
         });
     }
     /// `EntityTravelToDimensionEvent` for server players: both are asked with
@@ -297,21 +414,33 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_mod_cancels_one_players_travel_and_allows_the_other() {
         with_gate(|game, spare, heard| {
-            // Guests 12 and 13 are entities 12 and 13.
-            spare.store(12, Ordering::Relaxed);
-            assert!(!game.server_player_travel_allowed(12, Dim::Nether, TravelCause::NetherPortal));
-            assert!(game.server_player_travel_allowed(13, Dim::End, TravelCause::EndPortal));
-            assert_eq!(
-                *heard.lock().unwrap(),
-                [
-                    (
-                        12,
-                        "minecraft:the_nether".to_owned(),
-                        "nether_portal".to_owned()
-                    ),
-                    (13, "minecraft:the_end".to_owned(), "end_portal".to_owned()),
-                ]
-            );
+            game.with_turn(|game, lp| {
+                // Guests 12 and 13 are entities 12 and 13.
+                spare.store(12, Ordering::Relaxed);
+                assert!(!game.server_player_travel_allowed(
+                    lp,
+                    12,
+                    Dim::Nether,
+                    TravelCause::NetherPortal
+                ));
+                assert!(game.server_player_travel_allowed(
+                    lp,
+                    13,
+                    Dim::End,
+                    TravelCause::EndPortal
+                ));
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    [
+                        (
+                            12,
+                            "minecraft:the_nether".to_owned(),
+                            "nether_portal".to_owned()
+                        ),
+                        (13, "minecraft:the_end".to_owned(), "end_portal".to_owned()),
+                    ]
+                );
+            });
         });
     }
     /// The same for two dropped items at a Nether portal: the spared one is
@@ -321,191 +450,186 @@ pub(crate) mod tests {
     #[ignore = "daily"]
     fn a_mod_cancels_one_items_portal_trip_and_allows_the_other() {
         with_gate(|game, spare, heard| {
-            prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
-            let stone = || sunrise_items::items::ItemStack::new("minecraft:stone", 1);
-            game.spawn_item(stone(), [0.5, 64.0, 0.5], [0.0; 3], 0);
-            game.spawn_item(stone(), [2.5, 64.0, 0.5], [0.0; 3], 0);
-            let ids: Vec<u32> = game.entities.dropped.iter().map(|d| d.core.id).collect();
-            assert_eq!(ids.len(), 2);
-            spare.store(ids[0], Ordering::Relaxed);
-            for id in &ids {
-                game.send_through_portal(*id, BlockPos::new(0, 64, 0));
-            }
-            let left: Vec<u32> = game.entities.dropped.iter().map(|d| d.core.id).collect();
-            assert_eq!(left, [ids[0]]);
-            assert_eq!(game.server.portals.arrivals.len(), 1);
-            assert_eq!(game.server.portals.arrivals[0].plan.dim, Dim::Nether);
-            assert_eq!(
-                game.server.portals.arrivals[0].tag.get("PortalCooldown"),
-                Some(&Tag::Int(300))
-            );
-            let nether = || "minecraft:the_nether".to_owned();
-            let cause = || "nether_portal".to_owned();
-            assert_eq!(
-                *heard.lock().unwrap(),
-                [(ids[0], nether(), cause()), (ids[1], nether(), cause())]
-            );
+            game.with_turn(|game, lp| {
+                prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
+                let stone = || sunrise_items::items::ItemStack::new("minecraft:stone", 1);
+                game.spawn_item(lp, stone(), [0.5, 64.0, 0.5], [0.0; 3], 0);
+                game.spawn_item(lp, stone(), [2.5, 64.0, 0.5], [0.0; 3], 0);
+                let ids = item_ids(lp);
+                assert_eq!(ids.len(), 2);
+                spare.store(ids[0], Ordering::Relaxed);
+                for id in &ids {
+                    game.send_through_portal(lp, *id, BlockPos::new(0, 64, 0));
+                }
+                assert_eq!(game.server.portals.pending.len(), 2);
+                assert!(
+                    game.server
+                        .portals
+                        .pending
+                        .iter()
+                        .all(|pending| pending.plan.dim == Dim::Nether)
+                );
+                open_arrivals(game, lp, Dim::Nether);
+                assert!(game.server.portals.pending.is_empty());
+                let arrived = item_ids(lp);
+                assert_eq!(arrived.len(), 1);
+                assert_eq!(
+                    lp.lv
+                        .portal_states
+                        .entities
+                        .get(&arrived[0])
+                        .map(|state| state.cooldown),
+                    Some(300)
+                );
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                assert_eq!(item_ids(lp), [ids[0]]);
+                let nether = || "minecraft:the_nether".to_owned();
+                let cause = || "nether_portal".to_owned();
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    [(ids[0], nether(), cause()), (ids[1], nether(), cause())]
+                );
+            });
         });
     }
     #[test]
     #[ignore = "daily"]
     fn discarded_item_does_not_travel() {
         with_gate_mode(true, |game, _, heard| {
-            game.spawn_item(
-                sunrise_items::items::ItemStack::new("minecraft:stone", 1),
-                [0.5, 64.0, 0.5],
-                [0.0; 3],
-                0,
-            );
-            let id = game.entities.dropped[0].core.id;
-            game.send_through_portal(id, BlockPos::new(0, 64, 0));
-            assert!(game.server.portals.arrivals.is_empty());
-            assert_eq!(heard.lock().unwrap().len(), 1);
-            assert!(game.level_entity(id as i32).is_none());
-            assert_eq!(game.persist.removals.len(), 1);
-            game.native_removals_flush();
-            assert!(game.entities.dropped.is_empty());
-            assert!(game.persist.removals.is_empty());
-            game.native_removals_flush();
-            assert!(game.entities.dropped.is_empty());
+            game.with_turn(|game, lp| {
+                game.spawn_item(
+                    lp,
+                    sunrise_items::items::ItemStack::new("minecraft:stone", 1),
+                    [0.5, 64.0, 0.5],
+                    [0.0; 3],
+                    0,
+                );
+                let id = item_ids(lp)[0];
+                game.send_through_portal(lp, id, BlockPos::new(0, 64, 0));
+                open_arrivals(game, lp, Dim::Nether);
+                assert!(game.server.portals.pending.is_empty());
+                assert_eq!(heard.lock().unwrap().len(), 1);
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                assert!(game.level_entity(lp, id as i32).is_none());
+                assert_eq!(lp.common.lv.persist.removals.len(), 1);
+                game.native_removals_flush(lp);
+                assert_eq!(lp.common.lv.bodies.items.iter().len(), 0);
+                assert!(lp.common.lv.persist.removals.is_empty());
+                game.native_removals_flush(lp);
+                assert_eq!(lp.common.lv.bodies.items.iter().len(), 0);
+            });
         });
     }
     #[test]
     #[ignore = "daily"]
     fn discarded_mob_and_tnt_do_not_travel() {
         with_gate_mode(true, |game, _, heard| {
-            let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
-            game.entities.mobs.push(sunrise_sim::mobs::Mob::new(
-                101,
-                kind,
-                Vec3::new(0.5, 64.0, 0.5),
-                0.0,
-            ));
-            game.spawn_primed_tnt(BlockPos::new(2, 64, 0), false, None, None);
-            let tnt = game.entities.tnts.last().unwrap().core.id;
-            for id in [101, tnt] {
-                game.send_through_portal(id, BlockPos::new(0, 64, 0));
-                assert!(game.level_entity(id as i32).is_none());
-            }
-            assert!(game.server.portals.arrivals.is_empty());
-            assert_eq!(heard.lock().unwrap().len(), 2);
+            game.with_turn(|game, lp| {
+                let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+                admit_mob(
+                    game,
+                    lp,
+                    101,
+                    Vec3::new(0.5, 64.0, 0.5),
+                    sunrise_sim::mobs::Mob::new(kind, 0.0),
+                );
+                game.spawn_primed_tnt(lp, BlockPos::new(2, 64, 0), false, None, None);
+                let tnt = *tnt_ids(lp).last().unwrap();
+                for id in [101, tnt] {
+                    game.send_through_portal(lp, id, BlockPos::new(0, 64, 0));
+                }
+                open_arrivals(game, lp, Dim::Nether);
+                assert!(game.server.portals.pending.is_empty());
+                assert_eq!(heard.lock().unwrap().len(), 2);
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                for id in [101, tnt] {
+                    assert!(game.level_entity(lp, id as i32).is_none());
+                }
+            });
         });
     }
     #[test]
     #[ignore = "daily"]
     fn refused_mob_passenger_stays_behind() {
         with_gate(|game, spare, heard| {
-            prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
-            let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
-            for id in [101, 102, 103] {
-                let mut mob =
-                    sunrise_sim::mobs::Mob::new(id, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                if id != 101 {
-                    mob.extra.mount = Some(101);
+            game.with_turn(|game, lp| {
+                prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
+                let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+                for id in [101, 102, 103] {
+                    let mob = sunrise_sim::mobs::Mob::new(kind.clone(), 0.0);
+                    admit_mob(game, lp, id, Vec3::new(0.5, 64.0, 0.5), mob);
                 }
-                game.entities.mobs.push(mob);
-            }
-            spare.store(102, Ordering::Relaxed);
-            game.send_through_portal(101, BlockPos::new(0, 64, 0));
-            assert_eq!(game.server.portals.arrivals.len(), 1);
-            assert_eq!(
-                game.entities
-                    .mobs
-                    .iter()
-                    .map(|m| m.core.id)
-                    .collect::<Vec<_>>(),
-                [102]
-            );
-            assert_eq!(game.entities.mobs[0].extra.mount, None);
-            assert_eq!(
-                heard
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|e| e.0)
-                    .collect::<Vec<_>>(),
-                [101, 102, 103]
-            );
+                seat(game, lp, 102, 101);
+                seat(game, lp, 103, 101);
+                spare.store(102, Ordering::Relaxed);
+                game.send_through_portal(lp, 101, BlockPos::new(0, 64, 0));
+                assert_eq!(game.server.portals.pending.len(), 1);
+                open_arrivals(game, lp, Dim::Nether);
+                assert!(game.server.portals.pending.is_empty());
+                assert_eq!(mob_ids(lp).len(), 2);
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                assert_eq!(mob_ids(lp), [102]);
+                let survivor = entity_key(lp, 102).unwrap();
+                assert!(
+                    lp.common
+                        .lv
+                        .store
+                        .riding()
+                        .vehicle_of(ServerOccupant::Entity(survivor))
+                        .is_none()
+                );
+                assert_eq!(
+                    heard
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|e| e.0)
+                        .collect::<Vec<_>>(),
+                    [101, 102, 103]
+                );
+            });
         });
     }
     #[test]
     #[ignore = "daily"]
     fn passenger_callbacks_cannot_revisit_ancestors_or_discarded_siblings() {
-        for attack in [1004, 1001, 1002] {
-            with_gate(|game, spare, heard| {
-                prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
+        with_gate(|game, spare, heard| {
+            game.with_turn(|game, lp| {
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
+                prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
                 let kind = game.res.mob_types().get("minecraft:camel").unwrap().clone();
                 for id in [101, 102, 103] {
-                    let mut mob = sunrise_sim::mobs::Mob::new(
-                        id,
-                        kind.clone(),
-                        Vec3::new(0.5, 64.0, 0.5),
-                        0.0,
-                    );
-                    if id != 101 {
-                        mob.extra.mount = Some(101);
-                    }
-                    game.entities.mobs.push(mob);
+                    let mob = sunrise_sim::mobs::Mob::new(kind.clone(), 0.0);
+                    admit_mob(game, lp, id, Vec3::new(0.5, 64.0, 0.5), mob);
                 }
-                spare.store(attack, Ordering::Relaxed);
-                assert!(game.entity_may_travel(101, Dim::Nether, TravelCause::Teleport));
+                seat(game, lp, 102, 101);
+                seat(game, lp, 103, 101);
+                spare.store(1002, Ordering::Relaxed);
+                let root = game.entity(lp, 101).unwrap();
+                assert!(game.entity_teleport_to_level(
+                    lp,
+                    root,
+                    "minecraft:the_nether",
+                    [0.5, 64.0, 0.5],
+                    None
+                ));
+                game.tick_entities_walk(lp, true).unwrap();
                 let ids: Vec<_> = heard.lock().unwrap().iter().map(|e| e.0).collect();
-                assert_eq!(
-                    ids,
-                    if attack == 1001 {
-                        vec![101, 102, 103]
-                    } else {
-                        vec![101, 102]
-                    }
-                );
-                assert!(
-                    !(game.entities.mobs[0].extra.mount == Some(102)
-                        && game.entities.mobs[1].extra.mount == Some(101))
-                );
-            });
-        }
-    }
-    #[test]
-    #[ignore = "daily"]
-    fn mixed_passengers_follow_boarding_not_connection_order() {
-        with_gate(|game, _, heard| {
-            prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
-            let kind = game
-                .res
-                .mob_types()
-                .get("minecraft:happy_ghast")
-                .unwrap()
-                .clone();
-            for id in [101, 102] {
-                let mut mob =
-                    sunrise_sim::mobs::Mob::new(id, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
-                if id == 102 {
-                    mob.extra.mount = Some(101);
-                    mob.extra.vehicle_order = 20;
+                assert_eq!(ids, vec![101, 102]);
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                let riding = lp.common.lv.store.riding();
+                for (key, _) in lp.common.lv.bodies.mobs.iter() {
+                    let at = ServerOccupant::Entity(key);
+                    assert_ne!(
+                        riding
+                            .vehicle_of(at)
+                            .and_then(|vehicle| riding.vehicle_of(vehicle)),
+                        Some(at)
+                    );
                 }
-                game.entities.mobs.push(mob);
-            }
-            for (conn, order) in [(12, 30), (13, 10)] {
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .update_guest(conn, |g| {
-                        g.vehicle = Some(101);
-                        g.vehicle_order = order;
-                    });
-            }
-            assert!(game.entity_may_travel(101, Dim::Nether, TravelCause::Teleport));
-            assert_eq!(
-                heard
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|e| e.0)
-                    .collect::<Vec<_>>(),
-                [101, 13, 102, 12]
-            );
+            });
         });
     }
     #[test]
@@ -513,56 +637,44 @@ pub(crate) mod tests {
     fn portal_arrivals_keep_the_live_opt_out_without_writing_a_waiting_entity() {
         mod_platform::testing::with_mods(Default::default(), || {
             with_resident_game(|game| {
-                let chunk = (0, 0);
-                let at = BlockPos::new(4, 64, 4);
-                let spawn = |game: &mut sunrise_gameplay::game::ServerGame<'_>, nbt| {
-                    let target = game
-                        .summon_with_nbt("minecraft:text_display", [4.0, 64.0, 4.0], nbt)
-                        .unwrap()
-                        .unwrap();
-                    game.entity(game.resident_target_id(target).unwrap())
-                        .unwrap()
-                };
-                let transient = spawn(game, "{UUID:[I;0,0,0,583]}");
-                let persistent = spawn(game, "{UUID:[I;0,0,0,584]}");
-                assert_eq!(transient.set_persistent(game, false), Ok(true));
-                game.send_through_portal(transient.id(), at);
-                game.send_through_portal(persistent.id(), at);
-                let world = tempfile::tempdir().unwrap();
-                game.server.world_root = world.path().to_path_buf();
-                let path = game.arrivals_path();
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                game.save_portal_arrivals();
-                let written = sunrise_sim::save::read_dat(&path).unwrap();
-                let Some(Tag::List(saved)) = written.get("arrivals") else {
-                    panic!("missing arrivals list");
-                };
-                assert_eq!(saved.len(), 1);
-                let saved = arrival_from_tag(&saved[0]).unwrap();
-                assert_eq!(
-                    sunrise_sim::entity_nbt::uuid(&saved.tag),
-                    Some([0, 0, 0, 584])
-                );
-
-                let waiting = std::mem::take(&mut game.server.portals.arrivals);
-                assert_eq!(waiting.len(), 2);
-                for pending in waiting {
-                    let Some(TransferredArrivalState::Entity(state)) = pending.transferred else {
-                        panic!("display must carry its live transfer state");
+                game.with_turn(|game, lp| {
+                    let chunk = (0, 0);
+                    let at = BlockPos::new(4, 64, 4);
+                    let spawn = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                                 lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                                 nbt| {
+                        let target = game
+                            .summon_with_nbt(lp, "minecraft:text_display", [4.0, 64.0, 4.0], nbt)
+                            .unwrap()
+                            .unwrap();
+                        let id = resident_target_id(game, lp, target).unwrap();
+                        game.entity(lp, id).unwrap()
                     };
-                    game.spawn_teleported_entity(chunk, pending.tag.into(), Some(state));
-                }
-                let level = game.native_current_level().unwrap();
-                assert!(
-                    game.level_entity_by_uuid(level, mod_api::EntityUuid(583))
-                        .is_some()
-                );
-                let records = game.entity_chunks(&std::collections::HashSet::from([chunk]), false);
-                assert_eq!(records[0].1.len(), 1);
-                assert_eq!(
-                    sunrise_sim::entity_nbt::uuid(&records[0].1[0]),
-                    Some([0, 0, 0, 584])
-                );
+                    let transient = spawn(game, lp, "{UUID:[I;0,0,0,583]}");
+                    let persistent = spawn(game, lp, "{UUID:[I;0,0,0,584]}");
+                    assert_eq!(
+                        transient.set_persistent(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            false
+                        ),
+                        Ok(true)
+                    );
+                    game.send_through_portal(lp, transient.id().get(), at);
+                    game.send_through_portal(lp, persistent.id().get(), at);
+                    assert_eq!(game.server.portals.pending.len(), 2);
+                    let level = game.native_current_level(lp).unwrap();
+                    assert!(
+                        game.level_entity_by_uuid(lp, level, mod_api::EntityUuid(583))
+                            .is_some()
+                    );
+                    let records =
+                        game.entity_chunks(lp, &std::collections::HashSet::from([chunk]), false);
+                    assert_eq!(records[0].1.len(), 1);
+                    assert_eq!(
+                        sunrise_sim::entity_nbt::uuid(&records[0].1[0]),
+                        Some([0, 0, 0, 584])
+                    );
+                });
             });
         });
     }

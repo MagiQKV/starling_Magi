@@ -1,15 +1,20 @@
 //! The client section index shared by spatial queries and crosshair picking.
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Included};
 use sunrise_core::geometry::{Aabb, Vec3};
+use sunrise_core::mth;
+use sunrise_core::position::SectionPos;
 use sunrise_gameplay_common::game::Dim;
 use sunrise_gameplay_common::game::entity::Entity as _;
 use sunrise_gameplay_common::game::general::general_type_catalog;
-use sunrise_gameplay_common::game::pick_entity_common::{aabb_extents, knot_bounds};
+use sunrise_gameplay_common::game::pick_entity_common::knot_bounds;
 use sunrise_level::fast_hash::FxHashMap;
-use sunrise_sim::join_seq::{
-    JoinSeq, Joined as _,
-    residency::table::{SectionKey, SectionSearch},
-};
+use sunrise_sim::store::column::SlotColumn;
+use sunrise_sim::store::family::Family;
+use sunrise_sim::store::key::EntityKey;
+use sunrise_sim::store::occupant::ClientOccupant;
+
+use crate::game::client_side::replicas::ReplicaColumn;
 
 pub(in crate::game) use sunrise_gameplay_common::game::pick_entity_common::PickKind;
 
@@ -19,7 +24,46 @@ pub(in crate::game) struct PickMember {
     pub id: u32,
 }
 
-fn hanging_center((lo, hi): ([f64; 3], [f64; 3])) -> [f64; 3] {
+/// The pick kind a placed replica column files under; every other column keeps its direct path.
+fn pick_kind_of_column(column: ReplicaColumn) -> Option<PickKind> {
+    match column {
+        ReplicaColumn::Body(family) => match family {
+            Family::Mob => Some(PickKind::Mob),
+            Family::Item => Some(PickKind::Item),
+            Family::Orb => Some(PickKind::Orb),
+            Family::Projectile => Some(PickKind::Projectile),
+            Family::Trident => Some(PickKind::Trident),
+            Family::Rocket => Some(PickKind::Rocket),
+            Family::Tnt => Some(PickKind::Tnt),
+            Family::Falling => Some(PickKind::Falling),
+            Family::Boat => Some(PickKind::Boat),
+            Family::Cart => Some(PickKind::Cart),
+            Family::ArmorStand => Some(PickKind::ArmorStand),
+            Family::ItemFrame => Some(PickKind::ItemFrame),
+            Family::Painting => Some(PickKind::Painting),
+            Family::Cushion => Some(PickKind::Cushion),
+            Family::Knot => Some(PickKind::LocalKnot),
+            Family::Crystal => Some(PickKind::Crystal),
+            Family::Dragon => Some(PickKind::Dragon),
+            Family::General => Some(PickKind::General),
+            Family::EyeOfEnder
+            | Family::Hook
+            | Family::Bolt
+            | Family::Fangs
+            | Family::OminousSpawner
+            | Family::Cloud
+            | Family::Other => None,
+        },
+        ReplicaColumn::LocalPlayer
+        | ReplicaColumn::Display
+        | ReplicaColumn::Interaction
+        | ReplicaColumn::General
+        | ReplicaColumn::BaseOnly => None,
+    }
+}
+
+fn box_center(b: Aabb) -> [f64; 3] {
+    let (lo, hi) = (b.min_position().components(), b.max_position().components());
     [
         (lo[0] + hi[0]) * 0.5,
         (lo[1] + hi[1]) * 0.5,
@@ -32,35 +76,99 @@ fn knot_position(block: [i32; 3]) -> [f64; 3] {
     [p.x, p.y, p.z]
 }
 
+/// Absolute X and the packed section key, ordered like `EntitySectionStorage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SectionKey(i32, i64);
+
+impl SectionKey {
+    fn at([x, y, z]: [f64; 3]) -> Self {
+        let pos = section_at([x, y, z]);
+        Self(pos.x, pos.pack())
+    }
+}
+
+fn section_at([x, y, z]: [f64; 3]) -> SectionPos {
+    SectionPos::new(mth::floor(x) >> 4, mth::floor(y) >> 4, mth::floor(z) >> 4)
+}
+
+/// `EntitySectionStorage.forEachAccessibleNonEmptySection` search bounds.
+#[derive(Clone, Copy)]
+pub(in crate::game) struct SectionSearch {
+    min: SectionPos,
+    max: SectionPos,
+}
+
+impl SectionSearch {
+    pub(in crate::game) fn new(bounds: Aabb) -> Self {
+        let min = bounds.min_position();
+        let max = bounds.max_position();
+        Self {
+            min: section_at([min.x - 2.0, min.y - 4.0, min.z - 2.0]),
+            max: section_at([max.x + 2.0, max.y, max.z + 2.0]),
+        }
+    }
+
+    /// Only occupied keys, in absolute X and then packed Z/Y order.
+    fn sections<'a, T>(
+        self,
+        sections: &'a BTreeMap<SectionKey, T>, // ORDER: EntitySectionStorage.sectionIds
+        after: Option<SectionKey>,
+    ) -> impl Iterator<Item = (&'a SectionKey, &'a T)> + 'a {
+        let lower = after.map_or(Included(SectionKey(self.min.x, i64::MIN)), Excluded);
+        let upper = SectionKey(self.max.x, i64::MAX);
+        sections
+            .range((lower, Included(upper)))
+            .filter(move |(key, _)| {
+                let pos = SectionPos::unpack(key.1);
+                (self.min.y..=self.max.y).contains(&pos.y)
+                    && (self.min.z..=self.max.z).contains(&pos.z)
+            })
+    }
+}
+
+/// Sparse section map matching `EntitySectionStorage`; each section keeps members in filing order.
+#[derive(Default)]
+pub(in crate::game) struct PickSectionStorage {
+    sections: BTreeMap<SectionKey, Vec<PickMember>>, // ORDER: EntitySectionStorage.sectionIds
+    /// Each member's kind and section.
+    by_id: FxHashMap<u32, (PickKind, SectionKey)>, // LOOKUP
+    initialized: bool,
+    fingerprint: PickFingerprint,
+    scratch_removed: Vec<u32>,
+    scratch_added: Vec<(PickMember, [f64; 3])>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PickFingerprint {
     epoch: Option<mod_api::WorldEpoch>,
     dim: Option<Dim>,
     is_remote: bool,
-    mobs: (usize, Option<JoinSeq>),
-    boats: (usize, Option<JoinSeq>),
-    carts: (usize, Option<JoinSeq>),
-    armor_stands: (usize, Option<JoinSeq>),
-    tnts: (usize, Option<JoinSeq>),
-    falling: (usize, Option<JoinSeq>),
-    projectiles: (usize, Option<JoinSeq>),
-    tridents: (usize, Option<JoinSeq>),
-    rockets: (usize, Option<JoinSeq>),
-    general: (usize, Option<JoinSeq>),
-    paintings: (usize, Option<JoinSeq>),
-    item_frames: (usize, Option<JoinSeq>),
-    cushions: (usize, Option<JoinSeq>),
+    mobs: (usize, Option<EntityKey>),
+    boats: (usize, Option<EntityKey>),
+    carts: (usize, Option<EntityKey>),
+    armor_stands: (usize, Option<EntityKey>),
+    tnts: (usize, Option<EntityKey>),
+    falling: (usize, Option<EntityKey>),
+    projectiles: (usize, Option<EntityKey>),
+    tridents: (usize, Option<EntityKey>),
+    rockets: (usize, Option<EntityKey>),
+    general: (usize, Option<EntityKey>),
+    paintings: (usize, Option<EntityKey>),
+    item_frames: (usize, Option<EntityKey>),
+    cushions: (usize, Option<EntityKey>),
     interactions: usize,
-    remote_general: (usize, Option<JoinSeq>),
-    remote_knots: usize,
-    local_knots: (usize, Option<JoinSeq>),
-    crystals: (usize, Option<JoinSeq>),
-    displays: (usize, Option<JoinSeq>),
-    items: (usize, Option<JoinSeq>),
-    pending_items: usize,
-    orbs: (usize, Option<JoinSeq>),
-    player: Option<(u32, JoinSeq)>,
-    dragon: Option<(u32, JoinSeq)>,
+    remote_general: (usize, Option<i32>),
+    local_knots: (usize, Option<EntityKey>),
+    crystals: (usize, Option<EntityKey>),
+    displays: (usize, Option<i32>),
+    items: (usize, Option<EntityKey>),
+    orbs: (usize, Option<EntityKey>),
+    player: Option<u32>,
+    dragon: Option<EntityKey>,
+}
+
+fn column_fingerprint<T>(column: &SlotColumn<T>) -> (usize, Option<EntityKey>) {
+    (column.len(), column.iter().map(|(key, _)| key).last())
 }
 
 impl PickFingerprint {
@@ -69,140 +177,44 @@ impl PickFingerprint {
     }
 
     #[cfg(feature = "client")]
-    fn of(game: &crate::game::ClientGame<'_>) -> Self {
+    fn of(lp: &crate::game::ClientTurn, game: &crate::game::ClientGame<'_>) -> Self {
+        let b = &lp.common.lv.bodies;
         Self {
             epoch: game.native_lifecycle.epoch(),
-            dim: Some(game.dim),
+            dim: Some(lp.common.lv.dim()),
             is_remote: game.client.remote.is_some(),
-            mobs: (
-                game.entities.mobs.len(),
-                game.entities.mobs.last().map(|e| e.join_seq()),
-            ),
-            boats: (
-                game.entities.boats.len(),
-                game.entities.boats.last().map(|e| e.join_seq()),
-            ),
-            carts: (
-                game.entities.carts.len(),
-                game.entities.carts.last().map(|e| e.join_seq()),
-            ),
-            armor_stands: (
-                game.entities.armor_stands.len(),
-                game.entities.armor_stands.last().map(|e| e.join_seq()),
-            ),
-            tnts: (
-                game.entities.tnts.len(),
-                game.entities.tnts.last().map(|e| e.join_seq()),
-            ),
-            falling: (
-                game.entities.falling.len(),
-                game.entities.falling.last().map(|e| e.join_seq()),
-            ),
-            projectiles: (
-                game.entities.projectiles.len(),
-                game.entities.projectiles.last().map(|e| e.join_seq()),
-            ),
-            tridents: (
-                game.entities.tridents.len(),
-                game.entities.tridents.last().map(|e| e.join_seq()),
-            ),
-            rockets: (
-                game.entities.rockets.len(),
-                game.entities.rockets.last().map(|e| e.join_seq()),
-            ),
-            general: (
-                game.entities.general.rows.len(),
-                game.entities.general.rows.last().map(|e| e.join_seq()),
-            ),
-            paintings: (
-                game.entities.paintings.len(),
-                game.entities.paintings.last().map(|e| e.join),
-            ),
-            item_frames: (
-                game.entities.item_frames.len(),
-                game.entities.item_frames.last().map(|e| e.join),
-            ),
-            cushions: (
-                game.entities.cushions.len(),
-                game.entities.cushions.last().map(|e| e.join),
-            ),
+            mobs: column_fingerprint(&b.mobs),
+            boats: column_fingerprint(&b.boats),
+            carts: column_fingerprint(&b.carts),
+            armor_stands: column_fingerprint(&b.armor_stands),
+            tnts: column_fingerprint(&b.tnts),
+            falling: column_fingerprint(&b.falling),
+            projectiles: column_fingerprint(&b.projectiles),
+            tridents: column_fingerprint(&b.tridents),
+            rockets: column_fingerprint(&b.rockets),
+            general: column_fingerprint(&b.general),
+            paintings: column_fingerprint(&b.paintings),
+            item_frames: column_fingerprint(&b.item_frames),
+            cushions: column_fingerprint(&b.cushions),
             interactions: game.client.interactions.len(),
             remote_general: game.client.remote.as_ref().map_or((0, None), |r| {
                 (
                     r.general.rows.len(),
-                    r.general.rows.values().next_back().map(|e| e.join),
+                    r.general.rows.keys().next_back().copied(),
                 )
             }),
-            remote_knots: game.client.remote_knots.len(),
-            local_knots: (
-                game.entities.knots.len(),
-                game.entities.knots.last().map(|e| e.join),
-            ),
-            crystals: (
-                game.entities.crystals.len(),
-                game.entities.crystals.last().map(|e| e.join),
-            ),
+            local_knots: column_fingerprint(&b.knots),
+            crystals: column_fingerprint(&b.crystals),
             displays: (
-                game.client.text_displays.0.len(),
-                game.client.text_displays.0.last().map(|(_, d)| d.join),
+                game.client.display_render.0.len(),
+                game.displays().last().map(|d| d.wire),
             ),
-            items: (
-                game.entities.dropped.len(),
-                game.entities.dropped.last().map(|e| e.join_seq()),
-            ),
-            pending_items: game
-                .client
-                .remote
-                .as_ref()
-                .map_or(0, |r| r.pending_items.len()),
-            orbs: (
-                game.entities.orbs.len(),
-                game.entities.orbs.last().map(|e| e.join_seq()),
-            ),
-            player: game.client_section_player().map(|p| {
-                (
-                    p.entity_id as u32,
-                    game.resident_entities.local_player.join(),
-                )
-            }),
-            dragon: game.entities.dragon.as_ref().map(|d| (d.id, d.join)),
+            items: column_fingerprint(&b.items),
+            orbs: column_fingerprint(&b.orbs),
+            player: game.client_section_player(lp).map(|p| p.entity_id as u32),
+            dragon: b.dragons.iter().next().map(|(key, _)| key),
         }
     }
-}
-
-/// Where a crossing falls in the client's tick: vanilla's `ClientLevel.tickEntities` moves each
-/// entity at its own turn, in the order the level admitted them, so two entities entering one
-/// section in the same tick arrive in that order whichever Sunrise loop moved them first.
-/// Outside the entity ticks (packets, spawns) arrivals keep the order they happen in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct Arrival {
-    tick: u64,
-    /// 1 inside the entity ticks, 2 after them (packets and spawns until the next tick).
-    phase: u8,
-    /// The admission order inside the entity ticks, otherwise the running count.
-    order: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Slot {
-    member: PickMember,
-    arrival: Arrival,
-}
-
-/// Sparse section map matching `EntitySectionStorage`: keys are packed `SectionPos` values and
-/// each section keeps its entities in the order they arrived, across spawns and crossings.
-#[derive(Default)]
-pub(in crate::game) struct PickSectionStorage {
-    sections: BTreeMap<SectionKey, Vec<Slot>>,
-    /// Each member's kind, section and admission order.
-    by_id: FxHashMap<u32, (PickKind, SectionKey, u64)>,
-    initialized: bool,
-    fingerprint: PickFingerprint,
-    scratch_removed: Vec<u32>,
-    scratch_added: Vec<((u64, u32), PickMember, [f64; 3])>,
-    tick: u64,
-    in_entity_ticks: bool,
-    arrivals: u64,
 }
 
 impl PickSectionStorage {
@@ -212,50 +224,14 @@ impl PickSectionStorage {
         self.initialized = false;
     }
 
-    /// `ClientLevel.tickEntities` starts: crossings from here take the movers' admission order.
-    pub(in crate::game::client_side) fn begin_entity_ticks(&mut self) {
-        self.tick += 1;
-        self.in_entity_ticks = true;
-    }
-
-    /// The entity ticks are over: later arrivals follow every crossing of this tick.
-    pub(in crate::game::client_side) fn end_entity_ticks(&mut self) {
-        self.in_entity_ticks = false;
-    }
-
-    fn arrival(&mut self, seq: u64) -> Arrival {
-        if self.in_entity_ticks {
-            Arrival {
-                tick: self.tick,
-                phase: 1,
-                order: seq,
-            }
-        } else {
-            self.arrivals += 1;
-            Arrival {
-                tick: self.tick,
-                phase: 2,
-                order: self.arrivals,
-            }
-        }
-    }
-
-    fn insert(&mut self, key: SectionKey, member: PickMember, seq: u64) {
-        let arrival = self.arrival(seq);
-        let bucket = self.sections.entry(key).or_default();
-        // Almost always the end: only a same-tick crossing of an earlier-admitted entity
-        // steps back over the later-admitted ones that crossed before it here.
-        let at = bucket
-            .iter()
-            .rposition(|slot| slot.arrival <= arrival)
-            .map_or(0, |i| i + 1);
-        bucket.insert(at, Slot { member, arrival });
-        self.by_id.insert(member.id, (member.kind, key, seq));
+    fn insert(&mut self, key: SectionKey, member: PickMember) {
+        self.sections.entry(key).or_default().push(member);
+        self.by_id.insert(member.id, (member.kind, key));
     }
 
     fn take_out(&mut self, member: PickMember, key: SectionKey) {
         if let Some(bucket) = self.sections.get_mut(&key) {
-            if let Some(pos) = bucket.iter().position(|slot| slot.member == member) {
+            if let Some(pos) = bucket.iter().position(|m| *m == member) {
                 bucket.remove(pos);
             }
             if bucket.is_empty() {
@@ -264,18 +240,13 @@ impl PickSectionStorage {
         }
     }
 
-    pub(in crate::game::client_side) fn place(
-        &mut self,
-        member: PickMember,
-        at: [f64; 3],
-        seq: u64,
-    ) {
+    pub(in crate::game::client_side) fn place(&mut self, member: PickMember, at: [f64; 3]) {
         self.remove(member.id);
-        self.insert(SectionKey::at(at), member, seq);
+        self.insert(SectionKey::at(at), member);
     }
 
     pub(in crate::game::client_side) fn move_id(&mut self, id: u32, to: [f64; 3]) {
-        let Some(&(kind, old_key, seq)) = self.by_id.get(&id) else {
+        let Some(&(kind, old_key)) = self.by_id.get(&id) else {
             return;
         };
         let new_key = SectionKey::at(to);
@@ -284,23 +255,27 @@ impl PickSectionStorage {
         }
         let member = PickMember { kind, id };
         self.take_out(member, old_key);
-        self.insert(new_key, member, seq);
+        self.insert(new_key, member);
     }
 
     pub(in crate::game::client_side) fn remove(&mut self, id: u32) {
-        let Some((kind, old_key, _)) = self.by_id.remove(&id) else {
+        let Some((kind, old_key)) = self.by_id.remove(&id) else {
             return;
         };
         self.take_out(PickMember { kind, id }, old_key);
     }
 
     pub(in crate::game::client_side) fn kind_of(&self, id: u32) -> Option<PickKind> {
-        self.by_id.get(&id).map(|&(kind, _, _)| kind)
+        self.by_id.get(&id).map(|&(kind, _)| kind)
     }
 
     #[cfg(feature = "client")]
-    fn note_fingerprint(&mut self, game: &crate::game::ClientGame<'_>) {
-        let fp = PickFingerprint::of(game);
+    fn note_fingerprint(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+        game: &crate::game::ClientGame<'_>,
+    ) {
+        let fp = PickFingerprint::of(lp, game);
         if !self.fingerprint.same_level(fp) {
             self.clear();
         }
@@ -309,21 +284,18 @@ impl PickSectionStorage {
 
     /// Reconciles only when the world context or container counts changed outside incremental hooks.
     #[cfg(feature = "client")]
-    fn sync_with(&mut self, game: &crate::game::ClientGame<'_>) {
-        let fp = PickFingerprint::of(game);
+    fn sync_with(&mut self, lp: &crate::game::ClientTurn, game: &crate::game::ClientGame<'_>) {
+        let fp = PickFingerprint::of(lp, game);
         if self.initialized && self.fingerprint == fp {
             return;
         }
-        // TransientEntitySectionManager.Callback.onMove already moved entities into
-        // section-entry order, even if the client has not queried the level yet.
         if !self.fingerprint.same_level(fp) {
             self.clear();
         } else {
             self.scratch_removed.clear();
-            for (&id, &(kind, _, _)) in &self.by_id {
-                if game.pick_member_position_of_kind(kind, id).is_none()
-                    && !game.side_entity_is_taken(id)
-                {
+            // ORDER-FREE: removals are order-preserving, final state is the same
+            for (&id, &(kind, _)) in &self.by_id {
+                if game.pick_member_position_of_kind(lp, kind, id).is_none() {
                     self.scratch_removed.push(id);
                 }
             }
@@ -336,19 +308,16 @@ impl PickSectionStorage {
         self.scratch_added.clear();
         let by_id = &self.by_id;
         let added = &mut self.scratch_added;
-        let mut consider = |seq: u64, kind: PickKind, id: u32, pos: [f64; 3]| {
+        let mut consider = |kind: PickKind, id: u32, pos: [f64; 3]| {
             if !by_id.contains_key(&id) {
-                added.push(((seq, id), PickMember { kind, id }, pos));
+                added.push((PickMember { kind, id }, pos));
             }
         };
-        visit_section_members(game, &mut consider);
+        visit_section_members(lp, game, &mut consider);
 
-        if self.scratch_added.len() > 1 {
-            self.scratch_added.sort_by_key(|(key, _, _)| *key);
-        }
         for i in 0..self.scratch_added.len() {
-            let ((seq, _), member, pos) = self.scratch_added[i];
-            self.place(member, pos, seq);
+            let (member, pos) = self.scratch_added[i];
+            self.place(member, pos);
         }
         self.scratch_added.clear();
         self.fingerprint = fp;
@@ -367,9 +336,10 @@ impl PickSectionStorage {
             return;
         }
         let search = SectionSearch::new(search);
-        for (_, slots) in search.sections(&self.sections, None) {
-            for slot in slots {
-                visit(slot.member);
+        for (_, members) in search.sections(&self.sections, None) {
+            // ORDER-FREE: sorted keys
+            for &member in members {
+                visit(member);
             }
         }
     }
@@ -380,133 +350,101 @@ impl PickSectionStorage {
         after: &mut Option<(SectionKey, usize)>,
     ) -> Option<PickMember> {
         if let Some((key, offset)) = *after
-            && let Some(slot) = self
+            && let Some(&member) = self
                 .sections
                 .get(&key)
-                .and_then(|slots| slots.get(offset + 1))
+                .and_then(|members| members.get(offset + 1))
         {
             *after = Some((key, offset + 1));
-            return Some(slot.member);
+            return Some(member);
         }
-        let (&key, slots) = search
+        let (&key, members) = search
             .sections(&self.sections, after.map(|(key, _)| key))
             .next()?;
         *after = Some((key, 0));
-        slots.first().map(|slot| slot.member)
+        members.first().copied()
     }
 }
 
-/// Every entity the section index files, with its admission order, kind, id and position, family
-/// by family.
+/// Every entity the section index files, family by family, with its id and position.
 #[cfg(feature = "client")]
 pub(in crate::game) fn visit_section_members(
+    lp: &crate::game::ClientTurn,
     game: &crate::game::ClientGame<'_>,
-    consider: &mut impl FnMut(u64, PickKind, u32, [f64; 3]),
+    consider: &mut impl FnMut(PickKind, u32, [f64; 3]),
 ) {
-    for e in game.entities.mobs.iter().filter(|e| {
-        game.is_logical_server()
-            || game
-                .entities
-                .dragon
-                .as_ref()
-                .is_none_or(|d| d.id != e.core.id)
-    }) {
-        let p = e.position();
-        consider(e.join_seq().get(), PickKind::Mob, e.id(), [p.x, p.y, p.z]);
+    let b = &lp.common.lv.bodies;
+    for (key, _) in b
+        .mobs
+        .iter()
+        .filter(|(key, _)| game.is_logical_server() || !b.dragons.contains(*key))
+    {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::Mob, id, pos);
+        }
     }
-    for e in game.entities.boats.iter() {
-        let p = e.position();
-        consider(e.join_seq().get(), PickKind::Boat, e.id(), [p.x, p.y, p.z]);
+    for (key, _) in b.boats.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::Boat, id, pos);
+        }
     }
-    for e in game.entities.carts.iter() {
-        let p = e.position();
-        consider(e.join_seq().get(), PickKind::Cart, e.id(), [p.x, p.y, p.z]);
+    for (key, _) in b.carts.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::Cart, id, pos);
+        }
     }
-    for e in game.entities.armor_stands.iter() {
-        let p = e.position();
-        consider(
-            e.join_seq().get(),
-            PickKind::ArmorStand,
-            e.id(),
-            [p.x, p.y, p.z],
-        );
+    for (key, _) in b.armor_stands.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::ArmorStand, id, pos);
+        }
     }
-    for e in game.entities.tnts.iter() {
-        let p = e.position();
-        consider(e.join_seq().get(), PickKind::Tnt, e.id(), [p.x, p.y, p.z]);
+    for (key, _) in b.tnts.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::Tnt, id, pos);
+        }
     }
-    for e in game.entities.falling.iter() {
-        let p = e.position();
-        consider(
-            e.join_seq().get(),
-            PickKind::Falling,
-            e.id(),
-            [p.x, p.y, p.z],
-        );
+    for (key, _) in b.falling.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::Falling, id, pos);
+        }
     }
-    for e in game.entities.projectiles.iter() {
-        let p = e.position();
-        consider(
-            e.join_seq().get(),
-            PickKind::Projectile,
-            e.id(),
-            [p.x, p.y, p.z],
-        );
+    for (key, _) in b.projectiles.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::Projectile, id, pos);
+        }
     }
-    for e in game.entities.tridents.iter() {
-        let p = e.position();
-        consider(
-            e.join_seq().get(),
-            PickKind::Trident,
-            e.id(),
-            [p.x, p.y, p.z],
-        );
+    for (key, _) in b.tridents.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::Trident, id, pos);
+        }
     }
-    for e in game.entities.rockets.iter() {
-        let p = e.position();
-        consider(
-            e.join_seq().get(),
-            PickKind::Rocket,
-            e.id(),
-            [p.x, p.y, p.z],
-        );
+    for (key, _) in b.rockets.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::Rocket, id, pos);
+        }
     }
-    for e in game.entities.general.rows.iter() {
-        let p = e.position();
-        consider(
-            e.join_seq().get(),
-            PickKind::General,
-            e.id(),
-            [p.x, p.y, p.z],
-        );
+    for (key, _) in b.general.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::General, id, pos);
+        }
     }
-    for p in game.entities.paintings.iter() {
-        consider(
-            p.join.get(),
-            PickKind::Painting,
-            p.id,
-            hanging_center(p.bounds()),
-        );
+    for (key, _) in b.paintings.iter() {
+        if let (Some(id), Some(bounds)) = (game.pick_wire(key), game.pick_bounds(key)) {
+            consider(PickKind::Painting, id, box_center(bounds));
+        }
     }
-    for f in game.entities.item_frames.iter() {
-        consider(
-            f.join.get(),
-            PickKind::ItemFrame,
-            f.id,
-            hanging_center(f.bounds()),
-        );
+    for (key, _) in b.item_frames.iter() {
+        if let (Some(id), Some(bounds)) = (game.pick_wire(key), game.pick_bounds(key)) {
+            consider(PickKind::ItemFrame, id, box_center(bounds));
+        }
     }
-    for c in game.entities.cushions.iter() {
-        consider(
-            c.join.get(),
-            PickKind::Cushion,
-            c.id,
-            [c.position.x, c.position.y, c.position.z],
-        );
+    for (key, _) in b.cushions.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::Cushion, id, pos);
+        }
     }
     for (&id, i) in &game.client.interactions {
         consider(
-            i.join.get(),
             PickKind::Interaction,
             id as u32,
             [i.position.x, i.position.y, i.position.z],
@@ -514,82 +452,49 @@ pub(in crate::game) fn visit_section_members(
     }
     if let Some(remote) = &game.client.remote {
         for (&id, row) in &remote.general.rows {
-            consider(
-                row.join.get(),
-                PickKind::RemoteGeneral,
-                id as u32,
-                row.position,
-            );
+            consider(PickKind::RemoteGeneral, id as u32, row.position);
         }
     }
-    for (&id, &block) in &game.client.remote_knots {
-        consider(u64::MAX, PickKind::RemoteKnot, id, knot_position(block));
+    for (key, knot) in b.knots.iter() {
+        if let Some(id) = game.pick_wire(key) {
+            consider(PickKind::LocalKnot, id, knot_position(knot.fence));
+        }
     }
-    for k in game.entities.knots.iter() {
-        consider(
-            k.join.get(),
-            PickKind::LocalKnot,
-            k.id,
-            knot_position(k.fence),
-        );
-    }
-    for c in game.entities.crystals.iter().filter(|c| c.id != 0) {
-        consider(
-            c.join.get(),
-            PickKind::Crystal,
-            c.id,
-            [c.position.x, c.position.y, c.position.z],
-        );
+    for (key, _) in b.crystals.iter() {
+        if let Some((id, pos)) = game.pick_at(key) {
+            consider(PickKind::Crystal, id, pos);
+        }
     }
 
-    if let Some(remote) = &game.client.remote {
-        for (&id, d) in &game.client.text_displays.0 {
+    if game.client.remote.is_some() {
+        for d in game.displays() {
             consider(
-                d.join.get(),
                 PickKind::RemoteDisplay,
-                id as u32,
+                d.wire as u32,
                 d.position().to_array(),
             );
         }
-        for e in game.entities.dropped.iter() {
-            consider(
-                e.join_seq().get(),
-                PickKind::Item,
-                e.id(),
-                e.position().components(),
-            );
+        for (key, _) in b.items.iter() {
+            if let Some((id, pos)) = game.pick_at(key) {
+                consider(PickKind::Item, id, pos);
+            }
         }
-        for (&id, pending) in &remote.pending_items {
-            consider(
-                pending.join.get(),
-                PickKind::Item,
-                id as u32,
-                pending.position,
-            );
+        for (key, _) in b.orbs.iter() {
+            if let Some((id, pos)) = game.pick_at(key) {
+                consider(PickKind::Orb, id, pos);
+            }
         }
-        for e in game.entities.orbs.iter() {
+        if let Some(p) = game.client_section_player(lp) {
             consider(
-                e.join_seq().get(),
-                PickKind::Orb,
-                e.id(),
-                e.position().components(),
-            );
-        }
-        if let Some(p) = game.client_section_player() {
-            consider(
-                game.resident_entities.local_player.join().get(),
                 PickKind::LocalPlayer,
                 p.entity_id as u32,
                 p.position.components(),
             );
         }
-        if let Some(d) = game.entities.dragon.as_ref().filter(|d| d.id != 0) {
-            consider(
-                d.join.get(),
-                PickKind::Dragon,
-                d.id,
-                d.position.components(),
-            );
+        if let Some((key, _)) = b.dragons.iter().next()
+            && let Some((id, pos)) = game.pick_at(key)
+        {
+            consider(PickKind::Dragon, id, pos);
         }
     }
 }
@@ -599,13 +504,14 @@ impl crate::game::ClientGame<'_> {
     /// Take one candidate per borrow so match checks and nested native reads can use the host.
     pub(in crate::game) fn client_section_candidates(
         &self,
+        lp: &crate::game::ClientTurn,
         search: SectionSearch,
     ) -> impl Iterator<Item = PickMember> + '_ {
         self.client
             .client_pick
             .sections
             .borrow_mut()
-            .sync_with(self);
+            .sync_with(lp, self);
         let mut after = None;
         std::iter::from_fn(move || {
             self.client
@@ -616,21 +522,60 @@ impl crate::game::ClientGame<'_> {
         })
     }
 
-    fn client_section_player(&self) -> Option<&sunrise_sim::motion::PlayerMotion> {
+    fn client_section_player<'a>(
+        &self,
+        lp: &'a crate::game::ClientTurn,
+    ) -> Option<&'a sunrise_sim::motion::PlayerMotion> {
         let remote = self.client.remote.as_ref()?;
-        self.common
+        lp.common
+            .pl
             .player
             .as_ref()
             .filter(|p| p.entity_id == remote.entity_id)
     }
 
+    fn pick_wire(&self, key: EntityKey) -> Option<u32> {
+        self.client.replicas.wire_of_key(key).map(|wire| wire.get())
+    }
+
+    fn pick_base_vec(&self, key: EntityKey) -> Option<Vec3> {
+        self.client
+            .replica_store
+            .view()
+            .base(key)
+            .map(|base| base.position())
+    }
+
+    fn pick_base_pos(&self, key: EntityKey) -> Option<[f64; 3]> {
+        self.pick_base_vec(key).map(|pos| pos.components())
+    }
+
+    fn pick_at(&self, key: EntityKey) -> Option<(u32, [f64; 3])> {
+        Some((self.pick_wire(key)?, self.pick_base_pos(key)?))
+    }
+
+    fn pick_bounds(&self, key: EntityKey) -> Option<Aabb> {
+        self.client.replica_store.view().bounds(key)
+    }
+
+    /// The replica behind wire id `id`, when its placed column files as `kind`.
+    fn pick_family_key(&self, kind: PickKind, id: u32) -> Option<EntityKey> {
+        let key = self.client.replicas.key_by_wire_i32(id as i32)?;
+        let filed = self.pick_kind_of_key(key)?;
+        (filed == kind || (filed == PickKind::LocalKnot && kind == PickKind::RemoteKnot))
+            .then_some(key)
+    }
+
+    fn pick_kind_of_key(&self, key: EntityKey) -> Option<PickKind> {
+        pick_kind_of_column(self.client.replicas.column_of(key)?)
+    }
+
     /// Files or replaces entity `id` at its current section in entry order.
-    pub fn pick_section_sync_id(&mut self, id: u32) {
-        if let Some((kind, pos)) = self.locate_pick_member(id) {
-            let seq = self.pick_member_seq(kind, id);
+    pub fn pick_section_sync_id(&mut self, lp: &mut crate::game::ClientTurn, id: u32) {
+        if let Some((kind, pos)) = self.locate_pick_member(lp, id) {
             let mut storage = self.client.client_pick.sections.borrow_mut();
-            storage.note_fingerprint(self);
-            storage.place(PickMember { kind, id }, pos, seq);
+            storage.note_fingerprint(lp, self);
+            storage.place(PickMember { kind, id }, pos);
         }
     }
 
@@ -644,11 +589,15 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Updates entity `id`'s section from its live position without scanning unrelated families.
-    pub(in crate::game) fn pick_section_sync_moved_id(&mut self, id: u32) {
+    pub(in crate::game) fn pick_section_sync_moved_id(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: u32,
+    ) {
         let kind = self.client.client_pick.sections.borrow().kind_of(id);
         let pos = match kind {
-            Some(kind) => self.pick_member_position_of_kind(kind, id),
-            None => self.locate_pick_member(id).map(|(_, pos)| pos),
+            Some(kind) => self.pick_member_position_of_kind(lp, kind, id),
+            None => self.locate_pick_member(lp, id).map(|(_, pos)| pos),
         };
         if let Some(pos) = pos {
             self.client
@@ -660,9 +609,13 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Removes entity `id` from section storage immediately on discard/removal.
-    pub(in crate::game) fn pick_section_remove(&mut self, id: u32) {
+    pub(in crate::game) fn pick_section_remove(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        id: u32,
+    ) {
         let mut storage = self.client.client_pick.sections.borrow_mut();
-        storage.note_fingerprint(self);
+        storage.note_fingerprint(lp, self);
         storage.remove(id);
     }
 
@@ -672,21 +625,27 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Updates sections for seated passengers after `position_riders` moves them.
-    pub(in crate::game::client_side) fn sync_seated_pick_sections(&mut self) {
+    pub(in crate::game::client_side) fn sync_seated_pick_sections(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let mut storage = self.client.client_pick.sections.borrow_mut();
         if !storage.initialized && storage.by_id.is_empty() {
             return;
         }
-        for m in self.common.entities.mobs.iter() {
-            if m.extra.mount.is_some() {
-                let p = m.position();
-                storage.move_id(m.id(), [p.x, p.y, p.z]);
+        let riding = self.client.replica_store.view().riding();
+        for (key, _) in lp.common.lv.bodies.mobs.iter() {
+            if riding.is_passenger(ClientOccupant(key))
+                && let Some((id, pos)) = self.pick_at(key)
+            {
+                storage.move_id(id, pos);
             }
         }
-        for a in self.common.entities.armor_stands.iter() {
-            if a.vehicle.is_some() {
-                let p = a.position();
-                storage.move_id(a.id(), [p.x, p.y, p.z]);
+        for (key, _) in lp.common.lv.bodies.armor_stands.iter() {
+            if riding.vehicle_of(ClientOccupant(key)).is_some()
+                && let Some((id, pos)) = self.pick_at(key)
+            {
+                storage.move_id(id, pos);
             }
         }
         for (&id, i) in &self.client.interactions {
@@ -696,96 +655,46 @@ impl crate::game::ClientGame<'_> {
         }
         if let Some(remote) = &self.client.remote {
             for (&id, row) in &remote.general.rows {
-                if remote.passenger_vehicle(id as u32).is_some() {
+                if self.client.replicas.key_by_wire_i32(id).is_some_and(|key| {
+                    self.client
+                        .replica_store
+                        .view()
+                        .riding()
+                        .vehicle_of(ClientOccupant(key))
+                        .is_some()
+                }) {
                     storage.move_id(id as u32, row.position);
                 }
             }
         }
     }
 
-    fn locate_pick_member(&self, id: u32) -> Option<(PickKind, [f64; 3])> {
-        if let Some(remote) = &self.client.remote {
-            let kind = match remote.tracked(id as i32).map(|(kind, _)| kind) {
-                _ if remote.entity_id as u32 == id => Some(PickKind::LocalPlayer),
-                Some("minecraft:ender_dragon") => Some(PickKind::Dragon),
-                Some("minecraft:item") => Some(PickKind::Item),
-                Some("minecraft:experience_orb") => Some(PickKind::Orb),
-                Some(kind) if crate::game::text_displays::Shows::from_kind(kind).is_some() => {
-                    Some(PickKind::RemoteDisplay)
-                }
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                return Some((kind, self.pick_member_position_of_kind(kind, id)?));
-            }
-        }
-        if let Some(i) = self
-            .common
-            .mob_index
-            .find_ref(&self.common.entities.mobs, id)
+    fn locate_pick_member(
+        &self,
+        lp: &crate::game::ClientTurn,
+        id: u32,
+    ) -> Option<(PickKind, [f64; 3])> {
+        if let Some(remote) = &self.client.remote
+            && remote.entity_id as u32 == id
         {
-            let p = self.common.entities.mobs[i].core.position;
-            return Some((PickKind::Mob, [p.x, p.y, p.z]));
-        }
-        if let Some(b) = self.common.entities.boats.iter().find(|e| e.id() == id) {
-            let p = b.position();
-            return Some((PickKind::Boat, [p.x, p.y, p.z]));
-        }
-        if let Some(c) = self.common.entities.carts.iter().find(|e| e.id() == id) {
-            let p = c.position();
-            return Some((PickKind::Cart, [p.x, p.y, p.z]));
-        }
-        if let Some(a) = self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .find(|e| e.id() == id)
-        {
-            let p = a.position();
-            return Some((PickKind::ArmorStand, [p.x, p.y, p.z]));
-        }
-        if let Some(t) = self.common.entities.tnts.iter().find(|e| e.id() == id) {
-            let p = t.position();
-            return Some((PickKind::Tnt, [p.x, p.y, p.z]));
-        }
-        if let Some(f) = self.common.entities.falling.iter().find(|e| e.id() == id) {
-            let p = f.position();
-            return Some((PickKind::Falling, [p.x, p.y, p.z]));
-        }
-        if let Some(p) = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .find(|e| e.id() == id)
-        {
-            let pos = p.position();
-            return Some((PickKind::Projectile, [pos.x, pos.y, pos.z]));
-        }
-        if let Some(t) = self.common.entities.tridents.iter().find(|e| e.id() == id) {
-            let p = t.position();
-            return Some((PickKind::Trident, [p.x, p.y, p.z]));
-        }
-        if let Some(r) = self.common.entities.rockets.iter().find(|e| e.id() == id) {
-            let p = r.position();
-            return Some((PickKind::Rocket, [p.x, p.y, p.z]));
-        }
-        if let Some(g) = self.common.entities.general.row(id) {
-            let p = g.position();
-            return Some((PickKind::General, [p.x, p.y, p.z]));
-        }
-        if let Some(p) = self.common.entities.paintings.iter().find(|e| e.id == id) {
-            return Some((PickKind::Painting, hanging_center(p.bounds())));
-        }
-        if let Some(f) = self.common.entities.item_frames.iter().find(|e| e.id == id) {
-            return Some((PickKind::ItemFrame, hanging_center(f.bounds())));
-        }
-        if let Some(c) = self.common.entities.cushions.iter().find(|e| e.id == id) {
             return Some((
-                PickKind::Cushion,
-                [c.position.x, c.position.y, c.position.z],
+                PickKind::LocalPlayer,
+                self.pick_member_position_of_kind(lp, PickKind::LocalPlayer, id)?,
             ));
+        }
+        if self.has_display(id as i32) {
+            return Some((
+                PickKind::RemoteDisplay,
+                self.pick_member_position_of_kind(lp, PickKind::RemoteDisplay, id)?,
+            ));
+        }
+        if let Some(kind) = self
+            .client
+            .replicas
+            .key_by_wire_i32(id as i32)
+            .and_then(|key| self.pick_kind_of_key(key))
+        {
+            return Some((kind, self.pick_member_position_of_kind(lp, kind, id)?));
         }
         if let Some(i) = self.client.interactions.get(&(id as i32)) {
             return Some((
@@ -801,313 +710,48 @@ impl crate::game::ClientGame<'_> {
         {
             return Some((PickKind::RemoteGeneral, row.position));
         }
-        if let Some(&block) = self.client.remote_knots.get(&id) {
-            return Some((PickKind::RemoteKnot, knot_position(block)));
-        }
-        if let Some(k) = self.common.entities.knots.iter().find(|k| k.id == id) {
-            return Some((PickKind::LocalKnot, knot_position(k.fence)));
-        }
-        if let Some(c) = self.common.entities.crystals.iter().find(|c| c.id == id) {
-            return Some((
-                PickKind::Crystal,
-                [c.position.x, c.position.y, c.position.z],
-            ));
-        }
         None
     }
 
-    /// The member's admission order, its turn in `ClientLevel.tickEntities` (as `sync_with`
-    /// reads it); members without one come last.
-    fn pick_member_seq(&self, kind: PickKind, id: u32) -> u64 {
-        let id32 = id as i32;
+    fn pick_member_position_of_kind(
+        &self,
+        lp: &crate::game::ClientTurn,
+        kind: PickKind,
+        id: u32,
+    ) -> Option<[f64; 3]> {
         match kind {
-            PickKind::RemoteDisplay => self.client.text_displays.0.get(&id32).map(|d| d.join),
+            PickKind::RemoteDisplay => self.display(id as i32).map(|d| d.position().to_array()),
             PickKind::Item => self
-                .common
-                .entities
-                .dropped
-                .iter()
-                .find(|e| e.core.id == id)
-                .map(|e| e.join_seq())
-                .or_else(|| {
-                    self.client
-                        .remote
-                        .as_ref()?
-                        .pending_items
-                        .get(&id32)
-                        .map(|p| p.join)
-                }),
-            PickKind::Orb => self
-                .common
-                .entities
-                .orbs
-                .iter()
-                .find(|e| e.core.id == id)
-                .map(|e| e.join_seq()),
-            PickKind::LocalPlayer => Some(self.common.resident_entities.local_player.join()),
-            PickKind::Dragon => self.common.entities.dragon.as_ref().map(|d| d.join),
-            PickKind::Mob => self
-                .common
-                .mob_index
-                .find_ref(&self.common.entities.mobs, id)
-                .map(|i| self.common.entities.mobs[i].join_seq()),
-            PickKind::Boat => self
-                .common
-                .entities
-                .boats
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| e.join_seq()),
-            PickKind::Cart => self
-                .common
-                .entities
-                .carts
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| e.join_seq()),
-            PickKind::ArmorStand => self
-                .common
-                .entities
-                .armor_stands
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| e.join_seq()),
-            PickKind::Tnt => self
-                .common
-                .entities
-                .tnts
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| e.join_seq()),
-            PickKind::Falling => self
-                .common
-                .entities
-                .falling
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| e.join_seq()),
-            PickKind::Projectile => self
-                .common
-                .entities
-                .projectiles
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| e.join_seq()),
-            PickKind::Trident => self
-                .common
-                .entities
-                .tridents
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| e.join_seq()),
-            PickKind::Rocket => self
-                .common
-                .entities
-                .rockets
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| e.join_seq()),
-            PickKind::General => self.common.entities.general.row(id).map(|e| e.join_seq()),
-            PickKind::Painting => self
-                .common
-                .entities
-                .paintings
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| e.join),
-            PickKind::ItemFrame => self
-                .common
-                .entities
-                .item_frames
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| e.join),
-            PickKind::Cushion => self
-                .common
-                .entities
-                .cushions
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| e.join),
-            PickKind::Interaction => self.client.interactions.get(&id32).map(|e| e.join),
-            PickKind::RemoteGeneral => self
-                .client
-                .remote
-                .as_ref()
-                .and_then(|r| r.general.rows.get(&id32).map(|e| e.join)),
-            PickKind::RemoteKnot => None,
-            PickKind::LocalKnot => self
-                .common
-                .entities
-                .knots
-                .iter()
-                .find(|k| k.id == id)
-                .map(|k| k.join),
-            PickKind::Crystal => self
-                .common
-                .entities
-                .crystals
-                .iter()
-                .find(|c| c.id == id)
-                .map(|c| c.join),
-        }
-        .map_or(u64::MAX, |seq| seq.get())
-    }
-
-    fn pick_member_position_of_kind(&self, kind: PickKind, id: u32) -> Option<[f64; 3]> {
-        match kind {
-            PickKind::RemoteDisplay => self
-                .client
-                .text_displays
-                .0
-                .get(&(id as i32))
-                .map(|d| d.position().to_array()),
-            PickKind::Item => self
-                .common
-                .entities
-                .dropped
-                .iter()
-                .find(|e| e.core.id == id)
-                .map(|e| e.core.position.components())
-                .or_else(|| {
-                    self.client
-                        .remote
-                        .as_ref()?
-                        .pending_items
-                        .get(&(id as i32))
-                        .map(|item| item.position)
-                }),
-            PickKind::Orb => self
-                .common
-                .entities
-                .orbs
-                .iter()
-                .find(|e| e.core.id == id)
-                .map(|e| e.core.position.components()),
+                .pick_family_key(kind, id)
+                .and_then(|key| self.pick_base_pos(key)),
             PickKind::LocalPlayer => self
-                .client_section_player()
+                .client_section_player(lp)
                 .filter(|p| p.entity_id as u32 == id)
                 .map(|p| p.position.components()),
-            PickKind::Dragon => self
-                .common
-                .entities
-                .dragon
-                .as_ref()
-                .filter(|d| d.id == id)
-                .map(|d| d.position.components()),
-            PickKind::Mob => self
-                .common
-                .mob_index
-                .find_ref(&self.common.entities.mobs, id)
-                .map(|i| {
-                    let p = self.common.entities.mobs[i].core.position;
-                    [p.x, p.y, p.z]
-                }),
-            PickKind::Boat => self
-                .common
-                .entities
-                .boats
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| {
-                    let p = e.position();
-                    [p.x, p.y, p.z]
-                }),
-            PickKind::Cart => self
-                .common
-                .entities
-                .carts
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| {
-                    let p = e.position();
-                    [p.x, p.y, p.z]
-                }),
-            PickKind::ArmorStand => self
-                .common
-                .entities
-                .armor_stands
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| {
-                    let p = e.position();
-                    [p.x, p.y, p.z]
-                }),
-            PickKind::Tnt => self
-                .common
-                .entities
-                .tnts
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| {
-                    let p = e.position();
-                    [p.x, p.y, p.z]
-                }),
-            PickKind::Falling => self
-                .common
-                .entities
-                .falling
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| {
-                    let p = e.position();
-                    [p.x, p.y, p.z]
-                }),
-            PickKind::Projectile => self
-                .common
-                .entities
-                .projectiles
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| {
-                    let p = e.position();
-                    [p.x, p.y, p.z]
-                }),
-            PickKind::Trident => self
-                .common
-                .entities
-                .tridents
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| {
-                    let p = e.position();
-                    [p.x, p.y, p.z]
-                }),
-            PickKind::Rocket => self
-                .common
-                .entities
-                .rockets
-                .iter()
-                .find(|e| e.id() == id)
-                .map(|e| {
-                    let p = e.position();
-                    [p.x, p.y, p.z]
-                }),
-            PickKind::General => self.common.entities.general.row(id).map(|e| {
-                let p = e.position();
-                [p.x, p.y, p.z]
-            }),
-            PickKind::Painting => self
-                .common
-                .entities
-                .paintings
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| hanging_center(e.bounds())),
-            PickKind::ItemFrame => self
-                .common
-                .entities
-                .item_frames
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| hanging_center(e.bounds())),
-            PickKind::Cushion => self
-                .common
-                .entities
-                .cushions
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| [e.position.x, e.position.y, e.position.z]),
+            PickKind::LocalKnot | PickKind::RemoteKnot => self
+                .pick_family_key(kind, id)
+                .and_then(|key| lp.common.lv.bodies.knots.get(key))
+                .map(|k| knot_position(k.fence)),
+            PickKind::Painting | PickKind::ItemFrame => self
+                .pick_family_key(kind, id)
+                .and_then(|key| self.pick_bounds(key))
+                .map(box_center),
+            PickKind::Mob
+            | PickKind::Boat
+            | PickKind::Cart
+            | PickKind::ArmorStand
+            | PickKind::Tnt
+            | PickKind::Falling
+            | PickKind::Projectile
+            | PickKind::Trident
+            | PickKind::Rocket
+            | PickKind::General
+            | PickKind::Cushion
+            | PickKind::Crystal
+            | PickKind::Dragon
+            | PickKind::Orb => self
+                .pick_family_key(kind, id)
+                .and_then(|key| self.pick_base_pos(key)),
             PickKind::Interaction => self
                 .client
                 .interactions
@@ -1121,184 +765,94 @@ impl crate::game::ClientGame<'_> {
                 .rows
                 .get(&(id as i32))
                 .map(|e| e.position),
-            PickKind::RemoteKnot => self
-                .client
-                .remote_knots
-                .get(&id)
-                .copied()
-                .map(knot_position),
-            PickKind::LocalKnot => self
-                .common
-                .entities
-                .knots
-                .iter()
-                .find(|k| k.id == id)
-                .map(|k| knot_position(k.fence)),
-            PickKind::Crystal => self
-                .common
-                .entities
-                .crystals
-                .iter()
-                .find(|c| c.id == id)
-                .map(|c| [c.position.x, c.position.y, c.position.z]),
         }
     }
 
     /// A member's id, box and pick radius; a client's copy of a non-mob entity takes the box of
     /// its `entity_size` answer.
-    fn resolve_pick_member(&self, member: PickMember) -> Option<(u32, Aabb, f64)> {
+    fn resolve_pick_member(
+        &self,
+        lp: &crate::game::ClientTurn,
+        member: PickMember,
+    ) -> Option<(u32, Aabb, f64)> {
         let id = member.id;
-        match member.kind {
+        let kind = member.kind;
+        let b = &lp.common.lv.bodies;
+        match kind {
             PickKind::RemoteDisplay
             | PickKind::Item
             | PickKind::Orb
             | PickKind::LocalPlayer
             | PickKind::Dragon => None,
             PickKind::Mob => {
-                let m = &self.common.entities.mobs[self
-                    .common
-                    .mob_index
-                    .find_ref(&self.common.entities.mobs, id)?];
-                m.is_pickable().then(|| (m.core.id, m.bounds(), 0.0))
+                let key = self.pick_family_key(kind, id)?;
+                let m = b.mobs.get(key)?;
+                let bounds = self.pick_bounds(key)?;
+                let base = self.client.replica_store.view().base(key)?;
+                (!base.is_removed() && !(&*m.kind.id == "minecraft:player" && m.extra.spectator))
+                    .then_some((id, bounds, 0.0))
             }
-            PickKind::Boat => self
-                .common
-                .entities
-                .boats
-                .iter()
-                .find(|e| e.core.id == id)
-                .map(|e| {
-                    (
-                        e.core.id,
-                        self.client_copy_box(e.core.id, e.core.position, e.bounds()),
-                        0.0,
-                    )
-                }),
-            PickKind::Cart => self
-                .common
-                .entities
-                .carts
-                .iter()
-                .find(|e| e.core.id == id)
-                .map(|e| {
-                    (
-                        e.core.id,
-                        self.client_copy_box(e.core.id, e.core.position, e.bounds()),
-                        0.0,
-                    )
-                }),
-            PickKind::ArmorStand => self
-                .common
-                .entities
-                .armor_stands
-                .iter()
-                .find(|e| e.core.id == id)
-                .filter(|e| e.is_pickable())
-                .map(|e| {
-                    (
-                        e.core.id,
-                        self.client_copy_box(e.core.id, e.core.position, e.bounds()),
-                        0.0,
-                    )
-                }),
-            PickKind::Tnt => self
-                .common
-                .entities
-                .tnts
-                .iter()
-                .find(|e| e.core.id == id)
-                .map(|e| {
-                    (
-                        e.core.id,
-                        self.client_copy_box(e.core.id, e.core.position, e.bounds()),
-                        0.0,
-                    )
-                }),
-            PickKind::Falling => self
-                .common
-                .entities
-                .falling
-                .iter()
-                .find(|e| e.core.id == id)
-                .map(|e| {
-                    (
-                        e.core.id,
-                        self.client_copy_box(e.core.id, e.core.position, e.bounds()),
-                        0.0,
-                    )
-                }),
-            PickKind::Projectile => self
-                .common
-                .entities
-                .projectiles
-                .iter()
-                .find(|p| p.core.id == id)
-                .filter(|p| self.projectile_is_pickable(p))
-                .map(|p| {
-                    let bounds = self.client_copy_box(p.core.id, p.core.position, p.bounds());
-                    (p.core.id, bounds, self.projectile_pick_radius(p))
-                }),
-            PickKind::Trident => self
-                .common
-                .entities
-                .tridents
-                .iter()
-                .find(|t| t.core.id == id)
-                .filter(|t| self.trident_is_pickable(t))
-                .map(|t| {
-                    (
-                        t.core.id,
-                        self.client_copy_box(t.core.id, t.core.position, t.bounds()),
-                        1.0,
-                    )
-                }),
-            PickKind::Rocket => self
-                .common
-                .entities
-                .rockets
-                .iter()
-                .find(|r| r.core.id == id)
-                .filter(|_| self.rocket_is_pickable())
-                .map(|r| {
-                    (
-                        r.core.id,
-                        self.client_copy_box(r.core.id, r.core.position, r.bounds()),
-                        1.0,
-                    )
-                }),
-            PickKind::General => self
-                .common
-                .entities
-                .general
-                .row(id)
-                .filter(|r| r.is_pickable())
-                .map(|r| (r.core.id, r.bounds(), 0.0)),
-            PickKind::Painting => self
-                .common
-                .entities
-                .paintings
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| (p.id, aabb_extents(p.bounds()), 0.0)),
-            PickKind::ItemFrame => self
-                .common
-                .entities
-                .item_frames
-                .iter()
-                .find(|f| f.id == id)
-                .map(|f| (f.id, aabb_extents(f.bounds()), 0.0)),
-            PickKind::Cushion => self
-                .common
-                .entities
-                .cushions
-                .iter()
-                .find(|c| c.id == id)
-                .map(|c| (c.id, aabb_extents(c.bounds()), 0.0)),
-            PickKind::Interaction => self
-                .client
-                .interactions
-                .get(&(id as i32))
-                .map(|i| (id, self.client_copy_box(id, i.position, i.bounds()), 0.0)),
+            PickKind::Boat
+            | PickKind::Cart
+            | PickKind::ArmorStand
+            | PickKind::Tnt
+            | PickKind::Falling
+            | PickKind::Crystal => {
+                let key = self.pick_family_key(kind, id)?;
+                let pos = self.pick_base_vec(key)?;
+                if kind == PickKind::ArmorStand && !b.armor_stands.get(key)?.is_pickable() {
+                    return None;
+                }
+                let bounds = self.client_copy_box(lp, id, pos, self.pick_bounds(key)?);
+                Some((id, bounds, 0.0))
+            }
+            PickKind::Projectile => {
+                let key = self.pick_family_key(kind, id)?;
+                let p = b.projectiles.get(key)?;
+                if !self.projectile_is_pickable(p) {
+                    return None;
+                }
+                let pos = self.pick_base_vec(key)?;
+                let bounds = self.client_copy_box(lp, id, pos, self.pick_bounds(key)?);
+                Some((id, bounds, self.projectile_pick_radius(p)))
+            }
+            PickKind::Trident => {
+                let key = self.pick_family_key(kind, id)?;
+                let t = b.tridents.get(key)?;
+                if !self.trident_is_pickable(t) {
+                    return None;
+                }
+                let pos = self.pick_base_vec(key)?;
+                let bounds = self.client_copy_box(lp, id, pos, self.pick_bounds(key)?);
+                Some((id, bounds, 1.0))
+            }
+            PickKind::Rocket => {
+                let key = self.pick_family_key(kind, id)?;
+                if !self.rocket_is_pickable() {
+                    return None;
+                }
+                let pos = self.pick_base_vec(key)?;
+                let bounds = self.client_copy_box(lp, id, pos, self.pick_bounds(key)?);
+                Some((id, bounds, 1.0))
+            }
+            PickKind::General => {
+                let key = self.pick_family_key(kind, id)?;
+                let r = b.general.get(key)?;
+                r.is_pickable()
+                    .then(|| self.pick_bounds(key).map(|bounds| (id, bounds, 0.0)))
+                    .flatten()
+            }
+            PickKind::Painting | PickKind::ItemFrame | PickKind::Cushion => {
+                let key = self.pick_family_key(kind, id)?;
+                Some((id, self.pick_bounds(key)?, 0.0))
+            }
+            PickKind::Interaction => self.client.interactions.get(&(id as i32)).map(|i| {
+                (
+                    id,
+                    self.client_copy_box(lp, id, i.position, i.bounds()),
+                    0.0,
+                )
+            }),
             PickKind::RemoteGeneral => self
                 .client
                 .remote
@@ -1308,124 +862,34 @@ impl crate::game::ClientGame<'_> {
                 .get(&(id as i32))
                 .filter(|row| general_type_catalog().pickable(row.type_slot))
                 .map(|row| (id, row.bounds(), 0.0)),
-            PickKind::RemoteKnot => self
-                .client
-                .remote_knots
-                .get(&id)
-                .copied()
-                .map(|block| (id, knot_bounds(block), 0.0)),
-            PickKind::LocalKnot => self
-                .common
-                .entities
-                .knots
-                .iter()
-                .find(|k| k.id == id)
-                .map(|k| (k.id, knot_bounds(k.fence), 0.0)),
-            PickKind::Crystal => self
-                .common
-                .entities
-                .crystals
-                .iter()
-                .find(|c| c.id == id)
-                .map(|c| {
-                    (
-                        c.id,
-                        self.client_copy_box(c.id, c.position, c.bounds()),
-                        0.0,
-                    )
-                }),
+            PickKind::LocalKnot | PickKind::RemoteKnot => {
+                let key = self.pick_family_key(kind, id)?;
+                let k = b.knots.get(key)?;
+                Some((id, knot_bounds(k.fence), 0.0))
+            }
         }
     }
 
-    fn live_entity_bounds_for_pick(&self, id: u32) -> Option<Aabb> {
-        if let Some(i) = self
-            .common
-            .mob_index
-            .find_ref(&self.common.entities.mobs, id)
-        {
-            return Some(self.common.entities.mobs[i].bounds());
-        }
-        if let Some(a) = self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .find(|e| e.core.id == id)
-        {
-            return Some(a.bounds());
-        }
-        if let Some(b) = self.common.entities.boats.iter().find(|e| e.core.id == id) {
-            return Some(b.bounds());
-        }
-        if let Some(c) = self.common.entities.carts.iter().find(|e| e.core.id == id) {
-            return Some(c.bounds());
-        }
-        if let Some(t) = self.common.entities.tnts.iter().find(|e| e.core.id == id) {
-            return Some(t.bounds());
-        }
-        if let Some(f) = self
-            .common
-            .entities
-            .falling
-            .iter()
-            .find(|e| e.core.id == id)
-        {
-            return Some(f.bounds());
-        }
-        if let Some(p) = self.common.entities.paintings.iter().find(|e| e.id == id) {
-            return Some(aabb_extents(p.bounds()));
-        }
-        if let Some(f) = self.common.entities.item_frames.iter().find(|e| e.id == id) {
-            return Some(aabb_extents(f.bounds()));
-        }
-        if let Some(c) = self.common.entities.cushions.iter().find(|e| e.id == id) {
-            return Some(aabb_extents(c.bounds()));
+    fn live_entity_bounds_for_pick(&self, lp: &crate::game::ClientTurn, id: u32) -> Option<Aabb> {
+        if let Some(key) = self.client.replicas.key_by_wire_i32(id as i32) {
+            if let Some(k) = lp.common.lv.bodies.knots.get(key) {
+                return Some(knot_bounds(k.fence));
+            }
+            if self.client.replicas.column_of(key) == Some(ReplicaColumn::Body(Family::Dragon))
+                && (self.client.remote.is_some() || id != 0)
+            {
+                let p = self.pick_base_vec(key)?;
+                return Some(Aabb::new(
+                    Vec3::new(p.x - 8.0, p.y, p.z - 8.0),
+                    Vec3::new(p.x + 8.0, p.y + 8.0, p.z + 8.0),
+                ));
+            }
+            if let Some(bounds) = self.pick_bounds(key) {
+                return Some(bounds);
+            }
         }
         if let Some(i) = self.client.interactions.get(&(id as i32)) {
             return Some(i.bounds());
-        }
-        if let Some(p) = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .find(|e| e.core.id == id)
-        {
-            return Some(p.bounds());
-        }
-        if let Some(t) = self
-            .common
-            .entities
-            .tridents
-            .iter()
-            .find(|e| e.core.id == id)
-        {
-            return Some(t.bounds());
-        }
-        if let Some(r) = self
-            .common
-            .entities
-            .rockets
-            .iter()
-            .find(|e| e.core.id == id)
-        {
-            return Some(r.bounds());
-        }
-        if let Some(c) = self.common.entities.crystals.iter().find(|e| e.id == id) {
-            return Some(c.bounds());
-        }
-        if let Some(d) = self
-            .common
-            .entities
-            .dragon
-            .as_ref()
-            .filter(|d| (d.id != 0 || self.client.remote.is_some()) && d.id == id)
-        {
-            let p = d.position;
-            return Some(Aabb::new(
-                Vec3::new(p.x - 8.0, p.y, p.z - 8.0),
-                Vec3::new(p.x + 8.0, p.y + 8.0, p.z + 8.0),
-            ));
         }
         if let Some(row) = self
             .client
@@ -1435,17 +899,14 @@ impl crate::game::ClientGame<'_> {
         {
             return Some(row.bounds());
         }
-        if let Some(&block) = self.client.remote_knots.get(&id) {
-            return Some(knot_bounds(block));
-        }
-        if let Some(k) = self.common.entities.knots.iter().find(|k| k.id == id) {
-            return Some(knot_bounds(k.fence));
-        }
         None
     }
 
     /// `cameraEntity.getBoundingBox()` at the camera entity's current position.
-    pub(in crate::game::client_side) fn pick_camera_bounds(&self) -> Option<Aabb> {
+    pub(in crate::game::client_side) fn pick_camera_bounds(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<Aabb> {
         if let Some(r) = self.client.remote.as_ref()
             && let Some(cam_id) = r.camera
         {
@@ -1459,11 +920,11 @@ impl crate::game::ClientGame<'_> {
                 return Some(Aabb::new(v, v));
             }
             if cam_id == r.entity_id {
-                return self.common.player.as_ref().map(|p| p.bounds());
+                return lp.common.pl.player.as_ref().map(|p| p.bounds());
             }
-            return self.live_entity_bounds_for_pick(cam_id as u32);
+            return self.live_entity_bounds_for_pick(lp, cam_id as u32);
         }
-        self.common.player.as_ref().map(|p| p.bounds())
+        lp.common.pl.player.as_ref().map(|p| p.bounds())
     }
 
     /// `Level.getEntities(cameraEntity, search_box, EntitySelector.CAN_BE_PICKED)`:
@@ -1471,6 +932,7 @@ impl crate::game::ClientGame<'_> {
     /// then appends live dragon parts (unless spectating that dragon).
     pub fn for_each_pickable_in_bounds(
         &self,
+        lp: &crate::game::ClientTurn,
         search_box: Aabb,
         mut visit: impl FnMut(u32, Aabb, f64),
     ) {
@@ -1479,43 +941,39 @@ impl crate::game::ClientGame<'_> {
                 .client_pick
                 .sections
                 .borrow_mut()
-                .sync_with(self);
+                .sync_with(lp, self);
         }
         {
             let storage = self.client.client_pick.sections.borrow();
             storage.for_each_in_bounds(search_box, |member| {
-                if let Some((id, raw_bb, radius)) = self.resolve_pick_member(member)
-                    && !self.is_pick_camera(id)
+                if let Some((id, raw_bb, radius)) = self.resolve_pick_member(lp, member)
+                    && !self.is_pick_camera(lp, id)
                     && raw_bb.intersects(search_box)
                 {
                     visit(id, raw_bb, radius);
                 }
             });
         }
-        if let Some(d) = self
-            .common
-            .entities
-            .dragon
-            .as_ref()
-            .filter(|d| !self.is_pick_camera(d.id))
-        {
-            let has_wire_id = d.id != 0 || self.client.remote.is_some();
-            for i in 0..8 {
-                let part_id = if has_wire_id {
-                    sunrise_gameplay_common::game::dragon_common::dragon_part_id(d.id, i)
-                } else {
-                    sunrise_gameplay_common::game::dragon_common::SPECIAL + i as u32
-                };
-                let part_bb = d.part_geometry(i).1;
-                if !self.is_pick_camera(part_id) && part_bb.intersects(search_box) {
-                    visit(part_id, part_bb, 0.0);
+        if let Some((key, d)) = lp.common.lv.bodies.dragons.iter().next() {
+            let wire = self.pick_wire(key);
+            let dragon_id = wire.unwrap_or(0);
+            if !self.is_pick_camera(lp, dragon_id) {
+                for i in 0..8 {
+                    let part_id = match wire {
+                        Some(wire) => {
+                            sunrise_gameplay_common::game::dragon_common::dragon_part_id(wire, i)
+                        }
+                        None => sunrise_gameplay_common::game::dragon_common::SPECIAL + i as u32,
+                    };
+                    let part_bb = d.part_geometry(i).1;
+                    if !self.is_pick_camera(lp, part_id) && part_bb.intersects(search_box) {
+                        visit(part_id, part_bb, 0.0);
+                    }
                 }
             }
         }
     }
 }
-
-use sunrise_gameplay_common::game::side_ops::mobs_rest::MobsRestSideGameExt as _;
 
 use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
 
@@ -1535,7 +993,7 @@ mod tests {
             (92, PickKind::RemoteDisplay, 15.5),
             (55, PickKind::Mob, 14.5),
         ] {
-            storage.place(PickMember { kind, id }, [x, 65.5, 3.0], u64::from(id));
+            storage.place(PickMember { kind, id }, [x, 65.5, 3.0]);
         }
         let bounds = Aabb::new(
             Vec3::new(-f64::MAX, 64.0, 0.0),

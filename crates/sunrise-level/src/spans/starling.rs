@@ -74,6 +74,7 @@ pub fn job<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
             ms,
             cpu_ms,
             depth: 0,
+            lap: false,
         },
     );
     value
@@ -88,6 +89,7 @@ pub fn add(name: &'static str, ms: f32) {
             ms,
             cpu_ms: Some(ms),
             depth: DEPTH.with(Cell::get),
+            lap: false,
         });
     }
 }

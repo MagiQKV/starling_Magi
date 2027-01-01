@@ -419,7 +419,7 @@ impl ChunkGenerator for FlatTerrain {
         // no random numbers, so placing it here gives the FEATURES result.
         if let Some(blocks) = self.void_platform {
             let origin = [cx * 16, self.shape.min_y, cz * 16];
-            let mut random = sunrise_core::random::LegacyRandom::new(0);
+            let mut random = sunrise_level::random_source::create(); // draws none, so the seed is moot
             if let Err(e) = BasicFeature::VoidStartPlatform.place(
                 &mut ChunkWorld(&mut chunk),
                 &mut random,

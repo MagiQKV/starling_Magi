@@ -41,6 +41,7 @@ impl FluidResources {
     pub fn from_registry(
         registry: &sunrise_world::registry::BlockRegistry,
         facts: &crate::blocks::BlockFacts,
+        // LOOKUP
         blocks_fluid_flow: &BTreeSet<String>,
     ) -> Result<Self> {
         Ok(Self {
@@ -725,8 +726,7 @@ impl FluidFlowWorld for MotionWorld<'_, '_, '_> {
         Ok(self.resources.fluids.sturdy(s, d))
     }
 }
-/// `Entity.doWaterSplashEffect` for the player: the world random draws the
-/// pitch and particle offsets.
+/// `Entity.doWaterSplashEffect` for the player: its own random draws the pitch and particle offsets.
 impl WaterSplashWorld for MotionWorld<'_, '_, '_> {
     type Error = Box<dyn std::error::Error>;
     type Entity = ();
@@ -743,10 +743,10 @@ impl WaterSplashWorld for MotionWorld<'_, '_, '_> {
         Ok(high_speed)
     }
     fn random_float(&mut self) -> Result<f32> {
-        Ok(self.scene.random.next_float())
+        Ok(self.player.random.next_float())
     }
     fn random_double(&mut self) -> Result<f64> {
-        Ok(self.scene.random.next_double())
+        Ok(self.player.random.next_double())
     }
     fn play_sound(&mut self, high_speed: bool, volume: f32, pitch: f32) -> Result<()> {
         self.player.events.push(MotionEvent::Splash {

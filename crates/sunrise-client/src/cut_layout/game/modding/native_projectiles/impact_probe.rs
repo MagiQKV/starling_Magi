@@ -182,7 +182,7 @@ impl Hooks for Probe {
         host: mod_api::HostSide<'_>,
         event: &mut mod_api::EntityEnteringSectionEvent,
     ) {
-        if matches!(self.action, Action::ReadSectionPosition) && event.entity.id() == 71 {
+        if matches!(self.action, Action::ReadSectionPosition) && event.entity.id().get() == 71 {
             let position = match host {
                 mod_api::HostSide::Server(host) => event.entity.position(host),
                 mod_api::HostSide::Client(host) => event.entity.position(host),
@@ -194,7 +194,7 @@ impl Hooks for Probe {
                 .push(position);
         }
         self.observed.sections.lock().unwrap().push((
-            event.entity.id(),
+            event.entity.id().get(),
             event.old_section,
             event.new_section,
         ));
@@ -273,29 +273,40 @@ pub(crate) fn with_probe(
     };
     let mods = vec![entry].into();
     mod_platform::testing::with_mods(mods, || {
-        let check = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
+        let check = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
             game.options.dedicated = Some(Vec::new());
-            game.world
+            lp.common
+                .lv
+                .world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.block_ticks
+            lp.common
+                .lv
+                .block_ticks
                 .add_empty_chunk(ChunkPos::new(0, 0))
                 .unwrap();
             game.build_registries();
             game.set_allow_commands(true);
-            assert!(game.run_command("forceload add 0 0"));
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 8.5)));
-            bind_local_player(game, 7, 7);
-            game.selected = 0;
-            game.inventory[0] = Some(ItemStack::new("minecraft:fishing_rod", 1));
+            assert!(game.run_command(lp, "forceload add 0 0"));
+            lp.common
+                .pl
+                .player
+                .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 8.5)));
+            bind_local_player(game, lp, 7, 7);
+            lp.common.pl.selected = 0;
+            lp.common.pl.inventory[0] = Some(ItemStack::new("minecraft:fishing_rod", 1));
             game.server.next_entity = 100;
             test(game, &observed);
         };
         if matches!(action, Action::SaveOnImpact) {
             let save = tempfile::tempdir().unwrap();
-            crate::game::server_side::visibility_unwind_tests::with_save_game(save.path(), check);
+            crate::game::server_side::visibility_unwind_tests::with_save_game(
+                save.path(),
+                |game| game.with_turn(|game, lp| check(game, lp)),
+            );
         } else {
-            with_game(check);
+            with_game(|game| game.with_turn(|game, lp| check(game, lp)));
         }
     });
 }

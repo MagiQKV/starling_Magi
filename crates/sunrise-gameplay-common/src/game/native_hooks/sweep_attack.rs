@@ -11,6 +11,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// client, which only asks.
     fn native_sweep_attack(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         target: &str,
         vanilla_sweep: bool,
         sweeping: &mut bool,
@@ -18,6 +19,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_sweep_attack(
             self,
+            lp,
             target,
             vanilla_sweep,
             sweeping,

@@ -285,6 +285,25 @@ pub fn cache_dir() -> Option<std::path::PathBuf> {
     })
 }
 
+/// The phone's language ("pt-BR"), English when Android doesn't say.
+pub fn language() -> String {
+    with_context(|env, _| {
+        let locale = env
+            .call_static_method(
+                "java/util/Locale",
+                "getDefault",
+                "()Ljava/util/Locale;",
+                &[],
+            )?
+            .l()?;
+        let tag: jni::objects::JString<'_> = env
+            .call_method(locale, "toLanguageTag", "()Ljava/lang/String;", &[])?
+            .l()?
+            .into();
+        Ok(env.get_string(&tag)?.into())
+    })
+    .unwrap_or_else(|| "en".into())
+}
 pub fn open_repository() -> bool {
     open_url("https://github.com/starling-client/starling")
 }

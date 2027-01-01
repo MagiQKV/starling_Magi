@@ -1,0 +1,2 @@
+sunrise-gameplay game::server_side::lan::admission_tests::configuration_finish_rechecks_admission_on_tcp_and_pipe lib daily game-boot
+sunrise-gameplay game::server_side::lan::admission_tests::duplicate_login_waits_for_gameplay_leave_on_tcp_and_pipe lib daily game-boot

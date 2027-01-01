@@ -441,6 +441,15 @@ message SpanBlock {
   repeated uint32 seen = 11;
   // Zero-based rows with incomplete CPU measurements.
   repeated uint32 cpu_unmeasured_rows = 12;
+  // Client frame timings in capture order.
+  repeated FrameTiming frames = 13;
+}
+
+message FrameTiming {
+  uint64 counter = 1;
+  // Frame end, in seconds since the side's capture began.
+  double t = 2;
+  float wall_ms = 3;
 }
 
 // Columnar spans of one thread over about one second, in start order; the arrays are parallel.
@@ -509,6 +518,20 @@ message SpanSummary {
   double cpu_ms_total = 9;
   TimingSummary timing = 10;
   bool cpu_total_unmeasured = 11;
+  // A separate phase outside the captured ticks. Seen counts pump work intervals.
+  SpanTotal between_tick_chunk_streaming = 12;
+  SpanLaps laps = 13;
+}
+
+message SpanLaps {
+  repeated SpanLap entries = 1;
+}
+
+message SpanLap {
+  // String id of the lap name.
+  uint32 name = 1;
+  // String id of the nearest enclosing non-lap span, or zero.
+  uint32 enclosing_span = 2;
 }
 
 // Chunk-worker CPU by job kind.

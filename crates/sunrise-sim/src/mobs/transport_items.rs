@@ -9,10 +9,12 @@
 //! [`MobEvent::ChestOpen`] and [`MobEvent::ChestSlot`] for the host to apply
 //! before the next mob ticks.
 use super::{
-    Mob, MobEvent, MobWorld,
+    Mob, MobEvent, MobSyncedRef, MobWorld,
     animal_brain::{Bx, Tracker, WalkTarget, mem, mem_ref},
     copper_golem as cg,
 };
+use crate::fast_hash::FxHashMap;
+use crate::store::base::EntityBase;
 use crate::{containers::BlockEntity, items::ItemStack};
 use sunrise_core::java_hash_map::{JavaHashMap, JavaKey};
 use sunrise_core::{
@@ -225,8 +227,15 @@ impl JavaKey for PosKey {
 
 /// `AABB.ofSize(center, ..)` of the mob's box, and whether the chest's
 /// collision box grown by `distance` (and 0.5 up and down) reaches it.
-fn within(w: &MobWorld, m: &Mob, distance: f64, t: &Target, from: [f64; 3]) -> bool {
-    let size = m.bounds().size();
+fn within(
+    w: &MobWorld,
+    m: &Mob,
+    base: &EntityBase,
+    distance: f64,
+    t: &Target,
+    from: [f64; 3],
+) -> bool {
+    let size = m.bounds(base).size();
     let moved = Aabb::new(
         Vec3::new(
             from[0] - size.x / 2.0,
@@ -254,12 +263,9 @@ fn within(w: &MobWorld, m: &Mob, distance: f64, t: &Target, from: [f64; 3]) -> b
         .move_by(p)
         .intersects(moved)
 }
-fn center(m: &Mob) -> [f64; 3] {
-    [
-        m.core.position.x,
-        m.core.position.y + m.bounds().size().y / 2.0,
-        m.core.position.z,
-    ]
+fn center(m: &Mob, base: &EntityBase) -> [f64; 3] {
+    let at = base.position();
+    [at.x, at.y + m.bounds(base).size().y / 2.0, at.z]
 }
 fn finished_path(m: &Mob) -> bool {
     m.ai.nav.path.as_ref().is_some_and(|p| p.is_done())
@@ -269,25 +275,28 @@ fn range(m: &Mob) -> f64 {
     if finished_path(m) { 1.0 } else { 0.5 }
 }
 /// `stopInPlace`.
-fn stop_in_place(m: &mut Mob) {
+fn stop_in_place(m: &mut Mob, base: &mut EntityBase) {
     m.nav_stop();
     m.ai.xxa = 0.0;
     m.ai.yya = 0.0;
     m.ai.speed = 0.0;
-    m.core.velocity.x = 0.0;
-    m.core.velocity.z = 0.0;
+    base.velocity.x = 0.0;
+    base.velocity.z = 0.0;
 }
 /// `ContainerOpenersCounter.getEntitiesWithContainerOpen`: the golems with
 /// either half of the chest open, within the counter's interaction range
 /// plus 4.
-fn openers(w: &MobWorld, m: &Mob, p: [i32; 3]) -> usize {
+fn openers(w: &MobWorld, m: &Mob, base: &EntityBase, p: [i32; 3]) -> usize {
     let area = opener_area(w, p);
-    let me = usize::from(has_open(w, m, p));
+    let me = usize::from(has_open(w, m, base, p));
     me + w
         .others
         .iter()
         .filter(|s| {
-            s.id != m.core.id && s.alive && holds(w, s.opened_chest, p) && s.bounds.intersects(area)
+            s.id != base.id.get()
+                && s.alive
+                && holds(w, s.opened_chest, p)
+                && s.bounds.intersects(area)
         })
         .count()
 }
@@ -296,8 +305,8 @@ fn holds(w: &MobWorld, opened: Option<[i32; 3]>, p: [i32; 3]) -> bool {
     opened.is_some_and(|o| o == p || connected(w, o) == Some(p))
 }
 /// Whether the counter at `p` lists this golem.
-fn has_open(w: &MobWorld, m: &Mob, p: [i32; 3]) -> bool {
-    holds(w, m.extra.opened_chest, p) && m.bounds().intersects(opener_area(w, p))
+fn has_open(w: &MobWorld, m: &Mob, base: &EntityBase, p: [i32; 3]) -> bool {
+    holds(w, m.extra.opened_chest, p) && m.bounds(base).intersects(opener_area(w, p))
 }
 fn opener_area(w: &MobWorld, p: [i32; 3]) -> Aabb {
     let range = w
@@ -347,8 +356,10 @@ fn open_or_close(cx: &mut Bx, p: [i32; 3], open: bool, mob: u32) {
             at[2] += f64::from(o[2] - p[2]) * 0.5;
         }
         let sound = chest_hinge_sound(&name_at(w, p), open).trim_start_matches("minecraft:");
-        let pitch = cx.level.random().next_float() * 0.1 + 0.9;
-        cx.events.push(MobEvent::Sound(sound, at, 0.5, pitch));
+        if let Ok(random) = cx.level.random() {
+            let pitch = random.next_float() * 0.1 + 0.9;
+            cx.events.push(MobEvent::Sound(sound, at, 0.5, pitch));
+        }
     }
     cx.events.push(MobEvent::ChestOpen {
         chest: p,
@@ -369,7 +380,11 @@ impl Transport {
             return false;
         }
         self.running = true;
-        self.end = cx.now + i64::from(cx.level.random().next_int_bound(1).unwrap_or(0)) + 60;
+        let draw = cx
+            .level
+            .random()
+            .map_or(0, |r| r.next_int_bound(1).unwrap_or(0));
+        self.end = cx.now + i64::from(draw) + 60;
         m.ai.nav.below_surface = true;
         true
     }
@@ -400,16 +415,18 @@ impl Transport {
         if updated {
             return;
         }
-        if self.state == State::Queuing && !self.another_interacting(m, cx.w, &target) {
+        if self.state == State::Queuing && !self.another_interacting(m, cx.base, cx.w, &target) {
             self.state = State::Travelling;
             self.walk_towards(m);
         }
         if self.state == State::Travelling {
-            let c = center(m);
-            if within(cx.w, m, 3.0, &target, c) && self.another_interacting(m, cx.w, &target) {
-                stop_in_place(m);
+            let c = center(m, cx.base);
+            if within(cx.w, m, cx.base, 3.0, &target, c)
+                && self.another_interacting(m, cx.base, cx.w, &target)
+            {
+                stop_in_place(m, cx.base);
                 self.state = State::Queuing;
-            } else if within(cx.w, m, range(m), &target, c) {
+            } else if within(cx.w, m, cx.base, range(m), &target, c) {
                 self.interaction = Some(reached_interaction(m, cx.w, &target.halves));
                 self.state = State::Interacting;
             } else {
@@ -425,7 +442,7 @@ impl Transport {
             return false;
         }
         self.stop_targeting(m);
-        match self.find_target(m, cx.w) {
+        match self.find_target(m, cx.base, cx.w) {
             Some(t) => {
                 let pos = t.pos;
                 self.target = Some(t);
@@ -451,30 +468,41 @@ impl Transport {
         if self.state != State::Travelling {
             return true;
         }
-        if self.valid_travelling_path(m, w, &t) {
+        if self.valid_travelling_path(m, cx.base, cx.synced.read(), w, &t) {
             return true;
         }
         self.mark_unreachable(m, t.pos);
         false
     }
-    fn valid_travelling_path(&mut self, m: &mut Mob, w: &MobWorld, t: &Target) -> bool {
+    fn valid_travelling_path(
+        &mut self,
+        m: &mut Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        w: &MobWorld,
+        t: &Target,
+    ) -> bool {
         let path = match &m.ai.nav.path {
             Some(p) => Some(p.clone()),
-            None => m.create_path_to(w, t.pos, 0),
+            None => m.create_path_to(base, synced, w, t.pos, 0),
         };
         let from = match path.as_ref().and_then(|p| p.end()) {
             Some(n) => [f64::from(n.x) + 0.5, f64::from(n.y), f64::from(n.z) + 0.5],
-            None => [m.core.position.x, m.core.position.y, m.core.position.z],
+            None => {
+                let at = base.position();
+                [at.x, at.y, at.z]
+            }
         };
-        let from = [from[0], from[1] + m.bounds().size().y / 2.0, from[2]];
-        let reach = within(w, m, range(m), t, from);
+        let from = [from[0], from[1] + m.bounds(base).size().y / 2.0, from[2]];
+        let reach = within(w, m, base, range(m), t, from);
         (path.is_none() && !reach) || reach && sees_a_side(w, t.pos, from)
     }
-    fn find_target(&self, m: &Mob, w: &MobWorld) -> Option<Target> {
-        let bx = m.core.position.x.floor() as i32;
-        let by = m.core.position.y.floor() as i32;
-        let bz = m.core.position.z.floor() as i32;
-        let (h, v): (i32, i32) = if m.extra.mount.is_some() {
+    fn find_target(&self, m: &Mob, base: &EntityBase, w: &MobWorld) -> Option<Target> {
+        let at = base.position();
+        let bx = at.x.floor() as i32;
+        let by = at.y.floor() as i32;
+        let bz = at.z.floor() as i32;
+        let (h, v): (i32, i32) = if w.rides.vehicle(base.id.get()).is_some() {
             (1, 1)
         } else {
             (32, 8)
@@ -484,7 +512,7 @@ impl Transport {
         let (cx, cz) = (bx >> 4, bz >> 4);
         let r = h.div_euclid(16) + 1;
         // Each chunk's block entities in their HashMap's order.
-        let mut by_chunk: std::collections::HashMap<(i32, i32), Vec<[i32; 3]>> = Default::default();
+        let mut by_chunk: FxHashMap<(i32, i32), Vec<[i32; 3]>> = FxHashMap::default(); // LOOKUP
         for (k, e) in &w.world.block_entities {
             if matches!(e, BlockEntity::Chest(_)) {
                 by_chunk
@@ -500,15 +528,16 @@ impl Transport {
                     continue;
                 };
                 list.sort();
+                // ORDER: LevelChunk.blockEntities
                 let mut map: JavaHashMap<PosKey, ()> = JavaHashMap::default();
                 for p in list.iter() {
                     map.put(PosKey(*p), ());
                 }
                 for (key, _) in map.entries() {
                     let p = key.0;
-                    let d = (f64::from(p[0]) + 0.5 - m.core.position.x).powi(2)
-                        + (f64::from(p[1]) + 0.5 - m.core.position.y).powi(2)
-                        + (f64::from(p[2]) + 0.5 - m.core.position.z).powi(2);
+                    let d = (f64::from(p[0]) + 0.5 - at.x).powi(2)
+                        + (f64::from(p[1]) + 0.5 - at.y).powi(2)
+                        + (f64::from(p[2]) + 0.5 - at.z).powi(2);
                     if best.as_ref().map_or(f64::from(f32::MAX), |b| b.0) <= d {
                         continue;
                     }
@@ -545,14 +574,14 @@ impl Transport {
         best.map(|b| b.1)
     }
     /// `isAnotherMobInteractingWithTarget`: either half has an opener.
-    fn another_interacting(&self, m: &Mob, w: &MobWorld, t: &Target) -> bool {
+    fn another_interacting(&self, m: &Mob, base: &EntityBase, w: &MobWorld, t: &Target) -> bool {
         let mut chests = vec![t.pos];
         if let Some(o) = connected(w, t.pos)
             && w.world.block_entities.contains_key(&(o[0], o[1], o[2]))
         {
             chests.push(o);
         }
-        chests.iter().any(|p| openers(w, m, *p) > 0)
+        chests.iter().any(|p| openers(w, m, base, *p) > 0)
     }
     fn walk_towards(&self, m: &mut Mob) {
         if let Some(t) = &self.target {
@@ -567,15 +596,16 @@ impl Transport {
         }
     }
     fn on_reached(&mut self, m: &mut Mob, cx: &mut Bx, t: &Target) {
-        if !within(cx.w, m, 2.0, t, center(m)) {
+        if !within(cx.w, m, cx.base, 2.0, t, center(m, cx.base)) {
             self.on_start_travelling(m, cx);
             return;
         }
         self.ticks += 1;
         // onTargetInteraction.
         mem(m).look_target.set(Tracker::Block(t.pos));
-        stop_in_place(m);
+        stop_in_place(m, cx.base);
         if let Some(i) = self.interaction {
+            let id = cx.base.id.get();
             let (state, sound) = match i {
                 Interaction::PickupItem => (cg::GETTING_ITEM, "entity.copper_golem.no_item_get"),
                 Interaction::PickupNoItem => {
@@ -589,22 +619,23 @@ impl Transport {
             if self.ticks == 1 {
                 // container.startOpen, before setOpenedChestPos.
                 for h in &t.halves {
-                    open_or_close(cx, *h, true, m.core.id);
+                    open_or_close(cx, *h, true, id);
                 }
                 m.extra.opened_chest = Some(t.pos);
                 m.extra.variant3 = state;
             }
-            if self.ticks == 9 && !m.silent {
-                let at = [m.core.position.x, m.core.position.y, m.core.position.z];
-                cx.events.push(MobEvent::Sound(sound, at, 1.0, 1.0));
+            if self.ticks == 9 && !cx.synced.read().silent() {
+                let p = cx.base.position();
+                cx.events
+                    .push(MobEvent::Sound(sound, [p.x, p.y, p.z], 1.0, 1.0));
             }
             if self.ticks == 60 {
                 // container.getEntitiesWithContainerOpen().contains(body):
                 // only a single chest lists its openers (CompoundContainer
                 // keeps Container's empty list, so a double chest is left
                 // to the openers recheck).
-                if t.halves.len() == 1 && has_open(cx.w, m, t.pos) {
-                    open_or_close(cx, t.pos, false, m.core.id);
+                if t.halves.len() == 1 && has_open(cx.w, m, cx.base, t.pos) {
+                    open_or_close(cx, t.pos, false, id);
                 }
                 m.extra.opened_chest = None;
             }

@@ -15,6 +15,7 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game) fn block_provider_options(
         &self,
+        lp: &crate::game::ClientTurn,
         ty: ParticleType,
         state: BlockStateId,
         pos: [i32; 3],
@@ -39,7 +40,8 @@ impl crate::game::ClientGame<'_> {
                 ParticleOptions::block(
                     ty,
                     sprite(),
-                    self.terrain_particle_tint(state, pos).unwrap_or(0xFFFFFF),
+                    self.terrain_particle_tint(lp, state, pos)
+                        .unwrap_or(0xFFFFFF),
                 )
             }
             ParticleType::FallingDust => {
@@ -57,7 +59,7 @@ impl crate::game::ClientGame<'_> {
                         map_color()
                     }
                     name => sunrise_client::animate_tick::fixed_falling_dust_color(name)
-                        .or_else(|| self.terrain_particle_tint(state, pos))
+                        .or_else(|| self.terrain_particle_tint(lp, state, pos))
                         .unwrap_or_else(map_color),
                 };
                 ParticleOptions::block(ty, String::new(), tint)
@@ -67,10 +69,13 @@ impl crate::game::ClientGame<'_> {
         };
         Some(options.with_source(&block.name))
     }
-    pub(in crate::game) fn craft_recipe(&self) -> Option<(String, ItemStack)> {
-        let n = self.common.craft_size;
+    pub(in crate::game) fn craft_recipe(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<(String, ItemStack)> {
+        let n = lp.common.pl.craft_size;
         let grid: Vec<Option<ItemStack>> = (0..n * n)
-            .map(|i| self.common.craft_grid[i].clone())
+            .map(|i| lp.common.pl.craft_grid[i].clone())
             .collect();
         let scale = |id: i32| self.common.maps.data.get(&id).map(|m| m.scale);
         self.recipes()
@@ -156,6 +161,7 @@ impl crate::game::ClientGame<'_> {
 
     pub(in crate::game) fn particle_sprite(
         &self,
+        lp: &crate::game::ClientTurn,
         state: BlockStateId,
         pos: [i32; 3],
     ) -> Option<(String, u32)> {
@@ -163,16 +169,19 @@ impl crate::game::ClientGame<'_> {
             &self.client.client_pack,
             state,
         )?);
-        let tint = self.terrain_particle_tint(state, pos).unwrap_or(0xFFFFFF);
+        let tint = self
+            .terrain_particle_tint(lp, state, pos)
+            .unwrap_or(0xFFFFFF);
         Some((sprite, tint))
     }
 
     pub(in crate::game) fn terrain_particle_tint(
         &self,
+        lp: &crate::game::ClientTurn,
         state: BlockStateId,
         pos: [i32; 3],
     ) -> Option<u32> {
-        let chunks = &self.common.world.chunks;
+        let chunks = &lp.common.lv.world.chunks;
         let (cx, cz) = (pos[0] >> 4, pos[2] >> 4);
         let region: [[Option<&sunrise_level::chunk::Chunk>; 3]; 3] = std::array::from_fn(|dz| {
             std::array::from_fn(|dx| {

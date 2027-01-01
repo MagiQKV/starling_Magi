@@ -3,8 +3,8 @@
 //! shape differs from the general code of [`super`]; the other types fall through.
 use super::{Key, Ty, Walker, as_str, key, namespaced};
 use crate::datafix::tables;
-use std::collections::HashSet;
 use std::sync::OnceLock;
+use sunrise_core::fast_hash::FxHashSet;
 use sunrise_core::nbt::Tag;
 
 /// DataFixerUpper reads the data once, with the schema of its version: an entity tree
@@ -435,11 +435,12 @@ fn legacy_entity_known(id: &str, k: Key) -> tables::Result<bool> {
     if k < key(705, 0) {
         return old_entity_known(id, k);
     }
-    static ERAS: OnceLock<[HashSet<String>; 5]> = OnceLock::new();
+    static ERAS: OnceLock<[FxHashSet<String>; 5]> = OnceLock::new(); // LOOKUP
     let entities = tables::entities_v1460()?;
     let eras = ERAS.get_or_init(|| {
-        let mut set: HashSet<String> = entities.iter().map(|s| (*s).to_owned()).collect();
-        let rename = |set: &mut HashSet<String>, from: &str, to: &str| {
+        let mut set: FxHashSet<String> = entities.iter().map(|s| (*s).to_owned()).collect(); // LOOKUP
+        // LOOKUP
+        let rename = |set: &mut FxHashSet<String>, from: &str, to: &str| {
             if set.remove(from) {
                 set.insert(to.to_owned());
             }

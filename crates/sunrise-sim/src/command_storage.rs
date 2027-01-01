@@ -45,6 +45,62 @@ impl CommandStorage {
         }
         s
     }
+
+    /// Reads every `data/<namespace>/command_storage.dat` through the bound root handle.
+    pub fn load_bound(root: &save::root::RootHandle) -> Self {
+        let mut s = Self::default();
+        let Ok(namespaces) = root.with_dir(|world| {
+            let Ok(dirs) = std::fs::read_dir(world.join("data")) else {
+                return Vec::new();
+            };
+            dirs.flatten()
+                .map(|dir| dir.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        }) else {
+            return s;
+        };
+        for namespace in namespaces {
+            let Ok(rel) =
+                save::root::RelPath::new(&format!("data/{namespace}/command_storage.dat"))
+            else {
+                continue;
+            };
+            let Ok(Some(data)) = root.read_saved_data(&rel) else {
+                continue;
+            };
+            if let Some(Tag::Compound(contents)) = data.get("contents") {
+                let map = contents
+                    .iter()
+                    .map(|(k, v)| (k.to_string_lossy(), v.clone()))
+                    .collect();
+                Arc::make_mut(&mut s.namespaces).insert(namespace, map);
+            }
+        }
+        s
+    }
+
+    pub fn save_bound(&mut self, root: &save::root::RootHandle) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        for (namespace, map) in self.namespaces.iter() {
+            let contents: Compound = map
+                .iter()
+                .map(|(k, v)| (k.as_str().into(), v.clone()))
+                .collect();
+            let Ok(rel) =
+                save::root::RelPath::new(&format!("data/{namespace}/command_storage.dat"))
+            else {
+                continue;
+            };
+            if let Err(e) =
+                root.write_saved_data(&rel, Tag::compound([("contents", Tag::Compound(contents))]))
+            {
+                log::warn!("command storage {namespace} was not written: {e}");
+            }
+        }
+    }
     pub fn save(&mut self, root: &Path) {
         if !self.dirty {
             return;

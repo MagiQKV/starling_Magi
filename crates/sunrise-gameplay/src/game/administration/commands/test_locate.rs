@@ -59,12 +59,13 @@ impl crate::game::ServerGame<'_> {
     /// `outputPlayerCoordinates`.
     pub(in crate::game::server_side) fn output_player_coordinates(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         test_dimensions: &[String],
     ) {
-        let Some(player) = self.common.player.as_ref() else {
+        let Some(player) = lp.common.pl.player.as_ref() else {
             return;
         };
-        let dimension = self.common.dim.id().to_owned();
+        let dimension = lp.common.lv.dim().id().to_owned();
         // isPlayerInCurrentTestDimension
         if test_dimensions.len() <= 1
             && test_dimensions.contains(&dimension)
@@ -82,8 +83,8 @@ impl crate::game::ServerGame<'_> {
             at[0],
             at[1],
             at[2],
-            self.yaw.floor() as i32,
-            self.pitch.floor() as i32
+            lp.common.pl.yaw.floor() as i32,
+            lp.common.pl.pitch.floor() as i32
         );
         let coordinates = link(
             Text::translate(
@@ -98,11 +99,15 @@ impl crate::game::ServerGame<'_> {
             text::GOLD,
             command,
         );
-        self.feedback_unbroadcast(coordinates);
+        self.feedback_unbroadcast(lp, coordinates);
     }
 
     /// `TestCommand.createNewStructure`.
-    pub(in crate::game) fn test_create(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game) fn test_create(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let int = |name: &str, default: i32| match ctx.get(name) {
             Some(Arg::Int(v)) => *v,
             _ => default,
@@ -125,9 +130,9 @@ impl crate::game::ServerGame<'_> {
         if size.iter().any(|&v| v > 48) {
             return Err(err("commands.test.error.too_large", &[&48]));
         }
-        let at = self.test_position_around();
-        self.create_empty_test(&key, at, size);
-        let padding = self.test_holder_padding(at);
+        let at = self.test_position_around(lp);
+        self.create_empty_test(lp, &key, at, size);
+        let padding = self.test_holder_padding(lp, at);
         let low =
             TestInstanceBlock::structure_pos_of([at.0 + padding, at.1 + padding, at.2 + padding]);
         let bedrock = self
@@ -140,6 +145,7 @@ impl crate::game::ServerGame<'_> {
             for x in low[0]..low[0] + size[0] {
                 for z in low[2]..low[2] + size[2] {
                     self.set_test_block_state(
+                        lp,
                         (x, low[1], z),
                         "minecraft:bedrock",
                         sunrise_world::level::flags::UPDATE_ALL,
@@ -147,8 +153,8 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         }
-        let name = self.test_name(at);
-        self.feedback(Text::translate("commands.test.create.success", &[name]));
+        let name = self.test_name(lp, at);
+        self.feedback(lp, Text::translate("commands.test.create.success", &[name]));
         Ok(1)
     }
 }
@@ -157,6 +163,7 @@ impl crate::game::ServerGame<'_> {
     /// `StructureUtils.createNewEmptyTest`.
     pub(in crate::game::server_side) fn create_empty_test(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         key: &str,
         at: Pos,
         size: [i32; 3],
@@ -169,19 +176,20 @@ impl crate::game::ServerGame<'_> {
             corner,
             [0, 1, 2].map(|i| corner[i] + size[i] - 1),
         );
-        self.clear_test_space(&area);
+        self.clear_test_space(lp, &area);
         self.set_test_block_state(
+            lp,
             at,
             "minecraft:test_instance_block",
             sunrise_world::level::flags::UPDATE_ALL,
         );
-        if self.test_instance_at(at).is_none() {
-            self.common.world.block_entities.insert(
+        if self.test_instance_at(lp, at).is_none() {
+            lp.common.lv.world.block_entities.insert(
                 at,
                 BlockEntity::TestInstanceBlock(Box::<TestInstanceBlock>::default()),
             );
         }
-        if let Some(block) = self.test_instance_mut(at) {
+        if let Some(block) = self.test_instance_mut(lp, at) {
             block.data.test = Some(key.to_owned());
             block.data.size = size;
             block.data.rotation = Rotation::None;
@@ -189,7 +197,7 @@ impl crate::game::ServerGame<'_> {
             block.data.status = Status::Cleared;
             block.data.error_message = None;
         }
-        self.mark_block_entity_updated(at);
+        self.mark_block_entity_updated(lp, at);
     }
 }
 

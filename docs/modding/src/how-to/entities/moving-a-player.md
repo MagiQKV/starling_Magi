@@ -66,8 +66,8 @@ A general type can supply a reaction to `declare_general_entity`; pass `None` to
 
 The client moves its own player and driven vehicles. Write a prediction (a conveyor moving a player, boots
 that hover) from `player_tick_pre` on `HostSide::Client`, when `host.local_player() == Some(event.player)`,
-calling `event.player.entity().move_by(host, delta, MoveCause::SelfMovement)`, `set_pos`,
-`set_delta_movement`, `push`, `set_on_ground`, or `reset_fall_distance`. None of these sends a packet; the
+calling `move_by(host, delta, MoveCause::SelfMovement)`, `set_pos`,
+`set_delta_movement`, `push`, `set_on_ground`, or `reset_fall_distance` on `event.player.body(host)?.entity()`. None of these sends a packet; the
 normal position report carries the movement and ground flag, and the server checks the report as usual.
 
 On either side, `player.supporting_block(host)` returns the player's recorded support block,

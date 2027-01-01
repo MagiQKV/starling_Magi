@@ -54,7 +54,7 @@ pub(crate) fn take_events() -> Vec<String> {
 }
 
 pub(crate) fn rpm_of(nbt: &Compound) -> i32 {
-    match nbt.get(&"rpm".into()) {
+    match nbt.get_str("rpm") {
         Some(Tag::Int(rpm)) => *rpm,
         _ => -1,
     }
@@ -186,10 +186,11 @@ pub(crate) fn rpm(rpm: i32) -> Compound {
 #[cfg(feature = "client")]
 pub(crate) fn frame(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     steps: u32,
 ) -> Vec<String> {
-    game.side_update_world();
-    game.client_tick_steps(steps, None).unwrap();
+    game.side_update_world(lp);
+    game.client_tick_steps(lp, steps, None).unwrap();
     take_events()
 }
 
@@ -240,34 +241,36 @@ fn a_server_never_ticks_a_client_ticker() {
         .join(format!("block-entity-client-tick-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&saves);
     with_game_at(prepared_root(), |game| {
-        game.load_world(request(&saves)).unwrap();
-        game.set_allow_commands(true);
-        assert!(game.run_command("forceload add 1600 1600"));
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !game.world.chunks.contains_key(&CHUNK) || game.server.streaming.busy() {
-            assert!(Instant::now() < deadline, "chunk {CHUNK:?} did not load");
-            game.server.streaming.wait(Duration::from_millis(5));
-            game.side_update_world();
-        }
-        game.tick_world(true).unwrap();
-        for ([x, y, z], block) in [(HUMS[0], HUM), (QUIET_AT, QUIET)] {
-            assert!(game.run_command(&format!("setblock {x} {y} {z} {block}")));
-        }
-        for _ in 0..5 {
-            game.tick_world(true).unwrap();
-        }
-        let [x, y, z] = HUMS[0];
-        assert!(
-            matches!(
-                game.world.block_entities.get(&(x, y, z)),
-                Some(BlockEntity::Mod(_))
-            ),
-            "the hum was placed"
-        );
-        assert!(
-            !take_events().iter().any(|e| e.starts_with("tick")),
-            "a server told a client tick"
-        );
+        game.with_turn(|game, lp| {
+            game.load_world(lp, request(&saves)).unwrap();
+            game.set_allow_commands(true);
+            assert!(game.run_command(lp, "forceload add 1600 1600"));
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !lp.common.lv.world.chunks.contains_key(&CHUNK) || lp.lv.streaming.busy() {
+                assert!(Instant::now() < deadline, "chunk {CHUNK:?} did not load");
+                lp.lv.streaming.wait(Duration::from_millis(5));
+                game.side_update_world(lp);
+            }
+            game.tick_world(lp, true).unwrap();
+            for ([x, y, z], block) in [(HUMS[0], HUM), (QUIET_AT, QUIET)] {
+                assert!(game.run_command(lp, &format!("setblock {x} {y} {z} {block}")));
+            }
+            for _ in 0..5 {
+                game.tick_world(lp, true).unwrap();
+            }
+            let [x, y, z] = HUMS[0];
+            assert!(
+                matches!(
+                    lp.common.lv.world.block_entities.get(&(x, y, z)),
+                    Some(BlockEntity::Mod(_))
+                ),
+                "the hum was placed"
+            );
+            assert!(
+                !take_events().iter().any(|e| e.starts_with("tick")),
+                "a server told a client tick"
+            );
+        });
     });
     let _ = std::fs::remove_dir_all(&saves);
 }

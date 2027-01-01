@@ -447,7 +447,7 @@ pub struct Title {
     connect_request: Option<String>,
     /// EditWorldScreen's and WorldOpenFlows' `SystemToast` and its slide.
     pending_toast: Option<WorldToast>,
-    icons: RefCell<std::collections::HashMap<PathBuf, (std::time::SystemTime, Option<Vec<u8>>)>>,
+    icons: RefCell<crate::fast_hash::FxHashMap<PathBuf, (std::time::SystemTime, Option<Vec<u8>>)>>, // LOOKUP
     splash: Option<String>,
     /// `SplashManager.getSplash` rolled the player's own name instead of a list entry.
     splash_you: bool,
@@ -840,7 +840,7 @@ impl Title {
             open_request: None,
             connect_request: None,
             pending_toast: None,
-            icons: RefCell::new(std::collections::HashMap::new()),
+            icons: RefCell::new(crate::fast_hash::FxHashMap::default()),
             splash: choose_splash(splashes, splash_index, (today.month(), today.day())),
             splash_you,
             recent: std::cell::RefCell::new(None),
@@ -2341,7 +2341,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 return (Action::Credits, true, true);
             }
         }
-        let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut counts = crate::fast_hash::FxHashMap::<String, u32>::default(); // LOOKUP
         let hit = self
             .buttons(w, h)
             .into_iter()
@@ -3172,8 +3172,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         if let Some(id) = self.focused_button {
             let (w, h) = size;
             let buttons = self.buttons(w, h);
-            let mut counts: std::collections::HashMap<String, u32> =
-                std::collections::HashMap::new();
+            let mut counts = crate::fast_hash::FxHashMap::<String, u32>::default(); // LOOKUP
             if let Some(b) = buttons.into_iter().find(|b| {
                 let label = b.display_text();
                 let key = crate::widgets::stable_key_from_text(label.as_ref());

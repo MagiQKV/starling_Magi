@@ -6,6 +6,7 @@ use sunrise_sim::advancements as a;
 /// One `item_used_on_block` advancement per stick count the tool must have.
 pub(crate) fn install_criteria(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     counts: &[u32],
     item: &str,
 ) {
@@ -40,5 +41,5 @@ pub(crate) fn install_criteria(
         });
     }
     game.adv.tree = Arc::new(tree);
-    game.adv.loaded = true;
+    lp.common.pl.adv_loaded = true;
 }

@@ -207,18 +207,29 @@ pub fn item_listens(hook: HookId, id: &str) -> bool {
     if !has_part_hook(hook) {
         return false;
     }
-    parts(hook, "item routing")
+    let Ok(parts) = try_parts(hook, "item routing") else {
+        return true;
+    };
+    parts.for_hook(hook).is_some_and(|table| {
+        let Some(names) = crate::content::registry_keys::resolved_items().get() else {
+            return true;
+        };
+        let key = names.slots.get(id).copied().map(crate::ItemKey);
+        !table.item_key(key).is_empty()
+    })
+}
+
+/// Whether this item key's resolved Parts subscribe to `hook`, before boundary conversion.
+pub fn item_key_listens(hook: HookId, key: crate::ItemKey) -> bool {
+    if !has_part_hook(hook) {
+        return false;
+    }
+    let Ok(parts) = try_parts(hook, "item routing") else {
+        return true;
+    };
+    parts
         .for_hook(hook)
-        .is_some_and(|table| {
-            let key = crate::content::registry_keys::resolved_items()
-                .get()
-                .unwrap_or(&requested_keys().items)
-                .slots
-                .get(id)
-                .copied()
-                .map(crate::ItemKey);
-            !table.item_key(key).is_empty()
-        })
+        .is_some_and(|table| !table.item_key(Some(key)).is_empty())
 }
 
 /// Registrar operations for items.
@@ -291,4 +302,84 @@ impl ItemsCapabilityProviders for InstalledProviders {
         let part = installed()?.keys.place_providers.get(name)?;
         crate::mod_index_on(part.mod_index).then(|| (part.provider.clone(), part.mod_id))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn item_listens_guards_fall_through_before_resolution_and_missing_tags_then_filter_by_key() {
+    std::thread::spawn(|| {
+        struct DamageProbe;
+        #[mod_api::sunrise_part]
+        impl ItemPart for DamageProbe {
+            fn damage_item(
+                &self,
+                _: &mut dyn ServerHost,
+                _: &mut crate::DamageItemEvent<'_>,
+            ) -> crate::Flow {
+                crate::Flow::Continue
+            }
+        }
+
+        struct RestoreParts(Option<&'static Installed>);
+        impl Drop for RestoreParts {
+            fn drop(&mut self) {
+                TEST_PARTS.set(self.0);
+            }
+        }
+
+        let mut installed = Installed::default();
+        let stick_slot = installed
+            .registry_keys
+            .items
+            .request("probe", "minecraft:stick")
+            .unwrap();
+        let attached = Attached::<dyn ItemPart> {
+            mod_id: "probe",
+            mod_index: 0,
+            order: 0,
+            type_name: "DamageProbe",
+            part: Arc::new(DamageProbe),
+            panicked: Default::default(),
+        };
+        installed
+            .keys
+            .items
+            .insert("minecraft:stick".into(), vec![attached]);
+        installed
+            .keys
+            .index_hooks(&installed.registry_keys, None, None, None);
+        installed.hook_bits = installed.keys.hooks.iter().map(Option::is_some).collect();
+        installed.tag_hook_bits = vec![false; HOOK_COUNT];
+        let leaked: &'static Installed = Box::leak(Box::new(installed));
+        let _restore = RestoreParts(TEST_PARTS.replace(Some(leaked)));
+
+        // Before resolve_items completes, string-based lookup falls through conservatively.
+        assert!(item_listens(HookId::DamageItem, "minecraft:diamond"));
+        assert!(!item_listens(HookId::InventoryTick, "minecraft:diamond"));
+
+        crate::content::registry_keys::resolve_items(["minecraft:stick", "minecraft:diamond"])
+            .unwrap();
+        let stick_key = crate::content::registry_keys::item_key("minecraft:stick").unwrap();
+        let diamond_key = crate::content::registry_keys::item_key("minecraft:diamond").unwrap();
+        assert_eq!(stick_key, crate::ItemKey(stick_slot));
+        assert!(item_listens(HookId::DamageItem, "minecraft:stick"));
+        assert!(!item_listens(HookId::DamageItem, "minecraft:diamond"));
+        assert!(item_key_listens(HookId::DamageItem, stick_key));
+        assert!(!item_key_listens(HookId::DamageItem, diamond_key));
+
+        // Missing resolved tag context falls through conservatively instead of panicking.
+        let mut tagged = Installed {
+            hook_bits: vec![false; HOOK_COUNT],
+            tag_hook_bits: vec![false; HOOK_COUNT],
+            ..Installed::default()
+        };
+        tagged.hook_bits[HookId::DamageItem as usize] = true;
+        tagged.tag_hook_bits[HookId::DamageItem as usize] = true;
+        let tagged_ref: &'static Installed = Box::leak(Box::new(tagged));
+        let _restore_tagged = RestoreParts(TEST_PARTS.replace(Some(tagged_ref)));
+        assert!(item_listens(HookId::DamageItem, "minecraft:diamond"));
+        assert!(item_key_listens(HookId::DamageItem, diamond_key));
+    })
+    .join()
+    .unwrap();
 }

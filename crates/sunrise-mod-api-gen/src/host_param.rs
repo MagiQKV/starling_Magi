@@ -38,8 +38,13 @@ impl HostArgument {
                 receiver.into()
             }
             Self::SharedReborrow => format!("&*{receiver}"),
-            Self::SharedGame if split => format!("{receiver}.as_host()"),
-            Self::GameSide if split => format!("{receiver}.host_side()"),
+            // the game answers a host through its view of the game and the turn the caller holds
+            Self::SharedGame if split => {
+                format!("crate::game::SideAtRef::as_host(&{receiver}.at_ref(lp))")
+            }
+            Self::GameSide if split => {
+                format!("crate::game::SideAt::host_side(&mut {receiver}.at(lp))")
+            }
             Self::SharedGame => format!("crate::game::Side::as_host({receiver})"),
             Self::GameSide => format!("super::execution_role::host_side({receiver})"),
             Self::LevelSide => format!("super::mod_api_host::level_side({receiver})"),

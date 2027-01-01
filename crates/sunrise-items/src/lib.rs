@@ -22,6 +22,7 @@ pub mod item_nbt;
 pub mod items;
 pub mod kinetic_weapon;
 mod loot_candidate;
+pub mod loot_caps;
 #[cfg(test)]
 mod loot_predicate_tests;
 mod loot_tags;
@@ -37,4 +38,5 @@ pub mod random_sequences;
 pub mod recipe_filters;
 pub mod recipe_sources;
 pub mod use_animation;
+pub use loot_candidate::LootCandidate;
 pub use sunrise_game_data::Result;

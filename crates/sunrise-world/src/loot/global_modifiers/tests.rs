@@ -2,7 +2,11 @@ use super::*;
 use serde_json::json;
 struct Identity;
 impl ModifierApply for Identity {
-    fn apply(&self, _: &mut dyn ModifierRoll, _: &mut dyn LootListAccess) -> Result<(), String> {
+    fn apply(
+        &self,
+        _: &mut dyn ModifierRoll<'_>,
+        _: &mut dyn LootListAccess,
+    ) -> Result<(), String> {
         Ok(())
     }
 }
@@ -76,7 +80,7 @@ fn winning_files_mask_lower_readers_and_fail_independently() {
     ));
     let conditions = LoadConditions::vanilla();
     let mut diagnostics = Vec::new();
-    let bindings = crate::loot::types::Bindings::default();
+    let base = crate::loot::default_generation();
     let generation = GlobalLootModifiers::load(
         files,
         &conditions,
@@ -92,9 +96,13 @@ fn winning_files_mask_lower_readers_and_fail_independently() {
                     .get("condition")
                     .cloned()
                     .map(|node| {
-                        bindings
-                            .prepare_condition(node, &format!("loot_modifier {id} $.condition"))
-                            .map_err(|e| e.to_string())
+                        base.bind_inline(
+                            crate::loot::bind::InlineKind::Condition,
+                            &node,
+                            &crate::loot::EmptySources,
+                            &format!("loot_modifier {id} $.condition"),
+                        )
+                        .map_err(|e| e.to_string())
                     })
                     .transpose()?,
                 apply: Arc::new(Identity),

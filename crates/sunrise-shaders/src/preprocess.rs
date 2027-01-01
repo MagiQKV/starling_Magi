@@ -24,7 +24,7 @@ use crate::Pack;
 use crate::condition::{self, Conditionals, split_directive};
 use crate::pack::normalize;
 
-const MAX_DEPTH: usize = 10;
+pub(crate) const MAX_DEPTH: usize = 10;
 /// The most bytes of code a stage may grow to, and what the translator lets naga read of it
 /// (`sunrise_mod_pipeline::guard::refusal_within`).
 pub(crate) const MAX_STAGE_BYTES: usize = 4 << 20;
@@ -244,8 +244,14 @@ pub(crate) fn check_line_count(code: &str, origins: usize) -> Result<(), String>
 /// If the stage cannot be read, its empty source and refusal both point at the stage file
 /// with no line number.
 pub fn preprocess(pack: &Pack, path: &str, macros: &Macros) -> Preprocessed {
+    if pack.cancelled() {
+        return Preprocessed::from_source(path, "");
+    }
     let mut run = Run::new(pack, path, macros, None);
     run.file(path, 0, Origin::default());
+    if pack.cancelled() {
+        return Preprocessed::from_source(path, "");
+    }
     // Empty source still has one line. An unreadable file has no authored line to point to.
     if run.lines.is_empty() {
         run.lines.push(Origin::default());
@@ -283,10 +289,16 @@ pub(crate) fn first_lookup(
     names: &[&str],
     texts: &mut Texts,
 ) -> Option<(String, u32)> {
+    if pack.cancelled() {
+        return None;
+    }
     let mut run = Run::new(pack, path, macros, Some(Scan { names, found: None }));
     run.texts = std::mem::take(texts);
     run.file(path, 0, Origin::default());
     *texts = std::mem::take(&mut run.texts);
+    if pack.cancelled() {
+        return None;
+    }
     let (file, line) = run.scan?.found?;
     Some((run.files[file].clone(), line))
 }
@@ -299,6 +311,358 @@ struct Scan<'n> {
     names: &'n [&'n str],
     /// The first directive that looked one up: its file (an index into the run's files) and line.
     found: Option<(usize, u32)>,
+}
+
+const MAX_INCLUDE_DIRECTIVE_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IncludeLineState {
+    LeadingWhitespace,
+    DirectivePrefix,
+    IncludeSpace,
+    IncludeOperand,
+    Skip,
+}
+
+#[doc = "Stream comment-stripped borrowed fragments from `text`, calling `emit(fragment, end_of_line, has_next)` for each fragment without allocating per physical line; optionally captures block-comment bodies into `comments`."]
+fn visit_stripped_lines<'a>(
+    text: &'a str,
+    mut comments: Option<&mut Vec<(usize, String)>>,
+    mut emit: impl FnMut(&'a str, bool, bool),
+) {
+    let mut rest = text;
+    let mut line = 0usize;
+    let mut in_block = false;
+    let mut in_line = false;
+    let mut block_start = 0usize;
+    let mut block_body = String::new();
+    let mut finished = false;
+    while !finished {
+        let (raw_with_cr, next_rest) = match rest.find('\n') {
+            Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+            None => (rest, None),
+        };
+        let has_next = match next_rest {
+            Some(next) => {
+                rest = next;
+                true
+            }
+            None => {
+                rest = "";
+                finished = true;
+                false
+            }
+        };
+        let current_line = line;
+        line += 1;
+
+        if in_line {
+            in_line = raw_with_cr.trim_end_matches('\r').ends_with('\\');
+            emit("", true, has_next);
+            continue;
+        }
+        if !in_block && !raw_with_cr.as_bytes().contains(&b'/') {
+            emit(raw_with_cr.trim_end_matches('\r'), true, has_next);
+            continue;
+        }
+        let mut cursor = raw_with_cr;
+        while !cursor.is_empty() {
+            if in_block {
+                if let Some(end) = cursor.find("*/") {
+                    if let Some(comments) = comments.as_deref_mut() {
+                        block_body.push_str(&cursor[..end]);
+                        comments.push((block_start, std::mem::take(&mut block_body)));
+                    }
+                    in_block = false;
+                    cursor = &cursor[end + 2..];
+                } else {
+                    if comments.is_some() {
+                        block_body.push_str(cursor);
+                        if has_next {
+                            block_body.push('\n');
+                        }
+                    }
+                    break;
+                }
+            } else if let Some(at) = cursor.find('/') {
+                let (before, from) = cursor.split_at(at);
+                if let Some(body) = from.strip_prefix("//") {
+                    let trimmed = before.trim_end_matches('\r');
+                    if !trimmed.is_empty() {
+                        emit(trimmed, false, has_next);
+                    }
+                    in_line = body.trim_end_matches('\r').ends_with('\\');
+                    break;
+                } else if let Some(after) = from.strip_prefix("/*") {
+                    if !before.is_empty() {
+                        emit(before, false, has_next);
+                    }
+                    emit(" ", false, has_next);
+                    if let Some(end) = after.find("*/") {
+                        if let Some(comments) = comments.as_deref_mut() {
+                            comments.push((current_line, after[..end].to_owned()));
+                        }
+                        cursor = &after[end + 2..];
+                    } else {
+                        in_block = true;
+                        block_start = current_line;
+                        if comments.is_some() {
+                            block_body.clear();
+                            block_body.push_str(after);
+                            if has_next {
+                                block_body.push('\n');
+                            }
+                        }
+                        break;
+                    }
+                } else {
+                    if !before.is_empty() {
+                        emit(before, false, has_next);
+                    }
+                    emit("/", false, has_next);
+                    cursor = &from[1..];
+                }
+            } else {
+                let trimmed = cursor.trim_end_matches('\r');
+                if !trimmed.is_empty() {
+                    emit(trimmed, false, has_next);
+                }
+                break;
+            }
+        }
+        if !has_next && in_block {
+            if let Some(comments) = comments.as_deref_mut() {
+                comments.push((block_start, std::mem::take(&mut block_body)));
+            }
+            in_block = false;
+        }
+        emit("", true, has_next);
+    }
+}
+
+#[doc = "The pack-relative targets of `#include` directives in `text`, resolved via the same comment-stripping, logical-line continuation, and directive-token rules as [`preprocess`] in bounded memory."]
+pub fn include_targets(from_file: &str, text: &str) -> Vec<String> {
+    if !text.contains("include") && !text.contains('\\') {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    let mut state = IncludeLineState::LeadingWhitespace;
+    let mut scratch = String::new();
+    let mut pending_ws = String::new();
+    let mut pending_ws_overflow = false;
+    let mut pending_bs: usize = 0;
+    visit_stripped_lines(text, None, |seg, end_of_line, has_next| {
+        if end_of_line
+            && state == IncludeLineState::LeadingWhitespace
+            && pending_bs == 0
+            && !seg.ends_with('\\')
+        {
+            if seg.as_bytes().contains(&b'#')
+                && let Some(target) = parse_include_directive(from_file, seg)
+            {
+                targets.push(target);
+            }
+            return;
+        }
+        if !seg.is_empty() {
+            let seg_bs = seg.bytes().rev().take_while(|&b| b == b'\\').count();
+            if seg_bs == seg.len() {
+                pending_bs += seg_bs;
+            } else {
+                flush_backslashes(
+                    &mut pending_bs,
+                    &mut state,
+                    &mut scratch,
+                    &mut pending_ws,
+                    &mut pending_ws_overflow,
+                );
+                push_include_chunk(
+                    &seg[..seg.len() - seg_bs],
+                    &mut state,
+                    &mut scratch,
+                    &mut pending_ws,
+                    &mut pending_ws_overflow,
+                );
+                pending_bs = seg_bs;
+            }
+        }
+        if !end_of_line {
+            return;
+        }
+        if pending_bs > 0 && has_next {
+            pending_bs -= 1;
+            return;
+        }
+        flush_backslashes(
+            &mut pending_bs,
+            &mut state,
+            &mut scratch,
+            &mut pending_ws,
+            &mut pending_ws_overflow,
+        );
+        if state == IncludeLineState::IncludeOperand
+            && let Some(target) = parse_include_directive(from_file, &scratch)
+        {
+            targets.push(target);
+        }
+        state = IncludeLineState::LeadingWhitespace;
+        scratch.clear();
+        pending_ws.clear();
+        pending_ws_overflow = false;
+    });
+    targets
+}
+
+fn parse_include_directive(from_file: &str, line: &str) -> Option<String> {
+    let after = line.trim_start().strip_prefix('#')?;
+    let (word, rest) = split_directive(after)?;
+    if word != "include" || rest.len() > MAX_INCLUDE_DIRECTIVE_BYTES {
+        return None;
+    }
+    let target = rest.trim_matches(|c| c == '"' || c == '<' || c == '>');
+    resolve(from_file, target)
+}
+
+fn flush_backslashes(
+    pending_bs: &mut usize,
+    state: &mut IncludeLineState,
+    scratch: &mut String,
+    pending_ws: &mut String,
+    pending_ws_overflow: &mut bool,
+) {
+    if *pending_bs == 0 {
+        return;
+    }
+    let count = std::mem::take(pending_bs);
+    if *state == IncludeLineState::Skip {
+        return;
+    }
+    if *state == IncludeLineState::LeadingWhitespace {
+        *state = IncludeLineState::Skip;
+        return;
+    }
+    for _ in 0..count {
+        push_include_chunk("\\", state, scratch, pending_ws, pending_ws_overflow);
+        if *state == IncludeLineState::Skip {
+            break;
+        }
+    }
+}
+
+fn push_include_chunk(
+    chunk: &str,
+    state: &mut IncludeLineState,
+    scratch: &mut String,
+    pending_ws: &mut String,
+    pending_ws_overflow: &mut bool,
+) {
+    if chunk.is_empty() || *state == IncludeLineState::Skip {
+        return;
+    }
+    let mut rest = chunk;
+    if *state == IncludeLineState::LeadingWhitespace {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !trimmed.starts_with('#') {
+            *state = IncludeLineState::Skip;
+            return;
+        }
+        *state = IncludeLineState::DirectivePrefix;
+        scratch.push('#');
+        rest = &trimmed[1..];
+        if rest.is_empty() {
+            return;
+        }
+    }
+    if *state == IncludeLineState::DirectivePrefix {
+        // Match `split_directive`: skip leading whitespace, read ASCII keyword, require separator space.
+        if scratch.len() == 1 {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                return;
+            }
+        }
+        let word_end = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let word_part = &rest[..word_end];
+        let after_word = &rest[word_end..];
+        if scratch.len() - 1 + word_part.len() > "include".len() {
+            *state = IncludeLineState::Skip;
+            scratch.clear();
+            return;
+        }
+        scratch.push_str(word_part);
+        let word = &scratch[1..];
+        if word_end < rest.len() {
+            if word == "include" && after_word.starts_with(char::is_whitespace) {
+                scratch.push(' ');
+                *state = IncludeLineState::IncludeSpace;
+                rest = after_word;
+            } else {
+                *state = IncludeLineState::Skip;
+                scratch.clear();
+                return;
+            }
+        } else if !"include".starts_with(word) {
+            *state = IncludeLineState::Skip;
+            scratch.clear();
+            return;
+        } else {
+            return;
+        }
+    }
+    if *state == IncludeLineState::IncludeSpace {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return;
+        }
+        *state = IncludeLineState::IncludeOperand;
+    }
+    if *state == IncludeLineState::IncludeOperand {
+        const PREFIX_LEN: usize = "#include ".len();
+        let trimmed_end = rest.trim_end();
+        let trailing_ws = &rest[trimmed_end.len()..];
+        if !trimmed_end.is_empty() {
+            if *pending_ws_overflow
+                || (scratch.len() - PREFIX_LEN) + pending_ws.len() + trimmed_end.len()
+                    > MAX_INCLUDE_DIRECTIVE_BYTES
+            {
+                *state = IncludeLineState::Skip;
+                scratch.clear();
+                pending_ws.clear();
+                *pending_ws_overflow = false;
+                return;
+            }
+            if !pending_ws.is_empty() {
+                scratch.push_str(pending_ws);
+                pending_ws.clear();
+            }
+            scratch.push_str(trimmed_end);
+        }
+        if !trailing_ws.is_empty() && !*pending_ws_overflow {
+            if pending_ws.len() + trailing_ws.len() > MAX_INCLUDE_DIRECTIVE_BYTES {
+                pending_ws.clear();
+                *pending_ws_overflow = true;
+            } else {
+                pending_ws.push_str(trailing_ws);
+            }
+        }
+    }
+}
+
+/// Join one preprocessor logical line, returning the next physical line after it.
+fn logical_line(lines: &[&str], start: usize) -> (String, usize) {
+    let mut n = start;
+    let mut line = lines[n].to_owned();
+    while line.ends_with('\\') && n + 1 < lines.len() {
+        line.pop();
+        n += 1;
+        line.push_str(lines[n]);
+    }
+    (line, n + 1)
 }
 
 struct Run<'p> {
@@ -341,12 +705,15 @@ impl<'p> Run<'p> {
         }
     }
 
-    /// A scan found what it looks for, or the stage is full: the read stops.
+    /// A scan found what it looks for, the stage is full, or the pack was cancelled.
     fn done(&self) -> bool {
-        self.full || self.scan.as_ref().is_some_and(|s| s.found.is_some())
+        self.full || self.pack.cancelled() || self.scan.as_ref().is_some_and(|s| s.found.is_some())
     }
 
     fn file(&mut self, path: &str, depth: usize, from: Origin) {
+        if self.pack.cancelled() {
+            return;
+        }
         // A scan keeps no comment: its files are kept without them.
         let scanning = self.scan.is_some();
         let cached = self.texts.entry(path.to_owned()).or_insert_with(|| {
@@ -357,6 +724,9 @@ impl<'p> Run<'p> {
                 text.into()
             })
         });
+        if self.pack.cancelled() {
+            return;
+        }
         let Some(text) = cached.clone() else {
             return self.diagnose(from, &format!("can't find `{path}`"));
         };
@@ -380,13 +750,8 @@ impl<'p> Run<'p> {
         let mut n = 0;
         while n < lines.len() && !self.done() {
             let first = n;
-            let mut line = lines[n].to_owned();
-            while line.ends_with('\\') && n + 1 < lines.len() {
-                line.pop();
-                n += 1;
-                line.push_str(lines[n]);
-            }
-            n += 1;
+            let (mut line, next) = logical_line(&lines, n);
+            n = next;
             // A macro call's arguments may span lines: they join the line the call starts on.
             // Telling whether a call goes on expands the line so far, from the file's work too,
             // so a joined line spends its work up to twice.
@@ -474,6 +839,12 @@ impl<'p> Run<'p> {
             "define" => self.define(rest, origin),
             "undef" => self.macros.undef(rest),
             "include" => {
+                if rest.len() > MAX_INCLUDE_DIRECTIVE_BYTES {
+                    return self.diagnose(
+                        origin,
+                        &format!("include directive exceeds {MAX_INCLUDE_DIRECTIVE_BYTES} bytes"),
+                    );
+                }
                 let target = rest.trim_matches(|c| c == '"' || c == '<' || c == '>');
                 match resolve(path, target) {
                     _ if depth + 1 >= MAX_DEPTH => self.diagnose(
@@ -547,45 +918,16 @@ fn resolve(from_file: &str, target: &str) -> Option<String> {
     }
 }
 
-/// `text` with comments replaced by spaces (new lines kept, so line numbers hold), and the body of
-/// each block comment with the index of the line it starts on.
+#[doc = "`text` with comments replaced by spaces (new lines kept, so line numbers hold), and the body of each block comment with the index of the line it starts on."]
 fn strip_comments(text: &str) -> (String, Vec<(usize, String)>) {
     let mut out = String::with_capacity(text.len());
     let mut comments = Vec::new();
-    let (mut rest, mut line) = (text, 0);
-    while let Some(at) = rest.find('/') {
-        let (before, from) = rest.split_at(at);
-        out.push_str(before);
-        line += before.matches('\n').count();
-        if let Some(body) = from.strip_prefix("//") {
-            // A line comment ending in a backslash includes the next line (GLSL 4.60, 3.4; Iris
-            // does so too): such a comment runs on. Its line breaks stay.
-            let mut end = body.len();
-            for (at, _) in body.match_indices('\n') {
-                if !body[..at].trim_end_matches('\r').ends_with('\\') {
-                    end = at;
-                    break;
-                }
-            }
-            let joined = body[..end].matches('\n').count();
-            line += joined;
-            out.extend(std::iter::repeat_n('\n', joined));
-            rest = &body[end..];
-        } else if let Some(body) = from.strip_prefix("/*") {
-            let end = body.find("*/").unwrap_or(body.len());
-            let comment = &body[..end];
-            comments.push((line, comment.to_owned()));
-            let newlines = comment.matches('\n').count();
-            line += newlines;
-            out.push(' ');
-            out.extend(std::iter::repeat_n('\n', newlines));
-            rest = body.get(end + 2..).unwrap_or("");
-        } else {
-            out.push('/');
-            rest = &from[1..];
+    visit_stripped_lines(text, Some(&mut comments), |frag, end_of_line, has_next| {
+        out.push_str(frag);
+        if end_of_line && has_next {
+            out.push('\n');
         }
-    }
-    out.push_str(rest);
+    });
     (out, comments)
 }
 
@@ -636,6 +978,44 @@ mod tests {
             ]
         );
         assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
+    }
+
+    #[test]
+    fn include_targets_ignore_trailing_line_comments() {
+        assert_eq!(
+            include_targets(
+                "world0/program/main.fsh",
+                "#include \"../lib/common.glsl\" // shared helpers\n#include </root.glsl> /* root */\n#include \\\n  \"../lib/continued.glsl\"\n#define KEEP 1\n"
+            ),
+            [
+                "world0/lib/common.glsl",
+                "root.glsl",
+                "world0/lib/continued.glsl"
+            ]
+        );
+    }
+
+    #[test]
+    fn continued_include_targets_match_preprocessor_dispatch() {
+        let p = run(&[
+            (
+                "program/final.fsh",
+                "#version 330\n#include \\\n  \"shared/continued.glsl\"\nvoid main() {}\n",
+            ),
+            ("program/shared/continued.glsl", "float continued;\n"),
+        ]);
+        assert_eq!(
+            p.files,
+            ["program/final.fsh", "program/shared/continued.glsl"]
+        );
+        assert!(p.code().contains("float continued;"));
+        assert_eq!(
+            include_targets(
+                "program/final.fsh",
+                "#include \\\n  \"shared/continued.glsl\"\n"
+            ),
+            ["program/shared/continued.glsl"]
+        );
     }
 
     #[test]
@@ -1220,5 +1600,112 @@ mod tests {
         let at: Vec<u32> = p.warnings.iter().map(|d| d.origin.line).collect();
         assert_eq!(at, [1, 4]);
         assert!(code_lines(&p).is_empty());
+    }
+
+    #[test]
+    fn streaming_include_targets_matches_comment_and_continuation_rules() {
+        let reference = |from_file: &str, text: &str| -> Vec<String> {
+            let (stripped, _) = strip_comments(text);
+            let lines: Vec<&str> = stripped
+                .split('\n')
+                .map(|line| line.trim_end_matches('\r'))
+                .collect();
+            let mut out = Vec::new();
+            let mut n = 0;
+            while n < lines.len() {
+                let (line, next) = logical_line(&lines, n);
+                n = next;
+                if let Some(target) = parse_include_directive(from_file, &line) {
+                    out.push(target);
+                }
+            }
+            out
+        };
+        let huge_define = format!(
+            "#define HUGE \\\n{}1\n#include \"after_huge_define.cfg\"\n",
+            "  + 1 \\\n".repeat(4_000)
+        );
+        let wide_trivia = format!(
+            "#include{}\"wide_trivia.cfg\"{}// comment\n",
+            " ".repeat(6_000),
+            " ".repeat(6_000),
+        );
+        let cases = [
+            "\
+            #version 150\n\
+            #include \"plain.glsl\"\n\
+            #include \\\n  \"sub/continued.cfg\" // trailing comment\n\
+            /* block comment\n\
+            #include \"inside_block.glsl\"\n\
+            */ #include \"after_block.glsl\"\n\
+            // line comment \\\n\
+            #include \"after_continued_comment.glsl\"\n\
+            int x = 1; \\\n\
+            #include \"after_continued_code.glsl\"\n\
+            #define FOO 1 \\\n\
+            #include \"after_continued_define.glsl\"\n\
+            #include \"with_inline.glsl\" /* ok */ // trailing\n",
+            "   \\\n#include \"leading_splice.cfg\"\n",
+            "   /* comment */ \\\n#include \"comment_leading_splice.cfg\"\n",
+            "#\\\ninclude \\\n\"split_keyword.cfg\"\n",
+            "\\\n\n#include \"after_blank_splice.cfg\"\n",
+            "#include \"before_comment_splice.cfg\" \\ // comment\n#include \"next_line.cfg\"\n",
+            "#include \"eof_backslash.cfg\"\\",
+            "#inc\\\r// discarded\nlude \"lib/settings.cfg\"\n",
+            "#inc\\\\\n\nlude \"lib/settings.cfg\"\n",
+            "#define X \\\\\n\n#include \"lib/decoy.cfg\"\n",
+            "#include \"lib/my \\\nsettings.cfg\"\n",
+            "#include\"lib/decoy.cfg\"\\\n\n",
+            wide_trivia.as_str(),
+            huge_define.as_str(),
+        ];
+        for source in cases {
+            assert_eq!(
+                include_targets("world0/final.fsh", source),
+                reference("world0/final.fsh", source),
+                "streaming include_targets diverged on:\n{source:.120}"
+            );
+        }
+        assert_eq!(
+            include_targets("world0/final.fsh", "#include \"lib/my \\\nsettings.cfg\"\n"),
+            vec!["world0/lib/my settings.cfg"]
+        );
+        assert!(include_targets("world0/final.fsh", "#include\"lib/decoy.cfg\"\\\n\n").is_empty());
+        assert_eq!(
+            include_targets(
+                "world0/final.fsh",
+                "#inc\\\r// discarded\nlude \"lib/settings.cfg\"\n"
+            ),
+            vec!["world0/lib/settings.cfg"]
+        );
+        assert_eq!(
+            include_targets(
+                "world0/final.fsh",
+                "#inc\\\\\n\nlude \"lib/settings.cfg\"\n"
+            ),
+            vec!["world0/lib/settings.cfg"]
+        );
+        assert!(
+            include_targets(
+                "world0/final.fsh",
+                "#define X \\\\\n\n#include \"lib/decoy.cfg\"\n"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            include_targets("world0/final.fsh", &wide_trivia),
+            vec!["world0/wide_trivia.cfg"]
+        );
+        assert_eq!(
+            include_targets(
+                "world0/final.fsh",
+                "   \\\n#include \"leading_splice.cfg\"\n"
+            ),
+            vec!["world0/leading_splice.cfg"]
+        );
+        assert_eq!(
+            include_targets("world0/final.fsh", &huge_define),
+            vec!["world0/after_huge_define.cfg"]
+        );
     }
 }

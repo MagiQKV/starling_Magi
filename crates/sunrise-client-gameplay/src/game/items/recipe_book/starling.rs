@@ -8,8 +8,11 @@ use super::*;
 impl crate::game::ClientGame<'_> {
     /// Starling: the search box while it takes the keys, for the keyboard's editor on Android
     /// (touch/text_mirror.rs).
-    pub(in crate::game) fn recipe_search_box(&mut self) -> Option<&mut EditBox> {
-        if !self.recipe_search_focused() {
+    pub(in crate::game) fn recipe_search_box(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<&mut EditBox> {
+        if !self.recipe_search_focused(lp) {
             return None;
         }
         self.client.recipe_ui.0.search.as_mut()

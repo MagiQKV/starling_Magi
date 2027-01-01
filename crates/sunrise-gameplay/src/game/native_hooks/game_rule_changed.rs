@@ -11,10 +11,11 @@ impl crate::game::ServerGame<'_> {
     /// visits the available rules, including the new value. Server-side.
     pub(in crate::game) fn native_game_rule_changed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         rule: &str,
         value: GameRuleValue,
         actor: Option<PlayerRef>,
     ) {
-        self.fire_game_rule_changed(rule, value, actor);
+        self.fire_game_rule_changed(lp, rule, value, actor);
     }
 }

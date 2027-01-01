@@ -6,19 +6,19 @@ version = 1
 launcher = "smod"
 sources = ["crates/sunrise-mod-package/src"]
 note = ".smod, the manifest and the registry index; the game keeps the content fence"
-surface = "sha256:5faecaa5678375d1d3825448bb4323f8d98326fa437f479b8ae9cdc3048b2c94"
+surface = "sha256:9cb8ffa99b8576a49ad763e16babfbd3c7796c63779e60cbb15972cb3a97b16c"
 
 [[mirror]]
 launcher = "sdk"
 sources = ["crates/sunrise-mod-package/src", "crates/sunrise-native-build/src"]
 note = "the read-only half of the SDK index (sdk.json) and the native-build contract"
-surface = "sha256:02aa8d50ef8f7b90e624ece6e9069a8ff1ae43a552ec1a9a3f0c47f85e3ac7cc"
+surface = "sha256:27d31639d1d272c418b95f6c7f88efa00587cc96643f735a69af0104c72614d0"
 
 [[mirror]]
 launcher = "nbt"
 sources = ["crates/sunrise-core/src/nbt.rs"]
 note = "Java NBT, without SNBT"
-surface = "sha256:359d4a55663d19c5765484bec8cc8ba13cc3117edd0518b489af60c495910509"
+surface = "sha256:3b2ecb4dfd7d3d53b7e3a9ae97f630e203e1f866c48341d03684b7f3ed60d293"
 
 [[mirror]]
 launcher = "resolver"
@@ -66,7 +66,7 @@ surface = "sha256:68a0b858c51ce87dbdbff23945b0ac5b91f3231e1280b2d52f00365fbf43eb
 launcher = "release-verify"
 sources = ["crates/sunrise-release-sign/src"]
 note = "the verification half of the signed checksums"
-surface = "sha256:9805284041207d4a10a0ab2215495abf271526c0f41e33c3c5f6a9cf11ed93d5"
+surface = "sha256:aab883b1d0b96aa9de293529e13e66fbd3f61e8690e54ac106fa8ddf7aae78cd"
 
 [[mirror]]
 launcher = "friends"
@@ -84,4 +84,4 @@ surface = "sha256:b0e4c01feaf3bd1484c95a815b3d5686bcd8d5970e2d011a85d633d6a48bbf
 launcher = "bench"
 sources = ["crates/sunrise-bench/src", "crates/sunrise-perf-format/src"]
 note = "the benchmark report format"
-surface = "sha256:d34eb74bf13f4875a6ec1a9fb885adb50874f6dcd08542f24f74f6bd4540df96"
+surface = "sha256:54eeea102730bb9db717cc58426dc95f48d83ee9aed1511baac14168fe925282"

@@ -1,18 +1,13 @@
 use super::*;
 
 impl crate::game::ServerGame<'_> {
-    /// `EnderDragon.checkWalls` over the head, neck and body. A block that is
-    /// neither air nor `#dragon_transparent` breaks when griefing is allowed
-    /// (`canEntityGrief` for the dragon), its parts let the dragon destroy it
-    /// (unanswered: not `#dragon_immune`), no mod keeps it
-    /// (`LivingDestroyBlockEvent`) and it is not `#dragon_immune`, which a yes
-    /// does not bypass; any other puts the dragon in a wall.
-    pub fn dragon_check_walls(&mut self) {
+    /// `EnderDragon.checkWalls` over the head, neck and body. A block that is neither air nor `#dragon_transparent` breaks when griefing is allowed (`canEntityGrief` for the dragon), its parts let the dragon destroy it (unanswered: not `#dragon_immune`), no mod keeps it (`LivingDestroyBlockEvent`) and it is not `#dragon_immune`, which a yes does not bypass; any other puts the dragon in a wall.
+    pub fn dragon_check_walls(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         let mut in_wall = false;
-        let Some(d) = self.common.entities.dragon.as_ref() else {
+        let Some(d) = dragon_ref(lp) else {
             return;
         };
-        let griefing = self.can_entity_grief(Some(d.id));
+        let griefing = self.can_entity_grief(lp, Some(d.id));
         let boxes = [d.part_box(0), d.part_box(1), d.part_box(2)];
         let dragon_id = d.id;
         let tags = &self.items().block_tags;
@@ -30,14 +25,15 @@ impl crate::game::ServerGame<'_> {
             for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
                 for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
                     for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
-                        let state = self.common.world.block(x, y, z);
+                        let state = lp.common.lv.world.block(x, y, z);
                         let name = &self.common.res.facts().get(state).name;
                         if self.common.res.facts().is_air(state) || transparent.contains(&**name) {
                             continue;
                         }
                         // Griefing, then what the block's parts answer.
                         let is_immune = immune.contains(&**name);
-                        if griefing && self.entity_may_destroy(dragon_id, [x, y, z], !is_immune) {
+                        if griefing && self.entity_may_destroy(lp, dragon_id, [x, y, z], !is_immune)
+                        {
                             removed.push(([x, y, z], is_immune));
                         } else {
                             in_wall = true;
@@ -49,7 +45,7 @@ impl crate::game::ServerGame<'_> {
         // LivingDestroyBlockEvent: a block a mod keeps is still in the wall.
         if !mod_api::__private::mods().is_empty() {
             removed.retain(|&(p, _)| {
-                let kept = !self.may_destroy(dragon_id, "minecraft:ender_dragon", p);
+                let kept = !self.may_destroy(lp, dragon_id, "minecraft:ender_dragon", p);
                 in_wall |= kept;
                 !kept
             });
@@ -59,21 +55,22 @@ impl crate::game::ServerGame<'_> {
             in_wall |= is_immune;
             !is_immune
         });
-        let air = self.common.world.air;
+        let air = lp.common.lv.world.air;
         let broke = !removed.is_empty();
         for (p, _) in removed {
-            let _ = self.level_set(p, air);
+            let _ = self.level_set(lp, p, air);
         }
-        if broke && let Some(d) = self.common.entities.dragon.as_ref() {
+        if broke && let Some(d) = dragon_ref(lp) {
             let p = d.parts[0].0;
             // Level event 2008: an explosion puff where a block broke.
             self.server_particle_at(
+                lp,
                 sunrise_sim::lan::server_effects::ServerParticle::simple(ParticleType::Explosion),
                 [p.x, p.y, p.z],
                 [0.0; 3],
             );
         }
-        if let Some(d) = self.common.entities.dragon.as_mut() {
+        if let Some(d) = dragon_mut(lp) {
             d.in_wall = in_wall;
         }
     }

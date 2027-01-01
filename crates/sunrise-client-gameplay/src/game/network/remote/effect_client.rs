@@ -7,7 +7,11 @@ impl crate::game::ClientGame<'_> {
     /// `ClientPacketListener.handleUpdateMobEffect` (`LivingEntity.forceAddEffect`): for the
     /// player itself, or another living entity the level holds (a mob, another player or an
     /// armor stand). Any other entity, or an effect the registry doesn't name, changes nothing.
-    pub(in crate::game::client_side) fn remote_effect(&mut self, p: &play::UpdateMobEffect) {
+    pub(in crate::game::client_side) fn remote_effect(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: &play::UpdateMobEffect,
+    ) {
         let Some(def) = self.remote_effect_def(p.effect) else {
             return;
         };
@@ -24,7 +28,7 @@ impl crate::game::ClientGame<'_> {
             .as_ref()
             .is_some_and(|r| r.entity_id == p.id)
         {
-            let list = &mut self.common.potions.effects.list;
+            let list = &mut lp.common.pl.potion_effects.list;
             match force_add_effect(list, e, blend, &["darkness", "nausea"]) {
                 Some(e) if e.id == "darkness" => self.client.darkness_blend = darkness_added(e),
                 Some(e) if e.id == "nausea" => {
@@ -36,23 +40,16 @@ impl crate::game::ClientGame<'_> {
             }
             return;
         }
-        let id = p.id as u32;
-        let (list, darkness) = if let Some(m) = self
-            .common
-            .mob_index
-            .get_mut(&mut self.common.entities.mobs, id)
-        {
+        let Some(key) = self.client.replicas.key_by_wire_i32(p.id) else {
+            return;
+        };
+        let bodies = &mut lp.common.lv.bodies;
+        let (list, darkness) = if let Some(m) = bodies.mobs.get_mut(key) {
             (
                 &mut m.extra.client_effects.list,
                 &mut m.extra.darkness_blend,
             )
-        } else if let Some(a) = self
-            .common
-            .entities
-            .armor_stands
-            .iter_mut()
-            .find(|a| a.core.id == id)
-        {
+        } else if let Some(a) = bodies.armor_stands.get_mut(key) {
             (&mut a.client_effects.list, &mut a.darkness_blend)
         } else {
             return;

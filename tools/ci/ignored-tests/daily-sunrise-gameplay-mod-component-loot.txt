@@ -1,0 +1,2 @@
+# Registers component types for its whole process and boots a server fixture in a child process.
+sunrise-gameplay game::server_side::spill::loot_context_tests::a_destroyed_blocks_item_carries_a_mods_components lib daily child-process

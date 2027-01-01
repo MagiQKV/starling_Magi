@@ -2,8 +2,11 @@ use crate::game::ClientGame;
 use mod_api::WorldEpoch;
 
 impl ClientGame<'_> {
-    pub(in crate::game) fn client_lifecycle_open_at(&mut self, epoch: WorldEpoch) {
-        self.client_reset_entity_residency();
+    pub(in crate::game) fn client_lifecycle_open_at(
+        &mut self,
+        _lp: &mut crate::game::ClientTurn,
+        epoch: WorldEpoch,
+    ) {
         self.common.entity_initialization = Default::default();
         if let Some(remote) = &mut self.client.remote {
             remote.clear_attachments();
@@ -19,14 +22,17 @@ impl ClientGame<'_> {
     }
 
     /// Client epochs retire without dispatching server lifecycle hooks.
-    pub(in crate::game) fn client_lifecycle_world_closed(&mut self) {
+    pub(in crate::game) fn client_lifecycle_world_closed(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         self.client.instance_groups.borrow_mut().clear();
         self.client.prepared_items.borrow_mut().clear();
         if let Some(renderer) = &self.client.renderer.0 {
             renderer.clear_mod_meshes();
             renderer.clear_mod_uniforms();
         }
-        self.finish_world_closed_common(|_| {}, |_| {});
+        self.finish_world_closed_common(lp, |_, _| {});
     }
 }
 

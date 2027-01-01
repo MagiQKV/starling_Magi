@@ -2,7 +2,7 @@
 //! Seeded noise registration is supported; serialized codecs and remaining
 //! function kinds are pending.
 use super::*;
-use std::collections::HashMap;
+use crate::fast_hash::FxHashMap;
 mod compiler;
 mod seeded;
 #[cfg(test)]
@@ -399,12 +399,12 @@ struct Entry {
 #[derive(Clone, Debug, Default)]
 pub struct DensityGraph {
     entries: Vec<Entry>,
-    interned: HashMap<(Vec<u64>, bool), FunctionId>,
-    equal: HashMap<Vec<u64>, FunctionId>,
+    interned: FxHashMap<(Vec<u64>, bool), FunctionId>, // LOOKUP
+    equal: FxHashMap<Vec<u64>, FunctionId>,            // LOOKUP
     noises: Vec<seeded::NoiseEntry>,
-    noise_names: HashMap<String, NoiseId>,
+    noise_names: FxHashMap<String, NoiseId>, // LOOKUP
     holders: Vec<FunctionId>,
-    function_names: HashMap<String, FunctionId>,
+    function_names: FxHashMap<String, FunctionId>, // LOOKUP
 }
 impl DensityGraph {
     pub fn new() -> Self {

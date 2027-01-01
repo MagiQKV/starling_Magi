@@ -9,12 +9,13 @@ impl crate::game::ServerGame<'_> {
     /// group size; set it to override the count. Without mods the original draw order is kept.
     pub(in crate::game) fn native_player_spawn_phantoms(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         name: &str,
         pos: [i32; 3],
         result: &mut Option<PhantomSpawnResult>,
         phantoms: &mut Option<i32>,
     ) {
-        self.fire_player_spawn_phantoms(player, name, pos, result, phantoms);
+        self.fire_player_spawn_phantoms(lp, player, name, pos, result, phantoms);
     }
 }

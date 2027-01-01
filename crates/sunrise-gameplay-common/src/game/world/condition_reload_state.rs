@@ -56,7 +56,7 @@ impl WorldBiomeRegistry {
         }
         // Only vanilla holders come from the boot table. Passive mod biomes
         // come from the prepared root selected for this world, not the previous mod inventory.
-        let mut winners: BTreeMap<_, _> = base
+        let mut winners: BTreeMap<_, _> = base // LOOKUP
             .registry_order()
             .into_iter()
             .filter(|id| id.starts_with("minecraft:"))
@@ -66,7 +66,7 @@ impl WorldBiomeRegistry {
             })
             .collect();
         let prepared_mods = sunrise_level::biome::mod_biome_files(root);
-        let mut prepared_only: BTreeSet<_> =
+        let mut prepared_only: BTreeSet<_> = // LOOKUP
             prepared_mods.iter().map(|(id, _)| id.clone()).collect();
         winners.extend(
             prepared_mods
@@ -80,14 +80,15 @@ impl WorldBiomeRegistry {
             winners.insert(id.to_owned(), Cow::Owned(value));
         }
         let modified = sunrise_sim::mod_content::biomes::modified(root);
-        let mut payloads = BTreeMap::new();
-        let mut omitted: BTreeSet<_> = base
+        let mut payloads = BTreeMap::new(); // LOOKUP
+        let mut omitted: BTreeSet<_> = base // LOOKUP
             .registry_order()
             .into_iter()
             .filter(|id| !winners.contains_key(*id))
             .map(str::to_owned)
             .collect();
-        let mut candidates = BTreeSet::new();
+        let mut candidates = BTreeSet::new(); // LOOKUP
+        // ORDER-FREE: sorted keys
         for (id, winner) in winners {
             if !overlay.conditions.allows_id(&winner, KIND, &id) {
                 omitted.insert(id);
@@ -117,10 +118,11 @@ impl WorldBiomeRegistry {
             stack.content.source(),
         );
         let dir = root.join("worldgen");
-        let mut resolved = BTreeMap::new();
+        let mut resolved = BTreeMap::new(); // LOOKUP
         let mut overrides = inputs.clone();
         let mut generation = None;
-        let mut files = BTreeMap::new();
+        let mut files = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: sorted keys
         for (id, payload) in payloads {
             let generation = match &mut generation {
                 Some(generation) => generation,

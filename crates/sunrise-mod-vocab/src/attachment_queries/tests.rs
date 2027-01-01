@@ -77,12 +77,17 @@ fn all_scoped_variants_write_and_remove_the_exact_storage_target() {
     let level = LevelRef::new(epoch, DimensionKey::NETHER);
     let cases = [
         (
-            AttachmentHolder::Entity(EntityRef::new(epoch, 41)),
+            AttachmentHolder::Entity(EntityRef::new(
+                epoch,
+                EntityId::new(41).unwrap(),
+                Incarnation::ENTITY,
+            )),
             Holder::Entity(41),
         ),
         (
             AttachmentHolder::Player(crate::__private::game::player_ref(
-                EntityRef::new(epoch, 83),
+                epoch,
+                PlayerRecord::new(83).unwrap(),
                 123,
             )),
             Holder::Player(123),
@@ -473,7 +478,7 @@ fn read_loans_project_nonclone_values_from_the_live_holder_and_its_snapshot() {
         "mapping",
         AttachmentDescriptor::new("mapping:counter", || Counter(7)).serialize(AttachmentCodec {
             encode: |n, _| Ok(Some([("value".into(), Tag::Int(n.0))].into())),
-            decode: |data, _| match data.get(&"value".into()) {
+            decode: |data, _| match data.get_str("value") {
                 Some(Tag::Int(n)) => Ok(Counter(*n)),
                 _ => Err(AttachmentError::Decode),
             },
@@ -523,7 +528,7 @@ fn an_issued_promotion_cannot_retarget_a_binding_or_write_into_a_malformed_names
         "mapping",
         AttachmentDescriptor::new("mapping:counter", || 0i32).serialize(AttachmentCodec {
             encode: |n, _| Ok(Some([("value".into(), Tag::Int(*n))].into())),
-            decode: |data, _| match data.get(&"value".into()) {
+            decode: |data, _| match data.get_str("value") {
                 Some(Tag::Int(n)) => Ok(*n),
                 _ => Err(AttachmentError::Decode),
             },

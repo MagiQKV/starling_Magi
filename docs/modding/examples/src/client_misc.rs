@@ -45,7 +45,8 @@ pub mod break_progress {
         ) {
             let own = host
                 .local_player()
-                .is_some_and(|player| u32::try_from(event.breaker) == Ok(player.entity().id()));
+                .and_then(|player| player.body(host))
+                .is_some_and(|body| u32::try_from(event.breaker) == Ok(body.id().get()));
             if own {
                 // 0 to 9 is a crack stage; any other value means the crack went.
                 let stage = if (0..10).contains(&event.progress) {

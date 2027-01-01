@@ -9,49 +9,59 @@
 use super::commands::Target;
 use super::durability::Wearer;
 use crate::game::ServerGame;
+use crate::game::server_side::acting_state::{entity_key_of, mob_key_of};
 use crate::game::server_side::lan_actions_server::CombatPlayer;
 use mod_api::EquipmentSlot;
 use serde_json::Value;
 use sunrise_core::{
     geometry::Vec3,
-    jmath::round_f32,
+    jmath::{self, round_f32},
     position::BlockPos,
-    random::{LegacyRandom, RandomSource},
+    random::{EntityRandom, LegacyRandom, LevelRandom, RandomSource},
 };
 use sunrise_gameplay_common::game::{
     commands_common::CommandsCommonGameExt2 as _,
-    native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _, tables::WorldTablesExt as _,
+    native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _,
+    side_ops::world::WorldSideGameExt as _, tables::WorldTablesExt as _,
     weather::WeatherGameExt as _,
 };
 use sunrise_items::{
-    enchant::{EffectContext, Enchantments, EntityEffect, level_value},
+    enchant::{EffectContext, Enchantments, EntityEffect},
     items::{ItemStack, Items},
 };
 use sunrise_level::random_source;
 use sunrise_sim::health::{Attack, HurtSource};
 use sunrise_sim::mobs::{Damage, DamageKind, Who};
+use sunrise_sim::store::{key::EntityKey, occupant::ServerOccupant};
+use sunrise_world::enchant_values::eval_json_level_value;
+use sunrise_world::loot::bind::GenerationSources;
 use sunrise_world::{fluid::FluidKind, level::LevelAccess, registry::BlockStateId};
 
-fn stand_by_hint(
-    stands: &[sunrise_sim::entities::ArmorStand],
-    hint: usize,
-    id: u32,
-) -> Option<&sunrise_sim::entities::ArmorStand> {
-    if stands.get(hint).is_some_and(|s| s.core.id == id) {
-        return stands.get(hint);
-    }
-    stands.iter().find(|s| s.core.id == id)
+/// The key of the mob, dragon, armor stand, boat or minecart that wire id `id` names in the level in place.
+fn damage_victim_key(lp: &crate::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    let key = entity_key_of(lp, id)?;
+    let bodies = &lp.common.lv.bodies;
+    (bodies.mobs.contains(key)
+        || bodies.dragons.contains(key)
+        || bodies.armor_stands.contains(key)
+        || bodies.boats.contains(key)
+        || bodies.carts.contains(key))
+    .then_some(key)
 }
 
-fn stand_by_hint_mut(
-    stands: &mut sunrise_sim::join_seq::JoinList<sunrise_sim::entities::ArmorStand>,
-    hint: usize,
-    id: u32,
-) -> Option<&mut sunrise_sim::entities::ArmorStand> {
-    if stands.get(hint).is_some_and(|s| s.core.id == id) {
-        return stands.get_mut(hint);
-    }
-    stands.iter_mut().find(|s| s.core.id == id)
+/// [`damage_victim_key`] and every other body with an `Entity::random` a mod may read: items, shots, tridents, rockets, frames, bolts and fangs.
+fn random_copy_key(lp: &crate::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    let key = entity_key_of(lp, id)?;
+    let bodies = &lp.common.lv.bodies;
+    (bodies.items.contains(key)
+        || bodies.projectiles.contains(key)
+        || bodies.tridents.contains(key)
+        || bodies.rockets.contains(key)
+        || bodies.item_frames.contains(key)
+        || bodies.bolts.contains(key)
+        || bodies.fangs.contains(key))
+    .then_some(key)
+    .or_else(|| damage_victim_key(lp, id))
 }
 
 /// `EquipmentSlot.getName` of each `mobs::finalize` slot (hands, feet to head).
@@ -90,21 +100,29 @@ impl PlayerSlot {
     }
 }
 
-/// `ApplyEntityImpulse`'s impulse for an entity looking along `yaw` and
-/// `pitch`: the effect's `direction` turned by the look
-/// (`Entity.getLookQuaternion`: pitch about x, then yaw about y), scaled by
-/// `coordinate_scale` and the level's `magnitude`.
-pub(in crate::game) fn look_impulse(effect: &Value, level: u32, yaw: f32, pitch: f32) -> Vec3 {
+/// `ApplyEntityImpulse`'s impulse along `yaw` and `pitch`, scaled by `coordinate_scale` and `magnitude`.
+pub(in crate::game) fn look_impulse(
+    effect: &Value,
+    level: u32,
+    yaw: f32,
+    pitch: f32,
+    sources: &dyn GenerationSources,
+) -> Vec3 {
     let vec3 = |key: &str| [0, 1, 2].map(|i| effect[key][i].as_f64().unwrap_or(0.0));
     let (d, scale) = (vec3("direction"), vec3("coordinate_scale"));
-    let magnitude = f64::from(level_value(&effect["magnitude"], level));
+    let magnitude = f64::from(
+        eval_json_level_value(&effect["magnitude"], level, sources).unwrap_or_else(|error| {
+            log::warn!("enchantment impulse magnitude refused: {error}");
+            0.0
+        }),
+    );
     // JOML Quaternionf.rotationY(...).rotateX(...).transform(Vector3d):
     // quaternion and matrix coefficients round to float before multiplying
     // the double direction. Do not replace this with double Euler rotation.
     let half_y = (-yaw * (std::f32::consts::PI / 180.0)) * 0.5;
     let half_x = (pitch * (std::f32::consts::PI / 180.0)) * 0.5;
-    let sy = f64::from(half_y).sin() as f32;
-    let sx = f64::from(half_x).sin() as f32;
+    let sy = jmath::sin(f64::from(half_y)) as f32;
+    let sx = jmath::sin(f64::from(half_x)) as f32;
     let cy = sunrise_assets::math::cos_from_sin(sy, half_y);
     let cx = sunrise_assets::math::cos_from_sin(sx, half_x);
     let (x, y, z, w) = (cy * sx, sy * cx, -sy * sx, cy * cx);
@@ -133,6 +151,7 @@ pub(in crate::game::server_side) fn block_break_speed_factor(value: Option<f64>)
 /// Says once per item that its parts' `xp_repair_ratio` answered `ratio`,
 /// which isn't finite.
 pub(in crate::game::server_side) fn refuse_xp_repair_ratio(item: &str, ratio: f32) {
+    // LOOKUP
     static REFUSED: std::sync::Mutex<std::collections::BTreeSet<String>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     if REFUSED
@@ -151,6 +170,7 @@ struct PostAttack<'a> {
     kind: &'a str,
     attack: &'a Attack,
     source: HurtSource<'a>,
+    victim_position: Option<[f64; 3]>,
 }
 
 pub(in crate::game) struct EntityEffectUse<'a> {
@@ -170,11 +190,12 @@ impl ServerGame<'_> {
     /// parts make of it (`IItemExtension.damageItem`).
     pub(in crate::game) fn durability_loss(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &ItemStack,
         amount: u32,
         wearer: Wearer,
     ) -> u32 {
-        let loss = self.unbreaking_loss(stack, amount);
+        let loss = self.unbreaking_loss(lp, stack, amount);
         if loss == 0 || !self.common.is_logical_server() {
             return loss;
         }
@@ -183,11 +204,12 @@ impl ServerGame<'_> {
         if !mod_api::__private::item_listens(mod_api::HookId::DamageItem, &stack.item) {
             return loss;
         }
-        self.damage_item_loss(stack, loss, wearer)
+        self.damage_item_loss(lp, stack, loss, wearer)
     }
     /// `EnchantmentHelper.processDurabilityChange` (unbreaking) for `amount` points.
     pub(in crate::game::server_side) fn unbreaking_loss(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &ItemStack,
         amount: u32,
     ) -> u32 {
@@ -195,23 +217,30 @@ impl ServerGame<'_> {
         if !e.has_component(stack, "minecraft:item_damage") {
             return amount;
         }
+        let clocks = self.common.ui.clocks.loot_values();
         let ctx = EffectContext {
             tool: Some(&stack.item),
             items: Some(server_world_items!(self)),
+            clocks: Some(&clocks),
             ..Default::default()
         };
         e.modify_value(
             Some(stack),
             "minecraft:item_damage",
             &ctx,
-            &mut self.common.world.random,
+            lp.common.lv.world.random.get_mut(),
             amount as f32,
         )
         .max(0.0) as u32
     }
     /// `ItemStack.hurtAndBreak` for the player's `stack`: the wear Unbreaking
     /// leaves, and `ItemDurabilityTrigger` when some is left (`applyDamage`).
-    pub fn wear(&mut self, stack: &ItemStack, amount: u32) -> u32 {
+    pub fn wear(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        stack: &ItemStack,
+        amount: u32,
+    ) -> u32 {
         // ItemStack.isDamageableItem: an unbreakable stack, or one without
         // damage/max_damage, takes no wear before Unbreaking or mods are asked.
         let component = |id| stack.data().and_then(|data| data.other(id));
@@ -221,9 +250,13 @@ impl ServerGame<'_> {
         {
             return 0;
         }
-        let loss = self.durability_loss(stack, amount, Wearer::Player);
+        let loss = self.durability_loss(lp, stack, amount, Wearer::Player);
         if loss > 0 {
-            self.trigger_item_durability(stack, (stack.damage as i32).wrapping_add(loss as i32));
+            self.trigger_item_durability(
+                lp,
+                stack,
+                (stack.damage as i32).wrapping_add(loss as i32),
+            );
         }
         loss
     }
@@ -231,40 +264,51 @@ impl ServerGame<'_> {
     /// `getEnchantedDamage - base`: damage bonus of the held weapon against a mob type.
     pub(in crate::game::server_side) fn enchant_damage_bonus(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         target: &str,
         victim: Option<u32>,
     ) -> f32 {
-        self.enchanted_damage(target, 0.0, victim)
+        self.enchanted_damage(lp, target, 0.0, victim)
     }
     /// `Player.getEnchantedDamage`: `base` run through the held weapon's
     /// damage effects against a mob type.
-    pub fn enchanted_damage(&mut self, target: &str, base: f32, victim: Option<u32>) -> f32 {
+    pub fn enchanted_damage(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        target: &str,
+        base: f32,
+        victim: Option<u32>,
+    ) -> f32 {
         let Some(held) = self
             .common
-            .held()
+            .held(&lp.common)
             .map(|stack| self.common.item_combat_stack(stack))
         else {
             return base;
         };
-        let actors = self
+        let actors = lp
             .common
+            .pl
             .player
             .as_ref()
             .and_then(|player| victim.map(|victim| (player.entity_id as u32, victim)));
         self.weapon_enchanted_damage(
+            lp,
             &held,
             actors,
             target,
             &self.common.stack_melee_damage_type(
                 Some(&held),
-                self.common
+                lp.common
+                    .pl
                     .player
                     .as_ref()
                     .map_or((0.0, false), |p| (p.fall_distance, p.fall_flying)),
                 true,
             ),
             base,
-            self.common
+            lp.common
+                .pl
                 .player
                 .as_ref()
                 .map(|p| (p.fall_distance, p.fall_flying)),
@@ -274,6 +318,7 @@ impl ServerGame<'_> {
     /// Evaluate a pre-hit weapon snapshot with actual actor identities supplied by the hit.
     pub(in crate::game::server_side) fn weapon_enchanted_damage(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         held: &ItemStack,
         actors: Option<(u32, u32)>,
         target: &str,
@@ -292,41 +337,51 @@ impl ServerGame<'_> {
             items: None,
             ..Default::default()
         };
-        self.evaluate_weapon_damage(held, actors.map(|(_, victim)| victim), ctx, base)
+        self.evaluate_weapon_damage(lp, held, actors.map(|(_, victim)| victim), ctx, base)
     }
 
     pub(in crate::game::server_side) fn evaluate_weapon_damage(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         held: &ItemStack,
         victim: Option<u32>,
         ctx: EffectContext<'_>,
         base: f32,
     ) -> f32 {
-        self.evaluate_weapon_value(held, "minecraft:damage", victim, ctx, base)
+        self.evaluate_weapon_value(lp, held, "minecraft:damage", victim, ctx, base)
     }
 
     pub(in crate::game) fn evaluate_weapon_value(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         held: &ItemStack,
         component: &str,
         victim: Option<u32>,
-        mut ctx: EffectContext<'_>,
+        ctx: EffectContext<'_>,
         base: f32,
     ) -> f32 {
         let levels = held.all_enchantments();
         if levels.is_empty() {
             return base;
         }
+        let clocks = self.common.ui.clocks.loot_values();
+        let mut ctx = EffectContext {
+            clocks: Some(&clocks),
+            ..ctx
+        };
         let enchantments = self.stations().enchantments.clone();
-        let mut level_random = self.common.world.random.clone();
-        let mut fallback = crate::rng_count::untracked_copy(&level_random);
+        let mut level_random = lp.common.lv.world.random.get().clone();
+        let mut fallback = EntityRandom::own(LegacyRandom::from((
+            level_random.state(),
+            level_random.cached_gaussian(),
+        )));
         let authoritative = self.common.is_logical_server();
         if authoritative && ctx.this_motion.is_none() {
             ctx.this_motion = victim
-                .and_then(|id| self.enchantment_actor(id as i32))
+                .and_then(|id| self.enchantment_actor(lp, id as i32))
                 .and_then(|actor| actor.motion);
         }
-        let mut evaluate = |victim_random: &mut LegacyRandom| {
+        let mut evaluate = |victim_random: &mut EntityRandom| {
             enchantments.modify_entity_value(
                 &levels,
                 component,
@@ -337,29 +392,35 @@ impl ServerGame<'_> {
             )
         };
         let value = if authoritative && let Some(id) = victim {
-            self.with_damage_victim_random(id, |random| evaluate(random))
+            self.with_damage_victim_random(lp, id, |random| evaluate(random))
                 .unwrap_or_else(|| evaluate(&mut fallback))
         } else {
             evaluate(&mut fallback)
         };
-        self.common.world.random = level_random;
+        *lp.common.lv.world.random.get_mut() = level_random;
         value
     }
 
     pub(in crate::game) fn enchantment_actor(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         id: i32,
     ) -> Option<sunrise_sim::health::EnchantmentActor> {
         use sunrise_sim::health::EnchantmentActor;
-        use sunrise_sim::join_seq::residency::table::EntityLookup;
         if id == 0 {
             return None;
         }
-        if let Some(player) = self.combat_player(id as u32) {
+        if let Some(player) = self.combat_player(lp, id as u32) {
             let motion = match player {
-                CombatPlayer::InPlace => self.common.player.as_ref(),
-                CombatPlayer::Displaced(_, body) => Some(body),
-                CombatPlayer::Parked(guest) => guest.motion.as_deref(),
+                CombatPlayer::Actor => lp.common.pl.player.as_deref(),
+                CombatPlayer::Home {
+                    row: None,
+                    record: spare,
+                    ..
+                } => spare.common.player.as_deref(),
+                CombatPlayer::Home {
+                    row: Some(guest), ..
+                } => guest.body.body.motion(),
             };
             return Some(EnchantmentActor {
                 id,
@@ -367,24 +428,25 @@ impl ServerGame<'_> {
                 motion: motion.map(|p| (p.fall_distance, p.fall_flying || p.flying)),
             });
         }
-        if let Some(index) = self
-            .common
-            .mob_index
-            .find_ref(&self.common.entities.mobs, id as u32)
+        if let Some(key) = mob_key_of(lp, id as u32)
+            && let Some(mob) = lp.common.lv.bodies.mobs.get(key)
+            && let Some(base) = lp.common.lv.store.base(key)
+            && let Some(synced) =
+                crate::game::server_side::creatures_server::borrowed_tick::mob_synced_ref(
+                    &lp.common.lv.store,
+                    key,
+                )
         {
-            let mob = &self.common.entities.mobs[index];
             return Some(EnchantmentActor {
                 id,
                 kind: mob.kind.id.clone().into(),
-                motion: Some((mob.fall_distance, mob.extra.fall_flying)),
+                motion: Some((base.fall_distance, synced.fall_flying())),
             });
         }
-        let EntityLookup::Found { value, .. } = self.server_resident_entity(id as u32) else {
-            return None;
-        };
+        let resident = self.side_server_resident_entity(lp, id as u32)?;
         Some(EnchantmentActor {
             id,
-            kind: self.target_type(value).into(),
+            kind: self.target_type(lp, resident.target).into(),
             motion: None,
         })
     }
@@ -392,20 +454,27 @@ impl ServerGame<'_> {
     /// `Entity.getRandom` for the body that the damage effect is about: runs `effect` on it.
     fn with_damage_victim_random<R>(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
-        effect: impl FnOnce(&mut LegacyRandom) -> R,
+        effect: impl FnOnce(&mut EntityRandom) -> R,
     ) -> Option<R> {
-        match self.combat_player(id) {
-            Some(CombatPlayer::InPlace) => {
-                return self.common.player.as_mut().map(|p| effect(&mut p.random));
+        match self.combat_player(lp, id) {
+            Some(CombatPlayer::Actor) => {
+                return lp.common.pl.player.as_mut().map(|p| effect(&mut p.random));
             }
-            Some(CombatPlayer::Displaced(depth, _)) => {
-                return self.server.lan_displaced_players.0[depth]
-                    .body
+            Some(CombatPlayer::Home { row: None, .. }) => {
+                return self
+                    .server
+                    .players
+                    .console_mut()?
+                    .common
+                    .player
                     .as_mut()
                     .map(|p| effect(&mut p.random));
             }
-            Some(CombatPlayer::Parked(guest)) => {
+            Some(CombatPlayer::Home {
+                row: Some(guest), ..
+            }) => {
                 let conn = guest.conn;
                 return self
                     .server
@@ -413,142 +482,83 @@ impl ServerGame<'_> {
                     .as_mut()?
                     .hub
                     .guests
-                    .motion_mut(conn)
+                    .motion_mut(conn, &mut self.server.players)
                     .map(|p| effect(&mut p.random));
             }
             None => {}
         }
-        if let Some(index) = self.common.mob_index.find(&self.common.entities.mobs, id) {
-            return self
-                .common
-                .entities
-                .mobs
-                .get_mut(index)
-                .map(|mob| effect(&mut mob.random));
+        let key = damage_victim_key(lp, id)?;
+        let lv = &mut lp.common.lv;
+        if let Some(m) = lv.bodies.mobs.get_mut(key) {
+            let mut r = EntityRandom::own(m.random.clone());
+            let out = effect(&mut r);
+            m.random = LegacyRandom::from((r.state(), r.cached_gaussian()));
+            return Some(out);
         }
-        if let Some(dragon) = self
-            .common
-            .entities
-            .dragon
-            .as_mut()
-            .filter(|dragon| dragon.id == id)
-        {
-            return Some(effect(&mut dragon.random));
+        if let Some(d) = lv.bodies.dragons.get_mut(key) {
+            return Some(effect(&mut d.random));
         }
-        if let Some(stand) = self
-            .common
-            .entities
-            .armor_stands
-            .iter_mut()
-            .find(|stand| stand.core.id == id)
-        {
-            return Some(effect(&mut stand.random));
-        }
-        if let Some(index) = self
-            .common
-            .entities
-            .boats
-            .iter()
-            .position(|boat| boat.core.id == id)
-        {
-            return Some(
-                self.common
-                    .entities
-                    .boats
-                    .update(index, |boat| effect(&mut boat.random)),
-            );
-        }
-        let index = self
-            .common
-            .entities
-            .carts
-            .iter()
-            .position(|cart| cart.core.id == id)?;
-        Some(
-            self.common
-                .entities
-                .carts
-                .update(index, |cart| effect(&mut cart.random)),
-        )
+        lv.store.random_mut(key).map(effect)
     }
-    /// A copy of `Entity.getRandom` for the body that the damage effect is about, its own
-    /// stream left where it is: what [`Self::with_damage_victim_random`] would draw from.
-    pub(in crate::game) fn damage_victim_random_copy(&self, id: u32) -> Option<LegacyRandom> {
-        fn copy(random: &LegacyRandom) -> LegacyRandom {
+    /// A clone of `Entity::random` for read-only mod API queries (`modify_knockback`), its own stream left where it is.
+    pub(in crate::game) fn damage_victim_random_copy(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<EntityRandom> {
+        fn copy(random: &EntityRandom) -> EntityRandom {
             random.clone()
         }
-        match self.combat_player(id) {
-            Some(CombatPlayer::InPlace) => {
-                return self.common.player.as_ref().map(|p| copy(&p.random));
+        match self.combat_player(lp, id) {
+            Some(CombatPlayer::Actor) => {
+                return lp.common.pl.player.as_ref().map(|p| copy(&p.random));
             }
-            Some(CombatPlayer::Displaced(_, body)) => return Some(copy(&body.random)),
-            Some(CombatPlayer::Parked(guest)) => {
-                return guest.motion.as_deref().map(|p| copy(&p.random));
+            Some(CombatPlayer::Home {
+                row: None,
+                record: spare,
+                ..
+            }) => {
+                return spare.common.player.as_deref().map(|p| copy(&p.random));
+            }
+            Some(CombatPlayer::Home {
+                row: Some(guest), ..
+            }) => {
+                return guest.body.body.motion().map(|p| copy(&p.random));
             }
             None => {}
         }
-        if let Some(index) = self
-            .common
-            .mob_index
-            .find_ref(&self.common.entities.mobs, id)
-        {
-            return Some(copy(&self.common.entities.mobs[index].random));
+        let key = random_copy_key(lp, id)?;
+        if let Some(m) = lp.common.lv.bodies.mobs.get(key) {
+            return Some(EntityRandom::own(m.random.clone()));
         }
-        if let Some(dragon) = self
-            .common
-            .entities
-            .dragon
-            .as_ref()
-            .filter(|dragon| dragon.id == id)
-        {
-            return Some(copy(&dragon.random));
+        if let Some(d) = lp.common.lv.bodies.dragons.get(key) {
+            return Some(copy(&d.random));
         }
-        if let Some(stand) = self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .find(|stand| stand.core.id == id)
-        {
-            return Some(copy(&stand.random));
-        }
-        if let Some(boat) = self
-            .common
-            .entities
-            .boats
-            .iter()
-            .find(|boat| boat.core.id == id)
-        {
-            return Some(copy(&boat.random));
-        }
-        let cart = self
-            .common
-            .entities
-            .carts
-            .iter()
-            .find(|cart| cart.core.id == id)?;
-        Some(copy(&cart.random))
+        let random = lp.common.lv.store.cold(key)?.random.as_ref()?;
+        Some(copy(random))
     }
     /// `Player.attack`'s extra knockback: `getKnockback` (the ATTACK_KNOCKBACK
     /// attribute, plus the weapon's knockback enchantment, halved) plus 0.5 for a
     /// sprinting full-strength hit, and whether the hit is that knockback attack.
     pub(in crate::game::server_side) fn extra_knockback(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         target: &str,
         victim: u32,
         scale: f32,
         source: Option<&str>,
     ) -> (f32, bool) {
-        let sprinting = self.common.player.as_ref().is_some_and(|p| p.sprinting);
-        let base = self.player_attack_knockback();
+        let sprinting = lp.common.pl.player.as_ref().is_some_and(|p| p.sprinting);
+        let base = self.player_attack_knockback(lp);
         let enchanted = if self.common.is_logical_server()
-            && let Some(held) = self.common.held().cloned()
+            && let Some(held) = self.common.held(&lp.common).cloned()
         {
-            let attack = self.attack_of(self.own_entity_id());
+            let attack = self.attack_of(lp, self.own_entity_id(lp));
             let damage_type = source.map(str::to_owned).unwrap_or_else(|| {
                 self.common.stack_melee_damage_type(
                     Some(&held),
-                    self.common
+                    lp.common
+                        .pl
                         .player
                         .as_ref()
                         .map_or((0.0, false), |p| (p.fall_distance, p.fall_flying)),
@@ -564,6 +574,7 @@ impl ServerGame<'_> {
                 position: None,
             };
             self.evaluate_weapon_value(
+                lp,
                 &held,
                 "minecraft:knockback",
                 Some(victim),
@@ -576,8 +587,12 @@ impl ServerGame<'_> {
         sunrise_sim::attack_strength::extra_knockback(enchanted, scale, sprinting)
     }
 
-    pub(in crate::game) fn player_attack_knockback(&mut self) -> f32 {
-        self.common
+    pub(in crate::game) fn player_attack_knockback(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> f32 {
+        lp.common
+            .pl
             .player
             .as_mut()
             .and_then(|p| p.attribute("minecraft:attack_knockback").ok())
@@ -586,15 +601,19 @@ impl ServerGame<'_> {
     /// `causeExtraKnockback`'s direction, `(sin yRot, -cos yRot)` from Mth's
     /// sine table: the target flies where the attacker looks, not away from
     /// it (straight along an axis when the attacker faces one).
-    pub(in crate::game::server_side) fn extra_knockback_direction(&self) -> (f64, f64) {
+    pub(in crate::game::server_side) fn extra_knockback_direction(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> (f64, f64) {
         use sunrise_core::geometry::trig;
-        let yaw = f64::from(self.common.yaw * trig::DEG_TO_RAD);
+        let yaw = f64::from(lp.common.pl.yaw * trig::DEG_TO_RAD);
         (f64::from(trig::sin(yaw)), -f64::from(trig::cos(yaw)))
     }
     /// The accepted hit's post-attack continuation. Equipment is visited before the
     /// attacking item, and each requirement runs immediately before its own effect.
     pub(in crate::game) fn post_attack(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         victim: u32,
         kind: &str,
         attack: &Attack,
@@ -602,25 +621,51 @@ impl ServerGame<'_> {
         weapon: Option<&ItemStack>,
         attackerless_on_break: bool,
     ) {
+        self.post_attack_at(
+            lp,
+            victim,
+            kind,
+            attack,
+            source,
+            weapon,
+            attackerless_on_break,
+            None,
+        );
+    }
+
+    /// `post_attack` with a fallback victim position for entities removed during the hit (such as a broken armor stand).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::game) fn post_attack_at(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        victim: u32,
+        kind: &str,
+        attack: &Attack,
+        source: HurtSource<'_>,
+        weapon: Option<&ItemStack>,
+        attackerless_on_break: bool,
+        victim_position: Option<[f64; 3]>,
+    ) {
         let actors = PostAttack {
             victim,
             kind,
             attack,
             source,
+            victim_position,
         };
-        if let Some(target) = self.post_attack_target(victim) {
+        if let Some(target) = self.post_attack_target(lp, victim) {
             for slot in EquipmentSlot::ALL {
                 let stack = self
-                    .equipment_stack_for(target, slot)
+                    .equipment_stack_for(lp, target, slot)
                     .map(|stack| stack.project().into_owned());
                 if let Some(stack) = stack {
-                    self.post_attack_item(&actors, &stack, Some(victim), Some(slot), "victim");
+                    self.post_attack_item(lp, &actors, &stack, Some(victim), Some(slot), "victim");
                 }
             }
         }
         if let Some(weapon) = weapon {
             let holder = self
-                .post_attack_target(source.causing as u32)
+                .post_attack_target(lp, source.causing as u32)
                 .filter(|target| {
                     matches!(
                         target,
@@ -633,6 +678,7 @@ impl ServerGame<'_> {
                 });
             if holder.is_some() {
                 self.post_attack_item(
+                    lp,
                     &actors,
                     weapon,
                     Some(source.causing as u32),
@@ -640,37 +686,48 @@ impl ServerGame<'_> {
                     "attacker",
                 );
             } else if attackerless_on_break {
-                self.post_attack_item(&actors, weapon, None, None, "attacker");
+                self.post_attack_item(lp, &actors, weapon, None, None, "attacker");
             }
         }
     }
 
     pub(in crate::game) fn post_player_melee(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         victim: u32,
         kind: &str,
         damage_type: &str,
         weapon: Option<&ItemStack>,
     ) {
-        let attack = self.attack_of(self.own_entity_id());
+        let attack = self.attack_of(lp, self.own_entity_id(lp));
         let source = attack.player_source(damage_type, attack.attacker);
-        self.post_attack(victim, kind, &attack, source, weapon, false);
+        self.post_attack(lp, victim, kind, &attack, source, weapon, false);
     }
 
-    pub(in crate::game) fn post_attack_target(&self, id: u32) -> Option<Target> {
+    pub(in crate::game) fn post_attack_target(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<Target> {
         if id == 0 {
             return None;
         }
-        match self.combat_player(id) {
-            Some(CombatPlayer::InPlace) => Some(Target::Player),
-            Some(CombatPlayer::Parked(guest)) => Some(Target::Guest(guest.conn)),
-            Some(CombatPlayer::Displaced(..)) => None,
-            None => self.level_entity(id as i32),
+        match self.combat_player(lp, id) {
+            Some(CombatPlayer::Actor) => Some(Target::Player),
+            Some(CombatPlayer::Home {
+                row: Some(guest), ..
+            }) if self.server.players.conn_suspended(guest.conn) => None,
+            Some(CombatPlayer::Home {
+                row: Some(guest), ..
+            }) => Some(Target::Guest(guest.conn)),
+            Some(CombatPlayer::Home { row: None, .. }) => None,
+            None => self.level_entity(lp, id as i32),
         }
     }
 
     fn post_attack_item(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         actors: &PostAttack<'_>,
         stack: &ItemStack,
         holder: Option<u32>,
@@ -698,18 +755,27 @@ impl ServerGame<'_> {
                 if entry["enchanted"] != enchanted {
                     continue;
                 }
+                let clocks = self.common.ui.clocks.loot_values();
                 let mut ctx = actors
                     .attack
                     .enchantment_context(actors.source, actors.kind);
+                ctx.clocks = Some(&clocks);
                 if entry.get("requirements").is_some() {
-                    ctx.weather = Some(self.enchantment_weather());
+                    ctx.weather = Some(self.enchantment_weather(lp));
                     ctx.sees_sky = self
-                        .post_attack_target(actors.victim)
-                        .and_then(|target| self.target_position(target))
-                        .map(|at| self.enchantment_sees_sky(at));
+                        .post_attack_target(lp, actors.victim)
+                        .and_then(|target| self.target_position(lp, target))
+                        .or(actors.victim_position)
+                        .map(|at| self.enchantment_sees_sky(lp, at));
                 }
                 if entry.get("requirements").is_some_and(|req| {
-                    !enchantments.condition(req, *level, &ctx, &mut self.common.world.random)
+                    !requirement_holds(
+                        &enchantments,
+                        req,
+                        *level,
+                        &ctx,
+                        lp.common.lv.world.random.get_mut(),
+                    )
                 }) {
                     continue;
                 }
@@ -723,6 +789,7 @@ impl ServerGame<'_> {
                     continue;
                 }
                 let effect = &entry["effect"];
+                let fallback_pos = actors.victim_position.filter(|_| affected == actors.victim);
                 if let Some(bound) = enchantments.entity_effect(id, "minecraft:post_attack", index)
                 {
                     let invocation = EntityEffectUse {
@@ -731,14 +798,35 @@ impl ServerGame<'_> {
                         slot,
                         affected,
                         level: *level,
-                        position: None,
+                        position: fallback_pos,
                         attack: Some((actors.victim, actors.source)),
                     };
-                    self.apply_bound_entity_effect(bound, &invocation, &mut |game, effect| {
-                        game.apply_post_attack(effect, *level, affected, holder, slot);
-                    });
+                    self.apply_bound_entity_effect(
+                        lp,
+                        bound,
+                        &invocation,
+                        &mut |game, lp, effect| {
+                            game.apply_post_attack_at(
+                                lp,
+                                effect,
+                                *level,
+                                affected,
+                                holder,
+                                slot,
+                                fallback_pos,
+                            );
+                        },
+                    );
                 } else {
-                    self.apply_post_attack(effect, *level, affected, holder, slot);
+                    self.apply_post_attack_at(
+                        lp,
+                        effect,
+                        *level,
+                        affected,
+                        holder,
+                        slot,
+                        fallback_pos,
+                    );
                 }
             }
         }
@@ -746,15 +834,16 @@ impl ServerGame<'_> {
 
     pub(in crate::game) fn apply_bound_entity_effect(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         effect: &EntityEffect,
         invocation: &EntityEffectUse<'_>,
-        builtin: &mut impl FnMut(&mut Self, &Value),
+        builtin: &mut impl FnMut(&mut Self, &mut crate::game::server_side::ServerTurn, &Value),
     ) {
         match effect {
-            EntityEffect::Builtin(effect) => builtin(self, effect),
+            EntityEffect::Builtin(effect) => builtin(self, lp, effect),
             EntityEffect::AllOf(effects) => {
                 for effect in effects {
-                    self.apply_bound_entity_effect(effect, invocation, builtin);
+                    self.apply_bound_entity_effect(lp, effect, invocation, builtin);
                 }
             }
             EntityEffect::Native(effect) => {
@@ -765,13 +854,16 @@ impl ServerGame<'_> {
                 let Some(epoch) = self.common.native_lifecycle.epoch() else {
                     return;
                 };
-                let entity = |id| (id != 0).then(|| mod_api::EntityRef::new(epoch, id));
+                let entity = |id: u32| {
+                    mod_api::EntityId::new(id)
+                        .map(|id| mod_api::EntityRef::new(epoch, id, mod_api::Incarnation::ENTITY))
+                };
                 let Some(affected) = entity(invocation.affected) else {
                     return;
                 };
                 let position = invocation.position.or_else(|| {
-                    self.post_attack_target(invocation.affected)
-                        .and_then(|target| self.target_position(target))
+                    self.post_attack_target(lp, invocation.affected)
+                        .and_then(|target| self.target_position(lp, target))
                 });
                 let Some(position) = position else { return };
                 let Ok(item) = invocation.stack.try_into_api() else {
@@ -795,95 +887,174 @@ impl ServerGame<'_> {
                         .attack
                         .and_then(|(_, source)| entity(source.direct as u32)),
                 };
-                effect.apply(self, &context);
+                effect.apply(
+                    &mut crate::game::server_side::ServerAt {
+                        g: &mut *self,
+                        lp: &mut *lp,
+                    },
+                    &context,
+                );
+            }
+        }
+    }
+
+    pub(in crate::game) fn eval_enchant_level_value(&self, value: &Value, level: u32) -> f32 {
+        let result = match self.server.world_tables.0.as_ref() {
+            Some(tables) => {
+                let sources = crate::game::loot_facts::generation_sources(
+                    tables.tag_generation(),
+                    server_world_items!(self),
+                );
+                eval_json_level_value(value, level, &sources)
+            }
+            None => {
+                let sources = self
+                    .stations()
+                    .enchantments
+                    .generation_sources(Some(server_world_items!(self)));
+                eval_json_level_value(value, level, &sources)
+            }
+        };
+        result.unwrap_or_else(|error| {
+            log::warn!("enchantment level value refused: {error}");
+            0.0
+        })
+    }
+
+    pub(in crate::game) fn enchant_look_impulse(
+        &self,
+        effect: &Value,
+        level: u32,
+        yaw: f32,
+        pitch: f32,
+    ) -> Vec3 {
+        match self.server.world_tables.0.as_ref() {
+            Some(tables) => {
+                let sources = crate::game::loot_facts::generation_sources(
+                    tables.tag_generation(),
+                    server_world_items!(self),
+                );
+                look_impulse(effect, level, yaw, pitch, &sources)
+            }
+            None => {
+                let sources = self
+                    .stations()
+                    .enchantments
+                    .generation_sources(Some(server_world_items!(self)));
+                look_impulse(effect, level, yaw, pitch, &sources)
             }
         }
     }
 
     pub fn apply_post_attack(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         effect: &Value,
         level: u32,
         affected: u32,
         holder: Option<u32>,
         slot: Option<EquipmentSlot>,
     ) {
-        let target = self.post_attack_target(affected);
-        let value = |key: &str| level_value(&effect[key], level);
+        self.apply_post_attack_at(lp, effect, level, affected, holder, slot, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_post_attack_at(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        effect: &Value,
+        level: u32,
+        affected: u32,
+        holder: Option<u32>,
+        slot: Option<EquipmentSlot>,
+        fallback_pos: Option<[f64; 3]>,
+    ) {
+        let target = self.post_attack_target(lp, affected);
         match effect["type"]
             .as_str()
             .map(|kind| kind.trim_start_matches("minecraft:"))
         {
             Some("all_of") => {
                 for child in effect["effects"].as_array().into_iter().flatten() {
-                    self.apply_post_attack(child, level, affected, holder, slot);
+                    self.apply_post_attack(lp, child, level, affected, holder, slot);
                 }
             }
             Some("ignite") => {
-                let ticks = (value("duration") * 20.0) as i32;
+                let ticks =
+                    (self.eval_enchant_level_value(&effect["duration"], level) * 20.0) as i32;
                 match target {
                     Some(target @ (Target::Player | Target::Guest(_))) => {
-                        self.for_player(target, |game| {
-                            if let Some(p) = game.common.player.as_mut() {
+                        self.for_player(lp, target, |_game, lp| {
+                            if let Some(p) = lp.common.pl.player.as_mut() {
                                 let _ = p.ignite_for_ticks(ticks);
                             }
                         });
                     }
                     Some(Target::Mob(id)) => {
-                        if let Some(mob) = self
-                            .common
-                            .entities
-                            .mobs
-                            .iter_mut()
-                            .find(|mob| mob.core.id == id && !mob.fire_immune())
-                        {
-                            mob.ignite_for_ticks(ticks);
+                        if let Some(key) = mob_key_of(lp, id) {
+                            self.with_mob_turn(lp, key, |t| {
+                                if !t.mob.fire_immune() {
+                                    t.mob.ignite_for_ticks(t.base, t.synced, ticks);
+                                }
+                            });
                         }
                     }
                     Some(Target::Stand(id)) => {
-                        if let Some(stand) = self
-                            .common
-                            .entities
-                            .armor_stands
-                            .iter_mut()
-                            .find(|stand| stand.core.id == id && !stand.mod_fire_immune)
+                        if let Some(key) = entity_key_of(lp, id)
+                            && lp
+                                .common
+                                .lv
+                                .bodies
+                                .armor_stands
+                                .get(key)
+                                .is_some_and(|stand| !stand.mod_fire_immune)
+                            && let Some(fire) = lp.common.lv.store.base(key).map(|b| b.fire_ticks)
+                            && let Some((mut actor, _)) = self.edit_server(lp).turn_view(key)
                         {
-                            stand.fire_ticks = stand.fire_ticks.max(ticks);
+                            actor.set_fire_ticks(fire.max(ticks));
                         }
                     }
                     _ => {}
                 }
             }
             Some("apply_mob_effect") => {
-                self.apply_post_attack_mob_effect(effect, level, affected, target);
+                self.apply_post_attack_mob_effect(lp, effect, level, affected, target);
             }
             Some("summon_entity") => {
-                if let Some(at) = target.and_then(|target| self.target_position(target)) {
-                    self.summon_enchantment_entity(effect, at, holder);
+                if let Some(at) = target
+                    .and_then(|target| self.target_position(lp, target))
+                    .or(fallback_pos)
+                {
+                    self.summon_enchantment_entity(lp, effect, at, holder);
                 }
             }
             Some("play_sound") => {
-                if let Some(at) = target.and_then(|target| self.target_position(target)) {
-                    self.play_enchantment_sound(effect, level, affected, at);
+                if let Some(at) = target
+                    .and_then(|target| self.target_position(lp, target))
+                    .or(fallback_pos)
+                {
+                    self.play_enchantment_sound(lp, effect, level, affected, at);
                 }
             }
             Some("explode") if effect["block_interaction"] == "trigger" => {
-                let Some(feet) = target.and_then(|target| self.target_position(target)) else {
+                let Some(feet) = target.and_then(|target| self.target_position(lp, target)) else {
                     return;
                 };
                 let knockback = if effect["knockback_multiplier"].is_null() {
                     1.0
                 } else {
-                    value("knockback_multiplier")
+                    self.eval_enchant_level_value(&effect["knockback_multiplier"], level)
                 };
+                let radius = self.eval_enchant_level_value(&effect["radius"], level);
                 let attributed = holder.filter(|_| effect["attribute_to_user"] == true);
                 let cause = super::wind::BurstCause {
                     source: attributed,
                     owner: attributed,
                 };
                 let _ = self.wind_burst(
+                    lp,
                     feet,
-                    value("radius"),
+                    radius,
                     knockback,
                     super::wind::Source::WIND_BURST.with_cause(cause),
                 );
@@ -892,8 +1063,11 @@ impl ServerGame<'_> {
                 let Some(target) = target else {
                     return;
                 };
-                let (min, max) = (value("min_damage"), value("max_damage"));
-                let Some(damage) = self.with_damage_victim_random(affected, |random| {
+                let (min, max) = (
+                    self.eval_enchant_level_value(&effect["min_damage"], level),
+                    self.eval_enchant_level_value(&effect["max_damage"], level),
+                );
+                let Some(damage) = self.with_damage_victim_random(lp, affected, |random| {
                     if min >= max {
                         min
                     } else {
@@ -902,15 +1076,16 @@ impl ServerGame<'_> {
                 }) else {
                     return;
                 };
-                let cause = holder.and_then(|id| self.post_attack_target(id));
-                let from = cause.and_then(|cause| self.target_position(cause));
+                let cause = holder.and_then(|id| self.post_attack_target(lp, id));
+                let from = cause.and_then(|cause| self.target_position(lp, cause));
                 let ty = effect["damage_type"].as_str().unwrap_or("minecraft:thorns");
                 if let (Some(Target::Player), Target::Mob(id), "minecraft:thorns") =
                     (cause, target, ty)
-                    && let Some(index) = self.common.mob_index.find(&self.common.entities.mobs, id)
+                    && let Some(key) = mob_key_of(lp, id)
                 {
                     self.hurt_by_player(
-                        index,
+                        lp,
+                        key,
                         damage,
                         Damage {
                             kind: DamageKind::Thorns,
@@ -922,26 +1097,34 @@ impl ServerGame<'_> {
                         },
                     );
                 } else {
-                    self.hurt_target(target, damage, ty, cause, cause, from);
+                    self.hurt_target(lp, target, damage, ty, cause, cause, from);
                 }
             }
             Some("change_item_damage") => {
                 let (Some(holder), Some(slot)) = (holder, slot) else {
                     return;
                 };
-                let amount = value("amount") as i32;
-                match self.post_attack_target(holder) {
+                let amount = self.eval_enchant_level_value(&effect["amount"], level) as i32;
+                match self.post_attack_target(lp, holder) {
                     Some(target @ (Target::Player | Target::Guest(_))) => {
-                        self.for_player(target, |game| game.damage_player_equipment(slot, amount));
+                        self.for_player(lp, target, |game, lp| {
+                            game.damage_player_equipment(lp, slot, amount)
+                        });
                     }
                     Some(Target::Mob(id)) if (slot as usize) < MOB_SLOTS.len() => {
-                        self.wear_mob_piece(id, slot as usize, amount.max(0) as u32);
+                        self.wear_mob_piece(lp, id, slot as usize, amount.max(0) as u32);
                     }
                     Some(_) => {
-                        if let Some(epoch) = self.common.native_lifecycle.epoch() {
-                            let living =
-                                mod_api::LivingRef::new(mod_api::EntityRef::new(epoch, holder));
-                            self.living_hurt_and_break(living, slot, amount);
+                        if let (Some(epoch), Some(holder)) = (
+                            self.common.native_lifecycle.epoch(),
+                            mod_api::EntityId::new(holder),
+                        ) {
+                            let living = mod_api::LivingRef::new(mod_api::EntityRef::new(
+                                epoch,
+                                holder,
+                                mod_api::Incarnation::ENTITY,
+                            ));
+                            self.living_hurt_and_break(lp, living, slot, amount);
                         }
                     }
                     None => {}
@@ -954,12 +1137,13 @@ impl ServerGame<'_> {
     /// Use the causing entity's actual hand for hits with a living wielder.
     pub(in crate::game) fn mob_post_attack(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         victim: u32,
         attacker: Option<Who>,
         direct: Option<(u32, &str)>,
         damage_type: Option<&str>,
     ) {
-        let mut attack = self.attack_of_who(attacker);
+        let mut attack = self.attack_of_who(lp, attacker);
         if let Some((id, kind)) = direct {
             attack.enchantment_direct = Some(sunrise_sim::health::EnchantmentActor {
                 id: id as i32,
@@ -980,30 +1164,32 @@ impl ServerGame<'_> {
                 .or(attack.direct_type.as_deref()),
             position: attack.position,
         };
-        let Some(target) = self.post_attack_target(victim) else {
+        let Some(target) = self.post_attack_target(lp, victim) else {
             return;
         };
-        let kind = self.target_type(target);
-        self.post_attack_from_hand(victim, &kind, &attack, source);
+        let kind = self.target_type(lp, target);
+        self.post_attack_from_hand(lp, victim, &kind, &attack, source);
     }
 
     pub(in crate::game) fn post_attack_from_hand(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         victim: u32,
         kind: &str,
         attack: &Attack,
         source: HurtSource<'_>,
     ) {
         let stack = self
-            .post_attack_target(source.causing as u32)
-            .and_then(|target| self.equipment_stack_for(target, EquipmentSlot::MainHand))
+            .post_attack_target(lp, source.causing as u32)
+            .and_then(|target| self.equipment_stack_for(lp, target, EquipmentSlot::MainHand))
             .map(|stack| stack.project().into_owned());
-        self.post_attack(victim, kind, attack, source, stack.as_ref(), false);
+        self.post_attack(lp, victim, kind, attack, source, stack.as_ref(), false);
     }
 
-    pub fn thorns(&mut self, attacker: u32) {
+    pub fn thorns(&mut self, lp: &mut crate::game::server_side::ServerTurn, attacker: u32) {
         self.mob_post_attack(
-            self.own_entity_id() as u32,
+            lp,
+            self.own_entity_id(lp) as u32,
             Some(Who::Mob(attacker)),
             None,
             Some("minecraft:mob_attack"),
@@ -1013,6 +1199,7 @@ impl ServerGame<'_> {
     /// `EnchantmentHelper.onHitBlock`, at the block-clamped impact point.
     pub(in crate::game) fn hit_block_enchantment_effects(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &ItemStack,
         holder: Option<u32>,
         projectile: u32,
@@ -1034,7 +1221,7 @@ impl ServerGame<'_> {
             .pack
             .assets
             .registry
-            .state(self.common.world.block(x, y, z));
+            .state(lp.common.lv.world.block(x, y, z));
         for (id, level) in stack.all_enchantments().iter() {
             let Some(entries) = table
                 .get(id)
@@ -1046,19 +1233,20 @@ impl ServerGame<'_> {
                 let Some(bound) = table.entity_effect(id, COMPONENT, index) else {
                     continue;
                 };
+                let clocks = self.common.ui.clocks.loot_values();
                 let ctx = EffectContext {
                     this: Some(kind),
                     items: Some(server_world_items!(self)),
-                    weather: Some(self.enchantment_weather()),
-                    sees_sky: Some(self.enchantment_sees_sky(position)),
+                    clocks: Some(&clocks),
+                    weather: Some(self.enchantment_weather(lp)),
+                    sees_sky: Some(self.enchantment_sees_sky(lp, position)),
                     hit_block: hit_state.map(|state| state.name.as_str()),
                     hit_state,
                     ..Default::default()
                 };
-                if entry
-                    .get("requirements")
-                    .is_none_or(|r| table.condition(r, *level, &ctx, &mut self.common.world.random))
-                {
+                if entry.get("requirements").is_none_or(|r| {
+                    requirement_holds(&table, r, *level, &ctx, lp.common.lv.world.random.get_mut())
+                }) {
                     let invocation = EntityEffectUse {
                         stack,
                         holder,
@@ -1068,61 +1256,86 @@ impl ServerGame<'_> {
                         position: Some(position),
                         attack: None,
                     };
-                    self.apply_bound_entity_effect(bound, &invocation, &mut |game, effect| {
-                        match effect["type"]
+                    self.apply_bound_entity_effect(
+                        lp,
+                        bound,
+                        &invocation,
+                        &mut |game, lp, effect| match effect["type"]
                             .as_str()
                             .map(|s| s.trim_start_matches("minecraft:"))
                         {
                             Some("summon_entity") => {
-                                game.summon_enchantment_entity(effect, position, holder)
+                                game.summon_enchantment_entity(lp, effect, position, holder)
                             }
                             Some("play_sound") => {
-                                game.play_enchantment_sound(effect, *level, projectile, position);
+                                game.play_enchantment_sound(
+                                    lp, effect, *level, projectile, position,
+                                );
                             }
                             _ => {}
-                        }
-                    });
+                        },
+                    );
                 }
             }
         }
     }
 
-    fn enchantment_weather(&self) -> (bool, bool) {
-        let (rain, thunder) = self.weather_levels(1.0);
-        (rain > 0.2, self.can_have_weather() && thunder > 0.9)
+    fn enchantment_weather(&self, lp: &crate::game::server_side::ServerTurn) -> (bool, bool) {
+        let (rain, thunder) = self.weather_levels(lp, 1.0);
+        (rain > 0.2, self.can_have_weather(lp) && thunder > 0.9)
     }
 
-    fn enchantment_sees_sky(&self, at: [f64; 3]) -> bool {
+    fn enchantment_sees_sky(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        at: [f64; 3],
+    ) -> bool {
         sunrise_gameplay_common::game::native_world_read_common::can_see_sky(
-            &self.common.world,
+            &lp.common.lv.world,
             at.map(|v| v.floor() as i32),
         )
     }
 
     /// `SummonEntityEffect`: the Channeling bolt credits the enchanted item's owner.
-    fn summon_enchantment_entity(&mut self, effect: &Value, at: [f64; 3], holder: Option<u32>) {
+    fn summon_enchantment_entity(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        effect: &Value,
+        at: [f64; 3],
+        holder: Option<u32>,
+    ) {
         if effect["entity"] != "minecraft:lightning_bolt" {
             return;
         }
-        let player = holder.and_then(|id| match self.combat_player(id)? {
-            CombatPlayer::InPlace => Some((
-                self.server.lan_acting,
-                sunrise_sim::lan::playerdata::ints_uuid(self.acting_player_uuid()),
+        let player = holder.and_then(|id| match self.combat_player(lp, id)? {
+            CombatPlayer::Actor => Some((
+                self.server.players.actor_conn(),
+                sunrise_sim::lan::playerdata::ints_uuid(self.acting_player_uuid(lp)),
             )),
-            CombatPlayer::Parked(guest) => Some((Some(guest.conn), guest.uuid)),
-            CombatPlayer::Displaced(..) => None,
+            CombatPlayer::Home {
+                row: Some(guest), ..
+            } if self.server.players.conn_suspended(guest.conn) => None,
+            CombatPlayer::Home {
+                row: Some(guest), ..
+            } => Some((Some(guest.conn), guest.uuid)),
+            CombatPlayer::Home { row: None, .. } => None,
         });
         if self.lightning_strike_allowed(
+            lp,
             player.map(|(_, uuid)| uuid),
             at.map(|v| v.floor() as i32),
             "trident",
         ) {
-            self.spawn_bolt(at, false);
-            if let Some(last) = self.common.entities.bolts.len().checked_sub(1) {
-                self.common
-                    .entities
-                    .bolts
-                    .update(last, |bolt| bolt.cause = player.map(|(conn, _)| conn));
+            self.spawn_bolt(lp, at, false);
+            let lv = &mut lp.common.lv;
+            let spawned = lv
+                .bodies
+                .bolts
+                .iter()
+                .map(|(key, _)| key)
+                .max_by_key(|&key| lv.store.base(key).map_or(0, |base| base.id.get()));
+            if let Some(bolt) = spawned.and_then(|key| lv.bodies.bolts.get_mut(key)) {
+                bolt.cause = player.map(|(conn, _)| conn);
             }
         }
     }
@@ -1130,8 +1343,11 @@ impl ServerGame<'_> {
     /// `EnchantmentHelper.doPostPiercingAttackEffects`: the
     /// `minecraft:post_piercing_attack` effects of the weapon in hand after a
     /// jab (Lunge's dash).
-    pub(in crate::game::server_side) fn post_piercing_attack(&mut self) {
-        let Some(held) = self.common.held().cloned() else {
+    pub(in crate::game::server_side) fn post_piercing_attack(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        let Some(held) = self.common.held(&lp.common).cloned() else {
             return;
         };
         const COMPONENT: &str = "minecraft:post_piercing_attack";
@@ -1146,25 +1362,33 @@ impl ServerGame<'_> {
                 continue;
             };
             for (index, entry) in entries.iter().enumerate() {
-                let Some(p) = self.common.player.as_ref() else {
+                let Some(p) = lp.common.pl.player.as_ref() else {
                     return;
                 };
                 let position = p.position.components();
                 let actor = p.entity_id as u32;
                 let applies = if id.as_ref() == "minecraft:lunge" {
-                    self.common.riding.is_none()
+                    self.server_acting_vehicle_id(lp).is_none()
                         && !p.fall_flying
                         && !p.fluids.was_touching_water
-                        && (self.common.creative || p.health.food.food >= 7)
+                        && (lp.common.pl.creative || p.health.food.food >= 7)
                 } else {
+                    let clocks = self.common.ui.clocks.loot_values();
                     let ctx = EffectContext {
                         this: Some("minecraft:player"),
                         this_motion: Some((p.fall_distance, p.fall_flying || p.flying)),
                         items: Some(server_world_items!(self)),
+                        clocks: Some(&clocks),
                         ..Default::default()
                     };
                     entry.get("requirements").is_none_or(|r| {
-                        table.condition(r, level, &ctx, &mut self.common.world.random)
+                        requirement_holds(
+                            &table,
+                            r,
+                            level,
+                            &ctx,
+                            lp.common.lv.world.random.get_mut(),
+                        )
                     })
                 };
                 if !applies {
@@ -1180,11 +1404,14 @@ impl ServerGame<'_> {
                         position: Some(position),
                         attack: None,
                     };
-                    self.apply_bound_entity_effect(bound, &invocation, &mut |game, effect| {
-                        game.apply_piercing_effect(effect, level)
-                    });
+                    self.apply_bound_entity_effect(
+                        lp,
+                        bound,
+                        &invocation,
+                        &mut |game, lp, effect| game.apply_piercing_effect(lp, effect, level),
+                    );
                 } else {
-                    self.apply_piercing_effect(&entry["effect"], level);
+                    self.apply_piercing_effect(lp, &entry["effect"], level);
                 }
             }
         }
@@ -1194,6 +1421,7 @@ impl ServerGame<'_> {
     /// effect, then its duration and amplifier.
     fn apply_post_attack_mob_effect(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         effect: &Value,
         level: u32,
         affected: u32,
@@ -1207,23 +1435,25 @@ impl ServerGame<'_> {
         if ids.is_empty() {
             return;
         }
-        let Some((pick, ticks, amplifier)) = self.with_damage_victim_random(affected, |random| {
-            let pick = random.next_int_bound(ids.len() as i32).unwrap_or(0) as usize;
-            let mut between = |min: &str, max: &str| {
-                let (lo, hi) = (
-                    level_value(&effect[min], level),
-                    level_value(&effect[max], level),
-                );
-                if lo >= hi {
-                    lo
-                } else {
-                    random.next_float() * (hi - lo) + lo
-                }
-            };
-            let ticks = round_f32(between("min_duration", "max_duration") * 20.0);
-            let amplifier = round_f32(between("min_amplifier", "max_amplifier")).max(0);
-            (pick, ticks, amplifier)
-        }) else {
+        let min_duration = self.eval_enchant_level_value(&effect["min_duration"], level);
+        let max_duration = self.eval_enchant_level_value(&effect["max_duration"], level);
+        let min_amplifier = self.eval_enchant_level_value(&effect["min_amplifier"], level);
+        let max_amplifier = self.eval_enchant_level_value(&effect["max_amplifier"], level);
+        let Some((pick, ticks, amplifier)) =
+            self.with_damage_victim_random(lp, affected, |random| {
+                let pick = random.next_int_bound(ids.len() as i32).unwrap_or(0) as usize;
+                let mut between = |lo: f32, hi: f32| {
+                    if lo >= hi {
+                        lo
+                    } else {
+                        random.next_float() * (hi - lo) + lo
+                    }
+                };
+                let ticks = round_f32(between(min_duration, max_duration) * 20.0);
+                let amplifier = round_f32(between(min_amplifier, max_amplifier)).max(0);
+                (pick, ticks, amplifier)
+            })
+        else {
             return;
         };
         let Some(def) = sunrise_level::brewing::effect(ids[pick]) else {
@@ -1232,10 +1462,12 @@ impl ServerGame<'_> {
         let effect = sunrise_level::effects::EffectInstance::from_def(def, ticks, amplifier);
         match target {
             Some(Target::Mob(id)) => {
-                self.add_mob_effect(id, effect, None);
+                self.add_mob_effect(lp, id, effect, None);
             }
             Some(target @ (Target::Player | Target::Guest(_))) => {
-                self.for_player(target, |game| game.add_player_effect_from(effect, None));
+                self.for_player(lp, target, |game, lp| {
+                    game.add_player_effect_from(lp, effect, None)
+                });
             }
             _ => {}
         }
@@ -1244,26 +1476,34 @@ impl ServerGame<'_> {
     /// `slot`: Unbreaking takes its share from the level's random, and a
     /// piece worn out leaves the slot with its break event
     /// (`LivingEntity.onEquippedItemBroken`).
-    pub fn wear_mob_piece(&mut self, id: u32, slot: usize, amount: u32) {
+    pub fn wear_mob_piece(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        slot: usize,
+        amount: u32,
+    ) {
         use sunrise_sim::mobs::finalize as f;
-        let (at, stack, is_stand) = if let Some(m) =
-            self.common.entities.mobs.iter().find(|m| m.core.id == id)
-        {
-            let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+        let Some(key) = entity_key_of(lp, id) else {
+            return;
+        };
+        let Some(at) = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .map(|base| base.position().components())
+        else {
+            return;
+        };
+        let (stack, is_stand) = if let Some(m) = lp.common.lv.bodies.mobs.get(key) {
             let Some(stack) = f::item_stack(m, slot).filter(|s| {
                 amount > 0 && sunrise_sim::stations::is_damageable(server_world_items!(self), s)
             }) else {
                 return;
             };
-            (at, stack, false)
-        } else if let Some(a) = self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .find(|a| a.core.id == id)
-        {
-            let at = [a.core.position.x, a.core.position.y, a.core.position.z];
+            (stack, false)
+        } else if let Some(a) = lp.common.lv.bodies.armor_stands.get(key) {
             let Some(stack) = a
                 .equipment
                 .get(slot)
@@ -1274,11 +1514,11 @@ impl ServerGame<'_> {
             else {
                 return;
             };
-            (at, stack, true)
+            (stack, true)
         } else {
             return;
         };
-        let loss = self.durability_loss(&stack, amount, Wearer::Living(id));
+        let loss = self.durability_loss(lp, &stack, amount, Wearer::Living(id));
         if loss == 0 {
             return;
         }
@@ -1287,13 +1527,7 @@ impl ServerGame<'_> {
             .get(&stack.item)
             .map_or(0, |i| i.max_damage);
         if is_stand {
-            let Some(a) = self
-                .common
-                .entities
-                .armor_stands
-                .iter_mut()
-                .find(|a| a.core.id == id)
-            else {
+            let Some(a) = lp.common.lv.bodies.armor_stands.get_mut(key) else {
                 return;
             };
             if damage < max {
@@ -1304,13 +1538,7 @@ impl ServerGame<'_> {
             }
             a.equipment.set(slot, None);
         } else {
-            let Some(m) = self
-                .common
-                .entities
-                .mobs
-                .iter_mut()
-                .find(|m| m.core.id == id)
-            else {
+            let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
                 return;
             };
             if damage < max {
@@ -1321,17 +1549,17 @@ impl ServerGame<'_> {
         }
         // LivingEntity.entityEventForEquipmentBreak
         let event = [47, 48, 52, 51, 50, 49][slot];
-        self.lan_entity_event(id as i32, event, at);
+        self.lan_entity_event(lp, id as i32, event, at);
     }
     /// `ExperienceOrb.repairPlayerItems`: returns the experience left over.
-    pub fn mending(&mut self, amount: i32) -> i32 {
+    pub fn mending(&mut self, lp: &mut crate::game::server_side::ServerTurn, amount: i32) -> i32 {
         let mut amount = amount;
         let player = (self.server.serving.is_some() || self.common.options.dedicated.is_some())
-            .then(|| self.native_acting_id());
+            .then(|| self.native_acting_id(lp));
         loop {
             // EnchantmentHelper.getRandomItemWith(REPAIR_WITH_XP, damaged), in
             // EquipmentSlot order, drawn from the player's own random.
-            let slots = PLAYER_SLOTS.map(|slot| (slot, self.player_slot(slot)));
+            let slots = PLAYER_SLOTS.map(|slot| (slot, self.player_slot(lp, slot)));
             let Some(slot) = pick_mending_slot(
                 slots,
                 &server_world_stations!(self).enchantments,
@@ -1339,7 +1567,7 @@ impl ServerGame<'_> {
             ) else {
                 return amount;
             };
-            let Some(mut stack) = self.player_slot(slot).clone() else {
+            let Some(mut stack) = self.player_slot(lp, slot).clone() else {
                 return amount;
             };
             let vanilla_repair = repair_from_xp(
@@ -1347,9 +1575,11 @@ impl ServerGame<'_> {
                 Some(server_world_items!(self)),
                 &stack,
                 amount,
-                &mut self.common.world.random,
+                lp.common.lv.world.random.get_mut(),
+                &self.common.ui.clocks.loot_values(),
             );
-            let to_repair_xp = self.xp_repair(player, &stack, amount.max(0) as u32, vanilla_repair);
+            let to_repair_xp =
+                self.xp_repair(lp, player, &stack, amount.max(0) as u32, vanilla_repair);
             // No re-check that the slot still holds the picked stack, eligible
             // and damaged: nothing between the pick and here can change it. The
             // `xp_repair_ratio` parts are asked through `&self` with a read-only
@@ -1374,13 +1604,20 @@ impl ServerGame<'_> {
                         .native_server_players()
                         .into_iter()
                         .find(|p| p.uuid() == uuid)?;
-                    let name = self.player_name(player)?.to_owned();
+                    let name = self.player_name(lp, player)?.to_owned();
                     Some((uuid, name, stack.item.to_string()))
                 });
-            *self.player_slot_mut(slot) = Some(stack);
+            *self.player_slot_mut(lp, slot) = Some(stack);
 
             if let Some((player, name, item)) = notice {
-                self.native_player_item_mend(player, &name, &item, repaired, amount.max(0) as u32);
+                self.native_player_item_mend(
+                    lp,
+                    player,
+                    &name,
+                    &item,
+                    repaired,
+                    amount.max(0) as u32,
+                );
             }
             if remaining == 0 {
                 return 0;
@@ -1396,6 +1633,7 @@ impl ServerGame<'_> {
     /// `None` when no server runs (no part is asked then).
     pub(in crate::game::server_side) fn xp_repair(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         player: Option<u128>,
         stack: &ItemStack,
         experience: u32,
@@ -1413,7 +1651,7 @@ impl ServerGame<'_> {
         }
         let arrived = vanilla as f32 / experience as f32;
         let mut ratio = arrived;
-        self.native_xp_repair_ratio(player, stack, experience, &mut ratio);
+        self.native_xp_repair_ratio(lp, player, stack, experience, &mut ratio);
         if ratio.to_bits() == arrived.to_bits() {
             return vanilla;
         }
@@ -1427,21 +1665,26 @@ impl ServerGame<'_> {
             .min(f64::from(i32::MAX)) as u32
     }
     /// `LivingEntity.getItemBySlot` for the player.
-    pub(in crate::game::server_side) fn player_slot(&self, slot: PlayerSlot) -> &Option<ItemStack> {
+    pub(in crate::game::server_side) fn player_slot<'a>(
+        &self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        slot: PlayerSlot,
+    ) -> &'a Option<ItemStack> {
         match slot {
-            PlayerSlot::Main => &self.common.inventory[self.common.selected],
-            PlayerSlot::Off => &self.common.offhand,
-            PlayerSlot::Armor(i) => &self.common.armor[i],
+            PlayerSlot::Main => &lp.common.pl.inventory[lp.common.pl.selected],
+            PlayerSlot::Off => &lp.common.pl.offhand,
+            PlayerSlot::Armor(i) => &lp.common.pl.armor[i],
         }
     }
-    pub(in crate::game::server_side) fn player_slot_mut(
+    pub(in crate::game::server_side) fn player_slot_mut<'a>(
         &mut self,
+        lp: &'a mut crate::game::server_side::ServerTurn,
         slot: PlayerSlot,
-    ) -> &mut Option<ItemStack> {
+    ) -> &'a mut Option<ItemStack> {
         match slot {
-            PlayerSlot::Main => &mut self.common.inventory[self.common.selected],
-            PlayerSlot::Off => &mut self.common.offhand,
-            PlayerSlot::Armor(i) => &mut self.common.armor[i],
+            PlayerSlot::Main => &mut lp.common.pl.inventory[lp.common.pl.selected],
+            PlayerSlot::Off => &mut lp.common.pl.offhand,
+            PlayerSlot::Armor(i) => &mut lp.common.pl.armor[i],
         }
     }
 
@@ -1449,15 +1692,21 @@ impl ServerGame<'_> {
     /// The caller debits the selected slot; copies are made before the first shot spends it.
     pub(in crate::game) fn draw_weapon_ammo(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         weapon: &ItemStack,
         ammo: &ItemStack,
         shooter: u32,
         kind: &str,
         infinite: bool,
     ) -> (Vec<ItemStack>, u32) {
-        let count =
-            self.entity_enchantment_value(weapon, shooter, kind, "minecraft:projectile_count", 1.0)
-                as i32;
+        let count = self.entity_enchantment_value(
+            lp,
+            weapon,
+            shooter,
+            kind,
+            "minecraft:projectile_count",
+            1.0,
+        ) as i32;
         let count = count.max(0);
         if count == 0 {
             return (Vec::new(), 0);
@@ -1465,16 +1714,18 @@ impl ServerGame<'_> {
         let wanted = if infinite || !self.common.is_logical_server() {
             0
         } else {
+            let clocks = self.common.ui.clocks.loot_values();
             let ctx = EffectContext {
                 tool: Some(&ammo.item),
                 items: Some(server_world_items!(self)),
+                clocks: Some(&clocks),
                 ..Default::default()
             };
             server_world_stations!(self).enchantments.modify_value(
                 Some(weapon),
                 "minecraft:ammo_use",
                 &ctx,
-                &mut self.common.world.random,
+                lp.common.lv.world.random.get_mut(),
                 1.0,
             ) as i32
         };
@@ -1495,6 +1746,7 @@ impl ServerGame<'_> {
     /// Entity-filtered effects process their value on the subject's stream.
     pub(in crate::game) fn entity_enchantment_value(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         weapon: &ItemStack,
         shooter: u32,
         kind: &str,
@@ -1504,35 +1756,40 @@ impl ServerGame<'_> {
         if !self.common.is_logical_server() {
             return base;
         }
+        let clocks = self.common.ui.clocks.loot_values();
         let ctx = EffectContext {
             this: Some(kind),
             this_motion: self
-                .enchantment_actor(shooter as i32)
+                .enchantment_actor(lp, shooter as i32)
                 .and_then(|actor| actor.motion),
+            clocks: Some(&clocks),
             ..Default::default()
         };
-        self.evaluate_weapon_value(weapon, component, Some(shooter), ctx, base)
+        self.evaluate_weapon_value(lp, weapon, component, Some(shooter), ctx, base)
     }
 
     /// `AbstractArrow` uses the drawn pickup stack as the tool and stores piercing as a byte.
     pub(in crate::game) fn projectile_pierce(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         weapon: &ItemStack,
         ammo: &ItemStack,
     ) -> u8 {
         if !self.common.is_logical_server() {
             return 0;
         }
+        let clocks = self.common.ui.clocks.loot_values();
         let ctx = EffectContext {
             tool: Some(&ammo.item),
             items: Some(server_world_items!(self)),
+            clocks: Some(&clocks),
             ..Default::default()
         };
         let value = server_world_stations!(self).enchantments.modify_value(
             Some(weapon),
             "minecraft:projectile_piercing",
             &ctx,
-            &mut self.common.world.random,
+            lp.common.lv.world.random.get_mut(),
             0.0,
         ) as i32;
         value.max(0) as u8
@@ -1540,15 +1797,19 @@ impl ServerGame<'_> {
 
     /// Soul Speed's *location-based* modifiers and boots wear belong to the separate
     /// location-effect registry. Its particles and sound run in equipment tick order below.
-    pub(in crate::game) fn update_soul_speed_location(&mut self) {
+    pub(in crate::game) fn update_soul_speed_location(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         const ID: &str = "minecraft:soul_speed";
-        let Some(player) = self.common.player.as_mut() else {
+        let riding = self.server_acting_vehicle_id(lp).is_some();
+        let Some(player) = lp.common.pl.player.as_mut() else {
             return;
         };
         if player.client_side {
             return;
         }
-        let level = self.common.armor[3]
+        let level = lp.common.pl.armor[3]
             .as_ref()
             .map_or(0, |s| s.enchantment_level(ID));
         let position = player.position;
@@ -1564,12 +1825,11 @@ impl ServerGame<'_> {
         let mut active = was_active > 0 && !equipped;
         let mut wear = false;
         if level > 0 && (changed_block || landed || equipped) {
-            let riding = self.common.riding.is_some();
             let wanted = !riding && !flying && (on_soul || (active && !on_ground));
             active = wanted;
             // `random_chance` is the first term of the wear's `all_of`: it
             // draws from the level random before the block is looked at.
-            let roll = self.common.world.random.next_float() < 0.04;
+            let roll = lp.common.lv.world.random.get_mut().next_float() < 0.04;
             wear = roll && on_ground && on_soul;
         }
         fx.applied_level = if active { level } else { 0 };
@@ -1588,13 +1848,18 @@ impl ServerGame<'_> {
                 let _ = player.set_modifier(&attribute, &id, amount, &op, true);
             }
         }
-        if wear && !self.common.creative {
-            self.wear_boots(1);
+        if wear && !lp.common.pl.creative {
+            self.wear_boots(lp, 1);
         }
     }
 
     /// `EnchantmentHelper.tickEffects`: slot order, then enchantment and entry order.
-    pub(in crate::game) fn tick_equipment_enchantments(&mut self, target: Target, actor: u32) {
+    pub(in crate::game) fn tick_equipment_enchantments(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        target: Target,
+        actor: u32,
+    ) {
         if !self.common.is_logical_server() {
             return;
         }
@@ -1602,7 +1867,7 @@ impl ServerGame<'_> {
         let table = self.stations().enchantments.clone();
         let mut kind = None;
         for slot in EquipmentSlot::ALL {
-            let Some(stack) = self.equipment_stack_for(target, slot) else {
+            let Some(stack) = self.equipment_stack_for(lp, target, slot) else {
                 continue;
             };
             let stack = stack.project();
@@ -1610,7 +1875,7 @@ impl ServerGame<'_> {
                 continue;
             }
             let stack = stack.into_owned();
-            let kind = kind.get_or_insert_with(|| self.target_type(target));
+            let kind = kind.get_or_insert_with(|| self.target_type(lp, target));
             for (id, level) in stack.all_enchantments().iter() {
                 let level = *level;
                 let name = sunrise_items::equipment::SLOT_NAMES[slot as usize];
@@ -1626,22 +1891,24 @@ impl ServerGame<'_> {
                     let Some(bound) = table.entity_effect(id, COMPONENT, index) else {
                         continue;
                     };
-                    let Some(body) = self.enchantment_tick_body(target) else {
+                    let Some(body) = self.enchantment_tick_body(lp, target) else {
                         return;
                     };
                     let support = sunrise_sim::motion::block_support_at(
-                        &self.common.world,
+                        &lp.common.lv.world,
                         Some(&self.common.res.motion().blocks),
                         body.position,
                         body.support,
                         sunrise_world::movement_support::MOVEMENT_SUPPORT_OFFSET,
                     );
-                    let movement_block = self.block_name([support.x, support.y, support.z]);
+                    let movement_block = self.block_name(lp, [support.x, support.y, support.z]);
                     let position = body.position.components();
+                    let clocks = self.common.ui.clocks.loot_values();
                     let ctx = EffectContext {
                         this: Some(kind.as_str()),
                         this_motion: Some(body.motion),
                         items: Some(server_world_items!(self)),
+                        clocks: Some(&clocks),
                         grounded: Some(body.grounded),
                         horizontal_speed: Some(body.movement.x.hypot(body.movement.z)),
                         movement_block: Some(&movement_block),
@@ -1649,7 +1916,13 @@ impl ServerGame<'_> {
                         ..Default::default()
                     };
                     if entry.get("requirements").is_some_and(|r| {
-                        !table.condition(r, level, &ctx, &mut self.common.world.random)
+                        !requirement_holds(
+                            &table,
+                            r,
+                            level,
+                            &ctx,
+                            lp.common.lv.world.random.get_mut(),
+                        )
                     }) {
                         continue;
                     }
@@ -1662,8 +1935,11 @@ impl ServerGame<'_> {
                         position: Some(position),
                         attack: None,
                     };
-                    self.apply_bound_entity_effect(bound, &invocation, &mut |game, effect| {
-                        match effect["type"]
+                    self.apply_bound_entity_effect(
+                        lp,
+                        bound,
+                        &invocation,
+                        &mut |game, lp, effect| match effect["type"]
                             .as_str()
                             .map(|s| s.trim_start_matches("minecraft:"))
                         {
@@ -1671,7 +1947,7 @@ impl ServerGame<'_> {
                                 if effect["particle"]["type"] == "minecraft:soul" =>
                             {
                                 let Some((at, velocity)) =
-                                    game.with_damage_victim_random(actor, |random| {
+                                    game.with_damage_victim_random(lp, actor, |random| {
                                         soul_speed_particle(
                                             position,
                                             body.movement.components(),
@@ -1683,28 +1959,43 @@ impl ServerGame<'_> {
                                     return;
                                 };
                                 if let Some(lan) = game.server.lan.as_mut() {
-                                    super::lan_particles::send_soul_particle(lan, at, velocity);
+                                    super::lan_particles::send_soul_particle(
+                                        lan,
+                                        lp.lv.hub_level(),
+                                        at,
+                                        velocity,
+                                        &crate::game::server_side::players::ServerPlayersRef::new(
+                                            &game.server.players,
+                                            &lp.common.pl,
+                                            &lp.pl,
+                                        ),
+                                    );
                                 }
                             }
                             _ => game.apply_post_attack(
+                                lp,
                                 effect,
                                 level,
                                 actor,
                                 Some(actor),
                                 Some(slot),
                             ),
-                        }
-                    });
+                        },
+                    );
                 }
             }
         }
     }
 
     /// The selected living body's entity loot context and particle geometry.
-    fn enchantment_tick_body(&self, target: Target) -> Option<TickBody> {
+    fn enchantment_tick_body(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        target: Target,
+    ) -> Option<TickBody> {
         Some(match target {
             Target::Player => {
-                let p = self.common.player.as_ref()?;
+                let p = lp.common.pl.player.as_ref()?;
                 TickBody {
                     position: p.position,
                     movement: p.position.subtract(p.old_position),
@@ -1716,47 +2007,49 @@ impl ServerGame<'_> {
                 }
             }
             Target::Mob(id) => {
-                let mob = &self.common.entities.mobs[self
-                    .common
-                    .mob_index
-                    .find_ref(&self.common.entities.mobs, id)?];
+                let key = mob_key_of(lp, id)?;
+                let mob = lp.common.lv.bodies.mobs.get(key)?;
+                let synced =
+                    crate::game::server_side::creatures_server::borrowed_tick::mob_synced_ref(
+                        &lp.common.lv.store,
+                        key,
+                    )?;
+                let base = lp.common.lv.store.base(key)?;
+                let position = base.position();
                 TickBody {
-                    position: mob.core.position,
-                    movement: mob.core.position.subtract(mob.previous),
+                    position,
+                    movement: position.subtract(mob.server_old().pos),
                     width: mob.kind.width,
-                    tick: mob.age.wrapping_add(1),
-                    grounded: mob.ground.on_ground,
+                    tick: base.tick_count.wrapping_add(1),
+                    grounded: base
+                        .flags
+                        .contains(sunrise_sim::store::base::BaseFlags::ON_GROUND),
                     support: mob.ground.supporting_block,
-                    motion: (mob.fall_distance, mob.extra.fall_flying),
+                    motion: (base.fall_distance, synced.fall_flying()),
                 }
             }
             Target::Stand(id) => {
-                let stand = self
-                    .common
-                    .entities
-                    .armor_stands
-                    .iter()
-                    .find(|stand| stand.core.id == id)?;
+                let key = entity_key_of(lp, id)?;
+                let stand = lp.common.lv.bodies.armor_stands.get(key)?;
+                let base = lp.common.lv.store.base(key)?;
+                let position = base.position();
                 TickBody {
-                    position: stand.core.position,
-                    movement: stand.core.position.subtract(stand.previous),
-                    width: stand.bounds().size().x,
-                    tick: stand.enchantment_tick,
+                    position,
+                    movement: position.subtract(stand.previous),
+                    width: stand.bounds_at(position).size().x,
+                    tick: base.tick_count,
                     grounded: stand.ground.on_ground,
                     support: stand.ground.supporting_block,
-                    motion: (stand.enchantment_fall_distance, false),
+                    motion: (base.fall_distance, false),
                 }
             }
             Target::Dragon(id) => {
-                let d = self
-                    .common
-                    .entities
-                    .dragon
-                    .as_ref()
-                    .filter(|d| d.id == id)?;
+                let key = entity_key_of(lp, id)?;
+                let d = lp.common.lv.bodies.dragons.get(key)?;
+                let position = lp.common.lv.store.base(key)?.position();
                 TickBody {
-                    position: d.position,
-                    movement: d.position.subtract(d.previous),
+                    position,
+                    movement: position.subtract(d.previous),
                     // EntityType.ENDER_DRAGON uses the 16-wide parent, not a part.
                     width: 16.0,
                     tick: d.ticks.wrapping_add(1) as u32,
@@ -1769,53 +2062,52 @@ impl ServerGame<'_> {
         })
     }
 
-    pub fn play_enchantment_sound(&mut self, effect: &Value, level: u32, actor: u32, at: [f64; 3]) {
-        if self.entity_silent(actor) {
+    pub fn play_enchantment_sound(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        effect: &Value,
+        level: u32,
+        actor: u32,
+        at: [f64; 3],
+    ) {
+        if self.entity_silent(lp, actor) {
             return;
         }
-        let (target, sound) = if let Some(index) = self
-            .common
-            .entities
-            .projectiles
-            .iter()
-            .position(|p| p.core.id == actor)
+        let bodies = &lp.common.lv.bodies;
+        let thrown = entity_key_of(lp, actor).and_then(|key| {
+            if bodies.projectiles.contains(key) {
+                Some((key, Target::Projectile(actor)))
+            } else {
+                bodies
+                    .tridents
+                    .contains(key)
+                    .then_some((key, Target::Trident(actor)))
+            }
+        });
+        let (target, sound) = if let Some((key, target)) = thrown
+            && let Some(random) = lp.common.lv.store.random_mut(key)
         {
-            let sound = self
-                .common
-                .entities
-                .projectiles
-                .update(index, |p| enchantment_sound(effect, level, &mut p.random.0));
-            (Some(Target::Projectile(actor)), sound)
-        } else if let Some(trident) = self
-            .common
-            .entities
-            .tridents
-            .iter_mut()
-            .find(|t| t.core.id == actor)
-        {
-            (
-                Some(Target::Trident(actor)),
-                enchantment_sound(effect, level, &mut trident.random),
-            )
+            (Some(target), enchantment_sound(effect, level, random))
         } else {
             (
-                self.post_attack_target(actor),
-                self.with_damage_victim_random(actor, |random| {
+                self.post_attack_target(lp, actor),
+                self.with_damage_victim_random(lp, actor, |random| {
                     enchantment_sound(effect, level, random)
                 })
                 .flatten(),
             )
         };
         if let Some((sound, volume, pitch)) = sound
-            && let Some(source) = target.and_then(|target| self.target_sound_source(target))
+            && let Some(source) = target.and_then(|target| self.target_sound_source(lp, target))
         {
             self.server_play_sound_on(source.index(), sound, at, volume, pitch);
         }
     }
     /// `ItemStack.hurtAndBreak` on the worn boots (`change_item_damage`):
     /// Unbreaking applies, and they break when worn out.
-    pub fn wear_boots(&mut self, amount: u32) {
+    pub fn wear_boots(&mut self, lp: &mut crate::game::server_side::ServerTurn, amount: u32) {
         self.damage_player_equipment(
+            lp,
             mod_api::EquipmentSlot::Feet,
             amount.min(i32::MAX as u32) as i32,
         );
@@ -1826,10 +2118,11 @@ impl ServerGame<'_> {
     /// `from` and `was_on_ground` are where and how the tick began.
     pub(in crate::game::server_side) fn location_changed_effects(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         from: [f64; 3],
         was_on_ground: bool,
     ) {
-        let Some(p) = self.common.player.as_ref() else {
+        let Some(p) = lp.common.pl.player.as_ref() else {
             return;
         };
         let at = [p.position.x, p.position.y, p.position.z];
@@ -1837,36 +2130,57 @@ impl ServerGame<'_> {
         let cell = |v: [f64; 3]| v.map(|c| c.floor() as i32);
         // LivingEntity.collectEquipmentChanges: newly worn armor runs its
         // location_changed effects at once, even when standing still.
-        let changed = armor_changes(&mut self.server.location_armor, &self.common.armor);
+        let changed = armor_changes(&mut lp.pl.location_armor, &lp.common.pl.armor);
         let moved = cell(from) != cell(at) || (on_ground && !was_on_ground);
         if !moved && !changed.iter().any(|c| *c) {
             return;
         }
-        let riding = self.common.riding.is_some();
+        let riding = self.server_acting_vehicle_id(lp).is_some();
         let slots = ["head", "chest", "legs", "feet"];
         let mut disks = Vec::new();
+        let clocks = self.common.ui.clocks.loot_values();
         for i in 0..4 {
             if moved || changed[i] {
                 disks.extend(location_disks(
                     &self.stations().enchantments,
-                    std::iter::once((&self.common.armor[i], slots[i])),
+                    server_world_items!(self),
+                    "minecraft:player",
+                    std::iter::once((&lp.common.pl.armor[i], slots[i])),
                     on_ground,
                     riding,
+                    lp.common.lv.world.random.get_mut(),
+                    &clocks,
                 ));
             }
         }
         for (effect, level) in disks {
-            self.replace_disk(&effect, level, at, Who::Player);
+            self.replace_disk(lp, &effect, level, at, Who::Player);
         }
     }
     /// `LivingEntity.onChangedBlock`, landing and `collectEquipmentChanges`
     /// for an armor stand: run location effects before travel (including a
     /// piston push), on landing, and for newly equipped items.
-    pub fn armor_stand_location_effects(&mut self, index: usize, landed: bool) {
+    pub fn armor_stand_location_effects(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        landed: bool,
+    ) {
         use super::native_mobs::equipment_stack_matches;
 
-        let stand = &mut self.common.entities.armor_stands[index];
-        let block = BlockPos::containing(stand.core.position);
+        let Some((id, position)) = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .map(|base| (base.id, base.position()))
+        else {
+            return;
+        };
+        let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) else {
+            return;
+        };
+        let block = BlockPos::containing(position);
         let moved = !landed && stand.enchantment_block.replace(block) != Some(block);
         // `collectEquipmentChanges` walks every `EquipmentSlot`, body and
         // saddle included; only the six slots below wear enchantments.
@@ -1879,16 +2193,17 @@ impl ServerGame<'_> {
         if !moved && !landed && !any_initial_change {
             return;
         }
-        let id = stand.core.id;
         let mut changed = [false; 8];
         if any_initial_change {
             if let Some(epoch) = self.living_equipment_notify_epoch() {
-                let living = mod_api::LivingRef::new(mod_api::EntityRef::new(epoch, id));
+                let living = mod_api::LivingRef::new(mod_api::EntityRef::new(
+                    epoch,
+                    id,
+                    mod_api::Incarnation::ENTITY,
+                ));
                 for slot in sunrise_core::equipment_slot::EquipmentSlot::ALL {
                     let i = slot as usize;
-                    let Some(stand) =
-                        stand_by_hint_mut(&mut self.common.entities.armor_stands, index, id)
-                    else {
+                    let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) else {
                         break;
                     };
                     if equipment_stack_matches(
@@ -1905,23 +2220,29 @@ impl ServerGame<'_> {
                         continue;
                     }
                     let from = stand.enchantment_equipment[i].take();
-                    self.dispatch_living_equipment_change(living, slot, from.as_ref(), to.as_ref());
-                    // A listener can discard the stand while its row waits for the sweep: the
-                    // authoritative residency decides, and a stand that left gets no history
-                    // write, later notification or location effect.
-                    if self.entity_residency(mod_api::EntityRef::new(epoch, id))
-                        != mod_api::EntityResidency::InPlace
+                    self.dispatch_living_equipment_change(
+                        lp,
+                        living,
+                        slot,
+                        from.as_ref(),
+                        to.as_ref(),
+                    );
+                    // A listener can discard the stand: one that left gets no history write, notification or effect.
+                    if self.entity_residency(
+                        lp,
+                        mod_api::EntityRef::new(epoch, id, mod_api::Incarnation::ENTITY),
+                    ) != mod_api::EntityResidency::InPlace
                     {
                         return;
                     }
-                    if let Some(stand) =
-                        stand_by_hint_mut(&mut self.common.entities.armor_stands, index, id)
-                    {
+                    if let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) {
                         stand.enchantment_equipment[i] = to;
                     }
                 }
             } else {
-                let stand = &mut self.common.entities.armor_stands[index];
+                let Some(stand) = lp.common.lv.bodies.armor_stands.get_mut(key) else {
+                    return;
+                };
                 for (i, is_changed) in changed.iter_mut().enumerate() {
                     if !equipment_stack_matches(
                         stand.equipment[i].as_ref(),
@@ -1933,15 +2254,21 @@ impl ServerGame<'_> {
                 }
             }
         }
-        let Some(stand) = stand_by_hint(&self.common.entities.armor_stands, index, id) else {
+        let Some(stand) = lp.common.lv.bodies.armor_stands.get(key) else {
             return;
         };
-        let at = [
-            stand.core.position.x,
-            stand.core.position.y,
-            stand.core.position.z,
-        ];
-        let who = Who::Mob(stand.core.id);
+        let Some(base) = lp.common.lv.store.base(key) else {
+            return;
+        };
+        let at = base.position().components();
+        let who = Who::Mob(base.id.get());
+        let riding = lp
+            .common
+            .lv
+            .store
+            .riding()
+            .vehicle_of(ServerOccupant::Entity(key))
+            .is_some();
         let equipment = stand
             .equipment
             .iter()
@@ -1973,18 +2300,23 @@ impl ServerGame<'_> {
             .map(|(_, item)| item);
         let disks = location_disks(
             &self.stations().enchantments,
+            server_world_items!(self),
+            "minecraft:armor_stand",
             equipment,
             stand.ground.on_ground,
-            stand.vehicle.is_some(),
+            riding,
+            lp.common.lv.world.random.get_mut(),
+            &self.common.ui.clocks.loot_values(),
         );
         for (effect, level) in disks {
-            self.replace_disk(&effect, level, at, who);
+            self.replace_disk(lp, &effect, level, at, who);
         }
     }
     /// `ReplaceDisk.apply`: the blocks of the disk around `at` that pass the
     /// predicate become the effect's state, and each placement is a game event.
     pub(in crate::game::server_side) fn replace_disk(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         effect: &Value,
         level: u32,
         at: [f64; 3],
@@ -2004,8 +2336,8 @@ impl ServerGame<'_> {
                 .insert(k.clone(), v.as_str().unwrap_or("").to_owned());
         }
         let new = registry.resolve(&state).unwrap_or(default);
-        let radius = level_value(&effect["radius"], level) as i32;
-        let height = level_value(&effect["height"], level) as i32;
+        let radius = self.eval_enchant_level_value(&effect["radius"], level) as i32;
+        let height = self.eval_enchant_level_value(&effect["height"], level) as i32;
         let offset = cell_offset(effect);
         let center = [0, 1, 2].map(|i| at[i].floor() as i32 + offset[i]);
         let event = effect["trigger_game_event"].as_str() == Some("minecraft:block_place");
@@ -2018,13 +2350,14 @@ impl ServerGame<'_> {
                         f64::from(pos[2]) + 0.5 - at[2],
                     );
                     if x * x + z * z >= f64::from(radius * radius)
-                        || !self.disk_predicate(&effect["predicate"], pos, new)
-                        || self.level_set(pos, new).is_err()
+                        || !self.disk_predicate(lp, &effect["predicate"], pos, new)
+                        || self.level_set(lp, pos, new).is_err()
                     {
                         continue;
                     }
                     if event {
                         self.post_block_game_event(
+                            lp,
                             "minecraft:block_place",
                             pos,
                             Some(who),
@@ -2039,6 +2372,7 @@ impl ServerGame<'_> {
     /// predicate matches everything.
     pub(in crate::game::server_side) fn disk_predicate(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         p: &Value,
         pos: [i32; 3],
         placed: BlockStateId,
@@ -2048,7 +2382,7 @@ impl ServerGame<'_> {
         }
         let offset = cell_offset(p);
         let at = [0, 1, 2].map(|i| pos[i] + offset[i]);
-        let state = self.common.world.block(at[0], at[1], at[2]);
+        let state = lp.common.lv.world.block(at[0], at[1], at[2]);
         let b = self.common.res.behaviours();
         let names = |v: &Value| -> Vec<String> {
             match v {
@@ -2065,7 +2399,7 @@ impl ServerGame<'_> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .all(|q| self.disk_predicate(q, pos, placed)),
+                .all(|q| self.disk_predicate(lp, q, pos, placed)),
             // `MatchingBlockTagPredicate`
             "minecraft:matching_block_tag" => b
                 .tag(p["tag"].as_str().unwrap_or("").trim_start_matches('#'))
@@ -2086,7 +2420,7 @@ impl ServerGame<'_> {
                 })
             }
             // `UnobstructedPredicate`: no building-blocking entity in the block.
-            "minecraft:unobstructed" => self.with_level(|_, level, _| {
+            "minecraft:unobstructed" => self.with_level(lp, |_, level, _| {
                 level.is_unobstructed(BlockPos::new(pos[0], pos[1], pos[2]), placed)
             }),
             _ => false,
@@ -2095,16 +2429,20 @@ impl ServerGame<'_> {
     /// Enchantment attribute modifiers of active equipment, including held Efficiency.
     /// Each piece's modifier id ends with its slot (`EnchantmentAttributeEffect.idForSlot`),
     /// so the same enchantment on two pieces stacks instead of replacing itself.
-    pub(in crate::game::server_side) fn apply_enchantment_attributes(&mut self) {
+    pub(in crate::game::server_side) fn apply_enchantment_attributes(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         let mut wanted: Vec<(String, String, f64, String)> = Vec::new();
-        for (stack, slot) in self
+        for (stack, slot) in lp
             .common
+            .pl
             .armor
             .iter()
             .zip(["head", "chest", "legs", "feet"])
             .chain([
-                (&self.common.inventory[self.common.selected], "mainhand"),
-                (&self.common.offhand, "offhand"),
+                (&lp.common.pl.inventory[lp.common.pl.selected], "mainhand"),
+                (&lp.common.pl.offhand, "offhand"),
             ])
         {
             let Some(stack) = stack else { continue };
@@ -2121,28 +2459,55 @@ impl ServerGame<'_> {
                 }
             }
         }
-        let Some(p) = self.common.player.as_mut() else {
+        let Some(p) = lp.common.pl.player.as_mut() else {
             return;
         };
-        for (attr, id, _, op) in std::mem::take(&mut self.common.potions.enchant_modifiers) {
+        for (attr, id, _, op) in std::mem::take(&mut lp.pl.potion_enchant_modifiers) {
             let _ = p.set_modifier_unclamped(&attr, &id, 0.0, &op, false);
         }
         for (attr, id, amount, op) in &wanted {
             let _ = p.set_modifier_unclamped(attr, id, *amount, op, true);
         }
         let _ = p.clamp_health_to_max();
-        self.common.potions.enchant_modifiers = wanted;
+        lp.pl.potion_enchant_modifiers = wanted;
     }
 }
 
-/// `EnchantmentHelper.runLocationChangedEffects`: the replace-disk effects of
-/// active equipment slots, with the wearer's ground/passenger requirements.
+fn requirement_holds(
+    enchantments: &Enchantments,
+    req: &Value,
+    level: u32,
+    ctx: &EffectContext<'_>,
+    random: &mut impl RandomSource,
+) -> bool {
+    match enchantments.condition(req, level, ctx, random) {
+        Ok(held) => held,
+        Err(error) => {
+            log::warn!("enchantment condition refused: {error}");
+            false
+        }
+    }
+}
+
+/// `EnchantmentHelper.runLocationChangedEffects`: the replace-disk effects of active equipment slots.
 pub(in crate::game::server_side) fn location_disks<'a>(
     enchantments: &Enchantments,
+    items: &Items,
+    entity_type: &str,
     equipment: impl IntoIterator<Item = (&'a Option<ItemStack>, &'static str)>,
     on_ground: bool,
     riding: bool,
+    random: &mut impl RandomSource,
+    clocks: &sunrise_world::loot::access::ClockValues,
 ) -> Vec<(Value, u32)> {
+    let ctx = EffectContext {
+        items: Some(items),
+        this: Some(entity_type),
+        grounded: Some(on_ground),
+        riding,
+        clocks: Some(clocks),
+        ..Default::default()
+    };
     let mut disks = Vec::new();
     for (stack, slot) in equipment {
         let Some(stack) = stack else { continue };
@@ -2163,7 +2528,9 @@ pub(in crate::game::server_side) fn location_disks<'a>(
                 .flatten()
             {
                 if effect["effect"]["type"] == "minecraft:replace_disk"
-                    && location_requirements(&effect["requirements"], on_ground, riding)
+                    && effect.get("requirements").is_none_or(|req| {
+                        requirement_holds(enchantments, req, *level, &ctx, random)
+                    })
                 {
                     disks.push((effect["effect"].clone(), *level));
                 }
@@ -2173,8 +2540,7 @@ pub(in crate::game::server_side) fn location_disks<'a>(
     disks
 }
 
-/// Soul Speed's `attribute` effects at `level` (attribute, id, amount, operation),
-/// the id taking the boots slot like `EnchantmentAttributeEffect.idForSlot`.
+/// Soul Speed's `attribute` effects at `level` (attribute, id, amount, operation) for the boots slot.
 pub(in crate::game::server_side) fn soul_speed_modifiers(
     enchantments: &Enchantments,
     level: u32,
@@ -2182,16 +2548,22 @@ pub(in crate::game::server_side) fn soul_speed_modifiers(
     let Some(e) = enchantments.get("minecraft:soul_speed") else {
         return Vec::new();
     };
+    let sources = enchantments.generation_sources(None);
     e.effects["minecraft:location_changed"][0]["effect"]["effects"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|a| a["type"] == "minecraft:attribute")
         .map(|a| {
+            let amount =
+                eval_json_level_value(&a["amount"], level, &sources).unwrap_or_else(|error| {
+                    log::warn!("soul speed modifier amount refused: {error}");
+                    0.0
+                });
             (
                 a["attribute"].as_str().unwrap_or("").to_owned(),
                 format!("{}/feet", a["id"].as_str().unwrap_or("")),
-                f64::from(level_value(&a["amount"], level)),
+                f64::from(amount),
                 a["operation"].as_str().unwrap_or("add_value").to_owned(),
             )
         })
@@ -2207,31 +2579,6 @@ pub(in crate::game::server_side) fn cell_offset(v: &Value) -> [i32; 3] {
             .map_or(0, |n| n as i32)
     };
     [at(0), at(1), at(2)]
-}
-/// The loot-condition subset a `location_changed` effect requires of the
-/// wearer: standing on the ground and not riding (frost walker).
-pub(in crate::game::server_side) fn location_requirements(
-    req: &Value,
-    on_ground: bool,
-    riding: bool,
-) -> bool {
-    match req["type"].as_str().unwrap_or("") {
-        "" if req.is_null() => true,
-        "minecraft:all_of" => req["terms"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .all(|t| location_requirements(t, on_ground, riding)),
-        "minecraft:inverted" => !location_requirements(&req["term"], on_ground, riding),
-        "minecraft:entity_properties" => {
-            let p = &req["predicate"];
-            p["minecraft:flags"]["is_on_ground"]
-                .as_bool()
-                .is_none_or(|v| v == on_ground)
-                && (p["minecraft:vehicle"].is_null() || riding)
-        }
-        _ => false,
-    }
 }
 
 /// `LivingEntity.collectEquipmentChanges`: which armor slots differ from the
@@ -2284,11 +2631,13 @@ pub(in crate::game::server_side) fn repair_from_xp(
     items: Option<&Items>,
     stack: &ItemStack,
     amount: i32,
-    random: &mut LegacyRandom,
+    random: &mut LevelRandom,
+    clocks: &sunrise_world::loot::access::ClockValues,
 ) -> u32 {
     let ctx = EffectContext {
         tool: Some(&stack.item),
         items,
+        clocks: Some(clocks),
         ..Default::default()
     };
     let repair = enchantments.modify_value(
@@ -2322,7 +2671,7 @@ pub(in crate::game::server_side) fn repaired_and_left(
 
 /// `EnchantmentHelper.getRandomItemWith(REPAIR_WITH_XP, player, ItemStack::isDamaged)`:
 /// collects damaged effect-bearing pieces in `EquipmentSlot.VALUES` order and picks
-/// one with the player's own random (`Entity.random`), never the level's.
+/// one with the player's own random (`Entity::random`), never the level's.
 pub(in crate::game::server_side) fn pick_mending_slot(
     slots: [(PlayerSlot, &Option<ItemStack>); 6],
     enchantments: &Enchantments,
@@ -2362,7 +2711,7 @@ fn soul_speed_particle(
     position: [f64; 3],
     moved: [f64; 3],
     width: f64,
-    random: &mut LegacyRandom,
+    random: &mut EntityRandom,
 ) -> ([f64; 3], [f64; 3]) {
     let x = position[0] + (random.next_double() - 0.5) * width;
     let z = position[2] + (random.next_double() - 0.5) * width;
@@ -2375,7 +2724,7 @@ fn soul_speed_particle(
 pub(in crate::game) fn enchantment_sound<'a>(
     effect: &'a Value,
     level: u32,
-    random: &mut LegacyRandom,
+    random: &mut EntityRandom,
 ) -> Option<(&'a str, f32, f32)> {
     use super::projectile_spawned::{float_provider, level_sound};
     let sound = level_sound(effect, level)?;
@@ -2390,29 +2739,30 @@ impl ServerGame<'_> {
     /// `PlaySoundEffect`.
     pub(in crate::game::server_side) fn apply_piercing_effect(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         effect: &serde_json::Value,
         level: u32,
     ) {
-        let amount = || level_value(&effect["amount"], level);
         match effect["type"].as_str() {
             Some("minecraft:all_of") => {
                 for e in effect["effects"].as_array().into_iter().flatten() {
-                    self.apply_piercing_effect(e, level);
+                    self.apply_piercing_effect(lp, e, level);
                 }
             }
-            Some("minecraft:change_item_damage") => self.damage_held(amount() as u32),
+            Some("minecraft:change_item_damage") => {
+                let damage = self.eval_enchant_level_value(&effect["amount"], level) as u32;
+                self.damage_held(lp, damage);
+            }
             Some("minecraft:apply_exhaustion") => {
-                if let Some(p) = self.common.player.as_mut() {
-                    p.cause_food_exhaustion(amount());
+                let exhaustion = self.eval_enchant_level_value(&effect["amount"], level);
+                if let Some(p) = lp.common.pl.player.as_mut() {
+                    p.cause_food_exhaustion(exhaustion);
                 }
             }
-            // The direction turned by the look (`Entity.getLookQuaternion`:
-            // pitch about x, then yaw about y), scaled by coordinate_scale
-            // and the magnitude, added to the velocity (the guest's client
-            // is told of it by `guest_hit_by`).
             Some("minecraft:apply_impulse") => {
-                let impulse = look_impulse(effect, level, self.common.yaw, self.common.pitch);
-                if let Some(p) = self.common.player.as_mut() {
+                let impulse =
+                    self.enchant_look_impulse(effect, level, lp.common.pl.yaw, lp.common.pl.pitch);
+                if let Some(p) = lp.common.pl.player.as_mut() {
                     p.velocity = p.velocity.add_vector(impulse);
                 }
             }
@@ -2427,8 +2777,9 @@ impl ServerGame<'_> {
                 let index = (level as usize).saturating_sub(1);
                 if let Some(sound) = sounds.get(index.min(sounds.len().saturating_sub(1))) {
                     let float = |key: &str| effect[key].as_f64().unwrap_or(1.0) as f32;
-                    let at = self
+                    let at = lp
                         .common
+                        .pl
                         .player
                         .as_ref()
                         .map(|p| [p.position.x, p.position.y, p.position.z]);
@@ -2449,7 +2800,7 @@ pub(in crate::game) mod tests {
         pick_mending_slot, repair_from_xp, repaired_and_left, soul_speed_particle,
     };
 
-    use sunrise_core::random::{LegacyRandom, RandomSource};
+    use sunrise_core::random::{EntityRandom, LegacyRandom, LevelRandom, RandomSource};
     use sunrise_items::items::ItemStack;
     use sunrise_world::loot::PackOverlay;
 
@@ -2667,8 +3018,8 @@ pub(in crate::game) mod tests {
         for seed in 0..32 {
             let mut l_rng = LegacyRandom::new(seed);
             let mut expected_level = l_rng.clone();
-            let mut w_rng = LegacyRandom::new(seed + 1_000);
-            let mut expected_wearer = w_rng.clone();
+            let mut w_rng = EntityRandom::own(LegacyRandom::new(seed + 1_000));
+            let mut expected_wearer = LegacyRandom::new(seed + 1_000);
             let particle = soul_speed_particle(pos, moved, width, &mut w_rng);
             let want_x = pos[0] + (expected_wearer.next_double() - 0.5) * width;
             let want_z = pos[2] + (expected_wearer.next_double() - 0.5) * width;
@@ -2686,6 +3037,7 @@ pub(in crate::game) mod tests {
                     &sunrise_items::enchant::EffectContext::default(),
                     &mut l_rng,
                 )
+                .unwrap()
                 .then(|| enchantment_sound(&sound, 1, &mut w_rng).unwrap().2);
             let want_pitch = (expected_level.next_float() < 0.35)
                 .then(|| expected_wearer.next_float() * (1.0 - 0.6) + 0.6);
@@ -2722,19 +3074,24 @@ pub(in crate::game) mod tests {
             stack.set_crafting_enchantments(vec![("pack:xp_repair".into(), 1)]);
             stack
         };
-        let mut random = LegacyRandom::new(7);
+        let mut random = LevelRandom::for_level(LegacyRandom::new(7));
         // The sword matches: 5 xp repairs 10 of the stack's 20 damage and uses
         // it all up; 2 damage would eat 1 xp (2 * 5 / 10, vanilla's integer
         // order) and leave 4.
         let sword = gated("minecraft:diamond_sword");
-        let to_repair = repair_from_xp(&e, None, &sword, 5, &mut random);
+        let clocks = {
+            let layout = sunrise_world::loot::access::ClockLayout::builtin();
+            let totals: std::sync::Arc<[i64]> = vec![0; layout.len()].into();
+            sunrise_world::loot::access::ClockValues::new(layout, totals).unwrap()
+        };
+        let to_repair = repair_from_xp(&e, None, &sword, 5, &mut random, &clocks);
         assert_eq!(to_repair, 10);
         assert_eq!(repaired_and_left(5, sword.damage, to_repair), (10, 0));
         assert_eq!(repaired_and_left(5, 2, to_repair), (2, 4));
         // The axe matches no tool condition: 1 xp per damage point, so 5 xp
         // repairs 5 damage; 2 damage would eat 2 xp and leave 3.
         let axe = gated("minecraft:diamond_axe");
-        let to_repair = repair_from_xp(&e, None, &axe, 5, &mut random);
+        let to_repair = repair_from_xp(&e, None, &axe, 5, &mut random, &clocks);
         assert_eq!(to_repair, 5);
         assert_eq!(repaired_and_left(5, axe.damage, to_repair), (5, 0));
         assert_eq!(repaired_and_left(5, 2, to_repair), (2, 3));
@@ -2749,7 +3106,9 @@ pub(in crate::game) mod impulse_rounding_tests {
     fn impulse_matches_pinned_joml_components() {
         let effect =
             serde_json::json!({"direction":[0,0,1],"coordinate_scale":[1,1,1],"magnitude":1});
-        let v = super::look_impulse(&effect, 1, 45.0, 30.0);
+        let ench = super::Enchantments::default();
+        let sources = ench.generation_sources(None);
+        let v = super::look_impulse(&effect, 1, 45.0, 30.0, &sources);
         assert_eq!(
             [v.x, v.y, v.z],
             [-0.6123724579811096, -0.4999999701976776, 0.6123723983764648]

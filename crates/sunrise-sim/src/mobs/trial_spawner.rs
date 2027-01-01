@@ -14,10 +14,8 @@ use super::{
     spawner::{self, SpawnData, SpawnDataExt, SpawnerLevel, SpawnerSpawn},
 };
 pub use crate::chunk::block_entity::{ConfigSlot, TrialConfig, TrialSpawner};
-use std::{
-    collections::HashMap,
-    sync::{Arc, PoisonError, RwLock},
-};
+use crate::fast_hash::FxHashMap;
+use std::sync::{Arc, PoisonError, RwLock};
 use sunrise_core::nbt::{Compound, JavaString, Tag};
 use sunrise_core::{
     java_hash_set::{JavaHashSet, JavaUuid},
@@ -175,7 +173,7 @@ impl TrialConfigExt for TrialConfig {
 }
 
 /// The `trial_spawner` registry of the open world: the snapshot [`install`] last published.
-static REGISTRY: RwLock<Option<Arc<HashMap<String, TrialConfig>>>> = RwLock::new(None);
+static REGISTRY: RwLock<Option<Arc<FxHashMap<String, TrialConfig>>>> = RwLock::new(None); // LOOKUP
 
 /// `TrialSpawnerConfig.DIRECT_CODEC` over a world's `trial_spawner` file, strictly: a field of the
 /// wrong type or outside its range, or a malformed list entry, refuses the whole load
@@ -252,11 +250,11 @@ pub fn validate_config(value: &serde_json::Value) -> Result<(), String> {
 
 /// Publish the open world's decoded `trial_spawner` entries (`Registries.TRIAL_SPAWNER_CONFIG`,
 /// not synchronized to clients), replacing the last world's.
-pub fn install(configs: HashMap<String, TrialConfig>) {
+pub fn install(configs: FxHashMap<String, TrialConfig>) {
     *REGISTRY.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(configs));
 }
 
-fn installed() -> Option<Arc<HashMap<String, TrialConfig>>> {
+fn installed() -> Option<Arc<FxHashMap<String, TrialConfig>>> {
     REGISTRY
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -423,9 +421,9 @@ pub trait TrialSpawnerLevel: SpawnerLevel {
 
 fn load_uuids(
     tag: Option<&Tag>,
-    previous: Option<&JavaHashSet<JavaUuid>>,
+    previous: Option<&JavaHashSet<JavaUuid>>, // ORDER: TrialSpawnerStateData.detectedPlayers/currentMobs
 ) -> JavaHashSet<JavaUuid> {
-    let mut live = previous.map_or_else(JavaHashSet::default, JavaHashSet::cleared);
+    let mut live = previous.map_or_else(JavaHashSet::default, JavaHashSet::cleared); // ORDER: TrialSpawnerStateData.detectedPlayers/currentMobs
     if let Some(Tag::List(list)) = tag {
         let uuids: Vec<_> = list
             .iter()
@@ -434,7 +432,7 @@ fn load_uuids(
                 _ => None,
             })
             .collect();
-        let decoded = JavaHashSet::from_collection(uuids.into_iter());
+        let decoded = JavaHashSet::from_collection(uuids.into_iter()); // ORDER: TrialSpawnerStateData.detectedPlayers/currentMobs
         live.extend(decoded.iter().copied());
     }
     live
@@ -1156,31 +1154,45 @@ impl TrialSpawnerExt for TrialSpawner {
         {
             return None;
         }
-        // loadEntityRecursive: entity types Sunrise cannot create spawn nothing.
-        let mob = l.mob_type(&id)?;
-        let species = mob.species;
-        let yaw = random.next_float() * 360.0;
-        let placed = spawner::entity_position(species, at);
-        let own = placed.map(|v| v.floor() as i32);
-        let scale = spawner::cube_scale(&id, &data.entity);
-        let bounds = spawn_selection::spawn_box(
-            placed[0],
-            placed[1],
-            placed[2],
-            mob.width as f32 * scale,
-            mob.height as f32 * scale,
-        );
-        if !spawn_selection::spawn_obstruction(species, l, bounds, true, own[0], own[1], own[2]) {
-            return None;
-        }
-        let request = SpawnerSpawn {
-            entity: &data.entity,
-            id: &id,
-            position: placed,
-            yaw,
-            finalize: data.unconfigured(),
-            equipment: data.equipment.as_ref(),
-            trial: true,
+        let request = match l.mob_type(&id) {
+            Some(mob) => {
+                let species = mob.species;
+                let yaw = random.next_float() * 360.0;
+                let placed = spawner::entity_position(species, at);
+                let own = placed.map(|v| v.floor() as i32);
+                let scale = spawner::cube_scale(&id, &data.entity);
+                let bounds = spawn_selection::spawn_box(
+                    placed[0],
+                    placed[1],
+                    placed[2],
+                    mob.width as f32 * scale,
+                    mob.height as f32 * scale,
+                );
+                if !spawn_selection::spawn_obstruction(
+                    species, l, bounds, true, own[0], own[1], own[2],
+                ) {
+                    return None;
+                }
+                SpawnerSpawn {
+                    entity: &data.entity,
+                    id: &id,
+                    position: placed,
+                    yaw,
+                    finalize: data.unconfigured(),
+                    equipment: data.equipment.as_ref(),
+                    trial: true,
+                }
+            }
+            // Vanilla runs obstruction, finalization and equipment only for a Mob root (#7135).
+            None => SpawnerSpawn {
+                entity: &data.entity,
+                id: &id,
+                position: at,
+                yaw: 0.0,
+                finalize: false,
+                equipment: None,
+                trial: true,
+            },
         };
         let uuid = spawn(l, random, &request)?;
         let flame = i32::from(self.is_ominous);

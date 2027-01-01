@@ -1,7 +1,7 @@
 //! Zombies (zombie, husk, drowned, zombie villager) and skeletons (skeleton,
 //! stray, bogged, wither skeleton): goals, bow attacks, water conversion.
 use super::{
-    Damage, Mob, MobEvent, Species, Who,
+    Damage, Mob, MobEvent, MobSyncedRef, MobSyncedWork, Species, Who,
     doors::{BreakDoor, can_navigate_ground, wooden_door},
     goals::{
         Avoid, AvoidEntity, Cx, FleeSun, Goal, HurtByTarget, LOOK, LookAtPlayer, MOVE, MeleeAttack,
@@ -16,6 +16,7 @@ use super::{
 };
 use crate::health::DamageLevel;
 use crate::projectiles::{Projectile, ProjectileKind};
+use crate::store::base::{BaseFlags, EntityBase, RemovalReason};
 use std::ops::ControlFlow;
 use sunrise_core::{geometry::Vec3, random::RandomSource};
 
@@ -30,10 +31,10 @@ pub struct PiglinAlert {
 /// `Zombie.hurtServer`, once the hit landed: a zombie with a target (its own,
 /// else a living attacker) asks the game to try calling a reinforcement; the
 /// difficulty, chance and spawn tests are the game's (`call_reinforcements`).
-pub fn after_hurt(m: &mut Mob, source: &Damage) {
+pub fn after_hurt(m: &mut Mob, base: &EntityBase, source: &Damage) {
     if let Some(target) = m.ai.target.or(source.attacker) {
         m.outbox.push(MobEvent::Reinforcements {
-            mob: m.core.id,
+            mob: base.id.get(),
             target,
         });
     }
@@ -92,7 +93,7 @@ pub fn register(m: &mut Mob) {
                 2,
                 NearestTarget::player(true)
                     .interval(10)
-                    .when(super::tame::angry_at_player),
+                    .when(|m, _, w| super::tame::angry_at_player(m, w)),
             );
         }
         S::Drowned => {
@@ -193,11 +194,11 @@ pub fn register(m: &mut Mob) {
     }
 }
 /// Drowned.okTarget: at night, or when the target is in water.
-fn drowned_can_attack(_m: &Mob, w: &super::MobWorld) -> bool {
+fn drowned_can_attack(_m: &Mob, _base: &EntityBase, w: &super::MobWorld) -> bool {
     let Some(p) = w.selected_player() else {
         return false;
     };
-    !w.daylight || in_water_at(w, p.position)
+    !w.is_bright_outside() || in_water_at(w, p.position)
 }
 /// The target's isInWater, from the water at its feet.
 fn in_water_at(w: &super::MobWorld, p: Vec3) -> bool {
@@ -207,93 +208,97 @@ fn in_water_at(w: &super::MobWorld, p: Vec3) -> bool {
 /// Drowned.okTarget for the current target.
 fn drowned_ok_target(m: &Mob, w: &super::MobWorld) -> bool {
     m.target_info(w)
-        .is_some_and(|t| !w.daylight || in_water_at(w, t.position))
+        .is_some_and(|t| !w.is_bright_outside() || in_water_at(w, t.position))
 }
 // Drowned state: `flag` wantsToSwim (target in water), `flag2` searchingForLand.
 /// Drowned.wantsToSwim
-pub fn drowned_wants_to_swim(m: &Mob, w: &super::MobWorld) -> bool {
+pub fn drowned_wants_to_swim(m: &Mob, _base: &EntityBase, w: &super::MobWorld) -> bool {
     m.extra.flag2 || m.target_info(w).is_some_and(|t| in_water_at(w, t.position))
 }
 /// `Drowned.updateSwimming`: swimming under water while it wants to. `flag`
 /// holds `isSwimming`, which clients take from the entity's shared flags.
-pub fn drowned_update_swimming(m: &mut Mob, w: &super::MobWorld) {
-    m.extra.flag =
-        !m.no_ai && m.was_eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w);
+pub fn drowned_update_swimming(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &super::MobWorld,
+) {
+    m.extra.flag = !synced.no_ai()
+        && m.was_eye_in_water
+        && base.flags.contains(BaseFlags::IN_WATER)
+        && drowned_wants_to_swim(m, base, w);
 }
 /// A drowned on a client: `LivingEntity.updateSwimAmount` follows the
 /// swimming flag (`Drowned.isVisuallySwimming`).
-pub fn drowned_client_tick(m: &mut Mob) {
-    m.extra.swim.tick(m.extra.flag, m.fluids.in_water);
+pub fn drowned_client_tick(m: &mut Mob, base: &EntityBase) {
+    m.extra
+        .swim
+        .tick(m.extra.flag, base.flags.contains(BaseFlags::IN_WATER));
 }
 /// Drowned.DrownedMoveControl
-pub fn drowned_move_control(m: &mut Mob, w: &super::MobWorld) {
+pub fn drowned_move_control(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &super::MobWorld,
+) {
     let target = m.target_info(w);
-    if drowned_wants_to_swim(m, w) && m.fluids.in_water {
-        if target.is_some_and(|t| t.position.y > m.core.position.y) || m.extra.flag2 {
-            m.core.velocity = Vec3::new(
-                m.core.velocity.x,
-                m.core.velocity.y + 0.002,
-                m.core.velocity.z,
-            );
+    if drowned_wants_to_swim(m, base, w) && base.flags.contains(BaseFlags::IN_WATER) {
+        if target.is_some_and(|t| t.position.y > base.position().y) || m.extra.flag2 {
+            base.velocity = Vec3::new(base.velocity.x, base.velocity.y + 0.002, base.velocity.z);
         }
         if m.ai.mov.operation != super::control::Operation::MoveTo || m.ai.nav.is_done() {
             m.set_speed(0.0);
             return;
         }
         let [wx, wy, wz] = m.ai.mov.wanted;
-        let (xd, mut yd, zd) = (
-            wx - m.core.position.x,
-            wy - m.core.position.y,
-            wz - m.core.position.z,
-        );
+        let position = base.position();
+        let (xd, mut yd, zd) = (wx - position.x, wy - position.y, wz - position.z);
         let dd = (xd * xd + yd * yd + zd * zd).sqrt();
         yd /= dd;
         let y_rot = sunrise_core::geometry::trig::atan2_degrees(zd, xd) - 90.0;
-        m.yaw = super::control::rotlerp(m.yaw, y_rot, 90.0);
-        m.body_yaw = m.yaw;
-        let target_speed = (m.ai.mov.speed_modifier * m.movement_speed()) as f32;
+        base.yaw = super::control::rotlerp(base.yaw, y_rot, 90.0);
+        m.body_yaw = base.yaw;
+        let target_speed = (m.ai.mov.speed_modifier * m.movement_speed(synced)) as f32;
         let speed = m.ai.speed + 0.125 * (target_speed - m.ai.speed);
         m.set_speed(speed);
         let s = f64::from(speed);
-        m.core.velocity = Vec3::new(
-            m.core.velocity.x + s * xd * 0.005,
-            m.core.velocity.y + s * yd * 0.1,
-            m.core.velocity.z + s * zd * 0.005,
+        base.velocity = Vec3::new(
+            base.velocity.x + s * xd * 0.005,
+            base.velocity.y + s * yd * 0.1,
+            base.velocity.z + s * zd * 0.005,
         );
     } else {
-        if !m.ground.on_ground {
-            m.core.velocity = Vec3::new(
-                m.core.velocity.x,
-                m.core.velocity.y - 0.008,
-                m.core.velocity.z,
-            );
+        if !base.flags.contains(BaseFlags::ON_GROUND) {
+            base.velocity = Vec3::new(base.velocity.x, base.velocity.y - 0.008, base.velocity.z);
         }
-        let speed = m.movement_speed();
-        m.ground_move_tick(w, speed);
+        let speed = m.movement_speed(synced);
+        m.ground_move_tick(base, w, speed);
     }
 }
 /// Drowned.travelInWater: swimming under water slowly when it wants to.
 pub(super) fn drowned_travel(
     m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
     w: &super::MobWorld,
     level: &mut DamageLevel<'_>,
     input: Vec3,
     events: &mut Vec<MobEvent>,
     pause: bool,
 ) -> ControlFlow<super::living::TravelPause> {
-    m.move_relative(0.01, input);
+    m.move_relative(base, 0.01, input);
     m.travel_move(
+        base,
+        synced,
         w,
         level,
         events,
         pause,
         sunrise_world::travel::TravelMode::Water,
-        |m, _, _, _| {
-            m.set_velocity(Vec3::new(
-                m.core.velocity.x * 0.9,
-                m.core.velocity.y * 0.9,
-                m.core.velocity.z * 0.9,
-            ));
+        |m, base, _, _, _, _| {
+            let v = base.velocity;
+            m.set_velocity(base, Vec3::new(v.x * 0.9, v.y * 0.9, v.z * 0.9));
         },
     )
 }
@@ -315,33 +320,34 @@ fn drowned_throw(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     let Some(t) = cx.w.target_info(who) else {
         return;
     };
-    let start = Vec3::new(m.core.position.x, m.eye_y() - 0.1, m.core.position.z);
-    let xd = t.position.x - m.core.position.x;
+    let position = cx.base.position();
+    let start = Vec3::new(position.x, m.eye_y(cx.base) - 0.1, position.z);
+    let xd = t.position.x - position.x;
     let yd = t.position.y + (t.bounds.max_position().y - t.bounds.min_position().y) / 3.0 - start.y;
-    let zd = t.position.z - m.core.position.z;
+    let zd = t.position.z - position.z;
     let dist = (xd * xd + zd * zd).sqrt();
-    let mut trident = crate::items::ItemStack::new("minecraft:trident", 1);
+    let mut stack = crate::items::ItemStack::new("minecraft:trident", 1);
     if m.extra.main_hand_id() == Some("minecraft:trident")
         && let Some(g) = super::gear::gear(m)
     {
         for (e, l) in &g.slots[super::gear::MAIN] {
-            trident.enchant(e, *l);
+            stack.enchant(e, *l);
         }
     }
-    let mut p = Projectile::new(ProjectileKind::Trident, start, Some(Who::Mob(m.core.id)));
-    if let Some(a) = p.arrow.as_mut() {
-        a.set_item(&trident);
-    }
-    p.shoot_own(
-        [xd, yd + dist * f64::from(0.2_f32), zd],
-        1.6,
-        ranged_attack_uncertainty(cx.w.difficulty.id),
-    );
-    cx.events.push(MobEvent::Projectile(p));
+    let own = crate::save::Constructed::fresh();
+    cx.events.push(MobEvent::Trident {
+        stack,
+        owner: Who::Mob(cx.base.id.get()),
+        at: start,
+        aim: [xd, yd + dist * f64::from(0.2_f32), zd],
+        power: 1.6,
+        uncertainty: ranged_attack_uncertainty(cx.w.difficulty.id),
+        own,
+    });
     let pitch = 1.0 / (m.random.next_float() * 0.4 + 0.8);
     cx.events.push(MobEvent::Sound(
         "entity.drowned.shoot",
-        m.center(),
+        m.center(cx.base).components(),
         1.0,
         pitch,
     ));
@@ -374,12 +380,12 @@ impl Goal for DrownedTridentAttack {
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.0.start(m, cx);
-        m.ai.aggressive = true;
+        cx.synced.set_aggressive(true);
     }
     #[inline]
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.0.stop(m, cx);
-        m.ai.aggressive = false;
+        cx.synced.set_aggressive(false);
     }
     #[inline]
     fn every_tick(&self) -> bool {
@@ -464,10 +470,10 @@ impl Goal for DrownedGoToBeach {
             return false;
         }
         self.0.next_start = super::goals::reduced(200 + m.random.next_int_bound(200).unwrap_or(0));
-        self.0.find_nearest(m, cx.w, beach_target)
-            && !cx.w.daylight
-            && m.fluids.in_water
-            && m.core.position.y >= f64::from(cx.w.sea_level - 3)
+        self.0.find_nearest(m, cx.base, cx.w, beach_target)
+            && !cx.w.is_bright_outside()
+            && cx.base.flags.contains(BaseFlags::IN_WATER)
+            && cx.base.position().y >= f64::from(cx.w.sea_level - 3)
     }
     #[inline]
     fn can_continue(&mut self, _m: &mut Mob, cx: &mut Cx) -> bool {
@@ -476,11 +482,11 @@ impl Goal for DrownedGoToBeach {
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         m.extra.flag2 = false;
-        self.0.start(m, cx.w);
+        self.0.start(m, cx.base, cx.synced.read(), cx.w);
     }
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        self.0.tick(m, cx.w);
+        self.0.tick(m, cx.base, cx.synced.read(), cx.w);
     }
 }
 /// Drowned.DrownedSwimUpGoal: at night, deep in water, head for the surface.
@@ -499,8 +505,10 @@ impl Goal for DrownedSwimUp {
         "DrownedSwimUpGoal"
     }
     #[inline]
-    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        !cx.w.daylight && m.fluids.in_water && m.core.position.y < f64::from(cx.w.sea_level - 2)
+    fn can_use(&mut self, _m: &mut Mob, cx: &mut Cx) -> bool {
+        !cx.w.is_bright_outside()
+            && cx.base.flags.contains(BaseFlags::IN_WATER)
+            && cx.base.position().y < f64::from(cx.w.sea_level - 2)
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
@@ -518,22 +526,27 @@ impl Goal for DrownedSwimUp {
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         let sea = f64::from(cx.w.sea_level);
-        if m.core.position.y < sea - 1.0 && (m.ai.nav.is_done() || drowned_close_to_next_pos(m)) {
-            let to = [m.core.position.x, sea - 1.0, m.core.position.z];
-            match m.default_random_pos_towards(cx.w, 4, 8, to, std::f64::consts::FRAC_PI_2) {
+        let position = cx.base.position();
+        if position.y < sea - 1.0 && (m.ai.nav.is_done() || drowned_close_to_next_pos(m, cx.base)) {
+            let to = [position.x, sea - 1.0, position.z];
+            match m.default_random_pos_towards(cx.base, cx.w, 4, 8, to, std::f64::consts::FRAC_PI_2)
+            {
                 None => self.stuck = true,
                 Some(p) => {
-                    m.nav_move_to(cx.w, p, 1.0);
+                    m.nav_move_to(cx.base, cx.synced.read(), cx.w, p, 1.0);
                 }
             }
         }
     }
 }
 /// Drowned.closeToNextPos: within two blocks of the path's target.
-fn drowned_close_to_next_pos(m: &Mob) -> bool {
+fn drowned_close_to_next_pos(m: &Mob, base: &EntityBase) -> bool {
     m.ai.nav.path.as_ref().is_some_and(|p| {
         let t = p.target;
-        m.distance_sqr(Vec3::new(f64::from(t[0]), f64::from(t[1]), f64::from(t[2]))) < 4.0
+        m.distance_sqr(
+            base,
+            Vec3::new(f64::from(t[0]), f64::from(t[1]), f64::from(t[2])),
+        ) < 4.0
     })
 }
 /// Zombie drowning conversion (Zombie.DrowningTracker) and husk -> zombie.
@@ -558,14 +571,14 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
                 let pitch = ((m.random.next_float() - m.random.next_float()) * 0.2 + base) * 1.8;
                 cx.events.push(MobEvent::Sound(
                     "entity.zombified_piglin.angry",
-                    m.center(),
+                    m.center(cx.base).components(),
                     2.0,
                     pitch,
                 ));
             }
         }
         if m.extra.anger == 0 && m.ai.target.is_none() {
-            m.set_ai_target(cx.w, None);
+            m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
             m.extra.angry_at = None;
             m.extra.anger_end = -1;
             m.extra.flag2 = false;
@@ -587,9 +600,9 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
         if m.extra.counter2 > 0 {
             m.extra.counter2 -= 1;
         } else {
-            if m.sees(cx.w, target) {
+            if m.sees(cx.base, cx.w, target) {
                 let range = m.attrs.follow_range;
-                let (id, pos) = (m.core.id, m.core.position);
+                let (id, pos) = (cx.base.id.get(), cx.base.position());
                 let others: Vec<u32> =
                     cx.w.others
                         .iter()
@@ -607,7 +620,7 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
                 for other in others {
                     cx.events.push(MobEvent::PiglinAlertTarget(PiglinAlert {
                         mob: other,
-                        source: m.core.id,
+                        source: cx.base.id.get(),
                         target,
                     }));
                 }
@@ -618,8 +631,8 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
 }
 /// `Entity.isInPowderSnow`: the mob's box, shrunk by `1.0E-5` as in
 /// `checkInsideBlocks`, touches powder snow.
-fn in_powder_snow(m: &Mob, w: &super::MobWorld) -> bool {
-    let b = m.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+fn in_powder_snow(m: &Mob, base: &EntityBase, w: &super::MobWorld) -> bool {
+    let b = m.bounds(base).deflate(Vec3::new(1e-5, 1e-5, 1e-5));
     let (min, max) = (b.min_position(), b.max_position());
     for x in min.x.floor() as i32..=max.x.floor() as i32 {
         for y in min.y.floor() as i32..=max.y.floor() as i32 {
@@ -638,7 +651,7 @@ fn in_powder_snow(m: &Mob, w: &super::MobWorld) -> bool {
 /// and `counter2` the conversion time plus one while converting, so that
 /// reaching 0 is vanilla's `conversionTime < 0`.
 fn skeleton_freezing(m: &mut Mob, cx: &mut Cx) {
-    if !in_powder_snow(m, cx.w) {
+    if !in_powder_snow(m, cx.base, cx.w) {
         m.extra.counter = -1;
         m.extra.counter2 = 0;
     } else if m.extra.counter2 > 0 {
@@ -649,11 +662,11 @@ fn skeleton_freezing(m: &mut Mob, cx: &mut Cx) {
             convert(m, "minecraft:stray", cx, true);
             // levelEvent 1048: the conversion sound at the stray, unless it
             // is silent.
-            if !m.silent {
+            if !cx.synced.silent() {
                 let pitch = (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0;
                 cx.events.push(MobEvent::Sound(
                     "entity.skeleton.converted_to_stray",
-                    m.center(),
+                    m.center(cx.base).components(),
                     2.0,
                     pitch,
                 ));
@@ -674,22 +687,25 @@ fn skeleton_freezing(m: &mut Mob, cx: &mut Cx) {
 /// runs it after).
 fn convert(m: &mut Mob, kind: &'static str, cx: &mut Cx, before_travel: bool) {
     cx.events.push(MobEvent::Convert {
+        key: cx.base.key(),
         from: Box::new(m.clone()),
+        from_base: Box::new(*cx.base),
+        from_synced: Box::new(cx.synced.clone()),
         kind,
         params: super::conversion::Params::KEEP_ALL,
         after: super::conversion::After::None,
         before_travel,
     });
-    m.removed = true;
+    cx.synced.mark_removed(RemovalReason::Discarded);
 }
 pub fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
-    if m.species() == Species::Skeleton && m.alive() && !m.no_ai {
+    if m.species() == Species::Skeleton && cx.synced.alive() && !cx.synced.no_ai() {
         skeleton_freezing(m, cx);
     }
     if m.species() == Species::ZombifiedPiglin {
         return zombified_piglin_step(m, cx);
     }
-    if matches!(m.species(), Species::Zombie | Species::Husk) && m.alive() {
+    if matches!(m.species(), Species::Zombie | Species::Husk) && cx.synced.alive() {
         if m.extra.counter2 > 0 && !m.fluids.eye_in_water {
             // ConversionTracker.tick: leaving the water ends a started
             // conversion too.
@@ -707,8 +723,13 @@ pub fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
                 // ConversionParams.single(this, true, true)); levelEvent
                 // 1040 or 1041 unless the new mob is silent.
                 convert(m, kind, cx, false);
-                if !m.silent {
-                    cx.events.push(MobEvent::Sound(sound, m.center(), 1.0, 1.0));
+                if !cx.synced.silent() {
+                    cx.events.push(MobEvent::Sound(
+                        sound,
+                        m.center(cx.base).components(),
+                        1.0,
+                        1.0,
+                    ));
                 }
             }
         } else if m.fluids.eye_in_water {
@@ -872,12 +893,12 @@ impl Goal for BowAttack {
         (self.can_use(m, cx) || !m.ai.nav.is_done()) && holding_bow(m)
     }
     #[inline]
-    fn start(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.ai.aggressive = true;
+    fn start(&mut self, _: &mut Mob, cx: &mut Cx) {
+        cx.synced.set_aggressive(true);
     }
     #[inline]
-    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.ai.aggressive = false;
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        cx.synced.set_aggressive(false);
         self.see_time = 0;
         self.attack_time = -1;
         m.extra.using_item = 0;
@@ -892,8 +913,8 @@ impl Goal for BowAttack {
         let Some(t) = cx.w.target_info(who) else {
             return;
         };
-        let d = m.distance_sqr(t.position);
-        let sees = m.sees(cx.w, who);
+        let d = m.distance_sqr(cx.base, t.position);
+        let sees = m.sees(cx.base, cx.w, who);
         if sees != (self.see_time > 0) {
             self.see_time = 0;
         }
@@ -907,6 +928,8 @@ impl Goal for BowAttack {
             self.strafe_time += 1;
         } else {
             m.nav_move_to_entity(
+                cx.base,
+                cx.synced.read(),
                 cx.w,
                 [t.position.x, t.position.y, t.position.z],
                 1,
@@ -934,7 +957,7 @@ impl Goal for BowAttack {
                 if self.strafe_back { -0.5 } else { 0.5 },
                 if self.strafe_clockwise { 0.5 } else { -0.5 },
             );
-            m.turn_to(eye, 30.0, 30.0);
+            m.turn_to(cx.base, eye, 30.0, 30.0);
         } else {
             m.look_at_speed(eye, 30.0, 30.0);
         }
@@ -964,7 +987,8 @@ impl Goal for BowAttack {
                 // mob.startUsingItem(ProjectileUtil.getWeaponHoldingHand):
                 // the off hand when the main one doesn't hold the bow.
                 m.extra.using_item = 1;
-                m.extra.using_off_hand = m.extra.main_hand_id() != Some("minecraft:bow");
+                cx.synced
+                    .set_using_off_hand(m.extra.main_hand_id() != Some("minecraft:bow"));
             }
         }
     }
@@ -982,24 +1006,26 @@ mod use_overflow_tests {
         assert!(
             with_test_world(&[], |w, types| {
                 let kind = Arc::new(types.types["minecraft:skeleton"].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
-                m.extra.using_item = i32::MAX;
+                let mut t = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
+                t.extra.using_item = i32::MAX;
                 let mut world = w.clone();
                 world.player = Some(test_player(Vec3::new(2.5, 80.0, 0.5)));
-                m.ai.target = Some(Who::Player);
-                m.ai.seen_cache.push((Who::Player, false));
+                t.ai.target = Some(Who::Player);
+                t.ai.seen_cache.push((Who::Player, false));
                 let mut goal = BowAttack::new(1.0, 20, 15.0);
                 let mut fixture = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
                 goal.tick(
-                    &mut m,
+                    &mut t.mob,
                     &mut Cx {
+                        base: &mut t.base,
+                        synced: &mut t.synced,
                         w: &world,
                         level: &mut fixture.level(),
                         events: &mut events,
                     },
                 );
-                assert_eq!(m.extra.using_item, i32::MAX);
+                assert_eq!(t.extra.using_item, i32::MAX);
             }),
             "prepared mob resources required"
         );
@@ -1026,15 +1052,16 @@ pub(super) fn bow_shot(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
         return;
     };
     // AbstractArrow(type, mob, ...) starts at getEyeY() - 0.1F, widened.
+    let position = cx.base.position();
     let start = Vec3::new(
-        m.core.position.x,
-        m.eye_y() - f64::from(0.1_f32),
-        m.core.position.z,
+        position.x,
+        m.eye_y(cx.base) - f64::from(0.1_f32),
+        position.z,
     );
     let height = t.bounds.max_position().y - t.bounds.min_position().y;
-    let xd = t.position.x - m.core.position.x;
+    let xd = t.position.x - position.x;
     let yd = t.position.y + height / 3.0 - start.y;
-    let zd = t.position.z - m.core.position.z;
+    let zd = t.position.z - position.z;
     let dist = (xd * xd + zd * zd).sqrt();
     // AbstractArrow.setBaseDamageFromMob: power * 2 + triangle(difficulty * 0.11, 0.57425).
     let id = i32::from(cx.w.difficulty.id);
@@ -1051,25 +1078,27 @@ pub(super) fn bow_shot(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
             effect,
         },
         start,
-        Some(Who::Mob(m.core.id)),
+        Some(Who::Mob(cx.base.id.get())),
     );
-    // From the arrow's own random, after its UUID.
-    let damage =
-        f64::from(power) * 2.0 + p.entity_random().triangle(f64::from(id) * 0.11, 0.574_25);
+    let mut own = crate::save::Constructed::fresh();
+    let damage = f64::from(power) * 2.0 + own.random.triangle(f64::from(id) * 0.11, 0.574_25);
     if let ProjectileKind::Arrow { base_damage, .. } = &mut p.kind {
         *base_damage = damage;
     }
     p.set_bonus(super::gear::arrow_bonus(m));
     ignite_for_wither_skeleton(m, &mut p);
-    p.shoot_own(
+    let mut velocity = Vec3::ZERO;
+    p.shoot(
+        &mut velocity,
+        &mut own.random,
         [xd, yd + dist * f64::from(0.2_f32), zd],
         1.6,
         (14 - id * 4) as f32,
     );
     cx.events.push(MobEvent::BowShot {
-        mob: m.core.id,
+        mob: cx.base.id.get(),
         // ProjectileUtil.getWeaponHoldingHand(this, Items.BOW).
-        weapon: if m.extra.using_off_hand {
+        weapon: if cx.synced.using_off_hand() {
             m.extra
                 .slot_stack(sunrise_items::equipment::OFFHAND)
                 .cloned()
@@ -1077,12 +1106,14 @@ pub(super) fn bow_shot(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
             m.extra.main_hand_stack().cloned()
         }
         .unwrap_or_else(|| crate::items::ItemStack::new("minecraft:bow", 1)),
-        arrow: p,
+        arrow: Box::new(p),
+        velocity,
+        own,
     });
     let pitch = 1.0 / (m.random.next_float() * 0.4 + 0.8);
     cx.events.push(MobEvent::Sound(
         "entity.skeleton.shoot",
-        m.center(),
+        m.center(cx.base).components(),
         1.0,
         pitch,
     ));
@@ -1111,13 +1142,14 @@ impl Goal for DrownedGoToWater {
     /// `Drowned.DrownedGoToWaterGoal.canUse`.
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !cx.w.daylight || m.fluids.in_water {
+        if !cx.w.is_bright_outside() || cx.base.flags.contains(BaseFlags::IN_WATER) {
             return false;
         }
+        let at = cx.base.position();
         let (bx, by, bz) = (
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32,
-            m.core.position.z.floor() as i32,
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
         );
         for _ in 0..10 {
             let p = [
@@ -1144,7 +1176,7 @@ impl Goal for DrownedGoToWater {
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.nav_move_to(cx.w, self.wanted, 1.0);
+        m.nav_move_to(cx.base, cx.synced.read(), cx.w, self.wanted, 1.0);
     }
 }
 
@@ -1195,21 +1227,21 @@ impl Goal for MoveThroughVillage {
         if self.visited.len() > 15 {
             self.visited.remove(0);
         }
-        if self.only_at_night && cx.w.daylight {
+        if self.only_at_night && cx.w.is_bright_outside() {
             return false;
         }
         let w = cx.w;
         let block = |p: Vec3| [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
         let section = |p: [i32; 3]| [p[0] >> 4, p[1] >> 4, p[2] >> 4];
-        let pos = block(m.core.position);
+        let pos = block(cx.base.position());
         let villages = village_sections(m, w);
         // ServerLevel.isCloseToVillage(pos, 6).
         if sections_to_village(&villages, section(pos)) > 6 {
             return false;
         }
-        let taken = others_tickets(m, w);
+        let taken = others_tickets(cx.base, w);
         let visited = &self.visited;
-        let land = m.land_random_pos_scored(w, 15, 7, |p| {
+        let land = m.land_random_pos_scored(cx.base, w, 15, 7, |p| {
             if sections_to_village(&villages, section(p)) > 1 {
                 return f64::NEG_INFINITY;
             }
@@ -1233,7 +1265,7 @@ impl Goal for MoveThroughVillage {
         self.poi = target;
         let doors = (self.can_deal_with_doors)(m);
         m.ai.nav.can_open_doors = doors;
-        let mut path = m.create_path_to(w, self.poi, 0);
+        let mut path = m.create_path_to(cx.base, cx.synced.read(), w, self.poi, 0);
         m.ai.nav.can_open_doors = true;
         if path.is_none() {
             // No way there: a step of up to 10 blocks toward it instead.
@@ -1242,13 +1274,24 @@ impl Goal for MoveThroughVillage {
                 f64::from(self.poi[1]),
                 f64::from(self.poi[2]) + 0.5,
             ];
-            let Some(step) =
-                m.default_random_pos_towards(w, 10, 7, to, f64::from(std::f32::consts::FRAC_PI_2))
-            else {
+            let Some(step) = m.default_random_pos_towards(
+                cx.base,
+                w,
+                10,
+                7,
+                to,
+                f64::from(std::f32::consts::FRAC_PI_2),
+            ) else {
                 return false;
             };
             m.ai.nav.can_open_doors = doors;
-            path = m.create_path_to(w, block(Vec3::new(step[0], step[1], step[2])), 0);
+            path = m.create_path_to(
+                cx.base,
+                cx.synced.read(),
+                w,
+                block(Vec3::new(step[0], step[1], step[2])),
+                0,
+            );
             m.ai.nav.can_open_doors = true;
             if path.is_none() {
                 return false;
@@ -1262,32 +1305,32 @@ impl Goal for MoveThroughVillage {
                 .map(|n| [n.x, n.y, n.z])
         });
         if let Some(at) = door {
-            path = m.create_path_to(w, at, 0);
+            path = m.create_path_to(cx.base, cx.synced.read(), w, at, 0);
         }
         self.path = path;
         self.path.is_some()
     }
     /// `MoveThroughVillageGoal.canContinueToUse`.
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         !m.ai.nav.is_done()
             && !closer_to_center(
                 self.poi,
-                m.core.position,
+                cx.base.position(),
                 f64::from(m.width()) + f64::from(self.distance),
             )
     }
     /// `MoveThroughVillageGoal.start`.
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.nav_move_to_path(cx.w, self.path.clone(), self.speed);
+        m.nav_move_to_path(cx.base, cx.w, self.path.clone(), self.speed);
     }
     /// `MoveThroughVillageGoal.stop`: a point reached (or the walk ended) is
     /// visited.
     #[inline]
-    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         if m.ai.nav.is_done()
-            || closer_to_center(self.poi, m.core.position, f64::from(self.distance))
+            || closer_to_center(self.poi, cx.base.position(), f64::from(self.distance))
         {
             self.visited.push(self.poi);
         }
@@ -1330,7 +1373,8 @@ impl Goal for AttackTurtleEgg {
     /// RemoveBlockGoal.canUse
     #[inline]
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !cx.w.can_grief(m.core.id) {
+        let id = cx.base.id.get();
+        if !cx.w.can_grief(id) {
             return false;
         }
         if self.base.next_start > 0 {
@@ -1340,11 +1384,10 @@ impl Goal for AttackTurtleEgg {
         // Most of the level holds no turtle egg: its sections' palettes say
         // so without the walk of every cell in reach.
         let egg = |s| &*cx.w.facts.get(s).name == "minecraft:turtle_egg";
-        let id = m.core.id;
-        if self.base.may_find(m, cx.w, egg)
+        if self.base.may_find(m, cx.base, cx.w, egg)
             && self
                 .base
-                .find_nearest(m, cx.w, |w, p| turtle_egg_target(w, id, p))
+                .find_nearest(m, cx.base, cx.w, |w, p| turtle_egg_target(w, id, p))
         {
             self.base.next_start = super::goals::reduced(20);
             return true;
@@ -1355,27 +1398,29 @@ impl Goal for AttackTurtleEgg {
         false
     }
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let id = m.core.id;
+    fn can_continue(&mut self, _m: &mut Mob, cx: &mut Cx) -> bool {
+        let id = cx.base.id.get();
         self.base
             .can_continue(cx.w, |w, p| turtle_egg_target(w, id, p))
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        self.base.start(m, cx.w);
+        self.base.start(m, cx.base, cx.synced.read(), cx.w);
         self.since_reached = 0;
     }
     #[inline]
-    fn stop(&mut self, m: &mut Mob, _cx: &mut Cx) {
-        m.fall_distance = 1.0;
+    fn stop(&mut self, _m: &mut Mob, cx: &mut Cx) {
+        cx.base.fall_distance = 1.0;
     }
     #[inline]
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        self.base.tick_within(m, cx.w, 1.14);
+        self.base
+            .tick_within(m, cx.base, cx.synced.read(), cx.w, 1.14);
+        let position = cx.base.position();
         let at = [
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32,
-            m.core.position.z.floor() as i32,
+            position.x.floor() as i32,
+            position.y.floor() as i32,
+            position.z.floor() as i32,
         ];
         let egg = |p: [i32; 3]| cx.w.block_name(p[0], p[1], p[2]) == "minecraft:turtle_egg";
         let eat = [
@@ -1398,7 +1443,7 @@ impl Goal for AttackTurtleEgg {
             f64::from(eat[2]) + 0.5,
         ];
         if self.since_reached > 0 {
-            m.core.velocity.y = 0.3;
+            cx.base.velocity.y = 0.3;
             // The egg crumb particles' spread.
             for _ in 0..3 {
                 m.random.next_float();
@@ -1410,7 +1455,7 @@ impl Goal for AttackTurtleEgg {
             });
         }
         if self.since_reached % 2 == 0 {
-            m.core.velocity.y = -0.3;
+            cx.base.velocity.y = -0.3;
             if self.since_reached % 6 == 0 {
                 let pitch = 0.9 + m.random.next_float() * 0.2;
                 let b = self.base.block;
@@ -1426,11 +1471,13 @@ impl Goal for AttackTurtleEgg {
                 ));
             }
         }
-        if self.since_reached > 60 {
+        if self.since_reached > 60
+            && let Ok(random) = cx.level.random()
+        {
             cx.events.push(MobEvent::BreakBlock {
                 pos: eat,
                 drop: false,
-                by: Some(m.core.id),
+                by: Some(cx.base.id.get()),
                 breaker: None,
             });
             // The egg's particles and sound follow only a destruction.
@@ -1452,7 +1499,7 @@ impl Goal for AttackTurtleEgg {
             }
             // `playBreakSound`: volume 0.7, pitch 0.9 + the level random's
             // float * 0.2.
-            let pitch = 0.9 + cx.level.random().next_float() * 0.2;
+            let pitch = 0.9 + random.next_float() * 0.2;
             cx.events.push(MobEvent::Sound(
                 "entity.turtle.egg_break",
                 [
@@ -1466,7 +1513,7 @@ impl Goal for AttackTurtleEgg {
             super::after_break(
                 cx.events,
                 cx.w.asks_living_destroy_block,
-                m.core.id,
+                cx.base.id.get(),
                 effects,
             );
         }
@@ -1477,22 +1524,37 @@ impl Goal for AttackTurtleEgg {
 #[cfg(test)]
 mod conversion_tests {
     use super::*;
+    use crate::store::synced::types::SlotComponent;
     use crate::{items::ItemStack, mobs::world::with_test_world};
     use std::sync::Arc;
+    use sunrise_core::nbt::Tag;
 
     /// The mob the game makes of a conversion event (`Game::convert_to` or,
     /// for a plain spawn, `spawn_mob` plus `apply_setup` without the spawn
     /// finalization's random gear).
-    fn resolve(event: &MobEvent, types: &crate::mobs::MobTypes) -> Option<Mob> {
+    fn resolve(event: &MobEvent, types: &crate::mobs::MobTypes) -> Option<crate::mobs::TestMob> {
         let new = |kind: &str, at: Vec3, yaw: f32| {
-            Mob::new(2, Arc::new(types.types[kind].clone()), at, yaw)
+            crate::mobs::TestMob::new(2, Arc::new(types.types[kind].clone()), at, yaw)
         };
         match event {
             MobEvent::Convert {
-                from, kind, params, ..
+                from,
+                from_base,
+                from_synced,
+                kind,
+                params,
+                ..
             } => {
-                let mut m = new(kind, from.core.position, from.yaw);
-                crate::mobs::conversion::single(from, &mut m, *params);
+                let mut m = new(kind, from_base.position(), from_base.yaw);
+                crate::mobs::conversion::single(
+                    from,
+                    from_base,
+                    from_synced.read(),
+                    &mut m.mob,
+                    &mut m.base,
+                    &mut m.synced,
+                    *params,
+                );
                 Some(m)
             }
             MobEvent::SpawnKind { kind, at, setup } => {
@@ -1510,10 +1572,13 @@ mod conversion_tests {
     /// `Zombie.drowningTracker` / `Husk`: the last tick of the conversion
     /// under water turns the mob into `into`; what comes out (None only
     /// without the extracted vanilla data).
-    fn drown(kind: &str, dress: impl FnOnce(&mut Mob)) -> Option<Mob> {
+    fn drown(
+        kind: &str,
+        dress: impl FnOnce(&mut crate::mobs::TestMob),
+    ) -> Option<crate::mobs::TestMob> {
         let mut out = None;
         with_test_world(&[], |w, types| {
-            let mut m = Mob::new(
+            let mut m = crate::mobs::TestMob::new(
                 1,
                 Arc::new(types.types[kind].clone()),
                 Vec3::new(0.5, 64.0, 0.5),
@@ -1526,12 +1591,14 @@ mod conversion_tests {
             let level = &mut test_level.level();
             let mut events = Vec::new();
             let mut cx = Cx {
+                base: &mut m.base,
+                synced: &mut m.synced,
                 w,
                 level,
                 events: &mut events,
             };
-            custom_server_ai_step(&mut m, &mut cx);
-            assert!(m.removed, "the {kind} is discarded");
+            custom_server_ai_step(&mut m.mob, &mut cx);
+            assert!(m.is_removed(), "the {kind} is discarded");
             let new = events.iter().find_map(|e| resolve(e, types));
             out = Some(new.expect("the conversion makes a new mob"));
         });
@@ -1542,8 +1609,9 @@ mod conversion_tests {
     #[ignore = "daily"]
     fn a_drowning_zombie_keeps_its_gear_and_name_tag() {
         let Some(d) = drown("minecraft:zombie", |m| {
-            m.custom_name = Some("Bob".into());
-            m.name_visible = true;
+            m.synced
+                .set_custom_name(Some(SlotComponent(Tag::String("Bob".into()))));
+            m.synced.set_name_visible(true);
             m.persistent = true;
             m.extra.set_slot_stack(
                 sunrise_items::equipment::HEAD,
@@ -1553,13 +1621,13 @@ mod conversion_tests {
                 .set_main_hand_stack(Some(ItemStack::new("minecraft:iron_sword", 1)));
             m.extra.drop_chances = Some(Box::new([2.0; 8]));
             m.extra.pick_up_loot = true;
-            m.add_effect("minecraft:speed", 600, 1);
+            m.mob.add_effect(&mut m.synced, "minecraft:speed", 600, 1);
         }) else {
             return;
         };
         assert_eq!(d.species(), Species::Drowned);
-        assert_eq!(d.custom_name.as_deref(), Some("Bob"));
-        assert!(d.name_visible && d.persistent);
+        assert_eq!(d.synced.custom_name(), Some(&Tag::String("Bob".into())));
+        assert!(d.synced.name_visible() && d.persistent);
         assert_eq!(d.extra.head_id(), Some("minecraft:iron_helmet"));
         assert_eq!(
             d.extra.slot_id(sunrise_items::equipment::HEAD),
@@ -1572,28 +1640,29 @@ mod conversion_tests {
         assert_eq!(d.extra.drop_chances.as_deref(), Some(&[2.0; 8]));
         assert!(d.extra.pick_up_loot);
         assert!(d.has_effect("minecraft:speed"));
-        assert_eq!(d.core.position, Vec3::new(0.5, 64.0, 0.5));
+        assert_eq!(d.base.position(), Vec3::new(0.5, 64.0, 0.5));
     }
 
     #[test]
     #[ignore = "daily"]
     fn a_husk_turns_into_a_zombie_with_its_flags() {
         let Some(z) = drown("minecraft:husk", |m| {
-            m.custom_name = Some("Dusty".into());
-            m.no_ai = false;
-            m.silent = true;
+            m.synced
+                .set_custom_name(Some(SlotComponent(Tag::String("Dusty".into()))));
+            m.synced.set_no_ai(false);
+            m.synced.set_silent(true);
             m.extra.age = i32::MIN / 2;
             m.extra.set_slot_stack(
                 sunrise_items::equipment::FEET,
                 Some(ItemStack::new("minecraft:golden_boots", 1)),
             );
-            m.extra.left_handed = true;
+            m.synced.set_left_handed(true);
         }) else {
             return;
         };
         assert_eq!(z.species(), Species::Zombie);
-        assert_eq!(z.custom_name.as_deref(), Some("Dusty"));
-        assert!(z.silent && z.is_baby() && z.extra.left_handed);
+        assert_eq!(z.synced.custom_name(), Some(&Tag::String("Dusty".into())));
+        assert!(z.synced.silent() && z.is_baby() && z.synced.left_handed());
         assert_eq!(
             z.extra.slot_id(sunrise_items::equipment::FEET),
             Some("minecraft:golden_boots")
@@ -1636,16 +1705,17 @@ mod creative_target_tests {
                 player.creative = true;
                 w.player = Some(player);
                 let kind = Arc::new(types.types["minecraft:zombified_piglin"].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.ai.target = Some(Who::Player);
-                m.extra.anger = 300;
+                let mut t = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                t.ai.target = Some(Who::Player);
+                t.extra.anger = 300;
                 let mut test_level = crate::health::TestLevel::new(0);
                 let level = &mut test_level.level();
                 for _ in 0..40 {
                     let mut events = Vec::new();
-                    m.tick(&w, level, &mut events);
+                    t.mob
+                        .tick(&mut t.base, &mut t.synced, &w, level, &mut events);
                 }
-                assert_eq!(m.ai.target, None, "anger {}", m.extra.anger);
+                assert_eq!(t.ai.target, None, "anger {}", t.extra.anger);
             }),
             "vanilla data is missing"
         );
@@ -1688,18 +1758,21 @@ mod go_to_water_tests {
             let ran = with_built_test_world(&[], build, |w, types| {
                 let mut kind = types.types["minecraft:drowned"].clone();
                 kind.species = Species::Drowned;
-                let mut m = Mob::new(1, Arc::new(kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let mut t =
+                    crate::mobs::TestMob::new(1, Arc::new(kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
                 assert!(w.fluid(3, 64, 3) == crate::blocks::Fluid::Water, "{block}");
                 let mut goal = DrownedGoToWater::default();
                 let mut events = Vec::new();
                 let mut test_level = crate::health::TestLevel::new(0);
                 let level = &mut test_level.level();
                 let mut cx = Cx {
+                    base: &mut t.base,
+                    synced: &mut t.synced,
                     w,
                     level,
                     events: &mut events,
                 };
-                assert_eq!(goal.can_use(&mut m, &mut cx), expect, "{block}");
+                assert_eq!(goal.can_use(&mut t.mob, &mut cx), expect, "{block}");
             });
             assert!(ran, "vanilla data is missing");
         }
@@ -1728,7 +1801,7 @@ mod turtle_egg_tests {
         let mut out = None;
         let ran = with_built_test_world(&[], build, |w, types| {
             let kind = Arc::new(types.types["minecraft:zombie"].clone());
-            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let mut t = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
             let mut goal = AttackTurtleEgg::default();
             goal.base.block = [0, 63, 0];
             goal.base.reached = true;
@@ -1737,11 +1810,13 @@ mod turtle_egg_tests {
             let mut lr = crate::health::TestLevel::new(level_seed);
             let mut events = Vec::new();
             let mut cx = Cx {
+                base: &mut t.base,
+                synced: &mut t.synced,
                 w,
                 level: &mut lr.level(),
                 events: &mut events,
             };
-            goal.tick(&mut m, &mut cx);
+            goal.tick(&mut t.mob, &mut cx);
             out = events
                 .iter()
                 .find_map(|e| match e {
@@ -1782,10 +1857,10 @@ mod wither_arrow_tests {
     use crate::mobs::world::{test_player, with_test_world};
     use std::sync::Arc;
 
-    fn mob(species: Species) -> Mob {
+    fn mob(species: Species) -> crate::mobs::TestMob {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.species = species;
-        Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0)
+        crate::mobs::TestMob::new(1, Arc::new(kind), Vec3::ZERO, 0.0)
     }
     fn arrow() -> Projectile {
         Projectile::new(
@@ -1837,22 +1912,23 @@ mod wither_arrow_tests {
                 ("minecraft:skeleton", 0),
             ] {
                 let kind = Arc::new(types.types[name].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let mut t = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
                 let mut events = Vec::new();
                 let mut test_level = crate::health::TestLevel::new(0);
                 let level = &mut test_level.level();
                 let mut cx = Cx {
+                    base: &mut t.base,
+                    synced: &mut t.synced,
                     w: &w,
                     level,
                     events: &mut events,
                 };
-                perform_ranged_attack(&mut m, Who::Player, &mut cx, 1.0);
+                perform_ranged_attack(&mut t.mob, Who::Player, &mut cx, 1.0);
                 let arrow = events
                     .iter()
                     .find_map(|e| match e {
-                        MobEvent::Projectile(p) | MobEvent::BowShot { arrow: p, .. } => {
-                            p.arrow.as_ref()
-                        }
+                        MobEvent::Projectile { projectile: p, .. }
+                        | MobEvent::BowShot { arrow: p, .. } => p.arrow.as_ref(),
                         _ => None,
                     })
                     .unwrap_or_else(|| panic!("{name} shot nothing"));
@@ -1872,26 +1948,28 @@ mod wither_arrow_tests {
                 let mut w = w.clone();
                 w.player = Some(test_player(Vec3::new(3.5, 64.0, 0.5)));
                 let kind = Arc::new(types.types["minecraft:zombified_piglin"].clone());
-                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.extra.anger = 300;
-                m.extra.angry_at = Some(Who::Mob(99));
+                let mut t = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                t.extra.anger = 300;
+                t.extra.angry_at = Some(Who::Mob(99));
                 let mut test_level = crate::health::TestLevel::new(0);
                 let level = &mut test_level.level();
                 for _ in 0..40 {
                     let mut events = Vec::new();
-                    m.tick(&w, level, &mut events);
-                    assert_ne!(m.ai.target, Some(Who::Player));
+                    t.mob
+                        .tick(&mut t.base, &mut t.synced, &w, level, &mut events);
+                    assert_ne!(t.ai.target, Some(Who::Player));
                 }
                 // Fresh piglin, angry at the player: it does take the player.
                 let kind = Arc::new(types.types["minecraft:zombified_piglin"].clone());
-                let mut m = Mob::new(2, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-                m.extra.anger = 300;
-                m.extra.angry_at = Some(Who::Player);
+                let mut t = crate::mobs::TestMob::new(2, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                t.extra.anger = 300;
+                t.extra.angry_at = Some(Who::Player);
                 let mut hit = false;
                 for _ in 0..60 {
                     let mut events = Vec::new();
-                    m.tick(&w, level, &mut events);
-                    hit |= m.ai.target == Some(Who::Player);
+                    t.mob
+                        .tick(&mut t.base, &mut t.synced, &w, level, &mut events);
+                    hit |= t.ai.target == Some(Who::Player);
                 }
                 assert!(hit, "angry at the player targets the player");
             }),
@@ -1916,12 +1994,12 @@ mod trident_continue_tests {
         let mut outcomes = None;
         let ran = with_test_world(&[], |w, types| {
             let kind = Arc::new(types.types["minecraft:drowned"].clone());
-            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-            m.extra.set_main_hand(Some("minecraft:trident".into()));
-            m.ai.target = Some(Who::Player);
+            let mut t = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            t.extra.set_main_hand(Some("minecraft:trident".into()));
+            t.ai.target = Some(Who::Player);
             let mut world = w.clone();
             world.player = Some(test_player(Vec3::new(3.5, 64.0, 0.5)));
-            m.ai.goals.add(
+            t.ai.goals.add(
                 2,
                 DrownedTridentAttack(crate::mobs::witch::RangedAttack::new(
                     1.0,
@@ -1934,17 +2012,20 @@ mod trident_continue_tests {
             let mut fixture = crate::health::TestLevel::new(0);
             let mut events = Vec::new();
             let mut cx = Cx {
+                base: &mut t.base,
+                synced: &mut t.synced,
                 w: &world,
                 level: &mut fixture.level(),
                 events: &mut events,
             };
+            let m = &mut t.mob;
             let mut goals = std::mem::take(&mut m.ai.goals);
-            goals.tick(&mut m, &mut cx);
+            goals.tick(m, &mut cx);
             let started = goals.is_running("DrownedTridentAttackGoal");
             // No path left to follow: only the trident used to keep it going.
             m.nav_stop();
             m.extra.set_main_hand(None);
-            goals.tick(&mut m, &mut cx);
+            goals.tick(m, &mut cx);
             outcomes = Some((started, goals.is_running("DrownedTridentAttackGoal")));
             m.ai.goals = goals;
         });
@@ -1963,20 +2044,23 @@ mod trident_continue_tests {
     fn drowned_and_husk_conversion_starts_at_301_ticks_and_converts_on_tick_301() {
         let ran = with_test_world(&[], |w, types| {
             let kind = Arc::new(types.types["minecraft:zombie"].clone());
-            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-            m.fluids.eye_in_water = true;
-            m.extra.counter = 599;
+            let mut t = crate::mobs::TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            t.fluids.eye_in_water = true;
+            t.extra.counter = 599;
 
             let mut lr = crate::health::TestLevel::new(0);
             let mut events = Vec::new();
             let mut cx = Cx {
+                base: &mut t.base,
+                synced: &mut t.synced,
                 w,
                 level: &mut lr.level(),
                 events: &mut events,
             };
+            let m = &mut t.mob;
 
             // Tick 600 of being in water starts conversion with counter2 = 301.
-            custom_server_ai_step(&mut m, &mut cx);
+            custom_server_ai_step(m, &mut cx);
             assert_eq!(m.extra.counter, 600);
             assert_eq!(m.extra.counter2, 301);
 
@@ -1984,14 +2068,14 @@ mod trident_continue_tests {
             for i in (2..=301).rev() {
                 assert_eq!(m.extra.counter2, i);
                 cx.events.clear();
-                custom_server_ai_step(&mut m, &mut cx);
+                custom_server_ai_step(m, &mut cx);
                 assert!(cx.events.is_empty(), "tick {i} should not convert yet");
             }
             assert_eq!(m.extra.counter2, 1);
 
             // On the 301st tick of conversion, counter2 reaches 0 and converts.
             cx.events.clear();
-            custom_server_ai_step(&mut m, &mut cx);
+            custom_server_ai_step(m, &mut cx);
             assert_eq!(m.extra.counter2, 0);
             assert!(
                 cx.events

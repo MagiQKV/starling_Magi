@@ -11,6 +11,7 @@ use super::api_values::TryIntoApi;
 use super::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use super::native_level_refs_common::NativeLevelRefsCommonGameExt1 as _;
 use super::{Dim, SideGame};
+use crate::game::side_ops::modapi_modding::ModapiModdingSideGameExt as _;
 use mod_api::{
     __private::VanillaValueDecoder, BlockKey, BlockPredicateValue, BlockState,
     BlockStateProviderValue, DatapackValueError, HolderSetValue, IntProviderValue, LevelRef,
@@ -24,7 +25,7 @@ use sunrise_core::geometry::{Aabb, Direction, Vec3, VoxelShape};
 use sunrise_core::identifier::Identifier;
 use sunrise_core::position::BlockPos;
 use sunrise_core::random::{
-    InvalidBound, LegacyRandom, PositionalRandom, RandomSource as EngineRandomSource,
+    InvalidBound, LegacyRandom, LevelRandom, PositionalRandom, RandomSource as EngineRandomSource,
 };
 use sunrise_items::blocks::BlockFacts;
 use sunrise_level::biome::Biomes;
@@ -57,8 +58,8 @@ pub struct DatapackVanillaValues {
     int_providers: Vec<IntProvider>,
     block_state_providers: Vec<BlockStateProvider>,
     block_predicates: Vec<BlockPredicate>,
-    block_holder_sets: Vec<BTreeSet<BlockStateId>>,
-    biome_ids: BTreeMap<String, BiomeId>,
+    block_holder_sets: Vec<BTreeSet<BlockStateId>>, // LOOKUP
+    biome_ids: BTreeMap<String, BiomeId>,           // LOOKUP
 }
 
 impl DatapackVanillaValues {
@@ -114,18 +115,20 @@ pub struct VanillaValueTableBuilder<'a> {
     generation: u64,
     bindings: StateProviderBindings<'static>,
     catalog: Option<&'a StateProviderCatalog>,
-    block_tags: BTreeMap<String, Vec<String>>,
-    biome_ids: BTreeMap<String, BiomeId>,
+    registries: &'a sunrise_command::Registries,
+    block_tags: BTreeMap<String, Vec<String>>, // LOOKUP
+    biome_ids: BTreeMap<String, BiomeId>,      // LOOKUP
     int_providers: Vec<IntProvider>,
     block_state_providers: Vec<BlockStateProvider>,
     block_predicates: Vec<BlockPredicate>,
-    block_holder_sets: Vec<BTreeSet<BlockStateId>>,
+    block_holder_sets: Vec<BTreeSet<BlockStateId>>, // LOOKUP
 }
 
 impl<'a> VanillaValueTableBuilder<'a> {
     pub fn new(
         registry: &'static BlockRegistry,
         behaviours: &Behaviours,
+        registries: &'a sunrise_command::Registries,
         block_tags: &HashMap<String, HashSet<String>>,
         fluid_tags: &HashMap<String, HashSet<String>>,
         biome_names: &[&str],
@@ -134,7 +137,7 @@ impl<'a> VanillaValueTableBuilder<'a> {
     ) -> Result<Self, String> {
         let resolved_block_tags = resolve_block_tags(registry, block_tags);
         let resolved_fluid_tags = resolve_fluid_tags(fluid_tags);
-        let biome_ids: BTreeMap<String, BiomeId> = biome_names
+        let biome_ids: BTreeMap<String, BiomeId> = biome_names // LOOKUP
             .iter()
             .enumerate()
             .map(|(i, name)| ((*name).to_owned(), BiomeId(i as u32)))
@@ -159,6 +162,7 @@ impl<'a> VanillaValueTableBuilder<'a> {
             generation,
             bindings,
             catalog,
+            registries,
             block_tags: resolved_block_tags,
             biome_ids,
             int_providers: Vec::new(),
@@ -184,7 +188,7 @@ pub fn resolve_block_tags(
     registry: &BlockRegistry,
     tags: &HashMap<String, HashSet<String>>,
 ) -> BTreeMap<String, Vec<String>> {
-    tags.iter()
+    tags.iter() // ORDER-FREE: collected into a BTreeMap
         .filter_map(|(tag, members)| {
             let key = Identifier::parse(tag).ok()?.to_string();
             let mut entries: Vec<String> = members
@@ -202,7 +206,7 @@ pub fn resolve_block_tags(
 }
 
 fn resolve_fluid_tags(tags: &HashMap<String, HashSet<String>>) -> BTreeMap<String, Vec<String>> {
-    tags.iter()
+    tags.iter() // ORDER-FREE: collected into a BTreeMap
         .filter_map(|(tag, members)| {
             let key = Identifier::parse(tag).ok()?.to_string();
             let mut entries: Vec<String> = members
@@ -220,10 +224,10 @@ fn resolve_fluid_tags(tags: &HashMap<String, HashSet<String>>) -> BTreeMap<Strin
 }
 
 fn resolve_biome_tags(
-    biomes: &BTreeMap<String, BiomeId>,
+    biomes: &BTreeMap<String, BiomeId>, // LOOKUP
     tags: &HashMap<String, HashSet<String>>,
 ) -> BTreeMap<String, Vec<String>> {
-    tags.iter()
+    tags.iter() // ORDER-FREE: collected into a BTreeMap
         .filter_map(|(tag, members)| {
             let key = Identifier::parse(tag).ok()?.to_string();
             let mut entries: Vec<String> = members
@@ -242,7 +246,7 @@ fn resolve_biome_tags(
 
 struct BlockHolderLookup<'a> {
     registry: &'a BlockRegistry,
-    tags: &'a BTreeMap<String, Vec<String>>,
+    tags: &'a BTreeMap<String, Vec<String>>, // LOOKUP
 }
 
 impl HolderLookup for BlockHolderLookup<'_> {
@@ -286,7 +290,7 @@ impl HolderLookup for BlockHolderLookup<'_> {
     }
 
     fn all(&self) -> Result<Vec<BlockStateId>, String> {
-        let mut defaults = BTreeSet::new();
+        let mut defaults = BTreeSet::new(); // LOOKUP
         for index in 0..self.registry.len() {
             if let Some(state) = self.registry.state(BlockStateId(index as u32))
                 && let Some(default) = self.registry.default_state(&state.name)
@@ -294,17 +298,17 @@ impl HolderLookup for BlockHolderLookup<'_> {
                 defaults.insert(default);
             }
         }
-        Ok(defaults.into_iter().collect())
+        Ok(defaults.into_iter().collect()) // ORDER-FREE: sorted keys
     }
 
     fn entry_keys(&self) -> Option<Result<Vec<String>, String>> {
-        let mut names = BTreeSet::new();
+        let mut names = BTreeSet::new(); // LOOKUP
         for index in 0..self.registry.len() {
             if let Some(state) = self.registry.state(BlockStateId(index as u32)) {
                 names.insert(state.name.clone());
             }
         }
-        Some(Ok(names.into_iter().collect()))
+        Some(Ok(names.into_iter().collect())) // ORDER-FREE: sorted keys
     }
 
     fn defined_tag_keys(&self, tag: &str) -> Option<Result<Vec<String>, String>> {
@@ -371,13 +375,28 @@ impl VanillaValueDecoder for VanillaValueTableBuilder<'_> {
             registry: self.bindings.registry(),
             tags: &self.block_tags,
         };
-        let states: BTreeSet<BlockStateId> =
+        let states: BTreeSet<BlockStateId> = // LOOKUP
             holder_set::resolve(&value, &lookup)?.into_iter().collect();
         let index = u32::try_from(self.block_holder_sets.len())
             .map_err(|_| "holder set table overflow".to_owned())?;
         self.block_holder_sets.push(states);
         Ok(HolderSetValue::from_raw(self.generation, index))
     }
+
+    fn decode_text_component(&mut self, json: &str) -> Result<mod_api::Text, String> {
+        text_component_value(json, self.registries)
+    }
+}
+
+/// Decodes a `TextComponent` field's JSON via `/tellraw`'s `ComponentSerialization.CODEC` walk.
+fn text_component_value(
+    json: &str,
+    registries: &sunrise_command::Registries,
+) -> Result<mod_api::Text, String> {
+    let text = super::native_text_json::component_from_json(json, registries)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "not a text component".to_owned())?;
+    text.try_into_api().map_err(|error| error.to_string())
 }
 
 /// Adapts a mod's `&mut dyn mod_api::RandomSource` to `sunrise_core::random::RandomSource`,
@@ -461,11 +480,14 @@ struct ReadOnlyLevel<'a> {
     facts: &'a BlockFacts,
     biomes: &'a Biomes,
     dimension: LevelDimension,
+    /// `BiomeManager`'s zoom of the level the read names, for `LevelReader::getBiome`.
+    zoom: sunrise_core::biome::BiomeZoom,
     sea_level: i32,
+    game_time: i64,
     /// Only `LevelAccess::random` asks for it. `WouldSurvivePredicate.test` calls
     /// `BlockState.canSurvive(LevelReader, BlockPos)`, which takes no random and draws none, and
     /// `can_survive` never reads this stream, so its seed is not observable.
-    random: LegacyRandom,
+    random: LevelRandom,
 }
 
 impl BlockEntityNeighbors for ReadOnlyLevel<'_> {}
@@ -483,12 +505,12 @@ impl LevelAccess for ReadOnlyLevel<'_> {
         self.world.loaded(pos.x, pos.z)
     }
 
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
 
     fn game_time(&self) -> i64 {
-        self.world.game_time
+        self.game_time
     }
 
     fn min_y(&self) -> i32 {
@@ -516,8 +538,8 @@ impl LevelAccess for ReadOnlyLevel<'_> {
     }
 
     fn biome_name(&self, pos: BlockPos) -> Option<&str> {
-        let chunk = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4))?;
-        Some(&self.biomes.get(chunk.biome(pos.x, pos.y, pos.z)).name)
+        self.world
+            .biome_name_at(self.zoom, self.biomes, pos.x, pos.y, pos.z)
     }
 
     fn dimension(&self) -> LevelDimension {
@@ -531,6 +553,7 @@ pub trait DatapackValuesSide<'g>: SideGame<'g> {
     fn datapack_block_tags(&self) -> &HashMap<String, HashSet<String>>;
     fn is_datapack_block_unobstructed(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         level: LevelRef,
         world: &World,
         position: [i32; 3],
@@ -570,28 +593,31 @@ pub fn datapack_cell_and_blocker(position: [i32; 3]) -> (Aabb, impl FnMut(Aabb) 
 
 /// Active-world entity obstruction check shared by both sides.
 pub fn datapack_active_world_entities_unobstructed<'g, G: SideGame<'g>>(
+    lp: &crate::game::Turn<G::TurnSide>,
     game: &G,
     level: LevelRef,
     cell: Aabb,
     mut obstructs: impl FnMut(Aabb) -> bool,
-    skip_mob: impl Fn(&sunrise_sim::mobs::Mob) -> bool,
+    skip_mob: impl Fn(mod_api::EntityRef, &sunrise_sim::mobs::Mob) -> bool,
 ) -> Result<bool, PlacementQueryError> {
-    let common = game.common();
     let mut mob_obstructs = false;
     let _ = game
         .level_visit_entities_in(
+            lp,
             level,
             cell.min_position().components(),
             cell.max_position().components(),
             &mut |entity| {
-                let Some(index) = common
-                    .mob_index
-                    .find_ref(&common.entities.mobs, entity.id())
-                else {
+                let Some(key) = game.side_entity_key(lp, entity) else {
                     return std::ops::ControlFlow::Continue(());
                 };
-                let mob = &common.entities.mobs[index];
-                if !mob.removed && !skip_mob(mob) && obstructs(mob.bounds()) {
+                let Some(mob) = lp.common.lv.bodies.mobs.get(key) else {
+                    return std::ops::ControlFlow::Continue(());
+                };
+                let Some(base) = game.side_entity_base(lp, key) else {
+                    return std::ops::ControlFlow::Continue(());
+                };
+                if !base.is_removed() && !skip_mob(entity, mob) && obstructs(mob.bounds(base)) {
                     mob_obstructs = true;
                     return std::ops::ControlFlow::Break(());
                 }
@@ -599,26 +625,32 @@ pub fn datapack_active_world_entities_unobstructed<'g, G: SideGame<'g>>(
             },
         )
         .map_err(|_| PlacementQueryError::Unavailable)?;
-    if mob_obstructs
-        || common
-            .entities
-            .dragon
-            .as_ref()
-            .is_some_and(|dragon| obstructs(dragon.body_bounds()))
-    {
+    if mob_obstructs {
         return Ok(false);
     }
-    let entities = crate::game::entity::entity_lists_of!(common);
-    Ok(!entities
+    Ok(!game.side_obstruction_tail(lp, obstructs))
+}
+
+/// Whether `obstructs` hits the dragon body or any non-mob `blocksBuilding` entity, in that order; mobs are the caller's search.
+pub fn obstruction_tail<O: sunrise_sim::store::column::OccupantKey>(
+    store: &sunrise_sim::store::entity_store::EntityStore<O>,
+    bodies: &crate::game::resident_state::LevelBodies,
+    mut obstructs: impl FnMut(Aabb) -> bool,
+) -> bool {
+    if bodies
+        .dragons
+        .iter()
+        .next()
+        .is_some_and(|(_, dragon)| obstructs(dragon.body_bounds()))
+    {
+        return true;
+    }
+    bodies
         .non_mob_building_blocker_boxes(
-            common
-                .entities
-                .carts
-                .iter()
-                .map(crate::game::minecarts::Minecart::bounds),
-            &common.entities.crystals,
+            store,
+            bodies.carts.iter().filter_map(|(key, _)| store.bounds(key)),
         )
-        .any(obstructs))
+        .any(obstructs)
 }
 
 /// Read-only `FeatureWorld + PlacementContext` view over a live level (server active/parked or
@@ -631,11 +663,14 @@ pub struct DatapackReadWorld<'a, 'g, G: DatapackValuesSide<'g>> {
     registry: &'static BlockRegistry,
     facts: &'a BlockFacts,
     biomes: &'a Biomes,
-    biome_ids: &'a BTreeMap<String, BiomeId>,
+    /// `BiomeManager`'s zoom of the level the read names, for `LevelReader::getBiome`.
+    zoom: sunrise_core::biome::BiomeZoom,
+    biome_ids: &'a BTreeMap<String, BiomeId>, // LOOKUP
     block_tags: &'a HashMap<String, HashSet<String>>,
     dimension: LevelDimension,
     sea_level: i32,
     _marker: std::marker::PhantomData<&'g ()>,
+    pub lp: &'a crate::game::Turn<G::TurnSide>,
 }
 
 impl<'g, G: DatapackValuesSide<'g>> FeatureWorld for DatapackReadWorld<'_, 'g, G> {
@@ -674,8 +709,10 @@ impl<'g, G: DatapackValuesSide<'g>> PlacementContext for DatapackReadWorld<'_, '
             facts: self.facts,
             biomes: self.biomes,
             dimension: self.dimension,
+            zoom: self.zoom,
             sea_level: self.sea_level,
-            random: LegacyRandom::new(0),
+            game_time: self.game.common().level_data.game_time,
+            random: LevelRandom::for_level(LegacyRandom::new(0)),
         };
         let mut ticks = Ticks::default();
         Ok(self.behaviours.can_survive(
@@ -697,19 +734,20 @@ impl<'g, G: DatapackValuesSide<'g>> PlacementContext for DatapackReadWorld<'_, '
 
     fn unobstructed_block(&mut self, position: [i32; 3]) -> Result<bool, PlacementQueryError> {
         self.game
-            .is_datapack_block_unobstructed(self.level, self.world, position)
+            .is_datapack_block_unobstructed(self.lp, self.level, self.world, position)
     }
 
     fn biome_identity(&mut self, position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
-        let chunk = self
+        let name = self
             .world
-            .chunks
-            .get(&(position[0] >> 4, position[2] >> 4))
+            .biome_name_at(
+                self.zoom,
+                self.biomes,
+                position[0],
+                position[1],
+                position[2],
+            )
             .ok_or(PlacementQueryError::Unavailable)?;
-        let name = &self
-            .biomes
-            .get(chunk.biome(position[0], position[1], position[2]))
-            .name;
         self.biome_ids
             .get(name)
             .copied()
@@ -765,6 +803,7 @@ impl<'g, G: DatapackValuesSide<'g>> PlacementContext for DatapackReadWorld<'_, '
 pub trait GameDatapackValues<'g>: DatapackValuesSide<'g> {
     fn datapack_read_world<'a>(
         &'a self,
+        lp: &'a crate::game::Turn<Self::TurnSide>,
         level: LevelRef,
         table: &'a DatapackVanillaValues,
     ) -> Result<DatapackReadWorld<'a, 'g, Self>, DatapackValueError>
@@ -774,9 +813,14 @@ pub trait GameDatapackValues<'g>: DatapackValuesSide<'g> {
     {
         let common = self.common();
         let world = self
-            .native_level_read_world(level)
+            .native_level_read_world(lp, level)
             .ok_or(DatapackValueError::Unavailable)?;
-        let dimension = Dim::from_id(level.dimension_id()).level();
+        let zoom = self
+            .native_level_biome_zoom(lp, level)
+            .ok_or(DatapackValueError::Unavailable)?;
+        let dimension = Dim::try_from_id(level.dimension_id())
+            .ok_or(DatapackValueError::Unavailable)?
+            .level();
         let sea_level = Dim::sea_level_of_id(level.dimension_id());
         let biomes = common
             .world_biomes
@@ -791,11 +835,13 @@ pub trait GameDatapackValues<'g>: DatapackValuesSide<'g> {
             registry: common.pack.assets.registry,
             facts: common.res.facts(),
             biomes,
+            zoom,
             biome_ids: &table.biome_ids,
             block_tags,
             dimension,
             sea_level,
             _marker: std::marker::PhantomData,
+            lp,
         })
     }
 
@@ -815,6 +861,7 @@ pub trait GameDatapackValues<'g>: DatapackValuesSide<'g> {
 
     fn datapack_block_state_provider_state(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         value: BlockStateProviderValue,
         level: LevelRef,
         random: &mut dyn ModRandomSource,
@@ -827,7 +874,7 @@ pub trait GameDatapackValues<'g>: DatapackValuesSide<'g> {
             .active_datapack_vanilla_values()
             .ok_or(DatapackValueError::Stale)?;
         let provider = table.block_state_provider(value)?;
-        let mut view = self.datapack_read_world(level, table)?;
+        let mut view = self.datapack_read_world(lp, level, table)?;
         let state = provider
             .get_state(&mut view, &mut ModRandom(random), pos)
             .map_err(|err| match err {
@@ -844,6 +891,7 @@ pub trait GameDatapackValues<'g>: DatapackValuesSide<'g> {
 
     fn datapack_block_predicate_test(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         value: BlockPredicateValue,
         level: LevelRef,
         pos: [i32; 3],
@@ -855,7 +903,7 @@ pub trait GameDatapackValues<'g>: DatapackValuesSide<'g> {
             .active_datapack_vanilla_values()
             .ok_or(DatapackValueError::Stale)?;
         let predicate = table.block_predicate(value)?;
-        let mut view = self.datapack_read_world(level, table)?;
+        let mut view = self.datapack_read_world(lp, level, table)?;
         predicate
             .test(&mut view, pos)
             .map_err(|_| DatapackValueError::Unavailable)
@@ -885,6 +933,63 @@ mod tests {
     use super::*;
     use mod_api::{LegacyRandomSource, RandomSource};
 
+    /// Every quart cell of chunk `(cx, cz)` holds `biome`.
+    fn paint_chunk(world: &mut World, cx: i32, cz: i32, biome: u16) {
+        let mut chunk = sunrise_level::chunk::Chunk::empty(cx, cz);
+        for qy in 0..chunk.sections.len() as i32 * 4 {
+            for qz in 0..4 {
+                for qx in 0..4 {
+                    chunk.set_biome_cell(qx, qy, qz, biome);
+                }
+            }
+        }
+        world.chunks.insert((cx, cz), Arc::new(chunk));
+    }
+
+    /// At seed 12345, `(16, 64, 8)` zooms into chunk `0 0`, so `ReadOnlyLevel::biome_name` reads the neighbour.
+    #[test]
+    fn read_only_level_biome_name_follows_the_biome_zoom() {
+        use serde_json::json;
+        use sunrise_core::biome::{BiomeZoom, obfuscate_seed};
+
+        let mut world = World::new(BlockStateId(0), 12345);
+        // Chunk 0 0 is plains (id 0), chunk 1 0 is desert (id 1).
+        paint_chunk(&mut world, 0, 0, 0);
+        paint_chunk(&mut world, 1, 0, 1);
+        let biomes = Biomes::from_jsons(&[
+            ("minecraft:plains", json!({})),
+            ("minecraft:desert", json!({})),
+        ]);
+        let facts = BlockFacts {
+            states: Vec::new(),
+            air: BlockStateId(0),
+            woods: Default::default(),
+            sign_texts: Default::default(),
+        };
+        let level = ReadOnlyLevel {
+            world: &world,
+            facts: &facts,
+            biomes: &biomes,
+            dimension: LevelDimension::Overworld,
+            zoom: BiomeZoom::new(obfuscate_seed(12345)),
+            sea_level: 63,
+            game_time: 0,
+            random: LevelRandom::for_level(LegacyRandom::new(0)),
+        };
+        // The block's own quart is chunk 1 0's desert...
+        assert_eq!(world.noise_biome(16, 64, 8), Some(1));
+        // ...but the zoom picks chunk 0 0, and a block that keeps to chunk 1 0 stays desert.
+        assert_eq!(
+            level.biome_name(BlockPos::new(16, 64, 8)),
+            Some("minecraft:plains")
+        );
+        assert_eq!(
+            level.biome_name(BlockPos::new(17, 64, 8)),
+            Some("minecraft:desert")
+        );
+        assert_eq!(level.biome_name(BlockPos::new(40, 64, 8)), None);
+    }
+
     /// A hostile mod RNG that returns an out-of-range value from `next_int_bound`: must return
     /// `EvaluationFailed` rather than panicking inside engine indexing.
     struct HostileRng;
@@ -910,6 +1015,163 @@ mod tests {
         fn next_gaussian(&mut self) -> f64 {
             0.0
         }
+    }
+
+    /// #7676: a `TextComponent` field decodes through `/tellraw`'s codec walk and refuses invalid components and item-hover patches.
+    #[test]
+    fn a_component_field_reads_through_the_codec_walk() {
+        use mod_api::text::{TextContent, TextHover};
+        let registries = sunrise_command::Registries::default();
+        let named = text_component_value(r#"{"translate": "upgrade.example.energy"}"#, &registries)
+            .unwrap();
+        assert_eq!(
+            named.content,
+            TextContent::Translatable {
+                key: "upgrade.example.energy".into(),
+                fallback: None,
+                arguments: Vec::new(),
+            }
+        );
+        assert_eq!(
+            text_component_value(r#""Hello""#, &registries)
+                .unwrap()
+                .content,
+            TextContent::Literal("Hello".into())
+        );
+        let styled = text_component_value(
+            r#"{"text": "Hi ", "color": "gold", "extra": [{"text": "there", "bold": true}]}"#,
+            &registries,
+        )
+        .unwrap();
+        assert_eq!(styled.style.color.as_deref(), Some("gold"));
+        assert_eq!(styled.children.len(), 1);
+        let hovered = text_component_value(
+            r#"{"text": "Sword", "hover_event": {"action": "show_item", "id": "minecraft:stone", "components": {"minecraft:custom_name": {"text": "Blade", "bold": true}, "minecraft:damage": 5, "!minecraft:unbreakable": {}}}}"#,
+            &registries,
+        )
+        .unwrap();
+        assert!(matches!(
+            &hovered.style.hover,
+            Some(TextHover::Item {
+                id,
+                count: 1,
+                components: Some(_),
+            }) if id == "minecraft:stone"
+        ));
+        // Not components: empty object/list, wrong content type, or invalid DataComponentPatch.CODEC item-hover patches.
+        for refused in [
+            "{}",
+            "[]",
+            r#"{"text": 5}"#,
+            r#"{"text": "bad", "hover_event": {"action": "show_item", "id": "minecraft:stone", "components": {"minecraft:custom_name": {}}}}"#,
+            r#"{"text": "bad", "hover_event": {"action": "show_item", "id": "minecraft:stone", "components": {"minecraft:damage": "x"}}}"#,
+            r#"{"text": "bad", "hover_event": {"action": "show_item", "id": "minecraft:stone", "components": {"damage": 1, "minecraft:damage": 2}}}"#,
+            r#"{"text": "bad", "hover_event": {"action": "show_item", "id": "minecraft:stone", "components": {"minecraft:creative_slot_lock": {}}}}"#,
+        ] {
+            assert_eq!(
+                text_component_value(refused, &registries).unwrap_err(),
+                "not a text component",
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_component_list_translation_and_style_roundtrip_through_entry_and_snapshot() {
+        use mod_api::text::{Text, TextContent};
+        use mod_api::{
+            DatapackCandidate, DatapackField, DatapackFieldKind, DatapackRegistryDeclaration,
+            DatapackRegistrySet, DatapackRegistrySync, DatapackSnapshot, DatapackValue,
+        };
+
+        struct TextOnlyDecoder<'a>(&'a sunrise_command::Registries);
+        impl VanillaValueDecoder for TextOnlyDecoder<'_> {
+            fn decode_int_provider(
+                &mut self,
+                _: &str,
+                _: i32,
+                _: i32,
+            ) -> Result<IntProviderValue, String> {
+                Err("unused".into())
+            }
+            fn decode_block_state_provider(
+                &mut self,
+                _: &str,
+            ) -> Result<BlockStateProviderValue, String> {
+                Err("unused".into())
+            }
+            fn decode_block_predicate(&mut self, _: &str) -> Result<BlockPredicateValue, String> {
+                Err("unused".into())
+            }
+            fn decode_holder_set(&mut self, _: &str, _: &str) -> Result<HolderSetValue, String> {
+                Err("unused".into())
+            }
+            fn decode_text_component(&mut self, json: &str) -> Result<Text, String> {
+                text_component_value(json, self.0)
+            }
+        }
+
+        let registries = sunrise_command::Registries::default();
+        let default_desc = Text::translate("upgrade.example.desc", Vec::new());
+        let schema = DatapackRegistryDeclaration {
+            mod_id: "example".into(),
+            key: "example:upgrade".into(),
+            fields: vec![
+                DatapackField::required("display_name", DatapackFieldKind::TextComponent),
+                DatapackField::with_default(
+                    "description",
+                    DatapackFieldKind::TextComponent,
+                    DatapackValue::text_component(default_desc.clone()),
+                ),
+            ],
+            sync: DatapackRegistrySync::Required,
+        };
+        let declarations = std::slice::from_ref(&schema);
+        let files = vec![(
+            "data/example/example/upgrade/energy.json".to_owned(),
+            vec![(
+                "pack".to_owned(),
+                br#"{"display_name":[{"translate":"upgrade.example.energy","color":"gold","bold":true,"with":["+50%"]},{"text":" active","italic":true}]}"#.to_vec(),
+            )],
+        )];
+
+        let candidate =
+            DatapackCandidate::build(declarations, &files, &mut TextOnlyDecoder(&registries))
+                .unwrap();
+        let server_set = DatapackRegistrySet::from_candidate(candidate);
+        let snapshot = server_set.snapshot_for(declarations, declarations).unwrap();
+        let decoded = DatapackSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+        let client_set = DatapackRegistrySet::received(decoded.candidate(declarations).unwrap());
+
+        let entry = client_set
+            .get("example:upgrade", "example:energy")
+            .expect("synced entry");
+        let display = entry
+            .get("display_name")
+            .and_then(DatapackValue::as_text_component)
+            .expect("decoded display_name");
+        assert_eq!(
+            display.content,
+            TextContent::Translatable {
+                key: "upgrade.example.energy".into(),
+                fallback: None,
+                arguments: vec![Text::literal("+50%")],
+            }
+        );
+        assert_eq!(display.style.color.as_deref(), Some("gold"));
+        assert_eq!(display.style.bold, Some(true));
+        assert_eq!(display.children.len(), 1);
+        assert_eq!(
+            display.children[0].content,
+            TextContent::Literal(" active".into())
+        );
+        assert_eq!(display.children[0].style.italic, Some(true));
+        assert_eq!(
+            entry
+                .get("description")
+                .and_then(DatapackValue::as_text_component),
+            Some(&default_desc)
+        );
     }
 
     #[test]

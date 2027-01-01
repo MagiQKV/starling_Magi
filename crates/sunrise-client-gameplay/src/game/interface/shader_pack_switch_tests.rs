@@ -33,15 +33,18 @@ fn a_packs_separate_ao_reaches_the_terrain() {
         std::fs::write(shaders.join(name), text).unwrap();
     }
     with_client_game(|game| {
-        let _event_loop = frame_scene(game);
-        game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
-        settle_shader_pack(game, (0, None));
-        let ids = game.client.pack_ids.as_ref().expect("the pack loads");
-        assert!(ids.separate_ao);
-        let sky = sunrise_level::environment::Sky::default();
-        let camera = glam::DVec3::new(0.5, 65.5, 0.5);
-        game.shader_pack_inputs(camera, camera, 0.0, &sky);
-        assert!(game.client.streaming.separate_ao);
+        game.with_here(|game, lp| {
+            sunrise_client::sprites::set_labpbr_maps(true);
+            let _event_loop = frame_scene(game, lp);
+            game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
+            settle_shader_pack(game, lp, (0, None));
+            let ids = game.client.pack_ids.as_ref().expect("the pack loads");
+            assert!(ids.separate_ao);
+            let sky = sunrise_level::environment::Sky::default();
+            let camera = glam::DVec3::new(0.5, 65.5, 0.5);
+            game.shader_pack_inputs(lp, camera, camera, 0.0, &sky);
+            assert!(game.client.streaming.separate_ao);
+        });
     });
 }
 
@@ -76,14 +79,17 @@ fn a_packs_missing_entity_id_follows_its_entity_file() {
         std::fs::write(shaders.join(name), text).unwrap();
     }
     with_client_game(|game| {
-        let _event_loop = frame_scene(game);
-        game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
-        settle_shader_pack(game, (0, None));
-        assert!(game.client.pack_ids.is_some(), "the pack loads");
-        let id = |name| game.entity_part_span(0, name, false).unwrap().id;
-        assert_eq!(id("minecraft:creeper"), unmapped);
-        if case == "entity" {
-            assert_eq!(id("minecraft:zombie"), 37);
-        }
+        game.with_here(|game, lp| {
+            sunrise_client::sprites::set_labpbr_maps(true);
+            let _event_loop = frame_scene(game, lp);
+            game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
+            settle_shader_pack(game, lp, (0, None));
+            assert!(game.client.pack_ids.is_some(), "the pack loads");
+            let id = |name| game.entity_part_span(0, name, false).unwrap().id;
+            assert_eq!(id("minecraft:creeper"), unmapped);
+            if case == "entity" {
+                assert_eq!(id("minecraft:zombie"), 37);
+            }
+        });
     });
 }

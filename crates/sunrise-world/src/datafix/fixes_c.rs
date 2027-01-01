@@ -7,7 +7,7 @@ use super::fixes_a::{block_rename, component_fix};
 use super::fixes_b::{advancements_rename, attributes_rename, feature_flag_remove};
 use super::schema::{Key, Ty, key};
 use super::{Cx, FixFn, id_is, renamer};
-use sunrise_core::nbt::Tag;
+use sunrise_core::{nbt::Tag, text::parse_java_integer};
 
 pub(super) fn register(out: &mut Vec<(Key, FixFn)>) {
     // NamedEntityConvertUncheckedFix: the typed Particle is written as
@@ -541,20 +541,11 @@ fn convert(v: Tag, conv: Conv) -> Tag {
     match conv {
         Conv::Bool => boolean(parse_bool(&s)),
         Conv::NotBool => boolean(!parse_bool(&s)),
-        Conv::Int(min, max) => match parse_int(&s) {
+        Conv::Int(min, max) => match parse_java_integer(&s) {
             Some(i) => Tag::Int(i.clamp(min, max)),
             None => v,
         },
     }
-}
-
-/// `Integer.parseInt`.
-fn parse_int(s: &str) -> Option<i32> {
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
 }
 
 fn game_rule_registry(cx: &mut Cx) {
@@ -823,8 +814,7 @@ fn level_dat_to_saved_data_preparation(cx: &mut Cx) {
 
 // ------------------------------------------------------------------ 4885, 4996, 4997
 
-/// `RemoveBlockEntityTagFix` for beds: item block entity data, falling block
-/// entity data and chunk block entities of beds go.
+/// `RemoveBlockEntityTagFix` for beds: strips bed block-entity data from items, falling blocks, chunks, and templates.
 fn remove_bed_block_entities(cx: &mut Cx) {
     let is_bed = |v: &Tag| id_is(v, "minecraft:bed");
     cx.each(Ty::ItemStack, |s| {
@@ -843,6 +833,9 @@ fn remove_bed_block_entities(cx: &mut Cx) {
         if let Some(Tag::List(bes)) = c.get_mut("block_entities") {
             bes.retain(|be| !is_bed(be));
         }
+    });
+    cx.each(Ty::Structure, |s| {
+        super::fixes_flat::remove_template_block_entities(s, |be| be.is_some_and(is_bed))
     });
 }
 

@@ -1,27 +1,34 @@
 //! Server text displays: metadata, interpolation, billboard transforms and world text.
+use super::replicas::{DisplayLatches, LivePose, ReplicaColumn, ReplicaId};
 use crate::game::ClientGame;
-use std::sync::Arc;
 use sunrise_assets::item_model::DisplayContext;
 use sunrise_client::{
+    display_render::{self, CachedQuads, TextDisplayData},
     gfx::{
         TEXT_POLYGON_OFFSET_OVERLAY, TEXT_POLYGON_OFFSET_SOLID_OVERLAY, TRANSLUCENT_DRAW_FLIP,
         TRANSLUCENT_GLINT_ITEM_OVERLAY, TRANSLUCENT_ITEM_OVERLAY,
     },
     mesher::Vertex,
-    text_display::{self, CachedQuads, TextDisplayData},
 };
+use sunrise_core::geometry::Vec3;
+use sunrise_core::nbt::{Tag, clone_tag};
 use sunrise_game_data::text::Text;
-use sunrise_items::items::ItemStack;
-use sunrise_protocol::entity_data::Value;
-use sunrise_sim::text_display_data::resident::{
-    DisplayComponent, DisplayContents, DisplayState, DisplayText,
+use sunrise_items::items::{ItemStack, Items};
+use sunrise_sim::store::{
+    base::EntityBase,
+    cold::ColdBase,
+    entity_store::{DisplayBody, FamilyBody},
+    key::EntityKey,
+    occupant::ClientOccupant,
 };
-use sunrise_world::registry::BlockStateId;
+use sunrise_world::{
+    linear_interpolation::LinearInterpolation,
+    registry::{BlockRegistry, BlockStateId},
+    stepped_interpolation::{PosRot, Start},
+};
 
-/// What a display shows besides its transformation: its text (in `data`),
-/// a block state (`BlockDisplay`) or an item and how it is displayed
-/// (`ItemDisplay`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a display shows besides its transformation: its text, a block state (`BlockDisplay`) or an item and how it is displayed (`ItemDisplay`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shows {
     Text,
     Block,
@@ -48,66 +55,465 @@ impl Shows {
     }
 }
 
-pub struct RemoteTextDisplay {
-    pub data: TextDisplayData,
-    /// The synced text component in its saved representation, before render projection.
-    saved_text: Option<Arc<DisplayComponent>>,
-    pub(in crate::game) join: sunrise_sim::join_seq::JoinSeq,
+/// A display's client render state: what the last latched tick committed and what frames read. Its pose lives in the store base and `LivePose`, its synced values in `DisplayBody`.
+pub struct DisplayRender {
     pub(in crate::game) shows: Shows,
-    /// Pending synced sub-state fields (`BlockDisplay` id 23, `ItemDisplay` ids 23-24).
-    pub(in crate::game) pending_block: Option<BlockStateId>,
-    pub(in crate::game) pending_item: Option<ItemStack>,
-    pub(in crate::game) pending_item_display: u8,
-    /// Committed sub-state updated inside `tick()` only when `dirty` (`updateRenderSubState`).
-    pub(in crate::game) shown_block: Option<BlockStateId>,
-    pub(in crate::game) shown_item: Option<ItemStack>,
-    pub(in crate::game) shown_item_display: u8,
+    /// `updateStartTick`, `updateInterpolationDuration` and `updateRenderState`, waiting for the next tick.
+    pub(in crate::game) latches: DisplayLatches,
     pub from: TextDisplayData,
     pub shown: TextDisplayData,
     /// True when the committed render state uses interpolated (`from -> shown`) rather than constant (`shown`).
     pub(in crate::game) interpolated: bool,
-    pub position: glam::DVec3,
-    pub previous: glam::DVec3,
-    pub(in crate::game) target: glam::DVec3,
-    pub(in crate::game) last_pos: glam::DVec3,
-    pub rotation: [f32; 2],
-    pub old_rotation: [f32; 2],
-    pub(in crate::game) target_rotation: [f32; 2],
-    pub(in crate::game) last_rot: [f32; 2],
-    /// `Display.cullingBoundingBox` and `Entity.noCulling`, updated by `updateCulling()`.
-    pub(in crate::game) culling_box: (glam::DVec3, glam::DVec3),
-    pub(in crate::game) no_culling: bool,
-    /// `LinearInterpolationHandler` length (raw client synced id 10, unclamped) and steps left.
-    pub(in crate::game) interp_length: i32,
-    pub(in crate::game) steps: i32,
-    /// `Entity.tickCount`: wraps as Java `int` (`i32`) before widening to `i64` in `start`.
-    pub(in crate::game) age: i32,
-    pub start: i64,
-    pub(in crate::game) duration: i32,
-    pub(in crate::game) dirty: bool,
-    pub(in crate::game) start_dirty: bool,
-    pub(in crate::game) duration_dirty: bool,
+    /// Committed sub-state updated only by a latched render state (`updateRenderSubState`).
+    pub(in crate::game) shown_block: Option<BlockStateId>,
+    pub(in crate::game) shown_item: Option<ItemStack>,
+    pub(in crate::game) shown_item_display: u8,
     /// `Display.renderState != null`: false until the first tick after a render-state sync.
     pub(in crate::game) render_state_ready: bool,
-    /// `Display.lastProgress`: the progress the last drawn frame evaluated (untouched when culled
-    /// or while `duration <= 0`).
+    /// `Display.lastProgress`: the progress the last drawn frame evaluated (untouched when culled or while `duration <= 0`).
     pub last_progress: f32,
-    /// `Entity.DATA_SHARED_FLAGS_ID` (id 0): bit 0 = on fire, bit 1 = shift/discrete,
-    /// bit 5 = invisible, bit 6 = glowing.
-    pub(in crate::game) shared_flags: u8,
-    /// `Entity.DATA_CUSTOM_NAME` (id 2) and `DATA_CUSTOM_NAME_VISIBLE` (id 3).
-    pub(in crate::game) custom_name: Option<Text>,
-    pub(in crate::game) custom_name_visible: bool,
-    /// Local text geometry from the last visited frame; world poses do not
-    /// invalidate `TextDisplay.clientDisplayCache` or the glyph vertices.
+    /// Local text geometry from the last visited frame; world poses do not invalidate `TextDisplay.clientDisplayCache` or the glyph vertices.
     pub(in crate::game) lines: Option<CachedQuads>,
-    /// `Entity.vehicle`: the mob it rides (`SetPassengers`), which places it
-    /// every tick (`positionRider`), as NPC plugins hang a name over a head.
-    pub(in crate::game) vehicle: Option<u32>,
+    pub start: i64,
+    pub(in crate::game) duration: i32,
 }
 
-/// Reusable frame scratch for sorting all `seeThrough` text submits (name tags, markers,
-/// and see-through text displays) together in one `TranslucentFeatureRenderPhase`.
+/// The synced values a latched tick reads from the display's body.
+pub struct DisplaySynced {
+    pub data: TextDisplayData,
+    pub block: Option<BlockStateId>,
+    pub item: Option<ItemStack>,
+    pub item_display: u8,
+}
+
+impl DisplayRender {
+    pub fn new(shows: Shows) -> Self {
+        Self {
+            shows,
+            latches: DisplayLatches::default(),
+            from: TextDisplayData::default(),
+            shown: TextDisplayData::default(),
+            interpolated: false,
+            shown_block: None,
+            shown_item: None,
+            shown_item_display: 0,
+            render_state_ready: false,
+            last_progress: 0.0,
+            lines: None,
+            // A duration > 0 without a start-tick update snaps to progress 1.0 from this `Integer.MIN_VALUE` start.
+            start: i64::from(i32::MIN),
+            duration: 0,
+        }
+    }
+
+    /// Adds the latches a synced-data update raised; they wait for the display's next tick.
+    pub fn latch(&mut self, latches: DisplayLatches) {
+        self.latches.update_start_tick |= latches.update_start_tick;
+        self.latches.update_interpolation_duration |= latches.update_interpolation_duration;
+        self.latches.update_render_state |= latches.update_render_state;
+    }
+
+    pub fn eval_render_state(&self, progress: f32) -> TextDisplayData {
+        if self.interpolated {
+            self.shown.blend(&self.from, progress)
+        } else {
+            self.shown.clone()
+        }
+    }
+
+    /// The transformation progress at `partial` for an `Entity.tickCount` of `tick_count`.
+    pub fn progress(&self, tick_count: i32, partial: f32) -> f32 {
+        if self.duration <= 0 {
+            1.0
+        } else {
+            let elapsed = i64::from(tick_count) - self.start;
+            ((elapsed as f32 + partial) / self.duration as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    /// `Display.calculateInterpolationProgress`: only updates `last_progress` when `duration > 0`.
+    pub fn calculate_interpolation_progress(&mut self, tick_count: i32, partial: f32) -> f32 {
+        if self.duration <= 0 {
+            return 1.0;
+        }
+        let progress = self.progress(tick_count, partial);
+        self.last_progress = progress;
+        progress
+    }
+
+    /// The client half of a display's tick: the latched start tick, duration and render state take effect.
+    pub fn tick(&mut self, tick_count: i32, synced: DisplaySynced) {
+        let latches = std::mem::take(&mut self.latches);
+        if latches.update_start_tick {
+            // `Entity.tickCount` wraps as Java `int` before the sum widens to `long`.
+            self.start = i64::from(tick_count.wrapping_add(synced.data.interpolation_delay));
+        }
+        if latches.update_interpolation_duration {
+            self.duration = synced.data.interpolation_duration;
+        }
+        if latches.update_render_state {
+            // A negative duration still interpolates: the check is `interpolationDuration != 0`.
+            if self.duration != 0 && self.render_state_ready {
+                self.from = self.eval_render_state(self.last_progress);
+                self.interpolated = true;
+            } else {
+                self.from = synced.data.clone();
+                self.interpolated = false;
+            }
+            self.shown = synced.data;
+            self.shown_block = synced.block;
+            self.shown_item = synced.item;
+            self.shown_item_display = synced.item_display;
+            self.render_state_ready = true;
+        }
+    }
+}
+
+/// One display's pose for one packet or tick: lent from the store base and its `LivePose`, written back whole.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayPose {
+    pub position: glam::DVec3,
+    /// `Entity.xo`, `yo`, `zo`.
+    pub previous: glam::DVec3,
+    /// `[yRot, xRot]`.
+    pub rotation: [f32; 2],
+    pub old_rotation: [f32; 2],
+    pub linear: LinearInterpolation,
+    /// The synced position and rotation interpolation length (id 10), raw and unclamped.
+    pub teleport_duration: i32,
+}
+
+impl DisplayPose {
+    fn pos_rot(&self) -> PosRot {
+        PosRot {
+            position: self.position.to_array(),
+            yaw: self.rotation[0],
+            pitch: self.rotation[1],
+        }
+    }
+
+    /// `Entity.setYRot(float)`: stores raw finite yaw without `% 360.0`; discards non-finite.
+    pub fn set_y_rot(&mut self, yaw: f32) {
+        if yaw.is_finite() {
+            self.rotation[0] = yaw;
+        }
+    }
+
+    /// `Entity.setXRot(float)`: reduces `% 360.0` before clamping to `[-90, 90]`; discards non-finite.
+    pub fn set_x_rot(&mut self, pitch: f32) {
+        if pitch.is_finite() {
+            self.rotation[1] = (pitch % 360.0).clamp(-90.0, 90.0);
+        }
+    }
+
+    /// `Entity.setRot(float, float)`: reduces both yaw and pitch `% 360.0` before setters.
+    pub fn set_rot(&mut self, yaw: f32, pitch: f32) {
+        self.set_y_rot(yaw % 360.0);
+        self.set_x_rot(pitch % 360.0);
+    }
+
+    /// `Entity.snapTo(double, double, double, float, float)`.
+    pub fn snap_to(&mut self, pos: glam::DVec3, yaw: f32, pitch: f32) {
+        self.position = pos;
+        self.set_y_rot(yaw);
+        self.set_x_rot(pitch);
+        self.previous = self.position;
+        self.old_rotation = self.rotation;
+    }
+
+    /// `AbstractInterpolationHandler.hasActiveInterpolation`.
+    pub fn is_interpolating(&self) -> bool {
+        self.linear.active()
+    }
+
+    /// `Entity.getClientPositionAndRotation`.
+    pub fn client_pos_rot(&self) -> (glam::DVec3, [f32; 2]) {
+        match self.linear.target() {
+            Some(t) => (glam::DVec3::from(t.position), [t.yaw, t.pitch]),
+            None => (self.position, self.rotation),
+        }
+    }
+
+    /// `Entity.positionRider` through `setPos`: seats the display without cancelling active interpolation.
+    pub fn ride(&mut self, at: glam::DVec3) {
+        self.position = at;
+    }
+
+    /// The pose half of a client tick: `setOldPosAndRot`, then one linear interpolation step.
+    pub fn tick(&mut self) {
+        self.previous = self.position;
+        self.old_rotation = self.rotation;
+        // A display is sized 0 by 0, so no block shape stops its target.
+        if let Some(at) = self.linear.step(self.pos_rot(), |_| true) {
+            self.position = glam::DVec3::from(at.position);
+            self.set_rot(at.yaw, at.pitch);
+        }
+    }
+
+    /// `AbstractInterpolationHandler.interpolateTo` with the synced length; omitted parts resolve against the active target or the pose.
+    pub fn move_to_opt(&mut self, position: Option<[f64; 3]>, rotation: Option<(f32, f32)>) {
+        let Ok(steps) = u32::try_from(self.teleport_duration) else {
+            self.start_without_steps(position, rotation);
+            return;
+        };
+        self.linear.set_length(steps);
+        if let Start::Snap(to) = self
+            .linear
+            .interpolate_to(self.pos_rot(), position, rotation)
+        {
+            self.snap_to(glam::DVec3::from(to.position), to.yaw, to.pitch);
+        }
+    }
+
+    /// A negative length starts a target with no steps left: only an active move to the same pose goes on.
+    fn start_without_steps(&mut self, position: Option<[f64; 3]>, rotation: Option<(f32, f32)>) {
+        let same = self.linear.target().is_some_and(|t| {
+            let end = position.unwrap_or(t.position);
+            let (yaw, pitch) = rotation.unwrap_or((t.yaw, t.pitch));
+            t.yaw == yaw
+                && t.pitch == pitch
+                && t.position.map(f64::to_bits) == end.map(f64::to_bits)
+        });
+        if !same {
+            self.linear.cancel();
+        }
+    }
+
+    pub fn move_to(&mut self, position: [f64; 3], rotation: Option<(f32, f32)>) {
+        self.move_to_opt(Some(position), rotation);
+    }
+
+    /// `ClientPacketListener.handleEntityPositionSync`: checks `isTicking` and distance `> 4096` from current position. Returns whether the display is interpolating afterward.
+    pub fn apply_position_sync(
+        &mut self,
+        position: [f64; 3],
+        rotation: Option<(f32, f32)>,
+        is_ticking: bool,
+    ) -> bool {
+        let to = glam::DVec3::from(position);
+        let too_big = self.position.distance_squared(to) > 4096.0;
+        if is_ticking && !too_big {
+            self.move_to(position, rotation);
+        } else {
+            let (y, x) = rotation.unwrap_or((self.rotation[0], self.rotation[1]));
+            self.snap_to(to, y, x);
+        }
+        self.is_interpolating()
+    }
+
+    /// `Entity.setValuesFromPositionPacket(change, relatives, interpolate = true)`: resolves relatives against `getClientPositionAndRotation`, checks `> 4096` from it, and on a non-interpolated jump resolves `oldPosition`/`yRotO`/`xRotO` independently. Returns `(resolved_position, interpolated)`.
+    pub fn apply_teleport_packet(
+        &mut self,
+        position: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        relatives: i32,
+    ) -> ([f64; 3], bool) {
+        use sunrise_protocol::packets::play::relative as rel;
+        let resolve = |base_pos: glam::DVec3, base_rot: [f32; 2]| {
+            let pick = |bit: i32, cur: f64, chg: f64| {
+                if relatives & bit != 0 { cur + chg } else { chg }
+            };
+            let pos = glam::DVec3::new(
+                pick(rel::X, base_pos.x, position[0]),
+                pick(rel::Y, base_pos.y, position[1]),
+                pick(rel::Z, base_pos.z, position[2]),
+            );
+            let y = if relatives & rel::Y_ROT != 0 {
+                base_rot[0] + yaw
+            } else {
+                yaw
+            };
+            let x = clamp_pitch(if relatives & rel::X_ROT != 0 {
+                base_rot[1] + pitch
+            } else {
+                pitch
+            });
+            (pos, y, x)
+        };
+        let (cur_pos, cur_rot) = self.client_pos_rot();
+        let (new_pos, new_y, new_x) = resolve(cur_pos, cur_rot);
+        let too_big = cur_pos.distance_squared(new_pos) > 4096.0;
+        if !too_big {
+            self.move_to(new_pos.to_array(), Some((new_y, new_x)));
+            (new_pos.to_array(), true)
+        } else {
+            self.position = new_pos;
+            self.set_y_rot(new_y);
+            self.set_x_rot(new_x);
+            let (old_pos, old_y, old_x) = resolve(self.previous, self.old_rotation);
+            self.previous = old_pos;
+            self.old_rotation = [old_y, old_x];
+            (new_pos.to_array(), false)
+        }
+    }
+}
+
+/// One display as frames and packets read it: its store rows, live pose, synced body and render state.
+#[derive(Clone, Copy)]
+pub struct DisplayView<'a> {
+    pub wire: i32,
+    pub key: EntityKey,
+    pub base: &'a EntityBase,
+    pub cold: &'a ColdBase,
+    pub pose: &'a LivePose,
+    pub body: &'a DisplayBody,
+    pub render: &'a DisplayRender,
+}
+
+impl DisplayView<'_> {
+    pub fn shows(&self) -> Shows {
+        self.render.shows
+    }
+
+    pub(in crate::game::client_side) fn kind(&self) -> &'static str {
+        self.render.shows.kind()
+    }
+
+    pub fn position(&self) -> glam::DVec3 {
+        glam::DVec3::from(self.base.position().components())
+    }
+
+    /// `Entity.xo`, `yo`, `zo`: where the display was when its tick began (`setOldPosAndRot`).
+    pub fn previous_position(&self) -> glam::DVec3 {
+        glam::DVec3::from(self.pose.old_pos.components())
+    }
+
+    /// `[yRot, xRot]`.
+    pub fn rotation(&self) -> [f32; 2] {
+        [self.base.yaw, self.base.pitch]
+    }
+
+    pub fn old_rotation(&self) -> [f32; 2] {
+        [self.pose.old_yaw, self.pose.old_pitch]
+    }
+
+    pub fn rotation_at(&self, partial: f32) -> [f32; 2] {
+        rotation_at(self.old_rotation(), self.rotation(), partial)
+    }
+
+    pub(in crate::game::client_side) fn render_position(&self, partial: f64) -> glam::DVec3 {
+        lerp_dvec3(self.previous_position(), self.position(), partial)
+    }
+
+    /// `Display.shouldRenderAtSqrDistance`: strict `<`, uninterpolated position, live `view_range`.
+    pub fn in_range(&self, camera: glam::DVec3, view_scale: f64) -> bool {
+        in_view_range(
+            self.position(),
+            camera,
+            self.body.display().data_view_range_id,
+            view_scale,
+        )
+    }
+
+    /// `Entity.noCulling` as `Display.updateCulling` leaves it for the live width and height.
+    pub fn no_culling(&self) -> bool {
+        let slots = self.body.display();
+        display_render::no_culling(slots.data_width_id, slots.data_height_id)
+    }
+
+    /// `Display.cullingBoundingBox` at the display's position for the live width and height.
+    pub fn culling_box(&self) -> (glam::DVec3, glam::DVec3) {
+        let slots = self.body.display();
+        display_render::culling_box(self.position(), slots.data_width_id, slots.data_height_id)
+    }
+
+    /// `Display.getInterpolatedBoundingBox(float)`.
+    pub fn interpolated_bounding_box(&self, partial: f32) -> (glam::DVec3, glam::DVec3) {
+        let (position, previous) = (self.position(), self.previous_position());
+        let culling = self.culling_box();
+        if previous == position {
+            culling
+        } else {
+            let delta = lerp_dvec3(previous, position, f64::from(partial)) - position;
+            (culling.0 + delta, culling.1 + delta)
+        }
+    }
+
+    pub fn has_render_state(&self) -> bool {
+        self.render.render_state_ready
+    }
+
+    pub fn custom_name(&self) -> Option<Text> {
+        self.cold
+            .custom_name()
+            .map(sunrise_sim::entity_nbt::name_text)
+    }
+
+    pub fn custom_name_visible(&self) -> bool {
+        self.base.synced().custom_name_visible()
+    }
+
+    /// `Entity.DATA_SHARED_FLAGS_ID` (id 0): bit 0 = on fire, bit 1 = shift/discrete, bit 5 = invisible, bit 6 = glowing.
+    fn shared_flags(&self) -> u8 {
+        self.base.synced().shared_flags
+    }
+
+    pub(in crate::game::client_side) fn is_discrete(&self) -> bool {
+        self.shared_flags() & 0x02 != 0
+    }
+
+    pub(in crate::game::client_side) fn is_on_fire(&self) -> bool {
+        self.shared_flags() & 0x01 != 0
+    }
+
+    pub(in crate::game::client_side) fn is_invisible(&self) -> bool {
+        self.shared_flags() & 0x20 != 0
+    }
+
+    pub(in crate::game::client_side) fn is_glowing(&self) -> bool {
+        self.shared_flags() & 0x40 != 0
+    }
+
+    /// The live glow colour override, -1 for none.
+    pub fn glow_color(&self) -> i32 {
+        self.body.display().data_glow_color_override_id
+    }
+
+    /// The transformation progress at `partial`.
+    pub fn progress(&self, partial: f32) -> f32 {
+        self.render.progress(self.pose.tick_count, partial)
+    }
+
+    /// `DisplayRenderer.getBlockLightLevel`/`getSkyLightLevel` as packed 8-bit `(sky << 4) | block`.
+    pub(in crate::game::client_side) fn packed_light(
+        &self,
+        world: &sunrise_level::world::World,
+        pos: glam::DVec3,
+    ) -> u8 {
+        let brightness = self.render.shown.brightness;
+        if brightness == -1 {
+            let mut world_light = world.light(
+                pos.x.floor() as i32,
+                pos.y.floor() as i32,
+                pos.z.floor() as i32,
+            );
+            if self.is_on_fire() {
+                world_light |= 0x0F;
+            }
+            world_light
+        } else {
+            let sky = (brightness as u32 >> 20) & 15;
+            let block = (brightness as u32 >> 4) & 15;
+            ((sky << 4) | block) as u8
+        }
+    }
+
+    /// The casters this display adds to the shadow pass: its interpolated shadow radius and strength (`DisplayRenderer.getShadowRadius` and `DisplayRenderer.getShadowStrength`), suppressed before first tick or when invisible.
+    pub fn shadow(&self, partial: f64) -> Option<(glam::DVec3, f32, f32)> {
+        if !self.render.render_state_ready || self.is_invisible() {
+            return None;
+        }
+        let d = self.render.eval_render_state(self.progress(partial as f32));
+        (d.shadow_radius > 0.0).then_some((
+            self.render_position(partial),
+            d.shadow_radius,
+            d.shadow_strength,
+        ))
+    }
+}
+
+/// Reusable frame scratch for sorting all `seeThrough` text submits (name tags, markers, and see-through text displays) together in one `TranslucentFeatureRenderPhase`.
 #[derive(Default)]
 pub struct SeeThroughCollector {
     pub(in crate::game) verts: Vec<Vertex>,
@@ -150,9 +556,7 @@ pub(in crate::game::client_side) fn submit_distance_sq(x: f32, y: f32, z: f32) -
     x * x + y * y + z * z
 }
 
-/// Reusable frame scratch for `translucentBlocksAndItems` (`TranslucentFeatureRenderPhase`),
-/// sorting translucent block and item display submits far-to-near and marking feature-type
-/// boundaries with `TRANSLUCENT_DRAW_FLIP` so classic upload sorting never mixes draws.
+/// Reusable frame scratch for `translucentBlocksAndItems` (`TranslucentFeatureRenderPhase`), sorting translucent block and item display submits far-to-near and marking feature-type boundaries with `TRANSLUCENT_DRAW_FLIP` so classic upload sorting never mixes draws.
 #[derive(Default)]
 pub(in crate::game) struct TranslucentDisplayCollector {
     pub(in crate::game) verts: Vec<Vertex>,
@@ -201,24 +605,7 @@ impl TranslucentDisplayCollector {
     }
 }
 
-/// `Display.RENDER_STATE_IDS` and each subclass's render-state synced data IDs (not view range,
-/// width, height, or glow colour).
-pub(in crate::game::client_side) fn renders(shows: Shows, id: u8) -> bool {
-    let shared = match id {
-        11..=16 | 18 | 19 => true,
-        23..=27 => shows == Shows::Text,
-        _ => false,
-    };
-    shared
-        || match shows {
-            Shows::Block => id == 23,
-            Shows::Item => matches!(id, 23 | 24),
-            Shows::Text => false,
-        }
-}
-
-/// `Mth.lerp(double, double, double)` applied per axis (`Vec3.lerp`), avoiding `glam::DVec3::lerp`'s
-/// `a * (1 - t) + b * t` 1-ULP drift.
+/// `Mth.lerp(double, double, double)` applied per axis (`Vec3.lerp`), avoiding `glam::DVec3::lerp`'s `a * (1 - t) + b * t` 1-ULP drift.
 pub(in crate::game::client_side) fn lerp_dvec3(
     start: glam::DVec3,
     end: glam::DVec3,
@@ -231,39 +618,7 @@ pub(in crate::game::client_side) fn lerp_dvec3(
     )
 }
 
-/// `Mth.wrapDegrees(float)`.
-pub(in crate::game::client_side) fn wrap_degrees(value: f32) -> f32 {
-    let mut f = value % 360.0;
-    if f >= 180.0 {
-        f -= 360.0;
-    }
-    if f < -180.0 {
-        f += 360.0;
-    }
-    f
-}
-
-/// `Mth.wrapDegrees(double)`.
-pub(in crate::game::client_side) fn wrap_degrees_f64(value: f64) -> f64 {
-    let mut d = value % 360.0;
-    if d >= 180.0 {
-        d -= 360.0;
-    }
-    if d < -180.0 {
-        d += 360.0;
-    }
-    d
-}
-
-/// `Mth.rotLerp(double, double, double)`.
-pub(in crate::game::client_side) fn rot_lerp_f64(delta: f64, start: f64, end: f64) -> f64 {
-    start + delta * wrap_degrees_f64(end - start)
-}
-
-/// `Mth.rotLerp(float, float, float)`.
-pub(in crate::game::client_side) fn rot_lerp(delta: f32, start: f32, end: f32) -> f32 {
-    start + delta * wrap_degrees(end - start)
-}
+pub(in crate::game::client_side) use sunrise_core::mth::rot_lerp_f32 as rot_lerp;
 
 /// `Math.clamp(value, -90.0F, 90.0F)` matching `PositionMoveRotation.calculateAbsolute` / `Entity.setXRot`.
 pub(in crate::game::client_side) fn clamp_pitch(pitch: f32) -> f32 {
@@ -274,651 +629,373 @@ pub(in crate::game::client_side) fn clamp_pitch(pitch: f32) -> f32 {
     }
 }
 
-impl RemoteTextDisplay {
-    pub fn new(shows: Shows, position: [f64; 3], yaw: f32) -> Self {
-        let pos = glam::DVec3::from(position);
-        let mut display = Self {
-            data: Default::default(),
-            saved_text: None,
-            join: sunrise_sim::join_seq::JoinSeq::next(),
-            shows,
-            pending_block: None,
-            pending_item: None,
-            pending_item_display: 0,
-            shown_block: None,
-            shown_item: None,
-            shown_item_display: 0,
-            from: Default::default(),
-            shown: Default::default(),
-            interpolated: false,
-            position: pos,
-            previous: pos,
-            target: pos,
-            last_pos: pos,
-            rotation: [0.0, 0.0],
-            old_rotation: [0.0, 0.0],
-            target_rotation: [0.0, 0.0],
-            last_rot: [0.0, 0.0],
-            culling_box: (pos, pos),
-            no_culling: true,
-            interp_length: 0,
-            steps: 0,
-            age: 0,
-            // Display.interpolationStartClientTick starts at Integer.MIN_VALUE so duration > 0
-            // without a start-tick update snaps to progress 1.0.
-            start: i64::from(i32::MIN),
-            duration: 0,
-            dirty: false,
-            start_dirty: false,
-            duration_dirty: false,
-            render_state_ready: false,
-            last_progress: 0.0,
-            shared_flags: 0,
-            custom_name: None,
-            custom_name_visible: false,
-            lines: None,
-            vehicle: None,
-        };
-        display.set_y_rot_raw(yaw);
-        display.old_rotation = display.rotation;
-        display.target_rotation = display.rotation;
-        display.last_rot = display.rotation;
-        display.update_culling();
-        display
+/// `Entity.getYRot(float)` and `Entity.getXRot(float)`: exact stored value at `partial == 1.0`.
+pub(in crate::game::client_side) fn rotation_at(
+    old: [f32; 2],
+    now: [f32; 2],
+    partial: f32,
+) -> [f32; 2] {
+    if partial == 1.0 {
+        now
+    } else {
+        [
+            rot_lerp(partial, old[0], now[0]),
+            old[1] + partial * (now[1] - old[1]),
+        ]
     }
-    /// Sets the initial spawn pitch (`Entity.snapTo` / `recreateFromPacket`).
-    pub(in crate::game::client_side) fn with_pitch(mut self, pitch: f32) -> Self {
-        self.set_x_rot_raw(pitch);
-        self.old_rotation[1] = self.rotation[1];
-        self.target_rotation[1] = self.rotation[1];
-        self.last_rot[1] = self.rotation[1];
-        self
-    }
-    /// `Entity.setYRot(float)`: stores raw finite yaw without `% 360.0`; discards non-finite.
-    pub fn set_y_rot_raw(&mut self, yaw: f32) {
-        if yaw.is_finite() {
-            self.rotation[0] = yaw;
-        }
-    }
-    /// `Entity.setXRot(float)`: reduces `% 360.0` before clamping to `[-90, 90]`; discards non-finite.
-    pub fn set_x_rot_raw(&mut self, pitch: f32) {
-        if pitch.is_finite() {
-            self.rotation[1] = (pitch % 360.0).clamp(-90.0, 90.0);
-        }
-    }
-    /// `Entity.setRot(float, float)`: reduces both yaw and pitch `% 360.0` before setters.
-    pub(in crate::game::client_side) fn set_rot(&mut self, yaw: f32, pitch: f32) {
-        self.set_y_rot_raw(yaw % 360.0);
-        self.set_x_rot_raw(pitch % 360.0);
-    }
-    /// `Display.updateCulling`: refreshes `no_culling` and `culling_box` from current position, width and height.
-    pub(in crate::game::client_side) fn update_culling(&mut self) {
-        let (w, h) = (self.data.width, self.data.height);
-        self.no_culling = text_display::no_culling(w, h);
-        self.culling_box = if self.no_culling {
-            (self.position, self.position)
-        } else {
-            text_display::culling_box(self.position, w, h)
-        };
-    }
-    /// `Entity.setPos(Vec3)` -> `setPosRaw` + `updateCulling`.
-    pub(in crate::game::client_side) fn set_pos(&mut self, pos: glam::DVec3) {
-        self.position = pos;
-        self.update_culling();
-    }
-    /// `Entity.snapTo(double, double, double, float, float)`.
-    pub fn snap_to(&mut self, pos: glam::DVec3, yaw: f32, pitch: f32) {
-        self.position = pos;
-        self.set_y_rot_raw(yaw);
-        self.set_x_rot_raw(pitch);
-        self.previous = self.position;
-        self.old_rotation = self.rotation;
-        self.update_culling();
-    }
-    /// `AbstractInterpolationHandler.hasActiveInterpolation`.
-    pub(in crate::game::client_side) fn is_interpolating(&self) -> bool {
-        self.steps > 0
-    }
-    pub(in crate::game::client_side) fn cancel_interpolation(&mut self) {
-        self.steps = 0;
-    }
-    /// `Entity.getClientPositionAndRotation`.
-    pub(in crate::game::client_side) fn client_pos_rot(&self) -> (glam::DVec3, [f32; 2]) {
-        if self.is_interpolating() {
-            (self.target, self.target_rotation)
-        } else {
-            (self.position, self.rotation)
-        }
-    }
-    /// `Entity.getYRot(float)` and `Entity.getXRot(float)`: exact stored value at `partial == 1.0`.
-    pub fn rotation_at(&self, partial: f32) -> [f32; 2] {
-        if partial == 1.0 {
-            self.rotation
-        } else {
-            [
-                rot_lerp(partial, self.old_rotation[0], self.rotation[0]),
-                self.old_rotation[1] + partial * (self.rotation[1] - self.old_rotation[1]),
-            ]
-        }
-    }
-    /// `Display.getInterpolatedBoundingBox(float)`.
-    pub fn interpolated_bounding_box(&self, partial: f32) -> (glam::DVec3, glam::DVec3) {
-        if self.previous == self.position {
-            self.culling_box
-        } else {
-            let delta =
-                lerp_dvec3(self.previous, self.position, f64::from(partial)) - self.position;
-            (self.culling_box.0 + delta, self.culling_box.1 + delta)
-        }
-    }
-    /// `Camera.alignWithEntity` snapshot when the camera follows this display (`SetCamera`).
-    pub(in crate::game::client_side) fn camera_entity(
-        &self,
-    ) -> sunrise_level::camera_math::CameraEntity {
-        sunrise_level::camera_math::CameraEntity {
-            position: self.position.to_array(),
-            previous: self.previous.to_array(),
-            x_rot: self.rotation[1],
-            y_rot: self.rotation[0],
-            x_rot_o: self.old_rotation[1],
-            y_rot_o: self.old_rotation[0],
-            eye_height: 0.0,
-            living: None,
-            mount: None,
-        }
-    }
-    /// Where a passenger of this display sits, this tick and the last
-    /// (`Display`'s box is 0 by 0, so its passenger attachment is its feet).
-    pub(in crate::game::client_side) fn seat(&self) -> (glam::DVec3, glam::DVec3) {
-        (self.position, self.previous)
-    }
-    /// `Entity.positionRider` through `setPos`: seats the display without cancelling active interpolation.
-    pub fn ride(&mut self, at: glam::DVec3) {
-        self.set_pos(at);
-    }
-    pub(in crate::game) fn position(&self) -> glam::DVec3 {
-        self.position
-    }
-    /// `Entity.xo`, `yo`, `zo`: where the display was when its tick began (`setOldPosAndRot`).
-    pub fn previous_position(&self) -> glam::DVec3 {
-        self.previous
-    }
-    /// `Display.shouldRenderAtSqrDistance`: strict `<`, uninterpolated position, live `view_range`.
-    pub fn in_range(&self, camera: glam::DVec3, view_scale: f64) -> bool {
-        let range = f64::from(self.data.view_range) * 64.0 * view_scale;
-        (self.position - camera).length_squared() < range * range
-    }
-    pub(in crate::game::client_side) fn render_position(&self, partial: f64) -> glam::DVec3 {
-        lerp_dvec3(self.previous, self.position, partial)
-    }
-    pub(in crate::game::client_side) fn has_render_state(&self) -> bool {
-        self.render_state_ready
-    }
-    pub(in crate::game::client_side) fn custom_name(&self) -> Option<&Text> {
-        self.custom_name.as_ref()
-    }
-    pub(in crate::game::client_side) fn custom_name_visible(&self) -> bool {
-        self.custom_name_visible
-    }
-    pub(in crate::game::client_side) fn is_discrete(&self) -> bool {
-        self.shared_flags & 0x02 != 0
-    }
-    pub(in crate::game::client_side) fn is_on_fire(&self) -> bool {
-        self.shared_flags & 0x01 != 0
-    }
-    pub(in crate::game::client_side) fn is_glowing(&self) -> bool {
-        self.shared_flags & 0x40 != 0
-    }
-    pub(in crate::game::client_side) fn kind(&self) -> &'static str {
-        self.shows.kind()
-    }
-    /// `DisplayRenderer.getBlockLightLevel`/`getSkyLightLevel` as packed 8-bit `(sky << 4) | block`.
-    pub(in crate::game::client_side) fn packed_light(
-        &self,
-        world: &sunrise_level::world::World,
-        pos: glam::DVec3,
-    ) -> u8 {
-        if self.data.brightness == -1 {
-            let mut world_light = world.light(
-                pos.x.floor() as i32,
-                pos.y.floor() as i32,
-                pos.z.floor() as i32,
-            );
-            if self.is_on_fire() {
-                world_light |= 0x0F;
-            }
-            world_light
-        } else {
-            let sky = (self.data.brightness as u32 >> 20) & 15;
-            let block = (self.data.brightness as u32 >> 4) & 15;
-            ((sky << 4) | block) as u8
-        }
-    }
-    pub fn eval_render_state(&self, progress: f32) -> TextDisplayData {
-        if self.interpolated {
-            self.shown.blend(&self.from, progress)
-        } else {
-            self.shown.clone()
-        }
-    }
-    pub fn progress(&self, partial: f32) -> f32 {
-        if self.duration <= 0 {
-            1.0
-        } else {
-            let elapsed = i64::from(self.age) - self.start;
-            ((elapsed as f32 + partial) / self.duration as f32).clamp(0.0, 1.0)
-        }
-    }
-    /// `Display.calculateInterpolationProgress`: only updates `last_progress` when `duration > 0`.
-    pub fn calculate_interpolation_progress(&mut self, partial: f32) -> f32 {
-        if self.duration <= 0 {
-            return 1.0;
-        }
-        let progress = self.progress(partial);
-        self.last_progress = progress;
-        progress
-    }
-    /// The casters this display adds to the shadow pass: its interpolated
-    /// shadow radius and strength (`DisplayRenderer.getShadowRadius` and
-    /// `DisplayRenderer.getShadowStrength`), suppressed before first tick or when invisible.
-    pub fn shadow(&self, partial: f64) -> Option<(glam::DVec3, f32, f32)> {
-        if !self.render_state_ready || self.shared_flags & 0x20 != 0 {
-            return None;
-        }
-        let d = self.eval_render_state(self.progress(partial as f32));
-        (d.shadow_radius > 0.0).then_some((
-            lerp_dvec3(self.previous, self.position, partial),
-            d.shadow_radius,
-            d.shadow_strength,
-        ))
-    }
-    /// The entries after `Display`'s: a block state, or an item with its
-    /// display context (the stack comes converted by the caller). Changes defer to `tick()`.
-    pub fn show(&mut self, values: &[(u8, i32, Value)], item: Option<Option<ItemStack>>) {
-        for (id, _, value) in values {
-            match (self.shows, id, value) {
-                (Shows::Block, 23, Value::Id(state)) => {
-                    self.pending_block = Some(BlockStateId(u32::try_from(*state).unwrap_or(0)));
-                    self.dirty = true;
-                }
-                (Shows::Item, 24, Value::Byte(context)) => {
-                    self.pending_item_display = *context as u8;
-                    self.dirty = true;
-                }
-                _ => {}
-            }
-        }
-        if let Some(item) = item
-            && self.shows == Shows::Item
-        {
-            self.pending_item = item;
-            self.dirty = true;
-        }
-    }
-    /// Project the current synced values, not the display's interpolated render state.
-    pub(in crate::game) fn save_state(&self) -> DisplayState {
-        let d = &self.data;
-        let contents = match self.shows {
-            Shows::Block => DisplayContents::Block(
-                self.pending_block
-                    .unwrap_or(sunrise_world::registry::BlockStateId(0)),
-            ),
-            Shows::Item => DisplayContents::Item {
-                stack: self.pending_item.clone().map(Arc::new),
-                context: mod_api::ItemDisplayContext::ALL
-                    .get(usize::from(self.pending_item_display))
-                    .copied()
-                    .unwrap_or(mod_api::ItemDisplayContext::None),
-            },
-            Shows::Text => DisplayContents::Text(DisplayText {
-                component: self.saved_text.clone().unwrap_or_default(),
-                line_width: d.line_width,
-                background: d.background,
-                opacity: d.opacity,
-                shadow: d.flags & 1 != 0,
-                see_through: d.flags & 2 != 0,
-                default_background: d.flags & 4 != 0,
-                alignment: match d.align() {
-                    sunrise_client::text_display::Align::Left => mod_api::TextAlignment::Left,
-                    sunrise_client::text_display::Align::Right => mod_api::TextAlignment::Right,
-                    sunrise_client::text_display::Align::Center => mod_api::TextAlignment::Center,
-                },
-            }),
-        };
-        DisplayState {
-            transformation: mod_api::Transformation {
-                translation: d.translation,
-                left_rotation: d.left_rotation,
-                scale: d.scale,
-                right_rotation: d.right_rotation,
-            },
-            billboard: mod_api::Billboard::ALL
-                .get(usize::from(d.billboard))
-                .copied()
-                .unwrap_or(mod_api::Billboard::Fixed),
-            brightness: (d.brightness != -1).then_some((
-                ((d.brightness >> 4) & 15) as u8,
-                ((d.brightness >> 20) & 15) as u8,
-            )),
-            view_range: d.view_range,
-            shadow_radius: d.shadow_radius,
-            shadow_strength: d.shadow_strength,
-            width: d.width,
-            height: d.height,
-            glow_color_override: d.glow_color,
-            interpolation_duration: d.interpolation_duration,
-            start_interpolation: d.interpolation_delay,
-            teleport_duration: self.interp_length,
-            contents,
-        }
-    }
-    pub fn metadata(&mut self, values: &[(u8, i32, Value)]) {
-        let mut culling_dirty = false;
-        for (id, _, value) in values {
-            match (id, value) {
-                (0, Value::Byte(v)) => self.shared_flags = *v as u8,
-                (2, Value::OptText(Some(tag))) | (2, Value::Text(tag)) => {
-                    self.custom_name = Some(sunrise_sim::entity_nbt::name_text(tag));
-                }
-                (2, Value::OptText(None)) => self.custom_name = None,
-                (3, Value::Bool(v)) => self.custom_name_visible = *v,
-                (8, _) => self.start_dirty = true,
-                (9, _) => self.duration_dirty = true,
-                (10, Value::Int(v)) => self.interp_length = *v,
-                (20 | 21, _) => culling_dirty = true,
-                (23, Value::Text(tag)) if self.shows == Shows::Text => {
-                    self.saved_text = DisplayComponent::from_nbt(tag).map(Arc::new);
-                    self.dirty = true;
-                }
-                (id, _) if renders(self.shows, *id) => self.dirty = true,
-                _ => {}
-            }
-        }
-        self.data.apply(values);
-        if culling_dirty {
-            self.update_culling();
-        }
-    }
-    pub fn tick(&mut self) {
-        self.age = self.age.wrapping_add(1);
-        self.previous = self.position;
-        self.old_rotation = self.rotation;
-        if !self.is_interpolating() {
-            self.cancel_interpolation();
-        } else {
-            // AbstractInterpolationHandler.adjustInterpolationTargetFromDeltas.
-            let delta = self.position - self.last_pos;
-            if delta.length_squared() > f64::from(1.0e-5_f32) {
-                self.target += delta;
-            }
-            self.target_rotation[0] += self.rotation[0] - self.last_rot[0];
-            self.target_rotation[1] += self.rotation[1] - self.last_rot[1];
-            // LinearInterpolationHandler.doInterpolate.
-            let alpha = 1.0 / f64::from(self.steps);
-            let new_pos = lerp_dvec3(self.position, self.target, alpha);
-            let new_y = rot_lerp_f64(
-                alpha,
-                f64::from(self.rotation[0]),
-                f64::from(self.target_rotation[0]),
-            ) as f32;
-            let new_x = (f64::from(self.rotation[1])
-                + alpha * (f64::from(self.target_rotation[1]) - f64::from(self.rotation[1])))
-                as f32;
-            self.set_pos(new_pos);
-            self.set_rot(new_y, new_x);
-            self.steps -= 1;
-            self.last_pos = self.position;
-            self.last_rot = self.rotation;
-        }
-        if self.start_dirty {
-            self.start = i64::from(self.age.wrapping_add(self.data.interpolation_delay));
-        }
-        if self.duration_dirty {
-            self.duration = self.data.interpolation_duration;
-        }
-        if self.dirty {
-            // Display.tick: shouldInterpolate is `this.interpolationDuration != 0`, preserving
-            // an interpolated state even when duration is negative.
-            let should_interpolate = self.duration != 0;
-            if should_interpolate && self.render_state_ready {
-                self.from = self.eval_render_state(self.last_progress);
-                self.interpolated = true;
-            } else {
-                self.from = self.data.clone();
-                self.interpolated = false;
-            }
-            self.shown = self.data.clone();
-            self.shown_block = self.pending_block;
-            self.shown_item = self.pending_item.clone();
-            self.shown_item_display = self.pending_item_display;
-            self.render_state_ready = true;
-        }
-        self.dirty = false;
-        self.start_dirty = false;
-        self.duration_dirty = false;
-    }
-    /// `AbstractInterpolationHandler.interpolateTo` / `LinearInterpolationHandler.startInterpolating`:
-    /// resolves omitted components against the active target (or current pose) before checking
-    /// `interp_length == 0`, and leaves an active matching target untouched even when `interp_length < 0`.
-    pub fn move_to_opt(&mut self, position: Option<[f64; 3]>, rotation: Option<(f32, f32)>) {
-        let (cur_pos, cur_rot) = self.client_pos_rot();
-        let next_pos = position.map(glam::DVec3::from).unwrap_or(cur_pos);
-        let (next_y, next_x) = rotation.unwrap_or((cur_rot[0], cur_rot[1]));
-        if self.interp_length == 0 {
-            self.snap_to(next_pos, next_y, next_x);
-            self.cancel_interpolation();
-            return;
-        }
-        let unchanged = self.is_interpolating()
-            && self.target == next_pos
-            && self.target_rotation == [next_y, next_x];
-        if !unchanged {
-            self.target = next_pos;
-            self.target_rotation = [next_y, next_x];
-            self.steps = self.interp_length;
-            self.last_pos = self.position;
-            self.last_rot = self.rotation;
-        }
-    }
-    pub fn move_to(&mut self, position: [f64; 3], rotation: Option<(f32, f32)>) {
-        self.move_to_opt(Some(position), rotation);
-    }
-    /// `ClientPacketListener.handleEntityPositionSync`: checks `isTicking` and distance `> 4096`
-    /// from current position. Returns whether the display is interpolating afterward.
-    pub(in crate::game::client_side) fn apply_position_sync(
-        &mut self,
-        position: [f64; 3],
-        rotation: Option<(f32, f32)>,
-        is_ticking: bool,
-    ) -> bool {
-        let to = glam::DVec3::from(position);
-        let too_big = self.position.distance_squared(to) > 4096.0;
-        if is_ticking && !too_big {
-            self.move_to(position, rotation);
-        } else {
-            let (y, x) = rotation.unwrap_or((self.rotation[0], self.rotation[1]));
-            self.snap_to(to, y, x);
-        }
-        self.is_interpolating()
-    }
-    /// `Entity.setValuesFromPositionPacket(change, relatives, interpolate = true)`:
-    /// resolves relatives against `getClientPositionAndRotation`, checks `> 4096` from it,
-    /// and on a non-interpolated jump resolves `oldPosition`/`yRotO`/`xRotO` independently.
-    /// Returns `(resolved_position, interpolated)`.
-    pub fn apply_teleport_packet(
-        &mut self,
-        position: [f64; 3],
-        yaw: f32,
-        pitch: f32,
-        relatives: i32,
-    ) -> ([f64; 3], bool) {
-        use sunrise_protocol::packets::play::relative as rel;
-        let resolve = |base_pos: glam::DVec3, base_rot: [f32; 2]| {
-            let pick = |bit: i32, cur: f64, chg: f64| {
-                if relatives & bit != 0 { cur + chg } else { chg }
-            };
-            let pos = glam::DVec3::new(
-                pick(rel::X, base_pos.x, position[0]),
-                pick(rel::Y, base_pos.y, position[1]),
-                pick(rel::Z, base_pos.z, position[2]),
-            );
-            let y = if relatives & rel::Y_ROT != 0 {
-                base_rot[0] + yaw
-            } else {
-                yaw
-            };
-            let x = clamp_pitch(if relatives & rel::X_ROT != 0 {
-                base_rot[1] + pitch
-            } else {
-                pitch
-            });
-            (pos, y, x)
-        };
-        let (cur_pos, cur_rot) = self.client_pos_rot();
-        let (new_pos, new_y, new_x) = resolve(cur_pos, cur_rot);
-        let too_big = cur_pos.distance_squared(new_pos) > 4096.0;
-        if !too_big {
-            self.move_to(new_pos.to_array(), Some((new_y, new_x)));
-            (new_pos.to_array(), true)
-        } else {
-            self.set_pos(new_pos);
-            self.set_y_rot_raw(new_y);
-            self.set_x_rot_raw(new_x);
-            let (old_pos, old_y, old_x) = resolve(self.previous, self.old_rotation);
-            self.previous = old_pos;
-            self.old_rotation = [old_y, old_x];
-            (new_pos.to_array(), false)
-        }
-    }
+}
+
+/// Strict `<` against the square of the view range in blocks, so a NaN range shows nothing.
+pub(in crate::game::client_side) fn in_view_range(
+    position: glam::DVec3,
+    camera: glam::DVec3,
+    view_range: f32,
+    view_scale: f64,
+) -> bool {
+    let range = f64::from(view_range) * 64.0 * view_scale;
+    (position - camera).length_squared() < range * range
 }
 
 #[cfg(feature = "client")]
 impl ClientGame<'_> {
-    pub(in crate::game::client_side) fn move_remote_text_display(
+    /// The display under storage key `key`, with every row a frame reads.
+    pub fn display_view(&self, key: EntityKey) -> Option<DisplayView<'_>> {
+        let render = self.client.display_render.0.get(key)?;
+        let store = &self.client.replica_store;
+        let base = store.base(key)?;
+        Some(DisplayView {
+            wire: base.id.get() as i32,
+            key,
+            base,
+            cold: store.cold(key)?,
+            pose: self.client.replicas.live_pose(key)?,
+            body: store.body(key).and_then(FamilyBody::display_body)?,
+            render,
+        })
+    }
+
+    /// The display under wire id `id`.
+    pub fn display(&self, id: i32) -> Option<DisplayView<'_>> {
+        self.display_view(self.client.replicas.key_by_wire_i32(id)?)
+    }
+
+    pub fn has_display(&self, id: i32) -> bool {
+        self.display_key(id).is_some()
+    }
+
+    /// The storage key of display `id`, when the replica under it is a display.
+    pub fn display_key(&self, id: i32) -> Option<EntityKey> {
+        self.client
+            .replicas
+            .key_by_wire_i32(id)
+            .filter(|&key| self.client.display_render.0.contains(key))
+    }
+
+    /// Every display in the client level's entity storage order: the replica store's lookup order.
+    pub fn displays(&self) -> impl Iterator<Item = DisplayView<'_>> {
+        let any = !self.client.display_render.0.is_empty();
+        any.then(|| self.client.replica_store.view().iter_live_lookup_order())
+            .into_iter()
+            .flatten()
+            .filter_map(move |(key, _)| self.display_view(key))
+    }
+
+    /// Display `id`'s render state, for tests and tools that drive one display.
+    pub fn display_render_mut(&mut self, id: i32) -> Option<&mut DisplayRender> {
+        let key = self.display_key(id)?;
+        self.client.display_render.0.get_mut(key)
+    }
+
+    /// Joins a display's render state and its zero-length teleport handler to the replica under `key`.
+    pub fn admit_display(&mut self, key: EntityKey, shows: Shows) {
+        let Some(replica) = self
+            .client
+            .replicas
+            .wire_of_key(key)
+            .and_then(|wire| self.client.replicas.mint_by_wire(wire))
+        else {
+            return;
+        };
+        let _ = self.admit_display_for(replica, key, shows);
+    }
+
+    /// Validates an exact constructing display replica, installs its render state, and finishes `Display` placement.
+    pub(in crate::game) fn admit_display_for(
         &mut self,
-        id: i32,
-        position: [f64; 3],
-        rotation: Option<(f32, f32)>,
-    ) {
-        if let Some(d) = self.client.text_displays.0.get_mut(&id) {
-            d.move_to(position, rotation);
+        replica: ReplicaId,
+        key: EntityKey,
+        shows: Shows,
+    ) -> bool {
+        if self.client.replicas.resolve_exact(replica) != Some(key)
+            || !self.client.replicas.is_constructing(key)
+        {
+            return false;
+        }
+        self.client
+            .display_render
+            .0
+            .insert(key, DisplayRender::new(shows));
+        if let Err(err) =
+            self.client
+                .replicas
+                .finish_placement_for(replica, key, ReplicaColumn::Display)
+        {
+            log::warn!("Sunrise: finish_placement_for(Display) failed: {err}");
+            self.client.display_render.0.remove(key);
+            return false;
+        }
+        if let Some(pose) = self.client.replicas.live_pose_mut(key) {
+            pose.linear = Some(LinearInterpolation::new(0));
+        }
+        true
+    }
+
+    /// Drops display `id`'s render state; the replica itself retires through `retire_replica`.
+    pub fn remove_display_render(&mut self, id: i32) -> Option<DisplayRender> {
+        let key = self.client.replicas.key_by_wire_i32(id)?;
+        self.client.display_render.0.remove(key)
+    }
+
+    /// Latches a synced-data update raised for display `key` until its next tick.
+    pub fn latch_display(&mut self, key: EntityKey, latches: DisplayLatches) {
+        if let Some(render) = self.client.display_render.0.get_mut(key) {
+            render.latch(latches);
         }
     }
-    pub(in crate::game) fn move_remote_text_display_opt(
+
+    /// Lends display `key`'s pose: the store base, the live pose and the synced teleport length.
+    fn display_pose(&self, key: EntityKey) -> Option<DisplayPose> {
+        if !self.client.display_render.0.contains(key) {
+            return None;
+        }
+        let store = &self.client.replica_store;
+        let base = store.base(key)?;
+        let body = store.body(key).and_then(FamilyBody::display_body)?;
+        let live = self.client.replicas.live_pose(key)?;
+        Some(DisplayPose {
+            position: glam::DVec3::from(base.position().components()),
+            previous: glam::DVec3::from(live.old_pos.components()),
+            rotation: [base.yaw, base.pitch],
+            old_rotation: [live.old_yaw, live.old_pitch],
+            linear: live.linear?,
+            teleport_duration: body.display().data_pos_rot_interpolation_duration_id,
+        })
+    }
+
+    /// Writes a lent pose back: position and rotation to the store base, the rest to the live pose.
+    fn put_display_pose(&mut self, key: EntityKey, pose: &DisplayPose) {
+        let at = Vec3::new(pose.position.x, pose.position.y, pose.position.z);
+        let Some((was_at, was_yaw, was_pitch)) = self
+            .client
+            .replica_store
+            .base(key)
+            .map(|base| (base.position(), base.yaw, base.pitch))
+        else {
+            return;
+        };
+        let mut edit = self.client.replica_store.edit();
+        if was_at.components().map(f64::to_bits) != at.components().map(f64::to_bits) {
+            let _ = edit.set_position(ClientOccupant(key), at);
+        }
+        if (was_yaw.to_bits(), was_pitch.to_bits())
+            != (pose.rotation[0].to_bits(), pose.rotation[1].to_bits())
+            && let Some((mut actor, _)) = edit.turn_view(key)
+        {
+            actor.set_rotation(pose.rotation[0], pose.rotation[1]);
+        }
+        edit.commit();
+        if let Some(live) = self.client.replicas.live_pose_mut(key) {
+            live.old_pos = Vec3::new(pose.previous.x, pose.previous.y, pose.previous.z);
+            [live.old_yaw, live.old_pitch] = pose.old_rotation;
+            live.linear = Some(pose.linear);
+        }
+    }
+
+    fn edit_display_pose<R>(
+        &mut self,
+        key: EntityKey,
+        f: impl FnOnce(&mut DisplayPose) -> R,
+    ) -> Option<R> {
+        let mut pose = self.display_pose(key)?;
+        let out = f(&mut pose);
+        self.put_display_pose(key, &pose);
+        Some(out)
+    }
+
+    /// Lends display `id`'s pose to `f` and writes it back.
+    pub fn with_display_pose<R>(
+        &mut self,
+        id: i32,
+        f: impl FnOnce(&mut DisplayPose) -> R,
+    ) -> Option<R> {
+        let key = self.display_key(id)?;
+        self.edit_display_pose(key, f)
+    }
+
+    /// A move or teleport packet for display `id` (`AbstractInterpolationHandler.interpolateTo`).
+    pub fn move_display(
         &mut self,
         id: i32,
         position: Option<[f64; 3]>,
         rotation: Option<(f32, f32)>,
     ) {
-        if let Some(d) = self.client.text_displays.0.get_mut(&id) {
-            d.move_to_opt(position, rotation);
-        }
+        self.with_display_pose(id, |pose| pose.move_to_opt(position, rotation));
     }
-    /// `ClientPacketListener.handleEntityPositionSync` for displays.
-    pub(in crate::game) fn position_sync_remote_text_display(
+
+    /// `ClientPacketListener.handleEntityPositionSync` for displays; false when `id` is no display.
+    pub(in crate::game) fn position_sync_display(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         id: i32,
         position: [f64; 3],
         rotation: Option<(f32, f32)>,
     ) -> bool {
-        let Some(pos) = self
-            .client
-            .text_displays
-            .0
-            .get(&id)
-            .map(RemoteTextDisplay::position)
-        else {
+        let Some(at) = self.display(id).map(|d| d.position()) else {
             return false;
         };
-        let is_ticking = self.is_display_ticking(pos);
-        let interpolating = self
-            .client
-            .text_displays
-            .0
-            .get_mut(&id)
-            .is_some_and(|d| d.apply_position_sync(position, rotation, is_ticking));
+        let is_ticking = self.is_display_ticking(lp, at);
+        let interpolating = self.with_display_pose(id, |pose| {
+            pose.apply_position_sync(position, rotation, is_ticking)
+        }) == Some(true);
         if !interpolating {
             self.file_snapped_display(id);
         }
-        if !interpolating && self.display_has_indirect_local_player(id as u32) {
-            self.seat_local_player_after_display_snap();
+        if !interpolating && self.display_has_indirect_local_player(lp, id as u32) {
+            self.seat_local_player_after_display_snap(lp);
         }
         true
     }
+
     /// `ClientPacketListener.handleTeleportEntity` for displays.
-    pub(in crate::game::client_side) fn teleport_remote_text_display(
+    pub(in crate::game::client_side) fn teleport_display(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         id: i32,
         position: [f64; 3],
         yaw: f32,
         pitch: f32,
         relatives: i32,
     ) -> Option<[f64; 3]> {
-        let (resolved, interpolated) = self
-            .client
-            .text_displays
-            .0
-            .get_mut(&id)?
-            .apply_teleport_packet(position, yaw, pitch, relatives);
-        if let Some(r) = self.client.remote.as_mut() {
-            r.set_tracked_position(id, resolved);
-        }
+        let (resolved, interpolated) = self.with_display_pose(id, |pose| {
+            pose.apply_teleport_packet(position, yaw, pitch, relatives)
+        })?;
         if !interpolated {
             self.file_snapped_display(id);
         }
-        if !interpolated && self.display_has_indirect_local_player(id as u32) {
-            self.seat_local_player_after_display_snap();
+        if !interpolated && self.display_has_indirect_local_player(lp, id as u32) {
+            self.seat_local_player_after_display_snap(lp);
         }
         Some(resolved)
     }
-    /// A display a packet moved without interpolation changes section at once (`Entity.setPos`
-    /// through the level callback), before its riders are seated.
+
+    /// `Entity.positionRider` for a display passenger: `setPos` only, its interpolation left running.
+    pub(in crate::game) fn ride_display(&mut self, key: EntityKey, at: glam::DVec3) {
+        self.edit_display_pose(key, |pose| pose.ride(at));
+    }
+
+    /// A display a packet moved without interpolation changes section at once (`Entity.setPos` through the level callback), before its riders are seated.
     pub(in crate::game::client_side) fn file_snapped_display(&mut self, id: i32) {
-        if let Some(at) = self
-            .client
-            .text_displays
-            .0
-            .get(&id)
-            .map(RemoteTextDisplay::position)
-        {
-            self.pick_section_move(id as u32, [at.x, at.y, at.z]);
+        if let Some(at) = self.display(id).map(|d| d.position()) {
+            self.pick_section_move(id as u32, at.to_array());
         }
     }
-    /// Re-seats the local player and snaps `previous_position` after a non-interpolated vehicle
-    /// snap (`handleEntityPositionSync` / `handleTeleportEntity`).
-    pub(in crate::game::client_side) fn seat_local_player_after_display_snap(&mut self) {
-        self.position_riders();
-        if let Some(id) = self.common.riding {
-            let index = std::collections::HashMap::new();
-            if let Some(at) = self.passenger_riding_position(id, None, None, &index)
-                && let Some(p) = self.common.player.as_mut()
-            {
+
+    /// Re-seats the local player and snaps `previous_position` after a non-interpolated vehicle snap (`handleEntityPositionSync` / `handleTeleportEntity`).
+    pub(in crate::game::client_side) fn seat_local_player_after_display_snap(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        self.client_position_riders(lp);
+        if let Some(id) = self.local_vehicle()
+            && let Some(seat) = self.seat_local_on_vehicle(lp, id, None, true)
+            && let Some(rider) = lp.common.pl.player.as_ref().map(|p| p.entity_id as u32)
+        {
+            self.pick_section_move(rider, seat.components());
+        }
+    }
+
+    /// Seats the local player on `vehicle`'s passenger point (`Entity.positionRider`): `lag` is how far that point trailed last tick, and a `teleport` leaves no previous seat.
+    pub(in crate::game) fn seat_local_on_vehicle(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        vehicle: u32,
+        lag: Option<glam::DVec3>,
+        teleport: bool,
+    ) -> Option<Vec3> {
+        // LOOKUP
+        let index = sunrise_level::fast_hash::FxHashMap::default();
+        let at = self.client_passenger_riding_position(lp, vehicle, None, None, &index)?;
+        let rider = lp.common.pl.player.as_ref()?.entity_id as u32;
+        let (seat, previous) = match self.remote_rider_position_override(lp, vehicle, rider) {
+            Some(seat) => (seat, None),
+            None => {
+                let p = lp.common.pl.player.as_ref()?;
                 let scale =
                     p.dimensions.width / sunrise_sim::pose::Pose::Standing.dimensions(1.0).width;
-                let (seat, _) = super::remote_vehicles::generic_player_seat(at, at, scale);
-                p.position = seat;
-                self.common.previous_position = seat;
-                // The rider's section follows its seat before the snap returns.
-                let rider = p.entity_id as u32;
-                self.pick_section_move(rider, seat.components());
+                let before = at + lag.unwrap_or_default();
+                let (seat, previous) =
+                    super::remote_vehicles::generic_player_seat(at, before, scale);
+                (seat, lag.map(|_| previous))
             }
-        }
+        };
+        self.place_local_rider(lp, vehicle, seat, previous, teleport);
+        Some(seat)
     }
+
+    /// Puts the local player on `seat`, its previous position a teleport onto it on the first tick aboard or when `teleport`, else `previous` or where it stood.
+    pub(in crate::game) fn place_local_rider(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        vehicle: u32,
+        seat: Vec3,
+        previous: Option<Vec3>,
+        teleport: bool,
+    ) {
+        let Some(p) = lp.common.pl.player.as_mut() else {
+            return;
+        };
+        let first = teleport || self.common.posed_rider != Some(vehicle);
+        self.common.previous_position = if first {
+            seat
+        } else {
+            previous.unwrap_or(p.position)
+        };
+        self.common.posed_rider = Some(vehicle);
+        p.position = seat;
+        p.velocity = Vec3::ZERO;
+        p.fall_distance = 0.0;
+        self.mirror_local_player_pose(lp);
+    }
+
     /// `ClientLevel.isTickingEntity`: loaded chunk column membership on a remote client.
-    pub(in crate::game::client_side) fn is_display_ticking(&self, pos: glam::DVec3) -> bool {
+    pub(in crate::game::client_side) fn is_display_ticking(
+        &self,
+        lp: &crate::game::ClientTurn,
+        pos: glam::DVec3,
+    ) -> bool {
         if self.client.remote.is_none() {
             return true;
         }
         let cx = pos.x.floor() as i32 >> 4;
         let cz = pos.z.floor() as i32 >> 4;
-        self.common.world.chunks.contains_key(&(cx, cz))
+        lp.common.lv.world.chunks.contains_key(&(cx, cz))
     }
+
     pub(in crate::game::client_side) fn client_entity_vehicle(&self, id: u32) -> Option<u32> {
+        let key = self.client.replicas.key_by_wire_i32(id as i32)?;
+        let vehicle = self
+            .client
+            .replica_store
+            .view()
+            .riding()
+            .vehicle_of(ClientOccupant(key))?
+            .key();
         self.client
-            .remote
-            .as_ref()
-            .and_then(|r| r.passenger_vehicle(id))
+            .replicas
+            .wire_of_key(vehicle)
+            .map(|wire| wire.get())
     }
+
     pub(in crate::game::client_side) fn entity_has_ancestor(
         &self,
         passenger: u32,
@@ -936,14 +1013,17 @@ impl ClientGame<'_> {
         }
         false
     }
+
     pub(in crate::game::client_side) fn entity_is_player(&self, id: u32) -> bool {
         self.client
             .remote
             .as_ref()
             .is_some_and(|r| r.entity_id as u32 == id || r.level_players.contains_key(&(id as i32)))
     }
+
     pub(in crate::game::client_side) fn entity_position_for_tick(
         &self,
+        lp: &crate::game::ClientTurn,
         id: u32,
     ) -> Option<glam::DVec3> {
         if self
@@ -952,82 +1032,52 @@ impl ClientGame<'_> {
             .as_ref()
             .is_some_and(|r| r.entity_id as u32 == id)
         {
-            return self
+            return lp
                 .common
+                .pl
                 .player
                 .as_ref()
                 .map(|p| glam::DVec3::new(p.position.x, p.position.y, p.position.z));
         }
-        if let Some(d) = self.client.text_displays.0.get(&(id as i32)) {
-            return Some(d.position);
-        }
-        if let Some(i) = self
-            .common
-            .mob_index
-            .find_ref(&self.common.entities.mobs, id)
+        let bodies = &lp.common.lv.bodies;
+        if let Some(key) = self.client.replicas.key_by_wire_i32(id as i32)
+            && (self.client.display_render.0.contains(key)
+                || bodies.mobs.contains(key)
+                || bodies.boats.contains(key)
+                || bodies.carts.contains(key)
+                || bodies.armor_stands.contains(key))
+            && let Some(base) = self.client.replica_store.base(key)
         {
-            let m = &self.common.entities.mobs[i];
-            return Some(glam::DVec3::new(
-                m.core.position.x,
-                m.core.position.y,
-                m.core.position.z,
-            ));
-        }
-        if let Some(b) = self.common.entities.boats.iter().find(|b| b.core.id == id) {
-            return Some(glam::DVec3::new(
-                b.core.position.x,
-                b.core.position.y,
-                b.core.position.z,
-            ));
-        }
-        if let Some(c) = self.common.entities.carts.iter().find(|c| c.core.id == id) {
-            return Some(glam::DVec3::new(
-                c.core.position.x,
-                c.core.position.y,
-                c.core.position.z,
-            ));
-        }
-        if let Some(a) = self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .find(|a| a.core.id == id)
-        {
-            return Some(glam::DVec3::new(
-                a.core.position.x,
-                a.core.position.y,
-                a.core.position.z,
-            ));
+            return Some(glam::DVec3::from(base.position().components()));
         }
         if let Some(i) = self.client.interactions.get(&(id as i32)) {
             return Some(glam::DVec3::new(i.position.x, i.position.y, i.position.z));
         }
         None
     }
+
     /// `Entity.hasIndirectPassenger(minecraft.player)`.
-    pub(in crate::game::client_side) fn display_has_indirect_local_player(&self, id: u32) -> bool {
-        let Some(first) = self.common.riding else {
+    pub(in crate::game::client_side) fn display_has_indirect_local_player(
+        &self,
+        _lp: &crate::game::ClientTurn,
+        id: u32,
+    ) -> bool {
+        let (Some((local, _)), Some(vehicle)) = (
+            self.client.replicas.local(),
+            self.client.replicas.key_by_wire_i32(id as i32),
+        ) else {
             return false;
         };
-        if first == id {
-            return true;
-        }
-        let mut cur = first;
-        for _ in 0..16 {
-            let Some(next) = self.client_entity_vehicle(cur) else {
-                return false;
-            };
-            if next == id {
-                return true;
-            }
-            cur = next;
-        }
-        false
+        self.has_indirect_passenger(vehicle, local)
     }
+
     /// `Entity.countPlayerPassengers() > 0`.
-    pub(in crate::game::client_side) fn entity_has_indirect_player(&self, id: u32) -> bool {
-        if self.display_has_indirect_local_player(id) {
+    pub(in crate::game::client_side) fn entity_has_indirect_player(
+        &self,
+        lp: &crate::game::ClientTurn,
+        id: u32,
+    ) -> bool {
+        if self.display_has_indirect_local_player(lp, id) {
             return true;
         }
         let Some(r) = self.client.remote.as_ref() else {
@@ -1040,45 +1090,53 @@ impl ClientGame<'_> {
         }
         false
     }
+
     /// `TickRateManager.isEntityFrozen(display)`.
-    pub(in crate::game::client_side) fn is_display_frozen(&self, id: i32, running: bool) -> bool {
-        !running && !self.entity_has_indirect_player(id as u32)
+    pub(in crate::game::client_side) fn is_display_frozen(
+        &self,
+        lp: &crate::game::ClientTurn,
+        id: i32,
+        running: bool,
+    ) -> bool {
+        !running && !self.entity_has_indirect_player(lp, id as u32)
     }
+
     /// `LevelExtractor.extractVisibleEntities` per-entity partial tick.
     pub(in crate::game::client_side) fn display_partial(
         &self,
+        lp: &crate::game::ClientTurn,
         id: i32,
         fallback_alpha: f64,
     ) -> f64 {
         if self.common.clock.runs_normally() {
             fallback_alpha
-        } else if self.is_display_frozen(id, false) {
+        } else if self.is_display_frozen(lp, id, false) {
             self.common.clock.fraction()
         } else {
             self.common.clock.camera_fraction()
         }
     }
+
     /// `ClientLevel.tickEntities` + `tickPassenger`: whether this display ticks on this client tick.
     pub(in crate::game::client_side) fn display_should_tick(
         &self,
-        id: i32,
-        display: &RemoteTextDisplay,
+        lp: &crate::game::ClientTurn,
+        display: DisplayView<'_>,
         running: bool,
     ) -> bool {
-        if !self.is_display_ticking(display.position) {
+        if !self.is_display_ticking(lp, display.position()) {
             return false;
         }
-        let Some(mut cur) = display.vehicle else {
-            return !self.is_display_frozen(id, running);
+        let Some(mut cur) = self.client_entity_vehicle(display.wire as u32) else {
+            return !self.is_display_frozen(lp, display.wire, running);
         };
-        // Passenger ticks recursively from its root vehicle (`ClientLevel.tickPassenger`):
-        // each ancestor must exist and be ticking, and the root vehicle must not be frozen.
+        // Passenger ticks recursively from its root vehicle (`ClientLevel.tickPassenger`): each ancestor must exist and be ticking, and the root vehicle must not be frozen.
         let mut root = cur;
         for _ in 0..16 {
-            let Some(pos) = self.entity_position_for_tick(cur) else {
+            let Some(pos) = self.entity_position_for_tick(lp, cur) else {
                 return false;
             };
-            if !self.entity_is_player(cur) && !self.is_display_ticking(pos) {
+            if !self.entity_is_player(cur) && !self.is_display_ticking(lp, pos) {
                 return false;
             }
             root = cur;
@@ -1087,60 +1145,103 @@ impl ClientGame<'_> {
                 _ => break,
             }
         }
-        running || self.entity_is_player(root) || self.entity_has_indirect_player(root)
+        running || self.entity_is_player(root) || self.entity_has_indirect_player(lp, root)
     }
-    /// The displays' tick on a client (`ClientLevel.tickEntities` + `tickPassenger`).
-    /// EntityTickEvent: once for the family, or each alone of a type a mod named, right before
-    /// and right after its own tick; a canceled one keeps its state.
-    pub(in crate::game::client_side) fn tick_and_file_display(&mut self, id: i32) {
-        if let Some(display) = self.client.text_displays.0.get_mut(&id) {
-            let from = display.position();
-            display.tick();
-            let at = display.position();
-            if at != from {
-                self.pick_section_move(id as u32, at.to_array());
+
+    /// The synced values a latched tick of display `key` commits, its item read with the server's registries.
+    fn display_synced(&self, key: EntityKey) -> Option<DisplaySynced> {
+        let body = self
+            .client
+            .replica_store
+            .body(key)
+            .and_then(FamilyBody::display_body)?;
+        let (block, item, item_display) = self.display_sub_state(body);
+        Some(DisplaySynced {
+            data: TextDisplayData::from_slots(body.display(), body.text()),
+            block,
+            item,
+            item_display,
+        })
+    }
+
+    /// The block (`BlockDisplay` id 23) or item and its context (`ItemDisplay` ids 23-24) the body holds.
+    fn display_sub_state(
+        &self,
+        body: &DisplayBody,
+    ) -> (Option<BlockStateId>, Option<ItemStack>, u8) {
+        let block = body
+            .block()
+            .map(|b| BlockStateId(u32::try_from(b.data_block_state_id.0).unwrap_or(0)));
+        let item = body
+            .item()
+            .and_then(|i| i.data_item_stack_id.value().stack())
+            .and_then(|stack| self.decode_remote_stack(stack));
+        let item_display = body.item().map_or(0, |i| i.data_item_display_id as u8);
+        (block, item, item_display)
+    }
+
+    /// One display's tick on a client: the common pose step, then the latched render state; the caller counted its tick.
+    pub(in crate::game::client_side) fn tick_and_file_display(&mut self, key: EntityKey, id: u32) {
+        let Some(mut pose) = self.display_pose(key) else {
+            return;
+        };
+        let from = pose.position;
+        pose.tick();
+        self.put_display_pose(key, &pose);
+        if self
+            .client
+            .display_render
+            .0
+            .get(key)
+            .is_some_and(|render| render.latches.any())
+            && let Some(tick_count) = self.client.replicas.live_pose(key).map(|p| p.tick_count)
+            && let Some(synced) = self.display_synced(key)
+            && let Some(render) = self.client.display_render.0.get_mut(key)
+        {
+            render.tick(tick_count, synced);
+        }
+        if pose.position != from {
+            self.pick_section_move(id, pose.position.to_array());
+        }
+    }
+
+    /// The displays' tick on a client (`ClientLevel.tickEntities` + `tickPassenger`). EntityTickEvent: once for the family, or each alone of a type a mod named, right before and right after its own tick; a canceled one keeps its state.
+    pub fn tick_displays(&mut self, lp: &mut crate::game::ClientTurn, running: bool) {
+        self.consume_display_latches();
+        let turn: &crate::game::ClientTurn = lp;
+        let eligible: Vec<(EntityKey, u32, &'static str)> = self
+            .displays()
+            .filter(|d| self.display_should_tick(turn, *d, running))
+            .map(|d| (d.key, d.wire as u32, d.kind()))
+            .collect();
+        if eligible.is_empty() {
+            return;
+        }
+        let mut round = self.native_tick_round(lp);
+        if !round.told_listening() {
+            for (key, id, _) in eligible {
+                self.count_client_tick(id);
+                self.tick_and_file_display(key, id);
+            }
+            return;
+        }
+        for (key, id, kind) in eligible {
+            // A passenger's ride visit counts it before its own Pre.
+            let passenger = self.client_passenger(id);
+            if passenger {
+                self.count_client_tick(id);
+            }
+            if self.native_tick_pre_one(lp, &mut round, id, kind) {
+                if !passenger {
+                    self.count_client_tick(id);
+                }
+                self.tick_and_file_display(key, id);
+                self.native_tick_post_one(lp, &round, id, kind);
             }
         }
     }
 
-    pub fn tick_text_displays(&mut self, running: bool) {
-        let mut eligible = Vec::with_capacity(self.client.text_displays.0.len());
-        for (&id, display) in &self.client.text_displays.0 {
-            if self.display_should_tick(id, display, running) {
-                eligible.push(id);
-            }
-        }
-        if eligible.is_empty() {
-            return;
-        }
-        let mut round = self.native_tick_round();
-        if !round.told_listening() {
-            for id in eligible {
-                self.count_client_tick(id as u32);
-                self.tick_and_file_display(id);
-            }
-            return;
-        }
-        for id in eligible {
-            let Some(kind) = self.client.text_displays.0.get(&id).map(|d| d.shows.kind()) else {
-                continue;
-            };
-            // A passenger's ride visit counts it before its own Pre.
-            let passenger = self.client_passenger(id as u32);
-            if passenger {
-                self.count_client_tick(id as u32);
-            }
-            if self.native_tick_pre_one(&mut round, id as u32, kind) {
-                if !passenger {
-                    self.count_client_tick(id as u32);
-                }
-                self.tick_and_file_display(id);
-                self.native_tick_post_one(&round, id as u32, kind);
-            }
-        }
-    }
-    /// Active render `Camera` yaw and pitch (`DisplayRenderer.extractRenderState`), sharing the
-    /// same camera source of truth as `particle_rotation` (`ThirdPersonFront` already baked in).
+    /// Active render `Camera` yaw and pitch (`DisplayRenderer.extractRenderState`), sharing the same camera source of truth as `particle_rotation` (`ThirdPersonFront` already baked in).
     pub fn display_camera_angles(&self) -> [f32; 2] {
         let (yaw, pitch, _) = self.client.posed_rotation.unwrap_or((
             self.client.view.y_rot,
@@ -1149,8 +1250,8 @@ impl ClientGame<'_> {
         ));
         [yaw, pitch]
     }
-    /// `DisplayRenderer.getBlockLightLevel` and `getSkyLightLevel`: the
-    /// brightness override, else the light at the entity (block light 15 when on fire).
+
+    /// `DisplayRenderer.getBlockLightLevel` and `getSkyLightLevel`: the brightness override, else the light at the entity (block light 15 when on fire).
     pub(in crate::game::client_side) fn display_light(
         world: &sunrise_level::world::World,
         d: &TextDisplayData,
@@ -1171,13 +1272,11 @@ impl ClientGame<'_> {
             ((d.brightness as u32 >> 20 & 15) * 16) | (((d.brightness as u32 >> 4 & 15) * 16) << 8)
         }
     }
-    /// `Display.shouldRenderAtSqrDistance` (strict `<`, uninterpolated entity position, live
-    /// `view_range`) and, when culling is active, `EntityRenderer.shouldRender` with
-    /// `Display.getInterpolatedBoundingBox` inflated by 0.5 and `±2` fallback only on NaN or
-    /// zero size.
+
+    /// `Display.shouldRenderAtSqrDistance` (strict `<`, uninterpolated entity position, live `view_range`) and, when culling is active, `EntityRenderer.shouldRender` with `Display.getInterpolatedBoundingBox` inflated by 0.5 and `±2` fallback only on NaN or zero size.
     pub(in crate::game::client_side) fn display_in_view_with_frustum(
         camera: glam::DVec3,
-        display: &RemoteTextDisplay,
+        display: DisplayView<'_>,
         partial: f32,
         view_scale: f64,
         frustum: Option<&sunrise_client::gfx::JoinedFrusta>,
@@ -1185,7 +1284,7 @@ impl ClientGame<'_> {
         if !display.in_range(camera, view_scale) {
             return false;
         }
-        if display.no_culling {
+        if display.no_culling() {
             return true;
         }
         let (mut lo, mut hi) = display.interpolated_bounding_box(partial);
@@ -1193,45 +1292,49 @@ impl ClientGame<'_> {
         hi += glam::DVec3::splat(0.5);
         let size = ((hi.x - lo.x) + (hi.y - lo.y) + (hi.z - lo.z)) / 3.0;
         if lo.is_nan() || hi.is_nan() || size == 0.0 {
-            lo = display.position - glam::DVec3::splat(2.0);
-            hi = display.position + glam::DVec3::splat(2.0);
+            let at = display.position();
+            lo = at - glam::DVec3::splat(2.0);
+            hi = at + glam::DVec3::splat(2.0);
         }
         frustum.is_none_or(|view| view.intersects((lo - camera).as_vec3(), (hi - camera).as_vec3()))
     }
-    /// Unified visibility decision (`LevelExtractor.extractVisibleEntities` + `isEntityVisible`),
-    /// shared by block/item/text display geometry, display name tags, and display shadows.
+
+    /// Unified visibility decision (`LevelExtractor.extractVisibleEntities` + `isEntityVisible`), shared by block/item/text display geometry, display name tags, and display shadows.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::game::client_side) fn display_visible_with_frustum(
         &self,
-        id: i32,
-        display: &RemoteTextDisplay,
+        lp: &crate::game::ClientTurn,
+        display: DisplayView<'_>,
         camera: glam::DVec3,
         partial: f32,
         scale: f64,
         now: std::time::Instant,
         frustum: Option<&sunrise_client::gfx::JoinedFrusta>,
     ) -> bool {
-        if self.hides_as_camera(id as u32) {
+        let id = display.wire as u32;
+        if self.hides_as_camera(lp, id) {
             return false;
         }
-        if !self.entity_section_visible(display.position, now) {
+        if !self.entity_section_visible(lp, display.position(), now) {
             return false;
         }
-        if self.display_has_indirect_local_player(id as u32) {
+        if self.display_has_indirect_local_player(lp, id) {
             return true;
         }
         Self::display_in_view_with_frustum(camera, display, partial, scale, frustum)
     }
+
     pub(in crate::game::client_side) fn display_visible(
         &self,
-        id: i32,
-        display: &RemoteTextDisplay,
+        lp: &crate::game::ClientTurn,
+        display: DisplayView<'_>,
         camera: glam::DVec3,
         partial: f32,
         scale: f64,
         now: std::time::Instant,
     ) -> bool {
         self.display_visible_with_frustum(
-            id,
+            lp,
             display,
             camera,
             partial,
@@ -1240,93 +1343,93 @@ impl ClientGame<'_> {
             self.client.view_frustum.as_ref(),
         )
     }
-    /// `Display.getTeamColor` + `EntityRenderer.extractRenderState` outline color: live
-    /// `glow_color` override when != -1, else team color, when shared flag 6 is set.
+
+    /// `Display.getTeamColor` + `EntityRenderer.extractRenderState` outline color: live `glow_color` override when != -1, else team color, when shared flag 6 is set.
     pub(in crate::game::client_side) fn display_outline(
         &self,
-        id: i32,
-        display: &RemoteTextDisplay,
+        lp: &crate::game::ClientTurn,
+        display: DisplayView<'_>,
     ) -> Option<u32> {
+        let id = display.wire as u32;
         let vanilla = display.is_glowing().then(|| {
-            if display.data.glow_color != -1 {
-                display.data.glow_color as u32 & 0xFF_FFFF
+            let glow = display.glow_color();
+            if glow != -1 {
+                glow as u32 & 0xFF_FFFF
             } else {
-                super::glowing::team_color(self.client_mob_team(id as u32))
+                super::glowing::team_color(self.client_mob_team(lp, id))
             }
         });
-        self.entity_outline(id as u32, display.kind(), vanilla)
+        self.entity_outline(lp, id, display.kind(), vanilla)
     }
 
-    /// `DisplayRenderer.BlockDisplayRenderer` and `ItemDisplayRenderer`: the
-    /// block model or the item under the display's transformation, lit like
-    /// any entity and never tinted by a hurt overlay.
+    /// The visible displays of `shows` with their per-entity partial tick, into `visible`.
+    fn visible_displays(
+        &self,
+        lp: &crate::game::ClientTurn,
+        shows: Shows,
+        camera: glam::DVec3,
+        partial: f64,
+        visible: &mut Vec<(EntityKey, f64)>,
+    ) {
+        let scale = self.view_scale();
+        let now = std::time::Instant::now();
+        visible.clear();
+        for display in self.displays().filter(|d| d.shows() == shows) {
+            let entity_partial = self.display_partial(lp, display.wire, partial);
+            if self.display_visible(lp, display, camera, entity_partial as f32, scale, now) {
+                visible.push((display.key, entity_partial));
+            }
+        }
+    }
+
+    /// The render state a frame draws for display `key`; evaluating it advances `lastProgress` even before the first render state exists (`DisplayRenderer.extractRenderState`).
+    fn display_frame_state(&mut self, key: EntityKey, partial: f32) -> Option<TextDisplayData> {
+        let tick_count = self.client.replicas.live_pose(key)?.tick_count;
+        let render = self.client.display_render.0.get_mut(key)?;
+        let progress = render.calculate_interpolation_progress(tick_count, partial);
+        render
+            .render_state_ready
+            .then(|| render.eval_render_state(progress))
+    }
+
+    /// `DisplayRenderer.BlockDisplayRenderer` and `ItemDisplayRenderer`: the block model or the item under the display's transformation, lit like any entity and never tinted by a hurt overlay.
     pub fn block_item_display_geometry(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         camera: glam::DVec3,
         partial: f64,
         out: &mut Vec<Vertex>,
     ) {
         let angles = self.display_camera_angles();
-        let scale = self.view_scale();
-        let now = std::time::Instant::now();
         let mut slots = std::mem::take(&mut self.client.block_display_parts_scratch);
         let mut translucent = std::mem::take(&mut self.client.translucent_display_collector);
         let mut visible = std::mem::take(&mut self.client.display_visible_scratch);
         translucent.clear();
         for shows in [Shows::Block, Shows::Item] {
-            let kind = if shows == Shows::Block {
-                "minecraft:block_display"
-            } else {
-                "minecraft:item_display"
-            };
-            self.mark_entity(out.len(), kind);
-            // Evaluate visibility and per-entity partial while `self.text_displays` is intact
-            // so indirect-passenger vehicle chains across displays resolve accurately.
-            visible.clear();
-            for (&id, display) in self
-                .client
-                .text_displays
-                .0
-                .iter()
-                .filter(|(_, d)| d.shows == shows)
-            {
-                let entity_partial = self.display_partial(id, partial);
-                if self.display_visible(id, display, camera, entity_partial as f32, scale, now) {
-                    visible.push((id, entity_partial));
-                }
-            }
-            for &(id, entity_partial) in &visible {
+            self.mark_entity(out.len(), shows.kind());
+            // Visibility and partial ticks are read before any frame state moves, so vehicle chains resolve on this tick's poses.
+            self.visible_displays(lp, shows, camera, partial, &mut visible);
+            for &(key, entity_partial) in &visible {
                 let partial_f32 = entity_partial as f32;
-                let (d, position, rotation, on_fire, shown_block, shown_item, shown_item_display) = {
-                    let Some(display) = self.client.text_displays.0.get_mut(&id) else {
-                        continue;
-                    };
-                    // DisplayRenderer.extractRenderState evaluates progress even before renderState != null.
-                    let progress = display.calculate_interpolation_progress(partial_f32);
-                    if !display.render_state_ready {
-                        continue;
-                    }
-                    (
-                        display.eval_render_state(progress),
-                        lerp_dvec3(display.previous, display.position, entity_partial),
-                        display.rotation_at(partial_f32),
-                        display.shared_flags & 0x01 != 0,
-                        display.shown_block,
-                        display.shown_item.clone(),
-                        display.shown_item_display,
-                    )
+                let Some(d) = self.display_frame_state(key, partial_f32) else {
+                    continue;
                 };
+                let Some(display) = self.display_view(key) else {
+                    continue;
+                };
+                let id = display.wire;
+                let position = display.render_position(entity_partial);
+                let rotation = display.rotation_at(partial_f32);
+                let on_fire = display.is_on_fire();
+                let shown_block = display.render.shown_block;
+                let shown_item = display.render.shown_item.clone();
+                let shown_item_display = display.render.shown_item_display;
+                let outline = self.display_outline(lp, display);
                 let pose = d.pose((position - camera).as_vec3().to_array(), rotation, angles);
                 if !pose.m.into_iter().all(f32::is_finite) {
                     continue;
                 }
-                let light = Self::display_light(&self.common.world, &d, position, on_fire);
-                let outline = self
-                    .client
-                    .text_displays
-                    .0
-                    .get(&id)
-                    .and_then(|display| self.display_outline(id, display));
+                let light = Self::display_light(&lp.common.lv.world, &d, position, on_fire);
                 if let Some(state) = shown_block {
                     let effective_light = self.block_display_light(state, light);
                     translucent.scratch.clear();
@@ -1350,6 +1453,7 @@ impl ClientGame<'_> {
                         .is_some_and(has_special_model)
                     {
                         self.special_block_model(
+                            lp,
                             state,
                             pose.to_glam(),
                             super::minecarts_client::special_light(effective_light),
@@ -1384,11 +1488,17 @@ impl ClientGame<'_> {
                         _ => DisplayContext::None,
                     };
                     // updateForNonLiving: seeded by the entity id; rotateY(PI) in JOML order.
-                    let state = self.resolve_item(stack, context, None, id);
+                    let state = self.resolve_item(lp, stack, context, None, id);
                     let mut item_pose = pose;
                     item_pose.rotate_y(std::f32::consts::PI);
                     translucent.scratch.clear();
-                    self.submit_item_world_joml(&state, item_pose, light, &mut translucent.scratch);
+                    self.submit_item_world_joml(
+                        lp,
+                        &state,
+                        item_pose,
+                        light,
+                        &mut translucent.scratch,
+                    );
                     if let Some(rgb) = outline {
                         match state.outline_layers() {
                             None if !translucent.scratch.is_empty() => {
@@ -1398,6 +1508,7 @@ impl ClientGame<'_> {
                             Some(outlined) => {
                                 let mut silhouette = Vec::new();
                                 self.submit_item_world_joml(
+                                    lp,
                                     &outlined,
                                     item_pose,
                                     light,
@@ -1430,58 +1541,43 @@ impl ClientGame<'_> {
         self.client.block_display_parts_scratch = slots;
         self.client.translucent_display_collector = translucent;
     }
+
     pub fn text_display_geometry(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         camera: glam::DVec3,
         partial: f64,
         normal: &mut Vec<Vertex>,
         see_through: &mut SeeThroughCollector,
     ) {
         self.client.text_display_vertices = 0;
-        self.mark_translucent_entity(normal.len(), "minecraft:text_display");
+        self.mark_translucent_entity(normal.len(), Shows::Text.kind());
         let angles = self.display_camera_angles();
-        let scale = self.view_scale();
         let background = self.client.settings.text_background(0.25);
-        let now = std::time::Instant::now();
         let mut inline_profiles = std::mem::take(&mut self.client.display_inline_profiles_scratch);
         inline_profiles.clear();
         let mut visible = std::mem::take(&mut self.client.display_visible_scratch);
-        visible.clear();
-        for (&id, display) in self
-            .client
-            .text_displays
-            .0
-            .iter()
-            .filter(|(_, d)| d.shows == Shows::Text)
-        {
-            let entity_partial = self.display_partial(id, partial);
-            if self.display_visible(id, display, camera, entity_partial as f32, scale, now) {
-                visible.push((id, entity_partial));
-            }
-        }
-        for &(id, entity_partial) in &visible {
+        self.visible_displays(lp, Shows::Text, camera, partial, &mut visible);
+        for &(key, entity_partial) in &visible {
             let partial_f32 = entity_partial as f32;
-            let (d, position, rotation, on_fire, lines) = {
-                let Some(display) = self.client.text_displays.0.get_mut(&id) else {
-                    continue;
-                };
-                // DisplayRenderer.extractRenderState evaluates progress even before renderState != null.
-                let progress = display.calculate_interpolation_progress(partial_f32);
-                if !display.render_state_ready {
-                    continue;
-                }
-                let d = display.eval_render_state(progress);
-                if d.text.is_empty() {
-                    continue;
-                }
-                (
-                    d,
-                    lerp_dvec3(display.previous, display.position, entity_partial),
-                    display.rotation_at(partial_f32),
-                    display.shared_flags & 0x01 != 0,
-                    display.lines.take(),
-                )
+            let Some(d) = self.display_frame_state(key, partial_f32) else {
+                continue;
             };
+            if d.text.is_empty() {
+                continue;
+            }
+            let Some(display) = self.display_view(key) else {
+                continue;
+            };
+            let position = display.render_position(entity_partial);
+            let rotation = display.rotation_at(partial_f32);
+            let on_fire = display.is_on_fire();
+            let lines = self
+                .client
+                .display_render
+                .0
+                .get_mut(key)
+                .and_then(|render| render.lines.take());
             let mut cached = match lines {
                 Some(mut cached) => {
                     cached.update(&self.client.gui.atlas, &d, background);
@@ -1496,9 +1592,8 @@ impl ClientGame<'_> {
             let valid = pose.m.into_iter().all(f32::is_finite) && !cached.batch.vertices.is_empty();
             if valid {
                 let batch = &cached.batch;
-                let light = Self::display_light(&self.common.world, &d, position, on_fire);
-                // Font.DisplayMode: SEE_THROUGH sorts per submit; POLYGON_OFFSET splits opaque text
-                // (`canRenderAsSolid`) from backgrounds and translucent text.
+                let light = Self::display_light(&lp.common.lv.world, &d, position, on_fire);
+                // Font.DisplayMode: SEE_THROUGH sorts per submit; POLYGON_OFFSET splits opaque text (`canRenderAsSolid`) from backgrounds and translucent text.
                 let through = d.flags & 2 != 0;
                 let solid_text = d.opacity == -1;
                 let st_start = see_through.start();
@@ -1516,7 +1611,7 @@ impl ClientGame<'_> {
                     } else {
                         TEXT_POLYGON_OFFSET_OVERLAY
                     };
-                    for i in text_display::CORNERS {
+                    for i in display_render::CORNERS {
                         let v = quad[i];
                         let pos = pose.transform_position([v.pos[0], v.pos[1], v.depth]);
                         out.push(Vertex {
@@ -1537,8 +1632,8 @@ impl ClientGame<'_> {
                 }
                 self.client.text_display_vertices += batch.vertices.len() / 6 * 4;
             }
-            if let Some(display) = self.client.text_displays.0.get_mut(&id) {
-                display.lines = Some(cached);
+            if let Some(render) = self.client.display_render.0.get_mut(key) {
+                render.lines = Some(cached);
             }
         }
         self.client.display_visible_scratch = visible;
@@ -1548,10 +1643,133 @@ impl ClientGame<'_> {
         inline_profiles.clear();
         self.client.display_inline_profiles_scratch = inline_profiles;
     }
+
+    /// `Display.addAdditionalSaveData` of the synced values, not the display's interpolated render state.
+    pub(in crate::game) fn write_display_nbt(
+        &self,
+        tag: &mut Tag,
+        key: EntityKey,
+        registry: &BlockRegistry,
+        items: &Items,
+    ) -> Option<()> {
+        let shows = self.client.display_render.0.get(key)?.shows;
+        let body = self
+            .client
+            .replica_store
+            .body(key)
+            .and_then(FamilyBody::display_body)?;
+        let Tag::Compound(fields) = tag else {
+            return Some(());
+        };
+        let d = body.display();
+        let real = |v: f32| Tag::Float(if v == 0.0 { 0 } else { v.to_bits() });
+        let floats = |parts: &[f32]| Tag::List(parts.iter().copied().map(real).collect());
+        let transform = Tag::compound([
+            ("translation", floats(&d.data_translation_id)),
+            ("left_rotation", floats(&d.data_left_rotation_id)),
+            ("scale", floats(&d.data_scale_id)),
+            ("right_rotation", floats(&d.data_right_rotation_id)),
+        ]);
+        let billboard = mod_api::Billboard::ALL
+            .get(usize::from(d.data_billboard_render_constraints_id as u8))
+            .copied()
+            .unwrap_or(mod_api::Billboard::Fixed);
+        for (key, value) in [
+            ("transformation", transform),
+            ("billboard", Tag::String(billboard.name().into())),
+            (
+                "interpolation_duration",
+                Tag::Int(d.data_transformation_interpolation_duration_id),
+            ),
+            (
+                "teleport_duration",
+                Tag::Int(d.data_pos_rot_interpolation_duration_id),
+            ),
+            ("view_range", real(d.data_view_range_id)),
+            ("shadow_radius", real(d.data_shadow_radius_id)),
+            ("shadow_strength", real(d.data_shadow_strength_id)),
+            ("width", real(d.data_width_id)),
+            ("height", real(d.data_height_id)),
+            (
+                "glow_color_override",
+                Tag::Int(d.data_glow_color_override_id),
+            ),
+        ] {
+            fields.insert(key.into(), value);
+        }
+        fields.remove(&"start_interpolation".into());
+        let light = d.data_brightness_override_id;
+        if light == -1 {
+            fields.remove(&"brightness".into());
+        } else {
+            fields.insert(
+                "brightness".into(),
+                Tag::compound([
+                    ("block", Tag::Int((light >> 4) & 15)),
+                    ("sky", Tag::Int((light >> 20) & 15)),
+                ]),
+            );
+        }
+        let (block, item, item_display) = self.display_sub_state(body);
+        match shows {
+            Shows::Block => {
+                fields.insert(
+                    "block_state".into(),
+                    sunrise_sim::entity_nbt::state_to_nbt(
+                        registry,
+                        block.unwrap_or(BlockStateId(0)),
+                    ),
+                );
+            }
+            Shows::Item => {
+                let context = mod_api::ItemDisplayContext::ALL
+                    .get(usize::from(item_display))
+                    .copied()
+                    .unwrap_or(mod_api::ItemDisplayContext::None);
+                fields.insert("item_display".into(), Tag::String(context.name().into()));
+                match &item {
+                    Some(stack) => {
+                        fields.insert(
+                            "item".into(),
+                            sunrise_items::item_nbt::item_to_nbt(stack, items),
+                        );
+                    }
+                    None => {
+                        fields.remove(&"item".into());
+                    }
+                }
+            }
+            Shows::Text => {
+                let Some(text) = body.text() else {
+                    return Some(());
+                };
+                let flags = text.data_style_flags_id;
+                let alignment = if flags & 8 != 0 {
+                    mod_api::TextAlignment::Left
+                } else if flags & 16 != 0 {
+                    mod_api::TextAlignment::Right
+                } else {
+                    mod_api::TextAlignment::Center
+                };
+                for (key, value) in [
+                    ("text", clone_tag(&text.data_text_id.0)),
+                    ("line_width", Tag::Int(text.data_line_width_id)),
+                    ("background", Tag::Int(text.data_background_color_id)),
+                    ("text_opacity", Tag::Byte(text.data_text_opacity_id)),
+                    ("shadow", Tag::Byte(i8::from(flags & 1 != 0))),
+                    ("see_through", Tag::Byte(i8::from(flags & 2 != 0))),
+                    ("default_background", Tag::Byte(i8::from(flags & 4 != 0))),
+                    ("alignment", Tag::String(alignment.name().into())),
+                ] {
+                    fields.insert(key.into(), value);
+                }
+            }
+        }
+        Some(())
+    }
 }
 
-/// Whether vanilla's built-in block models give this block a special model,
-/// drawn by its block-entity renderer.
+/// Whether vanilla's built-in block models give this block a special model, drawn by its block-entity renderer.
 pub(in crate::game::client_side) fn has_special_model(block: &str) -> bool {
     matches!(
         block,
@@ -1575,16 +1793,44 @@ pub(in crate::game::client_side) fn has_special_model(block: &str) -> bool {
 
 use sunrise_gameplay_common::game::native_ticks::NativeTicksGameExt1 as _;
 
-use sunrise_gameplay_common::game::passengers_common::PassengersCommonGameExt1 as _;
-
 #[cfg(feature = "client")]
 #[cfg(test)]
 pub(in crate::game) mod tests {
     use super::*;
+
+    fn pose(position: [f64; 3], yaw: f32, teleport_duration: i32) -> DisplayPose {
+        let at = glam::DVec3::from(position);
+        DisplayPose {
+            position: at,
+            previous: at,
+            rotation: [yaw, 0.0],
+            old_rotation: [yaw, 0.0],
+            linear: LinearInterpolation::new(0),
+            teleport_duration,
+        }
+    }
+
+    fn latch(render: &mut DisplayRender, start: bool, duration: bool, state: bool) {
+        render.latch(DisplayLatches {
+            update_start_tick: start,
+            update_interpolation_duration: duration,
+            update_render_state: state,
+        });
+    }
+
+    fn synced(data: &TextDisplayData) -> DisplaySynced {
+        DisplaySynced {
+            data: data.clone(),
+            block: None,
+            item: None,
+            item_display: 0,
+        }
+    }
+
     #[test]
     fn culled_display_keeps_quads_across_frame_rollover() {
         let atlas = sunrise_client::hud::HudAtlas::boot();
-        let mut display = RemoteTextDisplay::new(Shows::Text, [0.0, 0.0, 5.0], 0.0);
+        let mut display = DisplayRender::new(Shows::Text);
         let d = TextDisplayData {
             text: std::sync::Arc::new(sunrise_game_data::text::Text::literal("Culled")),
             ..Default::default()
@@ -1615,7 +1861,7 @@ pub(in crate::game) mod tests {
         };
         let cache = CachedQuads::new(&atlas, &d, 0);
         let mut fresh = sunrise_client::hud::HudBatch::scratch([1, 1]);
-        text_display::draw(&mut fresh, &atlas, &d, &cache.lines, 0);
+        display_render::draw(&mut fresh, &atlas, &d, &cache.lines, 0);
         let vertices = |b: &sunrise_client::hud::HudBatch| {
             b.vertices
                 .iter()
@@ -1647,8 +1893,7 @@ pub(in crate::game) mod tests {
         d.text = std::sync::Arc::new(sunrise_game_data::text::Text::legacy("§kSecret"));
         let cache = CachedQuads::new(&atlas, &d, 0);
         assert!(!cache.matches(&d, 0, atlas.font.epoch(), atlas.revision));
-        // A plugin hologram sends `§k` inside a literal JSON string: the font
-        // resolves it, so its glyphs still change every frame.
+        // A plugin hologram sends `§k` inside a literal JSON string: the font resolves it, so its glyphs still change every frame.
         d.text = std::sync::Arc::new(sunrise_game_data::text::Text::literal("§kSecret"));
         let cache = CachedQuads::new(&atlas, &d, 0);
         assert!(!cache.matches(&d, 0, atlas.font.epoch(), atlas.revision));
@@ -1662,8 +1907,7 @@ pub(in crate::game) mod tests {
             ..Default::default()
         };
         let cache = CachedQuads::new(&atlas, &d, 0);
-        // A 90-degree camera looking down -Z has side planes x +/- z,
-        // y +/- z, and the near plane z = -0.05.
+        // A 90-degree camera looking down -Z has side planes x +/- z, y +/- z, and the near plane z = -0.05.
         let visible = |matrix| {
             let (lo, hi) = cache.transformed_bounds(matrix);
             hi.x >= lo.z && lo.x <= -lo.z && hi.y >= lo.z && lo.y <= -lo.z && lo.z <= -0.05
@@ -1680,32 +1924,40 @@ pub(in crate::game) mod tests {
 
     #[test]
     fn metadata_and_position_interpolation_keep_their_separate_clocks() {
-        let mut d = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
-        d.metadata(&[(11, 0, Value::Floats(vec![0.0, 0.0, 0.0]))]);
-        d.tick();
-        d.metadata(&[
-            (8, 1, Value::Int(0)),
-            (9, 1, Value::Int(4)),
-            (10, 1, Value::Int(2)),
-            (11, 0, Value::Floats(vec![4.0, 0.0, 0.0])),
-        ]);
-        d.tick();
-        assert_eq!(d.shown.blend(&d.from, d.progress(0.5)).translation[0], 0.5);
+        let mut d = pose([0.0; 3], 0.0, 0);
+        let mut render = DisplayRender::new(Shows::Text);
+        let mut data = TextDisplayData {
+            translation: [0.0; 3],
+            ..Default::default()
+        };
+        latch(&mut render, false, false, true);
+        render.tick(1, synced(&data));
+        data.interpolation_delay = 0;
+        data.interpolation_duration = 4;
+        data.translation = [4.0, 0.0, 0.0];
+        d.teleport_duration = 2;
+        latch(&mut render, true, true, true);
+        render.tick(2, synced(&data));
+        let at = |render: &DisplayRender, age, partial| {
+            render
+                .shown
+                .blend(&render.from, render.progress(age, partial))
+                .translation[0]
+        };
+        assert_eq!(at(&render, 2, 0.5), 0.5);
         d.move_to([2.0, 0.0, 0.0], Some((90.0, 0.0)));
         d.tick();
         assert_eq!(d.position.x, 1.0);
         assert_eq!(d.rotation[0], 45.0);
         d.tick();
         assert_eq!(d.position.x, 2.0);
-        assert_eq!(d.shown.blend(&d.from, d.progress(0.0)).translation[0], 2.0);
+        assert_eq!(at(&render, 4, 0.0), 2.0);
     }
 
-    /// A display riding a vehicle sits where `positionRider` (`ride`) places it after `tick()`,
-    /// moving from the last tick's seat while preserving active rotation interpolation.
+    /// A display riding a vehicle sits where `positionRider` (`ride`) places it after `tick()`, moving from the last tick's seat while preserving active rotation interpolation.
     #[test]
     fn a_ridden_display_moves_from_seat_to_seat() {
-        let mut d = RemoteTextDisplay::new(Shows::Text, [0.0, 64.0, 0.0], 0.0);
-        d.metadata(&[(10, 1, Value::Int(3))]);
+        let mut d = pose([0.0, 64.0, 0.0], 0.0, 3);
         d.move_to([9.0, 64.0, 9.0], Some((90.0, 0.0)));
         let seat = glam::DVec3::new(0.0, 65.8, 0.0);
         d.ride(seat);
@@ -1728,8 +1980,7 @@ pub(in crate::game) mod tests {
         use sunrise_protocol::packets::play::relative as rel;
 
         // PositionSync from x=0 to x=65 (> 64 blocks) snaps even with a 10-tick duration.
-        let mut d = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
-        d.metadata(&[(10, 1, Value::Int(10))]);
+        let mut d = pose([0.0; 3], 0.0, 10);
         assert!(!d.apply_position_sync([65.0, 0.0, 0.0], Some((20.0, 10.0)), true));
         assert_eq!(d.position.x, 65.0);
         assert_eq!(d.previous.x, 65.0);
@@ -1740,8 +1991,7 @@ pub(in crate::game) mod tests {
         assert_eq!(d.position.x, 66.0);
 
         // Teleport with relative +15° yaw against an active 30° target queues 45°.
-        let mut dt = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
-        dt.metadata(&[(10, 1, Value::Int(10))]);
+        let mut dt = pose([0.0; 3], 0.0, 10);
         dt.move_to([10.0, 0.0, 0.0], Some((30.0, 0.0)));
         let flags = rel::X | rel::Y | rel::Z | rel::Y_ROT;
         assert!(
@@ -1754,7 +2004,7 @@ pub(in crate::game) mod tests {
         assert_eq!(dt.rotation[0], 45.0);
 
         // Teleport > 4096 dist² resolves old pose independently on non-interpolated path.
-        let mut df = RemoteTextDisplay::new(Shows::Text, [1.0, 2.0, 3.0], 10.0);
+        let mut df = pose([1.0, 2.0, 3.0], 10.0, 0);
         df.snap_to(glam::DVec3::new(1.0, 2.0, 3.0), 10.0, 5.0);
         df.previous = glam::DVec3::new(-4.0, -5.0, -6.0);
         df.old_rotation = [20.0, -10.0];
@@ -1770,8 +2020,7 @@ pub(in crate::game) mod tests {
 
     #[test]
     fn rotation_arithmetic_snap_nonfinite_and_partial_endpoints() {
-        let mut d = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
-        d.metadata(&[(10, 1, Value::Int(3))]);
+        let mut d = pose([0.0; 3], 0.0, 3);
         d.move_to([0.0; 3], Some((0.0, 7.0)));
         d.tick();
         // Double-precision linear interpolation step: (0.0 + (7.0 - 0.0) / 3.0) as f32.
@@ -1783,57 +2032,65 @@ pub(in crate::game) mod tests {
         d.snap_to(glam::DVec3::ZERO, 400.0, 400.0);
         assert_eq!(d.rotation[0], 400.0);
         assert_eq!(d.rotation[1], 40.0);
-        d.set_y_rot_raw(f32::NAN);
-        d.set_x_rot_raw(f32::INFINITY);
+        d.set_y_rot(f32::NAN);
+        d.set_x_rot(f32::INFINITY);
         assert_eq!(d.rotation, [400.0, 40.0]);
 
         d.snap_to(glam::DVec3::ZERO, 0.0, 0.0);
         d.old_rotation = [350.0, 0.0];
-        assert_eq!(d.rotation_at(1.0)[0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(
+            rotation_at(d.old_rotation, d.rotation, 1.0)[0].to_bits(),
+            0.0_f32.to_bits()
+        );
     }
 
     #[test]
     fn partial_moves_negative_duration_repeat_age_wrap_and_nan_range() {
         // Duration=0 rotation-only packet completes active X target.
-        let mut d = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
-        d.metadata(&[(10, 1, Value::Int(4))]);
+        let mut d = pose([0.0; 3], 0.0, 4);
         d.move_to([10.0, 0.0, 0.0], Some((0.0, 0.0)));
         d.tick();
-        d.metadata(&[(10, 1, Value::Int(0))]);
+        d.teleport_duration = 0;
         d.move_to_opt(None, Some((45.0, 0.0)));
         assert_eq!(d.position.x, 10.0);
         assert_eq!(d.rotation[0], 45.0);
 
         // Repeating identical target after setting negative duration preserves active ease.
-        let mut dn = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
-        dn.metadata(&[(10, 1, Value::Int(4))]);
+        let mut dn = pose([0.0; 3], 0.0, 4);
         dn.move_to([4.0, 0.0, 0.0], Some((0.0, 0.0)));
         dn.tick();
-        dn.metadata(&[(10, 1, Value::Int(-2))]);
+        dn.teleport_duration = -2;
         dn.move_to([4.0, 0.0, 0.0], Some((0.0, 0.0)));
         dn.tick();
         assert_eq!(dn.position.x, 2.0);
 
+        // A new target under a negative duration stops the ease where it is.
+        dn.move_to([8.0, 0.0, 0.0], Some((0.0, 0.0)));
+        assert!(!dn.is_interpolating());
+        dn.tick();
+        assert_eq!(dn.position.x, 2.0);
+
         // Age + start_delta wraps in i32 before widening to i64 (age becomes 2 on tick 2).
-        let mut dw = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
-        dw.metadata(&[(
-            23,
-            0,
-            Value::Text(sunrise_core::nbt::Tag::String("W".into())),
-        )]);
-        dw.tick(); // age = 1
-        dw.metadata(&[
-            (8, 1, Value::Int(i32::MAX)),
-            (9, 1, Value::Int(4)),
-            (11, 0, Value::Floats(vec![4.0, 0.0, 0.0])),
-        ]);
-        dw.tick(); // age = 2 -> 2i32.wrapping_add(i32::MAX) == i32::MIN + 1
+        let mut dw = DisplayRender::new(Shows::Text);
+        let mut data = TextDisplayData::default();
+        latch(&mut dw, false, false, true);
+        dw.tick(1, synced(&data));
+        data.interpolation_delay = i32::MAX;
+        data.interpolation_duration = 4;
+        data.translation = [4.0, 0.0, 0.0];
+        latch(&mut dw, true, true, true);
+        // 2i32.wrapping_add(i32::MAX) == i32::MIN + 1
+        dw.tick(2, synced(&data));
         assert_eq!(dw.start, i64::from(i32::MIN + 1));
-        assert_eq!(dw.progress(0.0), 1.0);
+        assert_eq!(dw.progress(2, 0.0), 1.0);
 
         // NaN view_range is rejected by strict range check.
-        dw.metadata(&[(17, 2, Value::Float(f32::NAN))]);
-        assert!(!dw.in_range(glam::DVec3::ZERO, 1.0));
+        assert!(!in_view_range(
+            glam::DVec3::ZERO,
+            glam::DVec3::ZERO,
+            f32::NAN,
+            1.0
+        ));
     }
 
     #[test]

@@ -9,20 +9,22 @@ impl ServerGame<'_> {
     /// alone to pick up in their level, even when the hook is running in another one.
     pub(in crate::game) fn player_give_stack(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         stack: ItemStack,
     ) -> Result<Option<ItemStack>, PlayerDataRefusal> {
-        self.player_write_gate(player)?;
+        self.player_write_gate(lp, player)?;
         let owner = Some(playerdata::uuid_ints(player.uuid()));
         let mut rest = None;
-        let ran = self.native_as_player_handle(player, |game| {
-            rest = game.give_acting_stack(stack, owner);
+        let ran = self.native_as_player_handle(lp, player, |game, lp| {
+            rest = game.give_acting_stack(lp, stack, owner);
             // containerMenu.broadcastChanges: InventoryChangeTrigger.
-            if game.player.is_some() {
+            if lp.common.pl.player.is_some()
+                && let Some((record, _)) = game.acting_record(lp)
+            {
                 game.after_commit(
-                    sunrise_gameplay_common::game::transactions::After::InventoryTrigger(
-                        player.uuid(),
-                    ),
+                    lp,
+                    sunrise_gameplay_common::game::transactions::After::InventoryTrigger(record),
                 );
             }
         });

@@ -38,7 +38,7 @@ fn recursive_at_limit<T: Wire>(leaf: T, wraps: usize, reader_depth: u16, wrap: i
 #[test]
 fn datapack_schemas_and_values_stop_at_the_generic_depth() {
     use crate::world::datapack_registry::{
-        DatapackField, DatapackFieldKind, DatapackValue, DatapackVariant,
+        DatapackField, DatapackFieldKind, DatapackValue, DatapackVariant, DatapackVariants,
     };
     std::thread::Builder::new()
         .stack_size(DECODE_STACK)
@@ -86,7 +86,10 @@ fn datapack_schemas_and_values_stop_at_the_generic_depth() {
                         "a",
                         DatapackFieldKind::Dispatch {
                             key: "type".into(),
-                            variants: vec![DatapackVariant::new("example:a", vec![field])],
+                            variants: DatapackVariants::Declared(vec![DatapackVariant::new(
+                                "example:a",
+                                vec![field],
+                            )]),
                         },
                     )
                 },

@@ -1,11 +1,8 @@
 //! The chunks an older version saved, as `Blender.of` reads them: which saved
 //! chunks are old (`IOWorker.isOldChunkAround`), their `blending_data`, border
 //! columns (`BlendingData.calculateData`) and the biomes they keep.
-use crate::{biome::Biomes, chunk::Chunk, save::SaveDir};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
-};
+use crate::{biome::Biomes, chunk::Chunk, fast_hash::FxHashMap, save::SaveDir};
+use std::sync::{Arc, Mutex, OnceLock};
 use sunrise_core::position::ChunkPos;
 use {
     sunrise_core::nbt::Tag,
@@ -27,13 +24,13 @@ pub struct SavedOldWorld {
     biomes: Arc<Biomes>,
     data: Arc<GeneratorData>,
     /// The old chunks of each region file (`SaveDir::old_chunk_bits`).
-    regions: Mutex<HashMap<(i32, i32), Arc<OnceLock<[u64; 16]>>>>,
+    regions: Mutex<FxHashMap<(i32, i32), Arc<OnceLock<[u64; 16]>>>>, // LOOKUP
     /// Chunks asked about one at a time in regions not scanned ([`OldWorld::is_old_chunk`]):
     /// per region, the chunks read and the old ones among them.
-    single: Mutex<HashMap<(i32, i32), ([u64; 16], [u64; 16])>>,
+    single: Mutex<FxHashMap<(i32, i32), ([u64; 16], [u64; 16])>>, // LOOKUP
     /// Each old chunk's blending data, its border columns calculated.
-    blending: Mutex<HashMap<(i32, i32), Option<Arc<BlendingData>>>>,
-    kept_biomes: Mutex<HashMap<(i32, i32), Option<Arc<BiomeChunk<BiomeId>>>>>,
+    blending: Mutex<FxHashMap<(i32, i32), Option<Arc<BlendingData>>>>, // LOOKUP
+    kept_biomes: Mutex<FxHashMap<(i32, i32), Option<Arc<BiomeChunk<BiomeId>>>>>, // LOOKUP
 }
 impl SavedOldWorld {
     pub fn new(

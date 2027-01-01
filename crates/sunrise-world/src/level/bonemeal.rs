@@ -291,6 +291,15 @@ impl Behaviours {
         let state = sim.state(pos);
         BonemealCheck(sim.bonemeal_target(pos, state, client))
     }
+    /// `performBonemeal` of the block at `pos` (a mod's, else the block's own) with no validity check, roll or event 1505; true when one ran.
+    pub fn perform_bonemeal<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) -> bool {
+        self.sim(level, ticks).perform_bonemeal_directly(pos)
+    }
     /// `BoneMealItem.growCrop` (dispensers call this directly); `check` is
     /// the target's validity when the event already asked for it.
     pub fn grow_crop<L: LevelAccess + ?Sized>(
@@ -365,6 +374,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             // `growCrop` returns false and keeps the meal.
             None => return false,
         }
+        true
+    }
+
+    /// [`Behaviours::perform_bonemeal`].
+    fn perform_bonemeal_directly(&mut self, pos: BlockPos) -> bool {
+        let state = self.state(pos);
+        if let Some(ran) = self.level.perform_bonemeal(self.ticks, pos, state) {
+            return ran;
+        }
+        let Some(kind) = self.b.bonemeal_kind(state) else {
+            return false;
+        };
+        self.perform_bonemeal(kind, pos, state);
         true
     }
 

@@ -43,10 +43,22 @@ const STAND: (&str, &str) = (
     r#"{id:"minecraft:armor_stand",Pos:[0.5d,64.0d,0.5d],ShowArms:1b,equipment:{mainhand:{id:"minecraft:iron_sword",count:1,components:{"minecraft:damage":4}},head:{id:"minecraft:iron_helmet",count:1},body:{id:"minecraft:diamond_horse_armor",count:1,components:{"minecraft:damage":6,"minecraft:custom_name":"Plate"}},saddle:{id:"minecraft:saddle",count:1}}}"#,
 );
 
+fn entity(uuid: [i32; 4], position: Vec3) -> EntityBase {
+    EntityBase::new(
+        mod_api::EntityId::new(1).unwrap(),
+        mod_api::__private::entity_types::PIG,
+        uuid,
+        position,
+        crate::store::base::DEFAULT_MAX_AIR,
+    )
+}
+
 /// Loads `tag` as an armor stand and saves it back over itself.
 fn stand_round_trip(tag: &Tag) -> Tag {
-    let a = armor_stand_from_nbt(tag, 1).unwrap();
-    armor_stand_to_nbt(&a, UUID, Some(tag), &Default::default())
+    let (a, at, motion, [yaw, pitch], fall_distance) = armor_stand_from_nbt(tag).unwrap();
+    let mut base = entity(UUID, at);
+    (base.velocity, base.yaw, base.pitch, base.fall_distance) = (motion, yaw, pitch, fall_distance);
+    armor_stand_to_nbt(&a, &base, Some(tag), &Default::default())
 }
 
 fn types(id: &str, species: Species) -> HashMap<String, Arc<MobType>> {
@@ -59,8 +71,17 @@ fn types(id: &str, species: Species) -> HashMap<String, Arc<MobType>> {
 
 /// Loads `tag` as a mob and saves it back over itself, as a chunk save does.
 fn round_trip(tag: &Tag, id: &str, species: Species) -> Tag {
-    let m = mob_from_nbt(tag, &types(id, species), 1, None).unwrap();
-    mob_to_nbt(&m, UUID, Some(tag), None, |_| None, &Default::default())
+    let (mut base, m, synced) = mob_from_nbt(tag, &types(id, species), 1, None).unwrap();
+    base.uuid = UUID;
+    mob_to_nbt(
+        &m,
+        &base,
+        synced.read(),
+        Some(tag),
+        None,
+        |_| None,
+        &Default::default(),
+    )
 }
 
 fn bytes(tag: &Tag) -> Vec<u8> {
@@ -96,7 +117,7 @@ fn a_saved_armor_stand_keeps_its_body_and_saddle() {
     let fixture = read_named(&file, Limits::default()).unwrap().0.tag;
     let equipment = fixture.get("equipment").unwrap();
     assert!(equipment.get("body").is_some() && equipment.get("saddle").is_some());
-    let stand = armor_stand_from_nbt(&fixture, 1).unwrap();
+    let (stand, ..) = armor_stand_from_nbt(&fixture).unwrap();
     assert!(stand.equipment[sunrise_items::equipment::BODY].is_some());
     assert!(stand.equipment[sunrise_items::equipment::SADDLE].is_some());
     assert_eq!(stand_round_trip(&fixture), fixture);

@@ -32,9 +32,10 @@ pub(in crate::game::client_side) fn components(s: &ItemStack) -> String {
 impl crate::game::ClientGame<'_> {
     pub(in crate::game) fn registered_recipe_book_category(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         kind: &str,
     ) -> Option<mod_api::item::recipe_book::RecipeBookCategory> {
-        self.ensure_mod_book_displays();
+        self.ensure_mod_book_displays(lp);
         self.common
             .recipe_tables
             .books
@@ -46,8 +47,13 @@ impl crate::game::ClientGame<'_> {
             .cloned()
     }
     /// `place_recipe`: refused as `recipes.place` refuses it.
-    pub(in crate::game) fn recipe_place(&mut self, book_id: i32, all: bool) -> Result<(), String> {
-        if !self.mod_recipe_screen() {
+    pub(in crate::game) fn recipe_place(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        book_id: i32,
+        all: bool,
+    ) -> Result<(), String> {
+        if !self.mod_recipe_screen(lp) {
             return Err("no screen that takes recipes is open".into());
         }
         if !self.known_displays().contains(&book_id) {
@@ -55,7 +61,7 @@ impl crate::game::ClientGame<'_> {
                 "recipe {book_id} is not in the player's recipe book"
             ));
         }
-        self.mod_place_recipe(book_id, all);
+        self.mod_place_recipe(lp, book_id, all);
         Ok(())
     }
     /// `give_creative`: `Inventory.add` of `stack` for a creative player, components kept and up
@@ -64,15 +70,16 @@ impl crate::game::ClientGame<'_> {
     /// a server menu is open. What did not fit comes back and is not dropped.
     pub fn creative_give_stack(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         stack: &mod_api::ItemStack,
     ) -> Result<Option<mod_api::ItemStack>, CreativeGiveError> {
         if self.common.is_logical_server()
-            || self.common.player.is_none()
+            || lp.common.pl.player.is_none()
             || self.common.res.rest.get().is_none()
         {
             return Err(CreativeGiveError::Unavailable);
         }
-        if !self.common.creative {
+        if !lp.common.pl.creative {
             return Err(CreativeGiveError::NotCreative);
         }
         let mut stack = stack.try_into_engine(self.items())?;
@@ -87,16 +94,16 @@ impl crate::game::ClientGame<'_> {
             return Err(CreativeGiveError::FeatureDisabled);
         }
         let max = self.stack_max_size(&stack);
-        let inventory = self.common.inventory[..36].to_vec();
-        let offhand = self.common.offhand.clone();
-        self.insert_stack_up_to(&mut stack, max);
+        let inventory = lp.common.pl.inventory[..36].to_vec();
+        let offhand = lp.common.pl.offhand.clone();
+        self.insert_stack_up_to(lp, &mut stack, max);
         for i in 0..36 {
-            if self.common.inventory[i] != inventory[i] {
-                self.remote_creative_slot_add(i);
+            if lp.common.pl.inventory[i] != inventory[i] {
+                self.remote_creative_slot_add(lp, i);
             }
         }
-        if self.common.offhand != offhand {
-            self.remote_creative_slot_add(36);
+        if lp.common.pl.offhand != offhand {
+            self.remote_creative_slot_add(lp, 36);
         }
         if stack.count == 0 {
             return Ok(None);
@@ -120,8 +127,12 @@ impl crate::game::ClientGame<'_> {
 
     /// `RecipesClientHost::recipe_book_ids`: the display ids the recipe book
     /// gives `recipe_id`, as `transfer_recipe` looks them up.
-    pub(in crate::game) fn recipe_book_ids(&mut self, recipe_id: &str) -> Arc<[i32]> {
-        if self.common.player.is_none() || self.common.res.rest.get().is_none() {
+    pub(in crate::game) fn recipe_book_ids(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        recipe_id: &str,
+    ) -> Arc<[i32]> {
+        if lp.common.pl.player.is_none() || self.common.res.rest.get().is_none() {
             return Arc::from([]);
         }
         self.viewer_book_ids(recipe_id)
@@ -131,28 +142,38 @@ impl crate::game::ClientGame<'_> {
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
     /// A new play session (`Login`): what the last server sent is gone.
-    pub(in crate::game::client_side) fn forget_synced_recipes(&mut self) {
+    pub(in crate::game::client_side) fn forget_synced_recipes(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         self.common.recipe_tables.synced = None;
         self.common.recipe_tables.synced_index = None;
         self.common.recipe_tables.incoming = IncomingRecipes::default();
         self.common.recipe_tables.received = None;
-        self.forget_book();
+        self.forget_book(lp);
     }
     /// `native_recipes_received` for the types that came, once the window
     /// has its player: the recipes of a join come before it, and the helpers
     /// answer nothing until then. Once a frame.
-    pub(in crate::game::client_side) fn recipes_received_now(&mut self) {
-        if self.common.player.is_some()
+    pub(in crate::game::client_side) fn recipes_received_now(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        if lp.common.pl.player.is_some()
             && let Some(types) = self.common.recipe_tables.received.take()
         {
-            self.native_recipes_received(&types);
-            self.build_screen();
+            self.native_recipes_received(lp, &types);
+            self.build_screen(lp);
         }
     }
     /// A `sunrise:recipe_content` part the server sent the window. On the
     /// last, the window's tables take the server's recipes of those types in
     /// place of its own, and the mods hear of it (`RecipesReceivedEvent`).
-    pub(in crate::game::client_side) fn remote_recipe_content(&mut self, data: &[u8]) {
+    pub(in crate::game::client_side) fn remote_recipe_content(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        data: &[u8],
+    ) {
         let part = match sunrise_sim::lan::recipes::ContentPart::decode(data) {
             Ok(part) => part,
             Err(e) => {
@@ -172,9 +193,9 @@ impl crate::game::ClientGame<'_> {
         if types.is_empty() {
             self.common.recipe_tables.synced_index = None;
             if self.common.recipe_tables.synced.take().is_some() {
-                self.forget_book();
+                self.forget_book(lp);
                 self.common.recipe_tables.received = Some(types);
-                self.recipes_received_now();
+                self.recipes_received_now(lp);
             }
             return;
         }
@@ -187,9 +208,9 @@ impl crate::game::ClientGame<'_> {
             Ok((recipes, index)) => {
                 self.common.recipe_tables.synced = Some(recipes);
                 self.common.recipe_tables.synced_index = Some(index);
-                self.forget_book();
+                self.forget_book(lp);
                 self.common.recipe_tables.received = Some(types);
-                self.recipes_received_now();
+                self.recipes_received_now(lp);
             }
             Err(e) => log::warn!("Sunrise: the server's recipes were not taken: {e}"),
         }
@@ -291,7 +312,7 @@ mod tests {
             .unwrap();
             let sources = server.recipe_content(&types);
             for part in sunrise_sim::lan::recipes::encode_content(&types, &sources, false) {
-                game.remote_recipe_content(&part);
+                game.with_here(|game, lp| game.remote_recipe_content(lp, &part));
             }
             assert!(game.synced_recipes().is_some());
             assert_eq!(ids.map(|id| book_ids(game, id)), own);
@@ -367,7 +388,7 @@ mod tests {
                 let types = ["minecraft:crafting", "minecraft:smelting"].map(str::to_owned);
                 let sources = game.recipes().recipe_content(&types);
                 for part in sunrise_sim::lan::recipes::encode_content(&types, &sources, false) {
-                    game.remote_recipe_content(&part);
+                    game.with_here(|game, lp| game.remote_recipe_content(lp, &part));
                 }
                 assert!(game.synced_recipes().is_some());
                 assert_eq!(ids.map(|id| book_ids(game, id)), server);

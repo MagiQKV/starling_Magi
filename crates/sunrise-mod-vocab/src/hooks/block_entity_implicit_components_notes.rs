@@ -1,0 +1,9 @@
+//! The prose of `BlockEntityTypeBuilder::implicit_component`, kept out of `notes.rs`.
+pub trait Notes {
+    #[notes = r#"### Implicit item components on a mod block entity
+
+A mod block entity type can declare implicit components with `BlockEntityTypeBuilder::implicit_component(key, component)` (for example `("CustomName", "minecraft:custom_name")` or `("Energy", "test:energy")`), carrying the same NBT value in both directions (`collectImplicitComponents`, `applyImplicitComponents`, and `removeComponentsFromTag`). On Ctrl + Pick Block and `minecraft:copy_components`, each declared key leaves `minecraft:block_entity_data` and rides as that component (overriding a same-named entry in `components`, clearing it when the key is unset, and omitting it from a picked patch when equal to the item prototype's default). On placement, the item's component (or its prototype default unless removed with `!<component>`) is written back to that NBT key rather than kept in the block entity's `components` patch, and marks placement as having loaded custom data when it changes the entity. Vanilla types ignore declared mappings.
+
+For conversions a key mapping cannot express, `apply_implicit_components` runs on the server after the item data is merged and the mappings are written, before `on_placed` (a predicting client applies the mappings only), and every component ID it queries stays out of the `components` patch. `collect_implicit_components` runs on every collection path, reads only the saved data, and sets or removes components; a value equal to the item's default is left off a picked patch. `remove_components_from_tag` lists extra keys, none by default, that Ctrl + Pick Block strips from `minecraft:block_entity_data` beside the mapped ones."#]
+    fn block_entity_implicit_components();
+}

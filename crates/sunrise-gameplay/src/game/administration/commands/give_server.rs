@@ -10,34 +10,43 @@ impl crate::game::ServerGame<'_> {
     /// If their level is unavailable, return what did not fit rather than drop it elsewhere.
     pub(in crate::game) fn give_acting_stack(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         mut stack: ItemStack,
         owner: Option<[i32; 4]>,
     ) -> Option<ItemStack> {
-        let uuid = self.native_acting_id();
-        self.journal_player(uuid);
-        let left = self.insert_stack_into_inventory(&mut stack);
+        let uuid = self.native_acting_id(lp);
+        self.journal_player(lp, uuid);
+        let left = self.insert_stack_into_inventory(lp, &mut stack);
         // A borrowed player's body is in place but their world may be parked. The shared
         // give effects put that world in place only while replaying the sound or drop.
-        let dim = self.target_level(Target::Player);
-        if dim != self.common.dim && self.server.levels.0.parked_world(dim).is_none() {
+        let dim = self.target_level(lp, Target::Player);
+        let Some(instance) = self.server.levels.0.level_instance(&lp.common.lv, dim) else {
             return left.then_some(stack);
-        }
+        };
+        let level = sunrise_gameplay_common::game::transactions::LevelKey { dim, instance };
+        let Some((player, body)) = self.acting_record(lp) else {
+            return left.then_some(stack);
+        };
         if left {
-            let eye = self.give_eye();
+            let eye = self.give_eye(lp);
             self.after_commit(
+                lp,
                 sunrise_gameplay_common::game::transactions::After::GiveRest {
-                    uuid,
+                    player,
+                    body,
                     rest: stack,
                     owner,
-                    dim,
+                    level,
                     eye,
                 },
             );
         } else {
             self.after_commit(
+                lp,
                 sunrise_gameplay_common::game::transactions::After::GivePickup {
-                    uuid,
-                    dim,
+                    player,
+                    body,
+                    level,
                     prototype: ItemStack { count: 1, ..stack },
                 },
             );
@@ -47,6 +56,7 @@ impl crate::game::ServerGame<'_> {
     /// `GiveCommand.giveItem` configures the drop before `addFreshEntity`, without `Player.drop`.
     pub(in crate::game::server_side) fn join_give_item(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: ItemStack,
         eye: [f64; 3],
         velocity: [f64; 3],
@@ -65,8 +75,8 @@ impl crate::game::ServerGame<'_> {
                 32767
             }
         };
-        self.push_item_entity(stack, at, Some(velocity), delay, Some(random));
-        self.join_item_entity(self.server.next_entity, at);
+        self.push_item_entity(lp, stack, at, Some(velocity), delay, Some(random));
+        self.join_item_entity(lp, self.server.next_entity, at);
     }
 }
 

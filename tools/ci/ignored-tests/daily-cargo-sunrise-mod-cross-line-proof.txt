@@ -1,0 +1,1 @@
+cargo-sunrise-mod a_mod_built_for_the_running_line_runs_and_its_package_for_another_line_is_refused test:cross_line_proof daily own-sdk # Builds one native-and-content fixture against the daily head's SDK and starts its dedicated server; book-quickstart.yml supplies its SDK and the server resources.

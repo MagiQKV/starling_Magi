@@ -694,7 +694,7 @@ fn add_custom_suggestions(
     prefix: &str,
     candidates: Vec<crate::Suggestion>,
 ) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = sunrise_core::fast_hash::FxHashSet::default(); // LOOKUP
     for candidate in candidates {
         let (start, end) = candidate.range;
         if start > end

@@ -8,7 +8,7 @@ use sunrise_world::{
 };
 
 pub fn item_data(root: &Path, origin: DataLoadOrigin) -> sunrise_game_data::Result<Arc<ItemData>> {
-    let inputs = LoadInputs::new(BTreeMap::new(), root.join("settings"));
+    let inputs = LoadInputs::new(Default::default(), root.join("settings"));
     Ok(Arc::new(ItemData::load(
         root,
         LoadContext::new(origin, Arc::new(inputs), []),

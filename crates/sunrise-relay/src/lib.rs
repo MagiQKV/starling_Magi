@@ -980,6 +980,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn documented_defaults_match_the_relay_defaults() {
+        let docs = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/play-with-friends.md"
+        ))
+        .unwrap();
+        let documented = |variable: &str| {
+            let prefix = format!("| `{variable}` |");
+            let row = docs
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("missing documentation row for {variable}"));
+            row.split("|").nth(2).unwrap().trim().to_owned()
+        };
+
+        let config = Config::default();
+        let actual = [
+            ("RELAY_MAX_HOSTS", config.max_hosts.to_string()),
+            (
+                "RELAY_MAX_HOSTS_PER_ADDRESS",
+                config.rates.hosts_per_address.to_string(),
+            ),
+            (
+                "RELAY_MAX_OPEN_PER_ADDRESS",
+                config.rates.open_per_address.to_string(),
+            ),
+            ("RELAY_MAX_BRIDGES", config.max_bridges.to_string()),
+            (
+                "RELAY_MAX_PENDING_PER_HOST",
+                config.max_pending_per_host.to_string(),
+            ),
+            ("RELAY_MAX_CONNECTIONS", config.max_connections.to_string()),
+            (
+                "RELAY_SESSION_KBPS",
+                (config.session_rate / 1024.0).to_string(),
+            ),
+            (
+                "RELAY_TOTAL_MBPS",
+                (config.total_rate * 8.0 / 1_000_000.0).to_string(),
+            ),
+            (
+                "RELAY_GLOBAL_UNKNOWN_PER_MIN",
+                config.global_unknown_per_min.to_string(),
+            ),
+            (
+                "RELAY_NAMEPLATE_UNKNOWN_PER_MIN",
+                config.rates.nameplate_unknown_per_min.to_string(),
+            ),
+            (
+                "RELAY_PER_ADDRESS_LIMITS",
+                (config.per_address as u8).to_string(),
+            ),
+            (
+                "RELAY_PROXY_PROTOCOL",
+                (config.proxy_protocol as u8).to_string(),
+            ),
+        ];
+        for (variable, value) in actual {
+            assert_eq!(documented(variable), value, "{variable}");
+        }
+    }
+
+    #[test]
     fn a_poisoned_lock_still_opens() {
         let mutex = Arc::new(Mutex::new(7));
         let held = mutex.clone();

@@ -16,11 +16,12 @@ impl crate::game::ServerGame<'_> {
     /// furnace's result. Server-side.
     pub(in crate::game) fn native_item_crafted(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         recipe: &str,
         stack: &ItemStack,
         inputs: &[Option<ItemStack>],
     ) {
-        self.fire_item_crafted(player, recipe, stack, inputs);
+        self.fire_item_crafted(lp, player, recipe, stack, inputs);
     }
 }

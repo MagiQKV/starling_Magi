@@ -26,11 +26,16 @@ pub fn encode_with(
     items: &crate::items::Items,
     save_additional: impl FnOnce(&ModBlockEntity) -> Option<Compound>,
 ) -> Tag {
-    let mut map = fields(e, block, extra, items, save_additional);
+    let mut map = fields(
+        e,
+        block,
+        extra,
+        items,
+        save_additional,
+        mod_items_path(block),
+    );
     crate::block_entity_nbt::write_metadata(&mut map, block_entity_id(e, block), [p.0, p.1, p.2]);
-    if !matches!(e, BlockEntity::Mod(_)) {
-        map.insert("keepPacked".into(), Tag::Byte(0));
-    }
+    map.insert("keepPacked".into(), Tag::Byte(0));
     Tag::Compound(map)
 }
 
@@ -64,12 +69,31 @@ pub fn data_with(
     items: &crate::items::Items,
     save_additional: impl FnOnce(&ModBlockEntity) -> Option<Compound>,
 ) -> Tag {
-    let mut map = fields(e, block, extra, items, save_additional);
+    let mut map = fields(
+        e,
+        block,
+        extra,
+        items,
+        save_additional,
+        mod_items_path(block),
+    );
     if matches!(e, BlockEntity::Mod(_)) {
-        map.remove(&"keepPacked".into());
+        map.remove_str("keepPacked");
     }
     crate::block_entity_nbt::write_metadata(&mut map, block_entity_id(e, block), [p.0, p.1, p.2]);
     Tag::Compound(map)
+}
+
+/// The saved location of a mod block's item list: its container's `items_path`, empty for the
+/// top-level `Items`. A block without engine-managed slots keeps `Items` as the mod's own field.
+pub fn mod_items_path(block: &str) -> &'static [String] {
+    #[cfg(test)]
+    if let Some((slots, path)) = super::block_entity_decode::TEST_CONTAINER.get() {
+        return if slots == 0 { &[] } else { path };
+    }
+    mod_api::__private::parts_installation::block_container(block)
+        .filter(|container| container.slots > 0)
+        .map_or(&[], |container| container.items_path.as_slice())
 }
 
 /// Merge modeled stacks with saved rows the engine did not take ownership of.
@@ -88,7 +112,7 @@ pub fn mod_items(m: &ModBlockEntity, items: &crate::items::Items) -> Option<Tag>
             Some(tag)
         })
         .collect();
-    match m.nbt.get(&"Items".into()) {
+    match m.nbt.get_str("Items") {
         Some(Tag::List(raw)) => {
             entries.extend(raw.iter().cloned());
             Some(Tag::List(entries))
@@ -120,6 +144,7 @@ fn fields(
     }: DataFields<'_>,
     items: &crate::items::Items,
     save_additional: impl FnOnce(&ModBlockEntity) -> Option<Compound>,
+    items_path: &[String],
 ) -> Compound {
     if let BlockEntity::Mod(m) = e {
         let edited = save_additional(m);
@@ -134,11 +159,15 @@ fn fields(
         // `RandomizableContainer.trySaveLootTable`: a pending table is saved in place of an
         // empty inventory.
         if let Some(pending) = pending {
-            let items = map.get(&"Items".into()).cloned();
+            let items = map.get_str("Items").cloned();
             pending.write_tags(&mut map);
             if m.items.iter().any(Option::is_some) {
                 map.extend(items.map(|items| ("Items".into(), items)));
             }
+        } else if super::block_entity_decode::block_mod_item_slots(block) > 0 {
+            // `ContainerHelper.saveAllItems` puts the list even when every slot is empty.
+            map.entry("Items".into())
+                .or_insert_with(|| Tag::List(Vec::new()));
         }
         if let Some(lock) = lock {
             map.insert("lock".into(), lock.clone());
@@ -146,6 +175,20 @@ fn fields(
         if let Some(name) = custom_name {
             map.entry("CustomName".into())
                 .or_insert_with(|| name.clone());
+        }
+        if !matches!(map.get_str("components"), Some(Tag::Compound(_))) {
+            map.insert("components".into(), Tag::Compound(Compound::new()));
+        }
+        if !crate::block_entity_nbt::nest_items(&mut map, items_path) {
+            // Nothing to keep from an empty list, so a blocked path gets none.
+            if matches!(map.get_str("Items"), Some(Tag::List(list)) if list.is_empty()) {
+                map.remove_str("Items");
+            } else {
+                log::error!(
+                    "mod block entity {} at {block}: items path {items_path:?} is blocked by a non-compound field; its inventory stays in the top-level Items",
+                    m.id()
+                );
+            }
         }
         return map;
     }
@@ -183,13 +226,14 @@ fn fields(
                 }
             }
         }
+        // AbstractFurnaceBlockEntity.saveAdditional.
         BlockEntity::Furnace(f) => {
-            entries.push(("Items", encode_items(&f.items)));
-            entries.push(("lit_time_remaining", Tag::Int(f.lit_remaining)));
-            entries.push(("lit_total_time", Tag::Int(f.lit_total)));
             entries.push(("cooking_time_spent", Tag::Int(f.cooking_timer)));
             entries.push(("cooking_total_time", Tag::Int(f.cooking_total)));
+            entries.push(("lit_time_remaining", Tag::Int(f.lit_remaining)));
+            entries.push(("lit_total_time", Tag::Int(f.lit_total)));
             entries.push(("speed_multiplier", Tag::Float(f.speed.to_bits())));
+            entries.push(("Items", encode_items(&f.items)));
             let used: Compound = f
                 .recipes_used
                 .iter()
@@ -197,10 +241,11 @@ fn fields(
                 .collect();
             entries.push(("RecipesUsed", Tag::Compound(used)));
         }
+        // BrewingStandBlockEntity.saveAdditional.
         BlockEntity::Brewing(b) => {
-            entries.push(("Items", encode_items(&b.items)));
             entries.push(("BrewTime", Tag::Int(b.brew_time)));
             entries.push(("total_brew_time", Tag::Int(b.total_brew_time)));
+            entries.push(("Items", encode_items(&b.items)));
             entries.push(("Fuel", Tag::Int(b.fuel)));
             entries.push(("total_fuel", Tag::Int(b.total_fuel)));
             entries.push(("speed_multiplier", Tag::Float(b.speed.to_bits())));
@@ -248,7 +293,9 @@ fn fields(
             entries.push(("CookingTimes", Tag::IntArray(c.progress.to_vec())));
             entries.push(("CookingTotalTimes", Tag::IntArray(c.total.to_vec())));
         }
+        // CrafterBlockEntity.saveAdditional.
         BlockEntity::Crafter(c) => {
+            entries.push(("crafting_ticks_remaining", Tag::Int(c.crafting_ticks)));
             entries.push(("Items", encode_items(&c.items)));
             entries.push((
                 "disabled_slots",
@@ -260,7 +307,6 @@ fn fields(
                 ),
             ));
             entries.push(("triggered", Tag::Int(c.triggered)));
-            entries.push(("crafting_ticks_remaining", Tag::Int(c.crafting_ticks)));
         }
         BlockEntity::Banner(b) => {
             if !b.layers.is_empty() {
@@ -336,19 +382,32 @@ fn fields(
     let mut map = Compound::new();
     // BaseContainerBlockEntity.saveAdditional writes lock, then CustomName,
     // before the subclass's inventory and other fields.
-    if let Some(lock) = lock {
-        map.insert("lock".into(), lock.clone());
-    }
-    if let Some(name) = custom_name
-        && !entries.iter().any(|(key, _)| *key == "CustomName")
-    {
-        map.entry("CustomName".into())
-            .or_insert_with(|| name.clone());
+    if !matches!(e, BlockEntity::Beacon(_)) {
+        if let Some(lock) = lock {
+            map.insert("lock".into(), lock.clone());
+        }
+        if let Some(name) = custom_name
+            && !entries.iter().any(|(key, _)| *key == "CustomName")
+        {
+            map.entry("CustomName".into())
+                .or_insert_with(|| name.clone());
+        }
     }
     if let Some(pending) = pending {
         pending.write_tags(&mut map);
     }
     map.extend(entries.into_iter().map(|(key, value)| (key.into(), value)));
+    if matches!(e, BlockEntity::Beacon(_)) {
+        // BeaconBlockEntity.saveAdditional extends BlockEntity directly and writes
+        // CustomName, then lock, after primary_effect, secondary_effect, and Levels.
+        if let Some(name) = custom_name {
+            map.entry("CustomName".into())
+                .or_insert_with(|| name.clone());
+        }
+        if let Some(lock) = lock {
+            map.insert("lock".into(), lock.clone());
+        }
+    }
     if let Some(cooldown) = hopper_cooldown {
         map.insert("TransferCooldown".into(), Tag::Int(cooldown));
     }
@@ -387,5 +446,170 @@ mod tests {
             .get("keepPacked"),
             Some(&Tag::Byte(0))
         );
+    }
+
+    #[test]
+    fn furnace_brewing_crafter_and_beacon_data_match_java_save_order() {
+        use crate::items::ItemStack;
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let lock = parse(r#"{items:"minecraft:tripwire_hook"}"#);
+
+        // Furnace / smoker / blast_furnace: cooking_total_time before Items in Java's HashMap bucket.
+        for block in [
+            "minecraft:furnace",
+            "minecraft:smoker",
+            "minecraft:blast_furnace",
+        ] {
+            let entity = BlockEntity::for_block(block).unwrap();
+            let tag = data(
+                (20, -60, 0),
+                &entity,
+                block,
+                DataFields::default(),
+                &Default::default(),
+            );
+            assert_eq!(
+                sunrise_game_data::snbt::pretty(&tag).plain(),
+                format!(
+                    r#"{{lit_total_time: 0, components: {{}}, cooking_time_spent: 0, speed_multiplier: 1.0f, x: 20, y: -60, cooking_total_time: 0, Items: [], z: 0, id: "{block}", lit_time_remaining: 0, RecipesUsed: {{}}}}"#
+                ),
+            );
+        }
+
+        let mut named_furnace = BlockEntity::for_block("minecraft:furnace").unwrap();
+        if let BlockEntity::Furnace(f) = &mut named_furnace {
+            f.cooking_total = 200;
+            f.items[0] = Some(ItemStack::new("minecraft:iron_ore", 3));
+        }
+        let furnace_name = Tag::String("\"Smelter\"".into());
+        let tag = data(
+            (23, -60, 0),
+            &named_furnace,
+            "minecraft:furnace",
+            DataFields {
+                lock: Some(&lock),
+                custom_name: Some(&furnace_name),
+                ..Default::default()
+            },
+            &Default::default(),
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&tag).plain(),
+            r#"{components: {}, lit_total_time: 0, CustomName: '"Smelter"', cooking_time_spent: 0, speed_multiplier: 1.0f, x: 23, lock: {items: "minecraft:tripwire_hook"}, y: -60, cooking_total_time: 200, Items: [{count: 3, Slot: 0b, id: "minecraft:iron_ore"}], z: 0, id: "minecraft:furnace", lit_time_remaining: 0, RecipesUsed: {}}"#,
+        );
+
+        // Brewing stand: BrewTime and total_brew_time before Items, Fuel, total_fuel, speed_multiplier.
+        let brewing = BlockEntity::for_block("minecraft:brewing_stand").unwrap();
+        let tag = data(
+            (24, -60, 0),
+            &brewing,
+            "minecraft:brewing_stand",
+            DataFields::default(),
+            &Default::default(),
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&tag).plain(),
+            r#"{components: {}, Fuel: 0, speed_multiplier: 1.0f, x: 24, y: -60, Items: [], z: 0, id: "minecraft:brewing_stand", BrewTime: 0, total_brew_time: 0, total_fuel: 0}"#,
+        );
+
+        // Crafter: crafting_ticks_remaining before Items, disabled_slots, triggered.
+        let crafter = BlockEntity::for_block("minecraft:crafter").unwrap();
+        let tag = data(
+            (26, -60, 0),
+            &crafter,
+            "minecraft:crafter",
+            DataFields::default(),
+            &Default::default(),
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&tag).plain(),
+            r#"{components: {}, crafting_ticks_remaining: 0, triggered: 0, x: 26, disabled_slots: [I;], y: -60, Items: [], z: 0, id: "minecraft:crafter"}"#,
+        );
+
+        // Beacon: Levels before CustomName and lock.
+        let beacon_name = Tag::String("\"Beam\"".into());
+        let beacon = BlockEntity::for_block("minecraft:beacon").unwrap();
+        let tag = data(
+            (29, -60, 0),
+            &beacon,
+            "minecraft:beacon",
+            DataFields {
+                lock: Some(&lock),
+                custom_name: Some(&beacon_name),
+                ..Default::default()
+            },
+            &Default::default(),
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&tag).plain(),
+            r#"{components: {}, CustomName: '"Beam"', x: 29, Levels: 0, lock: {items: "minecraft:tripwire_hook"}, y: -60, z: 0, id: "minecraft:beacon"}"#,
+        );
+    }
+
+    #[test]
+    fn a_nested_items_path_saves_and_loads_both_ways() {
+        use crate::{containers::ModBlockEntityFields, items::ItemStack};
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let path = ["Inventory".to_string(), "Items".to_string()];
+        let save = |entity: ModBlockEntity| {
+            let entity = BlockEntity::Mod(Box::new(entity));
+            let mut map = fields(
+                &entity,
+                "test:vault",
+                DataFields::default(),
+                &Default::default(),
+                |_| None,
+                &path,
+            );
+            crate::block_entity_nbt::write_metadata(&mut map, "test:vault", [1, 2, 3]);
+            Tag::Compound(map)
+        };
+        let nbt = parse("{Inventory:{Extra:1b}}");
+        let Tag::Compound(nbt) = nbt else {
+            unreachable!()
+        };
+        let filled = save(ModBlockEntity::new(
+            "test:vault".into(),
+            ModBlockEntityFields {
+                nbt: nbt.clone(),
+                items: vec![None, Some(ItemStack::new("minecraft:stone", 4))],
+                ..Default::default()
+            },
+        ));
+        assert!(filled.get("Items").is_none());
+        assert_eq!(
+            filled.get("Inventory"),
+            Some(&parse(
+                r#"{Extra:1b,Items:[{Slot:1b,id:"minecraft:stone",count:4}]}"#
+            ))
+        );
+        let loaded = crate::save::block_entity_decode::decode_mod_block_entity(
+            "test:vault".into(),
+            &filled,
+            9,
+            &path,
+        )
+        .unwrap();
+        assert_eq!(loaded.items[1], Some(ItemStack::new("minecraft:stone", 4)));
+        assert_eq!(loaded.nbt, nbt);
+        // Without declared slots: no list, and no compound the mod did not have.
+        let empty = save(ModBlockEntity::new(
+            "test:vault".into(),
+            ModBlockEntityFields::default(),
+        ));
+        assert!(empty.get("Items").is_none() && empty.get("Inventory").is_none());
+        // A Java world's nested list loads, then saves back where it was.
+        let java = parse(
+            r#"{id:"test:vault",x:1,y:2,z:3,Inventory:{Items:[{Slot:0b,id:"minecraft:dirt",count:2}]}}"#,
+        );
+        let loaded = crate::save::block_entity_decode::decode_mod_block_entity(
+            "test:vault".into(),
+            &java,
+            9,
+            &path,
+        )
+        .unwrap();
+        assert_eq!(loaded.items[0], Some(ItemStack::new("minecraft:dirt", 2)));
+        assert_eq!(save(loaded).get("Inventory"), java.get("Inventory"));
     }
 }

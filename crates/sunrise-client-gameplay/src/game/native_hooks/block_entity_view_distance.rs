@@ -6,9 +6,10 @@ impl crate::game::ClientGame<'_> {
     /// each mod block, the first time this client draws block entities, and kept.
     pub(in crate::game) fn native_block_entity_view_distance(
         &self,
+        lp: &crate::game::ClientTurn,
         block: &str,
         distance: &mut f64,
     ) {
-        self.fire_block_entity_view_distance(block, distance);
+        self.fire_block_entity_view_distance(lp, block, distance);
     }
 }

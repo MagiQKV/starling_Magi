@@ -8,11 +8,12 @@ impl crate::game::ServerGame<'_> {
     /// and the item helpers reach them. Server-side.
     pub(in crate::game) fn native_player_xp_level_change(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         name: &str,
         levels: &mut i32,
         cancel: &mut bool,
     ) {
-        self.fire_player_xp_level_change(player, name, levels, cancel);
+        self.fire_player_xp_level_change(lp, player, name, levels, cancel);
     }
 }

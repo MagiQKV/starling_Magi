@@ -1,0 +1,12 @@
+ids = [
+    "handle:LevelRef::in_place",
+    "type:PlaceFeatureRefusal.NotInPlace",
+    "type:PlayerWorldRefusal.InTransaction",
+]
+why = "Every open level is written and read the same way, so a mod can no longer ask whether a level is the one in place. LevelRef::in_place is removed, and capability lookups (LevelRef::capability, EntityRef::capability and the handlers they return) answer in any open level, parked or not, instead of None outside the level in place. PlaceFeatureRefusal::NotInPlace is removed because place_feature no longer refuses a parked level; an open transaction that holds state the placement could touch is refused with the new PlaceFeatureRefusal::Unsettled. PlayerWorldRefusal::InTransaction is removed: place_block of a wither pattern inside an open Host transaction is now refused as PlayerWorldRefusal::Canceled. The Wire layout of PlaceFeatureRefusal and PlayerWorldRefusal changes with the variants."
+migrate = """
+- Remove calls to `level.in_place(host)` and any branch on its result; a level handle that is not stale can be used whether or not the server is ticking it.
+- Remove the `PlaceFeatureRefusal::NotInPlace` match arm and any retry for the level to become active. Handle `PlaceFeatureRefusal::Unsettled` where you retry a refused placement: nothing was placed, so call again once the transaction closes.
+- Replace the `PlayerWorldRefusal::InTransaction` match arm with `PlayerWorldRefusal::Canceled`, which also reports an `entity_place` veto. Place a wither pattern outside a Host transaction.
+- Encode `PlaceFeatureRefusal` and `PlayerWorldRefusal` with the new build. Do not decode old bytes of either with the new build: variant tags after each removed variant moved down. If you kept encoded values, read them with the old build, then re-encode surviving variants with the new build.
+"""

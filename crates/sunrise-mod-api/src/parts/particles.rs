@@ -132,7 +132,7 @@ mod tests {
 
     fn map<const SHIFT: i32>() -> crate::ParticleMapCodec<i32> {
         crate::ParticleMapCodec::new(
-            |fields, _| match fields.get(&"value".into()) {
+            |fields, _| match fields.get_str("value") {
                 Some(crate::Tag::Int(value)) => {
                     value.checked_add(SHIFT).ok_or("value overflow".into())
                 }

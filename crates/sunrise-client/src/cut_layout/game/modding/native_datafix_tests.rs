@@ -96,6 +96,7 @@ fn a_mods_host_upgrades_old_data_and_refuses_by_name() {
     mod_platform::testing::with_mods(mods, || {
         match expected {
             LogicalSide::Client => with_client_game(|game| {
+                game.with_here(|game, lp| {
                 use sunrise_client::level_loading::Reason;
                 use sunrise_protocol::{connection::Pipe, packets::play::SpawnInfo};
                 use {
@@ -105,7 +106,7 @@ fn a_mods_host_upgrades_old_data_and_refuses_by_name() {
 
                 game.native_lifecycle = NativeLifecycle::default();
                 let (client, _server) = Pipe::pair();
-                game.connect_local(client, "DatafixTest").unwrap();
+                game.connect_local(lp, client, "DatafixTest").unwrap();
                 let spawn = SpawnInfo {
                     dimension_type: 0,
                     dimension: "minecraft:overworld".into(),
@@ -118,13 +119,16 @@ fn a_mods_host_upgrades_old_data_and_refuses_by_name() {
                     portal_cooldown: 0,
                     sea_level: 63,
                 };
-                game.enter_remote_dimension(&spawn, RemoteDimensionEntry::Login, Reason::Other);
+                game.enter_remote_dimension(lp, &spawn, RemoteDimensionEntry::Login, Reason::Other);
                 game.client.remote.as_mut().unwrap().logged_in = true;
-                game.tick_remote_level().unwrap();
+                game.tick_remote_level(lp).unwrap();
+            });
             }),
             LogicalSide::Server => with_game(|game| {
-                let level = game.level("minecraft:overworld").unwrap();
-                game.native_level_tick_pre(level);
+                game.with_turn(|game, lp| {
+                    let level = game.level(lp, "minecraft:overworld").unwrap();
+                    game.native_level_tick_pre(lp, level);
+                });
             }),
         }
         assert_eq!(*observed.lock().unwrap(), [expected]);

@@ -49,16 +49,20 @@ mod client_packet_send_tests {
     fn a_client_mod_hears_and_cancels_packets_the_game_sends() {
         let slot = Serverbound::SetCarriedItem(SetCarriedItem { slot: 2 });
         sunrise_client_gameplay::game::native_entity_refs::tests::with_client_game(|game| {
-            assert!(!game.client_packet_send_canceled(&payload("example:secret")));
+            game.with_here(|game, lp| {
+                assert!(!game.client_packet_send_canceled(lp, &payload("example:secret")));
+            });
         });
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mods: mod_api::Mods =
             vec![ModEntry::new("filter", Box::new(Filter(Arc::clone(&seen))))].into();
         with_mods(mods, || {
             sunrise_client_gameplay::game::native_entity_refs::tests::with_client_game(|game| {
-                assert!(!game.client_packet_send_canceled(&slot));
-                assert!(game.client_packet_send_canceled(&payload("example:secret")));
-                assert!(!game.client_packet_send_canceled(&payload("example:open")));
+                game.with_here(|game, lp| {
+                    assert!(!game.client_packet_send_canceled(lp, &slot));
+                    assert!(game.client_packet_send_canceled(lp, &payload("example:secret")));
+                    assert!(!game.client_packet_send_canceled(lp, &payload("example:open")));
+                });
             });
         });
         assert_eq!(

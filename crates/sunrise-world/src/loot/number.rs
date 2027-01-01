@@ -30,6 +30,102 @@ pub fn int_value(number: &serde_json::Number) -> i64 {
     i64::from(result as i32)
 }
 
+/// A Java `ArithmeticException` message, kept apart from loot errors so the safe getters can swallow it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arithmetic(pub String);
+
+impl std::fmt::Display for Arithmetic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Arithmetic {}
+
+fn overflow() -> Arithmetic {
+    Arithmetic("integer overflow".to_owned())
+}
+
+fn by_zero() -> Arithmetic {
+    Arithmetic("/ by zero".to_owned())
+}
+
+/// `ContextIntProvider.longToIntSafe`.
+pub fn long_to_int_safe(value: i64) -> Result<i32, Arithmetic> {
+    i32::try_from(value)
+        .map_err(|_| Arithmetic(format!("Value {value} can't be safely converted to int")))
+}
+
+/// `ContextIntProvider.floatToIntSafe`: refuses a non-finite value, then narrows the saturating `(long)` cast.
+pub fn float_to_int_safe(value: f32) -> Result<i32, Arithmetic> {
+    if !value.is_finite() {
+        return Err(Arithmetic(format!(
+            "Value {} can't be safely converted to int",
+            sunrise_core::java_number::float_to_string(value)
+        )));
+    }
+    long_to_int_safe(value as i64)
+}
+
+/// `Math.subtractExact(int, int)`.
+pub fn sub_exact(a: i32, b: i32) -> Result<i32, Arithmetic> {
+    a.checked_sub(b).ok_or_else(overflow)
+}
+
+/// `Math.negateExact(int)`.
+pub fn negate_exact(a: i32) -> Result<i32, Arithmetic> {
+    a.checked_neg().ok_or_else(overflow)
+}
+
+/// `Math.absExact(int)`.
+pub fn abs_exact(a: i32) -> Result<i32, Arithmetic> {
+    a.checked_abs().ok_or_else(|| {
+        Arithmetic("Overflow to represent absolute value of Integer.MIN_VALUE".to_owned())
+    })
+}
+
+/// `Math.powExact(int, int)`.
+pub fn pow_exact(base: i32, exponent: i32) -> Result<i32, Arithmetic> {
+    let exponent =
+        u32::try_from(exponent).map_err(|_| Arithmetic("Negative exponent".to_owned()))?;
+    base.checked_pow(exponent).ok_or_else(overflow)
+}
+
+/// Java `int / int`: zero divides by an exception, `MIN / -1` wraps.
+pub fn div(a: i32, b: i32) -> Result<i32, Arithmetic> {
+    if b == 0 {
+        return Err(by_zero());
+    }
+    Ok(a.wrapping_div(b))
+}
+
+/// Java `int % int`: zero divides by an exception, `MIN % -1` is 0.
+pub fn rem(a: i32, b: i32) -> Result<i32, Arithmetic> {
+    if b == 0 {
+        return Err(by_zero());
+    }
+    Ok(a.wrapping_rem(b))
+}
+
+/// `Math.floorDivExact(int, int)`.
+pub fn floor_div_exact(a: i32, b: i32) -> Result<i32, Arithmetic> {
+    if b == 0 {
+        return Err(by_zero());
+    }
+    if a == i32::MIN && b == -1 {
+        return Err(overflow());
+    }
+    Ok(sunrise_core::jmath::floor_div_i32(a, b))
+}
+
+/// `Math.floorMod(int, int)`.
+pub fn floor_mod(a: i32, b: i32) -> Result<i32, Arithmetic> {
+    if b == 0 {
+        return Err(by_zero());
+    }
+    Ok(sunrise_core::jmath::floor_mod_i32(a, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::int_value;

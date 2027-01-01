@@ -117,11 +117,16 @@ fn spawn_info(dimension: &str, game_type: i32) -> SpawnInfo {
     }
 }
 
-fn poll_until(game: &mut ClientGame<'_>, predicate: impl Fn(&ClientGame<'_>) -> bool, what: &str) {
+fn poll_until(
+    game: &mut ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    predicate: impl Fn(&ClientGame<'_>) -> bool,
+    what: &str,
+) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !predicate(game) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        game.poll_remote_events(false).unwrap();
+        game.poll_remote_events(lp, false).unwrap();
         if !predicate(game) {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -177,15 +182,16 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
     let mods: mod_api::Mods = vec![ModEntry::new("logout_probe", Box::new(probe))].into();
     with_mods(mods, || {
         with_client_game(|game| {
+            game.with_here(|game, lp| {
             let take = || std::mem::take(&mut *events.lock().unwrap());
             let saves = tempfile::tempdir().unwrap();
 
             // 1. ConnectScreen.startConnecting emits one no-player logout; a failed
             // address/socket attempt does not emit a second logout when torn down.
             let title = game.new_title(saves.path().to_path_buf());
-            game.show_title(title);
+            game.show_title(lp, title);
             take();
-            game.connect_server_with_options("[invalid]", "BadAddr", None, false, false, None)
+            game.connect_server_with_options(lp, "[invalid]", "BadAddr", None, false, false, None)
                 .unwrap();
             assert_eq!(
                 take(),
@@ -194,6 +200,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             );
             poll_until(
                 game,
+                lp,
                 |g| g.client.remote.is_none(),
                 "failed connect attempt",
             );
@@ -205,13 +212,13 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
 
             // 2. ConnectScreen Cancel aborts the pending connection without emitting logout.
             let (client, _server) = Pipe::pair();
-            game.connect_local(client, "CancelAttempt").unwrap();
+            game.connect_local(lp, client, "CancelAttempt").unwrap();
             take();
             let (x, y) = game
-                .connect_cancel(game.gui_size())
+                .connect_cancel(lp, game.gui_size())
                 .expect("ConnectScreen Cancel button");
             game.client.cursor = (x + 1.0, y + 1.0);
-            game.connect_screen_click().unwrap();
+            game.connect_screen_click(lp).unwrap();
             assert!(game.client.remote.is_none());
             assert_eq!(
                 take(),
@@ -222,7 +229,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             // 3. Login-handshake failure (ClientHandshakePacketListenerImpl.onDisconnect)
             // only changes the screen without calling Minecraft.disconnect.
             let (client, server_pipe) = Pipe::pair();
-            game.connect_local(client, "LoginReject").unwrap();
+            game.connect_local(lp, client, "LoginReject").unwrap();
             take();
             let mut server = local_server(server_pipe);
             server.recv().unwrap(); // Intention
@@ -237,6 +244,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
                 .unwrap();
             poll_until(
                 game,
+                lp,
                 |g| g.client.remote.is_none(),
                 "login-handshake disconnect",
             );
@@ -250,7 +258,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             // -> ClientCommonPacketListenerImpl.onDisconnect -> Minecraft.disconnect) emits
             // one no-player logout.
             let (client, server_pipe) = Pipe::pair();
-            game.connect_local(client, "ConfigDisconnect").unwrap();
+            game.connect_local(lp, client, "ConfigDisconnect").unwrap();
             take();
             let mut server = local_server(server_pipe);
             accept_into_configuration(&mut server, 0x1111_2222, "ConfigDisconnect");
@@ -264,6 +272,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
                 .unwrap();
             poll_until(
                 game,
+                lp,
                 |g| g.client.remote.is_none(),
                 "configuration disconnect",
             );
@@ -277,9 +286,9 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             // with live PlayerRef and GameMode; dimension change (Respawn) does not fire it.
             game.native_lifecycle = NativeLifecycle::default();
             let (client, _server) = Pipe::pair();
-            game.connect_local(client, "LoggedIn").unwrap();
+            game.connect_local(lp, client, "LoggedIn").unwrap();
             game.enter_remote_dimension(
-                &spawn_info("minecraft:overworld", GameMode::Survival.id()),
+                lp, &spawn_info("minecraft:overworld", GameMode::Survival.id()),
                 RemoteDimensionEntry::Login,
                 Reason::Other,
             );
@@ -293,12 +302,12 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
 
             let nether = spawn_info("minecraft:the_nether", GameMode::Creative.id());
             *expected_dimension.lock().unwrap() = "minecraft:the_nether".to_owned();
-            game.handle_packet(C::Respawn(play::Respawn {
+            game.handle_packet(lp, C::Respawn(play::Respawn {
                 spawn: nether,
                 keep: 0,
             }))
             .unwrap();
-            game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+            game.handle_packet(lp, C::PlayerInfoUpdate(play::PlayerInfoUpdate {
                 actions: 0x01 | 0x04 | 0x08,
                 entries: vec![play::PlayerInfo {
                     uuid: 0xDEAD_BEEF,
@@ -316,7 +325,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             );
 
             let live_player = game.local_player().expect("logged-in local player");
-            game.leave_server(None).unwrap();
+            game.leave_server(lp, None).unwrap();
             assert_eq!(
                 take(),
                 vec![
@@ -332,15 +341,15 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
                 "logout runs once with live player and mode before level unload and teardown"
             );
             assert!(game.local_player().is_none());
-            assert_eq!(live_player.game_mode(game), None);
+            assert_eq!(live_player.game_mode(&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }), None);
 
             // 6. Duplicate logout calls on the same connection fire only once.
             game.native_lifecycle = NativeLifecycle::default();
             let (client, _server) = Pipe::pair();
-            game.connect_local(client, "Deduplicated").unwrap();
+            game.connect_local(lp, client, "Deduplicated").unwrap();
             *expected_dimension.lock().unwrap() = "minecraft:overworld".to_owned();
             game.enter_remote_dimension(
-                &spawn_info("minecraft:overworld", GameMode::Adventure.id()),
+                lp, &spawn_info("minecraft:overworld", GameMode::Adventure.id()),
                 RemoteDimensionEntry::Login,
                 Reason::Other,
             );
@@ -350,7 +359,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
                 remote.entity_id = 77;
                 remote.profile = 0xCAFE_BABE;
             }
-            game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+            game.handle_packet(lp, C::PlayerInfoUpdate(play::PlayerInfoUpdate {
                 actions: 0x01 | 0x04 | 0x08,
                 entries: vec![play::PlayerInfo {
                     uuid: 0xCAFE_BABE,
@@ -364,9 +373,9 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             take();
 
             let second_player = game.local_player().expect("second local player");
-            game.client_logging_out();
-            game.client_logging_out();
-            game.leave_server(None).unwrap();
+            game.client_logging_out(lp);
+            game.client_logging_out(lp);
+            game.leave_server(lp, None).unwrap();
             assert_eq!(
                 take(),
                 vec![
@@ -384,12 +393,13 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             // 7a. StartConfiguration unloads the level before ServerReconfigScreen's
             // Disconnect button can emit a no-player logout.
             game.native_lifecycle = NativeLifecycle::default();
-            let (_reader, mut writer) = connect_play_test(game, |_, _| {});
-            spawn_menu_test(game);
+            let (_reader, mut writer) = connect_play_test(game, lp, |_, _| {});
+            spawn_menu_test(game, lp);
             take();
             writer.send(&C::StartConfiguration(Empty).encode()).unwrap();
             poll_until(
                 game,
+                lp,
                 |g| {
                     g.client
                         .remote
@@ -407,7 +417,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             game.ticks += 600;
             let (_, (rx, ry)) = game.reconfigure_layout(game.gui_size());
             game.client.cursor = (rx + 1.0, ry + 1.0);
-            assert!(game.connect_screen_click().unwrap());
+            assert!(game.connect_screen_click(lp).unwrap());
             assert!(game.client.remote.is_none());
             assert_eq!(
                 take(),
@@ -420,7 +430,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             // the disconnect.
             game.native_lifecycle = NativeLifecycle::default();
             let (client, server_pipe) = Pipe::pair();
-            game.connect_local(client, "ReconfigDrop").unwrap();
+            game.connect_local(lp, client, "ReconfigDrop").unwrap();
             let mut server = local_server(server_pipe);
             accept_into_configuration(&mut server, 0x3333_4444, "ReconfigDrop");
             server
@@ -428,12 +438,13 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
                 .unwrap();
             poll_until(
                 game,
+                lp,
                 |g| g.client.remote.as_ref().is_some_and(|r| r.joined),
                 "play join",
             );
             server.recv().unwrap(); // FinishConfiguration
             game.enter_remote_dimension(
-                &spawn_info("minecraft:overworld", GameMode::Survival.id()),
+                lp, &spawn_info("minecraft:overworld", GameMode::Survival.id()),
                 RemoteDimensionEntry::Login,
                 Reason::Other,
             );
@@ -450,6 +461,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
                 .unwrap();
             poll_until(
                 game,
+                lp,
                 |g| {
                     g.client
                         .remote
@@ -469,6 +481,7 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
                 .unwrap();
             poll_until(
                 game,
+                lp,
                 |g| g.client.remote.is_none(),
                 "reconfiguration disconnect",
             );
@@ -485,17 +498,17 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             // 8. Native shutdown from the title without a closing-save request emits
             // one no-player logout in save_for_exit before client_stopping.
             let title = game.new_title(saves.path().to_path_buf());
-            game.show_title(title);
+            game.show_title(lp, title);
             game.client.saved_for_exit = false;
             take();
 
-            game.shut_down();
+            game.shut_down(lp);
             assert_eq!(
                 take(),
                 vec![empty_logout(), Observed::Stopping],
                 "native shutdown at the title emits one no-player logout before client_stopping"
             );
-            game.save_for_exit().unwrap();
+            game.save_for_exit(lp).unwrap();
             assert_eq!(
                 take(),
                 vec![],
@@ -505,22 +518,23 @@ fn client_player_logging_out_fires_once_before_teardown_and_handles_no_player_tr
             // 9. Title Quit uses the closing-save path, then exits the loop without
             // emitting again in shut_down.
             let title = game.new_title(saves.path().to_path_buf());
-            game.show_title(title);
+            game.show_title(lp, title);
             game.client.saved_for_exit = false;
             take();
 
             let ctl = TestLoop {
                 exited: Cell::new(false),
             };
-            game.title_action(Action::Quit).unwrap();
-            game.idle(&ctl);
+            game.title_action(lp, Action::Quit).unwrap();
+            game.idle(lp, &ctl);
             assert!(ctl.exited.get(), "title Quit finishes the closing save");
-            game.shut_down();
+            game.shut_down(lp);
             assert_eq!(
                 take(),
                 vec![empty_logout(), Observed::Stopping],
                 "async title quit emits one no-player logout and does not duplicate on shut_down"
             );
+        });
         });
     });
 }

@@ -4,8 +4,8 @@ How a change gets from a pull request to players: the checks a pull request pass
 automatic releases that follow. Releases are automatic and frequent so the latest Sunrise is always playable.
 Since 2026-10-28 Sunrise ships the **Nightly** instead of `vX.Y.Z` releases (Ludovic's decision; the Team proposed
 it): the batch train builds a Nightly, it is published once its smoke test passed and no `release-blocker` is open,
-and launchers and Nightly servers update to it ([The Nightly and stable releases](#the-nightly-and-stable-releases)). Stable releases (`26.3-<semver>`) are
-published from the approved head of `release/26.3`, which is cut from a green daily's commit and takes later fixes by
+and launchers and Nightly servers update to it ([The Nightly and stable releases](#the-nightly-and-stable-releases)). Stable releases (`<target>-<semver>`, e.g. `26.3-0.1.0`) are
+published from the approved head of `release/<target>`, which is cut from a green daily's commit and takes later fixes by
 pull request, and a server installed on one updates within its line ([Release branches](#release-branches)).
 
 ## Pull request checks
@@ -67,6 +67,44 @@ paths, `lan_e2e`, a screenshot for anything visible) before it merges. Risky mea
 
 Unsure? Add `needs-proof`: it costs a few hours, a broken release costs more.
 
+## Run the function replacement check locally
+
+Run this from the committed game revision you want to test. Use the Rust version in
+`tools/ci/rust-version`, the Linux build dependencies in
+[fn-replace-check.yml](../.github/workflows/fn-replace-check.yml), and
+[prepared `<target>` resources](../README.md#build-from-source) (e.g. `26.3`). Set `FNR_SCRATCH`
+to a fresh absolute directory on your build volume. The launcher and SDK tools
+may download their pinned dependencies. Set `CARGO_BUILD_JOBS` for your machine.
+
+```sh
+(
+  set -eu
+  RUSTUP_TOOLCHAIN=$(cat tools/ci/rust-version)
+  export RUSTUP_TOOLCHAIN
+  scratch=${FNR_SCRATCH:?}
+  python3 tools/prebuilt_game.py build "$scratch/prebuilt" --server
+  python3 tools/prebuilt_game.py pack "$scratch/prebuilt" "$scratch/legs/sdk-leg-server" --with-tool
+  GITHUB_ENV="$scratch/key-env" tools/ci/assemble_sdk_folder.sh \
+    "$scratch/legs" "$scratch/sdk-base" "$(git rev-parse HEAD)"
+  . "$scratch/key-env"
+  export SUNRISE_SDK_TRUSTED_KEY
+  tools/ci/launcher_checkout.sh "$scratch/sunrise-launcher"
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo build --release --locked \
+    --manifest-path "$scratch/sunrise-launcher/Cargo.toml" \
+    --target-dir "$scratch/sunrise-launcher/target"
+  FNR_ROUTE=prebuilt FNR_SIDE=server FNR_MODS='alpha beta' tools/ci/fn_replace_check.sh \
+    "$scratch/sunrise-launcher/target/release/sunrise-launcher" \
+    "$scratch/sdk-base" "$scratch/check" "$PWD/.local/sunrise-client/<target>"
+)
+```
+
+The resource argument enables the dedicated runtime check. The check supplies
+any missing built-in package directories from the verified SDK's runtime slice.
+It boots a scratch world with the default fixtures, sends tick commands and checks that the
+replacement logs `OVERWRITE by fnr_alpha`. The script also verifies that a
+corrupted mod library stops startup before any mod code runs. Allow the
+dedicated server to bind its default port during the run.
+
 ## Parity on main
 
 The [daily run](#daily-run) is the only CI entry point for vanilla parity. It calls `.github/workflows/parity.yml`
@@ -93,11 +131,11 @@ trigger since 2026-11-13.
 
 | | [Dev](#dev) | [Nightly](#nightly-channel) | [Stable](#release-branches) |
 |---|---|---|---|
-| Started by | Root: `release.yml -f kind=dev -f dry_run=false` on `main` | The [daily run](#daily-run), or a dispatch | Root: `nightly-build.yml -f kind=stable` on `release/26.3` |
-| Built from | A commit on `main` with Dev version support and the gate (`lint`, `verify`, `verify-static`) green | The head of `nightly/26.3`, which the daily fast-forwards to each fully green commit; `daily-green` while that branch doesn't exist | The approved head of `release/26.3`, with a fully green daily run on that commit |
+| Started by | Root: `release.yml -f kind=dev -f dry_run=false` on `main` or `dev/<target>` | The [daily run](#daily-run), or a dispatch | Root: `nightly-build.yml -f kind=stable` on `release/<target>` |
+| Built from | A commit on `main` or `dev/<target>` with Dev version support, matching `VERSION_ID`, and the gate (`lint`, `verify`, `verify-static`) green on that same branch | The head of `nightly/<target>`, which the daily fast-forwards to each fully green commit (no fallback to `main` or `daily-green`: the branch must exist on `origin` before publishing) | The approved head of `release/<target>`, with a fully green daily run on that commit |
 | SDK | `release.yml` publishes `sdk-<sha>` first | The daily publishes `sdk-<sha>` first | A daily on the approved commit publishes `sdk-<sha>` first |
-| Tag / title | `dev-<date>-<short>` / `Dev <date> · <short>` | Rolling `nightly` / `Nightly <date> · <short>` | `26.3-<semver>` / `Sunrise 26.3-<semver>` |
-| Signed for (`.sig` / `.v2.sig`) | `dev` / `dev-<date>-<short>` | `nightly` / `nightly-<date>-<short>` | The release tag for both |
+| Tag / title | `dev-<target>-YYYY-MM-DD-<short>` (legacy `dev-YYYY-MM-DD-<short>` on `26.3` until `VERSIONED_26_3_TAGS`) / `Dev <target> YYYY-MM-DD · <short>` (legacy `Dev <date> · <short>` on `26.3`) | Rolling `nightly-<target>` and dated `nightly-<target>-YYYY-MM-DD` (legacy `nightly` on `26.3` until `VERSIONED_26_3_TAGS`) / `Nightly <target> YYYY-MM-DD · <short>` (legacy `Nightly <date> · <short>` on `26.3`) | `<target>-<semver>` / `Sunrise <target>-<semver>` |
+| Signed for (`.sig` / `.v2.sig`) | `dev-<target>` (legacy `dev` on `26.3`) / the release tag (`dev-<target>-YYYY-MM-DD-<short>`, legacy `dev-YYYY-MM-DD-<short>` on `26.3`) | `nightly-<target>` (legacy `nightly` on `26.3`) / `nightly-<date>-<short>` (legacy `26.3`) or versioned build tag | The release tag for both |
 | GitHub release kind | Pre-release, not latest | Pre-release, not latest | Full release, `--latest=false` |
 | Retention | Seven days; the newest is always kept (`nightly.py prune-dev`) | Current `nightly` stays; dated copies are kept for seven days, with at most one per date | Kept permanently |
 | Launcher | From 1.1.3, install by exact tag (`sunrise-launcher install <tag>`); until then, download and verify by hand | Nightly profiles follow `nightly` | Stable profiles read full releases with stable tags |
@@ -106,13 +144,16 @@ trigger since 2026-11-13.
 ### Dev
 
 A Dev build is how a change to packages or platform legs is tested after it merges: none of those jobs runs on a pull
-request. Root dispatches `release.yml` with `kind=dev` on main, for main's head or `-f commit=<sha>` of a
-commit on main. In order:
+request. Root dispatches `release.yml` with `kind=dev` on `main` or `dev/<target>`, for that branch's head or
+`-f commit=<sha>` of a commit on that branch. In order:
 
-1. `decide` (`tools/release_train.py decide --channel dev`) refuses a commit that is not on main, or whose
-   newest dyna-checks main-push run did not pass every gate job (a pending job is not passed). It also refuses
+1. `decide` (`tools/release_train.py decide --channel dev`) refuses a commit that is not on the dispatch branch
+   (`main` or `dev/<target>`), whose `VERSION_ID` in `crates/sunrise-core/src/version.rs` does not match `<target>`
+   on a `dev/<target>` branch (`branch_mc == VERSION_ID`), or whose newest `dyna-checks` push run on that same
+   branch did not pass every gate job (a pending job is not passed). It also refuses
    commits whose source predates the Dev version label. It does not wait for daily tests, `daily-green`,
-   batch rules, a daily cap, a pause or a release-blocker.
+   batch rules, a daily cap, a pause or a release-blocker. Publishing for `<target>` fails closed unless
+   `dev/<target>` exists on `origin` (no fallback to `main`).
 2. `dev` starts `nightly build` with `kind=dev` and that commit at once. Its `pick` re-checks the gate. Then
    `exporters` compiles the Java exporters and checks that they write the same bytes every time
    (`exporters.yml`, `tools/check_prepare_exporters.py`), before any platform leg: a release-failing exporter stops
@@ -143,7 +184,9 @@ commit on main. In order:
    SUNRISE_LAUNCHER_DRAFTS=drafts sunrise-launcher install dev-<date>-<short>   # Sunrise Launcher 1.3.3 and later
    SUNRISE_SDK_BASE=drafts cargo sunrise-mod …                                  # the mod tools, against the draft SDK
    ```
-6. `gh workflow run promote-dev.yml -R sunrise-org/sunrise --ref main -f tag=dev-<date>-<short>` makes them public,
+6. `gh workflow run promote-dev.yml -R sunrise-org/sunrise --ref main -f tag=<dev-tag>` (or `--ref dev/<target>` for a
+   target branch, where `<dev-tag>` is `dev-<target>-YYYY-MM-DD-<short>` or legacy `dev-YYYY-MM-DD-<short>` on `26.3`)
+   makes them public,
    rebuilding nothing: it checks both drafts as launchers check them and that the game carries its SDK's `sdk.json`,
    makes `sdk-<sha>` public, then the game, deletes the Dev builds older than 7 days (never the newest one, and
    never an `sdk-<sha>` SDK), and publishes the SDK's generated modding book (`modding-book-generated.yml`).
@@ -160,8 +203,9 @@ Linux runners instead: Linux against glibc 2.35, Windows and macOS cross-compile
 programs of a cross-built Windows or macOS leg started on GitHub's runner of that platform before anything publishes.
 Unsetting a switch puts its legs back where the variables above send them.
 
-It never touches the `nightly` tag or channel, its rotation, its `nightly-source/` tags or `daily-green`. A dry run
-(the default for a dispatch, and any run off main) starts a `nightly build` dry run, which builds, indexes and
+It never touches the `nightly` / `nightly-<target>` tag or channel, its rotation, its `nightly-source/` tags or
+`daily-green`. A dry run (the default for a dispatch, and any run off the publishing refs `main`, `dev/<target>`,
+`nightly/<target>`, `release/<target>`) starts a `nightly build` dry run, which builds, indexes and
 signs the SDK with a throwaway key (`sdk-publish.yml` with `publish: false`, run only when `sdk-<sha>` does not exist
 yet), builds the game, signs it with a throwaway key and that SDK's index, and publishes nothing; its summary names
 what a real run would publish. Starting with Sunrise Launcher 1.1.3, install Dev builds by exact tag (`sunrise-launcher install <tag>`);
@@ -178,11 +222,11 @@ dispatches it (`-f commit=<sha>`, `-f dry_run=false` to write). One run runs and
 dispatch replaces an older waiting one. The schedule stops when main's head already has a completed real daily run;
 a hand dispatch never does, so it retries a run whose tag move, issues or nightly failed.
 
-Before checking for a scheduled skip or selecting break-glass legs, `resolve` requires a writing daily's tested
+Before checking for a scheduled skip, `resolve` requires a writing daily's tested
 commit to be both reachable from the live dispatch branch and equal to or an ancestor of the immutable dispatch
 SHA (`GITHUB_SHA`). The branch can advance after dispatch, but the run still uses the workflow from that SHA.
-This check applies to full and break-glass writing runs before either can publish an SDK, emit proof or promote
-its tested commit. Dry runs can still resolve a commit outside the dispatch workflow's history without writing.
+This check applies to writing runs before they can publish an SDK, emit proof or promote
+their tested commit. Dry runs can still resolve a commit outside the dispatch workflow's history without writing.
 
 Its legs are the workflows that left main pushes: the ignored-tests data shards (`ignored-tests.yml`),
 `fn-replace-check.yml`, the game's Windows runtime-lease tests (`windows-runtime-leases.yml`), every
@@ -222,10 +266,16 @@ The [parity fuzz report](parity-workflow.md#fuzzing-scenarios) runs separately a
 
 The SDK publishes on its own legs (`sdk`, `machine-sample`, `fn-replace-check`: the summary's `sdk_green`) until a runner with prepared data exists (umceko, 2026-11-16). A red linkage probe fails its `sdk / build linux` or `sdk / build windows` job and blocks publication.
 
-Only a run on `main` with `dry_run` false moves the tag, files issues or publishes; a real run on `release/26.3`
-publishes only its SDK ([Release branches](#release-branches)); any other run prints what it would do. On Sunrise a Nightly ships a commit of main with its dyna-checks gate green and its SDK, `sdk-<sha>`, published
-first on the same commit: a game build without its SDK is never published (owner, 2026-11-17).
-A [Dev build](#dev) (`release.yml -f kind=dev`) needs only dyna-checks' gate on its commit of main.
+Only a run on `main` with `dry_run` false moves the line's green tag or starts a Nightly; real runs on `main`,
+`release/<target>` and `nightly/<target>` publish their SDKs and file their own per-branch issues (`Daily:` /
+`Daily (<target>):` on `main`, `Daily (release/<target>):`, and `Daily (nightly/<target>):`), while non-publishing
+refs print what they would do ([Release branches](#release-branches)). Before
+publishing any public game or SDK release for `<target>`, the protected target branch (`dev/<target>`,
+`nightly/<target>`, `release/<target>`) must exist on `origin` (fail-closed cutover gate; no fallback to `main` or
+`daily-green`). On Sunrise a Nightly ships a commit of `nightly/<target>` with its dyna-checks gate green and its SDK,
+`sdk-<sha>`, published first on the same commit: a game build without its SDK is never published (owner, 2026-11-17).
+A [Dev build](#dev) (`release.yml -f kind=dev`) needs only `dyna-checks`' gate on its commit of `main` or
+`dev/<target>` (with `branch_mc == VERSION_ID` on `dev/<target>`).
 
 ```mermaid
 flowchart LR
@@ -268,7 +318,7 @@ commits) since the commit the published Nightly was built on:
 ### The Nightly and stable releases
 
 Ludovic decided on 2026-10-28 that Sunrise ships the Nightly instead of `vX.Y.Z` game releases; stable releases
-(`26.3-<semver>`, [Release branches](#release-branches)) have joined it since. No `vX.Y.Z` game release is made any
+(`<target>-<semver>`, e.g. `26.3-0.1.0`, [Release branches](#release-branches)) have joined it since. No `vX.Y.Z` game release is made any
 more: the last one stays GitHub's *latest*, so launchers and servers from before the switch (which don't read
 Nightlies) keep a working build until they update themselves. `.github/release-line.txt` still numbers the launcher's releases
 (`launcher@X.Y.Z`).
@@ -476,22 +526,35 @@ Why it exists: the tool shipped only inside each `sdk-<commit>`, so a tool fix r
 
 ## Release branches
 
-Two long-lived branches carry the game version they target (umceko and ari, 2026-11-20); no branch per release.
-The Nightly runs on `main` until `nightly/26.3` exists (see the [startup fallback](#nightly-channel)).
+Three long-lived per-version branches carry each exact Minecraft version `<target>` they target (e.g. `26.3`,
+`26.4`, `26.4.1`; no branch per release). `<target>` is derived from `VERSION_ID` in
+`crates/sunrise-core/src/version.rs` (canonical 2- or 3-part Minecraft version) and asserted fail-closed against
+`<channel>/<target>` branch names (`branch_mc == VERSION_ID`).
+
+**Fail-closed cutover gate.** Before publishing any public game or SDK release for `<target>`, the corresponding
+protected target branch (`dev/<target>`, `nightly/<target>`, `release/<target>`) must exist on `origin`. There is
+no fallback to `main` or `daily-green`.
+
+**Tag naming (D3).** Any `<target> != 26.3` (e.g. `26.4`, `26.4.1`) uses dash-separated versioned tags immediately:
+`nightly-<target>`, `nightly-<target>-YYYY-MM-DD`, and `dev-<target>-YYYY-MM-DD-<short>`. `26.3` remains on legacy
+`nightly` and `dev-YYYY-MM-DD-<short>` tags until `VERSIONED_26_3_TAGS` is enabled after the multi-line launcher
+ships.
 
 | Branch | Moves | Publishes |
 | --- | --- | --- |
-| `main` | merges, as before | Dev builds, `sdk-<sha>`, and the Nightly while `nightly/26.3` doesn't exist |
-| `nightly/26.3` | fast-forwarded by the [daily run](#daily-run) to each fully green commit of main (job `nightly-branch`, the `sunrise-sunny` App's token); only ever forward | the Nightly: its head, under the `nightly` tag and channel as before |
-| `release/26.3` | cut by an owner from a green daily's commit; later commits by pull request (a fix, or a Nightly merged in) | `26.3-<semver>`, by hand, and the `sdk-<sha>` of its own daily runs |
+| `main` | merges, as before | Dev builds, `sdk-<sha>`, and daily runs for the current line (no fallback Nightly when `nightly/<target>` is absent) |
+| `dev/<target>` | branch commits / PRs for `<target>` with `branch_mc == VERSION_ID` | Dev builds (`dev-<target>-YYYY-MM-DD-<short>`, legacy `dev-YYYY-MM-DD-<short>` on `26.3`) and `sdk-<sha>` |
+| `nightly/<target>` | fast-forwarded by the [daily run](#daily-run) to each fully green commit matching `<target>` (job `nightly-branch`, the `sunrise-sunny` App's token); only ever forward | the Nightly: its head, under `nightly-<target>` (legacy `nightly` on `26.3` until `VERSIONED_26_3_TAGS`) |
+| `release/<target>` | cut by an owner from a green daily's commit; later commits by pull request (a fix, or a Nightly merged in) | `<target>-<semver>`, by hand, and the `sdk-<sha>` of its own daily runs |
 
 **The release branch is the trust boundary.** GitHub runs `nightly-build.yml` from the ref it is dispatched on, so a
 stable release's workflow, its checks (`tools/ci/nightly.py`, `tools/release_train.py`) and its signing script
-(`tools/ci/sign_release.sh`) are `release/26.3`'s own. No step can make them independent of that branch: a commit
+(`tools/ci/sign_release.sh`) are `release/<target>`'s own. No step can make them independent of that branch: a commit
 that could change them could change the workflow too. Its stable checks stay independent of the *candidate's built
 code* (the published parent's own `sunrise-stage` judges the mod API, and signatures are checked with OpenSSL against
-main's `release-keys.txt`), but the scripts themselves are only as trustworthy as the branch. So `release/26.3`, and
-every later `release/*`, must have a ruleset before any stable release after 0.1.0, set by Sunrise's owners:
+main's `release-keys.txt`), but the scripts themselves are only as trustworthy as the branch. So each
+`release/<target>` (e.g. `release/26.3`), and every `dev/<target>` and `nightly/<target>`, must have a ruleset
+before any stable release after 0.1.0 (and before enabling `<target>` publishing), set by Sunrise's owners:
 
 - a pull request for every change;
 - one approving review from someone other than the last pusher, with stale approvals dismissed on a new push;
@@ -501,14 +564,16 @@ every later `release/*`, must have a ruleset before any stable release after 0.1
 Code-owner review joins those rules once `.github/CODEOWNERS` names a sunrise-org team: today it names another
 organisation's team, so requiring it would request nobody.
 
-Only these three refs publish or sign: `PUBLISHES` in `tools/release_train.py` says which kind each may publish.
+All four refs per active target line publish or sign: `main`, `dev/<target>`, `nightly/<target>`, and
+`release/<target>`. `PUBLISHES` in `tools/release_train.py` says which kind each may publish.
 Every workflow asks `release_train.py authorize` before it takes a key, an environment or a write: it compares the
 repository, the event (a dispatch), the full ref and the dry-run input exactly, since Actions' own comparisons ignore
 case. A run on any other ref, a case variant, a tag or a pull request's ref is a dry run: it signs with a throwaway key
 and publishes nothing.
 
 Stable and branch-backed Nightly read daily evidence from the run itself, not a tag. The release reader accepts
-only a `daily.yml` dispatch in `sunrise-org/sunrise` from `refs/heads/main` or `refs/heads/release/26.3`. The run
+only a `daily.yml` dispatch in `sunrise-org/sunrise` from `refs/heads/main`, `refs/heads/release/<target>` or
+`refs/heads/nightly/<target>`. The run
 record's short branch name is not enough: GitHub's reference to the local `prebuilt-game-build.yml` must confirm
 the full branch ref and immutable workflow SHA, and the source must be reachable from that branch in the trusted
 origin checkout.
@@ -528,19 +593,19 @@ so a missing output signs and writes nothing.
 
 The release reader runs from the workflow's own ref. Updating it on `main` does not update either release branch:
 
-- **Nightly:** a fully green main daily fast-forwards `nightly/26.3` to its tested commit. The Nightly build gets the
+- **Nightly:** a fully green daily fast-forwards `nightly/<target>` to its tested commit. The Nightly build gets the
   updated reader when that commit contains it, not through an untested manual branch bump.
-- **Stable:** backport the daily writer check and release reader in a separately reviewed PR on `release/26.3`
+- **Stable:** backport the daily writer check and release reader in a separately reviewed PR on `release/<target>`
   before relying on proof where the tested commit differs from the workflow SHA. That backport does not merge
   `main` or enable break-glass on the old stable branch. Stable pick and tag reservation use the branch's reader.
 
 **A stable release** (`nightly-build.yml` with `kind=stable`, `nightly.py pick --kind stable`):
 
 1. builds only the full SHA approved in the release-candidate check (`-f base=<sha>`), which must be the head of
-   `release/26.3` (a missing branch is refused) and have a real daily run that passed every leg on exactly it: main's
-   for the commit the branch was cut at, or the branch's own (`gh workflow run daily.yml --ref release/26.3
+   `release/<target>` (a missing branch is refused) and have a real daily run that passed every leg on exactly it:
+   main's for the commit the branch was cut at, or the branch's own (`gh workflow run daily.yml --ref release/<target>
    -f dry_run=false`, which publishes the commit's SDK, moves no `daily-green` and starts no Nightly; its reds file
-   `bug` issues titled `Daily (release/26.3): …`, apart from main's). The pick step only warns about missing daily evidence or a missing SDK in a dry run;
+   `bug` issues titled `Daily (release/<target>): …`, apart from main's). The pick step only warns about missing daily evidence or a missing SDK in a dry run;
 2. needs `sdk-<sha>` of that commit published first, as a Nightly does;
 3. is held by `RELEASES_PAUSED` and by an open `release-blocker` at the pick, and by a blocker again before publishing;
 4. is tagged `<target>-<release_version>`, which a real run must name: newer than every stable tag on the target,
@@ -550,15 +615,15 @@ The release reader runs from the workflow's own ref. Updating it on `main` does 
    again, then creates the tag at that commit in one write (refused when the tag names another commit), and
    `gh release create --verify-tag` publishes on exactly that tag;
 5. carries a Nightly's assets, with `SHA256SUMS.sig` and `SHA256SUMS.v2.sig` both signed for exactly its tag
-   (`horizon release 26.3-0.1.0`, checked as `signed_digest` checks a release) with the `release` environment's key,
+   (e.g. `horizon release 26.3-0.1.0`, checked as `signed_digest` checks a release) with the `release` environment's key,
    and publishes a full release, not a pre-release, with `--latest=false`: the site's launcher download reads
    GitHub's latest release.
 
 The stable workflow compares each release with its parent, the newest published (not draft, not pre-release) stable
 release before it (`nightly.stable_parent`); the parent's tag must name the commit its own signed
-`sunrise-release.json` names, and a `26.3-*` tag above it with no published release stops every stable release.
+`sunrise-release.json` names, and a `<target>-*` tag (e.g. `26.3-*`) above it with no published release stops every stable release.
 The version must follow the parent: the first release is `0.1.0`, a patch keeps the major and minor, a minor is
-`X.N.0` and a major `N.0.0`. Within the same Minecraft version and Sunrise major version (`26.3-0.x` is one line),
+`X.N.0` and a major `N.0.0`. Within the same Minecraft version and Sunrise major version (e.g. `26.3-0.x` is one line),
 the parent's own `sunrise-stage` judges the mod API, never the candidate's: built from the parent's tree alone (its
 own folder and target, no inherited compiler wrapper or job token), it exports both trees, its export of the parent
 must equal the parent's signed `surface.json`, and it diffs the two exports. A tree it cannot read is refused. The
@@ -581,7 +646,7 @@ The first release of a line has no API restriction. No label, change note or dis
 The mod API surface comparison judges declarations, not behaviour: a vanilla parity fix that leaves the surface
 alone can ship in a patch.
 
-**Content declarations are held by review and tests in the 26.3-0.x line, not by the release check.** A content
+**Content declarations are held by review and tests in the `<target>-0.x` line (e.g. `26.3-0.x`), not by the release check.** A content
 mod's manifest and declarations that loaded in one release of a line load the same in every later patch and minor.
 What shows a change:
 
@@ -600,7 +665,7 @@ Both tests also run in the daily run (`tools/ci/ignored-tests/daily-sunrise-mod-
 daily a stable release needs on its exact commit includes them. `sunrise-mod-package` turns on `serde_json`'s
 `float_roundtrip` itself, so the tests read numbers as every build of the game and the tools does.
 
-The rule on `release/26.3`, enforced by review: every pull request needs an ok from umceko's side at its exact head.
+The rule on `release/<target>`, enforced by review: every pull request needs an ok from umceko's side at its exact head.
 Within a line, entries and golden files are only added: an inherited entry keeps its input, and its golden file
 never changes. A parity fix that would change what an existing declaration loads as, or whether it loads, waits
 for the next line. The release workflow does not compare content declarations and refuses nothing on their account.
@@ -630,80 +695,19 @@ declaration and body digests, a target whose digests differ is listed too, so a 
 shows even when its own signature and source span did not change. If the list doesn't fit in the notes,
 they link to the full list on the release.
 
-Launchers without Stable profiles can only use a `26.3-<semver>` release as a manual download.
+Launchers without Stable profiles can only use a `<target>-<semver>` release (e.g. `26.3-0.1.0`) as a manual download.
 
 ```sh
-gh workflow run "nightly build" --ref release/26.3 -f kind=stable -f dry_run=true -f base=<sha>   # check first
-gh workflow run "nightly build" --ref release/26.3 -f kind=stable -f base=<approved sha> -f release_version=0.1.0
+gh workflow run "nightly build" --ref release/<target> -f kind=stable -f dry_run=true -f base=<sha>   # check first
+gh workflow run "nightly build" --ref release/<target> -f kind=stable -f base=<approved sha> -f release_version=0.1.0
 ```
 
 ## Break-glass patch releases
 
-A stable patch release whose cherry-picks need only part of the daily (agreed by umceko and ari, 2026-11-20). It
-waives the full daily on the release commit and nothing else:
-
-- **One parent.** Every check compares with the same release: the newest published (not draft, not pre-release)
-  stable release on the target before this one (`nightly.stable_parent`). A `26.3-*` tag above it with no published
-  release (an aborted run's, or one pushed by hand) stops every stable release, break-glass or not, until it is
-  published or deleted; with no published stable release there is nothing to patch, and the release takes the full
-  daily.
-- **Two people approve it in GitHub.** `nightly-build.yml` binds one job to each environment in
-  `BREAK_GLASS_APPROVERS` (`tools/release_train.py`), which names each environment's approver by GitHub user id. Each
-  environment has that one person as its required reviewer, deployments only from `release/26.3`, and admin bypass
-  off: GitHub lets any one reviewer of an environment approve, so two people take two environments. The `break-glass`
-  job reads the run's recorded approvals and refuses unless each environment was approved once, by its own approver,
-  a user, with no rejection or second review. Only a run's first attempt counts, since the approvals record has no
-  attempt: `pick` refuses a re-run before anyone is asked, the jobs after the approvals run only in the first
-  attempt, and a new dispatch asks again. Nothing builds, signs or publishes until it passes, and
-  `reserve-stable-tag` checks the approvals again before the tag. No input or variable stands in for an approval.
-- **The changed paths choose the daily legs.** `release_train.break_glass_legs` maps each path that differs between
-  the parent and the release commit (`git diff -z --raw`) to daily legs, by the rows of `BREAK_GLASS_LEGS`, the
-  first matching row deciding. A path no row matches, a symbolic link, a submodule or a name holding a line break
-  means the full daily, and so does any change to the code that judges a release (`release_train.judge_graph`: the
-  crates of its mod API surface, packages and signature and every local crate they build from, through path and
-  workspace dependencies and the root manifest's `[patch]` and `[replace]`), to those two tables, to a
-  `[workspace.dependencies]` entry those crates take, to what the root manifest sets for every crate (its profiles,
-  `[workspace.package]`, `[workspace.lints]` and the resolver: a release profile with debug assertions would turn on
-  the developer SDK key), or to the `Cargo.lock` entries they build from (by version, source with its locked commit,
-  and checksum, and the packages each one depends on, resolved as Cargo writes them; a dependency that names no
-  entry or several counts as a change):
-  the break-glass daily refuses to start and the release refuses to build. The SDK legs sdk-publish waits for always
-  run, since a release ships only after its `sdk-<sha>`. A game crate's or Cargo change runs every leg that tests the
-  game (the ignored-test shards, the Windows rows and the parity harnesses), and the release build's smoke test boots
-  the game headless on the commit. The selected leg markers must all come from one successful release-branch
-  run, with the same workflow provenance and tested-commit ancestry checks as for a full daily.
-- **The gate always applies.** dyna-checks runs on pushes to `release/26.3`, and the release needs `lint`, `verify` and
-  `verify-static` passed on a push of exactly its commit.
-- **Never for** a minor or major release (only a patch of the parent), a commit that is the parent's or doesn't
-  descend from it, a release whose `surface.json` differs from the parent's, a commit whose own newest full daily
-  failed, or a parent whose newest full daily did not pass every leg. `nightly.py stable-mod-api` holds the surface:
-  under break-glass it refuses any change to the published `surface.json`, then builds the parent's own
-  `sunrise-stage` from the parent's tree alone (its own folder and target, no inherited compiler wrapper), which
-  exports both trees itself: the parent's export must equal its published surface and the candidate's must equal the
-  parent's, and its diff must be `identical`. The candidate's own exporter never judges it. It runs in `pick`, before anything is approved,
-  built or signed, and again in `publish` before the tag. A break-glass daily run never counts as a full one, and it
-  files and closes no issue.
-- **Recorded and followed up.** The run's summary and the release notes (a `### Break-glass release` section above
-  the closing disclaimer) name the parent, the legs it passed, why (the `break_glass` input) and who approved it with
-  their comments. Once any stable release is published, `full-daily` dispatches the full daily on the release branch
-  for its commit: a real run, whose reds file `bug` issues titled `Daily (release/26.3): …`. Each commit on
-  `release/26.3` has its own daily queue, so another commit's run never replaces it. A break-glass patch needs its
-  parent's newest full daily created after the parent's publication (strictly: a run created in the same second
-  doesn't count) to have passed, whatever kind of release the
-  parent was; until one has, the next patch can't take this path. If the follow-up was lost, dispatch it again:
-  `gh workflow run daily.yml --ref release/26.3 -f dry_run=false -f commit=<its sha>`.
-
-`pick` checks the rules of `release_train.break_glass_problems` and puts the parent and the selected legs in the run
-summary before either environment asks for approval; `nightly.py reserve-stable-tag` checks the parent (tag and
-commit), the rules and the approvals again right before the tag is made.
-
-```sh
-# 1. The legs the cherry-picks select, on the release branch's head: publishes its SDK, writes nothing else.
-gh workflow run daily.yml --ref release/26.3 -f dry_run=false -f break_glass=true
-# 2. The release, once that run passed: it waits for both approvals before it builds.
-gh workflow run "nightly build" --ref release/26.3 -f kind=stable -f base=<sha> -f release_version=0.1.1 \
-  -f break_glass="<why>"
-```
+Break-glass patch releases are retired (`protect-and-drop-break-glass`). No `break-glass-*` environments or
+`break_glass` workflow inputs exist, `tools/release_train.py` and `tools/ci/nightly.py` fail closed if
+`BREAK_GLASS` is ever passed (including `false` or an empty value), and every stable patch release on
+`release/<target>` requires a completed full daily run on its exact commit.
 
 ## Prebuilt SDK retention design (#3011)
 
@@ -727,7 +731,8 @@ passes for a game release, nor a game release's for an SDK (`sunrise-release-sig
 One publish step ([sdk-publish.yml](../.github/workflows/sdk-publish.yml)), called by the daily run (`sdk-publish`
 in [daily.yml](../.github/workflows/daily.yml)), by a [Dev build](#dev) and by the [SDK workflow](../.github/workflows/prebuilt-game.yml)'s
 hand dispatch, publishes those exact-SHA releases without pruning; it signs through the `release` environment on
-main only, and any other run signs with a throwaway key and publishes nothing. Older `prebuilt-<sha>` releases are
+`main`, `dev/<target>`, `nightly/<target>`, and `release/<target>` only, and any other run signs with a throwaway key
+and publishes nothing. Older `prebuilt-<sha>` releases are
 outside it and are removed by hand.
 These workflows currently have separate concurrency groups (`nightly-build` and `prebuilt-game`): the two
 publication-time checks alone would not make concurrent deletion safe.
@@ -871,9 +876,12 @@ names. Everything that downloads matches the asset's name, which is unchanged.
 
 ## Nightly channel
 
-On Sunrise, a Nightly builds only the head of `nightly/26.3`, with daily run evidence and a green dyna-checks
-main-push gate on that exact commit. Before `nightly/26.3` exists, the startup fallback instead takes the commit
-named by `daily-green` and requires its main-push gate; it does not read daily run evidence. The owner may grant a
+On Sunrise, a Nightly builds only the head of `nightly/<target>`, with daily run evidence, matching `VERSION_ID`
+(`branch_mc == VERSION_ID`), and a green `dyna-checks` push gate on that exact commit. The protected `nightly/<target>`
+branch must exist on `origin` before publishing (fail-closed cutover gate; there is no fallback to `main` or
+`daily-green`). For `<target> != 26.3`, Nightly uses `nightly-<target>` and `nightly-<target>-YYYY-MM-DD` tags
+immediately; `26.3` remains on legacy `nightly` until `VERSIONED_26_3_TAGS` is enabled after the multi-line launcher
+ships. The owner may grant a
 one-time exception for another commit of main: root then runs `gh workflow run release.yml -f kind=nightly -f dry_run=false -f commit=<full sha>
 -f exception="<who, when, why>"` (or `nightly-build.yml` with `base` and `exception`), and the run names the grant in
 a warning. A grant names its commit in full; a blank one is no grant. The commit's SDK, `sdk-<sha>`, is published

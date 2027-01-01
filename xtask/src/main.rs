@@ -6,10 +6,6 @@
 //! them to its own), and PLAY.txt. It holds none of Minecraft's files: players prepare those
 //! from their own copy. .github/workflows/release.yml makes the release folders with it.
 //!
-//! `package-server ENGINE OUTDIR`: a server folder (docs/server.md): the server build of the game
-//! (`cargo build --release -p sunrise-game --no-default-features`, without sound or controllers)
-//! as sunrise-engine, with sunrise-prepare and sunrise-server from beside it and the same sources.
-//!
 //! `tokens`: writes `crates/sunrise-theme/tokens.css`, the design tokens of `crates/sunrise-theme` as CSS
 //! custom properties (a sunrise-theme test fails when the file is out of date).
 //!
@@ -400,6 +396,7 @@ fn package(binary: &Path, out: &Path, game: bool) -> Result<(), String> {
     copy(&play, &out.join("PLAY.txt"))
 }
 
+/// `package-server ENGINE OUTDIR`: a server folder: docs/server.md's server build as sunrise-engine, sunrise-prepare, sunrise-server and the sources.
 fn package_server(engine: &Path, out: &Path, game: bool) -> Result<(), String> {
     preflight("package-server", engine)?;
     let repo = new_folder(out)?;

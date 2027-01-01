@@ -3,16 +3,17 @@
 //! the ridden movement and jump, offspring stats and `AbstractEquineModel`.
 use super::finalize::{Attr, base_value, set_base};
 use super::{
-    Mob, MobEvent, MobWorld, Seen, Species,
+    Mob, MobEvent, MobRides, MobSyncedRef, MobSyncedWork, MobWorld, Seen, Species,
     anim::{Poses, State},
     goals::{
         Breed, Cx, Float, FollowParent, Goal, LookAtPlayer, MOVE, Panic, RandomLookAround, Stroll,
         Tempt, goal_clone,
     },
 };
+use crate::store::base::{BaseFlags, EntityBase};
 use std::f32::consts::PI;
 use sunrise_core::geometry::Vec3;
-use sunrise_core::geometry::trig::Mth;
+use sunrise_core::geometry::trig::{DEG_TO_RAD, Mth};
 use sunrise_core::random::RandomSource;
 use sunrise_world::native_load_context::LoopContext;
 
@@ -89,26 +90,42 @@ pub(crate) fn saved_variant(loaded: Option<i32>, coat: u8, markings: u8) -> i32 
         .unwrap_or(i32::from(coat) | i32::from(markings) << 8)
 }
 
-pub fn is_equine(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Horse
-            | Species::Donkey
-            | Species::Mule
-            | Species::SkeletonHorse
-            | Species::ZombieHorse
-            | Species::Camel
-            | Species::CamelHusk
-            | Species::Llama
-            | Species::TraderLlama
-    )
-}
+/// `AbstractHorse` without its camels: the horses that rear and step with `playStepSound`.
+const HORSES: [Species; 5] = [
+    Species::Horse,
+    Species::Donkey,
+    Species::Mule,
+    Species::SkeletonHorse,
+    Species::ZombieHorse,
+];
+/// The horses `Horse.getBreedOffspring` and `randomizeAttributes` roll health for.
+const HEALTH_ROLLERS: [Species; 3] = [Species::Horse, Species::Donkey, Species::Mule];
+/// The horses whose `randomizeAttributes` rolls a jump strength.
+const JUMP_ROLLERS: [Species; 3] = [Species::Horse, Species::SkeletonHorse, Species::ZombieHorse];
 /// `AbstractChestedHorse`: donkeys, mules and llamas.
-pub(crate) fn is_chested(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Donkey | Species::Mule | Species::Llama | Species::TraderLlama
-    )
+const CHESTED: [Species; 4] = [
+    Species::Donkey,
+    Species::Mule,
+    Species::Llama,
+    Species::TraderLlama,
+];
+/// The mounts that are an `AbstractHorse` (`Camel` and `CamelHusk` extend it too).
+const ABSTRACT_HORSES: [Species; 9] = [
+    Species::Horse,
+    Species::Donkey,
+    Species::Mule,
+    Species::SkeletonHorse,
+    Species::ZombieHorse,
+    Species::Camel,
+    Species::CamelHusk,
+    Species::Llama,
+    Species::TraderLlama,
+];
+pub fn is_equine(s: Species) -> bool {
+    ABSTRACT_HORSES.contains(&s)
+}
+pub fn is_chested(s: Species) -> bool {
+    CHESTED.contains(&s)
 }
 /// `Entity.canSprint`: false everywhere but the camel (`Camel.canSprint`). A
 /// rider's `LocalPlayer.isSprintingPossible` asks its vehicle.
@@ -138,14 +155,7 @@ pub fn modify_temper(m: &mut Mob, amount: i32) -> i32 {
 }
 /// `canPerformRearing`: every `AbstractHorse` but llamas (and camels).
 fn can_rear(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Horse
-            | Species::Donkey
-            | Species::Mule
-            | Species::SkeletonHorse
-            | Species::ZombieHorse
-    )
+    HORSES.contains(&s)
 }
 /// `AbstractHorse.getPassengerAttachmentPoint`: what it adds to its seat
 /// before the yaw turns it. A horse up on its hind legs slides its rider back
@@ -166,21 +176,28 @@ pub(crate) fn immobile(m: &Mob) -> bool {
 }
 /// `AbstractHorse.onElasticLeashPull`: a lead pulled taut ends the horse's
 /// grazing, and `Camel.onElasticLeashPull` stands a sitting camel up.
-pub(crate) fn on_elastic_leash_pull(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+pub(crate) fn on_elastic_leash_pull(
+    m: &mut Mob,
+    base: &EntityBase,
+    w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) {
     if grazes(m.species()) {
         m.extra.flag = false;
     }
     if super::camel::is_camel(m.species()) {
-        super::camel::on_elastic_leash_pull(m, w, events);
+        super::camel::on_elastic_leash_pull(m, base, w, events);
     }
 }
 /// `AbstractHorse.getJumpSound` (`playJumpSound` plays it at 0.4): the donkey
 /// and the mule have their own, and a skeleton horse in water splashes.
-pub fn jump_sound(m: &Mob) -> &'static str {
+pub fn jump_sound(m: &Mob, base: &EntityBase) -> &'static str {
     match m.species() {
         Species::Donkey => "entity.donkey.jump",
         Species::Mule => "entity.mule.jump",
-        Species::SkeletonHorse if m.fluids.in_water => "entity.skeleton_horse.jump_water",
+        Species::SkeletonHorse if base.flags.contains(BaseFlags::IN_WATER) => {
+            "entity.skeleton_horse.jump_water"
+        }
         _ => "entity.horse.jump",
     }
 }
@@ -242,7 +259,7 @@ pub fn register(m: &mut Mob) {
 /// the jump, zombie horses a smaller jump and their own speed. The health and
 /// speed are attribute bases (`setBaseValue`), so the server syncs them to
 /// the clients that draw the mount's hearts.
-pub fn finalize(m: &mut Mob, r: &mut impl RandomSource) {
+pub fn finalize(m: &mut Mob, synced: &mut MobSyncedWork, r: &mut impl RandomSource) {
     let species = m.species();
     // Horse.finalizeSpawn picks the coat and markings before it calls
     // AbstractHorse.finalizeSpawn, which randomizes the attributes.
@@ -250,7 +267,7 @@ pub fn finalize(m: &mut Mob, r: &mut impl RandomSource) {
         m.extra.variant = r.next_int_bound(7).unwrap_or(0) as u8;
         m.extra.variant2 = r.next_int_bound(5).unwrap_or(0) as u8;
     }
-    let health = matches!(species, Species::Horse | Species::Donkey | Species::Mule).then(|| {
+    let health = HEALTH_ROLLERS.contains(&species).then(|| {
         15.0 + r.next_int_bound(8).unwrap_or(0) as f32 + r.next_int_bound(9).unwrap_or(0) as f32
     });
     let mut speed = None;
@@ -284,13 +301,10 @@ pub fn finalize(m: &mut Mob, r: &mut impl RandomSource) {
     if let Some(speed) = speed {
         set_base(m, Attr::MovementSpeed, speed);
     }
-    if matches!(
-        species,
-        Species::Horse | Species::SkeletonHorse | Species::ZombieHorse
-    ) {
+    if JUMP_ROLLERS.contains(&species) {
         set_base(m, Attr::JumpStrength, m.extra.vector[0]);
     }
-    m.health = m.attrs.max_health;
+    synced.set_health(m.attrs.max_health);
 }
 /// `AbstractHorse.createOffspringAttribute`.
 pub fn offspring(a: f64, b: f64, min: f64, max: f64, r: &mut impl RandomSource) -> f64 {
@@ -344,10 +358,7 @@ pub(crate) fn breed_offspring(m: &mut Mob, partner: &Seen) -> Option<Offspring> 
     if super::llama::is_llama(m.species()) {
         return Some(super::llama::breed_offspring(m, partner));
     }
-    if !matches!(
-        m.species(),
-        Species::Horse | Species::Donkey | Species::Mule
-    ) {
+    if !HEALTH_ROLLERS.contains(&m.species()) {
         return None;
     }
     let mut variant = 0;
@@ -380,10 +391,11 @@ pub(crate) fn breed_offspring(m: &mut Mob, partner: &Seen) -> Option<Offspring> 
     })
 }
 /// Apply the goal's inheritance without advancing either parent's random.
-pub fn apply_offspring(child: &mut Mob, o: &Offspring) {
+pub fn apply_offspring(child: &mut Mob, synced: &mut MobSyncedWork, o: &Offspring) {
     set_base(child, Attr::MaxHealth, f64::from(o.attributes.max_health));
-    child.health = o.attributes.max_health;
+    synced.set_health(o.attributes.max_health);
     child.extra.vector[0] = o.attributes.jump;
+    set_base(child, Attr::JumpStrength, o.attributes.jump);
     set_base(child, Attr::MovementSpeed, o.attributes.speed);
     child.extra.variant = o.variant;
     child.extra.variant2 = o.variant2;
@@ -408,18 +420,6 @@ pub fn controlled(m: &Mob) -> bool {
         // a player never does, whatever a (mod) mob keeps as its saddle (#13973).
         _ => false,
     }
-}
-/// Saddled equines (not llamas), pigs and striders: the controlling player
-/// moves the mount on their own client
-/// (`Entity.isLocalInstanceAuthoritative`, `LivingEntity.travelRidden`) and
-/// sends the moves (`ServerboundMoveVehiclePacket`).
-pub fn moved_by_rider(s: Species) -> bool {
-    matches!(s, Species::Pig | Species::Strider) || (is_equine(s) && !super::llama::is_llama(s))
-}
-/// A server's mount that its rider's client moves: `travelRidden` without
-/// `canSimulateMovement` turns it (`tickRidden`) and stops it there.
-pub fn moved_by_client(m: &Mob) -> bool {
-    moved_by_rider(m.species()) && m.rider.is_some_and(|r| r.client) && controlled(m)
 }
 /// `ItemBasedSteering.boost`: 140 to 980 ticks of extra speed.
 pub fn boost(m: &mut Mob) -> bool {
@@ -468,9 +468,13 @@ impl Goal for MountPanic {
         self.0.stop(m, cx)
     }
 }
+/// A mob, not a player, is the first passenger (the `isMobControlled` overrides read this).
+pub(crate) fn mob_passenger(m: &Mob, id: u32, rides: &dyn MobRides) -> bool {
+    m.rider.is_none() && rides.first_passenger(id).is_some()
+}
 /// `ZombieHorse.isMobControlled`: a mob on its back keeps it from bolting.
-fn mob_controlled_rider(m: &Mob) -> bool {
-    m.species() == Species::ZombieHorse && m.extra.rider.is_some()
+fn mob_controlled_rider(m: &Mob, id: u32, rides: &dyn MobRides) -> bool {
+    m.species() == Species::ZombieHorse && mob_passenger(m, id, rides)
 }
 /// `RunAroundLikeCrazyGoal`: an untamed horse with a rider bolts about until
 /// it is tamed (temper) or throws the rider off.
@@ -494,24 +498,26 @@ impl Goal for RunAroundLikeCrazy {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         // `RunAroundLikeCrazyGoal.canUse`: `!isMobControlled() && !isTamed()
         // && isVehicle()`; `isVehicle` is any rider, not only the player.
-        if m.extra.tame || mob_controlled_rider(m) || !is_vehicle(m) {
+        let id = cx.base.id.get();
+        if m.extra.tame || mob_controlled_rider(m, id, cx.w.rides) || !is_vehicle(m, id, cx.w.rides)
+        {
             return false;
         }
         // `DefaultRandomPos.getPos(horse, 5, 4)`: ten filtered attempts, the
         // best walk-target value wins.
-        self.pos = m.default_random_pos(cx.w, 5, 4);
+        self.pos = m.default_random_pos(cx.base, cx.w, 5, 4);
         self.pos.is_some()
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(t) = self.pos {
-            m.nav_move_to(cx.w, t, 1.2);
+            m.nav_move_to(cx.base, cx.synced.read(), cx.w, t, 1.2);
         }
     }
     #[inline]
-    fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         // `canContinueToUse` has no `isMobControlled` check (RunAroundLikeCrazyGoal:47).
-        !m.extra.tame && !m.ai.nav.is_done() && is_vehicle(m)
+        !m.extra.tame && !m.ai.nav.is_done() && is_vehicle(m, cx.base.id.get(), cx.w.rides)
     }
     #[inline]
     fn every_tick(&self) -> bool {
@@ -533,18 +539,25 @@ impl Goal for RunAroundLikeCrazy {
             if !cx.w.asks_animal_tame {
                 m.extra.tame = true;
             }
-            cx.events.push(MobEvent::Tamed { mob: m.core.id });
+            cx.events.push(MobEvent::Tamed {
+                mob: cx.base.id.get(),
+            });
             return;
         }
-        refuse_rider(m, cx.events);
+        refuse_rider(m, cx.base, cx.synced.read(), cx.events);
     }
 }
 /// `RunAroundLikeCrazyGoal.tick`'s failed taming: `modifyTemper(5)`, the
 /// rider thrown off (with entity event 6) and `makeMad`.
-pub fn refuse_rider(m: &mut Mob, events: &mut Vec<MobEvent>) {
+pub fn refuse_rider(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    events: &mut Vec<MobEvent>,
+) {
     modify_temper(m, 5);
-    events.push(MobEvent::Buck { mob: m.core.id });
-    make_mad(m, events);
+    events.push(MobEvent::Buck { mob: base.id.get() });
+    make_mad(m, base, synced, events);
 }
 /// `AbstractHorse.standIfPossible`: `setStanding(20)` (which also stops the
 /// eating) when `canPerformRearing`.
@@ -562,7 +575,12 @@ pub(crate) fn after_hurt_server(m: &mut Mob) {
     }
 }
 /// `AbstractHorse.makeMad`: rear with the angry sound (`makeSound`).
-pub fn make_mad(m: &mut Mob, events: &mut Vec<MobEvent>) {
+pub fn make_mad(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    events: &mut Vec<MobEvent>,
+) {
     if m.extra.counter > 0 {
         return;
     }
@@ -577,7 +595,7 @@ pub fn make_mad(m: &mut Mob, events: &mut Vec<MobEvent>) {
         _ if m.is_baby() => "entity.baby_horse.angry",
         _ => "entity.horse.angry",
     };
-    m.voice(sound, events);
+    m.voice(base, synced, sound, events);
 }
 /// What `Horse`, `AbstractChestedHorse` (donkeys, mules, llamas) and
 /// `ZombieHorse.mobInteract` do with a held item before
@@ -595,6 +613,8 @@ pub enum HeldItem {
 /// check). An untamed mount is made mad here.
 pub fn held_item(
     m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
     item: &str,
     sneaking: bool,
     dandelion: bool,
@@ -627,7 +647,7 @@ pub fn held_item(
     if m.extra.tame {
         return None;
     }
-    make_mad(m, events);
+    make_mad(m, base, synced, events);
     Some(HeldItem::Refused)
 }
 /// `RandomStandGoal`.
@@ -664,38 +684,42 @@ impl Goal for RandomStand {
         stand_if_possible(m);
         // playStandSound: getAmbientStandSound is the ambient sound, plain
         // playSound(sound) at volume and pitch 1.
-        let sound = super::entity_sounds::voices(m)[0];
-        let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+        let sound = super::entity_sounds::voices(m, cx.base, cx.synced.read())[0];
+        let at = [
+            cx.base.position().x,
+            cx.base.position().y,
+            cx.base.position().z,
+        ];
         cx.events.push(MobEvent::Sound(sound, at, 1.0, 1.0));
     }
 }
 /// Horses that step with `AbstractHorse.playStepSound` (llamas and camels
 /// have their own).
 pub(crate) fn hoof_steps(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Horse
-            | Species::Donkey
-            | Species::Mule
-            | Species::SkeletonHorse
-            | Species::ZombieHorse
-    )
+    HORSES.contains(&s)
 }
-/// `Entity.isVehicle`: someone on its back, the player steering it
-/// (`rider`) or a mob that boarded it (`extra.rider`).
-pub fn is_vehicle(m: &Mob) -> bool {
-    m.rider.is_some() || m.extra.rider.is_some()
+/// `Entity.isVehicle`: someone on its back, the player steering it (`rider`) or any passenger in the level's riding graph.
+pub fn is_vehicle(m: &Mob, id: u32, rides: &dyn MobRides) -> bool {
+    is_vehicle_with(m, rides.first_passenger(id))
+}
+/// `is_vehicle` with the level's first passenger already resolved.
+pub(crate) fn is_vehicle_with(m: &Mob, first_passenger: Option<u32>) -> bool {
+    m.rider.is_some() || first_passenger.is_some()
 }
 /// `SkeletonHorse.getSwimSound`: an undead horse splashes its own way. In the
 /// water it swims; on the ground a horse with nobody on it splashes, and a
 /// ridden one counts on the same `gallopSoundCounter` its hoof steps use, so
 /// it splashes for the first five steps, then gallops through the water every
 /// third and swims in between.
-pub(crate) fn skeleton_horse_swim_sound(m: &mut Mob) -> &'static str {
-    if !m.ground.on_ground {
+pub(crate) fn skeleton_horse_swim_sound(
+    m: &mut Mob,
+    base: &EntityBase,
+    ridden: bool,
+) -> &'static str {
+    if !base.flags.contains(BaseFlags::ON_GROUND) {
         return "entity.skeleton_horse.swim";
     }
-    if !is_vehicle(m) {
+    if !ridden {
         return "entity.skeleton_horse.step_water";
     }
     m.ai.steps.gallop += 1;
@@ -711,11 +735,11 @@ pub(crate) fn skeleton_horse_swim_sound(m: &mut Mob) -> &'static str {
 /// `SkeletonHorse.playSwimSound`: a skeleton horse standing on the ground
 /// splashes at 0.3, and one in the water at `min(0.1, f * 25.0)` - which
 /// saturates at 0.1 for any speed a swim sound plays at.
-pub(crate) fn swim_volume(m: &Mob, f: f32) -> f32 {
+pub(crate) fn swim_volume(m: &Mob, base: &EntityBase, f: f32) -> f32 {
     if m.species() != Species::SkeletonHorse {
         return f;
     }
-    if m.ground.on_ground {
+    if base.flags.contains(BaseFlags::ON_GROUND) {
         0.3
     } else {
         (f * 25.0).min(0.1)
@@ -727,6 +751,7 @@ pub(crate) fn swim_volume(m: &Mob, f: f32) -> f32 {
 /// Donkeys and mules never gallop (`canGallop`).
 pub fn play_step(
     m: &mut Mob,
+    base: &EntityBase,
     w: &MobWorld,
     pos: [i32; 3],
     state: sunrise_world::registry::BlockStateId,
@@ -746,9 +771,9 @@ pub fn play_step(
     } else {
         state
     };
-    let sound_type = &w.block_sound_type(m, pos, state, mod_api::BlockSoundCause::Step);
+    let sound_type = &w.block_sound_type(m, base, pos, state, mod_api::BlockSoundCause::Step);
     let (volume, pitch) = (sound_type.volume, sound_type.pitch);
-    let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+    let at = [base.position().x, base.position().y, base.position().z];
     let baby = m.is_baby();
     let can_gallop = !matches!(m.species(), Species::Donkey | Species::Mule);
     if m.rider.is_some() && can_gallop {
@@ -801,7 +826,12 @@ fn is_wood_sound_type(identity: mod_api::BlockSoundTypeIdentity) -> bool {
     matches!(identity, Wood | NetherWood | Stem | CherryWood | BambooWood)
 }
 /// The mount takes its rider's input (`getRiddenInput`, `tickRidden`).
-pub fn ridden_step(m: &mut Mob, context: &LoopContext) {
+pub fn ridden_step(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: MobSyncedRef<'_>,
+    context: &LoopContext,
+) {
     let Some(r) = m.rider else {
         return;
     };
@@ -811,26 +841,26 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext) {
     }
     // AbstractNautilus.tickRidden turns half way toward the rider.
     if super::nautilus::is_nautilus(m.species()) {
-        return super::nautilus::ridden(m);
+        return super::nautilus::ridden(m, base, synced);
     }
     if m.species() == Species::HappyGhast {
-        return super::happy_ghast::ridden(m);
+        return super::happy_ghast::ridden(m, base);
     }
     // AbstractHorse.tickRidden: setRot(getRiddenRotation), then the body and
     // head turn with it. A camel that refuses to move keeps its rotation
     // (Camel.getRiddenRotation).
-    if !(super::camel::is_camel(m.species()) && super::camel::refuse_to_move(m)) {
-        m.yaw = r.yaw;
-        m.head_pitch = r.pitch * 0.5;
+    if !(super::camel::is_camel(m.species()) && super::camel::refuse_to_move(m, base)) {
+        base.yaw = r.yaw;
+        base.pitch = r.pitch * 0.5;
     }
-    m.body_yaw = m.yaw;
-    m.head_yaw = m.yaw;
+    m.body_yaw = base.yaw;
+    m.head_yaw = base.yaw;
     m.ai.nav.stop();
 
     if matches!(m.species(), Species::Pig | Species::Strider) {
         // Pig/Strider: always forward along the rider's look, at a fraction
         // of the movement speed, boosted by the stick.
-        m.head_pitch = r.pitch * 0.5;
+        base.pitch = r.pitch * 0.5;
         // Strider.getRiddenSpeed: slower while it shivers out of the warmth.
         let factor = if m.species() == Species::Pig {
             0.225
@@ -843,7 +873,7 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext) {
         // travelRidden: setSpeed(getRiddenSpeed), then travel(getRiddenInput);
         // the input is set after the speed (Mob.setSpeed also sets zza).
         // getAttributeValue(MOVEMENT_SPEED): with the cold strider's modifier.
-        m.set_speed((m.movement_speed() * factor) as f32 * boost);
+        m.set_speed((m.movement_speed(synced) * factor) as f32 * boost);
         m.ai.xxa = 0.0;
         m.ai.zza = 1.0;
         return;
@@ -851,11 +881,11 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext) {
     if super::camel::is_camel(m.species()) {
         // Camel.tickRidden / getRiddenInput: forward stands it up once a pose
         // transition is over; no input while sitting; the jump is a dash.
-        if r.forward > 0.0 && super::camel::sitting(m) && !super::camel::in_transition(m) {
+        if r.forward > 0.0 && super::camel::sitting(m) && !super::camel::in_transition(m, base) {
             let mut ev = Vec::new();
-            super::camel::stand_up(m, &mut ev);
+            super::camel::stand_up(m, base, &mut ev);
         }
-        if super::camel::refuse_to_move(m) {
+        if super::camel::refuse_to_move(m, base) {
             m.ai.xxa = 0.0;
             m.ai.zza = 0.0;
             return;
@@ -870,12 +900,12 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext) {
         } else {
             0.0
         };
-        m.set_speed(m.movement_speed() as f32 + bonus);
+        m.set_speed(m.movement_speed(synced) as f32 + bonus);
         m.ai.xxa = r.strafe * 0.5;
         m.ai.zza = forward;
         if r.jump > 0.0 {
             let mut ev = Vec::new();
-            if super::camel::dash(m, context, r.jump, &mut ev)
+            if super::camel::dash(m, base, synced, context, r.jump, &mut ev)
                 && let Some(rider) = m.rider.as_mut()
             {
                 rider.jump = 0.0;
@@ -886,7 +916,11 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext) {
     // AbstractHorse.getRiddenInput: no input on the ground while rearing,
     // unless a jump let it slide.
     let standing = m.extra.counter > 0;
-    if m.ground.on_ground && r.jump == 0.0 && standing && !m.extra.stand_sliding {
+    if base.flags.contains(BaseFlags::ON_GROUND)
+        && r.jump == 0.0
+        && standing
+        && !m.extra.stand_sliding
+    {
         m.ai.xxa = 0.0;
         m.ai.zza = 0.0;
         return;
@@ -896,20 +930,21 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext) {
     } else {
         r.forward
     };
-    let speed = m.movement_speed() as f32;
+    let speed = m.movement_speed(synced) as f32;
     m.set_speed(speed);
     m.ai.xxa = r.strafe * 0.5;
     m.ai.zza = forward;
-    if m.ground.on_ground && r.jump > 0.0 {
+    if base.flags.contains(BaseFlags::ON_GROUND) && r.jump > 0.0 {
         // executeRidersJump
         let impulse = m.extra.vector[0] as f32 * r.jump;
-        m.core.velocity.y = f64::from(impulse);
+        base.velocity.y = f64::from(impulse);
         if forward > 0.0 {
-            let (s, c) = (m.yaw.to_radians().msin(), m.yaw.to_radians().mcos());
-            m.core.velocity.x += f64::from(-0.4 * s * r.jump);
-            m.core.velocity.z += f64::from(0.4 * c * r.jump);
+            let yaw = base.yaw * DEG_TO_RAD;
+            let (s, c) = (yaw.msin(), yaw.mcos());
+            base.velocity.x += f64::from(-0.4 * s * r.jump);
+            base.velocity.z += f64::from(0.4 * c * r.jump);
         }
-        m.living_jumped(context);
+        m.living_jumped(base, context);
         if let Some(rider) = m.rider.as_mut() {
             rider.jump = 0.0;
         }
@@ -931,26 +966,32 @@ pub fn tail_tick(m: &mut Mob) {
 }
 /// `AbstractHorse.aiStep` and `tick`: healing, grazing, the rear and the
 /// eating/standing/mouth animations.
-pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+pub fn ai_step(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: &mut MobSyncedWork,
+    w: &MobWorld,
+    events: &mut Vec<MobEvent>,
+) {
     if super::camel::is_camel(m.species()) {
         // Camel.aiStep runs AbstractHorse.aiStep first, and its followMommy is
         // the last thing that does.
-        follow_mommy(m, w);
-        return super::camel::ai_step(m, events);
+        follow_mommy(m, base, synced.read(), w);
+        return super::camel::ai_step(m, base, events);
     }
     if super::llama::is_llama(m.species()) {
-        follow_mommy(m, w);
-        return super::llama::ai_step(m, w);
+        follow_mommy(m, base, synced.read(), w);
+        return super::llama::ai_step(m, base, synced, w);
     }
-    if m.alive() && m.random.next_int_bound(900).unwrap_or(1) == 0 && m.death_time == 0 {
-        m.heal(w.loop_context, &|| w.side.hit_reads(), 1.0);
+    if synced.alive() && m.random.next_int_bound(900).unwrap_or(1) == 0 && m.death_time == 0 {
+        m.heal(base, synced, w.loop_context, &|| w.side.hit_reads(), 1.0);
     }
     // Grazing (canEatGrass: horses and donkeys alike).
-    if m.alive() && m.rider.is_none() {
+    if synced.alive() && m.rider.is_none() {
         let below = w.facts.get(w.world.block(
-            m.core.position.x.floor() as i32,
-            (m.core.position.y - 0.5).floor() as i32,
-            m.core.position.z.floor() as i32,
+            base.position().x.floor() as i32,
+            (base.position().y - 0.5).floor() as i32,
+            base.position().z.floor() as i32,
         ));
         if !m.extra.flag
             && m.random.next_int_bound(300).unwrap_or(1) == 0
@@ -969,7 +1010,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     }
     stand_tick(m);
     animate(m);
-    follow_mommy(m, w);
+    follow_mommy(m, base, synced.read(), w);
 }
 
 /// `AbstractHorse.aiStep`'s last call, `followMommy`: a bred foal that is not
@@ -978,14 +1019,14 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 /// `this.distanceToSqr(mommy) > 4.0`). `PathNavigation.createPath(entity, 0)`
 /// installs that path and leaves the navigation's speed modifier alone, so the
 /// foal walks it at whatever speed its goals last asked for.
-pub(crate) fn follow_mommy(m: &mut Mob, w: &MobWorld) {
+pub(crate) fn follow_mommy(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>, w: &MobWorld) {
     if !m.extra.bred || !m.is_baby() || m.extra.flag {
         return;
     }
-    let at = m.core.position;
+    let at = base.position();
     // `MOMMY_TARGETING`'s range is 16 from the foal's position, and the search
     // box is its own bounding box inflated by the same 16.
-    let area = m.bounds().inflate(Vec3::new(16.0, 16.0, 16.0));
+    let area = m.bounds(base).inflate(Vec3::new(16.0, 16.0, 16.0));
     let mommy = w
         .others_near(area)
         .filter(|o| {
@@ -1007,8 +1048,8 @@ pub(crate) fn follow_mommy(m: &mut Mob, w: &MobWorld) {
         return;
     }
     let speed = m.ai.nav.speed_modifier;
-    let path = m.create_path_to_entity(w, [mommy.x, mommy.y, mommy.z], 0);
-    m.nav_move_to_path(w, path, speed);
+    let path = m.create_path_to_entity(base, synced, w, [mommy.x, mommy.y, mommy.z], 0);
+    m.nav_move_to_path(base, w, path, speed);
 }
 /// `AbstractHorse.tick`: the stand counter runs down to `clearStanding`. It is
 /// in `tick`, not `aiStep`, so a horse with no AI stops rearing too.
@@ -1105,7 +1146,7 @@ pub fn model_name(s: Species) -> &'static str {
     }
 }
 /// `AbstractEquineModel.setupAnim` with the adult and baby offsets.
-pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
+pub fn anim(m: &Mob, base: &EntityBase, s: &State, p: &mut Poses) {
     let baby = m.is_baby();
     let donkey = matches!(m.species(), Species::Donkey | Species::Mule);
     // Leg/tail/head parameters (getLeg*, getTailXRotOffset).
@@ -1115,7 +1156,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
         (true, true) => (PI / 3.0, 1.0, 0.5, 0.0, -PI / 4.0),
     };
     let clamped = s.y_rot.clamp(-20.0, 20.0);
-    let mut head_x = s.x_rot.to_radians();
+    let mut head_x = s.x_rot * DEG_TO_RAD;
     let (speed, pos) = (s.speed, s.pos);
     if speed > 0.2 {
         head_x += (pos * 0.8).mcos() * 0.15 * speed;
@@ -1124,7 +1165,11 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     let standing = m.anim.lerp(STAND, s.partial);
     let istand = 1.0 - standing;
     let feeding = m.anim.lerp(MOUTH, s.partial);
-    let in_water = if m.fluids.in_water { 0.2 } else { 1.0 };
+    let in_water = if base.flags.contains(BaseFlags::IN_WATER) {
+        0.2
+    } else {
+        1.0
+    };
     let leg1 = (in_water * pos * 0.6662 + PI).mcos();
     let leg_x = leg1 * 0.8 * speed;
     let base = (1.0 - standing.max(eating)) * (PI / 6.0 + head_x + feeding * s.age.msin() * 0.05);
@@ -1134,7 +1179,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     );
     p.yrot(
         "head_parts",
-        standing * clamped.to_radians() + (1.0 - standing.max(eating)) * clamped.to_radians(),
+        standing * clamped * DEG_TO_RAD + (1.0 - standing.max(eating)) * clamped * DEG_TO_RAD,
     );
     // animateHeadPartsPlacement
     {
@@ -1196,7 +1241,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     if baby && donkey {
         // BabyDonkeyModel overrides the state's pitch with -30 degrees and
         // sets the head parts again.
-        let head_x = -30.0f32 * sunrise_core::geometry::trig::DEG_TO_RAD;
+        let head_x = -30.0f32 * DEG_TO_RAD;
         let base =
             (1.0 - standing.max(eating)) * (PI / 6.0 + head_x + feeding * s.age.msin() * 0.05);
         p.xrot(
@@ -1215,12 +1260,14 @@ mod tests {
     use std::sync::Arc;
     use sunrise_core::geometry::Vec3;
 
-    fn horse(species: Species) -> Mob {
+    fn horse(species: Species) -> (Mob, EntityBase) {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
         let k = Arc::make_mut(&mut kind);
         k.species = species;
         k.max_health = 53.0;
-        Mob::new(1, kind, Vec3::ZERO, 0.0)
+        let m = Mob::new(kind, 0.0);
+        let base = crate::mobs::living::test_base(&m, 1, Vec3::ZERO);
+        (m, base)
     }
 
     /// `AbstractHorse` takes a saddled player rider's input; any other mob
@@ -1241,7 +1288,7 @@ mod tests {
             (Species::WanderingTrader, false),
             (Species::Villager, false),
         ] {
-            let mut m = horse(species);
+            let (mut m, _base) = horse(species);
             m.rider = Some(Rider::default());
             assert!(!controlled(&m), "{species:?} unsaddled");
             m.extra.set_saddled(true);
@@ -1265,13 +1312,16 @@ mod tests {
                     asks_animal_tame,
                     ..world.clone()
                 };
-                let mut m = horse(Species::Horse);
+                let (mut m, mut base) = horse(Species::Horse);
                 m.extra.equine_temper = 100;
                 m.random = LegacyRandom::new(seed);
+                let mut synced = MobSyncedWork::for_mob(&m, None);
                 let mut test_level = crate::health::TestLevel::new(0);
                 let level = &mut test_level.level();
                 let mut events = Vec::new();
                 let mut cx = Cx {
+                    base: &mut base,
+                    synced: &mut synced,
                     w: &world,
                     level,
                     events: &mut events,
@@ -1287,15 +1337,16 @@ mod tests {
     /// throws the rider off before the angry rear.
     #[test]
     fn a_refused_rider_raises_the_temper_and_is_thrown() {
-        let mut m = horse(Species::Horse);
+        let (mut m, base) = horse(Species::Horse);
         m.extra.equine_temper = 20;
+        let synced = MobSyncedWork::for_mob(&m, None);
         let mut events = Vec::new();
-        refuse_rider(&mut m, &mut events);
+        refuse_rider(&mut m, &base, synced.read(), &mut events);
         assert_eq!(m.extra.equine_temper, 25);
         assert!(matches!(events[0], MobEvent::Buck { mob: 1 }));
         assert_eq!(m.extra.counter, 20, "rears");
         m.extra.equine_temper = 98;
-        refuse_rider(&mut m, &mut Vec::new());
+        refuse_rider(&mut m, &base, synced.read(), &mut Vec::new());
         assert_eq!(temper(&m), max_temper(Species::Horse));
     }
 
@@ -1323,7 +1374,8 @@ mod tests {
                         ("Temper", sunrise_core::nbt::Tag::Int(value)),
                         ("Pos", crate::save::doubles(&[0.5, 200.0, 0.5])),
                     ]);
-                    let mut m = crate::entity_nbt::mob_from_nbt(&raw, &kinds, 7, None).unwrap();
+                    let (mut m_base, mut m, mut m_synced) =
+                        crate::entity_nbt::mob_from_nbt(&raw, &kinds, 7, None).unwrap();
                     m.rider = Some(Rider::default());
                     let seed = (0..10_000)
                         .find(|&seed| LegacyRandom::new(seed).next_int_bound(50).unwrap() == 0)
@@ -1337,6 +1389,8 @@ mod tests {
                     RunAroundLikeCrazy::new().tick(
                         &mut m,
                         &mut Cx {
+                            base: &mut m_base,
+                            synced: &mut m_synced,
                             w,
                             level: &mut test_level.level(),
                             events: &mut events,
@@ -1365,7 +1419,8 @@ mod tests {
                     );
                     let saved = crate::entity_nbt::mob_to_nbt(
                         &m,
-                        [93, 0, 0, 1],
+                        &m_base,
+                        m_synced.read(),
                         None,
                         None,
                         |_| None,
@@ -1393,7 +1448,7 @@ mod tests {
             (Species::TraderLlama, "minecraft:trader_llama"),
             (Species::Horse, "minecraft:horse"),
         ] {
-            let mut m = equine(7, species, name);
+            let (mut m, _) = equine(7, species, name);
             m.extra.variant3 = 217;
             let max = max_temper(species);
             for (value, amount, expected) in [
@@ -1416,14 +1471,14 @@ mod tests {
             (Species::Camel, "minecraft:camel"),
             (Species::CamelHusk, "minecraft:camel_husk"),
         ] {
-            let mut m = equine(7, species, name);
+            let (mut m, _) = equine(7, species, name);
             let raw = sunrise_core::nbt::Tag::compound([
                 ("id", sunrise_core::nbt::Tag::String(name.into())),
                 ("Pos", crate::save::doubles(&[0.5, 200.0, 0.5])),
                 ("Temper", sunrise_core::nbt::Tag::Int(1000)),
             ]);
             let kinds = [(name.into(), m.kind.clone())].into();
-            let decoded = crate::entity_nbt::mob_from_nbt(&raw, &kinds, 7, None).unwrap();
+            let (_, decoded, _) = crate::entity_nbt::mob_from_nbt(&raw, &kinds, 7, None).unwrap();
             assert_eq!(decoded.extra.equine_temper, 1000);
             assert_eq!(temper(&decoded), 1000);
             m.extra.variant3 = 97;
@@ -1439,27 +1494,39 @@ mod tests {
     #[test]
     fn rolled_health_and_speed_are_attribute_bases() {
         for species in [Species::Horse, Species::Donkey, Species::Mule] {
-            let mut m = horse(species);
-            finalize(&mut m, &mut sunrise_core::random::LegacyRandom::new(0));
+            let (mut m, _) = horse(species);
+            let mut synced = MobSyncedWork::for_mob(&m, None);
+            finalize(
+                &mut m,
+                &mut synced,
+                &mut sunrise_core::random::LegacyRandom::new(0),
+            );
             assert!((15.0..=30.0).contains(&m.attrs.max_health));
             assert_eq!(
                 base_value(&m, Attr::MaxHealth),
                 f64::from(m.attrs.max_health)
             );
-            assert_eq!(m.health, m.attrs.max_health);
+            assert_eq!(synced.health(), m.attrs.max_health);
         }
-        let mut m = horse(Species::Horse);
-        finalize(&mut m, &mut sunrise_core::random::LegacyRandom::new(0));
+        let (mut m, _) = horse(Species::Horse);
+        let mut synced = MobSyncedWork::for_mob(&m, None);
+        finalize(
+            &mut m,
+            &mut synced,
+            &mut sunrise_core::random::LegacyRandom::new(0),
+        );
         assert_eq!(base_value(&m, Attr::MovementSpeed), m.attrs.speed);
     }
 
-    fn equine(id: u32, species: Species, name: &str) -> Mob {
+    fn equine(id: u32, species: Species, name: &str) -> (Mob, EntityBase) {
         let mut kind = kind();
         let k = Arc::make_mut(&mut kind);
         k.id = name.into();
         k.species = species;
         k.max_health = 30.0;
-        Mob::new(id, kind, Vec3::new(f64::from(id), 64.0, 0.0), 0.0)
+        let m = Mob::new(kind, 0.0);
+        let base = crate::mobs::living::test_base(&m, id, Vec3::new(f64::from(id), 64.0, 0.0));
+        (m, base)
     }
     /// Hits `n` fresh mobs of a species once each; how many reared.
     fn rears(
@@ -1470,8 +1537,15 @@ mod tests {
     ) -> u32 {
         (1..=n)
             .filter(|&id| {
-                let mut m = equine(id, species, name);
-                assert!(m.damage(level, 1.0, Damage::player([0.0, 64.0, 0.0])));
+                let (mut m, mut base) = equine(id, species, name);
+                let mut synced = MobSyncedWork::for_mob(&m, None);
+                assert!(m.damage(
+                    &mut base,
+                    &mut synced,
+                    level,
+                    1.0,
+                    Damage::player([0.0, 64.0, 0.0])
+                ));
                 m.extra.counter == 20
             })
             .count() as u32
@@ -1490,7 +1564,7 @@ mod tests {
     fn a_synched_rear_lasts_until_the_flag_goes() {
         // The mount a client drives ticks `stand_tick` itself; the synched
         // standing flag, not that counter, decides when the rear is over.
-        let mut m = equine(1, Species::Donkey, "minecraft:donkey");
+        let (mut m, _) = equine(1, Species::Donkey, "minecraft:donkey");
         set_flags(&mut m, 32);
         for _ in 0..25 {
             stand_tick(&mut m);
@@ -1508,7 +1582,7 @@ mod tests {
     #[test]
     fn the_rear_ends_after_twenty_ticks() {
         // AbstractHorse.tick: standCounter runs down, then clearStanding.
-        let mut m = equine(1, Species::Horse, "minecraft:horse");
+        let (mut m, _) = equine(1, Species::Horse, "minecraft:horse");
         stand_if_possible(&mut m);
         for _ in 0..19 {
             stand_tick(&mut m);
@@ -1533,17 +1607,21 @@ mod tests {
     /// through the water every third step and a swim sound in between.
     #[test]
     fn a_skeleton_horse_splashes_and_swims_with_its_own_sounds() {
-        let sound = |m: &mut Mob| crate::mobs::ai::swim_sound(m);
-        let mut m = equine(1, Species::SkeletonHorse, "minecraft:skeleton_horse");
+        let sound = |m: &mut Mob, base: &EntityBase, ridden: bool| {
+            crate::mobs::ai::swim_sound(m, base, ridden)
+        };
+        let (mut m, mut base) = equine(1, Species::SkeletonHorse, "minecraft:skeleton_horse");
         // In the water it swims; every other animal's default is the generic
         // splash (Entity.getSwimSound).
-        m.ground.on_ground = false;
-        assert_eq!(sound(&mut m), "entity.skeleton_horse.swim");
+        base.flags.set(BaseFlags::ON_GROUND, false);
+        assert_eq!(sound(&mut m, &base, false), "entity.skeleton_horse.swim");
         // Standing on the ground with nobody on it, it splashes.
-        m.ground.on_ground = true;
-        assert_eq!(sound(&mut m), "entity.skeleton_horse.step_water");
-        m.extra.rider = Some(9);
-        let ridden: Vec<&str> = (0..9).map(|_| sound(&mut m)).collect();
+        base.flags.set(BaseFlags::ON_GROUND, true);
+        assert_eq!(
+            sound(&mut m, &base, false),
+            "entity.skeleton_horse.step_water"
+        );
+        let ridden: Vec<&str> = (0..9).map(|_| sound(&mut m, &base, true)).collect();
         assert_eq!(
             ridden,
             [
@@ -1560,8 +1638,8 @@ mod tests {
         );
         assert_eq!(m.ai.steps.gallop, 9);
         // A plain horse keeps the generic splash.
-        let mut horse = equine(2, Species::Horse, "minecraft:horse");
-        assert_eq!(sound(&mut horse), "entity.generic.swim");
+        let (mut horse, horse_base) = equine(2, Species::Horse, "minecraft:horse");
+        assert_eq!(sound(&mut horse, &horse_base, false), "entity.generic.swim");
     }
 
     /// `SkeletonHorse.playSwimSound`: 0.3 on the ground, and no more than 0.1
@@ -1569,16 +1647,16 @@ mod tests {
     /// `waterSwimSound` works out from its speed.
     #[test]
     fn a_skeleton_horses_splash_is_quiet_in_the_water() {
-        let mut m = equine(1, Species::SkeletonHorse, "minecraft:skeleton_horse");
-        m.ground.on_ground = true;
-        assert_eq!(swim_volume(&m, 0.35), 0.3);
-        m.ground.on_ground = false;
-        assert_eq!(swim_volume(&m, 0.35), 0.1);
-        assert_eq!(swim_volume(&m, 1.0), 0.1);
-        assert!((swim_volume(&m, 0.001) - 0.025).abs() < 1.0e-6);
-        let mut horse = equine(2, Species::Horse, "minecraft:horse");
-        horse.ground.on_ground = false;
-        assert_eq!(swim_volume(&horse, 0.35), 0.35);
+        let (m, mut base) = equine(1, Species::SkeletonHorse, "minecraft:skeleton_horse");
+        base.flags.set(BaseFlags::ON_GROUND, true);
+        assert_eq!(swim_volume(&m, &base, 0.35), 0.3);
+        base.flags.set(BaseFlags::ON_GROUND, false);
+        assert_eq!(swim_volume(&m, &base, 0.35), 0.1);
+        assert_eq!(swim_volume(&m, &base, 1.0), 0.1);
+        assert!((swim_volume(&m, &base, 0.001) - 0.025).abs() < 1.0e-6);
+        let (horse, mut horse_base) = equine(2, Species::Horse, "minecraft:horse");
+        horse_base.flags.set(BaseFlags::ON_GROUND, false);
+        assert_eq!(swim_volume(&horse, &horse_base, 0.35), 0.35);
     }
 
     /// `RunAroundLikeCrazyGoal.canUse`: `isVehicle()` is any rider, so an
@@ -1588,12 +1666,13 @@ mod tests {
     #[ignore = "daily"]
     fn a_mob_riding_an_untamed_horse_starts_the_bolt() {
         use crate::mobs::world::with_built_test_world;
-        let mut horse = horse(Species::Horse);
-        horse.core.position = Vec3::new(0.5, 1.0, 0.5);
-        horse.ground.on_ground = true;
-        horse.extra.rider = Some(9);
-        let mut zombie = zombie_horse();
-        zombie.extra.rider = Some(9);
+        let (mut horse, mut horse_base) = horse(Species::Horse);
+        crate::mobs::set_base_position(&mut horse_base, Vec3::new(0.5, 1.0, 0.5));
+        horse_base.flags.set(BaseFlags::ON_GROUND, true);
+        let (mut zombie, mut zombie_base) = zombie_horse();
+        let mut horse_synced = MobSyncedWork::for_mob(&horse, None);
+        let mut zombie_synced = MobSyncedWork::for_mob(&zombie, None);
+        let rides = crate::mobs::WireRides(vec![(9, horse_base.id.get())]);
         let mut outcomes = Vec::new();
         if !with_built_test_world(
             &[],
@@ -1621,14 +1700,24 @@ mod tests {
                 }
             },
             |w, _| {
+                let world = crate::mobs::MobWorld {
+                    rides: &rides,
+                    ..w.clone()
+                };
+                let w = &world;
                 let mut lr = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
-                let mut cx = Cx {
-                    w,
-                    level: &mut lr.level(),
-                    events: &mut events,
-                };
-                for m in [&mut horse, &mut zombie] {
+                for (m, base, synced) in [
+                    (&mut horse, &mut horse_base, &mut horse_synced),
+                    (&mut zombie, &mut zombie_base, &mut zombie_synced),
+                ] {
+                    let mut cx = Cx {
+                        base,
+                        synced,
+                        w,
+                        level: &mut lr.level(),
+                        events: &mut events,
+                    };
                     m.ai.goals.add(1, RunAroundLikeCrazy::new());
                     let mut goals = std::mem::take(&mut m.ai.goals);
                     goals.tick(m, &mut cx);
@@ -1647,11 +1736,11 @@ mod tests {
     }
 
     /// The zombie-horse half of the test above, built like `horse`.
-    fn zombie_horse() -> Mob {
-        let mut m = horse(Species::ZombieHorse);
-        m.core.position = Vec3::new(0.5, 1.0, 0.5);
-        m.ground.on_ground = true;
-        m
+    fn zombie_horse() -> (Mob, EntityBase) {
+        let (m, mut base) = horse(Species::ZombieHorse);
+        crate::mobs::set_base_position(&mut base, Vec3::new(0.5, 1.0, 0.5));
+        base.flags.set(BaseFlags::ON_GROUND, true);
+        (m, base)
     }
 }
 
@@ -1672,8 +1761,9 @@ mod follow_mommy_tests {
         let mut built = None;
         with_test_world(&[], |_, types| {
             let mob = |id: u32, name: &str, at: Vec3| {
-                let mut m = Mob::new(id, Arc::new(types.types[name].clone()), at, 0.0);
-                m.ground.on_ground = true;
+                let mut m =
+                    crate::mobs::TestMob::new(id, Arc::new(types.types[name].clone()), at, 0.0);
+                m.base.flags.set(BaseFlags::ON_GROUND, true);
                 m
             };
             let seen: Vec<_> = others
@@ -1682,7 +1772,11 @@ mod follow_mommy_tests {
                 .map(|(i, (name, x, bred))| {
                     let mut m = mob(i as u32 + 2, name, Vec3::new(*x, 1.0, 0.5));
                     m.extra.bred = *bred;
-                    m.seen(None, &crate::items::Items::empty())
+                    m.seen(
+                        &crate::mobs::EmptyRides,
+                        None,
+                        &crate::items::Items::empty(),
+                    )
                 })
                 .collect();
             let mut foal = mob(1, "minecraft:horse", Vec3::new(0.5, 1.0, 0.5));
@@ -1721,7 +1815,7 @@ mod follow_mommy_tests {
             },
             |w, _| {
                 let mut events = Vec::new();
-                ai_step(&mut foal, w, &mut events);
+                ai_step(&mut foal.mob, &foal.base, &mut foal.synced, w, &mut events);
                 out = Some(foal.ai.nav.target_pos);
             },
         );

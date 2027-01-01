@@ -24,7 +24,7 @@ impl BlockPart for Xp {
                 .block_entity_data(event.block_entity.expect("live XP block entity"))
                 .unwrap();
             assert!(
-                matches!(data.get(&"Items".into()), Some(mod_api::Tag::List(items)) if items.len() == 1)
+                matches!(data.get_str("Items"), Some(mod_api::Tag::List(items)) if items.len() == 1)
             );
         }
         Some(self.0.load(Ordering::Relaxed))
@@ -44,14 +44,14 @@ impl BlockPart for Blast {
         let pos = [event.pos.x, event.pos.y, event.pos.z];
         let entity = event.block_entity.expect("live chest before removal");
         let data = entity.data(host).expect("readable live chest");
-        let mod_api::Tag::List(items) = data.get(&"Items".into()).unwrap() else {
+        let mod_api::Tag::List(items) = data.get_str("Items").unwrap() else {
             panic!("chest items");
         };
         assert_eq!(items.len(), 1);
         let mod_api::Tag::Compound(item) = &items[0] else {
             panic!("saved stack");
         };
-        assert_eq!(item.get(&"count".into()), Some(&mod_api::Tag::Int(3)));
+        assert_eq!(item.get_str("count"), Some(&mod_api::Tag::Int(3)));
         assert_eq!(event.explosion.center, [1.0, 65.0, 1.0]);
         assert_eq!(event.explosion.radius, 4.0);
         let level = host
@@ -133,171 +133,185 @@ fn block_parts_xp_and_explosion_contract() {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
-            let ore = registry.default_state("minecraft:diamond_ore").unwrap();
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let spawner = registry.default_state("minecraft:spawner").unwrap();
-            let pos = BlockPos::new(1, 64, 1);
-            let drop = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
-                        state,
-                        tool: Option<&sunrise_items::items::ItemStack>,
-                        override_xp| {
-                game.with_level(|_, level, _| {
-                    let block_entity = level.resident_block_entity(pos);
-                    level.block_dropped(
-                        pos,
-                        state,
-                        None,
-                        tool,
-                        block_entity,
-                        Vec::new(),
-                        override_xp,
-                    )
-                })
-                .experience
-            };
-            let emerald = registry.default_state("minecraft:emerald_ore").unwrap();
-            game.world.random = sunrise_core::random::LevelRandom::for_level(LegacyRandom::new(7));
-            assert_eq!(drop(game, emerald, None, None), 4);
-            assert_eq!(drop(game, ore, None, None), 7);
-            assert_eq!(drop(game, stone, None, None), 0);
-            let mut canceled = false;
-            let mut xp = None;
-            game.native_break_block([1, 64, 1], ore, &mut canceled, &mut xp);
-            assert_eq!(xp, Some(7));
-            assert_eq!(drop(game, ore, None, xp), 7);
-            add.store(true, Ordering::Relaxed);
-            xp = None;
-            game.native_break_block([1, 64, 1], ore, &mut canceled, &mut xp);
-            assert_eq!(seen.lock().unwrap().as_slice(), &[Some(7), Some(7)]);
-            assert_eq!(drop(game, ore, None, xp), 10);
-            let mut silk = sunrise_items::items::ItemStack::new("minecraft:diamond_pickaxe", 1);
-            silk.extra
-                .get_or_insert_with(Default::default)
-                .enchantments
-                .push(("minecraft:silk_touch".into(), 1));
-            assert_eq!(drop(game, ore, Some(&silk), None), 0);
-            assert_eq!(drop(game, ore, Some(&silk), xp), 10);
-            *game.held_mut() = Some(silk.clone());
-            xp = None;
-            game.native_break_block([1, 64, 1], ore, &mut canceled, &mut xp);
-            assert_eq!(seen.lock().unwrap().last(), Some(&Some(0)));
-            assert_eq!(xp, Some(3));
-            assert_eq!(drop(game, ore, Some(&silk), xp), 3);
-            *game.held_mut() = None;
-            assert_eq!(drop(game, spawner, Some(&silk), None), 7);
-            for (answer, expected) in [
-                (-1, 0),
-                (50_000, 50_000),
-                (i32::MAX, i32::MAX as u32),
-                (7, 7),
-            ] {
-                amount.store(answer, Ordering::Relaxed);
-                assert_eq!(drop(game, ore, None, None), expected);
-            }
-            let chest = registry.default_state("minecraft:chest").unwrap();
-            let start = ExplosionStart::from(mod_api::__private::built::ExplosionStart {
-                dimension: mod_api::DimensionKey::OVERWORLD,
-                center: [1.0, 65.0, 1.0],
-                radius: 4.0,
-                fire: false,
-                interaction: mod_api::BlockInteraction::Destroy,
-                damage_type: "minecraft:explosion",
-                source: None,
-                owner: None,
-            });
-            for x in 1..=3 {
-                game.level_set([x, 64, 1], if x == 1 { chest } else { stone })
-                    .unwrap();
-            }
-            let mut contents = vec![None; 27];
-            contents[0] = Some(sunrise_items::items::ItemStack::new("minecraft:diamond", 3));
-            game.world.block_entities.insert(
-                (1, 64, 1),
-                sunrise_level::containers::BlockEntity::Chest(contents),
-            );
-            assert_eq!(drop(game, chest, None, None), 7);
-            cancel_blast.store(true, Ordering::Relaxed);
-            game.server_explode(start.center, 4.0, BlockInteraction::Destroy, false)
-                .unwrap();
-            assert_eq!(game.world.block(1, 64, 1), chest);
-            assert!(blast.0.lock().unwrap().is_empty());
-            cancel_blast.store(false, Ordering::Relaxed);
-            game.server_explode(start.center, 4.0, BlockInteraction::Keep, false)
-                .unwrap();
-            assert!(blast.0.lock().unwrap().is_empty());
-            assert_eq!(game.world.block(1, 64, 1), chest);
-            game.server_explode_as(
-                start.center,
-                4.0,
-                BlockInteraction::Destroy,
-                false,
-                "minecraft:explosion",
-                Some(([1, 64, 1], f32::MAX)),
-            )
-            .unwrap();
-            assert!(blast.0.lock().unwrap().is_empty());
-            assert_eq!(game.world.block(1, 64, 1), chest);
-            for x in 2..=3 {
-                game.level_set([x, 64, 1], stone).unwrap();
-            }
-            let chest_handle = game
-                .block_entity(game.level("minecraft:overworld").unwrap(), [1, 64, 1])
-                .unwrap();
-            let mut drops = Vec::new();
-            for x in 1..=4 {
-                game.explosion_hit_block(
-                    [x, 64, 1],
-                    4.0,
-                    BlockInteraction::Destroy,
-                    &start,
-                    &mut drops,
-                )
-                .unwrap();
-            }
-            assert_eq!(blast.0.lock().unwrap().as_slice(), &[[1, 64, 1]]);
-            for x in 1..=4 {
-                assert_eq!(game.world.block(x, 64, 1), game.world.air);
-            }
-            assert!(!game.world.block_entities.contains_key(&(1, 64, 1)));
-            game.with_level(|_, level, _| {
-                assert!(mod_api::LevelHost::block_entity_data(level, chest_handle).is_none());
-            });
-            for mode in 1..=3 {
-                game.level_set([1, 64, 1], chest).unwrap();
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                let registry = game.pack.assets.registry;
+                let ore = registry.default_state("minecraft:diamond_ore").unwrap();
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let spawner = registry.default_state("minecraft:spawner").unwrap();
+                let pos = BlockPos::new(1, 64, 1);
+                let drop = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                            lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                            state,
+                            tool: Option<&sunrise_items::items::ItemStack>,
+                            override_xp| {
+                    game.with_level(lp, |_, level, _| {
+                        let block_entity = level.resident_block_entity(pos);
+                        level.block_dropped(
+                            pos,
+                            state,
+                            None,
+                            tool,
+                            block_entity,
+                            Vec::new(),
+                            override_xp,
+                        )
+                    })
+                    .experience
+                };
+                let emerald = registry.default_state("minecraft:emerald_ore").unwrap();
+                *lp.common.lv.world.random.get_mut() =
+                    sunrise_core::random::LevelRandom::for_level(LegacyRandom::new(7));
+                assert_eq!(drop(game, lp, emerald, None, None), 4);
+                assert_eq!(drop(game, lp, ore, None, None), 7);
+                assert_eq!(drop(game, lp, stone, None, None), 0);
+                let mut canceled = false;
+                let mut xp = None;
+                game.native_break_block(lp, [1, 64, 1], ore, &mut canceled, &mut xp);
+                assert_eq!(xp, Some(7));
+                assert_eq!(drop(game, lp, ore, None, xp), 7);
+                add.store(true, Ordering::Relaxed);
+                xp = None;
+                game.native_break_block(lp, [1, 64, 1], ore, &mut canceled, &mut xp);
+                assert_eq!(seen.lock().unwrap().as_slice(), &[Some(7), Some(7)]);
+                assert_eq!(drop(game, lp, ore, None, xp), 10);
+                let mut silk = sunrise_items::items::ItemStack::new("minecraft:diamond_pickaxe", 1);
+                silk.extra
+                    .get_or_insert_with(Default::default)
+                    .enchantments
+                    .push(("minecraft:silk_touch".into(), 1));
+                assert_eq!(drop(game, lp, ore, Some(&silk), None), 0);
+                assert_eq!(drop(game, lp, ore, Some(&silk), xp), 10);
+                *game.held_mut(&mut lp.common) = Some(silk.clone());
+                xp = None;
+                game.native_break_block(lp, [1, 64, 1], ore, &mut canceled, &mut xp);
+                assert_eq!(seen.lock().unwrap().last(), Some(&Some(0)));
+                assert_eq!(xp, Some(3));
+                assert_eq!(drop(game, lp, ore, Some(&silk), xp), 3);
+                *game.held_mut(&mut lp.common) = None;
+                assert_eq!(drop(game, lp, spawner, Some(&silk), None), 7);
+                for (answer, expected) in [
+                    (-1, 0),
+                    (50_000, 50_000),
+                    (i32::MAX, i32::MAX as u32),
+                    (7, 7),
+                ] {
+                    amount.store(answer, Ordering::Relaxed);
+                    assert_eq!(drop(game, lp, ore, None, None), expected);
+                }
+                let chest = registry.default_state("minecraft:chest").unwrap();
+                let start = ExplosionStart::from(mod_api::__private::built::ExplosionStart {
+                    dimension: mod_api::DimensionKey::OVERWORLD,
+                    center: [1.0, 65.0, 1.0],
+                    radius: 4.0,
+                    fire: false,
+                    interaction: mod_api::BlockInteraction::Destroy,
+                    damage_type: "minecraft:explosion",
+                    source: None,
+                    owner: None,
+                });
+                for x in 1..=3 {
+                    game.level_set(lp, [x, 64, 1], if x == 1 { chest } else { stone })
+                        .unwrap();
+                }
                 let mut contents = vec![None; 27];
                 contents[0] = Some(sunrise_items::items::ItemStack::new("minecraft:diamond", 3));
-                game.world.block_entities.insert(
+                lp.common.lv.world.block_entities.insert(
                     (1, 64, 1),
                     sunrise_level::containers::BlockEntity::Chest(contents),
                 );
-                blast.1.store(mode, Ordering::Relaxed);
-                let mut drops = Vec::new();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    game.explosion_hit_block(
+                assert_eq!(drop(game, lp, chest, None, None), 7);
+                cancel_blast.store(true, Ordering::Relaxed);
+                game.server_explode(lp, start.center, 4.0, BlockInteraction::Destroy, false)
+                    .unwrap();
+                assert_eq!(lp.common.lv.world.block(1, 64, 1), chest);
+                assert!(blast.0.lock().unwrap().is_empty());
+                cancel_blast.store(false, Ordering::Relaxed);
+                game.server_explode(lp, start.center, 4.0, BlockInteraction::Keep, false)
+                    .unwrap();
+                assert!(blast.0.lock().unwrap().is_empty());
+                assert_eq!(lp.common.lv.world.block(1, 64, 1), chest);
+                game.server_explode_as(
+                    lp,
+                    start.center,
+                    4.0,
+                    BlockInteraction::Destroy,
+                    false,
+                    "minecraft:explosion",
+                    Some(([1, 64, 1], f32::MAX)),
+                )
+                .unwrap();
+                assert!(blast.0.lock().unwrap().is_empty());
+                assert_eq!(lp.common.lv.world.block(1, 64, 1), chest);
+                for x in 2..=3 {
+                    game.level_set(lp, [x, 64, 1], stone).unwrap();
+                }
+                let chest_handle = game
+                    .block_entity(
+                        lp,
+                        game.level(lp, "minecraft:overworld").unwrap(),
                         [1, 64, 1],
+                    )
+                    .unwrap();
+                let mut drops = Vec::new();
+                for x in 1..=4 {
+                    game.explosion_hit_block(
+                        lp,
+                        [x, 64, 1],
                         4.0,
                         BlockInteraction::Destroy,
                         &start,
                         &mut drops,
                     )
                     .unwrap();
-                }));
-                assert_eq!(
-                    game.world.block(1, 64, 1),
-                    game.world.air,
-                    "failed callback must not leave a collected block: mode {mode}"
-                );
-                assert!(!game.world.block_entities.contains_key(&(1, 64, 1)));
-                assert!(
-                    result.is_ok(),
-                    "part failure must be contained: mode {mode}"
-                );
-            }
+                }
+                assert_eq!(blast.0.lock().unwrap().as_slice(), &[[1, 64, 1]]);
+                for x in 1..=4 {
+                    assert_eq!(lp.common.lv.world.block(x, 64, 1), lp.common.lv.world.air);
+                }
+                assert!(!lp.common.lv.world.block_entities.contains_key(&(1, 64, 1)));
+                game.with_level(lp, |_, level, _| {
+                    assert!(mod_api::LevelHost::block_entity_data(level, chest_handle).is_none());
+                });
+                for mode in 1..=3 {
+                    game.level_set(lp, [1, 64, 1], chest).unwrap();
+                    let mut contents = vec![None; 27];
+                    contents[0] =
+                        Some(sunrise_items::items::ItemStack::new("minecraft:diamond", 3));
+                    lp.common.lv.world.block_entities.insert(
+                        (1, 64, 1),
+                        sunrise_level::containers::BlockEntity::Chest(contents),
+                    );
+                    blast.1.store(mode, Ordering::Relaxed);
+                    let mut drops = Vec::new();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        game.explosion_hit_block(
+                            lp,
+                            [1, 64, 1],
+                            4.0,
+                            BlockInteraction::Destroy,
+                            &start,
+                            &mut drops,
+                        )
+                        .unwrap();
+                    }));
+                    assert_eq!(
+                        lp.common.lv.world.block(1, 64, 1),
+                        lp.common.lv.world.air,
+                        "failed callback must not leave a collected block: mode {mode}"
+                    );
+                    assert!(!lp.common.lv.world.block_entities.contains_key(&(1, 64, 1)));
+                    assert!(
+                        result.is_ok(),
+                        "part failure must be contained: mode {mode}"
+                    );
+                }
+            })
         });
     });
 }
@@ -342,10 +356,7 @@ impl mod_api::BlockEntityPart for DropSave {
         _: &dyn LevelHost,
         event: &mut mod_api::BlockEntitySaveAdditionalEvent<'_>,
     ) {
-        assert_eq!(
-            event.tag.get(&"generation".into()),
-            Some(&mod_api::Tag::Int(4))
-        );
+        assert_eq!(event.tag.get_str("generation"), Some(&mod_api::Tag::Int(4)));
         self.0.fetch_add(1, Ordering::Relaxed);
         event.tag.insert("generation".into(), mod_api::Tag::Int(5));
     }
@@ -393,10 +404,14 @@ fn with_answers(answers: &Answers, test: impl FnOnce(&mut sunrise_gameplay::game
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+            });
             test(game);
         });
     });
@@ -421,111 +436,124 @@ fn blast() -> ExplosionStart<'static> {
 fn block_parts_answer_explosion_resistance() {
     let answers = Answers::default();
     with_answers(&answers, |game| {
-        let registry = game.pack.assets.registry;
-        let [dirt, obsidian, rail] = ["minecraft:dirt", "minecraft:obsidian", "minecraft:rail"]
-            .map(|name| registry.default_state(name).unwrap());
-        let start = blast();
-        let explode = |game: &mut sunrise_gameplay::game::ServerGame<'_>, resists| {
-            game.server_explode_as(
-                start.center,
-                4.0,
-                BlockInteraction::Destroy,
-                false,
-                "minecraft:explosion",
-                resists,
-            )
-            .unwrap();
-        };
-        let cube = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
-            for x in 2..=4 {
-                for y in 64..=66 {
-                    for z in 2..=4 {
-                        game.world.set(x, y, z, dirt).unwrap();
+        game.with_turn(|game, lp| {
+            let registry = game.pack.assets.registry;
+            let [dirt, obsidian, rail] = ["minecraft:dirt", "minecraft:obsidian", "minecraft:rail"]
+                .map(|name| registry.default_state(name).unwrap());
+            let start = blast();
+            let explode = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                           lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                           resists| {
+                game.server_explode_as(
+                    lp,
+                    start.center,
+                    4.0,
+                    BlockInteraction::Destroy,
+                    false,
+                    "minecraft:explosion",
+                    resists,
+                )
+                .unwrap();
+            };
+            let cube =
+                |_game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                 lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                    for x in 2..=4 {
+                        for y in 64..=66 {
+                            for z in 2..=4 {
+                                lp.common.lv.world.set(x, y, z, dirt).unwrap();
+                            }
+                        }
                     }
-                }
+                };
+            let dirt_left =
+                |_game: &sunrise_gameplay::game::ServerGame<'_>,
+                 lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                    (2..=4)
+                        .flat_map(|x| (64..=66).flat_map(move |y| (2..=4).map(move |z| (x, y, z))))
+                        .filter(|&(x, y, z)| lp.common.lv.world.block(x, y, z) == dirt)
+                        .count()
+                };
+            // The strongest ray has 4 × 1.3 = 5.2 power, and a step through dirt answering 1200
+            // costs (1200 + 0.3) × 0.3 ≈ 360: none of the cube goes.
+            *answers.dirt.0.lock().unwrap() = Some(1200.0);
+            cube(game, lp);
+            explode(game, lp, None);
+            assert_eq!(dirt_left(game, lp), 27);
+            assert!(answers.dirt.1.load(Ordering::Relaxed) > 0);
+            // Unanswered, dirt's own 0.5 lets the blast take the dirt beside it.
+            *answers.dirt.0.lock().unwrap() = None;
+            explode(game, lp, None);
+            assert_eq!(lp.common.lv.world.block(2, 65, 3), lp.common.lv.world.air);
+            // A dangerous wither skull's cap still wins: (0.8 + 0.3) × 0.3 = 0.33 a step.
+            *answers.dirt.0.lock().unwrap() = Some(1200.0);
+            cube(game, lp);
+            lp.pl.combat.0.blast_resistance_cap = Some(0.8);
+            explode(game, lp, None);
+            lp.pl.combat.0.blast_resistance_cap = None;
+            assert_eq!(lp.common.lv.world.block(2, 65, 3), lp.common.lv.world.air);
+            // Any finite answer is accepted; only non-finite answers are refused for the block's own.
+            let pos = [2, 65, 3];
+            for (answer, expected) in [
+                (1200.0, Some(1200.0)),
+                (0.0, Some(0.0)),
+                (-1.0, Some(-1.0)),
+                (f32::NAN, None),
+                (f32::INFINITY, None),
+                (f32::NEG_INFINITY, None),
+            ] {
+                *answers.dirt.0.lock().unwrap() = Some(answer);
+                assert_eq!(
+                    game.part_explosion_resistance(lp, pos, dirt, &start),
+                    expected,
+                    "{answer}"
+                );
             }
-        };
-        let dirt_left = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-            (2..=4)
-                .flat_map(|x| (64..=66).flat_map(move |y| (2..=4).map(move |z| (x, y, z))))
-                .filter(|&(x, y, z)| game.world.block(x, y, z) == dirt)
-                .count()
-        };
-        // The strongest ray has 4 × 1.3 = 5.2 power, and a step through dirt answering 1200
-        // costs (1200 + 0.3) × 0.3 ≈ 360: none of the cube goes.
-        *answers.dirt.0.lock().unwrap() = Some(1200.0);
-        cube(game);
-        explode(game, None);
-        assert_eq!(dirt_left(game), 27);
-        assert!(answers.dirt.1.load(Ordering::Relaxed) > 0);
-        // Unanswered, dirt's own 0.5 lets the blast take the dirt beside it.
-        *answers.dirt.0.lock().unwrap() = None;
-        explode(game, None);
-        assert_eq!(game.world.block(2, 65, 3), game.world.air);
-        // A dangerous wither skull's cap still wins: (0.8 + 0.3) × 0.3 = 0.33 a step.
-        *answers.dirt.0.lock().unwrap() = Some(1200.0);
-        cube(game);
-        game.server.combat.0.blast_resistance_cap = Some(0.8);
-        explode(game, None);
-        game.server.combat.0.blast_resistance_cap = None;
-        assert_eq!(game.world.block(2, 65, 3), game.world.air);
-        // Any finite answer is accepted; only non-finite answers are refused for the block's own.
-        let pos = [2, 65, 3];
-        for (answer, expected) in [
-            (1200.0, Some(1200.0)),
-            (0.0, Some(0.0)),
-            (-1.0, Some(-1.0)),
-            (f32::NAN, None),
-            (f32::INFINITY, None),
-            (f32::NEG_INFINITY, None),
-        ] {
-            *answers.dirt.0.lock().unwrap() = Some(answer);
+            *answers.dirt.0.lock().unwrap() = None;
+            // Obsidian answering a negative resistance combines with EmptyFluid (0.0) via max -> 0.0,
+            // breaking instead of falling back to obsidian's static 1200.
+            lp.common.lv.world.set(2, 65, 3, obsidian).unwrap();
+            explode(game, lp, None);
             assert_eq!(
-                game.part_explosion_resistance(pos, dirt, &start),
-                expected,
-                "{answer}"
+                lp.common.lv.world.block(2, 65, 3),
+                obsidian,
+                "1200 unanswered"
             );
-        }
-        *answers.dirt.0.lock().unwrap() = None;
-        // Obsidian answering a negative resistance combines with EmptyFluid (0.0) via max -> 0.0,
-        // breaking instead of falling back to obsidian's static 1200.
-        game.world.set(2, 65, 3, obsidian).unwrap();
-        explode(game, None);
-        assert_eq!(game.world.block(2, 65, 3), obsidian, "1200 unanswered");
-        *answers.obsidian.0.lock().unwrap() = Some(-5.0);
-        explode(game, None);
-        assert_eq!(game.world.block(2, 65, 3), game.world.air);
-        // A waterlogged block answering a negative resistance still combines with WaterFluid
-        // (100.0) via max -> 100.0 and survives.
-        let mut wet_rail_desc = registry.state(rail).unwrap().clone();
-        wet_rail_desc
-            .properties
-            .insert("waterlogged".into(), "true".into());
-        let wet_rail = registry.id(&wet_rail_desc).unwrap();
-        *answers.rail.0.lock().unwrap() = Some(-5.0);
-        game.world.set(2, 65, 3, wet_rail).unwrap();
-        explode(game, None);
-        assert_eq!(game.world.block(2, 65, 3), wet_rail);
-        assert!(answers.rail.1.load(Ordering::Relaxed) > 0);
-        *answers.rail.0.lock().unwrap() = None;
-        // Obsidian answering 0: a step costs 0.09 and the weakest ray starts at 2.8.
-        *answers.obsidian.0.lock().unwrap() = Some(0.0);
-        game.world.set(2, 65, 3, obsidian).unwrap();
-        explode(game, None);
-        assert_eq!(game.world.block(2, 65, 3), game.world.air);
-        // A respawn anchor's water cell still resists as water (100: 30 a step).
-        game.world.set(2, 65, 3, obsidian).unwrap();
-        explode(game, Some((pos, 100.0)));
-        assert_eq!(game.world.block(2, 65, 3), obsidian);
-        // A TNT minecart's rails are spared without asking their parts.
-        let rail_asks_before = answers.rail.1.load(Ordering::Relaxed);
-        *answers.rail.0.lock().unwrap() = Some(0.0);
-        game.world.set(2, 65, 3, rail).unwrap();
-        game.server.combat.0.rail_proof_blast = true;
-        explode(game, None);
-        game.server.combat.0.rail_proof_blast = false;
-        assert_eq!(game.world.block(2, 65, 3), rail);
-        assert_eq!(answers.rail.1.load(Ordering::Relaxed), rail_asks_before);
+            *answers.obsidian.0.lock().unwrap() = Some(-5.0);
+            explode(game, lp, None);
+            assert_eq!(lp.common.lv.world.block(2, 65, 3), lp.common.lv.world.air);
+            // A waterlogged block answering a negative resistance still combines with WaterFluid
+            // (100.0) via max -> 100.0 and survives.
+            let mut wet_rail_desc = registry.state(rail).unwrap().clone();
+            wet_rail_desc
+                .properties
+                .insert("waterlogged".into(), "true".into());
+            let wet_rail = registry.id(&wet_rail_desc).unwrap();
+            *answers.rail.0.lock().unwrap() = Some(-5.0);
+            lp.common.lv.world.set(2, 65, 3, wet_rail).unwrap();
+            explode(game, lp, None);
+            assert_eq!(lp.common.lv.world.block(2, 65, 3), wet_rail);
+            assert!(answers.rail.1.load(Ordering::Relaxed) > 0);
+            *answers.rail.0.lock().unwrap() = None;
+            // Obsidian answering 0: a step costs 0.09 and the weakest ray starts at 2.8.
+            *answers.obsidian.0.lock().unwrap() = Some(0.0);
+            lp.common.lv.world.set(2, 65, 3, obsidian).unwrap();
+            explode(game, lp, None);
+            assert_eq!(lp.common.lv.world.block(2, 65, 3), lp.common.lv.world.air);
+            // A respawn anchor's water cell still resists as water (100: 30 a step).
+            lp.common.lv.world.set(2, 65, 3, obsidian).unwrap();
+            explode(game, lp, Some((pos, 100.0)));
+            assert_eq!(lp.common.lv.world.block(2, 65, 3), obsidian);
+            // A TNT minecart's rails are spared without asking their parts.
+            let rail_asks_before = answers.rail.1.load(Ordering::Relaxed);
+            *answers.rail.0.lock().unwrap() = Some(0.0);
+            lp.common.lv.world.set(2, 65, 3, rail).unwrap();
+            lp.pl.combat.0.rail_proof_blast = true;
+            explode(game, lp, None);
+            lp.pl.combat.0.rail_proof_blast = false;
+            assert_eq!(lp.common.lv.world.block(2, 65, 3), rail);
+            assert_eq!(answers.rail.1.load(Ordering::Relaxed), rail_asks_before);
+        });
     });
 }
 
@@ -535,83 +563,93 @@ fn block_parts_answer_drops_from_explosions() {
     use sunrise_level::containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields};
     let answers = Answers::default();
     with_answers(&answers, |game| {
-        mod_api::__private::resolve_block_entity_types(["explosion_answers:drop_save"], |_| {
-            Some(())
-        })
-        .unwrap();
-        let registry = game.pack.assets.registry;
-        let [dirt, tnt, infested] = [
-            "minecraft:dirt",
-            "minecraft:tnt",
-            "minecraft:infested_stone",
-        ]
-        .map(|name| registry.default_state(name).unwrap());
-        let start = blast();
-        // Each row: the block at x 2 (its part answers) and x 3 (unanswered).
-        let hit = |game: &mut sunrise_gameplay::game::ServerGame<'_>, state, z| {
-            let mut drops = Vec::new();
-            for x in 2..=3 {
-                game.world.set(x, 64, z, state).unwrap();
-                if state == dirt {
-                    game.world.block_entities.insert(
-                        (x, 64, z),
-                        BlockEntity::Mod(Box::new(ModBlockEntity::new(
-                            "explosion_answers:drop_save".into(),
-                            ModBlockEntityFields {
-                                nbt: mod_api::Compound::from([(
-                                    "generation".into(),
-                                    mod_api::Tag::Int(4),
-                                )]),
-                                ..Default::default()
-                            },
-                        ))),
-                    );
+        game.with_turn(|game, lp| {
+            mod_api::__private::resolve_block_entity_types(["explosion_answers:drop_save"], |_| {
+                Some(())
+            })
+            .unwrap();
+            let registry = game.pack.assets.registry;
+            let [dirt, tnt, infested] = [
+                "minecraft:dirt",
+                "minecraft:tnt",
+                "minecraft:infested_stone",
+            ]
+            .map(|name| registry.default_state(name).unwrap());
+            let start = blast();
+            // Each row: the block at x 2 (its part answers) and x 3 (unanswered).
+            let hit = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                       lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                       state,
+                       z| {
+                let mut drops = Vec::new();
+                for x in 2..=3 {
+                    lp.common.lv.world.set(x, 64, z, state).unwrap();
+                    if state == dirt {
+                        lp.common.lv.world.block_entities.insert(
+                            (x, 64, z),
+                            BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                                "explosion_answers:drop_save".into(),
+                                ModBlockEntityFields {
+                                    nbt: mod_api::Compound::from([(
+                                        "generation".into(),
+                                        mod_api::Tag::Int(4),
+                                    )]),
+                                    ..Default::default()
+                                },
+                            ))),
+                        );
+                    }
+                    game.explosion_hit_block(
+                        lp,
+                        [x, 64, z],
+                        4.0,
+                        BlockInteraction::Destroy,
+                        &start,
+                        &mut drops,
+                    )
+                    .unwrap();
+                    assert_eq!(lp.common.lv.world.block(x, 64, z), lp.common.lv.world.air);
                 }
-                game.explosion_hit_block(
-                    [x, 64, z],
-                    4.0,
-                    BlockInteraction::Destroy,
-                    &start,
-                    &mut drops,
-                )
-                .unwrap();
-                assert_eq!(game.world.block(x, 64, z), game.world.air);
-            }
-            drops
-        };
-        // Refused dirt drops nothing; the dirt beside it drops one.
-        let stacks = hit(game, dirt, 1);
-        let dirt_drops: Vec<_> = stacks
-            .iter()
-            .filter(|(_, stack)| &*stack.item == "minecraft:dirt")
-            .map(|(at, stack)| (*at, stack.count))
-            .collect();
-        assert_eq!(dirt_drops, [([3, 64, 1], 1)]);
-        assert_eq!(
-            answers.saved.load(Ordering::Relaxed),
-            1,
-            "only the admitted roll serializes"
-        );
-        // TNT answering true drops one TNT item and still primes; unanswered it only primes.
-        let primed = game.entities.tnts.len();
-        let stacks = hit(game, tnt, 3);
-        let tnt_drops: Vec<_> = stacks
-            .iter()
-            .filter(|(_, stack)| &*stack.item == "minecraft:tnt")
-            .map(|(at, stack)| (*at, stack.count))
-            .collect();
-        assert_eq!(tnt_drops, [([2, 64, 3], 1)]);
-        assert_eq!(game.entities.tnts.len(), primed + 2);
-        // Refused infested stone lets no silverfish out; the one beside it does.
-        let silverfish = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-            game.entities
-                .mobs
+                drops
+            };
+            // Refused dirt drops nothing; the dirt beside it drops one.
+            let stacks = hit(game, lp, dirt, 1);
+            let dirt_drops: Vec<_> = stacks
                 .iter()
-                .filter(|m| m.kind.id == "minecraft:silverfish")
-                .count()
-        };
-        hit(game, infested, 5);
-        assert_eq!(silverfish(game), 1);
+                .filter(|(_, stack)| &*stack.item == "minecraft:dirt")
+                .map(|(at, stack)| (*at, stack.count))
+                .collect();
+            assert_eq!(dirt_drops, [([3, 64, 1], 1)]);
+            assert_eq!(
+                answers.saved.load(Ordering::Relaxed),
+                1,
+                "only the admitted roll serializes"
+            );
+            // TNT answering true drops one TNT item and still primes; unanswered it only primes.
+            let primed = lp.common.lv.bodies.tnts.iter().len();
+            let stacks = hit(game, lp, tnt, 3);
+            let tnt_drops: Vec<_> = stacks
+                .iter()
+                .filter(|(_, stack)| &*stack.item == "minecraft:tnt")
+                .map(|(at, stack)| (*at, stack.count))
+                .collect();
+            assert_eq!(tnt_drops, [([2, 64, 3], 1)]);
+            assert_eq!(lp.common.lv.bodies.tnts.iter().len(), primed + 2);
+            // Refused infested stone lets no silverfish out; the one beside it does.
+            let silverfish =
+                |_game: &sunrise_gameplay::game::ServerGame<'_>,
+                 lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .iter()
+                        .filter(|(_, m)| m.kind.id == "minecraft:silverfish")
+                        .count()
+                };
+            hit(game, lp, infested, 5);
+            assert_eq!(silverfish(game, lp), 1);
+        });
     });
 }
 
@@ -665,48 +703,67 @@ fn a_block_part_keeps_its_block_from_a_dangerous_skull_cap() {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            // A dangerous skull flying east into a stone block at (2, 64, 0): its impact
-            // blasts at radius 1 and keeps it readable while the stone's part is asked.
-            let survives = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
-                game.world.set(2, 64, 0, stone).unwrap();
-                let mut skull = sunrise_sim::projectiles::Projectile::new(
-                    sunrise_sim::projectiles::ProjectileKind::WitherSkull { dangerous: true },
-                    Vec3::new(1.5, 64.25, 0.5),
-                    None,
-                );
-                skull.core.velocity = Vec3::new(0.6, 0.0, 0.0);
-                game.spawn_mob_projectile(skull);
-                for _ in 0..5 {
-                    game.tick_projectiles_now().unwrap();
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                // A dangerous skull flying east into a stone block at (2, 64, 0): its impact
+                // blasts at radius 1 and keeps it readable while the stone's part is asked.
+                let survives =
+                    |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                        lp.common.lv.world.set(2, 64, 0, stone).unwrap();
+                        let skull = sunrise_sim::projectiles::Projectile::new(
+                            sunrise_sim::projectiles::ProjectileKind::WitherSkull {
+                                dangerous: true,
+                            },
+                            Vec3::new(1.5, 64.25, 0.5),
+                            None,
+                        );
+                        game.spawn_mob_projectile(
+                            lp,
+                            skull,
+                            Vec3::new(0.6, 0.0, 0.0),
+                            sunrise_sim::save::Constructed::from_random(
+                                sunrise_core::random::EntityRandom::own(
+                                    sunrise_core::random::LegacyRandom::new(0),
+                                ),
+                            ),
+                        );
+                        for _ in 0..5 {
+                            game.tick_projectiles_now(lp).unwrap();
+                        }
+                        assert!(
+                            lp.common.lv.bodies.projectiles.iter().len() == 0,
+                            "the skull hit"
+                        );
+                        lp.common.lv.world.block(2, 64, 0) == stone
+                    };
+                // Capped at 0.8, a step through the stone costs (0.8 + 0.3) × 0.3 = 0.33.
+                assert!(!survives(game, lp));
+                // Answering no for the skull, the stone keeps its 6: (6 + 0.3) × 0.3 = 1.89 a
+                // step, more than a ray's 1.3 at most.
+                part.proof.store(true, Ordering::Relaxed);
+                assert!(survives(game, lp));
+                let seen = part.seen.lock().unwrap();
+                assert!(!seen.is_empty());
+                for (kind, position) in seen.iter() {
+                    assert_eq!(kind.as_deref(), Some("minecraft:wither_skull"));
+                    assert!(
+                        position.is_some_and(|p| (1.0..=2.5).contains(&p[0])),
+                        "{position:?}"
+                    );
                 }
-                assert!(game.entities.projectiles.is_empty(), "the skull hit");
-                game.world.block(2, 64, 0) == stone
-            };
-            // Capped at 0.8, a step through the stone costs (0.8 + 0.3) × 0.3 = 0.33.
-            assert!(!survives(game));
-            // Answering no for the skull, the stone keeps its 6: (6 + 0.3) × 0.3 = 1.89 a
-            // step, more than a ray's 1.3 at most.
-            part.proof.store(true, Ordering::Relaxed);
-            assert!(survives(game));
-            let seen = part.seen.lock().unwrap();
-            assert!(!seen.is_empty());
-            for (kind, position) in seen.iter() {
-                assert_eq!(kind.as_deref(), Some("minecraft:wither_skull"));
-                assert!(
-                    position.is_some_and(|p| (1.0..=2.5).contains(&p[0])),
-                    "{position:?}"
-                );
-            }
+            })
         });
     });
 }

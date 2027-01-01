@@ -8,7 +8,7 @@ use sunrise_assets::resource_source::ResourceRoot;
 use sunrise_core::{
     geometry::{Direction, Vec3},
     position::{BlockPos, ChunkPos},
-    random::LegacyRandom,
+    random::{LegacyRandom, LevelRandom},
 };
 use sunrise_world::{
     fluid::{FluidKind, FluidState},
@@ -22,7 +22,7 @@ use sunrise_world::{
 struct Level {
     air: BlockStateId,
     blocks: HashMap<BlockPos, BlockStateId>,
-    random: LegacyRandom,
+    random: LevelRandom,
     placement_answer: Option<BlockStateId>,
     shape_answer: bool,
     client: bool,
@@ -39,7 +39,7 @@ impl LevelAccess for Level {
     fn is_loaded(&self, _: BlockPos) -> bool {
         true
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut LevelRandom {
         &mut self.random
     }
     fn game_time(&self) -> i64 {
@@ -211,7 +211,7 @@ fn declared_waterlogged_blocks_keep_their_class_and_gain_liquid_defaults() {
         let mut level = Level {
             air,
             blocks: HashMap::new(),
-            random: LegacyRandom::new(1),
+            random: LevelRandom::for_level(LegacyRandom::new(1)),
             placement_answer: None,
             shape_answer: false,
             client,

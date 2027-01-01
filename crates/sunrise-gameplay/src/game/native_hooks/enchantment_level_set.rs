@@ -5,10 +5,11 @@ impl crate::game::ServerGame<'_> {
     /// documentation in `sunrise-mod-vocab`. Server-side.
     pub(in crate::game) fn native_enchantment_level_set(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         offer: &mod_api::item::stations::EnchantmentRow<'_>,
         level: &mut i32,
     ) {
-        self.fire_enchantment_level_set(pos, offer, level);
+        self.fire_enchantment_level_set(lp, pos, offer, level);
     }
 }

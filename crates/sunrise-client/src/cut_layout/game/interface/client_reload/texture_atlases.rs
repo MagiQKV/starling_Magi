@@ -101,24 +101,27 @@ mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             crate::game::native_entity_refs::tests::with_client_game(|game| {
+                game.with_here(|game, lp2| {
                 game.common.mods.dev.push(mod_dir.clone());
-                let reload = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>| {
-                    game.spawn_pack_reload(
-                        sunrise_client_gameplay::game::client_side::packs::ReloadKind::Selection,
+                let reload =
+                    |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                     lp: &mut sunrise_client_gameplay::game::ClientTurn| {
+                        game.spawn_pack_reload(
+                        lp, sunrise_client_gameplay::game::client_side::packs::ReloadKind::Selection,
                     )
                     .unwrap();
-                    let started = std::time::Instant::now();
-                    while game.client.pack_reload.0.is_some() {
-                        assert!(
-                            started.elapsed().as_secs() < 300,
-                            "the reload never finished"
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        game.drive_pack_reload();
-                    }
-                    assert_eq!(game.client.chat_ui.options.resource_error, None);
-                };
-                reload(game);
+                        let started = std::time::Instant::now();
+                        while game.client.pack_reload.0.is_some() {
+                            assert!(
+                                started.elapsed().as_secs() < 300,
+                                "the reload never finished"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            game.drive_pack_reload(lp);
+                        }
+                        assert_eq!(game.client.chat_ui.options.resource_error, None);
+                    };
+                reload(game, lp2);
                 let map_sprite = player(&maps());
                 let preset_sprite = player(&presets());
                 assert_eq!(
@@ -138,7 +141,7 @@ mod tests {
                         Some([8, 8])
                     );
                 }
-                reload(game);
+                reload(game, lp2);
                 let kept = kept.lock().unwrap();
                 assert_eq!(kept.0, 3);
                 assert_eq!(
@@ -148,6 +151,7 @@ mod tests {
                 );
                 assert_eq!(game.gui_sprite_pixels(&map_sprite.to_string()), None);
                 assert_eq!(game.gui_sprite_pixels(&preset_sprite.to_string()), None);
+            });
             });
         });
     }

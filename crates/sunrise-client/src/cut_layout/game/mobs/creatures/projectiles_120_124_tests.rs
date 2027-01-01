@@ -3,10 +3,51 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use sunrise_core::geometry::Vec3;
-use sunrise_core::random::{LegacyRandom, RandomSource};
+use sunrise_core::random::RandomSource;
 use sunrise_gameplay_common::game::commands_common::Target;
-use sunrise_sim::mobs::{Who, leash::Holder};
-use sunrise_sim::projectiles::{Projectile, ProjectileKind};
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+use sunrise_gameplay_common::game::side_ops::player::PlayerSideGameExt as _;
+use sunrise_sim::mobs::{MobRead, Who, leash::Holder, mob_read};
+use sunrise_sim::projectiles::ProjectileKind;
+use sunrise_sim::store::{base::EntityBase, column::SlotColumn, key::EntityKey};
+
+type Turn = sunrise_gameplay::game::server_side::ServerTurn;
+
+pub(crate) fn entity_key(lp: &Turn, id: u32) -> Option<EntityKey> {
+    lp.common
+        .lv
+        .store
+        .by_id(mod_api::EntityId::new(id)?)?
+        .entity_key()
+}
+
+pub(crate) fn live<'a, T>(
+    lp: &'a Turn,
+    column: &'a SlotColumn<T>,
+    id: u32,
+) -> Option<(&'a EntityBase, &'a T)> {
+    let key = entity_key(lp, id)?;
+    Some((lp.common.lv.store.base(key)?, column.get(key)?))
+}
+
+fn live_mob(lp: &Turn, id: u32) -> Option<MobRead<'_>> {
+    let key = entity_key(lp, id)?;
+    mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key)
+}
+
+pub(crate) fn newest_id<T>(lp: &Turn, column: &SlotColumn<T>) -> u32 {
+    column
+        .iter()
+        .filter_map(|(key, _)| lp.common.lv.store.base(key))
+        .map(|base| base.id.get())
+        .max()
+        .unwrap()
+}
+
+pub(crate) fn seed_entity_random(lp: &mut Turn, id: u32, seed: i64) {
+    let key = entity_key(lp, id).unwrap();
+    lp.common.lv.store.random_mut(key).unwrap().set_seed(seed);
+}
 
 #[derive(Deserialize)]
 pub(crate) struct Witness {
@@ -198,122 +239,121 @@ pub(crate) fn setup_game<'a>(
     resources: &'a mut Option<std::sync::Arc<sunrise_gameplay_common::game::Resources>>,
 ) -> sunrise_gameplay::game::game_tests::tests::TestServerGame<'a> {
     let mut fixture = sunrise_gameplay::game::game_tests::tests::server_game(resources);
-    let game = fixture.game_mut();
-    game.options.dedicated = None;
-    let mut player =
-        sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::new(4.5, 64.0, 17.5));
-    player.client_loaded = true;
-    game.player = Some(player);
-    sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(
-        game,
-        1,
-        (413u128 << 96) | 1,
-    );
-    game.level.health = 20.0;
-    game.creative = false;
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.load_ticking_neighbourhood(0, 0);
-    // The oracle waits for its forced chunk to be ready, including the neighbours
-    // that the sculk vibration ticker needs. The fixture uses empty chunk data instead.
-    for x in -2..=2 {
-        for z in -2..=2 {
-            std::sync::Arc::make_mut(game.world.chunks.get_mut(&(x, z)).unwrap()).lit = true;
+    fixture.game_mut().with_turn(|game, lp| {
+        game.options.dedicated = None;
+        let mut player =
+            sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::new(4.5, 64.0, 17.5));
+        player.client_loaded = true;
+        game.hold_console_body(lp, Box::new(player));
+        sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(
+            game,
+            lp,
+            1,
+            (413u128 << 96) | 1,
+        );
+        game.level.health = 20.0;
+        lp.common.pl.creative = false;
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common.load_ticking_neighbourhood(0, 0);
+        // The oracle waits for its forced chunk to be ready, including the neighbours
+        // that the sculk vibration ticker needs. The fixture uses empty chunk data instead.
+        for x in -2..=2 {
+            for z in -2..=2 {
+                std::sync::Arc::make_mut(lp.common.lv.world.chunks.get_mut(&(x, z)).unwrap()).lit =
+                    true;
+            }
         }
-    }
-    // Match vanilla WorldPresets.FLAT: solid ground across the 5x5 neighbourhood for teleports.
-    let stone = game
-        .pack
-        .assets
-        .registry
-        .default_state("minecraft:stone")
-        .unwrap();
-    for x in -32..48 {
-        for z in -32..48 {
-            game.world.set(x, 0, z, stone).unwrap();
+        // Match vanilla WorldPresets.FLAT: solid ground across the 5x5 neighbourhood for teleports.
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        for x in -32..48 {
+            for z in -32..48 {
+                lp.common.lv.world.set(x, 0, z, stone).unwrap();
+            }
         }
-    }
-    assert!(game.run_command("forceload add 0 0"));
-    assert!(game.run_command("difficulty normal"));
-    if game
-        .adv
-        .tree
-        .find_id("minecraft:adventure/two_birds_one_arrow")
-        .is_none()
-    {
-        assert!(game.run_command("reload"));
-    }
-    assert!(
-        game.adv
+        assert!(game.run_command(lp, "forceload add 0 0"));
+        assert!(game.run_command(lp, "difficulty normal"));
+        if game
+            .adv
             .tree
             .find_id("minecraft:adventure/two_birds_one_arrow")
-            .is_some()
-    );
-    assert!(
-        game.adv
-            .tree
-            .find_id("minecraft:adventure/arbalistic")
-            .is_some()
-    );
-    for command in [
-        "gamerule spawn_mobs false",
-        "gamerule advance_time false",
-        "gamerule advance_weather false",
-        "gamerule mob_griefing true",
-        "gamerule mob_drops false",
-        "gamerule entity_drops true",
-        "gamerule random_tick_speed 0",
-    ] {
-        let _ = game.run_command(command);
-    }
+            .is_none()
+        {
+            assert!(game.run_command(lp, "reload"));
+        }
+        assert!(
+            game.adv
+                .tree
+                .find_id("minecraft:adventure/two_birds_one_arrow")
+                .is_some()
+        );
+        assert!(
+            game.adv
+                .tree
+                .find_id("minecraft:adventure/arbalistic")
+                .is_some()
+        );
+        for command in [
+            "gamerule spawn_mobs false",
+            "gamerule advance_time false",
+            "gamerule advance_weather false",
+            "gamerule mob_griefing true",
+            "gamerule mob_drops false",
+            "gamerule entity_drops true",
+            "gamerule random_tick_speed 0",
+        ] {
+            let _ = game.run_command(lp, command);
+        }
+    });
     fixture
 }
 
-pub(crate) fn clear_arena(game: &mut sunrise_gameplay::game::ServerGame<'_>, backstop_x: i32) {
-    if game.riding.is_some() {
-        game.stop_riding();
+pub(crate) fn clear_arena(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    backstop_x: i32,
+) {
+    if game.side_player_vehicle(lp).is_some() {
+        game.stop_riding(lp);
     }
-    game.entities.mobs.clear();
-    game.entities.dropped.clear();
-    game.entities.boats.clear();
-    game.entities.carts.clear();
-    game.entities.armor_stands.clear();
-    game.entities.tnts.clear();
-    game.entities.falling.clear();
-    game.entities.orbs.clear();
-    game.entities.bolts.clear();
-    game.entities.projectiles.clear();
-    game.entities.rockets.clear();
-    game.entities.tridents.clear();
-    game.entities.item_frames.clear();
-    game.entities.paintings.clear();
-    game.entities.cushions.clear();
-    game.entities.crystals.clear();
-    crate::game::server_side::creatures_server::projectiles_120_124_tests::clear_others(game);
-    game.server.knot_state.knot_ids.clear();
-    game.server.knot_state.broken_knots.clear();
-    game.entities.knots.clear();
-    game.reset_entity_residency();
-    game.bind_local_player_residency();
+    let ids: Vec<u32> = lp
+        .common
+        .lv
+        .store
+        .iter_live_bases()
+        .map(|(_, base)| base.id.get())
+        .collect();
+    for id in ids {
+        if let Some(entity) = game.entity(lp, id) {
+            game.entity_discard(lp, entity);
+        }
+    }
+    crate::game::server_side::creatures_server::projectiles_120_124_tests::clear_others(game, lp);
     let max_x = 14.max(backstop_x + 2);
-    let _ = game.run_command(&format!("fill 0 63 0 {max_x} 63 10 minecraft:stone"));
-    let _ = game.run_command(&format!("fill 0 64 0 {max_x} 70 10 minecraft:air"));
-    let _ = game.run_command("fill 3 63 16 5 63 18 minecraft:stone");
-    let _ = game.run_command("fill 3 64 16 5 67 18 minecraft:air");
+    let _ = game.run_command(lp, &format!("fill 0 63 0 {max_x} 63 10 minecraft:stone"));
+    let _ = game.run_command(lp, &format!("fill 0 64 0 {max_x} 70 10 minecraft:air"));
+    let _ = game.run_command(lp, "fill 3 63 16 5 63 18 minecraft:stone");
+    let _ = game.run_command(lp, "fill 3 64 16 5 67 18 minecraft:air");
     if backstop_x > 0 {
-        let _ = game.run_command(&format!(
-            "fill {backstop_x} 64 2 {backstop_x} 67 6 minecraft:stone"
-        ));
+        let _ = game.run_command(
+            lp,
+            &format!("fill {backstop_x} 64 2 {backstop_x} 67 6 minecraft:stone"),
+        );
     }
-    let _ = game.run_command("gamerule pvp true");
-    let _ = game.run_command("team remove blue");
-    let _ = game.run_command("weather clear 10000");
-    game.world.weather.rain_level = (0.0, 0.0);
-    game.world.weather.thunder_level = (0.0, 0.0);
-    game.set_mode(sunrise_command::args::GameMode::Survival);
-    game.yaw = -90.0;
-    game.pitch = 0.0;
-    if let Some(p) = game.player.as_mut() {
+    let _ = game.run_command(lp, "gamerule pvp true");
+    let _ = game.run_command(lp, "team remove blue");
+    let _ = game.run_command(lp, "weather clear 10000");
+    lp.common.lv.world.weather.rain_level = (0.0, 0.0);
+    lp.common.lv.world.weather.thunder_level = (0.0, 0.0);
+    game.set_mode(lp, sunrise_command::args::GameMode::Survival);
+    lp.common.pl.yaw = -90.0;
+    lp.common.pl.pitch = 0.0;
+    if let Some(p) = lp.common.pl.player.as_mut() {
         let _ = p.set_health(20.0, false);
         p.health.invulnerable_time = 0;
         p.health.hurt.cooldown = 0;
@@ -324,8 +364,8 @@ pub(crate) fn clear_arena(game: &mut sunrise_gameplay::game::ServerGame<'_>, bac
         p.position = Vec3::new(4.5, 64.0, 17.5);
         p.velocity = Vec3::ZERO;
     }
-    let _ = game.run_command("advancement revoke @s everything");
-    game.tick_server(false).unwrap();
+    let _ = game.run_command(lp, "advancement revoke @s everything");
+    game.tick_server(lp, false).unwrap();
 }
 
 pub(crate) fn player_uuid_nbt(game: &sunrise_gameplay::game::ServerGame<'_>) -> String {
@@ -333,15 +373,20 @@ pub(crate) fn player_uuid_nbt(game: &sunrise_gameplay::game::ServerGame<'_>) -> 
     format!("[I;{},{},{},{}]", arr[0], arr[1], arr[2], arr[3])
 }
 
-pub(crate) fn adv_done(game: &sunrise_gameplay::game::ServerGame<'_>, id: &str) -> bool {
+pub(crate) fn adv_done(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    id: &str,
+) -> bool {
     game.adv
         .tree
         .find_id(id)
-        .is_some_and(|idx| game.adv.progress.done(&game.adv.tree.list[idx]))
+        .is_some_and(|idx| lp.common.pl.adv_progress.done(&game.adv.tree.list[idx]))
 }
 
 pub(crate) fn step_recording(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
 ) -> (
     Vec<(&'static str, [f64; 3], Option<Who>)>,
     BTreeMap<String, usize>,
@@ -350,11 +395,14 @@ pub(crate) fn step_recording(
 
     game.start_audio_capture();
     TEST_POSTED_EVENTS.with(|e| *e.borrow_mut() = Some(Vec::new()));
-    game.tick_server(false).unwrap();
+    game.tick_server(lp, false).unwrap();
     let events = TEST_POSTED_EVENTS.with(|e| e.borrow_mut().take().unwrap_or_default());
     let mut sounds = BTreeMap::new();
     for sound in std::mem::take(&mut game.server.pending_sounds) {
         *sounds.entry(sound.event).or_insert(0) += 1;
+    }
+    for sound in std::mem::take(&mut game.server.bound_sounds) {
+        *sounds.entry(sound.name).or_insert(0) += 1;
     }
     game.stop_audio_capture();
     (events, sounds)
@@ -397,17 +445,17 @@ pub(crate) fn run_witness_spectator_player_120() {
     let game = fixture.game_mut();
     let mut failures = Vec::new();
 
-    for case in &witness.gap_120_spectator {
+    game.with_turn(|game, lp| {for case in &witness.gap_120_spectator {
         let label = format!("120 {} x {}", case.mode, case.projectile);
-        clear_arena(game, 8);
-        game.world.random.set_seed(witness.level_seed);
+        clear_arena(game, lp, 8);
+        lp.common.lv.world.random.get_mut().set_seed(witness.level_seed);
         let mode = if case.mode == "spectator" {
             sunrise_command::args::GameMode::Spectator
         } else {
             sunrise_command::args::GameMode::Survival
         };
-        game.set_mode(mode);
-        if let Some(p) = game.player.as_mut() {
+        game.set_mode(lp, mode);
+        if let Some(p) = lp.common.pl.player.as_mut() {
             let _ = p.set_health(20.0, false);
             p.health.invulnerable_time = 0;
             p.health.hurt.cooldown = 0;
@@ -415,7 +463,7 @@ pub(crate) fn run_witness_spectator_player_120() {
             p.position = Vec3::new(3.5, 64.0, 4.5);
             p.velocity = Vec3::ZERO;
         }
-        game.tick_server(false).unwrap();
+        game.tick_server(lp, false).unwrap();
 
         let cmd = match case.projectile.as_str() {
             "arrow" => "summon minecraft:arrow 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d],damage:2.0d}",
@@ -429,27 +477,18 @@ pub(crate) fn run_witness_spectator_player_120() {
             "trident" => "summon minecraft:trident 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d]}",
             other => panic!("unexpected projectile {other}"),
         };
-        assert!(game.run_command(cmd), "{cmd}");
+        assert!(game.run_command(lp, cmd), "{cmd}");
         let is_trident = case.projectile == "trident";
         let id = if is_trident {
-            let idx = game.entities.tridents.len() - 1;
-            let id = game.entities.tridents[idx].core.id;
-            game.entities.tridents.update(idx, |t| {
-                t.random = LegacyRandom::new(witness.proj_seed);
-            });
-            id
+            newest_id(lp, &lp.common.lv.bodies.tridents)
         } else {
-            let idx = game.entities.projectiles.len() - 1;
-            let id = game.entities.projectiles[idx].core.id;
-            game.entities.projectiles.update(idx, |p| {
-                p.entity_random().set_seed(witness.proj_seed);
-            });
-            id
+            newest_id(lp, &lp.common.lv.bodies.projectiles)
         };
+        seed_entity_random(lp, id, witness.proj_seed);
 
         for exp in &case.ticks {
-            game.tick_server(false).unwrap();
-            let hp = game.player.as_ref().unwrap().health.health();
+            game.tick_server(lp, false).unwrap();
+            let hp = lp.common.pl.player.as_ref().unwrap().health.health();
             if hp.to_bits() != exp.player_health.to_bits() {
                 failures.push(format!(
                     "{label} t={}: player_health expected {} got {hp}",
@@ -458,21 +497,21 @@ pub(crate) fn run_witness_spectator_player_120() {
                 break;
             }
             let (alive, pos, vel, ig) = if is_trident {
-                match game.entities.tridents.iter().find(|t| t.core.id == id) {
-                    Some(t) => (
+                match live(lp, &lp.common.lv.bodies.tridents, id) {
+                    Some((base, t)) => (
                         true,
-                        Some(t.core.position),
-                        Some(t.core.velocity),
+                        Some(base.position()),
+                        Some(base.velocity),
                         t.in_ground,
                     ),
                     None => (false, None, None, false),
                 }
             } else {
-                match game.entities.projectiles.iter().find(|p| p.core.id == id) {
-                    Some(p) => (
+                match live(lp, &lp.common.lv.bodies.projectiles, id) {
+                    Some((base, p)) => (
                         true,
-                        Some(p.core.position),
-                        Some(p.core.velocity),
+                        Some(base.position()),
+                        Some(base.velocity),
                         p.arrow.as_ref().is_some_and(|a| a.in_ground),
                     ),
                     None => (false, None, None, false),
@@ -518,7 +557,7 @@ pub(crate) fn run_witness_spectator_player_120() {
         failures.is_empty(),
         "gap #120 failures:\n{}",
         failures.join("\n")
-    );
+    );});
 }
 
 #[test]
@@ -534,16 +573,16 @@ pub(crate) fn run_witness_wind_charge_end_crystal_121() {
     let game = fixture.game_mut();
     let mut failures = Vec::new();
 
-    for case in &witness.gap_121_wind_crystal {
+    game.with_turn(|game, lp| {for case in &witness.gap_121_wind_crystal {
         let label = format!("121 {}", case.case);
-        clear_arena(game, 9);
-        game.world.random.set_seed(witness.level_seed);
+        clear_arena(game, lp, 9);
+        lp.common.lv.world.random.get_mut().set_seed(witness.level_seed);
 
-        assert!(game.run_command("summon minecraft:end_crystal 4.25 64.0 4.5 {}"));
-        let crystal_id = game.entities.crystals.last().unwrap().id;
+        assert!(game.run_command(lp, "summon minecraft:end_crystal 4.25 64.0 4.5 {}"));
+        let crystal_id = newest_id(lp, &lp.common.lv.bodies.crystals);
         let pig_id = if case.case == "wind_charge_crystal_then_pig" {
-            assert!(game.run_command("summon minecraft:pig 7.5 64.0 4.5 {NoAI:1b,Silent:1b}"));
-            Some(game.entities.mobs.last().unwrap().core.id)
+            assert!(game.run_command(lp, "summon minecraft:pig 7.5 64.0 4.5 {NoAI:1b,Silent:1b}"));
+            Some(newest_id(lp, &lp.common.lv.bodies.mobs))
         } else {
             None
         };
@@ -559,16 +598,13 @@ pub(crate) fn run_witness_wind_charge_end_crystal_121() {
             }
             other => panic!("unexpected case {other}"),
         };
-        assert!(game.run_command(cmd), "{cmd}");
-        let idx = game.entities.projectiles.len() - 1;
-        let proj_id = game.entities.projectiles[idx].core.id;
-        game.entities.projectiles.update(idx, |p| {
-            p.entity_random().set_seed(witness.proj_seed);
-        });
+        assert!(game.run_command(lp, cmd), "{cmd}");
+        let proj_id = newest_id(lp, &lp.common.lv.bodies.projectiles);
+        seed_entity_random(lp, proj_id, witness.proj_seed);
 
         for exp in &case.ticks {
-            game.tick_server(false).unwrap();
-            let crystal_alive = game.entities.crystals.iter().any(|c| c.id == crystal_id);
+            game.tick_server(lp, false).unwrap();
+            let crystal_alive = live(lp, &lp.common.lv.bodies.crystals, crystal_id).is_some();
             if crystal_alive != exp.crystal_alive {
                 failures.push(format!(
                     "{label} t={}: crystal_alive expected {} got {crystal_alive}",
@@ -577,12 +613,7 @@ pub(crate) fn run_witness_wind_charge_end_crystal_121() {
                 break;
             }
             if let Some(pid) = pig_id {
-                let hp = game
-                    .entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.core.id == pid)
-                    .map_or(0.0, |m| m.health);
+                let hp = live_mob(lp, pid).map_or(0.0, |r| r.synced.health());
                 if hp.to_bits() != exp.pig_health.to_bits() {
                     failures.push(format!(
                         "{label} t={}: pig_health expected {} got {hp}",
@@ -591,38 +622,34 @@ pub(crate) fn run_witness_wind_charge_end_crystal_121() {
                     break;
                 }
             }
-            let live = game
-                .entities
-                .projectiles
-                .iter()
-                .find(|p| p.core.id == proj_id);
-            if live.is_some() != exp.proj_alive {
+            let found = live(lp, &lp.common.lv.bodies.projectiles, proj_id);
+            if found.is_some() != exp.proj_alive {
                 failures.push(format!(
                     "{label} t={}: proj_alive expected {} got {}",
                     exp.tick,
                     exp.proj_alive,
-                    live.is_some()
+                    found.is_some()
                 ));
                 break;
             }
-            if let Some(p) = live {
-                if vec_bits(p.core.position) != exp.proj_pos_bits {
+            if let Some((base, _)) = found {
+                if vec_bits(base.position()) != exp.proj_pos_bits {
                     failures.push(format!(
                         "{label} t={}: pos expected {:?} got {:?} ({:?})",
                         exp.tick,
                         exp.proj_pos_bits,
-                        vec_bits(p.core.position),
-                        p.core.position
+                        vec_bits(base.position()),
+                        base.position()
                     ));
                     break;
                 }
-                if vec_bits(p.core.velocity) != exp.proj_vel_bits {
+                if vec_bits(base.velocity) != exp.proj_vel_bits {
                     failures.push(format!(
                         "{label} t={}: vel expected {:?} got {:?} ({:?})",
                         exp.tick,
                         exp.proj_vel_bits,
-                        vec_bits(p.core.velocity),
-                        p.core.velocity
+                        vec_bits(base.velocity),
+                        base.velocity
                     ));
                     break;
                 }
@@ -633,7 +660,7 @@ pub(crate) fn run_witness_wind_charge_end_crystal_121() {
         failures.is_empty(),
         "gap #121 failures:\n{}",
         failures.join("\n")
-    );
+    );});
 }
 
 #[test]
@@ -649,41 +676,37 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
     let game = fixture.game_mut();
     let mut failures = Vec::new();
 
-    for case in &witness.gap_122_trident_enderman {
+    game.with_turn(|game, lp| {for case in &witness.gap_122_trident_enderman {
         let label = format!("122 {}", case.case);
-        clear_arena(game, 10);
-        game.world.random.set_seed(witness.level_seed);
+        clear_arena(game, lp, 10);
+        lp.common.lv.world.random.get_mut().set_seed(witness.level_seed);
 
         let target_id = match case.case.as_str() {
             "trident_enderman_in_boat" => {
                 assert!(game.run_command(
-                    r#"summon minecraft:oak_boat 3.5 64.0 4.5 {Passengers:[{id:"minecraft:enderman",NoAI:1b,Silent:1b}]}"#
+                    lp, r#"summon minecraft:oak_boat 3.5 64.0 4.5 {Passengers:[{id:"minecraft:enderman",NoAI:1b,Silent:1b}]}"#
                 ));
-                game.entities.mobs.last().unwrap().core.id
+                newest_id(lp, &lp.common.lv.bodies.mobs)
             }
             "trident_invulnerable_pig" => {
                 assert!(game.run_command(
-                    "summon minecraft:pig 3.5 64.0 4.5 {NoAI:1b,Silent:1b,Invulnerable:1b}"
+                    lp, "summon minecraft:pig 3.5 64.0 4.5 {NoAI:1b,Silent:1b,Invulnerable:1b}"
                 ));
-                game.entities.mobs.last().unwrap().core.id
+                newest_id(lp, &lp.common.lv.bodies.mobs)
             }
             _ => {
                 assert!(
-                    game.run_command("summon minecraft:enderman 3.5 64.0 4.5 {NoAI:1b,Silent:1b}")
+                    game.run_command(lp, "summon minecraft:enderman 3.5 64.0 4.5 {NoAI:1b,Silent:1b}")
                 );
-                game.entities.mobs.last().unwrap().core.id
+                newest_id(lp, &lp.common.lv.bodies.mobs)
             }
         };
-        let target_pos0 = game
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == target_id)
+        let target_pos0 = live(lp, &lp.common.lv.bodies.mobs, target_id)
             .unwrap()
-            .core
-            .position;
-        assert!(game.run_command("summon minecraft:pig 6.5 64.0 4.5 {NoAI:1b,Silent:1b}"));
-        let behind_id = game.entities.mobs.last().unwrap().core.id;
+            .0
+            .position();
+        assert!(game.run_command(lp, "summon minecraft:pig 6.5 64.0 4.5 {NoAI:1b,Silent:1b}"));
+        let behind_id = newest_id(lp, &lp.common.lv.bodies.mobs);
 
         let cmd = if case.case == "trident_owned_enderman" {
             format!(
@@ -693,16 +716,13 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
         } else {
             "summon minecraft:trident 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d]}".to_owned()
         };
-        assert!(game.run_command(&cmd), "{cmd}");
-        let idx = game.entities.tridents.len() - 1;
-        let tr_id = game.entities.tridents[idx].core.id;
-        game.entities.tridents.update(idx, |t| {
-            t.random = LegacyRandom::new(witness.proj_seed);
-        });
+        assert!(game.run_command(lp, &cmd), "{cmd}");
+        let tr_id = newest_id(lp, &lp.common.lv.bodies.tridents);
+        seed_entity_random(lp, tr_id, witness.proj_seed);
 
         for exp in &case.ticks {
-            let (events, sounds) = step_recording(game);
-            let t = game.entities.tridents.iter().find(|t| t.core.id == tr_id);
+            let (events, sounds) = step_recording(game, lp);
+            let t = live(lp, &lp.common.lv.bodies.tridents, tr_id);
             if t.is_some() != exp.proj_alive {
                 failures.push(format!(
                     "{label} t={}: alive expected {} got {}",
@@ -712,24 +732,24 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
                 ));
                 break;
             }
-            if let Some(t) = t {
-                if vec_bits(t.core.position) != exp.proj_pos_bits {
+            if let Some((base, t)) = t {
+                if vec_bits(base.position()) != exp.proj_pos_bits {
                     failures.push(format!(
                         "{label} t={}: pos expected {:?} got {:?} ({:?})",
                         exp.tick,
                         exp.proj_pos_bits,
-                        vec_bits(t.core.position),
-                        t.core.position
+                        vec_bits(base.position()),
+                        base.position()
                     ));
                     break;
                 }
-                if vec_bits(t.core.velocity) != exp.proj_vel_bits {
+                if vec_bits(base.velocity) != exp.proj_vel_bits {
                     failures.push(format!(
                         "{label} t={}: vel expected {:?} got {:?} ({:?})",
                         exp.tick,
                         exp.proj_vel_bits,
-                        vec_bits(t.core.velocity),
-                        t.core.velocity
+                        vec_bits(base.velocity),
+                        base.velocity
                     ));
                     break;
                 }
@@ -751,16 +771,12 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
                     break;
                 }
             }
-            let target = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == target_id)
-                .unwrap();
-            if target.health.to_bits() != exp.target_health.to_bits() {
+            let target = live_mob(lp, target_id).unwrap();
+            let (target_base, target_hp) = (target.base, target.synced.health());
+            if target_hp.to_bits() != exp.target_health.to_bits() {
                 failures.push(format!(
                     "{label} t={}: target_health expected {} got {}",
-                    exp.tick, exp.target_health, target.health
+                    exp.tick, exp.target_health, target_hp
                 ));
                 break;
             }
@@ -773,7 +789,8 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
                 .iter()
                 .filter(|&&(e, _, _)| e == "minecraft:teleport")
                 .count();
-            let teleported = got_tp > 0 || vec_bits(target.core.position) != vec_bits(target_pos0);
+            let teleported =
+                got_tp > 0 || vec_bits(target_base.position()) != vec_bits(target_pos0);
             if teleported != exp.target_teleported || got_tp != exp_tp {
                 failures.push(format!(
                     "{label} t={}: target_teleported expected {} (tp={exp_tp}) got {teleported} (tp={got_tp})",
@@ -781,12 +798,8 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
                 ));
                 break;
             }
-            let behind_hp = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == behind_id)
-                .map_or(0.0, |m| m.health);
+            let behind_hp =
+                live_mob(lp, behind_id).map_or(0.0, |r| r.synced.health());
             if behind_hp.to_bits() != exp.behind_pig_health.to_bits() {
                 failures.push(format!(
                     "{label} t={}: behind_pig_health expected {} got {behind_hp}",
@@ -817,45 +830,37 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
         }
     }
 
-    // Also verify mob-thrown ProjectileKind::Trident path against unowned Enderman witness.
+    // Also verify an unowned thrown trident against the unowned Enderman witness.
     let unowned = witness
         .gap_122_trident_enderman
         .iter()
         .find(|c| c.case == "trident_unowned_enderman")
         .unwrap();
-    clear_arena(game, 10);
-    game.world.random.set_seed(witness.level_seed);
-    assert!(game.run_command("summon minecraft:enderman 3.5 64.0 4.5 {NoAI:1b,Silent:1b}"));
-    let enderman_id = game.entities.mobs.last().unwrap().core.id;
-    let enderman_pos0 = game
-        .entities
-        .mobs
-        .iter()
-        .find(|m| m.core.id == enderman_id)
+    clear_arena(game, lp, 10);
+    lp.common.lv.world.random.get_mut().set_seed(witness.level_seed);
+    assert!(game.run_command(lp, "summon minecraft:enderman 3.5 64.0 4.5 {NoAI:1b,Silent:1b}"));
+    let enderman_id = newest_id(lp, &lp.common.lv.bodies.mobs);
+    let enderman_pos0 = live(lp, &lp.common.lv.bodies.mobs, enderman_id)
         .unwrap()
-        .core
-        .position;
-    assert!(game.run_command("summon minecraft:pig 6.5 64.0 4.5 {NoAI:1b,Silent:1b}"));
-    let behind_id = game.entities.mobs.last().unwrap().core.id;
-    let mut proj = Projectile::new(ProjectileKind::Trident, Vec3::new(1.5, 65.0, 4.5), None);
-    proj.core.id = game.take_entity_id();
-    proj.core.velocity = Vec3::new(1.0, 0.0, 0.0);
-    proj.entity_random().set_seed(witness.proj_seed);
-    let mob_tr_id = proj.core.id;
-    game.entities.projectiles.push(proj);
+        .0
+        .position();
+    assert!(game.run_command(lp, "summon minecraft:pig 6.5 64.0 4.5 {NoAI:1b,Silent:1b}"));
+    let behind_id = newest_id(lp, &lp.common.lv.bodies.mobs);
+    let mob_tr_id = summon_trident_seeded(
+        game,
+        lp,
+        "summon minecraft:trident 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d]}",
+        witness.proj_seed,
+    );
     for exp in &unowned.ticks {
-        let (events, sounds) = step_recording(game);
-        let p = game
-            .entities
-            .projectiles
-            .iter()
-            .find(|p| p.core.id == mob_tr_id);
-        let Some(p) = p else {
+        let (events, sounds) = step_recording(game, lp);
+        let p = live(lp, &lp.common.lv.bodies.tridents, mob_tr_id);
+        let Some((p_base, p)) = p else {
             failures.push(format!("122 mob_trident t={}: disappeared", exp.tick));
             break;
         };
-        if vec_bits(p.core.position) != exp.proj_pos_bits
-            || vec_bits(p.core.velocity) != exp.proj_vel_bits
+        if vec_bits(p_base.position()) != exp.proj_pos_bits
+            || vec_bits(p_base.velocity) != exp.proj_vel_bits
             || fbits(p.yaw) != exp.proj_yaw_bits
         {
             failures.push(format!(
@@ -864,13 +869,13 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
                 exp.proj_pos_bits,
                 exp.proj_vel_bits,
                 exp.proj_yaw_bits,
-                vec_bits(p.core.position),
-                vec_bits(p.core.velocity),
+                vec_bits(p_base.position()),
+                vec_bits(p_base.velocity),
                 fbits(p.yaw)
             ));
             break;
         }
-        let dd = p.arrow.as_ref().is_some_and(|a| a.dealt_damage);
+        let dd = p.dealt_damage;
         if dd != exp.dealt_damage {
             failures.push(format!(
                 "122 mob_trident t={}: dealt_damage expected {} got {dd}",
@@ -878,18 +883,10 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
             ));
             break;
         }
-        let em = game
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == enderman_id)
-            .unwrap();
-        let behind_hp = game
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == behind_id)
-            .map_or(0.0, |m| m.health);
+        let em = live_mob(lp, enderman_id).unwrap();
+        let (em_base, em_hp) = (em.base, em.synced.health());
+        let behind_hp =
+            live_mob(lp, behind_id).map_or(0.0, |r| r.synced.health());
         let hit_snd = sounds
             .get("minecraft:item.trident.hit")
             .copied()
@@ -903,12 +900,12 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
             .iter()
             .filter(|&&(e, _, _)| e == "minecraft:teleport")
             .count();
-        let teleported = got_tp > 0 || vec_bits(em.core.position) != vec_bits(enderman_pos0);
+        let teleported = got_tp > 0 || vec_bits(em_base.position()) != vec_bits(enderman_pos0);
         if let Err(msg) = land_positions_match(&events, &exp.game_events) {
             failures.push(format!("122 mob_trident t={}: {msg}", exp.tick));
             break;
         }
-        if em.health.to_bits() != exp.target_health.to_bits()
+        if em_hp.to_bits() != exp.target_health.to_bits()
             || teleported != exp.target_teleported
             || behind_hp.to_bits() != exp.behind_pig_health.to_bits()
             || hit_snd != 0
@@ -916,7 +913,7 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
         {
             failures.push(format!(
                 "122 mob_trident t={}: em_hp={} tp={teleported} behind_hp={behind_hp} snd={hit_snd} tp_ev={got_tp}",
-                exp.tick, em.health
+                exp.tick, em_hp
             ));
             break;
         }
@@ -926,7 +923,7 @@ pub(crate) fn run_witness_trident_enderman_dodge_122() {
         failures.is_empty(),
         "gap #122 failures:\n{}",
         failures.join("\n")
-    );
+    );});
 }
 
 #[test]
@@ -943,37 +940,37 @@ pub(crate) fn run_witness_piercing_arrow_multihit_123() {
     let mut failures = Vec::new();
     let xbow = r#"{id:"minecraft:crossbow",count:1}"#;
 
-    for case in &witness.gap_123_piercing {
+    game.with_turn(|game, lp| {for case in &witness.gap_123_piercing {
         let label = format!("123 {}", case.case);
         let wall_x = if case.case == "pierce_through_mob_into_wall_same_tick" {
             4
         } else {
             11
         };
-        clear_arena(game, wall_x);
-        game.world.random.set_seed(witness.level_seed);
+        clear_arena(game, lp, wall_x);
+        lp.common.lv.world.random.get_mut().set_seed(witness.level_seed);
 
         let mut tracked_mobs: Vec<(bool, u32)> = Vec::new();
         match case.case.as_str() {
             "pierce_two_mobs_same_tick" => {
                 assert!(game.run_command(
-                    "summon minecraft:chicken 2.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
+                    lp, "summon minecraft:chicken 2.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
                 ));
-                tracked_mobs.push((true, game.entities.mobs.last().unwrap().core.id));
+                tracked_mobs.push((true, newest_id(lp, &lp.common.lv.bodies.mobs)));
                 assert!(game.run_command(
-                    "summon minecraft:pig 3.8 64.0 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
+                    lp, "summon minecraft:pig 3.8 64.0 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
                 ));
-                tracked_mobs.push((true, game.entities.mobs.last().unwrap().core.id));
+                tracked_mobs.push((true, newest_id(lp, &lp.common.lv.bodies.mobs)));
             }
             "pierce_two_phantoms_two_birds" => {
                 assert!(game.run_command(
-                    "summon minecraft:phantom 2.5 64.3 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
+                    lp, "summon minecraft:phantom 2.5 64.3 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
                 ));
-                tracked_mobs.push((true, game.entities.mobs.last().unwrap().core.id));
+                tracked_mobs.push((true, newest_id(lp, &lp.common.lv.bodies.mobs)));
                 assert!(game.run_command(
-                    "summon minecraft:phantom 3.8 64.3 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
+                    lp, "summon minecraft:phantom 3.8 64.3 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
                 ));
-                tracked_mobs.push((true, game.entities.mobs.last().unwrap().core.id));
+                tracked_mobs.push((true, newest_id(lp, &lp.common.lv.bodies.mobs)));
             }
             "pierce_five_unique_arbalistic" => {
                 for (kind, x) in [
@@ -986,8 +983,8 @@ pub(crate) fn run_witness_piercing_arrow_multihit_123() {
                     let cmd = format!(
                         "summon minecraft:{kind} {x} 64.0 4.5 {{NoAI:1b,Silent:1b,Health:1.0f}}"
                     );
-                    assert!(game.run_command(&cmd), "{cmd}");
-                    tracked_mobs.push((true, game.entities.mobs.last().unwrap().core.id));
+                    assert!(game.run_command(lp, &cmd), "{cmd}");
+                    tracked_mobs.push((true, newest_id(lp, &lp.common.lv.bodies.mobs)));
                 }
             }
             "pierce_limit_stops_at_pierce_plus_one" => {
@@ -995,35 +992,35 @@ pub(crate) fn run_witness_piercing_arrow_multihit_123() {
                     let cmd = format!(
                         "summon minecraft:pig {x} 64.0 4.5 {{NoAI:1b,Silent:1b,Health:1.0f}}"
                     );
-                    assert!(game.run_command(&cmd), "{cmd}");
-                    tracked_mobs.push((true, game.entities.mobs.last().unwrap().core.id));
+                    assert!(game.run_command(lp, &cmd), "{cmd}");
+                    tracked_mobs.push((true, newest_id(lp, &lp.common.lv.bodies.mobs)));
                 }
             }
             "pierce_through_mob_into_wall_same_tick" => {
                 assert!(game.run_command(
-                    "summon minecraft:pig 2.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
+                    lp, "summon minecraft:pig 2.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
                 ));
-                tracked_mobs.push((true, game.entities.mobs.last().unwrap().core.id));
+                tracked_mobs.push((true, newest_id(lp, &lp.common.lv.bodies.mobs)));
             }
             "pierce_hits_falling_block_deflects" => {
                 assert!(game.run_command(
-                    r#"summon minecraft:falling_block 2.5 65.0 4.5 {BlockState:"minecraft:sand",Time:1,Motion:[0.0d,0.0d,0.0d]}"#
+                    lp, r#"summon minecraft:falling_block 2.5 65.0 4.5 {BlockState:"minecraft:sand",Time:1,Motion:[0.0d,0.0d,0.0d]}"#
                 ));
-                tracked_mobs.push((false, game.entities.falling.last().unwrap().core.id));
+                tracked_mobs.push((false, newest_id(lp, &lp.common.lv.bodies.falling)));
                 assert!(game.run_command(
-                    "summon minecraft:zombie 3.8 64.0 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
+                    lp, "summon minecraft:zombie 3.8 64.0 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
                 ));
-                tracked_mobs.push((true, game.entities.mobs.last().unwrap().core.id));
+                tracked_mobs.push((true, newest_id(lp, &lp.common.lv.bodies.mobs)));
             }
             "pierce_hits_breeze_deflects" => {
                 assert!(
-                    game.run_command("summon minecraft:breeze 2.5 64.0 4.5 {NoAI:1b,Silent:1b}")
+                    game.run_command(lp, "summon minecraft:breeze 2.5 64.0 4.5 {NoAI:1b,Silent:1b}")
                 );
-                tracked_mobs.push((true, game.entities.mobs.last().unwrap().core.id));
+                tracked_mobs.push((true, newest_id(lp, &lp.common.lv.bodies.mobs)));
                 assert!(game.run_command(
-                    "summon minecraft:pig 3.8 64.0 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
+                    lp, "summon minecraft:pig 3.8 64.0 4.5 {NoAI:1b,Silent:1b,Health:1.0f}"
                 ));
-                tracked_mobs.push((true, game.entities.mobs.last().unwrap().core.id));
+                tracked_mobs.push((true, newest_id(lp, &lp.common.lv.bodies.mobs)));
             }
             other => panic!("unexpected case {other}"),
         }
@@ -1047,47 +1044,40 @@ pub(crate) fn run_witness_piercing_arrow_multihit_123() {
             ),
             other => panic!("unexpected case {other}"),
         };
-        assert!(game.run_command(&arrow_cmd), "{arrow_cmd}");
-        let idx = game.entities.projectiles.len() - 1;
-        let arrow_id = game.entities.projectiles[idx].core.id;
-        game.entities.projectiles.update(idx, |p| {
-            p.entity_random().set_seed(witness.proj_seed);
-        });
+        assert!(game.run_command(lp, &arrow_cmd), "{arrow_cmd}");
+        let arrow_id = newest_id(lp, &lp.common.lv.bodies.projectiles);
+        seed_entity_random(lp, arrow_id, witness.proj_seed);
 
         for exp in &case.ticks {
-            let (events, sounds) = step_recording(game);
-            let live = game
-                .entities
-                .projectiles
-                .iter()
-                .find(|p| p.core.id == arrow_id);
-            if live.is_some() != exp.proj_alive {
+            let (events, sounds) = step_recording(game, lp);
+            let found = live(lp, &lp.common.lv.bodies.projectiles, arrow_id);
+            if found.is_some() != exp.proj_alive {
                 failures.push(format!(
                     "{label} t={}: proj_alive expected {} got {}",
                     exp.tick,
                     exp.proj_alive,
-                    live.is_some()
+                    found.is_some()
                 ));
                 break;
             }
-            if let Some(p) = live {
-                if vec_bits(p.core.position) != exp.proj_pos_bits {
+            if let Some((base, p)) = found {
+                if vec_bits(base.position()) != exp.proj_pos_bits {
                     failures.push(format!(
                         "{label} t={}: pos expected {:?} got {:?} ({:?})",
                         exp.tick,
                         exp.proj_pos_bits,
-                        vec_bits(p.core.position),
-                        p.core.position
+                        vec_bits(base.position()),
+                        base.position()
                     ));
                     break;
                 }
-                if vec_bits(p.core.velocity) != exp.proj_vel_bits {
+                if vec_bits(base.velocity) != exp.proj_vel_bits {
                     failures.push(format!(
                         "{label} t={}: vel expected {:?} got {:?} ({:?})",
                         exp.tick,
                         exp.proj_vel_bits,
-                        vec_bits(p.core.velocity),
-                        p.core.velocity
+                        vec_bits(base.velocity),
+                        base.velocity
                     ));
                     break;
                 }
@@ -1113,13 +1103,13 @@ pub(crate) fn run_witness_piercing_arrow_multihit_123() {
             let mut target_err = false;
             for (k, ((is_mob, tid), exp_t)) in tracked_mobs.iter().zip(&exp.targets).enumerate() {
                 let (alive, hp) = if *is_mob {
-                    match game.entities.mobs.iter().find(|m| m.core.id == *tid) {
-                        Some(m) => (m.alive(), m.health),
+                    match live_mob(lp, *tid) {
+                        Some(r) => (r.synced.alive(), r.synced.health()),
                         None => (false, 0.0),
                     }
                 } else {
                     (
-                        game.entities.falling.iter().any(|f| f.core.id == *tid),
+                        live(lp, &lp.common.lv.bodies.falling, *tid).is_some(),
                         -1.0,
                     )
                 };
@@ -1135,7 +1125,7 @@ pub(crate) fn run_witness_piercing_arrow_multihit_123() {
             if target_err {
                 break;
             }
-            let two_birds = adv_done(&*game, "minecraft:adventure/two_birds_one_arrow");
+            let two_birds = adv_done(&*game, lp, "minecraft:adventure/two_birds_one_arrow");
             if two_birds != exp.two_birds_done {
                 failures.push(format!(
                     "{label} t={}: two_birds_one_arrow expected {} got {two_birds}",
@@ -1143,7 +1133,7 @@ pub(crate) fn run_witness_piercing_arrow_multihit_123() {
                 ));
                 break;
             }
-            let arbalistic = adv_done(&*game, "minecraft:adventure/arbalistic");
+            let arbalistic = adv_done(&*game, lp, "minecraft:adventure/arbalistic");
             if arbalistic != exp.arbalistic_done {
                 failures.push(format!(
                     "{label} t={}: arbalistic expected {} got {arbalistic}",
@@ -1179,7 +1169,7 @@ pub(crate) fn run_witness_piercing_arrow_multihit_123() {
         failures.is_empty(),
         "gap #123 failures:\n{}",
         failures.join("\n")
-    );
+    );});
 }
 
 #[derive(Clone, Copy)]
@@ -1219,60 +1209,63 @@ pub(crate) enum ReviewTracked {
 
 pub(crate) fn summon_mob_seeded(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     cmd: &str,
     seed: i64,
 ) -> u32 {
-    assert!(game.run_command(cmd), "{cmd}");
-    let idx = game.entities.mobs.len() - 1;
-    let id = game.entities.mobs[idx].core.id;
-    game.entities.mobs[idx].random.set_seed(seed);
+    assert!(game.run_command(lp, cmd), "{cmd}");
+    let id = newest_id(lp, &lp.common.lv.bodies.mobs);
+    let key = entity_key(lp, id).unwrap();
+    lp.common
+        .lv
+        .bodies
+        .mobs
+        .get_mut(key)
+        .unwrap()
+        .random
+        .set_seed(seed);
     id
 }
 
 pub(crate) fn summon_proj_seeded(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     cmd: &str,
     seed: i64,
 ) -> u32 {
-    assert!(game.run_command(cmd), "{cmd}");
-    let idx = game.entities.projectiles.len() - 1;
-    let id = game.entities.projectiles[idx].core.id;
-    game.entities.projectiles.update(idx, |p| {
-        p.entity_random().set_seed(seed);
-    });
+    assert!(game.run_command(lp, cmd), "{cmd}");
+    let id = newest_id(lp, &lp.common.lv.bodies.projectiles);
+    seed_entity_random(lp, id, seed);
     id
 }
 
 pub(crate) fn summon_trident_seeded(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     cmd: &str,
     seed: i64,
 ) -> u32 {
-    assert!(game.run_command(cmd), "{cmd}");
-    let idx = game.entities.tridents.len() - 1;
-    let id = game.entities.tridents[idx].core.id;
-    game.entities.tridents.update(idx, |t| {
-        t.random = LegacyRandom::new(seed);
-    });
+    assert!(game.run_command(lp, cmd), "{cmd}");
+    let id = newest_id(lp, &lp.common.lv.bodies.tridents);
+    seed_entity_random(lp, id, seed);
     id
 }
 
 pub(crate) fn summon_rocket_seeded(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     cmd: &str,
     seed: i64,
 ) -> u32 {
-    assert!(game.run_command(cmd), "{cmd}");
-    let idx = game.entities.rockets.len() - 1;
-    let id = game.entities.rockets[idx].core.id;
-    game.entities.rockets.update(idx, |r| {
-        r.random = LegacyRandom::new(seed);
-    });
+    assert!(game.run_command(lp, cmd), "{cmd}");
+    let id = newest_id(lp, &lp.common.lv.bodies.rockets);
+    seed_entity_random(lp, id, seed);
     id
 }
 
 pub(crate) fn check_review_entity(
     game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
     label: &str,
     tick: usize,
     key: &str,
@@ -1311,13 +1304,9 @@ pub(crate) fn check_review_entity(
     };
     match tracked {
         ReviewTracked::Mob(id) => {
-            let live = game
-                .entities
-                .mobs
-                .iter()
-                .find(|m| m.core.id == id && !m.removed);
+            let live = live_mob(lp, id).filter(|r| !r.base.is_removed());
             let present = live.is_some();
-            let alive = live.is_some_and(|m| m.alive());
+            let alive = live.is_some_and(|r| r.synced.alive());
             if present != exp.present || alive != exp.alive {
                 failures.push(format!(
                     "{label} t={tick} {key}: mob present/alive expected {}/{} got {present}/{alive}",
@@ -1325,20 +1314,21 @@ pub(crate) fn check_review_entity(
                 ));
                 return false;
             }
-            if let Some(m) = live {
+            if let Some(r) = live {
+                let (base, m) = (r.base, r.mob);
                 if let Some(exp_hp) = exp.health
-                    && m.health.to_bits() != exp_hp.to_bits()
+                    && r.synced.health().to_bits() != exp_hp.to_bits()
                 {
                     failures.push(format!(
                         "{label} t={tick} {key}: health expected {exp_hp} got {}",
-                        m.health
+                        r.synced.health()
                     ));
                     return false;
                 }
-                if m.fire_ticks != exp.fire_ticks {
+                if base.fire_ticks != exp.fire_ticks {
                     failures.push(format!(
                         "{label} t={tick} {key}: fire_ticks expected {} got {}",
-                        exp.fire_ticks, m.fire_ticks
+                        exp.fire_ticks, base.fire_ticks
                     ));
                     return false;
                 }
@@ -1355,20 +1345,20 @@ pub(crate) fn check_review_entity(
                     if label.contains("r18_arrow_knockback_") {
                         // LivingEntity.knockback falls back to unseeded Math.random() when xd^2+zd^2 < 1e-4;
                         // check exact pos, exact vel.y (0.0 vs 0.1 from Punch), and Punch +0.6 X impulse.
-                        if vec_bits(m.core.position) != exp.pos_bits {
+                        if vec_bits(base.position()) != exp.pos_bits {
                             failures.push(format!(
                                 "{label} t={tick} {key}: pos expected {:?} got {:?}",
                                 exp.pos_bits,
-                                vec_bits(m.core.position)
+                                vec_bits(base.position())
                             ));
                             return false;
                         }
-                        if bits(m.core.velocity.y) != exp.vel_bits[1] {
+                        if bits(base.velocity.y) != exp.vel_bits[1] {
                             failures.push(format!(
                                 "{label} t={tick} {key}: vel.y expected {} got {} ({})",
                                 exp.vel_bits[1],
-                                bits(m.core.velocity.y),
-                                m.core.velocity.y
+                                bits(base.velocity.y),
+                                base.velocity.y
                             ));
                             return false;
                         }
@@ -1377,22 +1367,22 @@ pub(crate) fn check_review_entity(
                         } else {
                             0.0
                         };
-                        let base_norm = (m.core.velocity.x - punch_x).hypot(m.core.velocity.z);
+                        let base_norm = (base.velocity.x - punch_x).hypot(base.velocity.z);
                         if (base_norm - 0.4).abs() > 1e-6 {
                             failures.push(format!(
                                 "{label} t={tick} {key}: base knockback norm expected 0.4 after punch_x={punch_x} got {base_norm} ({:?})",
-                                m.core.velocity
+                                base.velocity
                             ));
                             return false;
                         }
-                    } else if !check_kinematics(m.core.position, m.core.velocity, None, failures) {
+                    } else if !check_kinematics(base.position(), base.velocity, None, failures) {
                         return false;
                     }
                 }
             }
         }
         ReviewTracked::Stand(id) => {
-            let live = game.entities.armor_stands.iter().find(|a| a.core.id == id);
+            let live = live(lp, &lp.common.lv.bodies.armor_stands, id);
             if live.is_some() != exp.present {
                 failures.push(format!(
                     "{label} t={tick} {key}: stand present expected {} got {}",
@@ -1401,7 +1391,7 @@ pub(crate) fn check_review_entity(
                 ));
                 return false;
             }
-            if let Some(a) = live {
+            if let Some((base, a)) = live {
                 if let Some(exp_hp) = exp.health
                     && a.health.to_bits() != exp_hp.to_bits()
                 {
@@ -1411,15 +1401,17 @@ pub(crate) fn check_review_entity(
                     ));
                     return false;
                 }
-                if a.fire_ticks != exp.fire_ticks {
+                if base.fire_ticks != exp.fire_ticks {
                     failures.push(format!(
                         "{label} t={tick} {key}: stand fire_ticks expected {} got {}",
-                        exp.fire_ticks, a.fire_ticks
+                        exp.fire_ticks, base.fire_ticks
                     ));
                     return false;
                 }
                 let frozen = sunrise_sim::save::number(
-                    game.persist.raw.get(&id).and_then(|t| t.get("TicksFrozen")),
+                    game.common
+                        .persist_raw(&lp.common, id)
+                        .and_then(|t| t.get("TicksFrozen")),
                 )
                 .unwrap_or(0) as i32;
                 if exp.ticks_frozen == 0 && frozen != 0 {
@@ -1431,7 +1423,7 @@ pub(crate) fn check_review_entity(
             }
         }
         ReviewTracked::Frame(id) => {
-            let live = game.entities.item_frames.iter().find(|f| f.id == id);
+            let live = live(lp, &lp.common.lv.bodies.item_frames, id);
             if live.is_some() != exp.present {
                 failures.push(format!(
                     "{label} t={tick} {key}: frame present expected {} got {}",
@@ -1440,7 +1432,7 @@ pub(crate) fn check_review_entity(
                 ));
                 return false;
             }
-            if let Some(f) = live {
+            if let Some((_, f)) = live {
                 let item = f.item.as_ref().map(|s| s.item.to_string());
                 if item != exp.frame_item {
                     failures.push(format!(
@@ -1452,7 +1444,7 @@ pub(crate) fn check_review_entity(
             }
         }
         ReviewTracked::Crystal(id) => {
-            let present = game.entities.crystals.iter().any(|c| c.id == id);
+            let present = live(lp, &lp.common.lv.bodies.crystals, id).is_some();
             if present != exp.present {
                 failures.push(format!(
                     "{label} t={tick} {key}: crystal present expected {} got {present}",
@@ -1462,7 +1454,7 @@ pub(crate) fn check_review_entity(
             }
         }
         ReviewTracked::Boat(id) => {
-            let present = game.entities.boats.iter().any(|b| b.core.id == id);
+            let present = live(lp, &lp.common.lv.bodies.boats, id).is_some();
             if present != exp.present {
                 failures.push(format!(
                     "{label} t={tick} {key}: boat present expected {} got {present}",
@@ -1472,7 +1464,7 @@ pub(crate) fn check_review_entity(
             }
         }
         ReviewTracked::Falling(id) => {
-            let live = game.entities.falling.iter().find(|f| f.core.id == id);
+            let live = live(lp, &lp.common.lv.bodies.falling, id);
             if live.is_some() != exp.present {
                 failures.push(format!(
                     "{label} t={tick} {key}: falling present expected {} got {}",
@@ -1481,14 +1473,14 @@ pub(crate) fn check_review_entity(
                 ));
                 return false;
             }
-            if let Some(f) = live
-                && !check_kinematics(f.core.position, f.core.velocity, None, failures)
+            if let Some((base, _)) = live
+                && !check_kinematics(base.position(), base.velocity, None, failures)
             {
                 return false;
             }
         }
         ReviewTracked::Proj(id) => {
-            let live = game.entities.projectiles.iter().find(|p| p.core.id == id);
+            let live = live(lp, &lp.common.lv.bodies.projectiles, id);
             if live.is_some() != exp.present {
                 failures.push(format!(
                     "{label} t={tick} {key}: proj present expected {} got {}",
@@ -1497,7 +1489,7 @@ pub(crate) fn check_review_entity(
                 ));
                 return false;
             }
-            if let Some(p) = live {
+            if let Some((base, p)) = live {
                 let check_yaw = !matches!(
                     p.kind,
                     ProjectileKind::SmallFireball
@@ -1508,8 +1500,8 @@ pub(crate) fn check_review_entity(
                         | ProjectileKind::ShulkerBullet { .. }
                 );
                 if !check_kinematics(
-                    p.core.position,
-                    p.core.velocity,
+                    base.position(),
+                    base.velocity,
                     check_yaw.then_some(p.yaw),
                     failures,
                 ) {
@@ -1518,7 +1510,7 @@ pub(crate) fn check_review_entity(
             }
         }
         ReviewTracked::Trident(id) => {
-            let live = game.entities.tridents.iter().find(|t| t.core.id == id);
+            let live = live(lp, &lp.common.lv.bodies.tridents, id);
             if live.is_some() != exp.present {
                 failures.push(format!(
                     "{label} t={tick} {key}: trident present expected {} got {}",
@@ -1527,14 +1519,14 @@ pub(crate) fn check_review_entity(
                 ));
                 return false;
             }
-            if let Some(t) = live
-                && !check_kinematics(t.core.position, t.core.velocity, Some(t.yaw), failures)
+            if let Some((base, t)) = live
+                && !check_kinematics(base.position(), base.velocity, Some(t.yaw), failures)
             {
                 return false;
             }
         }
         ReviewTracked::Rocket(id) => {
-            let live = game.entities.rockets.iter().find(|r| r.core.id == id);
+            let live = live(lp, &lp.common.lv.bodies.rockets, id);
             if live.is_some() != exp.present {
                 failures.push(format!(
                     "{label} t={tick} {key}: rocket present expected {} got {}",
@@ -1543,10 +1535,10 @@ pub(crate) fn check_review_entity(
                 ));
                 return false;
             }
-            if let Some(r) = live
+            if let Some((base, r)) = live
                 && !check_kinematics(
-                    r.core.position,
-                    r.core.velocity,
+                    base.position(),
+                    base.velocity,
                     Some(r.rotation[0]),
                     failures,
                 )
@@ -1570,7 +1562,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
     let mut fixture = setup_game(&mut resources);
     let game = fixture.game_mut();
     let mut failures = Vec::new();
-    let owner = player_uuid_nbt(&*game);
+    game.with_turn(|game, lp| {let owner = player_uuid_nbt(&*game);
 
     for case in &witness.review_round1 {
         let label = format!("review {}", case.case);
@@ -1582,19 +1574,19 @@ pub(crate) fn run_witness_review_round1_regressions() {
             "r12_pierce1_crit_three_zombies" => 11,
             _ => 10,
         };
-        clear_arena(game, backstop_x);
-        game.world.random.set_seed(witness.level_seed);
+        clear_arena(game, lp, backstop_x);
+        lp.common.lv.world.random.get_mut().set_seed(witness.level_seed);
 
         let mut tracked: BTreeMap<String, ReviewTracked> = BTreeMap::new();
         let seed = witness.proj_seed;
         match case.case.as_str() {
             "r01_potion_slab_blocks_pig" => {
-                assert!(game.run_command("setblock 3 64 4 minecraft:stone_slab[type=bottom]"));
+                assert!(game.run_command(lp, "setblock 3 64 4 minecraft:stone_slab[type=bottom]"));
                 tracked.insert(
                     "pig".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:pig 8.5 64.0 4.5 {NoAI:1b,Silent:1b}",
+                        lp, "summon minecraft:pig 8.5 64.0 4.5 {NoAI:1b,Silent:1b}",
                         seed,
                     )),
                 );
@@ -1602,54 +1594,54 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "potion".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        r#"summon minecraft:splash_potion 1.5 64.3 4.5 {Motion:[1.0d,0.0d,0.0d],Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:harming"}}}}"#,
+                        lp, r#"summon minecraft:splash_potion 1.5 64.3 4.5 {Motion:[1.0d,0.0d,0.0d],Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:harming"}}}}"#,
                         seed,
                     )),
                 );
             }
             "r01_exp_bottle_slab_clip" => {
-                assert!(game.run_command("setblock 3 64 4 minecraft:stone_slab[type=bottom]"));
+                assert!(game.run_command(lp, "setblock 3 64 4 minecraft:stone_slab[type=bottom]"));
                 tracked.insert(
                     "bottle".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:experience_bottle 1.5 64.3 4.5 {Motion:[1.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:experience_bottle 1.5 64.3 4.5 {Motion:[1.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
             }
             "r01_potion_thin_frame" => {
-                let _ = game.run_command("fill 4 64 2 4 66 6 minecraft:stone");
+                let _ = game.run_command(lp, "fill 4 64 2 4 66 6 minecraft:stone");
                 assert!(game.run_command(
-                    r#"summon minecraft:item_frame 3.5 64.5 4.5 {block_pos:[I;3,64,4],Facing:4b,Item:{id:"minecraft:diamond",count:1}}"#
+                    lp, r#"summon minecraft:item_frame 3.5 64.5 4.5 {block_pos:[I;3,64,4],Facing:4b,Item:{id:"minecraft:diamond",count:1}}"#
                 ));
                 tracked.insert(
                     "frame".into(),
-                    ReviewTracked::Frame(game.entities.item_frames.last().unwrap().id),
+                    ReviewTracked::Frame(newest_id(lp, &lp.common.lv.bodies.item_frames)),
                 );
                 tracked.insert(
                     "potion".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        r#"summon minecraft:splash_potion 1.5 64.5 4.5 {Motion:[3.0d,0.0d,0.0d],Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:water"}}}}"#,
+                        lp, r#"summon minecraft:splash_potion 1.5 64.5 4.5 {Motion:[3.0d,0.0d,0.0d],Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:water"}}}}"#,
                         seed,
                     )),
                 );
             }
             "r02_two_arrows_empty_frame" => {
-                let _ = game.run_command("fill 2 64 5 5 66 5 minecraft:stone");
+                let _ = game.run_command(lp, "fill 2 64 5 5 66 5 minecraft:stone");
                 assert!(game.run_command(
-                    "summon minecraft:item_frame 3.5 64.5 4.5 {block_pos:[I;3,64,4],Facing:2b}"
+                    lp, "summon minecraft:item_frame 3.5 64.5 4.5 {block_pos:[I;3,64,4],Facing:2b}"
                 ));
                 tracked.insert(
                     "frame".into(),
-                    ReviewTracked::Frame(game.entities.item_frames.last().unwrap().id),
+                    ReviewTracked::Frame(newest_id(lp, &lp.common.lv.bodies.item_frames)),
                 );
                 tracked.insert(
                     "pig".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:pig 5.5 64.0 4.54 {NoAI:1b,Silent:1b,Health:10.0f}",
+                        lp, "summon minecraft:pig 5.5 64.0 4.54 {NoAI:1b,Silent:1b,Health:10.0f}",
                         seed,
                     )),
                 );
@@ -1657,7 +1649,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "arrow1".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 1.5 64.5 4.96 {Motion:[2.5d,0.0d,0.0d],damage:2.0d}",
+                        lp, "summon minecraft:arrow 1.5 64.5 4.96 {Motion:[2.5d,0.0d,0.0d],damage:2.0d}",
                         seed,
                     )),
                 );
@@ -1665,22 +1657,22 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "arrow2".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 1.5 64.5 4.96 {Motion:[2.5d,0.0d,0.0d],damage:2.0d}",
+                        lp, "summon minecraft:arrow 1.5 64.5 4.96 {Motion:[2.5d,0.0d,0.0d],damage:2.0d}",
                         seed,
                     )),
                 );
             }
             "r02_rocket_breaks_stand_before_arrow" => {
-                assert!(game.run_command("summon minecraft:armor_stand 4.5 64.0 4.5 {}"));
+                assert!(game.run_command(lp, "summon minecraft:armor_stand 4.5 64.0 4.5 {}"));
                 tracked.insert(
                     "stand".into(),
-                    ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                    ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                 );
                 tracked.insert(
                     "pig".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:pig 7.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:10.0f}",
+                        lp, "summon minecraft:pig 7.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:10.0f}",
                         seed,
                     )),
                 );
@@ -1688,6 +1680,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "rocket".into(),
                     ReviewTracked::Rocket(summon_rocket_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:firework_rocket 3.5 64.5 4.5 {{LifeTime:0,ShotAtAngle:1b,Motion:[0.0d,0.0d,0.0d],FireworksItem:{STAR_FIREWORK_ITEM}}}"
                         ),
@@ -1698,47 +1691,47 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 2.5 64.5 4.5 {Motion:[3.0d,0.0d,0.0d],damage:2.0d}",
+                        lp, "summon minecraft:arrow 2.5 64.5 4.5 {Motion:[3.0d,0.0d,0.0d],damage:2.0d}",
                         seed,
                     )),
                 );
             }
             "r03_pierce_two_crystals" => {
-                assert!(game.run_command("summon minecraft:end_crystal 3.5 64.0 4.5 {}"));
+                assert!(game.run_command(lp, "summon minecraft:end_crystal 3.5 64.0 4.5 {}"));
                 tracked.insert(
                     "crystal1".into(),
-                    ReviewTracked::Crystal(game.entities.crystals.last().unwrap().id),
+                    ReviewTracked::Crystal(newest_id(lp, &lp.common.lv.bodies.crystals)),
                 );
                 assert!(
                     game.run_command(
-                        "summon minecraft:end_crystal 10.5 64.0 4.5 {Invulnerable:1b}"
+                        lp, "summon minecraft:end_crystal 10.5 64.0 4.5 {Invulnerable:1b}"
                     )
                 );
                 tracked.insert(
                     "crystal2".into(),
-                    ReviewTracked::Crystal(game.entities.crystals.last().unwrap().id),
+                    ReviewTracked::Crystal(newest_id(lp, &lp.common.lv.bodies.crystals)),
                 );
                 tracked.insert(
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 1.5 65.0 4.5 {Motion:[9.5d,0.0d,0.0d],PierceLevel:2b,damage:2.0d}",
+                        lp, "summon minecraft:arrow 1.5 65.0 4.5 {Motion:[9.5d,0.0d,0.0d],PierceLevel:2b,damage:2.0d}",
                         seed,
                     )),
                 );
             }
             "r04_tie_stand_before_parrot" | "r04_tie_parrot_before_stand" => {
                 if case.case == "r04_tie_stand_before_parrot" {
-                    assert!(game.run_command("summon minecraft:armor_stand 3.5 64.0 4.5 {}"));
+                    assert!(game.run_command(lp, "summon minecraft:armor_stand 3.5 64.0 4.5 {}"));
                     tracked.insert(
                         "stand".into(),
-                        ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                        ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                     );
                     tracked.insert(
                         "parrot".into(),
                         ReviewTracked::Mob(summon_mob_seeded(
                             game,
-                            "summon minecraft:parrot 3.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:6.0f}",
+                            lp, "summon minecraft:parrot 3.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:6.0f}",
                             seed,
                         )),
                     );
@@ -1747,44 +1740,44 @@ pub(crate) fn run_witness_review_round1_regressions() {
                         "parrot".into(),
                         ReviewTracked::Mob(summon_mob_seeded(
                             game,
-                            "summon minecraft:parrot 3.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:6.0f}",
+                            lp, "summon minecraft:parrot 3.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:6.0f}",
                             seed,
                         )),
                     );
-                    assert!(game.run_command("summon minecraft:armor_stand 3.5 64.0 4.5 {}"));
+                    assert!(game.run_command(lp, "summon minecraft:armor_stand 3.5 64.0 4.5 {}"));
                     tracked.insert(
                         "stand".into(),
-                        ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                        ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                     );
                 }
                 tracked.insert(
                     "snowball".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:snowball 1.5 64.3 4.5 {Motion:[2.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:snowball 1.5 64.3 4.5 {Motion:[2.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
             }
             "r04_arrow_sort_frame_center" => {
-                let _ = game.run_command("fill 4 64 2 4 66 6 minecraft:stone");
-                assert!(game.run_command("summon minecraft:armor_stand 3.74 64.0 4.5 {}"));
+                let _ = game.run_command(lp, "fill 4 64 2 4 66 6 minecraft:stone");
+                assert!(game.run_command(lp, "summon minecraft:armor_stand 3.74 64.0 4.5 {}"));
                 tracked.insert(
                     "stand".into(),
-                    ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                    ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                 );
                 assert!(game.run_command(
-                    r#"summon minecraft:item_frame 3.5 64.5 4.5 {block_pos:[I;3,64,4],Facing:4b,Item:{id:"minecraft:diamond",count:1}}"#
+                    lp, r#"summon minecraft:item_frame 3.5 64.5 4.5 {block_pos:[I;3,64,4],Facing:4b,Item:{id:"minecraft:diamond",count:1}}"#
                 ));
                 tracked.insert(
                     "frame".into(),
-                    ReviewTracked::Frame(game.entities.item_frames.last().unwrap().id),
+                    ReviewTracked::Frame(newest_id(lp, &lp.common.lv.bodies.item_frames)),
                 );
                 tracked.insert(
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 3.0 64.85 4.5 {Motion:[1.5d,0.0d,0.0d],damage:2.0d}",
+                        lp, "summon minecraft:arrow 3.0 64.85 4.5 {Motion:[1.5d,0.0d,0.0d],damage:2.0d}",
                         seed,
                     )),
                 );
@@ -1794,7 +1787,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "fireball".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:fireball 3.5 65.0 4.5 {ExplosionPower:1b,acceleration_power:0.0d,Motion:[0.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:fireball 3.5 65.0 4.5 {ExplosionPower:1b,acceleration_power:0.0d,Motion:[0.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
@@ -1802,6 +1795,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "wind".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:wind_charge 1.5 65.0 4.5 {{acceleration_power:0.0d,Motion:[1.0d,0.0d,0.0d],Owner:{owner},LeftOwner:1b}}"
                         ),
@@ -1814,7 +1808,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "bullet".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:shulker_bullet 3.5 65.0 4.5 {Motion:[0.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:shulker_bullet 3.5 65.0 4.5 {Motion:[0.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
@@ -1822,7 +1816,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d],damage:2.0d}",
+                        lp, "summon minecraft:arrow 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d],damage:2.0d}",
                         seed,
                     )),
                 );
@@ -1832,7 +1826,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "wind1".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:wind_charge 1.5 65.0 4.5 {acceleration_power:0.0d,Motion:[1.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:wind_charge 1.5 65.0 4.5 {acceleration_power:0.0d,Motion:[1.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
@@ -1840,31 +1834,31 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "wind2".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:wind_charge 4.5 65.0 4.5 {acceleration_power:0.0d,Motion:[-1.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:wind_charge 4.5 65.0 4.5 {acceleration_power:0.0d,Motion:[-1.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
             }
             "r06_arrow_skips_boat_copassenger" => {
-                assert!(game.run_command("summon minecraft:oak_boat 2.5 64.0 4.5 {}"));
-                let boat_id = game.entities.boats.last().unwrap().core.id;
+                assert!(game.run_command(lp, "summon minecraft:oak_boat 2.5 64.0 4.5 {}"));
+                let boat_id = newest_id(lp, &lp.common.lv.bodies.boats);
                 let copass_id = summon_mob_seeded(
                     game,
-                    "summon minecraft:pig 2.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:10.0f}",
+                    lp, "summon minecraft:pig 2.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:10.0f}",
                     seed,
                 );
-                assert!(game.start_riding_target(Target::Player, Target::Boat(boat_id), true));
+                assert!(game.start_riding_target(lp, Target::Player, Target::Boat(boat_id), true));
                 assert!(game.start_riding_target(
-                    Target::Mob(copass_id),
+                    lp, Target::Mob(copass_id),
                     Target::Boat(boat_id),
                     true
                 ));
                 let outside_id = summon_mob_seeded(
                     game,
-                    "summon minecraft:pig 6.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:10.0f}",
+                    lp, "summon minecraft:pig 6.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:10.0f}",
                     seed,
                 );
-                game.tick_server(false).unwrap();
+                game.tick_server(lp, false).unwrap();
                 tracked.insert("boat".into(), ReviewTracked::Boat(boat_id));
                 tracked.insert("copassenger".into(), ReviewTracked::Mob(copass_id));
                 tracked.insert("outside_pig".into(), ReviewTracked::Mob(outside_id));
@@ -1872,6 +1866,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:arrow 2.5 64.8 4.5 {{Motion:[2.0d,0.0d,0.0d],damage:2.0d,Owner:{owner},LeftOwner:0b}}"
                         ),
@@ -1881,16 +1876,17 @@ pub(crate) fn run_witness_review_round1_regressions() {
             }
             "r07_firework_margin_tick8" => {
                 assert!(game.run_command(
-                    "summon minecraft:armor_stand 5.7 64.0 5.050000005 {NoGravity:1b}"
+                    lp, "summon minecraft:armor_stand 5.7 64.0 5.050000005 {NoGravity:1b}"
                 ));
                 tracked.insert(
                     "stand".into(),
-                    ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                    ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                 );
                 tracked.insert(
                     "rocket".into(),
                     ReviewTracked::Rocket(summon_rocket_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:firework_rocket 1.5 64.5 4.5 {{LifeTime:20,ShotAtAngle:1b,Motion:[0.5d,0.0d,0.0d],FireworksItem:{STAR_FIREWORK_ITEM}}}"
                         ),
@@ -1899,36 +1895,36 @@ pub(crate) fn run_witness_review_round1_regressions() {
                 );
             }
             "r07_trident_wall_endpoint" => {
-                assert!(game.run_command("setblock 4 64 4 minecraft:stone"));
+                assert!(game.run_command(lp, "setblock 4 64 4 minecraft:stone"));
                 assert!(
-                    game.run_command("summon minecraft:armor_stand 4.25 64.0 4.75 {NoGravity:1b}")
+                    game.run_command(lp, "summon minecraft:armor_stand 4.25 64.0 4.75 {NoGravity:1b}")
                 );
                 tracked.insert(
                     "stand".into(),
-                    ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                    ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                 );
                 tracked.insert(
                     "trident".into(),
                     ReviewTracked::Trident(summon_trident_seeded(
                         game,
-                        "summon minecraft:trident 3.5 64.5 4.5 {Motion:[1.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:trident 3.5 64.5 4.5 {Motion:[1.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
             }
             "r09_pierce0_falling_block_then_zombie" => {
                 assert!(game.run_command(
-                    r#"summon minecraft:falling_block 2.5 65.0 4.5 {BlockState:"minecraft:sand",Time:1,Motion:[0.0d,0.0d,0.0d]}"#
+                    lp, r#"summon minecraft:falling_block 2.5 65.0 4.5 {BlockState:"minecraft:sand",Time:1,Motion:[0.0d,0.0d,0.0d]}"#
                 ));
                 tracked.insert(
                     "falling".into(),
-                    ReviewTracked::Falling(game.entities.falling.last().unwrap().core.id),
+                    ReviewTracked::Falling(newest_id(lp, &lp.common.lv.bodies.falling)),
                 );
                 tracked.insert(
                     "zombie".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:zombie 3.8 64.0 4.5 {NoAI:1b,Silent:1b,Health:20.0f}",
+                        lp, "summon minecraft:zombie 3.8 64.0 4.5 {NoAI:1b,Silent:1b,Health:20.0f}",
                         seed,
                     )),
                 );
@@ -1936,22 +1932,22 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 1.5 65.3 4.5 {Motion:[3.0d,0.0d,0.0d],damage:2.0d,PierceLevel:0b}",
+                        lp, "summon minecraft:arrow 1.5 65.3 4.5 {Motion:[3.0d,0.0d,0.0d],damage:2.0d,PierceLevel:0b}",
                         seed,
                     )),
                 );
             }
             "r10_pierce_pig_then_player" => {
-                if let Some(p) = game.player.as_mut() {
+                if let Some(p) = lp.common.pl.player.as_mut() {
                     p.position = Vec3::new(3.8, 64.0, 4.5);
                     p.velocity = Vec3::ZERO;
                 }
-                game.tick_server(false).unwrap();
+                game.tick_server(lp, false).unwrap();
                 tracked.insert(
                     "pig".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:pig 2.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:10.0f}",
+                        lp, "summon minecraft:pig 2.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:10.0f}",
                         seed,
                     )),
                 );
@@ -1959,29 +1955,29 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 1.5 64.5 4.5 {Motion:[3.0d,0.0d,0.0d],damage:2.0d,PierceLevel:2b}",
+                        lp, "summon minecraft:arrow 1.5 64.5 4.5 {Motion:[3.0d,0.0d,0.0d],damage:2.0d,PierceLevel:2b}",
                         seed,
                     )),
                 );
             }
             "r11_pvp_false_arrow" | "r11_pvp_false_trident" | "r11_team_ff_false_trident" => {
                 if case.case.starts_with("r11_pvp_false") {
-                    assert!(game.run_command("gamerule pvp false"));
+                    assert!(game.run_command(lp, "gamerule pvp false"));
                 } else {
-                    assert!(game.run_command("team add blue"));
-                    assert!(game.run_command("team modify blue friendlyFire false"));
-                    assert!(game.run_command("team join blue @s"));
+                    assert!(game.run_command(lp, "team add blue"));
+                    assert!(game.run_command(lp, "team modify blue friendlyFire false"));
+                    assert!(game.run_command(lp, "team join blue @s"));
                 }
-                if let Some(p) = game.player.as_mut() {
+                if let Some(p) = lp.common.pl.player.as_mut() {
                     p.position = Vec3::new(3.5, 64.0, 4.5);
                     p.velocity = Vec3::ZERO;
                 }
-                game.tick_server(false).unwrap();
+                game.tick_server(lp, false).unwrap();
                 tracked.insert(
                     "pig".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:pig 6.8 64.0 4.5 {NoAI:1b,Silent:1b,Health:10.0f}",
+                        lp, "summon minecraft:pig 6.8 64.0 4.5 {NoAI:1b,Silent:1b,Health:10.0f}",
                         seed,
                     )),
                 );
@@ -1990,6 +1986,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                         "proj".into(),
                         ReviewTracked::Proj(summon_proj_seeded(
                             game,
+                            lp,
                             &format!(
                                 "summon minecraft:arrow 1.5 64.5 4.5 {{Motion:[1.5d,0.0d,0.0d],damage:2.0d,Owner:{owner},LeftOwner:1b}}"
                             ),
@@ -2001,6 +1998,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                         "proj".into(),
                         ReviewTracked::Trident(summon_trident_seeded(
                             game,
+                            lp,
                             &format!(
                                 "summon minecraft:trident 1.5 64.5 4.5 {{Motion:[1.5d,0.0d,0.0d],Owner:{owner},LeftOwner:1b}}"
                             ),
@@ -2015,6 +2013,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                         k.into(),
                         ReviewTracked::Mob(summon_mob_seeded(
                             game,
+                            lp,
                             &format!(
                                 "summon minecraft:zombie {x} 64.0 4.5 {{NoAI:1b,Silent:1b,Health:20.0f}}"
                             ),
@@ -2026,7 +2025,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 1.5 64.5 4.5 {Motion:[4.0d,0.0d,0.0d],damage:2.0d,crit:1b,PierceLevel:1b}",
+                        lp, "summon minecraft:arrow 1.5 64.5 4.5 {Motion:[4.0d,0.0d,0.0d],damage:2.0d,crit:1b,PierceLevel:1b}",
                         seed,
                     )),
                 );
@@ -2036,7 +2035,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "breeze".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:breeze 3.5 64.0 4.5 {NoAI:1b,Silent:1b}",
+                        lp, "summon minecraft:breeze 3.5 64.0 4.5 {NoAI:1b,Silent:1b}",
                         seed,
                     )),
                 );
@@ -2044,6 +2043,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "rocket".into(),
                     ReviewTracked::Rocket(summon_rocket_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:firework_rocket 1.5 64.5 4.5 {{LifeTime:20,ShotAtAngle:1b,Motion:[1.0d,0.0d,0.0d],FireworksItem:{STAR_FIREWORK_ITEM}}}"
                         ),
@@ -2056,7 +2056,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "breeze".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:breeze 3.5 64.0 4.5 {NoAI:1b,Silent:1b}",
+                        lp, "summon minecraft:breeze 3.5 64.0 4.5 {NoAI:1b,Silent:1b}",
                         seed,
                     )),
                 );
@@ -2064,7 +2064,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "snowball".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:snowball 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:snowball 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
@@ -2074,7 +2074,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "breeze".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:breeze 3.5 64.0 4.5 {NoAI:1b,Silent:1b}",
+                        lp, "summon minecraft:breeze 3.5 64.0 4.5 {NoAI:1b,Silent:1b}",
                         seed,
                     )),
                 );
@@ -2082,7 +2082,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 3.1 65.0 4.5 {Motion:[0.2d,0.0d,0.0d],NoGravity:1b}",
+                        lp, "summon minecraft:arrow 3.1 65.0 4.5 {Motion:[0.2d,0.0d,0.0d],NoGravity:1b}",
                         seed,
                     )),
                 );
@@ -2092,38 +2092,39 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "chicken".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:chicken 3.6 64.5 4.5 {NoAI:1b,Silent:1b,NoGravity:1b,Health:4.0f}",
+                        lp, "summon minecraft:chicken 3.6 64.5 4.5 {NoAI:1b,Silent:1b,NoGravity:1b,Health:4.0f}",
                         seed,
                     )),
                 );
-                assert!(game.run_command("summon minecraft:end_crystal 4.2 64.0 4.5 {}"));
+                assert!(game.run_command(lp, "summon minecraft:end_crystal 4.2 64.0 4.5 {}"));
                 tracked.insert(
                     "crystal".into(),
-                    ReviewTracked::Crystal(game.entities.crystals.last().unwrap().id),
+                    ReviewTracked::Crystal(newest_id(lp, &lp.common.lv.bodies.crystals)),
                 );
                 tracked.insert(
                     "trident".into(),
                     ReviewTracked::Trident(summon_trident_seeded(
                         game,
-                        "summon minecraft:trident 1.5 65.0 4.5 {Motion:[3.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:trident 1.5 65.0 4.5 {Motion:[3.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
             }
             "r16_trident_channeling_stand" => {
-                let _ = game.run_command("weather thunder 1000");
-                game.world.weather.rain_level = (1.0, 1.0);
-                game.world.weather.thunder_level = (1.0, 1.0);
-                game.tick_server(false).unwrap();
-                assert!(game.run_command("summon minecraft:armor_stand 3.5 64.0 4.5 {}"));
+                let _ = game.run_command(lp, "weather thunder 1000");
+                lp.common.lv.world.weather.rain_level = (1.0, 1.0);
+                lp.common.lv.world.weather.thunder_level = (1.0, 1.0);
+                game.tick_server(lp, false).unwrap();
+                assert!(game.run_command(lp, "summon minecraft:armor_stand 3.5 64.0 4.5 {}"));
                 tracked.insert(
                     "stand".into(),
-                    ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                    ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                 );
                 tracked.insert(
                     "trident".into(),
                     ReviewTracked::Trident(summon_trident_seeded(
                         game,
+                        lp,
                         &format!(
                             r#"summon minecraft:trident 1.5 64.5 4.5 {{Motion:[1.0d,0.0d,0.0d],Owner:{owner},LeftOwner:1b,item:{{id:"minecraft:trident",count:1,components:{{"minecraft:enchantments":{{"minecraft:channeling":1}}}}}}}}"#
                         ),
@@ -2133,19 +2134,17 @@ pub(crate) fn run_witness_review_round1_regressions() {
             }
             "r17_invuln_enderman_in_boat_flame_arrow" => {
                 assert!(game.run_command(
-                    r#"summon minecraft:oak_boat 3.5 64.0 4.5 {Passengers:[{id:"minecraft:enderman",NoAI:1b,Silent:1b,Invulnerable:1b}]}"#
+                    lp, r#"summon minecraft:oak_boat 3.5 64.0 4.5 {Passengers:[{id:"minecraft:enderman",NoAI:1b,Silent:1b,Invulnerable:1b}]}"#
                 ));
-                let em_idx = game.entities.mobs.len() - 1;
-                game.entities.mobs[em_idx].random.set_seed(seed);
-                tracked.insert(
-                    "enderman".into(),
-                    ReviewTracked::Mob(game.entities.mobs[em_idx].core.id),
-                );
+                let em_id = newest_id(lp, &lp.common.lv.bodies.mobs);
+                let em_key = entity_key(lp, em_id).unwrap();
+                lp.common.lv.bodies.mobs.get_mut(em_key).unwrap().random.set_seed(seed);
+                tracked.insert("enderman".into(), ReviewTracked::Mob(em_id));
                 tracked.insert(
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d],Fire:100s}",
+                        lp, "summon minecraft:arrow 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d],Fire:100s}",
                         seed,
                     )),
                 );
@@ -2155,7 +2154,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "pig".into(),
                     ReviewTracked::Mob(summon_mob_seeded(
                         game,
-                        "summon minecraft:pig 3.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:20.0f}",
+                        lp, "summon minecraft:pig 3.5 64.0 4.5 {NoAI:1b,Silent:1b,Health:20.0f}",
                         seed,
                     )),
                 );
@@ -2168,6 +2167,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
+                        lp,
                         &format!(
                             r#"summon minecraft:arrow 3.5 65.5 4.5 {{Motion:[{vx},-1.0d,0.0d],damage:1.0d,weapon:{{id:"minecraft:bow",count:1,components:{{"minecraft:enchantments":{{"minecraft:punch":1}}}}}}}}"#
                         ),
@@ -2176,16 +2176,16 @@ pub(crate) fn run_witness_review_round1_regressions() {
                 );
             }
             "r19_unowned_llama_spit_crystal" => {
-                assert!(game.run_command("summon minecraft:end_crystal 4.25 64.0 4.5 {}"));
+                assert!(game.run_command(lp, "summon minecraft:end_crystal 4.25 64.0 4.5 {}"));
                 tracked.insert(
                     "crystal".into(),
-                    ReviewTracked::Crystal(game.entities.crystals.last().unwrap().id),
+                    ReviewTracked::Crystal(newest_id(lp, &lp.common.lv.bodies.crystals)),
                 );
                 tracked.insert(
                     "spit".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:llama_spit 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:llama_spit 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
@@ -2193,20 +2193,21 @@ pub(crate) fn run_witness_review_round1_regressions() {
             "r19_owned_llama_spit_crystal" => {
                 let llama_id = summon_mob_seeded(
                     game,
-                    "summon minecraft:llama 0.5 64.0 20.5 {NoAI:1b,NoGravity:1b,Silent:1b}",
+                    lp, "summon minecraft:llama 0.5 64.0 20.5 {NoAI:1b,NoGravity:1b,Silent:1b}",
                     seed,
                 );
-                let lu = game.mob_uuid(llama_id);
+                let lu = game.mob_uuid(lp, llama_id);
                 let llama_uuid = format!("[I;{},{},{},{}]", lu[0], lu[1], lu[2], lu[3]);
-                assert!(game.run_command("summon minecraft:end_crystal 4.25 64.0 4.5 {}"));
+                assert!(game.run_command(lp, "summon minecraft:end_crystal 4.25 64.0 4.5 {}"));
                 tracked.insert(
                     "crystal".into(),
-                    ReviewTracked::Crystal(game.entities.crystals.last().unwrap().id),
+                    ReviewTracked::Crystal(newest_id(lp, &lp.common.lv.bodies.crystals)),
                 );
                 tracked.insert(
                     "spit".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:llama_spit 1.5 65.0 4.5 {{Motion:[1.0d,0.0d,0.0d],Owner:{llama_uuid},LeftOwner:1b}}"
                         ),
@@ -2215,32 +2216,33 @@ pub(crate) fn run_witness_review_round1_regressions() {
                 );
             }
             "r19_shulker_bullet_crystal" => {
-                assert!(game.run_command("summon minecraft:end_crystal 4.25 64.0 4.5 {}"));
+                assert!(game.run_command(lp, "summon minecraft:end_crystal 4.25 64.0 4.5 {}"));
                 tracked.insert(
                     "crystal".into(),
-                    ReviewTracked::Crystal(game.entities.crystals.last().unwrap().id),
+                    ReviewTracked::Crystal(newest_id(lp, &lp.common.lv.bodies.crystals)),
                 );
                 tracked.insert(
                     "bullet".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:shulker_bullet 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d]}",
+                        lp, "summon minecraft:shulker_bullet 1.5 65.0 4.5 {Motion:[1.0d,0.0d,0.0d]}",
                         seed,
                     )),
                 );
             }
             "r20_thorns_armor_stand_arrow" => {
                 assert!(game.run_command(
-                    r#"summon minecraft:armor_stand 3.5 64.0 4.5 {equipment:{chest:{id:"minecraft:iron_chestplate",count:1,components:{"minecraft:enchantments":{"minecraft:thorns":3}}}}}"#
+                    lp, r#"summon minecraft:armor_stand 3.5 64.0 4.5 {equipment:{chest:{id:"minecraft:iron_chestplate",count:1,components:{"minecraft:enchantments":{"minecraft:thorns":3}}}}}"#
                 ));
                 tracked.insert(
                     "stand".into(),
-                    ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                    ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                 );
                 tracked.insert(
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:arrow 1.5 64.5 4.5 {{Motion:[1.0d,0.0d,0.0d],damage:2.0d,Owner:{owner},LeftOwner:1b}}"
                         ),
@@ -2250,16 +2252,17 @@ pub(crate) fn run_witness_review_round1_regressions() {
             }
             "r20_large_fireball_thorns_stand" => {
                 assert!(game.run_command(
-                    r#"summon minecraft:armor_stand 3.5 64.0 4.5 {Invulnerable:1b,equipment:{head:{id:"minecraft:iron_helmet",count:1,components:{"minecraft:enchantments":{"minecraft:thorns":3}}},chest:{id:"minecraft:iron_chestplate",count:1,components:{"minecraft:enchantments":{"minecraft:thorns":3}}},legs:{id:"minecraft:iron_leggings",count:1,components:{"minecraft:enchantments":{"minecraft:thorns":3}}},feet:{id:"minecraft:iron_boots",count:1,components:{"minecraft:enchantments":{"minecraft:thorns":3}}}}}"#
+                    lp, r#"summon minecraft:armor_stand 3.5 64.0 4.5 {Invulnerable:1b,equipment:{head:{id:"minecraft:iron_helmet",count:1,components:{"minecraft:enchantments":{"minecraft:thorns":3}}},chest:{id:"minecraft:iron_chestplate",count:1,components:{"minecraft:enchantments":{"minecraft:thorns":3}}},legs:{id:"minecraft:iron_leggings",count:1,components:{"minecraft:enchantments":{"minecraft:thorns":3}}},feet:{id:"minecraft:iron_boots",count:1,components:{"minecraft:enchantments":{"minecraft:thorns":3}}}}}"#
                 ));
                 tracked.insert(
                     "stand".into(),
-                    ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                    ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                 );
                 tracked.insert(
                     "fireball".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:fireball 1.5 64.5 4.5 {{ExplosionPower:1b,acceleration_power:0.0d,Motion:[1.0d,0.0d,0.0d],Owner:{owner},LeftOwner:1b}}"
                         ),
@@ -2269,46 +2272,46 @@ pub(crate) fn run_witness_review_round1_regressions() {
             }
             "r21_frozen_stand_flame_arrow" => {
                 assert!(game.run_command(
-                    "summon minecraft:armor_stand 3.5 64.0 4.5 {Invulnerable:1b,TicksFrozen:140}"
+                    lp, "summon minecraft:armor_stand 3.5 64.0 4.5 {Invulnerable:1b,TicksFrozen:140}"
                 ));
                 tracked.insert(
                     "stand".into(),
-                    ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                    ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                 );
                 tracked.insert(
                     "arrow".into(),
                     ReviewTracked::Proj(summon_proj_seeded(
                         game,
-                        "summon minecraft:arrow 1.5 64.5 4.5 {Motion:[1.0d,0.0d,0.0d],Fire:100s}",
+                        lp, "summon minecraft:arrow 1.5 64.5 4.5 {Motion:[1.0d,0.0d,0.0d],Fire:100s}",
                         seed,
                     )),
                 );
             }
             "r21_stand_in_fire_neg2" => {
-                assert!(game.run_command("setblock 3 64 4 minecraft:fire"));
-                assert!(game.run_command("summon minecraft:armor_stand 3.5 64.0 4.5 {Fire:-2s}"));
+                assert!(game.run_command(lp, "setblock 3 64 4 minecraft:fire"));
+                assert!(game.run_command(lp, "summon minecraft:armor_stand 3.5 64.0 4.5 {Fire:-2s}"));
                 tracked.insert(
                     "stand".into(),
-                    ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                    ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                 );
             }
             "r23_replacement_knot_drops_old_lead" => {
-                assert!(game.run_command("setblock 3 64 4 minecraft:oak_fence"));
+                assert!(game.run_command(lp, "setblock 3 64 4 minecraft:oak_fence"));
                 let pig_a = summon_mob_seeded(
                     game,
-                    "summon minecraft:pig 3.5 64.0 6.5 {NoAI:1b,Silent:1b,leash:[I;3,64,4]}",
+                    lp, "summon minecraft:pig 3.5 64.0 6.5 {NoAI:1b,Silent:1b,leash:[I;3,64,4]}",
                     seed,
                 );
-                game.tick_server(false).unwrap();
+                game.tick_server(lp, false).unwrap();
                 let arrow = summon_proj_seeded(
                     game,
-                    "summon minecraft:arrow 1.5 64.6 4.5 {Motion:[2.0d,0.0d,0.0d]}",
+                    lp, "summon minecraft:arrow 1.5 64.6 4.5 {Motion:[2.0d,0.0d,0.0d]}",
                     seed,
                 );
-                game.tick_server(false).unwrap();
+                game.tick_server(lp, false).unwrap();
                 let pig_b = summon_mob_seeded(
                     game,
-                    "summon minecraft:pig 3.5 64.0 2.5 {NoAI:1b,Silent:1b,leash:[I;3,64,4]}",
+                    lp, "summon minecraft:pig 3.5 64.0 2.5 {NoAI:1b,Silent:1b,leash:[I;3,64,4]}",
                     seed,
                 );
                 tracked.insert("pig_a".into(), ReviewTracked::Mob(pig_a));
@@ -2316,15 +2319,16 @@ pub(crate) fn run_witness_review_round1_regressions() {
                 tracked.insert("arrow".into(), ReviewTracked::Proj(arrow));
             }
             "r25_rocket_first_tick_boat_sound" => {
-                assert!(game.run_command("summon minecraft:oak_boat 3.5 64.0 4.5 {}"));
+                assert!(game.run_command(lp, "summon minecraft:oak_boat 3.5 64.0 4.5 {}"));
                 tracked.insert(
                     "boat".into(),
-                    ReviewTracked::Boat(game.entities.boats.last().unwrap().core.id),
+                    ReviewTracked::Boat(newest_id(lp, &lp.common.lv.bodies.boats)),
                 );
                 tracked.insert(
                     "rocket".into(),
                     ReviewTracked::Rocket(summon_rocket_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:firework_rocket 2.5 64.3 4.5 {{LifeTime:20,ShotAtAngle:1b,Motion:[1.0d,0.0d,0.0d],FireworksItem:{STAR_FIREWORK_ITEM}}}"
                         ),
@@ -2333,11 +2337,12 @@ pub(crate) fn run_witness_review_round1_regressions() {
                 );
             }
             "r25_rocket_hits_target_block" => {
-                assert!(game.run_command("setblock 4 64 4 minecraft:target"));
+                assert!(game.run_command(lp, "setblock 4 64 4 minecraft:target"));
                 tracked.insert(
                     "rocket".into(),
                     ReviewTracked::Rocket(summon_rocket_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:firework_rocket 2.5 64.5 4.5 {{LifeTime:20,ShotAtAngle:1b,Motion:[2.0d,0.0d,0.0d],FireworksItem:{PLAIN_FIREWORK_ITEM}}}"
                         ),
@@ -2347,16 +2352,16 @@ pub(crate) fn run_witness_review_round1_regressions() {
             }
             "r26_rocket_blast_stand_and_mob" | "r26_rocket_blast_mob_then_stand" => {
                 if case.case == "r26_rocket_blast_stand_and_mob" {
-                    assert!(game.run_command("summon minecraft:armor_stand 5.5 64.0 4.5 {}"));
+                    assert!(game.run_command(lp, "summon minecraft:armor_stand 5.5 64.0 4.5 {}"));
                     tracked.insert(
                         "stand".into(),
-                        ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                        ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                     );
                     tracked.insert(
                         "pig".into(),
                         ReviewTracked::Mob(summon_mob_seeded(
                             game,
-                            "summon minecraft:pig 5.5 64.0 5.5 {NoAI:1b,Silent:1b,Health:20.0f}",
+                            lp, "summon minecraft:pig 5.5 64.0 5.5 {NoAI:1b,Silent:1b,Health:20.0f}",
                             seed,
                         )),
                     );
@@ -2365,20 +2370,21 @@ pub(crate) fn run_witness_review_round1_regressions() {
                         "pig".into(),
                         ReviewTracked::Mob(summon_mob_seeded(
                             game,
-                            "summon minecraft:pig 5.5 64.0 5.5 {NoAI:1b,Silent:1b,Health:20.0f}",
+                            lp, "summon minecraft:pig 5.5 64.0 5.5 {NoAI:1b,Silent:1b,Health:20.0f}",
                             seed,
                         )),
                     );
-                    assert!(game.run_command("summon minecraft:armor_stand 5.5 64.0 4.5 {}"));
+                    assert!(game.run_command(lp, "summon minecraft:armor_stand 5.5 64.0 4.5 {}"));
                     tracked.insert(
                         "stand".into(),
-                        ReviewTracked::Stand(game.entities.armor_stands.last().unwrap().core.id),
+                        ReviewTracked::Stand(newest_id(lp, &lp.common.lv.bodies.armor_stands)),
                     );
                 }
                 tracked.insert(
                     "rocket".into(),
                     ReviewTracked::Rocket(summon_rocket_seeded(
                         game,
+                        lp,
                         &format!(
                             "summon minecraft:firework_rocket 3.5 64.5 4.5 {{LifeTime:1,ShotAtAngle:1b,Motion:[0.0d,0.0d,0.0d],FireworksItem:{STAR_FIREWORK_ITEM}}}"
                         ),
@@ -2394,16 +2400,16 @@ pub(crate) fn run_witness_review_round1_regressions() {
                 } else {
                     "minecraft:stone"
                 };
-                assert!(game.run_command(&format!("setblock 4 64 4 {block_id}")));
-                assert!(game.run_command("setblock 4 64 6 minecraft:sculk_sensor"));
-                game.tick_server(false).unwrap();
+                assert!(game.run_command(lp, &format!("setblock 4 64 4 {block_id}")));
+                assert!(game.run_command(lp, "setblock 4 64 6 minecraft:sculk_sensor"));
+                game.tick_server(lp, false).unwrap();
                 match proj_kind {
                     "arrow" => {
                         tracked.insert(
                             "proj".into(),
                             ReviewTracked::Proj(summon_proj_seeded(
                                 game,
-                                "summon minecraft:arrow 2.5 64.75 4.5 {Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
+                                lp, "summon minecraft:arrow 2.5 64.75 4.5 {Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
                                 seed,
                             )),
                         );
@@ -2413,7 +2419,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                             "proj".into(),
                             ReviewTracked::Trident(summon_trident_seeded(
                                 game,
-                                "summon minecraft:trident 2.5 64.75 4.5 {Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
+                                lp, "summon minecraft:trident 2.5 64.75 4.5 {Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
                                 seed,
                             )),
                         );
@@ -2423,7 +2429,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                             "proj".into(),
                             ReviewTracked::Proj(summon_proj_seeded(
                                 game,
-                                "summon minecraft:snowball 2.5 64.75 4.5 {Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
+                                lp, "summon minecraft:snowball 2.5 64.75 4.5 {Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
                                 seed,
                             )),
                         );
@@ -2433,7 +2439,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                             "proj".into(),
                             ReviewTracked::Proj(summon_proj_seeded(
                                 game,
-                                "summon minecraft:wind_charge 2.5 64.75 4.5 {acceleration_power:0.0d,Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
+                                lp, "summon minecraft:wind_charge 2.5 64.75 4.5 {acceleration_power:0.0d,Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
                                 seed,
                             )),
                         );
@@ -2443,7 +2449,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                             "proj".into(),
                             ReviewTracked::Proj(summon_proj_seeded(
                                 game,
-                                "summon minecraft:small_fireball 2.5 64.75 4.5 {acceleration_power:0.0d,Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
+                                lp, "summon minecraft:small_fireball 2.5 64.75 4.5 {acceleration_power:0.0d,Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
                                 seed,
                             )),
                         );
@@ -2453,7 +2459,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                             "proj".into(),
                             ReviewTracked::Proj(summon_proj_seeded(
                                 game,
-                                "summon minecraft:wither_skull 2.5 64.75 4.5 {acceleration_power:0.0d,Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
+                                lp, "summon minecraft:wither_skull 2.5 64.75 4.5 {acceleration_power:0.0d,Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b}",
                                 seed,
                             )),
                         );
@@ -2463,7 +2469,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                             "proj".into(),
                             ReviewTracked::Proj(summon_proj_seeded(
                                 game,
-                                r#"summon minecraft:splash_potion 2.5 64.75 4.5 {Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b,Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:water"}}}}"#,
+                                lp, r#"summon minecraft:splash_potion 2.5 64.75 4.5 {Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b,Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:water"}}}}"#,
                                 seed,
                             )),
                         );
@@ -2473,6 +2479,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                             "proj".into(),
                             ReviewTracked::Rocket(summon_rocket_seeded(
                                 game,
+                                lp,
                                 &format!(
                                     "summon minecraft:firework_rocket 2.5 64.75 4.5 {{LifeTime:20,ShotAtAngle:1b,Motion:[2.0d,0.0d,0.0d],HasBeenShot:1b,FireworksItem:{PLAIN_FIREWORK_ITEM}}}"
                                 ),
@@ -2487,8 +2494,8 @@ pub(crate) fn run_witness_review_round1_regressions() {
         }
 
         for exp in &case.ticks {
-            let (events, sounds) = step_recording(game);
-            let pl_hp = game.player.as_ref().unwrap().health.health();
+            let (events, sounds) = step_recording(game, lp);
+            let pl_hp = lp.common.pl.player.as_ref().unwrap().health.health();
             if case.case == "r20_large_fireball_thorns_stand" {
                 if (exp.player_health < 20.0) != (pl_hp < 20.0) {
                     failures.push(format!(
@@ -2505,21 +2512,21 @@ pub(crate) fn run_witness_review_round1_regressions() {
                 ));
                 break;
             }
-            if game.entities.bolts.len() != exp.lightning_count {
+            if lp.common.lv.bodies.bolts.iter().len() != exp.lightning_count {
                 failures.push(format!(
                     "{label} t={}: lightning_count expected {} got {}",
                     exp.tick,
                     exp.lightning_count,
-                    game.entities.bolts.len()
+                    lp.common.lv.bodies.bolts.iter().len()
                 ));
                 break;
             }
-            if (exp.xp_orb_count > 0) != (!game.entities.orbs.is_empty()) {
+            if (exp.xp_orb_count > 0) != (lp.common.lv.bodies.orbs.iter().len() != 0) {
                 failures.push(format!(
                     "{label} t={}: xp_orb presence expected {} got {}",
                     exp.tick,
                     exp.xp_orb_count,
-                    game.entities.orbs.len()
+                    lp.common.lv.bodies.orbs.iter().len()
                 ));
                 break;
             }
@@ -2527,7 +2534,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                 .pack
                 .assets
                 .registry
-                .state(game.world.block(4, 64, 4))
+                .state(lp.common.lv.world.block(4, 64, 4))
                 .and_then(|s| s.properties.get("power"))
                 .and_then(|v| v.parse::<i32>().ok())
                 .unwrap_or(-1);
@@ -2542,7 +2549,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                 .pack
                 .assets
                 .registry
-                .state(game.world.block(4, 64, 6))
+                .state(lp.common.lv.world.block(4, 64, 6))
                 .and_then(|s| s.properties.get("sculk_sensor_phase"))
                 .cloned();
             if sculk_phase != exp.sculk_phase {
@@ -2557,7 +2564,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
                 let tr = *tracked
                     .get(k)
                     .unwrap_or_else(|| panic!("{label}: missing {k}"));
-                if !check_review_entity(&*game, &label, exp.tick, k, tr, exp_e, &mut failures) {
+                if !check_review_entity(&*game, lp, &label, exp.tick, k, tr, exp_e, &mut failures) {
                     entity_ok = false;
                     break;
                 }
@@ -2617,11 +2624,9 @@ pub(crate) fn run_witness_review_round1_regressions() {
                     break;
                 }
             }
-            let mut got_drops: Vec<String> = game
-                .entities
-                .dropped
+            let mut got_drops: Vec<String> = lp.common.lv.bodies.items
                 .iter()
-                .map(|d| d.stack.item.to_string())
+                .map(|(_, d)| d.stack.item.to_string())
                 .filter(|item| item != "minecraft:cobblestone")
                 .collect();
             got_drops.sort();
@@ -2665,36 +2670,36 @@ pub(crate) fn run_witness_review_round1_regressions() {
         }
     }
 
-    // Finding #15: also verify mob-thrown ProjectileKind::Trident selects crystal box entry over chicken center.
+    // Finding #15: also verify an unowned thrown trident selects crystal box entry over chicken center.
     let r15 = witness
         .review_round1
         .iter()
         .find(|c| c.case == "r15_trident_singleton_box_entry")
         .unwrap();
-    clear_arena(game, 10);
-    game.world.random.set_seed(witness.level_seed);
+    clear_arena(game, lp, 10);
+    lp.common.lv.world.random.get_mut().set_seed(witness.level_seed);
     let _chicken = summon_mob_seeded(
         game,
-        "summon minecraft:chicken 3.6 64.5 4.5 {NoAI:1b,Silent:1b,NoGravity:1b,Health:4.0f}",
+        lp, "summon minecraft:chicken 3.6 64.5 4.5 {NoAI:1b,Silent:1b,NoGravity:1b,Health:4.0f}",
         witness.proj_seed,
     );
-    assert!(game.run_command("summon minecraft:end_crystal 4.2 64.0 4.5 {}"));
-    let crystal_id = game.entities.crystals.last().unwrap().id;
-    let mut proj = Projectile::new(ProjectileKind::Trident, Vec3::new(1.5, 65.0, 4.5), None);
-    proj.core.id = game.take_entity_id();
-    proj.core.velocity = Vec3::new(3.0, 0.0, 0.0);
-    proj.entity_random().set_seed(witness.proj_seed);
-    let mob_tr_id = proj.core.id;
-    game.entities.projectiles.push(proj);
+    assert!(game.run_command(lp, "summon minecraft:end_crystal 4.2 64.0 4.5 {}"));
+    let crystal_id = newest_id(lp, &lp.common.lv.bodies.crystals);
+    let mob_tr_id = summon_trident_seeded(
+        game,
+        lp,
+        "summon minecraft:trident 1.5 65.0 4.5 {Motion:[3.0d,0.0d,0.0d]}",
+        witness.proj_seed,
+    );
     for exp in &r15.ticks {
-        let (events, _) = step_recording(game);
+        let (events, _) = step_recording(game, lp);
         if let Err(msg) = land_positions_match(&events, &exp.game_events) {
             failures.push(format!("review r15_mob_trident t={}: {msg}", exp.tick));
             break;
         }
         if !check_review_entity(
             &*game,
-            "review r15_mob_trident",
+            lp, "review r15_mob_trident",
             exp.tick,
             "crystal",
             ReviewTracked::Crystal(crystal_id),
@@ -2702,10 +2707,10 @@ pub(crate) fn run_witness_review_round1_regressions() {
             &mut failures,
         ) || !check_review_entity(
             &*game,
-            "review r15_mob_trident",
+            lp, "review r15_mob_trident",
             exp.tick,
             "trident",
-            ReviewTracked::Proj(mob_tr_id),
+            ReviewTracked::Trident(mob_tr_id),
             &exp.entities["trident"],
             &mut failures,
         ) {
@@ -2717,9 +2722,7 @@ pub(crate) fn run_witness_review_round1_regressions() {
         failures.is_empty(),
         "review round-1 witness failures:\n{}",
         failures.join("\n")
-    );
+    );});
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
-
-use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;

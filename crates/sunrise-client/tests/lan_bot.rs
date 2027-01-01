@@ -15,12 +15,13 @@ use sunrise_client::{
         Lan, NetConfig, OwnerProfile,
         chunks::ChunkEncoder,
         data::SyncData,
-        entity::EntityState,
+        entity::{FixtureRow, TrackFixture, TrackPhase},
         guest::InboxItem,
         hub::{HostEvent, Hub, HubConfig, TickCtx},
     },
     world::World,
 };
+use sunrise_core::identifier::Identifier;
 use sunrise_core::prepared_test_support::SERVER_INPUTS;
 use sunrise_protocol::{
     PROTOCOL_VERSION,
@@ -33,6 +34,13 @@ use sunrise_protocol::{
         play::{self, Clientbound as C, Serverbound as S},
         status,
     },
+};
+use sunrise_sim::lan::{PlayerBodies, PlayerProgress, PlayerRecords};
+use sunrise_sim::store::{
+    key::EntityKey,
+    occupant::ServerOccupant,
+    riding::{RideRules, RidingGraph},
+    riding_authority::Side,
 };
 use sunrise_world::registry::BlockStateId;
 #[path = "../../sunrise-core/src/prepared_test_root.rs"]
@@ -55,6 +63,21 @@ fn flat_world() -> World {
         }
     }
     world
+}
+
+fn body(s: &Server) -> sunrise_sim::lan::BodyPartsRef<'_> {
+    s.slab.body_view(s.hub.guests[0].player).unwrap()
+}
+
+fn body_mut(s: &mut Server) -> sunrise_sim::lan::BodyParts<'_> {
+    let key = s.hub.guests[0].player;
+    s.slab.body_parts(key).unwrap()
+}
+
+fn client_loaded(hub: &Hub, slab: &sunrise_sim::lan::TestSlab) -> bool {
+    sunrise_sim::lan::GuestRead::of(&hub.guests[0], slab)
+        .unwrap()
+        .client_loaded()
 }
 
 struct Bot {
@@ -163,17 +186,66 @@ fn connect(port: u16, name: &str, known_pack: bool) -> Result<Bot, String> {
 /// Drive the hub like the game loop does until `done` is true.
 struct Server {
     hub: Hub,
+    level: sunrise_sim::lan::hub::levels::HubLevelId,
     world: World,
     next_entity: u32,
     placed: Vec<(u32, [i32; 3], u32, i32)>,
+    slab: sunrise_sim::lan::TestSlab,
+    riding: RidingGraph<ServerOccupant>,
 }
+
+struct SeatAnywhere;
+
+impl RideRules<ServerOccupant> for SeatAnywhere {
+    fn side(&self) -> Side {
+        Side::Server
+    }
+
+    fn is_player(&self, o: ServerOccupant) -> bool {
+        o.player().is_some()
+    }
+
+    fn same_level(&self, _rider: ServerOccupant, _vehicle: ServerOccupant) -> bool {
+        true
+    }
+
+    fn accepts_passengers(&self, _vehicle: ServerOccupant) -> bool {
+        true
+    }
+
+    fn can_ride(&self, _rider: ServerOccupant, _vehicle: ServerOccupant) -> bool {
+        true
+    }
+
+    fn can_add_passenger(
+        &self,
+        _graph: &RidingGraph<ServerOccupant>,
+        _vehicle: ServerOccupant,
+        _rider: ServerOccupant,
+    ) -> bool {
+        true
+    }
+}
+
 impl Server {
-    fn tick(&mut self, entities: &[EntityState]) {
+    /// Seats guest `i`'s body on `vehicle` in the server's riding graph.
+    fn seat_guest(&mut self, i: usize, vehicle: ServerOccupant) {
+        let body = self
+            .slab
+            .current_player_body(self.hub.guests[i].player)
+            .expect("the guest has a settled body");
+        self.riding
+            .start_riding(ServerOccupant::Player(body), vehicle, false, &SeatAnywhere)
+            .expect("the guest boards the vehicle");
+    }
+
+    fn tick(&mut self, entities: &[FixtureRow]) {
         let mut ctx = TickCtx {
+            level: self.level,
             sea_level: 63,
             world: &mut self.world,
-            entities,
             next_entity: &mut self.next_entity,
+            game_time: 0,
             spawn: [8.5, f64::from(MIN_Y + 5), 8.5],
             spawn_angle: [0.0; 2],
             spawn_dimension: "minecraft:overworld",
@@ -188,16 +260,33 @@ impl Server {
             streaming: None,
             ticking: None,
         };
-        let events = self.hub.tick(&mut ctx);
+        let events = self.hub.tick(&mut ctx, &mut self.slab, &self.riding);
+        if !entities.is_empty() {
+            let mut world = TrackFixture::new();
+            for row in entities {
+                world.push(row.clone());
+            }
+            self.hub.track_level_entities(
+                self.level,
+                TrackPhase::Scheduled,
+                &world.keys(),
+                &mut world,
+                None,
+                &mut self.slab,
+            );
+        }
         for event in events {
             match event {
                 HostEvent::Joined(conn, _) => {
-                    if let Some(i) = self.hub.begin_player_join(conn, &ctx) {
-                        self.hub.send_commands(
-                            i,
-                            self.hub.commands_packet(self.hub.guests[i].permission),
-                        );
-                        self.hub.finish_player_join(i, &ctx);
+                    if let Some(i) = self.hub.begin_player_join(conn, &ctx, &mut self.slab) {
+                        let permission = self
+                            .slab
+                            .mode_view(self.hub.guests[i].player)
+                            .unwrap()
+                            .permission;
+                        self.hub
+                            .send_commands(i, self.hub.commands_packet(permission));
+                        self.hub.finish_player_join(i, &ctx, &mut self.slab);
                     }
                 }
                 HostEvent::Packet(conn, packet) => {
@@ -241,6 +330,8 @@ fn server_with(resources: &Path, net: NetConfig) -> Server {
                     &server_load(),
                 )
                 .expect("recipe sources"),
+                items.loot_generation_arc(),
+                &NoSources,
             )
             .expect("sync data"),
         ),
@@ -263,7 +354,7 @@ fn server_sync(sync: Arc<SyncData>, net: NetConfig) -> Server {
         (Arc::<str>::from("minecraft:chest"), false),
     ];
     let encoder = ChunkEncoder::new(states, &sync.builtin, &biomes, &biomes, Default::default());
-    let hub = Hub::new(
+    let mut hub = Hub::new(
         lan,
         sync,
         encoder,
@@ -276,7 +367,6 @@ fn server_sync(sync: Arc<SyncData>, net: NetConfig) -> Server {
             view_distance: 3,
             simulation_distance: 3,
             integrated: true,
-            dimension: "minecraft:overworld".into(),
             seed: 1234,
             max_players: 8,
             levels: Default::default(),
@@ -286,11 +376,15 @@ fn server_sync(sync: Arc<SyncData>, net: NetConfig) -> Server {
             server_load().loop_context(sunrise_world::native_load_context::LoopSide::Server, []),
         ),
     );
+    let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
     Server {
         hub,
+        level,
         world: flat_world(),
         next_entity: 100,
         placed: Vec::new(),
+        slab: sunrise_sim::lan::TestSlab::new(),
+        riding: RidingGraph::new(),
     }
 }
 
@@ -399,7 +493,8 @@ fn recipe_settings_packets_update_only_the_players_book_and_survive_save() {
         for flags in 0..4 {
             let open = flags & 1 != 0;
             let filtering = flags & 2 != 0;
-            let before = s.hub.guests[0].recipe_book.clone();
+            let key = s.hub.guests[0].player;
+            let before = s.slab.record(key).unwrap().data.recipe_book.clone();
             // Vanilla's wire payload: RecipeBookType VarInt, open, filtering.
             let packet = S::decode(
                 sunrise_protocol::ids::play::serverbound::RECIPE_BOOK_CHANGE_SETTINGS,
@@ -412,7 +507,7 @@ fn recipe_settings_packets_update_only_the_players_book_and_survive_save() {
                 .unwrap()
                 .push_back(InboxItem::Packet(packet, None));
             s.tick(&[]);
-            let settings = &s.hub.guests[0].recipe_book;
+            let settings = &s.slab.record(key).unwrap().data.recipe_book;
             for i in 0..4 {
                 assert_eq!(
                     settings.open[i],
@@ -432,7 +527,11 @@ fn recipe_settings_packets_update_only_the_players_book_and_survive_save() {
                 );
             }
             let mut saved = sunrise_client::save::Level::default();
-            sunrise_client::lan::playerdata::store(&s.hub.guests[0], &mut saved, None);
+            let guest = &s.hub.guests[0];
+            let (player, body, progress, mode) = s.slab.all_view(guest.player).unwrap();
+            sunrise_client::lan::playerdata::store(
+                guest, player, body, progress, mode, &mut saved, None,
+            );
             let mut reopened = sunrise_client::save::Level::default();
             reopened.read_player(&saved.player_tag(&Default::default()));
             assert_eq!(reopened.recipe_book.open, settings.open);
@@ -522,6 +621,8 @@ fn neoforge_shapes_items_reach_two_guests() {
                 &server_load(),
             )
             .expect("recipe sources"),
+            items.loot_generation_arc(),
+            &NoSources,
         )
         .expect("sync data"),
     );
@@ -642,7 +743,7 @@ fn sprint_commands_survive_keyboard_input_changes() {
             None,
         ));
     s.tick(&[]);
-    assert!(s.hub.guests[0].sprinting);
+    assert!(body(&s).body.sprinting());
     // LocalPlayer keeps sprinting after Ctrl is released while W remains
     // down. Double-tap sprint also sends forward without the sprint key.
     for flags in [65, 1, 0, 33] {
@@ -657,11 +758,11 @@ fn sprint_commands_survive_keyboard_input_changes() {
         s.tick(&[]);
         let g = &s.hub.guests[0];
         assert!(
-            g.sprinting,
+            body(&s).body.sprinting(),
             "keyboard input {flags} cleared the sprint flag"
         );
         assert_eq!(g.input, flags);
-        assert_eq!(g.sneaking, flags & 32 != 0);
+        assert_eq!(body(&s).presence.sneaking, flags & 32 != 0);
     }
     s.hub
         .guests
@@ -676,7 +777,7 @@ fn sprint_commands_survive_keyboard_input_changes() {
             None,
         ));
     s.tick(&[]);
-    assert!(!s.hub.guests[0].sprinting);
+    assert!(!body(&s).body.sprinting());
     s.hub
         .guests
         .inbox_mut(0)
@@ -687,7 +788,7 @@ fn sprint_commands_survive_keyboard_input_changes() {
         ));
     s.tick(&[]);
     assert!(
-        !s.hub.guests[0].sprinting,
+        !body(&s).body.sprinting(),
         "keyboard input started a sprint"
     );
 }
@@ -707,7 +808,7 @@ fn a_move_behind_a_dig_and_its_swing_waits_for_the_next_tick() {
     }
     s.hub.guests.update(0, |g| g.loaded = true);
     s.hub.guests.update(0, |g| g.load_timeout = 0);
-    let at = s.hub.guests[0].position;
+    let at = body(&s).body.position();
     let below = [
         at[0].floor() as i32,
         at[1].floor() as i32 - 1,
@@ -739,7 +840,11 @@ fn a_move_behind_a_dig_and_its_swing_waits_for_the_next_tick() {
     // The game breaks the block after the hub's pass: the move waits, or it would be
     // checked against the block and sent back.
     let g = &s.hub.guests[0];
-    assert_eq!(g.position, at, "the move was handled before the dig");
+    assert_eq!(
+        body(&s).body.position(),
+        at,
+        "the move was handled before the dig"
+    );
     assert!(
         matches!(
             g.inbox.back(),
@@ -797,6 +902,8 @@ fn a_signed_in_hosts_lan_authenticates_guests_but_not_its_own_player() {
                 &server_load(),
             )
             .expect("recipe sources"),
+            items.loot_generation_arc(),
+            &NoSources,
         )
         .expect("sync data"),
     );
@@ -837,7 +944,7 @@ fn a_move_behind_a_use_on_a_block_and_its_swing_waits_for_the_next_tick() {
     s.hub.guests.update(0, |g| g.load_timeout = 0);
     // The join's teleport accepted: the hub takes moves.
     s.hub.guests.update(0, |g| g.awaiting_teleport = None);
-    let at = s.hub.guests[0].position;
+    let at = body(&s).body.position();
     let below = [
         at[0].floor() as i32,
         at[1].floor() as i32 - 1,
@@ -873,7 +980,11 @@ fn a_move_behind_a_use_on_a_block_and_its_swing_waits_for_the_next_tick() {
     // player where they clicked from, as their client's prediction did.
     assert_eq!(s.placed.len(), 1, "the use was not handled");
     let g = &s.hub.guests[0];
-    assert_eq!(g.position, at, "the move was handled before the use");
+    assert_eq!(
+        body(&s).body.position(),
+        at,
+        "the move was handled before the use"
+    );
     assert!(
         matches!(
             g.inbox.back(),
@@ -899,7 +1010,7 @@ fn a_move_behind_an_attack_and_its_swing_waits_for_the_next_tick() {
     s.hub.guests.update(0, |g| g.loaded = true);
     s.hub.guests.update(0, |g| g.load_timeout = 0);
     s.hub.guests.update(0, |g| g.awaiting_teleport = None);
-    s.hub.guests.update(0, |g| g.on_ground = false);
+    body_mut(&mut s).body.set_on_ground(false);
     // A falling attack sharing a server tick with the landing move behind it:
     // the attack, the arm swing, then the landing move.
     let inbox = s.hub.guests.inbox_mut(0).unwrap();
@@ -913,7 +1024,10 @@ fn a_move_behind_an_attack_and_its_swing_waits_for_the_next_tick() {
     // The game runs the attack after the hub's pass: the landing move waits so
     // critical_attack still sees the player off the ground.
     let g = &s.hub.guests[0];
-    assert!(!g.on_ground, "the landing move ran before the attack");
+    assert!(
+        !body(&s).body.on_ground(),
+        "the landing move ran before the attack"
+    );
     assert!(
         matches!(
             g.inbox.back(),
@@ -923,7 +1037,10 @@ fn a_move_behind_an_attack_and_its_swing_waits_for_the_next_tick() {
     );
     s.tick(&[]);
     let g = &s.hub.guests[0];
-    assert!(g.on_ground, "the landing move did not run on the next tick");
+    assert!(
+        body(&s).body.on_ground(),
+        "the landing move did not run on the next tick"
+    );
     assert!(g.inbox.is_empty());
 }
 
@@ -1089,39 +1206,12 @@ fn guests_see_each_other_and_the_world_entities() {
     let resources = prepared_test_root::prepared_root(&[SERVER_INPUTS]);
     let mut s = server(&resources);
     let port = s.hub.lan.port;
-    let zombie = EntityState {
-        id: 500,
-        uuid: 9,
-        kind: "minecraft:zombie".into(),
-        position: [12.0, f64::from(MIN_Y + 5), 12.0],
-        yaw: 0.0,
-        pitch: 0.0,
-        head_yaw: 0.0,
-        on_ground: true,
-        velocity: [0.0; 3],
-        minecart_steps: None,
-        data: 0,
-        meta: Vec::new(),
-        display: None,
-        forced_meta: [0; 4],
-        defaults: Vec::new(),
-        equipment: Vec::new(),
-        attributes: Vec::new(),
-        precise: false,
-        vertical_collision: false,
-        horizontal_collision: false,
-        needs_sync: false,
-        sync_position: false,
-        sync_velocity: false,
-        stepped: false,
-        idle: false,
-        bare: false,
-        leash: None,
-        spectator: false,
-        watching: false,
-        hidden: None,
-        general: None,
-    };
+    let mut zombie = FixtureRow::new(500, 9, mod_api::__private::entity_types::ZOMBIE).at([
+        12.0,
+        f64::from(MIN_Y + 5),
+        12.0,
+    ]);
+    zombie.on_ground = true;
     let first = thread::spawn(move || {
         let mut bot = connect(port, "Alex", false)?;
         bot.c
@@ -1277,6 +1367,7 @@ fn menu_extra_data_comes_right_before_its_menu() {
         Slots::Block(key),
         items.clone(),
         None,
+        &mut s.slab,
     );
     let (bot, extras, _) = run(&mut s, move || until_screen(bot));
     assert!(extras.is_empty(), "a stock menu sends no extra data");
@@ -1289,6 +1380,7 @@ fn menu_extra_data_comes_right_before_its_menu() {
         Slots::Block(key),
         items,
         Some(vec![7, 0, 255]),
+        &mut s.slab,
     );
     let window = s.hub.guests[0].menu.as_ref().unwrap().window;
     let (_, extras, opened) = run(&mut s, move || until_screen(bot));
@@ -1338,8 +1430,8 @@ fn a_spectators_container_click_is_taken_back() {
         thread::yield_now();
     }
     let conn = s.hub.guests[0].conn;
-    s.hub.set_game_mode(conn, 3, &s.world, None);
-    let at = s.hub.guests[0].position;
+    s.hub.set_game_mode(conn, 3, &s.world, None, &mut s.slab);
+    let at = body(&s).body.position();
     let key = (
         at[0].floor() as i32,
         at[1].floor() as i32,
@@ -1360,6 +1452,7 @@ fn a_spectators_container_click_is_taken_back() {
         Slots::Block(key),
         items.clone(),
         None,
+        &mut s.slab,
     );
     let window = s.hub.guests[0].menu.as_ref().unwrap().window;
     // The menu's own contents, as the client first sees them.
@@ -1389,7 +1482,9 @@ fn a_spectators_container_click_is_taken_back() {
         changed: vec![(0, None)],
         carried: None,
     };
-    let drops = s.hub.container_click(conn, &click, &mut s.world, &NoRules);
+    let drops = s
+        .hub
+        .container_click(conn, &click, &mut s.world, &NoRules, &mut s.slab);
     assert!(drops.is_empty());
     assert_eq!(
         s.world
@@ -1399,7 +1494,13 @@ fn a_spectators_container_click_is_taken_back() {
         Some(items[0].clone()),
         "the chest keeps its diamonds"
     );
-    assert!(s.hub.guests[0].carried.is_none());
+    assert!(
+        s.slab
+            .record(s.hub.guests[0].player)
+            .unwrap()
+            .carried
+            .is_none()
+    );
     run(&mut s, move || content(&mut bot));
 }
 
@@ -1449,7 +1550,7 @@ fn changed_biomes_reach_the_players_that_see_the_column() {
         // The quart cell at x 4..8, y 4..8, z 8..12 of the column.
         chunk.set_biome_cell(1, 17, 2, 5);
     }
-    s.hub.resend_biomes(&s.world, &[(0, 0), (4, 4)]);
+    s.hub.resend_biomes(s.level, &s.world, &[(0, 0), (4, 4)]);
     let packet = run(&mut s, move || {
         loop {
             if let C::ChunksBiomes(p) = bot.recv_play()? {
@@ -1498,7 +1599,7 @@ fn a_click_past_the_menu_is_ignored() {
         thread::yield_now();
     }
     let conn = s.hub.guests[0].conn;
-    let at = s.hub.guests[0].position;
+    let at = body(&s).body.position();
     let key = (
         at[0].floor() as i32,
         at[1].floor() as i32,
@@ -1518,9 +1619,11 @@ fn a_click_past_the_menu_is_ignored() {
         Slots::Block(key),
         items,
         None,
+        &mut s.slab,
     );
     let stone = Some(ItemStack::new("minecraft:stone", 64));
-    s.hub.guests.update(0, |g| g.inventory[9] = stone.clone());
+    let key = s.hub.guests[0].player;
+    s.slab.record_mut(key).unwrap().inventory[9] = stone.clone();
     let window = s.hub.guests[0].menu.as_ref().unwrap().window;
     // AbstractContainerMenu.isValidSlotIndex: the chest's menu has 63 slots. Throwing
     // the whole stack (THROW, button 1) from slot 63 reached the inventory's slot 9.
@@ -1533,10 +1636,13 @@ fn a_click_past_the_menu_is_ignored() {
         changed: Vec::new(),
         carried: None,
     };
-    let drops = s.hub.container_click(conn, &click, &mut s.world, &NoRules);
+    let drops = s
+        .hub
+        .container_click(conn, &click, &mut s.world, &NoRules, &mut s.slab);
     assert!(drops.is_empty(), "nothing is thrown");
     assert_eq!(
-        s.hub.guests[0].inventory[9], stone,
+        s.slab.record(key).unwrap().inventory[9],
+        stone,
         "slot 9 keeps its stone"
     );
 }
@@ -1693,14 +1799,15 @@ fn a_respawned_guest_is_immune_until_its_client_loads_the_world() {
         thread::yield_now();
     }
     s.hub.guests.update(0, |g| g.load_timeout = 0);
-    assert!(s.hub.guests[0].client_loaded());
+    assert!(client_loaded(&s.hub, &s.slab));
     let border = sunrise_client::worldborder::WorldBorder::default();
     let at = [8.5, f64::from(MIN_Y + 5), 8.5];
     let ctx = TickCtx {
+        level: s.level,
         sea_level: 63,
         world: &mut s.world,
-        entities: &[],
         next_entity: &mut s.next_entity,
+        game_time: 0,
         spawn: at,
         spawn_angle: [0.0; 2],
         spawn_dimension: "minecraft:overworld",
@@ -1715,22 +1822,25 @@ fn a_respawned_guest_is_immune_until_its_client_loads_the_world() {
         streaming: None,
         ticking: None,
     };
-    s.hub.begin_respawn(0, at, None, false, &ctx);
-    s.hub
-        .send_commands(0, s.hub.commands_packet(s.hub.guests[0].permission));
-    s.hub.finish_respawn(0);
+    s.hub.begin_respawn(0, at, None, false, &ctx, &mut s.slab);
+    let permission = s.slab.mode_view(s.hub.guests[0].player).unwrap().permission;
+    s.hub.send_commands(0, s.hub.commands_packet(permission));
+    s.hub.finish_respawn(0, &mut s.slab);
     assert!(
-        !s.hub.guests[0].client_loaded(),
+        !client_loaded(&s.hub, &s.slab),
         "a respawn unloads the client"
     );
     // A level change does not clear it: vanilla resets the loaded state on death and respawn
     // only, and covers a portal with its separate `isChangingDimension` term.
-    let change = s.hub.begin_level_change(0, at, 0.0, None, 0, &ctx);
+    let change = s
+        .hub
+        .begin_level_change(0, at, 0.0, None, 0, &ctx, &mut s.slab);
+    let permission = s.slab.mode_view(s.hub.guests[0].player).unwrap().permission;
+    s.hub.send_commands(0, s.hub.commands_packet(permission));
     s.hub
-        .send_commands(0, s.hub.commands_packet(s.hub.guests[0].permission));
-    s.hub.finish_level_change(0, change, false, &ctx);
+        .finish_level_change(0, change, false, &ctx, &mut s.slab);
     assert!(
-        !s.hub.guests[0].client_loaded(),
+        !client_loaded(&s.hub, &s.slab),
         "a level change keeps the cleared state from the respawn"
     );
     // The client's ServerboundPlayerLoadedPacket once the new level is in.
@@ -1740,10 +1850,7 @@ fn a_respawned_guest_is_immune_until_its_client_loads_the_world() {
         .unwrap()
         .push_back(InboxItem::Packet(S::PlayerLoaded(Empty), None));
     s.tick(&[]);
-    assert!(
-        s.hub.guests[0].client_loaded(),
-        "the packet marks it loaded"
-    );
+    assert!(client_loaded(&s.hub, &s.slab), "the packet marks it loaded");
 }
 
 /// `tickPlayer`'s vehicle check (BoatFly): the driver of a boat its last accepted move left hovering
@@ -1763,8 +1870,9 @@ fn a_boat_floating_too_long_kicks_its_driver() {
         thread::yield_now();
     }
     s.hub.guests.update(0, |g| {
-        (g.vehicle, g.vehicle_floating, g.vehicle_gravity) = (Some(7), true, 0.04);
+        (g.vehicle_floating, g.vehicle_gravity) = (true, 0.04);
     });
+    s.seat_guest(0, ServerOccupant::Entity(EntityKey::from_parts(7, 0)));
     for _ in 0..100 {
         s.tick(&[]);
     }
@@ -1787,6 +1895,39 @@ fn a_boat_floating_too_long_kicks_its_driver() {
         !s.hub.guests[0].left_reason.is_empty(),
         "the 161st floating tick kicks the driver"
     );
+}
+
+/// Sources with no rows or entries: a test pack that names no mod registry.
+struct NoSources;
+
+impl sunrise_world::rows::RegistryRows for NoSources {
+    fn row(&self, _: sunrise_world::rows::RowRegistry, _: &Identifier) -> Option<u32> {
+        None
+    }
+    fn has_tag(&self, _: sunrise_world::rows::RowRegistry, _: &Identifier, _: u32) -> bool {
+        false
+    }
+}
+
+impl sunrise_world::loot::bind::GenerationSources for NoSources {
+    fn rows(&self) -> &dyn sunrise_world::rows::RegistryRows {
+        self
+    }
+    fn has_entry(&self, _: sunrise_world::loot::kinds::RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+    fn has_tag(&self, _: sunrise_world::loot::kinds::RegistryKind, _: &Identifier) -> bool {
+        false
+    }
+    fn has_row_tag(&self, _: sunrise_world::rows::RowRegistry, _: &Identifier) -> bool {
+        false
+    }
+    fn has_param_set(&self, _: &Identifier) -> bool {
+        false
+    }
+    fn registered(&self) -> Option<&dyn sunrise_world::loot::bind::LootRegistry> {
+        None
+    }
 }
 
 fn server_load() -> sunrise_world::native_load_context::LoadContext {

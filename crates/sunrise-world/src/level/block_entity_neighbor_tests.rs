@@ -36,7 +36,7 @@ fn block_entity_neighbor_notices_and_weak_changes() {
         fn is_loaded(&self, pos: BlockPos) -> bool {
             Some(pos) != self.unloaded && self.inner.is_loaded(pos)
         }
-        fn random(&mut self) -> &mut LegacyRandom {
+        fn random(&mut self) -> &mut LevelRandom {
             self.inner.random()
         }
         fn game_time(&self) -> i64 {

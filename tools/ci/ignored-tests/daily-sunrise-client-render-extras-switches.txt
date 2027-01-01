@@ -1,0 +1,3 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-client-render gfx::tests::flat_draws_off_is_read_only_with_extras lib daily child-process
+sunrise-client-render gfx::tests::sunrise_switches_are_read_only_with_extras lib daily child-process

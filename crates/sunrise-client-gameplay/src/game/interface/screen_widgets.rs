@@ -211,12 +211,14 @@ pub(in crate::game) struct ActiveEngineTarget {
 pub(in crate::game) struct MountedWidgetsInner {
     pub(in crate::game) order: Vec<ScreenWidgetId>,
     pub(in crate::game) engine_children: Vec<EngineChildSlot>,
-    pub(in crate::game) engine_id_by_key: HashMap<widgets::EngineWidgetKey, ScreenWidgetId>,
+    pub(in crate::game) engine_id_by_key:
+        sunrise_core::fast_hash::FxHashMap<widgets::EngineWidgetKey, ScreenWidgetId>, // LOOKUP
     pub(in crate::game) engine_overrides: widgets::EngineOverrideMaps,
     pub(in crate::game) engine_hits: Vec<widgets::EngineHitEntry>,
     pub(in crate::game) engine_hovered: HashMap<widgets::EngineWidgetKey, bool>,
     pub(in crate::game) pending_tooltip: Option<widgets::PendingWidgetTooltip>,
-    pub(in crate::game) mounted_hover_since: HashMap<ScreenWidgetId, Instant>,
+    pub(in crate::game) mounted_hover_since:
+        sunrise_core::fast_hash::FxHashMap<ScreenWidgetId, Instant>, // LOOKUP
     pub(in crate::game) entries: Vec<Option<MountedWidgetEntry>>,
     pub(in crate::game) discovered: bool,
     pub(in crate::game) needs_engine_resync: bool,
@@ -250,12 +252,12 @@ impl Default for MountedScreenWidgets {
             inner: RefCell::new(MountedWidgetsInner {
                 order: Vec::new(),
                 engine_children: Vec::new(),
-                engine_id_by_key: HashMap::new(),
+                engine_id_by_key: sunrise_core::fast_hash::FxHashMap::default(),
                 engine_overrides: widgets::EngineOverrideMaps::default(),
                 engine_hits: Vec::new(),
                 engine_hovered: HashMap::new(),
                 pending_tooltip: None,
-                mounted_hover_since: HashMap::new(),
+                mounted_hover_since: sunrise_core::fast_hash::FxHashMap::default(),
                 entries: Vec::new(),
                 discovered: false,
                 needs_engine_resync: false,
@@ -464,7 +466,11 @@ impl MountedWidgetEntry {
     }
 
     #[cfg(feature = "client")]
-    pub(in crate::game) fn press_button(&mut self, game: &mut crate::game::ClientGame<'_>) -> bool {
+    pub(in crate::game) fn press_button(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        game: &mut crate::game::ClientGame<'_>,
+    ) -> bool {
         let MountedWidgetKind::Button {
             state, on_press, ..
         } = &mut self.kind
@@ -476,7 +482,13 @@ impl MountedWidgetEntry {
         };
         let rect = state.rect;
         let answer = call_owner(&self.owner, &mut self.disabled, "button_press", || {
-            callback(state, game);
+            callback(
+                state,
+                &mut crate::game::client_side::ClientAt {
+                    g: &mut *game,
+                    lp: &mut *lp,
+                },
+            );
         });
         if !valid_widget_rect(state.rect) {
             state.rect = rect;
@@ -565,6 +577,91 @@ fn button_to_kind(button: Button) -> MountedWidgetKind {
         state,
         on_press,
         narration,
+    }
+}
+
+/// Geometry and hover state read from a mounted custom widget inside `call_owner`.
+#[cfg(feature = "client")]
+struct CustomWidgetFrame {
+    bounds: [f32; 4],
+    hovered: bool,
+}
+
+#[cfg(feature = "client")]
+fn custom_widget_frame(widget: &dyn ScreenWidget, mouse: [f32; 2]) -> Option<CustomWidgetFrame> {
+    if !widget.visible() {
+        return None;
+    }
+    let bounds = widget.bounds();
+    if !valid_widget_rect(bounds) {
+        return None;
+    }
+    let hovered = point_in_rect(mouse, bounds);
+    Some(CustomWidgetFrame { bounds, hovered })
+}
+
+/// Reads and draws a mounted custom widget under its owner's panic policy, preserving callback order.
+#[cfg(feature = "client")]
+#[allow(clippy::too_many_arguments)]
+fn draw_mounted_custom_widget(
+    owner: &CallbackOwner,
+    disabled: &mut bool,
+    widget_id: u64,
+    widget: &mut dyn ScreenWidget,
+    batch: &mut HudBatch,
+    mouse: [f32; 2],
+    focused: bool,
+    keyboard_input: bool,
+    scheduled_tooltip: &mut Option<(widgets::PendingWidgetTooltip, bool)>,
+    render: impl FnOnce(&mut dyn ScreenWidget, &mut HudBatch, bool),
+) {
+    if *disabled {
+        return;
+    }
+    let paint = batch.paint_checkpoint();
+    let frame = widgets::frame_mark();
+    let mut custom_tip = None;
+    let mut custom_narration = None;
+    let outcome = call_owner(owner, disabled, "screen_widget_render", || {
+        let Some(CustomWidgetFrame { bounds, hovered }) = custom_widget_frame(widget, mouse) else {
+            return;
+        };
+        if widget.active() {
+            widgets::target_as(
+                bounds,
+                Kind::Mounted {
+                    id: widget_id,
+                    field: widget.captures_input(),
+                },
+            );
+        }
+        custom_tip = ui::widget_tooltip_display(hovered, focused, keyboard_input)
+            .and_then(|positioner| widget.tooltip().map(|tip| (tip, bounds, positioner)));
+        render(widget, batch, hovered);
+        custom_narration = widget
+            .narration(mouse)
+            .map(|narration| (narration, bounds, hovered));
+    });
+    if outcome.is_none() {
+        paint.discard(batch);
+        rollback_widget_frame(frame);
+        return;
+    }
+    if let Some((narration, bounds, hovered)) = custom_narration {
+        widgets::narratable(|| custom_narratable(narration, bounds, hovered, focused));
+    }
+    if let Some((tip, rect, positioner)) = custom_tip
+        && (focused || scheduled_tooltip.as_ref().is_none_or(|t| !t.1))
+        && let Some(Some(converted)) = convert_widget_tooltip(Some(tip))
+    {
+        *scheduled_tooltip = Some((
+            widgets::PendingWidgetTooltip {
+                tooltip: converted,
+                rect,
+                positioner,
+            },
+            focused,
+        ));
     }
 }
 
@@ -1091,6 +1188,11 @@ pub(in crate::game) fn call_owner<R>(
     }
 }
 
+/// Drops the labelled widgets and raw UI targets a failed owner call registered since `mark`.
+fn rollback_widget_frame(mark: (usize, usize)) {
+    widgets::clip_frame(mark, 0.0, 0.0);
+}
+
 pub(in crate::game) fn valid_widget_rect([x, y, w, h]: [f32; 4]) -> bool {
     [x, y, w, h, x + w, y + h].into_iter().all(f32::is_finite)
 }
@@ -1359,8 +1461,8 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Live widget collection for the currently open screen (`ClientHost::screen_widgets`).
-    pub fn screen_widgets(&mut self) -> Option<&mut dyn ScreenWidgets> {
-        self.observed_screen_view()?;
+    pub fn screen_widgets(&mut self, lp: &mut crate::game::ClientTurn) -> Option<()> {
+        self.observed_screen_view(lp)?;
         let (needs_discover, needs_resync) = {
             let inner = self.client.screen_state.0.widgets.inner.borrow();
             (
@@ -1369,10 +1471,14 @@ impl crate::game::ClientGame<'_> {
             )
         };
         if needs_discover {
-            let collected = self.discover_screen_widgets();
+            let collected = self.discover_screen_widgets(lp);
             let mut new_slots = Vec::with_capacity(collected.len());
             let mut new_ids = Vec::with_capacity(collected.len());
-            let mut id_by_key = HashMap::with_capacity(collected.len());
+            // LOOKUP
+            let mut id_by_key = sunrise_core::fast_hash::FxHashMap::with_capacity_and_hasher(
+                collected.len(),
+                Default::default(),
+            ); // LOOKUP
             for item in collected {
                 let id = self.alloc_widget_id();
                 let default_message = item.message.as_ref().and_then(|t| t.try_into_api().ok());
@@ -1400,7 +1506,7 @@ impl crate::game::ClientGame<'_> {
             inner.overrides_active = true;
         } else {
             if needs_resync && !widgets::in_override_pass() {
-                let collected = self.discover_screen_widgets();
+                let collected = self.discover_screen_widgets(lp);
                 self.reconcile_engine_children(collected);
                 let mut inner = self.client.screen_state.0.widgets.inner.borrow_mut();
                 inner.engine_hits =
@@ -1415,7 +1521,7 @@ impl crate::game::ClientGame<'_> {
                 .overrides_active = true;
         }
         self.sync_children_cache();
-        Some(self)
+        Some(())
     }
 
     /// Resolved `tab_order_group` for an engine widget identified by collector key `key`.
@@ -1504,9 +1610,12 @@ impl crate::game::ClientGame<'_> {
     /// Run a scoped collector pass over the currently open engine screen or overlay to enumerate
     /// its built-in widgets in exact draw/registration order, preserving any rasterized font or
     /// pack icon atlas patches without touching live widget/target/narration buffers.
-    pub(in crate::game) fn discover_screen_widgets(&mut self) -> Vec<widgets::CollectedWidget> {
+    pub(in crate::game) fn discover_screen_widgets(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Vec<widgets::CollectedWidget> {
         let size = self.renderer_framebuffer().unwrap_or([854, 480]);
-        let mut batch = HudBatch::new(size, self.client.settings.gui_scale_inputs());
+        let mut batch = HudBatch::for_frame(&self.gui_frame_for(size));
         let prev_room = std::mem::replace(
             &mut self.client.chat_ui.room,
             sunrise_client::hud_kit::room::Room::new(batch.width, batch.height),
@@ -1514,28 +1623,28 @@ impl crate::game::ClientGame<'_> {
         let prev_frame_ticks = std::mem::replace(&mut self.client.frame_ticks, 0.0);
         let ((), collected) = widgets::with_widget_collector(|| {
             if self.client.command_prompt.0.is_some() {
-                self.draw_command_prompt(&mut batch);
+                self.draw_command_prompt(lp, &mut batch);
             } else if self.client.link_prompt.is_some() {
-                self.draw_link_prompt(&mut batch);
+                self.draw_link_prompt(lp, &mut batch);
             } else if self.client.code_of_conduct.is_some() {
-                self.draw_code_of_conduct(&mut batch);
+                self.draw_code_of_conduct(lp, &mut batch);
             } else if self.client.server_packs.0.prompt.is_some() {
-                self.draw_pack_prompt(&mut batch);
+                self.draw_pack_prompt(lp, &mut batch);
             } else if self.dialog_open() {
-                self.draw_dialog(&mut batch);
+                self.draw_dialog(lp, &mut batch);
             } else if self.client.book.is_some() {
-                self.draw_book(&mut batch);
+                self.draw_book(lp, &mut batch);
             } else if self.client.sign_edit.is_some() {
-                self.draw_sign_editor(&mut batch);
+                self.draw_sign_editor(lp, &mut batch);
             } else if self.client.screen == super::Screen::Win {
-                self.draw_win_screen(&mut batch);
+                self.draw_win_screen(lp, &mut batch);
             } else if self.client.screen == super::Screen::Options && self.client.title.0.is_some()
             {
-                self.draw_options(&mut batch, true);
+                self.draw_options(lp, &mut batch, true);
             } else if self.client.screen == super::Screen::DebugOptions
                 && self.client.title.0.is_some()
             {
-                self.draw_debug_options(&mut batch);
+                self.draw_debug_options(lp, &mut batch);
             } else if self.client.screen == super::Screen::Mod && self.client.title.0.is_some() {
                 // Mod-owned screens have no built-in engine widgets.
             } else if self.client.title.0.is_some() {
@@ -1555,35 +1664,35 @@ impl crate::game::ClientGame<'_> {
                         &mut |_, _| {},
                     );
                 }
-            } else if self.remote_loading() {
-                let _ = self.remote_overlay(&mut batch);
+            } else if self.remote_loading(lp) {
+                let _ = self.remote_overlay(lp, &mut batch);
             } else {
                 match self.client.screen {
-                    super::Screen::Options => self.draw_options(&mut batch, true),
+                    super::Screen::Options => self.draw_options(lp, &mut batch, true),
                     super::Screen::Paused if self.client.pause_menu => {
-                        self.draw_pause_menu(&mut batch)
+                        self.draw_pause_menu(lp, &mut batch)
                     }
-                    super::Screen::GameModeSwitcher => self.draw_gamemode_switcher(&mut batch),
-                    super::Screen::Dead => self.draw_death_screen(&mut batch),
-                    super::Screen::Stats => self.draw_stats(&mut batch),
-                    super::Screen::Advancements => self.draw_advancements(&mut batch),
-                    super::Screen::WorldOptions => self.draw_world_options(&mut batch),
-                    super::Screen::Friends => self.draw_friends_screen(&mut batch),
-                    super::Screen::Social => self.draw_social_screen(&mut batch),
-                    super::Screen::ServerLinks => self.draw_server_links(&mut batch),
-                    super::Screen::ConfirmLink => self.draw_confirm_link(&mut batch),
-                    super::Screen::DemoIntro => self.draw_demo_intro(&mut batch),
-                    super::Screen::DialogWarning => self.draw_dialog_warning(&mut batch),
-                    super::Screen::CommandBlock => self.draw_command_block(&mut batch),
-                    super::Screen::BlockEditor => self.draw_block_editor(&mut batch),
-                    super::Screen::DebugOptions => self.draw_debug_options(&mut batch),
+                    super::Screen::GameModeSwitcher => self.draw_gamemode_switcher(lp, &mut batch),
+                    super::Screen::Dead => self.draw_death_screen(lp, &mut batch),
+                    super::Screen::Stats => self.draw_stats(lp, &mut batch),
+                    super::Screen::Advancements => self.draw_advancements(lp, &mut batch),
+                    super::Screen::WorldOptions => self.draw_world_options(lp, &mut batch),
+                    super::Screen::Friends => self.draw_friends_screen(lp, &mut batch),
+                    super::Screen::Social => self.draw_social_screen(lp, &mut batch),
+                    super::Screen::ServerLinks => self.draw_server_links(lp, &mut batch),
+                    super::Screen::ConfirmLink => self.draw_confirm_link(lp, &mut batch),
+                    super::Screen::DemoIntro => self.draw_demo_intro(lp, &mut batch),
+                    super::Screen::DialogWarning => self.draw_dialog_warning(lp, &mut batch),
+                    super::Screen::CommandBlock => self.draw_command_block(lp, &mut batch),
+                    super::Screen::BlockEditor => self.draw_block_editor(lp, &mut batch),
+                    super::Screen::DebugOptions => self.draw_debug_options(lp, &mut batch),
                     super::Screen::Inventory => {
-                        let _ = self.draw_inventory(&mut batch);
+                        let _ = self.draw_inventory(lp, &mut batch);
                     }
                     super::Screen::Creative => {
-                        let _ = self.draw_creative(&mut batch);
+                        let _ = self.draw_creative(lp, &mut batch);
                     }
-                    super::Screen::Chat => self.draw_chat_screen(&mut batch),
+                    super::Screen::Chat => self.draw_chat_screen(lp, &mut batch),
                     super::Screen::Playing
                     | super::Screen::Win
                     | super::Screen::Paused
@@ -1604,7 +1713,7 @@ impl crate::game::ClientGame<'_> {
     /// Re-layout engine widgets after a resize on a screen whose vanilla counterpart overrides
     /// `repositionElements()`: clear only engine bounds overrides while keeping all non-bounds
     /// overrides and all mounted mod widgets (with their bounds) intact.
-    pub(in crate::game) fn reposition_screen_widgets(&mut self) {
+    pub(in crate::game) fn reposition_screen_widgets(&mut self, lp: &mut crate::game::ClientTurn) {
         let should_rediscover = {
             let mut inner = self.client.screen_state.0.widgets.inner.borrow_mut();
             for ov in inner.engine_overrides.overrides.values_mut() {
@@ -1613,7 +1722,7 @@ impl crate::game::ClientGame<'_> {
             inner.discovered && !inner.engine_overrides.suppress_all
         };
         if should_rediscover {
-            let collected = self.discover_screen_widgets();
+            let collected = self.discover_screen_widgets(lp);
             self.reconcile_engine_children(collected);
             let mut inner = self.client.screen_state.0.widgets.inner.borrow_mut();
             inner.engine_hits = build_engine_hits(&inner.engine_children, &inner.engine_overrides);
@@ -1793,13 +1902,18 @@ impl crate::game::ClientGame<'_> {
         handled
     }
 
-    fn consume_container_child_release(&mut self, button: MouseButton) -> bool {
+    fn consume_container_child_release(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        button: MouseButton,
+    ) -> bool {
         matches!(button, MouseButton::Left | MouseButton::Right)
-            && self.inventory_mouse_release(button == MouseButton::Right)
+            && self.inventory_mouse_release(lp, button == MouseButton::Right)
     }
 
     fn inventory_press_child(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: u64,
         button: MouseButton,
         mapped_cursor: (f32, f32),
@@ -1813,15 +1927,16 @@ impl crate::game::ClientGame<'_> {
         let right = button == MouseButton::Right;
         let handled = match action {
             InventoryNativeAction::MerchantTrade(row) => {
-                left && self.merchant_press_child(row as usize)
+                left && self.merchant_press_child(lp, row as usize)
             }
-            InventoryNativeAction::Beacon(beacon) => left && self.beacon_press_child(beacon),
+            InventoryNativeAction::Beacon(beacon) => left && self.beacon_press_child(lp, beacon),
             InventoryNativeAction::AnvilName => {
-                left && self.anvil_name_press_child(mapped_cursor, original_rect)
+                left && self.anvil_name_press_child(lp, mapped_cursor, original_rect)
             }
             InventoryNativeAction::RecipeBook(book) => {
                 (left || right)
                     && self.recipe_book_press_child(
+                        lp,
                         book,
                         right,
                         mapped_cursor,
@@ -1833,16 +1948,26 @@ impl crate::game::ClientGame<'_> {
         self.finish_container_child_press(physical, handled)
     }
 
-    fn inventory_drag_child(&mut self, tag: u64, mapped_cursor: (f32, f32)) -> bool {
+    fn inventory_drag_child(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        tag: u64,
+        mapped_cursor: (f32, f32),
+    ) -> bool {
         matches!(
             InventoryNativeAction::decode(tag),
             Some(InventoryNativeAction::RecipeBook(book))
-                if self.recipe_book_drag_child(book, mapped_cursor)
+                if self.recipe_book_drag_child(lp, book, mapped_cursor)
         )
     }
 
-    fn inventory_release_child(&mut self, tag: u64, button: MouseButton) -> bool {
-        let consumed = self.consume_container_child_release(button);
+    fn inventory_release_child(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        tag: u64,
+        button: MouseButton,
+    ) -> bool {
+        let consumed = self.consume_container_child_release(lp, button);
         let released = button == MouseButton::Left
             && matches!(
                 InventoryNativeAction::decode(tag),
@@ -1852,12 +1977,21 @@ impl crate::game::ClientGame<'_> {
         consumed || released
     }
 
+    /// Starling: the native action a widget's own press goes to; none on the title's screens, which
+    /// no dispatch below knows. They take the press by its place, as widgets with no action do:
+    /// with a mod that reads a screen's widgets on, Create New World's game rules (drawn by the
+    /// screen World Options opens too) and the Yes and No questions lost every press (#1528).
+    fn child_action(&self, action: Option<u64>) -> Option<u64> {
+        action.filter(|_| !self.title_input_active())
+    }
+
     /// Dispatch a press directly to the selected engine child's native action bound on its
     /// reconciled widget record, without re-entering whole-screen coordinate hit-testing.
     /// Reads [`widgets::is_programmatic_widget_press`] so programmatic `press(id)` never retargets
     /// an in-flight physical drag or arms `inv_clicks.skip_release()`.
     fn dispatch_selected_child_press(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: u64,
         button: MouseButton,
         mapped_cursor: (f32, f32),
@@ -1867,55 +2001,66 @@ impl crate::game::ClientGame<'_> {
         let left = button == MouseButton::Left;
         let capture_drag = physical && left;
         if self.client.command_prompt.0.is_some() {
-            return Ok(left && self.command_prompt_press_child(tag));
+            return Ok(left && self.command_prompt_press_child(lp, tag));
         }
         if self.client.link_prompt.is_some() {
-            return Ok(left && self.link_prompt_press_child(tag));
+            return Ok(left && self.link_prompt_press_child(lp, tag));
         }
         if self.client.code_of_conduct.is_some() {
             return Ok(if left {
-                self.code_of_conduct_press_child(tag)?
+                self.code_of_conduct_press_child(lp, tag)?
             } else {
                 false
             });
         }
         if self.client.server_packs.0.prompt.is_some() {
             return Ok(if left {
-                self.pack_prompt_press_child(tag)?
+                self.pack_prompt_press_child(lp, tag)?
             } else {
                 false
             });
         }
         if self.dialog_open() {
             return Ok(if left {
-                self.dialog_press_child(tag, mapped_cursor, original_rect, capture_drag)?
+                self.dialog_press_child(lp, tag, mapped_cursor, original_rect, capture_drag)?
             } else {
                 false
             });
         }
-        if self.remote_loading() {
+        if self.remote_loading(lp) {
             return Ok(if left {
-                self.connect_screen_press_child(tag)?
+                self.connect_screen_press_child(lp, tag)?
             } else {
                 false
             });
         }
         if self.client.book.is_some() {
-            return Ok(left && self.book_press_child(tag, mapped_cursor));
+            return Ok(left && self.book_press_child(lp, tag, mapped_cursor));
         }
         if self.client.sign_edit.is_some() {
-            return Ok(left && self.sign_edit_press_child(tag));
+            return Ok(left && self.sign_edit_press_child(lp, tag));
         }
         match self.client.screen {
             super::Screen::BlockEditor => Ok(left
-                && self.block_editor_press_child(tag, mapped_cursor, original_rect, capture_drag)),
-            super::Screen::Inventory => {
-                Ok(self.inventory_press_child(tag, button, mapped_cursor, original_rect, physical))
-            }
+                && self.block_editor_press_child(
+                    lp,
+                    tag,
+                    mapped_cursor,
+                    original_rect,
+                    capture_drag,
+                )),
+            super::Screen::Inventory => Ok(self.inventory_press_child(
+                lp,
+                tag,
+                button,
+                mapped_cursor,
+                original_rect,
+                physical,
+            )),
             super::Screen::Creative => {
                 let right = button == MouseButton::Right;
                 let handled = (left || right)
-                    && self.creative_press_child(tag, right, mapped_cursor, original_rect);
+                    && self.creative_press_child(lp, tag, right, mapped_cursor, original_rect);
                 // Creative page buttons (`tag` 1 | 2) sit outside the container panel: even when
                 // a physical right-click or boundary press declines activation, arm `skip_release`
                 // so the matching release over the button never throws a carried stack.
@@ -1925,37 +2070,37 @@ impl crate::game::ClientGame<'_> {
                 }
                 Ok(handled)
             }
-            super::Screen::Stats => Ok(left && self.stats_press_child(tag)),
+            super::Screen::Stats => Ok(left && self.stats_press_child(lp, tag)),
             super::Screen::DebugOptions => {
-                Ok(left && self.debug_options_press_child(tag, mapped_cursor))
+                Ok(left && self.debug_options_press_child(lp, tag, mapped_cursor))
             }
-            super::Screen::DemoIntro => Ok(left && self.demo_intro_press_child(tag)),
+            super::Screen::DemoIntro => Ok(left && self.demo_intro_press_child(lp, tag)),
             super::Screen::Dead => Ok(if left {
-                self.death_press_child(tag)?
+                self.death_press_child(lp, tag)?
             } else {
                 false
             }),
             super::Screen::ServerLinks => Ok(if left {
-                self.server_links_press_child(tag)?
+                self.server_links_press_child(lp, tag)?
             } else {
                 false
             }),
-            super::Screen::ConfirmLink => Ok(left && self.confirm_link_press_child(tag)),
+            super::Screen::ConfirmLink => Ok(left && self.confirm_link_press_child(lp, tag)),
             super::Screen::DialogWarning => Ok(if left {
-                self.dialog_warning_press_child(tag)?
+                self.dialog_warning_press_child(lp, tag)?
             } else {
                 false
             }),
             super::Screen::CommandBlock => {
-                Ok(left && self.command_block_press_child(tag, mapped_cursor))
+                Ok(left && self.command_block_press_child(lp, tag, mapped_cursor))
             }
-            super::Screen::Advancements => Ok(left && self.advancements_press_child(tag)),
+            super::Screen::Advancements => Ok(left && self.advancements_press_child(lp, tag)),
             super::Screen::WorldOptions => {
-                Ok(left && self.world_options_press_child(tag, mapped_cursor))
+                Ok(left && self.world_options_press_child(lp, tag, mapped_cursor))
             }
-            super::Screen::Friends => Ok(left && self.friends_screen_press_child(tag)),
-            super::Screen::Social => Ok(left && self.social_press_child(tag, mapped_cursor)),
-            super::Screen::Chat => Ok(left && self.chat_press_child(tag, mapped_cursor)),
+            super::Screen::Friends => Ok(left && self.friends_screen_press_child(lp, tag)),
+            super::Screen::Social => Ok(left && self.social_press_child(lp, tag, mapped_cursor)),
+            super::Screen::Chat => Ok(left && self.chat_press_child(lp, tag, mapped_cursor)),
             _ => Ok(false),
         }
     }
@@ -1964,6 +2109,7 @@ impl crate::game::ClientGame<'_> {
     /// state cannot retarget an in-flight physical gesture to another child.
     fn dispatch_selected_child_drag(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: u64,
         button: MouseButton,
         mapped_cursor: (f32, f32),
@@ -1978,21 +2124,26 @@ impl crate::game::ClientGame<'_> {
         }
         match self.client.screen {
             super::Screen::BlockEditor => Ok(self.block_editor_drag_child(tag, mapped_cursor)),
-            super::Screen::Inventory => Ok(self.inventory_drag_child(tag, mapped_cursor)),
+            super::Screen::Inventory => Ok(self.inventory_drag_child(lp, tag, mapped_cursor)),
             _ => Ok(false),
         }
     }
 
     /// Dispatch a release directly to the captured engine child's bound native action tag.
-    fn dispatch_selected_child_release(&mut self, tag: u64, button: MouseButton) -> Result<bool> {
+    fn dispatch_selected_child_release(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        tag: u64,
+        button: MouseButton,
+    ) -> Result<bool> {
         let left = button == MouseButton::Left;
         if self.dialog_open() {
-            return Ok(left && self.dialog_release_child(tag));
+            return Ok(left && self.dialog_release_child(lp, tag));
         }
         match self.client.screen {
             super::Screen::BlockEditor => Ok(left && self.block_editor_release_child(tag)),
-            super::Screen::Inventory => Ok(self.inventory_release_child(tag, button)),
-            super::Screen::Creative => Ok(self.consume_container_child_release(button)),
+            super::Screen::Inventory => Ok(self.inventory_release_child(lp, tag, button)),
+            super::Screen::Creative => Ok(self.consume_container_child_release(lp, button)),
             _ => Ok(false),
         }
     }
@@ -2026,6 +2177,7 @@ impl crate::game::ClientGame<'_> {
     /// [`Self::screen_drag_response`].
     pub(in crate::game) fn screen_drag_response_with_overrides(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         overlay: Option<&str>,
         button: MouseButton,
         framebuffer: [u32; 2],
@@ -2035,7 +2187,7 @@ impl crate::game::ClientGame<'_> {
             self.observed_overlay_now().is_none() && self.client.screen == super::Screen::Options;
         if options_screen {
             return self.with_screen_input_overrides(|game| {
-                game.screen_drag_response(overlay, button, framebuffer, gui)
+                game.screen_drag_response(lp, overlay, button, framebuffer, gui)
             });
         }
         let code = crate::game::client_side::key_codes::glfw_button(button);
@@ -2094,13 +2246,14 @@ impl crate::game::ClientGame<'_> {
                 Ok(false)
             }
             DragTarget::Ready(target) => {
-                if let Some(tag) = target.native_action {
+                if let Some(tag) = self.child_action(target.native_action) {
                     let mapped_cursor = if let Some((resolved, original)) = target.redirect {
                         Self::map_redirect_cursor(self.client.cursor, resolved, original)
                     } else {
                         self.client.cursor
                     };
                     self.dispatch_selected_child_drag(
+                        lp,
                         tag,
                         button,
                         mapped_cursor,
@@ -2108,12 +2261,12 @@ impl crate::game::ClientGame<'_> {
                     )
                 } else {
                     self.dispatch_selected_engine_target(&target, |game| {
-                        game.screen_drag_response(overlay, button, framebuffer, gui)
+                        game.screen_drag_response(lp, overlay, button, framebuffer, gui)
                     })
                 }
             }
             DragTarget::None => self.with_screen_input_overrides(|game| {
-                game.screen_drag_response(overlay, button, framebuffer, gui)
+                game.screen_drag_response(lp, overlay, button, framebuffer, gui)
             }),
         }
     }
@@ -2124,6 +2277,7 @@ impl crate::game::ClientGame<'_> {
     /// container screens still dispatch slots when an engine widget is blocked.
     pub(in crate::game) fn route_screen_button_with_overrides(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         button: MouseButton,
         code: i32,
         pressed: bool,
@@ -2134,7 +2288,7 @@ impl crate::game::ClientGame<'_> {
         if options_screen {
             let generation = self.client.screen_state.0.widgets.generation();
             let res = self.with_screen_input_overrides(|game| {
-                game.route_screen_button(button, code, pressed, double_click)
+                game.route_screen_button(lp, button, code, pressed, double_click)
             });
             if pressed
                 && matches!(res, Ok(true))
@@ -2204,21 +2358,21 @@ impl crate::game::ClientGame<'_> {
                             super::Screen::Inventory | super::Screen::Creative
                         )
                     {
-                        let _ = self.consume_container_child_release(button);
+                        let _ = self.consume_container_child_release(lp, button);
                     }
                     Ok(false)
                 }
                 ReleaseTarget::Matched(target) => {
-                    if let Some(tag) = target.native_action {
-                        self.dispatch_selected_child_release(tag, button)
+                    if let Some(tag) = self.child_action(target.native_action) {
+                        self.dispatch_selected_child_release(lp, tag, button)
                     } else {
                         self.dispatch_selected_engine_target(&target, |game| {
-                            game.route_screen_button(button, code, false, double_click)
+                            game.route_screen_button(lp, button, code, false, double_click)
                         })
                     }
                 }
                 ReleaseTarget::None => self.with_screen_input_overrides(|game| {
-                    game.route_screen_button(button, code, false, double_click)
+                    game.route_screen_button(lp, button, code, false, double_click)
                 }),
             };
         }
@@ -2247,7 +2401,7 @@ impl crate::game::ClientGame<'_> {
                         .active_redirect = None;
                 }
                 self.with_screen_input_overrides(|game| {
-                    game.route_screen_button(button, code, true, double_click)
+                    game.route_screen_button(lp, button, code, true, double_click)
                 })
             }
             EngineClickRoute::Block if direct_override_screen => {
@@ -2261,7 +2415,7 @@ impl crate::game::ClientGame<'_> {
                         .active_redirect = None;
                 }
                 self.with_screen_input_overrides(|game| {
-                    game.route_screen_button(button, code, true, double_click)
+                    game.route_screen_button(lp, button, code, true, double_click)
                 })
             }
             EngineClickRoute::Block if container_screen => {
@@ -2276,7 +2430,7 @@ impl crate::game::ClientGame<'_> {
                 }
                 widgets::with_blocking_engine_widget_click(|| {
                     self.with_screen_input_overrides(|game| {
-                        game.route_screen_button(button, code, true, double_click)
+                        game.route_screen_button(lp, button, code, true, double_click)
                     })
                 })
             }
@@ -2321,11 +2475,11 @@ impl crate::game::ClientGame<'_> {
                 } else {
                     self.client.cursor
                 };
-                let res = if let Some(tag) = native_action {
-                    self.dispatch_selected_child_press(tag, button, mapped_cursor, original)
+                let res = if let Some(tag) = self.child_action(native_action) {
+                    self.dispatch_selected_child_press(lp, tag, button, mapped_cursor, original)
                 } else {
                     self.dispatch_selected_engine_target(&target, |game| {
-                        game.route_screen_button(button, code, true, double_click)
+                        game.route_screen_button(lp, button, code, true, double_click)
                     })
                 };
                 if is_primary && !matches!(res, Ok(true)) {
@@ -2352,7 +2506,11 @@ impl crate::game::ClientGame<'_> {
 
     /// Paint any deferred tooltip scheduled by an overridden engine widget or mounted widget
     /// during the current screen pass, before `ScreenEvent.Render.Post`.
-    pub(in crate::game) fn draw_pending_widget_tooltip(&self, batch: &mut HudBatch) {
+    pub(in crate::game) fn draw_pending_widget_tooltip(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let pending = self
             .client
             .screen_state
@@ -2387,7 +2545,7 @@ impl crate::game::ClientGame<'_> {
                 ui::WidgetTooltipPositioner::Menu => WidgetTooltipPositioner::Menu(bounds),
             };
             let anchor = quantize_tooltip_anchor(self.widget_tooltip_cursor());
-            self.draw_prepared_tooltip(batch, None, &mut items, anchor, &positioner, false);
+            self.draw_prepared_tooltip(lp, batch, None, &mut items, anchor, &positioner, false);
             return;
         }
         let style = pending
@@ -2408,7 +2566,7 @@ impl crate::game::ClientGame<'_> {
 
     /// Run `ScreenEvent.Init.Pre`, discover the open screen's built-in widgets unless cancelled,
     /// run `ScreenEvent.Init.Post`, and commit mounted widgets, engine overrides, and initial focus.
-    pub fn init_screen_widgets(&mut self, view: &ScreenView<'_>) {
+    pub fn init_screen_widgets(&mut self, lp: &mut crate::game::ClientTurn, view: &ScreenView<'_>) {
         let listen_pre = mod_api::__private::listened(mod_api::HookId::ScreenInitPre);
         let listen_post = mod_api::__private::listened(mod_api::HookId::ScreenInitPost);
         if !listen_pre && !listen_post {
@@ -2468,6 +2626,7 @@ impl crate::game::ClientGame<'_> {
         let mut pre_canceled = false;
         if listen_pre {
             self.native_screen_init_pre(
+                lp,
                 view,
                 |listen| {
                     let children = mount.children.clone();
@@ -2503,7 +2662,7 @@ impl crate::game::ClientGame<'_> {
             // Pure discovery populates suppressed hit rects immediately so a press before the
             // first draw cannot reach the original engine controls, while keeping `children()`
             // free of engine widgets.
-            for item in self.discover_screen_widgets() {
+            for item in self.discover_screen_widgets(lp) {
                 suppressed_hits.push(widgets::EngineHitEntry {
                     key: item.key,
                     original_rect: item.rect,
@@ -2514,7 +2673,7 @@ impl crate::game::ClientGame<'_> {
                 });
             }
         } else {
-            let collected = self.discover_screen_widgets();
+            let collected = self.discover_screen_widgets(lp);
             for item in collected {
                 let id = mount.alloc_id();
                 let api_msg = item.message.as_ref().and_then(|t| t.try_into_api().ok());
@@ -2536,7 +2695,7 @@ impl crate::game::ClientGame<'_> {
         }
 
         if listen_post {
-            self.native_screen_init_post(view, |listen| {
+            self.native_screen_init_post(lp, view, |listen| {
                 let children = mount.children.clone();
                 let field_ids = mount.field_ids.clone();
                 let custom_ids = mount.custom_ids.clone();
@@ -2580,7 +2739,11 @@ impl crate::game::ClientGame<'_> {
         } else {
             build_engine_hits(&engine_children, &engine_overrides)
         };
-        let engine_id_by_key: HashMap<widgets::EngineWidgetKey, ScreenWidgetId> = engine_children
+        // LOOKUP
+        let engine_id_by_key: sunrise_core::fast_hash::FxHashMap<
+            widgets::EngineWidgetKey,
+            ScreenWidgetId,
+        > = engine_children
             .iter()
             .map(|slot| (slot.key.clone(), slot.id))
             .collect();
@@ -2778,20 +2941,58 @@ impl crate::game::ClientGame<'_> {
         Some(result)
     }
 
+    /// Draw one mounted custom widget through a draw context bound to this game.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_mounted_widget_content(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        widget: &mut dyn ScreenWidget,
+        batch: &mut HudBatch,
+        mouse: [f32; 2],
+        hovered: bool,
+        focused: bool,
+        partial_tick: f32,
+    ) {
+        let host: &crate::game::ClientGame<'_> = self;
+        let mut draw = GameDrawContext::new(lp, host, batch);
+        widget.render(
+            &crate::game::client_side::ClientAtRef { g: host, lp: &*lp },
+            &mut draw,
+            mouse,
+            hovered,
+            focused,
+            partial_tick,
+        );
+    }
+
     /// Draw every visible mounted widget inside the receiving screen's
     /// Pre-guarded contents pass, before Foreground and tooltips
     /// (`Screen.extractRenderState`).
-    pub fn draw_mounted_screen_widgets(&self, batch: &mut HudBatch) {
-        self.draw_mounted_screen_widgets_at(batch, Instant::now());
+    pub fn draw_mounted_screen_widgets(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
+        self.draw_mounted_screen_widgets_at(lp, batch, Instant::now());
     }
 
-    pub fn draw_mounted_screen_widgets_at(&self, batch: &mut HudBatch, now: Instant) {
+    pub fn draw_mounted_screen_widgets_at(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+        now: Instant,
+    ) {
         widgets::without_engine_overrides(|| {
-            self.draw_mounted_screen_widgets_inner(batch, now);
+            self.draw_mounted_screen_widgets_inner(lp, batch, now);
         });
     }
 
-    fn draw_mounted_screen_widgets_inner(&self, batch: &mut HudBatch, now: Instant) {
+    fn draw_mounted_screen_widgets_inner(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+        now: Instant,
+    ) {
         let len = self
             .client
             .screen_state
@@ -2808,7 +3009,7 @@ impl crate::game::ClientGame<'_> {
         let partial_tick = self.common.clock.fraction() as f32;
         let focused_idx = self.client.screen_state.0.widgets.focused_index();
         let generation = self.client.screen_state.0.widgets.generation();
-        let mut next_hover_since = HashMap::new();
+        let mut next_hover_since = sunrise_core::fast_hash::FxHashMap::default(); // LOOKUP
         let prev_hover_since = self
             .client
             .screen_state
@@ -3006,74 +3207,28 @@ impl crate::game::ClientGame<'_> {
                         }
                     }
                     MountedWidgetKind::Custom(widget) => {
-                        let paint = batch.paint_checkpoint();
-                        let mut custom_tip = None;
-                        let mut custom_narration = None;
-                        let bounds = widget.bounds();
-                        let outcome = call_owner(
+                        draw_mounted_custom_widget(
                             &entry.owner,
                             &mut entry.disabled,
-                            "screen_widget_render",
-                            || {
-                                if !widget.visible() {
-                                    return;
-                                }
-                                let bounds = widget.bounds();
-                                if !valid_widget_rect(bounds) {
-                                    return;
-                                }
-                                if widget.active() {
-                                    widgets::target_as(
-                                        bounds,
-                                        Kind::Mounted {
-                                            id: entry.id.raw(),
-                                            field: widget.captures_input(),
-                                        },
-                                    );
-                                }
-                                let hovered = point_in_rect(mouse, bounds);
-                                if let Some(positioner) =
-                                    ui::widget_tooltip_display(hovered, focused, keyboard_input)
-                                {
-                                    custom_tip =
-                                        widget.tooltip().map(|tip| (tip, bounds, positioner));
-                                }
-                                let host: &crate::game::ClientGame<'_> = self;
-                                let mut draw = GameDrawContext::new(host, batch);
-                                widget.render(
-                                    host,
-                                    &mut draw,
+                            entry.id.raw(),
+                            widget.as_mut(),
+                            batch,
+                            mouse,
+                            focused,
+                            keyboard_input,
+                            &mut scheduled_tooltip,
+                            |widget, batch, hovered| {
+                                self.draw_mounted_widget_content(
+                                    lp,
+                                    widget,
+                                    batch,
                                     mouse,
                                     hovered,
                                     focused,
                                     partial_tick,
                                 );
-                                custom_narration = widget.narration(mouse);
                             },
                         );
-                        if outcome.is_none() {
-                            paint.discard(batch);
-                        } else {
-                            if let Some(narration) = custom_narration {
-                                let hovered = point_in_rect(mouse, bounds);
-                                widgets::narratable(|| {
-                                    custom_narratable(narration, bounds, hovered, focused)
-                                });
-                            }
-                            if let Some((tip, rect, positioner)) = custom_tip
-                                && (focused || scheduled_tooltip.as_ref().is_none_or(|t| !t.1))
-                                && let Some(Some(converted)) = convert_widget_tooltip(Some(tip))
-                            {
-                                scheduled_tooltip = Some((
-                                    widgets::PendingWidgetTooltip {
-                                        tooltip: converted,
-                                        rect,
-                                        positioner,
-                                    },
-                                    focused,
-                                ));
-                            }
-                        }
                     }
                 }
             }
@@ -3109,7 +3264,11 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Notify custom mounted widgets of pointer movement (`GuiEventListener.mouseMoved`).
-    pub fn mounted_widget_mouse_moved(&mut self, mouse: [f32; 2]) {
+    pub fn mounted_widget_mouse_moved(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mouse: [f32; 2],
+    ) {
         let len = self
             .client
             .screen_state
@@ -3153,7 +3312,13 @@ impl crate::game::ClientGame<'_> {
                         "screen_widget_mouse_moved",
                         || {
                             if widget.visible() && widget.active() {
-                                widget.mouse_moved(game, mouse);
+                                widget.mouse_moved(
+                                    &mut crate::game::client_side::ClientAt {
+                                        g: &mut *game,
+                                        lp: &mut *lp,
+                                    },
+                                    mouse,
+                                );
                             }
                         },
                     );
@@ -3167,16 +3332,18 @@ impl crate::game::ClientGame<'_> {
     /// (`ContainerEventHandler.mouseClicked`). A miss leaves focus alone.
     pub fn mounted_widget_mouse_clicked(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         mouse: [f32; 2],
         button: i32,
         modifiers: u32,
         double_click: bool,
     ) -> bool {
-        self.mounted_widget_click(None, mouse, button, modifiers, double_click)
+        self.mounted_widget_click(lp, None, mouse, button, modifiers, double_click)
     }
 
     pub(in crate::game) fn mounted_widget_click(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         id: Option<ScreenWidgetId>,
         mouse: [f32; 2],
         button: i32,
@@ -3277,9 +3444,9 @@ impl crate::game::ClientGame<'_> {
                         .get(idx)
                         .and_then(Option::as_ref)
                         .map(|e| e.id);
-                    self.play_audio_button_click();
+                    self.play_audio_button_click(lp);
                     let accepted =
-                        self.with_mounted_widget(idx, |game, entry| entry.press_button(game));
+                        self.with_mounted_widget(idx, |game, entry| entry.press_button(lp, game));
                     if accepted == Some(true)
                         && self.client.screen_state.0.widgets.generation() == generation
                         && entry_id.is_some_and(|eid| {
@@ -3335,7 +3502,10 @@ impl crate::game::ClientGame<'_> {
                                     "screen_widget_mouse_clicked",
                                     || {
                                         let handled = widget.mouse_clicked(
-                                            game,
+                                            &mut crate::game::client_side::ClientAt {
+                                                g: &mut *game,
+                                                lp: &mut *lp,
+                                            },
                                             mouse,
                                             button,
                                             modifiers,
@@ -3359,7 +3529,7 @@ impl crate::game::ClientGame<'_> {
                         })
                     {
                         if button == 0 {
-                            self.play_audio_button_click();
+                            self.play_audio_button_click(lp);
                         }
                         if take_focus {
                             self.set_mounted_widget_focus(Some(idx));
@@ -3384,6 +3554,7 @@ impl crate::game::ClientGame<'_> {
     /// Dispatch a mouse release to the mounted widget currently being dragged.
     pub fn mounted_widget_mouse_released(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         mouse: [f32; 2],
         button: i32,
         modifiers: u32,
@@ -3413,7 +3584,17 @@ impl crate::game::ClientGame<'_> {
                 &entry.owner,
                 &mut entry.disabled,
                 "screen_widget_mouse_released",
-                || widget.mouse_released(game, mouse, button, modifiers),
+                || {
+                    widget.mouse_released(
+                        &mut crate::game::client_side::ClientAt {
+                            g: &mut *game,
+                            lp: &mut *lp,
+                        },
+                        mouse,
+                        button,
+                        modifiers,
+                    )
+                },
             )
             .unwrap_or(false),
             MountedWidgetKind::Button { .. } => true,
@@ -3424,6 +3605,7 @@ impl crate::game::ClientGame<'_> {
     /// Dispatch pointer dragging to the mounted widget currently being dragged.
     pub(in crate::game::client_side) fn mounted_widget_mouse_dragged(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         mouse: [f32; 2],
         button: i32,
         delta: [f32; 2],
@@ -3454,7 +3636,18 @@ impl crate::game::ClientGame<'_> {
                 &entry.owner,
                 &mut entry.disabled,
                 "screen_widget_mouse_dragged",
-                || widget.mouse_dragged(game, mouse, button, delta, modifiers),
+                || {
+                    widget.mouse_dragged(
+                        &mut crate::game::client_side::ClientAt {
+                            g: &mut *game,
+                            lp: &mut *lp,
+                        },
+                        mouse,
+                        button,
+                        delta,
+                        modifiers,
+                    )
+                },
             )
             .unwrap_or(false),
             MountedWidgetKind::Button { .. } => true,
@@ -3465,6 +3658,7 @@ impl crate::game::ClientGame<'_> {
     /// Dispatch a mouse wheel scroll to visible mounted custom widgets under `mouse`.
     pub(in crate::game::client_side) fn mounted_widget_mouse_scrolled(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         mouse: [f32; 2],
         scroll: [f64; 2],
         modifiers: u32,
@@ -3516,7 +3710,15 @@ impl crate::game::ClientGame<'_> {
                                     && valid_widget_rect(rect)
                                     && point_in_rect(mouse, rect)
                                 {
-                                    widget.mouse_scrolled(game, mouse, scroll, modifiers)
+                                    widget.mouse_scrolled(
+                                        &mut crate::game::client_side::ClientAt {
+                                            g: &mut *game,
+                                            lp: &mut *lp,
+                                        },
+                                        mouse,
+                                        scroll,
+                                        modifiers,
+                                    )
                                 } else {
                                     false
                                 }
@@ -3544,6 +3746,7 @@ impl crate::game::ClientGame<'_> {
     /// `Screen.keyPressed`'s `shouldCloseOnEsc` always wins.
     pub fn mounted_widget_key_pressed(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         repeat: bool,
         modifiers: u32,
@@ -3562,8 +3765,8 @@ impl crate::game::ClientGame<'_> {
                 {
                     return false;
                 }
-                game.play_audio_button_click();
-                entry.press_button(game);
+                game.play_audio_button_click(lp);
+                entry.press_button(lp, game);
                 true
             }
             MountedWidgetKind::TextField {
@@ -3584,7 +3787,15 @@ impl crate::game::ClientGame<'_> {
                             &entry.owner,
                             &mut entry.disabled,
                             "text_field_submit",
-                            || callback(value, game),
+                            || {
+                                callback(
+                                    value,
+                                    &mut crate::game::client_side::ClientAt {
+                                        g: &mut *game,
+                                        lp: &mut *lp,
+                                    },
+                                )
+                            },
                         );
                         return true;
                     }
@@ -3613,7 +3824,15 @@ impl crate::game::ClientGame<'_> {
                                 &entry.owner,
                                 &mut entry.disabled,
                                 "text_field_change",
-                                || callback(value, game),
+                                || {
+                                    callback(
+                                        value,
+                                        &mut crate::game::client_side::ClientAt {
+                                            g: &mut *game,
+                                            lp: &mut *lp,
+                                        },
+                                    )
+                                },
                             );
                         }
                         return true;
@@ -3635,7 +3854,15 @@ impl crate::game::ClientGame<'_> {
                         &entry.owner,
                         &mut entry.disabled,
                         "text_field_change",
-                        || callback(value, game),
+                        || {
+                            callback(
+                                value,
+                                &mut crate::game::client_side::ClientAt {
+                                    g: &mut *game,
+                                    lp: &mut *lp,
+                                },
+                            )
+                        },
                     );
                 }
                 handled
@@ -3650,7 +3877,15 @@ impl crate::game::ClientGame<'_> {
                     "screen_widget_key_pressed",
                     || {
                         if widget.visible() && widget.active() {
-                            widget.key_pressed(game, name, repeat, modifiers)
+                            widget.key_pressed(
+                                &mut crate::game::client_side::ClientAt {
+                                    g: &mut *game,
+                                    lp: &mut *lp,
+                                },
+                                name,
+                                repeat,
+                                modifiers,
+                            )
                         } else {
                             false
                         }
@@ -3663,7 +3898,12 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Dispatch a key release to the focused mounted custom widget.
-    pub fn mounted_widget_key_released(&mut self, key: KeyCode, modifiers: u32) -> bool {
+    pub fn mounted_widget_key_released(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: KeyCode,
+        modifiers: u32,
+    ) -> bool {
         let Some(idx) = self.client.screen_state.0.widgets.focused_index() else {
             return false;
         };
@@ -3677,7 +3917,14 @@ impl crate::game::ClientGame<'_> {
                 "screen_widget_key_released",
                 || {
                     if widget.visible() && widget.active() {
-                        widget.key_released(game, name, modifiers)
+                        widget.key_released(
+                            &mut crate::game::client_side::ClientAt {
+                                g: &mut *game,
+                                lp: &mut *lp,
+                            },
+                            name,
+                            modifiers,
+                        )
                     } else {
                         false
                     }
@@ -3690,7 +3937,12 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Dispatch a typed or IME-committed character to the focused mounted widget.
-    pub fn mounted_widget_char_typed(&mut self, c: char, modifiers: u32) -> bool {
+    pub fn mounted_widget_char_typed(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        c: char,
+        modifiers: u32,
+    ) -> bool {
         let Some(idx) = self.client.screen_state.0.widgets.focused_index() else {
             return false;
         };
@@ -3717,7 +3969,15 @@ impl crate::game::ClientGame<'_> {
                         &entry.owner,
                         &mut entry.disabled,
                         "text_field_change",
-                        || callback(value, game),
+                        || {
+                            callback(
+                                value,
+                                &mut crate::game::client_side::ClientAt {
+                                    g: &mut *game,
+                                    lp: &mut *lp,
+                                },
+                            )
+                        },
                     );
                 }
                 true
@@ -3728,7 +3988,14 @@ impl crate::game::ClientGame<'_> {
                 "screen_widget_char_typed",
                 || {
                     if widget.visible() && widget.active() {
-                        widget.char_typed(game, c, modifiers)
+                        widget.char_typed(
+                            &mut crate::game::client_side::ClientAt {
+                                g: &mut *game,
+                                lp: &mut *lp,
+                            },
+                            c,
+                            modifiers,
+                        )
                     } else {
                         false
                     }
@@ -3773,7 +4040,11 @@ impl crate::game::ClientGame<'_> {
     /// Read and optionally apply a `TextEdit` rewrite from
     /// `screen_char_typed_pre` for a focused mounted built-in `TextField`.
     /// Custom `ScreenWidget`s own their own state and return `None`.
-    pub fn mounted_focused_text_edit(&mut self, edited: Option<&TextEdit>) -> Option<TextEdit> {
+    pub fn mounted_focused_text_edit(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        edited: Option<&TextEdit>,
+    ) -> Option<TextEdit> {
         let idx = self.client.screen_state.0.widgets.focused_index()?;
         self.with_mounted_widget(idx, |game, entry| match &mut entry.kind {
             MountedWidgetKind::TextField {
@@ -3799,7 +4070,15 @@ impl crate::game::ClientGame<'_> {
                             &entry.owner,
                             &mut entry.disabled,
                             "text_field_change",
-                            || callback(value, game),
+                            || {
+                                callback(
+                                    value,
+                                    &mut crate::game::client_side::ClientAt {
+                                        g: &mut *game,
+                                        lp: &mut *lp,
+                                    },
+                                )
+                            },
                         );
                     }
                 }
@@ -3910,28 +4189,29 @@ impl crate::game::ClientGame<'_> {
 }
 
 #[cfg(feature = "client")]
-impl ScreenWidgets for crate::game::ClientGame<'_> {
+impl ScreenWidgets for crate::game::client_side::ClientAt<'_, '_> {
     fn children(&self) -> &[ScreenChild] {
-        &self.client.screen_state.0.widgets.children_cache
+        &self.g.client.screen_state.0.widgets.children_cache
     }
 
     fn add_button(&mut self, button: Button) -> ScreenWidgetId {
-        self.stage_live_mounted(button_to_kind(button))
+        self.g.stage_live_mounted(button_to_kind(button))
     }
 
     fn add_text_field(&mut self, field: TextField) -> ScreenWidgetId {
-        self.stage_live_mounted(text_field_to_kind(field))
+        self.g.stage_live_mounted(text_field_to_kind(field))
     }
 
     fn add_widget(&mut self, widget: Box<dyn ScreenWidget>) -> ScreenWidgetId {
-        self.stage_live_mounted(MountedWidgetKind::Custom(widget))
+        self.g.stage_live_mounted(MountedWidgetKind::Custom(widget))
     }
 
     fn set_initial_focus(&mut self, id: ScreenWidgetId) -> bool {
-        let Some(idx) = self.client.screen_state.0.widgets.index_of(id) else {
+        let Some(idx) = self.g.client.screen_state.0.widgets.index_of(id) else {
             return false;
         };
         let can = self
+            .g
             .client
             .screen_state
             .0
@@ -3945,13 +4225,13 @@ impl ScreenWidgets for crate::game::ClientGame<'_> {
         if !can {
             return false;
         }
-        self.set_mounted_widget_focus(Some(idx));
+        self.g.set_mounted_widget_focus(Some(idx));
         true
     }
 
     fn remove(&mut self, id: ScreenWidgetId) -> bool {
         let (removed_mounted, was_focused) = {
-            let mut inner = self.client.screen_state.0.widgets.inner.borrow_mut();
+            let mut inner = self.g.client.screen_state.0.widgets.inner.borrow_mut();
             let Some(order_pos) = inner.order.iter().position(|&cid| cid == id) else {
                 return false;
             };
@@ -3992,17 +4272,17 @@ impl ScreenWidgets for crate::game::ClientGame<'_> {
             if was_focused {
                 entry.apply_focus(false);
                 sunrise_client::preedit::reset();
-                self.client.ime_area = None;
+                self.g.client.ime_area = None;
             }
             entry.dispose();
         }
-        self.sync_children_cache();
+        self.g.sync_children_cache();
         true
     }
 
     fn clear(&mut self) {
         let (entries, focused) = {
-            let mut inner = self.client.screen_state.0.widgets.inner.borrow_mut();
+            let mut inner = self.g.client.screen_state.0.widgets.inner.borrow_mut();
             let MountedWidgetsInner {
                 order,
                 engine_children,
@@ -4029,7 +4309,7 @@ impl ScreenWidgets for crate::game::ClientGame<'_> {
         };
         if focused.is_some() {
             sunrise_client::preedit::reset();
-            self.client.ime_area = None;
+            self.g.client.ime_area = None;
         }
         for (idx, mut entry) in entries
             .into_iter()
@@ -4041,59 +4321,64 @@ impl ScreenWidgets for crate::game::ClientGame<'_> {
             }
             entry.dispose();
         }
-        self.sync_children_cache();
+        self.g.sync_children_cache();
     }
 
     fn set_bounds(&mut self, id: ScreenWidgetId, rect: [f32; 4]) -> bool {
         if !valid_widget_rect(rect) || rect[2] < 0.0 || rect[3] < 0.0 {
             return false;
         }
-        self.apply_live_widget_op(id, WidgetOp::Bounds(rect))
+        self.g.apply_live_widget_op(id, WidgetOp::Bounds(rect))
     }
 
     fn set_message(&mut self, id: ScreenWidgetId, message: ApiText) -> bool {
         let Ok(engine_text): std::result::Result<Text, _> = message.try_into_engine(&()) else {
             return false;
         };
-        self.apply_live_widget_op(id, WidgetOp::Message(message, engine_text))
+        self.g
+            .apply_live_widget_op(id, WidgetOp::Message(message, engine_text))
     }
 
     fn set_active(&mut self, id: ScreenWidgetId, active: bool) -> bool {
-        self.apply_live_widget_op(id, WidgetOp::Active(active))
+        self.g.apply_live_widget_op(id, WidgetOp::Active(active))
     }
 
     fn set_visible(&mut self, id: ScreenWidgetId, visible: bool) -> bool {
-        self.apply_live_widget_op(id, WidgetOp::Visible(visible))
+        self.g.apply_live_widget_op(id, WidgetOp::Visible(visible))
     }
 
     fn set_alpha(&mut self, id: ScreenWidgetId, alpha: f32) -> bool {
         if !alpha.is_finite() {
             return false;
         }
-        self.apply_live_widget_op(id, WidgetOp::Alpha(alpha))
+        self.g.apply_live_widget_op(id, WidgetOp::Alpha(alpha))
     }
 
     fn set_label_text_color(&mut self, id: ScreenWidgetId, color: Option<u32>) -> bool {
-        self.apply_live_widget_op(id, WidgetOp::LabelTextColor(color))
+        self.g
+            .apply_live_widget_op(id, WidgetOp::LabelTextColor(color))
     }
 
     fn set_tooltip(&mut self, id: ScreenWidgetId, tooltip: Option<WidgetTooltip>) -> bool {
         let Some(engine_tip) = convert_widget_tooltip(tooltip.clone()) else {
             return false;
         };
-        self.apply_live_widget_op(id, WidgetOp::Tooltip(tooltip, engine_tip))
+        self.g
+            .apply_live_widget_op(id, WidgetOp::Tooltip(tooltip, engine_tip))
     }
 
     fn set_tooltip_delay(&mut self, id: ScreenWidgetId, delay: Duration) -> bool {
-        self.apply_live_widget_op(id, WidgetOp::TooltipDelay(delay))
+        self.g
+            .apply_live_widget_op(id, WidgetOp::TooltipDelay(delay))
     }
 
     fn set_tab_order_group(&mut self, id: ScreenWidgetId, group: i32) -> bool {
-        self.apply_live_widget_op(id, WidgetOp::TabOrderGroup(group))
+        self.g
+            .apply_live_widget_op(id, WidgetOp::TabOrderGroup(group))
     }
 
     fn set_sprites(&mut self, id: ScreenWidgetId, sprites: Option<ButtonSprites>) -> bool {
-        self.apply_live_widget_op(id, WidgetOp::Sprites(sprites))
+        self.g.apply_live_widget_op(id, WidgetOp::Sprites(sprites))
     }
 
     fn set_override_render_highlighted_sprite(
@@ -4101,17 +4386,18 @@ impl ScreenWidgets for crate::game::ClientGame<'_> {
         id: ScreenWidgetId,
         highlighted: Option<bool>,
     ) -> bool {
-        self.apply_live_widget_op(id, WidgetOp::OverrideHighlighted(highlighted))
+        self.g
+            .apply_live_widget_op(id, WidgetOp::OverrideHighlighted(highlighted))
     }
 
     fn press(&mut self, id: ScreenWidgetId) -> bool {
-        let generation = self.client.screen_state.0.widgets.generation();
+        let generation = self.g.client.screen_state.0.widgets.generation();
         enum TargetKind {
             MountedButton(usize),
             Engine(widgets::EngineWidgetKey, Option<u64>, [f32; 4]),
         }
         let target = {
-            let inner = self.client.screen_state.0.widgets.inner.borrow();
+            let inner = self.g.client.screen_state.0.widgets.inner.borrow();
             if !inner.order.contains(&id) {
                 return false;
             }
@@ -4143,11 +4429,11 @@ impl ScreenWidgets for crate::game::ClientGame<'_> {
                 if removed || !visible || !active {
                     return false;
                 }
-                let direct_override_screen = self.title_input_active()
-                    || (self.observed_overlay_now().is_none()
-                        && ((self.client.screen == super::Screen::Paused
-                            && self.client.pause_menu)
-                            || self.client.screen == super::Screen::Options));
+                let direct_override_screen = self.g.title_input_active()
+                    || (self.g.observed_overlay_now().is_none()
+                        && ((self.g.client.screen == super::Screen::Paused
+                            && self.g.client.pause_menu)
+                            || self.g.client.screen == super::Screen::Options));
                 let target_rect = if direct_override_screen {
                     ov.and_then(|o| o.rect).unwrap_or(slot.default_rect)
                 } else {
@@ -4170,11 +4456,12 @@ impl ScreenWidgets for crate::game::ClientGame<'_> {
         match target {
             None => false,
             Some(TargetKind::MountedButton(idx)) => {
-                self.play_audio_button_click();
-                let accepted =
-                    self.with_mounted_widget(idx, |game, entry| entry.press_button(game));
-                if self.client.screen_state.0.widgets.generation() == generation {
-                    self.sync_children_cache();
+                self.g.play_audio_button_click(&mut *self.lp);
+                let accepted = self.g.with_mounted_widget(idx, |game, entry| {
+                    entry.press_button(&mut *self.lp, game)
+                });
+                if self.g.client.screen_state.0.widgets.generation() == generation {
+                    self.g.sync_children_cache();
                 }
                 accepted == Some(true)
             }
@@ -4184,37 +4471,58 @@ impl ScreenWidgets for crate::game::ClientGame<'_> {
                 }
                 let center = (ox + ow * 0.5, oy + oh * 0.5);
                 let handled = widgets::with_programmatic_widget_press(|| {
-                    if let Some(tag) = native_action {
-                        self.dispatch_selected_child_press(tag, MouseButton::Left, center, rect)
+                    if let Some(tag) = self.g.child_action(native_action) {
+                        self.g
+                            .dispatch_selected_child_press(
+                                &mut *self.lp,
+                                tag,
+                                MouseButton::Left,
+                                center,
+                                rect,
+                            )
                             .unwrap_or(false)
                     } else {
-                        let prev_cursor = self.client.cursor;
-                        self.client.cursor = center;
+                        let prev_cursor = self.g.client.cursor;
+                        self.g.client.cursor = center;
                         let handled = widgets::with_selected_engine_widget(&key, || {
-                            self.with_redirecting_engine_click(|game| {
+                            self.g.with_redirecting_engine_click(|game| {
                                 game.with_screen_input_overrides(|game| {
-                                    game.route_screen_button(MouseButton::Left, 0, true, false)
+                                    game.route_screen_button(
+                                        &mut *self.lp,
+                                        MouseButton::Left,
+                                        0,
+                                        true,
+                                        false,
+                                    )
                                 })
                             })
                         })
                         .unwrap_or(false);
-                        self.client.cursor = prev_cursor;
+                        self.g.client.cursor = prev_cursor;
                         handled
                     }
                 });
-                self.settle_title_mode();
-                if self.client.screen_state.0.widgets.generation() == generation {
+                self.g.settle_title_mode(&mut *self.lp);
+                if self.g.client.screen_state.0.widgets.generation() == generation {
                     if handled {
-                        let discovered =
-                            self.client.screen_state.0.widgets.inner.borrow().discovered;
+                        let discovered = self
+                            .g
+                            .client
+                            .screen_state
+                            .0
+                            .widgets
+                            .inner
+                            .borrow()
+                            .discovered;
                         if discovered && !widgets::in_override_pass() {
-                            let collected = self.discover_screen_widgets();
-                            self.reconcile_engine_children(collected);
-                            let mut inner = self.client.screen_state.0.widgets.inner.borrow_mut();
+                            let collected = self.g.discover_screen_widgets(&mut *self.lp);
+                            self.g.reconcile_engine_children(collected);
+                            let mut inner = self.g.client.screen_state.0.widgets.inner.borrow_mut();
                             inner.engine_hits =
                                 build_engine_hits(&inner.engine_children, &inner.engine_overrides);
                         } else if discovered {
-                            self.client
+                            self.g
+                                .client
                                 .screen_state
                                 .0
                                 .widgets
@@ -4223,7 +4531,7 @@ impl ScreenWidgets for crate::game::ClientGame<'_> {
                                 .needs_engine_resync = true;
                         }
                     }
-                    self.sync_children_cache();
+                    self.g.sync_children_cache();
                 }
                 handled
             }
@@ -4234,13 +4542,23 @@ impl ScreenWidgets for crate::game::ClientGame<'_> {
 impl crate::game::ClientGame<'_> {
     /// Activate a focused menu target by widget identity (`ScreenWidgets::press`), covering
     /// both mounted mod widgets and discovered engine widgets without synthesizing a cursor click.
-    pub(in crate::game) fn press_focused_target(&mut self, target: widgets::Target) -> bool {
+    pub(in crate::game) fn press_focused_target(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        target: widgets::Target,
+    ) -> bool {
         if let widgets::Kind::Mounted { id, .. } = target.kind {
-            return mod_api::ScreenWidgets::press(self, mod_api::ScreenWidgetId::from_raw(id));
+            return mod_api::ScreenWidgets::press(
+                &mut crate::game::client_side::ClientAt {
+                    g: &mut *self,
+                    lp: &mut *lp,
+                },
+                mod_api::ScreenWidgetId::from_raw(id),
+            );
         }
         let discovered = self.client.screen_state.0.widgets.inner.borrow().discovered;
         if !discovered && !widgets::in_override_pass() {
-            let collected = self.discover_screen_widgets();
+            let collected = self.discover_screen_widgets(lp);
             self.reconcile_engine_children(collected);
             let mut inner = self.client.screen_state.0.widgets.inner.borrow_mut();
             inner.engine_hits = build_engine_hits(&inner.engine_children, &inner.engine_overrides);
@@ -4273,7 +4591,137 @@ impl crate::game::ClientGame<'_> {
                 })
                 .map(|slot| slot.id)
         };
-        widget_id.is_some_and(|id| mod_api::ScreenWidgets::press(self, id))
+        widget_id.is_some_and(|id| {
+            mod_api::ScreenWidgets::press(
+                &mut crate::game::client_side::ClientAt {
+                    g: &mut *self,
+                    lp: &mut *lp,
+                },
+                id,
+            )
+        })
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod custom_widget_frame_tests {
+    use super::{HudBatch, ScreenWidget, draw_mounted_custom_widget, widget_callback_owner};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PanickingBounds {
+        bounds_calls: AtomicUsize,
+    }
+
+    impl PanickingBounds {
+        fn new() -> Self {
+            Self {
+                bounds_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn bounds_calls(&self) -> usize {
+            self.bounds_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ScreenWidget for PanickingBounds {
+        fn bounds(&self) -> [f32; 4] {
+            self.bounds_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("custom widget bounds escaped its owner call");
+        }
+    }
+
+    #[test]
+    fn panicking_bounds_is_contained_and_disables_the_widget() {
+        let owner = widget_callback_owner();
+        let mut widget = PanickingBounds::new();
+        let mut disabled = false;
+        let mut scheduled_tooltip = None;
+        let mut batch = HudBatch::scratch([320, 240]);
+
+        draw_mounted_custom_widget(
+            &owner,
+            &mut disabled,
+            1,
+            &mut widget,
+            &mut batch,
+            [0.0, 0.0],
+            false,
+            false,
+            &mut scheduled_tooltip,
+            |_, _, _| {},
+        );
+
+        assert_eq!(
+            widget.bounds_calls(),
+            1,
+            "bounds ran once, inside the owner"
+        );
+        assert!(disabled, "the panicking widget must be disabled");
+        assert!(owner.is_poisoned());
+        assert!(scheduled_tooltip.is_none());
+        assert!(batch.vertices.is_empty(), "refused paint must be discarded");
+        assert!(batch.pictures.is_empty());
+
+        // A disabled widget is not called again, so its panicking bounds stays unread.
+        draw_mounted_custom_widget(
+            &owner,
+            &mut disabled,
+            1,
+            &mut widget,
+            &mut batch,
+            [0.0, 0.0],
+            false,
+            false,
+            &mut scheduled_tooltip,
+            |_, _, _| {},
+        );
+        assert_eq!(widget.bounds_calls(), 1);
+    }
+
+    #[test]
+    fn healthy_widget_checks_input_queries_before_tooltip() {
+        struct OrderProbe(std::cell::RefCell<Vec<&'static str>>);
+        impl ScreenWidget for OrderProbe {
+            fn bounds(&self) -> [f32; 4] {
+                self.0.borrow_mut().push("bounds");
+                [0.0, 0.0, 20.0, 20.0]
+            }
+            fn active(&self) -> bool {
+                self.0.borrow_mut().push("active");
+                true
+            }
+            fn captures_input(&self) -> bool {
+                self.0.borrow_mut().push("captures_input");
+                true
+            }
+            fn tooltip(&self) -> Option<mod_api::WidgetTooltip> {
+                self.0.borrow_mut().push("tooltip");
+                None
+            }
+        }
+        let owner = widget_callback_owner();
+        let mut widget = OrderProbe(std::cell::RefCell::new(Vec::new()));
+        let mut disabled = false;
+        let mut scheduled_tooltip = None;
+        let mut batch = HudBatch::scratch([320, 240]);
+        draw_mounted_custom_widget(
+            &owner,
+            &mut disabled,
+            1,
+            &mut widget,
+            &mut batch,
+            [5.0, 5.0],
+            false,
+            false,
+            &mut scheduled_tooltip,
+            |_, _, _| {},
+        );
+        assert!(!disabled);
+        assert_eq!(
+            *widget.0.borrow(),
+            ["bounds", "active", "captures_input", "tooltip"]
+        );
     }
 }
 
@@ -4302,6 +4750,31 @@ mod inventory_native_action_tests {
             InventoryNativeAction::RecipeBook(RecipeBookAction::OverlayRecipe(usize::MAX)).encode(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod widget_frame_rollback_tests {
+    use super::rollback_widget_frame;
+    use sunrise_client::widgets::{self, Kind};
+
+    #[test]
+    fn rollback_drops_the_targets_a_failed_owner_call_staged() {
+        let kept = widgets::frame_mark();
+        widgets::target_as(
+            [1.0, 1.0, 4.0, 4.0],
+            Kind::Mounted {
+                id: 1,
+                field: false,
+            },
+        );
+        let after_kept = widgets::frame_mark();
+        widgets::target_as([9.0, 9.0, 4.0, 4.0], Kind::Mounted { id: 2, field: true });
+        widgets::target_as([20.0, 9.0, 4.0, 4.0], Kind::Button);
+        assert_eq!(widgets::targets_mark(), kept.1 + 3);
+        rollback_widget_frame(after_kept);
+        assert_eq!(widgets::frame_mark(), after_kept);
+        assert_eq!(widgets::targets_mark(), kept.1 + 1);
     }
 }
 

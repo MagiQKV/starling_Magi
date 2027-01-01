@@ -80,7 +80,7 @@ pub fn live_holders(
 #[derive(Default)]
 pub struct Names {
     map: HashMap<String, String>,
-    item_names: HashMap<String, serde_json::Value>,
+    item_names: crate::fast_hash::FxHashMap<String, serde_json::Value>, // LOOKUP
     /// The block registry, which says whether an item is a block's (`Item.Properties.useBlockDescriptionPrefix`).
     blocks: Option<&'static sunrise_world::registry::BlockRegistry>,
 }
@@ -89,7 +89,7 @@ impl Names {
         Self {
             // Share Language::english pack-order and lenient reader rules instead of duplicating them.
             map: sunrise_game_data::lang::Language::english(&[root]),
-            item_names: HashMap::new(),
+            item_names: crate::fast_hash::FxHashMap::default(),
             blocks: None,
         }
     }
@@ -98,15 +98,16 @@ impl Names {
     /// guessed from the language.
     pub fn with_item_names(
         mut self,
+        // LOOKUP
         prototypes: &std::collections::BTreeMap<
             String,
-            std::collections::BTreeMap<String, serde_json::Value>,
+            std::collections::BTreeMap<String, serde_json::Value>, // LOOKUP
         >,
         blocks: &'static sunrise_world::registry::BlockRegistry,
     ) -> Self {
         self.blocks = Some(blocks);
         self.item_names = prototypes
-            .iter()
+            .iter() // ORDER-FREE: sorted keys, collected into a lookup map
             .filter_map(|(id, components)| {
                 Some((id.clone(), components.get("minecraft:item_name")?.clone()))
             })

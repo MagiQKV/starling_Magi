@@ -1,6 +1,7 @@
 //! Codec-boundary validation before publishing persistent loot and predicates.
 use super::*;
 use crate::item_defaults::validate_component_map;
+use std::cell::OnceCell;
 
 fn keyed<'a>(value: &'a Value, name: &str) -> &'a Value {
     value
@@ -147,16 +148,52 @@ pub fn validate_typed_loot_condition(value: &Value) -> Result<(), String> {
     validate_condition(value, true)
 }
 
+pub(super) fn mod_function_owns_condition(
+    raw_type: Option<&str>,
+    registry: &std::cell::OnceCell<Option<std::sync::Arc<dyn super::bind::LootRegistry>>>,
+    load: &dyn Fn() -> Option<std::sync::Arc<dyn super::bind::LootRegistry>>,
+) -> bool {
+    let Some(raw) = raw_type else {
+        return false;
+    };
+    let Ok(id) = sunrise_core::identifier::Identifier::parse(raw) else {
+        return false;
+    };
+    if super::types::is_vanilla_function(id.as_str()) {
+        return false;
+    }
+    registry
+        .get_or_init(load)
+        .as_deref()
+        .is_some_and(|r| r.contains(id.as_str(), true) && !r.conditional(id.as_str()))
+}
+
 /// Item-modifier dispatch; custom function data and `set_custom_data.tag` do
 /// not contain component maps just because they have a key named components.
 pub fn validate_item_modifier(value: &Value) -> Result<(), String> {
+    validate_item_modifier_with(
+        value,
+        &OnceCell::new(),
+        &crate::native_load_hooks::loot_registry,
+    )
+}
+pub(super) fn validate_item_modifier_with(
+    value: &Value,
+    registry: &OnceCell<Option<Arc<dyn super::bind::LootRegistry>>>,
+    load: &dyn Fn() -> Option<Arc<dyn super::bind::LootRegistry>>,
+) -> Result<(), String> {
     if let Some(values) = value.as_array() {
         for value in values {
-            validate_item_modifier(value)?;
+            validate_item_modifier_with(value, registry, load)?;
         }
         return Ok(());
     }
-    validate_typed_loot_condition(&value["condition"])?;
+    let condition = &value["condition"];
+    if !condition.is_null()
+        && !mod_function_owns_condition(value.get("type").and_then(Value::as_str), registry, load)
+    {
+        validate_typed_loot_condition(condition)?;
+    }
     super::number_validation::modifier(value)?;
     match kind(value) {
         "set_components" => validate_component_map(&value["components"]),
@@ -169,47 +206,68 @@ pub fn validate_item_modifier(value: &Value) -> Result<(), String> {
             "attribute_modifiers",
             &value["modifiers"],
         ),
-        "sequence" => validate_item_modifier(&value["functions"]),
-        "modify_contents" => validate_item_modifier(&value["modifier"]),
+        "sequence" => validate_item_modifier_with(&value["functions"], registry, load),
+        "modify_contents" => validate_item_modifier_with(&value["modifier"], registry, load),
         "filtered" => {
             validate_item_predicate(&value["item_filter"])?;
-            validate_item_modifier(&value["on_pass"])?;
-            validate_item_modifier(&value["on_fail"])
+            validate_item_modifier_with(&value["on_pass"], registry, load)?;
+            validate_item_modifier_with(&value["on_fail"], registry, load)
         }
         "set_contents" => {
             for entry in value["entries"].as_array().into_iter().flatten() {
-                validate_entry(entry)?;
+                validate_entry_with(entry, registry, load)?;
             }
             Ok(())
         }
         _ => Ok(()),
     }
 }
-fn validate_modifiers_and_conditions(value: &Value) -> Result<(), String> {
-    validate_item_modifier(&value["modifier"])?;
+fn validate_modifiers_and_conditions_with(
+    value: &Value,
+    registry: &OnceCell<Option<Arc<dyn super::bind::LootRegistry>>>,
+    load: &dyn Fn() -> Option<Arc<dyn super::bind::LootRegistry>>,
+) -> Result<(), String> {
+    validate_item_modifier_with(&value["modifier"], registry, load)?;
     validate_typed_loot_condition(&value["condition"])
 }
-fn validate_entry(value: &Value) -> Result<(), String> {
-    validate_modifiers_and_conditions(value)?;
+fn validate_entry_with(
+    value: &Value,
+    registry: &OnceCell<Option<Arc<dyn super::bind::LootRegistry>>>,
+    load: &dyn Fn() -> Option<Arc<dyn super::bind::LootRegistry>>,
+) -> Result<(), String> {
+    validate_modifiers_and_conditions_with(value, registry, load)?;
     match kind(value) {
         "alternatives" | "group" | "sequence" => {
             for child in value["children"].as_array().into_iter().flatten() {
-                validate_entry(child)?;
+                validate_entry_with(child, registry, load)?;
             }
         }
-        "loot_table" if value["value"].is_object() => validate_loot_table(&value["value"])?,
+        "loot_table" if value["value"].is_object() => {
+            validate_loot_table_with(&value["value"], registry, load)?
+        }
         _ => {}
     }
     Ok(())
 }
 pub fn validate_loot_table(value: &Value) -> Result<(), String> {
-    validate_item_modifier(&value["modifier"])?;
+    validate_loot_table_with(
+        value,
+        &OnceCell::new(),
+        &crate::native_load_hooks::loot_registry,
+    )
+}
+pub(super) fn validate_loot_table_with(
+    value: &Value,
+    registry: &OnceCell<Option<Arc<dyn super::bind::LootRegistry>>>,
+    load: &dyn Fn() -> Option<Arc<dyn super::bind::LootRegistry>>,
+) -> Result<(), String> {
+    validate_item_modifier_with(&value["modifier"], registry, load)?;
     for pool in value["pools"].as_array().into_iter().flatten() {
         super::number_validation::number(&pool["rolls"])?;
         super::number_validation::number(&pool["bonus_rolls"])?;
-        validate_modifiers_and_conditions(pool)?;
+        validate_modifiers_and_conditions_with(pool, registry, load)?;
         for entry in pool["entries"].as_array().into_iter().flatten() {
-            validate_entry(entry)?;
+            validate_entry_with(entry, registry, load)?;
         }
     }
     Ok(())
@@ -356,5 +414,93 @@ mod tests {
             let inner = json!({"type":"minecraft:inverted","term":old.clone()});
             assert!(super::validate_typed_loot_condition(&wrap(inner)).is_err());
         }
+    }
+
+    struct FakeRegistry;
+
+    impl super::super::bind::LootRegistry for FakeRegistry {
+        fn contains(&self, kind: &str, function: bool) -> bool {
+            function && matches!(kind, "proof:direct" | "proof:cond")
+        }
+        fn conditional(&self, kind: &str) -> bool {
+            kind == "proof:cond"
+        }
+        fn decode_function(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<
+            super::super::bind::DecodedRule<dyn super::super::access::LootRegisteredFunction>,
+            String,
+        > {
+            Err("unused".into())
+        }
+        fn decode_condition(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<
+            super::super::bind::DecodedRule<dyn super::super::access::LootRegisteredCondition>,
+            String,
+        > {
+            Err("unused".into())
+        }
+    }
+
+    #[test]
+    fn non_conditional_mod_function_owns_its_condition_field() {
+        use std::cell::{Cell, OnceCell};
+        use std::sync::Arc;
+        let calls = Cell::new(0usize);
+        let load = || {
+            calls.set(calls.get() + 1);
+            Some(Arc::new(FakeRegistry) as Arc<dyn super::super::bind::LootRegistry>)
+        };
+        let registry = OnceCell::new();
+        let direct = json!({"type": "proof:direct", "condition": {"count": 7}});
+        let nested = json!({"type": "minecraft:sequence", "functions": [direct.clone()]});
+        let table = |modifier: serde_json::Value| {
+            json!({
+                "pools": [{
+                    "rolls": 1,
+                    "entries": [{"type": "minecraft:item", "name": "minecraft:stone", "modifier": modifier}]
+                }]
+            })
+        };
+        assert_eq!(
+            super::validate_item_modifier_with(&direct, &registry, &load),
+            Ok(())
+        );
+        assert_eq!(
+            super::validate_item_modifier_with(&nested, &registry, &load),
+            Ok(())
+        );
+        assert_eq!(
+            super::validate_loot_table_with(&table(nested), &registry, &load),
+            Ok(())
+        );
+        assert_eq!(calls.get(), 1);
+        let cond_bad = json!({"type": "proof:cond", "condition": {"count": 7}});
+        let cond_ok = json!({
+            "type": "proof:cond",
+            "condition": {"type": "minecraft:random_chance", "chance": 0.5}
+        });
+        assert!(super::validate_item_modifier_with(&cond_bad, &registry, &load).is_err());
+        assert_eq!(
+            super::validate_item_modifier_with(&cond_ok, &registry, &load),
+            Ok(())
+        );
+        let vanilla_calls = Cell::new(0usize);
+        let vanilla_load = || {
+            vanilla_calls.set(vanilla_calls.get() + 1);
+            Some(Arc::new(FakeRegistry) as Arc<dyn super::super::bind::LootRegistry>)
+        };
+        let vanilla = json!({"type": "minecraft:set_count", "count": 1, "condition": {"count": 7}});
+        assert!(
+            super::validate_item_modifier_with(&vanilla, &OnceCell::new(), &vanilla_load).is_err()
+        );
+        assert_eq!(vanilla_calls.get(), 0);
+        let unknown = json!({"type": "other:unknown", "condition": {"count": 7}});
+        assert!(super::validate_item_modifier_with(&unknown, &registry, &load).is_err());
     }
 }

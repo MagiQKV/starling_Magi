@@ -12,12 +12,17 @@
 pub use mod_api::game::{MobRender, PlayerRender};
 
 use super::native_block_entity_draw::BlockEntityDraw;
+use crate::game::client_side::replicas::OwnedPose;
 use glam::{DVec3, Mat4};
 use mod_api::{EntityRenderState, FrameModel, HookId};
 use std::cell::RefCell;
 use sunrise_client::{block_entity_render::diffuse_lights, mesher::Vertex, mobs::render};
 use sunrise_level::fast_hash::FxHashSet;
-use sunrise_sim::mobs::{Mob, Species, anim, villager};
+use sunrise_sim::mobs::{Mob, MobRides as _, MobSyncedRef, OldLiving, Species, anim, villager};
+use sunrise_sim::store::{
+    base::{BaseFlags, EntityBase},
+    key::EntityKey,
+};
 
 /// What the frame's entity pass decided about the mods' render hooks: whether any mod listens to
 /// the pair (asked once a frame), and the entities a pre hook canceled.
@@ -28,7 +33,7 @@ struct EntityFrame {
     player_pre: bool,
     living_post: bool,
     player_post: bool,
-    canceled: FxHashSet<u32>,
+    canceled: FxHashSet<u32>, // LOOKUP
 }
 
 thread_local! {
@@ -54,9 +59,7 @@ pub(in crate::game) fn begin_entity_frame() {
     });
 }
 
-/// The entity id a mod is told for a drawn mob. This window's own player is
-/// drawn from a model made for the frame (`Mob::new(0, ..)`), so it is told
-/// `own_id` instead of the model's 0; every other entity carries its own id.
+/// The entity id a mod is told for a drawn mob: this window's own player gets `own_id`, others their wire id.
 fn render_id(mob_id: u32, local: bool, own_id: i32) -> u32 {
     match local {
         true => u32::try_from(own_id).unwrap_or(mob_id),
@@ -64,18 +67,27 @@ fn render_id(mob_id: u32, local: bool, own_id: i32) -> u32 {
     }
 }
 
-/// The render state of `m` at `partial` (`LivingEntityRenderer.extractRenderState`),
-/// told as entity `id`.
-pub(in crate::game) fn mob_render<'a>(m: &'a Mob, id: u32, partial: f32) -> MobRender<'a> {
-    let body = anim::body_rot(m, partial);
+/// `LivingEntityRenderer.extractRenderState` of `m` at `partial`, told as entity `id`, riding `vehicle`, with a passenger when `ridden`.
+pub(in crate::game) fn mob_render<'a>(
+    m: &'a Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
+    custom_name: Option<&'a str>,
+    id: u32,
+    vehicle: Option<u32>,
+    ridden: bool,
+    partial: f32,
+) -> MobRender<'a> {
+    let body = anim::body_rot(m, vehicle, partial, old);
     // The walk cycle, head turn and age as the vanilla models read them:
     // no walking while riding or dead, a baby's legs three times as far
     // (`WalkAnimationState.position(partial)`, `positionScale`).
-    let pose = anim::state(m, partial);
+    let pose = anim::state(m, base, synced, vehicle, ridden, partial, old);
     MobRender {
         id,
         kind: &m.kind.id,
-        custom_name: m.custom_name.as_deref(),
+        custom_name,
         baby: m.is_baby(),
         partial,
         age: pose.age,
@@ -86,7 +98,7 @@ pub(in crate::game) fn mob_render<'a>(m: &'a Mob, id: u32, partial: f32) -> MobR
         walk_speed: pose.speed,
         hurt_time: m.hurt_time,
         death_time: m.death_time,
-        on_ground: m.ground.on_ground,
+        on_ground: base.flags.contains(BaseFlags::ON_GROUND),
     }
 }
 
@@ -108,35 +120,44 @@ pub(in crate::game) fn extract_worn_equipment(
         .then(|| Box::new(projected))
 }
 
-/// The frame of `m` at `partial` an entity renderer or layer reads, told as entity `id`:
-/// `LivingEntityRenderer.extractRenderState`'s `LivingEntityRenderState` and
-/// `HumanoidMobRenderer.extractHumanoidRenderState`'s worn equipment stacks.
-pub fn entity_render_state(m: &Mob, id: u32, partial: f32, camera: DVec3) -> EntityRenderState {
-    let body_rot = anim::body_rot(m, partial);
-    let pose = anim::state(m, partial);
+/// `m`'s render frame at `partial`, told as entity `id`, riding `vehicle`, `ridden` if it carries a passenger.
+pub fn entity_render_state(
+    m: &Mob,
+    base: &EntityBase,
+    old: OldLiving,
+    synced: MobSyncedRef<'_>,
+    id: u32,
+    vehicle: Option<u32>,
+    ridden: bool,
+    pose: &OwnedPose,
+    partial: f32,
+    camera: DVec3,
+) -> EntityRenderState {
+    let body_rot = anim::body_rot(m, vehicle, partial, old);
+    let anim_pose = anim::state(m, base, synced, vehicle, ridden, partial, old);
     // `isEntityUpsideDown` turns the head's angles over with the body.
-    let upside_down = anim::upside_down(m);
+    let upside_down = anim::upside_down(synced);
     let flip = if upside_down { -1.0 } else { 1.0 };
     let baby = m.is_baby();
-    let feet = m.previous.lerp(m.core.position, f64::from(partial));
+    let feet = pose.old_pos.lerp(pose.pos, f64::from(partial));
     let position = [feet.x, feet.y, feet.z];
     let distance_to_camera_sq = (DVec3::from_array(position) - camera).length_squared();
     let living = mod_api::__private::built::LivingRenderState {
         body_rot,
-        y_rot: pose.y_rot * flip,
-        x_rot: pose.x_rot * flip,
+        y_rot: anim_pose.y_rot * flip,
+        x_rot: anim_pose.x_rot * flip,
         death_time: if m.death_time > 0 {
             m.death_time as f32 + partial
         } else {
             0.0
         },
-        walk_animation_pos: pose.pos,
-        walk_animation_speed: pose.speed,
+        walk_animation_pos: anim_pose.pos,
+        walk_animation_speed: anim_pose.speed,
         scale: m.model_scale(),
         age_scale: if baby { 0.5 } else { 1.0 },
         is_upside_down: upside_down,
         is_baby: baby,
-        is_in_water: m.fluids.in_water,
+        is_in_water: base.flags.contains(BaseFlags::IN_WATER),
         has_red_overlay: render::red_overlay(m),
         pose: m.pose(),
         // A sleeping villager, or a player or mannequin lying in a bed, as the model lays it.
@@ -167,9 +188,9 @@ pub fn entity_render_state(m: &Mob, id: u32, partial: f32, camera: DVec3) -> Ent
     mod_api::__private::built::EntityRenderState {
         id,
         partial,
-        age: pose.age,
-        yaw: m.previous_yaw + sunrise_sim::mobs::living::wrap(m.yaw - m.previous_yaw) * partial,
-        pitch: pose.x_rot,
+        age: anim_pose.age,
+        yaw: pose.old_yaw + sunrise_sim::mobs::living::wrap(pose.yaw - pose.old_yaw) * partial,
+        pitch: anim_pose.x_rot,
         position,
         size: [m.width(), m.height()],
         eye_height: m.eye_height() as f32,
@@ -189,7 +210,7 @@ pub fn entity_render_state(m: &Mob, id: u32, partial: f32, camera: DVec3) -> Ent
 /// camera), turned with the body so +z is the way it faces, +x its left and +y
 /// up, in blocks.
 pub(in crate::game) fn mob_pose(at: DVec3, body_yaw: f32) -> Mat4 {
-    Mat4::from_translation(at.as_vec3()) * Mat4::from_rotation_y((-body_yaw).to_radians())
+    Mat4::from_translation(at.as_vec3()) * Mat4::from_rotation_y((-body_yaw).to_radians()) // java-math: mod model pose, not vanilla
 }
 
 impl crate::game::ClientGame<'_> {
@@ -202,6 +223,28 @@ impl crate::game::ClientGame<'_> {
     pub(in crate::game::client_side) fn mob_render_post_listened(&self, player: bool) -> bool {
         FRAME.with_borrow(|frame| frame.living_post || (player && frame.player_post))
     }
+    /// The render pose of replica `key`: its base and live pose, `None` when it has no replica.
+    pub(in crate::game) fn replica_owned_pose(
+        &self,
+        key: EntityKey,
+        mob: &Mob,
+    ) -> Option<OwnedPose> {
+        let base = self.client.replica_store.base(key)?;
+        let old = self.client.replicas.old_living(key)?;
+        let live = self.client.replicas.live_pose(key)?;
+        Some(OwnedPose {
+            pos: base.position(),
+            old_pos: old.pos,
+            yaw: base.yaw,
+            old_yaw: old.yaw,
+            pitch: base.pitch,
+            old_pitch: old.pitch,
+            head_yaw: live.head_yaw,
+            old_head_yaw: old.head_yaw,
+            eye_height: mob.eye_height() as f32,
+            kind: base.kind,
+        })
+    }
     /// Whether a mod's pre hook canceled the drawing of entity `id` this frame: the later passes
     /// that are part of its drawing (its name tag and leash) leave it out too; its flames and
     /// shadow don't ask.
@@ -209,8 +252,8 @@ impl crate::game::ClientGame<'_> {
         FRAME.with_borrow(|frame| !frame.canceled.is_empty() && frame.canceled.contains(&id))
     }
     /// Whether this window's own player was canceled this frame.
-    pub(in crate::game) fn own_render_canceled(&self) -> bool {
-        u32::try_from(self.own_entity_id()).is_ok_and(|id| self.render_canceled(id))
+    pub(in crate::game) fn own_render_canceled(&self, lp: &crate::game::ClientTurn) -> bool {
+        u32::try_from(self.own_entity_id(lp)).is_ok_and(|id| self.render_canceled(id))
     }
     /// The mods' pre hooks for `mob`, before any of its model is drawn, lit by `light` (packed as
     /// the entity pass packs it): `render_player_pre` for a player (`who`: its name, and whether
@@ -222,7 +265,13 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game::client_side) fn mod_render_pre<'m>(
         &'m self,
+        lp: &crate::game::ClientTurn,
         mob: &'m Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
+        wire: u32,
+        pose: &OwnedPose,
         who: Option<PlayerRender<'_>>,
         listened: bool,
         partial: f32,
@@ -240,30 +289,82 @@ impl crate::game::ClientGame<'_> {
         if !living_pre && player_pre.is_none() {
             return true;
         }
-        let Some(model) =
-            frame_draw.prepare_with_source(mob, self, self.client_res().client_mob_models())
-        else {
+        let Some(model) = frame_draw.prepare_with_source(
+            mob,
+            synced,
+            &crate::game::client_side::ClientAtRef { g: self, lp },
+            self.client_res().client_mob_models(),
+        ) else {
             return true;
         };
         let local = who.as_ref().is_some_and(|who| who.local);
         let pre_start = out.len();
         let mut canceled = false;
         if let Some(who) = player_pre {
-            self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
-                self.native_render_player_pre(render, who, draw, &mut *model, &mut canceled);
-            });
+            self.mod_entity_draw(
+                lp,
+                mob,
+                base,
+                old,
+                synced,
+                wire,
+                pose,
+                local,
+                partial,
+                camera,
+                light,
+                out,
+                |render, draw| {
+                    self.native_render_player_pre(
+                        lp,
+                        render,
+                        who,
+                        draw,
+                        &mut *model,
+                        &mut canceled,
+                    );
+                },
+            );
         }
         if !canceled && living_pre {
-            self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
-                self.native_render_living_pre(render, draw, &mut *model, &mut canceled);
-            });
+            self.mod_entity_draw(
+                lp,
+                mob,
+                base,
+                old,
+                synced,
+                wire,
+                pose,
+                local,
+                partial,
+                camera,
+                light,
+                out,
+                |render, draw| {
+                    self.native_render_living_pre(lp, render, draw, &mut *model, &mut canceled);
+                },
+            );
             if canceled
                 && player_post
                 && let Some(who) = &who
             {
-                self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
-                    self.native_render_player_post(render, who, None, draw);
-                });
+                self.mod_entity_draw(
+                    lp,
+                    mob,
+                    base,
+                    old,
+                    synced,
+                    wire,
+                    pose,
+                    local,
+                    partial,
+                    camera,
+                    light,
+                    out,
+                    |render, draw| {
+                        self.native_render_player_post(lp, render, who, None, draw);
+                    },
+                );
             }
         }
         if !canceled {
@@ -272,7 +373,7 @@ impl crate::game::ClientGame<'_> {
             }
             return true;
         }
-        let id = render_id(mob.core.id, local, self.own_entity_id());
+        let id = render_id(wire, local, self.own_entity_id(lp));
         FRAME.with_borrow_mut(|frame| frame.canceled.insert(id));
         false
     }
@@ -287,7 +388,13 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_living_renderer_geometry_with_state(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
+        wire: u32,
+        pose: &OwnedPose,
         partial: f32,
         render_origin: DVec3,
         explicit_view: Option<&mod_api::WorldRenderView<'_>>,
@@ -305,8 +412,13 @@ impl crate::game::ClientGame<'_> {
             Some(state) => state,
             None => {
                 owned = self.extract_living_render_state(
+                    lp,
                     mob,
-                    mob.core.id,
+                    base,
+                    old,
+                    synced,
+                    wire,
+                    pose,
                     partial,
                     view_camera,
                     in_level,
@@ -314,10 +426,11 @@ impl crate::game::ClientGame<'_> {
                 &owned
             }
         };
-        let feet = mob.previous.lerp(mob.core.position, f64::from(partial));
+        let feet = pose.old_pos.lerp(pose.pos, f64::from(partial));
         let feet = DVec3::new(feet.x, feet.y, feet.z);
         let block = [feet.x, feet.y, feet.z].map(|c| c.floor() as i32);
         self.mod_entity_renderer_geometry_prepared(
+            lp,
             &resolved,
             entity,
             &mob.kind.id,
@@ -337,7 +450,13 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub fn mod_layer_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
+        wire: u32,
+        pose: &OwnedPose,
         who: Option<PlayerRender<'_>>,
         model: Option<&dyn FrameModel>,
         layers: Option<super::native_entity_layers::Layers>,
@@ -348,7 +467,8 @@ impl crate::game::ClientGame<'_> {
         out: &mut Vec<Vertex>,
     ) -> Option<std::ops::Range<usize>> {
         self.mod_layer_geometry_with_view(
-            mob, who, model, layers, stock_ctx, partial, camera, None, light, out,
+            lp, mob, base, old, synced, wire, pose, who, model, layers, stock_ctx, partial, camera,
+            None, light, out,
         )
     }
 
@@ -356,7 +476,13 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_layer_geometry_with_view(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
+        wire: u32,
+        pose: &OwnedPose,
         who: Option<PlayerRender<'_>>,
         model: Option<&dyn FrameModel>,
         layers: Option<super::native_entity_layers::Layers>,
@@ -368,7 +494,13 @@ impl crate::game::ClientGame<'_> {
         out: &mut Vec<Vertex>,
     ) -> Option<std::ops::Range<usize>> {
         self.mod_layer_geometry_with_state(
+            lp,
             mob,
+            base,
+            old,
+            synced,
+            wire,
+            pose,
             who,
             model,
             layers,
@@ -387,7 +519,13 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_layer_geometry_with_state(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
+        wire: u32,
+        pose: &OwnedPose,
         who: Option<PlayerRender<'_>>,
         model: Option<&dyn FrameModel>,
         layers: Option<super::native_entity_layers::Layers>,
@@ -401,11 +539,16 @@ impl crate::game::ClientGame<'_> {
     ) -> Option<std::ops::Range<usize>> {
         if let Some(layers) = layers {
             let local = who.as_ref().is_some_and(|who| who.local);
-            let id = render_id(mob.core.id, local, self.own_entity_id());
+            let id = render_id(wire, local, self.own_entity_id(lp));
             return self.registered_layer_geometry_with_state(
+                lp,
                 super::native_entity_layers::RegisteredLayerDraw {
                     mob,
+                    base,
+                    old,
+                    synced,
                     id,
+                    pose,
                     layers: &layers,
                     model,
                     stock_ctx,
@@ -427,7 +570,13 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game::client_side) fn mod_render_post(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
+        wire: u32,
+        pose: &OwnedPose,
         who: Option<PlayerRender<'_>>,
         model: Option<&dyn FrameModel>,
         partial: f32,
@@ -440,14 +589,42 @@ impl crate::game::ClientGame<'_> {
             FRAME.with_borrow(|frame| (frame.living_post, frame.player_post));
         let local = who.as_ref().is_some_and(|who| who.local);
         if living_post {
-            self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
-                self.native_render_living_post(render, model, draw);
-            });
+            self.mod_entity_draw(
+                lp,
+                mob,
+                base,
+                old,
+                synced,
+                wire,
+                pose,
+                local,
+                partial,
+                camera,
+                light,
+                out,
+                |render, draw| {
+                    self.native_render_living_post(lp, render, model, draw);
+                },
+            );
         }
         if player_post && let Some(who) = &who {
-            self.mod_entity_draw(mob, local, partial, camera, light, out, |render, draw| {
-                self.native_render_player_post(render, who, model, draw);
-            });
+            self.mod_entity_draw(
+                lp,
+                mob,
+                base,
+                old,
+                synced,
+                wire,
+                pose,
+                local,
+                partial,
+                camera,
+                light,
+                out,
+                |render, draw| {
+                    self.native_render_player_post(lp, render, who, model, draw);
+                },
+            );
         }
     }
     /// Gives `hook` the frame of `mob` and a draw posed at its feet, whose geometry is added to
@@ -455,7 +632,13 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     fn mod_entity_draw(
         &self,
+        lp: &crate::game::ClientTurn,
         mob: &Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
+        wire: u32,
+        pose: &OwnedPose,
         local: bool,
         partial: f32,
         camera: DVec3,
@@ -463,16 +646,26 @@ impl crate::game::ClientGame<'_> {
         out: &mut Vec<Vertex>,
         hook: impl FnOnce(&MobRender<'_>, &mut BlockEntityDraw<'_>),
     ) {
+        let rides = self.mob_rides();
+        let custom_name = synced
+            .custom_name()
+            .map(|tag| sunrise_sim::entity_nbt::name_text(tag).plain());
         let render = mob_render(
             mob,
-            render_id(mob.core.id, local, self.own_entity_id()),
+            base,
+            old,
+            synced,
+            custom_name.as_deref(),
+            render_id(wire, local, self.own_entity_id(lp)),
+            rides.vehicle(wire),
+            rides.passenger_count(wire) > 0,
             partial,
         );
         let a = f64::from(partial);
-        let feet = mob.previous.lerp(mob.core.position, a);
+        let feet = pose.old_pos.lerp(pose.pos, a);
         let feet = DVec3::new(feet.x, feet.y, feet.z);
         let pose = mob_pose(feet - camera, render.body_yaw);
-        self.entity_draw(camera, partial, light, feet, pose, out, |draw| {
+        self.entity_draw(lp, camera, partial, light, feet, pose, out, |draw| {
             hook(&render, draw);
         });
     }
@@ -481,6 +674,7 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     fn entity_draw(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: DVec3,
         partial: f32,
         light: u32,
@@ -489,13 +683,13 @@ impl crate::game::ClientGame<'_> {
         out: &mut Vec<Vertex>,
         hook: impl FnOnce(&mut BlockEntityDraw<'_>),
     ) {
-        self.with_world_view(camera, partial, None, |view| {
+        self.with_world_view(lp, camera, partial, None, |view| {
             let mut draw = BlockEntityDraw::posed_with_view(
                 view,
                 light,
                 [origin.x, origin.y, origin.z].map(|c| c.floor() as i32),
                 pose,
-                diffuse_lights(self.nether_lighting()),
+                diffuse_lights(self.nether_lighting(lp)),
                 std::mem::take(out),
             )
             .with_quad_budget(
@@ -513,6 +707,7 @@ impl crate::game::ClientGame<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_name_tag_line(
         &self,
+        lp: &crate::game::ClientTurn,
         entity_id: u32,
         kind: &str,
         line: mod_api::NameTagLine,
@@ -529,8 +724,9 @@ impl crate::game::ClientGame<'_> {
         // The entity's light as `packed_light` packs it.
         let light = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
         let pose = Mat4::from_translation((origin - camera + DVec3::new(0.0, lift, 0.0)).as_vec3());
-        self.entity_draw(camera, partial, light, origin, pose, out, |draw| {
+        self.entity_draw(lp, camera, partial, light, origin, pose, out, |draw| {
             self.native_render_name_tag_do_render(
+                lp,
                 entity_id,
                 kind,
                 line,
@@ -547,30 +743,55 @@ impl crate::game::ClientGame<'_> {
 
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
 
-impl render::ModelPosed for crate::game::ClientGame<'_> {
+impl render::ModelPosed for crate::game::client_side::ClientAtRef<'_, '_> {
     fn posed(
         &self,
         mob: &Mob,
+        base: &EntityBase,
+        old: OldLiving,
+        synced: MobSyncedRef<'_>,
         partial: f32,
         camera: Option<DVec3>,
         layer: &str,
         model: &mut dyn mod_api::FrameModelPoseEdit,
     ) {
+        let Some(pose) = self.g.replica_owned_pose(base.key(), mob) else {
+            return;
+        };
         let camera = camera.unwrap_or_else(|| {
-            self.common.eye_position().map_or_else(
+            self.g.common.eye_position(&self.lp.common).map_or_else(
                 || {
-                    DVec3::new(
-                        mob.core.position.x,
-                        mob.core.position.y,
-                        mob.core.position.z,
-                    )
+                    let at = base.position();
+                    DVec3::new(at.x, at.y, at.z)
                 },
                 DVec3::from,
             )
         });
-        let id = render_id(mob.core.id, mob.core.id == 0, self.own_entity_id());
-        let entity = entity_render_state(mob, id, partial, camera);
-        render::native_living_model_posed(&self.common.loop_context, &entity, layer, model);
+        let id = render_id(
+            base.id.get(),
+            base.id.get() == 0,
+            self.g.own_entity_id(self.lp),
+        );
+        let wire = self
+            .g
+            .client
+            .replicas
+            .wire_of_key(base.key())
+            .map(mod_api::EntityId::get);
+        let rides = self.g.mob_rides();
+        let entity = entity_render_state(
+            mob,
+            base,
+            old,
+            synced,
+            id,
+            wire.and_then(|w| rides.vehicle(w)),
+            wire.is_some_and(|w| rides.passenger_count(w) > 0),
+            &pose,
+            partial,
+            camera,
+        );
+        render::native_living_model_posed(&self.g.common.loop_context, &entity, layer, model);
     }
 }
 
@@ -581,6 +802,41 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-5
+    }
+
+    fn standing_at(pos: sunrise_core::geometry::Vec3) -> OwnedPose {
+        OwnedPose {
+            pos,
+            old_pos: pos,
+            yaw: 0.0,
+            old_yaw: 0.0,
+            pitch: 0.0,
+            old_pitch: 0.0,
+            head_yaw: 0.0,
+            old_head_yaw: 0.0,
+            eye_height: 1.74,
+            kind: mod_api::__private::entity_types::ZOMBIE,
+        }
+    }
+
+    fn base_of(mob: &Mob, at: &OwnedPose) -> EntityBase {
+        EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            mob.kind.type_key,
+            [0, 0, 0, 1],
+            at.pos,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        )
+    }
+
+    fn old_of(at: &OwnedPose) -> OldLiving {
+        OldLiving {
+            pos: at.old_pos,
+            yaw: at.old_yaw,
+            pitch: at.old_pitch,
+            head_yaw: at.old_head_yaw,
+            body_yaw: 0.0,
+        }
     }
 
     #[test]
@@ -608,8 +864,22 @@ mod tests {
         k.id = "minecraft:zombie".into();
         k.species = sunrise_sim::mobs::Species::Zombie;
         k.anim = sunrise_sim::mobs::anim::Anim::Zombie;
-        let mut mob = Mob::new(11, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
-        let bare = entity_render_state(&mob, 11, 0.0, DVec3::ZERO);
+        let mut mob = Mob::new(kind, 0.0);
+        let at = standing_at(sunrise_core::geometry::Vec3::ZERO);
+        let synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&mob, None);
+        let base = base_of(&mob, &at);
+        let bare = entity_render_state(
+            &mob,
+            &base,
+            old_of(&at),
+            synced.read(),
+            11,
+            None,
+            false,
+            &at,
+            0.0,
+            DVec3::ZERO,
+        );
         assert!(bare.head_equipment().is_none());
         assert!(bare.chest_equipment().is_none());
         assert!(bare.legs_equipment().is_none());
@@ -629,7 +899,18 @@ mod tests {
                 1,
             )),
         );
-        let equipped = entity_render_state(&mob, 11, 0.0, DVec3::ZERO);
+        let equipped = entity_render_state(
+            &mob,
+            &base,
+            old_of(&at),
+            synced.read(),
+            11,
+            None,
+            false,
+            &at,
+            0.0,
+            DVec3::ZERO,
+        );
         assert_eq!(
             equipped
                 .head_equipment()
@@ -669,7 +950,7 @@ mod tests {
             nk.id = id.into();
             nk.species = species;
             nk.anim = anim;
-            let mut non_hum = Mob::new(12, non_hum_kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
+            let mut non_hum = Mob::new(non_hum_kind, 0.0);
             non_hum.extra.set_slot_stack(
                 sunrise_items::equipment::HEAD,
                 Some(sunrise_items::items::ItemStack::new(
@@ -684,7 +965,20 @@ mod tests {
                     1,
                 )),
             );
-            let state = entity_render_state(&non_hum, 12, 0.0, DVec3::ZERO);
+            let non_hum_synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&non_hum, None);
+            let non_hum_base = base_of(&non_hum, &at);
+            let state = entity_render_state(
+                &non_hum,
+                &non_hum_base,
+                old_of(&at),
+                non_hum_synced.read(),
+                12,
+                None,
+                false,
+                &at,
+                0.0,
+                DVec3::ZERO,
+            );
             assert!(state.head_equipment().is_none(), "{id} head must be None");
             assert!(state.chest_equipment().is_none(), "{id} chest must be None");
             assert!(state.legs_equipment().is_none(), "{id} legs must be None");

@@ -682,7 +682,7 @@ pub fn written_book_lines(
         return Vec::new();
     };
     let mut lines = Vec::new();
-    if !book.author.trim().is_empty() {
+    if !sunrise_core::java_character::is_blank(&book.author) {
         lines.push(
             crate::text::format_translation(
                 &text("book.byAuthor"),
@@ -992,11 +992,13 @@ pub fn stew_lines(
 /// `ItemStack.components.size()`: the item's default components with the
 /// stack's own changes applied.
 pub fn component_count(stack: &ItemStack, info: Option<&ItemInfo>) -> usize {
-    let mut keys: std::collections::HashSet<String> = info
+    // LOOKUP
+    let mut keys: sunrise_core::fast_hash::FxHashSet<String> = info
         .map(|i| i.components.iter().cloned().collect())
         .unwrap_or_default();
     if let Some(Tag::Compound(patch)) = crate::item_data::components_tag(stack.damage, stack.data())
     {
+        // ORDER-FREE: only membership and len reach output
         for key in patch.keys() {
             let key = key.to_string_lossy();
             match key.strip_prefix('!') {

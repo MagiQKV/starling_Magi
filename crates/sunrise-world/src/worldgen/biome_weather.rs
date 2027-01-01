@@ -10,14 +10,14 @@ use std::{collections::BTreeSet, sync::Arc};
 use sunrise_core::position::BlockPos;
 #[derive(Clone, Debug)]
 pub struct BiomeWeatherBindings {
-    liquid_blocks: Arc<BTreeSet<BlockStateId>>,
-    snow_states: Arc<BTreeSet<BlockStateId>>,
+    liquid_blocks: Arc<BTreeSet<BlockStateId>>, // LOOKUP
+    snow_states: Arc<BTreeSet<BlockStateId>>,   // LOOKUP
     snow: BlockStateId,
     air: [BlockStateId; 3],
 }
 impl BiomeWeatherBindings {
     pub fn new(bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
-        let mut liquids = BTreeSet::new();
+        let mut liquids = BTreeSet::new(); // LOOKUP
         // WATER and LAVA are the pinned vanilla registry's LiquidBlock instances.
         for name in ["minecraft:water", "minecraft:lava"] {
             liquids.extend(

@@ -8,13 +8,16 @@
 //! for `ADMIRE_DURATION` (119) ticks: `MemorySlot.tick` counts it down in the next 119 brain
 //! ticks, and clears it in the 120th, whose `StopHoldingItemIfNoLongerAdmiring` barters.
 #![cfg(feature = "client")]
-use mod_api::{Hooks, Host, IsPiglinCurrencyEvent, ItemPart, Registrar, RegistrationContext};
+use mod_api::{
+    EntityId, Hooks, Host, IsPiglinCurrencyEvent, ItemPart, Registrar, RegistrationContext,
+};
 use std::sync::Arc;
 use sunrise_core::nbt::{Compound, JavaString, Tag};
 use sunrise_core::position::ChunkPos;
 use sunrise_items::items::ItemStack;
 use sunrise_sim::first_person_sim::Hand;
 use sunrise_sim::mobs::{Mob, Species, piglin};
+use sunrise_sim::store::key::EntityKey;
 use {
     crate::game::server_side::native_entity_refs::tests::with_client_game,
     sunrise_gameplay::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood,
@@ -77,31 +80,42 @@ fn coin_data() -> Compound {
 }
 
 /// A serving level, frozen and stepped by hand, with a stone floor at y 99 and survival rules.
-fn field(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
+fn field(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
     game.options.dedicated = Some(Vec::new());
     game.build_registries();
     game.set_allow_commands(true);
-    game.world
+    lp.common
+        .lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
-    game.block_ticks
+    lp.common
+        .lv
+        .block_ticks
         .add_empty_chunk(ChunkPos::new(0, 0))
         .unwrap();
-    prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
+    prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
     for command in [
         "tick freeze",
         "forceload add -32 -32 31 31",
         "fill -31 99 -31 31 99 31 stone",
     ] {
-        assert!(game.run_command(command), "{command}");
+        assert!(game.run_command(lp, command), "{command}");
     }
-    game.creative = false;
+    lp.common.pl.creative = false;
 }
 
-fn step(game: &mut sunrise_gameplay::game::ServerGame<'_>, ticks: usize) {
+fn step(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    ticks: usize,
+) {
     for _ in 0..ticks {
-        assert!(game.run_command("tick step 1"));
-        game.tick_server(false).unwrap();
+        assert!(game.run_command(lp, "tick step 1"));
+        game.tick_server(lp, false).unwrap();
     }
 }
 
@@ -109,64 +123,109 @@ fn step(game: &mut sunrise_gameplay::game::ServerGame<'_>, ticks: usize) {
 /// hand; its id.
 fn add_piglin(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     x: f64,
     z: f64,
     main: Option<&str>,
     baby: bool,
 ) -> u32 {
-    let before: Vec<u32> = game.entities.mobs.iter().map(|m| m.core.id).collect();
+    let before: Vec<EntityKey> = lp.common.lv.bodies.mobs.iter().map(|(k, _)| k).collect();
     let baby = if baby { ",IsBaby:1b" } else { "" };
     let command = format!(
         "summon minecraft:piglin {x} 100 {z} {{PersistenceRequired:1b,IsImmuneToZombification:1b{baby}}}"
     );
-    assert!(game.run_command(&command), "{command}");
-    let m = game
-        .entities
-        .mobs
-        .iter_mut()
-        .find(|m| m.species() == Species::Piglin && !before.contains(&m.core.id))
-        .unwrap();
-    // `finalizeSpawn` may arm it: the test chooses what it holds.
-    m.extra.set_main_hand(main.map(Into::into));
-    m.core.id
-}
-
-fn mob<'a>(game: &'a sunrise_gameplay::game::ServerGame<'_>, id: u32) -> &'a Mob {
-    game.entities.mobs.iter().find(|m| m.core.id == id).unwrap()
-}
-
-fn index(game: &sunrise_gameplay::game::ServerGame<'_>, id: u32) -> usize {
-    game.entities
+    assert!(game.run_command(lp, &command), "{command}");
+    let key = lp
+        .common
+        .lv
+        .bodies
         .mobs
         .iter()
-        .position(|m| m.core.id == id)
+        .map(|(k, _)| k)
+        .find(|k| {
+            !before.contains(k)
+                && lp.common.lv.bodies.mobs.get(*k).unwrap().species() == Species::Piglin
+        })
+        .unwrap();
+    // `finalizeSpawn` may arm it: the test chooses what it holds.
+    lp.common
+        .lv
+        .bodies
+        .mobs
+        .get_mut(key)
+        .unwrap()
+        .extra
+        .set_main_hand(main.map(Into::into));
+    lp.common.lv.store.base(key).unwrap().id.get()
+}
+
+/// The live entity `id` names in this level.
+fn entity_key(lp: &sunrise_gameplay::game::server_side::ServerTurn, id: u32) -> Option<EntityKey> {
+    lp.common.lv.store.by_id(EntityId::new(id)?)?.entity_key()
+}
+
+fn mob<'a>(
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &'a sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) -> &'a Mob {
+    lp.common
+        .lv
+        .bodies
+        .mobs
+        .get(entity_key(lp, id).unwrap())
         .unwrap()
 }
 
 /// Right click on the piglin `id` holding `held`; whether the click was taken.
-fn click(game: &mut sunrise_gameplay::game::ServerGame<'_>, id: u32, held: ItemStack) -> bool {
-    game.common.inventory[game.common.selected] = Some(held);
-    game.interact_mob(Some(sunrise_gameplay_common::game::InteractTarget {
-        id: id as i32,
-        location: [0.0; 3],
-    }))
+fn click(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+    held: ItemStack,
+) -> bool {
+    lp.common.pl.inventory[lp.common.pl.selected] = Some(held);
+    game.interact_mob(
+        lp,
+        Some(sunrise_gameplay_common::game::InteractTarget {
+            id: id as i32,
+            location: [0.0; 3],
+        }),
+    )
     .unwrap()
 }
 
 /// A player's hit stops the admiring: `ai::after_hurt` and `piglin_hurt` both stop it, and the
 /// game applies what they raised with the next tick's events.
-fn hit(game: &mut sunrise_gameplay::game::ServerGame<'_>, id: u32) {
-    let i = index(game, id);
-    piglin::stop_admiring(&mut game.entities.mobs[i]);
-    piglin::stop_admiring(&mut game.entities.mobs[i]);
-    step(game, 1);
+fn hit(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) {
+    let key = entity_key(lp, id).unwrap();
+    let base = lp.common.lv.store.base(key).unwrap();
+    let m = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
+    piglin::stop_admiring(m, base);
+    piglin::stop_admiring(m, base);
+    step(game, lp, 1);
 }
 
 /// Drop one `stack` right beside the piglin `id`, ready to be picked up, and tick once.
-fn drop_beside(game: &mut sunrise_gameplay::game::ServerGame<'_>, id: u32, stack: ItemStack) {
-    let at = mob(game, id).core.position;
-    game.spawn_item(stack, [at.x + 0.5, at.y, at.z], [0.0; 3], 0);
-    step(game, 1);
+fn drop_beside(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+    stack: ItemStack,
+) {
+    let at = lp
+        .common
+        .lv
+        .store
+        .base(entity_key(lp, id).unwrap())
+        .unwrap()
+        .position();
+    game.spawn_item(lp, stack, [at.x + 0.5, at.y, at.z], [0.0; 3], 0);
+    step(game, lp, 1);
 }
 
 fn stored(m: &Mob, item: &str) -> u32 {
@@ -178,13 +237,20 @@ fn stored(m: &Mob, item: &str) -> u32 {
         .sum()
 }
 
-fn off_hand(game: &sunrise_gameplay::game::ServerGame<'_>, id: u32) -> Option<ItemStack> {
-    sunrise_sim::mobs::finalize::item_stack(mob(game, id), sunrise_sim::mobs::finalize::OFFHAND)
+fn off_hand(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<ItemStack> {
+    sunrise_sim::mobs::finalize::item_stack(mob(game, lp, id), sunrise_sim::mobs::finalize::OFFHAND)
 }
 
 /// Thrown barter items (no other items are on the ground in these tests).
-fn thrown(game: &sunrise_gameplay::game::ServerGame<'_>) -> usize {
-    game.entities.dropped.len()
+fn thrown(
+    _game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> usize {
+    lp.common.lv.bodies.items.len()
 }
 
 #[test]
@@ -202,106 +268,133 @@ fn a_part_makes_a_coin_currency_and_refuses_the_gold_ingot_isolated() {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_game(|game| {
-            field(game);
+            game.with_turn(|game, lp| {
+                field(game, lp);
 
-            // A plain emerald isn't currency: the click passes and the player keeps 3.
-            let p = add_piglin(game, -24.5, -24.5, None, false);
-            assert!(!click(game, p, ItemStack::new(EMERALD, 3)));
-            assert_eq!(
-                game.common.inventory[game.common.selected]
+                // A plain emerald isn't currency: the click passes and the player keeps 3.
+                let p = add_piglin(game, lp, -24.5, -24.5, None, false);
+                assert!(!click(game, lp, p, ItemStack::new(EMERALD, 3)));
+                assert_eq!(
+                    lp.common.pl.inventory[lp.common.pl.selected]
+                        .as_ref()
+                        .unwrap()
+                        .count,
+                    3
+                );
+                assert_eq!(off_hand(game, lp, p), None);
+
+                // Hand-over of a coin: the click is taken, one coin, data and all, leaves the hand for
+                // the off hand. It is admired for 119 ticks, then bartered in the 120th: gone,
+                // barter thrown.
+                assert!(click(game, lp, p, coins(3)));
+                let held = lp.common.pl.inventory[lp.common.pl.selected]
                     .as_ref()
-                    .unwrap()
-                    .count,
-                3
-            );
-            assert_eq!(off_hand(game, p), None);
+                    .unwrap();
+                assert_eq!((&*held.item, held.count), (EMERALD, 2));
+                let admired = off_hand(game, lp, p).unwrap();
+                assert_eq!((&*admired.item, admired.count), (EMERALD, 1));
+                assert_eq!(admired.custom_data(), Some(&coin_data()));
+                step(game, lp, 119);
+                assert_eq!(
+                    off_hand(game, lp, p).map(|s| s.custom_data().cloned()),
+                    Some(Some(coin_data()))
+                );
+                assert_eq!(thrown(game, lp), 0);
+                step(game, lp, 1);
+                assert_eq!(off_hand(game, lp, p), None);
+                assert_eq!(mob(game, lp, p).extra.main_hand_id(), None);
+                assert_eq!(stored(mob(game, lp, p), EMERALD), 0);
+                assert!(
+                    thrown(game, lp) > 0,
+                    "the barter is thrown at the 120th tick"
+                );
+                lp.common.lv.bodies.items = Default::default();
 
-            // Hand-over of a coin: the click is taken, one coin, data and all, leaves the hand for
-            // the off hand. It is admired for 119 ticks, then bartered in the 120th: gone,
-            // barter thrown.
-            assert!(click(game, p, coins(3)));
-            let held = game.common.inventory[game.common.selected]
-                .as_ref()
-                .unwrap();
-            assert_eq!((&*held.item, held.count), (EMERALD, 2));
-            let admired = off_hand(game, p).unwrap();
-            assert_eq!((&*admired.item, admired.count), (EMERALD, 1));
-            assert_eq!(admired.custom_data(), Some(&coin_data()));
-            step(game, 119);
-            assert_eq!(
-                off_hand(game, p).map(|s| s.custom_data().cloned()),
-                Some(Some(coin_data()))
-            );
-            assert_eq!(thrown(game), 0);
-            step(game, 1);
-            assert_eq!(off_hand(game, p), None);
-            assert_eq!(mob(game, p).extra.main_hand_id(), None);
-            assert_eq!(stored(mob(game, p), EMERALD), 0);
-            assert!(thrown(game) > 0, "the barter is thrown at the 120th tick");
-            game.entities.dropped.clear();
+                // A hit: an adult admiring a coin loses it, nothing thrown or stored. Were the coin
+                // asked about without its data, it would be kept instead.
+                let p = add_piglin(game, lp, 24.5, -24.5, None, false);
+                assert!(click(game, lp, p, coins(1)));
+                hit(game, lp, p);
+                assert_eq!(off_hand(game, lp, p), None);
+                assert_eq!(mob(game, lp, p).extra.main_hand_id(), None);
+                assert_eq!(stored(mob(game, lp, p), EMERALD), 0);
+                assert_eq!(thrown(game, lp), 0);
 
-            // A hit: an adult admiring a coin loses it, nothing thrown or stored. Were the coin
-            // asked about without its data, it would be kept instead.
-            let p = add_piglin(game, 24.5, -24.5, None, false);
-            assert!(click(game, p, coins(1)));
-            hit(game, p);
-            assert_eq!(off_hand(game, p), None);
-            assert_eq!(mob(game, p).extra.main_hand_id(), None);
-            assert_eq!(stored(mob(game, p), EMERALD), 0);
-            assert_eq!(thrown(game), 0);
+                // Refusing gold: a piglin with a golden sword doesn't take the ingot from the hand.
+                let p = add_piglin(game, lp, 24.5, 24.5, Some(GOLDEN_SWORD), false);
+                assert!(!click(game, lp, p, ItemStack::new(GOLD_INGOT, 1)));
+                assert_eq!(
+                    lp.common.pl.inventory[lp.common.pl.selected]
+                        .as_ref()
+                        .unwrap()
+                        .count,
+                    1
+                );
+                assert_eq!(off_hand(game, lp, p), None);
+                // A dropped ingot is still picked up and admired (`#piglin_loved`), then kept: the
+                // sword stays in the main hand, the ingot goes to the inventory, nothing bartered.
+                drop_beside(game, lp, p, ItemStack::new(GOLD_INGOT, 1));
+                assert_eq!(
+                    off_hand(game, lp, p).map(|s| s.item),
+                    Some(GOLD_INGOT.into())
+                );
+                step(game, lp, 120);
+                assert_eq!(off_hand(game, lp, p), None);
+                assert_eq!(mob(game, lp, p).extra.main_hand_id(), Some(GOLDEN_SWORD));
+                assert_eq!(stored(mob(game, lp, p), GOLD_INGOT), 1);
+                assert_eq!(thrown(game, lp), 0, "no barter");
 
-            // Refusing gold: a piglin with a golden sword doesn't take the ingot from the hand.
-            let p = add_piglin(game, 24.5, 24.5, Some(GOLDEN_SWORD), false);
-            assert!(!click(game, p, ItemStack::new(GOLD_INGOT, 1)));
-            assert_eq!(
-                game.common.inventory[game.common.selected]
-                    .as_ref()
-                    .unwrap()
-                    .count,
-                1
-            );
-            assert_eq!(off_hand(game, p), None);
-            // A dropped ingot is still picked up and admired (`#piglin_loved`), then kept: the
-            // sword stays in the main hand, the ingot goes to the inventory, nothing bartered.
-            drop_beside(game, p, ItemStack::new(GOLD_INGOT, 1));
-            assert_eq!(off_hand(game, p).map(|s| s.item), Some(GOLD_INGOT.into()));
-            step(game, 120);
-            assert_eq!(off_hand(game, p), None);
-            assert_eq!(mob(game, p).extra.main_hand_id(), Some(GOLDEN_SWORD));
-            assert_eq!(stored(mob(game, p), GOLD_INGOT), 1);
-            assert_eq!(thrown(game), 0, "no barter");
-
-            // Ground currency needs `#piglin_loved`: a coin is picked up without admiring, and
-            // a wanted sword isn't replaced by it, so it goes to the inventory, data and all.
-            let p = add_piglin(game, 0.5, 24.5, Some(GOLDEN_SWORD), false);
-            drop_beside(game, p, coins(1));
-            assert_eq!(off_hand(game, p), None);
-            assert_eq!(mob(game, p).extra.main_hand_id(), Some(GOLDEN_SWORD));
-            let kept = &mob(game, p).extra.inventory;
-            assert_eq!(kept.len(), 1);
-            assert_eq!((&*kept[0].item, kept[0].count), (EMERALD, 1));
-            assert_eq!(kept[0].custom_data(), Some(&coin_data()));
-            assert_eq!(thrown(game), 0);
+                // Ground currency needs `#piglin_loved`: a coin is picked up without admiring, and
+                // a wanted sword isn't replaced by it, so it goes to the inventory, data and all.
+                let p = add_piglin(game, lp, 0.5, 24.5, Some(GOLDEN_SWORD), false);
+                drop_beside(game, lp, p, coins(1));
+                assert_eq!(off_hand(game, lp, p), None);
+                assert_eq!(mob(game, lp, p).extra.main_hand_id(), Some(GOLDEN_SWORD));
+                let kept = &mob(game, lp, p).extra.inventory;
+                assert_eq!(kept.len(), 1);
+                assert_eq!((&*kept[0].item, kept[0].count), (EMERALD, 1));
+                assert_eq!(kept[0].custom_data(), Some(&coin_data()));
+                assert_eq!(thrown(game, lp), 0);
+            });
         });
         // The client's prediction: an adult that isn't admiring takes the coin, not a plain
         // emerald; a baby takes neither.
         with_client_game(|client| {
-            let kind = client
-                .res
-                .mob_types()
-                .get("minecraft:piglin")
-                .unwrap()
-                .clone();
-            let adult = Mob::new(101, kind.clone(), sunrise_core::geometry::Vec3::ZERO, 0.0);
-            let mut baby = Mob::new(102, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
-            baby.extra.age = -24000;
-            client.entities.mobs.push(adult);
-            client.entities.mobs.push(baby);
-            client.common.inventory[client.common.selected] = Some(coins(1));
-            assert!(client.remote_mob_would_take(0, Hand::Main));
-            assert!(!client.remote_mob_would_take(1, Hand::Main));
-            client.common.inventory[client.common.selected] = Some(ItemStack::new(EMERALD, 1));
-            assert!(!client.remote_mob_would_take(0, Hand::Main));
+            client.with_here(|client, lp| {
+                let kind = client
+                    .res
+                    .mob_types()
+                    .get("minecraft:piglin")
+                    .unwrap()
+                    .clone();
+                let at = sunrise_core::geometry::Vec3::ZERO;
+                let adult = Mob::new(kind.clone(), 0.0);
+                let mut baby = Mob::new(kind.clone(), 0.0);
+                baby.extra.age = -24000;
+                let adult_key = client.admit_object_replica(
+                    lp,
+                    101,
+                    kind.type_key,
+                    at,
+                    [0.0; 2],
+                    adult.bounds_at(at),
+                );
+                lp.common.lv.bodies.mobs.insert(adult_key, adult);
+                let baby_key = client.admit_object_replica(
+                    lp,
+                    102,
+                    kind.type_key,
+                    at,
+                    [0.0; 2],
+                    baby.bounds_at(at),
+                );
+                lp.common.lv.bodies.mobs.insert(baby_key, baby);
+                lp.common.pl.inventory[lp.common.pl.selected] = Some(coins(1));
+                assert!(client.remote_mob_would_take(lp, adult_key, Hand::Main));
+                assert!(!client.remote_mob_would_take(lp, baby_key, Hand::Main));
+                lp.common.pl.inventory[lp.common.pl.selected] = Some(ItemStack::new(EMERALD, 1));
+                assert!(!client.remote_mob_would_take(lp, adult_key, Hand::Main));
+            });
         });
     });
 }
@@ -317,71 +410,81 @@ fn without_parts_only_the_gold_ingot_is_currency() {
 
 fn without_parts_only_the_gold_ingot_is_currency_isolated() {
     with_game(|game| {
-        field(game);
+        game.with_turn(|game, lp| {
+        field(game, lp);
         // A coin is just an emerald: the click passes and the player keeps 3.
-        let p = add_piglin(game, -24.5, -24.5, None, false);
-        assert!(!click(game, p, coins(3)));
+        let p = add_piglin(game, lp, -24.5, -24.5, None, false);
+        assert!(!click(game, lp, p, coins(3)));
         assert_eq!(
-            game.common.inventory[game.common.selected]
+            lp.common.pl.inventory[lp.common.pl.selected]
                 .as_ref()
                 .unwrap()
                 .count,
             3
         );
-        assert_eq!(off_hand(game, p), None);
+        assert_eq!(off_hand(game, lp, p), None);
 
         // A gold ingot is taken, and lost to a hit: an adult keeps nothing.
-        let p = add_piglin(game, 24.5, -24.5, None, false);
-        assert!(click(game, p, ItemStack::new(GOLD_INGOT, 1)));
-        assert_eq!(game.common.inventory[game.common.selected], None);
-        hit(game, p);
-        assert_eq!(off_hand(game, p), None);
-        assert_eq!(mob(game, p).extra.main_hand_id(), None);
-        assert_eq!(stored(mob(game, p), GOLD_INGOT), 0);
-        assert_eq!(thrown(game), 0);
+        let p = add_piglin(game, lp, 24.5, -24.5, None, false);
+        assert!(click(game, lp, p, ItemStack::new(GOLD_INGOT, 1)));
+        assert_eq!(lp.common.pl.inventory[lp.common.pl.selected], None);
+        hit(game, lp, p);
+        assert_eq!(off_hand(game, lp, p), None);
+        assert_eq!(mob(game, lp, p).extra.main_hand_id(), None);
+        assert_eq!(stored(mob(game, lp, p), GOLD_INGOT), 0);
+        assert_eq!(thrown(game, lp), 0);
 
         // An admired golden sword picked up from the ground keeps its components, and a hit
         // that stops the admiring puts that same sword in the empty main hand.
-        let p = add_piglin(game, -24.5, 24.5, None, false);
+        let p = add_piglin(game, lp, -24.5, 24.5, None, false);
         let blade = sunrise_items::item_data::parse_stack(
             r#"{id:"minecraft:golden_sword",count:1,components:{"minecraft:custom_data":{coin:1b}}}"#,
         )
         .unwrap()
         .unwrap();
-        drop_beside(game, p, blade);
-        let admired = off_hand(game, p).unwrap();
+        drop_beside(game, lp, p, blade);
+        let admired = off_hand(game, lp, p).unwrap();
         assert_eq!(&*admired.item, GOLDEN_SWORD);
         assert_eq!(admired.custom_data(), Some(&coin_data()));
-        hit(game, p);
-        assert_eq!(off_hand(game, p), None);
-        let i = index(game, p);
-        let main = sunrise_sim::mobs::finalize::item_stack(&game.entities.mobs[i], 0).unwrap();
+        hit(game, lp, p);
+        assert_eq!(off_hand(game, lp, p), None);
+        let main = sunrise_sim::mobs::finalize::item_stack(mob(game, lp, p), 0).unwrap();
         assert_eq!(&*main.item, GOLDEN_SWORD);
         assert_eq!(main.custom_data(), Some(&coin_data()));
-        assert_eq!(thrown(game), 0);
+        assert_eq!(thrown(game, lp), 0);
 
         // A baby admiring a picked-up ingot keeps it when hit (`stopHoldingOffHandItem`'s
         // baby branch): it holds it in its main hand.
-        let p = add_piglin(game, 24.5, 24.5, None, true);
-        drop_beside(game, p, ItemStack::new(GOLD_INGOT, 1));
-        assert_eq!(off_hand(game, p).map(|s| s.item), Some(GOLD_INGOT.into()));
-        hit(game, p);
-        assert_eq!(off_hand(game, p), None);
-        assert_eq!(mob(game, p).extra.main_hand_id(), Some(GOLD_INGOT));
+        let p = add_piglin(game, lp, 24.5, 24.5, None, true);
+        drop_beside(game, lp, p, ItemStack::new(GOLD_INGOT, 1));
+        assert_eq!(off_hand(game, lp, p).map(|s| s.item), Some(GOLD_INGOT.into()));
+        hit(game, lp, p);
+        assert_eq!(off_hand(game, lp, p), None);
+        assert_eq!(mob(game, lp, p).extra.main_hand_id(), Some(GOLD_INGOT));
+    });
     });
     with_client_game(|client| {
-        let kind = client
-            .res
-            .mob_types()
-            .get("minecraft:piglin")
-            .unwrap()
-            .clone();
-        client
-            .entities
-            .mobs
-            .push(Mob::new(101, kind, sunrise_core::geometry::Vec3::ZERO, 0.0));
-        client.common.inventory[client.common.selected] = Some(coins(1));
-        assert!(!client.remote_mob_would_take(0, Hand::Main));
+        client.with_here(|client, lp| {
+            let kind = client
+                .res
+                .mob_types()
+                .get("minecraft:piglin")
+                .unwrap()
+                .clone();
+            let at = sunrise_core::geometry::Vec3::ZERO;
+            let mob = Mob::new(kind.clone(), 0.0);
+            let key = client.admit_object_replica(
+                lp,
+                101,
+                kind.type_key,
+                at,
+                [0.0; 2],
+                mob.bounds_at(at),
+            );
+            lp.common.lv.bodies.mobs.insert(key, mob);
+            lp.common.pl.inventory[lp.common.pl.selected] = Some(coins(1));
+            assert!(!client.remote_mob_would_take(lp, key, Hand::Main));
+        });
     });
 }
 
@@ -440,22 +543,24 @@ fn a_loved_coin_from_the_ground_is_admired_and_bartered_isolated() {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         sunrise_gameplay::game::native_entity_refs::tests::with_game_at(root, |game| {
-            field(game);
-            // With the emerald `#piglin_loved` through the content mod's tag file, a coin from
-            // the ground is admired, data and all, for 119 ticks and bartered in the 120th; the wanted
-            // sword stays in the main hand.
-            let p = add_piglin(game, 0.5, 0.5, Some(GOLDEN_SWORD), false);
-            drop_beside(game, p, coins(1));
-            let admired = off_hand(game, p).unwrap();
-            assert_eq!((&*admired.item, admired.count), (EMERALD, 1));
-            assert_eq!(admired.custom_data(), Some(&coin_data()));
-            step(game, 119);
-            assert!(off_hand(game, p).is_some());
-            step(game, 1);
-            assert_eq!(off_hand(game, p), None);
-            assert_eq!(mob(game, p).extra.main_hand_id(), Some(GOLDEN_SWORD));
-            assert_eq!(stored(mob(game, p), EMERALD), 0);
-            assert!(thrown(game) > 0, "the barter is thrown");
+            game.with_turn(|game, lp| {
+                field(game, lp);
+                // With the emerald `#piglin_loved` through the content mod's tag file, a coin from
+                // the ground is admired, data and all, for 119 ticks and bartered in the 120th; the wanted
+                // sword stays in the main hand.
+                let p = add_piglin(game, lp, 0.5, 0.5, Some(GOLDEN_SWORD), false);
+                drop_beside(game, lp, p, coins(1));
+                let admired = off_hand(game, lp, p).unwrap();
+                assert_eq!((&*admired.item, admired.count), (EMERALD, 1));
+                assert_eq!(admired.custom_data(), Some(&coin_data()));
+                step(game, lp, 119);
+                assert!(off_hand(game, lp, p).is_some());
+                step(game, lp, 1);
+                assert_eq!(off_hand(game, lp, p), None);
+                assert_eq!(mob(game, lp, p).extra.main_hand_id(), Some(GOLDEN_SWORD));
+                assert_eq!(stored(mob(game, lp, p), EMERALD), 0);
+                assert!(thrown(game, lp) > 0, "the barter is thrown");
+            });
         });
     });
     let _ = std::fs::remove_dir_all(&scratch);

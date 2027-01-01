@@ -43,13 +43,16 @@ use sunrise_mod_package::native_route;
 
 fn surface(args: &[PathBuf]) {
     let [root, out, flags @ ..] = args else {
-        fail("usage: sunrise-stage surface ROOT OUT [--with-loops] [--with-internals]")
+        fail(
+            "usage: sunrise-stage surface ROOT OUT [--with-loops] [--with-internals] [--with-replaceable-abi]",
+        )
     };
     let mut options = ExportOptions::default();
     for flag in flags {
         match flag.to_str() {
             Some("--with-loops") => options.with_loops = true,
             Some("--with-internals") => options.with_internals = true,
+            Some("--with-replaceable-abi") => options.with_replaceable_abi = true,
             _ => fail(format!("unknown option {}", flag.display())),
         }
     }
@@ -73,6 +76,10 @@ fn surface(args: &[PathBuf]) {
     };
     if let Err(error) = std::fs::write(out, export.surface.to_json()) {
         eprintln!("sunrise-stage surface: {}: {error}", out.display());
+        std::process::exit(1);
+    }
+    if let Err(error) = export.write_replaceable_abi(out) {
+        eprintln!("sunrise-stage surface: {error}");
         std::process::exit(1);
     }
     for note in &export.notes {
@@ -442,7 +449,7 @@ fn main() {
     }
     let usage = || {
         eprintln!(
-            "usage: sunrise-stage ROOT INTERNALS_JSON COMMIT [--sync-internals]\n       sunrise-stage surface ROOT OUT [--with-loops] [--with-internals]\n       sunrise-stage surface-catalogs ROOT SURFACE [--with-internals]\n       sunrise-stage surface-diff OLD NEW [--notes DIR] [--base-notes DIR] [--api-notes-only] [--landed SHA] [--covered-by DIR --covered-base DIR] [--json OUT] [--gate]\n       sunrise-stage surface-read IN OUT\n       sunrise-stage uses SURFACE MOD_DIR [--json OUT --made-for BUILD]\n       sunrise-stage fits USES_JSON TARGET_SURFACE"
+            "usage: sunrise-stage ROOT INTERNALS_JSON COMMIT [--sync-internals]\n       sunrise-stage surface ROOT OUT [--with-loops] [--with-internals] [--with-replaceable-abi]\n       sunrise-stage surface-catalogs ROOT SURFACE [--with-internals]\n       sunrise-stage surface-diff OLD NEW [--notes DIR] [--base-notes DIR] [--api-notes-only] [--landed SHA] [--covered-by DIR --covered-base DIR] [--json OUT] [--gate]\n       sunrise-stage surface-read IN OUT\n       sunrise-stage uses SURFACE MOD_DIR [--json OUT --made-for BUILD]\n       sunrise-stage fits USES_JSON TARGET_SURFACE"
         );
         std::process::exit(2)
     };

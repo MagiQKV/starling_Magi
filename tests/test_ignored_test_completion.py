@@ -485,11 +485,40 @@ class IgnoredTests(unittest.TestCase):
                           "--no-fail-fast"])
         self.assertEqual(command[command.index("--") + 1:], ["--ignored", "--exact", "--test-threads=4", "a", "b"])
 
+    def test_a_shard_builds_its_packages_listed_features(self):
+        output = target(1, "test hdr::slow ... ok\n", summary(passed=1))
+        with patch.object(ignored_tests.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)) as execute, \
+                patch.object(ignored_tests, "listed_entries", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
+            ignored_tests.run("sunrise-client-gameplay", [])
+        command = execute.call_args.args[0][LIMIT:]
+        self.assertEqual(command[:command.index("--")],
+                         ["cargo", "test", "-p", "sunrise-client-gameplay", "--features", "sunrise-extras", "--lib",
+                          "--no-fail-fast"])
+
     def test_the_daily_rows_leg_runs_its_workspaces_groups(self):
         rows = [ignored_tests.Row("sunrise-relay", "a", "test:tunnel", "daily", "daily-sunrise-relay.txt", "slow")]
         _, execute, _, _ = self.daily_main(["daily-rows"], rows, lambda package, skip, only, binaries: {only[1][0]: True})
         self.assertEqual([(call.args[0], call.kwargs["only"]) for call in execute.call_args_list],
                          [("sunrise-relay", (["test:tunnel"], ["a"]))])
+
+    def test_the_extras_off_leg_runs_its_rows_in_a_build_without_the_extras(self):
+        rows = [ignored_tests.Row("pkg", "a", "lib", "daily", "daily-pkg.txt", "child-process")]
+        with patch.dict(ignored_tests.ignored_shards.NO_EXTRAS, {"pkg": (["client"], {"lib": ["a"]})}, clear=True):
+            code, execute, _, _ = self.daily_main(["no-extras"], rows,
+                                                  lambda package, skip, only, features: {only[1][0]: True})
+        self.assertEqual(code, 0)
+        self.assertEqual(self.build_calls, 0)
+        self.assertEqual([(call.args[0], call.kwargs["only"], call.kwargs["features"]) for call in execute.call_args_list],
+                         [("pkg", (["lib"], ["a"]), ["client"])])
+        output = target(1, "test a ... ok\n", summary(passed=1))
+        with patch.object(ignored_tests.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)) as execute, \
+                patch.object(ignored_tests, "workspace_features", return_value={"sunrise-client": ["sunrise-extras"]}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ignored_tests.run("sunrise-client", [], only=(["lib"], ["a"]), features=["client", "audio"])
+        command = execute.call_args.args[0][LIMIT:]
+        self.assertEqual(command[:command.index("--")],
+                         ["cargo", "test", "-p", "sunrise-client", "--no-default-features", "--features", "client,audio", "--lib",
+                          "--no-fail-fast"])
 
     def test_a_package_that_needs_something_built_gets_it_before_its_daily_tests(self):
         output = target(1, "test holder::tests::slow ... ok\n", summary(passed=1))

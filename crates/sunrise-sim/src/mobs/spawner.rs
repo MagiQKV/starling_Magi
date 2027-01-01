@@ -15,6 +15,7 @@ use super::{
 };
 use crate::chunk::block_entity::Next;
 pub use crate::chunk::block_entity::{CustomSpawnRules, SpawnData, Spawner};
+use crate::fast_hash::FxHashMap;
 use serde_json::value::RawValue;
 use std::{collections::HashMap, fs, path::Path};
 use sunrise_core::nbt::{Compound, JavaString, Tag};
@@ -280,7 +281,8 @@ impl SpawnerTypeFacts {
 
         let path = root.join("entity-types.json");
         let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let rows: HashMap<String, &RawValue> = serde_json::from_slice(&bytes)
+        // LOOKUP
+        let rows: FxHashMap<String, &RawValue> = serde_json::from_slice(&bytes)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let mut facts = HashMap::new();
         for id in ids {

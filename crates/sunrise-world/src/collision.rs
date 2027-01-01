@@ -4,8 +4,11 @@
 //! The overload taking CollisionContext always calls block behavior instead.
 //! This module covers the cached branch only; uncached states remain explicit.
 use crate::collision_context::EntityContextKind;
-use std::{collections::HashMap, io};
-use sunrise_core::geometry::{Axis, VoxelShape};
+use std::io;
+use sunrise_core::{
+    fast_hash::FxHashMap,
+    geometry::{Axis, VoxelShape},
+};
 use {
     crate::{
         DATA_VERSION,
@@ -91,8 +94,8 @@ pub struct CachedCollisionRegistry<'r> {
     state_shapes: Vec<i32>,
     grid_count: usize,
     canonical_identities: bool,
-    contexts: HashMap<BlockStateId, [Option<usize>; 9]>,
-    outline_edges: HashMap<usize, Vec<[f64; 6]>>,
+    contexts: FxHashMap<BlockStateId, [Option<usize>; 9]>, // LOOKUP
+    outline_edges: FxHashMap<usize, Vec<[f64; 6]>>,        // LOOKUP
     /// Whether each state's block entity may publish its shapes (`shapes_from_block_entity`);
     /// empty when no state does.
     published: Vec<bool>,
@@ -142,7 +145,7 @@ impl<'r> CachedCollisionRegistry<'r> {
         let mut shapes = Vec::with_capacity(entries.len());
         let mut canonical_identities = true;
         let mut seen_canonical = [false; 3];
-        let mut grids = HashMap::<GridKey, VoxelShape>::new();
+        let mut grids = FxHashMap::<GridKey, VoxelShape>::default(); // LOOKUP
         for entry in entries {
             let canonical = match entry.get("canonical") {
                 None => {
@@ -275,8 +278,8 @@ impl<'r> CachedCollisionRegistry<'r> {
         {
             return Err(invalid("invalid cached shape mapping"));
         }
-        let mut contexts = HashMap::new();
-        let mut outline_edges = HashMap::new();
+        let mut contexts = FxHashMap::default(); // LOOKUP
+        let mut outline_edges = FxHashMap::default(); // LOOKUP
         if let Some(rows) = tag.get("context_shapes") {
             let Tag::List(rows) = rows else {
                 return Err(invalid("context shapes is not a list"));

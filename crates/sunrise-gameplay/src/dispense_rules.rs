@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use sunrise_core::geometry::{Aabb, Direction, Vec3};
 use sunrise_items::items::ItemStack;
-use sunrise_sim::mobs::{Mob, Species};
+use sunrise_sim::mobs::{Mob, MobSyncedRef, Species};
 
 pub type Pos = (i32, i32, i32);
 
@@ -157,9 +157,9 @@ pub fn mob_slot_item(m: &Mob, slot: Slot) -> Option<Arc<str>> {
     }
 }
 /// `LivingEntity.canUseSlot` and its overrides.
-pub fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
+pub fn mob_can_use_slot(m: &Mob, synced: MobSyncedRef<'_>, slot: Slot) -> bool {
     let s = m.species();
-    let grown = m.alive() && !m.is_baby();
+    let grown = synced.alive() && !m.is_baby();
     match s {
         Species::Pig | Species::Strider if slot == Slot::Saddle => grown,
         Species::Horse

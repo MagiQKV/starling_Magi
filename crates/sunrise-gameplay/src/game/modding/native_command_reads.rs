@@ -16,23 +16,27 @@ impl ServerGame<'_> {
     /// one that no longer resolves is None, never the player in place.
     pub(in crate::game) fn native_invocation(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         literals: Vec<String>,
         arguments: Vec<CommandArgument>,
     ) -> CommandInvocation {
         let invocation = CommandInvocation::new(
             literals,
             arguments,
-            self.native_level_key(),
-            self.source_position(),
-            self.source_rotation(),
+            self.native_level_key(lp),
+            self.source_position(lp),
+            self.source_rotation(lp),
         );
-        let Some(target) = self.source_entity() else {
+        let Some(target) = self.source_entity(lp) else {
             return invocation;
         };
-        if let Some(player) = self.native_command_player_target(target) {
-            return invocation.with_player(player);
+        if let Some(player) = self.native_command_player_target(lp, target) {
+            return match self.server_player_body(lp, player) {
+                Some(body) => invocation.with_player(body),
+                None => invocation,
+            };
         }
-        match self.native_command_entity_target(target) {
+        match self.native_command_entity_target(lp, target) {
             Some(entity) => invocation.with_entity(entity),
             None => invocation,
         }
@@ -40,10 +44,14 @@ impl ServerGame<'_> {
 
     /// `ServerPlayer.getGameProfile`: the name `player_name` reads, and the properties the
     /// player logged in with. None for a stale or unavailable player.
-    pub(in crate::game) fn player_profile(&self, player: PlayerRef) -> Option<GameProfile<'_>> {
-        let name = self.player_name(player)?;
+    pub(in crate::game) fn player_profile<'a>(
+        &'a self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        player: PlayerRef,
+    ) -> Option<GameProfile<'a>> {
+        let name = self.player_name(lp, player)?;
         let properties = self
-            .online_player_record(player)
+            .online_player_record(lp, player)
             .map(|guest| guest.properties.as_slice())
             .unwrap_or_default();
         Some(mod_api::__private::game::game_profile(
@@ -241,10 +249,18 @@ mod tests {
                     vec![br#"{"values":["test:silver","test:gold"]}"#.to_vec()],
                 ),
             ];
+            let tags = crate::game::server_side::world_entry_server::bind_tag_generation(
+                game.res.items(),
+                &game.health_resources.damage,
+                &game.res.behaviours().table,
+            )
+            .unwrap();
             let loot = LootData::load(
                 &game.options.resources,
                 &PackOverlay::new(&files),
                 game.res.item_defaults(),
+                |_| {},
+                &crate::game::loot_facts::generation_sources(&tags, game.res.items()),
             )
             .unwrap();
             game.server.server_loot.0.set(Some(Arc::new(loot)));

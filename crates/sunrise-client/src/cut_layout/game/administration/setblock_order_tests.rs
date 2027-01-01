@@ -48,25 +48,41 @@ fn game(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.block_ticks
-        .add_empty_chunk(ChunkPos::new(0, 0))
-        .unwrap();
-    assert!(game.run_command("fill 0 99 0 15 99 15 stone"));
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
+    });
     game
 }
 
-fn at(game: &sunrise_gameplay::game::ServerGame<'_>, x: i32, y: i32, z: i32) -> String {
-    game.state_string(game.world.block(x, y, z))
+fn at(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> String {
+    game.state_string(lp.common.lv.world.block(x, y, z))
 }
 
-fn run(game: &mut sunrise_gameplay::game::ServerGame<'_>, commands: &[&str]) {
+fn run(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    commands: &[&str],
+) {
     for command in commands {
-        assert!(game.run_command(command), "{command}");
+        assert!(game.run_command(lp, command), "{command}");
     }
 }
 
@@ -78,21 +94,24 @@ fn run(game: &mut sunrise_gameplay::game::ServerGame<'_>, commands: &[&str]) {
 fn a_block_that_pops_off_in_the_neighbours_notice_leaves_the_wire_a_cross() {
     let mut game_resources = None;
     let mut game = game(&mut game_resources);
-    run(
-        &mut game,
-        &[
-            "setblock 5 100 2 glass",
-            "setblock 5 101 2 redstone_wire",
-            "setblock 6 101 1 comparator[facing=east,mode=subtract]",
-            "setblock 6 101 2 redstone_wall_torch[facing=south]",
-        ],
-    );
-    assert_eq!(at(&game, 6, 101, 1), "minecraft:air", "the comparator");
-    assert_eq!(at(&game, 6, 101, 2), "minecraft:air", "the torch");
-    assert_eq!(
-        at(&game, 5, 101, 2),
-        "minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"
-    );
+    game.with_turn(|game, lp| {
+        run(
+            game,
+            lp,
+            &[
+                "setblock 5 100 2 glass",
+                "setblock 5 101 2 redstone_wire",
+                "setblock 6 101 1 comparator[facing=east,mode=subtract]",
+                "setblock 6 101 2 redstone_wall_torch[facing=south]",
+            ],
+        );
+        assert_eq!(at(game, lp, 6, 101, 1), "minecraft:air", "the comparator");
+        assert_eq!(at(game, lp, 6, 101, 2), "minecraft:air", "the torch");
+        assert_eq!(
+            at(game, lp, 5, 101, 2),
+            "minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"
+        );
+    });
 }
 
 /// With nothing to take it off again the torch stays, and the wire is the line it connected.
@@ -101,22 +120,25 @@ fn a_block_that_pops_off_in_the_neighbours_notice_leaves_the_wire_a_cross() {
 fn a_torch_that_stays_connects_the_wire_in_a_line_and_powers_it() {
     let mut game_resources = None;
     let mut game = game(&mut game_resources);
-    run(
-        &mut game,
-        &[
-            "setblock 5 100 2 glass",
-            "setblock 5 101 2 redstone_wire",
-            "setblock 6 101 2 redstone_wall_torch[facing=south]",
-        ],
-    );
-    assert_eq!(
-        at(&game, 6, 101, 2),
-        "minecraft:redstone_wall_torch[facing=south,lit=true]"
-    );
-    assert_eq!(
-        at(&game, 5, 101, 2),
-        "minecraft:redstone_wire[east=side,north=none,power=15,south=none,west=side]"
-    );
+    game.with_turn(|game, lp| {
+        run(
+            game,
+            lp,
+            &[
+                "setblock 5 100 2 glass",
+                "setblock 5 101 2 redstone_wire",
+                "setblock 6 101 2 redstone_wall_torch[facing=south]",
+            ],
+        );
+        assert_eq!(
+            at(game, lp, 6, 101, 2),
+            "minecraft:redstone_wall_torch[facing=south,lit=true]"
+        );
+        assert_eq!(
+            at(game, lp, 5, 101, 2),
+            "minecraft:redstone_wire[east=side,north=none,power=15,south=none,west=side]"
+        );
+    });
 }
 
 /// `handleSetCommandBlock` edits the block entity through
@@ -128,23 +150,28 @@ fn a_torch_that_stays_connects_the_wire_in_a_line_and_powers_it() {
 fn editing_a_command_block_marks_its_chunk() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    run(&mut game, &["setblock 5 100 2 command_block[facing=up]"]);
-    game.world.modified.clear();
-    if let Some(log) = game.world.block_log.as_mut() {
-        log.clear();
-    }
-    game.apply_command_block(&sunrise_gameplay_common::command_blocks::CommandBlockEdit {
-        pos: (5, 100, 2),
-        command: "say hi".into(),
-        track_output: false,
-        mode: sunrise_level::command_block::Mode::Redstone,
-        conditional: false,
-        auto: false,
+    game.with_turn(|game, lp| {
+        run(game, lp, &["setblock 5 100 2 command_block[facing=up]"]);
+        lp.common.lv.world.modified.clear();
+        if let Some(log) = lp.common.lv.world.block_log.as_mut() {
+            log.clear();
+        }
+        game.apply_command_block(
+            lp,
+            &sunrise_gameplay_common::command_blocks::CommandBlockEdit {
+                pos: (5, 100, 2),
+                command: "say hi".into(),
+                track_output: false,
+                mode: sunrise_level::command_block::Mode::Redstone,
+                conditional: false,
+                auto: false,
+            },
+        );
+        assert!(
+            lp.common.lv.world.modified.contains(&(0, 0)),
+            "the edited command block's chunk is dirty"
+        );
     });
-    assert!(
-        game.world.modified.contains(&(0, 0)),
-        "the edited command block's chunk is dirty"
-    );
 }
 
 /// `TestBlock.ownSignal` reads the block state's `mode`, not the block
@@ -155,13 +182,16 @@ fn editing_a_command_block_marks_its_chunk() {
 fn a_test_block_reads_the_state_mode_for_its_own_signal() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    run(&mut game, &["setblock 5 100 2 test_block[mode=start]"]);
-    assert!(game.run_command("data merge block 5 100 2 {mode:\"fail\",powered:1b}"));
-    let pos = BlockPos::new(5, 100, 2);
-    let state = game.world.block(5, 100, 2);
-    let signal =
-        game.with_level(|_, level, _| level.block_entity_signal(pos, state, Direction::North));
-    assert_eq!(signal, 15, "the state says start and the entity is powered");
+    game.with_turn(|game, lp| {
+        run(game, lp, &["setblock 5 100 2 test_block[mode=start]"]);
+        assert!(game.run_command(lp, "data merge block 5 100 2 {mode:\"fail\",powered:1b}"));
+        let pos = BlockPos::new(5, 100, 2);
+        let state = lp.common.lv.world.block(5, 100, 2);
+        let signal = game.with_level(lp, |_, level, _| {
+            level.block_entity_signal(pos, state, Direction::North)
+        });
+        assert_eq!(signal, 15, "the state says start and the entity is powered");
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

@@ -1,0 +1,3 @@
+ids = ["handle:EntityRef::set_pose"]
+why = "A mod can set an entity's pose as Entity.setPose does (EntityRef::set_pose), for example to lay a mob down or make an entity crawl: it goes out to the clients as the synched DATA_POSE and the entity's box and eye height follow getDimensions(pose) at once. A player's pose is recomputed every tick (Player.updatePlayerPose), so the pose lasts one tick unless the mod holds it, which keeps updatePlayerPose from replacing it until a later call without hold releases it."
+migrate = "Nothing to change. Call set_pose(host, pose, hold) on a server; pass hold = true to keep a player in the pose, and set Standing without hold to release it."

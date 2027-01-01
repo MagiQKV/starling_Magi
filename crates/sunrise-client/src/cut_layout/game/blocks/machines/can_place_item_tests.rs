@@ -76,48 +76,57 @@ fn with_filter(test: impl FnOnce(&[ModEntry])) {
 fn fixture(test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>)) {
     with_filter(|_| {
         with_game(|game| {
-            game.world.chunks.insert(
-                (0, 0),
-                Arc::new({
-                    let mut chunk = Chunk::empty(0, 0);
-                    chunk.lit = true; // a FULL read of a hand-made column finds it ready
-                    chunk
-                }),
-            );
-            game.block_ticks
-                .add_empty_chunk(ChunkPos::new(0, 0))
-                .unwrap();
-            let barrel = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:barrel")
-                .unwrap();
-            game.world
-                .set(TARGET.0, TARGET.1, TARGET.2, barrel)
-                .unwrap();
-            game.world.block_entities.set_mod_containers(
-                [(
-                    barrel.0,
-                    Arc::new(ModContainer {
-                        slots: 3,
-                        faces: std::array::from_fn(|_| vec![0, 1, 2]),
-                        inputs: vec![0, 1, 2],
-                        insert_rules: vec![
-                            ModContainerInsertRule::Any,
-                            ModContainerInsertRule::OnlyWhenEmpty,
-                        ],
-                        ..Default::default()
+            game.with_turn(|game, lp| {
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    Arc::new({
+                        let mut chunk = Chunk::empty(0, 0);
+                        chunk.lit = true; // a FULL read of a hand-made column finds it ready
+                        chunk
                     }),
-                )]
-                .into_iter()
-                .collect(),
-            );
-            let mut entity = ModBlockEntity::new("admission:filtered".into(), Default::default());
-            entity.items = vec![None; 3];
-            game.world
-                .block_entities
-                .insert(TARGET, BlockEntity::Mod(Box::new(entity)));
+                );
+                lp.common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(ChunkPos::new(0, 0))
+                    .unwrap();
+                let barrel = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:barrel")
+                    .unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .set(TARGET.0, TARGET.1, TARGET.2, barrel)
+                    .unwrap();
+                lp.common.lv.world.block_entities.set_mod_containers(
+                    [(
+                        barrel.0,
+                        Arc::new(ModContainer {
+                            slots: 3,
+                            faces: std::array::from_fn(|_| vec![0, 1, 2]),
+                            inputs: vec![0, 1, 2],
+                            insert_rules: vec![
+                                ModContainerInsertRule::Any,
+                                ModContainerInsertRule::OnlyWhenEmpty,
+                            ],
+                            ..Default::default()
+                        }),
+                    )]
+                    .into_iter()
+                    .collect(),
+                );
+                let mut entity =
+                    ModBlockEntity::new("admission:filtered".into(), Default::default());
+                entity.items = vec![None; 3];
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .insert(TARGET, BlockEntity::Mod(Box::new(entity)));
+            });
             test(game);
         });
     });
@@ -125,6 +134,7 @@ fn fixture(test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>)) {
 
 fn source(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     block: &str,
     slots: usize,
 ) -> BlockStateId {
@@ -139,17 +149,26 @@ fn source(
                 .collect(),
         })
         .unwrap();
-    game.world.set(ABOVE.0, ABOVE.1, ABOVE.2, state).unwrap();
+    lp.common
+        .lv
+        .world
+        .set(ABOVE.0, ABOVE.1, ABOVE.2, state)
+        .unwrap();
     let mut items = vec![None; slots];
     items[0] = Some(ItemStack::new("minecraft:stone", 2));
-    game.world
+    lp.common
+        .lv
+        .world
         .block_entities
         .insert(ABOVE, BlockEntity::Chest(items));
     state
 }
 
-fn target<'a>(game: &'a sunrise_gameplay::game::ServerGame<'_>) -> &'a ModBlockEntity {
-    let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get(&TARGET) else {
+fn target<'a>(
+    _game: &'a sunrise_gameplay::game::ServerGame<'_>,
+    lp: &'a sunrise_gameplay::game::server_side::ServerTurn,
+) -> &'a ModBlockEntity {
+    let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&TARGET) else {
         panic!("expected mod block entity");
     };
     entity
@@ -159,32 +178,44 @@ fn target<'a>(game: &'a sunrise_gameplay::game::ServerGame<'_>) -> &'a ModBlockE
 #[ignore = "daily"]
 fn hopper_skips_a_refused_slot_and_preserves_the_stack_if_all_refuse() {
     fixture(|game| {
-        source(game, "minecraft:hopper", HOPPER_SLOTS);
-        game.tick_hopper(ABOVE);
-        assert_eq!(
-            target(game).items,
-            [None, Some(ItemStack::new("minecraft:stone", 1)), None]
-        );
-        let BlockEntity::Mod(entity) = game.world.block_entities.get_mut(&TARGET).unwrap() else {
-            unreachable!();
-        };
-        entity.data = vec![1];
-        let before = (entity.items.clone(), entity.revision());
-        let source_before = game
-            .world
-            .block_entities
-            .get(&ABOVE)
-            .unwrap()
-            .slots()
-            .to_vec();
-        game.server.hoppers.get_mut(&ABOVE).unwrap().cooldown = 0;
-        game.tick_hopper(ABOVE);
-        assert_eq!(
-            game.world.block_entities.get(&ABOVE).unwrap().slots(),
-            source_before
-        );
-        assert_eq!(target(game).items, before.0);
-        assert_eq!(target(game).revision(), before.1);
+        game.with_turn(|game, lp| {
+            source(game, lp, "minecraft:hopper", HOPPER_SLOTS);
+            game.tick_hopper(lp, ABOVE);
+            assert_eq!(
+                target(game, lp).items,
+                [None, Some(ItemStack::new("minecraft:stone", 1)), None]
+            );
+            let BlockEntity::Mod(entity) =
+                lp.common.lv.world.block_entities.get_mut(&TARGET).unwrap()
+            else {
+                unreachable!();
+            };
+            entity.data = vec![1];
+            let before = (entity.items.clone(), entity.revision());
+            let source_before = lp
+                .common
+                .lv
+                .world
+                .block_entities
+                .get(&ABOVE)
+                .unwrap()
+                .slots()
+                .to_vec();
+            lp.lv.hoppers.get_mut(&ABOVE).unwrap().cooldown = 0;
+            game.tick_hopper(lp, ABOVE);
+            assert_eq!(
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .get(&ABOVE)
+                    .unwrap()
+                    .slots(),
+                source_before
+            );
+            assert_eq!(target(game, lp).items, before.0);
+            assert_eq!(target(game, lp).revision(), before.1);
+        });
     });
 }
 
@@ -192,64 +223,68 @@ fn hopper_skips_a_refused_slot_and_preserves_the_stack_if_all_refuse() {
 #[ignore = "daily"]
 fn shared_admission_part_distinguishes_blocks_and_current_state() {
     fixture(|game| {
-        let registry = game.pack.assets.registry;
-        let closed = registry.default_state("minecraft:barrel").unwrap();
-        let open = registry
-            .resolve(&sunrise_world::chunk::BlockState {
-                name: "minecraft:barrel".to_owned(),
-                properties: [("open".to_owned(), "true".to_owned())]
-                    .into_iter()
-                    .collect(),
-            })
-            .unwrap();
-        let chest = registry.default_state("minecraft:chest").unwrap();
-        let other = (TARGET.0 + 1, TARGET.1, TARGET.2);
-        game.world.block_entities.set_mod_containers(
-            [closed, open, chest]
-                .into_iter()
-                .map(|state| {
-                    (
-                        state.0,
-                        Arc::new(ModContainer {
-                            slots: 1,
-                            inputs: vec![0],
-                            ..Default::default()
-                        }),
-                    )
+        game.with_turn(|game, lp| {
+            let registry = game.pack.assets.registry;
+            let closed = registry.default_state("minecraft:barrel").unwrap();
+            let open = registry
+                .resolve(&sunrise_world::chunk::BlockState {
+                    name: "minecraft:barrel".to_owned(),
+                    properties: [("open".to_owned(), "true".to_owned())]
+                        .into_iter()
+                        .collect(),
                 })
-                .collect(),
-        );
-        for (pos, state) in [(TARGET, closed), (other, open)] {
-            game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-            let entity = ModBlockEntity::new(
-                "admission:filtered".into(),
-                ModBlockEntityFields {
-                    items: vec![None],
-                    data: vec![5],
-                    ..Default::default()
-                },
+                .unwrap();
+            let chest = registry.default_state("minecraft:chest").unwrap();
+            let other = (TARGET.0 + 1, TARGET.1, TARGET.2);
+            lp.common.lv.world.block_entities.set_mod_containers(
+                [closed, open, chest]
+                    .into_iter()
+                    .map(|state| {
+                        (
+                            state.0,
+                            Arc::new(ModContainer {
+                                slots: 1,
+                                inputs: vec![0],
+                                ..Default::default()
+                            }),
+                        )
+                    })
+                    .collect(),
             );
-            game.world
-                .block_entities
-                .insert(pos, BlockEntity::Mod(Box::new(entity)));
-        }
-        let mut attempt = PlacementAttempt::default();
-        let stack = ItemStack::new("minecraft:stone", 1);
-        for (pos, state, expected) in [
-            (TARGET, closed, false),
-            (TARGET, open, true),
-            (other, open, false),
-            (TARGET, chest, false),
-        ] {
-            game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-            let containers = game.containers();
-            let view = containers.view(pos, false).unwrap();
-            assert_eq!(
-                containers.can_place(&view, 0, &stack, PlacementQuery::Offer(&mut attempt)),
-                expected,
-                "at {pos:?} with {state:?}",
-            );
-        }
+            for (pos, state) in [(TARGET, closed), (other, open)] {
+                lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                let entity = ModBlockEntity::new(
+                    "admission:filtered".into(),
+                    ModBlockEntityFields {
+                        items: vec![None],
+                        data: vec![5],
+                        ..Default::default()
+                    },
+                );
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .insert(pos, BlockEntity::Mod(Box::new(entity)));
+            }
+            let mut attempt = PlacementAttempt::default();
+            let stack = ItemStack::new("minecraft:stone", 1);
+            for (pos, state, expected) in [
+                (TARGET, closed, false),
+                (TARGET, open, true),
+                (other, open, false),
+                (TARGET, chest, false),
+            ] {
+                lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                let containers = game.containers(lp);
+                let view = containers.view(pos, false).unwrap();
+                assert_eq!(
+                    containers.can_place(&view, 0, &stack, PlacementQuery::Offer(&mut attempt)),
+                    expected,
+                    "at {pos:?} with {state:?}",
+                );
+            }
+        })
     });
 }
 
@@ -257,18 +292,26 @@ fn shared_admission_part_distinguishes_blocks_and_current_state() {
 #[ignore = "daily"]
 fn dropper_skips_a_refused_slot() {
     fixture(|game| {
-        let state = source(game, "minecraft:dropper", 9);
-        game.dispense_from(BlockPos::new(ABOVE.0, ABOVE.1, ABOVE.2), state)
-            .unwrap();
-        assert_eq!(
-            target(game).items,
-            [None, Some(ItemStack::new("minecraft:stone", 1)), None]
-        );
-        assert_eq!(
-            game.world.block_entities.get(&ABOVE).unwrap().slots()[0],
-            Some(ItemStack::new("minecraft:stone", 1))
-        );
-        assert!(game.entities.dropped.is_empty());
+        game.with_turn(|game, lp| {
+            let state = source(game, lp, "minecraft:dropper", 9);
+            game.dispense_from(lp, BlockPos::new(ABOVE.0, ABOVE.1, ABOVE.2), state)
+                .unwrap();
+            assert_eq!(
+                target(game, lp).items,
+                [None, Some(ItemStack::new("minecraft:stone", 1)), None]
+            );
+            assert_eq!(
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .get(&ABOVE)
+                    .unwrap()
+                    .slots()[0],
+                Some(ItemStack::new("minecraft:stone", 1))
+            );
+            assert!(lp.common.lv.bodies.items.iter().len() == 0);
+        });
     });
 }
 
@@ -276,29 +319,49 @@ fn dropper_skips_a_refused_slot() {
 #[ignore = "daily"]
 fn default_items_insert_checks_admission_and_overrides_the_declared_rule() {
     fixture(|game| {
-        let level = game.level("minecraft:overworld").unwrap();
-        let at = [TARGET.0, TARGET.1, TARGET.2];
-        let handler = level
-            .capability(game, &ITEMS, at, Some(Direction::Up))
-            .unwrap();
-        let stack = ItemStack::new("minecraft:stone", 1);
-        use sunrise_gameplay_common::game::api_values::TryIntoApi;
-        let resource = ItemResource::of(&stack.try_into_api().unwrap());
-        assert_eq!(
-            game.storage_transaction(|host, tx| {
-                let first = handler.insert(host, tx, &resource, 2).map_err(|_| ())?;
-                // Slot 1's declared OnlyWhenEmpty would refuse this subsequent insert.
-                let second = handler
-                    .insert_at(host, tx, 1, &resource, 1)
-                    .map_err(|_| ())?;
-                Ok::<_, ()>((first, second))
-            }),
-            Ok((2, 1))
-        );
-        assert_eq!(
-            target(game).items,
-            [None, Some(ItemStack::new("minecraft:stone", 3)), None]
-        );
+        game.with_turn(|game, lp| {
+            let level = game.level(lp, "minecraft:overworld").unwrap();
+            let at = [TARGET.0, TARGET.1, TARGET.2];
+            let handler = level
+                .capability(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    &ITEMS,
+                    at,
+                    Some(Direction::Up),
+                )
+                .unwrap();
+            let stack = ItemStack::new("minecraft:stone", 1);
+            use sunrise_gameplay_common::game::api_values::TryIntoApi;
+            let resource = ItemResource::of(&stack.try_into_api().unwrap());
+            assert_eq!(
+                game.storage_transaction(lp, |host, lp, tx| {
+                    let first = handler
+                        .insert(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: host, lp },
+                            tx,
+                            &resource,
+                            2,
+                        )
+                        .map_err(|_| ())?;
+                    // Slot 1's declared OnlyWhenEmpty would refuse this subsequent insert.
+                    let second = handler
+                        .insert_at(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: host, lp },
+                            tx,
+                            1,
+                            &resource,
+                            1,
+                        )
+                        .map_err(|_| ())?;
+                    Ok::<_, ()>((first, second))
+                }),
+                Ok((2, 1))
+            );
+            assert_eq!(
+                target(game, lp).items,
+                [None, Some(ItemStack::new("minecraft:stone", 3)), None]
+            );
+        });
     });
 }
 
@@ -306,40 +369,57 @@ fn default_items_insert_checks_admission_and_overrides_the_declared_rule() {
 #[ignore = "daily"]
 fn refusing_a_capability_insert_does_not_journal_the_slot() {
     fixture(|game| {
-        let level = game.level("minecraft:overworld").unwrap();
-        let at = [TARGET.0, TARGET.1, TARGET.2];
-        let handler = level
-            .capability(game, &ITEMS, at, Some(Direction::Up))
-            .unwrap();
-        use sunrise_gameplay_common::game::api_values::TryIntoApi;
-        let resource =
-            ItemResource::of(&ItemStack::new("minecraft:stone", 1).try_into_api().unwrap());
-        let before = (target(game).revision(), game.transactions.writes());
-        let aborted = game.storage_transaction(|game, tx| {
-            assert_eq!(handler.insert_at(game, tx, 0, &resource, 1), Ok(0));
+        game.with_turn(|game, lp| {
+            let level = game.level(lp, "minecraft:overworld").unwrap();
+            let at = [TARGET.0, TARGET.1, TARGET.2];
+            let handler = level
+                .capability(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    &ITEMS,
+                    at,
+                    Some(Direction::Up),
+                )
+                .unwrap();
+            use sunrise_gameplay_common::game::api_values::TryIntoApi;
+            let resource =
+                ItemResource::of(&ItemStack::new("minecraft:stone", 1).try_into_api().unwrap());
+            let before = (target(game, lp).revision(), game.transactions.writes());
+            let aborted = game.storage_transaction(lp, |game, lp, tx| {
+                assert_eq!(
+                    handler.insert_at(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        tx,
+                        0,
+                        &resource,
+                        1
+                    ),
+                    Ok(0)
+                );
+                assert_eq!(
+                    sunrise_gameplay_common::game::transactions::TransactionsGameExt::journal_kept(
+                        game
+                    ),
+                    (0, 0)
+                );
+                Err::<(), ()>(())
+            });
+            assert_eq!(aborted, Err(()));
+            assert_eq!(target(game, lp).items, [None, None, None]);
             assert_eq!(
-                sunrise_gameplay_common::game::transactions::TransactionsGameExt::journal_kept(
-                    game
-                ),
-                (0, 0)
+                (target(game, lp).revision(), game.transactions.writes()),
+                before
             );
-            Err::<(), ()>(())
         });
-        assert_eq!(aborted, Err(()));
-        assert_eq!(target(game).items, [None, None, None]);
-        assert_eq!(
-            (target(game).revision(), game.transactions.writes()),
-            before
-        );
     });
 }
 
 fn prepare_counted_admission(
-    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    _game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     mode: i32,
     counts: [u32; 3],
 ) -> ItemResource {
-    let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get_mut(&TARGET) else {
+    let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get_mut(&TARGET) else {
         unreachable!();
     };
     entity.data = vec![mode];
@@ -354,58 +434,110 @@ fn prepare_counted_admission(
 #[ignore = "daily"]
 fn admission_checks_the_offer_before_clamping_to_room() {
     fixture(|game| {
-        let resource = prepare_counted_admission(game, 3, [64, 64, 63]);
-        let level = game.level("minecraft:overworld").unwrap();
-        let at = [TARGET.0, TARGET.1, TARGET.2];
-        let items = level
-            .capability(game, &ITEMS, at, Some(Direction::Up))
-            .unwrap();
-        let storage = level
-            .capability(game, &STORAGE, at, Some(Direction::Up))
-            .unwrap();
-        assert_eq!(
-            game.storage_transaction(|game, tx| {
-                let indexed = items.insert_at(game, tx, 2, &resource, 2).map_err(|_| ())?;
-                let by_kind = storage.insert(game, tx, &resource, 2).map_err(|_| ())?;
-                Ok::<_, ()>((indexed, by_kind))
-            }),
-            Ok((0, 0))
-        );
-        assert_eq!(
-            target(game).items[2],
-            Some(ItemStack::new("minecraft:stone", 63))
-        );
+        game.with_turn(|game, lp| {
+            let resource = prepare_counted_admission(game, lp, 3, [64, 64, 63]);
+            let level = game.level(lp, "minecraft:overworld").unwrap();
+            let at = [TARGET.0, TARGET.1, TARGET.2];
+            let items = level
+                .capability(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    &ITEMS,
+                    at,
+                    Some(Direction::Up),
+                )
+                .unwrap();
+            let storage = level
+                .capability(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    &STORAGE,
+                    at,
+                    Some(Direction::Up),
+                )
+                .unwrap();
+            assert_eq!(
+                game.storage_transaction(lp, |game, lp, tx| {
+                    let indexed = items
+                        .insert_at(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            tx,
+                            2,
+                            &resource,
+                            2,
+                        )
+                        .map_err(|_| ())?;
+                    let by_kind = storage
+                        .insert(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            tx,
+                            &resource,
+                            2,
+                        )
+                        .map_err(|_| ())?;
+                    Ok::<_, ()>((indexed, by_kind))
+                }),
+                Ok((0, 0))
+            );
+            assert_eq!(
+                target(game, lp).items[2],
+                Some(ItemStack::new("minecraft:stone", 63))
+            );
+        });
     });
 }
 
 fn transfer_to_filtered_container(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     resource: &ItemResource,
     amount: u64,
 ) {
-    source(game, "minecraft:hopper", HOPPER_SLOTS);
-    let level = game.level("minecraft:overworld").unwrap();
+    source(game, lp, "minecraft:hopper", HOPPER_SLOTS);
+    let level = game.level(lp, "minecraft:overworld").unwrap();
     let from = level
-        .capability(game, &STORAGE, [ABOVE.0, ABOVE.1, ABOVE.2], None)
+        .capability(
+            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+            &STORAGE,
+            [ABOVE.0, ABOVE.1, ABOVE.2],
+            None,
+        )
         .unwrap();
     let to = level
         .capability(
-            game,
+            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
             &STORAGE,
             [TARGET.0, TARGET.1, TARGET.2],
             Some(Direction::Up),
         )
         .unwrap();
-    assert_eq!(to.space_for(game, resource), Ok(amount));
     assert_eq!(
-        game.storage_transaction(|game, tx| {
-            mod_api::transfer(game, &from, &to, resource, amount, tx)
+        to.space_for(
+            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+            resource
+        ),
+        Ok(amount)
+    );
+    assert_eq!(
+        game.storage_transaction(lp, |game, lp, tx| {
+            mod_api::transfer(
+                &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                &from,
+                &to,
+                resource,
+                amount,
+                tx,
+            )
         }),
         Ok(amount)
     );
-    assert_eq!(from.amount(game, resource), Ok(2 - amount));
     assert_eq!(
-        target(game).items,
+        from.amount(
+            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+            resource
+        ),
+        Ok(2 - amount)
+    );
+    assert_eq!(
+        target(game, lp).items,
         vec![Some(ItemStack::new("minecraft:stone", 64)); 3]
     );
 }
@@ -414,8 +546,10 @@ fn transfer_to_filtered_container(
 #[ignore = "daily"]
 fn storage_transfer_can_insert_into_a_slot_that_only_admits_one() {
     fixture(|game| {
-        let resource = prepare_counted_admission(game, 3, [64, 64, 63]);
-        transfer_to_filtered_container(game, &resource, 1);
+        game.with_turn(|game, lp| {
+            let resource = prepare_counted_admission(game, lp, 3, [64, 64, 63]);
+            transfer_to_filtered_container(game, lp, &resource, 1);
+        });
     });
 }
 
@@ -423,9 +557,11 @@ fn storage_transfer_can_insert_into_a_slot_that_only_admits_one() {
 #[ignore = "daily"]
 fn storage_transfer_can_insert_two_despite_a_declared_rule_the_part_replaces() {
     fixture(|game| {
-        // The only slot with room declares OnlyWhenEmpty, but the part admits exactly two.
-        let resource = prepare_counted_admission(game, 4, [64, 62, 64]);
-        transfer_to_filtered_container(game, &resource, 2);
+        game.with_turn(|game, lp| {
+            // The only slot with room declares OnlyWhenEmpty, but the part admits exactly two.
+            let resource = prepare_counted_admission(game, lp, 4, [64, 62, 64]);
+            transfer_to_filtered_container(game, lp, &resource, 2);
+        });
     });
 }
 
@@ -433,32 +569,38 @@ fn storage_transfer_can_insert_two_despite_a_declared_rule_the_part_replaces() {
 #[ignore = "daily"]
 fn unrepresentable_hook_inputs_refuse_insertion_instead_of_using_any() {
     fixture(|game| {
-        let stone = ItemStack::new("minecraft:stone", 1);
-        let entity = target(game);
-        let mut attempt = PlacementAttempt::default();
-        let unloaded = World::new(BlockStateId(u32::MAX), 0);
-        assert_eq!(
-            attempt.ask(&game.world, TARGET, entity, 1, &stone),
-            Some(true)
-        );
-        assert_eq!(
-            attempt.ask(&unloaded, TARGET, entity, 1, &stone),
-            Some(false)
-        );
+        game.with_turn(|game, lp| {
+            let stone = ItemStack::new("minecraft:stone", 1);
+            let entity = target(game, lp);
+            let mut attempt = PlacementAttempt::default();
+            let unloaded = World::new(BlockStateId(u32::MAX), 0);
+            assert_eq!(
+                attempt.ask(&lp.common.lv.world, TARGET, entity, 1, &stone),
+                Some(true)
+            );
+            assert_eq!(
+                attempt.ask(&unloaded, TARGET, entity, 1, &stone),
+                Some(false)
+            );
 
-        let view = game.containers().view(TARGET, false).unwrap();
-        let unknown = ItemStack::new("admission:not_registered", 1);
-        assert_eq!(
-            game.add_item(None, &view, unknown.clone(), None),
-            Some(unknown.clone())
-        );
-        assert_eq!(target(game).items, [None, None, None]);
-        let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get_mut(&TARGET) else {
-            unreachable!();
-        };
-        entity.items[2] = Some(unknown.clone());
-        assert_eq!(game.add_item(None, &view, stone.clone(), None), Some(stone));
-        assert_eq!(target(game).items, [None, None, Some(unknown)]);
+            let view = game.containers(lp).view(TARGET, false).unwrap();
+            let unknown = ItemStack::new("admission:not_registered", 1);
+            assert_eq!(
+                game.add_item(lp, None, &view, unknown.clone(), None),
+                Some(unknown.clone())
+            );
+            assert_eq!(target(game, lp).items, [None, None, None]);
+            let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get_mut(&TARGET)
+            else {
+                unreachable!();
+            };
+            entity.items[2] = Some(unknown.clone());
+            assert_eq!(
+                game.add_item(lp, None, &view, stone.clone(), None),
+                Some(stone)
+            );
+            assert_eq!(target(game, lp).items, [None, None, Some(unknown)]);
+        });
     });
 }
 
@@ -466,23 +608,35 @@ fn unrepresentable_hook_inputs_refuse_insertion_instead_of_using_any() {
 #[ignore = "daily"]
 fn storage_rechecks_the_entity_after_an_accepted_write_in_the_same_attempt() {
     fixture(|game| {
-        let level = game.level("minecraft:overworld").unwrap();
-        let at = [TARGET.0, TARGET.1, TARGET.2];
-        let handler = level
-            .capability(game, &STORAGE, at, Some(Direction::Up))
-            .unwrap();
-        use sunrise_gameplay_common::game::api_values::TryIntoApi;
-        let resource =
-            ItemResource::of(&ItemStack::new("minecraft:stone", 1).try_into_api().unwrap());
-        assert_eq!(
-            game.storage_transaction(|host, tx| handler.insert(host, tx, &resource, 65)),
-            Ok(64)
-        );
-        // Slot 2 would take the remainder if the query still saw slot 1 empty.
-        assert_eq!(
-            target(game).items,
-            [None, Some(ItemStack::new("minecraft:stone", 64)), None]
-        );
+        game.with_turn(|game, lp| {
+            let level = game.level(lp, "minecraft:overworld").unwrap();
+            let at = [TARGET.0, TARGET.1, TARGET.2];
+            let handler = level
+                .capability(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    &STORAGE,
+                    at,
+                    Some(Direction::Up),
+                )
+                .unwrap();
+            use sunrise_gameplay_common::game::api_values::TryIntoApi;
+            let resource =
+                ItemResource::of(&ItemStack::new("minecraft:stone", 1).try_into_api().unwrap());
+            assert_eq!(
+                game.storage_transaction(lp, |host, lp, tx| handler.insert(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: host, lp },
+                    tx,
+                    &resource,
+                    65
+                )),
+                Ok(64)
+            );
+            // Slot 2 would take the remainder if the query still saw slot 1 empty.
+            assert_eq!(
+                target(game, lp).items,
+                [None, Some(ItemStack::new("minecraft:stone", 64)), None]
+            );
+        });
     });
 }
 
@@ -490,19 +644,21 @@ fn storage_rechecks_the_entity_after_an_accepted_write_in_the_same_attempt() {
 #[ignore = "daily"]
 fn loot_replace_block_uses_the_container_rule_for_each_slot() {
     fixture(|game| {
+        game.with_turn(|game, lp| {
         game.build_registries();
-        let result = |game: &mut sunrise_gameplay::game::ServerGame<'_>, slot| {
-            game.as_console(|game| game.run_command(&format!(
+        let result = |game: &mut sunrise_gameplay::game::ServerGame<'_>, lp: &mut sunrise_gameplay::game::server_side::ServerTurn, slot| {
+            game.as_console(lp, |game, lp| game.run_command(lp, &format!(
             r#"loot replace block 8 64 8 container.{slot} 1 loot {{"pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item","name":"minecraft:stone"}}]}}]}}"#
         )))
         };
-        result(game, 0);
-        assert!(target(game).items.iter().all(Option::is_none));
-        assert!(result(game, 1));
+        result(game, lp, 0);
+        assert!(target(game, lp).items.iter().all(Option::is_none));
+        assert!(result(game, lp, 1));
         assert_eq!(
-            target(game).items,
+            target(game, lp).items,
             [None, Some(ItemStack::new("minecraft:stone", 1)), None]
         );
+    });
     });
 }
 
@@ -510,26 +666,29 @@ fn loot_replace_block_uses_the_container_rule_for_each_slot() {
 #[ignore = "daily"]
 fn no_answer_falls_back_to_the_declared_insert_rule() {
     fixture(|game| {
-        let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get_mut(&TARGET) else {
-            unreachable!();
-        };
-        entity.data = vec![2];
-        let c = game.containers();
-        let view = c.view(TARGET, false).unwrap();
-        let offered = ItemStack::new("minecraft:stone", 1);
-        assert!(c.can_place(
-            &view,
-            1,
-            &offered,
-            PlacementQuery::Offer(&mut PlacementAttempt::default())
-        ));
-        *game.slot_mut_at(&view, 1).unwrap() = Some(offered.clone());
-        assert!(!game.containers().can_place(
-            &view,
-            1,
-            &offered,
-            PlacementQuery::Offer(&mut PlacementAttempt::default()),
-        ));
+        game.with_turn(|game, lp| {
+            let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get_mut(&TARGET)
+            else {
+                unreachable!();
+            };
+            entity.data = vec![2];
+            let c = game.containers(lp);
+            let view = c.view(TARGET, false).unwrap();
+            let offered = ItemStack::new("minecraft:stone", 1);
+            assert!(c.can_place(
+                &view,
+                1,
+                &offered,
+                PlacementQuery::Offer(&mut PlacementAttempt::default())
+            ));
+            *game.slot_mut_at(lp, &view, 1).unwrap() = Some(offered.clone());
+            assert!(!game.containers(lp).can_place(
+                &view,
+                1,
+                &offered,
+                PlacementQuery::Offer(&mut PlacementAttempt::default()),
+            ));
+        });
     });
 }
 

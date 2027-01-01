@@ -17,7 +17,12 @@ fn visual_read_uses_live_translations_styles_and_bidi_outside_drawing() {
         "cut_layout::game::native_hooks::client_visual_text::tests::visual_read_uses_live_translations_styles_and_bidi_outside_drawing",
         || {
             crate::game::native_entity_refs::tests::with_client_game(|game| {
-                check_visual_reads(game)
+                game.with_here(|game, lp| {
+                    check_visual_reads(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                        g: game,
+                        lp: &*lp,
+                    })
+                })
             })
         },
     );

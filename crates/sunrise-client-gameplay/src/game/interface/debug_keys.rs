@@ -44,6 +44,7 @@ pub(in crate::game::client_side) fn warm_debug_cpu() {
 #[cfg(feature = "client")]
 pub struct Host<'g, 'a> {
     game: &'g mut crate::game::ClientGame<'a>,
+    lp: &'g mut crate::game::ClientTurn,
 }
 
 #[cfg(feature = "client")]
@@ -62,13 +63,13 @@ impl DebugHost for Host<'_, '_> {
         if without_menu && g.client.screen == Screen::Playing {
             g.client.pause_menu = !g.has_singleplayer_server() || g.is_published();
             g.client.pause_focus = None;
-            g.set_screen(Screen::Paused);
-            g.capture(false);
-            g.set_client_mining(None);
+            g.set_screen(self.lp, Screen::Paused);
+            g.capture(self.lp, false);
+            g.set_client_mining(self.lp, None);
         }
     }
     fn debug_action(&mut self, action: DebugAction, shift: bool) -> bool {
-        self.game.run_debug_action(action, shift)
+        self.game.run_debug_action(self.lp, action, shift)
     }
 }
 
@@ -120,13 +121,18 @@ impl crate::game::ClientGame<'_> {
     /// A physical key event (already in `physical_keys`) before the game's
     /// own handling. Returns true when it is used up (a debug combination,
     /// F3 itself, F3+Escape).
-    pub fn debug_key(&mut self, key: KeyCode, action: KeyAction) -> bool {
+    pub fn debug_key(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: KeyCode,
+        action: KeyAction,
+    ) -> bool {
         let Some(name) = keybinds::key_name(key) else {
             return false;
         };
         let pressed = action != KeyAction::Release;
         let switcher_open = self.client.screen == Screen::GameModeSwitcher;
-        if switcher_open && self.context_menu_open() {
+        if switcher_open && self.context_menu_open(lp) {
             if !pressed {
                 self.debug_key_release_cleanup(key);
             }
@@ -138,12 +144,12 @@ impl crate::game::ClientGame<'_> {
                     switcher.cycle();
                 }
             } else if key == KeyCode::Escape {
-                self.close_gamemode_switcher(false);
+                self.close_gamemode_switcher(lp, false);
             } else if name == self.client.settings.keys.get("key.debug.debugOptions") {
                 // The debug options screen interrupts the switcher too
                 // (`canInterruptScreen`): it closes, then F6 opens over the game.
-                self.close_gamemode_switcher(false);
-                self.toggle_debug_options();
+                self.close_gamemode_switcher(lp, false);
+                self.toggle_debug_options(lp);
             } else if matches!(key, KeyCode::F2 | KeyCode::F11) {
                 return false;
             }
@@ -164,8 +170,8 @@ impl crate::game::ClientGame<'_> {
             || self.client.book.is_some()
             || (self.client.screen == Screen::Creative
                 && self.client.creative_screen.0.tab().search)
-            || self.recipe_search_focused()
-            || self.station_typing()
+            || self.recipe_search_focused(lp)
+            || self.station_typing(lp)
             || (self.title_input_active()
                 && self
                     .client
@@ -207,7 +213,10 @@ impl crate::game::ClientGame<'_> {
         let mut keys = std::mem::take(&mut self.client.debug_keys);
         let modifier_was_down = keys.modifier_down;
         let to_game = keys.key_press(
-            &mut Host { game: self },
+            &mut Host {
+                game: self,
+                lp: &mut *lp,
+            },
             &binds,
             name,
             action,
@@ -218,7 +227,7 @@ impl crate::game::ClientGame<'_> {
         self.client.debug_keys = keys;
         if switcher_open {
             if name == binds.get("key.debug.modifier") {
-                self.close_gamemode_switcher(true);
+                self.close_gamemode_switcher(lp, true);
                 return true;
             }
             return false;
@@ -247,7 +256,10 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `KeyboardHandler.tick`: the debug crash countdown.
-    pub(in crate::game::client_side) fn tick_debug_keys(&mut self) -> Result<()> {
+    pub(in crate::game::client_side) fn tick_debug_keys(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Result<()> {
         let now = self.debug_millis();
         match self.client.debug_keys.tick(now) {
             None => {}
@@ -256,17 +268,17 @@ impl crate::game::ClientGame<'_> {
                     self.key_text("key.debug.modifier"),
                     self.key_text("key.debug.crash"),
                 ];
-                self.debug_feedback(Text::translate("debug.crash.message", &args));
+                self.debug_feedback(lp, Text::translate("debug.crash.message", &args));
             }
-            Some(CrashNotice::Warning(seconds)) => self.debug_warning(Text::translate(
-                "debug.crash.warning",
-                &[Text::literal(seconds.to_string())],
-            )),
+            Some(CrashNotice::Warning(seconds)) => self.debug_warning(
+                lp,
+                Text::translate("debug.crash.warning", &[Text::literal(seconds.to_string())]),
+            ),
             Some(CrashNotice::Crash) => {
                 // Minecraft.emergencySaveAndCrash: the world is saved, then the
                 // game stops; main writes the crash report.
                 let crash = sunrise_level::crash::DebugCrash::new();
-                if let Err(e) = self.save_for_exit() {
+                if let Err(e) = self.save_for_exit(lp) {
                     log::error!("the emergency save before the crash failed: {e}");
                 }
                 return Err(crash.into());
@@ -302,7 +314,10 @@ impl crate::game::ClientGame<'_> {
     }
     /// `ClientPacketListener.tick` after the carried slot and the chat session: the ping while the
     /// network charts show, then, with a level, `ClientDebugSubscriber.tick`'s request.
-    pub(in crate::game::client_side) fn tick_debug_connection(&mut self) {
+    pub(in crate::game::client_side) fn tick_debug_connection(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let Some(r) = &self.client.remote else {
             return;
         };
@@ -310,7 +325,7 @@ impl crate::game::ClientGame<'_> {
         if self.client.debug && self.client.debug_charts.network {
             use sunrise_protocol::packets::status::Ping;
             let time = sunrise_client::net::ping_millis();
-            self.send(Serverbound::PingRequest(Ping { time }));
+            self.send(lp, Serverbound::PingRequest(Ping { time }));
         }
         if has_level
             && let Some(wanted) = self
@@ -320,9 +335,10 @@ impl crate::game::ClientGame<'_> {
         {
             // `dedicated_server_tick_time` is registry id 0.
             let subscriptions = if wanted { vec![0] } else { vec![] };
-            self.send(Serverbound::DebugSubscriptionRequest(
-                DebugSubscriptionRequest { subscriptions },
-            ));
+            self.send(
+                lp,
+                Serverbound::DebugSubscriptionRequest(DebugSubscriptionRequest { subscriptions }),
+            );
         }
     }
     /// The overlay's chart lines (`DebugScreenOverlay`'s "Debug charts").
@@ -376,11 +392,12 @@ impl crate::game::ClientGame<'_> {
     /// drew (menus too); the debug options screen draws it under itself.
     pub(in crate::game::client_side) fn draw_debug_overlay(
         &self,
+        lp: &mut crate::game::ClientTurn,
         batch: &mut HudBatch,
         size: [u32; 2],
     ) {
         if self.client.screen != Screen::DebugOptions {
-            self.draw_debug_overlay_under(batch, size);
+            self.draw_debug_overlay_under(lp, batch, size);
         }
     }
     /// Whether this client's debug overlay passes the draw gate this frame.
@@ -397,7 +414,12 @@ impl crate::game::ClientGame<'_> {
     /// (`debug-profile.json`), at the debug GUI scale, and the charts while
     /// the overlay is open. F1 hides it unless a screen is open. Sunrise paints
     /// it 20 times a second and copies those vertices in between.
-    pub fn draw_debug_overlay_under(&self, batch: &mut HudBatch, size: [u32; 2]) {
+    pub fn draw_debug_overlay_under(
+        &self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+        size: [u32; 2],
+    ) {
         if !self.debug_overlay_visible() {
             // Nothing reads the server's lines now: it stops computing them each tick.
             if let Some(server) = &self.client.integrated {
@@ -421,12 +443,15 @@ impl crate::game::ClientGame<'_> {
             .as_ref()
             .filter(|_| self.debug_shows_lightmap())
             .and_then(|r| r.lightmap_sample());
-        let layout = (
-            safe_size,
-            batch.scale.to_bits(),
-            self.client.gui.atlas.font.epoch(),
-            lightmap.is_some(),
-        );
+        let layout = debug_overlay::PaintLayout {
+            framebuffer: safe_size,
+            gui_size: [batch.width.to_bits(), batch.height.to_bits()],
+            scale: batch.scale.to_bits(),
+            origin: batch.gui_origin().map(f32::to_bits),
+            clip: batch.content_clip(),
+            font_epoch: self.client.gui.atlas.font.epoch(),
+            lightmap: lightmap.is_some(),
+        };
         if let Some(vertices) = self.client.debug_paint.borrow().fresh(now, layout) {
             batch.vertices.extend_from_slice(vertices);
             area.finish(batch);
@@ -441,7 +466,7 @@ impl crate::game::ClientGame<'_> {
             [batch.width as i32, batch.height as i32],
         );
         let mut d = debug_overlay::Displayer::default();
-        self.debug_entry_lines(&mut d, size.map(|v| v as i32));
+        self.debug_entry_lines(lp, &mut d, size.map(|v| v as i32));
         // The chart keys and the charts only while the overlay is open.
         let footer = if self.client.debug {
             self.debug_chart_lines().to_vec()
@@ -509,8 +534,12 @@ impl crate::game::ClientGame<'_> {
         rate
     }
     /// `DebugEntryFps`.
-    pub(in crate::game::client_side) fn debug_fps_line(&self, d: &mut debug_overlay::Displayer) {
-        let (limit, cap) = self.framerate_limit_and_cap();
+    pub(in crate::game::client_side) fn debug_fps_line(
+        &self,
+        lp: &crate::game::ClientTurn,
+        d: &mut debug_overlay::Displayer,
+    ) {
+        let (limit, cap) = self.framerate_limit_and_cap(lp);
         let present = self
             .client
             .renderer
@@ -536,12 +565,12 @@ impl crate::game::ClientGame<'_> {
             .map_or(String::new(), |share| {
                 format!(
                     " ({} fps FSR 3.1)",
-                    (self.client.fps * (1.0 + share)).round() as i32
+                    (self.client.fps * (1.0 + share)).round() as i32 // java-math: debug overlay text
                 )
             });
         d.priority(format!(
             "{} fps{generated} T: {}{present} @{refresh}Hz{}",
-            self.client.fps.round() as i32,
+            self.client.fps.round() as i32, // java-math: debug overlay text
             match (limit, cap) {
                 (260, _) => "inf".into(),
                 // Sunrise: which of its settings caps it, where one does (#7242).
@@ -664,8 +693,8 @@ impl crate::game::ClientGame<'_> {
                     "system",
                     [format!(
                         "Window: {}x{} ({}x pixel density)",
-                        logical.width.round() as i32,
-                        logical.height.round() as i32,
+                        logical.width.round() as i32, // java-math: debug overlay text
+                        logical.height.round() as i32, // java-math: debug overlay text
                         sunrise_core::java_number::format_fixed2(f64::from(density as f32))
                     )],
                 );
@@ -693,9 +722,9 @@ impl crate::game::ClientGame<'_> {
                     format!(
                         "{:?} {}",
                         info.backend,
-                        driver.trim().lines().next().unwrap_or("")
+                        driver.trim().lines().next().unwrap_or("") // java-string: GPU driver text, not vanilla
                     )
-                    .trim_end()
+                    .trim_end() // java-string: GPU backend label, not vanilla
                     .to_owned(),
                 ],
             );
@@ -709,8 +738,12 @@ impl crate::game::ClientGame<'_> {
         }
     }
     /// `DebugEntryTps` for local and remote connections.
-    pub(in crate::game::client_side) fn debug_tps_line(&self, d: &mut debug_overlay::Displayer) {
-        if self.common.player.is_some() {
+    pub(in crate::game::client_side) fn debug_tps_line(
+        &self,
+        lp: &crate::game::ClientTurn,
+        d: &mut debug_overlay::Displayer,
+    ) {
+        if lp.common.pl.player.is_some() {
             use sunrise_core::java_number::format_fixed;
             let [tx, rx] = self
                 .client
@@ -750,11 +783,12 @@ impl crate::game::ClientGame<'_> {
     }
     /// `KeyboardHandler.decorateDebugComponent`: `[Debug]:` in bold, a space,
     /// the message, shown with `Minecraft.showDebugChat`.
-    fn debug_decorated(&mut self, color: u32, message: Text) {
+    fn debug_decorated(&mut self, lp: &mut crate::game::ClientTurn, color: u32, message: Text) {
         let prefix = Text::translate("debug.prefix", &[])
             .with_color(color)
             .bold();
         self.show_debug_chat(
+            lp,
             Text::empty()
                 .append(prefix)
                 .append(Text::literal(" "))
@@ -762,18 +796,18 @@ impl crate::game::ClientGame<'_> {
         );
     }
     /// `Minecraft.showDebugChat`: a client system message the narrator says.
-    fn show_debug_chat(&mut self, message: Text) {
+    fn show_debug_chat(&mut self, lp: &mut crate::game::ClientTurn, message: Text) {
         self.say_system_queued(&message);
-        self.client_system_message(message);
+        self.client_system_message(lp, message);
     }
-    fn debug_feedback(&mut self, message: Text) {
-        self.debug_decorated(YELLOW, message);
+    fn debug_feedback(&mut self, lp: &mut crate::game::ClientTurn, message: Text) {
+        self.debug_decorated(lp, YELLOW, message);
     }
-    fn debug_warning(&mut self, message: Text) {
-        self.debug_decorated(RED, message);
+    fn debug_warning(&mut self, lp: &mut crate::game::ClientTurn, message: Text) {
+        self.debug_decorated(lp, RED, message);
     }
-    fn debug_translated(&mut self, key: &str) {
-        self.debug_feedback(Text::translate(key, &[]));
+    fn debug_translated(&mut self, lp: &mut crate::game::ClientTurn, key: &str) {
+        self.debug_feedback(lp, Text::translate(key, &[]));
     }
     /// `LocalPlayer.isReducedDebugInfo`: the server's rule or the option.
     pub(in crate::game::client_side) fn reduced_debug_info(&self) -> bool {
@@ -818,12 +852,17 @@ impl crate::game::ClientGame<'_> {
         on
     }
     /// One matching mapping of `handleDebugKeys`; whether it counts.
-    fn run_debug_action(&mut self, action: DebugAction, shift: bool) -> bool {
-        let player = self.common.player.is_some() && !self.reduced_debug_info();
+    fn run_debug_action(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        action: DebugAction,
+        shift: bool,
+    ) -> bool {
+        let player = lp.common.pl.player.is_some() && !self.reduced_debug_info();
         match action {
             DebugAction::ReloadChunks => {
-                self.all_sections_changed();
-                self.debug_translated("debug.reload_chunks.message");
+                self.all_sections_changed(lp);
+                self.debug_translated(lp, "debug.reload_chunks.message");
                 true
             }
             DebugAction::ShowHitboxes if player => {
@@ -832,11 +871,14 @@ impl crate::game::ClientGame<'_> {
                     .debug_entries
                     .0
                     .toggle_status("entity_hitboxes", self.client.debug);
-                self.debug_translated(if on {
-                    "debug.show_hitboxes.on"
-                } else {
-                    "debug.show_hitboxes.off"
-                });
+                self.debug_translated(
+                    lp,
+                    if on {
+                        "debug.show_hitboxes.on"
+                    } else {
+                        "debug.show_hitboxes.off"
+                    },
+                );
                 true
             }
             DebugAction::ClearChat => {
@@ -850,84 +892,93 @@ impl crate::game::ClientGame<'_> {
                     .debug_entries
                     .0
                     .toggle_status("chunk_borders", self.client.debug);
-                self.debug_translated(if on {
-                    "debug.chunk_boundaries.on"
-                } else {
-                    "debug.chunk_boundaries.off"
-                });
+                self.debug_translated(
+                    lp,
+                    if on {
+                        "debug.chunk_boundaries.on"
+                    } else {
+                        "debug.chunk_boundaries.off"
+                    },
+                );
                 true
             }
             DebugAction::AdvancedTooltips => {
                 // The message comes before Options.save here.
                 let on = !self.client.settings.file.bool("advancedItemTooltips");
-                self.debug_translated(if on {
-                    "debug.advanced_tooltips.on"
-                } else {
-                    "debug.advanced_tooltips.off"
-                });
+                self.debug_translated(
+                    lp,
+                    if on {
+                        "debug.advanced_tooltips.on"
+                    } else {
+                        "debug.advanced_tooltips.off"
+                    },
+                );
                 self.toggle_option("advancedItemTooltips");
                 true
             }
             DebugAction::CopyRecreateCommand => {
                 if player {
-                    self.copy_recreate_command(self.gamemaster(), !shift);
+                    self.copy_recreate_command(lp, self.gamemaster(), !shift);
                 }
                 true
             }
             DebugAction::Spectate => {
-                if self.common.player.is_none() || !self.gamemaster() {
-                    self.debug_translated("debug.creative_spectator.error");
-                } else if !self.own_player_is_spectator() {
-                    self.change_game_mode(GameMode::Spectator);
+                if lp.common.pl.player.is_none() || !self.gamemaster() {
+                    self.debug_translated(lp, "debug.creative_spectator.error");
+                } else if !self.own_player_is_spectator(lp) {
+                    self.change_game_mode(lp, GameMode::Spectator);
                 } else {
-                    let back = self.common.previous_mode.unwrap_or(GameMode::Creative);
-                    self.change_game_mode(back);
+                    let back = lp.common.pl.previous_mode.unwrap_or(GameMode::Creative);
+                    self.change_game_mode(lp, back);
                 }
                 true
             }
             DebugAction::SwitchGameMode if self.open_screen() == OpenScreen::None => {
-                if self.common.player.is_none() || !self.gamemaster() {
-                    self.debug_translated("debug.gamemodes.error");
+                if lp.common.pl.player.is_none() || !self.gamemaster() {
+                    self.debug_translated(lp, "debug.gamemodes.error");
                 } else {
-                    self.open_gamemode_switcher();
+                    self.open_gamemode_switcher(lp);
                 }
                 true
             }
             DebugAction::FocusPause => {
                 let on = self.toggle_option("pauseOnLostFocus");
-                self.debug_translated(if on {
-                    "debug.pause_focus.on"
-                } else {
-                    "debug.pause_focus.off"
-                });
+                self.debug_translated(
+                    lp,
+                    if on {
+                        "debug.pause_focus.on"
+                    } else {
+                        "debug.pause_focus.off"
+                    },
+                );
                 true
             }
             DebugAction::ReloadResourcePacks => {
-                self.debug_translated("debug.reload_resourcepacks.message");
-                self.reload_packs();
+                self.debug_translated(lp, "debug.reload_resourcepacks.message");
+                self.reload_packs(lp);
                 true
             }
             DebugAction::CopyLocation if player => {
-                self.debug_translated("debug.copy_location.message");
-                if let Some(p) = &self.common.player {
+                self.debug_translated(lp, "debug.copy_location.message");
+                if let Some(p) = lp.common.pl.player.as_ref() {
                     use sunrise_core::java_number::format_fixed2 as f2;
                     let command = format!(
                         "/execute in {} run tp @s {} {} {} {} {}",
-                        self.dim.id(),
+                        lp.common.lv.dim().id(),
                         f2(p.position.x),
                         f2(p.position.y),
                         f2(p.position.z),
-                        f2(f64::from(self.yaw)),
-                        f2(f64::from(self.pitch)),
+                        f2(f64::from(lp.common.pl.yaw)),
+                        f2(f64::from(lp.common.pl.pitch)),
                     );
                     self.set_clipboard(&command);
                 }
                 true
             }
             DebugAction::DumpVersion => {
-                self.debug_translated("debug.version.header");
+                self.debug_translated(lp, "debug.version.header");
                 for line in self.common.version_lines() {
-                    self.show_debug_chat(line);
+                    self.show_debug_chat(lp, line);
                 }
                 true
             }
@@ -937,12 +988,15 @@ impl crate::game::ClientGame<'_> {
                 self.client
                     .settings
                     .save(&sunrise_gameplay_common::game::options_path());
-                self.apply_settings();
-                self.debug_translated(if self.client.settings.improved_transparency {
-                    "debug.improvedTransparency.on"
-                } else {
-                    "debug.improvedTransparency.off"
-                });
+                self.apply_settings(lp);
+                self.debug_translated(
+                    lp,
+                    if self.client.settings.improved_transparency {
+                        "debug.improvedTransparency.on"
+                    } else {
+                        "debug.improvedTransparency.off"
+                    },
+                );
                 true
             }
             DebugAction::FpsCharts => {
@@ -972,7 +1026,7 @@ impl crate::game::ClientGame<'_> {
                 false
             }
             DebugAction::DebugOptions => {
-                self.toggle_debug_options();
+                self.toggle_debug_options(lp);
                 true
             }
             // Sunrise's own: a repro recording for a bug report (game/runtime/repro.rs).
@@ -980,11 +1034,11 @@ impl crate::game::ClientGame<'_> {
             DebugAction::RecordSession if !self.client.settings.extras.repro_keys => false,
             DebugAction::ExportRepro if !self.client.settings.extras.repro_keys => false,
             DebugAction::RecordSession => {
-                self.toggle_recording_key();
+                self.toggle_recording_key(lp);
                 true
             }
             DebugAction::ExportRepro => {
-                self.export_repro_key();
+                self.export_repro_key(lp);
                 true
             }
             DebugAction::DumpDynamicTextures => {
@@ -1024,10 +1078,10 @@ impl crate::game::ClientGame<'_> {
                                 ..Style::default()
                             },
                         );
-                        self.debug_feedback(Text::translate(
-                            "debug.dump_dynamic_textures",
-                            &[link],
-                        ));
+                        self.debug_feedback(
+                            lp,
+                            Text::translate("debug.dump_dynamic_textures", &[link]),
+                        );
                     }
                     Err(e) => log::error!("Failed to dump dynamic textures: {e}"),
                 }
@@ -1043,7 +1097,11 @@ impl crate::game::ClientGame<'_> {
         }
     }
     /// Send `ServerboundChangeGameModePacket` to the server.
-    pub(in crate::game) fn change_game_mode(&mut self, mode: GameMode) {
+    pub(in crate::game) fn change_game_mode(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mode: GameMode,
+    ) {
         debug_assert!(
             !self.is_logical_server(),
             "change_game_mode called on Server role"
@@ -1055,26 +1113,36 @@ impl crate::game::ClientGame<'_> {
             GameMode::Adventure => 2,
             GameMode::Spectator => 3,
         };
-        self.send(Serverbound::ChangeGameMode(ChangeGameMode { mode }));
+        self.send(lp, Serverbound::ChangeGameMode(ChangeGameMode { mode }));
     }
     /// `KeyboardHandler.copyRecreateCommand`: the targeted block or mob as a
     /// `/setblock` or `/summon` command. The server's data (no Shift) comes
     /// from the server the game is connected to, the integrated one included
     /// (`DebugQueryHandler`); without one, the game's own data is the server's.
-    fn copy_recreate_command(&mut self, add_nbt: bool, from_server: bool) {
+    fn copy_recreate_command(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        add_nbt: bool,
+        from_server: bool,
+    ) {
         let query = add_nbt && from_server && self.client.remote.is_some();
         let side = if add_nbt && from_server {
             "server"
         } else {
             "client"
         };
-        if self.entity_targeted()
-            && let Some((index, _, _)) = self.mob_hit()
+        if self.entity_targeted(lp)
+            && let Some((key, _, _)) = self.mob_hit(lp)
         {
-            let (kind, position, id) = {
-                let m = &self.common.entities.mobs[index];
-                (m.kind.id.clone(), m.core.position, m.core.id)
+            let Some(base) = self.client.replica_store.view().base(key) else {
+                return;
             };
+            let Some(kind) =
+                crate::game::client_side::replicas::replica_kind_name(base.kind).map(str::to_owned)
+            else {
+                return;
+            };
+            let (position, id) = (base.position(), base.id.get());
             if query {
                 // DebugQueryHandler.queryEntityTag: the answer copies it.
                 let reply = QueryReply::Entity { id, kind, position };
@@ -1084,26 +1152,29 @@ impl crate::game::ClientGame<'_> {
                     .as_mut()
                     .map(|r| r.debug_query.start(reply))
                 {
-                    self.send(Serverbound::EntityTagQuery(EntityTagQuery {
-                        transaction,
-                        entity: id as i32,
-                    }));
+                    self.send(
+                        lp,
+                        Serverbound::EntityTagQuery(EntityTagQuery {
+                            transaction,
+                            entity: id as i32,
+                        }),
+                    );
                 }
                 return;
             }
             // Entity.saveWithoutId.
             let tag = None;
             self.copy_create_entity_command(&kind, position, tag);
-            self.debug_translated(&format!("debug.inspect.{side}.entity"));
+            self.debug_translated(lp, &format!("debug.inspect.{side}.entity"));
             return;
         }
-        let Some(hit) = self.pick() else {
+        let Some(hit) = self.pick(lp) else {
             return;
         };
         let pos = hit.pos;
         let state = self
             .common
-            .state_string(self.common.world.block(pos[0], pos[1], pos[2]));
+            .state_string(lp.common.lv.world.block(pos[0], pos[1], pos[2]));
         if query {
             // DebugQueryHandler.queryBlockEntityTag: the answer copies it.
             let reply = QueryReply::Block { pos, state };
@@ -1113,20 +1184,21 @@ impl crate::game::ClientGame<'_> {
                 .as_mut()
                 .map(|r| r.debug_query.start(reply))
             {
-                self.send(Serverbound::BlockEntityTagQuery(BlockEntityTagQuery {
-                    transaction,
-                    pos,
-                }));
+                self.send(
+                    lp,
+                    Serverbound::BlockEntityTagQuery(BlockEntityTagQuery { transaction, pos }),
+                );
             }
             return;
         }
         let tag = if add_nbt {
-            self.common
+            lp.common
+                .lv
                 .world
                 .block_entities
                 .get(&(pos[0], pos[1], pos[2]))
                 .map(|e| {
-                    let name = self.common.data_block_name(pos);
+                    let name = self.common.data_block_name(&lp.common, pos);
                     let mut tag =
                         self.client_encode_live_block_entity((pos[0], pos[1], pos[2]), e, &name);
                     if let Tag::Compound(c) = &mut tag {
@@ -1140,12 +1212,17 @@ impl crate::game::ClientGame<'_> {
             None
         };
         self.copy_create_block_command(pos, &state, tag.as_ref());
-        self.debug_translated(&format!("debug.inspect.{side}.block"));
+        self.debug_translated(lp, &format!("debug.inspect.{side}.block"));
     }
     /// `ClientPacketListener.handleTagQueryPacket`: the server's answer to
     /// the last debug query (`DebugQueryHandler.handleResponse`) completes
     /// it; an answer to an older query is ignored.
-    pub(in crate::game::client_side) fn answer_tag_query(&mut self, transaction: i32, tag: Tag) {
+    pub(in crate::game::client_side) fn answer_tag_query(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        transaction: i32,
+        tag: Tag,
+    ) {
         let Some(reply) = self
             .client
             .remote
@@ -1162,20 +1239,19 @@ impl crate::game::ClientGame<'_> {
         match reply {
             QueryReply::Block { pos, state } => {
                 self.copy_create_block_command(pos, &state, tag.as_ref());
-                self.debug_translated("debug.inspect.server.block");
+                self.debug_translated(lp, "debug.inspect.server.block");
             }
             QueryReply::Entity { id, kind, position } => {
                 // Entity.position() when the answer comes: where it is now,
                 // else where it was last.
                 let position = self
-                    .common
-                    .entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.core.id == id)
-                    .map_or(position, |m| m.core.position);
+                    .client
+                    .replicas
+                    .key_by_wire_i32(id as i32)
+                    .and_then(|key| self.client.replica_store.view().base(key))
+                    .map_or(position, |base| base.position());
                 self.copy_create_entity_command(&kind, position, tag);
-                self.debug_translated("debug.inspect.server.entity");
+                self.debug_translated(lp, "debug.inspect.server.entity");
             }
         }
     }
@@ -1212,23 +1288,28 @@ impl crate::game::ClientGame<'_> {
         self.client.clipboard.0.set(text);
     }
     /// The debug renderers' gizmos for a frame (`DebugRenderer.emitGizmos`).
-    pub fn debug_gizmos(&self, alpha: f32, camera: [f64; 3]) -> Gizmos {
+    pub fn debug_gizmos(
+        &self,
+        lp: &crate::game::ClientTurn,
+        alpha: f32,
+        camera: [f64; 3],
+    ) -> Gizmos {
         let mut g = Gizmos::default();
-        self.bounding_box_gizmos(camera, &mut g);
-        self.debug_renderer_gizmos(&mut g);
+        self.bounding_box_gizmos(lp, camera, &mut g);
+        self.debug_renderer_gizmos(lp, &mut g);
         if self.debug_entry("chunk_borders")
-            && let Some(pos) = self.camera_entity_position()
+            && let Some(pos) = self.camera_entity_position(lp)
         {
             let block = [
                 pos[0].floor() as i32,
                 pos[1].floor() as i32,
                 pos[2].floor() as i32,
             ];
-            let min_y = self.common.world.bottom_y();
+            let min_y = lp.common.lv.world.bottom_y();
             g.chunk_borders(
                 block,
                 min_y,
-                min_y + self.common.world.layout().height() - 1,
+                min_y + lp.common.lv.world.layout().height() - 1,
             );
         }
         if !self.debug_entry("entity_hitboxes") {
@@ -1249,18 +1330,30 @@ impl crate::game::ClientGame<'_> {
             .flatten();
         let lerp = |a: f64, b: f64| a + f64::from(alpha) * (b - a);
         let lerpf = |a: f32, b: f32| a + alpha * (b - a);
-        for m in self.common.entities.mobs.iter() {
-            if m.removed || m.is_invisible() || hide_camera == Some(m.core.id) {
+        let replicas = &self.client.replicas;
+        let store = self.client.replica_store.view();
+        // A replica's base (where it is now) and its live pose (where it was last tick).
+        let entity = |key| store.base(key).zip(replicas.live_pose(key));
+        for (key, m) in lp.common.lv.bodies.mobs.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key)
+            else {
+                continue;
+            };
+            if base.is_removed() || synced.invisible() || hide_camera == Some(base.id.get()) {
                 continue;
             }
+            let now = base.position();
             let pos = [
-                lerp(m.previous.x, m.core.position.x),
-                lerp(m.previous.y, m.core.position.y),
-                lerp(m.previous.z, m.core.position.z),
+                lerp(pose.old_pos.x, now.x),
+                lerp(pose.old_pos.y, now.y),
+                lerp(pose.old_pos.z, now.z),
             ];
             let view = (
-                lerpf(m.previous_head_pitch, m.head_pitch),
-                lerpf(m.previous_head_yaw, m.head_yaw),
+                lerpf(pose.old_pitch, base.pitch),
+                lerpf(pose.old_head_yaw, pose.head_yaw),
             );
             g.hitbox(
                 pos,
@@ -1272,21 +1365,26 @@ impl crate::game::ClientGame<'_> {
         }
         // A client's copy of the server's entity: the size its `entity_size` answer gave it
         // (`refreshDimensions`), else its kind's.
-        let sized = |id: u32, size: (f32, f32), eye: f32| match self.client_copy_answer(id) {
+        let sized = |id: u32, size: (f32, f32), eye: f32| match self.client_copy_answer(lp, id) {
             Some([width, height, eye]) => ((width, height), eye),
             None => (size, eye),
         };
-        for item in &self.common.entities.dropped {
-            if hide_camera == Some(item.core.id) {
+        for (key, _) in lp.common.lv.bodies.items.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            let id = base.id.get();
+            if hide_camera == Some(id) {
                 continue;
             }
+            let now = base.position();
             let pos = [
-                lerp(item.previous.x, item.core.position.x),
-                lerp(item.previous.y, item.core.position.y),
-                lerp(item.previous.z, item.core.position.z),
+                lerp(pose.old_pos.x, now.x),
+                lerp(pose.old_pos.y, now.y),
+                lerp(pose.old_pos.z, now.z),
             ];
             // EntityType.ITEM: 0.25 by 0.25, eyes at 0.2125.
-            let (size, eye) = sized(item.core.id, (0.25, 0.25), 0.2125);
+            let (size, eye) = sized(id, (0.25, 0.25), 0.2125);
             g.hitbox(pos, size, eye, false, (0.0, 0.0));
         }
         // The other entities (EntityTypes sizes; eyes at 0.85 of the height
@@ -1298,31 +1396,37 @@ impl crate::game::ClientGame<'_> {
                 lerp(previous.z, now.z),
             ]
         };
-        for p in &self.common.entities.paintings {
-            if hide_camera == Some(p.id) {
+        for (key, p) in lp.common.lv.bodies.paintings.iter() {
+            let Some((base, _)) = entity(key) else {
+                continue;
+            };
+            if hide_camera == Some(base.id.get()) {
                 continue;
             }
             let (min, max) = p.bounds();
             let centre = std::array::from_fn(|i| (min[i] + max[i]) / 2.0);
             g.entity_box(min, max, centre, 0.425, false, step_view(p.step()));
         }
-        for f in self
-            .common
-            .entities
-            .item_frames
-            .iter()
-            .filter(|f| !f.invisible && hide_camera != Some(f.id))
-        {
+        for (key, f) in lp.common.lv.bodies.item_frames.iter() {
+            let Some((base, _)) = entity(key) else {
+                continue;
+            };
+            if f.invisible || hide_camera == Some(base.id.get()) {
+                continue;
+            }
             let (min, max) = f.bounds();
             let centre = std::array::from_fn(|i| (min[i] + max[i]) / 2.0);
             g.entity_box(min, max, centre, 0.0, false, step_view(f.step()));
         }
-        for c in &self.common.entities.cushions {
-            if hide_camera == Some(c.id) {
+        for (key, c) in lp.common.lv.bodies.cushions.iter() {
+            let Some((base, _)) = entity(key) else {
+                continue;
+            };
+            if hide_camera == Some(base.id.get()) {
                 continue;
             }
-            let (min, max) = c.bounds();
-            let p = c.position;
+            let p = base.position();
+            let (min, max) = c.bounds_at(p);
             g.entity_box(min, max, [p.x, p.y, p.z], 0.2125, false, (0.0, c.yaw));
         }
         for (&id, i) in &self.client.interactions {
@@ -1332,7 +1436,7 @@ impl crate::game::ClientGame<'_> {
             let pos = at(i.previous, i.position);
             // Its `entity_size` answer's size on a client's copy, else its synched one.
             let (width, height, eye) = self
-                .client_copy_answer(id as u32)
+                .client_copy_answer(lp, id as u32)
                 .map_or((i.width, i.height, i.eye_height()), |[w, h, e]| (w, h, e));
             let half = f64::from(width) / 2.0;
             let b = sunrise_core::geometry::Aabb::new(
@@ -1351,13 +1455,13 @@ impl crate::game::ClientGame<'_> {
                 ),
             );
         }
-        for a in self
-            .common
-            .entities
-            .armor_stands
-            .iter()
-            .filter(|a| !a.invisible && hide_camera != Some(a.core.id))
-        {
+        for (key, a) in lp.common.lv.bodies.armor_stands.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            if a.invisible || hide_camera == Some(base.id.get()) {
+                continue;
+            }
             // ArmorStand.getDimensions: a marker has none, a small one is
             // half scale with its eyes at 0.9875.
             let (size, eye) = match (a.marker, a.small) {
@@ -1365,104 +1469,131 @@ impl crate::game::ClientGame<'_> {
                 (_, true) => ((0.25, 0.9875), 0.9875),
                 _ => ((0.5, 1.975), 1.7775),
             };
-            let (size, eye) = sized(a.core.id, size, eye);
+            let (size, eye) = sized(base.id.get(), size, eye);
             g.hitbox(
-                at(a.previous, a.core.position),
+                at(pose.old_pos, base.position()),
                 size,
                 eye,
                 true,
                 (0.0, a.render_yaw(alpha)),
             );
         }
-        for b in &self.common.entities.boats {
-            if hide_camera == Some(b.core.id) {
+        for (key, _) in lp.common.lv.bodies.boats.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            let id = base.id.get();
+            if hide_camera == Some(id) {
                 continue;
             }
             let h = sunrise_gameplay_common::game::boats_common::HEIGHT as f32;
             let (size, eye) = sized(
-                b.core.id,
+                id,
                 (sunrise_gameplay_common::game::boats_common::WIDTH as f32, h),
                 h,
             );
             g.hitbox(
-                at(b.previous, b.core.position),
+                at(pose.old_pos, base.position()),
                 size,
                 eye,
                 false,
-                (0.0, b.yaw),
+                (0.0, base.yaw),
             );
         }
-        for c in &self.common.entities.carts {
-            if hide_camera == Some(c.core.id) {
+        for (key, _) in lp.common.lv.bodies.carts.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            let id = base.id.get();
+            if hide_camera == Some(id) {
                 continue;
             }
             let (w, h) = (
                 super::minecarts::WIDTH as f32,
                 super::minecarts::HEIGHT as f32,
             );
-            let (size, eye) = sized(c.core.id, (w, h), h * 0.85);
+            let (size, eye) = sized(id, (w, h), h * 0.85);
             g.hitbox(
-                at(c.previous, c.core.position),
+                at(pose.old_pos, base.position()),
                 size,
                 eye,
                 false,
-                (0.0, c.yaw),
+                (0.0, base.yaw),
             );
         }
-        for o in &self.common.entities.orbs {
-            if hide_camera == Some(o.core.id) {
+        for (key, _) in lp.common.lv.bodies.orbs.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            let id = base.id.get();
+            if hide_camera == Some(id) {
                 continue;
             }
-            let (size, eye) = sized(o.core.id, (0.5, 0.5), 0.425);
+            let (size, eye) = sized(id, (0.5, 0.5), 0.425);
             g.hitbox(
-                at(o.previous, o.core.position),
-                size,
-                eye,
-                false,
-                (0.0, 0.0),
-            );
-        }
-        for f in &self.common.entities.falling {
-            if hide_camera == Some(f.core.id) {
-                continue;
-            }
-            let (size, eye) = sized(f.core.id, (0.98, 0.98), 0.833);
-            g.hitbox(
-                at(f.previous, f.core.position),
+                at(pose.old_pos, base.position()),
                 size,
                 eye,
                 false,
                 (0.0, 0.0),
             );
         }
-        for t in &self.common.entities.tnts {
-            if hide_camera == Some(t.core.id) {
+        for (key, _) in lp.common.lv.bodies.falling.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            let id = base.id.get();
+            if hide_camera == Some(id) {
                 continue;
             }
-            let (size, eye) = sized(t.core.id, (0.98, 0.98), 0.15);
+            let (size, eye) = sized(id, (0.98, 0.98), 0.833);
             g.hitbox(
-                at(t.previous, t.core.position),
+                at(pose.old_pos, base.position()),
                 size,
                 eye,
                 false,
                 (0.0, 0.0),
             );
         }
-        for c in &self.common.entities.crystals {
-            if hide_camera == Some(c.id) {
+        for (key, _) in lp.common.lv.bodies.tnts.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            let id = base.id.get();
+            if hide_camera == Some(id) {
                 continue;
             }
-            let p = c.position;
-            let (size, eye) = sized(c.id, (2.0, 2.0), 1.7);
+            let (size, eye) = sized(id, (0.98, 0.98), 0.15);
+            g.hitbox(
+                at(pose.old_pos, base.position()),
+                size,
+                eye,
+                false,
+                (0.0, 0.0),
+            );
+        }
+        for (key, _) in lp.common.lv.bodies.crystals.iter() {
+            let Some((base, _)) = entity(key) else {
+                continue;
+            };
+            let id = base.id.get();
+            if hide_camera == Some(id) {
+                continue;
+            }
+            let p = base.position();
+            let (size, eye) = sized(id, (2.0, 2.0), 1.7);
             g.hitbox([p.x, p.y, p.z], size, eye, false, (0.0, 0.0));
         }
-        for p in &self.common.entities.projectiles {
-            if hide_camera == Some(p.core.id) {
+        for (key, p) in lp.common.lv.bodies.projectiles.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            if hide_camera == Some(base.id.get()) {
                 continue;
             }
             use sunrise_sim::projectiles::ProjectileKind as K;
             let (size, eye) = match p.kind {
-                K::Arrow { .. } | K::Trident => (0.5, 0.13),
+                K::Arrow { .. } | K::SpectralArrow { .. } => (0.5, 0.13),
                 K::Snowball
                 | K::Egg
                 | K::EnderPearl
@@ -1476,72 +1607,89 @@ impl crate::game::ClientGame<'_> {
                 K::WindCharge | K::BreezeWindCharge => (0.3125, 0.0),
                 K::LargeFireball { .. } | K::DragonFireball => (1.0, 0.85),
             };
-            let (size, eye) = sized(p.core.id, (size, size), eye);
+            let (size, eye) = sized(base.id.get(), (size, size), eye);
             g.hitbox(
-                at(p.previous, p.core.position),
+                at(pose.old_pos, base.position()),
                 size,
                 eye,
                 false,
-                (p.pitch, p.yaw),
+                (base.pitch, base.yaw),
             );
         }
-        for t in &self.common.entities.tridents {
-            if hide_camera == Some(t.core.id) {
+        for (key, _) in lp.common.lv.bodies.tridents.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            let id = base.id.get();
+            if hide_camera == Some(id) {
                 continue;
             }
-            let (size, eye) = sized(t.core.id, (0.5, 0.5), 0.13);
+            let (size, eye) = sized(id, (0.5, 0.5), 0.13);
             g.hitbox(
-                at(t.previous, t.core.position),
+                at(pose.old_pos, base.position()),
                 size,
                 eye,
                 false,
-                (t.pitch, t.yaw),
+                (base.pitch, base.yaw),
             );
         }
         // EntityType.EYE_OF_ENDER: 0.25 by 0.25, never turned.
-        for (previous, now) in self.common.end.eye_motions() {
-            let v = |p: glam::DVec3| Vec3::new(p.x, p.y, p.z);
+        for (key, _) in lp.common.lv.bodies.eyes.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            let id = base.id.get();
+            if hide_camera == Some(id) {
+                continue;
+            }
+            let (size, eye) = sized(id, (0.25, 0.25), 0.2125);
             g.hitbox(
-                at(v(previous), v(now)),
-                (0.25, 0.25),
-                0.2125,
+                at(pose.old_pos, base.position()),
+                size,
+                eye,
                 false,
                 (0.0, 0.0),
             );
         }
-        for r in &self.common.entities.rockets {
-            if hide_camera == Some(r.core.id) {
+        for (key, _) in lp.common.lv.bodies.rockets.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            let id = base.id.get();
+            if hide_camera == Some(id) {
                 continue;
             }
             // Projectile.updateRotation: the look follows the motion.
-            let v = r.core.velocity;
+            let v = base.velocity;
             let yaw = v.x.atan2(v.z).to_degrees() as f32;
             let pitch = v.y.atan2(v.x.hypot(v.z)).to_degrees() as f32;
-            let (size, eye) = sized(r.core.id, (0.25, 0.25), 0.2125);
+            let (size, eye) = sized(id, (0.25, 0.25), 0.2125);
             g.hitbox(
-                at(r.previous, r.core.position),
+                at(pose.old_pos, base.position()),
                 size,
                 eye,
                 false,
                 (pitch, yaw),
             );
         }
-        for h in self
-            .common
-            .hook
-            .iter()
-            .map(|h| (h.previous, h.position))
-            .chain(
-                self.client
-                    .remote_hooks
-                    .iter()
-                    .map(|h| (h.previous, h.position)),
-            )
-        {
-            g.hitbox(at(h.0, h.1), (0.25, 0.25), 0.2125, false, (0.0, 0.0));
+        for (key, _) in lp.common.lv.bodies.hooks.iter() {
+            let Some((base, pose)) = entity(key) else {
+                continue;
+            };
+            g.hitbox(
+                at(pose.old_pos, base.position()),
+                (0.25, 0.25),
+                0.2125,
+                false,
+                (0.0, 0.0),
+            );
         }
-        for b in &self.common.entities.bolts {
-            g.hitbox(b.at, (0.0, 0.0), 0.0, false, (0.0, 0.0));
+        for (key, _) in lp.common.lv.bodies.bolts.iter() {
+            let Some(base) = store.base(key) else {
+                continue;
+            };
+            let p = base.position();
+            g.hitbox([p.x, p.y, p.z], (0.0, 0.0), 0.0, false, (0.0, 0.0));
         }
         // AreaEffectCloud.getDimensions: diameter follows synced radius,
         // height is 0.5; EntityDimensions.scalable gives eyes at 85% height.
@@ -1550,27 +1698,24 @@ impl crate::game::ClientGame<'_> {
             g.hitbox(c.at, size, eye, false, (0.0, 0.0));
         }
         // The dragon: 16 by 8, a living entity; its parts follow.
-        if let Some(d) = self
-            .common
-            .entities
-            .dragon
-            .as_ref()
-            .filter(|d| hide_camera != Some(d.id))
+        if let Some((key, _)) = lp.common.lv.bodies.dragons.iter().next()
+            && let Some((base, pose)) = entity(key)
+            && hide_camera != replicas.wire_of_key(key).map(mod_api::EntityId::get)
         {
             g.hitbox(
-                at(d.previous, d.position),
+                at(pose.old_pos, base.position()),
                 (16.0, 8.0),
                 6.8,
                 true,
-                (0.0, d.yaw),
+                (0.0, base.yaw),
             );
         }
         // The dragon's parts.
-        for (id, b) in self.common.special_targets() {
-            if (sunrise_gameplay_common::game::dragon_common::SPECIAL
-                ..sunrise_gameplay_common::game::dragon_common::SPECIAL + 8)
-                .contains(&id)
-            {
+        if let Some(boxes) = self
+            .common
+            .dragon_part_boxes_in(&lp.common, &self.client.replica_store)
+        {
+            for b in boxes {
                 g.cuboid(
                     [b.min(Axis::X), b.min(Axis::Y), b.min(Axis::Z)],
                     [b.max(Axis::X), b.max(Axis::Y), b.max(Axis::Z)],
@@ -1581,7 +1726,7 @@ impl crate::game::ClientGame<'_> {
         }
         // The player's own, unless the camera is in its head.
         if (!self.client.camera_type.is_first_person() || !self.controls_camera())
-            && let Some(p) = &self.common.player
+            && let Some(p) = lp.common.pl.player.as_ref()
         {
             let d = p.dimensions;
             let pos = [
@@ -1594,7 +1739,7 @@ impl crate::game::ClientGame<'_> {
                 (d.width, d.height),
                 d.eye_height,
                 true,
-                (self.common.pitch, self.common.yaw),
+                (lp.common.pl.pitch, lp.common.pl.yaw),
             );
         }
         g
@@ -1605,8 +1750,8 @@ impl crate::game::ClientGame<'_> {
 fn step_view(step: [i32; 3]) -> (f32, f32) {
     let [x, y, z] = step.map(f64::from);
     (
-        (-y).asin().to_degrees() as f32,
-        (-x.atan2(z)).to_degrees() as f32,
+        (-y).asin().to_degrees() as f32, // java-math: debug view direction, not vanilla
+        (-x.atan2(z)).to_degrees() as f32, // java-math: debug view direction, not vanilla
     )
 }
 
@@ -1726,9 +1871,9 @@ mod tests {
         ];
         mod_platform::testing::with_mods(mods.into(), || {
             crate::game::native_entity_refs::tests::with_client_game(|game| {
-                let line = |game: &crate::game::ClientGame<'_>| {
+                let line = |game: &mut crate::game::ClientGame<'_>| {
                     let mut d = debug_overlay::Displayer::default();
-                    game.debug_fps_line(&mut d);
+                    game.with_here(|game, lp| game.debug_fps_line(lp, &mut d));
                     let (left, _) = d.columns(&[]);
                     left.into_iter().next().unwrap()
                 };

@@ -39,7 +39,7 @@ impl ClientGame<'_> {
 
     pub(in crate::game) fn client_retire_disabled_instance_groups(
         &self,
-        effective: &std::collections::BTreeSet<String>,
+        effective: &std::collections::BTreeSet<String>, // LOOKUP
     ) {
         self.client
             .instance_groups
@@ -81,7 +81,7 @@ impl ClientGame<'_> {
     /// Starling: with `apply` false only the Mods page's note follows the switches. Options apply
     /// them as they close, in one reload: a reload for every switch put the loading screen up
     /// between two taps, and the switches made under it were lost.
-    pub(super) fn switch_mods(&mut self, apply: bool) {
+    pub(super) fn switch_mods(&mut self, lp: &mut crate::game::ClientTurn, apply: bool) {
         let Some(applied) = self.common.mods.applied.clone() else {
             return;
         };
@@ -128,7 +128,7 @@ impl ClientGame<'_> {
         );
         self.common.mods.applied = Some(next);
         self.common.mods.live = Some(std::time::Instant::now());
-        self.reload_packs();
+        self.reload_packs(lp);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -148,13 +148,18 @@ pub fn register_standalone_models(role: ExecutionRole) {
     if let Some(registrations) = collect_standalone_models(role) {
         sunrise_client::models::register_standalone(registrations);
     }
-    register_fluid_models(role);
+    register_fluid_models(role, sunrise_client::fluid_models::register);
 }
 
-/// Recollect before each resource bake, retaining registration-phase attribution.
-pub(in crate::game) fn register_fluid_models(role: ExecutionRole) {
+/// Recollect before each resource bake, retaining registration-phase attribution, and hand the
+/// models to `register`: the game's is `sunrise_client::fluid_models::register`, its
+/// process-wide table.
+pub(in crate::game) fn register_fluid_models(
+    role: ExecutionRole,
+    register: impl FnOnce(Vec<sunrise_mod_package::content::FluidModel>),
+) {
     if let Some(models) = collect_fluid_models(role) {
-        sunrise_client::fluid_models::register(models);
+        register(models);
     }
 }
 
@@ -638,6 +643,23 @@ mod living_type_tests {
     fn a_mod_living_type_is_its_templates_mob_with_its_own_attributes() {
         use sunrise_core::geometry::Vec3;
         use sunrise_sim::mobs::{Mob, Species, drops::death_loot_table};
+        use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+        mod_api::__private::resolve_entity_types(
+            mod_api::__private::entity_types::VANILLA_NAMES
+                .iter()
+                .copied()
+                .chain([
+                    "ruby:ghoul",
+                    "ruby:settler",
+                    "ruby:merchant",
+                    "ruby:hound",
+                    "ruby:tabby",
+                    "ruby:macaw",
+                    "ruby:bolt",
+                ]),
+            |_| None,
+        )
+        .unwrap();
         let (types, models) = with_living_mod_type_fixture(|root, types| {
             let models = sunrise_client_lib::mobs_render::ClientMobModels::load(root).unwrap();
             (types, models)
@@ -664,15 +686,31 @@ mod living_type_tests {
         assert!(models.texture("ruby:ghoul").is_some());
 
         let at = Vec3::new(0.5, 64.0, 0.5);
-        let (zombie, ghoul) = (
-            Mob::new(1, zombie.clone(), at, 0.0),
-            Mob::new(2, ghoul.clone(), at, 0.0),
+        let zombie_base = EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            zombie.type_key,
+            [0, 0, 0, 1],
+            at,
+            DEFAULT_MAX_AIR,
         );
-        assert_eq!(ghoul.health, 40.0);
-        let saved = |m: &Mob| {
+        let ghoul_base = EntityBase::new(
+            mod_api::EntityId::new(2).unwrap(),
+            ghoul.type_key,
+            [0, 0, 0, 2],
+            at,
+            DEFAULT_MAX_AIR,
+        );
+        let (zombie, ghoul) = (Mob::new(zombie.clone(), 0.0), Mob::new(ghoul.clone(), 0.0));
+        let (zombie_synced, ghoul_synced) = (
+            sunrise_sim::mobs::MobSyncedWork::for_mob(&zombie, None),
+            sunrise_sim::mobs::MobSyncedWork::for_mob(&ghoul, None),
+        );
+        assert_eq!(ghoul_synced.health(), 40.0);
+        let saved = |m: &Mob, base: &EntityBase, synced: &sunrise_sim::mobs::MobSyncedWork| {
             sunrise_sim::entity_nbt::mob_to_nbt(
                 m,
-                [0, 0, 0, 2],
+                base,
+                synced.read(),
                 None,
                 None,
                 |_| None,
@@ -685,7 +723,10 @@ mod living_type_tests {
             };
             map.keys().map(|k| k.to_string_lossy()).collect()
         };
-        let (zombie_tag, ghoul_tag) = (saved(&zombie), saved(&ghoul));
+        let (zombie_tag, ghoul_tag) = (
+            saved(&zombie, &zombie_base, &zombie_synced),
+            saved(&ghoul, &ghoul_base, &ghoul_synced),
+        );
         let Some(sunrise_core::nbt::Tag::String(id)) = ghoul_tag.get("id") else {
             panic!("a saved mob has its id");
         };
@@ -698,10 +739,11 @@ mod living_type_tests {
         for key in ["IsBaby", "CanBreakDoors", "DrownedConversionTime"] {
             assert!(keys(&ghoul_tag).iter().any(|k| k == key), "{key}");
         }
-        let loaded = sunrise_sim::entity_nbt::mob_from_nbt(&ghoul_tag, &types, 3, None)
-            .expect("it loads back");
+        let (_, loaded, loaded_synced) =
+            sunrise_sim::entity_nbt::mob_from_nbt(&ghoul_tag, &types, 3, None)
+                .expect("it loads back");
         assert_eq!(
-            (loaded.kind.id.as_str(), loaded.health),
+            (loaded.kind.id.as_str(), loaded_synced.health()),
             ("ruby:ghoul", 40.0)
         );
         assert_eq!(
@@ -752,36 +794,45 @@ mod tests {
             .into(),
             || {
                 mod_platform::__private::with_test_packages(&["reload_fluid"], || {
-                    sunrise_client::fluid_models::set_world_looks([
-                        &sunrise_mod_package::content::FluidLook {
-                            id: "reload_fluid:oil".into(),
-                            sprite: None,
-                            tint: None,
-                            world: Some(Default::default()),
-                            bucket_item: None,
-                            measures: Default::default(),
-                        },
-                    ]);
-                    super::register_fluid_models(ExecutionRole::Client);
-                    assert_eq!(
-                        sunrise_client::fluid_models::resolved()[0].still,
-                        "reload_fluid:block/oil_0"
-                    );
+                    // A table of the test's own: the game's process-wide one stays untouched.
+                    let mut table = sunrise_client::fluid_models::FluidData::new();
+                    table.set_looks([&sunrise_mod_package::content::FluidLook {
+                        id: "reload_fluid:oil".into(),
+                        sprite: None,
+                        tint: None,
+                        world: Some(Default::default()),
+                        bucket_item: None,
+                        measures: Default::default(),
+                        camera: Default::default(),
+                    }]);
+                    // The reload's own call, into the test's table.
+                    let reload = |table: &mut sunrise_client::fluid_models::FluidData| {
+                        super::register_fluid_models(ExecutionRole::Client, |models| {
+                            table.set_registered(models)
+                        })
+                    };
+                    reload(&mut table);
+                    assert_eq!(table.resolved()[0].still, "reload_fluid:block/oil_0");
                     generation.store(1, Ordering::SeqCst);
-                    super::register_fluid_models(ExecutionRole::Client);
-                    assert_eq!(
-                        sunrise_client::fluid_models::resolved()[0].still,
-                        "reload_fluid:block/oil_1"
-                    );
+                    reload(&mut table);
+                    assert_eq!(table.resolved()[0].still, "reload_fluid:block/oil_1");
+                    // A server never collects, so its table keeps what it had.
+                    super::register_fluid_models(ExecutionRole::DedicatedServer, |_| {
+                        unreachable!("a server registers no fluid models")
+                    });
                     // An item's fluid layer follows the same reload.
-                    let item_still = || {
-                        sunrise_client::fluid_models::item_appearance("reload_fluid:oil")
+                    let item_still = |table: &sunrise_client::fluid_models::FluidData| {
+                        table
+                            .item_appearance("reload_fluid:oil")
                             .map(|appearance| appearance.still)
                     };
-                    assert_eq!(item_still().as_deref(), Some("reload_fluid:block/oil_1"));
-                    sunrise_client::fluid_models::register(vec![]);
-                    sunrise_client::fluid_models::set_world_looks([]);
-                    assert_eq!(item_still(), None);
+                    assert_eq!(
+                        item_still(&table).as_deref(),
+                        Some("reload_fluid:block/oil_1")
+                    );
+                    table.set_registered(vec![]);
+                    table.set_looks([]);
+                    assert_eq!(item_still(&table), None);
                 });
             },
         );

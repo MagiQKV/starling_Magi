@@ -94,7 +94,7 @@ fn main() -> Result<(), Error> {
                 _ => "-".into(),
             };
             // The seed only matters (and is only reported) with a loot table.
-            let seed = match nbt.get(&"LootTableSeed".into()) {
+            let seed = match nbt.get_str("LootTableSeed") {
                 Some(Tag::Long(v)) if text("LootTable") != "-" => v.to_string(),
                 _ => "-".into(),
             };

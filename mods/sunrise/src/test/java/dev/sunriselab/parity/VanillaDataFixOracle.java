@@ -135,6 +135,7 @@ public final class VanillaDataFixOracle {
                 case "block_entity" -> References.BLOCK_ENTITY;
                 case "entity" -> References.ENTITY;
                 case "entity_tree" -> References.ENTITY_TREE;
+                case "structure" -> References.STRUCTURE;
                 default -> throw new IllegalArgumentException(row[1]);
             };
             var input = new Dynamic<>(NbtOps.INSTANCE, TagParser.parseCompoundFully(row[3]));

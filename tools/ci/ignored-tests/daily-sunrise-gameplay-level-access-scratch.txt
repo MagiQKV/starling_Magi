@@ -1,0 +1,8 @@
+# Daily-lane tests (PACKAGE TEST TARGET daily REASON; exact sorted libtest identities, checked in CI).
+sunrise-gameplay game::server_side::block_ticks::tests::sparse_entity_inside_matches_dense_walk_including_mid_walk_writes lib daily resources
+sunrise-gameplay game::server_side::block_ticks::tests::tick_scheduled_preserves_stateful_table_and_spill_drain_on_empty_queue lib daily resources
+sunrise-gameplay game::server_side::game_server::tests::idle_flat_world_tick_world_allocation_budget lib daily resources
+sunrise-gameplay game::server_side::game_server::tests::warmed_tick_mobs_with_mobs_and_guests_allocates_nothing lib daily resources
+sunrise-gameplay game::server_side::game_server::tests::with_level_mode_matches_fresh_snapshots_and_reuses_scratch lib daily resources
+sunrise-gameplay game::server_side::lan_waypoints::tests::fill_waypoint_player_matches_fresh_projection_and_allocates_nothing_steady_state lib daily resources
+sunrise-gameplay game::server_side::natural_spawning::tests::with_natural_level_restores_scratch_on_unwind_and_refreshes_metadata lib daily resources

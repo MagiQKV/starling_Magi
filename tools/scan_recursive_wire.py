@@ -29,6 +29,9 @@ def recursive_types(root=ROOT / "crates/sunrise-mod-vocab/src", extra_paths=()):
             if kind not in ("struct", "enum") and not (kind == "type" and exported):
                 continue
             name = ts[i + 1]
+            # A macro metavariable (`$name`) declares no type of its own.
+            if name == "$":
+                continue
             if exported:
                 public.add(name)
             j = i + 2

@@ -5,6 +5,7 @@ impl crate::game::ServerGame<'_> {
     /// committed. Server-side.
     pub(in crate::game) fn native_player_move(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         from: [f64; 3],
         from_rotation: [f32; 2],
@@ -12,6 +13,6 @@ impl crate::game::ServerGame<'_> {
         to_rotation: [f32; 2],
         cancel: &mut bool,
     ) {
-        self.fire_player_move(player, from, from_rotation, to, to_rotation, cancel);
+        self.fire_player_move(lp, player, from, from_rotation, to, to_rotation, cancel);
     }
 }

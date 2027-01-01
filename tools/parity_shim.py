@@ -37,6 +37,13 @@ written under a temporary name in the keep and moved into place, so a reader
 never sees half of one; a run whose outputs or streams are larger than
 KEPT_FILE or KEPT_RUN is not kept. The keep only ever saves work: an entry that
 can't be read whole is a miss, and one that can't be written is skipped.
+
+A kept run names paths under the checkout relative to it ($ROOT), so another
+checkout of the repository replays it into its own tree; a run whose streams or
+outputs name the checkout it ran in replays only there.
+
+PARITY_SHIM_REPLAYS names a file that gets a line for every replayed run: `local`
+from the checkout's own record, `keep` from the keep.
 """
 
 import hashlib
@@ -55,7 +62,8 @@ from tools import file_lock
 
 CACHE = Path(os.environ.get("PARITY_SHIM_CACHE", ".local/parity-runner/oracle-cache"))
 KEEP = Path(os.environ["PARITY_ORACLE_KEEP"]) if os.environ.get("PARITY_ORACLE_KEEP") else None
-KEEP_FORMAT = 2
+KEEP_FORMAT = 3
+ROOT_TOKEN = "$ROOT"
 # Read by the JVM itself: the same command line runs differently under each.
 JVM_ENVIRONMENT = ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_JAVAC_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH")
 # Read by the oracles (System.getenv in mods/sunrise/src/test/java): harnesses pass files and choices through them. A
@@ -223,6 +231,19 @@ def note_outputs(outputs):
             stream.writelines(f"{path}\n" for path in outputs)
 
 
+def note_replay(label="shim"):
+    """Tell tools/parity.py (PARITY_SHIM_REPLAYS) that a run was replayed, and from which tier. Never fails the run."""
+    listing = os.environ.get("PARITY_SHIM_REPLAYS")
+    if not listing:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(listing)), exist_ok=True)
+        with open(listing, "a") as stream:
+            stream.write(f"{label}\n")
+    except OSError:
+        pass
+
+
 def reusable(saved, paths, hashes):
     """The recorded inputs are unchanged, nothing was added beside them, and the outputs are as left."""
     outputs = saved["outputs"]
@@ -249,10 +270,71 @@ def toolchain(program, hashes):
     return {str(path): hashes.file(str(path)) for path in files if path.is_file()}
 
 
+def checkout_root(root=None):
+    """The checkout's folder, resolved: what a kept run records as the checkout it ran in."""
+    return os.path.realpath(root if root is not None else ROOT)
+
+
+def checkout_roots(root=None):
+    """Every spelling of the checkout's folder a path can start with, longest first."""
+    root = root if root is not None else ROOT
+    return sorted({os.path.realpath(root), os.path.abspath(root)}, key=len, reverse=True)
+
+
+def canonicalize_path(path, root=None):
+    """`path` with a leading checkout folder, as whole components, written as $ROOT; any other path unchanged."""
+    for base in checkout_roots(root):
+        if path == base:
+            return ROOT_TOKEN
+        if path.startswith(base.rstrip(os.sep) + os.sep):
+            return ROOT_TOKEN + "/" + "/".join(path[len(base.rstrip(os.sep)) + 1:].split(os.sep))
+    return path
+
+
+def resolve_kept_path(path, root=None):
+    """A kept path in this checkout: $ROOT paths under `root`, other absolute paths as they are. None for a path
+    that is relative, names NUL, or leaves the checkout."""
+    if not isinstance(path, str) or "\0" in path:
+        return None
+    if path == ROOT_TOKEN or path.startswith(ROOT_TOKEN + "/"):
+        base = checkout_root(root)
+        resolved = os.path.normpath(os.path.join(base, *path[len(ROOT_TOKEN) + 1:].split("/")))
+        return resolved if os.path.commonpath([base, resolved]) == base else None
+    return path if os.path.isabs(path) else None
+
+
+def canonicalize_list(value, root=None):
+    return os.pathsep.join(canonicalize_path(entry, root) for entry in value.split(os.pathsep))
+
+
+def canonicalize_keep_command(command, root=None):
+    """`command` as the keep keys it: the paths named_paths and environment_paths read written under $ROOT."""
+    arguments = []
+    for index, argument in enumerate(command["arguments"]):
+        if index and command["arguments"][index - 1] in PATH_OPTIONS:
+            argument = canonicalize_list(argument, root)
+        elif argument.startswith("-D") and "=" in argument:
+            name, value = argument.split("=", 1)
+            argument = f"{name}={canonicalize_path(value, root)}"
+        elif argument.startswith("-javaagent:"):
+            jar, separator, options = argument.removeprefix("-javaagent:").partition("=")
+            argument = f"-javaagent:{canonicalize_path(jar, root)}{separator}{options}"
+        elif not argument.startswith("-"):
+            argument = canonicalize_path(argument, root)
+        arguments.append(argument)
+    return {**command, "arguments": arguments, "cwd": canonicalize_path(command["cwd"], root),
+            "environment": {name: canonicalize_list(value, root) for name, value in command["environment"].items()}}
+
+
+def canonicalize_keep_inputs(inputs, root=None):
+    return {canonicalize_path(path, root): sha for path, sha in inputs.items()}
+
+
 def keep_entry(command, inputs):
-    """The keep's folder for this command (including its JDK) run on exactly these files."""
-    digest = hashlib.sha256(json.dumps({"format": KEEP_FORMAT, "command": command, "inputs": inputs},
-                                       sort_keys=True).encode()).hexdigest()
+    """The keep's folder for this command (including its JDK) run on exactly these files, wherever the checkout is."""
+    key = {"format": KEEP_FORMAT, "command": canonicalize_keep_command(command),
+           "inputs": canonicalize_keep_inputs(inputs)}
+    digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
     return KEEP / digest[:2] / digest
 
 
@@ -267,20 +349,25 @@ def discard(paths):
 def restore(entry):
     """Put a kept run's outputs in place; returns their paths, its stdout and its stderr. None, with no existing file
     touched, when the entry is missing or can't be read whole (pruned meanwhile, a damaged keep), names an unusable
-    path, or any of its outputs already exists."""
+    path, ran in another checkout and names that checkout in its streams or outputs, or any of its outputs already
+    exists."""
     staged = []
     try:
         kept = json.loads((entry / "run.json").read_text())
-        if not isinstance(kept["outputs"], list) or not all(isinstance(path, str) and os.path.isabs(path)
-                                                             and "\0" not in path for path in kept["outputs"]):
+        if "origin_root" in kept and kept["origin_root"] != checkout_root() and kept.get("root_clean") is not True:
             return None
-        for path in kept["outputs"]:
+        if not isinstance(kept["outputs"], list):
+            return None
+        outputs = [resolve_kept_path(path) for path in kept["outputs"]]
+        if not all(path is not None and os.path.isabs(path) and "\0" not in path for path in outputs):
+            return None
+        for path in outputs:
             os.fsencode(path)  # a path this system can't name (UnicodeEncodeError, a ValueError) is a miss
         # Replay only adds files: one already in place (a stale output, a folder in the way) leaves the oracle to run.
-        if any(os.path.lexists(path) for path in kept["outputs"]):
+        if any(os.path.lexists(path) for path in outputs):
             return None
         stdout, stderr = (entry / "stdout").read_bytes(), (entry / "stderr").read_bytes()
-        for index, path in enumerate(kept["outputs"]):
+        for index, path in enumerate(outputs):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             temporary = f"{path}.{os.getpid()}.restore"
             # Created here or not at all: a file already at that name is never written over, nor removed.
@@ -308,23 +395,28 @@ def restore(entry):
         os.utime(entry)
     except OSError:
         pass
-    return kept["outputs"], stdout, stderr
+    return outputs, stdout, stderr
 
 
 def keep(entry, outputs, captured):
-    """Keep a run for later checkouts, unless its outputs or streams are too large. Best effort: a full or vanished
-    keep costs only the reuse."""
+    """Keep a run for later checkouts, unless its outputs or streams are too large, recording whether its streams and
+    outputs name the checkout it ran in. Best effort: a full or vanished keep costs only the reuse."""
     temporary = entry.parent / f".{entry.name}.{os.getpid()}.tmp"
     try:
         sizes = [os.path.getsize(path) for path in outputs] + [len(captured["stdout"]), len(captured["stderr"])]
         if entry.exists() or any(size > KEPT_FILE for size in sizes) or sum(sizes) > KEPT_RUN:
             return
+        roots = [os.fsencode(base) for base in checkout_roots()]
+        clean = not any(base in captured[stream] for base in roots for stream in ("stdout", "stderr"))
         (temporary / "files").mkdir(parents=True)
         for index, path in enumerate(outputs):
-            shutil.copyfile(path, temporary / "files" / str(index))
+            content = Path(path).read_bytes()
+            (temporary / "files" / str(index)).write_bytes(content)
+            clean = clean and not any(base in content for base in roots)
         (temporary / "stdout").write_bytes(captured["stdout"])
         (temporary / "stderr").write_bytes(captured["stderr"])
-        (temporary / "run.json").write_text(json.dumps({"outputs": list(outputs)}))
+        (temporary / "run.json").write_text(json.dumps({"outputs": [canonicalize_path(path) for path in outputs],
+                                                        "root_clean": clean, "origin_root": checkout_root()}))
         os.rename(temporary, entry)
     except OSError:
         # Another harness kept the same run first, or the keep is full.
@@ -364,6 +456,7 @@ def main():
     saved = json.loads(record.read_text()) if record.exists() else None
     if saved and reusable(saved, paths, hashes):
         note_outputs(saved["outputs"])
+        note_replay("local")
         sys.stdout.buffer.write((CACHE / f"{key}.stdout").read_bytes())
         sys.stderr.buffer.write((CACHE / f"{key}.stderr").read_bytes())
         return 0
@@ -376,6 +469,7 @@ def main():
         outputs = {path: snapshot([path])[path] for path in paths_written}
         record_run(record, key, command, {path: sha for path, sha in inputs.items() if path not in outputs}, outputs,
                    stdout, stderr)
+        note_replay("keep")
         sys.stdout.buffer.write(stdout)
         sys.stderr.buffer.write(stderr)
         return 0

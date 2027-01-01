@@ -710,7 +710,6 @@ impl PlayerEffects {
             water_breathing: self.get("water_breathing").is_some()
                 || self.get("conduit_power").is_some(),
             breath_of_the_nautilus: self.get("breath_of_the_nautilus").is_some(),
-            protection: Vec::new(),
         }
     }
     /// Attribute modifiers of active effects: (attribute, id, amount, operation).
@@ -755,16 +754,6 @@ pub struct StatusFlags {
     pub infested: bool,
     pub water_breathing: bool,
     pub breath_of_the_nautilus: bool,
-    /// Armor enchantment protection per damage type id (`EnchantmentHelper.getDamageProtection`).
-    pub protection: Vec<(String, f32)>,
-}
-impl StatusFlags {
-    pub fn protection(&self, damage_type: &str) -> f32 {
-        self.protection
-            .iter()
-            .find(|(t, _)| *t == damage_type)
-            .map_or(0.0, |(_, p)| *p)
-    }
 }
 
 pub use potions::EffectModifier;

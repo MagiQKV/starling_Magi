@@ -19,8 +19,10 @@ const SOURCES: [&str; 8] = ["vsh", "fsh", "gsh", "csh", "tcs", "tes", "glsl", "i
 /// `#ifdef NAME` or `#ifndef NAME` somewhere (8.1), at the player's chosen value or else at
 /// their default. An include guard is not one, as it is not an option.
 pub fn switches_on(pack: &Pack) -> BTreeSet<String> {
-    let scan = scan(pack);
-    let chosen = pack.chosen();
+    switches_on_from_scan(&scan(pack), pack.chosen())
+}
+
+fn switches_on_from_scan(scan: &Scan, chosen: &BTreeMap<String, String>) -> BTreeSet<String> {
     scan.on
         .iter()
         .chain(&scan.off)
@@ -46,12 +48,48 @@ fn switch_test(line: &str) -> Option<&str> {
         .flatten()
 }
 
+/// Default switches and value options scanned from decoded candidate sources.
+pub fn source_options_and_switches(
+    files: &BTreeMap<String, String>,
+) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let texts = option_texts_from_sources(files);
+    options_and_switches_from_texts(&texts)
+}
+
+/// Default switches and value options scanned once from already-admitted option texts.
+pub fn admitted_options_and_switches(
+    files: &BTreeMap<String, String>,
+) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let texts = admitted_option_texts(files);
+    options_and_switches_from_texts(&texts)
+}
+
+fn options_and_switches_from_texts(texts: &[&str]) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let scan = scan_texts(texts);
+    let switches = switches_on_from_scan(&scan, &BTreeMap::new());
+    let values = value_options_texts(texts);
+    (switches, values)
+}
+
+fn admitted_option_texts(files: &BTreeMap<String, String>) -> Vec<&str> {
+    files
+        .iter()
+        .filter(|(path, _)| source(path))
+        .chain(files.iter().filter(|(path, _)| !source(path)))
+        .map(|(_, text)| text.as_str())
+        .collect()
+}
+
 /// The value options and their defaults: `#define NAME VALUE // [A B C]`, a value and the list
 /// of the values it may take (8.1).
 pub fn value_options(pack: &Pack) -> BTreeMap<String, String> {
+    value_options_texts(&option_texts(pack, true))
+}
+
+fn value_options_texts<S: AsRef<str>>(texts: &[S]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for text in option_texts(pack, Pack::read_text) {
-        for line in text.lines() {
+    for text in texts {
+        for line in text.as_ref().lines() {
             let Some(rest) = line.trim().strip_prefix('#') else {
                 continue;
             };
@@ -89,6 +127,121 @@ pub fn with_options(pack: &Pack, macros: &crate::Macros) -> crate::Macros {
     out
 }
 
+pub(crate) fn with_options_from_sources(
+    files: &BTreeMap<String, String>,
+    macros: &crate::Macros,
+) -> crate::Macros {
+    let (switches, values) = source_options_and_switches(files);
+    apply_options_to_macros(macros, &switches, &values)
+}
+
+pub(crate) fn apply_options_to_macros(
+    macros: &crate::Macros,
+    switches: &BTreeSet<String>,
+    values: &BTreeMap<String, String>,
+) -> crate::Macros {
+    let mut out = macros.clone();
+    for name in switches {
+        out.define(name, "");
+    }
+    for (name, value) in values {
+        out.define(name, value);
+    }
+    out
+}
+
+/// Pack option macros over `macros`, from already-admitted candidate texts (single-pass).
+pub fn options_from_admitted(
+    files: &BTreeMap<String, String>,
+    macros: &crate::Macros,
+) -> crate::Macros {
+    let (switches, values) = admitted_options_and_switches(files);
+    apply_options_to_macros(macros, &switches, &values)
+}
+
+/// Parses `shaders.properties` with already-admitted candidate option texts (single-pass).
+pub fn properties_from_admitted(
+    properties_text: &str,
+    files: &BTreeMap<String, String>,
+    macros: &crate::Macros,
+) -> crate::Properties {
+    let mut resolved = macros.clone();
+    resolved.drop_feature_answers();
+    let options = options_from_admitted(files, &resolved);
+    read_properties_with_options(properties_text, options, &mut resolved).0
+}
+
+/// The pack's option macros over `macros`, from the decoded source files of a candidate pack.
+pub fn options_from_sources(
+    files: &BTreeMap<String, String>,
+    macros: &crate::Macros,
+) -> crate::Macros {
+    with_options_from_sources(files, macros)
+}
+
+/// The macros `shaders.properties` is read with: the pack's options over `macros`. No
+/// `IRIS_FEATURE_<name>` is among them (spec OQ-2), so what a pack puts behind one is not read.
+pub fn properties_macros(pack: &Pack, macros: &crate::Macros) -> crate::Macros {
+    with_options(pack, macros)
+}
+
+/// Parses `shaders.properties` with the pack's source options and feature answers over `macros`,
+/// matching [`read_properties`].
+pub fn read_properties_from_sources(
+    properties_text: &str,
+    files: &BTreeMap<String, String>,
+    macros: &mut crate::Macros,
+) -> (crate::Properties, Vec<String>) {
+    macros.drop_feature_answers();
+    let options = with_options_from_sources(files, macros);
+    let (properties, notes, _) = read_properties_with_options(properties_text, options, macros);
+    (properties, notes)
+}
+
+/// Parses `shaders.properties` with the pack's source options and feature answers over `macros`,
+/// as [`crate::program_enabled_from_sources`] does for candidate files.
+pub fn properties_from_sources(
+    properties_text: &str,
+    files: &BTreeMap<String, String>,
+    macros: &crate::Macros,
+) -> crate::Properties {
+    let mut resolved = macros.clone();
+    read_properties_from_sources(properties_text, files, &mut resolved).0
+}
+
+pub(crate) fn read_properties_with_options(
+    text: &str,
+    mut options: crate::Macros,
+    macros: &mut crate::Macros,
+) -> (crate::Properties, Vec<String>, crate::Macros) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let listed = crate::Properties::parse(text, &options);
+    let notes = macros.feature_notes(&listed);
+    if !macros.define_features(&listed) {
+        return (listed, notes, options);
+    }
+    // No option is named as an answer (`is_reserved`), so adding the answers to the
+    // options read once is the same as the options over the answered `macros`.
+    options.define_features(&listed);
+    let mut properties = crate::Properties::parse(text, &options);
+    // The settled lists, back in file order: each before the first entry of a later line.
+    for key in FEATURE_LISTS {
+        properties.entries.retain(|e| e.key != key);
+        if let Some(entry) = listed.entry(key) {
+            let at = (properties.entries.iter()).position(|e| e.line > entry.line);
+            let at = at.unwrap_or(properties.entries.len());
+            properties.entries.insert(at, entry.clone());
+        }
+    }
+    // And the first read's notes that one of them was set again.
+    let settled = |key: Option<&String>| key.is_some_and(|k| FEATURE_LISTS.contains(&k.as_str()));
+    properties.notes.retain(|n| !settled(n.repeated.as_ref()));
+    let repeated = listed.notes.iter().filter(|n| settled(n.repeated.as_ref()));
+    properties.notes.extend(repeated.cloned());
+    properties.notes.sort_by_key(|n| n.line);
+    (properties, notes, options)
+}
+
 /// A pack's `shaders.properties` as the game reads it before the programs, with the pack's
 /// options over `macros` (the standard set and the renderer's), in two reads (spec 3.2,
 /// decision D-7): the first, with no `IRIS_FEATURE_*`, settles the flags the pack lists;
@@ -106,33 +259,19 @@ pub fn read_properties(
 ) -> (crate::Properties, Vec<String>) {
     // The answers start from none: a set the caller reuses may hold another pack's.
     macros.drop_feature_answers();
+    if pack.cancelled() {
+        return (crate::Properties::default(), Vec::new());
+    }
     // The file and the options are read once, so both reads see the same pack.
     let text = pack.read_text("shaders.properties").unwrap_or_default();
-    let mut options = with_options(pack, macros);
-    let listed = crate::Properties::parse(&text, &options);
-    let notes = macros.feature_notes(&listed);
-    if !macros.define_features(&listed) {
-        return (listed, notes);
+    if pack.cancelled() {
+        return (crate::Properties::default(), Vec::new());
     }
-    // No option is named as an answer (`is_reserved`), so adding the answers to the
-    // options read once is the same as the options over the answered `macros`.
-    options.define_features(&listed);
-    let mut properties = crate::Properties::parse(&text, &options);
-    // The settled lists, back in file order: each before the first entry of a later line.
-    for key in FEATURE_LISTS {
-        properties.entries.retain(|e| e.key != key);
-        if let Some(entry) = listed.entry(key) {
-            let at = (properties.entries.iter()).position(|e| e.line > entry.line);
-            let at = at.unwrap_or(properties.entries.len());
-            properties.entries.insert(at, entry.clone());
-        }
+    let options = with_options(pack, macros);
+    if pack.cancelled() {
+        return (crate::Properties::default(), Vec::new());
     }
-    // And the first read's notes that one of them was set again.
-    let settled = |key: Option<&String>| key.is_some_and(|k| FEATURE_LISTS.contains(&k.as_str()));
-    properties.notes.retain(|n| !settled(n.repeated.as_ref()));
-    let repeated = listed.notes.iter().filter(|n| settled(n.repeated.as_ref()));
-    properties.notes.extend(repeated.cloned());
-    properties.notes.sort_by_key(|n| n.line);
+    let (properties, notes, _) = read_properties_with_options(&text, options, macros);
     (properties, notes)
 }
 
@@ -257,6 +396,10 @@ struct Scan {
 }
 
 fn scan(pack: &Pack) -> Scan {
+    scan_texts(&option_texts(pack, false))
+}
+
+fn scan_texts<S: AsRef<str>>(texts: &[S]) -> Scan {
     let mut scan = Scan {
         values: BTreeMap::new(),
         on: BTreeSet::new(),
@@ -266,9 +409,9 @@ fn scan(pack: &Pack) -> Scan {
     };
     // The names whose `#define NAME` closes a guard.
     let mut guarded = BTreeSet::new();
-    for text in option_texts(pack, Pack::read_text_as_written) {
+    for text in texts {
         let mut lines = Lines::default();
-        for raw in text.lines() {
+        for raw in text.as_ref().lines() {
             let line = lines.read(raw);
             let directive = line.directive();
             for prefix in ["#ifdef", "#ifndef"] {
@@ -475,7 +618,22 @@ fn defined_names(line: &str) -> Vec<String> {
 /// values replaced. Lines keep their place. Declarations are read as the scan reads them, and
 /// the `#define NAME` that closes an include guard is not an option, so it stays as written.
 pub fn apply(text: &str, chosen: &BTreeMap<String, String>) -> String {
-    let mut out = String::with_capacity(text.len() + 64);
+    apply_inner(text, chosen, usize::MAX).expect("unbounded apply never exceeds usize::MAX")
+}
+
+pub(crate) fn apply_capped(
+    text: &str,
+    chosen: &BTreeMap<String, String>,
+    max_bytes: usize,
+) -> Option<String> {
+    apply_inner(text, chosen, max_bytes)
+}
+
+fn apply_inner(text: &str, chosen: &BTreeMap<String, String>, max_bytes: usize) -> Option<String> {
+    if text.len() > max_bytes {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len().saturating_add(64).min(max_bytes));
     let mut lines = Lines::default();
     for raw in text.split_inclusive('\n') {
         let content = raw.trim_end_matches(['\r', '\n']);
@@ -508,10 +666,19 @@ pub fn apply(text: &str, chosen: &BTreeMap<String, String>) -> String {
                 _ => None,
             }
         });
-        out.push_str(replaced.as_deref().unwrap_or(content));
+        let piece = replaced.as_deref().unwrap_or(content);
+        if out
+            .len()
+            .saturating_add(piece.len())
+            .saturating_add(end.len())
+            > max_bytes
+        {
+            return None;
+        }
+        out.push_str(piece);
         out.push_str(end);
     }
-    out
+    Some(out)
 }
 
 /// Sets option `name` to `value` in `chosen` as the options screen does: a value the option doesn't
@@ -553,29 +720,161 @@ pub fn chosen_text(chosen: &BTreeMap<String, String>) -> String {
     chosen.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
 }
 
-/// The texts of the pack's sources and of the files they include, as `read` reads them.
-fn option_texts(pack: &Pack, read: fn(&Pack, &str) -> Option<String>) -> Vec<String> {
-    let files = pack.all_files();
-    let source = |path: &str| SOURCES.contains(&path.rsplit_once('.').map_or("", |(_, e)| e));
-    let texts: Vec<(&String, String)> = files
-        .iter()
-        .filter(|p| source(p))
-        .filter_map(|p| Some((p, read(pack, p)?)))
-        .collect();
-    // Files of other names count when a source includes them (`#include "shaders.settings"`).
-    let included: BTreeSet<&str> = texts
-        .iter()
-        .flat_map(|(_, t)| t.lines())
-        .filter_map(|l| l.trim().strip_prefix("#include"))
-        .map(|r| r.trim().trim_matches(|c| c == '"' || c == '<' || c == '>'))
-        .map(|r| r.rsplit('/').next().unwrap_or(r))
-        .collect();
-    let extra: Vec<(&String, String)> = files
-        .iter()
-        .filter(|p| !source(p) && included.contains(p.rsplit('/').next().unwrap_or(p)))
-        .filter_map(|p| Some((p, read(pack, p)?)))
-        .collect();
-    texts.into_iter().chain(extra).map(|(_, t)| t).collect()
+/// Maximum aggregate bytes read from transitively included non-source option files.
+pub const MAX_OPTION_INCLUDE_BYTES: usize = 64 << 20;
+
+/// Outcome of reading one included option file against the remaining byte budget.
+pub enum OptionRead<T> {
+    /// File was read within the remaining byte budget.
+    Ok(T),
+    /// File does not exist (traversal continues to remaining siblings).
+    Missing,
+    /// File exceeds the remaining byte budget (traversal stops immediately).
+    OverBudget,
+    /// Read failed after consuming `usize` bytes (deducted from budget; stops if exhausted).
+    ReadError(usize),
+}
+
+#[doc = "Traverse non-source files transitively included from `roots` (depth 0) in shortest-depth breadth-first order up to `preprocess::MAX_DEPTH - 1` and `MAX_OPTION_INCLUDE_BYTES`, enforcing the remaining byte budget before reading each file."]
+pub fn walk_included_option_files<'a, T>(
+    roots: impl IntoIterator<Item = (&'a str, &'a str)>,
+    read: impl FnMut(&str, usize) -> OptionRead<(T, usize)>,
+    text_of: impl FnMut(&T) -> &str,
+    emit: impl FnMut(String, T),
+) {
+    walk_included_option_files_with_cap(roots, MAX_OPTION_INCLUDE_BYTES, read, text_of, emit);
+}
+
+fn walk_included_option_files_with_cap<'a, T>(
+    roots: impl IntoIterator<Item = (&'a str, &'a str)>,
+    max_bytes: usize,
+    mut read: impl FnMut(&str, usize) -> OptionRead<(T, usize)>,
+    mut text_of: impl FnMut(&T) -> &str,
+    mut emit: impl FnMut(String, T),
+) {
+    let mut seen = BTreeSet::new();
+    let mut current_level = BTreeSet::new();
+    for (path, text) in roots {
+        seen.insert(path.to_owned());
+        current_level.extend(crate::include_targets(path, text));
+    }
+    let mut remaining = max_bytes;
+    for depth in 1..crate::preprocess::MAX_DEPTH {
+        if current_level.is_empty() {
+            break;
+        }
+        let mut next_level = BTreeSet::new();
+        for path in current_level {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let (value, byte_len) = match read(&path, remaining) {
+                OptionRead::Ok(result) => result,
+                OptionRead::Missing => continue,
+                OptionRead::OverBudget => return,
+                OptionRead::ReadError(consumed) => {
+                    if consumed >= remaining {
+                        return;
+                    }
+                    remaining -= consumed;
+                    continue;
+                }
+            };
+            if byte_len > remaining {
+                return;
+            }
+            remaining -= byte_len;
+            if depth + 1 < crate::preprocess::MAX_DEPTH {
+                next_level.extend(crate::include_targets(&path, text_of(&value)));
+            }
+            emit(path, value);
+        }
+        current_level = next_level;
+    }
+}
+
+#[doc = "The texts of the pack's sources and of the non-source files they transitively include, as `apply_chosen` selects."]
+fn option_texts(pack: &Pack, apply_chosen: bool) -> Vec<String> {
+    option_texts_with_cap(pack, apply_chosen, MAX_OPTION_INCLUDE_BYTES)
+}
+
+fn option_texts_with_cap(pack: &Pack, apply_chosen: bool, max_bytes: usize) -> Vec<String> {
+    if pack.cancelled() {
+        return Vec::new();
+    }
+    let paths = pack.source_files(&SOURCES);
+    let mut root_pairs: Vec<(&str, String)> = Vec::new();
+    for path in &paths {
+        if pack.cancelled() {
+            return Vec::new();
+        }
+        let text = if apply_chosen {
+            pack.read_text(path)
+        } else {
+            pack.read_text_as_written(path)
+        };
+        if let Some(text) = text {
+            root_pairs.push((path.as_str(), text));
+        }
+    }
+    let mut extra = Vec::new();
+    walk_included_option_files_with_cap(
+        root_pairs.iter().map(|(p, t)| (*p, t.as_str())),
+        max_bytes,
+        |path, remaining| {
+            if pack.cancelled() {
+                return OptionRead::OverBudget;
+            }
+            pack.read_text_capped(path, remaining, apply_chosen)
+        },
+        String::as_str,
+        |_, text| extra.push(text),
+    );
+    if pack.cancelled() {
+        return Vec::new();
+    }
+    let mut texts: Vec<String> = root_pairs.into_iter().map(|(_, t)| t).collect();
+    texts.extend(extra);
+    texts
+}
+
+fn source(path: &str) -> bool {
+    SOURCES.contains(&path.rsplit_once('.').map_or("", |(_, extension)| extension))
+}
+
+#[doc = "The option source files and the non-source files they transitively include, borrowed from already-decoded sources."]
+fn option_texts_from_sources(files: &BTreeMap<String, String>) -> Vec<&str> {
+    option_texts_from_sources_with_cap(files, MAX_OPTION_INCLUDE_BYTES)
+}
+
+fn option_texts_from_sources_with_cap(
+    files: &BTreeMap<String, String>,
+    max_bytes: usize,
+) -> Vec<&str> {
+    let mut texts = Vec::new();
+    let mut roots: Vec<(&str, &str)> = Vec::new();
+    for (path, text) in files.iter().filter(|(path, _)| source(path)) {
+        let stripped = text.strip_prefix('\u{feff}').unwrap_or(text.as_str());
+        roots.push((path.as_str(), stripped));
+        texts.push(stripped);
+    }
+    walk_included_option_files_with_cap(
+        roots,
+        max_bytes,
+        |path, remaining| {
+            let Some(text) = files.get(path) else {
+                return OptionRead::Missing;
+            };
+            let stripped = text.strip_prefix('\u{feff}').unwrap_or(text.as_str());
+            if stripped.len() > remaining {
+                return OptionRead::OverBudget;
+            }
+            OptionRead::Ok((stripped, stripped.len()))
+        },
+        |s| *s,
+        |_, text| texts.push(text),
+    );
+    texts
 }
 
 #[cfg(test)]
@@ -615,6 +914,47 @@ mod tests {
             notes,
             ["the pack requires `NOT_A_FEATURE`, which is not supported yet"]
         );
+    }
+
+    #[test]
+    fn candidate_properties_and_option_macros_share_source_options() {
+        let files = BTreeMap::from([(
+            "options.glsl".to_owned(),
+            "#define OPTION_ON // [true false]\n#ifdef OPTION_ON\n#endif\n".to_owned(),
+        )]);
+        let macros = crate::Macros::standard();
+        let options = options_from_sources(&files, &macros);
+        let properties = properties_from_sources(
+            "\u{feff}#ifdef OPTION_ON\nselected = yes\n#endif\n",
+            &files,
+            &macros,
+        );
+
+        assert!(options.is_defined("OPTION_ON"));
+        assert_eq!(properties.get("selected"), Some("yes"));
+    }
+
+    #[test]
+    fn option_sources_follow_resolved_includes_with_trailing_comments() {
+        let files = BTreeMap::from([
+            (
+                "program.vsh".to_owned(),
+                "#include \"shared/pack.settings\" /* loaded by the preprocessor */\n".to_owned(),
+            ),
+            (
+                "shared/pack.settings".to_owned(),
+                "#define INCLUDED_OPTION // [false true]\n#ifdef INCLUDED_OPTION\n#endif\n"
+                    .to_owned(),
+            ),
+            (
+                "unrelated/pack.settings".to_owned(),
+                "#define UNRELATED_OPTION // [false true]\n#ifdef UNRELATED_OPTION\n#endif\n"
+                    .to_owned(),
+            ),
+        ]);
+        let macros = options_from_sources(&files, &crate::Macros::standard());
+        assert!(macros.is_defined("INCLUDED_OPTION"));
+        assert!(!macros.is_defined("UNRELATED_OPTION"));
     }
 
     /// A pack with this `shaders.properties`, an `options.glsl` and a composite program whose
@@ -1616,5 +1956,218 @@ mod tests {
             assert_eq!(names, ["p0", "p1", "p2", "p3", "p4", "p5"]);
             assert!(custom.notes.is_empty(), "{:?}", custom.notes);
         }
+    }
+
+    #[test]
+    fn included_non_source_options_drive_defaults_properties_and_program_gates() {
+        let vsh = "#version 150\nvoid main() { gl_Position = vec4(0.0); }\n";
+        let fsh = "#version 150\n   \\\n#include \\\n  \"sub/settings.cfg\" // active settings\nout vec4 col;\n\
+                   void main() {\n#ifdef USE_BLOOM\ncol = vec4(float(LEVEL));\n#elif defined(DECOY_SWITCH)\ncol = vec4(0.5);\n#else\ncol = vec4(0.0);\n#endif\n#ifdef DECOY_SWITCH\ncol.a = 0.0;\n#endif\n}\n";
+        let bytes = crate::pack::tests::zip(&[
+            (
+                "shaders/decoy/settings.cfg",
+                "#define DECOY_SWITCH\n#define LEVEL 1 // [1 2]\n",
+            ),
+            (
+                "shaders/sub/settings.cfg",
+                "\u{feff}#include \"nested.cfg\"\n",
+            ),
+            (
+                "shaders/sub/nested.cfg",
+                "#define USE_BLOOM\n#define LEVEL 2 // [1 2]\n",
+            ),
+            ("shaders/composite.vsh", vsh),
+            ("shaders/composite.fsh", fsh),
+            ("shaders/final.vsh", vsh),
+            (
+                "shaders/final.fsh",
+                "#version 150\nout vec4 col;\nvoid main() { col = vec4(1.0); }\n",
+            ),
+            (
+                "shaders/shaders.properties",
+                "#if LEVEL == 2\n\
+                 program.composite.enabled = USE_BLOOM && !DECOY_SWITCH\n\
+                 #endif\n",
+            ),
+        ]);
+        let pack = Pack::from_zip_bytes("p.zip", bytes).unwrap();
+        let all_opts = options(&pack);
+        assert_eq!(all_opts.get("LEVEL").map(|o| o.default.as_str()), Some("2"));
+        assert!(switches_on(&pack).contains("USE_BLOOM"));
+        assert!(!switches_on(&pack).contains("DECOY_SWITCH"));
+
+        let mut macros = crate::Macros::standard();
+        let (properties, _) = read_properties(&pack, &mut macros);
+        assert_eq!(
+            properties.get("program.composite.enabled"),
+            Some("USE_BLOOM && !DECOY_SWITCH")
+        );
+
+        let loaded = crate::load_post(
+            &pack,
+            "",
+            &properties,
+            &macros,
+            &crate::GameInputs::default(),
+        );
+        let names: Vec<&str> = loaded.programs.iter().map(|p| p.name.as_str()).collect();
+        assert!(
+            names.contains(&"composite"),
+            "composite should load: {names:?}"
+        );
+
+        let off_pack = pack.with_chosen(BTreeMap::from([("USE_BLOOM".into(), "false".into())]));
+        let mut off_macros = crate::Macros::standard();
+        let (off_properties, _) = read_properties(&off_pack, &mut off_macros);
+        let off_loaded = crate::load_post(
+            &off_pack,
+            "",
+            &off_properties,
+            &off_macros,
+            &crate::GameInputs::default(),
+        );
+        let off_names: Vec<&str> = off_loaded
+            .programs
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert!(
+            !off_names.contains(&"composite"),
+            "composite should be gated off when USE_BLOOM=false: {off_names:?}"
+        );
+    }
+
+    #[test]
+    fn transitive_option_discovery_respects_depth_limit_cycles_and_shortest_path() {
+        // Depth 9 vs depth 2 shortest path to `shared.cfg` -> `child.cfg`, plus cycle `cyc_a <-> cyc_b`.
+        let mut entries: Vec<(String, String)> = vec![
+            (
+                "shaders/a.fsh".to_owned(),
+                "#version 150\n#include \"d1.cfg\"\n#include \"cyc_a.cfg\"\n#ifdef OPT_D9\n#endif\n#ifdef OPT_D10\n#endif\n#ifdef OPT_CHILD\n#endif\n#ifdef OPT_CYC\n#endif\n"
+                    .to_owned(),
+            ),
+            (
+                "shaders/z.fsh".to_owned(),
+                "#version 150\n#include \"shallow.cfg\"\n".to_owned(),
+            ),
+            (
+                "shaders/shallow.cfg".to_owned(),
+                "#include \"shared.cfg\"\n".to_owned(),
+            ),
+            (
+                "shaders/shared.cfg".to_owned(),
+                "#include \"child.cfg\"\n".to_owned(),
+            ),
+            (
+                "shaders/child.cfg".to_owned(),
+                "#define OPT_CHILD\n".to_owned(),
+            ),
+            (
+                "shaders/cyc_a.cfg".to_owned(),
+                "#include \"cyc_b.cfg\"\n".to_owned(),
+            ),
+            (
+                "shaders/cyc_b.cfg".to_owned(),
+                "#include \"cyc_a.cfg\"\n#define OPT_CYC\n".to_owned(),
+            ),
+        ];
+        for d in 1..=8 {
+            let mut body = format!("#include \"d{}.cfg\"\n", d + 1);
+            if d == 8 {
+                body.push_str("#include \"shared.cfg\"\n");
+            }
+            entries.push((format!("shaders/d{d}.cfg"), body));
+        }
+        entries.push((
+            "shaders/d9.cfg".to_owned(),
+            "#include \"d10.cfg\"\n#define OPT_D9\n".to_owned(),
+        ));
+        entries.push(("shaders/d10.cfg".to_owned(), "#define OPT_D10\n".to_owned()));
+        let borrowed: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        let pack = Pack::from_zip_bytes("depth.zip", crate::pack::tests::zip(&borrowed)).unwrap();
+        let switches = switches_on(&pack);
+        assert!(switches.contains("OPT_D9"));
+        assert!(!switches.contains("OPT_D10"));
+        assert!(switches.contains("OPT_CHILD"));
+        assert!(switches.contains("OPT_CYC"));
+    }
+
+    #[test]
+    fn option_include_budget_stops_before_over_budget_files_on_pack_and_sources() {
+        let root = "#version 150\n#include \"a_small.cfg\"\n#include \"b_large.cfg\"\n#include \"c_after.cfg\"\n";
+        let a_small = "#define OPT_A\n";
+        let b_large = format!("#define OPT_B\n{}\n", " ".repeat(80));
+        let c_after = "#define OPT_C\n";
+
+        // Zip pack: cap admits `a_small.cfg` (14 bytes), stops on `b_large.cfg`, never reads `c_after.cfg`.
+        let zip_pack = Pack::from_zip_bytes(
+            "cap.zip",
+            crate::pack::tests::zip(&[
+                ("shaders/final.fsh", root),
+                ("shaders/a_small.cfg", a_small),
+                ("shaders/b_large.cfg", &b_large),
+                ("shaders/c_after.cfg", c_after),
+            ]),
+        )
+        .unwrap();
+        let zip_texts = option_texts_with_cap(&zip_pack, false, 40);
+        assert!(zip_texts.iter().any(|t| t.contains("OPT_A")));
+        assert!(!zip_texts.iter().any(|t| t.contains("OPT_B")));
+        assert!(!zip_texts.iter().any(|t| t.contains("OPT_C")));
+
+        // Folder pack enforces the exact same cap before/during file reads.
+        let dir = std::env::temp_dir().join(format!("sunrise-opt-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        std::fs::write(dir.join("shaders/final.fsh"), root).unwrap();
+        std::fs::write(dir.join("shaders/a_small.cfg"), a_small).unwrap();
+        std::fs::write(dir.join("shaders/b_large.cfg"), &b_large).unwrap();
+        std::fs::write(dir.join("shaders/c_after.cfg"), c_after).unwrap();
+        let folder_pack = Pack::open(&dir).unwrap();
+        let folder_texts = option_texts_with_cap(&folder_pack, false, 40);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(folder_texts, zip_texts);
+
+        // Candidate decoded sources enforce the exact same cap and stopping point.
+        let sources = BTreeMap::from([
+            ("final.fsh".to_owned(), root.to_owned()),
+            ("a_small.cfg".to_owned(), a_small.to_owned()),
+            ("b_large.cfg".to_owned(), b_large),
+            ("c_after.cfg".to_owned(), c_after.to_owned()),
+        ]);
+        let cand_texts = option_texts_from_sources_with_cap(&sources, 40);
+        assert!(cand_texts.iter().any(|t| t.contains("OPT_A")));
+        assert!(!cand_texts.iter().any(|t| t.contains("OPT_B")));
+        assert!(!cand_texts.iter().any(|t| t.contains("OPT_C")));
+    }
+
+    #[test]
+    fn double_bom_and_chosen_expansion_budget_match_production_and_candidate_paths() {
+        let double_bom =
+            "\u{feff}\u{feff}#define LEVEL 2 // [1 2]\n#define USE_BOM\n#ifdef USE_BOM\n#endif\n";
+        let pack = Pack::from_zip_bytes(
+            "bom.zip",
+            crate::pack::tests::zip(&[("shaders/final.fsh", double_bom)]),
+        )
+        .unwrap();
+        let prod_opts = options(&pack);
+        let prod_switches = switches_on(&pack);
+        let sources = BTreeMap::from([(
+            "final.fsh".to_owned(),
+            double_bom.strip_prefix('\u{feff}').unwrap().to_owned(),
+        )]);
+        let (cand_switches, cand_values) = admitted_options_and_switches(&sources);
+        assert!(!prod_opts.contains_key("LEVEL"));
+        assert!(!cand_values.contains_key("LEVEL"));
+        assert_eq!(cand_switches, prod_switches);
+        assert!(prod_switches.contains("USE_BOM"));
+
+        // Chosen-value expansion in `apply_capped` enforces the caller's byte cap.
+        let chosen = BTreeMap::from([("LEVEL".to_owned(), "9".repeat(64))]);
+        assert!(apply_capped("#define LEVEL 1 // [1 2]\n", &chosen, 32).is_none());
+        assert!(apply_capped("#define LEVEL 1 // [1 2]\n", &chosen, 128).is_some());
     }
 }

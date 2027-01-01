@@ -2,6 +2,7 @@ package dev.sunriselab.parity;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mojang.authlib.GameProfile;
@@ -1291,6 +1292,26 @@ public final class VanillaCommandExecOracle {
                         player.gameMode.useItemOn(player, player.level(), player.getMainHandItem(),
                             net.minecraft.world.InteractionHand.MAIN_HAND, hit);
                     }
+                    case "random_tick" -> {
+                        // A sampled single-position tickChunk kernel: no scheduling, selection or precipitation.
+                        var tickLevel = player.level();
+                        var at = validatedPos(op, tickLevel);
+                        int n = repeat(op);
+                        boolean emitRecord = booleanField(op, "record", false);
+                        for (int i = 0; i < n; i++) {
+                            var state = tickLevel.getBlockState(at);
+                            if (state.isRandomlyTicking()) state.randomTick(tickLevel, at, tickLevel.getRandom());
+                            var fluid = state.getFluidState();
+                            if (fluid.isRandomlyTicking()) fluid.randomTick(tickLevel, at, tickLevel.getRandom());
+                        }
+                        if (emitRecord) {
+                            JsonObject record = new JsonObject();
+                            record.addProperty("cmd", "#random_tick " + at.getX() + " " + at.getY() + " " + at.getZ() + " " + n);
+                            record.add("messages", new JsonArray());
+                            record.add("results", new JsonArray());
+                            out.append(gson.toJson(record)).append('\n');
+                        }
+                    }
                     case "crafter_tick" -> {
                         JsonArray p = op.getAsJsonArray("pos");
                         BlockPos pos = new BlockPos(p.get(0).getAsInt(), p.get(1).getAsInt(), p.get(2).getAsInt());
@@ -1393,6 +1414,57 @@ public final class VanillaCommandExecOracle {
                 var field=net.minecraft.world.inventory.MerchantMenu.class.getDeclaredField("trader");field.setAccessible(true);
                 return (net.minecraft.world.entity.npc.villager.Villager)field.get(menu);
             } catch(ReflectiveOperationException error) {throw new IllegalStateException(error);}
+        }
+
+        /** A one-position op's `pos`: inside the level's build height, the half-open ±30,000,000 bounds and a loaded chunk. */
+        static BlockPos validatedPos(JsonObject op, net.minecraft.server.level.ServerLevel level) {
+            JsonArray p = op.has("pos") && op.get("pos").isJsonArray() ? op.getAsJsonArray("pos") : null;
+            if (p == null || p.size() != 3)
+                throw new IllegalArgumentException("op: `pos` must be three integers");
+            int[] c = new int[3];
+            for (int i = 0; i < 3; i++) {
+                JsonElement e = p.get(i);
+                if (!e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber())
+                    throw new IllegalArgumentException("op: `pos` must be three integers");
+                try {
+                    c[i] = Math.toIntExact(Long.parseLong(e.getAsString()));
+                } catch (NumberFormatException | ArithmeticException error) {
+                    throw new IllegalArgumentException("op: `pos` coordinate out of range", error);
+                }
+            }
+            if (c[0] < -30_000_000 || c[0] >= 30_000_000 || c[2] < -30_000_000 || c[2] >= 30_000_000)
+                throw new IllegalArgumentException("op: `pos` outside level bounds");
+            if (c[1] < level.getMinY() || c[1] >= level.getMaxY())
+                throw new IllegalArgumentException("op: `pos` outside level build height");
+            var at = new BlockPos(c[0], c[1], c[2]);
+            if (!level.hasChunkAt(at))
+                throw new IllegalStateException("op: `pos` is in an unloaded chunk");
+            return at;
+        }
+
+        /** A boolean op field: absent means `fallback`; anything but a JSON boolean is an error. */
+        static boolean booleanField(JsonObject op, String key, boolean fallback) {
+            if (!op.has(key)) return fallback;
+            JsonElement e = op.get(key);
+            if (!e.isJsonPrimitive() || !e.getAsJsonPrimitive().isBoolean())
+                throw new IllegalArgumentException("op: `" + key + "` must be a boolean");
+            return e.getAsBoolean();
+        }
+
+        /** A repeat op's `n`: default 1, else an integer in 0..=4096 (the same bound both sides enforce). */
+        static int repeat(JsonObject op) {
+            if (!op.has("n")) return 1;
+            JsonElement e = op.get("n");
+            if (!e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber())
+                throw new IllegalArgumentException("op: `n` must be an integer");
+            long n;
+            try {
+                n = Long.parseLong(e.getAsString());
+            } catch (NumberFormatException error) {
+                throw new IllegalArgumentException("op: `n` must be an integer", error);
+            }
+            if (n < 0 || n > 4096) throw new IllegalArgumentException("op: `n` outside 0..=4096");
+            return (int) n;
         }
 
         static com.google.gson.JsonElement merchantStack(net.minecraft.world.item.ItemStack stack) {

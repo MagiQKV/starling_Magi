@@ -49,41 +49,44 @@ fn gusts(rx: &std::sync::mpsc::Receiver<sunrise_sim::lan::Out>, particle_id: i32
 #[ignore = "daily"]
 fn a_silent_wind_charge_bursts_without_a_sound() {
     let Some(outcome) = with_game(|game| {
-        let (hub, near, _far) = sunrise_gameplay::game::server_side::lan_particles::tests::test_hub(
-            "WindChargeSilentTest",
-            Vec::new(),
-            Some(gust_sync(&game.options.resources)),
-        );
-        let gust_id = hub
-            .registry_id("minecraft:particle_type", SMALL_GUST)
-            .unwrap();
-        game.server.lan = Some(sunrise_gameplay::game::lan::LanHost::for_test(hub));
-        let mut outcome = Vec::new();
-        for silent in [false, true] {
-            let boat = boat(game);
-            let (charge, breeze) = (heard(game, WIND_CHARGE_BURST), heard(game, BREEZE_BURST));
-            let nbt = if silent {
-                "{Silent:1b,Motion:[0.0,-1.0,0.0]}"
-            } else {
-                "{Motion:[0.0,-1.0,0.0]}"
-            };
-            game.summon_with_nbt("minecraft:wind_charge", [4.5, 66.0, 4.5], nbt)
-                .unwrap()
-                .expect("summoned wind charge");
-            for _ in 0..40 {
-                game.tick_creatures().unwrap();
+        game.with_turn(|game, lp| {
+            let (hub, near, _far) =
+                sunrise_gameplay::game::server_side::lan_particles::tests::test_hub(
+                    "WindChargeSilentTest",
+                    Vec::new(),
+                    Some(gust_sync(&game.options.resources)),
+                );
+            let gust_id = hub
+                .registry_id("minecraft:particle_type", SMALL_GUST)
+                .unwrap();
+            game.install_test_hub(lp, hub);
+            let mut outcome = Vec::new();
+            for silent in [false, true] {
+                let boat = boat(game, lp);
+                let (charge, breeze) = (heard(game, WIND_CHARGE_BURST), heard(game, BREEZE_BURST));
+                let nbt = if silent {
+                    "{Silent:1b,Motion:[0.0,-1.0,0.0]}"
+                } else {
+                    "{Motion:[0.0,-1.0,0.0]}"
+                };
+                game.summon_with_nbt(lp, "minecraft:wind_charge", [4.5, 66.0, 4.5], nbt)
+                    .unwrap()
+                    .expect("summoned wind charge");
+                for _ in 0..40 {
+                    game.tick_creatures(lp).unwrap();
+                }
+                outcome.push((
+                    silent,
+                    heard(game, WIND_CHARGE_BURST) - charge,
+                    heard(game, BREEZE_BURST) - breeze,
+                    gusts(&near, gust_id),
+                    boat_speed(game, lp, boat) > 0.0,
+                ));
+                lp.common.lv.bodies.boats = Default::default();
             }
-            outcome.push((
-                silent,
-                heard(game, WIND_CHARGE_BURST) - charge,
-                heard(game, BREEZE_BURST) - breeze,
-                gusts(&near, gust_id),
-                boat_speed(game, boat) > 0.0,
-            ));
-            game.entities.boats.clear();
-        }
-        game.server.lan = None;
-        outcome
+            game.server.lan = None;
+            outcome
+        })
     }) else {
         return;
     };
@@ -107,31 +110,34 @@ fn a_silent_wind_charge_bursts_without_a_sound() {
 #[ignore = "daily"]
 fn a_wind_charged_mob_bursts_with_the_breezes_sound_unless_it_is_silent() {
     let Some(outcome) = with_game(|game| {
-        let (hub, near, _far) = sunrise_gameplay::game::server_side::lan_particles::tests::test_hub(
-            "WindChargedMobTest",
-            Vec::new(),
-            Some(gust_sync(&game.options.resources)),
-        );
-        let gust_id = hub
-            .registry_id("minecraft:particle_type", LARGE_GUST)
-            .unwrap();
-        game.server.lan = Some(sunrise_gameplay::game::lan::LanHost::for_test(hub));
-        let mut outcome = Vec::new();
-        for silent in [false, true] {
-            let boat = boat(game);
-            let (breeze, charge) = (heard(game, BREEZE_BURST), heard(game, WIND_CHARGE_BURST));
-            a_wind_charged_zombie_dies(game, silent);
-            outcome.push((
-                silent,
-                heard(game, BREEZE_BURST) - breeze,
-                heard(game, WIND_CHARGE_BURST) - charge,
-                gusts(&near, gust_id),
-                boat_speed(game, boat) > 0.0,
-            ));
-            game.entities.boats.clear();
-        }
-        game.server.lan = None;
-        outcome
+        game.with_turn(|game, lp| {
+            let (hub, near, _far) =
+                sunrise_gameplay::game::server_side::lan_particles::tests::test_hub(
+                    "WindChargedMobTest",
+                    Vec::new(),
+                    Some(gust_sync(&game.options.resources)),
+                );
+            let gust_id = hub
+                .registry_id("minecraft:particle_type", LARGE_GUST)
+                .unwrap();
+            game.install_test_hub(lp, hub);
+            let mut outcome = Vec::new();
+            for silent in [false, true] {
+                let boat = boat(game, lp);
+                let (breeze, charge) = (heard(game, BREEZE_BURST), heard(game, WIND_CHARGE_BURST));
+                a_wind_charged_zombie_dies(game, lp, silent);
+                outcome.push((
+                    silent,
+                    heard(game, BREEZE_BURST) - breeze,
+                    heard(game, WIND_CHARGE_BURST) - charge,
+                    gusts(&near, gust_id),
+                    boat_speed(game, lp, boat) > 0.0,
+                ));
+                lp.common.lv.bodies.boats = Default::default();
+            }
+            game.server.lan = None;
+            outcome
+        })
     }) else {
         return;
     };

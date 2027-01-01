@@ -1,6 +1,63 @@
+use mod_api::{__private::entity_types as vt, EntityId};
 use std::{error::Error, io::Write};
-use sunrise_client::text_display::TextDisplayData;
-use sunrise_protocol::{ids, packets::play::Clientbound};
+use sunrise_client::display_render::TextDisplayData;
+use sunrise_core::{
+    LevelKey,
+    geometry::{Aabb, Vec3},
+};
+use sunrise_protocol::{entity_data::Value, ids, packets::play::Clientbound};
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase},
+    classes_generated::kind_spec,
+    cold::ColdBase,
+    entity_store::EntityStore,
+    level_lifetime::LevelLives,
+    occupant::ClientOccupant,
+    synced::write::SyncedHost,
+};
+
+/// A text display replica's render data after `values` are written into its store slots.
+pub fn display_data(values: &[(u8, i32, Value)]) -> Result<TextDisplayData, Box<dyn Error>> {
+    let mut store =
+        EntityStore::<ClientOccupant>::new(LevelLives::default().open(LevelKey::OVERWORLD));
+    let at = Vec3::ZERO;
+    let base = EntityBase::new(
+        EntityId::new(1).unwrap(),
+        vt::TEXT_DISPLAY,
+        [0; 4],
+        at,
+        DEFAULT_MAX_AIR,
+    );
+    let key = store
+        .edit()
+        .spawn(base, ColdBase::new(), Aabb::new(at, at), false)
+        .map_err(|_| "text display replica id clashed")?;
+    let slots = kind_spec(vt::TEXT_DISPLAY)
+        .ok_or("text display has no layout")?
+        .layout
+        .slots;
+    for (index, serializer, value) in values {
+        let slot = slots
+            .iter()
+            .find(|slot| slot.index == *index)
+            .ok_or_else(|| format!("unknown slot {index}"))?;
+        if slot.serializer != *serializer {
+            return Err(format!(
+                "slot {index} serializer {serializer} != {}",
+                slot.serializer
+            )
+            .into());
+        }
+        SyncedHost::write_plain(&mut store, ClientOccupant(key), *index, value.clone())
+            .ok_or_else(|| format!("slot {index} rejected its value"))?;
+    }
+    let edit = store.edit();
+    let body = edit
+        .body(key)
+        .and_then(|body| body.display_body())
+        .ok_or("text display body missing")?;
+    Ok(TextDisplayData::from_slots(body.display(), body.text()))
+}
 
 pub fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = crate::args().collect();
@@ -17,8 +74,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         else {
             unreachable!()
         };
-        let mut display = TextDisplayData::default();
-        display.apply(&packet.values);
+        let display = display_data(&packet.values)?;
         if let Some(angles) = input["angles"].as_array() {
             let a: Vec<_> = angles.iter().map(|v| v.as_f64().unwrap() as f32).collect();
             writeln!(

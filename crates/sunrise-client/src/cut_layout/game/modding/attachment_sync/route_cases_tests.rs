@@ -47,10 +47,8 @@ fn seen_until(c: &mut Connection, count: usize) -> Vec<Seen> {
                     .iter()
                     .filter(|_| message.holder == Holder::Level)
                 {
-                    if let Some(Tag::Int(n)) = change
-                        .value
-                        .as_ref()
-                        .and_then(|value| value.get(&"n".into()))
+                    if let Some(Tag::Int(n)) =
+                        change.value.as_ref().and_then(|value| value.get_str("n"))
                     {
                         seen.push(Seen::Sync(message.holder, *n));
                     }

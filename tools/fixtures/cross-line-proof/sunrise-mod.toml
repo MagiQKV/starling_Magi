@@ -1,0 +1,14 @@
+id = "cross_line_proof"
+name = "Cross-line proof"
+version = "0.1.0"
+description = "Fixture: one native part and a little content, built once per game line to prove the line check"
+authors = []
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+
+# The tests fill in the placeholders (GAME: the line under test, HEAD: the SDK commit it is built
+# against) in a copy; this file names no game line of its own.
+[native]
+game = "GAME"
+sunrise = "HEAD"

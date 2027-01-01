@@ -142,8 +142,16 @@ pub trait ClientReloadHost:
     fn texture_sprites(&self, textures: &[&str]) -> Vec<Option<crate::SpriteRef>> {
         vec![None; textures.len()]
     }
+    /// The textures each item's default model draws with.
+    fn item_sprites(&self, items: &[crate::ItemKey]) -> Vec<Option<crate::ItemSprites>> {
+        vec![None; items.len()]
+    }
     /// GUI atlas region for `sprite`.
     fn gui_sprite(&self, _sprite: &crate::Identifier) -> Option<crate::AtlasRegion> {
+        None
+    }
+    /// Still-fluid appearance (`sprite`, `tint`, `light`) matching [`crate::BlockEntityDrawContext::fluid_box`]; `None` when empty, unresolved, or before the blocks atlas loads.
+    fn fluid_look(&self, _fluid: &crate::FluidStack) -> Option<crate::FluidLook> {
         None
     }
     /// Monotonic version of the published block-sprites table.

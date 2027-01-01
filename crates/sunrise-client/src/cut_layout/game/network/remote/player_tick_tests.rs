@@ -37,7 +37,7 @@ impl Log {
             HostSide::Client(host) => {
                 if host.local_player() != Some(player) {
                     assert_eq!(player.uuid(), 789);
-                    assert_eq!(player.entity().id(), 66);
+                    assert_eq!(player.body(host).unwrap().id().get(), 66);
                     assert_eq!(player.with_inventory(host, |_| ()), None);
                 }
                 (host, "client", None)
@@ -94,58 +94,76 @@ fn guest_ticks_before_player_loaded_and_after_its_timeout() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            open_to_lan(game);
-            let mut g = guest(1);
-            assert!(!g.loaded);
-            assert!(!g.client_loaded());
-            g.food = 10;
-            g.saturation = 5.0;
-            g.effects
-                .add(sunrise_level::effects::EffectInstance::new("speed", 10, 0));
-            let mut motion = sunrise_sim::motion::PlayerMotion::new(
-                game.motion,
-                sunrise_core::geometry::Vec3::ZERO,
-            );
-            motion.health.food.exhaustion = 5.0;
-            g.motion = Some(Box::new(motion));
-            let host = game.server.lan.as_mut().unwrap();
-            host.hub.guests.push(g);
-            host.play
-                .entry(1)
-                .or_default()
-                .cooldowns
-                .add("minecraft:ender_pearl".into(), 3);
-
-            // A new join/respawn waits 60 ticks. A dimension change preserves
-            // the connection's load timer, including an already elapsed one.
-            for (timeout, effect_ticks, cooldown) in [(60, 9, 2), (0, 8, 1)] {
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |g| g.load_timeout = timeout);
-                heard.lock().unwrap().clear();
-                game.tick_guests();
-                let observations = heard.lock().unwrap();
-                assert_eq!(
-                    observations
-                        .iter()
-                        .map(|s| (s.phase, s.uuid))
-                        .collect::<Vec<_>>(),
-                    [("pre", 123), ("post", 123)]
-                );
-                assert_eq!(observations[0].cooldown, Some(cooldown + 1));
-                assert_eq!(observations[1].cooldown, Some(cooldown));
-                let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
+            game.with_turn(|game, lp| {
+                open_to_lan(game, lp);
+                let g = guest(1);
                 assert!(!g.loaded);
-                assert_eq!(g.load_timeout, timeout);
-                assert_eq!(g.client_loaded(), timeout == 0);
-                assert_eq!(g.position, [0.0; 3]);
-                assert_eq!(g.effects.get("speed").unwrap().duration, effect_ticks);
-                assert_eq!((g.food, g.saturation), (10, 4.0));
-            }
+                let mut motion = sunrise_sim::motion::PlayerMotion::new(
+                    game.motion,
+                    sunrise_core::geometry::Vec3::ZERO,
+                );
+                motion.health.food.exhaustion = 5.0;
+                crate::cut_layout::game::server_side::native_entity_refs::tests::push_guest(
+                    game, g,
+                );
+                let host = game.server.lan.as_ref().unwrap();
+                let record = game.server.players.by_conn_mut(host, 1).unwrap();
+                let mut body = record.body_parts();
+                body.body.install(|_| Box::new(motion));
+                body.body.set_food(10, 5.0);
+                record
+                    .common
+                    .cooldowns
+                    .add("minecraft:ender_pearl".into(), 3);
+                record
+                    .common
+                    .potion_effects
+                    .add(sunrise_level::effects::EffectInstance::new("speed", 10, 0));
+                let read = sunrise_sim::lan::GuestRead::of(
+                    &game.server.lan.as_ref().unwrap().hub.guests[0],
+                    &game.server.players,
+                )
+                .unwrap();
+                assert!(!read.client_loaded());
+
+                // A new join/respawn waits 60 ticks. A dimension change preserves
+                // the connection's load timer, including an already elapsed one.
+                for (timeout, effect_ticks, cooldown) in [(60, 9, 2), (0, 8, 1)] {
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .update(0, |g| g.load_timeout = timeout);
+                    heard.lock().unwrap().clear();
+                    game.tick_guests(lp);
+                    let observations = heard.lock().unwrap();
+                    assert_eq!(
+                        observations
+                            .iter()
+                            .map(|s| (s.phase, s.uuid))
+                            .collect::<Vec<_>>(),
+                        [("pre", 123), ("post", 123)]
+                    );
+                    assert_eq!(observations[0].cooldown, Some(cooldown + 1));
+                    assert_eq!(observations[1].cooldown, Some(cooldown));
+                    let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
+                    let read = sunrise_sim::lan::GuestRead::of(g, &game.server.players).unwrap();
+                    assert!(!g.loaded);
+                    assert_eq!(g.load_timeout, timeout);
+                    assert_eq!(read.client_loaded(), timeout == 0);
+                    assert_eq!(read.body.body.position(), [0.0; 3]);
+                    assert_eq!(
+                        read.progress.effects.get("speed").unwrap().duration,
+                        effect_ticks
+                    );
+                    assert_eq!(
+                        (read.body.body.food(), read.body.body.saturation()),
+                        (10, 4.0)
+                    );
+                }
+            })
         });
     });
 }
@@ -161,105 +179,124 @@ fn guest_tick_brackets_sleep_cooldowns_pickups_and_death() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            open_to_lan(game);
-            let mut g = guest(1);
-            g.loaded = true;
-            g.bed = Some([0, 0, 0]);
-            g.sleeping = true;
-            g.sleep_timer = 4;
-            let mut other = guest(2);
-            other.loaded = true;
-            other.position = [50.0, 0.0, 50.0];
-            let host = game.server.lan.as_mut().unwrap();
-            host.hub.guests.extend([g, other]);
-            host.play
-                .entry(1)
-                .or_default()
-                .cooldowns
-                .add("minecraft:ender_pearl".into(), 3);
-            let diamond = ItemStack::new("minecraft:diamond", 2);
-            game.spawn_item(diamond.clone(), [0.0; 3], [0.0; 3], 0);
-            let level = game.level("minecraft:overworld").unwrap();
-            assert!(game.level_award_experience(level, 0.0, 0.0, 0.0, 7));
-            game.tick_guests();
-            let observations = heard.lock().unwrap();
-            assert_eq!(
-                observations
-                    .iter()
-                    .map(|s| (s.phase, s.uuid))
-                    .collect::<Vec<_>>(),
-                [("pre", 123), ("post", 123), ("pre", 124), ("post", 124)]
-            );
-            assert_eq!(
-                observations[0],
-                Snapshot {
-                    phase: "pre",
-                    side: "server",
-                    uuid: 123,
-                    diamonds: 0,
-                    xp: 0,
-                    cooldown: Some(3)
-                }
-            );
-            assert_eq!(
-                observations[1],
-                Snapshot {
-                    phase: "post",
-                    side: "server",
-                    uuid: 123,
-                    diamonds: 2,
-                    xp: 7,
-                    cooldown: Some(2)
-                }
-            );
-            assert_eq!(observations[2].diamonds, 0);
-            drop(observations);
-            // The missing bed is a living-entity continuation failure: immediate wake.
-            assert_eq!(
-                game.server.lan.as_ref().unwrap().hub.guests[0].sleep_timer,
-                0
-            );
-            assert!(
-                game.server.lan.as_ref().unwrap().hub.guests[0]
-                    .bed
-                    .is_none()
-            );
-            assert!(game.inventory.iter().all(Option::is_none));
-            heard.lock().unwrap().clear();
-            // A real zero-health death-screen tick still gets both endpoints,
-            // without use/cooldown/pickup work re-enabled.
-            game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                g.dead = true;
-                g.health = 0.0;
+            game.with_turn(|game, lp| {
+                open_to_lan(game, lp);
+                let mut g = guest(1);
+                g.loaded = true;
+                let mut other = guest(2);
+                other.loaded = true;
+                crate::cut_layout::game::server_side::native_entity_refs::tests::push_guest(
+                    game, g,
+                );
+                crate::cut_layout::game::server_side::native_entity_refs::tests::push_guest(
+                    game, other,
+                );
+                let host = game.server.lan.as_ref().unwrap();
+                game.server
+                    .players
+                    .by_conn_mut(host, 2)
+                    .unwrap()
+                    .body_parts()
+                    .seed([50.0, 0.0, 50.0]);
+                game.server
+                    .players
+                    .by_conn_mut(host, 1)
+                    .unwrap()
+                    .common
+                    .cooldowns
+                    .add("minecraft:ender_pearl".into(), 3);
+                let mode = game
+                    .server
+                    .players
+                    .by_conn_mut(host, 1)
+                    .unwrap()
+                    .mode_parts();
+                *mode.sleeping = Some([0, 0, 0]);
+                *mode.sleep_timer = 4;
+                let diamond = ItemStack::new("minecraft:diamond", 2);
+                game.spawn_item(lp, diamond.clone(), [0.0; 3], [0.0; 3], 0);
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                assert!(game.level_award_experience(lp, level, 0.0, 0.0, 0.0, 7));
+                game.tick_guests(lp);
+                let observations = heard.lock().unwrap();
+                assert_eq!(
+                    observations
+                        .iter()
+                        .map(|s| (s.phase, s.uuid))
+                        .collect::<Vec<_>>(),
+                    [("pre", 123), ("post", 123), ("pre", 124), ("post", 124)]
+                );
+                assert_eq!(
+                    observations[0],
+                    Snapshot {
+                        phase: "pre",
+                        side: "server",
+                        uuid: 123,
+                        diamonds: 0,
+                        xp: 0,
+                        cooldown: Some(3)
+                    }
+                );
+                assert_eq!(
+                    observations[1],
+                    Snapshot {
+                        phase: "post",
+                        side: "server",
+                        uuid: 123,
+                        diamonds: 2,
+                        xp: 7,
+                        cooldown: Some(2)
+                    }
+                );
+                assert_eq!(observations[2].diamonds, 0);
+                drop(observations);
+                // The missing bed is a living-entity continuation failure: immediate wake.
+                let host = game.server.lan.as_ref().unwrap();
+                let woken = game.server.players.by_conn(host, 1).unwrap().mode_view();
+                assert_eq!(woken.sleep_timer, 0);
+                assert!(woken.sleeping.is_none());
+                assert!(lp.common.pl.inventory.iter().all(Option::is_none));
+                heard.lock().unwrap().clear();
+                // A real zero-health death-screen tick still gets both endpoints,
+                // without use/cooldown/pickup work re-enabled.
+                let host = game.server.lan.as_ref().unwrap();
+                let mut body = game
+                    .server
+                    .players
+                    .by_conn_mut(host, 1)
+                    .unwrap()
+                    .body_parts();
+                body.death.dead = true;
+                body.body.set_health(0.0);
+                game.spawn_item(lp, diamond, [0.0; 3], [0.0; 3], 0);
+                assert!(game.level_award_experience(lp, level, 0.0, 0.0, 0.0, 7));
+                game.tick_guests(lp);
+                let observations = heard.lock().unwrap();
+                assert_eq!(
+                    observations[0],
+                    Snapshot {
+                        phase: "pre",
+                        side: "server",
+                        uuid: 123,
+                        diamonds: 2,
+                        xp: 7,
+                        cooldown: Some(2)
+                    }
+                );
+                assert_eq!(
+                    observations[1],
+                    Snapshot {
+                        phase: "post",
+                        side: "server",
+                        uuid: 123,
+                        diamonds: 2,
+                        xp: 7,
+                        cooldown: Some(2)
+                    }
+                );
+                assert_eq!(observations.len(), 4);
+                assert_eq!(lp.common.lv.bodies.items.iter().len(), 1);
             });
-            game.spawn_item(diamond, [0.0; 3], [0.0; 3], 0);
-            assert!(game.level_award_experience(level, 0.0, 0.0, 0.0, 7));
-            game.tick_guests();
-            let observations = heard.lock().unwrap();
-            assert_eq!(
-                observations[0],
-                Snapshot {
-                    phase: "pre",
-                    side: "server",
-                    uuid: 123,
-                    diamonds: 2,
-                    xp: 7,
-                    cooldown: Some(2)
-                }
-            );
-            assert_eq!(
-                observations[1],
-                Snapshot {
-                    phase: "post",
-                    side: "server",
-                    uuid: 123,
-                    diamonds: 2,
-                    xp: 7,
-                    cooldown: Some(2)
-                }
-            );
-            assert_eq!(observations.len(), 4);
-            assert_eq!(game.entities.dropped.len(), 1);
         })
     });
 }
@@ -291,22 +328,24 @@ pub(crate) fn tags_over_steve(mods: mod_api::Mods) -> Vec<String> {
     mod_platform::testing::with_mods(mods, || {
         crate::entry::install_client_hooks();
         crate::game::native_entity_refs::tests::with_client_game(|game| {
-            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(client, "name-tag").unwrap();
-            let remote = game.client.remote.as_mut().unwrap();
-            remote.logged_in = true;
-            remote.profile = 456;
-            remote.entity_id = 42;
-            remote.level_players.insert(66, 789);
-            remote.level_player_names.insert(66, "Steve".into());
-            let kind = remote.player_type.as_ref().unwrap().clone();
-            game.entities.mobs.push(sunrise_sim::mobs::Mob::new(
-                66,
-                kind,
-                sunrise_core::geometry::Vec3::new(0.0, 64.0, 2.0),
-                0.0,
-            ));
-            shown = game.shown_name_tags(glam::DVec3::new(0.0, 64.0, 0.0));
+            game.with_here(|game, lp| {
+                let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, client, "name-tag").unwrap();
+                let remote = game.client.remote.as_mut().unwrap();
+                remote.logged_in = true;
+                remote.profile = 456;
+                remote.entity_id = 42;
+                remote.level_players.insert(66, 789);
+                remote.level_player_names.insert(66, "Steve".into());
+                let kind = remote.player_type.as_ref().unwrap().clone();
+                let at = sunrise_core::geometry::Vec3::new(0.0, 64.0, 2.0);
+                let mob = sunrise_sim::mobs::Mob::new(kind.clone(), 0.0);
+                let bounds = mob.bounds_at(at);
+                let mob_key =
+                    game.admit_object_replica(lp, 66, kind.type_key, at, [0.0, 0.0], bounds);
+                lp.common.lv.bodies.mobs.insert(mob_key, mob);
+                shown = game.shown_name_tags(lp, glam::DVec3::new(0.0, 64.0, 0.0));
+            });
         });
     });
     shown

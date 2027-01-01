@@ -135,3 +135,7 @@ impl Drop for RestorePoses {
 pub(crate) fn test_table(poses: Vec<PoseInfo>) -> RestorePoses {
     RestorePoses(TEST_POSES.replace(Some(Box::leak(poses.into_boxed_slice()))))
 }
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn clear_test_table() -> RestorePoses {
+    RestorePoses(TEST_POSES.replace(None))
+}

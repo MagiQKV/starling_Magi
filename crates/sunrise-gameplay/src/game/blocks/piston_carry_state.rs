@@ -1,5 +1,6 @@
 //! Position-owned state follows the payload; observers are invalidated at the owning boundary.
 use crate::game::ServerGame;
+use crate::game::server_side::lan_crafting::conn_player;
 use sunrise_gameplay_common::game::piston_carry_common::PositionChange;
 use sunrise_level::world::BlockEntityExtras;
 
@@ -7,6 +8,7 @@ impl ServerGame<'_> {
     /// Runs before with_level returns: no menu, ticker, save or packet sees an old owner.
     pub(in crate::game::server_side) fn finish_piston_position_changes(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         changes: Vec<PositionChange>,
     ) {
         if changes.is_empty() {
@@ -17,35 +19,39 @@ impl ServerGame<'_> {
                 PositionChange::Carry { from, to, partner } => {
                     for at in [from, to] {
                         let p = [at.0, at.1, at.2];
-                        self.server.be_anims.remove_position(p);
-                        self.common.world.shulkers.remove(&p);
-                        self.common.world.chest_openers.remove(&at);
-                        self.server.lid_openers.remove(&at);
-                        self.server.lid_opener_entities.remove(&at);
+                        lp.lv.anims.remove_position(p);
+                        lp.common.lv.world.shulkers.remove(&p);
+                        lp.common.lv.world.chest_openers.remove(&at);
+                        lp.lv.lid_openers.remove(&at);
+                        lp.lv.lid_opener_entities.remove(&at);
                     }
                     self.server
                         .mod_container_viewers
                         .retain(|(_, at), _| *at != from);
-                    if self
+                    if lp
                         .common
+                        .lv
                         .world
                         .block_entities
                         .carried(&to)
                         .map(|c| &c.entity)
-                        .or_else(|| self.common.world.block_entities.get(&to))
+                        .or_else(|| lp.common.lv.world.block_entities.get(&to))
                         .is_some_and(|e| {
                             matches!(e, sunrise_level::containers::BlockEntity::Jukebox(_))
                         })
                     {
-                        self.jukebox_removed([from.0, from.1, from.2]);
+                        self.jukebox_removed(lp, [from.0, from.1, from.2]);
                     }
-                    if self
+                    if lp
                         .common
+                        .pl
                         .container
                         .is_some_and(|at| at == from || Some(at) == partner)
                     {
-                        self.side_close_container();
+                        self.side_close_container(lp);
                     }
+                    let players = &self.server.players;
+                    let turn = &*lp.pl;
                     let guests: Vec<_> = self
                         .server
                         .lan
@@ -61,30 +67,32 @@ impl ServerGame<'_> {
                                             a == from || b == from
                                         }
                                         _ => m.pos == Some(from),
-                                    }) || h.menus.get(&g.conn).is_some_and(|m| {
-                                        m.station
+                                    }) || conn_player(players, turn, h, g.conn).is_some_and(|p| {
+                                        p.menus
+                                            .station
                                             .as_ref()
                                             .is_some_and(|s| s.pos == [from.0, from.1, from.2])
-                                    }) || h.play.get(&g.conn).is_some_and(|p| {
-                                        p.lectern.as_ref().is_some_and(|l| l.key == from)
+                                    }) || players.by_conn(h, g.conn).is_some_and(|p| {
+                                        p.server.lectern.as_ref().is_some_and(|l| l.key == from)
                                     })
                                 })
                                 .map(|g| g.conn)
                         })
                         .collect();
                     for conn in guests {
-                        self.guest_close_menus_and_tell(conn);
+                        self.guest_close_menus_and_tell(lp, conn);
                     }
                 }
                 PositionChange::Land { at } => {
-                    if self.common.world.block_entities.get(&at).is_none() {
-                        self.common
+                    if lp.common.lv.world.block_entities.get(&at).is_none() {
+                        lp.common
+                            .lv
                             .world
                             .set_block_entity_extras(at, BlockEntityExtras::default());
-                        self.common.world.block_names.remove(&at);
-                        self.server.hoppers.remove(&at);
+                        lp.common.lv.world.block_names.remove(&at);
+                        lp.lv.hoppers.remove(&at);
                     }
-                    self.mark_block_entity_updated(at);
+                    self.mark_block_entity_updated(lp, at);
                 }
             }
         }

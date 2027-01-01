@@ -10,16 +10,17 @@ impl crate::game::ClientGame<'_> {
     /// back in the hand (`useItemOn` puts a creative player's count back).
     pub(in crate::game) fn held_bonemeal(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         pos: BlockPos,
         stack: &ItemStack,
     ) -> (BonemealAsk, ItemStack) {
         let mut held = stack.clone();
-        let ask = self.bonemeal(pos, true, &mut held);
+        let ask = self.bonemeal(lp, pos, true, &mut held);
         if held != *stack {
-            if self.common.creative {
+            if lp.common.pl.creative {
                 held.count = stack.count;
             }
-            *self.common.held_mut() = (held.count > 0).then(|| held.clone());
+            *self.common.held_mut(&mut lp.common) = (held.count > 0).then(|| held.clone());
         }
         (ask, held)
     }
@@ -141,15 +142,17 @@ pub(in crate::game) mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                let stack = ItemStack::new("minecraft:bone_meal", 3);
-                *game.held_mut() = Some(stack.clone());
-                assert_eq!(game.held_bonemeal(CROP, &stack).0.crop, Some(true));
-                assert_eq!(game.held().map(|s| s.count), Some(1));
-                game.creative = true;
-                *game.held_mut() = Some(stack.clone());
-                let (ask, held) = game.held_bonemeal(CROP, &stack);
-                assert_eq!((ask.crop, held.count), (Some(true), 3));
-                assert_eq!(game.held().map(|s| s.count), Some(3));
+                game.with_here(|game, lp| {
+                    let stack = ItemStack::new("minecraft:bone_meal", 3);
+                    *game.held_mut(&mut lp.common) = Some(stack.clone());
+                    assert_eq!(game.held_bonemeal(lp, CROP, &stack).0.crop, Some(true));
+                    assert_eq!(game.held(&lp.common).map(|s| s.count), Some(1));
+                    lp.common.pl.creative = true;
+                    *game.held_mut(&mut lp.common) = Some(stack.clone());
+                    let (ask, held) = game.held_bonemeal(lp, CROP, &stack);
+                    assert_eq!((ask.crop, held.count), (Some(true), 3));
+                    assert_eq!(game.held(&lp.common).map(|s| s.count), Some(3));
+                })
             });
         });
     }

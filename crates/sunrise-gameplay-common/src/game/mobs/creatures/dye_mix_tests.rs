@@ -35,7 +35,7 @@ fn two_dyes_mix_by_their_crafting_recipe() {
     ] {
         let (a, b, made) = (dye(first), dye(second), dye(mixed));
         assert_eq!(
-            dye_color_mix_in_recipes(&lc, &recipes, a, b),
+            recipes.dye_color_mix(&lc, a, b),
             Some(made),
             "{first} + {second} makes {mixed}"
         );
@@ -44,7 +44,7 @@ fn two_dyes_mix_by_their_crafting_recipe() {
     }
     // Two dyes that no recipe mixes keep one of the two colours.
     let (orange, cyan) = (dye("orange"), dye("cyan"));
-    assert_eq!(dye_color_mix_in_recipes(&lc, &recipes, orange, cyan), None);
+    assert_eq!(recipes.dye_color_mix(&lc, orange, cyan), None);
     let kept = dye_mix(&lc, &recipes, &mut random, orange, cyan);
     assert!(kept == orange || kept == cyan, "kept {kept}");
 }

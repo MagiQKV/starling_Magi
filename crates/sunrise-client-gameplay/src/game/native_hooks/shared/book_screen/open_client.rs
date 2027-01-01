@@ -7,6 +7,7 @@ impl crate::game::ClientGame<'_> {
     /// False refuses the opening; an ordinary stock menu needs no mod screen.
     pub fn open_native_screen(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: Pos,
         target: Option<Pos>,
         backing_slots: usize,
@@ -19,7 +20,7 @@ impl crate::game::ClientGame<'_> {
             return false;
         };
         let mod_type = sunrise_level::containers::mod_menu_type(name);
-        let block = target.and_then(|pos| self.menu_opener_block(pos, name));
+        let block = target.and_then(|pos| self.menu_opener_block(&lp.common, pos, name));
         let binding = mod_api::RecipeBookLayout::registered(name);
         let of = block.unwrap_or(name);
         // A matching payload supplies the position, including an explicit absence.
@@ -43,7 +44,13 @@ impl crate::game::ClientGame<'_> {
             data_slots: mod_type.map_or(0, |kind| kind.data_slots),
             extra: extra.as_ref().map_or(&[], |extra| extra.data.as_slice()),
         };
-        let created = mod_api::__private::create_menu_screen(self, open);
+        let created = mod_api::__private::create_menu_screen(
+            &crate::game::client_side::ClientAtRef {
+                g: &*self,
+                lp: &*lp,
+            },
+            open,
+        );
         // Opening bytes are construction-only; the result owns its presentation.
         drop(extra);
         let Some((owner, created)) = created else {

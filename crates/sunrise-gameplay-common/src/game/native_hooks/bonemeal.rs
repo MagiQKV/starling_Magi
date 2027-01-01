@@ -7,8 +7,12 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// own bone meal Parts and the meal's use: `growCrop` then answers
     /// `successful` (`setSuccessful`), which is `false` unless a mod sets it.
     /// Fired on both sides; changes to `stack` stay.
-    fn native_bonemeal(&mut self, call: super::fire::BonemealCall<'_>) {
-        crate::game::native_hooks::fire::FireHooks::fire_bonemeal(self, call);
+    fn native_bonemeal(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        call: super::fire::BonemealCall<'_>,
+    ) {
+        crate::game::native_hooks::fire::FireHooks::fire_bonemeal(self, lp, call);
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> GameHooks<'__sg> for G {}

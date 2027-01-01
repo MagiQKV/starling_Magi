@@ -71,9 +71,14 @@ fn bundle() -> ItemStack {
     stack.data_mut().bundle_contents = vec![ItemStack::new("minecraft:stone", 1)];
     stack
 }
-fn draw(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, stack: &ItemStack) -> HudBatch {
+fn draw(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    stack: &ItemStack,
+) -> HudBatch {
     let mut batch = HudBatch::scratch([320, 240]);
     game.draw_stack_tooltip_with(
+        lp,
         &mut batch,
         stack,
         false,
@@ -123,36 +128,41 @@ fn bundle_no_listener_order_and_draw_position() {
         return;
     }
     run(None, |game| {
-        let stack = bundle();
-        let lines = vec![
-            (sunrise_game_data::text::Text::literal("Name"), u32::MAX),
-            (sunrise_game_data::text::Text::literal("Rest"), u32::MAX),
-        ];
-        let elements = game
-            .gather_tooltip_components(&stack, lines, 10, (320.0, 240.0))
-            .unwrap_ready();
-        let font = EngineTooltipFont::new(&game.client.gui.atlas.font, &DEFAULT_TOOLTIP_FONT_ID);
-        assert_eq!(elements.len(), 3);
-        assert!(elements[0].as_text().is_some());
-        assert!(elements[1].as_bundle().is_some());
-        assert_eq!(
-            game.measure_prepared_item(&elements[1], &font),
-            Some((96, 45))
-        );
-        assert!(elements[2].as_text().is_some());
-        let batch = draw(game, &stack);
-        // top 8 + name 10 + first-component padding 2 = 20.
-        grid(game, &batch, 20.0, true);
+        game.with_here(|game, lp| {
+            let stack = bundle();
+            let lines = vec![
+                (sunrise_game_data::text::Text::literal("Name"), u32::MAX),
+                (sunrise_game_data::text::Text::literal("Rest"), u32::MAX),
+            ];
+            let elements = game
+                .gather_tooltip_components(lp, &stack, lines, 10, (320.0, 240.0))
+                .unwrap_ready();
+            let font =
+                EngineTooltipFont::new(&game.client.gui.atlas.font, &DEFAULT_TOOLTIP_FONT_ID);
+            assert_eq!(elements.len(), 3);
+            assert!(elements[0].as_text().is_some());
+            assert!(elements[1].as_bundle().is_some());
+            assert_eq!(
+                game.measure_prepared_item(&elements[1], &font),
+                Some((96, 45))
+            );
+            assert!(elements[2].as_text().is_some());
+            let batch = draw(game, lp, &stack);
+            // top 8 + name 10 + first-component padding 2 = 20.
+            grid(game, &batch, 20.0, true);
+        });
     });
 }
 #[test]
 #[ignore = "daily"]
 fn bundle_gather_moves_image_to_end() {
     run(Some(true), |game| {
-        let batch = draw(game, &bundle());
-        // top 8 + name 10 + padding 2 + rest 10 = 30.
-        grid(game, &batch, 30.0, true);
-        grid(game, &batch, 20.0, false);
+        game.with_here(|game, lp| {
+            let batch = draw(game, lp, &bundle());
+            // top 8 + name 10 + padding 2 + rest 10 = 30.
+            grid(game, &batch, 30.0, true);
+            grid(game, &batch, 20.0, false);
+        });
     });
 }
 #[test]
@@ -162,18 +172,20 @@ fn bundle_gather_keeps_vanillas_selected_slot() {
         return;
     }
     run(Some(true), |game| {
-        let mut stack = bundle();
-        stack.data_mut().bundle_selected = sunrise_items::item_data::BundleSelected(0);
-        let lines = vec![(sunrise_game_data::text::Text::literal("Name"), u32::MAX)];
-        let elements = game
-            .gather_tooltip_components(&stack, lines, 10, (320.0, 240.0))
-            .unwrap_ready();
-        let PreparedTooltipItem::Bundle { contents, .. } = &elements[1] else {
-            panic!("the unchanged bundle must still be prepared");
-        };
-        // The transient selection isn't in the API stack patch. Keeping the original
-        // vanilla source is necessary for ClientBundleTooltip's selected-item tooltip.
-        assert_eq!(contents.selected(), 0);
+        game.with_here(|game, lp| {
+            let mut stack = bundle();
+            stack.data_mut().bundle_selected = sunrise_items::item_data::BundleSelected(0);
+            let lines = vec![(sunrise_game_data::text::Text::literal("Name"), u32::MAX)];
+            let elements = game
+                .gather_tooltip_components(lp, &stack, lines, 10, (320.0, 240.0))
+                .unwrap_ready();
+            let PreparedTooltipItem::Bundle { contents, .. } = &elements[1] else {
+                panic!("the unchanged bundle must still be prepared");
+            };
+            // The transient selection isn't in the API stack patch. Keeping the original
+            // vanilla source is necessary for ClientBundleTooltip's selected-item tooltip.
+            assert_eq!(contents.selected(), 0);
+        });
     });
 }
 
@@ -182,25 +194,31 @@ fn bundle_gather_keeps_vanillas_selected_slot() {
 fn bundle_gather_removes_grid_and_height() {
     let mut full_bottom = 0.0;
     run(None, |game| {
-        full_bottom = bottom(&draw(game, &bundle()));
+        game.with_here(|game, lp| {
+            full_bottom = bottom(&draw(game, lp, &bundle()));
+        });
     });
     run(Some(false), |game| {
-        let batch = draw(game, &bundle());
-        grid(game, &batch, 20.0, false);
-        // One 24px row + 13px bar + 8px gap = 45px.
-        assert_eq!(full_bottom - bottom(&batch), 45.0);
+        game.with_here(|game, lp| {
+            let batch = draw(game, lp, &bundle());
+            grid(game, &batch, 20.0, false);
+            // One 24px row + 13px bar + 8px gap = 45px.
+            assert_eq!(full_bottom - bottom(&batch), 45.0);
+        });
     });
 }
 #[test]
 #[ignore = "daily"]
 fn non_bundle_keeps_text_only_geometry() {
     run(None, |game| {
-        let stack = ItemStack::new("minecraft:stick", 1);
-        let batch = draw(game, &stack);
-        grid(game, &batch, 20.0, false);
-        assert_eq!(game.stack_tooltip_lines(&stack, false, false).len(), 1);
-        // Two 10px lines: top 8, content height 20, outer border extends through y + h + 4.
-        assert_eq!(bottom(&batch), 32.0);
+        game.with_here(|game, lp| {
+            let stack = ItemStack::new("minecraft:stick", 1);
+            let batch = draw(game, lp, &stack);
+            grid(game, &batch, 20.0, false);
+            assert_eq!(game.stack_tooltip_lines(lp, &stack, false, false).len(), 1);
+            // Two 10px lines: top 8, content height 20, outer border extends through y + h + 4.
+            assert_eq!(bottom(&batch), 32.0);
+        });
     });
 }
 
@@ -211,16 +229,19 @@ fn bundle_empty_text_gathers_image_at_zero() {
         return;
     }
     run(None, |game| {
-        let elements = game
-            .gather_tooltip_components(&bundle(), vec![], 10, (320.0, 240.0))
-            .unwrap_ready();
-        let font = EngineTooltipFont::new(&game.client.gui.atlas.font, &DEFAULT_TOOLTIP_FONT_ID);
-        assert_eq!(elements.len(), 1);
-        assert!(elements[0].as_bundle().is_some());
-        assert_eq!(
-            game.measure_prepared_item(&elements[0], &font),
-            Some((96, 45))
-        );
+        game.with_here(|game, lp| {
+            let elements = game
+                .gather_tooltip_components(lp, &bundle(), vec![], 10, (320.0, 240.0))
+                .unwrap_ready();
+            let font =
+                EngineTooltipFont::new(&game.client.gui.atlas.font, &DEFAULT_TOOLTIP_FONT_ID);
+            assert_eq!(elements.len(), 1);
+            assert!(elements[0].as_bundle().is_some());
+            assert_eq!(
+                game.measure_prepared_item(&elements[0], &font),
+                Some((96, 45))
+            );
+        });
     });
 }
 
@@ -231,25 +252,28 @@ fn bundle_empty_contents_keeps_image() {
         return;
     }
     run(None, |game| {
-        let stack = ItemStack::new("minecraft:bundle", 1);
-        let lines = vec![(sunrise_game_data::text::Text::literal("Name"), u32::MAX)];
-        let elements = game
-            .gather_tooltip_components(&stack, lines, 10, (320.0, 240.0))
-            .unwrap_ready();
-        let font = EngineTooltipFont::new(&game.client.gui.atlas.font, &DEFAULT_TOOLTIP_FONT_ID);
-        // Vanilla maps the present bundle-contents component even when empty.
-        // Empty description: two 9px lines + 13px bar + 8px gap = 39px.
-        assert_eq!(elements.len(), 2);
-        assert!(elements[0].as_text().is_some());
-        assert!(elements[1].as_bundle().is_some());
-        assert_eq!(
-            game.measure_prepared_item(&elements[1], &font),
-            Some((96, 39))
-        );
-        let batch = draw(game, &stack);
-        grid(game, &batch, 20.0, false);
-        // Content top 8 + two text lines 20 + image 39 + outer extent 4.
-        assert_eq!(bottom(&batch), 71.0);
+        game.with_here(|game, lp| {
+            let stack = ItemStack::new("minecraft:bundle", 1);
+            let lines = vec![(sunrise_game_data::text::Text::literal("Name"), u32::MAX)];
+            let elements = game
+                .gather_tooltip_components(lp, &stack, lines, 10, (320.0, 240.0))
+                .unwrap_ready();
+            let font =
+                EngineTooltipFont::new(&game.client.gui.atlas.font, &DEFAULT_TOOLTIP_FONT_ID);
+            // Vanilla maps the present bundle-contents component even when empty.
+            // Empty description: two 9px lines + 13px bar + 8px gap = 39px.
+            assert_eq!(elements.len(), 2);
+            assert!(elements[0].as_text().is_some());
+            assert!(elements[1].as_bundle().is_some());
+            assert_eq!(
+                game.measure_prepared_item(&elements[1], &font),
+                Some((96, 39))
+            );
+            let batch = draw(game, lp, &stack);
+            grid(game, &batch, 20.0, false);
+            // Content top 8 + two text lines 20 + image 39 + outer extent 4.
+            assert_eq!(bottom(&batch), 71.0);
+        });
     });
 }
 
@@ -309,30 +333,32 @@ fn boundary(insert: bool) {
     )]
     .into();
     run_mods(mods, |game| {
-        let stack = bundle();
-        let lines = game.stack_tooltip_lines(&stack, false, false);
-        assert_eq!(lines.len(), 1);
-        let name = TooltipElement::Text(lines[0].0.try_into_api().unwrap(), lines[0].1);
-        let rest = TooltipElement::Text(mod_api::Text::literal("Rest"), u32::MAX);
-        let image = TooltipElement::Component(mod_api::TooltipComponent::bundle(
-            stack.try_into_api().unwrap(),
-        ));
-        let expected = if insert {
-            vec![
-                TooltipElement::Text(mod_api::Text::literal("Inserted"), u32::MAX),
-                name,
-                image,
-                rest,
-            ]
-        } else {
-            vec![name, rest, image]
-        };
-        let batch = draw(game, &stack);
-        assert!(*observed.lock().unwrap() == expected);
-        // Top 8 + first line 10 + first-element gap 2 + second line 10 = 30.
-        // Inserting before the name transfers the gap to the inserted line.
-        grid(game, &batch, 30.0, true);
-        grid(game, &batch, 20.0, false);
+        game.with_here(|game, lp| {
+            let stack = bundle();
+            let lines = game.stack_tooltip_lines(lp, &stack, false, false);
+            assert_eq!(lines.len(), 1);
+            let name = TooltipElement::Text(lines[0].0.try_into_api().unwrap(), lines[0].1);
+            let rest = TooltipElement::Text(mod_api::Text::literal("Rest"), u32::MAX);
+            let image = TooltipElement::Component(mod_api::TooltipComponent::bundle(
+                stack.try_into_api().unwrap(),
+            ));
+            let expected = if insert {
+                vec![
+                    TooltipElement::Text(mod_api::Text::literal("Inserted"), u32::MAX),
+                    name,
+                    image,
+                    rest,
+                ]
+            } else {
+                vec![name, rest, image]
+            };
+            let batch = draw(game, lp, &stack);
+            assert!(*observed.lock().unwrap() == expected);
+            // Top 8 + first line 10 + first-element gap 2 + second line 10 = 30.
+            // Inserting before the name transfers the gap to the inserted line.
+            grid(game, &batch, 30.0, true);
+            grid(game, &batch, 20.0, false);
+        });
     });
 }
 
@@ -384,11 +410,13 @@ fn bundle_cleared_lines_still_draws_image_at_content_top() {
     )]
     .into();
     run_mods(mods, |game| {
-        let mut batch = HudBatch::scratch([320, 240]);
-        game.draw_stack_tooltip_with(&mut batch, &bundle(), false, 10.0, 20.0, vec![]);
-        // Positioner: cursor y 20 - 12 = content top 8. No name or gap above the image.
-        grid(game, &batch, 8.0, true);
-        assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
+        game.with_here(|game, lp| {
+            let mut batch = HudBatch::scratch([320, 240]);
+            game.draw_stack_tooltip_with(lp, &mut batch, &bundle(), false, 10.0, 20.0, vec![]);
+            // Positioner: cursor y 20 - 12 = content top 8. No name or gap above the image.
+            grid(game, &batch, 8.0, true);
+            assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
+        });
     });
 }
 
@@ -396,17 +424,19 @@ fn bundle_cleared_lines_still_draws_image_at_content_top() {
 #[ignore = "daily"]
 fn bundle_hidden_tooltip_still_draws_nothing() {
     run(None, |game| {
-        let mut stack = bundle();
-        stack.data_mut().set_other(
-            "minecraft:tooltip_display",
-            Some(sunrise_core::nbt::Tag::compound([(
-                "hide_tooltip",
-                sunrise_core::nbt::Tag::Byte(1),
-            )])),
-        );
-        // Also pins that the supplied after-name text cannot revive a hidden tooltip.
-        let batch = draw(game, &stack);
-        assert!(batch.vertices.is_empty());
+        game.with_here(|game, lp| {
+            let mut stack = bundle();
+            stack.data_mut().set_other(
+                "minecraft:tooltip_display",
+                Some(sunrise_core::nbt::Tag::compound([(
+                    "hide_tooltip",
+                    sunrise_core::nbt::Tag::Byte(1),
+                )])),
+            );
+            // Also pins that the supplied after-name text cannot revive a hidden tooltip.
+            let batch = draw(game, lp, &stack);
+            assert!(batch.vertices.is_empty());
+        });
     });
 }
 
@@ -546,6 +576,7 @@ fn custom_bundle_item_part_draws_tooltip_image_and_bar() {
     )]
     .into();
     run_mods(mods, |game| {
+        game.with_here(|game, lp| {
         // The client's tooltip component factories, as client startup collects them.
         let mut factories = TooltipComponentFactories::default();
         sunrise_client_gameplay::game::client_side::native_hooks_client::register_client_tooltip_component_factories::native_register_client_tooltip_component_factories(
@@ -561,7 +592,7 @@ fn custom_bundle_item_part_draws_tooltip_image_and_bar() {
                 .data_mut()
                 .set_other(CUSTOM_COMPONENT, Some(Tag::List(Vec::new())));
             let mut bar = None;
-            game.native_item_bar(&empty, &mut bar);
+            game.native_item_bar(lp, &empty, &mut bar);
             assert_eq!(bar, None);
 
             // Half-full custom pouch (128/256 stones): blue bar width 7 and custom tooltip image.
@@ -570,10 +601,10 @@ fn custom_bundle_item_part_draws_tooltip_image_and_bar() {
             let mut stones = ItemStack::new("minecraft:stone", 128);
             assert_eq!(contents.try_insert(game.items(), &mut stones, true), 128);
             contents.store(game.items(), &mut half);
-            game.native_item_bar(&half, &mut bar);
+            game.native_item_bar(lp, &half, &mut bar);
             assert_eq!(bar, Some((7, 0x7087FF)));
 
-            let batch = draw(game, &half);
+            let batch = draw(game, lp, &half);
             assert_eq!(drawn.load(Ordering::Relaxed), 1);
             assert_eq!(*seen_fullness.lock().unwrap(), vec![0.5]);
             assert!(
@@ -589,9 +620,10 @@ fn custom_bundle_item_part_draws_tooltip_image_and_bar() {
             let mut more = ItemStack::new("minecraft:stone", 128);
             assert_eq!(contents.try_insert(game.items(), &mut more, true), 128);
             contents.store(game.items(), &mut full);
-            game.native_item_bar(&full, &mut bar);
+            game.native_item_bar(lp, &full, &mut bar);
             assert_eq!(bar, Some((13, 0xFF5454)));
         });
+    });
     });
 }
 

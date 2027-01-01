@@ -6,7 +6,7 @@
 //! Commands are sent as the player's own, so the server decides what is legal. Single player needs
 //! cheats on; on a server, you need to be op.
 
-use super::deepseek::{Attachment, Config, batch_size, clip, read_config, request, take_attachment, tick_gap};
+use super::deepseek::{Attachment, Config, batch_size, clip, read_config, request, take_attachments, tick_gap};
 use sunrise_game_data::text::{GRAY, RED, WHITE, YELLOW};
 use sunrise_protocol::packets::play::{self, Serverbound as S};
 use sunrise_gameplay_common::game::GameGameExt1 as _;
@@ -604,7 +604,7 @@ fn parse(reply: &str) -> Vec<Step> {
 fn spawn(
     config: Config,
     text: String,
-    attachment: Option<Attachment>,
+    attachments: Vec<Attachment>,
     sender: Sender<Plan>,
 ) {
     let worker = sender.clone();
@@ -615,7 +615,7 @@ fn spawn(
                 &config,
                 &[("user".to_string(), text)],
                 384_000,
-                attachment.as_ref(),
+                &attachments,
                 None,
             ) {
                 Ok(reply) => {
@@ -871,7 +871,7 @@ impl crate::game::ClientGame<'_> {
         };
         let echo = format!("正在规划：{}", clip(description, 60));
         self.deepseek_say(Self::deepseek_line("[建造] ", &echo, GRAY));
-        let attachment = take_attachment();
+        let attachments = take_attachments();
         let bounds = self.world_y_range();
         let flat = self.level_flat();
         let mut past = past_text();
@@ -884,7 +884,7 @@ impl crate::game::ClientGame<'_> {
         spawn(
             config,
             prompt(description, at, facing, bounds, flat, &past, &scan),
-            attachment,
+            attachments,
             sender,
         );
     }

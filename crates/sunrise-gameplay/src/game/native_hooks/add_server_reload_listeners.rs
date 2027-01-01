@@ -7,8 +7,10 @@ impl crate::game::ServerGame<'_> {
     /// `AddServerReloadListenersEvent.getRegistryAccess` does.
     pub(in crate::game) fn native_add_server_reload_listeners(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         listeners: &mut mod_api::ServerListenerRegistry,
     ) {
-        native_add_server_reload_listeners(self, |listen| listeners.register_listener(listen));
+        let at = crate::game::server_side::ServerAtRef { g: self, lp };
+        native_add_server_reload_listeners(&at, |listen| listeners.register_listener(listen));
     }
 }

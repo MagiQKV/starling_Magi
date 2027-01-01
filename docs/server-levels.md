@@ -18,14 +18,20 @@ dimensions at the same time.
 
 ## How the single-level `Game` maps onto vanilla's levels
 
-The game's tick code reads one level: the one held in `Game`'s own fields (the world, its streaming
+The game's tick code reads one level: the one a turn holds (the world, its streaming
 and save, block ticks, entities, block entities and their per-level queues). `game/world/levels.rs` keeps
-the other dimensions' levels as `Parked` values and swaps one into place (`enter_level`). The swap is
-`mem::swap` of each per-level field, so the tick code runs unchanged, one level at a time.
+every open level in `Levels`, one slot per dimension, with the Overworld installed as the root level at
+depth 0. Entering another level happens only inside a scope (`run_in_level`, or `run_in_level_opening`
+when the level may still be closed): it swaps that level out of its slot into the turn, pins the
+caller's slot, and swaps the caller's level back on exit and unwind. Entering or leaving a scope runs no
+other code; each level pass and view pass refreshes its generator's spawn conditions at the top of the
+pass. Each level pass of `tick_server`
+runs inside a `run_in_level` scope, so the tick code runs unchanged, one level at a time, and
+between-pass work sees the root level.
 
 | Vanilla | Sunrise |
 | --- | --- |
-| `MinecraftServer.levels` | the level in place plus `Levels::parked` |
+| `MinecraftServer.levels` | `Levels`: every open level, the one in a turn excepted |
 | `MinecraftServer.tickChildren`, every level | `tick_server`: each level with a player in it, in Overworld, Nether, End order. The first pass reads the network and runs the shared parts (clock, weather, functions, autosave). |
 | `ServerLevel.players` | `Hub::here`: the guests whose `dimension` is the level in place |
 | `ServerPlayer.teleport` into another level | `server_travel.rs`: a Respawn packet, then the teleport once the destination has loaded (portals and `execute in … tp`). An End gateway teleports within the End. |
@@ -75,7 +81,7 @@ is `/tick query`'s average over 100 ticks.
 
 ## Saving
 
-`save_game` saves the level in place, then every parked level (`save_parked_levels`). Each level has
+`save_game` saves the level in place, then every other open level (`save_parked_levels`). Each level has
 its own region folder, as in vanilla (`DIM-1`, `DIM1`). A level closed for being idle is saved first.
 Each player's saved data holds its dimension (`Dimension`). A guest who leaves in
 the Nether, or whose host saves and quits, joins again in the Nether where it was.

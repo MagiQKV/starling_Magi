@@ -50,10 +50,11 @@ mod component_hover_tests {
     #[cfg(feature = "client")]
     fn drawn(
         game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+        lp: &mut sunrise_client_gameplay::game::ClientTurn,
         style: &Style,
     ) -> Vec<([f32; 2], u32)> {
         let mut batch = HudBatch::scratch([320, 240]);
-        game.component_hover_effect(&mut batch, style, (40.0, 30.0));
+        game.component_hover_effect(lp, &mut batch, style, (40.0, 30.0));
         batch.vertices.iter().map(|v| (v.uv, v.color)).collect()
     }
 
@@ -73,23 +74,25 @@ mod component_hover_tests {
             "action": "show_entity", "id": "minecraft:pig", "uuid": [0, 1, 0, 2], "name": "Babe"
         }));
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            // Compare the same atlas before and after installing the scoped listener.
-            let unheard = [&text, &secret, &item, &entity].map(|style| drawn(game, style));
-            assert!(unheard[..3].iter().all(|quads| !quads.is_empty()));
-            // Without advanced tooltips an entity hover draws nothing, as vanilla's.
-            assert!(unheard[3].is_empty());
-            SEEN.lock().unwrap().clear();
-            let mods: mod_api::Mods = vec![ModEntry::new("hovers", Box::new(Hovers))].into();
-            with_mods(mods, || {
-                assert_eq!(drawn(game, &text), unheard[0]);
-                assert_eq!(drawn(game, &item), unheard[2]);
-                assert_eq!(drawn(game, &entity), unheard[3]);
-                // Cancelled: only the mod's square.
-                let cancelled = drawn(game, &secret);
-                assert_eq!(cancelled.len(), 6);
-                assert_ne!(cancelled, unheard[1]);
-                // A style with no hover asks nothing.
-                assert!(drawn(game, &Style::default()).is_empty());
+            game.with_here(|game, lp| {
+                // Compare the same atlas before and after installing the scoped listener.
+                let unheard = [&text, &secret, &item, &entity].map(|style| drawn(game, lp, style));
+                assert!(unheard[..3].iter().all(|quads| !quads.is_empty()));
+                // Without advanced tooltips an entity hover draws nothing, as vanilla's.
+                assert!(unheard[3].is_empty());
+                SEEN.lock().unwrap().clear();
+                let mods: mod_api::Mods = vec![ModEntry::new("hovers", Box::new(Hovers))].into();
+                with_mods(mods, || {
+                    assert_eq!(drawn(game, lp, &text), unheard[0]);
+                    assert_eq!(drawn(game, lp, &item), unheard[2]);
+                    assert_eq!(drawn(game, lp, &entity), unheard[3]);
+                    // Cancelled: only the mod's square.
+                    let cancelled = drawn(game, lp, &secret);
+                    assert_eq!(cancelled.len(), 6);
+                    assert_ne!(cancelled, unheard[1]);
+                    // A style with no hover asks nothing.
+                    assert!(drawn(game, lp, &Style::default()).is_empty());
+                });
             });
         });
         let seen = SEEN.lock().unwrap();

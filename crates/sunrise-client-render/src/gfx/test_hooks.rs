@@ -7,6 +7,14 @@ use super::{PackBuildWatch, PendingScreenshot, Renderer};
 use std::sync::Arc;
 use winit::window::Window;
 
+/// Fault-injection modes for `Renderer::load_shader_pack` in tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderPackBuildTestMode {
+    Immediate,
+    Refuse,
+    SpawnFailure,
+}
+
 /// The renderer's test seams, kept apart from its own state.
 #[derive(Debug, Default)]
 pub struct TestHooks {
@@ -20,6 +28,8 @@ pub struct TestHooks {
     pub fail_scaled_targets: bool,
     /// What the game's last load of the pick logged about its `shaders.properties`.
     pub loaded_log: Vec<String>,
+    /// One-shot fault or sync override for the next `load_shader_pack` call.
+    pub shader_pack_build_test_mode: Option<ShaderPackBuildTestMode>,
 }
 
 impl TestHooks {
@@ -38,10 +48,33 @@ impl Renderer {
     /// Whether a pack `load_shader_pack` started is still building (`poll_shader_pack` has
     /// nothing to run yet).
     pub fn shader_pack_building(&self) -> bool {
-        self.pack_loading
-            .as_ref()
-            .and_then(|l| l.thread.as_ref())
-            .is_some_and(|t| !t.is_finished())
+        self.pack_loading.as_ref().is_some_and(|l| !l.is_finished())
+    }
+    pub fn set_shader_pack_build_test_mode(&mut self, mode: ShaderPackBuildTestMode) {
+        self.test_hooks.shader_pack_build_test_mode = Some(mode);
+    }
+    pub fn shader_pack_inputs_for_test(
+        &self,
+    ) -> (
+        bool,
+        Option<bool>,
+        Vec<u16>,
+        super::pack_atlas::TerrainBindings,
+        super::pack_atlas::TerrainDraws,
+    ) {
+        (
+            self.separate_ao,
+            self.pack_atlas.as_ref().map(|atlas| atlas.separate_ao),
+            self.pack_lava_layers.clone(),
+            self.pack_terrain_bindings,
+            self.pack_terrain_draws(),
+        )
+    }
+    pub fn wait_shader_pack_build_for_test(&mut self) {
+        let loading = self.pack_loading.as_mut().expect("a pending GPU build");
+        if let Some(thread) = loading.thread.take() {
+            loading.ready = Some(Box::new(thread.join()));
+        }
     }
     /// This renderer's pack builds as they run and end, and the gate that holds them
     /// (`PackBuildWatch`); it keeps counting once the renderer is gone.

@@ -19,17 +19,18 @@ impl ClientGame<'_> {
     /// Install the resolved appearance on the render-only avatar and return the original pair.
     pub(crate) fn apply_player_skin_override(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         panorama: bool,
     ) -> Option<(Option<String>, bool)> {
         if !mod_api::__private::listened(HookId::ResolvePlayerSkin)
             || panorama
-            || self.common.player.is_none()
+            || lp.common.pl.player.is_none()
             || self.client.player_model.is_none()
         {
             return None;
         }
         let mut selection = None;
-        self.native_resolve_player_skin(&mut selection);
+        self.native_resolve_player_skin(lp, &mut selection);
         let PlayerSkinOverride { texture, model, .. } = selection?;
         // The body, the hand and the preview sample one packed atlas, so the 64 x 64 dynamic
         // texture is copied on the GPU into a skin slot of it, every frame it is selected

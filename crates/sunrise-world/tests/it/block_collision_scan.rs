@@ -57,7 +57,6 @@ fn budgets_include_skipped_corners_and_errors_fuse_iteration() {
             Some(Err(CollisionScanError::VisitBudget))
         ));
         assert!(scan.next().is_none());
-        drop(scan);
         assert_eq!(world.calls, 0);
     }
     let mut world = FailedChunk { calls: 0 };
@@ -74,7 +73,6 @@ fn budgets_include_skipped_corners_and_errors_fuse_iteration() {
         Some(Err(CollisionScanError::World(_)))
     ));
     assert!(scan.next().is_none());
-    drop(scan);
     assert_eq!(world.calls, 1);
 }
 

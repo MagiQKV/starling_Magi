@@ -1,0 +1,3 @@
+# #7250: the soil's survival re-entry guard over the live level handle and a chorus shape update, on prepared resources.
+sunrise-client cut_layout::game::soil_query_guard_tests::a_chorus_shape_update_guards_the_plant_not_the_block_above_its_soil_position lib daily child-process # Loads prepared resources in the isolated child.
+sunrise-client cut_layout::game::soil_query_guard_tests::a_lit_crop_asks_its_soil_again_from_its_vegetation_rule_through_the_level_handle lib daily child-process # Loads prepared resources in the isolated child.

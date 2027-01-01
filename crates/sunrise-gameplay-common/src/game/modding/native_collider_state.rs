@@ -1,7 +1,4 @@
-use crate::game::{
-    Dim,
-    remote::passengers::{PassengerSeat, passenger_root},
-};
+use crate::game::Dim;
 use std::collections::{HashMap, HashSet};
 use sunrise_core::{
     geometry::Vec3,
@@ -10,14 +7,15 @@ use sunrise_core::{
 use sunrise_level::fast_hash::FxHashMap;
 use sunrise_mod_runtime::attachments::Attachments;
 use sunrise_sim::colliders::ColliderState;
+use sunrise_sim::store::riding::{RideAddress, RidingGraph};
 
 /// The per-entity maps the game keeps by entity id: attachments, and colliders. It reads as
 /// the attachments map, which is what most of the game wants; the colliders are beside it so
 /// that what saves, loads and forgets an entity's attachments handles its collider too.
 #[derive(Default)]
 pub struct EntityMaps {
-    pub(in crate::game) attachments: FxHashMap<u32, Attachments>,
-    pub(in crate::game) colliders: FxHashMap<u32, ColliderState>,
+    pub(in crate::game) attachments: FxHashMap<u32, Attachments>, // LOOKUP
+    pub(in crate::game) colliders: FxHashMap<u32, ColliderState>, // LOOKUP
     /// The ids of the colliders each level holds, so a level's tick places only its own.
     pub(in crate::game) by_level: HashMap<Dim, HashSet<u32>>,
 }
@@ -69,6 +67,14 @@ impl EntityMaps {
         }
     }
 
+    /// Re-keys the collider from `old_id` to `new_id` in `level`.
+    pub fn rekey_collider(&mut self, old_id: u32, new_id: u32, level: Dim) {
+        if let Some(entry) = self.colliders.remove(&old_id) {
+            self.unindex(old_id);
+            self.insert_collider(new_id, level, entry);
+        }
+    }
+
     pub(in crate::game) fn unindex(&mut self, id: u32) {
         self.by_level.retain(|_, ids| {
             ids.remove(&id);
@@ -104,22 +110,11 @@ pub struct PlacementKey {
     pub stack: Vec<u32>,
 }
 
-/// The vehicle stack of `id` in a riding graph (passenger to vehicle): the root and everything
-/// whose way up reaches it, `id` included. The walks are bounded by the graph's size, so a
-/// cycle in what a server sent ends them.
-pub fn stack_in_graph(vehicles: &HashMap<u32, PassengerSeat>, id: u32) -> Vec<u32> {
-    let root_of = |at| passenger_root(vehicles, at).unwrap_or_else(|last| last);
-    let root = root_of(id);
+/// The vehicle stack of `id`: its root and every rider below it, `id` included.
+pub fn stack_in_graph<O: RideAddress>(graph: &RidingGraph<O>, id: O) -> Vec<O> {
+    let root = graph.root_of(id);
     let mut stack = vec![root];
-    stack.extend(
-        vehicles
-            .keys()
-            .copied()
-            .filter(|&rider| root_of(rider) == root),
-    );
-    if !stack.contains(&id) {
-        stack.push(id);
-    }
+    stack.extend(graph.all_passengers_preorder(root));
     stack
 }
 

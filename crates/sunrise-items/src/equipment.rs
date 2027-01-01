@@ -25,17 +25,34 @@ pub const ARMOR: [usize; 4] = [HEAD, CHEST, LEGS, FEET];
 /// A stack for each `EquipmentSlot`, indexed by ordinal. A player holder keeps
 /// only body and saddle here: its hands, armor and inventory live in the
 /// player's own fields.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Equipment([Option<ItemStack>; 8]);
+#[derive(Clone, Debug, Default)]
+pub struct Equipment {
+    slots: [Option<ItemStack>; 8],
+    /// How many times a slot has been handed out for writing: a token for a caller that must
+    /// know whether a hook wrote the slots while it was away, even with the value it held.
+    writes: u64,
+}
+
+/// Two equipments are equal by their stacks, however often they were written.
+impl PartialEq for Equipment {
+    fn eq(&self, other: &Self) -> bool {
+        self.slots == other.slots
+    }
+}
 
 impl Equipment {
+    /// The number of writes the slots have taken, `set`, `take_all` and `IndexMut` included.
+    pub fn writes(&self) -> u64 {
+        self.writes
+    }
     pub fn get(&self, slot: usize) -> Option<&ItemStack> {
-        self.0.get(slot)?.as_ref()
+        self.slots.get(slot)?.as_ref()
     }
     /// Puts `stack` in `slot` (`EntityEquipment.set`); false for a slot out
     /// of range.
     pub fn set(&mut self, slot: usize, stack: Option<ItemStack>) -> bool {
-        match self.0.get_mut(slot) {
+        self.writes = self.writes.wrapping_add(1);
+        match self.slots.get_mut(slot) {
             Some(cell) => {
                 *cell = stack;
                 true
@@ -44,19 +61,20 @@ impl Equipment {
         }
     }
     pub fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none)
+        self.slots.iter().all(Option::is_none)
     }
     /// Empties every slot and returns what they held, in slot order.
     pub fn take_all(&mut self) -> impl Iterator<Item = ItemStack> + '_ {
-        self.0.iter_mut().filter_map(Option::take)
+        self.writes = self.writes.wrapping_add(1);
+        self.slots.iter_mut().filter_map(Option::take)
     }
     pub fn iter(&self) -> std::slice::Iter<'_, Option<ItemStack>> {
-        self.0.iter()
+        self.slots.iter()
     }
     /// `EntityEquipment.CODEC` read: the slots of an `equipment` compound.
     pub fn read(tag: &Tag) -> Self {
         let mut out = Self::default();
-        for (cell, name) in out.0.iter_mut().zip(SLOT_NAMES) {
+        for (cell, name) in out.slots.iter_mut().zip(SLOT_NAMES) {
             *cell = tag.get(name).and_then(item_from_nbt);
         }
         out
@@ -65,7 +83,7 @@ impl Equipment {
     /// `LivingEntity.addAdditionalSaveData` omits the key then.
     pub fn write(&self, items: &crate::items::Items) -> Option<Tag> {
         let mut compound = Compound::new();
-        for (slot, stack) in self.0.iter().enumerate() {
+        for (slot, stack) in self.slots.iter().enumerate() {
             put(&mut compound, slot, stack.as_ref(), items);
         }
         (!compound.is_empty()).then_some(Tag::Compound(compound))
@@ -86,24 +104,25 @@ impl Equipment {
 impl std::ops::Index<usize> for Equipment {
     type Output = Option<ItemStack>;
     fn index(&self, slot: usize) -> &Self::Output {
-        &self.0[slot]
+        &self.slots[slot]
     }
 }
 impl std::ops::IndexMut<usize> for Equipment {
     fn index_mut(&mut self, slot: usize) -> &mut Self::Output {
-        &mut self.0[slot]
+        self.writes = self.writes.wrapping_add(1);
+        &mut self.slots[slot]
     }
 }
 impl IntoIterator for Equipment {
     type Item = Option<ItemStack>;
     type IntoIter = std::array::IntoIter<Option<ItemStack>, 8>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        self.slots.into_iter()
     }
 }
 impl From<[Option<ItemStack>; 8]> for Equipment {
     fn from(slots: [Option<ItemStack>; 8]) -> Self {
-        Self(slots)
+        Self { slots, writes: 0 }
     }
 }
 

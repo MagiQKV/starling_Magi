@@ -11,14 +11,14 @@ use sunrise_level::random_source;
 
 impl ClientGame<'_> {
     /// `Minecraft.tick` -> `MusicManager.tick`, once per client tick.
-    pub fn tick_music(&mut self) {
-        let (mut music, mut volume) = self.situational_music();
+    pub fn tick_music(&mut self, lp: &mut crate::game::ClientTurn) {
+        let (mut music, mut volume) = self.situational_music(lp);
         // A native mod's own choice of track and volume, then its layers.
-        self.native_music(&mut music, &mut volume);
+        self.native_music(lp, &mut music, &mut volume);
         let mut layers = Vec::new();
-        self.native_music_layers(&mut layers);
+        self.native_music_layers(lp, &mut layers);
         let mut music_layers = std::mem::take(&mut self.client.music_layers);
-        music_layers.tick(&layers, &mut HookedSounds(self));
+        music_layers.tick(&layers, &mut HookedSounds(self, &mut *lp));
         self.client.music_layers = music_layers;
         // Options.musicFrequency's listener: MusicManager.setMinutesBetweenSongs.
         let frequency = MusicFrequency::parse(&self.client.settings.file.name("musicFrequency"));
@@ -37,7 +37,7 @@ impl ClientGame<'_> {
         // A reconfiguration's ServerReconfigScreen is a plain Screen, not a
         // LevelLoadingScreen: its menu music starts as on any other screen.
         let loading = self.client.title.0.is_none()
-            && self.common.player.is_none()
+            && lp.common.pl.player.is_none()
             && self.client.win.is_none()
             && !self
                 .client
@@ -45,18 +45,23 @@ impl ClientGame<'_> {
                 .as_ref()
                 .is_some_and(|r| r.reconfiguring.is_some());
         let mut manager = std::mem::take(&mut self.client.music);
-        manager.tick(music.as_ref(), volume, loading, &mut HookedSounds(self));
+        manager.tick(
+            music.as_ref(),
+            volume,
+            loading,
+            &mut HookedSounds(self, &mut *lp),
+        );
         self.client.music = manager;
         // Options.musicToast's listener: ToastManager.setMusicToastDisplayState.
         let state = self.client.settings.file.int("musicToast").clamp(0, 2) as u8;
         if state != self.client.music_toast_state {
             self.client.music_toast_state = state;
-            self.set_music_toast_state(state);
+            self.set_music_toast_state(lp, state);
         }
         // MusicManager's showNowPlayingToast and hideNowPlayingToast calls.
         for show in std::mem::take(&mut self.client.music.toast_requests) {
             if show {
-                self.show_music_toast();
+                self.show_music_toast(lp);
             } else if let Some(toast) = &mut self.client.now_playing {
                 toast.hide();
             }
@@ -68,9 +73,14 @@ impl ClientGame<'_> {
         sunrise_client::music::track_groups(&self.client.audio.0.engine.registry)
     }
     /// A Music page row: play this track of `event` now.
-    pub(in crate::game::client_side) fn play_music_track(&mut self, event: &str, track: &str) {
+    pub(in crate::game::client_side) fn play_music_track(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event: &str,
+        track: &str,
+    ) {
         let mut manager = std::mem::take(&mut self.client.music);
-        manager.play_track(event, track, &mut HookedSounds(self));
+        manager.play_track(event, track, &mut HookedSounds(self, &mut *lp));
         self.client.music = manager;
     }
     /// `Options.getFinalSoundSourceVolume(SoundSource.MUSIC)`.
@@ -80,13 +90,13 @@ impl ClientGame<'_> {
     /// `ToastManager.setMusicToastDisplayState`: Pause and Pause and Toast make
     /// the toast (the second one shows it at once while music is audible),
     /// Never drops it.
-    fn set_music_toast_state(&mut self, state: u8) {
+    fn set_music_toast_state(&mut self, lp: &mut crate::game::ClientTurn, state: u8) {
         self.client.now_playing = (state != 0).then(Default::default);
         if state == 2 && self.final_music_volume() > 0.0 {
-            self.show_music_toast();
+            self.show_music_toast(lp);
         }
     }
-    fn show_music_toast(&mut self) {
+    fn show_music_toast(&mut self, lp: &mut crate::game::ClientTurn) {
         if self.client.now_playing.is_none() {
             return;
         }
@@ -95,7 +105,7 @@ impl ClientGame<'_> {
         };
         let mut title = song;
         let mut description = None;
-        if self.admit_toast(mod_api::ToastKind::Other, &mut title, &mut description)
+        if self.admit_toast(lp, mod_api::ToastKind::Other, &mut title, &mut description)
             && let Some(toast) = &mut self.client.now_playing
         {
             toast.title = title;
@@ -172,9 +182,9 @@ impl ClientGame<'_> {
     /// `Minecraft.tick` -> `SoundManager.tick(pause)`, after the music, with
     /// `pauseAllExcept(MUSIC, UI)` when the game pauses and `resume` when it
     /// carries on.
-    pub fn tick_sound_engine(&mut self) {
+    pub fn tick_sound_engine(&mut self, lp: &mut crate::game::ClientTurn) {
         update_bound_entities(self.client.audio.0.engine.bound_entities(), |id| {
-            self.sound_entity_state(id)
+            self.sound_entity_state(lp, id)
         });
 
         let paused = (self.common.pause, self.client.mod_sounds_paused);
@@ -187,11 +197,12 @@ impl ClientGame<'_> {
             }
             self.client.sound_paused = paused;
         }
-        let (vehicle, carts) = self.start_cart_sounds();
-        let mobs = self.start_mob_sounds();
-        let ridden = self.start_riding_sound();
-        let (player_position, player_speed_sqr, player_fall_flying) = self
+        let (vehicle, carts) = self.start_cart_sounds(lp);
+        let mobs = self.start_mob_sounds(lp);
+        let ridden = self.start_riding_sound(lp);
+        let (player_position, player_speed_sqr, player_fall_flying) = lp
             .common
+            .pl
             .player
             .as_ref()
             .map_or(([0.0; 3], 0.0, false), |p| {
@@ -206,12 +217,12 @@ impl ClientGame<'_> {
         // elytra's flying sound.
         if player_fall_flying && !self.client.was_fall_flying {
             let instance = SoundInstance::elytra(player_position, random_source::create());
-            self.play_audio_instance(instance, false);
+            self.play_audio_instance(lp, instance, false);
         }
         self.client.was_fall_flying = player_fall_flying;
         let ctx = TickContext {
             player_underwater: self.client.ambience.was_underwater(),
-            player_removed: self.common.player.is_none(),
+            player_removed: lp.common.pl.player.is_none(),
             vehicle,
             carts,
             mobs,
@@ -232,10 +243,10 @@ impl ClientGame<'_> {
             .set_directional_audio(self.client.settings.file.bool("directionalAudio"));
         // Client mods' sounds asked for since the last update start with it, then their stops
         // and fades apply.
-        self.apply_mod_sounds();
-        self.dispatch_live_play_sounds();
+        self.apply_mod_sounds(lp);
+        self.dispatch_live_play_sounds(lp);
         self.client.audio.0.tick(self.common.pause, &ctx);
-        self.dispatch_play_sounds();
+        self.dispatch_play_sounds(lp);
     }
     /// `Minecraft.setLevel` -> `updateLevelInEngines`: `SoundManager.stop()`.
     /// The music manager keeps its stopped track and, on its next tick, waits
@@ -246,19 +257,27 @@ impl ClientGame<'_> {
         self.client.jukebox_sounds.clear();
         // Mod plays still queued for the next audio update go too.
         self.client.mod_sounds.clear();
+        self.clear_entity_sound_rows();
+    }
+    /// The minecart, bee and riding loops tracked per entity: the level they sounded in is gone.
+    pub(in crate::game::client_side) fn clear_entity_sound_rows(&mut self) {
+        self.client.cart_sounds.clear();
+        self.client.riding_cart_sounds = None;
+        self.client.riding_sound = None;
+        self.client.bee_sounds.clear();
     }
     /// `getSituationalMusic` and `getMusicVolume`.
-    pub fn situational_music(&self) -> (Option<Music>, f32) {
+    pub fn situational_music(&self, lp: &crate::game::ClientTurn) -> (Option<Music>, f32) {
         // Login creates the client level before its first player teleport;
         // reconfiguration clears it again. Use the render camera's probe
         // while the level is present, not the local player's eyes.
         let in_world = self.client.title.0.is_none()
-            && (self.common.player.is_some()
+            && (lp.common.pl.player.is_some()
                 || self.client.remote.as_ref().is_some_and(|r| r.has_level()));
         let (background, probe_volume) = if in_world {
-            let biome = self.biome_at(self.client.view.position);
+            let biome = self.biome_at(lp, self.client.view.position);
             self.client_res().music().at(
-                self.common.dim.id(),
+                lp.common.lv.dim().id(),
                 biome,
                 world_biomes!(self).pack_file(biome),
             )
@@ -273,23 +292,24 @@ impl ClientGame<'_> {
                 .is_some()
                 .then(mod_api::client::music::Music::credits),
             in_world,
-            in_end: self.common.dim == super::Dim::End,
+            in_end: lp.common.lv.dim() == super::Dim::End,
             boss_music: self.boss_music(),
             background: &background,
             probe_volume,
-            creative: self.common.creative,
+            creative: lp.common.pl.creative,
             underwater: self.client.ambience.was_underwater(),
         };
         (situation.music(), situation.volume())
     }
     /// `BiomeManager.getNoiseBiomeAtPosition`: the quart cell holding a position.
-    pub fn biome_at(&self, p: [f64; 3]) -> &str {
+    pub fn biome_at(&self, lp: &crate::game::ClientTurn, p: [f64; 3]) -> &str {
         let (x, y, z) = (
             p[0].floor() as i32,
             p[1].floor() as i32,
             p[2].floor() as i32,
         );
-        self.common
+        lp.common
+            .lv
             .world
             .chunks
             .get(&(x >> 4, z >> 4))
@@ -298,13 +318,19 @@ impl ClientGame<'_> {
             })
     }
     /// `isEyeInFluid(WATER)`: the eye inside the water of its block column.
-    pub(in crate::game::client_side) fn eye_in_water(&self, x: f64, eye_y: f64, z: f64) -> bool {
+    pub(in crate::game::client_side) fn eye_in_water(
+        &self,
+        lp: &crate::game::ClientTurn,
+        x: f64,
+        eye_y: f64,
+        z: f64,
+    ) -> bool {
         let (bx, by, bz) = (x.floor() as i32, eye_y.floor() as i32, z.floor() as i32);
         let f = self
             .common
             .res
             .facts()
-            .get(self.common.world.block(bx, by, bz));
+            .get(lp.common.lv.world.block(bx, by, bz));
         if f.fluid != Fluid::Water {
             return false;
         }
@@ -312,7 +338,7 @@ impl ClientGame<'_> {
             .common
             .res
             .facts()
-            .get(self.common.world.block(bx, by + 1, bz));
+            .get(lp.common.lv.world.block(bx, by + 1, bz));
         let height = if above.fluid == Fluid::Water {
             1.0
         } else {
@@ -324,20 +350,20 @@ impl ClientGame<'_> {
 
 impl ClientGame<'_> {
     /// The local player's ambient sound handlers (LocalPlayer.tick).
-    pub(in crate::game::client_side) fn tick_ambience(&mut self) {
-        let Some(p) = self.common.player.as_ref() else {
+    pub(in crate::game::client_side) fn tick_ambience(&mut self, lp: &mut crate::game::ClientTurn) {
+        let Some(p) = lp.common.pl.player.as_ref() else {
             return;
         };
         let feet = [p.position.x, p.position.y, p.position.z];
         let eye_y = feet[1] + f64::from(p.dimensions.eye_height);
-        let biome = self.biome_at(feet);
+        let biome = self.biome_at(lp, feet);
         let sounds = self.client_res().ambient().at(
-            self.common.dim.id(),
+            lp.common.lv.dim().id(),
             biome,
             world_biomes!(self).pack_file(biome),
         );
-        let underwater = self.eye_in_water(feet[0], eye_y, feet[2]);
-        let world = &self.common.world;
+        let underwater = self.eye_in_water(lp, feet[0], eye_y, feet[2]);
+        let world = &lp.common.lv.world;
         let light = |b: [i32; 3]| {
             let l = world.light(b[0], b[1], b[2]);
             (l >> 4, l & 15)
@@ -372,12 +398,12 @@ impl ClientGame<'_> {
             position: feet,
             eye_y,
             underwater,
-            spectator: self.own_player_is_spectator(),
+            spectator: self.own_player_is_spectator(lp),
             light: &light,
             bubble_column,
         };
         self.client.ambience.tick(&ctx, &mut self.client.audio.0);
-        self.dispatch_play_sounds();
+        self.dispatch_play_sounds(lp);
     }
 }
 
@@ -387,7 +413,7 @@ fn update_bound_entities(
     mut resolve: impl FnMut(u32) -> Option<sunrise_game_data::sound_source::SoundEntityState>,
 ) {
     use sunrise_game_data::sound_source::SoundEntityState;
-    let mut states = std::collections::HashMap::new();
+    let mut states = sunrise_client::fast_hash::FxHashMap::default(); // LOOKUP
     for entity in entities {
         let previous = entity.state();
         if previous.removed {

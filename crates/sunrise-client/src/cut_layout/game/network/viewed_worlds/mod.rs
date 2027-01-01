@@ -96,40 +96,46 @@ pub(crate) mod tests {
         )
         .unwrap();
         let (pipe, server) = Pipe::pair();
-        game.connect_local(pipe, "Steve").unwrap();
-        game.handle_packet(C::Login(play::Login {
-            player_id: 7,
-            hardcore: false,
-            levels: [
-                "minecraft:overworld",
-                "minecraft:the_nether",
-                "minecraft:the_end",
-                "test:void",
-            ]
-            .map(String::from)
-            .to_vec(),
-            max_players: 20,
-            chunk_radius: 8,
-            simulation_distance: 8,
-            reduced_debug_info: false,
-            show_death_screen: true,
-            limited_crafting: false,
-            spawn: spawn("minecraft:overworld"),
-            online_mode: false,
-            enforces_secure_chat: false,
-        }))
-        .unwrap();
-        // The dimension types the server synced: 0 the Overworld's (what `spawn` names), 1 the
-        // Nether's, of another shape.
-        let mut registries = sunrise_protocol::registry::Dynamic::default();
-        registries.registries.insert(
-            "minecraft:dimension_type".into(),
-            ["minecraft:overworld", "minecraft:the_nether"]
-                .map(|name| (name.to_owned(), None))
-                .to_vec(),
-        );
-        game.client.remote.as_mut().unwrap().registries = Arc::new(registries);
-        EPOCHS.with(|epochs| *epochs.borrow_mut() = Default::default());
+        let server = game.with_here(|game, lp| {
+            game.connect_local(lp, pipe, "Steve").unwrap();
+            game.handle_packet(
+                lp,
+                C::Login(play::Login {
+                    player_id: 7,
+                    hardcore: false,
+                    levels: [
+                        "minecraft:overworld",
+                        "minecraft:the_nether",
+                        "minecraft:the_end",
+                        "test:void",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                    max_players: 20,
+                    chunk_radius: 8,
+                    simulation_distance: 8,
+                    reduced_debug_info: false,
+                    show_death_screen: true,
+                    limited_crafting: false,
+                    spawn: spawn("minecraft:overworld"),
+                    online_mode: false,
+                    enforces_secure_chat: false,
+                }),
+            )
+            .unwrap();
+            // The dimension types the server synced: 0 the Overworld's (what `spawn` names), 1 the
+            // Nether's, of another shape.
+            let mut registries = sunrise_protocol::registry::Dynamic::default();
+            registries.registries.insert(
+                "minecraft:dimension_type".into(),
+                ["minecraft:overworld", "minecraft:the_nether"]
+                    .map(|name| (name.to_owned(), None))
+                    .to_vec(),
+            );
+            game.client.remote.as_mut().unwrap().registries = Arc::new(registries);
+            EPOCHS.with(|epochs| *epochs.borrow_mut() = Default::default());
+            server
+        });
         (game, server)
     }
 
@@ -252,17 +258,20 @@ pub(crate) mod tests {
     fn a_wrapped_block_update_changes_the_viewed_world_not_the_players() {
         let mut resources = None;
         let mut game = client(&mut resources);
-        game.handle_packet(column(0, 0)).unwrap();
-        game.handle_packet(open(1, "minecraft:the_nether")).unwrap();
-        game.handle_packet(run(1, &[column(0, 0)])).unwrap();
-        let block = C::BlockUpdate(play::BlockUpdate {
-            pos: [3, 70, 5],
-            state: AIR.0 as i32,
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, column(0, 0)).unwrap();
+            game.handle_packet(lp, open(1, "minecraft:the_nether"))
+                .unwrap();
+            game.handle_packet(lp, run(1, &[column(0, 0)])).unwrap();
+            let block = C::BlockUpdate(play::BlockUpdate {
+                pos: [3, 70, 5],
+                state: AIR.0 as i32,
+            });
+            game.handle_packet(lp, run(1, &[block])).unwrap();
+            assert_eq!(viewed(game, 1).unwrap().block(3, 70, 5), AIR);
+            assert_eq!(viewed(game, 1).unwrap().block(3, 71, 5), STONE);
+            assert_eq!(lp.common.lv.world.block(3, 70, 5), STONE);
         });
-        game.handle_packet(run(1, &[block])).unwrap();
-        assert_eq!(viewed(&game, 1).unwrap().block(3, 70, 5), AIR);
-        assert_eq!(viewed(&game, 1).unwrap().block(3, 71, 5), STONE);
-        assert_eq!(game.world.block(3, 70, 5), STONE);
     }
 
     /// An `open` makes a world for the level, a `run` fills it, and a `close` drops it and
@@ -272,23 +281,26 @@ pub(crate) mod tests {
     fn open_makes_a_world_and_close_drops_it() {
         let mut resources = None;
         let mut game = client(&mut resources);
-        game.handle_packet(open(0, "minecraft:the_end")).unwrap();
-        let world = game.client.remote.as_ref().unwrap().viewed.get(0).unwrap();
-        assert_eq!(world.level, "minecraft:the_end");
-        assert_eq!(world.world.chunks.len(), 0);
-        game.handle_packet(run(0, &[column(4, -2), column(5, -2)]))
-            .unwrap();
-        assert_eq!(viewed(&game, 0).unwrap().chunks.len(), 2);
-        let forget = C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [4, -2] });
-        game.handle_packet(run(0, &[forget])).unwrap();
-        assert_eq!(viewed(&game, 0).unwrap().chunks.len(), 1);
-        game.handle_packet(close(0)).unwrap();
-        assert!(viewed(&game, 0).is_none());
-        assert_eq!(
-            game.route_viewed_levels(data(&run(0, &[column(4, -2)]))),
-            Ok(())
-        );
-        assert!(viewed(&game, 0).is_none());
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, open(0, "minecraft:the_end"))
+                .unwrap();
+            let world = game.client.remote.as_ref().unwrap().viewed.get(0).unwrap();
+            assert_eq!(world.level, "minecraft:the_end");
+            assert_eq!(world.world.chunks.len(), 0);
+            game.handle_packet(lp, run(0, &[column(4, -2), column(5, -2)]))
+                .unwrap();
+            assert_eq!(viewed(game, 0).unwrap().chunks.len(), 2);
+            let forget = C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [4, -2] });
+            game.handle_packet(lp, run(0, &[forget])).unwrap();
+            assert_eq!(viewed(game, 0).unwrap().chunks.len(), 1);
+            game.handle_packet(lp, close(0)).unwrap();
+            assert!(viewed(game, 0).is_none());
+            assert_eq!(
+                game.route_viewed_levels(lp, data(&run(0, &[column(4, -2)]))),
+                Ok(())
+            );
+            assert!(viewed(game, 0).is_none());
+        });
     }
 
     /// The client views two levels besides its own, in slots 0 and 1: a slot past them closes the
@@ -298,18 +310,23 @@ pub(crate) mod tests {
     fn an_open_past_the_clients_cap_closes_the_connection() {
         let mut resources = None;
         let mut game = client(&mut resources);
-        game.handle_packet(open(0, "minecraft:the_nether")).unwrap();
-        game.handle_packet(open(1, "minecraft:the_end")).unwrap();
-        assert_eq!(
-            game.route_viewed_levels(data(&open(2, "test:void"))),
-            Err(RouteError::OverCap { level: 2, cap: 2 })
-        );
-        game.handle_packet(run(1, &[column(0, 0)])).unwrap();
-        game.handle_packet(open(1, "minecraft:the_end")).unwrap();
-        assert_eq!(viewed(&game, 1).unwrap().chunks.len(), 0, "afresh");
-        assert!(game.client.remote.is_some());
-        game.handle_packet(open(2, "test:void")).unwrap();
-        assert!(game.client.remote.is_none());
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, open(0, "minecraft:the_nether"))
+                .unwrap();
+            game.handle_packet(lp, open(1, "minecraft:the_end"))
+                .unwrap();
+            assert_eq!(
+                game.route_viewed_levels(lp, data(&open(2, "test:void"))),
+                Err(RouteError::OverCap { level: 2, cap: 2 })
+            );
+            game.handle_packet(lp, run(1, &[column(0, 0)])).unwrap();
+            game.handle_packet(lp, open(1, "minecraft:the_end"))
+                .unwrap();
+            assert_eq!(viewed(game, 1).unwrap().chunks.len(), 0, "afresh");
+            assert!(game.client.remote.is_some());
+            game.handle_packet(lp, open(2, "test:void")).unwrap();
+            assert!(game.client.remote.is_none());
+        });
     }
 
     /// Each `open` refusal has a fixed reason that shows none of the server's text: a dimension
@@ -322,60 +339,61 @@ pub(crate) mod tests {
         use viewed_levels::Level;
         let mut resources = None;
         let mut game = client(&mut resources);
-        let refused = game
-            .route_viewed_levels(data(&open(1, "Evil: Click Here!")))
-            .unwrap_err();
-        assert_eq!(
-            refused,
-            RouteError::Codec(viewed_levels::ViewedLevelsError::BadOpen)
-        );
-        assert_eq!(
-            refused.to_string(),
-            "sunrise:levels: an open whose level does not read"
-        );
-        assert!(!refused.to_string().contains("Evil"));
-        assert!(viewed(&game, 1).is_none());
-        let unsynced = play::SpawnInfo {
-            dimension_type: 7,
-            ..spawn("evil:elsewhere")
-        };
-        let refused = game
-            .route_viewed_levels(data(&payload(&viewed_levels::open(
-                bind(1),
-                2048,
-                &unsynced,
-            ))))
-            .unwrap_err();
-        assert_eq!(refused, RouteError::UnsyncedType);
-        assert!(!refused.to_string().contains("evil"));
-        game.handle_packet(open(0, "test:void")).unwrap();
-        assert_eq!(
-            game.route_viewed_levels(data(&open(1, "test:void"))),
-            Err(RouteError::ViewedTwice(1))
-        );
-        assert_eq!(
-            game.route_viewed_levels(data(&open(1, "minecraft:overworld"))),
-            Err(RouteError::OwnLevel(1))
-        );
-        let past = viewed_levels::open(bind(1), 4490, &spawn("minecraft:the_end"));
-        assert_eq!(
-            game.route_viewed_levels(data(&payload(&past))),
-            Err(RouteError::CapPastCeiling(4490))
-        );
-        let old = Level::Bound { slot: 1, epoch: 0 };
-        let old = viewed_levels::open(old, 2048, &spawn("minecraft:the_end"));
-        assert_eq!(
-            game.route_viewed_levels(data(&payload(&old))),
-            Err(RouteError::OldEpoch(0))
-        );
-        let minus_one = Level::Bound { slot: -1, epoch: 9 };
-        let negative = viewed_levels::open(minus_one, 2048, &spawn("minecraft:the_end"));
-        assert_eq!(
-            game.route_viewed_levels(data(&payload(&negative))),
-            Err(RouteError::Codec(
-                viewed_levels::ViewedLevelsError::Negative
-            ))
-        );
+        game.with_here(|game, lp| {
+            let refused = game
+                .route_viewed_levels(lp, data(&open(1, "Evil: Click Here!")))
+                .unwrap_err();
+            assert_eq!(
+                refused,
+                RouteError::Codec(viewed_levels::ViewedLevelsError::BadOpen)
+            );
+            assert_eq!(
+                refused.to_string(),
+                "sunrise:levels: an open whose level does not read"
+            );
+            assert!(!refused.to_string().contains("Evil"));
+            assert!(viewed(game, 1).is_none());
+            let unsynced = play::SpawnInfo {
+                dimension_type: 7,
+                ..spawn("evil:elsewhere")
+            };
+            let refused = game
+                .route_viewed_levels(
+                    lp,
+                    data(&payload(&viewed_levels::open(bind(1), 2048, &unsynced))),
+                )
+                .unwrap_err();
+            assert_eq!(refused, RouteError::UnsyncedType);
+            assert!(!refused.to_string().contains("evil"));
+            game.handle_packet(lp, open(0, "test:void")).unwrap();
+            assert_eq!(
+                game.route_viewed_levels(lp, data(&open(1, "test:void"))),
+                Err(RouteError::ViewedTwice(1))
+            );
+            assert_eq!(
+                game.route_viewed_levels(lp, data(&open(1, "minecraft:overworld"))),
+                Err(RouteError::OwnLevel(1))
+            );
+            let past = viewed_levels::open(bind(1), 4490, &spawn("minecraft:the_end"));
+            assert_eq!(
+                game.route_viewed_levels(lp, data(&payload(&past))),
+                Err(RouteError::CapPastCeiling(4490))
+            );
+            let old = Level::Bound { slot: 1, epoch: 0 };
+            let old = viewed_levels::open(old, 2048, &spawn("minecraft:the_end"));
+            assert_eq!(
+                game.route_viewed_levels(lp, data(&payload(&old))),
+                Err(RouteError::OldEpoch(0))
+            );
+            let minus_one = Level::Bound { slot: -1, epoch: 9 };
+            let negative = viewed_levels::open(minus_one, 2048, &spawn("minecraft:the_end"));
+            assert_eq!(
+                game.route_viewed_levels(lp, data(&payload(&negative))),
+                Err(RouteError::Codec(
+                    viewed_levels::ViewedLevelsError::Negative
+                ))
+            );
+        });
     }
 
     /// A level the Login did not name (a runtime level opened since) is viewed in the slot its
@@ -385,11 +403,13 @@ pub(crate) mod tests {
     fn a_level_not_named_at_login_is_viewed_in_its_slot() {
         let mut resources = None;
         let mut game = client(&mut resources);
-        game.handle_packet(open(1, "test:instance/1")).unwrap();
-        game.handle_packet(run(1, &[column(2, 3)])).unwrap();
-        let world = game.client.remote.as_ref().unwrap().viewed.get(1).unwrap();
-        assert_eq!(world.level, "test:instance/1");
-        assert_eq!(viewed(&game, 1).unwrap().chunks.len(), 1);
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, open(1, "test:instance/1")).unwrap();
+            game.handle_packet(lp, run(1, &[column(2, 3)])).unwrap();
+            let world = game.client.remote.as_ref().unwrap().viewed.get(1).unwrap();
+            assert_eq!(world.level, "test:instance/1");
+            assert_eq!(viewed(game, 1).unwrap().chunks.len(), 1);
+        });
     }
 
     /// A slot closed and bound again to another level: a late chunk or entity of the old binding
@@ -400,37 +420,41 @@ pub(crate) mod tests {
     fn a_late_packet_of_a_slot_bound_again_is_dropped() {
         let mut resources = None;
         let mut game = client(&mut resources);
-        game.handle_packet(open(0, "minecraft:the_nether")).unwrap();
-        let old = bound_slot(0);
-        game.handle_packet(close(0)).unwrap();
-        game.handle_packet(open(0, "minecraft:the_end")).unwrap();
-        let pig = C::AddEntity(play::AddEntity {
-            id: 40,
-            uuid: 40,
-            kind: 0,
-            position: [0.5, 70.0, 0.5],
-            velocity: [0.0; 3],
-            pitch: 0,
-            yaw: 0,
-            head_yaw: 0,
-            data: 0,
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, open(0, "minecraft:the_nether"))
+                .unwrap();
+            let old = bound_slot(0);
+            game.handle_packet(lp, close(0)).unwrap();
+            game.handle_packet(lp, open(0, "minecraft:the_end"))
+                .unwrap();
+            let pig = C::AddEntity(play::AddEntity {
+                id: 40,
+                uuid: 40,
+                kind: 0,
+                position: [0.5, 70.0, 0.5],
+                velocity: [0.0; 3],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 0,
+            });
+            game.handle_packet(lp, run_at(old, &[column(9, 9), pig]))
+                .unwrap();
+            let end = game.client.remote.as_ref().unwrap().viewed.get(0).unwrap();
+            assert_eq!(end.level, "minecraft:the_end");
+            assert!(end.world.chunks.is_empty(), "the Nether's late column");
+            assert!(end.entities.get(40).is_none(), "the Nether's late entity");
+            game.handle_packet(lp, run(0, &[column(1, 1)])).unwrap();
+            assert!(viewed(game, 0).unwrap().chunks.contains_key(&(1, 1)));
+            let ahead = viewed_levels::Level::Bound { slot: 0, epoch: 99 };
+            assert_eq!(
+                game.route_viewed_levels(lp, data(&run_at(ahead, &[column(2, 2)]))),
+                Err(RouteError::UnknownEpoch {
+                    level: 0,
+                    epoch: 99
+                })
+            );
         });
-        game.handle_packet(run_at(old, &[column(9, 9), pig]))
-            .unwrap();
-        let end = game.client.remote.as_ref().unwrap().viewed.get(0).unwrap();
-        assert_eq!(end.level, "minecraft:the_end");
-        assert!(end.world.chunks.is_empty(), "the Nether's late column");
-        assert!(end.entities.get(40).is_none(), "the Nether's late entity");
-        game.handle_packet(run(0, &[column(1, 1)])).unwrap();
-        assert!(viewed(&game, 0).unwrap().chunks.contains_key(&(1, 1)));
-        let ahead = viewed_levels::Level::Bound { slot: 0, epoch: 99 };
-        assert_eq!(
-            game.route_viewed_levels(data(&run_at(ahead, &[column(2, 2)]))),
-            Err(RouteError::UnknownEpoch {
-                level: 0,
-                epoch: 99
-            })
-        );
     }
 
     /// An `open`'s column cap is the world's: a new column past it closes the connection.
@@ -440,13 +464,15 @@ pub(crate) mod tests {
         let mut resources = None;
         let mut game = client(&mut resources);
         let small = viewed_levels::open(bind(0), 2, &spawn("minecraft:the_end"));
-        game.handle_packet(payload(&small)).unwrap();
-        game.handle_packet(run(0, &[column(0, 0), column(1, 0)]))
-            .unwrap();
-        assert_eq!(
-            game.route_viewed_levels(data(&run(0, &[column(2, 0)]))),
-            Err(RouteError::TooManyColumns(2))
-        );
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, payload(&small)).unwrap();
+            game.handle_packet(lp, run(0, &[column(0, 0), column(1, 0)]))
+                .unwrap();
+            assert_eq!(
+                game.route_viewed_levels(lp, data(&run(0, &[column(2, 0)]))),
+                Err(RouteError::TooManyColumns(2))
+            );
+        });
     }
 
     /// A viewed level's chunks, time and weather leave the player's level as it was.
@@ -455,32 +481,39 @@ pub(crate) mod tests {
     fn the_players_world_stays_as_it_was() {
         let mut resources = None;
         let mut game = client(&mut resources);
-        game.handle_packet(column(0, 0)).unwrap();
-        let (game_time, day_time) = (game.world.game_time, game.world.day_time);
-        game.handle_packet(open(1, "minecraft:the_nether")).unwrap();
-        let time = C::SetTime(play::SetTime {
-            game_time: 24_000,
-            clocks: Vec::new(),
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, column(0, 0)).unwrap();
+            let (game_time, day_time) = (
+                game.level_data.game_time,
+                game.common.day_time(&lp.common.lv),
+            );
+            game.handle_packet(lp, open(1, "minecraft:the_nether"))
+                .unwrap();
+            let time = C::SetTime(play::SetTime {
+                game_time: 24_000,
+                clocks: Vec::new(),
+            });
+            let rain = C::GameEvent(play::GameEvent {
+                event: 1,
+                param: 0.0,
+            });
+            game.handle_packet(lp, run(1, &[column(1, 0), time, rain]))
+                .unwrap();
+            let nether = viewed(game, 1).unwrap();
+            let level = game.client.remote.as_ref().unwrap().viewed.get(1).unwrap();
+            assert_eq!(level.game_time, 24_000);
+            assert!(level.weather.raining);
+            assert!(nether.chunks.contains_key(&(1, 0)));
+            assert_eq!(lp.common.lv.world.chunks.len(), 1);
+            assert!(!lp.common.lv.world.chunks.contains_key(&(1, 0)));
+            assert_eq!(game.level_data.game_time, game_time);
+            assert_eq!(game.common.day_time(&lp.common.lv), day_time);
+            assert!(!game.level_data.weather.raining);
+            assert_eq!(
+                game.client.remote.as_ref().unwrap().level,
+                "minecraft:overworld"
+            );
         });
-        let rain = C::GameEvent(play::GameEvent {
-            event: 1,
-            param: 0.0,
-        });
-        game.handle_packet(run(1, &[column(1, 0), time, rain]))
-            .unwrap();
-        let nether = viewed(&game, 1).unwrap();
-        assert_eq!(nether.game_time, 24_000);
-        assert!(nether.weather.raining);
-        assert!(nether.chunks.contains_key(&(1, 0)));
-        assert_eq!(game.world.chunks.len(), 1);
-        assert!(!game.world.chunks.contains_key(&(1, 0)));
-        assert_eq!(game.world.game_time, game_time);
-        assert_eq!(game.world.day_time, day_time);
-        assert!(!game.world.weather.raining);
-        assert_eq!(
-            game.client.remote.as_ref().unwrap().level,
-            "minecraft:overworld"
-        );
     }
 
     /// `far` (revision 5): a column of the player's own level 300 chunks from the cache centre
@@ -494,35 +527,43 @@ pub(crate) mod tests {
         let far = |kept: &[(i32, i32)], released: &[(i32, i32)]| {
             payload(&viewed_levels::far(kept, released))
         };
-        game.handle_packet(column(300, 0)).unwrap();
-        assert!(!game.world.chunks.contains_key(&(300, 0)), "past the view");
-        game.handle_packet(far(&[(300, 0)], &[])).unwrap();
-        game.handle_packet(column(300, 0)).unwrap();
-        assert!(game.world.chunks.contains_key(&(300, 0)));
-        let centre = C::SetChunkCacheCenter(play::SetChunkCacheCenter { x: 20, z: 0 });
-        game.handle_packet(centre).unwrap();
-        assert!(
-            game.world.chunks.contains_key(&(300, 0)),
-            "the centre moved"
-        );
-        let block = C::BlockUpdate(play::BlockUpdate {
-            pos: [4803, 70, 5],
-            state: AIR.0 as i32,
-        });
-        game.handle_packet(block).unwrap();
-        assert_eq!(game.world.block(4803, 70, 5), AIR);
-        assert_eq!(game.world.block(4803, 71, 5), STONE);
-        game.handle_packet(far(&[], &[(300, 0)])).unwrap();
-        assert!(!game.world.chunks.contains_key(&(300, 0)), "released");
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, column(300, 0)).unwrap();
+            assert!(
+                !lp.common.lv.world.chunks.contains_key(&(300, 0)),
+                "past the view"
+            );
+            game.handle_packet(lp, far(&[(300, 0)], &[])).unwrap();
+            game.handle_packet(lp, column(300, 0)).unwrap();
+            assert!(lp.common.lv.world.chunks.contains_key(&(300, 0)));
+            let centre = C::SetChunkCacheCenter(play::SetChunkCacheCenter { x: 20, z: 0 });
+            game.handle_packet(lp, centre).unwrap();
+            assert!(
+                lp.common.lv.world.chunks.contains_key(&(300, 0)),
+                "the centre moved"
+            );
+            let block = C::BlockUpdate(play::BlockUpdate {
+                pos: [4803, 70, 5],
+                state: AIR.0 as i32,
+            });
+            game.handle_packet(lp, block).unwrap();
+            assert_eq!(lp.common.lv.world.block(4803, 70, 5), AIR);
+            assert_eq!(lp.common.lv.world.block(4803, 71, 5), STONE);
+            game.handle_packet(lp, far(&[], &[(300, 0)])).unwrap();
+            assert!(
+                !lp.common.lv.world.chunks.contains_key(&(300, 0)),
+                "released"
+            );
 
-        let many: Vec<_> = (0..viewed_levels::MAX_COLUMNS as i32)
-            .map(|x| (1000 + x, 0))
-            .collect();
-        assert_eq!(game.route_viewed_levels(data(&far(&many, &[]))), Ok(()));
-        assert_eq!(
-            game.route_viewed_levels(data(&far(&[(-1000, 0)], &[]))),
-            Err(RouteError::TooManyFar)
-        );
+            let many: Vec<_> = (0..viewed_levels::MAX_COLUMNS as i32)
+                .map(|x| (1000 + x, 0))
+                .collect();
+            assert_eq!(game.route_viewed_levels(lp, data(&far(&many, &[]))), Ok(()));
+            assert_eq!(
+                game.route_viewed_levels(lp, data(&far(&[(-1000, 0)], &[]))),
+                Err(RouteError::TooManyFar)
+            );
+        });
     }
 
     #[test]
@@ -543,6 +584,7 @@ pub(crate) mod tests {
         use sunrise_level::chunk::{ExtraLevel, ExtraLevels, LevelShape};
         use sunrise_sim::lan::{
             Out, PlayerSender,
+            entity::TrackPhase,
             hub::game_event::{RAIN_LEVEL, START_RAINING, STOP_RAINING, THUNDER_LEVEL},
             viewed_levels::areas::{ChunkArea, ChunkAreaMode},
         };
@@ -554,6 +596,7 @@ pub(crate) mod tests {
             "cut_layout::game::client_side::viewed_worlds::tests::a_dry_view_stays_dry_after_shared_weather_changes_and_promotion",
             || {
                 with_guests(|server| {
+                    server.with_turn(|server, lp| {
                     let mut host = server.server.lan.take().unwrap();
                     let hub = &mut host.hub;
                     hub.config.levels.extra = ExtraLevels::new(vec![
@@ -588,7 +631,8 @@ pub(crate) mod tests {
                         guest.dimension = VIEWED.into();
                         guest.sender = PlayerSender::new(plain_tx, Arc::default());
                     });
-                    hub.set_dimension(VIEWED);
+                    let viewed_row =
+                        hub.register_level(sunrise_core::level_key::LevelKey::parse(VIEWED).unwrap());
                     hub.set_viewed_areas(12, "test:portal", vec![area(VIEWED)])
                         .unwrap();
 
@@ -611,21 +655,21 @@ pub(crate) mod tests {
                             })
                             .collect::<Vec<_>>()
                     };
-                    let deliver_viewer_packets = |game: &mut ClientGame<'_>| {
+                    let deliver_viewer_packets = |game: &mut ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn| {
                         for packet in packets(&view_rx) {
                             if matches!(packet, C::Respawn(_) | C::GameEvent(_))
                                 || matches!(&packet, C::CustomPayload(p) if p.channel == viewed_levels::CHANNEL)
                             {
-                                game.handle_packet(packet).unwrap();
+                                game.handle_packet(lp, packet).unwrap();
                             }
                         }
                     };
-                    with_client_game(|game| {
-                        let _transport = logged_client(game);
+                    with_client_game(|game| { game.with_here(|game, lp2| {
+                        let _transport = logged_client(game, lp2);
                         game.client.remote.as_mut().unwrap().registries =
                             Arc::new(hub.sync_data().dynamic.clone());
                         game.enter_remote_dimension(
-                            &play::SpawnInfo {
+                            lp2, &play::SpawnInfo {
                                 dimension_type: hub
                                     .sync_data()
                                     .id("minecraft:dimension_type", OVERWORLD)
@@ -662,35 +706,48 @@ pub(crate) mod tests {
                             ((false, 0.0, 0.5), &[]),
                         ];
                         for ((shared_rain, rain, thunder), expected) in ticks {
-                            server.world.weather.raining = shared_rain;
-                            server.world.weather.set_levels(rain, thunder);
-                            let _ = hub.tick_level(&mut server.server_ctx(), None);
-                            deliver_viewer_packets(game);
+                            server.level_data.weather.raining = shared_rain;
+                            lp.common.lv.world.weather.set_levels(rain, thunder);
+                            let (mut ctx, players) = server.server_ctx_and_players(lp);
+                            ctx.level = viewed_row;
+                            let _ = hub.tick_level(&mut ctx, TrackPhase::Scheduled, None, players);
+                            deliver_viewer_packets(game, lp2);
                             let view = &viewed(game, 0).unwrap().weather;
                             assert_eq!((view.rain_level.1, view.thunder_level.1), (rain, thunder));
                             assert_eq!(plain_weather().as_slice(), expected);
                         }
 
-                        let ctx = server.server_ctx();
-                        let change =
-                            hub.begin_level_change(0, [0.5, 64.0, 0.5], 0.0, None, 0, &ctx);
-                        hub.finish_level_change(0, change, false, &ctx);
-                        deliver_viewer_packets(game);
+                        let (mut ctx, players) = server.server_ctx_and_players(lp);
+                        ctx.level = viewed_row;
+                        let change = hub.begin_level_change(
+                            0,
+                            [0.5, 64.0, 0.5],
+                            0.0,
+                            None,
+                            0,
+                            &ctx,
+                            players,
+                        );
+                        hub.finish_level_change(0, change, false, &ctx, players);
+                        deliver_viewer_packets(game, lp2);
                         assert_eq!(game.client.remote.as_ref().unwrap().level, VIEWED);
-                        assert_eq!(game.world.weather.rain_level, (0.0, 0.0));
+                        assert_eq!(lp2.common.lv.world.weather.rain_level, (0.0, 0.0));
                         // A plain Respawn would have dropped the viewed level's raw thunder.
-                        assert_eq!(game.world.weather.thunder_level, (0.5, 0.5));
+                        assert_eq!(lp2.common.lv.world.weather.thunder_level, (0.5, 0.5));
 
                         // Only the viewer is told it is wet; the ordinary send cache never saw it.
-                        hub.set_dimension(CLEARED);
+                        let cleared_row = hub
+                            .register_level(sunrise_core::level_key::LevelKey::parse(CLEARED).unwrap());
                         assert!(hub.guests.iter().all(|guest| guest.dimension != CLEARED));
                         hub.set_viewed_areas(12, "test:portal", vec![area(CLEARED)])
                             .unwrap();
-                        server.world.weather.raining = true;
-                        let level = server.level(server.dim.id()).unwrap();
-                        assert!(level.set_weather_levels(server, 0.75, 0.5));
-                        assert!(hub.viewed_pass(&mut server.server_ctx()));
-                        deliver_viewer_packets(game);
+                        server.level_data.weather.raining = true;
+                        let level = server.level(lp, lp.common.lv.dim().id()).unwrap();
+                        assert!(level.set_weather_levels(&mut sunrise_gameplay::game::server_side::ServerAt { g: server, lp }, 0.75, 0.5));
+                        let (mut ctx, players) = server.server_ctx_and_players(lp);
+                        ctx.level = cleared_row;
+                        assert!(hub.viewed_pass(&mut ctx, TrackPhase::Scheduled, players));
+                        deliver_viewer_packets(game, lp2);
                         let slot = game
                             .client
                             .remote
@@ -705,21 +762,30 @@ pub(crate) mod tests {
 
                         // Clear the destination with the shared flag still set, then travel
                         // without another viewed pass or an ordinary level sync.
-                        assert!(level.set_weather_levels(server, 0.0, 0.0));
-                        assert!(server.world.weather.raining);
-                        let ctx = server.server_ctx();
-                        let change =
-                            hub.begin_level_change(0, [0.5, 64.0, 0.5], 0.0, None, 0, &ctx);
-                        hub.finish_level_change(0, change, false, &ctx);
-                        deliver_viewer_packets(game);
+                        assert!(level.set_weather_levels(&mut sunrise_gameplay::game::server_side::ServerAt { g: server, lp }, 0.0, 0.0));
+                        assert!(server.level_data.weather.raining);
+                        let (mut ctx, players) = server.server_ctx_and_players(lp);
+                        ctx.level = cleared_row;
+                        let change = hub.begin_level_change(
+                            0,
+                            [0.5, 64.0, 0.5],
+                            0.0,
+                            None,
+                            0,
+                            &ctx,
+                            players,
+                        );
+                        hub.finish_level_change(0, change, false, &ctx, players);
+                        deliver_viewer_packets(game, lp2);
                         let remote = game.client.remote.as_ref().unwrap();
                         assert_eq!(remote.level, CLEARED);
                         assert_eq!(remote.viewed.slot_of(VIEWED), Some(slot));
-                        let dry = &game.world.weather;
-                        assert!(!dry.raining);
+                        assert!(!game.level_data.weather.raining);
+                        let dry = &lp2.common.lv.world.weather;
                         assert_eq!(dry.rain_level, (0.0, 0.0));
                         assert_eq!(dry.thunder_level, (0.0, 0.0));
-                    });
+                    });});
+                });
                 });
             },
         );
@@ -732,54 +798,66 @@ pub(crate) mod tests {
     fn a_wrapped_entity_lives_in_the_viewed_world_not_the_players() {
         let mut resources = None;
         let mut game = client(&mut resources);
-        game.handle_packet(open(1, "minecraft:the_nether")).unwrap();
-        let add = C::AddEntity(play::AddEntity {
-            id: 50,
-            uuid: 50,
-            kind: 0,
-            position: [8.5, 70.0, 8.5],
-            velocity: [0.0; 3],
-            pitch: 0,
-            yaw: 64,
-            head_yaw: 0,
-            data: 0,
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, open(1, "minecraft:the_nether"))
+                .unwrap();
+            let add = C::AddEntity(play::AddEntity {
+                id: 50,
+                uuid: 50,
+                kind: 0,
+                position: [8.5, 70.0, 8.5],
+                velocity: [0.0; 3],
+                pitch: 0,
+                yaw: 64,
+                head_yaw: 0,
+                data: 0,
+            });
+            let step = C::MoveEntityPos(play::MoveEntityPos(play::MoveEntity {
+                id: 50,
+                delta: Some(play::VecDelta::Linear([4096, 0, -2048])),
+                rotation: None,
+                on_ground: true,
+            }));
+            game.handle_packet(lp, run(1, &[add, step])).unwrap();
+            let nether = &game
+                .client
+                .remote
+                .as_ref()
+                .unwrap()
+                .viewed
+                .get(1)
+                .unwrap()
+                .entities;
+            let pig = nether.get(50).expect("in the viewed world");
+            assert_eq!((pig.uuid, pig.kind, pig.data), (50, 0, 0));
+            assert_eq!(pig.position, [9.5, 70.0, 8.0]);
+            assert_eq!(pig.rotation.0, 90.0);
+            assert!(pig.on_ground);
+            assert!(
+                game.client.tracked_entity(50).is_none(),
+                "not in the player's world"
+            );
+            assert!(
+                lp.common.lv.bodies.mobs.iter().map(|(k, _)| k).all(|k| game
+                    .client
+                    .replicas
+                    .wire_of_key(k)
+                    .map(|id| id.get())
+                    != Some(50))
+            );
+            let gone = C::RemoveEntities(play::RemoveEntities { ids: vec![50] });
+            game.handle_packet(lp, run(1, &[gone])).unwrap();
+            let nether = &game
+                .client
+                .remote
+                .as_ref()
+                .unwrap()
+                .viewed
+                .get(1)
+                .unwrap()
+                .entities;
+            assert!(nether.get(50).is_none());
         });
-        let step = C::MoveEntityPos(play::MoveEntityPos(play::MoveEntity {
-            id: 50,
-            delta: Some(play::VecDelta::Linear([4096, 0, -2048])),
-            rotation: None,
-            on_ground: true,
-        }));
-        game.handle_packet(run(1, &[add, step])).unwrap();
-        let nether = &game
-            .client
-            .remote
-            .as_ref()
-            .unwrap()
-            .viewed
-            .get(1)
-            .unwrap()
-            .entities;
-        let pig = nether.get(50).expect("in the viewed world");
-        assert_eq!((pig.uuid, pig.kind, pig.data), (50, 0, 0));
-        assert_eq!(pig.position, [9.5, 70.0, 8.0]);
-        assert_eq!(pig.rotation.0, 90.0);
-        assert!(pig.on_ground);
-        let r = game.client.remote.as_ref().unwrap();
-        assert!(r.tracked_entity(50).is_none(), "not in the player's world");
-        assert!(game.entities.mobs.iter().all(|m| m.core.id != 50));
-        let gone = C::RemoveEntities(play::RemoveEntities { ids: vec![50] });
-        game.handle_packet(run(1, &[gone])).unwrap();
-        let nether = &game
-            .client
-            .remote
-            .as_ref()
-            .unwrap()
-            .viewed
-            .get(1)
-            .unwrap()
-            .entities;
-        assert!(nether.get(50).is_none());
     }
 
     /// A death's Respawn drops the viewed worlds: the server opens again what it still views.
@@ -788,14 +866,20 @@ pub(crate) mod tests {
     fn a_death_respawn_drops_the_viewed_worlds() {
         let mut resources = None;
         let mut game = client(&mut resources);
-        game.handle_packet(open(1, "minecraft:the_nether")).unwrap();
-        game.handle_packet(run(1, &[column(0, 0)])).unwrap();
-        game.handle_packet(C::Respawn(play::Respawn {
-            spawn: spawn("minecraft:overworld"),
-            keep: 0,
-        }))
-        .unwrap();
-        assert_eq!(game.client.remote.as_ref().unwrap().viewed.len(), 0);
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, open(1, "minecraft:the_nether"))
+                .unwrap();
+            game.handle_packet(lp, run(1, &[column(0, 0)])).unwrap();
+            game.handle_packet(
+                lp,
+                C::Respawn(play::Respawn {
+                    spawn: spawn("minecraft:overworld"),
+                    keep: 0,
+                }),
+            )
+            .unwrap();
+            assert_eq!(game.client.remote.as_ref().unwrap().viewed.len(), 0);
+        });
     }
 
     /// A sound of `name` at fixed-point `pos` (eighths of a block), in the blocks' source.
@@ -872,123 +956,123 @@ pub(crate) mod tests {
         mod_platform::testing::with_mods(mods, || {
             let mut resources = None;
             let mut game = client(&mut resources);
-            game.handle_packet(open(1, "minecraft:the_nether")).unwrap();
-            game.client.audio.0.capture = Some(Vec::new());
-            let anvil = sound("minecraft:block.anvil.land", [452, 512, 66], 2.0, -2.0, 42);
-            game.handle_packet(run(1, std::slice::from_ref(&anvil)))
-                .unwrap();
-            let played = game.client.audio.0.capture.replace(Vec::new()).unwrap();
-            assert_eq!(played.len(), 1);
-            assert_eq!(played[0].event, "minecraft:block.anvil.land");
-            assert_eq!(played[0].position, [1.5, 70.0, -2.5]);
-            assert_eq!((played[0].volume, played[0].pitch), (0.25, -2.0));
-            assert_eq!(played[0].source, SoundSource::Blocks.index());
-            let C::Sound(p) = &anvil else { unreachable!() };
-            assert_eq!(
-                game.ask_viewed_level_sound(1, ViewedSound::at_position(p)),
-                Some(ViewedPlay {
-                    name: "minecraft:block.anvil.land".into(),
-                    source: SoundSource::Blocks,
-                    at: [1.5, 70.0, -2.5],
-                    volume: 0.25,
-                    pitch: -2.0,
-                    seed: 42,
-                }),
-                "the server's seed"
-            );
-            let bell = sound("minecraft:block.bell.use", [0, 512, 0], 1.0, 1.0, 5);
-            let harp = sound("minecraft:block.note_block.harp", [8, 512, 8], 1.0, 1.0, 6);
-            game.handle_packet(run(1, &[bell, harp])).unwrap();
-            let played = game.client.audio.0.capture.replace(Vec::new()).unwrap();
-            assert_eq!(played.len(), 0, "the bell left None, the harp not finite");
-            // Bound to entity 40 of the viewed level: asked at the entity there, played where
-            // the listener put it; bound to an entity the world does not hold, not asked.
-            let pig = C::AddEntity(play::AddEntity {
-                id: 40,
-                uuid: 40,
-                kind: 7,
-                position: [12.5, 70.0, -3.25],
-                velocity: [0.0; 3],
-                pitch: 0,
-                yaw: 0,
-                head_yaw: 0,
-                data: 0,
-            });
-            let bound = |id| {
-                C::SoundEntity(play::SoundEntity {
-                    sound: (-1, Some(("minecraft:block.anvil.land".into(), None))),
-                    source: SoundSource::Blocks.index() as i32,
-                    id,
-                    volume: -2.0,
-                    pitch: -2.0,
-                    seed: 9,
-                })
-            };
-            game.handle_packet(run(1, &[pig, bound(40), bound(41)]))
-                .unwrap();
-            let played = game.client.audio.0.capture.replace(Vec::new()).unwrap();
-            assert_eq!(played.len(), 1);
-            assert_eq!(played[0].position, [1.5, 70.0, -2.5]);
-            assert_eq!((played[0].volume, played[0].pitch), (-0.25, -2.0));
-            // The player's own level: played where it is, without asking.
-            game.handle_packet(sound(
-                "minecraft:block.anvil.land",
-                [8, 512, 8],
-                1.0,
-                1.0,
-                7,
-            ))
-            .unwrap();
-            let played = game.client.audio.0.capture.take().unwrap();
-            assert_eq!(played.len(), 1);
-            assert_eq!(played[0].position, [1.0, 64.0, 1.0]);
-            let nether = Some("minecraft:the_nether");
-            let blocks = SoundSource::Blocks;
-            let anvil = |volume| {
-                (
-                    nether,
-                    "minecraft:block.anvil.land".to_owned(),
-                    blocks,
-                    [56.5, 64.0, 8.25],
-                    volume,
-                    -2.0,
-                    42,
+            game.with_here(|game, lp| {
+                game.handle_packet(lp, open(1, "minecraft:the_nether"))
+                    .unwrap();
+                game.client.audio.0.capture = Some(Vec::new());
+                let anvil = sound("minecraft:block.anvil.land", [452, 512, 66], 2.0, -2.0, 42);
+                game.handle_packet(lp, run(1, std::slice::from_ref(&anvil)))
+                    .unwrap();
+                let played = game.client.audio.0.capture.replace(Vec::new()).unwrap();
+                assert_eq!(played.len(), 1);
+                assert_eq!(played[0].event, "minecraft:block.anvil.land");
+                assert_eq!(played[0].position, [1.5, 70.0, -2.5]);
+                assert_eq!((played[0].volume, played[0].pitch), (0.25, -2.0));
+                assert_eq!(played[0].source, SoundSource::Blocks.index());
+                let C::Sound(p) = &anvil else { unreachable!() };
+                assert_eq!(
+                    game.ask_viewed_level_sound(lp, 1, ViewedSound::at_position(p)),
+                    Some(ViewedPlay {
+                        name: "minecraft:block.anvil.land".into(),
+                        source: SoundSource::Blocks,
+                        at: [1.5, 70.0, -2.5],
+                        volume: 0.25,
+                        pitch: -2.0,
+                        seed: 42,
+                    }),
+                    "the server's seed"
+                );
+                let bell = sound("minecraft:block.bell.use", [0, 512, 0], 1.0, 1.0, 5);
+                let harp = sound("minecraft:block.note_block.harp", [8, 512, 8], 1.0, 1.0, 6);
+                game.handle_packet(lp, run(1, &[bell, harp])).unwrap();
+                let played = game.client.audio.0.capture.replace(Vec::new()).unwrap();
+                assert_eq!(played.len(), 0, "the bell left None, the harp not finite");
+                // Bound to entity 40 of the viewed level: asked at the entity there, played where
+                // the listener put it; bound to an entity the world does not hold, not asked.
+                let pig = C::AddEntity(play::AddEntity {
+                    id: 40,
+                    uuid: 40,
+                    kind: 7,
+                    position: [12.5, 70.0, -3.25],
+                    velocity: [0.0; 3],
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: 0,
+                });
+                let bound = |id| {
+                    C::SoundEntity(play::SoundEntity {
+                        sound: (-1, Some(("minecraft:block.anvil.land".into(), None))),
+                        source: SoundSource::Blocks.index() as i32,
+                        id,
+                        volume: -2.0,
+                        pitch: -2.0,
+                        seed: 9,
+                    })
+                };
+                game.handle_packet(lp, run(1, &[pig, bound(40), bound(41)]))
+                    .unwrap();
+                let played = game.client.audio.0.capture.replace(Vec::new()).unwrap();
+                assert_eq!(played.len(), 1);
+                assert_eq!(played[0].position, [1.5, 70.0, -2.5]);
+                assert_eq!((played[0].volume, played[0].pitch), (-0.25, -2.0));
+                // The player's own level: played where it is, without asking.
+                game.handle_packet(
+                    lp,
+                    sound("minecraft:block.anvil.land", [8, 512, 8], 1.0, 1.0, 7),
                 )
-            };
-            assert_eq!(
-                *asked.lock().unwrap(),
-                [
-                    anvil(2.0),
-                    anvil(2.0),
+                .unwrap();
+                let played = game.client.audio.0.capture.take().unwrap();
+                assert_eq!(played.len(), 1);
+                assert_eq!(played[0].position, [1.0, 64.0, 1.0]);
+                let nether = Some("minecraft:the_nether");
+                let blocks = SoundSource::Blocks;
+                let anvil = |volume| {
                     (
                         nether,
-                        "minecraft:block.bell.use".into(),
+                        "minecraft:block.anvil.land".to_owned(),
                         blocks,
-                        [0.0, 64.0, 0.0],
-                        1.0,
-                        1.0,
-                        5
-                    ),
-                    (
-                        nether,
-                        "minecraft:block.note_block.harp".into(),
-                        blocks,
-                        [1.0, 64.0, 1.0],
-                        1.0,
-                        1.0,
-                        6
-                    ),
-                    (
-                        nether,
-                        "minecraft:block.anvil.land".into(),
-                        blocks,
-                        [12.5, 70.0, -3.25],
+                        [56.5, 64.0, 8.25],
+                        volume,
                         -2.0,
-                        -2.0,
-                        9
-                    ),
-                ]
-            );
+                        42,
+                    )
+                };
+                assert_eq!(
+                    *asked.lock().unwrap(),
+                    [
+                        anvil(2.0),
+                        anvil(2.0),
+                        (
+                            nether,
+                            "minecraft:block.bell.use".into(),
+                            blocks,
+                            [0.0, 64.0, 0.0],
+                            1.0,
+                            1.0,
+                            5
+                        ),
+                        (
+                            nether,
+                            "minecraft:block.note_block.harp".into(),
+                            blocks,
+                            [1.0, 64.0, 1.0],
+                            1.0,
+                            1.0,
+                            6
+                        ),
+                        (
+                            nether,
+                            "minecraft:block.anvil.land".into(),
+                            blocks,
+                            [12.5, 70.0, -3.25],
+                            -2.0,
+                            -2.0,
+                            9
+                        ),
+                    ]
+                );
+            });
         });
     }
 
@@ -1000,37 +1084,41 @@ pub(crate) mod tests {
     fn with_no_listener_a_viewed_sound_is_dropped_after_one_check() {
         let mut resources = None;
         let mut game = client(&mut resources);
-        game.handle_packet(open(1, "minecraft:the_nether")).unwrap();
-        game.client.audio.0.capture = Some(Vec::new());
-        let anvil = sound("minecraft:block.anvil.land", [452, 512, 66], 2.0, 0.5, 42);
-        let bound = C::SoundEntity(play::SoundEntity {
-            sound: (-1, Some(("minecraft:block.bell.use".into(), None))),
-            source: SoundSource::Blocks.index() as i32,
-            id: 40,
-            volume: 1.0,
-            pitch: 1.0,
-            seed: 9,
+        game.with_here(|game, lp| {
+            game.handle_packet(lp, open(1, "minecraft:the_nether"))
+                .unwrap();
+            game.client.audio.0.capture = Some(Vec::new());
+            let anvil = sound("minecraft:block.anvil.land", [452, 512, 66], 2.0, 0.5, 42);
+            let bound = C::SoundEntity(play::SoundEntity {
+                sound: (-1, Some(("minecraft:block.bell.use".into(), None))),
+                source: SoundSource::Blocks.index() as i32,
+                id: 40,
+                volume: 1.0,
+                pitch: 1.0,
+                seed: 9,
+            });
+            let payload = run(1, &[anvil, bound]);
+            let checks = || {
+                sunrise_client_gameplay::game::client_side::viewed_worlds::sounds::LISTENED_CHECKS
+                    .with(std::cell::Cell::get)
+            };
+            let before = checks();
+            let (routed, allocations) = sunrise_threads::allocation_count::measure(|| {
+                game.route_viewed_levels(lp, data(&payload))
+            });
+            assert_eq!(routed, Ok(()));
+            assert_eq!(allocations, 0);
+            assert_eq!(checks() - before, 1);
+            assert_eq!(
+                game.client
+                    .audio
+                    .0
+                    .capture
+                    .take()
+                    .map(|played| played.len()),
+                Some(0)
+            );
         });
-        let payload = run(1, &[anvil, bound]);
-        let checks = || {
-            sunrise_client_gameplay::game::client_side::viewed_worlds::sounds::LISTENED_CHECKS
-                .with(std::cell::Cell::get)
-        };
-        let before = checks();
-        let (routed, allocations) =
-            sunrise_threads::allocation_count::measure(|| game.route_viewed_levels(data(&payload)));
-        assert_eq!(routed, Ok(()));
-        assert_eq!(allocations, 0);
-        assert_eq!(checks() - before, 1);
-        assert_eq!(
-            game.client
-                .audio
-                .0
-                .capture
-                .take()
-                .map(|played| played.len()),
-            Some(0)
-        );
     }
 }
 mod switch;

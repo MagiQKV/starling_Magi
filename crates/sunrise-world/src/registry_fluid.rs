@@ -25,9 +25,10 @@ impl<'r> FluidRegistry<'r> {
     /// membership; name suffixes do not distinguish ice from packed/blue ice.
     pub fn new(
         registry: &'r BlockRegistry,
-        blocks_flow: &BTreeSet<String>,
-        ice: &BTreeSet<String>,
+        blocks_flow: &BTreeSet<String>, // LOOKUP
+        ice: &BTreeSet<String>,         // LOOKUP
     ) -> io::Result<Self> {
+        // ORDER-FREE: sorted keys, fixed error
         for names in [blocks_flow, ice] {
             if names.iter().any(|n| registry.default_state(n).is_none()) {
                 return Err(invalid("unknown fluid block member"));

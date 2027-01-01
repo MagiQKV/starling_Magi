@@ -2,8 +2,9 @@ use super::*;
 
 impl crate::game::ServerGame<'_> {
     /// `Player.attack`: the attack damage attribute with held and effect modifiers.
-    pub fn attack_damage(&mut self) -> f32 {
-        self.common
+    pub fn attack_damage(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> f32 {
+        lp.common
+            .pl
             .player
             .as_mut()
             .and_then(|p| p.attribute("minecraft:attack_damage").ok())
@@ -14,7 +15,11 @@ impl crate::game::ServerGame<'_> {
     /// random), and
     /// `ItemStack.hurtAndBreak` takes `points` of its durability (Unbreaking
     /// may save it). Callers skip creative.
-    pub(in crate::game::server_side) fn wear_glider(&mut self, points: u32) {
-        self.side_wear_glider(points);
+    pub(in crate::game::server_side) fn wear_glider(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        points: u32,
+    ) {
+        self.side_wear_glider(lp, points);
     }
 }

@@ -14,10 +14,11 @@ impl crate::game::ClientGame<'_> {
     /// a rendered panel is hovered, only while a mod listens. Client-side.
     pub(in crate::game) fn native_gather_effect_screen_tooltips(
         &self,
+        lp: &crate::game::ClientTurn,
         screen: &ScreenView<'_>,
         effect: &ActiveEffect,
         tooltip: &mut Vec<(Text, u32)>,
     ) {
-        self.fire_gather_effect_screen_tooltips(screen, effect, tooltip);
+        self.fire_gather_effect_screen_tooltips(lp, screen, effect, tooltip);
     }
 }

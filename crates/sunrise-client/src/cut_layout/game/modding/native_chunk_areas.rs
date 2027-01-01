@@ -48,6 +48,7 @@ mod tests {
     /// last call (at most 2 minutes); that, and how many hub ticks it took.
     fn tick_until(
         game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
         rx: &Receiver<Out>,
         done: impl Fn(&Sent) -> bool,
     ) -> (Sent, u64) {
@@ -55,7 +56,7 @@ mod tests {
         let mut all = Sent::default();
         let deadline = Instant::now() + Duration::from_secs(120);
         while !done(&all) && Instant::now() < deadline {
-            game.tick_server(false).unwrap();
+            game.tick_server(lp, false).unwrap();
             let s = sent(rx);
             all.opened |= s.opened;
             all.closed |= s.closed;
@@ -81,187 +82,224 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let mut resources = None;
         let mut game = open_game(&mut resources, &root, &home);
-        let rx = host_a_viewer(&mut game);
-        // The handles carry the open's epoch.
-        game.native_lifecycle
-            .begin_open(Some(mod_api::Authority::IntegratedServer));
-        let player = game.player(2).expect("the viewer is online");
-        // Levels not loaded yet: an area loads them.
-        let epoch = player.entity().epoch();
-        let nether = LevelRef::new(epoch, Dim::Nether.key());
-        let end = LevelRef::new(epoch, Dim::End.key());
-        let portal = area(nether, (40, 40), 1, Loaded);
-        let other = area(end, (0, 0), 0, Loaded);
-        let portal_held = vec![engine::ChunkArea {
-            level: "minecraft:the_nether".into(),
-            center: (40, 40),
-            radius: 1,
-            mode: engine::ChunkAreaMode::Loaded,
-        }];
-        let other_held = vec![engine::ChunkArea {
-            level: "minecraft:the_end".into(),
-            center: (0, 0),
-            radius: 0,
-            mode: engine::ChunkAreaMode::Loaded,
-        }];
+        game.with_turn(|game, lp| {
+            let rx = host_a_viewer(game, lp);
+            // The handles carry the open's epoch.
+            game.native_lifecycle
+                .begin_open(Some(mod_api::Authority::IntegratedServer));
+            let player = game.player(lp, 2).expect("the viewer is online");
+            // Levels not loaded yet: an area loads them.
+            let epoch = player.epoch();
+            let nether = LevelRef::new(epoch, Dim::Nether.key());
+            let end = LevelRef::new(epoch, Dim::End.key());
+            let portal = area(nether, (40, 40), 1, Loaded);
+            let other = area(end, (0, 0), 0, Loaded);
+            let portal_held = vec![engine::ChunkArea {
+                level: "minecraft:the_nether".into(),
+                center: (40, 40),
+                radius: 1,
+                mode: engine::ChunkAreaMode::Loaded,
+            }];
+            let other_held = vec![engine::ChunkArea {
+                level: "minecraft:the_end".into(),
+                center: (0, 0),
+                radius: 0,
+                mode: engine::ChunkAreaMode::Loaded,
+            }];
 
-        // Outside a mod's call, no mod owns the areas.
-        assert_eq!(
-            player.set_chunk_areas(&mut game, &[portal]),
-            Err(R::Unavailable)
-        );
-        {
-            let _call = in_mod("other");
-            assert_eq!(player.set_chunk_areas(&mut game, &[other]), Ok(()));
-        }
-        {
-            let _call = in_mod("portal");
-            assert_eq!(player.set_chunk_areas(&mut game, &[portal]), Ok(()));
+            // Outside a mod's call, no mod owns the areas.
             assert_eq!(
-                player.set_chunk_areas(&mut game, &[portal; 33]),
-                Err(R::TooManyAreas { asked: 33, max: 32 })
+                player.set_chunk_areas(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    &[portal]
+                ),
+                Err(R::Unavailable)
             );
-            assert_eq!(held(&game, "portal"), portal_held);
-
-            assert_eq!(held(&game, "portal"), portal_held);
-
-            let stranger = mod_api::__private::game::player_ref(player.entity(), 3);
-            let elsewhere = LevelRef::new(
-                nether.epoch(),
-                mod_api::__private::dimension_key("test:elsewhere"),
-            );
-            let stale = LevelRef::new(
-                mod_api::WorldEpoch::new(nether.epoch().get() + 1),
-                nether.dimension(),
-            );
-            let many = vec![portal; 32];
-            let cases: [(&str, _, &[ChunkArea], _); 10] = [
-                ("a player not online", stranger, &[portal], R::NotOnline),
-                (
-                    "a stale level",
-                    player,
-                    &[area(stale, (40, 40), 1, Loaded)],
-                    R::Unavailable,
-                ),
-                (
-                    "radius 33",
-                    player,
-                    &[area(nether, (0, 0), 33, Loaded)],
-                    R::RadiusTooLarge {
-                        radius: 33,
-                        max: 32,
-                    },
-                ),
-                (
-                    "a centre past the border's chunk",
-                    player,
-                    &[area(nether, (1_875_001, 0), 0, Loaded)],
-                    R::CenterOutOfRange {
-                        center: ChunkPos::new(1_875_001, 0),
-                        max: 1_875_000,
-                    },
-                ),
-                (
-                    "33 areas, the other mod's included",
-                    player,
-                    &many,
-                    R::TooManyAreas { asked: 33, max: 32 },
-                ),
-                (
-                    "a third level for a client that views 2",
-                    player,
-                    &[portal, area(elsewhere, (0, 0), 0, Loaded)],
-                    R::TooManyLevels { asked: 3, cap: 2 },
-                ),
-                (
-                    "a Loaded radius 22: 47 × 47 with its ring",
-                    player,
-                    &[area(nether, (0, 0), 22, Loaded)],
-                    R::TooManyChunks {
-                        cap: ChunkCap::LoadedPerPlayer,
-                        level: nether,
-                        asked: 47 * 47,
-                        limit: 2048,
-                    },
-                ),
-                (
-                    "a Ticking radius 11: 23 × 23",
-                    player,
-                    &[area(nether, (0, 0), 11, Ticking)],
-                    R::TooManyChunks {
-                        cap: ChunkCap::TickingPerPlayer,
-                        level: nether,
-                        asked: 23 * 23,
-                        limit: 441,
-                    },
-                ),
-                (
-                    "49 Loaded chunks beside the other mod's 9, in an End capped at 30",
-                    player,
-                    &[area(end, (9, 9), 2, Loaded)],
-                    R::TooManyChunks {
-                        cap: ChunkCap::LoadedPerLevel,
-                        level: end,
-                        asked: 58,
-                        limit: 30,
-                    },
-                ),
-                (
-                    "25 Ticking chunks in a Nether capped at 20",
-                    player,
-                    &[area(nether, (0, 0), 2, Ticking)],
-                    R::TooManyChunks {
-                        cap: ChunkCap::TickingPerLevel,
-                        level: nether,
-                        asked: 25,
-                        limit: 20,
-                    },
-                ),
-            ];
-            let caps = game.server.lan.as_ref().unwrap().hub.viewed.caps;
-            for (why, who, areas, refused) in cases {
-                let hub = &mut game.server.lan.as_mut().unwrap().hub;
-                hub.viewed.caps = caps;
-                if why.contains("capped at 30") {
-                    hub.viewed.caps.loaded_per_level = 30;
-                }
-                if why.contains("capped at 20") {
-                    hub.viewed.caps.ticking_per_level = 20;
-                }
-                assert_eq!(who.set_chunk_areas(&mut game, areas), Err(refused), "{why}");
-                assert_eq!(held(&game, "portal"), portal_held, "{why} keeps the areas");
+            {
+                let _call = in_mod("other");
                 assert_eq!(
-                    held(&game, "other"),
-                    other_held,
-                    "{why} keeps the other mod's"
+                    player.set_chunk_areas(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        &[other]
+                    ),
+                    Ok(())
                 );
             }
-            game.server.lan.as_mut().unwrap().hub.viewed.caps = caps;
-        }
+            {
+                let _call = in_mod("portal");
+                assert_eq!(
+                    player.set_chunk_areas(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        &[portal]
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    player.set_chunk_areas(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        &[portal; 33]
+                    ),
+                    Err(R::TooManyAreas { asked: 33, max: 32 })
+                );
+                assert_eq!(held(game, "portal"), portal_held);
 
-        let (seen, _) = tick_until(&mut game, &rx, |s| s.chunks.len() >= 9);
-        assert!(seen.opened, "the Nether was opened on the client");
-        let square: Vec<(i32, i32)> = (39..=41)
-            .flat_map(|x| (39..=41).map(move |z| (x, z)))
-            .collect();
-        assert_eq!(seen.chunks, square, "the area's chunks, wrapped");
+                assert_eq!(held(game, "portal"), portal_held);
 
-        {
-            let _call = in_mod("portal");
-            assert_eq!(player.set_chunk_areas(&mut game, &[]), Ok(()));
-        }
-        assert!(held(&game, "portal").is_empty());
-        assert_eq!(
-            held(&game, "other"),
-            other_held,
-            "the other mod's area stays"
-        );
-        // The first pass after the withdrawal starts the linger.
-        game.tick_server(false).unwrap();
-        assert!(sent(&rx).forgotten.is_empty());
-        let (gone, ticks) = tick_until(&mut game, &rx, |s| !s.forgotten.is_empty());
-        assert_eq!(ticks, 52, "forgotten 52 ticks after the linger started");
-        assert_eq!(gone.forgotten, square);
-        assert!(gone.closed, "closed once nothing of it is left");
+                let stranger = mod_api::__private::game::player_ref(
+                    player.epoch(),
+                    mod_api::PlayerRecord::new(3).unwrap(),
+                    3,
+                );
+                let elsewhere = LevelRef::new(
+                    nether.epoch(),
+                    mod_api::__private::dimension_key("test:elsewhere"),
+                );
+                let stale = LevelRef::new(
+                    mod_api::WorldEpoch::new(nether.epoch().get() + 1),
+                    nether.dimension(),
+                );
+                let many = vec![portal; 32];
+                let cases: [(&str, _, &[ChunkArea], _); 10] = [
+                    ("a player not online", stranger, &[portal], R::NotOnline),
+                    (
+                        "a stale level",
+                        player,
+                        &[area(stale, (40, 40), 1, Loaded)],
+                        R::Unavailable,
+                    ),
+                    (
+                        "radius 33",
+                        player,
+                        &[area(nether, (0, 0), 33, Loaded)],
+                        R::RadiusTooLarge {
+                            radius: 33,
+                            max: 32,
+                        },
+                    ),
+                    (
+                        "a centre past the border's chunk",
+                        player,
+                        &[area(nether, (1_875_001, 0), 0, Loaded)],
+                        R::CenterOutOfRange {
+                            center: ChunkPos::new(1_875_001, 0),
+                            max: 1_875_000,
+                        },
+                    ),
+                    (
+                        "33 areas, the other mod's included",
+                        player,
+                        &many,
+                        R::TooManyAreas { asked: 33, max: 32 },
+                    ),
+                    (
+                        "a third level for a client that views 2",
+                        player,
+                        &[portal, area(elsewhere, (0, 0), 0, Loaded)],
+                        R::TooManyLevels { asked: 3, cap: 2 },
+                    ),
+                    (
+                        "a Loaded radius 22: 47 × 47 with its ring",
+                        player,
+                        &[area(nether, (0, 0), 22, Loaded)],
+                        R::TooManyChunks {
+                            cap: ChunkCap::LoadedPerPlayer,
+                            level: nether,
+                            asked: 47 * 47,
+                            limit: 2048,
+                        },
+                    ),
+                    (
+                        "a Ticking radius 11: 23 × 23",
+                        player,
+                        &[area(nether, (0, 0), 11, Ticking)],
+                        R::TooManyChunks {
+                            cap: ChunkCap::TickingPerPlayer,
+                            level: nether,
+                            asked: 23 * 23,
+                            limit: 441,
+                        },
+                    ),
+                    (
+                        "49 Loaded chunks beside the other mod's 9, in an End capped at 30",
+                        player,
+                        &[area(end, (9, 9), 2, Loaded)],
+                        R::TooManyChunks {
+                            cap: ChunkCap::LoadedPerLevel,
+                            level: end,
+                            asked: 58,
+                            limit: 30,
+                        },
+                    ),
+                    (
+                        "25 Ticking chunks in a Nether capped at 20",
+                        player,
+                        &[area(nether, (0, 0), 2, Ticking)],
+                        R::TooManyChunks {
+                            cap: ChunkCap::TickingPerLevel,
+                            level: nether,
+                            asked: 25,
+                            limit: 20,
+                        },
+                    ),
+                ];
+                let caps = game.server.lan.as_ref().unwrap().hub.viewed.caps;
+                for (why, who, areas, refused) in cases {
+                    let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                    hub.viewed.caps = caps;
+                    if why.contains("capped at 30") {
+                        hub.viewed.caps.loaded_per_level = 30;
+                    }
+                    if why.contains("capped at 20") {
+                        hub.viewed.caps.ticking_per_level = 20;
+                    }
+                    assert_eq!(
+                        who.set_chunk_areas(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            areas
+                        ),
+                        Err(refused),
+                        "{why}"
+                    );
+                    assert_eq!(held(game, "portal"), portal_held, "{why} keeps the areas");
+                    assert_eq!(
+                        held(game, "other"),
+                        other_held,
+                        "{why} keeps the other mod's"
+                    );
+                }
+                game.server.lan.as_mut().unwrap().hub.viewed.caps = caps;
+            }
+
+            let (seen, _) = tick_until(game, lp, &rx, |s| s.chunks.len() >= 9);
+            assert!(seen.opened, "the Nether was opened on the client");
+            let square: Vec<(i32, i32)> = (39..=41)
+                .flat_map(|x| (39..=41).map(move |z| (x, z)))
+                .collect();
+            assert_eq!(seen.chunks, square, "the area's chunks, wrapped");
+
+            {
+                let _call = in_mod("portal");
+                assert_eq!(
+                    player.set_chunk_areas(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        &[]
+                    ),
+                    Ok(())
+                );
+            }
+            assert!(held(game, "portal").is_empty());
+            assert_eq!(
+                held(game, "other"),
+                other_held,
+                "the other mod's area stays"
+            );
+            // The first pass after the withdrawal starts the linger.
+            game.tick_server(lp, false).unwrap();
+            assert!(sent(&rx).forgotten.is_empty());
+            let (gone, ticks) = tick_until(game, lp, &rx, |s| !s.forgotten.is_empty());
+            assert_eq!(ticks, 52, "forgotten 52 ticks after the linger started");
+            assert_eq!(gone.forgotten, square);
+            assert!(gone.closed, "closed once nothing of it is left");
+        });
     }
 }

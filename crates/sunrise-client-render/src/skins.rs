@@ -563,7 +563,8 @@ pub fn process_cape(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 pub fn offline_cape() -> Option<&'static [u8]> {
     static CAPE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
     CAPE.get_or_init(|| {
-        let path = std::env::var_os("SUNRISE_OFFLINE_CAPE").filter(|p| !p.is_empty())?;
+        let path =
+            crate::options_ui::extras_env_os("SUNRISE_OFFLINE_CAPE").filter(|p| !p.is_empty())?;
         let image = std::fs::read(&path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| crate::hud::decode_bytes(&bytes).map_err(|e| e.to_string()))
@@ -582,8 +583,9 @@ pub fn offline_cape() -> Option<&'static [u8]> {
 pub fn offline_skin() -> Option<&'static (Vec<u8>, bool)> {
     static SKIN: std::sync::OnceLock<Option<(Vec<u8>, bool)>> = std::sync::OnceLock::new();
     SKIN.get_or_init(|| {
-        let path = std::env::var_os("SUNRISE_OFFLINE_SKIN").filter(|p| !p.is_empty())?;
-        let model = std::env::var("SUNRISE_OFFLINE_SKIN_MODEL").unwrap_or_default();
+        let path =
+            crate::options_ui::extras_env_os("SUNRISE_OFFLINE_SKIN").filter(|p| !p.is_empty())?;
+        let model = crate::options_ui::extras_env("SUNRISE_OFFLINE_SKIN_MODEL").unwrap_or_default();
         read_offline_skin(std::path::Path::new(&path), &model)
             .inspect_err(|e| eprintln!("Sunrise: no offline skin ({}): {e}", path.display()))
             .ok()

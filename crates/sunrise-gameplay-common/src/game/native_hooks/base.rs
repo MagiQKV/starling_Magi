@@ -417,7 +417,7 @@ impl GameLevel<'_> {
     /// said yes: grow it here, `state` its state at `pos`. The meal is used up
     /// either way. Change the block with the level's
     /// `native_set_block_property`, and schedule with `native_schedule_block_tick`
-    /// (`ticks` is the hook's). Authoritative servers only.
+    /// (`ticks` is the hook's). Authoritative servers only. True when a part ran.
     #[inline(always)]
     pub(in crate::game) fn native_perform_bonemeal(
         &mut self,
@@ -425,8 +425,17 @@ impl GameLevel<'_> {
         dimension: LevelDimension,
         pos: BlockPos,
         state: BlockStateId,
-    ) {
-        self.fire_perform_bonemeal(ticks, dimension, pos, state);
+    ) -> bool {
+        use crate::game::api_values::TryIntoApi;
+        let Ok(state) = state.try_into_api() else {
+            return false;
+        };
+        mod_api::dispatch_perform_bonemeal(
+            &mut super::mod_api_host::LevelTicks::new(self, ticks),
+            dimension,
+            pos,
+            state,
+        )
     }
 
     /// On both sides, `CampfireBlock.isSmokeSource` for the
@@ -450,6 +459,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// The server uses the critical-hit answer; the attacking client dispatches it for observation.
     fn native_critical_hit(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         target_kind: &str,
         vanilla_critical: bool,
         critical: &mut bool,
@@ -457,6 +467,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_critical_hit(
             self,
+            lp,
             target_kind,
             vanilla_critical,
             critical,
@@ -465,21 +476,30 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     }
 
     /// Before an authoritative server level's tick pass. `dimension` is its ID.
-    fn native_level_tick_pre(&mut self, level: LevelRef) {
+    fn native_level_tick_pre(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        level: LevelRef,
+    ) {
         let _listeners =
             crate::game::native_server::LevelTickListeners::mark(!self.has_open_transaction());
-        crate::game::native_hooks::fire::FireHooks::fire_level_tick_pre(self, level);
+        crate::game::native_hooks::fire::FireHooks::fire_level_tick_pre(self, lp, level);
     }
     /// After a successful authoritative server level tick pass.
-    fn native_level_tick_post(&mut self, level: LevelRef) {
+    fn native_level_tick_post(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        level: LevelRef,
+    ) {
         let _listeners =
             crate::game::native_server::LevelTickListeners::mark(!self.has_open_transaction());
-        crate::game::native_hooks::fire::FireHooks::fire_level_tick_post(self, level);
+        crate::game::native_hooks::fire::FireHooks::fire_level_tick_post(self, lp, level);
     }
     /// `Player.interactOn`: both logical sides answer before entity interaction.
     /// Only the client's own consuming answer stops its hand loop.
     fn native_entity_interact(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         hand: Hand,
         entity: i32,
         kind: &str,
@@ -487,28 +507,44 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
         result: &mut Option<mod_api::InteractionResult>,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_entity_interact(
-            self, hand, entity, kind, stack, result,
+            self, lp, hand, entity, kind, stack, result,
         );
     }
     /// NeoForge's non-cancellable PlayerTickEvent.Pre on either logical side.
-    fn native_player_tick_pre(&mut self, call: mod_api::__private::PlayerTickPreCall) {
-        crate::game::native_hooks::fire::FireHooks::fire_player_tick_pre(self, call);
+    fn native_player_tick_pre(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        call: mod_api::__private::PlayerTickPreCall,
+    ) {
+        crate::game::native_hooks::fire::FireHooks::fire_player_tick_pre(self, lp, call);
     }
     /// NeoForge's non-cancellable PlayerTickEvent.Post on either logical side.
-    fn native_player_tick_post(&mut self, call: mod_api::__private::PlayerTickPostCall) {
-        crate::game::native_hooks::fire::FireHooks::fire_player_tick_post(self, call);
+    fn native_player_tick_post(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        call: mod_api::__private::PlayerTickPostCall,
+    ) {
+        crate::game::native_hooks::fire::FireHooks::fire_player_tick_post(self, lp, call);
     }
     /// `ItemStack.useOn`: both logical sides answer after the block passed.
     /// Client reads and local effects cannot perform authoritative writes.
-    fn native_use_on(&mut self, call: mod_api::__private::UseOnCall<'_>) {
-        crate::game::native_hooks::fire::FireHooks::fire_use_on(self, call);
+    fn native_use_on(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        call: mod_api::__private::UseOnCall<'_>,
+    ) {
+        crate::game::native_hooks::fire::FireHooks::fire_use_on(self, lp, call);
     }
     /// A player uses `call.stack` with this click's `call.hand`: in the air, or
     /// on a block once `native_use_on` let it through, where `Item.use`
     /// starts. Both sides return the full interaction result; Pass continues.
     /// Consume handles without swinging. Cooldown items are skipped.
-    fn native_use_item(&mut self, call: mod_api::__private::UseItemCall<'_>) {
-        crate::game::native_hooks::fire::FireHooks::fire_use_item(self, call);
+    fn native_use_item(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        call: mod_api::__private::UseItemCall<'_>,
+    ) {
+        crate::game::native_hooks::fire::FireHooks::fire_use_item(self, lp, call);
     }
     /// `Item.getUseDuration` of `stack`, in ticks: `duration` arrives with
     /// vanilla's (a consumable's time, 72000 for a shield, a spear, a bow,
@@ -521,15 +557,25 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// Asked when a use starts, each tick a mod's item is in use, and each
     /// frame the hand draws one in use, on both sides. It has no user, as
     /// it is asked so often: answer from the stack alone.
-    fn native_use_duration(&self, stack: &ItemStack, duration: &mut i32) {
-        crate::game::native_hooks::fire::FireHooks::fire_use_duration(self, stack, duration);
+    fn native_use_duration(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        stack: &ItemStack,
+        duration: &mut i32,
+    ) {
+        crate::game::native_hooks::fire::FireHooks::fire_use_duration(self, lp, stack, duration);
     }
     /// `Item.getUseAnimation` of `stack` in use, with the item's vanilla
     /// answer as the starting animation. Asked on the client each first-person
     /// frame and each local or remote player model tick. A spear override is
     /// refused if the item has no kinetic data.
-    fn native_use_animation(&self, stack: &ItemStack, animation: &mut UseAnimation) {
-        crate::game::native_hooks::fire::FireHooks::fire_use_animation(self, stack, animation);
+    fn native_use_animation(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        stack: &ItemStack,
+        animation: &mut UseAnimation,
+    ) {
+        crate::game::native_hooks::fire::FireHooks::fire_use_animation(self, lp, stack, animation);
     }
     /// `Player.canEat` for a food `stack`, or None for cake and candle cake
     /// regardless of the held item. `player` is the eater on either side.
@@ -541,6 +587,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// server does), so answer from the stack and the player alone.
     fn native_can_eat(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         player: PlayerRef,
         stack: Option<&ItemStack>,
         vanilla_can_eat: bool,
@@ -548,6 +595,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_can_eat(
             self,
+            lp,
             player,
             stack,
             vanilla_can_eat,
@@ -569,6 +617,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// there), not on a server's client.
     fn native_living_entity_use_item_start(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         entity: Option<i32>,
         hand: Hand,
@@ -576,7 +625,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
         canceled: &mut bool,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_living_entity_use_item_start(
-            self, stack, entity, hand, duration, canceled,
+            self, lp, stack, entity, hand, duration, canceled,
         );
     }
     /// NeoForge's `LivingEntityUseItemEvent.Finish`: `entity`'s use of
@@ -589,6 +638,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// on the server for every player of the world (the helpers read the acting one).
     fn native_living_entity_use_item_finish(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         entity: Option<i32>,
         hand: Hand,
@@ -596,7 +646,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
         result: &mut Option<ItemStack>,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_living_entity_use_item_finish(
-            self, stack, entity, hand, duration, result,
+            self, lp, stack, entity, hand, duration, result,
         );
     }
     /// Each living tick that `entity` may still use `stack` in `hand`.
@@ -621,6 +671,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// of every use; check the item first.
     fn native_living_entity_use_item_tick(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         entity: Option<i32>,
         hand: Hand,
@@ -628,7 +679,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
         canceled: &mut bool,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_living_entity_use_item_tick(
-            self, stack, entity, hand, duration, canceled,
+            self, lp, stack, entity, hand, duration, canceled,
         );
     }
     /// `Item.onUseTick` of `stack`, used by `entity` with `remaining` ticks
@@ -640,9 +691,15 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// the server). Both sides, as `native_living_entity_use_item_tick`:
     /// change the world only where this `Game` runs the world, not on a
     /// server's client. Runs every tick of every use: check the item first.
-    fn native_on_use_tick(&mut self, stack: &ItemStack, entity: Option<i32>, remaining: i32) {
+    fn native_on_use_tick(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        stack: &ItemStack,
+        entity: Option<i32>,
+        remaining: i32,
+    ) {
         crate::game::native_hooks::fire::FireHooks::fire_on_use_tick(
-            self, stack, entity, remaining,
+            self, lp, stack, entity, remaining,
         );
     }
     /// NeoForge's `LivingEntityUseItemEvent.Stop`: `entity` lets go of
@@ -655,6 +712,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// sides, as `native_living_entity_use_item_tick`.
     fn native_living_entity_use_item_stop(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         entity: Option<i32>,
         hand: Hand,
@@ -662,7 +720,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
         canceled: &mut bool,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_living_entity_use_item_stop(
-            self, stack, entity, hand, duration, canceled,
+            self, lp, stack, entity, hand, duration, canceled,
         );
     }
     /// `Item.releaseUsing` of `stack`: `entity` let it go with `time_left`
@@ -675,13 +733,14 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// not on a server's client.
     fn native_release_using(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         stack: &ItemStack,
         entity: Option<i32>,
         time_left: i32,
         used: &mut bool,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_release_using(
-            self, stack, entity, time_left, used,
+            self, lp, stack, entity, time_left, used,
         );
     }
     /// A player right clicks a block (NeoForge's
@@ -701,6 +760,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// A mod that keeps players out of land cancels with `Fail`.
     fn native_right_click_block(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         click: &BlockClick<'_>,
         use_block: &mut TriState,
         use_item: &mut TriState,
@@ -709,6 +769,7 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_right_click_block(
             self,
+            lp,
             click,
             use_block,
             use_item,
@@ -719,23 +780,38 @@ pub trait GameHooks<'g>: crate::game::native_hooks::fire::FireHooks<'g> {
     /// Dispatch before one entity ticks, allowing a listener to cancel that tick.
     fn native_entity_tick_pre(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         dimension: &str,
         entity: u32,
         kind: &str,
         canceled: &mut bool,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_entity_tick_pre(
-            self, dimension, entity, kind, canceled,
+            self, lp, dimension, entity, kind, canceled,
         );
     }
-    fn native_setting_changed(&self, mod_id: &str, key: &str, value: mod_api::SettingValue) {
-        crate::game::native_hooks::fire::FireHooks::fire_setting_changed(self, mod_id, key, value);
+    fn native_setting_changed(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        mod_id: &str,
+        key: &str,
+        value: mod_api::SettingValue,
+    ) {
+        crate::game::native_hooks::fire::FireHooks::fire_setting_changed(
+            self, lp, mod_id, key, value,
+        );
     }
 
     /// Dispatch after each entity that ticked and was admitted by its pre-hook.
-    fn native_entity_tick_post(&mut self, dimension: &str, entity: u32, kind: &str) {
+    fn native_entity_tick_post(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        dimension: &str,
+        entity: u32,
+        kind: &str,
+    ) {
         crate::game::native_hooks::fire::FireHooks::fire_entity_tick_post(
-            self, dimension, entity, kind,
+            self, lp, dimension, entity, kind,
         );
     }
 }
@@ -952,10 +1028,10 @@ impl crate::game::CommonGame<'_> {
     /// time and time of day as the server last sent them
     /// (`ClientboundSetTimePacket`), advanced each tick between packets; none
     /// on the title screen.
-    pub fn clock(&self) -> Option<mod_api::Clock> {
-        self.player.is_some().then_some(mod_api::Clock {
-            game_time: self.world.game_time,
-            day_time: self.world.day_time,
+    pub fn clock(&self, lp: &crate::game::CommonTurn) -> Option<mod_api::Clock> {
+        lp.pl.player.is_some().then_some(mod_api::Clock {
+            game_time: self.level_data.game_time,
+            day_time: self.day_time(&lp.lv),
         })
     }
     /// The instance (game) folder, which its players share: `saves/`,
@@ -975,8 +1051,8 @@ pub trait BaseGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// The server-owned holders' attachments; `TYPE.get(host, holder)` reads
     /// one. On a client it is the copy of what the server synced: `set` and
     /// `remove` change only the copy.
-    fn attachments(&mut self) -> &mut dyn AttachmentStore {
-        <Self::State as crate::game::Side>::attachment_store(self)
+    fn attachments<'a>(at: &'a mut Self::At<'_>) -> &'a mut dyn AttachmentStore {
+        crate::game::SideAt::attachment_store(at)
     }
     /// Whether the player left mod `mod_id` on in Options > Mods. A mod
     /// turned off does nothing (check this first in each hook) until the
@@ -1002,8 +1078,12 @@ pub trait BaseGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// single-player window included, sees vanilla's and the content mods' recipes,
     /// not the world's data packs', unless a mod had the server send it the type
     /// (`native_datapack_sync`).
-    fn recipes_of_type(&self, kind: &str) -> crate::game::api_values::RecipeListing {
-        if self.outside_world() {
+    fn recipes_of_type(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        kind: &str,
+    ) -> crate::game::api_values::RecipeListing {
+        if self.outside_world(&lp.common) {
             return Default::default();
         }
         crate::game::api_values::RecipeListing(
@@ -1021,9 +1101,10 @@ pub trait BaseGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// outside a world. Existing-empty tags retain an empty ingredient.
     fn recipe_ingredient(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         json: &str,
     ) -> Result<Option<Ingredient>, mod_api::RecipeJsonError> {
-        if self.outside_world() {
+        if self.outside_world(&lp.common) {
             return Ok(None);
         }
         let json: serde_json::Value =
@@ -1052,12 +1133,27 @@ pub trait BaseGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             .collect();
         Ok((ingredient.items.is_empty() || !known.is_empty()).then(|| Ingredient::of(known)))
     }
+    /// Parse a sized fluid ingredient against published fluid tags and the fluid registry (`Ok(None)` before publication or on unsupported shapes; `Err(InvalidJson)` on invalid JSON).
+    fn recipe_fluid_ingredient(
+        &self,
+        json: &str,
+    ) -> Result<Option<mod_api::SizedFluidIngredient>, mod_api::RecipeJsonError> {
+        parse_published_fluid_ingredient(
+            json,
+            crate::game::tables::WorldTablesExt::native_tag_items(self),
+            &|id| self.common().fluid_key(id),
+        )
+    }
     /// A stack as a recipe's `result` names it: `id` (a bare one as
     /// `minecraft:`), `count` (1 by default, up to 99) and `components`. None
     /// without an `id`, for an item the game doesn't know or a count outside
     /// that, and outside a world.
-    fn recipe_result(&self, json: &str) -> Result<Option<ItemStack>, mod_api::RecipeJsonError> {
-        if self.outside_world() {
+    fn recipe_result(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        json: &str,
+    ) -> Result<Option<ItemStack>, mod_api::RecipeJsonError> {
+        if self.outside_world(&lp.common) {
             return Ok(None);
         }
         let mut json: serde_json::Value =
@@ -1114,12 +1210,7 @@ impl LevelView<'_> {
         inert: &mut bool,
     ) {
         let pos = BlockPos::new(ground_pos.x, ground_pos.y.saturating_add(1), ground_pos.z);
-        let Some(_active) = super::survival_query_guard::enter_part(
-            self.world,
-            pos,
-            state,
-            super::survival_query_guard::PartHook::MayPlaceOn,
-        ) else {
+        let Some(_active) = super::survival_query_guard::enter_part(self.world, pos, state) else {
             return;
         };
         self.fire_may_place_on(dimension, state, ground, ground_pos, may, inert);
@@ -1144,12 +1235,7 @@ impl LevelView<'_> {
         survives: &mut Option<bool>,
         inert: &mut bool,
     ) {
-        let Some(_active) = super::survival_query_guard::enter_part(
-            self.world,
-            pos,
-            state,
-            super::survival_query_guard::PartHook::CanSurvive,
-        ) else {
+        let Some(_active) = super::survival_query_guard::enter_part(self.world, pos, state) else {
             return;
         };
         self.fire_can_survive(dimension, pos, state, survives, inert);
@@ -1193,5 +1279,133 @@ impl crate::game::CommonGame<'_> {}
 
 use crate::game::tables::GameItems as _;
 
+/// Gate both fluid IDs and `#tag` inputs on published fluid tags while still refusing invalid JSON.
+fn parse_published_fluid_ingredient(
+    json: &str,
+    tag_items: Option<&sunrise_items::items::Items>,
+    fluid_key: &dyn Fn(&str) -> Option<mod_api::FluidKey>,
+) -> Result<Option<mod_api::SizedFluidIngredient>, mod_api::RecipeJsonError> {
+    let Some(fluid_tags) =
+        tag_items.filter(|items| items.tags_loaded(sunrise_items::items::TagRegistry::Fluid))
+    else {
+        let _: serde_json::Value =
+            serde_json::from_str(json).map_err(|_| mod_api::RecipeJsonError::InvalidJson)?;
+        return Ok(None);
+    };
+    mod_api::__private::parse_runtime_fluid_ingredient(
+        json,
+        &|tag| {
+            fluid_tags
+                .tag_members(sunrise_items::items::TagRegistry::Fluid, tag)
+                .map(|members| members.to_vec())
+        },
+        fluid_key,
+    )
+}
+
 #[cfg(test)]
 pub(in crate::game) mod held_break_slot_tests {}
+
+#[cfg(test)]
+mod recipe_fluid_ingredient_tests {
+    use super::parse_published_fluid_ingredient;
+    use sunrise_items::items::{Items, TagRegistry};
+
+    #[test]
+    fn data_generation_gate_blocks_plain_ids_and_tags_before_publication() {
+        crate::game::api_values::install_parts(&[]).unwrap();
+        mod_api::__private::resolve_fluids(
+            &["minecraft:empty", "minecraft:water", "minecraft:lava"],
+            &sunrise_world::fluid::FluidKind::ALL.map(|kind| kind.name()),
+        )
+        .unwrap();
+        let water = mod_api::__private::fluid_key("minecraft:water").unwrap();
+        let empty = mod_api::__private::fluid_key("minecraft:empty").unwrap();
+        let plain = r#"{"ingredient":"minecraft:water","amount":1000}"#;
+        let tag = r##"{"ingredient":"#minecraft:water","amount":1000}"##;
+
+        // Before world data or remote tags arrive (`None`), neither plain IDs nor tags resolve.
+        assert!(
+            parse_published_fluid_ingredient(plain, None, &mod_api::__private::fluid_key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_published_fluid_ingredient(tag, None, &mod_api::__private::fluid_key)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            parse_published_fluid_ingredient("not json", None, &mod_api::__private::fluid_key)
+                .unwrap_err(),
+            mod_api::RecipeJsonError::InvalidJson
+        );
+
+        // When tags exist for another registry but fluid tags are unloaded, both still refuse.
+        let mut table = Items::empty();
+        table.set_tags(TagRegistry::Block, Default::default());
+        assert!(
+            parse_published_fluid_ingredient(plain, Some(&table), &mod_api::__private::fluid_key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_published_fluid_ingredient(tag, Some(&table), &mod_api::__private::fluid_key)
+                .unwrap()
+                .is_none()
+        );
+
+        // Once fluid tags are published, plain IDs, tags, and the `minecraft:empty` sentinel resolve.
+        table.set_tags(
+            TagRegistry::Fluid,
+            [
+                (
+                    "minecraft:water".to_owned(),
+                    vec!["minecraft:water".to_owned()],
+                ),
+                ("fixture:empty".to_owned(), Vec::new()),
+            ]
+            .into(),
+        );
+        let parsed_plain =
+            parse_published_fluid_ingredient(plain, Some(&table), &mod_api::__private::fluid_key)
+                .unwrap()
+                .expect("plain fluid resolves after publication");
+        assert!(parsed_plain.test(&mod_api::FluidStack::new(water, 1000)));
+        let parsed_tag =
+            parse_published_fluid_ingredient(tag, Some(&table), &mod_api::__private::fluid_key)
+                .unwrap()
+                .expect("tag resolves after publication");
+        assert!(parsed_tag.test(&mod_api::FluidStack::new(water, 1000)));
+        let parsed_empty = parse_published_fluid_ingredient(
+            r#"{"ingredient":"minecraft:empty","amount":1}"#,
+            Some(&table),
+            &mod_api::__private::fluid_key,
+        )
+        .unwrap()
+        .expect("minecraft:empty sentinel resolves as registered fluid");
+        assert!(parsed_empty.test(&mod_api::FluidStack::new(empty, 1)));
+    }
+
+    #[test]
+    fn live_section_host_declines_recipe_fluid_ingredient_without_panicking() {
+        let host = crate::game::entity_sections::LiveSectionHost::new(None, false);
+        let as_host: &dyn mod_api::Host = &host;
+        assert!(
+            as_host
+                .recipe_fluid_ingredient(r#"{"ingredient":"minecraft:water","amount":1000}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            as_host
+                .recipe_fluid_ingredient(r##"{"ingredient":"#minecraft:water","amount":1000}"##)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            as_host.recipe_fluid_ingredient("not json").unwrap_err(),
+            mod_api::RecipeJsonError::InvalidJson
+        );
+    }
+}

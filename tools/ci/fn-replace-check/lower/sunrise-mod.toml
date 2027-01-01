@@ -8,7 +8,7 @@ side = "both"
 capabilities = ["registries"]
 
 [native]
-game = "26.3"
+game = "GAME"
 sunrise = "HEAD"
 mixins = "MIXINS"
 
@@ -53,7 +53,7 @@ bindings = [
 id = "body_yaw"
 target = "sunrise_client_lib::mobs::render::base_transform_at"
 kind = "MODIFY_EXPRESSION_VALUE"
-selector = "anim::body_rot(m,alpha)"
+selector = "anim::body_rot(m,riding.vehicle,alpha)"
 require = 1
 ordinal = 0
 helper = "src/mixins/body_yaw.rs"
@@ -186,7 +186,10 @@ target = "sunrise_sim::mobs::ai::server_ai_step"
 kind = "HEAD"
 cancellable = true
 helper = "src/mixins/server_ai.rs"
-bindings = [{ name = "m", ty = "&Mob", value = "&*m" }]
+bindings = [
+    { name = "m", ty = "&Mob", value = "&*m" },
+    { name = "synced", ty = "MobSyncedRef<'_>", value = "synced.read()" },
+]
 
 [[native.mixin]]
 id = "sun_burn"

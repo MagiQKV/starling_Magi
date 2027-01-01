@@ -18,6 +18,7 @@ impl ClientGame<'_> {
     /// `[x, y, width, height]`.
     pub fn draw_advancement_toast(
         &self,
+        lp: &mut crate::game::ClientTurn,
         batch: &mut HudBatch,
         t: &Toast,
         y: f32,
@@ -35,17 +36,35 @@ impl ClientGame<'_> {
         if let Some((station, item)) = recipe {
             // RecipeToast: black description under a purple title, station scaled 0.6 over result.
             let atlas = &self.client.gui.atlas;
-            batch.sprite(atlas, "toast/recipe", x, y);
+            sunrise_client::ui::nine_slice(
+                batch,
+                atlas,
+                "toast/recipe",
+                x,
+                y,
+                160.0,
+                32.0,
+                u32::MAX,
+            );
             batch.text_styled(atlas, title, x + 30.0, y + 7.0, 0xFF50_0050, false);
             batch.text_styled(atlas, description, x + 30.0, y + 18.0, 0xFF00_0000, false);
             let start = batch.vertices.len();
-            self.draw_item_model(batch, &ItemStack::new(station, 1), x + 3.0, y + 3.0, 0);
+            self.draw_item_model(lp, batch, &ItemStack::new(station, 1), x + 3.0, y + 3.0, 0);
             batch.scale_since(start, x, y, 0.6, 0.6);
-            self.draw_item_model(batch, item, x + 8.0, y + 8.0, 0);
+            self.draw_item_model(lp, batch, item, x + 8.0, y + 8.0, 0);
             return rect;
         }
         let atlas = &self.client.gui.atlas;
-        batch.sprite(atlas, "toast/advancement", x, y);
+        sunrise_client::ui::nine_slice(
+            batch,
+            atlas,
+            "toast/advancement",
+            x,
+            y,
+            160.0,
+            32.0,
+            u32::MAX,
+        );
         let (_, color) = toast_label(frame);
         // AdvancementToast.extractRenderState: single line sits under label; longer wraps at 125.
         let lines = atlas.font.split(&description.resolve_legacy(), 125.0);
@@ -78,13 +97,17 @@ impl ClientGame<'_> {
                 }
             }
         }
-        self.draw_item(batch, icon, x + 8.0, y + 8.0);
+        self.draw_item(lp, batch, icon, x + 8.0, y + 8.0);
         rect
     }
     /// `ClientAdvancements.update`: update the tree before applying progress.
-    pub fn remote_advancements(&mut self, p: sunrise_protocol::packets::play::UpdateAdvancements) {
+    pub fn remote_advancements(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        p: sunrise_protocol::packets::play::UpdateAdvancements,
+    ) {
         if p.reset {
-            self.common.adv.progress = Progress::default();
+            lp.common.pl.adv_progress = Progress::default();
         }
         if self.common.adv.remote_tree.is_none()
             || p.reset
@@ -99,7 +122,7 @@ impl ClientGame<'_> {
                 log::warn!("Server sent progress for unknown advancement {id}");
                 continue;
             };
-            self.common.adv.progress.set_remote(
+            lp.common.pl.adv_progress.set_remote(
                 a,
                 criteria
                     .into_iter()
@@ -107,22 +130,25 @@ impl ClientGame<'_> {
             );
             if !p.reset
                 && p.show
-                && self.common.adv.progress.done(a)
+                && lp.common.pl.adv_progress.done(a)
                 && let Some(d) = a.display.as_ref().filter(|d| d.show_toast)
             {
-                self.add_advancement_toast(Toast {
-                    icon: d.icon.clone(),
-                    frame: d.frame,
-                    title: Text::translate(toast_label(d.frame).0, &[]),
-                    description: Some(text_of(&d.title)),
-                    slide: Slide::default(),
-                    recipes: Vec::new(),
-                    changed: false,
-                    last_changed: 0,
-                });
+                self.add_advancement_toast(
+                    lp,
+                    Toast {
+                        icon: d.icon.clone(),
+                        frame: d.frame,
+                        title: Text::translate(toast_label(d.frame).0, &[]),
+                        description: Some(text_of(&d.title)),
+                        slide: Slide::default(),
+                        recipes: Vec::new(),
+                        changed: false,
+                        last_changed: 0,
+                    },
+                );
             }
         }
-        self.remote_advancement_tabs_updated(p.reset);
+        self.remote_advancement_tabs_updated(lp, p.reset);
     }
     /// `AdvancementTree.remove` and `AdvancementTree.addAll`: prune subtrees, then admit additions.
     pub(in crate::game) fn update_remote_advancement_tree(
@@ -223,13 +249,13 @@ impl ClientGame<'_> {
         self.common.adv.tree = Arc::new(tree);
         self.common.adv.remote_tree = Some(remote);
     }
-    pub fn add_advancement_toast(&mut self, mut toast: Toast) {
+    pub fn add_advancement_toast(&mut self, lp: &mut crate::game::ClientTurn, mut toast: Toast) {
         let kind = if toast.is_recipe() {
             mod_api::ToastKind::Recipe
         } else {
             mod_api::ToastKind::Advancement
         };
-        if self.admit_toast(kind, &mut toast.title, &mut toast.description) {
+        if self.admit_toast(lp, kind, &mut toast.title, &mut toast.description) {
             let clock = sunrise_client::toasts::ToastClock::of(self.common.clock.still());
             self.client
                 .toast_manager
@@ -316,6 +342,7 @@ pub(in crate::game) mod tests {
                 let mods: mod_api::Mods = vec![ModEntry::new("toasts", Box::new(Listener))].into();
                 mod_platform::testing::with_mods(mods, || {
                     super::super::native_entity_refs::tests::with_client_game(|game| {
+                        game.with_here(|game, lp| {
                         let advancement = |name: &str| Toast {
                             icon: ItemStack::new("minecraft:stone", 1),
                             frame: Frame::Challenge,
@@ -326,9 +353,9 @@ pub(in crate::game) mod tests {
                             changed: false,
                             last_changed: 0,
                         };
-                        game.add_advancement_toast(advancement("cancel"));
+                        game.add_advancement_toast(lp, advancement("cancel"));
                         assert!(game.client.toast_manager.queued.is_empty());
-                        game.add_advancement_toast(advancement("untouched"));
+                        game.add_advancement_toast(lp, advancement("untouched"));
                         let QueuedToast::Advancement(original) =
                             &game.client.toast_manager.queued[0]
                         else {
@@ -344,7 +371,7 @@ pub(in crate::game) mod tests {
                             original.slide.origin.is_none(),
                             "not animated before admission"
                         );
-                        game.add_advancement_toast(advancement("edit"));
+                        game.add_advancement_toast(lp, advancement("edit"));
                         let QueuedToast::Advancement(edited) = &game.client.toast_manager.queued[1]
                         else {
                             panic!("expected advancement toast")
@@ -361,12 +388,12 @@ pub(in crate::game) mod tests {
                         ] {
                             let mut title = Text::literal("title");
                             let mut description = Some(Text::literal("cancel"));
-                            assert!(!game.admit_toast(kind, &mut title, &mut description));
+                            assert!(!game.admit_toast(lp, kind, &mut title, &mut description));
                         }
                         let mut system =
                             sunrise_client::toasts::SystemToast::new("system".into(), None);
                         system.message = Some(Text::literal("edit"));
-                        assert!(game.add_system_toast(None, system));
+                        assert!(game.add_system_toast(lp, None, system));
                         let Some(QueuedToast::System(_, system)) =
                             game.client.toast_manager.queued.back()
                         else {
@@ -376,6 +403,7 @@ pub(in crate::game) mod tests {
                         assert_eq!(system.message.as_ref().unwrap().plain(), "changed");
                         for id in [SystemToastId::PackLoadFailure, SystemToastId::Narrator] {
                             assert!(game.add_system_toast(
+                                lp,
                                 Some(id),
                                 SystemToast::new("Other notice".into(), None)
                             ));
@@ -399,8 +427,8 @@ pub(in crate::game) mod tests {
                             "Older mod toast",
                         )))
                         .unwrap();
-                        game.admit_mod_toasts();
-                        game.add_advancement_toast(advancement("newer advancement"));
+                        game.admit_mod_toasts(lp);
+                        game.add_advancement_toast(lp, advancement("newer advancement"));
                         let fading = game
                             .client
                             .toast_manager
@@ -458,6 +486,7 @@ pub(in crate::game) mod tests {
                             (Some(false), false),
                             "the first visibility change wins, even while another family slides in"
                         );
+                    })
                     });
                 });
             },

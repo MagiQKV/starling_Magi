@@ -20,6 +20,7 @@ impl crate::game::ServerGame<'_> {
     /// The bookshelf's item or empty-hand method, on the captured block state.
     pub(in crate::game) fn use_chiseled_bookshelf(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         hit: &Hit,
         state: sunrise_world::registry::BlockStateId,
         held: Option<&ItemStack>,
@@ -30,7 +31,7 @@ impl crate::game::ServerGame<'_> {
         let registry = self.common.pack.assets.registry;
         let info = registry.state(state).filter(|s| s.name == BLOCK)?;
         let item_phase = matches!(branch, sunrise_world::level::UseBranch::ItemOn);
-        if self.bookshelf_items(pos).is_none() {
+        if self.bookshelf_items(lp, pos).is_none() {
             return Some(Answer::Pass);
         }
         let book = held.filter(|s| {
@@ -73,18 +74,18 @@ impl crate::game::ServerGame<'_> {
                 return Some(Answer::TryWithEmptyHand);
             }
             let book = book.unwrap().clone();
-            self.award_stat("used", &book.item, 1);
+            self.award_stat(lp, "used", &book.item, 1);
             let sound = if &*book.item == "minecraft:enchanted_book" {
                 "minecraft:block.chiseled_bookshelf.insert.enchanted"
             } else {
                 "minecraft:block.chiseled_bookshelf.insert"
             };
-            self.bookshelf_items(pos)?[slot] = Some(ItemStack {
+            self.bookshelf_items(lp, pos)?[slot] = Some(ItemStack {
                 count: 1,
                 ..book.clone()
             });
-            self.consume_held();
-            self.chiseled_bookshelf_update_state(pos, slot);
+            self.consume_held(lp);
+            self.chiseled_bookshelf_update_state(lp, pos, slot);
             self.server_play_sound(sound, centre, 1.0, 1.0);
             return Some(Answer::Success);
         }
@@ -94,9 +95,9 @@ impl crate::game::ServerGame<'_> {
         // removeBook: the book goes to the inventory, or is dropped. A slot the
         // state calls occupied but that holds nothing still plays the pickup
         // and posts `BLOCK_CHANGE`; only `removeItem`'s update needs a book.
-        let retrieved = self.bookshelf_items(pos)?[slot].take();
+        let retrieved = self.bookshelf_items(lp, pos)?[slot].take();
         if retrieved.is_some() {
-            self.chiseled_bookshelf_update_state(pos, slot);
+            self.chiseled_bookshelf_update_state(lp, pos, slot);
         }
         let sound = if retrieved
             .as_ref()
@@ -108,26 +109,31 @@ impl crate::game::ServerGame<'_> {
         };
         self.server_play_sound(sound, centre, 1.0, 1.0);
         if let Some(book) = retrieved {
-            self.give_or_drop(book);
+            self.give_or_drop(lp, book);
         }
-        self.post_block_game_event("minecraft:block_change", pos, Some(Who::Player), None);
+        self.post_block_game_event(lp, "minecraft:block_change", pos, Some(Who::Player), None);
         Some(Answer::Success)
     }
 
     /// The bookshelf's six slots (made if the block has no block entity yet).
-    fn bookshelf_items(&mut self, pos: [i32; 3]) -> Option<&mut [Option<ItemStack>; 6]> {
+    fn bookshelf_items<'a>(
+        &mut self,
+        lp: &'a mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) -> Option<&'a mut [Option<ItemStack>; 6]> {
         if &*self
             .common
             .res
             .facts()
-            .get(self.common.world.block(pos[0], pos[1], pos[2]))
+            .get(lp.common.lv.world.block(pos[0], pos[1], pos[2]))
             .name
             != BLOCK
         {
             return None;
         }
-        let entity = self
+        let entity = lp
             .common
+            .lv
             .world
             .block_entities
             .get_or_insert_with((pos[0], pos[1], pos[2]), || {
@@ -142,11 +148,16 @@ impl crate::game::ServerGame<'_> {
     /// `ChiseledBookShelfBlockEntity.updateState`: `slot` becomes the last
     /// one touched, the block state takes the slots' occupancy
     /// (`setBlockAndUpdate`) and `BLOCK_CHANGE` goes out.
-    pub(in crate::game) fn chiseled_bookshelf_update_state(&mut self, pos: [i32; 3], slot: usize) {
+    pub(in crate::game) fn chiseled_bookshelf_update_state(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+        slot: usize,
+    ) {
         let key = (pos[0], pos[1], pos[2]);
-        self.journal_block_entity(key);
+        self.journal_block_entity(lp, key);
         let Some(BlockEntity::ChiseledBookshelf(b)) =
-            self.common.world.block_entities.get_mut(&key)
+            lp.common.lv.world.block_entities.get_mut(&key)
         else {
             return;
         };
@@ -154,7 +165,7 @@ impl crate::game::ServerGame<'_> {
         let occupied: Vec<bool> = b.items.iter().map(Option::is_some).collect();
         let registry = self.common.pack.assets.registry;
         let Some(mut state) = registry
-            .state(self.common.world.block(pos[0], pos[1], pos[2]))
+            .state(lp.common.lv.world.block(pos[0], pos[1], pos[2]))
             .cloned()
         else {
             return;
@@ -169,24 +180,48 @@ impl crate::game::ServerGame<'_> {
         };
         if self.common.transactions.is_empty() {
             let at = BlockPos::new(pos[0], pos[1], pos[2]);
-            self.with_level(|b, level, ticks| {
+            self.with_level(lp, |b, level, ticks| {
                 b.set_block(level, ticks, at, new, flags::UPDATE_ALL)
             });
+            lp.common
+                .lv
+                .world
+                .modified
+                .insert((pos[0] >> 4, pos[2] >> 4));
+            self.post_block_game_event(lp, "minecraft:block_change", pos, None, Some(new));
         } else {
-            self.journal_set_block(pos, new);
+            self.journal_set_block(lp, pos, new);
+            lp.common
+                .lv
+                .world
+                .modified
+                .insert((pos[0] >> 4, pos[2] >> 4));
+            let context = self.who_context(lp, None, Some(new));
+            self.after_commit(
+                lp,
+                sunrise_gameplay_common::game::transactions::After::LevelWrite(Box::new(
+                    sunrise_gameplay_common::game::journal_level_effects::PendingWrite::GameEvent {
+                        level: lp.common.lv.dim(),
+                        event: "minecraft:block_change",
+                        at: pos.map(|c| f64::from(c) + 0.5),
+                        context,
+                        cause: None,
+                        player: None,
+                    },
+                )),
+            );
         }
-        self.common
-            .world
-            .modified
-            .insert((pos[0] >> 4, pos[2] >> 4));
-        self.post_block_game_event("minecraft:block_change", pos, None, Some(new));
     }
 
     /// The books a hopper or dropper put in or took out: the slot whose
     /// occupancy no longer matches the block state is the one `setItem` or
     /// `removeItem` updated.
-    pub(in crate::game) fn chiseled_bookshelf_synced(&mut self, pos: (i32, i32, i32)) {
-        let Some(BlockEntity::ChiseledBookshelf(b)) = self.common.world.block_entities.get(&pos)
+    pub(in crate::game) fn chiseled_bookshelf_synced(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: (i32, i32, i32),
+    ) {
+        let Some(BlockEntity::ChiseledBookshelf(b)) = lp.common.lv.world.block_entities.get(&pos)
         else {
             return;
         };
@@ -195,7 +230,7 @@ impl crate::game::ServerGame<'_> {
             .pack
             .assets
             .registry
-            .state(self.common.world.block(pos.0, pos.1, pos.2))
+            .state(lp.common.lv.world.block(pos.0, pos.1, pos.2))
         else {
             return;
         };
@@ -207,7 +242,7 @@ impl crate::game::ServerGame<'_> {
             b.items[*i].is_some() != (shown == Some("true"))
         });
         if let Some(slot) = moved {
-            self.chiseled_bookshelf_update_state([pos.0, pos.1, pos.2], slot);
+            self.chiseled_bookshelf_update_state(lp, [pos.0, pos.1, pos.2], slot);
         }
     }
 }

@@ -209,15 +209,16 @@ impl Drop for LoopStates {
 }
 
 /// Run with the slots of an owner whose state is accessed by `states`.
-fn run_with_slots<G, T: LoopSlots>(
+fn run_with_slots<G, A, T: LoopSlots>(
     game: &mut G,
+    arg: A,
     states: fn(&mut G) -> &mut LoopStates,
     name: &'static str,
-    run: impl FnOnce(&mut G, &mut T) -> Result<()>,
-    vanilla: impl FnOnce(&mut G) -> Result<()>,
+    run: impl FnOnce(&mut G, A, &mut T) -> Result<()>,
+    vanilla: impl FnOnce(&mut G, A) -> Result<()>,
 ) -> Result<()> {
     let Some(kept) = states(game).take::<T>(name) else {
-        return vanilla(game);
+        return vanilla(game, arg);
     };
     let mut slots = match kept {
         Some(slots) => slots,
@@ -229,7 +230,7 @@ fn run_with_slots<G, T: LoopSlots>(
             }
         },
     };
-    match catch_unwind(AssertUnwindSafe(|| run(game, &mut slots))) {
+    match catch_unwind(AssertUnwindSafe(|| run(game, arg, &mut slots))) {
         Ok(result) => {
             states(game).put(name, Cell::Ready(slots));
             result
@@ -252,14 +253,33 @@ pub fn run_published_loop<'g, G: crate::game::SideGame<'g>, T: LoopSlots>(
     run: impl FnOnce(&mut G, &mut T) -> Result<()>,
     vanilla: impl FnOnce(&mut G) -> Result<()>,
 ) -> Result<()> {
+    run_published_loop_with(
+        game,
+        (),
+        name,
+        |game, (), slots| run(game, slots),
+        |game, ()| vanilla(game),
+    )
+}
+
+/// Run a published loop while forwarding non-`self` entry arguments (such as `lp`) into both arms.
+#[doc(hidden)]
+pub fn run_published_loop_with<'g, G: crate::game::SideGame<'g>, A, T: LoopSlots>(
+    game: &mut G,
+    arg: A,
+    name: &'static str,
+    run: impl FnOnce(&mut G, A, &mut T) -> Result<()>,
+    vanilla: impl FnOnce(&mut G, A) -> Result<()>,
+) -> Result<()> {
     // Carry the game lifetime through the state accessor's generic owner type.
     let mut owner = (game, std::marker::PhantomData::<&'g ()>);
     run_with_slots(
         &mut owner,
+        arg,
         |(game, _)| &mut game.common_mut().loop_states,
         name,
-        |(game, _), slots| run(game, slots),
-        |(game, _)| vanilla(game),
+        |(game, _), arg, slots| run(game, arg, slots),
+        |(game, _), arg| vanilla(game, arg),
     )
 }
 
@@ -335,14 +355,15 @@ mod tests {
         mod_platform::__private::initialize().unwrap();
         run_with_slots(
             owner,
+            (),
             states,
             "l",
-            |owner, slots: &mut T| {
+            |owner, (), slots: &mut T| {
                 owner.slotted += 1;
                 slot(slots);
                 Ok(())
             },
-            |owner| {
+            |owner, ()| {
                 owner.vanilla += 1;
                 Ok(())
             },

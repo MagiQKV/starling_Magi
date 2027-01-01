@@ -1,6 +1,8 @@
 use crate::game::ServerGame;
+use mod_api::EntityId;
 use sunrise_gameplay_common::mount_rules::has_mount_menu;
 use sunrise_level::containers::BlockEntity;
+use sunrise_sim::store::key::EntityKey;
 
 /// Authoritative per-turn input flags for the active server actor (guest or host-over-pipe).
 /// `attack` and `use_item` are CONTINUATION flags (`play.digging.is_some()` / `self.using.is_some()`),
@@ -24,141 +26,177 @@ pub(in crate::game) struct PendingSignEditor {
 
 /// Authoritative UI open requests recorded during one server guest turn,
 /// drained to clientbound packets on turn exit (`turns_server.rs:876-890`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game) struct BlockOpenClearance {
+    pub pos: (i32, i32, i32),
+    pub menu: &'static str,
+    pub state: sunrise_world::registry::BlockStateId,
+    pub generation: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::game) struct ServerPendingGuestUi {
     pub sign_editor: Option<PendingSignEditor>,
     pub lectern: Option<(i32, i32, i32)>,
     pub command_block: Option<(i32, i32, i32)>,
     pub mount: Option<u32>,
+    /// The block and menu type the turn's use already had authorized
+    /// (`authorize_block_use`), for the menu install that ends the turn.
+    pub block_open: Option<BlockOpenClearance>,
 }
 
 impl ServerGame<'_> {
     #[inline(always)]
-    pub(in crate::game) fn server_acting_sneak(&self) -> bool {
+    pub(in crate::game) fn server_acting_sneak(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> bool {
         assert!(
             self.is_logical_server(),
             "server_acting_sneak called on Client role"
         );
-        self.server.acting_input.sneak
+        lp.pl.action.input.sneak
     }
 
     #[inline(always)]
-    pub(in crate::game) fn server_acting_attack(&self) -> bool {
+    pub(in crate::game) fn server_acting_attack(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> bool {
         assert!(
             self.is_logical_server(),
             "server_acting_attack called on Client role"
         );
-        self.server.acting_input.attack
+        lp.pl.action.input.attack
     }
 
     #[inline(always)]
-    pub(in crate::game::server_side) fn server_acting_use(&self) -> bool {
+    pub(in crate::game::server_side) fn server_acting_use(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> bool {
         assert!(
             self.is_logical_server(),
             "server_acting_use called on Client role"
         );
-        self.server.acting_input.use_item
+        lp.pl.action.input.use_item
     }
 
     #[inline(always)]
-    pub(in crate::game::server_side) fn server_acting_sprint(&self) -> bool {
+    #[allow(dead_code)]
+    pub(in crate::game::server_side) fn server_acting_sprint(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> bool {
         assert!(
             self.is_logical_server(),
             "server_acting_sprint called on Client role"
         );
-        self.server.acting_input.sprint
+        lp.pl.action.input.sprint
     }
 
     #[inline(always)]
     pub(in crate::game::server_side) fn server_set_acting_input(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         input: ServerActingInput,
     ) {
         assert!(
             self.is_logical_server(),
             "server_set_acting_input called on Client role"
         );
-        self.server.acting_input = input;
+        lp.pl.action.input = input;
     }
 
     #[inline(always)]
-    pub fn server_set_acting_sneak(&mut self, held: bool) {
+    pub fn server_set_acting_sneak(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        held: bool,
+    ) {
         assert!(
             self.is_logical_server(),
             "server_set_acting_sneak called on Client role"
         );
-        self.server.acting_input.sneak = held;
+        lp.pl.action.input.sneak = held;
     }
 
     #[inline(always)]
-    pub(in crate::game) fn server_set_acting_attack(&mut self, held: bool) {
+    pub(in crate::game) fn server_set_acting_attack(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        held: bool,
+    ) {
         assert!(
             self.is_logical_server(),
             "server_set_acting_attack called on Client role"
         );
-        self.server.acting_input.attack = held;
+        lp.pl.action.input.attack = held;
     }
 
     #[inline(always)]
-    pub fn server_set_acting_use(&mut self, held: bool) {
+    pub fn server_set_acting_use(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        held: bool,
+    ) {
         assert!(
             self.is_logical_server(),
             "server_set_acting_use called on Client role"
         );
-        self.server.acting_input.use_item = held;
-    }
-
-    #[allow(dead_code)]
-    #[inline(always)]
-    pub(in crate::game) fn server_set_acting_sprint(&mut self, held: bool) {
-        assert!(
-            self.is_logical_server(),
-            "server_set_acting_sprint called on Client role"
-        );
-        self.server.acting_input.sprint = held;
+        lp.pl.action.input.use_item = held;
     }
 
     #[inline(always)]
-    pub(in crate::game::server_side) fn server_clear_acting_input(&mut self) {
+    pub(in crate::game::server_side) fn server_clear_acting_input(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         assert!(
             self.is_logical_server(),
             "server_clear_acting_input called on Client role"
         );
-        self.server.acting_input = ServerActingInput::default();
+        lp.pl.action.input = ServerActingInput::default();
     }
 
-    #[inline(always)]
-    pub(in crate::game::server_side) fn server_replace_acting_input(
+    pub(in crate::game) fn server_record_block_open(
         &mut self,
-        next: ServerActingInput,
-    ) -> ServerActingInput {
-        assert!(
-            self.is_logical_server(),
-            "server_replace_acting_input called on Client role"
-        );
-        std::mem::replace(&mut self.server.acting_input, next)
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: (i32, i32, i32),
+        menu: &'static str,
+    ) {
+        lp.pl.out.pending_ui.block_open = Some(BlockOpenClearance {
+            pos,
+            menu,
+            state: lp.common.lv.world.block(pos.0, pos.1, pos.2),
+            generation: lp.common.lv.world.block_entities.generation(&pos),
+        });
     }
 
     #[allow(dead_code)]
     #[inline(always)]
-    pub(in crate::game) fn server_take_pending_guest_ui(&mut self) -> ServerPendingGuestUi {
+    pub(in crate::game) fn server_take_pending_guest_ui(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> ServerPendingGuestUi {
         assert!(
             self.is_logical_server(),
             "server_take_pending_guest_ui called on Client role"
         );
-        std::mem::take(&mut self.server.pending_guest_ui)
+        std::mem::take(&mut lp.pl.out.pending_ui)
     }
 
     #[inline(always)]
     pub(in crate::game::server_side) fn server_replace_pending_guest_ui(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         next: ServerPendingGuestUi,
     ) -> ServerPendingGuestUi {
         assert!(
             self.is_logical_server(),
             "server_replace_pending_guest_ui called on Client role"
         );
-        std::mem::replace(&mut self.server.pending_guest_ui, next)
+        std::mem::replace(&mut lp.pl.out.pending_ui, next)
     }
 
     /// `SignBlock.openTextEdit` on a server-role game: checks fake-player admission,
@@ -167,6 +205,7 @@ impl ServerGame<'_> {
     /// in `lan_open_sign_editor` at turn drain right before sending `OpenSignEditor`.
     pub(in crate::game) fn server_request_sign_editor(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: (i32, i32, i32),
         front: bool,
     ) {
@@ -174,99 +213,131 @@ impl ServerGame<'_> {
             self.is_logical_server(),
             "server_request_sign_editor called on Client role"
         );
-        if self.fake_blocks(mod_api::FakeEffect::Menu) {
+        if self.fake_blocks(lp, mod_api::FakeEffect::Menu) {
             return;
         }
-        self.server.pending_guest_ui.sign_editor = Some(PendingSignEditor { pos, front });
-        self.server.acting_input = ServerActingInput::default();
-        self.open_sign_editor_server(pos, front);
+        lp.pl.out.pending_ui.sign_editor = Some(PendingSignEditor { pos, front });
+        lp.pl.action.input = ServerActingInput::default();
+        self.open_sign_editor_server(lp, pos, front);
     }
 
     /// `LecternBlock.openScreen` on a server-role game: validates lectern has a book,
     /// awards `interact_with_lectern`, records pending open, and clears turn input.
-    pub(in crate::game) fn server_request_lectern(&mut self, pos: [i32; 3]) -> bool {
+    pub(in crate::game) fn server_request_lectern(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) -> bool {
         assert!(
             self.is_logical_server(),
             "server_request_lectern called on Client role"
         );
         let key = (pos[0], pos[1], pos[2]);
         let has_book = matches!(
-            self.world.block_entities.get(&key),
+            lp.common.lv.world.block_entities.get(&key),
             Some(BlockEntity::Lectern(l)) if l.book.is_some()
         );
         if !has_book {
             return false;
         }
-        self.award_custom_stat("interact_with_lectern", 1);
-        self.server.pending_guest_ui.lectern = Some(key);
-        self.server.acting_input = ServerActingInput::default();
+        self.award_custom_stat(lp, "interact_with_lectern", 1);
+        lp.pl.out.pending_ui.lectern = Some(key);
+        lp.pl.action.input = ServerActingInput::default();
         true
     }
 
     /// `Player.openCommandBlock` on a server-role game: validates block entity and
     /// authoritative world block state directly via `pack.assets.registry` (never calls
     /// client-private `block_state_at`), records pending open, and clears turn input.
-    pub(in crate::game) fn server_request_command_block(&mut self, pos: (i32, i32, i32)) {
+    pub(in crate::game) fn server_request_command_block(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: (i32, i32, i32),
+    ) {
         assert!(
             self.is_logical_server(),
             "server_request_command_block called on Client role"
         );
-        if self.common.command_block(pos).is_none() {
+        if self.common.command_block(&lp.common, pos).is_none() {
             return;
         }
-        let state = self.common.world.block(pos.0, pos.1, pos.2);
+        let state = lp.common.lv.world.block(pos.0, pos.1, pos.2);
         if self.common.pack.assets.registry.state(state).is_none() {
             return;
         }
-        self.server.pending_guest_ui.command_block = Some(pos);
-        self.server.acting_input = ServerActingInput::default();
+        lp.pl.out.pending_ui.command_block = Some(pos);
+        lp.pl.action.input = ServerActingInput::default();
     }
 
     /// `AbstractHorse.openCustomInventoryScreen` on a server-role game.
-    pub(in crate::game::server_side) fn server_request_mount_menu(&mut self, index: usize) {
+    pub(in crate::game::server_side) fn server_request_mount_menu(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+    ) {
         assert!(
             self.is_logical_server(),
             "server_request_mount_menu called on Client role"
         );
-        let Some(m) = self.common.entities.mobs.get(index) else {
+        let Some(m) = lp.common.lv.bodies.mobs.get(key) else {
             return;
         };
         if !has_mount_menu(m.species()) {
             return;
         }
-        let mob_id = m.core.id;
-        self.common.station = None;
-        self.common.container = None;
-        self.common.craft_size = 2;
-        self.server.acting_input.use_item = false;
-        self.server.pending_guest_ui.mount = Some(mob_id);
+        let Some(mob_id) = lp.common.lv.store.base(key).map(|base| base.id.get()) else {
+            return;
+        };
+        lp.common.pl.station = None;
+        lp.common.pl.container = None;
+        lp.common.pl.craft_size = 2;
+        lp.pl.action.input.use_item = false;
+        lp.pl.out.pending_ui.mount = Some(mob_id);
     }
 
     /// `ServerboundPlayerCommandPacket::OPEN_INVENTORY` while riding a mount.
-    /// Uses `m.extra.tame && m.alive()` so an invalid mount returns `false` and
+    /// Uses `m.extra.tame && synced.alive()` so an invalid mount returns `false` and
     /// preserves the chest-boat fallback in `packets_server.rs:606-607`.
-    pub(in crate::game::server_side) fn server_open_ridden_mount_menu(&mut self) -> bool {
+    pub(in crate::game::server_side) fn server_open_ridden_mount_menu(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> bool {
         assert!(
             self.is_logical_server(),
             "server_open_ridden_mount_menu called on Client role"
         );
-        let Some(id) = self.common.riding else {
-            return false;
-        };
-        let Some(index) = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .position(|m| m.core.id == id)
+        let Some(key) = self
+            .server_acting_vehicle_id(lp)
+            .and_then(|id| mob_key_of(lp, id))
         else {
             return false;
         };
-        let m = &self.common.entities.mobs[index];
-        if !has_mount_menu(m.species()) || !m.extra.tame || !m.alive() {
+        let Some(m) = lp.common.lv.bodies.mobs.get(key) else {
+            return false;
+        };
+        let Some(synced) = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key) else {
+            return false;
+        };
+        if !has_mount_menu(m.species()) || !m.extra.tame || !synced.alive() {
             return false;
         }
-        self.server_request_mount_menu(index);
+        self.server_request_mount_menu(lp, key);
         true
     }
+}
+
+/// The live entity a wire id names in the installed level.
+pub(in crate::game) fn entity_key_of(
+    lp: &crate::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<EntityKey> {
+    lp.common.lv.store.by_id(EntityId::new(id)?)?.entity_key()
+}
+
+/// The live mob a wire id names in the installed level.
+pub(in crate::game) fn mob_key_of(
+    lp: &crate::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<EntityKey> {
+    entity_key_of(lp, id).filter(|&key| lp.common.lv.bodies.mobs.contains(key))
 }

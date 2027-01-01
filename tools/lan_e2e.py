@@ -14357,9 +14357,11 @@ CHECK_FNS['attack-charge'] = check_attack_charge
 
 def check_ride_seats(host, guest, out):
     """RideCommand.mount forces the ride (startRiding(vehicle, true, true)), so an item display, an
-    armor stand or a marker takes a rider: the guest sits on the vehicle's passenger point (its box
-    height, less the player's 0.6 vehicle attachment), follows it when it is moved, and gets off on top
-    of it on sneak (Entity.getDismountLocationForPassenger); a mob rides a marker the same way."""
+    armor stand takes a rider: the guest sits on the vehicle's passenger point (its box height, less
+    the player's 0.6 vehicle attachment), follows it when it is moved, and gets off on top of it on
+    sneak (Entity.getDismountLocationForPassenger); a marker takes none, since
+    Marker.couldAcceptPassenger() is false and Entity.startRiding checks it before `force`, so the
+    ride fails with the generic "couldn't start riding" error and the mob stays where it was."""
     x, y, z = (int(v // 1) for v in pos_of(host))
     x, z = x + 4, z + 4
     host('command', command=f'fill {x - 2} {y - 1} {z - 2} {x + 6} {y - 1} {z + 2} minecraft:stone')
@@ -14395,10 +14397,10 @@ def check_ride_seats(host, guest, out):
         seen['armor_stand'] = seat('minecraft:armor_stand', ',Invisible:1b', 1.975)
         host('command', command=f'summon minecraft:marker {x + 0.5} {y + 1} {z + 0.5} {{Tags:["ride_seat_mk"]}}')
         host('command', command=f'summon minecraft:zombie {x + 2.5} {y} {z + 0.5} {{NoAI:1b,Tags:["ride_seat_z"]}}')
+        seen['zombie y before'] = host('command', command='data get entity @e[tag=ride_seat_z,limit=1] Pos[1]').get('chat')
         seen['zombie on marker'] = host('command', command='ride @e[tag=ride_seat_z,limit=1] mount @e[tag=ride_seat_mk,limit=1]').get('chat')
         host.wait(5)
-        zombie = host('command', command='data get entity @e[tag=ride_seat_z,limit=1] Pos[1]').get('chat')
-        seen['zombie y'] = zombie
+        seen['zombie y'] = host('command', command='data get entity @e[tag=ride_seat_z,limit=1] Pos[1]').get('chat')
     finally:
         host('command', command='kill @e[tag=ride_seat_z]')
         host('command', command='kill @e[tag=ride_seat_mk]')
@@ -14409,7 +14411,8 @@ def check_ride_seats(host, guest, out):
         assert abs(r['followed']) < 0.01, f'the guest follows the moved {kind}: {seen}'
         # Off on top of the vehicle, then falling to the floor below like any player (10 ticks later).
         assert r['off'] and -0.01 <= r['off_y'] <= r['expected'][1] + 0.01, f'the guest gets off the {kind}: {seen}'
-    assert any('started riding' in line for line in seen['zombie on marker'] or []), f'a mob rides a marker: {seen}'
+    assert any("couldn't start riding" in line for line in seen['zombie on marker'] or []), f'a marker takes no rider: {seen}'
+    assert seen['zombie y before'] and seen['zombie y'] == seen['zombie y before'], f'the zombie stays put: {seen}'
     return seen
 
 

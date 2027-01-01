@@ -18,15 +18,19 @@ fn stack(item: &serde_json::Value) -> ItemStack {
 }
 
 /// One case's block, its block entity and its light (sky, block) over every column around it.
-fn place(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, case: &serde_json::Value) {
+fn place(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    case: &serde_json::Value,
+) {
     let int = |v: &serde_json::Value| v.as_i64().unwrap() as i32;
     let key = (
         int(&case["pos"][0]),
         int(&case["pos"][1]),
         int(&case["pos"][2]),
     );
-    game.world.block_entities.clear();
-    game.world.chunks.clear();
+    lp.common.lv.world.block_entities.clear();
+    lp.common.lv.world.chunks.clear();
     let packed = (int(&case["light"][0]) << 4 | int(&case["light"][1])) as u8;
     for dx in -1..=1 {
         for dz in -1..=1 {
@@ -35,7 +39,7 @@ fn place(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, case: &serde_
             for section in &mut chunk.sections {
                 Arc::make_mut(section).light = Light::Uniform(packed);
             }
-            game.world.chunks.insert(column, Arc::new(chunk));
+            lp.common.lv.world.chunks.insert(column, Arc::new(chunk));
         }
     }
     let registry = game.pack.assets.registry;
@@ -50,11 +54,13 @@ fn place(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, case: &serde_
             .insert(k.clone(), v.as_str().unwrap().to_owned());
     }
     let state = registry.id(&state).unwrap();
-    game.world.set(key.0, key.1, key.2, state).unwrap();
+    lp.common.lv.world.set(key.0, key.1, key.2, state).unwrap();
     // A lit chunk's light storage already includes the source block's own emission.
     let emission = game.res.facts().get(state).emission;
     if emission > packed & 15 {
-        let column = game
+        let column = lp
+            .common
+            .lv
             .world
             .chunks
             .get_mut(&(key.0 >> 4, key.2 >> 4))
@@ -100,7 +106,7 @@ fn place(game: &mut sunrise_client_gameplay::game::ClientGame<'_>, case: &serde_
             }))
         }
     };
-    game.world.block_entities.insert(key, entity);
+    lp.common.lv.world.block_entities.insert(key, entity);
 }
 
 /// `ItemDisplayContext.getSerializedName`.
@@ -129,9 +135,10 @@ fn row(d: BlockItemDraw) -> serde_json::Value {
 
 fn case_rows(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     case: &serde_json::Value,
 ) -> serde_json::Value {
-    place(game, case);
+    place(game, lp, case);
     let c = &case["camera"];
     let camera = glam::DVec3::new(
         c[0].as_f64().unwrap(),
@@ -140,12 +147,12 @@ fn case_rows(
     );
     let mut rows = Vec::new();
     match case["kind"].as_str().unwrap() {
-        "campfire" => game.campfire_items(camera, |d| rows.push(row(d))),
-        "shelf" => game.shelf_items(camera, |d| rows.push(row(d))),
-        "brushable" => game.brushable_items(camera, |d| rows.push(row(d))),
+        "campfire" => game.campfire_items(lp, camera, |d| rows.push(row(d))),
+        "shelf" => game.shelf_items(lp, camera, |d| rows.push(row(d))),
+        "brushable" => game.brushable_items(lp, camera, |d| rows.push(row(d))),
         _ => {
             let partial = case["spin"][2].as_f64().unwrap();
-            game.vault_items(camera, partial, |d| rows.push(row(d)));
+            game.vault_items(lp, camera, partial, |d| rows.push(row(d)));
         }
     }
     serde_json::json!({ "name": case["name"], "submits": rows })
@@ -165,12 +172,14 @@ pub(crate) fn run_block_entity_items_match_the_vanilla_cases() {
         panic!("run by tools/test_block_entity_item_geometry_parity.py");
     };
     with_client_game(|game| {
-        let mut lines = String::new();
-        for line in std::fs::read_to_string(cases).unwrap().lines() {
-            let case: serde_json::Value = serde_json::from_str(line).unwrap();
-            lines += &case_rows(game, &case).to_string();
-            lines.push('\n');
-        }
-        std::fs::write(out, lines).unwrap();
+        game.with_here(|game, lp| {
+            let mut lines = String::new();
+            for line in std::fs::read_to_string(cases).unwrap().lines() {
+                let case: serde_json::Value = serde_json::from_str(line).unwrap();
+                lines += &case_rows(game, lp, &case).to_string();
+                lines.push('\n');
+            }
+            std::fs::write(out, lines).unwrap();
+        });
     });
 }

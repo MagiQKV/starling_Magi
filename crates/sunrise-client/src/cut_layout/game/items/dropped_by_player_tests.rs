@@ -64,21 +64,24 @@ fn with_probe(probe: &Probe, test: impl FnOnce()) {
 }
 
 fn hold(game: &mut sunrise_gameplay::game::ServerGame<'_>, item: &str, count: u32) {
-    game.server
+    let key = game
+        .server
         .lan
-        .as_mut()
+        .as_ref()
         .unwrap()
         .hub
-        .update_guest(12, |guest| {
-            guest.inventory[guest.selected] = Some(ItemStack::new(item, count));
-        })
-        .unwrap();
+        .guest(12)
+        .unwrap()
+        .player;
+    let common = &mut game.server.players.get_mut(key).unwrap().common;
+    common.inventory[common.selected] = Some(ItemStack::new(item, count));
 }
 
 /// Guest 12's selected stack's count, and its menu state (bumped by a full inventory send).
 fn held(game: &sunrise_gameplay::game::ServerGame<'_>) -> (Option<u32>, i32) {
     let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
-    let count = guest.inventory[guest.selected].as_ref().map(|s| s.count);
+    let common = &game.server.players.get(guest.player).unwrap().common;
+    let count = common.inventory[common.selected].as_ref().map(|s| s.count);
     (count, guest.menu_state)
 }
 
@@ -91,56 +94,58 @@ fn a_part_keeps_the_stack_in_the_slot() {
     let probe = Probe::default();
     with_probe(&probe, || {
         with_guests(|game| {
-            let gi = game.guest_index(12).unwrap();
-            let items = game.entities.dropped.len();
+            game.with_turn(|game, lp| {
+                let gi = game.guest_index(12).unwrap();
+                let items = lp.common.lv.bodies.items.iter().len();
 
-            // Refused: nothing leaves the slot, the client is told so.
-            probe.0.lock().unwrap().refuse = true;
-            hold(game, "minecraft:stick", 5);
-            let (_, state) = held(game);
-            let stats = game
-                .as_guest(12, |g| {
-                    (
-                        g.stats.get("dropped", "minecraft:stick"),
-                        g.stats.get("custom", "minecraft:drop"),
-                    )
-                })
-                .unwrap();
-            game.guest_drop_held(gi, 12, true);
-            assert_eq!(held(game), (Some(5), (state + 1) & 0x7FFF));
-            assert_eq!(game.entities.dropped.len(), items);
-            assert_eq!(
-                game.as_guest(12, |g| {
-                    (
-                        g.stats.get("dropped", "minecraft:stick"),
-                        g.stats.get("custom", "minecraft:drop"),
-                    )
-                })
-                .unwrap(),
-                stats
-            );
-            {
-                let heard = probe.0.lock().unwrap();
-                assert_eq!(heard.drops, [(12, "minecraft:stick".to_owned(), 5, true)]);
-                assert_eq!(heard.tosses, 0);
-            }
+                // Refused: nothing leaves the slot, the client is told so.
+                probe.0.lock().unwrap().refuse = true;
+                hold(game, "minecraft:stick", 5);
+                let (_, state) = held(game);
+                let stats = game
+                    .as_player(lp, 12, |_g, lp| {
+                        (
+                            lp.common.pl.stats.get("dropped", "minecraft:stick"),
+                            lp.common.pl.stats.get("custom", "minecraft:drop"),
+                        )
+                    })
+                    .unwrap();
+                game.guest_drop_held(lp, gi, 12, true);
+                assert_eq!(held(game), (Some(5), (state + 1) & 0x7FFF));
+                assert_eq!(lp.common.lv.bodies.items.iter().len(), items);
+                assert_eq!(
+                    game.as_player(lp, 12, |_g, lp| {
+                        (
+                            lp.common.pl.stats.get("dropped", "minecraft:stick"),
+                            lp.common.pl.stats.get("custom", "minecraft:drop"),
+                        )
+                    })
+                    .unwrap(),
+                    stats
+                );
+                {
+                    let heard = probe.0.lock().unwrap();
+                    assert_eq!(heard.drops, [(12, "minecraft:stick".to_owned(), 5, true)]);
+                    assert_eq!(heard.tosses, 0);
+                }
 
-            // Allowed: one item is thrown and `item_toss` hears it.
-            probe.0.lock().unwrap().refuse = false;
-            game.guest_drop_held(gi, 12, false);
-            assert_eq!(held(game).0, Some(4));
-            assert_eq!(game.entities.dropped.len(), items + 1);
-            {
-                let heard = probe.0.lock().unwrap();
-                assert_eq!(heard.drops.len(), 2);
-                assert_eq!(heard.tosses, 1);
-            }
+                // Allowed: one item is thrown and `item_toss` hears it.
+                probe.0.lock().unwrap().refuse = false;
+                game.guest_drop_held(lp, gi, 12, false);
+                assert_eq!(held(game).0, Some(4));
+                assert_eq!(lp.common.lv.bodies.items.iter().len(), items + 1);
+                {
+                    let heard = probe.0.lock().unwrap();
+                    assert_eq!(heard.drops.len(), 2);
+                    assert_eq!(heard.tosses, 1);
+                }
 
-            // An item without the Part drops unasked.
-            hold(game, "minecraft:stone", 1);
-            game.guest_drop_held(gi, 12, false);
-            assert_eq!(held(game).0, None);
-            assert_eq!(probe.0.lock().unwrap().drops.len(), 2);
+                // An item without the Part drops unasked.
+                hold(game, "minecraft:stone", 1);
+                game.guest_drop_held(lp, gi, 12, false);
+                assert_eq!(held(game).0, None);
+                assert_eq!(probe.0.lock().unwrap().drops.len(), 2);
+            });
         });
     });
 }

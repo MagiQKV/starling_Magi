@@ -1,7 +1,5 @@
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
-};
+use std::{cmp::Reverse, collections::BinaryHeap};
+use sunrise_level::fast_hash::FxHashMap;
 
 pub type Node = [i32; 3];
 
@@ -58,8 +56,8 @@ pub fn find_path(
             * 10.0
     };
     let mut open = BinaryHeap::new();
-    let mut cost: HashMap<Node, u32> = HashMap::new();
-    let mut came: HashMap<Node, Node> = HashMap::new();
+    let mut cost: FxHashMap<Node, u32> = FxHashMap::default(); // LOOKUP
+    let mut came: FxHashMap<Node, Node> = FxHashMap::default(); // LOOKUP
     cost.insert(from, 0);
     open.push(Reverse((h(from) as u32, from)));
     let distance = |n: Node| {
@@ -116,7 +114,7 @@ pub fn find_path(
         .then(|| reconstruct(best, &came, false))
 }
 
-fn reconstruct(end: Node, came: &HashMap<Node, Node>, complete: bool) -> Plan {
+fn reconstruct(end: Node, came: &FxHashMap<Node, Node>, complete: bool) -> Plan {
     let mut nodes = vec![end];
     let mut at = end;
     while let Some(&previous) = came.get(&at) {
@@ -185,8 +183,8 @@ mod tests {
 
     #[derive(Default)]
     struct Terrain {
-        floors: HashMap<(i32, i32), i32>,
-        cells: HashMap<Node, Cell>,
+        floors: FxHashMap<(i32, i32), i32>, // LOOKUP
+        cells: FxHashMap<Node, Cell>,       // LOOKUP
     }
     impl Terrain {
         fn flat(x: std::ops::RangeInclusive<i32>, z: std::ops::RangeInclusive<i32>) -> Self {

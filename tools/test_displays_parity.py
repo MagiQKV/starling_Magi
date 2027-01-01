@@ -28,9 +28,9 @@ RENDER_TESTS = [
 ]
 
 LIB_TESTS = [
-    'text_display::tests::non_unit_quaternion_blend_and_matrix_match_vanilla_26_3_bits',
-    'text_display::tests::negative_width_or_height_culling_box_matches_vanilla_26_3_bits',
-    'text_display::tests::billboard_matrix_matches_vanilla_26_3_bits',
+    'display_render::tests::non_unit_quaternion_blend_and_matrix_match_vanilla_26_3_bits',
+    'display_render::tests::negative_width_or_height_culling_box_matches_vanilla_26_3_bits',
+    'display_render::tests::billboard_matrix_matches_vanilla_26_3_bits',
 ]
 
 CLIENT_TESTS = [

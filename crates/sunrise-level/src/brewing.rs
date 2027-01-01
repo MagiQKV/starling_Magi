@@ -3,12 +3,13 @@
 //! `data/minecraft/recipe/brewing`, potion colours and tooltips, and
 //! `BrewingStandBlockEntity.serverTick`.
 pub use crate::chunk::block_entity::BrewingStand;
+use crate::fast_hash::FxHashSet;
 use crate::{
     items::{ItemStack, Items},
     providers::Providers,
 };
 use serde_json::Value;
-use std::{collections::HashSet, path::Path};
+use std::path::Path;
 use sunrise_world::loot::PackOverlay;
 
 pub use sunrise_game_data::potions::{
@@ -276,11 +277,13 @@ pub fn effect_lines<'a>(
 /// A `PotionIngredient`: item ids plus an optional potion filter.
 #[derive(Clone, Debug)]
 pub struct PotionIngredient {
-    pub items: HashSet<String>,
-    pub potions: Option<HashSet<String>>,
+    // LOOKUP
+    pub items: FxHashSet<String>,
+    // LOOKUP
+    pub potions: Option<FxHashSet<String>>,
 }
 impl PotionIngredient {
-    pub fn parse_potions(v: &Value) -> Option<HashSet<String>> {
+    pub fn parse_potions(v: &Value) -> Option<FxHashSet<String>> {
         match &v["potion_contents"]["potions"] {
             Value::String(s) => Some([s.clone()].into_iter().collect()),
             Value::Array(a) => Some(
@@ -292,8 +295,10 @@ impl PotionIngredient {
         }
     }
     fn parse(v: &Value, items: &Items) -> Self {
-        let mut set = HashSet::new();
-        let add = |s: &str, set: &mut HashSet<String>| match s.strip_prefix('#') {
+        // LOOKUP
+        let mut set = FxHashSet::default();
+        // LOOKUP
+        let add = |s: &str, set: &mut FxHashSet<String>| match s.strip_prefix('#') {
             Some(tag) => set.extend(items.item_tags.get(tag).into_iter().flatten().cloned()),
             None => {
                 set.insert(s.to_owned());
@@ -369,19 +374,21 @@ impl BrewingRecipe {
 pub struct Brewing {
     pub recipes: Vec<BrewingRecipe>,
     /// `RecipePropertySet.BREWING_REAGENTS`.
-    pub reagents: HashSet<String>,
+    pub reagents: FxHashSet<String>, // LOOKUP
     /// Items accepted in the bottle slots (`PotionIngredient.isPotionInput`).
-    pub inputs: HashSet<String>,
+    pub inputs: FxHashSet<String>, // LOOKUP
 }
 impl Brewing {
     /// Build live brewing tables from already-decoded `minecraft:brewing` recipes.
     pub fn from_recipes(recipes: Vec<BrewingRecipe>) -> Self {
         let reagents = recipes
             .iter()
+            // ORDER-FREE: collected into another set
             .flat_map(|r| r.reagent.items.iter().cloned())
             .collect();
         let inputs = recipes
             .iter()
+            // ORDER-FREE: collected into another set
             .flat_map(|r| r.input.items.iter().cloned())
             .chain(std::iter::once("minecraft:glass_bottle".to_owned()))
             .collect();
@@ -506,9 +513,15 @@ impl BrewingStand {
             && let Some(fuel) = self.items[4].as_mut()
             && let Some((uses, speed)) = brewing_fuel(items, fuel)
         {
-            self.fuel = providers.int_value(&uses);
+            let _ = providers;
+            self.fuel =
+                sunrise_world::loot::providers::eval_const_int(items.loot_generation(), &uses);
             self.total_fuel = self.fuel;
-            self.speed = providers.float_value(&speed, 1.0);
+            self.speed = sunrise_world::loot::providers::eval_const_float(
+                items.loot_generation(),
+                &speed,
+                1.0,
+            );
             let remainder = remainder(fuel);
             fuel.count -= 1;
             if fuel.count == 0 {
@@ -671,8 +684,8 @@ mod tests {
         let items = Items::for_tests(Default::default());
         let brewing = Brewing {
             recipes: Vec::new(),
-            reagents: HashSet::new(),
-            inputs: HashSet::new(),
+            reagents: FxHashSet::default(),
+            inputs: FxHashSet::default(),
         };
         let mut fuel = ItemStack {
             damage: 2,
@@ -775,7 +788,7 @@ mod tests {
         let items = Items::for_tests(Default::default());
         let brewing = Brewing {
             reagents: ["minecraft:nether_wart".to_owned()].into_iter().collect(),
-            inputs: HashSet::new(),
+            inputs: FxHashSet::default(),
             recipes: vec![BrewingRecipe {
                 id: "awkward".into(),
                 input: PotionIngredient {
@@ -894,7 +907,7 @@ mod tests {
     #[test]
     fn brewing_stand_brews_after_400_ticks() {
         let mut item_tags = std::collections::HashMap::new();
-        item_tags.insert("x".into(), HashSet::new());
+        item_tags.insert("x".into(), std::collections::HashSet::new());
         let items = Items::for_tests(item_tags);
         let recipe = BrewingRecipe {
             id: "awkward".into(),
@@ -910,7 +923,7 @@ mod tests {
         };
         let brewing = Brewing {
             reagents: ["minecraft:nether_wart".to_owned()].into_iter().collect(),
-            inputs: HashSet::new(),
+            inputs: FxHashSet::default(),
             recipes: vec![recipe],
         };
         let providers = Providers::empty();
@@ -976,7 +989,7 @@ mod tests {
         let items = Items::for_tests(std::collections::HashMap::new());
         let brewing = Brewing {
             reagents: ["minecraft:nether_wart".to_owned()].into_iter().collect(),
-            inputs: HashSet::new(),
+            inputs: FxHashSet::default(),
             recipes: vec![BrewingRecipe {
                 id: "awkward".into(),
                 input: PotionIngredient {

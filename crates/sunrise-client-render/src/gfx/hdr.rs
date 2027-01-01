@@ -53,7 +53,11 @@ const NAMES: [(Output, &str); 2] = [(Output::Pq, "pq"), (Output::ScRgb, "scrgb")
 /// The HDR output `caps` can present: HDR10 where offered, else scRGB.
 /// `SUNRISE_HDR_OUTPUT=pq` or `scrgb` allows only that one.
 pub fn output(caps: &wgpu::SurfaceCapabilities) -> Option<Output> {
-    pick(caps, std::env::var("SUNRISE_HDR_OUTPUT").ok().as_deref())
+    // A Sunrise switch: a game built without `sunrise-extras` reads none.
+    pick(
+        caps,
+        crate::options_ui::extras_env("SUNRISE_HDR_OUTPUT").as_deref(),
+    )
 }
 fn pick(caps: &wgpu::SurfaceCapabilities, only: Option<&str>) -> Option<Output> {
     NAMES
@@ -65,14 +69,14 @@ fn pick(caps: &wgpu::SurfaceCapabilities, only: Option<&str>) -> Option<Output> 
 /// The HDR output an offscreen renderer (`--offscreen`) offers: it has no display to ask, so
 /// only the one `SUNRISE_HDR_OUTPUT` names, for HDR screenshots without an HDR display.
 pub fn offscreen_output() -> Option<Output> {
-    named(std::env::var("SUNRISE_HDR_OUTPUT").ok().as_deref())
+    named(crate::options_ui::extras_env("SUNRISE_HDR_OUTPUT").as_deref())
 }
 /// What an offscreen renderer's display reports: nothing, or for a test of Auto without an
 /// HDR display, the system's HDR as the file `SUNRISE_HDR_DISPLAY` names says it now (`on` or
 /// `off`), read at each poll as the system is.
 pub(super) fn offscreen_display() -> super::DisplayReading {
-    let said =
-        std::env::var_os("SUNRISE_HDR_DISPLAY").and_then(|file| std::fs::read_to_string(file).ok());
+    let said = crate::options_ui::extras_env_os("SUNRISE_HDR_DISPLAY")
+        .and_then(|file| std::fs::read_to_string(file).ok());
     super::DisplayReading {
         luminance: None,
         hdr: match said.as_deref().map(str::trim) {
@@ -81,6 +85,10 @@ pub(super) fn offscreen_display() -> super::DisplayReading {
             _ => None,
         },
     }
+}
+/// `SUNRISE_HDR_DEBUG`, in a game built with `sunrise-extras`.
+pub(crate) fn debug_switch() -> Option<String> {
+    crate::options_ui::extras_env("SUNRISE_HDR_DEBUG")
 }
 fn named(name: Option<&str>) -> Option<Output> {
     NAMES
@@ -251,7 +259,7 @@ impl Hdr {
         output: Output,
         coverage: bool,
     ) -> Self {
-        let debug = std::env::var("SUNRISE_HDR_DEBUG").ok();
+        let debug = debug_switch();
         Self::with_debug(device, queue, format, output, coverage, debug.as_deref())
     }
 

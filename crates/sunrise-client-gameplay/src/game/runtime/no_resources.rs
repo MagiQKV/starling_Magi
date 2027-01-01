@@ -6,7 +6,7 @@
 use super::*;
 use sunrise_client::{
     no_resources::{Action, NoResources},
-    window::{GuiSize, PointerProjection, PointerSample, PointerSpace},
+    window::{GuiFrame, PointerSample, PointerSpace},
 };
 use winit::event::MouseButton;
 
@@ -17,6 +17,8 @@ struct Missing {
     screen: NoResources,
     pointer: PointerSample,
     window_pointer_space: std::cell::OnceCell<PointerSpace>,
+    safe_area: Option<([u32; 2], sunrise_hooks::Insets)>,
+    margin_press: bool,
     api: sunrise_client::graphics::GraphicsApi,
     settings: Settings,
     error: Option<Box<dyn std::error::Error>>,
@@ -44,6 +46,8 @@ pub fn show(looked_in: &std::path::Path, settings: &Settings) -> Result<()> {
         screen: NoResources::new(looked_in, sunrise_hooks::engine::get_the_game()),
         pointer: PointerSample::default(),
         window_pointer_space: std::cell::OnceCell::new(),
+        safe_area: None,
+        margin_press: false,
         api: settings.sunrise.api,
         settings: settings.clone(),
         error: None,
@@ -60,9 +64,22 @@ impl Missing {
             .map_or([1280, 720], |r| [r.config.width, r.config.height])
     }
 
+    #[allow(dead_code)]
     fn projected_pointer(&self) -> sunrise_client::window::GuiPointer {
-        let inputs = self.settings.gui_scale_inputs();
-        let size = self.size();
+        self.gui_frame().pointer_to_gui(self.pointer)
+    }
+
+    #[inline(always)]
+    fn gui_frame(&self) -> GuiFrame {
+        self.gui_frame_for(self.size())
+    }
+
+    #[inline(always)]
+    fn gui_frame_for(&self, size: [u32; 2]) -> GuiFrame {
+        let insets = self
+            .safe_area
+            .filter(|(target, _)| *target == size)
+            .map(|(_, insets)| insets);
         let window = self.window.as_deref().map_or_else(
             || PointerSpace::new(size, 1.0),
             |window| {
@@ -71,11 +88,9 @@ impl Missing {
                     .get_or_init(|| PointerSpace::from_window(window))
             },
         );
-        PointerProjection {
-            gui: GuiSize::new(size, inputs.requested, inputs.unicode),
-            window,
-        }
-        .project_pointer(self.pointer)
+        self.settings
+            .gui_frame_with_insets(size, insets)
+            .with_pointer_space(window)
     }
 
     /// `f` over a Ui of the window's size, the cursor where the pointer is.
@@ -92,10 +107,15 @@ impl Missing {
     }
 
     fn draw(&mut self) {
-        let mut batch = HudBatch::new(self.size(), self.settings.gui_scale_inputs());
-        self.with_ui(&mut batch, self.projected_pointer().pixel(), |ui| {
-            self.screen.draw(ui)
-        });
+        if self.renderer.is_some() {
+            let target = self.size();
+            self.safe_area =
+                sunrise_hooks::engine::safe_area(target).map(|insets| (target, insets));
+        }
+        let frame = self.gui_frame();
+        let mut batch = HudBatch::for_frame(&frame);
+        let hover = frame.hover(frame.pointer_to_gui(self.pointer));
+        self.with_ui(&mut batch, hover, |ui| self.screen.draw(ui));
         let Some(renderer) = &mut self.renderer else {
             return;
         };
@@ -113,10 +133,12 @@ impl Missing {
     }
 
     fn click(&mut self, event_loop: &ActiveEventLoop) {
-        let mut batch = HudBatch::new(self.size(), self.settings.gui_scale_inputs());
-        match self.with_ui(&mut batch, self.projected_pointer().subpixel(), |ui| {
-            self.screen.click(ui)
-        }) {
+        let frame = self.gui_frame();
+        let cursor = frame.pointer_to_gui(self.pointer).subpixel();
+        if !frame.contains(cursor) {
+            return;
+        }
+        match self.screen.click(&self.gui.atlas, frame, cursor) {
             Some(Action::Open(address)) => packs::open_uri(address),
             Some(Action::Quit) => event_loop.exit(),
             None => {}
@@ -188,10 +210,25 @@ impl ApplicationHandler for Missing {
                 window.request_redraw();
             }
             WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.margin_press = self.safe_area.is_some() && {
+                    let frame = self.gui_frame();
+                    !frame.contains(frame.pointer_to_gui(self.pointer).subpixel())
+                };
+            }
+            WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
-            } => self.click(event_loop),
+            } => {
+                if !std::mem::take(&mut self.margin_press) {
+                    self.click(event_loop);
+                }
+            }
+            WindowEvent::Focused(false) => self.margin_press = false,
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape) =>

@@ -115,7 +115,7 @@ mod tests {
         copy_on_death: false,
         sync_codec: Some(AttachmentSyncCodec {
             encode: |n, _, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-            decode: |tag, _| match tag.get(&"n".into()) {
+            decode: |tag, _| match tag.get_str("n") {
                 Some(Tag::Int(n)) => Ok(*n),
                 _ => Err(AttachmentError::Decode),
             },
@@ -211,7 +211,7 @@ mod tests {
             copy_on_death: false,
             sync_codec: Some(AttachmentSyncCodec {
                 encode: |n, _, _| Ok(Some([("n".into(), Tag::Int(n / 10))].into())),
-                decode: |c, _| match c.get(&"n".into()) {
+                decode: |c, _| match c.get_str("n") {
                     Some(Tag::Int(n)) => Ok(*n * 10),
                     _ => Err(AttachmentError::Decode),
                 },

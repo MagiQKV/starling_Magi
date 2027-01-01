@@ -9,7 +9,7 @@ AbstractNautilus.doPlayerRide	inline	crates/sunrise-gameplay/src/game/mobs/nauti
 AbstractNautilus.getNautilusRestrictionRadius	port	crates/sunrise-sim/src/mobs/nautilus.rs::restriction_radius	ticked in #3512; `AbstractNautilus.getNautilusRestrictionRadius` is cited at crates/sunrise-client/src/mobs/nautilus.rs:231
 AbstractNautilus.checkRestriction	port	crates/sunrise-sim/src/mobs/nautilus.rs::check_restriction	ticked in #3512; `AbstractNautilus.checkRestriction` is cited at crates/sunrise-client/src/mobs/nautilus.rs:240
 AbstractNautilus.applyEffects	inline	crates/sunrise-sim/src/mobs/nautilus.rs::ai_step	the rider gets breath of the nautilus for 60 ticks, refreshed every 40 ticks
-AbstractNautilus.onPlayerJump	port	crates/sunrise-sim/src/mobs/nautilus.rs::on_player_jump	a saddled nautilus out of its dash cooldown keeps the bar's scale on the rider (`PlayerRideableJumping.getPlayerJumpPendingScale`, 0.4 to 1.0), and the host's own ride charges the same scale through `game/mobs/mounts.rs::Game::charge_mount_jump`
+AbstractNautilus.onPlayerJump	port	crates/sunrise-sim/src/mobs/nautilus.rs::on_player_jump	a saddled nautilus out of its dash cooldown keeps the bar's scale on the rider (`PlayerRideableJumping.getPlayerJumpPendingScale`, 0.4 to 1.0), and the host's own ride charges the same scale through `game/mobs/mounts_common.rs::charge_mount_jump_state`
 AbstractNautilus.executeRidersJump	port	crates/sunrise-sim/src/mobs/nautilus.rs::dash	gap: minor: the push leaves out getBlockSpeedFactor (soul sand, honey); 1.2 in water, 0.5 on land, 40 tick cooldown, dashing flag
 AbstractNautilus.handleStartJump	inline	crates/sunrise-sim/src/mobs/nautilus.rs::on_player_jump	START_RIDING_JUMP's scale goes to the pending jump there, and the dash it starts is `executeRidersJump` in the same file, which raises DASH (`flag2`) and queues the dash sound for the next tick (scratch[1]); no game event
 AbstractNautilus.onSyncedDataUpdated	skip:other		client mirror of the dash flag; the nautilus keeps its own dash clock (anim_ticks) and the jump bar uses mount.jump_ticks
@@ -26,7 +26,7 @@ Nautilus.getAmbientSound	port	crates/sunrise-sim/src/mobs/nautilus.rs::sounds	by
 Nautilus.getHurtSound	port	crates/sunrise-sim/src/mobs/nautilus.rs::sounds	by age and by under water or on land
 Nautilus.getDeathSound	port	crates/sunrise-sim/src/mobs/nautilus.rs::sounds	by age and by under water or on land
 Nautilus.playEatingSound	port	crates/sunrise-sim/src/mobs/nautilus.rs::eat_sound	baby and adult eat sounds
-Nautilus.baseTick	inline	crates/sunrise-sim/src/mobs/ai.rs::base_tick	NoAI skips custom supply and uses superclass Breath/drown; gap: minor: the normal handler still uses generic needs_water air so damage is drown instead of dry_out
+Nautilus.baseTick	inline	crates/sunrise-sim/src/mobs/ai/base_tick.rs::base_tick	NoAI skips custom supply and uses superclass Breath/drown; gap: minor: the normal handler still uses generic needs_water air so damage is drown instead of dry_out
 NautilusAi.initCoreActivity	inline	crates/sunrise-sim/src/mobs/nautilus.rs::register	panic 1.6 is a goal; the look and move sinks are the generic controls and the cooldown counters tick in ai_step
 NautilusAi.initIdleActivity	inline	crates/sunrise-sim/src/mobs/nautilus.rs::register	gap: minor: breed 0.4, tempt 1.3, swim stroll 1.0 and the target pick (find_target), but SetWalkTargetFromLookTarget is not ported so it does not swim toward what it looks at
 NautilusAi.initFightActivity	inline	crates/sunrise-sim/src/mobs/nautilus.rs::register	the Charge goal: speed 0.6, 12 block range, 80 tick cooldown, only without love or temptation
@@ -86,7 +86,7 @@ Pig.tickRidden	inline	crates/sunrise-sim/src/mobs/equine.rs::ridden_step	turns t
 Pig.getRiddenSpeed	inline	crates/sunrise-sim/src/mobs/equine.rs::ridden_step	movement speed times 0.225 times the boost factor
 Pig.getBreedOffspring	port	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::breed	gap: minor: the baby always takes the first parent's variant, not either parent's by a coin
 Pig.getLeashOffset	port	crates/sunrise-sim/src/mobs/leash.rs::leash_offset	0.6 of the eye height, the default width/2 forwards
-Pig.getSoundSet	inline	crates/sunrise-sim/src/mobs/ai.rs::inherited_voice_sounds	gap: player: only the baby or adult classic sounds are used, so mini and big sound variants (chosen and saved) never sound different
+Pig.getSoundSet	inline	crates/sunrise-sim/src/mobs/ai/social.rs::inherited_voice_sounds	gap: player: only the baby or adult classic sounds are used, so mini and big sound variants (chosen and saved) never sound different
 Pig.finalizeSpawn	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::finalize	variant by biome tag and a random sound variant
 PigSoundVariants.bootstrap	skip:data		sound variant registry; entries come from the world's registry (VariantTables)
 PigVariants.bootstrap	skip:data		variant registry; the variants and their biome tags are read from data
@@ -132,7 +132,7 @@ Sheep.applyImplicitComponent	inline	crates/sunrise-sim/src/entity_nbt.rs::apply_
 Sheep.isSheared	skip:other		reads extra.sheared
 Sheep.setSheared	skip:other		writes extra.sheared (shear, regrow and nbt set it directly)
 Sheep.getBreedOffspring	port	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::breed	gap: player: a lamb always takes the first parent's wool colour; vanilla mixes the two (red and blue give purple)
-Sheep.ate	port	crates/sunrise-sim/src/mobs/ai.rs::ate	wool grows back and a lamb ages up by 60 seconds
+Sheep.ate	port	crates/sunrise-sim/src/mobs/ai/social.rs::ate	wool grows back and a lamb ages up by 60 seconds
 Sheep.finalizeSpawn	port	crates/sunrise-sim/src/mobs/finalize.rs::Ctx::finalize	wool colour from the biome's climate (farm::sheep_color)
 SheepColorSpawnRules.commonColors	inline	crates/sunrise-sim/src/mobs/farm.rs::sheep_color	the 82 weight tail: the common colour, pink one time in 500
 SheepColorSpawnRules.getSheepColorConfiguration	port	crates/sunrise-sim/src/mobs/farm.rs::sheep_color	the three climate tables; the climate itself is picked in Ctx::finalize from the warm and cold farm animal tags
@@ -146,8 +146,8 @@ Sniffer.onDiggingStart	inline	crates/sunrise-sim/src/mobs/animal_brain.rs::trans
 Sniffer.dropSeed	inline	crates/sunrise-sim/src/mobs/sniffer.rs::ai_step	gift loot sniffer_digging at the head block and the drop seed sound when the tick comes
 Sniffer.storeExploredPosition	inline	crates/sunrise-sim/src/mobs/animal_brain.rs::B::do_stop	the on-pos is put in front of the explored list, kept to 20
 Sniffer.jumpFromGround	port	crates/sunrise-sim/src/mobs/living.rs::jump_from_ground	the sniffer arm: a hop the move control asked for, from under 0.1 a tick of ground speed, adds moveRelative(0.1, forward)
-Sniffer.mobInteract	inline	crates/sunrise-sim/src/mobs/ai.rs::eating_sound	the eating sound plays when the food was taken (feed_animal)
-Sniffer.playEatingSound	port	crates/sunrise-sim/src/mobs/ai.rs::eating_sound	Species::Sniffer arm: entity.sniffer.eat with pitch 0.8 to 1.2
+Sniffer.mobInteract	inline	crates/sunrise-sim/src/mobs/ai/social.rs::eating_sound	the eating sound plays when the food was taken (feed_animal)
+Sniffer.playEatingSound	port	crates/sunrise-sim/src/mobs/ai/social.rs::eating_sound	Species::Sniffer arm: entity.sniffer.eat with pitch 0.8 to 1.2
 Sniffer.playSearchingSound	port	crates/sunrise-client-gameplay/src/game/mobs/sniffers.rs::Game::tick_sniffer_client	searching sound every 20 ticks while searching, near any player
 Parrot.canBeABaby	port	crates/sunrise-sim/src/mobs/species.rs::can_be_a_baby	the false arm: a parrot with a negative Age is an adult, and its getVoicePitch is the plain range
 ZombieNautilus.canBeABaby	port	crates/sunrise-sim/src/mobs/species.rs::can_be_a_baby	the false arm: a zombie nautilus with a negative Age is an adult

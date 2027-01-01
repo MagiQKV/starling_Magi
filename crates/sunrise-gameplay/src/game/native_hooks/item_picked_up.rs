@@ -12,11 +12,12 @@ impl crate::game::ServerGame<'_> {
     /// lifts the items out of the level, it reads as unavailable. Server-side.
     pub(in crate::game) fn native_item_picked_up(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         item: ItemEntityRef,
         can_pickup: &mut TriState,
     ) {
-        self.fire_item_picked_up(player, item, can_pickup);
+        self.fire_item_picked_up(lp, player, item, can_pickup);
     }
 
     /// `player` picked up all or part of the stack of the ground item entity
@@ -35,12 +36,13 @@ impl crate::game::ServerGame<'_> {
     /// the whole stack. Server-side.
     pub(in crate::game) fn native_item_picked_up_post(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         item: ItemEntityRef,
         original: &ItemStack,
         remaining: &mut Option<ItemStack>,
     ) {
-        self.fire_item_picked_up_post(player, item, original, remaining);
+        self.fire_item_picked_up_post(lp, player, item, original, remaining);
     }
 
     /// The item entity `id` as the hooks name it. It need not be in the
@@ -48,6 +50,10 @@ impl crate::game::ServerGame<'_> {
     /// handle reads cannot find.
     pub(in crate::game) fn native_item_handle(&self, id: u32) -> Option<ItemEntityRef> {
         let epoch = self.common.native_lifecycle.epoch()?;
-        Some(ItemEntityRef::new(EntityRef::new(epoch, id)))
+        Some(ItemEntityRef::new(EntityRef::new(
+            epoch,
+            mod_api::EntityId::new(id)?,
+            mod_api::Incarnation::ENTITY,
+        )))
     }
 }

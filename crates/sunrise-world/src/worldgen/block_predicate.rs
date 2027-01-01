@@ -78,7 +78,7 @@ pub enum BlockPredicate {
         offset: [i32; 3],
     },
     MatchingBlocks {
-        states: Arc<BTreeSet<BlockStateId>>,
+        states: Arc<BTreeSet<BlockStateId>>, // LOOKUP
         offset: [i32; 3],
     },
     MatchingBlockTag {

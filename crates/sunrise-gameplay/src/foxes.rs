@@ -1,149 +1,141 @@
 //! Foxes and dolphins: what they take from the ground and where they go for it, on `MobLevel`.
 use crate::mob_level::MobLevel;
-use sunrise_core::geometry::Vec3;
-use sunrise_gameplay_common::item_areas::ItemAreas;
-use sunrise_sim::mobs::{
-    Species, dolphin,
-    equip::Slot,
-    finalize::{self, set_drop_chance, set_item_stack},
-    fox,
+use sunrise_core::geometry::{Aabb, Vec3};
+use sunrise_sim::{
+    mobs::{
+        Species, dolphin,
+        equip::Slot,
+        finalize::{self, set_drop_chance, set_item_stack},
+        fox, mob_read,
+    },
+    store::key::EntityKey,
 };
+
+/// The keys of the level's mobs of one species, as they are before this tick's pickups.
+fn mobs_of(level: &mut impl MobLevel, species: Species) -> Vec<EntityKey> {
+    level.parts().mobs.species_keys(species)
+}
+
+/// A ticked, living, kept mob's wire id, its pickup reach (`Mob.aiStep`: its box grown by (1, 0, 1)) and `canPickUpLoot`.
+fn looter(level: &mut impl MobLevel, key: EntityKey) -> Option<(u32, Aabb, bool)> {
+    if !level.was_ticked(key) {
+        return None;
+    }
+    let p = level.parts();
+    let r = mob_read(p.mobs, p.store, key)?;
+    if !r.synced.alive() || r.base.is_removed() {
+        return None;
+    }
+    Some((
+        r.base.id.get(),
+        r.mob.bounds(r.base).inflate(Vec3::new(1.0, 0.0, 1.0)),
+        r.mob.can_pick_up_loot(),
+    ))
+}
 
 /// `Fox.ALLOWED_ITEMS` and the looting block of `Mob.aiStep` for foxes, once a tick.
 pub fn tick_foxes(level: &mut impl MobLevel) {
     let griefing = level.mob_griefing();
-    let mut near = ItemAreas::default();
-    for i in 0..level.parts().mobs.len() {
-        let (id, reach, can_loot) = {
-            let p = level.parts();
-            let m = &p.mobs[i];
-            if m.species() != Species::Fox
-                || !m.alive()
-                || m.removed
-                || !p.ticked.contains(&m.core.id)
-            {
-                continue;
-            }
-            // `Mob.aiStep`: the items in the box grown by (1, 0, 1), in order.
-            (
-                m.core.id,
-                m.bounds().inflate(Vec3::new(1.0, 0.0, 1.0)),
-                m.can_pick_up_loot(),
-            )
+    for key in mobs_of(level, Species::Fox) {
+        let Some((id, reach, can_loot)) = looter(level, key) else {
+            continue;
         };
-        if can_loot && level.entity_grief(id, griefing) && {
-            let p = level.parts();
-            near.may_meet(p.dropped, p.next_entity, reach)
-        } {
-            let mut j = 0;
-            while j < level.parts().dropped.len() {
+        if can_loot && level.entity_grief(id, griefing) {
+            let near = level.parts().dropped_in(reach);
+            for item_key in near {
                 let p = level.parts();
-                let e = &p.dropped[j];
-                if e.pickup_delay > 0 || e.stack.count == 0 || !reach.intersects(e.bounds()) {
-                    j += 1;
+                let (Some(e), Some(m)) = (p.dropped.get(item_key), p.mobs.get(key)) else {
+                    continue;
+                };
+                if e.pickup_delay > 0 || e.stack.count == 0 {
                     continue;
                 }
                 let item_food = fox_food(p.items, &e.stack.item);
-                let held_food = p.mobs[i]
+                let held_food = m
                     .extra
                     .main_hand_id()
                     .is_some_and(|held| fox_food(p.items, held));
-                if !fox::can_hold_item(&p.mobs[i], item_food, held_food) {
-                    j += 1;
+                if !fox::can_hold_item(m, item_food, held_food) {
                     continue;
                 }
-                // The entity is discarded: the next one is at `j` now.
-                fox_pick_up(level, i, j);
+                fox_pick_up(level, key, item_key);
             }
         }
         // `FoxSearchForItemsGoal`: the first allowed item within 8 blocks.
         let p = level.parts();
-        let area = p.mobs[i].bounds().inflate(Vec3::new(8.0, 8.0, 8.0));
-        let at = if near.may_meet(p.dropped, p.next_entity, area) {
-            p.dropped
-                .iter()
-                .find(|e| e.pickup_delay == 0 && e.health > 0 && area.intersects(e.bounds()))
-                .map(|e| [e.core.position.x, e.core.position.y, e.core.position.z])
-        } else {
-            None
+        let Some(area) = p
+            .mobs
+            .get(key)
+            .zip(p.store.base(key))
+            .map(|(m, base)| m.bounds(base).inflate(Vec3::new(8.0, 8.0, 8.0)))
+        else {
+            continue;
         };
-        fox::set_item_at(&mut p.mobs[i], at);
+        let at = p.dropped_in(area).into_iter().find_map(|near| {
+            let e = p.dropped.get(near)?;
+            let at = p.store.base(near)?.position();
+            (e.pickup_delay == 0 && e.health > 0).then_some([at.x, at.y, at.z])
+        });
+        if let Some(m) = p.mobs.get_mut(key) {
+            fox::set_item_at(m, at);
+        }
     }
 }
 
-/// `Dolphin.pickUpItem` in `Mob.aiStep`'s looting block, and the item
-/// `Dolphin.MoveToItemGoal` swims to (`Dolphin.ALLOWED_ITEMS`: no pickup delay, alive, in water).
+/// `Dolphin.pickUpItem` in `Mob.aiStep`'s looting block and the item `Dolphin.MoveToItemGoal` swims to.
 pub fn tick_dolphins(level: &mut impl MobLevel) {
     let griefing = level.mob_griefing();
-    let mut near = ItemAreas::default();
-    for i in 0..level.parts().mobs.len() {
-        let (id, reach, can_loot) = {
-            let p = level.parts();
-            let m = &p.mobs[i];
-            if m.species() != Species::Dolphin
-                || !m.alive()
-                || m.removed
-                || !p.ticked.contains(&m.core.id)
-            {
-                continue;
-            }
-            // `Mob.aiStep`: the items in the box grown by (1, 0, 1); `Dolphin.pickUpItem`
-            // takes the whole stack when the mouth is empty (`Mob.canHoldItem` is true).
-            (
-                m.core.id,
-                m.bounds().inflate(Vec3::new(1.0, 0.0, 1.0)),
-                m.can_pick_up_loot(),
-            )
+    for key in mobs_of(level, Species::Dolphin) {
+        let Some((id, reach, can_loot)) = looter(level, key) else {
+            continue;
         };
-        if can_loot && level.entity_grief(id, griefing) && {
-            let p = level.parts();
-            near.may_meet(p.dropped, p.next_entity, reach)
-        } {
-            let mut j = 0;
-            while j < level.parts().dropped.len() {
+        // `Dolphin.pickUpItem` takes the whole stack when the mouth is empty (`Mob.canHoldItem` is true).
+        if can_loot && level.entity_grief(id, griefing) {
+            let near = level.parts().dropped_in(reach);
+            for item_key in near {
                 let p = level.parts();
-                let e = &p.dropped[j];
-                if e.pickup_delay > 0
-                    || e.stack.count == 0
-                    || !reach.intersects(e.bounds())
-                    || p.mobs[i].extra.main_hand_id().is_some()
-                {
-                    j += 1;
+                let (Some(e), Some(m)) = (p.dropped.get(item_key), p.mobs.get(key)) else {
+                    continue;
+                };
+                if e.pickup_delay > 0 || e.stack.count == 0 || m.extra.main_hand_id().is_some() {
                     continue;
                 }
-                let before = p.dropped[j].clone();
-                level.on_item_pickup(i, &before);
-                let m = &mut level.parts().mobs[i];
-                set_item_stack(m, Slot::MainHand.index(), before.stack.clone());
-                set_drop_chance(m, Slot::MainHand.index(), 2.0);
-                let id = m.core.id;
-                level.take(id, before);
-                level.discard_item(j);
+                let before = e.clone();
+                level.on_item_pickup(key, &before);
+                if let Some(m) = level.parts().mobs.get_mut(key) {
+                    set_item_stack(m, Slot::MainHand.index(), before.stack.clone());
+                    set_drop_chance(m, Slot::MainHand.index(), 2.0);
+                }
+                level.take(id, item_key, &before);
+                level.discard_item(item_key);
             }
         }
         let p = level.parts();
-        let area = p.mobs[i].bounds().inflate(Vec3::new(8.0, 8.0, 8.0));
-        let at = if near.may_meet(p.dropped, p.next_entity, area) {
-            p.dropped
-                .iter()
-                .find(|e| {
-                    e.pickup_delay == 0
-                        && e.health > 0
-                        && area.intersects(e.bounds())
-                        && p.facts
-                            .get(p.world.block(
-                                e.core.position.x.floor() as i32,
-                                e.core.position.y.floor() as i32,
-                                e.core.position.z.floor() as i32,
-                            ))
-                            .fluid
-                            == sunrise_items::blocks::Fluid::Water
-                })
-                .map(|e| [e.core.position.x, e.core.position.y, e.core.position.z])
-        } else {
-            None
+        let Some(area) = p
+            .mobs
+            .get(key)
+            .zip(p.store.base(key))
+            .map(|(m, base)| m.bounds(base).inflate(Vec3::new(8.0, 8.0, 8.0)))
+        else {
+            continue;
         };
-        dolphin::set_item_at(&mut p.mobs[i], at);
+        let at = p.dropped_in(area).into_iter().find_map(|near| {
+            let e = p.dropped.get(near)?;
+            let at = p.store.base(near)?.position();
+            if e.pickup_delay != 0 || e.health <= 0 {
+                return None;
+            }
+            let cell = p.world.block(
+                at.x.floor() as i32,
+                at.y.floor() as i32,
+                at.z.floor() as i32,
+            );
+            (p.facts.get(cell).fluid == sunrise_items::blocks::Fluid::Water)
+                .then_some([at.x, at.y, at.z])
+        });
+        if let Some(m) = p.mobs.get_mut(key) {
+            dolphin::set_item_at(m, at);
+        }
     }
 }
 
@@ -154,16 +146,15 @@ fn fox_food(items: &sunrise_items::items::Items, item: &str) -> bool {
         .is_some_and(|i| i.food.is_some() && i.consumable.is_some())
 }
 
-/// `Fox.pickUpItem`: the extra items drop where it stands, what it held is spat out
-/// ahead of it, and it holds one of the item.
-fn fox_pick_up(level: &mut impl MobLevel, fox_index: usize, item_index: usize) {
-    let (before, at) = {
+/// `Fox.pickUpItem`: the extras drop at its feet, what it held is spat out ahead of it, and it holds one.
+fn fox_pick_up(level: &mut impl MobLevel, fox: EntityKey, item_key: EntityKey) {
+    let (before, fox_id, at) = {
         let p = level.parts();
-        let m = &p.mobs[fox_index];
-        (
-            p.dropped[item_index].clone(),
-            [m.core.position.x, m.core.position.y, m.core.position.z],
-        )
+        let (Some(item), Some(base)) = (p.dropped.get(item_key), p.store.base(fox)) else {
+            return;
+        };
+        let pos = base.position();
+        (item.clone(), base.id.get(), [pos.x, pos.y, pos.z])
     };
     let mut stack = before.stack.clone();
     let count = stack.count;
@@ -175,13 +166,20 @@ fn fox_pick_up(level: &mut impl MobLevel, fox_index: usize, item_index: usize) {
         level.spawn_item_own(rest, at, 10);
     }
     // `spitOutItem(getItemBySlot(MAINHAND))`.
-    let held = finalize::item_stack(&level.parts().mobs[fox_index], Slot::MainHand.index());
+    let (held, look) = level
+        .parts()
+        .mobs
+        .get(fox)
+        .map(|m| {
+            (
+                finalize::item_stack(m, Slot::MainHand.index()),
+                m.view_vector(m.server_old()),
+            )
+        })
+        .unwrap_or_default();
     if let Some(held) = held {
-        let look = level.parts().mobs[fox_index].view_vector();
         let from = [at[0] + look[0], at[1] + 1.0, at[2] + look[2]];
         level.spawn_item_own(held, from, 40);
-        // A listener on the spawn may have put another mob in this slot: its UUID tags the item.
-        let fox_id = level.parts().mobs[fox_index].core.id;
         let id = level.mob_uuid(fox_id);
         if let Some(thrown) = level.just_spawned_item() {
             thrown.thrower = Some(id);
@@ -189,37 +187,38 @@ fn fox_pick_up(level: &mut impl MobLevel, fox_index: usize, item_index: usize) {
         level.play_sound("minecraft:entity.fox.spit", at, 1.0, 1.0);
     }
     // `onItemPickup`, then `setItemSlot(MAINHAND, split(1))`, `setGuaranteedDrop`.
-    level.on_item_pickup(fox_index, &before);
-    let m = &mut level.parts().mobs[fox_index];
-    set_item_stack(m, Slot::MainHand.index(), stack);
-    set_drop_chance(m, Slot::MainHand.index(), 2.0);
-    fox::took_item(m);
-    let id = m.core.id;
+    level.on_item_pickup(fox, &before);
+    if let Some(m) = level.parts().mobs.get_mut(fox) {
+        set_item_stack(m, Slot::MainHand.index(), stack);
+        set_drop_chance(m, Slot::MainHand.index(), 2.0);
+        fox::took_item(m);
+    }
     // `take(entity, count)` and `entity.discard()`.
-    level.take(id, before);
-    level.discard_item(item_index);
+    level.take(fox_id, item_key, &before);
+    level.discard_item(item_key);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mob_level::MobParts;
+    use crate::mob_level::{MobParts, test_store::TestStore};
     use std::sync::Arc;
     use sunrise_items::{
         blocks::BlockFacts,
         items::{ItemStack, Items},
     };
-    use sunrise_level::{fast_hash::FxHashSet, world::World};
+    use sunrise_level::world::World;
     use sunrise_sim::{
         entities::ItemEntity,
-        join_seq::JoinList,
         mobs::{Anim, Brain, Mob, MobType},
+        store::column::SlotColumn,
     };
     use sunrise_world::registry::BlockStateId;
 
     fn kind(id: &str, species: Species) -> Arc<MobType> {
         Arc::new(MobType {
-            type_key: Default::default(),
+            type_key: mod_api::__private::entity_types::vanilla_key(id)
+                .unwrap_or(mod_api::__private::entity_types::MARKER),
             id: id.into(),
             species,
             width: 0.6,
@@ -262,61 +261,31 @@ mod tests {
         })
     }
 
-    fn dropped(stack: ItemStack) -> ItemEntity {
-        let at = Vec3::new(0.5, 64.0, 0.5);
-        ItemEntity {
-            size_answer: None,
-            random: sunrise_core::random::LegacyRandom::new(0),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            core: sunrise_sim::entity_core::EntityCore::new(5, at, Vec3::ZERO),
-            no_gravity: false,
-            thrower: None,
-            target: None,
-            stack,
-            health: 5,
-            fire_ticks: 0,
-            previous: at,
-            ground: sunrise_world::ground_support::GroundState {
-                on_ground: true,
-                ..Default::default()
-            },
-            vertical_collision: false,
-            age: 0,
-            pickup_delay: 0,
-            synced_fire: false,
-            stack_revision: 0,
-            lifespan: ItemEntity::LIFETIME,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-        }
-    }
-
-    /// A level where adding the spat-out item lets a listener move the fox away and put a cow in its slot.
-    struct ListenerLevel {
-        mobs: JoinList<Mob>,
-        dropped: JoinList<ItemEntity>,
-        ticked: FxHashSet<u32>,
+    /// A level that records whose UUID the spat item asks for.
+    struct RecordingLevel {
+        store: TestStore,
+        mobs: SlotColumn<Mob>,
+        dropped: SlotColumn<ItemEntity>,
         items: Items,
         facts: BlockFacts,
         world: World,
         uuids_asked: Vec<u32>,
     }
-    impl MobLevel for ListenerLevel {
+    impl MobLevel for RecordingLevel {
         fn parts(&mut self) -> MobParts<'_> {
             MobParts {
+                store: &self.store.store,
                 mobs: &mut self.mobs,
                 dropped: &mut self.dropped,
                 next_entity: 10,
-                ticked: &self.ticked,
                 items: &self.items,
                 facts: &self.facts,
                 world: &mut self.world,
+                game_time: 0,
             }
+        }
+        fn was_ticked(&self, _key: EntityKey) -> bool {
+            false
         }
         fn mob_griefing(&self) -> bool {
             true
@@ -328,11 +297,8 @@ mod tests {
             &mut self,
             _stack: ItemStack,
             _at: [f64; 3],
-            pickup_delay: i32,
+            _pickup_delay: i32,
         ) -> [f64; 3] {
-            if pickup_delay == 40 {
-                self.mobs[0] = Mob::new(9, kind("minecraft:cow", Species::Cow), Vec3::ZERO, 0.0);
-            }
             [0.0; 3]
         }
         fn just_spawned_item(&mut self) -> Option<&mut ItemEntity> {
@@ -343,33 +309,28 @@ mod tests {
             [id as i32, 0, 0, 0]
         }
         fn play_sound(&mut self, _event: &str, _at: [f64; 3], _volume: f32, _pitch: f32) {}
-        fn on_item_pickup(&mut self, _mob_index: usize, _item: &ItemEntity) {}
-        fn take(&mut self, _collector: u32, _item: ItemEntity) {}
-        fn discard_item(&mut self, index: usize) -> ItemEntity {
-            self.dropped.remove(index)
+        fn on_item_pickup(&mut self, _mob: EntityKey, _item: &ItemEntity) {}
+        fn take(&mut self, _collector: u32, _item_key: EntityKey, _item: &ItemEntity) {}
+        fn discard_item(&mut self, key: EntityKey) {
+            self.store.remove(key);
+            self.dropped.remove(key);
         }
     }
 
-    /// After a spawn listener replaced the fox's slot, the spat item asks the UUID of the mob now there.
+    /// The spat item asks the UUID of the fox that spat it, and the taken berries leave the ground.
     #[test]
-    fn the_spit_asks_the_uuid_of_the_mob_in_the_slot_after_the_spawn() {
-        let mut fox = Mob::new(
-            1,
-            kind("minecraft:fox", Species::Fox),
-            Vec3::new(0.5, 64.0, 0.5),
-            0.0,
-        );
+    fn the_spit_asks_the_uuid_of_the_fox_that_spat() {
+        let at = Vec3::new(0.5, 64.0, 0.5);
+        let mut fox = Mob::new(kind("minecraft:fox", Species::Fox), 0.0);
         set_item_stack(
             &mut fox,
             Slot::MainHand.index(),
             ItemStack::new("minecraft:stick", 1),
         );
-        let mut level = ListenerLevel {
-            mobs: [fox].into_iter().collect(),
-            dropped: [dropped(ItemStack::new("minecraft:sweet_berries", 1))]
-                .into_iter()
-                .collect(),
-            ticked: FxHashSet::default(),
+        let mut level = RecordingLevel {
+            store: TestStore::new(),
+            mobs: SlotColumn::default(),
+            dropped: SlotColumn::default(),
             items: Items::empty(),
             facts: BlockFacts {
                 states: vec![],
@@ -380,8 +341,15 @@ mod tests {
             world: World::new(BlockStateId(0), 0),
             uuids_asked: Vec::new(),
         };
-        fox_pick_up(&mut level, 0, 0);
-        assert_eq!(level.uuids_asked, vec![9]);
+        let fox_key = level.store.spawn_mob(&mut level.mobs, 1, fox, at);
+        let berries = level.store.spawn_item(
+            &mut level.dropped,
+            5,
+            ItemStack::new("minecraft:sweet_berries", 1),
+            at,
+        );
+        fox_pick_up(&mut level, fox_key, berries);
+        assert_eq!(level.uuids_asked, vec![1]);
         assert!(level.dropped.is_empty(), "the berries were taken");
     }
 }

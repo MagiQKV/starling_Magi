@@ -20,20 +20,29 @@ pub mod tests {
         mod_platform::__private::part_tests::install_parts_fixture(&[]).unwrap();
         let first = tempfile::tempdir().unwrap();
         let next = tempfile::tempdir().unwrap();
-        for (root, entity) in [
-            (first.path(), "minecraft:arrow"),
-            (next.path(), "minecraft:egg"),
-        ] {
+        let vanilla = mod_api::__private::entity_types::VANILLA_NAMES;
+        for (root, extra) in [(first.path(), None), (next.path(), Some("test:late"))] {
+            let names: Vec<&str> = vanilla.iter().copied().chain(extra).collect();
+            let entries: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| format!(r#""{name}":{{"protocol_id":{index}}}"#))
+                .collect();
+            let rows: Vec<_> = names
+                .iter()
+                .map(|name| format!(r#""{name}":{{"category":"misc","width":0.25,"height":0.25}}"#))
+                .collect();
             fs::write(
                 root.join("registries.json"),
                 format!(
-                    r#"{{"minecraft:entity_type":{{"entries":{{"{entity}":{{"protocol_id":0}}}}}}}}"#
+                    r#"{{"minecraft:entity_type":{{"entries":{{{}}}}}}}"#,
+                    entries.join(",")
                 ),
             )
             .unwrap();
             fs::write(
                 root.join("entity-types.json"),
-                format!(r#"{{"{entity}":{{"category":"misc","width":0.25,"height":0.25}}}}"#),
+                format!("{{{}}}", rows.join(",")),
             )
             .unwrap();
         }
@@ -51,7 +60,7 @@ pub mod tests {
             mod_api::__private::resolved_entity_type_key("minecraft:arrow"),
             Some(arrow)
         );
-        assert!(mod_api::__private::resolved_entity_type_key("minecraft:egg").is_none());
+        assert!(mod_api::__private::resolved_entity_type_key("test:late").is_none());
     }
 
     /// A mod's live-switch verdict is read once per version of the mod: a later look finds
@@ -1572,7 +1581,7 @@ pub mod tests {
         )
         .unwrap();
 
-        let enabled = std::collections::BTreeSet::from(["runes".into(), "plain".into()]);
+        let enabled = std::collections::BTreeSet::from(["runes".into(), "plain".into()]); // LOOKUP
 
         // Session 1: host starts enabled; toggling it off is restart-bound while an ordinary
         // native mod switches off live.
@@ -1631,7 +1640,7 @@ pub mod tests {
             native: native.clone(),
             ..Default::default()
         };
-        let startup_disabled = std::collections::BTreeSet::from(["horizon_java".into()]);
+        let startup_disabled = std::collections::BTreeSet::from(["horizon_java".into()]); // LOOKUP
         restarted.capture_code_switches(&startup_disabled);
         restarted.select(&f.0, &enabled);
         validate_startup_packages(&restarted).unwrap();
@@ -1657,7 +1666,7 @@ pub mod tests {
             .expect("withheld served mod shows Mods-screen problem");
         assert!(problem.contains("horizon_java"), "{problem}");
 
-        let reenable = std::collections::BTreeSet::new();
+        let reenable = std::collections::BTreeSet::new(); // LOOKUP
         let (effective_reenable, waiting_reenable) = restarted.reconcile_code_switches(&reenable);
         assert_eq!(waiting_reenable, ["horizon_java"]);
         assert!(effective_reenable.contains("horizon_java"));
@@ -1845,7 +1854,8 @@ pub mod tests {
                             amplifier,
                             holder: mod_api::LivingRef::new(mod_api::EntityRef::new(
                                 mod_api::WorldEpoch::new(1),
-                                7,
+                                mod_api::EntityId::new(7).unwrap(),
+                                mod_api::Incarnation::ENTITY,
                             )),
                             health: 10.0,
                             max_health: 20.0,
@@ -2023,6 +2033,22 @@ pub mod tests {
         assert_eq!(validate_entity_type_families(&[package], &general), Ok(()));
     }
 
+    /// A test mob's base under wire id `id`, at `at`.
+    #[cfg(test)]
+    fn mob_base(
+        mob: &sunrise_sim::mobs::Mob,
+        id: u32,
+        at: sunrise_core::geometry::Vec3,
+    ) -> sunrise_sim::store::base::EntityBase {
+        sunrise_sim::store::base::EntityBase::new(
+            mod_api::EntityId::new(id).unwrap(),
+            mob.kind.type_key,
+            [0, 0, 0, id as i32],
+            at,
+            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+        )
+    }
+
     /// A content mod's tameable type (#4031) is its template's mob: a wolf, a
     /// cat or a parrot, tamed and sitting, saves its owner, sitting and its
     /// template's own field (a collar's colour, a parrot's variant) under its
@@ -2041,7 +2067,8 @@ pub mod tests {
         ] {
             let kind = types[id].clone();
             assert_eq!(kind.species, species, "{id}");
-            let mut pet = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let mut pet = Mob::new(kind, 0.0);
+            let pet_base = mob_base(&pet, 1, Vec3::new(0.5, 64.0, 0.5));
             pet.extra.tame = true;
             pet.extra.owner = Some(owner);
             pet.extra.sitting = true;
@@ -2049,9 +2076,11 @@ pub mod tests {
                 Species::Parrot => pet.extra.variant = 2,
                 _ => pet.extra.color = if species == Species::Wolf { 14 } else { 3 },
             }
+            let pet_synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&pet, None);
             let tag = sunrise_sim::entity_nbt::mob_to_nbt(
                 &pet,
-                [0, 0, 0, 1],
+                &pet_base,
+                pet_synced.read(),
                 None,
                 None,
                 |_| None,
@@ -2074,7 +2103,7 @@ pub mod tests {
                 "{id}"
             );
             assert_eq!(get(own.0), Some(own.1), "{id}");
-            let loaded = sunrise_sim::entity_nbt::mob_from_nbt(&tag, &types, 2, None)
+            let (_, loaded, _) = sunrise_sim::entity_nbt::mob_from_nbt(&tag, &types, 2, None)
                 .expect("it loads back");
             assert_eq!(
                 (
@@ -2105,7 +2134,6 @@ pub mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_mods_declared_entity_attributes_reach_spawn_and_the_live_map() {
-        use sunrise_core::geometry::Vec3;
         use sunrise_sim::mobs::Mob;
         use sunrise_world::attributes::entity::Catalog;
 
@@ -2157,8 +2185,12 @@ pub mod tests {
             Arc::new(merged.entity_row("ruby:ghoul").unwrap()),
             &Arc::new(merged.clone()),
         );
-        let ghoul = Mob::new(7, types["ruby:ghoul"].clone(), Vec3::ZERO, 0.0);
-        assert_eq!(ghoul.health, 55.0, "the spawn's health");
+        let ghoul = Mob::new(types["ruby:ghoul"].clone(), 0.0);
+        assert_eq!(
+            sunrise_sim::mobs::MobSyncedWork::for_mob(&ghoul, None).health(),
+            55.0,
+            "the spawn's health"
+        );
         assert_eq!(ghoul.attrs.max_health, 55.0);
         assert_eq!(ghoul.attrs.speed, 0.4);
         assert_eq!(
@@ -2254,7 +2286,7 @@ pub mod tests {
         // never does (`AttributeMap.getSyncableAttributes`).
         living_attributes::set_modifier(&mut map, "zeta:fury", "zeta:mark", 1.0, "add_value", true)
             .unwrap();
-        let synced: std::collections::HashSet<i32> = lan::attributes::syncable(&map)
+        let synced: sunrise_core::fast_hash::FxHashSet<i32> = lan::attributes::syncable(&map) // LOOKUP
             .iter()
             .map(|s| s.attribute)
             .collect();
@@ -2323,7 +2355,6 @@ pub mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_declared_type_spawns_with_its_merged_row_not_its_content_row() {
-        use sunrise_core::geometry::Vec3;
         use sunrise_sim::mobs::Mob;
         use sunrise_world::attributes::entity::Catalog;
 
@@ -2345,9 +2376,10 @@ pub mod tests {
             Arc::new(merged.entity_row("ruby:ghoul").unwrap()),
             &Arc::new(merged.clone()),
         );
-        let ghoul = Mob::new(7, types["ruby:ghoul"].clone(), Vec3::ZERO, 0.0);
+        let ghoul = Mob::new(types["ruby:ghoul"].clone(), 0.0);
         assert_eq!(
-            ghoul.health, 20.0,
+            sunrise_sim::mobs::MobSyncedWork::for_mob(&ghoul, None).health(),
+            20.0,
             "the template's health through the merged row"
         );
         assert_eq!(ghoul.attrs.max_health, 20.0);
@@ -2374,7 +2406,6 @@ pub mod tests {
     #[test]
     fn a_mods_attribute_addition_reaches_new_vanilla_zombies() {
         use mod_api::{Hooks, ModEntry, Registrar, RegistrationContext};
-        use sunrise_core::geometry::Vec3;
         use sunrise_sim::mobs::Mob;
         use sunrise_world::attribute_map::ValueKind;
         use sunrise_world::attributes::entity::Catalog;
@@ -2450,12 +2481,7 @@ pub mod tests {
             modifications,
         );
 
-        let zombie = Mob::new(
-            7,
-            Arc::new(types["minecraft:zombie"].clone()),
-            Vec3::ZERO,
-            0.0,
-        );
+        let zombie = Mob::new(Arc::new(types["minecraft:zombie"].clone()), 0.0);
         assert_eq!(read(&added, "minecraft:luck"), Some(2.5), "the live map");
         assert_eq!(
             zombie.kind.attributes.get("minecraft:luck"),
@@ -2463,7 +2489,11 @@ pub mod tests {
             "the finalize defaults"
         );
         assert_eq!(read(&added, "minecraft:max_health"), Some(20.0));
-        assert_eq!(zombie.health, 20.0, "the spawn's health");
+        assert_eq!(
+            sunrise_sim::mobs::MobSyncedWork::for_mob(&zombie, None).health(),
+            20.0,
+            "the spawn's health"
+        );
         assert_eq!(zombie.attrs.speed, 0.23000000417232513);
         // Types nobody modified keep their rows.
         assert_eq!(
@@ -2561,13 +2591,16 @@ pub mod tests {
         assert_eq!(merchant.species, Species::WanderingTrader);
         assert_eq!(merchant.class_id(), "minecraft:wandering_trader");
         let at = sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-        let trader = Mob::new(1, types["minecraft:wandering_trader"].clone(), at, 0.0);
-        let merchant = Mob::new(2, merchant.clone(), at, 0.0);
+        let trader = Mob::new(types["minecraft:wandering_trader"].clone(), 0.0);
+        let merchant = Mob::new(merchant.clone(), 0.0);
         assert!(merchant.ai.goals.has("Float") && trader.ai.goals.has("Float"));
         let saved = |m: &Mob| {
+            let base = mob_base(m, 2, at);
+            let synced = sunrise_sim::mobs::MobSyncedWork::for_mob(m, None);
             sunrise_sim::entity_nbt::mob_to_nbt(
                 m,
-                [0, 0, 0, 2],
+                &base,
+                synced.read(),
                 None,
                 None,
                 |_| None,
@@ -2586,7 +2619,7 @@ pub mod tests {
             keys(&saved(&trader)),
             "it saves what a trader saves"
         );
-        let loaded =
+        let (_, loaded, _) =
             sunrise_sim::entity_nbt::mob_from_nbt(&tag, &types, 3, None).expect("it loads back");
         assert_eq!(
             (loaded.kind.id.as_str(), loaded.species()),
@@ -2794,7 +2827,7 @@ pub mod tests {
             native: std::sync::Arc::new(native),
             ..Default::default()
         };
-        let enabled = std::collections::BTreeSet::from(["plain".to_owned()]);
+        let enabled = std::collections::BTreeSet::from(["plain".to_owned()]); // LOOKUP
         sources.select(&here, &enabled);
         let generated = content_root(&base, &sources).unwrap();
         assert_ne!(generated.prepared(), base);

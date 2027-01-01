@@ -26,7 +26,7 @@ const NAME: &str = "cut_layout::game::server_side::attachment_sync::transport_te
 
 pub(super) const VALUE_CODEC: AttachmentCodec<i32> = AttachmentCodec {
     encode: |n, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-    decode: |c, _| match c.get(&"n".into()) {
+    decode: |c, _| match c.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(mod_api::AttachmentError::Decode),
     },
@@ -34,7 +34,7 @@ pub(super) const VALUE_CODEC: AttachmentCodec<i32> = AttachmentCodec {
 
 pub(super) const VALUE_SYNC_CODEC: AttachmentSyncCodec<i32> = AttachmentSyncCodec {
     encode: |n, _, _| Ok(Some([("n".into(), Tag::Int(*n))].into())),
-    decode: |c, _| match c.get(&"n".into()) {
+    decode: |c, _| match c.get_str("n") {
         Some(Tag::Int(n)) => Ok(*n),
         _ => Err(mod_api::AttachmentError::Decode),
     },
@@ -43,7 +43,7 @@ pub(super) const VALUE_SYNC_CODEC: AttachmentSyncCodec<i32> = AttachmentSyncCode
 #[cfg(any())]
 const BLOB_CODEC: AttachmentCodec<Vec<u8>> = AttachmentCodec {
     encode: |bytes, _| Ok(Some([("b".into(), Tag::ByteArray(bytes.clone()))].into())),
-    decode: |c, _| match c.get(&"b".into()) {
+    decode: |c, _| match c.get_str("b") {
         Some(Tag::ByteArray(bytes)) => Ok(bytes.clone()),
         _ => Err(mod_api::AttachmentError::Decode),
     },
@@ -52,7 +52,7 @@ const BLOB_CODEC: AttachmentCodec<Vec<u8>> = AttachmentCodec {
 #[cfg(any())]
 const BLOB_SYNC_CODEC: AttachmentSyncCodec<Vec<u8>> = AttachmentSyncCodec {
     encode: |bytes, _, _| Ok(Some([("b".into(), Tag::ByteArray(bytes.clone()))].into())),
-    decode: |c, _| match c.get(&"b".into()) {
+    decode: |c, _| match c.get_str("b") {
         Some(Tag::ByteArray(bytes)) => Ok(bytes.clone()),
         _ => Err(mod_api::AttachmentError::Decode),
     },
@@ -339,7 +339,7 @@ pub(super) fn values_until(c: &mut Connection, holder: Holder, last: i32) -> Vec
                 let message = attachment_sync::decode(reader.rest()).unwrap();
                 if message.holder == holder {
                     seen.extend(message.changes.iter().filter_map(|change| {
-                        match change.value.as_ref()?.get(&"n".into())? {
+                        match change.value.as_ref()?.get_str("n")? {
                             Tag::Int(n) if change.name.to_string().ok()? == "value" => Some(*n),
                             _ => None,
                         }

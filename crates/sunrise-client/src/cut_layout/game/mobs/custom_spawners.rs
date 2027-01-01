@@ -18,9 +18,15 @@ mod tests {
 
     type Log = Arc<Mutex<Vec<String>>>;
 
-    fn set_spawn_rule(game: &mut ServerGame<'_>, name: &str, value: bool) {
+    fn set_spawn_rule(
+        game: &mut ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+        name: &str,
+        value: bool,
+    ) {
         let rule = game.ui.rules.rule(name).unwrap().clone();
         game.set_game_rule(
+            lp,
             &rule,
             sunrise_game_data::gamerules::Value::Bool(value),
             None,
@@ -79,25 +85,27 @@ mod tests {
     #[ignore = "daily"]
     fn custom_spawners_tick_in_list_order_and_a_removed_one_never_ticks() {
         with_game(|game| {
-            game.server.cat.next_tick = 5;
-            game.tick_spawners();
-            assert_eq!(
-                game.server.cat.next_tick, 4,
-                "no listener: vanilla's cat spawner ticks"
-            );
-            let builtins: Vec<_> = game.creatures.custom_spawners[&game.dim]
-                .builtins()
-                .collect();
-            assert_eq!(
-                builtins,
-                [
-                    SpawnerKind::WanderingTrader,
-                    SpawnerKind::Patrol,
-                    SpawnerKind::Cat,
-                    SpawnerKind::VillageSiege,
-                    SpawnerKind::Phantom,
-                ]
-            );
+            game.with_turn(|game, lp| {
+                game.server.cat.next_tick = 5;
+                game.tick_spawners(lp);
+                assert_eq!(
+                    game.server.cat.next_tick, 4,
+                    "no listener: vanilla's cat spawner ticks"
+                );
+                let builtins: Vec<_> = game.creatures.custom_spawners[&lp.common.lv.dim()]
+                    .builtins()
+                    .collect();
+                assert_eq!(
+                    builtins,
+                    [
+                        SpawnerKind::WanderingTrader,
+                        SpawnerKind::Patrol,
+                        SpawnerKind::Cat,
+                        SpawnerKind::VillageSiege,
+                        SpawnerKind::Phantom,
+                    ]
+                );
+            });
         });
         let log = Log::default();
         let mods = ["amod", "bmod"]
@@ -113,17 +121,19 @@ mod tests {
             .into();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                game.server.cat.next_tick = 5;
-                game.set_difficulty_forced(0);
-                game.tick_spawners();
-                set_spawn_rule(game, "spawn_monsters", false);
-                game.tick_spawners();
-                set_spawn_rule(game, "spawn_monsters", true);
-                game.tick_spawners();
-                assert_eq!(
-                    game.server.cat.next_tick, 5,
-                    "the removed cat spawner never ticks"
-                );
+                game.with_turn(|game, lp| {
+                    game.server.cat.next_tick = 5;
+                    game.set_difficulty_forced(lp, 0);
+                    game.tick_spawners(lp);
+                    set_spawn_rule(game, lp, "spawn_monsters", false);
+                    game.tick_spawners(lp);
+                    set_spawn_rule(game, lp, "spawn_monsters", true);
+                    game.tick_spawners(lp);
+                    assert_eq!(
+                        game.server.cat.next_tick, 5,
+                        "the removed cat spawner never ticks"
+                    );
+                });
             });
         });
         let log = log.lock().unwrap();
@@ -219,29 +229,31 @@ mod tests {
         )];
         mod_platform::testing::with_mods(mods.into(), || {
             with_game(|game| {
-                game.native_level_opened(Dim::Overworld);
-                game.native_level_opened(Dim::Nether);
-                // Re-opening an already open level must not fire again.
-                game.native_level_opened(Dim::Overworld);
+                game.with_turn(|game, lp| {
+                    game.native_level_opened(lp, Dim::Overworld);
+                    game.set_root_dim(lp, Dim::Nether).unwrap();
+                    game.set_root_dim(lp, Dim::Overworld).unwrap();
+                    // Re-opening an already open level must not fire again.
+                    game.native_level_opened(lp, Dim::Overworld);
 
-                game.dim = Dim::Overworld;
-                game.tick_custom_spawners();
-                game.tick_custom_spawners();
-                game.dim = Dim::Nether;
-                game.tick_custom_spawners();
+                    game.tick_custom_spawners(lp);
+                    game.tick_custom_spawners(lp);
+                    game.set_root_dim(lp, Dim::Nether).unwrap();
+                    game.tick_custom_spawners(lp);
+                    game.set_root_dim(lp, Dim::Overworld).unwrap();
 
-                // Closing the Nether drops its spawner immediately without touching Overworld.
-                game.dim = Dim::Overworld;
-                game.native_level_closed(Dim::Nether);
-                assert_eq!(nether_drops.load(Ordering::Relaxed), 1);
-                assert_eq!(overworld_drops.load(Ordering::Relaxed), 0);
+                    // Closing the Nether drops its spawner immediately without touching Overworld.
+                    game.native_level_closed(lp, Dim::Nether);
+                    assert_eq!(nether_drops.load(Ordering::Relaxed), 1);
+                    assert_eq!(overworld_drops.load(Ordering::Relaxed), 0);
 
-                // Overworld's spawner keeps its state and continues ticking.
-                game.tick_custom_spawners();
+                    // Overworld's spawner keeps its state and continues ticking.
+                    game.tick_custom_spawners(lp);
 
-                // Closing the world drops Overworld's spawner too.
-                game.native_lifecycle_world_closed();
-                assert_eq!(overworld_drops.load(Ordering::Relaxed), 1);
+                    // Closing the world drops Overworld's spawner too.
+                    game.native_lifecycle_world_closed(lp);
+                    assert_eq!(overworld_drops.load(Ordering::Relaxed), 1);
+                });
             });
         });
 
@@ -282,12 +294,12 @@ mod tests {
         )];
         mod_platform::testing::with_mods(mods.into(), || {
             crate::game::integrated_pair::with_integrated_pair(|pair| {
-                pair.call(|game| {
+                pair.call(|game, lp| {
                     game.common.options.execution_role =
                         sunrise_gameplay_common::game::execution_role::ExecutionRole::Client;
-                    game.init_custom_spawners(Dim::Overworld);
-                    game.tick_spawners();
-                    game.tick_custom_spawners();
+                    game.init_custom_spawners(lp, Dim::Overworld);
+                    game.tick_spawners(lp);
+                    game.tick_custom_spawners(lp);
                     assert!(game.common.creatures.custom_spawners.is_empty());
                 });
             });
@@ -324,26 +336,28 @@ mod tests {
         )];
         mod_platform::testing::with_mods(mods.into(), || {
             with_game(|game| {
-                game.server.cat.next_tick = 5;
-                // `ServerChunkCache.tickChunks` skips the entire chunk-spawning phase
-                // (including `tickCustomSpawners`) in debug worlds, even with `spawn_mobs` on.
-                game.server.world_debug = true;
-                game.tick_spawners();
-                assert_eq!(ticks.load(Ordering::Relaxed), 0);
-                assert_eq!(game.server.cat.next_tick, 5);
+                game.with_turn(|game, lp| {
+                    game.server.cat.next_tick = 5;
+                    // `ServerChunkCache.tickChunks` skips the entire chunk-spawning phase
+                    // (including `tickCustomSpawners`) in debug worlds, even with `spawn_mobs` on.
+                    game.server.world_debug = true;
+                    game.tick_spawners(lp);
+                    assert_eq!(ticks.load(Ordering::Relaxed), 0);
+                    assert_eq!(game.server.cat.next_tick, 5);
 
-                // Outside a debug world, `spawn_mobs = false` also skips custom spawners.
-                game.server.world_debug = false;
-                assert!(game.ui.rules.set("spawn_mobs", RuleValue::Bool(false)));
-                game.tick_spawners();
-                assert_eq!(ticks.load(Ordering::Relaxed), 0);
-                assert_eq!(game.server.cat.next_tick, 5);
+                    // Outside a debug world, `spawn_mobs = false` also skips custom spawners.
+                    game.server.world_debug = false;
+                    assert!(game.ui.rules.set("spawn_mobs", RuleValue::Bool(false)));
+                    game.tick_spawners(lp);
+                    assert_eq!(ticks.load(Ordering::Relaxed), 0);
+                    assert_eq!(game.server.cat.next_tick, 5);
 
-                // Eligible tick: both built-in and owned mod spawners run once.
-                assert!(game.ui.rules.set("spawn_mobs", RuleValue::Bool(true)));
-                game.tick_spawners();
-                assert_eq!(ticks.load(Ordering::Relaxed), 1);
-                assert_eq!(game.server.cat.next_tick, 4);
+                    // Eligible tick: both built-in and owned mod spawners run once.
+                    assert!(game.ui.rules.set("spawn_mobs", RuleValue::Bool(true)));
+                    game.tick_spawners(lp);
+                    assert_eq!(ticks.load(Ordering::Relaxed), 1);
+                    assert_eq!(game.server.cat.next_tick, 4);
+                });
             });
         });
     }
@@ -395,15 +409,17 @@ mod tests {
         ];
         mod_platform::testing::with_mods(mods.into(), || {
             with_game(|game| {
-                game.init_custom_spawners(game.dim);
-                let list = &game.creatures.custom_spawners[&game.dim];
-                assert_eq!(
-                    list.len(),
-                    6,
-                    "five built-ins and the earlier mod's instance"
-                );
-                game.tick_custom_spawners();
-                assert_eq!(ticks.load(Ordering::Relaxed), 1);
+                game.with_turn(|game, lp| {
+                    game.init_custom_spawners(lp, lp.common.lv.dim());
+                    let list = &game.creatures.custom_spawners[&lp.common.lv.dim()];
+                    assert_eq!(
+                        list.len(),
+                        6,
+                        "five built-ins and the earlier mod's instance"
+                    );
+                    game.tick_custom_spawners(lp);
+                    assert_eq!(ticks.load(Ordering::Relaxed), 1);
+                });
             });
         });
     }
@@ -477,23 +493,25 @@ mod tests {
             )];
             mod_platform::testing::with_mods(mods.into(), || {
                 with_game(|game| {
-                    add_real_and_fake(game);
-                    game.world.day_time = 18000;
-                    game.stats.set_phantom_tick(0);
-                    if !remove_phantom {
-                        game.set_difficulty_forced(2);
-                        set_spawn_rule(game, "spawn_mobs", false);
-                        set_spawn_rule(game, "spawn_monsters", false);
-                        set_spawn_rule(game, "spawn_monsters", true);
-                        game.tick_mobs().unwrap(); // No custom spawner ticks while spawn_mobs is off.
-                        set_spawn_rule(game, "spawn_mobs", true);
-                        // The pass is now eligible, but its setting was last refreshed
-                        // with spawn_mobs off: Phantom is skipped and the mod sees false.
-                        game.tick_mobs().unwrap();
-                        // A difficulty update refreshes the setting even in Peaceful.
-                        game.set_difficulty_forced(0);
-                    }
-                    game.tick_mobs().unwrap();
+                    game.with_turn(|game, lp| {
+                        add_real_and_fake(game, lp);
+                        game.set_day_time(&lp.common.lv, 18000);
+                        lp.common.pl.stats.set_phantom_tick(0);
+                        if !remove_phantom {
+                            game.set_difficulty_forced(lp, 2);
+                            set_spawn_rule(game, lp, "spawn_mobs", false);
+                            set_spawn_rule(game, lp, "spawn_monsters", false);
+                            set_spawn_rule(game, lp, "spawn_monsters", true);
+                            game.tick_mobs(lp).unwrap(); // No custom spawner ticks while spawn_mobs is off.
+                            set_spawn_rule(game, lp, "spawn_mobs", true);
+                            // The pass is now eligible, but its setting was last refreshed
+                            // with spawn_mobs off: Phantom is skipped and the mod sees false.
+                            game.tick_mobs(lp).unwrap();
+                            // A difficulty update refreshes the setting even in Peaceful.
+                            game.set_difficulty_forced(lp, 0);
+                        }
+                        game.tick_mobs(lp).unwrap();
+                    });
                 });
             });
             assert_eq!(*log.lock().unwrap(), expected);
@@ -608,33 +626,35 @@ mod tests {
         ];
         mod_platform::testing::with_mods(mods.into(), || {
             with_game(|game| {
-                game.tick_custom_spawners();
-                assert_eq!(panic_ticks.load(Ordering::Relaxed), 1);
-                assert_eq!(refusal_ticks.load(Ordering::Relaxed), 1);
-                assert_eq!(healthy_ticks.load(Ordering::Relaxed), 1);
-                assert!(
-                    game.objective("spawner_panic_write").is_none(),
-                    "panicking spawner writes must roll back"
-                );
-                assert!(
-                    game.objective("spawner_refusal_write").is_none(),
-                    "refused transaction writes must roll back"
-                );
-                assert!(
-                    game.objective("spawner_healthy_write").is_some(),
-                    "unaffected spawner commits normally"
-                );
+                game.with_turn(|game, lp| {
+                    game.tick_custom_spawners(lp);
+                    assert_eq!(panic_ticks.load(Ordering::Relaxed), 1);
+                    assert_eq!(refusal_ticks.load(Ordering::Relaxed), 1);
+                    assert_eq!(healthy_ticks.load(Ordering::Relaxed), 1);
+                    assert!(
+                        game.objective("spawner_panic_write").is_none(),
+                        "panicking spawner writes must roll back"
+                    );
+                    assert!(
+                        game.objective("spawner_refusal_write").is_none(),
+                        "refused transaction writes must roll back"
+                    );
+                    assert!(
+                        game.objective("spawner_healthy_write").is_some(),
+                        "unaffected spawner commits normally"
+                    );
 
-                // Second tick: the panicked spawner stays disabled for the session, while
-                // the spawner that refused its transaction was not disabled and succeeds now.
-                game.tick_custom_spawners();
-                assert_eq!(panic_ticks.load(Ordering::Relaxed), 1);
-                assert_eq!(refusal_ticks.load(Ordering::Relaxed), 2);
-                assert_eq!(healthy_ticks.load(Ordering::Relaxed), 2);
-                assert!(
-                    game.objective("spawner_refusal_write").is_some(),
-                    "the spawner commits once the transaction is accepted"
-                );
+                    // Second tick: the panicked spawner stays disabled for the session, while
+                    // the spawner that refused its transaction was not disabled and succeeds now.
+                    game.tick_custom_spawners(lp);
+                    assert_eq!(panic_ticks.load(Ordering::Relaxed), 1);
+                    assert_eq!(refusal_ticks.load(Ordering::Relaxed), 2);
+                    assert_eq!(healthy_ticks.load(Ordering::Relaxed), 2);
+                    assert!(
+                        game.objective("spawner_refusal_write").is_some(),
+                        "the spawner commits once the transaction is accepted"
+                    );
+                });
             });
             assert_eq!(
                 mod_api::__private::take_hook_panics(),

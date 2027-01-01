@@ -59,9 +59,10 @@ mod tests {
                 .into();
                 mod_platform::testing::with_mods(mods, || {
                     with_client_game(|game| {
-                        let (_reader, _writer) = connect_menu_test(game);
-                        spawn_menu_test(game);
-                        game.handle_packet(Clientbound::PlayerPosition(PlayerPosition {
+                        game.with_here(|game, lp| {
+                        let (_reader, _writer) = connect_menu_test(game, lp);
+                        spawn_menu_test(game, lp);
+                        game.handle_packet(lp, Clientbound::PlayerPosition(PlayerPosition {
                             teleport: 1,
                             position: [0.5, 65.0, 0.5],
                             delta: [0.0; 3],
@@ -92,18 +93,18 @@ mod tests {
                         ] {
                             game.client.settings.keys.set(mapping, key);
                         }
-                        let send = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                        let send = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn,
                                     param| {
-                            game.handle_packet(Clientbound::GameEvent(GameEvent {
+                            game.handle_packet(lp, Clientbound::GameEvent(GameEvent {
                                 event: 5,
                                 param,
                             }))
                             .unwrap()
                         };
                         for zero in [0.0, -0.0] {
-                            game.set_screen(Screen::Paused);
+                            game.set_screen(lp, Screen::Paused);
                             let count = game.client.remote.as_ref().unwrap().chat_received;
-                            send(game, zero);
+                            send(game, lp, zero);
                             assert_eq!(game.client.screen, Screen::DemoIntro);
                             let intro = game.client.demo_intro.as_ref().unwrap();
                             assert_eq!(intro.title.translation_key(), Some("demo.help.title"));
@@ -134,9 +135,9 @@ mod tests {
                             let layout = intro.layout(&game.client.gui.atlas, w, h);
                             game.client.cursor = (layout.button_x[0] + 1.0, layout.button_y + 1.0);
                             game.client.agent_pointer = true;
-                            assert!(game.demo_intro_click());
+                            assert!(game.demo_intro_click(lp));
                             assert_eq!(game.client.screen, Screen::ConfirmLink);
-                            game.close_confirm_link();
+                            game.close_confirm_link(lp);
                             assert_eq!(
                                 game.client.screen,
                                 Screen::Playing,
@@ -147,8 +148,8 @@ mod tests {
                                 "closing the link confirmation requests capture"
                             );
 
-                            game.set_screen(Screen::Paused);
-                            send(game, zero);
+                            game.set_screen(lp, Screen::Paused);
+                            send(game, lp, zero);
                             assert_eq!(game.client.screen, Screen::DemoIntro);
                             let (w, h) = game.gui_size();
                             let layout = game.client.demo_intro.as_ref().unwrap().layout(
@@ -159,14 +160,14 @@ mod tests {
                             game.client.cursor = (layout.button_x[1] + 1.0, layout.button_y + 1.0);
                             game.client.agent_pointer = true;
                             veto.store(true, Ordering::Relaxed);
-                            assert!(game.demo_intro_click());
+                            assert!(game.demo_intro_click(lp));
                             assert_eq!(game.client.screen, Screen::DemoIntro);
                             assert!(
                                 game.client.agent_pointer,
                                 "a veto leaves the popup and pointer alone"
                             );
                             veto.store(false, Ordering::Relaxed);
-                            assert!(game.demo_intro_click());
+                            assert!(game.demo_intro_click(lp));
                             assert_eq!(
                                 game.client.screen,
                                 Screen::Playing,
@@ -189,7 +190,7 @@ mod tests {
                                     .set("key.screenshot", "key.keyboard.z");
                             }
                             let count = game.client.remote.as_ref().unwrap().chat_received;
-                            send(game, phase);
+                            send(game, lp, phase);
                             assert_eq!(game.client.screen, Screen::Playing);
                             assert_eq!(
                                 game.client.remote.as_ref().unwrap().chat_received,
@@ -215,13 +216,13 @@ mod tests {
                             105.0,
                             f32::NAN,
                         ] {
-                            send(game, phase);
+                            send(game, lp, phase);
                             assert_eq!(game.client.screen, Screen::Playing);
                             assert_eq!(game.client.remote.as_ref().unwrap().chat_received, count);
                             assert!(spoken.lock().unwrap().is_empty());
                         }
                         sunrise_narrator::set_status(Status::Chat);
-                        send(game, 102.0);
+                        send(game, lp, 102.0);
                         assert_eq!(
                             game.client.remote.as_ref().unwrap().chat_received,
                             count + 1
@@ -230,6 +231,7 @@ mod tests {
                             spoken.lock().unwrap().is_empty(),
                             "a demo hint is system narration, not chat narration"
                         );
+                    });
                     });
                 });
             },

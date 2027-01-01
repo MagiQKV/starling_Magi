@@ -190,11 +190,15 @@ def main():
     args = parser.parse_args()
     profile = PROFILES[args.profile]
     results = sorted((layout.ORACLE / args.profile).glob('seed-*.json.gz'))
-    missing = [jar for jar in profile['mods'].values() if not layout.jar_path(jar).exists()]
-    missing += [n for n in profile.get('packs', {}).values() if not (layout.ORACLE / 'profiles' / f'{n}.json').exists()]
-    if not results or missing:
-        print(f'SKIP: oracle results or mod jars missing under {layout.ORACLE} (see test_structure_layout_parity.py)')
-        return 0
+    if not results:
+        print(f'FAIL: no oracle results in {layout.ORACLE / args.profile} (see test_structure_layout_parity.py)')
+        return 1
+    missing = [str(layout.jar_path(jar)) for jar in profile['mods'].values() if not layout.jar_path(jar).exists()]
+    missing += [str(layout.ORACLE / 'profiles' / f'{n}.json') for n in profile.get('packs', {}).values()
+                if not (layout.ORACLE / 'profiles' / f'{n}.json').exists()]
+    if missing:
+        print(f'FAIL: not found: {", ".join(missing)}')
+        return 1
     data = layout.carry(args.profile, profile['mods'], profile['carry'], profile.get('packs'))
     resources = layout.overlay(args.profile, data)
     binary = layout.probe_binary()

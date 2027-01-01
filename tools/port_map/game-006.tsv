@@ -33,14 +33,14 @@ LivingEntity.<init>	port	crates/sunrise-sim/src/mobs.rs::Mob::new	box, health, r
 LivingEntity.canFreeze	port	crates/sunrise-sim/src/mobs/ai/freezing.rs::can_freeze	the freeze_immune_entity_types tag and the freeze_immune_wearables on every armour slot, with the class answers below
 Skeleton.canFreeze	port	crates/sunrise-sim/src/mobs/ai/freezing.rs::can_freeze	false: a skeleton never freezes; the bogged, parched and wither skeleton extend AbstractSkeleton and are not affected, the stray is immune through the freeze_immune_entity_types tag
 SulfurCube.canFreeze	port	crates/sunrise-sim/src/mobs/ai/freezing.rs::can_freeze	`!hasBodyItem() && super`: a cube carrying a block never freezes
-LivingEntity.canBreatheUnderwater	port	crates/sunrise-sim/src/mobs/ai.rs::can_breathe_under_water	the can_breathe_under_water tag, then the baby happy ghast and the sulfur cube with a block in its body
+LivingEntity.canBreatheUnderwater	port	crates/sunrise-sim/src/mobs/ai/base_tick.rs::can_breathe_under_water	the can_breathe_under_water tag, then the baby happy ghast and the sulfur cube with a block in its body
 LivingEntity.canBeAffected	port	crates/sunrise-sim/src/mobs.rs::Mob::can_be_affected	the three tags (immune_to_infested, immune_to_oozing, ignores_poison_and_regen which is #minecraft:undead) then the class overrides below; asked by addEffect before anything is stored
-LivingEntity.defineSynchedData	port	crates/sunrise-gameplay-common/src/game/network/lan_mob_metadata.rs::mob_meta	gap: player: arrow count (12) and stinger count (13) are never kept or sent, so arrows and bee stingers do not stay stuck in a body
+LivingEntity.defineSynchedData	port	crates/sunrise-sim/src/store/classes_generated.rs::class_spec	the class's synched slots are generated from the vanilla class (store/classes_generated.rs, LivingEntityC)
 LivingEntity.hasLandedInLiquid	port	crates/sunrise-world/src/living_fall.rs::ImpulseContext::landed_in_liquid	water or lava with getDeltaMovement().y below 9.9999997E-6, from the guest move loop; the grace time still defers it
 LivingEntity.getDimensions	port	crates/sunrise-sim/src/mobs/living.rs::dims	getDefaultDimensions(pose).scale(getScale()) for every living entity: the type's box (a class's baby, size or dig dims) with width, height and eye height all times minecraft:scale; a sleeper's 0.2 SLEEPING_DIMENSIONS comes before the scale
 LivingEntity.getScale	port	crates/sunrise-sim/src/mobs/living.rs::model_scale	the minecraft:scale a client has for any living entity, through sanitizeScale; the server's player reads its own in PlayerMotion::refresh_dimensions (PlayerMotion.scale keeps it for Guest::dimensions)
 LivingEntity.sanitizeScale	inline	crates/sunrise-sim/src/mobs/living.rs::model_scale	identity for every species Sunrise runs as a Mob; Shulker caps the scale at 3 and HappyGhast at 1 (the EnderDragon, always 1, has no Mob)
-LivingEntity.shouldDropLoot	inline	crates/sunrise-sim/src/mobs/drops.rs::die	mob_drops rule and not a baby (monsters excepted)
+LivingEntity.shouldDropLoot	inline	crates/sunrise-sim/src/mobs/drops.rs::death_loot_table	mob_drops rule and not a baby (monsters excepted)
 LivingEntity.decreaseAirSupply	port	crates/sunrise-sim/src/motion/environment.rs::MotionWorld::tick_environment_damage	gap: minor: only the player reads oxygen_bonus (Respiration); a mob loses one air per tick in ai.rs::base_tick
 LivingEntity.setLastHurtByPlayer	inline	crates/sunrise-sim/src/mobs.rs::Mob::damage_with	ai.last_hurt_by_player = 100 on a player's hit; Game::last_hurt_by_player records which guest
 LivingEntity.onRemoval	skip:other		waypoint tracking is per player (game/network/lan_waypoints.rs); no mob has a transmit range
@@ -58,16 +58,16 @@ LivingEntity.playSecondaryHurtSound	port	crates/sunrise-gameplay/src/game/items/
 LivingEntity.resolveMobResponsibleForDamage	inline	crates/sunrise-sim/src/mobs.rs::Mob::damage_with	gap: minor: last_hurt_by comes from any attacker; no #no_anger damage types or wind charge exemption
 LivingEntity.resolvePlayerResponsibleForDamage	inline	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::resolve_player_responsible	a tamed wolf's or cat's hit is its owner's (setLastHurtByPlayer), so the kill drops experience and player-only loot
 LivingEntity.breakItem	port	crates/sunrise-gameplay/src/game/items/item_durability.rs::ServerGame::damage_held	gap: player: a tool or armor breaking shows no crumb particles and always plays entity.item.break, not the item's own break sound
-LivingEntity.dropExperience	inline	crates/sunrise-sim/src/mobs/drops.rs::die	orbs only when a player killed it and mob_drops is on
+LivingEntity.dropExperience	inline	crates/sunrise-sim/src/mobs/drops.rs::experience_reward	orbs only when a player killed it and mob_drops is on
 LivingEntity.getKnockback	port	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::Game::extra_knockback	gap: minor: the Knockback enchant halved (player and gear::knockback for mobs); the attack_knockback attribute counts only for the hoglin shove
-LivingEntity.dropFromLootTable	port	crates/sunrise-sim/src/mobs/drops.rs::roll_death_table	the entity table from its seed, named random sequence, or level random
+LivingEntity.dropFromLootTable	port	crates/sunrise-gameplay/src/game/mobs/creatures/death_weapon_server.rs::roll_death_table	the entity table from its seed, named random sequence, or level random
 LivingEntity.dropFromEntityInteractLootTable	port	crates/sunrise-gameplay/src/game/blocks/spill.rs::Game::entity_interact_loot_at	brush/armadillo is the only table that uses it
 LivingEntity.dropFromShearingLootTable	port	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::interact_mob	sheep by colour; snow golem and bogged in interact_shear_mob; gap: minor: a mooshroom's five mushrooms are hardcoded, not read from the table
 LivingEntity.getFallDamageSound	inline	crates/sunrise-sim/src/mobs/landing.rs::MobLanding::living_fall_sound	a monster gets entity.hostile.big_fall and entity.hostile.small_fall, anything else the generic pair; a player's comes from landing.rs
 LivingEntity.getHitbox	missing		minor: a rider's hitbox is not cut at its seat height; spear and melee tests use the full box
 LivingEntity.postPiercingAttack	port	crates/sunrise-gameplay/src/game/items/enchant_effects.rs::Game::post_piercing_attack	Lunge's dash after a jab
 LivingEntity.trapdoorUsableAsLadder	port	crates/sunrise-world/src/climbing.rs::on_climbable	gap: minor: the player only; a mob's ai.rs::on_climbable checks the climbable tag at its feet, no open trapdoor over a ladder
-LivingEntity.isAlive	port	crates/sunrise-sim/src/mobs.rs::Mob::alive	not removed and health above zero
+LivingEntity.isAlive	port	crates/sunrise-sim/src/mobs/turn.rs::MobSyncedRef::alive	not removed and health above zero
 LivingEntity.setIgnoreFallDamageFromCurrentImpulse	port	crates/sunrise-world/src/living_fall.rs::ImpulseContext::set_ignore_fall_damage	40 ticks of grace
 LivingEntity.getDamageAfterArmorAbsorb	inline	crates/sunrise-sim/src/mobs.rs::Mob::damage_with	the player's armor wear is health.rs hurt_armor; the mob path also scales armor effectiveness (breach)
 LivingEntity.getKillCredit	port	crates/sunrise-gameplay/src/game/mobs/creatures/mod_server.rs::Game::mob_die	the last player to hit it, else the last mob
@@ -90,8 +90,8 @@ LivingEntity.rememberStabbedEntity	inline	crates/sunrise-gameplay/src/game/items
 LivingEntity.stabbedEntities	port	crates/sunrise-gameplay/src/game/items/spear_server.rs::Game::spear_tick	the living entities stabbed in one use feed the minecraft:spear_mobs trigger
 LivingEntity.stabAttack	port	crates/sunrise-gameplay/src/game/items/spear_server.rs::Game::stab_mob	the player's spear; a mob's is spear_use.rs stab_attack, settled by Game::mob_weapon_attack at Pause::Stab before its aiStep
 LivingEntity.handleHandSwap	skip:other		the LAN server sends both changed slots in one SetEquipment instead of entity event 55; clients end in the same state
-LivingEntity.handleEquipmentChanges	port	crates/sunrise-sim/src/lan/entity.rs::ServerEntity::send_equipment	changed slots as one SetEquipment
-LivingEntity.updatePlayersWithNewEquipment	inline	crates/sunrise-sim/src/lan/entity.rs::ServerEntity::send_equipment	the packet is built there
+LivingEntity.handleEquipmentChanges	port	crates/sunrise-sim/src/lan/containers.rs::Hub::broadcast_equipment	changed slots as one SetEquipment
+LivingEntity.updatePlayersWithNewEquipment	inline	crates/sunrise-sim/src/lan/containers.rs::Hub::broadcast_equipment	the packet is built there
 LivingEntity.tickHeadTurn	port	crates/sunrise-gameplay-common/src/game/network/remote/mod.rs::remote_player_head_turn	another player's body turn; mobs use Mob::body_rotation_tick in control.rs
 LivingEntity.canGlide	inline	crates/sunrise-sim/src/motion/integrate.rs::MotionWorld::player_movement_tick_with_fluids	gap: minor: the player only (airborne, not flying, a worn glider, no Levitation); mobs never glide
 LivingEntity.onItemPickup	port	crates/sunrise-gameplay/src/game/mobs/sulfur_cubes.rs::Game::sulfur_cube_pickups	gap: player: only a sulfur cube's pickup fires thrown_item_picked_up_by_entity; a piglin picking up gold you threw does not, so Oh Shiny never unlocks
@@ -149,11 +149,11 @@ Mob.swingForAttack	port	crates/sunrise-sim/src/mobs/ai.rs::Mob::swing_hand_modif
 NeutralMob.addPersistentAngerSaveData	port	crates/sunrise-sim/src/mobs/bee.rs::to_nbt	gap: minor: anger_end_time only; angry_at (the target's UUID) is not saved, and wolves and polar bears keep a tick counter instead
 NeutralMob.readPersistentAngerSaveData	port	crates/sunrise-sim/src/mobs/bee.rs::from_nbt	gap: minor: anger_end_time only; angry_at is not read, so a reloaded angry bee picks its target again
 NeutralMob.isAngryAtAllPlayers	inline	crates/sunrise-sim/src/mobs/tame.rs::angry_at_player	the universal_anger rule on, anger left and no persistent target angers the mob at any player
-NeutralMob.playerDied	port	crates/sunrise-sim/src/mobs/ai.rs::forgive_dead_player	ticked in #3514; `NeutralMob.playerDied` is cited at crates/sunrise-client/src/mobs/ai.rs:2334
-OminousItemSpawner.tick	port	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::Game::tick_ominous_item_spawners	count, then server and client parts
-OminousItemSpawner.tickServer	inline	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::Game::tick_ominous_item_spawners	the about-to-spawn sound 36 ticks ahead, then the item
-OminousItemSpawner.tickClient	inline	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::Game::tick_ominous_item_spawners	particles every 5 game ticks
+NeutralMob.playerDied	port	crates/sunrise-sim/src/mobs/ai/social.rs::forgive_dead_player	ticked in #3514; `NeutralMob.playerDied` is cited at crates/sunrise-client/src/mobs/ai.rs:2334
+OminousItemSpawner.tick	port	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::tick_ominous_spawner_body	count, then server and client parts
+OminousItemSpawner.tickServer	inline	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::tick_ominous_spawner_body	the about-to-spawn sound 36 ticks ahead, then the item
+OminousItemSpawner.tickClient	inline	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::tick_ominous_spawner_body	particles every 5 game ticks
 OminousItemSpawner.spawnItem	port	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::Game::spawn_ominous_item	item entity or projectile, level event 3021 and entity_place game event
 OminousItemSpawner.spawnProjectile	inline	crates/sunrise-gameplay/src/game/mobs/ominous_item_spawner/mod.rs::Game::spawn_ominous_item	gap: minor: power and uncertainty come from projectile(); the spawner is not set as the projectile's owner
-PathfinderMob.checkSpawnRules	port	crates/sunrise-sim/src/mobs/ai.rs::walk_target_value	natural spawning needs a walk target value of 0 or more
+PathfinderMob.checkSpawnRules	port	crates/sunrise-sim/src/mobs/ai/social.rs::walk_target_value	natural spawning needs a walk target value of 0 or more
 LivingEntity.isBaby	port	crates/sunrise-sim/src/mobs/living.rs::Mob::is_baby	false for every species the table cannot make a baby (the point of can_be_a_baby); getVoicePitch's 1.5 and getAgeScale's 0.5 hang off it

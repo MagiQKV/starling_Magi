@@ -14,44 +14,66 @@ type Pos = (i32, i32, i32);
 pub(in crate::game) use sunrise_gameplay::test_blocks::own_signal;
 
 impl ServerGame<'_> {
-    fn test_block_mut(&mut self, pos: Pos) -> Option<&mut TestBlock> {
-        match self.common.world.block_entities.get_mut(&pos)? {
+    fn test_block_mut<'a>(
+        &mut self,
+        lp: &'a mut crate::game::server_side::ServerTurn,
+        pos: Pos,
+    ) -> Option<&'a mut TestBlock> {
+        match lp.common.lv.world.block_entities.get_mut(&pos)? {
             BlockEntity::TestBlock(b) => Some(b),
             _ => None,
         }
     }
 
-    fn test_block_at(&self, pos: Pos) -> Option<&TestBlock> {
-        match self.common.world.block_entities.get(&pos)? {
+    fn test_block_at<'a>(
+        &self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        pos: Pos,
+    ) -> Option<&'a TestBlock> {
+        match lp.common.lv.world.block_entities.get(&pos)? {
             BlockEntity::TestBlock(b) => Some(b),
             _ => None,
         }
     }
 
     /// `TestBlockEntity.hasTriggered`.
-    pub(in crate::game) fn test_block_triggered(&self, pos: Pos) -> bool {
-        self.test_block_at(pos).is_some_and(|b| b.triggered)
+    pub(in crate::game) fn test_block_triggered(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        pos: Pos,
+    ) -> bool {
+        self.test_block_at(lp, pos).is_some_and(|b| b.triggered)
     }
 
     /// `TestBlockEntity.getMessage`.
-    pub(in crate::game) fn test_block_message(&self, pos: Pos) -> String {
-        self.test_block_at(pos)
+    pub(in crate::game) fn test_block_message(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        pos: Pos,
+    ) -> String {
+        self.test_block_at(lp, pos)
             .map_or_else(String::new, |b| b.message.clone())
     }
 
     /// What a `TestBlockEntity` call asked of the level: its neighbours
     /// update (`level.updateNeighborsAt`) and the log line.
-    fn apply_test_block_effects(&mut self, pos: Pos, effects: Effects) {
+    fn apply_test_block_effects(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: Pos,
+        effects: Effects,
+    ) {
         if effects.update_neighbors {
             let at = BlockPos::new(pos.0, pos.1, pos.2);
-            let state = self.common.world.block(pos.0, pos.1, pos.2);
-            self.with_level(|b, level, ticks| {
+            let state = lp.common.lv.world.block(pos.0, pos.1, pos.2);
+            self.with_level(lp, |b, level, ticks| {
                 let block = b.block(state);
                 b.update_neighbors_at(level, ticks, at, block);
             });
         }
         if effects.log
-            && let Some(b) = self.test_block_at(pos)
+            && let Some(b) = self.test_block_at(lp, pos)
+            // java-string: Sunrise test-block log gate, not vanilla text
             && !b.message.trim().is_empty()
         {
             log::info!(
@@ -66,72 +88,91 @@ impl ServerGame<'_> {
     }
 
     /// `TestBlockEntity.trigger`.
-    pub(in crate::game) fn trigger_test_block(&mut self, pos: Pos) {
-        let Some(effects) = self.test_block_mut(pos).map(TestBlock::trigger) else {
+    pub(in crate::game) fn trigger_test_block(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: Pos,
+    ) {
+        let Some(effects) = self.test_block_mut(lp, pos).map(TestBlock::trigger) else {
             return;
         };
-        self.apply_test_block_effects(pos, effects);
+        self.apply_test_block_effects(lp, pos, effects);
     }
 
     /// `TestBlockEntity.reset`, which `TestBlock.tick` runs.
-    pub(in crate::game) fn reset_test_block(&mut self, pos: Pos) {
-        let Some(effects) = self.test_block_mut(pos).map(TestBlock::reset) else {
+    pub(in crate::game) fn reset_test_block(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: Pos,
+    ) {
+        let Some(effects) = self.test_block_mut(lp, pos).map(TestBlock::reset) else {
             return;
         };
-        self.apply_test_block_effects(pos, effects);
+        self.apply_test_block_effects(lp, pos, effects);
     }
 
     /// `TestBlock.neighborChanged`: a rising signal triggers the block.
-    pub(in crate::game) fn test_block_neighbor_changed(&mut self, pos: Pos) {
-        if self.test_block_at(pos).is_none() {
+    pub(in crate::game) fn test_block_neighbor_changed(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: Pos,
+    ) {
+        if self.test_block_at(lp, pos).is_none() {
             return;
         }
         let at = BlockPos::new(pos.0, pos.1, pos.2);
-        let signal = self.with_level(|b, level, ticks| b.has_neighbor_signal(level, ticks, at));
+        let signal = self.with_level(lp, |b, level, ticks| {
+            b.has_neighbor_signal(level, ticks, at)
+        });
         let Some(effects) = self
-            .test_block_mut(pos)
+            .test_block_mut(lp, pos)
             .and_then(|b| b.neighbor_changed(signal))
         else {
             return;
         };
-        self.apply_test_block_effects(pos, effects);
+        self.apply_test_block_effects(lp, pos, effects);
     }
 
     /// `handleSetTestBlock` for a guest: only a creative player with game
     /// master commands edits the block.
-    pub(in crate::game) fn lan_set_test_block(&mut self, conn: u32, p: play::SetTestBlock) {
-        let Some(g) = self
-            .server
-            .lan
-            .as_ref()
-            .and_then(|host| host.hub.guest(conn))
-        else {
+    pub(in crate::game) fn lan_set_test_block(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        p: play::SetTestBlock,
+    ) {
+        let Some(g) = self.command_guest_read(lp, conn) else {
             return;
         };
-        let allowed = g.abilities.instabuild && g.permission >= 2;
-        self.as_guest(conn, |game| {
+        let allowed = g.mode.abilities.instabuild && g.mode.permission >= 2;
+        self.as_player(lp, conn, |game, lp| {
             if allowed {
-                game.apply_set_test_block(&p);
+                game.apply_set_test_block(lp, &p);
             }
         });
     }
 
-    fn apply_set_test_block(&mut self, p: &play::SetTestBlock) {
+    fn apply_set_test_block(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        p: &play::SetTestBlock,
+    ) {
         let pos = (p.pos[0], p.pos[1], p.pos[2]);
-        if self.test_block_mut(pos).is_none() {
+        if self.test_block_mut(lp, pos).is_none() {
             return;
         }
         let mode = TestBlockMode::by_id(p.mode);
         // TestBlockEntity.setMode: the entity's and the block state's.
-        if let Some(b) = self.test_block_mut(pos) {
+        if let Some(b) = self.test_block_mut(lp, pos) {
             b.mode = mode;
         }
-        self.set_mode_property(pos, "minecraft:test_block", mode.serialized_name());
-        if let Some(b) = self.test_block_mut(pos) {
+        self.set_mode_property(lp, pos, "minecraft:test_block", mode.serialized_name());
+        if let Some(b) = self.test_block_mut(lp, pos) {
             b.message = p.message.clone();
         }
-        self.mark_block_entity_updated(pos);
+        self.mark_block_entity_updated(lp, pos);
     }
 }
 
 use sunrise_gameplay_common::game::GameGameExt1 as _;
+use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;

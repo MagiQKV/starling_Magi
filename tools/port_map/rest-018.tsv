@@ -63,10 +63,10 @@ ServerGamePacketListenerImpl.resetPlayerChatState	port	crates/sunrise-sim/src/la
 ServerGamePacketListenerImpl.handleClientTickEnd	port	crates/sunrise-sim/src/lan/hub/moves.rs::Hub::process_inbox	ClientTickEnd arm clears the per-tick movement flag; known movement is the known_moves copy taken at the start of the pass
 ServerGamePacketListenerImpl.handlePlayerKnownMovement	port	crates/sunrise-sim/src/lan/hub/moves.rs::Hub::process_inbox	a move that goes far enough resets the action time
 ServerHandshakePacketListenerImpl.handleIntention	port	crates/sunrise-sim/src/lan/conn.rs::serve_connection	LOGIN, STATUS and TRANSFER branches; a protocol mismatch sends a disconnect
-ServerLoginPacketListenerImpl.tick	port	crates/sunrise-sim/src/lan/conn.rs::serve_connection	gap: minor: the 600-tick slow-login kick becomes a 30 s socket read timeout that closes without a message
-ServerLoginPacketListenerImpl.isPlayerAlreadyInWorld	port	crates/sunrise-sim/src/lan/mod.rs::Shared::try_admit	the online check and the wait for a duplicate profile to leave
+ServerLoginPacketListenerImpl.tick	port	crates/sunrise-sim/src/lan/conn.rs::serve_connection	duplicate wait observes gameplay leave with a 30-second slow-login timeout; the connection also retains a per-read timeout
+ServerLoginPacketListenerImpl.isPlayerAlreadyInWorld	port	crates/sunrise-sim/src/lan/admission.rs::LoginAttempt::wait	checks the placed index until gameplay finishes removing the old profile
 ServerLoginPacketListenerImpl.handleHello	port	crates/sunrise-sim/src/lan/conn.rs::serve_login	name check, then authenticate online or derive the offline id
-ServerLoginPacketListenerImpl.verifyLoginAndFinishConnectionSetup	port	crates/sunrise-sim/src/lan/mod.rs::Shared::try_admit	gap: minor: canPlayerLogin and the duplicate wait are here; compression is sent in login_and_configure
+ServerLoginPacketListenerImpl.verifyLoginAndFinishConnectionSetup	port	crates/sunrise-sim/src/lan/conn.rs::serve_login	checks eligibility, enables TCP compression, and requests disconnection of placed duplicate profiles
 ServerLoginPacketListenerImpl.finishLoginAndWaitForClient	port	crates/sunrise-sim/src/lan/conn.rs::login_and_configure	sends LoginFinished
 ServerLoginPacketListenerImpl.handleLoginAcknowledgement	port	crates/sunrise-sim/src/lan/conn.rs::login_and_configure	reads the login acknowledgement, then the configuration phase
 ServerStatusPacketListenerImpl.handleStatusRequest	port	crates/sunrise-sim/src/lan/conn.rs::serve_status	a second request closes the connection

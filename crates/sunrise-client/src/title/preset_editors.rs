@@ -35,7 +35,7 @@ impl PresetEditorFactories {
     /// Bind the client registration answers (last registration per preset wins, including
     /// `minecraft:` overrides).
     pub fn bind(editors: Vec<Answered<PresetEditorFactoryRegistration>>) -> Self {
-        let mut table = BTreeMap::new();
+        let mut table = BTreeMap::new(); // LOOKUP
         for Answered { answer, mod_id, .. } in editors {
             let key = answer.preset.to_string();
             let Some(owner) = CallbackOwner::new(mod_id) else {

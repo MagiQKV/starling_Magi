@@ -10,7 +10,8 @@
 //! - A program that fails to translate is reported and treated as missing (2.5).
 //! - Terrain draws with the first program of its fallback chain that loads (2.3).
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::{self, Config};
 use crate::custom::Custom;
@@ -242,6 +243,63 @@ const GROUPS: [(Group, &str); 6] = [
     (Group::Final, "final"),
 ];
 
+/// The loader's ordered `gbuffers` fallback chains, including the optional one-program slots.
+/// Tools that predict which pack program the loader will try use this list instead of rebuilding
+/// the chains from filenames. Shadow chains are included; callers gate them on the shadow pass.
+pub fn post_program_fallback_chains() -> &'static [&'static [&'static str]] {
+    static CHAINS: &[&[&str]] = &[
+        &WATER,
+        &TERRAIN,
+        &TERRAIN_SOLID,
+        &TERRAIN_CUTOUT,
+        &LINES,
+        &SKY,
+        &SKY_TEXTURED,
+        &ENTITIES,
+        &BLOCK,
+        &CLOUDS,
+        &HAND,
+        &HAND_WATER,
+        &WEATHER,
+        &ENTITIES_TRANSLUCENT,
+        &BEACON_BEAM,
+        &PARTICLES,
+        &["gbuffers_damagedblock"],
+        &["gbuffers_block_translucent"],
+        &["gbuffers_particles_translucent"],
+        &["shadow"],
+        &["shadow_water", "shadow"],
+        &["shadow_entities", "shadow"],
+        &["shadow_block", "shadow"],
+    ];
+    CHAINS
+}
+
+/// Whether the post and gbuffers loader has a path that can consider `name`.
+///
+/// Shader fuzzing uses this to avoid treating arbitrary stage pairs as programs Sunrise should
+/// load. Keep the gbuffers names tied to the fallback chains below.
+pub fn post_program_supported(name: &str) -> bool {
+    let numbered = |base: &str| {
+        name.strip_prefix(base)
+            .and_then(|suffix| suffix.parse::<u8>().ok())
+            .is_some_and(|number| {
+                (1..=99).contains(&number) && number.to_string() == name[base.len()..]
+            })
+    };
+    GROUPS.iter().any(|(group, base)| {
+        if *group == Group::Final {
+            name == *base
+        } else {
+            name == *base || numbered(base)
+        }
+    }) || name == "shadowcomp"
+        || numbered("shadowcomp")
+        || post_program_fallback_chains()
+            .iter()
+            .any(|chain| chain.contains(&name))
+}
+
 /// The path of program `name`'s `ext` stage in `folder` (`""`: the base folder): how the loader
 /// and the identity scan (`identity::asked`) name a stage file, whose presence both test with
 /// `Pack::exists`.
@@ -348,8 +406,13 @@ pub(crate) fn compute_paths(
 /// whether `program.<name>.enabled` turns a program off, whether the shadow pass runs and with
 /// geometry inputs, which program of a fallback list draws, and whether a drawn program
 /// translates before its compute programs are read.
+const STAGE_EXTS: [&str; 6] = ["vsh", "fsh", "gsh", "csh", "tcs", "tes"];
+
 pub fn program_stages(pack: &Pack, folder: &str, mod_programs: &[String]) -> Vec<String> {
-    let files: std::collections::HashSet<String> = (pack.files_in(folder).into_iter())
+    if pack.cancelled() {
+        return Vec::new();
+    }
+    let files: BTreeSet<String> = (pack.files_in(folder, Some(&STAGE_EXTS)).into_iter())
         .map(|f| match folder {
             "" => f,
             d => format!("{d}/{f}"),
@@ -745,11 +808,35 @@ pub enum ShadowCulling {
     Reversed,
 }
 
+/// A program or compute stage the loader found but could not load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoaderRefusal {
+    /// A named render program was rejected.
+    Program(String),
+    /// A compute shader file was rejected.
+    ComputeStage(String),
+}
+
+/// The identity of an enabled compute stage dispatched by the loader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputeStageAttempt {
+    /// The render program that dispatched the compute stages (`composite`).
+    pub owner: String,
+    /// The compute stage's logical name (`composite_a`).
+    pub name: String,
+    /// The stage path in the pack (`world0/composite_a.csh`).
+    pub path: String,
+}
+
 #[derive(Clone)]
 pub struct Post {
     /// The folder the programs came from: `""` for `shaders` itself, else `world0`...
     pub folder: String,
     pub programs: Vec<PostProgram>,
+    /// Typed records for loader rejections; `notes` retains its human-readable messages.
+    pub loader_refusals: Vec<LoaderRefusal>,
+    /// Enabled compute stages the loader attempted to dispatch, whether or not they translated.
+    pub compute_stage_attempts: Vec<ComputeStageAttempt>,
     /// The flips of the virtual `deferred_pre` and `composite_pre` (6.1.6).
     pub deferred_pre: Vec<(u32, bool)>,
     pub composite_pre: Vec<(u32, bool)>,
@@ -1118,6 +1205,17 @@ fn buffer_object_file(pack: &Pack, object: BufferObject) -> Result<BufferObject,
     })
 }
 
+struct CancelGuard<'a> {
+    pack: &'a mut Pack,
+    previous: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.pack.replace_cancel(self.previous.take());
+    }
+}
+
 pub fn load_post(
     pack: &Pack,
     folder: &str,
@@ -1125,11 +1223,55 @@ pub fn load_post(
     macros: &Macros,
     inputs: &GameInputs,
 ) -> Post {
+    load_post_inner(pack, folder, properties, macros, inputs, false).0
+}
+
+/// Loads a pack on a worker and discards partial translation when cancelled.
+pub fn load_post_cancellable(
+    pack: &mut Pack,
+    folder: &str,
+    properties: &Properties,
+    macros: &Macros,
+    inputs: &GameInputs,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<Post> {
+    let previous = pack.replace_cancel(Some(cancel));
+    let guard = CancelGuard { pack, previous };
+    if guard.pack.cancelled() {
+        return None;
+    }
+    let post = load_post_inner(guard.pack, folder, properties, macros, inputs, false).0;
+    (!guard.pack.cancelled()).then_some(post)
+}
+
+/// Loads a post-processing pack and returns the preprocessed byte size of every stage in its
+/// active shader folder, including stages belonging to disabled or skipped programs. This audit
+/// mode is for tools; the ordinary game loader does not collect sizes or preprocess extra stages.
+pub fn load_post_with_sizes(
+    pack: &Pack,
+    folder: &str,
+    properties: &Properties,
+    macros: &Macros,
+    inputs: &GameInputs,
+) -> (Post, BTreeMap<String, usize>) {
+    load_post_inner(pack, folder, properties, macros, inputs, true)
+}
+
+fn load_post_inner(
+    pack: &Pack,
+    folder: &str,
+    properties: &Properties,
+    macros: &Macros,
+    inputs: &GameInputs,
+    audit_sizes: bool,
+) -> (Post, BTreeMap<String, usize>) {
     let inputs = &off_terrain_fade(inputs);
     let limits = inputs.interface_limits;
     let mut post = Post {
         folder: folder.to_owned(),
         programs: Vec::new(),
+        loader_refusals: Vec::new(),
+        compute_stage_attempts: Vec::new(),
         deferred_pre: flips(properties, "deferred_pre"),
         composite_pre: flips(properties, "composite_pre"),
         terrain: None,
@@ -1187,10 +1329,16 @@ pub fn load_post(
         skipped: Vec::new(),
     };
     // One file's work for every size's options, as for the file itself.
+    if pack.cancelled() {
+        return (post, BTreeMap::new());
+    }
     let options = crate::with_options(pack, macros).for_file();
     // `indirect.<pass>`, by pass, read as each compute shader loads.
     let mut indirect = std::collections::BTreeMap::new();
     for e in &properties.entries {
+        if pack.cancelled() {
+            return (post, BTreeMap::new());
+        }
         if let Some(pass) = e.key.strip_prefix("indirect.") {
             indirect.insert(pass, e.value.as_str());
             continue;
@@ -1239,15 +1387,24 @@ pub fn load_post(
     let (textures, notes) = crate::load_textures(pack, properties);
     post.textures = textures;
     post.notes.extend(notes);
+    if pack.cancelled() {
+        return (post, BTreeMap::new());
+    }
+    let switches = crate::switches_on(pack);
+    if pack.cancelled() {
+        return (post, BTreeMap::new());
+    }
     let mut loader = Loader {
         pack,
         folder,
         properties,
         macros,
-        switches: crate::switches_on(pack),
+        switches,
         options,
         geometry: None,
-        limits: inputs.interface_limits,
+        audit_sizes,
+        stage_sizes: RefCell::new(BTreeMap::new()),
+        limits,
         indirect,
         post: &mut post,
     };
@@ -1265,6 +1422,10 @@ pub fn load_post(
             _ => Target::Buffers,
         };
         for name in names {
+            if loader.pack.cancelled() {
+                drop(loader);
+                return (post, BTreeMap::new());
+            }
             if let Some(mut p) = loader.load(name, group, |v, f| {
                 translate_composite(v, f, target, limits)
             }) {
@@ -1281,6 +1442,10 @@ pub fn load_post(
     // Developers' aid: `SUNRISE_SHADER_PACK_SKIP=gbuffers_terrain` leaves a program out of the
     // fallback chains too, so the geometry draws with the next one (to time a program).
     let skip = std::env::var("SUNRISE_SHADER_PACK_SKIP").unwrap_or_default();
+    if loader.pack.cancelled() {
+        drop(loader);
+        return (post, BTreeMap::new());
+    }
     let split_terrain = ["gbuffers_terrain_solid", "gbuffers_terrain_cutout"]
         .iter()
         .any(|n| loader.has(n));
@@ -1289,7 +1454,13 @@ pub fn load_post(
         [&TERRAIN_SOLID, &TERRAIN_CUTOUT].map(|chain| chain.iter().any(|n| loader.has(n)));
     let mut gbuffers = |names: &[&str], group, inputs: &GbuffersInputs| {
         let skip = skip.split(',').collect::<Vec<_>>();
+        if loader.pack.cancelled() {
+            return None;
+        }
         names.iter().filter(|n| !skip.contains(n)).find_map(|name| {
+            if loader.pack.cancelled() {
+                return None;
+            }
             // `alphaTest.<program>` replaces the geometry's default test (OQ-23).
             let key = properties.get(&format!("alphaTest.{name}"));
             let test = key.and_then(|v| crate::AlphaTest::parse(v.trim()));
@@ -1587,6 +1758,10 @@ pub fn load_post(
         None => !flag("particles.before.deferred").unwrap_or(false),
     };
     loader.post.mod_programs = mod_programs;
+    if loader.pack.cancelled() {
+        drop(loader);
+        return (post, BTreeMap::new());
+    }
     load_shadow(
         &mut loader,
         inputs.terrain.as_ref(),
@@ -1594,7 +1769,32 @@ pub fn load_post(
         [&inputs.terrain_geometry, &inputs.entity_geometry].map(Option::as_ref),
         &inputs.mod_programs,
     );
-    post
+    if audit_sizes && !loader.pack.cancelled() {
+        let unprocessed: Vec<String> = loader
+            .pack
+            .list(folder)
+            .into_iter()
+            .filter(|file| {
+                file.rsplit_once('.').is_some_and(|(_, extension)| {
+                    ["vsh", "fsh", "gsh", "csh", "tcs", "tes"].contains(&extension)
+                })
+            })
+            .map(|file| match folder {
+                "" => file,
+                folder => format!("{folder}/{file}"),
+            })
+            .filter(|file| !loader.stage_sizes.borrow().contains_key(file))
+            .collect();
+        for file in unprocessed {
+            if loader.pack.cancelled() {
+                break;
+            }
+            let _ = loader.preprocess(&file);
+        }
+    }
+    let stage_sizes = std::mem::take(&mut *loader.stage_sizes.borrow_mut());
+    drop(loader);
+    (post, stage_sizes)
 }
 
 /// Whether the shadow pass runs (2.5) and, when it does, its programs: `shadow_solid` and
@@ -1609,6 +1809,9 @@ fn load_shadow(
     geometry: [Option<&crate::GeometryInputs>; 2],
     mod_requests: &[ModPackProgramRequest],
 ) {
+    if loader.pack.cancelled() {
+        return;
+    }
     let post = &*loader.post;
     let gbuffers = [
         &post.terrain,
@@ -1664,6 +1867,9 @@ fn load_shadow(
             .chain(std::iter::once("shadowcomp".to_owned()))
             .chain((1..=99).map(|n| format!("shadowcomp{n}")));
         for name in names {
+            if loader.pack.cancelled() {
+                return;
+            }
             // `shadow.fsh`'s shadow settings count too (`Config::read_formats_and_shadow`).
             let shadow = name == "shadow";
             loader.read_formats(&name, shadow);
@@ -1674,6 +1880,9 @@ fn load_shadow(
         std::iter::once("shadowcomp".to_owned()).chain((1..=99).map(|n| format!("shadowcomp{n}")));
     let limits = loader.limits;
     for name in names {
+        if loader.pack.cancelled() {
+            return;
+        }
         let program = loader.load(name, Group::ShadowComp, |v, f| {
             translate_composite(v, f, Target::Buffers, limits)
         });
@@ -1682,8 +1891,14 @@ fn load_shadow(
     let properties = loader.properties;
     let mut load =
         |names: &[&str], inputs: Option<&GbuffersInputs>, terrain: bool, cutout: bool| {
+            if loader.pack.cancelled() {
+                return None;
+            }
             let inputs = inputs?;
             names.iter().find_map(|name| {
+                if loader.pack.cancelled() {
+                    return None;
+                }
                 // Cutout geometry (leaves) casts the shadow of its texels only: the cutout test,
                 // unless `alphaTest.<program>` says otherwise, as for the gbuffers programs.
                 // Translucent terrain keeps no test, as gbuffers_water does.
@@ -1781,10 +1996,16 @@ fn load_shadow(
     loader.post.shadow_only_player = only_player;
     loader.post.shadow_only_lit_blocks = only_lit;
     for (idx, req) in mod_requests.iter().enumerate() {
+        if loader.pack.cancelled() {
+            return;
+        }
         if !req.group.shadow() {
             continue;
         }
         let resolved = req.programs.iter().find_map(|name| {
+            if loader.pack.cancelled() {
+                return None;
+            }
             let test = match properties.get(&format!("alphaTest.{name}")) {
                 Some(v) => crate::AlphaTest::parse(v.trim()).flatten(),
                 None => req.inputs.alpha_test,
@@ -1816,6 +2037,8 @@ struct Loader<'a> {
     options: Macros,
     /// The game's geometry read vertex by vertex, while loading shadow programs.
     geometry: Option<crate::GeometryInputs>,
+    audit_sizes: bool,
+    stage_sizes: RefCell<BTreeMap<String, usize>>,
     /// The device's stage interface limits ([`GameInputs::interface_limits`]).
     limits: naga::front::glsl::InterfaceLimits,
     /// `indirect.<pass>` values by pass, as `properties` holds them.
@@ -1847,6 +2070,9 @@ impl Loader<'_> {
         group: Group,
         translate: impl FnOnce(&Preprocessed, &Preprocessed) -> Result<Program, Vec<crate::Error>>,
     ) -> Option<PostProgram> {
+        if self.pack.cancelled() {
+            return None;
+        }
         let path = |ext: &str| stage_path(self.folder, &name, ext);
         let (vsh, fsh) = (path("vsh"), path("fsh"));
         let read = program_read(
@@ -1898,12 +2124,26 @@ impl Loader<'_> {
         }
         match read {
             ProgramRead::Tessellated => {
+                if self.audit_sizes {
+                    for ext in ["tcs", "tes"] {
+                        let stage = path(ext);
+                        if self.pack.exists(&stage) {
+                            let _ = self.preprocess(&stage);
+                        }
+                    }
+                }
+                self.post
+                    .loader_refusals
+                    .push(LoaderRefusal::Program(name.clone()));
                 self.post.notes.push(format!(
                     "{name}: uses a tessellation stage (unsupported); skipped"
                 ));
                 return None;
             }
             ProgramRead::NoGeometry => {
+                self.post
+                    .loader_refusals
+                    .push(LoaderRefusal::Program(name.clone()));
                 self.post.notes.push(format!(
                     "{name}: uses a geometry stage (supported for the shadow pass's terrain and entities only); skipped"
                 ));
@@ -1916,13 +2156,24 @@ impl Loader<'_> {
             ProgramRead::Nothing | ProgramRead::Compute | ProgramRead::Drawn => {}
         }
         let vertex = self.preprocess(&vsh);
+        if self.pack.cancelled() {
+            return None;
+        }
         let fragment = self.preprocess(&fsh);
+        if self.pack.cancelled() {
+            return None;
+        }
         let problems: Vec<String> = [&vertex, &fragment]
             .iter()
             .flat_map(|pp| diagnostics(pp))
             .collect();
         if !problems.is_empty() {
-            skip(self.post, &name, problems);
+            skip(
+                self.post,
+                LoaderRefusal::Program(name.clone()),
+                &name,
+                problems,
+            );
             return None;
         }
         self.post
@@ -1931,7 +2182,12 @@ impl Loader<'_> {
         let program = match contained(&fsh, || translate(&vertex, &fragment)) {
             Ok(p) => p,
             Err(errors) => {
-                skip(self.post, &name, located_errors(&errors));
+                skip(
+                    self.post,
+                    LoaderRefusal::Program(name.clone()),
+                    &name,
+                    located_errors(&errors),
+                );
                 return None;
             }
         };
@@ -1965,6 +2221,9 @@ impl Loader<'_> {
         } else {
             Vec::new()
         };
+        if self.pack.cancelled() {
+            return None;
+        }
         Some(PostProgram {
             buffer_blends: buffer_blends(self.properties, &name),
             flips: flips(self.properties, &name),
@@ -1985,6 +2244,9 @@ impl Loader<'_> {
     /// enabled: those of its fragment shader, as [`Self::load`] reads them; with `shadow`, its
     /// shadow settings too.
     fn read_formats(&mut self, name: &str, shadow: bool) {
+        if self.pack.cancelled() {
+            return;
+        }
         let path = |ext: &str| stage_path(self.folder, name, ext);
         let (vsh, fsh) = (path("vsh"), path("fsh"));
         let on = enabled(
@@ -1998,6 +2260,9 @@ impl Loader<'_> {
             return;
         }
         let fragment = self.preprocess(&fsh);
+        if self.pack.cancelled() {
+            return;
+        }
         if shadow {
             self.post.config.read_formats_and_shadow(&fragment);
         } else {
@@ -2009,55 +2274,72 @@ impl Loader<'_> {
     /// (GLSL lets a write-only image omit it) get the one `image.*` gives them. A rewrite that
     /// changes the line count is recorded as a refusal on the stage file.
     fn preprocess(&self, path: &str) -> Preprocessed {
+        if self.pack.cancelled() {
+            return Preprocessed::from_source(path, "");
+        }
         #[cfg(test)]
         tests::STAGES_READ.with_borrow_mut(|read| read.push(path.to_owned()));
         let mut pp = preprocess(self.pack, path, self.macros);
-        if self.post.images.is_empty() || !pp.code().contains("image") {
-            return pp;
-        }
-        let source: Vec<&str> = pp.code().split('\n').collect();
-        let lines: Vec<String> = source
-            .iter()
-            .enumerate()
-            .map(|(n, &line)| {
-                // A qualifier on the line before (`layout(r32ui)` then `uniform uimage3D v;`).
-                let qualified = line.contains("layout")
-                    || source[..n]
-                        .iter()
-                        .rev()
-                        .find(|l| !l.trim().is_empty())
-                        .is_some_and(|l| l.trim_start().starts_with("layout") && !l.contains(';'));
-                let words: Vec<&str> = line
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .collect();
-                let image = self
-                    .post
-                    .images
-                    .iter()
-                    .find(|i| words.contains(&i.name.as_str()));
-                match image {
-                    Some(i)
-                        if words.contains(&"uniform")
-                            && !qualified
-                            && words.iter().any(|w| {
-                                ["image1D", "image2D", "image3D"]
-                                    .iter()
-                                    .any(|d| w.ends_with(d))
-                            }) =>
-                    {
-                        format!("layout({}) {line}", i.qualifier)
-                    }
-                    _ => line.to_owned(),
-                }
-            })
-            .collect();
-        match pp.with_code("image format rewrite", lines.join("\n")) {
-            Ok(out) => out,
-            Err(error) => {
-                pp.refuse(error.message);
+        let pp =
+            if self.pack.cancelled() || self.post.images.is_empty() || !pp.code().contains("image")
+            {
                 pp
-            }
+            } else {
+                let source: Vec<&str> = pp.code().split('\n').collect();
+                let lines: Vec<String> = source
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &line)| {
+                        // A qualifier on the line before (`layout(r32ui)` then `uniform uimage3D v;`).
+                        let qualified = line.contains("layout")
+                            || source[..n]
+                                .iter()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .is_some_and(|l| {
+                                    l.trim_start().starts_with("layout") && !l.contains(';')
+                                });
+                        let words: Vec<&str> = line
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .collect();
+                        let image = self
+                            .post
+                            .images
+                            .iter()
+                            .find(|i| words.contains(&i.name.as_str()));
+                        match image {
+                            Some(i)
+                                if words.contains(&"uniform")
+                                    && !qualified
+                                    && words.iter().any(|w| {
+                                        ["image1D", "image2D", "image3D"]
+                                            .iter()
+                                            .any(|d| w.ends_with(d))
+                                    }) =>
+                            {
+                                format!("layout({}) {line}", i.qualifier)
+                            }
+                            _ => line.to_owned(),
+                        }
+                    })
+                    .collect();
+                match pp.with_code("image format rewrite", lines.join("\n")) {
+                    Ok(out) => out,
+                    Err(error) => {
+                        pp.refuse(error.message);
+                        pp
+                    }
+                }
+            };
+        if self.audit_sizes {
+            let size = pp.code().len();
+            self.stage_sizes
+                .borrow_mut()
+                .entry(path.to_owned())
+                .and_modify(|seen| *seen = (*seen).max(size))
+                .or_insert(size);
         }
+        pp
     }
 
     /// A program with a geometry stage, folded into its vertex stage. A refusal notes the
@@ -2071,10 +2353,21 @@ impl Loader<'_> {
         fsh: &str,
         inputs: &crate::GeometryInputs,
     ) -> Option<PostProgram> {
+        if self.pack.cancelled() {
+            return None;
+        }
         let stages = [vsh, gsh, fsh].map(|p| self.preprocess(p));
+        if self.pack.cancelled() {
+            return None;
+        }
         let problems: Vec<String> = stages.iter().flat_map(diagnostics).collect();
         if !problems.is_empty() {
-            skip(self.post, &name, problems);
+            skip(
+                self.post,
+                LoaderRefusal::Program(name.clone()),
+                &name,
+                problems,
+            );
             return None;
         }
         // Conditions read as false, as the other programs' (`load`).
@@ -2086,7 +2379,12 @@ impl Loader<'_> {
         let (program, triangles) = match translated {
             Ok(p) => p,
             Err(errors) => {
-                skip(self.post, &name, located_errors(&errors));
+                skip(
+                    self.post,
+                    LoaderRefusal::Program(name.clone()),
+                    &name,
+                    located_errors(&errors),
+                );
                 return None;
             }
         };
@@ -2132,9 +2430,16 @@ impl Loader<'_> {
     /// The compute programs of composite-style program `name` that are on and translate.
     /// Translation refusals are noted with their authored position and stage when known.
     fn compute(&mut self, name: &str) -> Vec<(String, ComputeProgram)> {
+        if self.pack.cancelled() {
+            return Vec::new();
+        }
+        let owner = name.to_owned();
         let mut out = Vec::new();
         let paths = compute_paths(|p| self.pack.exists(p), self.folder, name);
         for (name, path) in paths {
+            if self.pack.cancelled() {
+                break;
+            }
             if !enabled(
                 self.properties,
                 self.folder,
@@ -2144,10 +2449,23 @@ impl Loader<'_> {
             ) {
                 continue;
             }
+            self.post.compute_stage_attempts.push(ComputeStageAttempt {
+                owner: owner.clone(),
+                name: name.clone(),
+                path: path.clone(),
+            });
             let pp = self.preprocess(&path);
+            if self.pack.cancelled() {
+                break;
+            }
             let problems = diagnostics(&pp);
             if !problems.is_empty() {
-                skip(self.post, &name, problems);
+                skip(
+                    self.post,
+                    LoaderRefusal::ComputeStage(path.clone()),
+                    &name,
+                    problems,
+                );
                 continue;
             }
             // Conditions read as false, as the other programs' (`load`).
@@ -2161,7 +2479,12 @@ impl Loader<'_> {
                 {
                     Ok(indirect) => Some(indirect),
                     Err(why) => {
-                        skip(self.post, &name, vec![format!("`indirect.{name}`: {why}")]);
+                        skip(
+                            self.post,
+                            LoaderRefusal::ComputeStage(path.clone()),
+                            &name,
+                            vec![format!("`indirect.{name}`: {why}")],
+                        );
                         continue;
                     }
                 },
@@ -2175,7 +2498,12 @@ impl Loader<'_> {
                         .extend(program.notes.iter().map(ToString::to_string));
                     out.push((name, program));
                 }
-                Err(errors) => skip(self.post, &name, located_errors(&errors)),
+                Err(errors) => skip(
+                    self.post,
+                    LoaderRefusal::ComputeStage(path.clone()),
+                    &name,
+                    located_errors(&errors),
+                ),
             }
         }
         out
@@ -2237,6 +2565,23 @@ fn enabled(
         }
     }
     eval_condition(&condition, macros).ok() != Some(0)
+}
+
+/// Whether the loader considers `name` enabled using the candidate's already-admitted option texts.
+pub fn program_enabled_from_sources(
+    properties_text: &str,
+    folder: &str,
+    name: &str,
+    files: &BTreeMap<String, String>,
+    macros: &Macros,
+) -> bool {
+    let mut resolved = macros.clone();
+    resolved.drop_feature_answers();
+    let (switches, values) = crate::options::admitted_options_and_switches(files);
+    let base_options = crate::options::apply_options_to_macros(&resolved, &switches, &values);
+    let (properties, _, options) =
+        crate::options::read_properties_with_options(properties_text, base_options, &mut resolved);
+    enabled(&properties, folder, name, &options, &switches)
 }
 
 /// `blend.<program>`: `Some(None)` for `off`, `Some(factors)`, or `None` when absent or not

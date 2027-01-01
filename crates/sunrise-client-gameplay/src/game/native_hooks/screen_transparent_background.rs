@@ -8,11 +8,12 @@ impl crate::game::ClientGame<'_> {
     /// via `Host::apply_screen_blur`. API @API:screen_transparent_background@.
     pub(in crate::game) fn native_screen_transparent_background(
         &self,
+        lp: &crate::game::ClientTurn,
         screen: &str,
         batch: &mut HudBatch,
         canceled: &mut bool,
     ) {
-        self.fire_screen_transparent_background(screen, batch, canceled);
+        self.fire_screen_transparent_background(lp, screen, batch, canceled);
     }
 }
 

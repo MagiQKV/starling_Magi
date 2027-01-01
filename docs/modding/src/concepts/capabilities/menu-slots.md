@@ -735,3 +735,34 @@ Use `MenuRef::creative_catalog` to read the catalog cells shown on an item or Se
 Use `MenuRef::quick_craft_slot_count` and `MenuRef::cancel_quick_craft` on client container
 screens to inspect how many slots vanilla's active quick-craft drag has accepted and abandon the
 gesture cleanly without committing it on release.
+
+## Keeping an item out of every container
+
+A mod that must never let an item be stored (a body part, a quest item) refuses it on each route
+into a container. Each route has its own moment, and a cancel on it leaves the world as if the
+move never started: no placement, no sound, no stack change.
+
+| Route | Moment | Refuse by |
+|---|---|---|
+| Menu clicks, quick move, drag | `MenuPart::menu_slot_rules` | `event.may_place = false` |
+| Hopper or dropper into a container | `Hooks::inventory_move_item` | `event.cancelled = true` |
+| Item frame, put in the frame (or rotate, take out, break) | `Hooks::player_item_frame_change` | `event.cancelled = true` |
+| Composter, by a player or a hopper | `Hooks::compost_item` | `event.cancelled = true` |
+| Armor stand | `Hooks::armor_stand_manipulate` | `event.cancelled = true` |
+| Bundle or shulker box | `ItemPart::can_fit_inside_container_items` | `*event.fits = false` |
+
+```rust,ignore
+fn player_item_frame_change(
+    &self,
+    _host: &mut dyn mod_api::ServerHost,
+    event: &mut mod_api::PlayerItemFrameChangeEvent<'_>,
+) -> mod_api::Flow {
+    if event.action == "put" && event.item == "mymod:body_part" {
+        event.cancelled = true;
+    }
+    mod_api::Flow::Continue
+}
+```
+
+A dropper cancel keeps the item in the dropper: the container refused it, so nothing drops. The
+hooks fire only when a mod listens to them, so a game with no such mod pays nothing.

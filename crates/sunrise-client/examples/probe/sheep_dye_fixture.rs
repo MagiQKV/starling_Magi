@@ -3,14 +3,13 @@ use std::{io::Write, sync::Arc};
 use sunrise_client::{
     Result,
     items::ItemStack,
-    mobs::{Anim, Brain, Flags, Mob, MobType, Species, sheep_dye},
+    mobs::{Anim, Brain, Flags, Mob, MobSyncedWork, MobType, Species, sheep_dye},
 };
-use sunrise_core::geometry::Vec3;
 use sunrise_core::nbt::Tag;
 
 fn kind() -> Arc<MobType> {
     Arc::new(MobType {
-        type_key: Default::default(),
+        type_key: mod_api::__private::entity_types::SHEEP,
         id: "minecraft:sheep".into(),
         species: Species::Sheep,
         width: 0.6,
@@ -67,11 +66,14 @@ pub fn main() -> Result<()> {
                     for sheared in [false, true] {
                         for alive in [false, true] {
                             for client in [false, true] {
-                                let mut mob = Mob::new(37, kind(), Vec3::ZERO, 0.0);
+                                let mut mob = Mob::new(kind(), 0.0);
                                 mob.extra.color = initial;
-                                mob.extra.sheared = sheared;
+                                let mut synced = MobSyncedWork::for_mob(&mob, None);
+                                if let Some(species) = synced.species_mut() {
+                                    species.set_sheared(sheared);
+                                }
                                 if !alive {
-                                    mob.health = 0.0;
+                                    synced.set_health(0.0);
                                 }
                                 let mut stack = ItemStack::new(item, 2);
                                 if patch == 1 {
@@ -87,7 +89,12 @@ pub fn main() -> Result<()> {
                                     );
                                 }
                                 for step in 0..2 {
-                                    let result = sheep_dye::interact(&mut mob, &mut stack, client);
+                                    let result = sheep_dye::interact(
+                                        &mut mob,
+                                        synced.read(),
+                                        &mut stack,
+                                        client,
+                                    );
                                     let sound = if result {
                                         "minecraft:item.dye.use:7:1.0:1.0:true"
                                     } else {

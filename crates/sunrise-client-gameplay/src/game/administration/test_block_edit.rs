@@ -130,12 +130,16 @@ impl Editor for TestBlockEditor {
 
 impl crate::game::ClientGame<'_> {
     /// `LocalPlayer.openTestBlock`.
-    pub(in crate::game::client_side) fn open_test_block(&mut self, pos: Pos) {
-        let Some(BlockEntity::TestBlock(b)) = self.common.world.block_entities.get(&pos) else {
+    pub(in crate::game::client_side) fn open_test_block(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: Pos,
+    ) {
+        let Some(BlockEntity::TestBlock(b)) = lp.common.lv.world.block_entities.get(&pos) else {
             return;
         };
         let editor = TestBlockEditor::new(b);
-        self.open_block_editor(pos, Box::new(editor));
+        self.open_block_editor(lp, pos, Box::new(editor));
     }
 }
 

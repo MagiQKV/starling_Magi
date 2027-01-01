@@ -519,6 +519,8 @@ pub struct AnimateContext<'a> {
     pub gateway_particles: &'a dyn Fn(BlockStateId, [i32; 3]) -> usize,
     /// `Level.isThundering`.
     pub thundering: bool,
+    /// `Level.getGameTime`.
+    pub game_time: i64,
     /// The dimension has `water_evaporates` and drips lava from dripstone (the Nether).
     pub ultrawarm: bool,
     /// Whether a picked state's block has a mod part answering `animate_tick`, asked after the
@@ -632,7 +634,7 @@ fn add_visible(engine: &mut ParticleEngine, ty: T, p: [f64; 3], v: [f64; 3]) {
     engine.add_with(None, &ParticleOptions::simple(ty), p, v, false, true);
 }
 fn sound(engine: &mut ParticleEngine, name: &'static str, p: [f64; 3], volume: f32, pitch: f32) {
-    engine.sounds.push((name, p, volume, pitch, false));
+    engine.sounds.push((name, p, volume, pitch, false, None));
 }
 fn redstone(engine: &mut ParticleEngine, p: [f64; 3]) {
     engine.add(&ParticleOptions::dust([1.0, 0.0, 0.0], 1.0), p, [0.0; 3]);
@@ -867,7 +869,7 @@ pub fn animate_scene(
         let _ = animate_at(tables, engine, ctx, pos, pos, false);
     }
 }
-fn next_int(r: &mut LegacyRandom, bound: i32) -> i32 {
+fn next_int(r: &mut impl RandomSource, bound: i32) -> i32 {
     r.next_int_bound(bound).unwrap_or(0)
 }
 /// `ClientLevel.doAnimateTick`'s position: within `r` of `center` on each axis.
@@ -1788,7 +1790,7 @@ fn block_animate_tick(
             // LightningRodBlock.animateTick: in a thunderstorm, sparks along the
             // topmost rod, more often as the game time within 200 ticks grows.
             if ctx.thundering
-                && i64::from(next_int(engine.level_random(), 200)) <= ctx.world.game_time % 200
+                && i64::from(next_int(engine.level_random(), 200)) <= ctx.game_time % 200
                 && pos[1]
                     == ctx
                         .world
@@ -2695,6 +2697,7 @@ mod tests {
                 model_offset: &no_offset,
                 gateway_particles: &no_gateway,
                 thundering: false,
+                game_time: 0,
                 ultrawarm: false,
                 enchant_power: &EnchantPower::default(),
                 block_parts: None,

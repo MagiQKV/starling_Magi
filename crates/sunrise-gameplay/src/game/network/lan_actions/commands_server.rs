@@ -6,6 +6,7 @@ impl crate::game::ServerGame<'_> {
     /// vanilla parses it as sent: a leading `/` is part of the command (a mod's `//set` is `/set`).
     pub fn guest_command(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         command: &str,
         signed: Option<Vec<(String, sunrise_sim::lan::hub::chat::ChatMessage)>>,
@@ -20,7 +21,7 @@ impl crate::game::ServerGame<'_> {
             .and_then(|host| host.hub.guest(conn))
             .map(|g| (g.uuid, g.name.clone()))
         {
-            self.native_player_command(uuid, &name, command, &mut canceled, &mut replies);
+            self.native_player_command(lp, uuid, &name, command, &mut canceled, &mut replies);
         }
         let Some(host) = self.server.lan.as_ref() else {
             return;
@@ -37,7 +38,7 @@ impl crate::game::ServerGame<'_> {
         if canceled {
             return;
         }
-        if self.guest_message_command(conn, command, signed.as_ref()) {
+        if self.guest_message_command(lp, conn, command, signed.as_ref()) {
             return;
         }
         // ListPlayersCommand needs no permission and lists every player.
@@ -59,12 +60,20 @@ impl crate::game::ServerGame<'_> {
         // A native mod's command, for every player its level allows,
         // whether the world allows commands or not (game/modding/native_server.rs).
         let allowed = self.common.options.dedicated.is_some() || self.common.allow_commands();
+        let permission_of = |key| {
+            let players = crate::game::server_side::players::ServerPlayersRef::new(
+                &self.server.players,
+                &lp.common.pl,
+                &lp.pl,
+            );
+            sunrise_sim::lan::PlayerRecords::mode_view(&players, key).map(|mode| mode.permission)
+        };
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
         let integrated = host.hub.config.integrated;
         if let Some(level) = self.server.native_commands.0.level(command)
-            && let Some(permission) = host.hub.guest(conn).map(|g| g.permission)
+            && let Some(permission) = host.hub.guest(conn).and_then(|g| permission_of(g.player))
             && permission >= level
         {
             host.commands.push(GuestCommand {
@@ -92,7 +101,7 @@ impl crate::game::ServerGame<'_> {
         }
         // The guest's own level (Commands.performCommand with the player's
         // source): an operator's on a dedicated server, never the host's.
-        let Some(permission) = host.hub.guest(conn).map(|g| g.permission) else {
+        let Some(permission) = host.hub.guest(conn).and_then(|g| permission_of(g.player)) else {
             return;
         };
         host.commands.push(GuestCommand {
@@ -103,7 +112,12 @@ impl crate::game::ServerGame<'_> {
             quiet: false,
         });
     }
-    pub fn guest_suggestions(&mut self, conn: u32, payload: &[u8]) {
+    pub fn guest_suggestions(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        payload: &[u8],
+    ) {
         let Some(host) = self.server.lan.as_ref() else {
             return;
         };
@@ -111,7 +125,14 @@ impl crate::game::ServerGame<'_> {
         let (Ok(id), Ok(text)) = (r.varint(), r.string(32500)) else {
             return;
         };
-        let Some(permission) = host.hub.guest(conn).map(|g| g.permission) else {
+        let Some(permission) = host.hub.guest(conn).and_then(|g| {
+            let players = crate::game::server_side::players::ServerPlayersRef::new(
+                &self.server.players,
+                &lp.common.pl,
+                &lp.pl,
+            );
+            sunrise_sim::lan::PlayerRecords::mode_view(&players, g.player).map(|m| m.permission)
+        }) else {
             return;
         };
         let Some((player_uuid, player_name)) =
@@ -178,6 +199,7 @@ impl crate::game::ServerGame<'_> {
         let ((start, end), mut suggestions) =
             d.client_suggestions(&parse, command.len(), &self.common.ui.registries);
         self.native_tab_complete(
+            lp,
             player_uuid,
             &player_name,
             command,
@@ -224,51 +246,69 @@ impl crate::game::ServerGame<'_> {
     /// the nodes the tree marks `ask_server`.
     /// ServerCommandSuggestionsProvider.tryProcessRequest: answer the latest request if this
     /// tick's answer is free. One client asking a hundred times a tick costs one parse.
-    pub(in crate::game::server_side) fn guest_try_suggestions(&mut self, conn: u32) {
-        let Some(host) = self.server.lan.as_mut() else {
+    pub(in crate::game::server_side) fn guest_try_suggestions(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) {
+        let Some(host) = self.server.lan.as_ref() else {
             return;
         };
-        let play = host.play.entry(conn).or_default();
-        if !play.suggestion_budget {
+        let Some(play) = self.server.players.by_conn_mut(host, conn) else {
+            return;
+        };
+        if !play.server.suggestion_budget {
             return;
         }
-        let Some(payload) = play.suggestion.take() else {
+        let Some(payload) = play.server.suggestion.take() else {
             return;
         };
-        play.suggestion_budget = false;
-        self.guest_suggestions(conn, &payload);
+        play.server.suggestion_budget = false;
+        self.guest_suggestions(lp, conn, &payload);
     }
     /// One guest's command as that guest, its feedback sent to them; false
     /// when it failed (or the guest is gone).
-    pub fn run_guest_command(&mut self, c: GuestCommand) -> bool {
-        self.run_guest_command_told(c).is_some_and(|(ok, _)| ok)
+    pub fn run_guest_command(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        c: GuestCommand,
+    ) -> bool {
+        self.run_guest_command_told(lp, c).is_some_and(|(ok, _)| ok)
     }
     /// `run_guest_command`, with the lines it sent the guest; None when the
     /// guest is gone.
     pub fn run_guest_command_told(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         c: GuestCommand,
     ) -> Option<(bool, Vec<sunrise_game_data::text::Text>)> {
-        let (ok, mut lines) = self.with_guest_swap(c.conn, self.common.dim, |game| {
-            game.server.chat_capture = Some(Vec::new());
-            let level = std::mem::replace(&mut game.ui.registries.permission, c.permission);
-            let ok = match game.perform_native_command(c.conn, c.permission, &c.command, c.quiet) {
-                Some(ok) => ok,
-                None if c.quiet => game.run_command_quietly(&c.command),
-                None => game.run_command(&c.command),
-            };
-            game.ui.registries.permission = level;
-            (ok, game.server.chat_capture.take().unwrap_or_default())
-        })?;
+        let (ok, mut lines) =
+            self.with_player_swap(lp, c.conn, lp.common.lv.dim(), |game, lp| {
+                game.server.chat_capture = Some(Vec::new());
+                let ok = game.with_source_permission(c.permission, |game| {
+                    match game.perform_native_command(lp, c.conn, c.permission, &c.command, c.quiet)
+                    {
+                        Some(ok) => ok,
+                        None if c.quiet => game.run_command_quietly(lp, &c.command),
+                        None => game.run_command(lp, &c.command),
+                    }
+                });
+                (ok, game.server.chat_capture.take().unwrap_or_default())
+            })?;
         if std::mem::take(&mut self.server.save_after_guest_turn) {
-            lines.push(self.save_all_reply());
+            lines.push(self.save_all_reply(lp));
         }
         if let Some(host) = self.server.lan.as_mut() {
-            host.hub.sync_all_effects();
+            host.hub
+                .sync_all_effects(&crate::game::server_side::players::ServerPlayersRef::new(
+                    &self.server.players,
+                    &lp.common.pl,
+                    &lp.pl,
+                ));
         }
         if !c.integrated {
             // A teleport into another level happens before its feedback is sent.
-            self.run_level_teleports();
+            self.run_level_teleports(lp);
         }
         // What the command earned is announced before its feedback.
         self.announce_guest_advancements();
@@ -290,7 +330,7 @@ impl crate::game::ServerGame<'_> {
     }
     /// The guests' queued commands, run with the hub in `self.lan` so that
     /// they reach the other players too (`/give Bob`, `/tp Bob`, `/kick`).
-    pub fn run_guest_commands(&mut self) {
+    pub fn run_guest_commands(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         loop {
             let Some(host) = self.server.lan.as_mut() else {
                 return;
@@ -299,7 +339,7 @@ impl crate::game::ServerGame<'_> {
                 return;
             }
             let c = host.commands.remove(0);
-            self.run_guest_command(c);
+            self.run_guest_command(lp, c);
         }
     }
     /// The `broadcastToAdmins` lines queued so far: every operator

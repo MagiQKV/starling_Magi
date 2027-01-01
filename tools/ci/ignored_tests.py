@@ -1235,7 +1235,7 @@ def run_binaries(package, executables, arguments, env):
 _captured = {}
 
 
-def run(package, skip, number=None, count=None, only=None, binaries=None):
+def run(package, skip, number=None, count=None, only=None, binaries=None, features=None):
     """Run one leg (run_leg) and, when it fails in any way, keep everything its commands printed.
 
     The public log withholds free-form panic payloads and compiler text (they can carry vanilla data). With
@@ -1243,7 +1243,7 @@ def run(package, skip, number=None, count=None, only=None, binaries=None):
     there as `<leg>.<stage>.log`, which ignored-tests.yml copies into the CI host's private keep; the public log
     names the files only."""
     _captured.clear()
-    results = run_leg(package, skip, number, count, only, binaries)
+    results = run_leg(package, skip, number, count, only, binaries, features)
     private = os.environ.get("IGNORED_TESTS_PRIVATE_LOGS")
     if private and (results is None or not all(results.values())):
         leg = package if number is None else f"{package}#{number}of{count}"
@@ -1255,11 +1255,12 @@ def run(package, skip, number=None, count=None, only=None, binaries=None):
     return results
 
 
-def run_leg(package, skip, number=None, count=None, only=None, binaries=None):
+def run_leg(package, skip, number=None, count=None, only=None, binaries=None, features=None):
     """Each test's result in `package`'s ignored library tests but `skip` (and, with a leg, the other legs'), or None if they didn't build.
 
     `only=(targets, tests)` runs just those ignored tests of those targets (`lib`, `bin:NAME`, `test:NAME`) instead;
     with `binaries` ({target: executable}, built_test_binaries()) it runs those executables, building nothing.
+    `features` builds `only`'s targets with `--no-default-features` and those features instead of the workspace's.
     When it returns None, `_stopped` says why (stopped())."""
     started = time.monotonic()
     kills_before = cgroup_memory()["oom_kills"]
@@ -1281,17 +1282,21 @@ def run_leg(package, skip, number=None, count=None, only=None, binaries=None):
         # --no-fail-fast: a target with accepted known failures must not stop the targets after it.
         # Owner-approved stopgap; #2944 removes this when the legs run under 15 minutes.
         client_half = package == "sunrise-client" and count in (2, 2 * CLIENT_BATCHES)
-        command = ["cargo", "test", "-p", package, "--lib", *(["--bins", "--tests"] if package in INTEGRATION_TESTS else []), "--no-fail-fast"]
+        shard_features = ignored_shards.FEATURES.get(package, [])
+        command = ["cargo", "test", "-p", package, *(["--features", ",".join(shard_features)] if shard_features else []),
+                   "--lib", *(["--bins", "--tests"] if package in INTEGRATION_TESTS else []), "--no-fail-fast"]
         workspace = "."
         if only:
             targets = only[0]
             # A package runs from its own workspace, against its own lockfile.
             workspace = ignored_shards.workspace_members()[package][1]
-            features = workspace_features(workspace).get(package, [])
+            build = ["--no-default-features", *(["--features", ",".join(features)] if features else [])] \
+                if features is not None else \
+                (["--features", ",".join(found)] if (found := workspace_features(workspace).get(package, [])) else [])
             # --no-fail-fast: the package's targets share one cargo run, and a failing one must not stop the targets
             # after it (their rows would read as tests that no longer run).
             command = ["cargo", "test", *(["--locked"] if workspace != "." else []), "-p", package,
-                       *(["--features", ",".join(features)] if features else []),
+                       *build,
                        *(flag for target in targets for flag in
                          (["--lib"] if target == "lib" else [f"--{target.split(':')[0]}", target.split(":", 1)[1]])),
                        "--no-fail-fast"]
@@ -1513,7 +1518,7 @@ def main(shards, report=None):
         skipped.add("gpu")
         print("no Vulkan driver on this runner: the tests marked `gpu` are skipped")
     hardware_vulkan = has_hardware_vulkan(summaries)
-    grouped_legs = ignored_shards.DAILY_ROWS_LEGS.values()
+    grouped_legs = [*ignored_shards.DAILY_ROWS_LEGS.values(), ignored_shards.NO_EXTRAS_LEG]
     package_shards = [parse_shard(shard) for shard in shards if shard not in grouped_legs]
     daily, skipped_daily = [], []
     for row in rows:
@@ -1546,6 +1551,8 @@ def main(shards, report=None):
         for selection in (
             ("sunrise-client-lib#1of2", "sunrise-client-lib#2of2")
             if shard == "sunrise-client-lib" else
+            [f"{shard}:{package}" for package in sorted(ignored_shards.NO_EXTRAS)]
+            if shard == ignored_shards.NO_EXTRAS_LEG else
             [f"{shard}:{package}" for package in sorted({package for package, _ in groups})
              if ignored_shards.daily_rows_leg(package) == shard]
             if shard in grouped_legs else (shard,)
@@ -1558,7 +1565,15 @@ def main(shards, report=None):
         write_report(report, dict(verdict, incomplete=[*verdict["incomplete"], {
             "shard": shard, "in_progress": True, "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}]))
         daily_group = shard.split(":", 1)[0] in grouped_legs
-        if daily_group:
+        if daily_group and shard.split(":", 1)[0] == ignored_shards.NO_EXTRAS_LEG:
+            # Built apart, without `sunrise-extras`: the workspace's test executables have it.
+            _, package = shard.split(":", 1)
+            features, by_target = ignored_shards.NO_EXTRAS[package]
+            targets = sorted(by_target)
+            expected_daily = [test for target in targets for test in by_target[target]]
+            print(f"{package} {', '.join(targets)} without sunrise-extras: {len(expected_daily)} daily tests", flush=True)
+            runs = [lambda: run(package, [], only=(targets, expected_daily), features=features)]
+        elif daily_group:
             _, package = shard.split(":", 1)
             # Every target of the package in one cargo run: one build that links its test binaries in parallel,
             # not one cargo run per target (51 of them made the leg outlast its 60 minutes, #1619).

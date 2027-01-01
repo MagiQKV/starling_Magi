@@ -102,8 +102,9 @@ The online list includes connected players during nested player turns. Name,
 permission, address and virtual-host reads work for connected players whose bodies
 are displaced by another player's turn; stale handles are refused. Entity and living handles
 provide world-state reads, which require a resolvable body. Read position and
-rotation through `player.entity().position(host)` and `player.entity().rotation(host)`;
-resolve that entity with `host.living(player.entity())` for `living.health(host)`.
+rotation through `player.body(host)?.entity().position(host)` and `.rotation(host)`;
+resolve that entity with `host.living(body.entity())` for `living.health(host)`, where `body` is
+`player.body(host)?` (`None` while the player has no body).
 These reads use the live player, rather than a single player snapshot.
 
 In `player_stat_award`, find the recipient with
@@ -405,7 +406,9 @@ same setters as `/worldborder`, without the command's range and no-change checks
   change from the current size.
 - `level.set_world_border_damage(host, per_block, safe_zone)` accepts signed,
   finite damage settings. `level.set_world_border_warning(host, blocks, ticks)`
-  accepts signed warning settings.
+  accepts signed warning settings. `level.world_border_damage(host)` reads
+  `(per_block, safe_zone)` and `level.world_border_warning(host)` reads
+  `(blocks, ticks)`, each `None` for a stale or closed level.
 
 For example, request a border of 256 blocks over 200 ticks in the level a
 `LevelRef` names:
@@ -499,7 +502,7 @@ For mods that write blocks by other means (an editor's own section writes, a sch
 | `player.sees(host, target)` | Whether the player's client is shown `target` by the tracker's rule (`ServerPlayer.broadcastToPlayer`): a spectator only to spectators watching through their own camera, a player hidden with `hide` only to players of at least that level. Distance is not part of it. Refuses with `PlayerWorldRefusal::{Client, Stale, NoConnection}` (a fake player is no viewer or target). |
 | `player.ack_block_changes(host, sequence)` | Acknowledges the player's block actions up to `sequence` for an action a mod handled on its own channel; the ack goes after the next tick's block changes, taking the maximum pending sequence. A lower value after a higher one has no effect. Any nonnegative value is accepted; a value too high can end pending client predictions early. Refuses with `Client`, `Stale`, `NoConnection` and `NegativeSequence { sequence }`. |
 | `player.show_block(host, pos, state)` | One block update to that player alone; the world is unchanged and the real block returns when it or its chunk is next sent, so a mod sends it again while it wants it shown. The override is not remembered and does not itself acknowledge or clear pending client predictions. Refuses with `Client`, `Stale`, `NoConnection`, `UnknownState` and `PositionNotSendable { pos }` (y outside -2048..=2047, x or z outside -33554432..33554432: the packet's position wraps there). |
-| `player.place_block(host, level, pos, state, face, update_neighbour_shapes)` | `level.set_block` with a placement's flags (neighbours told and, unless `update_neighbour_shapes` is false, their shapes updated; the block entity follows that write), then `Block.setPlacedBy` (a bed gets its head, a door its upper half). `entity_place` sees the tentative states and block entities, the full `setPlacedBy` footprint, the supplied player and the staged state opposite `face` before commit. It is not vanilla's use-on and not "as player" in the full sense: no survival, obstruction, build-permission or spawn-protection check, no `placed_block` advancement or statistic, generic item-placement sound or game event, or item used. `setPlacedBy` gets no placer but can have block-specific effects. Refuses with `Client`, `Stale`, `Dead`, `StaleLevel`, `OtherLevel` (not the level in place, where the player is), `UnknownState`, `OutOfWorld { pos }`, `NotLoaded { pos }`, `Fenced` (a carrier transfer holds a directly written cell: origin, companion or callback write; neighbour updates follow the level's normal rules), `InTransaction` (the placement would summon a wither while a Host transaction is open), `Unchanged` (that state already stands there or the write was refused), `Canceled` (a placement veto) and `PlacementChanged` (the hook invalidated the placement). |
+| `player.place_block(host, level, pos, state, face, update_neighbour_shapes)` | `level.set_block` with a placement's flags (neighbours told and, unless `update_neighbour_shapes` is false, their shapes updated; the block entity follows that write), then `Block.setPlacedBy` (a bed gets its head, a door its upper half). `entity_place` sees the tentative states and block entities, the full `setPlacedBy` footprint, the supplied player and the staged state opposite `face` before commit. It is not vanilla's use-on and not "as player" in the full sense: no survival, obstruction, build-permission or spawn-protection check, no `placed_block` advancement or statistic, generic item-placement sound or game event, or item used. `setPlacedBy` gets no placer but can have block-specific effects. Refuses with `Client`, `Stale`, `Dead`, `StaleLevel`, `OtherLevel` (not the level in place, where the player is), `UnknownState`, `OutOfWorld { pos }`, `NotLoaded { pos }`, `Fenced` (a carrier transfer holds a directly written cell: origin, companion or callback write; neighbour updates follow the level's normal rules), `Unsettled` (the placement would summon a wither while a Host transaction is open or state is unsettled), `Unchanged` (that state already stands there or the write was refused), `Canceled` (a placement veto) and `PlacementChanged` (the hook invalidated the placement). |
 
 Where Sunrise differs from vanilla: vanilla sends and relights per edit and has no call that lights a set of chunks at once, so `relight_chunks` queues the work on the owning level's light engine (which batches worker jobs across light updates like `ThreadedLevelLightEngine`) and never stalls the server thread; `show_block` and `place_block` check the position and the state before anything runs, where vanilla's packet and `setBlock` would wrap or ignore them.
 
@@ -616,6 +619,31 @@ The inventory menu has no slot for body or saddle. All four player data writes
 (`set_inventory_slot`, `set_ender_chest_slot`, `give_stack`, `set_persistent_data_key`)
 are undone by an open transaction abort; equipment effects and overflow drops
 wait for the outermost commit.
+
+## Refusing a player's menu
+
+`player_container_open` tells that a menu opened and cannot stop it, as in NeoForge
+(`PlayerContainerEvent.Open` is not cancelable). To refuse a player a menu before it exists,
+for a permission or a claim, return `Flow::Cancel` from `container_opened`. It is asked on every
+route: a block container's use (chests, barrels, shulker boxes, furnaces, the ender chest), a
+chest minecart or boat, a horse's inventory, a villager's trade, the workstations and
+`PlayerRef::open_mod_menu`. A cancelled block container leaves no rolled loot table, statistic,
+piglin anger, lid animation, sound or viewer count; the player's current menu stays. A lock
+(`block_lock_check`) refuses before it is asked: the table stays and no menu opens, but the use
+counts its statistic and angers piglins as vanilla's does. A block that a listener takes away or
+replaces opens nothing. A chest menu your own mod opens with `PlayerRef::open_chest_menu` is not
+asked, because the mod chose to open it. With no listener the game asks nothing.
+
+```rust,ignore
+fn container_opened(
+    &self,
+    host: &mut dyn ServerHost,
+    event: &mut ContainerOpenedEvent<'_>,
+) -> Flow {
+    let player = host.players().acting_player().unwrap();
+    if may_open(host, player, event.kind) { Flow::Continue } else { Flow::Cancel }
+}
+```
 
 ## The client's open menu
 

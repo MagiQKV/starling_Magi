@@ -7,7 +7,7 @@ pub trait Hooks {
     /// `event.click.stack` still describes what the hand holds. `None` defers to
     /// the template; a supplied result replaces it. `Pass`, `Fail` and
     /// `TryWithEmptyHand` proceed to the item without retrying the empty method.
-    /// Only `Success` predicts a swing; the client host allows reads and local effects.
+    /// Only `Success` predicts a swing; the client host allows reads, local effects and `predict_*` writes.
     /// A disabled owner's subscribed interaction passes without running the block template.
     #[hook(
         dispatch = "flat",

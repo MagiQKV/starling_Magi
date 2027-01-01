@@ -1,0 +1,2 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-client-gameplay game::client_side::native_shaders::tests::the_frame_and_pack_switches_are_read_only_with_extras lib daily child-process

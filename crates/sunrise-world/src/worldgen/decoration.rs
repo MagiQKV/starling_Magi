@@ -43,7 +43,7 @@ impl<E: std::error::Error + 'static> std::error::Error for DecorationError<E> {}
 
 #[derive(Clone, Debug)]
 pub struct FeatureDecorationPlan {
-    biomes: BTreeMap<DecorationBiome, Vec<Vec<FeatureIdentity>>>,
+    biomes: BTreeMap<DecorationBiome, Vec<Vec<FeatureIdentity>>>, // LOOKUP
     steps: Vec<StepFeatureData>,
 }
 impl FeatureDecorationPlan {
@@ -58,7 +58,8 @@ impl FeatureDecorationPlan {
             .collect::<Vec<_>>();
         let steps = build_features_per_step(&ordered)?;
         let count = biomes.len();
-        let biomes = biomes.into_iter().collect::<BTreeMap<_, _>>();
+        // ORDER-FREE: encounter order kept in ordered
+        let biomes = biomes.into_iter().collect::<BTreeMap<_, _>>(); // LOOKUP
         if biomes.len() != count {
             return Err(FeatureSortError::DuplicateBiome);
         }
@@ -137,7 +138,7 @@ impl FeatureDecorationPlan {
         {
             return Err(DecorationError::WorkLimit);
         }
-        let mut present = BTreeSet::new();
+        let mut present = BTreeSet::new(); // LOOKUP
         for z in chunk.z - 1..=chunk.z + 1 {
             for x in chunk.x - 1..=chunk.x + 1 {
                 let values = world
@@ -155,7 +156,8 @@ impl FeatureDecorationPlan {
             let Some(data) = self.steps.get(step) else {
                 continue;
             };
-            let mut selected = BTreeSet::new();
+            let mut selected = BTreeSet::new(); // LOOKUP
+            // ORDER-FREE: extends a sorted set
             for biome in &present {
                 if let Some(features) = self.biomes[biome].get(step) {
                     selected.extend(features.iter().map(|feature| {
@@ -164,6 +166,7 @@ impl FeatureDecorationPlan {
                     }));
                 }
             }
+            // ORDER-FREE: sorted keys
             for index in selected {
                 let feature = data.features()[index];
                 random.set_feature_seed(seed, index as i32, step as i32);

@@ -16,6 +16,7 @@ impl crate::game::ClientGame<'_> {
     /// See `BlockEntityDrawContext::terrain_model`.
     pub(in crate::game) fn native_draw_terrain_model(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut BlockEntityDraw,
         model: ModelRef,
         options: TerrainModelOptions<'_>,
@@ -46,7 +47,7 @@ impl crate::game::ClientGame<'_> {
             options,
             |pose, light, scope| {
                 if let Some(state) = special {
-                    self.special_model_part(state, pose, light, color, scope);
+                    self.special_model_part(lp, state, pose, light, color, scope);
                 }
             },
         );

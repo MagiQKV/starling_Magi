@@ -10,16 +10,12 @@ pub fn parse_snbt(input: &str) -> Result<(Value, usize), String> {
     let value = sunrise_core::json_nbt::tag_to_json(&tag).map_err(|error| error.to_string())?;
     Ok((value, used))
 }
-/// `click_event` / `hover_event`, or the pre-datafixer `clickEvent` /
-/// `hoverEvent` names SNBT and older chat JSON still use.
-pub fn style_event_object<'a>(
+/// The `click_event` / `hover_event` object of a style; the pre-datafixer `clickEvent` / `hoverEvent` are not read.
+fn style_event_object<'a>(
     o: &'a serde_json::Map<String, Value>,
-    modern: &str,
-    legacy: &str,
+    key: &str,
 ) -> Option<&'a serde_json::Map<String, Value>> {
-    o.get(modern)
-        .or_else(|| o.get(legacy))
-        .and_then(Value::as_object)
+    o.get(key).and_then(Value::as_object)
 }
 
 /// Style flags from JSON bools, or SNBT `1b`/`0b` which parse as numbers.
@@ -37,41 +33,28 @@ pub use sunrise_core::text::untrusted_http_url;
 pub fn parse_click_event(
     e: &serde_json::Map<String, Value>,
 ) -> Result<Option<crate::text::ClickEvent>, sunrise_core::json_nbt::JsonNbtError> {
-    parse_click_event_origin(e, Origin::Remote, false)
+    parse_click_event_origin(e, Origin::Remote)
 }
 fn parse_click_event_origin(
     e: &serde_json::Map<String, Value>,
     origin: Origin,
-    legacy_fields: bool,
 ) -> Result<Option<crate::text::ClickEvent>, sunrise_core::json_nbt::JsonNbtError> {
     use crate::text::ClickEvent;
     use sunrise_core::json_nbt::json_to_tag;
     let text = |k: &str| e.get(k).and_then(Value::as_str).map(str::to_owned);
-    // Rendering also reads pre-DataFixer chat and SNBT. The current codec does not.
-    let legacy = || legacy_fields.then(|| text("value")).flatten();
     let event = match e.get("action").and_then(Value::as_str) {
         Some("open_file") if origin == Origin::Local => text("path").map(ClickEvent::OpenFile),
         Some("open_url") => text("url")
-            .or_else(legacy)
             .filter(|u| origin == Origin::Local || untrusted_http_url(u))
             .map(ClickEvent::OpenUrl),
         Some("change_page") => e
             .get("page")
             .and_then(Value::as_i64)
-            .or_else(|| {
-                if !legacy_fields {
-                    return None;
-                }
-                let value = e.get("value")?;
-                value.as_i64().or_else(|| value.as_str()?.parse().ok())
-            })
             .and_then(|p| i32::try_from(p).ok())
             .filter(|p| origin == Origin::Local || *p >= 1)
             .map(ClickEvent::ChangePage),
-        Some("suggest_command") => text("command")
-            .or_else(legacy)
-            .map(ClickEvent::SuggestCommand),
-        Some("run_command") => text("command").or_else(legacy).map(ClickEvent::RunCommand),
+        Some("suggest_command") => text("command").map(ClickEvent::SuggestCommand),
+        Some("run_command") => text("command").map(ClickEvent::RunCommand),
         Some("copy_to_clipboard") => text("value").map(ClickEvent::CopyToClipboard),
         Some("show_dialog") => e
             .get("dialog")
@@ -113,7 +96,7 @@ pub fn discard_component(value: Value) {
     while let Some(value) = pending.pop() {
         match value {
             Value::Array(values) => pending.extend(values),
-            Value::Object(values) => pending.extend(values.into_values()),
+            Value::Object(values) => pending.extend(values.into_values()), // ORDER-FREE: drop only, JSON map
             _ => {}
         }
     }
@@ -184,19 +167,14 @@ fn object_style<'a>(
             .and_then(Value::as_u64)
             .and_then(|index| clicks.get(index as usize))
             .cloned();
-    } else if let Some(e) = style_event_object(o, "click_event", "clickEvent") {
-        style.click = parse_click_event_origin(e, origin, true).ok().flatten();
+    } else if let Some(e) = style_event_object(o, "click_event") {
+        style.click = parse_click_event_origin(e, origin).ok().flatten();
     }
     // HoverEvent.ShowText, ShowItem and ShowEntity.
-    if let Some(e) = style_event_object(o, "hover_event", "hoverEvent") {
+    if let Some(e) = style_event_object(o, "hover_event") {
         match e.get("action").and_then(Value::as_str) {
             Some("show_text") => {
-                // Modern `value`, or the older `contents` / nested `text`.
-                let value = e
-                    .get("value")
-                    .or_else(|| e.get("contents"))
-                    .or_else(|| e.get("text"));
-                if let Some(value) = value {
+                if let Some(value) = e.get("value") {
                     style.hover = Some(std::sync::Arc::new(child(value)));
                 }
             }
@@ -560,7 +538,7 @@ type Node = *const Value;
 /// Stack-machine results needed by a parent. A finished sibling must fit before
 /// another starts. A transfer removes the old charge before adding the new one.
 struct ComponentResults {
-    values: std::collections::HashMap<Node, (Piece, Style)>,
+    values: sunrise_core::fast_hash::FxHashMap<Node, (Piece, Style)>, // LOOKUP
     live: Option<OutputSize>,
 }
 
@@ -602,8 +580,8 @@ impl ComponentResults {
 /// that same context, but must not change how the cycle is cut elsewhere.
 #[derive(Default)]
 struct Expansion {
-    active: std::collections::HashSet<Node>,
-    memo: std::collections::HashMap<(Node, Option<usize>), std::rc::Rc<CachedPiece>>,
+    active: sunrise_core::fast_hash::FxHashSet<Node>, // LOOKUP
+    memo: sunrise_core::fast_hash::FxHashMap<(Node, Option<usize>), std::rc::Rc<CachedPiece>>, // LOOKUP
     path: usize,
     next_path: usize,
     cuts: usize,
@@ -666,7 +644,7 @@ fn build(
         expansion.active.insert(std::ptr::from_ref(v));
     }
     let mut done = ComponentResults {
-        values: std::collections::HashMap::new(),
+        values: sunrise_core::fast_hash::FxHashMap::default(),
         live: language.map(|_| OutputSize::default()),
     };
     while let Some(work) = pending.pop() {
@@ -674,12 +652,9 @@ fn build(
             Work::Enter(value, hover) => match value {
                 Value::Object(o) => {
                     pending.push(Work::Styled(value, hover));
-                    if let Some(e) = style_event_object(o, "hover_event", "hoverEvent")
+                    if let Some(e) = style_event_object(o, "hover_event")
                         && e.get("action").and_then(Value::as_str) == Some("show_text")
-                        && let Some(v) = e
-                            .get("value")
-                            .or_else(|| e.get("contents"))
-                            .or_else(|| e.get("text"))
+                        && let Some(v) = e.get("value")
                     {
                         expansion.charge_visits(1)?;
                         pending.push(Work::Enter(v, true));
@@ -1049,9 +1024,9 @@ pub fn validated_component(tag: &Tag) -> Option<Tag> {
     }
     match tag {
         Tag::Compound(map)
-            if map.len() == 1 && matches!(map.get(&"text".into()), Some(Tag::String(_))) =>
+            if map.len() == 1 && matches!(map.get_str("text"), Some(Tag::String(_))) =>
         {
-            map.get(&"text".into()).cloned()
+            map.get_str("text").cloned()
         }
         Tag::List(items) if items.len() == 1 => validated_component(&items[0]),
         _ => Some(tag.clone()),
@@ -1083,12 +1058,12 @@ fn is_valid_component_tag(tag: &Tag, depth: usize) -> bool {
                         | Tag::Double(_)
                 )
             };
-            let valid_content = match map.get(&"type".into()) {
+            let valid_content = match map.get_str("type") {
                 Some(Tag::String(ty)) => match ty.to_string_lossy().as_ref() {
                     "text" => is_str("text"),
                     "translatable" => is_str("translate"),
                     "keybind" => is_str("keybind"),
-                    "score" => matches!(map.get(&"score".into()), Some(Tag::Compound(_))),
+                    "score" => matches!(map.get_str("score"), Some(Tag::Compound(_))),
                     "selector" => is_str("selector"),
                     "nbt" => is_str("nbt"),
                     "object" => map.contains_key(&"player".into()) || is_str("sprite"),
@@ -1099,7 +1074,7 @@ fn is_valid_component_tag(tag: &Tag, depth: usize) -> bool {
                     is_str("text")
                         || is_str("translate")
                         || is_str("keybind")
-                        || matches!(map.get(&"score".into()), Some(Tag::Compound(_)))
+                        || matches!(map.get_str("score"), Some(Tag::Compound(_)))
                         || is_str("selector")
                         || is_str("nbt")
                         || map.contains_key(&"player".into())
@@ -1109,7 +1084,7 @@ fn is_valid_component_tag(tag: &Tag, depth: usize) -> bool {
             if !valid_content {
                 return false;
             }
-            if let Some(extra) = map.get(&"extra".into()) {
+            if let Some(extra) = map.get_str("extra") {
                 let Tag::List(items) = extra else {
                     return false;
                 };
@@ -1121,7 +1096,7 @@ fn is_valid_component_tag(tag: &Tag, depth: usize) -> bool {
                     return false;
                 }
             }
-            if let Some(color) = map.get(&"color".into()) {
+            if let Some(color) = map.get_str("color") {
                 let Tag::String(s) = color else {
                     return false;
                 };
@@ -1587,34 +1562,33 @@ mod tests {
     }
 
     #[test]
-    fn legacy_click_event_open_url_uses_value_field() {
+    fn legacy_click_and_hover_events_are_not_rendered() {
         use crate::text::ClickEvent;
         let modern = serde_json::json!({
             "text": "site",
             "click_event": {"action": "open_url", "url": "https://example.com"},
-            "underlined": true
+            "hover_event": {"action": "show_text", "value": "tip"},
         });
-        let legacy = serde_json::json!({
-            "text": "site",
-            "clickEvent": {"action": "open_url", "value": "https://example.com"},
-            "underlined": 1
-        });
-        for component in [modern, legacy] {
-            let text = to_text(&component, &mut |_| Text::empty());
-            assert_eq!(
-                text.rendered.spans[0].style.click,
-                Some(ClickEvent::OpenUrl("https://example.com".into()))
-            );
-            assert_eq!(text.rendered.spans[0].style.underlined, Some(true));
-        }
-        let snbt = r#"{text:"site",underlined:1b,clickEvent:{action:open_url,value:"https://example.com"}}"#;
-        let (v, _) = parse_snbt(snbt).unwrap();
-        let text = to_text(&v, &mut |_| Text::empty());
+        let text = to_text(&modern, &mut |_| Text::empty());
         assert_eq!(
             text.rendered.spans[0].style.click,
             Some(ClickEvent::OpenUrl("https://example.com".into()))
         );
-        assert_eq!(text.rendered.spans[0].style.underlined, Some(true));
+        assert!(text.rendered.spans[0].style.hover.is_some());
+        let legacy = serde_json::json!({
+            "text": "site",
+            "clickEvent": {"action": "open_url", "value": "https://example.com"},
+            "hoverEvent": {"action": "show_text", "contents": "tip"},
+            "click_event": {"action": "open_url", "value": "https://example.com"},
+            "hover_event": {"action": "show_text", "text": "tip"},
+        });
+        let text = to_text(&legacy, &mut |_| Text::empty());
+        assert_eq!(text.rendered.spans[0].style.click, None);
+        assert!(text.rendered.spans[0].style.hover.is_none());
+        let snbt = r#"{text:"site",clickEvent:{action:open_url,value:"https://example.com"}}"#;
+        let (v, _) = parse_snbt(snbt).unwrap();
+        let text = to_text(&v, &mut |_| Text::empty());
+        assert_eq!(text.rendered.spans[0].style.click, None);
     }
 
     #[test]

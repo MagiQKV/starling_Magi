@@ -15,7 +15,11 @@ use sunrise_core::{
     jmath,
     random::{LegacyRandom, RandomSource},
 };
-use sunrise_world::{dimension_type::Skybox, registry::BlockStateId};
+use sunrise_world::{
+    dimension_type::Skybox,
+    fluid::{FluidHeightWorld, FluidState},
+    registry::BlockStateId,
+};
 
 /// Per-biome water fog end multipliers (`visual/water_fog_end_distance`).
 #[derive(Default)]
@@ -154,6 +158,77 @@ pub fn fog_type(
         |b| camera_fluid_height(&block, facts, b),
         |b| &*facts.get(block(b)).name == "minecraft:powder_snow",
     )
+}
+/// The raw state of the camera's own block as [`fog_type`] reads it in a frame, kept on its way
+/// to `seen` and so before any `IBlockStateExtension.getStateAtViewpoint` substitution: the mod
+/// fluid test ([`camera_mod_fluid`]) reads `Level.getFluidState` there, the raw state, and with
+/// this sample reads that block no second time. Only the camera's block is kept: the near
+/// plane's points [`fog_type`] reads for lava and powder snow are other tests.
+pub struct CameraBlockSample {
+    block: [i32; 3],
+    state: std::cell::Cell<Option<BlockStateId>>,
+}
+impl CameraBlockSample {
+    /// An empty sample for the camera at `camera`.
+    pub fn new(camera: [f64; 3]) -> Self {
+        Self {
+            block: camera.map(|c| c.floor() as i32),
+            state: std::cell::Cell::new(None),
+        }
+    }
+    /// Keeps `state`, read at `at`, when `at` is the camera's block.
+    #[inline(always)]
+    pub fn record(&self, state: BlockStateId, at: [i32; 3]) {
+        if at == self.block {
+            self.state.set(Some(state));
+        }
+    }
+    /// The camera block's raw state, if a read kept it.
+    pub fn state(&self) -> Option<BlockStateId> {
+        self.state.get()
+    }
+}
+/// The mod fluid whose surface the camera at `at` is below ([`mod_fluid_at`]), from the raw
+/// state `sample` kept of the camera's block, or read through `block` when no read kept it (a
+/// replaced [`fog_type`] that reads no block). `fluid` answers a state's fluid. Water, lava and
+/// a block with no fluid read nothing more; a mod fluid reads the block above for its height.
+pub fn camera_mod_fluid(
+    at: [f64; 3],
+    sample: &CameraBlockSample,
+    block: impl Fn([i32; 3]) -> BlockStateId,
+    fluid: impl Fn(BlockStateId) -> FluidState,
+) -> Option<sunrise_world::fluid::ModFluid> {
+    let state = sample.state().unwrap_or_else(|| block(sample.block));
+    mod_fluid_at(at, fluid(state), |p| fluid(block(p)))
+}
+/// The mod fluid whose surface `at` is below, as NeoForge reads the fluid a camera is in for
+/// `IClientFluidTypeExtensions.modifyFogColor` and `modifyFogRender`: `camera`, the fluid in
+/// `at`'s block, with `at`'s Y under the block's Y plus `FluidState.getHeight` there, that sum
+/// taken in single precision as `(float) pos.getY() + getHeight(...)` is. `fluid` answers the
+/// fluid state of the block above, the only other block `getHeight` reads. Water and lava
+/// answer none, reading nothing: their looks are vanilla's.
+pub fn mod_fluid_at(
+    at: [f64; 3],
+    camera: FluidState,
+    fluid: impl Fn([i32; 3]) -> FluidState,
+) -> Option<sunrise_world::fluid::ModFluid> {
+    /// The blocks `FluidState.getHeight` reads: the fluid above decides; sturdiness does not.
+    struct Column<F>(F);
+    impl<F: Fn([i32; 3]) -> FluidState> FluidHeightWorld for Column<F> {
+        type Error = std::convert::Infallible;
+        fn fluid(&mut self, position: [i32; 3]) -> Result<FluidState, Self::Error> {
+            Ok((self.0)(position))
+        }
+        fn sturdy_down(&mut self, _: [i32; 3]) -> Result<bool, Self::Error> {
+            Ok(false)
+        }
+    }
+    let mod_fluid = camera.kind().mod_fluid()?;
+    let b = at.map(|c| c.floor() as i32);
+    let height = camera
+        .height_at(&mut Column(&fluid), b)
+        .unwrap_or_else(|never| match never {});
+    (at[1] < f64::from(b[1] as f32 + height)).then_some(mod_fluid)
 }
 /// `fog_type` over a block lookup: the fluid and its camera height, and
 /// whether the block is powder snow.
@@ -942,5 +1017,135 @@ mod tests {
         // Out of the water both lose it 10 a tick.
         spectator.tick(false, true);
         assert_eq!(spectator.water_vision_time, 590);
+    }
+
+    /// #5433: the camera is in a mod's fluid below its surface: the block's Y plus the fluid's
+    /// height, 1 under the same fluid and its amount over 9 otherwise, summed in single
+    /// precision. Water, another mod's fluid above and the air above the surface are not.
+    #[test]
+    fn the_camera_is_in_a_mod_fluid_below_its_surface() {
+        use sunrise_world::fluid::{FluidKind, ModFluid};
+        /// The camera's block read from `column`, as the frame's sample gives it.
+        fn in_column(at: [f64; 3], column: impl Fn([i32; 3]) -> FluidState) -> Option<ModFluid> {
+            mod_fluid_at(at, column(at.map(|c| c.floor() as i32)), &column)
+        }
+        let (oil, tar) = (ModFluid::for_test(0), ModFluid::for_test(1));
+        let oil_source = FluidState::new(FluidKind::Mod(oil), 8, false);
+        let oil_flowing = FluidState::new(FluidKind::ModFlowing(oil), 4, false);
+        let tar_source = FluidState::new(FluidKind::Mod(tar), 8, false);
+        let water = FluidState::WATER;
+        let column = |y: i32, cells: [FluidState; 2]| {
+            move |p: [i32; 3]| match p[1] - y {
+                0 => cells[0],
+                1 => cells[1],
+                _ => FluidState::EMPTY,
+            }
+        };
+        let empty = FluidState::EMPTY;
+        // A source, 8/9 of a block deep with air above.
+        assert_eq!(
+            in_column([0.5, 0.88, 0.5], column(0, [oil_source, empty])),
+            Some(oil)
+        );
+        assert_eq!(
+            in_column([0.5, 0.9, 0.5], column(0, [oil_source, empty])),
+            None
+        );
+        // A flowing amount of 4 is 4/9 deep.
+        assert_eq!(
+            in_column([0.5, 0.4, 0.5], column(0, [oil_flowing, empty])),
+            Some(oil)
+        );
+        assert_eq!(
+            in_column([0.5, 0.5, 0.5], column(0, [oil_flowing, empty])),
+            None
+        );
+        // The same fluid above fills the block; another mod's does not.
+        let filled = column(0, [oil_source, oil_flowing]);
+        assert_eq!(in_column([0.5, 0.95, 0.5], filled), Some(oil));
+        let other = column(0, [oil_source, tar_source]);
+        assert_eq!(in_column([0.5, 0.95, 0.5], other), None);
+        assert_eq!(
+            in_column([0.5, 0.5, 0.5], column(0, [tar_source, empty])),
+            Some(tar)
+        );
+        // Water keeps vanilla's look.
+        assert_eq!(in_column([0.5, 0.5, 0.5], column(0, [water, empty])), None);
+        // At Y 100 the surface is `100f32 + 8f32 / 9f32`, below the double sum: a camera
+        // between the two is above it.
+        let surface = f64::from(100.0_f32 + 8.0_f32 / 9.0_f32);
+        assert!(surface < 100.0 + 8.0 / 9.0);
+        let between = (surface + (100.0 + 8.0 / 9.0)) / 2.0;
+        let at_100 = column(100, [oil_source, empty]);
+        assert_eq!(in_column([0.5, between, 0.5], at_100), None);
+        assert_eq!(in_column([0.5, surface, 0.5], at_100), None);
+        assert_eq!(in_column([0.5, surface - 1e-6, 0.5], at_100), Some(oil));
+    }
+
+    /// #5433: the frame's mod fluid test reads the camera's block no second time. Given the
+    /// sample `fog_type`'s read of that block keeps (recorded here by hand; the client's fog
+    /// daily checks that the real call fills it), a camera in water, lava, air or stone reads
+    /// nothing more, and one in a mod fluid reads only the block above, for the height. A read
+    /// of another block (a near-plane point) keeps nothing, so the test reads the
+    /// camera's block itself, once. The sample keeps the state as read, not the one a viewpoint
+    /// substitution answers.
+    #[test]
+    fn the_mod_fluid_test_reuses_the_camera_blocks_raw_sample() {
+        use std::cell::Cell;
+        use sunrise_world::fluid::{FluidKind, ModFluid};
+        let oil = ModFluid::for_test(0);
+        let [air, water, lava, oil_block, stone] = [0, 1, 2, 3, 4].map(BlockStateId);
+        let fluid = |state: BlockStateId| match state.0 {
+            1 => FluidState::WATER,
+            2 => FluidState::new(FluidKind::Lava, 8, false),
+            3 => FluidState::new(FluidKind::Mod(oil), 8, false),
+            _ => FluidState::EMPTY,
+        };
+        let camera = [0.5, 64.5, 0.5];
+        let reads = Cell::new(Vec::new());
+        let world = |at_camera: BlockStateId| {
+            let reads = &reads;
+            move |p: [i32; 3]| {
+                let mut seen = reads.take();
+                seen.push(p);
+                reads.set(seen);
+                if p == [0, 64, 0] { at_camera } else { air }
+            }
+        };
+        for (state, expected, above) in [
+            (water, None, false),
+            (lava, None, false),
+            (air, None, false),
+            (stone, None, false),
+            (oil_block, Some(oil), true),
+        ] {
+            let block = world(state);
+            let sample = CameraBlockSample::new(camera);
+            // `fog_type`'s reads: a near-plane point, then the camera's block.
+            sample.record(block([0, 63, 0]), [0, 63, 0]);
+            assert_eq!(sample.state(), None);
+            sample.record(block([0, 64, 0]), [0, 64, 0]);
+            reads.take();
+            assert_eq!(camera_mod_fluid(camera, &sample, block, fluid), expected);
+            let expected_reads: &[[i32; 3]] = if above { &[[0, 65, 0]] } else { &[] };
+            assert_eq!(reads.take(), expected_reads, "{state:?}");
+        }
+        // No read kept the camera's block: the test reads it, once.
+        let block = world(water);
+        let sample = CameraBlockSample::new(camera);
+        assert_eq!(camera_mod_fluid(camera, &sample, block, fluid), None);
+        assert_eq!(reads.take(), [[0, 64, 0]]);
+        // The raw oil a viewpoint substitution shows as water is still oil to the test.
+        let block = world(oil_block);
+        let sample = CameraBlockSample::new(camera);
+        let raw = block([0, 64, 0]);
+        let seen = |state: BlockStateId, at: [i32; 3]| {
+            sample.record(state, at);
+            water
+        };
+        assert_eq!(seen(raw, [0, 64, 0]), water);
+        reads.take();
+        assert_eq!(camera_mod_fluid(camera, &sample, block, fluid), Some(oil));
+        assert_eq!(reads.take(), [[0, 65, 0]]);
     }
 }

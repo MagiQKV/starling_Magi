@@ -36,45 +36,53 @@ fn saved_orb_uuid_comes_from_registered_identity_without_or_despite_raw() {
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    let uuid = [0, 0, 0, 2];
-    let tag = Tag::compound([
-        ("UUID", Tag::IntArray(uuid.to_vec())),
-        (
-            "Pos",
-            Tag::List(vec![
-                Tag::Double(4.5_f64.to_bits()),
-                Tag::Double(200.0_f64.to_bits()),
-                Tag::Double(4.5_f64.to_bits()),
-            ]),
-        ),
-        ("Value", Tag::Short(1)),
-        ("Age", Tag::Short(0)),
-        ("Health", Tag::Short(5)),
-        ("NoGravity", Tag::Byte(1)),
-    ]);
-    game.load_orb(tag, Some(uuid));
-    assert_eq!(game.entities.orbs.len(), 1);
-    let id = game.entities.orbs[0].core.id;
-    assert_eq!(game.persist.uuids.get(&id), Some(&uuid));
-    let time = game.world.game_time;
-    for raw in [
-        None,
-        Some(Tag::compound([("UUID", Tag::IntArray(vec![9, 9, 9, 9]))])),
-    ] {
-        if let Some(raw) = &raw {
-            game.persist.raw.insert(id, raw.clone());
-        } else {
-            game.persist.raw.remove(&id);
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        let uuid = [0, 0, 0, 2];
+        let tag = Tag::compound([
+            ("UUID", Tag::IntArray(uuid.to_vec())),
+            (
+                "Pos",
+                Tag::List(vec![
+                    Tag::Double(4.5_f64.to_bits()),
+                    Tag::Double(200.0_f64.to_bits()),
+                    Tag::Double(4.5_f64.to_bits()),
+                ]),
+            ),
+            ("Value", Tag::Short(1)),
+            ("Age", Tag::Short(0)),
+            ("Health", Tag::Short(5)),
+            ("NoGravity", Tag::Byte(1)),
+        ]);
+        game.load_orb(lp, tag, Some(uuid));
+        assert_eq!(lp.common.lv.bodies.orbs.iter().len(), 1);
+        let (key, _) = lp.common.lv.bodies.orbs.iter().next().unwrap();
+        let id = lp.common.lv.store.base(key).unwrap().id.get();
+        assert_eq!(
+            sunrise_gameplay_common::game::commands_common::entity_uuid_of(&lp.common.lv.store, id),
+            Some(uuid)
+        );
+        let time = game.level_data.game_time;
+        for raw in [
+            None,
+            Some(Tag::compound([("UUID", Tag::IntArray(vec![9, 9, 9, 9]))])),
+        ] {
+            game.replace_persist_raw(lp, id, raw.clone());
+            for _ in 0..3 {
+                let saved = game.entity_nbt_in_level(lp, Target::Orb(id)).unwrap();
+                assert_eq!(saved.get("UUID"), Some(&Tag::IntArray(uuid.to_vec())));
+                assert_eq!(
+                    sunrise_gameplay_common::game::commands_common::entity_uuid_of(
+                        &lp.common.lv.store,
+                        id
+                    ),
+                    Some(uuid)
+                );
+                assert_eq!(game.common.persist_raw(&lp.common, id), raw.as_ref());
+                assert_eq!(game.level_data.game_time, time);
+            }
         }
-        for _ in 0..3 {
-            let saved = game.entity_nbt_in_level(Target::Orb(id)).unwrap();
-            assert_eq!(saved.get("UUID"), Some(&Tag::IntArray(uuid.to_vec())));
-            assert_eq!(game.persist.uuids.get(&id), Some(&uuid));
-            assert_eq!(game.persist.raw.get(&id), raw.as_ref());
-            assert_eq!(game.world.game_time, time);
-        }
-    }
+    })
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

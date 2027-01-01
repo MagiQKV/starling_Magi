@@ -55,9 +55,13 @@ fn with_game(test: impl FnOnce(&mut sunrise_client_gameplay::game::ClientGame<'_
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+    game.with_here(|_game, lp| {
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+    });
     test(&mut game);
 }
 
@@ -111,19 +115,21 @@ fn rain_particles(
 #[ignore = "daily"]
 fn a_frame_of_gpu_records_only_draws_their_quads() {
     with_game(|game| {
-        let at = [0.5, 80.0, 0.5];
-        rain_particles(game, &rain_pack(false), at);
-        game.client
-            .particles
-            .0
-            .add(&ParticleOptions::named("test:rain"), at, [0.0; 3]);
-        assert_eq!(game.client_particle_count(), 0, "not in the native count");
-        assert_eq!(game.client.particles.0.polytone_gpu_records(), 1);
-        let camera = glam::DVec3::new(at[0], at[1] + 2.0, at[2]);
-        game.polytone_gpu_decide(camera);
-        let mut out = Vec::new();
-        game.client_particle_geometry(camera, 0.0, 70.0, None, &mut out);
-        assert_eq!(out.len(), 4, "the record's quad");
+        game.with_here(|game, lp| {
+            let at = [0.5, 80.0, 0.5];
+            rain_particles(game, &rain_pack(false), at);
+            game.client
+                .particles
+                .0
+                .add(&ParticleOptions::named("test:rain"), at, [0.0; 3]);
+            assert_eq!(game.client_particle_count(), 0, "not in the native count");
+            assert_eq!(game.client.particles.0.polytone_gpu_records(), 1);
+            let camera = glam::DVec3::new(at[0], at[1] + 2.0, at[2]);
+            game.polytone_gpu_decide(lp, camera);
+            let mut out = Vec::new();
+            game.client_particle_geometry(lp, camera, 0.0, 70.0, None, &mut out);
+            assert_eq!(out.len(), 4, "the record's quad");
+        });
     });
 }
 
@@ -133,25 +139,27 @@ fn a_frame_of_gpu_records_only_draws_their_quads() {
 #[ignore = "daily"]
 fn rain_under_the_surface_is_hidden_from_its_first_frame() {
     with_game(|game| {
-        // The fixture's world has nothing in these columns: the surface is its bottom.
-        let bottom = f64::from(game.world.bottom_y());
-        let camera = [0.5, bottom + 4.0, 0.5];
-        rain_particles(game, &rain_pack(true), camera);
-        let rain = ParticleOptions::named("test:rain");
-        game.client
-            .particles
-            .0
-            .add(&rain, [0.5, bottom + 2.0, 0.5], [0.0; 3]);
-        game.client
-            .particles
-            .0
-            .add(&rain, [0.5, bottom - 2.0, 0.5], [0.0; 3]);
-        assert_eq!(game.client.particles.0.polytone_gpu_records(), 2);
-        let camera = glam::DVec3::from_array(camera);
-        game.polytone_gpu_decide(camera);
-        let mut out = Vec::new();
-        game.client_particle_geometry(camera, 0.0, 70.0, None, &mut out);
-        assert_eq!(out.len(), 4, "the drop above the surface only");
+        game.with_here(|game, lp| {
+            // The fixture's world has nothing in these columns: the surface is its bottom.
+            let bottom = f64::from(lp.common.lv.world.bottom_y());
+            let camera = [0.5, bottom + 4.0, 0.5];
+            rain_particles(game, &rain_pack(true), camera);
+            let rain = ParticleOptions::named("test:rain");
+            game.client
+                .particles
+                .0
+                .add(&rain, [0.5, bottom + 2.0, 0.5], [0.0; 3]);
+            game.client
+                .particles
+                .0
+                .add(&rain, [0.5, bottom - 2.0, 0.5], [0.0; 3]);
+            assert_eq!(game.client.particles.0.polytone_gpu_records(), 2);
+            let camera = glam::DVec3::from_array(camera);
+            game.polytone_gpu_decide(lp, camera);
+            let mut out = Vec::new();
+            game.client_particle_geometry(lp, camera, 0.0, 70.0, None, &mut out);
+            assert_eq!(out.len(), 4, "the drop above the surface only");
+        });
     });
 }
 
@@ -161,20 +169,22 @@ fn rain_under_the_surface_is_hidden_from_its_first_frame() {
 #[ignore = "daily"]
 fn a_pending_clear_goes_before_the_heightmap_is_read() {
     with_game(|game| {
-        let bottom = f64::from(game.world.bottom_y());
-        let camera = [0.5, bottom + 4.0, 0.5];
-        rain_particles(game, &rain_pack(true), camera);
-        game.client.particles.0.add(
-            &ParticleOptions::named("test:rain"),
-            [0.5, bottom + 2.0, 0.5],
-            [0.0; 3],
-        );
-        game.client.mod_clear_particles.set(true);
-        game.polytone_gpu_decide(glam::DVec3::from_array(camera));
-        assert_eq!(
-            game.client.particles.0.polytone_gpu_records(),
-            0,
-            "cleared first"
-        );
+        game.with_here(|game, lp| {
+            let bottom = f64::from(lp.common.lv.world.bottom_y());
+            let camera = [0.5, bottom + 4.0, 0.5];
+            rain_particles(game, &rain_pack(true), camera);
+            game.client.particles.0.add(
+                &ParticleOptions::named("test:rain"),
+                [0.5, bottom + 2.0, 0.5],
+                [0.0; 3],
+            );
+            game.client.mod_clear_particles.set(true);
+            game.polytone_gpu_decide(lp, glam::DVec3::from_array(camera));
+            assert_eq!(
+                game.client.particles.0.polytone_gpu_records(),
+                0,
+                "cleared first"
+            );
+        });
     });
 }

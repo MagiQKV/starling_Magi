@@ -154,6 +154,7 @@ impl OverworldGenerator {
             mod_biome_keys: Default::default(),
             monster_room_mobs: Default::default(),
             level_key: None,
+            worldgen_session: Default::default(),
         })
     }
 }

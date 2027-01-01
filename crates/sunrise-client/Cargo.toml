@@ -162,12 +162,14 @@ state-digest = ["sunrise-gameplay/state-digest"]
 # Sound output. Without it the program links no libasound on
 # Linux: the server build (`--no-default-features`, released as sunrise-engine; docs/server.md).
 audio = ["client", "sunrise-client-gameplay/audio"]
-# Sunrise's own extras over the vanilla game, for a fork that wants them out (docs/forking.md):
-# the Sunrise Settings and Mods pages and Play with Friends. Players always get
-# them; there is no switch. `grep -rn sunrise-extras crates/` lists
-# every place it gates. Without it the client is best effort: CI builds the default and the
-# vanilla game the parity harnesses test (`--no-default-features --features audio`, tools/lab.py VANILLA_GAME).
-sunrise-extras = ["client", "friends", "sunrise-client-gameplay/sunrise-extras"]
+# Sunrise's own extras, chosen when the game is compiled (docs/forking.md); the parity harnesses test the game without them (tools/lab.py VANILLA_GAME).
+sunrise-extras = [
+    "friends",
+    "sunrise-client-gameplay?/sunrise-extras",
+    "sunrise-client-render?/sunrise-extras",
+    "sunrise-command/sunrise-extras",
+    "sunrise-gameplay/sunrise-extras",
+]
 # Play with Friends: sharing a world behind an invite code (game/friends.rs). Joining one is
 # sunrise-friends' `game` side, which sunrise-official registers (`sunrise_hooks::tunnel`).
 # Starling: and its `game` side, which Android registers itself (android.rs): no sunrise-official
@@ -201,6 +203,7 @@ workspace = true
 [dev-dependencies]
 # The prepared-root boundary and its input lists, for unit tests.
 sunrise-core = { path = "../sunrise-core", features = ["test-support"] }
+sunrise-entity-data = { path = "../sunrise-entity-data", features = ["test-support"] }
 sunrise-gameplay-common = { path = "../sunrise-gameplay-common", features = ["test-support"] }
 # Resource fixtures temporarily publish process-wide palette state.
 sunrise-level = { path = "../sunrise-level", features = ["test-support"] }

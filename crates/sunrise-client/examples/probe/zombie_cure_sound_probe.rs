@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Replays tools/test_zombie_cure_sound_parity.py without prepared resources.
+use mod_api::EntityId;
 use std::{
     fs::File,
     io::{BufRead, BufReader, BufWriter, Write},
@@ -7,13 +8,14 @@ use std::{
 };
 use sunrise_client::{
     Result,
-    mobs::{Anim, Brain, Flags, Mob, MobEvent, MobType, Species, zombie_villager},
+    mobs::{Anim, Brain, Flags, Mob, MobEvent, MobSyncedWork, MobType, Species, zombie_villager},
 };
 use sunrise_core::{geometry::Vec3, random::RandomSource};
+use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
 fn kind(eye_height: f64) -> Arc<MobType> {
     Arc::new(MobType {
-        type_key: Default::default(),
+        type_key: mod_api::__private::entity_types::ZOMBIE_VILLAGER,
         id: "minecraft:zombie_villager".into(),
         species: Species::ZombieVillager,
         width: 0.6,
@@ -62,15 +64,20 @@ pub fn main() -> Result<()> {
     for line in BufReader::new(File::open(&args[1])?).lines() {
         let line = line?;
         let p: Vec<&str> = line.split_whitespace().collect();
-        let mut m = Mob::new(
-            1,
-            kind(p[5].parse()?),
+        let mob_kind = kind(p[5].parse()?);
+        let base = EntityBase::new(
+            EntityId::new(1).expect("a probe mob's id is not zero"),
+            mob_kind.type_key,
+            [0; 4],
             Vec3::new(p[2].parse()?, p[3].parse()?, p[4].parse()?),
-            0.0,
+            DEFAULT_MAX_AIR,
         );
+        let mut m = Mob::new(mob_kind, 0.0);
         m.random.set_seed(p[0].parse()?);
-        m.silent = p[1] == "1";
-        if let Some(MobEvent::Sound(name, at, volume, pitch)) = zombie_villager::cure_sound(&mut m)
+        let mut synced = MobSyncedWork::for_mob(&m, None);
+        synced.set_silent(p[1] == "1");
+        if let Some(MobEvent::Sound(name, at, volume, pitch)) =
+            zombie_villager::cure_sound(&mut m, &base, synced.read())
         {
             write!(
                 out,

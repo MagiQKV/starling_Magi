@@ -1,8 +1,10 @@
 //! Configured spawner NBT, decoded once and held until the spawn pass finishes.
-use super::{Mob, Tag, entity_nbt};
-use crate::game::server_side::lan_entities::commit_next_entity_id;
+use super::{Tag, entity_nbt};
+use crate::game::server_side::lan_entities::{candidate_entity_id, commit_next_entity_id};
 use sunrise_core::fast_hash::FxHashSet;
 use sunrise_gameplay_common::game::general::GeneralEntityRecord;
+use sunrise_sim::mobs::{Mob, MobSyncedWork};
+use sunrise_sim::store::{base::EntityBase, cold::ColdBase};
 
 pub struct SpawnTree(Vec<Member>);
 
@@ -15,7 +17,7 @@ struct Member {
 }
 
 enum Node {
-    Mob(Box<Mob>),
+    Mob(Box<(EntityBase, ColdBase, Mob, MobSyncedWork)>),
     General(usize, GeneralEntityRecord),
 }
 
@@ -44,21 +46,19 @@ impl SpawnTree {
             let Some(kind) = entity_nbt::kind(&tag) else {
                 continue;
             };
-            let (node, uuid) = if let Some(mob_type) = game.res.mob_types().get(&kind) {
+            let (node, uuid) = if game.res.mob_types().contains_key(&kind) {
                 crate::game::ServerGame::normalize_loaded_mob_tags(&mut tag);
                 let (random, fresh_uuid) = sunrise_sim::mobs::living_random();
-                let mut mob = entity_nbt::mob_from_nbt_deferred(
-                    &tag,
-                    mob_type.clone(),
-                    game.pack.assets.registry,
-                    random,
-                );
-                entity_nbt::read_mob_variants(&mut mob, &tag, game.world_variants());
+                let uuid = entity_nbt::uuid(&tag).unwrap_or(fresh_uuid);
+                let provisional = candidate_entity_id(game.server.next_entity);
+                let Some((base, cold, mut mob, mut synced)) =
+                    game.decode_loaded_mob(&tag, provisional, uuid, random, true)
+                else {
+                    continue;
+                };
+                entity_nbt::read_mob_variants(&mob, &mut synced, &tag, game.world_variants());
                 mob.extra.spawn_tags = spawn_tags(&tag).collect();
-                (
-                    Node::Mob(Box::new(mob)),
-                    entity_nbt::uuid(&tag).unwrap_or(fresh_uuid),
-                )
+                (Node::Mob(Box::new((base, cold, mob, synced))), uuid)
             } else if let Some((slot, record)) =
                 crate::game::ServerGame::decode_general_spawn_passenger(&tag, &kind)
             {
@@ -82,17 +82,28 @@ impl SpawnTree {
         (!members.is_empty()).then_some(Self(members))
     }
 
-    pub(in crate::game) fn root_mob(&mut self) -> Option<&mut Mob> {
-        match &mut self.0[0].node {
-            Node::Mob(mob) => Some(mob),
+    pub(in crate::game) fn root_mob(&self) -> Option<(&EntityBase, &Mob, &MobSyncedWork)> {
+        match &self.0[0].node {
+            Node::Mob(mob) => Some((&mob.0, &mob.2, &mob.3)),
             Node::General(..) => None,
         }
     }
 
-    pub(in crate::game) fn root_mob_mut(&mut self) -> Option<(&mut Mob, &mut Tag)> {
+    pub(in crate::game) fn root_mob_mut(
+        &mut self,
+    ) -> Option<(
+        &mut EntityBase,
+        &mut ColdBase,
+        &mut Mob,
+        &mut MobSyncedWork,
+        &mut Tag,
+    )> {
         let root = &mut self.0[0];
         match &mut root.node {
-            Node::Mob(mob) => Some((mob, &mut root.tag)),
+            Node::Mob(mob) => {
+                let (base, cold, mob, synced) = mob.as_mut();
+                Some((base, cold, mob, synced, &mut root.tag))
+            }
             Node::General(..) => None,
         }
     }
@@ -107,7 +118,7 @@ impl SpawnTree {
     /// first occurrence of an internal duplicate joins the level.
     pub(in crate::game::server_side) fn admit(
         &mut self,
-        pending: &mut FxHashSet<[i32; 4]>,
+        pending: &mut FxHashSet<[i32; 4]>, // LOOKUP
         loaded: impl Fn([i32; 4]) -> bool,
     ) -> bool {
         if self
@@ -125,14 +136,20 @@ impl SpawnTree {
 
     // Only mobs of the supported passenger families block construction or
     // null-source collision, and only mob types can be spawner roots here.
-    pub(in crate::game::server_side) fn resident_mobs(&self) -> impl Iterator<Item = &Mob> {
+    pub(in crate::game::server_side) fn resident_mobs(
+        &self,
+    ) -> impl Iterator<Item = (&EntityBase, &Mob, &MobSyncedWork)> {
         self.0.iter().filter_map(|m| match (&m.node, m.resident) {
-            (Node::Mob(mob), true) => Some(mob.as_ref()),
+            (Node::Mob(mob), true) => Some((&mob.0, &mob.2, &mob.3)),
             _ => None,
         })
     }
 
-    pub(in crate::game) fn install(self, game: &mut crate::game::ServerGame<'_>) -> u32 {
+    pub(in crate::game) fn install(
+        self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut crate::game::ServerGame<'_>,
+    ) -> u32 {
         let mut ids = Vec::with_capacity(self.0.len());
         for Member {
             node,
@@ -144,8 +161,9 @@ impl SpawnTree {
         {
             let mount = parent.and_then(|i| ids[i]);
             let id = match node {
-                Node::Mob(mut mob) => {
-                    mob.core.id = commit_next_entity_id(&mut game.server.next_entity);
+                Node::Mob(boxed) if resident => {
+                    let (base, mut cold, mut mob, synced) = *boxed;
+                    let id = commit_next_entity_id(&mut game.server.next_entity);
                     mob.attach_mod_parts();
                     let tags = std::mem::take(&mut mob.extra.spawn_tags);
                     if !spawn_tags(&tag).eq(tags.iter().cloned())
@@ -163,26 +181,22 @@ impl SpawnTree {
                                 ),
                             );
                         }
+                        sunrise_sim::store::codec::load_tags_fresh(raw, &mut cold);
                     }
-                    let id = game.install_loaded_mob(
-                        (*mob, uuid),
+                    game.install_loaded_mob(
+                        lp,
+                        id,
+                        (base, cold, mob, synced, uuid),
                         tag,
                         mount,
-                        None,
                         false,
-                        Some(resident),
-                    );
-                    if let Some(vehicle) = mount.and_then(|id| game.mob_object_mut(id)) {
-                        vehicle.extra.rider.get_or_insert(id);
-                    }
-                    Some(id)
+                    )
                 }
                 Node::General(slot, record) if resident => {
-                    Some(game.insert_general_row(slot, record, &tag, mount, None))
+                    Some(game.insert_general_row(lp, slot, record, &tag, mount))
                 }
-                // General rows have no off-level store. Still consider the
-                // duplicate's descendants independently, at their loaded pose.
-                Node::General(..) => None,
+                // A refused duplicate is not admitted; its descendants load independently.
+                Node::Mob(_) | Node::General(..) => None,
             };
             ids.push(id);
         }
@@ -193,28 +207,43 @@ impl SpawnTree {
 impl crate::game::ServerGame<'_> {
     pub(in crate::game) fn install_generated_mobs(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pack: Vec<sunrise_sim::vanillagen::GeneratedMob>,
     ) {
+        let before_pack = self.server.next_entity;
         let mut ids = Vec::new();
         for sunrise_sim::vanillagen::GeneratedMob {
-            mut body,
+            id: provisional,
+            mount,
+            body,
+            synced,
             uuid,
             tag,
         } in pack
         {
-            let mount = body.extra.mount.and_then(|old| {
+            let mount = mount.and_then(|old| {
                 ids.iter()
                     .find_map(|&(provisional, real)| (provisional == old).then_some(real))
             });
-            let provisional = body.core.id;
-            body.extra.rider = None;
-            body.core.id = commit_next_entity_id(&mut self.server.next_entity);
-            let id =
-                self.install_loaded_mob((body, uuid), Tag::Compound(tag), mount, None, false, None);
+            let real = commit_next_entity_id(&mut self.server.next_entity);
+            let tag = Tag::Compound(tag);
+            let Some((base, cold, _, _)) =
+                self.decode_loaded_mob(&tag, real, uuid, body.random.clone(), false)
+            else {
+                continue;
+            };
+            let Some(id) = self.install_loaded_mob(
+                lp,
+                real,
+                (base, cold, body, synced, uuid),
+                tag,
+                mount,
+                false,
+            ) else {
+                continue;
+            };
             ids.push((provisional, id));
-            if let Some(vehicle) = mount.and_then(|id| self.mob_object_mut(id)) {
-                vehicle.extra.rider.get_or_insert(id);
-            }
         }
+        self.lan_add_joined_since(lp, before_pack);
     }
 }

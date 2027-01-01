@@ -20,6 +20,8 @@ pub use world_fields::{
 };
 mod end_islands;
 pub use end_islands::EndIslandSampler;
+mod fused;
+pub use fused::sample_volume_fused;
 pub mod graph;
 pub use cache::CachingDensitySampler;
 mod arithmetic;
@@ -122,17 +124,15 @@ impl SamplerContext {
         self.scratch.push(buffer);
         result
     }
-    /// Start an independent evaluation, retaining only temporary scratch buffers.
-    /// Cached scalar/volume results and world bindings must not cross chunks or
-    /// graphs, whose cache IDs can refer to different functions.
+    /// Start an independent evaluation: drop cached results and world bindings, keep buffer capacity.
     pub fn reset(&mut self) {
-        self.caches = self.caches.as_ref().map(|_| Vec::new());
+        self.clear_caches();
         self.fields = WorldFields::default();
         if let Some(planes) = &mut self.planes {
             planes.clear();
         }
         self.capture = None;
-        self.lattice = Vec::new();
+        self.lattice.clear();
     }
     /// Keep the input samples of interpolated samplers sampled on their own
     /// cell lattice from now until [`Self::take_lattice_capture`].
@@ -153,7 +153,57 @@ impl SamplerContext {
     /// Release retained storage between worlds or after unusually large work.
     pub fn clear_scratch(&mut self) {
         self.scratch.clear();
+        if let Some(caches) = &mut self.caches {
+            caches.clear();
+        }
     }
+    pub(super) fn field_sampler(&self, field: WorldField) -> Option<&Arc<dyn DensitySampler>> {
+        self.fields.field_sampler(field)
+    }
+    /// Runs `f` with a fresh cache table while keeping fields, sparsity, lattice and scratch.
+    pub fn with_isolated_caches<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.caches.take();
+        if saved.is_some() {
+            self.caches = Some(Vec::new());
+        }
+        let result = f(self);
+        self.caches = saved;
+        result
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum FusedNode<'a> {
+    Constant(f32),
+    Unary {
+        input: &'a Arc<dyn DensitySampler>,
+        op: UnaryOp,
+    },
+    Binary {
+        left: &'a Arc<dyn DensitySampler>,
+        right: &'a Arc<dyn DensitySampler>,
+        op: BinaryOp,
+    },
+    RangeChoice {
+        input: &'a Arc<dyn DensitySampler>,
+        min_inclusive: f32,
+        max_exclusive: f32,
+        when_in_range: &'a Arc<dyn DensitySampler>,
+        when_out_of_range: &'a Arc<dyn DensitySampler>,
+    },
+    Lerp {
+        alpha: &'a Arc<dyn DensitySampler>,
+        first: &'a DensityValue,
+        second: &'a DensityValue,
+    },
+    Interpolated(&'a InterpolatedSampler),
+    ContextBound {
+        field: WorldField,
+        fallback: &'a Arc<dyn DensitySampler>,
+    },
+    Beardifier(&'a Beardifier),
+    Cache(&'a CachingDensitySampler),
 }
 
 pub trait DensitySampler: std::fmt::Debug + Send + Sync {
@@ -198,10 +248,18 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         None
     }
+    /// `Some((align_y, inputs))` when slicing Y along `align_y` boundaries is bit-identical to full-height sampling.
+    fn vertical_slice_inputs(&self) -> Option<(i32, Vec<&Arc<dyn DensitySampler>>)> {
+        self.pointwise_inputs().map(|inputs| (1, inputs))
+    }
+    #[doc(hidden)]
+    fn fused_node(&self) -> Option<FusedNode<'_>> {
+        None
+    }
 }
 /// Whether every sampler reachable from `root` is pointwise.
 pub fn is_pointwise(root: &Arc<dyn DensitySampler>) -> bool {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::fast_hash::FxHashSet::default(); // LOOKUP
     let mut stack = vec![root];
     while let Some(sampler) = stack.pop() {
         if !seen.insert(Arc::as_ptr(sampler) as *const () as usize) {
@@ -213,6 +271,37 @@ pub fn is_pointwise(root: &Arc<dyn DensitySampler>) -> bool {
         }
     }
     true
+}
+/// Required Y-boundary alignment for bit-exact horizontal band slicing of `root` with unbound `WorldFields`.
+pub fn vertical_cell_alignment(root: &Arc<dyn DensitySampler>) -> Option<i32> {
+    fn gcd(mut a: i64, mut b: i64) -> i64 {
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        a.abs()
+    }
+    let mut seen = crate::fast_hash::FxHashSet::default(); // LOOKUP
+    let mut stack = vec![root];
+    let mut align = 1i64;
+    while let Some(sampler) = stack.pop() {
+        if !seen.insert(Arc::as_ptr(sampler) as *const () as usize) {
+            continue;
+        }
+        let (step, inputs) = sampler.vertical_slice_inputs()?;
+        if step <= 0 {
+            return None;
+        }
+        let step = i64::from(step);
+        let g = gcd(align, step);
+        align = (align / g).checked_mul(step)?;
+        if align > i64::from(i32::MAX) {
+            return None;
+        }
+        stack.extend(inputs);
+    }
+    Some(align as i32)
 }
 /// `sample_needed` with a mask of needed Ys, `sample_volume` without one.
 fn sample_with(
@@ -227,35 +316,54 @@ fn sample_with(
         None => sampler.sample_volume(context, buffer, volume),
     }
 }
-/// A [`DensitySampler::sample_needed`] mask that has a bit for every Y of every column of
-/// `volume`; any other mask means every value is needed.
-fn usable_mask(needed: &[u64], volume: DensityVolume) -> Option<&[u64]> {
-    let [size_x, size_y, size_z] = volume.sizes();
-    (size_y <= 64 && needed.len() >= size_x * size_z).then_some(needed)
+pub(super) const MAX_MASK_WORDS: usize = 6;
+pub(super) const MAX_MASK_Y: usize = MAX_MASK_WORDS * 64;
+
+pub(super) const fn mask_words(size_y: usize) -> usize {
+    size_y.div_ceil(64)
 }
-/// The Ys of each column (one bit per Y, if at most 64) a caller that needs `needed` (all of
-/// them without a mask) reads from a sampler it consults only where `reads(values[index])`.
-fn needed_where(
+
+/// Returns the active prefix of `needed` when it covers every column and Y of `volume`.
+pub(super) fn usable_mask(needed: &[u64], volume: DensityVolume) -> Option<&[u64]> {
+    let [size_x, size_y, size_z] = volume.sizes();
+    if size_y > MAX_MASK_Y {
+        return None;
+    }
+    let words = mask_words(size_y);
+    let required = size_x.checked_mul(size_z)?.checked_mul(words)?;
+    needed.get(..required)
+}
+
+/// Builds a demand mask for positions where `reads(values[index])` holds and `needed` requires them.
+pub(super) fn needed_where(
     values: &[f32],
     volume: DensityVolume,
     needed: Option<&[u64]>,
     reads: impl Fn(f32) -> bool,
 ) -> Option<Vec<u64>> {
-    let size_y = volume.sizes()[1];
-    if size_y > 64 {
+    let [size_x, size_y, size_z] = volume.sizes();
+    if size_y > MAX_MASK_Y {
         return None;
     }
-    let columns = values[..volume.size()].chunks_exact(size_y);
-    Some(
-        columns
-            .enumerate()
-            .map(|(column, values)| {
-                let read = (values.iter().enumerate())
-                    .fold(0, |bits, (y, &value)| bits | u64::from(reads(value)) << y);
-                read & needed.map_or(u64::MAX, |needed| needed[column])
-            })
-            .collect(),
-    )
+    let words = mask_words(size_y);
+    let columns = size_x * size_z;
+    let needed = needed.and_then(|n| n.get(..columns * words));
+    let mut out = vec![0u64; columns * words];
+    for (column, col_values) in values[..volume.size()].chunks_exact(size_y).enumerate() {
+        let base = column * words;
+        for (word, chunk) in col_values.chunks(64).enumerate() {
+            let wanted = needed.map_or(u64::MAX, |n| n[base + word]);
+            if wanted == 0 {
+                continue;
+            }
+            let mut read = 0u64;
+            for (bit, &value) in chunk.iter().enumerate() {
+                read |= u64::from(reads(value)) << bit;
+            }
+            out[base + word] = read & wanted;
+        }
+    }
+    Some(out)
 }
 fn check_buffer(buffer: &[f32], volume: DensityVolume) -> Result<(), SampleError> {
     if buffer.len() < volume.size() {
@@ -294,6 +402,9 @@ fn visit(
 #[derive(Clone, Copy, Debug)]
 pub struct ConstantSampler(pub f32);
 impl DensitySampler for ConstantSampler {
+    fn fused_node(&self) -> Option<FusedNode<'_>> {
+        Some(FusedNode::Constant(self.0))
+    }
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(Vec::new())
     }

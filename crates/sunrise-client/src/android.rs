@@ -1051,8 +1051,8 @@ mod input {
     ];
     /// `KeyEvent.KEYCODE_BACK`.
     const KEYCODE_BACK: i32 = 4;
-    /// `MotionEvent.BUTTON_SECONDARY`: the right button's bit in `BUTTONS`.
-    const RIGHT_BUTTON: u32 = 2;
+    /// The right button's bit in `BUTTONS`.
+    const RIGHT_BUTTON: u32 = input_mode::RIGHT_BUTTON;
     /// The most mouse events kept for a game that is not reading them (a save on quit).
     const MOUSE_QUEUE: usize = 512;
 
@@ -1073,7 +1073,12 @@ mod input {
         /// screen gets them as winit makes them, as a finger.
         taken: bool,
         events: Vec<MouseEvent>,
+        /// The buttons held, as the game was told.
         buttons: u32,
+        /// Those of them the last motion event said.
+        reported: u32,
+        /// The mouse's Back key is down: the right button, on the phones that send it so.
+        back: bool,
         at: Option<(f32, f32)>,
     }
 
@@ -1082,6 +1087,8 @@ mod input {
         taken: false,
         events: Vec::new(),
         buttons: 0,
+        reported: 0,
+        back: false,
         at: None,
     });
     /// A physical keyboard's key went down since the game last asked.
@@ -1112,14 +1119,16 @@ mod input {
         // Some phones (a Realme 3's Android 10, #994) send a mouse's right button as the Back key,
         // which opened the pause menu instead of placing a block: as SDL does, a Back key that
         // comes from a mouse is its right button. The button's state keeps one press each way, so
-        // a phone that also reports it in the motion's buttons doesn't press it twice. While the
+        // a phone that also reports it in the motion's buttons doesn't press it twice, and a move
+        // whose buttons don't say it leaves it held (`mouse_buttons`: #1513, #1458). While the
         // game holds the pointer, Android gives the key the captured mouse's source (#1260, #1381).
         if code == KEYCODE_BACK && source & (SOURCE_MOUSE | SOURCE_MOUSE_RELATIVE) != 0 {
             let mut mouse = MOUSE.lock().unwrap_or_else(|e| e.into_inner());
             if mouse.taken {
-                let held = mouse.buttons & RIGHT_BUTTON != 0;
-                if down != held {
-                    mouse.buttons ^= RIGHT_BUTTON;
+                mouse.back = down;
+                let held = input_mode::mouse_buttons(mouse.reported, down);
+                if (held ^ mouse.buttons) & RIGHT_BUTTON != 0 {
+                    mouse.buttons = held;
                     if mouse.events.len() < MOUSE_QUEUE {
                         mouse
                             .events
@@ -1215,7 +1224,8 @@ mod input {
                 events.push(MouseEvent::Wheel(-right, up));
             }
         }
-        let buttons = motion.button_state().0;
+        mouse.reported = motion.button_state().0;
+        let buttons = input_mode::mouse_buttons(mouse.reported, mouse.back);
         for (bit, button) in BUTTONS {
             if (buttons ^ mouse.buttons) & bit != 0 {
                 events.push(MouseEvent::Button(button, buttons & bit != 0));

@@ -176,6 +176,10 @@ impl LevelShapes {
                 .map_or(self.overworld, |level| level.shape),
         }
     }
+    /// The shape of the level `id`, or `None` when the world has no such level.
+    pub fn try_get(&self, id: &str) -> Option<LevelShape> {
+        self.has(id).then(|| self.get(id))
+    }
     /// Whether the world has the level `id`.
     pub fn has(&self, id: &str) -> bool {
         matches!(
@@ -403,7 +407,7 @@ pub mod test_support {
 /// biome and one light value), shared by every column that has it, keyed by
 /// (block, biome, light). A tall column is mostly such sections: air with
 /// full sky light above the terrain. Edits copy them (`Arc::make_mut`).
-type SharedSections = std::collections::HashMap<(u32, u32, u8), Arc<Section>>;
+type SharedSections = crate::fast_hash::FxHashMap<(u32, u32, u8), Arc<Section>>; // LOOKUP
 static SHARED: std::sync::Mutex<Option<(u64, SharedSections)>> = std::sync::Mutex::new(None);
 
 /// Replaces the uniform sections of `sections` with the shared ones.
@@ -835,12 +839,14 @@ pub struct Chunk {
     /// Saved data Sunrise keeps but does not simulate (save.rs).
     pub saved: Option<Arc<ChunkExtras>>,
     /// Validated container limits, rebuilt on chunk admission and extras writes.
-    pub container_stack_limits: std::collections::HashMap<(i32, i32, i32), u32>,
+    pub container_stack_limits: crate::fast_hash::FxHashMap<(i32, i32, i32), u32>, // LOOKUP
     /// Generated or legacy terrain-embedded entities, spawned on arrival.
     pub entities: Vec<Tag>,
     /// Independent entity-region snapshot read by the worker. The level may
     /// already own this section (for a save before terrain arrived).
     pub disk_entities: Vec<Tag>,
+    /// The entity-region generation `disk_entities` was read at.
+    pub disk_entities_gen: crate::world::EntityReadGen,
     /// Structure starts reaching into this chunk (`structures.References`):
     /// structure id and the start's chunk.
     pub structure_refs: Vec<(Arc<str>, (i32, i32))>,
@@ -851,7 +857,7 @@ pub struct Chunk {
     /// (`IBlockExtension.getLightEmission`), by [`Self::dynamic_cell`]: the light engine seeds them
     /// from here, and a cell without an entry emits its state's own light. Asked on the thread that
     /// owns the level, dropped with the chunk, never saved.
-    pub dynamic_emission: crate::fast_hash::FxHashMap<u32, u8>,
+    pub dynamic_emission: crate::fast_hash::FxHashMap<u32, u8>, // LOOKUP
     /// The chunk came in holding a `dynamic_light` state and its cells are not asked yet: no light
     /// job reads it until they are (`streaming::light_region_ready`).
     pub dynamic_pending: bool,
@@ -860,12 +866,12 @@ pub struct Chunk {
     /// the map's length is the cell count the per-client limit charges. Read by the mesher when
     /// evaluating connected-texture rules; synced to Sunrise clients over
     /// `sunrise:connection_groups`; dropped with the chunk and never saved to disk.
-    pub connection_groups: crate::fast_hash::FxHashMap<u32, ConnectionCell>,
+    pub connection_groups: crate::fast_hash::FxHashMap<u32, ConnectionCell>, // LOOKUP
     /// The standalone models a client mod draws as part of a cell's block
     /// (`ClientRenderClientHost::set_block_extra_models`), by [`Self::dynamic_cell`]: the mesher
     /// draws them after the block's own models. A change of the cell's state drops its list;
     /// dropped with the chunk, never saved or sent.
-    pub extra_models: crate::fast_hash::FxHashMap<u32, Arc<[mod_api::ModelRef]>>,
+    pub extra_models: crate::fast_hash::FxHashMap<u32, Arc<[mod_api::ModelRef]>>, // LOOKUP
 }
 impl Chunk {
     /// An all-air chunk in the current `layout`.
@@ -902,6 +908,7 @@ impl Chunk {
             container_stack_limits: Default::default(),
             entities: Vec::new(),
             disk_entities: Vec::new(),
+            disk_entities_gen: crate::world::EntityReadGen::NonDisk,
             dynamic_emission: Default::default(),
             dynamic_pending: false,
             connection_groups: Default::default(),
@@ -985,7 +992,7 @@ impl Chunk {
     }
     /// The original `structures.starts`, including starts with unknown pieces.
     pub fn saved_structure_starts(&self) -> Option<&sunrise_core::nbt::Compound> {
-        let structures = self.saved.as_ref()?.root.get(&"structures".into())?;
+        let structures = self.saved.as_ref()?.root.get_str("structures")?;
         match structures.get("starts")? {
             sunrise_core::nbt::Tag::Compound(starts) => Some(starts),
             _ => None,
@@ -1096,8 +1103,8 @@ impl Chunk {
             let i = (cell & 4095) as usize;
             cell >> 12 != s as u32 || old.get(i) == values[i]
         };
-        self.dynamic_emission.retain(|cell, _| kept(cell));
-        self.extra_models.retain(|cell, _| kept(cell));
+        self.dynamic_emission.retain(|cell, _| kept(cell)); // ORDER-FREE: retain only drops entries
+        self.extra_models.retain(|cell, _| kept(cell)); // ORDER-FREE: retain only drops entries
         let section = Arc::make_mut(&mut self.sections[s]);
         section.blocks = Section::from_blocks(values);
         section.compact();
@@ -1283,7 +1290,7 @@ impl Chunk {
     pub fn census(
         &self,
         census: &mut ColumnCensus,
-        seen: &mut crate::fast_hash::FxHashSet<*const Section>,
+        seen: &mut crate::fast_hash::FxHashSet<*const Section>, // LOOKUP
     ) {
         census.columns += 1;
         census.sections += self.sections.len();
@@ -1402,11 +1409,11 @@ impl PendingContainerLoot {
             "LootTable".into(),
             Tag::String(self.table_id().as_str().into()),
         );
-        map.remove(&"LootTableSeed".into());
+        map.remove_str("LootTableSeed");
         if let Some(seed) = self.seed_value().filter(|seed| *seed != 0) {
             map.insert("LootTableSeed".into(), Tag::Long(seed));
         }
-        map.remove(&"Items".into());
+        map.remove_str("Items");
     }
 }
 
@@ -1417,7 +1424,7 @@ pub struct ChunkExtras {
     pub attachments: sunrise_mod_runtime::attachments::Attachments,
     /// Edited mod payloads, including their final `Items` fields, on a save snapshot
     /// only. The block entities retain their stored data for a save without edits.
-    pub block_entity_save_edits: Option<Arc<std::collections::BTreeMap<(i32, i32, i32), Compound>>>,
+    pub block_entity_save_edits: Option<Arc<std::collections::BTreeMap<(i32, i32, i32), Compound>>>, // LOOKUP
     /// Attachment maps of the chunk's block entities, on a save snapshot.
     pub block_entity_attachments: Vec<(
         (i32, i32, i32),

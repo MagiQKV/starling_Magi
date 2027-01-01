@@ -13,9 +13,25 @@ use sunrise_level::{block_entities::Ticking, containers::BlockEntity};
 /// Shared sequential client block-entity view + mutable `ClientHost` backend.
 #[cfg(feature = "client")]
 pub(in crate::game) struct ClientBlockEntityAccess<'g, 'w> {
-    pub game: &'g mut crate::game::ClientGame<'w>,
+    pub at: crate::game::client_side::ClientAt<'g, 'w>,
     pub subject: BlockEntityRef,
     pub kind: Option<mod_api::BlockEntityTypeKey>,
+}
+
+#[cfg(feature = "client")]
+impl<'g, 'w> ClientBlockEntityAccess<'g, 'w> {
+    pub fn new(
+        lp: &'g mut crate::game::ClientTurn,
+        game: &'g mut crate::game::ClientGame<'w>,
+        subject: BlockEntityRef,
+        kind: Option<mod_api::BlockEntityTypeKey>,
+    ) -> Self {
+        Self {
+            at: crate::game::client_side::ClientAt { g: game, lp },
+            subject,
+            kind,
+        }
+    }
 }
 
 #[cfg(feature = "client")]
@@ -24,12 +40,12 @@ impl BlockEntityClientAccess for ClientBlockEntityAccess<'_, '_> {
         use mod_api::__private::game::Fields;
         let target = self.subject.fields();
         let pos = (target.position[0], target.position[1], target.position[2]);
-        if self.game.native_client_level() != Some(target.level)
-            || self.game.world.block_entities.generation(&pos) != Some(target.generation)
+        if self.at.g.native_client_level() != Some(target.level)
+            || self.at.lp.common.lv.world.block_entities.generation(&pos) != Some(target.generation)
         {
             return None;
         }
-        match self.game.world.block_entities.get(&pos) {
+        match self.at.lp.common.lv.world.block_entities.get(&pos) {
             Some(BlockEntity::Mod(entity)) => Some(entity.id()),
             _ => None,
         }
@@ -44,21 +60,25 @@ impl BlockEntityClientAccess for ClientBlockEntityAccess<'_, '_> {
         let target = self.subject.fields();
         let [x, y, z] = target.position;
         let pos = (x, y, z);
-        if self.game.native_client_level() != Some(target.level)
-            || !self.game.world.loaded(x, z)
-            || self.game.world.block_entities.generation(&pos) != Some(target.generation)
+        if self.at.g.native_client_level() != Some(target.level)
+            || !self.at.lp.common.lv.world.loaded(x, z)
+            || self.at.lp.common.lv.world.block_entities.generation(&pos) != Some(target.generation)
         {
             return;
         }
-        let Some(BlockEntity::Mod(entity)) = self.game.world.block_entities.get(&pos) else {
+        let Some(BlockEntity::Mod(entity)) = self.at.lp.common.lv.world.block_entities.get(&pos)
+        else {
             return;
         };
-        let state_id = self.game.world.block(x, y, z);
+        let state_id = self.at.lp.common.lv.world.block(x, y, z);
         let Ok(state) = state_id.try_into_api() else {
             return;
         };
         let slot_count = self
-            .game
+            .at
+            .lp
+            .common
+            .lv
             .world
             .block_entities
             .mod_container(state_id.0)
@@ -68,7 +88,7 @@ impl BlockEntityClientAccess for ClientBlockEntityAccess<'_, '_> {
     }
 
     fn host(&mut self) -> &mut dyn ClientHost {
-        self.game
+        &mut self.at
     }
 }
 
@@ -91,13 +111,13 @@ impl crate::game::ClientGame<'_> {
     /// each live one inside the world border then ticks in its order, as they all draw from the
     /// one level random. A mod one is told only while a part has a client tick and there is a
     /// client level.
-    pub fn tick_client_block_entities(&mut self) {
-        self.ensure_client_ticking_states();
+    pub fn tick_client_block_entities(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.ensure_client_ticking_states(lp);
         let level = mod_api::__private::has_part_hook(mod_api::HookId::BlockEntityClientTick)
             .then(|| self.native_client_level())
             .flatten();
-        let tickers = self.common.world.block_entity_tickers();
-        let mut anim = self.begin_block_entity_anims();
+        let tickers = lp.common.lv.world.block_entity_tickers();
+        let mut anim = self.begin_block_entity_anims(lp);
         #[derive(Clone, Copy)]
         enum ClientTickAction {
             Anim(sunrise_level::block_entity_ticks::Ticker),
@@ -116,11 +136,11 @@ impl crate::game::ClientGame<'_> {
         for &ticker in tickers.iter() {
             let key @ (x, y, z) = ticker.0;
             // One outside the border waits (`LevelChunk.isTicking`).
-            if !self.common.border.contains(f64::from(x), f64::from(z)) {
+            if !lp.common.lv.border.contains(f64::from(x), f64::from(z)) {
                 continue;
             }
             // Ticks before this one can remove it (`TickingBlockEntity.isRemoved`).
-            let Some((entity, generation)) = self.common.world.block_entities.live_entity(ticker)
+            let Some((entity, generation)) = lp.common.lv.world.block_entities.live_entity(ticker)
             else {
                 continue;
             };
@@ -141,7 +161,7 @@ impl crate::game::ClientGame<'_> {
                     if let Some(kind) = self
                         .client
                         .be_anims
-                        .ticker(self.common.world.block(x, y, z).0)
+                        .ticker(lp.common.lv.world.block(x, y, z).0)
                     {
                         ClientTickAction::Anim(kind)
                     } else {
@@ -160,32 +180,35 @@ impl crate::game::ClientGame<'_> {
             };
             match action {
                 ClientTickAction::Anim(kind) => {
-                    self.tick_block_entity_anim([x, y, z], kind, &mut anim);
+                    self.tick_block_entity_anim(lp, [x, y, z], kind, &mut anim);
                 }
-                ClientTickAction::Beacon => self.client_tick_beacon(key),
-                ClientTickAction::Campfire => self.client_tick_campfire(key),
-                ClientTickAction::PotentSulfur => self.client_tick_potent_sulfur(key),
-                ClientTickAction::Spawner => self.client_tick_spawner(key),
-                ClientTickAction::TrialSpawner => self.client_tick_trial_spawner(key),
-                ClientTickAction::Vault => self.client_tick_vault(key),
+                ClientTickAction::Beacon => self.client_tick_beacon(lp, key),
+                ClientTickAction::Campfire => self.client_tick_campfire(lp, key),
+                ClientTickAction::PotentSulfur => self.client_tick_potent_sulfur(lp, key),
+                ClientTickAction::Spawner => self.client_tick_spawner(lp, key),
+                ClientTickAction::TrialSpawner => self.client_tick_trial_spawner(lp, key),
+                ClientTickAction::Vault => self.client_tick_vault(lp, key),
                 ClientTickAction::Mod {
                     generation,
                     numeric_id,
                     kind,
                 } => {
                     if let Some(level) = level {
-                        self.client_tick_mod_block_entity(level, key, generation, numeric_id, kind);
+                        self.client_tick_mod_block_entity(
+                            lp, level, key, generation, numeric_id, kind,
+                        );
                     }
                 }
             }
         }
-        self.finish_block_entity_anims();
-        self.forget_spawner_displays();
+        self.finish_block_entity_anims(lp);
+        self.forget_spawner_displays(lp);
     }
 
     /// The client tick of the resident mod copy at `pos`, lending its storage directly.
     pub(in crate::game) fn client_tick_mod_block_entity(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         level: mod_api::LevelRef,
         pos: (i32, i32, i32),
         generation: u64,
@@ -193,30 +216,30 @@ impl crate::game::ClientGame<'_> {
         kind: Option<mod_api::BlockEntityTypeKey>,
     ) {
         let (x, y, z) = pos;
-        let state = self.common.world.block(x, y, z);
+        let state = lp.common.lv.world.block(x, y, z);
         if !numeric_id.is_some_and(|id| {
-            self.common.world.block_entities.mod_ticking(state.0, id) == Ticking::Yes
+            lp.common.lv.world.block_entities.mod_ticking(state.0, id) == Ticking::Yes
         }) {
             return;
         }
         let subject = mod_api::__private::game::block_entity_ref(level, [x, y, z], generation);
-        let mut access = ClientBlockEntityAccess {
-            game: self,
-            subject,
-            kind,
-        };
+        let mut access = ClientBlockEntityAccess::new(lp, self, subject, kind);
         native_block_entity_client_tick(BlockEntityClientScope::new(&mut access));
     }
     /// Builds the table of the states that tick on the client (once), so a block entity's
     /// ticker is decided when its block changes (`LevelChunk.updateBlockEntityTicker`).
-    pub(in crate::game) fn ensure_client_ticking_states(&mut self) {
-        if !self.common.world.block_entities.has_states() {
-            self.common
+    pub(in crate::game) fn ensure_client_ticking_states(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        if !lp.common.lv.world.block_entities.has_states() {
+            lp.common
+                .lv
                 .world
                 .block_entities
                 .set_mod_ticker_states(mod_ticker_states(mod_api::LogicalSide::Client));
             let states = self.client_ticking_states();
-            self.common.world.block_entities.set_states(states);
+            lp.common.lv.world.block_entities.set_states(states);
         }
     }
 
@@ -270,12 +293,16 @@ impl crate::game::ClientGame<'_> {
 
 impl crate::game::ClientGame<'_> {
     /// `CampfireBlockEntity.particleTick` of the campfire at `key`.
-    pub(in crate::game) fn client_tick_campfire(&mut self, (x, y, z): (i32, i32, i32)) {
-        let cooking = match self.common.world.block_entities.get(&(x, y, z)) {
+    pub(in crate::game) fn client_tick_campfire(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        (x, y, z): (i32, i32, i32),
+    ) {
+        let cooking = match lp.common.lv.world.block_entities.get(&(x, y, z)) {
             Some(BlockEntity::Campfire(c)) => c.items.each_ref().map(Option::is_some),
             _ => return,
         };
-        let state = self.common.world.block(x, y, z).0;
+        let state = lp.common.lv.world.block(x, y, z).0;
         campfire_particle_tick(
             crate::game::client_side::ClientState::expect_client_res(&self.client.client_res)
                 .animate(),

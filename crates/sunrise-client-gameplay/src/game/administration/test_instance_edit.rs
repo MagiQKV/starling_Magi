@@ -339,13 +339,17 @@ impl crate::game::ClientGame<'_> {
         Rotation::None
     }
     /// `LocalPlayer.openTestInstanceBlock`.
-    pub(in crate::game::client_side) fn open_test_instance_block(&mut self, pos: Pos) {
-        let Some(BlockEntity::TestInstanceBlock(b)) = self.common.world.block_entities.get(&pos)
+    pub(in crate::game::client_side) fn open_test_instance_block(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: Pos,
+    ) {
+        let Some(BlockEntity::TestInstanceBlock(b)) = lp.common.lv.world.block_entities.get(&pos)
         else {
             return;
         };
-        let editor = TestInstanceEditor::new(b, self.side_test_rotation(pos));
-        self.open_block_editor(pos, Box::new(editor));
+        let editor = TestInstanceEditor::new(b, self.side_test_rotation(lp, pos));
+        self.open_block_editor(lp, pos, Box::new(editor));
     }
 }
 

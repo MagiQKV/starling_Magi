@@ -1,0 +1,13 @@
+ids = [
+    "type:Axis",
+    "type:ShapeOp",
+    "type:ShapeRotation",
+    "handle:VoxelShape::join",
+    "handle:VoxelShape::join_unoptimized",
+    "handle:VoxelShape::optimize",
+    "handle:VoxelShape::rotate",
+    "handle:VoxelShape::clip",
+    "type:VoxelShapeError.UnboundedVolume",
+]
+why = "VoxelShape gains vanilla's shape algebra: join with a ShapeOp (Shapes.join), join_unoptimized with optimize for a batch (Shapes.joinUnoptimized and VoxelShape.optimize), rotate with a ShapeRotation (Shapes.rotate with an OctahedralGroup), and clip for a ray's entry point (VoxelShape.clip). Axis and ShapeRotation are the geometry those need; VoxelShapeError gains UnboundedVolume for an operation, such as ShapeOp::from_truth_table's, that fills cells lying in neither shape."
+migrate = "Nothing to migrate; VoxelShapeError is already #[non_exhaustive]."

@@ -283,6 +283,7 @@ pub use mod_api::*;
 /// Horizon's `move_resources(host, from, to, filter, max, tx)` at the root, over Sunrise's `resource_util` one
 /// (whose transaction is optional). Since the sync of 27/11 Sunrise's transaction is a `TransactionContext` and the
 /// move answers a `TransactionError` around the `Overanswered` Horizon's answered (which a mod can't build itself).
+/// Its filter reads the host first since the sync of 26/12.
 pub fn move_resources<'a, R: 'a>(
     host: &mut dyn mod_api::ServerHost,
     from: &'a mod_api::Capability<dyn mod_api::ResourceHandler<R>>,
@@ -291,7 +292,14 @@ pub fn move_resources<'a, R: 'a>(
     max: u32,
     tx: &mod_api::TransactionContext,
 ) -> Result<u32, mod_api::TransactionError<mod_api::Overanswered>> {
-    mod_api::resource_util::move_resources(host, from, to, filter, max, Some(tx))
+    mod_api::resource_util::move_resources(
+        host,
+        from,
+        to,
+        |_, resource| filter(resource),
+        max,
+        Some(tx),
+    )
 }
 
 /// Horizon's `block_entity_on_load` event: the type and the block entity's handle. Sunrise lends a scope instead,

@@ -40,61 +40,67 @@ fn loaded_queue_join_save_refuses_without_losing_remaining_rows() {
     let calls = Arc::new(AtomicUsize::new(0));
     let succeeded = Arc::new(AtomicUsize::new(2));
     visibility_unwind_tests::with_save_game(&root, |game| {
-        let tags = (1..=2)
-            .map(|i| {
-                Tag::compound([
-                    ("id", Tag::String("minecraft:item".into())),
-                    (
-                        "Item",
-                        sunrise_sim::save::item_to_nbt(
-                            &ItemStack::new("minecraft:diamond", i as u32),
-                            &Default::default(),
+        game.with_turn(|game, lp| {
+            let tags = (1..=2)
+                .map(|i| {
+                    Tag::compound([
+                        ("id", Tag::String("minecraft:item".into())),
+                        (
+                            "Item",
+                            sunrise_sim::save::item_to_nbt(
+                                &ItemStack::new("minecraft:diamond", i as u32),
+                                &Default::default(),
+                            ),
                         ),
-                    ),
-                    ("UUID", Tag::IntArray(vec![i, 2, 3, 4])),
-                    (
-                        "Pos",
-                        Tag::List(vec![
-                            Tag::Double((5.0 + f64::from(i)).to_bits()),
-                            Tag::Double(64.0_f64.to_bits()),
-                            Tag::Double(5.0_f64.to_bits()),
-                        ]),
-                    ),
-                ])
-            })
-            .collect();
-        game.world.queue_entity_nbt((0, 0), tags);
-        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
-            "save-loaded-join",
-            Box::new(SaveOnLoadedJoin {
-                calls: calls.clone(),
-                succeeded: succeeded.clone(),
-            }),
-        )]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            mod_api::__private::mark_game_thread();
-            game.spawn_loaded_entities();
+                        ("UUID", Tag::IntArray(vec![i, 2, 3, 4])),
+                        (
+                            "Pos",
+                            Tag::List(vec![
+                                Tag::Double((5.0 + f64::from(i)).to_bits()),
+                                Tag::Double(64.0_f64.to_bits()),
+                                Tag::Double(5.0_f64.to_bits()),
+                            ]),
+                        ),
+                    ])
+                })
+                .collect();
+            lp.common.lv.world.queue_entity_nbt((0, 0), tags);
+            let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+                "save-loaded-join",
+                Box::new(SaveOnLoadedJoin {
+                    calls: calls.clone(),
+                    succeeded: succeeded.clone(),
+                }),
+            )]
+            .into();
+            mod_platform::testing::with_mods(mods, || {
+                mod_api::__private::mark_game_thread();
+                game.spawn_loaded_entities(lp);
+            });
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "both loaded rows must notify"
+            );
+            assert_eq!(
+                lp.common.lv.bodies.items.iter().len(),
+                2,
+                "both rows remain live"
+            );
+            lp.lv.save.0.flush().unwrap();
+            let disk = lp.lv.save.0.load_entities(0, 0).unwrap();
+            assert!(
+                succeeded.load(Ordering::SeqCst) == 0 && disk.is_empty(),
+                "nested save result {}; disk contains {} rows while both rows remain live",
+                succeeded.load(Ordering::SeqCst),
+                disk.len()
+            );
+            game.save_game(lp).unwrap();
+            assert_eq!(
+                lp.lv.save.0.load_entities(0, 0).unwrap().len(),
+                2,
+                "settled save must keep both rows"
+            );
         });
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            2,
-            "both loaded rows must notify"
-        );
-        assert_eq!(game.entities.dropped.len(), 2, "both rows remain live");
-        game.server.save.0.flush().unwrap();
-        let disk = game.server.save.0.load_entities(0, 0).unwrap();
-        assert!(
-            succeeded.load(Ordering::SeqCst) == 0 && disk.is_empty(),
-            "nested save result {}; disk contains {} rows while both rows remain live",
-            succeeded.load(Ordering::SeqCst),
-            disk.len()
-        );
-        game.save_game().unwrap();
-        assert_eq!(
-            game.server.save.0.load_entities(0, 0).unwrap().len(),
-            2,
-            "settled save must keep both rows"
-        );
     });
 }

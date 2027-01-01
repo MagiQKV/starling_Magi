@@ -1,46 +1,63 @@
-//! The pinned SDK in a mod project's `.sunrise/sdk/`: what `sunrise-mod-api`'s path dependency
-//! (`.sunrise/sdk/api/crates/sunrise-mod-api`) points at, fetched by commands that prepare it
-//! when it is missing, another build's, or was fetched under different trust. Only a verified
-//! release lands there: the release's
-//! `SHA256SUMS` must carry Sunrise's signature for the tag `sdk-<build id>`, `sdk.json` must be the
-//! file those sums list and describe that build, and every other file must match `sdk.json`.
-//! `SUNRISE_SDK_BASE` (a URL or a folder) replaces the releases' base for a mirror or offline use;
-//! the checks are the same. Other builds (an update's target, a fit test's builds) are fetched the
-//! same way into `.sunrise/cache/<build id>/`, with their build data unpacked there when a command
-//! reads it. `hooks` only reads: [`prepared_sdk`] takes the pinned SDK when `.sunrise/sdk/` already
-//! holds it verified, and otherwise refuses without a request or a write.
+//! Verified SDK fetching and caching in `.sunrise/sdk/` and `.sunrise/cache/<build>/`.
+use crate::{
+    bounded::{self, Symlinks},
+    internals,
+};
 use mod_surface::{ReadError as SurfaceError, Surface};
 use sha2::{Digest, Sha256};
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 #[cfg(test)]
 use std::sync::{Arc, atomic::AtomicUsize};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 use sunrise_mod_package::{
     Manifest, build_data,
     index::native,
-    manifest::MANIFEST,
+    manifest::{MANIFEST, revision},
     sdk::{self, Index},
 };
-use sunrise_release_sign::PublicKey;
+use sunrise_native_build::prebuilt::{Package, Route};
+use sunrise_release_sign::{self as sign, Channel, PublicKey};
+use url::Url;
 
-/// The SDK's folder in a project.
 pub(crate) const DIR: &str = ".sunrise/sdk";
-/// Other builds' folders in a project, one per build id.
 pub(crate) const CACHE: &str = ".sunrise/cache";
-/// The folder in a build's folder its build data (`internals.json`, `loops.json`, `functions.json`) is
-/// unpacked to.
 pub(crate) const BUILD_DATA: &str = "build-data";
-/// The releases' base, when `SUNRISE_SDK_BASE` names none.
 const BASE: &str = sunrise_addresses::SDK_RELEASES;
-/// The build and signing policy a folder was verified under. Write this stamp last, so an old
-/// commit-only stamp or an incomplete fetch is never taken for a verified cache hit.
+const MAX_RELEASE_LIST_PAGES: usize = 20;
+// Written last so an old commit-only stamp or incomplete fetch never looks verified.
 const STAMP: &str = "build";
-/// Shared cache lock files, kept outside every directory replaced in place.
 const LOCKS_DIR: &str = "locks";
-/// SDK metadata folder inside a cached build root, kept separate from slice folders.
 pub(crate) const METADATA_DIR: &str = "metadata";
+
+fn io_err(path: &Path, e: impl std::fmt::Display) -> String {
+    format!("{}: {e}", path.display())
+}
+
+fn check_dirs(project: &Path, extra: &[&Path]) -> Result<(), String> {
+    for d in [project.join(".sunrise"), project.join(CACHE)] {
+        internals::check_output_dir(&d)?;
+    }
+    extra
+        .iter()
+        .try_for_each(|d| internals::check_output_dir(d))
+}
+
+fn read_bounded(reader: impl Read, limit: u64, label: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{label}: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{label} is larger than {limit} bytes"));
+    }
+    Ok(bytes)
+}
 
 pub(crate) struct CacheStamp(String);
 
@@ -56,42 +73,29 @@ impl CacheStamp {
         &self.0
     }
 
-    /// Short path-safe digest of the signing policy, isolating caches under different trust.
     pub(crate) fn policy_key(&self) -> &str {
-        let policy = self
-            .0
-            .rsplit_once(':')
-            .expect("cache stamp carries a policy digest")
-            .1;
-        &policy[..16]
+        &self.0.rsplit_once(':').expect("policy digest").1[..16]
     }
 
-    /// The cache can come from the checkout, so the stamp is read as the signed files beside it
-    /// are: refusing a link or a non-file, and never past the one length a match can have.
+    // Refuse symlinks and reads past the exact stamp length because the cache may come from a checkout.
     fn matches(&self, dir: &Path) -> bool {
-        crate::bounded::read_bytes(
-            &dir.join(STAMP),
-            self.0.len() as u64,
-            crate::bounded::Symlinks::Refuse,
-        )
-        .is_ok_and(|stamp| stamp == self.0.as_bytes())
+        bounded::read_bytes(&dir.join(STAMP), self.0.len() as u64, Symlinks::Refuse)
+            .is_ok_and(|stamp| stamp == self.0.as_bytes())
     }
 
     pub(crate) fn write(&self, dir: &Path) -> Result<(), String> {
         let path = dir.join(STAMP);
-        fs::write(&path, &self.0).map_err(|e| format!("{}: {e}", path.display()))
+        fs::write(&path, &self.0).map_err(|e| io_err(&path, e))
     }
 }
 
-/// Shared cache root for `build` under `stamp`'s signing policy.
 pub(crate) fn cache_root(cache: &Path, build: &str, stamp: &CacheStamp) -> PathBuf {
     cache.join("sdk").join(build).join(stamp.policy_key())
 }
 
-/// Exclusive file lock in `dir/locks`, outside every directory replaced in place, keyed by `parts`.
 pub(crate) fn cache_lock(dir: &Path, parts: &[&str]) -> Result<fs::File, String> {
     let locks = dir.join(LOCKS_DIR);
-    fs::create_dir_all(&locks).map_err(|e| format!("{}: {e}", locks.display()))?;
+    fs::create_dir_all(&locks).map_err(|e| io_err(&locks, e))?;
     let mut hasher = Sha256::new();
     for part in parts {
         hasher.update((part.len() as u64).to_le_bytes());
@@ -105,26 +109,19 @@ pub(crate) fn cache_lock(dir: &Path, parts: &[&str]) -> Result<fs::File, String>
         .create(true)
         .truncate(false)
         .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.lock()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| io_err(&path, e))?;
+    file.lock().map_err(|e| io_err(&path, e))?;
     Ok(file)
 }
 pub(crate) const SURFACE: &str = "surface.json";
 const API_SOURCE: &str = "api-source.tar.xz";
-/// The most a small release file (`sdk.json`, the sums, the signature, `surface.json`) may be.
 pub(crate) const SMALL: u64 = 16 << 20;
-/// The most the API source may unpack to.
 const API_LIMIT: u64 = 512 << 20;
-/// The most one compiled slice may unpack to.
 const SLICE_LIMIT: u64 = 8 << 30;
-/// The most the build data may unpack to: its four files at the tool's bound for one.
-const BUILD_DATA_LIMIT: u64 = 4 * crate::bounded::MAX_CATALOG;
+const BUILD_DATA_LIMIT: u64 = 4 * bounded::MAX_CATALOG;
 
-/// A fetched, verified SDK.
 #[derive(Debug)]
 pub(crate) struct PinnedSdk {
-    /// The form people read: `nightly-2026-11-13 (afe471c)`, or the short sha.
     pub(crate) name: String,
     pub(crate) dir: PathBuf,
     pub(crate) index: Index,
@@ -136,7 +133,6 @@ impl PinnedSdk {
         &self.index.build.commit
     }
 
-    /// Where the surface is kept, for diagnostics only.
     pub(crate) fn surface_path(&self) -> PathBuf {
         self.dir.join(SURFACE)
     }
@@ -145,8 +141,6 @@ impl PinnedSdk {
 type ParsedSurface = Result<Surface, SurfaceError>;
 type ParseSurface = Box<dyn FnOnce() -> ParsedSurface + Send + Sync>;
 
-/// The digest-verified surface bytes, parsed only on first demand. The initializer consumes
-/// the bytes and keeps only the parsed surface or its error.
 #[derive(Debug)]
 pub(crate) struct VerifiedSurface {
     parsed: LazyLock<ParsedSurface, ParseSurface>,
@@ -187,7 +181,6 @@ struct VerifiedSdk {
 }
 
 impl VerifiedSdk {
-    /// Retain the verified surface without parsing it.
     fn into_parts(self) -> (Index, VerifiedSurface) {
         (self.index, VerifiedSurface::new(self.surface_bytes))
     }
@@ -203,13 +196,10 @@ impl VerifiedSdk {
     }
 }
 
-/// The SDK the project at `project` pins, in its `.sunrise/sdk/`, fetched first when the folder is
-/// missing or its build or signing policy differs.
 pub(crate) fn ensure_sdk(project: &Path) -> Result<PinnedSdk, String> {
     fetch_pinned(project, &pin(project)?)
 }
 
-/// `build`'s SDK in the project's `.sunrise/sdk/`, API source included.
 pub(crate) fn fetch_pinned(project: &Path, build: &str) -> Result<PinnedSdk, String> {
     fetch_pinned_from(&Base::from_env(), &keys(), project, build)
 }
@@ -220,23 +210,17 @@ fn fetch_pinned_from(
     project: &Path,
     build: &str,
 ) -> Result<PinnedSdk, String> {
-    let dir = project_sdk_dir(project)?;
-    fetch(base, keys, build, &dir, true)
+    fetch(base, keys, build, &project_sdk_dir(project)?, true)
 }
 
-/// The project's `.sunrise/sdk/`, once neither it nor `.sunrise` is a link: through one the
-/// cache's reads, removal and writes would leave the project.
 fn project_sdk_dir(project: &Path) -> Result<PathBuf, String> {
     let dir = project.join(DIR);
-    for folder in dir.ancestors().take(2) {
-        crate::internals::check_output_dir(folder)?;
-    }
+    dir.ancestors()
+        .take(2)
+        .try_for_each(internals::check_output_dir)?;
     Ok(dir)
 }
 
-/// The SDK the project at `project` pins, only when its `.sunrise/sdk/` already holds it, verified
-/// as `fetch` verifies a kept one. A miss or a failed check is refused with nothing fetched,
-/// created, removed or repaired: `check` prepares the folder.
 pub(crate) fn prepared_sdk(project: &Path) -> Result<PinnedSdk, String> {
     prepared_sdk_from(&keys(), project, &pin(project)?)
 }
@@ -260,83 +244,119 @@ fn prepared_sdk_from(keys: &[PublicKey], project: &Path, build: &str) -> Result<
         })
 }
 
-/// The build a native mod pins in `[native] sunrise`.
 pub(crate) fn pin(project: &Path) -> Result<String, String> {
-    let text = crate::bounded::read(&project.join(MANIFEST), crate::bounded::MAX_MANIFEST)?;
+    let text = bounded::read(&project.join(MANIFEST), bounded::MAX_MANIFEST)?;
     Manifest::parse(&text)?
         .native
         .map(|native| native.sunrise)
         .ok_or_else(|| format!("{MANIFEST}: a content mod does not pin an SDK"))
 }
 
-/// The build id `text` names: a full sha as written; a game release's tag through that release's
-/// `sdk.json` (`nightly` and `nightly-<date>` as the mirror holds it; a Stable tag such as
-/// `26.3-0.1.0`, or a Dev build's `dev-<date>-<short sha>`, checked against the sums signed for
-/// that tag); a short sha through the releases listed.
-/// `release_keys` check a Stable or Dev tag's own sums: the game's release keys, never the
-/// developer key a debug build also trusts for an `sdk-<sha>`.
+pub(crate) fn check_requested_game(requested: &str, actual_game: &str) -> Result<(), String> {
+    if let Some(expected) = sign::tag_game_line(requested) {
+        sign::check_game_version(requested, expected, actual_game)?;
+    }
+    Ok(())
+}
+
+fn read_release_file(base: &Base, tag: &str, file: &str) -> Result<Vec<u8>, String> {
+    base.read(tag, file, SMALL).map_err(|e| {
+        format!("Release {tag} has no SDK ({e}). Choose a build that has one, using its full SHA.")
+    })
+}
+
+fn verify_signed_release_files(
+    base: &Base,
+    release_keys: &[PublicKey],
+    tag: &str,
+    channel: Option<(Channel, &str)>,
+    files: &[(&str, &[u8])],
+) -> Result<(), String> {
+    let sums = read_release_file(base, tag, sign::SUMS)?;
+    let sig_file = channel.map_or(sign::SIGNATURE, |_| sign::SIGNATURE_V2);
+    let sig = read_release_file(base, tag, sig_file)?;
+    let sig = String::from_utf8_lossy(&sig);
+    for &(name, bytes) in files {
+        let expected = match channel {
+            Some((c, id)) => sign::build_digest(c, id, name, Some(&sums), Some(&sig), release_keys),
+            None => sign::signed_digest(tag, name, Some(&sums), Some(&sig), release_keys),
+        }
+        .map_err(|e| format!("Release {tag}: {e}"))?;
+        sign::check(name, &expected, &sign::sha256_hex(bytes))
+            .map_err(|e| format!("Release {tag}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn verify_versioned_nightly(
+    base: &Base,
+    keys: &[PublicKey],
+    text: &str,
+    mc: &str,
+    date: Option<&str>,
+    index: &[u8],
+) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct ReleaseMeta {
+        channel: String,
+        build: String,
+        commit: String,
+        version_id: String,
+    }
+    let rf = sign::RELEASE_FILE;
+    let p = format!("Release {text}'s {rf}");
+    let fail = |msg: String| Err(format!("{p} {msg}"));
+    let raw = read_release_file(base, text, rf)?;
+    let meta: ReleaseMeta = serde_json::from_slice(&raw).map_err(|e| format!("{p}: {e}"))?;
+    let parsed = sign::parse_build(Channel::Nightly, &meta.build)
+        .ok_or_else(|| format!("{p} has invalid build {:?}", meta.build))?;
+    let ch = Some((Channel::Nightly, meta.build.as_str()));
+    verify_signed_release_files(base, keys, text, ch, &[(rf, &raw), (sdk::INDEX, index)])?;
+    let (chan, bld, sha): (&str, &str, &str) = (&meta.channel, &meta.build, &meta.commit);
+    if chan != sign::NIGHTLY {
+        return fail(format!("is for channel {chan}, not {}", sign::NIGHTLY));
+    }
+    if parsed.game != Some(mc) {
+        return fail(format!("names build {bld}, not a Minecraft {mc} Nightly"));
+    }
+    if let Some(d) = date
+        && parsed.date != d
+    {
+        return fail(format!("is dated {}, not {d}", parsed.date));
+    }
+    if !revision(sha) {
+        return fail("names no build".into());
+    }
+    if !sha.starts_with(parsed.commit) {
+        return fail(format!("names build {sha}, not {}", parsed.commit));
+    }
+    sign::check_game_version(text, mc, &meta.version_id).map_err(|e| format!("{p}: {e}"))?;
+    Ok(meta.commit)
+}
+
 pub(crate) fn resolve(
     base: &Base,
     release_keys: &[PublicKey],
     text: &str,
 ) -> Result<String, String> {
-    if sunrise_mod_package::manifest::revision(text) {
+    if revision(text) {
         return Ok(text.to_owned());
     }
-    // A release name becomes a path segment: only its exact forms are taken.
-    let nightly = text == sunrise_release_sign::NIGHTLY
-        || sunrise_release_sign::nightly_date(text)
-            .is_some_and(|date| text.len() == 8 + date.len());
+    let nightly_tag = sign::parse_nightly_tag(text);
     let stable = sunrise_mod_package::index::stable_tag(text).is_some();
-    // A Dev build's tag is its version, `<channel>-<date>-<short sha>`, signed as such.
-    let build = sunrise_release_sign::Channel::of(text).filter(|&channel| {
-        channel != sunrise_release_sign::Channel::Nightly
-            && sunrise_release_sign::is_build(channel, text)
-    });
-    if nightly || stable || build.is_some() {
-        let missing = |e: String| {
-            format!(
-                "Release {text} has no SDK ({e}). Choose a build that has one, using its full SHA."
-            )
+    let dev_build = sign::parse_build(Channel::Dev, text);
+    if nightly_tag.is_some() || stable || dev_build.is_some() {
+        let bytes = read_release_file(base, text, sdk::INDEX)?;
+        let nightly_commit = if let Some(n) = nightly_tag {
+            // Legacy mirror pointers carry no SHA256SUMS; versioned Nightlies require signed metadata and sums.
+            n.game
+                .map(|mc| verify_versioned_nightly(base, release_keys, text, mc, n.date, &bytes))
+                .transpose()?
+        } else {
+            let ch = dev_build.map(|d| (d.channel, text));
+            verify_signed_release_files(base, release_keys, text, ch, &[(sdk::INDEX, &bytes)])?;
+            None
         };
-        let bytes = base.read(text, sdk::INDEX, SMALL).map_err(missing)?;
-        // A mirror could serve another build's index under this tag: the tag's own signature
-        // binds it. The Nightly's index is only a pointer, as a mirror holds it.
-        if !nightly {
-            let sums = base
-                .read(text, sunrise_release_sign::SUMS, SMALL)
-                .map_err(missing)?;
-            let signature = match build {
-                Some(_) => sunrise_release_sign::SIGNATURE_V2,
-                None => sunrise_release_sign::SIGNATURE,
-            };
-            let signature = base.read(text, signature, SMALL).map_err(missing)?;
-            let signature = String::from_utf8_lossy(&signature);
-            let expected = match build {
-                Some(channel) => sunrise_release_sign::build_digest(
-                    channel,
-                    text,
-                    sdk::INDEX,
-                    Some(&sums),
-                    Some(&signature),
-                    release_keys,
-                ),
-                None => sunrise_release_sign::signed_digest(
-                    text,
-                    sdk::INDEX,
-                    Some(&sums),
-                    Some(&signature),
-                    release_keys,
-                ),
-            }
-            .map_err(|e| format!("Release {text}: {e}"))?;
-            sunrise_release_sign::check(
-                sdk::INDEX,
-                &expected,
-                &sunrise_release_sign::sha256_hex(&bytes),
-            )
-            .map_err(|e| format!("Release {text}: {e}"))?;
-        }
         #[derive(serde::Deserialize)]
         struct Named {
             build: Commit,
@@ -344,52 +364,70 @@ pub(crate) fn resolve(
         #[derive(serde::Deserialize)]
         struct Commit {
             commit: String,
+            #[serde(default)]
+            game: Option<String>,
         }
-        // Only a pointer: the build it names is verified when it is fetched.
-        let named: Named = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("Release {text}'s {}: {e}", sdk::INDEX))?;
-        if !sunrise_mod_package::manifest::revision(&named.build.commit) {
-            return Err(format!("Release {text}'s {} names no build", sdk::INDEX));
+        let p = format!("Release {text}'s {}", sdk::INDEX);
+        let named: Named = serde_json::from_slice(&bytes).map_err(|e| format!("{p}: {e}"))?;
+        let commit = named.build.commit;
+        if !revision(&commit) {
+            return Err(format!("{p} names no build"));
         }
-        if let Some(short) = build.and_then(|_| text.rsplit('-').next())
-            && !named.build.commit.starts_with(short)
+        if let Some(expected) = sign::tag_game_line(text) {
+            let game = named.build.game.as_deref();
+            let actual = game.ok_or_else(|| format!("{p} names no game version"))?;
+            sign::check_game_version(text, expected, actual).map_err(|e| format!("{p}: {e}"))?;
+        }
+        if let Some(expected) = nightly_commit
+            .as_deref()
+            .or_else(|| dev_build.map(|d| d.commit))
+            && !commit.starts_with(expected)
         {
-            return Err(format!(
-                "Release {text}'s {} names build {}, not {short}",
-                sdk::INDEX,
-                named.build.commit
-            ));
+            return Err(format!("{p} names build {commit}, not {expected}"));
         }
-        return Ok(named.build.commit);
+        return Ok(commit);
     }
     if (7..40).contains(&text.len())
         && text
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        let found: Vec<String> = base
-            .releases()?
-            .into_iter()
-            .filter_map(|tag| tag.strip_prefix("sdk-").map(str::to_owned))
-            .filter(|build| {
-                build.starts_with(text) && sunrise_mod_package::manifest::revision(build)
-            })
-            .collect();
-        return match &found[..] {
-            [one] => Ok(one.clone()),
-            [] => Err(format!("no SDK release for a build starting {text}")),
-            _ => Err(format!(
-                "{text} names {} SDK builds; write more of the sha",
-                found.len()
-            )),
-        };
+        return resolve_short_sha(base.releases()?, text);
     }
     Err(format!(
-        "`{text}` is not a build: write `nightly`, `nightly-<YYYY-MM-DD>`, a Stable tag such as `26.3-0.1.0`, `dev-<YYYY-MM-DD>-<short sha>`, or a commit sha (7 to 40 hex digits)"
+        "`{text}` is not a build: write `nightly`, `nightly-<mc>`, `nightly-[<mc>-]<YYYY-MM-DD>`, a Stable tag such as `26.3-0.1.0`, `dev-[<mc>-]<YYYY-MM-DD>-<short sha>`, or a commit sha (7 to 40 hex digits)"
     ))
 }
 
-/// `error` about `build`, prefixed with the name it was asked for when that was a release tag.
+#[derive(Debug, PartialEq, Eq)]
+struct ReleaseList {
+    tags: Vec<String>,
+    truncated: bool,
+}
+
+fn resolve_short_sha(list: ReleaseList, text: &str) -> Result<String, String> {
+    let found: Vec<String> = list
+        .tags
+        .into_iter()
+        .filter_map(|tag| tag.strip_prefix("sdk-").map(str::to_owned))
+        .filter(|build| build.starts_with(text) && revision(build))
+        .collect();
+    match &found[..] {
+        [one] if !list.truncated => Ok(one.clone()),
+        [one] => Err(format!(
+            "short sha {text} matched {one} within the first {MAX_RELEASE_LIST_PAGES} pages, but more releases exist; write the build's full 40-character sha"
+        )),
+        [] if list.truncated => Err(format!(
+            "no SDK release for a build starting {text} in the first {MAX_RELEASE_LIST_PAGES} pages; write the build's full 40-character sha"
+        )),
+        [] => Err(format!("no SDK release for a build starting {text}")),
+        _ => Err(format!(
+            "{text} names {} SDK builds; write more of the sha",
+            found.len()
+        )),
+    }
+}
+
 pub(crate) fn named(text: &str, build: &str, error: String) -> String {
     if text == build {
         error
@@ -398,22 +436,139 @@ pub(crate) fn named(text: &str, build: &str, error: String) -> String {
     }
 }
 
-/// The built-in release signing keys, with no debug SDK keys.
 pub(crate) fn release_keys() -> Vec<PublicKey> {
-    sunrise_release_sign::trusted_keys_for(native::PREBUILT_REPO)
+    sign::trusted_keys_for(native::PREBUILT_REPO)
 }
 
-/// The keys an SDK must be signed with: the release keys, and in a debug-assertions build the one in `SUNRISE_SDK_TRUSTED_KEY`.
 pub(crate) fn keys() -> Vec<PublicKey> {
-    sunrise_release_sign::sdk_keys_for(native::PREBUILT_REPO)
+    sign::sdk_keys_for(native::PREBUILT_REPO)
 }
 
-/// Where SDK releases are read from.
 pub(crate) enum Base {
-    /// `<url>/<release>/<file>`.
     Url(String),
-    /// `<folder>/<release>/<file>`.
     Folder(PathBuf),
+}
+
+fn next_page_link_from_headers<'a>(headers: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    headers.into_iter().find_map(next_page_link)
+}
+
+fn next_page_link(link_header: &str) -> Option<&str> {
+    let mut rest = link_header;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        let Some(after_open) = rest.strip_prefix('<') else {
+            rest = skip_to_comma(rest);
+            continue;
+        };
+        let (url, mut params) = after_open.split_once('>')?;
+        let (url, mut rel_next, mut anchor) = (url.trim(), None, None);
+        loop {
+            params = params.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if let Some(tail) = params.strip_prefix(',') {
+                rest = tail;
+                break;
+            }
+            let Some(s) = params.strip_prefix(';') else {
+                rest = skip_to_comma(params);
+                break;
+            };
+            let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let key_end = s.find(['=', ';', ',']).unwrap_or(s.len());
+            let (key, after_key) = (s[..key_end].trim(), &s[key_end..]);
+            let (value, tail) = after_key
+                .strip_prefix('=')
+                .map_or_else(|| (String::new(), after_key), parse_link_value);
+            if rel_next.is_none() && key.eq_ignore_ascii_case("rel") {
+                rel_next = Some(
+                    value
+                        .split_ascii_whitespace()
+                        .any(|rel| rel.eq_ignore_ascii_case("next")),
+                );
+            } else if anchor.is_none() && key.eq_ignore_ascii_case("anchor") {
+                anchor = Some(!value.trim().is_empty());
+            }
+            params = tail;
+        }
+        if rel_next == Some(true) && anchor != Some(true) && !url.is_empty() {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn parse_link_value(s: &str) -> (String, &str) {
+    let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let Some(after_quote) = s.strip_prefix('"') else {
+        let end = s.find([';', ',']).unwrap_or(s.len());
+        return (s[..end].trim().to_owned(), &s[end..]);
+    };
+    let (mut out, mut esc) = (String::new(), false);
+    for (idx, ch) in after_quote.char_indices() {
+        match (esc, ch) {
+            (true, _) => {
+                out.push(ch);
+                esc = false;
+            }
+            (false, '\\') => esc = true,
+            (false, '"') => return (out, &after_quote[idx + 1..]),
+            (false, _) => out.push(ch),
+        }
+    }
+    (out, "")
+}
+
+fn skip_to_comma(s: &str) -> &str {
+    let (mut quoted, mut esc) = (false, false);
+    for (idx, ch) in s.char_indices() {
+        match (quoted, esc, ch) {
+            (true, true, _) => esc = false,
+            (true, false, '\\') => esc = true,
+            (true, false, '"') => quoted = false,
+            (false, _, '"') => quoted = true,
+            (false, _, ',') => return &s[idx + 1..],
+            _ => {}
+        }
+    }
+    ""
+}
+
+fn check_same_origin(base: &Url, candidate: &Url, label: &str) -> Result<(), String> {
+    if !matches!(candidate.scheme(), "http" | "https")
+        || candidate.scheme() != base.scheme()
+        || candidate.origin() != base.origin()
+    {
+        return Err(format!("refused cross-origin {label}"));
+    }
+    Ok(())
+}
+
+fn list_releases_paginated(
+    first_url: &str,
+    max_pages: usize,
+    mut fetch_page: impl FnMut(&str) -> Result<(Vec<String>, Vec<String>), String>,
+) -> Result<ReleaseList, String> {
+    let first = Url::parse(first_url).map_err(|e| format!("{first_url}: {e}"))?;
+    let (mut current, mut tags, mut seen, mut truncated) =
+        (first.clone(), Vec::new(), HashSet::new(), false);
+    for page in 0..max_pages {
+        let (page_tags, link_headers) = fetch_page(current.as_str())?;
+        tags.extend(page_tags.into_iter().filter(|t| seen.insert(t.clone())));
+        let Some(next) = next_page_link_from_headers(link_headers.iter().map(String::as_str))
+        else {
+            break;
+        };
+        let next_url = current
+            .join(next)
+            .map_err(|e| format!("invalid next-page Link URL: {e}"))?;
+        check_same_origin(&first, &next_url, "next-page Link URL")?;
+        if page + 1 == max_pages {
+            truncated = true;
+            break;
+        }
+        current = next_url;
+    }
+    Ok(ReleaseList { tags, truncated })
 }
 
 impl Base {
@@ -438,44 +593,55 @@ impl Base {
             }
             Self::Folder(base) => {
                 let path = base.join(release).join(file);
-                let file = fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                Ok(Box::new(file))
+                Ok(Box::new(
+                    fs::File::open(&path).map_err(|e| io_err(&path, e))?,
+                ))
             }
         }
     }
 
-    /// The release's file, refused past `limit` bytes.
     pub(crate) fn read(&self, release: &str, file: &str, limit: u64) -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
-        self.open(release, file)?
-            .take(limit + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("{release}/{file}: {e}"))?;
-        if bytes.len() as u64 > limit {
-            return Err(format!("{release}/{file} is larger than {limit} bytes"));
-        }
-        Ok(bytes)
+        read_bounded(
+            self.open(release, file)?,
+            limit,
+            &format!("{release}/{file}"),
+        )
     }
 
-    /// The release names there are: a folder's entries, or GitHub's list for its base.
-    fn releases(&self) -> Result<Vec<String>, String> {
+    fn releases(&self) -> Result<ReleaseList, String> {
         match self {
-            Self::Folder(base) => Ok(fs::read_dir(base)
-                .map_err(|e| format!("{}: {e}", base.display()))?
-                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                .collect()),
+            Self::Folder(base) => Ok(ReleaseList {
+                tags: fs::read_dir(base)
+                    .map_err(|e| io_err(base, e))?
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .collect(),
+                truncated: false,
+            }),
             Self::Url(base) if base == BASE => {
-                let api = sunrise_addresses::SDK_RELEASE_LIST;
-                let text = sunrise_proxy::get(api, &[], None)
-                    .map_err(|e| format!("{api}: {e}"))?
-                    .into_string()
-                    .map_err(|e| e.to_string())?;
-                let releases: Vec<serde_json::Value> =
-                    serde_json::from_str(&text).map_err(|e| format!("{api}: {e}"))?;
-                Ok(releases
-                    .iter()
-                    .filter_map(|release| release["tag_name"].as_str().map(str::to_owned))
-                    .collect())
+                let list_url = sunrise_addresses::SDK_RELEASE_LIST;
+                let first = Url::parse(list_url).map_err(|e| format!("{list_url}: {e}"))?;
+                let check = |u: &Url| check_same_origin(&first, u, "release-list redirect URL");
+                let headers = [
+                    ("Accept", "application/vnd.github+json"),
+                    ("User-Agent", "cargo-sunrise-mod"),
+                ];
+                list_releases_paginated(list_url, MAX_RELEASE_LIST_PAGES, |url| {
+                    let response = sunrise_proxy::get(url, &headers, Some(&check))
+                        .map_err(|e| format!("{url}: {e}"))?;
+                    let links = response
+                        .all("Link")
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    let bytes = read_bounded(response.into_reader(), SMALL, url)?;
+                    let releases: Vec<serde_json::Value> =
+                        serde_json::from_slice(&bytes).map_err(|e| format!("{url}: {e}"))?;
+                    let tags = releases
+                        .iter()
+                        .filter_map(|r| r["tag_name"].as_str().map(str::to_owned))
+                        .collect();
+                    Ok((tags, links))
+                })
             }
             Self::Url(base) => Err(format!(
                 "{base} lists no releases: write the build's full sha"
@@ -484,8 +650,6 @@ impl Base {
     }
 }
 
-/// `build`'s verified SDK in `dir`: reused when the stamp matches the build and trusted keys and
-/// the kept index and surface verify against the kept signed sums, otherwise fetched afresh. With `api`, unpack the API source too.
 fn fetch(
     base: &Base,
     keys: &[PublicKey],
@@ -496,17 +660,6 @@ fn fetch(
     fetch_verified(base, keys, build, dir, api).map(|sdk| sdk.pinned(dir.to_owned()))
 }
 
-pub(crate) fn fetch_index(
-    base: &Base,
-    keys: &[PublicKey],
-    build: &str,
-    dir: &Path,
-    api: bool,
-) -> Result<Index, String> {
-    fetch_verified(base, keys, build, dir, api).map(|sdk| sdk.index)
-}
-
-/// Verified metadata for an in-process native build, without parsing the surface.
 pub(crate) fn fetch_metadata(
     base: &Base,
     keys: &[PublicKey],
@@ -514,6 +667,13 @@ pub(crate) fn fetch_metadata(
     dir: &Path,
 ) -> Result<(Index, VerifiedSurface), String> {
     fetch_verified(base, keys, build, dir, false).map(VerifiedSdk::into_parts)
+}
+
+fn remove_dir_if_exists(dir: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_err(dir, e)),
+        _ => Ok(()),
+    }
 }
 
 fn fetch_verified(
@@ -534,63 +694,55 @@ fn fetch_verified(
             ),
         }
     }
-    if let Err(e) = fs::remove_dir_all(dir)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(format!("{}: {e}", dir.display()));
-    }
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    remove_dir_if_exists(dir)?;
+    fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
     let sums = base
-        .read(&tag, sunrise_release_sign::SUMS, SMALL)
+        .read(&tag, sign::SUMS, SMALL)
         .map_err(|e| format!("game build {build} has no signed SDK (release {tag}): {e}"))?;
-    let signature = base.read(&tag, sunrise_release_sign::SIGNATURE, SMALL)?;
+    let signature = base.read(&tag, sign::SIGNATURE, SMALL)?;
     let bytes = base.read(&tag, sdk::INDEX, SMALL)?;
     let surface = base.read(&tag, SURFACE, SMALL)?;
     let sdk = verified(&tag, keys, build, &sums, &signature, &bytes, surface)?;
-    let write = |name: &str, bytes: &[u8]| {
-        fs::write(dir.join(name), bytes).map_err(|e| format!("{}: {e}", dir.join(name).display()))
+    let write = |name: &str, data: &[u8]| {
+        let path = dir.join(name);
+        fs::write(&path, data).map_err(|e| io_err(&path, e))
     };
     write(SURFACE, &sdk.surface_bytes)?;
     if api {
         unpack(base, &sdk.index, API_SOURCE, dir, "api", API_LIMIT)?;
     }
-    write(sunrise_release_sign::SUMS, &sums)?;
-    write(sunrise_release_sign::SIGNATURE, &signature)?;
+    write(sign::SUMS, &sums)?;
+    write(sign::SIGNATURE, &signature)?;
     write(sdk::INDEX, &bytes)?;
     stamp.write(dir)?;
     Ok(sdk)
 }
 
-/// The SDK kept in `dir`, verified again against its signed sums. The stamp only says which build
-/// and keys the folder was made for, and the folder may come from the checkout.
 fn kept(keys: &[PublicKey], build: &str, dir: &Path) -> Result<VerifiedSdk, String> {
     let read = |name: &str| {
-        crate::bounded::read_bytes(&dir.join(name), SMALL, crate::bounded::Symlinks::Refuse)
-            .map_err(|e| e.to_string())
+        bounded::read_bytes(&dir.join(name), SMALL, Symlinks::Refuse).map_err(|e| e.to_string())
     };
     verified(
         &format!("sdk-{build}"),
         keys,
         build,
-        &read(sunrise_release_sign::SUMS)?,
-        &read(sunrise_release_sign::SIGNATURE)?,
+        &read(sign::SUMS)?,
+        &read(sign::SIGNATURE)?,
         &read(sdk::INDEX)?,
         read(SURFACE)?,
     )
 }
 
-/// The SDK index `bytes` and the original surface bytes: the signed sums bind the index,
-/// and the index binds the surface to the build.
 fn verified(
     tag: &str,
     keys: &[PublicKey],
     build: &str,
     sums: &[u8],
-    signature: &[u8],
+    sig: &[u8],
     bytes: &[u8],
     surface_bytes: Vec<u8>,
 ) -> Result<VerifiedSdk, String> {
-    let index = verified_index(tag, keys, build, sums, signature, bytes)?;
+    let index = verified_index(tag, keys, build, sums, sig, bytes)?;
     index
         .verify(SURFACE, surface_bytes.as_slice())
         .map_err(|e| format!("{tag}: {e}"))?;
@@ -600,7 +752,6 @@ fn verified(
     })
 }
 
-/// The SDK index `bytes`, once the signed sums list it.
 fn verified_index(
     tag: &str,
     keys: &[PublicKey],
@@ -609,68 +760,58 @@ fn verified_index(
     signature: &[u8],
     bytes: &[u8],
 ) -> Result<Index, String> {
-    let listed =
-        sunrise_release_sign::verify(tag, sums, &String::from_utf8_lossy(signature), keys)?;
+    let listed = sign::verify(tag, sums, &String::from_utf8_lossy(signature), keys)?;
     let digest = format!("{:x}", Sha256::digest(bytes));
-    if !listed
-        .iter()
-        .any(|(name, sha)| name == sdk::INDEX && *sha == digest)
-    {
+    if !listed.iter().any(|(n, s)| n == sdk::INDEX && *s == digest) {
         return Err(format!(
             "{tag}: its {} is not the one its signed {} list",
             sdk::INDEX,
-            sunrise_release_sign::SUMS
+            sign::SUMS
         ));
     }
     Index::read(bytes, build).map_err(|e| format!("{tag}: {e}"))
 }
 
-/// The compiled slices (`runtime`, `api`, `engine`) of the build `index` describes, for `target`,
-/// verified and unpacked into the folders `native-build`'s plan names.
 pub(crate) fn fetch_slices(
     base: &Base,
     index: &Index,
     target: &str,
     side: sdk::Side,
-    route: sunrise_native_build::prebuilt::Route,
+    route: Route,
     dir: &Path,
     stamp: &CacheStamp,
-) -> Result<sunrise_native_build::prebuilt::Package, String> {
+) -> Result<Package, String> {
     let build = &index.build.commit;
     let host = sdk::Asset::host_name(target, side);
     let names = index
         .route_assets(route.inputs(), target, side)
         .map_err(|e| format!("sdk-{build} has no slices for this computer ({target}): {e}"))?;
-    let (route_dir, into) = if route == sunrise_native_build::prebuilt::Route::Api {
+    let (route_dir, into) = if route == Route::Api {
         ("api-slices", dir.join("api-slices").join(&host))
     } else {
         ("engine-slices", dir.join(&host))
     };
-    let side_name = match side {
-        sdk::Side::Client => "client",
-        sdk::Side::Server => "server",
+    let side_name = if side == sdk::Side::Client {
+        "client"
+    } else {
+        "server"
     };
     let _lock = cache_lock(
         dir,
         &["slices", stamp.as_str(), target, side_name, route_dir],
     )?;
-    let package = sunrise_native_build::prebuilt::Package::at(&into);
+    let package = Package::at(&into);
     if stamp.matches(&into) {
         return Ok(package);
     }
-    if let Err(e) = fs::remove_dir_all(&into)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(format!("{}: {e}", into.display()));
-    }
-    fs::create_dir_all(&into).map_err(|e| format!("{}: {e}", into.display()))?;
+    remove_dir_if_exists(&into)?;
+    fs::create_dir_all(&into).map_err(|e| io_err(&into, e))?;
     for name in names {
         let asset = index
             .asset(&name)
             .map_err(|e| format!("sdk-{build}: {e}"))?;
-        let Some((kind, ..)) = sdk::Asset::parts_of(&name) else {
-            return Err(format!("sdk-{build}: {name} is no slice"));
-        };
+        let (kind, ..) = sdk::Asset::parts_of(&name)
+            .ok_or_else(|| format!("sdk-{build}: {name} is no slice"))?;
         println!(
             "Downloading {name} ({} MB), once for every project",
             asset.size.div_ceil(1_000_000)
@@ -681,8 +822,7 @@ pub(crate) fn fetch_slices(
     Ok(package)
 }
 
-/// Opens the tool asset described by the already verified SDK index. An executable is unpacked
-/// into a fresh directory for this invocation so no stale, unverified copy can run.
+/// Unpacks the verified tool asset into a fresh temp directory so no stale copy runs.
 pub(crate) fn fetch_tool(
     base: &Base,
     index: &Index,
@@ -690,17 +830,13 @@ pub(crate) fn fetch_tool(
     dir: &Path,
 ) -> Result<(tempfile::TempDir, PathBuf), String> {
     let name = sdk::Asset::name(sdk::Kind::Tool, target, sdk::Side::Client);
-    let temporary = tempfile::tempdir_in(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    unpack(base, index, &name, temporary.path(), "tool", SLICE_LIMIT)?;
-    let program = temporary
-        .path()
-        .join("tool")
-        .join(format!("cargo-sunrise-mod{}", std::env::consts::EXE_SUFFIX));
-    Ok((temporary, program))
+    let tmp = tempfile::tempdir_in(dir).map_err(|e| io_err(dir, e))?;
+    unpack(base, index, &name, tmp.path(), "tool", SLICE_LIMIT)?;
+    let exe = format!("cargo-sunrise-mod{}", std::env::consts::EXE_SUFFIX);
+    let program = tmp.path().join("tool").join(exe);
+    Ok((tmp, program))
 }
 
-/// Downloads the archive `name` that `index` lists into `dir`, and unpacks it, verified, into
-/// `dir`'s folder `into`.
 fn unpack(
     base: &Base,
     index: &Index,
@@ -711,18 +847,16 @@ fn unpack(
 ) -> Result<(), String> {
     let tag = format!("sdk-{}", index.build.commit);
     let archive = dir.join(name);
-    // One byte past the listed size is enough for the check to refuse it.
     let size = index.asset(name).map_err(|e| format!("{tag}: {e}"))?.size;
     let mut body = base.open(&tag, name)?.take(size.saturating_add(1));
-    let mut file = fs::File::create(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+    let mut file = fs::File::create(&archive).map_err(|e| io_err(&archive, e))?;
     std::io::copy(&mut body, &mut file).map_err(|e| format!("{tag}/{name}: {e}"))?;
     drop(file);
     sdk::unpack(index, name, &archive, &dir.join(into), limit)
         .map_err(|e| format!("{tag}: {e}"))?;
-    fs::remove_file(&archive).map_err(|e| format!("{}: {e}", archive.display()))
+    fs::remove_file(&archive).map_err(|e| io_err(&archive, e))
 }
 
-/// The build `index` describes, as people read it: its Nightly and short commit, or the commit.
 pub(crate) fn name(index: &Index) -> String {
     let short = &index.build.commit[..7];
     match &index.build.nightly {
@@ -731,9 +865,7 @@ pub(crate) fn name(index: &Index) -> String {
     }
 }
 
-/// `build`'s verified `sdk.json` alone, for its change notes and the build before it: only the
-/// signed sums, their signature and `sdk.json` are fetched, kept in the project's
-/// `.sunrise/cache/<build>/` and verified again each time they are read from there.
+/// Fetches only `build`'s signed `sdk.json` into `.sunrise/cache/<build>/`.
 pub(crate) fn fetch_index_only(project: &Path, build: &str) -> Result<Index, String> {
     fetch_index_only_from(&Base::from_env(), &keys(), project, build)
 }
@@ -744,117 +876,70 @@ fn fetch_index_only_from(
     project: &Path,
     build: &str,
 ) -> Result<Index, String> {
-    if !sunrise_mod_package::manifest::revision(build) {
+    if !revision(build) {
         return Err(format!("{build} is not a build's full commit"));
     }
     let dir = project.join(CACHE).join(build);
-    // A linked folder on the way would send the cache's writes outside the project.
-    for folder in [project.join(".sunrise"), project.join(CACHE), dir.clone()] {
-        crate::internals::check_output_dir(&folder)?;
-    }
+    check_dirs(project, &[&dir])?;
     let tag = format!("sdk-{build}");
-    let names = [
-        sunrise_release_sign::SUMS,
-        sunrise_release_sign::SIGNATURE,
-        sdk::INDEX,
-    ];
-    let kept = names.map(|name| {
-        crate::bounded::read_bytes(&dir.join(name), SMALL, crate::bounded::Symlinks::Refuse).ok()
-    });
-    if let [Some(sums), Some(signature), Some(bytes)] = &kept
-        && let Ok(index) = verified_index(&tag, keys, build, sums, signature, bytes)
+    let names = [sign::SUMS, sign::SIGNATURE, sdk::INDEX];
+    if let [Some(s), Some(sig), Some(b)] =
+        names.map(|n| bounded::read_bytes(&dir.join(n), SMALL, Symlinks::Refuse).ok())
+        && let Ok(index) = verified_index(&tag, keys, build, &s, &sig, &b)
     {
         return Ok(index);
     }
-    let fetched = names
-        .map(|name| base.read(&tag, name, SMALL))
+    let fetched: Vec<_> = names
         .into_iter()
-        .collect::<Result<Vec<_>, _>>()
+        .map(|name| base.read(&tag, name, SMALL))
+        .collect::<Result<_, _>>()
         .map_err(|e| format!("game build {build} has no signed SDK (release {tag}): {e}"))?;
     let index = verified_index(&tag, keys, build, &fetched[0], &fetched[1], &fetched[2])?;
-    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    // A link committed in the cache is replaced, never written through.
+    fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
     for (name, bytes) in names.iter().zip(&fetched) {
-        crate::internals::atomic_write(&dir.join(name), bytes)?;
+        internals::atomic_write(&dir.join(name), bytes)?;
     }
     Ok(index)
 }
 
-/// `text` (a release tag or a sha)'s build, its small files only (`sdk.json`, `surface.json`),
-/// in the project's `.sunrise/cache/<build>/`, verified as the pinned SDK is, without repinning.
 pub(crate) fn fetch_build(project: &Path, text: &str) -> Result<PinnedSdk, String> {
-    fetch_build_from(&Base::from_env(), &keys(), project, text)
+    fetch_build_from(&Base::from_env(), &keys(), &release_keys(), project, text)
 }
 
 fn fetch_build_from(
     base: &Base,
     keys: &[PublicKey],
+    release_keys: &[PublicKey],
     project: &Path,
     text: &str,
 ) -> Result<PinnedSdk, String> {
-    let (sdk, dir) = fetch_build_verified(base, keys, project, text)?;
-    Ok(sdk.pinned(dir))
+    fetch_build_verified(base, keys, release_keys, project, text).map(|(sdk, dir)| sdk.pinned(dir))
 }
 
-/// Legacy hook-version recovery reads a narrow shape of the signed original, not a `Surface`.
 pub(crate) fn fetch_made_for_surface(project: &Path, build: &str) -> Result<Vec<u8>, String> {
-    fetch_build_verified(&Base::from_env(), &keys(), project, build)
+    fetch_build_verified(&Base::from_env(), &keys(), &release_keys(), project, build)
         .map(|(sdk, _)| sdk.surface_bytes)
 }
 
 fn fetch_build_verified(
     base: &Base,
     keys: &[PublicKey],
+    release_keys: &[PublicKey],
     project: &Path,
     text: &str,
 ) -> Result<(VerifiedSdk, PathBuf), String> {
-    // A linked `.sunrise` or `.sunrise/cache` would send the cache's writes outside the project.
-    for folder in [project.join(".sunrise"), project.join(CACHE)] {
-        crate::internals::check_output_dir(&folder)?;
-    }
-    let build = resolve(base, &release_keys(), text)?;
+    check_dirs(project, &[])?;
+    let build = resolve(base, release_keys, text)?;
     let dir = project.join(CACHE).join(&build);
-    // A linked build folder would be read as a warm hit and replaced outside the project.
-    crate::internals::check_output_dir(&dir)?;
+    internals::check_output_dir(&dir)?;
     let sdk =
         fetch_verified(base, keys, &build, &dir, false).map_err(|e| named(text, &build, e))?;
+    check_requested_game(text, &sdk.index.build.game).map_err(|e| named(text, &build, e))?;
     Ok((sdk, dir))
 }
 
-/// The folder holding `build`'s build data, from its signed SDK's `build-data.tar.xz`, unpacked
-/// once into `.sunrise/cache/<build>/build-data/`. A build with no SDK release is refused by name;
-/// nothing else is read. Each build's folder stays after a repin, so an update can still show the
-/// old pin's signatures once its release is gone.
 pub(crate) fn build_data(project: &Path, build: &str) -> Result<PathBuf, String> {
     build_data_from(&Base::from_env(), &keys(), project, build)
-}
-
-fn build_data_from(
-    base: &Base,
-    keys: &[PublicKey],
-    project: &Path,
-    build: &str,
-) -> Result<PathBuf, String> {
-    let dir = project.join(CACHE).join(build);
-    let into = dir.join(BUILD_DATA);
-    // A linked folder on the way, or a linked `build-data` that a warm hit would return as the
-    // catalog's folder, would send the cache's reads, removal and writes outside the project.
-    for folder in [
-        project.join(".sunrise"),
-        project.join(CACHE),
-        dir.clone(),
-        into.clone(),
-    ] {
-        crate::internals::check_output_dir(&folder)?;
-    }
-    // The stamp is written only after the folder's SDK verified, and the build data is renamed
-    // into place only after it unpacked whole from a verified archive.
-    if CacheStamp::new(build, keys).matches(&dir) && into.is_dir() {
-        return Ok(into);
-    }
-    let index = fetch_index(base, keys, build, &dir, false)?;
-    unpack_build_data(base, &index, &dir)?;
-    Ok(into)
 }
 
 fn unpack_build_data(base: &Base, index: &Index, dir: &Path) -> Result<(), String> {
@@ -868,6 +953,23 @@ fn unpack_build_data(base: &Base, index: &Index, dir: &Path) -> Result<(), Strin
     )
 }
 
+fn build_data_from(
+    base: &Base,
+    keys: &[PublicKey],
+    project: &Path,
+    build: &str,
+) -> Result<PathBuf, String> {
+    let dir = project.join(CACHE).join(build);
+    let into = dir.join(BUILD_DATA);
+    check_dirs(project, &[&dir, &into])?;
+    if CacheStamp::new(build, keys).matches(&dir) && into.is_dir() {
+        return Ok(into);
+    }
+    let index = fetch_verified(base, keys, build, &dir, false)?.index;
+    unpack_build_data(base, &index, &dir)?;
+    Ok(into)
+}
+
 /// Fetch release metadata into a private staging directory, not a reusable SDK cache.
 pub(crate) fn release_data(
     base: &Base,
@@ -877,20 +979,15 @@ pub(crate) fn release_data(
     with_build_data: bool,
 ) -> Result<Index, String> {
     let dir = staging.join(build);
-    let index = fetch_index(base, keys, build, &dir, false)?;
+    let index = fetch_verified(base, keys, build, &dir, false)?.index;
     if with_build_data {
         unpack_build_data(base, &index, &dir)?;
-        // This staging folder has no other writers, unlike the shared SDK cache.
         let lock = dir.join(format!("{BUILD_DATA}{}", sdk::LOCK_SUFFIX));
-        fs::remove_file(&lock).map_err(|e| format!("{}: {e}", lock.display()))?;
+        fs::remove_file(&lock).map_err(|e| io_err(&lock, e))?;
     }
-    // A transported artifact must never be mistaken for a verified local SDK cache.
-    for name in [
-        STAMP,
-        sunrise_release_sign::SUMS,
-        sunrise_release_sign::SIGNATURE,
-    ] {
-        fs::remove_file(dir.join(name)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Strip cache markers so a staged folder is never mistaken for a verified local SDK cache.
+    for name in [STAMP, sign::SUMS, sign::SIGNATURE] {
+        fs::remove_file(dir.join(name)).map_err(|e| io_err(&dir, e))?;
     }
     Ok(index)
 }

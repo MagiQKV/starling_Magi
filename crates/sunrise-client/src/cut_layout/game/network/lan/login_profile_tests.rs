@@ -41,18 +41,23 @@ fn answer(extra: usize) -> Vec<AccountProperty> {
     let mut sent = Vec::new();
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
-            let (reply, answer) = sync_channel(1);
-            game.answer_login_profile(LoginProfileRequest {
-                uuid: 7,
-                name: "Alex".into(),
-                properties: vec![AccountProperty {
-                    name: "textures".into(),
-                    value: "signed skin".into(),
-                    signature: Some("sig".into()),
-                }],
-                reply,
+            game.with_turn(|game, lp| {
+                let (reply, answer) = sync_channel(1);
+                game.answer_login_profile(
+                    lp,
+                    LoginProfileRequest {
+                        uuid: 7,
+                        name: "Alex".into(),
+                        properties: vec![AccountProperty {
+                            name: "textures".into(),
+                            value: "signed skin".into(),
+                            signature: Some("sig".into()),
+                        }],
+                        reply,
+                    },
+                );
+                sent = answer.try_recv().unwrap();
             });
-            sent = answer.try_recv().unwrap();
         });
     });
     sent

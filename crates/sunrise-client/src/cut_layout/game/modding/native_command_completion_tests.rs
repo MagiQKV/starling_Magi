@@ -61,66 +61,98 @@ fn game_with_guest<'a>(
     mpsc::Receiver<Out>,
 ) {
     let mut fixture = sunrise_gameplay::game::game_tests::tests::server_game(resources);
-    let game = fixture.game_mut();
-    game.world
-        .chunks
-        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.lan_host(
-        LanSettings {
-            port: 0,
-            guest_commands: true,
-            force_game_mode: false,
-        },
-        NetConfig {
-            announce: false,
-            ..NetConfig::loopback(0, "native-completion-test".into(), 2)
-        },
-        HubConfig {
-            default_game_mode: 0,
-            guest_commands: true,
-            force_game_mode: false,
-            hardcore: false,
-            view_distance: 2,
-            simulation_distance: 2,
-            dimension: "minecraft:overworld".into(),
-            allow_flight: false,
-            seed: 0,
-            max_players: 2,
-            integrated: false,
-            levels: Default::default(),
-            level_seeds: Default::default(),
-        },
-    )
-    .unwrap();
-    let (tx, rx) = mpsc::channel();
-    let mut guest = Guest::new(
-        Joined {
-            conn: 2,
-            uuid: 331,
-            name: name.into(),
-            properties: Vec::new(),
-            info: ClientInformation::new(2),
-            brand: "test".into(),
-            sender: PlayerSender::new(tx, Arc::default()),
-            latency: Arc::new(AtomicI32::new(0)),
-            address: "127.0.0.1:25565".parse().unwrap(),
-            expected: false,
-        },
-        2,
-        [4.5, 64.0, 4.5],
-        2,
-    );
-    guest.dimension = "minecraft:overworld".into();
-    guest.placed = true;
-    game.server.lan.as_mut().unwrap().hub.guests.push(guest);
+    let rx = fixture.game_mut().with_turn(|game, lp| {
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.lan_host(
+            lp,
+            LanSettings {
+                port: 0,
+                guest_commands: true,
+                force_game_mode: false,
+            },
+            NetConfig {
+                announce: false,
+                ..NetConfig::loopback(0, "native-completion-test".into(), 2)
+            },
+            HubConfig {
+                default_game_mode: 0,
+                guest_commands: true,
+                force_game_mode: false,
+                hardcore: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                allow_flight: false,
+                seed: 0,
+                max_players: 2,
+                integrated: false,
+                levels: Default::default(),
+                level_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let key = sunrise_sim::lan::PlayerSlab::allocate(
+            &mut game.server.players,
+            sunrise_sim::lan::ActorIdentity {
+                conn: 2,
+                uuid: 331,
+                entity_id: 2,
+                fake: false,
+                name: name.into(),
+            },
+        )
+        .unwrap();
+        let mut guest = Guest::new(
+            key,
+            Joined {
+                conn: 2,
+                uuid: 331,
+                name: name.into(),
+                properties: Vec::new(),
+                info: ClientInformation::new(2),
+                brand: "test".into(),
+                sender: PlayerSender::new(tx, Arc::default()),
+                latency: Arc::new(AtomicI32::new(0)),
+                address: "127.0.0.1:25565".parse().unwrap(),
+                expected: false,
+            },
+            2,
+            [4.5, 64.0, 4.5],
+            2,
+        );
+        guest.dimension = "minecraft:overworld".into();
+        guest.placed = true;
+        let server = &mut game.server;
+        server
+            .players
+            .get_mut(key)
+            .unwrap()
+            .body_parts()
+            .seed([4.5, 64.0, 4.5]);
+        server
+            .lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .push(guest, &mut server.players);
+        rx
+    });
     (fixture, rx)
 }
 
 /// The warps command in the server's dispatcher and in every player's tree: `/warp` for everyone,
 /// `/warp go <name>` for everyone, `/warp admin <name>` for owners.
-fn install_warps(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
+fn install_warps(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
     let arguments: CommandArguments = std::collections::HashMap::from([(
         "test:warp".to_owned(),
         Arc::new(WarpNames) as Arc<dyn mod_api::CommandArgumentType>,
@@ -138,7 +170,7 @@ fn install_warps(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
     game.ui.dispatcher.0 = Arc::new(dispatcher);
     let host = game.server.lan.as_mut().unwrap();
     host.hub.set_mod_commands(0, tree);
-    game.send_player_command_tree(2);
+    game.send_player_command_tree(lp, 2);
 }
 
 /// The last command tree the guest was sent.
@@ -227,38 +259,40 @@ fn custom_id_reads_a_mid_command_identifier_and_sends_its_vanilla_parser() {
             let mut resources = None;
             let (mut fixture, rx) = game_with_guest(&mut resources, "IdTester");
             let game = fixture.game_mut();
-            game.ui.dispatcher.0 = Arc::new(dispatcher);
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .set_mod_commands(0, tree);
-            game.send_player_command_tree(2);
-            let packet = last_tree(&rx);
-            let root = packet
-                .nodes
-                .iter()
-                .find(|node| node.name == "modprobe")
-                .unwrap();
-            let modifier = &packet.nodes[root.children[0] as usize];
-            // 26.3 ArgumentTypeInfos: resource_location is parser 36 and has no properties.
-            assert_eq!(modifier.parser, Some((36, Vec::new())));
-            assert_eq!(
-                modifier.suggestions.as_deref(),
-                Some("minecraft:ask_server")
-            );
-            let vanilla_client = network::from_packet(&packet, &Dispatcher::new());
-            assert!(
-                vanilla_client
-                    .parse("modprobe tconstruct:haste 2", &registries)
-                    .executable()
-                    .is_ok()
-            );
-            assert_eq!(
-                suggestions(game, &rx, "/modprobe tconstruct:ha"),
-                ["tconstruct:haste"]
-            );
+            game.with_turn(|game, lp| {
+                game.ui.dispatcher.0 = Arc::new(dispatcher);
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .set_mod_commands(0, tree);
+                game.send_player_command_tree(lp, 2);
+                let packet = last_tree(&rx);
+                let root = packet
+                    .nodes
+                    .iter()
+                    .find(|node| node.name == "modprobe")
+                    .unwrap();
+                let modifier = &packet.nodes[root.children[0] as usize];
+                // 26.3 ArgumentTypeInfos: resource_location is parser 36 and has no properties.
+                assert_eq!(modifier.parser, Some((36, Vec::new())));
+                assert_eq!(
+                    modifier.suggestions.as_deref(),
+                    Some("minecraft:ask_server")
+                );
+                let vanilla_client = network::from_packet(&packet, &Dispatcher::new());
+                assert!(
+                    vanilla_client
+                        .parse("modprobe tconstruct:haste 2", &registries)
+                        .executable()
+                        .is_ok()
+                );
+                assert_eq!(
+                    suggestions(game, lp, &rx, "/modprobe tconstruct:ha"),
+                    ["tconstruct:haste"]
+                );
+            });
         },
     );
 }
@@ -279,13 +313,14 @@ fn children(packet: &play::Commands, name: &str) -> Vec<String> {
 /// The completions the server answered the guest's request for `command` with.
 fn suggestions(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     rx: &mpsc::Receiver<Out>,
     command: &str,
 ) -> Vec<String> {
     let mut w = Writer::new();
     w.varint(7);
     w.string(command);
-    game.guest_suggestions(2, &w.data);
+    game.guest_suggestions(lp, 2, &w.data);
     for out in rx.try_iter() {
         let bodies = match out {
             Out::Packet(body) => vec![body],
@@ -378,43 +413,45 @@ fn oversized_entries_drop_individually_and_large_regular_replies_sort_before_tru
         &arguments,
     );
     assert!(problems.is_empty(), "{problems:?}");
-    let mut dispatcher = (*game.ui.dispatcher.0).clone();
-    register_dispatcher(&mut dispatcher, &tree, MOD_COMMAND, &arguments);
-    game.ui.dispatcher.0 = Arc::new(dispatcher);
-    game.server
-        .lan
-        .as_mut()
-        .unwrap()
-        .hub
-        .set_mod_commands(0, tree);
-    game.send_player_command_tree(2);
-    let packet = last_tree(&rx);
-    assert_eq!(children(&packet, "mixed"), ["value"]);
-    assert_eq!(children(&packet, "probe"), ["value"]);
+    game.with_turn(|game, lp| {
+        let mut dispatcher = (*game.ui.dispatcher.0).clone();
+        register_dispatcher(&mut dispatcher, &tree, MOD_COMMAND, &arguments);
+        game.ui.dispatcher.0 = Arc::new(dispatcher);
+        game.server
+            .lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .set_mod_commands(0, tree);
+        game.send_player_command_tree(lp, 2);
+        let packet = last_tree(&rx);
+        assert_eq!(children(&packet, "mixed"), ["value"]);
+        assert_eq!(children(&packet, "probe"), ["value"]);
 
-    assert_eq!(
-        suggestions(game, &rx, "mixed "),
-        ["ok_sibling".to_owned(), "z".repeat(32767)]
-    );
-    let dispatcher = &game.ui.dispatcher.0;
-    let registries = &game.ui.registries;
-    let (_, local) =
-        dispatcher.client_suggestions(&dispatcher.parse("mixed ", registries), 6, registries);
-    assert_eq!(local.len(), 5);
-    assert!(local.iter().any(|entry| entry.text == "a".repeat(32768)));
-    assert!(local.iter().any(|entry| entry.text == "bad_tip"));
-    assert!(local.iter().any(|entry| entry.text == "bad_nul"));
+        assert_eq!(
+            suggestions(game, lp, &rx, "mixed "),
+            ["ok_sibling".to_owned(), "z".repeat(32767)]
+        );
+        let dispatcher = &game.ui.dispatcher.0;
+        let registries = &game.ui.registries;
+        let (_, local) =
+            dispatcher.client_suggestions(&dispatcher.parse("mixed ", registries), 6, registries);
+        assert_eq!(local.len(), 5);
+        assert!(local.iter().any(|entry| entry.text == "a".repeat(32768)));
+        assert!(local.iter().any(|entry| entry.text == "bad_tip"));
+        assert!(local.iter().any(|entry| entry.text == "bad_nul"));
 
-    let prefix = "a".repeat(32001);
-    assert_eq!(
-        suggestions(game, &rx, &format!("mixed {prefix}a")),
-        [format!("{prefix}{}", "b".repeat(766)), "short".into()]
-    );
+        let prefix = "a".repeat(32001);
+        assert_eq!(
+            suggestions(game, lp, &rx, &format!("mixed {prefix}a")),
+            [format!("{prefix}{}", "b".repeat(766)), "short".into()]
+        );
 
-    let truncated = suggestions(game, &rx, "probe ");
-    assert_eq!(truncated.len(), 1000);
-    assert_eq!(truncated[0], "cand_0000");
-    assert_eq!(truncated[999], "cand_0999");
+        let truncated = suggestions(game, lp, &rx, "probe ");
+        assert_eq!(truncated.len(), 1000);
+        assert_eq!(truncated[0], "cand_0000");
+        assert_eq!(truncated[999], "cand_0999");
+    });
 }
 
 struct IdentifierCompletion;
@@ -455,56 +492,58 @@ fn an_identifier_listener_replies_on_the_wire_and_leaves_room_for_the_next_argum
             &arguments,
         );
         assert!(problems.is_empty(), "{problems:?}");
-        let mut dispatcher = (*game.ui.dispatcher.0).clone();
-        register_dispatcher(&mut dispatcher, &tree, MOD_COMMAND, &arguments);
-        game.ui.dispatcher.0 = Arc::new(dispatcher);
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .set_mod_commands(0, tree);
-        game.send_player_command_tree(2);
-        last_tree(&rx);
+        game.with_turn(|game, lp| {
+            let mut dispatcher = (*game.ui.dispatcher.0).clone();
+            register_dispatcher(&mut dispatcher, &tree, MOD_COMMAND, &arguments);
+            game.ui.dispatcher.0 = Arc::new(dispatcher);
+            game.server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_mod_commands(0, tree);
+            game.send_player_command_tree(lp, 2);
+            last_tree(&rx);
 
-        let typed = "probe ex";
-        let mut request = Writer::new();
-        request.varint(7);
-        request.string(typed);
-        game.guest_suggestions(2, &request.data);
-        let mut answer = None;
-        for out in rx.try_iter() {
-            let bodies = match out {
-                Out::Packet(body) => vec![body],
-                Out::Packets(bodies) => bodies,
-                Out::Disconnect(_) => panic!("unexpected disconnect"),
-            };
-            for body in bodies {
-                let mut reader = Reader::new(&body);
-                if reader.varint().unwrap() != ids::play::clientbound::COMMAND_SUGGESTIONS {
-                    continue;
+            let typed = "probe ex";
+            let mut request = Writer::new();
+            request.varint(7);
+            request.string(typed);
+            game.guest_suggestions(lp, 2, &request.data);
+            let mut answer = None;
+            for out in rx.try_iter() {
+                let bodies = match out {
+                    Out::Packet(body) => vec![body],
+                    Out::Packets(bodies) => bodies,
+                    Out::Disconnect(_) => panic!("unexpected disconnect"),
+                };
+                for body in bodies {
+                    let mut reader = Reader::new(&body);
+                    if reader.varint().unwrap() != ids::play::clientbound::COMMAND_SUGGESTIONS {
+                        continue;
+                    }
+                    assert_eq!(reader.varint().unwrap(), 7);
+                    let start = reader.varint().unwrap();
+                    let length = reader.varint().unwrap();
+                    assert_eq!(reader.varint().unwrap(), 1);
+                    let text = reader.string(32767).unwrap();
+                    assert!(!reader.bool().unwrap());
+                    assert!(answer.replace((start, length, text)).is_none());
                 }
-                assert_eq!(reader.varint().unwrap(), 7);
-                let start = reader.varint().unwrap();
-                let length = reader.varint().unwrap();
-                assert_eq!(reader.varint().unwrap(), 1);
-                let text = reader.string(32767).unwrap();
-                assert!(!reader.bool().unwrap());
-                assert!(answer.replace((start, length, text)).is_none());
             }
-        }
-        let (start, length, text) = answer.expect("no suggestion packet");
-        assert_eq!((start, length, text.as_str()), (6, 2, "example:stone"));
-        let mut applied = typed.to_owned();
-        applied.replace_range(start as usize..(start + length) as usize, &text);
-        assert_eq!(applied, "probe example:stone");
-        let completed = format!("{applied} 3");
-        let parsed = game.ui.dispatcher.0.parse(&completed, &game.ui.registries);
-        let (context, _) = parsed.executable().unwrap();
-        assert_eq!(
-            context.get("value"),
-            Some(&sunrise_command::Arg::Str("example:stone".into()))
-        );
+            let (start, length, text) = answer.expect("no suggestion packet");
+            assert_eq!((start, length, text.as_str()), (6, 2, "example:stone"));
+            let mut applied = typed.to_owned();
+            applied.replace_range(start as usize..(start + length) as usize, &text);
+            assert_eq!(applied, "probe example:stone");
+            let completed = format!("{applied} 3");
+            let parsed = game.ui.dispatcher.0.parse(&completed, &game.ui.registries);
+            let (context, _) = parsed.executable().unwrap();
+            assert_eq!(
+                context.get("value"),
+                Some(&sunrise_command::Arg::Str("example:stone".into()))
+            );
+        });
     });
 }
 
@@ -604,92 +643,94 @@ fn a_quotable_argument_reads_a_quoted_phrase_mid_command_and_goes_out_as_a_quota
                 sunrise_game_data::text::Text::tr("parsing.quote.expected.end", &[]).plain(),
                 "Unclosed quoted string"
             );
-            game.ui.dispatcher.0 = Arc::new(dispatcher);
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .set_mod_commands(0, tree);
-            game.send_player_command_tree(2);
-            let packet = last_tree(&rx);
-            let node = |parent: &str, child: &str| {
-                let parent = packet
-                    .nodes
-                    .iter()
-                    .find(|node| node.name == parent)
-                    .unwrap();
-                parent
-                    .children
-                    .iter()
-                    .map(|&i| &packet.nodes[i as usize])
-                    .find(|node| node.name == child)
+            game.with_turn(|game, lp| {
+                game.ui.dispatcher.0 = Arc::new(dispatcher);
+                game.server
+                    .lan
+                    .as_mut()
                     .unwrap()
-            };
-            // 26.3 ArgumentTypeInfos: brigadier:string is parser 5; StringArgumentSerializer
-            // writes QUOTABLE_PHRASE as 1.
-            let object = node("open", "object");
-            assert_eq!(object.parser, Some((5, vec![1])));
-            assert_eq!(object.suggestions.as_deref(), Some("minecraft:ask_server"));
-            let title = node("rename", "title");
-            assert_eq!(title.parser, Some((5, vec![1])));
-            assert_eq!(title.suggestions, None);
-            let vanilla_client = network::from_packet(&packet, &Dispatcher::new());
-            for line in [
-                r##"quests open "#chapter_one" 2"##,
-                r#"quests rename 'Getting "Started"' 2"#,
-            ] {
-                assert!(
-                    vanilla_client.parse(line, &registries).executable().is_ok(),
-                    "{line}"
-                );
-            }
-
-            // The completion over the wire: it replaces from the opening quote, and the line it
-            // makes parses on the server.
-            let typed = r#"quests open "Getting St"#;
-            let mut request = Writer::new();
-            request.varint(7);
-            request.string(typed);
-            game.guest_suggestions(2, &request.data);
-            let mut answer = None;
-            for out in rx.try_iter() {
-                let bodies = match out {
-                    Out::Packet(body) => vec![body],
-                    Out::Packets(bodies) => bodies,
-                    Out::Disconnect(_) => panic!("unexpected disconnect"),
+                    .hub
+                    .set_mod_commands(0, tree);
+                game.send_player_command_tree(lp, 2);
+                let packet = last_tree(&rx);
+                let node = |parent: &str, child: &str| {
+                    let parent = packet
+                        .nodes
+                        .iter()
+                        .find(|node| node.name == parent)
+                        .unwrap();
+                    parent
+                        .children
+                        .iter()
+                        .map(|&i| &packet.nodes[i as usize])
+                        .find(|node| node.name == child)
+                        .unwrap()
                 };
-                for body in bodies {
-                    let mut reader = Reader::new(&body);
-                    if reader.varint().unwrap() != ids::play::clientbound::COMMAND_SUGGESTIONS {
-                        continue;
-                    }
-                    assert_eq!(reader.varint().unwrap(), 7);
-                    let start = reader.varint().unwrap();
-                    let length = reader.varint().unwrap();
-                    assert_eq!(reader.varint().unwrap(), 1);
-                    let text = reader.string(32767).unwrap();
-                    assert!(!reader.bool().unwrap());
-                    assert!(answer.replace((start, length, text)).is_none());
+                // 26.3 ArgumentTypeInfos: brigadier:string is parser 5; StringArgumentSerializer
+                // writes QUOTABLE_PHRASE as 1.
+                let object = node("open", "object");
+                assert_eq!(object.parser, Some((5, vec![1])));
+                assert_eq!(object.suggestions.as_deref(), Some("minecraft:ask_server"));
+                let title = node("rename", "title");
+                assert_eq!(title.parser, Some((5, vec![1])));
+                assert_eq!(title.suggestions, None);
+                let vanilla_client = network::from_packet(&packet, &Dispatcher::new());
+                for line in [
+                    r##"quests open "#chapter_one" 2"##,
+                    r#"quests rename 'Getting "Started"' 2"#,
+                ] {
+                    assert!(
+                        vanilla_client.parse(line, &registries).executable().is_ok(),
+                        "{line}"
+                    );
                 }
-            }
-            let (start, length, text) = answer.expect("no suggestion packet");
-            assert_eq!(
-                (start, length, text.as_str()),
-                (12, 11, r#""Getting Started""#)
-            );
-            let mut applied = typed.to_owned();
-            applied.replace_range(start as usize..(start + length) as usize, &text);
-            assert_eq!(applied, r#"quests open "Getting Started""#);
-            let completed = format!("{applied} 1");
-            let parsed = game.ui.dispatcher.0.parse(&completed, &game.ui.registries);
-            assert_eq!(
-                parsed.executable().unwrap().0.get("object"),
-                Some(&Arg::Custom {
-                    kind: "test:quest_object".into(),
-                    value: "object Getting Started".into(),
-                })
-            );
+
+                // The completion over the wire: it replaces from the opening quote, and the line it
+                // makes parses on the server.
+                let typed = r#"quests open "Getting St"#;
+                let mut request = Writer::new();
+                request.varint(7);
+                request.string(typed);
+                game.guest_suggestions(lp, 2, &request.data);
+                let mut answer = None;
+                for out in rx.try_iter() {
+                    let bodies = match out {
+                        Out::Packet(body) => vec![body],
+                        Out::Packets(bodies) => bodies,
+                        Out::Disconnect(_) => panic!("unexpected disconnect"),
+                    };
+                    for body in bodies {
+                        let mut reader = Reader::new(&body);
+                        if reader.varint().unwrap() != ids::play::clientbound::COMMAND_SUGGESTIONS {
+                            continue;
+                        }
+                        assert_eq!(reader.varint().unwrap(), 7);
+                        let start = reader.varint().unwrap();
+                        let length = reader.varint().unwrap();
+                        assert_eq!(reader.varint().unwrap(), 1);
+                        let text = reader.string(32767).unwrap();
+                        assert!(!reader.bool().unwrap());
+                        assert!(answer.replace((start, length, text)).is_none());
+                    }
+                }
+                let (start, length, text) = answer.expect("no suggestion packet");
+                assert_eq!(
+                    (start, length, text.as_str()),
+                    (12, 11, r#""Getting Started""#)
+                );
+                let mut applied = typed.to_owned();
+                applied.replace_range(start as usize..(start + length) as usize, &text);
+                assert_eq!(applied, r#"quests open "Getting Started""#);
+                let completed = format!("{applied} 1");
+                let parsed = game.ui.dispatcher.0.parse(&completed, &game.ui.registries);
+                assert_eq!(
+                    parsed.executable().unwrap().0.get("object"),
+                    Some(&Arg::Custom {
+                        kind: "test:quest_object".into(),
+                        value: "object Getting Started".into(),
+                    })
+                );
+            });
         },
     );
 }
@@ -703,51 +744,51 @@ fn a_plain_players_tree_and_completions_leave_out_the_paths_they_may_not_run() {
     let mut resources = None;
     let (mut fixture, rx) = game_with_guest(&mut resources, "Alex");
     let game = fixture.game_mut();
-    install_warps(game);
-    assert_eq!(children(&last_tree(&rx), "warp"), ["go"]);
-    assert_eq!(suggestions(game, &rx, "warp "), ["go"]);
-    assert_eq!(suggestions(game, &rx, "warp go "), ["spawn"]);
-    let at_player = Registries {
-        permission: 0,
-        ..Registries::default()
-    };
-    assert!(
-        game.ui
-            .dispatcher
-            .0
-            .parse("warp admin secret", &at_player)
-            .executable()
-            .is_err(),
-        "running the admin path is refused, as it always was"
-    );
+    game.with_turn(|game, lp| {
+        install_warps(game, lp);
+        assert_eq!(children(&last_tree(&rx), "warp"), ["go"]);
+        assert_eq!(suggestions(game, lp, &rx, "warp "), ["go"]);
+        assert_eq!(suggestions(game, lp, &rx, "warp go "), ["spawn"]);
+        let at_player = Registries {
+            permission: 0,
+            ..Registries::default()
+        };
+        assert!(
+            game.ui
+                .dispatcher
+                .0
+                .parse("warp admin secret", &at_player)
+                .executable()
+                .is_err(),
+            "running the admin path is refused, as it always was"
+        );
 
-    // `/op`: the operator list changes and the hub sends the trees again.
-    let uuid = game.server.lan.as_ref().unwrap().hub.guests[0].uuid;
-    {
-        let host = game.server.lan.as_mut().unwrap();
-        host.hub.ops.insert(uuid, 4);
-        game.resend_commands_filtered();
-    }
-    assert_eq!(
-        game.server.lan.as_ref().unwrap().hub.guests[0].permission,
-        4
-    );
-    assert_eq!(children(&last_tree(&rx), "warp"), ["admin", "go"]);
-    assert_eq!(suggestions(game, &rx, "warp "), ["admin", "go"]);
-    assert_eq!(suggestions(game, &rx, "warp go "), ["secret", "spawn"]);
-    let at_owner = Registries {
-        permission: 4,
-        ..Registries::default()
-    };
-    assert!(
-        game.ui
-            .dispatcher
-            .0
-            .parse("warp admin secret", &at_owner)
-            .executable()
-            .is_ok(),
-        "with the level, the path parses and runs"
-    );
+        // `/op`: the operator list changes and the hub sends the trees again.
+        let uuid = game.server.lan.as_ref().unwrap().hub.guests[0].uuid;
+        {
+            let host = game.server.lan.as_mut().unwrap();
+            host.hub.ops.insert(uuid, 4);
+            game.resend_commands_filtered(lp);
+        }
+        let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+        assert_eq!(game.server.players.get(key).unwrap().server.permission, 4);
+        assert_eq!(children(&last_tree(&rx), "warp"), ["admin", "go"]);
+        assert_eq!(suggestions(game, lp, &rx, "warp "), ["admin", "go"]);
+        assert_eq!(suggestions(game, lp, &rx, "warp go "), ["secret", "spawn"]);
+        let at_owner = Registries {
+            permission: 4,
+            ..Registries::default()
+        };
+        assert!(
+            game.ui
+                .dispatcher
+                .0
+                .parse("warp admin secret", &at_owner)
+                .executable()
+                .is_ok(),
+            "with the level, the path parses and runs"
+        );
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

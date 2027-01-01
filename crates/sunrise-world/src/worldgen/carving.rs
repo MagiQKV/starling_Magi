@@ -25,8 +25,9 @@ pub struct CarvingBlocks {
 impl CarvingBlocks {
     pub fn from_registry(
         registry: &BlockRegistry,
-        uncarvable: &BTreeSet<String>,
+        uncarvable: &BTreeSet<String>, // LOOKUP
     ) -> Result<Self, TerrainError> {
+        // ORDER-FREE: sorted keys, error only
         for name in uncarvable.iter().map(String::as_str).chain([
             "minecraft:grass_block",
             "minecraft:mycelium",
@@ -92,7 +93,7 @@ pub fn apply_carving_mask_shared<
     inputs: TopMaterialInputs<'_, R, S>,
     aquifer: &mut (impl TerrainAquifer + ?Sized),
     blocks: &CarvingBlocks,
-    mut filter: impl FnMut([i32; 3]) -> bool,
+    filter: impl FnMut([i32; 3]) -> bool,
 ) -> Result<(), SurfaceError>
 where
     R::Positional: Clone,
@@ -120,6 +121,36 @@ where
     )?;
     let mut worker =
         MaterialConditions::<R, _>::with_possible_biomes(generation, root, sources, None);
+    worker.adopt_shared_buffers(shared);
+    let result = carve_columns(
+        chunk,
+        mask,
+        rule,
+        shared,
+        &mut worker,
+        density_context,
+        aquifer,
+        blocks,
+        filter,
+    );
+    // On failure too: `shared` keeps the lent rule and the density storage.
+    worker.finish_shared(shared);
+    result
+}
+fn carve_columns<R: RandomSource, S: MaterialSurfaceQueries, B: TerrainBlockStates>(
+    chunk: &mut TerrainChunk<'_, B>,
+    mask: &CarvingMask,
+    rule: &MaterialRule,
+    shared: &mut Option<CompiledSurfaceRule<R>>,
+    worker: &mut MaterialConditions<R, MaterialDensitySources<S>>,
+    density_context: &mut SamplerContext,
+    aquifer: &mut (impl TerrainAquifer + ?Sized),
+    blocks: &CarvingBlocks,
+    mut filter: impl FnMut([i32; 3]) -> bool,
+) -> Result<(), SurfaceError>
+where
+    R::Positional: Clone,
+{
     let rule = worker.add_shared_rule(rule, shared)?;
     let cx = chunk.position().x.wrapping_shl(4);
     let cz = chunk.position().z.wrapping_shl(4);
@@ -150,13 +181,8 @@ where
             if found_surface && blocks.flags(chunk.block(x, below, z))? & 4 != 0 {
                 let submerged = chunk.block_properties(state).has_fluid();
                 worker.retarget_surface_densities([x, below, z])?;
-                let replacement = top_material_cell(
-                    &mut worker,
-                    chunk,
-                    rule,
-                    BlockPos::new(x, below, z),
-                    submerged,
-                )?;
+                let replacement =
+                    top_material_cell(worker, chunk, rule, BlockPos::new(x, below, z), submerged)?;
                 if let Some(replacement) = replacement {
                     chunk.set_block_worldgen(x, below, z, replacement)?;
                     if chunk.block_properties(replacement).has_fluid() {

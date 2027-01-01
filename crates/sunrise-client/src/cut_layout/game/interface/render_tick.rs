@@ -21,7 +21,8 @@ pub(crate) mod tests {
             "cut_layout::game::client_side::render_tick::tests::equipment_camera_overlays_emit_in_vanilla_slot_order",
             || {
                 with_client_game(|game| {
-                    game.player = Some(sunrise_sim::motion::PlayerMotion::new(
+                    game.with_here(|game, lp| {
+                    lp.common.pl.player.set_live(sunrise_sim::motion::PlayerMotion::new(
                         game.motion,
                         Vec3::new(0.5, 64.0, 0.5),
                     ));
@@ -60,21 +61,23 @@ pub(crate) mod tests {
                     let head = stack("head", expected[5]);
                     let body = stack("body", expected[6]);
                     let saddle = stack("saddle", expected[7]);
-                    game.selected = 4;
-                    game.inventory[4] = mainhand;
-                    game.offhand = offhand;
-                    game.armor = [head, chest, legs, feet];
-                    game.equipment.set(sunrise_items::equipment::BODY, body);
-                    game.equipment.set(sunrise_items::equipment::SADDLE, saddle);
-                    let quads = |game: &sunrise_client_gameplay::game::ClientGame<'_>| {
+                    lp.common.pl.selected = 4;
+                    lp.common.pl.inventory[4] = mainhand;
+                    lp.common.pl.offhand = offhand;
+                    lp.common.pl.armor = [head, chest, legs, feet];
+                    lp.common.pl.equipment.set(sunrise_items::equipment::BODY, body);
+                    lp.common.pl
+                        .equipment
+                        .set(sunrise_items::equipment::SADDLE, saddle);
+                    let quads = |game: &sunrise_client_gameplay::game::ClientGame<'_>, lp: &mut sunrise_client_gameplay::game::ClientTurn| {
                         game.screen_quads(
-                            0.0,
+                            lp, 0.0,
                             [427, 240],
                             1.0,
                             glam::Mat4::IDENTITY.to_cols_array(),
                         )
                     };
-                    let drawn = quads(game);
+                    let drawn = quads(game, lp);
                     assert_eq!(
                         drawn
                             .iter()
@@ -89,24 +92,24 @@ pub(crate) mod tests {
 
                     game.client.camera_type = CameraType::ThirdPersonBack;
                     assert!(
-                        quads(game).is_empty(),
+                        quads(game, lp).is_empty(),
                         "third-person suppresses equipment overlays"
                     );
                     game.client.camera_type = CameraType::FirstPerson;
-                    game.inventory[4] = Some(ItemStack::new("minecraft:spyglass", 1));
+                    lp.common.pl.inventory[4] = Some(ItemStack::new("minecraft:spyglass", 1));
                     assert_eq!(
-                        quads(game).len(),
+                        quads(game, lp).len(),
                         7,
                         "remaining seven slots still draw before scoping"
                     );
-                    assert!(game.start_using_item(), "spyglass use starts");
+                    assert!(game.start_using_item(lp), "spyglass use starts");
                     assert!(
-                        quads(game).is_empty(),
+                        quads(game, lp).is_empty(),
                         "scoping suppresses equipment overlays"
                     );
 
                     // SetPlayerInventory slots 41 and 42 sync body armor and saddle.
-                    game.init_remote_for_replay().unwrap();
+                    game.init_remote_for_replay(lp).unwrap();
                     let item_id = |name: &str| {
                         game.client
                             .remote
@@ -120,7 +123,7 @@ pub(crate) mod tests {
                     let body_id = item_id("minecraft:wolf_armor");
                     let saddle_id = item_id("minecraft:saddle");
                     game.handle_packet(
-                        sunrise_protocol::packets::play::Clientbound::SetPlayerInventory(
+                        lp, sunrise_protocol::packets::play::Clientbound::SetPlayerInventory(
                             sunrise_protocol::packets::play::SetPlayerInventory {
                                 slot: 41,
                                 item: Some(sunrise_protocol::item::Stack::new(body_id, 1)),
@@ -129,7 +132,7 @@ pub(crate) mod tests {
                     )
                     .unwrap();
                     game.handle_packet(
-                        sunrise_protocol::packets::play::Clientbound::SetPlayerInventory(
+                        lp, sunrise_protocol::packets::play::Clientbound::SetPlayerInventory(
                             sunrise_protocol::packets::play::SetPlayerInventory {
                                 slot: 42,
                                 item: Some(sunrise_protocol::item::Stack::new(saddle_id, 1)),
@@ -138,17 +141,20 @@ pub(crate) mod tests {
                     )
                     .unwrap();
                     assert_eq!(
-                        game.equipment
+                        lp.common.pl
+                            .equipment
                             .get(sunrise_items::equipment::BODY)
                             .map(|s| s.item.as_ref()),
                         Some("minecraft:wolf_armor")
                     );
                     assert_eq!(
-                        game.equipment
+                        lp.common.pl
+                            .equipment
                             .get(sunrise_items::equipment::SADDLE)
                             .map(|s| s.item.as_ref()),
                         Some("minecraft:saddle")
                     );
+                });
                 });
             },
         );

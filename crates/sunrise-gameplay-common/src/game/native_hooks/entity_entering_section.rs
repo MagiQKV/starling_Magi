@@ -7,6 +7,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// returns. A listener should defer moving or removing the entity until the write completes.
     fn native_entity_entering_section(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         entity: EntityRef,
         old_section: [i32; 3],
         new_section: [i32; 3],
@@ -14,6 +15,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_entity_entering_section(
             self,
+            lp,
             entity,
             old_section,
             new_section,

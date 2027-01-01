@@ -155,6 +155,7 @@ impl ClientGame<'_> {
     /// fires. `key` is vanilla's name for it; the rest is what `native_input_key` takes.
     pub fn key_input(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: Option<&'static str>,
         layout_key: Option<&str>,
         raw_code: u32,
@@ -171,12 +172,17 @@ impl ClientGame<'_> {
         }
         if !self.client.synthetic_input.get() {
             let key = key.unwrap_or("key.keyboard.unknown");
-            self.native_input_key(key, layout_key, raw_code, action, modifiers);
+            self.native_input_key(lp, key, layout_key, raw_code, action, modifiers);
         }
     }
     /// The control socket's `key KEY down|up|tap|repeat`, through `key_input` as a window key
     /// goes: a tap is a press, then a release. A script types on a QWERTY layout.
-    pub(in crate::game::client_side) fn socket_key_input(&mut self, key: KeyCode, action: &str) {
+    pub(in crate::game::client_side) fn socket_key_input(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: KeyCode,
+        action: &str,
+    ) {
         let name = sunrise_client::keybinds::key_name(key);
         let layout_key = match key {
             KeyCode::Backquote
@@ -203,7 +209,7 @@ impl ClientGame<'_> {
         };
         for action in actions {
             let modifiers = glfw_modifiers(self.client.modifiers);
-            self.key_input(name, layout_key, raw_code, *action, modifiers);
+            self.key_input(lp, name, layout_key, raw_code, *action, modifiers);
         }
     }
     /// The same as a key's for a mouse button (`MouseHandler.onButton`).
@@ -230,13 +236,17 @@ impl ClientGame<'_> {
             .mod_keys
             .input(input, action, mouse, screen_open, held);
     }
-    /// A screen or overlay is open: the mappings hear no presses and are released.
+    /// A screen or overlay is open, ServerReconfigScreen's included: mappings hear no presses and are released.
     pub fn mod_mappings_screen_open(&self) -> bool {
         !gameplay_has_keyboard(
             self.client.screen,
             self.client.title.0.is_some(),
             self.screen_over_playing(),
-        )
+        ) || self
+            .client
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.reconfiguring.is_some())
     }
     /// `KeyMapping.isDown`: held, while its conflict context and modifiers are active.
     pub(in crate::game) fn mod_key_mapping_is_down(

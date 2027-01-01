@@ -3,8 +3,8 @@
 use crate::game::native_hooks::NativeRecipeLayout;
 use crate::game::native_panel::{Owner, Panel};
 use crate::game::native_panel_recipes::RecipePage;
-use mod_api::{FluidStack, RecipeLayout, RecipeResult, RecipeView, Stack};
-use sunrise_gameplay_common::game::native_hooks::panel_recipes::page_views;
+use mod_api::{FluidStack, RecipeLayout, RecipeResult, RecipeView, RecipeWell, Stack, Text};
+use sunrise_gameplay_common::game::native_hooks::{NativeWellIcon, panel_recipes::page_views};
 
 fn keys() {
     mod_platform::__private::part_tests::install_parts_fixture(&[]).unwrap();
@@ -67,6 +67,18 @@ fn a_native_mods_recipe_page_shows_in_the_panel_and_none_restores_its_items() {
             vec![fluid("minecraft:water", 1000); 10],
             vec![fluid("minecraft:lava", 250)],
         )
+        .with_extra_wells(
+            vec![
+                RecipeWell::sprite("mekanism:gui/chemical/oxygen", 0xFF6CE2FF, 100)
+                    .with_unit("mB")
+                    .with_tooltip(vec![Text::literal("Oxygen")]);
+                10
+            ],
+            vec![
+                RecipeWell::item(stack("minecraft:stone")),
+                RecipeWell::fluid(fluid("minecraft:water", 500)),
+            ],
+        )
         .with_action(true);
     let smelting = RecipeView::new(RecipeLayout::Cooking)
         .with_slots(vec![vec![stack("minecraft:oak_log")]])
@@ -94,6 +106,25 @@ fn a_native_mods_recipe_page_shows_in_the_panel_and_none_restores_its_items() {
         [(1, None), (1, Some(100.0)), (1, None), (1, None)]
     );
     assert_eq!((r.fluid_inputs.len(), r.fluid_outputs.len()), (8, 1));
+    assert_eq!((r.extra_inputs.len(), r.extra_outputs.len()), (8, 2));
+    assert_eq!(
+        r.extra_inputs[0].icon,
+        NativeWellIcon::Sprite {
+            name: "mekanism:gui/chemical/oxygen".into(),
+            tint: 0xFF6CE2FF,
+        }
+    );
+    assert_eq!(r.extra_inputs[0].amount, 100);
+    assert_eq!(r.extra_inputs[0].unit, "mB");
+    assert_eq!(r.extra_inputs[0].tooltip, vec![Text::literal("Oxygen")]);
+    assert_eq!(
+        r.extra_outputs[0].icon,
+        NativeWellIcon::Item(stack("minecraft:stone"))
+    );
+    assert_eq!(
+        r.extra_outputs[1].icon,
+        NativeWellIcon::Fluid(fluid("minecraft:water", 500))
+    );
     assert_eq!(r.action, Some(true));
     let cooking = &page.recipes[1];
     assert_eq!(cooking.layout, NativeRecipeLayout::Cooking);

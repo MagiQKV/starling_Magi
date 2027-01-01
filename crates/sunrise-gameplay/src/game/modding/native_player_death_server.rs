@@ -8,11 +8,12 @@ impl ServerGame<'_> {
     /// respawn, as in vanilla. False in the cases a read gives None.
     pub(in crate::game) fn player_set_last_death_location(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: PlayerRef,
         location: Option<GlobalPos>,
     ) -> bool {
-        self.native_as_resident_player(player, |game| {
-            game.level.last_death = location.map(|l| {
+        self.native_as_resident_player(lp, player, |_game, lp| {
+            lp.pl.data.last_death = location.map(|l| {
                 let p = l.pos();
                 (l.dimension().to_string(), [p.x, p.y, p.z])
             });

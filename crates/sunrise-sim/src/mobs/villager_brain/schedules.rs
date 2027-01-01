@@ -53,6 +53,8 @@ pub fn init(m: &mut Mob, game_time: i64, day_time: i64, shuffle_seed: i64) {
 /// What behaviours read and emit during a brain tick.
 pub struct Bx<'a, 'w, 'l> {
     pub w: &'a MobWorld<'w>,
+    pub base: &'a mut EntityBase,
+    pub synced: &'a mut crate::mobs::MobSyncedWork,
     pub level: &'a mut DamageLevel<'l>,
     pub events: &'a mut Vec<MobEvent>,
     pub now: i64,
@@ -62,22 +64,31 @@ pub struct Bx<'a, 'w, 'l> {
 
 /// Ensure the villager's brain is initialized before a brain tick so any staged
 /// `register_behaviors` dispatch can run on the owning `Game` first.
-pub fn ensure_brain(m: &mut Mob, game_time: i64, day_time: i64) {
+pub fn ensure_brain(m: &mut Mob, base: &EntityBase, game_time: i64, day_time: i64) {
     if brain(m).is_none() {
-        let seed = i64::from(m.core.id);
+        let seed = i64::from(base.id.get());
         init(m, game_time, day_time, seed);
     }
 }
 
 /// `Brain.tick` (from `Villager.customServerAiStep`).
-pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut Vec<MobEvent>) {
-    ensure_brain(m, w.game_time, w.day_time);
+pub fn tick(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut crate::mobs::MobSyncedWork,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+) {
+    ensure_brain(m, base, w.game_time, w.day_time);
     // forgetOutdatedMemories
     mem(m).tick();
-    tick_sensors(m, w, level.random());
+    tick_sensors(m, base, synced.read(), w, level);
     let mut list = std::mem::take(&mut brain_mut(m).list);
     let mut cx = Bx {
         w,
+        base,
+        synced,
         level,
         events,
         now: w.game_time,
@@ -117,6 +128,8 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
 /// (the schedule it follows is the adult's), as `refreshBrain` builds it.
 pub fn age_boundary_reached(
     m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut crate::mobs::MobSyncedWork,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
@@ -127,6 +140,8 @@ pub fn age_boundary_reached(
     let mut list = std::mem::take(&mut brain_mut(m).list);
     let mut cx = Bx {
         w,
+        base,
+        synced,
         level,
         events,
         now: w.game_time,
@@ -176,7 +191,13 @@ fn sync(m: &mut Mob, now: i64) {
 
 // ---- Sensors ------------------------------------------------------------
 
-fn tick_sensors(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom) {
+fn tick_sensors(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+) {
     for i in 0..9 {
         let fire = {
             let b = brain_mut(m);
@@ -192,14 +213,18 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom) {
             continue;
         }
         match i {
-            0 => sense_living(m, w),
-            1 => sense_players(m, w),
+            0 => sense_living(m, base, w),
+            1 => sense_players(m, base, synced, w),
             2 => brain_mut(m).scan_items = true,
-            3 => sense_bed(m, w, lr),
-            4 => sense_hurt(m, w),
-            5 => sense_hostiles(m, w),
-            6 => sense_babies(m, w),
-            7 => sense_secondary(m, w),
+            3 => {
+                if let Ok(lr) = level.random() {
+                    sense_bed(m, base, synced, w, lr);
+                }
+            }
+            4 => sense_hurt(m, base, w),
+            5 => sense_hostiles(m, base, w),
+            6 => sense_babies(m, base, w),
+            7 => sense_secondary(m, base, w),
             _ => sense_golem(m, w),
         }
     }

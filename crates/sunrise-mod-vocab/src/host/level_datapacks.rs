@@ -123,6 +123,13 @@ pub trait LevelDatapacksBackendMut {
     /// (`LocationCheck.test`): its biome, structure, smoke, light, block and fluid tests fail
     /// where that position isn't loaded (`LocationPredicate.matches`). There is no
     /// BLOCK_STATE or BLOCK_ENTITY, so a `minecraft:match_block` fails.
+    /// `luck` is `LootParams.Builder.withLuck`, what `LootContext.getLuck` returns, as a fishing
+    /// catch carries the rod's Luck of the Sea plus the angler's luck attribute: a pool rolls
+    /// `rolls + floor(bonus_rolls * luck)` times and an entry weighs
+    /// `max(floor(weight + quality * luck), 0)`, one that weighs 0 being out of the pick. It may
+    /// be negative, and `0.0` is a roll with no luck. NaN reads as `0.0`, any other value is held
+    /// to -1024 through 1024 (the `minecraft:luck` attribute's range), and luck adds at most 4096
+    /// rolls to a pool.
     /// Mods' loot kinds see `origin` and this level; no `loot_drops` event, since nothing
     /// drops. None for a table that isn't there, a stale or parked handle, a client, and a
     /// stale `entity`.
@@ -133,5 +140,6 @@ pub trait LevelDatapacksBackendMut {
         origin: [f64; 3],
         tool: Option<&ItemStack>,
         entity: Option<EntityRef>,
+        luck: f32,
     ) -> Result<Option<Vec<ItemStack>>, StackWriteError>;
 }

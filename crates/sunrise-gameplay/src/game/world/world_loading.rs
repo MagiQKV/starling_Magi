@@ -31,7 +31,10 @@ pub struct WorldRequest {
 pub struct PreparedWorld {
     pub save_root: PathBuf,
     pub level: Level,
-    pub session_lock: sunrise_sim::save::SessionLock,
+    /// The world's lock, root and primary save: a failed start retires them before the lock goes.
+    pub(in crate::game) session: super::world_session::PreparedSession,
+    /// Why the server's session refused the world when it was committed: its previous world failed to retire.
+    pub(in crate::game) refused: Option<super::world_session::SessionError>,
     pub rand_sequences: sunrise_items::random_sequences::RandomSequences,
     /// The owner's offline UUID and the account's, when an older world moved its
     /// owner at open (`playerdata::migrate_owner`): entities migrate as they load.
@@ -47,6 +50,10 @@ pub struct PreparedTerrain {
     pub shapes: sunrise_level::chunk::LevelShapes,
     pub configured_levels: Vec<Dim>,
     pub world: World,
+    /// `level.dat` `Time`, which the opened game keeps in its `LevelData`.
+    pub game_time: i64,
+    /// The weather timers and flags, with a `/weather` option applied.
+    pub weather: sunrise_level::world::WeatherParams,
     pub streaming: ChunkStreamer,
     pub save: Arc<SaveDir>,
     pub locator: Option<Arc<VanillaTerrain>>,
@@ -194,9 +201,12 @@ impl WorldRequest {
         )?;
         sunrise_sim::save::upgrade_older_world_with(&save_root, upgrade)?;
         sunrise_sim::save::migrate_legacy(&save_root)?;
-        let session_lock = sunrise_sim::save::SessionLock::acquire(&save_root)?;
+        let session = super::world_session::PreparedSession::open(
+            sunrise_sim::save::SessionLock::acquire(&save_root)?,
+        )?;
+        sunrise_sim::save::migrate_sunrise_generated_structures(&save_root)?;
         // RandomSequences: the world's data/minecraft/random_sequences.dat.
-        let rand_sequences = super::trading::read_random_sequences(&save_root);
+        let rand_sequences = super::trading::read_random_sequences_bound(session.root())?;
         let existing = Level::read_with_registry(&save_root, rule_registry.clone());
         let created = existing.is_none();
         let level = existing.unwrap_or_else(|| Level {
@@ -226,8 +236,8 @@ impl WorldRequest {
             let old = sunrise_protocol::crypto::offline_uuid(&player);
             (old != account).then(|| {
                 if !created
-                    && sunrise_sim::lan::playerdata::migrate_owner(
-                        &save_root,
+                    && sunrise_sim::lan::playerdata::migrate_owner_bound(
+                        session.root(),
                         &mut level,
                         old,
                         account,
@@ -324,7 +334,8 @@ impl WorldRequest {
         Ok(PreparedWorld {
             save_root,
             level,
-            session_lock,
+            session,
+            refused: None,
             rand_sequences,
             owner_migration,
             created,
@@ -344,8 +355,10 @@ impl PreparedWorld {
         options: &Options,
         settings: &SimSettings,
         biomes: &WorldBiomeRegistry,
+        adopt: impl FnOnce(Dim) -> Result<()>,
     ) -> Result<PreparedTerrain> {
         let save_root = &self.save_root;
+        let root = self.session.root().clone();
         let level = &mut self.level;
         let mut overrides = biomes.overrides.clone();
         if self.created {
@@ -355,28 +368,28 @@ impl PreparedWorld {
                 sunrise_level::random_source::create().next_long()
             })?;
         }
-        growth_features::install_live_features(res, pack, options, &overrides);
-        let (shapes, configured_levels) = level_shapes(
-            &mut overrides,
-            &options.resources,
+        let mut planned = overrides.clone();
+        let (shapes, configured) = level_shapes(
+            &mut planned,
             level,
             #[cfg(test)]
             self.stem_order,
         );
+        // PrepareSpawnTask: resolve against this world's stems without adding a stem.
+        let dim_id = start_dimension(&configured, level);
+        // Nothing is published before the open level can take the world.
+        adopt(Dim::named(dim_id))?;
+        growth_features::install_live_features(res, pack, options, &overrides);
+        overrides = planned;
+        publish_level_shapes(&overrides, &options.resources, &shapes);
+        let configured_levels = configured
+            .into_iter()
+            .map(|id| Dim::try_from_id(id).ok_or_else(|| format!("{id}: no such level")))
+            .collect::<std::result::Result<Vec<Dim>, String>>()?;
         // The bounded registry-loader leaf slice: fail world preparation before streaming,
         // rather than letting the flat-generator fallback swallow a selected pack's codec error.
         overrides.validate_fill_layers(pack.assets.registry)?;
-        // PrepareSpawnTask: resolve the player's dimension against this world's stems,
-        // without changing the saved position or adding a stem for the player.
-        let dim = configured_levels
-            .iter()
-            .find(|dim| dim.id() == level.dimension)
-            .or_else(|| {
-                let spawn = level.world_spawn_dimension.as_deref()?;
-                configured_levels.iter().find(|dim| dim.id() == spawn)
-            })
-            .copied()
-            .unwrap_or(Dim::Overworld);
+        let dim = Dim::try_from_id(dim_id).ok_or_else(|| format!("{dim_id}: no such level"))?;
         level.dimension = dim.id().to_owned();
         let shape = shapes.get(dim.id());
         let streaming_step = startup::step("world.make_streaming");
@@ -385,7 +398,7 @@ impl PreparedWorld {
             pack,
             options,
             settings,
-            save_root,
+            &root,
             dim,
             shape,
             level.seed,
@@ -397,6 +410,7 @@ impl PreparedWorld {
             self.save_reporter.clone(),
         )?;
         drop(streaming_step);
+        self.session.hold(save.clone());
         streaming.radius = settings.render_distance;
         let mut world =
             sunrise_gameplay_common::game::authoritative_world_for_mods(res, level.seed);
@@ -407,35 +421,35 @@ impl PreparedWorld {
             sunrise_core::LevelKey::parse(dim.id()).unwrap_or(sunrise_core::LevelKey::OVERWORLD),
         )
         .fast_lava;
-        world.game_time = level.time;
-        world.day_time = options.time.unwrap_or(level.day_time);
-        world.end_clock = level.end_clock.unwrap_or(level.time);
-        world.weather = level.weather;
+        let mut weather = level.weather;
         if let Some(w) = options.weather.as_deref() {
             // /weather: clear, rain or thunder for a long duration.
-            let (rain, thunder) = (w != "clear", w == "thunder");
-            world.weather = sunrise_level::world::Weather {
+            weather = sunrise_level::world::WeatherParams {
                 clear_time: if w == "clear" { 6000 } else { 0 },
                 rain_time: 6000,
                 thunder_time: 6000,
-                raining: rain,
-                thundering: thunder,
-                rain_level: if rain { (1.0, 1.0) } else { (0.0, 0.0) },
-                thunder_level: if thunder { (1.0, 1.0) } else { (0.0, 0.0) },
+                raining: w != "clear",
+                thundering: w == "thunder",
             };
         }
+        world.weather.settle_levels(&weather);
 
         // IntegratedServer.initServer writes the first level.dat after preparing the levels.
         // The worker must not write an initialized world or the unplaced owner's player file.
         if options.execution_role != execution_role::ExecutionRole::IntegratedServer
             && !save_root.join("level.dat").exists()
         {
-            level.write(save_root, res.items())?;
+            sunrise_sim::lan::playerdata::write_level_bound(&root, level, res.items())?;
         }
+        // The clock table is seeded from these two totals at open, before the world's clock file is read.
+        level.day_time = options.time.unwrap_or(level.day_time);
+        level.end_clock = Some(level.end_clock.unwrap_or(level.time));
         Ok(PreparedTerrain {
             shapes,
             configured_levels,
             world,
+            game_time: level.time,
+            weather,
             streaming,
             save,
             locator,
@@ -495,7 +509,7 @@ pub fn worldgen_overrides_of(
 /// [`worldgen_overrides_of`] over the view of the world a test's fixture folder holds.
 #[cfg(any(test, feature = "test-support"))]
 pub fn worldgen_overrides_in_world(
-    world_root: &std::path::Path,
+    world: &std::path::Path,
     resources: &std::path::Path,
     enabled_features: &[String],
     additional: &[Arc<sunrise_level::datapack::DataPack>],
@@ -509,7 +523,7 @@ pub fn worldgen_overrides_in_world(
 > {
     let empty = sunrise_assets::resource_source::ResourceSource::indexed(Default::default());
     let stack = super::functions::pack_stack(
-        world_root,
+        world,
         resources,
         &empty,
         &empty,
@@ -527,12 +541,20 @@ pub fn worldgen_overrides_in_world(
     worldgen_overrides_of(&stack.data_packs(Vec::new()), &conditions)
 }
 
+/// Start dimension: saved, then world spawn, then Overworld; reads no published table.
+fn start_dimension(configured: &[&'static str], level: &Level) -> &'static str {
+    let configured_as = |id: &str| configured.iter().copied().find(|level| *level == id);
+    configured_as(&level.dimension)
+        .or_else(|| configured_as(level.world_spawn_dimension.as_deref()?))
+        .unwrap_or(Dim::Overworld.id())
+}
+
+/// The levels this world configures and their shapes; nothing is published.
 fn level_shapes(
     overrides: &mut sunrise_world::worldgen::overrides::WorldgenOverrides,
-    resources: &std::path::Path,
     level: &Level,
     #[cfg(test)] stem_order: Option<&[&str]>,
-) -> (sunrise_level::chunk::LevelShapes, Vec<Dim>) {
+) -> (sunrise_level::chunk::LevelShapes, Vec<&'static str>) {
     if let Some(generator) = &level.generator {
         generator.merge_dimensions(overrides);
     } else {
@@ -554,13 +576,22 @@ fn level_shapes(
     };
     #[cfg(not(test))]
     let (shapes, stems) = shapes_of(overrides, stems);
+    (shapes, stems)
+}
+
+/// Publishes the dimension types, extra levels and sea levels of the configured levels.
+fn publish_level_shapes(
+    overrides: &sunrise_world::worldgen::overrides::WorldgenOverrides,
+    resources: &std::path::Path,
+    shapes: &sunrise_level::chunk::LevelShapes,
+) {
+    set_level_types(overrides, shapes);
     Dim::set_extra(shapes.extra.iter().map(|level| level.id));
     set_level_sea_levels(
         overrides,
         sunrise_world::worldgen::overrides::mod_dimensions(),
         resources,
     );
-    (shapes, stems.into_iter().map(Dim::from_id).collect())
 }
 
 /// `FlatLevelSource.getSeaLevel` for a flat stem: -63, unless the mod that
@@ -707,7 +738,6 @@ fn shapes_of<'a>(
         }
     }
     shapes.extra = sunrise_level::chunk::ExtraLevels::new(extra);
-    set_level_types(overrides, &shapes);
     (shapes, configured)
 }
 
@@ -871,10 +901,10 @@ fn mod_terrain(
 /// The file beside the world that keeps the structure references of the level `id`. An id with a
 /// `/` puts it in a folder of `data/`.
 pub(in crate::game::server_side) fn structure_references_file(
-    world_root: &std::path::Path,
+    world: &std::path::Path,
     id: &str,
 ) -> std::path::PathBuf {
-    world_root.join("data").join(format!(
+    world.join("data").join(format!(
         "sunrise_structure_references_{}.json",
         id.replace(':', "_")
     ))
@@ -884,11 +914,11 @@ pub(in crate::game::server_side) fn structure_references_file(
 /// saved chunk's.
 fn keep_structure_references(
     inner: &VanillaTerrain,
-    world_root: &std::path::Path,
+    world: &std::path::Path,
     dim: Dim,
     save: &Arc<SaveDir>,
 ) {
-    inner.set_reference_file(structure_references_file(world_root, dim.id()));
+    inner.set_reference_file(structure_references_file(world, dim.id()));
     let save = save.clone();
     inner.set_saved_references(Arc::new(move |name, x, z| {
         save.start_references(x, z, name)
@@ -900,7 +930,7 @@ pub fn make_streaming(
     pack: &PackResources,
     options: &Options,
     settings: &SimSettings,
-    world_root: &std::path::Path,
+    root: &sunrise_sim::save::root::RootHandle,
     dim: Dim,
     shape: sunrise_level::chunk::LevelShape,
     seed: i64,
@@ -917,20 +947,14 @@ pub fn make_streaming(
     Identifier,
 )> {
     use sunrise_sim::save::WorldGen;
+    let world = root.with_dir(std::path::Path::to_path_buf)?;
+    let world = world.as_path();
     let generator = level.generator.as_ref().map(|g| g.settings());
     let saved_stem = generator.and_then(|s| s.get("dimensions")?.get(dim.id()));
-    let mut save = SaveDir::new(
-        sunrise_sim::save::dimension_dir(world_root, dim.id()),
-        shape,
-        Some(res.shared_items()),
-    );
+    let key = sunrise_core::LevelKey::parse(dim.id()).map_err(|e| format!("{}: {e}", dim.id()))?;
+    let mut save = SaveDir::new_bound(&root.level_storage(key)?, shape, Some(res.shared_items()));
     save.mark_server_owned();
-    save.set_save_reporting(
-        world_root.to_path_buf(),
-        dim.id(),
-        save_reporter,
-        chunk_reports,
-    );
+    save.set_save_reporting(world.to_path_buf(), dim.id(), save_reporter, chunk_reports);
     let save = Arc::new(save);
     if dim == Dim::End {
         // Migrate before any chunk reader can cache the old block entities. A side file it
@@ -1056,7 +1080,7 @@ pub fn make_streaming(
             if automatic_structures {
                 inner.search_rings_behind();
             }
-            keep_structure_references(&inner, world_root, dim, &save);
+            keep_structure_references(&inner, world, dim, &save);
             ChunkStreamer::new(
                 Arc::new(Persistent {
                     inner,
@@ -1140,7 +1164,7 @@ pub fn make_streaming(
                 register_sea_level(inner.sea_level());
                 let inner = Arc::new(inner);
                 inner.load_structure_mobs_behind();
-                keep_structure_references(&inner, world_root, dim, &save);
+                keep_structure_references(&inner, world, dim, &save);
                 locator = Some(inner.clone());
                 ChunkStreamer::new(
                     Arc::new(Persistent {
@@ -1163,7 +1187,7 @@ pub fn make_streaming(
         let structures = automatic_structures;
         let preset = WorldGen::noise_preset(generator);
         let saved_stem = saved_stem.map(sunrise_game_data::scoreboard::tag_to_json);
-        let regions = sunrise_sim::save::biome_regions::layout(world_root, dim.id())
+        let regions = sunrise_sim::save::biome_regions::layout(world, dim.id())
             .map_err(|e| format!("Failed to read the world's biome regions: {e}"))?;
         let mut inner = VanillaTerrain::for_world_with_settings(terrain_resources, overrides, seed, preset, dim.id(), structures, saved_stem.as_ref(), regions).map_err(|e| {
                 if overrides.is_empty() {
@@ -1199,7 +1223,7 @@ pub fn make_streaming(
             }));
             inner.set_old_world(old);
         }
-        keep_structure_references(&inner, world_root, dim, &save);
+        keep_structure_references(&inner, world, dim, &save);
         locator = Some(inner.clone());
         ChunkStreamer::new(
             Arc::new(Persistent {
@@ -1225,6 +1249,13 @@ pub fn make_streaming(
 mod tests {
     use super::*;
     use sunrise_gameplay_common::game::server_side::world_loading::tests::PACK_BIOME;
+
+    fn bound_root(world: &std::path::Path) -> sunrise_sim::save::root::RootHandle {
+        let ownership = sunrise_sim::save::ownership_log::WorldOwnership::open(world)
+            .unwrap()
+            .shared();
+        sunrise_sim::save::root::RootHandle::bound(world.to_path_buf(), ownership)
+    }
 
     #[test]
     fn report_root_follows_the_server_role() {
@@ -1354,95 +1385,99 @@ mod tests {
         );
 
         with_game(|game| {
-            let shape = LevelShape::NETHER;
-            let base_conditions = sunrise_world::conditions::LoadConditions::vanilla();
-            let empty =
-                sunrise_assets::resource_source::ResourceSource::indexed(Default::default());
-            let stack = crate::game::functions::pack_stack(
-                root,
-                &game.options.resources,
-                &empty,
-                &empty,
-                false,
-                &game.level.enabled_features,
-                &game.pack.additional_data,
-            );
-            let data = stack.data_packs(Vec::new());
-            let enabled: Vec<_> = stack.enabled_packs().collect();
-            let conditions =
-                sunrise_gameplay_common::game::load_conditions::worldgen_load_conditions(
-                    &base_conditions,
+            game.with_turn(|game, lp| {
+                let shape = LevelShape::NETHER;
+                let base_conditions = sunrise_world::conditions::LoadConditions::vanilla();
+                let empty =
+                    sunrise_assets::resource_source::ResourceSource::indexed(Default::default());
+                let stack = crate::game::functions::pack_stack(
+                    root,
                     &game.options.resources,
-                    &enabled,
-                )
-                .unwrap();
-            let (overrides, _) = worldgen_overrides_of(&data, &conditions).unwrap();
-            let packed: Vec<(String, serde_json::Value)> = overrides
-                .entries("biomes")
-                .filter_map(|(id, json)| Some((id.to_owned(), serde_json::from_str(json).ok()?)))
-                .collect();
-            let biomes = if packed.is_empty() {
-                game.res.biomes().clone()
-            } else {
-                Arc::new(
-                    game.res
-                        .biomes()
-                        .with_packs(packed.iter().map(|(i, v)| (i.as_str(), v)))
-                        .unwrap(),
-                )
-            };
-            let built = make_streaming(
-                &game.res,
-                &game.pack,
-                &game.options,
-                &game.server.settings,
-                root,
-                Dim::Extra(mod_api::__private::dimension_key("test:flat")),
-                shape,
-                29,
-                &game.level,
-                biomes.clone(),
-                &overrides,
-                None,
-                game.server.save.0.chunk_reports().clone(),
-                game.server.save.0.save_failure_reporter().clone(),
-            );
-            if invalid {
-                let Err(error) = built else {
-                    panic!("a height outside the flat codec must reject this stem");
-                };
-                assert!(
-                    error
-                        .to_string()
-                        .starts_with("test:flat: cannot decode flat dimension:")
+                    &empty,
+                    &empty,
+                    false,
+                    &game.level.enabled_features,
+                    &game.pack.additional_data,
                 );
-                return;
-            }
-            let (mut streaming, _, locator, generator_type) = built.unwrap();
-            assert_eq!(generator_type.as_str(), "minecraft:flat");
-            assert_eq!(
-                locator.unwrap().noise_biomes(&[[0, 0, 0]]),
-                [Some("test:glade".into())]
-            );
-            let mut world = World::new(game.res.facts().air, 29);
-            world.shape = shape;
-            assert!(streaming.set_forced_loaded(&mut world, 0, 0, true));
-            let chunk = &world.chunks[&(0, 0)];
-            let gold = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:gold_block")
-                .unwrap();
-            let bedrock = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:bedrock")
-                .unwrap();
-            assert_eq!(chunk.get(0, 0, 0), bedrock.0);
-            assert_eq!(chunk.get(0, 4, 0), gold.0);
-            assert_eq!(biomes.saved_name(chunk.biome(0, 4, 0)), "test:glade");
+                let data = stack.data_packs(Vec::new());
+                let enabled: Vec<_> = stack.enabled_packs().collect();
+                let conditions =
+                    sunrise_gameplay_common::game::load_conditions::worldgen_load_conditions(
+                        &base_conditions,
+                        &game.options.resources,
+                        &enabled,
+                    )
+                    .unwrap();
+                let (overrides, _) = worldgen_overrides_of(&data, &conditions).unwrap();
+                let packed: Vec<(String, serde_json::Value)> = overrides
+                    .entries("biomes")
+                    .filter_map(|(id, json)| {
+                        Some((id.to_owned(), serde_json::from_str(json).ok()?))
+                    })
+                    .collect();
+                let biomes = if packed.is_empty() {
+                    game.res.biomes().clone()
+                } else {
+                    Arc::new(
+                        game.res
+                            .biomes()
+                            .with_packs(packed.iter().map(|(i, v)| (i.as_str(), v)))
+                            .unwrap(),
+                    )
+                };
+                let built = make_streaming(
+                    &game.res,
+                    &game.pack,
+                    &game.options,
+                    &game.server.settings,
+                    &bound_root(root),
+                    Dim::Extra(mod_api::__private::dimension_key("test:flat")),
+                    shape,
+                    29,
+                    &game.level,
+                    biomes.clone(),
+                    &overrides,
+                    None,
+                    lp.lv.save.0.chunk_reports().clone(),
+                    lp.lv.save.0.save_failure_reporter().clone(),
+                );
+                if invalid {
+                    let Err(error) = built else {
+                        panic!("a height outside the flat codec must reject this stem");
+                    };
+                    assert!(
+                        error
+                            .to_string()
+                            .starts_with("test:flat: cannot decode flat dimension:")
+                    );
+                    return;
+                }
+                let (mut streaming, _, locator, generator_type) = built.unwrap();
+                assert_eq!(generator_type.as_str(), "minecraft:flat");
+                assert_eq!(
+                    locator.unwrap().noise_biomes(&[[0, 0, 0]]),
+                    [Some("test:glade".into())]
+                );
+                let mut world = World::new(game.res.facts().air, 29);
+                world.shape = shape;
+                assert!(streaming.set_forced_loaded(&mut world, 0, 0, true));
+                let chunk = &world.chunks[&(0, 0)];
+                let gold = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:gold_block")
+                    .unwrap();
+                let bedrock = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:bedrock")
+                    .unwrap();
+                assert_eq!(chunk.get(0, 0, 0), bedrock.0);
+                assert_eq!(chunk.get(0, 4, 0), gold.0);
+                assert_eq!(biomes.saved_name(chunk.biome(0, 4, 0)), "test:glade");
+            })
         });
     }
 
@@ -1452,6 +1487,7 @@ mod tests {
     fn a_level_reports_the_generator_it_was_built_with() {
         use crate::game::native_entity_refs::tests::{run_fresh_cases, with_game};
         use std::fs;
+        use sunrise_gameplay_common::game::SideGame as _;
         use sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1 as _;
         use sunrise_level::chunk::LevelShape;
         use sunrise_sim::save::{WorldGen, WorldGenerator, WorldPreset};
@@ -1486,42 +1522,44 @@ mod tests {
                 Arc::new(Floor) as Arc<dyn ModChunkGenerator>,
             )]);
             with_game(|game| {
-                game.server.world_root = root.to_owned();
-                let open = |game: &mut crate::game::ServerGame<'_>, name: &str| {
-                    game.runtime_level_queue_open(
-                        "test:runtime_floor",
-                        RuntimeLevel::new(
-                            "minecraft:overworld",
-                            RuntimeGenerator::Mod(name.into()),
-                            29,
-                        ),
-                        &generators,
-                    )
-                };
-                for name in [
-                    "fixture_floor",
-                    ":fixture_floor",
-                    "minecraft:BAD",
-                    "test:unregistered",
-                ] {
-                    assert_eq!(
-                        open(game, name),
-                        Err(RuntimeLevelError::UnknownGenerator),
-                        "{name}"
-                    );
-                }
-                let level = open(game, id.as_str()).unwrap();
-                game.apply_runtime_levels();
-                assert_eq!(level.generator_type(game), Some(id));
-                level.load_chunk(game, [0, 0]).unwrap();
-                let world = game.native_level_world(level).unwrap();
-                let gold = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:gold_block")
-                    .unwrap();
-                assert_eq!(world.block(0, world.shape.min_y, 0), gold);
+                game.with_turn(|game, lp| {
+                    game.server.session.0.install_fixture_root(root);
+                    let open = |game: &mut crate::game::ServerGame<'_>, name: &str| {
+                        game.runtime_level_queue_open(
+                            "test:runtime_floor",
+                            RuntimeLevel::new(
+                                "minecraft:overworld",
+                                RuntimeGenerator::Mod(name.into()),
+                                29,
+                            ),
+                            &generators,
+                        )
+                    };
+                    for name in [
+                        "fixture_floor",
+                        ":fixture_floor",
+                        "minecraft:BAD",
+                        "test:unregistered",
+                    ] {
+                        assert_eq!(
+                            open(game, name),
+                            Err(RuntimeLevelError::UnknownGenerator),
+                            "{name}"
+                        );
+                    }
+                    let level = open(game, id.as_str()).unwrap();
+                    game.apply_runtime_levels(lp);
+                    assert_eq!(level.generator_type(&game.at_ref(lp)), Some(id));
+                    level.load_chunk(&mut game.at(lp), [0, 0]).unwrap();
+                    let world = game.native_level_world(lp, level).unwrap();
+                    let gold = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:gold_block")
+                        .unwrap();
+                    assert_eq!(world.block(0, world.shape.min_y, 0), gold);
+                })
             });
             return;
         }
@@ -1553,74 +1591,76 @@ mod tests {
         );
 
         with_game(|game| {
-            let base_conditions = sunrise_world::conditions::LoadConditions::vanilla();
-            let empty =
-                sunrise_assets::resource_source::ResourceSource::indexed(Default::default());
-            let stack = crate::game::functions::pack_stack(
-                root,
-                &game.options.resources,
-                &empty,
-                &empty,
-                false,
-                &game.level.enabled_features,
-                &game.pack.additional_data,
-            );
-            let data = stack.data_packs(Vec::new());
-            let enabled: Vec<_> = stack.enabled_packs().collect();
-            let conditions =
-                sunrise_gameplay_common::game::load_conditions::worldgen_load_conditions(
-                    &base_conditions,
+            game.with_turn(|game, lp| {
+                let base_conditions = sunrise_world::conditions::LoadConditions::vanilla();
+                let empty =
+                    sunrise_assets::resource_source::ResourceSource::indexed(Default::default());
+                let stack = crate::game::functions::pack_stack(
+                    root,
                     &game.options.resources,
-                    &enabled,
-                )
-                .unwrap();
-            let (overrides, _) = worldgen_overrides_of(&data, &conditions).unwrap();
-            let settings = tempfile::tempdir().unwrap();
-            let preset = if debug {
-                WorldPreset::Debug
-            } else {
-                WorldPreset::Normal
-            };
-            let options = WorldGen {
-                preset,
-                ..WorldGen::default()
-            };
-            sunrise_sim::save::write_world_gen_settings(settings.path(), 1, options).unwrap();
-            game.common.level.generator = WorldGenerator::read_new(settings.path());
-            assert!(game.level.generator.is_some());
-            let dim = if debug {
-                Dim::Overworld
-            } else {
-                Dim::Extra(mod_api::__private::dimension_key("test:odd"))
-            };
-            let built = make_streaming(
-                &game.res,
-                &game.pack,
-                &game.options,
-                &game.server.settings,
-                root,
-                dim,
-                LevelShape::OVERWORLD,
-                29,
-                &game.level,
-                game.res.biomes().clone(),
-                &overrides,
-                None,
-                game.server.save.0.chunk_reports().clone(),
-                game.server.save.0.save_failure_reporter().clone(),
-            );
-            if debug {
-                let (_, _, _, generator_type) = built.unwrap();
-                assert_eq!(generator_type.as_str(), "minecraft:debug");
-            } else {
-                let Err(error) = built else {
-                    panic!("no registered generator builds test:missing");
-                };
-                assert!(
-                    error.to_string().contains("is not a noise generator"),
-                    "{error}"
+                    &empty,
+                    &empty,
+                    false,
+                    &game.level.enabled_features,
+                    &game.pack.additional_data,
                 );
-            }
+                let data = stack.data_packs(Vec::new());
+                let enabled: Vec<_> = stack.enabled_packs().collect();
+                let conditions =
+                    sunrise_gameplay_common::game::load_conditions::worldgen_load_conditions(
+                        &base_conditions,
+                        &game.options.resources,
+                        &enabled,
+                    )
+                    .unwrap();
+                let (overrides, _) = worldgen_overrides_of(&data, &conditions).unwrap();
+                let settings = tempfile::tempdir().unwrap();
+                let preset = if debug {
+                    WorldPreset::Debug
+                } else {
+                    WorldPreset::Normal
+                };
+                let options = WorldGen {
+                    preset,
+                    ..WorldGen::default()
+                };
+                sunrise_sim::save::write_world_gen_settings(settings.path(), 1, options).unwrap();
+                game.common.level.generator = WorldGenerator::read_new(settings.path());
+                assert!(game.level.generator.is_some());
+                let dim = if debug {
+                    Dim::Overworld
+                } else {
+                    Dim::Extra(mod_api::__private::dimension_key("test:odd"))
+                };
+                let built = make_streaming(
+                    &game.res,
+                    &game.pack,
+                    &game.options,
+                    &game.server.settings,
+                    &bound_root(root),
+                    dim,
+                    LevelShape::OVERWORLD,
+                    29,
+                    &game.level,
+                    game.res.biomes().clone(),
+                    &overrides,
+                    None,
+                    lp.lv.save.0.chunk_reports().clone(),
+                    lp.lv.save.0.save_failure_reporter().clone(),
+                );
+                if debug {
+                    let (_, _, _, generator_type) = built.unwrap();
+                    assert_eq!(generator_type.as_str(), "minecraft:debug");
+                } else {
+                    let Err(error) = built else {
+                        panic!("no registered generator builds test:missing");
+                    };
+                    assert!(
+                        error.to_string().contains("is not a noise generator"),
+                        "{error}"
+                    );
+                }
+            })
         });
     }
 
@@ -1663,83 +1703,89 @@ mod tests {
             "biome_source":{"type":"minecraft:fixed","biome":"test:new_biome"}}}"#,
         );
         with_game(|game| {
-            // A copy of the game's plains with its own water colour.
-            let mut file = game
-                .res
-                .biomes()
-                .builtin_file("minecraft:plains")
-                .unwrap()
-                .clone();
-            file["effects"]["water_color"] = serde_json::json!("#123456");
-            write("data/test/worldgen/biome/new_biome.json", &file.to_string());
+            game.with_turn(|game, lp| {
+                // A copy of the game's plains with its own water colour.
+                let mut file = game
+                    .res
+                    .biomes()
+                    .builtin_file("minecraft:plains")
+                    .unwrap()
+                    .clone();
+                file["effects"]["water_color"] = serde_json::json!("#123456");
+                write("data/test/worldgen/biome/new_biome.json", &file.to_string());
 
-            let builtin = game.res.biomes();
-            assert!(!builtin.contains("test:new_biome"));
-            let empty =
-                sunrise_assets::resource_source::ResourceSource::indexed(Default::default());
-            let stack = crate::game::functions::pack_stack(
-                root,
-                &game.options.resources,
-                &empty,
-                &empty,
-                false,
-                &game.level.enabled_features,
-                &game.pack.additional_data,
-            );
-            let data = stack.data_packs(Vec::new());
-            let (overrides, _) =
-                worldgen_overrides_of(&data, &sunrise_world::conditions::LoadConditions::vanilla())
-                    .unwrap();
-            let packed: Vec<(String, serde_json::Value)> = overrides
-                .entries("biomes")
-                .filter_map(|(id, json)| Some((id.to_owned(), serde_json::from_str(json).ok()?)))
-                .collect();
-            let biomes = Arc::new(
-                builtin
-                    .with_packs(packed.iter().map(|(i, v)| (i.as_str(), v)))
-                    .unwrap(),
-            );
-            let id = biomes
-                .try_id("test:new_biome")
-                .expect("the packed table knows the biome");
-            assert!(usize::from(id) >= builtin.registry_order().len());
-            assert_eq!(biomes.name(id), "test:new_biome");
+                let builtin = game.res.biomes();
+                assert!(!builtin.contains("test:new_biome"));
+                let empty =
+                    sunrise_assets::resource_source::ResourceSource::indexed(Default::default());
+                let stack = crate::game::functions::pack_stack(
+                    root,
+                    &game.options.resources,
+                    &empty,
+                    &empty,
+                    false,
+                    &game.level.enabled_features,
+                    &game.pack.additional_data,
+                );
+                let data = stack.data_packs(Vec::new());
+                let (overrides, _) = worldgen_overrides_of(
+                    &data,
+                    &sunrise_world::conditions::LoadConditions::vanilla(),
+                )
+                .unwrap();
+                let packed: Vec<(String, serde_json::Value)> = overrides
+                    .entries("biomes")
+                    .filter_map(|(id, json)| {
+                        Some((id.to_owned(), serde_json::from_str(json).ok()?))
+                    })
+                    .collect();
+                let biomes = Arc::new(
+                    builtin
+                        .with_packs(packed.iter().map(|(i, v)| (i.as_str(), v)))
+                        .unwrap(),
+                );
+                let id = biomes
+                    .try_id("test:new_biome")
+                    .expect("the packed table knows the biome");
+                assert!(usize::from(id) >= builtin.registry_order().len());
+                assert_eq!(biomes.name(id), "test:new_biome");
 
-            let shape = LevelShape::OVERWORLD;
-            let (mut streaming, _, locator, _) = make_streaming(
-                &game.res,
-                &game.pack,
-                &game.options,
-                &game.server.settings,
-                root,
-                Dim::Overworld,
-                shape,
-                7,
-                &game.level,
-                biomes.clone(),
-                &overrides,
-                None,
-                game.server.save.0.chunk_reports().clone(),
-                game.server.save.0.save_failure_reporter().clone(),
-            )
-            .unwrap();
-            if let Some(locator) = locator {
-                assert_eq!(
-                    locator.noise_biomes(&[[0, 0, 0]]),
-                    [Some("test:new_biome".into())]
-                );
-            }
-            let mut world = World::new(game.res.facts().air, 7);
-            world.shape = shape;
-            assert!(streaming.set_forced_loaded(&mut world, 0, 0, true));
-            let chunk = &world.chunks[&(0, 0)];
-            for y in [shape.min_y, 0, 64, 200] {
-                assert_eq!(
-                    biomes.saved_name(chunk.biome(0, y, 0)),
-                    "test:new_biome",
-                    "y {y}"
-                );
-            }
+                let shape = LevelShape::OVERWORLD;
+                let (mut streaming, _, locator, _) = make_streaming(
+                    &game.res,
+                    &game.pack,
+                    &game.options,
+                    &game.server.settings,
+                    &bound_root(root),
+                    Dim::Overworld,
+                    shape,
+                    7,
+                    &game.level,
+                    biomes.clone(),
+                    &overrides,
+                    None,
+                    lp.lv.save.0.chunk_reports().clone(),
+                    lp.lv.save.0.save_failure_reporter().clone(),
+                )
+                .unwrap();
+                if let Some(locator) = locator {
+                    assert_eq!(
+                        locator.noise_biomes(&[[0, 0, 0]]),
+                        [Some("test:new_biome".into())]
+                    );
+                }
+                let mut world = World::new(game.res.facts().air, 7);
+                world.shape = shape;
+                assert!(streaming.set_forced_loaded(&mut world, 0, 0, true));
+                let chunk = &world.chunks[&(0, 0)];
+                for y in [shape.min_y, 0, 64, 200] {
+                    assert_eq!(
+                        biomes.saved_name(chunk.biome(0, y, 0)),
+                        "test:new_biome",
+                        "y {y}"
+                    );
+                }
+            })
         });
     }
 
@@ -1770,57 +1816,63 @@ mod tests {
         }
         let mut names = Vec::new();
         with_game(|game| {
-            let empty =
-                sunrise_assets::resource_source::ResourceSource::indexed(Default::default());
-            let stack = crate::game::functions::pack_stack(
-                root,
-                &game.options.resources,
-                &empty,
-                &empty,
-                false,
-                &game.level.enabled_features,
-                &game.pack.additional_data,
-            );
-            let data = stack.data_packs(Vec::new());
-            let (overrides, _) =
-                worldgen_overrides_of(&data, &sunrise_world::conditions::LoadConditions::vanilla())
-                    .unwrap();
-            let packed: Vec<(String, serde_json::Value)> = overrides
-                .entries("biomes")
-                .filter_map(|(id, json)| Some((id.to_owned(), serde_json::from_str(json).ok()?)))
-                .collect();
-            let biomes = Arc::new(
-                game.res
-                    .biomes()
-                    .with_packs(packed.iter().map(|(i, v)| (i.as_str(), v)))
-                    .unwrap(),
-            );
-            let shape = LevelShape::OVERWORLD;
-            let (mut streaming, _, _, _) = make_streaming(
-                &game.res,
-                &game.pack,
-                &game.options,
-                &game.server.settings,
-                root,
-                Dim::Overworld,
-                shape,
-                7,
-                &game.level,
-                biomes.clone(),
-                &overrides,
-                None,
-                game.server.save.0.chunk_reports().clone(),
-                game.server.save.0.save_failure_reporter().clone(),
-            )
-            .unwrap();
-            let mut world = World::new(game.res.facts().air, 7);
-            world.shape = shape;
-            assert!(streaming.set_forced_loaded(&mut world, 0, 0, true));
-            let chunk = &world.chunks[&(0, 0)];
-            names = [0, 5, 10, 15]
-                .into_iter()
-                .map(|x| biomes.saved_name(chunk.biome(x, 64, x)).into_owned())
-                .collect();
+            game.with_turn(|game, lp| {
+                let empty =
+                    sunrise_assets::resource_source::ResourceSource::indexed(Default::default());
+                let stack = crate::game::functions::pack_stack(
+                    root,
+                    &game.options.resources,
+                    &empty,
+                    &empty,
+                    false,
+                    &game.level.enabled_features,
+                    &game.pack.additional_data,
+                );
+                let data = stack.data_packs(Vec::new());
+                let (overrides, _) = worldgen_overrides_of(
+                    &data,
+                    &sunrise_world::conditions::LoadConditions::vanilla(),
+                )
+                .unwrap();
+                let packed: Vec<(String, serde_json::Value)> = overrides
+                    .entries("biomes")
+                    .filter_map(|(id, json)| {
+                        Some((id.to_owned(), serde_json::from_str(json).ok()?))
+                    })
+                    .collect();
+                let biomes = Arc::new(
+                    game.res
+                        .biomes()
+                        .with_packs(packed.iter().map(|(i, v)| (i.as_str(), v)))
+                        .unwrap(),
+                );
+                let shape = LevelShape::OVERWORLD;
+                let (mut streaming, _, _, _) = make_streaming(
+                    &game.res,
+                    &game.pack,
+                    &game.options,
+                    &game.server.settings,
+                    &bound_root(root),
+                    Dim::Overworld,
+                    shape,
+                    7,
+                    &game.level,
+                    biomes.clone(),
+                    &overrides,
+                    None,
+                    lp.lv.save.0.chunk_reports().clone(),
+                    lp.lv.save.0.save_failure_reporter().clone(),
+                )
+                .unwrap();
+                let mut world = World::new(game.res.facts().air, 7);
+                world.shape = shape;
+                assert!(streaming.set_forced_loaded(&mut world, 0, 0, true));
+                let chunk = &world.chunks[&(0, 0)];
+                names = [0, 5, 10, 15]
+                    .into_iter()
+                    .map(|x| biomes.saved_name(chunk.biome(x, 64, x)).into_owned())
+                    .collect();
+            })
         });
         names
     }
@@ -2049,29 +2101,31 @@ mod tests {
             .join(format!("creation-rules-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         with_game(|game| {
-            let request = WorldRequest {
-                owner: None,
-                chunk_reports: sunrise_sim::chunk_io::PROCESS_REPORTS.clone(),
-                stem_order: None,
-                save_root: dir.clone(),
-                folder: "test".into(),
-                name: Some("test".into()),
-                seed: Some(1),
-                creative: true,
-                create: Some(create.clone()),
-                rule_registry: registry.clone(),
-            };
-            assert!(Arc::ptr_eq(
-                request.create.as_ref().unwrap().rules.registry(),
-                &request.rule_registry
-            ));
-            game.load_world(request).unwrap();
-            assert_eq!(
-                game.ui.rules.get("example:enabled"),
-                Some(Value::Bool(false))
-            );
-            assert!(Arc::ptr_eq(&game.level.rule_registry, &registry));
-            game.save_game_with(true).unwrap();
+            game.with_turn(|game, lp| {
+                let request = WorldRequest {
+                    owner: None,
+                    chunk_reports: sunrise_sim::chunk_io::PROCESS_REPORTS.clone(),
+                    stem_order: None,
+                    save_root: dir.clone(),
+                    folder: "test".into(),
+                    name: Some("test".into()),
+                    seed: Some(1),
+                    creative: true,
+                    create: Some(create.clone()),
+                    rule_registry: registry.clone(),
+                };
+                assert!(Arc::ptr_eq(
+                    request.create.as_ref().unwrap().rules.registry(),
+                    &request.rule_registry
+                ));
+                game.load_world(lp, request).unwrap();
+                assert_eq!(
+                    game.ui.rules.get("example:enabled"),
+                    Some(Value::Bool(false))
+                );
+                assert!(Arc::ptr_eq(&game.level.rule_registry, &registry));
+                game.save_game_with(lp, true).unwrap();
+            })
         });
         assert_eq!(
             GameRules::load_with_registry(&dir, &[], registry).get("example:enabled"),
@@ -2407,47 +2461,49 @@ mod tests {
         .write(&root, &Default::default())
         .unwrap();
         with_game(|game| {
-            let before = Arc::new(game.res.biomes().with_packs([]).unwrap());
-            let mut chunk = sunrise_level::chunk::Chunk::empty(8, 8);
-            chunk.set_biome_cell(1, 20, 2, before.saved_id("gone_mod:highland"));
-            let save = SaveDir::new(
-                root.clone(),
-                sunrise_level::chunk::LevelShape::OVERWORLD,
-                Some(Default::default()),
-            );
-            save.save(&[Arc::new(chunk)], game.pack.assets.registry, &before)
+            game.with_turn(|game, lp| {
+                let before = Arc::new(game.res.biomes().with_packs([]).unwrap());
+                let mut chunk = sunrise_level::chunk::Chunk::empty(8, 8);
+                chunk.set_biome_cell(1, 20, 2, before.saved_id("gone_mod:highland"));
+                let save = SaveDir::new(
+                    root.clone(),
+                    sunrise_level::chunk::LevelShape::OVERWORLD,
+                    Some(Default::default()),
+                );
+                save.save(&[Arc::new(chunk)], game.pack.assets.registry, &before)
+                    .unwrap();
+                drop(save);
+                let mut request = WorldRequest::new(
+                    "test",
+                    Some("test"),
+                    Some(1),
+                    true,
+                    None,
+                    game.level.rule_registry.clone(),
+                )
                 .unwrap();
-            drop(save);
-            let mut request = WorldRequest::new(
-                "test",
-                Some("test"),
-                Some(1),
-                true,
-                None,
-                game.level.rule_registry.clone(),
-            )
-            .unwrap();
-            request.save_root = root.clone();
-            game.load_world(request).unwrap();
-            assert!(world_biomes!(game).contains("test:present"));
-            game.server
-                .streaming
-                .set_forced_loaded(&mut game.common.world, 8, 8, true);
-            let chunk = &game.world.chunks[&(8, 8)];
-            let id = chunk.biome(4, 16, 8);
-            assert_eq!(world_biomes!(game).saved_name(id), "gone_mod:highland");
-            game.world.modified.insert((8, 8));
-            game.save_level(true).unwrap();
-            let reloaded = game
-                .server
-                .save
-                .0
-                .load(8, 8, game.pack.assets.registry, world_biomes!(game))
-                .unwrap();
-            assert_eq!(
-                world_biomes!(game).saved_name(reloaded.biome(4, 16, 8)),
-                "gone_mod:highland"
-            );
+                request.save_root = root.clone();
+                game.load_world(lp, request).unwrap();
+                assert!(world_biomes!(game).contains("test:present"));
+                lp.lv
+                    .streaming
+                    .set_forced_loaded(&mut lp.common.lv.world, 8, 8, true);
+                let chunk = &lp.common.lv.world.chunks[&(8, 8)];
+                let id = chunk.biome(4, 16, 8);
+                assert_eq!(world_biomes!(game).saved_name(id), "gone_mod:highland");
+                lp.common.lv.world.modified.insert((8, 8));
+                game.save_level(lp, true).unwrap();
+                let reloaded = lp
+                    .lv
+                    .save
+                    .0
+                    .load(8, 8, game.pack.assets.registry, world_biomes!(game))
+                    .unwrap();
+                assert_eq!(
+                    world_biomes!(game).saved_name(reloaded.biome(4, 16, 8)),
+                    "gone_mod:highland"
+                );
+            })
         });
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2575,26 +2631,28 @@ mod tests {
             .into(),
             || {
                 with_game(|game| {
-                    game.load_world(request(&changed)).unwrap();
-                    let lines = warnings();
-                    assert_eq!(
-                        *heard.lock().unwrap(),
-                        vec![vec![
-                            mismatch("mismatch_test", "1.0.0", Some("2.0.0")),
-                            mismatch("gone", "0.5.0", None),
-                        ]]
-                    );
-                    assert!(
-                        lines.iter().any(|line| line.contains(
-                            "Sunrise: mod gone was 0.5.0 when the world was saved, now missing"
-                        )),
-                        "{lines:?}"
-                    );
-                    assert!(
-                        !lines.iter().any(|line| line.contains("mod mismatch_test")),
-                        "{lines:?}"
-                    );
-                    game.save_game_with(true).unwrap();
+                    game.with_turn(|game, lp| {
+                        game.load_world(lp, request(&changed)).unwrap();
+                        let lines = warnings();
+                        assert_eq!(
+                            *heard.lock().unwrap(),
+                            vec![vec![
+                                mismatch("mismatch_test", "1.0.0", Some("2.0.0")),
+                                mismatch("gone", "0.5.0", None),
+                            ]]
+                        );
+                        assert!(
+                            lines.iter().any(|line| line.contains(
+                                "Sunrise: mod gone was 0.5.0 when the world was saved, now missing"
+                            )),
+                            "{lines:?}"
+                        );
+                        assert!(
+                            !lines.iter().any(|line| line.contains("mod mismatch_test")),
+                            "{lines:?}"
+                        );
+                        game.save_game_with(lp, true).unwrap();
+                    })
                 });
                 assert_eq!(
                     Level::read(&changed).unwrap().saved_mods,
@@ -2602,14 +2660,18 @@ mod tests {
                 );
                 // An unchanged list still fires.
                 with_game(|game| {
-                    game.load_world(request(&changed)).unwrap();
-                    assert_eq!(heard.lock().unwrap().len(), 2);
+                    game.with_turn(|game, lp| {
+                        game.load_world(lp, request(&changed)).unwrap();
+                        assert_eq!(heard.lock().unwrap().len(), 2);
+                    })
                 });
                 // A world without the list fires nothing and gets the list on its save.
                 with_game(|game| {
-                    game.load_world(request(&plain)).unwrap();
-                    assert_eq!(heard.lock().unwrap().len(), 2);
-                    game.save_game_with(true).unwrap();
+                    game.with_turn(|game, lp| {
+                        game.load_world(lp, request(&plain)).unwrap();
+                        assert_eq!(heard.lock().unwrap().len(), 2);
+                        game.save_game_with(lp, true).unwrap();
+                    })
                 });
                 assert_eq!(
                     Level::read(&plain).unwrap().saved_mods,
@@ -2945,5 +3007,43 @@ mod tests {
     fn prepared_world_can_cross_threads() {
         fn send<T: Send>() {}
         send::<PreparedWorld>();
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn world_opens_with_malformed_optional_random_sequences_dat() {
+        use super::super::native_entity_refs::tests::with_game;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        Level {
+            name: "corrupt-random-sequences".into(),
+            seed: 7,
+            ..Level::default()
+        }
+        .write(&root, &Default::default())
+        .unwrap();
+        let rand_path = root.join("data/minecraft/random_sequences.dat");
+        std::fs::create_dir_all(rand_path.parent().unwrap()).unwrap();
+        std::fs::write(&rand_path, b"not valid nbt").unwrap();
+
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                let mut request = WorldRequest::new(
+                    "corrupt-random-sequences",
+                    Some("corrupt-random-sequences"),
+                    Some(7),
+                    true,
+                    None,
+                    game.level.rule_registry.clone(),
+                )
+                .unwrap();
+                request.save_root = root.clone();
+                game.load_world(lp, request).unwrap();
+                assert_eq!(game.level.name, "corrupt-random-sequences");
+                assert!(game.server.rand_sequences.ids().is_empty());
+                assert!(game.server.rand_sequences.take_dirty_nbt().is_some());
+            });
+        });
     }
 }

@@ -1,6 +1,7 @@
 //! Data-pack wolf variants and wolf sound variants: spawn selection, save round trip,
 //! entity-data network id -> client texture resolution, and bark sound playback.
 use super::*;
+use crate::mobs::TestMob;
 use crate::mobs::variants::VariantTables;
 use crate::{
     enchant::Enchantments,
@@ -8,12 +9,13 @@ use crate::{
     items::Items,
     lan::data::{PackRegistryDefinitions, RegistryRef, SyncData},
     mobs::{
-        Damage, DamageKind, Mob, MobEvent, MobType, Species, ai,
+        Damage, DamageKind, Mob, MobEvent, MobSyncedWork, MobType, Species, ai,
         finalize::{self, Ctx, FinalizeLevel, SpawnData},
         spawn_rules::Reason,
         spawning::LocalDifficulty,
         tame,
     },
+    store::{base::EntityBase, cold::ColdBase},
 };
 use serde_json::json;
 use std::{collections::HashMap, sync::Arc};
@@ -116,17 +118,17 @@ impl FinalizeLevel for TestLevel<'_> {
     fn no_collision(&self, _: Aabb) -> bool {
         true
     }
-    fn free_chicken(&self, _: Aabb) -> Option<u32> {
+    fn free_chicken(&self, _: Aabb) -> Option<mod_api::EntityId> {
         None
     }
-    fn ride_chicken(&mut self, _: u32, _: u32) {}
+    fn ride_chicken(&mut self, _: mod_api::EntityId, _: mod_api::EntityId) {}
     fn game_time(&self) -> i64 {
         0
     }
     fn halloween(&self) -> bool {
         false
     }
-    fn create(&mut self, _: &str, _: Reason) -> Option<Mob> {
+    fn create(&mut self, _: &str, _: Reason) -> Option<(EntityBase, ColdBase, Mob, MobSyncedWork)> {
         None
     }
     fn spawn_data(&self) -> SpawnData<'_> {
@@ -180,16 +182,28 @@ fn pack_wolf_variant_with_higher_priority_biome_condition_is_selected_on_spawn()
     let mint = variants.wolf.lookup("test:mint").unwrap();
     let mut level = test_level("minecraft:plains", &variants);
     let mut random = LegacyRandom::new(42);
-    let mut wolf = Mob::new(1, wolf_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+    let mut wolf = TestMob::new(1, wolf_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
     let mut cx = Ctx {
         level: &mut level,
         random: &mut random,
         difficulty: LocalDifficulty::new(2, 0, 0, 0.0),
         created: Vec::new(),
+        rides: Vec::new(),
         jockey_rider: None,
     };
-    let group = finalize::finalize(&mut cx, &mut wolf, Reason::Natural, None);
-    assert_eq!(wolf.extra.wolf_variant, Some(mint));
+    let group = finalize::finalize(
+        &mut cx,
+        &mut wolf.base,
+        &mut ColdBase::new(),
+        &mut wolf.mob,
+        &mut wolf.synced,
+        Reason::Natural,
+        None,
+    );
+    assert_eq!(
+        wolf.synced.read().species().and_then(|s| s.wolf_variant()),
+        Some(mint)
+    );
     assert_eq!(variants.wolf.id(mint), Some("test:mint"));
     assert!(matches!(group, Some(finalize::Group::Wolf(_, v)) if v == mint));
 }
@@ -228,13 +242,14 @@ fn wolf_variant_save_round_trip_keeps_pack_id_and_unknown_falls_back_to_default(
     let kind = wolf_type();
     let mut types = HashMap::new();
     types.insert("minecraft:wolf".to_owned(), kind.clone());
-    let mut wolf = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-    wolf.extra.wolf_variant = Some(mint);
+    let mut wolf = TestMob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+    wolf.synced.species_mut().map(|s| s.set_wolf_variant(mint));
 
     let mut writer = EntityTagWriter::from_saved(Tag::compound(Vec::<(&str, Tag)>::new()));
     entity_nbt::write_mob(
-        &wolf,
-        [1, 2, 3, 4],
+        &wolf.mob,
+        &wolf.base,
+        wolf.synced.read(),
         &mut writer,
         None,
         |_| None,
@@ -250,18 +265,30 @@ fn wolf_variant_save_round_trip_keeps_pack_id_and_unknown_falls_back_to_default(
         Some(&Tag::String(JavaString::from("test:mint")))
     );
 
-    let loaded =
+    let (_, _, loaded_synced) =
         entity_nbt::mob_from_nbt_with_variants(&saved, &types, 2, None, &variants).unwrap();
-    assert_eq!(loaded.extra.wolf_variant, Some(mint));
+    assert_eq!(
+        loaded_synced
+            .read()
+            .species()
+            .and_then(|s| s.wolf_variant()),
+        Some(mint)
+    );
 
     // Unknown id in save behaves as vanilla's `VariantUtils.readVariant`: keeps default (`pale`).
     let mut unknown = saved;
     if let Tag::Compound(map) = &mut unknown {
         map.insert("variant".into(), Tag::String(JavaString::from("test:gone")));
     }
-    let fallback =
+    let (_, _, fallback_synced) =
         entity_nbt::mob_from_nbt_with_variants(&unknown, &types, 3, None, &variants).unwrap();
-    assert_eq!(fallback.extra.wolf_variant, Some(pale));
+    assert_eq!(
+        fallback_synced
+            .read()
+            .species()
+            .and_then(|s| s.wolf_variant()),
+        Some(pale)
+    );
 }
 
 /// (3) Entity data carries the network id and a client given the synced entries
@@ -306,25 +333,50 @@ fn synced_wolf_variant_network_id_resolves_to_pack_asset_id_on_client() {
     let client_variants = VariantTables::from_synced(&dynamic, &VariantTables::default()).unwrap();
 
     // Entity data carries `mint.network_id()` directly.
-    let mut client_wolf = Mob::new(1, wolf_type(), Vec3::ZERO, 0.0);
-    client_wolf.extra.wolf_variant = Some(RegistryRef::new(mint.network_id()));
+    let mut client_wolf = TestMob::new(1, wolf_type(), Vec3::ZERO, 0.0);
+    client_wolf
+        .synced
+        .species_mut()
+        .map(|s| s.set_wolf_variant(RegistryRef::new(mint.network_id())));
     assert_eq!(
-        tame::texture(&client_wolf, Some(&client_variants)),
+        tame::texture(
+            &client_wolf,
+            client_wolf.synced.read(),
+            Some(&client_variants)
+        ),
         "test:entity/wolf/mint"
     );
     client_wolf.extra.tame = true;
     assert_eq!(
-        tame::texture(&client_wolf, Some(&client_variants)),
+        tame::texture(
+            &client_wolf,
+            client_wolf.synced.read(),
+            Some(&client_variants)
+        ),
         "test:entity/wolf/mint_tame"
     );
     client_wolf.extra.age = -24000;
     assert_eq!(
-        tame::texture(&client_wolf, Some(&client_variants)),
+        tame::texture(
+            &client_wolf,
+            client_wolf.synced.read(),
+            Some(&client_variants)
+        ),
         "test:entity/wolf/mint_tame_baby"
     );
     // Out-of-range id never falls back to a built-in wolf texture.
-    client_wolf.extra.wolf_variant = Some(RegistryRef::new(99));
-    assert_eq!(tame::texture(&client_wolf, Some(&client_variants)), "");
+    client_wolf
+        .synced
+        .species_mut()
+        .map(|s| s.set_wolf_variant(RegistryRef::new(99)));
+    assert_eq!(
+        tame::texture(
+            &client_wolf,
+            client_wolf.synced.read(),
+            Some(&client_variants)
+        ),
+        ""
+    );
 }
 
 /// A malformed synced wolf variant (no `baby_assets`) refuses the registry data.
@@ -371,23 +423,44 @@ fn pack_wolf_sound_variant_is_chosen_and_played_for_bark() {
 
     let mut level = test_level("minecraft:plains", &variants);
     let mut random = LegacyRandom::new(7);
-    let mut wolf = Mob::new(1, wolf_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+    let mut wolf = TestMob::new(1, wolf_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
     let mut cx = Ctx {
         level: &mut level,
         random: &mut random,
         difficulty: LocalDifficulty::new(2, 0, 0, 0.0),
         created: Vec::new(),
+        rides: Vec::new(),
         jockey_rider: None,
     };
-    finalize::finalize(&mut cx, &mut wolf, Reason::Natural, None);
-    assert_eq!(wolf.extra.wolf_sound_variant, Some(husky));
+    finalize::finalize(
+        &mut cx,
+        &mut wolf.base,
+        &mut ColdBase::new(),
+        &mut wolf.mob,
+        &mut wolf.synced,
+        Reason::Natural,
+        None,
+    );
+    assert_eq!(
+        wolf.synced
+            .read()
+            .species()
+            .and_then(|s| s.wolf_sound_variant()),
+        Some(husky)
+    );
 
     // Find a seed whose `nextInt(3) != 0` so `Wolf.getAmbientSound` picks bark (`ambient_sound`).
     let mut bark_played = false;
     for seed in 0..16i64 {
         wolf.random = LegacyRandom::new(seed);
         let mut events = Vec::new();
-        ai::play_wolf_ambient(&mut wolf, Some(&variants), &mut events);
+        ai::play_wolf_ambient(
+            &mut wolf.mob,
+            &wolf.base,
+            wolf.synced.read(),
+            Some(&variants),
+            &mut events,
+        );
         if events
             .iter()
             .any(|e| matches!(e, MobEvent::SoundId(id, ..) if id == "test:wolf.husky.bark"))
@@ -404,7 +477,9 @@ fn pack_wolf_sound_variant_is_chosen_and_played_for_bark() {
     // Wolf.getHurtSound and Wolf.getDeathSound read the world's sound variant table.
     let mut hurt_wolf = wolf.clone();
     let mut dmg = crate::health::TestLevel::new(0);
-    assert!(hurt_wolf.damage(
+    assert!(hurt_wolf.mob.damage(
+        &mut hurt_wolf.base,
+        &mut hurt_wolf.synced,
         &mut dmg.level().with_variants(&variants),
         1.0,
         Damage::of(DamageKind::Generic),
@@ -421,7 +496,9 @@ fn pack_wolf_sound_variant_is_chosen_and_played_for_bark() {
     let mut baby_death_wolf = wolf.clone();
     baby_death_wolf.extra.age = -24000;
     let mut dmg = crate::health::TestLevel::new(0);
-    assert!(baby_death_wolf.damage(
+    assert!(baby_death_wolf.mob.damage(
+        &mut baby_death_wolf.base,
+        &mut baby_death_wolf.synced,
         &mut dmg.level().with_variants(&variants),
         1000.0,
         Damage::of(DamageKind::Generic),
@@ -445,16 +522,25 @@ fn tame_wolf_under_twenty_health_whines() {
     )];
     let packed = stage_pack(&files);
     let variants = packed.variant_tables();
-    let mut wolf = Mob::new(1, wolf_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
-    wolf.extra.wolf_sound_variant = variants.wolf_sound.lookup("test:husky");
+    let husky = variants.wolf_sound.lookup("test:husky").unwrap();
+    let mut wolf = TestMob::new(1, wolf_type(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+    wolf.synced
+        .species_mut()
+        .map(|s| s.set_wolf_sound_variant(husky));
     wolf.extra.tame = true;
     wolf.attrs.max_health = 10.0;
-    wolf.health = 10.0;
+    wolf.synced.set_health(10.0);
     let mut whined = false;
     for seed in 0..16i64 {
         wolf.random = LegacyRandom::new(seed);
         let mut events = Vec::new();
-        ai::play_wolf_ambient(&mut wolf, Some(&variants), &mut events);
+        ai::play_wolf_ambient(
+            &mut wolf.mob,
+            &wolf.base,
+            wolf.synced.read(),
+            Some(&variants),
+            &mut events,
+        );
         for event in &events {
             if let MobEvent::SoundId(id, ..) = event {
                 assert_ne!(id, "test:wolf.husky.pant", "seed {seed}");

@@ -2,8 +2,13 @@
 //! merchant menu as the host's (`sunrise_client::menu`, `Kind::Merchant`),
 //! with vanilla's packets: OpenScreen (`minecraft:merchant`), MerchantOffers,
 //! the select trade packet, container clicks and the content sync after each.
+use super::lan_crafting::{
+    NO_RECORD, conn_player, conn_player_mut, mode_record_view, progress_record_view, record_view,
+};
 use super::stacked_on_other::Pickup;
+use super::trading::{mob_key, mob_ref};
 use sunrise_gameplay_common::game::{
+    commands_common::entity_uuid_of,
     lan_actions::guest_within_entity_range,
     lan_menu_data::GuestMerchant,
     stations_common::{Kind as StationKind, Station},
@@ -11,10 +16,24 @@ use sunrise_gameplay_common::game::{
 };
 use sunrise_items::items::ItemStack;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
+use sunrise_sim::lan::PlayerRecords as _;
 use sunrise_sim::{
     menu::{Env, Input, Kind, Menu, QuickCraftDrag},
     merchant::{self, TradeFeedback},
+    store::{key::EntityKey, occupant::ServerOccupant},
 };
+
+/// Whether another entity rides the mob under `key`.
+fn mob_ridden(lp: &crate::game::server_side::ServerTurn, key: Option<EntityKey>) -> bool {
+    key.is_some_and(|key| {
+        lp.common
+            .lv
+            .store
+            .riding()
+            .first_passenger(ServerOccupant::Entity(key))
+            .is_some()
+    })
+}
 
 /// A guest's UUID as gossip targets it.
 fn uuid_words(uuid: u128) -> [i32; 4] {
@@ -48,30 +67,35 @@ impl crate::game::ServerGame<'_> {
     /// Development oracle: observe the actual open guest merchant, never a synthetic menu.
     pub(in crate::game::server_side) fn harness_merchant(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         host: &super::lan::LanHost,
         conn: u32,
     ) -> Option<(i32, i32, serde_json::Value)> {
         use serde_json::json;
-        let gm = host.menus.get(&conn)?.merchant.as_ref()?;
+        let gm = conn_player(&self.server.players, &lp.pl, host, conn)?
+            .menus
+            .merchant
+            .as_ref()?;
         let guest = host
             .hub
             .guests
             .iter()
             .find(|g| g.conn == conn && g.placed)?;
         let id = gm.merchant.mob?;
-        self.common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == id && m.alive() && !m.removed)?;
+        sunrise_sim::mobs::mob_read(
+            &lp.common.lv.bodies.mobs,
+            &lp.common.lv.store,
+            mob_key(lp, id)?,
+        )
+        .filter(|r| r.synced.alive() && !r.base.is_removed())?;
         let stack = |s: &Option<ItemStack>| s.as_ref().map(|s| json!([s.item.as_ref(), s.count]));
         let session = &gm.merchant.session;
         Some((
             gm.window,
             gm.state,
-            json!({"window":gm.window,"merchant":self.persist.uuids.get(&id)?,
+            json!({"window":gm.window,"merchant":entity_uuid_of(&lp.common.lv.store, id)?,
             "player":uuid_words(guest.uuid),"slots":gm.slots.iter().map(stack).collect::<Vec<_>>(),
-            "carried":stack(&guest.carried),"xp":session.xp,
+            "carried":stack(record_view(&self.server.players, lp, guest.player).items.carried),"xp":session.xp,
             "sent_offers":gm.sent.iter().map(|o|json!({"uses":o.uses,
                 "special":o.special_price_diff,"demand":o.demand,"cost":o.cost_a_count(self.items())})).collect::<Vec<_>>(),
             "offers":session.offers.iter().map(|o|json!({"uses":o.uses,
@@ -81,7 +105,12 @@ impl crate::game::ServerGame<'_> {
 
     /// A trading screen the guest's interaction opened (it opened as a
     /// station while the guest acted): handed to the guest.
-    pub fn lan_open_merchant(&mut self, conn: u32, mut state: MerchantState) {
+    pub fn lan_open_merchant(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        mut state: MerchantState,
+    ) {
         let Some(uuid) = self
             .server
             .lan
@@ -96,22 +125,19 @@ impl crate::game::ServerGame<'_> {
         {
             // startTrading with the guest's reputation. The session already
             // captured their Hero effect while they acted as the player.
-            state.session.reputation = self.villager_reputation_of(id, uuid);
+            state.session.reputation = self.villager_reputation_of(lp, id, uuid);
             state.session.update_special_prices();
         }
-        let title = self.merchant_display_name(&state);
-        if self.guest_may_open(conn, "minecraft:merchant", None) != Some(true) {
-            self.merchant_closed(&mut state);
+        let title = self.merchant_display_name(lp, &state);
+        if self.guest_may_open(lp, conn, "minecraft:merchant", None) != Some(true) {
+            self.merchant_closed(lp, &mut state);
             return;
         }
-        self.guest_replace_menu(conn, false, |game| {
-            let Some(window) = game
-                .server
-                .lan
-                .as_mut()
-                .and_then(|host| host.hub.open_merchant_window(conn, title))
-            else {
-                game.merchant_closed(&mut state);
+        self.guest_replace_menu(lp, conn, false, |game, lp| {
+            let Some(window) = game.with_lan_records(lp, |host, players, _, _| {
+                host.hub.open_merchant_window(conn, title, players)
+            }) else {
+                game.merchant_closed(lp, &mut state);
                 return;
             };
             let mut gm = GuestMerchant {
@@ -126,21 +152,21 @@ impl crate::game::ServerGame<'_> {
                 sent_result: None,
             };
             game.lan_send_offers(conn, &mut gm);
-            game.lan_send_merchant_content(conn, &mut gm);
-            if let Some(host) = game.server.lan.as_mut() {
-                host.menus
-                    .entry(conn)
-                    .or_default()
-                    .merchant
-                    .restore(Some(gm));
+            game.lan_send_merchant_content(lp, conn, &mut gm);
+            if let Some(menus) = game.guest_menus_mut(lp, conn) {
+                menus.merchant.restore(Some(gm));
             }
-            game.player_menu_opening(conn);
+            game.player_menu_opening(lp, conn);
         })
     }
     /// `Entity.getDisplayName` of the merchant, the screen's title: its name
     /// (custom, else the profession's) with the show_entity hover event and
     /// its UUID as insertion.
-    fn merchant_display_name(&mut self, state: &MerchantState) -> sunrise_core::nbt::Tag {
+    fn merchant_display_name(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        state: &MerchantState,
+    ) -> sunrise_core::nbt::Tag {
         use sunrise_core::nbt::Tag;
         let s = &state.session;
         let (kind, key) = if s.villager {
@@ -159,7 +185,7 @@ impl crate::game::ServerGame<'_> {
             Some(n) => sunrise_game_data::scoreboard::json_to_tag(&n.component()),
             None => Tag::compound([("translate", Tag::String(key.as_str().into()))]),
         };
-        let uuid = state.mob.map_or([0; 4], |id| self.mob_uuid(id));
+        let uuid = state.mob.map_or([0; 4], |id| self.mob_uuid(lp, id));
         let w = uuid.map(|v| v as u32);
         let text = format!(
             "{:08x}-{:04x}-{:04x}-{:04x}-{:04x}{:08x}",
@@ -249,36 +275,40 @@ impl crate::game::ServerGame<'_> {
     }
     pub(in crate::game::server_side) fn lan_send_merchant_content(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         gm: &mut GuestMerchant,
     ) {
-        if let Some(host) = self.server.lan.as_mut() {
-            let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
-                return;
-            };
+        self.with_lan_records(lp, |host, players, _, _| {
+            let gi = host.hub.guests.iter().position(|g| g.conn == conn)?;
             let mut items: Vec<Option<ItemStack>> = gm.slots.to_vec();
-            let g = &host.hub.guests[gi];
-            items.extend((9..36).chain(0..9).map(|i| g.inventory[i].clone()));
+            let key = host.hub.guests[gi].player;
+            let inventory = players.view(key).expect(NO_RECORD).items.inventory;
+            items.extend((9..36).chain(0..9).map(|i| inventory[i].clone()));
             gm.state = (gm.state + 1) & 0x7FFF;
             gm.sent_result.clone_from(&gm.slots[2]);
-            host.hub.send_menu_snapshot(gi, gm.window, gm.state, &items);
-        }
+            host.hub
+                .send_menu_snapshot(gi, gm.window, gm.state, &items, players);
+            Some(())
+        });
     }
     /// Runs `op` on the guest's merchant menu (their inventory copied in and
     /// back), then syncs the client. False when the guest has no such window.
     pub(in crate::game::server_side) fn lan_merchant_op(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         window: Option<i32>,
         refresh_offers: bool,
         op: impl FnOnce(&mut Menu, &Env),
     ) -> bool {
-        self.lan_merchant_op_with(conn, window, refresh_offers, MerchantRun::Plain, op)
+        self.lan_merchant_op_with(lp, conn, window, refresh_offers, MerchantRun::Plain, op)
     }
 
     /// `lan_merchant_op`, run as a decision asks (see `MerchantRun`).
     pub(in crate::game::server_side) fn lan_merchant_op_with(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         window: Option<i32>,
         refresh_offers: bool,
@@ -293,10 +323,12 @@ impl crate::game::ServerGame<'_> {
         };
         // Clicks and closes need the player's own inventory, not the body swapped out
         // into their guest entry. Price refreshes below only touch the merchant slots.
-        if self.server.lan_guest_swaps.contains(&conn) {
+        if self.server.players.conn_in_action(conn) {
             return false;
         }
-        let Some(gm) = host.menus.get(&conn).and_then(|p| p.merchant.as_ref()) else {
+        let Some(gm) = conn_player(&self.server.players, &lp.pl, host, conn)
+            .and_then(|p| p.menus.merchant.as_ref())
+        else {
             return false;
         };
         if window.is_some_and(|window| window != gm.window) {
@@ -307,15 +339,17 @@ impl crate::game::ServerGame<'_> {
             MerchantRun::Decided(Some(stacked)) => Some(&stacked.refused),
             _ => None,
         };
-        let Some((mut menu, made)) = self.read_merchant_menu(conn, gm, run, op) else {
+        let Some((mut menu, made)) = self.read_merchant_menu(lp, conn, gm, run, op) else {
             return false;
         };
         if probe || refused.is_some_and(std::cell::Cell::get) {
             return true;
         }
-        self.journal_guest_merchant(conn);
-        let host = self.server.lan.as_mut().expect("open merchant");
-        let mut gm = host.menus.get_mut(&conn).unwrap().merchant.take().unwrap();
+        self.journal_guest_merchant(lp, conn);
+        let mut gm = self
+            .guest_menus_mut(lp, conn)
+            .and_then(|menus| menus.merchant.take())
+            .expect("open merchant");
         let session = menu.merchant.take().expect("attached");
         let dropped = std::mem::take(&mut menu.dropped);
         let crafted_counts = std::mem::take(&mut menu.crafted_counts);
@@ -325,28 +359,28 @@ impl crate::game::ServerGame<'_> {
             menu.slot(2).cloned(),
         ];
         gm.drag = menu.quick_craft_state();
-        if let Some(host) = self.server.lan.as_mut() {
-            host.hub.guests.update(gi, |g| {
-                for i in 0..36 {
-                    g.inventory[i] = menu.player_item(i).cloned();
-                }
-                g.offhand = menu.player_item(40).cloned();
-                g.carried = menu.carried.take();
-            });
-        }
-        self.register_exploration_maps(made);
+        self.with_lan_records(lp, |host, players, _, _| {
+            let player = players.parts(host.hub.guests[gi].player).expect(NO_RECORD);
+            for i in 0..36 {
+                player.items.inventory[i] = menu.player_item(i).cloned();
+            }
+            *player.items.offhand = menu.player_item(40).cloned();
+            *player.items.carried = menu.carried.take();
+            Some(())
+        });
+        self.register_exploration_maps(lp, made);
         if !crafted_counts.is_empty() {
-            self.as_guest(conn, |g| {
+            self.as_player(lp, conn, |g, lp| {
                 for (item, count) in crafted_counts {
-                    g.award_stat("crafted", &item, count);
+                    g.award_stat(lp, "crafted", &item, count);
                 }
             });
         }
         let opaque = gm
             .merchant
             .mob
-            .and_then(|id| self.common.entities.mobs.iter().find(|m| m.core.id == id))
-            .is_some_and(|m| {
+            .and_then(|id| mob_ref(lp, id))
+            .is_some_and(|(m, _)| {
                 opaque_villager(
                     &self.stations().professions,
                     m.species(),
@@ -360,51 +394,46 @@ impl crate::game::ServerGame<'_> {
         let (mut session, traded) = if opaque {
             (session, Vec::new())
         } else {
-            self.merchant_apply(session, gm.merchant.mob, TradeFeedback::Current)
+            self.merchant_apply(lp, session, gm.merchant.mob, TradeFeedback::Current)
         };
         if !traded.is_empty() {
             // The guest's own statistic and advancements.
             let mob = gm.merchant.mob;
-            self.as_guest(conn, |g| {
-                g.merchant_traded(mob, &mut session.offers, &traded)
+            self.as_player(lp, conn, |g, lp| {
+                g.merchant_traded(lp, mob, &mut session.offers, &traded)
             });
         }
         gm.merchant.session = session;
-        self.merchant_drops(conn, dropped);
+        self.merchant_drops(lp, conn, dropped);
         if refresh_offers || offers_refreshed {
             self.lan_send_offers(conn, &mut gm);
         }
-        self.lan_send_merchant_content(conn, &mut gm);
-        if let Some(host) = self.server.lan.as_mut() {
-            host.menus
-                .entry(conn)
-                .or_default()
-                .merchant
-                .restore(Some(gm));
+        self.lan_send_merchant_content(lp, conn, &mut gm);
+        if let Some(menus) = self.guest_menus_mut(lp, conn) {
+            menus.merchant.restore(Some(gm));
         }
         true
     }
     /// Execute only on a detached menu. The caller decides if and when to publish it.
     pub(in crate::game::server_side) fn read_merchant_menu(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         conn: u32,
         gm: &GuestMerchant,
         run: MerchantRun<'_>,
         op: impl FnOnce(&mut Menu, &Env),
     ) -> Option<(Menu, super::trading::MadeMaps)> {
         let mut session = gm.merchant.session.clone();
+        let ridden = mob_ridden(lp, gm.merchant.mob.and_then(|id| mob_key(lp, id)));
         Self::merchant_sync_in(
             &mut session,
-            self.common
-                .entities
-                .mobs
-                .iter()
-                .find(|m| Some(m.core.id) == gm.merchant.mob),
+            gm.merchant.mob.and_then(|id| mob_ref(lp, id)),
+            ridden,
         );
         let next_map = self.peek_map_id();
         let tag = |t: &str| self.structure_tag(t);
         let maps = super::trading::GameMaps {
-            terrain: self.common.end.locator(),
+            terrain: lp.common.lv.end.locator(),
             structure_tag: &tag,
             made: Default::default(),
             next_id: std::cell::Cell::new(next_map),
@@ -422,8 +451,10 @@ impl crate::game::ServerGame<'_> {
         let host = self.server.lan.as_ref()?;
         let g = host.hub.guest(conn)?;
         let (player_uuid, player_entity_id) = (g.uuid, g.entity_id);
+        let progress = progress_record_view(&self.server.players, lp, g.player);
+        let at = sunrise_gameplay_common::game::SideGame::at_ref(self, lp);
         let env = Env {
-            crafting_remainder: Some(self),
+            crafting_remainder: Some(&at),
             player: Some(player_uuid),
             player_entity_id: Some(player_entity_id),
             loop_context: &self.common.loop_context,
@@ -438,22 +469,23 @@ impl crate::game::ServerGame<'_> {
             maps: None,
             limited_crafting: host.hub.limited_crafting,
             can_equip: None,
-            known_recipes: Some(&g.recipe_book),
-            slot_rules: Some(self),
+            known_recipes: Some(&progress.data.recipe_book),
+            slot_rules: Some(&at),
             stacked: None,
         };
+        let player = record_view(&self.server.players, lp, g.player);
         let mut menu = Menu::new(Kind::Merchant);
         menu.set_registry_id(Some("minecraft:merchant"));
         for i in 0..36 {
-            menu.set_player_item(i, g.inventory[i].clone());
+            menu.set_player_item(i, player.items.inventory[i].clone());
         }
-        for (i, stack) in g.armor.iter().enumerate() {
+        for (i, stack) in player.items.armor.iter().enumerate() {
             menu.set_player_item(39 - i, stack.clone());
         }
-        menu.set_player_item(40, g.offhand.clone());
-        menu.selected = g.selected;
-        menu.creative = g.creative();
-        menu.carried = g.carried.clone();
+        menu.set_player_item(40, player.items.offhand.clone());
+        menu.selected = player.selected;
+        menu.creative = mode_record_view(&self.server.players, lp, g.player).creative();
+        menu.carried = player.items.carried.clone();
         for (i, s) in gm.slots.iter().enumerate() {
             menu.set_slot(&env, i, s.clone());
         }
@@ -471,26 +503,29 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// Close an open merchant whose profession became unresolved, returning inputs.
-    pub(in crate::game::server_side) fn close_opaque_merchant(&mut self, id: u32) {
-        if self
+    pub(in crate::game::server_side) fn close_opaque_merchant(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+    ) {
+        if lp
             .common
+            .pl
             .station
             .as_ref()
             .and_then(|s| s.merchant.as_ref())
             .is_some_and(|m| m.mob == Some(id))
         {
-            self.close_container_server();
+            self.close_container_server(lp);
         }
-        if let Some(conn) = self.lan_trade_conn(id) {
+        if let Some(conn) = self.lan_trade_conn(lp, id) {
             let window = self
-                .server
-                .lan
-                .as_ref()
-                .and_then(|h| h.menus.get(&conn))
+                .guest_menus(lp, conn)
                 .and_then(|p| p.merchant.as_ref())
                 .map(|m| m.window);
             if let Some(window) = window {
                 self.reply_menu_click(
+                    lp,
                     conn,
                     sunrise_gameplay_common::game::lan_menu_data::ClickReply::Close(window),
                 );
@@ -501,6 +536,7 @@ impl crate::game::ServerGame<'_> {
     /// A container click on the guest's trading window.
     pub(in crate::game::server_side) fn lan_merchant_click_plain(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         p: &play::ContainerClick,
     ) -> bool {
@@ -520,11 +556,12 @@ impl crate::game::ServerGame<'_> {
         if !sunrise_gameplay_common::game::stacked_listened()
             || !matches!(input, Input::Pickup | Input::QuickCraft)
         {
-            return self.lan_merchant_op(conn, Some(p.container), false, op);
+            return self.lan_merchant_op(lp, conn, Some(p.container), false, op);
         }
         // Freeze what the click finds as the guest's trade state makes it, without a write.
         let mut found = None;
         self.lan_merchant_op_with(
+            lp,
             conn,
             Some(p.container),
             false,
@@ -534,10 +571,10 @@ impl crate::game::ServerGame<'_> {
             },
         );
         let Some(frozen) = found.filter(sunrise_gameplay_common::game::stacked_listens_for) else {
-            return self.lan_merchant_op(conn, Some(p.container), false, op);
+            return self.lan_merchant_op(lp, conn, Some(p.container), false, op);
         };
-        let route = match self.server.lan.as_mut() {
-            Some(host) => host.menus.entry(conn).or_default().hub.id(),
+        let route = match self.guest_menus(lp, conn) {
+            Some(menus) => menus.hub.id(),
             None => return true,
         };
         let gi = self
@@ -553,23 +590,21 @@ impl crate::game::ServerGame<'_> {
         );
         let mut handled = true;
         let pickup = self.stacked_pickup(
+            lp,
             route,
             frozen,
-            move |game| {
-                let now = game
-                    .server
-                    .lan
-                    .as_ref()?
-                    .hub
-                    .guests
-                    .get(gi?)?
+            move |game, lp| {
+                let row = game.server.lan.as_ref()?.hub.guests.get(gi?)?;
+                let now = record_view(&game.server.players, lp, row.player)
+                    .items
                     .carried
                     .clone();
                 (now == carried).then(|| same.clone())
             },
-            |game, carried, clicked| {
+            |game, lp, carried, clicked| {
                 let mut took = false;
                 let _ = game.lan_merchant_op_with(
+                    lp,
                     conn,
                     Some(p.container),
                     false,
@@ -586,9 +621,10 @@ impl crate::game::ServerGame<'_> {
                 );
                 took
             },
-            |game, answer| {
-                game.journal_guest_click(conn);
+            |game, lp, answer| {
+                game.journal_guest_click(lp, conn);
                 handled = game.lan_merchant_op_with(
+                    lp,
                     conn,
                     Some(p.container),
                     false,
@@ -598,13 +634,18 @@ impl crate::game::ServerGame<'_> {
             },
         );
         if pickup == Pickup::Refused {
-            self.resend_merchant_take(conn, p.container);
+            self.resend_merchant_take(lp, conn, p.container);
             return true;
         }
         handled
     }
     /// ServerboundSelectTradePacket: the selection hint, then tryMoveItems.
-    pub fn lan_select_trade(&mut self, conn: u32, index: i32) {
+    pub fn lan_select_trade(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        index: i32,
+    ) {
         let Ok(index) = usize::try_from(index) else {
             return;
         };
@@ -617,22 +658,20 @@ impl crate::game::ServerGame<'_> {
         else {
             return;
         };
-        if self.lan_merchant_op(conn, None, false, |menu, env| {
+        if self.lan_merchant_op(lp, conn, None, false, |menu, env| {
             menu.merchant_select(env, index)
         }) {
             let villager = self
-                .server
-                .lan
-                .as_ref()
-                .and_then(|host| host.menus.get(&conn))
+                .guest_menus(lp, conn)
                 .and_then(|p| p.merchant.as_ref())
                 .and_then(|m| m.merchant.mob);
-            self.native_trade_select(uuid, &name, villager, index);
+            self.native_trade_select(lp, uuid, &name, villager, index);
         }
     }
     /// The guest closed the trading window (or it is closed for them): MerchantMenu.removed restores the villager's state.
     pub(in crate::game) fn lan_merchant_removed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         conn: u32,
         window: Option<i32>,
         removal: super::lan_crafting::MenuRemoval,
@@ -640,36 +679,29 @@ impl crate::game::ServerGame<'_> {
         let Some(gi) = self.guest_index(conn) else {
             return false;
         };
-        self.journal_guest_merchant(conn);
-        let Some(mut gm) = self
-            .server
-            .lan
-            .as_mut()
-            .and_then(|host| host.menus.get_mut(&conn))
-            .and_then(|menu| {
-                menu.merchant
-                    .take_if(|gm| window.is_none_or(|window| gm.window == window))
-            })
-        else {
+        self.journal_guest_merchant(lp, conn);
+        let Some(mut gm) = self.guest_menus_mut(lp, conn).and_then(|menu| {
+            menu.merchant
+                .take_if(|gm| window.is_none_or(|window| gm.window == window))
+        }) else {
             return false;
         };
         // `MerchantMenu.removed` takes only the cursor and payment slots.
         // Save their destination through the same loan used to return them.
-        self.journal_guest_inventory(conn);
+        self.journal_guest_inventory(lp, conn);
         self.journal_trade_sequences();
         if let Some(id) = gm.merchant.mob {
-            self.journal_merchant_mob(id);
+            self.journal_merchant_mob(lp, id);
         }
-        let carried = self.close_guest_menu_cursor(gi, gm.window);
+        let carried = self.close_guest_menu_cursor(lp, gi, gm.window);
         let [a, b, _] = gm.slots;
-        let mob = gm
-            .merchant
-            .mob
-            .and_then(|id| self.common.entities.mobs.iter().find(|m| m.core.id == id));
-        Self::merchant_sync_in(&mut gm.merchant.session, mob);
-        self.merchant_closed(&mut gm.merchant);
+        let ridden = mob_ridden(lp, gm.merchant.mob.and_then(|id| mob_key(lp, id)));
+        let mob = gm.merchant.mob.and_then(|id| mob_ref(lp, id));
+        Self::merchant_sync_in(&mut gm.merchant.session, mob, ridden);
+        self.merchant_closed(lp, &mut gm.merchant);
         if removal == super::lan_crafting::MenuRemoval::Live {
             self.lan_place_back(
+                lp,
                 gi,
                 carried
                     .into_iter()
@@ -677,8 +709,25 @@ impl crate::game::ServerGame<'_> {
                     .collect(),
             );
         } else {
-            self.lan_place_back(gi, carried.into_iter().collect());
-            self.merchant_drops(conn, [a, b].into_iter().flatten().collect());
+            let carried: Vec<_> = carried.into_iter().collect();
+            let payments: Vec<_> = [a, b].into_iter().flatten().collect();
+            if !carried.is_empty() {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.lan_place_back(lp, gi, carried);
+                }));
+                if let Err(payload) = res {
+                    if !payments.is_empty()
+                        && let Some(host) = self.server.lan.as_mut()
+                    {
+                        host.hub
+                            .requeue_closed_processing_inputs(conn, payments, true);
+                    }
+                    std::panic::resume_unwind(payload);
+                }
+            }
+            if !payments.is_empty() {
+                self.merchant_drops(lp, conn, payments);
+            }
         }
         true
     }
@@ -686,45 +735,57 @@ impl crate::game::ServerGame<'_> {
     /// the entity interaction range plus 4 of its box.
     pub(in crate::game::server_side) fn lan_merchant_valid(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         g: &sunrise_sim::lan::guest::Guest,
         id: u32,
     ) -> bool {
-        self.common
-            .entities
-            .mobs
-            .iter()
-            .find(|m| m.core.id == id)
-            .is_some_and(|m| {
-                m.alive()
+        mob_key(lp, id)
+            .and_then(|key| {
+                sunrise_sim::mobs::mob_read(&lp.common.lv.bodies.mobs, &lp.common.lv.store, key)
+            })
+            .is_some_and(|r| {
+                r.synced.alive()
                     && !opaque_villager(
                         &self.stations().professions,
-                        m.species(),
-                        &m.extra.profession,
+                        r.mob.species(),
+                        &r.mob.extra.profession,
                     )
-                    && guest_within_entity_range(&self.live_guest_view(g), &m.bounds(), 4.0)
+                    && guest_within_entity_range(
+                        &self.live_guest_view(lp, g),
+                        &r.mob.bounds(r.base),
+                        4.0,
+                    )
             })
     }
 
     /// `ServerPlayer.tick`: broadcast menu changes before checking `stillValid` for one guest.
-    pub(in crate::game) fn lan_merchant_tick_one(&mut self, conn: u32) {
+    pub(in crate::game) fn lan_merchant_tick_one(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) {
         let Some((window, sync_result, close)) = self.server.lan.as_ref().and_then(|host| {
-            let gm = host.menus.get(&conn)?.merchant.as_ref()?;
-            let g = host.hub.guest(conn).filter(|g| host.hub.here(g))?;
+            let gm = conn_player(&self.server.players, &lp.pl, host, conn)?
+                .menus
+                .merchant
+                .as_ref()?;
+            let g = host
+                .hub
+                .guest(conn)
+                .filter(|g| host.hub.here(lp.lv.hub_level(), g))?;
             let sync_result = gm.slots[2] != gm.sent_result;
             let close = gm
                 .merchant
                 .mob
-                .is_some_and(|id| !self.lan_merchant_valid(g, id));
+                .is_some_and(|id| !self.lan_merchant_valid(lp, g, id));
             (sync_result || close).then_some((gm.window, sync_result, close))
         }) else {
             return;
         };
         if sync_result
             && let Some(host) = self.server.lan.as_mut()
-            && let Some(gm) = host
-                .menus
-                .get_mut(&conn)
-                .and_then(|menu| menu.merchant.as_mut())
+            && let Some(gm) = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+                .and_then(|player| player.menus.merchant.as_mut())
             && gm.window == window
             && gm.slots[2] != gm.sent_result
         {
@@ -743,6 +804,7 @@ impl crate::game::ServerGame<'_> {
         }
         if close {
             self.reply_menu_click(
+                lp,
                 conn,
                 sunrise_gameplay_common::game::lan_menu_data::ClickReply::Close(window),
             );
@@ -750,22 +812,29 @@ impl crate::game::ServerGame<'_> {
     }
     /// `ServerPlayer.tick`: broadcast menu changes before checking `stillValid`.
     #[cfg(test)]
-    pub(in crate::game) fn lan_merchant_tick(&mut self) {
+    pub(in crate::game) fn lan_merchant_tick(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         let conns: Vec<u32> = self
             .server
             .lan
             .as_ref()
             .map(|host| {
-                host.menus
+                host.hub
+                    .guests
                     .iter()
-                    .filter(|(_, p)| p.merchant.is_some())
-                    .map(|(c, _)| *c)
+                    .filter(|g| {
+                        conn_player(&self.server.players, &lp.pl, host, g.conn)
+                            .is_some_and(|p| p.menus.merchant.is_some())
+                    })
+                    .map(|g| g.conn)
                     .collect()
             })
             .unwrap_or_default();
         for conn in conns {
             if !self.player_tick_canceled(conn) {
-                self.lan_merchant_tick_one(conn);
+                self.lan_merchant_tick_one(lp, conn);
             }
         }
     }
@@ -773,11 +842,12 @@ impl crate::game::ServerGame<'_> {
     /// offers exist. `MerchantContainer.updateSellItem` only makes a sound with payment.
     pub(in crate::game::server_side) fn villager_trade_will_notify(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         id: u32,
         uuid: [i32; 4],
     ) -> bool {
         if self.common.level.player_uuid == Some(uuid)
-            && let Some(station) = &self.common.station
+            && let Some(station) = &lp.common.pl.station
             && station
                 .merchant
                 .as_ref()
@@ -793,15 +863,14 @@ impl crate::game::ServerGame<'_> {
             .hub
             .holder_guest(
                 sunrise_sim::lan::playerdata::ints_uuid(uuid),
-                self.common.dim.id(),
+                lp.common.lv.dim().id(),
             )
-            .filter(|guest| host.hub.here(guest))
+            .filter(|guest| host.hub.here(lp.lv.hub_level(), guest))
         else {
             return false;
         };
-        host.menus
-            .get(&guest.conn)
-            .and_then(|menu| menu.merchant.as_ref())
+        conn_player(&self.server.players, &lp.pl, host, guest.conn)
+            .and_then(|player| player.menus.merchant.as_ref())
             .is_some_and(|m| {
                 m.merchant.mob == Some(id)
                     && !m.merchant.session.offers.is_empty()
@@ -812,6 +881,7 @@ impl crate::game::ServerGame<'_> {
     /// Refresh open guest prices after the actual villager reputation event.
     pub(in crate::game) fn lan_merchant_reputation(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
         only: Option<[i32; 4]>,
         feedback: TradeFeedback,
@@ -821,16 +891,19 @@ impl crate::game::ServerGame<'_> {
             .lan
             .as_ref()
             .map(|host| {
-                host.menus
+                host.hub
+                    .guests
                     .iter()
-                    .filter(|(_, p)| {
-                        p.merchant.as_ref().is_some_and(|m| {
-                            m.merchant.session.villager
-                                && m.merchant.mob == Some(id)
-                                && !m.merchant.session.offers.is_empty()
-                        })
+                    .filter(|g| {
+                        conn_player(&self.server.players, &lp.pl, host, g.conn)
+                            .and_then(|p| p.menus.merchant.as_ref())
+                            .is_some_and(|m| {
+                                m.merchant.session.villager
+                                    && m.merchant.mob == Some(id)
+                                    && !m.merchant.session.offers.is_empty()
+                            })
                     })
-                    .map(|(c, _)| *c)
+                    .map(|g| g.conn)
                     .collect()
             })
             .unwrap_or_default();
@@ -843,7 +916,7 @@ impl crate::game::ServerGame<'_> {
                     host.hub
                         .guests
                         .iter()
-                        .find(|g| g.conn == conn && host.hub.here(g))
+                        .find(|g| g.conn == conn && host.hub.here(lp.lv.hub_level(), g))
                 })
                 .map(|g| uuid_words(g.uuid))
             else {
@@ -852,26 +925,26 @@ impl crate::game::ServerGame<'_> {
             if only.is_some_and(|only| only != uuid) {
                 continue;
             }
-            let reputation = self.villager_reputation_of(id, uuid);
-            self.journal_guest_merchant(conn);
-            self.journal_merchant_mob(id);
+            let reputation = self.villager_reputation_of(lp, id, uuid);
+            self.journal_guest_merchant(lp, conn);
+            self.journal_merchant_mob(lp, id);
             let items = server_world_items!(self);
-            let host = self.server.lan.as_mut().expect("the buyer's host");
-            let Some(gm) = host
-                .menus
-                .get_mut(&conn)
-                .and_then(|menu| menu.merchant.as_mut())
+            let mob_slot = mob_key(lp, id);
+            let ridden = mob_ridden(lp, mob_slot);
+            let host = self.server.lan.as_ref().expect("the buyer's host");
+            let Some(gm) = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+                .and_then(|player| player.menus.merchant.as_mut())
             else {
                 continue;
             };
-            let mob = self
-                .common
-                .entities
-                .mobs
-                .iter_mut()
-                .find(|m| m.core.id == id);
+            let lv = &mut lp.common.lv;
+            let base = mob_slot.and_then(|key| lv.store.base(key));
+            let mob = mob_slot.and_then(|key| lv.bodies.mobs.get_mut(key));
+            let mob_silent = mob_slot
+                .and_then(|key| sunrise_sim::mobs::mob_synced_ref(&lv.store, key))
+                .is_some_and(|s| s.silent());
             let session = &mut gm.merchant.session;
-            Self::merchant_sync_in(session, mob.as_deref());
+            Self::merchant_sync_in(session, mob.as_deref().zip(base), ridden);
             session.reputation = reputation;
             session.update_special_prices();
             let [a, b, result] = &mut gm.slots;
@@ -879,7 +952,7 @@ impl crate::game::ServerGame<'_> {
             let silent = if let Some(mob) = mob {
                 mob.random.clone_from(&session.random);
                 mob.ambient_timer = session.ambient_sound_time;
-                mob.silent
+                mob_silent
             } else {
                 false
             };
@@ -887,15 +960,13 @@ impl crate::game::ServerGame<'_> {
             if let Some((yes, pitch)) = voice {
                 // The window is live while the sound hook runs, so a replacement
                 // can close it and return the actual payment slots.
-                self.merchant_trade_feedback(true, yes, origin, pitch, feedback, silent);
+                self.merchant_trade_feedback(lp, true, yes, origin, pitch, feedback, silent);
             }
             // A replacement can have opened a different menu in the hook. Do
             // not send the old offers or touch the replacement's result slot.
             if let Some(host) = self.server.lan.as_mut()
-                && let Some(gm) = host
-                    .menus
-                    .get_mut(&conn)
-                    .and_then(|menu| menu.merchant.as_mut())
+                && let Some(gm) = conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn)
+                    .and_then(|player| player.menus.merchant.as_mut())
                 && gm.window == window
             {
                 Self::send_merchant_offers(&mut host.hub, conn, gm);
@@ -904,45 +975,55 @@ impl crate::game::ServerGame<'_> {
     }
     /// Takes a station a guest's action opened: a trading screen or a
     /// workstation menu goes to the guest (game/network/lan_stations.rs).
-    pub(in crate::game::server_side) fn lan_station_opened(&mut self, conn: u32, station: Station) {
+    pub(in crate::game::server_side) fn lan_station_opened(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        station: Station,
+    ) {
         let mut station = station;
         if station.kind == StationKind::Merchant
             && let Some(m) = station.merchant.take()
         {
-            self.lan_open_merchant(conn, *m);
+            self.lan_open_merchant(lp, conn, *m);
             return;
         }
-        self.lan_open_station(conn, &station);
+        self.lan_open_station(lp, conn, &station);
     }
 }
 
 impl crate::game::ServerGame<'_> {
     /// The guest whose trading screen is open on mob `mob`.
-    pub(in crate::game) fn lan_trade_conn(&self, mob: u32) -> Option<u32> {
-        self.lan_trade_screen(mob).map(|(conn, _)| conn)
-    }
-    /// The live trading screen and its guest, even during a borrowed guest turn.
-    pub(in crate::game::server_side) fn lan_trade_screen(
+    pub(in crate::game) fn lan_trade_conn(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         mob: u32,
-    ) -> Option<(u32, &GuestMerchant)> {
+    ) -> Option<u32> {
+        self.lan_trade_screen(lp, mob).map(|(conn, _)| conn)
+    }
+    /// The live trading screen and its guest, the acting guest's from the turn's boxes.
+    pub(in crate::game::server_side) fn lan_trade_screen<'a>(
+        &'a self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        mob: u32,
+    ) -> Option<(u32, &'a GuestMerchant)> {
         let host = self.server.lan.as_ref()?;
-        host.menus.iter().find_map(|(&conn, state)| {
-            let screen = state.merchant.as_ref()?;
-            (screen.merchant.mob == Some(mob)).then_some((conn, screen))
+        host.hub.guests.iter().find_map(|g| {
+            let screen = conn_player(&self.server.players, &lp.pl, host, g.conn)?
+                .menus
+                .merchant
+                .as_ref()?;
+            (screen.merchant.mob == Some(mob)).then_some((g.conn, screen))
         })
     }
     /// The live session of a guest's open trading screen, whose offers,
     /// experience and level are newer than the mob's until the screen closes.
-    pub fn lan_trade_session(&self, conn: u32) -> Option<&merchant::Session> {
-        let gm = self
-            .server
-            .lan
-            .as_ref()?
-            .menus
-            .get(&conn)?
-            .merchant
-            .as_ref()?;
+    pub fn lan_trade_session<'a>(
+        &'a self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) -> Option<&'a merchant::Session> {
+        let gm = self.guest_menus(lp, conn)?.merchant.as_ref()?;
         Some(&gm.merchant.session)
     }
     /// The guest's player UUID.
@@ -952,11 +1033,16 @@ impl crate::game::ServerGame<'_> {
     /// Changes the session of a guest's open trading screen and sends the
     /// client its offers and result slot again. The merchant's own random is
     /// not drawn: the update sound is held back.
-    pub fn lan_trade_edit(&mut self, conn: u32, edit: impl FnOnce(&mut merchant::Session)) -> bool {
+    pub fn lan_trade_edit(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        conn: u32,
+        edit: impl FnOnce(&mut merchant::Session),
+    ) -> bool {
         if self.menu_click_in_progress(conn) {
             return false;
         }
-        let done = self.lan_merchant_op(conn, None, false, |menu, env| {
+        let done = self.lan_merchant_op(lp, conn, None, false, |menu, env| {
             let Some(session) = menu.merchant.as_mut() else {
                 return;
             };
@@ -972,15 +1058,15 @@ impl crate::game::ServerGame<'_> {
             }
         });
         if done {
-            self.lan_trade_sequences(conn);
+            self.lan_trade_sequences(lp, conn);
         }
         done
     }
     /// Lends the open session the world sequences of the levels above its
     /// level, and gives back the ones it no longer needs, so a level-up after
     /// the level was changed still rolls its trade set.
-    fn lan_trade_sequences(&mut self, conn: u32) {
-        let Some(session) = self.lan_trade_session(conn) else {
+    fn lan_trade_sequences(&mut self, lp: &mut crate::game::server_side::ServerTurn, conn: u32) {
+        let Some(session) = self.lan_trade_session(lp, conn) else {
             return;
         };
         if !session.villager {
@@ -1004,9 +1090,9 @@ impl crate::game::ServerGame<'_> {
         let Some(gm) = self
             .server
             .lan
-            .as_mut()
-            .and_then(|host| host.menus.get_mut(&conn))
-            .and_then(|p| p.merchant.as_mut())
+            .as_ref()
+            .and_then(|host| conn_player_mut(&mut self.server.players, &mut lp.pl, host, conn))
+            .and_then(|p| p.menus.merchant.as_mut())
         else {
             return;
         };
@@ -1049,6 +1135,7 @@ pub mod tests {
     /// at `level`; the guest's channel comes back with the villager.
     pub fn open_trade(
         game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
         level: i32,
     ) -> (
         mod_api::MerchantRef,
@@ -1073,7 +1160,6 @@ pub mod tests {
             hardcore: false,
             view_distance: 2,
             simulation_distance: 2,
-            dimension: game.dim.id().to_owned(),
             allow_flight: true,
             seed: 0,
             max_players: 2,
@@ -1081,9 +1167,10 @@ pub mod tests {
             levels: game.server.level_shapes.clone(),
             level_seeds: game.server.levels.0.runtime.seeds(),
         };
-        game.lan_host(settings, net, config).unwrap();
+        game.lan_host(lp, settings, net, config).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut guest = Guest::new(
+            sunrise_sim::lan::TestSlab::new().alloc(),
             Joined {
                 conn: 12,
                 uuid: 12,
@@ -1101,19 +1188,45 @@ pub mod tests {
             10,
         );
         guest.placed = true;
-        let window = guest.next_menu_window();
-        game.server.lan.as_mut().unwrap().hub.guests.push(guest);
+        guest.player = sunrise_sim::lan::PlayerSlab::allocate(
+            &mut game.server.players,
+            sunrise_sim::lan::ActorIdentity {
+                conn: guest.conn,
+                uuid: guest.uuid,
+                entity_id: guest.entity_id,
+                fake: guest.is_fake(),
+                name: guest.name.as_str().into(),
+            },
+        )
+        .unwrap();
+        game.server
+            .players
+            .get_mut(guest.player)
+            .unwrap()
+            .body_parts()
+            .seed([3.0, 64.0, 5.0]);
+        let window =
+            guest.next_menu_window(&mut game.server.players.get_mut(guest.player).unwrap().parts());
+        let lan = game.server.lan.as_mut().unwrap();
+        lan.hub.guests.push(guest, &mut game.server.players);
 
-        let villager = spawn(game, 40, "minecraft:villager");
-        game.entities.mobs[0].extra.profession =
-            sunrise_sim::mobs::villager::ProfessionState::from_index(5);
-        let profession = "minecraft:farmer".to_owned();
+        let villager = spawn(game, lp, 40, "minecraft:villager");
+        let key = mob_key(lp, 40).expect("the villager");
         let first = offer("minecraft:wheat", "minecraft:emerald");
-        game.entities.mobs[0].extra.trade = Some(Box::new(Trader {
+        let body = lp
+            .common
+            .lv
+            .bodies
+            .mobs
+            .get_mut(key)
+            .expect("the villager's body");
+        body.extra.profession = sunrise_sim::mobs::villager::ProfessionState::from_index(5);
+        body.extra.trade = Some(Box::new(Trader {
             offers: vec![first.clone()],
             ..Trader::default()
         }));
-        game.entities.mobs[0].extra.flag2 = true;
+        body.extra.flag2 = true;
+        let profession = "minecraft:farmer".to_owned();
         let mut session = merchant::Session::new(vec![first.clone()], true);
         session.level = level;
         session.profession = profession;
@@ -1143,13 +1256,8 @@ pub mod tests {
             sent_xp: 0,
             sent_result: None,
         };
-        game.server
-            .lan
-            .as_mut()
+        game.guest_menus_mut(lp, 12)
             .unwrap()
-            .menus
-            .entry(12)
-            .or_default()
             .merchant
             .restore(Some(gm));
         (villager, rx, first)

@@ -1,4 +1,5 @@
 //! Host-owned play and container packet construction; the protocol owns codecs and hashes.
+use crate::fast_hash::FxHashSet;
 use mod_api::{ContainerClickRequest, PacketBuildError, PlayPacketRequest, ServerboundPlayPacket};
 use std::cell::RefCell;
 use sunrise_protocol::{
@@ -268,7 +269,7 @@ fn validate(request: &ContainerClickRequest) -> Result<(), PacketBuildError> {
             field: "click_type".into(),
         });
     }
-    let mut slots = std::collections::HashSet::new();
+    let mut slots = FxHashSet::default(); // LOOKUP
     for (i, (slot, _)) in request.changed_slots.iter().enumerate() {
         i16::try_from(*slot).map_err(|_| range(format!("changed_slots[{i}].slot")))?;
         if !slots.insert(slot) {
@@ -332,8 +333,8 @@ pub fn encode_container_click(
         }
         // The saved-component converter can report a built-in removal through both
         // its generic and specialised branches. A component patch is a set.
-        let mut removed = std::collections::HashSet::new();
-        network.removed.retain(|id| removed.insert(*id));
+        let mut removed = FxHashSet::default(); // LOOKUP
+        network.removed.retain(|id| removed.insert(*id)); // ORDER-FREE: membership only, retain keeps the Vec order
         if value.damage_component().is_some()
             && !network
                 .added

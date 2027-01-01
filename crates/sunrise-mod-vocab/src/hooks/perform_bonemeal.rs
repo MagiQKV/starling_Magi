@@ -6,9 +6,9 @@ pub trait Hooks {
     /// said yes: grow it here, `state` its state at `pos`. The meal is used up
     /// either way. Change the block with `LevelWriteHost::set_block_property`,
     /// and schedule with `LevelTicksHost::schedule_block_tick`.
-    /// Authoritative servers only.
+    /// Authoritative servers only. `LevelWriteHost::perform_bonemeal` runs it too, asking neither question.
     #[hook(
-        dispatch = "flat",
+        dispatch = "direct",
         side = "server",
         contract = "listen",
         scope = "block",

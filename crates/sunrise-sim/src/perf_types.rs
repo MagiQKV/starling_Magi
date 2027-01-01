@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Instant;
 use sunrise_perf_format::v1::{
-    GpuBackend, GpuCounter, GpuCounts, GpuDevice, GpuFragmentUnit, GpuFrame, GpuFrames, GpuMode,
-    GpuPart, GpuPartCounts, GpuPartsMode, GpuPass, GpuPassSplit, GpuPasses, GpuSource, Side,
-    StopReason, Trigger,
+    BenchResult, GpuBackend, GpuCounter, GpuCounts, GpuDevice, GpuFragmentUnit, GpuFrame,
+    GpuFrames, GpuMode, GpuPart, GpuPartCounts, GpuPartsMode, GpuPass, GpuPassSplit, GpuPasses,
+    GpuSource, Side, StopReason, Trigger,
 };
 use sunrise_perf_format::{FieldSender, Interner};
 
@@ -466,6 +466,34 @@ impl GpuSwitch {
             Self::Detail => GpuMode::Detail,
         }
     }
+
+    pub fn from_mode(mode: GpuMode) -> Self {
+        match mode {
+            GpuMode::Unspecified | GpuMode::Off => Self::Off,
+            GpuMode::Passes => Self::Passes,
+            GpuMode::Detail => Self::Detail,
+        }
+    }
+}
+
+/// Strips local-only fields from `report` and wraps it as an embeddable `BenchResult`.
+pub fn bench_result_from_report(report: &sunrise_bench::Report) -> BenchResult {
+    let mut report = report.clone();
+    report.label = None;
+    report.local.clear();
+    report.captures.clear();
+    BenchResult {
+        side: Side::Client as i32,
+        format: sunrise_bench::FORMAT.to_owned(),
+        report_json: report.to_json(),
+        corpus_id: String::new(),
+    }
+}
+
+/// Parses `report_json` as a `sunrise-benchmark-report` and strips local-only fields for capture embedding.
+pub fn bench_result(report_json: String) -> Result<BenchResult, String> {
+    let report = sunrise_bench::Report::parse(&report_json)?;
+    Ok(bench_result_from_report(&report))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -713,6 +741,14 @@ pub struct Stopped {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_at: Option<String>,
     pub removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub samples_missing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped_required: bool,
+    #[serde(default)]
+    pub gpu: GpuSwitch,
+    #[serde(default)]
+    pub complete: bool,
 }
 
 /// The reply to `profile status`.
@@ -724,6 +760,8 @@ pub struct Status {
     pub path: Option<String>,
     pub elapsed_s: Option<f64>,
     pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<GpuSwitch>,
 }
 
 /// The reply of a deferred `profile stop` that failed.

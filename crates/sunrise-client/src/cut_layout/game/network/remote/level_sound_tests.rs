@@ -34,7 +34,7 @@ impl mod_api::Hooks for Tuner {
         e: &mut mod_api::PlayLevelSoundAtEntityEvent,
     ) -> Flow {
         assert!(matches!(host, HostSide::Client(_)));
-        assert_eq!(e.entity.id(), 7);
+        assert_eq!(e.entity.id().get(), 7);
         assert_eq!((e.original_volume, e.original_pitch), (2.0, 0.5));
         self.0.lock().unwrap().requests.push("entity");
         *e.source = SoundSource::Records;
@@ -69,108 +69,116 @@ fn packets_ask_client_level_before_playback_not_ui() {
     .into();
     mod_platform::testing::with_mods(mods, || {
         with_sound_playback_client(|pair| {
-            let game = &mut *pair.client;
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 4.0)));
-            let inputs = Arc::new(LoadInputs::new(
-                Default::default(),
-                game.options.resources.clone(),
-            ));
-            let context = LoadContext::new(DataLoadOrigin::ClientPreload, inputs, []);
-            game.test_audio_mut()
-                .set_loop_context(context.loop_context(LoopSide::Client, []));
-            // Exercise the real engine and mixer bookkeeping without opening a device.
-            game.test_audio_mut().engine.loaded = true;
-            game.test_audio_mut().engine.registry.add_file(
-                "minecraft",
-                br#"{
+            {
+                let game = &mut *pair.client;
+                let lp = &mut *pair.client_turn;
+                lp.common
+                    .pl
+                    .player
+                    .set_live(PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 4.0)));
+                let inputs = Arc::new(LoadInputs::new(
+                    Default::default(),
+                    game.options.resources.clone(),
+                ));
+                let context = LoadContext::new(DataLoadOrigin::ClientPreload, inputs, []);
+                game.test_audio_mut()
+                    .set_loop_context(context.loop_context(LoopSide::Client, []));
+                // Exercise the real engine and mixer bookkeeping without opening a device.
+                game.test_audio_mut().engine.loaded = true;
+                game.test_audio_mut().engine.registry.add_file(
+                    "minecraft",
+                    br#"{
                 "entity.cow.ambient": {"sounds": ["cow"]},
                 "item.goat_horn.sound.0": {"sounds": ["horn"]}
             }"#,
-                &|_, _| true,
-            );
-            let deliver = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>, packet: C| {
-                let body = packet.encode();
-                let mut reader = sunrise_protocol::buf::Reader::new(&body);
-                let id = reader.varint().unwrap();
-                game.handle_packet(C::decode(id, reader.rest()).unwrap())
-                    .unwrap();
-            };
-            let position = |name: &str| {
-                C::Sound(play::Sound {
-                    sound: (0, Some((name.into(), None))),
-                    source: SoundSource::Blocks as i32,
-                    x: 8,
-                    y: 512,
-                    z: -16,
-                    volume: 1.0,
-                    pitch: 0.75,
-                    seed: 91,
-                })
-            };
-            deliver(game, position("minecraft:block.chest.locked"));
-            {
-                let log = log.lock().unwrap();
-                assert_eq!(log.requests, ["position"]);
-                let heard = &log.played[0];
-                assert_eq!(heard.identifier, "minecraft:entity.cow.ambient");
-                assert_eq!(
-                    (heard.source, heard.volume, heard.pitch),
-                    (SoundSource::Ambient, 0.25, 1.5)
+                    &|_, _| true,
                 );
-                assert_eq!(heard.position, [1.0, 64.0, -2.0]);
-            }
-            deliver(game, position("minecraft:entity.pig.ambient"));
-            assert_eq!(
-                log.lock().unwrap().played.len(),
-                1,
-                "cancel precedes the engine hook"
-            );
-            let entity = |id| {
-                C::SoundEntity(play::SoundEntity {
-                    sound: (0, Some(("minecraft:item.goat_horn.sound.0".into(), None))),
-                    source: SoundSource::Players as i32,
-                    id,
-                    volume: 2.0,
-                    pitch: 0.5,
-                    seed: -17,
-                })
-            };
-            deliver(game, entity(7));
-            {
-                let log = log.lock().unwrap();
-                assert_eq!(log.requests, ["position", "position", "entity"]);
-                let heard = &log.played[1];
+                let deliver = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                               lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                               packet: C| {
+                    let body = packet.encode();
+                    let mut reader = sunrise_protocol::buf::Reader::new(&body);
+                    let id = reader.varint().unwrap();
+                    game.handle_packet(lp, C::decode(id, reader.rest()).unwrap())
+                        .unwrap();
+                };
+                let position = |name: &str| {
+                    C::Sound(play::Sound {
+                        sound: (0, Some((name.into(), None))),
+                        source: SoundSource::Blocks as i32,
+                        x: 8,
+                        y: 512,
+                        z: -16,
+                        volume: 1.0,
+                        pitch: 0.75,
+                        seed: 91,
+                    })
+                };
+                deliver(game, lp, position("minecraft:block.chest.locked"));
+                {
+                    let log = log.lock().unwrap();
+                    assert_eq!(log.requests, ["position"]);
+                    let heard = &log.played[0];
+                    assert_eq!(heard.identifier, "minecraft:entity.cow.ambient");
+                    assert_eq!(
+                        (heard.source, heard.volume, heard.pitch),
+                        (SoundSource::Ambient, 0.25, 1.5)
+                    );
+                    assert_eq!(heard.position, [1.0, 64.0, -2.0]);
+                }
+                deliver(game, lp, position("minecraft:entity.pig.ambient"));
                 assert_eq!(
-                    (heard.source, heard.volume, heard.pitch),
-                    (SoundSource::Records, 0.5, 2.0)
+                    log.lock().unwrap().played.len(),
+                    1,
+                    "cancel precedes the engine hook"
                 );
-                assert_eq!(heard.position, [3.0, 64.0, 4.0]);
-            }
-            let bound = game.test_audio_mut().engine.bound_entities();
-            assert_eq!(bound.len(), 1);
-            assert_eq!(bound[0].id, 7);
-            game.player.as_mut().unwrap().position.x = 9.0;
-            game.tick_sound_engine();
-            assert_eq!(bound[0].state().position, [9.0, 64.0, 4.0]);
-            deliver(game, entity(999));
-            {
+                let entity = |id| {
+                    C::SoundEntity(play::SoundEntity {
+                        sound: (0, Some(("minecraft:item.goat_horn.sound.0".into(), None))),
+                        source: SoundSource::Players as i32,
+                        id,
+                        volume: 2.0,
+                        pitch: 0.5,
+                        seed: -17,
+                    })
+                };
+                deliver(game, lp, entity(7));
+                {
+                    let log = log.lock().unwrap();
+                    assert_eq!(log.requests, ["position", "position", "entity"]);
+                    let heard = &log.played[1];
+                    assert_eq!(
+                        (heard.source, heard.volume, heard.pitch),
+                        (SoundSource::Records, 0.5, 2.0)
+                    );
+                    assert_eq!(heard.position, [3.0, 64.0, 4.0]);
+                }
+                let bound = game.test_audio_mut().engine.bound_entities();
+                assert_eq!(bound.len(), 1);
+                assert_eq!(bound[0].id, 7);
+                lp.common.pl.player.as_mut().unwrap().position.x = 9.0;
+                game.tick_sound_engine(lp);
+                assert_eq!(bound[0].state().position, [9.0, 64.0, 4.0]);
+                deliver(game, lp, entity(999));
+                {
+                    let log = log.lock().unwrap();
+                    assert_eq!(
+                        log.requests,
+                        ["position", "position", "entity"],
+                        "absent emitter asks no level hook"
+                    );
+                    assert_eq!(log.played.len(), 2, "absent emitter starts no playback");
+                }
+                game.test_play_audio_button_click(lp);
                 let log = log.lock().unwrap();
+                assert_eq!(log.requests.len(), 3, "UI playback adds no level request");
                 assert_eq!(
-                    log.requests,
-                    ["position", "position", "entity"],
-                    "absent emitter asks no level hook"
+                    log.played.last().unwrap().identifier,
+                    "minecraft:ui.button.click"
                 );
-                assert_eq!(log.played.len(), 2, "absent emitter starts no playback");
             }
-            game.test_play_audio_button_click();
-            let log = log.lock().unwrap();
-            assert_eq!(log.requests.len(), 3, "UI playback adds no level request");
-            assert_eq!(
-                log.played.last().unwrap().identifier,
-                "minecraft:ui.button.click"
-            );
             assert!(
-                pair.call(|server| server.server.bound_sounds.is_empty()),
+                pair.call(|server, _| server.server.bound_sounds.is_empty()),
                 "client playback is never broadcast"
             );
         });

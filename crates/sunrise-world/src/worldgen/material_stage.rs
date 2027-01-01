@@ -421,6 +421,7 @@ where
     )?;
     std::mem::swap(sources.sampler_context_mut(), inputs.density_context);
     let mut worker = MaterialConditions::<R, _>::new(inputs.generation, inputs.root, sources);
+    worker.adopt_shared_buffers(shared);
     let result = build_columns(
         chunk,
         rule,
@@ -430,7 +431,8 @@ where
         inputs.write_min_y,
         inputs.write_max_y,
     );
-    let (_, mut context) = worker.into_surface().into_parts();
+    // On failure too: `shared` keeps the lent rule and the density storage.
+    let (_, mut context) = worker.finish_shared(shared);
     std::mem::swap(&mut context, inputs.density_context);
     result
 }

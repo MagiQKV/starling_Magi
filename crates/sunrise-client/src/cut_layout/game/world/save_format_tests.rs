@@ -35,17 +35,19 @@ fn ordinary_nested_entities_keep_the_complete_save_format() {
     .0;
     let mut executed = false;
     sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-        executed = true;
-        let source = parse_snbt(
-            r#"{
+        game.with_turn(|game, lp| {
+            executed = true;
+            let source = parse_snbt(
+                r#"{
             id:"minecraft:pig",UUID:[I;701,0,0,1],Pos:[1.0d,70.0d,2.0d],NoAI:1b,
             Passengers:[{id:"minecraft:cow",UUID:[I;701,0,0,2],Pos:[1.0d,71.0d,2.0d],NoAI:1b}]
         }"#,
-        )
-        .unwrap()
-        .0;
-        let root = game.load_mob(source, None).unwrap();
-        assert_eq!(game.vehicle_tree_nbt(root).unwrap(), expected);
+            )
+            .unwrap()
+            .0;
+            let root = game.load_mob(lp, source, None).unwrap();
+            assert_eq!(game.vehicle_tree_nbt(lp, root).unwrap(), expected);
+        });
     });
     assert!(
         executed,

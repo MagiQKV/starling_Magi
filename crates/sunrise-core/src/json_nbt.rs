@@ -498,15 +498,15 @@ mod tests {
                 root.keys().map(|key| key.0.clone()).collect::<Vec<_>>(),
                 [vec![66, 66], vec![65, 97]],
             );
-            let Some(Tag::Compound(nested)) = root.get(&"BB".into()) else {
+            let Some(Tag::Compound(nested)) = root.get_str("BB") else {
                 panic!("compound")
             };
             assert_eq!(
                 nested.keys().map(|key| key.0.clone()).collect::<Vec<_>>(),
                 [vec![66, 66], vec![65, 97]],
             );
-            assert_eq!(nested.get(&"BB".into()), Some(&Tag::Byte(1)));
-            assert_eq!(nested.get(&"Aa".into()), Some(&Tag::Byte(2)));
+            assert_eq!(nested.get_str("BB"), Some(&Tag::Byte(1)));
+            assert_eq!(nested.get_str("Aa"), Some(&Tag::Byte(2)));
         }
         let source = r#"{"BB":1,"Aa":2}"#;
         let shared: Value = serde_json::from_str(source).unwrap();

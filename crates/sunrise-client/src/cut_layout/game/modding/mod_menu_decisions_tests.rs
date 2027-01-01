@@ -600,8 +600,32 @@ fn count(stack: &Option<ItemStack>) -> u32 {
     stack.as_ref().map_or(0, |s| s.count)
 }
 
+fn guest_key(game: &sunrise_gameplay::game::ServerGame<'_>) -> sunrise_sim::lan::PlayerKey {
+    game.server
+        .lan
+        .as_ref()
+        .unwrap()
+        .hub
+        .guest(12)
+        .unwrap()
+        .player
+}
+
+fn guest_common<'a>(
+    game: &'a sunrise_gameplay::game::ServerGame<'_>,
+) -> &'a sunrise_gameplay_common::game::CommonPlayer {
+    &game.server.players.get(guest_key(game)).unwrap().common
+}
+
+fn guest_common_mut<'a>(
+    game: &'a mut sunrise_gameplay::game::ServerGame<'_>,
+) -> &'a mut sunrise_gameplay_common::game::CommonPlayer {
+    let key = guest_key(game);
+    &mut game.server.players.get_mut(key).unwrap().common
+}
+
 fn inventory(game: &sunrise_gameplay::game::ServerGame<'_>, slot: usize) -> u32 {
-    count(&game.server.lan.as_ref().unwrap().hub.guests[0].inventory[slot])
+    count(&guest_common(game).inventory[slot])
 }
 
 #[test]
@@ -634,107 +658,107 @@ fn a_click_on_a_mod_menu_tells_the_mods_inside_an_action_and_a_failure_undoes_it
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_guests(|game| {
-            let window = open_native_menu(game);
-            let click = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
-                game.lan_guest_packet(12, container_click(window, 3, 0));
-                game.run_native_menu_events();
-            };
-            HEALTHY_DISPATCHES.set(0);
-            script(Script {
-                write_dirt: true,
-                ..Script::default()
-            });
-            click(game);
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(HEALTHY_DISPATCHES.get(), 0, "Cancel stops later parts");
-            assert_eq!(decided(), 0, "no synthetic decided-action wrapper");
-            assert_eq!(IN_ACTION.with(|a| a.borrow().clone()), [false]);
-            assert_eq!(inventory(game, 20), 2);
-            assert!(game.transactions.is_empty());
-
-            // Continue after a player inventory write keeps the write and continues to later parts.
-            game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                g.inventory[20] = None;
-            });
-            HEALTHY_DISPATCHES.set(0);
-            // Row 90: heard inside a transaction that then aborts: the write is undone.
-            script(Script {
-                write_dirt: true,
-                ..Script::default()
-            });
-            game.storage_scope(|game, _| {
-                click(game);
-                assert_eq!(inventory(game, 20), 2);
-                ((), false)
-            });
-            assert_eq!(inventory(game, 20), 0);
-            script(Script {
-                write_dirt: true,
-                continue_after_player_write: true,
-                ..Script::default()
-            });
-            click(game);
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(HEALTHY_DISPATCHES.get(), 1);
-            assert_eq!(
-                inventory(game, 20),
-                2,
-                "Continue keeps prior callback writes"
-            );
-            assert!(game.transactions.is_empty());
-
-            game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                g.inventory[20] = None;
-            });
-            script(Script {
-                write_dirt: true,
-                ..Script::default()
-            });
-            game.storage_scope(|game, _| {
-                click(game);
+            game.with_turn(|game, lp| {
+                let window = open_native_menu(game);
+                let click =
+                    |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                        game.lan_guest_packet(lp, 12, container_click(window, 3, 0));
+                        game.run_native_menu_events(lp);
+                    };
+                HEALTHY_DISPATCHES.set(0);
+                script(Script {
+                    write_dirt: true,
+                    ..Script::default()
+                });
+                click(game, lp);
                 assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(HEALTHY_DISPATCHES.get(), 0, "Cancel stops later parts");
+                assert_eq!(decided(), 0, "no synthetic decided-action wrapper");
+                assert_eq!(IN_ACTION.with(|a| a.borrow().clone()), [false]);
                 assert_eq!(inventory(game, 20), 2);
-                ((), false)
-            });
-            assert_eq!(inventory(game, 20), 0);
+                assert!(game.transactions.is_empty());
 
-            HEALTHY_DISPATCHES.set(0);
-            script(Script {
-                write_dirt: true,
-                panic: true,
-                ..Script::default()
-            });
-            click(game);
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(
-                HEALTHY_DISPATCHES.get(),
-                1,
-                "sibling mod still runs after a panicking part"
-            );
-            assert_eq!(
-                inventory(game, 20),
-                0,
-                "the panicking callback's open transaction rolled back"
-            );
-            assert!(game.transactions.is_empty());
-            assert_eq!(
-                mod_api::__private::take_hook_panics(),
-                [mod_api::__private::HookPanicReport {
-                    mod_id: "clickmod",
-                    hook: "menu_clicked",
-                }],
-            );
+                // Continue after a player inventory write keeps the write and continues to later parts.
+                guest_common_mut(game).inventory[20] = None;
+                HEALTHY_DISPATCHES.set(0);
+                // Row 90: heard inside a transaction that then aborts: the write is undone.
+                script(Script {
+                    write_dirt: true,
+                    ..Script::default()
+                });
+                game.storage_scope(lp, |game, lp, _| {
+                    click(game, lp);
+                    assert_eq!(inventory(game, 20), 2);
+                    ((), false)
+                });
+                assert_eq!(inventory(game, 20), 0);
+                script(Script {
+                    write_dirt: true,
+                    continue_after_player_write: true,
+                    ..Script::default()
+                });
+                click(game, lp);
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(HEALTHY_DISPATCHES.get(), 1);
+                assert_eq!(
+                    inventory(game, 20),
+                    2,
+                    "Continue keeps prior callback writes"
+                );
+                assert!(game.transactions.is_empty());
 
-            HEALTHY_DISPATCHES.set(0);
-            script(Script::default());
-            click(game);
-            assert_eq!(
-                DISPATCHES.get(),
-                0,
-                "poisoned mod is skipped for the session"
-            );
-            assert_eq!(HEALTHY_DISPATCHES.get(), 1);
-            assert!(mod_api::__private::take_hook_panics().is_empty());
+                guest_common_mut(game).inventory[20] = None;
+                script(Script {
+                    write_dirt: true,
+                    ..Script::default()
+                });
+                game.storage_scope(lp, |game, lp, _| {
+                    click(game, lp);
+                    assert_eq!(DISPATCHES.get(), 1);
+                    assert_eq!(inventory(game, 20), 2);
+                    ((), false)
+                });
+                assert_eq!(inventory(game, 20), 0);
+
+                HEALTHY_DISPATCHES.set(0);
+                script(Script {
+                    write_dirt: true,
+                    panic: true,
+                    ..Script::default()
+                });
+                click(game, lp);
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(
+                    HEALTHY_DISPATCHES.get(),
+                    1,
+                    "sibling mod still runs after a panicking part"
+                );
+                assert_eq!(
+                    inventory(game, 20),
+                    0,
+                    "the panicking callback's open transaction rolled back"
+                );
+                assert!(game.transactions.is_empty());
+                assert_eq!(
+                    mod_api::__private::take_hook_panics(),
+                    [mod_api::__private::HookPanicReport {
+                        mod_id: "clickmod",
+                        hook: "menu_clicked",
+                    }],
+                );
+
+                HEALTHY_DISPATCHES.set(0);
+                script(Script::default());
+                click(game, lp);
+                assert_eq!(
+                    DISPATCHES.get(),
+                    0,
+                    "poisoned mod is skipped for the session"
+                );
+                assert_eq!(HEALTHY_DISPATCHES.get(), 1);
+                assert!(mod_api::__private::take_hook_panics().is_empty());
+            });
         });
     });
 }
@@ -744,16 +768,18 @@ fn a_click_on_a_mod_menu_tells_the_mods_inside_an_action_and_a_failure_undoes_it
 fn without_a_listener_a_click_on_a_mod_menu_is_heard_plainly() {
     // Row 92: no mod at all: the plain call, no transaction and no journaled write.
     with_guests(|game| {
-        let window = open_native_menu(game);
-        script(Script::default());
-        let writes = game.transactions.writes();
-        game.lan_guest_packet(12, container_click(window, 3, 0));
-        game.run_native_menu_events();
-        assert_eq!(DISPATCHES.get(), 0);
-        // The ordinary path: the decision is never entered.
-        assert_eq!(decided(), 0);
-        assert_eq!(game.transactions.writes(), writes);
-        assert!(game.transactions.is_empty());
+        game.with_turn(|game, lp| {
+            let window = open_native_menu(game);
+            script(Script::default());
+            let writes = game.transactions.writes();
+            game.lan_guest_packet(lp, 12, container_click(window, 3, 0));
+            game.run_native_menu_events(lp);
+            assert_eq!(DISPATCHES.get(), 0);
+            // The ordinary path: the decision is never entered.
+            assert_eq!(decided(), 0);
+            assert_eq!(game.transactions.writes(), writes);
+            assert!(game.transactions.is_empty());
+        });
     });
 }
 
@@ -842,18 +868,20 @@ fn with_live_depot_guests(test: impl FnOnce(&mut sunrise_gameplay::game::ServerG
         )],
         || {
             with_depot_guests(|game| {
-                register_test_menu(game, QUICK_MOVE_MENU);
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |guest| {
-                        guest.brand = "sunrise".into();
-                        guest.sender.menu_extra_rev =
-                            sunrise_protocol::menu_extra::LIVE_DATA_REVISION;
-                    });
+                game.with_turn(|game, lp| {
+                    register_test_menu(game, lp, QUICK_MOVE_MENU);
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .update(0, |guest| {
+                            guest.brand = "sunrise".into();
+                            guest.sender.menu_extra_rev =
+                                sunrise_protocol::menu_extra::LIVE_DATA_REVISION;
+                        });
+                });
                 test(game);
             });
         },
@@ -861,8 +889,12 @@ fn with_live_depot_guests(test: impl FnOnce(&mut sunrise_gameplay::game::ServerG
 }
 
 /// A resident mod container (a block entity of the mod's registered type) with stone 10 in slot 0.
-fn place_depot(game: &mut sunrise_gameplay::game::ServerGame<'_>, menu: Option<&str>) {
-    game.world.chunks.insert(
+fn place_depot(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    menu: Option<&str>,
+) {
+    lp.common.lv.world.chunks.insert(
         (0, 0),
         std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
     );
@@ -872,8 +904,8 @@ fn place_depot(game: &mut sunrise_gameplay::game::ServerGame<'_>, menu: Option<&
         .registry
         .default_state("minecraft:stone")
         .unwrap();
-    game.world.set(POS.0, POS.1, POS.2, state).unwrap();
-    game.world.block_entities.set_mod_containers(
+    lp.common.lv.world.set(POS.0, POS.1, POS.2, state).unwrap();
+    lp.common.lv.world.block_entities.set_mod_containers(
         [(
             state.0,
             Arc::new(ModContainer {
@@ -891,7 +923,7 @@ fn place_depot(game: &mut sunrise_gameplay::game::ServerGame<'_>, menu: Option<&
         ..Default::default()
     };
     fields.items[0] = Some(ItemStack::new("minecraft:stone", 10));
-    game.world.block_entities.insert(
+    lp.common.lv.world.block_entities.insert(
         POS,
         BlockEntity::Mod(Box::new(ModBlockEntity::new(
             "movemod:depot".into(),
@@ -901,11 +933,14 @@ fn place_depot(game: &mut sunrise_gameplay::game::ServerGame<'_>, menu: Option<&
 }
 
 /// A mod container opening a stock 9-slot layout.
-fn open_depot(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> i32 {
-    place_depot(game, None);
+fn open_depot(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) -> i32 {
+    place_depot(game, lp, None);
     let host = game.server.lan.as_mut().unwrap();
     host.hub.open_container(
-        &game.common.world,
+        &lp.common.lv.world,
         12,
         "minecraft:generic_9x1",
         sunrise_core::nbt::Tag::String("test".into()),
@@ -913,15 +948,19 @@ fn open_depot(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> i32 {
         Slots::Block(POS),
         vec![None; 9],
         None,
+        &mut game.server.players,
     );
     host.hub.guests[0].menu.as_ref().unwrap().window
 }
 
 /// A block-backed mod layout opened through the ordinary server path.
-fn open_live_depot(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> i32 {
-    place_depot(game, Some(QUICK_MOVE_MENU));
+fn open_live_depot(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) -> i32 {
+    place_depot(game, lp, Some(QUICK_MOVE_MENU));
     assert_eq!(
-        game.open_block_menu(12, POS),
+        game.open_block_menu(lp, 12, POS),
         sunrise_gameplay_common::game::lan_actions::MenuOpen::Opened
     );
     let menu = game.server.lan.as_ref().unwrap().hub.guests[0]
@@ -937,27 +976,29 @@ fn open_live_depot(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> i32 {
 fn a_replaced_block_entity_makes_an_admitted_quick_move_stale() {
     use sunrise_gameplay::game::server_side::native_quick_move::Admitted;
     with_guests(|game| {
-        let window = open_depot(game);
-        let admitted = Admitted::of(game, 12, POS, 9, window).expect("the menu is open");
-        assert!(admitted.holds(game));
-        // The same values written again keep the block entity's identity: still fresh.
-        let same = game.world.block_entities.get(&POS).unwrap().clone();
-        game.world.block_entities.insert(POS, same.clone());
-        assert!(admitted.holds(game));
-        // Another instance with equal values, which a listener's command could have placed: stale.
-        game.world.block_entities.replace(POS, same);
-        assert!(!admitted.holds(game));
-        // A fresh admission on the replacement holds, and a closed window does not.
-        let admitted = Admitted::of(game, 12, POS, 9, window).unwrap();
-        assert!(admitted.holds(game));
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .guests
-            .update(0, |guest| guest.menu = None);
-        assert!(!admitted.holds(game));
+        game.with_turn(|game, lp| {
+            let window = open_depot(game, lp);
+            let admitted = Admitted::of(lp, game, 12, POS, 9, window).expect("the menu is open");
+            assert!(admitted.holds(lp, game));
+            // The same values written again keep the block entity's identity: still fresh.
+            let same = lp.common.lv.world.block_entities.get(&POS).unwrap().clone();
+            lp.common.lv.world.block_entities.insert(POS, same.clone());
+            assert!(admitted.holds(lp, game));
+            // Another instance with equal values, which a listener's command could have placed: stale.
+            lp.common.lv.world.block_entities.replace(POS, same);
+            assert!(!admitted.holds(lp, game));
+            // A fresh admission on the replacement holds, and a closed window does not.
+            let admitted = Admitted::of(lp, game, 12, POS, 9, window).unwrap();
+            assert!(admitted.holds(lp, game));
+            game.server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |guest| guest.menu = None);
+            assert!(!admitted.holds(lp, game));
+        });
     });
 }
 
@@ -965,15 +1006,22 @@ const SECOND: (i32, i32, i32) = (2, 64, 1);
 
 /// A second mod container with the same state/layout as the depot, empty, that a listener
 /// can move items into through its `ITEMS` capability.
-fn second_block(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
+fn second_block(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
     let state = game
         .pack
         .assets
         .registry
         .default_state("minecraft:stone")
         .unwrap();
-    game.world.set(SECOND.0, SECOND.1, SECOND.2, state).unwrap();
-    game.world.block_entities.insert(
+    lp.common
+        .lv
+        .world
+        .set(SECOND.0, SECOND.1, SECOND.2, state)
+        .unwrap();
+    lp.common.lv.world.block_entities.insert(
         SECOND,
         BlockEntity::Mod(Box::new(ModBlockEntity::new(
             "movemod:depot".into(),
@@ -986,7 +1034,10 @@ fn second_block(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
 }
 
 /// Every stone in the depot, the second block and guest 12's inventory: where a move left them.
-fn stone_everywhere(game: &sunrise_gameplay::game::ServerGame<'_>) -> (u32, u32, u32) {
+fn stone_everywhere(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> (u32, u32, u32) {
     let held = |items: &[Option<ItemStack>]| {
         items
             .iter()
@@ -996,7 +1047,7 @@ fn stone_everywhere(game: &sunrise_gameplay::game::ServerGame<'_>) -> (u32, u32,
             .sum::<u32>()
     };
     let block = |pos| {
-        let Some(BlockEntity::Mod(m)) = game.world.block_entities.get(&pos) else {
+        let Some(BlockEntity::Mod(m)) = lp.common.lv.world.block_entities.get(&pos) else {
             panic!("the block entity is gone");
         };
         held(&m.items)
@@ -1004,13 +1055,16 @@ fn stone_everywhere(game: &sunrise_gameplay::game::ServerGame<'_>) -> (u32, u32,
     (
         block(POS),
         block(SECOND),
-        held(&game.server.lan.as_ref().unwrap().hub.guests[0].inventory),
+        held(&guest_common(game).inventory),
     )
 }
 
 /// The block's slots 0, 1 and 2, and guest 12's slot 20.
-fn depot(game: &sunrise_gameplay::game::ServerGame<'_>) -> (u32, u32, u32, u32) {
-    let Some(BlockEntity::Mod(m)) = game.world.block_entities.get(&POS) else {
+fn depot(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> (u32, u32, u32, u32) {
+    let Some(BlockEntity::Mod(m)) = lp.common.lv.world.block_entities.get(&POS) else {
         panic!("the block entity is gone");
     };
     let slot = |k: usize| count(m.items.get(k).unwrap_or(&None));
@@ -1022,74 +1076,72 @@ fn depot(game: &sunrise_gameplay::game::ServerGame<'_>) -> (u32, u32, u32, u32) 
 fn a_mod_quick_move_is_one_action_and_a_refusal_leaves_no_prefix() {
     with_mod(|| {
         with_depot_guests(|game| {
-            open_depot(game);
-            let click = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
-                let window = game.server.lan.as_ref().unwrap().hub.guests[0]
-                    .menu
-                    .as_ref()
-                    .unwrap()
-                    .window;
-                game.lan_guest_packet(12, container_click(window, 0, 1));
-            };
-            // The mod takes 9 of the 10 into two live slots and skips plain routing.
-            script(Script {
-                take: true,
-                ..Script::default()
+            game.with_turn(|game, lp| {
+                open_depot(game, lp);
+                let click =
+                    |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                        let window = game.server.lan.as_ref().unwrap().hub.guests[0]
+                            .menu
+                            .as_ref()
+                            .unwrap()
+                            .window;
+                        game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                    };
+                // The mod takes 9 of the 10 into two live slots and skips plain routing.
+                script(Script {
+                    take: true,
+                    ..Script::default()
+                });
+                click(game, lp);
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(IN_ACTION.with(|a| a.borrow().clone()), [true]);
+                assert_eq!(depot(game, lp), (1, 4, 5, 0));
+                assert!(game.transactions.is_empty());
+                // A complete move empties the source through the optional API remainder.
+                open_depot(game, lp);
+                script(Script {
+                    take: true,
+                    all: true,
+                    ..Script::default()
+                });
+                click(game, lp);
+                assert_eq!(depot(game, lp), (0, 4, 6, 0));
+                // Writing guest inventory alongside the live quick move is allowed (no Epoch::Player
+                // staleness guard).
+                open_depot(game, lp);
+                script(Script {
+                    take: true,
+                    write_dirt: true,
+                    ..Script::default()
+                });
+                click(game, lp);
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(depot(game, lp), (1, 4, 5, 2));
+                guest_common_mut(game).inventory[20] = None;
+                // The oversized remainder refuses the whole move, including the valid write of
+                // four stone to a second slot before the invalid output was proposed.
+                open_depot(game, lp);
+                script(Script {
+                    take: true,
+                    invalid: true,
+                    ..Script::default()
+                });
+                click(game, lp);
+                assert_eq!(depot(game, lp), (10, 0, 0, 0));
+                // Applied inside an enclosing transaction that then aborts: live edits roll back.
+                open_depot(game, lp);
+                script(Script {
+                    take: true,
+                    ..Script::default()
+                });
+                game.storage_scope(lp, |game, lp, _| {
+                    click(game, lp);
+                    assert_eq!(depot(game, lp), (1, 4, 5, 0));
+                    ((), false)
+                });
+                assert_eq!(depot(game, lp), (10, 0, 0, 0));
             });
-            click(game);
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(IN_ACTION.with(|a| a.borrow().clone()), [true]);
-            assert_eq!(depot(game), (1, 4, 5, 0));
-            assert!(game.transactions.is_empty());
-            // A complete move empties the source through the optional API remainder.
-            open_depot(game);
-            script(Script {
-                take: true,
-                all: true,
-                ..Script::default()
-            });
-            click(game);
-            assert_eq!(depot(game), (0, 4, 6, 0));
-            // Writing guest inventory alongside the live quick move is allowed (no Epoch::Player
-            // staleness guard).
-            open_depot(game);
-            script(Script {
-                take: true,
-                write_dirt: true,
-                ..Script::default()
-            });
-            click(game);
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(depot(game), (1, 4, 5, 2));
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .guests
-                .update(0, |g| g.inventory[20] = None);
-            // The oversized remainder refuses the whole move, including the valid write of
-            // four stone to a second slot before the invalid output was proposed.
-            open_depot(game);
-            script(Script {
-                take: true,
-                invalid: true,
-                ..Script::default()
-            });
-            click(game);
-            assert_eq!(depot(game), (10, 0, 0, 0));
-            // Applied inside an enclosing transaction that then aborts: live edits roll back.
-            open_depot(game);
-            script(Script {
-                take: true,
-                ..Script::default()
-            });
-            game.storage_scope(|game, _| {
-                click(game);
-                assert_eq!(depot(game), (1, 4, 5, 0));
-                ((), false)
-            });
-            assert_eq!(depot(game), (10, 0, 0, 0));
         });
     });
 }
@@ -1130,89 +1182,96 @@ fn a_panicking_live_quick_move_rolls_back_and_disables_only_its_callback() {
     log::set_max_level(log::LevelFilter::Error);
     with_publication_mods(|| {
         with_live_depot_guests(|game| {
-            open_live_depot(game);
-            // Read the live window: a reopened menu gets a new one.
-            let click = |game: &mut sunrise_gameplay::game::ServerGame<'_>| {
-                let window = game.server.lan.as_ref().unwrap().hub.guests[0]
-                    .menu
-                    .as_ref()
-                    .unwrap()
-                    .window;
-                game.lan_guest_packet(12, container_click(window, 0, 1));
-            };
-            // An explicit transaction spans the subject and guest inventory, then panics.
-            script(Script {
-                transactional_panic: true,
-                write_update: true,
-                ..Script::default()
-            });
-            click(game);
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(depot(game), (10, 0, 0, 0));
-            assert_eq!(inventory(game, 8), 0);
-            assert!(game.transactions.is_empty());
-            assert_eq!(ERRORS.load(Ordering::Relaxed), 1);
+            game.with_turn(|game, lp| {
+                open_live_depot(game, lp);
+                // Read the live window: a reopened menu gets a new one.
+                let click =
+                    |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                        let window = game.server.lan.as_ref().unwrap().hub.guests[0]
+                            .menu
+                            .as_ref()
+                            .unwrap()
+                            .window;
+                        game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                    };
+                // An explicit transaction spans the subject and guest inventory, then panics.
+                script(Script {
+                    transactional_panic: true,
+                    write_update: true,
+                    ..Script::default()
+                });
+                click(game, lp);
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(depot(game, lp), (10, 0, 0, 0));
+                assert_eq!(inventory(game, 8), 0);
+                assert!(game.transactions.is_empty());
+                assert_eq!(ERRORS.load(Ordering::Relaxed), 1);
 
-            // The same callback stays disabled; normal routing now moves the original stack.
-            click(game);
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(depot(game), (0, 0, 0, 0));
-            assert_eq!(inventory(game, 8), 10);
-            assert_eq!(ERRORS.load(Ordering::Relaxed), 1);
+                // The same callback stays disabled; normal routing now moves the original stack.
+                click(game, lp);
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(depot(game, lp), (0, 0, 0, 0));
+                assert_eq!(inventory(game, 8), 10);
+                assert_eq!(ERRORS.load(Ordering::Relaxed), 1);
 
-            let healthy = ModBlockEntity::new(
-                "healthy_menu:depot".into(),
-                ModBlockEntityFields {
-                    items: std::iter::once(Some(ItemStack::new("minecraft:stone", 10)))
-                        .chain(std::iter::repeat_n(None, 8))
-                        .collect(),
-                    ..Default::default()
-                },
-            );
-            game.world
-                .block_entities
-                .replace(POS, BlockEntity::Mod(Box::new(healthy)));
-            // Reopen to capture the replacement depot's generation.
-            assert_eq!(
-                game.open_block_menu(12, POS),
-                sunrise_gameplay_common::game::lan_actions::MenuOpen::Opened
-            );
-            script(Script {
-                take: true,
-                ..Script::default()
-            });
-            click(game);
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(depot(game), (1, 4, 5, 0));
-
-            // The normal toast collector names the failing mod and hook once.
-            crate::game::server_side::native_entity_refs::tests::with_client_game(|client| {
-                client.add_hook_panic_toasts();
-                assert_eq!(client.client.toast_manager.queued.len(), 1);
-                let Some(sunrise_client_gameplay::game::toast_manager::Toast::Diagnostic {
-                    toast,
-                    ..
-                }) = client.client.toast_manager.queued.front()
-                else {
-                    panic!("expected one shared hook error toast");
-                };
-                assert_eq!(
-                    toast.message.as_ref().unwrap().component(),
-                    serde_json::json!({
-                        "translate": "sunrise.mods.hook_panic.description",
-                        "with": [{"text": "movemod"}, {"text": "menu_quick_move"}],
-                    })
+                let healthy = ModBlockEntity::new(
+                    "healthy_menu:depot".into(),
+                    ModBlockEntityFields {
+                        items: std::iter::once(Some(ItemStack::new("minecraft:stone", 10)))
+                            .chain(std::iter::repeat_n(None, 8))
+                            .collect(),
+                        ..Default::default()
+                    },
                 );
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .replace(POS, BlockEntity::Mod(Box::new(healthy)));
+                // Reopen to capture the replacement depot's generation.
+                assert_eq!(
+                    game.open_block_menu(lp, 12, POS),
+                    sunrise_gameplay_common::game::lan_actions::MenuOpen::Opened
+                );
+                script(Script {
+                    take: true,
+                    ..Script::default()
+                });
+                click(game, lp);
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(depot(game, lp), (1, 4, 5, 0));
+
+                // The normal toast collector names the failing mod and hook once.
+                crate::game::server_side::native_entity_refs::tests::with_client_game(|client| {
+                    client.add_hook_panic_toasts();
+                    assert_eq!(client.client.toast_manager.queued.len(), 1);
+                    let Some(sunrise_client_gameplay::game::toast_manager::Toast::Diagnostic {
+                        toast,
+                        ..
+                    }) = client.client.toast_manager.queued.front()
+                    else {
+                        panic!("expected one shared hook error toast");
+                    };
+                    assert_eq!(
+                        toast.message.as_ref().unwrap().component(),
+                        serde_json::json!({
+                            "translate": "sunrise.mods.hook_panic.description",
+                            "with": [{"text": "movemod"}, {"text": "menu_quick_move"}],
+                        })
+                    );
+                });
             });
         });
     });
 }
 
 fn mod_entity_at<'a>(
-    game: &'a sunrise_gameplay::game::ServerGame<'_>,
+    _game: &'a sunrise_gameplay::game::ServerGame<'_>,
+    lp: &'a sunrise_gameplay::game::server_side::ServerTurn,
     pos: (i32, i32, i32),
 ) -> &'a ModBlockEntity {
-    let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get(&pos) else {
+    let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&pos) else {
         panic!("live resident block entity missing at {pos:?}");
     };
     entity.as_ref()
@@ -1250,132 +1309,152 @@ fn menu_button_validates_writes_and_contains_panics_on_live_resident_block_entit
     sunrise_level::containers::with_mod_menu_types(menus, || {
         with_publication_mods(|| {
             with_guests(|game| {
-                open_depot(game);
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                let cobble = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:cobblestone")
-                    .unwrap();
-                game.world.set(POS.0, POS.1, POS.2, stone).unwrap();
-                game.world
-                    .set(SECOND.0, SECOND.1, SECOND.2, cobble)
-                    .unwrap();
-                game.world.block_entities.set_mod_containers(
-                    [
-                        (
-                            stone.0,
-                            Arc::new(ModContainer {
-                                slots: 9,
-                                menu: Some(DEPOT_MENU.into()),
+                game.with_turn(|game, lp| {
+                    open_depot(game, lp);
+                    let stone = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:stone")
+                        .unwrap();
+                    let cobble = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:cobblestone")
+                        .unwrap();
+                    lp.common.lv.world.set(POS.0, POS.1, POS.2, stone).unwrap();
+                    lp.common
+                        .lv
+                        .world
+                        .set(SECOND.0, SECOND.1, SECOND.2, cobble)
+                        .unwrap();
+                    lp.common.lv.world.block_entities.set_mod_containers(
+                        [
+                            (
+                                stone.0,
+                                Arc::new(ModContainer {
+                                    slots: 9,
+                                    menu: Some(DEPOT_MENU.into()),
+                                    ..Default::default()
+                                }),
+                            ),
+                            (
+                                cobble.0,
+                                Arc::new(ModContainer {
+                                    slots: 9,
+                                    menu: Some(HEALTHY_MENU.into()),
+                                    ..Default::default()
+                                }),
+                            ),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    );
+                    lp.common.lv.world.block_entities.insert(
+                        POS,
+                        BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                            "movemod:depot".into(),
+                            ModBlockEntityFields {
+                                items: vec![None; 9],
+                                data: vec![7],
                                 ..Default::default()
-                            }),
-                        ),
-                        (
-                            cobble.0,
-                            Arc::new(ModContainer {
-                                slots: 9,
-                                menu: Some(HEALTHY_MENU.into()),
+                            },
+                        ))),
+                    );
+                    lp.common.lv.world.block_entities.insert(
+                        SECOND,
+                        BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                            "healthy_menu:depot".into(),
+                            ModBlockEntityFields {
+                                items: vec![None; 9],
+                                data: vec![11],
                                 ..Default::default()
-                            }),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect(),
-                );
-                game.world.block_entities.insert(
-                    POS,
-                    BlockEntity::Mod(Box::new(ModBlockEntity::new(
-                        "movemod:depot".into(),
-                        ModBlockEntityFields {
-                            items: vec![None; 9],
-                            data: vec![7],
-                            ..Default::default()
-                        },
-                    ))),
-                );
-                game.world.block_entities.insert(
-                    SECOND,
-                    BlockEntity::Mod(Box::new(ModBlockEntity::new(
-                        "healthy_menu:depot".into(),
-                        ModBlockEntityFields {
-                            items: vec![None; 9],
-                            data: vec![11],
-                            ..Default::default()
-                        },
-                    ))),
-                );
-                let context_at = |pos: (i32, i32, i32)| mod_api::item::menu::MenuButtonContext {
-                    player: 12,
-                    player_entity_id: 1,
-                    pos: Some([pos.0, pos.1, pos.2]),
-                    id: 3,
-                };
-                let mut carried = Some(ItemStack::new("minecraft:stick", 3));
-                BUTTONS.set(0);
-                BUTTON_ENTITIES.set(0);
+                            },
+                        ))),
+                    );
+                    let context_at =
+                        |pos: (i32, i32, i32)| mod_api::item::menu::MenuButtonContext {
+                            player: 12,
+                            player_entity_id: 1,
+                            pos: Some([pos.0, pos.1, pos.2]),
+                            id: 3,
+                        };
+                    let mut carried = Some(ItemStack::new("minecraft:stick", 3));
+                    BUTTONS.set(0);
+                    BUTTON_ENTITIES.set(0);
 
-                // A panic inside `event.subject.transaction(...)` rolls back subject + world edits
-                // together, restores `carried`, and records the hook panic.
-                script(Script {
-                    change_cursor: true,
-                    transactional_panic: true,
-                    ..Script::default()
-                });
-                game.mod_menu_button(DEPOT_MENU, context_at(POS), None, Some(POS), &mut carried);
-                assert_eq!(BUTTONS.get(), 1);
-                assert_eq!(BUTTON_ENTITIES.get(), 1);
-                assert_eq!(mod_entity_at(game, POS).data, [7]);
-                assert!(!mod_entity_at(game, POS).has_client_update_fields());
-                assert_eq!(inventory(game, 20), 0);
-                assert!(game.transactions.is_empty());
-                assert_eq!(carried, Some(ItemStack::new("minecraft:stick", 3)));
-                assert_eq!(
-                    mod_api::__private::take_hook_panics(),
-                    [mod_api::__private::HookPanicReport {
-                        mod_id: "movemod",
-                        hook: "menu_button",
-                    }]
-                );
+                    // A panic inside `event.subject.transaction(...)` rolls back subject + world edits
+                    // together, restores `carried`, and records the hook panic.
+                    script(Script {
+                        change_cursor: true,
+                        transactional_panic: true,
+                        ..Script::default()
+                    });
+                    game.mod_menu_button(
+                        lp,
+                        DEPOT_MENU,
+                        context_at(POS),
+                        None,
+                        Some(POS),
+                        &mut carried,
+                    );
+                    assert_eq!(BUTTONS.get(), 1);
+                    assert_eq!(BUTTON_ENTITIES.get(), 1);
+                    assert_eq!(mod_entity_at(game, lp, POS).data, [7]);
+                    assert!(!mod_entity_at(game, lp, POS).has_client_update_fields());
+                    assert_eq!(inventory(game, 20), 0);
+                    assert!(game.transactions.is_empty());
+                    assert_eq!(carried, Some(ItemStack::new("minecraft:stick", 3)));
+                    assert_eq!(
+                        mod_api::__private::take_hook_panics(),
+                        [mod_api::__private::HookPanicReport {
+                            mod_id: "movemod",
+                            hook: "menu_button",
+                        }]
+                    );
 
-                // The failed owner is disabled for subsequent button presses. A healthy button
-                // callback's cursor edit survives a failure in the separate contents_changed hook.
-                script(Script {
-                    change_cursor: true,
-                    write_update: true,
-                    panic_in_contents_changed: true,
-                    ..Script::default()
+                    // The failed owner is disabled for subsequent button presses. A healthy button
+                    // callback's cursor edit survives a failure in the separate contents_changed hook.
+                    script(Script {
+                        change_cursor: true,
+                        write_update: true,
+                        panic_in_contents_changed: true,
+                        ..Script::default()
+                    });
+                    game.mod_menu_button(
+                        lp,
+                        DEPOT_MENU,
+                        context_at(POS),
+                        None,
+                        Some(POS),
+                        &mut carried,
+                    );
+                    assert_eq!(BUTTONS.get(), 1);
+                    assert_eq!(mod_entity_at(game, lp, POS).data, [7]);
+                    game.mod_menu_button(
+                        lp,
+                        HEALTHY_MENU,
+                        context_at(SECOND),
+                        None,
+                        Some(SECOND),
+                        &mut carried,
+                    );
+                    // This menu dispatches only to its owner. The nested panic is from the
+                    // separate contents_changed callback; it is not a second menu-button call.
+                    assert_eq!(BUTTONS.get(), 2);
+                    assert_eq!(BUTTON_ENTITIES.get(), 2);
+                    assert_eq!(mod_entity_at(game, lp, SECOND).data, [42]);
+                    assert!(mod_entity_at(game, lp, SECOND).has_client_update_fields());
+                    assert_eq!(carried, Some(ItemStack::new("minecraft:gold_ingot", 1)));
+                    assert_eq!(
+                        mod_api::__private::take_hook_panics(),
+                        [mod_api::__private::HookPanicReport {
+                            mod_id: "healthy_menu",
+                            hook: "contents_changed",
+                        }]
+                    );
                 });
-                game.mod_menu_button(DEPOT_MENU, context_at(POS), None, Some(POS), &mut carried);
-                assert_eq!(BUTTONS.get(), 1);
-                assert_eq!(mod_entity_at(game, POS).data, [7]);
-                game.mod_menu_button(
-                    HEALTHY_MENU,
-                    context_at(SECOND),
-                    None,
-                    Some(SECOND),
-                    &mut carried,
-                );
-                // This menu dispatches only to its owner. The nested panic is from the
-                // separate contents_changed callback; it is not a second menu-button call.
-                assert_eq!(BUTTONS.get(), 2);
-                assert_eq!(BUTTON_ENTITIES.get(), 2);
-                assert_eq!(mod_entity_at(game, SECOND).data, [42]);
-                assert!(mod_entity_at(game, SECOND).has_client_update_fields());
-                assert_eq!(carried, Some(ItemStack::new("minecraft:gold_ingot", 1)));
-                assert_eq!(
-                    mod_api::__private::take_hook_panics(),
-                    [mod_api::__private::HookPanicReport {
-                        mod_id: "healthy_menu",
-                        hook: "contents_changed",
-                    }]
-                );
             });
         });
     });
@@ -1386,120 +1465,127 @@ fn menu_button_validates_writes_and_contains_panics_on_live_resident_block_entit
 fn menu_quick_move_validates_writes_and_contains_panics_on_live_resident_block_entity() {
     with_publication_mods(|| {
         with_depot_guests(|game| {
-            let window = open_depot(game);
-            let stone = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:stone")
-                .unwrap();
-            game.world.set(SECOND.0, SECOND.1, SECOND.2, stone).unwrap();
-            let mut healthy_fields = ModBlockEntityFields {
-                items: vec![None; 9],
-                ..Default::default()
-            };
-            healthy_fields.items[0] = Some(ItemStack::new("minecraft:stone", 10));
-            game.world.block_entities.insert(
-                SECOND,
-                BlockEntity::Mod(Box::new(ModBlockEntity::new(
-                    "healthy_menu:depot".into(),
-                    healthy_fields,
-                ))),
-            );
+            game.with_turn(|game, lp| {
+                let window = open_depot(game, lp);
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .set(SECOND.0, SECOND.1, SECOND.2, stone)
+                    .unwrap();
+                let mut healthy_fields = ModBlockEntityFields {
+                    items: vec![None; 9],
+                    ..Default::default()
+                };
+                healthy_fields.items[0] = Some(ItemStack::new("minecraft:stone", 10));
+                lp.common.lv.world.block_entities.insert(
+                    SECOND,
+                    BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                        "healthy_menu:depot".into(),
+                        healthy_fields,
+                    ))),
+                );
 
-            // Invalid boundary write and oversized remainder leave the live resident entity untouched.
-            script(Script {
-                invalid: true,
-                ..Script::default()
+                // Invalid boundary write and oversized remainder leave the live resident entity untouched.
+                script(Script {
+                    invalid: true,
+                    ..Script::default()
+                });
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(
+                    mod_entity_at(game, lp, POS).items[0],
+                    Some(ItemStack::new("minecraft:stone", 10))
+                );
+                assert!(
+                    mod_entity_at(game, lp, POS).items[1..3]
+                        .iter()
+                        .all(Option::is_none)
+                );
+                assert!(!mod_entity_at(game, lp, POS).has_client_update_fields());
+
+                // A panic inside `subject.transaction(...)` rolls back subject + world edits together,
+                // discards the remainder/handled outputs, and disables `"movemod"` for `menu_quick_move`.
+                script(Script {
+                    write_update: true,
+                    transactional_panic: true,
+                    ..Script::default()
+                });
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(
+                    mod_entity_at(game, lp, POS).items[0],
+                    Some(ItemStack::new("minecraft:stone", 10))
+                );
+                assert!(
+                    mod_entity_at(game, lp, POS).items[1..3]
+                        .iter()
+                        .all(Option::is_none)
+                );
+                assert!(!mod_entity_at(game, lp, POS).has_client_update_fields());
+                assert_eq!(inventory(game, 20), 0);
+                assert!(game.transactions.is_empty());
+                assert_eq!(
+                    mod_api::__private::take_hook_panics(),
+                    [mod_api::__private::HookPanicReport {
+                        mod_id: "movemod",
+                        hook: "menu_quick_move",
+                    }]
+                );
+
+                // Subsequent shift-clicks on `"movemod:depot"` skip the disabled listener and fall
+                // through to vanilla routing.
+                let edits = Script {
+                    take: true,
+                    write_update: true,
+                    ..Script::default()
+                };
+                script(edits.clone());
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                assert_eq!(DISPATCHES.get(), 0);
+                assert_eq!(mod_entity_at(game, lp, POS).items[0], None);
+                assert!(
+                    mod_entity_at(game, lp, POS).items[1..3]
+                        .iter()
+                        .all(Option::is_none)
+                );
+
+                // A healthy owner's block entity still runs `menu_quick_move` in place.
+                let host = game.server.lan.as_mut().unwrap();
+                host.hub.open_container(
+                    &lp.common.lv.world,
+                    12,
+                    "minecraft:generic_9x1",
+                    sunrise_core::nbt::Tag::String("healthy".into()),
+                    SECOND,
+                    Slots::Block(SECOND),
+                    vec![None; 9],
+                    None,
+                    &mut game.server.players,
+                );
+                let healthy_window = host.hub.guests[0].menu.as_ref().unwrap().window;
+                script(edits);
+                game.lan_guest_packet(lp, 12, container_click(healthy_window, 0, 1));
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(
+                    mod_entity_at(game, lp, SECOND).items[0],
+                    Some(ItemStack::new("minecraft:stone", 1))
+                );
+                assert_eq!(
+                    mod_entity_at(game, lp, SECOND).items[1],
+                    Some(ItemStack::new("minecraft:stone", 4))
+                );
+                assert_eq!(
+                    mod_entity_at(game, lp, SECOND).items[2],
+                    Some(ItemStack::new("minecraft:stone", 5))
+                );
+                assert!(mod_entity_at(game, lp, SECOND).has_client_update_fields());
             });
-            game.lan_guest_packet(12, container_click(window, 0, 1));
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(
-                mod_entity_at(game, POS).items[0],
-                Some(ItemStack::new("minecraft:stone", 10))
-            );
-            assert!(
-                mod_entity_at(game, POS).items[1..3]
-                    .iter()
-                    .all(Option::is_none)
-            );
-            assert!(!mod_entity_at(game, POS).has_client_update_fields());
-
-            // A panic inside `subject.transaction(...)` rolls back subject + world edits together,
-            // discards the remainder/handled outputs, and disables `"movemod"` for `menu_quick_move`.
-            script(Script {
-                write_update: true,
-                transactional_panic: true,
-                ..Script::default()
-            });
-            game.lan_guest_packet(12, container_click(window, 0, 1));
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(
-                mod_entity_at(game, POS).items[0],
-                Some(ItemStack::new("minecraft:stone", 10))
-            );
-            assert!(
-                mod_entity_at(game, POS).items[1..3]
-                    .iter()
-                    .all(Option::is_none)
-            );
-            assert!(!mod_entity_at(game, POS).has_client_update_fields());
-            assert_eq!(inventory(game, 20), 0);
-            assert!(game.transactions.is_empty());
-            assert_eq!(
-                mod_api::__private::take_hook_panics(),
-                [mod_api::__private::HookPanicReport {
-                    mod_id: "movemod",
-                    hook: "menu_quick_move",
-                }]
-            );
-
-            // Subsequent shift-clicks on `"movemod:depot"` skip the disabled listener and fall
-            // through to vanilla routing.
-            let edits = Script {
-                take: true,
-                write_update: true,
-                ..Script::default()
-            };
-            script(edits.clone());
-            game.lan_guest_packet(12, container_click(window, 0, 1));
-            assert_eq!(DISPATCHES.get(), 0);
-            assert_eq!(mod_entity_at(game, POS).items[0], None);
-            assert!(
-                mod_entity_at(game, POS).items[1..3]
-                    .iter()
-                    .all(Option::is_none)
-            );
-
-            // A healthy owner's block entity still runs `menu_quick_move` in place.
-            let host = game.server.lan.as_mut().unwrap();
-            host.hub.open_container(
-                &game.common.world,
-                12,
-                "minecraft:generic_9x1",
-                sunrise_core::nbt::Tag::String("healthy".into()),
-                SECOND,
-                Slots::Block(SECOND),
-                vec![None; 9],
-                None,
-            );
-            let healthy_window = host.hub.guests[0].menu.as_ref().unwrap().window;
-            script(edits);
-            game.lan_guest_packet(12, container_click(healthy_window, 0, 1));
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(
-                mod_entity_at(game, SECOND).items[0],
-                Some(ItemStack::new("minecraft:stone", 1))
-            );
-            assert_eq!(
-                mod_entity_at(game, SECOND).items[1],
-                Some(ItemStack::new("minecraft:stone", 4))
-            );
-            assert_eq!(
-                mod_entity_at(game, SECOND).items[2],
-                Some(ItemStack::new("minecraft:stone", 5))
-            );
-            assert!(mod_entity_at(game, SECOND).has_client_update_fields());
         });
     });
 }
@@ -1509,38 +1595,45 @@ fn menu_quick_move_validates_writes_and_contains_panics_on_live_resident_block_e
 fn a_stale_quick_move_restores_the_original_source_and_menu_without_fallback() {
     with_publication_mods(|| {
         with_live_depot_guests(|game| {
-            game.build_registries();
-            let _serving = sunrise_gameplay::game::server_side::integrated::tests::install_serving(
-                game, false,
-            );
-            for (handled, reopen) in [(true, false), (false, false), (true, true)] {
-                let window = open_live_depot(game);
-                let holder = game.world.block_entities.identity(POS).unwrap();
-                let generation = game.server.lan.as_ref().unwrap().hub.guests[0].menu_generation;
-                // The source is removed using the journal, with and without a new menu.
-                // Neither a proposed remainder, a take callback nor ordinary routing can
-                // settle this stale move. The inventory and original window roll back too.
-                script(Script {
-                    write_dirt: true,
-                    remove_backing: true,
-                    handle_replace: handled,
-                    remove_and_reopen: reopen,
-                    ..Script::default()
-                });
-                game.lan_guest_packet(12, container_click(window, 0, 1));
-                assert_eq!(DISPATCHES.get(), 1);
-                assert_eq!(TAKE.get(), None);
-                assert_eq!(game.world.block_entities.identity(POS), Some(holder));
-                assert_eq!(depot(game), (10, 0, 0, 0));
-                let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
-                assert!(guest.inventory.iter().all(Option::is_none));
-                assert_eq!(guest.menu_generation, generation);
-                assert_eq!(
-                    guest.menu.as_ref().map(|m| (m.window, m.slots)),
-                    Some((window, Slots::Block(POS)))
-                );
-                assert!(game.transactions.is_empty());
-            }
+            game.with_turn(|game, lp| {
+                game.build_registries();
+                let _serving =
+                    sunrise_gameplay::game::server_side::integrated::tests::install_serving(
+                        game, false,
+                    );
+                for (handled, reopen) in [(true, false), (false, false), (true, true)] {
+                    let window = open_live_depot(game, lp);
+                    let holder = lp.common.lv.world.block_entities.identity(POS).unwrap();
+                    let generation =
+                        game.server.lan.as_ref().unwrap().hub.guests[0].menu_generation;
+                    // The source is removed using the journal, with and without a new menu.
+                    // Neither a proposed remainder, a take callback nor ordinary routing can
+                    // settle this stale move. The inventory and original window roll back too.
+                    script(Script {
+                        write_dirt: true,
+                        remove_backing: true,
+                        handle_replace: handled,
+                        remove_and_reopen: reopen,
+                        ..Script::default()
+                    });
+                    game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                    assert_eq!(DISPATCHES.get(), 1);
+                    assert_eq!(TAKE.get(), None);
+                    assert_eq!(
+                        lp.common.lv.world.block_entities.identity(POS),
+                        Some(holder)
+                    );
+                    assert_eq!(depot(game, lp), (10, 0, 0, 0));
+                    let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                    assert!(guest_common(game).inventory.iter().all(Option::is_none));
+                    assert_eq!(guest.menu_generation, generation);
+                    assert_eq!(
+                        guest.menu.as_ref().map(|m| (m.window, m.slots)),
+                        Some((window, Slots::Block(POS)))
+                    );
+                    assert!(game.transactions.is_empty());
+                }
+            })
         });
     });
 }
@@ -1616,21 +1709,23 @@ fn with_quick_move_observer(test: impl FnOnce(&QuickMoveObserver)) {
 fn a_handled_quick_move_notifies_contents_after_settling_the_source() {
     with_quick_move_observer(|observer| {
         with_depot_guests(|game| {
-            let window = open_depot(game);
-            observer.0.lock().unwrap().clear();
-            script(Script {
-                take: true,
-                ..Script::default()
-            });
-            game.lan_guest_packet(12, container_click(window, 0, 1));
+            game.with_turn(|game, lp| {
+                let window = open_depot(game, lp);
+                observer.0.lock().unwrap().clear();
+                script(Script {
+                    take: true,
+                    ..Script::default()
+                });
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
 
-            assert_eq!(
-                observer.0.lock().unwrap().as_slice(),
-                [QuickMoveNotice {
-                    at: [1, 64, 1],
-                    source_slots: [1, 4, 5],
-                }]
-            );
+                assert_eq!(
+                    observer.0.lock().unwrap().as_slice(),
+                    [QuickMoveNotice {
+                        at: [1, 64, 1],
+                        source_slots: [1, 4, 5],
+                    }]
+                );
+            });
         });
     });
 }
@@ -1640,30 +1735,32 @@ fn a_handled_quick_move_notifies_contents_after_settling_the_source() {
 fn a_handled_items_quick_move_notifies_the_destination_after_settling_the_source() {
     with_quick_move_observer(|observer| {
         with_depot_guests(|game| {
-            let window = open_depot(game);
-            second_block(game);
-            observer.0.lock().unwrap().clear();
-            script(Script {
-                cross: true,
-                handle_cross: true,
-                ..Script::default()
-            });
-            game.lan_guest_packet(12, container_click(window, 0, 1));
+            game.with_turn(|game, lp| {
+                let window = open_depot(game, lp);
+                second_block(game, lp);
+                observer.0.lock().unwrap().clear();
+                script(Script {
+                    cross: true,
+                    handle_cross: true,
+                    ..Script::default()
+                });
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
 
-            assert_eq!(stone_everywhere(game), (6, 4, 0));
-            assert_eq!(
-                observer.0.lock().unwrap().as_slice(),
-                [
-                    QuickMoveNotice {
-                        at: [2, 64, 1],
-                        source_slots: [6, 0, 0]
-                    },
-                    QuickMoveNotice {
-                        at: [1, 64, 1],
-                        source_slots: [6, 0, 0]
-                    },
-                ]
-            );
+                assert_eq!(stone_everywhere(game, lp), (6, 4, 0));
+                assert_eq!(
+                    observer.0.lock().unwrap().as_slice(),
+                    [
+                        QuickMoveNotice {
+                            at: [2, 64, 1],
+                            source_slots: [6, 0, 0]
+                        },
+                        QuickMoveNotice {
+                            at: [1, 64, 1],
+                            source_slots: [6, 0, 0]
+                        },
+                    ]
+                );
+            });
         });
     });
 }
@@ -1673,29 +1770,31 @@ fn a_handled_items_quick_move_notifies_the_destination_after_settling_the_source
 fn an_explicit_quick_move_destination_notice_does_not_reenter_after_a_self_write() {
     with_quick_move_observer(|observer| {
         with_depot_guests(|game| {
-            let window = open_depot(game);
-            second_block(game);
-            script(Script {
-                take: true,
-                notify_destination: true,
-                ..Script::default()
-            });
-            game.lan_guest_packet(12, container_click(window, 0, 1));
+            game.with_turn(|game, lp| {
+                let window = open_depot(game, lp);
+                second_block(game, lp);
+                script(Script {
+                    take: true,
+                    notify_destination: true,
+                    ..Script::default()
+                });
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
 
-            assert_eq!(stone_everywhere(game), (10, 2, 0));
-            assert_eq!(
-                observer.0.lock().unwrap().as_slice(),
-                [
-                    QuickMoveNotice {
-                        at: [2, 64, 1],
-                        source_slots: [10, 0, 0],
-                    },
-                    QuickMoveNotice {
-                        at: [1, 64, 1],
-                        source_slots: [1, 4, 5],
-                    },
-                ]
-            );
+                assert_eq!(stone_everywhere(game, lp), (10, 2, 0));
+                assert_eq!(
+                    observer.0.lock().unwrap().as_slice(),
+                    [
+                        QuickMoveNotice {
+                            at: [2, 64, 1],
+                            source_slots: [10, 0, 0],
+                        },
+                        QuickMoveNotice {
+                            at: [1, 64, 1],
+                            source_slots: [1, 4, 5],
+                        },
+                    ]
+                );
+            });
         });
     });
 }
@@ -1705,32 +1804,41 @@ fn an_explicit_quick_move_destination_notice_does_not_reenter_after_a_self_write
 fn a_quick_move_does_not_notify_a_replaced_items_destination_or_its_watchers() {
     with_quick_move_observer(|observer| {
         with_depot_guests(|game| {
-            game.build_registries();
-            let window = open_depot(game);
-            second_block(game);
-            let before = game.world.block_entities.identity(SECOND).unwrap();
-            let level = game.native_level_here().unwrap();
-            game.block_entity(level, [1, 64, 1])
-                .unwrap()
-                .watch_contents(game, mod_api::BlockPos::new(2, 64, 1), true)
-                .unwrap();
-            script(Script {
-                cross: true,
-                handle_cross: true,
-                replace_destination: true,
-                ..Script::default()
-            });
-            game.lan_guest_packet(12, container_click(window, 0, 1));
+            game.with_turn(|game, lp| {
+                game.build_registries();
+                let window = open_depot(game, lp);
+                second_block(game, lp);
+                let before = lp.common.lv.world.block_entities.identity(SECOND).unwrap();
+                let level = game.native_level_here(lp).unwrap();
+                game.block_entity(lp, level, [1, 64, 1])
+                    .unwrap()
+                    .watch_contents(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        mod_api::BlockPos::new(2, 64, 1),
+                        true,
+                    )
+                    .unwrap();
+                script(Script {
+                    cross: true,
+                    handle_cross: true,
+                    replace_destination: true,
+                    ..Script::default()
+                });
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
 
-            assert_ne!(game.world.block_entities.identity(SECOND).unwrap(), before);
-            assert_eq!(stone_everywhere(game), (6, 10, 0));
-            assert_eq!(
-                observer.0.lock().unwrap().as_slice(),
-                [QuickMoveNotice {
-                    at: [1, 64, 1],
-                    source_slots: [6, 0, 0],
-                }]
-            );
+                assert_ne!(
+                    lp.common.lv.world.block_entities.identity(SECOND).unwrap(),
+                    before
+                );
+                assert_eq!(stone_everywhere(game, lp), (6, 10, 0));
+                assert_eq!(
+                    observer.0.lock().unwrap().as_slice(),
+                    [QuickMoveNotice {
+                        at: [1, 64, 1],
+                        source_slots: [6, 0, 0],
+                    }]
+                );
+            });
         });
     });
 }
@@ -1740,27 +1848,29 @@ fn a_quick_move_does_not_notify_a_replaced_items_destination_or_its_watchers() {
 fn a_nested_contents_panic_does_not_reject_an_unanswered_quick_move() {
     with_quick_move_observer(|_| {
         with_depot_guests(|game| {
-            let window = open_depot(game);
-            second_block(game);
-            script(Script {
-                panic_in_contents_changed: true,
-                ..Script::default()
-            });
-            game.lan_guest_packet(12, container_click(window, 0, 1));
+            game.with_turn(|game, lp| {
+                let window = open_depot(game, lp);
+                second_block(game, lp);
+                script(Script {
+                    panic_in_contents_changed: true,
+                    ..Script::default()
+                });
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
 
-            assert_eq!(
-                DISPATCHES.get(),
-                1,
-                "the notice must originate in the listener"
-            );
-            assert_eq!(stone_everywhere(game), (0, 0, 10));
-            assert_eq!(
-                mod_api::__private::take_hook_panics(),
-                [mod_api::__private::HookPanicReport {
-                    mod_id: "movemod",
-                    hook: "contents_changed",
-                }]
-            );
+                assert_eq!(
+                    DISPATCHES.get(),
+                    1,
+                    "the notice must originate in the listener"
+                );
+                assert_eq!(stone_everywhere(game, lp), (0, 0, 10));
+                assert_eq!(
+                    mod_api::__private::take_hook_panics(),
+                    [mod_api::__private::HookPanicReport {
+                        mod_id: "movemod",
+                        hook: "contents_changed",
+                    }]
+                );
+            });
         });
     });
 }
@@ -1812,22 +1922,24 @@ fn a_later_part_can_handle_the_same_quick_move_after_a_panic() {
         mod_platform::testing::with_mods(mods.clone(), || {
             sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
             with_depot_guests(|game| {
-                let window = open_depot(game);
-                script(Script {
-                    take: true,
-                    ..Script::default()
-                });
-                game.lan_guest_packet(12, container_click(window, 0, 1));
+                game.with_turn(|game, lp| {
+                    let window = open_depot(game, lp);
+                    script(Script {
+                        take: true,
+                        ..Script::default()
+                    });
+                    game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
 
-                assert_eq!(depot(game), (1, 4, 5, 0));
-                assert_eq!(mod_entity_at(game, POS).items[3], None);
-                assert_eq!(
-                    mod_api::__private::take_hook_panics(),
-                    [mod_api::__private::HookPanicReport {
-                        mod_id: "movemod",
-                        hook: "menu_quick_move",
-                    }]
-                );
+                    assert_eq!(depot(game, lp), (1, 4, 5, 0));
+                    assert_eq!(mod_entity_at(game, lp, POS).items[3], None);
+                    assert_eq!(
+                        mod_api::__private::take_hook_panics(),
+                        [mod_api::__private::HookPanicReport {
+                            mod_id: "movemod",
+                            hook: "menu_quick_move",
+                        }]
+                    );
+                });
             });
         });
     });
@@ -1896,17 +2008,18 @@ fn a_handled_quick_move_take_panic_after_live_slot_write_still_publishes_content
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_live_depot_guests(|game| {
-            let window = open_live_depot(game);
+            game.with_turn(|game, lp| {
+            let window = open_live_depot(game, lp);
             notices.store(0, Ordering::Relaxed);
-            game.lan_guest_packet(12, container_click(window, 0, 1));
+            game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
 
             assert_eq!(
-                mod_entity_at(game, POS).items[0],
+                mod_entity_at(game, lp, POS).items[0],
                 Some(ItemStack::new("minecraft:stone", 6)),
                 "earlier quick-move remainder survives"
             );
             assert_eq!(
-                mod_entity_at(game, POS).items[4],
+                mod_entity_at(game, lp, POS).items[4],
                 Some(ItemStack::new("minecraft:dirt", 3)),
                 "live slot edit outside an explicit transaction survives the take panic"
             );
@@ -1924,6 +2037,7 @@ fn a_handled_quick_move_take_panic_after_live_slot_write_still_publishes_content
                 }]
             );
         });
+        });
     });
 }
 
@@ -1933,11 +2047,13 @@ fn a_mod_quick_move_no_mod_took_is_left_to_the_games_routing() {
     let run = || {
         let mut result = None;
         with_depot_guests(|game| {
-            let window = open_depot(game);
-            script(Script::default());
-            game.lan_guest_packet(12, container_click(window, 0, 1));
-            assert!(game.transactions.is_empty());
-            result = Some(depot(game));
+            game.with_turn(|game, lp| {
+                let window = open_depot(game, lp);
+                script(Script::default());
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                assert!(game.transactions.is_empty());
+                result = Some(depot(game, lp));
+            });
         });
         result.unwrap()
     };
@@ -1960,29 +2076,31 @@ fn a_mod_quick_move_no_mod_took_is_left_to_the_games_routing() {
 fn an_untaken_quick_move_discards_its_transfer_and_routes_once() {
     with_mod(|| {
         with_depot_guests(|game| {
-            let window = open_depot(game);
-            second_block(game);
-            // The listener moves 4 into the second block and leaves 6 in the proposed source,
-            // but returns unhandled. Roll its transfer back before normal routing moves the 10.
-            script(Script {
-                cross: true,
-                ..Script::default()
-            });
-            game.lan_guest_packet(12, container_click(window, 0, 1));
-            assert_eq!(DISPATCHES.get(), 1);
-            assert_eq!(IN_ACTION.with(|a| a.borrow().clone()), [true]);
-            assert_eq!(stone_everywhere(game), (0, 0, 10));
-            assert!(game.transactions.is_empty());
+            game.with_turn(|game, lp| {
+                let window = open_depot(game, lp);
+                second_block(game, lp);
+                // The listener moves 4 into the second block and leaves 6 in the proposed source,
+                // but returns unhandled. Roll its transfer back before normal routing moves the 10.
+                script(Script {
+                    cross: true,
+                    ..Script::default()
+                });
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                assert_eq!(DISPATCHES.get(), 1);
+                assert_eq!(IN_ACTION.with(|a| a.borrow().clone()), [true]);
+                assert_eq!(stone_everywhere(game, lp), (0, 0, 10));
+                assert!(game.transactions.is_empty());
 
-            // Aborting an enclosing transaction also undoes that click's normal routing.
-            let window = open_depot(game);
-            second_block(game);
-            game.storage_scope(|game, _| {
-                game.lan_guest_packet(12, container_click(window, 0, 1));
-                assert_eq!(stone_everywhere(game), (0, 0, 20));
-                ((), false)
+                // Aborting an enclosing transaction also undoes that click's normal routing.
+                let window = open_depot(game, lp);
+                second_block(game, lp);
+                game.storage_scope(lp, |game, lp, _| {
+                    game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                    assert_eq!(stone_everywhere(game, lp), (0, 0, 20));
+                    ((), false)
+                });
+                assert_eq!(stone_everywhere(game, lp), (10, 0, 10));
             });
-            assert_eq!(stone_everywhere(game), (10, 0, 10));
         });
     });
 }
@@ -1992,34 +2110,36 @@ fn an_untaken_quick_move_discards_its_transfer_and_routes_once() {
 fn a_handled_cross_block_move_fires_slot_take_and_contains_take_panics() {
     with_mod(|| {
         with_live_depot_guests(|game| {
-            for fail_take in [false, true] {
-                let window = open_live_depot(game);
-                second_block(game);
-                script(Script {
-                    cross: true,
-                    handle_cross: true,
-                    fail_take,
-                    ..Script::default()
-                });
-                game.lan_guest_packet(12, container_click(window, 0, 1));
-                assert_eq!(DISPATCHES.get(), 1);
-                assert_eq!(TAKE.get(), Some((4, 6)));
-                // The cross-block move committed before `menu_slot_take`; when `menu_slot_take`
-                // panics inside its own `subject.transaction(...)`, its transactional write is
-                // rolled back and the panic is contained without undoing the earlier move.
-                assert_eq!(stone_everywhere(game), (6, 4, 0));
-                assert_eq!(inventory(game, 20), 0);
-                assert!(game.transactions.is_empty());
-                if fail_take {
-                    assert_eq!(
-                        mod_api::__private::take_hook_panics(),
-                        [mod_api::__private::HookPanicReport {
-                            mod_id: "movemod",
-                            hook: "menu_slot_take",
-                        }]
-                    );
+            game.with_turn(|game, lp| {
+                for fail_take in [false, true] {
+                    let window = open_live_depot(game, lp);
+                    second_block(game, lp);
+                    script(Script {
+                        cross: true,
+                        handle_cross: true,
+                        fail_take,
+                        ..Script::default()
+                    });
+                    game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                    assert_eq!(DISPATCHES.get(), 1);
+                    assert_eq!(TAKE.get(), Some((4, 6)));
+                    // The cross-block move committed before `menu_slot_take`; when `menu_slot_take`
+                    // panics inside its own `subject.transaction(...)`, its transactional write is
+                    // rolled back and the panic is contained without undoing the earlier move.
+                    assert_eq!(stone_everywhere(game, lp), (6, 4, 0));
+                    assert_eq!(inventory(game, 20), 0);
+                    assert!(game.transactions.is_empty());
+                    if fail_take {
+                        assert_eq!(
+                            mod_api::__private::take_hook_panics(),
+                            [mod_api::__private::HookPanicReport {
+                                mod_id: "movemod",
+                                hook: "menu_slot_take",
+                            }]
+                        );
+                    }
                 }
-            }
+            })
         })
     });
 }
@@ -2030,15 +2150,18 @@ const STATUS_MENU: &str = "movemod:status_menu";
 
 /// Makes the depot at `POS` a mod container whose menu is `DEPOT_MENU`, so `mod_menu_at(POS)`
 /// names it.
-fn depot_container(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
+fn depot_container(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) {
     let state = game
         .pack
         .assets
         .registry
         .default_state("minecraft:stone")
         .unwrap();
-    game.world.set(POS.0, POS.1, POS.2, state).unwrap();
-    game.world.block_entities.set_mod_containers(
+    lp.common.lv.world.set(POS.0, POS.1, POS.2, state).unwrap();
+    lp.common.lv.world.block_entities.set_mod_containers(
         [(
             state.0,
             Arc::new(ModContainer {
@@ -2072,23 +2195,18 @@ fn a_quick_move_cannot_reach_a_player_slot_omitted_from_the_menu() {
         || {
             with_mod(|| {
                 with_depot_guests(|game| {
-                    let window = open_depot(game);
-                    game.server
-                        .lan
-                        .as_mut()
-                        .unwrap()
-                        .hub
-                        .guests
-                        .update(0, |guest| {
-                            guest.inventory[9] = Some(ItemStack::new("minecraft:stone", 10));
+                    game.with_turn(|game, lp| {
+                        let window = open_depot(game, lp);
+                        guest_common_mut(game).inventory[9] =
+                            Some(ItemStack::new("minecraft:stone", 10));
+                        script(Script {
+                            take: true,
+                            ..Script::default()
                         });
-                    script(Script {
-                        take: true,
-                        ..Script::default()
+                        game.lan_guest_packet(lp, 12, container_click(window, 9, 1));
+                        assert_eq!(DISPATCHES.get(), 0);
+                        assert_eq!(inventory(game, 9), 10);
                     });
-                    game.lan_guest_packet(12, container_click(window, 9, 1));
-                    assert_eq!(DISPATCHES.get(), 0);
-                    assert_eq!(inventory(game, 9), 10);
                 })
             })
         },
@@ -2127,187 +2245,197 @@ fn a_code_opened_menus_button_reaches_a_blocks_menu_button_only_for_its_menu_typ
     sunrise_level::containers::with_mod_menu_types(menus, || {
         with_mod(|| {
             with_guests(|game| {
-                let button = |game: &mut sunrise_gameplay::game::ServerGame<'_>, window, id| {
-                    game.lan_guest_packet(
-                        12,
-                        Serverbound::ContainerButtonClick(ContainerButtonClick {
-                            container: window,
-                            button: id,
+                game.with_turn(|game, lp| {
+                    let button = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                                  lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                                  window,
+                                  id| {
+                        game.lan_guest_packet(
+                            lp,
+                            12,
+                            Serverbound::ContainerButtonClick(ContainerButtonClick {
+                                container: window,
+                                button: id,
+                            }),
+                        );
+                    };
+                    BUTTONS.set(0);
+                    BUTTON_ENTITIES.set(0);
+                    BUTTON_POSITIONS.with(|positions| positions.borrow_mut().clear());
+                    let window = open_depot(game, lp);
+                    depot_container(game, lp);
+                    // The prepared protocol registry has no fixture mod IDs. Use the generic
+                    // window's protocol slot but give the server menu its actual mod owner.
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .update(0, |guest| {
+                            let menu = guest.menu.as_mut().unwrap();
+                            menu.registry_id = DEPOT_MENU.into();
+                            menu.mod_type = sunrise_level::containers::mod_menu_type(DEPOT_MENU);
+                        });
+                    button(game, lp, window, 99);
+                    assert_eq!(BUTTONS.get(), 0, "a menu rejects unsupported button IDs");
+                    button(game, lp, window + 1, 3);
+                    assert_eq!(BUTTONS.get(), 0, "a stale window has no button owner");
+                    button(game, lp, window, 3);
+                    assert_eq!(
+                        BUTTONS.get(),
+                        1,
+                        "the block's own menu reaches its menu_button"
+                    );
+                    assert_eq!(BUTTON_ENTITIES.get(), 1, "the block menu lends its entity");
+                    BUTTON_POSITIONS.with(|positions| {
+                        assert_eq!(
+                            positions.borrow().as_slice(),
+                            &[Some([POS.0, POS.1, POS.2])]
+                        );
+                    });
+                    guest_common_mut(game).carried = Some(ItemStack::new("minecraft:diamond", 2));
+                    SCRIPT.with(|script| {
+                        *script.borrow_mut() = Script {
+                            clear_cursor: true,
+                            ..Script::default()
+                        }
+                    });
+                    button(game, lp, window, 4);
+                    SCRIPT.with(|script| *script.borrow_mut() = Script::default());
+                    let common = guest_common(game);
+                    assert_eq!(
+                        common.carried, None,
+                        "a button can consume the carried stack"
+                    );
+                    assert!(
+                        !common.inventory.iter().flatten().any(|stack| {
+                            &*stack.item == "minecraft:diamond" && stack.count == 2
+                        })
+                    );
+                    assert_eq!(BUTTONS.get(), 2);
+                    assert_eq!(BUTTON_ENTITIES.get(), 2);
+                    // A slotless, code-opened menu routes by its live menu owner. A position hint
+                    // does not lend an entity; only Slots::Block does.
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .update(0, |guest| {
+                            guest.brand = "sunrise".into();
+                            guest.sender.menu_extra_rev =
+                                sunrise_protocol::menu_extra::LIVE_DATA_REVISION;
+                        });
+                    let player = game.player(lp, 12).unwrap();
+                    let key = register_test_menu(game, lp, STATUS_MENU);
+                    let menu = player
+                        .open_mod_menu(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            {
+                                let mut request = mod_api::ModMenuOpen::new(
+                                    key,
+                                    mod_api::Text::literal("Status"),
+                                );
+                                request.pos = Some([POS.0, POS.1, POS.2]);
+                                request.replace = mod_api::MenuReplace::InPlace;
+                                request
+                            },
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let window = menu
+                        .container_id(&sunrise_gameplay::game::server_side::ServerAtRef {
+                            g: game,
+                            lp: &*lp,
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        menu.slot_count(&sunrise_gameplay::game::server_side::ServerAtRef {
+                            g: game,
+                            lp: &*lp
                         }),
+                        Some(0)
                     );
-                };
-                BUTTONS.set(0);
-                BUTTON_ENTITIES.set(0);
-                BUTTON_POSITIONS.with(|positions| positions.borrow_mut().clear());
-                let window = open_depot(game);
-                depot_container(game);
-                // The prepared protocol registry has no fixture mod IDs. Use the generic
-                // window's protocol slot but give the server menu its actual mod owner.
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |guest| {
-                        let menu = guest.menu.as_mut().unwrap();
-                        menu.registry_id = DEPOT_MENU.into();
-                        menu.mod_type = sunrise_level::containers::mod_menu_type(DEPOT_MENU);
-                    });
-                button(game, window, 99);
-                assert_eq!(BUTTONS.get(), 0, "a menu rejects unsupported button IDs");
-                button(game, window + 1, 3);
-                assert_eq!(BUTTONS.get(), 0, "a stale window has no button owner");
-                button(game, window, 3);
-                assert_eq!(
-                    BUTTONS.get(),
-                    1,
-                    "the block's own menu reaches its menu_button"
-                );
-                assert_eq!(BUTTON_ENTITIES.get(), 1, "the block menu lends its entity");
-                BUTTON_POSITIONS.with(|positions| {
+                    button(game, lp, window, 3);
                     assert_eq!(
-                        positions.borrow().as_slice(),
-                        &[Some([POS.0, POS.1, POS.2])]
+                        BUTTONS.get(),
+                        3,
+                        "the menu type owns its button even without block backing"
                     );
-                });
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |guest| {
-                        guest.carried = Some(ItemStack::new("minecraft:diamond", 2));
-                    });
-                SCRIPT.with(|script| {
-                    *script.borrow_mut() = Script {
-                        clear_cursor: true,
-                        ..Script::default()
-                    }
-                });
-                button(game, window, 4);
-                SCRIPT.with(|script| *script.borrow_mut() = Script::default());
-                let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
-                assert_eq!(
-                    guest.carried, None,
-                    "a button can consume the carried stack"
-                );
-                assert!(
-                    !guest
-                        .inventory
-                        .iter()
-                        .flatten()
-                        .any(|stack| { &*stack.item == "minecraft:diamond" && stack.count == 2 })
-                );
-                assert_eq!(BUTTONS.get(), 2);
-                assert_eq!(BUTTON_ENTITIES.get(), 2);
-                // A slotless, code-opened menu routes by its live menu owner. A position hint
-                // does not lend an entity; only Slots::Block does.
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |guest| {
-                        guest.brand = "sunrise".into();
-                        guest.sender.menu_extra_rev =
-                            sunrise_protocol::menu_extra::LIVE_DATA_REVISION;
-                    });
-                let player = game.player(12).unwrap();
-                let key = register_test_menu(game, STATUS_MENU);
-                let menu = player
-                    .open_mod_menu(game, {
-                        let mut request =
-                            mod_api::ModMenuOpen::new(key, mod_api::Text::literal("Status"));
-                        request.pos = Some([POS.0, POS.1, POS.2]);
-                        request.replace = mod_api::MenuReplace::InPlace;
-                        request
-                    })
-                    .unwrap()
-                    .unwrap();
-                let window = menu.container_id(game).unwrap();
-                assert_eq!(menu.slot_count(game), Some(0));
-                button(game, window, 3);
-                assert_eq!(
-                    BUTTONS.get(),
-                    3,
-                    "the menu type owns its button even without block backing"
-                );
-                assert_eq!(
-                    BUTTON_ENTITIES.get(),
-                    2,
-                    "a code-opened menu's position alone does not lend the block entity"
-                );
-                BUTTON_POSITIONS.with(|positions| {
                     assert_eq!(
-                        positions.borrow().as_slice(),
-                        &[
-                            Some([POS.0, POS.1, POS.2]),
-                            Some([POS.0, POS.1, POS.2]),
-                            None,
-                        ],
-                        "a blockless menu supplies no position even if it has a screen hint"
+                        BUTTON_ENTITIES.get(),
+                        2,
+                        "a code-opened menu's position alone does not lend the block entity"
+                    );
+                    BUTTON_POSITIONS.with(|positions| {
+                        assert_eq!(
+                            positions.borrow().as_slice(),
+                            &[
+                                Some([POS.0, POS.1, POS.2]),
+                                Some([POS.0, POS.1, POS.2]),
+                                None,
+                            ],
+                            "a blockless menu supplies no position even if it has a screen hint"
+                        );
+                    });
+                    // Another menu type at that position (another mod's menu at a machine): not the
+                    // block's.
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .update(0, |guest| {
+                            guest.menu.as_mut().unwrap().registry_id = "test:native".into();
+                        });
+                    button(game, lp, window, 3);
+                    assert_eq!(
+                        BUTTONS.get(),
+                        3,
+                        "another menu type reaches no block's menu_button"
+                    );
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .update(0, |guest| {
+                            guest.menu.as_mut().unwrap().registry_id = STATUS_MENU.into();
+                        });
+                    guest_common_mut(game).carried = Some(ItemStack::new("minecraft:diamond", 2));
+                    SCRIPT.with(|script| {
+                        *script.borrow_mut() = Script {
+                            replace_menu: true,
+                            change_cursor: true,
+                            ..Script::default()
+                        }
+                    });
+                    button(game, lp, window, 4);
+                    SCRIPT.with(|script| *script.borrow_mut() = Script::default());
+                    assert_eq!(BUTTONS.get(), 4);
+                    assert_eq!(BUTTON_ENTITIES.get(), 2);
+                    let common = guest_common(game);
+                    assert_eq!(
+                        common.carried, None,
+                        "a cursor edit from the old menu cannot overwrite the replacement"
+                    );
+                    assert!(
+                        common.inventory.iter().flatten().any(|stack| {
+                            &*stack.item == "minecraft:diamond" && stack.count == 2
+                        }),
+                        "the returned cursor stack stays in the player's inventory"
+                    );
+                    assert!(
+                        !common.inventory.iter().flatten().any(|stack| {
+                            &*stack.item == "minecraft:gold_ingot" && stack.count == 1
+                        }),
+                        "the stale menu's explicit cursor edit is not applied"
                     );
                 });
-                // Another menu type at that position (another mod's menu at a machine): not the
-                // block's.
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |guest| {
-                        guest.menu.as_mut().unwrap().registry_id = "test:native".into();
-                    });
-                button(game, window, 3);
-                assert_eq!(
-                    BUTTONS.get(),
-                    3,
-                    "another menu type reaches no block's menu_button"
-                );
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |guest| {
-                        guest.menu.as_mut().unwrap().registry_id = STATUS_MENU.into();
-                        guest.carried = Some(ItemStack::new("minecraft:diamond", 2));
-                    });
-                SCRIPT.with(|script| {
-                    *script.borrow_mut() = Script {
-                        replace_menu: true,
-                        change_cursor: true,
-                        ..Script::default()
-                    }
-                });
-                button(game, window, 4);
-                SCRIPT.with(|script| *script.borrow_mut() = Script::default());
-                assert_eq!(BUTTONS.get(), 4);
-                assert_eq!(BUTTON_ENTITIES.get(), 2);
-                let guest = game.server.lan.as_ref().unwrap().hub.guest(12).unwrap();
-                assert_eq!(
-                    guest.carried, None,
-                    "a cursor edit from the old menu cannot overwrite the replacement"
-                );
-                assert!(
-                    guest
-                        .inventory
-                        .iter()
-                        .flatten()
-                        .any(|stack| { &*stack.item == "minecraft:diamond" && stack.count == 2 }),
-                    "the returned cursor stack stays in the player's inventory"
-                );
-                assert!(
-                    !guest.inventory.iter().flatten().any(|stack| {
-                        &*stack.item == "minecraft:gold_ingot" && stack.count == 1
-                    }),
-                    "the stale menu's explicit cursor edit is not applied"
-                );
             });
         })
     });
@@ -2335,162 +2463,160 @@ fn a_block_menu_click_commits_only_the_replacement_or_a_fresh_default() {
         || {
             with_mod(|| {
                 with_depot_guests(|game| {
-                    register_test_menu(game, DEPOT_MENU);
-                    place_depot(game, Some(DEPOT_MENU));
-                    second_block(game);
-                    game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                        g.brand = "sunrise".into();
-                        g.sender.menu_extra_rev = sunrise_protocol::menu_extra::LIVE_DATA_REVISION;
-                    });
-                    assert_eq!(
-                        game.open_block_menu(12, POS),
-                        sunrise_gameplay_common::game::lan_actions::MenuOpen::Opened
-                    );
-                    let menu = game.server.lan.as_ref().unwrap().hub.guests[0]
-                        .menu
-                        .as_ref()
-                        .unwrap();
-                    assert_eq!(menu.mod_type.unwrap().id, DEPOT_MENU);
-                    let window = menu.window;
-                    let content = |game: &sunrise_gameplay::game::ServerGame<'_>,
-                                   pos,
-                                   slot: usize| {
-                        let Some(BlockEntity::Mod(entity)) = game.world.block_entities.get(&pos)
-                        else {
-                            panic!("missing {pos:?}")
-                        };
-                        count(&entity.items[slot])
-                    };
-
-                    script(Script {
-                        clicked: Some(Flow::Cancel),
-                        write_other_block: true,
-                        ..Script::default()
-                    });
-                    game.lan_guest_packet(12, container_click(window, 0, 0));
-                    assert_eq!(decided(), 0);
-                    assert_eq!(content(game, POS, 0), 10);
-                    assert_eq!(content(game, SECOND, 0), 2);
-                    assert!(
-                        game.server.lan.as_ref().unwrap().hub.guests[0]
-                            .carried
-                            .is_none()
-                    );
-
-                    // A visible player inventory still does not include the offhand.
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let offhand = Some(ItemStack::new("minecraft:iron_ingot", 1));
-                    let hub = &mut game.server.lan.as_mut().unwrap().hub;
-                    hub.guests.update(0, |g| {
-                        let revision = g.sender.menu_extra_rev;
-                        g.sender = PlayerSender::new(tx, Arc::default());
-                        g.sender.menu_extra_rev = revision;
-                        g.offhand = offhand.clone();
-                    });
-                    let menu = hub.guests[0].menu.as_ref().unwrap();
-                    assert_eq!(menu.player_slots(), 36);
-                    let state = menu.state;
-                    let expected = hub.stack(&offhand);
-                    assert!(expected.is_some());
-                    script(Script {
-                        clicked: Some(Flow::Cancel),
-                        ..Script::default()
-                    });
-                    game.lan_guest_packet(
-                        12,
-                        Serverbound::ContainerClick(ContainerClick {
-                            container: window,
-                            state,
-                            slot: 0,
-                            button: 40,
-                            input: SWAP,
-                            changed: Vec::new(),
-                            carried: None,
-                        }),
-                    );
-                    assert_eq!(decided(), 0);
-                    assert_eq!(content(game, POS, 0), 10);
-                    assert_eq!(
-                        game.server.lan.as_ref().unwrap().hub.guests[0].offhand,
-                        offhand
-                    );
-                    let corrections: Vec<_> = rx
-                        .try_iter()
-                        .flat_map(|out| match out {
-                            Out::Packet(body) => vec![body],
-                            Out::Packets(bodies) => bodies,
-                            Out::Disconnect(_) => Vec::new(),
-                        })
-                        .filter_map(|body| {
-                            let mut reader = Reader::new(&body);
-                            let id = reader.varint().unwrap();
-                            match Clientbound::decode(id, reader.rest()).unwrap() {
-                                Clientbound::SetPlayerInventory(p) if p.slot == 40 => Some(p.item),
-                                _ => None,
-                            }
-                        })
-                        .collect();
-                    assert_eq!(corrections, [expected]);
-
-                    script(Script {
-                        clicked: Some(Flow::Continue),
-                        write_clicked_block: true,
-                        ..Script::default()
-                    });
-                    game.lan_guest_packet(12, container_click(window, 0, 0));
-                    assert_eq!(decided(), 0);
-                    assert_eq!(content(game, POS, 0), 0);
-                    assert_eq!(
-                        count(&game.server.lan.as_ref().unwrap().hub.guests[0].carried),
-                        12,
-                        "default click ran on the live menu after callback writes"
-                    );
-
-                    game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
-                        g.carried = None;
-                    });
-                    let Some(BlockEntity::Mod(depot)) = game.world.block_entities.get_mut(&POS)
-                    else {
-                        panic!("missing depot at {POS:?}");
-                    };
-                    depot.items[0] = Some(ItemStack::new("minecraft:stone", 10));
-
-                    script(Script {
-                        clicked: Some(Flow::Continue),
-                        write_other_block: true,
-                        take: true,
-                        invalid: true,
-                        ..Script::default()
-                    });
-                    game.lan_guest_packet(12, container_click(window, 0, 1));
-                    assert_eq!(decided(), 0);
-                    assert_eq!(DISPATCHES.get(), 1, "the quick-move listener was reached");
-                    IN_ACTION.with(|seen| {
+                    game.with_turn(|game, lp| {
+                        register_test_menu(game, lp, DEPOT_MENU);
+                        place_depot(game, lp, Some(DEPOT_MENU));
+                        second_block(game, lp);
+                        game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                            g.brand = "sunrise".into();
+                            g.sender.menu_extra_rev =
+                                sunrise_protocol::menu_extra::LIVE_DATA_REVISION;
+                        });
                         assert_eq!(
-                            *seen.borrow(),
-                            [true],
-                            "the quick move ran inside its own storage transaction"
+                            game.open_block_menu(lp, 12, POS),
+                            sunrise_gameplay_common::game::lan_actions::MenuOpen::Opened
                         );
-                    });
-                    assert_eq!(content(game, POS, 0), 10);
-                    assert_eq!(
-                        content(game, SECOND, 0),
-                        4,
-                        "a refused default keeps prior unrelated menu_clicked writes"
-                    );
+                        let menu = game.server.lan.as_ref().unwrap().hub.guests[0]
+                            .menu
+                            .as_ref()
+                            .unwrap();
+                        assert_eq!(menu.mod_type.unwrap().id, DEPOT_MENU);
+                        let window = menu.window;
+                        let content = |_game: &sunrise_gameplay::game::ServerGame<'_>,
+                                       lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                                       pos,
+                                       slot: usize| {
+                            let Some(BlockEntity::Mod(entity)) =
+                                lp.common.lv.world.block_entities.get(&pos)
+                            else {
+                                panic!("missing {pos:?}")
+                            };
+                            count(&entity.items[slot])
+                        };
 
-                    script(Script {
-                        clicked: Some(Flow::Continue),
-                        write_other_block: true,
-                        ..Script::default()
+                        script(Script {
+                            clicked: Some(Flow::Cancel),
+                            write_other_block: true,
+                            ..Script::default()
+                        });
+                        game.lan_guest_packet(lp, 12, container_click(window, 0, 0));
+                        assert_eq!(decided(), 0);
+                        assert_eq!(content(game, lp, POS, 0), 10);
+                        assert_eq!(content(game, lp, SECOND, 0), 2);
+                        assert!(guest_common(game).carried.is_none());
+
+                        // A visible player inventory still does not include the offhand.
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let offhand = Some(ItemStack::new("minecraft:iron_ingot", 1));
+                        let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                        hub.guests.update(0, |g| {
+                            let revision = g.sender.menu_extra_rev;
+                            g.sender = PlayerSender::new(tx, Arc::default());
+                            g.sender.menu_extra_rev = revision;
+                        });
+                        guest_common_mut(game).offhand = offhand.clone();
+                        let hub = &mut game.server.lan.as_mut().unwrap().hub;
+                        let menu = hub.guests[0].menu.as_ref().unwrap();
+                        assert_eq!(menu.player_slots(), 36);
+                        let state = menu.state;
+                        let expected = hub.stack(&offhand);
+                        assert!(expected.is_some());
+                        script(Script {
+                            clicked: Some(Flow::Cancel),
+                            ..Script::default()
+                        });
+                        game.lan_guest_packet(
+                            lp,
+                            12,
+                            Serverbound::ContainerClick(ContainerClick {
+                                container: window,
+                                state,
+                                slot: 0,
+                                button: 40,
+                                input: SWAP,
+                                changed: Vec::new(),
+                                carried: None,
+                            }),
+                        );
+                        assert_eq!(decided(), 0);
+                        assert_eq!(content(game, lp, POS, 0), 10);
+                        assert_eq!(guest_common(game).offhand, offhand);
+                        let corrections: Vec<_> = rx
+                            .try_iter()
+                            .flat_map(|out| match out {
+                                Out::Packet(body) => vec![body],
+                                Out::Packets(bodies) => bodies,
+                                Out::Disconnect(_) => Vec::new(),
+                            })
+                            .filter_map(|body| {
+                                let mut reader = Reader::new(&body);
+                                let id = reader.varint().unwrap();
+                                match Clientbound::decode(id, reader.rest()).unwrap() {
+                                    Clientbound::SetPlayerInventory(p) if p.slot == 40 => {
+                                        Some(p.item)
+                                    }
+                                    _ => None,
+                                }
+                            })
+                            .collect();
+                        assert_eq!(corrections, [expected]);
+
+                        script(Script {
+                            clicked: Some(Flow::Continue),
+                            write_clicked_block: true,
+                            ..Script::default()
+                        });
+                        game.lan_guest_packet(lp, 12, container_click(window, 0, 0));
+                        assert_eq!(decided(), 0);
+                        assert_eq!(content(game, lp, POS, 0), 0);
+                        assert_eq!(
+                            count(&guest_common(game).carried),
+                            12,
+                            "default click ran on the live menu after callback writes"
+                        );
+
+                        guest_common_mut(game).carried = None;
+                        let Some(BlockEntity::Mod(depot)) =
+                            lp.common.lv.world.block_entities.get_mut(&POS)
+                        else {
+                            panic!("missing depot at {POS:?}");
+                        };
+                        depot.items[0] = Some(ItemStack::new("minecraft:stone", 10));
+
+                        script(Script {
+                            clicked: Some(Flow::Continue),
+                            write_other_block: true,
+                            take: true,
+                            invalid: true,
+                            ..Script::default()
+                        });
+                        game.lan_guest_packet(lp, 12, container_click(window, 0, 1));
+                        assert_eq!(decided(), 0);
+                        assert_eq!(DISPATCHES.get(), 1, "the quick-move listener was reached");
+                        IN_ACTION.with(|seen| {
+                            assert_eq!(
+                                *seen.borrow(),
+                                [true],
+                                "the quick move ran inside its own storage transaction"
+                            );
+                        });
+                        assert_eq!(content(game, lp, POS, 0), 10);
+                        assert_eq!(
+                            content(game, lp, SECOND, 0),
+                            4,
+                            "a refused default keeps prior unrelated menu_clicked writes"
+                        );
+
+                        script(Script {
+                            clicked: Some(Flow::Continue),
+                            write_other_block: true,
+                            ..Script::default()
+                        });
+                        game.lan_guest_packet(lp, 12, container_click(window, 0, 0));
+                        assert_eq!(content(game, lp, POS, 0), 0);
+                        assert_eq!(content(game, lp, SECOND, 0), 6);
+                        assert_eq!(count(&guest_common(game).carried), 10);
                     });
-                    game.lan_guest_packet(12, container_click(window, 0, 0));
-                    assert_eq!(content(game, POS, 0), 0);
-                    assert_eq!(content(game, SECOND, 0), 6);
-                    assert_eq!(
-                        count(&game.server.lan.as_ref().unwrap().hub.guests[0].carried),
-                        10
-                    );
                 })
             })
         },
@@ -2502,22 +2628,27 @@ fn a_block_menu_click_commits_only_the_replacement_or_a_fresh_default() {
 fn a_listener_for_another_menu_type_does_not_admit_a_click_decision() {
     with_mod(|| {
         with_guests(|game| {
-            let window = open_native_menu(game);
-            script(Script::default());
-            game.lan_guest_packet(12, container_click(window, 3, 0));
-            assert_eq!(decided(), 0);
+            game.with_turn(|game, lp| {
+                let window = open_native_menu(game);
+                script(Script::default());
+                game.lan_guest_packet(lp, 12, container_click(window, 3, 0));
+                assert_eq!(decided(), 0);
+            });
         })
     });
 }
 
 fn chest(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     dimension: mod_api::DimensionKey,
 ) -> mod_api::BlockEntityRef {
     use sunrise_level::chunk::Chunk;
     use sunrise_world::chunk::BlockState;
 
-    game.world
+    lp.common
+        .lv
+        .world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
     let state = game
@@ -2538,77 +2669,81 @@ fn chest(
     let level = mod_api::LevelRef::new(game.native_lifecycle.epoch().unwrap(), dimension);
     let pos = [POS.0, POS.1, POS.2];
     assert_eq!(
-        game.level_set_block(level, pos, state, mod_api::BlockUpdateFlags::NEIGHBORS),
+        game.level_set_block(lp, level, pos, state, mod_api::BlockUpdateFlags::NEIGHBORS),
         Ok(true)
     );
-    game.block_entity(level, pos).unwrap()
+    game.block_entity(lp, level, pos).unwrap()
 }
 
 #[test]
 #[ignore = "daily"]
 fn block_and_ender_menu_providers_replace_the_live_window_only_on_commit() {
     with_guests(|game| {
-        let chest = chest(game, mod_api::DimensionKey::OVERWORLD);
-        let player = game.player(12).unwrap();
-        let active = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-            game.server
-                .lan
-                .as_ref()
-                .unwrap()
-                .hub
-                .guest(12)
-                .unwrap()
-                .menu
-                .as_ref()
-                .map(|menu| menu.slots)
-        };
-        for commit in [false, true] {
-            let result = game.transaction(|host, _| {
-                assert_eq!(player.open_menu(host, chest), Ok(true));
-                assert_eq!(
-                    player.container_menu(host).unwrap().container_id(host),
-                    Some(0)
-                );
-                if commit { Ok(()) } else { Err(()) }
-            });
-            assert_eq!(result.is_ok(), commit);
-            assert_eq!(active(game), commit.then_some(Slots::Block(POS)));
-            assert_eq!(
-                game.server.lid_openers.get(&POS).copied(),
-                commit.then_some(1)
-            );
-        }
-        let window = player
-            .container_menu(game)
-            .unwrap()
-            .container_id(game)
-            .unwrap();
-        for commit in [false, true] {
-            let result = game.transaction(|host, _| {
-                assert_eq!(
-                    player.open_ender_chest(host, mod_api::Text::literal("Ender chest")),
-                    Ok(true)
-                );
-                assert_eq!(
-                    player.container_menu(host).unwrap().container_id(host),
-                    Some(window)
-                );
-                if commit { Ok(()) } else { Err(()) }
-            });
-            assert_eq!(result.is_ok(), commit);
-            assert_eq!(
-                active(game),
-                Some(if commit {
-                    Slots::Ender
-                } else {
-                    Slots::Block(POS)
+        game.with_turn(|game, lp| {
+            let chest = chest(game, lp, mod_api::DimensionKey::OVERWORLD);
+            let player = game.player(lp, 12).unwrap();
+            let active = |game: &sunrise_gameplay::game::ServerGame<'_>| {
+                game.server
+                    .lan
+                    .as_ref()
+                    .unwrap()
+                    .hub
+                    .guest(12)
+                    .unwrap()
+                    .menu
+                    .as_ref()
+                    .map(|menu| menu.slots)
+            };
+            for commit in [false, true] {
+                let result = sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
+                    .transaction(|host, _| {
+                        assert_eq!(player.open_menu(host, chest), Ok(true));
+                        assert_eq!(
+                            player.container_menu(host).unwrap().container_id(host),
+                            Some(0)
+                        );
+                        if commit { Ok(()) } else { Err(()) }
+                    });
+                assert_eq!(result.is_ok(), commit);
+                assert_eq!(active(game), commit.then_some(Slots::Block(POS)));
+                assert_eq!(lp.lv.lid_openers.get(&POS).copied(), commit.then_some(1));
+            }
+            let window = player
+                .container_menu(&sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: game,
+                    lp: &*lp,
                 })
-            );
-            assert_eq!(
-                game.server.lid_openers.get(&POS).copied(),
-                (!commit).then_some(1)
-            );
-        }
+                .unwrap()
+                .container_id(&sunrise_gameplay::game::server_side::ServerAtRef {
+                    g: game,
+                    lp: &*lp,
+                })
+                .unwrap();
+            for commit in [false, true] {
+                let result = sunrise_gameplay::game::server_side::ServerAt { g: game, lp }
+                    .transaction(|host, _| {
+                        assert_eq!(
+                            player.open_ender_chest(host, mod_api::Text::literal("Ender chest")),
+                            Ok(true)
+                        );
+                        assert_eq!(
+                            player.container_menu(host).unwrap().container_id(host),
+                            Some(window)
+                        );
+                        if commit { Ok(()) } else { Err(()) }
+                    });
+                assert_eq!(result.is_ok(), commit);
+                assert_eq!(
+                    active(game),
+                    Some(if commit {
+                        Slots::Ender
+                    } else {
+                        Slots::Block(POS)
+                    })
+                );
+                assert_eq!(lp.lv.lid_openers.get(&POS).copied(), (!commit).then_some(1));
+            }
+        })
     });
 }
 
@@ -2621,41 +2756,49 @@ fn a_click_replaces_another_players_container_in_its_own_level() {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_guests(|game| {
-            game.server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .update_guest(13, |g| {
-                    g.dimension = Dim::Nether.id().to_owned();
-                })
-                .unwrap();
-            let window = open_native_menu(game);
-            chest(game, mod_api::DimensionKey::OVERWORLD);
-            // An opener at the same coordinates in the caller's level must not be closed.
-            assert!(game.container_openers_changed(POS, true));
-            game.enter_level(Dim::Nether).unwrap();
-            let other_chest = chest(game, mod_api::DimensionKey::NETHER);
-            let other = game.player(13).unwrap();
-            assert_eq!(other.open_menu(game, other_chest), Ok(true));
-            assert_eq!(game.server.lid_openers.get(&POS), Some(&1));
-            game.enter_level(Dim::Overworld).unwrap();
+            game.with_turn(|game, lp| {
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(13, |g| {
+                        g.dimension = Dim::Nether.id().to_owned();
+                    })
+                    .unwrap();
+                let window = open_native_menu(game);
+                chest(game, lp, mod_api::DimensionKey::OVERWORLD);
+                // An opener at the same coordinates in the caller's level must not be closed.
+                assert!(game.container_openers_changed(lp, POS, true));
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                let other_chest = chest(game, lp, mod_api::DimensionKey::NETHER);
+                let other = game.player(lp, 13).unwrap();
+                assert_eq!(
+                    other.open_menu(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        other_chest
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(lp.lv.lid_openers.get(&POS), Some(&1));
+                game.set_root_dim(lp, Dim::Overworld).unwrap();
 
-            script(Script {
-                replace_other: true,
-                ..Script::default()
+                script(Script {
+                    replace_other: true,
+                    ..Script::default()
+                });
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 0));
+                assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                assert_eq!(lp.lv.lid_openers.get(&POS), Some(&1));
+                let hub = &game.server.lan.as_ref().unwrap().hub;
+                assert_eq!(hub.guest(12).unwrap().menu.as_ref().unwrap().window, window);
+                assert_eq!(
+                    hub.guest(13).unwrap().menu.as_ref().unwrap().slots,
+                    Slots::Native
+                );
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                assert!(!lp.lv.lid_openers.contains_key(&POS));
             });
-            game.lan_guest_packet(12, container_click(window, 0, 0));
-            assert_eq!(game.dim, Dim::Overworld);
-            assert_eq!(game.server.lid_openers.get(&POS), Some(&1));
-            let hub = &game.server.lan.as_ref().unwrap().hub;
-            assert_eq!(hub.guest(12).unwrap().menu.as_ref().unwrap().window, window);
-            assert_eq!(
-                hub.guest(13).unwrap().menu.as_ref().unwrap().slots,
-                Slots::Native
-            );
-            game.enter_level(Dim::Nether).unwrap();
-            assert!(!game.server.lid_openers.contains_key(&POS));
         });
     });
 }
@@ -2667,40 +2810,43 @@ fn a_display_replacement_is_journaled_along_with_the_click() {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         with_guests(|game| {
-            let window = game
-                .server
-                .lan
-                .as_mut()
-                .unwrap()
-                .hub
-                .open_native_menu(
-                    12,
-                    1,
-                    sunrise_core::nbt::Tag::String("display".into()),
-                    vec![None; 9],
-                )
-                .unwrap();
-            script(Script {
-                replace_display: true,
-                ..Script::default()
-            });
-            game.storage_scope(|game, _| {
-                game.lan_guest_packet(12, container_click(window, 0, 0));
+            game.with_turn(|game, lp| {
+                let window = game
+                    .server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .open_native_menu(
+                        12,
+                        1,
+                        sunrise_core::nbt::Tag::String("display".into()),
+                        vec![None; 9],
+                        &mut game.server.players,
+                    )
+                    .unwrap();
+                script(Script {
+                    replace_display: true,
+                    ..Script::default()
+                });
+                game.storage_scope(lp, |game, lp, _| {
+                    game.lan_guest_packet(lp, 12, container_click(window, 0, 0));
+                    assert_eq!(
+                        count(&game.server.lan.as_ref().unwrap().hub.guests[0].native_menu[0]),
+                        1
+                    );
+                    ((), false)
+                });
+                assert_eq!(
+                    count(&game.server.lan.as_ref().unwrap().hub.guests[0].native_menu[0]),
+                    0
+                );
+                game.lan_guest_packet(lp, 12, container_click(window, 0, 0));
                 assert_eq!(
                     count(&game.server.lan.as_ref().unwrap().hub.guests[0].native_menu[0]),
                     1
                 );
-                ((), false)
             });
-            assert_eq!(
-                count(&game.server.lan.as_ref().unwrap().hub.guests[0].native_menu[0]),
-                0
-            );
-            game.lan_guest_packet(12, container_click(window, 0, 0));
-            assert_eq!(
-                count(&game.server.lan.as_ref().unwrap().hub.guests[0].native_menu[0]),
-                1
-            );
         });
     });
 }

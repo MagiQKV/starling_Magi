@@ -7,9 +7,10 @@ impl crate::game::ClientGame<'_> {
     /// (`Player.isSecondaryUseActive`).
     pub fn cauldron_outcome(
         &self,
+        lp: &crate::game::ClientTurn,
         pos: [i32; 3],
         held: Option<&ItemStack>,
     ) -> sunrise_sim::cauldron::Outcome {
-        self.client_cauldron_prediction(pos, held).0
+        self.client_cauldron_prediction(lp, pos, held).0
     }
 }

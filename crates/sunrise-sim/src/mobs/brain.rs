@@ -2,10 +2,8 @@
 //! memories that expire, behaviour durations, walk targets and
 //! `MoveToTargetSink`.
 use super::{Mob, MobWorld, Who, goals::Cx};
-use sunrise_core::{
-    geometry::Vec3,
-    random::{LegacyRandom, RandomSource},
-};
+use crate::store::base::EntityBase;
+use sunrise_core::{geometry::Vec3, random::RandomSource};
 
 /// A memory with an expiry (`Brain.setMemoryWithExpiry`): present for the
 /// tick it was set and `ttl` more ticks. `Ttl::default()` is absent.
@@ -53,7 +51,7 @@ impl Timed {
     }
     /// `Behavior.tryStart`'s duration draw from the level random, in Java's
     /// int arithmetic (made even when it cannot vary).
-    pub fn begin(&mut self, lr: &mut LegacyRandom, now: i64) {
+    pub fn begin(&mut self, lr: &mut impl RandomSource, now: i64) {
         self.running = true;
         let bound = self.max.wrapping_add(1).wrapping_sub(self.min);
         let d = self.min.wrapping_add(lr.next_int_bound(bound).unwrap_or(0));
@@ -66,20 +64,20 @@ impl Timed {
 }
 /// `NearestLivingEntitySensor`'s scan: the living entities (the player
 /// among them) whose boxes meet the follow range around `m`, nearest first.
-pub fn living_near(m: &Mob, w: &MobWorld) -> Vec<Who> {
+pub fn living_near(m: &Mob, base: &EntityBase, w: &MobWorld) -> Vec<Who> {
     let r = m.attrs.follow_range;
-    let area = m.bounds().inflate(Vec3::new(r, r, r));
+    let area = m.bounds(base).inflate(Vec3::new(r, r, r));
     let mut found: Vec<(Who, f64)> = Vec::new();
     for o in w.others_near(area) {
-        if o.id != m.core.id && o.alive && o.bounds.intersects(area) {
-            found.push((Who::Mob(o.id), m.distance_sqr(o.position)));
+        if o.id != base.id.get() && o.alive && o.bounds.intersects(area) {
+            found.push((Who::Mob(o.id), m.distance_sqr(base, o.position)));
         }
     }
     if let Some(p) = w.selected_player()
         && p.alive
         && p.bounds.intersects(area)
     {
-        found.push((Who::Player, m.distance_sqr(p.position)));
+        found.push((Who::Player, m.distance_sqr(base, p.position)));
     }
     found.sort_by(|a, b| a.1.total_cmp(&b.1));
     found.into_iter().map(|(w, _)| w).collect()
@@ -103,12 +101,9 @@ impl WalkTarget {
         Self { pos, speed, close }
     }
     /// `MoveToTargetSink.reachedTarget`: Manhattan distance of blocks.
-    pub fn reached(&self, m: &Mob) -> bool {
-        let here = [
-            m.core.position.x.floor() as i32,
-            m.core.position.y.floor() as i32,
-            m.core.position.z.floor() as i32,
-        ];
+    pub fn reached(&self, base: &EntityBase) -> bool {
+        let p = base.position();
+        let here = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
         let d = (self.pos[0] - here[0]).abs()
             + (self.pos[1] - here[1]).abs()
             + (self.pos[2] - here[2]).abs();
@@ -144,16 +139,16 @@ impl Sink {
     /// One tick of `checkExtraStartConditions`, `canStillUse`, `tick` and
     /// `stop` for the walk target.
     pub fn tick(&mut self, m: &mut Mob, cx: &mut Cx, walk: &mut Option<WalkTarget>) {
-        let now = m.age as i32;
+        let now = cx.base.tick_count as i32;
         if let Some(until) = self.until {
-            let still = !m.ai.nav.is_done() && walk.is_some_and(|w| !w.reached(m));
+            let still = !m.ai.nav.is_done() && walk.is_some_and(|w| !w.reached(cx.base));
             if now > until || !still {
                 self.stop(m, walk);
             }
             return;
         }
         let Some(target) = *walk else { return };
-        if target.reached(m) {
+        if target.reached(cx.base) {
             *walk = None;
             return;
         }
@@ -162,12 +157,12 @@ impl Sink {
             f64::from(target.pos[1]),
             f64::from(target.pos[2]) + 0.5,
         ];
-        let mut moving = m.nav_move_to(cx.w, at, target.speed);
+        let mut moving = m.nav_move_to(cx.base, cx.synced.read(), cx.w, at, target.speed);
         if !moving {
             // A partial step toward it (`DefaultRandomPos.getPosTowards`).
             moving = m
-                .default_random_pos_towards(cx.w, 10, 7, at, std::f64::consts::FRAC_PI_2)
-                .is_some_and(|p| m.nav_move_to(cx.w, p, target.speed));
+                .default_random_pos_towards(cx.base, cx.w, 10, 7, at, std::f64::consts::FRAC_PI_2)
+                .is_some_and(|p| m.nav_move_to(cx.base, cx.synced.read(), cx.w, p, target.speed));
         }
         if moving {
             self.until = Some(now + duration(m, self.min, self.max));
@@ -185,7 +180,7 @@ pub fn put_brain(map: &mut Compound, m: &Mob, dimension: &str) {
     if m.extra.memories.is_empty() {
         return;
     }
-    let mut memories = match map.get(&"Brain".into()).and_then(|b| b.get("memories")) {
+    let mut memories = match map.get_str("Brain").and_then(|b| b.get("memories")) {
         Some(Tag::Compound(c)) => c.clone(),
         _ => Compound::new(),
     };
@@ -244,7 +239,7 @@ pub fn write_frog(m: &Mob, map: &mut crate::entity_nbt::EntityTagWriter) {
             Tag::compound([("value", Tag::Compound(Compound::new()))]),
         );
     } else {
-        memories.remove(&"minecraft:is_pregnant".into());
+        memories.remove_str("minecraft:is_pregnant");
     }
 }
 

@@ -261,9 +261,9 @@ fn singleplayer_list(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
 
 fn integrated(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
     // A declared typed payload costs nothing while no message is sent.
-    let start = game.world.game_time;
+    let start = game.level_data.game_time;
     let deadline = Instant::now() + Duration::from_secs(60);
-    while game.world.game_time < start + 100 {
+    while game.level_data.game_time < start + 100 {
         game.poll_remote().unwrap();
         assert!(Instant::now() < deadline, "100 server ticks");
         std::thread::yield_now();

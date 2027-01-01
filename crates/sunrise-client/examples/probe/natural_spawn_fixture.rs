@@ -59,9 +59,21 @@ use sunrise_client::{
 use sunrise_core::{
     LevelKey,
     geometry::Aabb,
-    random::{LegacyRandom, RandomSource},
+    identifier::Identifier,
+    random::{LegacyRandom, LevelRandom, RandomSource},
 };
+use sunrise_game_data::tags::{RegistrySource, TagGeneration, TagSources};
+use sunrise_items::loot_caps::{ItemCaps, ItemRegistries};
 use sunrise_world::dimension_type::DimensionFacts;
+use sunrise_world::proof::k_p1::ProofEffects;
+use sunrise_world::{
+    loot::{
+        access::{ClockLayout, ClockValues, LootFacts, LootOps, LootStreams, ParamSet},
+        eval,
+    },
+    proof::k_p1::ProofReads,
+    rows::RowRegistry,
+};
 use {
     sunrise_core::nbt::Tag,
     sunrise_world::{
@@ -141,7 +153,102 @@ struct World<'a> {
     /// Each player's omen and its amplifier (`/trial_omen:A`, `/bad_omen:A`).
     omens: RefCell<Vec<Option<(Omen, i32)>>>,
     /// Loot tables (trial cases).
-    loot: Option<std::sync::Arc<sunrise_world::loot::LootData>>,
+    loot: Option<&'a Rolls<'a>>,
+}
+/// The item catalog's bound loot tables with the item rows they were bound against.
+struct Rolls<'a> {
+    items: &'a Items,
+    tags: TagGeneration,
+    reads: ProofReads,
+}
+impl<'a> Rolls<'a> {
+    fn new(items: &'a Items) -> sunrise_client::Result<Self> {
+        let ids = items
+            .registry_order
+            .iter()
+            .map(|id| Identifier::parse(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows = items
+            .registry_order
+            .iter()
+            .zip(0..)
+            .map(|(id, row)| (RowRegistry::ITEM, &**id, row));
+        let sources = TagSources {
+            item: RegistrySource {
+                ids,
+                tags: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let layout = ClockLayout::builtin();
+        let totals: std::sync::Arc<[i64]> = layout.ids().map(|_| 0).collect();
+        Ok(Self {
+            items,
+            tags: TagGeneration::bind_with_rows(rows, &sources),
+            reads: ProofReads::new(
+                ClockValues::new(layout, totals).map_err(|error| format!("{error:?}"))?,
+            ),
+        })
+    }
+    /// The table's `random_sequence` (where `getRandomItems` draws from).
+    fn random_sequence(&self, table: &str) -> Option<&str> {
+        let generation = self.items.loot_generation();
+        let id = generation.table_id(&Identifier::parse(table).ok()?)?;
+        generation
+            .table(id)
+            .random_sequence()
+            .map(Identifier::as_str)
+    }
+    /// `LootTable.getRandomItems` drawing on `stream` itself.
+    fn roll(
+        &self,
+        table: &str,
+        stream: &mut dyn sunrise_world::loot::roll_random::RollRandom,
+    ) -> Vec<ItemStack> {
+        let generation = self.items.loot_generation();
+        let Some(id) = Identifier::parse(table)
+            .ok()
+            .and_then(|id| generation.table_id(&id))
+        else {
+            return Vec::new();
+        };
+        let registries = ItemRegistries::bind(&self.tags);
+        let caps = ItemCaps::new(self.items, &registries);
+        let facts = LootFacts {
+            set: ParamSet::default(),
+            origin: None,
+            this: None,
+            interacting: None,
+            target: None,
+            attacker: None,
+            direct_attacker: None,
+            last_damage_player: None,
+            damage: None,
+            tool: None,
+            tool_extra: None,
+            explosion_radius: None,
+            block: None,
+            enchantment_level: None,
+            enchantment_active: None,
+            container: None,
+            luck: 0.0,
+        };
+        let mut effects = ProofEffects::default();
+        eval::roll_root(
+            generation,
+            id,
+            LootStreams::Given(stream),
+            LootOps {
+                facts: &facts,
+                reads: &self.reads,
+                items: &caps,
+                dynamic: None,
+                effects: &mut effects,
+            },
+        )
+        .unwrap_or_else(|error| panic!("loot table {table}: {error:?}"))
+        .stacks
+    }
 }
 impl World<'_> {
     fn biome_at(&self, x: i32, y: i32, z: i32) -> &str {
@@ -264,7 +371,12 @@ impl NaturalLevel for World<'_> {
     fn mob_type(&self, entity: &str) -> Option<&MobType> {
         self.s.types.types.get(entity)
     }
-    fn biome_spawns(&self, x: i32, y: i32, z: i32) -> Option<&HashMap<String, Vec<SpawnEntry>>> {
+    fn biome_spawns(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<&sunrise_core::fast_hash::FxHashMap<String, Vec<SpawnEntry>>> {
         self.biome_info(x, y, z).map(|b| &b.spawns)
     }
     fn spawn_cost(&self, entity: &str, x: i32, y: i32, z: i32) -> Option<SpawnCost> {
@@ -479,13 +591,10 @@ impl TrialSpawnerLevel for World<'_> {
             .map_or(true, |shape| shape.is_empty())
     }
     fn loot_items(&self, table: &str, seed: i64) -> Vec<sunrise_client::items::ItemStack> {
-        let Some(loot) = &self.loot else {
+        let Some(loot) = self.loot else {
             return Vec::new();
         };
-        loot.roll_split(table, &mut LegacyRandom::new(seed))
-            .iter()
-            .map(sunrise_client::structure_blocks::loot_item_with_components)
-            .collect()
+        loot.roll(table, &mut LegacyRandom::new(seed))
     }
     fn seed(&self) -> i64 {
         self.seed
@@ -565,11 +674,7 @@ pub fn main() -> sunrise_client::Result<()> {
     // Trial spawner rewards: the loot tables and the configs.
     let loot = if input.contains("mode=trial") || input.contains("mode=vault") {
         install_trial_spawner_configs(root);
-        Some(std::sync::Arc::new(sunrise_world::loot::LootData::load(
-            root,
-            &PackOverlay::NONE,
-            &defaults,
-        )?))
+        Some(Rolls::new(&items)?)
     } else {
         None
     };
@@ -786,7 +891,7 @@ pub fn main() -> sunrise_client::Result<()> {
             trial_mobs: RefCell::new(Vec::new()),
             trial_count: Cell::new(0),
             omens: RefCell::new(omens),
-            loot: loot.clone(),
+            loot: loot.as_ref(),
             entities: RefCell::new(
                 case_entities
                     .iter()
@@ -821,9 +926,9 @@ pub fn main() -> sunrise_client::Result<()> {
                 .collect();
             (v[0], v[1])
         };
-        let mut random = LegacyRandom::new(get("seed", "0").parse()?);
+        let mut random = LevelRandom::for_level(LegacyRandom::new(get("seed", "0").parse()?));
         let mut log: Vec<String> = Vec::new();
-        let mut spawn = |l: &World, r: &SpawnRequest, _: &mut LegacyRandom| -> Option<Spawned> {
+        let mut spawn = |l: &World, r: &SpawnRequest, _: &mut LevelRandom| -> Option<Spawned> {
             let bounds = neutral_box(l, r);
             l.entities.borrow_mut().push((r.entity.to_owned(), bounds));
             Some(Spawned { school: true })
@@ -848,7 +953,7 @@ pub fn main() -> sunrise_client::Result<()> {
             let mut gen_random = LegacyRandom::new(get("gseed", "0").parse()?);
             // The level random of the spawn predicates: no creature's predicate
             // draws from it (the oracle's answers fixed values).
-            let mut rules = LegacyRandom::new(0);
+            let mut rules = LevelRandom::for_level(LegacyRandom::new(0));
             let mut spawns = Vec::new();
             let source = [chunk.0 * 16, world.max_y(), chunk.1 * 16];
             spawn_selection::spawn_mobs_for_chunk_generation(
@@ -973,7 +1078,7 @@ pub fn main() -> sunrise_client::Result<()> {
 fn spawner_case(
     world: &World,
     get: &dyn Fn(&str, &'static str) -> String,
-    random: &mut LegacyRandom,
+    random: &mut LevelRandom,
     log: &mut Vec<String>,
 ) -> sunrise_client::Result<()> {
     let v: Vec<i32> = get("spos", "0,0,0")
@@ -989,7 +1094,7 @@ fn spawner_case(
         let mut events = Vec::new();
         let mut spawned = std::collections::VecDeque::new();
         let mut spawn =
-            |l: &World, _: &mut LegacyRandom, r: &SpawnerSpawn| -> Option<SpawnerAdded> {
+            |l: &World, _: &mut LevelRandom, r: &SpawnerSpawn| -> Option<SpawnerAdded> {
                 let mob = l.s.types.types.get(r.id);
                 // A type that is not a mob (#6599) has its type's box.
                 let (width, height) = match mob {
@@ -1063,9 +1168,9 @@ fn spawner_case(
 fn trial_case(
     world: &World,
     registry: &sunrise_world::registry::BlockRegistry,
-    loot: &sunrise_world::loot::LootData,
+    loot: &Rolls,
     get: &dyn Fn(&str, &'static str) -> String,
-    random: &mut LegacyRandom,
+    random: &mut LevelRandom,
     log: &mut Vec<String>,
 ) -> sunrise_client::Result<()> {
     let v: Vec<i32> = get("spos", "0,0,0")
@@ -1108,7 +1213,7 @@ fn trial_case(
         let mut events = Vec::new();
         let mut spawned = std::collections::VecDeque::new();
         let mut items = Vec::new();
-        let mut spawn = |l: &World, _: &mut LegacyRandom, r: &SpawnerSpawn| {
+        let mut spawn = |l: &World, _: &mut LevelRandom, r: &SpawnerSpawn| {
             let t = l.s.types.types.get(r.id)?;
             // Slime.readAdditionalSaveData: size Size + 1, clamped to 1..=127.
             let size = match r.entity.get(&sunrise_core::nbt::JavaString::from("Size")) {
@@ -1154,10 +1259,10 @@ fn trial_case(
             ));
             Some(uuid)
         };
-        let mut eject = |table: &str, random: &mut LegacyRandom| {
+        let mut eject = |table: &str, random: &mut LevelRandom| {
             let drops = match loot.random_sequence(table) {
-                Some(s) => loot.roll_split(table, sequences.get(s, seed)),
-                None => loot.roll_split(table, random),
+                Some(s) => loot.roll(table, sequences.get(s, seed)),
+                None => loot.roll(table, random),
             };
             for stack in &drops {
                 random.next_double();
@@ -1356,9 +1461,9 @@ fn vault_shared(v: &Vault) -> String {
 /// (`move`) before each tick, as the oracle logs it.
 fn vault_case(
     players: Vec<([f64; 3], String)>,
-    loot: &sunrise_world::loot::LootData,
+    loot: &Rolls,
     get: &dyn Fn(&str, &'static str) -> String,
-    random: &mut LegacyRandom,
+    random: &mut LevelRandom,
     log: &mut Vec<String>,
     items: &Items,
 ) -> sunrise_client::Result<()> {
@@ -1394,15 +1499,12 @@ fn vault_case(
             world.players[m[1].parse::<usize>()?].0 = [v[0], v[1], v[2]];
         }
         let mut events = Vec::new();
-        let mut roll = |table: &str, random: &mut LegacyRandom, sequence: bool| {
-            let drops = match loot.random_sequence(table).filter(|_| sequence) {
-                Some(s) => loot.roll_split(table, sequences.get(s, seed)),
-                None => loot.roll_split(table, random),
-            };
-            drops
-                .iter()
-                .map(sunrise_client::structure_blocks::loot_item_with_components)
-                .collect()
+        let mut roll = |table: &str, random: &mut LevelRandom, sequence: bool| match loot
+            .random_sequence(table)
+            .filter(|_| sequence)
+        {
+            Some(s) => loot.roll(table, sequences.get(s, seed)),
+            None => loot.roll(table, random),
         };
         for u in uses.iter().filter(|u| at(u)) {
             let player: usize = u[1].parse()?;
@@ -1509,7 +1611,7 @@ fn vault_events(
 fn install_trial_spawner_configs(root: &std::path::Path) {
     use sunrise_client::mobs::trial_spawner::TrialConfigExt;
     let base = root.join("data/minecraft/trial_spawner");
-    let mut configs = std::collections::HashMap::new();
+    let mut configs = sunrise_core::fast_hash::FxHashMap::default();
     let mut stack = vec![base.clone()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {

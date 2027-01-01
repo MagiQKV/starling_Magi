@@ -5,8 +5,8 @@
 //! resource reload resolves it again.
 #![cfg(feature = "client")]
 use mod_api::{
-    BlockEntityDrawContext, EntityRenderLayer, EntityRenderState, EntityRenderer, FrameModel,
-    Hooks, LayerTarget, Pose, RegisterEntityLayersEvent, RegisterEntityRenderersEvent,
+    BlockEntityDrawContext, EntityId, EntityRenderLayer, EntityRenderState, EntityRenderer,
+    FrameModel, Hooks, LayerTarget, Pose, RegisterEntityLayersEvent, RegisterEntityRenderersEvent,
     RegistrationContext, RenderLivingPostEvent, RenderLivingPreEvent,
 };
 use std::sync::{
@@ -14,7 +14,8 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 use sunrise_client::mesher::Vertex;
-use sunrise_sim::mobs::Mob;
+use sunrise_sim::mobs::{Mob, MobSyncedWork, OldLiving};
+use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
 
 /// What the scene's mod heard, in order, and the entities whose `render_living_pre` it cancels.
 #[derive(Default)]
@@ -169,19 +170,44 @@ fn quads(out: &[Vertex]) -> Vec<f32> {
 /// One frame of the level's mobs with only a mob of `kind`, id `id`, its body turned 30 degrees.
 fn frame(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     kind: &str,
     id: u32,
 ) -> Vec<Vertex> {
-    let kind = game.res.mob_types().get(kind).unwrap().clone();
-    let at = sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-    let mut mob = Mob::new(id, kind, at, 30.0);
-    (mob.body_yaw, mob.previous_body_yaw) = (30.0, 30.0);
-    game.entities.mobs.clear();
-    game.entities.mobs.push(mob);
-    game.prepare_entity_culling();
+    lp.common.lv.bodies.mobs = Default::default();
+    game.spawn_entity(lp, id as i32, kind, [0.5, 64.0, 0.5], [30.0, 0.0, 30.0]);
+    game.prepare_entity_culling(lp);
     let mut out = Vec::new();
-    game.mob_geometry(CAMERA, 1.0, &mut out);
+    game.mob_geometry(lp, CAMERA, 1.0, &mut out);
     out
+}
+
+fn bare_base(mob: &Mob, id: u32) -> EntityBase {
+    EntityBase::new(
+        EntityId::new(id).unwrap(),
+        mob.kind.type_key,
+        [0, 0, 0, id as i32],
+        sunrise_core::geometry::Vec3::ZERO,
+        DEFAULT_MAX_AIR,
+    )
+}
+
+fn pose_of(
+    mob: &Mob,
+    pos: sunrise_core::geometry::Vec3,
+) -> sunrise_client_gameplay::game::client_side::replicas::OwnedPose {
+    sunrise_client_gameplay::game::client_side::replicas::OwnedPose {
+        pos,
+        old_pos: pos,
+        yaw: 0.0,
+        old_yaw: 0.0,
+        pitch: 0.0,
+        old_pitch: 0.0,
+        head_yaw: 0.0,
+        old_head_yaw: 0.0,
+        eye_height: 0.0,
+        kind: mob.kind.type_key,
+    }
 }
 
 fn events(heard: &Shared) -> Vec<String> {
@@ -221,7 +247,9 @@ fn in_scene(
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
         );
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-            game.resolve_entity_renderers();
+            game.with_here(|game, lp| {
+                game.resolve_entity_renderers(lp);
+            });
             check(game, &heard, &skeleton);
         });
     });
@@ -233,32 +261,34 @@ fn a_registered_living_type_draws_its_renderer_in_place_of_its_model() {
     in_scene(
         "a_registered_living_type_draws_its_renderer_in_place_of_its_model",
         |game, heard, _| {
-            let zombie = frame(game, "minecraft:zombie", 91);
-            assert_eq!(
-                quads(&zombie),
-                [100.0, 200.0],
-                "the renderer's quad, then the layer's, and no vanilla model"
-            );
-            assert_eq!(
-                events(heard),
-                [
-                    "living_pre 91",
-                    "renderer 91 body 30 baby false Standing",
-                    "layer 91 model false",
-                    "living_post 91 model false"
-                ]
-            );
-            let cow = frame(game, "minecraft:cow", 92);
-            assert!(!cow.is_empty(), "an unregistered type draws its model");
-            assert!(cow.iter().all(|v| above(v) < 3.0), "{cow:?}");
-            assert_eq!(
-                events(heard),
-                [
-                    "living_pre 92",
-                    "layer 92 model true",
-                    "living_post 92 model true"
-                ]
-            );
+            game.with_here(|game, lp| {
+                let zombie = frame(game, lp, "minecraft:zombie", 91);
+                assert_eq!(
+                    quads(&zombie),
+                    [100.0, 200.0],
+                    "the renderer's quad, then the layer's, and no vanilla model"
+                );
+                assert_eq!(
+                    events(heard),
+                    [
+                        "living_pre 91",
+                        "renderer 91 body 30 baby false Standing",
+                        "layer 91 model false",
+                        "living_post 91 model false"
+                    ]
+                );
+                let cow = frame(game, lp, "minecraft:cow", 92);
+                assert!(!cow.is_empty(), "an unregistered type draws its model");
+                assert!(cow.iter().all(|v| above(v) < 3.0), "{cow:?}");
+                assert_eq!(
+                    events(heard),
+                    [
+                        "living_pre 92",
+                        "layer 92 model true",
+                        "living_post 92 model true"
+                    ]
+                );
+            });
         },
     );
 }
@@ -269,30 +299,55 @@ fn a_screens_entity_keeps_the_layers_beside_a_registered_renderer() {
     in_scene(
         "a_screens_entity_keeps_the_layers_beside_a_registered_renderer",
         |game, heard, _| {
-            let kind = game
-                .res
-                .mob_types()
-                .get("minecraft:zombie")
-                .unwrap()
-                .clone();
-            let at = sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-            let zombie = Mob::new_remote(93, kind, at, 0.0);
-            let mut out = Vec::new();
-            game.gui_entity_geometry(&zombie, &mut out);
-            // Seen from its feet: the renderer's quad 100 up, then the layer's 200 up.
-            let heights: Vec<f32> = out
-                .chunks(4)
-                .map(|q| q.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min).round())
-                .collect();
-            assert_eq!(
-                heights,
-                [100.0, 200.0],
-                "both geometries, and no vanilla model"
-            );
-            let heard = events(heard);
-            assert_eq!(heard.len(), 2, "{heard:?}");
-            assert!(heard[0].starts_with("renderer 93 "), "{heard:?}");
-            assert_eq!(heard[1], "layer 93 model false");
+            game.with_here(|game, lp| {
+                let kind = game
+                    .res
+                    .mob_types()
+                    .get("minecraft:zombie")
+                    .unwrap()
+                    .clone();
+                let at = sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5);
+                let zombie = Mob::remote(kind, 0.0);
+                let base = sunrise_sim::store::base::EntityBase::new(
+                    mod_api::EntityId::new(93).unwrap(),
+                    zombie.kind.type_key,
+                    [0, 0, 0, 93],
+                    at,
+                    sunrise_sim::store::base::DEFAULT_MAX_AIR,
+                );
+                let synced = MobSyncedWork::for_mob(&zombie, None);
+                let mut out = Vec::new();
+                game.gui_entity_geometry(
+                    lp,
+                    &zombie,
+                    &base,
+                    OldLiving {
+                        pos: at,
+                        yaw: base.yaw,
+                        pitch: base.pitch,
+                        head_yaw: zombie.head_yaw,
+                        body_yaw: zombie.body_yaw,
+                    },
+                    synced.read(),
+                    93,
+                    &pose_of(&zombie, at),
+                    &mut out,
+                );
+                // Seen from its feet: the renderer's quad 100 up, then the layer's 200 up.
+                let heights: Vec<f32> = out
+                    .chunks(4)
+                    .map(|q| q.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min).round())
+                    .collect();
+                assert_eq!(
+                    heights,
+                    [100.0, 200.0],
+                    "both geometries, and no vanilla model"
+                );
+                let heard = events(heard);
+                assert_eq!(heard.len(), 2, "{heard:?}");
+                assert!(heard[0].starts_with("renderer 93 "), "{heard:?}");
+                assert_eq!(heard[1], "layer 93 model false");
+            });
         },
     );
 }
@@ -303,10 +358,12 @@ fn a_canceled_living_pre_skips_a_registered_renderer() {
     in_scene(
         "a_canceled_living_pre_skips_a_registered_renderer",
         |game, heard, _| {
-            heard.lock().unwrap().cancel.push(91);
-            let zombie = frame(game, "minecraft:zombie", 91);
-            assert_eq!(zombie.len(), 0, "{zombie:?}");
-            assert_eq!(events(heard), ["living_pre 91"]);
+            game.with_here(|game, lp| {
+                heard.lock().unwrap().cancel.push(91);
+                let zombie = frame(game, lp, "minecraft:zombie", 91);
+                assert_eq!(zombie.len(), 0, "{zombie:?}");
+                assert_eq!(events(heard), ["living_pre 91"]);
+            });
         },
     );
 }
@@ -319,26 +376,30 @@ fn a_failed_renderer_falls_back_to_the_model_for_that_frame_only() {
     in_scene(
         "a_failed_renderer_falls_back_to_the_model_for_that_frame_only",
         |game, _, skeleton| {
-            let drawn = frame(game, "minecraft:skeleton", 93);
-            assert!(!drawn.is_empty(), "the failing frame: its own model");
-            assert!(
-                drawn.iter().all(|v| above(v) < 3.0),
-                "the failing frame: no quad kept: {drawn:?}"
-            );
-            assert_eq!(skeleton.calls.load(Ordering::Relaxed), 1);
+            game.with_here(|game, lp| {
+                let drawn = frame(game, lp, "minecraft:skeleton", 93);
+                assert!(!drawn.is_empty(), "the failing frame: its own model");
+                assert!(
+                    drawn.iter().all(|v| above(v) < 3.0),
+                    "the failing frame: no quad kept: {drawn:?}"
+                );
+                assert_eq!(skeleton.calls.load(Ordering::Relaxed), 1);
 
-            let drawn = frame(game, "minecraft:skeleton", 93);
-            assert_eq!(
-                skeleton.calls.load(Ordering::Relaxed),
-                2,
-                "asked again on the next frame"
-            );
-            assert_eq!(quads(&drawn), [400.0], "its quad alone, no bow or model");
+                let drawn = frame(game, lp, "minecraft:skeleton", 93);
+                assert_eq!(
+                    skeleton.calls.load(Ordering::Relaxed),
+                    2,
+                    "asked again on the next frame"
+                );
+                assert_eq!(quads(&drawn), [400.0], "its quad alone, no bow or model");
 
-            sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(game);
-            let drawn = frame(game, "minecraft:skeleton", 93);
-            assert_eq!(skeleton.calls.load(Ordering::Relaxed), 3, "resolved again");
-            assert_eq!(quads(&drawn), [400.0], "its quad alone, no bow or model");
+                sunrise_client_gameplay::game::client_side::model_baking_completed_tests::reload(
+                    game, lp,
+                );
+                let drawn = frame(game, lp, "minecraft:skeleton", 93);
+                assert_eq!(skeleton.calls.load(Ordering::Relaxed), 3, "resolved again");
+                assert_eq!(quads(&drawn), [400.0], "its quad alone, no bow or model");
+            });
         },
     );
 }
@@ -353,14 +414,27 @@ fn a_sleeping_or_baby_frame_reads_as_the_model_lays_it() {
             .get("minecraft:villager")
             .unwrap()
             .clone();
-        let at = sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5);
-        let mut villager = Mob::new(94, kind, at, 0.0);
+        let mut villager = Mob::new(kind, 0.0);
         // A baby asleep in a bed facing east.
         villager.extra.age = -24000;
         villager.extra.ints[1] = 4;
+        let synced = MobSyncedWork::for_mob(&villager, None);
+        let base = bare_base(&villager, 94);
         let state = sunrise_client_gameplay::game::native_mob_draw::entity_render_state(
             &villager,
+            &base,
+            OldLiving {
+                pos: base.position(),
+                yaw: base.yaw,
+                pitch: base.pitch,
+                head_yaw: villager.head_yaw,
+                body_yaw: villager.body_yaw,
+            },
+            synced.read(),
             94,
+            None,
+            false,
+            &pose_of(&villager, sunrise_core::geometry::Vec3::ZERO),
             0.5,
             glam::DVec3::ZERO,
         );
@@ -382,20 +456,27 @@ fn own_yaw_is_independent_of_body_rotation_across_a_wrap() {
             .get("minecraft:zombie")
             .unwrap()
             .clone();
-        let mut mob = Mob::new(
-            95,
-            kind,
-            sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5),
-            10.0,
-        );
-        mob.previous_yaw = 350.0;
-        mob.previous_body_yaw = 30.0;
+        let mut mob = Mob::new(kind, 10.0);
         mob.body_yaw = 50.0;
-        mob.previous_head_yaw = 70.0;
         mob.head_yaw = 90.0;
+        let synced = MobSyncedWork::for_mob(&mob, None);
+        let base = bare_base(&mob, 95);
+        let old = OldLiving {
+            pos: base.position(),
+            yaw: 350.0,
+            pitch: 0.0,
+            head_yaw: 70.0,
+            body_yaw: 30.0,
+        };
         let state = sunrise_client_gameplay::game::native_mob_draw::entity_render_state(
             &mob,
+            &base,
+            old,
+            synced.read(),
             95,
+            None,
+            false,
+            &pose_of(&mob, sunrise_core::geometry::Vec3::ZERO),
             0.5,
             glam::DVec3::ZERO,
         );
@@ -415,23 +496,31 @@ fn extracted_living_signs_death_time_and_hurt_overlay_are_literal() {
             .get("minecraft:zombie")
             .unwrap()
             .clone();
-        let mut mob = Mob::new(
-            96,
-            kind,
-            sunrise_core::geometry::Vec3::new(0.5, 64.0, 0.5),
-            0.0,
-        );
+        let mut mob = Mob::new(kind, 0.0);
         mob.body_yaw = 20.0;
-        mob.previous_body_yaw = 20.0;
         mob.head_yaw = 50.0;
-        mob.previous_head_yaw = 50.0;
-        mob.head_pitch = 15.0;
-        mob.previous_head_pitch = 15.0;
-        mob.custom_name = Some("Dinnerbone".into());
+        let mut synced = MobSyncedWork::for_mob(&mob, None);
+        synced.set_custom_name(Some(sunrise_sim::store::synced::types::SlotComponent(
+            sunrise_protocol::text::literal("Dinnerbone"),
+        )));
+        let base = bare_base(&mob, 96);
+        let old = OldLiving {
+            pos: base.position(),
+            yaw: base.yaw,
+            pitch: 15.0,
+            head_yaw: 50.0,
+            body_yaw: 20.0,
+        };
         let frame = |mob: &Mob| {
             sunrise_client_gameplay::game::native_mob_draw::entity_render_state(
                 mob,
+                &base,
+                old,
+                synced.read(),
                 96,
+                None,
+                false,
+                &pose_of(mob, sunrise_core::geometry::Vec3::ZERO),
                 0.5,
                 glam::DVec3::ZERO,
             )

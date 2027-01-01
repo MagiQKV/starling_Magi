@@ -87,14 +87,14 @@ pub fn max_absorption(mob: &Mob) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mobs::{Damage, DamageKind, Species};
+    use crate::mobs::{Damage, DamageKind, Species, TestMob};
     use std::sync::Arc;
     use sunrise_core::geometry::Vec3;
     use sunrise_world::attributes::{Modifier, Operation, entity::Catalog};
 
     /// A pig whose live attribute map holds `armor` and `toughness` bases, as
     /// `/attribute` writes and the save leave them, with its catalog for edits.
-    fn pig(armor: f64, toughness: f64) -> (Mob, Arc<Catalog>) {
+    fn pig(armor: f64, toughness: f64) -> (TestMob, Arc<Catalog>) {
         let bits = |v: f64| format!("{:016x}", v.to_bits());
         let catalog = Arc::new(Catalog::from_json(&serde_json::json!({
             "data_version": sunrise_world::DATA_VERSION,
@@ -123,10 +123,10 @@ mod tests {
         let ty = Arc::make_mut(&mut kind);
         ty.id = "minecraft:pig".into();
         ty.species = Species::Pig;
-        let mut mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        let mut mob = TestMob::new(1, kind, Vec3::ZERO, 0.0);
         mob.extra.live = live;
         mob.attrs.max_health = 1000.0;
-        mob.health = 1000.0;
+        mob.synced.set_health(1000.0);
         (mob, catalog)
     }
 
@@ -142,13 +142,13 @@ mod tests {
         ] {
             let (mut mob, _) = pig(armor, toughness);
             assert!(mob.damage(level, 4.0, Damage::of(source)));
-            assert_eq!((f64::from(mob.health) * 1000.0) as i32, expected);
+            assert_eq!((f64::from(mob.synced.health()) * 1000.0) as i32, expected);
         }
     }
 
     /// A worn stack's modifiers are the live map's transient rows, whatever
     /// changed them: a mod's, `/item`'s or `set_equipment`'s (#941).
-    fn wear(mob: &mut Mob, catalog: &Arc<Catalog>, amount: f64, operation: Operation) {
+    fn wear(mob: &mut TestMob, catalog: &Arc<Catalog>, amount: f64, operation: Operation) {
         mob.extra
             .live
             .edit(
@@ -187,7 +187,7 @@ mod tests {
         let ty = Arc::make_mut(&mut kind);
         ty.armor = 7.0;
         ty.armor_toughness = 2.0;
-        let mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        let mob = TestMob::new(1, kind, Vec3::ZERO, 0.0);
         assert_eq!(values(&mob), (7.0, 2.0));
         assert!(mob.extra.live.built().is_none());
     }
@@ -229,7 +229,7 @@ mod tests {
             (2046.0, &[], 0, 2048.0),
         ];
         for (base, mods, amplifier, java) in cases {
-            let mut mob = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+            let mut mob = TestMob::new(1, kind.clone(), Vec3::ZERO, 0.0);
             finalize::set_base(&mut mob, Attr::MaxAbsorption, base);
             for (n, (amount, op)) in mods.iter().enumerate() {
                 finalize::add_modifier(
@@ -250,13 +250,13 @@ mod tests {
         }
     }
 
-    fn magma_cube(size: i32) -> Mob {
+    fn magma_cube(size: i32) -> TestMob {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
         let ty = Arc::make_mut(&mut kind);
         ty.id = "minecraft:magma_cube".into();
         ty.species = Species::MagmaCube;
-        let mut mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
-        crate::mobs::cube::set_size(&mut mob, size);
+        let mut mob = TestMob::new(1, kind, Vec3::ZERO, 0.0);
+        crate::mobs::cube::set_size(&mut mob.mob, &mut mob.synced, size);
         mob
     }
 
@@ -274,15 +274,15 @@ mod tests {
         let mut small = magma_cube(1);
         let mut big = magma_cube(4);
         let hit = Damage::of(DamageKind::Cactus);
-        let small_before = small.health;
-        let big_before = big.health;
+        let small_before = small.synced.health();
+        let big_before = big.synced.health();
         assert!(small.damage(&mut crate::health::TestLevel::new(0).level(), 0.5, hit));
         assert!(big.damage(&mut crate::health::TestLevel::new(0).level(), 0.5, hit));
         assert!(
-            big_before - big.health < small_before - small.health,
+            big_before - big.synced.health() < small_before - small.synced.health(),
             "size 4 lost {} and size 1 lost {}",
-            big_before - big.health,
-            small_before - small.health
+            big_before - big.synced.health(),
+            small_before - small.synced.health()
         );
     }
 }

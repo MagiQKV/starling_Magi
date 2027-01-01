@@ -4,15 +4,15 @@ ListOperation.StandAlone.codec	skip:java		codec
 SetNameFunction.getReferencedContextParams	skip:other		loot table validation only: the context params a function reads; no runtime effect
 SetNameFunction.createResolver	missing		minor: a set_name with an entity target keeps its raw text; vanilla resolves selectors and scores against the entity (loot.rs:1230 notes no table uses it)
 SetNameFunction.setName	skip:data		datagen builder for loot tables; Sunrise reads the loot JSON
-SetNameFunction.Target.component	port	crates/sunrise-world/src/loot.rs::Context::run	target becomes the component id minecraft:custom_name or minecraft:item_name
-ContextFloatProvider.getFloat	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::cooking_fuel	non-finite or arithmetic failure uses zero for an existing furnace speed provider
+SetNameFunction.Target.component	port	crates/sunrise-world/src/loot/functions/display.rs::apply	target becomes the component id minecraft:custom_name or minecraft:item_name
+ContextFloatProvider.getFloat	port	crates/sunrise-world/src/loot/providers.rs::eval_cooking_speed	non-finite or arithmetic failure uses zero for an existing furnace speed provider
 ContextFloatProvider.getFloatOrThrow	port	crates/sunrise-gameplay/src/game/administration/commands/compute.rs::Game::provider_float	the non-finite throw is in Game::cmd_compute (compute.rs:119)
-floats/Power.getFloatUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	the "pow" arm; 0 to the power of 0 gives NaN as in vanilla
-ResolvableFloat.Reference.get	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::cooking_fuel	furnace speed uses its field default when the registry key is absent
-ContextIntProvider.floatToIntSafe	inline	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	the "from_float" arm rejects non-finite values and out-of-range results
-ContextIntProvider.longToIntSafe	inline	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	the long_to_int closure checks the final narrowing to int
-ints/Power.getIntUnsafe	port	crates/sunrise-level/src/providers/evaluation.rs::Op::apply	the "pow" arm uses checked_pow; 0 to the power of 0 and negative exponents are errors
-ResolvableInt.Reference.get	port	crates/sunrise-level/src/providers/evaluation.rs::Evaluation::cooking_fuel	furnace burn time uses its field default when the registry key is absent
+floats/Power.getFloatUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_float	the "pow" arm; 0 to the power of 0 gives NaN as in vanilla
+ResolvableFloat.Reference.get	port	crates/sunrise-world/src/loot/providers.rs::eval_cooking_speed	furnace speed uses its field default when the registry key is absent
+ContextIntProvider.floatToIntSafe	port	crates/sunrise-world/src/loot/number.rs::float_to_int_safe	rejects non-finite values and out-of-range results
+ContextIntProvider.longToIntSafe	port	crates/sunrise-world/src/loot/number.rs::long_to_int_safe	checks the final narrowing to int
+ints/Power.getIntUnsafe	port	crates/sunrise-world/src/loot/providers.rs::apply_int	the "pow" arm uses checked_pow; 0 to the power of 0 and negative exponents are errors
+ResolvableInt.Reference.get	port	crates/sunrise-world/src/loot/providers.rs::eval_cooking_fuel	furnace burn time uses its field default when the registry key is absent
 AABB.of	inline	crates/sunrise-core/src/bounding_box.rs::BoundingBox::intersects	the max+1 edge is folded into the inclusive compare; the 0.25 deflate and shape joins in JigsawPlacement are not reproduced
 AABB.unitCubeFromLowerCorner	port	crates/sunrise-core/src/geometry/mod.rs::Aabb::unit_cube	-
 AABB.encapsulatingFullBlocks	port	crates/sunrise-core/src/geometry/mod.rs::Aabb::encapsulating_blocks	-

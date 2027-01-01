@@ -9,7 +9,7 @@
 //! (another server's or a mod's) gets the type its parser and properties
 //! describe.
 use super::{ArgType, Dispatcher, Node, NodeKind, RegistryId, Suggests};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use sunrise_protocol::packets::play::{ARGUMENT_TYPES, ArgumentProperties, Commands};
 
 /// The command id of every executable node of a server's tree: the chat
@@ -45,7 +45,9 @@ pub fn from_packet(packet: &Commands, local: &Dispatcher) -> Dispatcher {
     let mut matched: Vec<Option<usize>> = vec![None; count];
     matched[root] = Some(0);
     let mut queue = VecDeque::from([root]);
-    let mut seen = HashSet::from([root]);
+    let mut seen = [root]
+        .into_iter()
+        .collect::<sunrise_core::fast_hash::FxHashSet<_>>(); // LOOKUP
     while let Some(n) = queue.pop_front() {
         for c in packet.nodes[n].children.iter().filter_map(valid) {
             if !seen.insert(c) {

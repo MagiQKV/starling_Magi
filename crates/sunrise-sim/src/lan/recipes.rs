@@ -5,12 +5,13 @@
 use super::data::SyncData;
 use crate::{
     crafting::{DecodedRecipe, Ingredient as ParsedIngredient, Recipe, ResolvedRecipe, Special},
+    fast_hash::FxHashMap,
     recipe_book::{KnownEntry, RecipeIndex},
     stations::{ParsedStationRecipe, Smithing},
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 use sunrise_core::vanilla_bytes::Writer;
@@ -150,16 +151,17 @@ impl BookRecipe {
 /// and `RecipeManager.unpackRecipeInfo`'s group numbers (`groups`).
 #[derive(Clone, Default)]
 pub struct BookProjections {
-    pub recipes: BTreeMap<String, BookRecipe>,
+    pub recipes: BTreeMap<String, BookRecipe>, // LOOKUP
     pub displays: RecipeIndex,
-    pub groups: HashMap<String, i32>,
+    pub groups: FxHashMap<String, i32>, // LOOKUP
 }
 
 impl BookProjections {
     /// Minimal projections containing stub shapeless recipes for `ids` (for tests).
     pub fn from_shapeless(ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        let mut recipes = BTreeMap::new();
+        let mut recipes = BTreeMap::new(); // LOOKUP
         let mut entries = Vec::new();
+        // ORDER-FREE: caller's sequence feeds a keyed map
         for id in ids {
             let id = id.into();
             entries.push((
@@ -177,7 +179,7 @@ impl BookProjections {
         Self {
             recipes,
             displays: RecipeIndex::from_known_entries(entries),
-            groups: HashMap::new(),
+            groups: FxHashMap::default(),
         }
     }
 
@@ -195,8 +197,9 @@ pub(super) fn book_projections(
     sources: &crate::crafting::ResolvedSources,
 ) -> crate::Result<BookProjections> {
     sources.check()?;
-    let mut recipes = BTreeMap::new();
+    let mut recipes = BTreeMap::new(); // LOOKUP
     let mut ordered_groups = Vec::new();
+    // ORDER-FREE: Vec in source order, keyed into a map
     for recipe in &sources.recipes {
         if !recipe.has_placement_candidates() {
             continue;
@@ -210,7 +213,7 @@ pub(super) fn book_projections(
     // RecipeManager.unpackRecipeInfo numbers groups in registration order
     // (path, then namespace), not in the order of the ids' text.
     ordered_groups.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut groups = HashMap::new();
+    let mut groups = FxHashMap::default(); // LOOKUP
     for (_, g) in ordered_groups {
         let next = groups.len() as i32;
         groups.entry(g.to_owned()).or_insert(next);
@@ -342,12 +345,12 @@ pub fn update_recipes(
     sources: &crate::crafting::ResolvedSources,
 ) -> (Vec<u8>, StonecutterButtons) {
     let additions = &sources.property_additions;
-    let tags: BTreeMap<&str, &[i32]> = sync
+    let tags: BTreeMap<&str, &[i32]> = sync // LOOKUP
         .tags
         .registries
         .iter()
         .filter(|r| r.registry == "minecraft:item")
-        .flat_map(|r| r.tags.iter())
+        .flat_map(|r| r.tags.iter()) // ORDER-FREE: collected into a lookup map, tag names unique
         .map(|t| (t.name.trim_start_matches("minecraft:"), t.ids.as_slice()))
         .collect();
     // An item the registries do not know is left out, not sent as id 0.
@@ -362,10 +365,11 @@ pub fn update_recipes(
         }
     };
     let mut w = Writer::new();
-    let custom: BTreeMap<_, _> = additions.custom().collect();
+    let custom: BTreeMap<_, _> = additions.custom().collect(); // LOOKUP
     w.varint((PROPERTY_SETS.len() + custom.len()) as i32);
     for (key, kind, fields) in PROPERTY_SETS {
-        let mut set = BTreeSet::new();
+        let mut set = BTreeSet::new(); // LOOKUP
+        // ORDER-FREE: Vec in source order, collected into a sorted set
         for recipe in &sources.recipes {
             if !recipe.has_placement_candidates() {
                 continue;
@@ -407,11 +411,13 @@ pub fn update_recipes(
                             "base" => set.extend(base_ids.iter().copied()),
                             "template" => {
                                 if let Some(ids) = &template_ids {
+                                    // ORDER-FREE: extends a sorted set
                                     set.extend(ids.iter().copied());
                                 }
                             }
                             "addition" => {
                                 if let Some(ids) = &addition_ids {
+                                    // ORDER-FREE: extends a sorted set
                                     set.extend(ids.iter().copied());
                                 }
                             }
@@ -452,14 +458,17 @@ pub fn update_recipes(
         );
         w.string(&format!("minecraft:{key}"));
         w.varint(set.len() as i32);
+        // ORDER-FREE: sorted keys
         for id in set {
             w.varint(id);
         }
     }
+    // ORDER-FREE: sorted keys
     for (key, names) in custom {
-        let ids: BTreeSet<_> = names.iter().filter_map(|name| item(name)).collect();
+        let ids: BTreeSet<_> = names.iter().filter_map(|name| item(name)).collect(); // LOOKUP
         w.string(key);
         w.varint(ids.len() as i32);
+        // ORDER-FREE: sorted keys
         for id in ids {
             w.varint(id);
         }
@@ -469,6 +478,7 @@ pub fn update_recipes(
     let mut buttons = StonecutterButtons::default();
     let mut stonecutting = Vec::new();
     let item_names = sync.builtin.get("minecraft:item");
+    // ORDER-FREE: Vec in source order, the stonecutter buttons' order
     for recipe in &sources.recipes {
         if !recipe.has_placement_candidates() {
             continue;
@@ -542,6 +552,7 @@ impl ContentPart {
             return Err(format!("recipe content exceeds {CONTENT_MAX} bytes"));
         }
         let mut part: Self = serde_json::from_slice(data).map_err(|error| error.to_string())?;
+        // ORDER-FREE: Vec, each entry checked on its own
         for (id, recipe) in &mut part.recipes {
             if sunrise_core::identifier::Identifier::parse_namespaced(id).is_none() {
                 part.refused = Some(format!("invalid recipe id {id:?}"));
@@ -954,7 +965,7 @@ mod content_tests {
             if kind != "mymod:aspect" {
                 return None;
             }
-            let sunrise_core::nbt::Tag::String(aspect) = data.get(&"aspect".into()).unwrap() else {
+            let sunrise_core::nbt::Tag::String(aspect) = data.get_str("aspect").unwrap() else {
                 panic!("expected aspect string");
             };
             let aspect = aspect.to_string().unwrap();

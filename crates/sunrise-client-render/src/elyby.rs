@@ -22,10 +22,26 @@ pub fn set_enabled(dir: &Path, on: bool) -> std::io::Result<()> {
     offline_name::set_values(dir, &[(KEY, Some(if on { "on" } else { "off" }))])
 }
 
-/// Whether `name` can be a player's (1 to 16 letters, digits or `_`): an NPC's styled name is
-/// never asked for.
+/// Whether `name` can be a player's on Ely.by: 1 to 16 letters of any alphabet, digits and the
+/// signs its accounts take (`starling_account::ely` signs the same names in). An NPC's styled name
+/// is never asked for.
 pub fn is_name(name: &str) -> bool {
-    (1..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    (1..=16).contains(&name.chars().count())
+        && name
+            .chars()
+            .all(|c| c.is_alphabetic() || c.is_ascii_digit() || "-_.!$%^&*()[]:;".contains(c))
+}
+
+/// [`TEXTURES`]' address of `name`, what a URL's path can't hold percent-encoded.
+fn address(name: &str) -> String {
+    name.bytes().fold(TEXTURES.to_owned(), |mut url, b| {
+        if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
+            url.push(char::from(b));
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+        url
+    })
 }
 
 /// The skin of `/textures/{nickname}`'s answer, `{"SKIN": {"url": ..., "metadata": {"model":
@@ -113,7 +129,7 @@ impl Lookup {
         if !is_name(name) {
             return None;
         }
-        let key = name.to_ascii_lowercase();
+        let key = name.to_lowercase();
         if let Some(answer) = self.answers.get(&key) {
             return answer.clone();
         }
@@ -149,7 +165,7 @@ impl Lookup {
     /// Whether `name` waits for Ely.by with nothing kept to show meanwhile.
     pub fn waiting(&mut self, name: &str) -> bool {
         self.receive();
-        let key = name.to_ascii_lowercase();
+        let key = name.to_lowercase();
         is_name(name)
             && !self.answers.contains_key(&key)
             && !self.kept.contains_key(&key)
@@ -218,7 +234,7 @@ fn fetch(name: &str) -> Option<Answer> {
     let response = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(15))
         .build()
-        .get(&format!("{TEXTURES}{name}"))
+        .get(&address(name))
         .call()
         .ok()?;
     if response.status() != 200 {
@@ -259,6 +275,9 @@ mod tests {
     fn only_player_names_are_asked() {
         assert!(is_name("ErickSkrauch"));
         assert!(is_name("a_1"));
+        assert!(is_name("a-b.c") && is_name("Игрок"));
+        assert_eq!(address("a-b_1"), format!("{TEXTURES}a-b_1"));
+        assert_eq!(address("Я%"), format!("{TEXTURES}%D0%AF%25"));
         assert!(!is_name(""));
         assert!(!is_name("§6Shopkeeper"));
         assert!(!is_name("seventeen_letters"));

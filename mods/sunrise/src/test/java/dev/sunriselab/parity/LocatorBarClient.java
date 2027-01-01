@@ -105,8 +105,10 @@ import net.minecraft.world.phys.Vec3;
  * {@code chat on|off} (whether the system chat each player receives is
  * recorded too, as component JSON), {@code state on|off} (whether each player
  * also records what the server changes about it: its game mode, teleports,
- * motion, inventory slots, effects and death) and {@code end}, which writes each
- * player's lines to OUT. {@code boats on|off} records boat paddle metadata;
+ * motion, inventory slots, effects and death), {@code teleport-bits on|off} (each
+ * teleport's raw position, movement and rotation bits with its relative set) and
+ * {@code respawn-bits on|off} (each respawn's dimension and the data it keeps), and
+ * {@code end}, which writes each player's lines to OUT. {@code boats on|off} records boat paddle metadata;
  * {@code boat-damage on|off} records boat spawn, {@code VehicleEntity.DATA_ID_DAMAGE} updates and removal;
  * {@code hooks on|off} records the entity a fishing bobber hooks, by type;
  * {@code paddle NAME LEFT RIGHT} sends the two boolean paddle states;
@@ -131,10 +133,14 @@ public final class LocatorBarClient {
     private static final Object traceLock = new Object();
     private static volatile boolean boats;
     private static volatile boolean boatDamage;
+    private static volatile boolean boatFire;
+    private static volatile boolean vehicleCorrections;
     private static volatile boolean hooks;
     private static volatile boolean state;
     /** {@code mounts on}: teleports, passenger lists and other entities' effects in full, for a mount's packets. */
     private static volatile boolean mounts;
+    private static volatile boolean teleportBits;
+    private static volatile boolean respawnBits;
     private static volatile boolean sounds;
     private static volatile boolean gameEvents;
     private static volatile boolean events;
@@ -286,12 +292,17 @@ public final class LocatorBarClient {
                     }
                     case "boats" -> boats = w[1].equals("on");
                     case "boat-damage" -> boatDamage = w[1].equals("on");
+                    case "boat-fire" -> boatFire = w[1].equals("on");
+                    case "vehicle-corrections" -> vehicleCorrections = w[1].equals("on");
+                    case "vehicle-moves" -> players.get(w[1]).vehicleMoves(w[2]);
                     case "hooks" -> hooks = w[1].equals("on");
                     case "paddle" -> {
                         String[] sides = w[2].split(" ");
                         players.get(w[1]).send(new net.minecraft.network.protocol.game.ServerboundPaddleBoatPacket(
                             Boolean.parseBoolean(sides[0]), Boolean.parseBoolean(sides[1])));
                     }
+                    case "teleport-bits" -> teleportBits = w[1].equals("on");
+                    case "respawn-bits" -> respawnBits = w[1].equals("on");
                     case "state" -> state = w[1].equals("on");
                     case "sounds" -> sounds = w[1].equals("on");
                     case "game-events" -> gameEvents = w[1].equals("on");
@@ -382,6 +393,7 @@ public final class LocatorBarClient {
         /** The other players this one was sent, by entity id. */
         private final java.util.Set<Integer> boatIds = new java.util.HashSet<>();
         private final Map<Integer, String> boatPos = new java.util.HashMap<>();
+        private final Map<Integer, String> fireBoatPos = new java.util.HashMap<>();
         private final Map<Integer, String> entityTypes = new java.util.HashMap<>();
         private final Map<Integer, String> seen = new java.util.HashMap<>();
         private final Map<Integer, UUID> trackedProfiles = new java.util.HashMap<>();
@@ -973,6 +985,24 @@ if (ownPoses && p instanceof net.minecraft.network.protocol.game.ClientboundSetE
                             }
                         }
                     }
+                    if (boatFire && p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a
+                        && isBoat(a.getType())) {
+                        fireBoatPos.put(a.getId(), a.getX() + " " + a.getY() + " " + a.getZ());
+                    }
+                    // Entity.DATA_SHARED_FLAGS_ID is entity data id 0 (byte); FLAG_ONFIRE is bit 0.
+                    if (boatFire && p instanceof net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket data
+                        && fireBoatPos.containsKey(data.id())) {
+                        for (var value : data.packedItems()) {
+                            if (value.id() == 0 && value.value() instanceof Byte flags) {
+                                record("boat-fire " + fireBoatPos.get(data.id()) + " " + ((flags & 1) != 0));
+                            }
+                        }
+                    }
+                    if (vehicleCorrections && p instanceof net.minecraft.network.protocol.game.ClientboundMoveVehiclePacket m) {
+                        net.minecraft.core.PositionAndRotation c = m.movingTo();
+                        record("vehicle-correction " + c.position().x + " " + c.position().y + " " + c.position().z
+                            + " rot " + c.yRot() + " " + c.xRot());
+                    }
                     if (boatDamage && p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a
                         && isBoat(a.getType())) {
                         String pos = a.getX() + " " + a.getY() + " " + a.getZ();
@@ -1010,7 +1040,10 @@ if (ownPoses && p instanceof net.minecraft.network.protocol.game.ClientboundSetE
                             if (who != null && players) record("remove " + who);
                         });
                     } else if (p instanceof net.minecraft.network.protocol.game.ClientboundRespawnPacket rs) {
-                        if (players) record("respawn " + rs.commonPlayerSpawnInfo().dimension().identifier());
+                        if (players) {
+                            record("respawn " + rs.commonPlayerSpawnInfo().dimension().identifier()
+                                + (respawnBits ? " keep " + rs.dataToKeep() : ""));
+                        }
                         seen.clear();
                     } else if (p instanceof ClientboundTrackedWaypointPacket) {
                         record(waypoint(r.payload));
@@ -1064,6 +1097,22 @@ if (ownPoses && p instanceof net.minecraft.network.protocol.game.ClientboundSetE
                     } else if (p instanceof ClientboundPlayerPositionPacket t) {
                         position = PositionMoveRotation.calculateAbsolute(position, t.change(), t.relatives());
                         Vec3 at = position.position();
+                        if (teleportBits) {
+                            PositionMoveRotation c = t.change();
+                            String relatives = java.util.Arrays.stream(net.minecraft.world.entity.Relative.values())
+                                .filter(t.relatives()::contains).map(Enum::name)
+                                .collect(java.util.stream.Collectors.joining(","));
+                            record(String.format(java.util.Locale.ROOT,
+                                "teleport-bits %016x %016x %016x %016x %016x %016x %08x %08x relatives %s",
+                                Double.doubleToRawLongBits(c.position().x),
+                                Double.doubleToRawLongBits(c.position().y),
+                                Double.doubleToRawLongBits(c.position().z),
+                                Double.doubleToRawLongBits(c.deltaMovement().x),
+                                Double.doubleToRawLongBits(c.deltaMovement().y),
+                                Double.doubleToRawLongBits(c.deltaMovement().z),
+                                Float.floatToRawIntBits(c.yRot()), Float.floatToRawIntBits(c.xRot()),
+                                relatives.isEmpty() ? "none" : relatives));
+                        }
                         if (state && mounts) {
                             // The packet as sent: exact numbers, its relative flags in their declared order.
                             PositionMoveRotation c = t.change();
@@ -1143,6 +1192,18 @@ if (ownPoses && p instanceof net.minecraft.network.protocol.game.ClientboundSetE
                 throw new IllegalStateException(packet.type().id() + " was larger than expected: " + buf.readableBytes() + " bytes left");
             }
             return new Received(packet, payload);
+        }
+
+        /** {@code X,Y,Z,YAW,PITCH;...}: a ServerboundMoveVehiclePacket for each, in one write. */
+        synchronized void vehicleMoves(String moves) throws Exception {
+            ByteBuf frames = Unpooled.buffer();
+            for (String move : moves.split(";")) {
+                String[] v = move.split(",");
+                frame(frames, new net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket(
+                    net.minecraft.core.PositionAndRotation.of(new Vec3(Double.parseDouble(v[0]), Double.parseDouble(v[1]),
+                        Double.parseDouble(v[2])), Float.parseFloat(v[3]), Float.parseFloat(v[4])), false));
+            }
+            flush(frames);
         }
 
         synchronized void send(Packet<?> packet) throws Exception {

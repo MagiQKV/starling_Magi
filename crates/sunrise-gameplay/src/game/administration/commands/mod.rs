@@ -24,7 +24,6 @@ pub(in crate::game) mod profiles;
 pub(in crate::game) mod raid;
 pub(in crate::game) mod selector_bounds;
 pub(in crate::game) mod selectors;
-pub(in crate::game) mod targets;
 pub mod terrain_cmds;
 pub(in crate::game) mod test_locate;
 pub(in crate::game) mod test_runs;
@@ -32,62 +31,88 @@ pub(in crate::game) mod text_commands;
 pub mod world_cmds;
 
 use super::Dim;
+use crate::game::server_side::admission::{ArgumentUse, CommandText, DimArg, LevelChoice};
+use crate::game::server_side::levels::LevelId;
 use sunrise_command::{
     Arg, Context, Reader,
     args::{BlockInput, Coordinates, ItemInput, Selector},
     vanilla::DIFFICULTIES,
 };
-use sunrise_core::{java_number::float_to_string, random::RandomSource};
+use sunrise_core::{
+    fast_hash::FxHashMap, java_number::float_to_string, java_string::java_trim,
+    random::RandomSource,
+};
 use sunrise_game_data::gamerules::{self, Value};
 use sunrise_gameplay_common::game::api_values::block_edit::block_predicate_matches_state;
 use sunrise_protocol::packets::play::{self, Clientbound as C};
+use sunrise_sim::store::{
+    base::BaseFlags, entity_store::SyncBits, key::EntityKey, occupant::ServerOccupant,
+    owner::ServerTarget,
+};
 use sunrise_world::registry::BlockStateId;
 
 #[allow(unused_imports)]
 pub use sunrise_gameplay_common::game::commands_common::*;
 
-macro_rules! target_entity_mut {
-    ($game:expr, $target:expr, $e:ident => $body:expr) => {{
-        use super::entity::Entity as _;
-        let handle = $game.entity_handles().find(|h| {
-            super::entity::with_entity!($game, *h, entity => entity.selector_target() == Some($target))
-        });
-        if let Some(handle) = handle {
-            super::entity::with_entity_mut!($game, handle, $e => $body);
-        }
-    }};
+/// `Entity.setRotation` of a teleport: a non-finite yaw or NaN pitch keeps the old angle, and the pitch clamps.
+fn teleport_angles(old: [f32; 2], [yaw, pitch]: [f32; 2]) -> [f32; 2] {
+    [
+        if yaw.is_finite() { yaw } else { old[0] },
+        (if pitch.is_nan() { old[1] } else { pitch }).clamp(-90.0, 90.0),
+    ]
 }
-#[allow(unused_imports)]
-pub(in crate::game) use target_entity_mut;
+
+/// The angles `rotation` turns the base of `key` to, for the entities whose view angles live on the base.
+fn base_angles(
+    lp: &crate::game::server_side::ServerTurn,
+    key: EntityKey,
+    rotation: Option<[f32; 2]>,
+) -> Option<[f32; 2]> {
+    let base = lp.common.lv.store.base(key)?;
+    rotation.map(|r| teleport_angles([base.yaw, base.pitch], r))
+}
 
 impl crate::game::ServerGame<'_> {
-    pub(in crate::game::server_side) fn syntax_failure(&mut self, e: &CommandError, command: &str) {
-        self.command_failure(e.message.clone());
+    pub(in crate::game::server_side) fn syntax_failure(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        e: &CommandError,
+        command: &str,
+    ) {
+        self.command_failure(lp, e.message.clone());
         if let Some(context) =
             sunrise_gameplay_common::game::commands_common::format_syntax_failure_context(
                 e, command,
             )
         {
-            self.command_failure(context);
+            self.command_failure(lp, context);
         }
     }
     /// `sendSuccess(message, false)`: the source is told (when it takes
     /// success feedback), the operators are not.
-    pub(in crate::game) fn feedback_unbroadcast(&mut self, message: Text) {
-        self.send_success(message, false);
+    pub(in crate::game) fn feedback_unbroadcast(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        message: Text,
+    ) {
+        self.send_success(lp, message, false);
     }
     /// A vanilla command's success line: `sendSuccess(message, true)`, except the
     /// replies vanilla sends with `broadcast` false (`admin::QUIET`).
-    pub(in crate::game) fn feedback(&mut self, message: Text) {
+    pub(in crate::game) fn feedback(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        message: Text,
+    ) {
         let broadcast = !message
             .translation_key()
             .is_some_and(|k| admin::QUIET.contains(&k));
-        self.send_success(message, broadcast);
+        self.send_success(lp, message, broadcast);
     }
     /// MinecraftServer.createCommandSourceStack's position: the corner of
     /// the respawn block (`Vec3.atLowerCornerOf`).
-    pub fn server_position(&self) -> [f64; 3] {
-        self.common.spawn.map_or([0.0, 64.0, 0.0], |s| {
+    pub fn server_position(&self, lp: &crate::game::server_side::ServerTurn) -> [f64; 3] {
+        lp.common.pl.spawn.map_or([0.0, 64.0, 0.0], |s| {
             [s.x.floor(), s.y.floor(), s.z.floor()]
         })
     }
@@ -99,10 +124,11 @@ impl crate::game::ServerGame<'_> {
     }
     pub(in crate::game::server_side) fn position_arg(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         ctx: &Context,
         name: &str,
     ) -> Option<[f64; 3]> {
-        self.coords(ctx, name).map(|c| self.resolve_coords(&c))
+        self.coords(ctx, name).map(|c| self.resolve_coords(lp, &c))
     }
     pub(in crate::game) fn int(ctx: &Context, name: &str) -> Option<i32> {
         match ctx.get(name) {
@@ -127,11 +153,12 @@ impl crate::game::ServerGame<'_> {
     /// (EntitySelector.getPredicate).
     pub fn select_in_level(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         candidates: Vec<Target>,
         s: &Selector,
         origin: [f64; 3],
     ) -> Vec<(Target, f64)> {
-        let level = self.common.experience.level;
+        let level = lp.common.pl.experience.level;
         // EntitySelector tests the type before any predicate. With no scores=
         // or team= (whose holders may be made as they are read), the rest of
         // the extra filter is a pure test of each candidate, so the ones of
@@ -140,17 +167,17 @@ impl crate::game::ServerGame<'_> {
         let candidates = if !s.types.is_empty() && s.scores.is_empty() && s.teams.is_empty() {
             candidates
                 .into_iter()
-                .filter(|&t| self.selector_types_match(s, &self.target_type(t)))
+                .filter(|&t| self.selector_types_match(s, &self.target_type(lp, t)))
                 .collect()
         } else {
             candidates
         };
-        let passing = self.selector_extra_filter(&candidates, s);
+        let passing = self.selector_extra_filter(lp, &candidates, s);
         candidates
             .into_iter()
             .filter_map(|t| {
-                let p = self.target_position(t)?;
-                let ty = self.target_type(t);
+                let p = self.target_position(lp, t)?;
+                let ty = self.target_type(lp, t);
                 if !self.selector_types_match(s, &ty) {
                     return None;
                 }
@@ -163,7 +190,7 @@ impl crate::game::ServerGame<'_> {
                     return None;
                 }
                 for (name, neg) in &s.names {
-                    let n = self.target_plain_name(t);
+                    let n = self.target_plain_name(lp, t);
                     if (n == *name) == *neg {
                         return None;
                     }
@@ -173,7 +200,7 @@ impl crate::game::ServerGame<'_> {
                 }
                 let player = match t {
                     // ServerPlayer.gameMode: the real mode, not `creative`.
-                    Target::Player => Some((level, self.common.mode.name())),
+                    Target::Player => Some((level, lp.common.pl.mode.name())),
                     Target::Guest(conn) => self.guest_level_and_mode(conn),
                     _ => None,
                 };
@@ -198,7 +225,7 @@ impl crate::game::ServerGame<'_> {
                     return None;
                 }
                 // x_rotation is the pitch, y_rotation the yaw (getXRot, getYRot).
-                let [yaw, pitch] = self.target_rotation(t);
+                let [yaw, pitch] = self.target_rotation(lp, t);
                 if let Some(range) = s.x_rotation
                     && !rotation_in(range, pitch)
                 {
@@ -211,7 +238,7 @@ impl crate::game::ServerGame<'_> {
                 }
                 if s.delta.iter().any(Option::is_some) {
                     let d = s.delta.map(|v| v.unwrap_or(0.0));
-                    if let Some(bounds) = self.selector_target_bounds(t) {
+                    if let Some(bounds) = self.selector_target_bounds(lp, t) {
                         if !selector_bounds::selector_box(origin, d).intersects(bounds) {
                             return None;
                         }
@@ -236,28 +263,32 @@ impl crate::game::ServerGame<'_> {
     /// unbounded arbitrary queries. Spatial queries keep their existing path;
     /// their section membership order is a separate traversal.
     /// With only the `Entity::isAlive` ones when `alive_only` (`@e` and `@n`).
-    pub(in crate::game) fn global_selector_candidates(&self, alive_only: bool) -> Vec<Target> {
-        use super::entity::{Entity as _, entity_lists_of, with_entity};
-        let original = self.level_candidates(alive_only);
-        // Counts preserve every occurrence, including nonwalk fallback targets.
-        // The map is never iterated to choose order and is not an order store.
-        let mut remaining = std::collections::HashMap::<Target, usize>::new();
+    pub(in crate::game) fn global_selector_candidates(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        alive_only: bool,
+    ) -> Vec<Target> {
+        let original = self.level_candidates(lp, alive_only);
+        let mut remaining = FxHashMap::<Target, usize>::default(); // LOOKUP: counts candidates
+        let mut by_id = FxHashMap::<i32, Target>::default(); // LOOKUP: finds candidates by id
         for target in &original {
             *remaining.entry(*target).or_default() += 1;
+            if let Some(id) = target.non_player_entity_id() {
+                by_id.entry(id).or_insert(*target);
+            }
         }
         let mut ordered = Vec::with_capacity(original.len());
-        let walked = entity_lists_of!(self).walk_in_join_order(|handle, _| {
-            if let Some(target) = with_entity!(self, handle, entity => entity.selector_target())
+        let store = &lp.common.lv.store;
+        for occupant in store.tick_list().iter_live() {
+            if let ServerOccupant::Entity(key) = occupant
+                && let Some(base) = store.base(key)
+                && let Some(&target) = by_id.get(&base.id.wire())
                 && let Some(count) = remaining.get_mut(&target)
                 && *count > 0
             {
                 *count -= 1;
                 ordered.push(target);
             }
-        });
-        // Invalid/unjoined storage retains the whole old path, never a prefix.
-        if walked.is_err() {
-            return original;
         }
         for target in original {
             let count = remaining.get_mut(&target).expect("an original candidate");
@@ -272,37 +303,84 @@ impl crate::game::ServerGame<'_> {
     /// `ServerLevel.getEntityOrPart` for a part: the `EnderDragonPart` of the
     /// level in place with this network id. `level_entity` does not find it,
     /// as `Level.getEntity` does not: no selector or command reaches a part.
-    pub fn level_dragon_part(&self, id: u32) -> Option<Target> {
+    pub fn level_dragon_part(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<Target> {
         let part = Target::DragonPart(id);
-        self.level_holds(part).then_some(part)
+        self.level_holds(lp, part).then_some(part)
+    }
+    /// The level that holds `t` now: an entity's, found through the server's directory, or a player's own.
+    pub(in crate::game) fn resident_target_dimension(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        t: Target,
+    ) -> Option<Dim> {
+        let Some(id) = t.non_player_entity_id() else {
+            return Some(self.target_level(lp, t));
+        };
+        let levels = &self.server.levels.0;
+        let instance = match (crate::game::server_side::ServerAtRef { g: self, lp })
+            .target(mod_api::EntityId::from_wire(id)?)?
+        {
+            ServerTarget::Entity(entry) => entry.level,
+            ServerTarget::Part(alias) => alias.level,
+        };
+        Some(Dim::named(levels.lives().lifetime(instance)?.key.id()))
+    }
+    /// Stores the position, and the view angles when given, of the entity `key` names through the level's journal.
+    fn teleport_store_pose(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        at: Vec3,
+        angles: Option<[f32; 2]>,
+    ) {
+        let mut edit = self.edit_server(lp);
+        let _ = edit.set_position(ServerOccupant::Entity(key), at);
+        if let Some([yaw, pitch]) = angles
+            && let Some((mut actor, _)) = edit.turn_view(key)
+        {
+            actor.set_rotation(yaw, pitch);
+        }
     }
     /// Run `f` with the level that holds the entity a target names in place
     /// (the entity ids are unique across the loaded levels) and put the
     /// level back afterwards. `f` does not run when no level holds the
     /// entity.
-    pub fn in_target_level<R>(&mut self, t: Target, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
-        self.with_level_in_place(self.resident_target_dimension(t)?, f)
+    pub fn in_target_level<R>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        t: Target,
+        f: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn) -> R,
+    ) -> Option<R> {
+        let dim = self.resident_target_dimension(lp, t)?;
+        let id = LevelId::loaded(lp, self, dim)?;
+        self.run_in_level(lp, id, f).ok()
     }
     /// EntityArgument.getEntities / getPlayers / getEntity / getPlayer.
     pub(in crate::game) fn entities(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         ctx: &Context,
         name: &str,
         players: bool,
     ) -> R<Vec<Target>> {
         let Some(Arg::Entity(s)) = ctx.get(name).cloned() else {
-            return Ok(vec![self.implied_player()]);
+            return Ok(vec![self.implied_player(lp)]);
         };
-        self.resolve_entity_argument(&s, players)
+        self.resolve_entity_argument(lp, &s, players)
     }
     /// Resolve an already parsed entity argument against the current command source.
     pub(in crate::game) fn resolve_entity_argument(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         selector: &Selector,
         players: bool,
     ) -> R<Vec<Target>> {
         let found: Vec<Target> = self
-            .select(selector)
+            .select(lp, selector)
             .into_iter()
             .filter(|t| !players || t.is_player())
             .collect();
@@ -320,7 +398,11 @@ impl crate::game::ServerGame<'_> {
     }
     // ---- dispatch -------------------------------------------------------
 
-    pub(in crate::game::server_side) fn cmd_help(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_help(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let d = self.common.ui.dispatcher.0.clone();
         let level = self.common.ui.registries.permission;
         match ctx.get("command") {
@@ -328,7 +410,7 @@ impl crate::game::ServerGame<'_> {
                 let usage = d.smart_usage(0, level);
                 let n = usage.len() as i32;
                 for (_, line) in usage {
-                    self.feedback_unbroadcast(Text::literal(format!("/{line}")));
+                    self.feedback_unbroadcast(lp, Text::literal(format!("/{line}")));
                 }
                 Ok(n)
             }
@@ -341,45 +423,49 @@ impl crate::game::ServerGame<'_> {
                 let usage = d.smart_usage(last, level);
                 let prefix = &command[..parse.context.range.1.min(command.len())];
                 for (_, line) in &usage {
-                    self.feedback_unbroadcast(Text::literal(format!("/{prefix} {line}")));
+                    self.feedback_unbroadcast(lp, Text::literal(format!("/{prefix} {line}")));
                 }
                 if usage.is_empty() {
-                    self.feedback_unbroadcast(Text::literal(format!("/{prefix}")));
+                    self.feedback_unbroadcast(lp, Text::literal(format!("/{prefix}")));
                 }
                 Ok(usage.len().max(1) as i32)
             }
             _ => Ok(0),
         }
     }
-    pub(in crate::game::server_side) fn cmd_gamemode(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_gamemode(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let Some(Arg::GameMode(mode)) = ctx.get("gamemode").cloned() else {
             return Ok(0);
         };
         let targets = if ctx.get("target").is_some() {
-            self.entities(ctx, "target", true)?
+            self.entities(lp, ctx, "target", true)?
         } else {
-            vec![self.implied_player()]
+            vec![self.implied_player(lp)]
         };
         let mut count = 0;
         for t in targets {
             let mode_name = Text::translate(&format!("gameMode.{}", mode.name()), &[]);
             // GameModeCommand.logGamemodeChange: the source's own entity.
-            let own = self.source_entity() == Some(t);
+            let own = self.source_entity(lp) == Some(t);
             let told = !own
                 && self
                     .common
                     .ui
                     .rules
                     .bool_at(sunrise_game_data::gamerules::vanilla::SEND_COMMAND_FEEDBACK);
-            let changed = self.for_player(t, |g| {
-                if !g.set_game_mode(mode) {
+            let changed = self.for_player(lp, t, |g, lp| {
+                if !g.set_game_mode(lp, mode) {
                     return false;
                 }
                 if told {
-                    g.server_system_message(Text::translate(
-                        "gameMode.changed",
-                        std::slice::from_ref(&mode_name),
-                    ));
+                    g.server_system_message(
+                        lp,
+                        Text::translate("gameMode.changed", std::slice::from_ref(&mode_name)),
+                    );
                 }
                 true
             });
@@ -388,41 +474,47 @@ impl crate::game::ServerGame<'_> {
             }
             count += 1;
             if own {
-                self.feedback(Text::translate(
-                    "commands.gamemode.success.self",
-                    &[mode_name],
-                ));
+                self.feedback(
+                    lp,
+                    Text::translate("commands.gamemode.success.self", &[mode_name]),
+                );
             } else {
-                self.feedback(Text::translate(
-                    "commands.gamemode.success.other",
-                    &[self.target_name(t), mode_name],
-                ));
+                self.feedback(
+                    lp,
+                    Text::translate(
+                        "commands.gamemode.success.other",
+                        &[self.target_name(lp, t), mode_name],
+                    ),
+                );
             }
         }
         Ok(count)
     }
     pub fn teleport_to(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         t: Target,
         pos: [f64; 3],
         rotation: Option<[f32; 2]>,
         turn_riders: bool,
     ) {
-        self.teleport_to_relative(t, pos, rotation, [false; 3], turn_riders);
+        self.teleport_to_relative(lp, t, pos, rotation, [false; 3], turn_riders);
     }
     pub fn teleport_to_in_level(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         t: Target,
         pos: [f64; 3],
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
         turn_riders: bool,
     ) {
-        let from = self.place_teleport_filed(t, pos, rotation, relative, turn_riders);
-        if let (Some(entity), Some(to)) = (self.network_entity_id(t), self.target_position(t))
+        let from = self.place_teleport_filed(lp, t, pos, rotation, relative, turn_riders);
+        if let (Some(entity), Some(to)) =
+            (self.network_entity_id(lp, t), self.target_position(lp, t))
             && let (true, Some(from)) = (self.common.options.dedicated.is_some(), from)
         {
-            self.native_entity_teleport(self.common.dim.id(), entity as u32, from, to);
+            self.native_entity_teleport(lp, lp.common.lv.dim().id(), entity as u32, from, to);
         }
     }
 
@@ -431,27 +523,27 @@ impl crate::game::ServerGame<'_> {
     /// position, without adding command-only chunk holds or notifications.
     pub(in crate::game) fn place_player_teleport_in_level(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         at: Vec3,
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
     ) -> Option<[f64; 3]> {
-        self.stop_riding();
-        let from = self.common.player.as_mut().map(|p| {
+        self.stop_riding(lp);
+        let from = lp.common.pl.player.as_mut().map(|p| {
             let from = [p.position.x, p.position.y, p.position.z];
             p.position = at;
             p.velocity = teleport_velocity(p.velocity, relative, p.fall_flying);
-            p.teleported = true;
-            p.teleported_delta = relative;
+            p.queue_teleport(relative);
             from
         });
         self.common.previous_position = at;
         if let Some([yaw, pitch]) = rotation {
             if yaw.is_finite() {
-                self.common.yaw = yaw;
+                lp.common.pl.yaw = yaw;
             }
             if !pitch.is_nan() {
                 // PositionMoveRotation.calculateAbsolute clamps pitch before setXRot.
-                self.common.pitch = pitch.clamp(-90.0, 90.0);
+                lp.common.pl.pitch = pitch.clamp(-90.0, 90.0);
             }
         }
         from
@@ -461,20 +553,21 @@ impl crate::game::ServerGame<'_> {
     /// Returns its old position for the command caller's completion notification.
     pub(in crate::game) fn place_teleport_in_level(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         t: Target,
         pos: [f64; 3],
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
         turn_riders: bool,
     ) -> Option<[f64; 3]> {
-        use super::entity::Entity;
-        let from = self.target_position(t);
+        let from = self.target_position(lp, t);
         let v = Vec3::new(pos[0], pos[1], pos[2]);
         // The riders turn from the unclamped angles (calculatePassengerTransition
         // adds their offset to the transition's, each rider's own setXRot clamps).
         let requested = rotation;
         // Entity.teleportSameDimension teleports the riders before their vehicle.
-        let riding = self.teleport_riders_first(t, v, relative, requested.filter(|_| turn_riders));
+        let riding =
+            self.teleport_tree_in_level(lp, t, v, relative, requested.filter(|_| turn_riders));
         // PositionMoveRotation.calculateAbsolute clamps pitch before setXRot.
         let rotation = if matches!(t, Target::Player | Target::Guest(_)) {
             requested // Player placement applies the clamp itself.
@@ -483,12 +576,14 @@ impl crate::game::ServerGame<'_> {
         };
         match t {
             Target::General(id) => {
-                if let Some(entity) = self.entity(id) {
-                    self.entity_stop_riding(entity);
+                if let Some(entity) = self.entity(lp, id) {
+                    self.entity_stop_riding(lp, entity);
                 }
-                if let Some(row) = self.common.entities.general.row_mut(id) {
-                    row.core.position = v;
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(row) = lp.common.lv.bodies.general.get_mut(key)
+                {
                     row.previous = v;
+                    row.on_ground = true;
                     if let Some([yaw, pitch]) = rotation {
                         if yaw.is_finite() {
                             row.rotation[0] = yaw;
@@ -497,25 +592,26 @@ impl crate::game::ServerGame<'_> {
                             row.rotation[1] = entity_pitch(pitch);
                         }
                     }
-                    // Entity.teleportSetPosition ends with setOldPosAndRot.
                     row.previous_rotation = row.rotation;
+                    let angles = rotation.map(|_| row.rotation);
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Guest(_) => {
-                self.for_player(t, |g| {
-                    g.teleport_to_relative(Target::Player, pos, rotation, relative, turn_riders)
+                self.for_player(lp, t, |g, lp| {
+                    g.teleport_to_relative(lp, Target::Player, pos, rotation, relative, turn_riders)
                 });
             }
             Target::Player => {
-                let from = self.place_player_teleport_in_level(v, rotation, relative);
+                let from = self.place_player_teleport_in_level(lp, v, rotation, relative);
                 // A server's player teleported within their level is placed
                 // there at once: the arrival they were waiting for elsewhere
                 // in it (whose chunks lose their tickets) is abandoned.
-                if let Some(conn) = self.server.lan_acting {
-                    self.hold_for_chunks(conn, v);
+                if let Some(conn) = self.server.players.actor_conn() {
+                    self.hold_for_chunks(lp, conn, v);
                 }
                 // TeleportCommand.performTeleport grounds a player unless they're gliding.
-                if let Some(p) = self.common.player.as_mut()
+                if let Some(p) = lp.common.pl.player.as_mut()
                     && !p.fall_flying
                 {
                     p.ground.on_ground = true;
@@ -523,9 +619,9 @@ impl crate::game::ServerGame<'_> {
                 // A server player's teleport is told to the mods once their
                 // move is in the hub (the put-back at the end of `guest_turn`).
                 if let (Some(conn), Some(uuid), Some(name), Some(from)) = (
-                    self.server.lan_acting,
-                    self.server.lan_acting_uuid,
-                    self.server.lan_acting_name.clone(),
+                    self.server.players.actor_conn(),
+                    self.server.players.actor_uuid(),
+                    self.server.players.actor_name().map(str::to_owned),
                     from,
                 ) {
                     self.server
@@ -536,340 +632,302 @@ impl crate::game::ServerGame<'_> {
                             name,
                             from,
                             to: pos,
-                            dimension: self.common.dim.id().to_owned(),
+                            dimension: lp.common.lv.dim().id().to_owned(),
                         });
                 }
             }
             Target::Mob(id) => {
-                // Entity.teleport: stopRiding() before the entity is placed,
-                // which a command's transition always does (a command's
-                // transition is never asPassenger). A rider moved without this
-                // is seated again by the next sync, so nothing moves.
-                self.dismount_mob(id);
-                if let Some(m) = self
-                    .common
-                    .entities
-                    .mobs
-                    .iter_mut()
-                    .find(|m| m.core.id == id)
+                // Entity.teleport stops the ride first.
+                self.dismount_mob(lp, id);
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(mut base) = lp.common.lv.store.base(key).copied()
+                    && let Some(m) = lp.common.lv.bodies.mobs.get_mut(key)
                 {
+                    let fall_flying = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
+                        .is_some_and(|s| s.fall_flying());
                     m.ai.nav.stop();
-                    m.core.velocity =
-                        teleport_velocity(m.core.velocity, relative, m.extra.fall_flying);
-                    if !m.extra.fall_flying {
-                        m.ground.on_ground = true;
+                    base.velocity = teleport_velocity(base.velocity, relative, fall_flying);
+                    if !fall_flying {
+                        base.flags.set(BaseFlags::ON_GROUND, true);
                     }
-                    sunrise_sim::mobs::living::teleports::snap_to(m, v);
-                    m.needs_sync = true;
-                    // Entity.teleportSetPosition: setYRot, setYHeadRot, setXRot
-                    // (clamped to -90..90), then setOldRot.
+                    sunrise_sim::mobs::living::teleports::teleport_set_position(m, &mut base, v);
                     if let Some([yaw, pitch]) = rotation {
                         if yaw.is_finite() {
-                            m.yaw = yaw;
+                            base.yaw = yaw;
                             m.body_yaw = yaw;
                             m.head_yaw = yaw;
                         }
                         if !pitch.is_nan() {
-                            m.head_pitch = entity_pitch(pitch);
+                            base.pitch = entity_pitch(pitch);
                         }
-                        m.previous_yaw = m.yaw;
-                        m.previous_head_pitch = m.head_pitch;
+                        let mut old = m.server_old();
+                        old.yaw = base.yaw;
+                        old.pitch = base.pitch;
+                        m.set_server_old(old);
                     }
+                    self.commit_base(lp, key, &base);
+                    self.edit_server(lp).request_sync(key, SyncBits::NEEDS);
                 }
             }
             Target::Item(id) => {
-                if let Some(i) = self
-                    .common
-                    .entities
-                    .dropped
-                    .iter_mut()
-                    .find(|i| i.core.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(i) = lp.common.lv.bodies.items.get_mut(key)
                 {
-                    i.core.position = v;
                     i.previous = v;
-                    if let Some(r) = rotation {
-                        Entity::set_rotation(i, r);
-                    }
+                    i.ground.on_ground = true;
+                    let angles = base_angles(lp, key, rotation);
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Orb(id) => {
-                if let Some(o) = self
-                    .common
-                    .entities
-                    .orbs
-                    .iter_mut()
-                    .find(|o| o.core.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(o) = lp.common.lv.bodies.orbs.get_mut(key)
                 {
-                    o.core.position = v;
                     o.previous = v;
-                    if let Some(r) = rotation {
-                        Entity::set_rotation(o, r);
-                    }
+                    o.ground.on_ground = true;
+                    let angles = base_angles(lp, key, rotation);
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Projectile(id) => {
-                if let Some(i) = self
-                    .common
-                    .entities
-                    .projectiles
-                    .iter()
-                    .position(|a| a.core.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(a) = lp.common.lv.bodies.projectiles.get_mut(key)
                 {
-                    self.common.entities.projectiles.update(i, |a| {
-                        a.core.position = v;
-                        a.previous = v;
-                        if let Some(r) = rotation {
-                            Entity::set_rotation(a, r);
-                        }
+                    a.previous = v;
+                    a.ground.on_ground = true;
+                    let angles = rotation.map(|r| {
+                        let [yaw, pitch] = teleport_angles([a.yaw, a.pitch], r);
+                        (a.yaw, a.pitch, a.previous_yaw, a.previous_pitch) =
+                            (yaw, pitch, yaw, pitch);
+                        [yaw, pitch]
                     });
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Stand(id) => {
-                if let Some(a) = self
-                    .common
-                    .entities
-                    .armor_stands
-                    .iter_mut()
-                    .find(|a| a.core.id == id)
+                if let Some(actor) = self.mint_wire_actor(lp, id) {
+                    let _ = self.stop_riding_actor(lp, actor, true);
+                }
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(base) = lp.common.lv.store.base(key).copied()
+                    && let Some(a) = lp.common.lv.bodies.armor_stands.get_mut(key)
                 {
-                    a.core.position = v;
                     a.previous = v;
-                    // Entity.teleport's stopRiding(), as for a mob: a stand a
-                    // server seats on a vehicle (a name tag hologram) leaves it.
-                    a.vehicle = None;
-                    // TeleportCommand uses the current view angles when rotation
-                    // is omitted; teleportSetPosition still updates head yaw.
-                    let angles = rotation.unwrap_or_else(|| a.rotation());
-                    Entity::set_rotation(a, angles);
+                    a.ground.on_ground = true;
+                    let current = [base.yaw, base.pitch];
+                    let [yaw, pitch] = teleport_angles(current, rotation.unwrap_or(current));
+                    a.head_yaw = yaw;
+                    a.previous_head_yaw = yaw;
+                    a.body_yaw = yaw;
+                    a.previous_body_yaw = yaw;
+                    a.previous_yaw = yaw;
+                    a.previous_pitch = pitch;
+                    self.teleport_store_pose(lp, key, v, Some([yaw, pitch]));
                 }
             }
             Target::Boat(id) => {
-                if let Some(i) = self
-                    .common
-                    .entities
-                    .boats
-                    .iter()
-                    .position(|b| b.core.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(b) = lp.common.lv.bodies.boats.get_mut(key)
                 {
-                    self.common.entities.boats.update(i, |b| {
-                        b.core.position = v;
-                        b.previous = v;
-                        if let Some(r) = rotation {
-                            Entity::set_rotation(b, r);
-                        }
+                    b.previous = v;
+                    b.ground.on_ground = true;
+                    // teleportSetPosition: clearMovementThisTick.
+                    b.recorded_moves.clear();
+                    let angles = rotation.map(|r| {
+                        let [yaw, pitch] = teleport_angles([b.yaw, b.pitch], r);
+                        (b.yaw, b.pitch, b.previous_yaw) = (yaw, pitch, yaw);
+                        [yaw, pitch]
                     });
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Cart(id) => {
-                if let Some(i) = self
-                    .common
-                    .entities
-                    .carts
-                    .iter()
-                    .position(|c| c.core.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(c) = lp.common.lv.bodies.carts.get_mut(key)
                 {
-                    self.common.entities.carts.update(i, |c| {
-                        c.core.position = v;
-                        c.previous = v;
-                        if let Some(r) = rotation {
-                            Entity::set_rotation(c, r);
-                        }
+                    c.previous = v;
+                    c.ground.on_ground = true;
+                    // teleportSetPosition: clearMovementThisTick.
+                    c.recorded_moves.clear();
+                    let angles = rotation.map(|r| {
+                        let [yaw, pitch] = teleport_angles([c.yaw, c.pitch], r);
+                        (c.yaw, c.pitch, c.previous_yaw, c.previous_pitch) =
+                            (yaw, pitch, yaw, pitch);
+                        [yaw, pitch]
                     });
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Fangs(id) => {
-                if let Some(i) = self
-                    .common
-                    .entities
-                    .fangs
-                    .list
-                    .iter()
-                    .position(|e| e.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && lp.common.lv.bodies.fangs.contains(key)
                 {
-                    self.common.entities.fangs.list.update(i, |f| {
-                        f.pos = [v.x, v.y, v.z];
-                        if let Some([yaw, _]) = rotation.filter(|r| r[0].is_finite()) {
-                            f.yaw = yaw;
-                        }
-                    });
+                    let angles = rotation
+                        .filter(|r| r[0].is_finite())
+                        .and_then(|[yaw, _]| Some([yaw, lp.common.lv.store.base(key)?.pitch]));
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Other(id) => {
-                if let Some(i) = self.server.others.0.iter().position(|e| e.id == id) {
-                    self.server.others.0.update(i, |o| {
-                        o.position = v;
-                        if let Some([yaw, pitch]) = rotation {
-                            if yaw.is_finite() {
-                                o.yaw = yaw;
-                            }
-                            if !pitch.is_nan() {
-                                o.pitch = entity_pitch(pitch);
-                            }
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(o) = lp.common.lv.bodies.others.get_mut(key)
+                {
+                    o.position = v;
+                    if let Some([yaw, pitch]) = rotation {
+                        if yaw.is_finite() {
+                            o.yaw = yaw;
                         }
-                    });
+                        if !pitch.is_nan() {
+                            o.pitch = entity_pitch(pitch);
+                        }
+                    }
+                    let angles = rotation.map(|_| [o.yaw, o.pitch]);
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Crystal(id) => {
-                if let Some(c) = self
-                    .common
-                    .entities
-                    .crystals
-                    .iter_mut()
-                    .find(|c| c.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(c) = lp.common.lv.bodies.crystals.get_mut(key)
                 {
                     (c.position, c.fall.0) = (v, true); // performTeleport: setOnGround(true)
                     c.previous = v;
+                    self.teleport_store_pose(lp, key, v, None);
                 }
             }
             Target::Dragon(id) => {
-                if let Some(d) = self.common.entities.dragon.as_mut().filter(|d| d.id == id) {
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(d) = lp.common.lv.bodies.dragons.get_mut(key)
+                {
                     d.position = v;
                     d.previous = v;
+                    self.teleport_store_pose(lp, key, v, None);
                 }
             }
             Target::Tnt(id) => {
-                if let Some(t) = self
-                    .common
-                    .entities
-                    .tnts
-                    .iter_mut()
-                    .find(|t| t.core.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(tnt) = lp.common.lv.bodies.tnts.get_mut(key)
                 {
                     // `PrimedTnt.teleport` includes same-level command teleports.
-                    t.used_portal = true;
-                    t.core.position = v;
-                    t.previous = v;
-                    if let Some(r) = rotation {
-                        Entity::set_rotation(t, r);
-                    }
+                    tnt.used_portal = true;
+                    tnt.previous = v;
+                    tnt.ground.on_ground = true;
+                    let angles = rotation.map(|r| {
+                        tnt.rotation = teleport_angles(tnt.rotation, r);
+                        tnt.rotation
+                    });
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Cushion(id) => {
                 // BlockAttachedEntity.setPos: the block it rests on follows the position.
-                if let Some(c) = self
-                    .common
-                    .entities
-                    .cushions
-                    .iter_mut()
-                    .find(|c| c.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(c) = lp.common.lv.bodies.cushions.get_mut(key)
                 {
-                    c.position = v;
                     c.pos = [v.x.floor() as i32, v.y.floor() as i32, v.z.floor() as i32];
                     if let Some(r) = rotation {
                         c.yaw = r[0];
                     }
+                    let yaw = c.yaw;
+                    let angles =
+                        rotation.and_then(|_| Some([yaw, lp.common.lv.store.base(key)?.pitch]));
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Falling(id) => {
-                if let Some(i) = self
-                    .common
-                    .entities
-                    .falling
-                    .iter()
-                    .position(|f| f.core.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(f) = lp.common.lv.bodies.falling.get_mut(key)
                 {
-                    self.common.entities.falling.update(i, |f| {
-                        f.core.position = v;
-                        f.previous = v;
-                        if let Some(r) = rotation {
-                            Entity::set_rotation(f, r);
-                        }
+                    f.previous = v;
+                    f.ground.on_ground = true;
+                    let angles = rotation.map(|r| {
+                        f.rotation = teleport_angles(f.rotation, r);
+                        f.rotation
                     });
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Rocket(id) => {
-                if let Some(r) = self
-                    .common
-                    .entities
-                    .rockets
-                    .iter_mut()
-                    .find(|r| r.core.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(r) = lp.common.lv.bodies.rockets.get_mut(key)
                 {
-                    r.core.position = v;
                     r.previous = v;
-                    if let Some(rot) = rotation {
-                        Entity::set_rotation(r, rot);
-                    }
+                    r.ground.on_ground = true;
+                    let angles = rotation.map(|rot| {
+                        r.rotation = teleport_angles(r.rotation, rot);
+                        r.previous_rotation = r.rotation;
+                        r.rotation
+                    });
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Trident(id) => {
-                if let Some(t) = self
-                    .common
-                    .entities
-                    .tridents
-                    .iter_mut()
-                    .find(|t| t.core.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(t) = lp.common.lv.bodies.tridents.get_mut(key)
                 {
-                    t.core.position = v;
                     t.previous = v;
-                    if let Some(r) = rotation {
-                        Entity::set_rotation(t, r);
-                    }
+                    t.ground.on_ground = true;
+                    let angles = rotation.map(|r| {
+                        let [yaw, pitch] = teleport_angles([t.yaw, t.pitch], r);
+                        (t.yaw, t.pitch, t.previous_yaw, t.previous_pitch) =
+                            (yaw, pitch, yaw, pitch);
+                        [yaw, pitch]
+                    });
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Spawner(id) => {
-                if let Some(i) = self
-                    .common
-                    .entities
-                    .ominous_spawners
-                    .iter()
-                    .position(|e| e.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && lp.common.lv.bodies.ominous_spawners.contains(key)
                 {
-                    self.common.entities.ominous_spawners.update(i, |s| {
-                        s.position = [v.x, v.y, v.z];
-                    });
+                    self.teleport_store_pose(lp, key, v, None);
+                }
+            }
+            Target::Eye(id) => {
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && lp.common.lv.bodies.eyes.contains(key)
+                {
+                    let angles = base_angles(lp, key, rotation);
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
             Target::Cloud(id) => {
-                if let Some(i) = self
-                    .common
-                    .entities
-                    .breath_clouds
-                    .iter()
-                    .position(|e| e.id == id)
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && let Some(c) = lp.common.lv.bodies.clouds.get_mut(key)
                 {
-                    self.common.entities.breath_clouds.update(i, |c| {
-                        c.at = pos;
-                    });
+                    c.at = pos;
+                    self.teleport_store_pose(lp, key, v, None);
                 }
             }
             Target::Bolt(id) => {
-                if let Some(i) = self.common.entities.bolts.iter().position(|e| e.id == id) {
-                    self.common.entities.bolts.update(i, |b| {
-                        b.at = pos;
-                        if let Some([yaw, pitch]) = rotation {
-                            if yaw.is_finite() {
-                                b.rotation[0] = yaw;
-                            }
-                            if !pitch.is_nan() {
-                                b.rotation[1] = entity_pitch(pitch);
-                            }
-                        }
-                    });
+                if let Some(key) = entity_key_of(&lp.common.lv.store, id)
+                    && lp.common.lv.bodies.bolts.contains(key)
+                {
+                    let angles = base_angles(lp, key, rotation);
+                    self.teleport_store_pose(lp, key, v, angles);
                 }
             }
-            // Wall-mounted entities do not move; a hook follows its own tick and a
-            // dragon part its dragon's.
-            Target::Frame(_) | Target::Painting(_) => self.teleport_hanging(t, v),
+            // A hook follows its own tick and a dragon part its dragon's.
+            Target::Frame(_) | Target::Painting(_) => self.teleport_hanging(lp, t, v),
             Target::Hook(_) | Target::DragonPart(_) | Target::Knot(_) => {}
         }
-        if !matches!(t, Target::Player | Target::Guest(_) | Target::Mob(_)) {
-            target_entity_mut!(self, t, entity => {
-                let velocity = entity.velocity_mut();
-                *velocity = teleport_velocity(*velocity, relative, false);
-            });
-            if let Target::Dragon(id) = t
-                && let Some(dragon) = self
-                    .common
-                    .entities
-                    .dragon
-                    .as_mut()
-                    .filter(|dragon| dragon.id == id)
+        if !matches!(t, Target::Player | Target::Guest(_) | Target::Mob(_))
+            && let Some(key) = t
+                .non_player_entity_id()
+                .and_then(|id| entity_key_of(&lp.common.lv.store, id as u32))
+        {
+            if let Some(velocity) = lp.common.lv.store.base(key).map(|base| base.velocity)
+                && let Some((mut actor, _)) = self.edit_server(lp).turn_view(key)
+            {
+                actor.set_velocity(teleport_velocity(velocity, relative, false));
+                actor.set_on_ground(true);
+            }
+            if let Target::Dragon(_) = t
+                && let Some(dragon) = lp.common.lv.bodies.dragons.get_mut(key)
             {
                 dragon.teleport_motion(relative);
             }
         }
-        self.announce_vehicle_teleport(t, &riding);
+        self.announce_vehicle_teleport(lp, t, &riding);
         from
     }
 
@@ -879,11 +937,13 @@ impl crate::game::ServerGame<'_> {
     /// entities with a network id are asked.
     pub(in crate::game::server_side) fn teleport_command_target(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         t: Target,
         level: super::Dim,
         pos: [f64; 3],
     ) -> Option<[f64; 3]> {
-        let (Some(entity), Some(from)) = (self.network_entity_id(t), self.target_position(t))
+        let (Some(entity), Some(from)) =
+            (self.network_entity_id(lp, t), self.target_position(lp, t))
         else {
             return Some(pos);
         };
@@ -892,7 +952,7 @@ impl crate::game::ServerGame<'_> {
         }
         let mut to = pos;
         let mut cancel = false;
-        self.native_teleport_command(level.id(), entity as u32, from, &mut to, &mut cancel);
+        self.native_teleport_command(lp, level.id(), entity as u32, from, &mut to, &mut cancel);
         if cancel {
             return None;
         }
@@ -904,26 +964,37 @@ impl crate::game::ServerGame<'_> {
     }
     /// `TimeCommand.getDefaultClock`: explicit registered clocks and dimension defaults are
     /// separate; built-in timelines and markers belong only to Overworld.
-    pub(in crate::game::server_side) fn cmd_time(&mut self, id: &str, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_time(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        ctx: &Context,
+    ) -> R<i32> {
         if id == "time.query.gametime" {
-            let t = self.common.world.game_time;
-            self.feedback_unbroadcast(Text::tr("commands.time.query.gametime", &[&t]));
+            let t = self.level_data.game_time;
+            self.feedback_unbroadcast(lp, Text::tr("commands.time.query.gametime", &[&t]));
             return Ok((t % i64::from(i32::MAX)) as i32);
         }
         // `time of <clock>` names the clock; otherwise the dimension's default clock.
         let clock = match ctx.get("clock") {
             Some(Arg::Resource(c)) => c.clone(),
-            _ => match self.dimension_type().default_clock.clone() {
+            _ => match self.dimension_type(lp).default_clock.clone() {
                 Some(clock) => clock,
                 None => {
                     return Err(err(
                         "commands.time.no_default_clock",
-                        &[&self.common.dim.id()],
+                        &[&lp.common.lv.dim().id()],
                     ));
                 }
             },
         };
-        let total = self.common.command_clock_time(&clock);
+        let Ok(clock_id) = self.common.ui.clocks.clock_for(Some(&clock)) else {
+            return Err(err(
+                "argument.resource.not_found",
+                &[&clock, &"minecraft:world_clock"],
+            ));
+        };
+        let total = self.common.ui.clocks.total(clock_id);
         match id {
             "time.set" => {
                 let t = i64::from(Self::int(ctx, "time").unwrap_or(0));
@@ -931,12 +1002,20 @@ impl crate::game::ServerGame<'_> {
                     return Err(err("commands.time.set.already_at_time", &[&clock, &t]));
                 }
                 let mut cancel = false;
-                self.native_time_skip(self.common.dim.id(), total, t, "command", &mut cancel);
+                self.native_time_skip(
+                    lp,
+                    lp.common.lv.dim().id(),
+                    total,
+                    t,
+                    "command",
+                    &mut cancel,
+                );
                 if !cancel {
-                    self.common.set_command_clock_time(&clock, t);
-                    self.common.command_clock_state(&clock).partial = 0.0;
+                    self.common.ui.clocks.set_total(clock_id, t);
+                    self.common.ui.clocks.state_mut(clock_id).partial = 0.0;
+                    self.server_sync_hub_clocks(lp);
                 }
-                self.feedback(Text::tr("commands.time.set.absolute", &[&clock, &t]));
+                self.feedback(lp, Text::tr("commands.time.set.absolute", &[&clock, &t]));
                 Ok(t as i32)
             }
             "time.set.marker" => {
@@ -962,32 +1041,48 @@ impl crate::game::ServerGame<'_> {
                     ));
                 }
                 let mut cancel = false;
-                self.native_time_skip(self.common.dim.id(), total, target, "command", &mut cancel);
+                self.native_time_skip(
+                    lp,
+                    lp.common.lv.dim().id(),
+                    total,
+                    target,
+                    "command",
+                    &mut cancel,
+                );
                 if !cancel {
-                    self.common.set_command_clock_time(&clock, target);
-                    self.common.command_clock_state(&clock).partial = 0.0;
+                    self.common.ui.clocks.set_total(clock_id, target);
+                    self.common.ui.clocks.state_mut(clock_id).partial = 0.0;
+                    self.server_sync_hub_clocks(lp);
                 }
-                self.feedback(Text::tr(
-                    "commands.time.set.time_marker",
-                    &[&clock, &marker],
-                ));
-                Ok((self.common.command_clock_time(&clock) % i64::from(i32::MAX)) as i32)
+                self.feedback(
+                    lp,
+                    Text::tr("commands.time.set.time_marker", &[&clock, &marker]),
+                );
+                Ok((self.common.ui.clocks.total(clock_id) % i64::from(i32::MAX)) as i32)
             }
             "time.add" => {
                 let t = i64::from(Self::int(ctx, "time").unwrap_or(0));
                 let target = (total + t).max(0);
                 let mut cancel = false;
-                self.native_time_skip(self.common.dim.id(), total, target, "command", &mut cancel);
+                self.native_time_skip(
+                    lp,
+                    lp.common.lv.dim().id(),
+                    total,
+                    target,
+                    "command",
+                    &mut cancel,
+                );
                 if !cancel {
-                    self.common.set_command_clock_time(&clock, target);
+                    self.common.ui.clocks.set_total(clock_id, target);
+                    self.server_sync_hub_clocks(lp);
                 }
-                let now = self.common.command_clock_time(&clock);
-                self.feedback(Text::tr("commands.time.set.absolute", &[&clock, &now]));
+                let now = self.common.ui.clocks.total(clock_id);
+                self.feedback(lp, Text::tr("commands.time.set.absolute", &[&clock, &now]));
                 Ok((now % i64::from(i32::MAX)) as i32)
             }
             "time.pause" | "time.resume" => {
                 let pause = id == "time.pause";
-                if self.common.command_clock_state(&clock).paused == pause {
+                if self.common.ui.clocks.state(clock_id).paused == pause {
                     return Err(err(
                         if pause {
                             "commands.time.pause.already_paused"
@@ -997,15 +1092,18 @@ impl crate::game::ServerGame<'_> {
                         &[&clock],
                     ));
                 }
-                self.common.command_clock_state(&clock).paused = pause;
-                self.feedback(Text::tr(
-                    if pause {
-                        "commands.time.pause"
-                    } else {
-                        "commands.time.resume"
-                    },
-                    &[&clock],
-                ));
+                self.common.ui.clocks.state_mut(clock_id).paused = pause;
+                self.feedback(
+                    lp,
+                    Text::tr(
+                        if pause {
+                            "commands.time.pause"
+                        } else {
+                            "commands.time.resume"
+                        },
+                        &[&clock],
+                    ),
+                );
                 Ok(1)
             }
             "time.rate" => {
@@ -1013,24 +1111,24 @@ impl crate::game::ServerGame<'_> {
                     Some(Arg::Float(r)) => *r,
                     _ => 1.0,
                 };
-                if self.common.command_clock_state(&clock).rate == rate {
+                if self.common.ui.clocks.state(clock_id).rate == rate {
                     return Err(err(
                         "commands.time.rate.already_same",
                         &[&clock, &float_to_string(rate)],
                     ));
                 }
-                self.common.command_clock_state(&clock).rate = rate;
-                self.feedback(Text::tr(
-                    "commands.time.rate",
-                    &[&clock, &float_to_string(rate)],
-                ));
+                self.common.ui.clocks.state_mut(clock_id).rate = rate;
+                self.feedback(
+                    lp,
+                    Text::tr("commands.time.rate", &[&clock, &float_to_string(rate)]),
+                );
                 Ok(1)
             }
             "time.query.time" => {
-                self.feedback_unbroadcast(Text::tr(
-                    "commands.time.query.absolute",
-                    &[&clock, &total],
-                ));
+                self.feedback_unbroadcast(
+                    lp,
+                    Text::tr("commands.time.query.absolute", &[&clock, &total]),
+                );
                 Ok((total % i64::from(i32::MAX)) as i32)
             }
             "time.query.timeline" | "time.query.repetition" => {
@@ -1051,32 +1149,41 @@ impl crate::game::ServerGame<'_> {
                 };
                 if id == "time.query.timeline" {
                     let ticks = period.map_or(total, |p| total.rem_euclid(p));
-                    self.feedback_unbroadcast(Text::tr(
-                        "commands.time.query.timeline",
-                        &[&timeline, &ticks],
-                    ));
+                    self.feedback_unbroadcast(
+                        lp,
+                        Text::tr("commands.time.query.timeline", &[&timeline, &ticks]),
+                    );
                     Ok(ticks as i32)
                 } else {
                     let reps = period.map_or(0, |p| total / p);
-                    self.feedback_unbroadcast(Text::tr(
-                        "commands.time.query.timeline.repetitions",
-                        &[&timeline, &reps],
-                    ));
+                    self.feedback_unbroadcast(
+                        lp,
+                        Text::tr(
+                            "commands.time.query.timeline.repetitions",
+                            &[&timeline, &reps],
+                        ),
+                    );
                     Ok(reps as i32)
                 }
             }
             _ => Ok(0),
         }
     }
-    pub(in crate::game::server_side) fn cmd_weather(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_weather(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let duration = Self::int(ctx, "duration");
-        let sample = |min: i32, max: i32, r: &mut sunrise_core::random::LegacyRandom| {
+        let sample = |min: i32, max: i32, r: &mut sunrise_core::random::LevelRandom| {
             min + r.next_int_bound(max - min + 1).unwrap_or(0)
         };
         let (key, clear, time, raining, thundering) = if ctx.has("clear") {
             (
                 "commands.weather.set.clear",
-                duration.unwrap_or_else(|| sample(12_000, 180_000, &mut self.common.world.random)),
+                duration.unwrap_or_else(|| {
+                    sample(12_000, 180_000, lp.common.lv.world.random.get_mut())
+                }),
                 0,
                 false,
                 false,
@@ -1085,7 +1192,8 @@ impl crate::game::ServerGame<'_> {
             (
                 "commands.weather.set.rain",
                 0,
-                duration.unwrap_or_else(|| sample(12_000, 24_000, &mut self.common.world.random)),
+                duration
+                    .unwrap_or_else(|| sample(12_000, 24_000, lp.common.lv.world.random.get_mut())),
                 true,
                 false,
             )
@@ -1093,39 +1201,55 @@ impl crate::game::ServerGame<'_> {
             (
                 "commands.weather.set.thunder",
                 0,
-                duration.unwrap_or_else(|| sample(3_600, 15_600, &mut self.common.world.random)),
+                duration
+                    .unwrap_or_else(|| sample(3_600, 15_600, lp.common.lv.world.random.get_mut())),
                 true,
                 true,
             )
         };
-        if !self.set_weather_parameters(self.dim.id(), clear, time, raining, thundering) {
+        if !self.set_weather_parameters(
+            lp,
+            lp.common.lv.dim().id(),
+            clear,
+            time,
+            raining,
+            thundering,
+        ) {
             return Err(err("command.failed", &[]));
         }
-        self.feedback(Text::translate(key, &[]));
+        self.feedback(lp, Text::translate(key, &[]));
         Ok(duration.unwrap_or(-1))
     }
-    pub fn kill_target(&mut self, t: Target) -> bool {
+    pub fn kill_target(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        t: Target,
+    ) -> bool {
         // An entity in another level is killed in the level that holds it.
-        self.in_target_level(t, |g| g.kill_target_in_level(t))
+        self.in_target_level(lp, t, |g, lp| g.kill_target_in_level(lp, t))
             .unwrap_or(false)
     }
-    pub(in crate::game::server_side) fn cmd_kill(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_kill(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let targets = if ctx.get("targets").is_some() {
-            without_knots(self.entities(ctx, "targets", false)?)?
+            without_knots(self.entities(lp, ctx, "targets", false)?)?
         } else {
-            vec![self.implied_player()]
+            vec![self.implied_player(lp)]
         };
         let single_display = (targets.len() == 1).then(|| {
             let t = targets[0];
             // The identity of an entity in another level is read there before
             // `kill_target` removes it from that level.
-            match self.in_target_level(t, |g| g.capture_kill_display(t)) {
+            match self.in_target_level(lp, t, |g, lp| g.capture_kill_display(lp, t)) {
                 Some(captured) => captured,
-                None => self.capture_kill_display(t),
+                None => self.capture_kill_display(lp, t),
             }
         });
         for &t in &targets {
-            self.kill_target(t);
+            self.kill_target(lp, t);
         }
         let message = if let Some(captured) = single_display {
             let name = self.finish_kill_display(captured);
@@ -1133,7 +1257,7 @@ impl crate::game::ServerGame<'_> {
         } else {
             Text::tr("commands.kill.success.multiple", &[&targets.len()])
         };
-        self.feedback(message);
+        self.feedback(lp, message);
         Ok(targets.len() as i32)
     }
     /// `Level.isInSpawnableBounds(BlockPos.containing(pos))`: shared by
@@ -1163,8 +1287,13 @@ impl crate::game::ServerGame<'_> {
     /// BlockPredicateArgument test of the block at `p`: its state, then any
     /// `{...}` against the block entity's `saveWithFullMetadata`
     /// (`NbtUtils.compareNbt(…, true)`); no block entity fails.
-    pub(in crate::game::server_side) fn block_matches(&self, b: &BlockInput, p: [i32; 3]) -> bool {
-        let state = self.common.world.block(p[0], p[1], p[2]);
+    pub(in crate::game::server_side) fn block_matches(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        b: &BlockInput,
+        p: [i32; 3],
+    ) -> bool {
+        let state = lp.common.lv.world.block(p[0], p[1], p[2]);
         if !self.command_block_state_matches(b, state) {
             return false;
         }
@@ -1173,7 +1302,7 @@ impl crate::game::ServerGame<'_> {
         let Ok(pattern) = sunrise_command::snbt::parse_fully(nbt) else {
             return false;
         };
-        sunrise_game_data::nbt_path::compare_nbt(&pattern, self.block_entity_nbt(p).as_ref())
+        sunrise_game_data::nbt_path::compare_nbt(&pattern, self.block_entity_nbt(lp, p).as_ref())
     }
     /// The state part of `block_matches`: name or tag, then properties.
     pub(in crate::game) fn command_block_state_matches(
@@ -1197,6 +1326,7 @@ impl crate::game::ServerGame<'_> {
     /// properties after normalizing the state against neighbouring blocks.
     pub(in crate::game::server_side) fn block_input_state(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         input: &BlockInput,
         state: BlockStateId,
@@ -1205,7 +1335,7 @@ impl crate::game::ServerGame<'_> {
         if strict {
             return Ok(state);
         }
-        let updated = self.with_level(|b, level, ticks| {
+        let updated = self.with_level(lp, |b, level, ticks| {
             let at = sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
             let updated = b.update_from_neighbour_shapes(level, ticks, at, state);
             if b.is_air(updated) { state } else { updated }
@@ -1231,17 +1361,18 @@ impl crate::game::ServerGame<'_> {
     /// a block those shape updates pop off is gone before its neighbours are told of it.
     pub(in crate::game::server_side) fn place_state(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         state: BlockStateId,
         strict: bool,
         command: bool,
     ) -> R<bool> {
-        let previous = self.common.world.block(pos[0], pos[1], pos[2]);
+        let previous = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         if previous == state {
             return Ok(false);
         }
-        self.ensure_stateful_entity_table();
-        self.sculk_prepare();
+        self.ensure_stateful_entity_table(lp);
+        self.sculk_prepare(lp);
         // A different block replaces the block entity (Level.setBlock).
         let (old, new) = (
             self.common.res.facts().get(previous).name.clone(),
@@ -1251,11 +1382,11 @@ impl crate::game::ServerGame<'_> {
         // (UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS); the new block gets a fresh one.
         let key = (pos[0], pos[1], pos[2]);
         if old != new {
-            self.jukebox_removed(pos);
-            self.common.world.block_entities.remove(&key);
+            self.jukebox_removed(lp, pos);
+            lp.common.lv.world.block_entities.remove(&key);
         }
         if strict {
-            self.with_level(|b, level, ticks| {
+            self.with_level(lp, |b, level, ticks| {
                 b.set_block(
                     level,
                     ticks,
@@ -1265,10 +1396,11 @@ impl crate::game::ServerGame<'_> {
                         | sunrise_world::level::flags::UPDATE_SKIP_ALL_SIDEEFFECTS,
                 );
             });
-            self.server_process_level_events()
+            self.server_process_level_events(lp)
                 .map_err(|e| CommandError::new(Text::literal(e.to_string())))?;
         } else if command {
             self.level_set_with_flags(
+                lp,
                 pos,
                 state,
                 sunrise_world::level::flags::UPDATE_CLIENTS
@@ -1276,20 +1408,20 @@ impl crate::game::ServerGame<'_> {
             )
             .map_err(|e| CommandError::new(Text::literal(e.to_string())))?;
         } else {
-            self.level_set(pos, state)
+            self.level_set(lp, pos, state)
                 .map_err(|e| CommandError::new(Text::literal(e.to_string())))?;
         }
         // LevelChunk.setBlockState creates it when the block, not the state, is still
         // there after onPlace: a powered hopper turns itself `enabled=false`.
-        let landed = self.common.world.block(pos[0], pos[1], pos[2]);
+        let landed = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let needs_entity =
-            !self.common.world.block_entities.stateful_entity(landed.0) && old != new;
+            !lp.common.lv.world.block_entities.stateful_entity(landed.0) && old != new;
         if needs_entity
             && self.common.res.facts().get(landed).name == new
-            && !self.sculk_place_entity(landed)
-            && let Some(entity) = self.new_block_entity_for_state(landed)
+            && !self.sculk_place_entity(lp, landed)
+            && let Some(entity) = self.new_block_entity_for_state(lp, landed)
         {
-            self.common.world.block_entities.insert(key, entity);
+            lp.common.lv.world.block_entities.insert(key, entity);
         }
         Ok(true)
     }
@@ -1297,10 +1429,11 @@ impl crate::game::ServerGame<'_> {
     /// block now at `pos`, which replaced `old`.
     pub(in crate::game) fn update_neighbours_on_block_set(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         old: BlockStateId,
     ) -> R<()> {
-        self.with_level(|b, level, ticks| {
+        self.with_level(lp, |b, level, ticks| {
             b.update_neighbours_on_block_set(
                 level,
                 ticks,
@@ -1308,53 +1441,70 @@ impl crate::game::ServerGame<'_> {
                 old,
             );
         });
-        self.server_process_level_events()
+        self.server_process_level_events(lp)
             .map_err(|e| CommandError::new(Text::literal(e.to_string())))
     }
     /// `Level.destroyBlock(pos, true)` through the behaviour library: the
     /// destroy event, the block's drops without a tool or breaker, then its
     /// fluid's block, the block entity spilling its contents on the way.
-    pub fn destroy_block_dropping(&mut self, pos: [i32; 3]) -> R<()> {
-        self.destroy_block_by(pos, None)
+    pub fn destroy_block_dropping(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) -> R<()> {
+        self.destroy_block_by(lp, pos, None)
     }
     /// `Level.destroyBlock(pos, true, entity)`: [`Self::destroy_block_dropping`]
     /// with `entity` as the loot's `LootContextParams.THIS_ENTITY`.
     pub(in crate::game) fn destroy_block_by(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         entity: Option<u32>,
     ) -> R<()> {
         let at = sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
         let entity = self.loot_entity_ref(entity);
-        self.with_level(|b, level, ticks| {
+        self.with_level(lp, |b, level, ticks| {
             level.drop_entity = entity;
             level.drop_breaker_at = entity.map(|_| at);
             b.destroy_block(level, ticks, at, true)
         });
-        self.server_process_level_events()
+        self.server_process_level_events(lp)
             .map_err(|e| CommandError::new(Text::literal(e.to_string())))
     }
     /// The block entity part of `BlockInput.place`: load the block entity
     /// from the argument's tag; true when its saved data changed.
-    pub fn load_block_entity_nbt(&mut self, pos: [i32; 3], nbt: &str) -> bool {
+    pub fn load_block_entity_nbt(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+        nbt: &str,
+    ) -> bool {
         let Ok((tag, _)) = sunrise_core::nbt::parse_snbt(nbt) else {
             return false;
         };
-        self.load_block_entity_tag(pos, tag)
+        self.load_block_entity_tag(lp, pos, tag)
     }
 
     /// `RandomizableContainer.unpackLootTable` for a player who opens a
     /// container: a roll the container still holds fires
     /// `player_generates_container_loot` for its table, and from then on the
     /// container saves its items, not the table.
-    pub(in crate::game) fn unpack_opened_loot(&mut self, key: (i32, i32, i32), _name: &str) {
-        let player = self.native_acting_player();
+    pub(in crate::game) fn unpack_opened_loot(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+        _name: &str,
+    ) {
+        let player = self.native_acting_player(lp);
         self.unpack_loot(
+            lp,
             sunrise_gameplay_common::game::container_loot_level::LootTarget::Block(key),
             player,
         );
-        if let Some((other, _)) = self.common.chest_partner(key) {
+        if let Some((other, _)) = self.common.chest_partner(&lp.common, key) {
             self.unpack_loot(
+                lp,
                 sunrise_gameplay_common::game::container_loot_level::LootTarget::Block(other),
                 player,
             );
@@ -1363,16 +1513,17 @@ impl crate::game::ServerGame<'_> {
     /// Install a command's table without rolling. Raw NBT reads keep it pending.
     pub(in crate::game) fn take_loot_table(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         key: (i32, i32, i32),
         tag: &sunrise_core::nbt::Tag,
         entity: &mut sunrise_level::containers::BlockEntity,
     ) -> bool {
-        let block = self.data_block_name([key.0, key.1, key.2]);
+        let block = self.data_block_name(&lp.common, [key.0, key.1, key.2]);
         let pending = sunrise_sim::save::randomizable_container(entity, &block)
             .then(|| sunrise_sim::save::PendingContainerLoot::from_tag(tag))
             .flatten();
         let mut changed = false;
-        self.common.world.with_chunk_extras(key, |extras| {
+        lp.common.lv.world.with_chunk_extras(key, |extras| {
             changed = extras.pending_loot.get(&key) != pending.as_ref();
             extras.pending_loot.remove(&key);
             extras.pending_loot.extend(pending.map(|p| (key, p)));
@@ -1396,15 +1547,17 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         if let sunrise_core::nbt::Tag::Compound(map) = tag {
-            map.remove(&"LootTable".into());
-            map.remove(&"LootTableSeed".into());
+            map.remove_str("LootTable");
+            map.remove_str("LootTableSeed");
             if let Some(pending) = world
                 .chunks
                 .get(&(key.0 >> 4, key.2 >> 4))
                 .and_then(|c| c.saved.as_ref())
                 .and_then(|s| s.pending_loot.get(&key))
             {
-                let items = map.get(&"Items".into()).cloned();
+                let path = sunrise_sim::save::block_entity_encode::mod_items_path(block);
+                sunrise_game_data::block_entity_nbt::lift_items(map, path);
+                let items = map.get_str("Items").cloned();
                 pending.write_tags(map);
                 if world
                     .block_entities
@@ -1412,6 +1565,7 @@ impl crate::game::ServerGame<'_> {
                     .is_some_and(|e| e.slots().iter().any(Option::is_some))
                 {
                     map.extend(items.map(|items| ("Items".into(), items)));
+                    sunrise_game_data::block_entity_nbt::nest_items(map, path);
                 }
             }
         }
@@ -1423,50 +1577,45 @@ impl crate::game::ServerGame<'_> {
     /// before an unknown target. The blocks are read in the source level and
     /// placed in the target level. The command's own level is back in place,
     /// whatever happened, before the command reports.
-    pub(in crate::game::server_side) fn cmd_clone(&mut self, ctx: &Context) -> R<i32> {
-        let here = self.common.dim;
-        let result = self.clone_levels(ctx);
-        if self.common.dim != here {
-            self.enter_command_level(here);
-        }
-        if self.common.dim != here {
-            log::error!("/clone could not return to {}", here.id());
-            return Err(err("commands.clone.failed", &[]));
-        }
-        let count = result?;
-        self.feedback(Text::tr("commands.clone.success", &[&count]));
+    pub(in crate::game::server_side) fn cmd_clone(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
+        let count = self.clone_levels(lp, ctx)?;
+        self.feedback(lp, Text::tr("commands.clone.success", &[&count]));
         Ok(count)
     }
     /// `BlockPosArgument.getLoadedBlockPos` (`Level.isInWorldBounds`) in the
     /// level a dimension argument names, or, without one, the command's own.
     pub(in crate::game::server_side) fn clone_loaded(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         dim: Option<Dim>,
         here: Dim,
         source_level: Dim,
         p: [i32; 3],
     ) -> R<()> {
-        match dim {
-            Some(dim) => self.clone_enter(dim)?,
-            None => {
-                self.clone_enter(here)?;
-                if source_level != self.common.dim {
-                    return Err(err("argument.pos.unloaded", &[]));
-                }
+        let dim = match dim {
+            Some(dim) => dim,
+            None if source_level == here => here,
+            None => return Err(err("argument.pos.unloaded", &[])),
+        };
+        self.in_clone_level(lp, dim, |_, lp| {
+            if !lp
+                .common
+                .lv
+                .world
+                .chunks
+                .contains_key(&(p[0] >> 4, p[2] >> 4))
+            {
+                return Err(err("argument.pos.unloaded", &[]));
             }
-        }
-        if !self
-            .common
-            .world
-            .chunks
-            .contains_key(&(p[0] >> 4, p[2] >> 4))
-        {
-            return Err(err("argument.pos.unloaded", &[]));
-        }
-        if p[1] < self.common.world.shape.min_y || p[1] >= self.common.world.shape.max_y() {
-            return Err(err("argument.pos.outofworld", &[]));
-        }
-        Ok(())
+            if p[1] < lp.common.lv.world.shape.min_y || p[1] >= lp.common.lv.world.shape.max_y() {
+                return Err(err("argument.pos.outofworld", &[]));
+            }
+            Ok(())
+        })
     }
     /// `DimensionArgument.getDimension`: a built-in dimension, or
     /// `argument.dimension.invalid`; None when the argument is absent.
@@ -1484,22 +1633,38 @@ impl crate::game::ServerGame<'_> {
         ) {
             return Err(err("argument.dimension.invalid", &[id]));
         }
-        Ok(Some(Dim::from_id(id)))
+        Ok(Dim::try_from_id(id))
     }
-    /// Put `dim`'s level in place for the clone, or fail it when it cannot be.
-    pub(in crate::game) fn clone_enter(&mut self, dim: Dim) -> R<()> {
-        if self.common.dim != dim {
-            self.enter_command_level(dim);
-        }
-        if self.common.dim != dim {
+    /// Run `f` in a scope of `dim`'s level, admitting it when closed; a level that cannot be entered fails the clone.
+    pub(in crate::game) fn in_clone_level<T>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dim: Dim,
+        f: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn) -> R<T>,
+    ) -> R<T> {
+        let Some(arg) = DimArg::command(CommandText::new(dim.id())) else {
             return Err(err("commands.clone.failed", &[]));
+        };
+        let choice = LevelChoice::argument(arg, ArgumentUse::CloneArgument);
+        let entered = self
+            .admit_level(lp, choice)
+            .and_then(|id| Ok(self.run_in_level(lp, id, f)?));
+        match entered {
+            Ok(result) => result,
+            Err(e) => {
+                log::warn!("could not enter {}: {e}", dim.id());
+                Err(err("commands.clone.failed", &[]))
+            }
         }
-        Ok(())
     }
     /// AdvancementCommands.perform / performCriterion.
-    pub(in crate::game::server_side) fn cmd_advancement(&mut self, ctx: &Context) -> R<i32> {
-        let targets = self.entities(ctx, "targets", true)?;
-        self.load_advancements();
+    pub(in crate::game::server_side) fn cmd_advancement(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
+        let targets = self.entities(lp, ctx, "targets", true)?;
+        self.load_advancements(lp);
         let tree = self.common.adv.tree.clone();
         let grant = ctx.has("grant");
         let key = if grant { "grant" } else { "revoke" };
@@ -1520,14 +1685,14 @@ impl crate::game::ServerGame<'_> {
                 )));
             }
             // AdvancementCommands.performCriterion: each selected player's own turn.
-            let results = self.advancement_turns(&targets, |g| {
+            let results = self.advancement_turns(lp, &targets, |g, lp| {
                 i32::from(if grant {
-                    g.grant_advancement(i, Some(criterion))
+                    g.grant_advancement(lp, i, Some(criterion))
                 } else {
-                    g.revoke_advancement(i, Some(criterion))
+                    g.revoke_advancement(lp, i, Some(criterion))
                 })
             });
-            let (who, many) = self.advancement_subject(&results);
+            let (who, many) = self.advancement_subject(lp, &results);
             let to = if many { "many" } else { "one" };
             let args = [Text::literal(criterion.clone()), name, who];
             if results.iter().map(|r| r.1).sum::<i32>() == 0 {
@@ -1536,10 +1701,13 @@ impl crate::game::ServerGame<'_> {
                     &args,
                 )));
             }
-            self.feedback(Text::translate(
-                &format!("commands.advancement.{key}.criterion.to.{to}.success"),
-                &args,
-            ));
+            self.feedback(
+                lp,
+                Text::translate(
+                    &format!("commands.advancement.{key}.criterion.to.{to}.success"),
+                    &args,
+                ),
+            );
             return Ok(results.iter().map(|r| r.1).sum());
         }
         // getAdvancements: parents first (nearest up), the target, then
@@ -1571,14 +1739,14 @@ impl crate::game::ServerGame<'_> {
         };
         let quiet = index.is_none();
         // AdvancementCommands.perform: Action.perform for each selected player.
-        let results = self.advancement_turns(&targets, |g| {
+        let results = self.advancement_turns(lp, &targets, |g, lp| {
             let was_quiet = std::mem::replace(&mut g.adv.quiet, quiet);
             let mut count = 0;
             for &i in &list {
                 let changed = if grant {
-                    g.grant_advancement(i, None)
+                    g.grant_advancement(lp, i, None)
                 } else {
-                    g.revoke_advancement(i, None)
+                    g.revoke_advancement(lp, i, None)
                 };
                 count += i32::from(changed);
             }
@@ -1586,7 +1754,7 @@ impl crate::game::ServerGame<'_> {
             count
         });
         let total: i32 = results.iter().map(|r| r.1).sum();
-        let (who, many) = self.advancement_subject(&results);
+        let (who, many) = self.advancement_subject(lp, &results);
         let to = if many { "many" } else { "one" };
         let (what, first) = if list.len() == 1 {
             ("one", super::advancements::adv_name(&tree.list[list[0]]))
@@ -1600,28 +1768,36 @@ impl crate::game::ServerGame<'_> {
                 &args,
             )));
         }
-        self.feedback(Text::translate(
-            &format!("commands.advancement.{key}.{what}.to.{to}.success"),
-            &args,
-        ));
+        self.feedback(
+            lp,
+            Text::translate(
+                &format!("commands.advancement.{key}.{what}.to.{to}.success"),
+                &args,
+            ),
+        );
         Ok(total)
     }
     /// Run `f` as each selected player's own turn and collect what it changed;
     /// a target without a turn counts as unchanged, like in `cmd_clear`.
     pub(in crate::game) fn advancement_turns(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         targets: &[Target],
-        f: impl Fn(&mut Self) -> i32,
+        f: impl Fn(&mut Self, &mut crate::game::server_side::ServerTurn) -> i32,
     ) -> Vec<(Target, i32)> {
         targets
             .iter()
-            .map(|&t| (t, self.for_player(t, &f).unwrap_or(0)))
+            .map(|&t| (t, self.for_player(lp, t, &f).unwrap_or(0)))
             .collect()
     }
     /// The player argument of the advancement feedback: with the tracker's
     /// NON_ZERO elements on success and every element on failure, the one
     /// player's name, else the count (CommandResponseTracker.dispatch).
-    pub(in crate::game) fn advancement_subject(&self, results: &[(Target, i32)]) -> (Text, bool) {
+    pub(in crate::game) fn advancement_subject(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        results: &[(Target, i32)],
+    ) -> (Text, bool) {
         let changed: Vec<Target> = results.iter().filter(|r| r.1 != 0).map(|r| r.0).collect();
         let picked: Vec<Target> = if changed.is_empty() {
             results.iter().map(|r| r.0).collect()
@@ -1629,19 +1805,23 @@ impl crate::game::ServerGame<'_> {
             changed
         };
         match picked.as_slice() {
-            [t] => (self.target_name(*t), false),
+            [t] => (self.target_name(lp, *t), false),
             _ => (Text::literal(picked.len().to_string()), true),
         }
     }
-    pub(in crate::game::server_side) fn cmd_experience(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_experience(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let levels = ctx.has("levels");
         let unit = if levels { "levels" } else { "points" };
         if ctx.has("query") {
-            let target = self.entities(ctx, "target", true)?[0];
+            let target = self.entities(lp, ctx, "target", true)?[0];
             // ExperienceCommand.queryExperience: the target's own level or points.
             let value = self
-                .for_player(target, |g| {
-                    let e = &g.experience;
+                .for_player(lp, target, |_g, lp| {
+                    let e = &lp.common.pl.experience;
                     if levels {
                         e.level
                     } else {
@@ -1650,13 +1830,19 @@ impl crate::game::ServerGame<'_> {
                     }
                 })
                 .unwrap_or(0);
-            self.feedback_unbroadcast(Text::translate(
-                &format!("commands.experience.query.{unit}"),
-                &[self.target_name(target), Text::literal(value.to_string())],
-            ));
+            self.feedback_unbroadcast(
+                lp,
+                Text::translate(
+                    &format!("commands.experience.query.{unit}"),
+                    &[
+                        self.target_name(lp, target),
+                        Text::literal(value.to_string()),
+                    ],
+                ),
+            );
             return Ok(value);
         }
-        let targets = self.entities(ctx, "target", true)?;
+        let targets = self.entities(lp, ctx, "target", true)?;
         let amount = Self::int(ctx, "amount").unwrap_or(0);
         let add = ctx.has("add");
         let op = if add { "add" } else { "set" };
@@ -1665,26 +1851,31 @@ impl crate::game::ServerGame<'_> {
             .iter()
             .copied()
             .filter(|&t| {
-                self.for_player(t, |g| g.change_experience(add, levels, amount)) == Some(true)
+                self.for_player(lp, t, |g, lp| g.change_experience(lp, add, levels, amount))
+                    == Some(true)
             })
             .collect();
         if changed.is_empty() {
             return Err(err("commands.experience.set.points.invalid", &[]));
         }
         let (key, who) = match changed[..] {
-            [only] => ("single", self.target_name(only)),
+            [only] => ("single", self.target_name(lp, only)),
             _ => ("multiple", Text::literal(changed.len().to_string())),
         };
-        self.feedback(Text::translate(
-            &format!("commands.experience.{op}.{unit}.success.{key}"),
-            &[Text::literal(amount.to_string()), who],
-        ));
+        self.feedback(
+            lp,
+            Text::translate(
+                &format!("commands.experience.{op}.{unit}.success.{key}"),
+                &[Text::literal(amount.to_string()), who],
+            ),
+        );
         Ok(changed.len() as i32)
     }
     /// ExperienceCommand's add and set on the player in place: false when
     /// the points to set do not fit the level.
     pub(in crate::game) fn change_experience(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         add: bool,
         levels: bool,
         amount: i32,
@@ -1693,29 +1884,33 @@ impl crate::game::ServerGame<'_> {
             if levels {
                 // Player.giveExperienceLevels handles the strict negative
                 // boundary and emits the level-change hook itself.
-                self.give_levels(amount);
+                self.give_levels(lp, amount);
                 return true;
             } else {
-                self.give_experience_points(amount);
+                self.give_experience_points(lp, amount);
             }
             return true;
         }
         if levels {
-            self.set_experience_levels(amount);
+            self.set_experience_levels(lp, amount);
         } else {
-            let needed = sunrise_sim::entities::Experience::needed(self.common.experience.level);
+            let needed = sunrise_sim::entities::Experience::needed(lp.common.pl.experience.level);
             if amount > needed - 1 {
                 return false;
             }
-            self.common.experience.progress = amount as f32 / needed as f32;
+            lp.common.pl.experience.progress = amount as f32 / needed as f32;
         }
         true
     }
     /// `ServerPlayer.setExperienceLevels` writes an absolute level without granting experience.
-    pub(in crate::game::server_side) fn set_experience_levels(&mut self, level: i32) {
-        let old_level = self.common.experience.level;
-        self.common.experience.level = level;
-        self.native_player_level_changed(old_level);
+    pub(in crate::game::server_side) fn set_experience_levels(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        level: i32,
+    ) {
+        let old_level = lp.common.pl.experience.level;
+        lp.common.pl.experience.level = level;
+        self.native_player_level_changed(lp, old_level);
     }
 
     /// `GameRules.set` as the `/gamerule` command and the management protocol call it: the rule changes, the
@@ -1723,14 +1918,15 @@ impl crate::game::ServerGame<'_> {
     /// tells the management protocol's clients).
     pub fn set_game_rule(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         rule: &gamerules::Rule,
         value: Value,
         actor: Option<mod_api::PlayerRef>,
     ) {
         if self.common.ui.rules.set(&rule.name, value) {
-            self.game_rule_changed(&rule.name, value, actor);
+            self.game_rule_changed(lp, &rule.name, value, actor);
         }
-        self.common.sync_rules();
+        self.common.sync_rules(&mut lp.common);
         if self.common.is_dedicated_server() {
             let (value_type, json) = match value {
                 Value::Bool(b) => ("boolean", serde_json::json!(b)),
@@ -1746,16 +1942,20 @@ impl crate::game::ServerGame<'_> {
             );
         }
     }
-    pub(in crate::game::server_side) fn cmd_spawnpoint(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_spawnpoint(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let targets = if ctx.get("targets").is_some() {
-            self.entities(ctx, "targets", true)?
+            self.entities(lp, ctx, "targets", true)?
         } else {
             vec![Target::Player]
         };
         let pos = if ctx.get("pos").is_some() {
-            self.spawnable_pos_arg(ctx, "pos")?
+            self.spawnable_pos_arg(lp, ctx, "pos")?
         } else {
-            let p = self.source_position();
+            let p = self.source_position(lp);
             [
                 p[0].floor() as i32,
                 p[1].floor() as i32,
@@ -1763,21 +1963,24 @@ impl crate::game::ServerGame<'_> {
             ]
         };
         let rot = match ctx.get("rotation") {
-            Some(Arg::Coords(c)) => c.rotation(self.source_rotation()),
+            Some(Arg::Coords(c)) => c.rotation(self.source_rotation(lp)),
             _ => [0.0, 0.0],
         };
-        let yaw = ((rot[0] + 180.0).rem_euclid(360.0)) - 180.0;
+        let yaw = wrap_degrees(rot[0]);
         let pitch = rot[1].clamp(-90.0, 90.0);
         // SetSpawnCommand: a forced point in the source's level, for each target.
-        let level = self.common.dim;
+        let level = lp.common.lv.dim();
         for &t in &targets {
-            self.for_player(t, |g| {
-                g.set_respawn_point(Some(super::respawn_anchor::RespawnConfig::forced(
-                    level, pos, yaw, pitch,
-                )));
+            self.for_player(lp, t, |g, lp| {
+                g.set_respawn_point(
+                    lp,
+                    Some(super::respawn_anchor::RespawnConfig::forced(
+                        level, pos, yaw, pitch,
+                    )),
+                );
             });
         }
-        let dim = Text::literal(self.common.dim.id());
+        let dim = Text::literal(lp.common.lv.dim().id());
         let p = pos.map(|v| Text::literal(v.to_string()));
         let mut args = vec![
             p[0].clone(),
@@ -1788,19 +1991,20 @@ impl crate::game::ServerGame<'_> {
             dim,
         ];
         let key = if targets.len() == 1 {
-            args.push(self.target_name(targets[0]));
+            args.push(self.target_name(lp, targets[0]));
             "commands.spawnpoint.success.single"
         } else {
             args.push(Text::literal(targets.len().to_string()));
             "commands.spawnpoint.success.multiple"
         };
-        self.feedback(Text::translate(key, &args));
+        self.feedback(lp, Text::translate(key, &args));
         Ok(targets.len() as i32)
     }
     /// `LevelData.setRespawnData(RespawnData.of(..))`: the world's spawn (level.dat `spawn`)
     /// moves to `pos`, its yaw wrapped and its pitch clamped, and `spawn_change` fires.
     pub(in crate::game::server_side) fn set_world_spawn(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         dimension: Dim,
         pos: [i32; 3],
         [yaw, pitch]: [f32; 2],
@@ -1819,13 +2023,13 @@ impl crate::game::ServerGame<'_> {
         {
             self.lan_broadcast_world_spawn();
         }
-        self.native_spawn_change(dimension.id(), pos, rot);
+        self.native_spawn_change(lp, dimension.id(), pos, rot);
         // A player whose fallback is the world spawn (no spawnpoint of its
         // own; a bed or an anchor that is gone falls back to it) respawns at
         // the new one.
         let floor = |s: Vec3| [s.x.floor() as i32, s.y.floor() as i32, s.z.floor() as i32];
-        if self.common.spawn.map(floor) == old {
-            self.common.spawn = Some(Vec3::new(
+        if lp.common.pl.spawn.map(floor) == old {
+            lp.common.pl.spawn = Some(Vec3::new(
                 f64::from(pos[0]) + 0.5,
                 f64::from(pos[1]),
                 f64::from(pos[2]) + 0.5,
@@ -1861,23 +2065,19 @@ impl crate::game::ServerGame<'_> {
         let Some(tests) = predicate.components.as_deref() else {
             return true;
         };
-        let inner = tests
-            .trim()
+        let inner = java_trim(tests)
             .strip_prefix('[')
             .and_then(|t| t.strip_suffix(']'))
             .unwrap_or("");
-        let components = match sunrise_items::item_data::component_snapshot(stack) {
-            Some(sunrise_core::nbt::Tag::Compound(c)) => c,
-            _ => Default::default(),
-        };
+        let components = sunrise_items::item_data::effective_components(stack, self.items());
         let test = |term: &str| -> bool {
-            let term = term.trim();
+            let term = java_trim(term);
             let (negated, term) = match term.strip_prefix('!') {
-                Some(t) => (true, t.trim()),
+                Some(t) => (true, java_trim(t)),
                 None => (false, term),
             };
             let split = term.find(['=', '~']).unwrap_or(term.len());
-            let id = term[..split].trim();
+            let id = java_trim(&term[..split]);
             let id = if id.contains(':') {
                 id.to_owned()
             } else {
@@ -1888,66 +2088,54 @@ impl crate::game::ServerGame<'_> {
                 // Both count wrappers in `ItemPredicateArgument` use the live
                 // stack count and the same integer bounds matcher.
                 Some('=' | '~') if id == "minecraft:count" => {
-                    let value = sunrise_core::nbt::parse_snbt(term[split + 1..].trim());
+                    let value = sunrise_core::nbt::parse_snbt(java_trim(&term[split + 1..]));
                     value.is_ok_and(|(v, _)| item_count::matches(stack.count, &v))
                 }
                 Some('=') => {
-                    let value = sunrise_core::nbt::parse_snbt(term[split + 1..].trim())
+                    let value = sunrise_core::nbt::parse_snbt(java_trim(&term[split + 1..]))
                         .ok()
                         .map(|(t, _)| t);
                     match (present, value) {
                         (Some(have), Some(want)) => {
-                            sunrise_game_data::nbt_path::compare_nbt(&want, Some(have))
-                                && sunrise_game_data::nbt_path::compare_nbt(have, Some(&want))
+                            sunrise_world::loot::component_value_equals(&id, &want, have)
                         }
                         _ => false,
                     }
                 }
                 Some('~') => {
                     // Component sub-predicates.
-                    let value = sunrise_core::nbt::parse_snbt(term[split + 1..].trim())
+                    let value = sunrise_core::nbt::parse_snbt(java_trim(&term[split + 1..]))
                         .ok()
                         .map(|(t, _)| t);
                     match (id.as_str(), value) {
-                        // `MinMaxBounds.Ints.matches`: DamagePredicate's damage-only
-                        // Int bounds shape; effective DAMAGE presence is required.
-                        // Other fields keep the entire existing predicate path.
-                        ("minecraft:damage", Some(ref v))
-                            if matches!(v, sunrise_core::nbt::Tag::Compound(c) if c.len() == 1)
-                                && match v.get("damage") {
-                                    Some(sunrise_core::nbt::Tag::Int(_)) => true,
-                                    Some(sunrise_core::nbt::Tag::Compound(bounds)) => {
-                                        bounds.iter().all(|(key, value)| {
-                                            matches!(key.to_string_lossy().as_str(), "min" | "max")
-                                                && matches!(value, sunrise_core::nbt::Tag::Int(_))
-                                        })
-                                    }
-                                    _ => false,
-                                } =>
-                        {
-                            let removed = stack
-                                .data()
-                                .is_some_and(|data| data.other("!minecraft:damage").is_some());
-                            let has_damage = !removed
-                                && (present.is_some()
-                                    || self.items().get(&stack.item).is_some_and(|item| {
-                                        item.components.iter().any(|c| c == "minecraft:damage")
-                                    }));
-                            let n = i64::from(stack.damage);
-                            has_damage
-                                && match v.get("damage").unwrap() {
-                                    sunrise_core::nbt::Tag::Int(exact) => n == i64::from(*exact),
-                                    bounds => {
-                                        let get = |key| match bounds.get(key) {
-                                            Some(sunrise_core::nbt::Tag::Int(value)) => {
-                                                Some(i64::from(*value))
-                                            }
-                                            _ => None,
-                                        };
-                                        get("min").is_none_or(|min| n >= min)
-                                            && get("max").is_none_or(|max| n <= max)
-                                    }
+                        // `DamagePredicate.matches`: effective DAMAGE presence is required;
+                        // durability is `max_damage.unwrap_or(0) - damage`.
+                        ("minecraft:damage", Some(v)) => {
+                            let damage = match present {
+                                Some(tag) => sunrise_game_data::nbt_value::number(Some(tag))
+                                    .map(|n| n as i32),
+                                None if self.stack_component_present(stack, "minecraft:damage") => {
+                                    Some(stack.damage as i32)
                                 }
+                                None => None,
+                            };
+                            damage.is_some_and(|damage| {
+                                let max_damage = components
+                                    .get(&"minecraft:max_damage".into())
+                                    .and_then(|tag| sunrise_game_data::nbt_value::number(Some(tag)))
+                                    .map_or(0, |n| n as i32);
+                                sunrise_command::item::damage_predicate(&v)
+                                    .is_ok_and(|predicate| predicate.matches(damage, max_damage))
+                            })
+                        }
+                        ("minecraft:enchantments" | "minecraft:stored_enchantments", Some(v)) => {
+                            let levels: Vec<_> =
+                                sunrise_world::loot::item_predicates::enchantment_levels(present)
+                                    .into_iter()
+                                    .map(|(id, level)| (id.into(), level.max(0) as u32))
+                                    .collect();
+                            self.stack_component_present(stack, &id)
+                                && self.enchantments_predicate(&v, &levels)
                         }
                         (_, Some(v)) => present.is_some_and(|have| {
                             sunrise_game_data::nbt_path::compare_nbt(&v, Some(have))
@@ -1963,8 +2151,21 @@ impl crate::game::ServerGame<'_> {
         };
         split_top_level(inner, ',')
             .iter()
-            .filter(|t| !t.trim().is_empty())
+            .filter(|t| !java_trim(t).is_empty())
             .all(|term| split_top_level(term, '|').iter().any(|alt| test(alt)))
+    }
+    fn enchantments_predicate(
+        &self,
+        entries: &sunrise_core::nbt::Tag,
+        levels: &[(std::sync::Arc<str>, u32)],
+    ) -> bool {
+        sunrise_command::item::enchantment_predicates(entries).is_ok_and(|predicates| {
+            predicates.iter().all(|predicate| {
+                predicate.contained_in(levels, |tag, id| {
+                    self.registry_tag_contains("enchantment", tag, id)
+                })
+            })
+        })
     }
     /// `ItemPredicateArgument.createComponentExistencePredicate`: the stack's
     /// effective component presence, with its patch ahead of its prototype.
@@ -1983,9 +2184,13 @@ impl crate::game::ServerGame<'_> {
             .get(&stack.item)
             .is_some_and(|item| item.components.iter().any(|key| key == id))
     }
-    pub(in crate::game::server_side) fn cmd_clear(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_clear(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let targets = if ctx.get("targets").is_some() {
-            self.entities(ctx, "targets", true)?
+            self.entities(lp, ctx, "targets", true)?
         } else {
             vec![Target::Player]
         };
@@ -2005,7 +2210,7 @@ impl crate::game::ServerGame<'_> {
         let mut found = Vec::new();
         for &t in &targets {
             let n = self
-                .for_player(t, |g| g.clear_matching(&predicate, max))
+                .for_player(lp, t, |g, lp| g.clear_matching(lp, &predicate, max))
                 .unwrap_or(0);
             removed += n;
             if n != 0 {
@@ -2016,7 +2221,7 @@ impl crate::game::ServerGame<'_> {
             return Err(if targets.len() == 1 {
                 CommandError::new(Text::translate(
                     "clear.failed.single",
-                    &[self.target_name(targets[0])],
+                    &[self.target_name(lp, targets[0])],
                 ))
             } else {
                 err("clear.failed.multiple", &[&targets.len()])
@@ -2024,30 +2229,38 @@ impl crate::game::ServerGame<'_> {
         }
         let kind = if counting { "test" } else { "success" };
         let (key, who) = match found[..] {
-            [only] => ("single", self.target_name(only)),
+            [only] => ("single", self.target_name(lp, only)),
             _ => ("multiple", Text::literal(found.len().to_string())),
         };
-        self.feedback(Text::translate(
-            &format!("commands.clear.{kind}.{key}"),
-            &[Text::literal(removed.to_string()), who],
-        ));
+        self.feedback(
+            lp,
+            Text::translate(
+                &format!("commands.clear.{kind}.{key}"),
+                &[Text::literal(removed.to_string()), who],
+            ),
+        );
         Ok(removed)
     }
     /// Inventory.clearOrCountMatchingItems for the player in place: `max`
     /// of the matching items go (all when negative, none and only counted
     /// when 0). Returns how many matched.
-    pub(in crate::game) fn clear_matching(&mut self, predicate: &ItemInput, max: i32) -> i32 {
+    pub(in crate::game) fn clear_matching(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        predicate: &ItemInput,
+        max: i32,
+    ) -> i32 {
         let counting = max == 0;
         // Inventory slots 0..40: main, armor feet to head, off hand;
         // then clearOrCountMatchingItems visits the crafting grid and carried stack.
         let mut removed = 0i32;
         let mut budget = if max < 0 { i32::MAX } else { max };
-        let all = |g: &Self| -> Vec<Option<ItemStack>> {
-            let mut v: Vec<Option<ItemStack>> = g.inventory.clone();
-            v.extend(g.armor.iter().rev().cloned());
-            v.push(g.offhand.clone());
-            v.extend(g.craft_grid.iter().cloned());
-            v.push(g.carried.clone());
+        let all = |_g: &Self| -> Vec<Option<ItemStack>> {
+            let mut v: Vec<Option<ItemStack>> = lp.common.pl.inventory.clone();
+            v.extend(lp.common.pl.armor.iter().rev().cloned());
+            v.push(lp.common.pl.offhand.clone());
+            v.extend(lp.common.pl.craft_grid.iter().cloned());
+            v.push(lp.common.pl.carried.clone());
             v
         };
         let matching: Vec<bool> = all(self)
@@ -2055,11 +2268,11 @@ impl crate::game::ServerGame<'_> {
             .map(|s| s.as_ref().is_some_and(|s| self.stack_matches(predicate, s)))
             .collect();
         let mut slots: Vec<&mut Option<ItemStack>> = Vec::new();
-        slots.extend(self.common.inventory.iter_mut());
-        slots.extend(self.common.armor.iter_mut().rev());
-        slots.push(&mut self.common.offhand);
-        slots.extend(self.common.craft_grid.iter_mut());
-        slots.push(&mut self.common.carried);
+        slots.extend(lp.common.pl.inventory.iter_mut());
+        slots.extend(lp.common.pl.armor.iter_mut().rev());
+        slots.push(&mut lp.common.pl.offhand);
+        slots.extend(lp.common.pl.craft_grid.iter_mut());
+        slots.push(&mut lp.common.pl.carried);
         for (slot, matches) in slots.into_iter().zip(matching) {
             if !matches {
                 continue;
@@ -2086,7 +2299,11 @@ impl crate::game::ServerGame<'_> {
     }
     /// `LocateCommand.locatePoi`: `PoiManager.findClosestWithType` within
     /// 256 blocks of the source, over the loaded chunks.
-    pub(in crate::game::server_side) fn cmd_locate_poi(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_locate_poi(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let Some(Arg::Resource(poi)) = ctx.get("poi").cloned() else {
             return Ok(0);
         };
@@ -2094,16 +2311,15 @@ impl crate::game::ServerGame<'_> {
             Some(tag) => self.tag_entries("point_of_interest_type", tag),
             None => vec![poi.clone()],
         };
-        let from = self.source_position().map(|v| v.floor() as i32);
+        let from = self.source_position(lp).map(|v| v.floor() as i32);
         const RANGE: i32 = 256;
-        let mut cache: std::collections::HashMap<u32, Option<&str>> =
-            std::collections::HashMap::new();
+        let mut cache: FxHashMap<u32, Option<&str>> = FxHashMap::default(); // LOOKUP: poi type by state
         let mut best: Option<(i64, [i32; 3], &str)> = None;
         let (cx0, cz0) = ((from[0] - RANGE) >> 4, (from[2] - RANGE) >> 4);
         let (cx1, cz1) = ((from[0] + RANGE) >> 4, (from[2] + RANGE) >> 4);
         for cx in cx0..=cx1 {
             for cz in cz0..=cz1 {
-                let Some(chunk) = self.common.world.chunks.get(&(cx, cz)) else {
+                let Some(chunk) = lp.common.lv.world.chunks.get(&(cx, cz)) else {
                     continue;
                 };
                 for (i, section) in chunk.sections.iter().enumerate() {
@@ -2119,7 +2335,7 @@ impl crate::game::ServerGame<'_> {
                     if !section.blocks.maybe_has(&mut wanted_state) {
                         continue;
                     }
-                    let base_y = self.common.world.bottom_y() + 16 * i as i32;
+                    let base_y = lp.common.lv.world.bottom_y() + 16 * i as i32;
                     for j in 0..4096 {
                         let state = section.get(j);
                         let Some(kind) = cache.get(&state).copied().flatten() else {
@@ -2155,18 +2371,26 @@ impl crate::game::ServerGame<'_> {
         } else {
             poi
         };
-        self.feedback(Text::translate(
-            "commands.locate.poi.success",
-            &[
-                Text::literal(shown),
-                link,
-                Text::literal(distance.to_string()),
-            ],
-        ));
+        self.feedback(
+            lp,
+            Text::translate(
+                "commands.locate.poi.success",
+                &[
+                    Text::literal(shown),
+                    link,
+                    Text::literal(distance.to_string()),
+                ],
+            ),
+        );
         Ok(distance)
     }
-    pub(in crate::game::server_side) fn cmd_locate(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        let origin = self.source_position();
+    pub(in crate::game::server_side) fn cmd_locate(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        ctx: &Context,
+    ) -> R<i32> {
+        let origin = self.source_position(lp);
         if id == "locate.biome" {
             let Some(Arg::Resource(biome)) = ctx.get("biome").cloned() else {
                 return Ok(0);
@@ -2181,11 +2405,12 @@ impl crate::game::ServerGame<'_> {
                 radius: 6400,
                 horizontal: 32,
                 vertical: 64,
-                min_y: self.common.world.bottom_y(),
-                max_y: self.common.world.top_y() - 1,
+                min_y: lp.common.lv.world.bottom_y(),
+                max_y: lp.common.lv.world.top_y() - 1,
             };
-            let found = self
+            let found = lp
                 .common
+                .lv
                 .end
                 .locator()
                 .and_then(|t| t.find_closest_biome(&search));
@@ -2206,14 +2431,17 @@ impl crate::game::ServerGame<'_> {
             };
             let link = Text::teleport_link(p[0], Some(p[1]), p[2]);
             let distance = (d2 as f32).sqrt().floor() as i32;
-            self.feedback(Text::translate(
-                "commands.locate.biome.success",
-                &[
-                    Text::literal(shown),
-                    link,
-                    Text::literal(distance.to_string()),
-                ],
-            ));
+            self.feedback(
+                lp,
+                Text::translate(
+                    "commands.locate.biome.success",
+                    &[
+                        Text::literal(shown),
+                        link,
+                        Text::literal(distance.to_string()),
+                    ],
+                ),
+            );
             return Ok(distance);
         }
         let Some(Arg::Resource(s)) = ctx.get("structure").cloned() else {
@@ -2221,8 +2449,9 @@ impl crate::game::ServerGame<'_> {
         };
         let names = self.structure_names(&s);
         let from = origin.map(|v| v.floor() as i32);
-        let found = self
+        let found = lp
             .common
+            .lv
             .end
             .locator()
             .and_then(|t| t.locate(&names, from, 100));
@@ -2240,14 +2469,17 @@ impl crate::game::ServerGame<'_> {
         } else {
             name
         };
-        self.feedback(Text::translate(
-            "commands.locate.structure.success",
-            &[
-                Text::literal(shown),
-                link,
-                Text::literal(distance.to_string()),
-            ],
-        ));
+        self.feedback(
+            lp,
+            Text::translate(
+                "commands.locate.structure.success",
+                &[
+                    Text::literal(shown),
+                    link,
+                    Text::literal(distance.to_string()),
+                ],
+            ),
+        );
         Ok(distance)
     }
     /// The structures `LocateCommand.locateStructure` searches for: an id, or
@@ -2264,7 +2496,11 @@ impl crate::game::ServerGame<'_> {
     }
     /// ListPlayersCommand: every online player in join order (a single-player
     /// owner is one of them), with the count and the max.
-    pub(in crate::game::server_side) fn cmd_list(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_list(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let players: Vec<(u128, String)> = self
             .server
             .lan
@@ -2299,18 +2535,25 @@ impl crate::game::ServerGame<'_> {
             }
         }
         let count = players.len();
-        self.feedback_unbroadcast(Text::translate(
-            "commands.list.players",
-            &[
-                Text::literal(count.to_string()),
-                Text::literal(max.to_string()),
-                names,
-            ],
-        ));
+        self.feedback_unbroadcast(
+            lp,
+            Text::translate(
+                "commands.list.players",
+                &[
+                    Text::literal(count.to_string()),
+                    Text::literal(max.to_string()),
+                    names,
+                ],
+            ),
+        );
         Ok(count as i32)
     }
     /// MessageArgument: `@p`-style selectors in a message become names.
-    pub(in crate::game) fn expand_selectors(&mut self, raw: &str) -> Text {
+    pub(in crate::game) fn expand_selectors(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        raw: &str,
+    ) -> Text {
         // MessageArgument uses the literal before the first selector as the component root.
         let mut out: Option<Text> = None;
         let mut pending = String::new();
@@ -2325,7 +2568,7 @@ impl crate::game::ServerGame<'_> {
             .parse(&mut reader, &self.common.ui.registries)
             {
                 Ok(Arg::Entity(s)) if reader.cursor > 1 => {
-                    let found = self.select(&s);
+                    let found = self.select(lp, &s);
                     let text =
                         out.get_or_insert_with(|| Text::literal(std::mem::take(&mut pending)));
                     if !pending.is_empty() {
@@ -2335,7 +2578,7 @@ impl crate::game::ServerGame<'_> {
                         if i > 0 {
                             text.push(", ");
                         }
-                        text.push(self.target_name(*t));
+                        text.push(self.target_name(lp, *t));
                     }
                     rest = &rest[at + reader.cursor..];
                 }
@@ -2429,7 +2672,6 @@ pub(in crate::game) mod summon_tests {
 #[cfg(test)]
 pub(in crate::game) mod look_at_tests {
     use super::Target;
-    use super::targets::non_player_entity_id;
 
     #[test]
     fn look_at_entity_form_names_any_entity_by_its_id() {
@@ -2450,13 +2692,14 @@ pub(in crate::game) mod look_at_tests {
             Target::Spawner(7),
             Target::Cloud(7),
             Target::Bolt(7),
+            Target::Eye(7),
         ] {
-            assert_eq!(non_player_entity_id(t), Some(7), "{t:?}");
+            assert_eq!(t.non_player_entity_id(), Some(7), "{t:?}");
         }
         // Players are the hub's to name; a dragon part's id is no entity id.
-        assert_eq!(non_player_entity_id(Target::Player), None);
-        assert_eq!(non_player_entity_id(Target::Guest(3)), None);
-        assert_eq!(non_player_entity_id(Target::Mob(u32::MAX - 4096)), None);
+        assert_eq!(Target::Player.non_player_entity_id(), None);
+        assert_eq!(Target::Guest(3).non_player_entity_id(), None);
+        assert_eq!(Target::Mob(u32::MAX - 4096).non_player_entity_id(), None);
     }
 }
 
@@ -2492,74 +2735,81 @@ pub(in crate::game) mod forced_respawn_tests {
 
         mod_platform::testing::with_mods(Vec::new().into(), || {
             with_guests(|game| {
-                use sunrise_gameplay_common::game::{
-                    chat_common::ChatCommonGameExt1 as _,
-                    commands_common::CommandsCommonGameExt2 as _,
-                };
-                game.build_registries();
-                for x in -2..=2 {
-                    for z in -2..=2 {
-                        game.server
-                            .streaming
-                            .insert_remote(&mut game.common.world, Chunk::empty(x, z));
-                    }
-                }
-                game.level.world_spawn = Some([0, 80, 0]);
-                game.level.world_spawn_angle = [-30.0, -5.0];
-                let registry = game.pack.assets.registry;
-                let air = registry.default_state("minecraft:air").unwrap();
-                // Liquid is a block property: aquatic plants such as kelp still permit
-                // a forced point, while a bubble column does not, at feet or head.
-                for (block, allowed) in [
-                    ("air", true),
-                    ("water", false),
-                    ("lava", false),
-                    ("bubble_column", false),
-                    ("kelp", true),
-                    ("stone", false),
-                ] {
-                    let state = registry
-                        .default_state(&format!("minecraft:{block}"))
-                        .unwrap();
-                    for height in [0, 1] {
-                        game.world.set(5, 64, 5, air).unwrap();
-                        game.world.set(5, 65, 5, air).unwrap();
-                        game.world.set(5, 64 + height, 5, state).unwrap();
-                        assert!(
-                            game.as_console(|g| g.run_command("spawnpoint guest12 5 64 5 45 10"))
-                        );
-                        let config = game
-                            .command_guest(12)
-                            .unwrap()
-                            .respawn_elsewhere
-                            .as_ref()
-                            .and_then(RespawnConfig::from_saved)
-                            .unwrap();
-                        assert!(config.forced);
-                        assert_eq!(config.pos, [5, 64, 5]);
-                        game.server.lan.as_mut().unwrap().hub.update_guest(12, |g| {
-                            g.dead = true;
-                            g.health = 0.0;
-                        });
-                        game.guest_respawn(12);
-                        let guest = game.command_guest(12).unwrap();
-                        assert!(!guest.dead, "{block} at height {height}");
-                        assert_eq!(
-                            guest.respawn_elsewhere.is_some(),
-                            allowed,
-                            "{block} at height {height}"
-                        );
-                        assert_eq!(game.level.world_spawn, Some([0, 80, 0]));
-                        if allowed {
-                            assert_eq!(guest.position, [5.5, 64.1, 5.5]);
-                            assert_eq!([guest.yaw, guest.pitch], [45.0, 10.0]);
-                        } else {
-                            // The missing point must not supply the fallback's facing.
-                            assert_eq!([guest.yaw, guest.pitch], [-30.0, -5.0]);
-                            assert_eq!(game.level.world_spawn_angle, [-30.0, -5.0]);
+                game.with_turn(|game, lp| {
+                    use sunrise_gameplay_common::game::{
+                        chat_common::ChatCommonGameExt1 as _,
+                        commands_common::CommandsCommonGameExt2 as _,
+                    };
+                    use sunrise_sim::lan::PlayerBodies as _;
+                    game.build_registries();
+                    for x in -2..=2 {
+                        for z in -2..=2 {
+                            lp.lv
+                                .streaming
+                                .insert_remote(&mut lp.common.lv.world, Chunk::empty(x, z));
                         }
                     }
-                }
+                    game.level.world_spawn = Some([0, 80, 0]);
+                    game.level.world_spawn_angle = [-30.0, -5.0];
+                    let registry = game.pack.assets.registry;
+                    let air = registry.default_state("minecraft:air").unwrap();
+                    // Liquid is a block property: aquatic plants such as kelp still permit
+                    // a forced point, while a bubble column does not, at feet or head.
+                    for (block, allowed) in [
+                        ("air", true),
+                        ("water", false),
+                        ("lava", false),
+                        ("bubble_column", false),
+                        ("kelp", true),
+                        ("stone", false),
+                    ] {
+                        let state = registry
+                            .default_state(&format!("minecraft:{block}"))
+                            .unwrap();
+                        for height in [0, 1] {
+                            lp.common.lv.world.set(5, 64, 5, air).unwrap();
+                            lp.common.lv.world.set(5, 65, 5, air).unwrap();
+                            lp.common.lv.world.set(5, 64 + height, 5, state).unwrap();
+                            assert!(game.as_console(lp, |g, lp| {
+                                g.run_command(lp, "spawnpoint guest12 5 64 5 45 10")
+                            }));
+                            let config = game
+                                .command_guest_read(lp, 12)
+                                .unwrap()
+                                .mode
+                                .respawn_saved
+                                .and_then(RespawnConfig::from_saved)
+                                .unwrap();
+                            assert!(config.forced);
+                            assert_eq!(config.pos, [5, 64, 5]);
+                            let key = game.command_guest(12).unwrap().player;
+                            let mut records =
+                                crate::game::server_side::players::ServerPlayers::at_rest(
+                                    &mut game.server.players,
+                                );
+                            let mut body = records.body_parts(key).unwrap();
+                            body.death.dead = true;
+                            body.body.set_health(0.0);
+                            game.guest_respawn(lp, 12);
+                            let guest = game.command_guest_read(lp, 12).unwrap();
+                            assert!(!guest.body.death.dead, "{block} at height {height}");
+                            assert_eq!(
+                                guest.mode.respawn_saved.is_some(),
+                                allowed,
+                                "{block} at height {height}"
+                            );
+                            assert_eq!(game.level.world_spawn, Some([0, 80, 0]));
+                            if allowed {
+                                assert_eq!(guest.position(), [5.5, 64.1, 5.5]);
+                                assert_eq!([guest.body.yaw, guest.body.pitch], [45.0, 10.0]);
+                            } else {
+                                // The missing point must not supply the fallback's facing.
+                                assert_eq!([guest.body.yaw, guest.body.pitch], [-30.0, -5.0]);
+                                assert_eq!(game.level.world_spawn_angle, [-30.0, -5.0]);
+                            }
+                        }
+                    }
+                })
             });
         });
     }

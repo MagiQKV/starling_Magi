@@ -97,7 +97,7 @@ impl From<mod_api::Pose> for Pose {
         }
     }
 }
-/// What `Player.getDesiredPose` reads of a player.
+/// What `Player::getDesiredPose` reads of a player.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoseFlags {
     /// `LivingEntity.isSleeping`.
@@ -113,12 +113,12 @@ pub struct PoseFlags {
     /// `Abilities.flying`.
     pub flying: bool,
 }
-/// `Player.getDesiredPose` of the player `player` (entity id): sleeping, swimming, fall flying,
+/// `Player::getDesiredPose` of the player `player` (entity id): sleeping, swimming, fall flying,
 /// Riptide's spin, crouching (shift held, not flying), else standing. `updatePlayerPose` then
 /// keeps it only where it fits ([`crate::motion::MotionWorld::update_player_pose`]: the client's prediction
 /// and the server's copy of every player), and the server shows the others the pose that
 /// update took. NeoForge and Fabric have no event that decides the
-/// pose, so a Java mod mixes into `Player.getDesiredPose`; a native mod answers here through
+/// pose, so a Java mod mixes into `Player::getDesiredPose`; a native mod answers here through
 /// `[[native.mixin]]` (#4854).
 #[sunrise_mod_api_macros::replaceable]
 pub fn desired_pose(player: i32, flags: PoseFlags) -> Pose {
@@ -140,6 +140,8 @@ pub fn desired_pose(player: i32, flags: PoseFlags) -> Pose {
     let _ = player;
     pose
 }
+/// `Avatar.DEFAULT_VEHICLE_ATTACHMENT`'s height, before the avatar's scale.
+const AVATAR_VEHICLE_ATTACHMENT: f64 = 0.6;
 #[derive(Clone, Copy, Debug)]
 pub struct Dimensions {
     pub width: f32,
@@ -219,6 +221,11 @@ impl Dimensions {
         } else {
             Pose::from(pose).dimensions(scale)
         }
+    }
+
+    /// `Avatar.DEFAULT_VEHICLE_ATTACHMENT` scaled with the box (`EntityDimensions.scale`): how far below a vehicle's seat a player or mannequin of `scale` hangs.
+    pub fn avatar_vehicle_attachment(scale: f32) -> f64 {
+        AVATAR_VEHICLE_ATTACHMENT * f64::from(scale)
     }
 
     pub fn bounds(self, position: Vec3) -> Aabb {

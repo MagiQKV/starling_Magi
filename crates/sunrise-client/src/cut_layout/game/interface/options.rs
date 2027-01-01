@@ -61,29 +61,32 @@ mod resize_state_tests {
         with_mods(mods, || {
             for (scale, expected) in [(0, (320, 360)), (2, (480, 540))] {
                 super::super::native_entity_refs::tests::with_client_game(|game| {
-                    game.options.offscreen = true;
-                    game.client.window.0 = Some(window.clone());
-                    let renderer = game.new_renderer(window.clone()).unwrap();
-                    game.test_set_renderer(renderer);
-                    game.client.renderer.0.as_mut().unwrap().resize(960, 1080);
-                    game.client.settings.gui_scale = scale;
-                    game.client.settings.force_unicode = false;
-                    game.notify_window_resize();
-                    game.notify_window_resize();
-                    assert_eq!(
-                        events.lock().unwrap().pop(),
-                        Some((1920, 1080, expected.0, expected.1))
-                    );
-                    assert!(events.lock().unwrap().is_empty());
-                    game.client.renderer.0.as_mut().unwrap().resize(1920, 1080);
-                    game.notify_window_resize();
-                    let gui = sunrise_client::window::GuiSize::new([1920, 1080], scale, false).size;
-                    assert_eq!(
-                        events.lock().unwrap().pop(),
-                        Some((1920, 1080, gui[0], gui[1]))
-                    );
-                    game.notify_window_resize();
-                    assert!(events.lock().unwrap().is_empty());
+                    game.with_here(|game, lp| {
+                        game.options.offscreen = true;
+                        game.client.window.0 = Some(window.clone());
+                        let renderer = game.new_renderer(window.clone()).unwrap();
+                        game.test_set_renderer(renderer);
+                        game.client.renderer.0.as_mut().unwrap().resize(960, 1080);
+                        game.client.settings.gui_scale = scale;
+                        game.client.settings.force_unicode = false;
+                        game.notify_window_resize(lp);
+                        game.notify_window_resize(lp);
+                        assert_eq!(
+                            events.lock().unwrap().pop(),
+                            Some((1920, 1080, expected.0, expected.1))
+                        );
+                        assert!(events.lock().unwrap().is_empty());
+                        game.client.renderer.0.as_mut().unwrap().resize(1920, 1080);
+                        game.notify_window_resize(lp);
+                        let gui =
+                            sunrise_client::window::GuiSize::new([1920, 1080], scale, false).size;
+                        assert_eq!(
+                            events.lock().unwrap().pop(),
+                            Some((1920, 1080, gui[0], gui[1]))
+                        );
+                        game.notify_window_resize(lp);
+                        assert!(events.lock().unwrap().is_empty());
+                    });
                 });
             }
         });
@@ -160,28 +163,48 @@ mod resize_state_tests {
         let mods = vec![ModEntry::new("size", Box::new(Listener(reported.clone())))].into();
         with_mods(mods, || {
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                game.options.offscreen = true;
-                assert_eq!((&*game as &dyn ClientHost).window_size(), None);
-                game.client.window.0 = Some(window.clone());
-                assert_eq!(
-                    (&*game as &dyn ClientHost).window_size(),
-                    Some([1920, 1080])
-                );
-                game.notify_window_resize();
-                assert_eq!(reported.lock().unwrap().pop(), Some([1920, 1080]));
+                game.with_here(|game, lp| {
+                    game.options.offscreen = true;
+                    assert_eq!(
+                        (&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: &*game,
+                            lp: &*lp
+                        } as &dyn ClientHost)
+                            .window_size(),
+                        None
+                    );
+                    game.client.window.0 = Some(window.clone());
+                    assert_eq!(
+                        (&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: &*game,
+                            lp: &*lp
+                        } as &dyn ClientHost)
+                            .window_size(),
+                        Some([1920, 1080])
+                    );
+                    game.notify_window_resize(lp);
+                    assert_eq!(reported.lock().unwrap().pop(), Some([1920, 1080]));
 
-                let _ = window.request_inner_size(PhysicalSize::new(1280, 720));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while window.inner_size() != PhysicalSize::new(1280, 720)
-                    && std::time::Instant::now() < deadline
-                {
-                    event_loop
-                        .pump_app_events(Some(std::time::Duration::from_millis(10)), &mut app);
-                }
-                assert_eq!((&*game as &dyn ClientHost).window_size(), Some([1280, 720]));
-                game.notify_window_resize();
-                assert_eq!(reported.lock().unwrap().pop(), Some([1280, 720]));
-                assert!(reported.lock().unwrap().is_empty());
+                    let _ = window.request_inner_size(PhysicalSize::new(1280, 720));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while window.inner_size() != PhysicalSize::new(1280, 720)
+                        && std::time::Instant::now() < deadline
+                    {
+                        event_loop
+                            .pump_app_events(Some(std::time::Duration::from_millis(10)), &mut app);
+                    }
+                    assert_eq!(
+                        (&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: &*game,
+                            lp: &*lp
+                        } as &dyn ClientHost)
+                            .window_size(),
+                        Some([1280, 720])
+                    );
+                    game.notify_window_resize(lp);
+                    assert_eq!(reported.lock().unwrap().pop(), Some([1280, 720]));
+                    assert!(reported.lock().unwrap().is_empty());
+                });
             });
         });
     }

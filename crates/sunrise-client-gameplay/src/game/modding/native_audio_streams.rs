@@ -16,6 +16,7 @@ impl ClientGame<'_> {
     /// Opens a stream the mixer pulls from on its worker.
     pub(in crate::game) fn open_audio_stream(
         &self,
+        lp: &crate::game::ClientTurn,
         spec: &StreamSpec,
         source: Box<dyn AudioStream>,
     ) -> Result<AudioStreamRef, AudioRefusal> {
@@ -23,7 +24,7 @@ impl ClientGame<'_> {
             return Err(AudioRefusal::OnServer);
         }
         let entity_pos = match spec.placement {
-            StreamPlacement::Entity(entity) => self.entity_position(entity),
+            StreamPlacement::Entity(entity) => self.entity_position(lp, entity),
             StreamPlacement::Flat | StreamPlacement::At(_) => None,
         };
         self.client
@@ -34,11 +35,11 @@ impl ClientGame<'_> {
     }
     /// Places every entity-following stream at its entity, or stops it where the client
     /// tracks no such entity. Once a frame, beside the listener's own update.
-    pub fn follow_audio_stream_entities(&self) {
+    pub fn follow_audio_stream_entities(&self, lp: &crate::game::ClientTurn) {
         self.client
             .audio
             .0
-            .follow_stream_entities(|entity| self.entity_position(entity));
+            .follow_stream_entities(|entity| self.entity_position(lp, entity));
     }
 
     /// Lists the client's audio input devices for

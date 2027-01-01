@@ -6,7 +6,7 @@ use std::{
     io::{self, Seek, Write},
     path::{Path, PathBuf},
 };
-use sunrise_core::nbt::Tag;
+use sunrise_core::{java_string, nbt::Tag};
 
 fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
     if Path::new(folder).components().count() != 1
@@ -54,7 +54,10 @@ pub fn rename(saves: &Path, folder: &str, name: &str) -> crate::Result<()> {
     let Some(Tag::Compound(data)) = root.get_mut("Data") else {
         return Err("Missing level data".into());
     };
-    data.insert("LevelName".into(), Tag::String(name.trim().into()));
+    data.insert(
+        "LevelName".into(),
+        Tag::String(java_string::java_trim(name).into()),
+    );
     write_dat(&path, root)
 }
 

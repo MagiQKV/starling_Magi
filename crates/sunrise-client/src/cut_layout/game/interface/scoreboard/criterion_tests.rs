@@ -46,64 +46,73 @@ fn selectors_reject_criteria_absent_from_the_selected_definition() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&scratch).unwrap();
-    game.server.world_root = scratch.clone();
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, 0.5)));
+    game.with_turn(|game, lp| {
+        game.server.session.install_fixture_root(scratch.clone());
+        lp.common
+            .pl
+            .player
+            .set_live(PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, 0.5)));
 
-    const ROOT: &str = "minecraft:story/root";
-    let tree = game.advancement_tree();
-    let root = tree.get(ROOT).unwrap();
-    assert_eq!(root.criteria.len(), 1);
-    assert_eq!(root.criteria[0].name, "crafting_table");
-    assert!(
-        tree.get("minecraft:story/mine_stone")
-            .unwrap()
-            .criteria
-            .iter()
-            .any(|c| c.name == "get_stone")
-    );
-    let select = |g: &mut sunrise_gameplay::game::ServerGame<'_>, condition: &str| {
-        let text = format!("@a[advancements={{{condition}}}]");
-        let selector = sunrise_command::selector::parse(
-            &mut sunrise_command::Reader::new(&text),
-            &sunrise_command::args::Registries::default(),
-            true,
-        )
-        .unwrap();
-        g.select(&selector)
-    };
-    for done in [false, true, false] {
-        if done {
-            game.adv
-                .progress
-                .grant(ROOT, "crafting_table", "2026-11-05 00:00:00 +0000");
-        } else {
-            game.adv.progress.revoke(ROOT, "crafting_table");
-        }
-        let want = |yes| {
-            if yes {
-                vec![Target::Player]
-            } else {
-                Vec::new()
-            }
+        const ROOT: &str = "minecraft:story/root";
+        let tree = game.advancement_tree();
+        let root = tree.get(ROOT).unwrap();
+        assert_eq!(root.criteria.len(), 1);
+        assert_eq!(root.criteria[0].name, "crafting_table");
+        assert!(
+            tree.get("minecraft:story/mine_stone")
+                .unwrap()
+                .criteria
+                .iter()
+                .any(|c| c.name == "get_stone")
+        );
+        let select = |g: &mut sunrise_gameplay::game::ServerGame<'_>,
+                      lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                      condition: &str| {
+            let text = format!("@a[advancements={{{condition}}}]");
+            let selector = sunrise_command::selector::parse(
+                &mut sunrise_command::Reader::new(&text),
+                &sunrise_command::args::Registries::default(),
+                true,
+            )
+            .unwrap();
+            g.select(lp, &selector)
         };
-        assert_eq!(
-            select(&mut game, &format!("{ROOT}={{crafting_table=false}}")),
-            want(!done)
-        );
-        assert!(select(&mut game, &format!("{ROOT}={{h266_missing=false}}")).is_empty());
-        assert!(select(&mut game, &format!("{ROOT}={{h266_missing=true}}")).is_empty());
-        // A name defined in another advancement is still missing in this one.
-        assert!(select(&mut game, &format!("{ROOT}={{get_stone=false}}")).is_empty());
-        assert_eq!(
-            select(&mut game, &format!("{ROOT}={{crafting_table=true}}")),
-            want(done)
-        );
-        assert_eq!(select(&mut game, &format!("{ROOT}=true")), want(done));
-        assert_eq!(select(&mut game, &format!("{ROOT}=false")), want(!done));
-        assert_eq!(select(&mut game, &format!("{ROOT}={{}}")), want(true));
-        assert!(select(&mut game, "h266:missing=false").is_empty());
-        assert!(select(&mut game, "h266:missing={}").is_empty());
-    }
-    drop(game);
-    std::fs::remove_dir_all(scratch).unwrap();
+        for done in [false, true, false] {
+            if done {
+                lp.common.pl.adv_progress.grant(
+                    ROOT,
+                    "crafting_table",
+                    "2026-11-05 00:00:00 +0000",
+                );
+            } else {
+                lp.common.pl.adv_progress.revoke(ROOT, "crafting_table");
+            }
+            let want = |yes| {
+                if yes {
+                    vec![Target::Player]
+                } else {
+                    Vec::new()
+                }
+            };
+            assert_eq!(
+                select(game, lp, &format!("{ROOT}={{crafting_table=false}}")),
+                want(!done)
+            );
+            assert!(select(game, lp, &format!("{ROOT}={{h266_missing=false}}")).is_empty());
+            assert!(select(game, lp, &format!("{ROOT}={{h266_missing=true}}")).is_empty());
+            // A name defined in another advancement is still missing in this one.
+            assert!(select(game, lp, &format!("{ROOT}={{get_stone=false}}")).is_empty());
+            assert_eq!(
+                select(game, lp, &format!("{ROOT}={{crafting_table=true}}")),
+                want(done)
+            );
+            assert_eq!(select(game, lp, &format!("{ROOT}=true")), want(done));
+            assert_eq!(select(game, lp, &format!("{ROOT}=false")), want(!done));
+            assert_eq!(select(game, lp, &format!("{ROOT}={{}}")), want(true));
+            assert!(select(game, lp, "h266:missing=false").is_empty());
+            assert!(select(game, lp, "h266:missing={}").is_empty());
+        }
+        let _ = game;
+        std::fs::remove_dir_all(scratch).unwrap();
+    });
 }

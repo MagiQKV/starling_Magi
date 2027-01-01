@@ -47,14 +47,16 @@ fn eating(body: impl FnOnce(&mut ServerGame<'_>)) {
     mod_platform::testing::with_mods(mods.clone(), || {
         sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
         super::item_use::interact_vibration_tests::with_game("minecraft:golden_apple", |game| {
-            game.creative = false;
-            game.build_registries();
-            game.server_set_acting_use(true);
-            assert!(game.start_using_item());
-            for _ in 0..5 {
-                game.tick_using_server();
-            }
-            assert_eq!(game.using, Some((game.selected, 5)));
+            game.with_turn(|game, lp| {
+                lp.common.pl.creative = false;
+                game.build_registries();
+                game.server_set_acting_use(lp, true);
+                assert!(game.start_using_item(lp));
+                for _ in 0..5 {
+                    game.tick_using_server(lp);
+                }
+                assert_eq!(lp.common.pl.using, Some((lp.common.pl.selected, 5)));
+            });
             body(game);
         })
         .expect("prepared resources");
@@ -69,28 +71,32 @@ fn a_part_keeps_or_stops_a_use_whatever_the_hand_holds() {
         || {
             let asked = || ASKED.lock().unwrap().drain(..).collect::<Vec<_>>();
             eating(|game| {
-                // Asked each tick with the same apple: vanilla's `true`.
-                assert_eq!(asked().len(), 5);
-                // A bow in the apple's place goes on when the part says so,
-                // and the use's stack is the bow from then on.
-                *ANSWER.lock().unwrap() = Some(true);
-                *game.held_mut() = Some(ItemStack::new("minecraft:bow", 1));
-                game.tick_using_server();
-                assert_eq!(game.using.map(|u| u.1), Some(6));
-                assert_eq!(asked(), [(false, Some(game.own_entity_id()), false)]);
-                // The bow has no part: it is not asked again, and the bow goes on.
-                game.tick_using_server();
-                assert_eq!(game.using.map(|u| u.1), Some(7));
-                assert!(asked().is_empty());
+                game.with_turn(|game, lp| {
+                    // Asked each tick with the same apple: vanilla's `true`.
+                    assert_eq!(asked().len(), 5);
+                    // A bow in the apple's place goes on when the part says so,
+                    // and the use's stack is the bow from then on.
+                    *ANSWER.lock().unwrap() = Some(true);
+                    *game.held_mut(&mut lp.common) = Some(ItemStack::new("minecraft:bow", 1));
+                    game.tick_using_server(lp);
+                    assert_eq!(lp.common.pl.using.map(|u| u.1), Some(6));
+                    assert_eq!(asked(), [(false, Some(game.own_entity_id(lp)), false)]);
+                    // The bow has no part: it is not asked again, and the bow goes on.
+                    game.tick_using_server(lp);
+                    assert_eq!(lp.common.pl.using.map(|u| u.1), Some(7));
+                    assert!(asked().is_empty());
+                });
             });
             *ANSWER.lock().unwrap() = None;
             eating(|game| {
-                asked();
-                *ANSWER.lock().unwrap() = Some(false);
-                // The same apple, refused: the use stops without eating it.
-                game.tick_using_server();
-                assert!(game.using.is_none());
-                assert_eq!(game.held().map(|s| s.count), Some(1));
+                game.with_turn(|game, lp| {
+                    asked();
+                    *ANSWER.lock().unwrap() = Some(false);
+                    // The same apple, refused: the use stops without eating it.
+                    game.tick_using_server(lp);
+                    assert!(lp.common.pl.using.is_none());
+                    assert_eq!(game.held(&lp.common).map(|s| s.count), Some(1));
+                });
             });
             *ANSWER.lock().unwrap() = None;
         },

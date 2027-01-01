@@ -42,44 +42,47 @@ pub(crate) fn with_role_game(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    game.set_allow_commands(true);
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
 
-    let mut center = Chunk::empty(0, 0);
-    center.lit = true;
-    game.world.chunks.insert((0, 0), Arc::new(center));
-    game.block_ticks
-        .add_empty_chunk(ChunkPos::new(0, 0))
-        .unwrap();
-    assert!(game.run_command("difficulty normal"));
-    assert!(game.run_command("forceload add 0 0"));
-    for x in -1..=1 {
-        for z in -1..=1 {
-            if x == 0 && z == 0 {
-                continue;
+        let mut center = Chunk::empty(0, 0);
+        center.lit = true;
+        lp.common.lv.world.chunks.insert((0, 0), Arc::new(center));
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command(lp, "difficulty normal"));
+        assert!(game.run_command(lp, "forceload add 0 0"));
+        for x in -1..=1 {
+            for z in -1..=1 {
+                if x == 0 && z == 0 {
+                    continue;
+                }
+                let mut chunk = Chunk::empty(x, z);
+                chunk.lit = true;
+                lp.common.lv.world.chunks.insert((x, z), Arc::new(chunk));
+                lp.common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(ChunkPos::new(x, z))
+                    .unwrap();
             }
-            let mut chunk = Chunk::empty(x, z);
-            chunk.lit = true;
-            game.world.chunks.insert((x, z), Arc::new(chunk));
-            game.block_ticks
-                .add_empty_chunk(ChunkPos::new(x, z))
-                .unwrap();
         }
-    }
-    game.load_ticking_neighbourhood(0, 0);
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)));
-    game.creative = true;
-    assert!(game.run_command("fill 0 199 0 31 199 31 stone"));
-    game.world.random.set_seed(169);
-    game.update_chunk_tickets();
-    assert!(crate::game::ticking_chunk(&game.world, 0, 0));
-    assert!(
-        game.server
-            .chunk_ticking
-            .tickets
-            .levels()
-            .block_ticking(0, 0)
-    );
+        lp.common.load_ticking_neighbourhood(0, 0);
+        lp.common
+            .pl
+            .player
+            .set_live(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)));
+        lp.common.pl.creative = true;
+        assert!(game.run_command(lp, "fill 0 199 0 31 199 31 stone"));
+        lp.common.lv.world.random.get_mut().set_seed(169);
+        game.update_chunk_tickets(lp);
+        assert!(crate::game::ticking_chunk(&lp.common.lv.world, 0, 0));
+        assert!(lp.lv.chunk_ticking.tickets.levels().block_ticking(0, 0));
+    });
     test(&mut game);
 }
 

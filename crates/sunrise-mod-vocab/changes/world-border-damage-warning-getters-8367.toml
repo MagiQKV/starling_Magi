@@ -1,0 +1,8 @@
+ids = [
+    "handle:LevelRef::world_border_damage",
+    "handle:LevelRef::world_border_warning",
+    "behaviour:level_world_border_damage",
+    "behaviour:level_world_border_warning",
+]
+why = "LevelRef could write a level's world border damage and warning settings through set_world_border_damage and set_world_border_warning and read the bounds through world_border, but the damage and warning values were write-only from a mod. world_border_damage(host) now returns (per_block, safe_zone) and world_border_warning(host) returns (distance, ticks), each in the setter's argument order, reading the resident server level the handle names without opening or switching levels. Both return None for a stale handle, a closed or unopened level, or on a client, and neither sends a packet or fires a hook."
+migrate = "No existing call changes. To read the current settings before writing, call level.world_border_damage(host) for (per_block, safe_zone) and level.world_border_warning(host) for (distance, ticks); None means the handle does not name a resident server level."

@@ -104,113 +104,145 @@ pub(crate) use sunrise_gameplay::game::server_side::native_hooks_server::living_
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                game.load_server_loot();
+                game.with_turn(|game, lp| {
+                    game.load_server_loot();
 
-                let player_blow = Damage {
-                    kind: DamageKind::PlayerAttack,
-                    attacker: Some(Who::Player),
-                    from: Some([0.0; 3]),
-                    direct: None,
-                    direct_on_fire: false,
-                    attacker_species: None,
-                };
-                let mut mob = sheep(game, player_blow);
-                // The last hurt by a player, so the death rolls experience.
-                mob.ai.last_hurt_by_player = 100;
-                game.entities
-                    .mobs
-                    .last_mut()
-                    .unwrap()
-                    .ai
-                    .last_hurt_by_player = 100;
-                game.mob_die(&mob);
-                assert_eq!(
-                    *heard.lock().unwrap(),
-                    ["death", "xp", "loot", "post"],
-                    "NeoForge's dropAllDeathLoot: the experience, then the drop list"
-                );
-                {
-                    let post = post.lock().unwrap();
-                    assert_eq!(post.entity, Some(mob.core.id));
-                    assert_eq!(post.damage_type.as_deref(), Some("minecraft:player_attack"));
-                    assert_eq!(post.attacker, Some(0), "no player entity is credited");
-                    assert_eq!(post.kind.as_deref(), Some("minecraft:sheep"));
-                    assert_eq!(post.player, None);
-                    assert_eq!(post.credited_player, None);
-                    assert!(post.drops_before, "the drop list was built before it");
-                    assert!(post.experience_before, "the experience rolled before it");
-                }
-                assert_eq!(
-                    game.entities.dropped.len(),
-                    drops.load(Ordering::SeqCst),
-                    "every item drop it heard of is in the world"
-                );
-                assert!(!game.entities.dropped.is_empty());
-
-                heard.lock().unwrap().clear();
-                *post.lock().unwrap() = Post::default();
-                let fall = Damage {
-                    kind: DamageKind::Fall,
-                    attacker: None,
-                    from: None,
-                    direct: None,
-                    direct_on_fire: false,
-                    attacker_species: None,
-                };
-                let mob = sheep(game, fall);
-                game.mob_die(&mob);
-                assert_eq!(*heard.lock().unwrap(), ["death", "loot", "post"]);
-                assert_eq!(
-                    post.lock().unwrap().damage_type.as_deref(),
-                    Some("minecraft:fall")
-                );
-
-                heard.lock().unwrap().clear();
-                *post.lock().unwrap() = Post::default();
-                let mut mob = sheep(
-                    game,
-                    Damage {
-                        kind: DamageKind::Generic,
-                        attacker: None,
-                        from: None,
-                        direct: None,
-                        direct_on_fire: false,
-                        attacker_species: None,
-                    },
-                );
-                mob.health = 20.0;
-                game.entities.mobs.last_mut().unwrap().health = 20.0;
-                // `/kill` replaces the earlier damage source with generic_kill.
-                game.kill_target(sunrise_gameplay_common::game::commands_common::Target::Mob(
-                    mob.core.id,
-                ));
-                assert_eq!(*heard.lock().unwrap(), ["death", "loot", "post"]);
-                assert_eq!(
-                    post.lock().unwrap().damage_type.as_deref(),
-                    Some("minecraft:generic_kill")
-                );
-
-                // A death `living_death` kept: no drop, no notice.
-                heard.lock().unwrap().clear();
-                cancel.store(true, Ordering::SeqCst);
-                let mob = sheep(
-                    game,
-                    Damage {
+                    let player_blow = Damage {
                         kind: DamageKind::PlayerAttack,
                         attacker: Some(Who::Player),
                         from: Some([0.0; 3]),
                         direct: None,
                         direct_on_fire: false,
                         attacker_species: None,
-                    },
-                );
-                game.mob_die(&mob);
-                assert_eq!(*heard.lock().unwrap(), ["death"]);
-                assert_eq!(
-                    game.entities.mobs.last().unwrap().health,
-                    0.0,
-                    "cancellation alone does not heal the body"
-                );
+                    };
+                    let key = sheep(game, lp, player_blow);
+                    // The last hurt by a player, so the death rolls experience.
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get_mut(key)
+                        .unwrap()
+                        .ai
+                        .last_hurt_by_player = 100;
+                    let mob = lp.common.lv.bodies.mobs.get(key).unwrap().clone();
+                    let base = *lp.common.lv.store.base(key).unwrap();
+                    let synced = sunrise_sim::mobs::MobSyncedWork::lend(
+                        &base,
+                        lp.common.lv.store.cold(key).unwrap(),
+                        lp.common.lv.store.body(key).unwrap(),
+                    )
+                    .unwrap();
+                    game.mob_die(lp, &mob, &base, synced.read());
+                    assert_eq!(
+                        *heard.lock().unwrap(),
+                        ["death", "xp", "loot", "post"],
+                        "NeoForge's dropAllDeathLoot: the experience, then the drop list"
+                    );
+                    {
+                        let post = post.lock().unwrap();
+                        assert_eq!(post.entity, Some(base.id.get()));
+                        assert_eq!(post.damage_type.as_deref(), Some("minecraft:player_attack"));
+                        assert_eq!(post.attacker, Some(0), "no player entity is credited");
+                        assert_eq!(post.kind.as_deref(), Some("minecraft:sheep"));
+                        assert_eq!(post.player, None);
+                        assert_eq!(post.credited_player, None);
+                        assert!(post.drops_before, "the drop list was built before it");
+                        assert!(post.experience_before, "the experience rolled before it");
+                    }
+                    assert_eq!(
+                        lp.common.lv.bodies.items.iter().len(),
+                        drops.load(Ordering::SeqCst),
+                        "every item drop it heard of is in the world"
+                    );
+                    assert!(lp.common.lv.bodies.items.iter().next().is_some());
+
+                    heard.lock().unwrap().clear();
+                    *post.lock().unwrap() = Post::default();
+                    let fall = Damage {
+                        kind: DamageKind::Fall,
+                        attacker: None,
+                        from: None,
+                        direct: None,
+                        direct_on_fire: false,
+                        attacker_species: None,
+                    };
+                    let key = sheep(game, lp, fall);
+                    let mob = lp.common.lv.bodies.mobs.get(key).unwrap().clone();
+                    let base = *lp.common.lv.store.base(key).unwrap();
+                    let synced = sunrise_sim::mobs::MobSyncedWork::lend(
+                        &base,
+                        lp.common.lv.store.cold(key).unwrap(),
+                        lp.common.lv.store.body(key).unwrap(),
+                    )
+                    .unwrap();
+                    game.mob_die(lp, &mob, &base, synced.read());
+                    assert_eq!(*heard.lock().unwrap(), ["death", "loot", "post"]);
+                    assert_eq!(
+                        post.lock().unwrap().damage_type.as_deref(),
+                        Some("minecraft:fall")
+                    );
+
+                    heard.lock().unwrap().clear();
+                    *post.lock().unwrap() = Post::default();
+                    let key = sheep(
+                        game,
+                        lp,
+                        Damage {
+                            kind: DamageKind::Generic,
+                            attacker: None,
+                            from: None,
+                            direct: None,
+                            direct_on_fire: false,
+                            attacker_species: None,
+                        },
+                    );
+                    game.with_mob_synced(lp, key, |w| w.set_health(20.0));
+                    let id = lp.common.lv.store.base(key).unwrap().id.get();
+                    // `/kill` replaces the earlier damage source with generic_kill.
+                    game.kill_target(
+                        lp,
+                        sunrise_gameplay_common::game::commands_common::Target::Mob(id),
+                    );
+                    assert_eq!(*heard.lock().unwrap(), ["death", "loot", "post"]);
+                    assert_eq!(
+                        post.lock().unwrap().damage_type.as_deref(),
+                        Some("minecraft:generic_kill")
+                    );
+
+                    // A death `living_death` kept: no drop, no notice.
+                    heard.lock().unwrap().clear();
+                    cancel.store(true, Ordering::SeqCst);
+                    let key = sheep(
+                        game,
+                        lp,
+                        Damage {
+                            kind: DamageKind::PlayerAttack,
+                            attacker: Some(Who::Player),
+                            from: Some([0.0; 3]),
+                            direct: None,
+                            direct_on_fire: false,
+                            attacker_species: None,
+                        },
+                    );
+                    let mob = lp.common.lv.bodies.mobs.get(key).unwrap().clone();
+                    let base = *lp.common.lv.store.base(key).unwrap();
+                    let synced = sunrise_sim::mobs::MobSyncedWork::lend(
+                        &base,
+                        lp.common.lv.store.cold(key).unwrap(),
+                        lp.common.lv.store.body(key).unwrap(),
+                    )
+                    .unwrap();
+                    game.mob_die(lp, &mob, &base, synced.read());
+                    assert_eq!(*heard.lock().unwrap(), ["death"]);
+                    assert_eq!(
+                        sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key)
+                            .unwrap()
+                            .health(),
+                        0.0,
+                        "cancellation alone does not heal the body"
+                    );
+                });
             });
         });
     }
@@ -238,44 +270,47 @@ pub(crate) use sunrise_gameplay::game::server_side::native_hooks_server::living_
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_game(|game| {
-                game.load_server_loot();
-                add_guest(game);
-                game.server
-                    .lan
-                    .as_mut()
-                    .unwrap()
-                    .hub
-                    .guests
-                    .update(0, |guest| {
-                        guest.health = 0.0;
-                        guest.inventory[0] =
-                            Some(sunrise_items::items::ItemStack::new("minecraft:stone", 1));
-                    });
-                let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
-                let (id, uuid) = (guest.entity_id as u32, guest.uuid);
+                game.with_turn(|game, lp| {
+                    game.load_server_loot();
+                    add_guest(game, lp);
+                    let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+                    game.server.players.get_mut(key).unwrap().common.inventory[0] =
+                        Some(sunrise_items::items::ItemStack::new("minecraft:stone", 1));
+                    game.server
+                        .players
+                        .get_mut(key)
+                        .unwrap()
+                        .body_parts()
+                        .body
+                        .set_health(0.0);
+                    let guest = &game.server.lan.as_ref().unwrap().hub.guests[0];
+                    let (id, uuid) = (guest.entity_id as u32, guest.uuid);
 
-                game.guest_die(0, 1);
+                    game.guest_die(lp, 0, 1);
 
-                assert_eq!(
-                    *heard.lock().unwrap(),
-                    ["death", "xp", "loot", "post"],
-                    "the message, the experience and then the inventory drop ran before it"
-                );
-                let post = post.lock().unwrap();
-                assert_eq!(post.entity, Some(id));
-                assert_eq!(post.kind.as_deref(), Some("minecraft:player"));
-                assert_eq!(post.player, Some(uuid));
-                assert_eq!(post.message_key, None);
-                assert_eq!(post.damage_type.as_deref(), Some("minecraft:generic"));
-                assert_eq!(post.attacker, Some(0), "no attacker was recorded");
-                assert!(post.experience_before, "the experience ran before it");
-                assert!(
-                    game.entities
-                        .dropped
-                        .iter()
-                        .any(|d| &*d.stack.item == "minecraft:stone"),
-                    "the inventory was dropped before it"
-                );
+                    assert_eq!(
+                        *heard.lock().unwrap(),
+                        ["death", "xp", "loot", "post"],
+                        "the message, the experience and then the inventory drop ran before it"
+                    );
+                    let post = post.lock().unwrap();
+                    assert_eq!(post.entity, Some(id));
+                    assert_eq!(post.kind.as_deref(), Some("minecraft:player"));
+                    assert_eq!(post.player, Some(uuid));
+                    assert_eq!(post.message_key, None);
+                    assert_eq!(post.damage_type.as_deref(), Some("minecraft:generic"));
+                    assert_eq!(post.attacker, Some(0), "no attacker was recorded");
+                    assert!(post.experience_before, "the experience ran before it");
+                    assert!(
+                        lp.common
+                            .lv
+                            .bodies
+                            .items
+                            .iter()
+                            .any(|(_, d)| &*d.stack.item == "minecraft:stone"),
+                        "the inventory was dropped before it"
+                    );
+                });
             });
         });
     }

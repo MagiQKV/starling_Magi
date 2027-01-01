@@ -7,3 +7,4 @@ sunrise-client cut_layout::game::server_side::saving_server::tests::closing_and_
 sunrise-client cut_layout::game::server_side::server_lifecycle::tests::integrated_stop_finishes_after_an_unencodable_record lib daily resources
 sunrise-client cut_layout::game::server_side::server_lifecycle::tests::integrated_stop_propagates_metadata_errors_even_after_a_record_failure lib daily resources
 sunrise-gameplay game::server_side::levels::tests::idle_eviction_keeps_the_refused_column_and_retires_its_neighbor lib daily child-process
+sunrise-gameplay game::server_side::levels::tests::a_panicking_destructor_of_a_closed_level_still_retires_its_save_and_unpublishes_it lib daily child-process

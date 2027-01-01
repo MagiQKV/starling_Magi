@@ -64,22 +64,24 @@ fn ask_parts(
     if !mod_api::__private::has_part_hook(hook) {
         return table;
     }
-    let Some(index) = native_worldgen_parts::index() else {
-        return table;
-    };
-    if !index.worldgen_listens(hook, state) {
-        return table;
-    }
-    let (Ok(asked), Ok(mut answer)) = (index.to_api(state), index.to_api(table)) else {
-        return table;
-    };
-    if let Err(error) = sunrise_level::crash::contain(|| {
-        native_worldgen_parts::with_host(|host| dispatch(host, asked, &mut answer));
-    }) {
-        log::warn!("{name} callback failed: {error}; the template places the game's state");
-        return table;
-    }
-    placed(&index, hook, name, asked, answer).unwrap_or(table)
+    native_worldgen_parts::in_feature(|| {
+        let Some(index) = native_worldgen_parts::index() else {
+            return table;
+        };
+        if !index.worldgen_listens(hook, state) {
+            return table;
+        }
+        let (Ok(asked), Ok(mut answer)) = (index.to_api(state), index.to_api(table)) else {
+            return table;
+        };
+        if let Err(error) = sunrise_level::crash::contain(|| {
+            native_worldgen_parts::with_host(|host| dispatch(host, asked, &mut answer));
+        }) {
+            log::warn!("{name} callback failed: {error}; the template places the game's state");
+            return table;
+        }
+        placed(&index, hook, name, asked, answer).unwrap_or(table)
+    })
 }
 
 fn placed(

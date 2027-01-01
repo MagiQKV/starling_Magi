@@ -1,13 +1,87 @@
 use sunrise_core::geometry::Vec3;
+use sunrise_core::random::EntityRandom;
 use sunrise_core::random::LegacyRandom;
+use sunrise_core::random::LevelRandom;
 use sunrise_core::random::RandomSource;
 use sunrise_gameplay_common::game::fishing_common::Hook;
-use sunrise_gameplay_common::game::fishing_common::HookLerp;
 use sunrise_gameplay_common::game::fishing_common::State;
+use sunrise_gameplay_common::game::fishing_common::synchronized_random;
 use sunrise_items::items::ItemStack;
+use sunrise_sim::motion::PlayerMotion;
+use sunrise_sim::store::{
+    base::{DEFAULT_MAX_AIR, EntityBase},
+    cold::ColdBase,
+    entity_store::FamilyBody,
+};
+use sunrise_world::linear_interpolation::LinearInterpolation;
+use sunrise_world::loot::{bind::GenerationSources, bind::LootRegistry, kinds::RegistryKind};
+use sunrise_world::rows::{RegistryRows, RowRegistry};
 // Included as fishing's child so fixtures can construct its private hook state.
 use std::sync::Arc;
-use sunrise_sim::motion::PlayerMotion;
+
+struct NoSources;
+impl RegistryRows for NoSources {
+    fn row(&self, _: RowRegistry, _: &sunrise_core::identifier::Identifier) -> Option<u32> {
+        None
+    }
+    fn has_tag(&self, _: RowRegistry, _: &sunrise_core::identifier::Identifier, _: u32) -> bool {
+        false
+    }
+}
+impl GenerationSources for NoSources {
+    fn rows(&self) -> &dyn RegistryRows {
+        self
+    }
+    fn has_entry(&self, _: RegistryKind, _: &sunrise_core::identifier::Identifier) -> bool {
+        false
+    }
+    fn has_tag(&self, _: RegistryKind, _: &sunrise_core::identifier::Identifier) -> bool {
+        false
+    }
+    fn has_row_tag(&self, _: RowRegistry, _: &sunrise_core::identifier::Identifier) -> bool {
+        false
+    }
+    fn has_param_set(&self, _: &sunrise_core::identifier::Identifier) -> bool {
+        false
+    }
+    fn registered(&self) -> Option<&dyn LootRegistry> {
+        None
+    }
+}
+
+fn bobbing_hook() -> Hook {
+    Hook {
+        attachment_lifetime: Default::default(),
+        owner_ref: None,
+        previous: Vec3::ZERO,
+        state: State::Bobbing,
+        hooked_in: None,
+        left_owner: false,
+        yaw: 0.0,
+        pitch: 0.0,
+        previous_yaw: 0.0,
+        previous_pitch: 0.0,
+        last_deflected_by: None,
+        sync_delta: sunrise_sim::store::entity_store::SyncBits::EMPTY,
+        tick_count: 0,
+        life: 0,
+        ground: Default::default(),
+        fall_distance: 0.0,
+        stuck: Vec3::ZERO,
+        nibble: 1,
+        time_until_lured: 0,
+        time_until_hooked: 0,
+        fish_angle: 0.0,
+        out_of_water: 0,
+        open_water: true,
+        luck: 0,
+        lure: 0,
+        medium: None,
+        lerp: LinearInterpolation::default(),
+        sync_random: synchronized_random([0; 4], 0),
+        base: Default::default(),
+    }
+}
 
 struct Catch(u8);
 #[mod_api::__subscriptions]
@@ -72,112 +146,118 @@ fn run(mode: Option<u8>) -> (Vec<(String, u32)>, usize, i32, u32, i64, bool) {
     let mut result = None;
     mod_platform::testing::with_mods(Default::default(), || {
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            let scratch = tempfile::tempdir().unwrap();
-            game.server.world_root = scratch.path().into();
-            game.server.save.0 = Arc::new(sunrise_sim::save::SaveDir::new(
-                scratch.path().join("save"),
-                sunrise_sim::save::LevelShape::OVERWORLD,
-                Some(Default::default()),
-            ));
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-            game.server.lan_acting_uuid = Some(7);
-            game.server.next_entity = 1000;
-            game.level.seed = 12345;
-            *game.world.random = LegacyRandom::new(12345);
-            let advancement = scratch.path().join("test/advancement/catch.json");
-            std::fs::create_dir_all(advancement.parent().unwrap()).unwrap();
-            std::fs::write(
-                &advancement,
-                r#"{"criteria":{"catch":{"trigger":"minecraft:fishing_rod_hooked"}}}"#,
-            )
-            .unwrap();
-            game.adv.tree = Arc::new(sunrise_sim::advancements::Tree::load(scratch.path()));
-            game.adv.loaded = true;
-            let loot = sunrise_world::loot::LootData::load(
-                &game.options.resources,
-                &Default::default(),
-                game.res.item_defaults(),
-            )
-            .unwrap();
-            game.server.server_loot.0.set(Some(Arc::new(loot)));
-            let mut hook = Hook {
-                uuid: [0; 4],
-                attachment_lifetime: Default::default(),
-                join: sunrise_sim::join_seq::JoinSeq::UNJOINED,
-                caster: None,
-                caster_generation: sunrise_sim::join_seq::JoinSeq::UNJOINED,
-                id: 999,
-                position: Vec3::new(2.0, 64.0, 2.0),
-                previous: Vec3::ZERO,
-                velocity: Vec3::ZERO,
-                state: State::Bobbing,
-                hooked_in: None,
-                left_owner: false,
-                yaw: 0.0,
-                pitch: 0.0,
-                previous_yaw: 0.0,
-                previous_pitch: 0.0,
-                last_deflected_by: None,
-                needs_sync: false,
-                tick_count: 0,
-                life: 0,
-                ground: Default::default(),
-                nibble: 1,
-                time_until_lured: 0,
-                time_until_hooked: 0,
-                fish_angle: 0.0,
-                out_of_water: 0,
-                open_water: true,
-                luck: 0,
-                lure: 0,
-                medium: None,
-                lerp: HookLerp::default(),
-                random: LegacyRandom::new(42),
-                base: Default::default(),
-            };
-            let mods = mode
-                .map(|m| {
-                    let mut mods = vec![mod_api::ModEntry::new(
-                        "catch",
-                        Box::new(Catch(if m == 4 { 2 } else { m })),
-                    )];
-                    if m == 4 {
-                        mods.push(mod_api::ModEntry::new(
-                            "invalid_catch",
-                            Box::new(InvalidCatch),
-                        ));
-                    }
-                    mods
-                })
-                .unwrap_or_default()
-                .into();
-            let before_items = game.entities.dropped.len();
-            let before_orbs = game.entities.orbs.len();
-            let stat = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-                game.stats
-                    .values
-                    .get("minecraft:custom")
-                    .and_then(|v| v.get("minecraft:fish_caught"))
-                    .copied()
-                    .unwrap_or(0)
-            };
-            let before_stat = stat(game);
-            let damage = mod_platform::testing::with_mods(mods, || {
-                game.retrieve_hook_extracted(&ItemStack::new("minecraft:fishing_rod", 1), &mut hook)
+            game.with_turn(|game, lp| {
+                let scratch = tempfile::tempdir().unwrap();
+                game.server.session.install_fixture_root(scratch.path());
+                lp.lv.save.0 = Arc::new(sunrise_sim::save::SaveDir::new(
+                    scratch.path().join("save"),
+                    sunrise_sim::save::LevelShape::OVERWORLD,
+                    Some(Default::default()),
+                ));
+                game.hold_console_body(
+                    lp,
+                    Box::new(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5))),
+                );
+                game.server.players.forged_actor().uuid = Some(7);
+                game.server.next_entity = 1000;
+                game.level.seed = 12345;
+                *lp.common.lv.world.random.get_mut() =
+                    LevelRandom::for_level(LegacyRandom::new(12345));
+                let advancement = scratch.path().join("test/advancement/catch.json");
+                std::fs::create_dir_all(advancement.parent().unwrap()).unwrap();
+                std::fs::write(
+                    &advancement,
+                    r#"{"criteria":{"catch":{"trigger":"minecraft:fishing_rod_hooked"}}}"#,
+                )
+                .unwrap();
+                game.adv.tree = Arc::new(sunrise_sim::advancements::Tree::load(
+                    scratch.path(),
+                    sunrise_world::loot::default_generation(),
+                    &NoSources,
+                ));
+                lp.common.pl.adv_loaded = true;
+                game.load_server_loot();
+                let id = 999;
+                let at = Vec3::new(2.0, 64.0, 2.0);
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(id).unwrap(),
+                    mod_api::__private::entity_types::FISHING_BOBBER,
+                    [0, 0, 0, id as i32],
+                    at,
+                    DEFAULT_MAX_AIR,
+                );
+                let key = sunrise_gameplay::game::server_side::entity_io::admit_loaded_body(
+                    game,
+                    lp,
+                    base,
+                    ColdBase::with_random(EntityRandom::own(LegacyRandom::new(42))),
+                    sunrise_gameplay_common::game::fishing_common::bounds(at),
+                    FamilyBody::for_kind(mod_api::__private::entity_types::FISHING_BOBBER),
+                    &[],
+                    true,
+                    |bodies, key| {
+                        bodies.hooks.insert(key, bobbing_hook());
+                    },
+                )
+                .unwrap();
+                let hook = lp.common.lv.bodies.hooks.remove(key).unwrap();
+                let mods = mode
+                    .map(|m| {
+                        let mut mods = vec![mod_api::ModEntry::new(
+                            "catch",
+                            Box::new(Catch(if m == 4 { 2 } else { m })),
+                        )];
+                        if m == 4 {
+                            mods.push(mod_api::ModEntry::new(
+                                "invalid_catch",
+                                Box::new(InvalidCatch),
+                            ));
+                        }
+                        mods
+                    })
+                    .unwrap_or_default()
+                    .into();
+                let before_items = lp.common.lv.bodies.items.iter().len();
+                let before_orbs = lp.common.lv.bodies.orbs.iter().len();
+                let stat =
+                    |_game: &sunrise_gameplay::game::ServerGame<'_>,
+                     lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                        lp.common
+                            .pl
+                            .stats
+                            .values
+                            .get("minecraft:custom")
+                            .and_then(|v| v.get("minecraft:fish_caught"))
+                            .copied()
+                            .unwrap_or(0)
+                    };
+                let before_stat = stat(game, lp);
+                let damage = mod_platform::testing::with_mods(mods, || {
+                    game.retrieve_hook_extracted(
+                        lp,
+                        &ItemStack::new("minecraft:fishing_rod", 1),
+                        &hook,
+                        key,
+                        id,
+                        at,
+                    )
+                });
+                result = Some((
+                    lp.common
+                        .lv
+                        .bodies
+                        .items
+                        .iter()
+                        .skip(before_items)
+                        .map(|(_, item)| (item.stack.item.to_string(), item.stack.count))
+                        .collect(),
+                    lp.common.lv.bodies.orbs.iter().len() - before_orbs,
+                    stat(game, lp) - before_stat,
+                    damage,
+                    lp.common.lv.store.random_mut(key).unwrap().next_long(),
+                    lp.common.pl.adv_progress.has("test:catch", "catch"),
+                ));
             });
-            result = Some((
-                game.entities
-                    .dropped
-                    .iter()
-                    .skip(before_items)
-                    .map(|item| (item.stack.item.to_string(), item.stack.count))
-                    .collect(),
-                game.entities.orbs.len() - before_orbs,
-                stat(game) - before_stat,
-                damage,
-                hook.random.next_long(),
-                game.adv.progress.has("test:catch", "catch"),
-            ));
         });
     });
     result.unwrap()

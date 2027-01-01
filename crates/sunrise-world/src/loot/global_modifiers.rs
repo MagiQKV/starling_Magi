@@ -1,7 +1,9 @@
 //! Prepared, data-enabled modifiers and their one-pass roll capability.
 #[cfg(test)]
 mod tests;
-use super::{LootContext, LootListAccess, LootStackAccess};
+use super::access::{LootFacts, LootLevelReads, LootRegistries};
+use super::bind::{InlineNode, LootReadNeeds};
+use super::{LootListAccess, LootStackAccess};
 use crate::conditions::LoadConditions;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
@@ -9,8 +11,17 @@ use sunrise_core::identifier::Identifier;
 
 /// Borrowed access to the evaluator that owns this root roll. No operation starts
 /// another root, changes its parameters, or selects a different random sequence.
-pub trait ModifierRoll {
-    fn facts(&self) -> LootContext<'_>;
+pub trait ModifierRoll<'f> {
+    fn facts(
+        &self,
+    ) -> (
+        &'f LootFacts<'f>,
+        &'f dyn LootRegistries,
+        &'f dyn LootLevelReads,
+    );
+    fn queried_table_id(&self) -> Option<&'f str> {
+        None
+    }
     fn next_int(&mut self) -> i32;
     fn next_int_bound(&mut self, bound: i32) -> i32;
     fn next_long(&mut self) -> i64;
@@ -18,7 +29,7 @@ pub trait ModifierRoll {
     fn next_double(&mut self) -> f64;
     fn next_boolean(&mut self) -> bool;
     fn next_gaussian(&mut self) -> f64;
-    fn condition(&mut self, condition: &crate::loot::types::PreparedCondition) -> bool;
+    fn condition(&mut self, condition: &InlineNode) -> bool;
     fn roll_raw(
         &mut self,
         table: &str,
@@ -34,7 +45,7 @@ pub trait ModifierRoll {
 pub trait ModifierApply: Send + Sync {
     fn apply(
         &self,
-        context: &mut dyn ModifierRoll,
+        context: &mut dyn ModifierRoll<'_>,
         generated: &mut dyn LootListAccess,
     ) -> Result<(), String>;
 }
@@ -42,7 +53,7 @@ pub trait ModifierApply: Send + Sync {
 /// Metadata captured by the owning type decoder, before sorting the generation.
 pub struct DecodedModifier {
     pub priority: i32,
-    pub condition: Option<crate::loot::types::PreparedCondition>,
+    pub condition: Option<InlineNode>,
     pub apply: Arc<dyn ModifierApply>,
 }
 
@@ -157,10 +168,19 @@ impl GlobalLootModifiers {
         self.instances.is_empty()
     }
 
+    /// What every root roll reads for these modifiers: their callbacks are handed the roll's facts and may roll any table, so any instance reads everything.
+    pub fn read_needs(&self) -> LootReadNeeds {
+        if self.is_empty() {
+            LootReadNeeds::NONE
+        } else {
+            LootReadNeeds::ALL
+        }
+    }
+
     /// Run once after the root splitter, before consumption or container shuffle.
     /// Conditions and callbacks share the selected random. Earlier valid edits
     /// and draws are never rolled back, even when a modifier later returns an error.
-    pub fn apply(&self, context: &mut dyn ModifierRoll, generated: &mut dyn LootListAccess) {
+    pub fn apply(&self, context: &mut dyn ModifierRoll<'_>, generated: &mut dyn LootListAccess) {
         for instance in &self.instances {
             if instance
                 .decoded
@@ -175,7 +195,9 @@ impl GlobalLootModifiers {
                     "loot modifier {} (type {}) on table {} refused: {}",
                     instance.id,
                     instance.kind,
-                    context.facts().table_id(),
+                    context
+                        .queried_table_id()
+                        .unwrap_or(super::query::UNKNOWN_LOOT_TABLE),
                     error
                 );
             }
@@ -191,7 +213,7 @@ pub struct AddTableModifier {
 impl ModifierApply for AddTableModifier {
     fn apply(
         &self,
-        context: &mut dyn ModifierRoll,
+        context: &mut dyn ModifierRoll<'_>,
         generated: &mut dyn LootListAccess,
     ) -> Result<(), String> {
         context.append_raw(&self.table, generated)

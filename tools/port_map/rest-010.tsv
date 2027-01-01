@@ -111,9 +111,9 @@ FriendlyByteBuf.readFixedSizeLongArray	port	crates/sunrise-protocol/src/buf.rs::
 FriendlyByteBuf.writeBlockPos	port	crates/sunrise-protocol/src/buf.rs::Pos::write	packed x, z, y in one long
 FriendlyByteBuf.writeChunkPos	port	crates/sunrise-protocol/src/buf.rs::ChunkPos::write	packed x and z in one long
 FriendlyByteBuf.readGlobalPos	port	crates/sunrise-protocol/src/buf.rs::Pos::read	gap: minor: reads only the block position; the dimension is read by the GlobalPos packet! struct in play.rs
-FriendlyByteBuf.readVector3f	inline	crates/sunrise-protocol/src/entity_data.rs::read_value	the VECTOR3 arm reads three big-endian floats; text_display.rs::TextDisplayData::apply takes ids 11 and 12 (translation, scale) from it
+FriendlyByteBuf.readVector3f	inline	crates/sunrise-protocol/src/entity_data.rs::read_value	the VECTOR3 arm reads three big-endian floats; display_render.rs::TextDisplayData::from_slots takes ids 11 and 12 (translation, scale) from it
 FriendlyByteBuf.writeVector3f	inline	crates/sunrise-protocol/src/entity_data.rs::write_value	the `Value::Floats` arm writes each float; the display data's ids 11 and 12 (translation, scale) go back out that way
-FriendlyByteBuf.readQuaternion	inline	crates/sunrise-protocol/src/entity_data.rs::read_value	the QUATERNION arm reads four floats; text_display.rs::TextDisplayData::apply takes ids 13 and 14 (left and right rotation) from it
+FriendlyByteBuf.readQuaternion	inline	crates/sunrise-protocol/src/entity_data.rs::read_value	the QUATERNION arm reads four floats; display_render.rs::TextDisplayData::from_slots takes ids 13 and 14 (left and right rotation) from it
 FriendlyByteBuf.writeQuaternion	inline	crates/sunrise-protocol/src/entity_data.rs::write_value	four floats through the `Value::Floats` arm; ids 13 and 14 (left and right rotation) go back out that way
 FriendlyByteBuf.writeUUID	port	crates/sunrise-protocol/src/buf.rs::Writer::uuid	two longs
 FriendlyByteBuf.readUUID	port	crates/sunrise-protocol/src/buf.rs::Reader::uuid	two longs
@@ -144,7 +144,7 @@ HiddenByteBuf.retain	skip:java		Netty reference counting
 HiddenByteBuf.touch	skip:java		Netty leak detection
 MonitoredLocalFrameDecoder.channelRead	port	crates/sunrise-protocol/src/connection.rs::ConnReader::recv	bytes_in counter for the bandwidth chart
 PacketBundlePacker.decode	port	crates/sunrise-client/src/net/play_bundle.rs::PlayBundle::accept	collects delimiters, passes ordinary packets and refuses terminal or oversized bundles
-PacketBundleUnpacker.encode	port	crates/sunrise-sim/src/lan/entity.rs::ServerEntity::send_changes	gap: minor: delimiters only around the projectile motion and power pair
+PacketBundleUnpacker.encode	port	crates/sunrise-sim/src/lan/entity.rs::send_changes	gap: minor: delimiters only around the projectile motion and power pair
 PacketDecoder.decode	port	crates/sunrise-protocol/src/packets/mod.rs::decode	rejects leftover bytes (larger than expected)
 PacketEncoder.encode	port	crates/sunrise-protocol/src/packets/mod.rs::encode	gap: minor: no error log and no skippable-packet path
 PacketListener.fillCrashReport	skip:debug		crash report category

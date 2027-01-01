@@ -73,8 +73,10 @@ pub(crate) mod tests {
         let mods: Mods = vec![ModEntry::new("proof", Box::new(Proof))].into();
         mod_platform::testing::with_mods(mods, || {
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                game.native_configs_client_start();
-                game.native_configs_tick_client();
+                game.with_here(|game, lp| {
+                    game.native_configs_client_start(lp);
+                    game.native_configs_tick_client(lp);
+                });
             });
         });
         assert_eq!(*heard(), ["loading count = 0", "reloading count = 1"]);
@@ -158,45 +160,62 @@ pub(crate) mod tests {
         };
         let mut instance_file = PathBuf::new();
         with_game(|game| {
-            game.server.world_root.clear();
-            let host: &dyn mod_api::ServerHost = game;
-            assert_eq!(host.world_dir(), None);
+            game.with_turn(|game, lp| {
+                game.server.session.release().unwrap();
+                let host: &dyn mod_api::ServerHost =
+                    &sunrise_gameplay::game::server_side::ServerAt {
+                        g: &mut *game,
+                        lp: &mut *lp,
+                    };
+                assert_eq!(host.world_dir(), None);
 
-            game.load_world(request(true)).unwrap();
-            let host: &dyn mod_api::ServerHost = game;
-            instance_file = host.instance_dir().join("sunrise-mod-data/fd/server-cache");
-            fs::create_dir_all(instance_file.parent().unwrap()).unwrap();
-            fs::write(&instance_file, b"game-cache").unwrap();
-            let world_file = host
-                .world_dir()
-                .unwrap()
-                .join("sunrise-mod-data/fd/tiles/nether/0.bin");
-            fs::create_dir_all(world_file.parent().unwrap()).unwrap();
-            fs::write(&world_file, b"world:42").unwrap();
-            assert_eq!(fs::read(&world_file).unwrap(), b"world:42");
-            let settings = sunrise_gameplay_common::game::mod_data_root();
-            fs::create_dir_all(settings.join("fd")).unwrap();
-            fs::write(settings.join("fd/enabled"), b"true").unwrap();
-            WARNINGS.store(0, Ordering::Relaxed);
-            let captured = sunrise_world::native_load_context::capture_settings(&settings, ["fd"]);
-            assert_eq!(captured["fd"].len(), 1);
-            assert_eq!(captured["fd"]["enabled"], "true");
-            assert_eq!(WARNINGS.load(Ordering::Relaxed), 0);
-            game.save_game().unwrap();
+                game.load_world(lp, request(true)).unwrap();
+                let host: &dyn mod_api::ServerHost =
+                    &sunrise_gameplay::game::server_side::ServerAt {
+                        g: &mut *game,
+                        lp: &mut *lp,
+                    };
+                instance_file = host.instance_dir().join("sunrise-mod-data/fd/server-cache");
+                fs::create_dir_all(instance_file.parent().unwrap()).unwrap();
+                fs::write(&instance_file, b"game-cache").unwrap();
+                let world_file = host
+                    .world_dir()
+                    .unwrap()
+                    .join("sunrise-mod-data/fd/tiles/nether/0.bin");
+                fs::create_dir_all(world_file.parent().unwrap()).unwrap();
+                fs::write(&world_file, b"world:42").unwrap();
+                assert_eq!(fs::read(&world_file).unwrap(), b"world:42");
+                let settings = sunrise_gameplay_common::game::mod_data_root();
+                fs::create_dir_all(settings.join("fd")).unwrap();
+                fs::write(settings.join("fd/enabled"), b"true").unwrap();
+                WARNINGS.store(0, Ordering::Relaxed);
+                let captured =
+                    sunrise_world::native_load_context::capture_settings(&settings, ["fd"]);
+                assert_eq!(captured["fd"].len(), 1);
+                assert_eq!(captured["fd"]["enabled"], "true");
+                assert_eq!(WARNINGS.load(Ordering::Relaxed), 0);
+                game.save_game(lp).unwrap();
+            });
         });
         with_game(|game| {
-            game.load_world(request(false)).unwrap();
-            let host: &dyn mod_api::ServerHost = game;
-            let tiles = host
-                .world_dir()
-                .unwrap()
-                .join("sunrise-mod-data/fd/tiles/nether");
-            assert_eq!(fs::read(tiles.join("0.bin")).unwrap(), b"world:42");
-            let names: Vec<_> = fs::read_dir(&tiles)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect();
-            assert_eq!(names, [std::ffi::OsStr::new("0.bin")]);
+            game.with_turn(|game, lp| {
+                game.load_world(lp, request(false)).unwrap();
+                let host: &dyn mod_api::ServerHost =
+                    &sunrise_gameplay::game::server_side::ServerAt {
+                        g: &mut *game,
+                        lp: &mut *lp,
+                    };
+                let tiles = host
+                    .world_dir()
+                    .unwrap()
+                    .join("sunrise-mod-data/fd/tiles/nether");
+                assert_eq!(fs::read(tiles.join("0.bin")).unwrap(), b"world:42");
+                let names: Vec<_> = fs::read_dir(&tiles)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert_eq!(names, [std::ffi::OsStr::new("0.bin")]);
+            });
         });
         let (backup, _) =
             sunrise_client::title::world_management::backup(&saves, "Bulk World").unwrap();

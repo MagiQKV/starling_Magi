@@ -190,7 +190,7 @@ pub(in crate::game) struct EntityModels {
     /// BannerModel's pole and flag (a raid captain's banner).
     pub(in crate::game) banner: Option<(sunrise_client::mobs::Part, sunrise_client::mobs::Part)>,
     /// Named model layers indexed from `entity-models.json` for mod render queries.
-    pub(in crate::game) layers: sunrise_client::fast_hash::FxHashMap<String, mod_api::ModelPart>,
+    pub(in crate::game) layers: sunrise_client::fast_hash::FxHashMap<String, mod_api::ModelPart>, // LOOKUP
 }
 
 impl EntityModels {
@@ -198,7 +198,7 @@ impl EntityModels {
         document: Option<&sunrise_client::mobs::EntityModelDocument>,
     ) -> Self {
         let model = |key| document.and_then(|document| document.model(key));
-        let mut layers = sunrise_client::fast_hash::FxHashMap::default();
+        let mut layers = sunrise_client::fast_hash::FxHashMap::default(); // LOOKUP
         if let Some(document) = document {
             for key in document.keys() {
                 if let Some(part) = document.model(key) {
@@ -542,15 +542,18 @@ pub enum PendingWorldEntry {
 }
 
 #[cfg(feature = "client")]
-pub(in crate::game) fn write_report(game: &crate::game::ClientGame<'_>) -> Result<()> {
+pub(in crate::game) fn write_report(
+    lp: &crate::game::ClientTurn,
+    game: &crate::game::ClientGame<'_>,
+) -> Result<()> {
     if let Some(path) = &game.options.report {
         let report = serde_json::json!({
             "frames": game.client.frames,
             "elapsed_seconds": game.client.started.elapsed().as_secs_f64(),
-            "chunks": game.world.chunks.len(),
+            "chunks": lp.common.lv.world.chunks.len(),
             "generated": game.client.streaming.generated_total,
             "meshed_sections": game.client.streaming.meshed_total,
-            "player": game.player.as_ref().map(|p| [p.position.x, p.position.y, p.position.z]),
+            "player": lp.common.pl.player.as_ref().map(|p| [p.position.x, p.position.y, p.position.z]),
             "error": game.error.as_ref().map(|e| e.to_string()),
         });
         std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
@@ -633,7 +636,7 @@ pub fn run_loading(
         started,
         panorama_rotation: Default::default(),
         progress,
-        bar: 0.0,
+        bar: Default::default(),
         receiver,
         loaded: None,
         delivered: false,
@@ -662,7 +665,7 @@ pub fn run_loading(
     result?;
     match app {
         App::Ready(mut game) => {
-            write_report(&game)?;
+            game.with_here(|game, lp| write_report(lp, game))?;
             if let Some(e) = game.error.take() {
                 return Err(e);
             }

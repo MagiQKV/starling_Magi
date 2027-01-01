@@ -1,10 +1,16 @@
 //! The existing living-health clocks plus Sunrise's cancelled-die continuation.
 use super::EntityTagWriter;
-use crate::{mobs::Mob, save::number};
+use crate::{
+    mobs::{Mob, MobSyncedRef},
+    save::number,
+};
 use sunrise_core::nbt::Tag;
 
-pub(super) fn write(mob: &Mob, out: &mut EntityTagWriter) {
-    out.insert("Health".into(), Tag::Float(mob.health.max(0.0).to_bits()));
+pub(super) fn write(mob: &Mob, synced: MobSyncedRef<'_>, out: &mut EntityTagWriter) {
+    out.insert(
+        "Health".into(),
+        Tag::Float(synced.health().max(0.0).to_bits()),
+    );
     // LivingEntity.addAdditionalSaveData: (short) casts, nothing clamped.
     out.insert("HurtTime".into(), Tag::Short(mob.hurt_time as i16));
     out.insert("DeathTime".into(), Tag::Short(mob.death_time as i16));

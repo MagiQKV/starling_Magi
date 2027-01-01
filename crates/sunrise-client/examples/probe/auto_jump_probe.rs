@@ -114,6 +114,7 @@ pub fn main() -> Result<()> {
             1.0,
         );
         if ready {
+            let damage_tags = sunrise_entity_data::damage::test_generation(&[]);
             MotionWorld {
                 side: sunrise_client::motion::dry_side(),
                 entities: &[],
@@ -122,8 +123,11 @@ pub fn main() -> Result<()> {
                 assets: &assets,
                 collision_binding: &binding,
                 resources: &resources,
+                game_time: 0,
+                health_rules: Default::default(),
                 health: &resources.health,
                 tag_items: None,
+                damage_tags: &damage_tags,
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
                 damage_hooks: &sunrise_client::health::DamageHooks::NONE,

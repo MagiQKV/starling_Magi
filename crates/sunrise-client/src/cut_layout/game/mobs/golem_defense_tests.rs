@@ -8,8 +8,8 @@ use crate::game::load_resources;
 use crate::settings::Settings;
 use std::sync::{Arc, atomic::AtomicI32, mpsc};
 use sunrise_core::geometry::Vec3;
-use sunrise_gameplay_common::game::Dim;
 use sunrise_gameplay_common::game::Options;
+use sunrise_gameplay_common::game::commands_common::entity_key_of;
 use sunrise_gameplay_common::game::resource_load::Progress;
 use sunrise_level::chunk::Chunk;
 use sunrise_protocol::packets::configuration::ClientInformation;
@@ -56,78 +56,110 @@ fn game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.build_registries();
-    game.set_allow_commands(true);
-    for x in 0..2 {
-        game.world
-            .chunks
-            .insert((x, 0), Arc::new(Chunk::empty(x, 0)));
-    }
-    for x in 0..2 {
-        game.load_ticking_neighbourhood(x, 0);
-    }
-    assert!(game.run_command("fill 0 99 0 31 99 15 stone"));
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(28.5, 100.0, 10.5)));
-    let net = NetConfig {
-        announce: false,
-        ..NetConfig::lan(0, "golem-defense-test".into(), 2)
-    };
-    game.lan_host(
-        sunrise_gameplay::game::server_side::lan::LanSettings {
-            port: 0,
-            guest_commands: true,
-            force_game_mode: false,
-        },
-        net,
-        HubConfig {
-            default_game_mode: 1,
-            guest_commands: true,
-            force_game_mode: false,
-            hardcore: false,
-            view_distance: 2,
-            simulation_distance: 2,
-            dimension: Dim::Overworld.id().into(),
-            allow_flight: false,
-            seed: 0,
-            max_players: 2,
-            integrated: false,
-            levels: Default::default(),
-            level_seeds: Default::default(),
-        },
-    )
-    .unwrap();
-    // Reserve the manually installed guest in the shared runtime ID allocator.
-    game.server.next_entity = game.server.next_entity.max(2);
-    let (tx, _rx) = mpsc::channel();
-    let mut guest = Guest::new(
-        Joined {
-            conn: 2,
-            uuid: 2,
-            name: GUEST.into(),
-            properties: Vec::new(),
-            info: ClientInformation::new(2),
-            brand: "test".into(),
-            sender: PlayerSender::new(tx, Arc::default()),
-            latency: Arc::new(AtomicI32::new(0)),
-            address: "127.0.0.1:25565".parse().unwrap(),
-            expected: false,
-        },
-        2,
-        [12.5, 100.0, 10.5],
-        1,
-    );
-    guest.placed = true;
-    guest.loaded = true;
-    // Its view, as the client sent it: straight down.
-    guest.pitch = 90.0;
-    game.server.lan.as_mut().unwrap().hub.guests.push(guest);
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        for x in 0..2 {
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((x, 0), Arc::new(Chunk::empty(x, 0)));
+        }
+        for x in 0..2 {
+            lp.common.load_ticking_neighbourhood(x, 0);
+        }
+        assert!(game.run_command(lp, "fill 0 99 0 31 99 15 stone"));
+        lp.common
+            .pl
+            .player
+            .set_live(PlayerMotion::new(game.motion, Vec3::new(28.5, 100.0, 10.5)));
+        let net = NetConfig {
+            announce: false,
+            ..NetConfig::lan(0, "golem-defense-test".into(), 2)
+        };
+        game.lan_host(
+            lp,
+            sunrise_gameplay::game::server_side::lan::LanSettings {
+                port: 0,
+                guest_commands: true,
+                force_game_mode: false,
+            },
+            net,
+            HubConfig {
+                default_game_mode: 1,
+                guest_commands: true,
+                force_game_mode: false,
+                hardcore: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                allow_flight: false,
+                seed: 0,
+                max_players: 2,
+                integrated: false,
+                levels: Default::default(),
+                level_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        // Reserve the manually installed guest in the shared runtime ID allocator.
+        game.server.next_entity = game.server.next_entity.max(2);
+        let (tx, _rx) = mpsc::channel();
+        let key = sunrise_sim::lan::PlayerSlab::allocate(
+            &mut game.server.players,
+            sunrise_sim::lan::ActorIdentity {
+                conn: 2,
+                uuid: 2,
+                entity_id: 2,
+                fake: false,
+                name: GUEST.into(),
+            },
+        )
+        .unwrap();
+        let mut guest = Guest::new(
+            key,
+            Joined {
+                conn: 2,
+                uuid: 2,
+                name: GUEST.into(),
+                properties: Vec::new(),
+                info: ClientInformation::new(2),
+                brand: "test".into(),
+                sender: PlayerSender::new(tx, Arc::default()),
+                latency: Arc::new(AtomicI32::new(0)),
+                address: "127.0.0.1:25565".parse().unwrap(),
+                expected: false,
+            },
+            2,
+            [12.5, 100.0, 10.5],
+            1,
+        );
+        guest.placed = true;
+        guest.loaded = true;
+        // Its view, as the client sent it: straight down.
+        let server = &mut game.server;
+        let mut body = server.players.get_mut(key).unwrap().body_parts();
+        body.seed([12.5, 100.0, 10.5]);
+        *body.pitch = 90.0;
+        server
+            .lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .push(guest, &mut server.players);
+    });
     game
 }
 
 /// Runs `command`: whether it succeeded and what the issuer was told.
-fn run(game: &mut sunrise_gameplay::game::ServerGame<'_>, command: &str) -> (bool, Vec<String>) {
+fn run(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    command: &str,
+) -> (bool, Vec<String>) {
     game.server.chat_capture = Some(Vec::new());
-    let ok = game.run_command(command);
+    let ok = game.run_command(lp, command);
     let said = game.server.chat_capture.take().unwrap_or_default();
     (
         ok,
@@ -141,7 +173,11 @@ const VILLAGER: &str = "00000901-0000-0000-0000-000000000002";
 
 /// The golem, and a villager whose gossips put the guest (UUID 2) at `value`
 /// times -5; the host player stands out of the golem's box.
-fn scene(game: &mut sunrise_gameplay::game::ServerGame<'_>, value: i32) {
+fn scene(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    value: i32,
+) {
     for command in [
         "summon iron_golem 10.5 100 10.5 {PersistenceRequired:1b,PlayerCreated:0b,UUID:[I;2305,0,0,1]}"
             .to_owned(),
@@ -152,30 +188,48 @@ fn scene(game: &mut sunrise_gameplay::game::ServerGame<'_>, value: i32) {
         format!("gamemode survival {GUEST}"),
         "tick freeze".to_owned(),
     ] {
-        let (ok, said) = run(game, &command);
+        let (ok, said) = run(game, lp, &command);
         assert!(ok, "{command}: {said:?}");
     }
-    let (_, gossips) = run(game, &format!("data get entity {VILLAGER} Gossips"));
+    let (_, gossips) = run(game, lp, &format!("data get entity {VILLAGER} Gossips"));
     assert!(gossips.concat().contains("[I; 0, 0, 0, 2]"), "{gossips:?}");
 }
 
+/// The guest on LAN that mob `id` is bound to, from its selected incarnation.
+fn selected_conn(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    id: u32,
+) -> Option<u32> {
+    let key = entity_key_of(&lp.common.lv.store, id)?;
+    let hub = &game.server.lan.as_ref()?.hub;
+    let incarnation = lp.common.lv.bodies.living(key)?.selected?;
+    hub.guests
+        .by_incarnation(incarnation)
+        .map(|guest| guest.conn)
+}
+
 /// Whether the golem targets the guest after `ticks` server ticks.
-fn targets_guest(game: &mut sunrise_gameplay::game::ServerGame<'_>, ticks: usize) -> bool {
+fn targets_guest(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    ticks: usize,
+) -> bool {
     for _ in 0..ticks {
-        assert!(game.run_command("tick step 1"));
-        game.tick_server(false).unwrap();
+        assert!(game.run_command(lp, "tick step 1"));
+        game.tick_server(lp, false).unwrap();
     }
-    let id = game
-        .entities
+    let (key, golem) = lp
+        .common
+        .lv
+        .bodies
         .mobs
         .iter()
-        .find(|m| m.species() == sunrise_sim::mobs::Species::IronGolem)
-        .expect("the golem")
-        .core
-        .id;
-    let golem = game.entities.mobs.iter().find(|m| m.core.id == id).unwrap();
+        .find(|(_, m)| m.species() == sunrise_sim::mobs::Species::IronGolem)
+        .expect("the golem");
+    let id = lp.common.lv.store.base(key).unwrap().id.get();
     golem.ai.target == Some(sunrise_sim::mobs::Who::Player)
-        && game.server.lan.as_ref().unwrap().mob_players.get(&id) == Some(&2)
+        && selected_conn(game, lp, id) == Some(2)
 }
 
 #[test]
@@ -183,11 +237,13 @@ fn targets_guest(game: &mut sunrise_gameplay::game::ServerGame<'_>, ticks: usize
 fn a_golem_targets_the_guest_its_villager_hates() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    scene(&mut game, 20);
-    assert!(
-        targets_guest(&mut game, 40),
-        "a reputation of -100 makes the selected guest the target"
-    );
+    game.with_turn(|game, lp| {
+        scene(game, lp, 20);
+        assert!(
+            targets_guest(game, lp, 40),
+            "a reputation of -100 makes the selected guest the target"
+        );
+    });
 }
 
 #[test]
@@ -195,8 +251,10 @@ fn a_golem_targets_the_guest_its_villager_hates() {
 fn a_golem_leaves_a_guest_at_minus_95_alone() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    scene(&mut game, 19);
-    assert!(!targets_guest(&mut game, 40), "-95 is above the threshold");
+    game.with_turn(|game, lp| {
+        scene(game, lp, 19);
+        assert!(!targets_guest(game, lp, 40), "-95 is above the threshold");
+    });
 }
 
 #[test]
@@ -206,9 +264,11 @@ fn control_with_the_guest_as_the_level_player_the_golem_targets_it() {
     // goal itself works, only the identity it reads differs.
     let mut resources = None;
     let mut game = game(&mut resources);
-    game.level.player_uuid = Some([0, 0, 0, 2]);
-    scene(&mut game, 20);
-    assert!(targets_guest(&mut game, 40));
+    game.with_turn(|game, lp| {
+        game.level.player_uuid = Some([0, 0, 0, 2]);
+        scene(game, lp, 20);
+        assert!(targets_guest(game, lp, 40));
+    });
 }
 
 // Added after the baseline: the converse identities. The level's player (the
@@ -219,7 +279,7 @@ fn control_with_the_guest_as_the_level_player_the_golem_targets_it() {
 fn control_a_hated_host_does_not_turn_the_golem_on_the_selected_guest() {
     let mut resources = None;
     let mut game = game(&mut resources);
-    game.level.player_uuid = Some([0, 0, 0, 1]);
+    game.with_turn(|game, lp| {game.level.player_uuid = Some([0, 0, 0, 1]);
     for command in [
         "summon iron_golem 10.5 100 10.5 {PersistenceRequired:1b,PlayerCreated:0b,UUID:[I;2305,0,0,1]}"
             .to_owned(),
@@ -230,44 +290,47 @@ fn control_a_hated_host_does_not_turn_the_golem_on_the_selected_guest() {
         format!("gamemode survival {GUEST}"),
         "tick freeze".to_owned(),
     ] {
-        let (ok, said) = run(&mut game, &command);
+        let (ok, said) = run(game, lp, &command);
         assert!(ok, "{command}: {said:?}");
     }
     assert!(
-        !targets_guest(&mut game, 40),
+        !targets_guest(game, lp, 40),
         "the selected guest is not hated"
     );
     // The guest leaves; the host, hated, is the player the golem now sees.
-    assert!(game.run_command(&format!("tp {GUEST} 28.5 100 3.5")));
-    if let Some(p) = game.player.as_mut() {
+    assert!(game.run_command(lp, &format!("tp {GUEST} 28.5 100 3.5")));
+    if let Some(p) = lp.common.pl.player.as_mut() {
         p.position = Vec3::new(12.5, 100.0, 10.5);
     }
     // Judged on the tick the golem takes its target: left to run on, the
     // golem hits the survival host, and two strong rolls kill it, after which
     // the target goes (`TargetGoal.canContinueToUse`) and what follows depends
     // on those rolls, not on whom it chose.
-    let golem_of = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-        game.entities
+    let golem_of = |_game: &sunrise_gameplay::game::ServerGame<'_>, lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+        let (key, m) = lp
+            .common
+            .lv
+            .bodies
             .mobs
             .iter()
-            .find(|m| m.species() == sunrise_sim::mobs::Species::IronGolem)
-            .map(|m| (m.core.id, m.ai.target))
-            .unwrap()
+            .find(|(_, m)| m.species() == sunrise_sim::mobs::Species::IronGolem)
+            .unwrap();
+        (lp.common.lv.store.base(key).unwrap().id.get(), m.ai.target)
     };
     for _ in 0..40 {
-        assert!(game.run_command("tick step 1"));
-        game.tick_server(false).unwrap();
-        if golem_of(&game).1.is_some() {
+        assert!(game.run_command(lp, "tick step 1"));
+        game.tick_server(lp, false).unwrap();
+        if golem_of(game, lp).1.is_some() {
             break;
         }
     }
-    let (golem_id, target) = golem_of(&game);
+    let (golem_id, target) = golem_of(game, lp);
     assert_eq!(target, Some(sunrise_sim::mobs::Who::Player));
     assert_ne!(
-        game.server.lan.as_ref().unwrap().mob_players.get(&golem_id),
-        Some(&2),
+        selected_conn(game, lp, golem_id),
+        Some(2),
         "the target is the host, not the guest"
-    );
+    );});
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

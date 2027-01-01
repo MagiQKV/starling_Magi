@@ -1,3 +1,4 @@
+use crate::game::server_side::lan_menus::MenuTarget;
 use sunrise_sim::menu::{Menu as EngineMenu, MutationStamp, Snapshot};
 use {
     crate::game::ServerGame, sunrise_gameplay_common::game::transactions::decision::ActionTarget,
@@ -13,8 +14,12 @@ use {
     sunrise_gameplay_common::game::transactions::decision::engine::Target,
 };
 
+/// The inventory menu a decision acts on: its exact player, body and window, and the owner instance admitted.
 #[derive(Clone, Copy)]
-pub struct ServerDecisionTarget(Target);
+pub struct ServerDecisionTarget {
+    menu: MenuTarget,
+    id: MenuId,
+}
 
 pub struct EngineReads {
     owner: OwnerStamp,
@@ -29,35 +34,38 @@ pub struct EnginePlan(pub Option<Snapshot>);
 impl ServerDecisionTarget {
     /// Check the active action before looking in a slot that an outer action
     /// might have lifted. A missing menu is never the reentrancy mechanism.
-    pub fn admit(game: &ServerGame<'_>, conn: u32) -> Result<Self, Admission> {
-        if game.transactions.iter().any(|level| {
-            level
+    pub fn admit(
+        game: &ServerGame<'_>,
+        lp: &crate::game::server_side::ServerTurn,
+        conn: u32,
+    ) -> Result<Self, Admission> {
+        if game.transactions.frames.iter().any(|frame| {
+            frame
                 .action
                 .as_ref()
-                .and_then(|action| level.actions.owners.get(&action.menu))
+                .and_then(|action| frame.actions.owners.get(&action.menu))
                 .is_some_and(|kept| kept.target.conn == conn)
         }) {
             return Err(Admission::Busy);
         }
-        let menus = game
-            .server
-            .lan
-            .as_ref()
-            .and_then(|host| host.menus.get(&conn))
-            .ok_or(Admission::MissingHolder)?;
-        Ok(Self(Target {
-            conn,
+        let menu = MenuTarget::capture(game, conn).ok_or(Admission::MissingHolder)?;
+        let menus = menu.read(game, lp).ok_or(Admission::MissingHolder)?;
+        Ok(Self {
+            menu,
             id: menus.crafting.inventory.id(),
-        }))
+        })
     }
 
     pub fn owner_id(&self) -> MenuId {
-        self.0.owner_id()
+        self.id
     }
 
-    pub fn read<'a>(&self, game: &'a ServerGame<'_>) -> Option<(OwnerStamp, &'a EngineMenu)> {
-        let menus = game.server.lan.as_ref()?.menus.get(&self.0.conn)?;
-        let inventory = &menus.crafting.inventory;
+    pub fn read<'a>(
+        &self,
+        game: &'a ServerGame<'_>,
+        lp: &'a crate::game::server_side::ServerTurn,
+    ) -> Option<(OwnerStamp, &'a EngineMenu)> {
+        let inventory = &self.menu.read(game, lp)?.crafting.inventory;
         Some((inventory.stamp(), inventory.as_deref()?))
     }
 
@@ -66,58 +74,60 @@ impl ServerDecisionTarget {
     pub fn edit<R>(
         &self,
         game: &mut ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
         edit: impl FnOnce(&mut EngineMenu) -> R,
     ) -> Option<R> {
-        if self.read(game)?.0.id != self.0.id {
+        if self.read(game, lp)?.0.id != self.id {
             return None;
         }
-        self.keep_in(game);
-        let menus = game.server.lan.as_mut()?.menus.get_mut(&self.0.conn)?;
+        self.keep_in(game, lp);
+        let menus = self.menu.apply(game, lp)?;
         let menu = menus.crafting.inventory.as_deref_mut()?;
         Some(edit(menu))
     }
 
-    fn keep_in(&self, game: &mut ServerGame<'_>) {
+    fn keep_in(&self, game: &mut ServerGame<'_>, lp: &crate::game::server_side::ServerTurn) {
         let Some(level) = game.transactions.last() else {
             return;
         };
-        if level.actions.owners.contains_key(&self.0.id) {
+        if level.actions.owners.contains_key(&self.id) {
             return;
         }
-        let Some(menus) = game
-            .server
-            .lan
-            .as_ref()
-            .and_then(|h| h.menus.get(&self.0.conn))
-        else {
+        let Some(menus) = self.menu.read(game, lp) else {
             return;
         };
         let value = (*menus.crafting.inventory).clone();
         game.transactions.last_mut().unwrap().actions.owners.insert(
-            self.0.id,
+            self.id,
             KeptOwner {
-                target: self.0,
+                target: Target {
+                    conn: self.menu.conn(),
+                    id: self.id,
+                },
                 value,
             },
         );
     }
 }
 
-fn rollback_kept_owner(kept: KeptOwner, game: &mut ServerGame<'_>) {
-    let Some(menus) = game
-        .server
-        .lan
-        .as_mut()
-        .and_then(|h| h.menus.get_mut(&kept.target.conn))
-    else {
+fn rollback_kept_owner(
+    kept: KeptOwner,
+    game: &mut ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+) {
+    let Some(menus) = game.guest_menus_mut(lp, kept.target.conn) else {
         return;
     };
     menus.crafting.inventory.restore(kept.value);
 }
 
-pub(in crate::game) fn rollback_in(mut journal: Journal, game: &mut ServerGame<'_>) {
+pub(in crate::game) fn rollback_in(
+    mut journal: Journal,
+    game: &mut ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+) {
     for kept in journal.take_owners() {
-        rollback_kept_owner(kept, game);
+        rollback_kept_owner(kept, game, lp);
     }
     journal.rollback();
 }
@@ -132,15 +142,23 @@ impl<'a, 'g> ActionTarget<GameHost<'a, 'g, ServerGame<'g>>> for ServerDecisionTa
         self.owner_id()
     }
 
-    fn keep(&self, host: &mut GameHost<'a, 'g, ServerGame<'g>>) {
-        self.keep_in(host.game);
+    fn keep(
+        &self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        host: &mut GameHost<'a, 'g, ServerGame<'g>>,
+    ) {
+        self.keep_in(host.game, lp);
     }
 
-    fn capture(&self, host: &GameHost<'a, 'g, ServerGame<'g>>) -> Result<EngineReads, Outcome> {
+    fn capture(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        host: &GameHost<'a, 'g, ServerGame<'g>>,
+    ) -> Result<EngineReads, Outcome> {
         let (owner, menu) = self
-            .read(host.game)
+            .read(host.game, lp)
             .ok_or(Outcome::Stale(StaleReason::MenuInstance))?;
-        if owner.id != self.0.id {
+        if owner.id != self.id {
             return Err(Outcome::Stale(StaleReason::MenuInstance));
         }
         Ok(EngineReads {
@@ -164,11 +182,13 @@ impl<'a, 'g> ActionTarget<GameHost<'a, 'g, ServerGame<'g>>> for ServerDecisionTa
 
     fn validate(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         host: &GameHost<'a, 'g, ServerGame<'g>>,
         reads: &EngineReads,
     ) -> Result<(), Outcome> {
+        self.menu.validate(host.game)?;
         let (owner, menu) = self
-            .read(host.game)
+            .read(host.game, lp)
             .ok_or(Outcome::Stale(StaleReason::MenuInstance))?;
         if owner != reads.owner {
             return Err(Outcome::Stale(StaleReason::MenuInstance));
@@ -179,9 +199,14 @@ impl<'a, 'g> ActionTarget<GameHost<'a, 'g, ServerGame<'g>>> for ServerDecisionTa
         Ok(())
     }
 
-    fn apply(&self, host: &mut GameHost<'a, 'g, ServerGame<'g>>, plan: EnginePlan) {
+    fn apply(
+        &self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        host: &mut GameHost<'a, 'g, ServerGame<'g>>,
+        plan: EnginePlan,
+    ) {
         if let Some(snapshot) = plan.0 {
-            self.edit(host.game, |menu| menu.restore(snapshot))
+            self.edit(host.game, lp, |menu| menu.restore(snapshot))
                 .expect("validated live menu owner");
         }
     }

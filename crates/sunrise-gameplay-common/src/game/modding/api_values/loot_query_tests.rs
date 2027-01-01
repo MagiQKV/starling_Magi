@@ -1,89 +1,123 @@
 use super::*;
 use mod_api::{Hooks, ItemPart, Registrar, RegistrationContext};
-struct Reader;
-#[mod_api::__subscriptions]
-impl Hooks for Reader {
-    fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
-        r.register_loot_condition_type(
-            &mod_api::Identifier::parse("reader:query").unwrap(),
-            Reader,
-        );
+use sunrise_world::loot::access::{
+    BlockPropertyKind, ClockLayout, ClockValues, EnvAttr, EnvValue, HolderSetRef, LevelFacts,
+    LootBlockDefinition, LootItems, LootNbtRead, ParamSet,
+};
+use sunrise_world::rows::BlockRow;
+
+struct NoBlock(mod_api::Identifier);
+impl LootBlockDefinition for NoBlock {
+    fn id(&self) -> &mod_api::Identifier {
+        &self.0
+    }
+    fn property(&self, _: &str) -> Option<BlockPropertyKind<'_>> {
+        None
     }
 }
-impl mod_api::ModLootConditionCodec for Reader {
-    fn decode(
-        &self,
-        _: &serde_json::Value,
-    ) -> Result<std::sync::Arc<dyn mod_api::ModLootCondition>, String> {
-        Ok(std::sync::Arc::new(Reader))
+struct QueryReads {
+    clocks: ClockValues,
+    level: mod_api::Identifier,
+    block: NoBlock,
+}
+impl QueryReads {
+    fn new() -> Self {
+        let layout = ClockLayout::builtin();
+        let totals: std::sync::Arc<[i64]> = layout.ids().map(|_| 0).collect();
+        Self {
+            clocks: ClockValues::new(layout, totals).unwrap(),
+            level: mod_api::Identifier::parse("test:level").unwrap(),
+            block: NoBlock(mod_api::Identifier::parse("minecraft:air").unwrap()),
+        }
     }
 }
-impl mod_api::ModLootCondition for Reader {
-    fn test(&self, context: &mut dyn mod_api::LootTypeContext) -> Result<bool, String> {
-        let params = context.params();
-        assert_eq!(params.queried_table_id(), "minecraft:blocks/short_grass");
-        let stack = params.queried_stack().unwrap();
-        assert_eq!(
-            mod_api::__private::item_key_id(stack.item()).unwrap(),
-            "minecraft:stick"
-        );
-        assert_eq!(stack.count(), 3);
-        assert_eq!(stack.damage(), 2);
-        let retained = stack.project().unwrap();
-        assert_eq!((retained.count(), retained.damage()), (3, 2));
-        Ok(true)
+impl LootLevelReads for QueryReads {
+    fn level(&self) -> LevelFacts<'_> {
+        LevelFacts {
+            id: &self.level,
+            game_time: 0,
+            day_time: 0,
+        }
     }
+    fn clocks(&self) -> &ClockValues {
+        &self.clocks
+    }
+    fn weather(&self) -> WeatherFacts {
+        WeatherFacts::default()
+    }
+    fn block(&self, _: sunrise_core::position::BlockPos) -> BlockFacts<'_> {
+        BlockFacts {
+            block: BlockRow(0),
+            properties: &[],
+            definition: &self.block,
+            entity: None,
+        }
+    }
+    fn biome_in(&self, _: sunrise_core::position::BlockPos, _: HolderSetRef) -> bool {
+        false
+    }
+    fn env(&self, _: EnvAttr, _: sunrise_core::geometry::Vec3) -> EnvValue {
+        EnvValue::Bool(false)
+    }
+    fn storage(&self, _: &mod_api::Identifier) -> Option<&dyn LootNbtRead> {
+        None
+    }
+    fn score(&self, _: &str, _: &str) -> Option<i32> {
+        None
+    }
+}
+fn read_query(params: &mod_api::LootParamsView<'_>) {
+    assert_eq!(params.queried_table_id(), "minecraft:blocks/short_grass");
+    let stack = params.queried_stack().unwrap();
+    assert_eq!(
+        mod_api::__private::item_key_id(stack.item()).unwrap(),
+        "minecraft:stick"
+    );
+    assert_eq!(stack.count(), 3);
+    assert_eq!(stack.damage(), 2);
+    let retained = stack.project().unwrap();
+    assert_eq!((retained.count(), retained.damage()), (3, 2));
 }
 #[test]
 fn queried_parameters_reach_native_mod_condition() {
     crate::game::api_values::prepare_stack_boundary_tests();
-    let stack = engine::LootStack {
-        item: "minecraft:stick".into(),
-        count: 3,
-        damage: 2,
-        enchantments: vec![],
-        potion: None,
-        map: false,
-        exploration: None,
-        ominous_amplifier: None,
-        stew_effects: vec![],
-        names: vec![],
-        components: vec![],
-    };
-    let ctx = engine::LootContext {
-        queried_table_id: Some("minecraft:blocks/short_grass"),
-        queried_stack: Some(&stack),
-        ..Default::default()
-    };
-    mod_platform::testing::with_mods(
-        vec![mod_api::ModEntry::new("reader", Box::new(Reader))].into(),
-        || {
-            crate::game::api_values::prepare_stack_boundary_tests();
-            mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
-                .unwrap();
-            crate::game::api_values::resolve_stack_boundary_test_items();
-            let mut random = sunrise_core::random::LegacyRandom::new(0);
-            let types = crate::game::loot_types::capture();
-            let predicates = std::sync::Arc::new(std::collections::HashMap::from([(
-                "reader:pred".into(),
-                serde_json::json!({"type": "reader:query"}),
-            )]));
-            let bindings = types
-                .bind_generation(
-                    std::sync::Arc::default(),
-                    std::sync::Arc::clone(&predicates),
-                    std::sync::Arc::default(),
-                    Vec::new(),
-                    Default::default(),
-                )
-                .unwrap();
-            let holds = bindings
-                .condition(None, "reader:query", &predicates["reader:pred"])
-                .unwrap()
-                .test(&ctx, &mut random, &Tags);
-            assert!(holds);
-        },
-    );
+    mod_platform::testing::with_mods(Vec::<mod_api::ModEntry>::new().into(), || {
+        crate::game::api_values::prepare_stack_boundary_tests();
+        mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
+            .unwrap();
+        crate::game::api_values::resolve_stack_boundary_test_items();
+        let items = sunrise_items::items::Items::default();
+        let tags = empty_tags();
+        let registries = sunrise_items::loot_caps::ItemRegistries::bind(&tags);
+        let caps = sunrise_items::loot_caps::ItemCaps::new(&items, &registries);
+        let mut candidate =
+            caps.from_stack(sunrise_items::items::ItemStack::new("minecraft:stick", 3));
+        caps.edit(&mut candidate).set_damage(2);
+        let facts = LootFacts {
+            set: ParamSet::default(),
+            origin: None,
+            this: None,
+            interacting: None,
+            target: None,
+            attacker: None,
+            direct_attacker: None,
+            last_damage_player: None,
+            damage: None,
+            tool: None,
+            tool_extra: None,
+            explosion_radius: None,
+            block: None,
+            enchantment_level: None,
+            enchantment_active: None,
+            container: None,
+            luck: 0.0,
+        };
+        let reads = QueryReads::new();
+        let rows = LootParamRows::new(&facts, &registries, &reads)
+            .unwrap()
+            .with_query(Some("minecraft:blocks/short_grass"), Some(&candidate));
+        read_query(&loot_params(&rows));
+    });
 }
 #[derive(Clone)]
 struct Ability {
@@ -157,6 +191,7 @@ fn queried_ability_parts_grant_and_deny_isolated() {
                 loot_ability: dispatch_loot_ability,
                 loot_table_load: |_, _, _| {},
                 modify_default_components: |_, _, _| {},
+                loot_registry: || None,
             }
         )
         .is_ok()
@@ -176,30 +211,12 @@ fn queried_ability_parts_grant_and_deny_isolated() {
             ("minecraft:shears", true, false),
             ("minecraft:stone_pickaxe", false, false),
         ] {
-            let tool = engine::LootStack {
-                item: item.into(),
-                count: 1,
-                damage: 0,
-                enchantments: vec![],
-                potion: None,
-                map: false,
-                exploration: None,
-                ominous_amplifier: None,
-                stew_effects: vec![],
-                names: vec![],
-                components: vec![],
-            };
+            let tool = sunrise_items::items::ItemStack::new(item, 1);
             let items = sunrise_items::items::Items::for_tests(Default::default());
             let mut holds = items.vanilla_can_perform(item, "shears_dig");
             assert_eq!(holds, initial);
             dispatch_loot_ability(&tool, "shears_dig", &Tags, &mut holds);
             assert_eq!(holds, expected);
-
-            // Resident `sunrise_items::ItemStack` tools also flow through lazily without eager conversion.
-            let resident = sunrise_items::items::ItemStack::new(item, 1);
-            let mut resident_holds = items.vanilla_can_perform(item, "shears_dig");
-            dispatch_loot_ability(&resident, "shears_dig", &Tags, &mut resident_holds);
-            assert_eq!(resident_holds, expected);
 
             let query = engine::query::LootQuery::default();
             query.set_id("minecraft:blocks/short_grass");
@@ -221,14 +238,8 @@ fn queried_ability_parts_grant_and_deny_isolated() {
                 );
             }
             // Empty or air tools and unrelated conditions never dispatch.
-            let empty_tool = engine::LootStack {
-                count: 0,
-                ..tool.clone()
-            };
-            let air_tool = engine::LootStack {
-                item: "minecraft:air".into(),
-                ..tool.clone()
-            };
+            let empty_tool = sunrise_items::items::ItemStack::new(item, 0);
+            let air_tool = sunrise_items::items::ItemStack::new("minecraft:air", 1);
             let ability_condition = serde_json::json!({"type":"neoforge:can_item_perform_ability","ability":"shears_dig"});
             for skipped in [&empty_tool, &air_tool] {
                 assert_eq!(

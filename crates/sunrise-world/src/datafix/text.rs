@@ -7,7 +7,7 @@ use super::dynamic::{
 };
 use super::json;
 use super::schema::{Key, Ty, key};
-use sunrise_core::nbt::Tag;
+use sunrise_core::{java_string, java_uri, nbt::Tag, text::parse_java_integer};
 
 pub(super) fn register(out: &mut Vec<(Key, FixFn)>) {
     out.push((key(4290, 0), |cx| cx.each(Ty::TextComponent, unflatten)));
@@ -153,7 +153,7 @@ fn fix_click_event(mut c: Tag) -> Option<Tag> {
         "change_page" => {
             let old = c.get("value").and_then(|v| match as_number(v) {
                 Some(n) => Some(n.int_value()),
-                None => parse_int(&as_string(Some(v), "")),
+                None => parse_java_integer(&as_string(Some(v), "")),
             })?;
             remove(&mut c, "value");
             set(&mut c, "page", Tag::Int(old.max(1)));
@@ -163,53 +163,14 @@ fn fix_click_event(mut c: Tag) -> Option<Tag> {
     Some(c)
 }
 
-/// `Integer.parseInt`.
-fn parse_int(s: &str) -> Option<i32> {
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
 /// `new URI(uri)` succeeds with an http or https scheme.
 fn valid_uri(uri: &str) -> bool {
-    let Some((scheme, rest)) = uri.split_once(':') else {
-        return false;
-    };
-    let mut chars = scheme.chars();
-    let scheme_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    if !scheme_ok || rest.is_empty() {
-        return false;
-    }
-    // Characters java.net.URI refuses anywhere, and escapes it checks.
-    let bytes: Vec<char> = rest.chars().collect();
-    let mut hashes = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == '%' {
-            if !bytes.get(i + 1).is_some_and(char::is_ascii_hexdigit)
-                || !bytes.get(i + 2).is_some_and(char::is_ascii_hexdigit)
-            {
-                return false;
-            }
-            i += 3;
-            continue;
-        }
-        if c == '#' {
-            hashes += 1;
-        }
-        if c.is_control()
-            || c.is_whitespace()
-            || matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}')
-        {
-            return false;
-        }
-        i += 1;
-    }
-    hashes <= 1 && matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+    java_uri::parse(uri).is_ok_and(|parsed| {
+        parsed.scheme().is_some_and(|scheme| {
+            let lower: String = scheme.chars().map(java_string::to_lower_char).collect();
+            matches!(lower.as_str(), "http" | "https")
+        })
+    })
 }
 
 /// `StringUtil.isAllowedChatCharacter` for every character.
@@ -238,6 +199,21 @@ mod tests {
         let mut c = j(r#"{"text":"a","clickEvent":{"action":"open_url","value":"ftp://x"}}"#);
         hover_and_click_event(&mut c);
         assert_eq!(c, j(r#"{"text":"a"}"#));
+    }
+
+    #[test]
+    fn urls_and_page_numbers_follow_java() {
+        assert!(valid_uri("HTTPS://example.com/a%20b#frag"));
+        assert!(!valid_uri("https://exa mple.com"));
+        assert!(!valid_uri("https://example.com/%zz"));
+        assert!(!valid_uri("mailto:a@b.c"));
+        // `Integer.parseInt` reads other scripts' decimal digits.
+        let mut c = j(r#"{"text":"a","clickEvent":{"action":"change_page","value":"２"}}"#);
+        hover_and_click_event(&mut c);
+        assert_eq!(
+            c.get("click_event").and_then(|e| e.get("page")),
+            Some(&Tag::Int(2))
+        );
     }
 
     #[test]

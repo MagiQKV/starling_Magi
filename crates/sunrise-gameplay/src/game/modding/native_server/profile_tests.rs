@@ -2,9 +2,10 @@ use crate::game::{
     ServerGame,
     server_side::{dedicated::Lists, native_guest_turn_tests::with_guests},
 };
+use mod_api::Players as _;
 use mod_api::{
     Command, CommandArgumentValue, Flow, Hooks, ModEntry, PermissionLevel, PlayerLoginEvent,
-    RegisterCommandsEvent, ServerHost, prelude::ServicesServerHost as _,
+    RegisterCommandsEvent, ServerHost,
 };
 use std::sync::{
     Arc, Mutex,
@@ -14,6 +15,7 @@ use std::sync::{
 use sunrise_command::{Dispatcher, Registries, network::from_packet};
 use sunrise_core::profile::AccountProperty;
 use sunrise_game_data::text::Text;
+use sunrise_gameplay_common::game::SideGame as _;
 use sunrise_gameplay_common::game::{
     Dim, chat_common::ChatCommonGameExt1 as _, execution_role::ExecutionRole, in_own_process,
 };
@@ -67,7 +69,14 @@ impl Hooks for ProfileProbe {
     }
 }
 
-fn with_profile_game(test: impl FnOnce(&mut ServerGame<'_>, &std::path::Path, &Mutex<Seen>)) {
+fn with_profile_game(
+    test: impl FnOnce(
+        &mut ServerGame<'_>,
+        &mut crate::game::server_side::ServerTurn,
+        &std::path::Path,
+        &Mutex<Seen>,
+    ),
+) {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("usercache.json");
     std::fs::write(
@@ -88,7 +97,7 @@ fn with_profile_game(test: impl FnOnce(&mut ServerGame<'_>, &std::path::Path, &M
         || {
             with_guests(|game| {
                 game.server.user_cache = Some(cache);
-                test(game, scratch.path(), &seen);
+                game.with_turn(|game, lp| test(game, lp, scratch.path(), &seen));
             })
         },
     );
@@ -103,7 +112,12 @@ fn profiles_are_available_online_offline_and_before_login() {
     );
 }
 
-fn check_profile_reads(game: &mut ServerGame<'_>, root: &std::path::Path, seen: &Mutex<Seen>) {
+fn check_profile_reads(
+    game: &mut ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+    root: &std::path::Path,
+    seen: &Mutex<Seen>,
+) {
     let host = game.server.lan.as_mut().unwrap();
     Arc::get_mut(&mut host.hub.lan.shared)
         .unwrap()
@@ -120,7 +134,7 @@ fn check_profile_reads(game: &mut ServerGame<'_>, root: &std::path::Path, seen: 
             })
         })
         .unwrap();
-    let players = game.players();
+    let players = game.at_ref(lp);
     let online = players.profile_by_name("gUeSt12").unwrap();
     assert_eq!((online.uuid, online.name), (12, "guest12"));
     assert_eq!(online.properties().next().unwrap().value, "skin");
@@ -148,16 +162,23 @@ fn check_profile_reads(game: &mut ServerGame<'_>, root: &std::path::Path, seen: 
         (false, true, 13, "guest13", PermissionLevel::All),
     ] {
         game.set_allow_commands(allow);
-        game.lan_apply_settings(guest_commands, false);
+        game.lan_apply_settings(lp, guest_commands, false);
         assert_eq!(
-            game.players().profile_permission_level(uuid, name),
+            game.at_ref(lp).profile_permission_level(uuid, name),
             expected
         );
         if let Some(guest) = game.server.lan.as_ref().unwrap().hub.guest(uuid as u32)
             && guest.uuid == uuid
         {
             assert_eq!(
-                PermissionLevel::from_level(i32::from(guest.permission)),
+                PermissionLevel::from_level(i32::from(
+                    game.server
+                        .players
+                        .get(guest.player)
+                        .unwrap()
+                        .mode_view()
+                        .permission
+                )),
                 expected,
                 "hub dispatch permission for {name} (allow={allow}, guest_commands={guest_commands}) must agree with profile_permission_level"
             );
@@ -166,7 +187,7 @@ fn check_profile_reads(game: &mut ServerGame<'_>, root: &std::path::Path, seen: 
 
     game.server.lan.as_mut().unwrap().hub.ops.insert(33, 1);
     assert_eq!(
-        game.players().profile_permission_level(33, "Owner"),
+        game.at_ref(lp).profile_permission_level(33, "Owner"),
         PermissionLevel::Owners,
         "a listed integrated owner is level 4 even with commands off"
     );
@@ -190,15 +211,15 @@ fn check_profile_reads(game: &mut ServerGame<'_>, root: &std::path::Path, seen: 
         autosave: true,
     })));
     assert_eq!(
-        game.players()
+        game.at_ref(lp)
             .profile_permission_level(OFFLINE, "OfflineOp"),
         PermissionLevel::Admins
     );
     assert_eq!(
-        game.players().profile_permission_level(99, "PreviousName"),
+        game.at_ref(lp).profile_permission_level(99, "PreviousName"),
         PermissionLevel::All
     );
-    game.native_player_login(OFFLINE, "OfflineOp", &mut false, &mut None);
+    game.native_player_login(lp, OFFLINE, "OfflineOp", &mut false, &mut None);
     assert_eq!(seen.lock().unwrap().login, Some(PermissionLevel::Admins));
 }
 
@@ -208,12 +229,13 @@ fn failed_join_placement_does_not_populate_user_cache() {
     in_own_process(
         "game::server_side::native_server_server::profile_tests::failed_join_placement_does_not_populate_user_cache",
         || {
-            with_profile_game(|game, root, _| {
+            with_profile_game(|game, lp, root, _| {
                 let conn = 14u32;
                 let uuid = 44u128;
                 game.server.next_entity = game.server.next_entity.max(conn);
                 let (tx, _rx) = mpsc::channel();
-                let guest = Guest::new(
+                let mut guest = Guest::new(
+                    sunrise_sim::lan::TestSlab::new().alloc(),
                     Joined {
                         conn,
                         uuid,
@@ -230,21 +252,53 @@ fn failed_join_placement_does_not_populate_user_cache() {
                     [3.0, 64.0, 5.0],
                     10,
                 );
-                game.server.lan.as_mut().unwrap().hub.guests.push(guest);
+                guest.player = sunrise_sim::lan::PlayerSlab::allocate(
+                    &mut game.server.players,
+                    sunrise_sim::lan::ActorIdentity {
+                        conn: guest.conn,
+                        uuid: guest.uuid,
+                        entity_id: guest.entity_id,
+                        fake: guest.is_fake(),
+                        name: guest.name.as_str().into(),
+                    },
+                )
+                .unwrap();
+                game.server
+                    .players
+                    .get_mut(guest.player)
+                    .unwrap()
+                    .body_parts()
+                    .seed([3.0, 64.0, 5.0]);
+                let lan = game.server.lan.as_mut().unwrap();
+                lan.hub.guests.push(guest, &mut game.server.players);
 
                 // Force `lan_guest_joined` to fail opening the fallback level so placement aborts.
-                let saved_dim = game.common.dim;
+                let saved_dim = lp.common.lv.dim();
                 let saved_resources =
                     std::mem::replace(&mut game.common.options.resources, root.to_path_buf());
                 let saved_test_terrain =
                     std::mem::replace(&mut game.common.options.test_terrain, false);
-                game.common.dim = Dim::Nether;
+                game.adopt_level_dim(lp, Dim::Nether).unwrap();
+                // A legacy owner has no player file: its `Data.Player` snapshot is the only copy.
+                let saved = sunrise_sim::save::Level {
+                    position: Some([3.0, 64.0, 5.0]),
+                    food_exhaustion: 2.5,
+                    player_extra: Some(sunrise_core::nbt::Tag::compound([
+                        ("Fire", sunrise_core::nbt::Tag::Int(15)),
+                        ("Air", sunrise_core::nbt::Tag::Int(111)),
+                    ])),
+                    ..Default::default()
+                };
+                game.server.lan.as_mut().unwrap().owner = Some(crate::game::lan::Owner {
+                    uuid,
+                    saved: Some(Box::new(saved)),
+                });
 
                 let host = game.server.lan.take().unwrap();
                 game.server.lan = game.lan_process_events(
+                    lp,
                     host,
                     [HostEvent::Joined(conn, None)],
-                    &[],
                     [0.5, 64.0, 0.5],
                 );
                 assert!(
@@ -268,18 +322,30 @@ fn failed_join_placement_does_not_populate_user_cache() {
                         .is_none(),
                     "failed join must not write the user cache"
                 );
-                assert!(game.players().profile_by_uuid(uuid).is_none());
-                assert!(game.players().profile_by_name("Unplaced").is_none());
+                assert!(game.at_ref(lp).profile_by_uuid(uuid).is_none());
+                assert!(game.at_ref(lp).profile_by_name("Unplaced").is_none());
+                assert!(
+                    game.server
+                        .lan
+                        .as_ref()
+                        .unwrap()
+                        .owner
+                        .as_ref()
+                        .unwrap()
+                        .saved
+                        .is_some(),
+                    "the owner's snapshot survives an aborted placement"
+                );
 
                 // Once the target level is active, the join places the guest and populates the cache.
-                game.common.dim = saved_dim;
+                game.adopt_level_dim(lp, saved_dim).unwrap();
                 game.common.options.resources = saved_resources;
                 game.common.options.test_terrain = saved_test_terrain;
                 let host = game.server.lan.take().unwrap();
                 game.server.lan = game.lan_process_events(
+                    lp,
                     host,
                     [HostEvent::Joined(conn, None)],
-                    &[],
                     [0.5, 64.0, 0.5],
                 );
                 assert!(
@@ -291,6 +357,17 @@ fn failed_join_placement_does_not_populate_user_cache() {
                         .guest(conn)
                         .unwrap()
                         .placed
+                );
+                use sunrise_sim::lan::PlayerBodies as _;
+                let lan = game.server.lan.as_ref().unwrap();
+                assert!(lan.owner.as_ref().unwrap().saved.is_none());
+                let key = lan.hub.guest(conn).unwrap().player;
+                let body = game.server.players.body_view(key).unwrap();
+                let motion = body.body.motion().expect("the retry built a body");
+                assert_eq!(
+                    (motion.fire_ticks, motion.air, motion.health.food.exhaustion),
+                    (15, 111, 2.5),
+                    "the retried join loads the owner's saved body again"
                 );
                 let cached = game
                     .server
@@ -311,7 +388,7 @@ fn game_profile_arguments_use_the_vanilla_parser_and_deliver_profiles() {
     in_own_process(
         "game::server_side::native_server_server::profile_tests::game_profile_arguments_use_the_vanilla_parser_and_deliver_profiles",
         || {
-            with_profile_game(|game, _, seen| {
+            with_profile_game(|game, lp, _, seen| {
                 let (tx, rx) = mpsc::channel();
                 game.server
                     .lan
@@ -323,9 +400,9 @@ fn game_profile_arguments_use_the_vanilla_parser_and_deliver_profiles() {
                     })
                     .unwrap();
                 game.build_registries();
-                game.register_native_commands();
+                game.register_native_commands(lp);
                 check_client_completion(rx);
-                check_argument_resolution(game, seen);
+                check_argument_resolution(game, lp, seen);
             })
         },
     );
@@ -380,7 +457,11 @@ fn check_client_completion(rx: mpsc::Receiver<Out>) {
     }
 }
 
-fn check_argument_resolution(game: &mut ServerGame<'_>, seen: &Mutex<Seen>) {
+fn check_argument_resolution(
+    game: &mut ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+    seen: &Mutex<Seen>,
+) {
     for (target, key) in [
         ("Missing", "argument.player.unknown"),
         (
@@ -390,7 +471,7 @@ fn check_argument_resolution(game: &mut ServerGame<'_>, seen: &Mutex<Seen>) {
         ("@a[name=Missing]", "argument.entity.notfound.player"),
     ] {
         game.server.chat_capture = Some(Vec::new());
-        assert!(game.perform_native_console_command(&format!("inspect_profile {target}")));
+        assert!(game.perform_native_console_command(lp, &format!("inspect_profile {target}")));
         let output = game.server.chat_capture.take().unwrap();
         assert_eq!(
             output[0].plain(),
@@ -399,8 +480,8 @@ fn check_argument_resolution(game: &mut ServerGame<'_>, seen: &Mutex<Seen>) {
         );
     }
     assert!(seen.lock().unwrap().arguments.is_empty());
-    assert!(game.perform_native_console_command("inspect_profile offlineop"));
-    assert!(game.perform_native_console_command("inspect_profile @a"));
+    assert!(game.perform_native_console_command(lp, "inspect_profile offlineop"));
+    assert!(game.perform_native_console_command(lp, "inspect_profile @a"));
     assert_eq!(
         seen.lock().unwrap().arguments,
         [

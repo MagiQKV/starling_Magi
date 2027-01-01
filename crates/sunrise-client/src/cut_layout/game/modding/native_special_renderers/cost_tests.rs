@@ -35,10 +35,11 @@ const SCENE: [&str; 6] = [
 /// `stack` resolved and submitted as a frame draws an item in the world, into `out`.
 fn draw(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
     stack: &ItemStack,
     out: &mut Vec<Vertex>,
 ) -> ItemRenderState {
-    let state = game.resolve_item(stack, DisplayContext::Gui, None, 0);
+    let state = game.resolve_item(lp, stack, DisplayContext::Gui, None, 0);
     game.submit_item_unlit(&state, glam::Mat4::IDENTITY, LIGHT, out);
     state
 }
@@ -65,6 +66,7 @@ fn give_every_quad_a_sprite(game: &mut sunrise_client_gameplay::game::ClientGame
 /// made and the vertices drawn.
 fn frame(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
     stacks: &[ItemStack],
     out: &mut Vec<Vertex>,
 ) -> (usize, usize) {
@@ -72,7 +74,7 @@ fn frame(
     let ((), started) = sunrise_threads::allocation_count::measure(|| game.begin_frame_draws());
     let ((), drawn) = sunrise_threads::allocation_count::measure(|| {
         for stack in stacks {
-            draw(game, stack, out);
+            draw(game, lp, stack, out);
         }
     });
     (started, drawn)
@@ -122,23 +124,25 @@ fn built_in_scenes_cost_nothing_more_without_a_listener_isolated() {
     fn scene(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) -> (Vec<u8>, usize) {
         let stacks: Vec<ItemStack> = SCENE.iter().map(|id| ItemStack::new(id, 1)).collect();
         give_every_quad_a_sprite(game);
-        let mut out = Vec::new();
-        // Warm the game's caches, then compare steady frames and allocation counts.
-        frame(game, &stacks, &mut out);
-        let first = bytemuck::cast_slice::<Vertex, u8>(&out).to_vec();
-        assert!(!first.is_empty(), "the scene drew nothing");
-        let mut counts = Vec::new();
-        for _ in 1..10 {
-            let (started, drawn) = frame(game, &stacks, &mut out);
-            assert_eq!(started, 0, "the frame's start allocated");
-            assert_eq!(bytemuck::cast_slice::<Vertex, u8>(&out), first);
-            counts.push(drawn);
-        }
-        assert!(
-            counts.windows(2).all(|w| w[0] == w[1]),
-            "a frame allocated more than the one before: {counts:?}"
-        );
-        (first, counts[0])
+        game.with_here(|game, lp| {
+            let mut out = Vec::new();
+            // Warm the game's caches, then compare steady frames and allocation counts.
+            frame(game, lp, &stacks, &mut out);
+            let first = bytemuck::cast_slice::<Vertex, u8>(&out).to_vec();
+            assert!(!first.is_empty(), "the scene drew nothing");
+            let mut counts = Vec::new();
+            for _ in 1..10 {
+                let (started, drawn) = frame(game, lp, &stacks, &mut out);
+                assert_eq!(started, 0, "the frame's start allocated");
+                assert_eq!(bytemuck::cast_slice::<Vertex, u8>(&out), first);
+                counts.push(drawn);
+            }
+            assert!(
+                counts.windows(2).all(|w| w[0] == w[1]),
+                "a frame allocated more than the one before: {counts:?}"
+            );
+            (first, counts[0])
+        })
     }
     let mut unregistered = None;
     crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
@@ -204,6 +208,7 @@ fn special_item_draw_cost() {
         ),
     )]);
     crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
+        game.with_here(|game, lp| {
         // Dirt becomes a special model drawing stone's cube under stone's display transforms.
         let special = game.client.client_pack.item_renderer.decode_definition(
             r#"{"model":{"type":"minecraft:special","base":"minecraft:block/stone","model":{"type":"test:stone"}}}"#,
@@ -225,17 +230,17 @@ fn special_item_draw_cost() {
         );
         let mut out = Vec::new();
         let cube_vertices = {
-            draw(game, &stone, &mut out);
+            draw(game, lp, &stone, &mut out);
             std::mem::take(&mut out).len()
         };
-        draw(game, &dirt, &mut out);
+        draw(game, lp, &dirt, &mut out);
         assert_eq!(out.len(), cube_vertices, "the special draws another shape");
         let mut measure = |what: &str, stack: &ItemStack| {
             let mut times = Vec::with_capacity(SAMPLES);
             for sample in 0..WARM + SAMPLES {
                 out.clear();
                 let start = std::time::Instant::now();
-                std::hint::black_box(draw(game, stack, &mut out));
+                std::hint::black_box(draw(game, lp, stack, &mut out));
                 let elapsed = start.elapsed().as_nanos();
                 if sample >= WARM {
                     times.push(elapsed);
@@ -251,5 +256,6 @@ fn special_item_draw_cost() {
         };
         measure("built_in_model", &stone);
         measure("special_direct_submission", &dirt);
+    });
     });
 }

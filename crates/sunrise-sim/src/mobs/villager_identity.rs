@@ -1,5 +1,5 @@
 //! Borrowed profession names and command-name construction.
-use crate::mobs::{Mob, Species, villager};
+use crate::mobs::{Mob, MobSyncedRef, Species, villager};
 use std::sync::Arc;
 
 /// The vanilla render name used by the existing numeric profession adapter.
@@ -7,12 +7,12 @@ pub fn profession_id(index: u8) -> &'static str {
     villager::profession(index).id.as_str()
 }
 
-pub fn command_name(mob: &Mob) -> crate::text::Text {
-    if let Some(text) = &mob.custom_name_text {
-        return crate::scoreboard::remove_click_events(text);
-    }
-    if let Some(name) = &mob.custom_name {
-        return crate::text::Text::literal(name);
+pub fn command_name(mob: &Mob, synced: MobSyncedRef<'_>) -> crate::text::Text {
+    if let Some(text) = synced
+        .custom_name()
+        .and_then(crate::entity_nbt::decode_custom_name_text)
+    {
+        return crate::scoreboard::remove_click_events(&text);
     }
     // Villager.getTypeName returns its registered profession's name.
     if mob.species() == Species::Villager {

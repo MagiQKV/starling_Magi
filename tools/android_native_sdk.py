@@ -218,7 +218,7 @@ def horizon_fixes(ids: list[str], profile: str, ndk: Path, sdkdir: Path, abi: st
     (tools/android_compat/fixes.py) and builds again, a few rounds at most. The build after it is the real one."""
     sys.path.insert(0, str(COMPAT.parent))
     import fixes  # noqa: E402
-    for round_ in range(1, 5):
+    for round_ in range(1, 9):
         built, output = build_apk.build_library(profile, ndk, sdkdir, abi, packages, messages=True, check=check)
         if built:
             return
@@ -347,6 +347,13 @@ def patch_tool() -> Path:
     return target / "release" / "sunrise-android-patch"
 
 
+def names_crate(text: str, name: str) -> bool:
+    """Whether Rust source uses a crate: `name::...`, `use name as other`, `use name;` or `extern crate name`
+    (sunrise-client-gameplay's root has `pub use sunrise_theme as theme;`)."""
+    word = re.escape(name)
+    return re.search(rf"\b{word}\s*::|\buse\s+(?:::)?\s*{word}\b|\bextern\s+crate\s+{word}\b", text) is not None
+
+
 def patched(set_id: str, mixins: list[dict], folder: Path, commit: str, abi: str) -> list[tuple[str, str]] | None:
     """The patch crates of the `[native.*]` rows of every mod in `mixins`, made in one run of the tool as Sunrise's
     desktop makes them: rows of several mods on one function go into one copy of it. Each crate is a workspace
@@ -390,10 +397,13 @@ def patched(set_id: str, mixins: list[dict], folder: Path, commit: str, abi: str
         dest = folder / f"{set_id}-patched-{name}"
         shutil.copytree(Path(result["dir"]) / name, dest)
         # The generator re-exports every module of the copied ones, a test module too (`native_hooks`'s
-        # `*_tests`, `#![cfg(test)]` inside), which the game built for a phone doesn't have.
+        # `*_tests`, `#![cfg(test)]` inside), which the game built for a phone doesn't have. The game's own
+        # `game_tests` and `register_game_tests` (vanilla's game-test framework) are no such thing and stay: left
+        # out, a mod with a row in sunrise-gameplay's server code failed ("unresolved import
+        # `server_side::game_tests`", No Way 1.4.1, 2026-12-19).
         lib = dest / "src" / "lib.rs"
         kept = [line for line in lib.read_text(encoding="utf-8").splitlines(keepends=True)
-                if not re.fullmatch(r"\s*pub use ::sunrise_\w+(::\w+)*_tests;\s*", line)]
+                if not TEST_MODULE.fullmatch(line)]
         lib.write_bytes(game_calls("".join(kept)).encode("utf-8"))
         text = "".join(f.read_text(encoding="utf-8") for f in (dest / "src").rglob("*.rs"))
         package_name = f"smod-{set_id}-patched-{name}"
@@ -409,7 +419,7 @@ def patched(set_id: str, mixins: list[dict], folder: Path, commit: str, abi: str
                 lines.append(f'{other} = {{ path = "{(folder / f"{set_id}-patched-{other}").as_posix()}", '
                              f'package = "smod-{set_id}-patched-{other}" }}')
         for lib_name, path in sorted(libraries.items()):
-            if re.search(r"\b" + re.escape(lib_name) + r"\s*::", text):
+            if names_crate(text, lib_name):
                 package = tomllib.loads((path / "Cargo.toml").read_text())["package"]["name"]
                 # No default features: the APK's own build (crates/sunrise-android) names the game's, and the
                 # defaults would bring the desktop's (controllers: hidapi, libudev).
@@ -418,7 +428,7 @@ def patched(set_id: str, mixins: list[dict], folder: Path, commit: str, abi: str
                              f'default-features = false{features} }}')
         for package, spec in sorted(external.items()):
             ext = package.replace("-", "_")
-            if ext in libraries or not re.search(r"\b" + re.escape(ext) + r"\s*::", text):
+            if ext in libraries or not names_crate(text, ext):
                 continue
             if isinstance(spec, str):
                 spec = {"version": spec}
@@ -431,6 +441,8 @@ def patched(set_id: str, mixins: list[dict], folder: Path, commit: str, abi: str
     return result["installs"], crates
 
 
+# A patch crate's re-export of one of the game's test modules (`patched` leaves these out).
+TEST_MODULE = re.compile(r"\s*pub use ::sunrise_\w+(::\w+)*(?<!game)_tests;\s*")
 HORIZON_CRATE = re.compile(r"\bhorizon_(?=[a-z])")
 # Horizon's mod API names over Sunrise's (tools/android_compat/starling_compat.rs), put in a mod made for Horizon.
 COMPAT = ROOT / "tools" / "android_compat" / "starling_compat.rs"

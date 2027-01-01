@@ -5,6 +5,7 @@
 use crate::{
     crafting::Ingredient,
     enchant::Enchantments,
+    fast_hash::{FxHashMap, FxHashSet},
     item_data::{self, Levels},
     items::{ItemStack, Items},
 };
@@ -17,7 +18,7 @@ mod models;
 #[cfg(test)]
 mod recipe_load_tests;
 pub use models::{AnvilResult, EnchantmentRow};
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 /// `PlayerHeadItem.getName`: a player head whose profile has a name is titled
 /// after it.
@@ -844,7 +845,7 @@ pub fn grindstone_xp_base(
     from(input) + from(additional)
 }
 /// `getExperienceAmount`'s roll of the sum: `half + nextInt(half)`.
-pub fn grindstone_xp_roll(amount: i32, random: &mut LegacyRandom) -> u32 {
+pub fn grindstone_xp_roll(amount: i32, random: &mut impl RandomSource) -> u32 {
     if amount > 0 {
         let half = (f64::from(amount) / 2.0).ceil() as i32;
         (half + random.next_int_bound(half).unwrap_or(0)) as u32
@@ -855,7 +856,7 @@ pub fn grindstone_xp_roll(amount: i32, random: &mut LegacyRandom) -> u32 {
 /// Experience from the grindstone result slot's `getExperienceAmount`.
 pub fn grindstone_experience(
     e: &Enchantments,
-    random: &mut LegacyRandom,
+    random: &mut impl RandomSource,
     input: Option<&ItemStack>,
     additional: Option<&ItemStack>,
 ) -> u32 {
@@ -871,8 +872,8 @@ pub struct StationRecipes {
     pub stonecutting: Vec<Stonecutting>,
     /// What mods added to the smithing slots' property sets (template, base,
     /// addition).
-    smithing_additions: [HashSet<String>; 3],
-    item_limits: std::collections::HashMap<Arc<str>, (u32, u32)>,
+    smithing_additions: [FxHashSet<String>; 3], // LOOKUP
+    item_limits: FxHashMap<Arc<str>, (u32, u32)>, // LOOKUP
 }
 impl StationRecipes {
     /// These tables with `stonecutting` in place of their own stonecutter list.
@@ -911,7 +912,7 @@ impl StationRecipes {
             sources
                 .property_additions
                 .get(key)
-                .cloned()
+                .map(|set| set.iter().cloned().collect::<FxHashSet<String>>()) // ORDER-FREE: copied into a set
                 .unwrap_or_default()
         };
         Self {

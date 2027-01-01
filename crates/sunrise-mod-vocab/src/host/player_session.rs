@@ -7,7 +7,7 @@ use crate::*;
 #[sunrise_mod_api_macros::host_area]
 pub trait PlayerSessionBackend {
     /// Side: server.
-    /// The IP address the player connects from, without the port. Displaced connected
+    /// The IP address the player connects from, without the port. Suspended connected
     /// players keep their address; an acting player with no known connection
     /// has an empty address. None for a stale or unavailable player. The text
     /// borrows the host; copy it only to keep it beyond that borrow.
@@ -16,7 +16,7 @@ pub trait PlayerSessionBackend {
     /// The client-supplied host and port from this connection's login handshake,
     /// distinct from the peer IP, after any `player_handshake` rewrite. Only the host text
     /// before the first NUL is kept.
-    /// A transfer uses the new connection's handshake. Displaced online players
+    /// A transfer uses the new connection's handshake. Suspended online players
     /// keep this value. It borrows the host; clone it if it must outlive that
     /// borrow. This is not a verified destination or necessarily the name the
     /// player originally entered.
@@ -30,18 +30,18 @@ pub trait PlayerSessionBackend {
     fn player_virtual_host(&self, player: PlayerRef) -> Option<&VirtualHost>;
     /// Side: server.
     /// The stable name of a connected or acting player, borrowed from the host.
-    /// None for a stale or unavailable player; displaced online players retain their identity.
+    /// None for a stale or unavailable player; suspended online players retain their identity.
     fn player_name(&self, player: PlayerRef) -> Option<&str>;
     /// Side: server.
     /// `Player.getGameProfile()`: the UUID, name and login properties (skin
     /// `textures` included) of a connected or acting player, borrowed from the host.
-    /// Displaced online players keep their profile. An offline-mode player has no
+    /// Suspended online players keep their profile. An offline-mode player has no
     /// properties. None for a stale or unavailable player.
     fn player_profile(&self, player: PlayerRef) -> Option<GameProfile<'_>>;
     /// Side: both.
     /// The player's permission level, 0 to 4 (`Player.permissions()`,
     /// `PlayerList.getProfilePermissions`): an op's level, the
-    /// single-player owner's 4 with commands allowed. A displaced connected
+    /// single-player owner's 4 with commands allowed. A suspended connected
     /// player keeps their permission level even while their body is unavailable.
     /// On a client, the local player's level as the server last sent it (entity events 24 to
     /// 28, `LocalPlayer.setPermissions`), so a mod can tell whether a command it would send
@@ -78,7 +78,7 @@ pub trait PlayerSessionBackend {
     fn player_persistent_data(&self, player: PlayerRef) -> Option<&Compound>;
     /// Side: both.
     /// The brand the player's client announced when it connected (`ServerPlayer.clientBrand`),
-    /// empty when it sent none. Displaced connected players keep theirs; an acting player with
+    /// empty when it sent none. Suspended connected players keep theirs; an acting player with
     /// no known connection has an empty one. None for a stale or unavailable player.
     /// The brand borrows the host.
     fn player_client_brand(&self, player: PlayerRef) -> Option<&str>;
@@ -90,7 +90,7 @@ pub trait PlayerSessionBackend {
     /// `Sunrise` is returned only when Sunrise's negotiation ran and matched — never from the
     /// self-declared `minecraft:brand` string ([`PlayerRef::client_brand`]). Kept across
     /// reconfiguration until a new negotiation completes, kept for disconnect callbacks
-    /// (`player_logged_out`), and displaced online players keep theirs. Returns `None` on a
+    /// (`player_logged_out`), and suspended online players keep theirs. Returns `None` on a
     /// client, before the first negotiation finishes, for a stale or offline player, or for a
     /// connectionless fake player.
     fn player_connection_type(&self, player: PlayerRef) -> Option<ConnectionType>;
@@ -135,7 +135,7 @@ pub trait PlayerSessionBackend {
     /// Side: server.
     /// `ServerPlayer.getPostEffects`: the ordered list of post-effect identifiers currently
     /// active on this player (shared with `/posteffect`, persisted with playerdata, and synced
-    /// to their client via `ClientboundPostEffectsPacket`). Works for parked, acting, displaced
+    /// to their client via `ClientboundPostEffectsPacket`). Works for resting, acting, suspended
     /// and fake players. Refuses with `PlayerWorldRefusal`: `Client` on a client, and `Stale`
     /// for a stale or offline player.
     fn player_post_effects(&self, player: PlayerRef)
@@ -217,7 +217,7 @@ pub trait PlayerSessionBackendMut {
     /// if not already present, marks the list dirty so the server sends
     /// `ClientboundPostEffectsPacket` at the end of the player's tick, and returns `Ok(true)`.
     /// Returns `Ok(false)` without marking dirty when `effect` is already active. Works for
-    /// parked, acting, displaced and fake players; shares state with `/posteffect`. Refuses
+    /// resting, acting, suspended and fake players; shares state with `/posteffect`. Refuses
     /// with `PlayerWorldRefusal`: `Client` on a client, and `Stale` for a stale or offline
     /// player.
     fn player_add_post_effect(
@@ -229,7 +229,7 @@ pub trait PlayerSessionBackendMut {
     /// `ServerPlayer.removePostEffect`: removes `effect` from the player's active post-effect
     /// list, marks the list dirty for `ClientboundPostEffectsPacket` at the end of the player's
     /// tick, and returns `Ok(true)`. Returns `Ok(false)` without marking dirty when `effect`
-    /// was not active. Works for parked, acting, displaced and fake players. Refuses with
+    /// was not active. Works for resting, acting, suspended and fake players. Refuses with
     /// `PlayerWorldRefusal`: `Client` on a client, and `Stale` for a stale or offline player.
     fn player_remove_post_effect(
         &mut self,
@@ -240,7 +240,7 @@ pub trait PlayerSessionBackendMut {
     /// `ServerPlayer.clearPostEffects`: clears every active post effect on the player, marks
     /// the list dirty for `ClientboundPostEffectsPacket` at the end of the player's tick, and
     /// returns `Ok(true)`. Returns `Ok(false)` without marking dirty when the list was already
-    /// empty. Works for parked, acting, displaced and fake players. Refuses with
+    /// empty. Works for resting, acting, suspended and fake players. Refuses with
     /// `PlayerWorldRefusal`: `Client` on a client, and `Stale` for a stale or offline player.
     fn player_clear_post_effects(&mut self, player: PlayerRef) -> Result<bool, PlayerWorldRefusal>;
 }

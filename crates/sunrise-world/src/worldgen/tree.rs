@@ -224,8 +224,8 @@ impl FeatureSize {
 
 #[derive(Clone, Debug)]
 struct MangroveRoots {
-    can_grow_through: Arc<BTreeSet<BlockStateId>>,
-    muddy_roots_in: Arc<BTreeSet<BlockStateId>>,
+    can_grow_through: Arc<BTreeSet<BlockStateId>>, // LOOKUP
+    muddy_roots_in: Arc<BTreeSet<BlockStateId>>,   // LOOKUP
     muddy_roots_provider: BlockStateProvider,
     max_root_width: i32,
     max_root_length: i32,

@@ -55,19 +55,25 @@ pub(in crate::game) use sunrise_sim::lan::server_effects::BlastEffects;
 impl ServerGame<'_> {
     /// The damage type the blast deals: the mod's, else `DamageSources.explosion`'s
     /// (`minecraft:player_explosion` for a caused blast).
-    pub(in crate::game::server_side) fn blast_damage_type(&self) -> &'static str {
-        match self.server.combat.0.blast_settings.damage {
+    pub(in crate::game::server_side) fn blast_damage_type(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> &'static str {
+        match lp.pl.combat.0.blast_settings.damage {
             Some(damage) => damage.name,
             None => sunrise_gameplay_common::game::creatures::damage_type(
                 DamageKind::Explosion,
-                self.blast_attacker().is_some(),
+                self.blast_attacker(lp).is_some(),
             ),
         }
     }
     /// The mobs' side of `blast_damage_type`: the mod's type, else the
     /// explosion kind, which tells a caused blast by its attacker.
-    pub(in crate::game::server_side) fn blast_damage_kind(&self) -> DamageKind {
-        let damage = self.server.combat.0.blast_settings.damage;
+    pub(in crate::game::server_side) fn blast_damage_kind(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> DamageKind {
+        let damage = lp.pl.combat.0.blast_settings.damage;
         damage.map_or(DamageKind::Explosion, DamageKind::Named)
     }
     /// What a ray's step through block `name` takes and whether the block is
@@ -80,15 +86,16 @@ impl ServerGame<'_> {
     /// usual rule. The rays and every resistance read take it from here.
     pub(in crate::game::server_side) fn blast_calculator_step(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         name: &str,
     ) -> Option<(Option<f32>, bool)> {
-        let settings = &self.server.combat.0.blast_settings;
+        let settings = &lp.pl.combat.0.blast_settings;
         if let (None, SourceCalculator::PortalProof) =
             (&settings.calculator, &settings.source_calculator)
         {
             return (name == "minecraft:nether_portal").then_some((None, true));
         }
-        let immune = self.blast_simple_calculator()?.immune.as_ref()?;
+        let immune = self.blast_simple_calculator(lp)?.immune.as_ref()?;
         let taken = if immune.contains(name) {
             Some(IMMUNE_RESISTANCE)
         } else {
@@ -99,35 +106,51 @@ impl ServerGame<'_> {
     /// The blast's `SimpleExplosionDamageCalculator`: the mod's when it
     /// passes one, which replaces every rule of the source's, else a wind
     /// charge's own. None for the default and portal-proof calculators.
-    fn blast_simple_calculator(&self) -> Option<&BlastCalculator> {
-        let settings = &self.server.combat.0.blast_settings;
+    fn blast_simple_calculator<'a>(
+        &self,
+        lp: &'a crate::game::server_side::ServerTurn,
+    ) -> Option<&'a BlastCalculator> {
+        let settings = &lp.pl.combat.0.blast_settings;
         match (&settings.calculator, &settings.source_calculator) {
             (Some(c), _) | (None, SourceCalculator::WindCharge(c)) => Some(c),
             _ => None,
         }
     }
     /// `shouldBlockExplode`: false when the calculator explodes no blocks.
-    pub(in crate::game::server_side) fn blast_explodes_blocks(&self) -> bool {
-        let calculator = self.blast_simple_calculator();
+    pub(in crate::game::server_side) fn blast_explodes_blocks(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> bool {
+        let calculator = self.blast_simple_calculator(lp);
         calculator.is_none_or(|c| c.explodes_blocks)
     }
     /// `shouldDamageEntity`: false for a wind charge's calculator.
-    pub(in crate::game::server_side) fn blast_damages_entities(&self) -> bool {
-        let calculator = self.blast_simple_calculator();
+    pub(in crate::game::server_side) fn blast_damages_entities(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> bool {
+        let calculator = self.blast_simple_calculator(lp);
         calculator.is_none_or(|c| c.damages_entities)
     }
     /// `getKnockbackMultiplier`: 1 by default; a simple calculator's (a wind
     /// charge's 1.22 or 1), or 0 for a flying player (`Abilities.flying`).
-    pub(in crate::game::server_side) fn blast_knockback(&self, flying_player: bool) -> f32 {
-        match self.blast_simple_calculator() {
+    pub(in crate::game::server_side) fn blast_knockback(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        flying_player: bool,
+    ) -> f32 {
+        match self.blast_simple_calculator(lp) {
             Some(_) if flying_player => 0.0,
             Some(c) => c.knockback,
             None => 1.0,
         }
     }
     /// What players see and hear of the blast.
-    pub(in crate::game::server_side) fn blast_effects(&self) -> BlastEffects {
-        match &self.server.combat.0.blast_settings.effects {
+    pub(in crate::game::server_side) fn blast_effects(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> BlastEffects {
+        match &lp.pl.combat.0.blast_settings.effects {
             Some(effects) => (**effects).clone(),
             None => BlastEffects::default(),
         }

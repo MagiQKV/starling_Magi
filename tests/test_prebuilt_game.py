@@ -989,7 +989,7 @@ class AllocatorSelectionTests(unittest.TestCase):
         for platform in ("win32", "darwin"):
             self.assertEqual(prebuilt_game.cargo_features(False, platform), ["--features", "system-allocator"])
             self.assertEqual(prebuilt_game.cargo_features(True, platform),
-                             ["--no-default-features", "--features", "system-allocator"])
+                             ["--no-default-features", "--features", "sunrise-extras", "--features", "system-allocator"])
 
     def test_sdk_build_refuses_an_output_that_overlaps_its_target_folder(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1028,7 +1028,8 @@ class AllocatorSelectionTests(unittest.TestCase):
 
     def test_linux_keeps_mimalloc(self):
         self.assertEqual(prebuilt_game.cargo_features(False, "linux"), [])
-        self.assertEqual(prebuilt_game.cargo_features(True, "linux"), ["--no-default-features"])
+        self.assertEqual(prebuilt_game.cargo_features(True, "linux"),
+                         ["--no-default-features", "--features", "sunrise-extras"])
 
     def test_build_uses_explicit_host_target_and_target_dynamic_flags(self):
         class Captured(Exception):

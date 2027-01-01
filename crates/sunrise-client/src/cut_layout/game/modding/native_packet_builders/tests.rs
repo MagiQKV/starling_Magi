@@ -25,6 +25,7 @@ fn client_host_hashes_plain_stacks_with_added_and_removed_components() {
         return;
     }
     with_client_game(|game| {
+        game.with_here(|game, lp| {
         let mut stack =
             mod_api::ItemStack::new(mod_api::__private::item_key("minecraft:stick").unwrap(), 3)
                 .unwrap();
@@ -43,17 +44,17 @@ fn client_host_hashes_plain_stacks_with_added_and_removed_components() {
             ..Default::default()
         };
         let (client, _server) = Pipe::pair();
-        game.connect_local(client, "PacketBuilder").unwrap();
+        game.connect_local(lp, client, "PacketBuilder").unwrap();
         game.client.remote.as_mut().unwrap().builtin = std::sync::Arc::new(Builtin::parse(r#"{"minecraft:item":{"entries":{"minecraft:stick":{"protocol_id":4}}},"minecraft:data_component_type":{"entries":{"minecraft:damage":{"protocol_id":3},"minecraft:lore":{"protocol_id":11}}}}"#).unwrap());
         let attack =
-            NetworkClientHost::build_play_packet(game, &PlayPacketRequest::Attack { entity: 7 })
+            NetworkClientHost::build_play_packet(&sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }, &PlayPacketRequest::Attack { entity: 7 })
                 .unwrap();
         assert_eq!(attack.id.to_string(), "minecraft:attack");
         assert_eq!(
             Serverbound::decode(sb::ATTACK, &attack.body).unwrap(),
             Serverbound::Attack(Attack { id: 7 })
         );
-        let got = NetworkClientHost::container_click(game, &request).unwrap();
+        let got = NetworkClientHost::container_click(&sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }, &request).unwrap();
         let network = Stack {
             added: vec![(3, Component::Int(7))],
             removed: vec![11],
@@ -75,11 +76,12 @@ fn client_host_hashes_plain_stacks_with_added_and_removed_components() {
         assert_eq!(got.body, reader.rest());
         request.changed_slots = vec![(36, None); 129];
         assert_eq!(
-            NetworkClientHost::container_click(game, &request),
+            NetworkClientHost::container_click(&sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp }, &request),
             Err(PacketBuildError::TooManyChangedSlots {
                 packet: "container_click".into(),
                 field: "changed_slots".into()
             })
         );
+    });
     });
 }

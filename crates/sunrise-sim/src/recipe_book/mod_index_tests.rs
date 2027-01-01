@@ -83,6 +83,28 @@ fn each_search_contains_exactly_its_books_categories() {
     );
 }
 #[test]
+fn tabs_follow_declared_order_not_category_id() {
+    let declared = vec![
+        category("demo:pot", "demo:z_first"),
+        category("demo:oven", "demo:breads"),
+        category("demo:pot", "demo:m_second"),
+        category("demo:pot", "demo:a_third"),
+    ];
+    let key = declared[0].book.clone();
+    let expected = ["demo:z_first", "demo:m_second", "demo:a_third"];
+    let index = ModBookIndex::build(declared, &Resources).unwrap();
+    assert_eq!(index.search_categories("demo:pot"), expected);
+    assert_eq!(
+        index
+            .panel("demo:pot", &key)
+            .unwrap()
+            .categories()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+#[test]
 fn invalid_declarations_refuse_the_whole_generation() {
     let valid = category("demo:pot", "demo:soups");
     for id in [

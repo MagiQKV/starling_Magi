@@ -1,0 +1,2 @@
+ids = ["method:WorldgenHost::block_in_tag"]
+why = "Worldgen hooks and parts can test a block's tag membership on server worldgen workers and server-thread worldgen callbacks without a position, chunk read, or live Host: `WorldgenHost::block_in_tag(block, tag)` matches vanilla's `BlockState.is(TagKey)` against the owning server's merged block tags, defaulting an omitted namespace to `minecraft`, returning `Some(false)` for missing, empty, or malformed tag names, and `None` when block tags are not loaded or `block` cannot be resolved."

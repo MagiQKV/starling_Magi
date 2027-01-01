@@ -281,9 +281,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
     quote!(#implementation #inherent #export).into()
 }
 
-/// Generate the defaults of a host area trait. Methods marked `#[decline_unavailable]`
-/// do nothing or return `false`, according to their return type. Others panic if unimplemented.
-/// The same declarations drive game forwarders in the build-time API generator.
+/// Generate the defaults of a host area trait, keeping written bodies, declining `#[decline_unavailable]` methods (`()`, `false`, `None`, or `Err(NoBackend::no_backend())`), and panicking on unimplemented ones; the same declarations drive game forwarders in the build-time API generator.
 /// A backend trait may carry `#[table_backend("path")]`: the game answers its reads from the
 /// borrowed view at `path`, which implements the trait, and `Game` forwards to it. Methods can
 /// opt out of generated conversion in either direction with `#[forward_api_inputs]` or
@@ -351,12 +349,31 @@ pub fn host_area(_attribute: TokenStream, input: TokenStream) -> TokenStream {
             Some(Err(error)) => return error.to_compile_error().into(),
         };
         if let Some(path) = published {
+            if method.default.is_some() {
+                return syn::Error::new_spanned(
+                    &method.sig,
+                    "#[published] cannot be combined with a manual default body",
+                )
+                .to_compile_error()
+                .into();
+            }
             let args = method.sig.inputs.iter().filter_map(|arg| match arg {
                 syn::FnArg::Typed(arg) => Some(arg.pat.clone()),
                 syn::FnArg::Receiver(_) => None,
             });
             method.default = Some(syn::parse_quote!({ crate::__private::#path(#(#args),*) }));
             method.semi_token = None;
+            continue;
+        }
+        if method.default.is_some() {
+            if decline {
+                return syn::Error::new_spanned(
+                    &method.sig,
+                    "#[decline_unavailable] cannot be combined with a manual default body",
+                )
+                .to_compile_error()
+                .into();
+            }
             continue;
         }
         method.default = Some(if decline {
@@ -370,10 +387,40 @@ pub fn host_area(_attribute: TokenStream, input: TokenStream) -> TokenStream {
                 {
                     syn::parse_quote!({ false })
                 }
+                syn::ReturnType::Type(_, ty)
+                    if matches!(
+                        ty.as_ref(),
+                        syn::Type::Path(path)
+                            if path.qself.is_none()
+                                && path
+                                    .path
+                                    .segments
+                                    .last()
+                                    .is_some_and(|seg| seg.ident == "Option")
+                    ) =>
+                {
+                    syn::parse_quote!({ None })
+                }
+                syn::ReturnType::Type(_, ty)
+                    if matches!(
+                        ty.as_ref(),
+                        syn::Type::Path(path)
+                            if path.qself.is_none()
+                                && path
+                                    .path
+                                    .segments
+                                    .last()
+                                    .is_some_and(|seg| seg.ident == "Result")
+                    ) =>
+                {
+                    syn::parse_quote!({
+                        ::core::result::Result::Err(crate::NoBackend::no_backend())
+                    })
+                }
                 output => {
                     return syn::Error::new_spanned(
                         output,
-                        "#[decline_unavailable] requires no return value or a bool return value",
+                        "#[decline_unavailable] requires (), bool, Option, or Result return type",
                     )
                     .to_compile_error()
                     .into();

@@ -1,5 +1,4 @@
-//! Opt-in measurements of this PR's send strategies, with identical inputs and packet checks.
-//! See docs/performance/tracker-send.md. Normal tests and `--ignored` alone do not measure.
+//! Opt-in K9 tracker tick benchmark; normal tests and `--ignored` alone do not measure.
 
 use super::*;
 use std::time::{Duration, Instant};
@@ -10,60 +9,57 @@ static ALLOCATOR: sunrise_threads::GameAllocator = sunrise_threads::GAME_ALLOCAT
 
 struct Scene {
     level: Entities,
-    entities: Vec<EntityState>,
+    fixture: TrackFixture,
     trackers: Vec<Tracker>,
     out: Vec<Vec<super::super::Body>>,
-    chunks: crate::fast_hash::FxHashSet<(i32, i32)>,
-    active: Vec<usize>,
+    chunks: crate::fast_hash::FxHashSet<(i32, i32)>, // LOOKUP
 }
 
 impl Scene {
-    fn new(viewers: usize, entities: usize, parallel: bool) -> Self {
-        let level = Entities {
-            send_apart_always: Some(parallel),
-            ..Entities::default()
-        };
+    fn new(viewers: usize, entities: usize) -> Self {
         Self {
-            level,
-            entities: (0..entities)
-                .map(|i| EntityState {
-                    id: i as i32 + 1,
-                    uuid: i as u128 + 1,
-                    kind: if i < viewers {
-                        "minecraft:player"
-                    } else {
-                        "minecraft:zombie"
-                    }
-                    .into(),
-                    position: [(i % 8) as f64, 64.0, ((i / 8) % 8) as f64],
-                    on_ground: true,
-                    ..EntityState::default()
-                })
-                .collect(),
+            level: Entities::default(),
+            fixture: TrackFixture {
+                rows: (0..entities)
+                    .map(|i| {
+                        let kind = if i < viewers {
+                            entity_types::PLAYER
+                        } else {
+                            entity_types::ZOMBIE
+                        };
+                        let mut row = FixtureRow::new(i as i32 + 1, i as u128 + 1, kind).at([
+                            (i % 8) as f64,
+                            64.0,
+                            ((i / 8) % 8) as f64,
+                        ]);
+                        row.on_ground = true;
+                        row
+                    })
+                    .collect(),
+                riding: Riding::default(),
+            },
             trackers: (0..viewers).map(|_| Tracker::default()).collect(),
             out: vec![Vec::new(); viewers],
             chunks: (-2..=2)
                 .flat_map(|x| (-2..=2).map(move |z| (x, z)))
                 .collect(),
-            active: (0..entities).collect(),
         }
     }
 
-    fn step(&mut self, tick: usize, send_only: bool) -> Duration {
-        for (i, e) in self.entities.iter_mut().enumerate() {
-            e.position[0] = (i % 8) as f64 + (tick % 64) as f64 / 32.0;
-            e.yaw = (tick % 120) as f32 * 3.0;
-            e.head_yaw = e.yaw;
+    fn step(&mut self, tick: usize) -> Duration {
+        for (i, row) in self.fixture.rows.iter_mut().enumerate() {
+            row.position[0] = (i % 8) as f64 + (tick % 64) as f64 / 32.0;
+            row.yaw = (tick % 120) as f32 * 3.0;
+            row.head_yaw = row.yaw;
         }
         // Full-tick samples include a receiver pairing again, as on a respawn.
-        if !send_only && tick.is_multiple_of(8) {
+        if tick.is_multiple_of(8) {
             let index = tick % self.trackers.len();
             self.trackers[index] = Tracker::default();
         }
         for out in &mut self.out {
             out.clear();
         }
-        let refs: Vec<_> = self.entities.iter().collect();
         let mut viewers: Vec<_> = self
             .trackers
             .iter_mut()
@@ -79,25 +75,24 @@ impl Scene {
                 spectator: false,
                 permission: 0,
                 moved: true,
-                position: self.entities[i].position,
+                position: self.fixture.rows[i].position,
                 view_distance: 10,
                 chunks: &self.chunks,
                 tracker,
                 out,
             })
             .collect();
-        let riding = Riding::default();
+        let keys = self.fixture.keys();
+        let codec_context = sunrise_mod_runtime::attachments::SharedCodecContext::empty();
         let started = Instant::now();
-        if !send_only {
-            self.level
-                .tick(&refs, &riding, &mut viewers, None, |_| Some(5));
-        } else if self.level.send_apart_always == Some(true) {
-            self.level
-                .send_on_threads(&refs, &riding, &mut viewers, &self.active, None);
-        } else {
-            self.level
-                .send_in_order(&refs, &riding, &mut viewers, &self.active, None);
-        }
+        self.level.tick_with_context(
+            &keys,
+            &mut self.fixture,
+            &codec_context,
+            &mut viewers,
+            None,
+            |_, _| Some(5),
+        );
         started.elapsed()
     }
 
@@ -129,10 +124,6 @@ fn tracker_send_benchmark() {
         std::hint::black_box(cfg!(feature = "tracker-send-bench")),
         "build with --features tracker-send-bench for the game's allocator"
     );
-    assert!(
-        !std::env::var("SUNRISE_SERIAL_TICK").is_ok_and(|v| v.eq_ignore_ascii_case("all")),
-        "SUNRISE_SERIAL_TICK=all disables the parallel path being measured"
-    );
     let cases = [
         (15, 63),
         (15, 64),
@@ -148,50 +139,32 @@ fn tracker_send_benchmark() {
         "SEND_BENCH {}",
         serde_json::json!({
             "workers": sunrise_threads::worker_count(),
-        "allocator": "sunrise_threads::GameAllocator",
-            "threshold_viewers": SEND_APART_VIEWERS,
-            "threshold_entities": SEND_APART_ENTITIES,
+            "allocator": "sunrise_threads::GameAllocator",
         })
     );
     for (viewers, entities) in cases {
-        for send_only in [true, false] {
-            for round in 0..7 {
-                let mut scenes = [
-                    Scene::new(viewers, entities, false),
-                    Scene::new(viewers, entities, true),
-                ];
-                // Establish TRACKS flags and warm both paths before timing steady-state sends.
-                for tick in 1..=10 {
-                    for scene in &mut scenes {
-                        scene.step(tick, false);
-                    }
-                    assert_eq!(scenes[0].out, scenes[1].out);
-                    let [serial, parallel] = &mut scenes;
-                    assert_eq!(serial.events(), parallel.events());
-                }
-                let mut samples: [Vec<u128>; 2] = std::array::from_fn(|_| Vec::new());
-                let mut packets = 0;
-                for tick in 11..=30 {
-                    // Alternate which strategy runs first, including between rounds.
-                    let first = (tick + round) % 2;
-                    for side in [first, 1 - first] {
-                        samples[side].push(scenes[side].step(tick, send_only).as_nanos());
-                    }
-                    assert_eq!(scenes[0].out, scenes[1].out);
-                    packets += scenes[0].out.iter().map(Vec::len).sum::<usize>();
-                    let [serial, parallel] = &mut scenes;
-                    assert_eq!(serial.events(), parallel.events());
-                }
-                assert!(packets > 0, "the scene must send packets");
-                println!(
-                    "SEND_BENCH {}",
-                    serde_json::json!({
-                        "viewers": viewers, "entities": entities, "round": round,
-                        "phase": if send_only { "send" } else { "tick_with_pairing" },
-                        "serial_ns": samples[0], "parallel_ns": samples[1], "packets": packets,
-                    })
-                );
+        for round in 0..7 {
+            let mut scene = Scene::new(viewers, entities);
+            for tick in 1..=10 {
+                scene.step(tick);
+                let _ = scene.events();
             }
+            let mut samples = Vec::with_capacity(20);
+            let mut packets = 0;
+            for tick in 11..=30 {
+                samples.push(scene.step(tick).as_nanos());
+                packets += scene.out.iter().map(Vec::len).sum::<usize>();
+                let _ = scene.events();
+            }
+            assert!(packets > 0, "the scene must send packets");
+            println!(
+                "SEND_BENCH {}",
+                serde_json::json!({
+                    "viewers": viewers, "entities": entities, "round": round,
+                    "phase": "tick_with_pairing",
+                    "tick_ns": samples, "packets": packets,
+                })
+            );
         }
     }
 }

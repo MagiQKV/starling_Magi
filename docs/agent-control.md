@@ -164,7 +164,9 @@ passes on without checking it).
 
 One switch hides and turns off every AI feature: `noAi:true` in `<game home>/sunrise-extras.txt`.
 The game home is `SUNRISE_HOME`, else the data dir's `sunrise`. The game reads its extras from
-its working directory, which is that folder. `sunrise_core::no_ai` reads and writes the switch:
+its working directory, which is that folder. No AI and Agent Control are not extras: a game built
+without `sunrise-extras` reads them too, and no other line of that file ([forking.md](forking.md)).
+`sunrise_core::no_ai` reads and writes the switch:
 
 - `is_on(home)` and `check(home)` read it;
 - `set(home, on)` keeps the file's other lines, and writes no file to turn off a switch that was

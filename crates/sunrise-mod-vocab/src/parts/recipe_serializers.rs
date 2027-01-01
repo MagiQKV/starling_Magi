@@ -17,6 +17,11 @@ pub trait RecipeSerializer: Send + Sync + 'static {
     /// Return `Err` to omit this recipe without disabling the writer. A panic disables this
     /// serializer's writer for the session and reports the mod by name.
     fn write(&self, value: &Self::Value) -> Result<String, String>;
+    /// `Recipe.isSpecial`, asked once per decoded value: true hides it from `/recipe` and awards.
+    fn is_special(&self, value: &Self::Value) -> bool {
+        let _ = value;
+        false
+    }
 }
 struct ReadOnly<S>(S);
 impl<S: RecipeSerializer> crate::CraftingRecipeKind for ReadOnly<S> {
@@ -26,6 +31,9 @@ impl<S: RecipeSerializer> crate::CraftingRecipeKind for ReadOnly<S> {
     }
     fn write(&self, value: &Self::Value) -> Result<String, String> {
         self.0.write(value)
+    }
+    fn is_special(&self, value: &Self::Value) -> bool {
+        self.0.is_special(value)
     }
     fn matches(&self, _: &dyn crate::LoopContext, _: &Self::Value, _: crate::CraftingGrid) -> bool {
         false
@@ -39,7 +47,9 @@ impl<S: RecipeSerializer> crate::CraftingRecipeKind for ReadOnly<S> {
         None
     }
 }
-struct Raw;
+struct Raw {
+    special: bool,
+}
 impl RecipeSerializer for Raw {
     type Value = String;
     fn decode(&self, json: &str) -> Result<String, String> {
@@ -47,6 +57,9 @@ impl RecipeSerializer for Raw {
     }
     fn write(&self, value: &String) -> Result<String, String> {
         Ok(value.clone())
+    }
+    fn is_special(&self, _: &String) -> bool {
+        self.special
     }
 }
 impl dyn Registrar + '_ {
@@ -64,7 +77,11 @@ impl dyn Registrar + '_ {
     /// Register an object-preserving JSON serializer for a mod-read machine recipe type.
     /// Declare `recipe_type` with `register_recipe_type` at startup, in either order.
     pub fn register_raw_recipe_serializer(&mut self, name: &str, recipe_type: &str) {
-        self.register_read_only_recipe_serializer(name, recipe_type, Raw);
+        self.register_read_only_recipe_serializer(name, recipe_type, Raw { special: false });
+    }
+    /// `register_raw_recipe_serializer` for a kind whose every recipe is `Recipe.isSpecial`.
+    pub fn register_special_raw_recipe_serializer(&mut self, name: &str, recipe_type: &str) {
+        self.register_read_only_recipe_serializer(name, recipe_type, Raw { special: true });
     }
 }
 
@@ -76,6 +93,7 @@ mod tests {
     fn raw_recipe_accepts_json_larger_than_one_mib() {
         let padding = "x".repeat(1024 * 1024 + 64);
         let large = format!(r#"{{"value":"{padding}"}}"#);
-        assert_eq!(Raw.decode(&large).unwrap(), large);
+        let raw = Raw { special: false };
+        assert_eq!(raw.decode(&large).unwrap(), large);
     }
 }

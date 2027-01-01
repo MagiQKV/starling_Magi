@@ -6,6 +6,7 @@ impl ServerGame<'_> {
     /// Invoke a mod's authoritative cauldron interaction on the server.
     pub(in crate::game::server_side) fn use_mod_cauldron(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         under_water: bool,
         callback: &Callback,
@@ -23,10 +24,10 @@ impl ServerGame<'_> {
         let input = (|| -> std::result::Result<CauldronUse, String> {
             let held = self
                 .common
-                .held()
+                .held(&lp.common)
                 .cloned()
                 .ok_or_else(|| "missing held stack".to_owned())?;
-            let before = self.common.world.block(pos[0], pos[1], pos[2]);
+            let before = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
             let index = api_values::block_state::current()
                 .map_err(|err| format!("block state index unavailable: {err:?}"))?;
             let state = index
@@ -37,13 +38,21 @@ impl ServerGame<'_> {
                 .native_lifecycle
                 .epoch()
                 .ok_or_else(|| "no active world epoch".to_owned())?;
-            let player_id = self.native_acting_id();
-            let player = self.player(player_id).unwrap_or_else(|| {
-                // A fake player can be the acting body without an online-player entry.
-                let actor = mod_api::EntityRef::new(epoch, self.native_acting_entity());
-                mod_api::__private::game::player_ref(actor, player_id)
-            });
-            let level = self.level_ref(epoch, self.common.dim.key());
+            let player_id = self.native_acting_id(lp);
+            let player = match self.player(lp, player_id) {
+                Some(player) => player,
+                None => {
+                    // A fake player can be the acting body without an online-player entry.
+                    let record = self
+                        .server
+                        .players
+                        .actor()
+                        .and_then(|key| self.server.players.record_token(key))
+                        .ok_or_else(|| "no acting player record".to_owned())?;
+                    mod_api::__private::game::player_ref(epoch, record, player_id)
+                }
+            };
+            let level = self.level_ref(epoch, lp.common.lv.dim().key());
             let held = held
                 .try_into_api()
                 .map_err(|err| format!("held stack projection failed: {err:?}"))?;
@@ -58,7 +67,7 @@ impl ServerGame<'_> {
                 },
                 held,
                 underwater: under_water,
-                creative: self.common.creative,
+                creative: lp.common.pl.creative,
             })
         })();
         let input = match input {
@@ -71,7 +80,15 @@ impl ServerGame<'_> {
                 return Outcome::Consume;
             }
         };
-        let decision = guard.call(|| callback.handler.interact(self, &input));
+        let decision = guard.call(|| {
+            callback.handler.interact(
+                &mut crate::game::server_side::ServerAt {
+                    g: &mut *self,
+                    lp: &mut *lp,
+                },
+                &input,
+            )
+        });
         match decision {
             Ok(CauldronDecision::Success) => Outcome::Success,
             Ok(CauldronDecision::Consume) => Outcome::Consume,

@@ -38,7 +38,7 @@ impl crate::game::ClientGame<'_> {
     /// screen opened over a menu returns to that screen first), else to the container screen of
     /// the menu it was opened over (`mod_screen_open_over_menu`, `Minecraft.setScreen(parent)`:
     /// the menu stays open and nothing is sent), else to the title or the game.
-    pub fn close_mod_screen(&mut self) {
+    pub fn close_mod_screen(&mut self, lp: &mut crate::game::ClientTurn) {
         use crate::game::client_side::ParentScreen;
 
         if self.client.screen == Screen::Mod {
@@ -46,7 +46,7 @@ impl crate::game::ClientGame<'_> {
                 match parent {
                     ParentScreen::Options => {
                         let remaining = std::mem::take(&mut self.client.screen_parent_stack);
-                        self.set_screen(Screen::Options);
+                        self.set_screen(lp, Screen::Options);
                         if self.client.screen == Screen::Mod {
                             self.client.screen_parent_stack = remaining;
                             self.client.screen_parent_stack.push(ParentScreen::Options);
@@ -58,12 +58,12 @@ impl crate::game::ClientGame<'_> {
                     }
                     ParentScreen::Mod(parent_id) => {
                         let decision = if self.screen_hooks_heard() {
-                            let from = self.screen_change_view(Screen::Mod);
+                            let from = self.screen_change_view(lp, Screen::Mod);
                             let to = screen_view_for_mod(
-                                &self.screen_change_view(Screen::Mod),
+                                &self.screen_change_view(lp, Screen::Mod),
                                 &parent_id,
                             );
-                            self.decide_screen(&from, &to, true, false)
+                            self.decide_screen(lp, &from, &to, true, false)
                         } else {
                             ScreenDecision::Open
                         };
@@ -75,15 +75,19 @@ impl crate::game::ClientGame<'_> {
                                 return;
                             }
                             ScreenDecision::ModScreen(other) => {
-                                self.apply_screen(Screen::Mod, Some(other));
+                                self.apply_screen(lp, Screen::Mod, Some(other));
                                 return;
                             }
                             ScreenDecision::Vanilla(target) => {
-                                self.open_screen_target(target);
+                                self.open_screen_target(lp, target);
                                 return;
                             }
                             ScreenDecision::Open => {
-                                self.apply_screen_keeping_parents(Screen::Mod, Some(&parent_id));
+                                self.apply_screen_keeping_parents(
+                                    lp,
+                                    Screen::Mod,
+                                    Some(&parent_id),
+                                );
                                 return;
                             }
                         }
@@ -92,12 +96,12 @@ impl crate::game::ClientGame<'_> {
             } else if self.mod_screen_menu().is_some() {
                 // The sub-screen's focus does not carry over to the container screen.
                 self.clear_screen_focus();
-                self.set_screen(Screen::Inventory);
+                self.set_screen(lp, Screen::Inventory);
             } else if self.client.title.0.is_some() {
-                self.close_mod_screen_to_title();
+                self.close_mod_screen_to_title(lp);
             } else {
-                self.set_screen(Screen::Playing);
-                self.capture(true);
+                self.set_screen(lp, Screen::Playing);
+                self.capture(lp, true);
             }
             if self.client.screen == Screen::Mod {
                 // `screen_opening` kept it open, or opened a mod's own.
@@ -110,23 +114,29 @@ impl crate::game::ClientGame<'_> {
     /// opens, asked for once as `mod` to `title`, and a mod's answer applies
     /// as on any title screen. Told to the frame's observer, so it doesn't
     /// announce it again.
-    pub(crate) fn close_mod_screen_to_title(&mut self) {
+    pub(crate) fn close_mod_screen_to_title(&mut self, lp: &mut crate::game::ClientTurn) {
         let decision = if self.screen_hooks_heard() {
-            let current = self.screen_change_view(Screen::Mod);
-            let none = self.screen_change_view(Screen::Playing);
-            self.decide_screen(&current, &screen_view_with_id(&none, "title"), true, false)
+            let current = self.screen_change_view(lp, Screen::Mod);
+            let none = self.screen_change_view(lp, Screen::Playing);
+            self.decide_screen(
+                lp,
+                &current,
+                &screen_view_with_id(&none, "title"),
+                true,
+                false,
+            )
         } else {
             ScreenDecision::Open
         };
         match decision {
             ScreenDecision::Keep => (),
-            ScreenDecision::ModScreen(mod_id) => self.apply_screen(Screen::Mod, Some(mod_id)),
-            ScreenDecision::Vanilla(target) => self.open_screen_target(target),
+            ScreenDecision::ModScreen(mod_id) => self.apply_screen(lp, Screen::Mod, Some(mod_id)),
+            ScreenDecision::Vanilla(target) => self.open_screen_target(lp, target),
             ScreenDecision::Open => {
                 if let Some(title) = self.client.title.0.as_mut() {
                     title.open_by_id("title");
                 }
-                self.apply_screen(Screen::Playing, None);
+                self.apply_screen(lp, Screen::Playing, None);
             }
         }
     }
@@ -135,6 +145,7 @@ impl crate::game::ClientGame<'_> {
 impl<'g> crate::game::ClientGame<'g> {
     pub(in crate::game) fn draw_gui_layer_body(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         batch: &mut HudBatch,
         body: &GuiLayerBody,
         vanilla: Option<&mut VanillaGuiDraw<'_, 'g>>,
@@ -145,13 +156,19 @@ impl<'g> crate::game::ClientGame<'g> {
                 // A wrapper that set the heights before `draw_previous` moves this row.
                 self.apply_gui_status_heights();
                 if let Some(draw) = vanilla {
-                    CallbackOwner::call_engine(|| draw(self, batch));
+                    CallbackOwner::call_engine(|| draw(self, lp, batch));
                 }
             }
             GuiLayerBody::Native { owner, draw } => {
                 if let Some(owner) = owner.as_ref().filter(|owner| owner.is_enabled()) {
                     let _ = owner.call("HUD layer", "gui_layer_draw", || {
-                        draw(self, &mut GameDrawContext::new(self, batch));
+                        draw(
+                            &crate::game::client_side::ClientAtRef {
+                                g: &*self,
+                                lp: &*lp,
+                            },
+                            &mut GameDrawContext::new(&*lp, &*self, batch),
+                        );
                     });
                 }
             }
@@ -161,12 +178,12 @@ impl<'g> crate::game::ClientGame<'g> {
                 previous,
             } => {
                 let Some(owner) = owner.as_ref().filter(|owner| owner.is_enabled()) else {
-                    self.draw_gui_layer_body(batch, previous, vanilla);
+                    self.draw_gui_layer_body(lp, batch, previous, vanilla);
                     return;
                 };
                 let _ = owner.call("HUD layer", "gui_layer_wrapper", || {
                     wrap(&mut GuiLayerWrapFrame {
-                        game: self,
+                        at: crate::game::client_side::ClientAt { g: self, lp },
                         batch,
                         previous,
                         vanilla,
@@ -178,7 +195,12 @@ impl<'g> crate::game::ClientGame<'g> {
     /// Draws inserted layers not drawn yet this frame, below `until` or to the end with `None`.
     /// A vanilla slot keeps its place even if its original body emits no paint.
     /// Inserted layers do not draw outside the layer walk.
-    pub fn draw_mod_gui_layers(&mut self, until: Option<VanillaGuiLayer>, batch: &mut HudBatch) {
+    pub fn draw_mod_gui_layers(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        until: Option<VanillaGuiLayer>,
+        batch: &mut HudBatch,
+    ) {
         let Some(next) = self.client.hud_layer_next else {
             return;
         };
@@ -190,7 +212,7 @@ impl<'g> crate::game::ClientGame<'g> {
         // An earlier anchor can still paint later (e.g. deferred subtitles). Don't redraw slots.
         for slot in &slots[next.min(end)..end] {
             if slot.vanilla_anchor().is_none() {
-                self.run_gui_layer(slot.id(), batch, &slot.body, None, false);
+                self.run_gui_layer(lp, slot.id(), batch, &slot.body, None, false);
             }
         }
         // Past `until` itself: its paint site draws it, not the cursor.
@@ -201,13 +223,19 @@ impl<'g> crate::game::ClientGame<'g> {
     /// applies only to the original paint, including when a wrapper delegates to it.
     pub fn gui_layer(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         layer: VanillaGuiLayer,
         batch: &mut HudBatch,
-        draw: &mut dyn FnMut(&mut crate::game::ClientGame<'g>, &mut HudBatch),
+        draw: &mut dyn FnMut(
+            &mut crate::game::ClientGame<'g>,
+            &mut crate::game::ClientTurn,
+            &mut HudBatch,
+        ),
     ) {
-        self.draw_mod_gui_layers(Some(layer), batch);
+        self.draw_mod_gui_layers(lp, Some(layer), batch);
         sunrise_client::spans::time(layer.span_name(), || {
             self.run_gui_layer(
+                lp,
                 layer.id(),
                 batch,
                 gui_layers::order().map_or(&GuiLayerBody::Vanilla, |order| {
@@ -227,6 +255,7 @@ impl<'g> crate::game::ClientGame<'g> {
     }
     pub(crate) fn run_gui_layer(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         id: &'static str,
         batch: &mut HudBatch,
         body: &GuiLayerBody,
@@ -234,12 +263,12 @@ impl<'g> crate::game::ClientGame<'g> {
         status_row: bool,
     ) {
         let mut canceled = false;
-        self.native_gui_layer_pre(id, batch, &mut canceled);
+        self.native_gui_layer_pre(lp, id, batch, &mut canceled);
         if canceled {
             return;
         }
         let start = batch.vertices.len();
-        self.draw_gui_layer_body(batch, body, vanilla);
+        self.draw_gui_layer_body(lp, batch, body, vanilla);
         self.apply_gui_status_heights();
         if let Some(bounds) = batch.visible_vertex_bounds(start) {
             if status_row {
@@ -247,9 +276,10 @@ impl<'g> crate::game::ClientGame<'g> {
             }
             self.client.hud_layer_bounds.push((id, bounds));
         }
+
         // Starling: Horizon's mixin point for a layer's own drawing (gui_layer_draw.rs).
         self.native_gui_layer_draw(id, batch);
-        self.native_gui_layer_post(id, batch);
+        self.native_gui_layer_post(lp, id, batch);
         self.apply_gui_status_heights();
     }
 }
@@ -257,11 +287,11 @@ impl<'g> crate::game::ClientGame<'g> {
 // The vanilla paint procedure belongs to the caller's frame, not the frozen layer order.
 #[cfg(feature = "client")]
 pub(in crate::game) type VanillaGuiDraw<'p, 'g> =
-    dyn FnMut(&mut crate::game::ClientGame<'g>, &mut HudBatch) + 'p;
+    dyn FnMut(&mut crate::game::ClientGame<'g>, &mut crate::game::ClientTurn, &mut HudBatch) + 'p;
 
 #[cfg(feature = "client")]
 pub(in crate::game) struct GuiLayerWrapFrame<'a, 'p, 'g> {
-    pub(in crate::game) game: &'a mut crate::game::ClientGame<'g>,
+    pub(in crate::game) at: crate::game::client_side::ClientAt<'a, 'g>,
     pub(in crate::game) batch: &'a mut HudBatch,
     pub(in crate::game) previous: &'a GuiLayerBody,
     pub(in crate::game) vanilla: Option<&'a mut VanillaGuiDraw<'p, 'g>>,
@@ -270,15 +300,23 @@ pub(in crate::game) struct GuiLayerWrapFrame<'a, 'p, 'g> {
 #[cfg(feature = "client")]
 impl GuiLayerWrapContext for GuiLayerWrapFrame<'_, '_, '_> {
     fn host(&self) -> &dyn ClientHost {
-        &*self.game
+        &self.at
     }
 
     fn with_draw(&mut self, draw: &mut dyn FnMut(&mut dyn DrawContext)) {
-        draw(&mut GameDrawContext::new(self.game, self.batch));
+        draw(&mut GameDrawContext::new(
+            &*self.at.lp,
+            &*self.at.g,
+            self.batch,
+        ));
     }
 
     fn draw_previous(&mut self) {
-        self.game
-            .draw_gui_layer_body(self.batch, self.previous, self.vanilla.as_deref_mut());
+        self.at.g.draw_gui_layer_body(
+            self.at.lp,
+            self.batch,
+            self.previous,
+            self.vanilla.as_deref_mut(),
+        );
     }
 }

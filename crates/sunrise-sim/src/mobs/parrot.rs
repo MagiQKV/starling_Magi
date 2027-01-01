@@ -3,11 +3,11 @@
 //! and what `Parrot.aiStep` adds: imitating the mobs around it
 //! (`imitateNearbyMobs`, the ambient sound of `getAmbient`) and dancing near
 //! a playing jukebox.
-use super::{Mob, MobEvent, MobWorld, Species, control::MoveKind, nav::NavKind, path::PathType};
-use sunrise_core::{
-    geometry::Vec3,
-    random::{LegacyRandom, RandomSource},
+use super::{
+    Mob, MobEvent, MobSyncedRef, MobWorld, Species, control::MoveKind, nav::NavKind, path::PathType,
 };
+use crate::store::base::{BaseFlags, EntityBase};
+use sunrise_core::{geometry::Vec3, random::RandomSource};
 
 /// `Parrot.MOB_SOUND_MAP` (the happy ghast's is `SoundEvents.EMPTY`: "").
 const IMITATIONS: [(Species, &str); 41] = [
@@ -73,7 +73,7 @@ pub(crate) fn imitation(species: Species) -> Option<&'static str> {
 }
 
 /// `Parrot.getPitch`.
-fn pitch(random: &mut LegacyRandom) -> f32 {
+fn pitch(random: &mut impl RandomSource) -> f32 {
     (random.next_float() - random.next_float()) * 0.2 + 1.0
 }
 
@@ -82,24 +82,23 @@ fn pitch(random: &mut LegacyRandom) -> f32 {
 /// mob nearby.
 pub fn ai_step(
     m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
     w: &MobWorld,
-    level_random: &mut LegacyRandom,
+    level_random: &mut impl RandomSource,
     events: &mut Vec<MobEvent>,
 ) {
     if let Some(at) = m.extra.party_jukebox {
         let d = |i: usize, v: f64| f64::from(at[i]) + 0.5 - v;
-        let (x, y, z) = (
-            d(0, m.core.position.x),
-            d(1, m.core.position.y),
-            d(2, m.core.position.z),
-        );
+        let p = base.position();
+        let (x, y, z) = (d(0, p.x), d(1, p.y), d(2, p.z));
         let jukebox = &*w.facts.get(w.world.block(at[0], at[1], at[2])).name == "minecraft:jukebox";
         if x * x + y * y + z * z >= 3.46 * 3.46 || !jukebox {
             m.extra.party_jukebox = None;
         }
     }
     if level_random.next_int_bound(400).unwrap_or(1) == 0 {
-        imitate_nearby_mobs(m, w, level_random, events);
+        imitate_nearby_mobs(m, base, synced, w, level_random, events);
     }
 }
 
@@ -107,14 +106,16 @@ pub fn ai_step(
 /// blocks is heard through the parrot's own mouth.
 fn imitate_nearby_mobs(
     m: &Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
     w: &MobWorld,
-    random: &mut LegacyRandom,
+    random: &mut impl RandomSource,
     events: &mut Vec<MobEvent>,
 ) {
-    if !m.alive() || m.silent || random.next_int_bound(2).unwrap_or(1) != 0 {
+    if !synced.alive() || synced.silent() || random.next_int_bound(2).unwrap_or(1) != 0 {
         return;
     }
-    let area = m.bounds().inflate(Vec3::new(20.0, 20.0, 20.0));
+    let area = m.bounds(base).inflate(Vec3::new(20.0, 20.0, 20.0));
     let maps = w.mob_maps;
     let imitable = |id: &str| maps.parrot_imitation(id).is_some();
     let mobs: Vec<_> = w
@@ -133,7 +134,8 @@ fn imitate_nearby_mobs(
         .parrot_imitation(&mob.kind.id)
         .filter(|s| !s.is_empty())
     {
-        let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+        let p = base.position();
+        let at = [p.x, p.y, p.z];
         events.push(MobEvent::Sound(sound, at, 0.7, pitch(random)));
     }
 }
@@ -147,7 +149,7 @@ fn imitate_nearby_mobs(
 /// happy ghast's imitation is silent (`""`).
 pub fn shoulder_sound(
     maps: &crate::neoforge_mob_maps::NeoForgeMobMaps,
-    random: &mut LegacyRandom,
+    random: &mut impl RandomSource,
     player_alive: bool,
     player_silent: bool,
     peaceful: bool,
@@ -188,7 +190,7 @@ pub fn ambient(m: &mut Mob, w: &MobWorld) -> &'static str {
 /// table or the pack's map (the parrot's own sound when the map is empty).
 fn random_imitation(
     maps: &crate::neoforge_mob_maps::NeoForgeMobMaps,
-    random: &mut LegacyRandom,
+    random: &mut impl RandomSource,
 ) -> &'static str {
     let sounds = maps.parrot_sounds();
     let len = sounds.map_or(IMITATIONS.len(), <[_]>::len);
@@ -223,13 +225,14 @@ pub fn register(m: &mut Mob) {
 /// falls on the ground or a shoulder, `flapping` restarts at 1 in the air and
 /// decays, and `flap` turns by it. A client runs it for the parrots it only
 /// displays.
-pub fn flap(m: &mut Mob) {
-    let grounded = m.ground.on_ground || m.extra.mount.is_some();
+pub fn flap(m: &mut Mob, base: &EntityBase, passenger: bool) {
+    let on_ground = base.flags.contains(BaseFlags::ON_GROUND);
+    let grounded = on_ground || passenger;
     let a = &mut m.anim;
     a.flap_o = a.flap;
     a.flap_speed_o = a.flap_speed;
     a.flap_speed = (a.flap_speed + if grounded { -1.0 } else { 4.0 } * 0.3).clamp(0.0, 1.0);
-    if !m.ground.on_ground && a.flapping < 1.0 {
+    if !on_ground && a.flapping < 1.0 {
         a.flapping = 1.0;
     }
     a.flapping *= 0.9;
@@ -238,19 +241,25 @@ pub fn flap(m: &mut Mob) {
 
 /// `Parrot.calculateFlapping`, after the rest of `aiStep`: the wings, and a
 /// parrot falling through the air glides down at 0.6 of the speed.
-pub fn calculate_flapping(m: &mut Mob) {
-    flap(m);
-    if !m.ground.on_ground && m.core.velocity.y < 0.0 {
-        m.core.velocity.y *= 0.6;
+pub fn calculate_flapping(m: &mut Mob, base: &mut EntityBase, passenger: bool) {
+    flap(m, base, passenger);
+    if !base.flags.contains(BaseFlags::ON_GROUND) && base.velocity.y < 0.0 {
+        base.velocity.y *= 0.6;
     }
 }
 
 /// `Parrot.isFlapping` and `Parrot.onFlap`: a wing beat each half
 /// `flapSpeed` flown. The caller emits the movement game event on a flap.
-pub fn process_flapping(m: &mut Mob, events: &mut Vec<MobEvent>) -> bool {
+pub fn process_flapping(
+    m: &mut Mob,
+    base: &EntityBase,
+    synced: MobSyncedRef<'_>,
+    events: &mut Vec<MobEvent>,
+) -> bool {
     if m.ai.steps.fly_dist > m.ai.steps.next_flap {
-        if !m.silent {
-            let at = [m.core.position.x, m.core.position.y, m.core.position.z];
+        if !synced.silent() {
+            let p = base.position();
+            let at = [p.x, p.y, p.z];
             events.push(MobEvent::Sound("entity.parrot.fly", at, 0.15, 1.0));
         }
         m.ai.steps.next_flap = m.ai.steps.fly_dist + m.anim.flap_speed / 2.0;
@@ -263,23 +272,24 @@ pub fn process_flapping(m: &mut Mob, events: &mut Vec<MobEvent>) -> bool {
 /// `Parrot.ParrotWanderGoal.getPosition`: out of water onto land; otherwise
 /// (all but one time in a thousand) the top of a tree nearby; failing both,
 /// `WaterAvoidingRandomFlyingGoal.getPosition`.
-pub fn wander_pos(m: &mut Mob, w: &MobWorld) -> Option<[f64; 3]> {
+pub fn wander_pos(m: &mut Mob, base: &EntityBase, w: &MobWorld) -> Option<[f64; 3]> {
     let mut pos = None;
-    if m.fluids.in_water {
-        pos = m.land_random_pos(w, 15, 15);
+    if base.flags.contains(BaseFlags::IN_WATER) {
+        pos = m.land_random_pos(base, w, 15, 15);
     }
     // WaterAvoidingRandomStrollGoal.probability.
     if m.random.next_float() >= 0.001 {
-        pos = tree_pos(m, w);
+        pos = tree_pos(base, w);
     }
-    pos.or_else(|| m.flying_stroll_pos(w))
+    pos.or_else(|| m.flying_stroll_pos(base, w))
 }
 
 /// `Parrot.ParrotWanderGoal.getTreePos`: within 3 blocks across and 6 up or
 /// down (x fastest, then y, then z, as `BlockPos.betweenClosed` walks), the
 /// first empty block with an empty one above over leaves or a log.
-fn tree_pos(m: &Mob, w: &MobWorld) -> Option<[f64; 3]> {
-    let (x, y, z) = (m.core.position.x, m.core.position.y, m.core.position.z);
+fn tree_pos(base: &EntityBase, w: &MobWorld) -> Option<[f64; 3]> {
+    let p = base.position();
+    let (x, y, z) = (p.x, p.y, p.z);
     let at = [x.floor() as i32, y.floor() as i32, z.floor() as i32];
     let air = |p: [i32; 3]| {
         matches!(
@@ -308,15 +318,17 @@ fn tree_pos(m: &Mob, w: &MobWorld) -> Option<[f64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::TestMob;
     use crate::mobs::sensor_scan_tests::kind;
     use std::sync::Arc;
+    use sunrise_core::random::LegacyRandom;
 
-    fn parrot() -> Mob {
+    fn parrot() -> TestMob {
         let mut k = (*kind()).clone();
         k.id = "minecraft:parrot".into();
         k.species = Species::Parrot;
         k.flags.omnidirectional = true;
-        Mob::new(1, Arc::new(k), Vec3::ZERO, 0.0)
+        TestMob::new(1, Arc::new(k), Vec3::ZERO, 0.0)
     }
 
     /// `Parrot()`: `FlyingMoveControl(this, 10, false)`, the path maluses,
@@ -363,7 +375,7 @@ mod tests {
         let mut k = (*kind()).clone();
         k.id = "minecraft:chicken".into();
         k.species = Species::Chicken;
-        let mut chicken = Mob::new(1, Arc::new(k), Vec3::ZERO, 0.0);
+        let mut chicken = TestMob::new(1, Arc::new(k), Vec3::ZERO, 0.0);
         chicken.extra.age = -24_000;
         let raised: Vec<f32> = (0..64).map(|_| chicken.voice_pitch()).collect();
         assert!(raised.iter().all(|p| (1.3..=1.7).contains(p)), "{raised:?}");
@@ -373,46 +385,53 @@ mod tests {
     /// slowed to 0.6; on the ground or a shoulder they fold.
     #[test]
     fn a_falling_parrot_flaps_and_glides() {
-        let mut m = parrot();
-        m.ground.on_ground = false;
-        m.core.velocity = Vec3::new(0.1, -0.5, 0.0);
-        calculate_flapping(&mut m);
-        assert!((m.core.velocity.y + 0.3).abs() < 1.0e-12);
-        assert_eq!(m.core.velocity.x, 0.1);
+        let mut t = parrot();
+        let TestMob { mob: m, base, .. } = &mut t;
+        base.flags.remove(BaseFlags::ON_GROUND);
+        base.velocity = Vec3::new(0.1, -0.5, 0.0);
+        calculate_flapping(m, base, false);
+        assert!((base.velocity.y + 0.3).abs() < 1.0e-12);
+        assert_eq!(base.velocity.x, 0.1);
         assert_eq!(m.anim.flap_speed, 1.0);
         assert_eq!(m.anim.flapping, 0.9);
         assert_eq!(m.anim.flap, 1.8);
         // Rising is not slowed.
-        m.core.velocity = Vec3::new(0.0, 0.2, 0.0);
-        calculate_flapping(&mut m);
-        assert_eq!(m.core.velocity.y, 0.2);
+        base.velocity = Vec3::new(0.0, 0.2, 0.0);
+        calculate_flapping(m, base, false);
+        assert_eq!(base.velocity.y, 0.2);
         assert_eq!(m.anim.flap_o, 1.8);
         // On a shoulder (a passenger), flapSpeed falls by 0.3 a tick.
-        m.extra.mount = Some(7);
-        calculate_flapping(&mut m);
+        calculate_flapping(m, base, true);
         assert!((m.anim.flap_speed - 0.7).abs() < 1.0e-6);
-        m.extra.mount = None;
-        m.ground.on_ground = true;
-        m.core.velocity = Vec3::new(0.0, -0.0784, 0.0);
-        calculate_flapping(&mut m);
+        base.flags.insert(BaseFlags::ON_GROUND);
+        base.velocity = Vec3::new(0.0, -0.0784, 0.0);
+        calculate_flapping(m, base, false);
         assert!((m.anim.flap_speed - 0.4).abs() < 1.0e-6);
-        assert_eq!(m.core.velocity.y, -0.0784, "no glide on the ground");
+        assert_eq!(base.velocity.y, -0.0784, "no glide on the ground");
     }
 
     /// `Parrot.onFlap`: a wing beat (`entity.parrot.fly`, 0.15) each half
     /// `flapSpeed` flown.
     #[test]
     fn it_beats_its_wings_as_it_flies() {
-        let mut m = parrot();
+        let mut t = parrot();
+        let TestMob {
+            mob: m,
+            base,
+            synced,
+        } = &mut t;
         m.anim.flap_speed = 1.0;
         let mut events = Vec::new();
         m.ai.steps.fly_dist = 0.5;
-        assert!(!process_flapping(&mut m, &mut events));
+        assert!(!process_flapping(m, base, synced.read(), &mut events));
         assert!(events.is_empty(), "nextFlap starts at 1");
         m.ai.steps.fly_dist = 1.0;
-        assert!(!process_flapping(&mut m, &mut events), "strict threshold");
+        assert!(
+            !process_flapping(m, base, synced.read(), &mut events),
+            "strict threshold"
+        );
         m.ai.steps.fly_dist = 1.2;
-        assert!(process_flapping(&mut m, &mut events));
+        assert!(process_flapping(m, base, synced.read(), &mut events));
         assert!(matches!(
             events.as_slice(),
             [MobEvent::Sound("entity.parrot.fly", _, v, _)] if *v == 0.15
@@ -420,12 +439,15 @@ mod tests {
         assert!((m.ai.steps.next_flap - 1.7).abs() < 1.0e-6);
         events.clear();
         assert!(
-            !process_flapping(&mut m, &mut events),
+            !process_flapping(m, base, synced.read(), &mut events),
             "no second flap without moving"
         );
-        m.silent = true;
+        synced.set_silent(true);
         m.ai.steps.fly_dist = 1.8;
-        assert!(process_flapping(&mut m, &mut events), "silent still flaps");
+        assert!(
+            process_flapping(m, base, synced.read(), &mut events),
+            "silent still flaps"
+        );
         assert!(events.is_empty());
         assert!((m.ai.steps.next_flap - 2.3).abs() < 1.0e-6);
     }

@@ -1,320 +1,357 @@
-//! The level tick: what `Game::tick` runs after the local player's own update (`tick_world`),
-//! and the mob batch inside it (`tick_mobs`). Entities other than mobs tick from their own files;
-//! `ordered_tick.rs` interleaves orbs, primed TNT and falling blocks by join order.
-use super::tick_schedule::{LEGACY_LEVEL_SCHEDULE, LegacyPhase, LegacyStep};
+//! The level tick (`tick_world`) that walks `LEVEL_SCHEDULE`, and the entity walk with its level-wide residual (`tick_mobs`).
+use super::tick_schedule::{LEVEL_SCHEDULE, Phase, Step};
 use super::*;
+use sunrise_gameplay_common::game::creatures::ModGameExt1 as _;
+use sunrise_sim::tick_schedule::MobResidual;
 
 impl crate::game::ServerGame<'_> {
-    /// What the tick runs after the local player's own update: effects, the
-    /// world's entities and blocks, and the network hub.
-    pub fn tick_world(&mut self, running: bool) -> Result<()> {
-        let mut sent = None;
-        for phase in LEGACY_LEVEL_SCHEDULE {
+    /// One level's tick after `tick_lan_ingress` drained every player's packets: effects, entities, blocks and the tracker's send pass.
+    pub fn tick_world(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        running: bool,
+    ) -> Result<()> {
+        self.refresh_codec_cache(lp);
+        let console_acting = self
+            .server
+            .players
+            .actor()
+            .is_none_or(|key| key == crate::game::server_side::players::PlayerKey::CONSOLE);
+        if console_acting {
+            self.sync_acting_player_store_body(lp);
+        }
+        for phase in LEVEL_SCHEDULE {
             let steps = match phase {
-                LegacyPhase::Always(steps) => steps,
-                LegacyPhase::Running(steps) if running => steps,
-                LegacyPhase::Frozen(steps) if !running => steps,
+                Phase::Always(steps) => steps,
+                Phase::Running(steps) if running => steps,
+                Phase::Frozen(steps) if !running => steps,
                 _ => continue,
             };
             for &step in *steps {
                 match step {
-                    LegacyStep::PrepareLevel => {
-                        span("mods_joins_flush", || self.native_joins_flush(false, 0));
-                        span("share_spawn_conditions", || self.share_spawn_conditions());
+                    Step::PrepareLevel => {
+                        span("mods_joins_flush", || self.native_joins_flush(lp, false, 0));
+                        span("share_spawn_conditions", || self.share_spawn_conditions(lp));
                         sunrise_sim::mobs::sulfur_cube::set_tnt_explodes(
                             self.common
                                 .ui
                                 .rules
                                 .bool_at(sunrise_game_data::gamerules::vanilla::TNT_EXPLODES),
                         );
-                        self.update_chunk_tickets();
-                        self.score_destroyed_entities();
+                        self.update_chunk_tickets(lp);
+                        self.score_destroyed_entities(lp);
                     }
-                    LegacyStep::Effects => {
-                        sunrise_level::spans::time("tick_effects", || self.tick_effects(running));
+                    Step::Effects => {
+                        sunrise_level::spans::time("tick_effects", || {
+                            self.tick_effects(lp, running)
+                        });
                     }
-                    LegacyStep::PlayerUsing => {
-                        self.server.shield_cooldown = self.server.shield_cooldown.saturating_sub(1);
-                        self.common.cooldowns.tick();
+                    Step::PlayerUsing => {
+                        lp.pl.shield_cooldown = lp.pl.shield_cooldown.saturating_sub(1);
+                        lp.common.pl.cooldowns.tick();
                         sunrise_level::spans::time("tick_using", || {
                             crate::rng_count::in_consumer(
                                 crate::rng_count::Consumer::PlayerUsing,
-                                || self.tick_using_server(),
+                                || self.tick_using_server(lp),
                             )
                         });
                     }
-                    LegacyStep::PostprocessChunks => {
+                    Step::PostprocessChunks => {
                         sunrise_level::spans::time("postprocess_chunks", || {
-                            self.postprocess_chunks()
+                            self.postprocess_chunks(lp)
                         })?;
                     }
-                    LegacyStep::Blocks => {
-                        sunrise_level::spans::time("tick_lan_packets", || {
-                            crate::rng_count::in_consumer(
-                                crate::rng_count::Consumer::LanPackets,
-                                || self.tick_lan_packets(),
-                            )
-                        });
-                        sent = sunrise_level::spans::time("tick_blocks", || self.tick_blocks())?;
-                        span("mods_joins_flush", || self.native_joins_flush(false, 0));
+                    Step::Blocks => {
+                        sunrise_level::spans::time("tick_blocks", || self.tick_blocks(lp))?;
+                        span("mods_joins_flush", || self.native_joins_flush(lp, false, 0));
                     }
-                    LegacyStep::DragonFight => {
-                        if self.owns_fight(self.common.dim) && self.fight_ticks() {
-                            span("tick_dragon_fight", || self.tick_fight());
-                            span("mods_joins_flush", || self.native_joins_flush(false, 0));
+                    Step::DragonFight => {
+                        if self.owns_fight(lp.common.lv.dim())
+                            && self.fight_ticks(lp, lp.common.lv.dim())
+                        {
+                            span("tick_dragon_fight", || self.tick_fight(lp));
+                            span("mods_joins_flush", || self.native_joins_flush(lp, false, 0));
                         }
                     }
-                    LegacyStep::MarkLanUpdates => {
-                        span("lan_mark_synced", || self.lan_mark_synced());
+                    Step::SaveFrozenChunks => {
+                        span("save_chunks_eagerly", || self.save_chunks_eagerly(lp));
                     }
-                    LegacyStep::EntityTickCutoff => {
-                        self.server.ticked_entities_through = self.server.next_entity;
+                    Step::ChunkMapTick => {
+                        span("tick_chunk_map", || self.tick_chunk_map(lp));
                     }
-                    LegacyStep::SaveFrozenChunks => {
-                        span("save_chunks_eagerly", || self.save_chunks_eagerly());
-                    }
-                    LegacyStep::BeginOrderedTicks => {
-                        self.begin_ordered_ticks();
-                    }
-                    LegacyStep::Paintings => {
-                        sunrise_level::spans::time("tick_paintings", || self.tick_paintings());
-                    }
-                    LegacyStep::ItemFrames => {
-                        sunrise_level::spans::time("tick_item_frames", || self.tick_item_frames());
-                    }
-                    LegacyStep::ExplicitKnots => {
-                        self.tick_explicit_knots();
-                    }
-                    LegacyStep::SummonedEyes => {
-                        self.tick_summoned_eyes();
-                    }
-                    LegacyStep::OrderedBefore(batch) => {
-                        self.ordered_before(batch)?;
-                    }
-                    LegacyStep::ArmorStands => {
-                        sunrise_level::spans::time("tick_armor_stands", || {
-                            self.begin_armor_stand_ticks()
+                    Step::BlockEvents => {
+                        sunrise_level::spans::time("tick_block_events", || {
+                            self.tick_block_events(lp)
                         })?;
                     }
-                    LegacyStep::Cushions => {
-                        sunrise_level::spans::time("tick_cushions", || self.tick_cushions());
-                    }
-                    LegacyStep::VehiclePortals => {
-                        span("portal_arrivals", || self.land_portal_arrivals());
-                        span("vehicle_portals", || self.handle_vehicle_portals());
-                    }
-                    LegacyStep::Boats => {
-                        sunrise_level::spans::time("tick_boats", || self.tick_boats());
-                    }
-                    LegacyStep::Carts => {
-                        sunrise_level::spans::time("tick_carts", || self.tick_carts());
-                    }
-                    LegacyStep::VehicleWatch => {
-                        self.tick_vehicle_watch();
-                    }
-                    LegacyStep::Thunder => {
-                        let from = self.lan_synced_from();
+                    Step::Spawners => {
+                        let ids_open = !self.entity_ids_exhausted();
+                        if ids_open {
+                            sunrise_level::spans::time("spawn_raids", || {
+                                crate::rng_count::in_consumer(
+                                    crate::rng_count::Consumer::Raids,
+                                    || self.tick_raids(lp),
+                                )
+                            });
+                        }
                         sunrise_level::spans::time("tick_thunder", || {
                             crate::rng_count::in_consumer(
                                 crate::rng_count::Consumer::Thunder,
-                                || self.tick_thunder(),
+                                || self.tick_thunder(lp),
                             )
                         });
-                        self.lan_synced_since(from);
-                    }
-                    LegacyStep::Lecterns => {
-                        sunrise_level::spans::time("tick_lecterns", || self.tick_lecterns());
-                    }
-                    LegacyStep::MapsAndCompasses => {
-                        sunrise_level::spans::time("tick_maps", || self.tick_maps());
-                        self.tick_lodestone_compasses();
-                    }
-                    LegacyStep::Bolts => {
-                        sunrise_level::spans::time("tick_bolts", || self.server_tick_bolts());
-                    }
-                    LegacyStep::Fishing => {
-                        sunrise_level::spans::time("tick_fishing", || self.tick_fishing());
-                    }
-                    LegacyStep::Tridents => {
-                        sunrise_level::spans::time("tick_tridents", || self.tick_tridents());
-                    }
-                    LegacyStep::Rockets => {
-                        sunrise_level::spans::time("tick_rockets", || self.tick_rockets());
-                    }
-                    LegacyStep::OminousItemSpawners => {
-                        sunrise_level::spans::time("tick_ominous_item_spawners", || {
-                            self.tick_ominous_item_spawners()
-                        });
-                    }
-                    LegacyStep::HandleEntityPortals => {
-                        sunrise_level::spans::time("entity_portals", || {
-                            self.handle_entity_portals();
-                            self.handle_end_gateway_portals();
-                        });
-                    }
-                    LegacyStep::Items => {
-                        sunrise_level::spans::time("tick_items", || self.tick_items());
-                    }
-                    LegacyStep::AfterItems => {
-                        if self.common.is_logical_server() {
-                            span("hoppers_catch_items", || self.hoppers_catch_items());
-                        }
-                        // Merged, burnt, despawned or picked up.
-                        span("mods_leaves_flush", || self.native_leaves_flush());
-                        span("mods_joins_flush", || self.native_joins_flush(false, 0));
-                        sunrise_level::spans::time("touch_arrows", || self.touch_arrows());
-                    }
-                    LegacyStep::LoadEntitiesAndVehicle => {
-                        sunrise_level::spans::time("spawn_loaded_entities", || {
-                            self.spawn_loaded_entities()
-                        });
-                        // The ride the player's file names, once the vehicle is in the world.
-                        self.restore_root_vehicle();
-                    }
-                    LegacyStep::Mobs => {
-                        sunrise_level::spans::time("tick_mobs", || self.tick_mobs())?;
-                        // Dead, despawned or gone into a hive.
-                        span("mods_leaves_flush", || self.native_leaves_flush());
-                    }
-                    LegacyStep::ContainerViewers => {
-                        sunrise_level::spans::time("recheck_golem_openers", || {
-                            self.recheck_golem_openers()
-                        });
-                        span("mod_viewers", || self.tick_mod_container_viewers());
-                    }
-                    LegacyStep::General => {
-                        sunrise_level::spans::time("tick_general", || self.tick_general())?;
-                    }
-                    LegacyStep::OrderedRemainder => {
-                        self.run_ordered_ticks(sunrise_sim::join_seq::JoinSeq::MAX, false)?;
-                    }
-                    LegacyStep::Experience => {
-                        sunrise_level::spans::time("tick_experience", || self.tick_experience());
-                        // Merged, despawned or picked up.
-                        span("mods_leaves_flush", || self.native_leaves_flush());
-                    }
-                    LegacyStep::ResolveEntityPortals => {
-                        sunrise_level::spans::time("entity_portals", || {
-                            self.find_entity_portals();
-                            self.resolve_arrivals();
-                        });
-                    }
-                    LegacyStep::FlushEntityChanges => {
-                        span("mods_joins_flush", || self.native_joins_flush(false, 0));
-                        span("mods_leaves_flush", || self.native_leaves_flush());
-                    }
-                    LegacyStep::PublishLan => {
-                        // Hold block changes made after the block broadcast until the next tick (#8430).
-                        if let Some(sent_blocks) = sent
-                            && let Some(log) = self.common.world.block_log.as_mut()
-                        {
-                            self.common.world.block_log_held =
-                                log.split_off(sent_blocks.min(log.len()));
-                        }
-                        sunrise_level::spans::time("tick_lan", || self.tick_lan(false));
-                        let held = std::mem::take(&mut self.common.world.block_log_held);
-                        if let Some(log) = self.common.world.block_log.as_mut() {
-                            log.extend(held);
+                        if ids_open && !self.server.world_debug {
+                            sunrise_level::spans::time("spawn_natural", || {
+                                crate::rng_count::in_consumer(
+                                    crate::rng_count::Consumer::NaturalSpawning,
+                                    || self.spawn_natural(lp),
+                                )
+                            });
+                            if self
+                                .common
+                                .ui
+                                .rules
+                                .bool_at(sunrise_game_data::gamerules::vanilla::SPAWN_MOBS)
+                            {
+                                sunrise_level::spans::time("spawn_custom", || {
+                                    crate::rng_count::in_consumer(
+                                        crate::rng_count::Consumer::CustomSpawners,
+                                        || self.tick_custom_spawners(lp),
+                                    )
+                                });
+                            }
                         }
                     }
-                    LegacyStep::Sleep => {
-                        sunrise_level::spans::time("tick_sleep", || self.tick_sleep());
-                        span("sleep_status", || self.announce_sleep_status());
-                        span("sleep_status", || self.free_left_beds());
+                    Step::Lecterns => {
+                        sunrise_level::spans::time("tick_lecterns", || self.tick_lecterns(lp));
                     }
-                    LegacyStep::End => {
-                        sunrise_level::spans::time("tick_end", || self.tick_end())?;
-                        sunrise_level::spans::time("end_gateways", || {
-                            self.find_end_gateway_portals();
-                            self.resolve_end_gateway_arrivals()
+                    Step::MapsAndCompasses => {
+                        sunrise_level::spans::time("tick_maps", || self.tick_maps(lp));
+                        self.tick_lodestone_compasses(lp);
+                    }
+                    Step::Entities => {
+                        self.begin_level_entity_walk(lp);
+                        sunrise_level::spans::time("tick_entities", || {
+                            self.tick_entities(lp, running)
                         })?;
-                        span("end_gateways", || self.keep_gateway_destinations());
                     }
-                    LegacyStep::OrderedLate => {
-                        self.run_ordered_ticks(sunrise_sim::join_seq::JoinSeq::MAX, true)?;
+                    Step::ContainerViewers => {
+                        sunrise_level::spans::time("recheck_golem_openers", || {
+                            self.recheck_golem_openers(lp)
+                        });
+                        span("mod_viewers", || self.tick_mod_container_viewers(lp));
                     }
-                    LegacyStep::LateWindPushes => {
-                        span("late_wind_pushes", || self.apply_late_wind_pushes());
+                    Step::FlushEntityChanges => {
+                        span("mods_joins_flush", || self.native_joins_flush(lp, false, 0));
+                        span("mods_leaves_flush", || self.native_leaves_flush(lp));
                     }
-                    LegacyStep::AdvanceOrderedLateCutoff => {
-                        // Preserve the late-pass boundary on frozen ticks too.
-                        self.server.ordered.late_from = sunrise_sim::join_seq::JoinSeq::upcoming();
+                    Step::ResolveEntityPortals => {
+                        sunrise_level::spans::time("entity_portals", || {
+                            self.find_entity_portals(lp);
+                            self.resolve_arrivals(lp);
+                        });
+                        self.drain_transfers_at_level_tick(lp);
                     }
-                    LegacyStep::MovingPistons => {
+                    Step::HubLevelPass => {
+                        if self.server.players.actor().is_none_or(|key| {
+                            key == crate::game::server_side::players::PlayerKey::CONSOLE
+                        }) {
+                            self.sync_acting_player_store_body(lp);
+                        }
+                        sunrise_level::spans::time("tick_lan", || self.tick_level_hub(lp));
+                    }
+                    Step::Sleep => {
+                        sunrise_level::spans::time("tick_sleep", || self.tick_sleep(lp));
+                        span("sleep_status", || self.announce_sleep_status(lp));
+                        span("sleep_status", || self.free_left_beds(lp));
+                    }
+                    Step::End => {
+                        sunrise_level::spans::time("tick_end", || self.tick_end(lp))?;
+                        sunrise_level::spans::time("end_gateways", || {
+                            self.find_end_gateway_portals(lp);
+                            self.resolve_end_gateway_arrivals(lp)
+                        })?;
+                        span("end_gateways", || self.keep_gateway_destinations(lp));
+                    }
+                    Step::MovingPistons => {
                         sunrise_level::spans::time("tick_moving_pistons", || {
                             crate::rng_count::in_consumer(
                                 crate::rng_count::Consumer::MovingPistons,
-                                || self.tick_moving_pistons(),
+                                || self.tick_moving_pistons(lp),
                             )
                         })?;
                     }
-                    LegacyStep::BlockEntities => {
+                    Step::BlockEntities => {
                         sunrise_level::spans::time("tick_block_entities", || {
                             crate::rng_count::in_consumer(
                                 crate::rng_count::Consumer::BlockEntities,
-                                || self.tick_block_entities(),
+                                || self.tick_block_entities(lp),
                             )
                         })?;
                     }
-                    LegacyStep::Sculk => {
+                    Step::Sculk => {
                         let _rng =
                             crate::rng_count::guard_consumer(crate::rng_count::Consumer::Sculk);
                         sunrise_level::spans::time("tick_sculk_entities", || {
-                            self.tick_sculk_entities()
+                            self.tick_sculk_entities(lp)
                         });
                         sunrise_level::spans::time("tick_sculk_blocks", || {
-                            self.tick_sculk_blocks()
+                            self.tick_sculk_blocks(lp)
                         })?;
                     }
-                    LegacyStep::BlockEntityServers => {
+                    Step::BlockEntityServers => {
                         sunrise_level::spans::time("tick_block_entity_servers", || {
                             crate::rng_count::in_consumer(
                                 crate::rng_count::Consumer::BlockEntityServers,
-                                || self.tick_block_entity_servers(),
+                                || self.tick_block_entity_servers(lp),
                             )
                         });
                         // A conduit's hurt teleports an enderman now (`Enderman.hurtServer`).
                         span("settle_hurt_teleports", || {
                             crate::rng_count::in_consumer(
                                 crate::rng_count::Consumer::ConduitHurtTeleports,
-                                || self.settle_hurt_teleports(),
+                                || self.settle_hurt_teleports(lp),
                             )
                         })?;
                     }
-                    LegacyStep::ClearPendingEntities => {
+                    Step::LoadEntitiesAndVehicle => {
+                        sunrise_level::spans::time("spawn_loaded_entities", || {
+                            self.spawn_loaded_entities(lp)
+                        });
+                        // The ride the player's file names, once the vehicle is in the world.
+                        self.restore_root_vehicle(lp);
+                    }
+                    Step::ClearPendingEntities => {
                         // Entity loading follows every block entity ticker, even on a frozen level.
-                        self.common.world.entities_pending.clear();
+                        lp.common.lv.world.entities_pending.clear();
                     }
-                    LegacyStep::GameTests => {
-                        span("tick_game_tests", || self.tick_game_tests());
+                    Step::GameTests => {
+                        span("tick_game_tests", || self.tick_game_tests(lp));
                     }
-                    LegacyStep::PublishBossBars => {
-                        span("publish_boss_bars", || self.publish_boss_bars());
-                    }
-                    LegacyStep::LanNoteJoined => {
-                        sunrise_level::spans::time("lan_note_joined", || self.lan_note_joined());
+                    Step::PublishBossBars => {
+                        span("publish_boss_bars", || self.publish_boss_bars(lp));
                     }
                 }
             }
         }
+        // ChunkMap.addEntity: what add points admitted after the pass is delivered before the tick ends.
+        self.lan_note_joined(lp);
+        if !lp.common.lv.store.departures().released().is_empty() {
+            let _ = lp.common.lv.store.departures_mut().drain_released();
+        }
+        if lp.common.lv.store.needs_compact() {
+            let _ = lp.common.lv.store.compact();
+        }
+        if lp.common.lv.bodies.needs_compact() {
+            let _ = lp.common.lv.bodies.compact(lp.common.lv.store.barrier());
+        }
         Ok(())
     }
 
-    pub fn tick_mobs(&mut self) -> Result<()> {
-        self.tick_creatures()?;
-        if !self.common.entity_attachments.is_empty() {
-            self.prune_entity_attachments();
+    /// The cart pushes, the unified entity walk, then on a running level the work vanilla leaves for after it.
+    fn tick_entities(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        running: bool,
+    ) -> Result<()> {
+        let mut primable = Vec::new();
+        if running {
+            span("push_carts", || self.push_carts(lp));
+            self.settle_hurt_teleports(lp)?;
+            lp.pl.attack_ticks = lp.pl.attack_ticks.wrapping_add(1);
+            self.refresh_gear_knockback_resistance(lp);
+            lp.lv.advance_tick_pass(&mut lp.common.lv.bodies);
+            if !lp.common.lv.bodies.mobs.is_empty() {
+                primable = self.sulfur_cubes_adopted_explosive(lp);
+            }
         }
-        self.refresh_stand_and_dragon_equipment_attributes();
-        self.position_rider();
-        self.tick_player_stat_counters();
-        self.tick_scoreboard();
-        self.load_bossbars();
-        self.common.player_border();
-        self.border_damage();
-        self.tick_advancements();
+        self.tick_entities_walk(lp, running)?;
+        if running {
+            let mobs_present = !lp.common.lv.bodies.mobs.is_empty();
+            if mobs_present {
+                self.tick_skeleton_traps(lp);
+                self.villager_item_sense(lp);
+                self.villager_pickups(lp);
+            }
+            self.deliver_walk_mob_outputs(lp)?;
+            if mobs_present {
+                self.finish_walk_mob_systems(lp, &primable)?;
+            }
+            self.tick_vehicle_watch(lp);
+            self.broadcast_living_equipment_changes(lp);
+            if self.common.is_logical_server() {
+                span("hoppers_catch_items", || self.hoppers_catch_items(lp));
+            }
+            self.run_mob_residuals(lp);
+            span("mods_leaves_flush", || self.native_leaves_flush(lp));
+        }
         Ok(())
+    }
+
+    /// The level-wide mob systems after the walk, the outbox's late events, and the size and rider settling; skipped on a level with no mobs.
+    pub(in crate::game) fn finish_walk_mob_systems(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        primable: &[(u32, i32)],
+    ) -> Result<()> {
+        self.tick_allays(lp);
+        self.tick_pandas(lp);
+        self.tick_foxes(lp);
+        self.tick_dolphins(lp);
+        self.tick_mob_looting(lp);
+        self.tick_sniffer_server(lp);
+        self.piglin_pickups(lp);
+        self.sulfur_cube_pickups(lp);
+        self.sulfur_cube_power_priming(lp, primable);
+        let mut queued = Vec::new();
+        for (_, m) in lp.common.lv.bodies.mobs.iter_mut() {
+            queued.append(&mut m.outbox);
+        }
+        if !queued.is_empty() {
+            self.handle_mob_events(lp, queued)?;
+        }
+        self.settle_hurt_teleports(lp)?;
+        self.native_mob_sizes(lp);
+        self.native_entity_sizes(lp);
+        self.dismount_underwater_mob_riders(lp);
+        Ok(())
+    }
+
+    /// The batches and pushes the walk's mob turns queued, delivered once the walk is over; an idle level costs no allocation.
+    fn deliver_walk_mob_outputs(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> Result<()> {
+        if !lp.lv.mob_outputs.is_empty() {
+            self.deliver_pending_mob_actions(lp)?;
+        }
+        Ok(())
+    }
+
+    /// A running level's entity walk and its residual, for tests and the allocation probe.
+    pub fn tick_mobs(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> Result<()> {
+        self.tick_entities(lp, true)
+    }
+
+    fn run_mob_residuals(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        for residual in MobResidual::ALL {
+            match residual {
+                MobResidual::Attachments => {
+                    if !self.common.entity_attachments.is_empty() {
+                        self.prune_entity_attachments(lp);
+                    }
+                }
+                MobResidual::EquipmentAttributes => {
+                    self.refresh_stand_and_dragon_equipment_attributes(lp);
+                }
+                MobResidual::Riders => self.position_rider(lp),
+                MobResidual::StatCounters => self.tick_player_stat_counters(lp),
+                MobResidual::Scoreboard => self.tick_scoreboard(lp),
+                MobResidual::Bossbars => self.load_bossbars(),
+                MobResidual::Border => self.common.player_border(&mut lp.common),
+                MobResidual::BorderDamage => self.border_damage(lp),
+                MobResidual::Advancements => self.tick_advancements(lp),
+            }
+        }
     }
 }
-
-use sunrise_gameplay_common::game::mounts_common::MountsCommonGameExt1 as _;

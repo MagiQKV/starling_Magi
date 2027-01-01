@@ -4,11 +4,12 @@
 //! `social_screen`. Blocking is Mojang's service (`UserApiService.isBlockedPlayer`), which
 //! Sunrise does not offer: nobody is blocked, as in vanilla's offline mode.
 use super::Screen;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use sunrise_client::{
     social_screen::{self, Action, Entry, Page, SocialView},
     ui::EditBox,
 };
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_game_data::text::Text;
 use sunrise_level::profile_lookup::TabPlayer;
 use winit::keyboard::KeyCode;
@@ -18,7 +19,7 @@ pub struct Social {
     pub hidden: HashSet<u128>,
     /// `discoveredNamesToUUID`, the other way: the names of the players seen, so a hidden player
     /// who left is still listed by name.
-    pub(in crate::game) names: HashMap<u128, String>,
+    pub(in crate::game) names: FxHashMap<u128, String>, // LOOKUP
     pub(in crate::game) page: Page,
     pub(in crate::game) search: EditBox,
     /// `PlayerEntry.TOOLTIP_DELAY`: the row buttons' tooltips wait 500 ms.
@@ -30,8 +31,11 @@ pub struct Social {
 
 impl crate::game::ClientGame<'_> {
     /// The players of the level, as the tab list shows them, and the local player's id.
-    pub(in crate::game::client_side) fn social_players(&mut self) -> (Vec<TabPlayer>, u128) {
-        match self.remote_tab_players() {
+    pub(in crate::game::client_side) fn social_players(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> (Vec<TabPlayer>, u128) {
+        match self.remote_tab_players(lp) {
             Some((players, _, _)) => {
                 let me = self.client.remote.as_ref().map_or(0, |r| r.profile());
                 (players, me)
@@ -48,26 +52,33 @@ impl crate::game::ClientGame<'_> {
         id != me
     }
     /// `new SocialInteractionsScreen(lastScreen)`: it opens on All, with an empty search.
-    pub(in crate::game::client_side) fn open_social(&mut self, from_pause: bool) {
+    pub(in crate::game::client_side) fn open_social(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        from_pause: bool,
+    ) {
         self.client.social.page = Page::All;
         self.client.social.search.set_value("");
         self.client.social.tooltip = Default::default();
         self.client.social.scroll = 0.0;
         self.client.social.from_pause = from_pause;
-        self.set_screen(Screen::Social);
-        self.capture(false);
+        self.set_screen(lp, Screen::Social);
+        self.capture(lp, false);
     }
-    pub fn close_social(&mut self) {
+    pub fn close_social(&mut self, lp: &mut crate::game::ClientTurn) {
         if self.client.social.from_pause {
-            self.set_screen(Screen::Paused);
+            self.set_screen(lp, Screen::Paused);
         } else {
-            self.set_screen(Screen::Playing);
-            self.capture(true);
+            self.set_screen(lp, Screen::Playing);
+            self.capture(lp, true);
         }
     }
     /// The page's rows, sorted and filtered as `SocialInteractionsPlayerList` does.
-    pub(in crate::game::client_side) fn social_view(&mut self) -> SocialView {
-        let (players, me) = self.social_players();
+    pub(in crate::game::client_side) fn social_view(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> SocialView {
+        let (players, me) = self.social_players(lp);
         for p in &players {
             self.client.social.names.insert(p.uuid, p.name.clone());
         }
@@ -138,15 +149,20 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game::client_side) fn draw_social_screen(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         batch: &mut sunrise_client::hud::HudBatch,
     ) {
         self.flush_skin_slots();
-        let view = self.social_view();
+        let view = self.social_view(lp);
         sunrise_client::widgets::begin_screen(|| {
             sunrise_client::widgets::ScreenInfo::new("social", social_screen::TITLE)
         });
         social_screen::draw_background(batch, &self.client.gui.atlas, true);
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         let tooltip = social_screen::draw_contents(
             batch,
             &self.client.gui.atlas,
@@ -155,7 +171,11 @@ impl crate::game::ClientGame<'_> {
             &mut self.client.social.search,
             &mut self.client.social.tooltip,
         );
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Foreground,
+        );
         if let Some(tooltip) = tooltip {
             sunrise_client::ui::tooltip(
                 batch,
@@ -167,27 +187,36 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game) fn social_press_child(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: u64,
         mapped_cursor: (f32, f32),
     ) -> bool {
-        let view = self.social_view();
+        let view = self.social_view(lp);
         let Some(kind) = social_screen::click_for_tag(tag, &view) else {
             return false;
         };
-        self.social_apply_click(kind, mapped_cursor.0)
+        self.social_apply_click(lp, kind, mapped_cursor.0)
     }
 
-    pub(in crate::game::client_side) fn social_click(&mut self) -> bool {
+    pub(in crate::game::client_side) fn social_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         let size = self.gui_size();
         let cursor = self.client.cursor;
-        let view = self.social_view();
+        let view = self.social_view(lp);
         let Some(kind) = social_screen::click_kind(size, cursor, &view) else {
             return false;
         };
-        self.social_apply_click(kind, cursor.0)
+        self.social_apply_click(lp, kind, cursor.0)
     }
 
-    fn social_apply_click(&mut self, kind: social_screen::Click, cursor_x: f32) -> bool {
+    fn social_apply_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        kind: social_screen::Click,
+        cursor_x: f32,
+    ) -> bool {
         // The widget first: the search box's `onClick` puts the caret under the
         // pointer, before any list button is considered.
         if let social_screen::Click::Search = kind {
@@ -201,7 +230,7 @@ impl crate::game::ClientGame<'_> {
         let social_screen::Click::Action(action) = kind else {
             return false;
         };
-        self.play_audio_button_click();
+        self.play_audio_button_click(lp);
         match action {
             Action::Page(page) => {
                 self.client.social.page = page;
@@ -229,26 +258,34 @@ impl crate::game::ClientGame<'_> {
                 };
                 let line = Text::translate(key, &[Text::literal(name)]);
                 self.say_system_now(&line);
-                self.client_system_message(line);
+                self.client_system_message(lp, line);
             }
-            Action::Done => self.close_social(),
+            Action::Done => self.close_social(lp),
         }
         true
     }
     /// `AbstractSelectionList.mouseScrolled`: a row's height and a bit a notch.
-    pub(in crate::game::client_side) fn social_scroll(&mut self, delta: f32) -> bool {
+    pub(in crate::game::client_side) fn social_scroll(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        delta: f32,
+    ) -> bool {
         if !social_screen::list_contains(self.client.cursor, self.gui_size()) {
             return false;
         }
         self.client.social.scroll -= delta * 18.0;
         // `social_view` clamps it to the list.
-        let _ = self.social_view();
+        let _ = self.social_view(lp);
         true
     }
     /// The search box has the focus from the start (`setInitialFocus`): typing fills it.
-    pub(in crate::game::client_side) fn social_key(&mut self, key: KeyCode) -> bool {
+    pub(in crate::game::client_side) fn social_key(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: KeyCode,
+    ) -> bool {
         if key == KeyCode::Escape {
-            self.close_social();
+            self.close_social(lp);
             return true;
         }
         let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
@@ -278,7 +315,7 @@ impl Default for Social {
         search.max_length = 16;
         Self {
             hidden: HashSet::new(),
-            names: HashMap::new(),
+            names: FxHashMap::default(),
             page: Page::All,
             search,
             tooltip: Default::default(),

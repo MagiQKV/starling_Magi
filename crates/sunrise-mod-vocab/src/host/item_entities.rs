@@ -87,7 +87,7 @@ pub trait ItemEntitiesBackendMut {
     /// the dead), and `Err(Unavailable)` on a client.
     ///
     /// Not transactional: the pickup commits at once, its take packet and sound included.
-    /// Inside an open transaction it is refused with `Err(InTransaction)` and nothing is done.
+    /// Inside an open transaction it is refused with `Err(Unsettled)` and nothing is done.
     fn player_touch_item(
         &mut self,
         player: PlayerRef,
@@ -100,7 +100,7 @@ pub trait ItemEntitiesBackendMut {
     /// the orb's count is taken with the take animation and sound, its value goes through
     /// Mending and the rest to the player's experience, and a one-count orb is discarded.
     /// `Ok(true)` when taken. The same for the host's own player and for a LAN guest. `Err` as
-    /// for `player_touch_item`, including `Err(InTransaction)`: the orb's take, Mending and the
+    /// for `player_touch_item`, including `Err(Unsettled)`: the orb's take, Mending and the
     /// experience commit at once and are refused inside an open transaction.
     fn player_touch_orb(
         &mut self,

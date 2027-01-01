@@ -54,15 +54,21 @@ fn tracking_emitters_follow_the_packet_target() {
     )
     .unwrap();
     let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-    game.connect_local(client, "EmitterTest").unwrap();
-    let remote = game.client.remote.as_mut().unwrap();
-    remote.entity_id = 7;
-    remote.logged_in = true;
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.0, 64.0, 0.0)));
-    game.client.particles.0.seed_randoms(42, 43, 44);
+    game.with_here(|game, lp| {
+        game.connect_local(lp, client, "EmitterTest").unwrap();
+        let remote = game.client.remote.as_mut().unwrap();
+        remote.entity_id = 7;
+        remote.logged_in = true;
+        lp.common
+            .pl
+            .player
+            .set_live(PlayerMotion::new(game.motion, Vec3::new(0.0, 64.0, 0.0)));
+        game.client.particles.0.seed_randoms(42, 43, 44);
 
-    let check =
-        |game: &sunrise_client_gameplay::game::ClientGame<'_>, ty, feet: [f64; 3], height: f32| {
+        let check = |game: &sunrise_client_gameplay::game::ClientGame<'_>,
+                     ty,
+                     feet: [f64; 3],
+                     height: f32| {
             let mut seen = false;
             for (options, at, velocity) in game.client.particles.0.requested.as_ref().unwrap() {
                 if options.ty != ty {
@@ -79,83 +85,96 @@ fn tracking_emitters_follow_the_packet_target() {
             }
             assert!(seen, "no {ty:?} emissions");
         };
-    let types = [
-        ParticleType::Crit,
-        ParticleType::EnchantedHit,
-        ParticleType::TotemOfUndying,
-    ];
-    let target = 40;
-    let start = [5.0, 64.0, 7.0];
-    game.spawn_entity(target, "minecraft:player", start, [0.0; 3]);
-    game.client.particles.0.requested = Some(Vec::new());
-    for action in [1, 2] {
-        game.handle_packet(C::Animate(play::Animate { id: target, action }))
-            .unwrap();
-    }
-    game.handle_packet(C::EntityEvent(play::EntityEvent {
-        id: target,
-        event: TOTEM_EVENT,
-    }))
-    .unwrap();
-    for ty in types {
-        check(&game, ty, start, 1.8);
-    }
+        let types = [
+            ParticleType::Crit,
+            ParticleType::EnchantedHit,
+            ParticleType::TotemOfUndying,
+        ];
+        let target = 40;
+        let start = [5.0, 64.0, 7.0];
+        game.spawn_entity(lp, target, "minecraft:player", start, [0.0; 3]);
+        game.client.particles.0.requested = Some(Vec::new());
+        for action in [1, 2] {
+            game.handle_packet(lp, C::Animate(play::Animate { id: target, action }))
+                .unwrap();
+        }
+        game.handle_packet(
+            lp,
+            C::EntityEvent(play::EntityEvent {
+                id: target,
+                event: TOTEM_EVENT,
+            }),
+        )
+        .unwrap();
+        for ty in types {
+            check(game, ty, start, 1.8);
+        }
 
-    let moved = [15.0, 65.0, -2.0];
-    game.client.particles.0.requested = Some(Vec::new());
-    game.handle_packet(C::SetEntityData(play::SetEntityData {
-        id: target,
-        values: vec![(6, serializer::POSE, Value::Id(Pose::Crouching.id()))],
-    }))
-    .unwrap();
-    game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
-        id: target,
-        path: play::PositionPath::Linear(moved),
-        yaw: 0.0,
-        pitch: 0.0,
-        on_ground: true,
-    }))
-    .unwrap();
-    for _ in 0..4 {
-        game.tick_remote_entities(true);
-    }
-    game.tick_particles();
-    for ty in types {
-        check(&game, ty, moved, 1.5);
-    }
+        let moved = [15.0, 65.0, -2.0];
+        game.client.particles.0.requested = Some(Vec::new());
+        game.handle_packet(
+            lp,
+            C::SetEntityData(play::SetEntityData {
+                id: target,
+                values: vec![(6, serializer::POSE, Value::Id(Pose::Crouching.id()))],
+            }),
+        )
+        .unwrap();
+        game.handle_packet(
+            lp,
+            C::EntityPositionSync(play::EntityPositionSync {
+                id: target,
+                path: play::PositionPath::Linear(moved),
+                yaw: 0.0,
+                pitch: 0.0,
+                on_ground: true,
+            }),
+        )
+        .unwrap();
+        for _ in 0..4 {
+            game.tick_remote_entities(lp, true);
+        }
+        game.tick_particles(lp);
+        for ty in types {
+            check(game, ty, moved, 1.5);
+        }
 
-    // The old entity moved again before unpairing. Re-pairing its id before
-    // the next particle tick keeps emitting at the old entity's final body.
-    game.client.particles.0.requested = Some(Vec::new());
-    let last = [18.0, 65.0, -2.0];
-    game.common
-        .mob_index
-        .get_mut(&mut game.common.entities.mobs, target as u32)
-        .unwrap()
-        .core
-        .position = Vec3::new(last[0], last[1], last[2]);
-    game.handle_packet(C::RemoveEntities(play::RemoveEntities {
-        ids: vec![target],
-    }))
-    .unwrap();
-    game.spawn_entity(target, "minecraft:player", [28.0, 67.0, 1.0], [0.0; 3]);
-    game.tick_particles();
-    for ty in types {
-        check(&game, ty, last, 1.5);
-    }
+        // The old entity moved again before unpairing. Re-pairing its id before
+        // the next particle tick keeps emitting at the old entity's final body.
+        game.client.particles.0.requested = Some(Vec::new());
+        let last = [18.0, 65.0, -2.0];
+        let target_key = game.client.replicas.key_by_wire_i32(target).unwrap();
+        let _ = game.client.replica_store.edit().set_position(
+            sunrise_sim::store::occupant::ClientOccupant(target_key),
+            Vec3::new(last[0], last[1], last[2]),
+        );
+        game.handle_packet(
+            lp,
+            C::RemoveEntities(play::RemoveEntities { ids: vec![target] }),
+        )
+        .unwrap();
+        game.spawn_entity(lp, target, "minecraft:player", [28.0, 67.0, 1.0], [0.0; 3]);
+        game.tick_particles(lp);
+        for ty in types {
+            check(game, ty, last, 1.5);
+        }
 
-    game.client.particles.0.clear();
-    game.client.particles.0.requested = Some(Vec::new());
-    game.handle_packet(C::EntityEvent(play::EntityEvent {
-        id: 7,
-        event: TOTEM_EVENT,
-    }))
-    .unwrap();
-    check(&game, ParticleType::TotemOfUndying, [0.0, 64.0, 0.0], 1.8);
-    game.client.particles.0.requested = Some(Vec::new());
-    let player = game.player.as_mut().unwrap();
-    player.position = Vec3::new(-4.0, 68.0, 8.0);
-    player.set_pose(Pose::Swimming).unwrap();
-    game.tick_particles();
-    check(&game, ParticleType::TotemOfUndying, [-4.0, 68.0, 8.0], 0.6);
+        game.client.particles.0.clear();
+        game.client.particles.0.requested = Some(Vec::new());
+        game.handle_packet(
+            lp,
+            C::EntityEvent(play::EntityEvent {
+                id: 7,
+                event: TOTEM_EVENT,
+            }),
+        )
+        .unwrap();
+        check(game, ParticleType::TotemOfUndying, [0.0, 64.0, 0.0], 1.8);
+        game.client.particles.0.requested = Some(Vec::new());
+        let player = lp.common.pl.player.as_mut().unwrap();
+        player.position = Vec3::new(-4.0, 68.0, 8.0);
+        player.set_pose(Pose::Swimming).unwrap();
+        game.tick_particles(lp);
+        check(game, ParticleType::TotemOfUndying, [-4.0, 68.0, 8.0], 0.6);
+    });
 }

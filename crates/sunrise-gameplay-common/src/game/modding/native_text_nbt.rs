@@ -437,7 +437,7 @@ fn number_text(tag: &Tag) -> Option<String> {
 
 /// `UUIDUtil.CODEC`, which this decode accepts only whole.
 fn uuid(tag: &Tag) -> Option<[u64; 2]> {
-    let (id, true) = sunrise_level::profile_lookup::uuid_codec_nbt(tag)? else {
+    let (id, true) = sunrise_world::profile_codec::uuid_codec_nbt(tag)? else {
         return None;
     };
     Some([(id >> 64) as u64, id as u64])

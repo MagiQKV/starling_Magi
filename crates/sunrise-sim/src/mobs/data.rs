@@ -20,6 +20,7 @@ use std::{
     },
 };
 use sunrise_assets::resource_source::ResourceRoot;
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 use sunrise_world::registry::BlockStateId;
 
 const LAND: u16 = 1;
@@ -222,9 +223,9 @@ pub struct MobData {
     /// What the mods' block parts made of each state, by state (see [`MobData::resolve_parts`]).
     /// Empty until parts first resolve: every state then answers as the export says.
     pub resolved: std::sync::OnceLock<Vec<ResolvedState>>,
-    pub placements: HashMap<String, Placement>,
+    pub placements: FxHashMap<String, Placement>, // LOOKUP
     /// Each entity type's `SpawnPlacements.getHeightmapType`.
-    pub heightmaps: HashMap<String, Heightmap>,
+    pub heightmaps: FxHashMap<String, Heightmap>, // LOOKUP
     /// Biome tags (spawns_warm_variant_farm_animals, is_ocean...) by tag id.
     pub biome_tags: HashMap<String, std::collections::HashSet<String>>,
     /// The villager POI type of every block state (`PoiTypes.forState`),
@@ -234,10 +235,10 @@ pub struct MobData {
     /// worked out the first time a spawn asks.
     pub species_placements: std::sync::OnceLock<Vec<Placement>>,
     /// Spawn predicates registered by mods, resolved once at load, by entity type id.
-    pub mod_spawns: HashMap<String, RegisteredSpawnPlacement>,
+    pub mod_spawns: FxHashMap<String, RegisteredSpawnPlacement>, // LOOKUP
     /// Entity type IDs with a vanilla spawn placement, before mod registration.
     /// `None` means the original membership has not been captured.
-    pub vanilla_spawn_placements: Option<std::collections::HashSet<String>>,
+    pub vanilla_spawn_placements: Option<FxHashSet<String>>, // LOOKUP
 }
 impl MobData {
     /// Loads the shared mob rules.
@@ -246,7 +247,7 @@ impl MobData {
         #[derive(Deserialize)]
         struct Rules {
             states: Vec<(String, u16, f32)>,
-            placements: HashMap<String, SpawnRule>,
+            placements: FxHashMap<String, SpawnRule>, // LOOKUP
         }
         let path = root.join("mob-data.json");
         let rules: Rules = sunrise_world::json_file::read(&path)?;
@@ -279,9 +280,11 @@ impl MobData {
         .unwrap_or_default();
         Ok(data)
     }
-    fn install_vanilla_placements(&mut self, rules: HashMap<String, SpawnRule>) {
-        let mut registered = Some(std::collections::HashSet::new());
+    fn install_vanilla_placements(&mut self, rules: FxHashMap<String, SpawnRule>) {
+        // LOOKUP
+        let mut registered = Some(FxHashSet::default());
         for (id, rule) in rules {
+            // ORDER-FREE: set membership and keyed inserts only
             match (registered.as_mut(), rule.registered.as_bool()) {
                 (Some(membership), Some(true)) => {
                     membership.insert(id.clone());
@@ -457,7 +460,8 @@ impl MobData {
         declarations: &[SpawnPlacementDeclaration],
         is_loaded: impl Fn(&str) -> bool,
     ) -> Result<(), String> {
-        let mut installed = HashMap::new();
+        // LOOKUP
+        let mut installed = FxHashMap::default();
         if let Some(first) = declarations.first() {
             let Some(vanilla) = &self.vanilla_spawn_placements else {
                 return Err(format!(
@@ -594,7 +598,6 @@ mod tests {
     #[test]
     fn vanilla_spawn_placement_membership_requires_complete_metadata() {
         use serde_json::json;
-        use std::collections::HashSet;
 
         let folder = tempfile::tempdir().unwrap();
         let root = ResourceRoot::directory(folder.path().to_path_buf());
@@ -620,7 +623,7 @@ mod tests {
         });
         assert_eq!(
             load_membership(&export),
-            Some(HashSet::from(["minecraft:shulker".to_owned()]))
+            Some(FxHashSet::from_iter(["minecraft:shulker".to_owned()]))
         );
 
         export["placements"]["minecraft:player"]["registered"] = json!("false");
@@ -632,7 +635,7 @@ mod tests {
         assert_eq!(load_membership(&export), None);
         assert_eq!(
             load_membership(&json!({"states": [], "placements": {}})),
-            Some(HashSet::new())
+            Some(FxHashSet::default())
         );
     }
 
@@ -684,6 +687,7 @@ mod tests {
                 legacy_solid: false,
                 sturdy_full: 0,
                 classes: Arc::from([]),
+                class_bits: Default::default(),
                 outline: Arc::from([]),
                 outline_edges: Arc::from([]),
                 map_color: 0,

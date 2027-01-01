@@ -74,72 +74,101 @@ impl<'a> Edits<'a> {
         .unwrap();
         // A placed sign opens its editor for a live server player, whose
         // handle needs the open world's epoch.
-        game.native_lifecycle_open_started();
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.block_ticks
-            .add_empty_chunk(ChunkPos::new(0, 0))
-            .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        for command in setup {
-            assert!(game.run_command(command), "{command}");
-        }
-        game.lan_host(
-            sunrise_gameplay::game::lan::LanSettings {
-                port: 0,
-                guest_commands: false,
-                force_game_mode: false,
-            },
-            NetConfig::loopback(0, "sign-edit-test".into(), 4),
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: false,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 4,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
-        let mut inbox = Vec::new();
-        for (conn, uuid, name, at) in [
-            (A, A_UUID, "EditA", [6.5, 100.0, 4.5]),
-            (B, B_UUID, "EditB", [2.5, 100.0, 4.5]),
-        ] {
-            let (tx, rx) = mpsc::channel();
-            let mut guest = Guest::new(
-                Joined {
-                    conn,
-                    uuid,
-                    name: name.into(),
-                    properties: Vec::new(),
-                    info: ClientInformation::new(12),
-                    brand: "test".into(),
-                    sender: PlayerSender::new(tx, Arc::default()),
-                    latency: Arc::new(AtomicI32::new(0)),
-                    address: "127.0.0.1:25565".parse().unwrap(),
-                    expected: false,
+        let inbox = game.with_turn(|game, lp| {
+            game.native_lifecycle_open_started(lp);
+            game.build_registries();
+            game.set_allow_commands(true);
+            let mut chunk = Chunk::empty(0, 0);
+            chunk.lit = true;
+            lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+            lp.common
+                .lv
+                .block_ticks
+                .add_empty_chunk(ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command(lp, "forceload add 0 0"));
+            for command in setup {
+                assert!(game.run_command(lp, command), "{command}");
+            }
+            game.lan_host(
+                lp,
+                sunrise_gameplay::game::lan::LanSettings {
+                    port: 0,
+                    guest_commands: false,
+                    force_game_mode: false,
                 },
-                conn as i32,
-                at,
-                2,
-            );
-            guest.placed = true;
-            guest.loaded = true;
-            guest.dimension = "minecraft:overworld".into();
-            game.server.lan.as_mut().unwrap().hub.guests.push(guest);
-            inbox.push((conn, rx));
-        }
+                NetConfig::loopback(0, "sign-edit-test".into(), 4),
+                HubConfig {
+                    default_game_mode: 0,
+                    guest_commands: false,
+                    force_game_mode: false,
+                    hardcore: false,
+                    view_distance: 2,
+                    simulation_distance: 2,
+                    allow_flight: false,
+                    seed: 0,
+                    max_players: 4,
+                    integrated: false,
+                    levels: Default::default(),
+                    level_seeds: Default::default(),
+                },
+            )
+            .unwrap();
+            let mut inbox = Vec::new();
+            for (conn, uuid, name, at) in [
+                (A, A_UUID, "EditA", [6.5, 100.0, 4.5]),
+                (B, B_UUID, "EditB", [2.5, 100.0, 4.5]),
+            ] {
+                let (tx, rx) = mpsc::channel();
+                let guest_key = sunrise_sim::lan::PlayerSlab::allocate(
+                    &mut game.server.players,
+                    sunrise_sim::lan::ActorIdentity {
+                        conn,
+                        uuid,
+                        entity_id: conn as i32,
+                        fake: false,
+                        name: name.into(),
+                    },
+                )
+                .unwrap();
+                let mut guest = Guest::new(
+                    guest_key,
+                    Joined {
+                        conn,
+                        uuid,
+                        name: name.into(),
+                        properties: Vec::new(),
+                        info: ClientInformation::new(12),
+                        brand: "test".into(),
+                        sender: PlayerSender::new(tx, Arc::default()),
+                        latency: Arc::new(AtomicI32::new(0)),
+                        address: "127.0.0.1:25565".parse().unwrap(),
+                        expected: false,
+                    },
+                    conn as i32,
+                    at,
+                    2,
+                );
+                guest.placed = true;
+                guest.loaded = true;
+                guest.dimension = "minecraft:overworld".into();
+                game.server
+                    .players
+                    .get_mut(guest_key)
+                    .unwrap()
+                    .body_parts()
+                    .seed(at);
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .guests
+                    .push(guest, &mut game.server.players);
+                inbox.push((conn, rx));
+            }
+            inbox
+        });
         Self {
             game,
             inbox,
@@ -155,15 +184,20 @@ impl<'a> Edits<'a> {
     }
     /// Runs `packet` as if `conn`'s client had sent it.
     fn packet(&mut self, conn: u32, packet: S) {
-        self.game.lan_guest_packet(conn, packet);
+        self.game
+            .with_turn(|game, lp| game.lan_guest_packet(lp, conn, packet));
     }
     /// `Level.tickBlockEntities`.
     fn tick(&mut self) {
-        self.game.tick_block_entities().unwrap();
+        self.game
+            .with_turn(|game, lp| game.tick_block_entities(lp))
+            .unwrap();
     }
     /// `PlayerList.remove` for `conn`.
     fn leave(&mut self, conn: u32) {
-        self.host().hub.guests.retain(|g| g.conn != conn);
+        let server = &mut self.game.server;
+        let guests = &mut server.lan.as_mut().unwrap().hub.guests;
+        guests.remove_where(&mut server.players, |g| g.conn != conn);
     }
     /// `ServerGamePacketListenerImpl.handleUseItemOn` from `conn` on the top
     /// face of `pos`.
@@ -194,51 +228,52 @@ impl<'a> Edits<'a> {
             }),
         );
     }
-    fn sign(&self, pos: [i32; 3]) -> &SignData {
-        match self
-            .game
-            .world
-            .block_entities
-            .get(&(pos[0], pos[1], pos[2]))
-        {
-            Some(BlockEntity::Sign(sign)) => sign,
-            other => panic!("no sign at {pos:?}: {other:?}"),
-        }
+    fn sign(&mut self, pos: [i32; 3]) -> SignData {
+        self.game.with_turn(|_, lp| {
+            match lp
+                .common
+                .lv
+                .world
+                .block_entities
+                .get(&(pos[0], pos[1], pos[2]))
+            {
+                Some(BlockEntity::Sign(sign)) => sign.clone(),
+                other => panic!("no sign at {pos:?}: {other:?}"),
+            }
+        })
     }
     /// Puts `stack` in `conn`'s main hand and selects it.
     fn hold(&mut self, conn: u32, stack: ItemStack) {
-        self.host()
-            .hub
-            .guests
-            .update_connection(conn, |guest| {
-                guest.inventory[0] = Some(stack);
-                guest.selected = 0;
-            })
-            .unwrap();
+        let key = self.host().hub.guest(conn).unwrap().player;
+        let record = self.game.server.players.get_mut(key).unwrap();
+        record.common.inventory[0] = Some(stack);
+        record.common.selected = 0;
     }
     /// The count of the stack `conn` holds.
     fn held(&mut self, conn: u32) -> u32 {
-        let guest = self
+        let key = self
             .host()
             .hub
             .guests
             .iter()
             .find(|g| g.conn == conn)
-            .unwrap();
-        guest.inventory[guest.selected]
+            .unwrap()
+            .player;
+        let common = &self.game.server.players.get(key).unwrap().common;
+        common.inventory[common.selected]
             .as_ref()
             .map_or(0, |s| s.count)
     }
     /// Moves `conn`'s body to `at`.
     fn move_to(&mut self, conn: u32, at: [f64; 3]) {
-        self.host()
-            .hub
-            .guests
-            .update_connection(conn, |guest| {
-                guest.position = at;
-                guest.previous_position = at;
-            })
-            .unwrap();
+        let key = self.host().hub.guest(conn).unwrap().player;
+        self.game
+            .server
+            .players
+            .get_mut(key)
+            .unwrap()
+            .body_parts()
+            .seed(at);
     }
     /// Whether `conn`'s client was sent an `OpenSignEditor` since the last
     /// call.

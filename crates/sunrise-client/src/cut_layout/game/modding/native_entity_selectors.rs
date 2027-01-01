@@ -149,45 +149,54 @@ mod tests {
             sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
             mod_platform::testing::with_mods(mods, || {
                 crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
-                    let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-                    game.connect_local(client, "SelectorSyncTest").unwrap();
-                    assert!(game.ui.registries.selector_tokens.is_empty());
-                    assert_eq!(calls.load(Ordering::Relaxed), 0);
-                    let tokens = vec![SelectorToken {
-                        name: "remote_allies".into(),
-                        tooltip: "test.remote_allies".into(),
-                        players_only: true,
-                        limit: 1,
-                        sort: "nearest",
-                    }];
-                    game.apply_packet(sunrise_protocol::packets::play::Clientbound::CustomPayload(
-                        sunrise_protocol::packets::configuration::CustomPayload {
-                            channel: sunrise_sim::lan::commands::selector_sync::CHANNEL.into(),
-                            data: sunrise_sim::lan::commands::selector_sync::encode(&tokens),
-                        },
-                    ))
-                    .unwrap();
-                    assert_eq!(game.ui.registries.selector_tokens, tokens);
-                    game.build_registries();
-                    assert_eq!(game.ui.registries.selector_tokens, tokens);
-                    assert_eq!(calls.load(Ordering::Relaxed), 0);
-                    for data in [
-                        vec![2],
-                        vec![9],
-                        sunrise_sim::lan::commands::selector_sync::encode(&tokens),
-                    ] {
+                    game.with_here(|game, lp| {
+                        let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                        game.connect_local(lp, client, "SelectorSyncTest").unwrap();
+                        assert!(game.ui.registries.selector_tokens.is_empty());
+                        assert_eq!(calls.load(Ordering::Relaxed), 0);
+                        let tokens = vec![SelectorToken {
+                            name: "remote_allies".into(),
+                            tooltip: "test.remote_allies".into(),
+                            players_only: true,
+                            limit: 1,
+                            sort: "nearest",
+                        }];
                         game.apply_packet(
+                            lp,
                             sunrise_protocol::packets::play::Clientbound::CustomPayload(
                                 sunrise_protocol::packets::configuration::CustomPayload {
                                     channel: sunrise_sim::lan::commands::selector_sync::CHANNEL
                                         .into(),
-                                    data,
+                                    data: sunrise_sim::lan::commands::selector_sync::encode(
+                                        &tokens,
+                                    ),
                                 },
                             ),
                         )
                         .unwrap();
-                        assert!(game.ui.registries.selector_tokens.is_empty());
-                    }
+                        assert_eq!(game.ui.registries.selector_tokens, tokens);
+                        game.build_registries();
+                        assert_eq!(game.ui.registries.selector_tokens, tokens);
+                        assert_eq!(calls.load(Ordering::Relaxed), 0);
+                        for data in [
+                            vec![2],
+                            vec![9],
+                            sunrise_sim::lan::commands::selector_sync::encode(&tokens),
+                        ] {
+                            game.apply_packet(
+                                lp,
+                                sunrise_protocol::packets::play::Clientbound::CustomPayload(
+                                    sunrise_protocol::packets::configuration::CustomPayload {
+                                        channel: sunrise_sim::lan::commands::selector_sync::CHANNEL
+                                            .into(),
+                                        data,
+                                    },
+                                ),
+                            )
+                            .unwrap();
+                            assert!(game.ui.registries.selector_tokens.is_empty());
+                        }
+                    })
                 });
             });
             Err(())

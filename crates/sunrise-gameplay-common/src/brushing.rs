@@ -12,6 +12,7 @@ pub struct BrushState {
     pub resets_at: i64,
     pub cooldown_ends_at: i64,
     pub hit_face: Option<[i32; 3]>,
+    pub in_progress: bool,
 }
 
 /// `BrushableBlockEntity.getCompletionState`: the `dusted` property.

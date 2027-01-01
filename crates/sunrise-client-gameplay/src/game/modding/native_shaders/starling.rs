@@ -25,6 +25,18 @@ pub(in crate::game) struct Look {
     selection: String,
     resolved: PathBuf,
     pub(in crate::game) resolved_at: Option<Instant>,
+    /// Whether the resolved path is one of Sunrise's own packs, as last looked at.
+    pub(in crate::game) native: bool,
+    /// One of Sunrise's own packs is the pick that runs (`advance_shader_pack`).
+    pub(in crate::game) runs: bool,
+}
+
+impl Look {
+    /// The files are read again, whatever they were: the renderer or the resources changed.
+    pub(in crate::game) fn again(&mut self) {
+        self.stamp = None;
+        self.looked = None;
+    }
 }
 
 /// The player's option values of the pack at `path`, when there are any, in its fingerprint.
@@ -78,10 +90,21 @@ impl NativeShaders {
             if !keep_path {
                 look.resolved = resolved;
             }
+            look.native = sunrise_shader_api::package::is_pack(&look.resolved);
             look.selection = picked.to_owned();
             look.resolved_at = Some(Instant::now());
         }
         look.resolved.clone()
+    }
+
+    /// Where the pick `picked` is when it is one of Sunrise's own packs, else `None`. Another
+    /// pick is looked for on disk once, when it is picked.
+    pub fn native_path(&mut self, dir: &Path, picked: &str, filesystem: bool) -> Option<PathBuf> {
+        let named = crate::game::client_side::shader_packs::is_native_name(picked);
+        if named || self.look.native || self.look.selection != picked {
+            self.resolve_path(dir, picked, filesystem);
+        }
+        (named || self.look.native).then(|| self.look.resolved.clone())
     }
 
     /// The pick changed to `name` (a resolved path): its files are read again.
@@ -102,7 +125,12 @@ impl NativeShaders {
 impl crate::game::ClientGame<'_> {
     /// Builds the pack at `path` when its files changed since it was last read, its outcome kept
     /// under the pick's Iris compatibility switch `mode` (`outcome`), as `pack_shape` reads it.
-    pub(in crate::game) fn tick_native_shader_pack(&mut self, path: &Path, mode: IrisCompat) {
+    pub(in crate::game) fn tick_native_shader_pack(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        path: &Path,
+        mode: IrisCompat,
+    ) {
         // A reload would replace the pack a `screenshot-sequence` draws: it waits for the reply.
         if self.client.screenshot_sequence.0.is_some() {
             return;
@@ -189,12 +217,12 @@ impl crate::game::ClientGame<'_> {
         {
             sunrise_client::sprites::set_labpbr_maps(true);
             log::info!("Sunrise: reloading resources for the LabPBR maps a native pack reads");
-            self.reload_packs();
+            self.reload_packs(lp);
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         match result {
             Ok((m, labels, translucent)) => {
-                self.set_translucent_layers(translucent);
+                self.set_translucent_layers(lp, translucent);
                 log::info!(
                     "shader pack {} {}: {} in {} ms",
                     m.id,
@@ -203,20 +231,20 @@ impl crate::game::ClientGame<'_> {
                     now.elapsed().as_millis()
                 );
                 if reload {
-                    self.client_system_message(Text::literal(format!(
-                        "Shader pack {} reloaded",
-                        m.name
-                    )));
+                    self.client_system_message(
+                        lp,
+                        Text::literal(format!("Shader pack {} reloaded", m.name)),
+                    );
                 }
             }
             Err(problems) => {
                 log::warn!("shader pack {name} refused: {}", problems.join("; "));
-                self.client_system_message(Text::colored(
-                    format!("Shader pack {name} refused:"),
-                    RED,
-                ));
+                self.client_system_message(
+                    lp,
+                    Text::colored(format!("Shader pack {name} refused:"), RED),
+                );
                 for p in problems {
-                    self.client_system_message(Text::colored(p, RED));
+                    self.client_system_message(lp, Text::colored(p, RED));
                 }
             }
         }

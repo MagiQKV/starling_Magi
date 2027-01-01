@@ -1,16 +1,39 @@
 //! Entity geometry helpers operating on an already selected collider list.
-use super::{Aabb, Axis, Vec3, VoxelShape, oriented::OrientedCollider};
+use super::{Aabb, Axis, ShapeError, Vec3, VoxelShape, oriented::OrientedCollider};
 use crate::position::BlockPos;
 
-/// A static collision shape or an untranslated full-block unit cube
-/// participating in movement collision and step-up height collection.
+/// A static collision shape, an untranslated block shape at a world block
+/// position, or an untranslated full-block unit cube participating in movement
+/// collision and step-up height collection.
 #[derive(Clone, Debug)]
 pub enum MovementCollider {
     /// A full 1×1×1 block at this world position (`VoxelShape::block()` moved
     /// by `Vec3::from_block(pos)`), stored without allocating or cloning a
     /// translated [`VoxelShape`].
     UnitCube(BlockPos),
+    /// A non-cube block shape at this world position (`shape.moved(Vec3::from_block(pos))`),
+    /// stored without allocating a translated [`VoxelShape`].
+    TranslatedVoxel(BlockPos, VoxelShape),
     Voxel(VoxelShape),
+}
+
+impl MovementCollider {
+    #[inline]
+    pub fn collide(&self, axis: Axis, aabb: Aabb, amount: f64) -> f64 {
+        self.collide_axis(axis, aabb, amount)
+    }
+    #[inline]
+    pub fn intersects_aabb(&self, aabb: Aabb) -> Result<bool, ShapeError> {
+        match self {
+            Self::UnitCube(pos) => {
+                VoxelShape::block_ref().intersects_aabb_at(Vec3::from_block(*pos), aabb)
+            }
+            Self::TranslatedVoxel(pos, shape) => {
+                shape.intersects_aabb_at(Vec3::from_block(*pos), aabb)
+            }
+            Self::Voxel(shape) => shape.intersects_aabb(aabb),
+        }
+    }
 }
 
 trait Collider {
@@ -38,6 +61,9 @@ impl Collider for MovementCollider {
     fn collide_axis(&self, axis: Axis, aabb: Aabb, amount: f64) -> f64 {
         match self {
             Self::UnitCube(pos) => VoxelShape::collide_unit_cube(axis, aabb, *pos, amount),
+            Self::TranslatedVoxel(pos, shape) => {
+                shape.collide_at(Vec3::from_block(*pos), axis, aabb, amount)
+            }
             Self::Voxel(shape) => shape.collide(axis, aabb, amount),
         }
     }
@@ -48,6 +74,14 @@ impl Collider for MovementCollider {
                 let y = f64::from(pos.y);
                 if f(y) {
                     let _ = f(y + 1.0);
+                }
+            }
+            Self::TranslatedVoxel(pos, shape) => {
+                let y = f64::from(pos.y);
+                for &coordinate in shape.coordinates(Axis::Y) {
+                    if !f(coordinate + y) {
+                        break;
+                    }
                 }
             }
             Self::Voxel(shape) => {
@@ -256,7 +290,7 @@ fn resolve_collider_movement<C: Collider>(
         return movement;
     }
     let mut result = [0.0; 3];
-    for axis in Axis::step_order(movement) {
+    for axis in movement.step_order() {
         let amount = movement.component(axis);
         if amount == 0.0 {
             continue;
@@ -476,6 +510,57 @@ mod tests {
                 |_, out| {
                     out.push(MovementCollider::UnitCube(floor));
                     out.push(MovementCollider::UnitCube(wall));
+                    Ok::<_, std::convert::Infallible>(())
+                },
+            )
+            .unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+    #[test]
+    fn translated_voxel_colliders_match_moved_shapes_for_step_and_wall() {
+        let slab = VoxelShape::from_box(Aabb::new(Vec3::ZERO, Vec3::new(1.0, 0.5, 1.0))).unwrap();
+        let stair = VoxelShape::from_cube(
+            [2, 2, 2],
+            &[true, true, false, false, true, true, true, true],
+        )
+        .unwrap();
+        let floor = BlockPos::new(0, -1, 0);
+        let ledge = BlockPos::new(1, 0, 0);
+        let moved_floor = slab.moved(Vec3::from_block(floor));
+        let moved_ledge = stair.moved(Vec3::from_block(ledge));
+        let b = Aabb::new(Vec3::new(0.2, -0.5, 0.2), Vec3::new(0.8, 1.3, 0.8));
+        for (movement, max_step, on_ground) in [
+            (Vec3::new(0.8, -0.1, 0.1), 0.6, true),
+            (Vec3::new(0.8, -0.1, 0.1), 1.0, true),
+            (Vec3::new(0.8, 0.0, -0.2), 1.0, false),
+        ] {
+            let mut voxel_buf = Vec::new();
+            let expected = try_resolve_step_movement_oriented_into(
+                movement,
+                b,
+                max_step,
+                on_ground,
+                &[],
+                &mut voxel_buf,
+                |_, out| {
+                    out.push(moved_floor.clone());
+                    out.push(moved_ledge.clone());
+                    Ok::<_, std::convert::Infallible>(())
+                },
+            )
+            .unwrap();
+            let mut collider_buf = Vec::new();
+            let got = try_resolve_step_movement_colliders_into(
+                movement,
+                b,
+                max_step,
+                on_ground,
+                &[],
+                &mut collider_buf,
+                |_, out| {
+                    out.push(MovementCollider::TranslatedVoxel(floor, slab.clone()));
+                    out.push(MovementCollider::TranslatedVoxel(ledge, stair.clone()));
                     Ok::<_, std::convert::Infallible>(())
                 },
             )

@@ -1,25 +1,11 @@
-//! Entities a transaction adds and removes (#796). An abort takes out every entity that joined
-//! since the transaction opened, with its attachment map, residency and saved memory, and tells
-//! no one. A removal inside one only marks the entity, whose handle reads stale at once; the root
-//! commit removes it as a removal outside one does, and an abort unmarks it. While one is open in
-//! the level the game is in, mods hear of joins and leaves at the root commit only (the joins, in
-//! the order the entities were added, before the removals' effects), and an abort tells them
-//! nothing. Construction (`entity_constructing`, a mob's finalize) stays at the spawn
-//! call. A transaction journals the level it was opened in only: another level's spawns, removals
-//! and anonymous records (a command run `in` it) are told and kept at once, and an abort leaves them.
-//! While a root commit tells, whatever its listeners ask for waits behind it (`Committing`).
-//!
-//! Join numbers, not ids, name what a transaction added: every kind takes one as it is put in its
-//! list, the kinds whose id comes late too, so an aborted spawn just burns its id. Bolts and
-//! thrown potions have none and are kept by their lists' lengths. A traveller that arrived from
-//! another level inside the transaction is left where it arrived: travel is not journaled.
-use super::super::Dim;
-use super::Level;
+//! Entities a transaction adds and removes: an abort takes joined entities out, and the root commit tells joins and removes marked ones.
+use super::{Frame, KeptAttachments, LevelJournals, LevelKey};
+use crate::game::Dim;
 use crate::game::commands_common::Target;
-use crate::game::entity::EntityHandle;
 use mod_api::EntityRef;
-use std::collections::{HashMap, HashSet};
-use sunrise_sim::join_seq::JoinSeq;
+use std::collections::HashMap;
+use sunrise_mod_runtime::attachments::Holder;
+use sunrise_sim::store::key::EntityKey;
 
 /// A raw record of `persist.anon` (kind and position bits) as it was: what an aborted spawn
 /// puts back.
@@ -28,40 +14,32 @@ pub(in crate::game) type KeptAnon = (
     Option<(sunrise_core::geometry::Vec3, sunrise_core::nbt::Tag)>,
 );
 
-/// What a transaction did to entities, for its close.
+/// Deferred entity lifecycle announcements, removals, and anon persistence restores for one level.
 #[derive(Default)]
 pub struct EntityJournal {
-    /// Below the join number of every entity added in the transaction (`JoinSeq::upcoming` as
-    /// it opened).
-    pub mark: JoinSeq,
-    /// How many thrown potions there were as it opened.
-    pub potions: usize,
-    /// The travellers that arrived from another level, by the ids they arrived under.
-    pub arrivals: HashSet<u32>,
     /// The removals asked for, in order: each runs at the root commit.
     pub removals: Vec<Removal>,
-    /// Each mob's `removed` flag before the transaction first removed it.
-    pub mob_removed: HashMap<u32, bool>,
     /// The join and leave announcements held for the root commit, in order.
     pub announcements: Vec<Announcement>,
-    /// Each raw record a spawn wrote over in `persist.anon` (by kind and position: an end
-    /// crystal standing there keeps its own there), as it was before the first such spawn.
+    /// Each raw record a spawn wrote over in `persist.anon`, as it was before the first such spawn.
     pub anon: Vec<KeptAnon>,
+    /// The ids whose add point this frame left to the tell of their held fresh join: set on that join at the root commit, gone with an abort.
+    pub pairs: Vec<u32>,
 }
 
 impl EntityJournal {
-    /// Whether this journal recorded no entity arrivals, removals, announcements, or anon writes.
+    /// Whether this journal recorded no entity removals, announcements, or anon writes.
     #[inline]
     pub fn is_empty_for_commit(&self) -> bool {
-        self.arrivals.is_empty()
-            && self.removals.is_empty()
-            && self.mob_removed.is_empty()
+        self.removals.is_empty()
             && self.announcements.is_empty()
             && self.anon.is_empty()
+            && self.pairs.is_empty()
     }
 }
 
 /// A removal waiting for the root commit.
+#[derive(Clone, Copy)]
 pub enum Removal {
     /// The mob is marked already; a killed one's effects that act on removal wait.
     Mob {
@@ -76,14 +54,13 @@ pub enum Removal {
 /// What mods are told of entities joining and leaving, held while a transaction is open.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Announcement {
-    /// `native_joins_flush` of the entities that joined through `through`, as the caller said
-    /// whether they came with a chunk.
+    /// `native_joins_flush` of the entities joined with ids through `through`, as the caller said whether they came with a chunk.
     Joins {
         loaded_from_disk: bool,
-        through: JoinSeq,
+        through: u32,
     },
-    /// `addFreshEntity` for one row, independent of unrelated joins held by `item_toss`.
-    FreshJoin { handle: EntityHandle, id: u32 },
+    /// `addFreshEntity` for one row, independent of unrelated joins held by `item_toss`; with `pair`, its add point waits for this tell and the row is tracked only if the join keeps it.
+    FreshJoin { key: EntityKey, id: u32, pair: bool },
     /// `native_entity_left`.
     Left(u32),
     /// `native_leaves_flush`.
@@ -114,13 +91,32 @@ impl Step {
     }
 }
 
-/// A root commit telling its joins and leaves, kept in `OpenTransactions` while it does. Whatever
-/// a listener of the commit asks for meanwhile (a spawn, a removal, a transaction of its own) is
-/// queued behind what is being told, so no flush a listener starts sees the commit's
-/// half-told batches: the entities the transaction added and removed are never announced,
-/// and each batch keeps its `loaded_from_disk` and bound.
+/// Sets `pair` on the held fresh joins of `ids` in `queue`, the add points a committed frame left to their tells.
+pub fn mark_pairs(queue: &mut [Step], ids: &[u32]) {
+    for step in queue {
+        if let Step::Tell(Announcement::FreshJoin { id, pair, .. }) = step
+            && ids.contains(id)
+        {
+            *pair = true;
+        }
+    }
+}
+
+/// Where one level's share of a root commit is in being told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TellState {
+    /// Journaled and sealed, but not yet told: appended work is told when its turn comes.
+    Pending,
+    /// Being told: appended work is told by the same loop.
+    Telling,
+    /// Told to the end: it takes no more work.
+    Sealed,
+}
+
+/// A root commit telling one level's joins and leaves; what its listeners ask for meanwhile queues behind it.
 pub struct Committing {
-    pub dimension: Dim,
+    pub level: LevelKey,
+    pub state: TellState,
     /// The entities the transaction added and removed: never told to join.
     pub removed: Vec<u32>,
     /// What is left to tell, in the order it was asked for: the transaction's own
@@ -131,49 +127,25 @@ pub struct Committing {
     pub removing: Option<u32>,
 }
 
-/// The innermost commit being told in `dimension`: a listener's commit in another level sits
-/// above it on the stack and must not hide it.
-pub fn committing_in(commits: &mut [Committing], dimension: Dim) -> Option<&mut Committing> {
+/// The innermost commit of `level` that still takes work, past a listener's commit in another level above it.
+pub fn committing_in(commits: &mut [Committing], level: LevelKey) -> Option<&mut Committing> {
     commits
         .iter_mut()
         .rev()
-        .find(|commit| commit.dimension == dimension)
-}
-
-pub fn is_committing(commits: &[Committing], dimension: Dim) -> bool {
-    commits.iter().any(|commit| commit.dimension == dimension)
-}
-
-/// The innermost open transaction of `dimension`: it journals what happens in that level only,
-/// whatever other levels' transactions are open inside it (a command run `in` another level can
-/// open one). What happens in a level with none open (a command run `in` it from another
-/// level's transaction) is not journaled.
-pub fn open_in(transactions: &mut [Box<Level>], dimension: Dim) -> Option<&mut Level> {
-    transactions
-        .iter_mut()
-        .rev()
-        .find(|level| level.dimension == Some(dimension))
-        .map(Box::as_mut)
+        .find(|commit| commit.level == level && commit.state != TellState::Sealed)
 }
 
 impl EntityJournal {
-    /// A nested commit: the parent's mark is earlier and stays.
+    /// Merges a committed child frame's deferred lifecycle records into the enclosing frame.
     pub fn merge(&mut self, child: Self) {
-        self.arrivals.extend(child.arrivals);
         self.removals.extend(child.removals);
-        for (id, was) in child.mob_removed {
-            self.mob_removed.entry(id).or_insert(was);
-        }
+        self.pairs.extend(child.pairs);
         for kept in child.anon {
             self.keep_anon(kept);
         }
         for announcement in child.announcements {
             self.announce(announcement);
         }
-    }
-    /// A nested abort: its arrivals stay out of the parent's abort too.
-    pub fn keep_arrivals(&mut self, arrivals: HashSet<u32>) {
-        self.arrivals.extend(arrivals);
     }
     /// Keeps the first record each key had: a later spawn there wrote over this one's.
     fn keep_anon(&mut self, kept: KeptAnon) {
@@ -201,15 +173,18 @@ impl EntityJournal {
 }
 
 impl crate::game::CommonGame<'_> {
-    /// Holds `announcement` for the root commit when a transaction is open in the level the game
-    /// is in, or for the end of the commit being told in it: true when it waits.
-    pub fn hold_announcement(&mut self, announcement: Announcement) -> bool {
-        let dim = self.dim;
-        if let Some(level) = open_in(&mut self.transactions, dim) {
-            level.lifetimes.announce(announcement);
+    /// Holds `announcement` for the open transaction or the commit being told in this level: true when it waits.
+    pub fn hold_announcement(
+        &mut self,
+        lp: &mut crate::game::CommonTurn,
+        announcement: Announcement,
+    ) -> bool {
+        let key = LevelKey::of(&lp.lv);
+        if let Some(journal) = self.transactions.level_mut(key) {
+            journal.lifetimes.announce(announcement);
             return true;
         }
-        match committing_in(&mut self.transactions.committing, dim) {
+        match committing_in(&mut self.transactions.committing, key) {
             Some(commit) => {
                 commit.queue.push(Step::Tell(announcement));
                 true
@@ -217,19 +192,18 @@ impl crate::game::CommonGame<'_> {
             None => false,
         }
     }
-    /// The join number the joins held in the level in place reach: those entities were
-    /// constructed when they were held.
-    pub fn held_joins_through(&self) -> JoinSeq {
-        let dim = self.dim;
+    /// The entity id the joins held in the level in place reach: those entities were constructed when they were held.
+    pub fn held_joins_through(&self, lp: &crate::game::CommonTurn) -> u32 {
+        let key = LevelKey::of(&lp.lv);
         let held = |announcement: &Announcement| match announcement {
             Announcement::Joins { through, .. } => Some(*through),
             _ => None,
         };
         let open = (self.transactions.iter())
-            .filter(|level| level.dimension == Some(dim))
-            .flat_map(|level| level.lifetimes.announcements.iter().filter_map(held));
+            .filter_map(|frame| frame.levels.get(key))
+            .flat_map(|journal| journal.lifetimes.announcements.iter().filter_map(held));
         let told = (self.transactions.committing.iter())
-            .filter(|commit| commit.dimension == dim)
+            .filter(|commit| commit.level == key)
             .flat_map(|commit| commit.queue.iter())
             .filter_map(|step| match step {
                 Step::Tell(announcement) => held(announcement),
@@ -237,80 +211,171 @@ impl crate::game::CommonGame<'_> {
             });
         open.chain(told).max().unwrap_or_default()
     }
-    /// A spawn wrote over `was` in `persist.anon` under `key`: an abort puts it back.
-    pub fn journal_anon(&mut self, kept: KeptAnon) {
-        let dim = self.dim;
-        if let Some(level) = open_in(&mut self.transactions, dim) {
-            level.lifetimes.keep_anon(kept);
-        }
-    }
-    /// Entity `id` arrived from another level: an abort leaves it where it is.
-    pub fn journal_arrival(&mut self, id: u32) {
-        let dim = self.dim;
-        if let Some(level) = open_in(&mut self.transactions, dim) {
-            level.lifetimes.arrivals.insert(id);
-        }
-    }
-    /// `entity_remove` of `target`, which `entity` names, inside a transaction: marked now and
-    /// removed at the root commit. False, with nothing done, when none is open in this level.
-    pub fn journal_removal(&mut self, entity: EntityRef, target: Target, killed: bool) -> bool {
-        let dim = self.dim;
-        let Some(level) = open_in(&mut self.transactions, dim) else {
+    /// Defers the add point of `id` to the tell of its still-held fresh join: the request stays in the innermost open frame until the root commit sets `pair` ([`mark_pairs`]), or, with only a commit being told, sets it now; false when no fresh join of `id` is held in this level.
+    pub fn pair_when_told(&mut self, lp: &crate::game::CommonTurn, id: u32) -> bool {
+        if !self.fresh_join_held(lp, id) {
             return false;
-        };
-        match target {
-            Target::Mob(id) => {
-                for mob in self.entities.mobs.iter_mut().filter(|m| m.core.id == id) {
-                    level.lifetimes.mob_removed.entry(id).or_insert(mob.removed);
-                    mob.removed = true;
+        }
+        let key = LevelKey::of(&lp.lv);
+        match self.transactions.level_mut(key) {
+            Some(journal) => journal.lifetimes.pairs.push(id),
+            None => {
+                for commit in (self.transactions.committing.iter_mut())
+                    .filter(|commit| commit.level == key && commit.state != TellState::Sealed)
+                {
+                    mark_pairs(&mut commit.queue, &[id]);
                 }
-                level.lifetimes.removals.push(Removal::Mob { id, killed });
             }
-            _ => level.lifetimes.removals.push(Removal::Other(entity)),
         }
         true
     }
-    /// Mark an admitted kill invisible now, leaving its effects to the root commit.
-    pub fn journal_kill(&mut self, entity: EntityRef) -> bool {
-        let Some(level) = open_in(&mut self.transactions, self.dim) else {
+    /// Whether a fresh join of `id` is held in this level, to be told later.
+    pub fn fresh_join_held(&self, lp: &crate::game::CommonTurn, id: u32) -> bool {
+        let key = LevelKey::of(&lp.lv);
+        let names = |announcement: &Announcement| matches!(announcement, Announcement::FreshJoin { id: held, .. } if *held == id);
+        let open = (self.transactions.iter())
+            .filter_map(|frame| frame.levels.get(key))
+            .any(|journal| journal.lifetimes.announcements.iter().any(names));
+        open || (self.transactions.committing.iter())
+            .filter(|commit| commit.level == key && commit.state != TellState::Sealed)
+            .flat_map(|commit| commit.queue.iter())
+            .any(|step| matches!(step, Step::Tell(announcement) if names(announcement)))
+    }
+    /// A spawn wrote over `was` in `persist.anon` under `key`: an abort puts it back.
+    pub fn journal_anon(&mut self, lp: &mut crate::game::CommonTurn, kept: KeptAnon) {
+        let key = LevelKey::of(&lp.lv);
+        if let Some(journal) = self.transactions.level_mut(key) {
+            journal.lifetimes.keep_anon(kept);
+        }
+    }
+    /// `entity_remove` of `target` inside a transaction or a commit being told: marked now, removed later; false when neither is open.
+    pub fn journal_removal(
+        &mut self,
+        lp: &mut crate::game::CommonTurn,
+        entity: EntityRef,
+        target: Target,
+        killed: bool,
+    ) -> bool {
+        if let Target::Mob(id) = target {
+            return self.journal_mob_removal(lp, id, killed);
+        }
+        let key = LevelKey::of(&lp.lv);
+        let Some(journal) = self.transactions.level_mut(key) else {
+            return self.queue_commit_removal(lp, entity.id().get(), Removal::Other(entity));
+        };
+        journal.lifetimes.removals.push(Removal::Other(entity));
+        true
+    }
+    /// A mob's removal asked inside an open frame or behind a telling commit of this level: queued for the root commit; false when neither holds it.
+    pub fn journal_mob_removal(
+        &mut self,
+        lp: &mut crate::game::CommonTurn,
+        id: u32,
+        killed: bool,
+    ) -> bool {
+        let key = LevelKey::of(&lp.lv);
+        let Some(journal) = self.transactions.level_mut(key) else {
+            return self.queue_commit_removal(lp, id, Removal::Mob { id, killed });
+        };
+        let already = crate::game::commands_common::entity_key_of(&lp.lv.store, id)
+            .and_then(|key| lp.lv.store.base(key))
+            .is_some_and(|base| base.is_removed())
+            || journal
+                .lifetimes
+                .removals
+                .iter()
+                .any(|r| matches!(r, Removal::Mob { id: r_id, .. } if *r_id == id));
+        if !already {
+            journal.lifetimes.removals.push(Removal::Mob { id, killed });
+        }
+        true
+    }
+    /// A removal asked while no frame is open but a commit of this level still takes work: it waits behind what is being told.
+    fn queue_commit_removal(
+        &mut self,
+        lp: &mut crate::game::CommonTurn,
+        id: u32,
+        removal: Removal,
+    ) -> bool {
+        let Some(commit) = committing_in(&mut self.transactions.committing, LevelKey::of(&lp.lv))
+        else {
             return false;
         };
-        level.lifetimes.removals.push(Removal::Kill(entity));
+        commit.removed.push(id);
+        commit.queue.push(Step::Remove(vec![removal]));
         true
+    }
+    /// Mark an admitted kill in `dimension` invisible now, leaving its effects to the root commit or the commit being told there.
+    pub fn journal_kill(
+        &mut self,
+        lp: &mut crate::game::CommonTurn,
+        dimension: mod_api::DimensionKey,
+        entity: EntityRef,
+    ) -> bool {
+        let key = LevelKey::of(&lp.lv);
+        if key.dim.key() == dimension
+            && let Some(journal) = self.transactions.level_mut(key)
+        {
+            journal.lifetimes.removals.push(Removal::Kill(entity));
+            return true;
+        }
+        let Some(commit) = (self.transactions.committing.iter_mut().rev()).find(|commit| {
+            commit.level.dim.key() == dimension && commit.state != TellState::Sealed
+        }) else {
+            return false;
+        };
+        commit.removed.push(entity.id().get());
+        commit.queue.push(Step::Remove(vec![Removal::Kill(entity)]));
+        true
+    }
+
+    /// Whether a commit of `dimension` still takes work, so a kill asked now waits behind its tell.
+    pub fn is_telling(&self, dimension: mod_api::DimensionKey) -> bool {
+        (self.transactions.committing.iter())
+            .any(|commit| commit.level.dim.key() == dimension && commit.state != TellState::Sealed)
     }
 }
 
 pub trait EntityRemovalGameExt<'g>: crate::game::SideGame<'g> {
     /// Whether a mod or an open transaction removed `target` in the active level.
-    fn target_removed(&self, target: &Target) -> bool {
-        self.persist.removals.contains(target)
-            || self.persist.destroying_vehicles.contains(target)
-            || self.removal_pending(target)
+    fn target_removed(&self, lp: &crate::game::Turn<Self::TurnSide>, target: &Target) -> bool {
+        !crate::game::resident_memory::is_target_visible(
+            &lp.common.lv.store,
+            &lp.common.lv.persist,
+            target,
+        ) || self.removal_pending(lp, target)
     }
 
     /// Whether an open transaction removes `target`, which reads as gone until it closes.
-    fn removal_pending(&self, target: &Target) -> bool {
-        self.removal_pending_in(self.dim, target)
+    fn removal_pending(&self, lp: &crate::game::Turn<Self::TurnSide>, target: &Target) -> bool {
+        self.removal_pending_in(lp, lp.common.lv.dim(), target)
     }
 
     /// Transactions keep pending removals when their level is parked.
-    fn removal_pending_in(&self, dimension: Dim, target: &Target) -> bool {
+    fn removal_pending_in(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        dimension: Dim,
+        target: &Target,
+    ) -> bool {
         let Some(id) =
             <Self::State as crate::game::side_ops::world::SideOps>::side_resident_target_id(
-                self, *target,
+                lp, self, *target,
             )
         else {
             return false;
         };
-        let open = self.transactions.iter().any(|level| {
-            level.dimension == Some(dimension)
-                && (level.lifetimes.removals.iter()).any(|removal| {
-                    matches!(removal, Removal::Other(e) | Removal::Kill(e) if e.id() == id)
+        let open = self.transactions.iter().any(|frame| {
+            frame.levels.iter().any(|journal| {
+                journal.key.dim == dimension && (journal.lifetimes.removals.iter()).any(|removal| {
+                    matches!(removal, Removal::Other(e) | Removal::Kill(e) if e.id().get() == id)
+                        || matches!(removal, Removal::Mob { id: r_id, .. } if *r_id == id)
                 })
+            })
         });
         // A commit's removals wait for its joins to be told: its entities read as gone until then.
         open || (self.transactions.committing.iter()).any(|commit| {
-            commit.dimension == dimension
+            commit.level.dim == dimension
                 && commit.removed.contains(&id)
                 && commit.removing != Some(id)
         })
@@ -342,23 +407,10 @@ impl Drop for Departure {
     }
 }
 
-fn remove_entity_attachment(
-    attachments: &mut HashMap<super::AttachmentKey, super::KeptAttachments>,
-    id: u32,
-) -> Option<super::KeptAttachments> {
-    let key = attachments
-        .keys()
-        .find(|key| {
-            matches!(
-                key,
-                super::AttachmentKey::Level(
-                    _,
-                    sunrise_mod_runtime::attachments::Holder::Entity(entity),
-                ) if *entity == id
-            )
-        })
-        .copied()?;
-    attachments.remove(&key)
+fn remove_entity_attachment(levels: &mut LevelJournals, id: u32) -> Option<KeptAttachments> {
+    levels
+        .iter_mut()
+        .find_map(|journal| journal.attachments.remove(&Holder::Entity(id)))
 }
 
 impl crate::game::CommonGame<'_> {
@@ -366,20 +418,18 @@ impl crate::game::CommonGame<'_> {
     /// slot its arrival reads an abort's way back from, if the abort comes first.
     pub fn journal_in_flight(&mut self, id: u32) -> ArrivalRollback {
         let slot = ArrivalRollback::default();
-        if let Some(level) = self.transactions.last_mut() {
-            level.in_flight.insert(id, slot.clone());
+        if let Some(frame) = self.transactions.last_mut() {
+            frame.in_flight.insert(id, slot.clone());
         }
         slot
     }
-    /// An abort of `level` before its in-flight entities arrived: each one's kept map goes to its
-    /// arrival's slot, not under an id that names no entity. An enclosing transaction takes the
-    /// slots on, so its own abort can put back what it kept, which is older.
-    pub fn roll_back_in_flight(&mut self, level: &mut Level) {
-        for (id, slot) in std::mem::take(&mut level.in_flight) {
+    /// An abort of `frame` before its in-flight entities arrived: each kept map goes to its arrival's slot, and the enclosing frame takes the slots on.
+    pub fn roll_back_in_flight(&mut self, frame: &mut Frame) {
+        for (id, slot) in std::mem::take(&mut frame.in_flight) {
             // 🤖 Agent: as in `journal_travel`, both are consumed and the travelled one, kept
             // before the entity arrived under `id`, is the older and the one put back.
-            let travelled = level.travelled.remove(&id);
-            let kept = remove_entity_attachment(&mut level.attachments, id);
+            let travelled = frame.travelled.remove(&id);
+            let kept = remove_entity_attachment(&mut frame.levels, id);
             if let Some(kept) = travelled.or(kept) {
                 *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(kept.contents);
             }
@@ -388,24 +438,27 @@ impl crate::game::CommonGame<'_> {
             }
         }
     }
-    /// The map the transactions kept under `source` went with its entity, which arrived as
-    /// `arrived`: an abort puts the kept contents back there, never under the old id.
-    pub fn journal_travel(&mut self, source: u32, arrived: u32) {
-        for level in self.transactions.iter_mut() {
-            level.in_flight.remove(&source);
+    /// The map kept under `source` went with its entity, which arrived as `arrived` in `level`: an abort puts it back there.
+    pub fn journal_travel(&mut self, source: u32, arrived: u32, level: LevelKey) {
+        for frame in self.transactions.iter_mut() {
+            frame.in_flight.remove(&source);
             // 🤖 Agent: both are consumed, so nothing stays behind under `source`. A map that
             // travelled to `source` was kept before anything kept it under `source`, so its
             // travelled entry is the older one, and the one an abort restores.
-            let travelled = level.travelled.remove(&source);
-            let kept = remove_entity_attachment(&mut level.attachments, source);
+            let travelled = frame.travelled.remove(&source);
+            let kept = remove_entity_attachment(&mut frame.levels, source);
             if let Some(kept) = travelled.or(kept) {
-                level.travelled.entry(arrived).or_insert(kept);
+                frame.travelled.entry(arrived).or_insert(kept);
             }
+            frame
+                .travelled_ids
+                .entry(source)
+                .or_insert((level, arrived));
         }
     }
     /// An abort's way back for the maps that travelled: their contents as the transaction first
     /// reached them, wherever their entity is now.
-    pub fn restore_travelled(&mut self, travelled: HashMap<u32, super::KeptAttachments>) {
+    pub fn restore_travelled(&mut self, travelled: HashMap<u32, KeptAttachments>) {
         for (id, kept) in travelled {
             if let Some(map) = self.entity_attachments.get_mut(&id) {
                 map.replace_contents(kept.contents);

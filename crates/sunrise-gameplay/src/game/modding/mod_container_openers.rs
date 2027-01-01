@@ -1,6 +1,7 @@
 //! The server's ContainerOpenersCounter for declared mod containers.
 use crate::game::ServerGame;
 use sunrise_core::geometry::{Aabb, Vec3};
+use sunrise_sim::lan::PlayerBodies;
 use sunrise_sim::mobs::{Species, Who};
 
 type Pos = (i32, i32, i32);
@@ -16,52 +17,59 @@ impl ServerGame<'_> {
     /// startOpen/stopOpen, with the opening player's body in place.
     pub(in crate::game::server_side) fn mod_container_player_opener(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: Pos,
         open: bool,
     ) {
-        self.mod_container_player_opener_for(pos, open, None);
+        self.mod_container_player_opener_for(lp, pos, open, None);
     }
 
     pub(in crate::game::server_side) fn mod_container_player_opener_for(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: Pos,
         open: bool,
         bound: Option<u64>,
     ) {
-        if self.common.spectator() {
+        if self.common.spectator(&lp.common) {
             return;
         }
-        let range = self
-            .common
-            .interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
-        self.change_mod_container_openers(pos, open, Some(Who::Player), range, bound);
+        let range = self.common.interaction_range(
+            &mut lp.common,
+            "minecraft:block_interaction_range",
+            4.5,
+            5.0,
+        );
+        self.change_mod_container_openers(lp, pos, open, Some(Who::Player), range, bound);
     }
 
     pub(in crate::game::server_side) fn mod_container_opener(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: Pos,
         open: bool,
         source: Option<Who>,
         range: f64,
     ) {
-        self.change_mod_container_openers(pos, open, source, range, None);
+        self.change_mod_container_openers(lp, pos, open, source, range, None);
     }
 
     fn change_mod_container_openers(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: Pos,
         open: bool,
         source: Option<Who>,
         range: f64,
         bound: Option<u64>,
     ) {
-        let Some(generation) = self.mod_container_generation(pos) else {
+        let Some(generation) = self.mod_container_generation(lp, pos) else {
             return;
         };
         if bound.is_some_and(|opened| opened != generation) {
             return;
         }
-        let key = (self.common.dim.id(), pos);
+        let key = (lp.common.lv.dim().id(), pos);
         if self
             .server
             .mod_container_viewers
@@ -71,6 +79,7 @@ impl ServerGame<'_> {
             self.server.mod_container_viewers.remove(&key);
         }
         let counter = if open {
+            let recheck = self.common.level_data.game_time + 5;
             let counter =
                 self.server
                     .mod_container_viewers
@@ -78,7 +87,7 @@ impl ServerGame<'_> {
                     .or_insert(ModContainerOpeners {
                         count: 0,
                         generation,
-                        recheck: self.common.world.game_time + 5,
+                        recheck,
                         range,
                     });
             counter.range = counter.range.max(range);
@@ -95,16 +104,21 @@ impl ServerGame<'_> {
             previous.saturating_sub(1)
         };
         counter.count = count;
-        self.mod_container_opener_notice(pos, previous, count, source);
+        self.mod_container_opener_notice(lp, pos, previous, count, source);
     }
 
-    fn mod_container_generation(&self, pos: Pos) -> Option<u64> {
-        self.common.mod_menu_at(pos)?;
-        self.common.world.block_entities.generation(&pos)
+    fn mod_container_generation(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        pos: Pos,
+    ) -> Option<u64> {
+        self.common.mod_menu_at(&lp.common, pos)?;
+        lp.common.lv.world.block_entities.generation(&pos)
     }
 
     fn mod_container_opener_notice(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: Pos,
         previous: u32,
         count: u32,
@@ -112,17 +126,17 @@ impl ServerGame<'_> {
     ) {
         let at = [pos.0, pos.1, pos.2];
         if previous == 0 && count > 0 {
-            self.post_block_game_event("minecraft:container_open", at, source, None);
+            self.post_block_game_event(lp, "minecraft:container_open", at, source, None);
         } else if previous > 0 && count == 0 {
-            self.post_block_game_event("minecraft:container_close", at, source, None);
+            self.post_block_game_event(lp, "minecraft:container_close", at, source, None);
         }
-        self.native_mod_container_viewers(self.common.dim.id(), at, count, previous);
+        self.native_mod_container_viewers(lp, lp.common.lv.dim().id(), at, count, previous);
     }
 
     /// Scheduled rechecks only: no player or mob walk without an open container.
-    pub fn tick_mod_container_viewers(&mut self) {
-        let dim = self.common.dim.id();
-        let time = self.common.world.game_time;
+    pub fn tick_mod_container_viewers(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        let dim = lp.common.lv.dim().id();
+        let time = self.level_data.game_time;
         let due: Vec<_> = self
             .server
             .mod_container_viewers
@@ -142,7 +156,7 @@ impl ServerGame<'_> {
             else {
                 continue;
             };
-            if self.mod_container_generation(pos) != Some(generation) {
+            if self.mod_container_generation(lp, pos) != Some(generation) {
                 self.server.mod_container_viewers.remove(&key);
                 continue;
             }
@@ -162,50 +176,63 @@ impl ServerGame<'_> {
             );
             let mut count = 0;
             let mut next_range: f64 = 0.0;
-            if let Some(host) = &mut self.server.lan {
-                let menus = &host.menus;
-                host.hub.guests.update_all(|g| {
-                    if g.placed_in(dim)
-                        && !g.spectator()
-                        && g.bounds().intersects(area)
-                        && menus
-                            .get(&g.conn)
-                            .is_some_and(|m| m.menu_holds(g.menu.as_ref(), pos, generation))
-                    {
+            if let Some(host) = &self.server.lan {
+                let mut players = crate::game::server_side::players::ServerPlayers::new(
+                    &mut self.server.players,
+                    &mut lp.common.pl,
+                    &mut lp.pl,
+                );
+                for g in host.hub.guests.as_slice() {
+                    let holds = sunrise_sim::lan::GuestRead::of(g, &players).and_then(|read| {
+                        (g.placed_in(dim)
+                            && !read.spectator()
+                            && read.bounds().intersects(area)
+                            && players
+                                .menus(g.player)
+                                .is_some_and(|m| m.menu_holds(g.menu.as_ref(), pos, generation)))
+                        .then(|| read.creative())
+                    });
+                    if let Some(creative) = holds {
                         count += 1;
-                        let fallback = if g.creative() { 5.0 } else { 4.5 };
-                        let reach = g
-                            .motion
-                            .as_mut()
-                            .and_then(|m| m.attribute("minecraft:block_interaction_range").ok())
+                        let fallback = if creative { 5.0 } else { 4.5 };
+                        let reach = players
+                            .body_parts(g.player)
+                            .and_then(|mut parts| {
+                                parts.body.motion_mut().and_then(|m| {
+                                    m.attribute("minecraft:block_interaction_range").ok()
+                                })
+                            })
                             .unwrap_or(fallback);
                         next_range = next_range.max(reach);
                     }
-                });
+                }
             }
-            if self.common.container == Some(pos)
-                && !self.common.spectator()
+            if lp.common.pl.container == Some(pos)
+                && !self.common.spectator(&lp.common)
                 && self
-                    .player_view()
+                    .player_view(lp)
                     .is_some_and(|p| p.bounds.intersects(area))
             {
                 count += 1;
                 next_range = next_range.max(self.common.interaction_range(
+                    &mut lp.common,
                     "minecraft:block_interaction_range",
                     4.5,
                     5.0,
                 ));
             }
-            let golems = self
+            let golems = lp
                 .common
-                .entities
+                .lv
+                .bodies
                 .mobs
                 .iter()
-                .filter(|m| {
+                .filter(|(key, m)| {
                     m.species() == Species::CopperGolem
-                        && !m.removed
                         && m.extra.opened_chest == Some([pos.0, pos.1, pos.2])
-                        && m.bounds().intersects(area)
+                        && lp.common.lv.store.base(*key).is_some_and(|base| {
+                            !base.is_removed() && m.bounds(base).intersects(area)
+                        })
                 })
                 .count() as u32;
             count += golems;
@@ -220,7 +247,7 @@ impl ServerGame<'_> {
                 counter.recheck = time + 5;
             }
             // recheckOpeners uses no entity source, even on a zero crossing.
-            self.mod_container_opener_notice(pos, previous, count, None);
+            self.mod_container_opener_notice(lp, pos, previous, count, None);
         }
     }
 }

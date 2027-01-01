@@ -1,4 +1,5 @@
 use super::*;
+use crate::game::server_side::acting_state::entity_key_of;
 
 /// The hook points. Each does nothing in Sunrise.
 impl crate::game::ServerGame<'_> {
@@ -8,48 +9,42 @@ impl crate::game::ServerGame<'_> {
     /// the toss or kept it out of the level.
     pub(crate) fn toss_item(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         thrown: ItemStack,
         at: [f64; 3],
         v: [f64; 3],
         thrower: Option<[i32; 4]>,
     ) -> Option<u32> {
-        self.push_item_entity(thrown, at, Some(v), 40, None);
+        self.push_item_entity(lp, thrown, at, Some(v), 40, None);
         let id = self.server.next_entity;
-        if let Some(item) = self.common.entities.dropped.last_mut() {
+        let key = entity_key_of(lp, id).filter(|&key| lp.common.lv.bodies.items.contains(key));
+        if let Some(item) = key.and_then(|key| lp.common.lv.bodies.items.get_mut(key)) {
             item.thrower = thrower;
         }
         if mod_api::__private::listened(mod_api::HookId::ItemToss)
             && let Some(item) = self.native_item_handle(id)
         {
-            let player = self.native_acting_id();
+            let player = self.native_acting_id(lp);
             let mut canceled = false;
             self.common.native_lifecycle.held_joins.push(id);
-            self.native_item_toss(player, item, &mut canceled);
+            self.native_item_toss(lp, player, item, &mut canceled);
             self.common.native_lifecycle.held_joins.pop();
             if canceled {
                 // A canceled toss never enters the world; what was thrown is gone.
-                if let Some(at) = self
-                    .common
-                    .entities
-                    .dropped
-                    .iter()
-                    .rposition(|d| d.core.id == id)
+                if let Some(key) =
+                    entity_key_of(lp, id).filter(|&key| lp.common.lv.bodies.items.contains(key))
                 {
-                    self.remove_dropped(at);
+                    self.remove_dropped(lp, key);
                 }
-                self.forget_entity(id);
+                self.forget_entity(lp, id);
                 // What the listeners spawned waited behind the toss.
-                self.native_joins_flush(false, 0);
+                self.native_joins_flush(lp, false, 0);
                 return None;
             }
         }
-        let _ = self.join_item_entity(id, at);
-        self.common
-            .entities
-            .dropped
-            .iter()
-            .rev()
-            .any(|d| d.core.id == id)
+        let _ = self.join_item_entity(lp, id, at);
+        entity_key_of(lp, id)
+            .is_some_and(|key| lp.common.lv.bodies.items.contains(key))
             .then_some(id)
     }
 }

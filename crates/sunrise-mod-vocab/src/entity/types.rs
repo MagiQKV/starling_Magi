@@ -1,4 +1,5 @@
 // Types that lived in the API root before the domain split.
+use super::id::{EntityId, Incarnation, PlayerRecord};
 use crate::item::item_stack::read_stack_view;
 use crate::*;
 use sunrise_core::profile::AccountProperty;
@@ -208,23 +209,31 @@ pub struct EntityUuid(pub u128);
 // exhaustive: its fields are private, so mods cannot build or destructure it
 pub struct EntityRef {
     pub(crate) epoch: WorldEpoch,
-    pub(crate) id: u32,
+    pub(crate) id: EntityId,
+    pub(crate) inc: Incarnation,
 }
 
 impl EntityRef {
-    /// Create a handle for the game.
-    // hidden: a game-side helper, not part of the mod surface
+    // hidden: a game-side helper that mints a handle from an id and incarnation
     #[doc(hidden)]
-    pub fn new(epoch: WorldEpoch, id: u32) -> Self {
-        Self { epoch, id }
+    pub const fn new(epoch: WorldEpoch, id: EntityId, inc: Incarnation) -> Self {
+        Self { epoch, id, inc }
+    }
+    /// The entity's id as the Java `int` packets carry.
+    pub const fn wire_id(self) -> i32 {
+        self.id.wire()
     }
     /// The entity's id (the network id events carry).
-    pub fn id(self) -> u32 {
+    pub const fn id(self) -> EntityId {
         self.id
     }
     /// The open of the world the handle belongs to.
-    pub fn epoch(self) -> WorldEpoch {
+    pub const fn epoch(self) -> WorldEpoch {
         self.epoch
+    }
+    /// The incarnation holding the id when the handle was minted.
+    pub const fn incarnation(self) -> Incarnation {
+        self.inc
     }
     /// Where the entity is `partial` of the way through its current tick
     /// (`Entity.getPosition(float)`): on each axis `Mth.lerp(partial, xo, x)`, from
@@ -285,14 +294,18 @@ impl LivingRef {
         self.0
     }
     /// The entity's id (the network id events carry).
-    pub fn id(self) -> u32 {
+    pub const fn id(self) -> EntityId {
         self.0.id()
+    }
+    /// The entity's id as the Java `int` packets carry.
+    pub const fn wire_id(self) -> i32 {
+        self.0.wire_id()
     }
 
     /// Read the stack in `slot` (`LivingEntity.getItemBySlot`). Players, mobs, armor stands
     /// and the dragon store all eight slots. An armor stand's body and saddle slots are storage
-    /// only: vanilla's `canUseSlot` refuses them for interaction. On the client only the local
-    /// player's copy is available.
+    /// only: vanilla's `canUseSlot` refuses them for interaction. On a client this reads the
+    /// equipment received for the tracked entity.
     ///
     /// Returns `Some` of `read`'s result, or `None` without calling it if the slot is empty or
     /// unavailable or the handle is stale. This does not load chunks or change equipment.
@@ -848,8 +861,8 @@ pub enum PickupError {
     Stale,
     /// World access is unavailable, or the call ran on a client.
     Unavailable,
-    /// A transaction is open: the pickup cannot join one, as an abort could not undo it.
-    InTransaction,
+    /// An open transaction holds state the operation could touch; nothing changed.
+    Unsettled,
 }
 
 impl crate::NoBackend for PickupError {
@@ -1278,21 +1291,35 @@ pub enum RemovalReason {
 /// player stay equal across respawn. Respawning does not invalidate a handle.
 /// A nested guest turn cannot re-enter a player active in an outer turn;
 /// operations requiring that player's swapped state report them unavailable.
-#[derive(sunrise_mod_api_macros::Wire, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(sunrise_mod_api_macros::Wire, Clone, Copy, Debug)]
 // exhaustive: its fields are private, so mods cannot build or destructure it
 pub struct PlayerRef {
-    pub(crate) entity: EntityRef,
+    pub(crate) epoch: WorldEpoch,
+    pub(crate) record: PlayerRecord,
     pub(crate) uuid: u128,
 }
 
 impl PlayerRef {
-    /// The same player as an entity handle.
-    pub fn entity(self) -> EntityRef {
-        self.entity
+    // hidden: a game-side helper that mints a handle from a record's key
+    #[doc(hidden)]
+    pub const fn new(epoch: WorldEpoch, record: PlayerRecord, uuid: u128) -> Self {
+        Self {
+            epoch,
+            record,
+            uuid,
+        }
+    }
+    /// The record this handle names.
+    pub const fn record(self) -> PlayerRecord {
+        self.record
     }
     /// The player's UUID.
-    pub fn uuid(self) -> u128 {
+    pub const fn uuid(self) -> u128 {
         self.uuid
+    }
+    /// The open of the world the handle belongs to.
+    pub const fn epoch(self) -> WorldEpoch {
+        self.epoch
     }
 
     /// Read the player's current inventory by vanilla `Inventory.getItem` numbers: 0 to 35
@@ -1343,9 +1370,83 @@ impl PlayerRef {
     }
 }
 
-impl From<PlayerRef> for EntityRef {
-    fn from(player: PlayerRef) -> Self {
-        player.entity
+impl PartialEq for PlayerRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.epoch == other.epoch && self.record == other.record
+    }
+}
+
+impl Eq for PlayerRef {}
+
+impl std::hash::Hash for PlayerRef {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.epoch.hash(state);
+        self.record.hash(state);
+    }
+}
+
+/// An exact player-body handle: one body of one record; a respawn makes it stale.
+#[derive(sunrise_mod_api_macros::Wire, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+// exhaustive: its fields are private, so mods cannot build or destructure it
+pub struct PlayerBodyRef {
+    pub(crate) player: PlayerRef,
+    pub(crate) id: EntityId,
+    pub(crate) inc: Incarnation,
+}
+
+impl PlayerBodyRef {
+    // hidden: a game-side helper that mints a handle from a record's handle and body
+    #[doc(hidden)]
+    pub const fn new(player: PlayerRef, id: EntityId, inc: Incarnation) -> Self {
+        Self { player, id, inc }
+    }
+    /// The body as an exact entity handle.
+    pub const fn entity(self) -> EntityRef {
+        EntityRef {
+            epoch: self.player.epoch,
+            id: self.id,
+            inc: self.inc,
+        }
+    }
+    /// The record handle this body was minted from, returned without a lookup.
+    pub const fn player(self) -> PlayerRef {
+        self.player
+    }
+    /// The record this body was minted from; the record has no `entity()` alias.
+    pub const fn record(self) -> PlayerRecord {
+        self.player.record
+    }
+    /// The record's immutable profile UUID, cached at minting.
+    pub const fn uuid(self) -> u128 {
+        self.player.uuid
+    }
+    /// The open of the world the handle belongs to.
+    pub const fn epoch(self) -> WorldEpoch {
+        self.player.epoch
+    }
+    /// The body's entity id.
+    pub const fn id(self) -> EntityId {
+        self.id
+    }
+    /// The body's entity id as the Java `int` packets carry.
+    pub const fn wire_id(self) -> i32 {
+        self.id.wire()
+    }
+    /// The incarnation holding the id when the body was minted.
+    pub const fn incarnation(self) -> Incarnation {
+        self.inc
+    }
+}
+
+impl From<PlayerBodyRef> for EntityRef {
+    fn from(body: PlayerBodyRef) -> Self {
+        body.entity()
+    }
+}
+
+impl From<PlayerBodyRef> for PlayerRef {
+    fn from(body: PlayerBodyRef) -> Self {
+        body.player
     }
 }
 

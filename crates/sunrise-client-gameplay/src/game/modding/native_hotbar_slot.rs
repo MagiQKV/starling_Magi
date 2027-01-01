@@ -12,17 +12,21 @@ impl ClientGame<'_> {
     /// game's key-press path: `MultiPlayerGameMode.ensureHasSentCarriedItem` at the next tick's
     /// start at the latest, and before an attack, a use, an interact, a release, a drop and a
     /// continued block break.
-    pub fn select_hotbar_slot(&mut self, slot: u8) -> Result<(), HotbarSlotError> {
+    pub fn select_hotbar_slot(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        slot: u8,
+    ) -> Result<(), HotbarSlotError> {
         if slot > 8 {
             return Err(HotbarSlotError::OutOfRange { slot });
         }
-        if self.common.player.is_none() {
+        if lp.common.pl.player.is_none() {
             return Err(HotbarSlotError::NoWorld);
         }
-        if self.common.spectator() {
+        if self.common.spectator(&lp.common) {
             return Err(HotbarSlotError::Refused);
         }
-        self.common.selected = usize::from(slot);
+        lp.common.pl.selected = usize::from(slot);
         Ok(())
     }
 }

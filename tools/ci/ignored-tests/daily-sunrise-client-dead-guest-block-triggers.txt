@@ -1,0 +1,3 @@
+# A dead LAN guest's body keeps pressing plates and blocking host placement until removal (#6665).
+sunrise-client cut_layout::game::lan_actions::tick::building_cache_tests::a_dead_guests_body_keeps_a_pressure_plate_pressed_until_it_is_removed lib daily resources
+sunrise-client cut_layout::game::lan_actions::tick::building_cache_tests::a_host_placement_is_refused_at_a_dead_guests_body_until_it_is_removed lib daily resources

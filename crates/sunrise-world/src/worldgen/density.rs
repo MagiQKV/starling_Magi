@@ -57,24 +57,27 @@ fn axis(raw: &RawValue) -> Result<Axis, DecodeError> {
 #[derive(Debug)]
 pub struct DensityRegistry {
     graph: DensityGraph,
-    values: BTreeMap<String, FunctionId>,
-    noises: BTreeMap<String, NoiseId>,
+    values: BTreeMap<String, FunctionId>,     // LOOKUP
+    noises: BTreeMap<String, NoiseId>,        // LOOKUP
+    inline_noises: BTreeMap<String, NoiseId>, // LOOKUP
 }
 impl DensityRegistry {
     /// Input keys are registry identifiers, and values contain original JSON.
     /// This API accepts acyclic registries, at most 256 nested graph levels and
-    /// at most 256 interval branches. Inline noise holders are not yet supported.
+    /// at most 256 interval branches. A direct noise holder decodes like a registered one.
     pub fn from_json(
-        noises: &BTreeMap<String, String>,
-        densities: &BTreeMap<String, String>,
+        noises: &BTreeMap<String, String>,    // LOOKUP
+        densities: &BTreeMap<String, String>, // LOOKUP
     ) -> Result<Self, DecodeError> {
         let mut loader = Loader {
             graph: DensityGraph::new(),
             noises: BTreeMap::new(),
+            inline_noises: BTreeMap::new(),
             definitions: BTreeMap::new(),
             values: BTreeMap::new(),
             active: BTreeSet::new(),
         };
+        // ORDER-FREE: sorted keys
         for (name, json) in noises {
             let name = identifier(name)?;
             let noise = loader
@@ -82,6 +85,7 @@ impl DensityRegistry {
                 .register_noise(name.clone(), decode_noise(json)?)?;
             loader.noises.insert(name, noise);
         }
+        // ORDER-FREE: sorted keys
         for (name, json) in densities {
             let name = identifier(name)?;
             let raw: Box<RawValue> = serde_json::from_str(json)?;
@@ -91,7 +95,7 @@ impl DensityRegistry {
                 )));
             }
         }
-        let names: Vec<_> = loader.definitions.keys().cloned().collect();
+        let names: Vec<_> = loader.definitions.keys().cloned().collect(); // ORDER-FREE: sorted keys
         for name in names {
             loader.resolve(&name, 0)?;
         }
@@ -99,7 +103,12 @@ impl DensityRegistry {
             graph: loader.graph,
             values: loader.values,
             noises: loader.noises,
+            inline_noises: loader.inline_noises,
         })
+    }
+    /// The noises that came as direct holders: vanilla's `createNoiseSampler` refuses them (`unwrapKey().orElseThrow()`), so a router that samples one must not build.
+    pub fn inline_noises(&self) -> impl Iterator<Item = NoiseId> + '_ {
+        self.inline_noises.values().copied() // ORDER-FREE: sorted keys
     }
     pub fn graph(&self) -> &DensityGraph {
         &self.graph
@@ -108,7 +117,7 @@ impl DensityRegistry {
         self.graph
     }
     pub fn entries(&self) -> impl Iterator<Item = (&str, FunctionId)> {
-        self.values.iter().map(|(name, id)| (name.as_str(), *id))
+        self.values.iter().map(|(name, id)| (name.as_str(), *id)) // ORDER-FREE: sorted keys
     }
     pub fn value(&self, name: &str) -> Option<FunctionId> {
         self.values.get(name).copied()
@@ -123,6 +132,7 @@ impl DensityRegistry {
         let mut loader = Loader {
             graph: self.graph.clone(),
             noises: self.noises.clone(),
+            inline_noises: self.inline_noises.clone(),
             definitions: BTreeMap::new(),
             values: BTreeMap::new(),
             active: BTreeSet::new(),
@@ -135,15 +145,17 @@ impl DensityRegistry {
             })
             .collect::<Result<_, _>>()?;
         self.graph = loader.graph;
+        self.inline_noises = loader.inline_noises;
         Ok(roots)
     }
 }
 struct Loader {
     graph: DensityGraph,
-    noises: BTreeMap<String, NoiseId>,
-    definitions: BTreeMap<String, Box<RawValue>>,
-    values: BTreeMap<String, FunctionId>,
-    active: BTreeSet<String>,
+    noises: BTreeMap<String, NoiseId>,            // LOOKUP
+    inline_noises: BTreeMap<String, NoiseId>,     // LOOKUP
+    definitions: BTreeMap<String, Box<RawValue>>, // LOOKUP
+    values: BTreeMap<String, FunctionId>,         // LOOKUP
+    active: BTreeSet<String>,                     // LOOKUP
 }
 impl Loader {
     fn resolve(&mut self, name: &str, depth: usize) -> Result<FunctionId, DecodeError> {
@@ -189,10 +201,16 @@ impl Loader {
             None => Ok(self.graph.insert(GraphNode::Constant(fallback))?),
         }
     }
-    fn noise(&self, object: &Object) -> Result<NoiseId, DecodeError> {
+    fn noise(&mut self, object: &Object) -> Result<NoiseId, DecodeError> {
         let raw = required(object, "noise")?;
-        if !raw.get().starts_with('"') {
-            return Err(DecodeError::Field("inline noise holder unsupported"));
+        if raw.get().starts_with('{') {
+            if let Some(id) = self.inline_noises.get(raw.get()) {
+                return Ok(*id);
+            }
+            let name = format!("inline#{}", self.inline_noises.len());
+            let id = self.graph.register_noise(name, decode_noise(raw.get())?)?;
+            self.inline_noises.insert(raw.get().to_owned(), id);
+            return Ok(id);
         }
         let name = identifier(&string(raw)?)?;
         self.noises

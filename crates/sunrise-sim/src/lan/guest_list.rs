@@ -1,5 +1,9 @@
 //! Ordered guests with indexes for connection and exact player identity.
-use super::guest::Guest;
+use super::{
+    GuestLink, PlayerBodies, PlayerSlab,
+    bodies::{BodyDirectory, BodyPose, BodyResolution, PlayerBodyId},
+    guest::Guest,
+};
 use crate::fast_hash::FxHashMap;
 use std::ops::Deref;
 
@@ -9,64 +13,27 @@ use std::ops::Deref;
 #[derive(Default)]
 pub struct GuestList {
     rows: Vec<Guest>,
+    bodies: BodyDirectory,
     simulation: Vec<usize>,
-    connections: FxHashMap<u32, usize>,
-    identities: FxHashMap<(u128, u32), usize>,
+    connections: FxHashMap<u32, usize>,        // LOOKUP
+    identities: FxHashMap<(u128, u32), usize>, // LOOKUP
     /// Block positions currently viewed through an open block-backed mod menu, mapped to row
     /// indexes in join order so external container writes can skip unviewed blocks in O(1).
-    block_mod_menus: FxHashMap<crate::block_entities::Pos, Vec<usize>>,
-    residency: Option<(
-        crate::join_seq::residency::Journal,
-        fn(&str) -> mod_api::DimensionKey,
-    )>,
+    block_mod_menus: FxHashMap<crate::block_entities::Pos, Vec<usize>>, // LOOKUP
 }
 impl GuestList {
-    /// Bind actual player records, including non-network fake actors. Readiness
-    /// and material simulation participation do not decide identity existence.
-    pub fn bind_residency(
-        &mut self,
-        journal: &crate::join_seq::residency::Journal,
-        dimension: fn(&str) -> mod_api::DimensionKey,
-    ) {
-        self.residency = Some((journal.clone(), dimension));
-        for index in 0..self.rows.len() {
-            self.bind_guest(index);
-        }
+    /// The row index of the guest admitted as exactly this connection incarnation.
+    pub fn index_of_incarnation(&self, conn: super::track::ConnIncarnation) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|guest| guest.incarnation() == conn)
     }
-    fn bind_guest(&mut self, index: usize) -> bool {
-        let Some((journal, dimension)) = &self.residency else {
-            return false;
-        };
-        let guest = &mut self.rows[index];
-        if guest.released {
-            guest.attachments.retire();
-            guest.residency.retire();
-            return false;
-        }
-        if guest.respawning {
-            guest.residency.retire();
-            return false;
-        }
-        let uuid = crate::lan::playerdata::uuid_ints(guest.uuid);
-        let source = crate::join_seq::residency::Source::Guest(guest.conn);
-        if guest.residency.identity().is_some_and(|identity| {
-            identity.id.get() != guest.entity_id as u32
-                || identity.source != source
-                || identity.details.known_uuid != Some(uuid)
-        }) {
-            guest.attachments.retire();
-        }
-        guest.residency.bind(
-            journal,
-            crate::join_seq::residency::Owner {
-                dimension: dimension(&guest.dimension),
-                kind: crate::join_seq::residency::Kind::Player,
-            },
-            guest.entity_id as u32,
-            source,
-            Some(uuid),
-        )
+
+    /// The guest admitted as exactly this connection incarnation.
+    pub fn by_incarnation(&self, conn: super::track::ConnIncarnation) -> Option<&Guest> {
+        self.index_of_incarnation(conn).map(|i| &self.rows[i])
     }
+
     /// Edit one row without lending a mutable row or slice outside this call.
     /// Indexed-key changes are published before the caller can use the list
     /// again, including when the callback unwinds. Ordinary state writes do
@@ -74,22 +41,11 @@ impl GuestList {
     pub fn update<T>(&mut self, index: usize, update: impl FnOnce(&mut Guest) -> T) -> T {
         let before = index_fields(&self.rows[index]);
         let before_block_menu = block_mod_menu_pos(&self.rows[index]);
-        let registration = self.rows[index].attachments.registration();
-        let dimension = self
-            .residency
-            .as_ref()
-            .map(|(_, key)| key(&self.rows[index].dimension));
-        let released = self.rows[index].released;
-        let respawning = self.rows[index].respawning;
         let edit = Edit {
             list: self,
             index,
             before,
             before_block_menu,
-            registration,
-            dimension,
-            released,
-            respawning,
         };
         update(&mut edit.list.rows[index])
     }
@@ -104,22 +60,6 @@ impl GuestList {
         Some(self.update(index, update))
     }
 
-    /// Move the inventory fields of a suspended guest between their own row and
-    /// the inner turn that is borrowing them. No indexed fields change.
-    pub fn swap_loaned_inventory(&mut self, guest: usize, inner: usize) {
-        let [g, i] = self
-            .rows
-            .get_disjoint_mut([guest, inner])
-            .expect("different guest turns");
-        std::mem::swap(&mut g.inventory, &mut i.inventory);
-        std::mem::swap(&mut g.armor, &mut i.armor);
-        std::mem::swap(&mut g.location_armor, &mut i.location_armor);
-        std::mem::swap(&mut g.offhand, &mut i.offhand);
-        std::mem::swap(&mut g.equipment, &mut i.equipment);
-        std::mem::swap(&mut g.carried, &mut i.carried);
-        std::mem::swap(&mut g.ender_items, &mut i.ender_items);
-    }
-
     /// Edit rows in join order, through the same bounded mutation scope.
     pub fn update_all(&mut self, mut update: impl FnMut(&mut Guest)) {
         for index in 0..self.rows.len() {
@@ -127,47 +67,45 @@ impl GuestList {
         }
     }
 
-    /// Borrow only the tracker and its read-only view inputs for a tracking pass.
-    /// The predicate cannot mutate indexed keys, and no whole mutable guest escapes.
-    pub(super) fn tracking_viewers<'a>(
-        &'a mut self,
-        visible: impl Fn(&Guest) -> bool,
-        outputs: impl IntoIterator<Item = &'a mut Vec<super::Body>>,
-        take_moved: bool,
-    ) -> (
-        Vec<super::entity::Viewer<'a>>,
-        crate::fast_hash::FxHashMap<i32, (u128, &'a sunrise_mod_runtime::attachments::Attachments)>,
-    ) {
-        self.tracking_viewers_and_views(visible, outputs, take_moved, ("", &mut []))
-    }
-
-    /// [`Self::tracking_viewers`], then the clients that view level `views.0` from another
-    /// (#3716, `viewed_levels::entities`), each with its view's tracker, chunks and areas and
-    /// one of `views.1`, in the guests' order. Also borrows each guest's non-empty attachments
-    /// map by entity id so tracked players pair with their `Holder::Player` snapshot lazily.
+    /// Borrow only the tracker and its read-only view inputs for a tracking pass. The predicate cannot mutate indexed keys, and no whole mutable guest escapes. Then the clients that view level `views.0` from another (#3716, `viewed_levels::entities`), each with its view's tracker, chunks and areas and one of `views.1`, in the guests' order. Also borrows each guest's non-empty attachments map by entity id so tracked players pair with their `Holder::Player` snapshot lazily.
     pub(super) fn tracking_viewers_and_views<'a>(
         &'a mut self,
         visible: impl Fn(&Guest) -> bool,
         outputs: impl IntoIterator<Item = &'a mut Vec<super::Body>>,
         take_moved: bool,
+        sync_attachments: bool,
         (dimension, views): (&str, &'a mut [Vec<super::Body>]),
+        players: &'a impl PlayerBodies,
     ) -> (
         Vec<super::entity::Viewer<'a>>,
-        crate::fast_hash::FxHashMap<i32, (u128, &'a sunrise_mod_runtime::attachments::Attachments)>,
+        crate::fast_hash::FxHashMap<i32, (u128, &'a sunrise_mod_runtime::attachments::Attachments)>, // LOOKUP
     ) {
         use super::viewed_levels::entities::tracks_view;
         let viewing = !views.is_empty();
+        let attachments_negotiated = sync_attachments
+            && self
+                .rows
+                .iter()
+                .any(|g| visible(g) && g.negotiated_attachment_sync());
         let (mut outputs, mut views) = (outputs.into_iter(), views.iter_mut());
-        let mut viewers = Vec::new();
-        let mut player_attachments = crate::fast_hash::FxHashMap::default();
+        let mut viewers = Vec::with_capacity(outputs.size_hint().0 + views.len());
+        let mut player_attachments = crate::fast_hash::FxHashMap::default(); // LOOKUP
         for g in self.rows.iter_mut() {
-            let (spectator, sunrise) = (g.spectator(), g.is_sunrise());
+            let mode = players
+                .mode_view(g.player)
+                .expect(super::player_parts::NO_RECORD);
+            let (spectator, sunrise) = (mode.spectator(), g.is_sunrise());
             let is_visible = visible(g);
             let general_entity = is_visible && g.negotiated_general_entity();
             let attachment_sender =
-                (is_visible && g.negotiated_attachment_sync()).then(|| g.sender.clone());
-            if g.attachments.has_index_entries() {
-                player_attachments.insert(g.entity_id, (g.uuid, &*g.attachments));
+                (attachments_negotiated && is_visible && g.negotiated_attachment_sync())
+                    .then(|| g.sender.clone());
+            if attachments_negotiated
+                && let Some(map) = players
+                    .attachments(g.player)
+                    .filter(|map| map.has_index_entries())
+            {
+                player_attachments.insert(g.entity_id, (g.uuid, &**map));
             }
             let (chunks, sources, far, tracker, out, moved) = if is_visible {
                 let Some(out) = outputs.next() else {
@@ -196,12 +134,16 @@ impl GuestList {
             viewers.push(super::entity::Viewer {
                 entity_id: g.entity_id,
                 spectator,
-                permission: g.permission,
+                permission: mode.permission,
                 sunrise,
                 general_entity,
                 attachment_sender,
                 moved,
-                position: g.position,
+                position: players
+                    .body_view(g.player)
+                    .expect(super::player_parts::NO_RECORD)
+                    .body
+                    .position(),
                 view_distance: g.view_distance,
                 chunks,
                 sources,
@@ -221,37 +163,6 @@ impl GuestList {
         Some(&mut self.rows.get_mut(index)?.inbox)
     }
 
-    /// Borrow saved data without exposing indexed identity fields.
-    pub fn saved_data_mut(&mut self, conn: u32) -> Option<&mut Option<sunrise_core::nbt::Tag>> {
-        let index = self.connection_index(conn)?;
-        Some(&mut self.rows[index].saved)
-    }
-
-    /// Borrow a player's canonical attachments without exposing identity fields.
-    pub fn attachments_mut(
-        &mut self,
-        conn: u32,
-    ) -> Option<&mut sunrise_mod_runtime::attachments::ResidentAttachments> {
-        let index = self.connection_index(conn)?;
-        Some(&mut self.rows[index].attachments)
-    }
-
-    /// Borrow only the stored menu items at this collection index.
-    pub fn ender_items_mut(
-        &mut self,
-        index: usize,
-    ) -> Option<&mut [Option<crate::items::ItemStack>]> {
-        Some(&mut self.rows.get_mut(index)?.ender_items)
-    }
-
-    /// Borrow only the stored menu items at this collection index.
-    pub fn craft_grid_mut(
-        &mut self,
-        index: usize,
-    ) -> Option<&mut [Option<crate::items::ItemStack>]> {
-        Some(&mut self.rows.get_mut(index)?.craft_grid)
-    }
-
     /// Borrow only the stored menu items at this collection index.
     pub fn native_menu_mut(
         &mut self,
@@ -261,23 +172,16 @@ impl GuestList {
     }
 
     /// Borrow a body without exposing the guest's indexed fields or row replacement.
-    pub fn motion_mut(&mut self, conn: u32) -> Option<&mut crate::motion::PlayerMotion> {
-        let index = self.connection_index(conn)?;
-        self.rows[index].motion.as_deref_mut()
-    }
-
-    /// Borrow only advancement state; indexed identity and kind stay inaccessible.
-    pub(super) fn advancement_state(
+    pub fn motion_mut<'a>(
         &mut self,
-        index: usize,
-    ) -> Option<super::hub::advancements::AdvancementState<'_>> {
-        let guest = self.rows.get_mut(index)?;
-        Some(super::hub::advancements::AdvancementState {
-            progress: &mut guest.advancements,
-            changed: &mut guest.advancements_changed,
-            unlocked: &mut guest.recipes_unlocked,
-            book: &mut guest.recipe_book,
-        })
+        conn: u32,
+        players: &'a mut impl PlayerBodies,
+    ) -> Option<&'a mut crate::motion::PlayerMotion> {
+        let index = self.connection_index(conn)?;
+        players
+            .body_parts(self.rows[index].player)?
+            .body
+            .into_motion_mut()
     }
 
     /// Reorder rows without exposing a mutable slice.
@@ -288,6 +192,56 @@ impl GuestList {
 
     pub fn connection_index(&self, conn: u32) -> Option<usize> {
         self.connections.get(&conn).copied()
+    }
+
+    /// The roster row of exactly this body, never a body that a respawn replaced.
+    pub fn body_index(&self, id: PlayerBodyId) -> Option<usize> {
+        let slot = self.connection_index(id.conn())?;
+        (PlayerBodyId::of(self.rows.get(slot)?) == id).then_some(slot)
+    }
+
+    pub fn resolve_body(&self, id: PlayerBodyId) -> BodyResolution {
+        if let Some(index) = self.body_index(id) {
+            BodyResolution::Resident(index)
+        } else if self.bodies.is_retained(id) {
+            BodyResolution::Retained
+        } else {
+            BodyResolution::Gone
+        }
+    }
+
+    /// The body the connection's listener holds: a retained one between a respawn's removal and its adoption.
+    pub fn listener_body(&self, conn: u32) -> Option<PlayerBodyId> {
+        self.bodies.listener_body(conn)
+    }
+
+    /// `ServerLevel.removePlayerImmediately` for a respawn: the listener keeps the old body and the row starts a fresh one.
+    pub fn retain_body(&mut self, index: usize, pose: BodyPose) -> PlayerBodyId {
+        let id = self.bodies.retain(&mut self.rows[index], pose);
+        self.reindex();
+        id
+    }
+
+    /// `handleClientCommand` taking the body `PlayerList.respawn` returned: the listener moves to the row's body.
+    pub fn adopt_body(&mut self, index: usize) {
+        let _ = self.bodies.adopt(&self.rows[index]);
+    }
+
+    pub fn retained_pose(&self, id: PlayerBodyId) -> Option<BodyPose> {
+        Some(self.bodies.retained(id)?.pose)
+    }
+
+    /// `ServerPlayer.teleportSetPosition` on the retained old body, as the listener's teleport writes it.
+    pub fn write_retained_pose(
+        &mut self,
+        id: PlayerBodyId,
+        write: impl FnOnce(&mut BodyPose),
+    ) -> bool {
+        let Some(body) = self.bodies.retained_mut(id) else {
+            return false;
+        };
+        write(&mut body.pose);
+        true
     }
     pub fn identity_index(&self, uuid: u128, entity: u32) -> Option<usize> {
         self.identities.get(&(uuid, entity)).copied()
@@ -325,7 +279,9 @@ impl GuestList {
     pub fn as_slice(&self) -> &[Guest] {
         &self.rows
     }
-    pub fn push(&mut self, guest: Guest) {
+    pub fn push(&mut self, guest: Guest, slab: &mut impl PlayerSlab) {
+        debug_assert!(slab.is_live(guest.player), "a listed row needs a live key");
+        slab.set_link(guest.player, GuestLink::Listed);
         let index = self.rows.len();
         self.connections.entry(guest.conn).or_insert(index);
         self.identities
@@ -337,58 +293,64 @@ impl GuestList {
         if let Some(pos) = block_mod_menu_pos(&guest) {
             self.block_mod_menus.entry(pos).or_default().push(index);
         }
+        self.bodies.admit(&guest);
         self.rows.push(guest);
-        if !self.bind_guest(index) {
-            self.rows[index].residency.put_back();
-        }
     }
-    pub fn extend(&mut self, guests: impl IntoIterator<Item = Guest>) {
+    pub fn extend(&mut self, guests: impl IntoIterator<Item = Guest>, slab: &mut impl PlayerSlab) {
         for guest in guests {
-            self.push(guest);
+            self.push(guest, slab);
         }
     }
-    /// Move a still-resident record out while saving it; its binding travels with it.
-    pub fn take_for_save(&mut self, index: usize) -> Guest {
+    /// Move a still-resident record out while saving it.
+    pub fn take_for_save(&mut self, index: usize, slab: &mut impl PlayerSlab) -> Guest {
         let guest = self.rows.remove(index);
-        guest.residency.extract();
+        debug_assert!(slab.is_live(guest.player), "a listed row had a live key");
+        slab.set_link(guest.player, GuestLink::Detached);
+        self.bodies.forget(guest.conn);
         self.reindex();
         guest
     }
 
-    pub fn remove(&mut self, index: usize) -> Guest {
-        let mut guest = self.take_for_save(index);
-        guest.attachments.retire();
-        guest.residency.retire();
-        guest
+    pub fn remove(&mut self, index: usize, slab: &mut impl PlayerSlab) -> Guest {
+        self.take_for_save(index, slab)
     }
-    pub fn retain(&mut self, keep: impl FnMut(&Guest) -> bool) {
-        // Vec::retain may have removed earlier rows when the predicate unwinds.
-        // Publish the surviving order on both the success and unwind paths.
-        let repair = Reindex(self);
-        repair.0.rows.retain(keep);
+    /// Removes, in join order, every row `keep` rejects, each through `remove`'s link protocol; a panicking `keep` leaves the rows decided so far removed.
+    pub fn remove_where(
+        &mut self,
+        slab: &mut impl PlayerSlab,
+        mut keep: impl FnMut(&Guest) -> bool,
+    ) {
+        let mut index = 0;
+        while index < self.rows.len() {
+            if keep(&self.rows[index]) {
+                index += 1;
+            } else {
+                drop(self.remove(index, slab));
+            }
+        }
     }
-    pub fn insert(&mut self, index: usize, guest: Guest) {
+    pub fn insert(&mut self, index: usize, guest: Guest, slab: &mut impl PlayerSlab) {
+        debug_assert!(slab.is_live(guest.player), "a listed row needs a live key");
+        slab.set_link(guest.player, GuestLink::Listed);
+        self.bodies.admit(&guest);
         self.rows.insert(index, guest);
-        if !self.bind_guest(index) {
-            self.rows[index].residency.put_back();
-        }
         self.reindex();
     }
-    pub fn replace(&mut self, index: usize, guest: Guest) -> Guest {
-        let mut old = std::mem::replace(&mut self.rows[index], guest);
-        old.residency.retire();
-        if !self.bind_guest(index) {
-            self.rows[index].residency.put_back();
+    pub fn replace(&mut self, index: usize, guest: Guest, slab: &mut impl PlayerSlab) -> Guest {
+        debug_assert!(slab.is_live(guest.player), "a listed row needs a live key");
+        slab.set_link(self.rows[index].player, GuestLink::Detached);
+        slab.set_link(guest.player, GuestLink::Listed);
+        self.bodies.admit(&guest);
+        let old = std::mem::replace(&mut self.rows[index], guest);
+        if old.conn != self.rows[index].conn {
+            self.bodies.forget(old.conn);
         }
         self.reindex();
-        old.attachments.retire();
         old
     }
-    pub fn clear(&mut self) {
-        for guest in &mut self.rows {
-            guest.attachments.retire();
-        }
+    fn clear(&mut self) {
         self.rows.clear();
+        self.bodies.clear();
         self.simulation.clear();
         self.connections.clear();
         self.identities.clear();
@@ -435,23 +397,12 @@ impl<'a> IntoIterator for &'a GuestList {
         self.rows.iter()
     }
 }
-struct Reindex<'a>(&'a mut GuestList);
-impl Drop for Reindex<'_> {
-    fn drop(&mut self) {
-        self.0.reindex();
-    }
-}
-
 // The guard stays private: callers cannot forget it to bypass publication.
 struct Edit<'a> {
     list: &'a mut GuestList,
     index: usize,
     before: (u32, u128, i32, bool),
     before_block_menu: Option<crate::block_entities::Pos>,
-    registration: Option<sunrise_mod_runtime::attachments::AttachmentRegistration>,
-    dimension: Option<mod_api::DimensionKey>,
-    released: bool,
-    respawning: bool,
 }
 fn index_fields(guest: &Guest) -> (u32, u128, i32, bool) {
     (
@@ -471,43 +422,8 @@ fn block_mod_menu_pos(guest: &Guest) -> Option<crate::block_entities::Pos> {
 }
 impl Drop for Edit<'_> {
     fn drop(&mut self) {
-        if let Some(old) = &self.registration
-            && !self.list.rows[self.index]
-                .attachments
-                .registration()
-                .is_some_and(|current| old.same_registration(&current))
-        {
-            old.unregister();
-        }
         let after = index_fields(&self.list.rows[self.index]);
         let after_block_menu = block_mod_menu_pos(&self.list.rows[self.index]);
-        let identity_changed =
-            (after.0, after.1, after.2) != (self.before.0, self.before.1, self.before.2);
-        if (after.0, after.1) != (self.before.0, self.before.1)
-            || (self.before.2 != 0 && after.2 != self.before.2)
-        {
-            if self.registration.as_ref().is_some_and(|old| {
-                self.list.rows[self.index]
-                    .attachments
-                    .registration()
-                    .is_some_and(|current| old.same_registration(&current))
-            }) {
-                self.list.rows[self.index].attachments.retire();
-            }
-            self.list.rows[self.index].residency.renew();
-        }
-        let dimension = self
-            .list
-            .residency
-            .as_ref()
-            .map(|(_, key)| key(&self.list.rows[self.index].dimension));
-        if identity_changed
-            || dimension != self.dimension
-            || self.list.rows[self.index].released != self.released
-            || self.list.rows[self.index].respawning != self.respawning
-        {
-            self.list.bind_guest(self.index);
-        }
         if after != self.before {
             self.list.reindex();
         } else if after_block_menu != self.before_block_menu {
@@ -524,9 +440,11 @@ impl Drop for Edit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lan::ThreadSlab;
     fn guest(conn: u32) -> Guest {
         let (tx, _) = std::sync::mpsc::channel();
         Guest::new(
+            ThreadSlab::alloc(),
             super::super::Joined {
                 conn,
                 uuid: u128::from(conn) + 100,
@@ -544,6 +462,75 @@ mod tests {
             8,
         )
     }
+    #[test]
+    fn body_index_rejects_a_replacement_at_the_same_connection_and_slot() {
+        let mut list = GuestList::default();
+        list.push(guest(1), &mut ThreadSlab);
+        list.push(guest(2), &mut ThreadSlab);
+        let old = PlayerBodyId::of(&list[0]);
+        let other = PlayerBodyId::of(&list[1]);
+        list.reverse();
+        assert_eq!(list.body_index(old), Some(1));
+        assert_eq!(list.body_index(other), Some(0));
+        let replacement = guest(1);
+        let new = PlayerBodyId::of(&replacement);
+        list.replace(1, replacement, &mut ThreadSlab);
+        assert_eq!(list.body_index(old), None);
+        assert_eq!(list.body_index(new), Some(1));
+        list.remove(1, &mut ThreadSlab);
+        assert_eq!(list.body_index(new), None);
+    }
+
+    #[test]
+    fn an_exact_body_handle_resolves_the_same_in_every_lifecycle_state() {
+        let mut list = GuestList::default();
+        list.push(guest(1), &mut ThreadSlab);
+        list.push(guest(2), &mut ThreadSlab);
+        let resident = PlayerBodyId::of(&list[0]);
+        let other = PlayerBodyId::of(&list[1]);
+        assert_eq!(list.resolve_body(resident), BodyResolution::Resident(0));
+
+        // In transit to another level: the body stays the same one.
+        list.update(0, |g| g.dimension = "minecraft:the_end".into());
+        assert_eq!(list.resolve_body(resident), BodyResolution::Resident(0));
+
+        // Removed but retained by its listener: no roster row, a pose its listener's teleport writes.
+        let wire_id = list[0].entity_id;
+        let died_at = [1.0, 64.0, 1.0];
+        list.retain_body(
+            0,
+            BodyPose {
+                position: died_at,
+                previous_position: died_at,
+                yaw: 0.0,
+                pitch: 0.0,
+            },
+        );
+        let fresh = PlayerBodyId::of(&list[0]);
+        assert_eq!(list[0].entity_id, wire_id, "the wire id is reused");
+        assert_ne!(fresh, resident);
+        assert_eq!(list.resolve_body(resident), BodyResolution::Retained);
+        assert_eq!(list.body_index(resident), None);
+        assert_eq!(list.resolve_body(fresh), BodyResolution::Resident(0));
+        assert_eq!(list.retained_pose(resident).unwrap().position, died_at);
+        assert!(list.write_retained_pose(resident, |pose| pose.position = [9.0; 3]));
+        assert_eq!(list.retained_pose(resident).unwrap().position, [9.0; 3]);
+        assert_eq!(list.listener_body(list[0].conn), Some(resident));
+
+        // Released: nothing answers to the old handle, and a late write has no body to land on.
+        list.adopt_body(0);
+        assert_eq!(list.resolve_body(resident), BodyResolution::Gone);
+        assert!(!list.write_retained_pose(resident, |pose| pose.position = [7.0; 3]));
+        assert_eq!(list.listener_body(list[0].conn), Some(fresh));
+
+        // Removed from the roster: the connection's last handle goes with it.
+        let gone = list.remove(0, &mut ThreadSlab);
+        assert_eq!(list.resolve_body(fresh), BodyResolution::Gone);
+        assert_eq!(list.listener_body(gone.conn), None);
+        assert_eq!(list.resolve_body(other), BodyResolution::Resident(0));
+        assert_eq!(list.listener_body(list[0].conn), Some(other));
+    }
+
     fn check(list: &GuestList) {
         for (index, guest) in list.iter().enumerate() {
             assert_eq!(list.connection_index(guest.conn), Some(index));
@@ -553,196 +540,14 @@ mod tests {
             );
         }
     }
-    const VALUE: sunrise_mod_runtime::attachments::AttachmentType<i32> =
-        sunrise_mod_runtime::attachments::AttachmentType {
-            namespace: "guest_test",
-            name: "value",
-            default: || 0,
-            codec: None,
-            copy_on_death: false,
-            sync_codec: None,
-        };
-
-    #[test]
-    fn canonical_attachment_retirement_does_not_wait_for_removed_records_or_clones() {
-        use std::sync::{Arc, Mutex};
-        use sunrise_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-
-        for action in ["remove", "replace", "retain", "clear", "drop", "update"] {
-            let index = Arc::new(Mutex::new(AttachmentIndex::default()));
-            let key = ("guest_test".into(), "value".into());
-            let mut player = guest(1);
-            VALUE
-                .set(&mut player.attachments, Holder::Level, 7)
-                .unwrap();
-            player.attachments.bind_index(&index, player.uuid);
-            let mut saved = player.attachments.clone();
-            let before = index.lock().unwrap().snapshot(&key);
-            let mut list = GuestList::default();
-            list.push(player);
-            drop(saved.clone());
-            assert_eq!(index.lock().unwrap().snapshot(&key).len(), 1);
-            let mut removed = match action {
-                "remove" => Some(list.remove(0)),
-                "replace" => Some(list.replace(0, guest(2))),
-                "retain" => {
-                    list.retain(|_| false);
-                    None
-                }
-                "clear" => {
-                    list.clear();
-                    None
-                }
-                "drop" => {
-                    drop(std::mem::take(&mut list));
-                    None
-                }
-                "update" => {
-                    list.update(0, |g| *g = guest(2));
-                    None
-                }
-                _ => unreachable!(),
-            };
-            if let Some(player) = &mut removed {
-                VALUE
-                    .set(&mut player.attachments, Holder::Level, 9)
-                    .unwrap();
-            }
-            assert!(index.lock().unwrap().snapshot(&key).is_empty(), "{action}");
-            assert_eq!(before[0].entry.read(&VALUE), Ok(&7));
-            assert_eq!(VALUE.get_existing(&mut saved, Holder::Level), Ok(Some(7)));
-        }
-    }
-
-    #[test]
-    fn identity_edits_retire_only_the_retained_old_attachment_registration() {
-        use std::sync::{Arc, Mutex};
-        use sunrise_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-        for field in ["connection", "uuid", "entity"] {
-            for replace_registration in [false, true] {
-                let index = Arc::new(Mutex::new(AttachmentIndex::default()));
-                let key = ("guest_test".into(), "value".into());
-                let mut player = guest(1);
-                VALUE
-                    .set(&mut player.attachments, Holder::Level, 7)
-                    .unwrap();
-                let old = player.attachments.bind_index(&index, player.uuid);
-                let mut table =
-                    crate::join_seq::residency::table::EntityTable::new(Default::default());
-                let mut list = GuestList::default();
-                list.bind_residency(&table.producer(), |_| mod_api::DimensionKey::OVERWORLD);
-                list.push(player);
-                list.update(0, |g| {
-                    match field {
-                        "connection" => g.conn = 9,
-                        "uuid" => g.uuid = 909,
-                        _ => g.entity_id = 19,
-                    }
-                    if replace_registration {
-                        g.attachments = Default::default();
-                        VALUE.set(&mut g.attachments, Holder::Level, 9).unwrap();
-                        g.attachments.bind_index(&index, g.uuid);
-                    }
-                });
-                let entries = index.lock().unwrap().snapshot(&key);
-                assert!(
-                    !old.unregister(),
-                    "old binding already retired: {field}, replacement={replace_registration}"
-                );
-                if replace_registration {
-                    assert_eq!(entries.len(), 1);
-                    assert_eq!(entries[0].entry.read(&VALUE), Ok(&9));
-                } else {
-                    assert!(entries.is_empty(), "{field}");
-                }
-                assert!(
-                    table
-                        .server_admitted_identity(list[0].entity_id as u32, |at| resident(
-                            &list, at
-                        ))
-                        .is_some()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn displaced_updates_retire_retained_owners() {
-        use std::sync::{Arc, Mutex};
-        use sunrise_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-
-        for action in ["replace", "swap", "capture", "connection", "unwind"] {
-            let index = Arc::new(Mutex::new(AttachmentIndex::default()));
-            let key = ("guest_test".into(), "value".into());
-            let mut player = guest(1);
-            VALUE
-                .set(&mut player.attachments, Holder::Level, 7)
-                .unwrap();
-            player.attachments.bind_index(&index, player.uuid);
-            let mut list = GuestList::default();
-            list.push(player);
-            let mut retained = guest(2);
-            match action {
-                "replace" => retained = list.update(0, |g| std::mem::replace(g, guest(2))),
-                "swap" => list.update(0, |g| std::mem::swap(g, &mut retained)),
-                "capture" => list.update_all(|g| retained = std::mem::replace(g, guest(2))),
-                "connection" => {
-                    retained = list
-                        .update_connection(1, |g| std::mem::replace(g, guest(2)))
-                        .unwrap()
-                }
-                "unwind" => {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        list.update(0, |g| {
-                            std::mem::swap(g, &mut retained);
-                            panic!("fixture")
-                        })
-                    }));
-                }
-                _ => unreachable!(),
-            }
-            assert!(index.lock().unwrap().snapshot(&key).is_empty(), "{action}");
-            VALUE
-                .set(&mut retained.attachments, Holder::Level, 9)
-                .unwrap();
-            assert!(index.lock().unwrap().snapshot(&key).is_empty(), "{action}");
-        }
-    }
-
-    #[test]
-    fn a_save_take_moves_canonical_binding_and_destruction_retires_it() {
-        use std::sync::{Arc, Mutex};
-        use sunrise_mod_runtime::attachments::{Holder, index::AttachmentIndex};
-
-        let index = Arc::new(Mutex::new(AttachmentIndex::default()));
-        let key = ("guest_test".into(), "value".into());
-        let mut player = guest(1);
-        VALUE
-            .set(&mut player.attachments, Holder::Level, 7)
-            .unwrap();
-        let binding = player.attachments.bind_index(&index, player.uuid);
-        let mut list = GuestList::default();
-        list.push(player);
-        let player = list.take_for_save(0);
-        assert_eq!(index.lock().unwrap().snapshot(&key).len(), 1);
-        list.insert(0, player);
-        assert!(binding.unregister(), "the move did not replace the binding");
-        list.attachments_mut(1).unwrap().bind_index(&index, 101);
-        let mut borrowed = std::mem::take(&mut **list.attachments_mut(1).unwrap());
-        let player = list.take_for_save(0);
-        drop(player);
-        VALUE.set(&mut borrowed, Holder::Level, 9).unwrap();
-        assert!(index.lock().unwrap().snapshot(&key).is_empty());
-    }
-
     #[test]
     fn connectionless_actors_do_not_expand_the_material_body_index() {
         let mut list = GuestList::default();
-        list.push(guest(1));
+        list.push(guest(1), &mut ThreadSlab);
         for conn in 2..=257 {
             let mut fake = guest(conn);
             fake.kind = crate::lan::guest::GuestKind::Fake;
-            list.push(fake);
+            list.push(fake, &mut ThreadSlab);
         }
         assert_eq!(
             list.simulation_iter().map(|g| g.conn).collect::<Vec<_>>(),
@@ -765,19 +570,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(256, 1)]
         );
-        list.remove(256);
+        list.remove(256, &mut ThreadSlab);
         assert_eq!(list.simulation_iter().count(), 0);
         check(&list);
     }
 
     #[test]
-    fn a_panicking_retain_preserves_surviving_lookup_indexes() {
+    fn a_panicking_remove_where_preserves_surviving_lookup_indexes() {
         let mut list = GuestList::default();
-        list.extend([guest(1), guest(2), guest(3)]);
+        list.extend([guest(1), guest(2), guest(3)], &mut ThreadSlab);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            list.retain(|row| match row.conn {
+            list.remove_where(&mut ThreadSlab, |row| match row.conn {
                 1 => false,
-                2 => panic!("retain predicate failed"),
+                2 => panic!("remove_where predicate failed"),
                 _ => true,
             });
         }));
@@ -797,26 +602,26 @@ mod tests {
     #[test]
     fn membership_changes_keep_both_indexes_and_iteration_order() {
         let mut list = GuestList::default();
-        list.extend([guest(1), guest(2), guest(3)]);
+        list.extend([guest(1), guest(2), guest(3)], &mut ThreadSlab);
         check(&list);
-        let removed = list.remove(1);
+        let removed = list.remove(1, &mut ThreadSlab);
         check(&list);
         assert_eq!(list.connection_index(2), None);
         assert_eq!(list.identity_index(102, 12), None);
         assert_eq!(list.iter().map(|g| g.conn).collect::<Vec<_>>(), [1, 3]);
-        list.insert(1, removed);
+        list.insert(1, removed, &mut ThreadSlab);
         check(&list);
-        list.replace(0, guest(4));
+        list.replace(0, guest(4), &mut ThreadSlab);
         check(&list);
         assert_eq!(list.connection_index(1), None);
         list.reverse();
         check(&list);
         list.update(0, |guest| {
             guest.placed = true;
-            guest.position[0] = 42.0;
+            guest.last_action_tick = 42;
         });
         check(&list);
-        list.retain(|g| g.conn != 2);
+        list.remove_where(&mut ThreadSlab, |g| g.conn != 2);
         check(&list);
         assert_eq!(list.connection_index(2), None);
         assert_eq!(list.identity_index(102, 12), None);
@@ -826,121 +631,22 @@ mod tests {
         assert_eq!(list.identity_index(103, 13), None);
     }
 
-    fn resident(
-        list: &GuestList,
-        at: crate::join_seq::residency::table::Location,
-    ) -> Option<crate::join_seq::residency::table::SourceEntity<u32>> {
-        use crate::join_seq::residency::{Source, table::SourceEntity};
-        let Source::Guest(conn) = at.source else {
-            return None;
-        };
-        let guest = &list[list.connection_index(conn)?];
-        (guest.residency.location() == Some(at)).then_some(SourceEntity {
-            id: guest.entity_id as u32,
-            value: conn,
-        })
-    }
-
     #[test]
-    fn actual_guest_loans_keep_cold_profile_identity_and_retire_before_id_reuse() {
-        use crate::join_seq::residency::{
-            Journal,
-            table::{EntityLookup, EntityTable},
-        };
+    fn a_guest_is_found_only_by_its_exact_incarnation() {
         let mut list = GuestList::default();
-        let mut table = EntityTable::new(Journal::default());
-        list.bind_residency(&table.producer(), |_| mod_api::DimensionKey::OVERWORLD);
-        list.extend([guest(1), guest(2)]);
-        list.update(1, |g| g.kind = crate::lan::guest::GuestKind::Fake);
-        assert!(!list[0].placed);
-        let (original, state, details) = table
-            .server_admitted_identity(11, |at| resident(&list, at))
-            .unwrap();
-        assert!(matches!(state, EntityLookup::Found { value: 1, .. }));
-        assert_eq!(details.known_uuid, Some([0, 0, 0, 101]));
-        let held = list.take_for_save(0);
-        let (at, state, details) = table
-            .server_admitted_identity(11, |at| resident(&list, at))
-            .unwrap();
-        assert_eq!(at, original);
-        assert_eq!(state, EntityLookup::Taken);
-        assert_eq!(details.known_uuid, Some([0, 0, 0, 101]));
-        assert!(matches!(
-            table.server_entity_lookup(12, |at| resident(&list, at)),
-            EntityLookup::Found { value: 2, .. }
-        ));
-        list.insert(1, held);
-        assert!(
-            matches!(table.server_entity_lookup(11, |at| resident(&list, at)), EntityLookup::Found { location, value: 1 } if location == original)
-        );
-        drop(list.take_for_save(1));
-        assert_eq!(
-            table.server_entity_lookup::<()>(11, |_| panic!("retired guest must not resolve")),
-            EntityLookup::Missing
-        );
-        list.update(0, |g| {
-            g.entity_id = 11;
-            g.uuid = 909;
-        });
-        let (replacement, state, details) = table
-            .server_admitted_identity(11, |at| resident(&list, at))
-            .unwrap();
-        assert_ne!(replacement.join, original.join);
-        assert!(matches!(state, EntityLookup::Found { value: 2, .. }));
-        assert_eq!(details.known_uuid, Some([0, 0, 0, 909]));
-        assert_eq!(
-            table.server_entity_lookup::<()>(12, |_| panic!("old key must retire")),
-            EntityLookup::Missing
-        );
-        list.clear();
-        assert_eq!(
-            table.server_entity_lookup::<()>(11, |_| panic!("cleared guest must not resolve")),
-            EntityLookup::Missing
-        );
-        assert!(table.end_tick().is_ok());
-    }
-
-    #[test]
-    fn pending_guest_admits_once_and_a_real_saved_record_rebinds_after_epoch_reset() {
-        use crate::join_seq::residency::{
-            Journal,
-            table::{EntityLookup, EntityTable},
-        };
-        let mut list = GuestList::default();
-        let mut pending = guest(1);
-        pending.entity_id = 0;
-        let join = pending.residency.join();
-        let mut table = EntityTable::new(Journal::default());
-        list.bind_residency(&table.producer(), |_| mod_api::DimensionKey::OVERWORLD);
-        list.push(pending);
-        assert_eq!(
-            table.server_entity_lookup::<()>(0, |_| panic!("pending id is not admitted")),
-            EntityLookup::Missing
-        );
-        list.update(0, |g| g.entity_id = 31);
-        let (at, state, details) = table
-            .server_admitted_identity(31, |at| resident(&list, at))
-            .unwrap();
-        assert_eq!(at.join, join);
-        assert!(matches!(state, EntityLookup::Found { value: 1, .. }));
-        assert_eq!(details.known_uuid, Some([0, 0, 0, 101]));
-        let saved = list.take_for_save(0);
-        table.reset();
-        list.bind_residency(&table.producer(), |_| mod_api::DimensionKey::OVERWORLD);
-        list.push(saved);
-        let (at, state, details) = table
-            .server_admitted_identity(31, |at| resident(&list, at))
-            .unwrap();
-        assert_eq!(at.join, join);
-        assert!(matches!(state, EntityLookup::Found { value: 1, .. }));
-        assert_eq!(details.known_uuid, Some([0, 0, 0, 101]));
-        assert!(table.end_tick().is_ok());
+        list.extend([guest(1), guest(2)], &mut ThreadSlab);
+        let stale = list[1].incarnation();
+        assert_eq!(list.index_of_incarnation(stale), Some(1));
+        assert_eq!(list.by_incarnation(stale).map(|g| g.conn), Some(2));
+        list.replace(1, guest(2), &mut ThreadSlab);
+        assert!(list.by_incarnation(stale).is_none());
+        assert_eq!(list.index_of_incarnation(list[1].incarnation()), Some(1));
     }
 
     #[test]
     fn key_and_kind_changes_repair_lookups_before_return_and_after_unwind() {
         let mut list = GuestList::default();
-        list.extend([guest(1), guest(2)]);
+        list.extend([guest(1), guest(2)], &mut ThreadSlab);
         list.update(0, |row| {
             row.conn = 9;
             row.uuid = 900;
@@ -978,18 +684,18 @@ mod tests {
     #[test]
     fn duplicate_keys_keep_first_match_after_supported_reorders_and_replacement() {
         let mut list = GuestList::default();
-        list.extend([guest(1), guest(2), guest(1)]);
+        list.extend([guest(1), guest(2), guest(1)], &mut ThreadSlab);
         list.swap(0, 1);
         assert_eq!(list.connection_index(1), Some(1));
         assert_eq!(list.identity_index(101, 11), Some(1));
         list.update(0, |row| *row = guest(1));
         assert_eq!(list.connection_index(1), Some(0));
-        list.remove(0);
+        list.remove(0, &mut ThreadSlab);
         assert_eq!(list.connection_index(1), Some(0));
-        list.replace(0, guest(4));
+        list.replace(0, guest(4), &mut ThreadSlab);
         assert_eq!(list.connection_index(1), Some(1));
-        list.update_all(|row| row.position[0] += 1.0);
-        assert!(list.iter().all(|row| row.position[0] == 1.0));
+        list.update_all(|row| row.last_action_tick += 1);
+        assert!(list.iter().all(|row| row.last_action_tick == 1));
         assert_eq!(list.connection_index(1), Some(1));
     }
 
@@ -1065,9 +771,9 @@ mod tests {
         let mut list = GuestList::default();
         let mut g1 = guest(1);
         g1.menu = Some(block_menu(pos_a));
-        list.push(g1);
-        list.push(guest(2));
-        list.push(guest(3));
+        list.push(g1, &mut ThreadSlab);
+        list.push(guest(2), &mut ThreadSlab);
+        list.push(guest(3), &mut ThreadSlab);
         assert_eq!(list.block_mod_menu_viewers(pos_a), &[0]);
         assert!(list.block_mod_menu_viewers(pos_b).is_empty());
 
@@ -1098,55 +804,11 @@ mod tests {
 
         // Removing a guest shifts row indexes and clears removed viewer entries.
         list.update(2, |g| g.menu = Some(block_menu(pos_b)));
-        list.remove(0);
+        list.remove(0, &mut ThreadSlab);
         assert!(list.block_mod_menu_viewers(pos_a).is_empty());
         assert_eq!(list.block_mod_menu_viewers(pos_b), &[1]);
 
         list.clear();
         assert!(list.block_mod_menu_viewers(pos_b).is_empty());
-    }
-
-    #[test]
-    fn swap_loaned_inventory_includes_ender_items() {
-        use crate::items::ItemStack;
-
-        let mut list = GuestList::default();
-        let mut outer = guest(1);
-        outer.inventory[0] = Some(ItemStack::new("minecraft:dirt", 1));
-        outer.ender_items[0] = Some(ItemStack::new("minecraft:diamond", 2));
-        let mut inner = guest(2);
-        inner.inventory[0] = Some(ItemStack::new("minecraft:stone", 3));
-        inner.ender_items[0] = Some(ItemStack::new("minecraft:emerald", 4));
-        list.push(outer);
-        list.push(inner);
-
-        list.swap_loaned_inventory(0, 1);
-        assert_eq!(
-            list[0].inventory[0],
-            Some(ItemStack::new("minecraft:stone", 3))
-        );
-        assert_eq!(
-            list[0].ender_items[0],
-            Some(ItemStack::new("minecraft:emerald", 4))
-        );
-        assert_eq!(
-            list[1].inventory[0],
-            Some(ItemStack::new("minecraft:dirt", 1))
-        );
-        assert_eq!(
-            list[1].ender_items[0],
-            Some(ItemStack::new("minecraft:diamond", 2))
-        );
-        check(&list);
-
-        list.swap_loaned_inventory(0, 1);
-        assert_eq!(
-            list[0].ender_items[0],
-            Some(ItemStack::new("minecraft:diamond", 2))
-        );
-        assert_eq!(
-            list[1].ender_items[0],
-            Some(ItemStack::new("minecraft:emerald", 4))
-        );
     }
 }

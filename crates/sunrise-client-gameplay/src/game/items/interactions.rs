@@ -7,6 +7,7 @@ use crate::game::ClientGame;
 use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::interactions_common::RemoteInteraction;
 use sunrise_protocol::entity_data::Value;
+use sunrise_sim::store::classes_generated::{EntityC, InteractionC};
 
 #[cfg(feature = "client")]
 impl ClientGame<'_> {
@@ -74,17 +75,19 @@ pub(in crate::game) fn ride_to(interaction: &mut RemoteInteraction, at: glam::DV
 
 fn metadata(interaction: &mut RemoteInteraction, values: &[(u8, i32, Value)]) {
     for (index, _, value) in values {
-        match (index, value) {
-            (6, _) => interaction.dimensions_refreshed = true,
-            (8, Value::Float(width)) => {
+        match value {
+            _ if *index == EntityC::DATA_POSE.index() => interaction.dimensions_refreshed = true,
+            Value::Float(width) if *index == InteractionC::DATA_WIDTH_ID.index() => {
                 interaction.width = *width;
                 interaction.dimensions_refreshed = true;
             }
-            (9, Value::Float(height)) => {
+            Value::Float(height) if *index == InteractionC::DATA_HEIGHT_ID.index() => {
                 interaction.height = *height;
                 interaction.dimensions_refreshed = true;
             }
-            (10, Value::Bool(response)) => interaction.response = *response,
+            Value::Bool(response) if *index == InteractionC::DATA_RESPONSE_ID.index() => {
+                interaction.response = *response;
+            }
             _ => {}
         }
     }
@@ -106,9 +109,21 @@ pub(in crate::game) mod tests {
         metadata(
             &mut i,
             &[
-                (8, 0, Value::Float(2.2)),
-                (9, 0, Value::Float(2.2)),
-                (10, 0, Value::Bool(true)),
+                (
+                    InteractionC::DATA_WIDTH_ID.index(),
+                    InteractionC::DATA_WIDTH_ID.serializer(),
+                    Value::Float(2.2),
+                ),
+                (
+                    InteractionC::DATA_HEIGHT_ID.index(),
+                    InteractionC::DATA_HEIGHT_ID.serializer(),
+                    Value::Float(2.2),
+                ),
+                (
+                    InteractionC::DATA_RESPONSE_ID.index(),
+                    InteractionC::DATA_RESPONSE_ID.serializer(),
+                    Value::Bool(true),
+                ),
             ],
         );
         let b = i.bounds();
@@ -172,7 +187,18 @@ pub(in crate::game) mod tests {
         // Explicit default (1.0, 1.0) triggers refreshDimensions() in vanilla 26.3.
         metadata(
             &mut i,
-            &[(8, 3, Value::Float(1.0)), (9, 3, Value::Float(1.0))],
+            &[
+                (
+                    InteractionC::DATA_WIDTH_ID.index(),
+                    InteractionC::DATA_WIDTH_ID.serializer(),
+                    Value::Float(1.0),
+                ),
+                (
+                    InteractionC::DATA_HEIGHT_ID.index(),
+                    InteractionC::DATA_HEIGHT_ID.serializer(),
+                    Value::Float(1.0),
+                ),
+            ],
         );
         assert_eq!(
             i.seat_height().to_bits(),
@@ -182,7 +208,14 @@ pub(in crate::game) mod tests {
 
         // DATA_POSE (6) alone also triggers refreshDimensions() on an unsynced Interaction.
         let mut pose_only = RemoteInteraction::new([0.5, 300.0, 0.5]);
-        metadata(&mut pose_only, &[(6, 21, Value::Id(0))]);
+        metadata(
+            &mut pose_only,
+            &[(
+                EntityC::DATA_POSE.index(),
+                EntityC::DATA_POSE.serializer(),
+                Value::Id(0),
+            )],
+        );
         assert_eq!(
             pose_only.seat_height().to_bits(),
             hex_f64(&life["sync_pose_only"]["seat_height_bits"]),
@@ -207,7 +240,18 @@ pub(in crate::game) mod tests {
             let mut i = RemoteInteraction::new([10.0, 64.0, -3.0]);
             metadata(
                 &mut i,
-                &[(8, 3, Value::Float(width)), (9, 3, Value::Float(height))],
+                &[
+                    (
+                        InteractionC::DATA_WIDTH_ID.index(),
+                        InteractionC::DATA_WIDTH_ID.serializer(),
+                        Value::Float(width),
+                    ),
+                    (
+                        InteractionC::DATA_HEIGHT_ID.index(),
+                        InteractionC::DATA_HEIGHT_ID.serializer(),
+                        Value::Float(height),
+                    ),
+                ],
             );
             let b = i.bounds();
             let got = [

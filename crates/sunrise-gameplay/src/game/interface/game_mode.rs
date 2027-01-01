@@ -13,50 +13,48 @@ pub(in crate::game) use sunrise_gameplay_common::game::game_mode_common::{
 };
 
 impl crate::game::ServerGame<'_> {
-    pub fn set_mode_id(&mut self, id: i32) {
-        self.set_mode(mode_from_id(id));
+    pub fn set_mode_id(&mut self, lp: &mut crate::game::server_side::ServerTurn, id: i32) {
+        self.set_mode(lp, mode_from_id(id));
     }
     /// `ServerPlayer.setGameMode` on a local/server world.
-    pub fn set_mode(&mut self, mode: GameMode) {
+    pub fn set_mode(&mut self, lp: &mut crate::game::server_side::ServerTurn, mode: GameMode) {
         debug_assert!(
             self.is_logical_server(),
             "set_mode is server-only; remote clients use set_local_mode"
         );
-        let changed = mode != self.common.mode;
-        if changed {
-            self.common.previous_mode = Some(self.common.mode);
-        }
-        self.common.mode = mode;
-        self.common.creative = mode == GameMode::Creative;
+        let changed =
+            crate::game::server_side::players::turn_mode_parts(&mut lp.common.pl, &mut lp.pl)
+                .change_game_mode(mode);
         // GameType.updatePlayerAbilities applies at once.
-        if let Some(a) = self.server.acting_abilities.as_mut() {
-            a.update_for_mode(mode.id());
+        if self.server.players.actor_conn().is_some() {
+            lp.common.pl.abilities.update_for_mode(mode.id());
         }
-        if let Some(p) = self.common.player.as_mut() {
+        if let Some(p) = lp.common.pl.player.as_mut() {
             p.invulnerable = mode == GameMode::Creative || mode == GameMode::Spectator;
             p.may_fly = p.invulnerable;
         }
         if mode == GameMode::Spectator {
-            self.common.mining = None;
-            self.stop_active_item_use();
-            self.server_set_acting_attack(false);
-            self.dismount_for_spectator();
-            if let Some(p) = self.common.player.as_mut() {
+            lp.common.pl.mining = None;
+            self.stop_active_item_use(lp);
+            self.server_set_acting_attack(lp, false);
+            self.dismount_for_spectator(lp);
+            if let Some(p) = lp.common.pl.player.as_mut() {
                 p.flying = true;
                 p.spectator = true;
                 p.local_spectator = true;
             }
-        } else if let Some(p) = self.common.player.as_mut() {
+        } else if let Some(p) = lp.common.pl.player.as_mut() {
             p.spectator = false;
             p.local_spectator = false;
-            if !self.common.creative {
+            if !lp.common.pl.creative {
                 p.flying = false;
             }
         }
         // ServerPlayerGameMode.changeGameModeForPlayer: a player left flying
         // by the change lands when the ground is within a block.
-        let flying = self
+        let flying = lp
             .common
+            .pl
             .player
             .as_ref()
             .filter(|p| p.flying)
@@ -66,43 +64,38 @@ impl crate::game::ServerGame<'_> {
             && let Some(bounds) = flying
         {
             let mut scene = SceneCollisions {
-                world: &self.common.world,
+                world: &lp.common.lv.world,
                 binding: self.common.collision,
                 subject: None,
             };
             if in_range_of_ground(&mut scene, bounds)
-                && let Some(p) = self.common.player.as_mut()
+                && let Some(p) = lp.common.pl.player.as_mut()
             {
                 p.flying = false;
-                if let Some(a) = self.server.acting_abilities.as_mut() {
-                    a.flying = false;
+                if self.server.players.actor_conn().is_some() {
+                    lp.common.pl.abilities.flying = false;
                 }
             }
         }
     }
     /// `ServerPlayer.setGameMode(SPECTATOR)`: `stopRiding`.
-    pub(in crate::game::server_side) fn dismount_for_spectator(&mut self) {
-        let Some(id) = self.common.riding else {
+    pub(in crate::game::server_side) fn dismount_for_spectator(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        let Some(id) = self.server_acting_vehicle_id(lp) else {
             return;
         };
-        if let Some(i) = self
-            .common
-            .entities
-            .boats
-            .iter()
-            .position(|b| b.core.id == id)
-        {
-            self.dismount(i);
-        } else if let Some(i) = self
-            .common
-            .entities
-            .carts
-            .iter()
-            .position(|c| c.core.id == id)
-        {
-            self.dismount_cart(i);
+        let cart = mod_api::EntityId::new(id)
+            .and_then(|wire| lp.common.lv.store.by_id(wire))
+            .and_then(|o| o.entity_key())
+            .filter(|&key| lp.common.lv.bodies.carts.contains(key));
+        if crate::game::server_side::boat_leads::boat_key_by_id(lp, id).is_some() {
+            self.dismount_boat(lp, id);
+        } else if let Some(key) = cart {
+            self.dismount_cart(lp, key);
         } else {
-            self.common.riding = None;
+            let _ = self.stop_acting_riding(lp, true);
         }
     }
 }

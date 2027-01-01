@@ -13,6 +13,8 @@ class NativeItemStackTests(unittest.TestCase):
     def test_stack_and_decorations_are_forwarded_and_scaled(self):
         actual = rust_fn("native_item_stack_registered", owner="sunrise-client-gameplay")
         fixture = r"""
+mod game { pub struct ClientTurn; }
+use game::ClientTurn;
 struct ItemStack { item: String, count: u32, damage: u32 }
 struct HudBatch { vertices: Vec<u32>, scaled: Option<(usize, f32, f32, f32, f32)> }
 impl HudBatch {
@@ -22,11 +24,11 @@ impl HudBatch {
 }
 struct ClientGame;
 impl ClientGame {
-    fn draw_item_model(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32, _seed: i32) {
+    fn draw_item_model(&self, _lp: &ClientTurn, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32, _seed: i32) {
         assert_eq!((stack.count, stack.damage, x, y), (42, 13, 2.0, 3.0));
         batch.vertices.push(1);
     }
-    fn draw_item_decorations(&self, batch: &mut HudBatch, stack: &ItemStack,
+    fn draw_item_decorations(&self, _lp: &ClientTurn, batch: &mut HudBatch, stack: &ItemStack,
                              x: f32, y: f32, count: Option<&str>) {
         assert_eq!((stack.count, stack.damage, x, y, count), (42, 13, 2.0, 3.0, Some("")));
         batch.vertices.push(2);
@@ -36,20 +38,21 @@ impl ClientGame {
 #[test]
 fn stack_and_empty_item() {
     let game = ClientGame;
+    let lp = ClientTurn;
     let mut batch = HudBatch { vertices: vec![0], scaled: None };
     let mut stack = ItemStack { item: "minecraft:air".into(), count: 42, damage: 13 };
-    assert!(!game.native_item_stack_registered(&mut batch, &stack, [2.0, 3.0], 32.0));
+    assert!(!game.native_item_stack_registered(&lp, &mut batch, &stack, [2.0, 3.0], 32.0));
     assert_eq!(batch.vertices, vec![0]);
     assert_eq!(batch.scaled, None);
     stack.item = "known".into();
     stack.count = 0;
-    assert!(!game.native_item_stack_registered(&mut batch, &stack, [2.0, 3.0], 32.0));
+    assert!(!game.native_item_stack_registered(&lp, &mut batch, &stack, [2.0, 3.0], 32.0));
     assert_eq!(batch.vertices, vec![0]);
     stack.count = 42;
-    assert!(game.native_item_stack_registered(&mut batch, &stack, [2.0, 3.0], 16.0));
+    assert!(game.native_item_stack_registered(&lp, &mut batch, &stack, [2.0, 3.0], 16.0));
     assert_eq!(batch.vertices, vec![0, 1, 2]);
     assert_eq!(batch.scaled, None);
-    assert!(game.native_item_stack_registered(&mut batch, &stack, [2.0, 3.0], 32.0));
+    assert!(game.native_item_stack_registered(&lp, &mut batch, &stack, [2.0, 3.0], 32.0));
     assert_eq!(batch.vertices, vec![0, 1, 2, 1, 2]);
     assert_eq!(batch.scaled, Some((3, 2.0, 3.0, 2.0, 2.0)));
 }

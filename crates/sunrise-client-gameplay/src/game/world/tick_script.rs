@@ -12,7 +12,11 @@ pub(in crate::game) use sunrise_client_gameplay::tick_script::{TickScript, parse
 
 impl ClientGame<'_> {
     /// Before a client tick: start the scenario the harness handed over, or play this tick's lines.
-    pub(in crate::game::client_side) fn tick_script_step(&mut self, event_loop: &dyn EventLoopCtl) {
+    pub(in crate::game::client_side) fn tick_script_step(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        event_loop: &dyn EventLoopCtl,
+    ) {
         let Some(path) = self
             .client
             .tick_script
@@ -33,15 +37,15 @@ impl ClientGame<'_> {
             };
             self.client.tick_script.start(script);
             if self.chat_abilities().allows("/wire-mark") {
-                let _ = self.send_server_command("wire-mark");
+                let _ = self.send_server_command(lp, "wire-mark");
             }
         }
         let Some((lines, finished)) = self.client.tick_script.advance() else {
             return;
         };
         for line in lines {
-            if !self.tick_script_click(&line) {
-                self.replay_line(&line, event_loop);
+            if !self.tick_script_click(lp, &line) {
+                self.replay_line(lp, &line, event_loop);
             }
         }
         if let Some(name) = finished {
@@ -55,8 +59,8 @@ impl ClientGame<'_> {
     /// `click-slot SLOT [right] [shift]` without a renderer: sunrise-ctl's version clicks where the
     /// slot is drawn, and `--headless` draws nothing. The vanilla driver clicks the menu itself
     /// (`MultiPlayerGameMode.handleContainerInput`), and so does this.
-    fn tick_script_click(&mut self, line: &str) -> bool {
-        let words: Vec<&str> = line.split_whitespace().collect();
+    fn tick_script_click(&mut self, lp: &mut crate::game::ClientTurn, line: &str) -> bool {
+        let words: Vec<&str> = line.split_whitespace().collect(); // java-string: sunrise-ctl command line, not vanilla text
         let (Some(&"click-slot"), Some(Ok(slot))) =
             (words.first(), words.get(1).map(|w| w.parse()))
         else {
@@ -67,7 +71,10 @@ impl ClientGame<'_> {
         } else {
             sunrise_sim::menu::Input::Pickup
         };
-        self.remote_menu_ops(&[(Some(slot), i32::from(words.contains(&"right")), input)]);
+        self.remote_menu_ops(
+            lp,
+            &[(Some(slot), i32::from(words.contains(&"right")), input)],
+        );
         true
     }
 }

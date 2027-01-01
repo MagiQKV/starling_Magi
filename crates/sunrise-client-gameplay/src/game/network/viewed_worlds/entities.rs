@@ -37,8 +37,8 @@ pub struct ViewedEntity {
     pub on_ground: bool,
     pub(in crate::game) velocity: [f64; 3],
     /// Its synched data, by index: serializer and value.
-    pub(in crate::game) values: FxHashMap<u8, (i32, Value)>,
-    pub(in crate::game) equipment: FxHashMap<u8, Option<Stack>>,
+    pub(in crate::game) values: FxHashMap<u8, (i32, Value)>, // LOOKUP
+    pub(in crate::game) equipment: FxHashMap<u8, Option<Stack>>, // LOOKUP
     pub(in crate::game) attributes: Vec<AttributeSnapshot>,
     /// Effect id, amplifier, duration and flags.
     pub(in crate::game) effects: Vec<(i32, i32, i32, i8)>,
@@ -51,7 +51,7 @@ pub struct ViewedEntity {
 /// A viewed world's entities, by id.
 #[derive(Default)]
 pub struct ViewedEntities {
-    entities: FxHashMap<i32, ViewedEntity>,
+    entities: FxHashMap<i32, ViewedEntity>, // LOOKUP
 }
 
 impl ViewedEntities {
@@ -156,6 +156,7 @@ impl ViewedEntities {
             }
             C::SetEntityData(p) => {
                 if let Some(e) = self.entities.get_mut(&p.id) {
+                    // ORDER-FREE: iterates the packet's Vec, not the map
                     for (index, serializer, value) in p.values {
                         e.values.insert(index, (serializer, value));
                     }
@@ -170,6 +171,7 @@ impl ViewedEntities {
             // modifiers.
             C::UpdateAttributes(p) => {
                 if let Some(e) = self.entities.get_mut(&p.id) {
+                    // ORDER-FREE: iterates the packet's Vec, not the map
                     for a in p.values {
                         keep(&mut e.attributes, a, |b| b.attribute)?;
                     }

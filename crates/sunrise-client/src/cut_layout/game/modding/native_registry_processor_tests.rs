@@ -42,41 +42,44 @@ fn generic_processor_and_referencing_pool_accept_block_properties() {
         r#"{"fallback":"minecraft:empty","elements":[{"weight":1,"element":{"element_type":"minecraft:single_pool_element","location":"minecraft:village/plains/houses/plains_small_house_1","processors":"registry_processor_test:rejected","projection":"rigid"}}]}"#,
     );
     with_game(|game| {
-        let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
-            "processor registries",
-            Some("processor registries"),
-            Some(1),
-            true,
-            None,
-            Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
-        )
-        .unwrap();
-        request.save_root = scratch.path().to_owned();
-        game.load_world(request).unwrap();
-        let host: &dyn mod_api::Host = game;
-        for registry in [
-            "minecraft:worldgen/processor_list",
-            "minecraft:worldgen/template_pool",
-        ] {
-            assert!(
-                host.registry_entry(registry, "registry_processor_test:rule")
-                    .is_some(),
-                "{registry}"
-            );
-            let mut accepted = false;
-            assert_eq!(
-                host.visit_registry_entries(registry, &mut |id| {
-                    accepted |= id == "registry_processor_test:rule";
-                    assert_ne!(id, "registry_processor_test:rejected", "{registry}");
-                    ControlFlow::Continue(())
-                }),
-                Ok(ControlFlow::Continue(()))
-            );
-            assert!(accepted, "{registry}");
-            assert_eq!(
-                host.registry_entry(registry, "registry_processor_test:rejected"),
-                None
-            );
-        }
+        game.with_turn(|game, lp| {
+            let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
+                "processor registries",
+                Some("processor registries"),
+                Some(1),
+                true,
+                None,
+                Arc::new(sunrise_game_data::gamerules::RuleRegistry::vanilla()),
+            )
+            .unwrap();
+            request.save_root = scratch.path().to_owned();
+            game.load_world(lp, request).unwrap();
+            let host: &dyn mod_api::Host =
+                &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
+            for registry in [
+                "minecraft:worldgen/processor_list",
+                "minecraft:worldgen/template_pool",
+            ] {
+                assert!(
+                    host.registry_entry(registry, "registry_processor_test:rule")
+                        .is_some(),
+                    "{registry}"
+                );
+                let mut accepted = false;
+                assert_eq!(
+                    host.visit_registry_entries(registry, &mut |id| {
+                        accepted |= id == "registry_processor_test:rule";
+                        assert_ne!(id, "registry_processor_test:rejected", "{registry}");
+                        ControlFlow::Continue(())
+                    }),
+                    Ok(ControlFlow::Continue(()))
+                );
+                assert!(accepted, "{registry}");
+                assert_eq!(
+                    host.registry_entry(registry, "registry_processor_test:rejected"),
+                    None
+                );
+            }
+        })
     });
 }

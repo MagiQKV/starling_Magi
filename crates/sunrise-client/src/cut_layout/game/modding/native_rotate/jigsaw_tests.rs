@@ -387,7 +387,7 @@ fn assert_connector_reads(
 
 fn publish(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
     game.options.dedicated = Some(Vec::new());
-    game.resolve_parts().unwrap();
+    game.with_turn(|game, lp| game.resolve_parts(lp)).unwrap();
     let load = LoadContext::new(
         DataLoadOrigin::ServerDataLoad,
         Arc::new(LoadInputs::new(
@@ -722,7 +722,7 @@ fn placed_palette_keeps_connector_identity_and_named_start_requirement() {
             let Tag::Compound(mut child) = template_tag(true) else {
                 unreachable!()
             };
-            let Some(Tag::List(jigsaw)) = child.remove(&"palette".into()) else {
+            let Some(Tag::List(jigsaw)) = child.remove_str("palette") else {
                 unreachable!()
             };
             let jigsaw = jigsaw[0].clone();
@@ -733,7 +733,7 @@ fn placed_palette_keeps_connector_identity_and_named_start_requirement() {
                     Tag::List(vec![jigsaw.clone(), stone.clone()]),
                 ]),
             );
-            let Some(Tag::List(blocks)) = child.get_mut(&"blocks".into()) else {
+            let Some(Tag::List(blocks)) = child.get_str_mut("blocks") else {
                 unreachable!()
             };
             let Tag::Compound(mut other) = blocks[0].clone() else {
@@ -787,7 +787,7 @@ fn placed_palette_keeps_connector_identity_and_named_start_requirement() {
             let Tag::Compound(mut start) = template_tag(false) else {
                 unreachable!()
             };
-            start.remove(&"palette".into());
+            start.remove_str("palette");
             start.insert(
                 "palettes".into(),
                 Tag::List(vec![Tag::List(vec![jigsaw]), Tag::List(vec![stone])]),

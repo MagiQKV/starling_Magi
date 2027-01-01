@@ -13,10 +13,11 @@ impl crate::game::ClientGame<'_> {
     /// server gives up.
     pub(in crate::game) fn native_screen_opening(
         &self,
+        lp: &crate::game::ClientTurn,
         current: &ScreenView<'_>,
         new: &ScreenView<'_>,
         outcome: &mut Option<Answered<ScreenOpening>>,
     ) {
-        self.fire_screen_opening(current, new, outcome);
+        self.fire_screen_opening(lp, current, new, outcome);
     }
 }

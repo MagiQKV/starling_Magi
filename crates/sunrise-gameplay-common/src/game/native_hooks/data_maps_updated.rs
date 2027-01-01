@@ -12,9 +12,14 @@ pub(in crate::game) fn native_data_maps_updated(
 pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// The data maps of `registry` (`minecraft:item`) changed on this side
     /// (NeoForge's `DataMapsUpdatedEvent`), after they are readable.
-    fn native_data_maps_updated(&mut self, registry: &str, cause: mod_api::DataMapsUpdateCause) {
+    fn native_data_maps_updated(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        registry: &str,
+        cause: mod_api::DataMapsUpdateCause,
+    ) {
         native_data_maps_updated(
-            <Self::State as crate::game::Side>::as_reload_context(self),
+            crate::game::SideAtRef::as_reload_context(&self.at_ref(lp)),
             registry,
             cause,
         );

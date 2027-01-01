@@ -22,8 +22,9 @@ use sunrise_items::{
     blocks::Fluid,
     items::{ItemStack, Items},
 };
-use sunrise_level::{containers::BlockEntity, random_source};
+use sunrise_level::containers::BlockEntity;
 pub use sunrise_sim::mobs::{Species, riders};
+use sunrise_sim::store::key::EntityKey;
 pub use sunrise_world::registry::BlockStateId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CartKind {
@@ -93,10 +94,22 @@ impl CartKind {
         }
     }
 }
+/// `EntityType.MINECART` and its variants: the registry key of a cart kind.
+pub fn cart_key(kind: CartKind) -> mod_api::EntityTypeKey {
+    use mod_api::__private::entity_types as types;
+    match kind {
+        CartKind::Rideable => types::MINECART,
+        CartKind::Chest => types::CHEST_MINECART,
+        CartKind::Hopper => types::HOPPER_MINECART,
+        CartKind::Furnace => types::FURNACE_MINECART,
+        CartKind::Tnt => types::TNT_MINECART,
+        CartKind::CommandBlock => types::COMMAND_BLOCK_MINECART,
+        CartKind::Spawner => types::SPAWNER_MINECART,
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Minecart {
     pub attachment_lifetime: sunrise_mod_runtime::attachments::AttachmentLifetime,
-    pub core: sunrise_sim::entity_core::EntityCore,
     pub kind: CartKind,
     pub previous: Vec3,
     pub yaw: f32,
@@ -124,9 +137,12 @@ pub struct Minecart {
     pub damage: f32,
     /// `Entity.noGravity` (`NoGravity` in its save).
     pub no_gravity: bool,
-    /// `Entity.ticksFrozen` (`TicksFrozen` in its save): powder snow builds
-    /// it up (`InsideBlockEffectType.FREEZE`), a cart never melts it.
+    /// `Entity.ticksFrozen` (`TicksFrozen` in its save): powder snow builds it up (`InsideBlockEffectType.FREEZE`), fire blocks and lava clear it (`CLEAR_FREEZE`); a cart never thaws on its own.
     pub ticks_frozen: i32,
+    /// `Entity::remainingFireTicks`, persisted as the signed-short `Fire` tag. Fire blocks and lava light a cart; water, powder snow and rain put it out; a cart runs no `Entity.baseTick`, so its fire never burns down or hurts it.
+    pub fire_ticks: i32,
+    /// `Entity::movementThisTick`: the moves `Entity::move` recorded since the cart's last `applyEffectsFromBlocks`, which sweeps them.
+    pub recorded_moves: Vec<sunrise_sim::entities::Movement>,
     pub items: Vec<Option<ItemStack>>,
     /// Furnace minecarts: fuel ticks and `MinecartFurnace.push`. Its y part
     /// stays between ticks (it sets the push's length), only saving drops it.
@@ -145,7 +161,7 @@ pub struct Minecart {
     pub loot: Option<sunrise_sim::save::PendingContainerLoot>,
     /// `Entity.firstTick`: not ticked yet (saved as `HasTicked`).
     pub first_tick: bool,
-    /// `Entity.isInWater` (`wasTouchingWater`): `AbstractMinecart.tick`
+    /// `Entity.isInWater` (`wasTouchingWater`): `AbstractMinecart::tick`
     /// updates it after the move (`updateFluidInteraction`), so the move
     /// goes by where the cart was a tick before, and a new cart's first
     /// move is a dry one.
@@ -174,7 +190,6 @@ pub struct Minecart {
     pub custom_display: Option<sunrise_core::nbt::Tag>,
     /// `AbstractMinecart.customDisplayOffset` (`DisplayOffset`), in sixteenths.
     pub custom_offset: Option<i32>,
-    pub random: LegacyRandom,
     /// What `entity_size` answered at its last size refresh (`EntityEvent.Size`): its box takes
     /// the answer while it holds for its vanilla size.
     pub size_answer: Option<sunrise_sim::pose::SizeAnswer>,
@@ -239,16 +254,6 @@ pub fn forget_unreadable_display(
     }
 }
 
-/// Where the cart `id` is in `carts`: at `hint` (where it was a moment ago,
-/// the usual case while carts tick in order) or found by a scan. A world
-/// with hundreds of mineshaft chest carts asked this of every cart several
-/// times a tick.
-pub fn cart_at(carts: &[Minecart], id: u32, hint: usize) -> Option<usize> {
-    if carts.get(hint).is_some_and(|c| c.core.id == id) {
-        return Some(hint);
-    }
-    carts.iter().position(|c| c.core.id == id)
-}
 /// `AbstractMinecart.push(entity)` for a non-cart `entity` at `feet`:
 /// the push the cart loses (the entity gets a quarter of it back).
 pub fn cart_push_from(feet: Vec3, cart: Vec3) -> Option<(f64, f64)> {
@@ -275,11 +280,23 @@ pub fn push_along(push: Vec3, movement: Vec3) -> Vec3 {
 /// cart's place first (`getPassengerRidingPosition`), then `Avatar.DEFAULT_VEHICLE_ATTACHMENT`
 /// taken off, in that order, so the seat rounds as vanilla's does.
 pub fn player_cart_seat(cart: Vec3) -> Vec3 {
+    player_cart_seat_scaled(cart, 1.0)
+}
+/// `player_cart_seat` for a player of `minecraft:scale` `scale`: its vehicle attachment scales with it.
+pub fn player_cart_seat_scaled(cart: Vec3, scale: f64) -> Vec3 {
     let at = cart_seat(cart, PASSENGER_Y);
-    Vec3::new(at.x, at.y - 0.6, at.z)
+    Vec3::new(at.x, at.y - 0.6 * scale, at.z)
 }
 /// The placeholder container key under which an open cart's items live.
 pub const CART_KEY_Y: i32 = sunrise_sim::lan::menu::VEHICLE_KEY_Y;
+
+/// The store key of the vehicle whose wire id is the container key's `z`.
+fn vehicle_key(lp: &crate::game::CommonTurn, wire: i32) -> Option<EntityKey> {
+    lp.lv
+        .store
+        .by_id(mod_api::EntityId::new(u32::try_from(wire).ok()?)?)?
+        .entity_key()
+}
 
 /// `OldMinecartBehavior.pushAndPickupEntities`: living entities the cart
 /// offers `startRiding` instead of `Entity.push`. Players click to board;
@@ -288,7 +305,7 @@ pub fn pickup_instead_of_push(species: Species, is_passenger: bool, cart_is_vehi
     !cart_is_vehicle && !is_passenger && species != Species::IronGolem
 }
 
-/// `EntitySelector.pushableBy` asks `isPushable`: `Shulker` takes no push
+/// `EntitySelector::pushableBy` asks `isPushable`: `Shulker` takes no push
 /// (`Mob::pushable` leaves it out) but still counts, so a cart offers it
 /// `startRiding` like any other living entity.
 pub fn offered_pickup(pushable: bool, species: Species, alive: bool) -> bool {
@@ -400,10 +417,9 @@ impl Minecart {
     pub fn on_ground(&self) -> bool {
         self.ground.on_ground
     }
-    pub fn new(id: u32, kind: CartKind, position: Vec3) -> Self {
+    pub fn new(kind: CartKind, position: Vec3) -> Self {
         Self {
             size_answer: None,
-            core: sunrise_sim::entity_core::EntityCore::new(id, position, Vec3::ZERO),
             attachment_lifetime: Default::default(),
             kind,
             previous: position,
@@ -425,6 +441,8 @@ impl Minecart {
             damage: 0.0,
             no_gravity: false,
             ticks_frozen: 0,
+            fire_ticks: 0,
+            recorded_moves: Vec::new(),
             items: vec![None; kind.slots()],
             fuel: 0,
             push: Vec3::ZERO,
@@ -445,14 +463,10 @@ impl Minecart {
             synced_output: None,
             custom_display: None,
             custom_offset: None,
-            random: random_source::entity(),
         }
     }
     /// `EntityType.MINECART & co`'s `getDimensions()`: width, height and eye height.
     pub(in crate::game) const DIMENSIONS: [f32; 3] = [0.98, 0.7, 0.595];
-    pub fn bounds(&self) -> Aabb {
-        self.bounds_at(self.core.position)
-    }
     /// The box of this cart were its position `p`.
     pub fn bounds_at(&self, p: Vec3) -> Aabb {
         let w = WIDTH / 2.0;
@@ -461,6 +475,12 @@ impl Minecart {
             Vec3::new(p.x + w, p.y + HEIGHT, p.z + w),
         );
         sunrise_sim::pose::SizeAnswer::sized_box(self.size_answer, Self::DIMENSIONS, p, vanilla)
+    }
+    /// `Entity::applyEffectsFromBlocks`: resets unlit fire to 0 unless it grew during the pass.
+    pub fn settle_fire(&mut self, before: i32) {
+        if self.fire_ticks <= 0 && self.fire_ticks <= before {
+            self.fire_ticks = 0;
+        }
     }
 }
 /// `AbstractMinecartContainer.applyNaturalSlowdown`'s keep factor, in the
@@ -479,48 +499,29 @@ pub fn container_keep(signal: i32, loot_pending: bool, in_water: bool) -> f64 {
 }
 
 impl crate::game::CommonGame<'_> {
-    /// `positionRider` for the mobs in minecarts: each sits on the cart's
-    /// passenger attachment, less its own vehicle attachment.
-    pub fn seat_cart_mobs(&mut self, riding: &crate::game::passengers_common::Riders) {
-        for i in 0..self.entities.carts.len() {
-            let id = self.entities.carts[i].core.id;
-            let Some(js) = riding.get(&id) else {
-                continue;
-            };
-            let (pos, prev) = (
-                self.entities.carts[i].core.position,
-                self.entities.carts[i].previous,
-            );
-            let cart_box = self.entities.carts[i].bounds();
-            let seats: Vec<(usize, f64, f64)> = js
-                .iter()
-                .map(|&j| {
-                    let m = &self.entities.mobs[j];
-                    // Minecart's box is 0.98 wide.
-                    let attachment = riders::vehicle_attachment(m, 0.98);
-                    (j, attachment, cart_seat_offset(m.species(), attachment))
-                })
-                .collect();
-            for (j, attachment, offset) in seats {
-                let m = &mut self.entities.mobs[j];
-                m.seated(id, attachment, cart_box);
-                m.extra.passenger = true;
-                sunrise_sim::mobs::living::teleports::set_pos(m, cart_seat(pos, offset));
-                m.previous = cart_seat(prev, offset);
-                m.core.velocity = Vec3::ZERO;
-                m.fall_distance = 0.0;
-                m.ground.on_ground = false;
-                m.ai.nav.stop();
-            }
-        }
-    }
-    /// Refuse a removed target before carrying its owning slot into a tick clone.
-    pub fn store_cart_back(&mut self, index: usize, cart: Minecart) -> bool {
-        !self
+    /// Refuse a removed target before carrying a tick clone back into its owning slot.
+    pub fn store_cart_back(
+        &mut self,
+        lp: &mut crate::game::CommonTurn,
+        key: EntityKey,
+        mut cart: Minecart,
+    ) -> bool {
+        let Some(id) = lp.lv.store.base(key).map(|base| base.id.get()) else {
+            return false;
+        };
+        if lp
+            .lv
             .persist
-            .removals
-            .contains(&crate::game::commands_common::Target::Cart(cart.core.id))
-            && self.entities.carts.store_back(index, cart)
+            .contains_removal(&crate::game::commands_common::Target::Cart(id))
+        {
+            return false;
+        }
+        let Some(resident) = lp.lv.bodies.carts.get_mut(key) else {
+            return false;
+        };
+        cart.attachment_lifetime = std::mem::take(&mut resident.attachment_lifetime);
+        *resident = cart;
+        true
     }
 
     /// A chest or hopper minecart or a chest boat is about to be removed
@@ -528,59 +529,47 @@ impl crate::game::CommonGame<'_> {
     /// menu edited goes back to the vehicle, so it is what drops or travels
     /// with it, and the menu's stand-in leaves the level. A menu that is
     /// still open over it then has nothing left to take.
-    pub fn release_vehicle_container(&mut self, id: u32) {
+    pub fn release_vehicle_container(&mut self, lp: &mut crate::game::CommonTurn, id: u32) {
         let key = (i32::MAX - 15, CART_KEY_Y, id as i32);
-        self.store_cart_items(key);
-        self.world.block_entities.remove(&key);
-        if self.container == Some(key) {
-            self.container = None;
+        self.store_cart_items(lp, key);
+        lp.lv.world.block_entities.remove(&key);
+        if lp.pl.container == Some(key) {
+            lp.pl.container = None;
         }
     }
     /// The menu of a chest or hopper minecart or a chest boat works on the
     /// vehicle's own items (`ContainerEntity`): the placeholder under `key`
     /// that the menu edits is copied back to the vehicle.
-    pub fn store_cart_items(&mut self, key: (i32, i32, i32)) {
+    pub fn store_cart_items(&mut self, lp: &mut crate::game::CommonTurn, key: (i32, i32, i32)) {
         if key.1 != CART_KEY_Y {
             return;
         }
-        let Some(BlockEntity::Chest(items)) = self.world.block_entities.get(&key) else {
+        let Some(BlockEntity::Chest(items)) = lp.lv.world.block_entities.get(&key) else {
             return;
         };
         let items = items.clone();
-        if let Some(i) = self
-            .entities
-            .carts
-            .iter()
-            .position(|c| c.core.id as i32 == key.2)
-        {
-            self.entities.carts.update(i, |c| c.items = items);
-        } else if let Some(i) = self
-            .entities
-            .boats
-            .iter()
-            .position(|b| b.core.id as i32 == key.2)
-        {
-            self.entities.boats.update(i, |b| {
-                b.items = items;
-            });
+        let Some(vehicle) = vehicle_key(lp, key.2) else {
+            return;
+        };
+        if let Some(cart) = lp.lv.bodies.carts.get_mut(vehicle) {
+            cart.items = items;
+        } else if let Some(boat) = lp.lv.bodies.boats.get_mut(vehicle) {
+            boat.items = items;
         }
     }
     /// The open cart's kind when a cart container is shown.
-    pub fn open_cart_kind(&self) -> Option<CartKind> {
-        let key = self.container.filter(|k| k.1 == CART_KEY_Y)?;
+    pub fn open_cart_kind(&self, lp: &crate::game::CommonTurn) -> Option<CartKind> {
+        let key = lp.pl.container.filter(|k| k.1 == CART_KEY_Y)?;
+        let vehicle = vehicle_key(lp, key.2)?;
         // A chest boat's chest shows like a chest minecart's.
-        self.entities
-            .carts
-            .iter()
-            .find(|c| c.core.id as i32 == key.2)
-            .map(|c| c.kind)
-            .or_else(|| {
-                self.entities
-                    .boats
-                    .iter()
-                    .any(|b| b.chest && b.core.id as i32 == key.2)
-                    .then_some(CartKind::Chest)
-            })
+        lp.lv.bodies.carts.get(vehicle).map(|c| c.kind).or_else(|| {
+            lp.lv
+                .bodies
+                .boats
+                .get(vehicle)
+                .filter(|b| b.chest)
+                .map(|_| CartKind::Chest)
+        })
     }
     /// The seed vanilla picks a block state model's weighted alternatives with outside the
     /// world (`BlockModelResolver.MODEL_SEED`).
@@ -590,6 +579,7 @@ impl crate::game::CommonGame<'_> {
 impl Minecart {
     pub fn to_nbt(
         &self,
+        (position, velocity): (Vec3, Vec3),
         uuid: [i32; 4],
         raw: Option<&sunrise_core::nbt::Tag>,
         items: &sunrise_items::items::Items,
@@ -597,8 +587,8 @@ impl Minecart {
         use sunrise_core::nbt::{JavaString, Tag};
         let mut tag = sunrise_sim::entity_nbt::vehicle_to_nbt(
             self.kind.id(),
-            self.core.position,
-            self.core.velocity,
+            position,
+            velocity,
             [self.yaw, self.pitch],
             (self.ground.on_ground, self.fall_distance),
             uuid,
@@ -629,10 +619,9 @@ impl Minecart {
                 map.insert(JavaString::from(k), v);
             };
             put("FlippedRotation", Tag::Byte(i8::from(self.flipped)));
-            // AbstractMinecart saves firstTick as HasTicked. A cart never burns:
-            // Entity.move sets -getFireImmuneTicks(), 0 for all but players.
+            // `AbstractMinecart` saves `firstTick` as `HasTicked`; `Fire` is narrowing short.
             put("HasTicked", Tag::Byte(i8::from(self.first_tick)));
-            put("Fire", Tag::Short(0));
+            put("Fire", Tag::Short(self.fire_ticks as i16));
             // addAdditionalSaveData: the offset only off its default, the state only when set.
             if let Some(offset) = self.custom_offset
                 && f64::from(offset) != default_display_offset(self.kind)
@@ -696,7 +685,7 @@ impl Minecart {
             map.remove(&JavaString::from("LootTable"));
             map.remove(&JavaString::from("LootTableSeed"));
             if let Some(pending) = &self.loot {
-                let items = map.get(&"Items".into()).cloned();
+                let items = map.get_str("Items").cloned();
                 pending.write_tags(map);
                 if self.items.iter().any(Option::is_some) {
                     map.extend(items.map(|items| ("Items".into(), items)));
@@ -705,23 +694,20 @@ impl Minecart {
         }
         tag
     }
-    pub fn from_nbt(tag: &sunrise_core::nbt::Tag, id: u32, kind: CartKind) -> Option<Self> {
+    /// A cart read from `tag`, with the saved position and velocity for its base.
+    pub fn from_nbt(tag: &sunrise_core::nbt::Tag, kind: CartKind) -> Option<(Self, Vec3, Vec3)> {
         let (position, _, _) = sunrise_sim::entity_nbt::boat_from_nbt(tag)?;
-        let mut c = Self::new(id, kind, position);
-        c.load(tag)?;
-        Some(c)
+        let mut c = Self::new(kind, position);
+        let (position, velocity) = c.load(tag)?;
+        Some((c, position, velocity))
     }
-    /// `Entity.load` on this cart: the saved fields are read over the live
-    /// ones, the rest (riders, lerp, hurt state) stays; its kind never changes.
-    /// `None`, with nothing changed, when the compound has no position.
-    pub fn load(&mut self, tag: &sunrise_core::nbt::Tag) -> Option<()> {
+    /// `Entity.load` on this cart; returns the saved position and velocity for its base, `None` without a position.
+    pub fn load(&mut self, tag: &sunrise_core::nbt::Tag) -> Option<(Vec3, Vec3)> {
         use sunrise_core::nbt::Tag;
         let (position, velocity, yaw) = sunrise_sim::entity_nbt::boat_from_nbt(tag)?;
         let kind = self.kind;
         let c = self;
-        c.core.position = position;
         c.previous = position;
-        c.core.velocity = velocity;
         c.yaw = yaw;
         c.previous_yaw = yaw;
         c.no_gravity = sunrise_sim::entity_nbt::flag(tag, "NoGravity");
@@ -745,6 +731,7 @@ impl Minecart {
         // Entity.load: OnGround and fall_distance, as saved.
         (c.ground.on_ground, c.fall_distance) = sunrise_sim::entity_nbt::ground_from_nbt(tag);
         c.ticks_frozen = crate::game::boats_common::saved_ticks_frozen(tag);
+        c.fire_ticks = sunrise_sim::entity_nbt::fire_ticks_from_nbt(tag);
         c.flipped = flag("FlippedRotation", false);
         c.first_tick = flag("HasTicked", false);
         if kind.slots() > 0 {
@@ -780,19 +767,13 @@ impl Minecart {
         c.custom_offset = int("DisplayOffset");
         if kind == CartKind::CommandBlock {
             c.command = sunrise_level::command_block::CommandBlock::load(tag);
-            // MinecartCommandBlock.readAdditionalSaveData sets the synched command.
-            // A changed value invokes onSyncedDataUpdated -> setCommand, resetting successes.
-            if c.synced_command != c.command.command {
-                c.synced_command.clone_from(&c.command.command);
-                c.command.set_command(&c.synced_command);
-            }
             c.sync_command_output();
         }
         // MinecartSpawner.readAdditionalSaveData: BaseSpawner.load.
         if kind == CartKind::Spawner {
             c.spawner = Some(Box::new(sunrise_sim::mobs::spawner::SpawnerExt::load(tag)));
         }
-        Some(())
+        Some((position, velocity))
     }
 }
 
@@ -807,7 +788,7 @@ pub fn cart_is_destroyed(creative: bool, damage: f32, ignites_tnt: bool) -> bool
     creative || damage > 40.0 || ignites_tnt
 }
 
-/// `MinecartTNT.tick`'s collision detonation: a cart still moving at a tenth
+/// `MinecartTNT::tick`'s collision detonation: a cart still moving at a tenth
 /// of a block a tick or more when a block stops it blows up.
 pub fn tnt_ignites_by_collision(horizontal_collision: bool, speed_sqr: f64) -> bool {
     horizontal_collision && speed_sqr >= 0.009_999_999_776_482_582
@@ -835,7 +816,6 @@ pub fn furnace_speed(c: &Minecart, base: f64) -> f64 {
         base
     }
 }
-sunrise_sim::impl_joined_core!(Minecart);
 sunrise_mod_runtime::impl_attachment_lifetime!(Minecart);
 
 #[cfg(test)]
@@ -848,10 +828,15 @@ pub(in crate::game) mod tnt_cart_power_tests {
         let raw = parse_snbt("{Pos:[1d,200d,1d],explosion_power:200f,explosion_speed_factor:-2d}")
             .unwrap()
             .0;
-        let mut cart = Minecart::from_nbt(&raw, 1, CartKind::Tnt).unwrap();
+        let (mut cart, position, velocity) = Minecart::from_nbt(&raw, CartKind::Tnt).unwrap();
         assert_eq!(cart.explosion_power, 128.0);
         assert_eq!(cart.explosion_speed_factor, 0.0);
-        let saved = cart.to_nbt([0; 4], Some(&raw), &Default::default());
+        let saved = cart.to_nbt(
+            (position, velocity),
+            [0; 4],
+            Some(&raw),
+            &Default::default(),
+        );
         assert_eq!(
             saved.get("explosion_power"),
             Some(&Tag::Float(128.0f32.to_bits()))
@@ -862,15 +847,95 @@ pub(in crate::game) mod tnt_cart_power_tests {
         );
         cart.explosion_power = DEFAULT_EXPLOSION_POWER;
         cart.explosion_speed_factor = DEFAULT_EXPLOSION_SPEED_FACTOR;
-        let saved = cart.to_nbt([0; 4], Some(&raw), &Default::default());
+        let saved = cart.to_nbt(
+            (position, velocity),
+            [0; 4],
+            Some(&raw),
+            &Default::default(),
+        );
         assert!(saved.get("explosion_power").is_none());
         assert!(saved.get("explosion_speed_factor").is_none());
-        let restored = Minecart::from_nbt(&saved, 2, CartKind::Tnt).unwrap();
+        let (restored, _, _) = Minecart::from_nbt(&saved, CartKind::Tnt).unwrap();
         assert_eq!(restored.explosion_power, DEFAULT_EXPLOSION_POWER);
         assert_eq!(
             restored.explosion_speed_factor,
             DEFAULT_EXPLOSION_SPEED_FACTOR
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cart_key_exhaustive() {
+        let kinds = [
+            CartKind::Rideable,
+            CartKind::Chest,
+            CartKind::Hopper,
+            CartKind::Furnace,
+            CartKind::Tnt,
+            CartKind::CommandBlock,
+            CartKind::Spawner,
+        ];
+        let keys: std::collections::HashSet<_> = kinds.into_iter().map(cart_key).collect();
+        assert_eq!(keys.len(), kinds.len());
+        for kind in kinds {
+            let expected = mod_api::__private::entity_types::vanilla_key(kind.id());
+            assert_eq!(Some(cart_key(kind)), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::game) mod cart_fire_tests {
+    use super::*;
+
+    #[test]
+    fn a_cart_saves_the_fire_it_loaded() {
+        use sunrise_core::nbt::{Tag, parse_snbt};
+        let at = Vec3::new(7.5, 0.0, 7.5);
+        let cart =
+            |snbt: &str| Minecart::from_nbt(&parse_snbt(snbt).unwrap().0, CartKind::Tnt).unwrap();
+        // The #7488 summon: `Fire:32767s` reads back as it was given.
+        assert_eq!(cart("{Pos:[7.5d,0d,7.5d],Fire:32767s}").0.fire_ticks, 32767);
+        // `getShortOr`'s default, a negative cooldown, and its short narrowing.
+        assert_eq!(cart("{Pos:[7.5d,0d,7.5d]}").0.fire_ticks, 0);
+        assert_eq!(cart("{Pos:[7.5d,0d,7.5d],Fire:-20s}").0.fire_ticks, -20);
+        assert_eq!(cart("{Pos:[7.5d,0d,7.5d],Fire:40000}").0.fire_ticks, -25536);
+        // `(short) remainingFireTicks` on the way out, and a reload keeps it.
+        for (ticks, saved) in [(32767, 32767), (0, 0), (-20, -20), (40_000, -25_536)] {
+            let mut minecart = cart("{Pos:[7.5d,0d,7.5d]}").0;
+            minecart.fire_ticks = ticks;
+            let tag = minecart.to_nbt((at, Vec3::ZERO), [0; 4], None, &Default::default());
+            assert_eq!(tag.get("Fire"), Some(&Tag::Short(saved)), "saved {ticks}");
+            assert_eq!(
+                Minecart::from_nbt(&tag, CartKind::Tnt)
+                    .unwrap()
+                    .0
+                    .fire_ticks,
+                i32::from(saved)
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_effects_pass_settles_a_non_positive_fire() {
+        for (before, current, after) in [
+            (-1, -1, 0),
+            (-20, -20, 0),
+            (-5, -4, -4),
+            (0, 0, 0),
+            (1, 1, 1),
+            (32767, 32767, 32767),
+            (32767, 0, 0),
+        ] {
+            let mut cart = Minecart::new(CartKind::Tnt, Vec3::new(7.5, 0.0, 7.5));
+            cart.fire_ticks = current;
+            cart.settle_fire(before);
+            assert_eq!(cart.fire_ticks, after, "fire {before} -> {current}");
+        }
     }
 }
 
@@ -894,14 +959,19 @@ use crate::game::cart_rails::CartRailsGameExt1 as _;
 
 pub trait MinecartRailGameExt<'g>: crate::game::SideGame<'g> {
     /// `getCurrentBlockPosOrRailBelow`.
-    fn rail_block(&self, p: Vec3, improved: bool) -> [i32; 3] {
+    fn rail_block(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        p: Vec3,
+        improved: bool,
+    ) -> [i32; 3] {
         let (x, y, z) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
         let below = if improved {
             (p.y - 0.1 - f64::from(1.0e-5_f32)).floor() as i32
         } else {
             y - 1
         };
-        if self.tagged_rail(self.world.block(x, below, z)) {
+        if self.tagged_rail(lp.common.lv.world.block(x, below, z)) {
             [x, below, z]
         } else {
             [x, y, z]
@@ -910,9 +980,16 @@ pub trait MinecartRailGameExt<'g>: crate::game::SideGame<'g> {
 
     /// `OldMinecartBehavior.getPos`: the point on the rail under (x, y, z), on the track the
     /// rail lays for `cart`.
-    fn rail_pos(&self, cart: Option<u32>, x: f64, y: f64, z: f64) -> Option<[f64; 3]> {
-        let [xt, yt, zt] = self.rail_block(Vec3::new(x, y, z), self.minecart_improvements());
-        let rail = self.rail(cart, xt, yt, zt)?;
+    fn rail_pos(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        cart: Option<u32>,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Option<[f64; 3]> {
+        let [xt, yt, zt] = self.rail_block(lp, Vec3::new(x, y, z), self.minecart_improvements());
+        let rail = self.rail(lp, cart, xt, yt, zt)?;
         let (e0, e1) = rail.shape.exits();
         let (fx, fy, fz) = (f64::from(xt), f64::from(yt), f64::from(zt));
         let x0 = fx + 0.5 + f64::from(e0[0]) * 0.5;
@@ -949,22 +1026,34 @@ pub trait MinecartRailGameExt<'g>: crate::game::SideGame<'g> {
 impl<'g, G: crate::game::SideGame<'g>> MinecartRailGameExt<'g> for G {}
 
 pub trait CartDismountGameExt<'g>: crate::game::SideGame<'g> {
-    /// Where the cart at `i` lets a player off.
-    fn cart_player_dismount_target(&self, i: usize) -> Vec3 {
-        let c = &self.entities.carts[i];
+    /// Where the cart `key` lets a player off.
+    fn cart_player_dismount_target(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        key: EntityKey,
+    ) -> Vec3 {
+        let position = lp
+            .common
+            .lv
+            .store
+            .base(key)
+            .map_or(Vec3::ZERO, |b| b.position());
+        let Some(c) = lp.common.lv.bodies.carts.get(key) else {
+            return position;
+        };
         let (bx, by, bz) = (
-            c.core.position.x.floor() as i32,
-            c.core.position.y.floor() as i32,
-            c.core.position.z.floor() as i32,
+            position.x.floor() as i32,
+            position.y.floor() as i32,
+            position.z.floor() as i32,
         );
         let mut target = None;
         let face = cart_motion_face(c.yaw, c.flipped, self.minecart_improvements());
         'search: for dy in [0, 1, -1] {
             for (dx, dz) in dismount_offsets(face) {
                 let (x, y, z) = (bx + dx, by + dy, bz + dz);
-                let below = self.res.facts().get(self.world.block(x, y - 1, z));
-                let here = self.res.facts().get(self.world.block(x, y, z));
-                let head = self.res.facts().get(self.world.block(x, y + 1, z));
+                let below = self.res.facts().get(lp.common.lv.world.block(x, y - 1, z));
+                let here = self.res.facts().get(lp.common.lv.world.block(x, y, z));
+                let head = self.res.facts().get(lp.common.lv.world.block(x, y + 1, z));
                 if (below.full_collision || below.legacy_solid)
                     && !here.full_collision
                     && !head.full_collision
@@ -979,8 +1068,8 @@ pub trait CartDismountGameExt<'g>: crate::game::SideGame<'g> {
                 }
             }
         }
-        let top = c.bounds().max_position().y;
-        target.unwrap_or(Vec3::new(c.core.position.x, top, c.core.position.z))
+        let top = c.bounds_at(position).max_position().y;
+        target.unwrap_or(Vec3::new(position.x, top, position.z))
     }
 }
 impl<'g, G: crate::game::SideGame<'g>> CartDismountGameExt<'g> for G {}

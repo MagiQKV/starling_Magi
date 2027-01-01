@@ -15,3 +15,15 @@ pub fn recipe_serializer(name: &str) -> Option<(String, InstalledRecipeSerialize
 pub fn recipe_serializers() -> Vec<(String, String)> {
     crate::parts::installed_recipe_serializers()
 }
+
+/// Whether an enabled mod registered `name` as a recipe type.
+pub fn has_recipe_type(name: &str) -> bool {
+    crate::parts::has_installed_recipe_type(name)
+}
+
+/// Visit each enabled mod-registered recipe type ID.
+pub fn visit_recipe_types(
+    visit: &mut dyn FnMut(&str) -> std::ops::ControlFlow<()>,
+) -> std::ops::ControlFlow<()> {
+    crate::parts::visit_installed_recipe_types(visit)
+}

@@ -55,10 +55,10 @@ mod tests {
         }
         fn block_entity_load_additional(&self, event: &mut BlockEntityLoadAdditionalEvent<'_>) {
             if self.report_payload {
-                let count = event.tag.get(&"count".into()).unwrap();
+                let count = event.tag.get_str("count").unwrap();
                 let seen = event
                     .subject
-                    .with_view(|view| view.nbt().get(&"count".into()).cloned())
+                    .with_view(|view| view.nbt().get_str("count").cloned())
                     .expect("live resident block entity");
                 assert_eq!(seen.as_ref(), Some(count));
                 let Tag::Int(count) = count else {
@@ -74,7 +74,7 @@ mod tests {
             let (label, count, pos, level) = match &mut event.subject {
                 BlockEntitySideScope::Server(scope) => scope
                     .with_view(|view| {
-                        let Some(Tag::Int(count)) = view.nbt().get(&"count".into()) else {
+                        let Some(Tag::Int(count)) = view.nbt().get_str("count") else {
                             panic!("missing saved count")
                         };
                         ("load", *count, view.position(), view.level())
@@ -82,7 +82,7 @@ mod tests {
                     .expect("live resident server block entity"),
                 BlockEntitySideScope::Client(scope) => scope
                     .with_view(|view| {
-                        let Some(Tag::Int(count)) = view.nbt().get(&"count".into()) else {
+                        let Some(Tag::Int(count)) = view.nbt().get_str("count") else {
                             panic!("missing saved count")
                         };
                         ("client_load", *count, view.position(), view.level())
@@ -117,7 +117,7 @@ mod tests {
     #[mod_api::sunrise_part]
     impl BlockEntityPart for PayloadPeer {
         fn block_entity_load_additional(&self, event: &mut BlockEntityLoadAdditionalEvent<'_>) {
-            let Some(Tag::Int(count)) = event.tag.get(&"count".into()) else {
+            let Some(Tag::Int(count)) = event.tag.get_str("count") else {
                 panic!("the second Part did not read the applied payload");
             };
             let (entity, pos, level) = event
@@ -231,21 +231,25 @@ mod tests {
         let root =
             sunrise_gameplay_common::game::mods::content_root(&base, &Default::default()).unwrap();
         with_game_role(root.prepared().to_path_buf(), role, |game| {
-            if game.is_logical_server() {
-                game.options.dedicated = Some(vec![]);
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-                let level = game.level("minecraft:overworld").unwrap();
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                game.level_set_block(level, [1, 63, 1], stone, BlockUpdateFlags::NONE)
-                    .unwrap();
-            }
+            game.with_turn(|game, lp| {
+                if game.is_logical_server() {
+                    game.options.dedicated = Some(vec![]);
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                    let level = game.level(lp, "minecraft:overworld").unwrap();
+                    let stone = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:stone")
+                        .unwrap();
+                    game.level_set_block(lp, level, [1, 63, 1], stone, BlockUpdateFlags::NONE)
+                        .unwrap();
+                }
+            });
             f(game, log, replace, payloads);
         });
     }
@@ -284,15 +288,18 @@ mod tests {
         });
     }
     #[cfg(feature = "client")]
-    fn place(game: &mut sunrise_gameplay::game::ServerGame<'_>) {
-        let level = game.level("minecraft:overworld").unwrap();
+    fn place(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    ) {
+        let level = game.level(lp, "minecraft:overworld").unwrap();
         let state = game.pack.assets.registry.default_state("test:a").unwrap();
         assert_eq!(
-            game.level_set_block(level, [1, 64, 1], state, BlockUpdateFlags::NONE),
+            game.level_set_block(lp, level, [1, 64, 1], state, BlockUpdateFlags::NONE),
             Ok(true)
         );
         assert!(matches!(
-            game.world.block_entities.get(&(1, 64, 1)),
+            lp.common.lv.world.block_entities.get(&(1, 64, 1)),
             Some(BlockEntity::Mod(_))
         ));
     }
@@ -305,20 +312,22 @@ mod tests {
             return;
         }
         with_fixture(true, |game, log, replace| {
-            place(game);
-            game.fire_pending_block_entity_loads();
-            assert_eq!(*log.lock().unwrap(), [("load", 7)]);
-            assert_eq!(game.world.block_entities.pending_on_load_len(), 1);
-            game.tick_mod_block_entity((1, 64, 1));
-            assert_eq!(*log.lock().unwrap(), [("load", 7), ("load", 7)]);
-            assert_eq!(game.world.block_entities.pending_on_load_len(), 1);
-            replace.store(false, Ordering::SeqCst);
-            game.tick_mod_block_entity((1, 64, 1));
-            assert_eq!(
-                *log.lock().unwrap(),
-                [("load", 7), ("load", 7), ("load", 7), ("tick", -1)]
-            );
-            assert_eq!(game.world.block_entities.pending_on_load_len(), 0);
+            game.with_turn(|game, lp| {
+                place(game, lp);
+                game.fire_pending_block_entity_loads(lp);
+                assert_eq!(*log.lock().unwrap(), [("load", 7)]);
+                assert_eq!(lp.common.lv.world.block_entities.pending_on_load_len(), 1);
+                game.tick_mod_block_entity(lp, (1, 64, 1));
+                assert_eq!(*log.lock().unwrap(), [("load", 7), ("load", 7)]);
+                assert_eq!(lp.common.lv.world.block_entities.pending_on_load_len(), 1);
+                replace.store(false, Ordering::SeqCst);
+                game.tick_mod_block_entity(lp, (1, 64, 1));
+                assert_eq!(
+                    *log.lock().unwrap(),
+                    [("load", 7), ("load", 7), ("load", 7), ("tick", -1)]
+                );
+                assert_eq!(lp.common.lv.world.block_entities.pending_on_load_len(), 0);
+            });
         });
     }
     #[cfg(feature = "client")]
@@ -330,46 +339,66 @@ mod tests {
             return;
         }
         with_fixture(false, |game, log, _| {
-            place(game);
-            let level = game.level("minecraft:overworld").unwrap();
-            let old = game.block_entity(level, [1, 64, 1]).unwrap();
-            let generation = game.world.block_entities.generation(&(1, 64, 1)).unwrap();
-            game.fire_pending_block_entity_loads();
-            let b = game.pack.assets.registry.default_state("test:b").unwrap();
-            assert_eq!(
-                game.level_set_block(level, [1, 64, 1], b, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            let new = game.block_entity(level, [1, 64, 1]).unwrap();
-            assert_ne!(old, new);
-            assert_ne!(
-                game.world.block_entities.generation(&(1, 64, 1)),
-                Some(generation)
-            );
-            assert_eq!(old.data(game), None);
-            assert_eq!(
-                new.data(game).unwrap().get(&"count".into()),
-                Some(&Tag::Int(7))
-            );
-            assert_eq!(game.world.block_entities.pending_on_load_len(), 1);
-            game.tick_mod_block_entity((1, 64, 1));
-            game.tick_mod_block_entity((1, 64, 1));
-            assert_eq!(
-                *log.lock().unwrap(),
-                [("load", 7), ("load", 7), ("tick", -1), ("tick", -1)]
-            );
+            game.with_turn(|game, lp| {
+                place(game, lp);
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let old = game.block_entity(lp, level, [1, 64, 1]).unwrap();
+                let generation = lp
+                    .common
+                    .lv
+                    .world
+                    .block_entities
+                    .generation(&(1, 64, 1))
+                    .unwrap();
+                game.fire_pending_block_entity_loads(lp);
+                let b = game.pack.assets.registry.default_state("test:b").unwrap();
+                assert_eq!(
+                    game.level_set_block(lp, level, [1, 64, 1], b, BlockUpdateFlags::NONE),
+                    Ok(true)
+                );
+                let new = game.block_entity(lp, level, [1, 64, 1]).unwrap();
+                assert_ne!(old, new);
+                assert_ne!(
+                    lp.common.lv.world.block_entities.generation(&(1, 64, 1)),
+                    Some(generation)
+                );
+                assert_eq!(
+                    old.data(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    None
+                );
+                assert_eq!(
+                    new.data(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    })
+                    .unwrap()
+                    .get_str("count"),
+                    Some(&Tag::Int(7))
+                );
+                assert_eq!(lp.common.lv.world.block_entities.pending_on_load_len(), 1);
+                game.tick_mod_block_entity(lp, (1, 64, 1));
+                game.tick_mod_block_entity(lp, (1, 64, 1));
+                assert_eq!(
+                    *log.lock().unwrap(),
+                    [("load", 7), ("load", 7), ("tick", -1), ("tick", -1)]
+                );
+            });
         });
     }
     #[cfg(feature = "client")]
     fn assert_first_two_ticks(
         game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
         log: &Log,
         count: i32,
     ) {
         assert!(log.lock().unwrap().is_empty());
-        assert_eq!(game.world.block_entities.pending_on_load_len(), 1);
-        game.tick_mod_block_entity((1, 64, 1));
-        game.tick_mod_block_entity((1, 64, 1));
+        assert_eq!(lp.common.lv.world.block_entities.pending_on_load_len(), 1);
+        game.tick_mod_block_entity(lp, (1, 64, 1));
+        game.tick_mod_block_entity(lp, (1, 64, 1));
         assert_eq!(
             *log.lock().unwrap(),
             [("load", count), ("tick", -1), ("tick", -1)]
@@ -388,60 +417,65 @@ mod tests {
             sunrise_gameplay_common::game::execution_role::ExecutionRole::IntegratedServer,
             true,
             |game, log, _, payloads| {
-                game.build_registries();
-                game.set_allow_commands(true);
-                place(game);
-                game.fire_pending_block_entity_loads();
-                assert!(game.run_command("data merge block 1 64 1 {count:19}"));
-                let level = game.level("minecraft:overworld").unwrap();
-                let entity = game.block_entity(level, [1, 64, 1]).unwrap();
-                assert_eq!(
-                    entity.merge_data(game, Compound::from([("count".into(), Tag::Int(29))])),
-                    Ok(true)
-                );
-                assert_eq!(*log.lock().unwrap(), [("load", 7), ("payload", 19)]);
-                assert_eq!(*payloads.lock().unwrap(), [(entity, 19, [1, 64, 1], level)]);
+                game.with_turn(|game, lp| {
+                    game.build_registries();
+                    game.set_allow_commands(true);
+                    place(game, lp);
+                    game.fire_pending_block_entity_loads(lp);
+                    assert!(game.run_command(lp, "data merge block 1 64 1 {count:19}"));
+                    let level = game.level(lp, "minecraft:overworld").unwrap();
+                    let entity = game.block_entity(lp, level, [1, 64, 1]).unwrap();
+                    assert_eq!(
+                        entity.merge_data(
+                            &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            Compound::from([("count".into(), Tag::Int(29))])
+                        ),
+                        Ok(true)
+                    );
+                    assert_eq!(*log.lock().unwrap(), [("load", 7), ("payload", 19)]);
+                    assert_eq!(*payloads.lock().unwrap(), [(entity, 19, [1, 64, 1], level)]);
 
-                let stone = game
-                    .pack
-                    .assets
-                    .registry
-                    .default_state("minecraft:stone")
-                    .unwrap();
-                game.world.set(2, 63, 1, stone).unwrap();
-                assert!(game.run_command("clone 1 64 1 1 64 1 2 64 1"));
-                let clone = game.block_entity(level, [2, 64, 1]).unwrap();
-                assert_ne!(clone, entity);
-                assert_eq!(
-                    *payloads.lock().unwrap(),
-                    [
-                        (entity, 19, [1, 64, 1], level),
-                        (clone, 29, [2, 64, 1], level)
-                    ]
-                );
-                game.fire_pending_block_entity_loads();
-                assert_eq!(
-                    *log.lock().unwrap(),
-                    [("load", 7), ("payload", 19), ("payload", 29), ("load", 29),]
-                );
+                    let stone = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:stone")
+                        .unwrap();
+                    lp.common.lv.world.set(2, 63, 1, stone).unwrap();
+                    assert!(game.run_command(lp, "clone 1 64 1 1 64 1 2 64 1"));
+                    let clone = game.block_entity(lp, level, [2, 64, 1]).unwrap();
+                    assert_ne!(clone, entity);
+                    assert_eq!(
+                        *payloads.lock().unwrap(),
+                        [
+                            (entity, 19, [1, 64, 1], level),
+                            (clone, 29, [2, 64, 1], level)
+                        ]
+                    );
+                    game.fire_pending_block_entity_loads(lp);
+                    assert_eq!(
+                        *log.lock().unwrap(),
+                        [("load", 7), ("payload", 19), ("payload", 29), ("load", 29),]
+                    );
 
-                let key = (1, 64, 1);
-                let saved = game.world.block_entities.remove(&key).unwrap();
-                let mut chunk = Chunk::empty(0, 0);
-                chunk.block_entities.push((key, saved));
-                game.world.install_chunk_block_entities(&mut chunk);
-                game.fire_pending_block_entity_loads();
-                assert_eq!(
-                    *log.lock().unwrap(),
-                    [
-                        ("load", 7),
-                        ("payload", 19),
-                        ("payload", 29),
-                        ("load", 29),
-                        ("payload", 29),
-                        ("load", 29),
-                    ]
-                );
+                    let key = (1, 64, 1);
+                    let saved = lp.common.lv.world.block_entities.remove(&key).unwrap();
+                    let mut chunk = Chunk::empty(0, 0);
+                    chunk.block_entities.push((key, saved));
+                    lp.common.lv.world.install_chunk_block_entities(&mut chunk);
+                    game.fire_pending_block_entity_loads(lp);
+                    assert_eq!(
+                        *log.lock().unwrap(),
+                        [
+                            ("load", 7),
+                            ("payload", 19),
+                            ("payload", 29),
+                            ("load", 29),
+                            ("payload", 29),
+                            ("load", 29),
+                        ]
+                    );
+                });
             },
         );
     }
@@ -454,10 +488,12 @@ mod tests {
             return;
         }
         with_fixture(false, |game, log, _| {
-            game.build_registries();
-            game.set_allow_commands(true);
-            assert!(game.run_command("setblock 1 64 1 test:a"));
-            assert_first_two_ticks(game, &log, 7);
+            game.with_turn(|game, lp| {
+                game.build_registries();
+                game.set_allow_commands(true);
+                assert!(game.run_command(lp, "setblock 1 64 1 test:a"));
+                assert_first_two_ticks(game, lp, &log, 7);
+            });
         });
     }
     #[cfg(feature = "client")]
@@ -469,19 +505,22 @@ mod tests {
             return;
         }
         with_fixture(false, |game, log, _| {
-            let left = game
-                .dispense_item(
-                    (0, 64, 1),
-                    sunrise_core::geometry::Direction::East,
-                    sunrise_items::items::ItemStack::new("test:box_shulker_box", 1),
-                )
-                .unwrap();
-            assert_eq!(left.continue_value(), Some(None));
-            assert!(matches!(
-                game.world.block_entities.get(&(1, 64, 1)),
-                Some(BlockEntity::Mod(_))
-            ));
-            assert_first_two_ticks(game, &log, 7);
+            game.with_turn(|game, lp| {
+                let left = game
+                    .dispense_item(
+                        lp,
+                        (0, 64, 1),
+                        sunrise_core::geometry::Direction::East,
+                        sunrise_items::items::ItemStack::new("test:box_shulker_box", 1),
+                    )
+                    .unwrap();
+                assert_eq!(left.continue_value(), Some(None));
+                assert!(matches!(
+                    lp.common.lv.world.block_entities.get(&(1, 64, 1)),
+                    Some(BlockEntity::Mod(_))
+                ));
+                assert_first_two_ticks(game, lp, &log, 7);
+            });
         });
     }
     #[cfg(feature = "client")]
@@ -493,32 +532,45 @@ mod tests {
             return;
         }
         with_fixture(false, |game, log, _| {
-            let level = game.level("minecraft:overworld").unwrap();
-            let state = game.pack.assets.registry.default_state("test:a").unwrap();
-            assert!(
-                game.level_spawn_falling_block(
-                    level,
-                    state,
-                    [1.5, 66.0, 1.5],
-                    [0.0; 3],
-                    Falling::default(),
-                )
-                .unwrap()
-                .is_some()
-            );
-            let join = game.entities.falling[0].core.join;
-            let mut block = game.entities.falling.extract(join).unwrap();
-            let id = block.core.id;
-            block.saved = Some(Box::new((
-                [1, 2, 3, 4],
-                Tag::Compound(Compound::from([(
-                    "TileEntityData".into(),
-                    Tag::Compound(Compound::from([("count".into(), Tag::Int(29))])),
-                )])),
-            )));
-            game.finish_falling_block(block, [1, 64, 1]);
-            game.entities.falling.retire_extracted(id, join);
-            assert_first_two_ticks(game, &log, 29);
+            game.with_turn(|game, lp| {
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let state = game.pack.assets.registry.default_state("test:a").unwrap();
+                let entity = game
+                    .level_spawn_falling_block(
+                        lp,
+                        level,
+                        state,
+                        [1.5, 66.0, 1.5],
+                        [0.0; 3],
+                        Falling::default(),
+                    )
+                    .unwrap()
+                    .expect("the falling block spawns");
+                let key = lp
+                    .common
+                    .lv
+                    .bodies
+                    .falling
+                    .iter()
+                    .next()
+                    .map(|(key, _)| key)
+                    .unwrap();
+                let mut block = lp.common.lv.bodies.falling.get(key).unwrap().clone();
+                block.saved = Some(Box::new((
+                    [1, 2, 3, 4],
+                    Tag::Compound(Compound::from([(
+                        "TileEntityData".into(),
+                        Tag::Compound(Compound::from([("count".into(), Tag::Int(29))])),
+                    )])),
+                )));
+                assert!(
+                    game.finish_falling_block(lp, key, block, [1, 64, 1])
+                        .is_none()
+                );
+                assert!(game.entity_discard(lp, entity));
+                game.native_removals_flush(lp);
+                assert_first_two_ticks(game, lp, &log, 29);
+            });
         });
     }
     #[cfg(feature = "client")]
@@ -530,19 +582,21 @@ mod tests {
             return;
         }
         with_fixture(false, |game, log, _| {
-            place(game);
-            let level = game.level("minecraft:overworld").unwrap();
-            let b = game.pack.assets.registry.default_state("test:b").unwrap();
-            assert_eq!(
-                game.level_set_block(level, [1, 64, 1], b, BlockUpdateFlags::NONE),
-                Ok(true)
-            );
-            assert_eq!(game.world.block_entities.pending_on_load_len(), 2);
-            game.fire_pending_block_entity_loads();
-            assert_eq!(*log.lock().unwrap(), [("load", 7)]);
-            assert_eq!(game.world.block_entities.pending_on_load_len(), 0);
-            game.tick_mod_block_entity((1, 64, 1));
-            assert_eq!(*log.lock().unwrap(), [("load", 7), ("tick", -1)]);
+            game.with_turn(|game, lp| {
+                place(game, lp);
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let b = game.pack.assets.registry.default_state("test:b").unwrap();
+                assert_eq!(
+                    game.level_set_block(lp, level, [1, 64, 1], b, BlockUpdateFlags::NONE),
+                    Ok(true)
+                );
+                assert_eq!(lp.common.lv.world.block_entities.pending_on_load_len(), 2);
+                game.fire_pending_block_entity_loads(lp);
+                assert_eq!(*log.lock().unwrap(), [("load", 7)]);
+                assert_eq!(lp.common.lv.world.block_entities.pending_on_load_len(), 0);
+                game.tick_mod_block_entity(lp, (1, 64, 1));
+                assert_eq!(*log.lock().unwrap(), [("load", 7), ("tick", -1)]);
+            });
         });
     }
     #[cfg(feature = "client")]
@@ -562,12 +616,13 @@ mod tests {
             false,
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
             |game, log, _| {
+                game.with_here(|game, lp| {
                 game.native_lifecycle =
                     sunrise_gameplay_common::game::native_lifecycle_common::NativeLifecycle::default();
                 let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-                game.connect_local(client, "OnLoadChunk").unwrap();
+                game.connect_local(lp, client, "OnLoadChunk").unwrap();
                 game.enter_remote_dimension(
-                    &SpawnInfo {
+                    lp, &SpawnInfo {
                         dimension_type: 0,
                         dimension: "minecraft:overworld".into(),
                         seed: 0,
@@ -625,21 +680,22 @@ mod tests {
                         block: vec![],
                     },
                 };
-                game.remote_chunk(&packet, None);
+                game.remote_chunk(lp, &packet, None);
                 assert!(log.lock().unwrap().is_empty());
-                assert_eq!(game.world.block_entities.pending_on_load_len(), 1);
-                let level = game.level("minecraft:overworld").unwrap();
-                let first = game.block_entity(level, [1, 64, 1]).unwrap();
-                game.fire_pending_block_entity_loads();
+                assert_eq!(lp.common.lv.world.block_entities.pending_on_load_len(), 1);
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let first = game.block_entity(lp, level, [1, 64, 1]).unwrap();
+                game.fire_pending_block_entity_loads(lp);
                 assert_eq!(*log.lock().unwrap(), [("client_load", 23)]);
-                game.remote_chunk(&packet, None);
-                assert_ne!(game.block_entity(level, [1, 64, 1]).unwrap(), first);
-                game.fire_pending_block_entity_loads();
-                game.fire_pending_block_entity_loads();
+                game.remote_chunk(lp, &packet, None);
+                assert_ne!(game.block_entity(lp, level, [1, 64, 1]).unwrap(), first);
+                game.fire_pending_block_entity_loads(lp);
+                game.fire_pending_block_entity_loads(lp);
                 assert_eq!(
                     *log.lock().unwrap(),
                     [("client_load", 23), ("client_load", 23)]
                 );
+            });
             },
         );
     }

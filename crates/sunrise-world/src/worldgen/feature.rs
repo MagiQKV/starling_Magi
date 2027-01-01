@@ -1,6 +1,6 @@
 //! Initial block-writing features. Full feature registries and block behavior
 //! remain separate work; world access supplies mutation and update semantics.
-use super::{DecodeError, Object, density::identifier, required};
+use super::{DecodeError, Object, density::identifier, ore_feature::OreScratch, required};
 use crate::registry::{BlockRegistry, BlockStateId};
 use sunrise_core::random::{InvalidBound, RandomSource};
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +64,12 @@ pub trait FeatureWorld {
         state: BlockStateId,
         flags: i32,
     ) -> Result<bool, Self::Error>;
+    /// Lends the world's reusable ore buffers, if it keeps any; placement hands them back through `put_ore_scratch`.
+    fn take_ore_scratch(&mut self) -> Option<OreScratch> {
+        None
+    }
+    /// Takes back the buffers `take_ore_scratch` lent, after failed placements too.
+    fn put_ore_scratch(&mut self, _scratch: OreScratch) {}
 }
 #[derive(Debug)]
 pub enum FeatureError<E> {

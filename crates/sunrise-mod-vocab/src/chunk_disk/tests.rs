@@ -15,7 +15,7 @@ fn value_codec() -> AttachmentCodec<i32> {
                 Tag::Int(*value),
             )])))
         },
-        decode: |tag, _| match tag.get(&"value".into()) {
+        decode: |tag, _| match tag.get_str("value") {
             Some(Tag::Int(value)) => Ok(*value),
             _ => Err(AttachmentError::Decode),
         },
@@ -74,7 +74,7 @@ fn read(key: &AttachmentKey<i32>, entries: &Compound) -> i32 {
 fn run(job: &ChunkDiskJob) -> Compound {
     let reader = TestReader::default();
     job.run(
-        &OwningWorldgen::new(&reader, &|_, _, _| None, &|_, _| None),
+        &OwningWorldgen::new(&reader, &|_, _, _| None, &|_, _| None, &|_, _| None),
         |_, _, nbt| Ok(nbt),
     )
     .clone()
@@ -134,7 +134,7 @@ fn with_listener(apply: impl FnOnce(Arc<AtomicUsize>, AttachmentKey<i32>)) {
 fn host_borrows_the_captured_context() {
     let captured = context(ChunkDiskPhase::Save);
     let reader = TestReader::default();
-    let resources = OwningWorldgen::new(&reader, &|_, _, _| None, &|_, _| None);
+    let resources = OwningWorldgen::new(&reader, &|_, _, _| None, &|_, _| None, &|_, _| None);
     let host: &dyn ChunkDiskHost =
         &OwningChunkDisk::new(&captured, &resources, |_, _, nbt| Ok(nbt));
     assert!(std::ptr::eq(host.job(), &captured));
@@ -330,8 +330,8 @@ fn unknown_attachment_survives_typed_edit() {
     data.set(&value, 8).unwrap();
     let result = data.finish();
     assert_eq!(
-        result.get(&"unknown".into()),
-        opaque(Tag::Int(7)).get(&"unknown".into())
+        result.get_str("unknown"),
+        opaque(Tag::Int(7)).get_str("unknown")
     );
 }
 

@@ -25,8 +25,18 @@ use sunrise_client::{
     skins::HeadSkinJournal,
 };
 use sunrise_core::geometry::{Aabb, Vec3};
+#[cfg(feature = "client")]
+use sunrise_core::random::{ClientRandom, RandomSource};
 use sunrise_gameplay_common::game::api_values::TryIntoApi;
 use sunrise_items::items::ItemStack;
+use sunrise_sim::store::key::EntityKey;
+
+#[cfg(feature = "client")]
+thread_local! {
+    // The item-model `time` source's own cosmetic stream, `RandomSource.create()` as vanilla's is.
+    static CLIENT_RANDOM: RefCell<ClientRandom> =
+        RefCell::new(sunrise_level::random_source::fresh_client_random());
+}
 
 struct GuiModelDrawOpts<'a> {
     owner: Option<&'a OwnerState>,
@@ -35,18 +45,25 @@ struct GuiModelDrawOpts<'a> {
 }
 
 struct ItemEntityDraw<'a> {
+    /// `None` for a pickup particle, whose taken entity has left the store.
+    key: Option<EntityKey>,
+    wire: u32,
     item: &'a sunrise_sim::entities::ItemEntity,
+    /// The item's rest position: its store base when live, its snapshot when taken.
+    position: Vec3,
     at: [f64; 3],
     partial: f32,
-    /// `None` for a live dropped item entity; `Some((scene_light, on_fire))` for a pickup particle
-    /// whose render state was extracted at pickup time (`ItemPickupParticle`).
-    pickup: Option<(u8, bool)>,
+    /// Captured pickup render state for the current resource generation, or `None` for live drops.
+    pickup: Option<&'a super::pickups::ItemPickupRender>,
 }
 
 /// The game's answers to what the resolver cannot read from the stack.
 #[cfg(feature = "client")]
 pub struct Env<'a, 'g> {
     game: &'a crate::game::ClientGame<'g>,
+    pub lp: &'a crate::game::ClientTurn,
+    at: crate::game::client_side::ClientAtRef<'a, 'g>,
+    skip_tints: bool,
 }
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
@@ -63,7 +80,7 @@ impl item_render::ItemDrawEnv for Env<'_, '_> {
         stack: &StackView,
         context: &sunrise_assets::item_model::Context<'_>,
     ) -> Option<item_render::SpecialModelInput<'_>> {
-        super::native_special_renderers::draw_input(self.game, stack, context)
+        super::native_special_renderers::draw_input(&self.at, self.game, stack, context)
     }
 
     fn render_type(
@@ -114,6 +131,7 @@ impl ItemEnv for Env<'_, '_> {
         };
         let mut value = false;
         self.game.native_item_model_property(
+            self.lp,
             property,
             &snapshot,
             stack.bundle_selected,
@@ -145,7 +163,15 @@ impl ItemEnv for Env<'_, '_> {
             .call(
                 "item model range property",
                 "item_model_range_property",
-                || (bound.eval.value())(self.game, &input),
+                || {
+                    (bound.eval.value())(
+                        &crate::game::client_side::ClientAtRef {
+                            g: self.game,
+                            lp: self.lp,
+                        },
+                        &input,
+                    )
+                },
             )
             .unwrap_or(0.0)
     }
@@ -168,9 +194,19 @@ impl ItemEnv for Env<'_, '_> {
         let context = item_model_context(ctx);
         let input =
             mod_api::ItemModelPropertyInput::new(&snapshot, stack.bundle_selected, &context);
-        bound.select(self.game, &input, keys)
+        bound.select(
+            &crate::game::client_side::ClientAtRef {
+                g: self.game,
+                lp: self.lp,
+            },
+            &input,
+            keys,
+        )
     }
     fn item_tint_source(&self, source: &RegisteredTintSource, stack: &StackView) -> i32 {
+        if self.skip_tints {
+            return -1;
+        }
         let Some(bound) = source.0.downcast_ref::<item_render::BoundTintSource>() else {
             return -1;
         };
@@ -185,7 +221,13 @@ impl ItemEnv for Env<'_, '_> {
             .eval
             .owner()
             .call("item tint source", "item_tint_source", || {
-                (bound.eval.value())(self.game, &input)
+                (bound.eval.value())(
+                    &crate::game::client_side::ClientAtRef {
+                        g: self.game,
+                        lp: self.lp,
+                    },
+                    &input,
+                )
             })
             .map_or(-1, |color| color as i32)
     }
@@ -212,7 +254,14 @@ impl ItemEnv for Env<'_, '_> {
             .eval
             .owner()
             .call("item model", "item_model_update", || {
-                (bound.eval.value())(self.game, &input, &mut layers);
+                (bound.eval.value())(
+                    &crate::game::client_side::ClientAtRef {
+                        g: self.game,
+                        lp: self.lp,
+                    },
+                    &input,
+                    &mut layers,
+                );
             })
             .is_err()
         {
@@ -238,7 +287,8 @@ impl ItemEnv for Env<'_, '_> {
             return None;
         };
         let mut fluid = None;
-        self.game.native_contained_fluid(&snapshot, &mut fluid);
+        self.game
+            .native_contained_fluid(self.lp, &snapshot, &mut fluid);
         drawn_contained_fluid(&stack.item, fluid?)
     }
     fn fluid_appearance(&self, fluid: &str) -> Option<FluidAppearance> {
@@ -294,11 +344,10 @@ impl ItemEnv for Env<'_, '_> {
         if self.game.clock.still() {
             // The same draw for a frame of the same world tick.
             let mixed =
-                (self.game.visual_ticks() ^ 0x9e37_79b9).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                (self.game.visual_ticks(self.lp) ^ 0x9e37_79b9).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             return (mixed >> 40) as f32 / (1u64 << 24) as f32;
         }
-        let nanos = self.game.client.started.elapsed().subsec_nanos();
-        (nanos % 1_000_000) as f32 / 1_000_000.0
+        CLIENT_RANDOM.with_borrow_mut(RandomSource::next_float)
     }
 }
 /// The fluid a mod's `contained_fluid` answer `key` draws in a stack of `item`: none (the stack
@@ -481,9 +530,35 @@ fn use_duration(components: ComponentsView<'_>) -> i32 {
 }
 
 #[cfg(feature = "client")]
-impl crate::game::ClientGame<'_> {
-    pub fn item_env(&self) -> Env<'_, '_> {
-        Env { game: self }
+impl<'g> crate::game::ClientGame<'g> {
+    pub fn item_env<'a>(&'a self, lp: &'a crate::game::ClientTurn) -> Env<'a, 'g> {
+        Env {
+            game: self,
+            lp,
+            at: crate::game::client_side::ClientAtRef { g: self, lp },
+            skip_tints: false,
+        }
+    }
+    /// Ownerless, levelless GUI model resolution skipping tint callbacks (for `item_sprites`).
+    pub(in crate::game) fn resolve_item_for_sprites(
+        &self,
+        lp: &crate::game::ClientTurn,
+        stack: &ItemStack,
+    ) -> ItemRenderState {
+        self.resolve_item_with_env(
+            stack,
+            DisplayContext::Gui,
+            None,
+            None,
+            0,
+            CitHand::Main,
+            Env {
+                game: self,
+                lp,
+                at: crate::game::client_side::ClientAtRef { g: self, lp },
+                skip_tints: true,
+            },
+        )
     }
     pub(in crate::game::client_side) fn item_host(&self) -> Host<'_> {
         Host {
@@ -496,37 +571,45 @@ impl crate::game::ClientGame<'_> {
     }
     /// The client level as item models read it: worked out once a frame (a
     /// screen of items read the same level, its sky sampled once).
-    pub(in crate::game::client_side) fn item_level(&self) -> LevelState {
-        let dimension = self.common.dim.id();
+    pub(in crate::game::client_side) fn item_level(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> std::cell::Ref<'_, LevelState> {
+        let dimension = lp.common.lv.dim().id();
         let key = (
             self.client.frames,
-            self.common.world.game_time,
-            self.common.world.day_time,
+            self.level_data.game_time,
+            self.common.day_time(&lp.common.lv),
             dimension,
         );
-        let mut cached = self.client.item_level_cache.borrow_mut();
-        if let Some((at, level)) = cached.as_ref()
-            && *at == key
-        {
-            return level.clone();
+        let cache = &self.client.item_level_cache;
+        let fresh = matches!(&*cache.borrow(), Some((at, _)) if *at == key);
+        if !fresh {
+            let level = self.level_state_now(lp, dimension);
+            *cache.borrow_mut() = Some((key, level));
         }
-        let level = self.level_state_now(dimension);
-        *cached = Some((key, level.clone()));
-        level
+        std::cell::Ref::map(cache.borrow(), |cached| {
+            &cached.as_ref().expect("item_level just filled its cache").1
+        })
     }
-    pub fn level_state_now(&self, dimension: &'static str) -> LevelState {
+    pub fn level_state_now(
+        &self,
+        lp: &crate::game::ClientTurn,
+        dimension: &'static str,
+    ) -> LevelState {
         let sky = self
-            .dim_environment()
+            .dim_environment(lp)
             .sample(&sunrise_level::environment::Sample {
-                day_time: self.common.world.day_time,
+                day_time: self.common.day_time(&lp.common.lv),
                 ..Default::default()
             });
         LevelState {
             dimension: dimension.to_owned(),
-            game_time: self.common.world.game_time,
+            game_time: self.level_data.game_time,
             sun_angle: sky.sun_angle,
-            moon_phase: (self.common.world.day_time.div_euclid(24_000)).rem_euclid(8) as i32,
-            respawn: self.common.spawn.map(|s| GlobalPos {
+            moon_phase: (self.common.day_time(&lp.common.lv).div_euclid(24_000)).rem_euclid(8)
+                as i32,
+            respawn: lp.common.pl.spawn.map(|s| GlobalPos {
                 dimension: self
                     .common
                     .level
@@ -542,14 +625,16 @@ impl crate::game::ClientGame<'_> {
     /// whether it is the one in use.
     pub(in crate::game::client_side) fn player_owner(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: Option<&ItemStack>,
     ) -> OwnerState {
-        let position = self
+        let position = lp
             .common
+            .pl
             .player
             .as_ref()
             .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
-        let mut owner = owner_at(position, self.common.yaw, "minecraft:player");
+        let mut owner = owner_at(position, lp.common.pl.yaw, "minecraft:player");
         owner.main_arm_left = self.client.settings.main_hand_left;
         owner.is_local_player = true;
         owner.is_view_entity = true;
@@ -559,28 +644,29 @@ impl crate::game::ClientGame<'_> {
             .last_death
             .clone()
             .map(|(dimension, pos)| GlobalPos { dimension, pos });
-        if let (Some((slot, ticks)), Some(stack)) = (self.common.using, stack)
-            && self.common.stack_in(slot) == Some(stack)
+        if let (Some((slot, ticks)), Some(stack)) = (lp.common.pl.using, stack)
+            && self.common.stack_in(&lp.common, slot) == Some(stack)
         {
             let view = sunrise_sim::item_models::stack_view(stack);
             let mut duration = use_duration(self.common.pack.item_models.components_view(&view));
-            self.native_use_duration(stack, &mut duration);
+            self.native_use_duration(lp, stack, &mut duration);
             owner.using_this_item = true;
             owner.use_duration = duration;
             // getUseItemRemainingTicks: the duration the use started with,
             // as LivingEntityUseItemEvent.Start and .Tick left it (`game/items/item_use.rs`).
-            owner.use_item_remaining_ticks = self.common.use_duration - ticks as i32;
+            owner.use_item_remaining_ticks = lp.common.pl.use_duration - ticks as i32;
             owner.crossbow_charge_duration =
                 sunrise_gameplay_common::game::CommonGame::charge_ticks(stack).max(1) as i32;
         }
         owner.fishing_cast_with_this_item = stack
-            .zip(self.cast_rod())
+            .zip(self.cast_rod(lp))
             .is_some_and(|(s, rod)| std::ptr::eq(s, rod));
         owner.is_selected = stack.is_some()
-            && self
+            && lp
                 .common
+                .pl
                 .inventory
-                .get(self.common.selected)
+                .get(lp.common.pl.selected)
                 .and_then(Option::as_ref)
                 == stack;
         owner.is_carried = owner.is_selected;
@@ -589,12 +675,13 @@ impl crate::game::ClientGame<'_> {
     /// `ItemModelResolver.updateForTopItem`.
     pub fn resolve_item(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: &ItemStack,
         display: DisplayContext,
         owner: Option<&OwnerState>,
         seed: i32,
     ) -> ItemRenderState {
-        self.resolve_item_in_hand(stack, display, owner, seed, CitHand::Main)
+        self.resolve_item_in_hand(lp, stack, display, owner, seed, CitHand::Main)
     }
     /// `ItemStack.hasFoil`, with the item's default glint.
     fn has_foil(&self, stack: &ItemStack) -> bool {
@@ -612,38 +699,73 @@ impl crate::game::ClientGame<'_> {
     /// (GUI items count as the main hand).
     pub(in crate::game::client_side) fn resolve_item_in_hand(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: &ItemStack,
         display: DisplayContext,
         owner: Option<&OwnerState>,
         seed: i32,
         hand: CitHand,
     ) -> ItemRenderState {
-        self.resolve_item_in_level(stack, display, owner, Some(&self.item_level()), seed, hand)
+        self.resolve_item_in_level(
+            lp,
+            stack,
+            display,
+            owner,
+            Some(&*self.item_level(lp)),
+            seed,
+            hand,
+        )
     }
     /// Tint only the resolved draw, never the model shared by other holders or contexts.
     pub(in crate::game::client_side) fn tint_held_item(
         &self,
+        lp: &crate::game::ClientTurn,
         state: &mut ItemRenderState,
         stack: &ItemStack,
         entity_id: u32,
         hand: mod_api::Hand,
         partial_tick: f32,
     ) {
+        if let Some(rgb) = self.held_item_tint(lp, state, stack, entity_id, hand, partial_tick) {
+            state.set_held_tint(rgb);
+        }
+    }
+    /// A mod's held-item tint, applied at draw time so a memoized state stays untinted.
+    pub(in crate::game::client_side) fn held_item_tint(
+        &self,
+        lp: &crate::game::ClientTurn,
+        state: &ItemRenderState,
+        stack: &ItemStack,
+        entity_id: u32,
+        hand: mod_api::Hand,
+        partial_tick: f32,
+    ) -> Option<u32> {
         // Resolving an empty stack produces no layers.
         if state.is_empty()
             || !mod_api::__private::item_listens(mod_api::HookId::HeldItemTint, &stack.item)
         {
-            return;
+            return None;
         }
         let mut tint = None;
-        self.native_held_item_tint(entity_id, hand, stack, partial_tick, &mut tint);
-        if let Some(rgb) = tint {
-            state.set_held_tint(rgb);
-        }
+        self.native_held_item_tint(lp, entity_id, hand, stack, partial_tick, &mut tint);
+        tint
     }
     /// [`Self::resolve_item_in_hand`] with the level the model reads given: `None` for a
     /// resolution that has no level, whose `context_dimension` selects take their fallback.
     pub(in crate::game) fn resolve_item_in_level(
+        &self,
+        lp: &crate::game::ClientTurn,
+        stack: &ItemStack,
+        display: DisplayContext,
+        owner: Option<&OwnerState>,
+        level: Option<&LevelState>,
+        seed: i32,
+        hand: CitHand,
+    ) -> ItemRenderState {
+        self.resolve_item_with_env(stack, display, owner, level, seed, hand, self.item_env(lp))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_item_with_env(
         &self,
         stack: &ItemStack,
         display: DisplayContext,
@@ -651,6 +773,7 @@ impl crate::game::ClientGame<'_> {
         level: Option<&LevelState>,
         seed: i32,
         hand: CitHand,
+        env: Env<'_, '_>,
     ) -> ItemRenderState {
         let renderer = &self.client.client_pack.item_renderer;
         let (rule, glint) = renderer.cit.as_ref().map_or((None, None), |cit| {
@@ -673,7 +796,7 @@ impl crate::game::ClientGame<'_> {
             owner,
             level,
             seed,
-            &self.item_env(),
+            &env,
             rule,
         );
         if let Some(glint) = glint {
@@ -704,18 +827,20 @@ impl crate::game::ClientGame<'_> {
     #[sunrise_mod_api_macros::replaceable]
     pub fn draw_item_model(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         stack: &ItemStack,
         x: f32,
         y: f32,
         seed: i32,
     ) {
-        self.draw_item_model_with_skins(batch, stack, [x, y], seed, None);
+        self.draw_item_model_with_skins(lp, batch, stack, [x, y], seed, None);
     }
 
     /// The seeded GUI item draw, with optional deferral for a transactional canvas.
     pub(in crate::game) fn draw_item_model_with_skins(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         stack: &ItemStack,
         [x, y]: [f32; 2],
@@ -724,10 +849,11 @@ impl crate::game::ClientGame<'_> {
     ) {
         // E3: on a memo hit, avoid constructing `OwnerState`/`LevelState` unless this stack
         // is actively in use (where `player_owner` must run to dispatch `native_use_duration`).
-        let stack_in_use = self
+        let stack_in_use = lp
             .common
+            .pl
             .using
-            .is_some_and(|(slot, _)| self.common.stack_in(slot) == Some(stack));
+            .is_some_and(|(slot, _)| self.common.stack_in(&lp.common, slot) == Some(stack));
         let checked_cache = if !stack_in_use {
             if self.try_draw_cached_gui_item_model(batch, stack, [x, y], seed, head_skins) {
                 return;
@@ -736,8 +862,9 @@ impl crate::game::ClientGame<'_> {
         } else {
             false
         };
-        let owner = self.player_owner(Some(stack));
+        let owner = self.player_owner(lp, Some(stack));
         self.draw_item_model_with_owner_and_skins_inner(
+            lp,
             batch,
             stack,
             [x, y],
@@ -752,6 +879,7 @@ impl crate::game::ClientGame<'_> {
     /// `GuiGraphicsExtractor.item`: `fakeItem` uses the same model draw with no owner.
     pub(in crate::game::client_side) fn draw_item_model_with_owner(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         stack: &ItemStack,
         x: f32,
@@ -759,6 +887,7 @@ impl crate::game::ClientGame<'_> {
         owner: Option<&OwnerState>,
     ) {
         self.draw_item_model_with_owner_and_skins_inner(
+            lp,
             batch,
             stack,
             [x, y],
@@ -784,15 +913,53 @@ impl crate::game::ClientGame<'_> {
             gui_scale: batch.scale.max(1.0),
         }
     }
-    fn is_gui_memo_eligible(&self, stack: &ItemStack) -> bool {
+    fn is_memo_eligible(&self, stack: &ItemStack) -> bool {
         // Match `sunrise_sim::item_models::stack_view`'s `i32` count conversion so
         // nonpositive signed counts (e.g. `u32::MAX`) never hit the static cache.
         (stack.count as i32) > 0
             && &*stack.item != "minecraft:air"
             && self.client.client_pack.item_renderer.cit.is_none()
     }
-    fn is_gui_memo_recordable(&self, stack: &ItemStack) -> bool {
+    fn is_memo_recordable(&self, stack: &ItemStack) -> bool {
         !self.has_foil(stack) && self.client.client_pack.item_renderer.is_static_stack(stack)
+    }
+    /// The world memo key for `stack` in `display`, gated as the GUI memo; `None`: not memoized.
+    pub(in crate::game::client_side) fn world_item_key<'a>(
+        &self,
+        stack: &'a ItemStack,
+        display: DisplayContext,
+    ) -> Option<item_render::WorldResolveKey<'a>> {
+        self.is_memo_eligible(stack)
+            .then(|| item_render::WorldResolveKey {
+                stack,
+                display,
+                hdr_on: self.client.renderer.0.as_ref().is_some_and(|r| r.hdr_on()),
+            })
+    }
+    /// The memoized resolved state of a static world-drawn stack, skipping owner and level.
+    pub(in crate::game::client_side) fn cached_world_item(
+        &self,
+        key: Option<item_render::WorldResolveKey<'_>>,
+    ) -> Option<std::sync::Arc<ItemRenderState>> {
+        self.client
+            .client_pack
+            .item_renderer
+            .cached_world_resolved_state(key?)
+    }
+    /// Keeps a world-drawn stack's freshly resolved state when its stack and model are static.
+    pub(in crate::game::client_side) fn record_world_item(
+        &self,
+        key: Option<item_render::WorldResolveKey<'_>>,
+        state: &ItemRenderState,
+    ) {
+        if let Some(key) = key
+            && self.is_memo_recordable(key.stack)
+        {
+            self.client
+                .client_pack
+                .item_renderer
+                .record_world_resolved_state(key, state);
+        }
     }
     fn try_draw_cached_gui_item_model(
         &self,
@@ -802,7 +969,7 @@ impl crate::game::ClientGame<'_> {
         seed: i32,
         head_skins: Option<&HeadSkinJournal>,
     ) -> bool {
-        if !self.is_gui_memo_eligible(stack) {
+        if !self.is_memo_eligible(stack) {
             return false;
         }
         let renderer = &self.client.client_pack.item_renderer;
@@ -830,6 +997,7 @@ impl crate::game::ClientGame<'_> {
     }
     fn draw_item_model_with_owner_and_skins_inner(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         stack: &ItemStack,
         [x, y]: [f32; 2],
@@ -846,7 +1014,7 @@ impl crate::game::ClientGame<'_> {
             sprites: &self.client.gui.atlas.sprites,
             host: &host,
         };
-        if self.is_gui_memo_eligible(stack) {
+        if self.is_memo_eligible(stack) {
             let key = self.gui_resolve_key(batch, stack, seed);
             let cached = if !opts.skip_cache_lookup {
                 renderer.cached_gui_resolved_state(key)
@@ -864,8 +1032,8 @@ impl crate::game::ClientGame<'_> {
                 );
                 return;
             }
-            let state = self.resolve_item(stack, DisplayContext::Gui, opts.owner, seed);
-            if self.is_gui_memo_recordable(stack) {
+            let state = self.resolve_item(lp, stack, DisplayContext::Gui, opts.owner, seed);
+            if self.is_memo_recordable(stack) {
                 let cached = renderer.record_gui_resolved_state(key, state);
                 item_render::gui::draw_with_frame_and_slot(
                     &cached.state,
@@ -887,7 +1055,7 @@ impl crate::game::ClientGame<'_> {
             );
             return;
         }
-        let state = self.resolve_item(stack, DisplayContext::Gui, opts.owner, seed);
+        let state = self.resolve_item(lp, stack, DisplayContext::Gui, opts.owner, seed);
         item_render::gui::draw_with_frame_and_slot(
             &state,
             &env,
@@ -901,12 +1069,13 @@ impl crate::game::ClientGame<'_> {
     /// `DrawContext::model_3d` draws a turned item with.
     pub(in crate::game::client_side) fn draw_item_model_posed(
         &self,
+        lp: &crate::game::ClientTurn,
         batch: &mut HudBatch,
         stack: &ItemStack,
         pose: glam::Mat4,
     ) -> bool {
-        let owner = self.player_owner(Some(stack));
-        let state = self.resolve_item(stack, DisplayContext::Gui, Some(&owner), 0);
+        let owner = self.player_owner(lp, Some(stack));
+        let state = self.resolve_item(lp, stack, DisplayContext::Gui, Some(&owner), 0);
         let host = self.item_host();
         item_render::gui::draw_posed(
             &state,
@@ -922,9 +1091,12 @@ impl crate::game::ClientGame<'_> {
     }
     /// The glint clock, options and sprite for this frame: read once per
     /// frame, not per item (`GameRenderer.extractOptions`).
-    pub(in crate::game::client_side) fn capture_glint_frame(&self) -> item_render::GlintFrame {
+    pub(in crate::game::client_side) fn capture_glint_frame(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> item_render::GlintFrame {
         item_render::GlintFrame {
-            millis: self.visual_millis(),
+            millis: self.visual_millis(lp),
             speed: self.client.settings.file.double("glintSpeed"),
             alpha: self.client.settings.file.double("glintStrength") as f32,
             sprite: self
@@ -946,34 +1118,37 @@ impl crate::game::ClientGame<'_> {
     #[sunrise_mod_api_macros::replaceable]
     pub(in crate::game) fn submit_item_world(
         &self,
+        lp: &crate::game::ClientTurn,
         state: &ItemRenderState,
         pose: glam::Mat4,
         light: u32,
         out: &mut Vec<Vertex>,
     ) {
-        self.submit_item_world_poses(state, &[pose], light, out);
+        self.submit_item_world_poses(lp, state, &[pose], light, out);
     }
     /// [`Self::submit_item_world`] across one or more camera-relative poses, resolving
     /// special-model state once across all poses.
     pub(in crate::game) fn submit_item_world_poses(
         &self,
+        lp: &crate::game::ClientTurn,
         state: &ItemRenderState,
         poses: &[glam::Mat4],
         light: u32,
         out: &mut Vec<Vertex>,
     ) {
-        let lights = diffuse_lights(self.nether_lighting());
+        let lights = diffuse_lights(self.nether_lighting(lp));
         self.submit_item_lit_poses(state, poses, light, lights, out);
     }
     /// [`Self::submit_item_world`] preserving JOML `Matrix4f` rounding through baked quads.
     pub(in crate::game::client_side) fn submit_item_world_joml(
         &self,
+        lp: &crate::game::ClientTurn,
         state: &ItemRenderState,
         pose: sunrise_client::camera::joml::Mat4,
         light: u32,
         out: &mut Vec<Vertex>,
     ) {
-        let lights = diffuse_lights(self.nether_lighting());
+        let lights = diffuse_lights(self.nether_lighting(lp));
         let mut sink = WorldSink {
             out,
             light: item_hdr_light(state, light),
@@ -1126,12 +1301,13 @@ impl crate::game::ClientGame<'_> {
     /// nothing drawn, when the state cannot take it.
     pub(in crate::game::client_side) fn skin_item_into(
         &self,
+        lp: &crate::game::ClientTurn,
         state: &ItemRenderState,
         poses: &[glam::Mat4],
         light: u32,
         skinned: &mut super::creatures::Skinned,
     ) -> bool {
-        let lights = diffuse_lights(self.nether_lighting());
+        let lights = diffuse_lights(self.nether_lighting(lp));
         let Some((mark, bounds)) = self.submit_item_skinned(state, poses, light, lights) else {
             return false;
         };
@@ -1153,22 +1329,38 @@ impl crate::game::ClientGame<'_> {
     /// before resolving stack damage resistance.
     pub(in crate::game::client_side) fn dropped_item_is_on_fire(
         &self,
+        key: EntityKey,
         item: &sunrise_sim::entities::ItemEntity,
     ) -> bool {
-        let on_fire = item.fire_ticks > 0
-            || self
-                .client
-                .remote
-                .as_ref()
-                .and_then(|r| r.entity_on_fire(item.core.id as i32))
-                .unwrap_or(false);
-        on_fire && sunrise_gameplay_common::game::entity_common::item_can_burn(self, item)
+        let burning = self
+            .client
+            .replica_store
+            .base(key)
+            .is_some_and(|base| base.fire_ticks > 0);
+        let synced = self
+            .client
+            .replicas
+            .wire_of_key(key)
+            .and_then(|wire| {
+                self.client
+                    .remote
+                    .is_some()
+                    .then(|| self.client.entity_on_fire(wire.wire()))
+                    .flatten()
+            })
+            .unwrap_or(false);
+        (burning || synced)
+            && sunrise_gameplay_common::game::entity_common::item_can_burn(self, item)
     }
 
     /// World light sampled at a dropped item's eye probe (`ItemEntity::EYE_HEIGHT`), shared by
     /// the item model and its flames (`EntityRenderer.getPackedLightCoords`).
-    pub(in crate::game::client_side) fn dropped_item_eye_light(&self, at: [f64; 3]) -> u8 {
-        self.common.world.light(
+    pub(in crate::game::client_side) fn dropped_item_eye_light(
+        &self,
+        lp: &crate::game::ClientTurn,
+        at: [f64; 3],
+    ) -> u8 {
+        lp.common.lv.world.light(
             at[0].floor() as i32,
             (at[1] + sunrise_sim::entities::ItemEntity::EYE_HEIGHT).floor() as i32,
             at[2].floor() as i32,
@@ -1187,18 +1379,15 @@ impl crate::game::ClientGame<'_> {
     /// `EntityRenderer.shouldRender`), shared by the item model and live flame passes.
     pub(in crate::game::client_side) fn dropped_item_visible(
         &self,
-        item: &sunrise_sim::entities::ItemEntity,
+        lp: &crate::game::ClientTurn,
+        position: Vec3,
         at: [f64; 3],
         camera: glam::DVec3,
         range_sq: f64,
         now: std::time::Instant,
     ) -> bool {
-        let q = glam::DVec3::new(
-            item.core.position.x,
-            item.core.position.y,
-            item.core.position.z,
-        );
-        if !self.entity_section_visible(q, now) {
+        let q = glam::DVec3::new(position.x, position.y, position.z);
+        if !self.entity_section_visible(lp, q, now) {
             return false;
         }
         if (q - camera).length_squared() >= range_sq {
@@ -1216,71 +1405,85 @@ impl crate::game::ClientGame<'_> {
     /// `ItemEntityRenderer.submit` for every dropped item.
     pub fn dropped_item_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: glam::DVec3,
         alpha: f64,
         out: &mut Vec<Vertex>,
-        run: std::ops::Range<usize>,
+        run: &[EntityKey],
     ) {
-        self.dropped_item_geometry_at(camera, alpha, std::time::Instant::now(), out, run);
+        self.dropped_item_geometry_at(lp, camera, alpha, std::time::Instant::now(), out, run);
     }
 
     pub(in crate::game::client_side) fn dropped_item_geometry_at(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: glam::DVec3,
         alpha: f64,
         now: std::time::Instant,
         out: &mut Vec<Vertex>,
-        run: std::ops::Range<usize>,
+        run: &[EntityKey],
     ) {
-        let live = self.common.entities.dropped[run]
-            .iter()
-            .filter(|item| !self.hides_as_camera(item.core.id))
-            .map(|item| {
-                let (p, q) = (item.previous, item.core.position);
-                let at = [
-                    p.x + (q.x - p.x) * alpha,
-                    p.y + (q.y - p.y) * alpha,
-                    p.z + (q.z - p.z) * alpha,
-                ];
-                ItemEntityDraw {
-                    item,
-                    at,
-                    partial: alpha as f32,
-                    pickup: None,
-                }
-            });
-        self.item_entity_geometry(camera, Some((self.dropped_item_range_sq(), now)), live, out);
+        let live = run.iter().filter_map(|&key| {
+            let item = lp.common.lv.bodies.items.get(key)?;
+            let base = self.client.replica_store.base(key)?;
+            let pose = self.client.replicas.live_pose(key)?;
+            let wire = self.client.replicas.wire_of_key(key)?.get();
+            if self.hides_as_camera(lp, wire) {
+                return None;
+            }
+            let (p, q) = (pose.old_pos, base.position());
+            let at = [
+                p.x + (q.x - p.x) * alpha,
+                p.y + (q.y - p.y) * alpha,
+                p.z + (q.z - p.z) * alpha,
+            ];
+            Some(ItemEntityDraw {
+                key: Some(key),
+                wire,
+                item,
+                position: q,
+                at,
+                partial: alpha as f32,
+                pickup: None,
+            })
+        });
+        self.item_entity_geometry(
+            lp,
+            camera,
+            Some((self.dropped_item_range_sq(), now)),
+            live,
+            out,
+        );
     }
 
     pub(in crate::game::client_side) fn pickup_item_geometry(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: glam::DVec3,
         alpha: f64,
         out: &mut Vec<Vertex>,
     ) {
         // ItemPickupParticle: the render state extracted at partial tick 1.
-        let taken =
-            self.client
-                .pickups
-                .0
-                .live
-                .iter()
-                .filter_map(|p| match (&p.taken, p.item_render) {
-                    (super::pickups::Taken::Item(item), Some((scene_light, on_fire))) => {
-                        Some(ItemEntityDraw {
-                            item,
-                            at: super::pickups::position(p, alpha),
-                            partial: 1.0,
-                            pickup: Some((scene_light, on_fire)),
-                        })
-                    }
-                    _ => None,
-                });
-        self.item_entity_geometry(camera, None, taken, out);
+        let taken = self.client.pickups.0.live.iter().filter_map(|p| {
+            let super::pickups::Taken::Item(item) = &p.taken else {
+                return None;
+            };
+            Some(ItemEntityDraw {
+                key: None,
+                wire: p.wire,
+                item,
+                position: p.pose.pos,
+                at: super::pickups::position(p, alpha),
+                partial: 1.0,
+                pickup: Some(p.item_render.as_ref()?),
+            })
+        });
+        self.item_entity_geometry(lp, camera, None, taken, out);
     }
 
     fn item_entity_geometry<'a>(
         &self,
+        lp: &crate::game::ClientTurn,
         camera: glam::DVec3,
         live_visibility: Option<(f64, std::time::Instant)>,
         items: impl Iterator<Item = ItemEntityDraw<'a>>,
@@ -1288,9 +1491,14 @@ impl crate::game::ClientGame<'_> {
     ) {
         // `ItemPickupParticleGroup` submits every live pickup without a distance cutoff.
         let skinning = self.skinning();
-        let lights = diffuse_lights(self.common.dim == Dim::Nether);
+        let lights = diffuse_lights(lp.common.lv.dim() == Dim::Nether);
+        // A glowing item's silhouette vertices, reused across the items drawn.
+        let mut silhouette = Vec::new();
         for ItemEntityDraw {
+            key,
+            wire,
             item,
+            position,
             at,
             partial,
             pickup,
@@ -1298,18 +1506,17 @@ impl crate::game::ClientGame<'_> {
         {
             let entity = pickup.is_none();
             let entity_start = out.len();
-            self.mark_motion(entity_start, (2 << 32) | u64::from(item.core.id));
-            let q = item.core.position;
+            self.mark_motion(entity_start, (2 << 32) | u64::from(wire));
             let pos = glam::DVec3::from_array(at) - camera;
             if let Some((range_sq, now)) = live_visibility
-                && !self.dropped_item_visible(item, at, camera, range_sq, now)
+                && !self.dropped_item_visible(lp, position, at, camera, range_sq, now)
             {
                 continue;
             }
             if entity {
-                self.run_stock_render_state_modifiers("minecraft:item", item.core.id, || {
+                self.run_stock_render_state_modifiers(lp, "minecraft:item", wire, || {
                     super::native_render_state_modifiers::basic_entity_render_state(
-                        item.core.id,
+                        wire,
                         partial,
                         item.age as f32 + partial,
                         0.0,
@@ -1321,20 +1528,38 @@ impl crate::game::ClientGame<'_> {
                     )
                 });
             }
-            // `extractItemGroupRenderState`: GROUND, seeded by the entity id.
-            let mut owner = owner_at([q.x, q.y, q.z], 0.0, "minecraft:item");
-            owner.entity_id = Some(item.core.id);
-            let state = self.resolve_item(
-                &item.stack,
-                DisplayContext::Ground,
-                Some(&owner),
-                item.core.id as i32,
-            );
+            // Pickups replay their captured model for the current resource generation; live drops resolve each frame.
+            let memo_key = entity
+                .then(|| self.world_item_key(&item.stack, DisplayContext::Ground))
+                .flatten();
+            let cached = self.cached_world_item(memo_key);
+            let live_state = match (pickup, &cached) {
+                (None, None) => {
+                    let mut owner =
+                        owner_at([position.x, position.y, position.z], 0.0, "minecraft:item");
+                    owner.entity_id = Some(wire);
+                    let state = self.resolve_item(
+                        lp,
+                        &item.stack,
+                        DisplayContext::Ground,
+                        Some(&owner),
+                        wire as i32,
+                    );
+                    self.record_world_item(memo_key, &state);
+                    Some(state)
+                }
+                _ => None,
+            };
+            let state = match (pickup, &cached) {
+                (Some(captured), _) => &captured.model,
+                (None, Some(cached)) => &**cached,
+                (None, None) => live_state.as_ref().expect("a live item resolved its model"),
+            };
             if !state.is_empty() {
                 let age = item.age as f32 + partial;
                 let (lo, hi) = state.bounding_box();
                 let min_offset_y = -lo.y + 0.0625;
-                let motion = self.dropped_stack_motion(&item.stack);
+                let motion = self.dropped_stack_motion(lp, &item.stack);
                 let bob = item_render::item_bob(age, item.bob_offset, motion.bob);
                 let spin = item_render::item_spin(age, item.bob_offset);
                 let pose = glam::Mat4::from_translation(pos.as_vec3())
@@ -1344,14 +1569,16 @@ impl crate::game::ClientGame<'_> {
                 // the block its light probe (its eye, 0.2125 up) is in, at 15 block
                 // light while it burns. A pickup particle keeps the light extracted
                 // when it was taken (`ItemPickupParticle`).
-                let packed = match pickup {
-                    Some((scene_light, on_fire)) => {
-                        sunrise_sim::entities::ItemEntity::render_light(scene_light, on_fire)
-                    }
-                    None => sunrise_sim::entities::ItemEntity::render_light(
-                        self.dropped_item_eye_light(at),
-                        self.dropped_item_is_on_fire(item),
+                let packed = match (pickup, key) {
+                    (Some(captured), _) => sunrise_sim::entities::ItemEntity::render_light(
+                        captured.scene_light,
+                        captured.on_fire,
                     ),
+                    (None, Some(key)) => sunrise_sim::entities::ItemEntity::render_light(
+                        self.dropped_item_eye_light(lp, at),
+                        self.dropped_item_is_on_fire(key, item),
+                    ),
+                    (None, None) => unreachable!("a live dropped item is a replica"),
                 };
                 let seed = i64::from(self.common.item_number(&item.stack.item).unwrap_or(0))
                     + i64::from(item.stack.damage);
@@ -1363,58 +1590,67 @@ impl crate::game::ClientGame<'_> {
                     motion.spread,
                 );
                 // Use the same animated, spun, clustered transforms as the draw.
-                // ItemEntity's collision box is only 0.25 blocks and cannot prove
-                // that this larger rendered model stays behind an occluder.
-                let culling = entity.then(|| {
-                    // The posed envelope walks every model point in every copy;
-                    // with culling off the decision is `Bypass` whatever it holds.
-                    if self.client.settings.sunrise.entity_culling == EntityCullingMode::Off {
-                        return EntityCullDecision::Bypass;
-                    }
-                    state
-                        .posed_bounds(&copies)
-                        .map(|(lo, hi)| {
-                            self.entity_cull_decision_in_bounds(
-                                item,
-                                Aabb::new(
-                                    Vec3::new(
-                                        camera.x + f64::from(lo.x),
-                                        camera.y + f64::from(lo.y),
-                                        camera.z + f64::from(lo.z),
-                                    ),
-                                    Vec3::new(
-                                        camera.x + f64::from(hi.x),
-                                        camera.y + f64::from(hi.y),
-                                        camera.z + f64::from(hi.z),
-                                    ),
-                                ),
-                            )
-                        })
-                        .unwrap_or_else(|| self.entity_cull_decision(item, f64::from(partial)))
+                // The 0.25-block item box can't prove the larger model is occluded, so cull by the posed envelope (`Bypass` with culling off).
+                let culling = key.map(|key| {
+                    let decision =
+                        if self.client.settings.sunrise.entity_culling == EntityCullingMode::Off {
+                            EntityCullDecision::Bypass
+                        } else {
+                            state
+                                .posed_bounds(&copies)
+                                .map(|(lo, hi)| {
+                                    self.entity_cull_decision_in_bounds(
+                                        lp,
+                                        key,
+                                        Aabb::new(
+                                            Vec3::new(
+                                                camera.x + f64::from(lo.x),
+                                                camera.y + f64::from(lo.y),
+                                                camera.z + f64::from(lo.z),
+                                            ),
+                                            Vec3::new(
+                                                camera.x + f64::from(hi.x),
+                                                camera.y + f64::from(hi.y),
+                                                camera.z + f64::from(hi.z),
+                                            ),
+                                        ),
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    self.entity_cull_decision(lp, key, f64::from(partial))
+                                })
+                        };
+                    (key, decision)
                 });
-                if culling.is_some_and(|decision| decision.hides_entity()) {
+                if culling.is_some_and(|(_, decision)| decision.hides_entity()) {
                     continue;
                 }
                 // Vanilla `ItemPickupParticle` clears `outlineColor` on the captured state.
                 let outline = entity
-                    .then(|| self.thing_outline(item.core.id, "minecraft:item"))
+                    .then(|| self.thing_outline(lp, wire, "minecraft:item"))
                     .flatten();
                 // Posed on the GPU when every layer can be, its silhouette too when it glows.
                 let skinned = skinning
-                    .then(|| self.submit_item_skinned(&state, &copies, packed, lights))
+                    .then(|| self.submit_item_skinned(state, &copies, packed, lights))
                     .flatten();
                 if skinned.is_none() {
                     for &copy in &copies {
-                        self.submit_item_world(&state, copy, packed, out);
+                        self.submit_item_world(lp, state, copy, packed, out);
                     }
                 }
                 if let Some(rgb) = outline {
                     match state.outline_layers() {
                         None => self.mark_outline(&out[entity_start..], rgb),
                         Some(outlined) => {
-                            let mut silhouette = Vec::new();
+                            silhouette.clear();
                             for &copy in &copies {
-                                self.submit_item_world(&outlined, copy, packed, &mut silhouette);
+                                self.submit_item_world(
+                                    lp,
+                                    &outlined,
+                                    copy,
+                                    packed,
+                                    &mut silhouette,
+                                );
                             }
                             self.mark_outline(&silhouette, rgb);
                         }
@@ -1426,16 +1662,18 @@ impl crate::game::ClientGame<'_> {
                             .borrow_mut()
                             .outline_since(first, color);
                     }
-                } else if let Some(culling) = culling {
-                    self.finish_entity_occlusion(culling, item, out, entity_start);
+                } else if let Some((key, culling)) = culling {
+                    self.finish_entity_occlusion(lp, culling, key, out, entity_start);
                 } else {
-                    self.cull_skinned(out, entity_start, skinned);
+                    self.cull_skinned(lp, out, entity_start, skinned);
                 }
             }
             // Emit captured pickup flames in the same particle pass and rollback boundary as
             // the pickup model (`EntityRenderDispatcher.submit` draws fire even when
             // `ItemEntityRenderer.submit` returns early for an empty model).
-            if let Some((scene_light, true)) = pickup {
+            if let Some(captured) = pickup
+                && captured.on_fire
+            {
                 let fire_yaw = self
                     .client
                     .posed_rotation
@@ -1448,7 +1686,7 @@ impl crate::game::ClientGame<'_> {
                     camera,
                     fire_yaw,
                     &self.client.gui.atlas.sprites,
-                    scene_light,
+                    captured.scene_light,
                     out,
                 );
                 self.mark_entity(out.len(), "minecraft:item");
@@ -1527,11 +1765,13 @@ pub(in crate::game) mod tests {
         let mods: mod_api::Mods = vec![ModEntry::new("quiet", Box::new(Quiet))].into();
         mod_platform::testing::with_mods(mods, || {
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                let env = Env { game };
-                assert!(!mod_api::__private::listened(HookId::ItemModelProperty));
-                assert!(!env.item_model_property("example:charged", &stack));
-                assert!(!mod_api::__private::listened(HookId::ItemModelProperty));
-                assert!(!env.item_model_property("example:charged", &stack));
+                game.with_here(|game, lp| {
+                    let env = game.item_env(lp);
+                    assert!(!mod_api::__private::listened(HookId::ItemModelProperty));
+                    assert!(!env.item_model_property("example:charged", &stack));
+                    assert!(!mod_api::__private::listened(HookId::ItemModelProperty));
+                    assert!(!env.item_model_property("example:charged", &stack));
+                })
             });
         });
 
@@ -1540,11 +1780,13 @@ pub(in crate::game) mod tests {
             vec![ModEntry::new("charged", Box::new(Charged(calls.clone())))].into();
         mod_platform::testing::with_mods(mods, || {
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                let env = Env { game };
-                for _ in 0..3 {
-                    assert!(env.item_model_property("example:charged", &stack));
-                }
-                assert!(mod_api::__private::listened(HookId::ItemModelProperty));
+                game.with_here(|game, lp| {
+                    let env = game.item_env(lp);
+                    for _ in 0..3 {
+                        assert!(env.item_model_property("example:charged", &stack));
+                    }
+                    assert!(mod_api::__private::listened(HookId::ItemModelProperty));
+                })
             });
         });
         assert_eq!(calls.load(Ordering::Relaxed), 3);
@@ -1624,8 +1866,10 @@ pub(in crate::game) mod tests {
                 .is_none()
             );
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                let env = Env { game };
-                assert_eq!(env.item_model_range_property(&bound, &stack, &ctx), 0.25);
+                game.with_here(|game, lp| {
+                    let env = game.item_env(lp);
+                    assert_eq!(env.item_model_range_property(&bound, &stack, &ctx), 0.25);
+                })
             });
         });
         mod_platform::testing::with_mods(Vec::new().into(), || {
@@ -1731,20 +1975,22 @@ pub(in crate::game) mod tests {
                 .is_none()
             );
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                let env = Env { game };
-                let one = StackView::new("minecraft:stick", 1);
-                let two = StackView::new("minecraft:stick", 2);
-                let dig = bound.decode_case(&serde_json::json!("dig")).unwrap();
-                let build = bound.decode_case(&serde_json::json!("build")).unwrap();
-                let keys = [(0, &dig), (1, &build)];
-                assert_eq!(
-                    env.item_model_select_property(&bound, &one, &ctx, &mut keys.into_iter()),
-                    Some(0)
-                );
-                assert_eq!(
-                    env.item_model_select_property(&bound, &two, &ctx, &mut keys.into_iter()),
-                    Some(1)
-                );
+                game.with_here(|game, lp| {
+                    let env = game.item_env(lp);
+                    let one = StackView::new("minecraft:stick", 1);
+                    let two = StackView::new("minecraft:stick", 2);
+                    let dig = bound.decode_case(&serde_json::json!("dig")).unwrap();
+                    let build = bound.decode_case(&serde_json::json!("build")).unwrap();
+                    let keys = [(0, &dig), (1, &build)];
+                    assert_eq!(
+                        env.item_model_select_property(&bound, &one, &ctx, &mut keys.into_iter()),
+                        Some(0)
+                    );
+                    assert_eq!(
+                        env.item_model_select_property(&bound, &two, &ctx, &mut keys.into_iter()),
+                        Some(1)
+                    );
+                })
             });
         });
         mod_platform::testing::with_mods(Vec::new().into(), || {
@@ -1959,20 +2205,22 @@ pub(in crate::game) mod tests {
                 .is_none()
             );
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                let env = Env { game };
-                assert_eq!(
-                    drawn(&env, &bound, 1, &in_screen),
-                    [("gui/empty".to_owned(), false), ("seed 7".to_owned(), true)]
-                );
-                assert_eq!(
-                    drawn(&env, &bound, 2, &on_ground),
-                    [
-                        ("ground/full".to_owned(), false),
-                        ("seed 42".to_owned(), true),
-                        ("owner minecraft:zombie".to_owned(), false),
-                        ("level minecraft:the_nether".to_owned(), false)
-                    ]
-                );
+                game.with_here(|game, lp| {
+                    let env = game.item_env(lp);
+                    assert_eq!(
+                        drawn(&env, &bound, 1, &in_screen),
+                        [("gui/empty".to_owned(), false), ("seed 7".to_owned(), true)]
+                    );
+                    assert_eq!(
+                        drawn(&env, &bound, 2, &on_ground),
+                        [
+                            ("ground/full".to_owned(), false),
+                            ("seed 42".to_owned(), true),
+                            ("owner minecraft:zombie".to_owned(), false),
+                            ("level minecraft:the_nether".to_owned(), false)
+                        ]
+                    );
+                })
             });
         });
         mod_platform::testing::with_mods(Vec::new().into(), || {
@@ -2040,10 +2288,12 @@ pub(in crate::game) mod tests {
                     .is_none()
             );
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                let env = Env { game };
-                let color = |stack| env.item_tint_source(&bound, stack) as u32;
-                assert_eq!(color(&one), 0xFFAA_BBCC);
-                assert_eq!(color(&two), 0xFF11_2233);
+                game.with_here(|game, lp| {
+                    let env = game.item_env(lp);
+                    let color = |stack| env.item_tint_source(&bound, stack) as u32;
+                    assert_eq!(color(&one), 0xFFAA_BBCC);
+                    assert_eq!(color(&two), 0xFF11_2233);
+                })
             });
         });
         mod_platform::testing::with_mods(Vec::new().into(), || {
@@ -2187,8 +2437,8 @@ pub(in crate::game) mod tests {
                         );
                     }
                     // Side faces `[2..]` match 1-to-1 by `(pos_bits, uv0_bits)`; fail on dup/unmatched.
-                    let mut witness_sides: HashMap<([[u32; 3]; 4], [[u32; 2]; 4]), &Value> =
-                        HashMap::with_capacity(expected.len() - 2);
+                    let mut witness_sides: sunrise_core::fast_hash::FxHashMap<([[u32; 3]; 4], [[u32; 2]; 4]), &Value> = // LOOKUP
+                        sunrise_core::fast_hash::FxHashMap::with_capacity_and_hasher(expected.len() - 2, Default::default());
                     for w in &expected[2..] {
                         let key = (parse_pos(&w["pos_bits"]), parse_quad(&w["uv0_bits"]));
                         assert!(
@@ -2196,8 +2446,8 @@ pub(in crate::game) mod tests {
                             "{label} duplicate witness side key"
                         );
                     }
-                    let mut seen: std::collections::HashSet<([[u32; 3]; 4], [[u32; 2]; 4])> =
-                        std::collections::HashSet::with_capacity(quads.len() - 2);
+                    let mut seen: sunrise_core::fast_hash::FxHashSet<([[u32; 3]; 4], [[u32; 2]; 4])> = // LOOKUP
+                        sunrise_core::fast_hash::FxHashSet::with_capacity_and_hasher(quads.len() - 2, Default::default());
                     for i in 2..quads.len() {
                         let (pos, uv0, glint_uv) = extract(i);
                         let key = (pos, uv0);
@@ -2223,6 +2473,7 @@ pub(in crate::game) mod tests {
                     root,
                     super::super::execution_role::ExecutionRole::Client,
                     |game| {
+                        game.with_here(|game, lp| {
                         game.client
                             .client_pack
                             .item_renderer
@@ -2257,9 +2508,9 @@ pub(in crate::game) mod tests {
                             .unwrap();
 
                         let state_gui =
-                            game.resolve_item(&crystal, DisplayContext::Gui, None, 83245);
+                            game.resolve_item(lp, &crystal, DisplayContext::Gui, None, 83245);
                         let mut world_out = Vec::new();
-                        game.submit_item_world(&state_gui, eid_pose, 0xF0F0, &mut world_out);
+                        game.submit_item_world(lp, &state_gui, eid_pose, 0xF0F0, &mut world_out);
                         assert!(world_out.iter().all(|v| (v.layer & 0xFFFF) == 7));
                         let mut world_quads = Vec::new();
                         state_gui.submit(
@@ -2279,7 +2530,7 @@ pub(in crate::game) mod tests {
                         let ground_quads_want =
                             witness["contexts"]["ground"]["quads"].as_array().unwrap();
                         let state_ground =
-                            game.resolve_item(&crystal, DisplayContext::Ground, None, 83245);
+                            game.resolve_item(lp, &crystal, DisplayContext::Ground, None, 83245);
                         let mut unlit_out = Vec::new();
                         game.submit_item_unlit(
                             &state_ground,
@@ -2304,7 +2555,7 @@ pub(in crate::game) mod tests {
 
                         // GUI draw_item_model must not lose millis precision via `/ 1000.0 * 1000.0`.
                         let mut batch = HudBatch::scratch([64, 64]);
-                        game.draw_item_model(&mut batch, &crystal, 0.0, 0.0, 0);
+                        game.draw_item_model(lp, &mut batch, &crystal, 0.0, 0.0, 0);
                         let want_front = parse_quad(&eid_quads[0]["glint_uv_t123456_bits"]);
                         let mut seen = [false; 4];
                         for v in batch.vertices.iter().filter(|v| v.uv[0] >= 2.0) {
@@ -2322,7 +2573,7 @@ pub(in crate::game) mod tests {
                             );
                             seen[corner] = true;
                         }
-                        assert!(seen.into_iter().all(|ok| ok));
+                        assert!(seen.into_iter().all(|ok| ok)); // ORDER-FREE: all over a [bool; 4] array, not the set
 
                         // Enchanted shield in world submit must keep ENTITY_GLINT_TEXTURING (0.5).
                         let mut shield = ItemStack::new("minecraft:shield", 1);
@@ -2331,9 +2582,10 @@ pub(in crate::game) mod tests {
                             Some(sunrise_core::nbt::Tag::Byte(1)),
                         );
                         let state_shield =
-                            game.resolve_item(&shield, DisplayContext::Ground, None, 0);
+                            game.resolve_item(lp, &shield, DisplayContext::Ground, None, 0);
                         let mut shield_out = Vec::new();
                         game.submit_item_world(
+                            lp,
                             &state_shield,
                             glam::Mat4::IDENTITY,
                             0xF0F0,
@@ -2358,6 +2610,7 @@ pub(in crate::game) mod tests {
                             got_shield, want_shield,
                             "26.3 Game::submit_item_world enchanted shield"
                         );
+                    })
                     },
                 );
             },
@@ -2410,10 +2663,11 @@ pub(in crate::game) mod tests {
             root,
             ExecutionRole::Client,
             |game| {
+                game.with_here(|game, lp| {
                 let _server =
-                    crate::game::client_side::native_client_session::tests::logged_client(game);
+                    crate::game::client_side::native_client_session::tests::logged_client(game, lp);
                 game.client.settings.extras.dynamic_lights = true;
-                game.common.player = Some(sunrise_sim::motion::PlayerMotion::new(
+                lp.common.pl.player.set_live(sunrise_sim::motion::PlayerMotion::new(
                     game.common.motion,
                     Vec3::new(4.5, 64.0, 4.5),
                 ));
@@ -2423,7 +2677,8 @@ pub(in crate::game) mod tests {
                 let mut chunk = Chunk::empty(0, 0);
                 std::sync::Arc::make_mut(&mut chunk.sections[7]).light = Light::Uniform(0x03);
                 std::sync::Arc::make_mut(&mut chunk.sections[8]).light = Light::Uniform(0xB3);
-                game.common
+                lp.common
+                    .lv
                     .world
                     .chunks
                     .insert((0, 0), std::sync::Arc::new(chunk));
@@ -2470,9 +2725,9 @@ pub(in crate::game) mod tests {
                     .id("minecraft:item")
                     .unwrap();
 
-                let spawn_item = |game: &mut ClientGame<'_>, id: i32, uuid: u128, snbt: &str| {
+                let spawn_item = |game: &mut ClientGame<'_>, lp: &mut crate::game::ClientTurn, id: i32, uuid: u128, snbt: &str| {
                     let wire = encode_wire(game, snbt);
-                    game.handle_packet(C::AddEntity(play::AddEntity {
+                    game.handle_packet(lp, C::AddEntity(play::AddEntity {
                         id,
                         uuid,
                         kind: item_kind,
@@ -2484,27 +2739,47 @@ pub(in crate::game) mod tests {
                         data: 0,
                     }))
                     .unwrap();
-                    game.handle_packet(C::SetEntityData(play::SetEntityData {
+                    game.handle_packet(lp, C::SetEntityData(play::SetEntityData {
                         id,
                         values: vec![(ITEM_ENTITY_ITEM, serializer::ITEM_STACK, Value::Item(wire))],
                     }))
                     .unwrap();
                 };
 
-                let set_stack = |game: &mut ClientGame<'_>, id: i32, snbt: &str| {
+                let set_stack = |game: &mut ClientGame<'_>, lp: &mut crate::game::ClientTurn, id: i32, snbt: &str| {
                     let wire = encode_wire(game, snbt);
-                    game.handle_packet(C::SetEntityData(play::SetEntityData {
+                    game.handle_packet(lp, C::SetEntityData(play::SetEntityData {
                         id,
                         values: vec![(ITEM_ENTITY_ITEM, serializer::ITEM_STACK, Value::Item(wire))],
                     }))
                     .unwrap();
                 };
 
-                let lit_levels = |game: &ClientGame<'_>| {
-                    game.dynamic_light_sources(0.0)
+                let lit_levels = |game: &ClientGame<'_>, lp: &crate::game::ClientTurn| {
+                    game.dynamic_light_sources(lp, 0.0)
                         .filter(|(s, _)| s.level > 0)
                         .map(|(s, _)| s.level)
                         .collect::<Vec<u8>>()
+                };
+                let dropped_key = |game: &ClientGame<'_>, id: i32| {
+                    game.client
+                        .replicas
+                        .key_by_wire_i32(id)
+                        .expect("dropped item replica")
+                };
+                let dropped_run = |game: &ClientGame<'_>| [dropped_key(game, 510)];
+                let on_fire = |game: &ClientGame<'_>, lp: &crate::game::ClientTurn, id: i32| {
+                    let key = dropped_key(game, id);
+                    game.dropped_item_is_on_fire(key, lp.common.lv.bodies.items.get(key).unwrap())
+                };
+                let set_fire_ticks = |game: &mut ClientGame<'_>, id: i32, ticks: i32| {
+                    let key = dropped_key(game, id);
+                    let mut edit = game.client.replica_store.edit();
+                    {
+                        let (mut live, _) = edit.turn_view(key).unwrap();
+                        live.set_fire_ticks(ticks);
+                    }
+                    edit.commit();
                 };
                 // `fire_render::flames` for a 0.25 x 0.25 dropped item emits 2 quads (8 vertices).
                 const ITEM_FLAME_VERTICES: usize = 8;
@@ -2513,37 +2788,36 @@ pub(in crate::game) mod tests {
                 //    residual fire_ticks > 0 must stay at ambient light with 0 flames.
                 let mut additive = Vec::new();
                 let (empty_scene, _, _, _) =
-                    game.entity_geometry(camera, 0.0, None, Vec::new(), &mut additive);
-                spawn_item(
-                    game,
+                    game.entity_geometry(lp, camera, 0.0, None, Vec::new(), &mut additive);
+                spawn_item(game, lp,
                     510,
                     0x6827_0001,
                     r#"{id:"minecraft:netherite_sword",count:1}"#,
                 );
-                assert_eq!(game.common.entities.dropped.len(), 1);
+                assert_eq!(lp.common.lv.bodies.items.len(), 1);
                 additive.clear();
                 let (cold_scene, _, _, _) =
-                    game.entity_geometry(camera, 0.0, None, Vec::new(), &mut additive);
+                    game.entity_geometry(lp, camera, 0.0, None, Vec::new(), &mut additive);
 
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
+                game.handle_packet(lp, C::SetEntityData(play::SetEntityData {
                     id: 510,
                     values: vec![(0, serializer::BYTE, Value::Byte(0x01))],
                 }))
                 .unwrap();
-                assert!(!game.dropped_item_is_on_fire(&game.common.entities.dropped[0]));
-                assert!(lit_levels(game).is_empty());
+                assert!(!on_fire(game, lp, 510));
+                assert!(lit_levels(game, lp).is_empty());
                 let mut item_verts = Vec::new();
-                game.dropped_item_geometry(camera, 0.0, &mut item_verts, 0..1);
+                game.dropped_item_geometry(lp, camera, 0.0, &mut item_verts, &dropped_run(game));
                 assert!(!item_verts.is_empty());
                 assert!(item_verts.iter().all(
                     |v| (v.light & 0xFF) == eye_sky && ((v.light >> 8) & 0xFF) == ambient_block
                 ));
 
-                game.common.entities.dropped[0].fire_ticks = 80;
-                assert!(!game.dropped_item_is_on_fire(&game.common.entities.dropped[0]));
-                assert!(lit_levels(game).is_empty());
+                set_fire_ticks(game, 510, 80);
+                assert!(!on_fire(game, lp, 510));
+                assert!(lit_levels(game, lp).is_empty());
                 item_verts.clear();
-                game.dropped_item_geometry(camera, 0.0, &mut item_verts, 0..1);
+                game.dropped_item_geometry(lp, camera, 0.0, &mut item_verts, &dropped_run(game));
                 assert!(!item_verts.is_empty());
                 assert!(
                     item_verts
@@ -2552,21 +2826,20 @@ pub(in crate::game) mod tests {
                 );
                 additive.clear();
                 let (hot_resistant_scene, _, _, _) =
-                    game.entity_geometry(camera, 0.0, None, Vec::new(), &mut additive);
+                    game.entity_geometry(lp, camera, 0.0, None, Vec::new(), &mut additive);
                 assert_eq!(hot_resistant_scene.len(), cold_scene.len());
 
                 // 2. Replace stack on entity 510 with netherite_sword lacking damage_resistant:
                 //    synced FLAG_ONFIRE alone now lights at 15, emits BURNING, and draws 2 flame quads.
-                game.common.entities.dropped[0].fire_ticks = 0;
-                set_stack(
-                    game,
+                set_fire_ticks(game, 510, 0);
+                set_stack(game, lp,
                     510,
                     r#"{id:"minecraft:netherite_sword",count:1,components:{"!minecraft:damage_resistant":{}}}"#,
                 );
-                assert!(game.dropped_item_is_on_fire(&game.common.entities.dropped[0]));
-                assert_eq!(lit_levels(game), [BURNING]);
+                assert!(on_fire(game, lp, 510));
+                assert_eq!(lit_levels(game, lp), [BURNING]);
                 item_verts.clear();
-                game.dropped_item_geometry(camera, 0.0, &mut item_verts, 0..1);
+                game.dropped_item_geometry(lp, camera, 0.0, &mut item_verts, &dropped_run(game));
                 assert!(!item_verts.is_empty());
                 assert!(
                     item_verts
@@ -2599,7 +2872,7 @@ pub(in crate::game) mod tests {
                     };
                 additive.clear();
                 let (vulnerable_sword_scene, _, _, _) =
-                    game.entity_geometry(camera, 0.0, None, Vec::new(), &mut additive);
+                    game.entity_geometry(lp, camera, 0.0, None, Vec::new(), &mut additive);
                 assert_eq!(
                     vulnerable_sword_scene.len(),
                     cold_scene.len() + ITEM_FLAME_VERTICES
@@ -2626,19 +2899,20 @@ pub(in crate::game) mod tests {
                     .as_ref()
                     .clone();
                 let in_fire_id = {
+                    let built_in = sunrise_sim::mobs::DamageKind::built_in_type_ids();
                     let entries = dyn_with_heat
                         .registries
                         .entry("minecraft:damage_type".into())
                         .or_default();
-                    if let Some(pos) = entries
+                    for name in built_in {
+                        if !entries.iter().any(|(known, _)| known == name) {
+                            entries.push((name.into(), None));
+                        }
+                    }
+                    entries
                         .iter()
                         .position(|(name, _)| name == "minecraft:in_fire")
-                    {
-                        pos as i32
-                    } else {
-                        entries.push(("minecraft:in_fire".into(), None));
-                        (entries.len() - 1) as i32
-                    }
+                        .expect("in_fire is a built-in damage type") as i32
                 };
                 dyn_with_heat
                     .tags
@@ -2652,21 +2926,20 @@ pub(in crate::game) mod tests {
                     .or_default()
                     .insert("example:heat".into(), Vec::new());
 
-                game.set_registries(std::sync::Arc::new(dyn_with_heat))
+                game.set_registries(lp, std::sync::Arc::new(dyn_with_heat))
                     .unwrap();
                 assert!(
                     game.client.remote.as_ref().unwrap().fire_damage.is_some(),
                     "set_registries must populate cached fire_damage immediately"
                 );
-                set_stack(
-                    game,
+                set_stack(game, lp,
                     510,
                     r##"{id:"minecraft:stick",count:1,components:{"minecraft:damage_resistant":{types:"#example:heat"}}}"##,
                 );
-                assert!(!game.dropped_item_is_on_fire(&game.common.entities.dropped[0]));
-                assert!(lit_levels(game).is_empty());
+                assert!(!on_fire(game, lp, 510));
+                assert!(lit_levels(game, lp).is_empty());
                 item_verts.clear();
-                game.dropped_item_geometry(camera, 0.0, &mut item_verts, 0..1);
+                game.dropped_item_geometry(lp, camera, 0.0, &mut item_verts, &dropped_run(game));
                 assert!(!item_verts.is_empty());
                 assert!(
                     item_verts
@@ -2675,7 +2948,7 @@ pub(in crate::game) mod tests {
                 );
                 additive.clear();
                 let (tagged_stick_scene, _, _, _) =
-                    game.entity_geometry(camera, 0.0, None, Vec::new(), &mut additive);
+                    game.entity_geometry(lp, camera, 0.0, None, Vec::new(), &mut additive);
                 assert_eq!(
                     tagged_stick_scene.len(),
                     empty_scene.len() + item_verts.len()
@@ -2683,16 +2956,16 @@ pub(in crate::game) mod tests {
 
                 // Replacing the synced registry through `set_registries` (without any UpdateTags
                 // packet) must rebuild `fire_damage` immediately.
-                game.set_registries(std::sync::Arc::new(dyn_without_heat))
+                game.set_registries(lp, std::sync::Arc::new(dyn_without_heat))
                     .unwrap();
                 assert!(
-                    game.dropped_item_is_on_fire(&game.common.entities.dropped[0]),
+                    on_fire(game, lp, 510),
                     "set_registries replacement must rebuild cached fire_damage immediately"
                 );
 
                 // Play-state `UpdateTags` (even with zero mods) also refreshes `fire_damage` both
                 // when adding `in_fire` to `#example:heat` and when removing it.
-                game.remote_update_tags(&UpdateTags {
+                game.remote_update_tags(lp, &UpdateTags {
                     registries: vec![RegistryTags {
                         registry: "minecraft:damage_type".into(),
                         tags: vec![TagEntry {
@@ -2701,8 +2974,8 @@ pub(in crate::game) mod tests {
                         }],
                     }],
                 });
-                assert!(!game.dropped_item_is_on_fire(&game.common.entities.dropped[0]));
-                game.remote_update_tags(&UpdateTags {
+                assert!(!on_fire(game, lp, 510));
+                game.remote_update_tags(lp, &UpdateTags {
                     registries: vec![RegistryTags {
                         registry: "minecraft:damage_type".into(),
                         tags: vec![TagEntry {
@@ -2711,16 +2984,16 @@ pub(in crate::game) mod tests {
                         }],
                     }],
                 });
-                assert!(game.dropped_item_is_on_fire(&game.common.entities.dropped[0]));
+                assert!(on_fire(game, lp, 510));
 
                 // 4. Plain combustible stick on entity 510: lights at 15, emits BURNING, and draws
                 //    2 flame quads at eye-probe sky light, both for synced FLAG_ONFIRE (`fire_ticks=0`)
                 //    and for local `fire_ticks=80` with wire bit 0 clear.
-                set_stack(game, 510, r#"{id:"minecraft:stick",count:1}"#);
-                assert!(game.dropped_item_is_on_fire(&game.common.entities.dropped[0]));
-                assert_eq!(lit_levels(game), [BURNING]);
+                set_stack(game, lp, 510, r#"{id:"minecraft:stick",count:1}"#);
+                assert!(on_fire(game, lp, 510));
+                assert_eq!(lit_levels(game, lp), [BURNING]);
                 item_verts.clear();
-                game.dropped_item_geometry(camera, 0.0, &mut item_verts, 0..1);
+                game.dropped_item_geometry(lp, camera, 0.0, &mut item_verts, &dropped_run(game));
                 assert!(!item_verts.is_empty());
                 assert!(
                     item_verts
@@ -2729,7 +3002,7 @@ pub(in crate::game) mod tests {
                 );
                 additive.clear();
                 let (burning_stick_scene, _, _, _) =
-                    game.entity_geometry(camera, 0.0, None, Vec::new(), &mut additive);
+                    game.entity_geometry(lp, camera, 0.0, None, Vec::new(), &mut additive);
                 assert_eq!(
                     burning_stick_scene.len(),
                     tagged_stick_scene.len() + ITEM_FLAME_VERTICES
@@ -2742,16 +3015,16 @@ pub(in crate::game) mod tests {
 
                 // Local `fire_ticks=80` with wire bit 0 clear: must also light at 15, emit BURNING,
                 // and draw 2 flame quads at eye-probe sky light (`0xf0b0`, not feet sky `0xf000`).
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
+                game.handle_packet(lp, C::SetEntityData(play::SetEntityData {
                     id: 510,
                     values: vec![(0, serializer::BYTE, Value::Byte(0x00))],
                 }))
                 .unwrap();
-                game.common.entities.dropped[0].fire_ticks = 80;
-                assert!(game.dropped_item_is_on_fire(&game.common.entities.dropped[0]));
-                assert_eq!(lit_levels(game), [BURNING]);
+                set_fire_ticks(game, 510, 80);
+                assert!(on_fire(game, lp, 510));
+                assert_eq!(lit_levels(game, lp), [BURNING]);
                 let mut local_stick_verts = Vec::new();
-                game.dropped_item_geometry(camera, 0.0, &mut local_stick_verts, 0..1);
+                game.dropped_item_geometry(lp, camera, 0.0, &mut local_stick_verts, &dropped_run(game));
                 assert_eq!(local_stick_verts.len(), item_verts.len());
                 assert!(
                     local_stick_verts
@@ -2760,7 +3033,7 @@ pub(in crate::game) mod tests {
                 );
                 additive.clear();
                 let (local_burning_stick_scene, _, _, _) =
-                    game.entity_geometry(camera, 0.0, None, Vec::new(), &mut additive);
+                    game.entity_geometry(lp, camera, 0.0, None, Vec::new(), &mut additive);
                 assert_eq!(
                     local_burning_stick_scene.len(),
                     tagged_stick_scene.len() + ITEM_FLAME_VERTICES
@@ -2770,8 +3043,8 @@ pub(in crate::game) mod tests {
                     &local_burning_stick_scene[..ITEM_FLAME_VERTICES],
                     expected_flame_light,
                 );
-                game.common.entities.dropped[0].fire_ticks = 0;
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
+                set_fire_ticks(game, 510, 0);
+                game.handle_packet(lp, C::SetEntityData(play::SetEntityData {
                     id: 510,
                     values: vec![(0, serializer::BYTE, Value::Byte(0x01))],
                 }))
@@ -2784,14 +3057,14 @@ pub(in crate::game) mod tests {
                 game.client.settings.render_distance = 16;
                 game.client.settings.entity_distance = 1.0;
                 game.client.remote.as_mut().unwrap().view_distance = 16;
-                let item_pos = game.common.entities.dropped[0].core.position;
+                let item_pos = game.client.replica_store.base(dropped_key(game, 510)).unwrap().position();
                 let cam_inside = glam::DVec3::new(item_pos.x, item_pos.y, item_pos.z + 31.0);
                 let mut range_verts = Vec::new();
-                game.dropped_item_geometry(cam_inside, 0.0, &mut range_verts, 0..1);
+                game.dropped_item_geometry(lp, cam_inside, 0.0, &mut range_verts, &dropped_run(game));
                 assert_eq!(range_verts.len(), item_verts.len());
                 additive.clear();
                 let (inside_scene, _, _, _) =
-                    game.entity_geometry(cam_inside, 0.0, None, Vec::new(), &mut additive);
+                    game.entity_geometry(lp, cam_inside, 0.0, None, Vec::new(), &mut additive);
                 assert_flame_quads(
                     game,
                     &inside_scene[..ITEM_FLAME_VERTICES],
@@ -2802,14 +3075,14 @@ pub(in crate::game) mod tests {
                     let cam_far =
                         glam::DVec3::new(item_pos.x, item_pos.y, item_pos.z + far_distance);
                     range_verts.clear();
-                    game.dropped_item_geometry(cam_far, 0.0, &mut range_verts, 0..1);
+                    game.dropped_item_geometry(lp, cam_far, 0.0, &mut range_verts, &dropped_run(game));
                     assert!(
                         range_verts.is_empty(),
                         "live item model must cull at distance {far_distance}"
                     );
                     additive.clear();
                     let (far_scene, _, _, _) =
-                        game.entity_geometry(cam_far, 0.0, None, Vec::new(), &mut additive);
+                        game.entity_geometry(lp, cam_far, 0.0, None, Vec::new(), &mut additive);
                     assert_eq!(
                         far_scene.len(),
                         empty_scene.len(),
@@ -2823,15 +3096,15 @@ pub(in crate::game) mod tests {
                 //    submits past 64 blocks (`ItemPickupParticleGroup`), and still draws flames
                 //    for an empty model installed before pickup.
                 let local_player = game.client.remote.as_ref().unwrap().entity_id;
-                set_stack(game, 510, r#"{id:"minecraft:stick",count:2}"#);
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
+                set_stack(game, lp, 510, r#"{id:"minecraft:stick",count:2}"#);
+                game.handle_packet(lp, C::SetEntityData(play::SetEntityData {
                     id: 510,
                     values: vec![(0, serializer::BYTE, Value::Byte(0x41))],
                 }))
                 .unwrap();
                 game.client.glowing_vertices.borrow_mut().clear();
                 let mut glowing_live = Vec::new();
-                game.dropped_item_geometry(camera, 0.0, &mut glowing_live, 0..1);
+                game.dropped_item_geometry(lp, camera, 0.0, &mut glowing_live, &dropped_run(game));
                 let stick_model_len = glowing_live.len();
                 assert!(
                     !game.client.glowing_vertices.borrow().is_empty(),
@@ -2841,27 +3114,27 @@ pub(in crate::game) mod tests {
                 // Pick up one item from the glowing stack of two while entity 510 still survives
                 // and remains in `remote.glowing`: drawing the pickup particle before
                 // `RemoveEntities` would still emit outline vertices if it looked up live glow.
-                game.handle_packet(C::TakeItemEntity(play::TakeItemEntity {
+                game.handle_packet(lp, C::TakeItemEntity(play::TakeItemEntity {
                     item: 510,
                     player: local_player,
                     amount: 1,
                 }))
                 .unwrap();
-                set_stack(game, 510, r#"{id:"minecraft:stick",count:1}"#);
-                game.tick_pickups();
+                set_stack(game, lp, 510, r#"{id:"minecraft:stick",count:1}"#);
+                game.tick_pickups(lp);
                 assert!(
                     game.client.remote.as_ref().unwrap().glowing.contains(&510),
                     "surviving stack must remain glowing before RemoveEntities"
                 );
                 let mut survivor_live = Vec::new();
-                game.dropped_item_geometry(camera, 0.0, &mut survivor_live, 0..1);
+                game.dropped_item_geometry(lp, camera, 0.0, &mut survivor_live, &dropped_run(game));
                 assert!(
                     !game.client.glowing_vertices.borrow().is_empty(),
                     "surviving live glowing dropped item must still emit outline vertices"
                 );
                 game.client.glowing_vertices.borrow_mut().clear();
                 let mut pre_remove_pickup = Vec::new();
-                game.client_particle_geometry(camera, 0.0, 70.0, None, &mut pre_remove_pickup);
+                game.client_particle_geometry(lp, camera, 0.0, 70.0, None, &mut pre_remove_pickup);
                 assert!(
                     game.client.glowing_vertices.borrow().is_empty(),
                     "pickup particle must clear outlineColor even while source entity still glows"
@@ -2871,23 +3144,23 @@ pub(in crate::game) mod tests {
                     stick_model_len + ITEM_FLAME_VERTICES
                 );
 
-                game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![510] }))
+                game.handle_packet(lp, C::RemoveEntities(play::RemoveEntities { ids: vec![510] }))
                     .unwrap();
-                assert!(game.common.entities.dropped.is_empty());
+                assert!(lp.common.lv.bodies.items.is_empty());
 
                 // Entity pass no longer emits stray pickup flames.
                 additive.clear();
                 let (pickup_entity_scene, _, _, _) =
-                    game.entity_geometry(camera, 0.0, None, Vec::new(), &mut additive);
+                    game.entity_geometry(lp, camera, 0.0, None, Vec::new(), &mut additive);
                 assert_eq!(pickup_entity_scene.len(), empty_scene.len());
 
                 // Darken the source cell after capture so re-sampling world light would fail.
-                if let Some(chunk) = game.common.world.chunks.get_mut(&(0, 0)) {
+                if let Some(chunk) = lp.common.lv.world.chunks.get_mut(&(0, 0)) {
                     std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(chunk).sections[8])
                         .light = Light::Uniform(0x00);
                 }
                 let mut pickup_verts = Vec::new();
-                game.client_particle_geometry(camera, 0.0, 70.0, None, &mut pickup_verts);
+                game.client_particle_geometry(lp, camera, 0.0, 70.0, None, &mut pickup_verts);
                 assert!(
                     game.client.glowing_vertices.borrow().is_empty(),
                     "pickup particle must clear outlineColor like vanilla ItemPickupParticle"
@@ -2904,8 +3177,7 @@ pub(in crate::game) mod tests {
                 // Beyond 64 blocks, `ItemPickupParticleGroup` still submits both the pickup model
                 // and its flames together (no pickup-only 64-block cutoff).
                 let mut far_pickup_verts = Vec::new();
-                game.client_particle_geometry(
-                    camera + glam::DVec3::new(0.0, 0.0, 80.0),
+                game.client_particle_geometry(lp, camera + glam::DVec3::new(0.0, 0.0, 80.0),
                     0.0,
                     70.0,
                     None,
@@ -2930,7 +3202,7 @@ pub(in crate::game) mod tests {
                 // An empty item model installed BEFORE pickup (`TakeItemEntity`) still submits
                 // 0 model vertices and 2 flame quads (`EntityRenderDispatcher.submit` draws fire
                 // independently of `ItemEntityRenderer.submit`).
-                if let Some(chunk) = game.common.world.chunks.get_mut(&(0, 0)) {
+                if let Some(chunk) = lp.common.lv.world.chunks.get_mut(&(0, 0)) {
                     std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(chunk).sections[8])
                         .light = Light::Uniform(0xB3);
                 }
@@ -2946,23 +3218,23 @@ pub(in crate::game) mod tests {
                         .unwrap(),
                     );
                 game.common.pack.item_models = std::sync::Arc::clone(&renderer.models);
-                spawn_item(game, 511, 0x6827_0011, r#"{id:"minecraft:stick",count:1}"#);
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
+                spawn_item(game, lp, 511, 0x6827_0011, r#"{id:"minecraft:stick",count:1}"#);
+                game.handle_packet(lp, C::SetEntityData(play::SetEntityData {
                     id: 511,
                     values: vec![(0, serializer::BYTE, Value::Byte(0x01))],
                 }))
                 .unwrap();
-                game.handle_packet(C::TakeItemEntity(play::TakeItemEntity {
+                game.handle_packet(lp, C::TakeItemEntity(play::TakeItemEntity {
                     item: 511,
                     player: local_player,
                     amount: 1,
                 }))
                 .unwrap();
-                game.tick_pickups();
-                game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![511] }))
+                game.tick_pickups(lp);
+                game.handle_packet(lp, C::RemoveEntities(play::RemoveEntities { ids: vec![511] }))
                     .unwrap();
                 let mut empty_model_pickup = Vec::new();
-                game.client_particle_geometry(camera, 0.0, 70.0, None, &mut empty_model_pickup);
+                game.client_particle_geometry(lp, camera, 0.0, 70.0, None, &mut empty_model_pickup);
                 assert_eq!(empty_model_pickup.len(), ITEM_FLAME_VERTICES);
                 assert_flame_quads(game, &empty_model_pickup, expected_flame_light);
                 game.client.pickups.0.live.clear();
@@ -2981,29 +3253,246 @@ pub(in crate::game) mod tests {
                 //    mod API agree for both burnable and fire-immune stacks.
                 let neg_id = i32::MIN + 7;
                 let neg_uuid = 0x6827_0002_u128;
-                spawn_item(game, neg_id, neg_uuid, r#"{id:"minecraft:stick",count:1}"#);
-                game.handle_packet(C::SetEntityData(play::SetEntityData {
+                spawn_item(game, lp, neg_id, neg_uuid, r#"{id:"minecraft:stick",count:1}"#);
+                game.handle_packet(lp, C::SetEntityData(play::SetEntityData {
                     id: neg_id,
                     values: vec![(0, serializer::BYTE, Value::Byte(0x01))],
                 }))
                 .unwrap();
-                assert!(game.dropped_item_is_on_fire(&game.common.entities.dropped[0]));
-                let epoch = game.common.native_lifecycle.epoch().unwrap();
-                let entity_ref = mod_api::EntityRef::new(epoch, neg_id as u32);
+                assert!(on_fire(game, lp, neg_id));
+                let entity_ref = game.client_entity_ref_by_wire(neg_id as u32).unwrap();
                 assert_eq!(
-                    game.native_client_entity_target(entity_ref),
+                    game.native_client_entity_target(lp, entity_ref),
                     Some(
                         sunrise_gameplay_common::game::commands_common::Target::Item(neg_id as u32)
                     )
                 );
-                assert_eq!(game.entity_is_on_fire(entity_ref), Some(true));
-                set_stack(
-                    game,
+                assert_eq!(game.entity_is_on_fire(lp, entity_ref), Some(true));
+                set_stack(game, lp,
                     neg_id,
                     r#"{id:"minecraft:stick",count:1,components:{"minecraft:damage_resistant":{types:"minecraft:in_fire"}}}"#,
                 );
-                assert!(!game.dropped_item_is_on_fire(&game.common.entities.dropped[0]));
-                assert_eq!(game.entity_is_on_fire(entity_ref), Some(false));
+                assert!(!on_fire(game, lp, neg_id));
+                assert_eq!(game.entity_is_on_fire(lp, entity_ref), Some(false));
+            })
+            },
+        );
+    }
+
+    /// Spawns a dropped item through the packets a server sends and returns its replica key.
+    fn spawn_dropped_item(
+        game: &mut crate::game::ClientGame<'_>,
+        lp: &mut crate::game::ClientTurn,
+        id: i32,
+        at: Vec3,
+        snbt: &str,
+    ) -> sunrise_sim::store::key::EntityKey {
+        use sunrise_core::vanilla_bytes::Writer;
+        use sunrise_protocol::{
+            buf::{Codec as _, Reader},
+            entity_data::{ITEM_ENTITY_ITEM, Value, serializer},
+            item::Slot,
+            packets::play::{self, Clientbound as C},
+        };
+
+        let stack = sunrise_sim::item_data::parse_stack(snbt).unwrap().unwrap();
+        let remote = game.client.remote.as_ref().unwrap();
+        let wire = sunrise_sim::item_sync::net_stack::stack_to_network(
+            |name| {
+                remote
+                    .builtin
+                    .get("minecraft:item")
+                    .and_then(|ids| ids.id(name))
+                    .unwrap_or(0)
+            },
+            |registry, name| {
+                remote
+                    .builtin
+                    .get(registry)
+                    .and_then(|ids| ids.id(name))
+                    .or_else(|| remote.registries.id(registry, name))
+            },
+            &Some(stack),
+        );
+        let mut writer = Writer::new();
+        Slot::write(&wire, &mut writer);
+        let mut reader = Reader::new(&writer.data);
+        let wire = Slot::read(&mut reader).unwrap();
+        assert_eq!(reader.remaining(), 0);
+        let kind = remote
+            .builtin
+            .get("minecraft:entity_type")
+            .unwrap()
+            .id("minecraft:item")
+            .unwrap();
+        game.handle_packet(
+            lp,
+            C::AddEntity(play::AddEntity {
+                id,
+                uuid: 0x6827_1000 + u128::from(id as u32),
+                kind,
+                position: [at.x, at.y, at.z],
+                velocity: [0.0; 3],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 0,
+            }),
+        )
+        .unwrap();
+        game.handle_packet(
+            lp,
+            C::SetEntityData(play::SetEntityData {
+                id,
+                values: vec![(ITEM_ENTITY_ITEM, serializer::ITEM_STACK, Value::Item(wire))],
+            }),
+        )
+        .unwrap();
+        game.client
+            .replicas
+            .key_by_wire_i32(id)
+            .expect("dropped item replica")
+    }
+
+    /// #7227: pickups replay their captured model within a resource generation and clear on pack reload.
+    #[test]
+    #[ignore = "daily"]
+    fn pickup_particle_keeps_the_item_model_resolved_when_it_was_taken() {
+        use crate::game::ClientGame;
+        use sunrise_gameplay_common::game::execution_role::ExecutionRole;
+        use sunrise_protocol::packets::play::{self, Clientbound as C};
+
+        let root = crate::prepared_test_root::prepared_root(&[
+            sunrise_core::prepared_test_support::STREAMING_INPUTS,
+            sunrise_core::prepared_test_support::SERVER_INPUTS,
+            &["entity-models.json", "gameplay-facts.json"],
+        ]);
+        crate::game::native_entity_refs::tests::with_game_role_client(
+            root,
+            ExecutionRole::Client,
+            |game| {
+                game.with_here(|game, lp| {
+                    let _server =
+                        crate::game::client_side::native_client_session::tests::logged_client(
+                            game, lp,
+                        );
+                    lp.common
+                        .pl
+                        .player
+                        .set_live(sunrise_sim::motion::PlayerMotion::new(
+                            game.common.motion,
+                            Vec3::new(4.5, 64.0, 4.5),
+                        ));
+                    let local_player = game.client.remote.as_ref().unwrap().entity_id;
+                    let at = Vec3::new(4.5, 63.9, 4.5);
+                    let camera = glam::DVec3::new(4.5, 65.0, 7.5);
+                    let stick = r#"{id:"minecraft:stick",count:1}"#;
+
+                    let install_stick_model = |game: &mut ClientGame<'_>, json: &str| {
+                        let renderer =
+                            std::sync::Arc::get_mut(&mut game.client.client_pack.item_renderer)
+                                .unwrap();
+                        std::sync::Arc::make_mut(&mut renderer.models)
+                            .definitions
+                            .insert(
+                                "minecraft:stick".into(),
+                                sunrise_assets::item_model::ClientItem::from_json(json).unwrap(),
+                            );
+                        game.common.pack.item_models = std::sync::Arc::clone(&renderer.models);
+                    };
+
+                    install_stick_model(
+                        game,
+                        r#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#,
+                    );
+                    let first = spawn_dropped_item(game, lp, 620, at, stick);
+                    let mut captured = Vec::new();
+                    game.dropped_item_geometry(lp, camera, 0.0, &mut captured, &[first]);
+                    assert!(!captured.is_empty(), "the stick model must draw");
+
+                    // `handleTakeItemEntity` extracts the render state here, before the stack shrinks.
+                    game.handle_packet(
+                        lp,
+                        C::TakeItemEntity(play::TakeItemEntity {
+                            item: 620,
+                            player: local_player,
+                            amount: 1,
+                        }),
+                    )
+                    .unwrap();
+                    game.tick_pickups(lp);
+                    game.handle_packet(
+                        lp,
+                        C::RemoveEntities(play::RemoveEntities { ids: vec![620] }),
+                    )
+                    .unwrap();
+
+                    // The same stack now resolves the empty model: a live item proves the pack changed.
+                    install_stick_model(game, r#"{"model":{"type":"minecraft:empty"}}"#);
+                    let second = spawn_dropped_item(game, lp, 621, at, stick);
+                    let mut live_later = Vec::new();
+                    game.dropped_item_geometry(lp, camera, 0.0, &mut live_later, &[second]);
+                    assert!(
+                        live_later.is_empty(),
+                        "a live item must resolve the pack's current model"
+                    );
+
+                    let mut pickup = Vec::new();
+                    game.pickup_item_geometry(lp, camera, 0.0, &mut pickup);
+                    assert_eq!(
+                        pickup.len(),
+                        captured.len(),
+                        "the pickup submits the model captured at TakeItemEntity"
+                    );
+                    assert!(!pickup.is_empty());
+
+                    // Queue a second pending pickup alongside the live one, then reload packs.
+                    spawn_dropped_item(game, lp, 622, at, stick);
+                    game.handle_packet(
+                        lp,
+                        C::TakeItemEntity(play::TakeItemEntity {
+                            item: 622,
+                            player: local_player,
+                            amount: 1,
+                        }),
+                    )
+                    .unwrap();
+                    let listeners = game.register_client_reload_listeners(
+                        lp,
+                        &game
+                            .capture_candidate_settings(&game.options.resources)
+                            .unwrap(),
+                    );
+                    let staged = crate::game::client_side::packs::stage_pack(
+                        &game.options.resources,
+                        &[],
+                        &[],
+                        &game.mods,
+                        listeners,
+                        &[],
+                        &game.pack.assets,
+                        &game.res,
+                        game.client_res(),
+                        &game.client.client_pack.context,
+                        false,
+                        false,
+                        &sunrise_gameplay_common::game::Progress::new(),
+                    )
+                    .unwrap();
+                    game.apply_staged_pack(lp, staged).unwrap();
+                    let mut after_reload = Vec::new();
+                    game.pickup_item_geometry(lp, camera, 0.0, &mut after_reload);
+                    assert!(
+                        after_reload.is_empty(),
+                        "active pickup clears on pack reload"
+                    );
+                    game.tick_pickups(lp);
+                    game.pickup_item_geometry(lp, camera, 0.0, &mut after_reload);
+                    assert!(
+                        after_reload.is_empty(),
+                        "pending pickup clears on pack reload"
+                    );
+                });
             },
         );
     }

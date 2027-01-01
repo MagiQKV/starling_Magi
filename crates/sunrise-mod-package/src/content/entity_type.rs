@@ -1,11 +1,12 @@
-use super::LIVING_TEMPLATES;
 use super::entity_sounds::EntitySounds;
+use super::{ARROW_TEMPLATE, LIVING_TEMPLATES};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
 /// an entity type the mod adds: a copy of a vanilla template's. A thrown one
-/// is thrown from `item` and drawn as it; a living one is its template's mob
-/// with other `attributes`.
+/// is thrown from `item` and drawn as it; an arrow is shot as `item` and
+/// drawn with its own texture; a living one is its template's mob with other
+/// `attributes`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct EntityType {
@@ -22,13 +23,18 @@ pub struct EntityType {
     pub shadow_radius: Option<f32>,
     #[serde(default, deserialize_with = "deserialize_shadow")]
     pub shadow_strength: Option<f32>,
-    /// a thrown type's: one of the mod's own items, which throws it. A
-    /// living type has none.
+    /// a thrown type's: one of the mod's own items, which throws it; an
+    /// arrow's: the mod's own item that is it as ammo and that picking it up
+    /// gives. A living type has none.
     #[serde(default)]
     pub item: Option<String>,
     /// a thrown type's: what a hit deals to an entity, as `thrown` damage.
     #[serde(default)]
     pub damage: f32,
+    /// an arrow's `AbstractArrow.baseDamage`, which its speed multiplies on
+    /// a hit; omitted is vanilla's 2.0.
+    #[serde(default)]
+    pub base_damage: Option<f64>,
     /// a living type's default attribute values that differ from its
     /// template's, by attribute id (`minecraft:max_health`): the template's
     /// own attributes only, checked against its row in `entity-types.json`
@@ -90,6 +96,10 @@ impl EntityType {
     /// whether the type copies a living mob ([`LIVING_TEMPLATES`]).
     pub fn is_living(&self) -> bool {
         LIVING_TEMPLATES.contains(&self.template.as_str())
+    }
+    /// whether the type copies the arrow ([`ARROW_TEMPLATE`]).
+    pub fn is_arrow(&self) -> bool {
+        self.template == ARROW_TEMPLATE
     }
 }
 

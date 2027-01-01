@@ -284,6 +284,7 @@ impl Profile {
                 .as_ref()
                 .map(|s| s.bytes)
                 .or_else(|| alone.and_then(|s| Some(std::fs::metadata(&s.path).ok()?.len()))),
+            gpu: client.as_ref().map(|_| self.gpu),
         }
     }
 
@@ -428,14 +429,16 @@ impl ClientGame<'_> {
     /// `profile [client|server] start|stop|status|mark`; None while a `stop` waits for its file.
     pub(in crate::game::client_side) fn profile_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         words: &[&str],
         reply: &Sender<String>,
     ) -> Result<Option<serde_json::Value>> {
-        self.run_profile(words, reply, Trigger::Ctl)
+        self.run_profile(lp, words, reply, Trigger::Ctl)
     }
 
     pub(in crate::game::client_side) fn run_profile(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         words: &[&str],
         reply: &Sender<String>,
         trigger: Trigger,
@@ -444,19 +447,23 @@ impl ClientGame<'_> {
         match parsed.request {
             Request::Start(options) => {
                 if parsed.side == Some(ProfileSide::Server) && self.client.integrated.is_none() {
-                    return self.start_remote_only(&options, reply);
+                    return self.start_remote_only(lp, &options, reply);
                 }
-                let started = self.start_profile(parsed.side, &options, trigger)?;
+                let started = self.start_profile(lp, parsed.side, &options, trigger)?;
                 json_of(&started)
             }
             Request::Stop { bench } => {
                 match self.client.profile.stop_route(parsed.side)? {
                     StopRoute::Window => {
                         let bench = bench.map(|path| read_bench(&path)).transpose()?;
-                        self.stop_profile_with(StopReason::Normal, bench.into_iter().collect())?;
+                        self.stop_profile_with(
+                            lp,
+                            StopReason::Normal,
+                            bench.into_iter().collect(),
+                        )?;
                         self.client.profile.reply = Some(reply.clone());
                     }
-                    StopRoute::Remote => self.stop_remote_only(reply)?,
+                    StopRoute::Remote => self.stop_remote_only(lp, reply)?,
                     StopRoute::ServerOnly => {
                         let integrated = self.client.integrated.as_ref().ok_or(NO_CAPTURE)?;
                         let reply = reply.clone();
@@ -510,6 +517,7 @@ impl ClientGame<'_> {
     /// `trace [FILE [SECONDS] | stop]`: a timeline-only capture written to FILE; None while a `stop` waits for its file.
     pub(in crate::game::client_side) fn trace_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         words: &[&str],
         reply: &Sender<String>,
     ) -> Result<Option<serde_json::Value>> {
@@ -523,7 +531,7 @@ impl ClientGame<'_> {
                 if self.client.profile.trace_file.is_none() {
                     return Err("no trace is being written".into());
                 }
-                self.stop_profile(StopReason::Normal)?;
+                self.stop_profile(lp, StopReason::Normal)?;
                 self.client.profile.reply = Some(reply.clone());
                 Ok(None)
             }
@@ -535,7 +543,7 @@ impl ClientGame<'_> {
                     file: Some(PathBuf::from(file)),
                     ..StartOptions::default()
                 };
-                self.start_profile(None, &options, Trigger::Ctl)
+                self.start_profile(lp, None, &options, Trigger::Ctl)
                     .map_err(|e| format!("trace {file}: {e}"))?;
                 json_of(&Traced {
                     ok: true,
@@ -568,6 +576,7 @@ impl ClientGame<'_> {
 
     pub(in crate::game::client_side) fn start_profile(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         side: Option<ProfileSide>,
         options: &StartOptions,
         trigger: Trigger,
@@ -576,7 +585,7 @@ impl ClientGame<'_> {
             return Err("a capture is already running or still being saved".into());
         }
         if side == Some(ProfileSide::Server) {
-            return self.start_server_only(options, trigger);
+            return self.start_server_only(lp, options, trigger);
         }
         let trigger = if trigger == Trigger::Ctl && self.common.options.benchmark.is_some() {
             Trigger::Benchmark
@@ -602,7 +611,7 @@ impl ClientGame<'_> {
             Vec::new(),
         )?;
         if trigger == Trigger::Command && self.client.profile.perf.rttime_wall_only() {
-            self.notify(lines::rttime_wall_only());
+            self.notify(lp, lines::rttime_wall_only());
         }
         self.client.profile.remote_samples_missing = false;
         self.client.profile.started_by = trigger;
@@ -617,7 +626,7 @@ impl ClientGame<'_> {
         };
         self.join_server_capture();
         if side.is_none() {
-            self.join_remote_server(options);
+            self.join_remote_server(lp, options);
         }
         log::info!("Sunrise: profiling the client to {}", path.display());
         Ok(Started {
@@ -639,6 +648,7 @@ impl ClientGame<'_> {
     /// `profile server start` in single player: the server thread writes a file of its own.
     pub(in crate::game::client_side) fn start_server_only(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         options: &StartOptions,
         trigger: Trigger,
     ) -> Result<Started> {
@@ -660,7 +670,7 @@ impl ClientGame<'_> {
             .ask(|reply| OwnerRequest::StartServerCapture(target, handoff, Some(reply)))
             .ok_or(NO_ANSWER)??;
         if trigger == Trigger::Command && rttime_wall_only {
-            self.notify(lines::rttime_wall_only());
+            self.notify(lp, lines::rttime_wall_only());
         }
         let started = Started {
             ok: true,
@@ -703,12 +713,17 @@ impl ClientGame<'_> {
     }
 
     /// Ends the window's capture and, when the server thread joined it, the server's side too.
-    pub(in crate::game::client_side) fn stop_profile(&mut self, reason: StopReason) -> Result<()> {
-        self.stop_profile_with(reason, Vec::new())
+    pub(in crate::game::client_side) fn stop_profile(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        reason: StopReason,
+    ) -> Result<()> {
+        self.stop_profile_with(lp, reason, Vec::new())
     }
 
     pub(in crate::game::client_side) fn stop_profile_with(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         reason: StopReason,
         bench: Vec<BenchResult>,
     ) -> Result<()> {
@@ -727,7 +742,7 @@ impl ClientGame<'_> {
         if server && let Some(integrated) = &self.client.integrated {
             integrated.tell(OwnerRequest::StopServerCapture(reason, None));
         }
-        self.stop_joined_server();
+        self.stop_joined_server(lp);
         self.client.profile.link = ServerLink::Off;
         self.client.profile.gpu = GpuSwitch::Off;
         Ok(())
@@ -740,8 +755,14 @@ impl ClientGame<'_> {
         gpu_readout(self.client.profile.gpu, self.client.renderer.0.as_deref())
     }
 
-    fn profiler_syntax_failure(&mut self, e: &CommandError, command: &str) {
+    fn profiler_syntax_failure(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        e: &CommandError,
+        command: &str,
+    ) {
         self.client_system_message(
+            lp,
             sunrise_gameplay_common::game::commands_common::formatted_command_failure(
                 e.message.clone(),
                 None,
@@ -753,6 +774,7 @@ impl ClientGame<'_> {
             )
         {
             self.client_system_message(
+                lp,
                 sunrise_gameplay_common::game::commands_common::formatted_command_failure(
                     context, None,
                 ),
@@ -761,7 +783,11 @@ impl ClientGame<'_> {
     }
 
     /// `/profiler start|stop|status|mark`: the requests of `sunrise-ctl profile`, answered in chat.
-    pub(in crate::game::client_side) fn profiler_chat(&mut self, args: &str) {
+    pub(in crate::game::client_side) fn profiler_chat(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        args: &str,
+    ) {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
         let parse = tree.parse(&line, &Registries::default());
@@ -777,21 +803,21 @@ impl ClientGame<'_> {
                     _ => None,
                 },
             ),
-            Err(e) => return self.profiler_syntax_failure(&e, &line),
+            Err(e) => return self.profiler_syntax_failure(lp, &e, &line),
         };
         if let Some(job) = match literals.get(1).map(String::as_str) {
             Some("open") => Some(Job::Open),
             Some("share") => Some(Job::Share),
             _ => None,
         } {
-            self.profiler_job(job, id.as_deref());
+            self.profiler_job(lp, job, id.as_deref());
             return;
         }
         let owned = profiler_words(&literals, name.as_deref());
         let words: Vec<&str> = owned.iter().map(String::as_str).collect();
         let parsed = match request::parse(&words) {
             Ok(parsed) => parsed,
-            Err(e) => return self.notify(lines::error(&e.to_string())),
+            Err(e) => return self.notify(lp, lines::error(&e.to_string())),
         };
         let running = self.client.profile.status().capturing;
         let idle_answer = match parsed.request {
@@ -800,7 +826,7 @@ impl ClientGame<'_> {
             _ => false,
         };
         if idle_answer {
-            self.profiler_status();
+            self.profiler_status(lp);
             return;
         }
         let stopping = matches!(parsed.request, Request::Stop { .. });
@@ -808,38 +834,46 @@ impl ClientGame<'_> {
             self.client.profile.stopped_after = self.client.profile.status().elapsed_s;
         }
         let (reply, answer) = std::sync::mpsc::channel();
-        match self.run_profile(&words, &reply, Trigger::Command) {
+        match self.run_profile(lp, &words, &reply, Trigger::Command) {
             Ok(None) => {
                 if stopping {
-                    self.profiler_work(Working::Saving);
+                    self.profiler_work(lp, Working::Saving);
                 }
                 self.client.profile.chat_answer = Some(answer);
             }
             Ok(Some(_)) => match parsed.request {
-                Request::Start(_) => self.notify(lines::started(parsed.side)),
-                Request::Status => self.profiler_status(),
-                Request::Mark(name) => self.notify(lines::marked(&name)),
+                Request::Start(_) => self.notify(lp, lines::started(parsed.side)),
+                Request::Status => self.profiler_status(lp),
+                Request::Mark(name) => self.notify(lp, lines::marked(&name)),
                 Request::Stop { .. } | Request::Open(_) | Request::Share(_) => {}
             },
-            Err(e) => self.notify(lines::error(&e.to_string())),
+            Err(e) => self.notify(lp, lines::error(&e.to_string())),
         }
     }
 
     /// Puts `notice` in the chat history or on the action bar.
-    pub(in crate::game::client_side) fn notify(&mut self, notice: Notice) {
+    pub(in crate::game::client_side) fn notify(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        notice: Notice,
+    ) {
         match notice {
-            Notice::Chat(line) => self.client_system_message(line),
+            Notice::Chat(line) => self.client_system_message(lp, line),
             Notice::Bar(line) => self.set_hud_overlay(line),
         }
     }
 
     /// Shows the notice for `working` now and again every [`PROGRESS_EVERY`] until [`Game::profiler_done`].
-    pub(in crate::game::client_side) fn profiler_work(&mut self, working: Working) {
+    pub(in crate::game::client_side) fn profiler_work(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        working: Working,
+    ) {
         self.client.profile.progress = Some(Progress {
             working,
             due: Instant::now() + PROGRESS_EVERY,
         });
-        self.notify(Self::progress_notice(working));
+        self.notify(lp, Self::progress_notice(working));
     }
 
     pub(in crate::game::client_side) fn progress_notice(working: Working) -> Notice {
@@ -861,7 +895,7 @@ impl ClientGame<'_> {
         }
     }
 
-    pub(in crate::game::client_side) fn poll_progress(&mut self) {
+    pub(in crate::game::client_side) fn poll_progress(&mut self, lp: &mut crate::game::ClientTurn) {
         let Some(progress) = &mut self.client.profile.progress else {
             return;
         };
@@ -870,30 +904,41 @@ impl ClientGame<'_> {
         }
         progress.due += PROGRESS_EVERY;
         let working = progress.working;
-        self.notify(Self::progress_notice(working));
+        self.notify(lp, Self::progress_notice(working));
     }
 
-    pub(in crate::game::client_side) fn profiler_status(&mut self) {
+    pub(in crate::game::client_side) fn profiler_status(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let status = self.client.profile.status();
-        self.notify(lines::status(
-            &status.sides,
-            status.elapsed_s.filter(|_| status.capturing),
-        ));
+        self.notify(
+            lp,
+            lines::status(&status.sides, status.elapsed_s.filter(|_| status.capturing)),
+        );
     }
 
     /// A capture from chat that asked for both sides, told the server refused to join it.
-    pub(in crate::game::client_side) fn profiler_client_only(&mut self, why: &str) {
+    pub(in crate::game::client_side) fn profiler_client_only(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        why: &str,
+    ) {
         if self.client.profile.started_by == Trigger::Command {
-            self.notify(lines::client_only(why));
+            self.notify(lp, lines::client_only(why));
         }
     }
 
-    pub(in crate::game::client_side) fn profiler_saved(&mut self, path: &str) {
+    pub(in crate::game::client_side) fn profiler_saved(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        path: &str,
+    ) {
         let full = sunrise_level::logging::game_home().join(path);
         self.client.profile.last_capture = Some(full.clone());
         let secs = self.client.profile.stopped_after.take().unwrap_or_default();
         let can_open_and_share = sunrise_hooks::engine::captures().is_some();
-        self.notify(lines::saved(secs, &full, path, can_open_and_share));
+        self.notify(lp, lines::saved(secs, &full, path, can_open_and_share));
     }
 
     pub(in crate::game::client_side) fn capture_named(
@@ -912,17 +957,27 @@ impl ClientGame<'_> {
     }
 
     /// `/profiler open|share [ID]`: runs the captures hook on a saved capture, off the game thread.
-    pub(in crate::game::client_side) fn profiler_job(&mut self, job: Job, id: Option<&str>) {
+    pub(in crate::game::client_side) fn profiler_job(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        job: Job,
+        id: Option<&str>,
+    ) {
         if sunrise_hooks::engine::captures().is_none() {
-            return self.notify(lines::unavailable());
+            return self.notify(lp, lines::unavailable());
         }
         match self.capture_named(id) {
-            Ok(path) => self.queue_profile_job(path, job),
-            Err(refused) => self.notify(refused),
+            Ok(path) => self.queue_profile_job(lp, path, job),
+            Err(refused) => self.notify(lp, refused),
         }
     }
 
-    pub(in crate::game::client_side) fn queue_profile_job(&mut self, path: PathBuf, job: Job) {
+    pub(in crate::game::client_side) fn queue_profile_job(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        path: PathBuf,
+        job: Job,
+    ) {
         let queued = self
             .client
             .profile
@@ -938,12 +993,15 @@ impl ClientGame<'_> {
         if !queued && !active {
             self.client.profile.jobs.push_back((path, job));
             if job == Job::Share {
-                self.profiler_work(Working::Uploading);
+                self.profiler_work(lp, Working::Uploading);
             }
         }
     }
 
-    pub(in crate::game::client_side) fn poll_profile_job(&mut self) {
+    pub(in crate::game::client_side) fn poll_profile_job(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if let Some((file, job, receiver)) = &self.client.profile.job {
             let (file, job) = (file.clone(), *job);
             let result = match receiver.try_recv() {
@@ -956,18 +1014,18 @@ impl ClientGame<'_> {
             self.client.profile.job = None;
             let shown = shown(&file);
             match (job, result) {
-                (Job::Open, Ok(_)) => self.notify(lines::opened()),
+                (Job::Open, Ok(_)) => self.notify(lp, lines::opened()),
                 (Job::Open, Err(error)) => {
-                    self.notify(lines::open_failed(&error, &file, &shown));
+                    self.notify(lp, lines::open_failed(&error, &file, &shown));
                 }
                 (Job::Share, Ok(url)) => {
                     self.profiler_done(Working::Uploading);
                     log::info!("Sunrise: shared performance capture: {url}");
-                    self.notify(lines::shared(&url));
+                    self.notify(lp, lines::shared(&url));
                 }
                 (Job::Share, Err(error)) => {
                     self.profiler_done(Working::Uploading);
-                    self.notify(lines::upload_failed(&error, &file));
+                    self.notify(lp, lines::upload_failed(&error, &file));
                 }
             }
         }
@@ -982,14 +1040,17 @@ impl ClientGame<'_> {
                 Ok(_) => self.client.profile.job = Some((path, job, receive)),
                 Err(error) => {
                     self.profiler_done(Working::Uploading);
-                    self.notify(lines::error(&error.to_string()));
+                    self.notify(lp, lines::error(&error.to_string()));
                 }
             }
         }
     }
 
     /// Start a memory census on schedule; publish it only if it finishes in this capture.
-    pub(in crate::game::client_side) fn poll_memory_snapshot(&mut self) {
+    pub(in crate::game::client_side) fn poll_memory_snapshot(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if let Some((label, t, pending)) = self.client.profile.memory.pending.take() {
             match pending.poll() {
                 Poll::Pending => {
@@ -1022,10 +1083,13 @@ impl ClientGame<'_> {
             Some(_) => return,
         };
         self.client.profile.memory.pending =
-            memory_client::start(self, cost).map(|job| (label, now, job));
+            memory_client::start(lp, self, cost).map(|job| (label, now, job));
     }
 
-    pub(in crate::game::client_side) fn poll_chat_answer(&mut self) {
+    pub(in crate::game::client_side) fn poll_chat_answer(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         let Some(answer) = &self.client.profile.chat_answer else {
             return;
         };
@@ -1041,52 +1105,55 @@ impl ClientGame<'_> {
         self.client.profile.chat_answer = None;
         self.profiler_done(Working::Saving);
         match serde_json::from_str::<ChatAnswer>(&text) {
-            Ok(ChatAnswer { error: Some(e), .. }) => self.notify(lines::error(&e)),
+            Ok(ChatAnswer { error: Some(e), .. }) => self.notify(lp, lines::error(&e)),
             Ok(ChatAnswer {
                 removed: Some(_),
                 path: Some(path),
                 samples_missing,
                 ..
             }) => {
-                self.profiler_saved(&path);
+                self.profiler_saved(lp, &path);
                 if samples_missing {
-                    self.notify(lines::samples_missing());
+                    self.notify(lp, lines::samples_missing());
                 }
             }
-            _ => self.notify(lines::started(Some(ProfileSide::Server))),
+            _ => self.notify(lp, lines::started(Some(ProfileSide::Server))),
         }
     }
 
     /// Client-visible entity count across common entity families (excludes server-only `others`).
-    fn client_perf_entity_count(&self) -> usize {
-        self.common.entities.dropped.len()
-            + self.common.entities.orbs.len()
-            + self.common.entities.carts.len()
-            + self.common.entities.boats.len()
-            + self.common.entities.falling.len()
-            + self.common.entities.paintings.len()
-            + self.common.entities.item_frames.len()
-            + self.common.entities.armor_stands.len()
-            + self.common.entities.tridents.len()
-            + self.common.entities.rockets.len()
-            + self.common.entities.tnts.len()
-            + self.common.entities.crystals.len()
-            + self.common.entities.knots.len()
-            + self.common.entities.ominous_spawners.len()
-            + self.common.entities.cushions.len()
-            + self.common.entities.breath_clouds.len()
-            + self.common.entities.bolts.len()
-            + self.common.entities.fangs.list.len()
-            + usize::from(self.common.entities.dragon.as_ref().is_some())
-            + self.common.entities.mobs.len()
-            + self.common.entities.projectiles.len()
-            + self.common.entities.general.rows.len()
+    fn client_perf_entity_count(&self, lp: &crate::game::ClientTurn) -> usize {
+        let b = &lp.common.lv.bodies;
+        b.items.len()
+            + b.orbs.len()
+            + b.carts.len()
+            + b.boats.len()
+            + b.falling.len()
+            + b.paintings.len()
+            + b.item_frames.len()
+            + b.armor_stands.len()
+            + b.tridents.len()
+            + b.rockets.len()
+            + b.tnts.len()
+            + b.crystals.len()
+            + b.knots.len()
+            + b.ominous_spawners.len()
+            + b.cushions.len()
+            + b.clouds.len()
+            + b.bolts.len()
+            + b.fangs.len()
+            + b.dragons.len()
+            + b.mobs.len()
+            + b.projectiles.len()
+            + b.general.len()
     }
 
-    /// A redraw interval starting at `started` on the capture clock, with independently measured wall and CPU time.
+    /// A redraw interval from `started` to `ended` on the capture clock, with independently measured wall and CPU time.
     pub(in crate::game::client_side) fn record_perf_frame(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         started: f64,
+        ended: f64,
         wall_ms: f32,
         cpu_ms: Option<f32>,
         gpu_ms: Option<f32>,
@@ -1097,14 +1164,13 @@ impl ClientGame<'_> {
             cpu_ms,
             spans: frame_spans.to_vec(),
         });
-        let t = self.client.profile.perf.now();
         if self.client.profile.gpu != GpuSwitch::Off
             && let Some(renderer) = self.client.renderer.0.as_mut()
         {
             let frames = renderer.take_timed_frames();
             let perf = &mut self.client.profile.perf;
             let cpu_ms = cpu_ms.filter(|_| perf.includes_frame(started));
-            perf.gpu_frames(t, cpu_ms, &frames);
+            perf.gpu_frames(ended, cpu_ms, &frames);
         }
         let connection = self
             .client
@@ -1113,10 +1179,10 @@ impl ClientGame<'_> {
             .and_then(|r| r.session.counters.lock().unwrap().clone());
         self.client.profile.perf.set_connection(connection);
         let (wanted, renderer) = (self.client.profile.gpu, self.client.renderer.0.as_deref());
-        let entities = self.client_perf_entity_count() as u32;
+        let entities = self.client_perf_entity_count(lp) as u32;
         let memory = &mut self.client.profile.memory;
         self.client.profile.perf.frame_with_gpu(
-            t,
+            ended,
             started,
             wall_ms,
             cpu_ms,
@@ -1128,7 +1194,7 @@ impl ClientGame<'_> {
                     .remote
                     .as_ref()
                     .map_or(0, |r| r.listed_player_count() as u32),
-                chunks: self.common.world.chunks.len() as u32,
+                chunks: lp.common.lv.world.chunks.len() as u32,
                 entities,
             },
             || {
@@ -1147,7 +1213,10 @@ impl ClientGame<'_> {
             self.client.profile.hardware_warmed = true;
             server_perf::warm_hardware();
         }
-        if !self.client.profile.env_tried && server_perf::hardware().is_some() {
+        if !self.client.profile.env_tried
+            && self.common.options.benchmark.is_none()
+            && server_perf::hardware().is_some()
+        {
             self.client.profile.env_tried = true;
             let named = |var: &str| std::env::var_os(var).filter(|v| !v.is_empty());
             let gpu = client_perf::env_gpu(
@@ -1173,28 +1242,31 @@ impl ClientGame<'_> {
             } else {
                 return;
             };
-            if let Err(e) = self.start_profile(None, &options, Trigger::Env) {
+            if let Err(e) = self.start_profile(lp, None, &options, Trigger::Env) {
                 log::warn!("Sunrise: {var}: {e}");
             }
         }
     }
 
     /// Once per loop turn: the captures whose files are whole, told to whoever waits for them.
-    pub(in crate::game::client_side) fn poll_profile(&mut self) {
+    pub(in crate::game::client_side) fn poll_profile(&mut self, lp: &mut crate::game::ClientTurn) {
         self.poll_server_link();
-        self.poll_chat_answer();
-        self.poll_progress();
-        self.poll_memory_snapshot();
+        self.poll_chat_answer(lp);
+        self.poll_progress(lp);
+        self.poll_memory_snapshot(lp);
         for saved in self.client.profile.perf.take_saved(false) {
-            self.profile_saved(saved);
+            self.profile_saved(lp, saved);
         }
-        self.poll_profile_job();
+        self.poll_profile_job(lp);
     }
 
     /// Ends the capture a closing game still has, and waits for its file.
-    pub(in crate::game::client_side) fn finish_profile(&mut self) {
+    pub(in crate::game::client_side) fn finish_profile(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if self.client.profile.perf.capturing() {
-            let _ = self.stop_profile(StopReason::Shutdown);
+            let _ = self.stop_profile(lp, StopReason::Shutdown);
         }
         self.abandon_part();
         // The file is whole only once the server thread's side is, which a closing game's server has no more ticks for.
@@ -1202,15 +1274,16 @@ impl ClientGame<'_> {
             integrated.request_stop();
         }
         for saved in self.client.profile.perf.take_saved(true) {
-            self.profile_saved(saved);
+            self.profile_saved(lp, saved);
         }
     }
 
     pub(in crate::game::client_side) fn profile_saved(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         saved: std::io::Result<sunrise_sim::server_perf::Saved>,
     ) {
-        self.stop_joined_server();
+        self.stop_joined_server(lp);
         spans::restore_here(self.client.profile.spans_were_on);
         self.client.profile.trace_file = None;
         let reply = self.client.profile.reply.take();
@@ -1220,6 +1293,9 @@ impl ClientGame<'_> {
         match saved {
             Ok(saved) => {
                 let samples_missing = saved.samples_missing || remote_samples_missing;
+                let complete = !samples_missing
+                    && !saved.dropped_required
+                    && saved.reason == StopReason::Normal;
                 for path in &saved.deleted {
                     log::info!("Sunrise: removed the oldest capture {}", path.display());
                 }
@@ -1227,28 +1303,29 @@ impl ClientGame<'_> {
                 self.client.profile.last_capture =
                     Some(sunrise_level::logging::game_home().join(shown(&saved.path)));
                 if let Some(reply) = reply {
-                    let _ = reply.send(stopped_reply(
-                        Stopped {
-                            ok: true,
-                            sides: [
-                                self.client.profile.served().then_some(ProfileSide::Server),
-                                Some(ProfileSide::Client),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            .collect(),
-                            path: shown(&saved.path),
-                            open_at: sunrise_client::client_perf::request::viewer(),
-                            removed: saved.deleted.iter().map(|p| shown(p)).collect(),
-                        },
+                    let _ = reply.send(stopped_reply(Stopped {
+                        ok: true,
+                        sides: [
+                            self.client.profile.served().then_some(ProfileSide::Server),
+                            Some(ProfileSide::Client),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                        path: shown(&saved.path),
+                        open_at: sunrise_client::client_perf::request::viewer(),
+                        removed: saved.deleted.iter().map(|p| shown(p)).collect(),
                         samples_missing,
-                    ));
+                        dropped_required: saved.dropped_required,
+                        gpu: GpuSwitch::from_mode(saved.gpu),
+                        complete,
+                    }));
                 }
                 if in_chat {
                     self.profiler_done(Working::Saving);
-                    self.profiler_saved(&shown(&saved.path));
+                    self.profiler_saved(lp, &shown(&saved.path));
                     if samples_missing {
-                        self.notify(lines::samples_missing());
+                        self.notify(lp, lines::samples_missing());
                     }
                 }
             }
@@ -1261,7 +1338,7 @@ impl ClientGame<'_> {
                 }
                 if in_chat {
                     self.profiler_done(Working::Saving);
-                    self.notify(lines::error(&e.to_string()));
+                    self.notify(lp, lines::error(&e.to_string()));
                 }
             }
         }

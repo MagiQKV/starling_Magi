@@ -1,9 +1,9 @@
 //! The parts of vanilla's `DimensionType` Sunrise reads, and the attributes keyed on the level today.
 
-use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 
 use serde_json::Value;
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::level_key::LevelKey;
 
 use crate::worldgen::overrides::LevelHeight;
@@ -246,7 +246,7 @@ static VANILLA: LazyLock<[DimensionFacts; 4]> = LazyLock::new(|| {
 
 /// The levels whose dimension type a data pack or a mod changed or added, by level key: set at each
 /// world load, so a pack-less world reads none.
-static LEVELS: LazyLock<RwLock<HashMap<LevelKey, &'static DimensionFacts>>> =
+static LEVELS: LazyLock<RwLock<FxHashMap<LevelKey, &'static DimensionFacts>>> = // LOOKUP
     LazyLock::new(Default::default);
 
 impl DimensionFacts {

@@ -12,6 +12,6 @@ fnr_shared_left = "^0.1"
 fnr_shared_right = "^0.1"
 
 [native]
-game = "26.3"
+game = "GAME"
 sunrise = "HEAD"
 mixins = "MIXINS"

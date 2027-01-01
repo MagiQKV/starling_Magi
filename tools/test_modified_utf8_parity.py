@@ -72,9 +72,9 @@ def main():
     classes.mkdir(parents=True, exist_ok=True)
     (build / "first-difference.txt").unlink(missing_ok=True)
     subprocess.run(["javac", "-d", str(classes), str(SOURCE)], check=True)
-    subprocess.run(["cargo", "build", "--release", "--quiet", "-p", "sunrise-core", "--bin", BIN], cwd=lab.ROOT,
+    subprocess.run(["cargo", "build", "--profile", "fast", "--quiet", "-p", "sunrise-core", "--bin", BIN], cwd=lab.ROOT,
                    check=True)
-    probe = str(lab.binary(lab.cargo_target() / "release", BIN))
+    probe = str(lab.binary(lab.cargo_target() / "fast", BIN))
     java = ["java", "-Xmx1G", "-cp", str(classes), ORACLE]
     failed = 0
     started = time.monotonic()

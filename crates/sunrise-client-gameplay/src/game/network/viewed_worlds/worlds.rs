@@ -48,12 +48,18 @@ pub struct ViewedWorld {
     /// That clock as the server last told it, moved on with the game time since
     /// (`ClientClockManager`).
     clock: Option<ClockState>,
+    /// The level's game time as the server last sent it; a viewed level has no `LevelData`.
+    pub game_time: i64,
+    /// Its day time: the total of the clock it follows (1000 until a time packet).
+    pub day_time: i64,
+    /// Its weather timers and flags as the server last sent them; `world.weather` keeps the fade.
+    pub weather: sunrise_level::world::WeatherParams,
     pub world: World,
     pub entities: ViewedEntities,
     /// The block entities of each column as its chunk packet carried them, with the data sent
     /// since: what a travel into the level loads (`switch`). A world that was the player's keeps
     /// its own in `world.block_entities` besides.
-    pub block_entities: FxHashMap<(i32, i32), Vec<BlockEntityInfo>>,
+    pub block_entities: FxHashMap<(i32, i32), Vec<BlockEntityInfo>>, // LOOKUP
     /// The most columns it holds: the cap its `open` said, at most
     /// `viewed_levels::MAX_COLUMNS`, so that a server cannot fill the client's memory through
     /// one opened level.
@@ -78,6 +84,9 @@ impl ViewedWorld {
             format,
             default_clock,
             clock: None,
+            game_time: 0,
+            day_time: 1000,
+            weather: Default::default(),
             world,
             entities: ViewedEntities::default(),
             block_entities: FxHashMap::default(),
@@ -168,8 +177,8 @@ impl ViewedWorld {
             // A time whose distance from the last, or whose clock's total, passes the range of a
             // long is refused before anything changes.
             C::SetTime(p) => {
-                let delta = (p.game_time.checked_sub(self.world.game_time))
-                    .ok_or(RouteError::ClockOverflow)?;
+                let delta =
+                    (p.game_time.checked_sub(self.game_time)).ok_or(RouteError::ClockOverflow)?;
                 if let Some(clock) = &mut self.clock {
                     let mut moved = clock.clone();
                     sunrise_gameplay_common::game::remote::client_level_tick::advance_clock(
@@ -178,7 +187,7 @@ impl ViewedWorld {
                     .ok_or(RouteError::ClockOverflow)?;
                     *clock = moved;
                 }
-                self.world.game_time = p.game_time;
+                self.game_time = p.game_time;
                 if let Some(update) = p
                     .clocks
                     .into_iter()
@@ -187,10 +196,13 @@ impl ViewedWorld {
                     self.clock = Some(update);
                 }
                 if let Some(clock) = &self.clock {
-                    self.world.day_time = clock.total_ticks;
+                    self.day_time = clock.total_ticks;
                 }
             }
-            C::GameEvent(p) => self.world.weather.game_event(p.event, p.param),
+            C::GameEvent(p) => self
+                .world
+                .weather
+                .game_event(&mut self.weather, p.event, p.param),
             other => self.entities.apply(other)?,
         }
         Ok(())
@@ -280,8 +292,8 @@ pub(super) fn stored_state(state: i32) -> BlockStateId {
 #[derive(Default)]
 pub struct ViewedWorlds {
     /// Each bound slot's world, with the epoch of the `open` or travel swap that bound it.
-    pub(super) worlds: FxHashMap<i32, (i32, ViewedWorld)>,
-    pub(in crate::game) wanted: FxHashSet<mod_api::DimensionKey>,
+    pub(super) worlds: FxHashMap<i32, (i32, ViewedWorld)>, // LOOKUP
+    pub(in crate::game) wanted: FxHashSet<mod_api::DimensionKey>, // LOOKUP
     pub(super) meshing: Option<ViewedMeshing>,
     /// The newest epoch an `open` or a travel swap gave on this connection. Dropping every world
     /// leaves it: the server's counter goes on.
@@ -390,6 +402,7 @@ impl ViewedWorlds {
     /// Drops every world: a Login, a Respawn or a new configuration phase. The epochs go on.
     pub(in crate::game::client_side) fn clear(&mut self) {
         self.meshing = None;
+        // ORDER-FREE: each world is freed, nothing is output
         for (_, (_, world)) in self.worlds.drain() {
             free(world);
         }
@@ -591,12 +604,12 @@ mod tests {
                 0,
             )
             .unwrap();
-        assert_eq!(viewed.world.day_time, 1000);
+        assert_eq!(viewed.day_time, 1000);
         viewed
             .apply(time(120, Vec::new()), Default::default(), &[], 0)
             .unwrap();
-        assert_eq!(viewed.world.day_time, 1020);
-        assert_eq!(viewed.world.game_time, 120);
+        assert_eq!(viewed.day_time, 1020);
+        assert_eq!(viewed.game_time, 120);
         viewed
             .apply(
                 time(120, vec![clock(3, 2000, 0.5)]),
@@ -608,11 +621,11 @@ mod tests {
         viewed
             .apply(time(123, Vec::new()), Default::default(), &[], 0)
             .unwrap();
-        assert_eq!(viewed.world.day_time, 2001);
+        assert_eq!(viewed.day_time, 2001);
         viewed
             .apply(time(124, Vec::new()), Default::default(), &[], 0)
             .unwrap();
-        assert_eq!(viewed.world.day_time, 2002);
+        assert_eq!(viewed.day_time, 2002);
     }
 
     /// A server's times that would overflow are refused with a fixed reason and change nothing:
@@ -640,7 +653,7 @@ mod tests {
             viewed.apply(time(i64::MAX, Vec::new()), Default::default(), &[], 0),
             Err(RouteError::ClockOverflow)
         );
-        assert_eq!(viewed.world.game_time, i64::MIN);
+        assert_eq!(viewed.game_time, i64::MIN);
         assert_eq!(
             RouteError::ClockOverflow.to_string(),
             "sunrise:levels: a viewed level's time past its range"
@@ -655,14 +668,11 @@ mod tests {
         viewed
             .apply(time(100, vec![full]), Default::default(), &[], 0)
             .unwrap();
-        assert_eq!(viewed.world.day_time, i64::MAX);
+        assert_eq!(viewed.day_time, i64::MAX);
         assert_eq!(
             viewed.apply(time(101, Vec::new()), Default::default(), &[], 0),
             Err(RouteError::ClockOverflow)
         );
-        assert_eq!(
-            (viewed.world.game_time, viewed.world.day_time),
-            (100, i64::MAX)
-        );
+        assert_eq!((viewed.game_time, viewed.day_time), (100, i64::MAX));
     }
 }

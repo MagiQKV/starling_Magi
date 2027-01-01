@@ -13,8 +13,12 @@ impl ClientGame<'_> {
     /// player edits and sends it, or presses Escape. The box keeps its limit
     /// (256 UTF-16 units) and its character filter. The ordinary screen
     /// opening and closing hooks govern the transition. API @API:open_chat@.
-    pub fn open_chat(&mut self, text: &str) -> Result<(), String> {
-        if self.begin_chat_screen(text, false) {
+    pub fn open_chat(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        text: &str,
+    ) -> Result<(), String> {
+        if self.begin_chat_screen(lp, text, false) {
             Ok(())
         } else {
             Err("no player in a world".into())
@@ -25,7 +29,11 @@ impl ClientGame<'_> {
     /// exact physical protocol incarnation. Registered and engine-reserved
     /// channels require their payload/service API; unrelated plugin payloads
     /// retain vanilla's discard-codec limit. No local effects are applied. API 409.
-    pub fn send_packet(&mut self, packet: ServerboundPlayPacket) -> Result<(), SendPacketError> {
+    pub fn send_packet(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        packet: ServerboundPlayPacket,
+    ) -> Result<(), SendPacketError> {
         let remote = self
             .client
             .remote
@@ -36,7 +44,7 @@ impl ClientGame<'_> {
         }
         let prepared = remote.session.prepare_mod_packet(packet)?;
         let owner = mod_api::content::crash::current_native_mod();
-        self.after_commit(super::transactions::After::Packet(prepared, owner));
+        self.after_commit(lp, super::transactions::After::Packet(prepared, owner));
         Ok(())
     }
 }
@@ -122,77 +130,83 @@ mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_client_game(|game| {
-                game.player = None;
-                assert!(game.open_chat("/tp ").is_err());
-                assert!(game.client.chat_ui.chat_screen.is_none());
-                let (client, _server) = Pipe::pair();
-                game.connect_local(client, "ChatTest").unwrap();
-                let (session, mut peer, _keepalive) =
-                    sunrise_client::net::Session::packet_hold_probe();
-                let remote = game.client.remote.as_mut().unwrap();
-                remote.joined = true;
-                remote.level_load.finish();
-                remote.session = session;
-                game.client
-                    .render_snapshot
-                    .set(Some(crate::game::RenderSnapshot {
-                        framebuffer: [800, 600],
-                        prepared_generation: None,
-                        staged_prepared_draws: 0,
-                    }));
-                game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-                game.client.screen = Screen::Paused;
-                game.send_unattended_command("unknown_command");
-                assert!(game.client.command_prompt.0.is_some());
-                probe.events.lock().unwrap().clear();
+                game.with_here(|game, lp| {
+                    lp.common.pl.player.clear();
+                    assert!(game.open_chat(lp, "/tp ").is_err());
+                    assert!(game.client.chat_ui.chat_screen.is_none());
+                    let (client, _server) = Pipe::pair();
+                    game.connect_local(lp, client, "ChatTest").unwrap();
+                    let (session, mut peer, _keepalive) =
+                        sunrise_client::net::Session::packet_hold_probe();
+                    let remote = game.client.remote.as_mut().unwrap();
+                    remote.joined = true;
+                    remote.level_load.finish();
+                    remote.session = session;
+                    game.client
+                        .render_snapshot
+                        .set(Some(crate::game::RenderSnapshot {
+                            gui_frame: None,
+                            framebuffer: [800, 600],
+                            prepared_generation: None,
+                            staged_prepared_draws: 0,
+                        }));
+                    lp.common
+                        .pl
+                        .player
+                        .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
+                    game.client.screen = Screen::Paused;
+                    game.send_unattended_command(lp, "unknown_command");
+                    assert!(game.client.command_prompt.0.is_some());
+                    probe.events.lock().unwrap().clear();
 
-                probe.cancel.store(true, Ordering::Relaxed);
-                assert_eq!(game.open_chat("vetoed"), Ok(()));
-                assert!(game.client.command_prompt.0.is_some());
-                assert!(game.client.chat_ui.chat_screen.is_none());
-                game.observe_screen();
-                assert_eq!(
-                    std::mem::take(&mut *probe.events.lock().unwrap()),
-                    ["command_prompt->chat"]
-                );
+                    probe.cancel.store(true, Ordering::Relaxed);
+                    assert_eq!(game.open_chat(lp, "vetoed"), Ok(()));
+                    assert!(game.client.command_prompt.0.is_some());
+                    assert!(game.client.chat_ui.chat_screen.is_none());
+                    game.observe_screen(lp);
+                    assert_eq!(
+                        std::mem::take(&mut *probe.events.lock().unwrap()),
+                        ["command_prompt->chat"]
+                    );
 
-                probe.cancel.store(false, Ordering::Relaxed);
-                assert_eq!(game.open_chat("/tp "), Ok(()));
-                assert!(game.client.command_prompt.0.is_none());
-                assert!(game.client.screen == Screen::Chat);
-                assert_eq!(
-                    game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
-                    "/tp "
-                );
-                assert!(!game.screen_over_playing());
-                assert_eq!(game.open_chat("second draft"), Ok(()));
-                assert_eq!(
-                    game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
-                    "second draft"
-                );
-                assert_eq!(
-                    game.client.chat_ui.chat_draft.as_ref().unwrap().text,
-                    "/tp "
-                );
-                game.observe_screen();
-                assert_eq!(
-                    *probe.events.lock().unwrap(),
-                    [
-                        "command_prompt->chat",
-                        "close command_prompt",
-                        "init chat",
-                        "chat->chat",
-                        "close chat",
-                        "init chat",
-                    ]
-                );
-                peer.reader
-                    .set_read_timeout(Some(std::time::Duration::from_millis(50)))
-                    .unwrap();
-                assert!(
-                    peer.recv().unwrap_err().is_timed_out(),
-                    "opening neither answers the prompt nor sends the prefill"
-                );
+                    probe.cancel.store(false, Ordering::Relaxed);
+                    assert_eq!(game.open_chat(lp, "/tp "), Ok(()));
+                    assert!(game.client.command_prompt.0.is_none());
+                    assert!(game.client.screen == Screen::Chat);
+                    assert_eq!(
+                        game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
+                        "/tp "
+                    );
+                    assert!(!game.screen_over_playing());
+                    assert_eq!(game.open_chat(lp, "second draft"), Ok(()));
+                    assert_eq!(
+                        game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
+                        "second draft"
+                    );
+                    assert_eq!(
+                        game.client.chat_ui.chat_draft.as_ref().unwrap().text,
+                        "/tp "
+                    );
+                    game.observe_screen(lp);
+                    assert_eq!(
+                        *probe.events.lock().unwrap(),
+                        [
+                            "command_prompt->chat",
+                            "close command_prompt",
+                            "init chat",
+                            "chat->chat",
+                            "close chat",
+                            "init chat",
+                        ]
+                    );
+                    peer.reader
+                        .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+                        .unwrap();
+                    assert!(
+                        peer.recv().unwrap_err().is_timed_out(),
+                        "opening neither answers the prompt nor sends the prefill"
+                    );
+                })
             });
         });
     }
@@ -251,24 +265,29 @@ mod tests {
             .into(),
             || {
                 with_client_game(|game| {
-                    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-                    // The tick following wake-up: the existing bed chat still has typed input.
-                    assert!(game.begin_chat_screen("typed in bed", false));
-                    game.client.chat_ui.in_bed_chat = true;
-                    events.lock().unwrap().clear();
-                    game.tick_in_bed_chat();
-                    game.observe_screen();
-                    assert!(game.client.screen == Screen::Chat);
-                    assert!(!game.client.chat_ui.in_bed_chat);
-                    assert_eq!(
-                        game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
-                        "typed in bed"
-                    );
-                    assert!(game.client.chat_ui.chat_draft.is_none());
-                    assert_eq!(
-                        *events.lock().unwrap(),
-                        ["chat->chat", "close chat", "init chat"]
-                    );
+                    game.with_here(|game, lp| {
+                        lp.common
+                            .pl
+                            .player
+                            .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
+                        // The tick following wake-up: the existing bed chat still has typed input.
+                        assert!(game.begin_chat_screen(lp, "typed in bed", false));
+                        game.client.chat_ui.in_bed_chat = true;
+                        events.lock().unwrap().clear();
+                        game.tick_in_bed_chat(lp);
+                        game.observe_screen(lp);
+                        assert!(game.client.screen == Screen::Chat);
+                        assert!(!game.client.chat_ui.in_bed_chat);
+                        assert_eq!(
+                            game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
+                            "typed in bed"
+                        );
+                        assert!(game.client.chat_ui.chat_draft.is_none());
+                        assert_eq!(
+                            *events.lock().unwrap(),
+                            ["chat->chat", "close chat", "init chat"]
+                        );
+                    })
                 });
             },
         );
@@ -329,23 +348,28 @@ mod tests {
             .into(),
             || {
                 with_client_game(|game| {
-                    game.client.title.0 = None;
-                    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-                    game.client.screen = Screen::Playing;
-                    events.lock().unwrap().clear();
+                    game.with_here(|game, lp| {
+                        game.client.title.0 = None;
+                        lp.common
+                            .pl
+                            .player
+                            .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
+                        game.client.screen = Screen::Playing;
+                        events.lock().unwrap().clear();
 
-                    let opened = game.open_screen_overlay("link_prompt", |game| {
-                        game.client.link_prompt = Some("https://example.com".into());
-                    });
-                    assert!(!opened);
-                    assert!(game.client.link_prompt.is_none());
-                    assert_eq!(game.client.screen, Screen::Chat);
-                    assert!(game.client.chat_ui.chat_screen.is_some());
-                    game.observe_screen();
-                    assert_eq!(
-                        *events.lock().unwrap(),
-                        ["playing->link_prompt", "init chat"]
-                    );
+                        let opened = game.open_screen_overlay(lp, "link_prompt", |game, _| {
+                            game.client.link_prompt = Some("https://example.com".into());
+                        });
+                        assert!(!opened);
+                        assert!(game.client.link_prompt.is_none());
+                        assert_eq!(game.client.screen, Screen::Chat);
+                        assert!(game.client.chat_ui.chat_screen.is_some());
+                        game.observe_screen(lp);
+                        assert_eq!(
+                            *events.lock().unwrap(),
+                            ["playing->link_prompt", "init chat"]
+                        );
+                    })
                 });
             },
         );
@@ -415,195 +439,200 @@ mod tests {
             .into(),
             || {
                 with_client_game(|game| {
-                    game.client.title.0 = None;
-                    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-                    game.sleeping = None;
+                    game.with_here(|game, lp| {
+                        game.client.title.0 = None;
+                        lp.common
+                            .pl
+                            .player
+                            .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
+                        lp.common.pl.sleeping = None;
 
-                    // Empty bed chat dismisses via Gui.setScreen(null): Closing, no vetoable Opening.
-                    assert!(game.begin_chat_screen("", false));
-                    game.client.chat_ui.in_bed_chat = true;
-                    probe.events.lock().unwrap().clear();
-                    *probe.answer.lock().unwrap() = Some(ScreenOpening::Cancel);
-                    game.tick_in_bed_chat();
-                    game.tick_in_bed_chat();
-                    game.observe_screen();
-                    assert_eq!(game.client.screen, Screen::Playing);
-                    assert!(!game.client.chat_ui.in_bed_chat);
-                    assert!(game.client.chat_ui.chat_screen.is_none());
-                    assert_eq!(
-                        std::mem::take(&mut *probe.events.lock().unwrap()),
-                        ["close chat"]
-                    );
+                        // Empty bed chat dismisses via Gui.setScreen(null): Closing, no vetoable Opening.
+                        assert!(game.begin_chat_screen(lp, "", false));
+                        game.client.chat_ui.in_bed_chat = true;
+                        probe.events.lock().unwrap().clear();
+                        *probe.answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+                        game.tick_in_bed_chat(lp);
+                        game.tick_in_bed_chat(lp);
+                        game.observe_screen(lp);
+                        assert_eq!(game.client.screen, Screen::Playing);
+                        assert!(!game.client.chat_ui.in_bed_chat);
+                        assert!(game.client.chat_ui.chat_screen.is_none());
+                        assert_eq!(
+                            std::mem::take(&mut *probe.events.lock().unwrap()),
+                            ["close chat"]
+                        );
 
-                    // Ordinary chat (Escape or a submit) dismisses the same way: one Closing, no
-                    // Opening to veto, so a vetoed Opening cannot leave the box open.
-                    *probe.answer.lock().unwrap() = None;
-                    assert!(game.begin_chat_screen("", false));
-                    assert_eq!(game.client.screen, Screen::Chat);
-                    probe.events.lock().unwrap().clear();
-                    *probe.answer.lock().unwrap() = Some(ScreenOpening::Cancel);
-                    game.close_chat(ChatExit::Done);
-                    game.observe_screen();
-                    assert_eq!(game.client.screen, Screen::Playing);
-                    assert!(game.client.chat_ui.chat_screen.is_none());
-                    assert_eq!(
-                        std::mem::take(&mut *probe.events.lock().unwrap()),
-                        ["close chat"]
-                    );
+                        // Ordinary chat (Escape or a submit) dismisses the same way: one Closing, no
+                        // Opening to veto, so a vetoed Opening cannot leave the box open.
+                        *probe.answer.lock().unwrap() = None;
+                        assert!(game.begin_chat_screen(lp, "", false));
+                        assert_eq!(game.client.screen, Screen::Chat);
+                        probe.events.lock().unwrap().clear();
+                        *probe.answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+                        game.close_chat(lp, ChatExit::Done);
+                        game.observe_screen(lp);
+                        assert_eq!(game.client.screen, Screen::Playing);
+                        assert!(game.client.chat_ui.chat_screen.is_none());
+                        assert_eq!(
+                            std::mem::take(&mut *probe.events.lock().unwrap()),
+                            ["close chat"]
+                        );
 
-                    // Untouched restored draft in bed also dismisses despite veto and preserves draft.
-                    *probe.answer.lock().unwrap() = None;
-                    game.client.chat_ui.chat_draft = Some(ChatDraft {
-                        text: "saved draft".into(),
-                        command: false,
-                    });
-                    assert!(game.begin_chat_screen("saved draft", true));
-                    assert!(game.client.chat_ui.chat_screen.as_ref().unwrap().is_draft());
-                    game.client.chat_ui.in_bed_chat = true;
-                    probe.events.lock().unwrap().clear();
-                    *probe.answer.lock().unwrap() = Some(ScreenOpening::Cancel);
-                    game.tick_in_bed_chat();
-                    game.tick_in_bed_chat();
-                    game.observe_screen();
-                    assert_eq!(game.client.screen, Screen::Playing);
-                    assert!(!game.client.chat_ui.in_bed_chat);
-                    assert!(game.client.chat_ui.chat_screen.is_none());
-                    assert_eq!(
-                        game.client
-                            .chat_ui
-                            .chat_draft
-                            .as_ref()
-                            .map(|d| d.text.as_str()),
-                        Some("saved draft")
-                    );
-                    assert_eq!(
-                        std::mem::take(&mut *probe.events.lock().unwrap()),
-                        ["close chat"]
-                    );
-
-                    // Editing a restored draft clears the live is_draft flag, so waking carries it
-                    // into ordinary chat instead of dismissing the box.
-                    *probe.answer.lock().unwrap() = None;
-                    assert!(game.begin_chat_screen("saved draft", true));
-                    assert!(game.client.chat_ui.chat_screen.as_ref().unwrap().is_draft());
-                    game.client.chat_ui.in_bed_chat = true;
-                    game.chat_type("!");
-                    assert!(!game.client.chat_ui.chat_screen.as_ref().unwrap().is_draft());
-                    probe.events.lock().unwrap().clear();
-                    *probe.answer.lock().unwrap() = Some(ScreenOpening::Cancel);
-                    game.tick_in_bed_chat();
-                    assert!(
-                        !game.client.chat_ui.in_bed_chat,
-                        "the transition is offered once"
-                    );
-                    assert_eq!(
-                        game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
-                        "saved draft!"
-                    );
-                    assert_eq!(
-                        game.client.chat_ui.chat_draft.as_ref().unwrap().text,
-                        "saved draft"
-                    );
-                    assert_eq!(*probe.events.lock().unwrap(), ["chat->chat"]);
-                    *probe.answer.lock().unwrap() = None;
-                    game.tick_in_bed_chat();
-                    game.tick_in_bed_chat();
-                    game.observe_screen();
-                    assert_eq!(game.client.screen, Screen::Chat);
-                    assert!(!game.client.chat_ui.in_bed_chat);
-                    assert_eq!(
-                        game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
-                        "saved draft!"
-                    );
-                    assert_eq!(
-                        game.client.chat_ui.chat_draft.as_ref().unwrap().text,
-                        "saved draft"
-                    );
-                    assert_eq!(
-                        *probe.events.lock().unwrap(),
-                        ["chat->chat"],
-                        "later awake ticks do not ask again"
-                    );
-
-                    // A redirect doesn't install the requested prefilled instance, even if
-                    // another Chat screen is what it opens.
-                    for (answer, target) in [
-                        (ScreenOpening::Vanilla(ScreenTarget::Pause), Screen::Paused),
-                        (ScreenOpening::ModScreen, Screen::Mod),
-                        (ScreenOpening::Vanilla(ScreenTarget::Chat), Screen::Chat),
-                    ] {
-                        game.set_screen(Screen::Playing);
+                        // Untouched restored draft in bed also dismisses despite veto and preserves draft.
+                        *probe.answer.lock().unwrap() = None;
                         game.client.chat_ui.chat_draft = Some(ChatDraft {
-                            text: "recover me".into(),
+                            text: "saved draft".into(),
                             command: false,
                         });
-                        game.open_chat_method("");
+                        assert!(game.begin_chat_screen(lp, "saved draft", true));
+                        assert!(game.client.chat_ui.chat_screen.as_ref().unwrap().is_draft());
+                        game.client.chat_ui.in_bed_chat = true;
+                        probe.events.lock().unwrap().clear();
+                        *probe.answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+                        game.tick_in_bed_chat(lp);
+                        game.tick_in_bed_chat(lp);
+                        game.observe_screen(lp);
+                        assert_eq!(game.client.screen, Screen::Playing);
+                        assert!(!game.client.chat_ui.in_bed_chat);
+                        assert!(game.client.chat_ui.chat_screen.is_none());
+                        assert_eq!(
+                            game.client
+                                .chat_ui
+                                .chat_draft
+                                .as_ref()
+                                .map(|d| d.text.as_str()),
+                            Some("saved draft")
+                        );
+                        assert_eq!(
+                            std::mem::take(&mut *probe.events.lock().unwrap()),
+                            ["close chat"]
+                        );
+
+                        // Editing a restored draft clears the live is_draft flag, so waking carries it
+                        // into ordinary chat instead of dismissing the box.
+                        *probe.answer.lock().unwrap() = None;
+                        assert!(game.begin_chat_screen(lp, "saved draft", true));
+                        assert!(game.client.chat_ui.chat_screen.as_ref().unwrap().is_draft());
                         game.client.chat_ui.in_bed_chat = true;
                         game.chat_type("!");
-                        *probe.answer.lock().unwrap() = Some(answer);
-                        game.tick_in_bed_chat();
-                        *probe.answer.lock().unwrap() = None;
-                        assert_eq!(game.client.screen, target);
-                        assert!(!game.client.chat_ui.in_bed_chat);
-                        assert_eq!(
-                            game.client.chat_ui.chat_draft.as_ref().unwrap().text,
-                            "recover me!"
+                        assert!(!game.client.chat_ui.chat_screen.as_ref().unwrap().is_draft());
+                        probe.events.lock().unwrap().clear();
+                        *probe.answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+                        game.tick_in_bed_chat(lp);
+                        assert!(
+                            !game.client.chat_ui.in_bed_chat,
+                            "the transition is offered once"
                         );
-                        if target == Screen::Chat {
-                            assert_eq!(
-                                game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
-                                ""
-                            );
-                        }
-                        game.open_chat_method("");
-                        let restored = game.client.chat_ui.chat_screen.as_ref().unwrap();
-                        assert_eq!(restored.value(), "recover me!");
-                        assert!(restored.is_draft());
-                    }
-
-                    // Ctrl+F borrows the input. Wake must classify the original input, not
-                    // the nonempty query that cleared the widget's draft flag.
-                    game.client.settings.extras.chat.search = true;
-                    for edited in [false, true] {
-                        game.set_screen(Screen::Playing);
-                        game.client.chat_ui.chat_draft = Some(ChatDraft {
-                            text: "message before search".into(),
-                            command: false,
-                        });
-                        game.open_chat_method("");
-                        game.client.chat_ui.in_bed_chat = true;
-                        if edited {
-                            game.chat_type("!");
-                        }
-                        game.client.modifiers = if cfg!(target_os = "macos") {
-                            ModifiersState::SUPER
-                        } else {
-                            ModifiersState::CONTROL
-                        };
-                        game.chat_key_code(KeyCode::KeyF, None);
-                        game.client.modifiers = ModifiersState::empty();
-                        game.chat_type("query");
                         assert_eq!(
                             game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
-                            "query"
+                            "saved draft!"
                         );
-                        game.tick_in_bed_chat();
+                        assert_eq!(
+                            game.client.chat_ui.chat_draft.as_ref().unwrap().text,
+                            "saved draft"
+                        );
+                        assert_eq!(*probe.events.lock().unwrap(), ["chat->chat"]);
+                        *probe.answer.lock().unwrap() = None;
+                        game.tick_in_bed_chat(lp);
+                        game.tick_in_bed_chat(lp);
+                        game.observe_screen(lp);
+                        assert_eq!(game.client.screen, Screen::Chat);
                         assert!(!game.client.chat_ui.in_bed_chat);
-                        if edited {
-                            assert_eq!(game.client.screen, Screen::Chat);
+                        assert_eq!(
+                            game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
+                            "saved draft!"
+                        );
+                        assert_eq!(
+                            game.client.chat_ui.chat_draft.as_ref().unwrap().text,
+                            "saved draft"
+                        );
+                        assert_eq!(
+                            *probe.events.lock().unwrap(),
+                            ["chat->chat"],
+                            "later awake ticks do not ask again"
+                        );
+
+                        // A redirect doesn't install the requested prefilled instance, even if
+                        // another Chat screen is what it opens.
+                        for (answer, target) in [
+                            (ScreenOpening::Vanilla(ScreenTarget::Pause), Screen::Paused),
+                            (ScreenOpening::ModScreen, Screen::Mod),
+                            (ScreenOpening::Vanilla(ScreenTarget::Chat), Screen::Chat),
+                        ] {
+                            game.set_screen(lp, Screen::Playing);
+                            game.client.chat_ui.chat_draft = Some(ChatDraft {
+                                text: "recover me".into(),
+                                command: false,
+                            });
+                            game.open_chat_method(lp, "");
+                            game.client.chat_ui.in_bed_chat = true;
+                            game.chat_type("!");
+                            *probe.answer.lock().unwrap() = Some(answer);
+                            game.tick_in_bed_chat(lp);
+                            *probe.answer.lock().unwrap() = None;
+                            assert_eq!(game.client.screen, target);
+                            assert!(!game.client.chat_ui.in_bed_chat);
                             assert_eq!(
-                                game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
-                                "message before search!"
+                                game.client.chat_ui.chat_draft.as_ref().unwrap().text,
+                                "recover me!"
                             );
-                            assert!(game.client.chat_ui.chat_draft.is_none());
-                        } else {
-                            assert_eq!(game.client.screen, Screen::Playing);
-                            game.open_chat_method("");
+                            if target == Screen::Chat {
+                                assert_eq!(
+                                    game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
+                                    ""
+                                );
+                            }
+                            game.open_chat_method(lp, "");
                             let restored = game.client.chat_ui.chat_screen.as_ref().unwrap();
-                            assert_eq!(restored.value(), "message before search");
+                            assert_eq!(restored.value(), "recover me!");
                             assert!(restored.is_draft());
                         }
-                    }
+
+                        // Ctrl+F borrows the input. Wake must classify the original input, not
+                        // the nonempty query that cleared the widget's draft flag.
+                        game.client.settings.extras.chat.search = true;
+                        for edited in [false, true] {
+                            game.set_screen(lp, Screen::Playing);
+                            game.client.chat_ui.chat_draft = Some(ChatDraft {
+                                text: "message before search".into(),
+                                command: false,
+                            });
+                            game.open_chat_method(lp, "");
+                            game.client.chat_ui.in_bed_chat = true;
+                            if edited {
+                                game.chat_type("!");
+                            }
+                            game.client.modifiers = if cfg!(target_os = "macos") {
+                                ModifiersState::SUPER
+                            } else {
+                                ModifiersState::CONTROL
+                            };
+                            game.chat_key_code(lp, KeyCode::KeyF, None);
+                            game.client.modifiers = ModifiersState::empty();
+                            game.chat_type("query");
+                            assert_eq!(
+                                game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
+                                "query"
+                            );
+                            game.tick_in_bed_chat(lp);
+                            assert!(!game.client.chat_ui.in_bed_chat);
+                            if edited {
+                                assert_eq!(game.client.screen, Screen::Chat);
+                                assert_eq!(
+                                    game.client.chat_ui.chat_screen.as_ref().unwrap().value(),
+                                    "message before search!"
+                                );
+                                assert!(game.client.chat_ui.chat_draft.is_none());
+                            } else {
+                                assert_eq!(game.client.screen, Screen::Playing);
+                                game.open_chat_method(lp, "");
+                                let restored = game.client.chat_ui.chat_screen.as_ref().unwrap();
+                                assert_eq!(restored.value(), "message before search");
+                                assert!(restored.is_draft());
+                            }
+                        }
+                    })
                 });
             },
         );
@@ -622,29 +651,34 @@ mod tests {
             return;
         }
         with_client_game(|game| {
-            let packet = || {
-                let mut body = Writer::new();
-                body.string("voicechat:request_secret");
-                body.bytes(&[1, 2, 3, 4]);
-                ServerboundPlayPacket::new(
-                    Identifier::parse("minecraft:custom_payload").unwrap(),
-                    body.data,
-                )
-            };
-            assert_eq!(
-                game.send_packet(packet()),
-                Err(SendPacketError::NotConnected)
-            );
-            let (client, _server) = Pipe::pair();
-            game.connect_local(client, "PacketTest").unwrap();
-            assert_eq!(game.send_packet(packet()), Err(SendPacketError::NotInPlay));
-            // Deliberately inconsistent actor state: no handshake has installed
-            // a writer. Acceptance must still require the physical provider.
-            game.client.remote.as_mut().unwrap().joined = true;
-            assert_eq!(
-                game.send_packet(packet()),
-                Err(SendPacketError::NotConnected)
-            );
+            game.with_here(|game, lp| {
+                let packet = || {
+                    let mut body = Writer::new();
+                    body.string("voicechat:request_secret");
+                    body.bytes(&[1, 2, 3, 4]);
+                    ServerboundPlayPacket::new(
+                        Identifier::parse("minecraft:custom_payload").unwrap(),
+                        body.data,
+                    )
+                };
+                assert_eq!(
+                    game.send_packet(lp, packet()),
+                    Err(SendPacketError::NotConnected)
+                );
+                let (client, _server) = Pipe::pair();
+                game.connect_local(lp, client, "PacketTest").unwrap();
+                assert_eq!(
+                    game.send_packet(lp, packet()),
+                    Err(SendPacketError::NotInPlay)
+                );
+                // Deliberately inconsistent actor state: no handshake has installed
+                // a writer. Acceptance must still require the physical provider.
+                game.client.remote.as_mut().unwrap().joined = true;
+                assert_eq!(
+                    game.send_packet(lp, packet()),
+                    Err(SendPacketError::NotConnected)
+                );
+            })
         });
     }
 }

@@ -42,30 +42,32 @@ impl crate::game::ClientGame<'_> {
     /// screen itself (`Player.openCommandBlock`) while the server only
     /// answers the click: the block at `pos`, when it is a command block the
     /// player may edit.
-    pub(in crate::game::client_side) fn open_command_block_if_editable(&mut self, pos: Pos) {
+    pub(in crate::game::client_side) fn open_command_block_if_editable(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: Pos,
+    ) {
         let is_command_block = self
             .common
-            .block_state_at(pos)
+            .block_state_at(&lp.common, pos)
             .is_some_and(|state| Mode::of_block(&state.name).is_some());
-        if is_command_block && self.common.can_use_game_master_blocks() {
-            self.open_command_block(pos);
+        if is_command_block && self.common.can_use_game_master_blocks(&lp.common) {
+            self.open_command_block(lp, pos);
         }
     }
     /// The `BaseCommandBlock` an edit screen shows: the block entity's or the
     /// minecart's.
-    pub(in crate::game::client_side) fn edit_base(
+    pub(in crate::game::client_side) fn edit_base<'a>(
         &self,
+        lp: &'a crate::game::ClientTurn,
         s: &CommandBlockScreen,
-    ) -> Option<&CommandBlock> {
+    ) -> Option<&'a CommandBlock> {
         match s.cart {
-            Some(id) => self
-                .common
-                .entities
-                .carts
-                .iter()
-                .find(|c| c.core.id == id)
+            Some(id) => mod_api::EntityId::new(id)
+                .and_then(|id| self.client.replicas.key_by_wire(id))
+                .and_then(|key| lp.common.lv.bodies.carts.get(key))
                 .map(|c| &c.command),
-            None => self.common.command_block(s.pos),
+            None => self.common.command_block(&lp.common, s.pos),
         }
     }
     #[inline(always)]
@@ -80,7 +82,11 @@ impl crate::game::ClientGame<'_> {
     /// `CommandBlockEditScreen.updateGui`: new data for the command block the
     /// edit screen shows refreshes its fields. The mode and conditional live in
     /// the block state here (vanilla's `CommandBlockEntity.Mode`).
-    pub(in crate::game::client_side) fn command_block_data_arrived(&mut self, pos: Pos) {
+    pub(in crate::game::client_side) fn command_block_data_arrived(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: Pos,
+    ) {
         if self
             .client
             .command_block_screen
@@ -90,13 +96,13 @@ impl crate::game::ClientGame<'_> {
         {
             return;
         }
-        let state = self.common.block_state_at(pos).map(|s| {
+        let state = self.common.block_state_at(&lp.common, pos).map(|s| {
             (
                 Mode::of_block(&s.name).unwrap_or(Mode::Redstone),
                 conditional(s),
             )
         });
-        let block = self.common.command_block(pos).cloned();
+        let block = self.common.command_block(&lp.common, pos).cloned();
         let m = Measure(&self.client.gui.atlas.font);
         let c = Commands {
             dispatcher: super::chat::chat_tree(&self.client.remote),
@@ -118,19 +124,24 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `LocalPlayer.openCommandBlock`.
-    pub(in crate::game::client_side) fn open_command_block(&mut self, pos: Pos) {
-        let Some(block) = self.common.command_block(pos).cloned() else {
+    pub(in crate::game::client_side) fn open_command_block(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: Pos,
+    ) {
+        let Some(block) = self.common.command_block(&lp.common, pos).cloned() else {
             return;
         };
-        let Some(state) = self.common.block_state_at(pos) else {
+        let Some(state) = self.common.block_state_at(&lp.common, pos) else {
             return;
         };
         let mode = Mode::of_block(&state.name).unwrap_or(Mode::Redstone);
-        self.open_edit_screen(pos, None, block, mode, conditional(state));
+        self.open_edit_screen(lp, pos, None, block, mode, conditional(state));
     }
     /// The screen over `block`: a command block's at `pos`, or a minecart's.
     pub(in crate::game) fn open_edit_screen(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         pos: Pos,
         cart: Option<u32>,
         block: CommandBlock,
@@ -154,25 +165,48 @@ impl crate::game::ClientGame<'_> {
             std::time::Instant::now(),
         );
         self.client.command_block_screen.0 = Some(screen);
-        self.set_screen(Screen::CommandBlock);
-        self.capture(false);
+        self.set_screen(lp, Screen::CommandBlock);
+        self.capture(lp, false);
     }
-    pub(in crate::game::client_side) fn close_command_block(&mut self) {
+    pub(in crate::game::client_side) fn close_command_block(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         self.client.command_block_screen.0 = None;
-        self.set_screen(Screen::Playing);
-        self.capture(true);
+        self.set_screen(lp, Screen::Playing);
+        self.capture(lp, true);
     }
-    pub(in crate::game::client_side) fn draw_command_block(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game::client_side) fn draw_command_block(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let Some(s) = self.client.command_block_screen.0.as_ref() else {
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Background,
+            );
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Foreground,
+            );
             return;
         };
         // AbstractCommandBlockEditScreen.tick: the block (or the cart) is gone.
-        if self.edit_base(s).is_none() {
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
-            self.close_command_block();
+        if self.edit_base(lp, s).is_none() {
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Background,
+            );
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Foreground,
+            );
+            self.close_command_block(lp);
             return;
         }
         // AbstractCommandBlockEditScreen: `GameNarrator.NO_TITLE`; its usage
@@ -190,14 +224,17 @@ impl crate::game::ClientGame<'_> {
         let mid = (w / 2.0).floor();
         // Screen.extractBackground of an isInGameUi screen: the dimmed world,
         // with no blur and no menu background.
-        batch.fill_gradient(
+        batch.fill_gradient_target(
             atlas,
-            (0.0, 0.0, w, h),
             rgba(0x10, 0x10, 0x10, 0xC0),
             rgba(0x10, 0x10, 0x10, 0xD0),
         );
         self.draw_deferred_subtitles(batch);
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         let title = Text::translate("advMode.setCommand", &[]);
         let tw = atlas.font.width_text(&title);
         batch.text_styled(
@@ -268,7 +305,11 @@ impl crate::game::ClientGame<'_> {
         let tooltip = sunrise_client::widgets::with_native_action(0, || {
             sunrise_client::screen_draw::paint(batch, atlas, &draws)
         });
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Foreground,
+        );
         sunrise_client::screen_draw::paint_tooltip(batch, atlas, &draws, tooltip);
     }
     /// The wheel over the suggestion list (`CommandSuggestions.mouseScrolled`).
@@ -312,6 +353,7 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game) fn command_block_press_child(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: u64,
         mapped_cursor: (f32, f32),
     ) -> bool {
@@ -332,33 +374,33 @@ impl crate::game::ClientGame<'_> {
         }
         match tag {
             1 => {
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 s.track_output = !s.track_output;
-                if let Some(block) = self.edit_base(&s) {
+                if let Some(block) = self.edit_base(lp, &s) {
                     s.show_previous(block);
                 }
             }
             2 => {
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 s.mode = s.mode.next();
             }
             3 => {
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 s.conditional = !s.conditional;
             }
             4 => {
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 s.auto = !s.auto;
             }
             5 => {
-                self.play_audio_button_click();
-                self.set_command_block(&s);
-                self.close_command_block();
+                self.play_audio_button_click(lp);
+                self.set_command_block(lp, &s);
+                self.close_command_block(lp);
                 return true;
             }
             6 => {
-                self.play_audio_button_click();
-                self.close_command_block();
+                self.play_audio_button_click(lp);
+                self.close_command_block(lp);
                 return true;
             }
             _ => {
@@ -369,7 +411,10 @@ impl crate::game::ClientGame<'_> {
         self.client.command_block_screen.0 = Some(s);
         true
     }
-    pub(in crate::game::client_side) fn command_block_click(&mut self) -> bool {
+    pub(in crate::game::client_side) fn command_block_click(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         let Some(mut s) = self.client.command_block_screen.0.take() else {
             return false;
         };
@@ -396,12 +441,12 @@ impl crate::game::ClientGame<'_> {
             .0
             .as_ref()
             .map_or([1, 1], |r| [r.config.width, r.config.height]);
-        let b = self.interface_batch(size);
+        let (w, h) = self.gui_frame_for(size).size();
         let fallback;
-        let buttons = match self.built_command_block(b.width, b.height) {
+        let buttons = match self.built_command_block(w, h) {
             Some(layout) => &layout.buttons,
             None => {
-                fallback = CommandBlockScreen::buttons(b.width, b.height, s.cart.is_some());
+                fallback = CommandBlockScreen::buttons(w, h, s.cart.is_some());
                 &fallback
             }
         };
@@ -410,12 +455,12 @@ impl crate::game::ClientGame<'_> {
             .find(|(_, x, y, bw)| ui::hovered(self.client.cursor, *x, *y, *bw, 20.0))
             .map(|b| b.0);
         if hit.is_some() {
-            self.play_audio_button_click();
+            self.play_audio_button_click(lp);
         }
         match hit {
             Some(Button::Output) => {
                 s.track_output = !s.track_output;
-                if let Some(block) = self.edit_base(&s) {
+                if let Some(block) = self.edit_base(lp, &s) {
                     s.show_previous(block);
                 }
             }
@@ -423,12 +468,12 @@ impl crate::game::ClientGame<'_> {
             Some(Button::Conditional) => s.conditional = !s.conditional,
             Some(Button::Auto) => s.auto = !s.auto,
             Some(Button::Done) => {
-                self.set_command_block(&s);
-                self.close_command_block();
+                self.set_command_block(lp, &s);
+                self.close_command_block(lp);
                 return true;
             }
             Some(Button::Cancel) => {
-                self.close_command_block();
+                self.close_command_block(lp);
                 return true;
             }
             None => {}
@@ -442,6 +487,7 @@ impl crate::game::ClientGame<'_> {
     /// makes and the text it types.
     pub(in crate::game::client_side) fn command_block_key_code(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         shortcut: Option<sunrise_client::clipboard::EditShortcut>,
         text: Option<&str>,
@@ -482,12 +528,12 @@ impl crate::game::ClientGame<'_> {
             self.command_block_type(text);
         }
         match key {
-            KeyCode::Escape => self.close_command_block(),
+            KeyCode::Escape => self.close_command_block(lp),
             KeyCode::Enter | KeyCode::NumpadEnter => {
                 if let Some(s) = self.client.command_block_screen.0.take() {
-                    self.set_command_block(&s);
+                    self.set_command_block(lp, &s);
                 }
-                self.close_command_block();
+                self.close_command_block(lp);
             }
             _ => {}
         }
@@ -515,13 +561,17 @@ impl crate::game::ClientGame<'_> {
     }
     /// The edit screen's Done: a server's client sends the packet, the
     /// window's own world applies it (`handleSetCommandBlock`).
-    pub(in crate::game::client_side) fn set_command_block(&mut self, s: &CommandBlockScreen) {
-        if !self.common.can_use_game_master_blocks() {
-            self.client_system_message(Text::translate("advMode.notAllowed", &[]));
+    pub(in crate::game::client_side) fn set_command_block(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        s: &CommandBlockScreen,
+    ) {
+        if !self.common.can_use_game_master_blocks(&lp.common) {
+            self.client_system_message(lp, Text::translate("advMode.notAllowed", &[]));
             return;
         }
         if let Some(id) = s.cart {
-            self.set_command_minecart(id, s);
+            self.set_command_minecart(lp, id, s);
             return;
         }
         let edit = CommandBlockEdit {
@@ -536,14 +586,17 @@ impl crate::game::ClientGame<'_> {
             self.client.remote.is_some(),
             "set_command_block called without a server connection"
         );
-        self.send(S::SetCommandBlock(play::SetCommandBlock {
-            pos: [edit.pos.0, edit.pos.1, edit.pos.2],
-            command: edit.command,
-            mode: edit.mode.ordinal(),
-            flags: i8::from(edit.track_output)
-                | (i8::from(edit.conditional) << 1)
-                | (i8::from(edit.auto) << 2),
-        }));
+        self.send(
+            lp,
+            S::SetCommandBlock(play::SetCommandBlock {
+                pos: [edit.pos.0, edit.pos.1, edit.pos.2],
+                command: edit.command,
+                mode: edit.mode.ordinal(),
+                flags: i8::from(edit.track_output)
+                    | (i8::from(edit.conditional) << 1)
+                    | (i8::from(edit.auto) << 2),
+            }),
+        );
     }
 }
 
@@ -562,61 +615,63 @@ pub(in crate::game) mod tests {
     #[ignore = "daily"]
     fn the_edit_screen_is_laid_out_by_the_build() {
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            game.client.title.0 = None;
-            // 1280x720 at GUI scale 3 is 427x240.
-            game.client.settings.gui_scale = 3;
-            let block = CommandBlock::default;
-            game.open_edit_screen((0, 0, 0), None, block(), Mode::Redstone, false);
-            assert_eq!(game.client.screen, Screen::CommandBlock);
-            game.build_screen();
-            let boxes = |game: &crate::game::ClientGame<'_>| {
-                let s = game.client.command_block_screen.0.as_ref().unwrap();
-                let (i, p) = (&s.command.input, &s.previous);
-                ([i.x, i.y, i.width, i.height], [p.x, p.y, p.width, p.height])
-            };
-            let buttons = |game: &crate::game::ClientGame<'_>, w, h| {
-                game.built_command_block(w, h)
-                    .map(|layout| layout.buttons.clone())
-            };
-            assert_eq!(boxes(game), ([63, 50, 300, 20], [63.0, 135.0, 276.0, 20.0]));
-            assert_eq!(
-                buttons(game, 427.0, 240.0),
-                Some(vec![
-                    (Button::Output, 343.0, 135.0, 20.0),
-                    (Button::Mode, 59.0, 165.0, 100.0),
-                    (Button::Conditional, 163.0, 165.0, 100.0),
-                    (Button::Auto, 267.0, 165.0, 100.0),
-                    (Button::Done, 59.0, 192.0, 150.0),
-                    (Button::Cancel, 217.0, 192.0, 150.0),
-                ])
-            );
-            // A minecart's screen at the same size: no mode switches, and the
-            // output toggle lower.
-            game.open_edit_screen((0, 0, 0), Some(7), block(), Mode::Redstone, false);
-            game.build_screen();
-            assert_eq!(
-                buttons(game, 427.0, 240.0),
-                Some(vec![
-                    (Button::Output, 343.0, 150.0, 20.0),
-                    (Button::Done, 59.0, 192.0, 150.0),
-                    (Button::Cancel, 217.0, 192.0, 150.0),
-                ])
-            );
-            // GUI scale 1 (1280x720): the build moves both boxes and the buttons.
-            game.client.settings.gui_scale = 1;
-            game.build_screen();
-            assert_eq!(
-                boxes(game),
-                ([490, 50, 300, 20], [490.0, 150.0, 276.0, 20.0])
-            );
-            assert_eq!(
-                buttons(game, 1280.0, 720.0),
-                Some(vec![
-                    (Button::Output, 770.0, 150.0, 20.0),
-                    (Button::Done, 486.0, 312.0, 150.0),
-                    (Button::Cancel, 644.0, 312.0, 150.0),
-                ])
-            );
+            game.with_here(|game, lp| {
+                game.client.title.0 = None;
+                // 1280x720 at GUI scale 3 is 427x240.
+                game.client.settings.gui_scale = 3;
+                let block = CommandBlock::default;
+                game.open_edit_screen(lp, (0, 0, 0), None, block(), Mode::Redstone, false);
+                assert_eq!(game.client.screen, Screen::CommandBlock);
+                game.build_screen(lp);
+                let boxes = |game: &crate::game::ClientGame<'_>| {
+                    let s = game.client.command_block_screen.0.as_ref().unwrap();
+                    let (i, p) = (&s.command.input, &s.previous);
+                    ([i.x, i.y, i.width, i.height], [p.x, p.y, p.width, p.height])
+                };
+                let buttons = |game: &crate::game::ClientGame<'_>, w, h| {
+                    game.built_command_block(w, h)
+                        .map(|layout| layout.buttons.clone())
+                };
+                assert_eq!(boxes(game), ([63, 50, 300, 20], [63.0, 135.0, 276.0, 20.0]));
+                assert_eq!(
+                    buttons(game, 427.0, 240.0),
+                    Some(vec![
+                        (Button::Output, 343.0, 135.0, 20.0),
+                        (Button::Mode, 59.0, 165.0, 100.0),
+                        (Button::Conditional, 163.0, 165.0, 100.0),
+                        (Button::Auto, 267.0, 165.0, 100.0),
+                        (Button::Done, 59.0, 192.0, 150.0),
+                        (Button::Cancel, 217.0, 192.0, 150.0),
+                    ])
+                );
+                // A minecart's screen at the same size: no mode switches, and the
+                // output toggle lower.
+                game.open_edit_screen(lp, (0, 0, 0), Some(7), block(), Mode::Redstone, false);
+                game.build_screen(lp);
+                assert_eq!(
+                    buttons(game, 427.0, 240.0),
+                    Some(vec![
+                        (Button::Output, 343.0, 150.0, 20.0),
+                        (Button::Done, 59.0, 192.0, 150.0),
+                        (Button::Cancel, 217.0, 192.0, 150.0),
+                    ])
+                );
+                // GUI scale 1 (1280x720): the build moves both boxes and the buttons.
+                game.client.settings.gui_scale = 1;
+                game.build_screen(lp);
+                assert_eq!(
+                    boxes(game),
+                    ([490, 50, 300, 20], [490.0, 150.0, 276.0, 20.0])
+                );
+                assert_eq!(
+                    buttons(game, 1280.0, 720.0),
+                    Some(vec![
+                        (Button::Output, 770.0, 150.0, 20.0),
+                        (Button::Done, 486.0, 312.0, 150.0),
+                        (Button::Cancel, 644.0, 312.0, 150.0),
+                    ])
+                );
+            });
         });
     }
 }

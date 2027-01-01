@@ -49,6 +49,67 @@ impl ClientGame<'_> {
         (atlas, split)
     }
 
+    /// Default GUI model quad sprites, tint indices, and first-layer particle sprite per item (`None` for unknown or re-entered items).
+    pub(in crate::game) fn item_sprites(
+        &self,
+        lp: &crate::game::ClientTurn,
+        items: &[mod_api::ItemKey],
+    ) -> Vec<Option<mod_api::ItemSprites>> {
+        thread_local! {
+            static ACTIVE: std::cell::RefCell<Vec<std::sync::Arc<str>>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct ActiveGuard;
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                ACTIVE.with_borrow_mut(|stack| {
+                    stack.pop();
+                });
+            }
+        }
+        items
+            .iter()
+            .map(|&key| {
+                let (item, true) = self.lookup_gui_item_id(key)? else {
+                    return None;
+                };
+                // Guard against a registered model/select/range/special callback querying its own item recursively.
+                let entered = ACTIVE.with_borrow_mut(|active| {
+                    if active.iter().any(|seen| seen == &item) {
+                        return false;
+                    }
+                    active.push(item.clone());
+                    true
+                });
+                if !entered {
+                    return None;
+                }
+                let _guard = ActiveGuard;
+                let stack = sunrise_items::items::ItemStack::new(&item, 1);
+                let state = self.resolve_item_for_sprites(lp, &stack);
+                let mut layers: Vec<mod_api::ItemSprite> = Vec::new();
+                for layer in &state.layers {
+                    let sunrise_client::item_render::LayerGeometry::Quads(model) = &layer.geometry
+                    else {
+                        continue;
+                    };
+                    for quad in &model.quads {
+                        let sprite = mod_api::ItemSprite::new(
+                            sprite_name(&quad.material.sprite),
+                            quad.tint_index,
+                        );
+                        if !layers.contains(&sprite) {
+                            layers.push(sprite);
+                        }
+                    }
+                }
+                Some(mod_api::ItemSprites::new(
+                    layers,
+                    state.layers.first().map(|l| sprite_name(&l.particle)),
+                ))
+            })
+            .collect()
+    }
+
     /// For a client mod: each texture's sprite by name, or none for one no model uses.
     pub(in crate::game) fn texture_sprites(&self, textures: &[&str]) -> Vec<Option<SpriteRef>> {
         let (atlas, split) = self.sprite_atlas_and_split();
@@ -60,6 +121,7 @@ impl ClientGame<'_> {
     /// `ClientLevel.getBlockTint(pos, resolver)`, without consulting block or fluid tint sources.
     pub(in crate::game) fn biome_tint(
         &self,
+        lp: &crate::game::ClientTurn,
         pos: [i32; 3],
         resolver: ColorResolver,
     ) -> Result<u32, LevelReadError> {
@@ -68,7 +130,7 @@ impl ClientGame<'_> {
         Ok(sunrise_client::mesher::biome_tint(
             pos,
             resolver,
-            &self.tint_region(pos),
+            &self.tint_region(lp, pos),
             self.mesh_biomes(),
             self.client.streaming.biome_zoom,
             self.client.streaming.biome_blend,
@@ -84,11 +146,12 @@ impl ClientGame<'_> {
     /// mesher's current biome colours, including after `refresh_biome_colors`.
     pub(in crate::game) fn block_tint_color(
         &self,
+        lp: &crate::game::ClientTurn,
         state: BlockStateId,
         tint_index: i32,
         pos: [i32; 3],
     ) -> Option<u32> {
-        let region = self.tint_region(pos);
+        let region = self.tint_region(lp, pos);
         let biomes = self.mesh_biomes();
         let block = self
             .client
@@ -123,11 +186,16 @@ impl ClientGame<'_> {
     }
 
     /// The mesher's 3×3 chunk region centred on the chunk that contains `pos`.
-    fn tint_region(&self, [x, _, z]: [i32; 3]) -> [[Option<&Chunk>; 3]; 3] {
+    fn tint_region<'a>(
+        &self,
+        lp: &'a crate::game::ClientTurn,
+        [x, _, z]: [i32; 3],
+    ) -> [[Option<&'a Chunk>; 3]; 3] {
         let (cx, cz) = (x >> 4, z >> 4);
         std::array::from_fn(|dz| {
             std::array::from_fn(|dx| {
-                self.common
+                lp.common
+                    .lv
                     .world
                     .chunks
                     .get(&(cx + dx as i32 - 1, cz + dz as i32 - 1))
@@ -390,51 +458,53 @@ mod texture_atlas_stitched_tests {
                 root.path().to_owned(),
                 role,
                 |game| {
-                    game.texture_atlases_stitched();
-                    {
-                        let mut marker = marker.lock().unwrap();
-                        assert!(
-                            marker.block.take().is_some(),
-                            "no model names the block sprite"
+                    game.with_here(|game, lp| {
+                        game.texture_atlases_stitched(lp);
+                        {
+                            let mut marker = marker.lock().unwrap();
+                            assert!(
+                                marker.block.take().is_some(),
+                                "no model names the block sprite"
+                            );
+                            assert_eq!(marker.gui.map(|s| s.size), Some([3, 3]));
+                        }
+                        assert_eq!(
+                            game.gui_sprite(&id("container/slot")).map(|s| s.size),
+                            Some([5, 5])
                         );
-                        assert_eq!(marker.gui.map(|s| s.size), Some([3, 3]));
-                    }
-                    assert_eq!(
-                        game.gui_sprite(&id("container/slot")).map(|s| s.size),
-                        Some([5, 5])
-                    );
-                    assert_eq!(game.gui_sprite(&id("marker:no_such_sprite")), None);
-                    assert_eq!(
-                        game.gui_sprite(&id("marker:first_only")).map(|s| s.size),
-                        Some([2, 2])
-                    );
-                    game.spawn_pack_reload(super::super::packs::ReloadKind::Selection)
-                        .unwrap();
-                    let started = std::time::Instant::now();
-                    while game.client.pack_reload.0.is_some() {
-                        assert!(
-                            started.elapsed().as_secs() < 300,
-                            "the reload never finished"
+                        assert_eq!(game.gui_sprite(&id("marker:no_such_sprite")), None);
+                        assert_eq!(
+                            game.gui_sprite(&id("marker:first_only")).map(|s| s.size),
+                            Some([2, 2])
                         );
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        game.drive_pack_reload();
-                    }
-                    let marker = marker.lock().unwrap();
-                    assert!(marker.block.is_some(), "published again after the reload");
-                    assert_eq!(
-                        game.gui_sprite(&id("marker:first_only")),
-                        None,
-                        "a sprite the reload no longer makes is gone"
-                    );
-                    assert_eq!(
-                        marker.gui.map(|s| s.size),
-                        Some([4, 3]),
-                        "the reload's own answer, not the first load's"
-                    );
-                    assert_eq!(
-                        game.gui_sprite(&id("container/slot")).map(|s| s.size),
-                        Some([5, 5])
-                    );
+                        game.spawn_pack_reload(lp, super::super::packs::ReloadKind::Selection)
+                            .unwrap();
+                        let started = std::time::Instant::now();
+                        while game.client.pack_reload.0.is_some() {
+                            assert!(
+                                started.elapsed().as_secs() < 300,
+                                "the reload never finished"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            game.drive_pack_reload(lp);
+                        }
+                        let marker = marker.lock().unwrap();
+                        assert!(marker.block.is_some(), "published again after the reload");
+                        assert_eq!(
+                            game.gui_sprite(&id("marker:first_only")),
+                            None,
+                            "a sprite the reload no longer makes is gone"
+                        );
+                        assert_eq!(
+                            marker.gui.map(|s| s.size),
+                            Some([4, 3]),
+                            "the reload's own answer, not the first load's"
+                        );
+                        assert_eq!(
+                            game.gui_sprite(&id("container/slot")).map(|s| s.size),
+                            Some([5, 5])
+                        );
+                    });
                 },
             );
         });
@@ -450,41 +520,43 @@ mod texture_atlas_stitched_tests {
             vec![ModEntry::new("keeper", Box::new(Keeper(Arc::clone(&kept))))].into();
         with_mods(mods, || {
             super::super::native_entity_refs::tests::with_client_game(|game| {
-                // The first load, as `run` fires it before `client_setup`.
-                game.texture_atlases_stitched();
-                {
+                game.with_here(|game, lp| {
+                    // The first load, as `run` fires it before `client_setup`.
+                    game.texture_atlases_stitched(lp);
+                    {
+                        let kept = kept.lock().unwrap();
+                        assert_eq!(kept.atlases, [TextureAtlas::Blocks, TextureAtlas::Gui]);
+                        assert!(kept.stone.is_some(), "stone is in the block arrays");
+                        let slot = kept.slot.expect("the slot sprite is in the GUI atlas");
+                        assert_eq!(slot.size, [18, 18], "the slot's own pixels");
+                        let [u0, v0, u1, v1] = slot.uv;
+                        assert!(0.0 <= u0 && u0 < u1 && u1 <= 1.0, "{:?}", slot.uv);
+                        assert!(0.0 <= v0 && v0 < v1 && v1 <= 1.0, "{:?}", slot.uv);
+                    }
+                    // A mod's namespace is part of the name; one the atlas lacks is none.
+                    assert_eq!(game.gui_sprite(&id("mymod:container/slot")), None);
+                    assert_eq!(game.gui_sprite(&id("gui/no_such_sprite")), None);
+                    // F3+T: the reload stages on a worker and applies here.
+                    kept.lock().unwrap().atlases.clear();
+                    game.spawn_pack_reload(lp, super::super::packs::ReloadKind::Selection)
+                        .unwrap();
+                    let started = std::time::Instant::now();
+                    while game.client.pack_reload.0.is_some() {
+                        assert!(
+                            started.elapsed().as_secs() < 300,
+                            "the reload never finished"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        game.drive_pack_reload(lp);
+                    }
                     let kept = kept.lock().unwrap();
                     assert_eq!(kept.atlases, [TextureAtlas::Blocks, TextureAtlas::Gui]);
-                    assert!(kept.stone.is_some(), "stone is in the block arrays");
-                    let slot = kept.slot.expect("the slot sprite is in the GUI atlas");
-                    assert_eq!(slot.size, [18, 18], "the slot's own pixels");
-                    let [u0, v0, u1, v1] = slot.uv;
-                    assert!(0.0 <= u0 && u0 < u1 && u1 <= 1.0, "{:?}", slot.uv);
-                    assert!(0.0 <= v0 && v0 < v1 && v1 <= 1.0, "{:?}", slot.uv);
-                }
-                // A mod's namespace is part of the name; one the atlas lacks is none.
-                assert_eq!(game.gui_sprite(&id("mymod:container/slot")), None);
-                assert_eq!(game.gui_sprite(&id("gui/no_such_sprite")), None);
-                // F3+T: the reload stages on a worker and applies here.
-                kept.lock().unwrap().atlases.clear();
-                game.spawn_pack_reload(super::super::packs::ReloadKind::Selection)
-                    .unwrap();
-                let started = std::time::Instant::now();
-                while game.client.pack_reload.0.is_some() {
-                    assert!(
-                        started.elapsed().as_secs() < 300,
-                        "the reload never finished"
+                    assert_eq!(
+                        kept.slot.map(|s| s.size),
+                        Some([18, 18]),
+                        "looked up again in the new atlas"
                     );
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    game.drive_pack_reload();
-                }
-                let kept = kept.lock().unwrap();
-                assert_eq!(kept.atlases, [TextureAtlas::Blocks, TextureAtlas::Gui]);
-                assert_eq!(
-                    kept.slot.map(|s| s.size),
-                    Some([18, 18]),
-                    "looked up again in the new atlas"
-                );
+                });
             });
         });
     }
@@ -600,127 +672,197 @@ mod block_tint_color_tests {
     #[ignore = "daily"]
     fn a_tinted_face_takes_its_colour_where_it_stands() {
         super::super::native_entity_refs::tests::with_client_game(|game| {
-            let registry = game.client.client_pack.context.chunk.assets.registry;
-            let grass = registry.default_state("minecraft:grass_block").unwrap();
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let water = registry.default_state("minecraft:water").unwrap();
-            use std::sync::Arc;
-            use sunrise_assets::resource_source::{ResourceRoot, ResourceSource};
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.local")
-                .join(format!(
-                    "tint-fixture-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                ));
-            let write = |path: &str, bytes: &[u8]| {
-                let path = root.join(path);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, bytes).unwrap();
-            };
-            let png = |rgb: Vec<u8>| {
-                let mut bytes = Vec::new();
-                let mut encoder = png::Encoder::new(&mut bytes, 256, 256);
-                encoder.set_color(png::ColorType::Rgb);
-                encoder.set_depth(png::BitDepth::Eight);
-                let mut writer = encoder.write_header().unwrap();
-                writer.write_image_data(&rgb).unwrap();
-                writer.finish().unwrap();
-                bytes
-            };
-            // Synthetic pixels only. Vanilla clamps t and r, then samples at
-            // x = trunc(255 * (1 - t)), y = trunc(255 * (1 - r*t)).
-            // (1,1) -> (0,0); (0.5,0.5) -> (127,191), index 49023.
-            // Neither biome has a grass override/modifier. Uniform chunks make
-            // the BiomeColors blend equal to that one pixel, independent of zoom.
-            let mut pixels = vec![0; 256 * 256 * 3];
-            pixels[..3].copy_from_slice(&[0x12, 0x34, 0x56]);
-            pixels[49023 * 3..49023 * 3 + 3].copy_from_slice(&[0xAB, 0xCD, 0xEF]);
-            let image = png(pixels);
-            for name in ["grass", "foliage", "dry_foliage"] {
+            game.with_here(|game, lp| {
+                let registry = game.client.client_pack.context.chunk.assets.registry;
+                let grass = registry.default_state("minecraft:grass_block").unwrap();
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let water = registry.default_state("minecraft:water").unwrap();
+                use std::sync::Arc;
+                use sunrise_assets::resource_source::{ResourceRoot, ResourceSource};
+                static NEXT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local")
+                    .join(format!(
+                        "tint-fixture-{}-{}",
+                        std::process::id(),
+                        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    ));
+                let write = |path: &str, bytes: &[u8]| {
+                    let path = root.join(path);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, bytes).unwrap();
+                };
+                let png = |rgb: Vec<u8>| {
+                    let mut bytes = Vec::new();
+                    let mut encoder = png::Encoder::new(&mut bytes, 256, 256);
+                    encoder.set_color(png::ColorType::Rgb);
+                    encoder.set_depth(png::BitDepth::Eight);
+                    let mut writer = encoder.write_header().unwrap();
+                    writer.write_image_data(&rgb).unwrap();
+                    writer.finish().unwrap();
+                    bytes
+                };
+                // Synthetic pixels only. Vanilla clamps t and r, then samples at
+                // x = trunc(255 * (1 - t)), y = trunc(255 * (1 - r*t)).
+                // (1,1) -> (0,0); (0.5,0.5) -> (127,191), index 49023.
+                // Neither biome has a grass override/modifier. Uniform chunks make
+                // the BiomeColors blend equal to that one pixel, independent of zoom.
+                let mut pixels = vec![0; 256 * 256 * 3];
+                pixels[..3].copy_from_slice(&[0x12, 0x34, 0x56]);
+                pixels[49023 * 3..49023 * 3 + 3].copy_from_slice(&[0xAB, 0xCD, 0xEF]);
+                let image = png(pixels);
+                for name in ["grass", "foliage", "dry_foliage"] {
+                    write(
+                        &format!("assets/minecraft/textures/colormap/{name}.png"),
+                        &image,
+                    );
+                }
                 write(
-                    &format!("assets/minecraft/textures/colormap/{name}.png"),
-                    &image,
+                    "data/minecraft/worldgen/biome/plains.json",
+                    br#"{"temperature":1.0,"downfall":1.0}"#,
                 );
-            }
-            write(
-                "data/minecraft/worldgen/biome/plains.json",
-                br#"{"temperature":1.0,"downfall":1.0}"#,
-            );
-            write(
-                "data/minecraft/worldgen/biome/cool.json",
-                br#"{"temperature":0.5,"downfall":0.5}"#,
-            );
-            // A separate, constant water map: every sample and every blend is
-            // 0x2468AC, never either grass pixel or a biome's default water colour.
-            write(
-                "assets/test/polytone/colormaps/water.png",
-                &png([0x24, 0x68, 0xAC].repeat(256 * 256)),
-            );
-            write(
-                "assets/test/polytone/colors.json",
-                br#"{"biome_colors":{"water":"test:water"}}"#,
-            );
-            let biomes = Arc::new(
-                sunrise_level::biome::Biomes::load(&ResourceRoot::directory(root.clone())).unwrap(),
-            );
-            let source = ResourceSource::directory(root.clone());
-            let old = &game.client.client_pack.context;
-            let tables = sunrise_client::mesher::MeshTables::new(
-                &old.chunk.assets,
-                &old.mesh.render,
-                game.res.facts(),
-                sunrise_client::models::load_visibility(&game.options.resources, registry).unwrap(),
-                None,
-            )
-            .unwrap()
-            .with_polytone_colormaps(&source, registry);
-            game.client.client_pack.context =
-                Arc::new(sunrise_client_render::streaming::WorkerContext {
-                    chunk: sunrise_level::chunk_streamer::ChunkWorkerContext {
-                        assets: old.chunk.assets.clone(),
-                        biomes: biomes.clone(),
-                        light: old.chunk.light.clone(),
-                    },
-                    mesh: sunrise_client_render::streaming::MeshWorkerContext {
-                        render: old.mesh.render.clone(),
-                        tables: Arc::new(tables),
-                        hidden_states: old.mesh.hidden_states.clone(),
-                        part_tables: old.mesh.part_tables.clone(),
-                    },
-                });
-            game.world_biomes = Some(biomes.clone());
-            game.client.streaming.biome_blend = 0;
-            game.world.chunks.clear();
-            for (cx, name) in [(0, "minecraft:plains"), (4, "minecraft:cool")] {
-                for dz in -1..=1 {
-                    for dx in -1..=1 {
-                        let mut chunk = sunrise_level::chunk::Chunk::empty(cx + dx, dz);
-                        for y in 0..96 {
-                            for z in 0..4 {
-                                for x in 0..4 {
-                                    chunk.set_biome_cell(x, y, z, biomes.id(name));
+                write(
+                    "data/minecraft/worldgen/biome/cool.json",
+                    br#"{"temperature":0.5,"downfall":0.5}"#,
+                );
+                // A separate, constant water map: every sample and every blend is
+                // 0x2468AC, never either grass pixel or a biome's default water colour.
+                write(
+                    "assets/test/polytone/colormaps/water.png",
+                    &png([0x24, 0x68, 0xAC].repeat(256 * 256)),
+                );
+                write(
+                    "assets/test/polytone/colors.json",
+                    br#"{"biome_colors":{"water":"test:water"}}"#,
+                );
+                let biomes = Arc::new(
+                    sunrise_level::biome::Biomes::load(&ResourceRoot::directory(root.clone()))
+                        .unwrap(),
+                );
+                let source = ResourceSource::directory(root.clone());
+                let old = &game.client.client_pack.context;
+                let tables = sunrise_client::mesher::MeshTables::new(
+                    &old.chunk.assets,
+                    &old.mesh.render,
+                    game.res.facts(),
+                    sunrise_client::models::load_visibility(&game.options.resources, registry)
+                        .unwrap(),
+                    None,
+                )
+                .unwrap()
+                .with_polytone_colormaps(&source, registry);
+                game.client.client_pack.context =
+                    Arc::new(sunrise_client_render::streaming::WorkerContext {
+                        chunk: sunrise_level::chunk_streamer::ChunkWorkerContext {
+                            assets: old.chunk.assets.clone(),
+                            biomes: biomes.clone(),
+                            light: old.chunk.light.clone(),
+                        },
+                        mesh: sunrise_client_render::streaming::MeshWorkerContext {
+                            render: old.mesh.render.clone(),
+                            tables: Arc::new(tables),
+                            hidden_states: old.mesh.hidden_states.clone(),
+                            part_tables: old.mesh.part_tables.clone(),
+                        },
+                    });
+                game.world_biomes = Some(biomes.clone());
+                game.client.streaming.biome_blend = 0;
+                lp.common.lv.world.chunks.clear();
+                for (cx, name) in [(0, "minecraft:plains"), (4, "minecraft:cool")] {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            let mut chunk = sunrise_level::chunk::Chunk::empty(cx + dx, dz);
+                            for y in 0..96 {
+                                for z in 0..4 {
+                                    for x in 0..4 {
+                                        chunk.set_biome_cell(x, y, z, biomes.id(name));
+                                    }
                                 }
                             }
+                            lp.common
+                                .lv
+                                .world
+                                .chunks
+                                .insert((cx + dx, dz), Arc::new(chunk));
                         }
-                        game.world.chunks.insert((cx + dx, dz), Arc::new(chunk));
                     }
                 }
-            }
-            assert_eq!(game.block_tint_color(grass, 0, [8, 64, 8]), Some(0x123456));
-            assert_eq!(game.block_tint_color(grass, 0, [72, 64, 8]), Some(0xABCDEF));
-            for pos in [[8, 64, 8], [72, 64, 8]] {
-                assert_eq!(game.block_tint_color(water, 0, pos), Some(0x2468AC));
-                assert_eq!(game.block_tint_color(grass, -1, pos), None);
-                let untinted = game.block_tint_color(stone, 0, pos);
-                assert_eq!(untinted, None);
-                assert_eq!(untinted.unwrap_or(0xFFFFFF), 0xFFFFFF);
-                assert_eq!(game.block_tint_color(water, 1, pos), None);
-            }
-            std::fs::remove_dir_all(root).unwrap();
+                assert_eq!(
+                    game.block_tint_color(lp, grass, 0, [8, 64, 8]),
+                    Some(0x123456)
+                );
+                assert_eq!(
+                    game.block_tint_color(lp, grass, 0, [72, 64, 8]),
+                    Some(0xABCDEF)
+                );
+                for pos in [[8, 64, 8], [72, 64, 8]] {
+                    assert_eq!(game.block_tint_color(lp, water, 0, pos), Some(0x2468AC));
+                    assert_eq!(game.block_tint_color(lp, grass, -1, pos), None);
+                    let untinted = game.block_tint_color(lp, stone, 0, pos);
+                    assert_eq!(untinted, None);
+                    assert_eq!(untinted.unwrap_or(0xFFFFFF), 0xFFFFFF);
+                    assert_eq!(game.block_tint_color(lp, water, 1, pos), None);
+                }
+                std::fs::remove_dir_all(root).unwrap();
+            });
         });
     }
 }
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+
+/// A sprite by its full name (`item/apple` is `minecraft:item/apple`).
+fn sprite_name(sprite: &str) -> String {
+    sunrise_game_data::identifier::parse_identifier(sprite).unwrap_or_else(|| sprite.to_owned())
+}
+
+#[cfg(test)]
+mod item_sprites_tests {
+    use mod_api::{ItemSprite, ItemSprites};
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_reads_the_sprites_its_default_model_draws() {
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            game.with_here(|game, lp| {
+                let key = |id: &str| mod_api::__private::item_key(id).unwrap();
+                let sprite =
+                    |texture: &str, tint_index| ItemSprite::new(texture.into(), tint_index);
+                let unknown = mod_api::__private::parts_installation::item_key(u32::MAX);
+                let read = game.item_sprites(
+                    lp,
+                    &[
+                        key("minecraft:apple"),
+                        unknown,
+                        key("minecraft:leather_helmet"),
+                        key("minecraft:stone"),
+                    ],
+                );
+                assert_eq!(
+                    read[0],
+                    Some(ItemSprites::new(
+                        vec![sprite("minecraft:item/apple", 0)],
+                        Some("minecraft:item/apple".into()),
+                    ))
+                );
+                assert_eq!(read[1], None);
+                assert_eq!(
+                    read[2].as_ref().unwrap().layers,
+                    [
+                        sprite("minecraft:item/leather_helmet", 0),
+                        sprite("minecraft:item/leather_helmet_overlay", 1),
+                    ]
+                );
+                let stone = read[3].as_ref().unwrap();
+                assert_eq!(stone.layers, [sprite("minecraft:block/stone", -1)]);
+                assert_eq!(stone.particle.as_deref(), Some("minecraft:block/stone"));
+
+                // Resolution is ownerless and levelless, so changing the current dimension leaves sprites unchanged.
+                let before_dim = game.item_sprites(lp, &[key("minecraft:apple")]);
+                game.common.level.dimension = "minecraft:the_nether".into();
+                assert_eq!(game.item_sprites(lp, &[key("minecraft:apple")]), before_dim);
+            });
+        });
+    }
+}

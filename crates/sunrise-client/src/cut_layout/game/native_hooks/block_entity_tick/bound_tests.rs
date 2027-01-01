@@ -81,7 +81,12 @@ impl BlockEntityTickSlot for After {
 /// Once, when the loop is about to tick the block entity at `at`, does `act` to the game.
 struct Before {
     at: Pos,
-    act: Option<fn(&mut sunrise_gameplay::game::ServerGame<'_>)>,
+    act: Option<
+        fn(
+            &mut sunrise_gameplay::game::ServerGame<'_>,
+            &mut sunrise_gameplay::game::server_side::ServerTurn,
+        ),
+    >,
 }
 
 impl BlockEntityTickSlot for Before {
@@ -89,7 +94,7 @@ impl BlockEntityTickSlot for Before {
         if tick.pos == self.at
             && let Some(act) = self.act.take()
         {
-            act(tick.game);
+            act(tick.game, tick.lp);
         }
         LoopFlow::Continue
     }
@@ -106,10 +111,15 @@ fn row(id: i32) -> BlockEntity {
 }
 
 /// The mod's block at `pos`, with its block entity whose first data slot is `id`.
-fn place(game: &mut sunrise_gameplay::game::ServerGame<'_>, pos: Pos, id: i32) {
+fn place(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    pos: Pos,
+    id: i32,
+) {
     let state = game.pack.assets.registry.default_state(MACHINE).unwrap();
-    game.world.set(pos.0, pos.1, pos.2, state).unwrap();
-    game.world.block_entities.insert(pos, row(id));
+    lp.common.lv.world.set(pos.0, pos.1, pos.2, state).unwrap();
+    lp.common.lv.world.block_entities.insert(pos, row(id));
 }
 
 /// The mod installed, its block entity type's owner published (so a disabled mod's block
@@ -127,11 +137,15 @@ fn with_bound(test: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>, &Ti
         );
     };
     with_mods_game(entries, owners, |game| {
-        game.options.dedicated = Some(Vec::new());
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        enable_block_ticks(game);
+        game.with_turn(|game, lp| {
+            game.options.dedicated = Some(Vec::new());
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            enable_block_ticks(game, lp);
+        });
         test(game, &ticker);
     });
 }
@@ -156,21 +170,25 @@ fn mod_block_entities_tick_in_ticker_order_only_in_block_ticking_chunks() {
         return;
     }
     with_bound(|game, ticker| {
-        // Loaded, but far beyond the player's simulation distance.
-        let far = (64 * 16 + 1, 64, 1);
-        game.world
-            .chunks
-            .insert((64, 0), Arc::new(Chunk::empty(64, 0)));
-        for (pos, id) in [(C, 3), (A, 1), (far, 4), (B, 2)] {
-            place(game, pos, id);
-        }
-        let ticking = game.block_ticking_area();
-        assert!(ticking(A.0, A.2) && !ticking(far.0, far.2));
-        let mut after = After::default();
-        game.tick_block_entities_with(&mut after).unwrap();
-        game.tick_block_entities_with(&mut ()).unwrap();
-        assert_eq!(seen(ticker), [3, 1, 2, 3, 1, 2]);
-        assert_eq!(after.0, [C, A, B]);
+        game.with_turn(|game, lp| {
+            // Loaded, but far beyond the player's simulation distance.
+            let far = (64 * 16 + 1, 64, 1);
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((64, 0), Arc::new(Chunk::empty(64, 0)));
+            for (pos, id) in [(C, 3), (A, 1), (far, 4), (B, 2)] {
+                place(game, lp, pos, id);
+            }
+            let ticking = game.block_ticking_area(lp);
+            assert!(ticking(A.0, A.2) && !ticking(far.0, far.2));
+            let mut after = After::default();
+            game.tick_block_entities_with(lp, &mut after).unwrap();
+            game.tick_block_entities_with(lp, &mut ()).unwrap();
+            assert_eq!(seen(ticker), [3, 1, 2, 3, 1, 2]);
+            assert_eq!(after.0, [C, A, B]);
+        });
     });
 }
 
@@ -182,36 +200,38 @@ fn a_removed_or_replaced_mod_block_entity_ticks_no_more_as_the_old_one() {
         return;
     }
     with_bound(|game, ticker| {
-        for (pos, id) in [(A, 1), (B, 2), (C, 3)] {
-            place(game, pos, id);
-        }
-        // Removed by a slot while the pass visits A: B, later in the list, is passed over.
-        let mut remove_b = Before {
-            at: A,
-            act: Some(|game| {
-                game.world.block_entities.remove(&B);
-            }),
-        };
-        game.tick_block_entities_with(&mut remove_b).unwrap();
-        assert_eq!(seen(ticker), [1, 3]);
-        // Removed between passes, with the game's own loop.
-        game.world.block_entities.remove(&C);
-        game.tick_block_entities_with(&mut ()).unwrap();
-        assert_eq!(seen(ticker), [1, 3, 1]);
-        // Replaced in place by a new instance of the same type: the slot ticks the new one.
-        game.world.block_entities.replace(A, row(10));
-        game.tick_block_entities_with(&mut ()).unwrap();
-        assert_eq!(seen(ticker), [1, 3, 1, 10]);
-        // Replaced by the slot visiting it, just before its tick: the new instance ticks, as the
-        // tick reads the generation afresh.
-        let mut replace_a = Before {
-            at: A,
-            act: Some(|game| {
-                game.world.block_entities.replace(A, row(20));
-            }),
-        };
-        game.tick_block_entities_with(&mut replace_a).unwrap();
-        assert_eq!(seen(ticker), [1, 3, 1, 10, 20]);
+        game.with_turn(|game, lp| {
+            for (pos, id) in [(A, 1), (B, 2), (C, 3)] {
+                place(game, lp, pos, id);
+            }
+            // Removed by a slot while the pass visits A: B, later in the list, is passed over.
+            let mut remove_b = Before {
+                at: A,
+                act: Some(|_, lp| {
+                    lp.common.lv.world.block_entities.remove(&B);
+                }),
+            };
+            game.tick_block_entities_with(lp, &mut remove_b).unwrap();
+            assert_eq!(seen(ticker), [1, 3]);
+            // Removed between passes, with the game's own loop.
+            lp.common.lv.world.block_entities.remove(&C);
+            game.tick_block_entities_with(lp, &mut ()).unwrap();
+            assert_eq!(seen(ticker), [1, 3, 1]);
+            // Replaced in place by a new instance of the same type: the slot ticks the new one.
+            lp.common.lv.world.block_entities.replace(A, row(10));
+            game.tick_block_entities_with(lp, &mut ()).unwrap();
+            assert_eq!(seen(ticker), [1, 3, 1, 10]);
+            // Replaced by the slot visiting it, just before its tick: the new instance ticks, as the
+            // tick reads the generation afresh.
+            let mut replace_a = Before {
+                at: A,
+                act: Some(|_, lp| {
+                    lp.common.lv.world.block_entities.replace(A, row(20));
+                }),
+            };
+            game.tick_block_entities_with(lp, &mut replace_a).unwrap();
+            assert_eq!(seen(ticker), [1, 3, 1, 10, 20]);
+        });
     });
 }
 
@@ -223,27 +243,29 @@ fn a_bound_ticker_checks_its_block_state_on_every_visit() {
         return;
     }
     with_bound(|game, ticker| {
-        place(game, A, 1);
-        let valid = game.world.block(A.0, A.1, A.2);
-        let lit = sunrise_gameplay_common::game::native_hooks::with_property(
-            game.pack.assets.registry,
-            valid,
-            "lit",
-            "true",
-        )
-        .unwrap();
-        let glass = glass(game);
-        game.tick_block_entities_with(&mut ()).unwrap();
-        // Raw writes keep the block entity and its ticker: each visit reads the state again.
-        let mut ticks = vec![1];
-        for (state, ticked) in [(glass, false), (lit, true), (glass, false), (valid, true)] {
-            game.world.set(A.0, A.1, A.2, state).unwrap();
-            game.tick_block_entities_with(&mut ()).unwrap();
-            if ticked {
-                ticks.push(1);
+        game.with_turn(|game, lp| {
+            place(game, lp, A, 1);
+            let valid = lp.common.lv.world.block(A.0, A.1, A.2);
+            let lit = sunrise_gameplay_common::game::native_hooks::with_property(
+                game.pack.assets.registry,
+                valid,
+                "lit",
+                "true",
+            )
+            .unwrap();
+            let glass = glass(game);
+            game.tick_block_entities_with(lp, &mut ()).unwrap();
+            // Raw writes keep the block entity and its ticker: each visit reads the state again.
+            let mut ticks = vec![1];
+            for (state, ticked) in [(glass, false), (lit, true), (glass, false), (valid, true)] {
+                lp.common.lv.world.set(A.0, A.1, A.2, state).unwrap();
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                if ticked {
+                    ticks.push(1);
+                }
+                assert_eq!(seen(ticker), ticks);
             }
-            assert_eq!(seen(ticker), ticks);
-        }
+        })
     });
 }
 
@@ -255,17 +277,19 @@ fn a_disabled_mods_ticker_stops_until_the_mod_is_on_again() {
         return;
     }
     with_bound(|game, ticker| {
-        place(game, A, 1);
-        game.tick_block_entities_with(&mut ()).unwrap();
-        assert!(mod_api::__private::set_mod_enabled("bound_tick", false));
-        game.tick_block_entities_with(&mut ()).unwrap();
-        let mut after = After::default();
-        game.tick_block_entities_with(&mut after).unwrap();
-        assert_eq!(seen(ticker), [1]);
-        assert!(after.0.is_empty());
-        assert!(mod_api::__private::set_mod_enabled("bound_tick", true));
-        game.tick_block_entities_with(&mut ()).unwrap();
-        assert_eq!(seen(ticker), [1, 1]);
+        game.with_turn(|game, lp| {
+            place(game, lp, A, 1);
+            game.tick_block_entities_with(lp, &mut ()).unwrap();
+            assert!(mod_api::__private::set_mod_enabled("bound_tick", false));
+            game.tick_block_entities_with(lp, &mut ()).unwrap();
+            let mut after = After::default();
+            game.tick_block_entities_with(lp, &mut after).unwrap();
+            assert_eq!(seen(ticker), [1]);
+            assert!(after.0.is_empty());
+            assert!(mod_api::__private::set_mod_enabled("bound_tick", true));
+            game.tick_block_entities_with(lp, &mut ()).unwrap();
+            assert_eq!(seen(ticker), [1, 1]);
+        });
     });
 }
 
@@ -277,26 +301,28 @@ fn a_mod_disabled_by_the_visiting_slot_does_not_tick_that_entry() {
         return;
     }
     with_bound(|game, ticker| {
-        place(game, A, 1);
-        // The pass checked the owner before `before`; the slot then turns the mod off, so only
-        // the check after the slot keeps the entry from its tick and its after-slot.
-        let mut slots = (
-            Before {
-                at: A,
-                act: Some(|_| {
-                    assert!(mod_api::__private::set_mod_enabled("bound_tick", false));
-                }),
-            },
-            After::default(),
-        );
-        game.tick_block_entities_with(&mut slots).unwrap();
-        assert!(mod_api::__private::block_entity_owner_disabled(KIND));
-        assert!(seen(ticker).is_empty());
-        assert!(slots.1.0.is_empty());
-        assert!(mod_api::__private::set_mod_enabled("bound_tick", true));
-        game.tick_block_entities_with(&mut slots.1).unwrap();
-        assert_eq!(seen(ticker), [1]);
-        assert_eq!(slots.1.0, [A]);
+        game.with_turn(|game, lp| {
+            place(game, lp, A, 1);
+            // The pass checked the owner before `before`; the slot then turns the mod off, so only
+            // the check after the slot keeps the entry from its tick and its after-slot.
+            let mut slots = (
+                Before {
+                    at: A,
+                    act: Some(|_, _| {
+                        assert!(mod_api::__private::set_mod_enabled("bound_tick", false));
+                    }),
+                },
+                After::default(),
+            );
+            game.tick_block_entities_with(lp, &mut slots).unwrap();
+            assert!(mod_api::__private::block_entity_owner_disabled(KIND));
+            assert!(seen(ticker).is_empty());
+            assert!(slots.1.0.is_empty());
+            assert!(mod_api::__private::set_mod_enabled("bound_tick", true));
+            game.tick_block_entities_with(lp, &mut slots.1).unwrap();
+            assert_eq!(seen(ticker), [1]);
+            assert_eq!(slots.1.0, [A]);
+        });
     });
 }
 
@@ -308,19 +334,21 @@ fn a_panicking_ticker_is_isolated_and_the_pass_goes_on() {
         return;
     }
     with_bound(|game, ticker| {
-        for (pos, id) in [(A, 1), (B, 2), (C, 3)] {
-            place(game, pos, id);
-        }
-        *ticker.panics_on.lock().unwrap() = Some(2);
-        let mut after = After::default();
-        // The panic stays in the mod's call: the pass ends normally, and the mod's ticker is off
-        // for the session from the one that panicked on. Whether a poisoned ticker's entry still
-        // gets its after-slot is #7314, so only the entries up to the panic are pinned.
-        game.tick_block_entities_with(&mut after).unwrap();
-        assert_eq!(seen(ticker), [1, 2]);
-        assert_eq!(after.0[..2], [A, B]);
-        game.tick_block_entities_with(&mut ()).unwrap();
-        assert_eq!(seen(ticker), [1, 2]);
+        game.with_turn(|game, lp| {
+            for (pos, id) in [(A, 1), (B, 2), (C, 3)] {
+                place(game, lp, pos, id);
+            }
+            *ticker.panics_on.lock().unwrap() = Some(2);
+            let mut after = After::default();
+            // The panic stays in the mod's call: the pass ends normally, and the mod's ticker is off
+            // for the session from the one that panicked on. Whether a poisoned ticker's entry still
+            // gets its after-slot is #7314, so only the entries up to the panic are pinned.
+            game.tick_block_entities_with(lp, &mut after).unwrap();
+            assert_eq!(seen(ticker), [1, 2]);
+            assert_eq!(after.0[..2], [A, B]);
+            game.tick_block_entities_with(lp, &mut ()).unwrap();
+            assert_eq!(seen(ticker), [1, 2]);
+        });
     });
 }
 
@@ -336,53 +364,63 @@ fn each_mod_tick_runs_under_the_mod_block_entity_label() {
         return;
     }
     with_bound(|game, ticker| {
-        let (furnace, detector) = ((7, 64, 1), (9, 64, 1));
-        let registry = &game.pack.assets.registry;
-        let (furnace_state, detector_state) = (
-            registry.default_state("minecraft:furnace").unwrap(),
-            registry
-                .default_state("minecraft:daylight_detector")
-                .unwrap(),
-        );
-        game.world
-            .set(furnace.0, furnace.1, furnace.2, furnace_state)
-            .unwrap();
-        game.world.block_entities.insert(
-            furnace,
-            BlockEntity::Furnace(sunrise_level::containers::Furnace {
-                kind: sunrise_level::containers::FurnaceKind::Furnace,
-                items: [None, None, None],
-                lit_remaining: 0,
-                lit_total: 0,
-                cooking_timer: 0,
-                cooking_total: 0,
-                speed: 1.0,
-                recipes_used: Default::default(),
-            }),
-        );
-        place(game, A, 1);
-        game.world
-            .set(detector.0, detector.1, detector.2, detector_state)
-            .unwrap();
-        game.world
-            .block_entities
-            .insert(detector, BlockEntity::DaylightDetector);
-        place(game, B, 2);
-        // The first kind in the list is the furnace's: a label kept from it, or never renamed
-        // for a later kind, would show on the mod ticks.
-        game.tick_block_entities_with(&mut ()).unwrap();
-        let order: Vec<Pos> = game
-            .world
-            .block_entities
-            .ticker_slots()
-            .iter()
-            .map(|(pos, _)| *pos)
-            .collect();
-        assert_eq!(order, [furnace, A, detector, B]);
-        assert_eq!(seen(ticker), [1, 2]);
-        assert_eq!(
-            *ticker.names.lock().unwrap(),
-            ["mod_block_entity", "mod_block_entity"]
-        );
+        game.with_turn(|game, lp| {
+            let (furnace, detector) = ((7, 64, 1), (9, 64, 1));
+            let registry = &game.pack.assets.registry;
+            let (furnace_state, detector_state) = (
+                registry.default_state("minecraft:furnace").unwrap(),
+                registry
+                    .default_state("minecraft:daylight_detector")
+                    .unwrap(),
+            );
+            lp.common
+                .lv
+                .world
+                .set(furnace.0, furnace.1, furnace.2, furnace_state)
+                .unwrap();
+            lp.common.lv.world.block_entities.insert(
+                furnace,
+                BlockEntity::Furnace(sunrise_level::containers::Furnace {
+                    kind: sunrise_level::containers::FurnaceKind::Furnace,
+                    items: [None, None, None],
+                    lit_remaining: 0,
+                    lit_total: 0,
+                    cooking_timer: 0,
+                    cooking_total: 0,
+                    speed: 1.0,
+                    recipes_used: Default::default(),
+                }),
+            );
+            place(game, lp, A, 1);
+            lp.common
+                .lv
+                .world
+                .set(detector.0, detector.1, detector.2, detector_state)
+                .unwrap();
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .insert(detector, BlockEntity::DaylightDetector);
+            place(game, lp, B, 2);
+            // The first kind in the list is the furnace's: a label kept from it, or never renamed
+            // for a later kind, would show on the mod ticks.
+            game.tick_block_entities_with(lp, &mut ()).unwrap();
+            let order: Vec<Pos> = lp
+                .common
+                .lv
+                .world
+                .block_entities
+                .ticker_slots()
+                .iter()
+                .map(|(pos, _)| *pos)
+                .collect();
+            assert_eq!(order, [furnace, A, detector, B]);
+            assert_eq!(seen(ticker), [1, 2]);
+            assert_eq!(
+                *ticker.names.lock().unwrap(),
+                ["mod_block_entity", "mod_block_entity"]
+            );
+        });
     });
 }

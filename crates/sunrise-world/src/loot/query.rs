@@ -1,29 +1,16 @@
 //! Shared queried parameters and NeoForge conditions for both loot evaluators.
-use super::LootStack;
 use std::{
     cell::{OnceCell, RefCell},
     rc::Rc,
 };
 pub use sunrise_core::UNKNOWN_LOOT_TABLE;
 
-/// Parameters shared unchanged by all nested tables. The first id set wins.
+/// The table id shared unchanged by all nested tables. The first id set wins.
 #[derive(Default)]
 pub struct LootQuery {
     id: OnceCell<String>,
-    /// The stack whose data is being queried. No existing engine caller sets it.
-    pub queried_stack: Option<LootStack>,
-    /// Tool retained by the world evaluator and its nested tables.
-    pub tool: Option<LootStack>,
 }
 impl LootQuery {
-    /// An unset query with stack parameters retained for every nested table.
-    pub fn new(queried_stack: Option<LootStack>, tool: Option<LootStack>) -> Self {
-        Self {
-            id: OnceCell::new(),
-            queried_stack,
-            tool,
-        }
-    }
     /// Set once, either by the caller or after the root completes.
     pub fn set_id(&self, id: &str) {
         self.id.get_or_init(|| id.to_owned());
@@ -64,10 +51,6 @@ pub trait LootAbilityTool {
     fn item_id(&self) -> &str;
     /// Empty or air stacks never perform abilities and never dispatch listeners.
     fn is_empty(&self) -> bool;
-    /// Present when the evaluator already holds a [`LootStack`].
-    fn as_loot_stack(&self) -> Option<&LootStack> {
-        None
-    }
     /// Non-empty count and optional damage for a resident engine `ItemStack`.
     fn resident_scalars(&self) -> Option<(std::num::NonZeroU32, Option<u32>)> {
         None
@@ -75,20 +58,6 @@ pub trait LootAbilityTool {
     /// Lazily encode extra components for a resident engine `ItemStack` only when projected.
     fn encode_components(&self) -> Option<sunrise_core::nbt::Tag> {
         None
-    }
-}
-
-impl LootAbilityTool for LootStack {
-    fn item_id(&self) -> &str {
-        &self.item
-    }
-
-    fn is_empty(&self) -> bool {
-        self.count <= 0 || self.item == "minecraft:air"
-    }
-
-    fn as_loot_stack(&self) -> Option<&LootStack> {
-        Some(self)
     }
 }
 

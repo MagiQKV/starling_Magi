@@ -443,6 +443,15 @@ impl RegistrationData {
     pub fn initial_config_dir() -> Option<Arc<std::path::Path>> {
         registration_data()?.config_dir
     }
+    /// A built-in registry's names from the startup registration snapshot, when published.
+    pub fn initial_registry(name: &str) -> Option<Arc<[String]>> {
+        let data = registration_data()?;
+        let at = data
+            .registries
+            .binary_search_by(|(known, _)| known.as_str().cmp(name))
+            .ok()?;
+        Some(Arc::clone(&data.registries[at].1))
+    }
     /// The startup `config/` directory from the published registration snapshot,
     /// falling back to `<current_dir>/config` in isolated tests with no snapshot.
     pub fn resolved_config_dir() -> Arc<std::path::Path> {
@@ -999,6 +1008,11 @@ pub trait WorldgenHost {
     /// turns. None when its block has no such property, for a state this game does not have, and
     /// in a context with no block states at hand.
     fn state_property(&self, state: crate::BlockState, key: &str) -> Option<String>;
+
+    /// `BlockState.is(TagKey)` against merged server block tags (defaulting omitted namespaces to `minecraft`); `Some(false)` for nonmembers or malformed tags, `None` if tags are unloaded or `block` is unresolved.
+    fn block_in_tag(&self, _block: crate::BlockKey, _tag: &str) -> Option<bool> {
+        None
+    }
 }
 
 // no wire: a process-local borrow of frozen worldgen metadata.
@@ -1021,6 +1035,7 @@ pub struct OwningWorldgen<'a> {
     source: &'a dyn WorldgenReader,
     state_with_property: &'a StateWithProperty<'a>,
     state_property: &'a StateProperty<'a>,
+    block_in_tag: &'a BlockInTag<'a>,
     mods: LoadedMods,
 }
 
@@ -1031,19 +1046,22 @@ type StateWithProperty<'a> =
 /// `BlockState.getValue` as the game answers it for [`OwningWorldgen`].
 type StateProperty<'a> = dyn Fn(crate::BlockState, &str) -> Option<String> + 'a;
 
+/// `BlockState.is(TagKey)` as the game answers it for [`OwningWorldgen`].
+type BlockInTag<'a> = dyn Fn(crate::BlockKey, &str) -> Option<bool> + 'a;
+
 impl<'a> OwningWorldgen<'a> {
-    /// Borrow the owning engine's frozen metadata reader and its block-state build and read
-    /// (`BlockState.setValue`, `getValue`). A context with no block index to answer from passes
-    /// closures that answer None.
+    /// Borrows the engine's frozen metadata reader and block-state / merged block-tag closures (passing `None`-returning closures when unavailable).
     pub fn new(
         source: &'a dyn WorldgenReader,
         state_with_property: &'a StateWithProperty<'a>,
         state_property: &'a StateProperty<'a>,
+        block_in_tag: &'a BlockInTag<'a>,
     ) -> Self {
         Self {
             source,
             state_with_property,
             state_property,
+            block_in_tag,
             mods: LoadedMods::enabled_at_startup(),
         }
     }
@@ -1069,6 +1087,9 @@ impl WorldgenHost for OwningWorldgen<'_> {
     }
     fn state_property(&self, state: crate::BlockState, key: &str) -> Option<String> {
         (self.state_property)(state, key)
+    }
+    fn block_in_tag(&self, block: crate::BlockKey, tag: &str) -> Option<bool> {
+        (self.block_in_tag)(block, tag)
     }
 }
 

@@ -9,6 +9,7 @@ impl crate::game::ServerGame<'_> {
     /// 375.
     pub(in crate::game) fn native_arrow_nock(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         name: &str,
         bow: &ItemStack,
@@ -16,6 +17,6 @@ impl crate::game::ServerGame<'_> {
         has_ammo: bool,
         cancel: &mut bool,
     ) {
-        self.fire_arrow_nock(player, name, bow, hand, has_ammo, cancel);
+        self.fire_arrow_nock(lp, player, name, bow, hand, has_ammo, cancel);
     }
 }

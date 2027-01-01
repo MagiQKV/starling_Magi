@@ -1,6 +1,6 @@
 //! The block-state definition types a mod registers (`register_block_state_models`, NeoForge's
 //! `RegisterBlockStateModels`) and the picks their providers answer.
-use crate::{Identifier, RegisterBlockStateModelsEvent, Tag};
+use crate::{ClientHost, Identifier, RegisterBlockStateModelsEvent, Tag};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// One answer a block-state definition provider gives for a blockstate file naming it
@@ -60,6 +60,11 @@ impl<'a> BlockStateDefinitionInput<'a> {
     }
 }
 
+/// A retained block model property callback bound at `register_block_state_models`: the
+/// property's current value on this client, or `None` for no answer.
+// no wire: retained process-local block model property callback.
+pub type BlockModelPropertyFn = dyn Fn(&dyn ClientHost) -> Option<String> + Send + Sync;
+
 /// A retained block-state definition provider callback bound at `register_block_state_models`.
 // no wire: retained process-local block-state definition provider callback.
 pub type BlockStateDefinitionFn = dyn Fn(&BlockStateDefinitionInput<'_>) -> Result<Vec<BlockStateModelPick>, String>
@@ -83,7 +88,26 @@ impl RegisterBlockStateModelsEvent<'_> {
     {
         self.definitions.push(BlockStateDefinitionRegistration {
             id,
-            instantiate: Arc::new(provider),
+            provider: BlockStateProvider::Definition(Arc::new(provider)),
+        });
+    }
+
+    /// Register a client-side model property under `id`: blockstate `variants` and `multipart`
+    /// entries may pick a model by it with a `sunrise:select` object, and the game asks `value`
+    /// for the property's current value (a client setting, say) with the client host.
+    ///
+    /// `value` is asked when resources load and reload and when a mod calls
+    /// `ClientHost::refresh_block_model_properties`, never while a section meshes. A property
+    /// that answers `None` draws each select's `fallback`. Any valid `<namespace>:<path>`
+    /// identifier is accepted; a later registration for the same ID replaces the earlier one
+    /// (last-writer-wins) with a warning naming both mods.
+    pub fn register_model_property<F>(&mut self, id: Identifier, value: F)
+    where
+        F: Fn(&dyn ClientHost) -> Option<String> + Send + Sync + 'static,
+    {
+        self.definitions.push(BlockStateDefinitionRegistration {
+            id,
+            provider: BlockStateProvider::ModelProperty(Arc::new(value)),
         });
     }
 }
@@ -94,8 +118,20 @@ impl RegisterBlockStateModelsEvent<'_> {
 #[doc(hidden)]
 #[non_exhaustive]
 pub struct BlockStateDefinitionRegistration {
-    /// The block-state definition type identifier.
+    /// The block-state definition type or block model property identifier.
     pub id: Identifier,
-    /// The provider callback invoked when a blockstate file names this definition type.
-    pub instantiate: Arc<BlockStateDefinitionFn>,
+    /// What the identifier names and the callback behind it.
+    pub provider: BlockStateProvider,
+}
+
+/// The callback a [`BlockStateDefinitionRegistration`] binds.
+// no wire: retained process-local callback.
+// hidden: retained registration staging belongs to the game
+#[doc(hidden)]
+#[non_exhaustive]
+pub enum BlockStateProvider {
+    /// The provider invoked when a blockstate file names the definition type.
+    Definition(Arc<BlockStateDefinitionFn>),
+    /// The value of a block model property blockstate selects read.
+    ModelProperty(Arc<BlockModelPropertyFn>),
 }

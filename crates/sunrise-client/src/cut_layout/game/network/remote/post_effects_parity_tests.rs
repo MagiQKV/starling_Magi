@@ -60,6 +60,7 @@ pub(crate) fn json_strings(v: &serde_json::Value) -> Vec<String> {
 
 pub(crate) fn wait_for_pong(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     peer: &mut Connection,
     ping_id: i32,
 ) {
@@ -67,7 +68,7 @@ pub(crate) fn wait_for_pong(
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        game.poll_remote().unwrap();
+        game.poll_remote(lp).unwrap();
         while let Ok((id, body)) = peer.recv() {
             if matches!(S::decode(id, &body), Ok(S::Pong(p)) if p.id == ping_id) {
                 return;

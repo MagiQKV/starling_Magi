@@ -211,7 +211,7 @@ pub trait LevelSpawningBackendMut {
     /// <kind> <pos> <nbt>` takes it — vanilla `SummonCommand.createEntity` /
     /// `ServerLevel.tryAddFreshEntityWithPassengers`, passengers included): its
     /// [`EntityRef`]. Routes parked dimensions by handle; returns
-    /// `Err(LevelWriteError::InTransaction)` when summoning into a parked
+    /// `Err(LevelWriteError::Unsettled)` when summoning into a parked
     /// dimension while a Host transaction is open, `Err(LevelWriteError::Stale)`
     /// for a stale or closed level handle, and `Err(LevelWriteError::Unavailable)`
     /// on a client or outside the world phase. Returns `Ok(None)` for a position

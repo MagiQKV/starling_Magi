@@ -3,7 +3,6 @@
 //! cuts, and the "longest only" error collector whose entries become both
 //! the parse error and the completion suggestions.
 use super::{CmdResult, CommandError, Reader, SuggestionsBuilder, args};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 pub type Atom = &'static str;
@@ -314,7 +313,7 @@ pub struct State<'g, V> {
     grammar: &'g Grammar<V>,
     pub input: &'g str,
     pub cursor: usize,
-    cache: HashMap<(usize, RuleId), Option<(V, usize)>>,
+    cache: sunrise_core::fast_hash::FxHashMap<(usize, RuleId), Option<(V, usize)>>, // LOOKUP
     pub scope: Scope<V>,
     controls: Vec<bool>,
     errors: Vec<(Sugg, Reason)>,
@@ -339,7 +338,7 @@ impl<'g, V: Value> State<'g, V> {
             grammar,
             input,
             cursor,
-            cache: HashMap::new(),
+            cache: sunrise_core::fast_hash::FxHashMap::default(),
             scope: Scope::new(),
             controls: Vec::new(),
             errors: Vec::new(),

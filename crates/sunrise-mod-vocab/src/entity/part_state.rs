@@ -38,9 +38,8 @@ use std::fmt;
 /// their own nested transaction and store the new value only when the closure returns, as
 /// [`BlockEntityPartState`]'s do. Every call first checks that `self.state_key()` belongs to
 /// the active installation and that `entity` is of the open world and still names a resident
-/// entity, in the level this host is in:
+/// entity, in any open level:
 /// - a removed, unloaded or moved entity refuses with [`PartStateError::Stale`];
-/// - an entity in another level refuses with [`PartStateError::OtherLevel`];
 /// - an entity out of its level's lists for its own tick refuses with
 ///   [`PartStateError::HolderBusy`].
 ///
@@ -132,9 +131,10 @@ pub enum EntityResidency {
 impl PartStateHolder for EntityRef {
     fn part_state_holder(self, host: &dyn Host) -> Result<Holder, PartStateError> {
         match self.residency(host) {
-            EntityResidency::InPlace => Ok(Holder::Entity(self.id())),
+            EntityResidency::InPlace | EntityResidency::OtherLevel => {
+                Ok(Holder::Entity(self.id().get()))
+            }
             EntityResidency::Busy => Err(PartStateError::HolderBusy),
-            EntityResidency::OtherLevel => Err(PartStateError::OtherLevel),
             EntityResidency::Gone => Err(PartStateError::Stale),
         }
     }
@@ -271,7 +271,11 @@ mod tests {
         impl Host for Bare {}
         crate::impl_host_areas!(Bare);
 
-        let entity = EntityRef::new(WorldEpoch::new(1), 7);
+        let entity = EntityRef::new(
+            WorldEpoch::new(1),
+            EntityId::new(7).unwrap(),
+            Incarnation::ENTITY,
+        );
         assert_eq!(entity.residency(&Bare), EntityResidency::Gone);
         assert_eq!(entity.part_state_holder(&Bare), Err(PartStateError::Stale));
 
@@ -293,7 +297,7 @@ mod tests {
         for (residency, expected) in [
             (EntityResidency::InPlace, Ok(Holder::Entity(7))),
             (EntityResidency::Busy, Err(PartStateError::HolderBusy)),
-            (EntityResidency::OtherLevel, Err(PartStateError::OtherLevel)),
+            (EntityResidency::OtherLevel, Ok(Holder::Entity(7))),
             (EntityResidency::Gone, Err(PartStateError::Stale)),
         ] {
             let host = WithResidency(residency);

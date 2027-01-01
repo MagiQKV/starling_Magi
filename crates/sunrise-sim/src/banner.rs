@@ -2,9 +2,10 @@
 //! `banner_patterns` layers carried by banner items, shields and placed
 //! banners, and the loom rules of `LoomMenu` (selectable patterns, the
 //! six-layer limit and the result stack).
+use crate::fast_hash::FxHashMap;
 use crate::items::{ItemStack, Items};
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{fs, path::Path, sync::Arc};
 use sunrise_core::nbt::Tag;
 use sunrise_level::dyes::{DYES, diffuse};
 
@@ -47,11 +48,11 @@ pub struct Banners {
     /// `#minecraft:no_item_required`, in tag order.
     no_item_required: Vec<Arc<str>>,
     /// Item -> `dye` component.
-    dyes: HashMap<Arc<str>, Arc<str>>,
+    dyes: FxHashMap<Arc<str>, Arc<str>>, // LOOKUP
     /// Item -> `provides_banner_patterns`, in tag order.
-    provided: HashMap<Arc<str>, Vec<Arc<str>>>,
+    provided: FxHashMap<Arc<str>, Vec<Arc<str>>>, // LOOKUP
     /// Banner-pattern tag id -> its members, for a component that names a tag.
-    pattern_tags: HashMap<String, Vec<Arc<str>>>,
+    pattern_tags: FxHashMap<String, Vec<Arc<str>>>, // LOOKUP
 }
 
 /// `Identifier.parse`: an id or tag without a namespace is `minecraft`'s.
@@ -121,7 +122,7 @@ impl Banners {
         tags: impl IntoIterator<Item = (String, Vec<String>)>,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
     ) -> Self {
-        let pattern_tags: HashMap<String, Vec<Arc<str>>> = tags
+        let pattern_tags: FxHashMap<String, Vec<Arc<str>>> = tags // LOOKUP
             .into_iter()
             .map(|(tag, members)| (tag, members.iter().map(|m| Arc::from(&**m)).collect()))
             .collect();

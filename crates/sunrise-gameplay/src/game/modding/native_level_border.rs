@@ -20,10 +20,11 @@ impl ServerGame<'_> {
     /// hook, and for a stale handle, a level the server has not opened or a client.
     pub(in crate::game) fn level_set_world_border_center(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         level: LevelRef,
         center: [f64; 2],
     ) -> bool {
-        let result = self.set_border_center(BorderTarget::Handle(level), center);
+        let result = self.set_border_center(lp, BorderTarget::Handle(level), center);
         report_border_write(level, "set_world_border_center", result)
     }
     /// `setSize(size)` when `ticks` is 0, otherwise `lerpSizeBetween(current, size, ticks)`; the
@@ -32,11 +33,12 @@ impl ServerGame<'_> {
     /// border-bounds hook, a stale handle, a level the server has not opened or a client.
     pub(in crate::game) fn level_set_world_border_size(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         level: LevelRef,
         size: f64,
         ticks: i64,
     ) -> bool {
-        let result = self.set_border_size(BorderTarget::Handle(level), size, ticks);
+        let result = self.set_border_size(lp, BorderTarget::Handle(level), size, ticks);
         report_border_write(level, "set_world_border_size", result)
     }
     /// `setDamagePerBlock` and `setSafeZone`: the damage a player outside takes per block past
@@ -44,12 +46,13 @@ impl ServerGame<'_> {
     /// or not finite, a stale handle, a level the server has not opened or a client.
     pub(in crate::game) fn level_set_world_border_damage(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         level: LevelRef,
         per_block: f64,
         safe_zone: f64,
     ) -> bool {
         let result = self
-            .border_mut(BorderTarget::Handle(level))
+            .border_mut(lp, BorderTarget::Handle(level))
             .and_then(|mut border| {
                 if !per_block.is_finite() || !safe_zone.is_finite() {
                     return Err("non-finite damage or safe zone".into());
@@ -65,12 +68,13 @@ impl ServerGame<'_> {
     /// for a negative value, a stale handle, a level the server has not opened or a client.
     pub(in crate::game) fn level_set_world_border_warning(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         level: LevelRef,
         distance: i32,
         ticks: i32,
     ) -> bool {
         let result = self
-            .border_mut(BorderTarget::Handle(level))
+            .border_mut(lp, BorderTarget::Handle(level))
             .map(|mut border| {
                 Self::set_border_warning_blocks(&mut border, distance);
                 Self::set_border_warning_time(&mut border, ticks);

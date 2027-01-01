@@ -2,9 +2,9 @@
 //! `/random reset` completes (RandomCommand).
 use std::sync::{Arc, atomic::AtomicI32, mpsc};
 use sunrise_game_data::text::Text;
+use sunrise_gameplay::game::game_tests::tests::server_game;
 use sunrise_protocol::packets::{configuration::ClientInformation, play::Clientbound};
 use sunrise_sim::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
-use {sunrise_gameplay::game::game_tests::tests::server_game, sunrise_gameplay_common::game::Dim};
 
 /// The packets a guest's connection was sent, encoded.
 pub(crate) fn packets(receiver: &mpsc::Receiver<Out>) -> Vec<Vec<u8>> {
@@ -65,62 +65,93 @@ pub(crate) fn server_with_guests<'a>(
     Vec<mpsc::Receiver<Out>>,
 ) {
     let mut fixture = server_game(resources);
-    let game = fixture.game_mut();
-    game.build_registries();
-    game.set_allow_commands(true);
-    game.lan_host(
-        sunrise_gameplay::game::lan::LanSettings {
-            port: 0,
-            guest_commands: true,
-            force_game_mode: false,
-        },
-        NetConfig {
-            announce: false,
-            ..NetConfig::loopback(0, "random-roll".into(), 4)
-        },
-        HubConfig {
-            default_game_mode: 0,
-            guest_commands: true,
-            force_game_mode: false,
-            hardcore: false,
-            view_distance: 2,
-            simulation_distance: 2,
-            dimension: Dim::Overworld.id().into(),
-            allow_flight: false,
-            seed: 0,
-            max_players: 4,
-            integrated: false,
-            levels: Default::default(),
-            level_seeds: Default::default(),
-        },
-    )
-    .unwrap();
-    let mut receivers = Vec::new();
-    for conn in [2, 7] {
-        let (tx, rx) = mpsc::channel();
-        let mut guest = Guest::new(
-            Joined {
-                conn,
-                uuid: u128::from(conn),
-                name: format!("Roller{conn}"),
-                properties: Vec::new(),
-                info: ClientInformation::new(2),
-                brand: "test".into(),
-                sender: PlayerSender::new(tx, Arc::default()),
-                latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:25565".parse().unwrap(),
-                expected: false,
+    let receivers = fixture.game_mut().with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.lan_host(
+            lp,
+            sunrise_gameplay::game::lan::LanSettings {
+                port: 0,
+                guest_commands: true,
+                force_game_mode: false,
             },
-            (1_000 + conn) as i32,
-            [8.5, 200.0, 8.5],
-            2,
-        );
-        guest.placed = true;
-        guest.loaded = true;
-        guest.permission = 2;
-        game.server.lan.as_mut().unwrap().hub.guests.push(guest);
-        receivers.push(rx);
-    }
+            NetConfig {
+                announce: false,
+                ..NetConfig::loopback(0, "random-roll".into(), 4)
+            },
+            HubConfig {
+                default_game_mode: 0,
+                guest_commands: true,
+                force_game_mode: false,
+                hardcore: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                allow_flight: false,
+                seed: 0,
+                max_players: 4,
+                integrated: false,
+                levels: Default::default(),
+                level_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let mut receivers = Vec::new();
+        for conn in [2, 7] {
+            let (tx, rx) = mpsc::channel();
+            let guest_key = sunrise_sim::lan::PlayerSlab::allocate(
+                &mut game.server.players,
+                sunrise_sim::lan::ActorIdentity {
+                    conn,
+                    uuid: u128::from(conn),
+                    entity_id: (1_000 + conn) as i32,
+                    fake: false,
+                    name: format!("Roller{conn}").into(),
+                },
+            )
+            .unwrap();
+            let mut guest = Guest::new(
+                guest_key,
+                Joined {
+                    conn,
+                    uuid: u128::from(conn),
+                    name: format!("Roller{conn}"),
+                    properties: Vec::new(),
+                    info: ClientInformation::new(2),
+                    brand: "test".into(),
+                    sender: PlayerSender::new(tx, Arc::default()),
+                    latency: Arc::new(AtomicI32::new(0)),
+                    address: "127.0.0.1:25565".parse().unwrap(),
+                    expected: false,
+                },
+                (1_000 + conn) as i32,
+                [8.5, 200.0, 8.5],
+                2,
+            );
+            guest.placed = true;
+            game.server
+                .players
+                .get_mut(guest_key)
+                .unwrap()
+                .body_parts()
+                .seed([8.5, 200.0, 8.5]);
+            guest.loaded = true;
+            game.server
+                .players
+                .get_mut(guest_key)
+                .unwrap()
+                .server
+                .permission = 2;
+            game.server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .push(guest, &mut game.server.players);
+            receivers.push(rx);
+        }
+        receivers
+    });
     (fixture, receivers)
 }
 
@@ -132,37 +163,42 @@ fn a_guests_roll_reaches_every_player_once() {
     let mut resources = None;
     let (mut fixture, receivers) = server_with_guests(&mut resources);
     let game = fixture.game_mut();
-    let (ok, lines) = game
-        .run_guest_command_told(sunrise_gameplay_common::game::lan_actions::GuestCommand {
-            conn: 2,
-            command: "random roll 1..2".into(),
-            permission: 2,
-            integrated: false,
-            quiet: false,
-        })
-        .expect("the guest is on");
-    assert!(ok);
-    let mine: Vec<String> = lines.iter().map(Text::plain).collect();
-    assert_eq!(mine.len(), 1, "{mine:?}");
-    assert_eq!(
-        lines[0].translation_key(),
-        Some("commands.random.roll"),
-        "{mine:?}"
-    );
-    assert!(mine[0].starts_with("Roller2 rolled "), "{mine:?}");
-    // The other player hears it through the hub, once, with the same line.
-    let theirs = chats(&receivers[1]);
-    assert_eq!(theirs.len(), 1, "{theirs:?}");
-    assert_eq!(theirs[0], mine[0]);
-    assert!(theirs[0].ends_with(" (from 1 to 2)"), "{theirs:?}");
-    // The rolling guest's own connection was skipped by the broadcast: the one
-    // copy it gets is the command's captured output.
-    let own = chats(&receivers[0]);
-    assert_eq!(
-        own.iter().filter(|line| *line == &mine[0]).count(),
-        1,
-        "{own:?}"
-    );
+    game.with_turn(|game, lp| {
+        let (ok, lines) = game
+            .run_guest_command_told(
+                lp,
+                sunrise_gameplay_common::game::lan_actions::GuestCommand {
+                    conn: 2,
+                    command: "random roll 1..2".into(),
+                    permission: 2,
+                    integrated: false,
+                    quiet: false,
+                },
+            )
+            .expect("the guest is on");
+        assert!(ok);
+        let mine: Vec<String> = lines.iter().map(Text::plain).collect();
+        assert_eq!(mine.len(), 1, "{mine:?}");
+        assert_eq!(
+            lines[0].translation_key(),
+            Some("commands.random.roll"),
+            "{mine:?}"
+        );
+        assert!(mine[0].starts_with("Roller2 rolled "), "{mine:?}");
+        // The other player hears it through the hub, once, with the same line.
+        let theirs = chats(&receivers[1]);
+        assert_eq!(theirs.len(), 1, "{theirs:?}");
+        assert_eq!(theirs[0], mine[0]);
+        assert!(theirs[0].ends_with(" (from 1 to 2)"), "{theirs:?}");
+        // The rolling guest's own connection was skipped by the broadcast: the one
+        // copy it gets is the command's captured output.
+        let own = chats(&receivers[0]);
+        assert_eq!(
+            own.iter().filter(|line| *line == &mine[0]).count(),
+            1,
+            "{own:?}"
+        );
+    });
 }
 
 /// RandomSequences.forAllSequences: the server's answer to the chat box's
@@ -173,15 +209,17 @@ fn the_reset_argument_offers_the_sequences_the_world_has() {
     let mut resources = None;
     let (mut fixture, receivers) = server_with_guests(&mut resources);
     let game = fixture.game_mut();
-    assert!(game.run_command("random value 1..10 minecraft:test"));
-    // ServerGamePacketListenerImpl.handleCustomCommandSuggestions: the
-    // `ask_server` request the window's chat box sends for `/random reset `.
-    let mut w = ::sunrise_core::vanilla_bytes::Writer::new();
-    w.varint(1);
-    w.string("random reset ");
-    game.guest_suggestions(2, &w.data);
-    let offered = suggestions(&receivers[0]);
-    assert!(offered.iter().any(|s| s == "minecraft:test"), "{offered:?}");
+    game.with_turn(|game, lp| {
+        assert!(game.run_command(lp, "random value 1..10 minecraft:test"));
+        // ServerGamePacketListenerImpl.handleCustomCommandSuggestions: the
+        // `ask_server` request the window's chat box sends for `/random reset `.
+        let mut w = ::sunrise_core::vanilla_bytes::Writer::new();
+        w.varint(1);
+        w.string("random reset ");
+        game.guest_suggestions(lp, 2, &w.data);
+        let offered = suggestions(&receivers[0]);
+        assert!(offered.iter().any(|s| s == "minecraft:test"), "{offered:?}");
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

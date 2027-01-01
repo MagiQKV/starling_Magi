@@ -209,7 +209,7 @@ Command::new("party leave").executes(|host, _source, command| {
 
 ## Run a command as a player
 
-`player.entity().run_command_with_output(host, line, level, suppress_output)` runs a command as that
+`player.body(host)?.entity().run_command_with_output(host, line, level, suppress_output)` runs a command as that
 player, from their position and rotation, with `@s` selecting them. Pass
 `PermissionLevel::from_level(i32::from(player.permission_level(host)?))` to use
 the player's own permission level. The supplied level is taken as given, so a mod

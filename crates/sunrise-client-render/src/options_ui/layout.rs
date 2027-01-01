@@ -181,20 +181,15 @@ impl OptionsUi {
                     ("sunrise.pages.open.mods", Some(Page::NativeGame)),
                     ("options.credits_and_attribution", Some(Page::Credits)),
                 ];
-                // sunrise-extras: without it, vanilla's last row instead of Sunrise Settings and
-                // Mods: Telemetry Data (greyed: nothing is sent) and Credits & Attribution.
+                // Without sunrise-extras, vanilla's greyed Telemetry Data stands for Sunrise Settings; Mods stays.
                 let plain;
                 let entries: &[_] = if sunrise_extras() {
                     &entries
                 } else {
-                    plain = [
-                        &entries[..entries.len() - 3],
-                        &[
-                            ("options.telemetry", None),
-                            ("options.credits_and_attribution", Some(Page::Credits)),
-                        ],
-                    ]
-                    .concat();
+                    plain = entries.map(|entry| match entry.1 {
+                        Some(Page::Sunrise) => ("options.telemetry", None),
+                        _ => entry,
+                    });
                     &plain
                 };
                 let entries = with_diagnostics(entries);
@@ -485,7 +480,7 @@ impl OptionsUi {
                 }
                 // Sunrise's own keys, under a category of their own after vanilla's: the same
                 // bindings the Gameplay page sets.
-                let sunrise: Vec<_> = crate::extras::KEYS
+                let sunrise: Vec<_> = crate::extras::keys()
                     .iter()
                     .filter(|(_, caption)| {
                         query.is_empty() || lang::get(caption).to_lowercase().contains(&query)
@@ -528,7 +523,7 @@ impl OptionsUi {
                     let change_x = reset_x - 5.0 - 75.0;
                     out.push(button(change_x, y, 75.0, message, Act::Key(name)));
                     let reset = button(reset_x, y, 50.0, tr("controls.reset"), Act::ResetKey(name));
-                    let default = crate::extras::Extras::default();
+                    let default = crate::extras::Extras::for_build();
                     out.push(if default.key(name) == s.extras.key(name) {
                         inactive(reset)
                     } else {

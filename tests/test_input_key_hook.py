@@ -19,6 +19,8 @@ class InputKeyHookTests(unittest.TestCase):
         actual = method(source.replace("    pub(super) fn native_panel_key_event(", "    fn native_panel_key_event("), "native_panel_key_event")
         fixture = r"""
 type KeyCode = i32;
+mod game { pub struct ClientTurn; }
+use game::ClientTurn;
 mod keybinds {
     pub fn key_name(key: i32) -> Option<&'static str> {
         (key == 1).then_some("key.keyboard.a")
@@ -27,16 +29,17 @@ mod keybinds {
 #[derive(Default)]
 struct Game { calls: Vec<&'static str> }
 impl Game {
-    fn native_panel_key(&mut self, name: &'static str) { self.calls.push(name); }
+    fn native_panel_key(&mut self, _lp: &mut ClientTurn, name: &'static str) { self.calls.push(name); }
     METHOD
 }
 #[test]
 fn panel_receives_only_named_nonrepeat_presses() {
     let mut game = Game::default();
-    game.native_panel_key_event(1, true, false);
-    game.native_panel_key_event(1, true, true);
-    game.native_panel_key_event(1, false, false);
-    game.native_panel_key_event(2, true, false);
+    let mut lp = ClientTurn;
+    game.native_panel_key_event(&mut lp, 1, true, false);
+    game.native_panel_key_event(&mut lp, 1, true, true);
+    game.native_panel_key_event(&mut lp, 1, false, false);
+    game.native_panel_key_event(&mut lp, 2, true, false);
     assert_eq!(game.calls, ["key.keyboard.a"]);
 }
 """.replace("METHOD", actual)
@@ -51,9 +54,11 @@ fn panel_receives_only_named_nonrepeat_presses() {
     @unittest.skipUnless(shutil.which("rustc"), "requires Rust")
     def test_original_event_after_handling_and_source_gates(self):
         source = (ROOT / "crates/sunrise-client-gameplay/src/game/runtime/window_handler.rs").read_text(encoding="utf-8")
-        actual = method(source, "window_event")
+        actual = method(source, "window_event") + method(source, "window_event_in")
         fixture = r"""
 type WindowId = i32;
+mod game { pub struct ClientTurn; }
+use game::ClientTurn;
 struct ActiveEventLoop;
 struct Window;
 impl Window { fn id(&self) -> i32 { 7 } }
@@ -107,15 +112,18 @@ struct ClientGame { client: ClientState, early: bool,
 impl ClientGame {
     fn scripted_run(&self) -> bool { false }
     // `game/interface/pointer_capture.rs`: a mod screen's deferred pointer grab; no mod screen here.
-    fn apply_pointer_grab_request(&mut self) {}
-    fn handle_window_event(&mut self, _: &ActiveEventLoop, _: WindowId, mut event: WindowEvent,
+    fn apply_pointer_grab_request(&mut self, _: &mut ClientTurn) {}
+    fn with_here<R>(&mut self, f: impl FnOnce(&mut Self, &mut ClientTurn) -> R) -> R {
+        f(self, &mut ClientTurn)
+    }
+    fn handle_window_event(&mut self, _: &mut ClientTurn, _: &ActiveEventLoop, _: WindowId, mut event: WindowEvent,
                            _: input_trace::InputOrigin) {
         self.calls.push("handle"); self.client.modifiers = 0;
         if let WindowEvent::KeyboardInput { event, .. } = &mut event { event.physical_key = PhysicalKey::Code(99); event.text = ""; }
         if self.early { return; }
         self.calls.push("finish");
     }
-    fn key_input(&mut self, name: Option<&'static str>, layout: Option<&'static str>, raw: u32, action: KeyAction,
+    fn key_input(&mut self, _: &mut ClientTurn, name: Option<&'static str>, layout: Option<&'static str>, raw: u32, action: KeyAction,
                  modifiers: u32) {
         let name = name.unwrap_or("key.keyboard.unknown");
         self.calls.push("hook"); self.observed.push((name, layout, raw, action, modifiers));

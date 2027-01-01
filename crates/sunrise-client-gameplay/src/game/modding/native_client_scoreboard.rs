@@ -1,11 +1,9 @@
 //! Scoped reads of the scoreboard populated by client play packets.
 
-use crate::game::ClientGame;
 use core::ops::ControlFlow;
 use mod_api::{
-    ClientObjective, ClientScore, ClientScoreboard, ClientSessionReadError, ClientTeam,
-    CollisionRule, DisplaySlot, NumberFormat, ObjectiveRenderType, TeamColor, TeamVisibility, Text,
-    TextFormError,
+    ClientObjective, ClientScore, ClientScoreboard, ClientTeam, CollisionRule, DisplaySlot,
+    NumberFormat, ObjectiveRenderType, TeamColor, TeamVisibility, Text, TextFormError,
 };
 use sunrise_game_data::{
     scoreboard::{self as sb, Comp, comp_text},
@@ -76,39 +74,37 @@ fn api_color(team: &sb::Team) -> Option<TeamColor> {
     team.color.as_deref().and_then(TeamColor::from_name)
 }
 
-impl ClientGame<'_> {
-    /// No board is exposed until this window has a logged-in client world.
-    pub(in crate::game) fn client_scoreboard(
-        &self,
-    ) -> Result<Option<&dyn ClientScoreboard>, ClientSessionReadError> {
-        Ok(self.native_session().map(|_| self as &dyn ClientScoreboard))
-    }
-}
-
 // Lend the state already resident on ClientGame; only the nested views need stack wrappers.
-impl ClientScoreboard for ClientGame<'_> {
-    fn visit_objectives(
-        &self,
-        visit: &mut dyn FnMut(&dyn ClientObjective) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
-        ScoreboardView(&self.common.score).visit_objectives(visit)
-    }
+macro_rules! impl_client_scoreboard {
+    ($ty:ty) => {
+        impl ClientScoreboard for $ty {
+            fn visit_objectives(
+                &self,
+                visit: &mut dyn FnMut(&dyn ClientObjective) -> ControlFlow<()>,
+            ) -> ControlFlow<()> {
+                ScoreboardView(&self.g.common.score).visit_objectives(visit)
+            }
 
-    fn visit_teams(
-        &self,
-        visit: &mut dyn FnMut(&dyn ClientTeam) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
-        ScoreboardView(&self.common.score).visit_teams(visit)
-    }
+            fn visit_teams(
+                &self,
+                visit: &mut dyn FnMut(&dyn ClientTeam) -> ControlFlow<()>,
+            ) -> ControlFlow<()> {
+                ScoreboardView(&self.g.common.score).visit_teams(visit)
+            }
 
-    fn with_slot(
-        &self,
-        slot: DisplaySlot,
-        visit: &mut dyn FnMut(&dyn ClientObjective),
-    ) -> Option<()> {
-        ScoreboardView(&self.common.score).with_slot(slot, visit)
-    }
+            fn with_slot(
+                &self,
+                slot: DisplaySlot,
+                visit: &mut dyn FnMut(&dyn ClientObjective),
+            ) -> Option<()> {
+                ScoreboardView(&self.g.common.score).with_slot(slot, visit)
+            }
+        }
+    };
 }
+
+impl_client_scoreboard!(crate::game::client_side::ClientAt<'_, '_>);
+impl_client_scoreboard!(crate::game::client_side::ClientAtRef<'_, '_>);
 
 struct ScoreboardView<'a>(&'a ScoreState);
 

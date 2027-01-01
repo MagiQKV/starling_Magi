@@ -1,12 +1,14 @@
 //! The damage engine's tests, beside the mob body they build.
 
 use crate::health::*;
+use crate::store::base::BaseFlags;
+use crate::store::entity_store::SyncBits;
 #[test]
 fn a_hook_can_refuse_one_damage_type_and_allow_another() {
-    use crate::mobs::{Damage, DamageKind, Mob};
+    use crate::mobs::{Damage, DamageKind, TestMob};
     fn immune_to_generic(_: DamageLevel<'_>, hurting: Hurting<'_>, vanilla: bool) -> bool {
         match hurting {
-            Hurting::Mob(_, hit) if matches!(hit.kind, DamageKind::Generic) => true,
+            Hurting::Mob(_, _, _, hit) if matches!(hit.kind, DamageKind::Generic) => true,
             _ => vanilla,
         }
     }
@@ -16,16 +18,16 @@ fn a_hook_can_refuse_one_damage_type_and_allow_another() {
     };
     let mut test_level = TestLevel::with_hooks(0, hooks);
     let level = &mut test_level.level();
-    let mut mob = Mob::new(
+    let mut mob = TestMob::new(
         9201,
         crate::mobs::sensor_scan_tests::kind(),
         Default::default(),
         0.0,
     );
     assert!(!mob.damage(level, 2.0, Damage::of(DamageKind::Generic)));
-    assert_eq!(mob.health, 10.0);
+    assert_eq!(mob.synced.health(), 10.0);
     assert!(mob.damage(level, 2.0, Damage::of(DamageKind::Fall)));
-    assert_eq!(mob.health, 8.0);
+    assert_eq!(mob.synced.health(), 8.0);
 }
 
 #[test]
@@ -128,7 +130,9 @@ fn set_hook() -> (crate::health::DamageHooks, fn(i32) -> Vec<(String, f32)>) {
             | Hurting::Dragon(e, s)
             | Hurting::ArmorStand(e, s)
             | Hurting::Entity(e, _, s) => (e, format!("{} {}", s.damage_type, s.causing)),
-            Hurting::Mob(mob, source) => (mob.core.id as i32, format!("{:?}", source.kind)),
+            Hurting::Mob(_, base, _, source) => {
+                (base.id.get() as i32, format!("{:?}", source.kind))
+            }
         };
         if !matches!(entity, 9001..=9005 | 9011..=9013) {
             return false;
@@ -172,9 +176,9 @@ fn the_native_damage_hook_changes_or_cancels_a_mobs_hit() {
     let (hooks, seen) = set_hook();
     let mut test_level = crate::health::TestLevel::with_hooks(0, hooks);
     let level = &mut test_level.level();
-    use crate::mobs::{Damage, DamageKind, Mob};
+    use crate::mobs::{Damage, DamageKind, TestMob};
     let mob = |id| {
-        Mob::new(
+        TestMob::new(
             id,
             crate::mobs::sensor_scan_tests::kind(),
             Default::default(),
@@ -193,14 +197,14 @@ fn the_native_damage_hook_changes_or_cancels_a_mobs_hit() {
     let mut kept = mob(9001);
     assert!(!kept.damage(level, 2.0, hit));
     assert_eq!(
-        (kept.health, kept.invulnerable, kept.hurt_time),
+        (kept.synced.health(), kept.invulnerable, kept.hurt_time),
         (10.0, 0, 0)
     );
-    assert!(kept.outbox.is_empty() && kept.core.velocity == Default::default());
+    assert!(kept.outbox.is_empty() && kept.base.velocity == Default::default());
     assert_eq!(seen(9001), [("PlayerAttack".to_owned(), 2.0)]);
     let mut doubled = mob(9002);
     assert!(doubled.damage(level, 2.0, hit));
-    assert_eq!(doubled.health, 6.0);
+    assert_eq!(doubled.synced.health(), 6.0);
     // 8 damage on a mob with 1.5 absorption hearts. Armor took none: +1 then x2 is 2, so 6
     // goes on. The hearts would take their 1.5; half of it is 0.75, so 5.25 reaches the
     // health (10 - 5.25) and 0.75 hearts are left.
@@ -208,13 +212,16 @@ fn the_native_damage_hook_changes_or_cancels_a_mobs_hit() {
     modified.add_effect("absorption", 600, 0);
     modified.absorption = 1.5;
     assert!(modified.damage(level, 8.0, hit));
-    assert_eq!((modified.health, modified.absorption), (4.75, 0.75));
+    assert_eq!(
+        (modified.synced.health(), modified.absorption),
+        (4.75, 0.75)
+    );
     // The same hit with no modifier: 8 less the 1.5 hearts.
     let mut plain = mob(9006);
     plain.add_effect("absorption", 600, 0);
     plain.absorption = 1.5;
     assert!(plain.damage(level, 8.0, hit));
-    assert_eq!((plain.health, plain.absorption), (3.5, 0.0));
+    assert_eq!((plain.synced.health(), plain.absorption), (3.5, 0.0));
 }
 
 /// What the knockback hook of these tests saw: the entity, the hit that
@@ -231,10 +238,10 @@ fn set_knockback_hook() -> (
 ) {
     use crate::health::{DamageLevel, Hurting, Knock};
     fn hook(_: DamageLevel<'_>, pushed: Hurting<'_>, knock: &mut Knock) -> bool {
-        let Hurting::Mob(mob, source) = pushed else {
+        let Hurting::Mob(_, base, _, source) = pushed else {
             return false;
         };
-        let entity = mob.core.id as i32;
+        let entity = base.id.get() as i32;
         if !(9101..=9106).contains(&entity) {
             return false;
         }
@@ -272,18 +279,18 @@ fn set_knockback_hook() -> (
 /// gear's modifiers, which the game hands the mob as `gear_knockback`.
 #[test]
 fn a_mobs_gear_resists_knockback() {
-    use crate::mobs::{Damage, Mob};
+    use crate::mobs::{Damage, TestMob};
     let mut test_level = crate::health::TestLevel::new(0);
     let level = &mut test_level.level();
     let hit = Damage::player([3.0, 0.0, 0.0]);
     let mut pushed = |gear: Option<f64>, own: f64| {
-        let mut m = Mob::new(
+        let mut m = TestMob::new(
             9200,
             crate::mobs::sensor_scan_tests::kind(),
             Default::default(),
             0.0,
         );
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         m.attrs.knockback_resistance = own;
         m.extra.gear_knockback = gear.map(|amount| {
             Box::new(crate::mobs::GearKnockback {
@@ -291,8 +298,9 @@ fn a_mobs_gear_resists_knockback() {
                 modifiers: vec![(amount, crate::mobs::finalize::Op::AddValue)],
             })
         });
-        m.knockback(level, 0.4, 3.0, 0.0, &hit, 0.0);
-        m.core.velocity.x
+        m.mob
+            .knockback(&mut m.base, &mut m.synced, level, 0.4, 3.0, 0.0, &hit, 0.0);
+        m.base.velocity.x
     };
     assert_eq!(pushed(None, 0.0), -0.4);
     assert_eq!(pushed(None, 0.5), -0.2);
@@ -311,33 +319,34 @@ fn the_native_knockback_hook_changes_or_cancels_a_mobs_push() {
     let mut test_level = crate::health::TestLevel::with_hooks(0, hooks);
     let level = &mut test_level.level();
     use crate::health::Knock;
-    use crate::mobs::{Damage, Mob};
+    use crate::mobs::{Damage, TestMob};
     let mob = |id, resistance| {
-        let mut m = Mob::new(
+        let mut m = TestMob::new(
             id,
             crate::mobs::sensor_scan_tests::kind(),
             Default::default(),
             0.0,
         );
-        m.ground.on_ground = true;
+        m.base.flags.insert(BaseFlags::ON_GROUND);
         m.attrs.knockback_resistance = resistance;
         m
     };
-    let velocity = |m: &Mob| (m.core.velocity.x, m.core.velocity.y, m.core.velocity.z);
+    let velocity = |m: &TestMob| (m.base.velocity.x, m.base.velocity.y, m.base.velocity.z);
     let hit = Damage::player([3.0, 0.0, 0.0]);
     let mut push = |id, resistance| {
         let mut m = mob(id, resistance);
-        m.knockback(level, 0.4, 3.0, 0.0, &hit, 0.0);
+        m.mob
+            .knockback(&mut m.base, &mut m.synced, level, 0.4, 3.0, 0.0, &hit, 0.0);
         m
     };
     // No mod in the way (the hook leaves 9100 alone): vanilla's push, away from x = 3.
     let plain = push(9100, 0.0);
     assert_eq!(velocity(&plain), (-0.4, 0.4, 0.0));
-    assert!(plain.needs_sync);
+    assert!(plain.synced.sync_requests().contains(SyncBits::NEEDS));
     // Canceled: no motion, no resync. The hook saw the push the game made.
     let kept = push(9101, 0.0);
     assert_eq!(velocity(&kept), (0.0, 0.0, 0.0));
-    assert!(!kept.needs_sync);
+    assert!(!kept.synced.sync_requests().contains(SyncBits::NEEDS));
     let made = Knock {
         strength: 0.4,
         x: 3.0,

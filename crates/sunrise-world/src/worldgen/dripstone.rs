@@ -39,7 +39,7 @@ impl Column {
 struct Speleothem {
     base: BlockStateId,
     pointed: BlockStateId,
-    replaceable: Arc<BTreeSet<BlockStateId>>,
+    replaceable: Arc<BTreeSet<BlockStateId>>, // LOOKUP
     lava: BlockStateId,
     blocks: Arc<TreeBlocks>,
 }
@@ -48,7 +48,7 @@ impl Speleothem {
         bindings: &FeatureBlockBindings<'_>,
         base: BlockStateId,
         pointed: BlockStateId,
-        replaceable: Arc<BTreeSet<BlockStateId>>,
+        replaceable: Arc<BTreeSet<BlockStateId>>, // LOOKUP
     ) -> Result<Self, DecodeError> {
         let registry = bindings.registry();
         let default = |state: BlockStateId| {

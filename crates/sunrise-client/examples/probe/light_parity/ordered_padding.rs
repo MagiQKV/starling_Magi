@@ -4,7 +4,7 @@ use std::{fmt::Write, path::PathBuf};
 use sunrise_client::{
     assets::Assets,
     biome::Biomes,
-    chunk::{Chunk, MIN_Y, SECTIONS},
+    chunk::{Chunk, LevelShape, MIN_Y, SECTIONS},
     lan::chunks::ChunkEncoder,
     light::light_from_saved_layers,
     save,
@@ -102,7 +102,7 @@ pub(super) fn write_report(resources: PathBuf, output: PathBuf) -> sunrise_clien
             }
         }
 
-        let bytes = encoder.body_in(chunk, &world)?;
+        let bytes = encoder.body_in(LevelShape::OVERWORLD, chunk, &world)?;
         let mut packet = Reader::new(&bytes);
         assert_eq!(packet.varint()?, LEVEL_CHUNK_WITH_LIGHT);
         assert_eq!((packet.i32()?, packet.i32()?), (0, 0));

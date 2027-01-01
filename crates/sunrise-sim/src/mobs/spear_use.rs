@@ -4,14 +4,16 @@
 //! and the fight activity's `SpearApproach`, `SpearAttack` and `SpearRetreat`
 //! of piglins.
 //! A mob's `using_item` counts the ticks of the use up from 1, which the
-//! living entity flags tell the clients (`mob_meta`), so the arm and the
+//! living entity flags tell the clients (`write_back` / `sync_mob_species_mux`), so the arm and the
 //! spear are drawn charging for them as well.
 use super::{
-    Damage, DamageKind, Mob, MobEvent, MobWorld, Species, WeaponAttack, WeaponHit, Who,
+    Damage, DamageKind, Mob, MobEvent, MobSyncedWork, MobWorld, Species, WeaponAttack, WeaponHit,
+    Who,
     brain::Timed,
     goals::{Cx, Goal, LOOK, MOVE, goal_clone, reduced},
 };
 use crate::spear_sim::{Kinetic, REACH, hits_in_reach};
+use crate::store::base::EntityBase;
 use sunrise_core::geometry::{Aabb, Vec3, trig::Mth};
 
 /// The kinetic weapon in the main hand (`getMainHandItem().get(KINETIC_WEAPON)`).
@@ -39,7 +41,7 @@ pub fn is_using_item(m: &Mob) -> bool {
 /// `LivingEntity.startUsingItem` of a hand, false when it is empty or a use
 /// runs: the use of a kinetic weapon starts with a new `recentKineticEnemies`
 /// (`update_using_item` stabs with the main hand's).
-pub fn start_using_item(m: &mut Mob, off_hand: bool) -> bool {
+pub fn start_using_item(m: &mut Mob, synced: &mut MobSyncedWork, off_hand: bool) -> bool {
     let held = if off_hand {
         m.extra.off_hand_id()
     } else {
@@ -49,7 +51,7 @@ pub fn start_using_item(m: &mut Mob, off_hand: bool) -> bool {
         return false;
     }
     m.extra.using_item = 1;
-    m.extra.using_off_hand = off_hand;
+    synced.set_using_off_hand(off_hand);
     if !off_hand && main_hand_kinetic(m).is_some() {
         m.extra.stabbed = Some(Vec::new());
     }
@@ -68,7 +70,13 @@ pub fn stop_using_item(m: &mut Mob) {
 /// before the AI: the stab of this tick, then one more tick used. A use whose
 /// weapon left the main hand ends. `known_speed` is what the mob moved last
 /// tick (`Entity.lastKnownSpeed`).
-pub fn update_using_item(m: &mut Mob, w: &MobWorld, known_speed: Vec3, events: &mut Vec<MobEvent>) {
+pub fn update_using_item(
+    m: &mut Mob,
+    base: &EntityBase,
+    w: &MobWorld,
+    known_speed: Vec3,
+    events: &mut Vec<MobEvent>,
+) {
     if m.extra.stabbed.is_none() {
         return;
     }
@@ -78,7 +86,7 @@ pub fn update_using_item(m: &mut Mob, w: &MobWorld, known_speed: Vec3, events: &
     };
     // `ItemStack.onUseTick` gets the ticks left; the use began at 1.
     let ticks_used = m.extra.using_item - 1;
-    damage_entities(m, &kinetic, ticks_used, w, known_speed, events);
+    damage_entities(m, base, &kinetic, ticks_used, w, known_speed, events);
     count_use_tick(m);
 }
 
@@ -102,7 +110,7 @@ struct Candidate {
 /// The entities a stab may hit (`PiercingWeapon.canHitEntity`): the player
 /// the mob sees and the other living mobs near it, but not the mount it sits
 /// on or the rider it carries.
-fn candidates(m: &Mob, w: &MobWorld) -> Vec<Candidate> {
+fn candidates(m: &Mob, base: &EntityBase, w: &MobWorld) -> Vec<Candidate> {
     let mut out = Vec::new();
     if let Some(p) = w.selected_player().filter(|p| p.alive && !p.spectator) {
         out.push(Candidate {
@@ -112,12 +120,13 @@ fn candidates(m: &Mob, w: &MobWorld) -> Vec<Candidate> {
         });
     }
     let r = 6.0;
-    let area = m.bounds().inflate(Vec3::new(r, r, r));
+    let area = m.bounds(base).inflate(Vec3::new(r, r, r));
+    let id = base.id.get();
     for s in w.others_near(area) {
-        if s.id == m.core.id
+        if s.id == id
             || !s.alive
-            || m.extra.mount == Some(s.id)
-            || m.extra.rider == Some(s.id)
+            || w.rides.vehicle(id) == Some(s.id)
+            || w.rides.first_passenger(id) == Some(s.id)
         {
             continue;
         }
@@ -131,9 +140,9 @@ fn candidates(m: &Mob, w: &MobWorld) -> Vec<Candidate> {
 }
 
 /// `Entity.getHeadLookAngle`: `calculateViewVector(xRot, yHeadRot)`.
-fn head_look_angle(m: &Mob) -> Vec3 {
+fn head_look_angle(m: &Mob, base: &EntityBase) -> Vec3 {
     let to_rad = std::f32::consts::PI / 180.0;
-    let x = m.head_pitch * to_rad;
+    let x = base.pitch * to_rad;
     let y = -m.head_yaw * to_rad;
     let (y_cos, y_sin, x_cos, x_sin) = (y.mcos(), y.msin(), x.mcos(), x.msin());
     Vec3::new(
@@ -145,9 +154,9 @@ fn head_look_angle(m: &Mob) -> Vec3 {
 
 /// `KineticWeapon.getMotion`: the known speed per second of the attacker, or
 /// of the mount it rides.
-fn motion(m: &Mob, w: &MobWorld, known_speed: Vec3) -> Vec3 {
-    m.extra
-        .mount
+fn motion(w: &MobWorld, base: &EntityBase, known_speed: Vec3) -> Vec3 {
+    w.rides
+        .vehicle(base.id.get())
         .and_then(|id| w.seen(id))
         .map_or(known_speed, |s| s.known_speed)
         .scale(20.0)
@@ -159,6 +168,7 @@ fn motion(m: &Mob, w: &MobWorld, known_speed: Vec3) -> Vec3 {
 /// its reach by the `mob_factor` of the spear's `AttackRange`.
 fn damage_entities(
     m: &mut Mob,
+    base: &EntityBase,
     k: &Kinetic,
     ticks_used: i32,
     w: &MobWorld,
@@ -169,27 +179,28 @@ fn damage_entities(
         return;
     }
     let ticks_used = ticks_used - k.delay_ticks;
-    let look = m.look_angle();
+    let look = m.look_angle(base);
     let look = Vec3::new(look[0], look[1], look[2]);
-    let attacker_speed = look.dot(motion(m, w, known_speed));
+    let attacker_speed = look.dot(motion(w, base, known_speed));
     // `AttackRange.effectiveMinRange` and `effectiveMaxRange` of a mob.
     let reach = (
         REACH.min * REACH.mob_factor,
         REACH.max * REACH.mob_factor,
         REACH.hitbox_margin,
     );
-    let targets = candidates(m, w);
+    let targets = candidates(m, base, w);
     let boxes: Vec<(usize, Aabb)> = targets
         .iter()
         .enumerate()
         .map(|(i, t)| (i, t.bounds))
         .collect();
-    let eye = Vec3::new(m.core.position.x, m.eye_y(), m.core.position.z);
+    let p = base.position();
+    let eye = Vec3::new(p.x, m.eye_y(base), p.z);
     let hits = hits_in_reach(
         &boxes,
         eye,
-        head_look_angle(m),
-        m.core.velocity,
+        head_look_angle(m, base),
+        base.velocity,
         reach,
         |from, to| w.clip_block(from, to),
     );
@@ -198,7 +209,7 @@ fn damage_entities(
     // `getAttributeBaseValue(ATTACK_DAMAGE)`: the base alone, without the
     // modifiers (Strength, Weakness, the weapon's, a command's) that
     // `m.attrs.attack_damage` holds.
-    let base = super::finalize::base_value(m, super::finalize::Attr::AttackDamage) as f32;
+    let base_damage = super::finalize::base_value(m, super::finalize::Attr::AttackDamage) as f32;
     let mut affected = false;
     for (contact, (i, _)) in hits.into_iter().enumerate() {
         let target = &targets[i];
@@ -228,9 +239,11 @@ fn damage_entities(
             .damage
             .test(ticks_used, attacker_speed, relative, action_factor);
         if dismounts || pushes || damages {
-            let amount = base + (relative * f64::from(k.damage_multiplier)).floor() as i32 as f32;
+            let amount =
+                base_damage + (relative * f64::from(k.damage_multiplier)).floor() as i32 as f32;
             affected |= stab_attack(
                 m,
+                base,
                 target.who,
                 contact,
                 amount,
@@ -243,9 +256,9 @@ fn damage_entities(
     if affected {
         // `Level.broadcastEntityEvent(mob, 2)`: the hit is felt and heard.
         events.push(MobEvent::EntityEvent {
-            mob: m.core.id,
+            mob: base.id.get(),
             event: 2,
-            at: [m.core.position.x, m.core.position.y, m.core.position.z],
+            at: [p.x, p.y, p.z],
         });
     }
 }
@@ -256,6 +269,7 @@ fn damage_entities(
 /// the target's damage cooldown refuses still counts as landed here.
 fn stab_attack(
     m: &mut Mob,
+    base: &EntityBase,
     target: Who,
     contact: usize,
     base_damage: f32,
@@ -266,7 +280,8 @@ fn stab_attack(
     let Some(weapon) = m.extra.main_hand_stack() else {
         return false;
     };
-    let from = [m.core.position.x, m.core.position.y, m.core.position.z];
+    let p = base.position();
+    let from = [p.x, p.y, p.z];
     let to_rad = std::f32::consts::PI / 180.0;
     // `LivingEntity.stabAttack`: a type in `cannot_be_dismounted_by_item_usage` stays seated.
     let flag = crate::items::EntityTypeTags::CANNOT_BE_DISMOUNTED_BY_ITEM_USAGE;
@@ -281,7 +296,7 @@ fn stab_attack(
         target,
         source: Damage {
             kind: DamageKind::Spear,
-            attacker: Some(Who::Mob(m.core.id)),
+            attacker: Some(Who::Mob(base.id.get())),
             from: Some(from),
             direct: None,
             direct_on_fire: false,
@@ -291,8 +306,8 @@ fn stab_attack(
         amount: base_damage,
         knockback: m.attrs.attack_knockback as f32,
         direction: [
-            f64::from((m.yaw * to_rad).msin()),
-            f64::from(-(m.yaw * to_rad).mcos()),
+            f64::from((base.yaw * to_rad).msin()),
+            f64::from(-(base.yaw * to_rad).mcos()),
         ],
         attack: WeaponAttack::Stab {
             deals_damage,
@@ -303,7 +318,7 @@ fn stab_attack(
     let affected = deals_damage || deals_knockback || dismounts;
     if affected {
         events.push(w.route_player_event(MobEvent::StabMemory {
-            attacker: m.core.id,
+            attacker: base.id.get(),
             target,
             contact,
             attempted_damage: deals_damage,
@@ -315,8 +330,9 @@ fn stab_attack(
 
 /// `Mob.chargeSpeedModifier` of the mount: a zombie horse runs 1.4 times as
 /// fast with a charging rider, a camel husk 4 times.
-fn charge_speed_modifier(m: &Mob, w: &MobWorld) -> f32 {
-    match m.extra.mount.and_then(|id| w.seen(id)).map(|s| s.species) {
+fn charge_speed_modifier(w: &MobWorld, base: &EntityBase) -> f32 {
+    let vehicle = w.rides.vehicle(base.id.get());
+    match vehicle.and_then(|id| w.seen(id)).map(|s| s.species) {
         Some(Species::ZombieHorse) => 1.4,
         Some(Species::CamelHusk) => 4.0,
         _ => 1.0,
@@ -324,8 +340,12 @@ fn charge_speed_modifier(m: &Mob, w: &MobWorld) -> f32 {
 }
 
 /// `Entity.isPassenger` as the 2 blocks it adds to the charge distances.
-fn passenger_distance(m: &Mob) -> i32 {
-    if m.extra.mount.is_some() { 2 } else { 0 }
+fn passenger_distance(w: &MobWorld, base: &EntityBase) -> i32 {
+    if w.rides.vehicle(base.id.get()).is_some() {
+        2
+    } else {
+        0
+    }
 }
 
 /// `ableToAttack` of `SpearUseGoal` and the spear behaviours: a target and a
@@ -424,15 +444,17 @@ impl SpearUse {
         let Some(t) = cx.w.target_info(who) else {
             return;
         };
-        let target_dist_sqr = m.distance_sqr(t.position);
-        let speed_modifier = f64::from(charge_speed_modifier(m, cx.w));
-        let mount_distance = passenger_distance(m);
+        let target_dist_sqr = m.distance_sqr(cx.base, t.position);
+        let speed_modifier = f64::from(charge_speed_modifier(cx.w, cx.base));
+        let mount_distance = passenger_distance(cx.w, cx.base);
         let at = [t.position.x, t.eye_y, t.position.z];
-        m.turn_to(at, 30.0, 30.0);
+        m.turn_to(cx.base, at, 30.0, 30.0);
         m.look_at_speed(at, 30.0, 30.0);
         if state.not_engaged_yet() {
             if target_dist_sqr > f64::from(self.approach_distance_sq) {
                 m.nav_move_to_entity(
+                    cx.base,
+                    cx.synced.read(),
                     cx.w,
                     [t.position.x, t.position.y, t.position.z],
                     1,
@@ -441,12 +463,13 @@ impl SpearUse {
                 return;
             }
             state.start_engagement(Self::kinetic_weapon_use_duration(m));
-            start_using_item(m, false);
+            start_using_item(m, cx.synced, false);
         }
         if state.tick_and_check_engagement() {
             stop_using_item(m);
             let distance = target_dist_sqr.sqrt();
             state.away_pos = m.land_random_pos_away_between(
+                cx.base,
                 cx.w,
                 0.0_f64.max(f64::from(9 + mount_distance) - distance),
                 1.0_f64.max(f64::from(11 + mount_distance) - distance),
@@ -458,6 +481,8 @@ impl SpearUse {
         if !state.tick_and_check_fleeing() {
             if let Some(away) = state.away_pos {
                 m.nav_move_to(
+                    cx.base,
+                    cx.synced.read(),
                     cx.w,
                     away,
                     speed_modifier * self.speed_modifier_when_repositioning,
@@ -471,6 +496,8 @@ impl SpearUse {
                 }
             } else {
                 m.nav_move_to_entity(
+                    cx.base,
+                    cx.synced.read(),
                     cx.w,
                     [t.position.x, t.position.y, t.position.z],
                     1,
@@ -480,6 +507,7 @@ impl SpearUse {
                 {
                     let distance = target_dist_sqr.sqrt();
                     state.away_pos = m.land_random_pos_away_between(
+                        cx.base,
                         cx.w,
                         f64::from(6 + mount_distance) - distance,
                         f64::from(7 + mount_distance) - distance,
@@ -509,15 +537,15 @@ impl Goal for SpearUse {
     }
     /// `SpearUseGoal.start`: aggressive, with a new state.
     #[inline]
-    fn start(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.ai.aggressive = true;
+    fn start(&mut self, _: &mut Mob, cx: &mut Cx) {
+        cx.synced.set_aggressive(true);
         self.state = Some(SpearUseState::new());
     }
     /// `SpearUseGoal.stop`: the navigation stops, the spear goes down.
     #[inline]
-    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         m.nav_stop();
-        m.ai.aggressive = false;
+        cx.synced.set_aggressive(false);
         self.state = None;
         stop_using_item(m);
     }
@@ -568,27 +596,29 @@ fn approach_check_extra_start_conditions(m: &Mob, w: &MobWorld) -> bool {
 }
 
 /// `SpearApproach.start`: aggressive, and the status is APPROACH.
-fn approach_start(m: &mut Mob) {
-    m.ai.aggressive = true;
+fn approach_start(m: &mut Mob, synced: &mut MobSyncedWork) {
+    synced.set_aggressive(true);
     m.extra.piglin.spear.status = Some(SpearStatus::Approach);
 }
 
 /// `SpearApproach.canStillUse`: able to attack and still farther from the
 /// target than the approach distance (`farEnough`).
-fn approach_can_still_use(m: &Mob, w: &MobWorld) -> bool {
+fn approach_can_still_use(m: &Mob, base: &EntityBase, w: &MobWorld) -> bool {
     let Some(t) = m.target_info(w) else {
         return false;
     };
     able_to_attack(m, w)
-        && m.distance_sqr(t.position) > f64::from(PiglinSpear::APPROACH_DISTANCE_SQ)
+        && m.distance_sqr(base, t.position) > f64::from(PiglinSpear::APPROACH_DISTANCE_SQ)
 }
 
 /// `SpearApproach.tick`: look at the target and walk up to it.
 fn approach_tick(m: &mut Mob, cx: &mut Cx) {
     let Some(t) = m.target_info(cx.w) else { return };
-    let speed_modifier = f64::from(charge_speed_modifier(m, cx.w));
+    let speed_modifier = f64::from(charge_speed_modifier(cx.w, cx.base));
     look_at_target(m, [t.position.x, t.eye_y, t.position.z]);
     m.nav_move_to_entity(
+        cx.base,
+        cx.synced.read(),
         cx.w,
         [t.position.x, t.position.y, t.position.z],
         1,
@@ -617,11 +647,11 @@ fn attack_kinetic_weapon_use_duration(m: &Mob) -> i32 {
 
 /// `SpearAttack.start`: aggressive, the charge lasts the weapon's use time,
 /// and the spear goes up.
-fn attack_start(m: &mut Mob) {
-    m.ai.aggressive = true;
+fn attack_start(m: &mut Mob, synced: &mut MobSyncedWork) {
+    synced.set_aggressive(true);
     m.extra.piglin.spear.engage_time = Some(attack_kinetic_weapon_use_duration(m));
     m.extra.piglin.spear.charge_position = None;
-    start_using_item(m, false);
+    start_using_item(m, synced, false);
 }
 
 /// `SpearAttack.canStillUse`: time left to charge and able to attack.
@@ -635,14 +665,16 @@ fn attack_can_still_use(m: &Mob, w: &MobWorld) -> bool {
 /// at the target again from there.
 fn attack_tick(m: &mut Mob, cx: &mut Cx) {
     let Some(t) = m.target_info(cx.w) else { return };
-    let target_dist_sqr = m.distance_sqr(t.position);
-    let speed_modifier = f64::from(charge_speed_modifier(m, cx.w));
-    let mount_distance = passenger_distance(m);
+    let target_dist_sqr = m.distance_sqr(cx.base, t.position);
+    let speed_modifier = f64::from(charge_speed_modifier(cx.w, cx.base));
+    let mount_distance = passenger_distance(cx.w, cx.base);
     look_at_target(m, [t.position.x, t.eye_y, t.position.z]);
     let left = m.extra.piglin.spear.engage_time.unwrap_or(0) - 1;
     m.extra.piglin.spear.engage_time = Some(left);
     if let Some(away) = m.extra.piglin.spear.charge_position {
         m.nav_move_to(
+            cx.base,
+            cx.synced.read(),
             cx.w,
             away,
             speed_modifier * PiglinSpear::SPEED_MODIFIER_WHEN_REPOSITIONING,
@@ -652,6 +684,8 @@ fn attack_tick(m: &mut Mob, cx: &mut Cx) {
         }
     } else {
         m.nav_move_to_entity(
+            cx.base,
+            cx.synced.read(),
             cx.w,
             [t.position.x, t.position.y, t.position.z],
             1,
@@ -661,6 +695,7 @@ fn attack_tick(m: &mut Mob, cx: &mut Cx) {
         {
             let distance = target_dist_sqr.sqrt();
             m.extra.piglin.spear.charge_position = m.land_random_pos_away_between(
+                cx.base,
                 cx.w,
                 f64::from(6 + mount_distance) - distance,
                 f64::from(7 + mount_distance) - distance,
@@ -693,9 +728,10 @@ fn retreat_check_extra_start_conditions(m: &mut Mob, cx: &mut Cx) -> bool {
     let Some(t) = m.target_info(cx.w) else {
         return false;
     };
-    let mount_distance = passenger_distance(m);
-    let distance = m.distance_sqr(t.position).sqrt();
+    let mount_distance = passenger_distance(cx.w, cx.base);
+    let distance = m.distance_sqr(cx.base, t.position).sqrt();
     let Some(away) = m.land_random_pos_away_between(
+        cx.base,
         cx.w,
         0.0_f64.max(f64::from(9 + mount_distance) - distance),
         1.0_f64.max(f64::from(11 + mount_distance) - distance),
@@ -709,8 +745,8 @@ fn retreat_check_extra_start_conditions(m: &mut Mob, cx: &mut Cx) -> bool {
 }
 
 /// `SpearRetreat.start`: aggressive, with no time spent backing off yet.
-fn retreat_start(m: &mut Mob) {
-    m.ai.aggressive = true;
+fn retreat_start(m: &mut Mob, synced: &mut MobSyncedWork) {
+    synced.set_aggressive(true);
     m.extra.piglin.spear.fleeing_time = Some(0);
 }
 
@@ -726,12 +762,14 @@ fn retreat_can_still_use(m: &Mob, w: &MobWorld) -> bool {
 /// `SpearRetreat.tick`: look at the target, count the time and walk to the spot.
 fn retreat_tick(m: &mut Mob, cx: &mut Cx) {
     let Some(t) = m.target_info(cx.w) else { return };
-    let speed_modifier = f64::from(charge_speed_modifier(m, cx.w));
+    let speed_modifier = f64::from(charge_speed_modifier(cx.w, cx.base));
     look_at_target(m, [t.position.x, t.eye_y, t.position.z]);
     let time = m.extra.piglin.spear.fleeing_time.unwrap_or(0) + 1;
     m.extra.piglin.spear.fleeing_time = Some(time);
     if let Some(away) = m.extra.piglin.spear.fleeing_position {
         m.nav_move_to(
+            cx.base,
+            cx.synced.read(),
             cx.w,
             away,
             speed_modifier * PiglinSpear::SPEED_MODIFIER_WHEN_REPOSITIONING,
@@ -740,9 +778,9 @@ fn retreat_tick(m: &mut Mob, cx: &mut Cx) {
 }
 
 /// `SpearRetreat.stop`: the walk ends, the spear is down and the charge starts over.
-fn retreat_stop(m: &mut Mob) {
+fn retreat_stop(m: &mut Mob, synced: &mut MobSyncedWork) {
     m.nav_stop();
-    m.ai.aggressive = false;
+    synced.set_aggressive(false);
     stop_using_item(m);
     m.extra.piglin.spear.fleeing_time = None;
     m.extra.piglin.spear.fleeing_position = None;
@@ -811,7 +849,7 @@ impl Goal for PiglinSpear {
     }
     /// `Behavior.doStop` of the behaviours still running when the fight ends.
     #[inline]
-    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         if self.approach.running {
             self.approach.running = false;
             approach_stop(m);
@@ -822,7 +860,7 @@ impl Goal for PiglinSpear {
         }
         if self.retreat.running {
             self.retreat.running = false;
-            retreat_stop(m);
+            retreat_stop(m, cx.synced);
         }
     }
     /// `Brain.tick`'s `startEachNonRunningBehavior`, then `tickEachRunningBehavior`.
@@ -832,26 +870,29 @@ impl Goal for PiglinSpear {
         if !self.approach.running
             && m.extra.piglin.spear.status.is_none()
             && approach_check_extra_start_conditions(m, cx.w)
+            && let Ok(random) = cx.level.random()
         {
-            self.approach.begin(cx.level.random(), now);
-            approach_start(m);
+            self.approach.begin(random, now);
+            approach_start(m, cx.synced);
         }
         if !self.attack.running
             && m.extra.piglin.spear.status.is_some()
             && attack_check_extra_start_conditions(m, cx.w)
+            && let Ok(random) = cx.level.random()
         {
-            self.attack.begin(cx.level.random(), now);
-            attack_start(m);
+            self.attack.begin(random, now);
+            attack_start(m, cx.synced);
         }
         if !self.retreat.running
             && m.extra.piglin.spear.status.is_some()
             && retreat_check_extra_start_conditions(m, cx)
+            && let Ok(random) = cx.level.random()
         {
-            self.retreat.begin(cx.level.random(), now);
-            retreat_start(m);
+            self.retreat.begin(random, now);
+            retreat_start(m, cx.synced);
         }
         if self.approach.running {
-            if approach_can_still_use(m, cx.w) {
+            if approach_can_still_use(m, cx.base, cx.w) {
                 approach_tick(m, cx);
             } else {
                 self.approach.running = false;
@@ -871,7 +912,7 @@ impl Goal for PiglinSpear {
                 retreat_tick(m, cx);
             } else {
                 self.retreat.running = false;
-                retreat_stop(m);
+                retreat_stop(m, cx.synced);
             }
         }
     }
@@ -928,13 +969,14 @@ impl<G: Goal + Clone + 'static> Goal for NoMeleeWithSpear<G> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Mob, MobEvent, MobWorld, WeaponAttack, WeaponHit, Who, count_use_tick, damage_entities,
+        MobEvent, MobWorld, WeaponAttack, WeaponHit, Who, count_use_tick, damage_entities,
         is_using_item, main_hand_kinetic, stab_attack, start_using_item,
     };
+    use crate::mobs::TestMob;
     use sunrise_core::geometry::Vec3;
 
-    fn spear_zombie() -> Mob {
-        let mut m = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+    fn spear_zombie() -> TestMob {
+        let mut m = TestMob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
         m.extra.set_slot_id(
             sunrise_items::equipment::MAINHAND,
             Some("minecraft:iron_spear".into()),
@@ -949,16 +991,20 @@ mod tests {
     #[ignore = "daily"]
     fn a_mob_spear_charge_deals_the_base_attack_damage_without_its_modifiers() {
         use crate::mobs::finalize::{self, Attr, Op};
-        let target = Mob::new(
+        let target = TestMob::new(
             2,
             crate::mobs::sensor_scan_tests::kind(),
             Vec3::new(0.0, 80.0, 1.6),
             0.0,
         );
-        let others = [target.seen(None, &crate::items::Items::empty())];
+        let others = [target.seen(
+            &crate::mobs::EmptyRides,
+            None,
+            &crate::items::Items::empty(),
+        )];
         let charge = |modifier: Option<f64>| {
             let mut m = spear_zombie();
-            m.core.position = Vec3::new(0.0, 80.0, 0.0);
+            m.set_position(Vec3::new(0.0, 80.0, 0.0));
             finalize::set_base(&mut m, Attr::AttackDamage, 3.0);
             if let Some(amount) = modifier {
                 finalize::add_modifier(
@@ -975,7 +1021,8 @@ mod tests {
                 let mut events = Vec::new();
                 // Running 0.1 blocks a tick (2 a second) toward the still target.
                 damage_entities(
-                    &mut m,
+                    &mut m.mob,
+                    &m.base,
                     &kinetic,
                     kinetic.delay_ticks,
                     w,
@@ -1006,7 +1053,7 @@ mod tests {
     fn a_use_counter_at_any_value_a_mod_sets_survives_the_next_ticks() {
         for counter in [i32::MAX, 1, 72_001, 72_006, i32::MAX - 1] {
             let mut m = spear_zombie();
-            assert!(start_using_item(&mut m, false));
+            assert!(start_using_item(&mut m.mob, &mut m.synced, false));
             m.extra.using_item = counter;
             for tick in 1..=3 {
                 count_use_tick(&mut m);
@@ -1031,8 +1078,8 @@ mod tests {
         kind.id = "test:rider".into();
         // Its place in the one-type registry the tags below bind, as a type's is set at load.
         kind.flags.entity_tag_slot = Some(0);
-        let mut rider = Mob::new(2, std::sync::Arc::new(kind), Vec3::new(1.0, 80.0, 0.0), 0.0);
-        rider.extra.mount = Some(3);
+        let rider = TestMob::new(2, std::sync::Arc::new(kind), Vec3::new(1.0, 80.0, 0.0), 0.0);
+        let rides = crate::mobs::WireRides(vec![(2, 3)]);
         let bind = |members: Vec<String>| {
             let mut items = Items::empty();
             items.set_entity_type_tags(EntityTypeTags::from_ordered(
@@ -1046,7 +1093,7 @@ mod tests {
             items
         };
         let (tagged, untagged) = (bind(vec!["test:rider".into()]), bind(Vec::new()));
-        let others = [rider.seen(None, &tagged)];
+        let others = [rider.seen(&rides, None, &tagged)];
         assert!(crate::mobs::world::with_test_world(&others, |world, _| {
             for (items, seated) in [(&tagged, true), (&untagged, false), (&tagged, true)] {
                 let w = MobWorld {
@@ -1056,7 +1103,8 @@ mod tests {
                 let mut attacker = spear_zombie();
                 let mut events = Vec::new();
                 stab_attack(
-                    &mut attacker,
+                    &mut attacker.mob,
+                    &attacker.base,
                     Who::Mob(2),
                     0,
                     1.0,

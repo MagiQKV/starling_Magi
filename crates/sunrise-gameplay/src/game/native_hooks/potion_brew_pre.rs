@@ -11,10 +11,11 @@ impl crate::game::ServerGame<'_> {
     /// Uncanceled, changes to `stacks` are dropped. Server-side.
     pub(in crate::game) fn native_potion_brew_pre(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         stacks: &mut [Option<ItemStack>; 5],
         cancel: &mut bool,
     ) {
-        self.fire_potion_brew_pre(pos, stacks, cancel);
+        self.fire_potion_brew_pre(lp, pos, stacks, cancel);
     }
 }

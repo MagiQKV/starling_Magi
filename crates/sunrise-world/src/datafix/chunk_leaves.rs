@@ -4,7 +4,7 @@
 //! `LeavesFix` visits blocks in the iteration order of fastutil hash sets, and the
 //! order decides in which order its new palette entries appear: the sets are
 //! emulated here (`IntOpenHashSet` and the key order of an `Int2ObjectOpenHashMap`).
-use std::collections::{HashMap, HashSet};
+use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 
 use super::chunk_flatten::side_mask;
 use super::dynamic::{as_int, as_long_stream, as_str, ceillog2, set};
@@ -216,9 +216,9 @@ struct Section {
     index: i32,
     palette: Vec<Tag>,
     storage: Option<Packed>,
-    leaf_ids: HashSet<i32>,
-    log_ids: HashSet<i32>,
-    state_to_id: HashMap<i32, i32>,
+    leaf_ids: FxHashSet<i32>,         // LOOKUP
+    log_ids: FxHashSet<i32>,          // LOOKUP
+    state_to_id: FxHashMap<i32, i32>, // LOOKUP
 }
 
 fn name_of(state: &Tag) -> String {
@@ -281,9 +281,9 @@ impl Section {
             index: as_int(section.get("Y"), 0),
             palette,
             storage: None,
-            leaf_ids: HashSet::new(),
-            log_ids: HashSet::new(),
-            state_to_id: HashMap::new(),
+            leaf_ids: FxHashSet::default(),
+            log_ids: FxHashSet::default(),
+            state_to_id: FxHashMap::default(),
         }
     }
 
@@ -450,10 +450,10 @@ pub(super) fn trapped_chest_fix(chunk: &mut Tag) -> super::tables::Result {
     let Some(Tag::List(raw_sections)) = level.get("Sections").cloned() else {
         return Ok(());
     };
-    let mut chests: HashSet<i32> = HashSet::new();
+    let mut chests: FxHashSet<i32> = FxHashSet::default(); // LOOKUP
     for raw in &raw_sections {
         let mut section = Section::read(raw);
-        let ids: HashSet<i32> = section
+        let ids: FxHashSet<i32> = section // LOOKUP
             .palette
             .iter()
             .enumerate()

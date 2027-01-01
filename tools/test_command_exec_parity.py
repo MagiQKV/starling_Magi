@@ -35,6 +35,30 @@ from tools import command_exec_corpus as corpus_module, seed_agent
 
 SEED = 1
 
+# Ops whose producers write a record unconditionally (no `record` gate).
+ALWAYS_RECORDED_OPS = frozenset({
+    'falling', 'destroy_progress', 'weather_state', 'chunk_ready', 'server_distances',
+    'map_state', 'frame_map_state', 'light', 'player_state', 'player_loop', 'mob_anger',
+    'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'map_files',
+    'merchant_state', 'merchant_saved_stats',
+})
+
+
+def writes_record(op):
+    """Whether the producers write a record for `op`: the same `record` gate they use, or none."""
+    name = op['op']
+    if name in ('cmd', 'tick', 'random_tick'):
+        record = op.get('record', name == 'cmd')
+        if not isinstance(record, bool):
+            raise ValueError(f'{name}: `record` must be a boolean, got {record!r}')
+        return record
+    return name in ALWAYS_RECORDED_OPS
+
+
+def records(ops):
+    """The ops whose producers write a record, the one expected-record list for every mode."""
+    return [op for op in ops if writes_record(op)]
+
 
 def install_datapack_fixtures(world, predicates, functions, jar, advancements=None, loot_tables=None, recipes=None):
     if not predicates and not functions and not advancements and not loot_tables and not recipes:
@@ -612,9 +636,7 @@ def main():
             sys.exit('Java direct underwater reference prerequisite failed')
     if args.reference_only or args.record or args.record_shulker_motion or args.record_moving_piston_witness or args.record_summon_name_witness:
         reference = [json.loads(line) for line in (build / 'vanilla.jsonl').read_text(encoding='utf-8').splitlines()]
-        recorded = [op for op in script if op['op'] in ('player_state', 'player_loop', 'map_state', 'frame_map_state', 'mob_anger', 'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'map_files', 'merchant_state', 'merchant_saved_stats') or
-                    (op['op'] == 'cmd' and op.get('record', True)) or
-                    (op['op'] == 'tick' and op.get('record'))]
+        recorded = records(script)
         if len(recorded) != len(reference):
             sys.exit('reference-only record count differs')
         for op, row in zip(recorded, reference):
@@ -792,9 +814,7 @@ def main():
     rust = [json.loads(l) for l in (build / 'rust.jsonl').open(encoding='utf-8')]
     if len(vanilla) != len(rust):
         sys.exit(f'record count differs: vanilla {len(vanilla)} rust {len(rust)}')
-    recorded_ops = [op for op in script if op['op'] in ('falling', 'destroy_progress', 'weather_state', 'chunk_ready', 'server_distances', 'map_state', 'frame_map_state', 'light', 'player_state', 'player_loop', 'mob_anger', 'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'map_files', 'merchant_state', 'merchant_saved_stats') or
-                    (op['op'] == 'cmd' and op.get('record', True)) or
-                    (op['op'] == 'tick' and op.get('record'))]
+    recorded_ops = records(script)
     if len(recorded_ops) != len(vanilla):
         sys.exit(f'script record count differs: expected {len(recorded_ops)}, got {len(vanilla)}')
     for op, reference in zip(recorded_ops, vanilla):
@@ -822,7 +842,7 @@ def main():
     commands_by_group = []
     index = 0
     for name, lines in groups:
-        n = sum(1 for op in lines if op['op'] in ('falling', 'destroy_progress', 'weather_state', 'chunk_ready', 'server_distances', 'map_state', 'frame_map_state', 'light', 'player_state', 'player_loop', 'mob_anger', 'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'map_files', 'merchant_state', 'merchant_saved_stats') or (op['op'] == 'cmd' and op.get('record', True)) or (op['op'] == 'tick' and op.get('record')))
+        n = len(records(lines))
         commands_by_group.append((name, index, index + n))
         index += n
     mismatches = []

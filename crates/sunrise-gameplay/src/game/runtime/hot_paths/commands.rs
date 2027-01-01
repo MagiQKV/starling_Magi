@@ -4,7 +4,11 @@ use super::Recorder;
 use sunrise_game_data::Result;
 
 impl crate::game::ServerGame<'_> {
-    pub(super) fn hot_commands(&mut self, recorder: &mut Recorder) -> Result<()> {
+    pub(super) fn hot_commands(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        recorder: &mut Recorder,
+    ) -> Result<()> {
         for (name, command) in [
             (
                 "command.selector_type_128",
@@ -18,14 +22,14 @@ impl crate::game::ServerGame<'_> {
             if !recorder.wants(name) {
                 continue;
             }
-            self.hot_level(4, 2)?;
-            self.hot_mobs(128, 2)?;
+            self.hot_level(lp, 4, 2)?;
+            self.hot_mobs(lp, 128, 2)?;
             const RUNS: u64 = 200;
             for _ in 0..10 {
-                self.hot_command(command)?;
+                self.hot_command(lp, command)?;
             }
             recorder.measure(name, RUNS, || {
-                (0..RUNS).filter(|_| self.run_command(command)).count()
+                (0..RUNS).filter(|_| self.run_command(lp, command)).count()
             })?;
         }
         Ok(())

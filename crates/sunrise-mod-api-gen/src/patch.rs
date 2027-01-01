@@ -1240,6 +1240,17 @@ pub(crate) fn generate_with_layout(
             .loops
             .iter()
             .find(|l| index.target_key(&l.published.entry) == index.target_key(target));
+        let forwarded_params: Vec<syn::Ident> = sig
+            .inputs
+            .iter()
+            .filter_map(|arg| match arg {
+                syn::FnArg::Typed(pat) => match &*pat.pat {
+                    syn::Pat::Ident(ident) => Some(ident.ident.clone()),
+                    _ => None,
+                },
+                syn::FnArg::Receiver(_) => None,
+            })
+            .collect();
         let loop_block = match entry_of
             .map(|slots| {
                 loop_entry(
@@ -1253,6 +1264,7 @@ pub(crate) fn generate_with_layout(
                         .owner
                         .as_ref()
                         .filter(|_| generic_copied.contains(slots.published.name.as_str())),
+                    &forwarded_params,
                 )
             })
             .transpose()
@@ -1605,6 +1617,7 @@ fn loop_entry(
     runtime: &str,
     split: bool,
     copied_owner: Option<&syn::ItemImpl>,
+    forwarded: &[syn::Ident],
 ) -> Result<(proc_macro2::TokenStream, syn::Block), String> {
     let published = &slots.published;
     let tag = loop_tag(&published.name);
@@ -1663,15 +1676,15 @@ fn loop_entry(
         if let Some(owner) = copied_owner {
             let owner_name = patch_owner_name(&owner.self_ty);
             let helper = format_ident!("__Fnr_{}_{}", owner_name, published.generic);
-            quote!(#helper::#generic(#game, #slot))
+            quote!(#helper::#generic(#game, #(#forwarded,)* #slot))
         } else {
-            quote!(#game.#generic(#slot))
+            quote!(#game.#generic(#(#forwarded,)* #slot))
         }
     };
     let block = if slots.slots.is_empty() {
         let run = call(quote!(self), quote!(&mut ()));
         syn::parse_quote!({ #run })
-    } else {
+    } else if forwarded.is_empty() {
         let filled = call(quote!(game), quote!(slots));
         let vanilla = quote!(game.#generic(&mut ()));
         let runner = if split {
@@ -1686,6 +1699,24 @@ fn loop_entry(
                 #name,
                 |game, slots: &mut #slots_ty| #filled,
                 |game| #vanilla,
+            )
+        })
+    } else {
+        let filled = call(quote!(game), quote!(slots));
+        let vanilla = quote!(game.#generic(#(#forwarded,)* &mut ()));
+        let runner = if split {
+            quote!(#loops::run_published_loop_with)
+        } else {
+            quote!(self.run_published_loop_with)
+        };
+        let receiver = split.then(|| quote!(self,));
+        syn::parse_quote!({
+            #runner(
+                #receiver
+                (#(#forwarded,)*),
+                #name,
+                |game, (#(#forwarded,)*), slots: &mut #slots_ty| #filled,
+                |game, (#(#forwarded,)*)| #vanilla,
             )
         })
     };
@@ -3640,7 +3671,8 @@ mod tests {
         };
         let crate_ = generate_here(std::slice::from_ref(&published.entry), &extras).unwrap();
         assert_eq!(crate_.patched.len(), 1);
-        let (items, block) = loop_entry(&extras.loops[0], "sunrise_client", true, None).unwrap();
+        let (items, block) =
+            loop_entry(&extras.loops[0], "sunrise_client", true, None, &[]).unwrap();
         let fixture = quote::quote! {
             extern crate self as sunrise_gameplay_common;
             extern crate self as mod_api;

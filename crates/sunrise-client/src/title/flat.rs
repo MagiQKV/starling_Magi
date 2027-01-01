@@ -48,8 +48,8 @@ pub struct State {
     preset_pressed: Option<usize>,
     preset_scroll: ui::Scroll,
     presets: Vec<Preset>,
-    blocks: BTreeSet<String>,
-    biomes: BTreeSet<String>,
+    blocks: BTreeSet<String>, // LOOKUP
+    biomes: BTreeSet<String>, // LOOKUP
 }
 #[derive(Clone, Debug)]
 struct Preset {
@@ -149,7 +149,7 @@ fn load(
 ) -> (Vec<Preset>, BTreeSet<String>, BTreeSet<String>) {
     let mut presets = Vec::new();
     let kind = "worldgen/flat_level_generator_preset";
-    let in_packs: BTreeMap<&str, &str> = overrides.entries(FLAT_PRESETS).collect();
+    let in_packs: BTreeMap<&str, &str> = overrides.entries(FLAT_PRESETS).collect(); // LOOKUP
     let preset_text = |id: &str| -> Option<String> {
         if let Some(json) = in_packs.get(id) {
             return Some((*json).to_owned());
@@ -474,7 +474,7 @@ pub(super) fn draw(
     phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
 ) {
     let (w, h) = (batch.width.ceil(), batch.height.ceil());
-    ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+    ui::menu_background_full(batch, atlas, w, h, false);
     phases(crate::screen_draw::RenderPhase::Background, batch);
     match state.page {
         Page::Layers => draw_layers(title, atlas, items, batch, cursor, state, (w, h)),

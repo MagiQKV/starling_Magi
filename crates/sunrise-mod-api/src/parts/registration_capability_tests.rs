@@ -196,8 +196,8 @@ mod tests {
         assert_ne!(zombie, pig);
         super::super::install_registrar(registrar, &crate::__private::part_tests::rule_schema())
             .unwrap();
-        mod_vocab::__private::resolve_entity_types(["minecraft:pig", "minecraft:zombie"], |_| None)
-            .unwrap();
+        let vanilla = mod_vocab::__private::entity_types::VANILLA_NAMES;
+        mod_vocab::__private::resolve_entity_types(vanilla.iter().copied(), |_| None).unwrap();
         assert_eq!(
             mod_vocab::__private::entity_type_key_id(zombie).as_deref(),
             Some("minecraft:zombie")
@@ -206,9 +206,20 @@ mod tests {
             mod_vocab::__private::entity_type_key_id(pig).as_deref(),
             Some("minecraft:pig")
         );
-        assert_eq!(mod_vocab::__private::entity_type_keys(), [pig, zombie]);
+        let resolved: Vec<_> = vanilla
+            .iter()
+            .map(|name| mod_vocab::__private::resolved_entity_type_key(name).unwrap())
+            .collect();
+        assert_eq!(mod_vocab::__private::entity_type_keys(), resolved);
+        let slot_of = |name: &str| vanilla.iter().position(|vanilla| *vanilla == name).unwrap();
+        assert_eq!(resolved[slot_of("minecraft:pig")], pig);
+        assert_eq!(resolved[slot_of("minecraft:zombie")], zombie);
+        let without_zombie = vanilla
+            .iter()
+            .copied()
+            .filter(|name| *name != "minecraft:zombie");
         let errors =
-            mod_vocab::__private::resolve_entity_types(["minecraft:pig"], |_| None).unwrap_err();
+            mod_vocab::__private::resolve_entity_types(without_zombie, |_| None).unwrap_err();
         assert_eq!(
             errors,
             ["mod requester requested unknown entity type minecraft:zombie"]
@@ -356,6 +367,46 @@ mod tests {
     }
 
     #[test]
+    fn block_container_refuses_a_malformed_items_path_and_accepts_a_nested_one() {
+        let mut registrar = super::super::PartRegistrar::new("paths");
+        let path = |keys: &[&str]| keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+        for (name, keys) in [
+            ("empty_key", &["Inventory", ""][..]),
+            ("reserved", &["components", "Items"][..]),
+            ("shapes", &["sunrise:published_shapes", "Items"][..]),
+            ("under_items", &["Items", "Stacks"][..]),
+            (
+                "too_deep",
+                &["a", "b", "c", "d", "e", "f", "g", "h", "Items"][..],
+            ),
+        ] {
+            let block = (&mut registrar as &mut dyn Registrar).block_key(&format!("paths:{name}"));
+            (&mut registrar as &mut dyn Registrar).block_container(
+                &block,
+                crate::ModContainer {
+                    slots: 1,
+                    items_path: path(keys),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(registrar.refused.len(), 5);
+        let nested = (&mut registrar as &mut dyn Registrar).block_key("paths:nested");
+        (&mut registrar as &mut dyn Registrar).block_container(
+            &nested,
+            crate::ModContainer {
+                slots: 1,
+                items_path: path(&["Inventory", "Items"]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(registrar.refused.len(), 5);
+        assert!(
+            (&mut registrar as &mut dyn Registrar).is_block_capability_registered(&ITEMS, &nested)
+        );
+    }
+
+    #[test]
     fn stock_storage_refuses_malformed_shapes_and_negative_energy() {
         let mut registrar = super::super::PartRegistrar::new("bad_storage");
 
@@ -411,6 +462,7 @@ mod tests {
                         crate::ModContainerInsertRule::Any,
                     ],
                     menu: None,
+                    items_path: Vec::new(),
                 },
             ),
         ];
@@ -522,6 +574,7 @@ mod tests {
                 outputs: vec![255],
                 insert_rules: Vec::new(),
                 menu: None,
+                items_path: Vec::new(),
             },
         );
         let tank = (&mut registrar as &mut dyn Registrar).block_key("bad_storage:valid_tank");

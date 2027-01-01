@@ -35,6 +35,7 @@ impl Budgets {
     }
     fn read(get: impl Fn(&str) -> Option<String>) -> Self {
         let read = |name: &str, default: u32| match get(name) {
+            // java-string: env byte count, not vanilla text
             Some(value) => value.trim().parse().unwrap_or_else(|_| {
                 log::warn!("{name} is not a byte count: using {default}");
                 default

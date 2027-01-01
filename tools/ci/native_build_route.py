@@ -18,9 +18,20 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools import prebuilt_game as sdk_tools
+from tools import release_file
 
 TEMPLATE = sdk_tools.ROOT / "crates/cargo-sunrise-mod/template/native"
 MIXINS_REV = re.search(r'REV: &str = "(\w+)"', (sdk_tools.ROOT / "crates/sunrise-mod-package/src/mixins_tool.rs").read_text())[1]
+
+
+def game_version() -> str:
+    version = release_file.constant(
+        (sdk_tools.ROOT / release_file.VERSION_RS).read_text(encoding="utf-8"),
+        "VERSION_ID",
+    )
+    if not re.fullmatch(release_file.MC_VERSION, version, re.ASCII):
+        raise SystemExit(f"{release_file.VERSION_RS} VERSION_ID is invalid: {version!r}")
+    return version
 
 
 def tool(command, plan, extra_input=""):
@@ -45,9 +56,10 @@ def main():
     fill = lambda text: text.replace("{id}", "route_probe")
     (mod / "Cargo.toml").write_text(fill((TEMPLATE / "api.toml").read_text()))
     (mod / "src/lib.rs").write_text(fill((TEMPLATE / "lib.rs").read_text()))
+    game = game_version()
     (mod / "sunrise-mod.toml").write_text(
         fill((TEMPLATE / "sunrise-mod.toml").read_text()).replace("{name}", json.dumps("Route probe"))
-        + f'\n[native]\ngame = "26.3"\nsunrise = "{identity["commit"]}"\nmixins = "{MIXINS_REV}"\n'
+        + f'\n[native]\ngame = "{game}"\nsunrise = "{identity["commit"]}"\nmixins = "{MIXINS_REV}"\n'
         + '\n[[internals]]\npath = "sunrise_gameplay_common::game::CommonGame"\n')
 
     command = [str(args.tool), "sunrise-mod"]

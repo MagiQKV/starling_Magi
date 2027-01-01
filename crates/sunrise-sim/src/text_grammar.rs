@@ -197,19 +197,30 @@ fn hover(event: &Map<String, Value>, ctx: &Grammar<'_>) -> Option<Value> {
             }
             if let Some(v) = present(event, "components") {
                 let patch = v.as_object()?;
-                let mut normalized = Map::new();
-                for (key, value) in patch {
-                    if let Some(removed) = key.strip_prefix('!') {
-                        value.as_object()?;
-                        let id = Identifier::parse(removed).ok()?;
-                        normalized.insert(format!("!{id}"), json!({}));
-                    } else {
-                        let id = Identifier::parse(key).ok()?;
-                        normalized.insert(id.to_string(), value.clone());
-                    }
+                let has_item = |item_id: &str| {
+                    item_id != "minecraft:air"
+                        && ctx.dialog_item.map_or_else(
+                            || {
+                                ctx.reg.items.is_empty()
+                                    || ctx.reg.items.iter().any(|item| item == item_id)
+                            },
+                            |item| item(item_id),
+                        )
+                };
+                let is_native =
+                    |comp_id: &str| sunrise_protocol::item::custom::id(comp_id).is_some();
+                let normalized = if ctx.snbt {
+                    sunrise_world::component_value::json::normalize_template_patch_snbt_json(
+                        patch, &is_native, &has_item,
+                    )
+                } else {
+                    sunrise_world::component_value::json::normalize_template_patch_json(
+                        patch, &is_native, &has_item,
+                    )
                 }
-                if !normalized.is_empty() {
-                    out["components"] = normalized.into();
+                .ok()?;
+                if let Some(normalized) = normalized {
+                    out["components"] = normalized;
                 }
             }
             out

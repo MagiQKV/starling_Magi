@@ -69,52 +69,55 @@ pub(crate) mod tests {
         let mods = vec![ModEntry::new("frames", Box::new(Frames(heard.clone())))];
         mod_platform::testing::with_mods(mods.into(), || {
             with_client_game(|game| {
-                let _event_loop = frame_scene(game);
-                game.clock = FixedStep::client();
-                game.clock.set_frozen(false);
-                game.clock.end_frame(false);
-                let elapsed = Duration::from_secs_f64(1.0 / 60.0);
-                let frame = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
-                             world: bool| {
-                    game.clock.advance(elapsed, 50.0);
-                    game.extras_frame(elapsed);
-                    // A clock change after pre cannot change the captured draw/post value.
-                    game.clock.advance(Duration::from_millis(1), 50.0);
-                    game.render_and_flip(elapsed).unwrap();
-                    let mut h = heard.lock().unwrap();
-                    let pre = *h.pre.last().unwrap();
-                    assert_eq!(h.post.last(), Some(&pre));
-                    if world {
-                        assert!(!h.stages.is_empty());
-                        assert!(h.stages.iter().all(|&partial| partial == pre.0));
-                    } else {
-                        assert!(h.stages.is_empty());
-                        assert_eq!(pre.0, pre.1);
-                    }
-                    h.stages.clear();
-                    pre
-                };
-                let running = frame(game, true);
-                assert_eq!(running, (0.32, 0.32));
-                let held = game.clock.fraction() as f32;
-                game.clock.end_frame(true);
-                let paused = frame(game, true);
-                let paused_next = frame(game, true);
-                assert_eq!(paused.0, held);
-                assert_eq!(paused_next.0, held);
-                assert_ne!(paused.1, paused_next.1);
-                game.clock.set_frozen(true);
-                assert!(!game.clock.world_runs());
-                game.clock.end_frame(false);
-                let frozen = frame(game, true);
-                let frozen_next = frame(game, true);
-                assert_eq!(frozen.0, 1.0);
-                assert_eq!(frozen_next.0, 1.0);
-                assert_ne!(frozen.1, frozen_next.1);
-                let saves = tempfile::tempdir().unwrap();
-                let title = Title::new(saves.path().to_path_buf(), &game.options.resources, "");
-                *game.test_title_mut() = Some(title);
-                frame(game, false);
+                game.with_here(|game, lp| {
+                    let _event_loop = frame_scene(game, lp);
+                    game.clock = FixedStep::client();
+                    game.clock.set_frozen(false);
+                    game.clock.end_frame(false);
+                    let elapsed = Duration::from_secs_f64(1.0 / 60.0);
+                    let frame = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                                 lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                                 world: bool| {
+                        game.clock.advance(elapsed, 50.0);
+                        game.extras_frame(lp, elapsed);
+                        // A clock change after pre cannot change the captured draw/post value.
+                        game.clock.advance(Duration::from_millis(1), 50.0);
+                        game.render_and_flip(lp, elapsed).unwrap();
+                        let mut h = heard.lock().unwrap();
+                        let pre = *h.pre.last().unwrap();
+                        assert_eq!(h.post.last(), Some(&pre));
+                        if world {
+                            assert!(!h.stages.is_empty());
+                            assert!(h.stages.iter().all(|&partial| partial == pre.0));
+                        } else {
+                            assert!(h.stages.is_empty());
+                            assert_eq!(pre.0, pre.1);
+                        }
+                        h.stages.clear();
+                        pre
+                    };
+                    let running = frame(game, lp, true);
+                    assert_eq!(running, (0.32, 0.32));
+                    let held = game.clock.fraction() as f32;
+                    game.clock.end_frame(true);
+                    let paused = frame(game, lp, true);
+                    let paused_next = frame(game, lp, true);
+                    assert_eq!(paused.0, held);
+                    assert_eq!(paused_next.0, held);
+                    assert_ne!(paused.1, paused_next.1);
+                    game.clock.set_frozen(true);
+                    assert!(!game.clock.world_runs());
+                    game.clock.end_frame(false);
+                    let frozen = frame(game, lp, true);
+                    let frozen_next = frame(game, lp, true);
+                    assert_eq!(frozen.0, 1.0);
+                    assert_eq!(frozen_next.0, 1.0);
+                    assert_ne!(frozen.1, frozen_next.1);
+                    let saves = tempfile::tempdir().unwrap();
+                    let title = Title::new(saves.path().to_path_buf(), &game.options.resources, "");
+                    *game.test_title_mut() = Some(title);
+                    frame(game, lp, false);
+                });
             });
         });
     }

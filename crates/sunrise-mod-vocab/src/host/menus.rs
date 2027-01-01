@@ -176,6 +176,8 @@ pub trait MenusClientBackend {
         &self,
         menu: MenuRef,
     ) -> Result<Option<Vec<MerchantOffer>>, LevelReadError>;
+    /// Selected offer index (`MerchantScreen.shopItem`) in [`MenuRef::merchant_offers`] order, or `None` if stale, foreign, closed, non-merchant, empty, or out of range; opens on offer 0 once offers arrive and never selects, trades, or sends packets. Side: client.
+    fn menu_selected_trade(&self, menu: MenuRef) -> Option<usize>;
     /// Side: client.
     /// The number of slots currently accepted into the local player's open container or creative
     /// screen's active quick-craft drag (`AbstractContainerScreen.isQuickCrafting` and
@@ -232,6 +234,8 @@ pub trait MenusClientBackendMut {
     /// stale menus, non-client hosts and the inventory menu, which no server
     /// opened. True means sent, not that the menu took it.
     fn menu_click_button(&mut self, menu: MenuRef, button: i32) -> bool;
+    /// Select offer `index` like `MerchantScreen.postButtonClick` (moving the selection hint and predicting `MerchantMenu.tryMoveItems`, without sound/focus/scroll changes); returns `false` unchanged for stale, foreign, non-merchant, or out-of-range menus, and `true` when handled locally and the normal `SelectTrade` send path was attempted (a packet hook can still cancel sending; server corrections win; read back with [`MenuRef::selected_trade`]). Side: client.
+    fn menu_select_trade(&mut self, menu: MenuRef, index: usize) -> bool;
     /// Side: client.
     /// Abandons the local player's open container or creative screen's active quick-craft drag
     /// (`AbstractContainerScreen.isQuickCrafting` / `quickCraftSlots`) without moving items or

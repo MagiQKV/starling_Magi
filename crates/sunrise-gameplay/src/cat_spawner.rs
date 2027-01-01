@@ -1,11 +1,15 @@
 //! `CatSpawner`'s clock and its picks that need no level services: where a cat may try to spawn, and whether a village or a hut takes one.
 use crate::custom_spawner::{CustomSpawnerLevel, section, sections_to_village};
+use mod_api::EntityId;
 use sunrise_core::{
     geometry::Vec3,
     random::{LevelRandom, RandomSource},
 };
 use sunrise_level::chunk_map::ChunkMap;
-use sunrise_sim::mobs::{Mob, Species, spawn_rules::Reason};
+use sunrise_sim::{
+    mobs::{Mob, MobSyncedRef, Species, mob_synced_ref, spawn_rules::Reason},
+    store::{column::SlotColumn, entity_store::EntityStore, occupant::ServerOccupant},
+};
 
 const TICK_DELAY: i32 = 1200;
 
@@ -36,21 +40,24 @@ pub fn spawn_near_player(l: &mut dyn CustomSpawnerLevel) {
         .map(|p| p.position)
         .collect();
     let parts = l.parts();
-    let Some(pos) = candidate(&mut parts.world.random, &alive, &parts.world.chunks) else {
+    let Some(pos) = candidate(parts.world.random.get_mut(), &alive, &parts.world.chunks) else {
         return;
     };
     if !l.is_spawn_position_ok("minecraft:cat", Species::Cat, pos) {
         return;
     }
     if sections_to_village(&l.village_centers(), section(pos)) <= 2 {
-        if village_takes_cat(l.parts().mobs, pos) {
+        let parts = l.parts();
+        if village_takes_cat(parts.store, parts.mobs, pos) {
             spawn_cat(l, pos, false);
         }
     } else {
         let hut = l.structure_tag("minecraft:cats_spawn_in");
-        if l.structures_at(pos).iter().any(|s| hut.contains(s))
-            && hut_takes_cat(l.parts().mobs, pos)
-        {
+        if !l.structures_at(pos).iter().any(|s| hut.contains(s)) {
+            return;
+        }
+        let parts = l.parts();
+        if hut_takes_cat(parts.store, parts.mobs, pos) {
             spawn_cat(l, pos, true);
         }
     }
@@ -63,17 +70,24 @@ pub fn spawn_cat(l: &mut dyn CustomSpawnerLevel, pos: [i32; 3], persistent: bool
         f64::from(pos[1]),
         f64::from(pos[2]) + 0.5,
     ];
-    let Some(id) = l.spawn_mob("minecraft:cat", at, persistent, Reason::Natural, Some(0.0)) else {
+    let Some(cat) = l.create_mob("minecraft:cat", at, persistent, Reason::Natural, Some(0.0))
+    else {
         return;
     };
     // `Cat.finalizeSpawn` asks `#cats_spawn_as_black` about the origin: `snapTo` runs after it, so a hut does not make it black.
     let black = l.structure_tag("minecraft:cats_spawn_as_black");
     let at_origin = l.structures_at([0, 0, 0]);
-    if at_origin.iter().any(|s| black.contains(s))
-        && let Some(m) = l.parts().mobs.iter_mut().find(|m| m.core.id == id)
-    {
-        m.extra.variant = 10;
+    if at_origin.iter().any(|s| black.contains(s)) {
+        let parts = l.parts();
+        if let Some(key) = EntityId::new(cat.id)
+            .and_then(|eid| parts.store.by_id(eid))
+            .and_then(|o| o.entity_key())
+            && let Some(m) = parts.mobs.get_mut(key)
+        {
+            m.extra.variant = 10;
+        }
     }
+    l.add_fresh_entity_with_passengers(cat);
 }
 
 /// One of the living players in `alive`, drawn from the level random, then the two offsets; the
@@ -103,12 +117,20 @@ pub fn candidate(random: &mut LevelRandom, alive: &[Vec3], chunks: &ChunkMap) ->
 }
 
 /// `spawnInVillage`: more than four occupied beds within 48 blocks and fewer than five cats around.
-pub fn village_takes_cat(mobs: &[Mob], pos: [i32; 3]) -> bool {
+pub fn village_takes_cat(
+    store: &EntityStore<ServerOccupant>,
+    mobs: &SlotColumn<Mob>,
+    pos: [i32; 3],
+) -> bool {
     // PoiManager.getCountInRange(HOME, IS_OCCUPIED): beds villagers have claimed.
     let mut beds: Vec<[i32; 3]> = mobs
         .iter()
-        .filter(|m| m.species() == Species::Villager && m.alive())
-        .filter_map(|m| m.extra.bed)
+        .filter(|(key, m)| {
+            m.species() == Species::Villager
+                && mob_synced_ref(store, *key).is_some_and(MobSyncedRef::alive)
+                && !store.base(*key).is_none_or(|b| b.is_removed())
+        })
+        .filter_map(|(_, m)| m.extra.bed)
         .filter(|b| {
             let d = |i: usize| i64::from(b[i] - pos[i]);
             d(0).abs() <= 48
@@ -118,22 +140,36 @@ pub fn village_takes_cat(mobs: &[Mob], pos: [i32; 3]) -> bool {
         .collect();
     beds.sort_unstable();
     beds.dedup();
-    beds.len() > 4 && cats_near(mobs, pos, 48.0) < 5
+    beds.len() > 4 && cats_near(store, mobs, pos, 48.0) < 5
 }
 
 /// `spawnInHut`: no cat within 16 blocks.
-pub fn hut_takes_cat(mobs: &[Mob], pos: [i32; 3]) -> bool {
-    cats_near(mobs, pos, 16.0) == 0
+pub fn hut_takes_cat(
+    store: &EntityStore<ServerOccupant>,
+    mobs: &SlotColumn<Mob>,
+    pos: [i32; 3],
+) -> bool {
+    cats_near(store, mobs, pos, 16.0) == 0
 }
 
 /// Cats in `AABB(pos).inflate(radius, 8, radius)`.
-pub fn cats_near(mobs: &[Mob], pos: [i32; 3], radius: f64) -> usize {
+pub fn cats_near(
+    store: &EntityStore<ServerOccupant>,
+    mobs: &SlotColumn<Mob>,
+    pos: [i32; 3],
+    radius: f64,
+) -> usize {
     let [x, y, z] = pos.map(f64::from);
     let min = Vec3::new(x - radius, y - 8.0, z - radius);
     let max = Vec3::new(x + 1.0 + radius, y + 9.0, z + 1.0 + radius);
     mobs.iter()
-        .filter(|m| {
-            m.species() == Species::Cat && m.alive() && m.bounds().intersects_corners(min, max)
+        .filter(|(key, m)| {
+            m.species() == Species::Cat
+                && mob_synced_ref(store, *key).is_some_and(MobSyncedRef::alive)
+                && !store.base(*key).is_none_or(|b| b.is_removed())
+                && store
+                    .bounds(*key)
+                    .is_some_and(|b| b.intersects_corners(min, max))
         })
         .count()
 }

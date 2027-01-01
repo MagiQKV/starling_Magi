@@ -15,13 +15,19 @@ pub(in crate::game) enum Screen {
 }
 
 impl ClientGame<'_> {
-    pub(in crate::game) fn machine_layout_selector(&self) -> Option<bool> {
-        self.machine_screen().map(|s| s == Screen::Hopper)
+    pub(in crate::game) fn machine_layout_selector(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<bool> {
+        self.machine_screen(lp).map(|s| s == Screen::Hopper)
     }
-    pub(in crate::game::client_side) fn machine_screen(&self) -> Option<Screen> {
-        let key = self.common.container?;
+    pub(in crate::game::client_side) fn machine_screen(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<Screen> {
+        let key = lp.common.pl.container?;
         // A mod's screen over a hopper or dispenser menu lays out its own slots.
-        if self.native_screen_inventory_y().is_some() {
+        if self.native_screen_inventory_y(lp).is_some() {
             return None;
         }
         // A server's menu shows by its type, whatever block (or minecart) holds it.
@@ -33,10 +39,11 @@ impl ClientGame<'_> {
             };
         }
         if key.1 == super::minecarts::CART_KEY_Y {
-            return (self.common.open_cart_kind() == Some(super::minecarts::CartKind::Hopper))
-                .then_some(Screen::Hopper);
+            return (self.common.open_cart_kind(&lp.common)
+                == Some(super::minecarts::CartKind::Hopper))
+            .then_some(Screen::Hopper);
         }
-        let state = self.common.world.block(key.0, key.1, key.2);
+        let state = lp.common.lv.world.block(key.0, key.1, key.2);
         match &*self.common.res.facts().get(state).name {
             "minecraft:hopper" => Some(Screen::Hopper),
             "minecraft:dispenser" => Some(Screen::Dispenser),
@@ -45,34 +52,39 @@ impl ClientGame<'_> {
         }
     }
     /// `imageHeight` of the open screen (HopperScreen is 133 tall).
-    pub(in crate::game) fn screen_height(&self) -> f32 {
-        if let Some(height) = self.native_screen_height() {
+    pub(in crate::game) fn screen_height(&self, lp: &crate::game::ClientTurn) -> f32 {
+        if let Some(height) = self.native_screen_height(lp) {
             return height;
         }
-        if self
+        if lp
             .common
+            .pl
             .station
             .as_ref()
             .is_some_and(|s| s.kind == sunrise_gameplay_common::game::stations_common::Kind::Beacon)
         {
             return super::beacon::HEIGHT;
         }
-        if let Some(rows) = self.chest_rows() {
+        if let Some(rows) = self.chest_rows(lp) {
             // ContainerScreen: 114 + 18 per row.
             return 114.0 + rows as f32 * 18.0;
         }
-        if self.container_block_is_shulker() {
+        if self.container_block_is_shulker(lp) {
             return 167.0;
         }
-        if self.machine_screen() == Some(Screen::Hopper) {
+        if self.machine_screen(lp) == Some(Screen::Hopper) {
             133.0
         } else {
             166.0
         }
     }
     /// HopperMenu / DispenserMenu slot layouts; None for other screens.
-    pub(in crate::game) fn machine_slot_position(&self, i: usize) -> Option<(f32, f32)> {
-        let screen = self.machine_screen()?;
+    pub(in crate::game) fn machine_slot_position(
+        &self,
+        lp: &crate::game::ClientTurn,
+        i: usize,
+    ) -> Option<(f32, f32)> {
+        let screen = self.machine_screen(lp)?;
         let inventory_y = if screen == Screen::Hopper { 51.0 } else { 84.0 };
         Some(match i {
             0..9 => (8.0 + i as f32 * 18.0, inventory_y + 58.0),

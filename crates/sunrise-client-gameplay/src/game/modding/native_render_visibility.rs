@@ -11,18 +11,22 @@ impl crate::game::ClientGame<'_> {
     /// those in use, remeshes every loaded section with them. While a mod listens to
     /// `section_visibility`, rebuilds the player's level's meshes and prepares their visibility
     /// again. Call it when a decision changes and when the player joins, not every frame.
-    pub(in crate::game) fn refresh_render_visibility(&mut self) {
+    pub(in crate::game) fn refresh_render_visibility(&mut self, lp: &mut crate::game::ClientTurn) {
         // With no section listener now or before, the section policy does not change.
         let listening = mod_api::__private::listened(mod_api::HookId::SectionVisibility);
         self.client
             .streaming
-            .refresh_section_visibility(&mut self.common.world, listening);
+            .refresh_section_visibility(&mut lp.common.lv.world, listening);
         let asked = mod_api::__private::has_scoped_hook(mod_api::HookId::BlockRenderVisibility);
         let mut hidden: Arc<[bool]> = if asked {
             (0..self.common.pack.assets.registry.len())
                 .map(|state| {
                     let mut hidden = false;
-                    self.native_block_render_visibility(BlockStateId(state as u32), &mut hidden);
+                    self.native_block_render_visibility(
+                        lp,
+                        BlockStateId(state as u32),
+                        &mut hidden,
+                    );
                     hidden
                 })
                 .collect()
@@ -33,7 +37,7 @@ impl crate::game::ClientGame<'_> {
         if !hidden.contains(&true) {
             hidden = Arc::from([]);
         }
-        let part_tables = self.resolve_part_tables();
+        let part_tables = self.resolve_part_tables(lp);
         if hidden == self.client.client_pack.context.mesh.hidden_states
             && part_tables == *self.client.client_pack.context.mesh.part_tables
         {
@@ -53,6 +57,6 @@ impl crate::game::ClientGame<'_> {
         let context = self.worker_context();
         self.client
             .streaming
-            .reload_resources(&mut self.common.world, context);
+            .reload_resources(&mut lp.common.lv.world, context);
     }
 }

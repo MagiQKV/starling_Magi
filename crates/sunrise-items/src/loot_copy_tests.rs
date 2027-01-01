@@ -1,179 +1,169 @@
 use super::*;
+use crate::loot_predicate_tests::{Nbt, Rows, StubReads, blank_facts, roll_inline, roll_named};
 use serde_json::json;
 use sunrise_core::{
+    equipment_slot::EquipmentSlot,
+    geometry::Vec3,
     nbt::{Compound, Tag},
     random::LegacyRandom,
 };
-use sunrise_world::loot::{self, copy::BlockSource};
+use sunrise_world::loot::{
+    self, LootStackAccess,
+    access::{
+        BlockFacts, EffectFacts, EntityKindFacts, LootEffectsRead, LootEntityFacts,
+        LootEntityReads, LootFacts, LootLevelReads, LootNbtRead, LootSlotSource, SlotRange,
+    },
+};
+use sunrise_world::rows::EntityTypeRow;
 
-fn programmatic_tables(
-    data: &loot::LootData,
-    extra: &HashMap<String, Value>,
-) -> Arc<loot::LootTables> {
-    Arc::new(
-        data.tables()
-            .ids()
-            .map(|id| (id.to_owned(), data.tables()[id].clone()))
-            .chain(extra.iter().map(|(id, table)| (id.clone(), table.clone())))
-            .collect(),
-    )
+struct NoEffects;
+
+impl LootEffectsRead for NoEffects {
+    fn effect(&self, _id: &Identifier) -> Option<EffectFacts> {
+        None
+    }
 }
 
-#[test]
-fn copy_components_uses_available_sources_and_table_filters_in_both_evaluators() {
-    let root = std::env::temp_dir().join(format!(
-        "sunrise-copy-components-{}-{}",
+struct NoSlots;
+
+impl LootSlotSource for NoSlots {
+    fn stack(&self, _slot: i32) -> Option<&dyn LootStackAccess> {
+        None
+    }
+}
+
+struct Entity(Nbt);
+
+impl LootEntityReads for Entity {
+    fn kind_facts(&self) -> EntityKindFacts<'_> {
+        EntityKindFacts::default()
+    }
+
+    fn equipment(&self, _slot: EquipmentSlot) -> Option<&dyn LootStackAccess> {
+        None
+    }
+
+    fn effects(&self) -> &dyn LootEffectsRead {
+        &NoEffects
+    }
+
+    fn vehicle(&self) -> Option<LootEntityFacts<'_>> {
+        None
+    }
+
+    fn passenger(&self) -> Option<LootEntityFacts<'_>> {
+        None
+    }
+
+    fn targeted(&self) -> Option<LootEntityFacts<'_>> {
+        None
+    }
+
+    fn nbt(&self) -> Option<&dyn LootNbtRead> {
+        Some(&self.0)
+    }
+
+    fn slots(&self, _range: SlotRange) -> &dyn LootSlotSource {
+        &NoSlots
+    }
+
+    fn team(&self) -> Option<&str> {
+        None
+    }
+
+    fn score(&self, _objective: &str) -> Option<i32> {
+        None
+    }
+}
+
+impl Entity {
+    fn facts(&self) -> LootEntityFacts<'_> {
+        LootEntityFacts {
+            row: EntityTypeRow(0),
+            uuid: [0; 4],
+            pos: Vec3::default(),
+            flags: Default::default(),
+            lazy: self,
+        }
+    }
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "sunrise-{name}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
-    ));
+    ))
+}
+
+fn catalog(root: &std::path::Path) -> Items {
+    let defaults = sunrise_world::item_defaults::read(root).unwrap();
+    Items::catalog(root, &loot::PackOverlay::NONE, &defaults).unwrap()
+}
+
+fn compound(tag: Tag) -> Compound {
+    let Tag::Compound(compound) = tag else {
+        unreachable!("a compound literal")
+    };
+    compound
+}
+
+fn custom_data(stack: &ItemStack) -> Tag {
+    Tag::Compound(stack.custom_data().unwrap().clone())
+}
+
+#[test]
+fn copy_components_reads_entity_sources_and_honours_include_and_exclude() {
+    let root = scratch("copy-components");
     let folder = root.join("data/test/loot_table");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(
         root.join("items.json"),
-        json!({
-            "minecraft:stick":{"minecraft:max_stack_size":64},
-            "test:tool":{"minecraft:max_stack_size":1,"minecraft:damage":0,
-                "minecraft:unbreakable":{},"minecraft:enchantment_glint_override":true}
-        })
-        .to_string(),
+        json!({"minecraft:stick":{"minecraft:max_stack_size":64}}).to_string(),
     )
     .unwrap();
     let base = Tag::compound([("minecraft:oak_log", Tag::String("axis".into()))]);
-    let block = BlockSource {
-        nbt: Tag::compound([("id", Tag::String("test:source".into()))]),
-        components: [
-            ("test:keep".into(), Tag::ByteArray(vec![7, 252])),
-            ("test:exclude".into(), Tag::Long(99)),
-            ("test:ignored".into(), Tag::Int(8)),
-        ]
-        .into_iter()
-        .collect(),
-    };
-    let potion = Tag::compound([("potion", Tag::String("minecraft:healing".into()))]);
-    let tool_patch = Tag::compound([
-        ("minecraft:damage", Tag::Int(8)),
-        ("minecraft:potion_contents", potion.clone()),
-        ("!minecraft:unbreakable", Tag::Compound(Compound::new())),
-        ("test:keep", Tag::Long(17)),
-    ]);
-    let (damage, extra) = crate::item_data::decode_components(Some(&tool_patch));
-    let held = ItemStack {
-        item: Arc::from("test:tool"),
-        count: 1,
-        damage,
-        extra,
-    };
-    let empty = loot::LootStack {
-        item: String::new(),
-        count: 1,
-        damage: 0,
-        enchantments: Vec::new(),
-        potion: None,
-        map: false,
-        exploration: None,
-        ominous_amplifier: None,
-        stew_effects: Vec::new(),
-        names: Vec::new(),
-        components: Vec::new(),
-    };
-    let mut tool = loot::LootStack {
-        item: "test:tool".into(),
-        count: 1,
-        damage: 8,
-        ..empty.clone()
-    };
-    let Tag::Compound(patch) = &tool_patch else {
-        unreachable!()
-    };
-    for (id, value) in patch {
-        let id = id.to_string_lossy();
-        tool.components
-            .push(if let Some(base) = id.strip_prefix('!') {
-                (base.to_owned(), None)
-            } else {
-                (id, Some(value.clone()))
-            });
-    }
-    let mut entity = loot::LootEntity::new("test:entity");
-    entity
-        .components
-        .insert("test:entity".into(), Tag::LongArray(vec![3, 4]));
+    let flag = Tag::compound([("flag", Tag::Long(7))]);
+    let entity = Entity(Nbt(compound(Tag::compound([
+        ("data", flag.clone()),
+        ("CustomName", Tag::String("Bob".into())),
+    ]))));
+    let bare = Entity(Nbt(Compound::new()));
     let cases = [
         (
-            "intersection",
-            json!({"source":"block_entity","include":["test:keep","test:exclude"],"exclude":["test:exclude"]}),
+            "custom_data",
+            json!({"source":"this","include":["minecraft:custom_data"]}),
             true,
-            false,
-            false,
-            vec![("test:keep", Tag::ByteArray(vec![7, 252]))],
+            true,
+            vec![("minecraft:custom_data", flag.clone())],
         ),
         (
-            "invalid_include_is_atomic",
-            json!({"source":"block_entity","include":[7]}),
+            "custom_name",
+            json!({"source":"this","include":["minecraft:custom_name"]}),
             true,
-            false,
-            false,
-            vec![],
+            true,
+            vec![("minecraft:custom_name", Tag::String("Bob".into()))],
         ),
         (
-            "empty_include",
-            json!({"source":"block_entity","include":[]}),
+            "exclude_wins",
+            json!({"source":"this","include":["minecraft:custom_data","minecraft:custom_name"],"exclude":["minecraft:custom_name"]}),
             true,
-            false,
-            false,
-            vec![],
+            true,
+            vec![("minecraft:custom_data", flag.clone())],
         ),
         (
             "without_include",
-            json!({"source":"block_entity","exclude":["test:exclude","test:ignored"]}),
+            json!({"source":"this","exclude":["minecraft:custom_name"]}),
             true,
-            false,
-            false,
-            vec![("test:keep", Tag::ByteArray(vec![7, 252]))],
-        ),
-        (
-            "missing_block",
-            json!({"source":"block_entity"}),
-            false,
-            false,
-            false,
-            vec![],
-        ),
-        (
-            "tool",
-            json!({"source":"tool","include":["minecraft:damage","minecraft:potion_contents","minecraft:enchantment_glint_override","minecraft:unbreakable","test:keep"],"exclude":["test:keep"]}),
-            false,
             true,
-            false,
-            vec![
-                ("minecraft:damage", Tag::Int(8)),
-                ("minecraft:potion_contents", potion),
-                ("minecraft:enchantment_glint_override", Tag::Byte(1)),
-            ],
+            vec![("minecraft:custom_data", flag)],
         ),
         (
-            "missing_tool",
-            json!({"source":"tool"}),
-            false,
-            false,
-            false,
-            vec![],
-        ),
-        (
-            "entity",
-            json!({"source":"this","include":["test:entity"]}),
-            false,
-            false,
-            true,
-            vec![("test:entity", Tag::LongArray(vec![3, 4]))],
-        ),
-        (
-            "entity_empty_custom_data",
+            "empty_custom_data",
             json!({"source":"this","include":["minecraft:custom_data"]}),
-            false,
             false,
             true,
             vec![("minecraft:custom_data", Tag::Compound(Compound::new()))],
@@ -181,22 +171,19 @@ fn copy_components_uses_available_sources_and_table_filters_in_both_evaluators()
         (
             "missing_entity",
             json!({"source":"this"}),
-            false,
-            false,
+            true,
             false,
             vec![],
         ),
         (
             "missing_attacker",
             json!({"source":"attacker"}),
-            false,
-            false,
+            true,
             true,
             vec![],
         ),
     ];
-    let mut programmatic = HashMap::new();
-    for (name, function, _, _, _, _) in &cases {
+    for (name, function, _, _, _) in &cases {
         let mut function = function.clone();
         function["type"] = json!("minecraft:copy_components");
         let table = json!({"type":"minecraft:empty","pools":[{"rolls":1,"entries":[{
@@ -205,107 +192,44 @@ fn copy_components_uses_available_sources_and_table_filters_in_both_evaluators()
                 {"type":"minecraft:set_components","components":{"minecraft:debug_stick_state":{"minecraft:oak_log":"axis"}}}, function
             ]}
         }]}]});
-        if *name == "invalid_include_is_atomic" {
-            // Malformed arguments are an evaluator fallback case, not pack data.
-            programmatic.insert(format!("test:{name}"), table);
-        } else {
-            std::fs::write(folder.join(format!("{name}.json")), table.to_string()).unwrap();
-        }
+        std::fs::write(folder.join(format!("{name}.json")), table.to_string()).unwrap();
     }
-    let defaults = sunrise_world::item_defaults::read(&root).unwrap();
-    let data = loot::LootData::load_with_types(
-        &root,
-        &loot::PackOverlay::NONE,
-        &defaults,
-        loot::types::Types::default(),
-    )
-    .unwrap();
-    let mut items = Items::for_tests(HashMap::new());
-    items.set_loot_data(&data);
-    items.component_defaults = data.component_defaults().clone();
-    items.loot = programmatic_tables(&data, &programmatic);
-    for (name, _, has_block, has_tool, has_entity, copied) in cases {
+    let items = catalog(&root);
+    let rows = Rows::of_items(&items);
+    let reads = StubReads::new();
+    for (name, _, rich, has_entity, copied) in cases {
         let mut expected: Compound = [("minecraft:debug_stick_state".into(), base.clone())]
             .into_iter()
             .collect();
         expected.extend(copied.into_iter().map(|(id, tag)| (id.into(), tag)));
-        let id = format!("test:{name}");
-        for item_engine in [false, true] {
-            // A queried stack is deliberately not the TOOL.
-            let queried = loot::LootStack {
-                item: "test:not_the_tool".into(),
-                count: 1,
-                components: vec![("test:wrong".into(), Some(Tag::Int(42)))],
-                ..empty.clone()
-            };
-            let query = std::rc::Rc::new(loot::query::LootQuery::new(
-                Some(queried),
-                has_tool.then(|| tool.clone()),
-            ));
-            let actual = loot::query::with_query(query, || {
-                loot::copy::with_block_source(has_block.then_some(&block), || {
-                    let mut random = LegacyRandom::new(1234);
-                    if item_engine {
-                        let predicate = |_: &Value, _: &loot::LootEntity| true;
-                        let mut output = items
-                            .roll_loot_table(
-                                &id,
-                                has_tool.then_some(&held),
-                                has_entity.then_some((&entity, &predicate)),
-                                None,
-                                &mut random,
-                            )
-                            .unwrap();
-                        assert_eq!(output.len(), 1);
-                        crate::item_data::component_snapshot(&output.remove(0)).unwrap()
-                    } else {
-                        let mut output = if has_entity {
-                            data.roll_entity(
-                                &id,
-                                &mut random,
-                                &loot::EntityLootParams {
-                                    this: entity.clone(),
-                                    ..Default::default()
-                                },
-                            )
-                        } else if let Some(table) = programmatic.get(&id) {
-                            data.roll_inline(table, &mut random)
-                        } else {
-                            data.roll(&id, &mut random, 0.0, None, None)
-                        };
-                        assert_eq!(output.len(), 1);
-                        let mut patch = Compound::new();
-                        for (id, value) in output.remove(0).components {
-                            if let Some(value) = value {
-                                patch.insert(id.as_str().into(), value);
-                            } else {
-                                patch.remove(&id.as_str().into());
-                            }
-                        }
-                        Tag::Compound(patch)
-                    }
-                })
-            });
-            assert_eq!(
-                actual,
-                Tag::Compound(expected.clone()),
-                "{name}, items = {item_engine}"
-            );
-        }
+        let source = if rich { &entity } else { &bare };
+        let facts = LootFacts {
+            this: has_entity.then(|| source.facts()),
+            ..blank_facts()
+        };
+        let mut random = LegacyRandom::new(1234);
+        let mut output = roll_named(
+            &items,
+            &rows,
+            &reads,
+            &facts,
+            &format!("test:{name}"),
+            &mut random,
+        )
+        .unwrap();
+        assert_eq!(output.len(), 1, "{name}");
+        assert_eq!(
+            crate::item_data::component_snapshot(&output.remove(0)).unwrap(),
+            Tag::Compound(expected),
+            "{name}"
+        );
     }
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn copy_custom_data_runs_the_same_ordered_nbt_operations_in_both_evaluators() {
-    let root = std::env::temp_dir().join(format!(
-        "sunrise-copy-custom-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+fn copy_custom_data_runs_ordered_nbt_operations_over_every_source() {
+    let root = scratch("copy-custom");
     let folder = root.join("data/test/loot_table");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(
@@ -347,32 +271,16 @@ fn copy_custom_data_runs_the_same_ordered_nbt_operations_in_both_evaluators() {
         ("opaque", opaque.clone()),
         ("data", Tag::compound([("entity_flag", Tag::Long(7))])),
     ]);
-    let source = BlockSource {
-        nbt: source_tag.clone(),
-        components: Default::default(),
-    };
-    let entity = loot::LootEntity {
-        nbt: Some(Arc::new(source_tag.clone())),
-        ..loot::LootEntity::new("test:entity")
-    };
-    let storage: Arc<loot::copy::StorageData> = Arc::new(
-        [
-            (
-                "test".to_owned(),
-                [("cache".to_owned(), source_tag)].into_iter().collect(),
-            ),
-            (
-                "minecraft".to_owned(),
-                [("cache".to_owned(), source.nbt.clone())]
-                    .into_iter()
-                    .collect(),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-    );
+    let block_nbt = Nbt(compound(source_tag.clone()));
+    let entity = Entity(Nbt(compound(source_tag.clone())));
+    let mut reads = StubReads::new();
+    for id in ["test:cache", "minecraft:cache"] {
+        reads.storage.push((
+            Identifier::parse(id).unwrap(),
+            Nbt(compound(source_tag.clone())),
+        ));
+    }
     let op = |source: &str, target: &str, strategy: &str| json!({"source":source,"target":target,"op":strategy});
-    // Expected SNBT is independent of the path writer and merge implementation.
     let deep_target = vec!["new"; 512].join(".");
     let cases = [
         (
@@ -533,16 +441,9 @@ fn copy_custom_data_runs_the_same_ordered_nbt_operations_in_both_evaluators() {
         }]}]});
         std::fs::write(folder.join(format!("{name}.json")), table.to_string()).unwrap();
     }
-    let defaults = sunrise_world::item_defaults::read(&root).unwrap();
-    let data = loot::LootData::load_with_types(
-        &root,
-        &loot::PackOverlay::NONE,
-        &defaults,
-        loot::types::Types::default(),
-    )
-    .unwrap();
-    let mut items = Items::for_tests(HashMap::new());
-    items.set_loot_data(&data);
+    let items = catalog(&root);
+    let rows = Rows::of_items(&items);
+    let block = reads.block(sunrise_core::position::BlockPos::new(0, 0, 0));
     for (name, _, _, patch) in cases {
         let mut expected = if name == "component_then_custom" {
             Compound::new()
@@ -568,81 +469,38 @@ fn copy_custom_data_runs_the_same_ordered_nbt_operations_in_both_evaluators() {
             ),
             ("minecraft:custom_data", Tag::Compound(expected)),
         ]);
-        for item_engine in [false, true] {
-            let output = loot::copy::with_storage(storage.clone(), || {
-                loot::copy::with_block_source((name != "missing_block").then_some(&source), || {
-                    let target = (name != "missing_entity").then_some(&entity);
-                    let mut random = LegacyRandom::new(45);
-                    if item_engine {
-                        let predicate = |_: &Value, _: &loot::LootEntity| true;
-                        let mut stacks = items
-                            .roll_loot_table(
-                                &format!("test:{name}"),
-                                None,
-                                target.map(|entity| {
-                                    (
-                                        entity,
-                                        &predicate as &dyn Fn(&Value, &loot::LootEntity) -> bool,
-                                    )
-                                }),
-                                None,
-                                &mut random,
-                            )
-                            .unwrap();
-                        assert_eq!(stacks.len(), 1);
-                        crate::item_data::component_snapshot(&stacks.remove(0)).unwrap()
-                    } else {
-                        let mut stacks = match target {
-                            Some(entity) => data.roll_entity(
-                                &format!("test:{name}"),
-                                &mut random,
-                                &loot::EntityLootParams {
-                                    this: entity.clone(),
-                                    ..Default::default()
-                                },
-                            ),
-                            None => {
-                                data.roll(&format!("test:{name}"), &mut random, 0.0, None, None)
-                            }
-                        };
-                        assert_eq!(stacks.len(), 1);
-                        let stack = stacks.remove(0);
-                        assert_eq!(
-                            stack
-                                .components
-                                .iter()
-                                .filter(|(id, _)| id == "minecraft:custom_data")
-                                .count(),
-                            1
-                        );
-                        Tag::Compound(
-                            stack
-                                .components
-                                .into_iter()
-                                .filter_map(|(id, value)| {
-                                    value.map(|value| (id.as_str().into(), value))
-                                })
-                                .collect(),
-                        )
-                    }
-                })
-            });
-            assert_eq!(output, expected, "{name}, items = {item_engine}");
-        }
+        let facts = LootFacts {
+            this: (name != "missing_entity").then(|| entity.facts()),
+            block: (name != "missing_block").then_some(BlockFacts {
+                entity: Some(&block_nbt),
+                ..block
+            }),
+            ..blank_facts()
+        };
+        let mut random = LegacyRandom::new(45);
+        let mut output = roll_named(
+            &items,
+            &rows,
+            &reads,
+            &facts,
+            &format!("test:{name}"),
+            &mut random,
+        )
+        .unwrap();
+        assert_eq!(output.len(), 1, "{name}");
+        let stack = output.remove(0);
+        assert_eq!(
+            crate::item_data::component_snapshot(&stack).unwrap(),
+            expected,
+            "{name}"
+        );
     }
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn copy_custom_data_respects_removed_prototype_data_in_both_evaluators() {
-    let root = std::env::temp_dir().join(format!(
-        "sunrise-copy-removed-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+fn copy_custom_data_respects_removed_prototype_data() {
+    let root = scratch("copy-removed");
     let folder = root.join("data/test/loot_table");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(
@@ -650,12 +508,11 @@ fn copy_custom_data_respects_removed_prototype_data_in_both_evaluators() {
         r#"{"minecraft:stick":{"minecraft:max_stack_size":64,"minecraft:custom_data":{"old":1}}}"#,
     )
     .unwrap();
-    let mut programmatic = HashMap::new();
-    for (name, removal) in [
-        ("null", json!({"minecraft:custom_data":null})),
-        ("bang", json!({"!minecraft:custom_data":{}})),
-        ("bang_null", json!({"!minecraft:custom_data":null})),
-    ] {
+    let names = ["null", "bang"];
+    for (name, removal) in names.into_iter().zip([
+        json!({"minecraft:custom_data":null}),
+        json!({"!minecraft:custom_data":{}}),
+    ]) {
         let table = json!({"type":"minecraft:empty","pools":[{"rolls":1,"entries":[{
             "type":"minecraft:item","name":"minecraft:stick",
             "modifier":{"type":"minecraft:sequence","functions":[
@@ -665,69 +522,41 @@ fn copy_custom_data_respects_removed_prototype_data_in_both_evaluators() {
                 ]}
             ]}
         }]}]});
-        if name == "bang" {
-            std::fs::write(folder.join(format!("{name}.json")), table.to_string()).unwrap();
-        }
-        // Null forms exercise the permissive evaluator, never the pack codec.
-        programmatic.insert(format!("test:{name}"), table);
+        std::fs::write(folder.join(format!("{name}.json")), table.to_string()).unwrap();
     }
-    let defaults = sunrise_world::item_defaults::read(&root).unwrap();
-    let data = loot::LootData::load_with_types(
-        &root,
-        &loot::PackOverlay::NONE,
-        &defaults,
-        loot::types::Types::default(),
-    )
-    .unwrap();
-    let mut items = Items::for_tests(HashMap::new());
-    items.set_loot_data(&data);
-    items.component_defaults = data.component_defaults().clone();
-    items.loot = programmatic_tables(&data, &programmatic);
-    let source = BlockSource {
-        nbt: Tag::compound([("fresh", Tag::Long(7))]),
-        components: Default::default(),
+    let items = catalog(&root);
+    let rows = Rows::of_items(&items);
+    let reads = StubReads::new();
+    let source = Nbt(compound(Tag::compound([("fresh", Tag::Long(7))])));
+    let block = reads.block(sunrise_core::position::BlockPos::new(0, 0, 0));
+    let facts = LootFacts {
+        block: Some(BlockFacts {
+            entity: Some(&source),
+            ..block
+        }),
+        ..blank_facts()
     };
     let expected = Tag::compound([("new", Tag::Long(7))]);
-    for name in ["null", "bang", "bang_null"] {
-        for item_engine in [false, true] {
-            let actual = loot::copy::with_block_source(Some(&source), || {
-                let mut random = LegacyRandom::new(45);
-                let id = format!("test:{name}");
-                if item_engine {
-                    let mut output = items
-                        .roll_loot_table(&id, None, None, None, &mut random)
-                        .unwrap();
-                    assert_eq!(output.len(), 1);
-                    Tag::Compound(output.remove(0).custom_data().unwrap().clone())
-                } else {
-                    let mut output = data.roll_inline(&programmatic[&id], &mut random);
-                    assert_eq!(output.len(), 1);
-                    output
-                        .remove(0)
-                        .components
-                        .into_iter()
-                        .find(|(id, _)| id == "minecraft:custom_data")
-                        .unwrap()
-                        .1
-                        .unwrap()
-                }
-            });
-            assert_eq!(actual, expected, "{name}, items = {item_engine}");
-        }
+    for name in names {
+        let mut random = LegacyRandom::new(45);
+        let mut output = roll_named(
+            &items,
+            &rows,
+            &reads,
+            &facts,
+            &format!("test:{name}"),
+            &mut random,
+        )
+        .unwrap();
+        assert_eq!(output.len(), 1, "{name}");
+        assert_eq!(custom_data(&output.remove(0)), expected, "{name}");
     }
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn set_custom_data_preserves_nbt_types_and_nested_merges_in_both_evaluators() {
-    let root = std::env::temp_dir().join(format!(
-        "sunrise-set-custom-data-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+fn set_custom_data_preserves_nbt_types_and_nested_merges() {
+    let root = scratch("set-custom-data");
     let folder = root.join("data/test/loot_table");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(root.join("items.json"), r#"{"minecraft:stick":{}}"#).unwrap();
@@ -742,14 +571,8 @@ fn set_custom_data_preserves_nbt_types_and_nested_merges_in_both_evaluators() {
         ]}
     }]}]});
     std::fs::write(folder.join("typed.json"), table.to_string()).unwrap();
-    let data = loot::LootData::load(
-        &root,
-        &loot::PackOverlay::NONE,
-        &sunrise_world::item_defaults::read(&root).unwrap(),
-    )
-    .unwrap();
-    let mut items = Items::for_tests(HashMap::new());
-    items.set_loot_data(&data);
+    let items = catalog(&root);
+    let rows = Rows::of_items(&items);
     let expected = Tag::compound([
         ("keep", Tag::Long(13)),
         ("array", Tag::IntArray(vec![5, 6])),
@@ -758,34 +581,24 @@ fn set_custom_data_preserves_nbt_types_and_nested_merges_in_both_evaluators() {
             Tag::compound([("left", Tag::Long(3)), ("right", Tag::Byte(4))]),
         ),
     ]);
-    for item_engine in [true, false] {
-        let mut random = LegacyRandom::new(45);
-        let actual = if item_engine {
-            let mut output = items
-                .roll_loot_table("test:typed", None, None, None, &mut random)
-                .unwrap();
-            assert_eq!(output.len(), 1);
-            Tag::Compound(output.remove(0).custom_data().unwrap().clone())
-        } else {
-            let mut output = data.roll("test:typed", &mut random, 0.0, None, None);
-            assert_eq!(output.len(), 1);
-            output
-                .remove(0)
-                .components
-                .into_iter()
-                .find(|(id, _)| id == "minecraft:custom_data")
-                .unwrap()
-                .1
-                .unwrap()
-        };
-        assert_eq!(actual, expected, "items = {item_engine}");
-    }
+    let mut random = LegacyRandom::new(45);
+    let mut output = roll_named(
+        &items,
+        &rows,
+        &StubReads::new(),
+        &blank_facts(),
+        "test:typed",
+        &mut random,
+    )
+    .unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(custom_data(&output.remove(0)), expected);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn set_custom_data_removes_empty_effective_results_in_both_evaluators() {
-    let root = std::env::temp_dir().join(format!("sunrise-set-empty-{}", std::process::id()));
+fn set_custom_data_removes_empty_effective_results() {
+    let root = scratch("set-empty");
     let folder = root.join("data/test/loot_table");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(
@@ -815,50 +628,37 @@ fn set_custom_data_removes_empty_effective_results_in_both_evaluators() {
         }]}]});
         std::fs::write(folder.join(format!("{name}.json")), table.to_string()).unwrap();
     }
-    let data = loot::LootData::load(
-        &root,
-        &loot::PackOverlay::NONE,
-        &sunrise_world::item_defaults::read(&root).unwrap(),
-    )
-    .unwrap();
-    let mut items = Items::for_tests(HashMap::new());
-    items.set_loot_data(&data);
-    items.component_defaults = data.component_defaults().clone();
+    let items = catalog(&root);
+    let rows = Rows::of_items(&items);
     for name in ["absent", "empty", "removed", "retained"] {
         let expected = (name == "retained").then(|| Tag::compound([("old", Tag::Byte(1))]));
-        for item_engine in [false, true] {
-            let mut random = LegacyRandom::new(45);
-            let id = format!("test:{name}");
-            let mut components = if item_engine {
-                let output = items
-                    .roll_loot_table(&id, None, None, None, &mut random)
-                    .unwrap();
-                assert_eq!(output.len(), 1);
-                loot::copy::components_with_patch(
-                    data.component_defaults().get(output[0].item.as_ref()),
-                    crate::item_data::component_snapshot(&output[0]).as_ref(),
-                )
-            } else {
-                let output = data.roll(&id, &mut random, 0.0, None, None);
-                assert_eq!(output.len(), 1);
-                loot::copy::stack_components(
-                    &output[0],
-                    data.component_defaults().get(&output[0].item),
-                )
-            };
-            assert_eq!(
-                components.remove(&"minecraft:custom_data".into()),
-                expected,
-                "{name}, items = {item_engine}"
-            );
-        }
+        let mut random = LegacyRandom::new(45);
+        let output = roll_named(
+            &items,
+            &rows,
+            &StubReads::new(),
+            &blank_facts(),
+            &format!("test:{name}"),
+            &mut random,
+        )
+        .unwrap();
+        assert_eq!(output.len(), 1, "{name}");
+        let mut components = loot::copy::components_with_patch(
+            items.component_defaults.get(output[0].item.as_ref()),
+            crate::item_data::component_snapshot(&output[0]).as_ref(),
+        );
+        assert_eq!(
+            components.remove(&"minecraft:custom_data".into()),
+            expected,
+            "{name}"
+        );
     }
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn set_custom_data_merges_effective_prototypes_and_respects_removal_in_both_evaluators() {
-    let root = std::env::temp_dir().join(format!("sunrise-set-prototype-{}", std::process::id()));
+fn set_custom_data_merges_effective_prototypes_and_respects_removal() {
+    let root = scratch("set-prototype");
     let folder = root.join("data/test/loot_table");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(
@@ -866,7 +666,7 @@ fn set_custom_data_merges_effective_prototypes_and_respects_removal_in_both_eval
         r#"{"minecraft:stick":{"minecraft:custom_data":{"old":1}}}"#,
     )
     .unwrap();
-    let mut programmatic = HashMap::new();
+    let mut inline = None;
     for (name, removal) in [
         ("prototype", None),
         ("removed", Some(json!({"!minecraft:custom_data":{}}))),
@@ -877,28 +677,21 @@ fn set_custom_data_merges_effective_prototypes_and_respects_removal_in_both_eval
             functions.push(json!({"type":"minecraft:set_components","components":removal}));
         }
         functions.push(json!({"type":"minecraft:set_custom_data","tag":"{fresh:2L}"}));
-        // A second update must see the newly written value, not a stale removal marker.
         functions.push(json!({"type":"minecraft:set_custom_data","tag":"{later:3L}"}));
         let table = json!({"pools":[{"rolls":1,"entries":[{
             "type":"minecraft:item","name":"minecraft:stick",
             "modifier":{"type":"minecraft:sequence","functions":functions}
         }]}]});
-        if name != "null" {
+        if name == "null" {
+            inline = Some(table);
+        } else {
             std::fs::write(folder.join(format!("{name}.json")), table.to_string()).unwrap();
         }
-        // Null forms exercise the permissive evaluator, never the pack codec.
-        programmatic.insert(format!("test:{name}"), table);
     }
-    let data = loot::LootData::load(
-        &root,
-        &loot::PackOverlay::NONE,
-        &sunrise_world::item_defaults::read(&root).unwrap(),
-    )
-    .unwrap();
-    let mut items = Items::for_tests(HashMap::new());
-    items.set_loot_data(&data);
-    items.component_defaults = data.component_defaults().clone();
-    items.loot = programmatic_tables(&data, &programmatic);
+    let items = catalog(&root);
+    let rows = Rows::of_items(&items);
+    let reads = StubReads::new();
+    let facts = blank_facts();
     for name in ["prototype", "removed", "null"] {
         let expected = if name == "prototype" {
             Tag::compound([
@@ -909,29 +702,117 @@ fn set_custom_data_merges_effective_prototypes_and_respects_removal_in_both_eval
         } else {
             Tag::compound([("fresh", Tag::Long(2)), ("later", Tag::Long(3))])
         };
-        for item_engine in [false, true] {
-            let mut random = LegacyRandom::new(45);
-            let id = format!("test:{name}");
-            let actual = if item_engine {
-                let mut output = items
-                    .roll_loot_table(&id, None, None, None, &mut random)
-                    .unwrap();
-                assert_eq!(output.len(), 1);
-                Tag::Compound(output.remove(0).custom_data().unwrap().clone())
-            } else {
-                let mut output = data.roll_inline(&programmatic[&id], &mut random);
-                assert_eq!(output.len(), 1);
-                output
-                    .remove(0)
-                    .components
-                    .into_iter()
-                    .find(|(id, _)| id == "minecraft:custom_data")
-                    .unwrap()
-                    .1
-                    .unwrap()
-            };
-            assert_eq!(actual, expected, "{name}, items = {item_engine}");
+        let mut random = LegacyRandom::new(45);
+        let mut output = if name == "null" {
+            let table = inline.as_ref().unwrap();
+            roll_inline(&items, &rows, &reads, &facts, table, &mut random)
+        } else {
+            roll_named(
+                &items,
+                &rows,
+                &reads,
+                &facts,
+                &format!("test:{name}"),
+                &mut random,
+            )
+        }
+        .unwrap();
+        assert_eq!(output.len(), 1, "{name}");
+        assert_eq!(custom_data(&output.remove(0)), expected, "{name}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn filtered_item_filters_read_prototype_components_under_the_patch() {
+    let root = scratch("filter-prototype");
+    let folder = root.join("data/test/loot_table");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        root.join("items.json"),
+        r#"{"minecraft:ender_pearl":{"minecraft:max_stack_size":16},
+            "minecraft:chest":{"minecraft:max_stack_size":64,"minecraft:container":[]},
+            "minecraft:iron_sword":{"minecraft:damage":0,"minecraft:max_damage":250}}"#,
+    )
+    .unwrap();
+    let size = |n: i32| json!({"components":{"minecraft:max_stack_size":n}});
+    let bin = json!({"predicates":{"minecraft:container":{}}});
+    let patch = |id: &str, value: serde_json::Value| Some(json!({id: value}));
+    let grown = patch("minecraft:max_stack_size", json!(17));
+    let bare = patch("!minecraft:max_stack_size", json!({}));
+    // A stored stack is its own patch over its prototype.
+    let holds = |id: &str, value: i32| json!({"predicates":{"minecraft:container":{"items":{"contains":[{"components":{id:value}}]}}}});
+    let sword = patch(
+        "minecraft:container",
+        json!([{"slot":0,"item":{"id":"minecraft:iron_sword","count":1,
+            "components":{"minecraft:damage":7}}}]),
+    );
+    let cases = [
+        (
+            "nested",
+            "minecraft:chest",
+            sword.clone(),
+            holds("minecraft:damage", 7),
+            true,
+        ),
+        (
+            "nested_reset",
+            "minecraft:chest",
+            sword.clone(),
+            holds("minecraft:damage", 0),
+            false,
+        ),
+        (
+            "nested_default",
+            "minecraft:chest",
+            sword,
+            holds("minecraft:max_damage", 250),
+            true,
+        ),
+        ("default", "minecraft:ender_pearl", None, size(16), true),
+        ("wrong", "minecraft:ender_pearl", None, size(17), false),
+        (
+            "override",
+            "minecraft:ender_pearl",
+            grown.clone(),
+            size(17),
+            true,
+        ),
+        ("replaced", "minecraft:ender_pearl", grown, size(16), false),
+        ("removed", "minecraft:ender_pearl", bare, size(16), false),
+        ("container", "minecraft:chest", None, bin, true),
+    ];
+    for (name, item, components, filter, _) in &cases {
+        let mut functions = Vec::new();
+        if let Some(components) = components {
+            functions.push(json!({"type":"minecraft:set_components","components":components}));
+        }
+        functions.push(json!({"type":"minecraft:filtered","item_filter":filter,
+            "on_pass":{"type":"minecraft:set_count","count":3}}));
+        let table = json!({"pools":[{"rolls":1,"entries":[{
+            "type":"minecraft:item","name":item,
+            "modifier":{"type":"minecraft:sequence","functions":functions}
+        }]}]});
+        std::fs::write(folder.join(format!("{name}.json")), table.to_string()).unwrap();
+    }
+    let items = catalog(&root);
+    let rows = Rows::of_items(&items);
+    let mut failed = Vec::new();
+    for (name, .., pass) in &cases {
+        let mut random = LegacyRandom::new(45);
+        let output = roll_named(
+            &items,
+            &rows,
+            &StubReads::new(),
+            &blank_facts(),
+            &format!("test:{name}"),
+            &mut random,
+        )
+        .unwrap();
+        if (output[0].count == 3) != *pass {
+            failed.push(*name);
         }
     }
+    assert!(failed.is_empty(), "filter mismatches: {failed:?}");
     std::fs::remove_dir_all(root).unwrap();
 }

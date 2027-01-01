@@ -95,46 +95,80 @@ fn early_server_game_rules_saved_and_creation_values() {
                 .into(),
                 || {
                     with_game(|game| {
-                        let mut request = sunrise_gameplay::game::world_loading::WorldRequest::new(
-                            "rules",
-                            Some("rules"),
-                            Some(1),
-                            true,
-                            (!saved).then_some(&create),
-                            registry.clone(),
-                        )
-                        .unwrap();
-                        request.save_root = scratch.path().to_owned();
-                        let prepared = if dedicated {
-                            game.prepare_world_and_rules(request).unwrap()
-                        } else {
-                            let loader = sunrise_gameplay::game::world_loading::WorldLoader::start(
-                                request,
-                                game.res.clone(),
-                                game.pack.clone(),
-                                game.options.clone(),
-                                Arc::new(sunrise_world::datafix::progress::UpgradeProgress::new()),
-                            )
-                            .unwrap();
-                            game.prepare_early_game_rules(loader).unwrap()
-                        };
-                        game.native_server_about_to_start(dedicated);
-                        game.finish_open_world(prepared).unwrap();
-                        game.native_server_starting(dedicated);
-                        assert_rules(game);
-                        let level = game.level(game.dim.id()).unwrap();
-                        assert_eq!(
-                            level.game_rule(game, "keep_inventory"),
-                            Ok(Some(mod_api::GameRuleValue::Bool(true)))
-                        );
-                        assert_eq!(
-                            level.game_rule(game, "random_tick_speed"),
-                            Ok(Some(mod_api::GameRuleValue::Int(7)))
-                        );
-                        assert_eq!(
-                            collect_rules(|visit| level.visit_game_rules(game, visit)),
-                            collect_rules(|visit| (game as &dyn ServerHost).visit_game_rules(visit))
-                        );
+                        game.with_turn(|game, lp| {
+                            let mut request =
+                                sunrise_gameplay::game::world_loading::WorldRequest::new(
+                                    "rules",
+                                    Some("rules"),
+                                    Some(1),
+                                    true,
+                                    (!saved).then_some(&create),
+                                    registry.clone(),
+                                )
+                                .unwrap();
+                            request.save_root = scratch.path().to_owned();
+                            let prepared = if dedicated {
+                                game.prepare_world_and_rules(request).unwrap()
+                            } else {
+                                let loader =
+                                    sunrise_gameplay::game::world_loading::WorldLoader::start(
+                                        request,
+                                        game.res.clone(),
+                                        game.pack.clone(),
+                                        game.options.clone(),
+                                        Arc::new(
+                                            sunrise_world::datafix::progress::UpgradeProgress::new(
+                                            ),
+                                        ),
+                                    )
+                                    .unwrap();
+                                game.prepare_early_game_rules(loader).unwrap()
+                            };
+                            game.native_server_about_to_start(lp, dedicated);
+                            game.finish_open_world(lp, prepared).unwrap();
+                            game.native_server_starting(lp, dedicated);
+                            assert_rules(&sunrise_gameplay::game::server_side::ServerAt {
+                                g: game,
+                                lp: &mut *lp,
+                            });
+                            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                            assert_eq!(
+                                level.game_rule(
+                                    &sunrise_gameplay::game::server_side::ServerAtRef {
+                                        g: game,
+                                        lp: &*lp
+                                    },
+                                    "keep_inventory"
+                                ),
+                                Ok(Some(mod_api::GameRuleValue::Bool(true)))
+                            );
+                            assert_eq!(
+                                level.game_rule(
+                                    &sunrise_gameplay::game::server_side::ServerAtRef {
+                                        g: game,
+                                        lp: &*lp
+                                    },
+                                    "random_tick_speed"
+                                ),
+                                Ok(Some(mod_api::GameRuleValue::Int(7)))
+                            );
+                            assert_eq!(
+                                collect_rules(|visit| level.visit_game_rules(
+                                    &sunrise_gameplay::game::server_side::ServerAtRef {
+                                        g: game,
+                                        lp: &*lp
+                                    },
+                                    visit
+                                )),
+                                collect_rules(|visit| {
+                                    (&sunrise_gameplay::game::server_side::ServerAt {
+                                        g: game,
+                                        lp: &mut *lp,
+                                    } as &dyn ServerHost)
+                                        .visit_game_rules(visit)
+                                })
+                            );
+                        });
                     });
                 },
             );

@@ -189,9 +189,9 @@ fn bind_factories<D: ?Sized>(
     is_builtin: fn(&str) -> bool,
     entries: impl IntoIterator<Item = (&'static str, Identifier, Arc<D>)>,
 ) -> (BTreeMap<String, ItemProviderEntry<D>>, Vec<String>) {
-    let mut bound: BTreeMap<String, ItemProviderEntry<D>> = BTreeMap::new();
+    let mut bound: BTreeMap<String, ItemProviderEntry<D>> = BTreeMap::new(); // LOOKUP
     let mut kept = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeSet::new(); // LOOKUP
     for (mod_id, id, decode) in entries {
         let Some(owner) = CallbackOwner::new(mod_id) else {
             log::warn!("{label} {id} has no installed owner {mod_id}");
@@ -322,7 +322,7 @@ pub fn install_select_property_factories(
 }
 
 fn decode_entry<D, F>(
-    factories: Option<&BTreeMap<String, ItemProviderEntry<D>>>,
+    factories: Option<&BTreeMap<String, ItemProviderEntry<D>>>, // LOOKUP
     kind: &str,
     fields: &Map<String, Value>,
     callback_kind: &'static str,

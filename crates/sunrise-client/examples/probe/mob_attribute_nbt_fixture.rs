@@ -13,9 +13,20 @@ use sunrise_client::{
 };
 use sunrise_items::equipment::{Equipment, SLOT_NAMES};
 use {
-    sunrise_core::nbt::Tag,
+    sunrise_core::{geometry::Vec3, nbt::Tag},
+    sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase},
     sunrise_world::{attribute_map::ValueKind, attributes::entity::Catalog, loot::PackOverlay},
 };
+
+fn stand_base(at: Vec3) -> EntityBase {
+    EntityBase::new(
+        mod_api::EntityId::new(1).unwrap(),
+        mod_api::__private::entity_types::ARMOR_STAND,
+        [0; 4],
+        at,
+        DEFAULT_MAX_AIR,
+    )
+}
 
 fn slot(name: &str) -> usize {
     SLOT_NAMES.iter().position(|n| *n == name).unwrap()
@@ -129,7 +140,8 @@ pub fn main() -> sunrise_client::Result<()> {
         };
         let read_names: &[Value] = case["read"].as_array().map_or(&[], Vec::as_slice);
         let (reads, health, saved_tag) = if entity == "minecraft:armor_stand" {
-            let mut stand = entity_nbt::armor_stand_from_nbt(&tag, 1).ok_or("stand")?;
+            let (mut stand, at, ..) = entity_nbt::armor_stand_from_nbt(&tag).ok_or("stand")?;
+            let base = stand_base(at);
             let mut live = std::mem::take(&mut stand.live);
             run(&mut live, &mut stand.equipment, &Vec::new);
             stand.live = live;
@@ -154,10 +166,11 @@ pub fn main() -> sunrise_client::Result<()> {
             (
                 reads,
                 (stand.health, max_health, default_max),
-                entity_nbt::armor_stand_to_nbt(&stand, [0; 4], None, &Default::default()),
+                entity_nbt::armor_stand_to_nbt(&stand, &base, None, &Default::default()),
             )
         } else {
-            let mut mob = entity_nbt::mob_from_nbt(&tag, &mobs, 1, None).ok_or("mob")?;
+            let (base, mut mob, synced) =
+                entity_nbt::mob_from_nbt(&tag, &mobs, 1, None).ok_or("mob")?;
             let mut live = std::mem::take(&mut mob.extra.live);
             let mut equipment = std::mem::take(&mut mob.extra.equipment);
             run(&mut live, &mut equipment, &|| mob_seed(&mob));
@@ -175,8 +188,16 @@ pub fn main() -> sunrise_client::Result<()> {
                 .unwrap_or_else(|| f64::from(mob.kind.max_health));
             (
                 reads,
-                (mob.health, mob.attrs.max_health, default_max),
-                entity_nbt::mob_to_nbt(&mob, [0; 4], None, None, |_| None, &Default::default()),
+                (synced.health(), mob.attrs.max_health, default_max),
+                entity_nbt::mob_to_nbt(
+                    &mob,
+                    &base,
+                    synced.read(),
+                    None,
+                    None,
+                    |_| None,
+                    &Default::default(),
+                ),
             )
         };
         append_reads(&mut row, "read", read_names, reads);
@@ -198,24 +219,35 @@ pub fn main() -> sunrise_client::Result<()> {
         row.push_str(&saved(&saved_tag, "saved"));
         if case["reload"].as_bool().unwrap_or(false) {
             let (reload_reads, reload_saved) = if entity == "minecraft:armor_stand" {
-                let stand = entity_nbt::armor_stand_from_nbt(&saved_tag, 1).ok_or("stand")?;
+                let (stand, at, ..) =
+                    entity_nbt::armor_stand_from_nbt(&saved_tag).ok_or("stand")?;
+                let base = stand_base(at);
                 let reads: Vec<Option<(f64, f64)>> = read_names
                     .iter()
                     .map(|n| read(&stand.live, &catalog, entity, n, Vec::new()))
                     .collect();
                 (
                     reads,
-                    entity_nbt::armor_stand_to_nbt(&stand, [0; 4], None, &Default::default()),
+                    entity_nbt::armor_stand_to_nbt(&stand, &base, None, &Default::default()),
                 )
             } else {
-                let mob = entity_nbt::mob_from_nbt(&saved_tag, &mobs, 1, None).ok_or("mob")?;
+                let (base, mob, synced) =
+                    entity_nbt::mob_from_nbt(&saved_tag, &mobs, 1, None).ok_or("mob")?;
                 let reads: Vec<Option<(f64, f64)>> = read_names
                     .iter()
                     .map(|n| read(&mob.extra.live, &catalog, entity, n, mob_seed(&mob)))
                     .collect();
                 (
                     reads,
-                    entity_nbt::mob_to_nbt(&mob, [0; 4], None, None, |_| None, &Default::default()),
+                    entity_nbt::mob_to_nbt(
+                        &mob,
+                        &base,
+                        synced.read(),
+                        None,
+                        None,
+                        |_| None,
+                        &Default::default(),
+                    ),
                 )
             };
             append_reads(&mut row, "reload_read", read_names, reload_reads);

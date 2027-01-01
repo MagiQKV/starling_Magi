@@ -6,7 +6,7 @@ the newest `cargo-sunrise-mod` built from main, for the three hosts, with a sign
     mod_tool.py decide [--force]             what mod-tool.yml's `decide` job writes to GITHUB_OUTPUT (reads COMMIT)
     mod_tool.py tool-json COMMIT OUT         OUT = tool.json for COMMIT
     mod_tool.py newer COMMIT                 fails when the published tool is a commit that COMMIT does not contain
-    mod_tool.py latest-dev-sdk               prints the tag of the newest published Dev release (dev-YYYY-MM-DD-<sha>)
+    mod_tool.py latest-dev-sdk [--target MC]  prints the tag of the newest published Dev release for the MC line
 
 The folders are the workspace packages `cargo-sunrise-mod` depends on (normal and build dependencies, not dev), found
 by `cargo metadata`, so a crate the tool starts to use is watched without anyone editing a list here.
@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from tools import prebuilt_game, release_train as train
+from tools import prebuilt_game, release_file, release_train as train
 
 TAG = "mod-tool"
 TOOL = "cargo-sunrise-mod"
@@ -36,7 +36,7 @@ BUILD_FILES = ("Cargo.toml", "Cargo.lock", "tools/ci/rust-version", "tools/ci/mo
 BUILD_PROGRAM = "tools/prebuilt_game.py"
 CONTRACT_SOURCE = "crates/sunrise-native-build/src/contract.rs"
 RELEASE_CONTRACT_SOURCE = "crates/sunrise-mod-package/src/page.rs"
-DEV_TAG = re.compile(r"^dev-\d{4}-\d{2}-\d{2}-[0-9a-f]{7,40}$")
+DEV_TAG = re.compile(rf"^dev-(?:({release_file.MC_VERSION})-)?\d{{4}}-\d{{2}}-\d{{2}}-[0-9a-f]{{7,40}}$", re.ASCII)
 
 
 def run(*command: str, check: bool = True) -> str:
@@ -154,26 +154,47 @@ def newer(commit: str) -> None:
         sys.exit(f"::error::not publishing: {TAG} holds {held}, which {commit} does not contain")
 
 
-def select_latest_dev_sdk(releases: list[dict]) -> str:
-    """Return the tag of the newest published (non-draft) `dev-YYYY-MM-DD-<sha>` release."""
+def dev_sdk_line(tag_name: str | None) -> str | None:
+    matched = DEV_TAG.fullmatch(tag_name or "")
+    if not matched:
+        return None
+    return matched.group(1) or release_file.LEGACY_GAME_LINE
+
+
+def current_game_version() -> str:
+    source = (ROOT / release_file.VERSION_RS).read_text(encoding="utf-8")
+    version_id = release_file.constant(source, "VERSION_ID")
+    if not re.fullmatch(release_file.MC_VERSION, version_id, re.ASCII):
+        sys.exit(f"::error::{release_file.VERSION_RS} VERSION_ID is invalid: {version_id!r}")
+    return version_id
+
+
+def select_latest_dev_sdk(releases: list[dict], *, target: str | None = None) -> str:
+    """Return the tag of the newest published (non-draft) Dev release (optionally for MC line `target`)."""
     candidates = [
         r for r in releases
-        if not r.get("draft") and DEV_TAG.fullmatch(r.get("tag_name") or "")
+        if not r.get("draft")
+        and (line := dev_sdk_line(r.get("tag_name"))) is not None
+        and (target is None or line == target)
     ]
     if not candidates:
-        raise ValueError("no published dev-* release found")
+        scope = f" for {target}" if target is not None else ""
+        raise ValueError(f"no published dev-* release{scope} found")
     candidates.sort(key=lambda r: (r.get("published_at") or r.get("created_at") or "", r["tag_name"]))
     return candidates[-1]["tag_name"]
 
 
-def latest_dev_sdk() -> str:
+def latest_dev_sdk(target: str | None = None) -> str:
     repo = os.environ.get("GH_REPO")
     if not repo:
         sys.exit("::error::GH_REPO is not set")
+    resolved = current_game_version() if target is None else target
+    if not re.fullmatch(release_file.MC_VERSION, resolved, re.ASCII):
+        sys.exit(f"::error::invalid --target MC version: {resolved!r}")
     pages = json.loads(run("gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
     releases = [release for page in pages for release in page]
     try:
-        return select_latest_dev_sdk(releases)
+        return select_latest_dev_sdk(releases, target=resolved)
     except ValueError as error:
         sys.exit(f"::error::{error}")
 
@@ -187,7 +208,8 @@ def main() -> None:
     made.add_argument("commit")
     made.add_argument("out", type=Path)
     commands.add_parser("newer").add_argument("commit")
-    commands.add_parser("latest-dev-sdk")
+    dev_sdk = commands.add_parser("latest-dev-sdk")
+    dev_sdk.add_argument("--target", default=None)
     args = parser.parse_args()
     if args.command == "crates":
         print("\n".join(crates()))
@@ -196,7 +218,7 @@ def main() -> None:
     elif args.command == "tool-json":
         tool_json(args.commit, args.out)
     elif args.command == "latest-dev-sdk":
-        print(latest_dev_sdk())
+        print(latest_dev_sdk(args.target))
     else:
         newer(args.commit)
 

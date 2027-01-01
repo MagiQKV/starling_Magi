@@ -4,7 +4,7 @@
 use super::super::world::{test_player, with_built_test_world};
 use super::*;
 use crate::health::TestLevel;
-use crate::mobs::MobWorld;
+use crate::mobs::{MobSyncedWork, MobWorld};
 use crate::projectiles::ProjectileKind;
 use std::sync::Arc;
 use sunrise_core::nbt::Tag;
@@ -29,10 +29,18 @@ fn ghast_tag(power: Option<Tag>) -> Tag {
 
 /// The power of the one large fireball `goal` shot over 20 ticks, as
 /// `Ghast.GhastShootFireballGoal` counts its charge to 20.
-fn shot_power(m: &mut Mob, goal: &mut GhastShoot, world: &MobWorld<'_>) -> i32 {
+fn shot_power(
+    m: &mut Mob,
+    base: &mut EntityBase,
+    synced: &mut MobSyncedWork,
+    goal: &mut GhastShoot,
+    world: &MobWorld<'_>,
+) -> i32 {
     let (mut test_level, mut events) = (TestLevel::new(0), Vec::new());
     for _ in 0..20 {
         let mut cx = Cx {
+            base,
+            synced,
             w: world,
             level: &mut test_level.level(),
             events: &mut events,
@@ -42,7 +50,7 @@ fn shot_power(m: &mut Mob, goal: &mut GhastShoot, world: &MobWorld<'_>) -> i32 {
     events
         .iter()
         .find_map(|e| match e {
-            MobEvent::Projectile(p) => match p.kind {
+            MobEvent::Projectile { projectile: p, .. } => match p.kind {
                 ProjectileKind::LargeFireball { power } => Some(power),
                 _ => None,
             },
@@ -85,18 +93,26 @@ fn ghast_explosion_power_sizes_the_fireball_it_shoots() {
                 (Some(Tag::Long(300)), 44),
             ] {
                 let tag = ghast_tag(saved.clone());
-                let mut m = crate::entity_nbt::mob_from_nbt(&tag, &types, 7, None)
+                let (_, mut m, mut synced) = crate::entity_nbt::mob_from_nbt(&tag, &types, 7, None)
                     .expect("the ghast loads");
+                let mut base = EntityBase::new(
+                    mod_api::EntityId::new(7).unwrap(),
+                    m.kind.type_key,
+                    [0; 4],
+                    Vec3::new(8.5, 100.0, 8.5),
+                    crate::store::base::DEFAULT_MAX_AIR,
+                );
                 m.ai.target = Some(Who::Player);
                 let mut goal = GhastShoot { charge: 0 };
                 assert_eq!(
-                    shot_power(&mut m, &mut goal, &world),
+                    shot_power(&mut m, &mut base, &mut synced, &mut goal, &world),
                     expected,
                     "ExplosionPower={saved:?}"
                 );
                 let back = crate::entity_nbt::mob_to_nbt(
                     &m,
-                    [0; 4],
+                    &base,
+                    synced.read(),
                     Some(&tag),
                     None,
                     |_| None,
@@ -110,7 +126,7 @@ fn ghast_explosion_power_sizes_the_fireball_it_shoots() {
             }
             // A ghast that never loaded a save (a natural spawn) starts from
             // vanilla's field initialiser, not from a zeroed scratch slot.
-            let mut fresh = Mob::new(
+            let mut fresh = crate::mobs::TestMob::new(
                 8,
                 types["minecraft:ghast"].clone(),
                 Vec3::new(8.5, 100.0, 8.5),
@@ -119,7 +135,13 @@ fn ghast_explosion_power_sizes_the_fireball_it_shoots() {
             fresh.ai.target = Some(Who::Player);
             let mut goal = GhastShoot { charge: 0 };
             assert_eq!(
-                shot_power(&mut fresh, &mut goal, &world),
+                shot_power(
+                    &mut fresh.mob,
+                    &mut fresh.base,
+                    &mut fresh.synced,
+                    &mut goal,
+                    &world
+                ),
                 1,
                 "a fresh ghast"
             );

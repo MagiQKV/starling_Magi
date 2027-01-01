@@ -42,11 +42,15 @@ impl ServerGame<'_> {
 
     /// `IntegratedServer.isSingleplayerOwner`: the connected player's name against the
     /// profile's, ignoring case; the UUID, the properties and the permission level play no part.
-    pub(in crate::game) fn player_is_singleplayer_owner(&self, player: PlayerRef) -> bool {
+    pub(in crate::game) fn player_is_singleplayer_owner(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        player: PlayerRef,
+    ) -> bool {
         let Some(owner) = &self.server.singleplayer_profile else {
             return false;
         };
-        self.online_player_record(player)
+        self.online_player_record(lp, player)
             .is_some_and(|guest| owner.name.eq_ignore_ascii_case(&guest.name))
     }
 }

@@ -84,7 +84,11 @@ mod tests {
         let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join("old.zip")).unwrap());
         zip.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())
             .unwrap();
-        std::io::Write::write_all(&mut zip, br#"{"pack":{"pack_format":48}}"#).unwrap();
+        std::io::Write::write_all(
+            &mut zip,
+            br#"{"pack":{"description":"old","pack_format":48}}"#,
+        )
+        .unwrap();
         zip.finish().unwrap();
         let infos = screen_packs(&dir, &root);
         let ids: Vec<&str> = infos.iter().map(|p| p.id.as_str()).collect();

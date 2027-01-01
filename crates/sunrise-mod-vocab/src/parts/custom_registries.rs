@@ -46,13 +46,7 @@ impl dyn Registrar + '_ {
         self.declare_custom_registry_erased(key.id(), options, CustomRegistryFreezer::of::<T>());
     }
 
-    /// Register a typed entry into a previously declared static custom registry
-    /// (called in dependency order during [`Hooks::register`](crate::Hooks::register)).
-    ///
-    /// Returns a dense [`EntryKey<T>`] for O(1) runtime lookups on [`CustomRegistry<T>`].
-    /// If registration is refused (undeclared registry, type mismatch, foreign or duplicate
-    /// entry ID, or a `side = "server"` package registering into a synced registry), startup
-    /// fails naming the mod and refusal reason.
+    /// Register a typed entry into a previously declared static custom registry (including [`DatapackVariantSchema`](crate::DatapackVariantSchema) dispatch variants), returning a dense [`EntryKey<T>`].
     pub fn register_entry<T: Send + Sync + 'static>(
         &mut self,
         key: RegistryKey<T>,

@@ -211,6 +211,7 @@
   "starling.account.setup.offline_title": "Play offline",
   "starling.account.setup.import": "Files from a computer",
   "starling.account.setup.preparing": "Sign-in complete. Preparing the game files…",
+  "starling.skin.customize": "Customize...",
   "starling.skin.default": "Default",
   "starling.wardrobe.import_skin": "Import Skin...",
   "starling.wardrobe.empty": "No saved skins. Import a 64×64 or 64×32 PNG.",

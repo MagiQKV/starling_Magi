@@ -2484,6 +2484,20 @@ impl Audio {
             (distance_sqr.sqrt() / 40.0 * 20.0) as i32,
         );
     }
+    /// `play_distance_delayed` on an explicit `SoundSource` index, as `playLocalSound(.., source, ..)`.
+    pub fn play_distance_delayed_on(
+        &mut self,
+        source: usize,
+        event: &str,
+        at: [f64; 3],
+        volume: f32,
+        pitch: f32,
+        camera: [f64; 3],
+    ) {
+        self.source_override = Some(source);
+        self.play_distance_delayed(event, at, volume, pitch, camera);
+        self.source_override = None;
+    }
     /// `play` at a world position, starting `ticks` sound-engine ticks (20 a
     /// second) from now: `SoundEngine.playDelayed`.
     pub fn play_after(&mut self, event: &str, at: [f64; 3], volume: f32, pitch: f32, ticks: i32) {
@@ -2598,6 +2612,26 @@ impl Audio {
         let capture = self.capture.take();
         self.play(event, at, volume, pitch);
         self.capture = capture;
+    }
+    /// `play_unshared` on an explicit `SoundSource` index (`Entity.playSound` with the entity's source).
+    pub fn play_unshared_on(
+        &mut self,
+        source: usize,
+        event: &str,
+        at: Option<[f64; 3]>,
+        volume: f32,
+        pitch: f32,
+    ) {
+        let capture = self.capture.take();
+        self.play_on(source, event, at, volume, pitch);
+        self.capture = capture;
+    }
+    /// `SoundEngine.queueTickingSound`: the instance starts on the engine's next tick.
+    pub fn queue_ticking(&mut self, instance: SoundInstance) -> InstanceId {
+        self.sync_volumes();
+        let id = self.engine.add(instance, false);
+        self.engine.queue_ticking(id);
+        id
     }
     /// `AbstractWidget.playButtonClickSound`: an unseeded, relative UI sound.
     pub fn play_button_click(&mut self) {

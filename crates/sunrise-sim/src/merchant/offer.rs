@@ -8,7 +8,7 @@ pub struct ItemCost {
     pub stack: ItemStack,
 }
 impl ItemCost {
-    pub fn test(&self, s: &ItemStack) -> bool {
+    pub fn test(&self, items: &Items, s: &ItemStack) -> bool {
         if s.item != self.stack.item {
             return false;
         }
@@ -18,9 +18,11 @@ impl ItemCost {
         else {
             return true;
         };
-        let actual = crate::item_data::components_tag(s.damage, s.data());
+        let actual = crate::item_data::effective_components(s, items);
         required.iter().all(|(key, value)| {
-            matches!(&actual, Some(sunrise_core::nbt::Tag::Compound(c)) if c.get(key) == Some(value))
+            actual.get(key).is_some_and(|have| {
+                sunrise_world::loot::component_value_equals(&key.to_string_lossy(), value, have)
+            })
         })
     }
 }
@@ -84,12 +86,12 @@ impl MerchantOffer {
         b: Option<&ItemStack>,
     ) -> bool {
         let Some(a) = a else { return false };
-        if !self.base_cost_a.test(a) || a.count < self.cost_a_count(items) {
+        if !self.base_cost_a.test(items, a) || a.count < self.cost_a_count(items) {
             return false;
         }
         match (&self.cost_b, b) {
             (None, b) => b.is_none(),
-            (Some(c), Some(b)) => c.test(b) && b.count >= c.stack.count,
+            (Some(c), Some(b)) => c.test(items, b) && b.count >= c.stack.count,
             (Some(_), None) => false,
         }
     }

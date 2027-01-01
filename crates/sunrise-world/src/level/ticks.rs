@@ -39,7 +39,7 @@ pub struct Ticks {
     /// moving blocks from these; see `piston_shape`).
     pub moving_pistons: Vec<(BlockPos, super::pistons::MovingPiston)>,
     /// Position to id hint for `moving_pistons`, see `moving_piston_slot`.
-    pub(crate) moving_piston_ids: FxHashMap<BlockPos, u64>,
+    pub(crate) moving_piston_ids: FxHashMap<BlockPos, u64>, // LOOKUP
     /// The pushes this tick's moving-piston block entities asked for: each
     /// piston with the progress it is about to reach, in the order they ticked
     /// (`PistonMovingBlockEntity.tick`'s `moveCollidedEntities` call). The
@@ -51,7 +51,7 @@ pub struct Ticks {
     /// and [`Ticks::retain_block_events`], which keep `block_event_keys` in step.
     pub block_events: std::collections::VecDeque<super::pistons::BlockEventData>,
     /// The events in `block_events`, for the O(1) dedupe in `queue_block_event`.
-    block_event_keys: sunrise_core::fast_hash::FxHashSet<super::pistons::BlockEventData>,
+    block_event_keys: sunrise_core::fast_hash::FxHashSet<super::pistons::BlockEventData>, // LOOKUP
     /// `ServerLevel.isHandlingTick` (true while scheduled ticks run).
     pub(crate) handling_tick: bool,
     /// Worldgen shape updates collect the ticks they schedule here, for the

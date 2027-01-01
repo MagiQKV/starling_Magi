@@ -4,8 +4,8 @@
 //! `replace` and `subtitle` fields, files that do not exist being dropped, and
 //! `WeighedSoundEvents.getSound` drawing `nextInt(totalWeight)` from the sound
 //! instance's random.
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
 use sunrise_assets::resource_source::ResourceSource;
 use sunrise_core::random::RandomSource;
 
@@ -146,7 +146,7 @@ pub fn is_valid_file(text: &[u8]) -> bool {
 /// The sound event registry (`SoundManager.registry`).
 #[derive(Clone, Debug, Default)]
 pub struct SoundRegistry {
-    events: HashMap<String, WeighedSoundEvents>,
+    events: FxHashMap<String, WeighedSoundEvents>, // LOOKUP
 }
 /// `Identifier.parse` with the default namespace.
 fn split(id: &str) -> (&str, &str) {
@@ -226,7 +226,7 @@ fn parse_sound(v: &Value) -> Option<Sound> {
     })
 }
 /// The files under a namespace's `sounds/`, as `sounds/<path>` with `/`.
-fn sound_files(root: &ResourceSource, namespace: &str) -> HashSet<String> {
+fn sound_files(root: &ResourceSource, namespace: &str) -> FxHashSet<String> {
     let prefix = format!("assets/{namespace}/");
     root.list(&format!("{prefix}sounds/"))
         .into_iter()
@@ -287,7 +287,7 @@ impl SoundRegistry {
     }
     fn load_uncached(root: &ResourceSource) -> Self {
         let namespaces = root.namespaces("assets");
-        let files: HashMap<&str, HashSet<String>> = namespaces
+        let files: FxHashMap<&str, FxHashSet<String>> = namespaces // LOOKUP
             .iter()
             .map(|ns| (ns.as_str(), sound_files(root, ns)))
             .collect();
@@ -345,7 +345,7 @@ impl SoundRegistry {
     }
     /// Every registered event id.
     pub fn names(&self) -> impl Iterator<Item = &String> {
-        self.events.keys()
+        self.events.keys() // ORDER-FREE: callers sort the names
     }
     /// `Weighted.getWeight` of one entry, with the sounds `refused` names left
     /// out of every pool (the Music page's off tracks).

@@ -23,7 +23,11 @@ pub mod tests {
         direct_type: None,
     });
     pub fn dragon(phase: Phase) -> Dragon {
-        let mut d = Dragon::new(Vec3::new(0.0, 70.0, 0.0), 0.0, 1);
+        let mut d = Dragon::new(
+            Vec3::new(0.0, 70.0, 0.0),
+            0.0,
+            sunrise_level::random_source::fresh_entity_random(),
+        );
         d.phase = phase;
         d
     }

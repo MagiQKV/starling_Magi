@@ -7,6 +7,7 @@ use sunrise_client::graphics::EntityCullingMode;
 use sunrise_client::mesher::Vertex;
 use sunrise_client::mobs::Species;
 use sunrise_core::geometry::Aabb;
+use sunrise_sim::store::base::EntityBase;
 
 /// The entity culler's state across frames.
 #[derive(Default)]
@@ -313,17 +314,23 @@ pub fn grown_box(
 
 /// `LivingEntityRenderer.getBoundingBoxForCulling` for the mob's interpolated
 /// position, including renderer-specific growth for mirrors, riders and heads.
-pub fn cull_box(mob: &sunrise_client::mobs::Mob, alpha: f64) -> (glam::DVec3, glam::DVec3) {
+pub fn cull_box(
+    mob: &sunrise_client::mobs::Mob,
+    base: &EntityBase,
+    old: sunrise_client::mobs::OldLiving,
+    alpha: f64,
+) -> (glam::DVec3, glam::DVec3) {
     let (width, height, _) = mob.dims();
     let grow = CullGrow::of(
         mob.species(),
         height,
         mob.extra.head_id() == Some("minecraft:dragon_head"),
     );
+    let at = base.position();
     let pos = glam::DVec3::new(
-        mob.previous.x + (mob.core.position.x - mob.previous.x) * alpha,
-        mob.previous.y + (mob.core.position.y - mob.previous.y) * alpha,
-        mob.previous.z + (mob.core.position.z - mob.previous.z) * alpha,
+        old.pos.x + (at.x - old.pos.x) * alpha,
+        old.pos.y + (at.y - old.pos.y) * alpha,
+        old.pos.z + (at.z - old.pos.z) * alpha,
     );
     grown_box(pos, width, height, grow)
 }

@@ -32,6 +32,7 @@ pub use sunrise_level::potent_sulfur_level::SulfurLevel;
 use sunrise_world::block_collision::BlockCollisionRegistry;
 
 pub use sunrise_game_data::particle_type::ParticleType;
+use sunrise_game_data::sound_source::AMBIENT;
 pub use sunrise_items::firework::{DYE_FIREWORK_COLORS, FireworkExplosion, FireworkShape};
 mod collide;
 mod explosions;
@@ -1016,6 +1017,8 @@ pub struct ParticleEngine {
     polytone_gpu: polytone_gpu::GpuParticles,
     /// The last frame's additively blended quads (`take_additive`).
     additive: std::sync::Mutex<Vec<Vertex>>,
+    /// A drawn `additive` buffer given back (`return_additive`), refilled by the next render.
+    additive_spare: std::sync::Mutex<Vec<Vertex>>,
     emitters: Vec<TrackingEmitter>,
     /// Camera position for the 32-block spawn limiter.
     pub camera: [f64; 3],
@@ -1031,8 +1034,8 @@ pub struct ParticleEngine {
     /// `ClientExplosionTracker` tracked explosions pending debris generation.
     tracked_explosions: Vec<explosions::TrackedExplosion>,
     /// Local sounds requested by particles (dripstone drips, firework bursts):
-    /// (event, position, volume, pitch, distanceDelay).
-    pub sounds: Vec<(&'static str, [f64; 3], f32, f32, bool)>,
+    /// (event, position, volume, pitch, distanceDelay, `SoundSource` index or the event's own).
+    pub sounds: Vec<(&'static str, [f64; 3], f32, f32, bool, Option<usize>)>,
     /// How many of each type were made, for `sunrise-ctl status`.
     made: std::collections::BTreeMap<&'static str, u64>,
     /// The item particles' sprites (`BreakingItemParticle`'s slime ball, snowball
@@ -1184,6 +1187,7 @@ impl ParticleEngine {
             polytone_overrides: HashMap::new(),
             polytone_gpu: Default::default(),
             additive: std::sync::Mutex::default(),
+            additive_spare: std::sync::Mutex::default(),
             emitters: Vec::new(),
             starters: Vec::new(),
             elder_guardians: Vec::new(),
@@ -1533,6 +1537,15 @@ impl ParticleEngine {
     /// one), for the frame's additive pass.
     pub fn take_additive(&self) -> Vec<Vertex> {
         std::mem::take(&mut *self.additive.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Give a drawn [`Self::take_additive`] buffer back so the next render reuses its capacity.
+    pub fn return_additive(&self, mut buf: Vec<Vertex>) {
+        buf.clear();
+        *self
+            .additive_spare
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = buf;
     }
     /// Live GPU particle records (spawns, before `area` spreads them), for tests and status.
     pub fn polytone_gpu_records(&self) -> usize {
@@ -3545,7 +3558,8 @@ impl ParticleEngine {
                     (false, false) => "minecraft:entity.firework_rocket.blast",
                 };
                 let pitch = 0.95 + self.random.next_float() * 0.1;
-                self.sounds.push((sound, s.at, 20.0, pitch, true));
+                self.sounds
+                    .push((sound, s.at, 20.0, pitch, true, Some(AMBIENT)));
             }
             if s.life % 2 == 0 {
                 let index = s.life / 2;
@@ -3603,7 +3617,8 @@ impl ParticleEngine {
                         "minecraft:entity.firework_rocket.twinkle"
                     };
                     let pitch = 0.9 + self.random.next_float() * 0.15;
-                    self.sounds.push((sound, s.at, 20.0, pitch, true));
+                    self.sounds
+                        .push((sound, s.at, 20.0, pitch, true, Some(AMBIENT)));
                 }
                 continue;
             }
@@ -3879,7 +3894,8 @@ impl ParticleEngine {
                         }
                         if let Some(sound) = sound {
                             let volume = p.random.next_float() * 0.7 + 0.3;
-                            self.sounds.push((sound, p.position, volume, 1.0, false));
+                            self.sounds
+                                .push((sound, p.position, volume, 1.0, false, None));
                         }
                     }
                     _ => {}
@@ -4636,6 +4652,15 @@ impl ParticleEngine {
     ) {
         let mut light_cache = ParticleLightCache::default();
         let mut additive = self.additive.lock().unwrap_or_else(|e| e.into_inner());
+        if additive.capacity() == 0 {
+            std::mem::swap(
+                &mut *additive,
+                &mut *self
+                    .additive_spare
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
         additive.clear();
         let mut quads = ParticleQuadFrame {
             engine: self,
@@ -5232,8 +5257,8 @@ mod tests {
         let facts = BlockFacts {
             states: vec![],
             air: BlockStateId(0),
-            woods: HashMap::new(),
-            sign_texts: HashMap::new(),
+            woods: Default::default(),
+            sign_texts: Default::default(),
         };
         let world = World::new(BlockStateId(0), 0);
         test(&ParticleLevel {
@@ -5371,6 +5396,11 @@ mod tests {
                 engine.sounds.len(),
                 1,
                 "starter first ticks after admission"
+            );
+            assert_eq!(
+                engine.sounds[0].5,
+                Some(AMBIENT),
+                "FireworkParticles plays AMBIENT"
             );
         });
     }
@@ -6139,8 +6169,8 @@ mod tests {
         let facts = BlockFacts {
             states: vec![],
             air: BlockStateId(0),
-            woods: HashMap::new(),
-            sign_texts: HashMap::new(),
+            woods: Default::default(),
+            sign_texts: Default::default(),
         };
         let world = World::new(BlockStateId(0), 0);
         let level = ParticleLevel {
@@ -6238,8 +6268,8 @@ mod tests {
         let facts = BlockFacts {
             states: vec![],
             air: BlockStateId(0),
-            woods: HashMap::new(),
-            sign_texts: HashMap::new(),
+            woods: Default::default(),
+            sign_texts: Default::default(),
         };
         let world = World::new(BlockStateId(0), 0);
         let level = ParticleLevel {

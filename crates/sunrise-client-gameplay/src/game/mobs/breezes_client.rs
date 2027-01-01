@@ -2,17 +2,34 @@ use crate::game::ClientGame;
 use sunrise_items::blocks::RenderShape;
 use sunrise_level::particle_options::{ParticleOptions, ParticleType};
 use sunrise_sim::mobs::{Species, breeze};
+use sunrise_sim::store::key::EntityKey;
 
 impl ClientGame<'_> {
-    pub fn tick_breeze_effects(&mut self) {
-        let Some(camera) = self.common.player.as_ref().map(|p| p.position) else {
+    pub fn tick_breeze_effects(&mut self, lp: &mut crate::game::ClientTurn) {
+        let Some(camera) = lp.common.pl.player.as_ref().map(|p| p.position) else {
             return;
         };
-        for i in 0..self.common.entities.mobs.len() {
-            let m = &self.common.entities.mobs[i];
+        let keys: Vec<EntityKey> = lp
+            .common
+            .lv
+            .bodies
+            .mobs
+            .iter()
+            .map(|(key, _)| key)
+            .collect();
+        let store = self.client.replica_store.view();
+        for key in keys {
+            let (Some(m), Some(base), Some(synced)) = (
+                lp.common.lv.bodies.mobs.get(key),
+                store.base(key),
+                sunrise_sim::mobs::mob_synced_ref(&self.client.replica_store, key),
+            ) else {
+                continue;
+            };
+            let p = base.position();
             if m.species() != Species::Breeze
-                || !m.alive()
-                || m.core.position.distance_squared(camera) > 32.0 * 32.0
+                || !synced.alive()
+                || p.distance_squared(camera) > 32.0 * 32.0
             {
                 continue;
             }
@@ -22,15 +39,21 @@ impl ClientGame<'_> {
                 breeze::LONG_JUMPING => (3, true),
                 _ => (1, false),
             };
+            let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) else {
+                continue;
+            };
             if jump_trail {
-                self.common.entities.mobs[i].extra.scratch[1] += 1;
-                if self.common.entities.mobs[i].extra.scratch[1] > 5 {
+                mob.extra.scratch[1] += 1;
+                if mob.extra.scratch[1] > 5 {
                     continue;
                 }
             } else {
-                self.common.entities.mobs[i].extra.scratch[1] = 0;
+                mob.extra.scratch[1] = 0;
             }
-            let (block, state) = self.common.breeze_ground(&self.common.entities.mobs[i]);
+            let Some(m) = lp.common.lv.bodies.mobs.get(key) else {
+                continue;
+            };
+            let (block, state) = self.common.breeze_ground(&lp.common, m, base);
             // `emitGroundParticles` skips an invisible block; the jump trail
             // (`emitJumpTrailParticles`) does not ask.
             if !jump_trail
@@ -38,18 +61,14 @@ impl ClientGame<'_> {
             {
                 continue;
             }
-            let Some((sprite, tint)) = self.particle_sprite(state, block) else {
+            let Some((sprite, tint)) = self.particle_sprite(lp, state, block) else {
                 continue;
             };
-            let m = &self.common.entities.mobs[i];
             let at = if jump_trail {
-                [
-                    m.core.position.x + m.core.velocity.x,
-                    m.core.position.y + m.core.velocity.y + f64::from(0.1_f32),
-                    m.core.position.z + m.core.velocity.z,
-                ]
+                let v = base.velocity;
+                [p.x + v.x, p.y + v.y + f64::from(0.1_f32), p.z + v.z]
             } else {
-                [m.core.position.x, m.core.position.y, m.core.position.z]
+                [p.x, p.y, p.z]
             };
             // `ClientLevel.addParticle` with no speed: each crumb's own
             // generator draws its lifetime, its little push and the quarter of

@@ -8,7 +8,8 @@ mod enumeration_tests {
     fn ingredient_keys_are_exact_for_tags_shapes_and_refuse_component_predicates() {
         mod_platform::testing::with_mods(Vec::new().into(), || {
             sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                let host: &dyn mod_api::Host = game;
+                game.with_turn(|game, lp| {
+                let host: &dyn mod_api::Host = &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp };
                 // The host JSON convenience helper accepts only flat inputs. Exercise
                 // shapes through the shared parser and the real API conversion boundary.
                 let parse = |json| {
@@ -91,6 +92,7 @@ mod enumeration_tests {
                     mod_api::Ingredient::of(vec!["test:absent".into()]).item_keys(host),
                     Err(mod_api::IngredientKeysError::UnknownItem)
                 );
+            });
             });
         });
     }

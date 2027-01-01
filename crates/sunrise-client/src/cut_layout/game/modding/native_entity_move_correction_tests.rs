@@ -7,12 +7,14 @@
 use mod_api::{EntityMoveEvent, Flow, Hooks, LoopContext};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
+use sunrise_core::geometry::Vec3;
 use sunrise_core::position::ChunkPos;
 use sunrise_gameplay::game::game_tests::tests::server_game;
 use sunrise_protocol::packets::configuration::ClientInformation;
 use sunrise_protocol::packets::play::{Clientbound as C, Serverbound as S};
 use sunrise_sim::lan::guest::{InboxItem, SURVIVAL};
 use sunrise_sim::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
+use sunrise_sim::store::key::EntityKey;
 
 /// A listener that cancels every move.
 struct CancelAll;
@@ -75,112 +77,181 @@ fn hosted_guest_starting<R>(
         let mut resources = None;
         let mut fixture = server_game(&mut resources);
         let game = fixture.game_mut();
-        game.build_registries();
-        game.set_allow_commands(true);
-        let stone = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:stone")
-            .unwrap()
-            .0;
-        let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
-        for x in 0..16 {
-            for z in 0..16 {
-                chunk.set(x, 99, z, stone);
+        let (rx, at) = game.with_turn(|game, lp| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap()
+                .0;
+            let mut chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+            for x in 0..16 {
+                for z in 0..16 {
+                    chunk.set(x, 99, z, stone);
+                }
             }
-        }
-        game.world.chunks.insert((0, 0), Arc::new(chunk));
-        game.block_ticks
-            .add_empty_chunk(ChunkPos::new(0, 0))
+            lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+            lp.common
+                .lv
+                .block_ticks
+                .add_empty_chunk(ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command(lp, "forceload add 0 0"));
+            assert!(game.run_command(lp, "tick freeze"));
+            let at = if boat {
+                assert!(game.run_command(
+                    lp,
+                    &format!(
+                        "summon minecraft:oak_boat {} {} {}",
+                        starting[0], starting[1], starting[2]
+                    )
+                ));
+                let start = boat_position(lp);
+                [start.x, start.y, start.z]
+            } else {
+                starting
+            };
+            game.lan_host(
+                lp,
+                sunrise_gameplay::game::lan::LanSettings {
+                    port: 0,
+                    guest_commands: false,
+                    force_game_mode: false,
+                },
+                NetConfig {
+                    listen: false,
+                    announce: false,
+                    ..NetConfig::loopback(0, net.into(), 2)
+                },
+                HubConfig {
+                    default_game_mode: 0,
+                    guest_commands: false,
+                    force_game_mode: false,
+                    hardcore: false,
+                    view_distance: 2,
+                    simulation_distance: 2,
+                    allow_flight: false,
+                    seed: 0,
+                    max_players: 2,
+                    integrated: false,
+                    levels: Default::default(),
+                    level_seeds: Default::default(),
+                },
+            )
             .unwrap();
-        assert!(game.run_command("forceload add 0 0"));
-        assert!(game.run_command("tick freeze"));
-        let at = if boat {
-            assert!(game.run_command(&format!(
-                "summon minecraft:oak_boat {} {} {}",
-                starting[0], starting[1], starting[2]
-            )));
-            let start = game.entities.boats[0].core.position;
-            [start.x, start.y, start.z]
-        } else {
-            starting
-        };
-        game.lan_host(
-            sunrise_gameplay::game::lan::LanSettings {
-                port: 0,
-                guest_commands: false,
-                force_game_mode: false,
-            },
-            NetConfig {
-                listen: false,
-                announce: false,
-                ..NetConfig::loopback(0, net.into(), 2)
-            },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: false,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 2,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let guest_entity_id = game.take_entity_id() as i32;
-        let mut guest = Guest::new(
-            Joined {
-                conn: 1,
-                uuid: 1,
-                name: "Walker".into(),
-                properties: Vec::new(),
-                info: ClientInformation::new(2),
-                brand: "unit".into(),
-                sender: PlayerSender::new(tx, Arc::default()),
-                latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:1".parse().unwrap(),
-                expected: false,
-            },
-            guest_entity_id,
-            at,
-            2,
-        );
-        guest.placed = true;
-        guest.loaded = true;
-        guest.load_timeout = 0;
-        guest.dimension = "minecraft:overworld".into();
-        if boat {
-            // Seated as the driver (the first seat, `vehicle_order` 1), its
-            // client the one that drives the boat.
-            (guest.vehicle, guest.vehicle_order) = (Some(game.entities.boats[0].core.id), 1);
-            guest.vehicle_good = Some(at);
-        }
-        game.server.lan.as_mut().unwrap().hub.guests.push(guest);
-        game.server
-            .lan
-            .as_mut()
-            .unwrap()
-            .hub
-            .guests
-            .update(0, |g| g.game_mode = mode);
-        game.sync_tick_chunks();
-        game.server.ticked_entities_through = game.server.next_entity;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let guest_entity_id = game.take_entity_id() as i32;
+            let key = sunrise_sim::lan::PlayerSlab::allocate(
+                &mut game.server.players,
+                sunrise_sim::lan::ActorIdentity {
+                    conn: 1,
+                    uuid: 1,
+                    entity_id: guest_entity_id,
+                    fake: false,
+                    name: "Walker".into(),
+                },
+            )
+            .unwrap();
+            let mut guest = Guest::new(
+                key,
+                Joined {
+                    conn: 1,
+                    uuid: 1,
+                    name: "Walker".into(),
+                    properties: Vec::new(),
+                    info: ClientInformation::new(2),
+                    brand: "unit".into(),
+                    sender: PlayerSender::new(tx, Arc::default()),
+                    latency: Arc::new(AtomicI32::new(0)),
+                    address: "127.0.0.1:1".parse().unwrap(),
+                    expected: false,
+                },
+                guest_entity_id,
+                at,
+                2,
+            );
+            guest.placed = true;
+            guest.loaded = true;
+            guest.load_timeout = 0;
+            guest.dimension = "minecraft:overworld".into();
+            let server = &mut game.server;
+            let mut seat = server.players.get_mut(key).unwrap().body_parts();
+            seat.seed(at);
+            if boat {
+                // Seated as the driver, the first seat; its client drives the boat.
+                guest.vehicle_good = Some(at);
+            }
+            server
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .push(guest, &mut server.players);
+            if boat {
+                let conn = game.server.lan.as_ref().unwrap().hub.guests[0].conn;
+                let boat_id = lp.common.lv.store.base(boat_key(lp)).unwrap().id.get();
+                assert!(game.start_riding_target(
+                    lp,
+                    sunrise_gameplay_common::game::commands_common::Target::Guest(conn),
+                    sunrise_gameplay_common::game::commands_common::Target::Boat(boat_id),
+                    true
+                ));
+            }
+            game.server
+                .players
+                .get_mut(key)
+                .unwrap()
+                .mode_parts()
+                .set_mode(
+                    sunrise_core::game_mode::GameMode::from_id(mode).expect("a game mode id"),
+                );
+            game.sync_tick_chunks(lp);
+            game.server.ticked_entities_through = game.server.next_entity;
+            (rx, at)
+        });
         body(game, rx, at)
     })
 }
 
+/// The one boat in this level.
+fn boat_key(lp: &sunrise_gameplay::game::server_side::ServerTurn) -> EntityKey {
+    lp.common
+        .lv
+        .bodies
+        .boats
+        .iter()
+        .map(|(k, _)| k)
+        .next()
+        .unwrap()
+}
+
+fn boat_position(lp: &sunrise_gameplay::game::server_side::ServerTurn) -> Vec3 {
+    lp.common.lv.store.base(boat_key(lp)).unwrap().position()
+}
+
+fn guest_position(game: &sunrise_gameplay::game::ServerGame<'_>) -> [f64; 3] {
+    let key = game.server.lan.as_ref().unwrap().hub.guests[0].player;
+    game.server
+        .players
+        .get(key)
+        .unwrap()
+        .body_view()
+        .body
+        .position()
+}
+
 /// The guest's client walks `by` blocks east: one `MovePlayerPos` in its
 /// inbox, through the hub's own packet tick.
-fn guest_walks(game: &mut sunrise_gameplay::game::ServerGame<'_>, by: f64) {
-    let from = game.server.lan.as_ref().unwrap().hub.guests[0].position;
+fn guest_walks(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    by: f64,
+) {
+    let from = guest_position(game);
     game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
         g.inbox.push_back(InboxItem::Packet(
             S::MovePlayerPos(sunrise_protocol::packets::play::MovePlayerPos {
@@ -192,13 +263,17 @@ fn guest_walks(game: &mut sunrise_gameplay::game::ServerGame<'_>, by: f64) {
             None,
         ));
     });
-    game.tick_lan_packets();
+    game.tick_lan_ingress(lp);
 }
 
 /// The driver's client moves its vehicle `by` blocks east: one
 /// `MoveVehicle` in its inbox, through the hub's own packet tick.
-fn driver_moves_vehicle(game: &mut sunrise_gameplay::game::ServerGame<'_>, by: f64) {
-    let from = game.server.lan.as_ref().unwrap().hub.guests[0].position;
+fn driver_moves_vehicle(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    by: f64,
+) {
+    let from = guest_position(game);
     game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
         g.inbox.push_back(InboxItem::Packet(
             S::MoveVehicle(sunrise_protocol::packets::play::MoveVehicleRequest {
@@ -210,7 +285,7 @@ fn driver_moves_vehicle(game: &mut sunrise_gameplay::game::ServerGame<'_>, by: f
             None,
         ));
     });
-    game.tick_lan_packets();
+    game.tick_lan_ingress(lp);
 }
 
 /// Whether the guest's client was sent a correction: the teleport the client
@@ -265,16 +340,18 @@ fn a_cancelled_small_step_sends_the_guest_a_correction() {
         false,
         mods(CancelAll),
         |game, _rx, at| {
-            guest_walks(game, 0.2);
-            let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(
-                g.position, at,
-                "the cancelled small step did not move the guest"
-            );
-            assert!(
-                guest_corrected(game),
-                "the cancelled small step sent the guest a correction"
-            );
+            game.with_turn(|game, lp| {
+                guest_walks(game, lp, 0.2);
+                assert_eq!(
+                    guest_position(game),
+                    at,
+                    "the cancelled small step did not move the guest"
+                );
+                assert!(
+                    guest_corrected(game),
+                    "the cancelled small step sent the guest a correction"
+                );
+            });
         },
     );
 }
@@ -289,16 +366,18 @@ fn a_replaced_small_step_sends_the_guest_a_correction() {
         false,
         mods(ReplaceEach([0.1, 0.0, 0.0])),
         |game, _rx, at| {
-            guest_walks(game, 0.2);
-            let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(
-                g.position, at,
-                "the replaced small step did not move the guest"
-            );
-            assert!(
-                guest_corrected(game),
-                "the replaced small step sent the guest a correction"
-            );
+            game.with_turn(|game, lp| {
+                guest_walks(game, lp, 0.2);
+                assert_eq!(
+                    guest_position(game),
+                    at,
+                    "the replaced small step did not move the guest"
+                );
+                assert!(
+                    guest_corrected(game),
+                    "the replaced small step sent the guest a correction"
+                );
+            });
         },
     );
 }
@@ -316,21 +395,22 @@ fn a_replacement_equal_to_the_request_sends_no_correction() {
         false,
         mods(ReplaceEach([0.125, 0.0, 0.0])),
         |game, _rx, at| {
-            assert!(
-                !guest_corrected(game),
-                "nothing corrected the guest before its step"
-            );
-            guest_walks(game, 0.125);
-            let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(
-                g.position,
-                [at[0] + 0.125, at[1], at[2]],
-                "the equal replacement's step went through"
-            );
-            assert!(
-                !guest_corrected(game),
-                "a replacement equal to the request sends no correction"
-            );
+            game.with_turn(|game, lp| {
+                assert!(
+                    !guest_corrected(game),
+                    "nothing corrected the guest before its step"
+                );
+                guest_walks(game, lp, 0.125);
+                assert_eq!(
+                    guest_position(game),
+                    [at[0] + 0.125, at[1], at[2]],
+                    "the equal replacement's step went through"
+                );
+                assert!(
+                    !guest_corrected(game),
+                    "a replacement equal to the request sends no correction"
+                );
+            });
         },
     );
 }
@@ -345,21 +425,22 @@ fn a_small_step_with_no_listener_sends_no_correction() {
         false,
         Vec::new().into(),
         |game, _rx, at| {
-            assert!(
-                !guest_corrected(game),
-                "nothing corrected the guest before its step"
-            );
-            guest_walks(game, 0.2);
-            let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(
-                g.position,
-                [at[0] + 0.2, at[1], at[2]],
-                "the plain small step went through"
-            );
-            assert!(
-                !guest_corrected(game),
-                "a plain small step sends no correction"
-            );
+            game.with_turn(|game, lp| {
+                assert!(
+                    !guest_corrected(game),
+                    "nothing corrected the guest before its step"
+                );
+                guest_walks(game, lp, 0.2);
+                assert_eq!(
+                    guest_position(game),
+                    [at[0] + 0.2, at[1], at[2]],
+                    "the plain small step went through"
+                );
+                assert!(
+                    !guest_corrected(game),
+                    "a plain small step sends no correction"
+                );
+            });
         },
     );
 }
@@ -375,19 +456,21 @@ fn a_cancelled_small_vehicle_move_sends_the_driver_a_correction() {
         true,
         mods(CancelAll),
         |game, rx, at| {
-            driver_moves_vehicle(game, 0.2);
-            assert!(
-                [
-                    game.entities.boats[0].core.position.x,
-                    game.entities.boats[0].core.position.y,
-                    game.entities.boats[0].core.position.z
-                ] == at,
-                "the cancelled small vehicle move did not move the boat"
-            );
-            assert!(
-                vehicle_put_back(game, &rx),
-                "the cancelled small vehicle move sent the driver a correction"
-            );
+            game.with_turn(|game, lp| {
+                driver_moves_vehicle(game, lp, 0.2);
+                assert!(
+                    [
+                        boat_position(lp).x,
+                        boat_position(lp).y,
+                        boat_position(lp).z
+                    ] == at,
+                    "the cancelled small vehicle move did not move the boat"
+                );
+                assert!(
+                    vehicle_put_back(game, &rx),
+                    "the cancelled small vehicle move sent the driver a correction"
+                );
+            });
         },
     );
 }
@@ -402,19 +485,21 @@ fn a_replaced_small_vehicle_move_sends_the_driver_a_correction() {
         true,
         mods(ReplaceEach([0.1, 0.0, 0.0])),
         |game, rx, at| {
-            driver_moves_vehicle(game, 0.2);
-            assert!(
-                [
-                    game.entities.boats[0].core.position.x,
-                    game.entities.boats[0].core.position.y,
-                    game.entities.boats[0].core.position.z
-                ] == at,
-                "the replaced small vehicle move did not move the boat"
-            );
-            assert!(
-                vehicle_put_back(game, &rx),
-                "the replaced small vehicle move sent the driver a correction"
-            );
+            game.with_turn(|game, lp| {
+                driver_moves_vehicle(game, lp, 0.2);
+                assert!(
+                    [
+                        boat_position(lp).x,
+                        boat_position(lp).y,
+                        boat_position(lp).z
+                    ] == at,
+                    "the replaced small vehicle move did not move the boat"
+                );
+                assert!(
+                    vehicle_put_back(game, &rx),
+                    "the replaced small vehicle move sent the driver a correction"
+                );
+            });
         },
     );
 }
@@ -431,19 +516,21 @@ fn a_vehicle_replacement_equal_to_the_request_sends_no_correction() {
         true,
         mods(ReplaceEach([0.125, 0.0, 0.0])),
         |game, rx, at| {
-            driver_moves_vehicle(game, 0.125);
-            assert!(
-                [
-                    game.entities.boats[0].core.position.x,
-                    game.entities.boats[0].core.position.y,
-                    game.entities.boats[0].core.position.z
-                ] == [at[0] + 0.125, at[1], at[2]],
-                "the equal replacement's vehicle move went through"
-            );
-            assert!(
-                !vehicle_put_back(game, &rx),
-                "a vehicle replacement equal to the request sends no correction"
-            );
+            game.with_turn(|game, lp| {
+                driver_moves_vehicle(game, lp, 0.125);
+                assert!(
+                    [
+                        boat_position(lp).x,
+                        boat_position(lp).y,
+                        boat_position(lp).z
+                    ] == [at[0] + 0.125, at[1], at[2]],
+                    "the equal replacement's vehicle move went through"
+                );
+                assert!(
+                    !vehicle_put_back(game, &rx),
+                    "a vehicle replacement equal to the request sends no correction"
+                );
+            });
         },
     );
 }
@@ -462,16 +549,18 @@ fn a_cancelled_move_of_a_creative_guest_sends_the_correction() {
         false,
         mods(CancelAll),
         |game, _rx, at| {
-            guest_walks(game, 0.2);
-            let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(
-                g.position, at,
-                "the cancelled move of a creative guest did not move it"
-            );
-            assert!(
-                guest_corrected(game),
-                "the cancelled move of a creative guest sent the correction"
-            );
+            game.with_turn(|game, lp| {
+                guest_walks(game, lp, 0.2);
+                assert_eq!(
+                    guest_position(game),
+                    at,
+                    "the cancelled move of a creative guest did not move it"
+                );
+                assert!(
+                    guest_corrected(game),
+                    "the cancelled move of a creative guest sent the correction"
+                );
+            });
         },
     );
 }
@@ -489,16 +578,18 @@ fn a_replaced_move_of_a_creative_guest_sends_the_correction() {
         false,
         mods(ReplaceEach([0.1, 0.0, 0.0])),
         |game, _rx, at| {
-            guest_walks(game, 0.2);
-            let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(
-                g.position, at,
-                "the replaced move of a creative guest did not move it"
-            );
-            assert!(
-                guest_corrected(game),
-                "the replaced move of a creative guest sent the correction"
-            );
+            game.with_turn(|game, lp| {
+                guest_walks(game, lp, 0.2);
+                assert_eq!(
+                    guest_position(game),
+                    at,
+                    "the replaced move of a creative guest did not move it"
+                );
+                assert!(
+                    guest_corrected(game),
+                    "the replaced move of a creative guest sent the correction"
+                );
+            });
         },
     );
 }
@@ -519,16 +610,18 @@ fn a_cancelled_move_from_an_obstructed_start_sends_the_correction() {
         false,
         mods(CancelAll),
         |game, _rx, at| {
-            guest_walks(game, 0.2);
-            let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(
-                g.position, at,
-                "the cancelled move of a stuck guest did not move it"
-            );
-            assert!(
-                guest_corrected(game),
-                "the cancelled move from an obstructed start sent the correction"
-            );
+            game.with_turn(|game, lp| {
+                guest_walks(game, lp, 0.2);
+                assert_eq!(
+                    guest_position(game),
+                    at,
+                    "the cancelled move of a stuck guest did not move it"
+                );
+                assert!(
+                    guest_corrected(game),
+                    "the cancelled move from an obstructed start sent the correction"
+                );
+            });
         },
     );
 }
@@ -547,21 +640,22 @@ fn a_big_step_of_a_creative_guest_without_a_listener_sends_no_correction() {
         false,
         Vec::new().into(),
         |game, _rx, at| {
-            assert!(
-                !guest_corrected(game),
-                "nothing corrected the guest before its step"
-            );
-            guest_walks(game, 5.0);
-            let g = &game.server.lan.as_ref().unwrap().hub.guests[0];
-            assert_eq!(
-                g.position,
-                [at[0] + 5.0, at[1], at[2]],
-                "the creative guest's big step went through, as vanilla allows"
-            );
-            assert!(
-                !guest_corrected(game),
-                "a big step of a creative guest with no listener sends no correction"
-            );
+            game.with_turn(|game, lp| {
+                assert!(
+                    !guest_corrected(game),
+                    "nothing corrected the guest before its step"
+                );
+                guest_walks(game, lp, 5.0);
+                assert_eq!(
+                    guest_position(game),
+                    [at[0] + 5.0, at[1], at[2]],
+                    "the creative guest's big step went through, as vanilla allows"
+                );
+                assert!(
+                    !guest_corrected(game),
+                    "a big step of a creative guest with no listener sends no correction"
+                );
+            });
         },
     );
 }
@@ -582,19 +676,21 @@ fn a_cancelled_vehicle_move_from_an_obstructed_start_sends_the_put_back() {
         true,
         mods(CancelAll),
         |game, rx, at| {
-            driver_moves_vehicle(game, 0.2);
-            assert!(
-                [
-                    game.entities.boats[0].core.position.x,
-                    game.entities.boats[0].core.position.y,
-                    game.entities.boats[0].core.position.z
-                ] == at,
-                "the cancelled vehicle move of a stuck boat did not move it"
-            );
-            assert!(
-                vehicle_put_back(game, &rx),
-                "the cancelled vehicle move from an obstructed start sent the put-back"
-            );
+            game.with_turn(|game, lp| {
+                driver_moves_vehicle(game, lp, 0.2);
+                assert!(
+                    [
+                        boat_position(lp).x,
+                        boat_position(lp).y,
+                        boat_position(lp).z
+                    ] == at,
+                    "the cancelled vehicle move of a stuck boat did not move it"
+                );
+                assert!(
+                    vehicle_put_back(game, &rx),
+                    "the cancelled vehicle move from an obstructed start sent the put-back"
+                );
+            });
         },
     );
 }

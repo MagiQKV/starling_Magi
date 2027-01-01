@@ -12,12 +12,13 @@ impl crate::game::ServerGame<'_> {
     /// loaded. Server-side.
     pub fn native_living_destroy_block(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         entity: u32,
         kind: &str,
         pos: [i32; 3],
         state: BlockStateId,
         cancel: &mut bool,
     ) {
-        self.fire_living_destroy_block(entity, kind, pos, state, cancel);
+        self.fire_living_destroy_block(lp, entity, kind, pos, state, cancel);
     }
 }

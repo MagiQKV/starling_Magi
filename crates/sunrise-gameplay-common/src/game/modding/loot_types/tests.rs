@@ -1,10 +1,12 @@
 use super::*;
+use crate::game::global_loot_modifiers::test_kit::Rig;
 use mod_api::{Hooks, Identifier, LootTypeContext, Registrar, RegistrationContext};
 use serde_json::json;
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+use sunrise_world::loot::{bind::InlineKind, kinds::EnchantmentTarget};
 
 #[derive(Clone)]
 struct Codec {
@@ -124,8 +126,7 @@ fn file(path: &str, value: serde_json::Value) -> (String, Vec<Vec<u8>>) {
 }
 
 #[test]
-fn registered_types_bind_once_and_preserve_both_evaluators_order_short_circuit_and_selected_random()
-{
+fn registered_types_bind_once_and_preserve_order_short_circuit_and_selected_random() {
     use sunrise_core::random::{LegacyRandom, RandomSource};
     let observations = Arc::new(Mutex::new(Vec::new()));
     let codec = Codec::new(observations.clone());
@@ -137,6 +138,9 @@ fn registered_types_bind_once_and_preserve_both_evaluators_order_short_circuit_a
             mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
                 .unwrap();
             mod_api::__private::resolve_items(["minecraft:stick"]).unwrap();
+            let defaults = fixture_defaults();
+            let rig = Rig::new(&["minecraft:stick", "minecraft:diamond"], &defaults);
+            let sources = rig.sources(Some(registry()));
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path();
             let enchantment = json!({
@@ -175,23 +179,18 @@ fn registered_types_bind_once_and_preserve_both_evaluators_order_short_circuit_a
                     json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick"}]}]}),
                 ),
             ];
-            let defaults = fixture_defaults();
-            let mut data = loot::LootData::load_with_types(
+            let mut data = loot::LootData::load(
                 root,
                 &loot::PackOverlay::new(&files),
                 &defaults,
-                capture(),
+                |_| {},
+                &sources,
             )
             .unwrap();
             // 8 inline functions in root + 1 named modifier = 9 function decodes.
             assert_eq!(fn_decodes.load(Ordering::Relaxed), 9);
             // 8 inline conditions in root + 1 named predicate + 1 enchantment equipment_drops requirement = 10 condition decodes.
             assert_eq!(cond_decodes.load(Ordering::Relaxed), 10);
-            // The split at the end of a roll uses the item catalog's prototype.
-            let mut items =
-                sunrise_items::items::Items::catalog(root, &loot::PackOverlay::NONE, &defaults)
-                    .unwrap();
-            items.set_loot_data(&data);
             let mut expected_random = LegacyRandom::new(123);
             let labels = [
                 "pool",
@@ -219,63 +218,41 @@ fn registered_types_bind_once_and_preserve_both_evaluators_order_short_circuit_a
                 + expected[9].1)
                 * 2
                 + expected[10].1;
-            // Repeated rolls across both evaluators perform zero decodes.
+            // Repeated rolls perform zero decodes.
             for _ in 0..3 {
-                for item_engine in [false, true] {
-                    observations.lock().unwrap().clear();
-                    let mut random = LegacyRandom::new(123);
-                    let total = if item_engine {
-                        items
-                            .loot_table("test:root", false, None, &mut random)
-                            .iter()
-                            .map(|stack| stack.count as i32)
-                            .sum::<i32>()
-                    } else {
-                        data.roll("test:root", &mut random, 0.0, None, None)
-                            .iter()
-                            .map(|stack| stack.count)
-                            .sum::<i32>()
-                    };
-                    assert_eq!(total, count);
-                    assert_eq!(*observations.lock().unwrap(), expected);
-                    assert_eq!(
-                        RandomSource::next_long(&mut random),
-                        RandomSource::next_long(&mut expected_random.clone())
-                    );
-                }
+                observations.lock().unwrap().clear();
+                let mut random = LegacyRandom::new(123);
+                let total = rig
+                    .roll(&data, "test:root", &mut random)
+                    .iter()
+                    .map(|stack| stack.count as i32)
+                    .sum::<i32>();
+                assert_eq!(total, count);
+                assert_eq!(*observations.lock().unwrap(), expected);
+                assert_eq!(
+                    RandomSource::next_long(&mut random),
+                    RandomSource::next_long(&mut expected_random.clone())
+                );
             }
             assert_eq!(fn_decodes.load(Ordering::Relaxed), 9);
             assert_eq!(cond_decodes.load(Ordering::Relaxed), 10);
 
             // Enchantment equipment_drops requirement runs bound rule with zero decodes.
-            let mut attacker = loot::LootEntity::new("minecraft:player");
-            attacker.living = true;
-            let weapon = loot::LootStack {
-                item: "minecraft:stick".into(),
-                count: 1,
-                damage: 0,
-                enchantments: vec![("test:drop_bonus".into(), 1)],
-                potion: None,
-                map: false,
-                exploration: None,
-                ominous_amplifier: None,
-                stew_effects: Vec::new(),
-                names: Vec::new(),
-                components: Vec::new(),
-            };
-            attacker.equipment.push(("mainhand".into(), weapon));
-            let params = loot::EntityLootParams {
-                this: loot::LootEntity::new("minecraft:zombie"),
-                damage: Some(loot::LootDamage {
-                    kind: "minecraft:player_attack".into(),
-                    source: Some(attacker),
-                    direct: None,
-                    is_direct: false,
-                }),
-                ..Default::default()
-            };
+            let drop_bonus = Identifier::parse("test:drop_bonus").unwrap();
+            let equipment_drops = Identifier::parse("minecraft:equipment_drops").unwrap();
+            let component = data
+                .generation()
+                .enchantment_effects(&drop_bonus)
+                .and_then(|effects| effects.component(&equipment_drops))
+                .unwrap();
             observations.lock().unwrap().clear();
-            let chance = data.equipment_drop_chance(&params, 0.5);
+            let chance = rig.process(
+                data.generation(),
+                component,
+                EnchantmentTarget::Attacker,
+                (1, 0.5),
+                &mut LegacyRandom::new(5),
+            );
             assert_eq!(chance, 0.75);
             assert_eq!(observations.lock().unwrap().len(), 1);
             assert_eq!(observations.lock().unwrap()[0].0, "enchant drop");
@@ -289,7 +266,10 @@ fn registered_types_bind_once_and_preserve_both_evaluators_order_short_circuit_a
                     "entries": [{"type": "minecraft:item", "name": "minecraft:stick", "modifier": ["test:shared", function("inline fn", 4)]}]
                 }]
             });
-            let prepared = items.prepare_inline_loot_table(&inline).unwrap();
+            let node = data
+                .generation()
+                .bind_inline(InlineKind::Table, &inline, &sources, "inline loot_table")
+                .unwrap();
             assert_eq!(fn_decodes.load(Ordering::Relaxed), 10);
             assert_eq!(cond_decodes.load(Ordering::Relaxed), 10);
             let mut expected_inline_rng = LegacyRandom::new(7);
@@ -301,42 +281,27 @@ fn registered_types_bind_once_and_preserve_both_evaluators_order_short_circuit_a
             ];
             let inline_count = (1 + expected_draws[1].1) * 4 + expected_draws[2].1;
             for _ in 0..2 {
-                for item_engine in [false, true] {
-                    observations.lock().unwrap().clear();
-                    let mut random = LegacyRandom::new(7);
-                    let total = if item_engine {
-                        items
-                            .roll_prepared_inline_loot_table_for_command(
-                                &prepared,
-                                None,
-                                &mut random,
-                                false,
-                            )
-                            .iter()
-                            .map(|s| s.count as i32)
-                            .sum::<i32>()
-                    } else {
-                        data.roll_prepared_inline(&prepared, &mut random)
-                            .iter()
-                            .map(|s| s.count)
-                            .sum::<i32>()
-                    };
-                    assert_eq!(total, inline_count);
-                    assert_eq!(
-                        *observations.lock().unwrap(),
-                        expected_draws.map(|(label, draw)| (label.to_owned(), draw))
-                    );
-                    assert_eq!(
-                        RandomSource::next_long(&mut random),
-                        RandomSource::next_long(&mut expected_inline_rng.clone())
-                    );
-                }
+                observations.lock().unwrap().clear();
+                let mut random = LegacyRandom::new(7);
+                let total = rig
+                    .roll_inline(&data, &node, &mut random)
+                    .iter()
+                    .map(|stack| stack.count as i32)
+                    .sum::<i32>();
+                assert_eq!(total, inline_count);
+                assert_eq!(
+                    *observations.lock().unwrap(),
+                    expected_draws.map(|(label, draw)| (label.to_owned(), draw))
+                );
+                assert_eq!(
+                    RandomSource::next_long(&mut random),
+                    RandomSource::next_long(&mut expected_inline_rng.clone())
+                );
             }
             assert_eq!(fn_decodes.load(Ordering::Relaxed), 10);
             assert_eq!(cond_decodes.load(Ordering::Relaxed), 10);
 
-            // A global modifier evaluates the prepared inline predicate and its named reference
-            // on the same random stream in both engines. Neither condition is decoded by a roll.
+            // A global modifier's inline predicate and its named reference share one stream and never decode on a roll.
             use loot::global_modifiers::{
                 AddTableModifier, DecodedModifier, GlobalLootModifiers, ModifierFile,
             };
@@ -350,19 +315,26 @@ fn registered_types_bind_once_and_preserve_both_evaluators_order_short_circuit_a
                 &sunrise_world::conditions::LoadConditions::vanilla(),
                 |_, _, _| {
                     Ok(DecodedModifier {
-                    priority: 1000,
-                    condition: Some(data.bindings().prepare_condition(
-                        json!({"type":"minecraft:all_of","terms":["test:shared",gate("glm", true)]}),
-                        "loot_modifier test:bonus $.condition",
-                    ).map_err(|e| e.to_string())?),
-                    apply: Arc::new(AddTableModifier { table: "test:bonus".into() }),
-                })
+                        priority: 1000,
+                        condition: Some(
+                            data.generation()
+                                .bind_inline(
+                                    InlineKind::Condition,
+                                    &json!({"type":"minecraft:all_of","terms":["test:shared",gate("glm", true)]}),
+                                    &sources,
+                                    "loot_modifier test:bonus $.condition",
+                                )
+                                .map_err(|error| error.to_string())?,
+                        ),
+                        apply: Arc::new(AddTableModifier {
+                            table: "test:bonus".into(),
+                        }),
+                    })
                 },
                 |error| panic!("{error}"),
             );
             assert_eq!(cond_decodes.load(Ordering::Relaxed), 11);
             data.set_global_modifiers(Arc::new(modifiers));
-            items.set_loot_data(&data);
             let mut expected_global_rng = expected_random.clone();
             let expected_global = [
                 (
@@ -374,31 +346,22 @@ fn registered_types_bind_once_and_preserve_both_evaluators_order_short_circuit_a
                     RandomSource::next_int_bound(&mut expected_global_rng, 5).unwrap(),
                 ),
             ];
-            for item_engine in [false, true] {
-                observations.lock().unwrap().clear();
-                let mut random = LegacyRandom::new(123);
-                let total = if item_engine {
-                    items
-                        .loot_table("test:root", false, None, &mut random)
-                        .iter()
-                        .map(|s| s.count as i32)
-                        .sum::<i32>()
-                } else {
-                    data.roll("test:root", &mut random, 0.0, None, None)
-                        .iter()
-                        .map(|s| s.count)
-                        .sum::<i32>()
-                };
-                assert_eq!(total, count + 1);
-                assert_eq!(
-                    &observations.lock().unwrap()[expected.len()..],
-                    &expected_global
-                );
-                assert_eq!(
-                    RandomSource::next_long(&mut random),
-                    RandomSource::next_long(&mut expected_global_rng.clone())
-                );
-            }
+            observations.lock().unwrap().clear();
+            let mut random = LegacyRandom::new(123);
+            let total = rig
+                .roll(&data, "test:root", &mut random)
+                .iter()
+                .map(|stack| stack.count as i32)
+                .sum::<i32>();
+            assert_eq!(total, count + 1);
+            assert_eq!(
+                &observations.lock().unwrap()[expected.len()..],
+                &expected_global
+            );
+            assert_eq!(
+                RandomSource::next_long(&mut random),
+                RandomSource::next_long(&mut expected_global_rng.clone())
+            );
             assert_eq!(fn_decodes.load(Ordering::Relaxed), 10);
             assert_eq!(cond_decodes.load(Ordering::Relaxed), 11);
             data.set_global_modifiers(Arc::default());
@@ -406,45 +369,41 @@ fn registered_types_bind_once_and_preserve_both_evaluators_order_short_circuit_a
             // Reloading a modified table decodes into a fresh bound rule for the new generation.
             let reloaded_table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick","modifier":function("reloaded", 5)}]}]});
             files[0] = file("loot_table/test:root", reloaded_table);
-            let reloaded = loot::LootData::load_with_types(
+            let reloaded = loot::LootData::load(
                 root,
                 &loot::PackOverlay::new(&files),
                 &defaults,
-                capture(),
+                |_| {},
+                &sources,
             )
             .unwrap();
             assert_eq!(fn_decodes.load(Ordering::Relaxed), 12);
             assert_eq!(cond_decodes.load(Ordering::Relaxed), 13);
-            items.set_loot_data(&reloaded);
             let expected_draw = RandomSource::next_int_bound(&mut LegacyRandom::new(9), 5).unwrap();
-            for item_engine in [false, true] {
-                observations.lock().unwrap().clear();
-                let mut random = LegacyRandom::new(9);
-                let (item, count) = if item_engine {
-                    let dropped = items.loot_table("test:root", false, None, &mut random);
-                    assert_eq!(dropped.len(), 1);
-                    (dropped[0].item.to_string(), dropped[0].count as i32)
-                } else {
-                    let dropped = reloaded.roll("test:root", &mut random, 0.0, None, None);
-                    assert_eq!(dropped.len(), 1);
-                    (dropped[0].item.clone(), dropped[0].count)
-                };
-                assert_eq!(
-                    (item.as_str(), count),
-                    ("minecraft:stick", 5 + expected_draw)
-                );
-                assert_eq!(
-                    *observations.lock().unwrap(),
-                    [("reloaded".to_owned(), expected_draw)]
-                );
-            }
+            observations.lock().unwrap().clear();
+            let dropped = rig.roll(&reloaded, "test:root", &mut LegacyRandom::new(9));
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(
+                (&*dropped[0].item, dropped[0].count as i32),
+                ("minecraft:stick", 5 + expected_draw)
+            );
+            assert_eq!(
+                *observations.lock().unwrap(),
+                [("reloaded".to_owned(), expected_draw)]
+            );
             assert_eq!(fn_decodes.load(Ordering::Relaxed), 12);
             assert_eq!(cond_decodes.load(Ordering::Relaxed), 13);
 
             let mut bad_inline = inline.clone();
             bad_inline["pools"][0]["entries"][0]["modifier"][1]["factor"] = json!(false);
-            let error = items
-                .prepare_inline_loot_table(&bad_inline)
+            let error = data
+                .generation()
+                .bind_inline(
+                    InlineKind::Table,
+                    &bad_inline,
+                    &sources,
+                    "inline loot_table",
+                )
                 .err()
                 .expect("invalid custom rule accepted as a command argument")
                 .to_string();
@@ -452,42 +411,33 @@ fn registered_types_bind_once_and_preserve_both_evaluators_order_short_circuit_a
                 error.contains("inline loot_table") && error.contains("factor"),
                 "{error}"
             );
-            let mut random = LegacyRandom::new(7);
-            assert!(data.roll_inline(&bad_inline, &mut random).is_empty());
-            assert_eq!(
-                RandomSource::next_long(&mut random),
-                RandomSource::next_long(&mut LegacyRandom::new(7)),
-            );
 
             // Refusing a bad reload never mutates the already published generation.
             for (entry, expected) in [
-                (json!({"type":"test:absent"}), "unknown loot type"),
+                (json!({"type":"test:absent"}), "test:absent"),
                 (json!({"type":"test:scale","factor":false}), "factor"),
-                (json!({"type":"minecraft:absent"}), "unknown loot type"),
+                (json!({"type":"minecraft:absent"}), "minecraft:absent"),
             ] {
                 let mut bad = table.clone();
                 bad["modifier"] = entry;
                 files[0] = file("loot_table/test:root", bad);
-                let error = loot::LootData::load_with_types(
+                let error = loot::LootData::load(
                     root,
                     &loot::PackOverlay::new(&files),
                     &defaults,
-                    capture(),
+                    |_| {},
+                    &sources,
                 )
                 .err()
                 .unwrap()
                 .to_string();
                 assert!(
-                    error.contains("loot_table test:root")
-                        && error.contains("[data/test/loot_table/root.json]")
-                        && error.contains("$.modifier")
-                        && error.contains(expected),
+                    error.contains("test:root") && error.contains(expected),
                     "{error}"
                 );
                 observations.lock().unwrap().clear();
                 assert!(
-                    !data
-                        .roll("test:root", &mut LegacyRandom::new(123), 0.0, None, None)
+                    !rig.roll(&data, "test:root", &mut LegacyRandom::new(123))
                         .is_empty()
                 );
             }
@@ -580,52 +530,65 @@ fn panicking_rule_stays_poisoned_across_reloads_while_other_registrations_keep_r
             mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
                 .unwrap();
             mod_api::__private::resolve_items(["minecraft:stick"]).unwrap();
-            let root = std::path::Path::new("scoped-loot-panic-overlay");
-            let table = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
-                "modifier":[{"type":"panicmod:boom"},{"type":"goodmod:add"}]}]}]});
-            let mut files = [file("loot_table/test:root", table)];
             let defaults = fixture_defaults();
-            let data = loot::LootData::load_with_types(
+            let rig = Rig::new(&["minecraft:stick"], &defaults);
+            let root = std::path::Path::new("scoped-loot-panic-overlay");
+            let boom = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
+                "modifier":[{"type":"panicmod:boom"}]}]}]});
+            let add = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
+                "modifier":[{"type":"goodmod:add"}]}]}]});
+            let mut files = [
+                file("loot_table/test:boom", boom),
+                file("loot_table/test:add", add),
+            ];
+            let data = loot::LootData::load(
                 root,
                 &loot::PackOverlay::new(&files),
                 &defaults,
-                capture(),
+                |_| {},
+                &rig.sources(Some(registry())),
             )
             .unwrap();
             assert_eq!(panic_decodes.load(Ordering::Relaxed), 1);
-            // First roll panics inside panicmod:boom, poisons its shared CallbackOwner,
-            // and still runs goodmod:add.
-            let first = data.roll("test:root", &mut LegacyRandom::new(1), 0.0, None, None);
-            assert_eq!(first[0].count, 11);
+            // First roll panics inside panicmod:boom, poisons its shared CallbackOwner and refuses that roll.
+            let first = rig.try_roll(&data, "test:boom", &mut LegacyRandom::new(1));
+            assert!(matches!(first, Err(LootError::Registered(_))));
             assert_eq!(panic_applies.load(Ordering::Relaxed), 1);
+            // The other registration's table still rolls.
+            let added = rig.roll(&data, "test:add", &mut LegacyRandom::new(1));
+            assert_eq!(added[0].count, 11);
             assert_eq!(healthy_applies.load(Ordering::Relaxed), 1);
             // Second roll never invokes panicmod:boom again, while goodmod:add runs.
-            let second = data.roll("test:root", &mut LegacyRandom::new(1), 0.0, None, None);
-            assert_eq!(second[0].count, 11);
+            let second = rig.try_roll(&data, "test:boom", &mut LegacyRandom::new(1));
+            assert!(matches!(second, Err(LootError::Registered(_))));
             assert_eq!(panic_applies.load(Ordering::Relaxed), 1);
+            let added = rig.roll(&data, "test:add", &mut LegacyRandom::new(1));
+            assert_eq!(added[0].count, 11);
             assert_eq!(healthy_applies.load(Ordering::Relaxed), 2);
-            // A fresh capture/reload still shares the poisoned CallbackOwner:
-            // panicmod:boom's decode is refused without invoking user code again.
-            let reload = loot::LootData::load_with_types(
+            // A reload still shares the poisoned CallbackOwner, so panicmod:boom's decode is refused.
+            let reload = loot::LootData::load(
                 root,
                 &loot::PackOverlay::new(&files),
                 &defaults,
-                capture(),
+                |_| {},
+                &rig.sources(Some(registry())),
             );
             assert!(reload.is_err());
             assert_eq!(panic_decodes.load(Ordering::Relaxed), 1);
             // A reload that drops panicmod:boom still succeeds and runs goodmod:add.
-            let good_only = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
-                "modifier":[{"type":"goodmod:add"}]}]}]});
-            files[0] = file("loot_table/test:root", good_only);
-            let reloaded = loot::LootData::load_with_types(
+            files[0] = file(
+                "loot_table/test:boom",
+                json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick"}]}]}),
+            );
+            let reloaded = loot::LootData::load(
                 root,
                 &loot::PackOverlay::new(&files),
                 &defaults,
-                capture(),
+                |_| {},
+                &rig.sources(Some(registry())),
             )
             .unwrap();
-            let third = reloaded.roll("test:root", &mut LegacyRandom::new(1), 0.0, None, None);
+            let third = rig.roll(&reloaded, "test:add", &mut LegacyRandom::new(1));
             assert_eq!(third[0].count, 11);
             assert_eq!(healthy_applies.load(Ordering::Relaxed), 3);
         },

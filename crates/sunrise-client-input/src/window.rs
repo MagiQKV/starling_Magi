@@ -60,6 +60,7 @@ pub struct PointerSpace {
     screen: [i32; 2],
     backing_scale: f64,
     wayland: bool,
+    gui_target: Option<([u32; 2], [u32; 2])>,
 }
 
 impl PointerSpace {
@@ -69,6 +70,7 @@ impl PointerSpace {
                 .map(|extent| ((f64::from(extent) / backing_scale).round() as i32).max(1)),
             backing_scale,
             wayland: false,
+            gui_target: None,
         }
     }
 
@@ -179,6 +181,138 @@ impl Default for PointerSample {
     }
 }
 
+pub fn centered_gui_origin((w, h): (f32, f32), width: f32, height: f32) -> (f32, f32) {
+    (((w - width) / 2.0).trunc(), ((h - height) / 2.0).trunc())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuiGeometry {
+    pub target: [u32; 2],
+    pub gui: GuiSize,
+    pub origin: [u32; 2],
+    pub clip: [u32; 4],
+}
+
+/// The geometry of one GUI target, with its OS pointer space when needed.
+#[derive(Clone, Copy, Debug)]
+pub struct GuiFrame {
+    pub target: [u32; 2],
+    pub gui: GuiSize,
+    origin: [u32; 2],
+    clip: Option<[u32; 4]>,
+    window: Option<PointerSpace>,
+}
+
+impl GuiFrame {
+    pub fn new(target: [u32; 2], max_scale: u32, enforce_unicode: bool) -> Self {
+        Self::from_insets(target, max_scale, enforce_unicode, None)
+    }
+
+    pub fn from_insets(
+        target: [u32; 2],
+        max_scale: u32,
+        enforce_unicode: bool,
+        insets: Option<[u32; 4]>,
+    ) -> Self {
+        let mut frame = Self {
+            target,
+            gui: GuiSize::new(target, max_scale, enforce_unicode),
+            origin: [0; 2],
+            clip: None,
+            window: None,
+        };
+        let Some([left, top, right, bottom]) = insets.filter(|edges| *edges != [0; 4]) else {
+            return frame;
+        };
+
+        let clamp = |extent: u32, near: u32, far: u32| {
+            let budget = extent.saturating_sub(1);
+            let near = near.min(budget);
+            (near, far.min(budget - near))
+        };
+        let (left, right) = clamp(target[0], left, right);
+        let (top, bottom) = clamp(target[1], top, bottom);
+        let inner = [target[0] - left - right, target[1] - top - bottom];
+        let scale = GuiSize::new(inner, max_scale, enforce_unicode).scale;
+        let round = |extent: u32, near: u32, far: u32| {
+            let origin = near.div_ceil(scale).min(extent.saturating_sub(1) / scale);
+            let start = origin * scale;
+            let trim = far.div_ceil(scale).saturating_mul(scale);
+            let end = extent.saturating_sub(trim).max((start + 1).min(extent));
+            (origin, start, end)
+        };
+        let (x, l, r) = round(target[0], left, right);
+        let (y, t, b) = round(target[1], top, bottom);
+        frame.gui = GuiSize {
+            scale,
+            size: [(r - l).div_ceil(scale), (b - t).div_ceil(scale)],
+        };
+        frame.origin = [x, y];
+        frame.clip = Some([l, t, r, b]);
+        frame
+    }
+
+    pub fn clip(self) -> Option<[u32; 4]> {
+        self.clip
+    }
+
+    pub fn geometry(self) -> Option<GuiGeometry> {
+        self.clip.map(|clip| GuiGeometry {
+            target: self.target,
+            gui: self.gui,
+            origin: self.origin,
+            clip,
+        })
+    }
+
+    pub fn contains(self, point: (f32, f32)) -> bool {
+        self.clip.is_none_or(|[l, t, r, b]| {
+            let w = f64::from(r - l) / f64::from(self.gui.scale);
+            let h = f64::from(b - t) / f64::from(self.gui.scale);
+            point.0 >= 0.0 && f64::from(point.0) < w && point.1 >= 0.0 && f64::from(point.1) < h
+        })
+    }
+
+    pub fn hover(self, pointer: GuiPointer) -> (f32, f32) {
+        if self.contains(pointer.subpixel()) {
+            pointer.pixel()
+        } else {
+            (-1.0e6, -1.0e6)
+        }
+    }
+
+    pub fn with_pointer_space(self, window: PointerSpace) -> Self {
+        Self {
+            window: Some(window),
+            ..self
+        }
+    }
+
+    pub fn origin(self) -> [u32; 2] {
+        self.origin
+    }
+
+    pub fn size(self) -> (f32, f32) {
+        (self.gui.size[0] as f32, self.gui.size[1] as f32)
+    }
+
+    pub fn scale(self) -> f32 {
+        self.gui.scale as f32
+    }
+
+    /// Rasterization uses integer scale even when the rounded GUI extent overhangs the target.
+    pub fn gui_to_target(self, position: [f32; 2]) -> [f32; 2] {
+        if self.origin == [0; 2] {
+            return position.map(|axis| axis * self.scale());
+        }
+        std::array::from_fn(|axis| (position[axis] + self.origin[axis] as f32) * self.scale())
+    }
+
+    pub fn pointer_to_gui(self, sample: PointerSample) -> GuiPointer {
+        PointerProjection::new(self).project_pointer(sample)
+    }
+}
+
 /// The GUI uses framebuffer-derived dimensions, but the pointer denominator
 /// is the window's screen-coordinate extent, not the rounded drawable size.
 #[derive(Clone, Copy, Debug)]
@@ -188,17 +322,42 @@ pub struct PointerProjection {
 }
 
 impl PointerProjection {
+    pub fn new(frame: GuiFrame) -> Self {
+        Self {
+            gui: frame.gui,
+            window: PointerSpace {
+                gui_target: frame.clip.map(|_| (frame.target, frame.origin)),
+                ..frame
+                    .window
+                    .unwrap_or_else(|| PointerSpace::new(frame.target, 1.0))
+            },
+        }
+    }
+
     fn project_axis(self, screen: f64, axis: usize) -> f64 {
-        scaled_pos(screen, self.gui.size[axis] as i32, self.window.screen[axis])
+        if let Some((target, _)) = self.window.gui_target {
+            screen * f64::from(target[axis])
+                / f64::from(self.window.screen[axis])
+                / f64::from(self.gui.scale)
+        } else {
+            scaled_pos(screen, self.gui.size[axis] as i32, self.window.screen[axis])
+        }
     }
 
     /// `MouseHandler` projects window coordinates before dispatching mouse input.
     pub fn project_pointer(self, sample: PointerSample) -> GuiPointer {
         let position = sample.screen_position();
         GuiPointer(
-            self.project_axis(position.x, 0),
-            self.project_axis(position.y, 1),
+            self.project_point(position.x, 0),
+            self.project_point(position.y, 1),
         )
+    }
+
+    fn project_point(self, screen: f64, axis: usize) -> f64 {
+        let value = self.project_axis(screen, axis);
+        self.window
+            .gui_target
+            .map_or(value, |(_, origin)| value - f64::from(origin[axis]))
     }
 
     /// Measure motion in the current GUI units, even if the scale changed
@@ -219,13 +378,21 @@ impl PointerProjection {
             if gui == 0 {
                 return 0.0;
             }
-            let mut raw = scaled_pos(f64::from(pos), self.window.screen[axis], gui)
-                * self.window.backing_scale;
+            let mut raw = if let Some((target, origin)) = self.window.gui_target {
+                (f64::from(pos) + f64::from(origin[axis]))
+                    * f64::from(self.gui.scale)
+                    * f64::from(self.window.screen[axis])
+                    / f64::from(target[axis])
+                    * self.window.backing_scale
+            } else {
+                scaled_pos(f64::from(pos), self.window.screen[axis], gui)
+                    * self.window.backing_scale
+            };
             // Keep the round trip on the intended side of a hit-test edge.
             // A negative integer instead keeps the render pixel (truncation
             // is toward zero), even when it lies outside the window.
             let target = f64::from(pos);
-            let project = |raw| self.project_axis(raw / self.window.backing_scale, axis);
+            let project = |raw| self.project_point(raw / self.window.backing_scale, axis);
             if pos < 0.0 && pos.fract() == 0.0 {
                 while project(raw) > target {
                     raw = raw.next_down();
@@ -1029,6 +1196,96 @@ mod tests {
             scaled.window.center(),
             PhysicalPosition::new(320.625, 240.625)
         );
+    }
+
+    #[test]
+    fn frame_preserves_projection_at_odd_sizes_and_fractional_dpi() {
+        for (target, live_size, requested, unicode) in [
+            ([641, 481], [641, 481], 2, false),
+            ([853, 479], [857, 483], 1, true),
+            ([1921, 1081], [1927, 1083], 0, false),
+            ([1921, 1081], [1921, 1081], 3, false),
+        ] {
+            for backing_scale in [1.0, 1.25, 1.5] {
+                let window = PointerSpace::new(live_size, backing_scale);
+                let gui = GuiSize::new(target, requested, unicode);
+                let legacy = PointerProjection { gui, window };
+                let frame = GuiFrame::new(target, requested, unicode).with_pointer_space(window);
+                let projection = PointerProjection::new(frame);
+                assert_eq!(frame.target, target);
+                assert_eq!(frame.gui, gui);
+                assert_eq!(frame.origin(), [0, 0]);
+
+                for point in [(67.0, 17.0), (-35.0, 37.125), (161.0f32.next_down(), 7.0)] {
+                    let position = [point.0, point.1];
+                    assert_eq!(
+                        frame.gui_to_target(position).map(f32::to_bits),
+                        position.map(|axis| (axis * gui.scale as f32).to_bits())
+                    );
+
+                    let physical = projection.window_pointer(point);
+                    assert_eq!(physical, legacy.window_pointer(point));
+                    let sample = window.physical_sample(physical);
+                    let projected = frame.pointer_to_gui(sample);
+                    let expected = legacy.project_pointer(sample);
+                    assert_eq!(projected.subpixel(), expected.subpixel());
+                    assert_eq!(projected.pixel(), expected.pixel());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn safe_area_preserves_none_and_projects_uneven_edges() {
+        let target = [853, 481];
+        let plain = GuiFrame::new(target, 2, false);
+        let none = GuiFrame::from_insets(target, 2, false, None);
+        assert_eq!(plain.gui, none.gui);
+        assert_eq!(plain.clip(), none.clip());
+        assert_eq!(
+            plain.gui_to_target([17.25, -0.0]),
+            none.gui_to_target([17.25, -0.0])
+        );
+
+        let space = PointerSpace::new([857, 483], 1.25);
+        let os_extent = [686, 386];
+        assert_eq!(space.screen, os_extent);
+        let frame =
+            GuiFrame::from_insets(target, 2, true, Some([15, 9, 7, 3])).with_pointer_space(space);
+        assert_eq!(frame.origin(), [8, 5]);
+        assert_eq!(frame.clip(), Some([16, 10, 845, 477]));
+        let projection = PointerProjection::new(frame);
+        let at = (17.25, 22.5);
+        assert_eq!(frame.gui_to_target([at.0, at.1]), [50.5, 55.0]);
+        let physical = |x: f64, y: f64| {
+            PhysicalPosition::new(
+                x * f64::from(os_extent[0]) / 853.0 * 1.25,
+                y * f64::from(os_extent[1]) / 481.0 * 1.25,
+            )
+        };
+        let expected = physical(50.5, 55.0);
+        let warped = projection.window_pointer(at);
+        assert!((warped.x - expected.x).abs() < 1.0e-10);
+        assert!((warped.y - expected.y).abs() < 1.0e-10);
+        let sample = space.physical_sample(expected);
+        assert_eq!(projection.project_pointer(sample).subpixel(), at);
+        let moved = space.physical_sample(physical(56.5, 51.0));
+        assert_eq!(projection.drag_delta(sample, moved), [3.0, -2.0]);
+        assert!(frame.contains(at));
+        assert!(!frame.contains((-0.25, 2.0)));
+
+        let overflow = GuiFrame::from_insets([100, 100], 0, false, Some([70, 60, 50, 50]));
+        assert_eq!(overflow.origin(), [70, 60]);
+        assert_eq!(overflow.clip(), Some([70, 60, 71, 61]));
+        assert_eq!(overflow.size(), (1.0, 1.0));
+
+        for target in [[1, 1], [3, 2], [0, 1]] {
+            let tiny = GuiFrame::from_insets(target, 0, true, Some([u32::MAX; 4]));
+            let [l, t, r, b] = tiny.clip().unwrap();
+            for (usable, target) in [r - l, b - t].into_iter().zip(target) {
+                assert!((target.min(1)..=target).contains(&usable));
+            }
+        }
     }
 
     #[test]

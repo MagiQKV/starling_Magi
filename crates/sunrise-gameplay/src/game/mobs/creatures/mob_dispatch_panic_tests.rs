@@ -3,13 +3,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use sunrise_mod_runtime::attachments::AttachmentType;
-use sunrise_sim::{
-    join_seq::JoinSeq,
-    join_seq::residency::{
-        Owner,
-        table::{EntityLookup, EntityTable, SourceEntity},
-    },
-};
 
 pub const LEVEL_VALUE: AttachmentType<i32> = AttachmentType {
     namespace: "mob-panic-test",
@@ -53,28 +46,19 @@ impl mod_api::Hooks for PanicOnDespawn {
     }
 }
 
-/// Resolve the real carrier through the journal consumer, not a parallel test index.
-pub fn assert_resident_mobs(
-    game: &crate::game::ServerGame<'_>,
-    table: &mut EntityTable,
-    owner: &Owner,
-    expected: &[(u32, JoinSeq)],
-) {
-    for &identity in expected {
-        let found = table.entity_lookup(&owner.dimension, identity.0, |at| {
-            let mob = &game.common.entities.mobs[game.common.entities.mobs.locate(at.join)?];
-            Some(SourceEntity {
-                id: mob.core.id,
-                value: (mob.core.id, mob.core.join),
-            })
-        });
-        let EntityLookup::Found { location, value } = found else {
-            panic!("restored mob did not resolve: {identity:?}");
-        };
-        assert_eq!(location.owner, *owner);
-        assert_eq!(value, identity);
+/// Resolve each expected mob through the level's store to its resident body.
+pub fn assert_resident_mobs(lp: &crate::game::server_side::ServerTurn, expected: &[u32]) {
+    let lv = &lp.common.lv;
+    for &id in expected {
+        let key = lv
+            .store
+            .by_id(mod_api::EntityId::new(id).unwrap())
+            .and_then(|occupant| occupant.entity_key())
+            .unwrap_or_else(|| panic!("restored mob did not resolve: {id}"));
+        assert!(
+            lv.bodies.mobs.contains(key),
+            "restored mob has no resident body: {id}"
+        );
+        assert_eq!(lv.store.base(key).map(|base| base.id.get()), Some(id));
     }
-    table
-        .end_tick()
-        .expect("mob pass left an abandoned operation");
 }

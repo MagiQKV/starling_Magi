@@ -12,7 +12,10 @@ use sunrise_gameplay_common::game::{
     server_side::native_sound_refs::tests::{guest, packets},
 };
 #[cfg(feature = "client")]
-use sunrise_protocol::packets::play::{self, Clientbound as C};
+use sunrise_protocol::{
+    entity_data::{Value, serializer},
+    packets::play::{self, Clientbound as C},
+};
 use sunrise_sim::entities::Experience;
 #[cfg(feature = "client")]
 use sunrise_sim::motion::PlayerMotion;
@@ -24,33 +27,46 @@ use sunrise_sim::motion::PlayerMotion;
 fn the_death_screen_receives_the_signed_player_score() {
     let mut resources = None;
     let mut game = client(&mut resources);
-    game.common.player = Some(PlayerMotion::new(game.common.motion, Vec3::ZERO));
-    let (mut guest, received) = guest(7, 42, [0.0; 3]);
-    guest.score = -1;
-    guest.sync_score();
-    let mut sent = packets(&received);
-    assert_eq!(sent.len(), 1);
-    game.handle_packet(sent.pop().unwrap()).unwrap();
-    game.handle_packet(C::SetExperience(play::SetExperience {
-        level: 0,
-        progress: 0.0,
-        total: 100,
-    }))
-    .unwrap();
-    game.handle_packet(C::SetHealth(play::SetHealth {
-        health: 0.0,
-        food: 20,
-        saturation: 5.0,
-    }))
-    .unwrap();
-    assert_eq!(
-        (
-            game.client.screen,
-            game.common.player_score,
-            game.common.experience.total
-        ),
-        (Screen::Dead, -1, 100)
-    );
+    game.with_here(|game, lp| {
+        lp.common
+            .pl
+            .player
+            .set_live(PlayerMotion::new(game.common.motion, Vec3::ZERO));
+        let (guest, received) = guest(7, 42, [0.0; 3]);
+        guest.send(&C::SetEntityData(play::SetEntityData {
+            id: guest.entity_id,
+            values: vec![(18, serializer::INT, Value::Int(-1))],
+        }));
+        let mut sent = packets(&received);
+        assert_eq!(sent.len(), 1);
+        game.handle_packet(lp, sent.pop().unwrap()).unwrap();
+        game.handle_packet(
+            lp,
+            C::SetExperience(play::SetExperience {
+                level: 0,
+                progress: 0.0,
+                total: 100,
+            }),
+        )
+        .unwrap();
+        game.handle_packet(
+            lp,
+            C::SetHealth(play::SetHealth {
+                health: 0.0,
+                food: 20,
+                saturation: 5.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                game.client.screen,
+                lp.common.pl.player_score,
+                lp.common.pl.experience.total
+            ),
+            (Screen::Dead, -1, 100)
+        );
+    });
 }
 
 /// A point lost at level 0 leaves nothing of the 100: `giveExperienceLevels(-1)` zeroes the
@@ -61,14 +77,16 @@ fn a_point_lost_at_level_zero_zeroes_the_total() {
     let mut resources = None;
     let mut fixture = server_game(&mut resources);
     let game = fixture.game_mut();
-    game.experience = Experience {
-        level: 0,
-        progress: 0.0,
-        total: 100,
-    };
-    game.give_experience_points(-1);
-    let xp = &game.experience;
-    assert_eq!((xp.level, xp.progress, xp.total), (0, 0.0, 0));
+    game.with_turn(|game, lp| {
+        lp.common.pl.experience = Experience {
+            level: 0,
+            progress: 0.0,
+            total: 100,
+        };
+        game.give_experience_points(lp, -1);
+        let xp = &lp.common.pl.experience;
+        assert_eq!((xp.level, xp.progress, xp.total), (0, 0.0, 0));
+    });
 }
 
 /// The mirror: above level 0 the same loss only takes the point given and walks the progress
@@ -79,18 +97,20 @@ fn a_point_lost_above_level_zero_only_takes_that_point() {
     let mut resources = None;
     let mut fixture = server_game(&mut resources);
     let game = fixture.game_mut();
-    game.experience = Experience {
-        level: 5,
-        progress: 0.0,
-        total: 100,
-    };
-    game.give_experience_points(-1);
-    let xp = &game.experience;
-    assert_eq!(xp.total, 99);
-    assert_eq!(xp.level, 4);
-    assert!(
-        (xp.progress - (1.0 - 1.0 / 15.0)).abs() < 1e-6,
-        "{}",
-        xp.progress
-    );
+    game.with_turn(|game, lp| {
+        lp.common.pl.experience = Experience {
+            level: 5,
+            progress: 0.0,
+            total: 100,
+        };
+        game.give_experience_points(lp, -1);
+        let xp = &lp.common.pl.experience;
+        assert_eq!(xp.total, 99);
+        assert_eq!(xp.level, 4);
+        assert!(
+            (xp.progress - (1.0 - 1.0 / 15.0)).abs() < 1e-6,
+            "{}",
+            xp.progress
+        );
+    });
 }

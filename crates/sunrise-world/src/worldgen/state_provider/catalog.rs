@@ -4,7 +4,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 pub struct StateProviderCatalog {
-    resources: BTreeMap<String, Box<RawValue>>,
+    resources: BTreeMap<String, Box<RawValue>>, // LOOKUP
 }
 impl StateProviderCatalog {
     /// Store resources without evaluating unused definitions. Resolving a root
@@ -14,7 +14,8 @@ impl StateProviderCatalog {
         if resources.len() > 8192 {
             return Err(DecodeError::Field("state provider resource count"));
         }
-        let mut result = BTreeMap::new();
+        let mut result = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: sorted keys
         for (name, json) in resources {
             if result
                 .insert(identifier(name)?, serde_json::from_str(json)?)
@@ -26,7 +27,7 @@ impl StateProviderCatalog {
         Ok(Self { resources: result })
     }
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
-        self.resources.keys().map(String::as_str)
+        self.resources.keys().map(String::as_str) // ORDER-FREE: sorted keys
     }
     pub(super) fn lookup(&self, name: &str) -> Option<&str> {
         self.resources.get(name).map(|v| v.get())

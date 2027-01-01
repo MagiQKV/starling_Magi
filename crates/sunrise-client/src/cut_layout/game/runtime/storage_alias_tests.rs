@@ -71,39 +71,46 @@ fn writes(game: &mut sunrise_gameplay::game::ServerGame<'_>, name: &str) -> bool
 fn a_rejected_wildcard_set_keeps_the_storage_s_cleared_array() {
     let mut game_resources = None;
     let mut game = game(&mut game_resources);
-    assert!(game.run_command("data merge storage h246:witness {v:123}"));
-    for (kind, initial, cleared) in [
-        ("byte", "[B;1b,2b]", "[B;]"),
-        ("int", "[I;1,2]", "[I;]"),
-        ("long", "[L;1L,2L]", "[L;]"),
-    ] {
-        let id = format!("h246:{kind}");
-        assert!(game.run_command(&format!("data merge storage {id} {{value:{initial}}}")));
-        assert!(writes(&mut game, kind), "{kind}: the merge is saved");
-        assert!(
-            !game.run_command(&format!(
-                "data modify storage {id} value[] set value \"bad\""
-            )),
-            "{kind}: the command fails"
-        );
-        assert_eq!(
-            stored(&game, &id),
-            snbt(&format!("{{value:{cleared}}}")),
-            "{kind}: the array was cleared in place"
-        );
-        assert!(!writes(&mut game, kind), "{kind}: no save of its own");
-        assert_eq!(stored(&game, "h246:witness"), snbt("{v:123}"));
-    }
-    // Nothing to change: nothing cleared.
-    assert!(game.run_command("data merge storage h246:same {value:[I;7,7]}"));
-    assert!(!game.run_command("data modify storage h246:same value[] set value 7"));
-    assert_eq!(stored(&game, "h246:same"), snbt("{value:[I;7,7]}"));
+    game.with_turn(|game, lp| {
+        assert!(game.run_command(lp, "data merge storage h246:witness {v:123}"));
+        for (kind, initial, cleared) in [
+            ("byte", "[B;1b,2b]", "[B;]"),
+            ("int", "[I;1,2]", "[I;]"),
+            ("long", "[L;1L,2L]", "[L;]"),
+        ] {
+            let id = format!("h246:{kind}");
+            assert!(game.run_command(lp, &format!("data merge storage {id} {{value:{initial}}}")));
+            assert!(writes(game, kind), "{kind}: the merge is saved");
+            assert!(
+                !game.run_command(
+                    lp,
+                    &format!("data modify storage {id} value[] set value \"bad\"")
+                ),
+                "{kind}: the command fails"
+            );
+            assert_eq!(
+                stored(game, &id),
+                snbt(&format!("{{value:{cleared}}}")),
+                "{kind}: the array was cleared in place"
+            );
+            assert!(!writes(game, kind), "{kind}: no save of its own");
+            assert_eq!(stored(game, "h246:witness"), snbt("{v:123}"));
+        }
+        // Nothing to change: nothing cleared.
+        assert!(game.run_command(lp, "data merge storage h246:same {value:[I;7,7]}"));
+        assert!(!game.run_command(lp, "data modify storage h246:same value[] set value 7"));
+        assert_eq!(stored(game, "h246:same"), snbt("{value:[I;7,7]}"));
+    });
 }
 
 /// Runs `command`, which must fail because nothing changed.
-fn fails_unchanged(game: &mut sunrise_gameplay::game::ServerGame<'_>, command: &str) {
+fn fails_unchanged(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    command: &str,
+) {
     game.server.chat_capture = Some(Vec::new());
-    assert!(!game.run_command(command), "{command}");
+    assert!(!game.run_command(lp, command), "{command}");
     let said = game.server.chat_capture.take().unwrap_or_default();
     assert_eq!(
         said.first()
@@ -141,58 +148,73 @@ fn the_failure_keeps_the_save_state_and_stores_nothing_new() {
     let mut game = game(&mut game_resources);
     // Already marked for saving: the failure leaves it so, and the save
     // writes the cleared array.
-    assert!(game.run_command("data merge storage h246:dirty {value:[I;1,2]}"));
-    assert!(!game.run_command("data modify storage h246:dirty value[] set value \"bad\""));
-    let back = saved(&mut game, "dirty").expect("still marked for saving");
-    assert_eq!(back.get("h246:dirty"), snbt("{value:[I;]}"));
-    // Saved, then failed: nothing to write, until a later set saves both.
-    assert!(game.run_command("data merge storage h246:clean {value:[I;1,2]}"));
-    assert!(saved(&mut game, "clean-before").is_some());
-    assert!(!game.run_command("data modify storage h246:clean value[] set value \"bad\""));
-    assert!(
-        saved(&mut game, "clean-after").is_none(),
-        "the failure saves nothing"
-    );
-    assert!(game.run_command("data merge storage h246:later {v:1}"));
-    let back = saved(&mut game, "later").expect("the set marks it");
-    assert_eq!(back.get("h246:clean"), snbt("{value:[I;]}"));
-    assert_eq!(back.get("h246:later"), snbt("{v:1}"));
-    // A failure on an id that is not stored stores nothing.
-    let keys = game.score.storage.keys();
-    fails_unchanged(
-        &mut game,
-        "data modify storage h246ghost:none {} merge value {}",
-    );
-    assert_eq!(game.score.storage.keys(), keys, "no new id");
-    assert!(game.run_command("data merge storage h246:mark {v:2}"));
-    let back = saved(&mut game, "ghost").unwrap();
-    assert!(
-        !back.keys().iter().any(|k| k.starts_with("h246ghost:")),
-        "no new namespace"
-    );
-    // A failure that changed nothing keeps every id and its contents.
-    assert!(game.run_command("data merge storage h246:same {value:[I;7,7]}"));
-    let keys = game.score.storage.keys();
-    fails_unchanged(
-        &mut game,
-        "data modify storage h246:same value[] set value 7",
-    );
-    assert_eq!(game.score.storage.keys(), keys);
-    assert_eq!(stored(&game, "h246:same"), snbt("{value:[I;7,7]}"));
-    // An entity's data is a copy: its UUID stays.
-    game.world.chunks.insert(
-        (0, 0),
-        std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-    );
-    assert!(game.run_command("summon armor_stand 4.5 100 4.5 {NoGravity:1b,UUID:[I;582,0,0,1]}"));
-    let stand = "00000246-0000-0000-0000-000000000001";
-    fails_unchanged(
-        &mut game,
-        &format!("data modify entity {stand} UUID[] set value \"bad\""),
-    );
-    assert!(game.run_command(&format!(
-        "execute if data entity {stand} {{UUID:[I;582,0,0,1]}}"
-    )));
+    game.with_turn(|game, lp| {
+        assert!(game.run_command(lp, "data merge storage h246:dirty {value:[I;1,2]}"));
+        assert!(!game.run_command(
+            lp,
+            "data modify storage h246:dirty value[] set value \"bad\""
+        ));
+        let back = saved(game, "dirty").expect("still marked for saving");
+        assert_eq!(back.get("h246:dirty"), snbt("{value:[I;]}"));
+        // Saved, then failed: nothing to write, until a later set saves both.
+        assert!(game.run_command(lp, "data merge storage h246:clean {value:[I;1,2]}"));
+        assert!(saved(game, "clean-before").is_some());
+        assert!(!game.run_command(
+            lp,
+            "data modify storage h246:clean value[] set value \"bad\""
+        ));
+        assert!(
+            saved(game, "clean-after").is_none(),
+            "the failure saves nothing"
+        );
+        assert!(game.run_command(lp, "data merge storage h246:later {v:1}"));
+        let back = saved(game, "later").expect("the set marks it");
+        assert_eq!(back.get("h246:clean"), snbt("{value:[I;]}"));
+        assert_eq!(back.get("h246:later"), snbt("{v:1}"));
+        // A failure on an id that is not stored stores nothing.
+        let keys = game.score.storage.keys();
+        fails_unchanged(
+            game,
+            lp,
+            "data modify storage h246ghost:none {} merge value {}",
+        );
+        assert_eq!(game.score.storage.keys(), keys, "no new id");
+        assert!(game.run_command(lp, "data merge storage h246:mark {v:2}"));
+        let back = saved(game, "ghost").unwrap();
+        assert!(
+            !back.keys().iter().any(|k| k.starts_with("h246ghost:")),
+            "no new namespace"
+        );
+        // A failure that changed nothing keeps every id and its contents.
+        assert!(game.run_command(lp, "data merge storage h246:same {value:[I;7,7]}"));
+        let keys = game.score.storage.keys();
+        fails_unchanged(
+            game,
+            lp,
+            "data modify storage h246:same value[] set value 7",
+        );
+        assert_eq!(game.score.storage.keys(), keys);
+        assert_eq!(stored(game, "h246:same"), snbt("{value:[I;7,7]}"));
+        // An entity's data is a copy: its UUID stays.
+        lp.common.lv.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+        );
+        assert!(game.run_command(
+            lp,
+            "summon armor_stand 4.5 100 4.5 {NoGravity:1b,UUID:[I;582,0,0,1]}"
+        ));
+        let stand = "00000246-0000-0000-0000-000000000001";
+        fails_unchanged(
+            game,
+            lp,
+            &format!("data modify entity {stand} UUID[] set value \"bad\""),
+        );
+        assert!(game.run_command(
+            lp,
+            &format!("execute if data entity {stand} {{UUID:[I;582,0,0,1]}}")
+        ));
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

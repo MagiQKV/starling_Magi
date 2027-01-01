@@ -20,6 +20,7 @@ mod feature_placement;
 mod feature_region;
 mod feature_sort_bounds;
 mod jigsaw_bounds;
+mod loot_enchantment_tags;
 mod material_rule_specialization;
 mod material_stage;
 mod movement_properties;

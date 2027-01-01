@@ -12,8 +12,9 @@ impl crate::game::ClientGame<'_> {
     /// tooltip, a crossbow's loaded projectile or a reentrant request. Client-side.
     pub(in crate::game) fn native_item_tooltip(
         &self,
+        lp: &crate::game::ClientTurn,
         call: mod_api::__private::ItemTooltipCall<'_>,
     ) {
-        self.fire_item_tooltip(call);
+        self.fire_item_tooltip(lp, call);
     }
 }

@@ -17,7 +17,9 @@ pub trait Hooks {
     /// as crafting tables, merchants, workstations, lecterns and mount inventories.
     /// A supported menu keeps its handle when backing indices are permanently excluded;
     /// its slot methods still refuse those indices.
-    /// The player's state is swapped in. Server-side.
+    /// To refuse an open, listen to `container_opened`: it is asked before the menu
+    /// exists and can cancel it, and this one only tells. The player's state is swapped
+    /// in. Server-side.
     #[hook(
         target = "sunrise_gameplay::game::native_hooks::base::ServerGame<'_>::native_player_container_open",
         dispatch = "flat",

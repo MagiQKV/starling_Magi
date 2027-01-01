@@ -51,17 +51,19 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        game.client.focused = true;
-        game.client.screen = Screen::Paused;
-        game.client.physical_keys.insert(KeyCode::KeyW);
-        assert!(!game.movement_key_held(KeyCode::KeyW));
+        game.with_here(|game, lp| {
+            game.client.focused = true;
+            game.client.screen = Screen::Paused;
+            game.client.physical_keys.insert(KeyCode::KeyW);
+            assert!(!game.movement_key_held(KeyCode::KeyW));
 
-        game.client.screen = Screen::Playing;
-        game.capture(true);
-        assert_eq!(
-            game.movement_key_held(KeyCode::KeyW),
-            !cfg!(target_os = "macos")
-        );
+            game.client.screen = Screen::Playing;
+            game.capture(lp, true);
+            assert_eq!(
+                game.movement_key_held(KeyCode::KeyW),
+                !cfg!(target_os = "macos")
+            );
+        });
     }
 
     /// `MouseHandler.releaseMouse` and `grabMouse` through the mod host's pair: releasing drops
@@ -109,54 +111,86 @@ pub(crate) mod tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        let (_event_loop, window) =
-            sunrise_client_gameplay::game::client_side::native_entity_refs::tests::test_window([
-                640, 480,
-            ]);
-        *game.test_window_mut() = Some(window);
-        game.client.title.0 = None;
-        game.client.screen = Screen::Playing;
-        game.common.player = Some(sunrise_sim::motion::PlayerMotion::new(
-            game.common.motion,
-            sunrise_core::geometry::Vec3::ZERO,
-        ));
+        game.with_here(|game, lp| {
+            let (_event_loop, window) =
+                sunrise_client_gameplay::game::client_side::native_entity_refs::tests::test_window(
+                    [640, 480],
+                );
+            *game.test_window_mut() = Some(window);
+            game.client.title.0 = None;
+            game.client.screen = Screen::Playing;
+            lp.common
+                .pl
+                .player
+                .set_live(sunrise_sim::motion::PlayerMotion::new(
+                    game.common.motion,
+                    sunrise_core::geometry::Vec3::ZERO,
+                ));
 
-        // Release while playing clears the grab.
-        game.client.focused = true;
-        game.client.captured = true;
-        assert!(ClientInputClientHost::is_mouse_grabbed(&game));
-        ClientInputClientHost::set_mouse_grabbed(&mut game, false);
-        assert!(!ClientInputClientHost::is_mouse_grabbed(&game));
+            // Release while playing clears the grab.
+            game.client.focused = true;
+            game.client.captured = true;
+            assert!(ClientInputClientHost::is_mouse_grabbed(
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+            ));
+            ClientInputClientHost::set_mouse_grabbed(
+                &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                false,
+            );
+            assert!(!ClientInputClientHost::is_mouse_grabbed(
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+            ));
 
-        // Grab while the window is inactive stays released.
-        game.client.focused = false;
-        ClientInputClientHost::set_mouse_grabbed(&mut game, true);
-        assert!(!ClientInputClientHost::is_mouse_grabbed(&game));
+            // Grab while the window is inactive stays released.
+            game.client.focused = false;
+            ClientInputClientHost::set_mouse_grabbed(
+                &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                true,
+            );
+            assert!(!ClientInputClientHost::is_mouse_grabbed(
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+            ));
 
-        // Grab with no player in a world does nothing: `setScreen(null)` opens the title.
-        game.client.focused = true;
-        game.client.screen = Screen::Paused;
-        let player = game.common.player.take();
-        ClientInputClientHost::set_mouse_grabbed(&mut game, true);
-        assert!(!ClientInputClientHost::is_mouse_grabbed(&game));
-        assert!(game.client.screen == Screen::Paused);
-        game.common.player = player;
+            // Grab with no player in a world does nothing: `setScreen(null)` opens the title.
+            game.client.focused = true;
+            game.client.screen = Screen::Paused;
+            let player = std::mem::take(&mut lp.common.pl.player);
+            ClientInputClientHost::set_mouse_grabbed(
+                &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                true,
+            );
+            assert!(!ClientInputClientHost::is_mouse_grabbed(
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+            ));
+            assert!(game.client.screen == Screen::Paused);
+            lp.common.pl.player = player;
 
-        // Grab on the death screen does nothing: `setScreen(null)` keeps the death screen.
-        game.client.screen = Screen::Dead;
-        ClientInputClientHost::set_mouse_grabbed(&mut game, true);
-        assert!(!ClientInputClientHost::is_mouse_grabbed(&game));
-        assert!(game.client.screen == Screen::Dead);
+            // Grab on the death screen does nothing: `setScreen(null)` keeps the death screen.
+            game.client.screen = Screen::Dead;
+            ClientInputClientHost::set_mouse_grabbed(
+                &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                true,
+            );
+            assert!(!ClientInputClientHost::is_mouse_grabbed(
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+            ));
+            assert!(game.client.screen == Screen::Dead);
 
-        // Grab with a container screen open closes the container and the screen, takes the
-        // pointer, and sets `missTime`.
-        game.client.screen = Screen::Inventory;
-        game.common.craft_size = 3;
-        game.client.clicks.miss_time = 0;
-        ClientInputClientHost::set_mouse_grabbed(&mut game, true);
-        assert!(game.client.screen == Screen::Playing);
-        assert_eq!(game.common.craft_size, 2);
-        assert!(ClientInputClientHost::is_mouse_grabbed(&game));
-        assert_eq!(game.client.clicks.miss_time, 10000);
+            // Grab with a container screen open closes the container and the screen, takes the
+            // pointer, and sets `missTime`.
+            game.client.screen = Screen::Inventory;
+            lp.common.pl.craft_size = 3;
+            game.client.clicks.miss_time = 0;
+            ClientInputClientHost::set_mouse_grabbed(
+                &mut sunrise_client_gameplay::game::client_side::ClientAt { g: game, lp },
+                true,
+            );
+            assert!(game.client.screen == Screen::Playing);
+            assert_eq!(lp.common.pl.craft_size, 2);
+            assert!(ClientInputClientHost::is_mouse_grabbed(
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp }
+            ));
+            assert_eq!(game.client.clicks.miss_time, 10000);
+        });
     }
 }

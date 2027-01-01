@@ -2,7 +2,8 @@
 //! a weakened one, the conversion clock that iron bars and beds speed up, and
 //! the saved fields. Turning villagers into zombie villagers and back is done
 //! by the game (`game/mobs/zombie_villagers.rs`), which owns entity creation.
-use super::{Mob, MobEvent, MobWorld, Species, goals::Cx, villager};
+use super::{Mob, MobEvent, MobSyncedRef, MobSyncedWork, MobWorld, Species, goals::Cx, villager};
+use crate::store::base::EntityBase;
 use sunrise_core::nbt::Tag;
 use sunrise_core::random::RandomSource;
 
@@ -25,15 +26,16 @@ pub fn cure(m: &Mob) -> Option<&Cure> {
     villager::ext(m).and_then(|e| e.cure.as_ref())
 }
 /// `ZombieVillager.handleEntityEvent(16)`: the client's cure sound.
-pub fn cure_sound(m: &mut Mob) -> Option<MobEvent> {
-    if m.species() != Species::ZombieVillager || m.silent {
+pub fn cure_sound(m: &mut Mob, base: &EntityBase, synced: MobSyncedRef<'_>) -> Option<MobEvent> {
+    if m.species() != Species::ZombieVillager || synced.silent() {
         return None;
     }
     let volume = 1.0 + m.random.next_float();
     let pitch = m.random.next_float() * 0.7 + 0.3;
+    let p = base.position();
     Some(MobEvent::Sound(
         "entity.zombie_villager.cure",
-        [m.core.position.x, m.eye_y(), m.core.position.z],
+        [p.x, m.eye_y(base), p.z],
         volume,
         pitch,
     ))
@@ -59,33 +61,33 @@ pub fn keeps_alive(m: &Mob) -> bool {
 /// length of the cure and the cure sound plays (entity event 16).
 pub fn start_converting(
     m: &mut Mob,
+    base: &EntityBase,
+    synced: &mut MobSyncedWork,
     starter: Option<[i32; 4]>,
     time: i32,
     events: &mut Vec<MobEvent>,
 ) {
     villager::ext_mut(m).cure = Some(Cure { time, starter });
-    m.retain_effects(|e| e.id != "minecraft:weakness");
+    m.retain_effects(synced, |e| e.id != "minecraft:weakness");
     // Strength amplifier: min(difficulty id - 1, 0), always 0 with monsters.
-    m.add_effect("minecraft:strength", time, 0);
+    m.add_effect(synced, "minecraft:strength", time, 0);
+    let p = base.position();
     events.push(MobEvent::EntityEvent {
-        mob: m.core.id,
+        mob: base.id.get(),
         event: 16,
-        at: [m.core.position.x, m.core.position.y, m.core.position.z],
+        at: [p.x, p.y, p.z],
     });
 }
 
 /// `getConversionProgress`: 1 per tick, plus a chance per nearby iron bars or
 /// bed (up to 14 of them) found on one tick in a hundred.
-fn progress(m: &mut Mob, w: &MobWorld) -> i32 {
+fn progress(m: &mut Mob, base: &EntityBase, w: &MobWorld) -> i32 {
     let mut amount = 1;
     if m.random.next_float() < 0.01 {
         let mut special = 0;
         // `(int) getX()` truncates toward zero.
-        let (bx, by, bz) = (
-            m.core.position.x as i32,
-            m.core.position.y as i32,
-            m.core.position.z as i32,
-        );
+        let p = base.position();
+        let (bx, by, bz) = (p.x as i32, p.y as i32, p.z as i32);
         'scan: for x in bx - RADIUS..bx + RADIUS {
             for y in by - RADIUS..by + RADIUS {
                 for z in bz - RADIUS..bz + RADIUS {
@@ -107,17 +109,18 @@ fn progress(m: &mut Mob, w: &MobWorld) -> i32 {
 
 /// `ZombieVillager.tick`: count the cure down, finishing it at zero.
 pub fn step(m: &mut Mob, cx: &mut Cx) {
-    if !m.alive() || !is_converting(m) {
+    if !cx.synced.read().alive() || !is_converting(m) {
         return;
     }
-    let amount = progress(m, cx.w);
+    let amount = progress(m, cx.base, cx.w);
     let Some(c) = villager::ext_mut(m).cure.as_mut() else {
         return;
     };
     c.time -= amount;
     if c.time <= 0 {
-        cx.events
-            .push(MobEvent::CureZombieVillager { mob: m.core.id });
+        cx.events.push(MobEvent::CureZombieVillager {
+            mob: cx.base.id.get(),
+        });
     }
 }
 
@@ -187,7 +190,7 @@ pub fn write_nbt(
 /// `ZombieVillager.readAdditionalSaveData`: a save with neither
 /// `VillagerDataFinalized` nor `VillagerData` keeps the constructor's random
 /// profession and stays unfinalized.
-pub fn read_nbt(m: &mut Mob, tag: &Tag) {
+pub fn read_nbt(m: &mut Mob, base: &EntityBase, synced: &mut MobSyncedWork, tag: &Tag) {
     let saved = tag.get("VillagerData").is_some();
     let finalized = saved || crate::entity_nbt::flag(tag, "VillagerDataFinalized");
     // `readAdditionalSaveData` redraws only for a finalized save that carries
@@ -208,7 +211,7 @@ pub fn read_nbt(m: &mut Mob, tag: &Tag) {
     // Vanilla calls `startConverting` from the load itself (strength replaces
     // weakness); the entity event has no viewer yet, so it is dropped.
     if let Some(c) = cure {
-        start_converting(m, c.starter, c.time, &mut Vec::new());
+        start_converting(m, base, synced, c.starter, c.time, &mut Vec::new());
     }
 }
 
@@ -226,10 +229,24 @@ mod tests {
         kind
     }
 
-    fn zombie_villager() -> Mob {
-        let mut m = Mob::new(42, kind(), Vec3::new(1.25, 2.0, 3.75), 0.0);
+    fn zombie_villager() -> crate::mobs::TestMob {
+        let mut m = crate::mobs::TestMob::new(42, kind(), Vec3::new(1.25, 2.0, 3.75), 0.0);
         m.random.set_seed(0);
         m
+    }
+
+    fn seeded(seed: i64, position: Vec3) -> crate::mobs::TestMob {
+        let kind = kind();
+        let base = EntityBase::new(
+            mod_api::EntityId::new(1).unwrap(),
+            kind.type_key,
+            [0; 4],
+            position,
+            crate::store::base::DEFAULT_MAX_AIR,
+        );
+        let mob = Mob::with_random(kind, 0.0, LegacyRandom::new(seed));
+        let synced = crate::mobs::MobSyncedWork::for_mob(&mob, None);
+        crate::mobs::TestMob { mob, base, synced }
     }
 
     /// `ZombieVillager.defineSynchedData` draws the profession from the
@@ -243,7 +260,7 @@ mod tests {
             let _ = after.next_int_bound(15);
             // `LivingEntity`'s yaw, drawn after `defineSynchedData`.
             let _ = after.next_float();
-            let m = Mob::with_random(1, kind(), Vec3::ZERO, 0.0, LegacyRandom::new(seed));
+            let m = seeded(seed, Vec3::ZERO);
             assert_eq!(
                 i32::from(m.extra.profession.index().unwrap()),
                 first,
@@ -260,17 +277,17 @@ mod tests {
     /// constructor's draw and leaves the mob's random where it was.
     #[test]
     fn only_a_finalized_save_without_villager_data_redraws_the_profession() {
-        let load = |m: &mut Mob, snbt: &str| {
+        let load = |m: &mut crate::mobs::TestMob, snbt: &str| {
             let tag = sunrise_core::nbt::parse_snbt(snbt).unwrap().0;
-            read_nbt(m, &tag);
+            read_nbt(&mut m.mob, &m.base, &mut m.synced, &tag);
         };
         // Seed 42: the constructor's draw is 5, its second draw 3.
-        let mut kept = Mob::with_random(1, kind(), Vec3::ZERO, 0.0, LegacyRandom::new(42));
+        let mut kept = seeded(42, Vec3::ZERO);
         let before = kept.random.state();
         load(&mut kept, "{}");
         assert_eq!(kept.extra.profession.index(), Some(5));
         assert_eq!(kept.random.state(), before);
-        let mut redrawn = Mob::with_random(1, kind(), Vec3::ZERO, 0.0, LegacyRandom::new(42));
+        let mut redrawn = seeded(42, Vec3::ZERO);
         load(&mut redrawn, "{VillagerDataFinalized:1b}");
         assert_eq!(redrawn.extra.profession.index(), Some(3));
     }
@@ -278,10 +295,11 @@ mod tests {
     #[test]
     fn loading_a_cure_starts_converting() {
         let mut m = zombie_villager();
-        m.add_effect("minecraft:weakness", 400, 0);
+        m.mob
+            .add_effect(&mut m.synced, "minecraft:weakness", 400, 0);
         let mut map = sunrise_core::nbt::Compound::new();
         map.insert("ConversionTime".into(), Tag::Int(7));
-        read_nbt(&mut m, &Tag::Compound(map));
+        read_nbt(&mut m.mob, &m.base, &mut m.synced, &Tag::Compound(map));
         assert!(is_converting(&m));
         assert!(m.extra.effects.iter().all(|e| e.id != "minecraft:weakness"));
         assert!(
@@ -342,16 +360,18 @@ mod tests {
         let air = registry.default_state("minecraft:air").unwrap();
         let world = crate::world::World::new(air, 0);
         let lid_openers = std::collections::HashMap::new();
+        let board = crate::scoreboard::Scoreboard::default();
         let w = MobWorld {
             side: crate::motion::dry_side(),
             variant_tables: None,
             mob_maps: crate::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
             goal_host: None,
             live_mobs: None,
-            teams: Default::default(),
+            teams: crate::mobs::TeamsView::new(&board, &crate::mobs::teams::NoActors),
             professions: crate::mobs::villager::profession_table(),
             loop_context: crate::test_resources::server_loop_context(),
             world: &world,
+            chunk_cursor: None,
             registry,
             facts: &facts,
             fluid_tables: &motion.fluids,
@@ -367,16 +387,22 @@ mod tests {
             nearest_player: None,
             others: &[],
             dragon: None,
-            armor_stands: &[],
+            armor_stands: None,
             leash_boats: &[],
             who_lookup: None,
             others_grid: None,
             others_index: None,
             passenger_objects: &[],
+            rides: &crate::mobs::EmptyRides,
             others_villagers: None,
             others_solid: None,
             daylight: true,
             monsters_burn: false,
+            env: crate::mobs::world::MobEnv {
+                sky_darken: 0,
+                bees_stay_in_hive: false,
+                inputs: None,
+            },
             game_time: 1000,
             day_time: 18000,
             raining: false,
@@ -405,24 +431,26 @@ mod tests {
             border: None,
             section_writer: None,
             trading_players: None,
+            tags: None,
         };
         for no_ai in [false, true] {
             let kind = std::sync::Arc::new(types.types["minecraft:zombie_villager"].clone());
-            let mut m = Mob::new(
+            let mut m = crate::mobs::TestMob::new(
                 1,
                 kind,
                 sunrise_core::geometry::Vec3::new(0.5, 0.0, 0.5),
                 0.0,
             );
             m.persistent = true;
-            m.no_ai = no_ai;
-            start_converting(&mut m, None, 3, &mut Vec::new());
+            m.synced.set_no_ai(no_ai);
+            start_converting(&mut m.mob, &m.base, &mut m.synced, None, 3, &mut Vec::new());
             let mut test_level = crate::health::TestLevel::new(0);
             let level = &mut test_level.level();
             let mut ticks = 0;
             while ticks < 10 {
                 let mut events = Vec::new();
-                m.tick(&w, level, &mut events);
+                m.mob
+                    .tick(&mut m.base, &mut m.synced, &w, level, &mut events);
                 ticks += 1;
                 if events
                     .iter()
@@ -450,13 +478,20 @@ mod tests {
     fn starting_a_cure_broadcasts_even_when_silent_without_drawing_sound_randomness() {
         for silent in [false, true] {
             let mut m = zombie_villager();
-            m.silent = silent;
+            m.synced.set_silent(silent);
             m.add_effect("minecraft:weakness", 100, 0);
             let mut random = m.random.clone();
             let starter = Some([1, 2, 3, 4]);
             let mut events = Vec::new();
 
-            start_converting(&mut m, starter, 4000, &mut events);
+            start_converting(
+                &mut m.mob,
+                &m.base,
+                &mut m.synced,
+                starter,
+                4000,
+                &mut events,
+            );
 
             assert_eq!(
                 cure(&m),
@@ -483,7 +518,9 @@ mod tests {
     #[test]
     fn cure_sound_draws_volume_before_pitch_at_eye_height() {
         let mut m = zombie_villager();
-        let Some(MobEvent::Sound(name, at, volume, pitch)) = cure_sound(&mut m) else {
+        let Some(MobEvent::Sound(name, at, volume, pitch)) =
+            cure_sound(&mut m.mob, &m.base, m.synced.read())
+        else {
             panic!("A non-silent zombie villager must play the cure sound");
         };
         assert_eq!(name, "entity.zombie_villager.cure");
@@ -497,11 +534,12 @@ mod tests {
     #[test]
     fn silent_or_other_mobs_do_not_play_the_cure_sound_or_draw_randomness() {
         let mut silent = zombie_villager();
-        silent.silent = true;
-        let other = Mob::new(43, super::super::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+        silent.synced.set_silent(true);
+        let other =
+            crate::mobs::TestMob::new(43, super::super::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
         for mut m in [silent, other] {
             let mut random = m.random.clone();
-            assert!(cure_sound(&mut m).is_none());
+            assert!(cure_sound(&mut m.mob, &m.base, m.synced.read()).is_none());
             assert_eq!(m.random.next_long(), random.next_long());
         }
     }

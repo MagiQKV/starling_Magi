@@ -3,6 +3,7 @@ use crate::item_defaults::{
     ascii_name, validate_component_map_tag, validate_item_predicate_tag,
     validate_partial_predicate_tag,
 };
+use std::{cell::OnceCell, sync::Arc};
 use sunrise_core::nbt::Tag;
 
 fn field<'a>(value: &'a Tag, name: &str) -> &'a Tag {
@@ -124,15 +125,42 @@ pub fn validate_loot_condition_tag(value: &Tag) -> Result<(), String> {
 }
 /// Borrowed counterpart of `validate_item_modifier`, at inline command admission.
 pub fn validate_item_modifier_tag(value: &Tag) -> Result<(), String> {
+    validate_item_modifier_tag_with(
+        value,
+        &OnceCell::new(),
+        &crate::native_load_hooks::loot_registry,
+    )
+}
+fn validate_item_modifier_tag_with(
+    value: &Tag,
+    registry: &OnceCell<Option<Arc<dyn super::bind::LootRegistry>>>,
+    load: &dyn Fn() -> Option<Arc<dyn super::bind::LootRegistry>>,
+) -> Result<(), String> {
     if let Tag::List(values) = value {
         for value in values {
-            validate_item_modifier_tag(value)?;
+            validate_item_modifier_tag_with(value, registry, load)?;
         }
         return Ok(());
     }
-    validate_loot_condition_tag(field(value, "condition"))?;
-    super::number_validation::modifier_tag(value)?;
     let mut scratch = [0u8; 128];
+    let condition = field(value, "condition");
+    if !matches!(condition, Tag::End) {
+        let long_type;
+        let raw_type = match field(value, "type") {
+            Tag::String(s) => match ascii_name(s, &mut scratch) {
+                Some(name) => Some(name),
+                None => {
+                    long_type = (s.0.len() > 128).then(|| s.to_string().ok()).flatten();
+                    long_type.as_deref()
+                }
+            },
+            _ => None,
+        };
+        if !super::component_validation::mod_function_owns_condition(raw_type, registry, load) {
+            validate_loot_condition_tag(condition)?;
+        }
+    }
+    super::number_validation::modifier_tag(value)?;
     match kind(value, &mut scratch) {
         "set_components" => validate_component_map_tag(field(value, "components")),
         "set_name" => crate::item_defaults::validate_text_tag(field(value, "name")),
@@ -144,37 +172,47 @@ pub fn validate_item_modifier_tag(value: &Tag) -> Result<(), String> {
             "attribute_modifiers",
             field(value, "modifiers"),
         ),
-        "sequence" => validate_item_modifier_tag(field(value, "functions")),
-        "modify_contents" => validate_item_modifier_tag(field(value, "modifier")),
+        "sequence" => validate_item_modifier_tag_with(field(value, "functions"), registry, load),
+        "modify_contents" => {
+            validate_item_modifier_tag_with(field(value, "modifier"), registry, load)
+        }
         "filtered" => {
             validate_item_predicate_tag(field(value, "item_filter"))?;
-            validate_item_modifier_tag(field(value, "on_pass"))?;
-            validate_item_modifier_tag(field(value, "on_fail"))
+            validate_item_modifier_tag_with(field(value, "on_pass"), registry, load)?;
+            validate_item_modifier_tag_with(field(value, "on_fail"), registry, load)
         }
         "set_contents" => {
             for value in list(field(value, "entries")) {
-                entry(value)?;
+                entry_with(value, registry, load)?;
             }
             Ok(())
         }
         _ => Ok(()),
     }
 }
-fn fields(value: &Tag) -> Result<(), String> {
-    validate_item_modifier_tag(field(value, "modifier"))?;
+fn fields_with(
+    value: &Tag,
+    registry: &OnceCell<Option<Arc<dyn super::bind::LootRegistry>>>,
+    load: &dyn Fn() -> Option<Arc<dyn super::bind::LootRegistry>>,
+) -> Result<(), String> {
+    validate_item_modifier_tag_with(field(value, "modifier"), registry, load)?;
     validate_loot_condition_tag(field(value, "condition"))
 }
-fn entry(value: &Tag) -> Result<(), String> {
-    fields(value)?;
+fn entry_with(
+    value: &Tag,
+    registry: &OnceCell<Option<Arc<dyn super::bind::LootRegistry>>>,
+    load: &dyn Fn() -> Option<Arc<dyn super::bind::LootRegistry>>,
+) -> Result<(), String> {
+    fields_with(value, registry, load)?;
     let mut scratch = [0u8; 128];
     match kind(value, &mut scratch) {
         "alternatives" | "group" | "sequence" => {
             for value in list(field(value, "children")) {
-                entry(value)?;
+                entry_with(value, registry, load)?;
             }
         }
         "loot_table" if matches!(field(value, "value"), Tag::Compound(_)) => {
-            validate_loot_table_tag(field(value, "value"))?
+            validate_loot_table_tag_with(field(value, "value"), registry, load)?
         }
         _ => {}
     }
@@ -182,14 +220,111 @@ fn entry(value: &Tag) -> Result<(), String> {
 }
 /// Borrowed table codec: table/pool/entry modifiers and condition predicates.
 pub fn validate_loot_table_tag(value: &Tag) -> Result<(), String> {
-    validate_item_modifier_tag(field(value, "modifier"))?;
+    validate_loot_table_tag_with(
+        value,
+        &OnceCell::new(),
+        &crate::native_load_hooks::loot_registry,
+    )
+}
+fn validate_loot_table_tag_with(
+    value: &Tag,
+    registry: &OnceCell<Option<Arc<dyn super::bind::LootRegistry>>>,
+    load: &dyn Fn() -> Option<Arc<dyn super::bind::LootRegistry>>,
+) -> Result<(), String> {
+    validate_item_modifier_tag_with(field(value, "modifier"), registry, load)?;
     for pool in list(field(value, "pools")) {
         super::number_validation::number_tag(field(pool, "rolls"))?;
         super::number_validation::number_tag(field(pool, "bonus_rolls"))?;
-        fields(pool)?;
+        fields_with(pool, registry, load)?;
         for value in list(field(pool, "entries")) {
-            entry(value)?;
+            entry_with(value, registry, load)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_item_modifier_tag_with, validate_loot_table_tag_with};
+    use serde_json::Value;
+    use std::{cell::OnceCell, sync::Arc};
+    use sunrise_core::nbt::Tag;
+
+    struct FakeRegistry;
+
+    impl super::super::bind::LootRegistry for FakeRegistry {
+        fn contains(&self, kind: &str, function: bool) -> bool {
+            function && matches!(kind, "proof:direct" | "proof:cond")
+        }
+        fn conditional(&self, kind: &str) -> bool {
+            kind == "proof:cond"
+        }
+        fn decode_function(
+            &self,
+            _: &str,
+            _: &Value,
+        ) -> Result<
+            super::super::bind::DecodedRule<dyn super::super::access::LootRegisteredFunction>,
+            String,
+        > {
+            Err("unused".into())
+        }
+        fn decode_condition(
+            &self,
+            _: &str,
+            _: &Value,
+        ) -> Result<
+            super::super::bind::DecodedRule<dyn super::super::access::LootRegisteredCondition>,
+            String,
+        > {
+            Err("unused".into())
+        }
+    }
+
+    #[test]
+    fn non_conditional_mod_function_owns_its_nbt_condition_field() {
+        let load = || Some(Arc::new(FakeRegistry) as Arc<dyn super::super::bind::LootRegistry>);
+        let registry = OnceCell::new();
+        // `number_tag` ignores scalar strings on `random_chance`, so use `location_check` with a bad offset.
+        let bad_condition = Tag::compound([
+            ("type", Tag::String("minecraft:location_check".into())),
+            ("offsetX", Tag::String("bad".into())),
+        ]);
+        let modifier = |kind: &str| {
+            Tag::compound([
+                ("type", Tag::String(kind.into())),
+                ("condition", bad_condition.clone()),
+            ])
+        };
+        let table = |modifier: Tag| {
+            Tag::compound([(
+                "pools",
+                Tag::List(vec![Tag::compound([
+                    ("rolls", Tag::Int(1)),
+                    (
+                        "entries",
+                        Tag::List(vec![Tag::compound([
+                            ("type", Tag::String("minecraft:item".into())),
+                            ("name", Tag::String("minecraft:stone".into())),
+                            ("modifier", modifier),
+                        ])]),
+                    ),
+                ])]),
+            )])
+        };
+        assert_eq!(
+            validate_item_modifier_tag_with(&modifier("proof:direct"), &registry, &load),
+            Ok(())
+        );
+        assert_eq!(
+            validate_loot_table_tag_with(&table(modifier("proof:direct")), &registry, &load),
+            Ok(())
+        );
+        for kind in ["proof:cond", "minecraft:set_count"] {
+            assert!(validate_item_modifier_tag_with(&modifier(kind), &registry, &load).is_err());
+            assert!(
+                validate_loot_table_tag_with(&table(modifier(kind)), &registry, &load).is_err()
+            );
+        }
+    }
 }

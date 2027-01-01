@@ -1,12 +1,3 @@
-struct TestTags;
-impl engine::LootTags for TestTags {
-    fn members(&self, _: &str, _: &str) -> Option<Vec<String>> {
-        None
-    }
-    fn item_tag_names(&self) -> Option<&engine::ItemTagNames> {
-        None
-    }
-}
 struct TagReader;
 #[mod_api::__subscriptions]
 impl Hooks for TagReader {
@@ -19,6 +10,44 @@ impl Hooks for TagReader {
             &mod_api::Identifier::parse("tag_reader:member").unwrap(),
             TagReader,
         );
+        r.register_loot_function_type(
+            &mod_api::Identifier::parse("tag_reader:bound").unwrap(),
+            BoundTagReader,
+        );
+    }
+}
+struct BoundTagReader;
+struct BoundTagRule {
+    tag: String,
+}
+impl mod_api::ModLootFunctionCodec for BoundTagReader {
+    fn decode(
+        &self,
+        data: &serde_json::Value,
+    ) -> Result<std::sync::Arc<dyn ModLootFunction>, String> {
+        Ok(std::sync::Arc::new(BoundTagRule {
+            tag: data["tag"].as_str().unwrap().to_owned(),
+        }))
+    }
+}
+impl ModLootFunction for BoundTagRule {
+    fn apply(
+        &self,
+        stack: &mut mod_api::LootStackEditor<'_>,
+        context: &mut dyn LootTypeContext,
+    ) -> Result<(), String> {
+        let tags = context.tags();
+        let tag = tags
+            .key(&mod_api::Identifier::parse(&self.tag).unwrap())
+            .unwrap()
+            .typed();
+        let stick = mod_api::__private::item_key("minecraft:stick").unwrap();
+        stack.set_count(match tags.is_in_tag(stick, tag) {
+            Some(true) => 2,
+            Some(false) => 1,
+            None => 0,
+        });
+        Ok(())
     }
 }
 struct TagReaderRule {
@@ -95,6 +124,144 @@ impl mod_api::ModLootCondition for TagReader {
         Ok(holds)
     }
 }
+/// Item rows `minecraft:potion` then `minecraft:stick`, with `test:ingredients` holding `members`.
+fn ingredient_generation(members: Option<&[String]>) -> sunrise_game_data::tags::TagGeneration {
+    use sunrise_game_data::tags::{RegistrySource, TagGeneration, TagSources};
+    let names = ["minecraft:potion", "minecraft:stick"];
+    let ids = names
+        .iter()
+        .map(|name| mod_api::Identifier::parse(name).unwrap())
+        .collect();
+    let tags = members.map_or_else(Vec::new, |members| {
+        let members = members
+            .iter()
+            .map(|member| mod_api::Identifier::parse(member).unwrap())
+            .collect();
+        vec![(
+            mod_api::Identifier::parse("test:ingredients").unwrap(),
+            members,
+        )]
+    });
+    TagGeneration::bind_with_rows(
+        names
+            .iter()
+            .enumerate()
+            .map(|(row, name)| (sunrise_world::rows::RowRegistry::ITEM, *name, row as u32)),
+        &TagSources {
+            item: RegistrySource { ids, tags },
+            ..TagSources::default()
+        },
+    )
+}
+
+struct TagSourcesFixture<'a> {
+    rows: &'a sunrise_game_data::tags::TagGeneration,
+    rules: std::sync::Arc<dyn sunrise_world::loot::bind::LootRegistry>,
+}
+impl sunrise_world::loot::bind::GenerationSources for TagSourcesFixture<'_> {
+    fn rows(&self) -> &dyn sunrise_world::rows::RegistryRows {
+        self.rows
+    }
+    fn has_entry(
+        &self,
+        _registry: sunrise_world::loot::kinds::RegistryKind,
+        _id: &mod_api::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_tag(
+        &self,
+        _registry: sunrise_world::loot::kinds::RegistryKind,
+        _tag: &mod_api::Identifier,
+    ) -> bool {
+        false
+    }
+    fn has_row_tag(&self, _registry: RowRegistry, _tag: &mod_api::Identifier) -> bool {
+        false
+    }
+    fn has_param_set(&self, _id: &mod_api::Identifier) -> bool {
+        false
+    }
+    fn registered(&self) -> Option<&dyn sunrise_world::loot::bind::LootRegistry> {
+        Some(&*self.rules)
+    }
+}
+struct NoMaps;
+impl sunrise_world::loot::access::LootEffects for NoMaps {
+    fn nearest_structure(
+        &mut self,
+        _tag: sunrise_world::loot::access::HolderSetRef,
+        _from: sunrise_core::position::BlockPos,
+        _radius: i32,
+        _skip_known: bool,
+    ) -> Option<sunrise_core::position::BlockPos> {
+        None
+    }
+    fn create_map(
+        &mut self,
+        _spec: sunrise_world::loot::access::MapSpec,
+    ) -> Result<sunrise_world::loot::access::MapId, LootError> {
+        Err(LootError::Effect("no maps".into()))
+    }
+}
+/// Binds `table` as `proof:table` over `generation` with the mod rules and rolls it on a `Given` stream.
+fn roll_tag_table(
+    generation: &sunrise_game_data::tags::TagGeneration,
+    table: serde_json::Value,
+) -> Result<Vec<sunrise_items::items::ItemStack>, LootError> {
+    use sunrise_world::loot::{
+        access::{LootOps, LootStreams},
+        bind::{LootGeneration, NamedFamily, NamedValues},
+        eval::roll_root,
+    };
+    let registries = ItemRegistries::bind(generation);
+    let defaults = sunrise_world::item_defaults::ItemDefaults::decode(
+        br#"{"minecraft:stick":{"minecraft:max_stack_size":64}}"#,
+    )
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let items = sunrise_items::items::Items::catalog(
+        root.path(),
+        &sunrise_world::loot::PackOverlay::NONE,
+        &defaults,
+    )
+    .unwrap();
+    let caps = sunrise_items::loot_caps::ItemCaps::new(&items, &registries);
+    let id = mod_api::Identifier::parse("proof:table").unwrap();
+    let mut named = NamedValues::default();
+    named.insert(NamedFamily::Table, &id, table);
+    let loot = LootGeneration::bind(
+        &named,
+        &TagSourcesFixture {
+            rows: generation,
+            rules: crate::game::loot_types::registry(),
+        },
+    )
+    .unwrap();
+    let (reads, facts) = (Reads::new(), context());
+    let mut effects = NoMaps;
+    let mut random = LegacyRandom::new(0);
+    roll_root(
+        &loot,
+        loot.table_id(&id).unwrap(),
+        LootStreams::Given(&mut random),
+        LootOps {
+            facts: &facts,
+            reads: &reads,
+            items: &caps,
+            dynamic: None,
+            effects: &mut effects,
+        },
+    )
+    .map(|root| root.stacks)
+}
+fn stick_table(modifier: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "pools": [{"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:stick"}]}],
+        "modifier": modifier
+    })
+}
+
 #[test]
 #[ignore = "daily"]
 fn loot_types_read_current_membership_and_order_after_tag_reload() {
@@ -135,6 +302,7 @@ fn loot_types_read_current_membership_and_order_after_tag_reload() {
                 (Some(Vec::new()), 1, false, vec![], vec![name]),
                 (None, 0, false, vec![], vec![]),
             ] {
+                let generation = ingredient_generation(members.as_deref());
                 items.set_tags(
                     TagRegistry::Item,
                     members
@@ -153,16 +321,16 @@ fn loot_types_read_current_membership_and_order_after_tag_reload() {
                     &serde_json::json!({}),
                     &context(),
                     &mut value,
-                    &items,
+                    &generation,
                 );
                 test_type(
                     "tag_reader:member",
                     &serde_json::json!({}),
                     &context(),
                     &mut holds,
-                    &items,
+                    &generation,
                 );
-                assert_eq!(value.count, expected_count);
+                assert_eq!(value.count(), expected_count);
                 assert_eq!(holds, expected_holds);
             }
         },
@@ -170,56 +338,30 @@ fn loot_types_read_current_membership_and_order_after_tag_reload() {
 }
 
 #[test]
-fn registered_loot_function_reads_only_tags_bound_by_the_pack_loader() {
-    use sunrise_core::random::LegacyRandom;
-    use sunrise_world::loot::{LootData, PackOverlay};
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("items.json"), r#"{"minecraft:stick":{}}"#).unwrap();
-    let defaults = sunrise_world::item_defaults::read(root.path()).unwrap();
-    let cases = crate::game::native_tags::PACK_BINDING_CASES;
-    let mut files = Vec::new();
-    for (name, bytes, _) in cases {
-        files.push((format!("tags/binding:item/{name}"), vec![bytes.to_vec()]));
-        let table = serde_json::json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick"}]}],
-            "modifier":{"type":"tag_reader:count","tag":format!("binding:{name}")}});
-        files.push((
-            format!("loot_table/binding:{name}"),
-            vec![serde_json::to_vec(&table).unwrap()],
-        ));
-    }
+fn registered_loot_function_reads_tag_membership_from_the_bound_generation() {
     with_mods(
         vec![ModEntry::new("tag_reader", Box::new(TagReader))].into(),
         || {
             mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
                 .unwrap();
             mod_api::__private::resolve_items(["minecraft:stick"]).unwrap();
-            let loot = LootData::load_with_types(
-                root.path(),
-                &PackOverlay::new(&files),
-                &defaults,
-                crate::game::loot_types::capture(),
-            )
-            .unwrap();
-            for (name, _, is_bound) in cases {
-                let drops = loot.roll(
-                    &format!("binding:{name}"),
-                    &mut LegacyRandom::new(0),
-                    0.0,
-                    None,
-                    None,
+            for (members, expected) in [(vec!["minecraft:stick".to_owned()], 2), (Vec::new(), 1)] {
+                let generation = ingredient_generation(Some(&members));
+                let table = stick_table(
+                    serde_json::json!({"type": "tag_reader:bound", "tag": "test:ingredients"}),
                 );
+                let drops = roll_tag_table(&generation, table).unwrap();
                 assert_eq!(
-                    drops.iter().map(|stack| stack.count).sum::<i32>(),
-                    i32::from(is_bound),
-                    "{name}"
+                    drops.iter().map(|stack| stack.count as i32).sum::<i32>(),
+                    expected,
+                    "{members:?}"
                 );
             }
         },
     );
 }
 
-/// A loot function reading damage type tags through its context, recording what it read:
-/// a pack type in and out of a pack tag, an absent tag and an unknown type.
+/// Records damage type tag reads: in a tag, out of it, an absent tag and an unknown type.
 struct DamageTagReader(std::sync::Arc<std::sync::Mutex<Vec<[Option<bool>; 4]>>>);
 #[mod_api::__subscriptions]
 impl Hooks for DamageTagReader {
@@ -263,8 +405,7 @@ impl ModLootFunction for DamageTagReader {
 #[ignore = "daily"]
 fn a_loot_function_reads_the_bound_damage_type_tags() {
     use crate::game::native_entity_refs::tests::run_fresh_cases;
-    use sunrise_core::random::LegacyRandom;
-    use sunrise_world::loot::{LootData, PackOverlay};
+    use sunrise_game_data::tags::{RegistrySource, TagGeneration, TagSources};
     if run_fresh_cases(
         "game::api_values::loot_values::tests::a_loot_function_reads_the_bound_damage_type_tags",
         "SUNRISE_TEST_LOOT_DAMAGE_TYPE_TAGS",
@@ -272,28 +413,33 @@ fn a_loot_function_reads_the_bound_damage_type_tags() {
     ) {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("items.json"), r#"{"minecraft:stick":{}}"#).unwrap();
-    let defaults = sunrise_world::item_defaults::read(root.path()).unwrap();
-    let damage_type = |message: &str| {
-        serde_json::json!({"message_id": message, "scaling": "never", "exhaustion": 0.1})
-            .to_string()
-            .into_bytes()
+    let ids = |names: &[&str]| -> Vec<mod_api::Identifier> {
+        names
+            .iter()
+            .map(|name| mod_api::Identifier::parse(name).unwrap())
+            .collect()
     };
-    let table = serde_json::json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick"}]}],
-        "modifier":{"type":"damage_tag_reader:probe"}});
-    let files = vec![
-        ("damage_type/dmg:hot".to_owned(), vec![damage_type("hot")]),
-        ("damage_type/dmg:cold".to_owned(), vec![damage_type("cold")]),
-        (
-            "tags/dmg:damage_type/heat".to_owned(),
-            vec![br#"{"values":["dmg:hot"]}"#.to_vec()],
-        ),
-        (
-            "loot_table/dmg:probe".to_owned(),
-            vec![serde_json::to_vec(&table).unwrap()],
-        ),
-    ];
+    let generation = TagGeneration::bind_with_rows(
+        [
+            (RowRegistry::DAMAGE_TYPE, "dmg:hot", 0),
+            (RowRegistry::DAMAGE_TYPE, "dmg:cold", 1),
+            (RowRegistry::ITEM, "minecraft:stick", 0),
+        ],
+        &TagSources {
+            damage_type: RegistrySource {
+                ids: ids(&["dmg:hot", "dmg:cold"]),
+                tags: vec![(
+                    mod_api::Identifier::parse("dmg:heat").unwrap(),
+                    ids(&["dmg:hot"]),
+                )],
+            },
+            item: RegistrySource {
+                ids: ids(&["minecraft:stick"]),
+                tags: Vec::new(),
+            },
+            ..TagSources::default()
+        },
+    );
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     with_mods(
         vec![ModEntry::new(
@@ -305,14 +451,11 @@ fn a_loot_function_reads_the_bound_damage_type_tags() {
             mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
                 .unwrap();
             mod_api::__private::resolve_items(["minecraft:stick"]).unwrap();
-            let loot = LootData::load_with_types(
-                root.path(),
-                &PackOverlay::new(&files),
-                &defaults,
-                crate::game::loot_types::capture(),
+            let drops = roll_tag_table(
+                &generation,
+                stick_table(serde_json::json!({"type": "damage_tag_reader:probe"})),
             )
             .unwrap();
-            let drops = loot.roll("dmg:probe", &mut LegacyRandom::new(0), 0.0, None, None);
             assert_eq!(drops.len(), 1, "the function ran and kept the stick");
         },
     );
@@ -322,8 +465,7 @@ fn a_loot_function_reads_the_bound_damage_type_tags() {
     );
 }
 
-/// A loot function listing item tags through its context: the item tags an item is in and
-/// every bound item tag's name, as the loot evaluator's own tag source binds them.
+/// Records what `item_tags` and `item_tag_names` answer inside a loot callback.
 struct ItemTagLister(std::sync::Arc<std::sync::Mutex<Vec<ItemTagLists>>>);
 type ItemTagLists = (
     Option<Vec<mod_api::Identifier>>,
@@ -352,29 +494,19 @@ impl ModLootFunction for ItemTagLister {
     ) -> Result<(), String> {
         let tags = context.tags();
         let stick = mod_api::__private::item_key("minecraft:stick").unwrap();
-        let sorted = |list: Option<Vec<mod_api::Identifier>>| {
-            list.map(|mut list| {
-                list.sort_by_key(ToString::to_string);
-                list
-            })
-        };
         self.0
             .lock()
             .unwrap()
-            .push((sorted(tags.item_tags(stick)), sorted(tags.item_tag_names())));
+            .push((tags.item_tags(stick), tags.item_tag_names()));
         Ok(())
     }
 }
 
-/// `item_tags` and `item_tag_names` inside a loot callback read the `LootData` tags the pack
-/// loader bound: the stick's tag and the empty one, and no tag whose file name is not an
-/// identifier, which the loader skips as a pack never lists it.
+/// The generation's rows answer membership only, so a rule's tag listings are `None`.
 #[test]
 #[ignore = "daily"]
 fn a_loot_function_lists_the_loot_datas_item_tags() {
     use crate::game::native_entity_refs::tests::run_fresh_cases;
-    use sunrise_core::random::LegacyRandom;
-    use sunrise_world::loot::{LootData, PackOverlay};
     if run_fresh_cases(
         "game::api_values::loot_values::tests::a_loot_function_lists_the_loot_datas_item_tags",
         "SUNRISE_TEST_LOOT_ITEM_TAG_LISTS",
@@ -382,29 +514,7 @@ fn a_loot_function_lists_the_loot_datas_item_tags() {
     ) {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("items.json"), r#"{"minecraft:stick":{}}"#).unwrap();
-    let defaults = sunrise_world::item_defaults::read(root.path()).unwrap();
-    let table = serde_json::json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick"}]}],
-        "modifier":{"type":"item_tag_lister:probe"}});
-    let files = vec![
-        (
-            "tags/lists:item/sticks".to_owned(),
-            vec![br#"{"values":["minecraft:stick"]}"#.to_vec()],
-        ),
-        (
-            "tags/lists:item/empty".to_owned(),
-            vec![br#"{"values":[]}"#.to_vec()],
-        ),
-        (
-            "tags/lists:item/Bad".to_owned(),
-            vec![br#"{"values":["minecraft:stick"]}"#.to_vec()],
-        ),
-        (
-            "loot_table/lists:probe".to_owned(),
-            vec![serde_json::to_vec(&table).unwrap()],
-        ),
-    ];
+    let generation = ingredient_generation(Some(&["minecraft:stick".to_owned()]));
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     with_mods(
         vec![ModEntry::new(
@@ -416,28 +526,142 @@ fn a_loot_function_lists_the_loot_datas_item_tags() {
             mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
                 .unwrap();
             mod_api::__private::resolve_items(["minecraft:stick"]).unwrap();
-            let loot = LootData::load_with_types(
-                root.path(),
-                &PackOverlay::new(&files),
-                &defaults,
-                crate::game::loot_types::capture(),
+            let drops = roll_tag_table(
+                &generation,
+                stick_table(serde_json::json!({"type": "item_tag_lister:probe"})),
             )
             .unwrap();
-            let drops = loot.roll("lists:probe", &mut LegacyRandom::new(0), 0.0, None, None);
             assert_eq!(drops.len(), 1, "the function ran and kept the stick");
         },
     );
+    assert_eq!(*seen.lock().unwrap(), [(None, None)]);
+}
+
+#[derive(Default)]
+struct BlockFluidTagReads {
+    tagged_block: Option<Vec<mod_api::Identifier>>,
+    untagged_block: Option<Vec<mod_api::Identifier>>,
+    class_member: Option<bool>,
+    tagged_fluid: Option<Vec<mod_api::Identifier>>,
+    untagged_fluid: Option<Vec<mod_api::Identifier>>,
+}
+
+struct BlockFluidTagReader(std::sync::Arc<std::sync::Mutex<Vec<BlockFluidTagReads>>>);
+#[mod_api::__subscriptions]
+impl Hooks for BlockFluidTagReader {
+    fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        r.register_loot_function_type(
+            &mod_api::Identifier::parse("block_fluid_tag_reader:probe").unwrap(),
+            BlockFluidTagReader(self.0.clone()),
+        );
+    }
+}
+
+impl mod_api::ModLootFunctionCodec for BlockFluidTagReader {
+    fn decode(&self, _: &serde_json::Value) -> Result<std::sync::Arc<dyn ModLootFunction>, String> {
+        Ok(std::sync::Arc::new(BlockFluidTagReader(self.0.clone())))
+    }
+}
+
+impl ModLootFunction for BlockFluidTagReader {
+    fn apply(
+        &self,
+        _: &mut mod_api::LootStackEditor<'_>,
+        context: &mut dyn LootTypeContext,
+    ) -> Result<(), String> {
+        let tags = context.tags();
+        let tagged_block = mod_api::__private::block_key("test:custom_fence").unwrap();
+        let untagged_block = mod_api::__private::block_key("test:plain_block").unwrap();
+        let tagged_fluid = mod_api::__private::fluid_key("test:custom_water").unwrap();
+        let untagged_fluid = mod_api::__private::fluid_key("test:plain_fluid").unwrap();
+        let class_fence = tags
+            .key(&mod_api::Identifier::parse("sunrise:class/fence").unwrap())
+            .unwrap()
+            .typed();
+        self.0.lock().unwrap().push(BlockFluidTagReads {
+            tagged_block: tags.block_tags(tagged_block),
+            untagged_block: tags.block_tags(untagged_block),
+            class_member: tags.block_in_tag(tagged_block, class_fence),
+            tagged_fluid: tags.fluid_tags(tagged_fluid),
+            untagged_fluid: tags.fluid_tags(untagged_fluid),
+        });
+        Ok(())
+    }
+}
+
+/// Item row `minecraft:stick` and block rows `test:custom_fence`, `test:plain_block`, with the fence in `test:fences` and `sunrise:class/fence`.
+fn block_class_generation() -> sunrise_game_data::tags::TagGeneration {
+    use sunrise_game_data::tags::{RegistrySource, TagGeneration, TagSources};
     let id = |text: &str| mod_api::Identifier::parse(text).unwrap();
+    let fence = vec![id("test:custom_fence")];
+    let blocks = ["test:custom_fence", "test:plain_block"];
+    let rows = std::iter::once((RowRegistry::ITEM, "minecraft:stick", 0)).chain(
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(row, name)| (RowRegistry::BLOCK, *name, row as u32)),
+    );
+    TagGeneration::bind_with_rows(
+        rows,
+        &TagSources {
+            item: RegistrySource {
+                ids: vec![id("minecraft:stick")],
+                tags: Vec::new(),
+            },
+            block: RegistrySource {
+                ids: blocks.iter().map(|name| id(name)).collect(),
+                tags: vec![
+                    (id("test:fences"), fence.clone()),
+                    (id("sunrise:class/fence"), fence),
+                ],
+            },
+            ..TagSources::default()
+        },
+    )
+}
+
+/// The generation's rows answer membership only, so block and fluid tag listings are `None` while class membership reads through.
+#[test]
+fn loot_function_reads_block_class_membership_and_gets_no_tag_listings() {
+    let generation = block_class_generation();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    with_mods(
+        vec![ModEntry::new(
+            "block_fluid_tag_reader",
+            Box::new(BlockFluidTagReader(seen.clone())),
+        )]
+        .into(),
+        || {
+            mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
+                .unwrap();
+            mod_api::__private::resolve_items(["minecraft:stick"]).unwrap();
+            mod_api::__private::resolve_block_keys(
+                ["test:custom_fence", "test:plain_block"],
+                |_| {
+                    let properties = std::collections::BTreeMap::new();
+                    sunrise_mod_runtime::block_definitions::BlockDefinition::new(&[&properties], 0)
+                        .map_err(|error| format!("{error:?}"))
+                },
+            )
+            .unwrap();
+            mod_api::__private::resolve_fluids(
+                &["test:custom_water", "test:plain_fluid"],
+                &sunrise_world::fluid::FluidKind::ALL.map(|kind| kind.name()),
+            )
+            .unwrap();
+            let drops = roll_tag_table(
+                &generation,
+                stick_table(serde_json::json!({"type": "block_fluid_tag_reader:probe"})),
+            )
+            .unwrap();
+            assert_eq!(drops.len(), 1, "the function ran and kept the stick");
+        },
+    );
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "the function ran once");
-    // The engine's own convention tags (`c:`) list beside the pack's, so assert the pack's.
-    let (stick_tags, names) = (seen[0].0.as_ref().unwrap(), seen[0].1.as_ref().unwrap());
-    assert!(stick_tags.contains(&id("lists:sticks")), "{stick_tags:?}");
-    assert!(!stick_tags.contains(&id("lists:empty")), "{stick_tags:?}");
-    assert!(names.contains(&id("lists:sticks")), "{names:?}");
-    assert!(names.contains(&id("lists:empty")), "{names:?}");
-    assert!(
-        names.iter().all(|name| !name.to_string().contains("Bad")),
-        "a file name that is not an identifier is skipped: {names:?}"
-    );
+    assert_eq!(seen[0].tagged_block, None);
+    assert_eq!(seen[0].untagged_block, None);
+    assert_eq!(seen[0].class_member, Some(true));
+    assert_eq!(seen[0].tagged_fluid, None);
+    assert_eq!(seen[0].untagged_fluid, None);
 }

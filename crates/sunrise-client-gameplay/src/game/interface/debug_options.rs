@@ -102,54 +102,54 @@ impl crate::game::ClientGame<'_> {
     /// `KeyboardHandler`'s F3+F6: closes the screen if it is open, else opens
     /// it over whatever screen yields (`canInterruptScreen`), closing that
     /// screen first.
-    pub fn toggle_debug_options(&mut self) {
+    pub fn toggle_debug_options(&mut self, lp: &mut crate::game::ClientTurn) {
         if self.client.screen == Screen::DebugOptions {
-            self.close_debug_options();
+            self.close_debug_options(lp);
             return;
         }
         if !debug_options_interrupts(self.client.screen, self.screen_over_playing()) {
             return;
         }
-        self.close_screen_behind_debug_options();
+        self.close_screen_behind_debug_options(lp);
         let mut search = EditBox::new(0.0, 0.0, (ROW_WIDTH / 3.0).floor(), 20.0);
         search.max_length = 32;
         self.client.debug_options = Some(DebugOptionsUi {
             search,
             scroll: Scroll::default(),
         });
-        self.set_screen(Screen::DebugOptions);
+        self.set_screen(lp, Screen::DebugOptions);
         self.client.pause_menu = true;
-        self.capture(false);
-        self.set_client_mining(None);
+        self.capture(lp, false);
+        self.set_client_mining(lp, None);
     }
     /// The interrupted screen's own close (`Screen.onClose`): the containers
     /// hand their state back and a mod's hooks hear of the screen going. A
     /// screen whose close only swaps the screen (stats, links, the pause menu)
     /// yields by being overwritten instead.
-    fn close_screen_behind_debug_options(&mut self) {
+    fn close_screen_behind_debug_options(&mut self, lp: &mut crate::game::ClientTurn) {
         match self.client.screen {
             Screen::Inventory => {
-                self.close_container_client();
+                self.close_container_client(lp);
                 self.client.pause_focus = None;
-                self.set_screen(Screen::Playing);
+                self.set_screen(lp, Screen::Playing);
                 self.client.pause_menu = true;
-                self.capture(true);
+                self.capture(lp, true);
             }
             Screen::Creative => {
                 self.clear_screen_focus();
-                self.common.carried = None;
-                self.set_screen_with(Screen::Playing, |g| g.close_creative_menu());
-                self.capture(true);
+                lp.common.pl.carried = None;
+                self.set_screen_with(lp, Screen::Playing, |g, lp| g.close_creative_menu(lp));
+                self.capture(lp, true);
             }
-            Screen::Mod => self.close_mod_screen(),
+            Screen::Mod => self.close_mod_screen(lp),
             _ => {}
         }
     }
     /// `Screen.onClose`: back to the title when no level is open, otherwise the game.
-    pub fn close_debug_options(&mut self) {
+    pub fn close_debug_options(&mut self, lp: &mut crate::game::ClientTurn) {
         self.client.debug_options = None;
-        self.set_screen(Screen::Playing);
-        self.capture(self.client.title.0.is_none());
+        self.set_screen(lp, Screen::Playing);
+        self.capture(lp, self.client.title.0.is_none());
     }
     /// The header's title row and warning (`init`'s vertical layout,
     /// centred in the header): the title's x, the row's top, the warning's
@@ -209,10 +209,22 @@ impl crate::game::ClientGame<'_> {
             .settings
             .save(&sunrise_gameplay_common::game::options_path());
     }
-    pub(in crate::game::client_side) fn draw_debug_options(&mut self, batch: &mut HudBatch) {
+    pub(in crate::game::client_side) fn draw_debug_options(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) {
         let Some(s) = self.client.debug_options.as_ref() else {
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
-            self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Background,
+            );
+            self.draw_screen_phase(
+                lp,
+                batch,
+                sunrise_client::screen_draw::RenderPhase::Foreground,
+            );
             return;
         };
         let (w, h) = (batch.width, batch.height);
@@ -223,10 +235,10 @@ impl crate::game::ClientGame<'_> {
             .0
             .as_ref()
             .map_or([w as u32, h as u32], |r| [r.config.width, r.config.height]);
-        self.draw_debug_overlay_under(batch, size);
+        self.draw_debug_overlay_under(lp, batch, size);
         let atlas = &self.client.gui.atlas;
-        let in_world = self.common.player.is_some();
-        ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
+        let in_world = lp.common.pl.player.is_some();
+        ui::menu_background_full(batch, atlas, w, h, in_world);
         let reduced = self.reduced_debug_info();
         let rows = rows(&self.client.registered_debug_entries.0, &s.search.value);
         let (top, bottom) = (HEADER, h - FOOTER);
@@ -240,7 +252,11 @@ impl crate::game::ClientGame<'_> {
         // The list's background and separators, then its clipped rows and scrollbar.
         ui::list_background(batch, atlas, top, bottom, in_world);
         ui::separators(batch, atlas, top, bottom, in_world);
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Background);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Background,
+        );
         let (title_x, header_top, lines) = self.debug_options_header(w);
         let gui_scale_label = self.debug_gui_scale_label();
         let s = self.client.debug_options.as_mut().unwrap();
@@ -375,7 +391,11 @@ impl crate::game::ClientGame<'_> {
                 tooltip = Some(Text::translate("options.debugGuiScale.tooltip", &[]));
             }
         }
-        self.draw_screen_phase(batch, sunrise_client::screen_draw::RenderPhase::Foreground);
+        self.draw_screen_phase(
+            lp,
+            batch,
+            sunrise_client::screen_draw::RenderPhase::Foreground,
+        );
         if let Some(tooltip) = tooltip {
             let lines = atlas.font.split(&tooltip, 200.0);
             ui::tooltip(batch, atlas, &lines, self.client.cursor);
@@ -385,6 +405,7 @@ impl crate::game::ClientGame<'_> {
     /// coordinate re-hit-testing (never touching the scrollbar or sibling controls).
     pub(in crate::game) fn debug_options_press_child(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         tag: u64,
         mapped_cursor: (f32, f32),
     ) -> bool {
@@ -411,7 +432,7 @@ impl crate::game::ClientGame<'_> {
                 if self.client.debug_entries.0.status(&path) == status_of {
                     return false;
                 }
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 self.client.debug_entries.0.set_status(&path, status_of);
                 true
             }
@@ -439,18 +460,18 @@ impl crate::game::ClientGame<'_> {
                         if self.client.debug_entries.0.is_using_profile(profile) {
                             return false;
                         }
-                        self.play_audio_button_click();
+                        self.play_audio_button_click(lp);
                         self.client.debug_entries.0.load_profile(profile);
                         true
                     }
                     2 => {
-                        self.play_audio_button_click();
+                        self.play_audio_button_click(lp);
                         self.cycle_debug_gui_scale(shift);
                         true
                     }
                     3 => {
-                        self.play_audio_button_click();
-                        self.close_debug_options();
+                        self.play_audio_button_click(lp);
+                        self.close_debug_options(lp);
                         true
                     }
                     _ => false,
@@ -461,7 +482,7 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// A left click: a status button, the search box, a footer button.
-    pub fn debug_options_click(&mut self) -> bool {
+    pub fn debug_options_click(&mut self, lp: &mut crate::game::ClientTurn) -> bool {
         let Some(mut s) = self.client.debug_options.take() else {
             return false;
         };
@@ -510,7 +531,7 @@ impl crate::game::ClientGame<'_> {
         self.client.debug_options = Some(s);
         if let Some((path, status)) = clicked {
             // OptionEntry.setValue.
-            self.play_audio_button_click();
+            self.play_audio_button_click(lp);
             self.client.debug_entries.0.set_status(&path, status);
             return true;
         }
@@ -530,16 +551,16 @@ impl crate::game::ClientGame<'_> {
                 if self.client.debug_entries.0.is_using_profile(profile) {
                     return search;
                 }
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 self.client.debug_entries.0.load_profile(profile);
             }
             2 => {
-                self.play_audio_button_click();
+                self.play_audio_button_click(lp);
                 self.cycle_debug_gui_scale(shift);
             }
             _ => {
-                self.play_audio_button_click();
-                self.close_debug_options();
+                self.play_audio_button_click(lp);
+                self.close_debug_options(lp);
             }
         }
         true
@@ -584,11 +605,12 @@ impl crate::game::ClientGame<'_> {
     /// A key the debug keys left: Escape closes, the rest edits the search.
     pub(in crate::game::client_side) fn debug_options_key(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: KeyCode,
         shortcut: Option<sunrise_client::clipboard::EditShortcut>,
     ) -> bool {
         if key == KeyCode::Escape {
-            self.close_debug_options();
+            self.close_debug_options(lp);
             return true;
         }
         let ctrl = self.has_control_down_with_quirk();

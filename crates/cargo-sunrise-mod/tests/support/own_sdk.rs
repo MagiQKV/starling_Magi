@@ -4,8 +4,12 @@
 use serde_json::Value;
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    sync::mpsc,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 /// One isolated scratch directory under `CARGO_TARGET_TMPDIR` with stub resources for
@@ -159,23 +163,105 @@ impl OwnSdkScratch {
         resources: &Path,
         extra_args: &[&str],
     ) -> Output {
-        let program = fs::read_to_string(installation.join(".program")).unwrap();
         let home = tempfile::tempdir_in(&self.root).unwrap();
+        self.dedicated(
+            installation,
+            home.path(),
+            game_dir,
+            resources,
+            &[],
+            extra_args,
+        )
+        .output()
+        .unwrap()
+    }
+
+    /// [`Self::start_dedicated`], placing `game_args` before `--dedicated` and killing a server after `limit`.
+    pub fn start_dedicated_within(
+        &self,
+        installation: &Path,
+        game_dir: &Path,
+        resources: &Path,
+        game_args: &[&str],
+        extra_args: &[&str],
+        limit: Duration,
+    ) -> Output {
+        let home = tempfile::tempdir_in(&self.root).unwrap();
+        let mut child = self
+            .dedicated(
+                installation,
+                home.path(),
+                game_dir,
+                resources,
+                game_args,
+                extra_args,
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (closed, ends) = mpsc::channel();
+        let stdout = drain(child.stdout.take().unwrap(), closed.clone());
+        let stderr = drain(child.stderr.take().unwrap(), closed);
+        // Both pipes close when the server ends.
+        let deadline = Instant::now() + limit;
+        let hung = (0..2).any(|_| {
+            ends.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_err()
+        });
+        if hung {
+            let _ = child.kill();
+        }
+        let output = Output {
+            status: child.wait().unwrap(),
+            stdout: stdout.join().unwrap(),
+            stderr: stderr.join().unwrap(),
+        };
+        assert!(
+            !hung,
+            "the dedicated server did not end within {limit:?} and was killed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn dedicated(
+        &self,
+        installation: &Path,
+        home: &Path,
+        game_dir: &Path,
+        resources: &Path,
+        game_args: &[&str],
+        extra_args: &[&str],
+    ) -> Command {
+        let program = fs::read_to_string(installation.join(".program")).unwrap();
         let mut command = Command::new(installation.join(program));
         command
             .arg("--game-dir")
             .arg(game_dir)
             .arg("--resources")
             .arg(resources)
+            .args(game_args)
             .arg("--dedicated")
             .args(extra_args)
-            .env("SUNRISE_HOME", home.path())
+            .env("SUNRISE_HOME", home)
             .env("SUNRISE_NO_AUDIO", "1")
             .env_remove("SUNRISE_SESSION_FILE");
         #[cfg(target_os = "linux")]
         command.env("LD_LIBRARY_PATH", installation);
-        command.output().unwrap()
+        command
     }
+}
+
+fn drain(mut pipe: impl Read + Send + 'static, closed: mpsc::Sender<()>) -> JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        let _ = closed.send(());
+        bytes
+    })
 }
 
 pub fn passed(output: Output) -> String {

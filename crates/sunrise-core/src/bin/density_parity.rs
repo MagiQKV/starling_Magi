@@ -187,7 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
         let line = line?;
-        let mut args = line.split_whitespace();
+        let mut args = line.split_whitespace(); // java-string: parity harness stdin, not vanilla text
         match args.next().ok_or("empty command")? {
             "constant" => {
                 samplers.push(Arc::new(ConstantSampler(float(&mut args)?)));

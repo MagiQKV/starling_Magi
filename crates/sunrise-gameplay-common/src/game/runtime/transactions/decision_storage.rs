@@ -1,21 +1,20 @@
 //! Action state belongs to the existing storage transaction, not a parallel
 //! transaction stack. The resource-free harness uses these same journal methods.
 use super::*;
-use sunrise_sim::join_seq::visibility::PassLease;
+use crate::game::transactions::AfterAt;
+use crate::game::transactions::SaveGateLease;
 
-/// A marker lives exactly as long as its transaction level. The existing save
-/// admission gate checks passes_settled(), including this lease. In particular
-/// commands.save.failed is still produced by the existing save-all command.
+/// A marker lives exactly as long as its transaction level; its lease holds `save_gate_settled()` false meanwhile.
 pub struct ActiveAction {
     pub menu: MenuId,
-    _save_gate: PassLease,
+    _save_gate: SaveGateLease,
 }
 
 impl ActiveAction {
     pub(super) fn new(menu: MenuId) -> Self {
         Self {
             menu,
-            _save_gate: PassLease::enter(),
+            _save_gate: SaveGateLease::enter(),
         }
     }
 }
@@ -96,13 +95,15 @@ impl Journal {
 /// a Host service or a second public transaction API. Stage 3 supplies route
 /// effects through the existing After variants and root publisher.
 pub trait ActionHost {
+    /// The turn the host's game runs on.
+    type Turn;
     fn identity(&self) -> Identity;
-    fn residence(&self, holder: EntityRef) -> Residence;
+    fn residence(&self, lp: &Self::Turn, holder: EntityRef) -> Residence;
     fn has_transaction(&self) -> bool;
     fn menu_busy(&self, menu: MenuId) -> bool;
-    fn open_action(&mut self, menu: MenuId) -> TransactionFrame;
+    fn open_action(&mut self, lp: &mut Self::Turn, menu: MenuId) -> TransactionFrame;
     fn action_is_current(&self, savepoint: TransactionFrame, menu: MenuId) -> bool;
-    fn close_action(&mut self, savepoint: TransactionFrame, commit: bool);
+    fn close_action(&mut self, lp: &mut Self::Turn, savepoint: TransactionFrame, commit: bool);
     fn journal(&mut self) -> &mut Journal;
     fn defer(&mut self, effect: Effect);
     fn decided(&mut self) {}
@@ -131,6 +132,7 @@ impl<'a, 'g, S: crate::game::SideGame<'g>> GameHost<'a, 'g, S> {
 }
 
 impl<'g, S: crate::game::SideGame<'g>> ActionHost for GameHost<'_, 'g, S> {
+    type Turn = crate::game::Turn<S::TurnSide>;
     fn identity(&self) -> Identity {
         let mut identity = self.identity;
         if let Some(world) = self.game.native_lifecycle.epoch() {
@@ -144,20 +146,21 @@ impl<'g, S: crate::game::SideGame<'g>> ActionHost for GameHost<'_, 'g, S> {
         identity
     }
 
-    fn residence(&self, holder: EntityRef) -> Residence {
+    fn residence(&self, lp: &Self::Turn, holder: EntityRef) -> Residence {
         if self.game.native_lifecycle.epoch() != Some(holder.epoch()) {
             return Residence::Missing;
         }
         // The body in place is the acting player's, whoever it is: it is here by being in place.
-        if self
-            .game
+        if lp
+            .common
+            .pl
             .player
             .as_ref()
-            .is_some_and(|body| u32::try_from(body.entity_id) == Ok(holder.id()))
+            .is_some_and(|body| u32::try_from(body.entity_id) == Ok(holder.id().get()))
         {
             return Residence::Found;
         }
-        self.game.side_entity_residence(holder)
+        self.game.side_entity_residence(lp, holder)
     }
 
     fn has_transaction(&self) -> bool {
@@ -171,8 +174,8 @@ impl<'g, S: crate::game::SideGame<'g>> ActionHost for GameHost<'_, 'g, S> {
             .any(|level| level.action.as_ref().is_some_and(|a| a.menu == menu))
     }
 
-    fn open_action(&mut self, menu: MenuId) -> TransactionFrame {
-        let frame = self.game.open_storage_transaction();
+    fn open_action(&mut self, lp: &mut Self::Turn, menu: MenuId) -> TransactionFrame {
+        let frame = self.game.open_storage_transaction(lp);
         self.game.transactions.last_mut().unwrap().action = Some(ActiveAction::new(menu));
         frame
     }
@@ -183,8 +186,8 @@ impl<'g, S: crate::game::SideGame<'g>> ActionHost for GameHost<'_, 'g, S> {
         })
     }
 
-    fn close_action(&mut self, savepoint: TransactionFrame, commit: bool) {
-        let _ = self.game.close_storage_frame(savepoint, commit);
+    fn close_action(&mut self, lp: &mut Self::Turn, savepoint: TransactionFrame, commit: bool) {
+        let _ = self.game.close_storage_frame(lp, savepoint, commit);
     }
 
     fn journal(&mut self) -> &mut Journal {
@@ -197,12 +200,12 @@ impl<'g, S: crate::game::SideGame<'g>> ActionHost for GameHost<'_, 'g, S> {
     }
 
     fn defer(&mut self, effect: Effect) {
+        // The effect names no level here; a routed action supplies its own.
         self.game
             .transactions
             .last_mut()
             .expect("effect needs transaction")
-            .after
-            .push(effect);
+            .push_after(AfterAt::Global, effect);
     }
 }
 

@@ -4,8 +4,9 @@ impl crate::game::ServerGame<'_> {
     #[inline(never)]
     pub(in crate::game) fn native_recipe_book_place(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         call: mod_api::__private::RecipeBookPlaceCall<'_>,
     ) {
-        self.fire_recipe_book_place(call);
+        self.fire_recipe_book_place(lp, call);
     }
 }

@@ -10,8 +10,8 @@ This neither hurts the target nor drops equipment, custom death drops, or experi
 
 ```rust,ignore
 let damage_type = Identifier::parse("minecraft:player_attack")?;
-let attacker = player.entity();
-let source = LootDamageSource::new(&damage_type, Some(attacker), Some(attacker));
+let attacker = player.body(host).map(PlayerBodyRef::entity);
+let source = LootDamageSource::new(&damage_type, attacker, attacker);
 let drops = entity.roll_death_loot(host, None, source, Some(player))?;
 ```
 

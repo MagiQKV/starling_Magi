@@ -29,7 +29,7 @@ pub(crate) mod item_resource_property_tests {
             });
         let rows = |text: &str| {
             text.lines()
-                .filter(|line| !line.trim().is_empty())
+                .filter(|line| !line.trim().is_empty()) // java-string: test NDJSON fixture, not vanilla text
                 .map(|line| serde_json::from_str::<Value>(line).unwrap())
                 .collect::<Vec<_>>()
         };
@@ -37,50 +37,71 @@ pub(crate) mod item_resource_property_tests {
         assert!(inputs.len() >= 41);
         assert_eq!(inputs.len(), expected.len());
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            // Authoritative tag reads are available only while a world is owned.
-            game.server.session_lock.0 =
-                Some(sunrise_sim::save::SessionLock::acquire(&game.server.save.0.root).unwrap());
-            for (input, expected) in inputs.iter().zip(&expected) {
-                assert_eq!(input["name"], expected["name"]);
-                let support::Outcome {
-                    item,
-                    material,
-                    values,
-                } = support::evaluate(game, input);
-                assert_eq!(&values, expected, "{}", input["name"]);
-                let stack = engine(&item, 1);
-                let definitions = &game.items().enchantments;
-                let props = definitions.props(&stack.item);
-                assert_eq!(
-                    game.use_duration(&stack),
-                    expected["use_duration"].as_i64().unwrap() as i32
-                );
-                assert_eq!(
-                    sunrise_sim::stations::is_damageable(game.items(), &stack),
-                    item.damageable(game)
-                );
-                assert_eq!(
-                    stack.has_foil(props.and_then(|value| value.glint)),
-                    item.foil(game)
-                );
-                assert_eq!(
-                    sunrise_sim::stations::rarity(
+            game.with_turn(|game, lp| {
+                // Authoritative tag reads are available only while a world is owned.
+                game.server
+                    .session
+                    .0
+                    .set_lock(sunrise_sim::save::SessionLock::acquire(&lp.lv.save.0.root).unwrap());
+                for (input, expected) in inputs.iter().zip(&expected) {
+                    assert_eq!(input["name"], expected["name"]);
+                    let support::Outcome {
+                        item,
+                        material,
+                        values,
+                    } = support::evaluate(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp },
+                        input,
+                    );
+                    assert_eq!(&values, expected, "{}", input["name"]);
+                    let stack = engine(&item, 1);
+                    let definitions = &game.items().enchantments;
+                    let props = definitions.props(&stack.item);
+                    let glint = props.and_then(|value| value.glint);
+                    let rarity = sunrise_sim::stations::rarity(
                         &stack,
-                        props.map_or("common", |value| value.rarity.as_str())
-                    ),
-                    item.rarity(game).as_str()
-                );
-                assert_eq!(
-                    sunrise_sim::stations::is_valid_repair_item(
+                        props.map_or("common", |value| value.rarity.as_str()),
+                    )
+                    .to_owned();
+                    let repairable_by_definition = sunrise_sim::stations::is_valid_repair_item(
                         definitions,
                         game.items(),
                         &stack,
-                        &engine(&material, 1)
-                    ),
-                    item.repairable(game, &material)
-                );
-            }
-            game.server.session_lock.0 = None;
+                        &engine(&material, 1),
+                    );
+                    assert_eq!(
+                        game.use_duration(lp, &stack),
+                        expected["use_duration"].as_i64().unwrap() as i32
+                    );
+                    assert_eq!(
+                        sunrise_sim::stations::is_damageable(game.items(), &stack),
+                        item.damageable(&sunrise_gameplay::game::server_side::ServerAt {
+                            g: game,
+                            lp
+                        })
+                    );
+                    assert_eq!(
+                        stack.has_foil(glint),
+                        item.foil(&sunrise_gameplay::game::server_side::ServerAt { g: game, lp })
+                    );
+                    assert_eq!(
+                        rarity,
+                        item.rarity(&sunrise_gameplay::game::server_side::ServerAtRef {
+                            g: game,
+                            lp: &*lp
+                        })
+                        .as_str()
+                    );
+                    assert_eq!(
+                        repairable_by_definition,
+                        item.repairable(
+                            &sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                            &material
+                        )
+                    );
+                }
+                game.server.session.0.clear_lock();
+            });
         });
     }
 }

@@ -288,11 +288,17 @@ impl Renderer {
                 count: outline_edges as u32,
                 strokes: if frame.outline_high_contrast { 2 } else { 1 },
             }));
-            post.set_clouds(pack_draws_clouds.then(|| pack_post::Clouds {
-                vertices: self.cloud_buffer.clone(),
-                group: self.cloud_group.clone(),
-                indices: self.indices.clone(),
-                quads: cloud_quads,
+            post.set_clouds(pack_draws_clouds.then(|| {
+                self.gpu_clouds
+                    .as_ref()
+                    .and_then(|g| g.pack_clouds(&self.cloud_group, &self.indices))
+                    .unwrap_or_else(|| pack_post::Clouds {
+                        vertices: self.cloud_buffer.clone(),
+                        group: self.cloud_group.clone(),
+                        indices: self.indices.clone(),
+                        quads: cloud_quads,
+                        indirect: None,
+                    })
             }));
             if let Some(wp) = world_primitives.as_ref() {
                 for &(name, value) in wp.pack_uniforms() {

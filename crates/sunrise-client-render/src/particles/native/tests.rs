@@ -68,8 +68,8 @@ impl Scene {
         let facts = BlockFacts {
             states: vec![],
             air: BlockStateId(0),
-            woods: HashMap::new(),
-            sign_texts: HashMap::new(),
+            woods: Default::default(),
+            sign_texts: Default::default(),
         };
         Self {
             world: World::new(BlockStateId(0), 0),
@@ -582,7 +582,7 @@ fn typed_factory_initializes_each_admitted_request_before_tick_and_can_decline()
             path,
             true,
             mod_api::ParticleMapCodec::new(
-                |fields, _| match fields.get(&"frame".into()) {
+                |fields, _| match fields.get_str("frame") {
                     Some(mod_api::Tag::Int(frame)) => {
                         u32::try_from(*frame).map_err(|err| err.to_string())
                     }

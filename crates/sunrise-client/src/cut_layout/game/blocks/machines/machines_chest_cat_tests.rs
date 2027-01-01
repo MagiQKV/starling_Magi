@@ -24,68 +24,85 @@ fn game<'a>(
     resources: &'a mut Option<Arc<sunrise_gameplay_common::game::Resources>>,
 ) -> sunrise_gameplay::game::game_tests::tests::TestServerGame<'a> {
     let mut fixture = server_game(resources);
-    let game = fixture.game_mut();
-    game.build_registries();
-    game.set_allow_commands(true);
-    for x in -1..=1 {
-        for z in -1..=1 {
-            let mut chunk = Chunk::empty(x, z);
-            chunk.lit = true;
-            game.world.chunks.insert((x, z), Arc::new(chunk));
-            game.block_ticks
-                .add_empty_chunk(BlockPos::new(x * 16, 0, z * 16).chunk())
-                .unwrap();
+    fixture.game_mut().with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        for x in -1..=1 {
+            for z in -1..=1 {
+                let mut chunk = Chunk::empty(x, z);
+                chunk.lit = true;
+                lp.common.lv.world.chunks.insert((x, z), Arc::new(chunk));
+                lp.common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(BlockPos::new(x * 16, 0, z * 16).chunk())
+                    .unwrap();
+            }
         }
-    }
-    game.player = Some(sunrise_sim::motion::PlayerMotion::new(
-        game.motion,
-        Vec3::new(8.5, 64.0, 8.5),
-    ));
-    for command in [
-        "forceload add 0 0",
-        "fill 0 63 0 15 63 15 stone",
-        "setblock 0 64 0 minecraft:chest{Items:[{Slot:0b,id:\"minecraft:stone\",count:64}]}",
-        "setblock 1 64 0 minecraft:comparator[facing=west]",
-        "setblock 2 64 0 minecraft:redstone_wire",
-    ] {
-        assert!(game.run_command(command), "{command}");
-    }
-    game.update_chunk_tickets();
-    assert!(
-        game.server
-            .chunk_ticking
-            .tickets
-            .levels()
-            .block_ticking(0, 0)
-    );
+        lp.common
+            .pl
+            .player
+            .set_live(sunrise_sim::motion::PlayerMotion::new(
+                game.motion,
+                Vec3::new(8.5, 64.0, 8.5),
+            ));
+        for command in [
+            "forceload add 0 0",
+            "fill 0 63 0 15 63 15 stone",
+            "setblock 0 64 0 minecraft:chest{Items:[{Slot:0b,id:\"minecraft:stone\",count:64}]}",
+            "setblock 1 64 0 minecraft:comparator[facing=west]",
+            "setblock 2 64 0 minecraft:redstone_wire",
+        ] {
+            assert!(game.run_command(lp, command), "{command}");
+        }
+        game.update_chunk_tickets(lp);
+        assert!(lp.lv.chunk_ticking.tickets.levels().block_ticking(0, 0));
+    });
     fixture
 }
 
 /// A block change beside the comparator, so it reads its input again, then
 /// the ticks that settle the comparator and the wire.
-fn poke(game: &mut sunrise_gameplay::game::ServerGame<'_>, block: &str) {
-    assert!(game.run_command(&format!(
-        "setblock {} {} {} {block}",
-        COMPARATOR.0,
-        COMPARATOR.1,
-        COMPARATOR.2 + 1
-    )));
+fn poke(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    block: &str,
+) {
+    assert!(game.run_command(
+        lp,
+        &format!(
+            "setblock {} {} {} {block}",
+            COMPARATOR.0,
+            COMPARATOR.1,
+            COMPARATOR.2 + 1
+        )
+    ));
     for _ in 0..4 {
-        game.world.game_time += 1;
-        game.update_chunk_tickets();
-        game.tick_blocks().unwrap();
+        game.level_data.game_time += 1;
+        game.update_chunk_tickets(lp);
+        game.tick_blocks(lp).unwrap();
     }
 }
 
-fn summon_cat(game: &mut sunrise_gameplay::game::ServerGame<'_>, sitting: bool) {
-    assert!(game.run_command(&format!(
-        "summon cat 0.5 65 0.5 {{Sitting:{}b,Tame:1b}}",
-        i8::from(sitting)
-    )));
+fn summon_cat(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    sitting: bool,
+) {
+    assert!(game.run_command(
+        lp,
+        &format!(
+            "summon cat 0.5 65 0.5 {{Sitting:{}b,Tame:1b}}",
+            i8::from(sitting)
+        )
+    ));
 }
 
-fn wire_power(game: &sunrise_gameplay::game::ServerGame<'_>) -> i32 {
-    let state = game.world.block(WIRE.0, WIRE.1, WIRE.2);
+fn wire_power(
+    game: &sunrise_gameplay::game::ServerGame<'_>,
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+) -> i32 {
+    let state = lp.common.lv.world.block(WIRE.0, WIRE.1, WIRE.2);
     let info = game
         .pack
         .assets
@@ -104,17 +121,22 @@ fn a_sitting_cat_silences_the_comparator_reading_a_chest() {
     let mut resources = None;
     let mut fixture = game(&mut resources);
     let game = fixture.game_mut();
-    poke(game, "glass");
-    assert_eq!(wire_power(&*game), 1, "a full chest reads 1");
+    game.with_turn(|game, lp| {
+        poke(game, lp, "glass");
+        assert_eq!(wire_power(&*game, lp), 1, "a full chest reads 1");
 
-    summon_cat(game, true);
-    poke(game, "stone");
-    assert_eq!(wire_power(&*game), 0, "a sitting cat blocks the chest");
+        summon_cat(game, lp, true);
+        poke(game, lp, "stone");
+        assert_eq!(wire_power(&*game, lp), 0, "a sitting cat blocks the chest");
 
-    // Standing the cat up gives the signal back.
-    assert!(game.run_command("data merge entity @e[type=minecraft:cat,limit=1] {Sitting:0b}"));
-    poke(game, "dirt");
-    assert_eq!(wire_power(&*game), 1, "a standing cat blocks nothing");
+        // Standing the cat up gives the signal back.
+        assert!(game.run_command(
+            lp,
+            "data merge entity @e[type=minecraft:cat,limit=1] {Sitting:0b}"
+        ));
+        poke(game, lp, "dirt");
+        assert_eq!(wire_power(&*game, lp), 1, "a standing cat blocks nothing");
+    });
 }
 
 #[test]
@@ -123,19 +145,21 @@ fn a_sitting_cat_leaves_the_hopper_and_the_menu_alone() {
     let mut resources = None;
     let mut fixture = game(&mut resources);
     let game = fixture.game_mut();
-    summon_cat(game, true);
-    assert!(
-        game.containers().view(CHEST, false).is_some(),
-        "a hopper's getContainer(.., true) ignores the cat"
-    );
-    assert!(
-        game.containers().view(CHEST, true).is_none(),
-        "the comparator's getContainer(.., false) combines to nothing"
-    );
-    assert!(
-        game.chest_menu_blocked(CHEST, "minecraft:chest"),
-        "a chest with a cat on it opens no menu"
-    );
+    game.with_turn(|game, lp| {
+        summon_cat(game, lp, true);
+        assert!(
+            game.containers(lp).view(CHEST, false).is_some(),
+            "a hopper's getContainer(.., true) ignores the cat"
+        );
+        assert!(
+            game.containers(lp).view(CHEST, true).is_none(),
+            "the comparator's getContainer(.., false) combines to nothing"
+        );
+        assert!(
+            game.chest_menu_blocked(lp, CHEST, "minecraft:chest"),
+            "a chest with a cat on it opens no menu"
+        );
+    });
 }
 
 #[test]
@@ -144,11 +168,17 @@ fn a_conductor_above_a_chest_still_silences_the_comparator() {
     let mut resources = None;
     let mut fixture = game(&mut resources);
     let game = fixture.game_mut();
-    poke(game, "glass");
-    assert_eq!(wire_power(&*game), 1);
-    assert!(game.run_command("setblock 0 65 0 stone"));
-    poke(game, "stone");
-    assert_eq!(wire_power(&*game), 0, "a conductor above blocks the chest");
+    game.with_turn(|game, lp| {
+        poke(game, lp, "glass");
+        assert_eq!(wire_power(&*game, lp), 1);
+        assert!(game.run_command(lp, "setblock 0 65 0 stone"));
+        poke(game, lp, "stone");
+        assert_eq!(
+            wire_power(&*game, lp),
+            0,
+            "a conductor above blocks the chest"
+        );
+    });
 }
 
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

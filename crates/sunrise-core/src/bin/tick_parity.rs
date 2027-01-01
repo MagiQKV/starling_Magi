@@ -1,6 +1,5 @@
 //! Original trace adapter for pinned vanilla scheduler comparisons.
 use std::{
-    collections::{HashMap, HashSet},
     error::Error,
     io::{self, BufRead, Write},
     str::{FromStr, SplitWhitespace},
@@ -52,12 +51,12 @@ fn scheduled(out: &mut impl Write, tick: ScheduledTick) -> io::Result<()> {
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let mut level = LevelTicks::default();
-    let mut detached = HashMap::<ChunkPos, ChunkTicks>::new();
-    let mut blocked = HashSet::new();
+    let mut detached = sunrise_core::fast_hash::FxHashMap::<ChunkPos, ChunkTicks>::default(); // LOOKUP
+    let mut blocked = sunrise_core::fast_hash::FxHashSet::default(); // LOOKUP
     let mut out = io::BufWriter::new(io::stdout().lock());
     for (line_number, line) in io::stdin().lock().lines().enumerate() {
         let line = line?;
-        let mut input = Input(line.split_whitespace());
+        let mut input = Input(line.split_whitespace()); // java-string: parity harness stdin, not vanilla text
         let operation = input.0.next().ok_or("empty command")?;
         writeln!(out, "command {} {}", line_number, operation)?;
         match operation {

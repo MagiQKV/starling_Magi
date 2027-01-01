@@ -36,7 +36,7 @@ use sunrise_core::fast_hash::FxHashMap;
 pub struct DecorationOrder {
     /// Looked up 24 times per chunk `blocked` is asked about, each time the
     /// streamer schedules decoration: a fast hasher, not SipHash.
-    rank: FxHashMap<(i32, i32), u64>,
+    rank: FxHashMap<(i32, i32), u64>, // LOOKUP
     next: u64,
 }
 
@@ -92,11 +92,12 @@ impl DecorationOrder {
 
     /// Forget the ranks `keep` rejects.
     pub fn retain(&mut self, mut keep: impl FnMut(i32, i32) -> bool) {
-        self.rank.retain(|&(x, z), _| keep(x, z));
+        self.rank.retain(|&(x, z), _| keep(x, z)); // ORDER-FREE: per-key predicate
     }
 
     /// Every ranked chunk, lowest rank first.
     pub fn ordered(&self) -> Vec<(i32, i32)> {
+        // ORDER-FREE: collected, then sorted by unique rank
         let mut all: Vec<_> = self.rank.iter().map(|(&k, &r)| (r, k)).collect();
         all.sort_unstable();
         all.into_iter().map(|(_, k)| k).collect()

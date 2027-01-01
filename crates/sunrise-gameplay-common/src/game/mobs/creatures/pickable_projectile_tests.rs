@@ -1,5 +1,6 @@
 use super::{pickable_projectile_hit, pickable_projectile_hitboxes};
 use sunrise_core::geometry::{Aabb, Vec3};
+use sunrise_core::random::LegacyRandom;
 use sunrise_items::items::EntityTypeTags;
 use sunrise_sim::mobs::Who;
 use sunrise_sim::projectiles::{Hit, Projectile, ProjectileKind, ProjectileWorld};
@@ -47,8 +48,14 @@ const VANILLA: [&str; 3] = [
     "minecraft:breeze_wind_charge",
 ];
 
+/// A fireball of `kind` standing at `at`, paired with that position.
+fn fireball_at(kind: ProjectileKind, at: Vec3, dir: [f64; 3]) -> (Vec3, Projectile) {
+    let mut velocity = Vec3::ZERO;
+    (at, Projectile::fireball(kind, at, None, dir, &mut velocity))
+}
+
 /// Which of `list` another projectile (the one at 0) can strike under `tags`.
-fn struck_under(list: &[Projectile], tags: &EntityTypeTags) -> Vec<usize> {
+fn struck_under(list: &[(Vec3, Projectile)], tags: &EntityTypeTags) -> Vec<usize> {
     let alive = vec![true; list.len()];
     pickable_projectile_hitboxes(list, &alive, 0, tags)
         .iter()
@@ -60,7 +67,7 @@ fn struck_under(list: &[Projectile], tags: &EntityTypeTags) -> Vec<usize> {
 }
 
 /// Which of `list` another projectile (the one at 0) can strike under vanilla's tag.
-fn struck(list: &[Projectile]) -> Vec<usize> {
+fn struck(list: &[(Vec3, Projectile)]) -> Vec<usize> {
     struck_under(list, &redirectable(&VANILLA))
 }
 
@@ -71,11 +78,14 @@ fn struck(list: &[Projectile]) -> Vec<usize> {
 #[test]
 fn a_ghast_fireball_is_pickable_like_a_wind_charge() {
     let at = Vec3::new(0.0, 100.0, 0.0);
-    let fired = |kind| Projectile::fireball(kind, at, None, [1.0, 0.0, 0.0]);
+    let fired = |kind| fireball_at(kind, at, [1.0, 0.0, 0.0]);
     let mut stuck = fired(ProjectileKind::LargeFireball { power: 1 });
-    stuck.stuck = true;
+    stuck.1.stuck = true;
     let list = vec![
-        Projectile::new(ProjectileKind::EnderPearl, at, Some(Who::Player)),
+        (
+            at,
+            Projectile::new(ProjectileKind::EnderPearl, at, Some(Who::Player)),
+        ),
         fired(ProjectileKind::LargeFireball { power: 1 }),
         fired(ProjectileKind::WindCharge),
         fired(ProjectileKind::BreezeWindCharge),
@@ -90,9 +100,12 @@ fn a_ghast_fireball_is_pickable_like_a_wind_charge() {
 #[test]
 fn a_data_packs_tag_decides_which_projectiles_are_struck() {
     let at = Vec3::new(0.0, 100.0, 0.0);
-    let fired = |kind| Projectile::fireball(kind, at, None, [1.0, 0.0, 0.0]);
+    let fired = |kind| fireball_at(kind, at, [1.0, 0.0, 0.0]);
     let list = vec![
-        Projectile::new(ProjectileKind::EnderPearl, at, Some(Who::Player)),
+        (
+            at,
+            Projectile::new(ProjectileKind::EnderPearl, at, Some(Who::Player)),
+        ),
         fired(ProjectileKind::WindCharge),
         fired(ProjectileKind::SmallFireball),
     ];
@@ -113,19 +126,14 @@ fn a_data_packs_tag_decides_which_projectiles_are_struck() {
 /// then turns the fireball), where it used to fly on through.
 #[test]
 fn a_pearl_thrown_through_a_ghast_fireball_strikes_it() {
-    let mut pearl = Projectile::new(
-        ProjectileKind::EnderPearl,
-        Vec3::new(0.0, 100.0, 0.0),
-        Some(Who::Player),
-    );
-    pearl.core.velocity = Vec3::new(1.5, 0.0, 0.0);
-    let fireball = Projectile::fireball(
+    let start = Vec3::new(0.0, 100.0, 0.0);
+    let pearl = Projectile::new(ProjectileKind::EnderPearl, start, Some(Who::Player));
+    let fireball = fireball_at(
         ProjectileKind::LargeFireball { power: 1 },
         Vec3::new(1.0, 99.5, 0.0),
-        None,
         [0.0, 0.0, 1.0],
     );
-    let list = vec![pearl, fireball];
+    let list = vec![(start, pearl), fireball];
     let alive = vec![true; list.len()];
     let world = Open(pickable_projectile_hitboxes(
         &list,
@@ -133,8 +141,10 @@ fn a_pearl_thrown_through_a_ghast_fireball_strikes_it() {
         0,
         &redirectable(&VANILLA),
     ));
-    let mut pearl = list[0].clone();
-    let (keep, hit) = pearl.tick(&world);
+    let mut pearl = list[0].1.clone();
+    let (mut position, mut velocity) = (start, Vec3::new(1.5, 0.0, 0.0));
+    let mut random = LegacyRandom::new(0);
+    let (keep, hit) = pearl.tick(&world, &mut position, &mut velocity, &mut random);
     assert!(!keep, "the pearl is spent on the hit");
     match hit {
         Hit::Entity {

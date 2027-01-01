@@ -145,7 +145,7 @@ Side-specific state now lives on `.server` (for `ServerGame<'_>`) or `.client` (
 | `game.side.<field>` in a client helper | `game.client.<field>` |
 | `game.<common_field>` borrowed alongside `game.side.<field>` | `game.common.<common_field>` alongside `game.server.<field>` (or `game.client.<field>`) |
 
-Plain reads and writes of shared fields (such as `game.clock.rate()` or `game.world.game_time`) still work through `Deref`/`DerefMut` to `CommonGame<'_>`. Whenever a helper borrows a shared field at the same time as `game.server` or `game.client`, qualify the shared field explicitly with `game.common.` so Rust sees disjoint field borrows.
+Plain reads and writes of shared fields (such as `game.clock.rate()` or `game.lv.world.game_time`) still work through `Deref`/`DerefMut` to `CommonGame<'_>`. Whenever a helper borrows a shared field at the same time as `game.server` or `game.client`, qualify the shared field explicitly with `game.common.` so Rust sees disjoint field borrows.
 
 For helper files whose side is known, the `.side.` rewrite is mechanical:
 

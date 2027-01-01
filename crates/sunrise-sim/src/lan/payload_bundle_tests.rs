@@ -214,7 +214,7 @@ fn play_bundle_refusals_are_atomic_and_refund_rollback() {
         );
 
         // Backpressure when the pending reservation budget cannot fit the whole bundle.
-        let near_cap = super::io_pool::MAX_PENDING - 100;
+        let near_cap = super::io_pool::PENDING_CAP - 100;
         sender.pending.store(near_cap, Ordering::SeqCst);
         assert_eq!(
             prepare_raw(&endpoint, &epoch, &[(&a, &[1])]).err(),

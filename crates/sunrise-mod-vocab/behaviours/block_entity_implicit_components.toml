@@ -1,0 +1,32 @@
+version = 1
+doc = """\
+A mod block entity type can map a top-level NBT key to an item data component ID with \
+`BlockEntityTypeBuilder::implicit_component(key, component)`, carrying the same NBT value in both \
+directions (`collectImplicitComponents`, `applyImplicitComponents`, and `removeComponentsFromTag`). \
+When collected onto an item (Ctrl + Pick Block or `minecraft:copy_components` loot), each mapped \
+key is removed from `minecraft:block_entity_data` and emitted as that component, overriding any \
+same-named entry in the block entity's `components` patch, clearing that entry when the key is \
+absent, and omitting the patch entry when the value equals the item prototype's default. When the \
+item is placed, the component value (falling back to the item prototype's default unless removed \
+with `!<component>`) is written back to the mapped NBT key instead of staying in the block \
+entity's `components` patch, and marks placement as having loaded custom data when it changes the \
+block entity. Vanilla block entity types ignore declared mappings.
+
+`apply_implicit_components` adds a server-only callback on item placement, after the item's block \
+entity data is merged and the mappings are written and before `on_placed`; a predicting client \
+applies the mappings only. Component IDs it queries are left out of the `components` patch. \
+`collect_implicit_components` adds a callback on every collection path that reads only the saved \
+data and may set or remove components. `remove_components_from_tag` names extra keys Ctrl + Pick \
+Block strips from `minecraft:block_entity_data`: none by default, besides the mapped keys."""
+tests = [
+  "crates/sunrise-sim/src/block_entity_item.rs::a_mod_types_declared_components_leave_its_data_and_override_extras",
+  "crates/sunrise-sim/src/block_entity_item.rs::a_placed_mod_item_gives_back_declared_components_and_says_so",
+  "crates/sunrise-sim/src/block_entity_item.rs::a_prototype_default_and_a_removal_decide_a_declared_component",
+  "crates/sunrise-sim/src/block_entity_item.rs::vanilla_types_ignore_a_declared_mapping",
+  "crates/sunrise-sim/src/block_entity_item.rs::hook_collect_overrides_and_removes_components",
+  "crates/sunrise-sim/src/block_entity_item.rs::hook_reads_after_merge_and_leaves_unconsumed_components",
+  "crates/sunrise-mod-vocab/src/block/block_entity_type.rs::lookup_tracks_queries_and_respects_removals",
+  "crates/sunrise-client/src/cut_layout/game/native_hooks/block_entity_tick/tests.rs::implicit_components_place_reload_pick_and_copy",
+  "crates/sunrise-client/src/cut_layout/game/native_hooks/block_entity_tick/tests.rs::implicit_components_meal_inventory_round_trip",
+  "crates/sunrise-client/src/cut_layout/game/native_hooks/block_entity_tick/tests.rs::implicit_components_panic_isolation",
+]

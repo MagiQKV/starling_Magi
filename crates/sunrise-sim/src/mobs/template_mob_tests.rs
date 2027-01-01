@@ -1,11 +1,29 @@
 //! Living content types built through `mod_content::resource_root` and ticked
 //! in a mob world: class behaviour follows the template, tags follow the type id.
 use super::world::test_player;
-use super::{Mob, MobEvent, MobTypes, MobWorld, Species, Who};
+use super::{Mob, MobEvent, MobTypes, MobWorld, Species, TestMob, Who};
+use crate::store::base::BaseFlags;
 use mod_api::Side;
 use std::{path::PathBuf, sync::Arc};
 use sunrise_core::geometry::Vec3;
 use sunrise_mod_package::{Package, content::Content, enabled::EnabledMods};
+
+/// Every entity type the fixtures' `ruby` mod declares, frozen into the registry once.
+const RUBY_ENTITY_TYPES: [&str; 4] = ["ruby:archer", "ruby:diver", "ruby:tagged", "ruby:untagged"];
+
+fn register_ruby_entity_types() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        mod_api::__private::resolve_entity_types(
+            mod_api::__private::entity_types::VANILLA_NAMES
+                .iter()
+                .copied()
+                .chain(RUBY_ENTITY_TYPES),
+            |_| None,
+        )
+        .unwrap();
+    });
+}
 
 /// Load the mod `ruby` with these files in a world whose chunks hold `build`'s blocks.
 fn fixture(
@@ -13,6 +31,7 @@ fn fixture(
     build: impl FnOnce(&mut crate::world::World, &sunrise_world::registry::BlockRegistry),
     run: impl FnOnce(&MobWorld, &MobTypes),
 ) {
+    register_ruby_entity_types();
     let base = std::env::var_os("SUNRISE_TEST_RESOURCES")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -68,9 +87,9 @@ fn arena(
     }
 }
 
-fn mob(types: &MobTypes, id: &str, at: Vec3) -> Mob {
-    let mut mob = Mob::new(1, Arc::new(types.types[id].clone()), at, 0.0);
-    mob.ground.on_ground = true;
+fn mob(types: &MobTypes, id: &str, at: Vec3) -> TestMob {
+    let mut mob = TestMob::new(1, Arc::new(types.types[id].clone()), at, 0.0);
+    mob.base.flags.insert(BaseFlags::ON_GROUND);
     mob
 }
 
@@ -123,7 +142,10 @@ fn a_mod_type_on_the_skeleton_draws_and_shoots_an_arrow() {
                 m.tick(&w, level, &mut events);
                 drew |= m.extra.using_item > 0;
                 for e in events {
-                    if let MobEvent::BowShot { mob, arrow, weapon } = e {
+                    if let MobEvent::BowShot {
+                        mob, arrow, weapon, ..
+                    } = e
+                    {
                         assert_eq!((mob, weapon.item.as_ref()), (1, "minecraft:bow"));
                         shot.get_or_insert(arrow);
                         shots_at = tick;
@@ -186,7 +208,7 @@ fn a_mod_type_on_the_drowned_swims_and_fights_in_water() {
             w.player = Some(test_player(player));
             let run = |id: &str| {
                 let mut m = mob(types, id, Vec3::new(5.5, 58.0, 5.5));
-                m.ground.on_ground = false;
+                m.base.flags.remove(BaseFlags::ON_GROUND);
                 let mut test_level = crate::health::TestLevel::new(0);
                 let level = &mut test_level.level();
                 let mut swam = false;
@@ -198,7 +220,10 @@ fn a_mod_type_on_the_drowned_swims_and_fights_in_water() {
                 (m, swam)
             };
             let (m, swam) = run("ruby:diver");
-            assert!(m.fluids.in_water, "it stays in the water");
+            assert!(
+                m.base.flags.contains(BaseFlags::IN_WATER),
+                "it stays in the water"
+            );
             assert!(swam, "it swims (Drowned.setSwimming)");
             assert_eq!(m.ai.target, Some(Who::Player));
             let (vanilla_mob, vanilla_swam) = run("minecraft:drowned");
@@ -256,7 +281,7 @@ fn sunlight_ignition_follows_entity_type_tags() {
                 ("minecraft:husk", false),
             ] {
                 let mut m = mob(types, id, Vec3::new(8.5, 64.0, 8.5));
-                m.no_ai = true;
+                m.synced.set_no_ai(true);
                 m.random = sunrise_core::random::LegacyRandom::new(3);
                 let mut test_level = crate::health::TestLevel::new(0);
                 let level = &mut test_level.level();
@@ -268,12 +293,15 @@ fn sunlight_ignition_follows_entity_type_tags() {
                 assert_eq!(ignited, burns, "daylight ignition of {id}");
 
                 if id == "ruby:untagged" {
-                    let health = m.health;
-                    m.ignite_for_ticks(20);
-                    assert!(m.fire_ticks > 0);
+                    let health = m.synced.health();
+                    m.mob.ignite_for_ticks(&mut m.base, &mut m.synced, 20);
+                    assert!(m.base.fire_ticks > 0);
                     m.tick(&day, level, &mut events);
                     assert!(m.is_on_fire());
-                    assert!(m.health < health, "ordinary fire still damages {id}");
+                    assert!(
+                        m.synced.health() < health,
+                        "ordinary fire still damages {id}"
+                    );
                 }
             }
         },

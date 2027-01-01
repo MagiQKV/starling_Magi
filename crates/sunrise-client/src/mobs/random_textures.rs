@@ -16,10 +16,11 @@
 
 use super::random_texture_choice::{RandomTextureChoice, RandomTextureSeen, RandomTextureWeather};
 use super::render::DYE_NAMES;
-use super::{Mob, Species};
+use super::{Mob, MobSyncedRef, Species};
 use std::sync::atomic::Ordering;
 use sunrise_optifine::random::{self, Block, Facts, Weather};
 use sunrise_optifine::random_textures::RandomTextures;
+use sunrise_sim::store::base::EntityBase;
 
 /// Where the mob was when the client first saw it.
 #[derive(Clone, Debug)]
@@ -74,9 +75,9 @@ pub fn due(choice: &mut Choice, textures: &RandomTextures, stagger: u32) -> bool
 
 /// An entity's seed from the UUID ints the client keeps (`UUIDUtil.uuidToIntArray`, most
 /// significant first); its entity id when the UUID is unknown.
-pub fn seed(m: &Mob, uuid: Option<[i32; 4]>) -> i32 {
+pub fn seed(base: &EntityBase, uuid: Option<[i32; 4]>) -> i32 {
     let long = |hi: i32, lo: i32| (i64::from(hi) << 32) | i64::from(lo as u32);
-    uuid.map_or(m.core.id as i32, |u| {
+    uuid.map_or(base.id.get() as i32, |u| {
         random::seed(long(u[0], u[1]), long(u[2], u[3]))
     })
 }
@@ -86,6 +87,7 @@ pub fn seed(m: &Mob, uuid: Option<[i32; 4]>) -> i32 {
 /// later calls keep that.
 pub fn choose(
     m: &mut Mob,
+    synced: MobSyncedRef<'_>,
     textures: &RandomTextures,
     names: Vec<String>,
     seen: Option<Seen>,
@@ -121,15 +123,19 @@ pub fn choose(
                 .as_str();
             (format!("minecraft:{name}"), m.extra.villager_level.max(1))
         });
+    let custom_name = synced
+        .custom_name()
+        .and_then(sunrise_sim::entity_nbt::decode_custom_name_text)
+        .map(|text| text.plain());
     let facts = Facts {
         biome: seen.biome.as_deref(),
         y: Some(seen.y),
         blocks: &blocks,
-        name: m.custom_name.as_deref(),
+        name: custom_name.as_deref(),
         profession: profession.as_ref().map(|(p, level)| (p.as_str(), *level)),
         color: color(m),
         baby: Some(m.is_baby()),
-        health: Some((m.health, super::finalize::max_health(m))),
+        health: Some((synced.health(), super::finalize::max_health(m))),
         moon_phase: Some(seen.moon_phase),
         day_time: Some(seen.day_time),
         weather: Some(from_portable_weather(seen.weather)),
@@ -232,7 +238,13 @@ mod tests {
     fn mob(species: Species) -> Mob {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
         Arc::make_mut(&mut kind).species = species;
-        Mob::new(1, kind, Vec3::ZERO, 0.0)
+        Mob::new(kind, 0.0)
+    }
+
+    fn base_of(m: &Mob) -> EntityBase {
+        let id = mod_api::EntityId::new(1).expect("a test mob's id is not zero");
+        let max_air = sunrise_sim::store::base::DEFAULT_MAX_AIR;
+        EntityBase::new(id, m.kind.type_key, [0; 4], Vec3::ZERO, max_air)
     }
 
     /// No custom models.
@@ -244,8 +256,9 @@ mod tests {
         seed: i32,
     ) {
         let render = fixture.render();
-        let names = super::super::render::drawn_textures(m, &render);
-        choose(m, textures, names, seen, seed);
+        let work = crate::mobs::MobSyncedWork::for_mob(m, None);
+        let names = super::super::render::drawn_textures(m, &base_of(m), work.read(), &render);
+        choose(m, work.read(), textures, names, seen, seed);
     }
 
     fn data() -> Fixture {
@@ -325,9 +338,10 @@ mod tests {
         );
         let data = data();
         let mut m = mob(Species::Sheep);
+        let base = base_of(&m);
         assert_eq!(texture(&m, &t, SHEEP), None, "not chosen yet");
         // Entity 1: chosen at first sight, then 1 tick later (the stagger), then every 20.
-        assert!(due(&mut m.random_textures, &t, m.core.id));
+        assert!(due(&mut m.random_textures, &t, base.id.get()));
         m.extra.color = 14; // red
         choose_for_test(&mut m, &t, &data, Some(seen("minecraft:plains")), 0);
         let sheep3 = variant("entity/sheep/sheep3");
@@ -353,7 +367,7 @@ mod tests {
             ],
         );
         assert_eq!(texture(&m, &reloaded, SHEEP), None);
-        assert!(due(&mut m.random_textures, &reloaded, m.core.id));
+        assert!(due(&mut m.random_textures, &reloaded, base.id.get()));
         choose_for_test(&mut m, &reloaded, &data, None, 0);
         assert_eq!(texture(&m, &reloaded, SHEEP), Some(sheep2.as_str()));
     }
@@ -366,7 +380,15 @@ mod tests {
             fn mob_tables(&self) -> ClientMobRender<'_> {
                 self.0.render()
             }
-            fn equipment_layers(&self, mob: &Mob) -> Vec<render::Layer> {
+            fn render_offset(
+                &self,
+                m: &Mob,
+                base: &sunrise_sim::store::base::EntityBase,
+                alpha: f32,
+            ) -> glam::DVec3 {
+                self.0.render().render_offset(m, base, alpha)
+            }
+            fn equipment_layers(&self, mob: &Mob, _: MobSyncedRef<'_>) -> Vec<render::Layer> {
                 if mob
                     .extra
                     .slot_stack(sunrise_items::equipment::CHEST)
@@ -397,8 +419,16 @@ mod tests {
             sunrise_items::equipment::CHEST,
             Some(crate::items::ItemStack::new("test:custom_equipment", 1)),
         );
-        let names = render::drawn_textures(&m, &source);
-        choose(&mut m, &textures, names, Some(seen("minecraft:plains")), 0);
+        let work = crate::mobs::MobSyncedWork::for_mob(&m, None);
+        let names = render::drawn_textures(&m, &base_of(&m), work.read(), &source);
+        choose(
+            &mut m,
+            work.read(),
+            &textures,
+            names,
+            Some(seen("minecraft:plains")),
+            0,
+        );
         let expected = variant("entity/equipment/humanoid/iron3");
         assert_eq!(
             texture(&m, &textures, "entity/equipment/humanoid/iron"),
@@ -632,11 +662,11 @@ mod tests {
 
     #[test]
     fn seeds_from_uuid_ints() {
-        let m = mob(Species::Sheep);
+        let base = base_of(&mob(Species::Sheep));
         // new UUID(1, 2).hashCode() = 3.
-        assert_eq!(seed(&m, Some([0, 1, 0, 2])), 3);
+        assert_eq!(seed(&base, Some([0, 1, 0, 2])), 3);
         // The low int is unsigned: UUID(0x00000000ffffffff, 0).hashCode() = 0 ^ 0xffffffff.
-        assert_eq!(seed(&m, Some([0, -1, 0, 0])), -1);
-        assert_eq!(seed(&m, None), 1, "the entity id");
+        assert_eq!(seed(&base, Some([0, -1, 0, 0])), -1);
+        assert_eq!(seed(&base, None), 1, "the entity id");
     }
 }

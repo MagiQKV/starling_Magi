@@ -55,11 +55,15 @@ capabilities = ["registries"]
     });
     mod_api::testing::engine_platform::with_mods(Arc::from([]), || {
         fixture::with_game_role(root.clone(), role, |game| {
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.build_registries();
-            game.set_difficulty_forced(0);
+            game.with_turn(|game, lp| {
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                game.build_registries();
+                game.set_difficulty_forced(lp, 0);
+            });
             test(game);
         });
     });

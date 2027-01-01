@@ -2,20 +2,30 @@
 impl SideOps for crate::game::server_side::ServerState {
     type Game<'g> = crate::game::ServerGame<'g>;
 
-    fn side_process_level_events(game: &mut Self::Game<'_>) -> Result<()> {
-        game.server_process_level_events()
+    fn side_process_level_events(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+    ) -> Result<()> {
+        game.server_process_level_events(lp)
     }
-    fn side_level_event_at(game: &mut Self::Game<'_>, id: i32, pos: [i32; 3], data: i32) {
+    fn side_level_event_at(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        id: i32,
+        pos: [i32; 3],
+        data: i32,
+    ) {
         {
-            game.server_level_event_at(id, pos, data);
+            game.server_level_event_at(lp, id, pos, data);
         }
     }
-    fn side_update_world(game: &mut Self::Game<'_>) {
+    fn side_update_world(lp: &mut crate::game::server_side::ServerTurn, game: &mut Self::Game<'_>) {
         {
-            game.server_update_world();
+            game.server_update_world(lp);
         }
     }
     fn side_post_block_game_event(
+        lp: &mut crate::game::server_side::ServerTurn,
         game: &mut Self::Game<'_>,
         event: &'static str,
         pos: [i32; 3],
@@ -23,80 +33,119 @@ impl SideOps for crate::game::server_side::ServerState {
         state: Option<BlockStateId>,
     ) {
         {
-            game.server_post_block_game_event(event, pos, actor, state);
+            game.server_post_block_game_event(lp, event, pos, actor, state);
         }
     }
     fn side_post_game_event(
+        lp: &mut crate::game::server_side::ServerTurn,
         game: &mut Self::Game<'_>,
         event: &'static str,
         pos: [f64; 3],
         ctx: SculkContext,
     ) {
         {
-            game.server_post_game_event(event, pos, ctx);
+            game.server_post_game_event(lp, event, pos, ctx);
         }
     }
     fn side_sculk_actor(game: &Self::Game<'_>) -> Option<Who> {
         game.server_sculk_actor()
     }
     fn side_tick_bell(
+        lp: &mut crate::game::server_side::ServerTurn,
         game: &mut Self::Game<'_>,
         pos: [i32; 3],
         tags: &sunrise_items::items::EntityTypeTags,
     ) {
         {
-            game.server_tick_bell(pos, tags);
+            game.server_tick_bell(lp, pos, tags);
         }
     }
-    fn side_award_stat(game: &mut Self::Game<'_>, category: &str, item: &str, amount: i32) {
+    fn side_award_stat(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        category: &str,
+        item: &str,
+        amount: i32,
+    ) {
         {
-            game.server_award_stat(category, item, amount);
+            game.server_award_stat(lp, category, item, amount);
         }
     }
-    fn side_award_custom_stat(game: &mut Self::Game<'_>, key: &str, amount: i32) {
+    fn side_award_custom_stat(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        key: &str,
+        amount: i32,
+    ) {
         {
-            game.server_award_custom_stat(key, amount);
+            game.server_award_custom_stat(lp, key, amount);
         }
     }
-    fn side_container_changed(game: &mut Self::Game<'_>, key: (i32, i32, i32)) {
+    fn side_container_changed(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        key: (i32, i32, i32),
+    ) {
         {
-            game.server_container_changed(key);
+            game.server_container_changed(lp, key);
         }
     }
     fn side_tx_close_storage_transaction(
+        lp: &mut crate::game::server_side::ServerTurn,
         game: &mut Self::Game<'_>,
         commit: bool,
     ) -> Option<transactions::StorageSettlement> {
-        game.server_tx_close_storage_transaction(commit)
+        game.server_tx_close_storage_transaction(lp, commit)
     }
-    fn side_tx_run_after(game: &mut Self::Game<'_>, after: transactions::After) {
+    fn side_tx_run_after(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        after: transactions::After,
+    ) {
         {
-            game.server_tx_run_after(after);
+            game.server_tx_run_after(lp, after);
         }
     }
     fn side_tx_container_change_effect(
+        lp: &crate::game::server_side::ServerTurn,
         game: &Self::Game<'_>,
         pos: (i32, i32, i32),
         holder: Option<BlockEntityIdentity>,
     ) -> transactions::After {
-        game.server_tx_container_change_effect(pos, holder)
+        game.server_tx_container_change_effect(lp, pos, holder)
     }
-    fn side_tx_journal_player(game: &mut Self::Game<'_>, uuid: u128) {
+    fn side_tx_journal_player(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        uuid: u128,
+    ) {
         {
-            game.server_tx_journal_player(uuid);
+            game.server_tx_journal_player(lp, uuid);
         }
     }
-    fn side_tx_invalidate_placement_hopper(game: &mut Self::Game<'_>, pos: (i32, i32, i32)) {
-        game.server.hoppers.remove(&pos);
+    fn side_tx_invalidate_placement_hopper(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        pos: (i32, i32, i32),
+    ) {
+        lp.lv.hoppers.remove(&pos);
     }
-    fn side_tx_journal_block_entity(game: &mut Self::Game<'_>, pos: (i32, i32, i32)) {
+    fn side_tx_journal_block_entity(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        pos: (i32, i32, i32),
+    ) {
         {
-            game.server_tx_journal_block_entity(pos);
+            game.server_tx_journal_block_entity(lp, pos);
         }
     }
-    fn side_tx_journal_menus(game: &mut Self::Game<'_>, player: mod_api::PlayerRef) {
+    fn side_tx_journal_menus(
+        lp: &mut crate::game::server_side::ServerTurn,
+        game: &mut Self::Game<'_>,
+        player: mod_api::PlayerRef,
+    ) {
         {
-            game.server_tx_journal_menus(player);
+            game.server_tx_journal_menus(lp, player);
         }
     }
 }

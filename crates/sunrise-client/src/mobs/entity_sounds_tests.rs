@@ -1,9 +1,25 @@
 use super::*;
-use crate::mobs::{Damage, DamageKind, Mob, MobEvent, MobTypes, MobWorld};
+use crate::mobs::{Damage, DamageKind, Mob, MobEvent, MobSyncedWork, MobTypes, MobWorld};
 use mod_api::Side;
 use std::{path::PathBuf, sync::Arc};
 use sunrise_core::geometry::Vec3;
 use sunrise_mod_package::{Package, content::Content, enabled::EnabledMods};
+use sunrise_sim::store::base::{BaseFlags, EntityBase};
+
+/// One slice for every test in the process: the frozen entity-type table accepts a single declaration.
+const TEST_ENTITY_TYPES: &[&str] = &["bird:vulture", "bird:quiet", "bird:plain"];
+
+/// Freezes the entity-type table with `declared` after vanilla's, as accepting the mods' type table does.
+fn resolve_entity_types(declared: &[&str]) {
+    mod_api::__private::resolve_entity_types(
+        mod_api::__private::entity_types::VANILLA_NAMES
+            .iter()
+            .copied()
+            .chain(declared.iter().copied()),
+        |_| None,
+    )
+    .unwrap();
+}
 
 fn fixture(template: &str, sounds: serde_json::Value, run: impl FnOnce(&MobWorld, &MobTypes)) {
     let base = std::env::var_os("SUNRISE_TEST_RESOURCES")
@@ -19,6 +35,7 @@ fn fixture(template: &str, sounds: serde_json::Value, run: impl FnOnce(&MobWorld
         eprintln!("skipped: no prepared resources for entity sounds");
         return;
     }
+    resolve_entity_types(TEST_ENTITY_TYPES);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bird.smod");
     let manifest = "id = \"bird\"\nname = \"Bird\"\nversion = \"1.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n";
@@ -61,15 +78,25 @@ fn fixture(template: &str, sounds: serde_json::Value, run: impl FnOnce(&MobWorld
     ));
 }
 fn mob(types: &MobTypes, id: &str) -> Mob {
-    let mut mob = Mob::new(
-        1,
-        Arc::new(types.types[id].clone()),
-        Vec3::new(0.5, 1.0, 0.5),
-        0.0,
-    );
-    mob.ground.on_ground = true;
+    let mut mob = Mob::new(Arc::new(types.types[id].clone()), 0.0);
     mob.ground.supporting_block = Some(sunrise_core::position::BlockPos::new(0, 0, 0));
     mob
+}
+fn base_of(m: &Mob) -> EntityBase {
+    let id = mod_api::EntityId::new(1).expect("a test mob's id is not zero");
+    let max_air = sunrise_sim::store::base::DEFAULT_MAX_AIR;
+    EntityBase::new(
+        id,
+        m.kind.type_key,
+        [0; 4],
+        Vec3::new(0.5, 1.0, 0.5),
+        max_air,
+    )
+}
+fn grounded_base_of(m: &Mob) -> EntityBase {
+    let mut base = base_of(m);
+    base.flags.insert(BaseFlags::ON_GROUND);
+    base
 }
 // Use the production audio capture consumed by server packet delivery, then replay
 // the captured ids through seeded client audio. Muted slots reach neither sink.
@@ -106,18 +133,32 @@ fn ids(events: &[MobEvent]) -> Vec<String> {
     ids
 }
 fn ambient(m: &mut Mob, w: &MobWorld) -> Vec<String> {
+    let base = grounded_base_of(m);
+    let synced = MobSyncedWork::for_mob(m, None);
     let mut events = vec![];
-    crate::mobs::ai::ambient_sound(m, w, &mut events);
+    crate::mobs::ai::ambient_sound(m, &base, synced.read(), w, &mut events);
     ids(&events)
 }
 fn steps(m: &mut Mob, w: &MobWorld) -> Vec<String> {
+    let base = grounded_base_of(m);
+    let synced = MobSyncedWork::for_mob(m, None);
     let mut events = vec![];
-    m.movement_emission(w, Vec3::new(2.0, 0.0, 0.0), &mut events);
+    m.movement_emission(
+        &base,
+        synced.read(),
+        w,
+        Vec3::new(2.0, 0.0, 0.0),
+        &mut events,
+    );
     ids(&events)
 }
 fn hit(m: &mut Mob, amount: f32) -> Vec<String> {
+    let mut base = grounded_base_of(m);
+    let mut synced = MobSyncedWork::for_mob(m, None);
     let mut fixture = crate::health::TestLevel::new(0);
     assert!(m.damage(
+        &mut base,
+        &mut synced,
         &mut fixture.level(),
         amount,
         Damage::of(DamageKind::Generic)
@@ -312,13 +353,15 @@ fn entity_sounds_declared_volume_and_voice_pitch_reach_ambient_hurt_and_death() 
     let declared = |sounds| {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.sound_overrides = sounds;
-        Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0)
+        Mob::new(Arc::new(kind), 0.0)
     };
     // `Mob.playAmbientSound` is `makeSound(getAmbientSound())`: `getSoundVolume`, `getVoicePitch`.
     let ambient = |m: &mut Mob| {
         m.random = LegacyRandom::new(7);
+        let base = base_of(m);
+        let synced = MobSyncedWork::for_mob(m, None);
         let mut events = vec![];
-        m.voice("bird:ambient", &mut events);
+        m.voice(&base, synced.read(), "bird:ambient", &mut events);
         (played(&events), m.random.next_int())
     };
     let sounds = Sounds {
@@ -346,8 +389,16 @@ fn entity_sounds_declared_volume_and_voice_pitch_reach_ambient_hurt_and_death() 
     // `playHurtSound` and the death sound, from real hits.
     for (amount, id) in [(1.0, "bird:hurt"), (1000.0, "bird:death")] {
         let mut m = declared(sounds.clone());
+        let mut base = base_of(&m);
+        let mut synced = MobSyncedWork::for_mob(&m, None);
         let mut level = crate::health::TestLevel::new(0);
-        assert!(m.damage(&mut level.level(), amount, Damage::of(DamageKind::Generic)));
+        assert!(m.damage(
+            &mut base,
+            &mut synced,
+            &mut level.level(),
+            amount,
+            Damage::of(DamageKind::Generic)
+        ));
         let heard = played(&std::mem::take(&mut m.outbox));
         assert_eq!(heard.len(), 1, "{heard:?}");
         assert_eq!((heard[0].0.as_str(), heard[0].1), (id, 0.25));
@@ -365,15 +416,23 @@ fn entity_sounds_any_declared_interval_negates_and_multiplies_as_java_ints() {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
         kind.ambient_interval = interval;
         // A hurt mob resets its ambient clock to `-getAmbientSoundInterval()`.
-        let mut m = Mob::new(1, Arc::new(kind.clone()), Vec3::ZERO, 0.0);
+        let mut m = Mob::new(Arc::new(kind.clone()), 0.0);
+        let mut base = base_of(&m);
+        let mut synced = MobSyncedWork::for_mob(&m, None);
         let mut level = crate::health::TestLevel::new(0);
-        assert!(m.damage(&mut level.level(), 1.0, Damage::of(DamageKind::Generic)));
+        assert!(m.damage(
+            &mut base,
+            &mut synced,
+            &mut level.level(),
+            1.0,
+            Damage::of(DamageKind::Generic)
+        ));
         assert_eq!(m.ambient_timer, interval.wrapping_neg());
         // HappyGhast.getAmbientSoundInterval: `super` times 6 while ridden.
         kind.species = crate::mobs::Species::HappyGhast;
-        let mut ghast = Mob::new(2, Arc::new(kind), Vec3::ZERO, 0.0);
-        ghast.extra.rider = Some(3);
-        assert_eq!(ghast.ambient_interval(), interval.wrapping_mul(6));
+        let ghast = Mob::new(Arc::new(kind), 0.0);
+        assert_eq!(ghast.ambient_interval(false), interval);
+        assert_eq!(ghast.ambient_interval(true), interval.wrapping_mul(6));
     }
 }
 
@@ -407,6 +466,7 @@ fn entity_sounds_declared_interval_replaces_the_templates_at_load() {
     if !in_own_process("entity_sounds_declared_interval_replaces_the_templates_at_load") {
         return;
     }
+    resolve_entity_types(TEST_ENTITY_TYPES);
     let dir = tempfile::tempdir().unwrap();
     let rows = serde_json::json!({
         "bird:vulture": {"template":"minecraft:villager","sounds":{

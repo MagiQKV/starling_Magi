@@ -15,6 +15,7 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+use sunrise_core::java_string::java_trim;
 
 /// The window the tick rate is measured over.
 const TPS_WINDOW: Duration = Duration::from_secs(5);
@@ -57,64 +58,69 @@ impl ServerState {
 
 impl ServerGame<'_> {
     /// Answers the requests waiting on the control endpoint.
-    pub(super) fn poll_server_control(&mut self, state: &mut ServerState) {
+    pub(super) fn poll_server_control(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        state: &mut ServerState,
+    ) {
         while let Some(request) = self.common.control.as_ref().and_then(|c| c.try_recv()) {
             // A `console stop` just before stops this server for the next request too.
             self.note_stopping(state.lists.lock().unwrap().stop);
-            let reply = match request.line.trim().split_once(' ') {
-                _ if request.line.trim() == "server-status" => self.server_status(state),
-                _ if request.line.trim() == "server-mods" => server_mods(),
+            let line = java_trim(&request.line);
+            let reply: sunrise_sim::lan::arrivals::Reply = match line.split_once(' ') {
+                _ if line == "server-status" => self.server_status(lp, state).into(),
+                _ if line == "server-mods" => server_mods().into(),
                 // A proxy reading whether it may send players here (transfer.rs).
-                _ if request.line.trim() == "transfer-status" => self.transfer_status(),
+                _ if line == "transfer-status" => self.transfer_status().into(),
                 Some(("server-events", since)) => {
-                    super::events::since(since.trim().parse().unwrap_or(0))
+                    super::events::since(java_trim(since).parse().unwrap_or(0)).into()
                 }
-                Some(("management", rest)) => self.management(state, rest),
+                Some(("management", rest)) => self.management(lp, state, rest).into(),
                 // A proxy moving a player here or away (transfer.rs, lan/arrivals.rs).
                 Some((verb, rest)) if verb.starts_with("player-") => {
-                    self.player_request(verb, rest)
+                    self.player_request(lp, verb, rest)
                 }
                 Some(("console", line)) => {
                     // Command feedback is logged as system chat; the reply carries the text alone.
-                    let output: Vec<String> = capture_log(|| self.console_command(state, line))
+                    let output: Vec<String> = capture_log(|| self.console_command(lp, state, line))
                         .into_iter()
                         .map(|l| {
                             l.strip_prefix("System chat: ")
                                 .map_or(l.clone(), str::to_owned)
                         })
                         .collect();
-                    json!({ "output": output })
+                    json!({ "output": output }).into()
                 }
                 // An RCON command: run as the console, with the `Rcon` source, whose feedback the
                 // operators are told of when `broadcast-rcon-to-ops` is on.
                 Some(("rcon", line)) => {
-                    let output: Vec<String> = capture_log(|| self.rcon_line(state, line))
+                    let output: Vec<String> = capture_log(|| self.rcon_line(lp, state, line))
                         .into_iter()
                         .map(|l| {
                             l.strip_prefix("System chat: ")
                                 .map_or(l.clone(), str::to_owned)
                         })
                         .collect();
-                    json!({ "output": output })
+                    json!({ "output": output }).into()
                 }
-                _ => json!({ "error": format!("unknown request {:?}", request.line) }),
+                _ => json!({ "error": format!("unknown request {:?}", request.line) }).into(),
             };
-            let _ = request.reply.send(reply.to_string());
+            let _ = request.reply.send(reply.into_text());
         }
     }
 
     /// Each level's loaded chunks and entities (players and block entities apart), the level in place
     /// first: what the Prometheus text reports by dimension.
-    fn status_levels(&self) -> Value {
+    fn status_levels(&self, lp: &crate::game::server_side::ServerTurn) -> Value {
         let mut levels = vec![json!({
-            "dimension": self.dim.id(),
-            "chunks": self.world.chunks.len(),
-            "entities": self.entity_count(),
+            "dimension": lp.common.lv.dim().id(),
+            "chunks": lp.common.lv.world.chunks.len(),
+            "entities": self.entity_count(lp),
         })];
-        for dim in self.server.levels.0.parked_dims() {
+        for (dim, _) in self.server.levels.0.iter_home() {
             if let (Some(world), Some(entities)) = (
-                self.server.levels.0.parked_world(dim),
-                self.server.levels.0.parked_entity_count(dim),
+                self.server.levels.0.home(dim).map(|l| &l.common.world),
+                self.server.levels.0.home_entity_count(dim),
             ) {
                 levels.push(json!({
                     "dimension": dim.id(),
@@ -126,31 +132,16 @@ impl ServerGame<'_> {
         Value::Array(levels)
     }
 
-    /// The entities of the level in place: mobs, items, orbs, projectiles, vehicles, falling blocks,
-    /// hangings, armor stands, cushions, tridents, rockets and primed TNT.
-    fn entity_count(&self) -> usize {
-        self.common
-            .entities
-            .mobs
-            .iter()
-            .filter(|m| !m.removed)
-            .count()
-            + self.common.entities.dropped.len()
-            + self.common.entities.orbs.len()
-            + self.common.entities.projectiles.len()
-            + self.common.entities.carts.len()
-            + self.common.entities.boats.len()
-            + self.common.entities.falling.len()
-            + self.common.entities.paintings.len()
-            + self.common.entities.item_frames.len()
-            + self.common.entities.armor_stands.len()
-            + self.common.entities.cushions.len()
-            + self.common.entities.tridents.len()
-            + self.common.entities.rockets.len()
-            + self.common.entities.tnts.len()
+    /// The live entities of the level in place.
+    fn entity_count(&self, lp: &crate::game::server_side::ServerTurn) -> usize {
+        lp.common.lv.store.live_count()
     }
 
-    fn server_status(&self, state: &ServerState) -> Value {
+    fn server_status(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        state: &ServerState,
+    ) -> Value {
         let millis = |nanos: u64| nanos as f64 / 1e6;
         let samples = self.common.clock.sorted_samples();
         // The percentiles `/tick query` prints (TickCommand.percentileToString).
@@ -158,12 +149,18 @@ impl ServerGame<'_> {
             let i = ((samples.len() as f64 * q) as usize).min(samples.len().saturating_sub(1));
             samples.get(i).copied().map_or(0.0, millis)
         };
+        let records = crate::game::server_side::players::ServerPlayersRef::new(
+            &self.server.players,
+            &lp.common.pl,
+            &lp.pl,
+        );
         let (players, max_players) = self.server.lan.as_ref().map_or((Vec::new(), 0), |h| {
             let players = h
                 .hub
                 .guests
                 .iter()
                 .filter(|g| g.participates_online())
+                .filter_map(|g| sunrise_sim::lan::GuestRead::of(g, &records))
                 .map(|g| {
                     let mut status = player_status(
                         &g.name,
@@ -171,7 +168,7 @@ impl ServerGame<'_> {
                         g.ip_address(),
                         g.latency.load(Ordering::Relaxed),
                         &g.dimension,
-                        g.position,
+                        g.position(),
                     );
                     // Charged bytes held for transmission, including packet bookkeeping.
                     status["pending_send_bytes"] = json!(g.sender.pending.load(Ordering::Relaxed));
@@ -191,8 +188,8 @@ impl ServerGame<'_> {
             },
             "players": players,
             "max_players": max_players,
-            "chunks": self.world.chunks.len(),
-            "levels": self.status_levels(),
+            "chunks": lp.common.lv.world.chunks.len(),
+            "levels": self.status_levels(lp),
             "paused": state.paused,
         })
     }

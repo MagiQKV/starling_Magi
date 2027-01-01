@@ -9,13 +9,14 @@ impl ServerGame<'_> {
     /// `ServerLevel.players`: the online players of an open server level, each once.
     pub(in crate::game) fn level_visit_online_players(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         level: LevelRef,
         visit: &mut dyn FnMut(PlayerRef) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, LevelReadError> {
-        self.native_level_world_result(level)?;
+        self.native_level_world_result(lp, level)?;
         Ok(self
-            .level_player_uuids(level.dimension_id())
-            .filter_map(|uuid| self.player(uuid))
+            .level_player_uuids(lp, level.dimension_id())
+            .filter_map(|uuid| self.player(lp, uuid))
             .try_for_each(visit))
     }
 
@@ -23,21 +24,27 @@ impl ServerGame<'_> {
     /// the entity, other than the entity itself.
     pub fn entity_visit_trackers(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         entity: EntityRef,
         visit: &mut dyn FnMut(PlayerRef) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, EntityReadError> {
-        let target = self.native_server_entity_target(entity)?;
-        if self.target_level(target).key() != self.common.dim.key() {
+        let target = self.native_server_entity_target(lp, entity)?;
+        if self.target_level(lp, target).key() != lp.common.lv.dim().key() {
             return Err(EntityReadError::Unavailable);
         }
-        let id = entity.id() as i32;
+        let id = entity.id().get() as i32;
         Ok(self
             .server
             .lan
             .iter()
-            .flat_map(|h| h.hub.guests.iter().map(move |g| (&h.hub, g)))
-            .filter(|(hub, g)| hub.here(g) && g.entity_id != id && g.tracker.is_tracking(id))
-            .filter_map(|(_, g)| self.player(g.uuid))
+            .flat_map(|h| {
+                let level = lp.lv.hub_level();
+                h.hub.guests.iter().map(move |g| (&h.hub, level, g))
+            })
+            .filter(|(hub, level, g)| {
+                hub.here(*level, g) && g.entity_id != id && g.tracker.is_tracking(id)
+            })
+            .filter_map(|(_, _, g)| self.player(lp, g.uuid))
             .try_for_each(visit))
     }
 
@@ -45,10 +52,11 @@ impl ServerGame<'_> {
     /// inside the view of.
     pub(in crate::game) fn chunk_visit_watchers(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         chunk: ChunkRef,
         visit: &mut dyn FnMut(PlayerRef) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, LevelReadError> {
-        self.native_level_world_result(chunk.level())?;
+        self.native_level_world_result(lp, chunk.level())?;
         let dimension = chunk.level().dimension_id();
         let [x, z] = chunk.pos();
         Ok(self
@@ -57,7 +65,7 @@ impl ServerGame<'_> {
             .iter()
             .flat_map(|h| h.hub.guests.iter())
             .filter(|g| g.tracks_chunk(dimension, (x, z)))
-            .filter_map(|g| self.player(g.uuid))
+            .filter_map(|g| self.player(lp, g.uuid))
             .try_for_each(visit))
     }
 }

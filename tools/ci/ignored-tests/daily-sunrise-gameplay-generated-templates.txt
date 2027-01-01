@@ -1,0 +1,4 @@
+sunrise-gameplay game::server_side::commands::place::tests::missing_legacy_tables_falls_back_to_next_template_source lib daily child-process
+sunrise-gameplay game::server_side::native_structure_placement::tests::missing_legacy_tables_returns_unavailable_without_panicking lib daily child-process
+sunrise-gameplay game::server_side::structure_blocks::tests::a_saved_template_is_placed_from_the_worlds_structure_folder lib daily resources
+sunrise-gameplay game::server_side::structure_blocks::tests::a_sunrise_worlds_legacy_structures_folder_migrates_on_open lib daily resources

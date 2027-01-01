@@ -56,16 +56,18 @@ impl UiWait {
 impl crate::game::ClientGame<'_> {
     /// The open screen's widgets: those the last frame drew, then the slots
     /// of an open inventory or menu (`slot-ID`, the ids of `click-slot`).
-    pub(in crate::game::client_side) fn ui_nodes(&self) -> Vec<Node> {
-        let size = self.gui_batch().map(|b| [b.width, b.height]);
+    pub(in crate::game::client_side) fn ui_nodes(&self, lp: &crate::game::ClientTurn) -> Vec<Node> {
+        let size = self
+            .renderer_gui_frame()
+            .map(|frame| frame.gui.size.map(|axis| axis as f32));
         let mut nodes = widgets::tree(&widgets::last_labelled(), &widgets::last_targets(), size);
         if matches!(self.client.screen, Screen::Inventory | Screen::Creative)
             && self.client.title.0.is_none()
             && self.client.book.is_none()
-            && let Ok((ox, oy)) = self.gui_origin()
+            && let Ok((ox, oy)) = self.gui_origin(lp)
         {
-            nodes.extend(self.slots().into_iter().map(|i| {
-                let (x, y) = self.slot_position(i);
+            nodes.extend(self.slots(lp).into_iter().map(|i| {
+                let (x, y) = self.slot_position(lp, i);
                 Node {
                     id: format!("slot-{i}"),
                     kind: Kind::Slot,
@@ -78,7 +80,7 @@ impl crate::game::ClientGame<'_> {
         nodes
     }
 
-    fn node_value(&mut self, node: &Node) -> Value {
+    fn node_value(&mut self, lp: &mut crate::game::ClientTurn, node: &Node) -> Value {
         let mut v = json!({
             "id": node.id,
             "kind": node.kind.name(),
@@ -94,12 +96,12 @@ impl crate::game::ClientGame<'_> {
             Kind::Slot => {
                 if let Some(slot) = node.id.strip_prefix("slot-").and_then(|s| s.parse().ok()) {
                     let stack = if slot == 200 {
-                        self.craft_result()
+                        self.craft_result(lp)
                     } else if slot >= Creative::DISPLAY {
                         // An item tab's display slot shows the tab's list.
                         self.creative_display_stack(slot)
                     } else {
-                        self.slot_mut(slot).clone()
+                        self.slot_mut(lp, slot).clone()
                     };
                     v["stack"] = stack.map_or(Value::Null, |s| self.stack_value(&s));
                 }
@@ -109,13 +111,13 @@ impl crate::game::ClientGame<'_> {
         v
     }
 
-    fn find_node(&self, id: &str) -> Result<Node> {
-        let nodes = self.ui_nodes();
+    fn find_node(&self, lp: &crate::game::ClientTurn, id: &str) -> Result<Node> {
+        let nodes = self.ui_nodes(lp);
         nodes.iter().find(|n| n.id == id).cloned().ok_or_else(|| {
             let ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
             format!(
                 "no widget {id:?} on the {} screen; widgets: {ids:?}",
-                self.screen_label()
+                self.screen_label(lp)
             )
             .into()
         })
@@ -125,6 +127,7 @@ impl crate::game::ClientGame<'_> {
     /// `Handled::No` for other commands.
     pub(in crate::game::client_side) fn ui_command(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         words: &[&str],
         line: &str,
         reply: &Sender<String>,
@@ -146,20 +149,20 @@ impl crate::game::ClientGame<'_> {
         let id = || words.get(1).copied().ok_or("missing the widget id; see ui");
         match words[0] {
             "ui" => {
-                let nodes = self.ui_nodes();
-                let widgets: Vec<Value> = nodes.iter().map(|n| self.node_value(n)).collect();
+                let nodes = self.ui_nodes(lp);
+                let widgets: Vec<Value> = nodes.iter().map(|n| self.node_value(lp, n)).collect();
                 let size = self
-                    .gui_batch()
-                    .map(|b| [b.width.round(), b.height.round()]);
+                    .renderer_gui_frame()
+                    .map(|frame| frame.gui.size.map(|axis| (axis as f32).round()));
                 Ok(Handled::Reply(json!({
-                    "screen": self.screen_label(),
+                    "screen": self.screen_label(lp),
                     "gui_size": size,
                     "frame": widgets::generation(),
                     "widgets": widgets,
                 })))
             }
             "click" => {
-                let node = self.find_node(id()?)?;
+                let node = self.find_node(lp, id()?)?;
                 if !node.enabled {
                     return Err(format!("widget {:?} is disabled", node.id).into());
                 }
@@ -169,7 +172,7 @@ impl crate::game::ClientGame<'_> {
                     let slot = node.id.trim_start_matches("slot-");
                     let mut click = vec!["click-slot", slot];
                     click.extend(words.iter().filter(|w| matches!(**w, "right" | "shift")));
-                    self.station_command(&click)?;
+                    self.station_command(lp, &click)?;
                 } else {
                     let (x, y) = (
                         node.rect[0] + node.rect[2] / 2.0,
@@ -184,15 +187,15 @@ impl crate::game::ClientGame<'_> {
                     } else {
                         MouseButton::Left
                     };
-                    self.synth_click(event_loop, x, y, button)?;
+                    self.synth_click(lp, event_loop, x, y, button)?;
                 }
                 self.client.ui_wait.0.clicked();
                 Ok(Handled::Reply(
-                    json!({ "ok": true, "clicked": node.id, "screen": self.screen_label() }),
+                    json!({ "ok": true, "clicked": node.id, "screen": self.screen_label(lp) }),
                 ))
             }
             "set" => {
-                let node = self.find_node(id()?)?;
+                let node = self.find_node(lp, id()?)?;
                 let value: f32 = words
                     .get(2)
                     .ok_or("set ID VALUE: missing the value")?
@@ -212,10 +215,10 @@ impl crate::game::ClientGame<'_> {
                 // AbstractSliderButton.setValueFromMouse: (x - track start) / track width.
                 let x = track[0] + value.clamp(0.0, 1.0) * track[1];
                 let y = node.rect[1] + node.rect[3] / 2.0;
-                self.synth_click(event_loop, x, y, MouseButton::Left)?;
+                self.synth_click(lp, event_loop, x, y, MouseButton::Left)?;
                 self.client.ui_wait.0.clicked();
                 Ok(Handled::Reply(
-                    json!({ "ok": true, "set": node.id, "screen": self.screen_label() }),
+                    json!({ "ok": true, "set": node.id, "screen": self.screen_label(lp) }),
                 ))
             }
             _ => Ok(Handled::No),

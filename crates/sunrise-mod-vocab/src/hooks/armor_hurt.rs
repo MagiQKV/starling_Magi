@@ -10,8 +10,8 @@ pub trait Hooks {
     /// its `slot`, the `stack`, the `damage` vanilla worked out and a
     /// `new_damage` a mod may change (0 for none; Unbreaking is applied
     /// after). Canceling means no armor damage. A server player's `feet`,
-    /// `legs`, `chest` and `head`; a mob's `body` (a horse's armor).
-    /// Server-side.
+    /// `legs`, `chest` and `head`; a mob's `body` (a horse's armor), or the
+    /// slots a mod named to `LivingRef::hurt_armor`. Server-side.
     #[hook(
         dispatch = "flat",
         side = "server",

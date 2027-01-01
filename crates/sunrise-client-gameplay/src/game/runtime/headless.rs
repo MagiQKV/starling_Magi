@@ -48,7 +48,7 @@ impl HeadlessLoop {
 impl ClientGame<'_> {
     /// Runs the game until it asks to stop (`sunrise-ctl quit`, a signal, an error), then
     /// saves as a window's game does when its loop ends.
-    pub(in crate::game::client_side) fn run_headless(&mut self) {
+    pub(in crate::game::client_side) fn run_headless(&mut self, lp: &mut crate::game::ClientTurn) {
         let ctl = HeadlessLoop {
             exit: Cell::new(false),
             flow: Cell::new(ControlFlow::Poll),
@@ -57,7 +57,7 @@ impl ClientGame<'_> {
         while !ctl.exit.get() {
             let started = Instant::now();
             ctl.flow.set(ControlFlow::Poll);
-            self.idle(&ctl);
+            self.idle(lp, &ctl);
             if let Some(wait) = ctl
                 .next_step(started)
                 .checked_duration_since(Instant::now())
@@ -65,7 +65,7 @@ impl ClientGame<'_> {
                 std::thread::sleep(wait);
             }
         }
-        self.shut_down();
+        self.shut_down(lp);
     }
 }
 

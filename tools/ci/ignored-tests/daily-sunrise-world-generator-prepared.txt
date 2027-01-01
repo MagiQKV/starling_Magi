@@ -14,4 +14,5 @@ sunrise-world worldgen::generator::tests::may_start_never_skips_a_start_the_chun
 sunrise-world worldgen::generator::tests::released_caches_generate_the_same_chunks lib daily resources
 sunrise-world worldgen::generator::tests::ring_positions_are_shared_by_seed_and_dimension lib daily resources
 sunrise-world worldgen::generator::tests::stronghold_rings_match_vanilla lib daily resources
+sunrise-world worldgen::generator::tests::surface_samples_matches_scalar_across_dense_sparse_negative_biomes_aquifers_and_void lib daily resources
 sunrise-world worldgen::generator::tests::world_presets_use_their_own_noise_settings lib daily resources

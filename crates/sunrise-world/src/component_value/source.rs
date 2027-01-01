@@ -447,11 +447,15 @@ fn hover_event(t: &Tag, source: Source<'_>) -> Result<Value> {
                             [96, 64, 32, 0].map(|shift| (uuid >> shift) as i32).to_vec(),
                         ));
                     }
-                    let parts = integer_list(v)?;
-                    if parts.len() != 4 {
+                    // `UUIDUtil.CODEC`, shared with the profile decoders.
+                    let (id, true) = crate::profile_codec::uuid_codec_nbt(v)
+                        .ok_or("hover entity UUID must have four integers")?
+                    else {
                         return Err("hover entity UUID must have four integers".into());
-                    }
-                    Ok(Value::IntArray(parts))
+                    };
+                    Ok(Value::IntArray(
+                        [96, 64, 32, 0].map(|shift| (id >> shift) as i32).to_vec(),
+                    ))
                 })?;
                 r.optional("name", |v| text(v, source))
             }
@@ -807,6 +811,10 @@ fn no_native(_: &str) -> bool {
     false
 }
 
+fn defer_native(id: &str) -> bool {
+    !id.starts_with("minecraft:")
+}
+
 type TextProjection<'a> = dyn Fn(&Tag) -> Option<Tag> + 'a;
 
 #[derive(Clone, Copy)]
@@ -848,6 +856,18 @@ pub fn validate_template_count(count: i32) -> Result<()> {
 /// `ItemStackTemplate.CODEC`: source admission, not the signed native stream codec.
 pub fn template_from_tag(t: &Tag) -> Result<Template> {
     template_tag(t, Source::SAVED)
+}
+
+/// Validate an `ItemStackTemplate` tag while deferring non-`minecraft:` native component IDs.
+pub fn validate_template_tag_with_deferred_native(t: &Tag) -> Result<()> {
+    template_tag(
+        t,
+        Source {
+            is_native: &defer_native,
+            ..Source::SAVED
+        },
+    )
+    .map(|_| ())
 }
 
 /// `ItemStack.MAP_CODEC`: strict compound admission against the active component registry.
@@ -943,6 +963,22 @@ pub fn normalize_template_patch(
         },
     )?;
     super::template_patch_tag(&patch, super::Projection::Codec)
+}
+
+/// Decode a `DataComponentPatch` (`DataComponentPatch.CODEC`) against the caller's registries.
+pub(crate) fn decode_template_patch_with(
+    tag: &Tag,
+    is_native: &dyn Fn(&str) -> bool,
+    has_item: &dyn Fn(&str) -> bool,
+) -> Result<Patch> {
+    template_patch(
+        tag,
+        Source {
+            has_item: Some(has_item),
+            is_native,
+            ..Source::SAVED
+        },
+    )
 }
 
 fn template_patch(tag: &Tag, source: Source<'_>) -> Result<Patch> {
@@ -1438,7 +1474,7 @@ fn component_leaf(name: &str, id: &str, t: &Tag, source: Source<'_>) -> Result<V
                 let Tag::List(v) = v else {
                     return Err("expected list".into());
                 };
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = sunrise_core::fast_hash::FxHashSet::default(); // LOOKUP
                 let mut set = vec![];
                 for entry in v {
                     let name = identifier(&string(entry)?)?;
@@ -1548,6 +1584,7 @@ fn component_leaf(name: &str, id: &str, t: &Tag, source: Source<'_>) -> Result<V
         _ => return Err(format!("unknown component codec {id}")),
     })
 }
+/// Decodes `ResolvableProfile.CODEC` through [`crate::profile_codec`], accepting only complete results.
 fn profile(t: &Tag) -> Result<Value> {
     if matches!(t, Tag::String(_)) {
         return Ok(Value::Map(vec![(Value::string("name"), string_value(t)?)]));
@@ -1555,44 +1592,45 @@ fn profile(t: &Tag) -> Result<Value> {
     record(t, |r| {
         r.optional("name", string_value)?;
         r.optional("id", |v| {
-            let parts = integer_list(v)?;
-            if parts.len() != 4 {
+            let (id, true) = crate::profile_codec::uuid_codec_nbt(v)
+                .ok_or("profile UUID must have four integers")?
+            else {
                 return Err("profile UUID must have four integers".into());
-            }
-            Ok(Value::IntArray(parts))
+            };
+            Ok(Value::IntArray(
+                [96, 64, 32, 0].map(|shift| (id >> shift) as i32).to_vec(),
+            ))
         })?;
         if let Some(properties) = t.get("properties") {
-            let properties = if let Tag::Compound(entries) = properties {
-                let mut out = vec![];
-                for (k, values) in entries {
-                    // NbtOps exposes primitive arrays as lists too. Only an empty
-                    // primitive array can decode as a list of strings.
-                    let values = match values {
-                        Tag::List(values) => values.as_slice(),
-                        Tag::ByteArray(values) if values.is_empty() => &[],
-                        Tag::IntArray(values) if values.is_empty() => &[],
-                        Tag::LongArray(values) if values.is_empty() => &[],
-                        _ => return Err("profile property values are not a string list".into()),
-                    };
-                    for v in values {
-                        out.push(Value::Map(vec![
-                            (Value::string("name"), Value::String(k.0.clone())),
-                            (Value::string("value"), string_value(v)?),
-                        ]));
+            let decoded = crate::profile_codec::property_map_nbt(properties)
+                .filter(|properties| properties.complete)
+                .ok_or("profile properties do not decode whole")?;
+            let properties: Vec<Value> = decoded
+                .properties
+                .into_iter()
+                .map(|property| {
+                    let mut fields = vec![
+                        (
+                            Value::string("name"),
+                            Value::String(property.name.0.clone()),
+                        ),
+                        (
+                            Value::string("value"),
+                            Value::String(property.value.0.clone()),
+                        ),
+                    ];
+                    if let Some(signature) = property.signature {
+                        fields.push((
+                            Value::string("signature"),
+                            Value::String(signature.0.clone()),
+                        ));
                     }
-                }
-                Value::List(out)
-            } else {
-                list(properties, |v| {
-                    record(v, |r| {
-                        r.required("name", string_value)?;
-                        r.required("value", string_value)?;
-                        r.optional("signature", string_value)
-                    })
-                })?
-            };
-            if !matches!(&properties,Value::List(v) if v.is_empty()) {
-                r.fields.push((Value::string("properties"), properties));
+                    Value::Map(fields)
+                })
+                .collect();
+            if !properties.is_empty() {
+                r.fields
+                    .push((Value::string("properties"), Value::List(properties)));
             }
         }
         for key in ["texture", "cape", "elytra"] {
@@ -2295,6 +2333,89 @@ mod tests {
             parse(r#"{messages:["a","b","c","d"],color:"black",has_glowing_text:0b}"#)
         );
     }
+    /// Verifies `minecraft:profile` uses the shared `PROPERTY_MAP` and `UUIDUtil.CODEC` decoders whole.
+    #[test]
+    fn profile_uses_the_shared_property_map_and_uuid_codecs_whole() {
+        let read = |snbt: &str| {
+            from_component_tag("minecraft:profile", &parse(snbt))
+                .map(|value| value.to_component_tag("minecraft:profile").unwrap())
+        };
+        // The list form, interleaved PropertyMap grouping, the old unsigned map form, and an empty typed array.
+        assert_eq!(
+            read(r#"{name:"T",id:[I;1,2,3,4],properties:[{name:"textures",value:"v",signature:"s"}]}"#)
+                .unwrap(),
+            parse(r#"{name:"T",id:[I;1,2,3,4],properties:[{name:"textures",value:"v",signature:"s"}]}"#)
+        );
+        assert_eq!(
+            read(r#"{name:"T",properties:[{name:"a",value:"1"},{name:"b",value:"2"},{name:"a",value:"3"}]}"#)
+                .unwrap(),
+            parse(r#"{name:"T",properties:[{name:"a",value:"1"},{name:"a",value:"3"},{name:"b",value:"2"}]}"#)
+        );
+        assert_eq!(
+            read(r#"{name:"T",properties:{textures:["v"]}}"#).unwrap(),
+            parse(r#"{name:"T",properties:[{name:"textures",value:"v"}]}"#)
+        );
+        assert_eq!(
+            read(r#"{name:"T",properties:{textures:[I;]}}"#).unwrap(),
+            parse(r#"{name:"T"}"#)
+        );
+        // `PROPERTY`'s bounds decode at the limit.
+        for properties in [
+            format!(
+                r#"{{name:"T",properties:[{{name:"{}",value:"v"}}]}}"#,
+                "a".repeat(64)
+            ),
+            format!(
+                r#"{{name:"T",properties:[{{name:"p",value:"{}"}}]}}"#,
+                "a".repeat(32767)
+            ),
+            format!(
+                r#"{{name:"T",properties:[{{name:"p",value:"v",signature:"{}"}}]}}"#,
+                "a".repeat(1024)
+            ),
+        ] {
+            assert!(read(&properties).is_ok(), "at the limit");
+        }
+        // Rejects >16 properties, over-long fields, bad signatures/records, and non-4-int UUIDs.
+        let records = |n: usize| -> String {
+            (0..n)
+                .map(|i| format!(r#"{{name:"p{i}",value:"x"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert!(read(&format!(r#"{{name:"T",properties:[{}]}}"#, records(16))).is_ok());
+        let names = |n: usize| -> String {
+            (0..n)
+                .map(|i| format!("p{i}:[]"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for invalid in [
+            format!(r#"{{name:"T",properties:[{}]}}"#, records(17)),
+            format!(r#"{{name:"T",properties:{{{}}}}}"#, names(17)),
+            format!(
+                r#"{{name:"T",properties:[{{name:"{}",value:"v"}}]}}"#,
+                "a".repeat(65)
+            ),
+            format!(
+                r#"{{name:"T",properties:[{{name:"p",value:"{}"}}]}}"#,
+                "a".repeat(32768)
+            ),
+            format!(
+                r#"{{name:"T",properties:[{{name:"p",value:"v",signature:"{}"}}]}}"#,
+                "a".repeat(1025)
+            ),
+            r#"{name:"T",properties:[{name:"p",value:"v",signature:1}]}"#.into(),
+            r#"{name:"T",properties:[{name:"p"}]}"#.into(),
+            r#"{name:"T",properties:{textures:[I;1]}}"#.into(),
+            r#"{name:"T",id:[I;1,2,3]}"#.into(),
+            r#"{name:"T",id:[I;1,2,3,4,5]}"#.into(),
+            r#"{name:"T",id:"00000001-0000-0002-0000-000300000004"}"#.into(),
+        ] {
+            assert!(read(&invalid).is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn numeric_source_alternatives_follow_java_conversion_not_tag_identity() {
         assert_eq!(
@@ -2448,6 +2569,34 @@ mod tests {
                 .unwrap_err()
                 .contains("minecraft:damage")
         );
+    }
+
+    #[test]
+    fn deferred_native_template_validation_accepts_custom_and_checks_builtins() {
+        let custom = parse(r#"{id:"minecraft:stick",components:{"sample:charge":{charge:42}}}"#);
+        assert!(template_from_tag(&custom).is_err());
+        assert_eq!(validate_template_tag_with_deferred_native(&custom), Ok(()));
+        for accepted in [
+            r#"{id:"minecraft:stick",components:{"!sample:charge":{}}}"#,
+            r#"{id:"minecraft:bundle",components:{"minecraft:bundle_contents":[{id:"minecraft:stick",components:{"sample:charge":{charge:7}}}]}}"#,
+        ] {
+            assert_eq!(
+                validate_template_tag_with_deferred_native(&parse(accepted)),
+                Ok(()),
+                "{accepted}"
+            );
+        }
+        for rejected in [
+            r#"{id:"minecraft:stick",components:{"minecraft:max_stack_size":0}}"#,
+            r#"{id:"minecraft:stick",components:{"minecraft:not_a_component":{}}}"#,
+            r#"{id:"minecraft:stick",components:{"!sample:charge":1}}"#,
+            r#"{id:"minecraft:bundle",components:{"minecraft:bundle_contents":[{id:"minecraft:stick",components:{"minecraft:max_stack_size":0}}]}}"#,
+        ] {
+            assert!(
+                validate_template_tag_with_deferred_native(&parse(rejected)).is_err(),
+                "{rejected}"
+            );
+        }
     }
 
     #[test]

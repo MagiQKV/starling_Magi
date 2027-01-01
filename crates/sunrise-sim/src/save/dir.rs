@@ -1,4 +1,34 @@
+use super::writes::{Captured, Snapshot};
 use super::*;
+use sunrise_level::world::EntityReadGen;
+
+/// An entity chunk record's `Entities` roots, moved out of the decoded record.
+pub(super) fn entity_roots(root: NamedTag) -> Vec<Tag> {
+    match root.tag {
+        Tag::Compound(mut fields) => match fields.remove_str("Entities") {
+            Some(Tag::List(list)) => list,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Encodes a captured queued record or decodes the captured saved bytes; it runs after every lock is released.
+fn decode_snapshot(
+    snapshot: Snapshot,
+    read_pending: fn(&Record) -> Option<Arc<NamedTag>>,
+) -> Result<Option<NamedTag>> {
+    match snapshot {
+        Snapshot::Queued(record) => {
+            let tag = compression_pool::catch_encoding_panic(|| Ok(read_pending(&record)))?;
+            Ok(tag.map(|tag| (*tag).clone()))
+        }
+        Snapshot::Saved(stored) => Ok(match stored {
+            Some(record) => Some(record.nbt(Limits::saved())?),
+            None => None,
+        }),
+    }
+}
 
 /// One dimension folder (`dimensions/minecraft/<name>`). Region files are
 /// read lazily by worker threads.
@@ -17,6 +47,8 @@ pub struct SaveDir {
     pub(super) disk: OnceLock<Arc<chunk_disk::DiskRuntime>>,
     pub(super) writer: Mutex<Option<Writer>>,
     pub(super) outstanding: Arc<Outstanding>,
+    /// Admits writes while open; `retire` closes it for good.
+    pub(super) lifecycle: Lifecycle,
     /// Set by `Persistent` before the first load.
     pub tables: OnceLock<Arc<SaveTables>>,
     pub(super) professions:
@@ -39,6 +71,12 @@ pub struct SaveDir {
     blending_lookup: OnceLock<BlendingLookup>,
 }
 
+/// A chunk save's region and POI records, past their snapshot callbacks and codecs.
+struct ChunkSaves {
+    region: Captured,
+    poi: Captured,
+}
+
 impl SaveDir {
     /// This dimension's server-owned mod attachments: `data/sunrise/attachments.dat`, Sunrise's
     /// own namespace. A file that doesn't read is moved aside to `attachments.dat.corrupt`, with
@@ -46,11 +84,30 @@ impl SaveDir {
     /// saved data over when its file is broken), so the next save can't overwrite it.
     pub fn load_attachments(&self) -> sunrise_mod_runtime::attachments::Attachments {
         let mut path = self.attachments_path();
-        let mut read = try_read_dat(&path);
+        let mut read = match self.read_level_dat_settled(&path) {
+            Ok(read) => read,
+            Err(why) => {
+                log::warn!(
+                    "{}: not read, a publication is undecided: {why}",
+                    path.display()
+                );
+                return Default::default();
+            }
+        };
         if matches!(read, Err(DatIssue::Missing)) {
             // A dimension Horizon saved: its file, written under Sunrise's name at the next save.
             path = horizon_names::horizon_attachments_path(&self.root);
-            read = try_read_dat(&path);
+            let horizon = match self.read_level_dat_settled(&path) {
+                Ok(read) => read,
+                Err(why) => {
+                    log::warn!(
+                        "{}: not read, a publication is undecided: {why}",
+                        path.display()
+                    );
+                    return Default::default();
+                }
+            };
+            read = horizon;
         }
         let data = match read {
             Err(DatIssue::Missing) => return Default::default(),
@@ -68,9 +125,69 @@ impl SaveDir {
                     path.display(),
                     aside.display()
                 );
-                let _ = fs::rename(&path, &aside);
+                self.set_level_dat_aside(&path, &aside);
                 Default::default()
             })
+    }
+
+    /// A level data file read once its publications are decided when bound; `Err` while one stays undecided.
+    fn read_level_dat_settled(&self, path: &Path) -> Result<std::result::Result<Tag, DatIssue>> {
+        let Some(binding) = self.outstanding.binding() else {
+            return Ok(try_read_dat(path));
+        };
+        binding.settled_data(path, || try_read_dat(path))
+    }
+
+    /// `read_dat` through the world's reader fence, for read-only loads.
+    fn read_level_dat_ok(&self, path: &Path) -> Option<Tag> {
+        match self.read_level_dat_settled(path) {
+            Ok(read) => read.ok(),
+            Err(why) => {
+                log::warn!(
+                    "{}: not read, a publication is undecided: {why}",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// Settles `path`, builds replacement NBT from the settled generation, and writes or publishes it.
+    fn update_level_dat(
+        &self,
+        path: &Path,
+        build: impl FnOnce(std::result::Result<Tag, DatIssue>) -> Result<Option<Tag>>,
+    ) -> Result<()> {
+        match self.outstanding.binding() {
+            Some(binding) => binding.update_data(path, build),
+            None => match build(try_read_dat(path))? {
+                Some(tag) => write_dat(path, tag),
+                None => Ok(()),
+            },
+        }
+    }
+
+    /// `read_saved_data` through the world's reader fence.
+    fn read_saved_level_data(&self, name: &str) -> Option<Tag> {
+        self.read_level_dat_ok(&saved_data_path(&self.root, name))?
+            .get("data")
+            .cloned()
+    }
+
+    /// Moves an unreadable level data file aside, as a published removal when this level is bound.
+    fn set_level_dat_aside(&self, path: &Path, aside: &Path) {
+        let Ok(_ticket) = self.admit() else {
+            return;
+        };
+        let moved = match self.outstanding.binding() {
+            Some(binding) => binding
+                .set_data_aside(path, aside)
+                .map_err(|why| why.to_string()),
+            None => fs::rename(path, aside).map_err(|why| why.to_string()),
+        };
+        if let Err(why) = moved {
+            log::warn!("{}: not moved aside: {why}", path.display());
+        }
     }
 
     /// Install the server's read-only attachment codec context for save-time
@@ -109,6 +226,7 @@ impl SaveDir {
                     error,
                 );
             });
+        let _ticket = self.admit()?;
         // Emptied after a Horizon file was read: an empty file under Sunrise's name keeps it unread.
         if data.is_empty()
             && !path.exists()
@@ -116,13 +234,38 @@ impl SaveDir {
         {
             return Ok(());
         }
-        write_dat(
+        self.write_level_dat(
             &path,
             Tag::compound([
                 ("data", Tag::Compound(data)),
                 ("DataVersion", Tag::Int(DATA_VERSION)),
             ]),
         )
+    }
+
+    /// Writes a level data file: published through the world's log when this level is bound, as vanilla writes it when no session owns it.
+    fn write_level_dat(&self, path: &Path, tag: Tag) -> Result<()> {
+        match self.outstanding.binding() {
+            Some(binding) => {
+                let bytes = crate::lan::playerdata::encode_dat(tag)?;
+                binding.publish_data(path, Some(bytes.as_slice()))
+            }
+            None => write_dat(path, tag),
+        }
+    }
+
+    /// Removes a level data file; an absent one is not an error.
+    fn remove_level_dat(&self, path: &Path) -> Result<()> {
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        match self.outstanding.binding() {
+            Some(binding) => binding.publish_data(path, None),
+            None => match fs::remove_file(path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+                _ => Ok(()),
+            },
+        }
     }
 
     fn attachments_path(&self) -> PathBuf {
@@ -145,7 +288,17 @@ impl SaveDir {
     pub fn load_dragon_death_canceled(&self) -> (HashSet<[i32; 4]>, bool) {
         const VERSION: i32 = 1;
         let path = self.entity_metadata_path();
-        match try_read_dat(&path) {
+        let read = match self.read_level_dat_settled(&path) {
+            Ok(read) => read,
+            Err(why) => {
+                log::warn!(
+                    "{}: not read, a publication is undecided: {why}",
+                    path.display()
+                );
+                return (HashSet::new(), true);
+            }
+        };
+        match read {
             Err(DatIssue::Missing) => (HashSet::new(), false),
             Ok(root) => {
                 if root.get("version") != Some(&Tag::Int(VERSION)) {
@@ -174,7 +327,7 @@ impl SaveDir {
                     path.display(),
                     aside.display()
                 );
-                let _ = fs::rename(&path, &aside);
+                self.set_level_dat_aside(&path, &aside);
                 (HashSet::new(), false)
             }
         }
@@ -185,13 +338,9 @@ impl SaveDir {
     pub fn save_dragon_death_canceled(&self, uuids: &HashSet<[i32; 4]>) -> Result<()> {
         const VERSION: i32 = 1;
         let path = self.entity_metadata_path();
+        let _ticket = self.admit()?;
         if uuids.is_empty() {
-            if let Err(err) = fs::remove_file(&path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(err.into());
-            }
-            return Ok(());
+            return self.remove_level_dat(&path);
         }
         let mut sorted: Vec<[i32; 4]> = uuids.iter().copied().collect();
         sorted.sort_unstable();
@@ -199,7 +348,7 @@ impl SaveDir {
             .into_iter()
             .map(|u| Tag::IntArray(u.to_vec()))
             .collect();
-        write_dat(
+        self.write_level_dat(
             &path,
             Tag::compound([
                 ("DataVersion", Tag::Int(DATA_VERSION)),
@@ -229,6 +378,7 @@ impl SaveDir {
             disk: OnceLock::new(),
             writer: Mutex::new(None),
             outstanding: Default::default(),
+            lifecycle: Default::default(),
             tables: OnceLock::new(),
             professions: Default::default(),
             codec_context: Default::default(),
@@ -240,6 +390,18 @@ impl SaveDir {
             blending_lookup: OnceLock::new(),
         }
     }
+    /// The saves of level `storage`, bound at construction to its world's publication and reader fence.
+    pub fn new_bound(
+        storage: &root::LevelStorage,
+        shape: LevelShape,
+        items: Option<Arc<crate::items::Items>>,
+    ) -> Self {
+        let save = Self::new(storage.dir().to_owned(), shape, items);
+        save.attach_ownership(storage)
+            .expect("a level's own folder binds to its storage");
+        save
+    }
+
     /// Share the world's record diagnostic sink across its levels, before any writes.
     pub fn set_save_reporting(
         &mut self,
@@ -294,7 +456,7 @@ impl SaveDir {
     /// 26.3's TicketStorage: persistent tickets live in each dimension's
     /// data/minecraft/chunk_tickets.dat, with ChunkPos.CODEC's [x, z] int array.
     pub fn load_forced_chunks(&self) -> HashSet<(i32, i32)> {
-        let Some(data) = read_saved_data(&self.root, "chunk_tickets") else {
+        let Some(data) = self.read_saved_level_data("chunk_tickets") else {
             return HashSet::new();
         };
         let Some(Tag::List(tickets)) = data.get("tickets") else {
@@ -312,8 +474,9 @@ impl SaveDir {
     /// The saved `PORTAL` tickets, for `TicketStorage.activateAllDeactivatedTickets`
     /// (`Ticket.CODEC`: a non-negative level, `ticks_left` 0 when missing).
     pub fn load_portal_tickets(&self) -> Vec<crate::ticket_levels::PortalTicket> {
-        let Some(Tag::List(tickets)) =
-            read_saved_data(&self.root, "chunk_tickets").and_then(|d| d.get("tickets").cloned())
+        let Some(Tag::List(tickets)) = self
+            .read_saved_level_data("chunk_tickets")
+            .and_then(|d| d.get("tickets").cloned())
         else {
             return Vec::new();
         };
@@ -352,45 +515,50 @@ impl SaveDir {
         forced: &HashSet<(i32, i32)>,
         portal: &[crate::ticket_levels::PortalTicket],
     ) -> Result<()> {
-        if forced.is_empty()
-            && portal.is_empty()
-            && !saved_data_path(&self.root, "chunk_tickets").exists()
-        {
-            return Ok(());
-        }
-        let mut data = compound_or_empty(read_saved_data(&self.root, "chunk_tickets"));
-        // Preserve persistent tickets Sunrise does not simulate.
-        let mut tickets = match data.get("tickets") {
-            Some(Tag::List(tickets)) => tickets
-                .iter()
-                .filter(|t| !is_forced_ticket(t) && !is_portal_ticket(t))
-                .cloned()
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        };
-        let mut chunks: Vec<_> = forced.iter().copied().collect();
-        chunks.sort_unstable();
-        tickets.extend(chunks.into_iter().map(|(x, z)| {
-            Tag::compound([
-                ("type", Tag::String("minecraft:forced".into())),
-                ("level", Tag::Int(31)), // ChunkMap.FORCED_TICKET_LEVEL: ENTITY_TICKING.
-                ("chunk_pos", Tag::IntArray(vec![x, z])),
-            ])
-        }));
-        tickets.extend(portal.iter().map(|t| {
-            let mut ticket = Tag::compound([
-                ("type", Tag::String("minecraft:portal".into())),
-                ("level", Tag::Int(t.level)),
-                ("chunk_pos", Tag::IntArray(vec![t.chunk.0, t.chunk.1])),
-            ]);
-            // `optionalFieldOf("ticks_left", 0L)` leaves out its default.
-            if t.ticks_left != 0 {
-                put(&mut ticket, "ticks_left", Tag::Long(t.ticks_left));
+        let _ticket = self.admit()?;
+        let path = saved_data_path(&self.root, "chunk_tickets");
+        self.update_level_dat(&path, |settled| {
+            if forced.is_empty() && portal.is_empty() && matches!(settled, Err(DatIssue::Missing)) {
+                return Ok(None);
             }
-            ticket
-        }));
-        put(&mut data, "tickets", Tag::List(tickets));
-        write_saved_data(&self.root, "chunk_tickets", data)
+            let existing = settled.ok().and_then(|root| root.get("data").cloned());
+            let mut data = compound_or_empty(existing);
+            // Preserve persistent tickets Sunrise does not simulate.
+            let mut tickets = match data.get("tickets") {
+                Some(Tag::List(tickets)) => tickets
+                    .iter()
+                    .filter(|t| !is_forced_ticket(t) && !is_portal_ticket(t))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            let mut chunks: Vec<_> = forced.iter().copied().collect();
+            chunks.sort_unstable();
+            tickets.extend(chunks.into_iter().map(|(x, z)| {
+                Tag::compound([
+                    ("type", Tag::String("minecraft:forced".into())),
+                    ("level", Tag::Int(31)),
+                    ("chunk_pos", Tag::IntArray(vec![x, z])),
+                ])
+            }));
+            tickets.extend(portal.iter().map(|t| {
+                let mut ticket = Tag::compound([
+                    ("type", Tag::String("minecraft:portal".into())),
+                    ("level", Tag::Int(t.level)),
+                    ("chunk_pos", Tag::IntArray(vec![t.chunk.0, t.chunk.1])),
+                ]);
+                // `optionalFieldOf("ticks_left", 0L)` leaves out its default.
+                if t.ticks_left != 0 {
+                    put(&mut ticket, "ticks_left", Tag::Long(t.ticks_left));
+                }
+                ticket
+            }));
+            put(&mut data, "tickets", Tag::List(tickets));
+            Ok(Some(Tag::compound([
+                ("data", data),
+                ("DataVersion", Tag::Int(DATA_VERSION)),
+            ])))
+        })
     }
     /// The chunk tickets of mods (`data/sunrise/mod_chunk_tickets.dat`), kept
     /// out of vanilla's `chunk_tickets.dat` because vanilla decodes its ticket
@@ -399,13 +567,13 @@ impl SaveDir {
     /// any other id (a mod that is gone, or a file from before controllers) is
     /// dropped with a warning, and one that doesn't read is skipped.
     pub fn load_mod_tickets(&self, slot_of: impl Fn(&str) -> Option<u32>) -> Vec<ModTicket> {
-        let Some(root) = read_dat(&self.mod_tickets_path()) else {
+        let Some(root) = self.read_level_dat_ok(&self.mod_tickets_path()) else {
             return Vec::new();
         };
         let Some(Tag::List(tickets)) = root.get("data").and_then(|data| data.get("tickets")) else {
             return Vec::new();
         };
-        let mut dropped = std::collections::BTreeSet::new();
+        let mut dropped = std::collections::BTreeSet::new(); // LOOKUP
         let loaded = tickets
             .iter()
             .filter_map(|tag| {
@@ -423,6 +591,7 @@ impl SaveDir {
                 })
             })
             .collect();
+        // ORDER-FREE: sorted keys
         for controller in dropped {
             log::warn!(
                 "Dropping the saved chunk tickets of ticket controller {controller}: no loaded mod registers it"
@@ -442,10 +611,11 @@ impl SaveDir {
             .to_save()
             .filter_map(|t| Some(mod_ticket_to_nbt(t, id_of(t.controller)?)))
             .collect();
+        let _ticket = self.admit()?;
         if list.is_empty() && !path.exists() {
             return Ok(());
         }
-        write_dat(
+        self.write_level_dat(
             &path,
             Tag::compound([
                 ("data", Tag::compound([("tickets", Tag::List(list))])),
@@ -531,19 +701,47 @@ impl SaveDir {
         z: i32,
         read_pending: fn(&Record) -> Option<Arc<NamedTag>>,
     ) -> Result<Option<NamedTag>> {
-        let kind = Folder::of(folder);
-        let pending = self
-            .pending
-            .lock()
-            .map_err(|_| "pending writes poisoned")?
-            .get(&(kind, x, z))
-            .map(|(_, r)| r.clone());
-        if let Some(record) = pending
-            && let Ok(tag) = compression_pool::catch_encoding_panic(|| Ok(read_pending(&record)))
-        {
-            return Ok(tag.map(|t| (*t).clone()));
-        }
-        read_region_record(self.region_storage(kind), x, z)
+        self.read_current(Folder::of(folder), x, z, true, read_pending)
+    }
+    /// `read_current` without the generation.
+    fn read_current(
+        &self,
+        kind: Folder,
+        x: i32,
+        z: i32,
+        open: bool,
+        read_pending: fn(&Record) -> Option<Arc<NamedTag>>,
+    ) -> Result<Option<NamedTag>> {
+        self.read_current_with_gen(kind, x, z, open, read_pending)
+            .map(|(_, record)| record)
+    }
+    /// A record's current snapshot, the queued write else the saved one, and its generation: a bound folder captures both under one admission (fence settled, region admitted) and the record is decoded after it; an unbound folder has no generation.
+    fn read_current_with_gen(
+        &self,
+        kind: Folder,
+        x: i32,
+        z: i32,
+        open: bool,
+        read_pending: fn(&Record) -> Option<Arc<NamedTag>>,
+    ) -> Result<(EntityReadGen, Option<NamedTag>)> {
+        let storage = self.region_storage(kind);
+        let Some(binding) = self.outstanding.binding() else {
+            let queued = self
+                .pending
+                .lock()
+                .map_err(|_| "pending writes poisoned")?
+                .get(&(kind, x, z))
+                .map(|(_, record)| record.clone());
+            let record = match queued {
+                Some(record) => decode_snapshot(Snapshot::Queued(record), read_pending),
+                None if open => region::read_region_record_bound(storage, None, x, z),
+                None => region::read_region_record_readonly(storage, None, x, z),
+            }?;
+            return Ok((EntityReadGen::NonDisk, record));
+        };
+        let (read_gen, snapshot) =
+            binding.admitted_snapshot(storage, &self.pending, &self.outstanding, (x, z), open)?;
+        Ok((read_gen, decode_snapshot(snapshot, read_pending)?))
     }
     /// A record brought to the current version (`upgrade_record`); `Err` when that failed.
     fn try_read_record(
@@ -553,11 +751,24 @@ impl SaveDir {
         z: i32,
         read_pending: fn(&Record) -> Option<Arc<NamedTag>>,
     ) -> Result<Option<NamedTag>> {
-        let Some(mut record) = self.try_read_record_raw(folder, x, z, read_pending)? else {
-            return Ok(None);
+        self.try_read_record_with_gen(folder, x, z, read_pending)
+            .map(|(_, record)| record)
+    }
+    /// `try_read_record` with the generation `read_current_with_gen` captured.
+    fn try_read_record_with_gen(
+        &self,
+        folder: &str,
+        x: i32,
+        z: i32,
+        read_pending: fn(&Record) -> Option<Arc<NamedTag>>,
+    ) -> Result<(EntityReadGen, Option<NamedTag>)> {
+        let (read_gen, record) =
+            self.read_current_with_gen(Folder::of(folder), x, z, true, read_pending)?;
+        let Some(mut record) = record else {
+            return Ok((read_gen, None));
         };
         self.upgrade_record(Folder::of(folder), &mut record)?;
-        Ok(Some(record))
+        Ok((read_gen, Some(record)))
     }
     /// A record brought to the current version (`upgrade_record`).
     pub(super) fn read_record(&self, folder: &str, x: i32, z: i32) -> Option<NamedTag> {
@@ -620,25 +831,10 @@ impl SaveDir {
         registry: &BlockRegistry,
         biomes: &Biomes,
     ) -> Result<Option<Chunk>> {
-        let pending = self
-            .pending
-            .lock()
-            .map_err(|_| "pending writes poisoned")?
-            .get(&(Folder::Region, x, z))
-            .map(|(_, r)| r.clone());
-        let mut root = if let Some(record) = pending {
-            let tag = compression_pool::catch_encoding_panic(|| Ok(record.tag_for_metadata()))?;
-            let Some(tag) = tag else {
-                return Ok(None);
-            };
-            (*tag).clone()
-        } else {
-            let Some(root) =
-                region::read_region_record_readonly(self.region_storage(Folder::Region), x, z)?
-            else {
-                return Ok(None);
-            };
-            root
+        let Some(mut root) =
+            self.read_current(Folder::Region, x, z, false, Record::tag_for_metadata)?
+        else {
+            return Ok(None);
         };
         self.upgrade_record(Folder::Region, &mut root)?;
         let Some(mut chunk) = decode_readonly_full(&root, (x, z), registry, biomes, self.shape)?
@@ -667,8 +863,9 @@ impl SaveDir {
                 }
             }
         }
-        let mut chunks =
-            region::list_region_chunks_readonly(self.region_storage(Folder::Region), rx, rz)?;
+        let storage = self.region_storage(Folder::Region);
+        let binding = self.outstanding.binding();
+        let mut chunks = region::list_region_chunks_readonly(storage, binding.as_ref(), rx, rz)?;
         if !pending_deleted.is_empty() {
             chunks.retain(|pos| !pending_deleted.contains(pos));
         }
@@ -731,27 +928,27 @@ impl SaveDir {
     pub fn is_entity_read_failed(&self, x: i32, z: i32) -> bool {
         self.failed_entity_reads.lock().unwrap().contains(&(x, z))
     }
+    /// Leaves entity chunk `(x, z)` pending until the level closes and reports why its read failed.
+    pub fn mark_entity_read_failed(&self, x: i32, z: i32, error: &str) {
+        self.failed_entity_reads.lock().unwrap().insert((x, z));
+        log::error!("Failed to load entity chunk {x},{z}: {error}");
+        self.chunk_reports()
+            .report_load_failure(&self.root, x, z, &error);
+    }
     /// `EntityStorage.loadEntities`: read `entities/` separately from the terrain.
     /// An absent record is empty; a failed read leaves the entity chunk pending until the level closes.
     pub fn load_entities(&self, x: i32, z: i32) -> Result<Vec<Tag>> {
-        if self.failed_entity_reads.lock().unwrap().contains(&(x, z)) {
+        self.load_entities_with_gen(x, z).map(|(_, tags)| tags)
+    }
+    /// `load_entities` with the generation of the snapshot it read: the queued write's reserved target, the decided generation of the saved record, or `NonDisk` for a folder no ownership log binds.
+    pub fn load_entities_with_gen(&self, x: i32, z: i32) -> Result<(EntityReadGen, Vec<Tag>)> {
+        if self.is_entity_read_failed(x, z) {
             return Err("an earlier entity chunk read failed".into());
         }
-        let record = self
-            .try_read_record("entities", x, z, Record::tag_for_metadata)
-            .inspect_err(|e| {
-                self.failed_entity_reads.lock().unwrap().insert((x, z));
-                log::error!("Failed to load entity chunk {x},{z}: {e}");
-                self.chunk_reports()
-                    .report_load_failure(&self.root, x, z, e);
-            })?;
-        let mut out = Vec::new();
-        if let Some(root) = record
-            && let Some(Tag::List(list)) = root.tag.get("Entities")
-        {
-            out.extend(list.iter().cloned());
-        }
-        Ok(out)
+        let (read_gen, record) = self
+            .try_read_record_with_gen("entities", x, z, Record::tag_for_metadata)
+            .inspect_err(|e| self.mark_entity_read_failed(x, z, &e.to_string()))?;
+        Ok((read_gen, record.map_or_else(Vec::new, entity_roots)))
     }
     /// Write `chunks` into their region files and wait until they are on disk.
     pub fn save(
@@ -792,15 +989,22 @@ impl SaveDir {
                 }
             })
             .collect();
-        self.write_records("region", records, true)?;
-        self.save_poi(chunks, true)?;
+        let ticket = self.admit()?;
+        self.write_records_with(&ticket, "region", records, true)?;
+        self.save_poi(&ticket, chunks, true)?;
         Ok(chunks.len())
     }
-    pub(super) fn save_poi(&self, chunks: &[Arc<Chunk>], wait: bool) -> Result<()> {
+    pub(super) fn save_poi(
+        &self,
+        ticket: &WriteTicket<'_>,
+        chunks: &[Arc<Chunk>],
+        wait: bool,
+    ) -> Result<()> {
         if self.tables.get().is_none() {
             return Ok(());
         }
-        self.queue(Folder::Poi, self.poi_records(chunks), wait)
+        let records = self.capture_records(Folder::Poi, self.poi_records(chunks));
+        self.queue_with(ticket, Folder::Poi, records, wait)
     }
 
     fn poi_records(&self, chunks: &[Arc<Chunk>]) -> Vec<((i32, i32), Record)> {
@@ -831,17 +1035,18 @@ impl SaveDir {
         registry: &'static BlockRegistry,
         biomes: &Arc<Biomes>,
     ) -> Result<usize> {
-        self.enqueue_chunk_saves(chunks, registry, biomes, None)?;
+        let saves = self.capture_chunk_saves(chunks, registry, biomes)?;
+        self.enqueue_chunk_saves(&self.admit()?, saves, None)?;
         Ok(chunks.len())
     }
 
-    fn enqueue_chunk_saves(
+    /// Run the chunks' snapshot callbacks and codecs; the caller admits the write afterwards.
+    fn capture_chunk_saves(
         &self,
         chunks: &[Arc<Chunk>],
         registry: &'static BlockRegistry,
         biomes: &Arc<Biomes>,
-        eviction: Option<&EvictionWrites>,
-    ) -> Result<()> {
+    ) -> Result<ChunkSaves> {
         let encoding = self.encoding_for_save_later(chunks, registry, biomes)?;
         let records = chunks
             .iter()
@@ -853,8 +1058,20 @@ impl SaveDir {
                 )
             })
             .collect();
-        self.enqueue_records(Folder::Region, records, eviction)?;
-        self.enqueue_records(Folder::Poi, self.poi_records(chunks), eviction)
+        Ok(ChunkSaves {
+            region: self.capture_records(Folder::Region, records),
+            poi: self.capture_records(Folder::Poi, self.poi_records(chunks)),
+        })
+    }
+
+    fn enqueue_chunk_saves(
+        &self,
+        ticket: &WriteTicket<'_>,
+        saves: ChunkSaves,
+        eviction: Option<&EvictionWrites>,
+    ) -> Result<()> {
+        self.enqueue_records(ticket, Folder::Region, saves.region, eviction)?;
+        self.enqueue_records(ticket, Folder::Poi, saves.poi, eviction)
     }
 
     /// Save the records required by an idle column eviction and wait for queued
@@ -867,20 +1084,52 @@ impl SaveDir {
         registry: &'static BlockRegistry,
         biomes: &Arc<Biomes>,
         entities: Vec<((i32, i32), Vec<Tag>)>,
+        owned: Vec<((i32, i32), ownership_log::PublicationCandidate)>,
     ) -> Result<HashSet<(i32, i32)>> {
         let eviction = EvictionWrites::default();
-        if !chunks.is_empty() {
-            self.enqueue_chunk_saves(chunks, registry, biomes, Some(&eviction))?;
-        }
+        let saves = if chunks.is_empty() {
+            None
+        } else {
+            Some(self.capture_chunk_saves(chunks, registry, biomes)?)
+        };
         let records = self.entity_records(entities, Some(&eviction));
-        self.enqueue_records(Folder::Entities, records, Some(&eviction))?;
-        self.wait_for_writes()?;
+        let queued: HashSet<(i32, i32)> = records.iter().map(|(key, _)| *key).collect();
+        let owned = owned
+            .into_iter()
+            .filter(|(key, _)| queued.contains(key))
+            .collect();
+        let records = self.capture_records(Folder::Entities, records);
+        let ticket = self.admit()?;
+        if let Some(saves) = saves {
+            self.enqueue_chunk_saves(&ticket, saves, Some(&eviction))?;
+        }
+        self.enqueue_owned(&ticket, Folder::Entities, records, Some(&eviction), owned)?;
+        self.wait_for_writes(&ticket)?;
         Ok(eviction.refused())
+    }
+
+    /// Whether this dimension folder publishes through a bound world ownership log.
+    pub fn is_ownership_bound(&self) -> bool {
+        self.outstanding.binding().is_some()
     }
 
     /// Write the entity chunks (`EntityStorage`): an empty list deletes it.
     pub fn save_entities(&self, chunks: Vec<((i32, i32), Vec<Tag>)>) -> Result<()> {
         self.queue(Folder::Entities, self.entity_records(chunks, None), true)
+    }
+    /// Write entity chunks with K11.O publication candidates and wait until they are on disk.
+    pub fn save_entities_owned(
+        &self,
+        chunks: Vec<((i32, i32), Vec<Tag>)>,
+        owned: Vec<((i32, i32), ownership_log::PublicationCandidate)>,
+    ) -> Result<()> {
+        let records = self.entity_records(chunks, None);
+        let queued: HashSet<(i32, i32)> = records.iter().map(|(key, _)| *key).collect();
+        let owned = owned
+            .into_iter()
+            .filter(|(key, _)| queued.contains(key))
+            .collect();
+        self.queue_owned(Folder::Entities, records, owned, true)
     }
     /// `save_entities` on the writer thread. Returns the entity chunk keys
     /// actually queued (excluding any whose earlier read failed).
@@ -891,6 +1140,21 @@ impl SaveDir {
         let records = self.entity_records(chunks, None);
         let queued = records.iter().map(|(key, _)| *key).collect();
         self.queue(Folder::Entities, records, false)?;
+        Ok(queued)
+    }
+    /// `save_entities_later` with K11.O publication candidates attached to their records.
+    pub fn save_entities_later_owned(
+        &self,
+        chunks: Vec<((i32, i32), Vec<Tag>)>,
+        owned: Vec<((i32, i32), ownership_log::PublicationCandidate)>,
+    ) -> Result<HashSet<(i32, i32)>> {
+        let records = self.entity_records(chunks, None);
+        let queued: HashSet<(i32, i32)> = records.iter().map(|(key, _)| *key).collect();
+        let owned = owned
+            .into_iter()
+            .filter(|(key, _)| queued.contains(key))
+            .collect();
+        self.queue_owned(Folder::Entities, records, owned, false)?;
         Ok(queued)
     }
     /// `PersistentEntitySectionManager.storeChunkSections`: never store a pending entity chunk.
@@ -984,5 +1248,112 @@ impl SaveDir {
             self.shape.column(),
             self.shape.sky_light,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::save::ownership::{
+        CommitId, Generation, Location, LogEntry, PreservedPath, PublishIntent, RecordGen,
+    };
+    use crate::save::ownership_log::{OwnershipLog, WorldLayout, WorldOwnership};
+    use smallvec::SmallVec;
+
+    #[test]
+    fn save_chunk_tickets_refuses_undecided_and_preserves_retained_on_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial_ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+        let initial_root = root::RootHandle::bound(dir.path().to_path_buf(), initial_ownership);
+        let initial_storage = initial_root
+            .level_storage(sunrise_core::level_key::LevelKey::OVERWORLD)
+            .unwrap();
+        let initial_save = SaveDir::new_bound(&initial_storage, LevelShape::OVERWORLD, None);
+        let path = saved_data_path(&initial_save.root, "chunk_tickets");
+        let start_ticket = Tag::compound([
+            ("type", Tag::String("minecraft:start".into())),
+            ("level", Tag::Int(22)),
+            ("chunk_pos", Tag::IntArray(vec![3, 4])),
+        ]);
+        let forced_ticket = Tag::compound([
+            ("type", Tag::String("minecraft:forced".into())),
+            ("level", Tag::Int(31)),
+            ("chunk_pos", Tag::IntArray(vec![1, 1])),
+        ]);
+        initial_save
+            .write_level_dat(
+                &path,
+                Tag::compound([
+                    (
+                        "data",
+                        Tag::compound([("tickets", Tag::List(vec![start_ticket, forced_ticket]))]),
+                    ),
+                    ("DataVersion", Tag::Int(DATA_VERSION)),
+                ]),
+            )
+            .unwrap();
+        let saved_bytes = fs::read(&path).unwrap();
+        let old_digest = sunrise_core::md5::md5(&saved_bytes);
+        drop(initial_save);
+        drop(initial_storage);
+        drop(initial_root);
+
+        let layout = WorldLayout::new(dir.path());
+        let data_file = layout.data_file(&path).unwrap();
+        let prev_path = path.with_file_name("chunk_tickets.dat.prev.99");
+        let tmp_path = path.with_file_name("chunk_tickets.dat.tmp.99");
+        let (mut log, _) = OwnershipLog::open(&layout.log_path()).unwrap();
+        log.append(&[LogEntry::Intent(PublishIntent {
+            id: CommitId(99),
+            target: RecordGen {
+                file: data_file,
+                seq: 2,
+            },
+            old: Generation {
+                at: Location::File {
+                    path: PreservedPath(prev_path.clone()),
+                },
+                digest: old_digest,
+                len: saved_bytes.len() as u32,
+            },
+            prepared: Generation {
+                at: Location::File {
+                    path: PreservedPath(tmp_path),
+                },
+                digest: [0xaa; 16],
+                len: 4,
+            },
+            receives: SmallVec::new(),
+            retires: SmallVec::new(),
+            holds: SmallVec::new(),
+        })])
+        .unwrap();
+        drop(log);
+        fs::write(&path, b"corrupt").unwrap();
+
+        let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+        let root = root::RootHandle::bound(dir.path().to_path_buf(), ownership);
+        let storage = root
+            .level_storage(sunrise_core::level_key::LevelKey::OVERWORLD)
+            .unwrap();
+        let save = SaveDir::new_bound(&storage, LevelShape::OVERWORLD, None);
+        let next_forced = HashSet::from([(7, 8)]);
+        assert!(save.save_chunk_tickets(&next_forced, &[]).is_err());
+
+        fs::write(&prev_path, &saved_bytes).unwrap();
+        save.save_chunk_tickets(&next_forced, &[]).unwrap();
+
+        let settled = save.read_saved_level_data("chunk_tickets").unwrap();
+        let Some(Tag::List(tickets)) = settled.get("tickets") else {
+            panic!("expected tickets list after settled save");
+        };
+        assert!(tickets.iter().any(|t| {
+            t.get("type") == Some(&Tag::String("minecraft:start".into()))
+                && t.get("chunk_pos") == Some(&Tag::IntArray(vec![3, 4]))
+        }));
+        assert!(tickets.iter().any(|t| {
+            t.get("type") == Some(&Tag::String("minecraft:forced".into()))
+                && t.get("chunk_pos") == Some(&Tag::IntArray(vec![7, 8]))
+        }));
     }
 }

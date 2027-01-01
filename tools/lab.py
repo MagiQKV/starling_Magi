@@ -134,10 +134,15 @@ def binary(folder, name):
 _SCRATCH_DIRS = []
 
 
-def _scratch_dir(prefix):
-    path = tempfile.mkdtemp(prefix=prefix)
+def _scratch_dir(prefix, dir=None):
+    path = tempfile.mkdtemp(prefix=prefix, dir=dir)
     _SCRATCH_DIRS.append(path)
     return path
+
+
+def short_socket_dir(prefix="sctl-"):
+    """A short folder under /tmp (not TMPDIR) so `<folder>/c.sock` fits AF_UNIX's 104/108-byte path limit."""
+    return Path(_scratch_dir(prefix, None if os.name == "nt" else "/tmp"))
 
 
 @atexit.register

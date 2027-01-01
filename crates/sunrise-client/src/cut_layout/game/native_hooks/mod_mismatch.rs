@@ -27,11 +27,13 @@ pub(crate) mod tests {
                     execution_role::ExecutionRole::DedicatedServer,
                 ] {
                     sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                        game.options.execution_role = role;
-                        game.level.saved_mods = None;
-                        game.check_mod_mismatch();
-                        game.level.saved_mods = Some(vec![]);
-                        game.check_mod_mismatch();
+                        game.with_turn(|game, lp| {
+                            game.options.execution_role = role;
+                            game.level.saved_mods = None;
+                            game.check_mod_mismatch(lp);
+                            game.level.saved_mods = Some(vec![]);
+                            game.check_mod_mismatch(lp);
+                        });
                     });
                 }
             },
@@ -87,20 +89,24 @@ pub(crate) mod tests {
         let dir = world_with_gone_mod("resolved-missing-mod");
         let before = std::fs::read(dir.join("level.dat")).unwrap();
         sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-            let missing = game.ask_missing_mods(&dir);
-            assert_eq!(
-                missing.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-                ["gone"]
-            );
+            game.with_turn(|game, lp| {
+                let missing = game.ask_missing_mods(lp, &dir);
+                assert_eq!(
+                    missing.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                    ["gone"]
+                );
+            });
         });
         mod_platform::testing::with_mods(
             vec![ModEntry::new("migrator", Box::new(Migrator))].into(),
             || {
                 sunrise_gameplay::game::native_entity_refs::tests::with_game(|game| {
-                    assert!(game.ask_missing_mods(&dir).is_empty());
-                    // The open uses this answer instead of asking the mods again.
-                    let (_, resolved) = level_mods::take_answer(&dir).unwrap();
-                    assert_eq!(resolved[0].resolver, "migrator");
+                    game.with_turn(|game, lp| {
+                        assert!(game.ask_missing_mods(lp, &dir).is_empty());
+                        // The open uses this answer instead of asking the mods again.
+                        let (_, resolved) = level_mods::take_answer(&dir).unwrap();
+                        assert_eq!(resolved[0].resolver, "migrator");
+                    });
                 });
             },
         );

@@ -81,19 +81,19 @@ subgroups false
     program 1 shadow Shadow
       settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
       geometry triangles 4
-      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      geometry-vertex spirv 4e602cacdb4f6a638736ea0bd92f4ae6dd984469481d6c1300c871e561a76808 words 11205
       fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
       interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
     program 2 shadow Shadow
       settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
       geometry triangles 4
-      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      geometry-vertex spirv 4e602cacdb4f6a638736ea0bd92f4ae6dd984469481d6c1300c871e561a76808 words 11205
       fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
       interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
     program 3 shadow Shadow
       settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
       geometry triangles 4
-      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      geometry-vertex spirv 4e602cacdb4f6a638736ea0bd92f4ae6dd984469481d6c1300c871e561a76808 words 11205
       fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
       interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
     program 4 shadow Shadow
@@ -190,19 +190,19 @@ subgroups true
     program 1 shadow Shadow
       settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
       geometry triangles 4
-      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      geometry-vertex spirv 4e602cacdb4f6a638736ea0bd92f4ae6dd984469481d6c1300c871e561a76808 words 11205
       fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
       interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
     program 2 shadow Shadow
       settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
       geometry triangles 4
-      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      geometry-vertex spirv 4e602cacdb4f6a638736ea0bd92f4ae6dd984469481d6c1300c871e561a76808 words 11205
       fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
       interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
     program 3 shadow Shadow
       settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
       geometry triangles 4
-      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      geometry-vertex spirv 4e602cacdb4f6a638736ea0bd92f4ae6dd984469481d6c1300c871e561a76808 words 11205
       fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
       interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
     program 4 shadow Shadow

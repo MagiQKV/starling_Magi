@@ -45,7 +45,7 @@ pub(crate) mod player_leave_tests {
                     mod_api::AttachmentDescriptor::new("leave_test:value", || 0i32).serialize(
                         AttachmentCodec {
                             encode: |n, _| Ok(Some(Compound::from([("n".into(), Tag::Int(*n))]))),
-                            decode: |data, _| match data.get(&"n".into()) {
+                            decode: |data, _| match data.get_str("n") {
                                 Some(Tag::Int(n)) => Ok(*n),
                                 _ => Err(AttachmentError::Decode),
                             },
@@ -73,7 +73,9 @@ pub(crate) mod player_leave_tests {
                 .map(|player| player.uuid())
                 .collect();
             let player = host.player(event.player);
-            let living = player.and_then(|player| host.living(player.entity()));
+            let living = player
+                .and_then(|player| player.body(host))
+                .and_then(|body| host.living(body.entity()));
             let asleep = living.is_some_and(|living| living.sleeping_pos(host).is_some());
             let value = self.value.lock().unwrap().clone().unwrap();
             let attached = value.set(host, Holder::Player(event.player), 77);
@@ -101,17 +103,18 @@ pub(crate) use crate::game::server_side::native_hooks_server::player_leave::play
         }
         first_of_two_leaves(
             |game| {
-                game.server
+                let key = game
+                    .server
                     .lan
-                    .as_mut()
+                    .as_ref()
                     .unwrap()
                     .hub
-                    .update_guest(12, |g| {
-                        g.bed = Some([5, 64, 5]);
-                        g.sleeping = true;
-                        g.sleep_timer = 10;
-                    })
-                    .unwrap();
+                    .guest(12)
+                    .unwrap()
+                    .player;
+                let mode = game.server.players.get_mut(key).unwrap().mode_parts();
+                *mode.sleeping = Some([5, 64, 5]);
+                *mode.sleep_timer = 10;
             },
             |_, told| {
                 assert_eq!(told.len(), 2, "{told:?}");

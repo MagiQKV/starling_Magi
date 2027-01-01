@@ -2,23 +2,29 @@ use crate::game::ServerGame;
 
 impl ServerGame<'_> {
     /// The projectiles tick ([`Game::tick_projectiles_now`]), and each one's move is filed.
-    pub fn tick_projectiles(&mut self) -> super::Result<()> {
-        self.tick_projectiles_now()
+    pub fn tick_projectiles(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> super::Result<()> {
+        self.tick_projectiles_now(lp)
     }
 
     /// `Entity.teleport` placed as `/tp` places it ([`Game::place_teleport_in_level`]), then filed
     /// and told as one position update (`/tp`, a mob's ender pearl).
     pub fn place_teleport_filed(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         t: super::commands::Target,
         pos: [f64; 3],
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
         turn_riders: bool,
     ) -> Option<[f64; 3]> {
-        let from = self.place_teleport_in_level(t, pos, rotation, relative, turn_riders);
-        if let (Some(entity), Some(to)) = (self.network_entity_id(t), self.target_position(t)) {
-            self.entity_section_moved(entity as u32, from, to);
+        let from = self.place_teleport_in_level(lp, t, pos, rotation, relative, turn_riders);
+        if let (Some(entity), Some(to)) =
+            (self.network_entity_id(lp, t), self.target_position(lp, t))
+        {
+            self.entity_section_moved(lp, entity as u32, from, to);
         }
         from
     }

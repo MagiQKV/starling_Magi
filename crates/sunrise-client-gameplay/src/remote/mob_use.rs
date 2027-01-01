@@ -1,5 +1,6 @@
 //! Predicates behind a client answering a right click on a remote mob.
 use sunrise_client::mobs::{Mob, Species, equine, llama, panda};
+use sunrise_sim::mobs::MobSyncedRef;
 
 /// `AbstractNautilus.mobInteract` on a client: its food is answered while the
 /// nautilus takes it (taming items for an untamed adult, its food once tamed),
@@ -27,8 +28,8 @@ pub fn copper_golem_takes(item: &str, shears: bool, holding: bool, shearable: bo
 ///
 /// `handleEating` gates both on `isBaby() && !isAgeLocked()` — a locked baby
 /// does not grow, and the particle goes with the growth.
-pub fn ages_on_food(m: &Mob, item: &str) -> bool {
-    if m.extra.age_locked || item.is_empty() {
+pub fn ages_on_food(m: &Mob, synced: MobSyncedRef<'_>, item: &str) -> bool {
+    if synced.age_locked() || item.is_empty() {
         return false;
     }
     // Tadpole.feed draws the same particle on both sides; a tadpole is never
@@ -61,9 +62,9 @@ pub fn ages_on_food(m: &Mob, item: &str) -> bool {
 }
 
 /// `Game::remote_mob_swings` for mob `m` and the held `item`.
-pub fn mob_swings(m: &Mob, item: &str) -> bool {
+pub fn mob_swings(m: &Mob, synced: MobSyncedRef<'_>, item: &str) -> bool {
     let food = m.kind.food.iter().any(|f| f.as_str() == item);
-    let hurt = m.health < m.attrs.max_health;
+    let hurt = synced.health() < m.attrs.max_health;
     match m.species() {
         // AbstractHorse.fedFood (Camel's, Llama's too): SUCCESS_SERVER,
         // which swings on the server's side only.
@@ -96,7 +97,7 @@ pub fn mob_swings(m: &Mob, item: &str) -> bool {
         && !matches!(m.species(), Species::Nautilus | Species::ZombieNautilus)
         && food
     {
-        return m.is_baby() && !m.extra.age_locked;
+        return m.is_baby() && !synced.age_locked();
     }
     // A tame wolf, cat or parrot sits or stands up: SUCCESS
     // (TamableAnimal's subclasses), so it swings.

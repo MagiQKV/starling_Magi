@@ -13,7 +13,8 @@
 //! as they did before the log existed. Other crates, including native mods and their helper
 //! crates, reach the file through INFO too, with their target prefixed to identify the source.
 //! `SUNRISE_LOG_STDERR` also echoes selected targets to stderr for development.
-use std::collections::{HashMap, VecDeque};
+use crate::fast_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -451,7 +452,7 @@ enum Gate {
 /// Warnings and errors per line of code, in windows of [`FLOOD_WINDOW`].
 #[derive(Default)]
 struct Floods {
-    sites: HashMap<(String, u32), Flood>,
+    sites: FxHashMap<(String, u32), Flood>, // LOOKUP
 }
 
 struct Flood {

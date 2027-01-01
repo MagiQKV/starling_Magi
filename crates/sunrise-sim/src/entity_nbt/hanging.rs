@@ -1,9 +1,143 @@
 //! Block-attached hanging entities: paintings and item frames.
+use super::projectile_fields::{PassthroughKeys, write_optional};
 use super::*;
+use crate::store::codec::{Decoded, FamilyCodec};
+
+/// The painting keys beside the base: facing, attached block and the keyed variant.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PaintingFields {
+    pub block_pos: Option<[i32; 3]>,
+    pub facing: u8,
+    pub variant: Option<String>,
+    pub passthrough: PassthroughKeys,
+}
+
+pub struct PaintingCodec;
+
+impl FamilyCodec<PaintingFields> for PaintingCodec {
+    const OWNS: &'static [&'static str] = &[
+        "facing",
+        "block_pos",
+        "variant",
+        "invulnerable_time",
+        "Team",
+    ];
+
+    fn write_fields(value: &PaintingFields, out: &mut Compound) {
+        out.insert("facing".into(), Tag::Byte(value.facing as i8));
+        let block_pos = value.block_pos.map(|pos| Tag::IntArray(pos.to_vec()));
+        write_optional(out, "block_pos", &block_pos);
+        let variant = value.variant.as_deref().map(string);
+        write_optional(out, "variant", &variant);
+        value.passthrough.write(out);
+    }
+
+    fn read_fields(tag: &Compound) -> Decoded<PaintingFields> {
+        Decoded::Known(PaintingFields {
+            block_pos: stored_block_pos(tag),
+            facing: legacy_direction_index(number(tag.get_str("facing")).unwrap_or(0), 4),
+            variant: text(tag.get_str("variant")),
+            passthrough: PassthroughKeys::read(tag),
+        })
+    }
+
+    fn finalize(value: &mut PaintingFields) {
+        value.facing %= 4;
+    }
+}
+
+/// The item frame keys beside the base; `item` is the saved `Item` compound, which callers decode and encode against their `Items`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemFrameFields {
+    pub block_pos: Option<[i32; 3]>,
+    pub facing: u8,
+    pub rotation: i8,
+    pub drop_chance: f32,
+    pub invisible: bool,
+    pub fixed: bool,
+    pub item: Option<Tag>,
+    pub passthrough: PassthroughKeys,
+}
+
+impl Default for ItemFrameFields {
+    fn default() -> Self {
+        Self {
+            block_pos: None,
+            facing: 0,
+            rotation: 0,
+            drop_chance: 1.0,
+            invisible: false,
+            fixed: false,
+            item: None,
+            passthrough: PassthroughKeys::default(),
+        }
+    }
+}
+
+pub struct ItemFrameCodec;
+
+impl FamilyCodec<ItemFrameFields> for ItemFrameCodec {
+    const OWNS: &'static [&'static str] = &[
+        "Facing",
+        "block_pos",
+        "ItemRotation",
+        "ItemDropChance",
+        "Invisible",
+        "Fixed",
+        "Item",
+        "invulnerable_time",
+        "Team",
+    ];
+
+    fn write_fields(value: &ItemFrameFields, out: &mut Compound) {
+        out.insert("Facing".into(), Tag::Byte(value.facing as i8));
+        let block_pos = value.block_pos.map(|pos| Tag::IntArray(pos.to_vec()));
+        write_optional(out, "block_pos", &block_pos);
+        out.insert("ItemRotation".into(), Tag::Byte(value.rotation));
+        out.insert(
+            "ItemDropChance".into(),
+            Tag::Float(value.drop_chance.to_bits()),
+        );
+        out.insert("Invisible".into(), Tag::Byte(i8::from(value.invisible)));
+        out.insert("Fixed".into(), Tag::Byte(i8::from(value.fixed)));
+        out.remove_str("Item");
+        if let Some(item) = &value.item {
+            out.insert("Item".into(), item.clone());
+        }
+        value.passthrough.write(out);
+    }
+
+    fn read_fields(tag: &Compound) -> Decoded<ItemFrameFields> {
+        Decoded::Known(ItemFrameFields {
+            block_pos: stored_block_pos(tag),
+            facing: legacy_direction_index(number(tag.get_str("Facing")).unwrap_or(0), 6),
+            // `TagValueInput.getByteOr` narrows before `ItemFrame.setRotation`'s remainder.
+            rotation: (tag.get_str("ItemRotation").and_then(int_value).unwrap_or(0) as i8) % 8,
+            drop_chance: float(tag.get_str("ItemDropChance")).map_or(1.0, |v| v as f32),
+            invisible: flag_value(tag.get_str("Invisible"), false),
+            fixed: flag_value(tag.get_str("Fixed"), false),
+            item: tag.get_str("Item").cloned(),
+            passthrough: PassthroughKeys::read(tag),
+        })
+    }
+
+    fn finalize(value: &mut ItemFrameFields) {
+        value.facing %= 6;
+        value.rotation %= 8;
+    }
+}
+
+/// `BlockAttachedEntity`'s saved `block_pos`: an int array of three, as stored.
+fn stored_block_pos(tag: &Compound) -> Option<[i32; 3]> {
+    match tag.get_str("block_pos") {
+        Some(Tag::IntArray(v)) if v.len() == 3 => Some([v[0], v[1], v[2]]),
+        _ => None,
+    }
+}
 
 /// The pitch `Entity.load` leaves on a hanging entity: `setXRot` ignores a
 /// non-finite value and otherwise clamps `xRot % 360` to +-90. `Painting` and
-/// `HangingEntity.setDirection` only write the yaw, so the loaded pitch is
+/// `HangingEntity::setDirection` only write the yaw, so the loaded pitch is
 /// kept and `Entity.saveWithoutId` writes it back.
 pub(super) fn loaded_pitch(raw: Option<&Tag>) -> f32 {
     raw.map_or(0.0, |tag| loaded_rotation(tag)[1])
@@ -39,7 +173,7 @@ pub fn painting_to_nbt(p: &Painting, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
     if let Some(key) = &p.variant {
         tag.insert("variant".into(), string(key));
     } else {
-        tag.remove(&"variant".into());
+        tag.remove(&sunrise_core::nbt::JavaString::from("variant"));
     }
     tag.finish()
 }
@@ -47,8 +181,8 @@ pub fn painting_to_nbt(p: &Painting, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
 /// closer than 16 blocks to the block holding `Pos`; else (a summoned one
 /// has none) `setPos` puts it at that block.
 pub(super) fn attached_block_pos(tag: &Tag) -> Option<[i32; 3]> {
-    let stored = match tag.get("block_pos") {
-        Some(Tag::IntArray(v)) if v.len() == 3 => Some([v[0], v[1], v[2]]),
+    let stored = match tag {
+        Tag::Compound(map) => stored_block_pos(map),
         _ => None,
     };
     let Some(at) = position(tag) else {
@@ -70,15 +204,21 @@ pub(super) fn attached_block_pos(tag: &Tag) -> Option<[i32; 3]> {
 }
 /// `Direction.from3DDataValue` / `from2DDataValue`: the byte read by
 /// `LEGACY_ID_CODEC` indexes the table as `abs(data % modulus)`, never clamped.
-pub(super) fn wrap_data_value(raw: impl TryInto<i64> + Copy, modulus: i64) -> u8 {
+pub(super) fn legacy_direction_index(raw: impl TryInto<i64> + Copy, modulus: i64) -> u8 {
     let byte = raw.try_into().unwrap_or(0) as i8;
     (i64::from(byte) % modulus).unsigned_abs() as u8
 }
 /// The block position, facing and variant (if saved) of a painting.
 pub fn painting_from_nbt(tag: &Tag) -> Option<([i32; 3], u8, Option<String>)> {
     let pos = attached_block_pos(tag)?;
-    let facing = wrap_data_value(number(tag.get("facing")).unwrap_or(0), 4);
-    Some((pos, facing, text(tag.get("variant"))))
+    let Tag::Compound(map) = tag else {
+        return None;
+    };
+    let Decoded::Known(mut fields) = PaintingCodec::read_fields(map) else {
+        return None;
+    };
+    PaintingCodec::finalize(&mut fields);
+    Some((pos, fields.facing, fields.variant))
 }
 
 use crate::entities::ItemFrame;
@@ -104,51 +244,51 @@ pub fn item_frame_to_nbt(
         on_ground: raw.is_some_and(|raw| flag(raw, "OnGround")),
         fall_distance: raw.map_or(0.0, |raw| ground_from_nbt(raw).1),
     };
-    let mut tag = base.tag(raw);
+    let mut tag = base.non_mob_tag(raw);
     // `Entity.saveWithoutId`: `CustomName` before the frame's own fields.
     if let Some(name) = &f.custom_name {
         put(&mut tag, "CustomName", name.clone());
     } else if let Tag::Compound(map) = &mut tag {
-        map.remove(&"CustomName".into());
+        map.remove_str("CustomName");
     }
-    put(&mut tag, "Facing", Tag::Byte(f.facing as i8));
-    put(&mut tag, "block_pos", Tag::IntArray(f.pos.to_vec()));
-    put(&mut tag, "ItemRotation", Tag::Byte(f.rotation));
-    put(
-        &mut tag,
-        "ItemDropChance",
-        Tag::Float(f.drop_chance.to_bits()),
-    );
-    put(&mut tag, "Invisible", Tag::Byte(i8::from(f.invisible)));
-    put(&mut tag, "Fixed", Tag::Byte(i8::from(f.fixed)));
     if let Tag::Compound(map) = &mut tag {
-        map.remove(&sunrise_core::nbt::JavaString::from("Item"));
-    }
-    if let Some(item) = &f.item {
-        put(&mut tag, "Item", item_to_nbt(item, items));
+        let fields = ItemFrameFields {
+            block_pos: Some(f.pos),
+            facing: f.facing,
+            rotation: f.rotation,
+            drop_chance: f.drop_chance,
+            invisible: f.invisible,
+            fixed: f.fixed,
+            item: f.item.as_ref().map(|item| item_to_nbt(item, items)),
+            passthrough: PassthroughKeys::default(),
+        };
+        ItemFrameCodec::write_fields(&fields, map);
     }
     tag
 }
 /// `ItemFrame.readAdditionalSaveData`: an absent Facing defaults to Direction.DOWN.
-pub fn item_frame_from_nbt(tag: &Tag, id: u32) -> Option<ItemFrame> {
+pub fn item_frame_from_nbt(tag: &Tag) -> Option<ItemFrame> {
     let pos = hanging::attached_block_pos(tag)?;
+    let Tag::Compound(map) = tag else {
+        return None;
+    };
+    let Decoded::Known(mut fields) = ItemFrameCodec::read_fields(map) else {
+        return None;
+    };
+    ItemFrameCodec::finalize(&mut fields);
     Some(ItemFrame {
         attachment_lifetime: Default::default(),
-        join: Default::default(),
-        id,
         pos,
-        facing: hanging::wrap_data_value(number(tag.get("Facing")).unwrap_or(0), 6),
+        facing: fields.facing,
         glow: kind(tag).as_deref() == Some("minecraft:glow_item_frame"),
-        item: tag.get("Item").and_then(item_from_nbt),
-        // `TagValueInput.getByteOr` narrows before `ItemFrame.setRotation`'s remainder.
-        rotation: (tag.get("ItemRotation").and_then(int_value).unwrap_or(0) as i8) % 8,
-        drop_chance: float(tag.get("ItemDropChance")).map_or(1.0, |v| v as f32),
-        fixed: flag(tag, "Fixed"),
-        invisible: flag(tag, "Invisible"),
+        item: fields.item.as_ref().and_then(item_from_nbt),
+        rotation: fields.rotation,
+        drop_chance: fields.drop_chance,
+        fixed: fields.fixed,
+        invisible: fields.invisible,
         check_interval: 0,
         ticks: 0,
         custom_name: tag.get("CustomName").cloned(),
-        random: crate::random_source::entity(),
     })
 }
 
@@ -165,7 +305,7 @@ mod tests {
             ("OnGround", Tag::Byte(1)),
             ("fall_distance", Tag::Double(3.5f64.to_bits())),
         ]);
-        let frame = item_frame_from_nbt(&tag, 1).unwrap();
+        let frame = item_frame_from_nbt(&tag).unwrap();
         let saved = item_frame_to_nbt(&frame, [1, 2, 3, 4], Some(&tag), &Default::default());
         // A component beyond 10 loads as 0, the others stay.
         assert_eq!(motion(&saved), Vec3::new(0.5, 0.0, -0.25));
@@ -191,8 +331,6 @@ mod tests {
         let (pos, facing, variant) = painting_from_nbt(&tag).unwrap();
         let mut painting = Painting {
             attachment_lifetime: Default::default(),
-            join: Default::default(),
-            id: 1,
             pos,
             facing,
             variant: variant.map(Into::into),

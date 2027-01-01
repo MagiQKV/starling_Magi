@@ -1,0 +1,3 @@
+sunrise-client-gameplay game::client_side::block_screen_effect_draw_tests::a_camera_in_a_mod_fluid_takes_its_fog_before_the_fog_hooks lib daily child-process
+sunrise-client-gameplay game::client_side::block_screen_effect_draw_tests::the_eye_in_a_mod_fluid_draws_its_overlay_from_the_tick_sample lib daily child-process
+sunrise-client-gameplay game::client_side::client_reload::texture_atlases::tests::the_gui_atlas_keeps_its_loads_fluid_camera_looks_when_it_restitches lib daily child-process

@@ -3,8 +3,9 @@
 //! its saved form, and the combat numbers the enchantments give (Sharpness,
 //! Smite, Bane of Arthropods, Fire Aspect, Knockback, Power, Punch, Flame,
 //! Quick Charge and the protections).
-use super::{DamageKind, Mob, Species};
+use super::{Damage, Mob, Species, species_has};
 use std::sync::Arc;
+use sunrise_game_data::tags::{DamageTypeTag, EntityTypeTag, TagGeneration};
 
 /// Equipment slots in the order `Extra` keeps them.
 pub const MAIN: usize = 0;
@@ -83,48 +84,24 @@ pub fn upgrade(m: &mut Mob, slot: usize, id: &str, level: u32) {
         .upgrade(slot, id, level);
 }
 
-/// `#sensitive_to_smite` and `#sensitive_to_bane_of_arthropods`.
-fn undead(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Zombie
-            | Species::Husk
-            | Species::Drowned
-            | Species::ZombieVillager
-            | Species::ZombifiedPiglin
-            | Species::Skeleton
-            | Species::Stray
-            | Species::Bogged
-            | Species::Parched
-            | Species::WitherSkeleton
-            | Species::Wither
-            | Species::Phantom
-            | Species::Zoglin
-            | Species::SkeletonHorse
-            | Species::ZombieHorse
-            | Species::CamelHusk
-            | Species::ZombieNautilus
-    )
-}
-fn arthropod(s: Species) -> bool {
-    matches!(
-        s,
-        Species::Spider
-            | Species::CaveSpider
-            | Species::Silverfish
-            | Species::Endermite
-            | Species::Bee
-    )
-}
 /// The `minecraft:damage` bonus of a weapon's levels against `target`.
-pub fn damage_bonus(levels: &[(Arc<str>, u32)], target: Option<Species>) -> f32 {
+pub fn damage_bonus(
+    levels: &[(Arc<str>, u32)],
+    target: Option<Species>,
+    tags: &TagGeneration,
+) -> f32 {
+    let target_in = |tag| target.is_some_and(|species| species_has(tags, tag, species));
     let mut bonus = 0.0;
     for (id, l) in levels {
         let l = *l as f32;
         match &**id {
             "minecraft:sharpness" => bonus += 1.0 + 0.5 * (l - 1.0),
-            "minecraft:smite" if target.is_some_and(undead) => bonus += 2.5 * l,
-            "minecraft:bane_of_arthropods" if target.is_some_and(arthropod) => bonus += 2.5 * l,
+            "minecraft:smite" if target_in(EntityTypeTag::SensitiveToSmite) => bonus += 2.5 * l,
+            "minecraft:bane_of_arthropods"
+                if target_in(EntityTypeTag::SensitiveToBaneOfArthropods) =>
+            {
+                bonus += 2.5 * l
+            }
             _ => {}
         }
     }
@@ -152,8 +129,8 @@ pub fn attack_damage(m: &Mob, items: Option<&crate::items::Items>) -> f32 {
     ) as f32
 }
 /// The extra damage of the mob's held weapon against a target species.
-pub fn melee_bonus(m: &Mob, target: Option<Species>) -> f32 {
-    gear(m).map_or(0.0, |g| damage_bonus(&g.slots[MAIN], target))
+pub fn melee_bonus(m: &Mob, target: Option<Species>, tags: &TagGeneration) -> f32 {
+    gear(m).map_or(0.0, |g| damage_bonus(&g.slots[MAIN], target, tags))
 }
 /// Seconds of fire a melee hit sets (`Fire Aspect`: 4 per level).
 pub fn fire_aspect(m: &Mob) -> i32 {
@@ -185,25 +162,24 @@ pub fn arrow_bonus(m: &Mob) -> ArrowBonus {
         pierce: level(m, MAIN, "minecraft:piercing"),
     }
 }
-/// Enchantment protection points of the worn armour against a damage kind
+/// Enchantment protection points of the worn armour against a damage source
 /// (`damage_protection`: 1 per level of Protection, 2 for the specialist
 /// ones, 3 for Feather Falling), capped at 20.
-pub fn protection(m: &Mob, kind: DamageKind) -> f32 {
+pub fn protection(m: &Mob, source: &Damage, tags: &TagGeneration) -> f32 {
     let Some(g) = gear(m) else { return 0.0 };
-    protection_points(g, kind).min(20.0)
+    protection_points(g, source, tags).min(20.0)
 }
-pub fn protection_points(g: &Gear, kind: DamageKind) -> f32 {
+pub fn protection_points(g: &Gear, source: &Damage, tags: &TagGeneration) -> f32 {
+    let has = |tag| source.has(tag, tags);
     // getDamageAfterMagicAbsorb returns before enchantments for #bypasses_effects;
     // Protection itself skips #bypasses_invulnerability. Plain generic is protected.
-    if kind.bypasses_invulnerability() || kind.bypasses_effects() {
+    if has(DamageTypeTag::BypassesInvulnerability) || has(DamageTypeTag::BypassesEffects) {
         return 0.0;
     }
-    let source = super::Damage::of(kind);
-    let fire = source.is_fire();
-    let projectile = source.is_projectile();
-    let explosion = kind.is_explosion();
-    let fall = matches!(kind, DamageKind::Fall | DamageKind::Stalagmite)
-        || matches!(kind, DamageKind::Named(n) if n.has(super::NamedDamage::IS_FALL));
+    let fire = has(DamageTypeTag::IsFire);
+    let projectile = has(DamageTypeTag::IsProjectile);
+    let explosion = has(DamageTypeTag::IsExplosion);
+    let fall = has(DamageTypeTag::IsFall);
     let mut total = 0.0;
     for slot in ARMOR {
         for (id, l) in &g.slots[slot] {
@@ -224,23 +200,44 @@ pub fn protection_points(g: &Gear, kind: DamageKind) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::DamageKind;
 
     fn levels(list: &[(&str, u32)]) -> Levels {
         list.iter().map(|(e, l)| (Arc::from(*e), *l)).collect()
     }
+    fn creatures() -> TagGeneration {
+        crate::mobs::entity_tag_generation(&[
+            (
+                "minecraft:sensitive_to_smite",
+                &[
+                    "minecraft:zombie",
+                    "minecraft:camel_husk",
+                    "minecraft:zombie_nautilus",
+                ],
+            ),
+            (
+                "minecraft:sensitive_to_bane_of_arthropods",
+                &["minecraft:spider"],
+            ),
+            ("minecraft:unrelated", &["minecraft:cow"]),
+        ])
+    }
     #[test]
     fn sharpness_adds_half_a_heart_per_level_above_one() {
         let s = levels(&[("minecraft:sharpness", 3)]);
-        assert_eq!(damage_bonus(&s, Some(Species::Cow)), 2.0);
+        assert_eq!(damage_bonus(&s, Some(Species::Cow), &creatures()), 2.0);
     }
     #[test]
     fn smite_and_bane_need_the_right_target() {
-        let l = levels(&[("minecraft:smite", 2), ("minecraft:bane_of_arthropods", 1)]);
-        assert_eq!(damage_bonus(&l, Some(Species::Zombie)), 5.0);
-        assert_eq!(damage_bonus(&l, Some(Species::Spider)), 2.5);
-        assert_eq!(damage_bonus(&l, None), 0.0);
+        let (l, tags) = (
+            levels(&[("minecraft:smite", 2), ("minecraft:bane_of_arthropods", 1)]),
+            creatures(),
+        );
+        assert_eq!(damage_bonus(&l, Some(Species::Zombie), &tags), 5.0);
+        assert_eq!(damage_bonus(&l, Some(Species::Spider), &tags), 2.5);
+        assert_eq!(damage_bonus(&l, None, &tags), 0.0);
         for s in [Species::CamelHusk, Species::ZombieNautilus] {
-            assert_eq!(damage_bonus(&l, Some(s)), 5.0);
+            assert_eq!(damage_bonus(&l, Some(s), &tags), 5.0);
         }
     }
     #[test]
@@ -249,12 +246,14 @@ mod tests {
         g.upgrade(HEAD, "minecraft:protection", 4);
         g.upgrade(FEET, "minecraft:feather_falling", 4);
         g.upgrade(CHEST, "minecraft:fire_protection", 2);
-        assert_eq!(protection_points(&g, DamageKind::MobAttack), 4.0);
-        assert_eq!(protection_points(&g, DamageKind::Fall), 16.0);
-        assert_eq!(protection_points(&g, DamageKind::OnFire), 8.0);
-        assert_eq!(protection_points(&g, DamageKind::Generic), 4.0);
-        assert_eq!(protection_points(&g, DamageKind::GenericKill), 0.0);
-        assert_eq!(protection_points(&g, DamageKind::OutOfWorld), 0.0);
+        let tags = sunrise_entity_data::damage::test_generation(&[]);
+        let points = |kind| protection_points(&g, &Damage::of(kind), &tags);
+        assert_eq!(points(DamageKind::MobAttack), 4.0);
+        assert_eq!(points(DamageKind::Fall), 16.0);
+        assert_eq!(points(DamageKind::OnFire), 8.0);
+        assert_eq!(points(DamageKind::Generic), 4.0);
+        assert_eq!(points(DamageKind::GenericKill), 0.0);
+        assert_eq!(points(DamageKind::OutOfWorld), 0.0);
     }
     #[test]
     fn upgrading_keeps_the_higher_level() {

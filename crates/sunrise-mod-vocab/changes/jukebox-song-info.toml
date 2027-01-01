@@ -1,0 +1,12 @@
+ids = [
+    "method:prelude::ItemsHost::jukebox_song",
+    "type:JukeboxSongInfo",
+    "handle:JukeboxSongInfo::new",
+    "type:JukeboxSongInfo.id",
+    "type:JukeboxSongInfo.sound_event",
+    "type:JukeboxSongInfo.length_ticks",
+    "type:JukeboxSongInfo.comparator_output",
+    "type:JukeboxSongInfo.description",
+]
+why = "Add Host::jukebox_song and JukeboxSongInfo so mods on both sides can resolve a stack's registered minecraft:jukebox_playable song against the active jukebox_song registry (data packs and synced remote entries included)."
+migrate = "Additive SDK read; no migration needed."

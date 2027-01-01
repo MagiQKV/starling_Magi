@@ -54,7 +54,8 @@ fn has_custom(value: &Ingredient) -> bool {
 }
 
 fn full_order(items: &HashSet<String>, existing: &[String]) -> Vec<String> {
-    let mut seen = HashSet::with_capacity(items.len());
+    let mut seen =
+        crate::fast_hash::FxHashSet::with_capacity_and_hasher(items.len(), Default::default()); // LOOKUP
     let mut order = Vec::with_capacity(items.len());
     for item in existing {
         if let Some(known) = items.get(item)

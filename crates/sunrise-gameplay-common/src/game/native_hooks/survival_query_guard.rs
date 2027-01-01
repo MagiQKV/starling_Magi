@@ -15,7 +15,7 @@ struct Key {
 
 #[derive(Clone, Copy)]
 enum EntryKind {
-    Query { seen_hooks: u8 },
+    Query,
     Part,
 }
 
@@ -35,13 +35,6 @@ thread_local! {
         entries: [None; MAX_DEPTH],
         depth: 0,
     }) };
-}
-
-#[derive(Clone, Copy)]
-pub enum PartHook {
-    CanSurvive = 1,
-    CanSustainPlant = 2,
-    MayPlaceOn = 4,
 }
 
 /// A live guard frame. Calls nest in order, so dropping always releases the top slot.
@@ -83,23 +76,17 @@ pub fn enter_query(world: *const World, pos: BlockPos, state: BlockStateId) -> O
         let index = stack.depth;
         stack.entries[index] = Some(Entry {
             key,
-            kind: EntryKind::Query { seen_hooks: 0 },
+            kind: EntryKind::Query,
         });
         stack.depth += 1;
         Some(Guard { index })
     })
 }
 
-/// Guard one Part callback. A query frame permits each expected survival hook once, while a
-/// callback frame prevents any nested survival callback for the same candidate.
-pub fn enter_part(
-    world: *const World,
-    pos: BlockPos,
-    state: BlockStateId,
-    hook: PartHook,
-) -> Option<Guard> {
+/// Guard one Part callback. Sequential callbacks run, as NeoForge asks a hook again from an
+/// inherited rule; only a nested callback for the same candidate is refused.
+pub fn enter_part(world: *const World, pos: BlockPos, state: BlockStateId) -> Option<Guard> {
     let key = key(world, pos, state);
-    let bit = hook as u8;
     ACTIVE.with_borrow_mut(|stack| {
         if stack.depth == MAX_DEPTH
             || stack.entries[..stack.depth]
@@ -108,29 +95,6 @@ pub fn enter_part(
                 .any(|entry| entry.key == key && matches!(entry.kind, EntryKind::Part))
         {
             return None;
-        }
-        let query_index = stack.entries[..stack.depth].iter().position(|entry| {
-            entry.is_some_and(|entry| {
-                entry.key == key && matches!(entry.kind, EntryKind::Query { .. })
-            })
-        });
-        if let Some(index) = query_index {
-            let Some(Entry {
-                kind: EntryKind::Query { seen_hooks },
-                ..
-            }) = stack.entries[index]
-            else {
-                unreachable!("query index points to a query frame")
-            };
-            if seen_hooks & bit != 0 {
-                return None;
-            }
-            stack.entries[index] = Some(Entry {
-                key,
-                kind: EntryKind::Query {
-                    seen_hooks: seen_hooks | bit,
-                },
-            });
         }
         let index = stack.depth;
         stack.entries[index] = Some(Entry {
@@ -147,20 +111,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_queries_callbacks_and_excessive_nesting_are_refused() {
+    fn nested_queries_callbacks_and_excessive_nesting_are_refused_but_sequential_callbacks_run() {
         let world = std::ptr::NonNull::<World>::dangling().as_ptr();
         let state = BlockStateId(1);
         let pos = BlockPos::new(4, 64, 8);
         let query = enter_query(world, pos, state).unwrap();
         assert!(enter_query(world, pos, state).is_none());
 
-        let part = enter_part(world, pos, state, PartHook::CanSurvive).unwrap();
-        assert!(enter_part(world, pos, state, PartHook::CanSurvive).is_none());
-        assert!(enter_part(world, pos, state, PartHook::CanSustainPlant).is_none());
+        let part = enter_part(world, pos, state).unwrap();
+        assert!(enter_part(world, pos, state).is_none());
+        assert!(enter_query(world, pos, state).is_none());
         drop(part);
-        // One survival evaluation may proceed from the state hook to the soil and plant hooks.
-        assert!(enter_part(world, pos, state, PartHook::CanSustainPlant).is_some());
+        // A lit pitcher crop asks the soil in its own rule and again in its inherited one.
+        for _ in 0..2 {
+            assert!(enter_part(world, pos, state).is_some());
+        }
         drop(query);
+        let soil = enter_part(world, pos, state).unwrap();
+        assert!(enter_query(world, pos.offset(0, -1, 0), state).is_some());
+        drop(soil);
 
         let mut nested = Vec::with_capacity(MAX_DEPTH - 1);
         for depth in 0..MAX_DEPTH - 1 {
@@ -173,7 +142,7 @@ mod tests {
         // reserved for its Part callback.
         assert!(enter_query(world, BlockPos::new(-1, 64, 8), state).is_none());
         let last_pos = BlockPos::new((MAX_DEPTH - 2) as i32, 64, 8);
-        let callback = enter_part(world, last_pos, state, PartHook::CanSurvive)
+        let callback = enter_part(world, last_pos, state)
             .expect("a survival callback can use the final guard frame");
         assert_eq!(ACTIVE.with_borrow(|stack| stack.depth), MAX_DEPTH);
         drop(callback);

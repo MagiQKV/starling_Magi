@@ -86,9 +86,13 @@ fn drawing_game<'a>(
         crate::game::profile_resolver,
     )
     .unwrap();
-    game.world
-        .chunks
-        .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+    game.with_here(|_game, lp| {
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+    });
     game
 }
 
@@ -96,6 +100,7 @@ fn drawing_game<'a>(
 /// in the middle slot.
 fn place_shelf(
     game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
     pos: [i32; 3],
     facing: &str,
     stack: &ItemStack,
@@ -109,10 +114,14 @@ fn place_shelf(
         state.properties.insert("facing".into(), facing.into());
         registry.resolve(&state).unwrap()
     };
-    game.world.set(pos[0], pos[1], pos[2], state).unwrap();
+    lp.common
+        .lv
+        .world
+        .set(pos[0], pos[1], pos[2], state)
+        .unwrap();
     let mut shelf = Shelf::default();
     shelf.items[1] = Some(stack.clone());
-    game.world.block_entities.insert(
+    lp.common.lv.world.block_entities.insert(
         (pos[0], pos[1], pos[2]),
         BlockEntity::Shelf(Box::new(shelf)),
     );
@@ -121,6 +130,7 @@ fn place_shelf(
 /// What the shelf at `pos` draws this frame.
 fn drawn_vertices(
     game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
     pos: [i32; 3],
 ) -> Vec<Vertex> {
     let camera = glam::DVec3::new(
@@ -129,7 +139,7 @@ fn drawn_vertices(
         f64::from(pos[2]) + 0.5,
     );
     let mut vertices = Vec::new();
-    game.shelf_geometry(camera, &mut vertices);
+    game.shelf_geometry(lp, camera, &mut vertices);
     vertices
 }
 
@@ -163,30 +173,34 @@ fn a_compass_on_a_shelf_points_from_that_shelf() {
     let mut game = drawing_game(&mut resources);
     let compass = lodestone_compass();
     let south = [0, 200, 0];
-    place_shelf(&mut game, south, "south", &compass);
-    let south_sprite = drawn_sprite(&game, &drawn_vertices(&game, south));
-    game.world
-        .block_entities
-        .remove(&(south[0], south[1], south[2]));
-    let north = [0, 200, 4];
-    place_shelf(&mut game, north, "north", &compass);
-    let north_sprite = drawn_sprite(&game, &drawn_vertices(&game, north));
-    // `CompassAngleState.calculate`: the needle is `0.5 - (ownerY - 0.25 - angle)`,
-    // `ownerY` the owner's `getVisualRotationYInDegrees() / 360` and `angle` the
-    // `atan2` to the target's centre over `2 * PI`; the compass' `range_dispatch`
-    // (`scale: 32`, thresholds 0.0 then 0.5, 1.5, ...) names the frame. A south
-    // shelf at (0, 200, 0) turns its owner 180 (its facing's opposite) and has the
-    // target 3 east and 1 south: 0.301 * 32 = 9.6, so `compass_26`. A north shelf at
-    // (0, 200, 4) turns it 0 and has the target 3 east and 3 north: 0.625 * 32 =
-    // 20.0, so `compass_04`.
-    assert_eq!(
-        south_sprite,
-        Some("item/compass_26".to_owned()),
-        "the south shelf's needle (no sprite: it drew no compass)"
-    );
-    assert_eq!(
-        north_sprite,
-        Some("item/compass_04".to_owned()),
-        "the north shelf's needle (no sprite: it drew no compass)"
-    );
+    game.with_here(|game, lp| {
+        place_shelf(game, lp, south, "south", &compass);
+        let south_sprite = drawn_sprite(game, &drawn_vertices(game, lp, south));
+        lp.common
+            .lv
+            .world
+            .block_entities
+            .remove(&(south[0], south[1], south[2]));
+        let north = [0, 200, 4];
+        place_shelf(game, lp, north, "north", &compass);
+        let north_sprite = drawn_sprite(game, &drawn_vertices(game, lp, north));
+        // `CompassAngleState.calculate`: the needle is `0.5 - (ownerY - 0.25 - angle)`,
+        // `ownerY` the owner's `getVisualRotationYInDegrees() / 360` and `angle` the
+        // `atan2` to the target's centre over `2 * PI`; the compass' `range_dispatch`
+        // (`scale: 32`, thresholds 0.0 then 0.5, 1.5, ...) names the frame. A south
+        // shelf at (0, 200, 0) turns its owner 180 (its facing's opposite) and has the
+        // target 3 east and 1 south: 0.301 * 32 = 9.6, so `compass_26`. A north shelf at
+        // (0, 200, 4) turns it 0 and has the target 3 east and 3 north: 0.625 * 32 =
+        // 20.0, so `compass_04`.
+        assert_eq!(
+            south_sprite,
+            Some("item/compass_26".to_owned()),
+            "the south shelf's needle (no sprite: it drew no compass)"
+        );
+        assert_eq!(
+            north_sprite,
+            Some("item/compass_04".to_owned()),
+            "the north shelf's needle (no sprite: it drew no compass)"
+        );
+    });
 }

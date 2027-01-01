@@ -318,33 +318,7 @@ impl SystemToastLayout {
 
 /// SystemToast's 32-pixel background keeps the notice icon and borders intact.
 pub fn background(atlas: &HudAtlas, batch: &mut HudBatch, x: f32, y: f32, width: f32) {
-    let Some(rect) = atlas.sprites.get("toast/system").copied() else {
-        return;
-    };
-    let source_x = [0.0, 17.0, rect.w as f32 - 4.0, rect.w as f32];
-    let target_x = [x, x + 17.0, x + width - 4.0, x + width];
-    for col in 0..3 {
-        for (sy, sh, y, h) in [
-            (0.0, 28.0, y, 28.0),
-            (rect.h as f32 - 4.0, 4.0, y + 28.0, 4.0),
-        ] {
-            let mut piece = rect;
-            let du = (rect.u1 - rect.u0) / rect.w as f32;
-            let dv = (rect.v1 - rect.v0) / rect.h as f32;
-            piece.u0 = rect.u0 + source_x[col] * du;
-            piece.u1 = rect.u0 + source_x[col + 1] * du;
-            piece.v0 = rect.v0 + sy * dv;
-            piece.v1 = rect.v0 + (sy + sh) * dv;
-            batch.rect_uv(
-                target_x[col],
-                y,
-                target_x[col + 1] - target_x[col],
-                h,
-                piece,
-                u32::MAX,
-            );
-        }
-    }
+    crate::ui::nine_slice(batch, atlas, "toast/system", x, y, width, 32.0, u32::MAX);
 }
 
 /// `NowPlayingToast`'s `musicNoteColorTick`, `lastMusicNoteColorChange` and
@@ -495,45 +469,26 @@ fn draw_now_playing_text(
 ) {
     let [x, width] = placement;
     // `toast/now_playing`: a nine slice of 160 by 32 with a border of 4, here 30 high.
-    if let Some(rect) = atlas.sprites.get("toast/now_playing").copied() {
-        let (du, dv) = (
-            (rect.u1 - rect.u0) / rect.w as f32,
-            (rect.v1 - rect.v0) / rect.h as f32,
-        );
-        let source_x = [0.0, 4.0, rect.w as f32 - 4.0, rect.w as f32];
-        let source_y = [0.0, 4.0, rect.h as f32 - 4.0, rect.h as f32];
-        let target_x = [x, x + 4.0, x + width - 4.0, x + width];
-        let target_y = [0.0, 4.0, 26.0, 30.0];
-        for row in 0..3 {
-            for col in 0..3 {
-                let piece = crate::hud::Rect {
-                    u0: rect.u0 + source_x[col] * du,
-                    u1: rect.u0 + source_x[col + 1] * du,
-                    v0: rect.v0 + source_y[row] * dv,
-                    v1: rect.v0 + source_y[row + 1] * dv,
-                    ..rect
-                };
-                batch.rect_uv(
-                    target_x[col],
-                    target_y[row],
-                    target_x[col + 1] - target_x[col],
-                    target_y[row + 1] - target_y[row],
-                    piece,
-                    u32::MAX,
-                );
-            }
-        }
-    }
-    if let Some(rect) = atlas.sprites.get("icon/music_notes").copied() {
-        batch.rect_uv(
-            x + 7.0,
-            7.0,
-            16.0,
-            16.0,
-            rect,
-            crate::mobs::render::abgr(notes & 0x00FF_FFFF),
-        );
-    }
+    crate::ui::nine_slice(
+        batch,
+        atlas,
+        "toast/now_playing",
+        x,
+        0.0,
+        width,
+        30.0,
+        u32::MAX,
+    );
+    crate::ui::nine_slice(
+        batch,
+        atlas,
+        "icon/music_notes",
+        x + 7.0,
+        7.0,
+        16.0,
+        16.0,
+        crate::mobs::render::abgr(notes & 0x00FF_FFFF),
+    );
     // DyeColor.LIGHT_GRAY.getTextColor, at 15 - 9 / 2.
     batch.text_styled(
         atlas,
@@ -665,6 +620,105 @@ mod tests {
             notes.color,
             MusicNotes::default().color,
             "the notes change colour"
+        );
+    }
+
+    #[test]
+    fn high_res_toast_backgrounds_keep_logical_gui_sizes() {
+        let mut atlas =
+            HudAtlas::build(&sunrise_assets::resource_source::ResourceSource::directory(
+                "/nonexistent/sunrise-test-assets".into(),
+            ))
+            .unwrap();
+        let unit = |w, h| crate::hud::Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            w,
+            h,
+        };
+        atlas.gui.insert(
+            "toast/system".into(),
+            crate::hud::GuiSprite::Present {
+                rect: unit(640, 256),
+                scaling: Some(crate::ui::Scaling::NineSlice(crate::ui::NineSlice {
+                    width: 160,
+                    height: 64,
+                    border: [17, 30, 4, 4],
+                    stretch_inner: false,
+                })),
+            },
+        );
+        atlas.gui.insert(
+            "toast/now_playing".into(),
+            crate::hud::GuiSprite::Present {
+                rect: unit(640, 128),
+                scaling: Some(crate::ui::Scaling::NineSlice(crate::ui::NineSlice {
+                    width: 160,
+                    height: 32,
+                    border: [4, 4, 4, 4],
+                    stretch_inner: false,
+                })),
+            },
+        );
+        atlas.gui.insert(
+            "icon/music_notes".into(),
+            crate::hud::GuiSprite::Present {
+                rect: crate::hud::Rect {
+                    u0: 0.25,
+                    v0: 0.0,
+                    u1: 0.5,
+                    v1: 1.0,
+                    w: 64,
+                    h: 64,
+                },
+                scaling: None,
+            },
+        );
+        let mut batch = HudBatch::scratch([400, 300]);
+        background(&atlas, &mut batch, 10.0, 20.0, 200.0);
+        let max_x = batch
+            .vertices
+            .iter()
+            .map(|v| v.pos[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = batch
+            .vertices
+            .iter()
+            .map(|v| v.pos[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!((max_x, max_y), (210.0, 52.0));
+        let tl = &batch.vertices[0..6];
+        assert_eq!(
+            (tl[2].pos[0] - tl[0].pos[0], tl[2].pos[1] - tl[0].pos[1]),
+            (17.0, 16.0)
+        );
+        assert!((tl[2].uv[0] - 17.0 / 160.0).abs() < 1e-6);
+        assert!((tl[2].uv[1] - 16.0 / 64.0).abs() < 1e-6);
+
+        let mut np = HudBatch::scratch([400, 300]);
+        draw_now_playing(&atlas, &mut np, 5.0, &Text::literal("Track"), u32::MAX);
+        let bg_max_y = np
+            .vertices
+            .iter()
+            .filter(|v| v.text == 0)
+            .map(|v| v.pos[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!(bg_max_y, 30.0);
+        let icon = np
+            .vertices
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .find(|q| q[0].text == 0 && (q[0].uv[0] - 0.25).abs() < 1e-5)
+            .expect("music note icon quad");
+        assert_eq!(
+            (
+                icon[2].pos[0] - icon[0].pos[0],
+                icon[2].pos[1] - icon[0].pos[1]
+            ),
+            (16.0, 16.0)
         );
     }
 }

@@ -2,9 +2,10 @@
 //! dimension type's attributes, the biome layer, the dimension's timelines and, where it can
 //! have weather, the rain and thunder layers, sampled into the sky state the renderer draws.
 use crate::Result;
+use crate::fast_hash::FxHashMap;
 use crate::pack_tags::Tags;
 use serde_json::Value as Json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use sunrise_assets::resource_source::ResourceSource;
 use sunrise_world::environment_attributes::{
@@ -43,9 +44,9 @@ pub struct Environment {
     frame: Arc<RwLock<Frame>>,
     /// Biome attribute maps by biome id, where resource packs changed them; the biome layer
     /// reads these instead of the biome's own.
-    biomes: HashMap<String, AttributeMap>,
+    biomes: FxHashMap<String, AttributeMap>, // LOOKUP
     /// Packs' biome `post_process` maps by biome id: a biome layer after the weather.
-    post: HashMap<String, AttributeMap>,
+    post: FxHashMap<String, AttributeMap>, // LOOKUP
     /// The data source and selected packs used to rebuild a level's environment.
     source: ResourceSource,
     dimension: String,
@@ -56,14 +57,14 @@ pub struct Environment {
 /// either by the server's world tables or by the client's synchronized registries.
 #[derive(Clone, Default)]
 pub struct TimelineTable {
-    pub timelines: BTreeMap<String, Arc<Timeline>>,
-    pub tags: BTreeMap<String, Vec<String>>,
+    pub timelines: BTreeMap<String, Arc<Timeline>>, // LOOKUP
+    pub tags: BTreeMap<String, Vec<String>>,        // LOOKUP
 }
 
 impl TimelineTable {
     /// Reads the timelines of a resource source (standalone dimension loads and parity probes).
     pub fn from_source(root: &ResourceSource) -> Self {
-        let mut timelines = BTreeMap::new();
+        let mut timelines = BTreeMap::new(); // LOOKUP
         for file in root.list_under("data", &["timeline"]) {
             let Some((namespace, path)) = file
                 .strip_prefix("data/")
@@ -101,7 +102,7 @@ struct LevelEntry {
 /// The dimension types (their `attributes` and `timelines`) and world timeline table of every
 /// level in the open world, by level id, and the environment each makes the first time it is asked
 /// for (`None` when its attributes are refused, which falls back to the base environment).
-type LevelAttributes = HashMap<String, &'static LevelEntry>;
+type LevelAttributes = FxHashMap<String, &'static LevelEntry>; // LOOKUP
 static LEVELS: LazyLock<RwLock<LevelAttributes>> = LazyLock::new(Default::default);
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -349,8 +350,8 @@ impl Environment {
         let mut builder = Builder::default();
         builder.constant_layer(&dimension_map);
         // Without biome data (a bare dimension type), there is no biome layer.
-        let mut biomes = HashMap::new();
-        let mut post = HashMap::new();
+        let mut biomes = FxHashMap::default(); // LOOKUP
+        let mut post = FxHashMap::default(); // LOOKUP
         for file in root.list_under("data", &["worldgen/biome"]) {
             let Some((namespace, name)) = file
                 .strip_prefix("data/")
@@ -388,10 +389,11 @@ impl Environment {
             }
             biomes.insert(name, map);
         }
-        builder.biome_layer(biomes.values());
+        builder.biome_layer(biomes.values()); // ORDER-FREE: layers dedupe per attribute id
         // Ambient emission uses the active level's registry, including synchronized biomes.
         builder
             .biome_attribute(attribute(AMBIENT_PARTICLES).expect("registered ambient particles"));
+        // ORDER-FREE: walks the tag-ordered Vec; the BTree tables are only looked up
         for id in timeline_ids(&timelines.tags, &json["timelines"]) {
             if let Some(timeline) = timelines.timelines.get(&id) {
                 builder.timeline_layer(timeline);
@@ -405,7 +407,7 @@ impl Environment {
         if weather {
             builder.weather_layers_with(&rain, &thunder);
         }
-        builder.biome_post_layer(post.values());
+        builder.biome_post_layer(post.values()); // ORDER-FREE: layers dedupe per attribute id
         builder.constant_layer(&dimension_post);
         Ok(Self {
             system: builder.build(),

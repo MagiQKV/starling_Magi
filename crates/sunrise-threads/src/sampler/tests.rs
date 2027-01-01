@@ -81,6 +81,7 @@ fn sampled<T: Send + 'static>(
     config: Config,
     body: fn() -> T,
 ) -> (Vec<Record>, Stats, T) {
+    let _guard = TEST_SESSIONS.read().unwrap_or_else(|e| e.into_inner());
     let (ready, wait) = mpsc::channel();
     let (go, start) = mpsc::channel::<()>();
     let (done_tx, done) = mpsc::channel();
@@ -309,6 +310,7 @@ fn only_the_slow_ticks_samples_are_kept() {
 
 #[test]
 fn a_full_ring_drops_and_counts() {
+    let _guard = TEST_SESSIONS.read().unwrap_or_else(|e| e.into_inner());
     first_passing_run(|| {
         let cpu_ms = cpu_ms_for_samples(100);
         let (ready, registered) = mpsc::channel();
@@ -344,6 +346,7 @@ fn a_full_ring_drops_and_counts() {
 
 #[test]
 fn a_session_that_needs_a_larger_ring_than_the_threads_first_gets_one() {
+    let _guard = TEST_SESSIONS.read().unwrap_or_else(|e| e.into_inner());
     // A thread's ring only grows, so every run samples a fresh thread: on the same thread, a run whose large ring fell
     // short of samples left the large ring behind, and no later small run could drop (#1490).
     first_passing_run(|| {
@@ -382,6 +385,7 @@ fn a_session_that_needs_a_larger_ring_than_the_threads_first_gets_one() {
 
 #[test]
 fn a_stopped_session_leaves_no_timer_and_a_missing_thread_is_an_error() {
+    let _guard = TEST_SESSIONS.read().unwrap_or_else(|e| e.into_inner());
     let (ready, wait) = mpsc::channel();
     let (go, work) = mpsc::channel::<()>();
     let (done, finished) = mpsc::channel::<()>();
@@ -406,6 +410,7 @@ fn a_stopped_session_leaves_no_timer_and_a_missing_thread_is_an_error() {
     let state = REGISTRY
         .lock()
         .unwrap()
+        .threads
         .iter()
         .find(|s| s.name == "t-stop")
         .cloned()
@@ -425,6 +430,7 @@ fn a_stopped_session_leaves_no_timer_and_a_missing_thread_is_an_error() {
 #[test]
 #[ignore = "measurement: cargo test -p sunrise-threads --release handler_cost -- --ignored --nocapture"]
 fn handler_cost_per_sample() {
+    let _guard = TEST_SESSIONS.read().unwrap_or_else(|e| e.into_inner());
     assert!(sampled_thread("t-cost"));
     let mut reads: Vec<u64> = (0..1001)
         .map(|_| cpu_ns().wrapping_neg().wrapping_add(cpu_ns()))
@@ -558,5 +564,152 @@ fn a_spinning_thread_has_wall_samples_that_are_running() {
         ensure(stats.samples as usize > wall, || {
             format!("the CPU timer sampled too: {stats:?}")
         })
+    });
+}
+
+#[test]
+fn late_registered_short_lived_thread_is_armed_at_registration_and_preserved_after_exit() {
+    let _guard = TEST_SESSIONS.read().unwrap_or_else(|e| e.into_inner());
+    first_passing_run(|| {
+        let cpu_ms = cpu_ms_for_samples(40);
+        let (anchor_ready, anchor_registered) = mpsc::channel();
+        let (anchor_stop, anchor_done) = mpsc::channel::<()>();
+        let anchor = thread::spawn(move || {
+            assert!(sampled_thread("t-late-anchor"));
+            anchor_ready.send(()).unwrap();
+            let _ = anchor_done.recv();
+        });
+        anchor_registered.recv().unwrap();
+
+        let session = start_following(HZ_1K, |n| n == "t-late-anchor" || n == "t-late-short")
+            .expect("start following session");
+        let active_id = session.active_id.expect("following session has active id");
+
+        let late = thread::spawn(move || {
+            assert!(sampled_thread("t-late-short"));
+            spin_known(cpu_ms);
+        });
+        late.join().unwrap();
+
+        let mut records = Vec::new();
+        let stats = session.stop(|name, record| {
+            if name == "t-late-short" {
+                records.push(*record);
+            }
+        });
+        drop(anchor_stop);
+        anchor.join().unwrap();
+
+        {
+            let registry = REGISTRY.lock().unwrap();
+            assert!(
+                !registry.active.iter().any(|a| a.id == active_id),
+                "stopped following session left active entry {active_id}"
+            );
+            assert!(
+                registry.threads.iter().all(|s| s.name != "t-late-short"),
+                "exited late thread remained in registry"
+            );
+        }
+
+        let samples = cpu(&records);
+        let found = samples.iter().filter(|r| in_spin_known(r)).count();
+        ensure(samples.len() >= 15, || {
+            format!("{} CPU samples from short-lived late thread", samples.len())
+        })?;
+        ensure(found * 10 >= samples.len() * 8, || {
+            format!("{found} of {} samples hold spin_known", samples.len())
+        })?;
+        ensure(stats.dropped == 0, || format!("dropped samples: {stats:?}"))
+    });
+}
+
+#[test]
+fn dropping_following_session_disarms_and_unclaims_uncollected_late_thread() {
+    let _guard = TEST_SESSIONS.read().unwrap_or_else(|e| e.into_inner());
+    first_passing_run(|| {
+        let cpu_ms = cpu_ms_for_samples(40);
+        let (anchor_ready, anchor_registered) = mpsc::channel();
+        let (anchor_stop, anchor_done) = mpsc::channel::<()>();
+        let anchor = thread::spawn(move || {
+            assert!(sampled_thread("t-drop-anchor"));
+            anchor_ready.send(()).unwrap();
+            let _ = anchor_done.recv();
+        });
+        anchor_registered.recv().unwrap();
+
+        let session = start_following(HZ_1K, |n| n == "t-drop-anchor" || n == "t-drop-late")
+            .expect("start following session");
+        let active_id = session.active_id.expect("following session has active id");
+
+        let (late_ready, late_registered) = mpsc::channel();
+        let (late_go, late_work) = mpsc::channel::<u64>();
+        let (late_done, late_finished) = mpsc::channel();
+        let late = thread::spawn(move || {
+            assert!(sampled_thread("t-drop-late"));
+            late_ready.send(()).unwrap();
+            // Handshake after drop(session) ensures any pre-disarm signal finished before snapshotting.
+            late_work.recv().unwrap();
+            late_done.send(()).unwrap();
+            while let Ok(ms) = late_work.recv() {
+                spin_known(ms);
+                late_done.send(()).unwrap();
+            }
+        });
+        late_registered.recv().unwrap();
+
+        drop(session);
+
+        let state = {
+            let registry = REGISTRY.lock().unwrap();
+            assert!(
+                !registry.active.iter().any(|a| a.id == active_id),
+                "dropped following session left active entry {active_id}"
+            );
+            registry
+                .threads
+                .iter()
+                .find(|s| s.name == "t-drop-late")
+                .cloned()
+                .unwrap()
+        };
+        assert!(!state.armed.load(Acquire), "late thread remained armed");
+        assert!(!state.claimed.load(Acquire), "late thread remained claimed");
+
+        late_go.send(0).unwrap();
+        late_finished.recv().unwrap();
+        let samples_before = state.samples.load(Relaxed);
+        let head_before = state.ring().unwrap().head.load(Relaxed);
+
+        late_go.send(cpu_ms).unwrap();
+        late_finished.recv().unwrap();
+        assert_eq!(
+            (
+                state.samples.load(Relaxed),
+                state.ring().unwrap().head.load(Relaxed),
+            ),
+            (samples_before, head_before),
+            "disarmed late thread recorded samples while spinning"
+        );
+
+        let follow_up = start(HZ_1K, |n| n == "t-drop-late").expect("reclaim dropped late thread");
+        late_go.send(cpu_ms).unwrap();
+        late_finished.recv().unwrap();
+        let mut records = Vec::new();
+        let stats = follow_up.stop(|_, record| records.push(*record));
+
+        drop(late_go);
+        drop(anchor_stop);
+        late.join().unwrap();
+        anchor.join().unwrap();
+
+        let samples = cpu(&records);
+        ensure(samples.len() >= 15, || {
+            format!(
+                "reclaimed late thread only produced {} CPU samples",
+                samples.len()
+            )
+        })?;
+        ensure(stats.dropped == 0, || format!("dropped samples: {stats:?}"))
     });
 }

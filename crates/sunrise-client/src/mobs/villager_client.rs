@@ -110,7 +110,7 @@ pub(super) fn interned(args: std::fmt::Arguments) -> Cow<'static, str> {
 fn interned_impl(args: std::fmt::Arguments, bounded: bool) -> Cow<'static, str> {
     use std::fmt::Write;
     thread_local! {
-        static NAMES: std::cell::RefCell<(String, crate::fast_hash::FxHashSet<&'static str>)> =
+        static NAMES: std::cell::RefCell<(String, crate::fast_hash::FxHashSet<&'static str>)> = // LOOKUP
             std::cell::RefCell::default();
     }
     NAMES.with(|names| {

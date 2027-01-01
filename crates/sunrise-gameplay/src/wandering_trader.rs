@@ -1,6 +1,10 @@
 //! `WanderingTraderSpawner`'s clock and the `WanderingTraderData` saved with the world.
 use crate::custom_spawner::{CustomSpawnerLevel, SpawnerParts};
-use sunrise_core::{nbt::Tag, random::RandomSource};
+use mod_api::EntityId;
+use sunrise_core::{
+    nbt::Tag,
+    random::{RandomSource, SpawnerRandom},
+};
 use sunrise_sim::mobs::{Species, leash::Holder, spawn_rules::Reason, trader};
 
 const TICK_DELAY: i32 = 1200;
@@ -16,6 +20,7 @@ pub struct Spawner {
     chance: i32,
     loaded: bool,
     dirty: bool,
+    random: Option<SpawnerRandom>,
 }
 impl Default for Spawner {
     fn default() -> Self {
@@ -25,10 +30,26 @@ impl Default for Spawner {
             chance: MIN_CHANCE,
             loaded: false,
             dirty: false,
+            random: Some(SpawnerRandom::for_spawner(
+                sunrise_level::random_source::create(),
+            )),
         }
     }
 }
 impl Spawner {
+    /// Lends the spawner's own random for one roll; hand it back with [`Self::restore_random`].
+    pub fn take_random(&mut self) -> SpawnerRandom {
+        self.random
+            .take()
+            .expect("wandering trader spawner random is not lent")
+    }
+    pub fn restore_random(&mut self, random: SpawnerRandom) {
+        assert!(
+            self.random.is_none(),
+            "wandering trader spawner random is not lent"
+        );
+        self.random = Some(random);
+    }
     pub fn is_loaded(&self) -> bool {
         self.loaded
     }
@@ -94,12 +115,12 @@ pub trait TraderLevel: CustomSpawnerLevel {
 }
 
 /// `WanderingTraderSpawner.tick`'s roll against `chance`, then the spawn; true when the chance starts over.
-pub fn roll(l: &mut dyn TraderLevel, chance: i32) -> bool {
-    l.parts().world.random.next_int_bound(100).unwrap_or(100) <= chance && spawn(l)
+pub fn roll(l: &mut dyn TraderLevel, random: &mut SpawnerRandom, chance: i32) -> bool {
+    random.next_int_bound(100).unwrap_or(100) <= chance && spawn(l, random)
 }
 
 /// `WanderingTraderSpawner.spawn`.
-fn spawn(l: &mut dyn TraderLevel) -> bool {
+fn spawn(l: &mut dyn TraderLevel, random: &mut SpawnerRandom) -> bool {
     let alive: Vec<[i32; 3]> = l
         .players()
         .into_iter()
@@ -119,14 +140,15 @@ fn spawn(l: &mut dyn TraderLevel) -> bool {
         .parts()
         .world
         .random
+        .get_mut()
         .next_int_bound(alive.len() as i32)
         .unwrap_or(0);
     let player_pos = alive[pick as usize];
-    if l.parts().world.random.next_int_bound(10).unwrap_or(1) != 0 {
+    if random.next_int_bound(10).unwrap_or(1) != 0 {
         return false;
     }
     let reference = nearest_bell(l, player_pos, 48).unwrap_or(player_pos);
-    let Some(pos) = find_spawn_near(l, reference, 48) else {
+    let Some(pos) = find_spawn_near(l, random, reference, 48) else {
         return false;
     };
     if !has_space(l, pos) {
@@ -144,32 +166,34 @@ fn spawn(l: &mut dyn TraderLevel) -> bool {
         return false;
     };
     for _ in 0..2 {
-        spawn_llama(l, id, 4);
+        spawn_llama(l, random, id, 4);
     }
-    if let Some(m) = l.parts().mobs.iter_mut().find(|m| m.core.id == id) {
+    let parts = l.parts();
+    if let Some(key) = EntityId::new(id)
+        .and_then(|eid| parts.store.by_id(eid))
+        .and_then(|o| o.entity_key())
+        && let Some(m) = parts.mobs.get_mut(key)
+    {
         trader::start_visit(m, reference);
     }
     true
 }
 
 /// `tryToSpawnLlamaFor`: a trader llama near the trader, on its lead.
-fn spawn_llama(l: &mut dyn TraderLevel, trader: u32, radius: i32) {
-    let Some(at) = l
-        .parts()
-        .mobs
-        .iter()
-        .find(|m| m.core.id == trader)
-        .map(|m| {
-            [
-                m.core.position.x.floor() as i32,
-                m.core.position.y.floor() as i32,
-                m.core.position.z.floor() as i32,
-            ]
+fn spawn_llama(l: &mut dyn TraderLevel, random: &mut SpawnerRandom, trader: u32, radius: i32) {
+    let parts = l.parts();
+    let Some(at) = EntityId::new(trader)
+        .and_then(|eid| parts.store.by_id(eid))
+        .and_then(|o| o.entity_key())
+        .and_then(|key| parts.store.base(key))
+        .map(|b| {
+            let p = b.position();
+            [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
         })
     else {
         return;
     };
-    let Some(pos) = find_spawn_near(l, at, radius) else {
+    let Some(pos) = find_spawn_near(l, random, at, radius) else {
         return;
     };
     let spot = [
@@ -177,8 +201,14 @@ fn spawn_llama(l: &mut dyn TraderLevel, trader: u32, radius: i32) {
         f64::from(pos[1]),
         f64::from(pos[2]) + 0.5,
     ];
-    if let Some(id) = l.spawn_mob("minecraft:trader_llama", spot, false, Reason::Event, None)
-        && let Some(m) = l.parts().mobs.iter_mut().find(|m| m.core.id == id)
+    let Some(id) = l.spawn_mob("minecraft:trader_llama", spot, false, Reason::Event, None) else {
+        return;
+    };
+    let parts = l.parts();
+    if let Some(key) = EntityId::new(id)
+        .and_then(|eid| parts.store.by_id(eid))
+        .and_then(|o| o.entity_key())
+        && let Some(m) = parts.mobs.get_mut(key)
     {
         // EntitySpawnReason.EVENT: grown up.
         m.extra.age = 0;
@@ -187,22 +217,15 @@ fn spawn_llama(l: &mut dyn TraderLevel, trader: u32, radius: i32) {
 }
 
 /// `findSpawnPositionNear`: ten tries at a column near the reference where the trader could stand.
-fn find_spawn_near(l: &mut dyn TraderLevel, reference: [i32; 3], radius: i32) -> Option<[i32; 3]> {
+fn find_spawn_near(
+    l: &mut dyn TraderLevel,
+    random: &mut SpawnerRandom,
+    reference: [i32; 3],
+    radius: i32,
+) -> Option<[i32; 3]> {
     for _ in 0..ATTEMPTS {
-        let x = reference[0]
-            + l.parts()
-                .world
-                .random
-                .next_int_bound(radius * 2)
-                .unwrap_or(0)
-            - radius;
-        let z = reference[2]
-            + l.parts()
-                .world
-                .random
-                .next_int_bound(radius * 2)
-                .unwrap_or(0)
-            - radius;
+        let x = reference[0] + random.next_int_bound(radius * 2).unwrap_or(0) - radius;
+        let z = reference[2] + random.next_int_bound(radius * 2).unwrap_or(0) - radius;
         if !l.parts().world.loaded(x, z) {
             continue;
         }

@@ -168,14 +168,17 @@ impl MotionWorld<'_, '_, '_> {
                         .damage
                         .id("minecraft:fly_into_wall")
                         .ok_or("missing fly_into_wall damage type")?;
-                    let rules = self.scene.health_rules;
+                    let rules = self.health_rules;
                     self.player.hurt(
                         &mut crate::health::DamageLevel::of(
                             self.scene,
+                            self.game_time,
                             self.assets.registry,
                             self.tag_items,
                             self.block_registries,
                             self.damage_hooks,
+                            self.damage_tags,
+                            &crate::mobs::EmptyRides,
                         )
                         .with_player_equipment(self.side.player_equipment())
                         .with_reads(self.side.hit_reads()),
@@ -233,13 +236,16 @@ mod tests {
         mod_platform::testing::with_mods(mods, || {
             MotionWorld {
                 side: dry_side(),
-                tag_items: None,
+                tag_items: Some(&crate::motion::TEST_ITEMS),
                 block_registries: None,
                 loop_context: crate::test_resources::server_loop_context(),
                 damage_hooks: &crate::health::DamageHooks::NONE,
+                damage_tags: &crate::motion::TEST_DAMAGE_TAGS,
                 entities: &[],
                 player: &mut player,
                 scene: &mut scene,
+                game_time: 0,
+                health_rules: crate::world::HealthRules::default(),
                 assets,
                 collision_binding: binding,
                 resources,
@@ -320,13 +326,16 @@ mod tests {
         mod_platform::testing::with_mods(mods, || {
             MotionWorld {
                 side: dry_side(),
-                tag_items: None,
+                tag_items: Some(&crate::motion::TEST_ITEMS),
                 block_registries: None,
                 loop_context: &context,
                 damage_hooks: &crate::health::DamageHooks::NONE,
+                damage_tags: &crate::motion::TEST_DAMAGE_TAGS,
                 entities: &[],
                 player: &mut player,
                 scene: &mut scene,
+                game_time: 0,
+                health_rules: crate::world::HealthRules::default(),
                 assets,
                 collision_binding: binding,
                 resources,

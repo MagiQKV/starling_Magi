@@ -33,8 +33,19 @@ one item whose `equippable` permits the slot and entity type.
 
 Register with `r.entity_capability(&ENTITY_ITEMS, "mymod:robot", |host, robot, ()| …)`.
 Providers registered with `r.entity_capability_before_game` run before the game's
-provider; ordinary providers run after it. Within each group, registration order
-applies and the first handler returned wins.
+provider; ordinary providers run after it. Within each phase, exact-type providers run
+first, then `LIVING_ENTITY_FAMILY`, then `ALL_ENTITY_FAMILY` — registration order applies
+within each tier, family fallbacks run only after more specific providers decline (`None`),
+and the first handler returned wins.
+
+A provider can answer for a family of entity types instead of one type: pass a family's
+reserved id where a type id goes. `r.entity_capability(&RADIATION, LIVING_ENTITY_FAMILY, …)`
+answers for every living entity type, and `r.entity_capability_all(&RADIATION, …)` for every
+entity type, living or not. Families are stored disjointly from concrete entity types and ask
+for no registry key, so a family id is never refused as an unknown type and cannot collide
+with a declared entity id. During `Hooks::register`, `is_entity_capability_registered`
+reports `ALL_ENTITY_FAMILY` coverage immediately, while `LIVING_ENTITY_FAMILY` coverage is
+reported only after the game resolves its entity types.
 
 Give, take and count player items through this capability. For example, this
 trade aborts if an offer changes or either recipient lacks room. The caller gets

@@ -783,6 +783,11 @@ fn source(depth_test: DepthTest) -> String {
     }
 }
 
+/// `SUNRISE_GPU_CULL`, which a build without `sunrise-extras` doesn't read.
+pub(super) fn switch() -> Option<String> {
+    crate::options_ui::extras_env("SUNRISE_GPU_CULL")
+}
+
 /// Whether the renderer should initialize its occlusion culling pass (`cull`).
 ///
 /// Software adapters spend more time running the culling pass than drawing

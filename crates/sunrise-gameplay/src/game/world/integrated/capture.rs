@@ -14,7 +14,7 @@ use sunrise_perf_format::{
     files,
     v1::{GpuMode, Start, StopReason, Trigger},
 };
-use sunrise_sim::perf_types::{Failed, ProfileSide, StartOptions, Stopped, Threads};
+use sunrise_sim::perf_types::{Failed, GpuSwitch, ProfileSide, StartOptions, Stopped, Threads};
 use sunrise_sim::server_perf::{
     self, CaptureEnd, CaptureOptions, MAX_WINDOW_S, Role, SamplerOptions, ServerPerf, TickDetail,
 };
@@ -74,6 +74,7 @@ impl crate::game::ServerGame<'_> {
     /// Begins this side between ticks; returns its path and whether zero RTTIME forced wall-clock sampling.
     pub(in crate::game) fn start_server_capture(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         target: Target,
         live: Arc<Live>,
     ) -> Result<(PathBuf, bool), String> {
@@ -93,7 +94,7 @@ impl crate::game::ServerGame<'_> {
                 .collect();
             self.perf_captures_done(done);
         }
-        let began = self.begin_server_capture(&mut side, target);
+        let began = self.begin_server_capture(lp, &mut side, target);
         if began.is_err() {
             live.set(Phase::Failed);
         } else {
@@ -107,6 +108,7 @@ impl crate::game::ServerGame<'_> {
 
     fn begin_server_capture(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         side: &mut ServerSide,
         target: Target,
     ) -> Result<PathBuf, String> {
@@ -124,7 +126,7 @@ impl crate::game::ServerGame<'_> {
             Target::Join(_) => None,
             Target::Own { viewer, .. } => *viewer,
         };
-        let capture = self.server_capture_options(&options, trigger);
+        let capture = self.server_capture_options(lp, &options, trigger);
         let t = side.now();
         let was_on = spans::record_here_with_cpu();
         let (began, window) = match target {
@@ -162,7 +164,12 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// What a capture of this server records as it starts.
-    fn server_capture_options(&self, options: &StartOptions, trigger: Trigger) -> CaptureOptions {
+    fn server_capture_options(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        options: &StartOptions,
+        trigger: Trigger,
+    ) -> CaptureOptions {
         let (view, simulation, max_players, players) =
             self.server.lan.as_ref().map_or((0, 0, 1, 0), |h| {
                 let c = &h.hub.config;
@@ -206,7 +213,7 @@ impl crate::game::ServerGame<'_> {
                 all_threads: options.threads == Threads::All,
             },
             block_names: self.block_names(),
-            levels: self.level_counts(),
+            levels: self.level_counts(lp),
             wire: self.wire_bytes(),
             gpu: GpuMode::Unspecified,
             timeline: options.timeline.then(Default::default),
@@ -217,6 +224,7 @@ impl crate::game::ServerGame<'_> {
     /// Ends this side of the running capture, between two ticks; `reply` hears of an owned file once it is whole.
     pub(in crate::game) fn stop_server_capture(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         reason: StopReason,
         reply: Option<Sender<String>>,
     ) {
@@ -225,7 +233,7 @@ impl crate::game::ServerGame<'_> {
         };
         if side.perf.capturing() {
             side.reply = reply.or(side.reply.take());
-            self.end_server_capture(&mut side, reason);
+            self.end_server_capture(lp, &mut side, reason);
         } else if let Some(reply) = reply {
             let _ = reply.send(reply_text(&Failed {
                 error: "no capture is running".into(),
@@ -235,7 +243,12 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// Writes the spans, workers and world and hands the file off to finish; false when no capture runs here.
-    fn end_server_capture(&self, side: &mut ServerSide, reason: StopReason) -> bool {
+    fn end_server_capture(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        side: &mut ServerSide,
+        reason: StopReason,
+    ) -> bool {
         if !side.perf.capturing() {
             return false;
         }
@@ -244,7 +257,7 @@ impl crate::game::ServerGame<'_> {
         let end = side
             .recording
             .take()
-            .map_or_else(CaptureEnd::default, |r| self.capture_end(&r));
+            .map_or_else(CaptureEnd::default, |r| self.capture_end(lp, &r));
         spans::restore_here(side.spans_were_on);
         side.window = None;
         let t = side.now();
@@ -275,11 +288,12 @@ impl crate::game::ServerGame<'_> {
     /// One tick of the server thread, timed for the health history and the capture.
     pub(in crate::game::server_side) fn tick_server_measured(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         paused: bool,
     ) -> sunrise_game_data::Result<()> {
-        self.serve_perf_asked();
+        self.serve_perf_asked(lp);
         let Some(mut side) = self.server.profile.server.take() else {
-            return self.tick_server_timed(paused);
+            return self.tick_server_timed(lp, paused);
         };
         let slow_ms = side.perf.slow_threshold_ms();
         let capturing = side.perf.capturing();
@@ -288,7 +302,7 @@ impl crate::game::ServerGame<'_> {
         let mut detail = None;
         let started = Instant::now();
         let guest_views = capturing.then(tick_profile::capture_guest_views);
-        let result = self.tick_server_spans(paused, |timing| {
+        let result = self.tick_server_spans(lp, paused, |timing| {
             if capturing || timing.wall_ms > slow_ms {
                 detail = Some(TickDetail {
                     cpu_ms: timing.cpu_ms,
@@ -307,13 +321,13 @@ impl crate::game::ServerGame<'_> {
             t,
             wall_ms,
             detail,
-            || self.perf_world_counts(),
+            || self.perf_world_counts(lp),
             || self.wire_bytes(),
         );
         if let Some((end, reason)) = side.window
             && t >= end
         {
-            self.end_server_capture(&mut side, reason);
+            self.end_server_capture(lp, &mut side, reason);
         }
         let done: Vec<Done> = side
             .perf
@@ -327,11 +341,14 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// The server is closing: ends the capture, and waits for the file when it is this side's.
-    pub(in crate::game::server_side) fn finish_server_capture(&mut self) {
+    pub(in crate::game::server_side) fn finish_server_capture(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         let Some(mut side) = self.server.profile.server.take() else {
             return;
         };
-        self.end_server_capture(&mut side, StopReason::Shutdown);
+        self.end_server_capture(lp, &mut side, StopReason::Shutdown);
         let mut done = Vec::new();
         if side.owner {
             for saved in side.perf.take_saved(true) {
@@ -362,16 +379,19 @@ fn server_saved(side: &mut ServerSide, saved: io::Result<server_perf::Saved>) ->
             log::info!("Sunrise: {}", files::saved_line(&saved.path));
             let removed: Vec<String> = saved.deleted.iter().map(|p| shown(p)).collect();
             if let Some(reply) = reply {
-                let _ = reply.send(stopped_reply(
-                    Stopped {
-                        ok: true,
-                        sides: vec![ProfileSide::Server],
-                        path: shown(&saved.path),
-                        open_at: side.viewer.take().and_then(|lookup| lookup()),
-                        removed: removed.clone(),
-                    },
-                    saved.samples_missing,
-                ));
+                let _ = reply.send(stopped_reply(Stopped {
+                    ok: true,
+                    sides: vec![ProfileSide::Server],
+                    path: shown(&saved.path),
+                    open_at: side.viewer.take().and_then(|lookup| lookup()),
+                    removed: removed.clone(),
+                    samples_missing: saved.samples_missing,
+                    dropped_required: saved.dropped_required,
+                    gpu: GpuSwitch::from_mode(saved.gpu),
+                    complete: !saved.samples_missing
+                        && !saved.dropped_required
+                        && saved.reason == StopReason::Normal,
+                }));
             }
             Some(Done::Saved {
                 path: shown(&saved.path),

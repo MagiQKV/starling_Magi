@@ -12,7 +12,11 @@ impl ClientGame<'_> {
     }
 
     /// A `sunrise:passage_sync` payload the server sent the window.
-    pub fn remote_passage_sync(&mut self, data: &[u8]) -> Vec<(u64, HeldRefusal)> {
+    pub fn remote_passage_sync(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        data: &[u8],
+    ) -> Vec<(u64, HeldRefusal)> {
         let message = match sunrise_protocol::passage_sync::decode(data) {
             Ok(message) => message,
             Err(e) => {
@@ -24,7 +28,7 @@ impl ClientGame<'_> {
         match message {
             Message::Add(forms) => {
                 for f in forms {
-                    if let Err(why) = self.hold_passage(&f) {
+                    if let Err(why) = self.hold_passage(lp, &f) {
                         log::debug!("Sunrise: passage {} not kept: {why:?}", f.id);
                         refused.push((f.id, why));
                     }
@@ -42,12 +46,13 @@ impl ClientGame<'_> {
 
     pub(in crate::game::client_side) fn hold_passage(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         f: &PassageForm,
     ) -> Result<(), HeldRefusal> {
         let p = passage(f);
         check(&p).map_err(HeldRefusal::Bad)?;
         let [x, z] = p.chunk();
-        if !self.common.world.chunks.contains_key(&(x, z)) {
+        if !lp.common.lv.world.chunks.contains_key(&(x, z)) {
             return Err(HeldRefusal::ChunkNotHeld);
         }
         let held = &mut self.common.passages.held;

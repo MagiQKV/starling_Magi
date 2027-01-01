@@ -38,29 +38,31 @@ fn shot(hdr: bool, served: Option<Tonemap>) -> sunrise_client::gfx::PendingScree
     );
     let mut taken = None;
     with_client_game(|game| {
-        game.client.settings.sunrise.hdr = if hdr {
-            sunrise_client::graphics::HdrMode::On
-        } else {
-            sunrise_client::graphics::HdrMode::Off
-        };
-        game.client.settings.sunrise.hdr_paper_white = 203;
-        game.client.settings.sunrise.hdr_peak = 1000;
-        game.client.settings.sunrise.shader_pack = path.to_str().unwrap().to_owned();
-        // The material maps already on: no resource reload, whose overlay would cover the frame.
-        sunrise_client::sprites::set_labpbr_maps(true);
-        let _event_loop = frame_scene(game);
-        game.apply_ui_settings();
-        settle(game, (0, served));
-        game.client.renderer.0.as_mut().unwrap().screenshot = Some(ScreenshotRequest {
-            path: "unused.png".into(),
-            size: None,
-            scaled: false,
-            background: false,
-        });
-        game.render_with(|renderer, frame| renderer.render(frame, None))
-            .unwrap();
-        let renderer = game.client.renderer.0.as_mut().unwrap();
-        taken = Some(renderer.screenshot_result.take().unwrap().unwrap());
+        game.with_here(|game, lp| {
+            game.client.settings.sunrise.hdr = if hdr {
+                sunrise_client::graphics::HdrMode::On
+            } else {
+                sunrise_client::graphics::HdrMode::Off
+            };
+            game.client.settings.sunrise.hdr_paper_white = 203;
+            game.client.settings.sunrise.hdr_peak = 1000;
+            game.client.settings.sunrise.shader_pack = path.to_str().unwrap().to_owned();
+            // The material maps already on: no resource reload, whose overlay would cover the frame.
+            sunrise_client::sprites::set_labpbr_maps(true);
+            let _event_loop = frame_scene(game, lp);
+            game.apply_ui_settings(lp);
+            settle(game, lp, (0, served));
+            game.client.renderer.0.as_mut().unwrap().screenshot = Some(ScreenshotRequest {
+                path: "unused.png".into(),
+                size: None,
+                scaled: false,
+                background: false,
+            });
+            game.render_with(lp, |renderer, frame| renderer.render(frame, None))
+                .unwrap();
+            let renderer = game.client.renderer.0.as_mut().unwrap();
+            taken = Some(renderer.screenshot_result.take().unwrap().unwrap());
+        })
     });
     taken.unwrap()
 }

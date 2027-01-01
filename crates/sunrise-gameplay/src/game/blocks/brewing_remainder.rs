@@ -19,9 +19,10 @@ impl BrewingRemainder {
 impl crate::game::ServerGame<'_> {
     pub(in crate::game::server_side) fn brewing_fuel_remainder(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         pos: (i32, i32, i32),
     ) -> BrewingRemainder {
-        let answer = match self.common.world.block_entities.get(&pos) {
+        let answer = match lp.common.lv.world.block_entities.get(&pos) {
             Some(BlockEntity::Brewing(b)) => b.items[4]
                 .as_ref()
                 .filter(|s| {
@@ -32,7 +33,7 @@ impl crate::game::ServerGame<'_> {
                         )
                         && sunrise_level::brewing::brewing_fuel(world_items!(self), s).is_some()
                 })
-                .map(|s| self.crafting_remainder(s)),
+                .map(|s| self.crafting_remainder(lp, s)),
             _ => None,
         };
         BrewingRemainder(answer)

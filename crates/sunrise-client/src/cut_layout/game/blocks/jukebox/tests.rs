@@ -25,10 +25,14 @@ fn with_game<R>(f: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>) -> R
     let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES")?);
     let mut answer = None;
     sunrise_gameplay::game::native_entity_refs::tests::with_game_at(root, |game| {
-        game.options.dedicated = Some(Vec::new());
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        game.with_turn(|game, lp| {
+            game.options.dedicated = Some(Vec::new());
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        });
         answer = Some(f(game));
     });
     answer
@@ -36,15 +40,16 @@ fn with_game<R>(f: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>) -> R
 
 fn click(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
     pos: [i32; 3],
     held: Option<&ItemStack>,
 ) -> bool {
     use mod_api::InteractionResult;
     use sunrise_world::level::UseBranch;
-    let state = game.world.block(pos[0], pos[1], pos[2]);
-    let result = game.use_jukebox(pos, state, held, UseBranch::ItemOn);
+    let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
+    let result = game.use_jukebox(lp, pos, state, held, UseBranch::ItemOn);
     if result == Some(InteractionResult::TryWithEmptyHand) {
-        game.use_jukebox(pos, state, held, UseBranch::WithoutItem)
+        game.use_jukebox(lp, pos, state, held, UseBranch::WithoutItem)
             == Some(InteractionResult::Success)
     } else {
         result == Some(InteractionResult::Success)
@@ -54,7 +59,11 @@ fn click(
 const AT: [f64; 3] = [0.5, 64.5, 0.5];
 
 /// The jukebox at (0, 64, 0) in the state `record` names; its state id.
-fn place_jukebox(game: &mut sunrise_gameplay::game::ServerGame<'_>, record: bool) -> BlockStateId {
+fn place_jukebox(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    record: bool,
+) -> BlockStateId {
     let registry = game.pack.assets.registry;
     let mut state = registry
         .state(registry.default_state("minecraft:jukebox").unwrap())
@@ -65,13 +74,17 @@ fn place_jukebox(game: &mut sunrise_gameplay::game::ServerGame<'_>, record: bool
         if record { "true" } else { "false" }.into(),
     );
     let id = registry.id(&state).unwrap();
-    game.world.set(0, 64, 0, id).unwrap();
+    lp.common.lv.world.set(0, 64, 0, id).unwrap();
     id
 }
 
 /// A jukebox block entity as a save writes it, loaded back into the world at
 /// (0, 64, 0): `RecordItem` and, with a `clock`, `ticks_since_song_started`.
-fn load_saved(game: &mut sunrise_gameplay::game::ServerGame<'_>, clock: Option<i64>) {
+fn load_saved(
+    _game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    clock: Option<i64>,
+) {
     let clock = clock.map_or(String::new(), |n| format!("ticks_since_song_started:{n}L,"));
     let (tag, _) = sunrise_core::nbt::parse_snbt(&format!(
         "{{id:\"minecraft:jukebox\",x:0,y:64,z:0,\
@@ -79,7 +92,7 @@ fn load_saved(game: &mut sunrise_gameplay::game::ServerGame<'_>, clock: Option<i
     ))
     .unwrap();
     let (pos, model) = sunrise_sim::save::decode_block_entity(&tag).unwrap();
-    game.world.block_entities.insert(pos, model);
+    lp.common.lv.world.block_entities.insert(pos, model);
 }
 
 /// `JukeboxBlockEntity.setTheItem` posts `BLOCK_CHANGE` with the state the
@@ -92,15 +105,20 @@ fn load_saved(game: &mut sunrise_gameplay::game::ServerGame<'_>, clock: Option<i
 #[ignore = "daily"]
 fn an_insert_posts_two_block_changes_and_an_eject_one() {
     let Some((inserted, popped)) = with_game(|game| {
-        place_jukebox(game, false);
-        let disc = ItemStack::new("minecraft:music_disc_cat", 1);
-        let inserted = record(|| {
-            assert!(click(game, [0, 64, 0], Some(&disc)), "the disc goes in");
-        });
-        let popped = record(|| {
-            assert!(click(game, [0, 64, 0], None), "the empty hand pops it out");
-        });
-        (inserted, popped)
+        game.with_turn(|game, lp| {
+            place_jukebox(game, lp, false);
+            let disc = ItemStack::new("minecraft:music_disc_cat", 1);
+            let inserted = record(|| {
+                assert!(click(game, lp, [0, 64, 0], Some(&disc)), "the disc goes in");
+            });
+            let popped = record(|| {
+                assert!(
+                    click(game, lp, [0, 64, 0], None),
+                    "the empty hand pops it out"
+                );
+            });
+            (inserted, popped)
+        })
     }) else {
         return;
     };
@@ -130,43 +148,54 @@ fn an_insert_posts_two_block_changes_and_an_eject_one() {
 #[ignore = "daily"]
 fn the_has_record_state_decides_both_clicks() {
     let Some((ignored, replaced)) = with_game(|game| {
-        // has_record with nothing in the slot: the click pops nothing and the
-        // disc stays in hand, so the state stays as it is.
-        let recorded = place_jukebox(game, true);
-        game.world
-            .block_entities
-            .insert((0, 64, 0), BlockEntity::Jukebox(Jukebox::default()));
-        let disc = ItemStack::new("minecraft:music_disc_cat", 1);
-        let ignored = record(|| {
-            assert!(
-                click(game, [0, 64, 0], Some(&disc)),
-                "the click is consumed"
+        game.with_turn(|game, lp| {
+            // has_record with nothing in the slot: the click pops nothing and the
+            // disc stays in hand, so the state stays as it is.
+            let recorded = place_jukebox(game, lp, true);
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .insert((0, 64, 0), BlockEntity::Jukebox(Jukebox::default()));
+            let disc = ItemStack::new("minecraft:music_disc_cat", 1);
+            let ignored = record(|| {
+                assert!(
+                    click(game, lp, [0, 64, 0], Some(&disc)),
+                    "the click is consumed"
+                );
+            });
+            assert_eq!(
+                lp.common.lv.world.block(0, 64, 0),
+                recorded,
+                "keeps its record"
             );
-        });
-        assert_eq!(game.world.block(0, 64, 0), recorded, "keeps its record");
-        assert!(
-            game.jukebox([0, 64, 0]).unwrap().record().is_none(),
-            "the held disc is not inserted"
-        );
+            assert!(
+                game.jukebox(&lp.common, [0, 64, 0])
+                    .unwrap()
+                    .record()
+                    .is_none(),
+                "the held disc is not inserted"
+            );
 
-        // No record in the state with a disc in the slot: the held one replaces
-        // it (`JukeboxBlockEntity.setTheItem`), it does not eject the old one.
-        place_jukebox(game, false);
-        let old = ItemStack::new("minecraft:music_disc_13", 1);
-        game.world.block_entities.insert(
-            (0, 64, 0),
-            BlockEntity::Jukebox(Jukebox {
-                items: [Some(old)],
-                ..Default::default()
-            }),
-        );
-        let replaced = record(|| {
-            assert!(click(game, [0, 64, 0], Some(&disc)), "the disc goes in");
-        });
-        let j = game.jukebox([0, 64, 0]).unwrap();
-        assert_eq!(&*j.record().unwrap().item, "minecraft:music_disc_cat");
-        assert!(j.playing, "the new disc plays");
-        (ignored, replaced)
+            // No record in the state with a disc in the slot: the held one replaces
+            // it (`JukeboxBlockEntity.setTheItem`), it does not eject the old one.
+            place_jukebox(game, lp, false);
+            let old = ItemStack::new("minecraft:music_disc_13", 1);
+            lp.common.lv.world.block_entities.insert(
+                (0, 64, 0),
+                BlockEntity::Jukebox(Jukebox {
+                    items: [Some(old)],
+                    ..Default::default()
+                }),
+            );
+            let replaced = record(|| {
+                assert!(click(game, lp, [0, 64, 0], Some(&disc)), "the disc goes in");
+            });
+            let j = game.jukebox(&lp.common, [0, 64, 0]).unwrap();
+            assert_eq!(&*j.record().unwrap().item, "minecraft:music_disc_cat");
+            assert!(j.playing, "the new disc plays");
+            (ignored, replaced)
+        })
     }) else {
         return;
     };
@@ -190,33 +219,37 @@ fn the_has_record_state_decides_both_clicks() {
 #[ignore = "daily"]
 fn a_saved_song_comes_back_without_its_sound() {
     let Some(cases) = with_game(|game| {
-        place_jukebox(game, true);
-        let signal = |game: &sunrise_gameplay::game::ServerGame<'_>| {
-            let p = sunrise_core::position::BlockPos::new(0, 64, 0);
-            sunrise_gameplay_common::game::jukebox_common::jukebox_signals(
-                &game.world,
-                game.items(),
-                p,
-            )
-            .unwrap()
-            .0
-        };
-        game.server.audio_capture_active = true;
-        let mut cases = Vec::new();
-        for clock in [Some(41), Some(10_000), None, Some(0)] {
-            load_saved(game, clock);
-            game.server.lan_songs.clear();
-            let events = record(|| game.tick_jukebox((0, 64, 0)));
-            let j = game.jukebox([0, 64, 0]).unwrap();
-            cases.push((
-                clock,
-                (j.playing, j.ticks, j.song_clock_present),
-                signal(game),
-                !game.server.lan_songs.is_empty(),
-                events,
-            ));
-        }
-        cases
+        game.with_turn(|game, lp| {
+            place_jukebox(game, lp, true);
+            let signal =
+                |game: &sunrise_gameplay::game::ServerGame<'_>,
+                 lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                    let p = sunrise_core::position::BlockPos::new(0, 64, 0);
+                    sunrise_gameplay_common::game::jukebox_common::jukebox_signals(
+                        &lp.common.lv.world,
+                        game.items(),
+                        p,
+                    )
+                    .unwrap()
+                    .0
+                };
+            game.server.audio_capture_active = true;
+            let mut cases = Vec::new();
+            for clock in [Some(41), Some(10_000), None, Some(0)] {
+                load_saved(game, lp, clock);
+                game.server.lan_songs.clear();
+                let events = record(|| game.tick_jukebox(lp, (0, 64, 0)));
+                let j = game.jukebox(&lp.common, [0, 64, 0]).unwrap();
+                cases.push((
+                    clock,
+                    (j.playing, j.ticks, j.song_clock_present),
+                    signal(game, lp),
+                    !game.server.lan_songs.is_empty(),
+                    events,
+                ));
+            }
+            cases
+        })
     }) else {
         return;
     };

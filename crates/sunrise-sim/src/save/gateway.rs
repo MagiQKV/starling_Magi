@@ -26,6 +26,7 @@ impl SaveDir {
     /// Chunk NBT is authoritative; preserve its exit and all unrelated tags.
     /// Retire the JSON only after the region writer confirms every update.
     pub fn migrate_end_gateway_exits(&self) -> Result<usize> {
+        let ticket = self.admit()?;
         let path = self.root.join(LEGACY_FILE);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -33,11 +34,12 @@ impl SaveDir {
             Err(e) => return Err(e.into()),
         };
         let entries: Vec<([i32; 3], [i32; 3], bool)> = serde_json::from_slice(&bytes)?;
-        // The old in-memory map kept the last entry for a position.
-        let entries: BTreeMap<_, _> = entries.into_iter().map(|(p, e, x)| (p, (e, x))).collect();
-        let mut chunks = BTreeMap::new();
+        // ORDER-FREE: keyed collect; the old in-memory map kept the last entry for a position.
+        let entries: BTreeMap<_, _> = entries.into_iter().map(|(p, e, x)| (p, (e, x))).collect(); // LOOKUP
+        let mut chunks = BTreeMap::new(); // LOOKUP
         let mut changed = HashSet::new();
         let mut migrated = 0;
+        // ORDER-FREE: sorted keys
         for (p, (exit, exact)) in entries {
             let pos = BlockPos::new(p[0], p[1], p[2]);
             let key = (p[0] >> 4, p[2] >> 4);
@@ -45,8 +47,12 @@ impl SaveDir {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
                     // Propagate damaged/unreadable regions; never discard their legacy exits.
-                    let Some(mut root) =
-                        read_region_record(self.region_storage(Folder::Region), key.0, key.1)?
+                    let Some(mut root) = super::region::read_region_record_bound(
+                        self.region_storage(Folder::Region),
+                        self.outstanding.binding().as_ref(),
+                        key.0,
+                        key.1,
+                    )?
                     else {
                         continue;
                     };
@@ -101,7 +107,7 @@ impl SaveDir {
             if exact {
                 entity.insert("ExactTeleport".into(), Tag::Byte(1));
             } else {
-                entity.remove(&"ExactTeleport".into());
+                entity.remove_str("ExactTeleport");
             }
             changed.insert(key);
             migrated += 1;
@@ -111,7 +117,7 @@ impl SaveDir {
             .filter(|(k, _)| changed.contains(k))
             .map(|(k, root)| (k, Some(root)))
             .collect();
-        self.write_records("region", records, true)?;
+        self.write_records_with(&ticket, "region", records, true)?;
         fs::remove_file(path)?;
         Ok(migrated)
     }

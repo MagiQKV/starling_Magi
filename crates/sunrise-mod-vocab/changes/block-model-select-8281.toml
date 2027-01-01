@@ -1,0 +1,7 @@
+ids = [
+    "type:BlockModelPropertyFn",
+    "handle:RegisterBlockStateModelsEvent::register_model_property",
+    "method:prelude::ClientRenderClientHost::refresh_block_model_properties",
+]
+why = "#8281: a client setting can now choose which model a placed block draws, per player, as `select` does for items. A mod registers a named block model property with RegisterBlockStateModelsEvent::register_model_property (a callback over the ClientHost that answers the property's current value as a string); a blockstate variants or multipart entry names it in a `sunrise:select` object with `cases` and a required `fallback`. The game asks each property when resources load and reload, and ClientHost::refresh_block_model_properties asks again and remeshes only the loaded sections that hold a block whose blockstate selects by a property whose value changed. A blockstate naming a property no mod registered is refused whole at load. A block without a select pays one precomputed flag in the model catalog."
+migrate = "Nothing to change: additive. The hidden BlockStateDefinitionRegistration staging type now carries a BlockStateProvider (Definition or ModelProperty) in place of its `instantiate` field; mods register through RegisterBlockStateModelsEvent and never build it. Rebuild native mods against the new SDK."

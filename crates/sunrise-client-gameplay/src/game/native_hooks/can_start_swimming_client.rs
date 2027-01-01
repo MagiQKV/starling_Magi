@@ -4,14 +4,16 @@ use mod_api::SwimmingCheck;
 impl crate::game::ClientGame<'_> {
     pub(in crate::game) fn client_ask_swim_eligibility(
         &self,
+        lp: &crate::game::ClientTurn,
         check: SwimmingCheck,
     ) -> Option<bool> {
         let player = self.local_player()?;
-        if Some(player.entity().id()) != self.common.player.as_ref().map(|p| p.entity_id as u32) {
+        let body = self.client_player_body(player)?;
+        if Some(body.id().get()) != lp.common.pl.player.as_ref().map(|p| p.entity_id as u32) {
             return None;
         }
         let mut answer = None;
-        self.native_can_start_swimming(player, LogicalSide::Client, check, &mut answer);
+        self.native_can_start_swimming(lp, player, LogicalSide::Client, check, &mut answer);
         answer
     }
 }

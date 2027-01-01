@@ -1,0 +1,2 @@
+ids = ["handle:LivingRef::hurt_armor"]
+why = "Mobs that wear head, chest, leg or foot armor need LivingEntity.doHurtEquipment from a hit and its damage type, firing armor_hurt; hurt_and_break wears one item by a fixed amount without either."

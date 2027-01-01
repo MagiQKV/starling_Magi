@@ -113,7 +113,7 @@ impl<T: Clone, R> File<T, R> {
 
     fn apply_with_hooks<I: IntoIterator<Item: AsRef<str>>>(
         self,
-        map: &mut BTreeMap<String, T>,
+        map: &mut BTreeMap<String, T>, // LOOKUP
         tags: &impl Fn(&str) -> I,
         known: impl Fn(&str) -> bool,
         merge: &impl Fn(&str, &T, &T) -> Result<T, String>,
@@ -123,7 +123,7 @@ impl<T: Clone, R> File<T, R> {
         if self.replace {
             map.clear();
         }
-        let mut unknown = BTreeSet::new();
+        let mut unknown = BTreeSet::new(); // LOOKUP
         for (key, entry_replace, value) in self.values {
             key.visit(tags, |id| {
                 if known(id) {
@@ -173,7 +173,7 @@ impl<T: Clone, R> File<T, R> {
         if !unknown.is_empty() {
             log::warn!(
                 "Sunrise: {context}: unknown targets skipped: {}",
-                unknown.into_iter().collect::<Vec<_>>().join(", ")
+                unknown.into_iter().collect::<Vec<_>>().join(", ") // ORDER-FREE: sorted keys
             );
         }
     }
@@ -306,7 +306,7 @@ fn decode_with_removers<T, R, V: DeserializeOwned>(
 fn merge_versions<T: Clone, R, I: IntoIterator<Item: AsRef<str>>>(
     id: &Identifier,
     registry: &str,
-    mut map: BTreeMap<String, T>,
+    mut map: BTreeMap<String, T>, // LOOKUP
     overlay: &sunrise_world::loot::PackOverlay<'_>,
     policy: LayerPolicy<
         impl Fn(&str) -> I,
@@ -373,7 +373,7 @@ fn default_policy<T: Clone, I: IntoIterator<Item: AsRef<str>>>(
 pub fn load<T: Clone, I: IntoIterator<Item: AsRef<str>>>(
     id: &Identifier,
     registry: &str,
-    map: BTreeMap<String, T>,
+    map: BTreeMap<String, T>, // LOOKUP
     overlay: &sunrise_world::loot::PackOverlay<'_>,
     tags: impl Fn(&str) -> I,
     value: impl Fn(&Value) -> Result<T, String>,
@@ -487,7 +487,7 @@ fn scalar(raw: Box<RawValue>, field: &str) -> Result<Box<RawValue>, String> {
 pub fn load_numeric<T: Clone, I: IntoIterator<Item: AsRef<str>>>(
     id: &Identifier,
     registry: &str,
-    map: BTreeMap<String, T>,
+    map: BTreeMap<String, T>, // LOOKUP
     overlay: &sunrise_world::loot::PackOverlay<'_>,
     tags: impl Fn(&str) -> I,
     codec: NumberCodec<impl Fn(&RawValue) -> Result<T, String>>,

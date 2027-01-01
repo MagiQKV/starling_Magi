@@ -5,7 +5,10 @@ use sunrise_core::{
 };
 use sunrise_items::items::ItemStack;
 use sunrise_level::{containers::BlockEntity, world::World};
-use sunrise_sim::mobs::Mob;
+use sunrise_sim::store::{
+    column::OccupantKey,
+    entity_store::{EntityStore, FamilyBody},
+};
 use sunrise_world::registry::BlockStateId;
 
 pub type Pos = (i32, i32, i32);
@@ -103,37 +106,33 @@ pub fn room(limit: u32, current: Option<&ItemStack>, stack: &ItemStack) -> u32 {
     }
 }
 
-/// The block columns any item entity's box reaches, so that a hopper with
-/// no item over it skips the scan of every item. Kept for one block-entity
-/// pass, in which items do not move: removing one leaves a superset, still
-/// right, and adding one (always pushed at the end, under a new id) or
-/// removing the last rebuilds the columns.
+/// The boxes of the live item entities in `store`.
+fn item_boxes<O: OccupantKey>(store: &EntityStore<O>) -> impl Iterator<Item = Aabb> + '_ {
+    store
+        .iter_live_keys()
+        .filter(|&key| matches!(store.body(key), Some(FamilyBody::Item(_))))
+        .filter_map(|key| store.bounds(key))
+}
+
+/// The block columns item boxes reach for one pass where items stay put; a newer entity id rebuilds them.
 #[derive(Default)]
 pub struct ItemColumns {
-    /// The item count and last item id when last asked, if built.
-    seen: Option<(usize, Option<u32>)>,
-    cells: sunrise_level::fast_hash::FxHashSet<(i32, i32)>,
+    built_at: Option<u32>,
+    cells: sunrise_level::fast_hash::FxHashSet<(i32, i32)>, // LOOKUP
 }
 impl ItemColumns {
-    /// Whether an item's box may reach into column (x, z).
-    pub fn may_reach(
+    /// Whether an item's box may reach into column (x, z); `newest` is the id of the level's newest entity.
+    pub fn may_reach<O: OccupantKey>(
         &mut self,
-        items: &[sunrise_sim::entities::ItemEntity],
+        store: &EntityStore<O>,
+        newest: u32,
         x: i32,
         z: i32,
     ) -> bool {
-        if items.is_empty() {
-            return false;
-        }
-        let (len, last) = (items.len(), items.last().map(|i| i.core.id));
-        let stale = self
-            .seen
-            .is_none_or(|(seen_len, seen_last)| len > seen_len || last != seen_last);
-        self.seen = Some((len, last));
-        if stale {
+        if self.built_at != Some(newest) {
+            self.built_at = Some(newest);
             self.cells.clear();
-            for item in items {
-                let b = item.bounds();
+            for b in item_boxes(store) {
                 let (lo, hi) = (b.min_position(), b.max_position());
                 for cx in lo.x.floor() as i32..=hi.x.floor() as i32 {
                     for cz in lo.z.floor() as i32..=hi.z.floor() as i32 {
@@ -144,47 +143,28 @@ impl ItemColumns {
         }
         self.cells.contains(&(x, z))
     }
-    /// Whether an item's box may reach into any column of x0..=x1, z0..=z1.
-    pub fn may_reach_area(
-        &mut self,
-        items: &[sunrise_sim::entities::ItemEntity],
-        (x0, x1): (i32, i32),
-        (z0, z1): (i32, i32),
-    ) -> bool {
-        (x0..=x1).any(|x| (z0..=z1).any(|z| self.may_reach(items, x, z)))
-    }
 }
 
-/// [`ItemColumns`] for a pass in which items can move (a command, an
-/// explosion's push), kept with the item list's
-/// [`ListStamp`](sunrise_sim::join_seq::ListStamp): after any write the
-/// first question scans as before (`true`), and the second with nothing
-/// written in between builds the columns. A pass that writes the items
-/// between questions costs no more than the scans did.
-#[derive(Default)]
-pub struct StampedItemColumns {
-    stamp: Option<sunrise_sim::join_seq::ListStamp>,
-    columns: ItemColumns,
+/// Whether any item entity's box may reach a column of x0..=x1, z0..=z1, for a pass in which items move.
+pub fn items_reach_area<O: OccupantKey>(
+    store: &EntityStore<O>,
+    (x0, x1): (i32, i32),
+    (z0, z1): (i32, i32),
+) -> bool {
+    item_boxes(store).any(|b| {
+        let (lo, hi) = (b.min_position(), b.max_position());
+        (lo.x.floor() as i32) <= x1
+            && (hi.x.floor() as i32) >= x0
+            && (lo.z.floor() as i32) <= z1
+            && (hi.z.floor() as i32) >= z0
+    })
 }
-impl StampedItemColumns {
-    /// [`ItemColumns::may_reach_area`] for the items as they are now.
-    pub fn may_reach_area(
-        &mut self,
-        items: &sunrise_sim::join_seq::JoinList<sunrise_sim::entities::ItemEntity>,
-        xs: (i32, i32),
-        zs: (i32, i32),
-    ) -> bool {
-        if self.stamp != Some(items.stamp()) {
-            self.stamp = Some(items.stamp());
-            self.columns = ItemColumns::default();
-            return true;
-        }
-        self.columns.may_reach_area(items, xs, zs)
-    }
-}
-/// `ChestBlock.isCatSittingOnChest`: a sitting cat whose box meets the block
-/// above `key` (the box of the block above, not the chest's own).
-pub fn cat_sitting_above(mobs: &[Mob], key: Pos) -> bool {
+/// `ChestBlock.isCatSittingOnChest`: a sitting cat whose box meets the block above `key`.
+pub fn cat_sitting_above(
+    store: crate::game::LevelEntities<'_>,
+    bodies: &crate::game::resident_state::LevelBodies,
+    key: Pos,
+) -> bool {
     let area = Aabb::new(
         Vec3::new(f64::from(key.0), f64::from(key.1 + 1), f64::from(key.2)),
         Vec3::new(
@@ -193,11 +173,15 @@ pub fn cat_sitting_above(mobs: &[Mob], key: Pos) -> bool {
             f64::from(key.2 + 1),
         ),
     );
-    mobs.iter().any(|m| {
+    bodies.mobs.iter().any(|(entity, m)| {
         m.species() == sunrise_sim::mobs::Species::Cat
-            && m.alive()
+            && store
+                .mob_synced(entity)
+                .is_some_and(|synced| synced.alive())
             && sunrise_sim::mobs::tame::cat_sitting(m)
-            && m.bounds().intersects(area)
+            && store
+                .base(entity)
+                .is_some_and(|base| m.bounds(base).intersects(area))
     })
 }
 /// `ChiseledBookShelfBlock.getAnalogOutputSignal` and

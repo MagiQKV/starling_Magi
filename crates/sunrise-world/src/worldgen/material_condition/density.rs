@@ -3,7 +3,7 @@ use super::{MaterialRuleError, MaterialSurfaceQueries};
 use crate::{registry::BlockStateId, worldgen::DecodeError};
 use std::{collections::BTreeSet, sync::Arc};
 use sunrise_core::{
-    density::{DensitySampler, SamplerContext},
+    density::{DensitySampler, SampleError, SamplerContext},
     noise::{DensityVolume, Noise},
     position::BlockPos,
 };
@@ -22,37 +22,68 @@ pub struct MaterialDensitySources<S: MaterialSurfaceQueries> {
     plane: DensityVolume,
     sampler: Arc<dyn DensitySampler>,
     context: SamplerContext,
+    /// Dedicated cached context for `preliminary_surface` across detached columns without touching `context`.
+    preliminary_context: Option<SamplerContext>,
+    /// Defer eager binding volume sampling until the first read (`density_outside`).
+    lazy_bindings: bool,
     buffer: Option<Vec<f32>>,
+    /// Storage kept from earlier providers (`adopt_buffers`) for the volumes this one samples.
+    spare: Vec<Vec<f32>>,
+}
+/// Sampled-volume storage a finished provider gives back (`release_into`) for the next one to sample into.
+#[derive(Default)]
+pub(super) struct DensityBufferPool {
+    buffers: Vec<Vec<f32>>,
 }
 struct BoundDensity {
     sampler: Arc<dyn DensitySampler>,
     buffer: Option<usize>,
 }
-/// One density root's values over `volume`. A vein's rows of a chunk volume
-/// (`bind_density_rows`), when they are less than the whole of it, are
-/// sampled when first read and `values` is empty until then; every other
-/// volume is sampled when bound.
+/// One root's values over `volume`: a vein's rows narrower than the chunk (`bind_density_rows`) at first read, others when bound.
 struct DensityBuffer {
+    sampler: Arc<dyn DensitySampler>,
+    /// Storage that may hold an earlier volume's values: read only once `sampled`.
     values: Vec<f32>,
+    /// Whether `values` holds this `volume`'s samples.
+    sampled: bool,
     volume: DensityVolume,
-    /// `volume`'s minimum and sizes for the read of a block, which happens
-    /// once or twice per block of a column; the sizes are 0 for a volume
-    /// whose steps are not 1, which `density_outside` reads.
+    /// `volume`'s minimum and sizes for a block's read; sizes are 0 until sampled and for steps other than 1 (`density_outside`).
     minimum: [i32; 3],
     sizes: [usize; 3],
 }
 impl DensityBuffer {
-    fn new(values: Vec<f32>, volume: DensityVolume) -> Self {
+    /// `volume`, unsampled, in `values`'s storage.
+    fn new(sampler: Arc<dyn DensitySampler>, values: Vec<f32>, volume: DensityVolume) -> Self {
         Self {
+            sampler,
             values,
+            sampled: false,
             volume,
             minimum: volume.minimum(),
-            sizes: if volume.steps() == [1; 3] {
-                volume.sizes()
-            } else {
-                [0; 3]
-            },
+            sizes: [0; 3],
         }
+    }
+    /// Point at `volume`, unsampled, keeping the storage.
+    fn retarget(&mut self, volume: DensityVolume) {
+        self.volume = volume;
+        self.minimum = volume.minimum();
+        self.sampled = false;
+        self.sizes = [0; 3];
+    }
+    /// Sample `volume` into zeroed storage, as into a fresh buffer; it is read only if this succeeds.
+    fn sample(&mut self, context: &mut SamplerContext) -> Result<(), SampleError> {
+        self.values.clear();
+        self.values.resize(self.volume.size(), 0.0);
+        let sampled = self
+            .sampler
+            .sample_volume(context, &mut self.values, self.volume);
+        self.sampled = sampled.is_ok();
+        self.sizes = if self.sampled && self.volume.steps() == [1; 3] {
+            self.volume.sizes()
+        } else {
+            [0; 3]
+        };
+        sampled
     }
 }
 /// The rows of `expected`, a volume of unit steps, that a density read only
@@ -79,8 +110,32 @@ fn rows_volume(expected: DensityVolume, rows: [i32; 2]) -> Option<DensityVolume>
     .ok()
 }
 impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
+    pub fn inner_mut(&mut self) -> &mut S {
+        &mut self.surface
+    }
     pub fn sampler_context_mut(&mut self) -> &mut SamplerContext {
         &mut self.context
+    }
+    /// Re-target lazy per-cell bindings and keep the sampled preliminary plane when `plane` is unchanged.
+    pub fn retarget_lazy(
+        &mut self,
+        position: [i32; 3],
+        plane: DensityVolume,
+    ) -> Result<(), DecodeError> {
+        let volume = DensityVolume::new([1; 3], position, [1; 3])
+            .map_err(|_| DecodeError::Field("material density volume"))?;
+        self.expected = volume;
+        if self.plane != plane {
+            self.plane = plane;
+            self.spare.extend(self.buffer.take());
+            if let Some(ctx) = &mut self.preliminary_context {
+                ctx.clear_caches();
+            }
+        }
+        for out in &mut self.buffers {
+            out.retarget(volume);
+        }
+        Ok(())
     }
     /// Re-target the per-cell bindings to one block. A carver reuses one worker
     /// across every restored dirt block, so the 1×1×1 volumes the bindings and
@@ -94,27 +149,27 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
         self.expected = volume;
         self.plane = plane;
         // The plane is sampled lazily at the new x/z.
-        self.buffer = None;
-        let mut sampled = vec![false; self.buffers.len()];
-        let mut pending = Vec::new();
-        for bound in &self.densities {
-            let Some(buffer) = bound.buffer else { continue };
-            if sampled.get(buffer).copied().unwrap_or(true) {
-                continue;
-            }
-            sampled[buffer] = true;
-            pending.push((bound.sampler.clone(), buffer));
-        }
-        for (sampler, buffer) in pending {
-            let mut values = std::mem::take(&mut self.buffers[buffer].values);
-            values.resize(volume.size(), 0.0);
-            let sampled = sampler.sample_volume(&mut self.context, &mut values, volume);
-            self.buffers[buffer] = DensityBuffer::new(values, volume);
-            sampled?;
+        self.spare.extend(self.buffer.take());
+        // Each buffer is first bound by the root it holds, so this is binding order.
+        for out in &mut self.buffers {
+            out.retarget(volume);
+            out.sample(&mut self.context)?;
         }
         Ok(())
     }
     pub fn into_parts(self) -> (S, SamplerContext) {
+        (self.surface, self.context)
+    }
+    /// Sample this provider's volumes into storage `pool` kept from an earlier one.
+    pub(super) fn adopt_buffers(&mut self, pool: &mut DensityBufferPool) {
+        self.spare.append(&mut pool.buffers);
+    }
+    /// `into_parts`, leaving every volume's storage in `pool` (in place of what it held) for the next provider.
+    pub(super) fn release_into(self, pool: &mut DensityBufferPool) -> (S, SamplerContext) {
+        let mut buffers = self.spare;
+        buffers.extend(self.buffer);
+        buffers.extend(self.buffers.into_iter().map(|out| out.values));
+        pool.buffers = buffers;
         (self.surface, self.context)
     }
     pub fn new(
@@ -140,7 +195,36 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
             plane,
             sampler,
             context,
+            preliminary_context: None,
+            lazy_bindings: false,
             buffer: None,
+            spare: Vec::new(),
+        })
+    }
+    /// Like [`Self::new`], deferring eager single-cell bindings until first read with a cached preliminary context.
+    pub fn new_lazy(
+        surface: S,
+        expected: DensityVolume,
+        plane: DensityVolume,
+        sampler: Arc<dyn DensitySampler>,
+    ) -> Result<Self, DecodeError> {
+        let [sx, _, sz] = plane.sizes();
+        if sx * sz > 1 << 20 {
+            return Err(DecodeError::Field("material preliminary plane size"));
+        }
+        Ok(Self {
+            surface,
+            expected,
+            densities: Vec::new(),
+            buffers: Vec::new(),
+            retained_samples: 0,
+            plane,
+            sampler,
+            context: SamplerContext::default(),
+            preliminary_context: Some(SamplerContext::cached()),
+            lazy_bindings: true,
+            buffer: None,
+            spare: Vec::new(),
         })
     }
 }
@@ -167,11 +251,10 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
             // No row of the volume is read: as a lazy binding, nothing is kept.
             (false, _) | (true, Some(None)) => None,
             (true, narrowed) => {
-                // Rows that leave the volume whole (a vein of unknown bounds)
-                // are sampled now, as a plain binding is.
+                // Full-volume bindings sample now unless `lazy_bindings` defers sampling until first read.
                 let (volume, sample) = match narrowed {
                     Some(Some(volume)) if volume != self.expected => (volume, false),
-                    _ => (self.expected, true),
+                    _ => (self.expected, !self.lazy_bindings),
                 };
                 // Sampling a root over the same volume and context is
                 // deterministic, so a second binding reuses the first's.
@@ -184,13 +267,13 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
                 Some(match shared {
                     Some(buffer) => buffer,
                     None => {
-                        let mut values = Vec::new();
+                        let values = self.spare.pop().unwrap_or_default();
+                        let mut out = DensityBuffer::new(Arc::clone(&sampler), values, volume);
                         if sample {
-                            values.resize(volume.size(), 0.0);
-                            sampler.sample_volume(&mut self.context, &mut values, volume)?;
+                            out.sample(&mut self.context)?;
                         }
                         self.retained_samples += volume.size();
-                        self.buffers.push(DensityBuffer::new(values, volume));
+                        self.buffers.push(out);
                         self.buffers.len() - 1
                     }
                 })
@@ -218,17 +301,8 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
         if let Some(buffer) = source.buffer {
             let out = &mut self.buffers[buffer];
             if let Some(at) = block_index(out.volume, position) {
-                if out.values.is_empty() {
-                    out.values.resize(out.volume.size(), 0.0);
-                    let sampled = source.sampler.sample_volume(
-                        &mut self.context,
-                        &mut out.values,
-                        out.volume,
-                    );
-                    if let Err(error) = sampled {
-                        out.values.clear();
-                        return Err(error.into());
-                    }
+                if !out.sampled {
+                    out.sample(&mut self.context)?;
                 }
                 return Ok(out.values[at]);
             }
@@ -276,16 +350,29 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
     }
     fn preliminary_surface(&mut self, position: BlockPos) -> Result<f32, MaterialRuleError> {
         let position = [position.x, 0, position.z];
+        let packable = self.plane.minimum()[0] >= -33_554_400
+            && self.plane.maximum()[0] <= 33_554_400
+            && self.plane.minimum()[2] >= -33_554_400
+            && self.plane.maximum()[2] <= 33_554_400;
+        let context = if packable {
+            self.preliminary_context
+                .as_mut()
+                .unwrap_or(&mut self.context)
+        } else {
+            &mut self.context
+        };
         if let Some(index) = self.plane.index_of_block(position) {
             if self.buffer.is_none() {
+                let mut values = self.spare.pop().unwrap_or_default();
+                values.clear();
+                values.resize(self.plane.size(), 0.0);
                 // Retain the allocation and partial writes if sampling fails.
-                let buffer = self.buffer.insert(vec![0.0; self.plane.size()]);
-                self.sampler
-                    .sample_volume(&mut self.context, buffer, self.plane)?;
+                let buffer = self.buffer.insert(values);
+                self.sampler.sample_volume(context, buffer, self.plane)?;
             }
             Ok(self.buffer.as_ref().unwrap()[index])
         } else {
-            Ok(self.sampler.sample_value(&mut self.context, position)?)
+            Ok(self.sampler.sample_value(context, position)?)
         }
     }
     fn possible_biomes(&self) -> Option<BTreeSet<String>> {
@@ -544,6 +631,91 @@ mod tests {
             }
             assert_eq!(vein.0.lock().unwrap().len(), 1, "{rows:?}");
         }
+    }
+
+    #[test]
+    fn storage_kept_from_an_earlier_chunk_is_read_only_once_sampled_for_its_own() {
+        let mut pool = DensityBufferPool::default();
+        let (vein, whole) = (Arc::new(Counted::default()), Arc::new(Counted::default()));
+        let origins = [[32, -64, -16], [48, -64, -16], [-80, -64, 96]];
+        for (chunk, origin) in origins.into_iter().enumerate() {
+            let volume = DensityVolume::new([16, 115, 16], origin, [1; 3]).unwrap();
+            let mut sources = MaterialDensitySources::new(
+                Surface,
+                volume,
+                Arc::new(Counted::default()),
+                SamplerContext::default(),
+            )
+            .unwrap();
+            sources.adopt_buffers(&mut pool);
+            let rows = sources
+                .bind_density_rows(vein.clone(), true, [0, 50])
+                .unwrap();
+            let all = sources.bind_density(whole.clone(), true).unwrap();
+            let out = &sources.buffers[sources.densities[rows].buffer.unwrap()];
+            assert!(!out.sampled, "{chunk}");
+            // After the first chunk the rows hold the whole volume's storage, with its old values.
+            assert_eq!(out.values.is_empty(), chunk == 0, "{chunk}");
+            let [x, _, z] = origin;
+            for (index, y) in [(rows, 0), (rows, 50), (rows, 17), (all, -64), (all, 50)] {
+                for (dx, dz) in [(0, 0), (15, 15), (8, 3)] {
+                    let position = BlockPos::new(x + dx, y, z + dz);
+                    let expected = ((x + dx) * 10_000 + y * 100 + z + dz) as f32;
+                    assert_eq!(sources.density(index, position).unwrap(), expected);
+                }
+            }
+            assert_eq!(vein.0.load(Ordering::Relaxed), chunk + 1);
+            assert_eq!(whole.0.load(Ordering::Relaxed), chunk + 1);
+            sources.release_into(&mut pool);
+            // The pool holds this provider's storage, not every chunk's.
+            assert_eq!(pool.buffers.len(), 2);
+        }
+    }
+
+    /// Fills its buffer with a wrong value and fails the first time; then as `Counted`.
+    #[derive(Debug, Default)]
+    struct FailsOnce(AtomicUsize);
+    impl DensitySampler for FailsOnce {
+        fn sample_value(&self, c: &mut SamplerContext, p: [i32; 3]) -> Result<f32, SampleError> {
+            Counted::default().sample_value(c, p)
+        }
+        fn sample_volume(
+            &self,
+            context: &mut SamplerContext,
+            buffer: &mut [f32],
+            volume: DensityVolume,
+        ) -> Result<(), SampleError> {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                buffer.fill(-7.0);
+                return Err(SampleError::RecursiveCache);
+            }
+            Counted::default().sample_volume(context, buffer, volume)
+        }
+    }
+
+    #[test]
+    fn a_failed_sample_is_never_read() {
+        let chunk = DensityVolume::new([16, 115, 16], [32, -64, -16], [1; 3]).unwrap();
+        let mut sources = sources_over(chunk);
+        let rows = sources
+            .bind_density_rows(Arc::new(FailsOnce::default()), true, [0, 50])
+            .unwrap();
+        let position = BlockPos::new(40, 20, -9);
+        assert_eq!(
+            sources.density(rows, position),
+            Err(MaterialRuleError::Density(SampleError::RecursiveCache))
+        );
+        assert_eq!(sources.density(rows, position).unwrap(), 401_991.0);
+    }
+
+    fn sources_over(volume: DensityVolume) -> MaterialDensitySources<Surface> {
+        MaterialDensitySources::new(
+            Surface,
+            volume,
+            Arc::new(Counted::default()),
+            SamplerContext::default(),
+        )
+        .unwrap()
     }
 
     #[test]

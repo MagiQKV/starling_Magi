@@ -39,27 +39,60 @@ impl Macros {
 /// answers, as `read_properties` leaves them over it, with no identity macro. `None`: the pack
 /// never tests them in the branches those settings reach.
 pub fn asked(pack: &Pack, mod_programs: &[String]) -> Option<String> {
+    asked_cancellable(pack, mod_programs).flatten()
+}
+
+/// Like [`asked`], returning `None` when `pack` is cancelled before the scan completes.
+pub fn asked_cancellable(pack: &Pack, mod_programs: &[String]) -> Option<Option<String>> {
+    if pack.cancelled() {
+        return None;
+    }
     let mut macros = Macros::standard();
     macros.set_identity(false);
     crate::read_properties(pack, &mut macros);
+    if pack.cancelled() {
+        return None;
+    }
+    let folders = dimension_folders(pack)?;
     // Each file is read once for every stage that includes it.
     let mut texts = crate::preprocess::Texts::new();
-    dimension_folders(pack).iter().find_map(|folder| {
+    for folder in &folders {
+        if pack.cancelled() {
+            return None;
+        }
         let stages = crate::post::program_stages(pack, folder, mod_programs);
-        stages.iter().find_map(|path| {
-            let (file, line) =
-                crate::preprocess::first_lookup(pack, path, &macros, &NAMES, &mut texts)?;
-            Some(format!("{file}:{line}"))
-        })
-    })
+        if pack.cancelled() {
+            return None;
+        }
+        for path in &stages {
+            if pack.cancelled() {
+                return None;
+            }
+            let found = crate::preprocess::first_lookup(pack, path, &macros, &NAMES, &mut texts);
+            if pack.cancelled() {
+                return None;
+            }
+            if let Some((file, line)) = found {
+                return Some(Some(format!("{file}:{line}")));
+            }
+        }
+    }
+    (!pack.cancelled()).then_some(None)
 }
 
 /// The folders a dimension's programs may be loaded from (`dimension_folder_named`): the base
 /// folder, then those `dimension.properties` maps, or without it the `world<id>` folders of the
 /// three legacy ids.
-fn dimension_folders(pack: &Pack) -> Vec<String> {
+fn dimension_folders(pack: &Pack) -> Option<Vec<String>> {
+    if pack.cancelled() {
+        return None;
+    }
     let mut folders = vec![String::new()];
-    match pack.read_text("dimension.properties") {
+    let text = pack.read_text("dimension.properties");
+    if pack.cancelled() {
+        return None;
+    }
+    match text {
         Some(text) => {
             let mappings = crate::Properties::parse(&text, &Macros::default());
             for entry in &mappings.entries {
@@ -72,7 +105,7 @@ fn dimension_folders(pack: &Pack) -> Vec<String> {
         }
         None => folders.extend(["world0", "world-1", "world1"].map(str::to_owned)),
     }
-    folders
+    Some(folders)
 }
 
 #[cfg(test)]
@@ -447,5 +480,20 @@ mod tests {
         m.set_identity(false);
         assert_eq!((m.get("IS_IRIS"), m.get("IRIS_VERSION")), (None, None));
         assert_eq!(m, Macros::standard());
+    }
+
+    #[test]
+    fn asked_cancellable_returns_none_when_cancelled() {
+        let mut asking = pack(&[("final.fsh", "#ifdef IS_IRIS\n#endif\n")]);
+        assert_eq!(
+            asked_cancellable(&asking, &[]),
+            Some(Some("final.fsh:1".into()))
+        );
+        let silent = pack(&[("final.fsh", "void main() {}\n")]);
+        assert_eq!(asked_cancellable(&silent, &[]), Some(None));
+        asking.set_cancel(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        assert_eq!(asked_cancellable(&asking, &[]), None);
     }
 }

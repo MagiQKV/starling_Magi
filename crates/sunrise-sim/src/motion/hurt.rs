@@ -1,6 +1,6 @@
 //! A player's hurt path (`hurtServer`), on the stored movement state: the hit's
 //! pre-checks, the damage site it lends, and the health/food writes it leaves.
-use super::{LegacyRandom, MotionEvent, PlayerMotion, Vec3};
+use super::{MotionEvent, PlayerMotion, Vec3};
 use crate::Result;
 use crate::health::{
     ArmorWeapon, Attributes, BlockOutcome, Blocking, DamageLevel, Environment, HURT_LOG,
@@ -307,7 +307,7 @@ impl PlayerMotion {
             events: &mut self.events,
             dead: &mut h.dead,
             damage_completion: &mut h.damage_completion,
-            sync_velocity: &mut h.sync_velocity,
+            sync: &mut h.sync,
             game_time: h.game_time,
             status: self.status.clone(),
             helmet: hit.helmet,
@@ -385,7 +385,7 @@ impl crate::health::PlayerHitBody for PlayerMotion {
     fn position(&self) -> Vec3 {
         self.position
     }
-    fn random(&mut self) -> &mut LegacyRandom {
+    fn random(&mut self) -> &mut sunrise_core::random::EntityRandom {
         &mut self.random
     }
     fn health(&self) -> &crate::health::PlayerHealth {

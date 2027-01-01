@@ -9,12 +9,12 @@ pub const PLAYER: u64 = u64::MAX;
 
 impl crate::game::CommonGame<'_> {
     /// End gateway at `pos`: live `Age`, saved update tag, or a fresh gateway.
-    pub fn gateway_loaded(&self, pos: [i32; 3]) -> EndGateway {
-        let live = match self.world.block_entities.get(&(pos[0], pos[1], pos[2])) {
+    pub fn gateway_loaded(&self, lp: &crate::game::CommonTurn, pos: [i32; 3]) -> EndGateway {
+        let live = match lp.lv.world.block_entities.get(&(pos[0], pos[1], pos[2])) {
             Some(BlockEntity::EndGateway(g)) => Some(g.age),
             _ => None,
         };
-        let age = live.or_else(|| self.saved_tag(pos).and_then(|t| number(t.get("Age"))));
+        let age = live.or_else(|| self.saved_tag(lp, pos).and_then(|t| number(t.get("Age"))));
         EndGateway {
             age: age.unwrap_or(0),
             teleport_cooldown: 0,
@@ -22,8 +22,9 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// Saved block entity NBT tag at `pos`, if present on the loaded chunk.
-    pub fn saved_tag(&self, pos: [i32; 3]) -> Option<&Tag> {
-        self.world
+    pub fn saved_tag<'a>(&self, lp: &'a crate::game::CommonTurn, pos: [i32; 3]) -> Option<&'a Tag> {
+        lp.lv
+            .world
             .chunks
             .get(&(pos[0] >> 4, pos[2] >> 4))
             .and_then(|c| c.saved.as_deref())
@@ -37,9 +38,13 @@ impl crate::game::CommonGame<'_> {
     }
 
     /// `PotentSulfurBlock.triggerEvent`: stamp the eruption tick on a potent sulfur block entity.
-    pub fn potent_sulfur_eruption_event(&mut self, pos: Pos) -> bool {
-        let time = self.world.game_time;
-        match self.world.block_entities.get_mut(&pos) {
+    pub fn potent_sulfur_eruption_event(
+        &mut self,
+        lp: &mut crate::game::CommonTurn,
+        pos: Pos,
+    ) -> bool {
+        let time = self.level_data.game_time;
+        match lp.lv.world.block_entities.get_mut(&pos) {
             Some(BlockEntity::PotentSulfur(sulfur)) => {
                 sulfur.eruption_tick = time;
                 true

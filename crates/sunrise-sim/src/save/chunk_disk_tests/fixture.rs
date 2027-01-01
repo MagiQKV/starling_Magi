@@ -12,7 +12,7 @@ const CODEC: AttachmentCodec<i32> = AttachmentCodec {
             Tag::Int(*value),
         )])))
     },
-    decode: |tag, _| match tag.get(&"counter".into()) {
+    decode: |tag, _| match tag.get_str("counter") {
         Some(Tag::Int(value)) => Ok(*value),
         _ => Err(AttachmentError::Decode),
     },
@@ -39,7 +39,7 @@ pub fn raw_value() -> CheckedAttachmentType<i32> {
                     Tag::Int(*value),
                 )])))
             },
-            decode: |tag, _| match tag.get(&"counter".into()) {
+            decode: |tag, _| match tag.get_str("counter") {
                 Some(Tag::Int(value)) => Ok(*value),
                 _ => Err(AttachmentError::Decode),
             },

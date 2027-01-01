@@ -14,11 +14,11 @@ pub fn extinguish_pitch(random: &mut impl RandomSource) -> f32 {
 
 impl crate::game::CommonGame<'_> {
     /// Whether the block at `pos` is powder snow.
-    pub fn is_powder_snow(&self, pos: [i32; 3]) -> bool {
+    pub fn is_powder_snow(&self, lp: &crate::game::CommonTurn, pos: [i32; 3]) -> bool {
         &*self
             .res
             .facts()
-            .get(self.world.block(pos[0], pos[1], pos[2]))
+            .get(lp.lv.world.block(pos[0], pos[1], pos[2]))
             .name
             == "minecraft:powder_snow"
     }
@@ -49,25 +49,30 @@ pub struct HeldSlot<'g, 'a, S: crate::game::SideGame<'a>> {
     /// commit of an open transaction. None for the game's own use.
     pub dropper: Option<u128>,
     pub resource_lifetime: std::marker::PhantomData<fn(&'a ()) -> &'a ()>,
+    pub lp: &'g mut crate::game::Turn<S::TurnSide>,
 }
 impl<'__carrier, S: crate::game::SideGame<'__carrier>> cauldron::Player
     for HeldSlot<'_, '__carrier, S>
 {
     fn creative(&self) -> bool {
-        self.game.creative
+        self.lp.common.pl.creative
     }
     fn hand(&mut self) -> &mut Option<ItemStack> {
-        self.game.stack_in_mut(self.slot)
+        self.game.stack_in_mut(&mut self.lp.common, self.slot)
     }
     fn add(&mut self, stack: &mut ItemStack) -> bool {
         if stack.count == 0 {
             return false;
         }
-        let rest = self.game.add_stack_to_inventory(stack.clone());
-        added(stack, rest, self.game.creative)
+        let rest = self
+            .game
+            .add_stack_to_inventory(&mut *self.lp, stack.clone());
+        added(stack, rest, self.lp.common.pl.creative)
     }
     fn contains(&self, stack: &ItemStack) -> bool {
-        self.game
+        self.lp
+            .common
+            .pl
             .inventory
             .iter()
             .flatten()
@@ -75,9 +80,9 @@ impl<'__carrier, S: crate::game::SideGame<'__carrier>> cauldron::Player
     }
     fn drop_stack(&mut self, stack: ItemStack) {
         match self.dropper {
-            Some(uuid) => self.game.drop_after_commit(uuid, stack),
+            Some(uuid) => self.game.drop_after_commit(&mut *self.lp, uuid, stack),
             None => {
-                self.game.drop_plain(stack);
+                self.game.drop_plain(&mut *self.lp, stack);
             }
         }
     }
@@ -91,13 +96,14 @@ use crate::game::resident_state::ResidentStateGameExt1 as _;
 
 pub trait FilledResultGameExt<'g>: crate::game::SideGame<'g> {
     /// `ItemUtils.createFilledResult(held, player, filled)` for the held stack.
-    fn filled_result(&mut self, filled: ItemStack) {
-        let slot = self.held_slot();
+    fn filled_result(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>, filled: ItemStack) {
+        let slot = self.held_slot(&lp.common);
         let mut held = HeldSlot {
             game: self,
             slot,
             dropper: None,
             resource_lifetime: std::marker::PhantomData,
+            lp: &mut *lp,
         };
         cauldron::create_filled_result(&mut held, filled, true);
     }

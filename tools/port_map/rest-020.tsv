@@ -1,7 +1,7 @@
 PlayerList.updateEntireScoreboard	port	crates/sunrise-sim/src/lan/scoreboard.rs::View::changes	the join is View::changes against the guest's empty view, sent from game/interface/scoreboard/mod.rs lan_sync_scoreboard
 PlayerList.loadPlayerData	port	crates/sunrise-sim/src/lan/playerdata.rs::load_owner	gap: minor: the owner gets the file level.dat names as Level::read_root read it, anyone else playerdata.rs::load; the files are datafixed when the world is upgraded (datafix/files.rs), not on load
 PlayerList.save	port	crates/sunrise-gameplay/src/game/network/lan/mod.rs::Game::save_guest	player file, advancements and statistics of a guest
-PlayerList.disconnectAllPlayersWithProfile	port	crates/sunrise-sim/src/lan/hub/tracking.rs::Hub::poll	kicks every connection of the uuid on NetEvent::Duplicate; the refusal of a second login is Shared::try_admit (lan/mod.rs)
+PlayerList.disconnectAllPlayersWithProfile	port	crates/sunrise-sim/src/lan/hub/tracking.rs::Hub::poll	disconnects the placed connections selected at verification and processes their ordinary gameplay leave
 PlayerList.broadcastSystemToTeam	port	crates/sunrise-sim/src/lan/hub/chat.rs::Hub::system_message_to
 PlayerList.broadcastSystemToAllExceptTeam	port	crates/sunrise-game-data/src/scoreboard.rs::death_message_reaches	HideForOwnTeam sends the death message to everyone outside the dying player's team, checked before the LAN hub broadcasts it and before the local chat line
 PlayerList.getPlayerNamesArray	skip:server		the GS4 query reply's player list; RCON and query server code; Sunrise has no RCON or GS4 query port
@@ -19,7 +19,7 @@ ServerOpList.getUserList	skip:ui		tab-completion names only (DeOpCommands sugges
 ServerOpList.add	port	crates/sunrise-server-files/src/user_lists.rs::UserList::add	gap: minor: the Opped reply and the permission push are in console_command's op arm
 ServerOpList.remove	port	crates/sunrise-server-files/src/user_lists.rs::UserList::remove	gap: minor: the Deopped reply, sync_ops and the kick are in console_command's deop arm
 ServerOpList.clear	port	crates/sunrise-server-files/src/user_lists.rs::UserList::clear	empties the list, tells each removal and saves; vanilla's only callers are the JSON-RPC allow-list and ban-list services, which Sunrise's management methods do not have, so nothing here calls it
-ServerOpList.canBypassPlayerLimit	port	crates/sunrise-gameplay/src/game/interface/dedicated/mod.rs::Game::run_dedicated	the bypasses_limit closure: an op entry with bypassesPlayerLimit; read by Shared::try_admit
+ServerOpList.canBypassPlayerLimit	port	crates/sunrise-gameplay/src/game/interface/dedicated/mod.rs::Game::run_dedicated	the bypasses_limit closure supplies eligibility with the op entry’s bypassesPlayerLimit
 ServerOpListEntry.serialize	port	crates/sunrise-server-files/src/user_lists.rs::OpEntry::serialize	level and bypassesPlayerLimit keys
 SleepStatus.areEnoughDeepSleeping	port	crates/sunrise-gameplay/src/game/network/lan_actions/sleep_server.rs::Game::enough_slept	counts players asleep for 100 ticks (sleep_counts) against sleepers_needed
 StoredUserList.clear	port	crates/sunrise-server-files/src/user_lists.rs::UserList::clear	empties the list, tells each removal and saves; vanilla's only callers are the JSON-RPC allow-list and ban-list services, which Sunrise's management methods do not have, so nothing here calls it

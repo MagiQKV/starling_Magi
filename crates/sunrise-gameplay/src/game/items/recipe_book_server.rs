@@ -9,6 +9,7 @@ impl ServerGame<'_> {
     /// part names outside a dry run are dropped. None when no part answers.
     pub(in crate::game::server_side) fn menu_transfer_answer(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         player: u128,
         menu: &str,
         pos: Option<[i32; 3]>,
@@ -18,17 +19,20 @@ impl ServerGame<'_> {
     ) -> Option<RecipeTransferCheck> {
         use sunrise_sim::lan::recipes::{clamp_cells, recipe_cells};
         let (mut result, mut missing, mut craftable) = (None, Vec::new(), Vec::new());
-        self.native_menu_transfer(mod_api::__private::MenuTransferCall {
-            player,
-            menu,
-            pos,
-            recipe,
-            max,
-            dry_run,
-            result: &mut result,
-            missing_cells: &mut missing,
-            craftable_cells: &mut craftable,
-        });
+        self.native_menu_transfer(
+            lp,
+            mod_api::__private::MenuTransferCall {
+                player,
+                menu,
+                pos,
+                recipe,
+                max,
+                dry_run,
+                result: &mut result,
+                missing_cells: &mut missing,
+                craftable_cells: &mut craftable,
+            },
+        );
         let result = result?;
         let cells = if dry_run {
             let recipes = self.recipes();

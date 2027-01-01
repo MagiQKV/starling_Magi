@@ -9,7 +9,7 @@ use crate::hud::cit_glint::GlintTextures;
 use crate::items::ItemStack;
 use glam::Vec3;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use sunrise_assets::resource_source::ResourceSource;
@@ -18,6 +18,7 @@ use sunrise_assets::{
     model::{Material, TextureSlot},
     resolve::{MISSING_MODEL, ModelLibrary},
 };
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::nbt::Tag;
 
 /// A baked layer and its quad corners, as `ItemRenderer::bake` and `quad_extents` give them.
@@ -28,7 +29,7 @@ pub(super) type Baked = (Arc<BakedItemModel>, Arc<Vec<Vec3>>);
 struct Plan {
     model: Option<String>,
     /// `model.<name>`, by the leaf model's [`short`] name.
-    models: HashMap<String, String>,
+    models: FxHashMap<String, String>, // LOOKUP
     texture: Option<String>,
     /// `texture.<name>`: a leaf, a slot or a sprite's file name, and its sprite.
     textures: Vec<(String, String)>,
@@ -39,7 +40,7 @@ struct Plan {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CitBake {
     base: String,
-    slots: BTreeMap<String, Option<String>>,
+    slots: BTreeMap<String, Option<String>>, // LOOKUP
     untinted: Option<String>,
 }
 
@@ -52,8 +53,8 @@ pub struct CitModels {
     /// Per rule (an index into `rules.rules`); `None` for rules of other kinds.
     plans: Vec<Option<Plan>>,
     /// Per (rule, leaf model): its bake, `None` where the rule leaves the leaf alone.
-    memo: Mutex<HashMap<(usize, String), Option<CitBake>>>,
-    baked: Mutex<HashMap<CitBake, Baked>>,
+    memo: Mutex<FxHashMap<(usize, String), Option<CitBake>>>, // LOOKUP
+    bakes: Mutex<FxHashMap<CitBake, Baked>>, // LOOKUP
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -169,7 +170,7 @@ impl CitModels {
             glint_textures: GlintTextures::default(),
             plans,
             memo: Mutex::default(),
-            baked: Mutex::default(),
+            bakes: Mutex::default(),
         }
     }
 }
@@ -188,11 +189,11 @@ impl ItemRenderer {
                 bake
             }
         }?;
-        if let Some(hit) = lock(&cit.baked).get(&bake) {
+        if let Some(hit) = lock(&cit.bakes).get(&bake) {
             return Some(hit.clone());
         }
         let baked = self.cit_bake(&bake);
-        lock(&cit.baked).insert(bake, baked.clone());
+        lock(&cit.bakes).insert(bake, baked.clone());
         Some(baked)
     }
 
@@ -262,7 +263,7 @@ impl ItemRenderer {
         let generated = base_model.as_ref().is_some_and(|m| m.uses_item_generator());
         let textures = base_model.map(|m| m.textures).unwrap_or_default();
         // The slots each `texture.<name>` claims, by name or by sprite file.
-        let mut claimed = BTreeMap::new();
+        let mut claimed = BTreeMap::new(); // LOOKUP
         for (name, sprite) in &plan.textures {
             for (slot, material) in &textures {
                 if matches(name.as_str(), slot.as_str(), material) {
@@ -270,7 +271,7 @@ impl ItemRenderer {
                 }
             }
         }
-        let mut slots = BTreeMap::new();
+        let mut slots = BTreeMap::new(); // LOOKUP
         let mut untinted = None;
         match named.or(plan.texture.as_ref()) {
             // A model's elements (a block item, a 3D model) draw the sprite
@@ -316,7 +317,7 @@ impl ItemRenderer {
             None => {}
         }
         slots.extend(
-            claimed
+            claimed // ORDER-FREE: sorted keys
                 .into_iter()
                 .map(|(slot, sprite)| (slot, Some(sprite))),
         );

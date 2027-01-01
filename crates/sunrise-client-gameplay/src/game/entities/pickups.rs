@@ -3,6 +3,10 @@
 //! adds one for every `ClientboundTakeItemEntityPacket`), drawn with the render
 //! state it had when it was taken (`extractEntity(from, 1.0F)`).
 use crate::game::ClientGame;
+use crate::game::client_side::replicas::OwnedPose;
+use sunrise_assets::item_model::DisplayContext;
+use sunrise_client::item_render::ItemRenderState;
+use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::{
     entities::{ExperienceOrb, ItemEntity},
     projectiles::Projectile,
@@ -18,19 +22,6 @@ pub(in crate::game) enum Taken {
     Arrow(Box<Projectile>),
     Trident(Box<sunrise_sim::thrown_trident::ThrownTrident>),
 }
-impl Taken {
-    /// The render state's position: the entity's at partial tick 1.
-    fn position(&self) -> [f64; 3] {
-        let p = match self {
-            Taken::Item(i) => i.core.position,
-            Taken::Orb(o) => o.core.position,
-            Taken::Arrow(a) => a.core.position,
-            Taken::Trident(t) => t.core.position,
-        };
-        [p.x, p.y, p.z]
-    }
-}
-
 /// Whoever took it: the particle's `target`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::game) enum Collector {
@@ -39,13 +30,24 @@ pub(in crate::game) enum Collector {
     Mob(u32),
 }
 
+/// Render state extracted at `handleTakeItemEntity` and reused across the pickup's life.
+pub(in crate::game::client_side) struct ItemPickupRender {
+    /// `ItemEntityRenderState.item`, resolved for `GROUND` with the entity's id as seed.
+    pub model: ItemRenderState,
+    /// The block's packed light at the extracted eye probe (`EntityRenderState.lightCoords`).
+    pub scene_light: u8,
+    /// `EntityRenderState.displayFireAnimation`: the flame overlay the particle draws.
+    pub on_fire: bool,
+}
+
 pub struct Pickup {
     pub(in crate::game) taken: Taken,
-    /// Extracted render state for `Taken::Item` (`(scene_light, on_fire)`), captured when
-    /// `ClientPacketListener.handleTakeItemEntity` calls `extractEntity(from, 1.0F)` to build the
-    /// `ItemPickupParticle`.
-    pub(in crate::game::client_side) item_render: Option<(u8, bool)>,
+    /// Extracted render state captured at `handleTakeItemEntity` for `Taken::Item`.
+    pub(in crate::game::client_side) item_render: Option<ItemPickupRender>,
     collector: Collector,
+    /// The taken entity's wire id and snapshot when taken; its position at take is `pose.pos`.
+    pub(in crate::game) wire: u32,
+    pub(in crate::game) pose: OwnedPose,
     life: u32,
     target: [f64; 3],
     target_old: [f64; 3],
@@ -75,7 +77,7 @@ impl Pickups {
 pub(in crate::game::client_side) fn position(p: &Pickup, partial: f64) -> [f64; 3] {
     let time = (p.life as f32 + partial as f32) / LIFE_TIME as f32;
     let time = f64::from(time * time);
-    let from = p.taken.position();
+    let from = [p.pose.pos.x, p.pose.pos.y, p.pose.pos.z];
     std::array::from_fn(|i| {
         let target = p.target_old[i] + partial * (p.target[i] - p.target_old[i]);
         from[i] + time * (target - from[i])
@@ -83,44 +85,115 @@ pub(in crate::game::client_side) fn position(p: &Pickup, partial: f64) -> [f64; 
 }
 
 impl ClientGame<'_> {
+    /// The snapshot of replica `key` for a pickup: its base and live pose, as taken.
+    pub(in crate::game) fn replica_snapshot_pose(
+        &self,
+        lp: &crate::game::ClientTurn,
+        key: EntityKey,
+    ) -> Option<OwnedPose> {
+        let base = self.client.replica_store.base(key)?;
+        let live = self.client.replicas.live_pose(key)?;
+        // Pickup particles never read eye_height.
+        let eye_height = live
+            .size_answer
+            .map(|answer| answer.vanilla[2])
+            .or_else(|| {
+                lp.common
+                    .lv
+                    .bodies
+                    .mobs
+                    .get(key)
+                    .map(|m| m.eye_height() as f32)
+            })
+            .unwrap_or(0.0);
+        Some(OwnedPose {
+            pos: base.position(),
+            old_pos: live.old_pos,
+            yaw: base.yaw,
+            old_yaw: live.old_yaw,
+            pitch: base.pitch,
+            old_pitch: live.old_pitch,
+            head_yaw: live.head_yaw,
+            old_head_yaw: live.old_head_yaw,
+            eye_height,
+            kind: base.kind,
+        })
+    }
     /// `ItemPickupParticle.updatePosition`: the collector's x and z, halfway up to its eyes.
-    fn collector_target(&self, collector: Collector) -> Option<[f64; 3]> {
+    fn collector_target(
+        &self,
+        lp: &crate::game::ClientTurn,
+        collector: Collector,
+    ) -> Option<[f64; 3]> {
         let (p, eye) = match collector {
             Collector::Player => {
-                let p = self.common.player.as_ref()?;
+                let p = lp.common.pl.player.as_ref()?;
                 (p.position, f64::from(p.dimensions.eye_height))
             }
             Collector::Mob(id) => {
-                let m = self.common.entities.mobs.iter().find(|m| m.core.id == id)?;
-                (m.core.position, m.eye_height())
+                let key = self.client.replicas.key_by_wire_i32(id as i32)?;
+                let m = lp.common.lv.bodies.mobs.get(key)?;
+                let at = self.client.replica_store.view().base(key)?.position();
+                (at, m.eye_height())
             }
         };
         Some([p.x, (p.y + (p.y + eye)) / 2.0, p.z])
     }
     /// `handleTakeItemEntity`: `particleEngine.add(new ItemPickupParticle(...))` when the
     /// collector is known; it joins the group at the end of the next particle tick.
-    pub(in crate::game) fn add_pickup(&mut self, taken: Taken, collector: Collector) {
-        if let Some(target) = self.collector_target(collector) {
-            self.add_pickup_toward(taken, collector, target);
+    pub(in crate::game) fn add_pickup(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        taken: Taken,
+        collector: Collector,
+        wire: u32,
+        pose: OwnedPose,
+    ) {
+        if let Some(target) = self.collector_target(lp, collector) {
+            self.add_pickup_toward(lp, taken, collector, wire, pose, target);
+        }
+    }
+    /// Extract the item model, eye light, and fire flag at `handleTakeItemEntity`.
+    fn extract_item_pickup(
+        &self,
+        lp: &crate::game::ClientTurn,
+        wire: u32,
+        pose: &OwnedPose,
+        item: &ItemEntity,
+    ) -> ItemPickupRender {
+        let at = [pose.pos.x, pose.pos.y, pose.pos.z];
+        // The dropped entity ID seeds model resolution.
+        let mut owner = super::item_draw::owner_at(at, 0.0, "minecraft:item");
+        owner.entity_id = Some(wire);
+        let on_fire = self
+            .client
+            .replicas
+            .key_by_wire_i32(wire as i32)
+            .is_some_and(|key| self.dropped_item_is_on_fire(key, item));
+        ItemPickupRender {
+            model: self.resolve_item(
+                lp,
+                &item.stack,
+                DisplayContext::Ground,
+                Some(&owner),
+                wire as i32,
+            ),
+            scene_light: self.dropped_item_eye_light(lp, at),
+            on_fire,
         }
     }
     /// [`Self::add_pickup`] with the collector's first target given.
     pub(in crate::game) fn add_pickup_toward(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         taken: Taken,
         collector: Collector,
+        wire: u32,
+        pose: OwnedPose,
         target: [f64; 3],
     ) {
         let item_render = match &taken {
-            Taken::Item(item) => {
-                let scene_light = self.dropped_item_eye_light([
-                    item.core.position.x,
-                    item.core.position.y,
-                    item.core.position.z,
-                ]);
-                let on_fire = self.dropped_item_is_on_fire(item);
-                Some((scene_light, on_fire))
-            }
+            Taken::Item(item) => Some(self.extract_item_pickup(lp, wire, &pose, item)),
             _ => None,
         };
         let kind = match taken {
@@ -134,6 +207,8 @@ impl ClientGame<'_> {
             taken,
             item_render,
             collector,
+            wire,
+            pose,
             life: 0,
             target,
             target_old: target,
@@ -141,7 +216,7 @@ impl ClientGame<'_> {
     }
     /// `ParticleEngine.tick` for the ITEM_PICKUP group: age (removed at
     /// `LIFE_TIME`), follow the collector, then let the new particles in.
-    pub(in crate::game::client_side) fn tick_pickups(&mut self) {
+    pub(in crate::game::client_side) fn tick_pickups(&mut self, lp: &mut crate::game::ClientTurn) {
         let mut live = std::mem::take(&mut self.client.pickups.0.live);
         live.retain_mut(|p| {
             p.life += 1;
@@ -149,7 +224,7 @@ impl ClientGame<'_> {
                 return false;
             }
             p.target_old = p.target;
-            if let Some(t) = self.collector_target(p.collector) {
+            if let Some(t) = self.collector_target(lp, p.collector) {
                 p.target = t;
             }
             true
@@ -165,28 +240,23 @@ mod tests {
 
     fn orb_at(x: f64, y: f64, z: f64) -> Taken {
         let at = sunrise_core::geometry::Vec3::new(x, y, z);
-        Taken::Orb(Box::new(ExperienceOrb {
-            size_answer: None,
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            core: sunrise_sim::entity_core::EntityCore::new(
-                0,
-                at,
-                sunrise_core::geometry::Vec3::new(0.0, 0.0, 0.0),
-            ),
-            no_gravity: false,
-            previous: at,
-            value: 1,
-            age: 0,
-            ground: Default::default(),
-            count: 1,
-            ticks: 0,
-            health: 5,
-            air: 300,
-            following: None,
-            fire_ticks: 0,
-        }))
+        Taken::Orb(Box::new(ExperienceOrb::new(at, 1)))
+    }
+
+    fn pose_at(x: f64, y: f64, z: f64) -> OwnedPose {
+        let at = sunrise_core::geometry::Vec3::new(x, y, z);
+        OwnedPose {
+            pos: at,
+            old_pos: at,
+            yaw: 0.0,
+            old_yaw: 0.0,
+            pitch: 0.0,
+            old_pitch: 0.0,
+            head_yaw: 0.0,
+            old_head_yaw: 0.0,
+            eye_height: 0.0,
+            kind: mod_api::__private::entity_types::EXPERIENCE_ORB,
+        }
     }
 
     #[test]
@@ -195,6 +265,8 @@ mod tests {
             taken: orb_at(0.0, 64.0, 0.0),
             item_render: None,
             collector: Collector::Player,
+            wire: 1,
+            pose: pose_at(0.0, 64.0, 0.0),
             life: 0,
             target: [3.0, 65.0, 0.0],
             target_old: [3.0, 65.0, 0.0],

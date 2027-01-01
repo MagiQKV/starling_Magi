@@ -1,8 +1,5 @@
 use super::{
-    Dim, GuestUse, Hit, InteractTarget, Mining,
-    building_players::{BuildingPlayer, HubBodies, shared},
-    lan::LanHost,
-    lan_crafting::MenuRemoval,
+    Dim, GuestUse, Hit, InteractTarget, Mining, lan::LanHost, lan_crafting::MenuRemoval,
     respawn_anchor::RespawnConfig,
 };
 use mod_api::{ActionRefused, GameMode, SoundSource};
@@ -30,11 +27,11 @@ use sunrise_protocol::{
 use sunrise_world::entity_move::EntityMoveWorld;
 use {
     sunrise_items::items::ItemStack, sunrise_level::containers::BlockEntity,
-    sunrise_sim::entities::Experience, sunrise_sim::first_person_sim::Hand,
-    sunrise_sim::first_person_sim::SwingAnimation, sunrise_sim::lan::guest::SPECTATOR,
-    sunrise_sim::lan::hub::TickCtx, sunrise_sim::lan::menu::Rules, sunrise_sim::lan::menu::Slots,
-    sunrise_sim::motion::MotionEvent, sunrise_sim::motion::MotionWorld,
-    sunrise_sim::motion::PlayerMotion, sunrise_sim::pose::Dimensions,
+    sunrise_sim::first_person_sim::Hand, sunrise_sim::first_person_sim::SwingAnimation,
+    sunrise_sim::lan::guest::SPECTATOR, sunrise_sim::lan::hub::TickCtx,
+    sunrise_sim::lan::menu::Rules, sunrise_sim::lan::menu::Slots, sunrise_sim::motion::MotionEvent,
+    sunrise_sim::motion::MotionWorld, sunrise_sim::motion::PlayerMotion,
+    sunrise_sim::pose::Dimensions,
 };
 
 #[path = "attack_checks_server.rs"]
@@ -88,11 +85,17 @@ pub(in crate::game) mod sleep;
 #[path = "tick_server.rs"]
 pub mod tick;
 
+#[path = "combat_view.rs"]
+pub(in crate::game) mod combat_view;
+
+#[path = "ender_open.rs"]
+pub(in crate::game) mod ender_open;
+
 #[path = "turns.rs"]
 pub mod turn_state;
 #[path = "turns_server.rs"]
 pub(in crate::game) mod turns;
 pub(in crate::game) use interaction::Struck;
-pub(in crate::game) use turn_state::{CombatPlayer, DisplacedPlayer};
+pub(in crate::game) use turn_state::CombatPlayer;
 
 include!("shared_server.rs");

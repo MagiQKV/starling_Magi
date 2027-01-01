@@ -9,7 +9,8 @@ use crate::random_source;
 use crate::sound_engine::{AMBIENT, InstanceId, PLAYERS, SoundInstance, Sounds};
 use mod_api::client::music::parse_sound_event;
 use serde_json::Value;
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
+use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::random::{LegacyRandom, RandomSource};
 use sunrise_protocol::registry::Builtin;
 
@@ -69,16 +70,16 @@ impl AmbientSounds {
 #[derive(Clone, Debug, Default)]
 pub struct AmbientTables {
     builtin: Arc<Builtin>,
-    dimensions: HashMap<String, AmbientSounds>,
-    biomes: HashMap<String, AmbientSounds>,
+    dimensions: FxHashMap<String, AmbientSounds>, // LOOKUP
+    biomes: FxHashMap<String, AmbientSounds>,     // LOOKUP
 }
 impl AmbientTables {
     pub fn load(root: &Path, builtin: Arc<Builtin>) -> Self {
-        let read = |dir: &str| -> HashMap<String, AmbientSounds> {
+        let read = |dir: &str| -> FxHashMap<String, AmbientSounds> {
             let Ok(folder) =
                 sunrise_world::json_folder::read(&root.join("data/minecraft").join(dir))
             else {
-                return HashMap::new();
+                return FxHashMap::default();
             };
             folder
                 .files
@@ -443,11 +444,15 @@ mod tests {
         let sounds =
             |id| AmbientSounds::parse(&json!({"loop": {"sound_id": id}}), &builtin).unwrap();
         let tables = AmbientTables {
-            dimensions: HashMap::from([("minecraft:the_nether".to_owned(), sounds("test:nether"))]),
-            biomes: HashMap::from([(
+            dimensions: [("minecraft:the_nether".to_owned(), sounds("test:nether"))]
+                .into_iter()
+                .collect::<FxHashMap<_, _>>(),
+            biomes: [(
                 "minecraft:crimson_forest".to_owned(),
                 sounds("test:crimson"),
-            )]),
+            )]
+            .into_iter()
+            .collect::<FxHashMap<_, _>>(),
             builtin,
         };
         let at = |pack: Option<&serde_json::Value>| {

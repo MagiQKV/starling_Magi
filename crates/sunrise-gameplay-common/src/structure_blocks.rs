@@ -30,8 +30,7 @@ pub fn template_size(tag: &Tag) -> [i32; 3] {
     size
 }
 
-/// `FileUtil.isPathPortable`-like check of the path under `structures/`: no
-/// empty, `.` or `..` segments.
+/// Path check under `structure/`: rejects empty, `.`, and `..` segments.
 pub fn portable_path(path: &str) -> bool {
     path.split('/')
         .all(|s| !s.is_empty() && s != "." && s != "..")
@@ -47,7 +46,7 @@ pub fn template_file(world_root: &Path, name: &str) -> Option<PathBuf> {
         world_root
             .join("generated")
             .join(ns)
-            .join("structures")
+            .join("structure")
             .join(format!("{path}.nbt")),
     )
 }

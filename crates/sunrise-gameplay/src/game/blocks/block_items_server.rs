@@ -13,49 +13,55 @@ impl ServerGame<'_> {
     /// Server arm of [`Game::side_encode_live_block_entity`].
     pub(in crate::game) fn server_encode_live_block_entity(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         key: (i32, i32, i32),
         entity: &BlockEntity,
         block: &str,
     ) -> Tag {
-        self.encode_live_block_entity(key, entity, block, self.common.res.items())
+        self.encode_live_block_entity(lp, key, entity, block, self.common.res.items())
     }
 
     /// `ShulkerBoxBlock.playerWillDestroy`: a Creative player's filled box is
     /// one item at the block center, with collectComponents and the default pickup delay.
     /// This direct spawn intentionally does not use the block_drops gamerule.
-    pub(in crate::game) fn drop_creative_shulker(&mut self, pos: [i32; 3]) {
+    pub(in crate::game) fn drop_creative_shulker(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) {
         let key = (pos[0], pos[1], pos[2]);
-        let filled = matches!(self.world.block_entities.get(&key), Some(BlockEntity::Chest(items))
+        let filled = matches!(lp.common.lv.world.block_entities.get(&key), Some(BlockEntity::Chest(items))
             if items.iter().flatten().any(|s| s.count > 0));
         if !filled {
             return;
         }
-        let Some(saved) = self.saved_block_entity(key, false) else {
+        let Some(saved) = self.saved_block_entity(lp, key, false) else {
             return;
         };
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let mut stack = ItemStack::new(&self.common.res.facts().get(state).item, 1);
         let patch = block_entity_item::collected_components(&saved);
         (stack.damage, stack.extra) = item_data::decode_components(Some(&Tag::Compound(patch)));
-        self.spawn_item_own(stack, pos.map(|v| f64::from(v) + 0.5), 10);
+        self.spawn_item_own(lp, stack, pos.map(|v| f64::from(v) + 0.5), 10);
     }
 
     /// Ensure the selected block's entity exists before applying the original stack's data.
     pub(in crate::game) fn apply_block_item_data(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         state: BlockStateId,
         stack: &ItemStack,
         game_master: bool,
     ) {
         let key = (pos[0], pos[1], pos[2]);
-        if !self.common.world.block_entities.stateful_entity(state.0)
-            && let Some(entity) = self.new_block_entity_for_state(state)
+        if !lp.common.lv.world.block_entities.stateful_entity(state.0)
+            && let Some(entity) = self.new_block_entity_for_state(lp, state)
         {
-            self.common.world.block_entities.insert(key, entity);
+            lp.common.lv.world.block_entities.insert(key, entity);
         }
-        if self.common.world.block_entities.get(&key).is_some() {
-            self.apply_placed_item(pos, stack, game_master);
+        if lp.common.lv.world.block_entities.get(&key).is_some() {
+            self.apply_placed_item(lp, pos, stack, game_master);
         }
     }
 
@@ -64,17 +70,19 @@ impl ServerGame<'_> {
     /// player acting, no Part is asked.
     pub(in crate::game) fn acting_clone_stack(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         pos: [i32; 3],
         include_data: bool,
     ) -> Option<ItemStack> {
-        let stack = self.clone_stack(pos, include_data);
-        let Some(player) = self.native_acting_player() else {
+        let stack = self.clone_stack(lp, pos, include_data);
+        let Some(player) = self.native_acting_player(lp) else {
             return stack;
         };
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let mut replacement = None;
         self.native_clone_item_stack(
-            self.common.dim.level(),
+            lp,
+            lp.common.lv.dim().level(),
             sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
             state,
             include_data,
@@ -89,24 +97,26 @@ impl ServerGame<'_> {
     /// dead player, another level, or an unloaded position.
     pub(in crate::game) fn player_clone_item_stack(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         player: mod_api::PlayerRef,
         level: mod_api::LevelRef,
         pos: [i32; 3],
         include_data: bool,
     ) -> Option<ItemStack> {
         if !self.common.is_logical_server()
-            || self.native_level_read_world(level).is_none()
-            || level.dimension() != self.common.dim.key()
-            || !self.common.world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.native_level_read_world(lp, level).is_none()
+            || level.dimension() != lp.common.lv.dim().key()
+            || !lp.common.lv.world.is_loaded_at(pos[0], pos[1], pos[2])
         {
             return None;
         }
-        self.player_handle_turn(player, true)?;
-        let stack = self.clone_stack(pos, include_data);
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
+        self.player_handle_turn(lp, player, true)?;
+        let stack = self.clone_stack(lp, pos, include_data);
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let mut replacement = None;
         self.native_clone_item_stack(
-            self.common.dim.level(),
+            lp,
+            lp.common.lv.dim().level(),
             sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
             state,
             include_data,
@@ -119,20 +129,27 @@ impl ServerGame<'_> {
     /// `BlockItem.updateCustomBlockEntityTag` and `updateBlockEntityComponents`
     /// for the block entity just placed at `pos` from `stack`; `game_master`:
     /// the placer can use game master blocks (a dispenser can't).
-    pub fn apply_placed_item(&mut self, pos: [i32; 3], stack: &ItemStack, game_master: bool) {
+    pub fn apply_placed_item(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+        stack: &ItemStack,
+        game_master: bool,
+    ) {
         let key = (pos[0], pos[1], pos[2]);
         self.common.pending.clear(pos);
-        let state = self.common.world.block(pos[0], pos[1], pos[2]);
-        self.sculk_place_entity(state);
-        let was_auto = self.command_block_auto(key);
-        if let Some(custom_data_loaded) = self.apply_placed_item_common(pos, stack, game_master) {
+        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
+        self.sculk_place_entity(lp, state);
+        let was_auto = self.command_block_auto(lp, key);
+        if let Some(custom_data_loaded) = self.apply_placed_item_common(lp, pos, stack, game_master)
+        {
             if custom_data_loaded {
-                self.notify_block_entity_load_additional(key);
+                self.notify_block_entity_load_additional(lp, key);
                 // `CommandBlockEntity.loadAdditional` ends in `setAutomatic`: data that
                 // turns the block automatic schedules its first tick, as `/setblock` does.
-                self.command_block_loaded(key, was_auto);
+                self.command_block_loaded(lp, key, was_auto);
             }
-            self.side_update_spawner_display(key);
+            self.side_update_spawner_display(lp, key);
         }
     }
 }

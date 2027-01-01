@@ -19,6 +19,10 @@ PARENT = nightly.train.Release(PREVIOUS, OLD, nightly.train.github_time("2026-11
 CHANGES = Path("crates/sunrise-mod-vocab/changes")
 
 
+def without_break_glass():
+    return mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "BREAK_GLASS"}, clear=True)
+
+
 class StableModApiIntegration(unittest.TestCase):
     def test_patch_and_minor_use_the_parent_stage_verdict_without_note_waivers(self):
         stage = str(Path(os.environ["SUNRISE_STAGE_TOOL"]).resolve(strict=True))
@@ -68,7 +72,7 @@ class StableModApiIntegration(unittest.TestCase):
                     return result
 
                 with self.subTest(step=step, verdict=verdict), \
-                        mock.patch.dict(os.environ, {"BREAK_GLASS": "false"}), \
+                        without_break_glass(), \
                         mock.patch.object(nightly, "stable_parent", return_value=parent), \
                         mock.patch.object(nightly, "require_stable_lineage"), \
                         mock.patch.object(nightly, "released_assets", side_effect=lambda sha, *names: assets[sha]), \
@@ -138,7 +142,7 @@ class StableModApiIntegration(unittest.TestCase):
                 ("unknown collection in the hash", counted, False)):
             assets = {OLD: sdk_assets(OLD, SURFACE, "1", {}), HEAD: sdk_assets(HEAD, signed, "1", {})}
             notes.write_text("Release notes.\n")
-            with self.subTest(fixture), mock.patch.dict(os.environ, {"BREAK_GLASS": "false"}), \
+            with self.subTest(fixture), without_break_glass(), \
                     mock.patch.object(nightly, "stable_parent", return_value=PARENT), \
                     mock.patch.object(nightly, "require_stable_lineage"), \
                     mock.patch.object(nightly, "released_assets", side_effect=lambda sha, *names: assets[sha]), \

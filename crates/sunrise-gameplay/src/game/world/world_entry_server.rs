@@ -14,7 +14,15 @@ impl crate::game::ServerGame<'_> {
     /// `/reload` reloads a server's (`ReloadableServerResources`).
     /// Publish tables before function admission, leaving advancement rewards queued
     /// until the reload's new function store is available.
-    pub fn install_world_tables(&mut self, prepared: PreparedWorldReload) {
+    pub fn install_world_tables(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        prepared: PreparedWorldReload,
+    ) {
+        assert!(
+            self.common.transactions.is_empty(),
+            "install_world_tables must run at a settled boundary",
+        );
         let PreparedWorldReload {
             structure_spawns,
             tables,
@@ -28,7 +36,7 @@ impl crate::game::ServerGame<'_> {
             data,
         } = prepared;
         self.server.fns.0.data = data;
-        self.close_stonecutters_for_reload();
+        self.close_stonecutters_for_reload(lp);
         lan::sync::forget_server_sources();
         if let Some(tables) = &tables
             && let Some(sources) = &tables.reload_sources
@@ -62,14 +70,14 @@ impl crate::game::ServerGame<'_> {
         if let Err(error) = self.install_fluid_interactions() {
             log::error!("Sunrise: {error}");
         }
-        self.install_profession_save_snapshots();
+        self.install_profession_save_snapshots(lp);
         self.install_level_environments();
         self.sync_timeline_registries();
-        self.share_mob_maps();
-        self.share_biome_keys();
-        self.common.world.pois.clear();
-        for world in self.server.levels.0.parked_worlds() {
-            world.pois.clear();
+        self.share_mob_maps(lp);
+        self.share_biome_keys(lp);
+        lp.common.lv.world.pois.clear();
+        for (_, home) in self.server.levels.0.iter_home() {
+            home.common.world.pois.clear();
         }
         sunrise_sim::datapack_net::serve(self.common.mods.datapack_registries.clone());
         sunrise_sim::data_map_net::serve(
@@ -81,11 +89,11 @@ impl crate::game::ServerGame<'_> {
         );
         self.refresh_recipe_property_context();
         self.server.structure_spawns = structure_spawns;
-        self.refresh_infiniburn();
-        self.install_parts(parts);
+        self.refresh_infiniburn(lp);
+        self.install_parts(lp, parts);
         self.common.damage_tag_generation = self.common.damage_tag_generation.wrapping_add(1);
         // Before the players are sent the reloaded data below.
-        self.sync_recipe_content();
+        self.sync_recipe_content(lp);
         // PlayerList.reloadResources: the tags and recipes go to the players
         // and their advancements reload. The synchronized registries (the
         // dialogs, and the commands' ids of them) stay the hub's.
@@ -100,7 +108,7 @@ impl crate::game::ServerGame<'_> {
         if self.server.lan.is_some()
             && let Some(sync) = wire
         {
-            self.with_advancement_hub(|hub, owners| hub.reload_resources(sync, owners));
+            self.with_advancement_hub(lp, |hub, owners| hub.reload_resources(sync, owners));
         }
         // Clients need UpdateTags before decoding datapack snapshots with holder sets.
         if !self
@@ -113,9 +121,12 @@ impl crate::game::ServerGame<'_> {
         }
         self.common.adv.tree = advancements;
         self.common.adv.reset_tree();
-        self.refresh_attachment_codec_context();
-        self.announce_data_bound(mod_api::TagsUpdateCause::ServerDataLoad { reload: true });
-        self.announce_data_maps_updated(mod_api::DataMapsUpdateCause::ServerReload);
+        self.refresh_attachment_codec_context(lp);
+        self.announce_data_bound(
+            lp,
+            mod_api::TagsUpdateCause::ServerDataLoad { reload: true },
+        );
+        self.announce_data_maps_updated(lp, mod_api::DataMapsUpdateCause::ServerReload);
     }
     /// Build and publish one server snapshot for this world load or reload.
     pub fn load_server_loot(&mut self) {
@@ -146,14 +157,32 @@ impl crate::game::ServerGame<'_> {
                 }
             }
         };
-        let loot = match sunrise_world::loot::LootData::load_with_damage(
+        let tag_generation = match bind_tag_generation(
+            self.items(),
+            &self.common.health_resources.damage,
+            &self.common.res.behaviours().table,
+        ) {
+            Ok(generation) => generation,
+            Err(error) => {
+                log::warn!("Sunrise: server loot tables unavailable: {error}");
+                self.server.server_loot.0.set(None);
+                return;
+            }
+        };
+        let loot = match sunrise_world::loot::LootData::load_candidate_with_damage(
             &self.common.options.resources,
             &overlay,
             self.common.res.item_defaults(),
             &self.common.health_resources.damage,
-            &self.items().ordered_tags(),
-            native.as_ref(),
-        ) {
+            &loot_bound_tags(self.items(), None),
+        )
+        .and_then(|candidate| {
+            candidate.prepare(
+                native.as_ref(),
+                |_| {},
+                &crate::game::loot_facts::generation_sources(&tag_generation, self.items()),
+            )
+        }) {
             Ok(loot) => Some(Arc::new(loot)),
             Err(error) => {
                 log::warn!("Sunrise: server loot tables unavailable: {error}");
@@ -162,15 +191,44 @@ impl crate::game::ServerGame<'_> {
         };
         if let Some(loot) = &loot {
             let mut items = self.items().clone();
-            items.set_loot_data(loot);
+            items.set_loot_generation(loot.generation_arc());
             self.common.server_items = Some(Arc::new(items));
             self.copy_loot_enchantment_answers(loot);
         }
         self.server.server_loot.0.set(loot);
     }
+    /// Fixtures: load an overlay loot table against the live tag generation and bind it on `server_items` and `server_loot`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_test_loot_overlay(
+        &mut self,
+        files: &[(String, Vec<Vec<u8>>)],
+    ) -> std::io::Result<Arc<sunrise_world::loot::LootData>> {
+        let tags = self
+            .server
+            .world_tables
+            .0
+            .as_ref()
+            .expect("world tables loaded before install_test_loot_overlay")
+            .tag_generation()
+            .clone();
+        let loot = Arc::new(sunrise_world::loot::LootData::load(
+            &self.common.options.resources,
+            &sunrise_world::loot::PackOverlay::new(files),
+            self.common.res.item_defaults(),
+            |_| {},
+            &crate::game::loot_facts::generation_sources(&tags, self.items()),
+        )?);
+        let mut items = self.items().clone();
+        items.set_loot_generation(loot.generation_arc());
+        self.common.server_items = Some(Arc::new(items));
+        self.copy_loot_enchantment_answers(&loot);
+        self.server.server_loot.0.set(Some(Arc::clone(&loot)));
+        Ok(loot)
+    }
     /// A world open's tables, and the first generation of the registries the mods declared.
     pub fn open_world_tables(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         staged: super::condition_reload_state::StagedWorldTables,
     ) -> Result<()> {
         self.common.world_biomes_base = staged
@@ -195,18 +253,22 @@ impl crate::game::ServerGame<'_> {
         self.install_block_maps();
         self.install_registry_snapshots();
         if let Err(error) = self.install_fluid_interactions() {
-            self.finish_close_world_server();
+            let _ = self.finish_player_autosaves(lp, true);
+            if let Err(close) = self.finish_close_world_server() {
+                log::error!("{close}");
+            }
             return Err(error.into());
         }
-        self.install_profession_save_snapshots();
+        self.install_profession_save_snapshots(lp);
         self.install_level_environments();
         self.sync_timeline_registries();
-        self.share_mob_maps();
-        self.share_biome_keys();
+        self.share_mob_maps(lp);
+        self.share_biome_keys(lp);
+        self.bind_opening_worldgen_session(lp);
         self.sync_test_registry_ids();
         // Publish wire snapshots only after every fallible open step succeeded.
         sunrise_sim::datapack_net::serve(self.common.mods.datapack_registries.clone());
-        self.refresh_attachment_codec_context();
+        self.refresh_attachment_codec_context(lp);
         sunrise_sim::data_map_net::serve(
             self.server
                 .world_tables
@@ -215,6 +277,16 @@ impl crate::game::ServerGame<'_> {
                 .map(|t| Arc::new(t.data_maps.synced_snapshot())),
         );
         Ok(())
+    }
+
+    /// Bind the opening level's terrain generator to the active server worldgen session ID.
+    pub(in crate::game) fn bind_opening_worldgen_session(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) {
+        if let Some(locator) = lp.common.lv.end.locator() {
+            locator.set_worldgen_session(self.server.worldgen_publisher.id());
+        }
     }
 
     /// Publish what gameplay and drawing read of the open world's data-driven registries, from
@@ -316,6 +388,7 @@ impl crate::game::ServerGame<'_> {
     /// `/reload` reloads a server's (`ReloadableServerResources`).
     pub fn prepare_world_reload(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &sunrise_gameplay_common::game::function_pack_stack::PackStack,
         root: &std::path::Path,
     ) -> Result<PreparedWorldReload> {
@@ -327,7 +400,7 @@ impl crate::game::ServerGame<'_> {
             datapack_vanilla_values,
             data,
             ..
-        } = self.stage_world_tables(stack, true, root)?;
+        } = self.stage_world_tables(lp, stack, true, root)?;
         let items = tables.as_ref().map_or_else(
             || self.common.res.shared_items(),
             |tables| tables.items.clone(),
@@ -345,6 +418,21 @@ impl crate::game::ServerGame<'_> {
             .map(|host| host.hub.lan.shared.sync())
             .or_else(lan::sync::cached_reload_sync);
         let wire = if let Some(kept) = kept {
+            let (loot_generation, tags, tag_items) = match tables.as_ref() {
+                Some(staged) => (
+                    staged.items.loot_generation_arc(),
+                    Arc::clone(staged.tag_generation()),
+                    Arc::clone(&staged.items),
+                ),
+                None => match self.server.world_tables.0.as_ref() {
+                    Some(installed) => (
+                        installed.items.loot_generation_arc(),
+                        Arc::clone(installed.tag_generation()),
+                        Arc::clone(&installed.items),
+                    ),
+                    None => return Err("world tables not loaded".to_owned().into()),
+                },
+            };
             let sources = match tables
                 .as_ref()
                 .and_then(|tables| tables.reload_sources.clone())
@@ -368,6 +456,8 @@ impl crate::game::ServerGame<'_> {
                     &overlay,
                     &kept,
                     &sources,
+                    &loot_generation,
+                    &crate::game::loot_facts::generation_sources(&tags, &tag_items),
                     &advancements,
                     &wire_tags,
                 )
@@ -392,18 +482,27 @@ impl crate::game::ServerGame<'_> {
     }
     #[cfg(any(test, feature = "test-support"))]
     #[inline(always)]
-    pub fn resolve_block_paths(&self) {
-        self.server_resolve_block_paths();
+    pub fn resolve_block_paths(&self, lp: &crate::game::server_side::ServerTurn) {
+        self.server_resolve_block_paths(lp);
     }
     #[inline(always)]
-    pub(in crate::game) fn server_acting_player_uuid(&self) -> Option<u128> {
-        self.server.lan_acting_uuid
+    pub(in crate::game) fn server_acting_player_uuid(
+        &self,
+        _lp: &crate::game::server_side::ServerTurn,
+    ) -> Option<u128> {
+        self.server.players.actor_uuid()
     }
     #[inline(always)]
-    pub(in crate::game) fn server_clear_random_tick_sections(&mut self) {
-        self.server.chunk_ticking.random_tick_sections.clear();
+    pub(in crate::game) fn server_clear_random_tick_sections(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        lp.lv.chunk_ticking.random_tick_sections.clear();
     }
-    pub(in crate::game) fn server_resolve_block_paths(&self) {
+    pub(in crate::game) fn server_resolve_block_paths(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) {
         use mod_api::{HookId, PathComputationType};
         use sunrise_sim::mobs::data::PartAnswers;
         let data = self.common.res.mob_data();
@@ -413,7 +512,7 @@ impl crate::game::ServerGame<'_> {
                     .into_iter()
                     .filter(|&kind| {
                         let mut pathfindable = data.block_pathfindable(state, kind);
-                        self.native_is_pathfindable(state, kind, &mut pathfindable);
+                        self.native_is_pathfindable(lp, state, kind, &mut pathfindable);
                         pathfindable
                     })
                     .fold(0, |bits, kind| bits | PartAnswers::pathfindable_bit(kind))
@@ -427,7 +526,7 @@ impl crate::game::ServerGame<'_> {
     }
     #[inline(always)]
     pub(in crate::game) fn server_tags_ready(&self) -> bool {
-        self.server.session_lock.0.is_some()
+        self.server.session.0.locked()
     }
     #[inline(always)]
     pub(in crate::game) fn server_world_tables(&self) -> Option<&WorldTables> {
@@ -438,6 +537,7 @@ impl crate::game::ServerGame<'_> {
     /// so it runs once per world open and on `/reload`.
     pub fn stage_world_tables(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         stack: &sunrise_gameplay_common::game::function_pack_stack::PackStack,
         reload: bool,
         root: &std::path::Path,
@@ -445,7 +545,7 @@ impl crate::game::ServerGame<'_> {
         // The ask of this load, both here and on `/reload`: a native mod
         // recomputes the pack files it contributes every time.
         let mut contributed = Vec::new();
-        self.native_data_pack_files(&mut contributed);
+        self.native_data_pack_files(lp, &mut contributed);
         let modifier_files = global_loot_modifiers::contributed(&contributed);
         let data = Arc::new(
             stack.data_packs(
@@ -508,23 +608,23 @@ impl crate::game::ServerGame<'_> {
             items.entity_type_tags.ids().iter().cloned().collect(),
         );
         let mut pack_tags = sunrise_sim::lan::data::PackTags::new();
-        let mut banner_tags = std::collections::BTreeMap::new();
+        let mut banner_tags = std::collections::BTreeMap::new(); // LOOKUP
         let gameplay_tags = WorldTables::PACK_TAG_REGISTRIES
             .into_iter()
             .chain(sunrise_sim::neoforge_mob_maps::MAPS.map(|definition| definition.directory))
             .filter(|directory| !matches!(*directory, "item" | "entity_type" | "damage_type"))
             .collect::<std::collections::BTreeSet<_>>();
-        let mut timeline_tags = std::collections::BTreeMap::new();
+        let mut timeline_tags = std::collections::BTreeMap::new(); // LOOKUP
         let mut record_bound_tags =
             |registry: &str,
-             tags: std::collections::BTreeMap<String, Vec<String>>,
+             tags: std::collections::BTreeMap<String, Vec<String>>, // LOOKUP
              view: &mut load_conditions::RegistryView| {
                 if registry == "minecraft:timeline" {
                     timeline_tags = tags.clone();
                 }
                 view.tags.insert(
                     registry.to_owned(),
-                    tags.iter()
+                    tags.iter() // ORDER-FREE: sorted keys
                         .map(|(tag, members)| (tag.clone(), !members.is_empty()))
                         .collect(),
                 );
@@ -537,19 +637,20 @@ impl crate::game::ServerGame<'_> {
                 {
                     pack_tags.insert(
                         (*directory).to_owned(),
-                        tags.into_iter()
+                        tags.into_iter() // ORDER-FREE: collected into keyed map
                             .map(|(tag, members)| (tag, members.into_iter().collect()))
                             .collect(),
                     );
                 } else if !registry.starts_with("minecraft:") {
                     pack_tags.insert(
                         registry.to_owned(),
-                        tags.into_iter()
+                        tags.into_iter() // ORDER-FREE: collected into keyed map
                             .map(|(tag, members)| (tag, members.into_iter().collect()))
                             .collect(),
                     );
                 }
             };
+        // ORDER-FREE: keyed inserts only
         for (registry, tags) in static_layer.tags {
             record_bound_tags(&registry, tags, &mut view);
         }
@@ -681,7 +782,7 @@ impl crate::game::ServerGame<'_> {
         // First open uses the same cached data as live features. Reload binds new tags
         // to the frozen owner, just as TagLoader does before server resource reload.
         let generator = if reload {
-            self.registry_generator_data()
+            self.registry_generator_data(lp)
         } else {
             // This bundle can be unavailable independently of the resource tables.
             // Terrain preparation owns the existing diagnostics for it.
@@ -693,9 +794,11 @@ impl crate::game::ServerGame<'_> {
             )
             .ok()
         };
+        // The items' structure tags bind against these holders too (`bind_world_registry_tags`).
+        let mut structure_holders = None;
         if let Some(generator) = generator {
             const STRUCTURES: &str = "minecraft:worldgen/structure";
-            let mut holders = std::collections::BTreeSet::new();
+            let mut holders = std::collections::BTreeSet::new(); // LOOKUP
             if generator
                 .visit_registry_ids(STRUCTURES, &mut |id| {
                     holders.insert(id.to_owned());
@@ -703,7 +806,8 @@ impl crate::game::ServerGame<'_> {
                 })
                 .is_some()
             {
-                view.ids.insert(STRUCTURES.to_owned(), holders);
+                view.ids.insert(STRUCTURES.to_owned(), holders.clone());
+                structure_holders = Some(holders);
                 bind_tags(STRUCTURES, &mut view)?;
             }
             // Placed features are holders too: the decoded ones (the codecs live generation
@@ -749,7 +853,7 @@ impl crate::game::ServerGame<'_> {
         {
             view.tags.insert(
                 "minecraft:villager_trade".to_owned(),
-                tags.into_iter()
+                tags.into_iter() // ORDER-FREE: collected into keyed map
                     .map(|(tag, members)| (tag, !members.is_empty()))
                     .collect(),
             );
@@ -780,21 +884,19 @@ impl crate::game::ServerGame<'_> {
         let providers = Providers::load_with(root, &overlay);
         // Visit independently readable registries before consuming any result.
         // One rejected winner must not hide the other entries' diagnostics.
+        // `install_items` below has not run yet, so this candidate's own enchantment tags
+        // are still unbound: bind them here against the admitted entries (mods' included),
+        // as `bind_world_registry_tags` does for `items` afterwards.
+        let enchantment_tags =
+            bind_loot_enchantment_tags(root, &tag_files, packed_registry_definitions.entries());
+        let loot_tags = loot_bound_tags(&items, enchantment_tags.as_ref().ok());
         let loot = sunrise_world::loot::LootData::load_candidate_with_damage(
             root,
             &overlay,
             self.common.res.core.item_data.defaults(),
             &health.damage,
-            &items.ordered_tags(),
+            &loot_tags,
         );
-        let advancements = Arc::new(match &loot {
-            Ok(loot) => sunrise_sim::advancements::Tree::load_with_predicates(
-                &root.join("data"),
-                &overlay,
-                loot.predicates(),
-            ),
-            Err(_) => sunrise_sim::advancements::Tree::load_with(&root.join("data"), &overlay),
-        });
         let install_items_result = packed_registry_definitions.install_items(
             &mut items,
             root,
@@ -828,13 +930,9 @@ impl crate::game::ServerGame<'_> {
                 &overlay,
             )
         };
-        // Loot preparation resolves references after the native edits. Include
-        // failures here even when a condition rejected the referenced entry.
-        let loot = loot.and_then(|loot| {
+        let loot = loot.and_then(|candidate| {
             let context = lan::sync::server_data_load(root, &self.common.res.core.item_data)?;
-            let data =
-                loot.prepare((!mod_api::__private::mods().is_empty()).then_some(&context))?;
-            Ok((data, context))
+            Ok((candidate, context))
         });
         // A rejected early registry must not hide independent late load errors.
         // No table is installed, even if another owning loader succeeded.
@@ -842,9 +940,9 @@ impl crate::game::ServerGame<'_> {
             packed_admission.err(),
             providers.as_ref().err().cloned(),
             install_items_result.err().map(|error| error.to_string()),
+            enchantment_tags.as_ref().err().map(ToString::to_string),
             transformers.as_ref().err().cloned(),
             conditions.check_errors().err(),
-            (!advancements.refused.is_empty()).then(|| advancements.refused.join("\n")),
             loot.as_ref().err().map(ToString::to_string),
             datapack_candidate.as_ref().err().cloned(),
             sources.as_ref().err().map(ToString::to_string),
@@ -864,13 +962,35 @@ impl crate::game::ServerGame<'_> {
             &tag_files,
             &overlay,
             &biomes.table,
+            structure_holders.as_ref(),
         )?;
         if reload {
             items.retain_unbound_tags(self.items());
         }
         let transformers = transformers?;
         let sources = sources?;
-        let (mut loot, context) = loot?;
+        let (candidate, context) = loot?;
+        let tag_generation = Arc::new(bind_tag_generation(
+            &items,
+            &health.damage,
+            &self.common.res.behaviours().table,
+        )?);
+        let predicates = Arc::clone(candidate.predicates());
+        let mut loot = candidate.prepare(
+            (!mod_api::__private::mods().is_empty()).then_some(&context),
+            |named| providers.insert_into(named),
+            &crate::game::loot_facts::generation_sources(&tag_generation, &items),
+        )?;
+        let advancements = Arc::new(sunrise_sim::advancements::Tree::load_with_predicates(
+            &root.join("data"),
+            &overlay,
+            &predicates,
+            loot.generation_arc(),
+            &crate::game::loot_facts::generation_sources(&tag_generation, &items),
+        ));
+        if !advancements.refused.is_empty() {
+            return Err(advancements.refused.join("\n").into());
+        }
         let recipes = Recipes::from_resolved(root, &items, &overlay, &sources)?;
         let mut stations = sunrise_sim::stations::StationData::from_sources(
             root,
@@ -1036,15 +1156,16 @@ impl crate::game::ServerGame<'_> {
             &conditions,
             &context,
             &loot,
+            &crate::game::loot_facts::generation_sources(&tag_generation, &items),
         )?;
         loot.set_global_modifiers(modifiers);
-        items.set_loot_data(&loot);
+        items.set_loot_generation(loot.generation_arc());
         let loot = Arc::new(loot);
         let (test_environments, test_instances) = if let Some(tables) = frozen_tests {
             tables
         } else {
             let mut functions = mod_api::GameTestFunctions::default();
-            self.native_register_game_tests(&mut functions);
+            self.native_register_game_tests(lp, &mut functions);
             sunrise_gameplay_common::game::test_registry_tables::build_game_test_tables(
                 &packed_registry_definitions,
                 &functions,
@@ -1078,6 +1199,7 @@ impl crate::game::ServerGame<'_> {
                 gameplay,
                 test_environments,
                 test_instances,
+                tag_generation,
             }),
             advancements,
             health,
@@ -1104,23 +1226,28 @@ impl crate::game::ServerGame<'_> {
     }
 
     /// Close guest stonecutter windows before publishing a reloaded recipe generation.
-    pub(in crate::game) fn close_stonecutters_for_reload(&mut self) {
+    pub(in crate::game) fn close_stonecutters_for_reload(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
         let Some(host) = self.server.lan.as_ref() else {
             return;
         };
-        let open: Vec<_> = host
-            .menus
-            .iter()
-            .filter_map(|(&conn, menus)| {
-                menus
-                    .station
-                    .as_ref()
-                    .filter(|menu| menu.kind == super::stations_common::Kind::Stonecutter)
-                    .map(|_| conn)
-            })
-            .collect();
+        let open: Vec<_> =
+            host.hub
+                .guests
+                .iter()
+                .filter(|guest| {
+                    self.guest_menus(lp, guest.conn).is_some_and(|menus| {
+                        menus.station.as_ref().is_some_and(|menu| {
+                            menu.kind == super::stations_common::Kind::Stonecutter
+                        })
+                    })
+                })
+                .map(|guest| guest.conn)
+                .collect();
         for conn in open {
-            self.guest_close_menus_and_tell(conn);
+            self.guest_close_menus_and_tell(lp, conn);
         }
     }
 }
@@ -1128,6 +1255,127 @@ impl crate::game::ServerGame<'_> {
 use sunrise_gameplay_common::game::native_data_bound::NativeDataBoundGameExt1 as _;
 
 use sunrise_gameplay_common::game::primary_items::PrimaryItemsGameExt1 as _;
+
+/// This load's tag generation, rows in each registry's synced order, refused when a built-in damage type has no row.
+pub(in crate::game) fn bind_tag_generation(
+    items: &Items,
+    damage: &sunrise_world::damage_source::Catalog,
+    blocks: &sunrise_world::level::StateTable,
+) -> Result<sunrise_game_data::tags::TagGeneration> {
+    use sunrise_game_data::tags::{TagGeneration, TagSources};
+    use sunrise_world::rows::RowRegistry;
+    let damage_ids: Vec<&str> = damage.entries().map(|(_, d)| d.name.as_str()).collect();
+    let item_ids: Vec<&str> = items.registry_order.iter().map(|id| &**id).collect();
+    let block_ids: Vec<&str> = (0..blocks.block_count())
+        .map(|block| {
+            &*blocks
+                .info(sunrise_world::level::BlockId(block as u16))
+                .name
+        })
+        .collect();
+    let sources = TagSources {
+        entity_type: items.entity_type_tags.registry_source(),
+        damage_type: registry_source(
+            &damage_ids,
+            damage
+                .tags()
+                .map(|tag| (tag, damage.tag_members(tag).collect())),
+        )?,
+        block: registry_source(&block_ids, sets(&items.block_tags))?,
+        item: registry_source(&item_ids, sets(&items.item_tags))?,
+        entity_keys: TagSources::registered_entity_keys(),
+    };
+    let entity_ids = sources.entity_keys.iter().map(|(_, id)| id.as_str());
+    let rows = ordered(RowRegistry::ENTITY_TYPE, entity_ids)
+        .chain(ordered(
+            RowRegistry::DAMAGE_TYPE,
+            damage_ids.iter().copied(),
+        ))
+        .chain(ordered(RowRegistry::BLOCK, block_ids.iter().copied()))
+        .chain(ordered(RowRegistry::ITEM, item_ids.iter().copied()));
+    let generation = TagGeneration::bind_with_rows(rows, &sources);
+    sunrise_sim::mobs::DamageKind::require_rows(&generation).map_err(|error| error.to_string())?;
+    Ok(generation)
+}
+
+/// The tag tables a loot load binds against: the items' own, plus the enchantment tags once
+/// they are bound (a mod's enchantments sit in them; the loader's file scan cannot see them).
+pub(super) fn loot_bound_tags<'a>(
+    items: &'a Items,
+    enchantment_override: Option<&'a sunrise_world::loot::RegistryTags>,
+) -> Vec<(&'static str, &'a sunrise_world::loot::RegistryTags)> {
+    let mut tags = items.ordered_tags().to_vec();
+    if let Some(enchantments) = enchantment_override {
+        tags.push(("enchantment", enchantments));
+    } else if items.tags_loaded(sunrise_items::items::TagRegistry::Enchantment) {
+        tags.push(("enchantment", &items.enchantment_tag_order));
+    }
+    tags
+}
+
+/// Bind the `enchantment` tag stack against the registry entries a load admits, mods' included.
+/// A reload runs the loot loader before `install_items`, so its items hold no such tags yet.
+pub(super) fn bind_loot_enchantment_tags(
+    root: &std::path::Path,
+    tag_files: &sunrise_world::loot::PackOverlay<'_>,
+    entries: impl IntoIterator<Item = (&'static str, String, bool)>,
+) -> std::io::Result<sunrise_world::loot::RegistryTags> {
+    // LOOKUP
+    let admitted: sunrise_core::fast_hash::FxHashSet<String> = entries
+        .into_iter()
+        .filter(|(registry, _, admitted)| *admitted && *registry == "minecraft:enchantment")
+        .map(|(_, id, _)| id)
+        .collect();
+    sunrise_world::tag_layers::load(root, "enchantment", tag_files, |id| admitted.contains(id))
+}
+
+/// Each tag's members, as `registry_source` reads them.
+fn sets<'a, M: IntoIterator<Item = &'a String>>(
+    tags: impl IntoIterator<Item = (&'a String, M)>,
+) -> Vec<(&'a str, Vec<&'a str>)> {
+    // ORDER-FREE: `TagGeneration::bind` finds each tag by name.
+    tags.into_iter()
+        .map(|(tag, members)| {
+            (
+                tag.as_str(),
+                members.into_iter().map(String::as_str).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Each id's row is its position in `ids`.
+fn ordered<'a>(
+    registry: sunrise_world::rows::RowRegistry,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = (sunrise_world::rows::RowRegistry, &'a str, u32)> {
+    ids.into_iter()
+        .enumerate()
+        .map(move |(row, id)| (registry, id, row as u32))
+}
+
+/// One registry as `TagGeneration::bind` reads it; an id that does not parse refuses the load.
+fn registry_source<'a>(
+    ids: &[&'a str],
+    tags: impl IntoIterator<Item = (&'a str, Vec<&'a str>)>,
+) -> std::result::Result<sunrise_game_data::tags::RegistrySource, String> {
+    use sunrise_core::identifier::Identifier;
+    let parse =
+        |id: &str| Identifier::parse(id).map_err(|error| format!("tag generation: {id}: {error}"));
+    let parse_all = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| parse(id))
+            .collect::<std::result::Result<Vec<_>, _>>()
+    };
+    let tags = tags
+        .into_iter()
+        .map(|(tag, members)| Ok((parse(tag)?, parse_all(&members)?)))
+        .collect::<std::result::Result<_, String>>()?;
+    Ok(sunrise_game_data::tags::RegistrySource {
+        ids: parse_all(ids)?,
+        tags,
+    })
+}
 
 /// The trial spawner configs and the sulfur cube archetypes of `registries`, published as the
 /// world's tables (each replaces the last); the archetypes take their items from `item_tags`.
@@ -1153,3 +1401,7 @@ fn publish_mob_registry_snapshots(
         item_tags,
     ));
 }
+
+#[cfg(test)]
+#[path = "world_entry_loot_tags_tests.rs"]
+mod world_entry_loot_tags_tests;

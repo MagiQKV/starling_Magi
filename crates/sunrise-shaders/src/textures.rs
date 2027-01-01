@@ -75,6 +75,9 @@ fn components(channels: u8) -> usize {
 pub fn load_textures(pack: &Pack, properties: &Properties) -> (Vec<CustomTexture>, Vec<String>) {
     let (mut textures, mut notes) = (Vec::new(), Vec::new());
     for e in &properties.entries {
+        if pack.cancelled() {
+            break;
+        }
         let (stage, name) = if let Some(name) = e.key.strip_prefix("customTexture.") {
             (EVERY_STAGE, name)
         } else if let Some(rest) = e.key.strip_prefix("texture.") {
@@ -98,6 +101,7 @@ pub fn load_textures(pack: &Pack, properties: &Properties) -> (Vec<CustomTexture
                 name: name.to_owned(),
                 source,
             }),
+            Err(_) if pack.cancelled() => break,
             Err(why) => notes.push(format!("`{}`: {why}", e.key)),
         }
     }
@@ -114,8 +118,33 @@ pub fn resolve_resources(
     textures: &mut Vec<CustomTexture>,
     read: &dyn Fn(&str, &str) -> Option<Vec<u8>>,
 ) -> Vec<String> {
+    resolve_resources_inner(textures, read, || false)
+}
+
+/// Like [`resolve_resources`], returning `None` if cancelled before completion.
+pub fn resolve_resources_cancellable(
+    textures: &mut Vec<CustomTexture>,
+    read: &dyn Fn(&str, &str) -> Option<Vec<u8>>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Vec<String>> {
+    let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    if cancelled() {
+        return None;
+    }
+    let notes = resolve_resources_inner(textures, read, cancelled);
+    (!cancelled()).then_some(notes)
+}
+
+fn resolve_resources_inner(
+    textures: &mut Vec<CustomTexture>,
+    read: &dyn Fn(&str, &str) -> Option<Vec<u8>>,
+    cancelled: impl Fn() -> bool,
+) -> Vec<String> {
     let mut notes = Vec::new();
     textures.retain_mut(|t| {
+        if cancelled() {
+            return true;
+        }
         let TextureSource::Resource(location) = &t.source else {
             return true;
         };
@@ -144,9 +173,15 @@ pub fn resolve_resources(
             return false;
         }
         let Some(bytes) = read(namespace, path) else {
+            if cancelled() {
+                return true;
+            }
             notes.push(format!("`{key}`: the game has no `{location}`"));
             return false;
         };
+        if cancelled() {
+            return true;
+        }
         let mut texture = match decode_png(&bytes) {
             Ok(texture) => texture,
             Err(e) => {
@@ -154,7 +189,13 @@ pub fn resolve_resources(
                 return false;
             }
         };
+        if cancelled() {
+            return true;
+        }
         let meta = read(namespace, &format!("{path}.mcmeta"));
+        if cancelled() {
+            return true;
+        }
         let text = meta.as_deref().map(String::from_utf8_lossy);
         let (blur, clamp) = mcmeta(text.as_deref());
         (texture.blur, texture.clamp) = (blur.unwrap_or(false), clamp.unwrap_or(false));
@@ -172,6 +213,9 @@ fn strip_suffix(name: &str) -> &str {
 }
 
 fn source(pack: &Pack, value: &str) -> Result<TextureSource, String> {
+    if pack.cancelled() {
+        return Err("cancelled".into());
+    }
     let mut words = value.split_whitespace();
     let path = words.next().ok_or("no path")?;
     if path.contains(':') {
@@ -181,13 +225,22 @@ fn source(pack: &Pack, value: &str) -> Result<TextureSource, String> {
     let bytes = pack
         .read(path)
         .ok_or_else(|| format!("can't find `{path}`"))?;
+    if pack.cancelled() {
+        return Err("cancelled".into());
+    }
     let (blur, clamp) = mcmeta(pack.read_text(&format!("{path}.mcmeta")).as_deref());
+    if pack.cancelled() {
+        return Err("cancelled".into());
+    }
     let rest: Vec<&str> = words.collect();
     let mut texture = if rest.is_empty() {
         decode_png(&bytes).map_err(|e| format!("`{path}` {e}"))?
     } else {
         raw(&bytes, &rest)?
     };
+    if pack.cancelled() {
+        return Err("cancelled".into());
+    }
     // A PNG is nearest and repeating, a raw texture linear and clamped (Iris 1.11.7 with a probe
     // pack of ours, #9064); each key the `.mcmeta` has overrides its own default only.
     texture.blur = blur.unwrap_or(texture.raw);
@@ -841,5 +894,41 @@ mod tests {
         assert!(
             matches!(&textures[2].source, TextureSource::Resource(r) if r == "minecraft:dynamic/lightmap_1")
         );
+    }
+
+    #[test]
+    fn resolve_resources_cancellable_returns_none_when_cancelled() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let properties = "customTexture.a = minecraft:textures/environment/clouds.png\n\
+                          customTexture.b = minecraft:textures/block/stone.png\n";
+        let pack = Pack::from_zip_bytes("P.zip", zip(&[("shaders/final.fsh", "")])).unwrap();
+        let (mut textures, _) =
+            load_textures(&pack, &Properties::parse(properties, &Macros::standard()));
+        let cancel = AtomicBool::new(true);
+        let reads = AtomicUsize::new(0);
+        let read = |_ns: &str, _path: &str| -> Option<Vec<u8>> {
+            reads.fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        assert_eq!(
+            resolve_resources_cancellable(&mut textures, &read, &cancel),
+            None
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        // Mid-flight cancellation stops before resolving the second resource.
+        cancel.store(false, Ordering::Relaxed);
+        let cancel_mid = |ns: &str, path: &str| -> Option<Vec<u8>> {
+            let _ = (ns, path);
+            reads.fetch_add(1, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
+            None
+        };
+        assert_eq!(
+            resolve_resources_cancellable(&mut textures, &cancel_mid, &cancel),
+            None
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 }

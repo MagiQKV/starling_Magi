@@ -4,7 +4,11 @@ use sunrise_gameplay_common::game::lan_common::LanSettings;
 use sunrise_sim::lan::{self};
 
 impl ClientGame<'_> {
-    pub(in crate::game) fn client_lan_open(&mut self, settings: LanSettings) -> Result<()> {
+    pub(in crate::game) fn client_lan_open(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        settings: LanSettings,
+    ) -> Result<()> {
         let server = self
             .client
             .integrated
@@ -15,14 +19,21 @@ impl ClientGame<'_> {
                 sunrise_gameplay_common::game::owner_link::OwnerRequest::Publish(settings, reply)
             })
             .ok_or(sunrise_gameplay_common::game::integrated_link::NO_ANSWER)??;
-        self.client_system_message(Text::translate(
-            "menu.multiplayerOptions.publish.started.lan",
-            &[Text::literal(port.to_string())],
-        ));
+        self.client_system_message(
+            lp,
+            Text::translate(
+                "menu.multiplayerOptions.publish.started.lan",
+                &[Text::literal(port.to_string())],
+            ),
+        );
         Ok(())
     }
 
-    pub(in crate::game) fn client_lan_close(&mut self, announce: bool) {
+    pub(in crate::game) fn client_lan_close(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        announce: bool,
+    ) {
         let Some(server) = &self.client.integrated else {
             self.friends_lan_closed();
             return;
@@ -33,10 +44,10 @@ impl ClientGame<'_> {
         if closed {
             self.friends_lan_closed();
             if announce {
-                self.client_system_message(Text::translate(
-                    "menu.multiplayerOptions.publish.stopped",
-                    &[],
-                ));
+                self.client_system_message(
+                    lp,
+                    Text::translate("menu.multiplayerOptions.publish.stopped", &[]),
+                );
             }
         }
     }
@@ -44,6 +55,7 @@ impl ClientGame<'_> {
     /// `sunrise-ctl lan ...`.
     pub(in crate::game::client_side) fn lan_control(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         words: &[&str],
     ) -> Result<Option<serde_json::Value>> {
         use serde_json::json;
@@ -65,19 +77,22 @@ impl ClientGame<'_> {
                     return Err("open a world first".into());
                 }
                 let port = words.get(2).map_or(Ok(0), |p| p.parse::<u16>())?;
-                self.client_lan_open(LanSettings {
-                    port: if port == 0 {
-                        lan::available_port()
-                    } else {
-                        port
+                self.client_lan_open(
+                    lp,
+                    LanSettings {
+                        port: if port == 0 {
+                            lan::available_port()
+                        } else {
+                            port
+                        },
+                        guest_commands: words.contains(&"commands"),
+                        force_game_mode: words.contains(&"force"),
                     },
-                    guest_commands: words.contains(&"commands"),
-                    force_game_mode: words.contains(&"force"),
-                })?;
+                )?;
                 Ok(Some(json!({ "ok": true, "port": self.lan_port() })))
             }
             Some("close") => {
-                self.client_lan_close(true);
+                self.client_lan_close(lp, true);
                 Ok(Some(json!({ "ok": true })))
             }
             Some("status") => Ok(Some(json!({ "open": false }))),

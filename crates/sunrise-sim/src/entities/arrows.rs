@@ -5,14 +5,14 @@
 //! the game hurts the entity (`projectile_hit`), then `finish_entity_hit`
 //! spends the arrow or turns it back and ends the tick.
 use crate::entity_rules::EntityRules;
+#[cfg(test)]
+use crate::projectiles::ProjectileKind;
 use crate::{
     blocks::BlockFacts,
     collisions::SceneCollisions,
     mobs::Who,
     motion::{FluidResources, LAVA, WATER},
-    projectiles::{
-        Hit, NearestHit, Projectile, ProjectileKind, TargetCandidate, TargetOrder, compute_margin,
-    },
+    projectiles::{Hit, Projectile, TargetCandidate, TargetOrder, compute_margin},
     world::World,
 };
 use std::fmt;

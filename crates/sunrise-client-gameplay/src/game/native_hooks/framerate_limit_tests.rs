@@ -26,28 +26,31 @@ fn a_mods_frame_rate_takes_the_games_place() {
     let mods = vec![ModEntry::new("limit", Box::new(Limit(answer.clone())))];
     mod_platform::testing::with_mods(mods.into(), || {
         with_client_game(|game| {
-            game.client.settings.max_fps = 30;
-            let own = game.framerate_limit();
-            assert!((1..=30).contains(&own), "the game's own limit: {own}");
-            let with = |game: &crate::game::ClientGame<'_>, value| {
-                *answer.lock().unwrap() = value;
-                game.framerate_limit()
-            };
-            assert_eq!(with(game, 120), 120, "raised above the game's own");
-            assert_eq!(with(game, 5), 5, "lowered");
-            assert_eq!(with(game, 1000), 260, "capped at unlimited");
-            assert_eq!(with(game, 0), 0, "the frame is skipped");
-            assert_eq!(with(game, -1), own, "no answer keeps the game's limit");
-            // The overlay names the mod when it lowered the limit, and nothing otherwise (#7242).
-            *answer.lock().unwrap() = 5;
-            assert_eq!(
-                game.framerate_limit_and_cap(),
-                (5, Some(crate::game::client_side::options::FrameCap::Mod))
-            );
-            *answer.lock().unwrap() = 120;
-            assert_eq!(game.framerate_limit_and_cap(), (120, None));
-            *answer.lock().unwrap() = -1;
-            game.limit_frame(0);
+            game.with_here(|game, lp| {
+                game.client.settings.max_fps = 30;
+                let own = game.framerate_limit(lp);
+                assert!((1..=30).contains(&own), "the game's own limit: {own}");
+                let with =
+                    |game: &crate::game::ClientGame<'_>, lp: &crate::game::ClientTurn, value| {
+                        *answer.lock().unwrap() = value;
+                        game.framerate_limit(lp)
+                    };
+                assert_eq!(with(game, lp, 120), 120, "raised above the game's own");
+                assert_eq!(with(game, lp, 5), 5, "lowered");
+                assert_eq!(with(game, lp, 1000), 260, "capped at unlimited");
+                assert_eq!(with(game, lp, 0), 0, "the frame is skipped");
+                assert_eq!(with(game, lp, -1), own, "no answer keeps the game's limit");
+                // The overlay names the mod when it lowered the limit, and nothing otherwise (#7242).
+                *answer.lock().unwrap() = 5;
+                assert_eq!(
+                    game.framerate_limit_and_cap(lp),
+                    (5, Some(crate::game::client_side::options::FrameCap::Mod))
+                );
+                *answer.lock().unwrap() = 120;
+                assert_eq!(game.framerate_limit_and_cap(lp), (120, None));
+                *answer.lock().unwrap() = -1;
+                game.limit_frame(0);
+            })
         });
     });
 }

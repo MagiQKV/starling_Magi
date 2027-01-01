@@ -6,7 +6,7 @@ use crate::lan::Body;
 use sunrise_protocol::buf::Reader;
 
 /// A live general row of type `kind` at x.
-fn row(id: i32, kind: &str, x: f64) -> EntityState {
+fn row(id: i32, kind: &str, x: f64) -> FixtureRow {
     let (tracking_chunks, update_interval) = match kind {
         "mymod:near" => (2, 1),
         "mymod:far" => (8, 10),
@@ -19,17 +19,13 @@ fn row(id: i32, kind: &str, x: f64) -> EntityState {
         update_interval,
         ..Default::default()
     };
-    EntityState {
-        id,
-        uuid: 0x1000 + id as u128,
-        kind: kind.into(),
-        position: [x, 64.0, 0.5],
-        yaw: 45.0,
-        pitch: -10.0,
-        velocity: [0.125, 0.0, 0.0],
-        general: Some((&declared).into()),
-        ..EntityState::default()
-    }
+    let mut row = FixtureRow::new(id, 0x1000 + id as u128, entity_types::MARKER)
+        .at([x, 64.0, 0.5])
+        .moving([0.125, 0.0, 0.0])
+        .custom(kind, Some((&declared).into()));
+    row.yaw = 45.0;
+    row.pitch = -10.0;
+    row
 }
 
 fn decode(bytes: &[u8]) -> play::Clientbound {
@@ -131,9 +127,8 @@ impl Client {
     }
 }
 
-/// One tracking pass of `states`, each client at its `at`. A registry knows `minecraft:` keys
-/// (as id 5) and no general one.
-fn pass(level: &mut Entities, clients: &mut [Client], at: &[[f64; 3]], states: &[EntityState]) {
+/// One tracking pass of `fx`, each client at its `at`. A registry knows `minecraft:` keys (as id 5) and no general one.
+fn pass(level: &mut Entities, clients: &mut [Client], at: &[[f64; 3]], fx: &mut TrackFixture) {
     let chunks: FxHashSet<(i32, i32)> = (-40..=40)
         .flat_map(|x| (-40..=40).map(move |z| (x, z)))
         .collect();
@@ -159,10 +154,14 @@ fn pass(level: &mut Entities, clients: &mut [Client], at: &[[f64; 3]], states: &
             out,
         })
         .collect();
-    let refs: Vec<&EntityState> = states.iter().collect();
-    level.tick(&refs, &Riding::default(), &mut viewers, None, |kind| {
-        kind.starts_with("minecraft:").then_some(5)
-    });
+    level.tick_with_context(
+        &fx.keys(),
+        fx,
+        &sunrise_mod_runtime::attachments::SharedCodecContext::empty(),
+        &mut viewers,
+        None,
+        |_, custom| custom.is_none().then_some(5),
+    );
     drop(viewers);
     for (c, out) in clients.iter_mut().zip(outs) {
         c.sent.push(out);
@@ -171,11 +170,13 @@ fn pass(level: &mut Entities, clients: &mut [Client], at: &[[f64; 3]], states: &
 
 /// A client that reads general spawns and one that doesn't, both at `at`, over `ticks` passes
 /// of `rows(tick)`.
-fn run(at: [f64; 3], ticks: u32, rows: impl Fn(u32) -> Vec<EntityState>) -> [Client; 2] {
+fn run(at: [f64; 3], ticks: u32, rows: impl Fn(u32) -> Vec<FixtureRow>) -> [Client; 2] {
     let mut level = Entities::default();
     let mut clients = [Client::new(true), Client::new(false)];
+    let mut fx = TrackFixture::new();
     for tick in 0..ticks {
-        pass(&mut level, &mut clients, &[at, at], &rows(tick));
+        fx.rows = rows(tick);
+        pass(&mut level, &mut clients, &[at, at], &mut fx);
     }
     clients
 }
@@ -203,12 +204,11 @@ fn a_reading_client_in_range_gets_one_spawn_and_another_client_nothing() {
     assert!(!vanilla.tracker.is_tracking(7));
 }
 
-/// A saved tree whose root type is installed but a rider's is not is quarantined whole: its root
-/// keeps the type's key, yet is no row (`EntityState::general` unset), and is never paired.
+/// A quarantined tree's root keeps the type's key yet is no general row (`FixtureRow::general` unset), and is never paired.
 #[test]
 fn a_quarantined_record_with_a_declared_key_is_never_paired() {
     let [sunrise, vanilla] = run([0.5, 64.0, 0.5], 3, |_| {
-        vec![EntityState {
+        vec![FixtureRow {
             general: None,
             ..row(7, "mymod:far", 4.5)
         }]
@@ -242,7 +242,8 @@ fn the_broadcast_percentage_scales_a_wide_declared_range() {
         c.view_distance = 40;
     }
     let at = [[500.5, 64.0, 0.5], [520.5, 64.0, 0.5]];
-    pass(&mut level, &mut clients, &at, &[row(7, "mymod:wide", 0.5)]);
+    let mut fx = TrackFixture::new().with(row(7, "mymod:wide", 0.5));
+    pass(&mut level, &mut clients, &at, &mut fx);
     assert_eq!(spawn_ids(&clients[0].sent[0]), [7]);
     assert!(spawn_ids(&clients[1].sent[0]).is_empty());
 }
@@ -309,10 +310,12 @@ fn a_client_paired_between_updates_decodes_the_next_move_as_the_others_do() {
     let mut clients = [Client::new(true), Client::new(true)];
     let (near, away) = ([0.5, 64.0, 0.5], [600.5, 64.0, 0.5]);
     // `far` updates every 10 ticks; the second client arrives at tick 3, between updates.
+    let mut fx = TrackFixture::new();
     for tick in 0..=21 {
         let at = [near, if tick < 3 { away } else { near }];
         let x = 0.5 + f64::from(tick) * 0.25;
-        pass(&mut level, &mut clients, &at, &[row(7, "mymod:far", x)]);
+        fx.rows = vec![row(7, "mymod:far", x)];
+        pass(&mut level, &mut clients, &at, &mut fx);
     }
     assert_eq!(spawn_ids(&clients[1].sent[3]), [7]);
     // A move follows the late spawn, and both clients decode it to one point.
@@ -330,19 +333,15 @@ fn a_client_paired_between_updates_decodes_the_next_move_as_the_others_do() {
 #[test]
 fn general_rows_take_no_start_under_a_viewed_levels_cap() {
     let room = sunrise_protocol::viewed_levels::MAX_ENTITIES;
-    let mut states = vec![row(1, "mymod:far", 0.5)];
-    states.extend((0..room as i32).map(|i| EntityState {
-        id: 100 + i,
-        uuid: 0x10_0000 + i as u128,
-        kind: "minecraft:item".into(),
-        position: [0.5, 64.0, 0.5],
-        ..EntityState::default()
+    let mut fx = TrackFixture::new().with(row(1, "mymod:far", 0.5));
+    fx.rows.extend((0..room as i32).map(|i| {
+        FixtureRow::new(100 + i, 0x10_0000 + i as u128, entity_types::ITEM).at([0.5, 64.0, 0.5])
     }));
     let mut level = Entities::default();
     let mut viewer = Client::new(false);
     viewer.sources = Some(vec![((0, 0), 10)]);
     let mut clients = [viewer];
-    pass(&mut level, &mut clients, &[[1.0e6, 64.0, 1.0e6]], &states);
+    pass(&mut level, &mut clients, &[[1.0e6, 64.0, 1.0e6]], &mut fx);
     let tracker = &clients[0].tracker;
     assert!(!tracker.is_tracking(1));
     assert_eq!(

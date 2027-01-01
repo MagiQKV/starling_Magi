@@ -404,20 +404,18 @@ fn pack(renderer: &mut Renderer, folder: &Path, probe: Probe, ids: &[i32]) {
         .expect("the pack runs");
 }
 
-/// `post` built on the renderer's loading thread (`load_shader_pack`), as the game loads a pack,
-/// with `mesh()` uploaded while it builds, before it runs, and frames drawn meanwhile; run once
-/// built (`poll_shader_pack`). Then the game meshes again whatever the renderer dropped
-/// (`take_dropped_sections`): whether it did.
+/// Loads `post` asynchronously, returning `(dropped_at_start, dropped_at_install)`.
 fn pack_async(
     renderer: &mut Renderer,
     hud: &HudBatch,
     folder: &Path,
     probe: Probe,
     ids: &[i32],
-) -> bool {
+) -> (bool, bool) {
     let post = post(renderer, folder, probe);
     let started = std::time::Instant::now();
     renderer.load_shader_pack(0, post, ids.to_vec(), "ids".into(), started);
+    let dropped_at_start = renderer.take_dropped_sections();
     renderer.upload(SECTION, &mesh());
     let frame = folder.join("loading.png");
     let report = loop {
@@ -429,11 +427,11 @@ fn pack_async(
     };
     report.unwrap().expect("the pack runs");
     shoot(renderer, hud, 0.0, 0.0, &folder.join("running.png"));
-    let dropped = renderer.take_dropped_sections();
-    if dropped {
+    let dropped_at_install = renderer.take_dropped_sections();
+    if dropped_at_install {
         renderer.upload(SECTION, &mesh());
     }
-    dropped
+    (dropped_at_start, dropped_at_install)
 }
 
 fn shoot(renderer: &mut Renderer, hud: &HudBatch, yaw: f32, pitch: f32, path: &Path) -> [u8; 4] {
@@ -814,14 +812,20 @@ fn fixture_stream(window: Arc<Window>, out: &Path) -> Result<(), Box<dyn std::er
     assert!(!renderer.flat_draws(), "SUNRISE_FLAT_DRAWS=0");
     let hud = HudBatch::scratch([320, 180]);
     let mut result = Results::new();
-    for (name, ids) in [("start", block_ids(0)), ("other", block_ids(100))] {
+    for (name, ids, expect_start_drop) in [
+        ("start", block_ids(0), false),
+        ("other", block_ids(100), true),
+    ] {
         let folder = out.join(format!("pack-{name}"));
-        // The section uploaded while the pack builds holds the earlier ids (none at start-up):
-        // running, the pack has it meshed again under its own.
-        let dropped = pack_async(&mut renderer, &hud, &folder, Probe::Entity, &ids);
+        let (dropped_at_start, dropped_at_install) =
+            pack_async(&mut renderer, &hud, &folder, Probe::Entity, &ids);
+        assert_eq!(
+            dropped_at_start, expect_start_drop,
+            "{name}: build-start drop matches whether prior sections were resident"
+        );
         assert!(
-            dropped,
-            "{name}: the section is meshed again for the pack's ids"
+            !dropped_at_install,
+            "{name}: upload during build already wrote the pack's ids"
         );
         views(
             &mut renderer,
@@ -833,6 +837,8 @@ fn fixture_stream(window: Arc<Window>, out: &Path) -> Result<(), Box<dyn std::er
             &mut result,
         );
     }
+    check_stream_switch_during_held_build(&mut renderer, &hud, out, &mut result);
+    check_stream_set_pack_block_ids_during_held_build(&mut renderer, &hud, out, &mut result);
     check(
         &mut renderer,
         &hud,
@@ -845,6 +851,129 @@ fn fixture_stream(window: Arc<Window>, out: &Path) -> Result<(), Box<dyn std::er
     assert!(section && translucent, "the pack reads the stream");
     assert!(!renderer.section_arena_pages().0, "no pages read");
     finish(out, result)
+}
+
+fn poll_held_build(renderer: &mut Renderer, started: std::time::Instant, name: &str) {
+    let report = loop {
+        if let Some((_, _, _, report)) = renderer.poll_shader_pack() {
+            break report;
+        }
+        assert!(started.elapsed().as_secs() < 60, "{name}: build timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    report.unwrap().expect("the pack runs");
+}
+
+fn check_stream_switch_during_held_build(
+    renderer: &mut Renderer,
+    hud: &HudBatch,
+    out: &Path,
+    result: &mut Results,
+) {
+    assert_eq!(renderer.resident_sections(), 1);
+    let _ = renderer.take_dropped_sections();
+    let watch = renderer.pack_build_watch();
+    watch.hold();
+    let ids_b = block_ids(40);
+    let post_b = post(renderer, &out.join("held-switch"), Probe::Entity);
+    let started = std::time::Instant::now();
+    renderer.load_shader_pack(0, post_b, ids_b.clone(), "held-switch".into(), started);
+    assert!(
+        renderer.take_dropped_sections(),
+        "held-switch: build start clears prior pack sections once"
+    );
+    assert_eq!(renderer.resident_sections(), 0);
+    assert!(renderer.shader_pack_building());
+    renderer.upload(SECTION, &mesh());
+    assert_eq!(renderer.resident_sections(), 1);
+    shoot(
+        renderer,
+        hud,
+        0.0,
+        0.0,
+        &out.join("held-switch-building.png"),
+    );
+    assert!(renderer.shader_pack_building());
+    assert!(!renderer.take_dropped_sections());
+    watch.release();
+    poll_held_build(renderer, started, "held-switch");
+    assert!(!watch.timed_out());
+    shoot(
+        renderer,
+        hud,
+        0.0,
+        0.0,
+        &out.join("held-switch-installed.png"),
+    );
+    assert!(
+        !renderer.take_dropped_sections(),
+        "held-switch: install does not drop sections uploaded during build"
+    );
+    assert_eq!(renderer.resident_sections(), 1);
+    views(
+        renderer,
+        hud,
+        out,
+        "held-switch",
+        Probe::Entity,
+        &ids_b,
+        result,
+    );
+}
+
+fn check_stream_set_pack_block_ids_during_held_build(
+    renderer: &mut Renderer,
+    hud: &HudBatch,
+    out: &Path,
+    result: &mut Results,
+) {
+    assert_eq!(renderer.resident_sections(), 1);
+    let _ = renderer.take_dropped_sections();
+    let watch = renderer.pack_build_watch();
+    watch.hold();
+    let ids_initial = block_ids(60);
+    let ids_updated = block_ids(140);
+    let post_c = post(renderer, &out.join("held-rebind"), Probe::Entity);
+    let started = std::time::Instant::now();
+    renderer.load_shader_pack(0, post_c, ids_initial, "held-rebind".into(), started);
+    assert!(renderer.take_dropped_sections());
+    renderer.upload(SECTION, &mesh());
+    assert_eq!(renderer.resident_sections(), 1);
+    assert!(renderer.shader_pack_building());
+    renderer.set_pack_block_ids(ids_updated.clone());
+    assert!(
+        renderer.take_dropped_sections(),
+        "held-rebind: set_pack_block_ids drops sections uploaded with initial ids"
+    );
+    assert_eq!(renderer.resident_sections(), 0);
+    renderer.upload(SECTION, &mesh());
+    assert_eq!(renderer.resident_sections(), 1);
+    assert!(renderer.shader_pack_building());
+    assert!(!renderer.take_dropped_sections());
+    watch.release();
+    poll_held_build(renderer, started, "held-rebind");
+    assert!(!watch.timed_out());
+    shoot(
+        renderer,
+        hud,
+        0.0,
+        0.0,
+        &out.join("held-rebind-installed.png"),
+    );
+    assert!(
+        !renderer.take_dropped_sections(),
+        "held-rebind: install drops 0 sections after rebind during build"
+    );
+    assert_eq!(renderer.resident_sections(), 1);
+    views(
+        renderer,
+        hud,
+        out,
+        "held-rebind",
+        Probe::Entity,
+        &ids_updated,
+        result,
+    );
 }
 
 fn finish(out: &Path, result: Results) -> Result<(), Box<dyn std::error::Error>> {

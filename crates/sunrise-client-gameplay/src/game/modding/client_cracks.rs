@@ -12,8 +12,8 @@ pub struct ClientCrack {
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    pub fn expire_client_cracks(&mut self) {
-        let now = self.common.world.game_time;
+    pub fn expire_client_cracks(&mut self, _lp: &mut crate::game::ClientTurn) {
+        let now = self.level_data.game_time;
         if now % 20 != 0 {
             return;
         }
@@ -24,28 +24,72 @@ impl crate::game::ClientGame<'_> {
 
     #[allow(dead_code)]
     #[inline(always)]
-    pub(in crate::game) fn client_expire_cracks(&mut self) {
-        self.expire_client_cracks();
+    pub(in crate::game) fn client_expire_cracks(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.expire_client_cracks(lp);
     }
 
-    pub fn reset_client_world(&mut self, seed: i64) {
-        self.install_client_world(sunrise_gameplay_common::game::world_for_mods(
-            self.common.res.facts().air,
-            seed,
-        ));
+    pub fn reset_client_world(&mut self, lp: &mut crate::game::ClientTurn, seed: i64) {
+        self.reset_client_world_in(lp, seed, lp.common.lv.dim());
     }
 
-    pub(in crate::game) fn install_client_world(&mut self, world: sunrise_level::world::World) {
+    pub(in crate::game) fn reset_client_world_in(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        seed: i64,
+        dim: sunrise_gameplay_common::game::Dim,
+    ) {
+        self.install_client_world(
+            lp,
+            sunrise_gameplay_common::game::world_for_mods(self.common.res.facts().air, seed),
+            dim,
+        );
+    }
+
+    pub(in crate::game) fn install_client_world(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        world: sunrise_level::world::World,
+        dim: sunrise_gameplay_common::game::Dim,
+    ) {
+        self.abort_abandoned_transactions(lp, 0);
         self.client.destroying.clear();
         self.client.mining_crack = None;
-        self.common.mining = None;
-        self.common.world = world;
+        lp.common.pl.mining = None;
+        self.client
+            .native_shaders
+            .translation
+            .world_changed(self.client.renderer.0.as_deref_mut());
+        let resolve = |name: Option<&str>| {
+            self.common.ui.clocks.clock_for(name).unwrap_or_else(|_| {
+                log::error!("level {} follows unknown clock {name:?}", dim.id());
+                sunrise_gameplay_common::game::clocks::ClockId::NONE
+            })
+        };
+        let clock = match self.client.remote.as_ref() {
+            Some(r) => match r.dimension.default_clock.as_deref() {
+                Some(name) => resolve(Some(name)),
+                None => sunrise_gameplay_common::game::clocks::ClockId::NONE,
+            },
+            None => {
+                let default_clock = self.common.dimension_type_of(dim).default_clock.clone();
+                resolve(default_clock.as_deref())
+            }
+        };
+        let old = sunrise_gameplay_common::game::CommonLevel::replace_lifetime(
+            &mut lp.common.lv,
+            dim,
+            clock,
+            world,
+            &self.common.transactions,
+        );
+        drop(old);
     }
 
     /// Preserve the stage's stored display answer across prediction updates.
-    pub fn set_client_mining(&mut self, mining: Option<Mining>) {
+    pub fn set_client_mining(&mut self, lp: &mut crate::game::ClientTurn, mining: Option<Mining>) {
         let keep = mining.as_ref().is_some_and(|next| {
-            self.common
+            lp.common
+                .pl
                 .mining
                 .as_ref()
                 .is_some_and(|old| old.pos == next.pos)
@@ -53,13 +97,14 @@ impl crate::game::ClientGame<'_> {
         if !keep {
             self.client.mining_crack = None;
         }
-        self.common.mining = mining;
-        self.update_local_crack();
+        lp.common.pl.mining = mining;
+        self.update_local_crack(lp);
     }
 
-    pub(in crate::game) fn update_local_crack(&mut self) {
-        let Some((pos, stage)) = self
+    pub(in crate::game) fn update_local_crack(&mut self, lp: &mut crate::game::ClientTurn) {
+        let Some((pos, stage)) = lp
             .common
+            .pl
             .mining
             .as_ref()
             .and_then(|mining| Some((mining.pos, mining.stage()?)))
@@ -79,11 +124,11 @@ impl crate::game::ClientGame<'_> {
         self.client.mining_crack = Some(ClientCrack {
             pos,
             stage,
-            updated_at: self.common.world.game_time,
+            updated_at: self.level_data.game_time,
             positions: Vec::new(),
         });
-        self.with_break_progress_positions(pos, stage, |game, positions| {
-            if let Some(mining) = &game.mining
+        self.with_break_progress_positions(lp, pos, stage, |game, lp, positions| {
+            if let Some(mining) = &lp.common.pl.mining
                 && mining.pos == pos
                 && mining.stage() == Some(stage)
                 && let Some(crack) = &mut game.client.mining_crack

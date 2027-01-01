@@ -7,11 +7,12 @@ impl crate::game::ClientGame<'_> {
     /// `bundle_selected` is the runtime bundle selection index; -1 means none.
     pub(in crate::game) fn native_item_model_property(
         &self,
+        lp: &crate::game::ClientTurn,
         property: &str,
         stack: &mod_api::ItemStack,
         bundle_selected: i32,
         value: &mut bool,
     ) {
-        self.fire_item_model_property(property, stack, bundle_selected, value);
+        self.fire_item_model_property(lp, property, stack, bundle_selected, value);
     }
 }

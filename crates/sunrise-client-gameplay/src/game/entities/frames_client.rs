@@ -64,9 +64,9 @@ pub(in crate::game) struct FramedItem {
 /// `ItemFrameRenderer.extractRenderState`'s `ItemOwner` (`updateForNonLiving`
 /// with the frame entity): `ItemFrame.position` and
 /// `ItemFrame.getVisualRotationYInDegrees`.
-pub(in crate::game) fn frame_owner(f: &ItemFrame) -> OwnerState {
+pub(in crate::game) fn frame_owner(f: &ItemFrame, id: u32) -> OwnerState {
     let mut owner = super::item_draw::owner_at(center(f), visual_rotation_y_degrees(f), f.kind());
-    owner.entity_id = Some(f.id);
+    owner.entity_id = Some(id);
     owner
 }
 /// `ItemFrame.getVisualRotationYInDegrees`: the frame's own yaw, as an item
@@ -90,7 +90,13 @@ fn visual_rotation_y_degrees(f: &ItemFrame) -> f32 {
 
 impl ClientGame<'_> {
     /// ItemFrameRenderer: the frame model, then the item half size on its face.
-    pub fn frame_geometry(&mut self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
+    pub fn frame_geometry(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        camera: glam::DVec3,
+        alpha: f64,
+        out: &mut Vec<Vertex>,
+    ) {
         let sprites = &self.client.gui.atlas.sprites;
         // Each with its frame's type: a pack tells a glow frame and what it holds apart by its
         // `entityId` (`glow_item_frame` in entity.properties), the item drawn within its frame.
@@ -100,9 +106,17 @@ impl ClientGame<'_> {
         // of 1.
         let range = 16.0 * 64.0 * self.view_scale();
         let partial = alpha as f32;
-        for f in &self.common.entities.item_frames {
+        for (key, f) in lp.common.lv.bodies.item_frames.iter() {
+            let Some(id) = self
+                .client
+                .replicas
+                .wire_of_key(key)
+                .map(mod_api::EntityId::get)
+            else {
+                continue;
+            };
             // LevelExtractor: the camera entity is not drawn from its own eyes.
-            if self.hides_as_camera(f.id) {
+            if self.hides_as_camera(lp, id) {
                 continue;
             }
             let entity_start = out.len();
@@ -124,14 +138,14 @@ impl ClientGame<'_> {
             if !self.entity_in_view(camera, (lo + hi) / 2.0, range, lo, hi) {
                 continue;
             }
-            let culling = self.entity_cull_decision(f, 1.0);
+            let culling = self.entity_cull_decision(lp, key, 1.0);
             if culling.hides_entity() {
                 continue;
             }
             let entity_start = out.len();
             self.mark_motion(
                 entity_start,
-                sunrise_gameplay_common::game::MOTION_OBJECT | u64::from(f.id),
+                sunrise_gameplay_common::game::MOTION_OBJECT | u64::from(id),
             );
             let resolved = super::native_entity_renderers::item_frame_renderer(f.glow);
             if resolved.is_some()
@@ -154,7 +168,7 @@ impl ClientGame<'_> {
                 let facing = mod_api::Direction::ALL[usize::from(f.facing.min(5))];
                 let mut entity: mod_api::EntityRenderState =
                     mod_api::__private::built::EntityRenderState {
-                        id: f.id,
+                        id,
                         partial,
                         age: f.ticks as f32 + partial,
                         yaw,
@@ -181,13 +195,14 @@ impl ClientGame<'_> {
                     }
                     .into();
                 self.apply_render_state_modifiers(
+                    lp,
                     f.kind(),
                     None,
-                    (f.id != 0).then_some(f.id),
+                    (id != 0).then_some(id),
                     &mut entity,
                 );
                 if let Some(resolved) = resolved {
-                    let light = self.common.world.light(f.pos[0], f.pos[1], f.pos[2]);
+                    let light = lp.common.lv.world.light(f.pos[0], f.pos[1], f.pos[2]);
                     let frame_light = if f.glow {
                         (light & 0xF0) | (light & 15).max(5)
                     } else {
@@ -196,6 +211,7 @@ impl ClientGame<'_> {
                     let packed = (u32::from(frame_light >> 4) * 16)
                         | ((u32::from(frame_light & 15) * 16) << 8);
                     if self.mod_entity_renderer_geometry_prepared(
+                        lp,
                         &resolved,
                         &entity,
                         f.kind(),
@@ -207,7 +223,7 @@ impl ClientGame<'_> {
                         packed,
                         out,
                     ) {
-                        self.finish_entity_occlusion(culling, f, out, entity_start);
+                        self.finish_entity_occlusion(lp, culling, key, out, entity_start);
                         continue;
                     }
                 }
@@ -231,9 +247,9 @@ impl ClientGame<'_> {
                     f64::from(f.pos[1]) + 0.5,
                     f64::from(f.pos[2]) + 0.5,
                 ) - camera,
-            ) * glam::DMat4::from_rotation_x(x_rot.to_radians())
-                * glam::DMat4::from_rotation_y(y_rot.to_radians());
-            let light = self.common.world.light(f.pos[0], f.pos[1], f.pos[2]);
+            ) * glam::DMat4::from_rotation_x(sunrise_core::jmath::to_radians(x_rot))
+                * glam::DMat4::from_rotation_y(sunrise_core::jmath::to_radians(y_rot));
+            let light = lp.common.lv.world.light(f.pos[0], f.pos[1], f.pos[2]);
             let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
             // ItemFrameRenderer.getBlockLightLevel: a glow frame's model is at least 5 bright.
             let frame_light = if f.glow {
@@ -298,11 +314,11 @@ impl ClientGame<'_> {
                     v.layer |= u32::from(sunrise_client::mesher::INCANDESCENT) << 16;
                 }
             }
-            self.finish_entity_occlusion(culling, f, out, entity_start);
+            self.finish_entity_occlusion(lp, culling, key, out, entity_start);
             let cull_contents = culling.checks_vertices();
             if let Some(stack) = &f.item {
                 let mut canceled = false;
-                self.native_render_item_in_frame(f.id, f.pos, stack, &mut canceled);
+                self.native_render_item_in_frame(lp, id, f.pos, stack, &mut canceled);
                 if canceled {
                     continue;
                 }
@@ -315,9 +331,9 @@ impl ClientGame<'_> {
                 let item_light = if f.glow { 240 | 210 << 8 } else { packed };
                 let m = pose
                     * glam::DMat4::from_translation(glam::DVec3::new(0.0, 0.0, depth))
-                    * glam::DMat4::from_rotation_z(
-                        (f64::from(f.rotation % 4 * 2) * 45.0).to_radians(),
-                    )
+                    * glam::DMat4::from_rotation_z(sunrise_core::jmath::to_radians(
+                        f64::from(f.rotation % 4 * 2) * 45.0,
+                    ))
                     * glam::DMat4::from_rotation_z(std::f64::consts::PI)
                     * glam::DMat4::from_scale(glam::DVec3::splat(0.0078125))
                     * glam::DMat4::from_translation(glam::DVec3::new(-64.0, -64.0, -1.0));
@@ -332,11 +348,13 @@ impl ClientGame<'_> {
             let depth = if f.invisible { 0.5 } else { 0.4375 };
             let m = pose
                 * glam::DMat4::from_translation(glam::DVec3::new(0.0, 0.0, depth))
-                * glam::DMat4::from_rotation_z((f64::from(f.rotation) * 45.0).to_radians())
+                * glam::DMat4::from_rotation_z(sunrise_core::jmath::to_radians(
+                    f64::from(f.rotation) * 45.0,
+                ))
                 * glam::DMat4::from_scale(glam::DVec3::splat(0.5));
             items.push(FramedItem {
                 stack,
-                id: f.id,
+                id,
                 matrix: m.as_mat4(),
                 light: item_light,
                 cull: cull_contents,
@@ -344,17 +362,18 @@ impl ClientGame<'_> {
                 // `ItemFrameRenderer.extractRenderState` hands the frame entity
                 // itself to the item model (`updateForNonLiving`), so a framed
                 // compass's needle reads the frame's position and yaw.
-                owner: frame_owner(f),
+                owner: frame_owner(f, id),
             });
         }
         // `extractRenderState`: FIXED, seeded by the frame entity.
         let skinning = self.skinning();
-        let lights = sunrise_client::block_entity_render::diffuse_lights(self.nether_lighting());
+        let lights = sunrise_client::block_entity_render::diffuse_lights(self.nether_lighting(lp));
         for item in items {
             let entity_start = out.len();
             self.mark_entity(entity_start, item.kind);
             self.mark_motion(entity_start, Self::MOTION_FRAME_ITEM | u64::from(item.id));
             let state = self.resolve_item(
+                lp,
                 &item.stack,
                 sunrise_assets::item_model::DisplayContext::Fixed,
                 Some(&item.owner),
@@ -366,10 +385,10 @@ impl ClientGame<'_> {
                 .then(|| self.submit_item_skinned(&state, &[item.matrix], light, lights))
                 .flatten();
             if skinned.is_none() {
-                self.submit_item_world(&state, item.matrix, light, out);
+                self.submit_item_world(lp, &state, item.matrix, light, out);
             }
             if item.cull {
-                self.cull_skinned(out, entity_start, skinned);
+                self.cull_skinned(lp, out, entity_start, skinned);
             }
         }
         // Maps: keyed by their map id, which several frames can show, so they stay unmarked.
@@ -396,15 +415,15 @@ impl ClientGame<'_> {
                         ..bytemuck::Zeroable::zeroed()
                     });
                 }
-                self.cull_entity_vertices(out, entity_start);
+                self.cull_entity_vertices(lp, out, entity_start);
                 if out.len() == entity_start {
                     continue;
                 }
                 out.truncate(entity_start);
             }
-            self.map_vertices(id, true, m, light, out);
+            self.map_vertices(lp, id, true, m, light, out);
             if cull {
-                self.cull_entity_vertices(out, entity_start);
+                self.cull_entity_vertices(lp, out, entity_start);
             }
         }
     }

@@ -9,13 +9,17 @@ impl crate::game::ServerGame<'_> {
     /// `Commands`' constructor with `RegisterCommandsEvent`: asks the mods for their commands and
     /// builds the session's tree, vanilla's for `features` with the mods' on top. Called before
     /// functions are admitted (world open and each reload), so both function checks see them.
-    pub fn build_native_commands(&mut self, features: &[String]) {
+    pub fn build_native_commands(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        features: &[String],
+    ) {
         // A server hook: a client's tree is the one its server sends.
         if !self.common.is_logical_server() {
             return;
         }
         let mut registrations = Vec::new();
-        self.native_register_commands(&mut registrations);
+        self.native_register_commands(lp, &mut registrations);
         let (usages, executors): (Vec<_>, Vec<_>) = registrations
             .into_iter()
             .filter_map(|registration| {
@@ -82,15 +86,15 @@ impl crate::game::ServerGame<'_> {
     }
     /// Gives the hub the session's mod commands when it lacks them; first asks the mods again
     /// when one asked (`native_refresh_commands`), and then sends every player their tree.
-    pub fn register_native_commands(&mut self) {
+    pub fn register_native_commands(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         let refresh = std::mem::take(&mut self.server.native_commands.0.refresh);
         if self.server.lan.is_none() {
             return;
         }
         if refresh || self.server.native_commands.0.registered.is_none() {
-            self.build_native_commands(&self.common.level.enabled_features.clone());
+            self.build_native_commands(lp, &self.common.level.enabled_features.clone());
         }
-        self.send_native_command_report(refresh);
+        self.send_native_command_report(lp, refresh);
     }
     /// Restore mod nodes (and rebind their executors) after vanilla replaces the tree.
     pub(in crate::game::server_side) fn restore_native_commands(&mut self) {
@@ -101,14 +105,18 @@ impl crate::game::ServerGame<'_> {
     }
     /// Send accepted display data, without rebuilding usages or exposing executor slots.
     /// Forced when vanilla itself changes, even if the accepted mod report did not.
-    pub(in crate::game::server_side) fn send_native_command_report(&mut self, force_resend: bool) {
+    pub(in crate::game::server_side) fn send_native_command_report(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        force_resend: bool,
+    ) {
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
         let state = &self.server.native_commands.0;
         if state.registered.is_none() {
             if force_resend {
-                self.send_placed_command_trees(false);
+                self.send_placed_command_trees(lp, false);
             }
             return;
         }
@@ -127,6 +135,6 @@ impl crate::game::ServerGame<'_> {
         } else if !force_resend {
             return;
         }
-        self.send_placed_command_trees(false);
+        self.send_placed_command_trees(lp, false);
     }
 }

@@ -90,7 +90,7 @@ pub trait NativeResourceReads<'g>: crate::game::SideGame<'g> {
         let Some((top, sources)) = self.resource_stack_sources(pack_type) else {
             return Vec::new();
         };
-        let mut found = BTreeSet::new();
+        let mut found = BTreeSet::new(); // LOOKUP
         for source in sources {
             for namespace in source.namespaces(top) {
                 let root = format!("{top}/{namespace}/");
@@ -108,7 +108,7 @@ pub trait NativeResourceReads<'g>: crate::game::SideGame<'g> {
                 );
             }
         }
-        found.into_iter().collect()
+        found.into_iter().collect() // ORDER-FREE: sorted keys
     }
 }
 

@@ -32,20 +32,21 @@ fn first_tick_after_the_games_turn(unlocked: &[&str]) -> Vec<String> {
         "test:reward",
         &["test:other"],
     );
-    let (mut hub, rx) = hub_with_sync(sync);
+    let (mut hub, rx, mut slab) = hub_with_sync(sync);
     // The guest's turn ran the game's TICK trigger first: the advancement is done, its
     // recipe is in the book and waits in the unlocked list for flushDirty.
-    hub.guests.update(0, |g| {
-        g.advancements
-            .grant("test:tick", "tick", "2020-01-02 03:04:05 +0000");
-        for id in unlocked {
-            g.recipe_book.recipes.insert((*id).to_owned());
-            g.recipes_unlocked.push((*id).to_owned());
-        }
-    });
+    let record = slab.record_mut(hub.guests[0].player).unwrap();
+    record
+        .advancements
+        .grant("test:tick", "tick", "2020-01-02 03:04:05 +0000");
+    for id in unlocked {
+        record.data.recipe_book.recipes.insert((*id).to_owned());
+        record.recipes_unlocked.push((*id).to_owned());
+    }
     while rx.try_recv().is_ok() {}
-    hub.flush_progress(1); // initial snapshot
-    hub.flush_progress(1); // next level tick's dirty progress
+    let level = hub.register_level(sunrise_core::level_key::LevelKey::OVERWORLD);
+    hub.flush_progress(level, 1, &mut slab); // initial snapshot
+    hub.flush_progress(level, 1, &mut slab); // next level tick's dirty progress
     adds(&rx)
 }
 

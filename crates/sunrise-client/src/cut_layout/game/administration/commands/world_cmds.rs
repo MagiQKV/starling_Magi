@@ -19,6 +19,17 @@ pub(crate) mod datapack_damage_tests {
 
     use sunrise_core::geometry::Vec3;
 
+    fn entity_key(
+        lp: &sunrise_gameplay::game::server_side::ServerTurn,
+        id: u32,
+    ) -> Option<sunrise_sim::store::key::EntityKey> {
+        lp.common
+            .lv
+            .store
+            .by_id(mod_api::EntityId::new(id)?)?
+            .entity_key()
+    }
+
     pub(crate) use crate::game::server_side::commands_server::world_cmds::datapack_damage_tests::run_a_datapack_explosion_type_removes_a_crystal_quietly_and_hurts_the_dragon;
 
     /// #2647: a damage type a world's datapack declares is in the world's frozen
@@ -32,13 +43,39 @@ pub(crate) mod datapack_damage_tests {
     }
     pub(crate) fn run_a_datapack_damage_type_hurts_a_mob() {
         with_game(|game| {
-            with_pack(game);
-            pig(game, 1, Vec3::new(0.5, 64.0, 0.5));
-            assert!(game.hurt_target(Target::Mob(1), 1.0, "dmgtest:zap", None, None, None));
-            assert_eq!(game.entities.mobs[0].health, 9.0);
-            // A type neither registry holds is still refused.
-            assert!(!game.hurt_target(Target::Mob(1), 1.0, "dmgtest:missing", None, None, None));
-            assert_eq!(game.entities.mobs[0].health, 9.0);
+            game.with_turn(|game, lp| {
+                with_pack(game);
+                pig(game, lp, 1, Vec3::new(0.5, 64.0, 0.5));
+                assert!(game.hurt_target(lp, Target::Mob(1), 1.0, "dmgtest:zap", None, None, None));
+                assert_eq!(
+                    sunrise_sim::mobs::mob_synced_ref(
+                        &lp.common.lv.store,
+                        entity_key(lp, 1).unwrap()
+                    )
+                    .unwrap()
+                    .health(),
+                    9.0
+                );
+                // A type neither registry holds is still refused.
+                assert!(!game.hurt_target(
+                    lp,
+                    Target::Mob(1),
+                    1.0,
+                    "dmgtest:missing",
+                    None,
+                    None,
+                    None
+                ));
+                assert_eq!(
+                    sunrise_sim::mobs::mob_synced_ref(
+                        &lp.common.lv.store,
+                        entity_key(lp, 1).unwrap()
+                    )
+                    .unwrap()
+                    .health(),
+                    9.0
+                );
+            });
         });
     }
     /// A datapack type's tags in the world's registry decide as vanilla's do:
@@ -52,37 +89,90 @@ pub(crate) mod datapack_damage_tests {
     }
     pub(crate) fn run_a_datapack_types_tags_reach_the_mob_hurt_path() {
         with_game(|game| {
-            with_pack(game);
-            pig(game, 1, Vec3::new(0.5, 64.0, 0.5));
-            pig(game, 2, Vec3::new(4.5, 64.0, 0.5));
-            assert!(game.hurt_target(Target::Mob(1), 1.0, "dmgtest:zap", None, None, None));
-            assert!(!game.hurt_target(Target::Mob(1), 1.0, "dmgtest:zap", None, None, None));
-            assert_eq!(game.entities.mobs[0].health, 9.0);
-            assert!(game.hurt_target(Target::Mob(1), 1.0, "dmgtest:rush", None, None, None));
-            assert_eq!(game.entities.mobs[0].health, 8.0);
-            // A mob's hit names its attacker, unless the type is in `#no_anger`.
-            pig(game, 3, Vec3::new(8.5, 64.0, 0.5));
-            let attacker = Some(Target::Mob(1));
-            assert!(game.hurt_target(
-                Target::Mob(2),
-                1.0,
-                "dmgtest:calm",
-                attacker,
-                attacker,
-                None
-            ));
-            assert!(game.hurt_target(Target::Mob(3), 1.0, "dmgtest:zap", attacker, attacker, None));
-            let last_hurt_by = |game: &sunrise_gameplay::game::ServerGame<'_>, id: u32| {
-                game.entities
-                    .mobs
-                    .iter()
-                    .find(|m| m.core.id == id)
+            game.with_turn(|game, lp| {
+                with_pack(game);
+                pig(game, lp, 1, Vec3::new(0.5, 64.0, 0.5));
+                pig(game, lp, 2, Vec3::new(4.5, 64.0, 0.5));
+                assert!(game.hurt_target(lp, Target::Mob(1), 1.0, "dmgtest:zap", None, None, None));
+                assert!(!game.hurt_target(
+                    lp,
+                    Target::Mob(1),
+                    1.0,
+                    "dmgtest:zap",
+                    None,
+                    None,
+                    None
+                ));
+                assert_eq!(
+                    sunrise_sim::mobs::mob_synced_ref(
+                        &lp.common.lv.store,
+                        entity_key(lp, 1).unwrap()
+                    )
                     .unwrap()
-                    .ai
-                    .last_hurt_by
-            };
-            assert_eq!(last_hurt_by(game, 2), None, "#no_anger records no attacker");
-            assert!(last_hurt_by(game, 3).is_some(), "the untagged type does");
+                    .health(),
+                    9.0
+                );
+                assert!(game.hurt_target(
+                    lp,
+                    Target::Mob(1),
+                    1.0,
+                    "dmgtest:rush",
+                    None,
+                    None,
+                    None
+                ));
+                assert_eq!(
+                    sunrise_sim::mobs::mob_synced_ref(
+                        &lp.common.lv.store,
+                        entity_key(lp, 1).unwrap()
+                    )
+                    .unwrap()
+                    .health(),
+                    8.0
+                );
+                // A mob's hit names its attacker, unless the type is in `#no_anger`.
+                pig(game, lp, 3, Vec3::new(8.5, 64.0, 0.5));
+                let attacker = Some(Target::Mob(1));
+                assert!(game.hurt_target(
+                    lp,
+                    Target::Mob(2),
+                    1.0,
+                    "dmgtest:calm",
+                    attacker,
+                    attacker,
+                    None
+                ));
+                assert!(game.hurt_target(
+                    lp,
+                    Target::Mob(3),
+                    1.0,
+                    "dmgtest:zap",
+                    attacker,
+                    attacker,
+                    None
+                ));
+                let last_hurt_by = |_game: &sunrise_gameplay::game::ServerGame<'_>,
+                                    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                                    id: u32| {
+                    lp.common
+                        .lv
+                        .bodies
+                        .mobs
+                        .get(entity_key(lp, id).unwrap())
+                        .unwrap()
+                        .ai
+                        .last_hurt_by
+                };
+                assert_eq!(
+                    last_hurt_by(game, lp, 2),
+                    None,
+                    "#no_anger records no attacker"
+                );
+                assert!(
+                    last_hurt_by(game, lp, 3).is_some(),
+                    "the untagged type does"
+                );
+            });
         });
     }
     /// A datapack type in `#is_explosion` takes the End crystal away without
@@ -139,17 +229,23 @@ pub(crate) mod vehicle_damage_command_tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
-        game.set_allow_commands(true);
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            game.set_allow_commands(true);
 
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.block_ticks
-            .add_empty_chunk(ChunkPos::new(0, 0))
-            .unwrap();
-        assert!(game.run_command("difficulty normal"));
-        assert!(game.run_command("forceload add 0 0"));
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            lp.common
+                .lv
+                .block_ticks
+                .add_empty_chunk(ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command(lp, "difficulty normal"));
+            assert!(game.run_command(lp, "forceload add 0 0"));
+        });
         test(&mut game);
     }
 
@@ -157,115 +253,86 @@ pub(crate) mod vehicle_damage_command_tests {
     #[ignore = "daily"]
     fn generic_commands_reach_actual_vehicle_damage_and_drop() {
         with_game(|game| {
-            game.creative = true; // issuer creative is not an attacker
-            let clock = game.world.game_time;
+            game.with_turn(|game, lp| {
+            lp.common.pl.creative = true; // issuer creative is not an attacker
+            let clock = game.level_data.game_time;
             for (kind, n) in [("oak_boat", 1), ("minecart", 2)] {
                 let uuid = format!("000001f4-0000-0000-0000-{n:012x}");
-                assert!(game.run_command(&format!(
+                assert!(game.run_command(lp, &format!(
                     "summon {kind} 4.5 200 5.5 {{UUID:[I;500,0,0,{n}],NoGravity:1b}}"
                 )));
-                let id = game
-                    .entities
-                    .boats
-                    .iter()
-                    .map(|b| b.core.id)
-                    .chain(game.entities.carts.iter().map(|c| c.core.id))
-                    .find(|id| game.persist.uuid_of(*id) == Some([500, 0, 0, n]))
+                let key = lp
+                    .common
+                    .lv
+                    .store
+                    .by_uuid(sunrise_sim::lan::playerdata::ints_uuid([500, 0, 0, n]))
+                    .and_then(|occupant| occupant.entity_key())
                     .unwrap();
                 assert!(
-                    game.run_command(&format!("damage {uuid} 1 minecraft:generic")),
+                    game.run_command(lp, &format!("damage {uuid} 1 minecraft:generic")),
                     "accepted small hit must reach vehicle"
                 );
                 let damage = if kind == "oak_boat" {
-                    game.entities
-                        .boats
-                        .iter()
-                        .find(|b| b.core.id == id)
-                        .unwrap()
-                        .damage
+                    lp.common.lv.bodies.boats.get(key).unwrap().damage
                 } else {
-                    game.entities
-                        .carts
-                        .iter()
-                        .find(|c| c.core.id == id)
-                        .unwrap()
-                        .damage
+                    lp.common.lv.bodies.carts.get(key).unwrap().damage
                 };
                 assert_eq!(damage, 10.0);
-                assert!(game.run_command(&format!("damage {uuid} 4 minecraft:generic")));
-                assert!(!game.entities.boats.iter().any(|b| b.core.id == id));
-                assert!(!game.entities.carts.iter().any(|c| c.core.id == id));
+                assert!(game.run_command(lp, &format!("damage {uuid} 4 minecraft:generic")));
+                assert!(!lp.common.lv.bodies.boats.contains(key));
+                assert!(!lp.common.lv.bodies.carts.contains(key));
                 assert_eq!(
-                    game.entities
-                        .dropped
+                    lp.common
+                        .lv
+                        .bodies
+                        .items
                         .iter()
-                        .filter(|d| d.stack.item.as_ref() == format!("minecraft:{kind}")
+                        .filter(|(_, d)| d.stack.item.as_ref() == format!("minecraft:{kind}")
                             && d.stack.count == 1)
                         .count(),
                     1
                 );
                 let n = n + 2;
                 let uuid = format!("000001f4-0000-0000-0000-{n:012x}");
-                assert!(game.run_command(&format!(
+                assert!(game.run_command(lp, &format!(
                     "summon {kind} 8.5 200 5.5 {{UUID:[I;500,0,0,{n}],NoGravity:1b}}"
                 )));
-                let id = game
-                    .entities
-                    .boats
-                    .iter()
-                    .map(|b| b.core.id)
-                    .chain(game.entities.carts.iter().map(|c| c.core.id))
-                    .find(|id| game.persist.uuid_of(*id) == Some([500, 0, 0, n]))
+                let key = lp
+                    .common
+                    .lv
+                    .store
+                    .by_uuid(sunrise_sim::lan::playerdata::ints_uuid([500, 0, 0, n]))
+                    .and_then(|occupant| occupant.entity_key())
                     .unwrap();
-                assert!(game.run_command(&format!("damage {uuid} 4 minecraft:generic")));
+                assert!(game.run_command(lp, &format!("damage {uuid} 4 minecraft:generic")));
                 let damage = if kind == "oak_boat" {
-                    game.entities
-                        .boats
-                        .iter()
-                        .find(|b| b.core.id == id)
-                        .unwrap()
-                        .damage
+                    lp.common.lv.bodies.boats.get(key).unwrap().damage
                 } else {
-                    game.entities
-                        .carts
-                        .iter()
-                        .find(|c| c.core.id == id)
-                        .unwrap()
-                        .damage
+                    lp.common.lv.bodies.carts.get(key).unwrap().damage
                 };
                 assert_eq!(damage, 40.0, "exact threshold survives");
             }
             // Fresh rejected subjects avoid relying on vehicle data adoption.
             for (kind, n) in [("oak_boat", 5), ("minecart", 6)] {
                 let uuid = format!("000001f4-0000-0000-0000-{n:012x}");
-                assert!(game.run_command(&format!("summon {kind} 11.5 200 5.5 {{UUID:[I;500,0,0,{n}],NoGravity:1b,Invulnerable:1b}}")));
-                let id = game
-                    .entities
-                    .boats
-                    .iter()
-                    .map(|b| b.core.id)
-                    .chain(game.entities.carts.iter().map(|c| c.core.id))
-                    .find(|id| game.persist.uuid_of(*id) == Some([500, 0, 0, n]))
+                assert!(game.run_command(lp, &format!("summon {kind} 11.5 200 5.5 {{UUID:[I;500,0,0,{n}],NoGravity:1b,Invulnerable:1b}}")));
+                let key = lp
+                    .common
+                    .lv
+                    .store
+                    .by_uuid(sunrise_sim::lan::playerdata::ints_uuid([500, 0, 0, n]))
+                    .and_then(|occupant| occupant.entity_key())
                     .unwrap();
-                assert!(!game.run_command(&format!("damage {uuid} 4 minecraft:generic")));
+                assert!(!game.run_command(lp, &format!("damage {uuid} 4 minecraft:generic")));
                 let damage = if kind == "oak_boat" {
-                    game.entities
-                        .boats
-                        .iter()
-                        .find(|b| b.core.id == id)
-                        .unwrap()
-                        .damage
+                    lp.common.lv.bodies.boats.get(key).unwrap().damage
                 } else {
-                    game.entities
-                        .carts
-                        .iter()
-                        .find(|c| c.core.id == id)
-                        .unwrap()
-                        .damage
+                    lp.common.lv.bodies.carts.get(key).unwrap().damage
                 };
                 assert_eq!(damage, 0.0);
             }
-            assert_eq!(game.world.game_time, clock);
+            assert_eq!(game.level_data.game_time, clock);
+        });
         });
     }
     pub(crate) fn attribute_chat_count(
@@ -357,16 +424,22 @@ pub(crate) mod attribute_modifier_command_tests {
             crate::game::profile_resolver,
         )
         .unwrap();
-        game.build_registries();
-        game.set_allow_commands(true);
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.block_ticks
-            .add_empty_chunk(ChunkPos::new(0, 0))
-            .unwrap();
-        assert!(game.run_command("difficulty normal"));
-        assert!(game.run_command("forceload add 0 0"));
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            lp.common
+                .lv
+                .block_ticks
+                .add_empty_chunk(ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command(lp, "difficulty normal"));
+            assert!(game.run_command(lp, "forceload add 0 0"));
+        });
         test(&mut game);
     }
 
@@ -377,44 +450,53 @@ pub(crate) mod attribute_modifier_command_tests {
     #[ignore = "daily"]
     fn a_command_modifier_is_saved_with_the_player() {
         with_game(|game| {
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
-            game.reset_entity_residency();
-            game.native_lifecycle
-                .begin_open(Some(mod_api::Authority::IntegratedServer));
-            sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(game, 1, 1);
-            assert!(game.run_command(
-                "attribute @s minecraft:step_height modifier add test:a 0.4 add_value"
-            ));
-            assert_eq!(
-                game.player
-                    .as_mut()
-                    .unwrap()
-                    .attribute("minecraft:step_height")
-                    .unwrap(),
-                1.0
-            );
-            let saved = game.player.as_ref().unwrap().saved_attributes();
-            let holds = match &saved {
-                Tag::List(instances) => instances.iter().any(|entry| {
-                    text(entry.get("id")).as_deref() == Some("minecraft:step_height")
-                        && matches!(
-                            entry.get("modifiers"),
-                            Some(Tag::List(modifiers))
-                                if modifiers
-                                    .iter()
-                                    .any(|m| text(m.get("id")).as_deref() == Some("test:a"))
-                        )
-                }),
-                _ => false,
-            };
-            assert!(holds, "saved attributes: {saved:?}");
-            let mut back = PlayerMotion::new(game.motion, Vec3::ZERO);
-            back.apply_saved_attributes(Some(&saved));
-            assert_eq!(
-                back.attribute("minecraft:step_height").unwrap(),
-                1.0,
-                "saved attributes: {saved:?}"
-            );
+            game.with_turn(|game, lp| {
+                lp.common
+                    .pl
+                    .player
+                    .set_live(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)));
+                game.native_lifecycle
+                    .begin_open(Some(mod_api::Authority::IntegratedServer));
+                sunrise_gameplay::game::native_entity_refs::tests::bind_local_player(
+                    game, lp, 1, 1,
+                );
+                assert!(game.run_command(
+                    lp,
+                    "attribute @s minecraft:step_height modifier add test:a 0.4 add_value"
+                ));
+                assert_eq!(
+                    lp.common
+                        .pl
+                        .player
+                        .as_mut()
+                        .unwrap()
+                        .attribute("minecraft:step_height")
+                        .unwrap(),
+                    1.0
+                );
+                let saved = lp.common.pl.player.as_ref().unwrap().saved_attributes();
+                let holds = match &saved {
+                    Tag::List(instances) => instances.iter().any(|entry| {
+                        text(entry.get("id")).as_deref() == Some("minecraft:step_height")
+                            && matches!(
+                                entry.get("modifiers"),
+                                Some(Tag::List(modifiers))
+                                    if modifiers
+                                        .iter()
+                                        .any(|m| text(m.get("id")).as_deref() == Some("test:a"))
+                            )
+                    }),
+                    _ => false,
+                };
+                assert!(holds, "saved attributes: {saved:?}");
+                let mut back = PlayerMotion::new(game.motion, Vec3::ZERO);
+                back.apply_saved_attributes(Some(&saved));
+                assert_eq!(
+                    back.attribute("minecraft:step_height").unwrap(),
+                    1.0,
+                    "saved attributes: {saved:?}"
+                );
+            });
         });
     }
 }

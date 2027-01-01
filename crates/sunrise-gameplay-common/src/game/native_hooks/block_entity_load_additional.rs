@@ -62,15 +62,19 @@ impl BlockEntityLevelReadAccess for LevelReadBlockEntityAccess<'_> {
 
 pub trait BlockEntityLoadAdditionalGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// An explicit engine load into an attached instance.
-    fn notify_block_entity_load_additional(&self, pos: Pos) {
+    fn notify_block_entity_load_additional(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        pos: Pos,
+    ) {
         if self.is_logical_server()
             && mod_api::__private::has_part_hook(HookId::BlockEntityLoadAdditional)
-            && let Some(level) = self.level(self.dim.id())
-            && let Some((id, subject, tag)) = loaded_payload(&self.world, level, pos)
+            && let Some(level) = self.level(lp, lp.common.lv.dim().id())
+            && let Some((id, subject, tag)) = loaded_payload(&lp.common.lv.world, level, pos)
         {
-            let host = ReadLevel::new(self, level, &self.world);
+            let host = ReadLevel::new(lp, self, level, &lp.common.lv.world);
             let access = LevelReadBlockEntityAccess {
-                world: &self.world,
+                world: &lp.common.lv.world,
                 host: &host,
                 subject,
             };
@@ -84,13 +88,13 @@ pub trait BlockEntityLoadAdditionalGameExt1<'__sg>: crate::game::SideGame<'__sg>
 
     /// Chunk workers decode data; only the level thread tells the Parts, after
     /// the instances and their attachments are in the world.
-    fn fire_pending_block_entity_data_loads(&mut self) {
-        if !self.world.block_entities.has_pending_data_load() {
+    fn fire_pending_block_entity_data_loads(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        if !lp.common.lv.world.block_entities.has_pending_data_load() {
             return;
         }
-        while let Some((pos, generation)) = self.world.block_entities.next_data_load() {
-            if self.world.block_entities.generation(&pos) == Some(generation) {
-                self.notify_block_entity_load_additional(pos);
+        while let Some((pos, generation)) = lp.common.lv.world.block_entities.next_data_load() {
+            if lp.common.lv.world.block_entities.generation(&pos) == Some(generation) {
+                self.notify_block_entity_load_additional(lp, pos);
             }
         }
     }

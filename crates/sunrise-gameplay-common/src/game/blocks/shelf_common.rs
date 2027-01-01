@@ -10,15 +10,19 @@ use sunrise_world::level::hit_slot;
 
 impl crate::game::CommonGame<'_> {
     /// Slot, facing, and powered flag for a click on a shelf's front face.
-    pub fn shelf_hit(&self, hit: &Hit) -> Option<(usize, Direction, bool)> {
+    pub fn shelf_hit(
+        &self,
+        lp: &crate::game::CommonTurn,
+        hit: &Hit,
+    ) -> Option<(usize, Direction, bool)> {
         let p = hit.pos;
         if !matches!(
-            self.world.block_entities.get(&(p[0], p[1], p[2])),
+            lp.lv.world.block_entities.get(&(p[0], p[1], p[2])),
             Some(BlockEntity::Shelf(_))
         ) {
             return None;
         }
-        let state = self.world.block(p[0], p[1], p[2]);
+        let state = lp.lv.world.block(p[0], p[1], p[2]);
         let data = self.pack.assets.registry.state(state)?;
         let facing = data
             .properties

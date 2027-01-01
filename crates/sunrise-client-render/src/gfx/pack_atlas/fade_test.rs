@@ -178,8 +178,8 @@ fn terrain_fade_reaches_pack_pixels_through_real_instances() {
         }
     }
     eprintln!("terrain fade pack-to-pixel cases executed: {count}");
-    // 2 requests x (3 instanced programs + 3 flat + flat shadow with a geometry stage) x 6 cases.
-    assert_eq!(count, 84);
+    // 2 requests x (3 instanced programs + 3 flat + flat shadow with a geometry stage) x 7 cases.
+    assert_eq!(count, 98);
 }
 
 /// `sunriseTier`: the HDR tier the mesher marks a light source's faces with (`mesher::emitting`),

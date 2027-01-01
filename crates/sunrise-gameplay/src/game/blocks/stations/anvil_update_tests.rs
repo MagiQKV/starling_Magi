@@ -46,40 +46,45 @@ fn a_mods_anvil_menu_runs_the_anvil_update_listeners() {
     let mods = vec![ModEntry::new("recipes", Box::new(Recipes(heard.clone())))].into();
     mod_platform::testing::with_mods(mods, || {
         crate::game::native_entity_refs::tests::with_game(|game| {
-            let (player, ..) = crate::game::native_server::fake_action_tests::fake(game, None, 0);
-            heard.lock().unwrap().player = Some(player);
-            let left = ApiStack::of(mod_api::__private::item_key("minecraft:iron_sword").unwrap());
-            let inputs = |name| AnvilUpdateInputs {
-                left: &left,
-                right: None,
-                name: Some(name),
-                vanilla_output: None,
-                vanilla_xp_cost: 3,
-                vanilla_material_cost: 1,
-            };
-            let edits = player.anvil_update(game, [7, 64, 7], &inputs("upgraded"));
-            assert_eq!(
-                heard.lock().unwrap().calls.len(),
-                1,
-                "the listener ran once"
-            );
-            assert_eq!(
-                edits,
-                Some(AnvilUpdateEdits {
-                    output: StackResult::Set(Some(left.clone())),
-                    xp_cost: 6,
-                    material_cost: 0,
-                })
-            );
-            assert_eq!(
-                player.anvil_update(game, [7, 64, 7], &inputs("cancel")),
-                None
-            );
-            assert_eq!(
-                heard.lock().unwrap().calls,
-                [(2, [7, 64, 7], None), (2, [7, 64, 7], None)],
-                "the player and position reach the listener; an inner call declines"
-            );
+            use sunrise_gameplay_common::game::SideGame as _;
+            game.with_turn(|game, lp| {
+                let (player, ..) =
+                    crate::game::native_server::fake_action_tests::fake(game, lp, None, 0);
+                heard.lock().unwrap().player = Some(player);
+                let left =
+                    ApiStack::of(mod_api::__private::item_key("minecraft:iron_sword").unwrap());
+                let inputs = |name| AnvilUpdateInputs {
+                    left: &left,
+                    right: None,
+                    name: Some(name),
+                    vanilla_output: None,
+                    vanilla_xp_cost: 3,
+                    vanilla_material_cost: 1,
+                };
+                let edits = player.anvil_update(&mut game.at(lp), [7, 64, 7], &inputs("upgraded"));
+                assert_eq!(
+                    heard.lock().unwrap().calls.len(),
+                    1,
+                    "the listener ran once"
+                );
+                assert_eq!(
+                    edits,
+                    Some(AnvilUpdateEdits {
+                        output: StackResult::Set(Some(left.clone())),
+                        xp_cost: 6,
+                        material_cost: 0,
+                    })
+                );
+                assert_eq!(
+                    player.anvil_update(&mut game.at(lp), [7, 64, 7], &inputs("cancel")),
+                    None
+                );
+                assert_eq!(
+                    heard.lock().unwrap().calls,
+                    [(2, [7, 64, 7], None), (2, [7, 64, 7], None)],
+                    "the player and position reach the listener; an inner call declines"
+                );
+            });
         });
     });
 }

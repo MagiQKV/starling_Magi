@@ -62,7 +62,7 @@ impl Group {
 pub(in crate::game) struct InstanceGroupStorage {
     next: u64,
     groups: Vec<Option<Group>>,
-    retired: sunrise_client::fast_hash::FxHashMap<u64, Group>,
+    retired: sunrise_client::fast_hash::FxHashMap<u64, Group>, // LOOKUP
 }
 impl InstanceGroupStorage {
     #[cfg(test)]
@@ -79,7 +79,7 @@ impl InstanceGroupStorage {
     }
     pub(in crate::game::client_side) fn retire_disabled(
         &mut self,
-        disabled: &std::collections::BTreeSet<String>,
+        disabled: &std::collections::BTreeSet<String>, // LOOKUP
     ) {
         for slot in &mut self.groups {
             if slot
@@ -121,63 +121,77 @@ impl InstanceGroupStorage {
     }
 }
 
-impl InstanceGroups for ClientGame<'_> {
-    fn create_group(&self, model: ModelRef, capacity: u32) -> Result<InstanceGroupRef, GroupError> {
-        let fields = model.fields();
-        if fields.generation != self.client.standalone_geometry.generation() {
-            return Err(GroupError::Model(mod_api::ModelError::StaleModel));
+macro_rules! impl_instance_groups {
+    ($view:ty) => {
+        impl InstanceGroups for $view {
+            fn create_group(
+                &self,
+                model: ModelRef,
+                capacity: u32,
+            ) -> Result<InstanceGroupRef, GroupError> {
+                let fields = model.fields();
+                if fields.generation != self.g.client.standalone_geometry.generation() {
+                    return Err(GroupError::Model(mod_api::ModelError::StaleModel));
+                }
+                self.g
+                    .client
+                    .standalone_geometry
+                    .instance_slot(fields.slot)
+                    .ok_or(GroupError::Model(mod_api::ModelError::UnknownModel))?;
+                let owner = mod_api::content::crash::current_native_mod();
+                let mut storage = self.g.client.instance_groups.borrow_mut();
+                self.g
+                    .client
+                    .prepared_model_draws
+                    .borrow_mut()
+                    .reserve((capacity as usize).min(16_384));
+                storage.next = storage
+                    .next
+                    .checked_add(1)
+                    .expect("instance group epoch exhausted");
+                let mut group = Group {
+                    generation: storage.next,
+                    owner,
+                    submitted: false,
+                    model,
+                    copies: vec![ModelInstance::at([0.0; 3], 0xFFFF_FFFF); capacity as usize],
+                    len: 0,
+                    transform: Mat4::IDENTITY,
+                    composed: vec![ModelInstance::at([0.0; 3], 0xFFFF_FFFF); capacity as usize],
+                    records: vec![
+                        PreparedModelInstance::new(
+                            Mat4::IDENTITY,
+                            DVec3::ZERO,
+                            DVec3::ZERO,
+                            [1.0; 4],
+                            0
+                        );
+                        capacity as usize
+                    ],
+                    #[cfg(test)]
+                    converted_bytes: 0,
+                };
+                group.rewrite(0..capacity as usize);
+                let index = storage
+                    .groups
+                    .iter()
+                    .position(Option::is_none)
+                    .unwrap_or(storage.groups.len());
+                let handle =
+                    mod_api::__private::built::instance_group_ref(group.generation, index as u32);
+                if index == storage.groups.len() {
+                    storage.groups.push(Some(group));
+                } else {
+                    storage.groups[index] = Some(group);
+                }
+                Ok(handle)
+            }
         }
-        self.client
-            .standalone_geometry
-            .instance_slot(fields.slot)
-            .ok_or(GroupError::Model(mod_api::ModelError::UnknownModel))?;
-        let owner = mod_api::content::crash::current_native_mod();
-        let mut storage = self.client.instance_groups.borrow_mut();
-        self.client
-            .prepared_model_draws
-            .borrow_mut()
-            .reserve((capacity as usize).min(16_384));
-        storage.next = storage
-            .next
-            .checked_add(1)
-            .expect("instance group epoch exhausted");
-        let mut group = Group {
-            generation: storage.next,
-            owner,
-            submitted: false,
-            model,
-            copies: vec![ModelInstance::at([0.0; 3], 0xFFFF_FFFF); capacity as usize],
-            len: 0,
-            transform: Mat4::IDENTITY,
-            composed: vec![ModelInstance::at([0.0; 3], 0xFFFF_FFFF); capacity as usize],
-            records: vec![
-                PreparedModelInstance::new(
-                    Mat4::IDENTITY,
-                    DVec3::ZERO,
-                    DVec3::ZERO,
-                    [1.0; 4],
-                    0
-                );
-                capacity as usize
-            ],
-            #[cfg(test)]
-            converted_bytes: 0,
-        };
-        group.rewrite(0..capacity as usize);
-        let index = storage
-            .groups
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or(storage.groups.len());
-        let handle = mod_api::__private::built::instance_group_ref(group.generation, index as u32);
-        if index == storage.groups.len() {
-            storage.groups.push(Some(group));
-        } else {
-            storage.groups[index] = Some(group);
-        }
-        Ok(handle)
-    }
+    };
 }
+
+impl_instance_groups!(crate::game::client_side::ClientAt<'_, '_>);
+impl_instance_groups!(crate::game::client_side::ClientAtRef<'_, '_>);
 
 impl ClientGame<'_> {
     pub(in crate::game) fn instance_group_write(
@@ -450,13 +464,14 @@ impl ClientGame<'_> {
     /// (`ClientRenderClientHost::prepare_item`).
     pub(in crate::game) fn prepare_item(
         &self,
+        lp: &crate::game::ClientTurn,
         stack: &sunrise_items::items::ItemStack,
         display: ItemDisplayContext,
         seed: i32,
     ) -> Result<PreparedItemRef, ModelError> {
         let display = sunrise_gameplay_common::game::api_values::engine_display_context(display)
             .ok_or(ModelError::UnknownModel)?;
-        let state = self.resolve_item(stack, display, None, seed);
+        let state = self.resolve_item(lp, stack, display, None, seed);
         if state.is_empty() {
             return Err(ModelError::UnknownModel);
         }
@@ -491,13 +506,14 @@ impl ClientGame<'_> {
     /// (`BlockEntityDrawContext::prepared_item`).
     pub(in crate::game) fn native_draw_prepared_item(
         &self,
+        lp: &crate::game::ClientTurn,
         draw: &mut BlockEntityDraw<'_>,
         handle: PreparedItemRef,
     ) -> Result<(), ModelError> {
         let resource_generation = self.client.standalone_geometry.generation();
         let storage = self.client.prepared_items.borrow();
         let entry = prepared_item(&storage, handle, resource_generation)?;
-        self.submit_draw_item(draw, &entry.state, true);
+        self.submit_draw_item(lp, draw, &entry.state, true);
         Ok(())
     }
 }
@@ -533,7 +549,7 @@ impl<T> OwnedSlots<T> {
 
     pub(in crate::game) fn retire_disabled(
         &mut self,
-        disabled: &std::collections::BTreeSet<String>,
+        disabled: &std::collections::BTreeSet<String>, // LOOKUP
     ) {
         for slot in &mut self.slots {
             if slot

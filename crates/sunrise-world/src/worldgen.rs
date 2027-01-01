@@ -1,5 +1,6 @@
 //! Version-specific noise, density registry and terrain-router JSON decoding.
 //! Complete terrain generation remains pending.
+pub mod additions;
 pub mod anchor;
 pub mod aquifer;
 pub mod bamboo;

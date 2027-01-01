@@ -176,11 +176,12 @@ impl crate::game::ServerGame<'_> {
     /// EntityArgument.getEntity / getPlayer.
     pub(in crate::game) fn one_entity(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         ctx: &Context,
         name: &str,
         player: bool,
     ) -> R<Target> {
-        Ok(self.entities(ctx, name, player)?[0])
+        Ok(self.entities(lp, ctx, name, player)?[0])
     }
 
     // ---- /spectate ------------------------------------------------------
@@ -188,14 +189,22 @@ impl crate::game::ServerGame<'_> {
     // ---- /waypoint ------------------------------------------------------
 
     /// `LivingEntity.onAttributeUpdated`: change the manager's tracked set.
-    pub(in crate::game::server_side) fn update_waypoint_transmitter(&mut self, target: Target) {
-        let on = self.transmit_range(target) > 0.0;
-        self.set_waypoint_transmitter(target, on);
+    pub(in crate::game::server_side) fn update_waypoint_transmitter(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        target: Target,
+    ) {
+        let on = self.transmit_range(lp, target) > 0.0;
+        self.set_waypoint_transmitter(lp, target, on);
     }
 
     /// `WaypointArgument.getWaypoint`.
-    pub(in crate::game) fn waypoint_arg(&mut self, ctx: &Context) -> R<Target> {
-        let t = self.one_entity(ctx, "waypoint", false)?;
+    pub(in crate::game) fn waypoint_arg(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<Target> {
+        let t = self.one_entity(lp, ctx, "waypoint", false)?;
         if !self.is_living(t) {
             return Err(err("argument.waypoint.invalid", &[]));
         }
@@ -204,15 +213,20 @@ impl crate::game::ServerGame<'_> {
     pub(in crate::game) fn is_living(&self, t: Target) -> bool {
         matches!(t, Target::Player | Target::Mob(_) | Target::Stand(_))
     }
-    pub(in crate::game::server_side) fn cmd_waypoint(&mut self, id: &str, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_waypoint(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        ctx: &Context,
+    ) -> R<i32> {
         if id == "waypoint.list" {
-            let dimension = self.common.dim.id();
-            let waypoints = self.waypoint_transmitters();
+            let dimension = lp.common.lv.dim().id();
+            let waypoints = self.waypoint_transmitters(lp);
             if waypoints.is_empty() {
-                self.feedback(Text::translate(
-                    "commands.waypoint.list.empty",
-                    &[Text::literal(dimension)],
-                ));
+                self.feedback(
+                    lp,
+                    Text::translate("commands.waypoint.list.empty", &[Text::literal(dimension)]),
+                );
                 return Ok(0);
             }
             let mut names = Text::empty();
@@ -221,10 +235,10 @@ impl crate::game::ServerGame<'_> {
                     names.push(", ");
                 }
                 let pos = self
-                    .target_position(*t)
+                    .target_position(lp, *t)
                     .unwrap_or_default()
                     .map(|v| v.floor() as i32);
-                let color = self.waypoint_icon(*t).color.unwrap_or(-1) as u32 & 0xFF_FFFF;
+                let color = self.waypoint_icon(lp, *t).color.unwrap_or(-1) as u32 & 0xFF_FFFF;
                 let style = Style {
                     color: Some(color),
                     click: Some(text::ClickEvent::SuggestCommand(format!(
@@ -253,19 +267,22 @@ impl crate::game::ServerGame<'_> {
                         n.push(sunrise_game_data::scoreboard::comp_text(&team.suffix));
                         n
                     }
-                    _ => self.target_name(*t),
+                    _ => self.target_name(lp, *t),
                 };
                 names.push(name.with_style(&style));
             }
             let n = waypoints.len() as i32;
-            self.feedback(Text::translate(
-                "commands.waypoint.list.success",
-                &[num(n), Text::literal(dimension), names],
-            ));
+            self.feedback(
+                lp,
+                Text::translate(
+                    "commands.waypoint.list.success",
+                    &[num(n), Text::literal(dimension), names],
+                ),
+            );
             return Ok(n);
         }
-        let t = self.waypoint_arg(ctx)?;
-        let mut icon = self.waypoint_icon(t);
+        let t = self.waypoint_arg(lp, ctx)?;
+        let mut icon = self.waypoint_icon(lp, t);
         let style_literal = ctx.literals.iter().any(|l| l == "style");
         let message = if style_literal {
             icon.style = if ctx.literals.iter().any(|l| l == "reset") {
@@ -300,23 +317,28 @@ impl crate::game::ServerGame<'_> {
                 &[Text::colored(name, rgb)],
             )
         };
-        self.set_waypoint_icon(t, icon);
-        self.feedback(message);
+        self.set_waypoint_icon(lp, t, icon);
+        self.feedback(lp, message);
         Ok(0)
     }
 
     // ---- /dialog --------------------------------------------------------
 
-    pub(in crate::game::server_side) fn cmd_dialog(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        let targets = self.entities(ctx, "targets", true)?;
+    pub(in crate::game::server_side) fn cmd_dialog(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        ctx: &Context,
+    ) -> R<i32> {
+        let targets = self.entities(lp, ctx, "targets", true)?;
         let n = targets.len() as i32;
         if id == "dialog.show" {
             let Some(Arg::Resource(dialog)) = ctx.get("dialog").cloned() else {
                 return Ok(0);
             };
-            self.show_dialog_to(&targets, &dialog);
+            self.show_dialog_to(lp, &targets, &dialog);
         } else {
-            self.clear_dialog_to(&targets);
+            self.clear_dialog_to(lp, &targets);
         }
         let (single, multiple) = if id == "dialog.show" {
             (
@@ -330,11 +352,11 @@ impl crate::game::ServerGame<'_> {
             )
         };
         let message = if n == 1 {
-            Text::translate(single, &[self.target_name(targets[0])])
+            Text::translate(single, &[self.target_name(lp, targets[0])])
         } else {
             Text::translate(multiple, &[num(n)])
         };
-        self.feedback(message);
+        self.feedback(lp, message);
         Ok(n)
     }
 
@@ -342,31 +364,38 @@ impl crate::game::ServerGame<'_> {
 
     pub(in crate::game::server_side) fn cmd_posteffect(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: &str,
         ctx: &Context,
     ) -> R<i32> {
         if id == "posteffect.list" {
-            let t = self.one_entity(ctx, "target", true)?;
-            let name = self.target_name(t);
-            let effects = self.post_effects_of(t);
+            let t = self.one_entity(lp, ctx, "target", true)?;
+            let name = self.target_name(lp, t);
+            let effects = self.post_effects_of(lp, t);
             if effects.is_empty() {
-                self.feedback(Text::translate("commands.posteffect.list.empty", &[name]));
+                self.feedback(
+                    lp,
+                    Text::translate("commands.posteffect.list.empty", &[name]),
+                );
             } else {
-                self.feedback(Text::translate(
-                    "commands.posteffect.list.success",
-                    &[name, num(effects.len()), Text::literal(effects.join(", "))],
-                ));
+                self.feedback(
+                    lp,
+                    Text::translate(
+                        "commands.posteffect.list.success",
+                        &[name, num(effects.len()), Text::literal(effects.join(", "))],
+                    ),
+                );
             }
             return Ok(effects.len() as i32);
         }
-        let targets = self.entities(ctx, "targets", true)?;
+        let targets = self.entities(lp, ctx, "targets", true)?;
         let effect = match ctx.get("posteffect") {
             Some(Arg::Resource(s)) => s.clone(),
             _ => String::new(),
         };
         let mut changed: Vec<Target> = Vec::new();
         for t in &targets {
-            let done = self.change_post_effects(*t, |list| match id {
+            let done = self.change_post_effects(lp, *t, |list| match id {
                 // ServerPlayer.addPostEffect.
                 "posteffect.add" => {
                     if list.contains(&effect) {
@@ -400,21 +429,21 @@ impl crate::game::ServerGame<'_> {
         let message = match (key, n) {
             ("clear", 1) => Text::translate(
                 "commands.posteffect.clear.success.single",
-                &[self.target_name(changed[0])],
+                &[self.target_name(lp, changed[0])],
             ),
             ("clear", _) => {
                 Text::translate("commands.posteffect.clear.success.multiple", &[num(n)])
             }
             (_, 1) => Text::translate(
                 &format!("commands.posteffect.{key}.success.single"),
-                &[effect_text, self.target_name(changed[0])],
+                &[effect_text, self.target_name(lp, changed[0])],
             ),
             _ => Text::translate(
                 &format!("commands.posteffect.{key}.success.multiple"),
                 &[effect_text, num(n)],
             ),
         };
-        self.feedback(message);
+        self.feedback(lp, message);
         Ok(n)
     }
 
@@ -422,25 +451,33 @@ impl crate::game::ServerGame<'_> {
 
     /// `TestCommand`: running, resetting and clearing tests is
     /// `test_runs`; `locate`, `pos` and `create` are `test_locate`.
-    pub(in crate::game::server_side) fn cmd_test(&mut self, id: &str, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_test(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: &str,
+        ctx: &Context,
+    ) -> R<i32> {
         match id {
             "test.run" | "test.run.found" | "test.clear" | "test.stop" => {
-                self.cmd_test_runs(id, ctx)
+                self.cmd_test_runs(lp, id, ctx)
             }
-            "test.verify" => self.test_verify(ctx),
-            "test.create" => self.test_create(ctx),
-            "test.locate" => self.test_locate(ctx),
-            _ => self.test_show_pos(ctx),
+            "test.verify" => self.test_verify(lp, ctx),
+            "test.create" => self.test_create(lp, ctx),
+            "test.locate" => self.test_locate(lp, ctx),
+            _ => self.test_show_pos(lp, ctx),
         }
     }
     /// `Entity.pick(10, 1, false)`: the first non-air block on the view ray,
     /// else the block at the ray's end.
-    pub(in crate::game::server_side) fn test_pick_block(&self) -> [i32; 3] {
+    pub(in crate::game::server_side) fn test_pick_block(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) -> [i32; 3] {
         use sunrise_core::{
             geometry::{Vec3, traverse_blocks},
             position::BlockPos,
         };
-        let Some(p) = self.common.player.as_ref() else {
+        let Some(p) = lp.common.pl.player.as_ref() else {
             return [0; 3];
         };
         let eye = Vec3::new(
@@ -449,8 +486,8 @@ impl crate::game::ServerGame<'_> {
             p.position.z,
         );
         let (yaw, pitch) = (
-            f64::from(self.common.yaw).to_radians(),
-            f64::from(self.common.pitch).to_radians(),
+            f64::from(lp.common.pl.yaw).to_radians(),
+            f64::from(lp.common.pl.pitch).to_radians(),
         );
         let dir = [
             -yaw.sin() * pitch.cos(),
@@ -463,7 +500,7 @@ impl crate::game::ServerGame<'_> {
             eye.z + dir[2] * 10.0,
         );
         let hit = traverse_blocks(eye, end, 256, |b: BlockPos| {
-            let state = self.common.world.block(b.x, b.y, b.z);
+            let state = lp.common.lv.world.block(b.x, b.y, b.z);
             (!self.common.res.facts().is_air(state)).then_some([b.x, b.y, b.z])
         });
         hit.ok().flatten().unwrap_or([
@@ -477,13 +514,17 @@ impl crate::game::ServerGame<'_> {
 
     /// `KickCommand.kickPlayers`: only guests of a published world can be
     /// kicked; the owner never.
-    pub(in crate::game::server_side) fn cmd_kick(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_kick(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let selector = match ctx.get("targets") {
             Some(Arg::Entity(s)) => Some(s.clone()),
             _ => None,
         };
         // EntityArgument.getPlayers runs before the published check.
-        let host = self.entities(ctx, "targets", true).unwrap_or_default();
+        let host = self.entities(lp, ctx, "targets", true).unwrap_or_default();
         let guests: Vec<(u32, String)> = match (&self.server.lan, &selector) {
             (Some(lan), Some(s)) => lan
                 .hub
@@ -512,7 +553,7 @@ impl crate::game::ServerGame<'_> {
             _ => None,
         };
         let reason = match &reason_raw {
-            Some(raw) => self.expand_selectors(raw),
+            Some(raw) => self.expand_selectors(lp, raw),
             None => Text::translate("multiplayer.disconnect.kicked", &[]),
         };
         let tag = match &reason_raw {
@@ -527,10 +568,13 @@ impl crate::game::ServerGame<'_> {
             if let Some(lan) = self.server.lan.as_mut() {
                 lan.hub.kick(conn, tag.clone());
             }
-            self.feedback(Text::translate(
-                "commands.kick.success",
-                &[Text::literal(name), reason.clone()],
-            ));
+            self.feedback(
+                lp,
+                Text::translate(
+                    "commands.kick.success",
+                    &[Text::literal(name), reason.clone()],
+                ),
+            );
             count += 1;
         }
         if count == 0 {
@@ -547,6 +591,7 @@ impl crate::game::ServerGame<'_> {
     /// sent with `sendSuccess(..., false)`.
     pub(in crate::game::server_side) fn report_resolved_profile(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         message_id: &str,
         argument: Text,
         profile: &ResolvedProfile,
@@ -603,13 +648,17 @@ impl crate::game::ServerGame<'_> {
             &[head.with_color(text::WHITE)],
             ClickEvent::CopyToClipboard(encoded_component),
         ));
-        self.feedback_unbroadcast(Text::translate(message_id, &[argument, clickable]));
+        self.feedback_unbroadcast(lp, Text::translate(message_id, &[argument, clickable]));
     }
 
     // ---- /publish, /unpublish -------------------------------------------
 
     /// `PublishCommand.publish` with `IntegratedServer.publishServer`.
-    pub(in crate::game::server_side) fn cmd_publish(&mut self, ctx: &Context) -> R<i32> {
+    pub(in crate::game::server_side) fn cmd_publish(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        ctx: &Context,
+    ) -> R<i32> {
         let allow = matches!(ctx.get("allowCommands"), Some(Arg::Bool(true)));
         let port = match ctx.get("port") {
             Some(Arg::Int(p)) => *p,
@@ -639,7 +688,7 @@ impl crate::game::ServerGame<'_> {
             force_game_mode: false,
         };
         // A dedicated server is open from the start (`published` above).
-        let started = self.serving() && self.publish(settings).is_ok();
+        let started = self.serving() && self.publish(lp, settings).is_ok();
         if !started {
             return Err(err("commands.publish.failed", &[]));
         }
@@ -649,17 +698,23 @@ impl crate::game::ServerGame<'_> {
             hover: Some(std::sync::Arc::new(Text::translate("chat.copy.click", &[]))),
             ..Style::default()
         });
-        self.feedback(Text::translate(
-            "commands.publish.started.lan",
-            &[Text::translate("chat.square_brackets", &[link])],
-        ));
+        self.feedback(
+            lp,
+            Text::translate(
+                "commands.publish.started.lan",
+                &[Text::translate("chat.square_brackets", &[link])],
+            ),
+        );
         Ok(port)
     }
-    pub(in crate::game::server_side) fn cmd_unpublish(&mut self) -> R<i32> {
-        if !self.unpublish() {
+    pub(in crate::game::server_side) fn cmd_unpublish(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> R<i32> {
+        if !self.unpublish(lp) {
             return Err(err("commands.unpublish.notPublished", &[]));
         }
-        self.feedback(Text::translate("commands.unpublish.success", &[]));
+        self.feedback(lp, Text::translate("commands.unpublish.success", &[]));
         Ok(1)
     }
 
@@ -668,6 +723,7 @@ impl crate::game::ServerGame<'_> {
     /// The tracer's `[F]`/`[C]` lines for one function, running its commands.
     pub(in crate::game::server_side) fn trace_function(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         id: &str,
         lines: &[String],
         depth: usize,
@@ -677,11 +733,11 @@ impl crate::game::ServerGame<'_> {
         out.push_str(&format!("{}[F] {id} size={}\n", indent(depth), lines.len()));
         let source = super::execute::Source {
             silent: true,
-            ..self.player_source()
+            ..self.player_source(lp)
         };
         for line in lines {
             out.push_str(&format!("{}[C] {line}", indent(depth + 1)));
-            match self.execute_line(line, source.clone()) {
+            match self.execute_line(lp, line, source.clone()) {
                 Ok(v) => out.push_str(&format!(" -> {v}\n")),
                 Err(e) => {
                     out.push('\n');
@@ -696,17 +752,23 @@ impl crate::game::ServerGame<'_> {
     /// `ServerPlayer.openDialog` for every target of `/dialog show`: a guest
     /// is sent `ClientboundShowDialogPacket`, the window's own player opens
     /// the dialog on its screen.
-    pub(in crate::game) fn show_dialog_to(&mut self, targets: &[Target], dialog: &str) {
+    pub(in crate::game) fn show_dialog_to(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        targets: &[Target],
+        dialog: &str,
+    ) {
         let Some(holder) = self.dialog_holder(dialog) else {
             return;
         };
-        self.send_dialog(targets, &holder);
+        self.send_dialog(lp, targets, &holder);
     }
     /// `ServerPlayer.openDialog` for the dialog of a `show_dialog` click
     /// event (a sign's): a registry id or the dialog itself, opened for the
     /// player the game acts for.
     pub(in crate::game::server_side) fn show_click_dialog(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         dialog: &sunrise_core::nbt::Tag,
     ) {
         let holder = match dialog {
@@ -714,13 +776,13 @@ impl crate::game::ServerGame<'_> {
             direct => Some(DialogHolder::Direct(direct.clone())),
         };
         if let Some(holder) = holder {
-            self.send_dialog(&[Target::Player], &holder);
+            self.send_dialog(lp, &[Target::Player], &holder);
         }
     }
     /// `ServerPlayer.openDialog`'s dialog: an entry of the `minecraft:dialog`
     /// registry, or the dialog an inline `ResourceOrIdArgument` carries.
     pub(in crate::game) fn dialog_holder(&self, dialog: &str) -> Option<DialogHolder> {
-        let text = dialog.trim();
+        let text = dialog.trim(); // java-string: command arg, not vanilla
         if text.starts_with('{') {
             return sunrise_command::snbt::parse_fully(text)
                 .ok()

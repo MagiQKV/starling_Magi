@@ -27,7 +27,7 @@ impl ScreenshotWrite {
 
 #[cfg(feature = "client")]
 impl ClientGame<'_> {
-    pub(in crate::game) fn poll_screenshot_writes(&mut self) {
+    pub(in crate::game) fn poll_screenshot_writes(&mut self, lp: &mut crate::game::ClientTurn) {
         let mut index = 0;
         while index < self.client.chat_ui.screenshot_writes.len() {
             let Some((path, result)) = self.client.chat_ui.screenshot_writes[index]
@@ -44,7 +44,7 @@ impl ClientGame<'_> {
                     .screenshot_messages
                     .retain(|path| *path != write.save.original);
                 self.client.chat_ui.screenshot_messages.insert(0, path);
-                self.finish_screenshot(&result, write.message);
+                self.finish_screenshot(lp, &result, write.message);
             } else if let Err(error) = result {
                 log::warn!("Sunrise: couldn't save the world icon: {error}");
             }

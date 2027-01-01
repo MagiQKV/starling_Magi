@@ -1152,7 +1152,11 @@ mod tests {
     #[test]
     fn an_entity_stream_follows_its_entity_and_stops_when_untracked() {
         let rig = Rig::new();
-        let entity = mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 7);
+        let entity = mod_api::EntityRef::new(
+            mod_api::WorldEpoch::new(1),
+            mod_api::EntityId::new(7).unwrap(),
+            mod_api::Incarnation::ENTITY,
+        );
         let entity_spec = spec().with_placement(StreamPlacement::Entity(entity));
         assert_eq!(
             rig.open_at_entity("mod", &entity_spec, None).err(),
@@ -1199,7 +1203,11 @@ mod tests {
     #[test]
     fn a_newer_placement_is_never_overwritten_by_an_older_entity_resolution() {
         let rig = Rig::new();
-        let entity = mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 7);
+        let entity = mod_api::EntityRef::new(
+            mod_api::WorldEpoch::new(1),
+            mod_api::EntityId::new(7).unwrap(),
+            mod_api::Incarnation::ENTITY,
+        );
         let heard = |follow_after: bool| {
             let stream = rig
                 .open_at_entity(
@@ -1231,7 +1239,11 @@ mod tests {
         use std::{sync::mpsc::sync_channel, thread};
 
         let rig = Rig::new();
-        let entity = EntityRef::new(mod_api::WorldEpoch::new(1), 7);
+        let entity = EntityRef::new(
+            mod_api::WorldEpoch::new(1),
+            mod_api::EntityId::new(7).unwrap(),
+            mod_api::Incarnation::ENTITY,
+        );
         let stream = rig
             .open_at_entity(
                 "mod",
@@ -1362,7 +1374,11 @@ mod tests {
             std::path::PathBuf::from("/nonexistent/sunrise-test-audio"),
         ));
         audio.backend_live_for_bench();
-        let entity = mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 7);
+        let entity = mod_api::EntityRef::new(
+            mod_api::WorldEpoch::new(1),
+            mod_api::EntityId::new(7).unwrap(),
+            mod_api::Incarnation::ENTITY,
+        );
         let stream = audio
             .open_stream(
                 "mod",

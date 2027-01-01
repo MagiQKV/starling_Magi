@@ -35,20 +35,28 @@ pub(crate) mod player_leave_tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_guests(|game| {
-                game.server.world_root = game.server.save.0.root.clone();
-                game.options.dedicated = Some(Vec::new());
-                game.native_level_opened(Dim::Overworld);
-                game.world
-                    .chunks
-                    .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                game.with_turn(|game, lp| {
+                    game.server
+                        .session
+                        .install_fixture_root(lp.lv.save.0.root.clone());
+                    game.options.dedicated = Some(Vec::new());
+                    game.native_level_opened(lp, Dim::Overworld);
+                    lp.common
+                        .lv
+                        .world
+                        .chunks
+                        .insert((0, 0), Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)));
+                });
                 prepare(game);
-                let shared = &game.server.lan.as_ref().unwrap().hub.lan.shared;
-                shared
-                    .events
-                    .send(NetEvent::Left(12, "Disconnected".into()))
-                    .unwrap();
-                game.tick_lan_packets();
-                let told = std::mem::take(&mut *heard.lock().unwrap());
+                let told = game.with_turn(|game, lp| {
+                    let shared = &game.server.lan.as_ref().unwrap().hub.lan.shared;
+                    shared
+                        .events
+                        .send(NetEvent::Left(12, "Disconnected".into()))
+                        .unwrap();
+                    game.tick_lan_ingress(lp);
+                    std::mem::take(&mut *heard.lock().unwrap())
+                });
                 check(game, told);
             });
         });
@@ -69,12 +77,13 @@ pub(crate) mod player_leave_tests {
             |game| {
                 if credits {
                     // ServerPlayer.showEndCredits: out of the level, still joined.
-                    game.server
+                    let server = &mut game.server;
+                    server
                         .lan
                         .as_mut()
                         .unwrap()
                         .hub
-                        .remove_player_for_respawn(0);
+                        .remove_player_for_respawn(0, &mut server.players);
                 }
             },
             |game, told| {
@@ -97,10 +106,19 @@ pub(crate) mod player_leave_tests {
                 assert_eq!(game.guest_index(12), None);
                 let mut saved = guest(12);
                 saved.uuid = 12;
-                assert!(playerdata::load(&mut saved, &game.server.world_root));
+                let mut record = sunrise_gameplay::game::server_side::PlayerRecord::for_guest();
+                let mut loaded = sunrise_mod_runtime::attachments::ResidentAttachments::default();
+                let (parts, mut body, mut progress, mode) = record.all(&mut loaded);
+                assert!(playerdata::load(
+                    &mut saved,
+                    parts,
+                    &mut body,
+                    &mut progress,
+                    mode,
+                    &game.server.session.fixture_root_path()
+                ));
                 let attachments = Tag::Compound(
-                    saved
-                        .attachments
+                    loaded
                         .try_to_nbt(sunrise_mod_runtime::attachments::CodecContext::empty())
                         .unwrap(),
                 );
@@ -113,7 +131,7 @@ pub(crate) mod player_leave_tests {
                     Some(&Tag::Int(77))
                 );
                 if !credits {
-                    assert_eq!(saved.health, 7.0);
+                    assert_eq!(record.body_view().body.health(), 7.0);
                 }
             },
         );

@@ -1,11 +1,12 @@
 //! Engine registration and vanilla resource conversion for model layers.
 use super::Part;
+use crate::fast_hash::FxHashMap;
 use crate::mobs_render::EntityModelValidationError;
 use mod_api::{
     __private::game::LayerDefinitionRegistration, Answered, LayerDefinition, ModelPart,
     ModelPolygon, ModelVertex, PartPose,
 };
-use std::{collections::HashMap, path::Path, sync::OnceLock};
+use std::{path::Path, sync::OnceLock};
 
 /// A vanilla layer's part tree from `entity-models.json`.
 pub fn from_part(part: &Part) -> ModelPart {
@@ -33,7 +34,7 @@ pub fn from_part(part: &Part) -> ModelPart {
     ModelPart::new(polygons, children, pose)
 }
 
-static REGISTERED: OnceLock<HashMap<String, LayerDefinition>> = OnceLock::new();
+static REGISTERED: OnceLock<FxHashMap<String, LayerDefinition>> = OnceLock::new(); // LOOKUP
 
 #[derive(Debug)]
 pub enum RegistrationError {
@@ -93,7 +94,7 @@ pub fn register(
 pub fn register_into(
     layers: Vec<Answered<LayerDefinitionRegistration>>,
     vanilla_root: &Path,
-    slot: &OnceLock<HashMap<String, LayerDefinition>>,
+    slot: &OnceLock<FxHashMap<String, LayerDefinition>>, // LOOKUP
 ) -> Result<(), RegistrationError> {
     let doc = super::EntityModelDocument::load(vanilla_root).map_err(|error| {
         match error.downcast::<EntityModelValidationError>() {
@@ -109,7 +110,7 @@ pub fn register_into(
         }
     })?;
     let mut order: Vec<&str> = Vec::new();
-    let mut staged: HashMap<&str, &Answered<LayerDefinitionRegistration>> = HashMap::new();
+    let mut staged: FxHashMap<&str, &Answered<LayerDefinitionRegistration>> = FxHashMap::default(); // LOOKUP
     for entry in &layers {
         let id = entry.answer.id.as_str();
         if !is_layer_id(id) {
@@ -132,7 +133,7 @@ pub fn register_into(
         log::warn!("model layers were registered already; these are left out");
         return Ok(());
     }
-    let mut definitions = HashMap::new();
+    let mut definitions = FxHashMap::default(); // LOOKUP
     for id in order {
         let entry = staged[id];
         if let Some(definition) = entry.answer.build(entry.mod_id) {
@@ -205,7 +206,7 @@ mod tests {
 
         let dir = scratch_dir("freeze");
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let slot: OnceLock<HashMap<String, LayerDefinition>> = OnceLock::new();
+        let slot: OnceLock<FxHashMap<String, LayerDefinition>> = OnceLock::new();
         let registered = |id: &str| slot.get().and_then(|map| map.get(id));
 
         // Missing, invalid, non-object, and empty entity-models.json fail closed before publishing.

@@ -278,12 +278,12 @@ pub struct Raid {
     pub status: Status,
     pub center: [i32; 3],
     /// `heroesOfTheVillage`, in Java HashSet traversal order.
-    heroes: JavaHashSet<JavaUuid>,
+    heroes: JavaHashSet<JavaUuid>, // ORDER: Raid.heroesOfTheVillage
     pub bar: Bar,
     pub celebration_ticks: i32,
     pub wave_spawn_pos: Option<[i32; 3]>,
     /// `groupToLeaderMap`: wave to the leading raider's id.
-    pub leaders: BTreeMap<i32, u32>,
+    pub leaders: BTreeMap<i32, u32>, // LOOKUP
     random: LegacyRandom,
 }
 impl Raid {
@@ -796,7 +796,7 @@ impl Raid {
 /// `Int2ObjectOpenHashMap` (its iteration order is the tick and save order).
 #[derive(Clone, Debug)]
 pub struct Raids {
-    pub map: BTreeMap<i32, Raid>,
+    pub map: BTreeMap<i32, Raid>, // LOOKUP
     order: IntOpenHashOrder,
     pub next_id: i32,
     pub tick: i32,
@@ -816,6 +816,16 @@ impl Default for Raids {
     }
 }
 impl Raids {
+    /// Zero-allocation placeholder for `std::mem::replace` while ticking `Raids`.
+    pub fn empty_placeholder() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            order: IntOpenHashOrder::empty(),
+            next_id: 1,
+            tick: 0,
+            dirty: false,
+        }
+    }
     pub fn get(&self, id: i32) -> Option<&Raid> {
         self.map.get(&id)
     }
@@ -1107,7 +1117,7 @@ impl Raid {
         raid.num_groups = fields.num_groups;
         raid.status = fields.status;
         // Sets.newHashSet(list), then addAll into the raid's own set.
-        let decoded = JavaHashSet::from_collection(fields.heroes.into_iter().map(JavaUuid));
+        let decoded = JavaHashSet::from_collection(fields.heroes.into_iter().map(JavaUuid)); // ORDER: Raid.heroesOfTheVillage
         raid.heroes.extend(decoded.iter().copied());
         raid.bar.progress = 1.0;
         raid
@@ -1352,6 +1362,15 @@ struct IntOpenHashOrder {
     size: usize,
 }
 impl IntOpenHashOrder {
+    fn empty() -> Self {
+        Self {
+            key: Vec::new(),
+            null_key: false,
+            n: 0,
+            min_n: 0,
+            size: 0,
+        }
+    }
     fn new() -> Self {
         let n = array_size(16);
         Self {
@@ -1369,6 +1388,9 @@ impl IntOpenHashOrder {
         (mix(k) as u32 as usize) & self.mask()
     }
     fn find(&self, k: i32) -> Option<usize> {
+        if self.n == 0 {
+            return None;
+        }
         if k == 0 {
             return self.null_key.then_some(self.n);
         }
@@ -1382,6 +1404,9 @@ impl IntOpenHashOrder {
         }
     }
     fn put(&mut self, k: i32) {
+        if self.n == 0 {
+            *self = Self::new();
+        }
         if self.find(k).is_some() {
             return;
         }

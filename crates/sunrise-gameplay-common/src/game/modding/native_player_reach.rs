@@ -12,20 +12,22 @@ pub trait NativePlayerReachGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// stale player or entity, one without a box, or one in another level.
     fn player_within_entity_reach(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         player: PlayerRef,
         entity: EntityRef,
         reach: EntityReach,
     ) -> Option<bool> {
-        let me = player.entity();
-        if self.entity_level(me)? != self.entity_level(entity)? {
+        let me = self.player_body(lp, player)?.entity();
+        if self.entity_level(lp, me)? != self.entity_level(lp, entity)? {
             return None;
         }
         let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-        let [lo, hi] = self.entity_bounding_box(entity)?;
-        let eye = v(self.entity_eye_position(me)?);
+        let [lo, hi] = self.entity_bounding_box(lp, entity)?;
+        let eye = v(self.entity_eye_position(lp, me)?);
         let distance_squared = Aabb::new(v(lo), v(hi)).distance_squared_to_point(eye);
         let living = LivingRef::new(me);
-        let range = self.living_attribute_value(living, "minecraft:entity_interaction_range")?;
+        let range =
+            self.living_attribute_value(lp, living, "minecraft:entity_interaction_range")?;
         // The server's buffers: 3.0 on its interact and attack checks, 4.0 for a container an
         // entity holds (`ContainerEntity.isChestVehicleStillValid`, the mount inventory).
         let within = |buffer: f64| distance_squared < (range + buffer) * (range + buffer);
@@ -33,9 +35,9 @@ pub trait NativePlayerReachGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             EntityReach::Interact => within(3.0),
             EntityReach::Container => within(4.0),
             EntityReach::Attack => {
-                let creative = self.player_is_creative(player)?;
+                let creative = self.player_is_creative(lp, player)?;
                 let held = self
-                    .living_equipment_stack(living, EquipmentSlot::MainHand)
+                    .living_equipment_stack(lp, living, EquipmentSlot::MainHand)
                     .map(|stack| stack.base());
                 self.stack_attack_range(held, true, creative, range)
                     .contains(distance_squared.sqrt(), 3.0)
@@ -46,8 +48,12 @@ pub trait NativePlayerReachGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     /// `IPlayerExtension.mayFly`: whether the player may start flying, by game mode or ability.
     /// Sunrise has no creative-flight attribute yet, so this is the `mayfly` ability. None for a
     /// stale or unavailable player.
-    fn player_may_fly(&self, player: PlayerRef) -> Option<bool> {
-        Some(self.player_abilities(player)?.may_fly)
+    fn player_may_fly(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+    ) -> Option<bool> {
+        Some(self.player_abilities(lp, player)?.may_fly)
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> NativePlayerReachGameExt1<'__sg> for G {}

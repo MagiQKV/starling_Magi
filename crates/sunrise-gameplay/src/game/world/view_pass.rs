@@ -8,13 +8,16 @@
 //! then runs only the hub's viewed-level sending, with the level's entities as they stand for its
 //! viewers to track. Nothing ticks there: no block, fluid, scheduled or random ticks, no
 //! entities, no weather cycle, no level tick hooks and no player work. Its time is the server's,
-//! as in 26.3, where no level but the Overworld runs a clock of its own: `enter_level` gives it
+//! as in 26.3, where no level but the Overworld runs a clock of its own: the exact entry gives it
 //! the clocks as they are, and its viewers get its game time every 20 ticks. A level whose last
 //! area was withdrawn keeps its passes, with no ticket, until its chunks were forgotten and it was
 //! closed on the clients.
 use super::Dim;
+use crate::game::server_side::lan_entities::LiveWorld;
+use crate::game::server_side::players::ServerPlayers;
 use sunrise_game_data::Result;
-use sunrise_sim::lan::hub::TickCtx;
+use sunrise_sim::lan::entity::TrackPhase;
+use sunrise_sim::lan::hub::{StorePass, TickCtx};
 
 impl crate::game::ServerGame<'_> {
     /// What the players' viewed areas ask of level `dim`: None for nothing, else whether one of
@@ -37,6 +40,7 @@ impl crate::game::ServerGame<'_> {
     /// A chunk pass for each idle level held by a view or a spawn preparation ticket.
     pub(in crate::game::server_side) fn run_view_passes(
         &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         ticked: &[Dim],
         running: bool,
     ) -> Result<()> {
@@ -45,60 +49,74 @@ impl crate::game::ServerGame<'_> {
             .filter(|d| {
                 !ticked.contains(d)
                     && (self.needs_view_pass(*d)
-                        || self.has_spawn_tickets(*d)
+                        || self.has_spawn_tickets(lp, *d)
                         || self.has_async_chunk_requests(*d))
             })
             .collect();
         for dim in viewed {
+            let Some(level) = crate::game::server_side::levels::LevelId::loaded(lp, self, dim)
+            else {
+                continue;
+            };
             let _span = sunrise_level::spans::guard("view_pass");
-            self.enter_level(dim)?;
-            self.update_dedicated_streaming();
-            self.lan_update_streaming();
-            // This is not a level tick: rebuilding its loading levels tells no listeners.
-            self.tick_spawn_tickets(running, false);
-            self.server_update_world();
-            // `LevelChunk.postProcessGeneration` comes before a chunk is sent
-            // (`ChunkMap.prepareTickingChunk`, then `onChunkReadyToSend`), ticked or not.
-            self.postprocess_chunks()?;
-            // The level's incremental changes go first, as `ServerChunkCache.tick` broadcasts
-            // them before the level's block entities tick: a block placed this tick goes with
-            // the group it was given, before its new block entity's load can change it (#6142).
-            // Whole columns wait for `view_pass_send`, after the loads, so they carry the
-            // groups the loads publish.
-            if self.needs_view_pass(dim)
-                && let Some(host) = self.server.lan.as_mut()
-            {
-                host.hub
-                    .viewed_broadcast_incremental(&mut self.common.world);
-            }
-            // Like LevelChunk.registerAllBlockEntitiesAfterLevelLoad, attaching a loaded
-            // entity publishes it even when this level has no entity ticks.
-            self.fire_pending_block_entity_loads();
-            if self.needs_view_pass(dim) {
-                self.view_pass_send();
-            }
+            self.run_in_level(lp, level, |g, lp| -> Result<()> {
+                g.share_spawn_conditions(lp);
+                g.update_dedicated_streaming(lp);
+                g.lan_update_streaming(lp);
+                // This is not a level tick: rebuilding its loading levels tells no listeners.
+                g.tick_spawn_tickets(lp, running, false);
+                g.server_update_world(lp);
+                // `LevelChunk.postProcessGeneration` runs before a chunk is sent, ticked or not.
+                g.postprocess_chunks(lp)?;
+                // Incremental changes broadcast before block entity loads; whole columns wait for `view_pass_send` (#6142).
+                if g.needs_view_pass(dim)
+                    && let Some(host) = g.server.lan.as_mut()
+                {
+                    host.hub
+                        .viewed_broadcast_incremental(lp.lv.hub_level(), &mut lp.common.lv.world);
+                }
+                // Attaching a loaded block entity publishes it even when this level has no entity ticks.
+                g.fire_pending_block_entity_loads(lp);
+                if g.needs_view_pass(dim) {
+                    g.view_pass_send(lp);
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("view pass of {} not entered: {e:?}", dim.id()))??;
         }
         Ok(())
     }
 
-    /// The hub's viewed-level sending for the level in place, without its tick.
-    fn view_pass_send(&mut self) {
-        let states = self.view_pass_states();
+    /// The hub's viewed-level sending for the level in place, without its tick: its arrivals admitted (`addEntity`, see `lan/mod.rs`), then a visibility-only pass, as no `tick` (see `lan/entity/source.rs`) sends its entities' changes.
+    fn view_pass_send(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        self.lan_flush_tracking(lp);
+        let viewed = self.view_pass_viewed(lp);
+        let phase = TrackPhase::VisibilityOnly;
         let spawn = self.world_spawn_position();
         let clock_rate = self.network_clock_rate();
-        let sea_level = self
+        let sea_level = lp
             .common
+            .lv
             .end
             .locator()
             .map_or(63, |terrain| terrain.sea_level());
+        let Some(rest) = lp.common.lv.store.level_at_rest() else {
+            return;
+        };
+        let inputs = if viewed {
+            self.lan_live_inputs(lp)
+        } else {
+            None
+        };
         let Some(host) = self.server.lan.as_mut() else {
             return;
         };
         let mut ctx = TickCtx {
+            level: lp.lv.hub_level(),
             sea_level,
-            world: &mut self.common.world,
-            entities: states.as_slice(),
+            world: &mut lp.common.lv.world,
             next_entity: &mut self.server.next_entity,
+            game_time: self.common.level_data.game_time,
             spawn,
             spawn_angle: self.common.level.world_spawn_angle,
             spawn_dimension: sunrise_gameplay_common::game::Dim::of_world_spawn(&self.common.level)
@@ -110,39 +128,53 @@ impl crate::game::ServerGame<'_> {
             tick_frozen: self.common.clock.frozen(),
             tick_steps: self.common.clock.step_state(),
             collision: Some(self.common.collision),
-            border: &self.common.border,
-            streaming: Some(&self.server.streaming),
-            ticking: Some(self.server.chunk_ticking.tickets.levels()),
+            border: &lp.common.lv.border,
+            streaming: Some(&lp.lv.streaming),
+            ticking: Some(lp.lv.chunk_ticking.tickets.levels()),
         };
-        host.hub.viewed_pass(&mut ctx);
+        let mut players =
+            ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+        let live = match inputs {
+            Some(inputs) => {
+                let (order, stream, io) = lp.common.lv.store.split_for_k9_pass(&rest);
+                let mut live = LiveWorld::new(io, &mut lp.common.lv.bodies, inputs);
+                let pass = StorePass {
+                    order,
+                    stream,
+                    rest: &rest,
+                    world: &mut live,
+                };
+                host.hub
+                    .viewed_pass_in_store(&mut ctx, Some(pass), phase, &mut players);
+                Some(live)
+            }
+            None => {
+                host.hub
+                    .viewed_pass_in_store(&mut ctx, None, phase, &mut players);
+                None
+            }
+        };
+        if let Some(live) = live {
+            self.lan_finish_live(live);
+        }
     }
 
-    /// The level's entities as `tick_lan` describes them for the tracking pass: nobody is in the
-    /// level, so no player rides one.
-    fn view_pass_states(&mut self) -> sunrise_sim::lan::entity::States {
-        let mut states = sunrise_sim::lan::entity::States::default();
+    /// Whether some client views the level in place, with the host's own rider noted for the pass.
+    fn view_pass_viewed(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> bool {
         if !self
             .server
             .lan
             .as_ref()
-            .is_some_and(|h| h.hub.viewed_here())
+            .is_some_and(|h| h.hub.viewed_here(lp.lv.hub_level()))
         {
-            return states;
+            return false;
         }
-        self.lan_assign_ids();
+        let console_rider = self.console_rider_body(lp);
         let Some(host) = self.server.lan.as_mut() else {
-            return states;
+            return false;
         };
-        let mut riding = std::mem::take(&mut host.hub.riding);
-        self.lan_riding(&[], &mut riding);
-        if let Some(host) = self.server.lan.as_mut() {
-            host.hub.riding = riding;
-        }
-        self.lan_entities(&mut states, true, 0, None);
-        self.lan_hook_states(&mut states);
-        self.lan_entity_uuids(&mut states);
-        self.lan_syncs_looked();
-        states
+        host.hub.console_rider = console_rider;
+        true
     }
 }
 
@@ -157,8 +189,9 @@ pub mod tests {
     /// 3, views 2 levels; its packets.
     pub fn host_a_viewer(
         game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
     ) -> std::sync::mpsc::Receiver<sunrise_sim::lan::Out> {
-        host_with_viewer(game, || {
+        host_with_viewer(game, lp, || {
             let (tx, rx) = std::sync::mpsc::channel();
             (
                 sunrise_sim::lan::PlayerSender::new(tx, std::sync::Arc::default()),
@@ -169,6 +202,7 @@ pub mod tests {
 
     pub fn host_with_viewer<T>(
         game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
         make_sender: impl FnOnce() -> (sunrise_sim::lan::PlayerSender, T),
     ) -> T {
         use sunrise_sim::lan::{Joined, NetConfig, guest::Guest, hub::HubConfig};
@@ -188,7 +222,6 @@ pub mod tests {
             hardcore: false,
             view_distance: 2,
             simulation_distance: 2,
-            dimension: Dim::Overworld.id().into(),
             allow_flight: false,
             seed: 0,
             max_players: 2,
@@ -196,7 +229,7 @@ pub mod tests {
             levels: Default::default(),
             level_seeds: Default::default(),
         };
-        game.lan_host(settings, net, hub).unwrap();
+        game.lan_host(lp, settings, net, hub).unwrap();
         let (mut sender, receive) = make_sender();
         // Revision 3, still served, names a viewed level by its Login index: the Overworld 0, the
         // Nether 2.
@@ -217,30 +250,59 @@ pub mod tests {
             expected: false,
         };
         game.server.next_entity += 1;
-        let mut guest = Guest::new(joined, game.server.next_entity as i32, [0.5, 80.0, 0.5], 0);
+        let mut guest = Guest::new(
+            sunrise_sim::lan::TestSlab::new().alloc(),
+            joined,
+            game.server.next_entity as i32,
+            [0.5, 80.0, 0.5],
+            0,
+        );
         guest.placed = true;
         guest.loaded = true;
         guest.dimension = Dim::Overworld.id().into();
         guest.max_unacknowledged = 1000;
+        guest.player = sunrise_sim::lan::PlayerSlab::allocate(
+            &mut game.server.players,
+            sunrise_sim::lan::ActorIdentity {
+                conn: guest.conn,
+                uuid: guest.uuid,
+                entity_id: guest.entity_id,
+                fake: guest.is_fake(),
+                name: guest.name.as_str().into(),
+            },
+        )
+        .unwrap();
+        game.server
+            .players
+            .get_mut(guest.player)
+            .unwrap()
+            .body_parts()
+            .seed([0.5, 80.0, 0.5]);
         let hub = &mut game.server.lan.as_mut().unwrap().hub;
         // Its client was told at Login the levels the server has now.
         guest.viewed.logged_in_with(hub.level_keys());
-        hub.guests.push(guest);
+        hub.guests.push(guest, &mut game.server.players);
         receive
     }
 
     /// Summons `entity` in the Nether, at chunk (40, 40) above its bedrock roof, and gives its id.
-    pub fn summon_in_the_nether(game: &mut crate::game::ServerGame<'_>, entity: &str) -> i32 {
-        game.enter_level(Dim::Nether).unwrap();
+    pub fn summon_in_the_nether(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        entity: &str,
+    ) -> i32 {
+        game.set_root_dim(lp, Dim::Nether).unwrap();
         game.set_allow_commands(true);
-        assert!(game.run_command(&format!("summon {entity} 648.5 130 648.5")));
-        let summoned = game
-            .entities
+        assert!(game.run_command(lp, &format!("summon {entity} 648.5 130 648.5")));
+        let (key, _) = lp
+            .common
+            .lv
+            .bodies
             .mobs
             .iter()
-            .find(|m| m.kind.id == entity)
+            .find(|(_, m)| m.kind.id == entity)
             .unwrap();
-        summoned.core.id as i32
+        lp.common.lv.store.base(key).unwrap().id.get() as i32
     }
 
     /// The viewer, a server player.
@@ -251,30 +313,44 @@ pub mod tests {
 
     /// Sends the viewer (connection 2) into level `dim` at `at`, as `/tp` into another level
     /// does (`ServerPlayer.teleport(TeleportTransition)`).
-    pub fn travel(game: &mut crate::game::ServerGame<'_>, dim: Dim, at: [f64; 3]) {
-        game.server
-            .level_teleports
-            .push(crate::game::server_travel::LevelTeleport {
-                conn: 2,
-                dim,
+    pub fn travel(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dim: Dim,
+        at: [f64; 3],
+    ) {
+        let dest = game
+            .admit_level(
+                lp,
+                crate::game::server_side::admission::LevelChoice::fixture(dim),
+            )
+            .expect("fixture level");
+        let teleport = game
+            .level_teleport(
+                lp,
+                2,
+                dest,
                 at,
-                rotation: None,
-                motion: crate::teleport_transition::TeleportMotion::Stop,
-                vehicle: None,
-            });
-        game.run_level_teleports();
+                None,
+                crate::teleport_transition::TeleportMotion::Stop,
+                None,
+            )
+            .expect("the viewer is placed");
+        game.server.level_teleports.push(teleport);
+        game.run_level_teleports(lp);
     }
 
     /// Runs `command` in the Overworld, where the player is, then a tick: what the viewer's Nether
     /// was told of its clocks meanwhile, each update's clocks as their totals and rates.
     pub fn clocks_after(
         game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
         rx: &std::sync::mpsc::Receiver<sunrise_sim::lan::Out>,
         command: &str,
     ) -> Vec<Vec<(i64, f32)>> {
-        game.enter_level(Dim::Overworld).unwrap();
-        assert!(game.run_command(command), "{command}");
-        game.tick_server(false).unwrap();
+        game.set_root_dim(lp, Dim::Overworld).unwrap();
+        assert!(game.run_command(lp, command), "{command}");
+        game.tick_server(lp, false).unwrap();
         (sent(rx).others.into_iter())
             .filter_map(|p| match p {
                 C::SetTime(t) => Some(t.clocks.iter().map(|c| (c.total_ticks, c.rate)).collect()),

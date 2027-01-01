@@ -6,6 +6,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// answering part's registration slot alongside `shearable`. Both sides.
     fn native_is_shearable(
         &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
         entity: EntityRef,
         player: Option<PlayerRef>,
         shears: mod_api::ItemStackView<'_>,
@@ -13,7 +14,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
         entity_kind: &str,
     ) -> Option<(usize, usize)> {
         mod_api::dispatch_is_shearable(
-            execution_role::host_side(self),
+            crate::game::SideAt::host_side(&mut self.at(lp)),
             entity,
             player,
             shears,

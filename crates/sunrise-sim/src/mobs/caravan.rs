@@ -3,10 +3,11 @@
 //! follows the llama ahead), `TraderLlamaDefendWanderingTraderGoal` and the
 //! trader llama's despawn.
 use super::{
-    Mob, MobWorld, Seen, Species, Who,
+    Mob, MobSyncedWork, MobWorld, Seen, Species, Who,
     goals::{Cx, Goal, TARGET, TargetState, goal_clone, reduced, target_continue},
     llama::is_llama,
 };
+use crate::store::base::RemovalReason;
 use sunrise_core::geometry::Vec3;
 
 const CARAVAN_LIMIT: i32 = 8;
@@ -80,9 +81,9 @@ impl Goal for FollowCaravan {
         if m.extra.leash.is_some() || in_caravan(m) {
             return false;
         }
-        let area = m.bounds().inflate(Vec3::new(9.0, 4.0, 9.0));
-        let mine = m.core.position;
-        let id = m.core.id;
+        let area = m.bounds(cx.base).inflate(Vec3::new(9.0, 4.0, 9.0));
+        let mine = cx.base.position();
+        let id = cx.base.id.get();
         let candidates: Vec<&Seen> = cx
             .w
             .others
@@ -137,15 +138,12 @@ impl Goal for FollowCaravan {
         }
         // Two llamas that joined the same one in the same tick: the one with
         // the higher id leaves and looks for another place.
-        if cx
-            .w
-            .others
-            .iter()
-            .any(|o| o.id < m.core.id && is_llama(o.species) && o.alive && o.caravan == caravan)
-        {
+        if cx.w.others.iter().any(|o| {
+            o.id < cx.base.id.get() && is_llama(o.species) && o.alive && o.caravan == caravan
+        }) {
             return false;
         }
-        let dist_sqr = m.core.position.distance_squared(head.position);
+        let dist_sqr = cx.base.position().distance_squared(head.position);
         if dist_sqr > 676.0 {
             if self.speed <= 3.0 {
                 self.speed *= 1.2;
@@ -180,20 +178,19 @@ impl Goal for FollowCaravan {
         let Some(head) = cx.w.seen(caravan - 1) else {
             return;
         };
+        let at = cx.base.position();
         let to = Vec3::new(
-            head.position.x - m.core.position.x,
-            head.position.y - m.core.position.y,
-            head.position.z - m.core.position.z,
+            head.position.x - at.x,
+            head.position.y - at.y,
+            head.position.z - at.z,
         );
         let distance = to.length();
         let delta = to.normalize().scale((distance - 2.0).max(0.0));
         m.nav_move_to(
+            cx.base,
+            cx.synced.read(),
             cx.w,
-            [
-                m.core.position.x + delta.x,
-                m.core.position.y + delta.y,
-                m.core.position.z + delta.z,
-            ],
+            [at.x + delta.x, at.y + delta.y, at.z + delta.z],
             self.speed,
         );
     }
@@ -238,7 +235,7 @@ impl Goal for DefendTrader {
             return false;
         }
         let follow = m.attrs.follow_range;
-        if m.distance_sqr(t.position) > follow * follow || !m.sees(cx.w, by) {
+        if m.distance_sqr(cx.base, t.position) > follow * follow || !m.sees(cx.base, cx.w, by) {
             return false;
         }
         self.attacker = Some(by);
@@ -250,7 +247,7 @@ impl Goal for DefendTrader {
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.set_ai_target(cx.w, self.attacker);
+        m.set_ai_target(cx.base, cx.synced.read(), cx.w, self.attacker);
         if let Some(super::leash::Holder::Mob(id)) = m.extra.leash
             && let Some(owner) = cx.w.seen(id)
             && let Some((_, stamp)) = owner.hurt_by
@@ -260,13 +257,13 @@ impl Goal for DefendTrader {
     }
     #[inline]
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.set_ai_target(cx.w, None);
+        m.set_ai_target(cx.base, cx.synced.read(), cx.w, None);
     }
 }
 /// `TraderLlama.maybeDespawn`: counts down its own delay, or follows the
 /// trader's when led by one, unless tamed, led by something else, ridden,
 /// age-locked or kept.
-pub fn trader_llama_tick(m: &mut Mob, w: &MobWorld) {
+pub fn trader_llama_tick(m: &mut Mob, synced: &mut MobSyncedWork, w: &MobWorld) {
     let trader = match m.extra.leash {
         Some(super::leash::Holder::Mob(id)) => w
             .seen(id)
@@ -275,13 +272,18 @@ pub fn trader_llama_tick(m: &mut Mob, w: &MobWorld) {
         _ => None,
     };
     let leashed_other = m.extra.leash.is_some() && trader.is_none();
-    if m.extra.tame || leashed_other || m.rider.is_some() || m.extra.age_locked || m.persistent {
+    if m.extra.tame
+        || leashed_other
+        || m.rider.is_some()
+        || synced.read().age_locked()
+        || m.persistent
+    {
         return;
     }
     m.extra.ints[0] = trader.unwrap_or(m.extra.ints[0]) - 1;
     if m.extra.ints[0] <= 0 {
         super::leash::remove(m);
-        m.removed = true;
+        synced.mark_removed(RemovalReason::Discarded);
     }
 }
 
@@ -289,7 +291,7 @@ pub fn trader_llama_tick(m: &mut Mob, w: &MobWorld) {
 mod defend_trader_tests {
     use super::*;
     use crate::mobs::world::{test_player, with_test_world};
-    use crate::mobs::{Mob, Species, sensor_scan_tests::kind};
+    use crate::mobs::{Species, TestMob, sensor_scan_tests::kind};
     use std::sync::Arc;
     use sunrise_core::geometry::Vec3;
 
@@ -308,10 +310,15 @@ mod defend_trader_tests {
                 world.player = Some(p);
                 let mut owner_kind = (*kind()).clone();
                 owner_kind.species = Species::WanderingTrader;
-                let mut owner = Mob::new(2, Arc::new(owner_kind), Vec3::new(1.5, 64.0, 0.5), 0.0);
+                let mut owner =
+                    TestMob::new(2, Arc::new(owner_kind), Vec3::new(1.5, 64.0, 0.5), 0.0);
                 owner.ai.last_hurt_by = Some(Who::Player);
                 owner.ai.last_hurt_by_time = 5;
-                let seen = [owner.seen(None, &crate::items::Items::empty())];
+                let seen = [owner.seen(
+                    &crate::mobs::EmptyRides,
+                    None,
+                    &crate::items::Items::empty(),
+                )];
                 let world = crate::mobs::MobWorld {
                     side: crate::motion::dry_side(),
                     variant_tables: None,
@@ -320,18 +327,21 @@ mod defend_trader_tests {
                 };
                 let mut llama_kind = (*kind()).clone();
                 llama_kind.species = Species::TraderLlama;
-                let mut llama = Mob::new(1, Arc::new(llama_kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let mut llama =
+                    TestMob::new(1, Arc::new(llama_kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
                 llama.extra.leash = Some(super::super::leash::Holder::Mob(2));
                 llama.ai.goals.add(1, DefendTrader::default());
+                let mut goals = std::mem::take(&mut llama.ai.goals);
                 let mut lr = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
                 let mut cx = Cx {
+                    base: &mut llama.base,
+                    synced: &mut llama.synced,
                     w: &world,
                     level: &mut lr.level(),
                     events: &mut events,
                 };
-                let mut goals = std::mem::take(&mut llama.ai.goals);
-                goals.tick(&mut llama, &mut cx);
+                goals.tick(&mut llama.mob, &mut cx);
                 outcomes.push(goals.is_running("DefendTrader"));
                 llama.ai.goals = goals;
             }

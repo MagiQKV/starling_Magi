@@ -1,7 +1,7 @@
 //! Scoped views and sequential host loans for entity-scoped and item-entity-scoped hooks.
 use crate::{
-    ClientHost, EntityRef, EntityTypeKey, ItemEntityRef, ItemStack, ItemStackView, ServerHost,
-    StackWriteError, TransactionContext, TransactionError, TransactionScopeError,
+    ClientHost, EntityId, EntityRef, EntityTypeKey, ItemEntityRef, ItemStack, ItemStackView,
+    ServerHost, StackWriteError, TransactionContext, TransactionError, TransactionScopeError,
     TransactionUnavailable, WorldEpoch,
 };
 
@@ -27,8 +27,12 @@ impl<'a> EntitySubjectView<'a> {
         self.subject
     }
     /// The entity's runtime id within its world epoch.
-    pub fn id(&self) -> u32 {
+    pub fn id(&self) -> EntityId {
         self.subject.id()
+    }
+    /// The entity's id as the Java `int` packets carry.
+    pub fn wire_id(&self) -> i32 {
+        self.subject.wire_id()
     }
     /// The world epoch this entity belongs to.
     pub fn epoch(&self) -> WorldEpoch {
@@ -198,8 +202,12 @@ impl<'a> EntityClientView<'a> {
         self.subject
     }
     /// The entity's runtime id within its world epoch.
-    pub fn id(&self) -> u32 {
+    pub fn id(&self) -> EntityId {
         self.subject.id()
+    }
+    /// The entity's id as the Java `int` packets carry.
+    pub fn wire_id(&self) -> i32 {
+        self.subject.wire_id()
     }
     /// The world epoch this entity belongs to.
     pub fn epoch(&self) -> WorldEpoch {

@@ -5,27 +5,29 @@ use std::{
     sync::Arc,
 };
 pub struct BiomePredicateBindings {
-    names: BTreeMap<String, BiomeId>,
-    tags: BTreeMap<String, Arc<BTreeSet<BiomeId>>>,
-    tag_keys: BTreeMap<String, Vec<String>>,
+    names: BTreeMap<String, BiomeId>,               // LOOKUP
+    tags: BTreeMap<String, Arc<BTreeSet<BiomeId>>>, // LOOKUP
+    tag_keys: BTreeMap<String, Vec<String>>,        // LOOKUP
 }
 impl BiomePredicateBindings {
     /// IDs must belong to the same registry snapshot as the world's biome query.
     pub fn new(
-        names: &BTreeMap<String, BiomeId>,
-        tags: &BTreeMap<String, Vec<String>>,
+        names: &BTreeMap<String, BiomeId>,    // LOOKUP
+        tags: &BTreeMap<String, Vec<String>>, // LOOKUP
     ) -> Result<Self, DecodeError> {
-        let mut canonical = BTreeMap::new();
-        let mut ids = BTreeSet::new();
+        let mut canonical = BTreeMap::new(); // LOOKUP
+        let mut ids = BTreeSet::new(); // LOOKUP
+        // ORDER-FREE: sorted keys; first bad entry sets the error
         for (name, id) in names {
             if canonical.insert(identifier(name)?, *id).is_some() || !ids.insert(*id) {
                 return Err(DecodeError::Field("duplicate predicate biome identity"));
             }
         }
-        let mut bound_tags = BTreeMap::new();
-        let mut bound_tag_keys = BTreeMap::new();
+        let mut bound_tags = BTreeMap::new(); // LOOKUP
+        let mut bound_tag_keys = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: sorted keys; first bad entry sets the error
         for (name, entries) in tags {
-            let mut values = BTreeSet::new();
+            let mut values = BTreeSet::new(); // LOOKUP
             let mut keys = Vec::with_capacity(entries.len());
             for entry in entries {
                 let key = identifier(entry)?;
@@ -59,7 +61,7 @@ impl BiomePredicateBindings {
             return self.bound_tag(tag);
         }
         crate::holder_set::resolve(&set, self)
-            .map(|ids| Arc::new(ids.into_iter().collect()))
+            .map(|ids| Arc::new(ids.into_iter().collect())) // ORDER-FREE: collected into a BTreeSet
             .map_err(DecodeError::Registry)
     }
     fn bound_tag(&self, tag: &str) -> Result<Arc<BTreeSet<BiomeId>>, DecodeError> {
@@ -97,7 +99,7 @@ impl crate::holder_set::HolderLookup for BiomePredicateBindings {
     }
     fn entry_keys(&self) -> Option<Result<Vec<String>, String>> {
         let mut ordered: Vec<(&String, BiomeId)> =
-            self.names.iter().map(|(k, &id)| (k, id)).collect();
+            self.names.iter().map(|(k, &id)| (k, id)).collect(); // ORDER-FREE: sorted by id below
         ordered.sort_by_key(|(_, id)| id.0);
         Some(Ok(ordered.into_iter().map(|(k, _)| k.clone()).collect()))
     }

@@ -1,6 +1,7 @@
 //! Immutable imported registry data, separate from per-installation worker state.
 use super::{BlockState, BlockStateId, state_key};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use sunrise_core::fast_hash::FxHashMap;
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Data {
@@ -8,10 +9,10 @@ pub(super) struct Data {
     /// Ids by a hash of their state, checked against `states`: 12 bytes per
     /// state instead of a second copy of every name and property map (about
     /// 125 MB for a registry of 190,000 states).
-    pub(super) ids: HashMap<u64, u32>,
+    pub(super) ids: FxHashMap<u64, u32>, // LOOKUP
     /// States whose hash an earlier state already took (none in vanilla).
-    pub(super) collided: BTreeMap<BlockState, BlockStateId>,
-    pub(super) defaults: BTreeMap<String, BlockStateId>,
+    pub(super) collided: BTreeMap<BlockState, BlockStateId>, // LOOKUP
+    pub(super) defaults: BTreeMap<String, BlockStateId>, // LOOKUP
 }
 
 impl Data {

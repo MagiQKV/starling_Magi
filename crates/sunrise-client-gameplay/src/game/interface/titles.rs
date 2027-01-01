@@ -18,6 +18,30 @@ impl ClientGame<'_> {
             self.client.titles.set_overlay(line, animate_color);
         }
     }
+    /// `Hud.setTitle(title)` on this window's HUD, outside a borrowed server guest's turn: no chat, narration or packet.
+    pub(in crate::game) fn set_title(&mut self, title: Text) {
+        if self.common.native_window() {
+            self.client.titles.set_title(title);
+        }
+    }
+    /// `Hud.setSubtitle(subtitle)` on this window's HUD, outside a borrowed server guest's turn: no chat, narration or packet.
+    pub(in crate::game) fn set_subtitle(&mut self, subtitle: Text) {
+        if self.common.native_window() {
+            self.client.titles.set_subtitle(subtitle);
+        }
+    }
+    /// `Hud.setTimes(fade_in, stay, fade_out)` on this window's HUD.
+    pub(in crate::game) fn set_title_times(&mut self, fade_in: i32, stay: i32, fade_out: i32) {
+        if self.common.native_window() {
+            self.client.titles.set_times(fade_in, stay, fade_out);
+        }
+    }
+    /// `Hud.clearTitles()` on this window's HUD.
+    pub(in crate::game) fn clear_titles(&mut self) {
+        if self.common.native_window() {
+            self.client.titles.clear();
+        }
+    }
 
     /// `Hud.extractOverlayMessage`: the action bar.
     pub(in crate::game::client_side) fn draw_overlay_message(&self, batch: &mut HudBatch) {
@@ -58,8 +82,16 @@ impl ClientGame<'_> {
         hud_layout::paint(batch, &self.client.gui.atlas, &draws);
     }
     /// The selected stack as `Hud.tick` compares it for the name highlight.
-    pub(in crate::game::client_side) fn held_name(&self) -> Option<HeldName> {
-        let stack = self.common.inventory.get(self.common.selected)?.as_ref()?;
+    pub(in crate::game::client_side) fn held_name(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<HeldName> {
+        let stack = lp
+            .common
+            .pl
+            .inventory
+            .get(lp.common.pl.selected)?
+            .as_ref()?;
         let custom = stack.data().is_some_and(|data| data.custom_name.is_some());
         let previous = self
             .client
@@ -80,12 +112,12 @@ impl ClientGame<'_> {
         })
     }
     /// The title, action bar and selected-item parts of `Hud.tick`.
-    pub fn tick_hud(&mut self) {
+    pub fn tick_hud(&mut self, lp: &mut crate::game::ClientTurn) {
         self.client.titles.tick();
         // Hud.tick: the vignette after the titles, before the held item's name. (A local world,
         // which has no `Gui.tick` here, eases it in its level tick, `tick_particles`.)
-        self.tick_vignette();
-        self.tick_in_bed_chat();
+        self.tick_vignette(lp);
+        self.tick_in_bed_chat(lp);
         // `MinecraftServer.isCurrentlySaving` of single player's server.
         let saving = self
             .client
@@ -93,25 +125,33 @@ impl ClientGame<'_> {
             .as_ref()
             .map_or(self.common.autosaving, |server| server.is_saving());
         self.client.saving_indicator.tick(saving);
-        let held = self.held_name();
+        let held = self.held_name(lp);
         self.client
             .tool_highlight
             .tick(held, self.client.settings.notification_display_time);
-        self.client.tool_highlight.tip = self.highlight_tip();
+        self.client.tool_highlight.tip = self.highlight_tip(lp);
     }
     /// `IItemExtension.getHighlightTip` of the selected stack, while its name
     /// shows and a part of its item listens.
-    pub(in crate::game::client_side) fn highlight_tip(&self) -> Option<Text> {
+    pub(in crate::game::client_side) fn highlight_tip(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> Option<Text> {
         let last = self.client.tool_highlight.last.as_ref()?;
         if self.client.tool_highlight.timer <= 0 {
             return None;
         }
-        let stack = self.common.inventory.get(self.common.selected)?.as_ref()?;
+        let stack = lp
+            .common
+            .pl
+            .inventory
+            .get(lp.common.pl.selected)?
+            .as_ref()?;
         if !mod_api::__private::item_listens(mod_api::HookId::HighlightTip, &stack.item) {
             return None;
         }
         let mut name = last.styled();
-        self.native_highlight_tip(stack, &mut name);
+        self.native_highlight_tip(lp, stack, &mut name);
         Some(name)
     }
     /// `Hud.extractSelectedItemName`.

@@ -82,7 +82,8 @@ fn a_client_mod_reads_a_block_states_baked_models_once_per_load() {
     let mods = vec![ModEntry::new("reader", Box::new(Reader(Arc::clone(&read))))].into();
     with_mods(mods, || {
         with_client_game(|game| {
-            game.publish_initial_client_models(vec![
+            game.with_here(|game, lp| {
+            game.publish_initial_client_models(lp, vec![
                 sunrise_client_gameplay::game::client_side::client_reload::PreparedClientReload::Vanilla(()),
             ])
             .unwrap();
@@ -131,7 +132,7 @@ fn a_client_mod_reads_a_block_states_baked_models_once_per_load() {
                 keys[0]
             };
             let previous = Arc::clone(&game.client.client_pack.render);
-            reload(game);
+            reload(game, lp);
             let next_key = read.lock().unwrap().keys[1].as_ref().unwrap()[0];
             assert_ne!(next_key, first, "a new generation's key");
             assert_eq!(
@@ -189,10 +190,11 @@ fn a_client_mod_reads_a_block_states_baked_models_once_per_load() {
                 sunrise_client::assets::RenderAssets::load_for_server(&root, &game.pack.assets)
                     .unwrap(),
             );
-            let host: &dyn ClientHost = game;
+            let host: &dyn ClientHost = &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp };
             let stone = host.block_state_id("minecraft:stone").expect("stone");
             let keys = host.render_assets().block_state_models(stone).unwrap();
             assert!(keys.iter().next().is_none());
+        });
         });
     });
 }
@@ -210,11 +212,12 @@ fn a_client_mod_reads_atlas_sprite_pixels() {
     .into();
     with_mods(mods, || {
         with_client_game(|game| {
-            game.publish_initial_client_models(vec![
+            game.with_here(|game, lp| {
+            game.publish_initial_client_models(lp, vec![
                 sunrise_client_gameplay::game::client_side::client_reload::PreparedClientReload::Vanilla(()),
             ])
             .unwrap();
-            let host: &dyn ClientHost = game;
+            let host: &dyn ClientHost = &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp };
             let assets = host.render_assets();
             let sprites =
                 host.texture_sprites(&["minecraft:block/stone", "minecraft:block/water_still"]);
@@ -235,6 +238,7 @@ fn a_client_mod_reads_atlas_sprite_pixels() {
                 assets.atlas_sprite_pixels(past),
                 Err(AtlasSpriteError::NoSuchSprite)
             );
+        });
         });
     });
 }

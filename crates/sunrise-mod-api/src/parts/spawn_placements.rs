@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn an_unavailable_spawn_placement_key_refuses_the_registering_mod() {
         let mut registrar = PartRegistrar::new("ruby");
-        let kind = mod_vocab::__private::parts_installation::entity_type_key(42);
+        let kind = mod_vocab::__private::parts_installation::entity_type_key(u32::MAX);
         assert_eq!(
             registrar.register_spawn_placement(
                 kind,
@@ -104,7 +104,7 @@ mod tests {
         assert!(registrar.spawn_placements.is_empty());
         assert_eq!(
             registrar.refused,
-            ["mod ruby spawn placement: entity type key slot 42 is unavailable"]
+            ["mod ruby spawn placement: entity type key slot 4294967295 is unavailable"]
         );
     }
 }

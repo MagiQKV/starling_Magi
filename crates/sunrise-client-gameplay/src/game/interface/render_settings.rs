@@ -83,9 +83,16 @@ impl crate::game::ClientGame<'_> {
     /// Smooth Gradients or the pick (unless refused) call for another frame than the renderer's,
     /// it is made again before this frame draws. Without the switch a frame stays until the next
     /// start, as before.
-    pub(in crate::game::client_side) fn follow_frame(&mut self) {
+    pub(in crate::game::client_side) fn follow_frame(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.reconcile_shader_pack_frame(lp);
+    }
+
+    pub(in crate::game::client_side) fn reconcile_shader_pack_frame(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         if !native_shaders::linear_frame_switch() {
-            return;
+            return false;
         }
         let picked = shader_packs::picked_pack(&self.client.settings);
         // Starling keeps the WGSL packs (`sunrise:<id>`, `.sshader`) Sunrise dropped, so a pick of
@@ -95,7 +102,8 @@ impl crate::game::ClientGame<'_> {
             picked,
             shader_packs::dev_pack().is_some(),
         );
-        let available = path.exists()
+        let available = !picked.is_empty()
+            && path.exists()
             && path.file_name().is_none_or(|f| {
                 !shader_packs::active_pack(&f.to_string_lossy(), &self.client.settings.mods)
                     .is_empty()
@@ -122,18 +130,22 @@ impl crate::game::ClientGame<'_> {
             outcome,
             shape.hdr,
         ) {
-            return;
+            return false;
         }
         let Some(renderer) = &mut self.client.renderer.0 else {
-            return;
+            return false;
         };
         let follows = renderer.frame_follows(&self.client.settings.sunrise, request);
         let installed = (&mut renderer.pack_hdr_pick, &mut renderer.pack_hdr);
         if !shader_packs::reconcile_pack_hdr(follows, installed, (&shape.pick, shape.hdr)) {
-            return;
+            return false;
         }
-        if let Err(e) = self.rebuild_renderer() {
-            log::warn!("Sunrise: the renderer for the new frame could not be made: {e}");
+        match self.rebuild_renderer(lp) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("Sunrise: the renderer for the new frame could not be made: {e}");
+                false
+            }
         }
     }
 
@@ -141,7 +153,7 @@ impl crate::game::ClientGame<'_> {
     /// pipelines that come out the same and the world the old one holds (`Renderer::take_world`):
     /// only what draws in the frame is made again, and no section is meshed again.
     #[sunrise_mod_api_macros::replaceable]
-    fn rebuild_renderer(&mut self) -> Result<()> {
+    fn rebuild_renderer(&mut self, lp: &mut crate::game::ClientTurn) -> Result<()> {
         let Some(window) = self.client.window.0.clone() else {
             return Ok(());
         };
@@ -166,7 +178,7 @@ impl crate::game::ClientGame<'_> {
             renderer.screenshot_result = old.screenshot_result.take();
             world_kept = renderer.take_world(old);
         }
-        self.adopt(renderer, world_kept);
+        self.adopt(lp, renderer, world_kept);
         log::info!(
             "Sunrise: the renderer was made again for the frame the settings call for in {} ms",
             started.elapsed().as_millis()
@@ -174,17 +186,18 @@ impl crate::game::ClientGame<'_> {
         Ok(())
     }
 
-    pub fn apply_settings(&mut self) {
+    pub fn apply_settings(&mut self, lp: &mut crate::game::ClientTurn) {
         #[cfg(target_os = "android")]
         crate::android::apply_display_settings(&self.client.settings);
+
         // A paused menu's kept blurred frame shows the world as the old settings drew it.
         if let Some(renderer) = self.client.renderer.0.as_mut() {
             renderer.forget_menu_blur();
         }
-        self.apply_client_settings();
+        self.apply_client_settings(lp);
     }
 
-    fn apply_streaming_settings(&mut self) {
+    fn apply_streaming_settings(&mut self, lp: &mut crate::game::ClientTurn) {
         let streaming_target =
             sunrise_gameplay_common::game::streaming_radius::streaming_radius_for(
                 self.client.settings.render_distance,
@@ -217,11 +230,11 @@ impl crate::game::ClientGame<'_> {
         self.client.streaming.opaque_ice = self.client.settings.sunrise.opaque_ice;
         self.client.streaming.leaf_culling = leaf_culling;
         if reload {
-            self.all_sections_changed();
+            self.all_sections_changed(lp);
         }
     }
 
-    fn apply_client_settings(&mut self) {
+    fn apply_client_settings(&mut self, lp: &mut crate::game::ClientTurn) {
         self.bind_mod_mappings();
         // LocalPlayer.refreshChatAbilities: the chat shows what the Chat option allows.
         let abilities = self.chat_abilities();
@@ -229,7 +242,7 @@ impl crate::game::ClientGame<'_> {
             .chat_ui
             .chat
             .set_abilities(&self.client.gui.atlas.font, abilities);
-        self.apply_streaming_settings();
+        self.apply_streaming_settings(lp);
         self.client.audio.0.master = self.client.settings.master_volume as f32;
         if self.client.settings.sound_device != self.client.audio.0.device() {
             let _ = self
@@ -238,15 +251,19 @@ impl crate::game::ClientGame<'_> {
                 .0
                 .set_device(&self.client.settings.sound_device);
         }
-        self.apply_ui_settings();
+        self.apply_ui_settings(lp);
     }
 
     /// The sprite layers a shader pack draws in the translucent pass: every section is meshed
     /// again when they change.
-    pub(in crate::game::client_side) fn set_translucent_layers(&mut self, layers: Vec<bool>) {
+    pub(in crate::game::client_side) fn set_translucent_layers(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        layers: Vec<bool>,
+    ) {
         if *layers != *self.client.streaming.translucent_layers {
             self.client.streaming.translucent_layers = layers.into();
-            self.all_sections_changed();
+            self.all_sections_changed(lp);
         }
     }
 
@@ -321,16 +338,25 @@ impl crate::game::ClientGame<'_> {
     /// A renderer made again from the resources loaded takes over: what named the old one's
     /// atlas slots is forgotten, the world is meshed again, and the shader pack and the
     /// settings are applied again.
-    pub(in crate::game::client_side) fn adopt_renderer(&mut self, renderer: Box<Renderer>) {
-        self.adopt(renderer, false);
+    pub(in crate::game::client_side) fn adopt_renderer(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        renderer: Box<Renderer>,
+    ) {
+        self.adopt(lp, renderer, false);
     }
 
     /// `adopt_renderer`; with `world_kept`, a renderer that took the old one's sections and far
     /// tiles (`Renderer::take_world`): they and the meshes on their way stay.
-    fn adopt(&mut self, mut renderer: Box<Renderer>, world_kept: bool) {
+    fn adopt(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mut renderer: Box<Renderer>,
+        world_kept: bool,
+    ) {
         if !world_kept {
             // A new renderer starts with the vanilla column.
-            renderer.clear_sections(self.common.world.layout());
+            renderer.clear_sections(lp.common.lv.world.layout());
         }
         // And has no wall for the world border. Its sections' sources are kept as the meshes
         // on their way carry them.
@@ -345,25 +371,28 @@ impl crate::game::ClientGame<'_> {
             let context = self.worker_context();
             self.client
                 .streaming
-                .reload_resources(&mut self.common.world, context);
+                .reload_resources(&mut lp.common.lv.world, context);
         }
         self.client.native_shaders = native_shaders::NativeShaders::picking(&std::mem::take(
             &mut self.client.native_shaders.picked,
         ));
-        self.apply_ui_settings();
+        self.apply_ui_settings(lp);
     }
 
     /// `LevelExtractor.allChanged`: displayed sections and mesh work are
     /// discarded, then every loaded section is rebuilt.
-    pub(in crate::game::client_side) fn all_sections_changed(&mut self) {
+    pub(in crate::game::client_side) fn all_sections_changed(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         self.clear_lod();
         self.client.pending_uploads.0.clear();
         if let Some(renderer) = self.client.renderer.0.as_mut() {
-            renderer.clear_sections(self.common.world.layout());
+            renderer.clear_sections(lp.common.lv.world.layout());
         }
         self.client
             .streaming
-            .reload_sections(&mut self.common.world);
+            .reload_sections(&mut lp.common.lv.world);
     }
 }
 

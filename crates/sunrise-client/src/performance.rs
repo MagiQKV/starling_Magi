@@ -246,6 +246,7 @@ mod tests {
                     ms: 70.0,
                     cpu_ms: Some(65.0),
                     depth: 0,
+                    lap: false,
                 }],
             );
             RECORDER.lock().unwrap().as_mut().unwrap().interval =

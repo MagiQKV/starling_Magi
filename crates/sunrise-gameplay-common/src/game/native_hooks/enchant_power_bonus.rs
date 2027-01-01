@@ -5,6 +5,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
     /// table at `table_pos`. `power` is the block's own answer, which its parts may change.
     fn native_enchant_power_bonus(
         &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
         level: Option<mod_api::LevelRef>,
         state: BlockStateId,
         pos: BlockPos,
@@ -12,7 +13,7 @@ pub trait GameHooks<'__sg>: crate::game::SideGame<'__sg> {
         power: &mut f32,
     ) {
         crate::game::native_hooks::fire::FireHooks::fire_enchant_power_bonus(
-            self, level, state, pos, table_pos, power,
+            self, lp, level, state, pos, table_pos, power,
         );
     }
 }

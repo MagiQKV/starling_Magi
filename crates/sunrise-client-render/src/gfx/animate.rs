@@ -153,9 +153,7 @@ impl SpriteAnimator {
             expression: &|_| None,
         }
     }
-    /// `textures` are the sprite arrays, `split` layers each, `size` pixels
-    /// wide; `animations` hold their frames at that size. `compute`: whether
-    /// the device says it runs compute shaders writing storage textures.
+    /// Builds sprite array animators for `textures` (`split` layers each, `size` px wide), resizing decoded `animations` frames on demand (`compute` selects storage-texture compute shaders).
     pub fn new(
         device: &wgpu::Device,
         animations: &[SpriteAnimation],
@@ -343,6 +341,14 @@ impl SpriteAnimator {
             .get(layer as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    pub(super) fn animated_layers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.is_animated
+            .iter()
+            .enumerate()
+            .filter(|(_, animated)| **animated)
+            .map(|(layer, _)| layer as u32)
     }
 
     /// Number of words needed to mark the animated layers visible this frame.
@@ -598,8 +604,13 @@ fn source_chains(
         pixels: Vec::with_capacity((edge * edge) as usize * frames.len()),
     };
     for frame in frames {
-        let frame = crate::sprites::resample(frame, size, edge);
-        sheet.pixels.extend_from_slice(frame.as_chunks::<4>().0);
+        let from = (frame.len() / 4).isqrt() as u32;
+        if from == edge {
+            sheet.pixels.extend_from_slice(frame.as_chunks::<4>().0);
+        } else {
+            let frame = crate::sprites::resample(frame, from, edge);
+            sheet.pixels.extend_from_slice(frame.as_chunks::<4>().0);
+        }
     }
     let has_transparent = s.has_transparent || sheet.pixels.iter().any(|p| p[3] == 0);
     let levels = crate::mipmap::generate(
@@ -688,9 +699,16 @@ mod tests {
 
     #[test]
     fn source_chains_repeat_into_the_array_chain() {
-        // Sprites scaled up by whole pixels, at the array's size, and of a
-        // size that is not a power of two (scaled up to the next one).
-        for (native, size) in [(16, 16), (16, 64), (8, 32), (32, 64), (1, 16), (24, 32)] {
+        // Cover whole-pixel upscales, equal-edge, budget-shrunk, and non-power-of-two sprites.
+        for (native, size) in [
+            (16, 16),
+            (16, 64),
+            (8, 32),
+            (32, 64),
+            (1, 16),
+            (24, 32),
+            (128, 64),
+        ] {
             for strategy in [
                 Strategy::Auto,
                 Strategy::Mean,
@@ -706,11 +724,15 @@ mod tests {
                             ..settings(native, strategy)
                         },
                     ];
-                    let pixels = crate::sprites::resample(&frame(native, 3), native, size);
+                    let native_pixels = frame(native, 3);
+                    let pixels = crate::sprites::resample(&native_pixels, native, size);
                     let (expected, _) = super::super::mip_chain(&pixels, size, &settings, 1, 1);
-                    let (chain, edge) = source_chain(&pixels, size, &settings, 1);
+                    let (chain, edge) = source_chain(&native_pixels, size, &settings, 1);
+                    let (from_resized, edge_resized) = source_chain(&pixels, size, &settings, 1);
                     let fits = native.is_power_of_two() && native < size;
                     assert_eq!(edge, if fits { native } else { size });
+                    assert_eq!(edge_resized, edge);
+                    assert_eq!(chain, from_resized);
                     assert_eq!(
                         reference(&chain, &chain, 0, edge, size),
                         expected,
@@ -755,10 +777,12 @@ mod tests {
         for animation in &sprites.animations {
             for frame in 0..animation.frame_count() {
                 let pixels = animation.pixels(frame);
+                let resized = animation.resized_pixels(frame, 64, 64).unwrap();
                 let (expected, _) =
-                    super::super::mip_chain(pixels, 64, &sprites.mips, animation.layer, 1);
+                    super::super::mip_chain(&resized, 64, &sprites.mips, animation.layer, 1);
                 let (chain, edge) = source_chain(pixels, 64, &sprites.mips, animation.layer);
                 assert!(edge < 64, "layer {}", animation.layer);
+                assert_eq!(pixels.len(), (edge * edge * 4) as usize);
                 assert_eq!(reference(&chain, &chain, 0, edge, 64), expected);
             }
         }
@@ -941,9 +965,7 @@ mod tests {
             .iter()
             .map(|&(layer, native, metadata)| {
                 mips[layer as usize] = settings(native, Strategy::Cutout);
-                let frames = (0..3)
-                    .map(|f| crate::sprites::resample(&frame(native, layer * 7 + f), native, size))
-                    .collect();
+                let frames = (0..3).map(|f| frame(native, layer * 7 + f)).collect();
                 crate::sprites::test_frames(layer, frames, metadata)
             })
             .collect();
@@ -1031,9 +1053,7 @@ mod tests {
             .iter()
             .map(|&(layer, native, metadata)| {
                 mips[layer as usize] = settings(native, Strategy::Cutout);
-                let frames = (0..3)
-                    .map(|f| crate::sprites::resample(&frame(native, layer * 7 + f), native, size))
-                    .collect();
+                let frames = (0..3).map(|f| frame(native, layer * 7 + f)).collect();
                 crate::sprites::test_frames(layer, frames, metadata)
             })
             .collect();

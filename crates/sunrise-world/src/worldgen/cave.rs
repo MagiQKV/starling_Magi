@@ -479,8 +479,8 @@ pub struct GeodeFeature {
     middle: BlockStateProvider,
     outer: BlockStateProvider,
     inner_placements: Vec<BlockStateId>,
-    cannot_replace: Arc<BTreeSet<BlockStateId>>,
-    invalid_blocks: Arc<BTreeSet<BlockStateId>>,
+    cannot_replace: Arc<BTreeSet<BlockStateId>>, // LOOKUP
+    invalid_blocks: Arc<BTreeSet<BlockStateId>>, // LOOKUP
     layers: [f64; 4],
     crack_chance: f64,
     base_crack_size: f64,

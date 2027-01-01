@@ -1,6 +1,9 @@
 //! Quart-resolution biome storage and section-atomic noise-biome filling.
 use crate::heightmap::{Heightmap, HeightmapError, HeightmapType};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use sunrise_core::{
     biome::BiomeZoom,
     position::{BlockPos, ChunkPos},
@@ -137,7 +140,7 @@ fn index(x: i32, y: i32, z: i32) -> usize {
 /// Resident biome sections shared by decoration selection and block biome zoom.
 /// The seed is already obfuscated, as for `BiomeZoom` and the client protocol.
 pub struct BiomeRegion<T> {
-    chunks: BTreeMap<(i32, i32), BiomeChunk<T>>,
+    chunks: BTreeMap<(i32, i32), Arc<BiomeChunk<T>>>, // LOOKUP
     zoom: BiomeZoom,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,12 +156,21 @@ impl std::fmt::Display for BiomeRegionError {
 impl std::error::Error for BiomeRegionError {}
 impl<T: Clone> BiomeRegion<T> {
     pub fn new(chunks: Vec<BiomeChunk<T>>, obfuscated_seed: i64) -> Result<Self, BiomeRegionError> {
+        let shared = chunks.into_iter().map(Arc::new).collect(); // ORDER-FREE: Vec preserves input order
+        Self::from_shared(shared, obfuscated_seed)
+    }
+    /// Like [`Self::new`], sharing the chunks instead of copying them; a later `chunk_mut` copies only the chunk it writes.
+    pub fn from_shared(
+        chunks: Vec<Arc<BiomeChunk<T>>>,
+        obfuscated_seed: i64,
+    ) -> Result<Self, BiomeRegionError> {
         if chunks.is_empty() || chunks.len() > 4096 {
             return Err(BiomeRegionError::InvalidChunks);
         }
         let min = chunks[0].min_y;
         let height = chunks[0].height;
-        let mut stored = BTreeMap::new();
+        let mut stored = BTreeMap::new(); // LOOKUP
+        // ORDER-FREE: any bad chunk gives the same error
         for chunk in chunks {
             if chunk.min_y != min || chunk.height != height {
                 return Err(BiomeRegionError::InvalidChunks);
@@ -178,11 +190,13 @@ impl<T: Clone> BiomeRegion<T> {
     pub fn chunk(&self, p: ChunkPos) -> Result<&BiomeChunk<T>, BiomeRegionError> {
         self.chunks
             .get(&(p.x, p.z))
+            .map(|chunk| &**chunk)
             .ok_or(BiomeRegionError::MissingChunk(p))
     }
     pub fn chunk_mut(&mut self, p: ChunkPos) -> Result<&mut BiomeChunk<T>, BiomeRegionError> {
         self.chunks
             .get_mut(&(p.x, p.z))
+            .map(Arc::make_mut)
             .ok_or(BiomeRegionError::MissingChunk(p))
     }
     pub fn noise_biome(&self, quart: [i32; 3]) -> Result<&T, BiomeRegionError> {
@@ -214,5 +228,67 @@ impl<T: Clone> BiomeRegion<T> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A region built from shared chunks holds those very chunks and answers as one built from copies.
+    #[test]
+    fn shared_region_shares_its_chunks_and_answers_as_a_copied_one() {
+        let chunks: Vec<_> = [(0, 0), (1, 0), (0, -1)]
+            .into_iter()
+            .map(|(x, z)| {
+                let mut chunk = BiomeChunk::new(ChunkPos::new(x, z), -64, 64, 0u32).unwrap();
+                chunk
+                    .fill(-64, -1, |[qx, qy, qz]| {
+                        Ok::<_, ()>(
+                            (qx.wrapping_mul(31) ^ qy ^ qz.wrapping_mul(7)).rem_euclid(5) as u32,
+                        )
+                    })
+                    .unwrap();
+                Arc::new(chunk)
+            })
+            .collect();
+        let shared = BiomeRegion::from_shared(chunks.clone(), 1234).unwrap();
+        let copied =
+            BiomeRegion::new(chunks.iter().map(|c| (**c).clone()).collect(), 1234).unwrap();
+        for chunk in &chunks {
+            let p = chunk.position();
+            assert!(std::ptr::eq(shared.chunk(p).unwrap(), &**chunk));
+            assert_eq!(shared.present_in_chunk(p), copied.present_in_chunk(p));
+        }
+        for x in -4..32 {
+            for y in -70..4 {
+                for z in -20..16 {
+                    let block = BlockPos::new(x, y, z);
+                    assert_eq!(shared.biome(block), copied.biome(block));
+                    let quart = [x >> 1, y >> 2, z >> 1];
+                    assert_eq!(shared.noise_biome(quart), copied.noise_biome(quart));
+                }
+            }
+        }
+        let mut written = BiomeRegion::from_shared(chunks.clone(), 1234).unwrap();
+        written
+            .chunk_mut(ChunkPos::new(1, 0))
+            .unwrap()
+            .fill(-64, -1, |_| Ok::<_, ()>(9))
+            .unwrap();
+        assert_eq!(
+            written.present_in_chunk(ChunkPos::new(1, 0)).unwrap(),
+            vec![9]
+        );
+        assert_ne!(chunks[1].section(0).unwrap()[0], 9);
+        let duplicate = vec![chunks[0].clone(), chunks[0].clone()];
+        assert_eq!(
+            BiomeRegion::from_shared(duplicate, 0).err(),
+            Some(BiomeRegionError::InvalidChunks)
+        );
+        assert_eq!(
+            BiomeRegion::<u32>::from_shared(Vec::new(), 0).err(),
+            Some(BiomeRegionError::InvalidChunks)
+        );
     }
 }

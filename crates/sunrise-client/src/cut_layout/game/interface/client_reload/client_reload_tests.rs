@@ -11,6 +11,7 @@ use sunrise_client_gameplay::game::client_reload::{
     stage_client_reload,
 };
 use sunrise_client_gameplay::game::native_hooks::game_shutting_down::GameHooks;
+use sunrise_gameplay_common::game::SideGame as _;
 
 fn id(value: &str) -> Identifier {
     Identifier::parse(value).unwrap()
@@ -161,76 +162,80 @@ fn panicking_client_reload_registration_discards_its_listener_and_edges() {
     }
 
     with_uncached_client_game(|game| {
-        let staged_failure = Arc::new(AtomicBool::new(false));
-        let trace = Arc::new(Mutex::new(Vec::new()));
-        let mods = vec![
-            ModEntry::new(
-                "broken_reload",
-                Box::new(Register {
-                    fails: true,
-                    staged_failure: staged_failure.clone(),
-                    trace: trace.clone(),
-                }),
-            ),
-            ModEntry::new(
-                "healthy_reload",
-                Box::new(Register {
-                    fails: false,
-                    staged_failure: staged_failure.clone(),
-                    trace: trace.clone(),
-                }),
-            ),
-        ]
-        .into();
-        mod_platform::testing::with_mods(mods, || {
-            let old = game.client.client_pack.render.generation;
-            let staged = stage_pack(
-                &game.vanilla_root(),
-                &[],
-                &[],
-                &game.mods,
-                game.register_client_reload_listeners(
+        game.with_here(|game, lp| {
+            let staged_failure = Arc::new(AtomicBool::new(false));
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let mods = vec![
+                ModEntry::new(
+                    "broken_reload",
+                    Box::new(Register {
+                        fails: true,
+                        staged_failure: staged_failure.clone(),
+                        trace: trace.clone(),
+                    }),
+                ),
+                ModEntry::new(
+                    "healthy_reload",
+                    Box::new(Register {
+                        fails: false,
+                        staged_failure: staged_failure.clone(),
+                        trace: trace.clone(),
+                    }),
+                ),
+            ]
+            .into();
+            mod_platform::testing::with_mods(mods, || {
+                let old = game.client.client_pack.render.generation;
+                let listeners = game.register_client_reload_listeners(
+                    lp,
                     &game
                         .capture_candidate_settings(&game.options.resources)
                         .unwrap(),
-                ),
-                &[],
-                &game.pack.assets,
-                &game.res,
-                game.client_res(),
-                &game.client.client_pack.context,
-                game.client.settings.force_unicode,
-                game.client.settings.japanese_glyphs,
-                &Progress::new(),
-            )
-            .unwrap();
-            let candidate = staged.client_pack.render.generation;
-            assert_ne!(candidate, old);
-            assert_eq!(game.client.client_pack.render.generation, old);
-            assert!(staged_failure.load(Ordering::Relaxed));
-            assert_eq!(*trace.lock().unwrap(), ["prepare before", "prepare after"]);
-            APPLY_GENERATIONS.replace(Some(Vec::new()));
-            let result = game.apply_staged_pack(staged);
-            let generations = APPLY_GENERATIONS.take().unwrap();
-            result.unwrap();
-            assert_eq!(game.client.client_pack.render.generation, candidate);
-            assert_eq!(generations, [old, candidate]);
-            assert_eq!(
-                *trace.lock().unwrap(),
-                [
-                    "prepare before",
-                    "prepare after",
-                    "apply before",
-                    "apply after",
-                ]
-            );
-            assert_eq!(
-                mod_api::__private::take_hook_panics().as_slice(),
-                [mod_api::__private::HookPanicReport {
-                    mod_id: "broken_reload",
-                    hook: "add_client_reload_listeners",
-                },]
-            );
+                );
+                let staged = stage_pack(
+                    &game.vanilla_root(),
+                    &[],
+                    &[],
+                    &game.mods,
+                    listeners,
+                    &[],
+                    &game.pack.assets,
+                    &game.res,
+                    game.client_res(),
+                    &game.client.client_pack.context,
+                    game.client.settings.force_unicode,
+                    game.client.settings.japanese_glyphs,
+                    &Progress::new(),
+                )
+                .unwrap();
+                let candidate = staged.client_pack.render.generation;
+                assert_ne!(candidate, old);
+                assert_eq!(game.client.client_pack.render.generation, old);
+                assert!(staged_failure.load(Ordering::Relaxed));
+                assert_eq!(*trace.lock().unwrap(), ["prepare before", "prepare after"]);
+                APPLY_GENERATIONS.replace(Some(Vec::new()));
+                let result = game.apply_staged_pack(lp, staged);
+                let generations = APPLY_GENERATIONS.take().unwrap();
+                result.unwrap();
+                assert_eq!(game.client.client_pack.render.generation, candidate);
+                assert_eq!(generations, [old, candidate]);
+                assert_eq!(
+                    *trace.lock().unwrap(),
+                    [
+                        "prepare before",
+                        "prepare after",
+                        "apply before",
+                        "apply after",
+                    ]
+                );
+                assert_eq!(
+                    mod_api::__private::take_hook_panics().as_slice(),
+                    [mod_api::__private::HookPanicReport {
+                        mod_id: "broken_reload",
+                        hook: "add_client_reload_listeners",
+                    },]
+                );
+            });
         });
     });
 }
@@ -635,6 +640,7 @@ fn initial_load_stages_and_applies_client_reload_listeners() {
                         loaded.client_applies,
                         loaded.entity_models,
                         None,
+                        None,
                         sunrise_gameplay::game::server_side::integrated::serve,
                         sunrise_gameplay::game::server_side::integrated::run_component_harness_on_server,
                         crate::game::session_verifier(),
@@ -642,7 +648,7 @@ fn initial_load_stages_and_applies_client_reload_listeners() {
                     )
                     .unwrap()
                     .unwrap();
-                    assert_eq!(game.client.client_pack.render.generation, 0);
+                     game.with_here(|game, lp| {assert_eq!(game.client.client_pack.render.generation, 0);
                     assert_eq!(
                         game.client
                             .client_pack
@@ -658,7 +664,7 @@ fn initial_load_stages_and_applies_client_reload_listeners() {
                         Ok(None)
                     };
                     APPLY_GENERATIONS.replace(Some(Vec::new()));
-                    let result = game.apply_pending_client_start(*pending, renderer);
+                    let result = game.apply_pending_client_start(lp, *pending, renderer);
                     let generations = APPLY_GENERATIONS.take().unwrap();
                     if reject_renderer {
                         let error = result.expect_err("startup must refuse a failed renderer");
@@ -669,7 +675,7 @@ fn initial_load_stages_and_applies_client_reload_listeners() {
                             *trace.lock().unwrap(),
                             ["prepare before", "bake model", "prepare after"]
                         );
-                        continue;
+                        return;
                     }
                     assert!(result.unwrap());
                     assert_eq!(game.client.client_pack.render.generation, candidate);
@@ -690,7 +696,7 @@ fn initial_load_stages_and_applies_client_reload_listeners() {
                         "observe published models",
                         "apply after",
                     ]);
-                    assert_eq!(*trace.lock().unwrap(), expected);
+                    assert_eq!(*trace.lock().unwrap(), expected);});
                 }
             });
         })
@@ -838,85 +844,90 @@ fn client_reload_reads_real_assets_with_pack_overrides() {
     .into();
     with_mods(mods, || {
         with_client_game(|game| {
-            let resources = game.options.resources.clone();
-            let enabled = BTreeSet::new();
-            let mut sources = sunrise_gameplay_common::game::mods::ModsState {
-                dev: vec![mod_dir.clone()],
-                ..Default::default()
-            };
-            sources.select(&std::env::current_dir().unwrap(), &enabled);
-            // The merged root without `startup_root`'s process-wide mod
-            // registrations, which a test must not freeze for the others
-            // (`brewing`'s mod effects among them).
-            let merged = |packs: &[sunrise_client::packs::Pack]| {
-                let base = sunrise_gameplay_common::game::mods::content_overlay(
-                    &resources,
-                    &sources,
-                    &dir.join("jars"),
+            game.with_here(|game, lp| {
+                let resources = game.options.resources.clone();
+                let enabled = BTreeSet::new();
+                let mut sources = sunrise_gameplay_common::game::mods::ModsState {
+                    dev: vec![mod_dir.clone()],
+                    ..Default::default()
+                };
+                sources.select(&std::env::current_dir().unwrap(), &enabled);
+                // The merged root without `startup_root`'s process-wide mod
+                // registrations, which a test must not freeze for the others
+                // (`brewing`'s mod effects among them).
+                let merged = |packs: &[sunrise_client::packs::Pack]| {
+                    let base = sunrise_gameplay_common::game::mods::content_overlay(
+                        &resources,
+                        &sources,
+                        &dir.join("jars"),
+                    )
+                    .unwrap()
+                    .root;
+                    sunrise_client::packs::resources(base.source().clone(), packs).unwrap()
+                };
+                // The mod's packaged asset over nothing, with the real root's own
+                // assets in the same view.
+                let root = merged(&[]);
+                let ((), prepared) = stage_client_reload(
+                    &root,
+                    game.register_client_reload_listeners(
+                        lp,
+                        &game
+                            .capture_candidate_settings(&game.options.resources)
+                            .unwrap(),
+                    ),
+                    || Ok::<_, ReloadStageError>(()),
                 )
-                .unwrap()
-                .root;
-                sunrise_client::packs::resources(base.source().clone(), packs).unwrap()
-            };
-            // The mod's packaged asset over nothing, with the real root's own
-            // assets in the same view.
-            let root = merged(&[]);
-            let ((), prepared) = stage_client_reload(
-                &root,
-                game.register_client_reload_listeners(
-                    &game
-                        .capture_candidate_settings(&game.options.resources)
-                        .unwrap(),
-                ),
-                || Ok::<_, ReloadStageError>(()),
-            )
-            .unwrap();
-            assert!(live.lock().unwrap().is_empty(), "nothing published yet");
-            apply_client_reload(prepared);
-            assert_eq!(live.lock().unwrap().as_slice(), ["mod"]);
-            assert!(
-                vanilla.load(Ordering::SeqCst) >= 5,
-                "the real root's own post_effect assets join the view"
-            );
-            // A selected resource pack overrides the mod's packaged asset.
-            let packs = sunrise_client::packs::folder(
-                &dir.join("packs"),
-                sunrise_client::packs::RESOURCE_FORMAT,
-            );
-            assert_eq!(packs.len(), 1);
-            let root = merged(&packs);
-            let ((), prepared) = stage_client_reload(
-                &root,
-                game.register_client_reload_listeners(
-                    &game
-                        .capture_candidate_settings(&game.options.resources)
-                        .unwrap(),
-                ),
-                || Ok::<_, ReloadStageError>(()),
-            )
-            .unwrap();
-            apply_client_reload(prepared);
-            assert_eq!(live.lock().unwrap().as_slice(), ["mod", "pack"]);
-            // A rejected prepare aborts the reload and keeps the previous state.
-            reject.store(true, Ordering::Relaxed);
-            let root = merged(&[]);
-            let Err(error) = stage_client_reload(
-                &root,
-                game.register_client_reload_listeners(
-                    &game
-                        .capture_candidate_settings(&game.options.resources)
-                        .unwrap(),
-                ),
-                || Ok::<_, ReloadStageError>(()),
-            ) else {
-                panic!("a failing listener stops the whole reload")
-            };
-            assert!(error.to_string().contains("client_test:hats"));
-            assert_eq!(
-                live.lock().unwrap().as_slice(),
-                ["mod", "pack"],
-                "the refused reload publishes nothing"
-            );
+                .unwrap();
+                assert!(live.lock().unwrap().is_empty(), "nothing published yet");
+                apply_client_reload(prepared);
+                assert_eq!(live.lock().unwrap().as_slice(), ["mod"]);
+                assert!(
+                    vanilla.load(Ordering::SeqCst) >= 5,
+                    "the real root's own post_effect assets join the view"
+                );
+                // A selected resource pack overrides the mod's packaged asset.
+                let packs = sunrise_client::packs::folder(
+                    &dir.join("packs"),
+                    sunrise_client::packs::RESOURCE_FORMAT,
+                );
+                assert_eq!(packs.len(), 1);
+                let root = merged(&packs);
+                let ((), prepared) = stage_client_reload(
+                    &root,
+                    game.register_client_reload_listeners(
+                        lp,
+                        &game
+                            .capture_candidate_settings(&game.options.resources)
+                            .unwrap(),
+                    ),
+                    || Ok::<_, ReloadStageError>(()),
+                )
+                .unwrap();
+                apply_client_reload(prepared);
+                assert_eq!(live.lock().unwrap().as_slice(), ["mod", "pack"]);
+                // A rejected prepare aborts the reload and keeps the previous state.
+                reject.store(true, Ordering::Relaxed);
+                let root = merged(&[]);
+                let Err(error) = stage_client_reload(
+                    &root,
+                    game.register_client_reload_listeners(
+                        lp,
+                        &game
+                            .capture_candidate_settings(&game.options.resources)
+                            .unwrap(),
+                    ),
+                    || Ok::<_, ReloadStageError>(()),
+                ) else {
+                    panic!("a failing listener stops the whole reload")
+                };
+                assert!(error.to_string().contains("client_test:hats"));
+                assert_eq!(
+                    live.lock().unwrap().as_slice(),
+                    ["mod", "pack"],
+                    "the refused reload publishes nothing"
+                );
+            });
         });
     });
     std::fs::remove_dir_all(dir).unwrap();
@@ -952,7 +963,9 @@ fn client_setup_reaches_each_listener_once_per_firing() {
     .into();
     with_mods(mods, || {
         with_client_game(|game| {
-            game.native_client_setup();
+            game.with_here(|game, lp| {
+                game.native_client_setup(lp);
+            });
         });
     });
     assert_eq!(
@@ -1068,26 +1081,30 @@ fn the_lifecycle_moments_fire_once_each_in_order() {
     let mods = vec![ModEntry::new("log", Box::new(Log(log.clone())))].into();
     with_mods(mods, || {
         with_game(|game| {
-            game.options.execution_role =
-                sunrise_gameplay_common::game::execution_role::ExecutionRole::DedicatedServer;
-            game.native_lifecycle_world_closed();
-            log.lock().unwrap().clear();
-            game.native_server_about_to_start(true);
-            game.native_lifecycle_open_started();
-            game.native_server_starting(true);
-            game.native_lifecycle_world_ready();
-            game.native_lifecycle_world_ready();
-            game.native_lifecycle.begin_close();
-            game.native_server_stopping(true);
-            game.native_lifecycle_world_closed();
-            game.native_lifecycle_world_closed();
-            game.native_server_stopped(true);
-            game.native_game_shutting_down();
+            game.with_turn(|game, lp| {
+                game.options.execution_role =
+                    sunrise_gameplay_common::game::execution_role::ExecutionRole::DedicatedServer;
+                game.native_lifecycle_world_closed(lp);
+                log.lock().unwrap().clear();
+                game.native_server_about_to_start(lp, true);
+                game.native_lifecycle_open_started(lp);
+                game.native_server_starting(lp, true);
+                game.native_lifecycle_world_ready(lp);
+                game.native_lifecycle_world_ready(lp);
+                game.native_lifecycle.begin_close();
+                game.native_server_stopping(lp, true);
+                game.native_lifecycle_world_closed(lp);
+                game.native_lifecycle_world_closed(lp);
+                game.native_server_stopped(lp, true);
+                game.native_game_shutting_down(lp);
+            });
         });
         with_client_game(|game| {
-            game.native_client_stopping();
-            game.native_client_stopped();
-            game.native_game_shutting_down();
+            game.with_here(|game, lp| {
+                game.native_client_stopping(lp);
+                game.native_client_stopped(lp);
+                game.native_game_shutting_down(lp);
+            });
         });
     });
     assert_eq!(
@@ -1129,25 +1146,24 @@ fn an_arm_pose_answer_replaces_the_pose_the_item_gives() {
 
     let stick = sunrise_items::items::ItemStack::new("minecraft:stick", 1);
     with_client_game(|game| {
-        let mut m = sunrise_sim::mobs::Mob::new(
-            1,
-            game.client_res().player_type().clone().unwrap(),
-            sunrise_core::geometry::Vec3::ZERO,
-            0.0,
-        );
-        for slot in [
-            sunrise_items::equipment::MAINHAND,
-            sunrise_items::equipment::OFFHAND,
-        ] {
-            m.extra.set_slot_stack(slot, Some(stick.clone()));
-        }
-        assert_eq!(game.held_arm_poses(1, &m), [None, None]);
-        let mods = vec![ModEntry::new("horn", Box::new(Horn))].into();
-        with_mods(mods, || {
-            assert_eq!(
-                game.held_arm_poses(1, &m),
-                [Some(sunrise_core::arm_pose::ArmPose::TootHorn), None]
-            );
+        game.with_here(|game, lp| {
+            let mut m =
+                sunrise_sim::mobs::Mob::new(game.client_res().player_type().clone().unwrap(), 0.0);
+            for slot in [
+                sunrise_items::equipment::MAINHAND,
+                sunrise_items::equipment::OFFHAND,
+            ] {
+                m.extra.set_slot_stack(slot, Some(stick.clone()));
+            }
+            let synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&m, None);
+            assert_eq!(game.held_arm_poses(lp, 1, &m, synced.read()), [None, None]);
+            let mods = vec![ModEntry::new("horn", Box::new(Horn))].into();
+            with_mods(mods, || {
+                assert_eq!(
+                    game.held_arm_poses(lp, 1, &m, synced.read()),
+                    [Some(sunrise_core::arm_pose::ArmPose::TootHorn), None]
+                );
+            });
         });
     });
 }
@@ -1214,53 +1230,57 @@ fn refused_client_context_keeps_pack_and_listeners() {
     };
 
     with_uncached_client_game(|game| {
-        let mut staged = stage_pack(
-            &game.vanilla_root(),
-            &[],
-            &[],
-            &game.mods,
-            game.register_client_reload_listeners(
+        game.with_here(|game, lp| {
+            let listeners = game.register_client_reload_listeners(
+                lp,
                 &game
                     .capture_candidate_settings(&game.options.resources)
                     .unwrap(),
-            ),
-            &[],
-            &game.pack.assets,
-            &game.res,
-            game.client_res(),
-            &game.client.client_pack.context,
-            game.client.settings.force_unicode,
-            game.client.settings.japanese_glyphs,
-            &Progress::new(),
-        )
-        .unwrap();
-        let root =
-            std::env::temp_dir().join(format!("client-reload-refusal-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(
-            root.join(sunrise_mod_package::enabled::MARKER),
-            b"invalid json",
-        )
-        .unwrap();
-        staged.root = root.clone();
-        let applied = Arc::new(AtomicBool::new(false));
-        let flag = applied.clone();
-        staged.client_applies.push(PreparedStep::Mod {
-            apply: Box::new(move || {
-                flag.store(true, Ordering::SeqCst);
-            }),
-            owner: None,
-            id: id("test:listener"),
+            );
+            let mut staged = stage_pack(
+                &game.vanilla_root(),
+                &[],
+                &[],
+                &game.mods,
+                listeners,
+                &[],
+                &game.pack.assets,
+                &game.res,
+                game.client_res(),
+                &game.client.client_pack.context,
+                game.client.settings.force_unicode,
+                game.client.settings.japanese_glyphs,
+                &Progress::new(),
+            )
+            .unwrap();
+            let root =
+                std::env::temp_dir().join(format!("client-reload-refusal-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join(sunrise_mod_package::enabled::MARKER),
+                b"invalid json",
+            )
+            .unwrap();
+            staged.root = root.clone();
+            let applied = Arc::new(AtomicBool::new(false));
+            let flag = applied.clone();
+            staged.client_applies.push(PreparedStep::Mod {
+                apply: Box::new(move || {
+                    flag.store(true, Ordering::SeqCst);
+                }),
+                owner: None,
+                id: id("test:listener"),
+            });
+            let old_root = game.options.resources.clone();
+            let old_pack = game.pack.source.clone();
+            let old_context = game.loop_context.clone();
+            assert!(game.apply_staged_pack(lp, staged).is_err());
+            assert_eq!(game.options.resources, old_root);
+            assert!(game.pack.source.same_generation(&old_pack));
+            assert!(Arc::ptr_eq(&game.loop_context, &old_context));
+            assert!(!applied.load(Ordering::SeqCst));
+            std::fs::remove_dir_all(root).unwrap();
         });
-        let old_root = game.options.resources.clone();
-        let old_pack = game.pack.source.clone();
-        let old_context = game.loop_context.clone();
-        assert!(game.apply_staged_pack(staged).is_err());
-        assert_eq!(game.options.resources, old_root);
-        assert!(game.pack.source.same_generation(&old_pack));
-        assert!(Arc::ptr_eq(&game.loop_context, &old_context));
-        assert!(!applied.load(Ordering::SeqCst));
-        std::fs::remove_dir_all(root).unwrap();
     });
 }
 
@@ -1378,17 +1398,22 @@ fn client_completion_reads_published_resources_without_world_access() {
     // Build the client first: this probe only expects the later registration
     // context, not the startup context that has no published assets yet.
     with_client_game(|game| {
-        mod_platform::testing::with_mods(mods, || {
-            let version = game.block_sprites_version();
-            let _ = game.register_client_reload_listeners(
-                &game
-                    .capture_candidate_settings(&game.options.resources)
-                    .unwrap(),
-            );
-            assert_eq!(*seen.lock().unwrap(), [version]);
-            game.native_client_resources_reloaded();
-            game.native_client_resources_reloaded();
-            assert_eq!(*seen.lock().unwrap(), [version, version, version]);
+        game.with_here(|game, lp| {
+            mod_platform::testing::with_mods(mods, || {
+                let version = mod_api::prelude::ClientRenderClientHost::block_sprites_version(
+                    &game.at_ref(lp),
+                );
+                let _ = game.register_client_reload_listeners(
+                    lp,
+                    &game
+                        .capture_candidate_settings(&game.options.resources)
+                        .unwrap(),
+                );
+                assert_eq!(*seen.lock().unwrap(), [version]);
+                game.native_client_resources_reloaded(lp);
+                game.native_client_resources_reloaded(lp);
+                assert_eq!(*seen.lock().unwrap(), [version, version, version]);
+            });
         });
     });
 }
@@ -1492,6 +1517,7 @@ fn client_startup_finishes_configs_before_the_first_runtime_callback() {
                             vec![PreparedClientReload::Vanilla(())],
                             None,
                             None,
+                            None,
                             sunrise_gameplay::game::server_side::integrated::serve,
                             sunrise_gameplay::game::server_side::integrated::run_component_harness_on_server,
                             crate::game::session_verifier(),
@@ -1501,7 +1527,7 @@ fn client_startup_finishes_configs_before_the_first_runtime_callback() {
                         .unwrap();
                         // The event loop dispatches this before any per-tick work,
                         // even on the title screen, without a world or renderer.
-                        started.native_client_tick_pre();
+                        started.with_here(|started, lp| started.native_client_tick_pre(lp));
                         assert_eq!(
                             started.client.chat_ui.options.resource_error.as_deref(),
                             pack_error
@@ -1599,111 +1625,223 @@ fn humanoid_arm_pose_mod_reads_mob_state_and_changes_the_model() {
             (event.hand == Hand::Main).then_some(ArmPose::ThrowTrident)
         }
     }
-    fn arms(m: &Mob, models: &sunrise_client::mobs_render::ClientMobModels) -> [[f32; 9]; 2] {
-        let mut poses = Poses::new(models.model(&m.kind.id).unwrap());
-        anim::setup(m, &anim::state(m, 0.0), &mut poses, &HashMap::new());
+    fn arms(
+        read: sunrise_sim::mobs::MobRead<'_>,
+        old: sunrise_sim::mobs::OldLiving,
+        models: &sunrise_client::mobs_render::ClientMobModels,
+    ) -> [[f32; 9]; 2] {
+        let mut poses = Poses::new(models.model(&read.mob.kind.id).unwrap());
+        anim::setup(
+            read.mob,
+            read.base,
+            read.synced,
+            &anim::state(read.mob, read.base, read.synced, None, false, 0.0, old),
+            &mut poses,
+            &HashMap::new(),
+        );
         [*poses.get("right_arm"), *poses.get("left_arm")]
     }
     with_client_game(|game| {
-        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO));
-        game.player.as_mut().unwrap().entity_id = 7;
-        game.common.inventory[game.common.selected] = Some(ItemStack::new("minecraft:stick", 1));
-        game.offhand = Some(ItemStack::new("minecraft:brush", 3));
-        game.offhand.as_mut().unwrap().damage = 9;
-        game.tick_player_model();
-        let own_before =
-            anim::humanoid_arm_poses(game.client.player_model.as_ref().unwrap(), [None; 2], 0.0);
-        assert_eq!(own_before, [sunrise_core::arm_pose::ArmPose::Item; 2]);
-        for (id, kind) in [
-            (60, "minecraft:zombie"),
-            (61, "minecraft:skeleton"),
-            (62, "minecraft:pig"),
-        ] {
-            let mut m = Mob::new(
-                id,
-                game.res.mob_types().get(kind).unwrap().clone(),
-                Vec3::ZERO,
+        game.with_here(|game, lp| {
+            lp.common
+                .pl
+                .player
+                .set_live(PlayerMotion::new(game.motion, Vec3::ZERO));
+            lp.common.pl.player.as_mut().unwrap().entity_id = 7;
+            lp.common.pl.inventory[lp.common.pl.selected] =
+                Some(ItemStack::new("minecraft:stick", 1));
+            lp.common.pl.offhand = Some(ItemStack::new("minecraft:brush", 3));
+            lp.common.pl.offhand.as_mut().unwrap().damage = 9;
+            game.tick_player_model(lp);
+            let own_before = anim::humanoid_arm_poses(
+                game.client.player_model.as_ref().unwrap(),
+                game.client.player_model_synced.as_ref().unwrap().read(),
+                [None; 2],
                 0.0,
             );
-            m.extra
-                .set_slot_stack(MAINHAND, Some(ItemStack::new("minecraft:stick", 2)));
-            m.extra
-                .set_slot_stack(OFFHAND, Some(ItemStack::new("minecraft:brush", 3)));
-            game.entities.mobs.push(m);
-        }
-        let mut player = Mob::new(
-            8,
-            game.client_res().player_type().clone().unwrap(),
-            Vec3::ZERO,
-            0.0,
-        );
-        player
-            .extra
-            .set_slot_stack(MAINHAND, Some(ItemStack::new("minecraft:stick", 1)));
-        game.entities.mobs.push(player);
-        let m = &mut game.entities.mobs[0];
-        let mut brush = ItemStack::new("minecraft:brush", 3);
-        brush.damage = 9;
-        m.extra.set_slot_stack(OFFHAND, Some(brush));
-        m.extra.main_hand_left = true;
-        m.extra.using_item = 12;
-        m.extra.using_off_hand = true;
-        let baseline: Vec<_> = {
-            let models = game.client_res().client_mob_models();
-            game.entities.mobs.iter().map(|m| arms(m, models)).collect()
-        };
-        game.extract_remote_arm_poses();
-        {
+            assert_eq!(own_before, [sunrise_core::arm_pose::ArmPose::Item; 2]);
+            let mut keys = Vec::new();
+            for (id, kind) in [
+                (60, "minecraft:zombie"),
+                (61, "minecraft:skeleton"),
+                (62, "minecraft:pig"),
+            ] {
+                let mut m = Mob::new(game.res.mob_types().get(kind).unwrap().clone(), 0.0);
+                m.extra
+                    .set_slot_stack(MAINHAND, Some(ItemStack::new("minecraft:stick", 2)));
+                m.extra
+                    .set_slot_stack(OFFHAND, Some(ItemStack::new("minecraft:brush", 3)));
+                let bounds = m.bounds_at(Vec3::ZERO);
+                let key = game.admit_object_replica(
+                    lp,
+                    id,
+                    m.kind.type_key,
+                    Vec3::ZERO,
+                    [0.0, 0.0],
+                    bounds,
+                );
+                lp.common.lv.bodies.mobs.insert(key, m);
+                keys.push(key);
+            }
+            let mut player = Mob::new(game.client_res().player_type().clone().unwrap(), 0.0);
+            player
+                .extra
+                .set_slot_stack(MAINHAND, Some(ItemStack::new("minecraft:stick", 1)));
+            let bounds = player.bounds_at(Vec3::ZERO);
+            let key = game.admit_object_replica(
+                lp,
+                8,
+                player.kind.type_key,
+                Vec3::ZERO,
+                [0.0, 0.0],
+                bounds,
+            );
+            lp.common.lv.bodies.mobs.insert(key, player);
+            keys.push(key);
+            let m = lp.common.lv.bodies.mobs.get_mut(keys[0]).unwrap();
+            let mut brush = ItemStack::new("minecraft:brush", 3);
+            brush.damage = 9;
+            m.extra.set_slot_stack(OFFHAND, Some(brush));
+            m.extra.using_item = 12;
+            let store = &game.client.replica_store;
+            let mut work = sunrise_sim::mobs::MobSyncedWork::lend(
+                store.base(keys[0]).unwrap(),
+                store.cold(keys[0]).unwrap(),
+                store.body(keys[0]).unwrap(),
+            )
+            .unwrap();
+            work.set_main_hand_left(true);
+            work.set_using_off_hand(true);
+            let base = *game.client.replica_store.view().base(keys[0]).unwrap();
+            let mut edit = game.client.replica_store.edit();
+            let mut synced = edit
+                .synced(sunrise_sim::store::occupant::ClientOccupant(keys[0]))
+                .unwrap();
+            work.write_back(
+                lp.common.lv.bodies.mobs.get(keys[0]).unwrap(),
+                &base,
+                &mut synced,
+            );
+            edit.commit();
+            let baseline: Vec<_> = {
+                let models = game.client_res().client_mob_models();
+                keys.iter()
+                    .map(|&k| {
+                        arms(
+                            sunrise_sim::mobs::mob_read(
+                                &lp.common.lv.bodies.mobs,
+                                &game.client.replica_store,
+                                k,
+                            )
+                            .unwrap(),
+                            game.client.replicas.old_living(k).unwrap(),
+                            models,
+                        )
+                    })
+                    .collect()
+            };
+            game.extract_remote_arm_poses(lp);
+            {
+                let models = game.client_res().client_mob_models();
+                assert_eq!(
+                    keys.iter()
+                        .map(|&k| {
+                            arms(
+                                sunrise_sim::mobs::mob_read(
+                                    &lp.common.lv.bodies.mobs,
+                                    &game.client.replica_store,
+                                    k,
+                                )
+                                .unwrap(),
+                                game.client.replicas.old_living(k).unwrap(),
+                                models,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    baseline
+                );
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            with_mods(
+                vec![ModEntry::new("mob-pose", Box::new(MobPose(calls.clone())))].into(),
+                || {
+                    game.extract_remote_arm_poses(lp);
+                    assert_eq!(
+                        lp.common
+                            .lv
+                            .bodies
+                            .mobs
+                            .get(keys[0])
+                            .unwrap()
+                            .extra
+                            .held_arm_pose,
+                        [Some(sunrise_core::arm_pose::ArmPose::ThrowTrident), None]
+                    );
+                    {
+                        let models = game.client_res().client_mob_models();
+                        let posed = arms(
+                            sunrise_sim::mobs::mob_read(
+                                &lp.common.lv.bodies.mobs,
+                                &game.client.replica_store,
+                                keys[0],
+                            )
+                            .unwrap(),
+                            game.client.replicas.old_living(keys[0]).unwrap(),
+                            models,
+                        );
+                        assert!((posed[1][3] + std::f32::consts::PI).abs() < 1e-6);
+                        assert_ne!(posed, baseline[0]);
+                        for (&k, expected) in keys[1..].iter().zip(&baseline[1..]) {
+                            let read = sunrise_sim::mobs::mob_read(
+                                &lp.common.lv.bodies.mobs,
+                                &game.client.replica_store,
+                                k,
+                            )
+                            .unwrap();
+                            let old = game.client.replicas.old_living(k).unwrap();
+                            assert_eq!(arms(read, old, models), *expected);
+                        }
+                    }
+                    let empty = Mob::new(
+                        lp.common.lv.bodies.mobs.get(keys[0]).unwrap().kind.clone(),
+                        0.0,
+                    );
+                    let empty_synced = sunrise_sim::mobs::MobSyncedWork::for_mob(&empty, None);
+                    assert_eq!(
+                        game.held_arm_poses(lp, 60, &empty, empty_synced.read()),
+                        [None; 2]
+                    );
+                    // The local player's extraction also exposes its actual off-hand stack.
+                    game.extract_player_arm_pose(lp);
+                    let own = game.client.player_model.as_ref().unwrap();
+                    let own_synced = game.client.player_model_synced.as_ref().unwrap().read();
+                    assert_eq!(
+                        anim::humanoid_arm_poses(own, own_synced, own.extra.held_arm_pose, 0.0),
+                        own_before
+                    );
+                },
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            game.extract_remote_arm_poses(lp);
             let models = game.client_res().client_mob_models();
             assert_eq!(
-                game.entities
-                    .mobs
-                    .iter()
-                    .map(|m| arms(m, models))
+                keys.iter()
+                    .map(|&k| {
+                        arms(
+                            sunrise_sim::mobs::mob_read(
+                                &lp.common.lv.bodies.mobs,
+                                &game.client.replica_store,
+                                k,
+                            )
+                            .unwrap(),
+                            game.client.replicas.old_living(k).unwrap(),
+                            models,
+                        )
+                    })
                     .collect::<Vec<_>>(),
                 baseline
             );
-        }
-        let calls = Arc::new(AtomicUsize::new(0));
-        with_mods(
-            vec![ModEntry::new("mob-pose", Box::new(MobPose(calls.clone())))].into(),
-            || {
-                game.extract_remote_arm_poses();
-                assert_eq!(
-                    game.entities.mobs[0].extra.held_arm_pose,
-                    [Some(sunrise_core::arm_pose::ArmPose::ThrowTrident), None]
-                );
-                {
-                    let models = game.client_res().client_mob_models();
-                    let posed = arms(&game.entities.mobs[0], models);
-                    assert!((posed[1][3] + std::f32::consts::PI).abs() < 1e-6);
-                    assert_ne!(posed, baseline[0]);
-                    for (m, expected) in game.entities.mobs[1..].iter().zip(&baseline[1..]) {
-                        assert_eq!(arms(m, models), *expected);
-                    }
-                }
-                let empty = Mob::new(60, game.entities.mobs[0].kind.clone(), Vec3::ZERO, 0.0);
-                assert_eq!(game.held_arm_poses(60, &empty), [None; 2]);
-                // The local player's extraction also exposes its actual off-hand stack.
-                game.extract_player_arm_pose();
-                let own = game.client.player_model.as_ref().unwrap();
-                assert_eq!(
-                    anim::humanoid_arm_poses(own, own.extra.held_arm_pose, 0.0),
-                    own_before
-                );
-            },
-        );
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        game.extract_remote_arm_poses();
-        let models = game.client_res().client_mob_models();
-        assert_eq!(
-            game.entities
-                .mobs
-                .iter()
-                .map(|m| arms(m, models))
-                .collect::<Vec<_>>(),
-            baseline
-        );
+        });
     });
 }
 

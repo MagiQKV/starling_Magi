@@ -5,10 +5,10 @@
 //! collision query that meets a state whose parts opt in asks it, every time, as vanilla asks
 //! `getCollisionShape` for every block of every sweep. It runs on the thread that ticks the level and nowhere else, so a worker
 //! reads the normal shape. The part holds no `Host`: it answers from the query.
+use crate::fast_hash::FxHashMap;
 use mod_api::{CollisionEntityKind, CollisionQuery};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     sync::Arc,
 };
 use sunrise_core::{geometry::VoxelShape, position::BlockPos};
@@ -57,12 +57,12 @@ pub struct ModParts {
     dimension: RefCell<Option<Arc<str>>>,
     /// Each level's dimension id, shared between its ticks: a server ticks its levels in turn on
     /// one thread, so switching levels looks one up rather than building it again.
-    dimensions: RefCell<HashMap<String, Arc<str>>>,
+    dimensions: RefCell<FxHashMap<String, Arc<str>>>, // LOOKUP
     /// Whether a part is running: a query made inside it gets the normal shape, never a nested
     /// call.
     busy: Cell<bool>,
     /// The item ids queries have named, shared between them.
-    items: RefCell<HashMap<String, Arc<str>>>,
+    items: RefCell<FxHashMap<String, Arc<str>>>, // LOOKUP
     /// The fluid lists queries have named, shared between them.
     fluids: RefCell<Vec<(&'static [&'static str], Arc<[Arc<str>]>)>>,
 }

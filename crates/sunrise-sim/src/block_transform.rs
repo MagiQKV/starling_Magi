@@ -3,6 +3,7 @@
 //! is decoded and evaluated through `sunrise_world::worldgen::state_provider`.
 //! `tools/test_block_transformer_parity.py` compares every block state with
 //! vanilla.
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::items::Items;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -46,7 +47,7 @@ enum GuideHint {
     #[default]
     Empty,
     Any,
-    Specific(HashSet<String>),
+    Specific(FxHashSet<String>), // LOOKUP
 }
 
 #[derive(Default)]
@@ -55,8 +56,8 @@ enum GuideHintBuilder {
     Empty,
     Any,
     Specific {
-        blocks: HashSet<String>,
-        tags: HashSet<String>,
+        blocks: FxHashSet<String>, // LOOKUP
+        tags: FxHashSet<String>,   // LOOKUP
     },
 }
 
@@ -128,8 +129,8 @@ impl GuideHintBuilder {
         }
         if matches!(self, Self::Empty) {
             *self = Self::Specific {
-                blocks: HashSet::new(),
-                tags: HashSet::new(),
+                blocks: FxHashSet::default(),
+                tags: FxHashSet::default(),
             };
         }
         let Self::Specific { blocks, tags } = self else {
@@ -186,9 +187,11 @@ impl GuideHintBuilder {
                     let mut branch = Self::Empty;
                     branch.absorb_predicate(pred);
                     if let Self::Specific { blocks, tags } = branch {
+                        // ORDER-FREE: inserts into a set
                         for b in blocks {
                             narrowed.insert_block_or_tag(&b);
                         }
+                        // ORDER-FREE: inserts into a set
                         for t in tags {
                             narrowed.insert_block_or_tag(&format!("#{t}"));
                         }
@@ -197,9 +200,11 @@ impl GuideHintBuilder {
                 }
                 match narrowed {
                     Self::Specific { blocks, tags } => {
+                        // ORDER-FREE: inserts into a set
                         for b in blocks {
                             self.insert_block_or_tag(&b);
                         }
+                        // ORDER-FREE: inserts into a set
                         for t in tags {
                             self.insert_block_or_tag(&format!("#{t}"));
                         }
@@ -232,6 +237,7 @@ impl GuideHintBuilder {
                     let Some(block_tags) = block_tags else {
                         return GuideHint::Any;
                     };
+                    // ORDER-FREE: unions members into a set
                     for tag in tags {
                         if let Some(members) = block_tags.get(&tag) {
                             blocks.extend(members.iter().cloned());
@@ -260,10 +266,10 @@ impl GuideHint {
 
 #[derive(Clone, Default)]
 pub struct Transformers {
-    transformers: HashMap<String, Vec<Transform>>,
-    extra: HashMap<String, Vec<Transform>>,
+    transformers: FxHashMap<String, Vec<Transform>>, // LOOKUP
+    extra: FxHashMap<String, Vec<Transform>>,        // LOOKUP
     wax_pairs: Vec<(Vec<String>, String)>,
-    guide_hints: HashMap<String, GuideHint>,
+    guide_hints: FxHashMap<String, GuideHint>, // LOOKUP
 }
 
 /// What the transformer reads of the world: the block state at an offset from
@@ -283,7 +289,7 @@ pub fn provider_bindings<'r>(
     registry: &'r BlockRegistry,
     block_tags: Option<&HashMap<String, HashSet<String>>>,
 ) -> std::result::Result<StateProviderBindings<'r>, String> {
-    let mut tags = BTreeMap::new();
+    let mut tags = BTreeMap::new(); // LOOKUP
     if let Some(block_tags) = block_tags {
         for (name, members) in block_tags {
             let known: Vec<String> = members
@@ -304,7 +310,7 @@ pub fn provider_bindings<'r>(
 fn collect_named_providers<'providers>(
     value: &Value,
     named_providers: &dyn Fn(&str) -> Option<&'providers Value>,
-    resources: &mut BTreeMap<String, String>,
+    resources: &mut BTreeMap<String, String>, // LOOKUP
 ) {
     if let Some(raw) = value.as_str() {
         if let Ok(canon) = Identifier::parse(raw) {
@@ -655,7 +661,7 @@ pub fn parse_transform_bound<'providers>(
     let raw_provider = t
         .get("block_state_provider")
         .ok_or("block_state_provider: missing")?;
-    let mut resources = BTreeMap::new();
+    let mut resources = BTreeMap::new(); // LOOKUP
     collect_named_providers(raw_provider, named_providers, &mut resources);
     let catalog = StateProviderCatalog::from_resources(&resources)
         .map_err(|e| format!("block_state_provider: {e}"))?;
@@ -950,8 +956,8 @@ pub fn build_extra_from_synced_maps(
                 })?;
                 let parsed = parse_transform_tag_bound(data, &bindings)?;
                 decoded_transformables.push((transformer_id, parsed));
-            } else if let Some(Tag::Compound(transformers)) = tag.get("transformers") {
-                for (transformer_id, data) in transformers {
+            } else if let Some(Tag::Compound(by_id)) = tag.get("transformers") {
+                for (transformer_id, data) in by_id {
                     let transformer_id = transformer_id.to_string().map_err(|_| {
                         format!(
                             "neoforge:transformables ({block_id}): invalid UTF-16 transformer id"
@@ -1037,9 +1043,11 @@ impl PlacementContext for AroundWorld<'_> {
     }
 }
 
-fn extract_wax_pairs(transformers: &HashMap<String, Vec<Transform>>) -> Vec<(Vec<String>, String)> {
+fn extract_wax_pairs(
+    transformers: &FxHashMap<String, Vec<Transform>>, // LOOKUP
+) -> Vec<(Vec<String>, String)> {
     let mut pairs = Vec::new();
-    for transform in transformers
+    for transform in transformers // ORDER-FREE: keyed get; pairs keep the Vec order
         .get("minecraft:axe")
         .into_iter()
         .flatten()
@@ -1091,11 +1099,12 @@ fn extract_wax_pairs(transformers: &HashMap<String, Vec<Transform>>) -> Vec<(Vec
 }
 
 fn build_guide_hints(
-    transformers: &HashMap<String, Vec<Transform>>,
-    extra: &HashMap<String, Vec<Transform>>,
+    transformers: &FxHashMap<String, Vec<Transform>>, // LOOKUP
+    extra: &FxHashMap<String, Vec<Transform>>,        // LOOKUP
     block_tags: Option<&HashMap<String, HashSet<String>>>,
-) -> HashMap<String, GuideHint> {
-    let mut builders: HashMap<String, GuideHintBuilder> = HashMap::new();
+) -> FxHashMap<String, GuideHint> {
+    let mut builders: FxHashMap<String, GuideHintBuilder> = FxHashMap::default(); // LOOKUP
+    // ORDER-FREE: per-id builders are independent
     for (id, list) in transformers.iter().chain(extra.iter()) {
         let hint = builders.entry(id.clone()).or_default();
         for t in list {
@@ -1141,17 +1150,17 @@ impl Transformers {
         registry: &BlockRegistry,
     ) -> std::result::Result<Self, String> {
         let bindings = provider_bindings(registry, None)?;
-        let mut transformers = HashMap::new();
+        let mut transformers = FxHashMap::default(); // LOOKUP
         for (id, value) in entries {
             let list = transforms_bound(value, &bindings, &|_| None, &|_| true)
                 .map_err(|e| format!("{id}: {e}"))?;
             transformers.insert(id.to_owned(), list);
         }
         let wax_pairs = extract_wax_pairs(&transformers);
-        let guide_hints = build_guide_hints(&transformers, &HashMap::new(), None);
+        let guide_hints = build_guide_hints(&transformers, &FxHashMap::default(), None); // LOOKUP
         Ok(Self {
             transformers,
-            extra: HashMap::new(),
+            extra: FxHashMap::default(),
             wax_pairs,
             guide_hints,
         })
@@ -1165,7 +1174,7 @@ impl Transformers {
         extra: HashMap<String, Vec<Transform>>,
         block_tags: Option<&HashMap<String, HashSet<String>>>,
     ) -> Self {
-        self.extra = extra;
+        self.extra = extra.into_iter().collect(); // ORDER-FREE: re-keys into a lookup map
         self.guide_hints = build_guide_hints(&self.transformers, &self.extra, block_tags);
         self
     }

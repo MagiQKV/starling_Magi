@@ -1,8 +1,8 @@
 use super::*;
+use crate::store::base::{DEFAULT_MAX_AIR, EntityBase};
+use mod_api::{__private::entity_types as vt, EntityId};
 
-/// `Entity.load` reads `Fire` with `getShortOr`: an int tag is narrowed
-/// (`(short)(value & 65535)`), so 40000 is -25536 and the stand or mob
-/// does not burn.
+/// `Entity.load` reads `Fire` with `getShortOr`: an int tag is narrowed (`(short)(value & 65535)`), so 40000 is -25536 and the stand or mob does not burn.
 #[test]
 fn a_stand_and_a_mob_narrow_a_loaded_fire_to_a_short() {
     let kind = crate::mobs::sensor_scan_tests::kind();
@@ -17,20 +17,15 @@ fn a_stand_and_a_mob_narrow_a_loaded_fire_to_a_short() {
             ("Pos", doubles(&[4.5, 205.0, 4.5])),
             ("Fire", fire),
         ]);
+        assert_eq!(fire_ticks_from_nbt(&input), expected);
         assert_eq!(
-            armor_stand_from_nbt(&input, 1).unwrap().fire_ticks,
-            expected
-        );
-        assert_eq!(
-            mob_from_nbt(&input, &types, 1, None).unwrap().fire_ticks,
+            mob_from_nbt(&input, &types, 1, None).unwrap().0.fire_ticks,
             expected
         );
     }
 }
 
-/// `LargeFireball.readAdditionalSaveData` reads `ExplosionPower` with
-/// `getByteOr`: an int tag is narrowed (`(byte)(value & 255)`), so 300 is
-/// 44 and 200 is -56.
+/// `LargeFireball.readAdditionalSaveData` reads `ExplosionPower` with `getByteOr`: an int tag is narrowed (`(byte)(value & 255)`), so 300 is 44 and 200 is -56.
 #[test]
 fn a_fireball_narrows_its_explosion_power_to_a_byte() {
     for (saved, expected) in [(Tag::Int(300), 44), (Tag::Int(200), -56), (Tag::Byte(4), 4)] {
@@ -57,9 +52,20 @@ fn decoded_stand_fall_distance_survives_save_without_raw_or_with_stale_raw() {
                 ("NoGravity", Tag::Byte(i8::from(no_gravity))),
                 ("fall_distance", Tag::Double(distance.to_bits())),
             ]);
-            let stand = armor_stand_from_nbt(&input, 1).unwrap();
+            let (stand, at, motion, rotation, fall_distance) =
+                armor_stand_from_nbt(&input).unwrap();
+            let mut base = EntityBase::new(
+                EntityId::new(1).unwrap(),
+                vt::ARMOR_STAND,
+                [28, 0, 0, 1],
+                at,
+                DEFAULT_MAX_AIR,
+            );
+            base.velocity = motion;
+            (base.yaw, base.pitch) = (rotation[0], rotation[1]);
+            base.fall_distance = fall_distance;
             for raw in [None, Some(&stale)] {
-                let saved = armor_stand_to_nbt(&stand, [28, 0, 0, 1], raw, &Default::default());
+                let saved = armor_stand_to_nbt(&stand, &base, raw, &Default::default());
                 assert_eq!(
                     saved.get("fall_distance"),
                     Some(&Tag::Double(distance.to_bits())),
@@ -73,8 +79,7 @@ fn decoded_stand_fall_distance_survives_save_without_raw_or_with_stale_raw() {
     }
 }
 
-/// `Entity.saveWithoutId`'s common fields are filled in when a raw compound
-/// (a marker's) lacks them, and explicit values win.
+/// `Entity.saveWithoutId`'s common fields are filled in when a raw compound (a marker's) lacks them, and explicit values win.
 #[test]
 fn marker_common_fields_default_and_keep_explicit_values() {
     let mut tag = Tag::compound([("Air", Tag::Short(10)), ("OnGround", Tag::Byte(1))]);

@@ -8,7 +8,11 @@ use sunrise_level::chunk::Chunk;
 
 /// The 3x3 chunks around (100, 100): a dirt floor at y 63 under open air, or, with `buried`,
 /// stone from y 63 up to y 90.
-fn ground(game: &mut sunrise_gameplay::game::ServerGame<'_>, buried: bool) {
+fn ground(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    buried: bool,
+) {
     // As a world opens, its live features are installed (`prepare_world`).
     game.install_live_features();
     let registry = &game.pack.assets.registry;
@@ -25,7 +29,9 @@ fn ground(game: &mut sunrise_gameplay::game::ServerGame<'_>, buried: bool) {
                     }
                 }
             }
-            game.world
+            lp.common
+                .lv
+                .world
                 .chunks
                 .insert((100 + dx, 100 + dz), Arc::new(chunk));
         }
@@ -44,11 +50,20 @@ fn stale(level: LevelRef) -> LevelRef {
 #[ignore = "daily"]
 fn a_tree_is_placed_as_the_command_places_it() {
     with_game(|game| {
-        ground(game, false);
-        let level = game.level(game.dim.id()).unwrap();
-        assert_eq!(level.place_feature(game, "minecraft:oak", AT), Ok(true));
-        let log = game.world.block(AT[0], AT[1], AT[2]);
-        assert_eq!(game.res.facts().get(log).name.as_ref(), "minecraft:oak_log");
+        game.with_turn(|game, lp| {
+            ground(game, lp, false);
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            assert_eq!(
+                level.place_feature(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    "minecraft:oak",
+                    AT
+                ),
+                Ok(true)
+            );
+            let log = lp.common.lv.world.block(AT[0], AT[1], AT[2]);
+            assert_eq!(game.res.facts().get(log).name.as_ref(), "minecraft:oak_log");
+        });
     });
 }
 
@@ -58,11 +73,20 @@ fn a_tree_is_placed_as_the_command_places_it() {
 #[ignore = "daily"]
 fn a_feature_with_no_room_places_nothing() {
     with_game(|game| {
-        ground(game, true);
-        let level = game.level(game.dim.id()).unwrap();
-        let before = game.world.block(AT[0], AT[1], AT[2]);
-        assert_eq!(level.place_feature(game, "minecraft:oak", AT), Ok(false));
-        assert_eq!(game.world.block(AT[0], AT[1], AT[2]), before);
+        game.with_turn(|game, lp| {
+            ground(game, lp, true);
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            let before = lp.common.lv.world.block(AT[0], AT[1], AT[2]);
+            assert_eq!(
+                level.place_feature(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    "minecraft:oak",
+                    AT
+                ),
+                Ok(false)
+            );
+            assert_eq!(lp.common.lv.world.block(AT[0], AT[1], AT[2]), before);
+        });
     });
 }
 
@@ -71,23 +95,29 @@ fn a_feature_with_no_room_places_nothing() {
 #[ignore = "daily"]
 fn an_unknown_feature_is_refused_by_name() {
     with_game(|game| {
-        ground(game, false);
-        let level = game.level(game.dim.id()).unwrap();
-        for id in ["mymod:no_such_tree", "oak", "minecraft:oak_log"] {
+        game.with_turn(|game, lp| {
+            ground(game, lp, false);
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            for id in ["mymod:no_such_tree", "oak", "minecraft:oak_log"] {
+                assert_eq!(
+                    level.place_feature(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        id,
+                        AT
+                    ),
+                    Err(PlaceFeatureRefusal::UnknownFeature),
+                    "{id}"
+                );
+            }
             assert_eq!(
-                level.place_feature(game, id, AT),
-                Err(PlaceFeatureRefusal::UnknownFeature),
-                "{id}"
+                game.res
+                    .facts()
+                    .get(lp.common.lv.world.block(AT[0], AT[1], AT[2]))
+                    .name
+                    .as_ref(),
+                "minecraft:air"
             );
-        }
-        assert_eq!(
-            game.res
-                .facts()
-                .get(game.world.block(AT[0], AT[1], AT[2]))
-                .name
-                .as_ref(),
-            "minecraft:air"
-        );
+        });
     });
 }
 
@@ -96,37 +126,58 @@ fn an_unknown_feature_is_refused_by_name() {
 #[ignore = "daily"]
 fn unloaded_chunks_are_refused_by_name() {
     with_game(|game| {
-        ground(game, false);
-        let level = game.level(game.dim.id()).unwrap();
-        // Chunk (101, 100) is loaded, but (102, 100) of its ring is not.
-        assert_eq!(
-            level.place_feature(game, "minecraft:oak", [1624, 64, 1608]),
-            Err(PlaceFeatureRefusal::NotLoaded)
-        );
-        assert_eq!(
-            level.place_feature(game, "minecraft:oak", [AT[0], 10_000, AT[2]]),
-            Err(PlaceFeatureRefusal::NotLoaded)
-        );
+        game.with_turn(|game, lp| {
+            ground(game, lp, false);
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            // Chunk (101, 100) is loaded, but (102, 100) of its ring is not.
+            assert_eq!(
+                level.place_feature(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    "minecraft:oak",
+                    [1624, 64, 1608]
+                ),
+                Err(PlaceFeatureRefusal::NotLoaded)
+            );
+            assert_eq!(
+                level.place_feature(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    "minecraft:oak",
+                    [AT[0], 10_000, AT[2]]
+                ),
+                Err(PlaceFeatureRefusal::NotLoaded)
+            );
+        });
     });
 }
 
-/// A handle of an earlier open is `Stale`; a level open but not being ticked is `NotInPlace`.
+/// A handle of an earlier open is `Stale`; a level open but not installed is entered, and its
+/// own unloaded chunks are `NotLoaded`.
 #[test]
 #[ignore = "daily"]
 fn stale_and_other_levels_are_refused_by_name() {
     with_game(|game| {
-        ground(game, false);
-        let overworld = game.level("minecraft:overworld").unwrap();
-        assert_eq!(
-            stale(overworld).place_feature(game, "minecraft:oak", AT),
-            Err(PlaceFeatureRefusal::Stale)
-        );
-        game.enter_level(sunrise_gameplay_common::game::Dim::Nether)
-            .unwrap();
-        assert_eq!(
-            overworld.place_feature(game, "minecraft:oak", AT),
-            Err(PlaceFeatureRefusal::NotInPlace)
-        );
+        game.with_turn(|game, lp| {
+            ground(game, lp, false);
+            let overworld = game.level(lp, "minecraft:overworld").unwrap();
+            assert_eq!(
+                stale(overworld).place_feature(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    "minecraft:oak",
+                    AT
+                ),
+                Err(PlaceFeatureRefusal::Stale)
+            );
+            game.set_root_dim(lp, sunrise_gameplay_common::game::Dim::Nether)
+                .unwrap();
+            assert_eq!(
+                overworld.place_feature(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    "minecraft:oak",
+                    AT
+                ),
+                Ok(true)
+            );
+        });
     });
 }
 
@@ -136,24 +187,36 @@ fn stale_and_other_levels_are_refused_by_name() {
 #[ignore = "daily"]
 fn a_placed_feature_runs_its_modifiers_before_the_feature() {
     with_game(|game| {
-        ground(game, false);
-        let level = game.level(game.dim.id()).unwrap();
-        assert_eq!(
-            level.place_placed_feature(game, "minecraft:oak_checked", AT),
-            Ok(true)
-        );
-        let log = game.world.block(AT[0], AT[1], AT[2]);
-        assert_eq!(game.res.facts().get(log).name.as_ref(), "minecraft:oak_log");
+        game.with_turn(|game, lp| {
+            ground(game, lp, false);
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            assert_eq!(
+                level.place_placed_feature(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    "minecraft:oak_checked",
+                    AT
+                ),
+                Ok(true)
+            );
+            let log = lp.common.lv.world.block(AT[0], AT[1], AT[2]);
+            assert_eq!(game.res.facts().get(log).name.as_ref(), "minecraft:oak_log");
+        });
     });
     with_game(|game| {
-        ground(game, true);
-        let level = game.level(game.dim.id()).unwrap();
-        let before = game.world.block(AT[0], AT[1], AT[2]);
-        assert_eq!(
-            level.place_placed_feature(game, "minecraft:oak_checked", AT),
-            Ok(false)
-        );
-        assert_eq!(game.world.block(AT[0], AT[1], AT[2]), before);
+        game.with_turn(|game, lp| {
+            ground(game, lp, true);
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            let before = lp.common.lv.world.block(AT[0], AT[1], AT[2]);
+            assert_eq!(
+                level.place_placed_feature(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    "minecraft:oak_checked",
+                    AT
+                ),
+                Ok(false)
+            );
+            assert_eq!(lp.common.lv.world.block(AT[0], AT[1], AT[2]), before);
+        });
     });
 }
 
@@ -162,46 +225,54 @@ fn a_placed_feature_runs_its_modifiers_before_the_feature() {
 #[test]
 #[ignore = "daily"]
 fn a_biome_filter_refuses_only_when_reached() {
-    use sunrise_core::random::{LegacyRandom, RandomSource};
+    use sunrise_core::random::{LegacyRandom, LevelRandom, RandomSource};
     for (seed, reached) in [(5133, true), (0, false)] {
         with_game(|game| {
-            ground(game, false);
-            let level = game.level(game.dim.id()).unwrap();
-            *game.world.random = LegacyRandom::new(seed);
-            let before = game.world.chunks.clone();
-            assert_eq!(
-                level.place_placed_feature(game, "minecraft:iceberg_blue", AT),
-                if reached {
-                    Err(PlaceFeatureRefusal::BiomeFilter)
-                } else {
-                    Ok(false)
-                }
-            );
-            // Compare every resident block: no feature writes preceded the filter.
-            assert_eq!(game.world.chunks.len(), before.len());
-            for (pos, chunk) in &before {
-                let after = &game.world.chunks[pos];
-                for y in sunrise_level::chunk::MIN_Y
-                    ..sunrise_level::chunk::MIN_Y + sunrise_level::chunk::HEIGHT
-                {
-                    for z in 0..16 {
-                        for x in 0..16 {
-                            assert_eq!(after.get(x, y, z), chunk.get(x, y, z));
+            game.with_turn(|game, lp| {
+                ground(game, lp, false);
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                *lp.common.lv.world.random.get_mut() =
+                    LevelRandom::for_level(LegacyRandom::new(seed));
+                let before = lp.common.lv.world.chunks.clone();
+                assert_eq!(
+                    level.place_placed_feature(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        "minecraft:iceberg_blue",
+                        AT
+                    ),
+                    if reached {
+                        Err(PlaceFeatureRefusal::BiomeFilter)
+                    } else {
+                        Ok(false)
+                    }
+                );
+                // Compare every resident block: no feature writes preceded the filter.
+                assert_eq!(lp.common.lv.world.chunks.len(), before.len());
+                for (pos, chunk) in &before {
+                    let after = &lp.common.lv.world.chunks[pos];
+                    for y in sunrise_level::chunk::MIN_Y
+                        ..sunrise_level::chunk::MIN_Y + sunrise_level::chunk::HEIGHT
+                    {
+                        for z in 0..16 {
+                            for x in 0..16 {
+                                assert_eq!(after.get(x, y, z), chunk.get(x, y, z));
+                            }
                         }
                     }
                 }
-            }
-            let mut expected = LegacyRandom::new(seed);
-            let rarity = expected.next_float();
-            assert_eq!(rarity < 1.0 / 200.0, reached);
-            if reached {
-                expected.next_int_bound(16).unwrap();
-                expected.next_int_bound(16).unwrap();
-            }
-            assert_eq!(
-                <(u64, Option<f64>)>::from(&*game.world.random),
-                <(u64, Option<f64>)>::from(&expected)
-            );
+                let mut expected = LegacyRandom::new(seed);
+                let rarity = expected.next_float();
+                assert_eq!(rarity < 1.0 / 200.0, reached);
+                if reached {
+                    expected.next_int_bound(16).unwrap();
+                    expected.next_int_bound(16).unwrap();
+                }
+                let actual = lp.common.lv.world.random.get();
+                assert_eq!(
+                    (actual.state(), actual.cached_gaussian()),
+                    <(u64, Option<f64>)>::from(&expected)
+                );
+            });
         });
     }
 }
@@ -211,19 +282,29 @@ fn a_biome_filter_refuses_only_when_reached() {
 #[ignore = "daily"]
 fn a_placed_feature_id_is_checked_in_its_own_registry() {
     with_game(|game| {
-        ground(game, false);
-        let level = game.level(game.dim.id()).unwrap();
-        for id in ["mymod:no_such_tree", "oak_checked", "minecraft:azalea_tree"] {
+        game.with_turn(|game, lp| {
+            ground(game, lp, false);
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            for id in ["mymod:no_such_tree", "oak_checked", "minecraft:azalea_tree"] {
+                assert_eq!(
+                    level.place_placed_feature(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        id,
+                        AT
+                    ),
+                    Err(PlaceFeatureRefusal::UnknownFeature),
+                    "{id}"
+                );
+            }
             assert_eq!(
-                level.place_placed_feature(game, id, AT),
-                Err(PlaceFeatureRefusal::UnknownFeature),
-                "{id}"
+                level.place_feature(
+                    &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                    "minecraft:oak_checked",
+                    AT
+                ),
+                Err(PlaceFeatureRefusal::UnknownFeature)
             );
-        }
-        assert_eq!(
-            level.place_feature(game, "minecraft:oak_checked", AT),
-            Err(PlaceFeatureRefusal::UnknownFeature)
-        );
+        });
     });
 }
 

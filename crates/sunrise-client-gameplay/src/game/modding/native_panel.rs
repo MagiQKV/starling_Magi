@@ -43,8 +43,10 @@ const SEARCH_LENGTH: usize = 50;
 pub(in crate::game) const DRAG_THRESHOLD: f32 = 4.0;
 
 /// The browser's overlay selected while painting its contents.
+#[derive(Debug)]
 pub enum BrowserTooltip {
     Text(String),
+    Lines(Vec<(sunrise_game_data::text::Text, u32)>),
     Stack(ItemStack),
     Fluid(mod_api::FluidStack),
     /// An item dragged off the panel (`Held`), drawn under the pointer.
@@ -211,7 +213,7 @@ pub struct Panel {
     pub(in crate::game) recipes: Option<super::native_panel_recipes::Pages>,
     pub(in crate::game) transfer_warning: Option<(&'static str, &'static str)>,
     /// The mods that asked for another look than the recipe book's.
-    styles: std::collections::BTreeMap<String, PanelStyle>,
+    styles: std::collections::BTreeMap<String, PanelStyle>, // LOOKUP
     /// A left press on an item, until its release: a click or a drag.
     pub(in crate::game) held: Option<Held>,
 }
@@ -448,6 +450,21 @@ impl Layout {
             (self.grid.0 + self.width() - 12.0, self.arrows_y),
         ]
     }
+    #[cfg(test)]
+    pub(in crate::game) fn test_layout(grid: (f32, f32), columns: usize, search_y: f32) -> Self {
+        let w = columns as f32 * SLOT;
+        Self {
+            area: [grid.0, 0.0, w, search_y + 20.0],
+            grid,
+            columns,
+            rows: 10,
+            arrows_y: 6.0,
+            search: [grid.0, search_y, w, 20.0],
+            settings: None,
+            classic: false,
+            nav: (grid.0, w),
+        }
+    }
 }
 
 /// The classic look's parts (`PanelStyle::Classic`, JEI 1.12's
@@ -592,10 +609,6 @@ impl crate::game::ClientGame<'_> {
         let caller = mod_api::content::crash::current_native_mod();
         self.client.panel.set_search(caller, mod_id, text);
     }
-    fn browser_batch(&self) -> Option<HudBatch> {
-        let r = self.client.renderer.0.as_ref()?;
-        Some(self.interface_batch([r.config.width, r.config.height]))
-    }
     /// The mod showing a panel, with its items made into stacks once per
     /// change; none while no mod shows one or no container screen is up.
     fn browser_sync(&mut self) -> Option<Owner> {
@@ -633,9 +646,15 @@ impl crate::game::ClientGame<'_> {
             self.client.panel.stacks = stacks;
             // The same title again (the mod updating its buttons) keeps the page.
             let old = self.client.panel.recipes.take();
-            self.client.panel.recipes = shown
-                .as_ref()
-                .map(|shown| super::native_panel_recipes::Pages::new(items, shown, old));
+            self.client.panel.recipes = shown.as_ref().map(|shown| {
+                super::native_panel_recipes::Pages::new(
+                    items,
+                    &self.common.pack.names,
+                    &self.client.gui.atlas.font,
+                    shown,
+                    old,
+                )
+            });
             self.client.panel.of = Some(of.clone());
         }
         Some(of.0)
@@ -650,14 +669,35 @@ impl crate::game::ClientGame<'_> {
         })
     }
     /// The player did `event` on `owner`'s panel.
-    pub(in crate::game::client_side) fn panel_event(&mut self, owner: &Owner, event: BrowserEvent) {
+    pub(in crate::game::client_side) fn panel_event(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        owner: &Owner,
+        event: BrowserEvent,
+    ) {
         let Owner::Native(id) = owner;
-        self.native_panel_event(id, &event);
+        self.native_panel_event(lp, id, &event);
     }
     /// The panel's parts: right of the window, from the top of the screen to
     /// the search box at its foot. None when the screen has no room for it.
-    fn browser_layout(&self, batch: &HudBatch) -> Option<Layout> {
-        let image = self.container_image(batch);
+    #[allow(dead_code)]
+    fn browser_batch(&self) -> Option<HudBatch> {
+        self.renderer_gui_frame()
+            .map(|frame| HudBatch::for_frame(&frame))
+    }
+
+    fn browser_layout(&self, lp: &crate::game::ClientTurn, batch: &HudBatch) -> Option<Layout> {
+        self.browser_layout_in(lp, batch.size(), batch.scale)
+    }
+
+    #[inline(always)]
+    fn browser_layout_in(
+        &self,
+        lp: &crate::game::ClientTurn,
+        gui: (f32, f32),
+        scale: f32,
+    ) -> Option<Layout> {
+        let image = self.container_image_in(lp, gui);
         let recipes = self
             .client
             .panel
@@ -665,7 +705,7 @@ impl crate::game::ClientGame<'_> {
             .as_ref()
             .is_some_and(|(owner, _)| owner.native_id() == "recipes");
         let window_right = if self.client.screen == Screen::Creative {
-            Self::creative_origin(batch).0 + 198.0
+            Self::creative_origin_in(gui).0 + 198.0
         } else {
             (image.left + image.width) as f32
         };
@@ -678,19 +718,27 @@ impl crate::game::ClientGame<'_> {
         if let Some((centred, window_width)) = classic.filter(|_| !recipes) {
             let (left, top) = (image.left as f32, image.top as f32);
             let window = [left, top, window_right - left, image.height as f32];
-            let screen = [batch.width, batch.height];
+            let screen = [gui.0, gui.1];
             return classic_layout(screen, window, f32::from(window_width), centred);
         }
         let left = window_right + MARGIN;
-        let (width, height) = self.client.renderer.0.as_ref().filter(|_| recipes).map_or(
-            (batch.width, batch.height),
-            |renderer| {
-                (
-                    (renderer.config.width as f32 / batch.scale).floor(),
-                    (renderer.config.height as f32 / batch.scale).floor(),
-                )
-            },
-        );
+        let (width, height) =
+            self.client
+                .renderer
+                .0
+                .as_ref()
+                .filter(|_| recipes)
+                .map_or(gui, |renderer| {
+                    let target = [renderer.config.width, renderer.config.height];
+                    let usable = self
+                        .gui_frame_for(target)
+                        .clip()
+                        .map_or(target, |[l, t, r, b]| [r - l, b - t]);
+                    (
+                        (usable[0] as f32 / scale).floor(),
+                        (usable[1] as f32 / scale).floor(),
+                    )
+                });
         let right = width - if recipes { 6.0 } else { MARGIN };
         let columns = (((right - left) / SLOT).floor().max(0.0) as usize).min(if recipes {
             9
@@ -711,7 +759,7 @@ impl crate::game::ClientGame<'_> {
         let mut search = if recipes {
             [x, height - 26.0, grid_width, 20.0]
         } else {
-            [x, batch.height - MARGIN - 16.0, grid_width, 16.0]
+            [x, gui.1 - MARGIN - 16.0, grid_width, 16.0]
         };
         let settings = recipes.then(|| {
             search[2] -= RECIPES_SETTINGS_WIDTH;
@@ -725,9 +773,9 @@ impl crate::game::ClientGame<'_> {
         let rows = ((search[1] - 4.0 - top) / SLOT).floor().max(0.0) as usize;
         (rows > 0).then_some(Layout {
             area: if recipes {
-                [x, 0.0, right - x, batch.height]
+                [x, 0.0, right - x, gui.1]
             } else {
-                [left, 0.0, right - left, batch.height]
+                [left, 0.0, right - left, gui.1]
             },
             grid: (x, top),
             columns,
@@ -751,11 +799,7 @@ impl crate::game::ClientGame<'_> {
     /// as the mod sent it and as a stack.
     fn browser_pointed_stack(&self, layout: &Layout) -> Option<(BrowserStack, ItemStack)> {
         if self.client.panel.recipes.is_some() {
-            if let Some((_, sent, stack)) = self.recipe_tab_hovered(layout) {
-                return Some((sent, stack));
-            }
-            let (_, _, sent, stack) = self.recipe_slot_hovered(layout)?;
-            return Some((sent, stack));
+            return self.recipe_pointed_stack(layout);
         }
         let (index, stack) = self.browser_hovered(layout)?;
         let items = &self.panel_shown()?.items;
@@ -816,7 +860,16 @@ impl crate::game::ClientGame<'_> {
             } else if on {
                 let name = ["page_backward", "page_forward"][i];
                 let suffix = if hovered { "_highlighted" } else { "" };
-                batch.sprite(atlas, &format!("recipe_book/{name}{suffix}"), x, y);
+                sunrise_client::ui::nine_slice(
+                    batch,
+                    atlas,
+                    &format!("recipe_book/{name}{suffix}"),
+                    x,
+                    y,
+                    12.0,
+                    17.0,
+                    u32::MAX,
+                );
             } else {
                 continue;
             }
@@ -825,7 +878,12 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// The items' page arrows and grid.
-    fn draw_browser_items(&mut self, batch: &mut HudBatch, layout: &Layout) {
+    fn draw_browser_items(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+        layout: &Layout,
+    ) {
         let classic = layout.classic;
         let pages = self.browser_pages(layout);
         self.client.panel.page = self.client.panel.page.min(pages - 1);
@@ -888,7 +946,7 @@ impl crate::game::ClientGame<'_> {
                 continue;
             };
             let (x, y) = layout.slot(n);
-            self.draw_item(batch, &stack, x + 1.0, y + 1.0);
+            self.draw_item(lp, batch, &stack, x + 1.0, y + 1.0);
             let rect = [x + 1.0, y + 1.0, 16.0, 16.0];
             if inside(cursor, [x, y, SLOT, SLOT]) {
                 // The classic look lights the whole slot, as JEI 1.12.
@@ -913,22 +971,26 @@ impl crate::game::ClientGame<'_> {
     }
     /// Draw the browser's contents once, leaving its tooltip for the screen's
     /// overlay phase. The carried stack belongs to the enclosing screen.
-    pub fn draw_mod_browser(&mut self, batch: &mut HudBatch) -> Option<BrowserTooltip> {
+    pub fn draw_mod_browser(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        batch: &mut HudBatch,
+    ) -> Option<BrowserTooltip> {
         let owner = self.browser_sync()?;
-        let mut layout = self.browser_layout(batch)?;
+        let mut layout = self.browser_layout(lp, batch)?;
         // A search text the owner set (`panel_search`) goes into its box only
         // now, with room for the box, and is heard through typing's own path,
         // outside the mod's call; the list it sends back is drawn this frame.
         if self.client.panel.deliver_search(&owner) {
-            self.browser_searched();
+            self.browser_searched(lp);
             self.browser_sync()?;
-            layout = self.browser_layout(batch)?;
+            layout = self.browser_layout(lp, batch)?;
         }
         let cursor = self.client.cursor;
         if self.client.panel.recipes.is_some() {
-            self.draw_browser_recipes(batch, &layout);
+            self.draw_browser_recipes(lp, batch, &layout);
         } else {
-            self.draw_browser_items(batch, &layout);
+            self.draw_browser_items(lp, batch, &layout);
         }
         let hint = self.translate_with_fallback("gui.recipebook.search_hint", "Search...");
         let skin = self
@@ -988,7 +1050,7 @@ impl crate::game::ClientGame<'_> {
             }
             let label = sunrise_game_data::lang::get("options.title");
             sunrise_client::widgets::record(&label, rect, true);
-            if hovered && self.common.carried.is_none() {
+            if hovered && lp.common.pl.carried.is_none() {
                 settings_label = Some(label);
             }
         }
@@ -998,40 +1060,66 @@ impl crate::game::ClientGame<'_> {
             .and_then(|(owner, _)| self.client.panel.dragged(owner, menu))
             .cloned();
         browser_overlay(dragged, settings_label, || {
-            if self.common.carried.is_some() {
+            if lp.common.pl.carried.is_some() {
                 None
-            } else if let Some(stack) = self.browser_pointed_stack(&layout) {
-                Some(BrowserTooltip::Stack(stack.1))
+            } else if self.client.panel.recipes.is_some() {
+                self.recipe_hovered_tooltip(&layout)
             } else {
-                self.recipe_fluid_hovered(&layout)
-                    .map(BrowserTooltip::Fluid)
+                self.browser_pointed_stack(&layout)
+                    .map(|stack| BrowserTooltip::Stack(stack.1))
             }
         })
     }
 
     pub(in crate::game::client_side) fn draw_mod_browser_tooltip(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         batch: &mut HudBatch,
         tooltip: BrowserTooltip,
     ) {
         match tooltip {
             BrowserTooltip::Text(text) => {
                 self.draw_tooltip_lines(
+                    lp,
                     batch,
                     &[(text, u32::MAX)],
                     self.client.cursor.0,
                     self.client.cursor.1,
                 );
             }
+            BrowserTooltip::Lines(lines) => {
+                if !lines.is_empty() {
+                    self.draw_tooltip_lines(
+                        lp,
+                        batch,
+                        &lines,
+                        self.client.cursor.0,
+                        self.client.cursor.1,
+                    );
+                }
+            }
             BrowserTooltip::Stack(stack) => {
-                self.draw_stack_tooltip(batch, &stack, self.client.cursor.0, self.client.cursor.1);
+                self.draw_stack_tooltip(
+                    lp,
+                    batch,
+                    &stack,
+                    self.client.cursor.0,
+                    self.client.cursor.1,
+                );
             }
             BrowserTooltip::Fluid(fluid) => {
-                self.draw_fluid_tooltip(batch, &fluid, self.client.cursor.0, self.client.cursor.1);
+                self.draw_fluid_tooltip(
+                    lp,
+                    batch,
+                    &fluid,
+                    self.client.cursor.0,
+                    self.client.cursor.1,
+                );
             }
             BrowserTooltip::Dragged(stack) => {
                 // Under the pointer, as the carried stack is drawn.
                 self.draw_item(
+                    lp,
                     batch,
                     &stack,
                     self.client.cursor.0 - 8.0,
@@ -1044,17 +1132,17 @@ impl crate::game::ClientGame<'_> {
     /// A mouse press on a container screen: true when the panel took it
     /// (its search box, page arrows, items or empty space; a click there
     /// never throws the carried stack).
-    pub fn mod_browser_press(&mut self, right: bool) -> bool {
+    pub fn mod_browser_press(&mut self, lp: &mut crate::game::ClientTurn, right: bool) -> bool {
         // A left press whose release never came (the pointer left the window)
         // ends here; a right press cancels the held one.
         self.client.panel.other_press(!right);
         let Some(owner) = self.browser_sync() else {
             return false;
         };
-        let Some(batch) = self.browser_batch() else {
+        let Some(frame) = self.renderer_gui_frame() else {
             return false;
         };
-        let Some(layout) = self.browser_layout(&batch) else {
+        let Some(layout) = self.browser_layout_in(lp, frame.size(), frame.scale()) else {
             return false;
         };
         let cursor = self.client.cursor;
@@ -1071,7 +1159,11 @@ impl crate::game::ClientGame<'_> {
                 {
                     self.mod_browser_closed();
                     self.client.panel.recipes_settings_return = Some(self.client.screen);
-                    self.open_options_at(false, sunrise_client::options_ui::Page::NativeMod(index));
+                    self.open_options_at(
+                        lp,
+                        false,
+                        sunrise_client::options_ui::Page::NativeMod(index),
+                    );
                 }
             }
             return true;
@@ -1092,7 +1184,7 @@ impl crate::game::ClientGame<'_> {
         }
         search.focused = false;
         if self.client.panel.recipes.is_some() {
-            return self.browser_recipes_press(&layout, &owner, right)
+            return self.browser_recipes_press(lp, &layout, &owner, right)
                 || inside(cursor, layout.area);
         }
         let pages = self.browser_pages(&layout);
@@ -1112,7 +1204,7 @@ impl crate::game::ClientGame<'_> {
         };
         if let Some(to) = step {
             self.client.panel.page = to;
-            self.play_audio("minecraft:ui.button.click", None, 0.25, 1.0);
+            self.play_audio(lp, "minecraft:ui.button.click", None, 0.25, 1.0);
             return true;
         }
         if let Some((index, stack)) = self.browser_hovered(&layout) {
@@ -1120,7 +1212,7 @@ impl crate::game::ClientGame<'_> {
             // click, or once the pointer moves away a drag of the item.
             let sent = (self.panel_shown()).and_then(|shown| shown.items.get(index).cloned());
             if !right
-                && self.common.carried.is_none()
+                && lp.common.pl.carried.is_none()
                 && let Some(sent) = sent
             {
                 self.client.panel.held = Some(Held {
@@ -1139,7 +1231,7 @@ impl crate::game::ClientGame<'_> {
                 index: index as u32,
                 right,
             };
-            self.panel_event(&owner, event);
+            self.panel_event(lp, &owner, event);
             return true;
         }
         inside(cursor, layout.area)
@@ -1161,13 +1253,17 @@ impl crate::game::ClientGame<'_> {
     /// changed hands, or the item no longer at its index). The release is
     /// the panel's either way: no screen hears it, no slot click, no throw,
     /// no quick craft.
-    pub(in crate::game::client_side) fn mod_browser_release(&mut self) -> bool {
+    pub(in crate::game::client_side) fn mod_browser_release(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         if self.client.panel.held.is_none() {
             return false;
         }
         let owner = self.browser_sync();
-        let on_panel = (self.browser_batch())
-            .and_then(|batch| self.browser_layout(&batch))
+        let on_panel = self
+            .renderer_gui_frame()
+            .and_then(|frame| self.browser_layout_in(lp, frame.size(), frame.scale()))
             .map(|layout| inside(self.client.cursor, layout.area));
         let Some(held) = self.client.panel.held.take() else {
             return true;
@@ -1188,7 +1284,7 @@ impl crate::game::ClientGame<'_> {
             Release::Cancel => return true,
         };
         if let Some(owner) = owner {
-            self.panel_event(&owner, event);
+            self.panel_event(lp, &owner, event);
         }
         true
     }
@@ -1229,18 +1325,22 @@ impl crate::game::ClientGame<'_> {
     /// the pointer is over the panel, which turns one page (`wheel_turn`;
     /// its recipe pages too) and keeps the notch from the screen
     /// underneath. With no panel shown, `browser_sync` returns at once.
-    pub(in crate::game::client_side) fn mod_browser_wheel(&mut self, d: f32) -> bool {
+    pub(in crate::game::client_side) fn mod_browser_wheel(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        d: f32,
+    ) -> bool {
         let Some(owner) = self.browser_sync() else {
             return false;
         };
-        let Some(batch) = self.browser_batch() else {
+        let Some(frame) = self.renderer_gui_frame() else {
             return false;
         };
-        let Some(layout) = self.browser_layout(&batch) else {
+        let Some(layout) = self.browser_layout_in(lp, frame.size(), frame.scale()) else {
             return false;
         };
         if self.client.panel.recipes.is_some() {
-            return self.browser_recipes_wheel(&layout, &owner, d);
+            return self.browser_recipes_wheel(lp, &layout, &owner, d);
         }
         let pages = self.browser_pages(&layout);
         let Some(to) = wheel_turn(
@@ -1265,6 +1365,7 @@ impl crate::game::ClientGame<'_> {
     /// A key press while the search box has focus.
     pub(in crate::game::client_side) fn mod_browser_key(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         key: winit::keyboard::KeyCode,
         shortcut: Option<sunrise_client::clipboard::EditShortcut>,
     ) -> bool {
@@ -1279,11 +1380,16 @@ impl crate::game::ClientGame<'_> {
             search.key(key, ctrl, shift)
         };
         search.reset_blink();
-        self.browser_searched();
+        self.browser_searched(lp);
         handled
     }
     /// Text typed (or one backspace) into the search box (`sunrise-ctl type`).
-    pub fn mod_browser_text(&mut self, text: Option<&str>, backspace: bool) {
+    pub fn mod_browser_text(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        text: Option<&str>,
+        backspace: bool,
+    ) {
         let Some(search) = self.client.panel.search.as_mut() else {
             return;
         };
@@ -1292,10 +1398,10 @@ impl crate::game::ClientGame<'_> {
         } else if let Some(text) = text {
             search.insert_text(text);
         }
-        self.browser_searched();
+        self.browser_searched(lp);
     }
     /// The mod hears the search text when it changed.
-    fn browser_searched(&mut self) {
+    fn browser_searched(&mut self, lp: &mut crate::game::ClientTurn) {
         let (Some((owner, _)), Some(search)) = (&self.client.panel.of, &self.client.panel.search)
         else {
             return;
@@ -1309,7 +1415,7 @@ impl crate::game::ClientGame<'_> {
             self.client.panel.sent.clone_from(&value);
             self.client.panel.searching = true;
             self.client.panel.page = 0;
-            self.panel_event(&owner, BrowserEvent::Search(value));
+            self.panel_event(lp, &owner, BrowserEvent::Search(value));
             self.client.panel.searching = false;
         }
     }
@@ -1323,7 +1429,10 @@ impl crate::game::ClientGame<'_> {
             search.focused = false;
         }
     }
-    pub(in crate::game::client_side) fn mod_browser_back(&mut self) -> bool {
+    pub(in crate::game::client_side) fn mod_browser_back(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         let Some(owner) = self.browser_sync() else {
             return false;
         };
@@ -1331,33 +1440,40 @@ impl crate::game::ClientGame<'_> {
             return false;
         }
         self.mod_browser_closed();
-        self.panel_event(&owner, BrowserEvent::Back);
+        self.panel_event(lp, &owner, BrowserEvent::Back);
         true
     }
-    pub(in crate::game::client_side) fn close_transferred_recipe(&mut self) {
+    pub(in crate::game::client_side) fn close_transferred_recipe(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
         if let Some(owner) = self.browser_sync()
             && owner.native_id() == "recipes"
             && self.client.panel.recipes.is_some()
         {
             self.mod_browser_closed();
-            self.panel_event(&owner, BrowserEvent::Back);
+            self.panel_event(lp, &owner, BrowserEvent::Back);
         }
     }
     /// The item under the pointer on a container screen, for the mods' keys
     /// (the `Key` event): the panel's, else a slot's.
-    pub(in crate::game::client_side) fn mod_browser_pointed(&mut self) -> Option<BrowserStack> {
-        let batch = self.browser_batch()?;
+    pub(in crate::game::client_side) fn mod_browser_pointed(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> Option<BrowserStack> {
+        let frame = self.renderer_gui_frame()?;
         let stack = match self
             .browser_sync()
-            .and_then(|_| self.browser_layout(&batch))
+            .and_then(|_| self.browser_layout_in(lp, frame.size(), frame.scale()))
         {
             // The panel's stacks as the mod sent them.
             Some(layout) if inside(self.client.cursor, layout.area) => {
                 return Some(self.browser_pointed_stack(&layout)?.0);
             }
             _ => {
-                let slot = self.slot_at(&batch, self.client.cursor.0, self.client.cursor.1)?;
-                self.slot_view(slot)?
+                let slot =
+                    self.slot_at_in(lp, frame.size(), self.client.cursor.0, self.client.cursor.1)?;
+                self.slot_view(lp, slot)?
             }
         };
         Some(BrowserStack {
@@ -1368,7 +1484,11 @@ impl crate::game::ClientGame<'_> {
     }
     /// A key `key` (`key.keyboard.r`) went down: over an item on a container
     /// screen, a native mod's panel hears it as a `Key` event.
-    pub(in crate::game) fn native_panel_key(&mut self, key: &str) {
+    pub(in crate::game) fn native_panel_key(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        key: &str,
+    ) {
         if !matches!(self.client.screen, Screen::Inventory | Screen::Creative)
             || self.client.title.0.is_some()
             || self.mod_browser_typing()
@@ -1378,9 +1498,9 @@ impl crate::game::ClientGame<'_> {
         let Some(owner) = self.browser_sync() else {
             return;
         };
-        if let Some(stack) = self.mod_browser_pointed() {
+        if let Some(stack) = self.mod_browser_pointed(lp) {
             let key = key.to_owned();
-            self.panel_event(&owner, BrowserEvent::Key { key, stack });
+            self.panel_event(lp, &owner, BrowserEvent::Key { key, stack });
         }
     }
 }
@@ -1463,6 +1583,8 @@ pub mod tests {
                 .collect(),
             fluid_inputs: vec![fluid("minecraft:water", 1000); 10],
             fluid_outputs: vec![fluid("minecraft:lava", 250)],
+            extra_inputs: Vec::new(),
+            extra_outputs: Vec::new(),
             note: String::new(),
             action: Some(true),
         }
@@ -2068,20 +2190,30 @@ pub mod tests {
     }
 
     /// `panel_search("jei", text)` through the host, as mod `caller`'s hook calls it.
-    pub fn search_as(game: &mut crate::game::ClientGame<'_>, caller: &'static str, text: &str) {
+    pub fn search_as(
+        game: &mut crate::game::ClientGame<'_>,
+        lp: &mut crate::game::ClientTurn,
+        caller: &'static str,
+        text: &str,
+    ) {
         use mod_api::content::crash::{ModCall, enter_native_mod};
+        use sunrise_gameplay_common::game::SideGame as _;
         let _call = enter_native_mod(ModCall {
             id: caller,
             hook: "panel_event",
             part: None,
         });
-        mod_api::prelude::RecipesClientHost::panel_search(game, "jei", text);
+        mod_api::prelude::RecipesClientHost::panel_search(&mut game.at(lp), "jei", text);
     }
     /// One frame of the panel on a window `size` pixels big: what the mods heard.
-    pub fn frame(game: &mut crate::game::ClientGame<'_>, size: [u32; 2]) -> Vec<(String, String)> {
+    pub fn frame(
+        game: &mut crate::game::ClientGame<'_>,
+        lp: &mut crate::game::ClientTurn,
+        size: [u32; 2],
+    ) -> Vec<(String, String)> {
         let mut batch =
             sunrise_client::hud::HudBatch::new(size, game.client.settings.gui_scale_inputs());
-        game.draw_mod_browser(&mut batch);
+        game.draw_mod_browser(lp, &mut batch);
         std::mem::take(&mut *HEARD.lock().unwrap())
     }
 }

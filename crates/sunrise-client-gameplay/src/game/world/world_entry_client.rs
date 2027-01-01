@@ -6,8 +6,8 @@ impl crate::game::ClientGame<'_> {
         self.client.remote.as_ref().map(|r| r.profile())
     }
     #[inline(always)]
-    pub(in crate::game) fn client_resolve_enchant_particles(&self) {
-        self.resolve_enchant_particles();
+    pub(in crate::game) fn client_resolve_enchant_particles(&self, lp: &crate::game::ClientTurn) {
+        self.resolve_enchant_particles(lp);
     }
     pub(in crate::game) fn install_pot_patterns(
         &self,
@@ -31,6 +31,7 @@ impl crate::game::ClientGame<'_> {
     }
     pub(in crate::game::client_side) fn defer_world_entry(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         entry: PendingWorldEntry,
     ) -> Result<bool> {
         self.common.poll_world_rest()?;
@@ -42,7 +43,7 @@ impl crate::game::ClientGame<'_> {
             let title = self
                 .new_title(std::env::current_dir()?.join("saves"))
                 .with_user(|| self.common.options.player_name());
-            self.show_title(title);
+            self.show_title(lp, title);
         }
         self.client.pending_entry.0 = Some(entry);
         log::info!("Sunrise: world entry waiting for world resources");
@@ -103,8 +104,8 @@ impl crate::game::ClientGame<'_> {
         }
         Ok(())
     }
-    pub fn resume_world_entry(&mut self) -> Result<()> {
-        self.poll_integrated_start()?;
+    pub fn resume_world_entry(&mut self, lp: &mut crate::game::ClientTurn) -> Result<()> {
+        self.poll_integrated_start(lp)?;
         self.common.poll_world_rest()?;
         self.poll_world_creation()?;
         if self.common.rest_loader.is_some() {
@@ -123,7 +124,7 @@ impl crate::game::ClientGame<'_> {
             self.common.pack.assets.registry,
         );
         if std::mem::take(&mut self.client.pending_pack_reload) {
-            self.reload_packs();
+            self.reload_packs(lp);
         }
         match self.client.pending_entry.0.take() {
             Some(PendingWorldEntry::Local {
@@ -133,7 +134,14 @@ impl crate::game::ClientGame<'_> {
                 creative,
                 create,
             }) => {
-                self.open_world(&folder, name.as_deref(), seed, creative, create.as_deref())?;
+                self.open_world(
+                    lp,
+                    &folder,
+                    name.as_deref(),
+                    seed,
+                    creative,
+                    create.as_deref(),
+                )?;
             }
             Some(PendingWorldEntry::Server {
                 address,
@@ -144,6 +152,7 @@ impl crate::game::ClientGame<'_> {
                 realm,
             }) => {
                 self.connect_server_with_options(
+                    lp,
                     &address,
                     &name,
                     cookies,

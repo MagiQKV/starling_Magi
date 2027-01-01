@@ -69,17 +69,21 @@ fn with_loopback(f: impl FnOnce(&mut sunrise_client_gameplay::game::ClientGame<'
         root.prepared().to_path_buf(),
         ExecutionRole::Client,
         |game| {
-            game.native_lifecycle =
+            let _server = game.with_here(|game, lp| {
+                game.native_lifecycle =
                 sunrise_gameplay_common::game::native_lifecycle_common::NativeLifecycle::default();
-            let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-            game.connect_local(client, "ChunkProbe").unwrap();
-            game.enter_remote_dimension(
-                &overworld(),
-                RemoteDimensionEntry::Login,
-                sunrise_client::level_loading::Reason::Other,
-            );
-            game.client.remote.as_mut().unwrap().logged_in = true;
-            take_calls();
+                let (client, server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, client, "ChunkProbe").unwrap();
+                game.enter_remote_dimension(
+                    lp,
+                    &overworld(),
+                    RemoteDimensionEntry::Login,
+                    sunrise_client::level_loading::Reason::Other,
+                );
+                game.client.remote.as_mut().unwrap().logged_in = true;
+                take_calls();
+                server
+            });
             f(game);
         },
     );
@@ -186,37 +190,40 @@ fn a_client_tells_a_chunk_packet_and_its_forget_once() {
         return;
     }
     with_client(|game| {
-        let packet = stone_column(game, 3, 4);
-        game.remote_chunk(&packet, None);
-        assert_eq!(take_calls(), [load([3, 4], Some("minecraft:stone"))]);
+        game.with_here(|game, lp| {
+            let packet = stone_column(game, 3, 4);
+            game.remote_chunk(lp, &packet, None);
+            assert_eq!(take_calls(), [load([3, 4], Some("minecraft:stone"))]);
 
-        game.remote_chunk(&packet, None);
-        assert_eq!(
-            take_calls(),
-            [load([3, 4], Some("minecraft:stone"))],
-            "a re-sent column is told again"
-        );
+            game.remote_chunk(lp, &packet, None);
+            assert_eq!(
+                take_calls(),
+                [load([3, 4], Some("minecraft:stone"))],
+                "a re-sent column is told again"
+            );
 
-        let mut gone = [(3, 4)].into_iter().collect();
-        game.forget_remote_columns(&mut gone, true);
-        assert_eq!(take_calls(), [unload([3, 4], Some("minecraft:stone"))]);
-        let mut gone = [(3, 4)].into_iter().collect();
-        game.forget_remote_columns(&mut gone, true);
-        assert!(take_calls().is_empty(), "a column already gone is not told");
+            let mut gone = [(3, 4)].into_iter().collect();
+            game.forget_remote_columns(lp, &mut gone, true);
+            assert_eq!(take_calls(), [unload([3, 4], Some("minecraft:stone"))]);
+            let mut gone = [(3, 4)].into_iter().collect();
+            game.forget_remote_columns(lp, &mut gone, true);
+            assert!(take_calls().is_empty(), "a column already gone is not told");
 
-        // A respawn into another level drops the old level's columns, told as the old
-        // dimension's, before the client level changes.
-        game.remote_chunk(&packet, None);
-        take_calls();
-        game.enter_remote_dimension(
-            &SpawnInfo {
-                dimension: "minecraft:the_nether".into(),
-                ..overworld()
-            },
-            RemoteDimensionEntry::Login,
-            sunrise_client::level_loading::Reason::Other,
-        );
-        assert_eq!(take_calls(), [unload([3, 4], Some("minecraft:stone"))]);
+            // A respawn into another level drops the old level's columns, told as the old
+            // dimension's, before the client level changes.
+            game.remote_chunk(lp, &packet, None);
+            take_calls();
+            game.enter_remote_dimension(
+                lp,
+                &SpawnInfo {
+                    dimension: "minecraft:the_nether".into(),
+                    ..overworld()
+                },
+                RemoteDimensionEntry::Login,
+                sunrise_client::level_loading::Reason::Other,
+            );
+            assert_eq!(take_calls(), [unload([3, 4], Some("minecraft:stone"))]);
+        });
     });
 }
 
@@ -233,77 +240,88 @@ fn cache_packets_hide_replace_and_resize_slots() {
         "cut_layout::game::native_hooks::client_chunk_hooks_tests::cache_packets_hide_replace_and_resize_slots",
         || {
             with_client(|game| {
-                let radius = |distance| C::SetChunkCacheRadius(Distance { distance });
-                let center = |x| C::SetChunkCacheCenter(SetChunkCacheCenter { x, z: 0 });
-                let forget = |x| C::ForgetLevelChunk(ForgetLevelChunk { pos: [x, 0] });
-                game.client.settings.render_distance = 8;
-                game.apply_packet(radius(2)).unwrap();
-                let packet = stone_column(game, 0, 0);
-                game.apply_packet(C::LevelChunkWithLight(packet)).unwrap();
-                let origin = game.world.chunks[&(0, 0)].clone();
-                take_calls();
+                game.with_here(|game, lp| {
+                    let radius = |distance| C::SetChunkCacheRadius(Distance { distance });
+                    let center = |x| C::SetChunkCacheCenter(SetChunkCacheCenter { x, z: 0 });
+                    let forget = |x| C::ForgetLevelChunk(ForgetLevelChunk { pos: [x, 0] });
+                    game.client.settings.render_distance = 8;
+                    game.apply_packet(lp, radius(2)).unwrap();
+                    let packet = stone_column(game, 0, 0);
+                    game.apply_packet(lp, C::LevelChunkWithLight(packet))
+                        .unwrap();
+                    let origin = lp.common.lv.world.chunks[&(0, 0)].clone();
+                    take_calls();
 
-                game.apply_packet(radius(1)).unwrap();
-                assert_eq!(game.effective_render_distance(), 1);
-                assert!(std::sync::Arc::ptr_eq(&origin, &game.world.chunks[&(0, 0)]));
-                game.apply_packet(radius(0)).unwrap();
-                assert_eq!(game.effective_render_distance(), 8);
-                game.client.settings.render_distance = 10;
-                game.apply_settings();
-                assert_eq!(game.client.streaming.radius, 10);
-                game.apply_packet(radius(4)).unwrap();
-                game.client.settings.render_distance = 11;
-                game.apply_settings();
-                assert_eq!(game.effective_render_distance(), 4);
-                assert_eq!(game.client.streaming.radius, 5);
-                game.apply_packet(radius(14)).unwrap();
-                assert_eq!(game.effective_render_distance(), 11);
-                game.apply_packet(radius(2)).unwrap();
+                    game.apply_packet(lp, radius(1)).unwrap();
+                    assert_eq!(game.effective_render_distance(), 1);
+                    assert!(std::sync::Arc::ptr_eq(
+                        &origin,
+                        &lp.common.lv.world.chunks[&(0, 0)]
+                    ));
+                    game.apply_packet(lp, radius(0)).unwrap();
+                    assert_eq!(game.effective_render_distance(), 8);
+                    game.client.settings.render_distance = 10;
+                    game.apply_settings(lp);
+                    assert_eq!(game.client.streaming.radius, 10);
+                    game.apply_packet(lp, radius(4)).unwrap();
+                    game.client.settings.render_distance = 11;
+                    game.apply_settings(lp);
+                    assert_eq!(game.effective_render_distance(), 4);
+                    assert_eq!(game.client.streaming.radius, 5);
+                    game.apply_packet(lp, radius(14)).unwrap();
+                    assert_eq!(game.effective_render_distance(), 11);
+                    game.apply_packet(lp, radius(2)).unwrap();
 
-                game.apply_packet(center(11)).unwrap();
-                assert!(!game.world.loaded(0, 0));
-                assert_eq!(game.world.chunks.resident_keys().count(), 1);
-                game.apply_packet(forget(0)).unwrap();
-                game.apply_packet(radius(1)).unwrap();
-                game.apply_packet(center(0)).unwrap();
-                assert!(std::sync::Arc::ptr_eq(&origin, &game.world.chunks[&(0, 0)]));
-                assert!(take_calls().is_empty());
+                    game.apply_packet(lp, center(11)).unwrap();
+                    assert!(!lp.common.lv.world.loaded(0, 0));
+                    assert_eq!(lp.common.lv.world.chunks.resident_keys().count(), 1);
+                    game.apply_packet(lp, forget(0)).unwrap();
+                    game.apply_packet(lp, radius(1)).unwrap();
+                    game.apply_packet(lp, center(0)).unwrap();
+                    assert!(std::sync::Arc::ptr_eq(
+                        &origin,
+                        &lp.common.lv.world.chunks[&(0, 0)]
+                    ));
+                    assert!(take_calls().is_empty());
 
-                game.apply_packet(center(-11)).unwrap();
-                let packet = stone_column(game, -11, 0);
-                game.apply_packet(C::LevelChunkWithLight(packet)).unwrap();
-                let alias = game.world.chunks[&(-11, 0)].clone();
-                assert_eq!(game.world.chunks.resident_keys().count(), 1);
-                assert_eq!(
-                    without_blocks(take_calls()),
-                    [
-                        ("unload", "minecraft:overworld".into(), [0, 0]),
-                        ("load", "minecraft:overworld".into(), [-11, 0]),
-                    ],
-                );
-                game.apply_packet(center(0)).unwrap();
-                game.apply_packet(forget(0)).unwrap();
-                game.apply_packet(center(-11)).unwrap();
-                assert!(std::sync::Arc::ptr_eq(
-                    &alias,
-                    &game.world.chunks[&(-11, 0)]
-                ));
-                assert!(take_calls().is_empty());
+                    game.apply_packet(lp, center(-11)).unwrap();
+                    let packet = stone_column(game, -11, 0);
+                    game.apply_packet(lp, C::LevelChunkWithLight(packet))
+                        .unwrap();
+                    let alias = lp.common.lv.world.chunks[&(-11, 0)].clone();
+                    assert_eq!(lp.common.lv.world.chunks.resident_keys().count(), 1);
+                    assert_eq!(
+                        without_blocks(take_calls()),
+                        [
+                            ("unload", "minecraft:overworld".into(), [0, 0]),
+                            ("load", "minecraft:overworld".into(), [-11, 0]),
+                        ],
+                    );
+                    game.apply_packet(lp, center(0)).unwrap();
+                    game.apply_packet(lp, forget(0)).unwrap();
+                    game.apply_packet(lp, center(-11)).unwrap();
+                    assert!(std::sync::Arc::ptr_eq(
+                        &alias,
+                        &lp.common.lv.world.chunks[&(-11, 0)]
+                    ));
+                    assert!(take_calls().is_empty());
 
-                game.apply_packet(radius(8)).unwrap();
-                let packet = stone_column(game, -3, 0);
-                game.apply_packet(C::LevelChunkWithLight(packet)).unwrap();
-                assert_eq!(game.world.chunks.resident_keys().count(), 2);
-                take_calls();
-                game.apply_packet(radius(2)).unwrap();
-                assert_eq!(game.world.chunks.resident_keys().count(), 1);
-                assert!(std::sync::Arc::ptr_eq(
-                    &alias,
-                    &game.world.chunks[&(-11, 0)]
-                ));
-                assert_eq!(without_blocks(take_calls()), unloaded([-3, 0]));
-                assert_eq!(game.forget_all_remote_columns(), [(-11, 0)]);
-                assert_eq!(without_blocks(take_calls()), unloaded([-11, 0]));
+                    game.apply_packet(lp, radius(8)).unwrap();
+                    let packet = stone_column(game, -3, 0);
+                    game.apply_packet(lp, C::LevelChunkWithLight(packet))
+                        .unwrap();
+                    assert_eq!(lp.common.lv.world.chunks.resident_keys().count(), 2);
+                    take_calls();
+                    game.apply_packet(lp, radius(2)).unwrap();
+                    assert_eq!(lp.common.lv.world.chunks.resident_keys().count(), 1);
+                    assert!(std::sync::Arc::ptr_eq(
+                        &alias,
+                        &lp.common.lv.world.chunks[&(-11, 0)]
+                    ));
+                    assert_eq!(without_blocks(take_calls()), unloaded([-3, 0]));
+                    assert_eq!(game.forget_all_remote_columns(lp), [(-11, 0)]);
+                    assert_eq!(without_blocks(take_calls()), unloaded([-11, 0]));
+                });
             })
         },
     );

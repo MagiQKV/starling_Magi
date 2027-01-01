@@ -1,7 +1,8 @@
 //! `Zombie.hurtServer`'s reinforcements: a hurt zombie on Hard may call
 //! another of its kind from 7 to 40 blocks away to fight its target.
+use super::spawner::{open_level_random, settle_level_random};
 use crate::game::ServerGame;
-use sunrise_core::random::{LegacyRandom, RandomSource};
+use sunrise_core::random::{LegacyRandom, LevelRandom, RandomSource};
 use sunrise_sim::mobs::{
     MobType, Species, Who,
     finalize::{self, Attr, Op},
@@ -29,20 +30,21 @@ impl ServerGame<'_> {
     /// `Zombie.hurtServer` after the hit: on Hard, with the zombie's chance
     /// and monsters spawning, a copy of it appears out of sight and takes
     /// `target`; both then call less often.
-    pub(in crate::game::server_side) fn call_reinforcements(&mut self, caller: u32, target: Who) {
-        let Some(index) = self
-            .common
-            .entities
-            .mobs
-            .iter()
-            .position(|m| m.core.id == caller)
-        else {
+    pub(in crate::game::server_side) fn call_reinforcements(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        caller: u32,
+        target: Who,
+    ) {
+        let Some(key) = self.mob_key_by_id(lp, caller) else {
             return;
         };
-        if self.common.world.health_rules.difficulty != Difficulty::Hard {
+        if self.level_data.health_rules.difficulty != Difficulty::Hard {
             return;
         }
-        let zombie = &mut self.common.entities.mobs[index];
+        let Some(zombie) = lp.common.lv.bodies.mobs.get_mut(key) else {
+            return;
+        };
         if f64::from(zombie.random.next_float()) >= zombie.attrs.spawn_reinforcements {
             return;
         }
@@ -61,25 +63,35 @@ impl ServerGame<'_> {
             return;
         }
         let kind = zombie.kind.clone();
-        let from = [
-            zombie.core.position.x.floor() as i32,
-            zombie.core.position.y.floor() as i32,
-            zombie.core.position.z.floor() as i32,
-        ];
-        let mut own = std::mem::replace(&mut zombie.random, LegacyRandom::new(0));
-        let mut rules = std::mem::replace(
-            &mut self.common.world.random,
-            crate::rng_count::placeholder_level(LegacyRandom::new(0)),
-        );
-        let lent = crate::game::server_side::native_level_spawning::LevelRandomLent::start();
-        let spot = self.reinforcement_spot(&kind, from, &mut own, &mut rules);
-        self.common.entities.mobs[index].random = own;
-        drop(lent);
-        self.common.world.random = rules;
+        let Some(base) = lp.common.lv.store.base(key) else {
+            return;
+        };
+        let from = base.position().components().map(|v| v.floor() as i32);
+        let mut own = zombie.random.clone();
+        let ran = match open_level_random(self, lp) {
+            Ok(mut scope) => {
+                let ran = scope.run(|game, lp, loan| {
+                    game.reinforcement_spot(lp, &kind, from, &mut own, &mut loan.random)
+                });
+                settle_level_random(scope, ran)
+            }
+            Err(error) => Err(error),
+        };
+        if let Some(zombie) = lp.common.lv.bodies.mobs.get_mut(key) {
+            zombie.random = own;
+        }
+        let spot = match ran {
+            Ok(spot) => spot,
+            Err(error) => {
+                log::error!("zombie reinforcements skipped: {error}");
+                return;
+            }
+        };
         let Some(spot) = spot else {
             return;
         };
         let Some(id) = self.spawn_mob(
+            lp,
             &kind.id,
             spot.map(f64::from),
             false,
@@ -93,16 +105,13 @@ impl ServerGame<'_> {
             .server
             .lan
             .as_ref()
-            .and_then(|host| host.mob_players.get(&caller).copied())
-            .or(self.server.lan_acting);
-        self.set_event_ai_target(id, Some(target), player);
-        if let Some(reinforcement) = self
-            .common
-            .entities
-            .mobs
-            .iter_mut()
-            .find(|m| m.core.id == id)
-        {
+            .and_then(|host| {
+                let inc = lp.common.lv.bodies.living(key)?.selected?;
+                Some(host.hub.guests.by_incarnation(inc)?.conn)
+            })
+            .or(self.server.players.actor_conn());
+        self.set_event_ai_target(lp, id, Some(target), player);
+        if let Some(reinforcement) = self.mob_object_mut(lp, id) {
             // ZOMBIE_REINFORCEMENT_CALLEE_CHARGE.
             finalize::add_modifier(
                 reinforcement,
@@ -113,7 +122,9 @@ impl ServerGame<'_> {
             );
         }
         // The caller's charge grows by 0.05 each time it calls.
-        let caller = &mut self.common.entities.mobs[index];
+        let Some(caller) = lp.common.lv.bodies.mobs.get_mut(key) else {
+            return;
+        };
         let charged = finalize::modifier_amount(
             caller,
             Attr::SpawnReinforcements,
@@ -133,40 +144,48 @@ impl ServerGame<'_> {
     /// 7 blocks, and room for the zombie standing on the block's corner.
     fn reinforcement_spot(
         &self,
+        lp: &crate::game::server_side::ServerTurn,
         kind: &MobType,
         from: [i32; 3],
         own: &mut LegacyRandom,
-        rules: &mut LegacyRandom,
+        rules: &mut LevelRandom,
     ) -> Option<[i32; 3]> {
-        let level = self.natural_level();
-        let (width, height) = (kind.width as f32, kind.height as f32);
-        for _ in 0..ATTEMPTS {
-            let [x, y, z] = from.map(|v| v + offset(own));
-            if !spawn_rules::is_spawn_position_ok(&kind.id, kind.species, &level, x, y, z)
-                || !spawn_rules::check_spawn_rules(
-                    kind.into(),
-                    &level,
-                    Reason::Reinforcement,
-                    rules,
-                    [x, y, z],
-                )
-            {
-                continue;
+        let view = crate::game::server_side::ServerAtRef { g: self, lp };
+        view.with_natural_level(|level| {
+            let (width, height) = (kind.width as f32, kind.height as f32);
+            for _ in 0..ATTEMPTS {
+                let [x, y, z] = from.map(|v| v + offset(own));
+                if !spawn_rules::is_spawn_position_ok(&kind.id, kind.species, level, x, y, z)
+                    || !spawn_rules::check_spawn_rules(
+                        kind.into(),
+                        level,
+                        Reason::Reinforcement,
+                        rules,
+                        [x, y, z],
+                    )
+                {
+                    continue;
+                }
+                // setPos(x, y, z): the box is centred on the block's corner.
+                let bounds = spawn_selection::spawn_box(
+                    f64::from(x),
+                    f64::from(y),
+                    f64::from(z),
+                    width,
+                    height,
+                );
+                // Drowned.canSpawnInLiquids.
+                let wet_ok = kind.species == Species::Drowned
+                    || !spawn_selection::contains_any_liquid(level, bounds);
+                if !level.alive_player_near(f64::from(x), f64::from(y), f64::from(z), 7.0)
+                    && level.unobstructed(bounds)
+                    && level.no_collision(bounds)
+                    && wet_ok
+                {
+                    return Some([x, y, z]);
+                }
             }
-            // setPos(x, y, z): the box is centred on the block's corner.
-            let bounds =
-                spawn_selection::spawn_box(f64::from(x), f64::from(y), f64::from(z), width, height);
-            // Drowned.canSpawnInLiquids.
-            let wet_ok = kind.species == Species::Drowned
-                || !spawn_selection::contains_any_liquid(&level, bounds);
-            if !level.alive_player_near(f64::from(x), f64::from(y), f64::from(z), 7.0)
-                && level.unobstructed(bounds)
-                && level.no_collision(bounds)
-                && wet_ok
-            {
-                return Some([x, y, z]);
-            }
-        }
-        None
+            None
+        })
     }
 }

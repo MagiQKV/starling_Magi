@@ -13,9 +13,12 @@ impl crate::game::ClientGame<'_> {
     /// one. Adapted from Vasysik/sunrise-android (`was_menu_blurred`, `skip_world_for_blur`,
     /// its commit 77b9e17f76), MIT, copyright (c) 2026 Ludovic Marie and the Horizon
     /// contributors.
-    pub(in crate::game) fn menu_blur_cache(&mut self) -> (bool, bool) {
-        let radius = self.menu_blur();
-        let keep = radius.is_some() && self.pauses_game() && !self.shows_panorama();
+    pub(in crate::game) fn menu_blur_cache(
+        &mut self,
+        lp: &crate::game::ClientTurn,
+    ) -> (bool, bool) {
+        let radius = self.menu_blur(lp);
+        let keep = radius.is_some() && self.pauses_game() && !self.shows_panorama(lp);
         let was = std::mem::replace(&mut self.client.menu_blur_kept, keep);
         let Some(renderer) = self.client.renderer.0.as_mut() else {
             return (keep, false);
